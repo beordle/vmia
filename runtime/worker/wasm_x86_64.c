@@ -127,10 +127,6 @@ enum {
     MAX_WASM_WORKERS = 16, // maximum M:N Web Workers / Node worker_threads
     HELPER_CACHE_BITS = 13,
     HELPER_CACHE_BUDGET = 4 << 20,
-    // What the interpreted blocks of every process hold at most (arch/ir/ir_cache.h): the memory
-    // never shrinks, and apk's blocks alone came to 38 MiB without one; for one process 4, 8 and
-    // 16 MiB ran apk, a shell loop and awk as fast as no limit (refactor/34-wasm.md, 4.5.1).
-    CACHE_BUDGET = 16 << 20,
     JUMP_SLOTS_INIT = 1 << 12, // lazy initial jump cache (64 KiB; avoids 2 MiB memset on short fork())
     JUMP_SLOTS = 1 << 17,      // full jump cache for large multi-DLL processes (2 MiB)
     XSAVE_BYTES = 512 + 64, // the legacy area and the XSAVE header: x87 and SSE
@@ -168,9 +164,20 @@ typedef struct WasmThread {
     uint64_t aot_ctx_gen;
     uint32_t aot_jumps_gen;
     int aot_ctx_valid;
-    uint8_t aot_ctx_live;
     struct WasmThread *next_gone;
 } WasmThread;
+
+typedef struct {
+    uint32_t off;
+    uint8_t native_fn;
+} AotIntrinsic;
+
+typedef struct {
+    const unsigned char *text;
+    size_t size;
+    AotIntrinsic entries[32];
+    uint8_t first[256], next[32]; // one-based chains by page offset, zero ends a chain
+} MuslEntries;
 
 struct WasmProcess {
     KernelProcess process;
@@ -194,6 +201,8 @@ struct WasmProcess {
     uint8_t jumps_compat;
     WasmAotJumps live_jumps;
     WasmAotLiveState live_aot;
+    size_t musl_inputs[2]; // index hint only, rechecked on every call
+    uint64_t musl_text; // verified immutable musl text in this process, zero on remap
     WasmThread main_thread;
     unsigned live_threads;
     KernelProgram program; // the program it runs, prepared, until loaded
@@ -211,6 +220,7 @@ static struct {
     KernelLocalInstance instance;
     KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
     KernelImageFs image;
+    MuslEntries musl;
     KernelImageBlockCache image_cache;
     int image_lazy;
     KernelInprocess inprocess;
@@ -225,6 +235,10 @@ static struct {
     WasmProcess *first;
     WasmAotHitTable live_hits;
     WasmAotGlobalCache live_gcache;
+    unsigned char path_digest[SHA256_DIGEST_BYTES];
+    struct DeferredJit *deferred;
+    uint32_t *jit_dispatch;
+    uint32_t jit_slots;
     WasmThread *gone; // threads whose last slice ended them, let go of after the step
     WaylandKernel *display; // --gui: the compositor, on the instance's sockets
     HostGles *gles; // --gpu: GLES 3.0 command-stream forwarding (WebGL2 / WebGPU)
@@ -233,6 +247,7 @@ static struct {
     // made from code bytes alone, so a process uses one another lifted (a forked shell, a program
     // that another process runs too) once its own code there is the same (IrCacheHost.owner).
     IrCache cache;
+    WasmCachePressure cache_pressure;
     IrCache helper_caches[MAX_WASM_WORKERS];
     int helper_cache_ready[MAX_WASM_WORKERS];
     KernelMutex gone_lock;
@@ -303,18 +318,13 @@ enum {
     AOT_MAPPING_IMAGES = 256, // the images a mapping looks in: base + incremental JIT chunks
 };
 
-typedef struct {
-    uint32_t off;
-    uint8_t native_fn;
-} AotIntrinsic;
-
 typedef struct AotMapping {
     ShadowShareRegionKey key;
     // Its bytes as the guest maps them, where they stay unchanged while the instance runs (an image
     // the embedder handed over, or a copy): `source_size` of them, zeros after. NULL: not known.
     const unsigned char *source;
     uint64_t source_size;
-    AotIntrinsic intrinsics[16];
+    AotIntrinsic intrinsics[32];
     uint8_t intrinsic_count;
     // The images that have it (as of aot.generation): which, and its region's number there.
     uint32_t generation, found_count;
@@ -365,13 +375,13 @@ typedef struct {
         uint32_t target_off;
         uint32_t hits;
     } ic[64]; // monomorphic indirect-call/jump target feedback
-    AotIntrinsic intrinsics[16];
+    AotIntrinsic intrinsics[32];
     uint8_t intrinsic_count;
     uint64_t owner_serial; // process serial that recorded this region (prevents cross-process super-module mixing)
 } AotProfileRegion;
 
 static struct {
-    int off, stats, profiling, started, has_ro_deps;
+    int off, stats, profiling, live_profile, started, has_ro_deps;
     WasmProcess *last_process;
     uint64_t last_pending_owner;
     AotImage *images;
@@ -388,7 +398,8 @@ static struct {
     unsigned next_digest;
     AotProfileRegion *regions; // the profile
     size_t region_count;
-    uint64_t blocks, misses; // blocks entered in the images' code, and how often the interpreter ran instead
+    uint64_t musl_hits[MUSL_COUNT];
+    uint64_t blocks, misses; // scheduling fuel charged to compiled code, and interpreter blocks
     uint64_t calls, cross_jumps, accesses, helpers, ops; // diagnostic & adaptive JIT counters
     uint64_t loaded;         // modules put into the blocks' table
     _Atomic uint32_t page_gen_seq; // monotonic nonzero (process, mapping-gen) token for Wasm stub cache persistence
@@ -417,6 +428,30 @@ static void aot_seed_record(uint64_t owner, uint64_t pc, int compat, uint32_t we
     } else {
         aot.seeds[slot].score -= weight;
     }
+}
+
+// The embedder owns this buffer from before vmia_step until execution stops.
+// Training counters must never be retained in another instance's cache.
+WASM_EXPORT("vmia_jit_paths")
+void vmia_jit_paths(IrWasmEdge *edges, uint32_t count, uint32_t capacity) {
+    _Static_assert(sizeof(IrWasmEdge) == 32 && offsetof(IrWasmEdge, hits) == 16, "JS path format");
+    // Hash the immutable plan once, before the compiler fills in its statistics.
+    if (count) sha256((const unsigned char *)edges, sizeof(*edges) * count, worker.path_digest);
+    worker.live_gcache.paths = (IrWasmPaths){.edges = edges, .count = count, .capacity = capacity};
+}
+
+WASM_EXPORT("vmia_jit_path_stats")
+uint32_t vmia_jit_path_stats(uint32_t field) {
+    const IrWasmPaths *p = &worker.live_gcache.paths;
+    return field == 0 ? p->count : field == 1 ? p->batches : field == 2 ? p->specialized : p->promoted;
+}
+
+WASM_EXPORT("vmia_jit_set_codegen")
+void vmia_jit_set_codegen(uint32_t access_template, uint32_t edge_regs) {
+    uint32_t *flags = &worker.live_gcache.wasm_flags;
+    *flags &= ~(uint32_t)(IR_WASM_F_ACCESS_TEMPLATE | IR_WASM_F_EDGE_REGS);
+    if (access_template) *flags |= IR_WASM_F_ACCESS_TEMPLATE;
+    if (edge_regs) *flags |= IR_WASM_F_EDGE_REGS;
 }
 
 WASM_EXPORT("vmia_aot_set_cross_tail")
@@ -712,12 +747,15 @@ static uint64_t aot_fast_syscall(WasmThread *t, uint64_t next_pc) {
     return 1;
 }
 
-// Fallback-safe host native intrinsics for libc/msvcrt memcpy, memset, memmove, memcmp, strlen.
-// Returns 1 if completed (RAX/EAX, RSP/ESP, RIP updated), or 0 without modifying guest state/memory
-// so the caller falls through to the exact original x86 instructions on any fault/COW/edge case.
-static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t kind, unsigned abi) {
+static int musl_call(WasmProcess *self, X86CpuState *s, uint64_t pc);
+
+// Return 1 after committing the ABI return value and popping the return address.
+// On a miss the generated function executes the original x86 instructions.
+static uint64_t aot_native_intrinsic(WasmProcess *self, X86CpuState *s, uint32_t kind, unsigned abi, uint64_t pc) {
     if (!self || !s || worker.lazy_pending) return 0;
     const GuestMemory *mm = &self->space.memory;
+    if (kind == IR_NATIVE_MUSL)
+        return abi == (IR_NATIVE_ABI_SYSV64 >> 4) && musl_call(self, s, pc);
     uint64_t a0 = 0, a1 = 0, a2 = 0, ret_pc = 0, new_sp = 0;
     if (abi == (IR_NATIVE_ABI_SYSV64 >> 4)) {
         a0 = s->gpr[7], a1 = s->gpr[6], a2 = s->gpr[2];
@@ -757,7 +795,7 @@ WASM_EXPORT("vmia_aot_helper") uint64_t vmia_aot_helper(uint32_t id, uint32_t st
         return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
     }
     if (id >= 0x1000 && id < 0x1010)
-        return aot_native_intrinsic(aot_running, (X86CpuState *)(uintptr_t)state, id - 0x1000, (unsigned)a);
+        return aot_native_intrinsic(aot_running, (X86CpuState *)(uintptr_t)state, id - 0x1000, (unsigned)a, b);
     const IrHelper *helper = id < x86_ir_guest.helper_count ? x86_ir_guest.helpers[id] : NULL;
     return helper ? helper->fn((void *)(uintptr_t)state, a, b, c) : 0;
 }
@@ -776,8 +814,8 @@ WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64
 // takes was made by, and what the embedder keys the images it keeps by.
 WASM_EXPORT("vmia_aot_translator") void vmia_aot_translator(unsigned char *out) { x86_64_wasm_translator(out); }
 
-// How many blocks ran in the images' code and in the interpreter, how many modules were put into
-// the blocks' table, and how many blocks the profile has, into `out` (4 of them).
+// Compiled fuel, interpreter blocks, loaded modules and recorded blocks.
+// Spin loops can spend multiple fuel units per iteration (arch/ir/wasm.c).
 WASM_EXPORT("vmia_aot_counts") void vmia_aot_counts(uint64_t *out) {
     uint64_t units = 0;
     for (size_t r = 0; r < aot.region_count; ++r) units += aot.regions[r].count;
@@ -844,6 +882,24 @@ static uint32_t rd_u32(const unsigned char *p) {
 }
 static uint64_t rd_u64(const unsigned char *p) { return (uint64_t)rd_u32(p) | ((uint64_t)rd_u32(p + 4) << 32); }
 
+static const char *const musl_names[MUSL_COUNT] = {
+    [MUSL_STRTOF] = "strtof", [MUSL_STRTOD] = "strtod", [MUSL_STRTOL] = "strtol", [MUSL_STRTOUL] = "strtoul",
+    [MUSL_STRCMP] = "strcmp", [MUSL_STRNCMP] = "strncmp", [MUSL_STRCHR] = "strchr",
+    [MUSL_MEMCPY] = "memcpy", [MUSL_MEMMOVE] = "memmove", [MUSL_MEMSET] = "memset",
+    [MUSL_MEMCMP] = "memcmp", [MUSL_MEMCHR] = "memchr", [MUSL_STRLEN] = "strlen", [MUSL_WCSLEN] = "wcslen",
+    [MUSL_SIN] = "sin", [MUSL_COS] = "cos", [MUSL_SQRT] = "sqrt", [MUSL_SNPRINTF] = "snprintf",
+    [MUSL_SSCANF] = "sscanf",
+};
+
+static uint8_t musl_kind(const char *name) {
+    for (unsigned i = 1; i < MUSL_COUNT; ++i)
+        if (!strcmp(name, musl_names[i])) return (uint8_t)i;
+    // musl's _l variants ignore their locale argument.
+    if (!strcmp(name, "strtof_l")) return MUSL_STRTOF;
+    if (!strcmp(name, "strtod_l")) return MUSL_STRTOD;
+    return MUSL_NONE;
+}
+
 static uint8_t match_intrinsic_name(const char *name) {
     if (!strcmp(name, "memcpy") || !strcmp(name, "__memcpy_sse2_unaligned") ||
         !strcmp(name, "__memcpy_sse2_unaligned_erms"))
@@ -866,20 +922,20 @@ static uint8_t match_intrinsic_name(const char *name) {
 // Scans ELF64 .dynsym or PE32/PE32+ Export Directory in a mapped file to locate standard libc/msvcrt
 // memcpy/memset/memmove/memcmp/strlen entry points inside [start, start + size).
 static void scan_native_intrinsics(const unsigned char *f, uint64_t flen, uint64_t start, uint64_t size,
-                                   uint64_t offset, AotMapping *mapping) {
+                                   uint64_t offset, AotMapping *mapping, int musl_only) {
     if (!f || flen < 64) return;
     if (f[0] == 0x7f && f[1] == 'E' && f[2] == 'L' && f[3] == 'F' && f[4] == 2 && f[5] == 1 && rd_u16(f + 18) == 62) {
         // ELF64 x86-64: compute load bias from PT_LOAD containing `offset`, then scan SHT_DYNSYM.
         uint64_t phoff = rd_u64(f + 32), shoff = rd_u64(f + 40);
         uint16_t phent = rd_u16(f + 54), phnum = rd_u16(f + 56), shent = rd_u16(f + 58), shnum = rd_u16(f + 60);
-        if (!shoff || shent < 64 || shoff + (uint64_t)shnum * shent > flen) return;
+        if (!shoff || shent < 64 || shoff > flen || (uint64_t)shnum * shent > flen - shoff) return;
         uint64_t bias = start - offset;
-        if (phoff && phent >= 56 && phoff + (uint64_t)phnum * phent <= flen) {
+        if (phoff && phent >= 56 && phoff <= flen && (uint64_t)phnum * phent <= flen - phoff) {
             for (uint16_t i = 0; i < phnum; ++i) {
                 const unsigned char *ph = f + phoff + (uint64_t)i * phent;
                 if (rd_u32(ph) != 1) continue; // PT_LOAD
                 uint64_t po = rd_u64(ph + 8), pv = rd_u64(ph + 16), pf = rd_u64(ph + 32);
-                if (offset >= po && offset < po + pf) {
+                if (offset >= po && offset - po < pf) {
                     bias = start - (pv + (offset - po));
                     break;
                 }
@@ -890,19 +946,19 @@ static void scan_native_intrinsics(const unsigned char *f, uint64_t flen, uint64
             if (rd_u32(sh + 4) != 11) continue; // SHT_DYNSYM
             uint64_t sym_off = rd_u64(sh + 24), sym_sz = rd_u64(sh + 32), entsz = rd_u64(sh + 56);
             uint32_t link = rd_u32(sh + 40);
-            if (!entsz || entsz < 24 || sym_off + sym_sz > flen || link >= shnum) continue;
+            if (entsz < 24 || sym_off > flen || sym_sz > flen - sym_off || link >= shnum) continue;
             const unsigned char *str_sh = f + shoff + (uint64_t)link * shent;
             uint64_t str_off = rd_u64(str_sh + 24), str_sz = rd_u64(str_sh + 32);
-            if (str_off + str_sz > flen) continue;
+            if (str_off > flen || str_sz > flen - str_off) continue;
             const char *strs = (const char *)(f + str_off);
-            for (uint64_t pos = 0; pos + 24 <= sym_sz && mapping->intrinsic_count < 16; pos += entsz) {
+            for (uint64_t pos = 0; pos + 24 <= sym_sz && mapping->intrinsic_count < 32; pos += entsz) {
                 const unsigned char *sym = f + sym_off + pos;
                 uint32_t name_off = rd_u32(sym);
                 uint8_t info = sym[4];
                 uint64_t val = rd_u64(sym + 8);
-                if ((info & 0xf) != 2 || !val || name_off >= str_sz) continue; // STT_FUNC
+                if ((info & 0xf) != 2 || !val || !rd_u16(sym + 6) || name_off >= str_sz) continue; // STT_FUNC
                 if (!memchr(strs + name_off, 0, (size_t)(str_sz - name_off))) continue;
-                uint8_t kind = match_intrinsic_name(strs + name_off);
+                uint8_t kind = musl_only ? musl_kind(strs + name_off) : match_intrinsic_name(strs + name_off);
                 if (!kind) continue;
                 uint64_t pc = bias + val;
                 if (pc >= start && pc < start + size) {
@@ -950,7 +1006,7 @@ static void scan_native_intrinsics(const unsigned char *f, uint64_t flen, uint64
         }
         if (!f_off || !n_off || !o_off || n_off + (uint64_t)nnames * 4 > flen || o_off + (uint64_t)nnames * 2 > flen)
             return;
-        for (uint32_t i = 0; i < nnames && mapping->intrinsic_count < 16; ++i) {
+        for (uint32_t i = 0; i < nnames && mapping->intrinsic_count < 32; ++i) {
             uint32_t nm_rva = rd_u32(f + n_off + (uint64_t)i * 4);
             uint64_t nm_off = 0;
             for (uint16_t s = 0; s < nsec; ++s) {
@@ -978,10 +1034,42 @@ static void scan_native_intrinsics(const unsigned char *f, uint64_t flen, uint64
     }
 }
 
+// One symbol registry for profile recording, live compilation and execution.
+// Only an entry in the matching immutable RX segment can use a musl helper.
+static void musl_init(MuslEntries *d, const KernelImageFs *image) {
+    *d = (MuslEntries){0};
+    size_t len;
+    const unsigned char *f = kernel_imagefs_resident_file(image, "/lib/ld-musl-x86_64.so.1", &len);
+    if (!f || len < 64 || len > 16 * 1024 * 1024 ||
+        memcmp(f, "\177ELF\2\1", 6) || rd_u16(f + 18) != 62) return;
+    uint64_t phoff = rd_u64(f + 32);
+    unsigned ent = rd_u16(f + 54), n = rd_u16(f + 56);
+    if (ent < 56 || phoff > len || (uint64_t)n * ent > len - phoff) return;
+    for (unsigned i = 0; i < n; ++i) {
+        const unsigned char *ph = f + phoff + (size_t)i * ent;
+        if (rd_u32(ph) != 1 || rd_u32(ph + 4) != 5) continue; // RX PT_LOAD
+        uint64_t off = rd_u64(ph + 8), size = rd_u64(ph + 32);
+        if (off > len || size > len - off || size > 4 * 1024 * 1024 || (rd_u64(ph + 16) & 4095)) return;
+        AotMapping mapping = {0};
+        scan_native_intrinsics(f, len, 0, size, off, &mapping, 1);
+        if (!mapping.intrinsic_count) return;
+        d->text = f + off;
+        d->size = (size_t)size;
+        // RX bases are page aligned. The same index works after relocation.
+        for (unsigned j = 0; j < mapping.intrinsic_count; ++j) {
+            d->entries[j] = mapping.intrinsics[j];
+            unsigned slot = (d->entries[j].off >> 4) & 255;
+            d->next[j] = d->first[slot];
+            d->first[slot] = (uint8_t)(j + 1);
+        }
+        return;
+    }
+}
+
 static void code_mapped(void *context, uint64_t start, uint64_t size, const void *contents, uint64_t length,
                         uint64_t offset) {
     WasmProcess *self = context;
-    if (!aot.profiling && (aot.off || !image_has_size(length))) return;
+    if (!aot.profiling && !aot.live_profile && (aot.off || !image_has_size(length))) return;
     for (size_t i = 0; i < self->aot_map_count; ++i) // known already (the loader's mapping, watch_image)
         if (self->aot_maps[i].key.start == start && self->aot_maps[i].key.end == start + size &&
             self->aot_maps[i].key.origin == start - offset)
@@ -990,10 +1078,12 @@ static void code_mapped(void *context, uint64_t start, uint64_t size, const void
     digest_of(contents, length, content.sha256);
     AotMapping mapping = {.key = shadow_share_content_key(&content, start, size, offset),
                           .generation = aot.generation - 1};
-    scan_native_intrinsics((const unsigned char *)contents, length, start, size, offset, &mapping);
+    // Leave this loader to native_entry, including when verification fails.
+    if (!worker.musl.text || (uintptr_t)worker.musl.text - (uintptr_t)contents >= length)
+        scan_native_intrinsics((const unsigned char *)contents, length, start, size, offset, &mapping, 0);
     // Its bytes, for a translation of it made while the instance runs: an image's stay where they are;
     // another file's are copied, once a content and place (a file of the upper layer may change).
-    if (aot.profiling) {
+    if (aot.profiling || aot.live_profile) {
         uint64_t have = offset < length ? length - offset : 0;
         if (have > size) have = size;
         if (in_image(contents, length)) {
@@ -1022,6 +1112,7 @@ static void code_mapped(void *context, uint64_t start, uint64_t size, const void
 static void code_changed(void *context, uint64_t start, uint64_t size) {
     WasmProcess *self = context;
     uint64_t end = start + size;
+    if (start < self->musl_text + worker.musl.size && end > self->musl_text) self->musl_text = 0;
     size_t kept = 0;
     for (size_t i = 0; i < self->aot_map_count; ++i) {
         const AotMapping *m = &self->aot_maps[i];
@@ -1099,20 +1190,39 @@ static int unit_set_has(const AotProfileRegion *region, uint32_t offset) {
     return 0;
 }
 
+// Keep existing small-region keys. Large anonymous or restored executable
+// mappings are profiled one window at a time, including a short final window.
+// No translation may depend on instruction bytes outside its content key.
+static void profile_window(const GuestRegion *r, uint64_t pc, uint64_t *start, size_t *length) {
+    const uint64_t window = 4u << 20;
+    uint64_t offset = 0, size = r->size;
+    if (size > (16u << 20)) {
+        offset = (pc - r->start.value) / window * window;
+        size -= offset;
+        if (size > window) size = window;
+    }
+    *start = r->start.value + offset;
+    *length = (size_t)size;
+}
+
 // Registers an anonymous/JIT executable region so its hot blocks can be compiled by AOT/JIT.
 static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc, int compat) {
     size_t idx = 0;
     const GuestMemory *memory = &self->space.memory;
     if (!mm_find_region(memory, pc, &idx)) return NULL;
     const GuestRegion *r = guest_region_at(memory, idx);
-    uint64_t size = r->size;
-    if (!(r->permissions & GUEST_EXEC) || !size || size > (UINT64_C(16) << 20)) return NULL;
-    unsigned char *copy = malloc((size_t)size);
+    if (!(r->permissions & GUEST_EXEC) || !r->size) return NULL;
+    if (r->size > (16u << 20) && (r->permissions & (GUEST_WRITE | GUEST_SHARED))) return NULL;
+    uint64_t start;
+    size_t size;
+    profile_window(r, pc, &start, &size);
+    if (guest_memory_ready(memory, start, size) || worker.lazy_pending) return NULL;
+    unsigned char *copy = malloc(size);
     if (!copy) return NULL;
-    guest_memory_read(memory, r->start.value, copy, (size_t)size);
+    guest_memory_read(memory, start, copy, size);
     ShadowContentIdentity content = {.size = size};
-    sha256(copy, (size_t)size, content.sha256);
-    AotMapping mapping = {.key = shadow_share_content_key(&content, r->start.value, size, 0),
+    sha256(copy, size, content.sha256);
+    AotMapping mapping = {.key = shadow_share_content_key(&content, start, size, 0),
                           .generation = aot.generation - 1};
     mapping.key.identity[5] = compat ? 1 : 0;
     AotProfileRegion *region = profile_region(&mapping.key);
@@ -1134,6 +1244,12 @@ static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc, int compa
     }
     self->aot_maps[self->aot_map_count++] = mapping;
     return mapping_at(self, pc, compat);
+}
+
+static WasmMuslFn musl_entry(WasmProcess *self, uint64_t pc);
+
+static uint8_t native_entry(WasmProcess *self, uint64_t pc) {
+    return musl_entry(self, pc) ? IR_NATIVE_MUSL : IR_NATIVE_NONE;
 }
 
 // A block at `pc` the interpreter is to run, for the profile: unless an image has it.
@@ -1161,6 +1277,17 @@ static void profile_block(WasmProcess *self, uint64_t pc, int compat) {
     }
     ++region->hits;
     if (unit_set_has(region, offset)) return;
+    // Use the same verified tag as live compilation. It takes precedence over
+    // older name-only tags, and also works for restored mappings without a file.
+    uint8_t tag = compat ? IR_NATIVE_NONE : native_entry(self, pc);
+    if (tag) {
+        unsigned k = 0;
+        while (k < region->intrinsic_count && region->intrinsics[k].off != offset) ++k;
+        if (k < sizeof region->intrinsics / sizeof region->intrinsics[0]) {
+            region->intrinsics[k] = (AotIntrinsic){offset, tag};
+            if (k == region->intrinsic_count) ++region->intrinsic_count;
+        }
+    }
     if (region->count == region->capacity) {
         size_t capacity = region->capacity ? 2 * region->capacity : 256;
         uint32_t *units = realloc(region->units, capacity * sizeof(*units));
@@ -1834,6 +1961,7 @@ static void aot_start(void) {
     aot.off = setting && !strcmp(setting, "off");
     aot.stats = setting && !strcmp(setting, "stats");
     aot.profiling |= debug_option("aot-profile") != NULL;
+    aot.live_profile = debug_option("aot-profile-hot") != NULL;
     const char *jit = debug_option("aot-jit");
     if (jit) {
         aot.profiling = 1;
@@ -1886,99 +2014,30 @@ static int aot_process_forked(WasmProcess *self, const WasmProcess *from) {
 // and says which fault it is, if any.
 enum { AOT_INTERPRET = -2 };
 
-// Runs the images' code from the block at t->s.rip, which is `function`, for at most `fuel` blocks:
-// the X86ExitKind, or AOT_INTERPRET; and in *ran how many blocks ran.
-static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
+// Both dispatch paths use the same guest thread and mappings. Keep their translation
+// state across a change of code source, but never across a mapping change or fault.
+static void prepare_context(WasmThread *t, void *state, const IrWasmJump *jumps, uint32_t mask) {
     WasmProcess *self = t->process;
-    const GuestWindow *window = &self->space.paged.view;
     uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
-    if (!t->aot_ctx_valid || t->aot_ctx_live || t->aot_ctx_gen != gen || t->aot_jumps_gen != self->jumps_alloc_gen) {
-        memset(&t->aot_ctx, 0, sizeof(t->aot_ctx));
-        t->aot_ctx.load = (uint32_t)(uintptr_t)window->load;
-        t->aot_ctx.store = (uint32_t)(uintptr_t)window->store;
-        t->aot_ctx.window = (uint32_t)(uintptr_t)window;
-        t->aot_ctx.jumps = (uint32_t)(uintptr_t)self->jumps;
-        t->aot_ctx.jump_mask = self->jump_slots - 1;
+    if (!t->aot_ctx_valid || t->aot_ctx_gen != gen) {
         uint32_t pg = atomic_fetch_add_explicit(&aot.page_gen_seq, 1, memory_order_relaxed) + 1;
         if (!pg) pg = atomic_fetch_add_explicit(&aot.page_gen_seq, 1, memory_order_relaxed) + 1;
-        t->aot_ctx.page_gen = pg;
-        if (self->space.full_64bit) {
-            for (size_t i = 0; i < 8; ++i) {
-                uint64_t b = 0;
-                const uintptr_t *ld = NULL, *st = NULL;
-                if (!wasm_space_high_band_at(&self->space, i, &b, &ld, &st)) break;
-                unsigned slot = (unsigned)((b >> IR_WASM_BAND_SHIFT) & 7);
-                if (!t->aot_ctx.bands[slot].base) {
-                    t->aot_ctx.bands[slot].base = b;
-                    t->aot_ctx.bands[slot].load = (uint32_t)(uintptr_t)ld;
-                    t->aot_ctx.bands[slot].store = (uint32_t)(uintptr_t)st;
-                }
-            }
-        }
-        // Discover the largest strictly contiguous RW arena (store[c] == load[c] != 0 and
-        // host[c+1] == host[c] + 65536) for zero-TLB direct heap/data mapping.
-        uint64_t best_va = 0;
-        uint32_t best_chunks = 0, best_host = 0;
-        if (window->store && window->load && window->shift) {
-            size_t nchunks = (size_t)(window->size >> window->shift);
-            if (nchunks > 65536) nchunks = 65536;
-            size_t c = 0;
-            while (c < nchunks) {
-                uintptr_t h0 = window->store[c];
-                if (!h0 || window->load[c] != h0) {
-                    ++c;
-                    continue;
-                }
-                size_t len = 1;
-                while (c + len < nchunks && len < 16384) {
-                    uintptr_t expect = h0 + (len << IR_WASM_CHUNK_SHIFT);
-                    if (window->store[c + len] != expect || window->load[c + len] != expect) break;
-                    ++len;
-                }
-                if (len > best_chunks) {
-                    best_chunks = (uint32_t)len;
-                    best_va = (uint64_t)c << IR_WASM_CHUNK_SHIFT;
-                    best_host = (uint32_t)h0;
-                }
-                c += len;
-            }
-        }
-        for (size_t s = 0; s < 8; ++s) {
-            if (!t->aot_ctx.bands[s].base || !t->aot_ctx.bands[s].store || !t->aot_ctx.bands[s].load) continue;
-            const uintptr_t *st = (const uintptr_t *)(uintptr_t)t->aot_ctx.bands[s].store;
-            const uintptr_t *ld = (const uintptr_t *)(uintptr_t)t->aot_ctx.bands[s].load;
-            size_t c = 0;
-            while (c < 1024) {
-                uintptr_t h0 = st[c];
-                if (!h0 || ld[c] != h0) {
-                    ++c;
-                    continue;
-                }
-                size_t len = 1;
-                while (c + len < 1024) {
-                    uintptr_t expect = h0 + (len << IR_WASM_CHUNK_SHIFT);
-                    if (st[c + len] != expect || ld[c + len] != expect) break;
-                    ++len;
-                }
-                if (len > best_chunks) {
-                    best_chunks = (uint32_t)len;
-                    best_va = t->aot_ctx.bands[s].base + ((uint64_t)c << IR_WASM_CHUNK_SHIFT);
-                    best_host = (uint32_t)h0;
-                }
-                c += len;
-            }
-        }
-        if (best_chunks > 0) {
-            t->aot_ctx.arena_va = best_va;
-            t->aot_ctx.arena_limit = (best_chunks << IR_WASM_CHUNK_SHIFT) - 16u;
-            t->aot_ctx.arena_delta = best_host - (uint32_t)best_va;
-        }
+        wasm_aot_ctx_prepare(&t->aot_ctx, &self->space, pg);
         t->aot_ctx_gen = gen;
-        t->aot_jumps_gen = self->jumps_alloc_gen;
         t->aot_ctx_valid = 1;
-        t->aot_ctx_live = 0;
     }
-    t->aot_ctx.state = (uint32_t)(uintptr_t)&t->s;
+    t->aot_ctx.state = (uint32_t)(uintptr_t)state;
+    t->aot_ctx.jumps = (uint32_t)(uintptr_t)jumps;
+    t->aot_ctx.jump_mask = mask;
+    t->aot_ctx.cross_depth = 0;
+}
+
+// Run compiled code at t->s.rip (`function`) with the given scheduling budget.
+// Return the X86ExitKind or AOT_INTERPRET and store the fuel used in *ran.
+static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
+    WasmProcess *self = t->process;
+    prepare_context(t, &t->s, self->jumps, self->jump_slots - 1);
+    t->aot_jumps_gen = self->jumps_alloc_gen;
     *ran = 0;
     aot_running = self;
     aot_running_thread = t;
@@ -2019,18 +2078,25 @@ static int aot_run(WasmThread *t, uint32_t function, int fuel, int *ran) {
     aot_running_thread = NULL;
     IrExit exit;
     ir_wasm_exit(&t->aot_ctx, t->s.rip, &exit);
-    if (exit.kind == IR_EXIT_FAULT) return AOT_INTERPRET;
+    if (exit.kind == IR_EXIT_FAULT) {
+        t->aot_ctx_valid = 0;
+        return AOT_INTERPRET;
+    }
     return x86_cpu_exit(&t->s, &exit);
 }
 
 static void aot_finish(void) {
-    if (aot.stats)
+    if (aot.stats) {
         fprintf(stderr, "vmia: aot: %llu blocks run made ahead of time, %llu in the interpreter"
-                        " (calls=%llu cross=%llu access=%llu helpers=%llu ops=%llu)\n",
+                        " (calls=%llu cross=%llu access=%llu helpers=%llu ops=%llu",
                 (unsigned long long)aot.blocks, (unsigned long long)aot.misses,
                 (unsigned long long)aot.calls, (unsigned long long)aot.cross_jumps,
                 (unsigned long long)aot.accesses,
                 (unsigned long long)aot.helpers, (unsigned long long)aot.ops);
+        for (unsigned i = 1; i < MUSL_COUNT; ++i)
+            fprintf(stderr, " %s=%llu", musl_names[i], (unsigned long long)aot.musl_hits[i]);
+        fputs(")\n", stderr);
+    }
 }
 
 // ---- Code ----------------------------------------------------------------------------------------
@@ -2059,12 +2125,348 @@ static int writable(void *ctx, uint64_t pc, size_t len) {
     return 0;
 }
 
+// A private in-memory receipt for one live module. Only the JS embedder that
+// holds the compiled module sees this data. Never read it from a guest image.
+typedef struct {
+    uint64_t pc;
+    uint32_t len;
+    uint32_t entry; // 1 + native tag for the first range of each function
+} JitRange;
+
+typedef struct {
+    uint32_t size, count;
+    unsigned char digest[SHA256_DIGEST_BYTES];
+    JitRange ranges[];
+} JitReceipt;
+
+// Keep in sync with the optional archive eviction pass in vmia.mjs.
+_Static_assert(sizeof(JitReceipt) == 40 && offsetof(JitReceipt, ranges) == 40 &&
+               sizeof(JitRange) == 16 && offsetof(JitRange, entry) == 12, "JIT receipt layout");
+
+static int jit_eligible(WasmProcess *p) {
+    return p && p == worker.first && !is_aarch64(p) && !tls_worker_id && !worker.lazy_head_cap &&
+           !worker.lazy_pending && !p->space.memory.lazy && !aot.off && !aot.profiling &&
+           !aot.live_profile && !aot.image_count;
+}
+
+// Include every run of a superblock, even if its address has no jump-table
+// entry. Remember the containing mappings so a later mprotect/unmap of any
+// run discards all direct links to it.
+static int jit_digest(WasmProcess *p, const JitReceipt *m, uint32_t functions, WasmJitDeps *deps,
+                      unsigned char digest[SHA256_DIGEST_BYTES]) {
+    const GuestMemory *mem = &p->space.memory;
+    Sha256 hash;
+    sha256_init(&hash);
+    sha256_update(&hash, &worker.isa, sizeof worker.isa);
+    sha256_update(&hash, &worker.live_gcache.wasm_flags, sizeof worker.live_gcache.wasm_flags);
+    const IrWasmPaths *paths = &worker.live_gcache.paths;
+    if (paths->capacity) return 0;
+    if (paths->count) {
+        sha256_update(&hash, &paths->count, sizeof paths->count);
+        sha256_update(&hash, worker.path_digest, sizeof worker.path_digest);
+    }
+    sha256_update(&hash, m->ranges, m->count * sizeof(JitRange));
+    uint32_t entries = 0;
+    for (uint32_t i = 0; i < m->count; ++i) {
+        const JitRange *r = &m->ranges[i];
+        size_t index;
+        if (!r->len || r->pc + r->len <= r->pc || !mm_find_region(mem, r->pc, &index)) return 0;
+        const GuestRegion *region = guest_region_at(mem, index);
+        uint64_t start = region->start.value, end = start + region->size;
+        if (r->pc + r->len > end ||
+            (region->permissions & (GUEST_EXEC | GUEST_WRITE | GUEST_SHARED)) != GUEST_EXEC) return 0;
+        if (deps) {
+            uint32_t k = 0;
+            while (k < deps->count && deps->maps[k].start != start) ++k;
+            if (k == deps->count) {
+                if (k == sizeof deps->maps / sizeof deps->maps[0]) return 0;
+                deps->maps[k].start = start;
+                deps->maps[k].end = end;
+                ++deps->count;
+            }
+        }
+        if (r->entry) {
+            if (r->entry != 1u + native_entry(p, r->pc)) return 0;
+            ++entries;
+        }
+        if (guest_memory_ready(mem, r->pc, r->len)) return 0;
+        unsigned char code[512];
+        for (uint32_t off = 0; off < r->len;) {
+            uint32_t n = r->len - off;
+            if (n > sizeof code) n = sizeof code;
+            guest_memory_read(mem, r->pc + off, code, n);
+            sha256_update(&hash, code, n);
+            off += n;
+        }
+    }
+    sha256_final(&hash, digest);
+    return entries == functions;
+}
+
+// Optional L1 admission hints. Only count dispatcher entries, not tail calls
+// between compiled functions. Table indices are local to this instance.
+WASM_EXPORT("vmia_jit_watch") uint32_t *vmia_jit_watch(uint32_t slots) {
+    free(worker.jit_dispatch);
+    worker.jit_dispatch = NULL;
+    worker.jit_slots = 0;
+    if (slots && slots <= WASM_AOT_JUMP_MAX && jit_eligible(worker.first)) {
+        worker.jit_dispatch = calloc(slots, sizeof *worker.jit_dispatch);
+        if (worker.jit_dispatch) worker.jit_slots = slots;
+    }
+    return worker.jit_dispatch;
+}
+
+// Reentered synchronously from aot_jit, before the lifted blocks are freed.
+WASM_EXPORT("vmia_jit_record") JitReceipt *vmia_jit_record(uint32_t functions) {
+    const WasmAotGlobalCache *gc = &worker.live_gcache;
+    if (!jit_eligible(gc->emitter) || !functions || functions != gc->emitting_count) return NULL;
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < functions; ++i) {
+        const IrBlock *b = &gc->emitting[i];
+        if (!b->nranges || b->pc != b->ranges[0].pc || b->compat ||
+            (b->term.kind == IR_TERM_TRAP && b->term.trap == IR_TRAP_FETCH)) return NULL;
+        count += b->nranges;
+    }
+    uint32_t size = sizeof(JitReceipt) + count * sizeof(JitRange);
+    JitReceipt *m = malloc(size);
+    if (!m) return NULL;
+    m->size = size;
+    m->count = count;
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < functions; ++i) {
+        const IrBlock *b = &gc->emitting[i];
+        for (uint32_t j = 0; j < b->nranges; ++j)
+            m->ranges[k++] = (JitRange){b->ranges[j].pc, b->ranges[j].len, j ? 0u : 1u + b->native_fn};
+    }
+    if (jit_digest(gc->emitter, m, functions, NULL, m->digest)) return m;
+    free(m);
+    return NULL;
+}
+
+static int jit_receipt_valid(const JitReceipt *m, uint32_t size, uint32_t functions) {
+    return functions && functions <= WASM_AOT_SUPER_MAX_BLOCKS && size >= sizeof *m && m->size == size &&
+           m->count <= functions * IR_BLOCK_RANGES && size == sizeof *m + m->count * sizeof(JitRange);
+}
+
+// A separate PC index for the first process. A deferred module number is
+// never a callable table slot. A compiled jump to a missing target returns
+// to the dispatcher, which can then request the module from the embedder.
+typedef struct {
+    uint64_t pc;
+    uint32_t module;
+} DeferredEntry;
+
+typedef struct DeferredJit {
+    uint32_t mask, remaining, modules;
+    unsigned char tried[2048];
+    DeferredEntry entries[];
+} DeferredJit;
+
+WASM_EXPORT("vmia_jit_plan") int vmia_jit_plan(uint32_t functions, uint32_t modules) {
+    free(worker.deferred);
+    worker.deferred = NULL;
+    if (!functions || functions > WASM_AOT_JUMP_MAX || !modules || modules > 2048 ||
+        !jit_eligible(worker.first)) return 0;
+    uint32_t cap = 2;
+    while (cap < 2 * functions) cap *= 2;
+    DeferredJit *d = calloc(1, sizeof *d + cap * sizeof(DeferredEntry));
+    if (!d) return 0;
+    d->mask = cap - 1u;
+    d->remaining = functions;
+    d->modules = modules;
+    worker.deferred = d;
+    return 1;
+}
+
+// Index only addresses. Full validation takes place at first use, including
+// after a mapping change. Newer modules win ties for the same guest PC.
+WASM_EXPORT("vmia_jit_queue") int vmia_jit_queue(const JitReceipt *m, uint32_t size, uint32_t functions,
+                                                 uint32_t module) {
+    DeferredJit *d = worker.deferred;
+    if (!d || !module || module > d->modules || functions > d->remaining ||
+        !jit_receipt_valid(m, size, functions)) return 0;
+    uint32_t entries = 0;
+    for (uint32_t i = 0; i < m->count; ++i) entries += m->ranges[i].entry != 0;
+    if (entries != functions) return 0;
+    d->remaining -= functions;
+    for (uint32_t i = 0; i < m->count; ++i) {
+        if (!m->ranges[i].entry) continue;
+        uint64_t pc = m->ranges[i].pc;
+        uint32_t slot = ir_wasm_jump_slot(pc, d->mask);
+        while (d->entries[slot].module && d->entries[slot].pc != pc) slot = (slot + 1) & d->mask;
+        d->entries[slot] = (DeferredEntry){pc, module};
+    }
+    return 1;
+}
+
+static uint32_t jit_on_miss(WasmProcess *p, uint64_t pc) {
+    DeferredJit *d = worker.deferred;
+    uint32_t slot = ir_wasm_jump_slot(pc, d->mask);
+    while (d->entries[slot].module) {
+        uint32_t module = d->entries[slot].module;
+        if (d->entries[slot].pc == pc) {
+            if (d->tried[module - 1]) break;
+            d->tried[module - 1] = 1;
+            // Synchronous re-entry through vmia_jit_replay. Failure leaves
+            // this PC to normal interpretation and hot compilation.
+            if (wasm_aot_jit_import(NULL, module, 0)) return wasm_aot_jumps_lookup(&p->live_jumps, pc);
+            break;
+        }
+        slot = (slot + 1) & d->mask;
+    }
+    return 0;
+}
+
+
+// Request a fresh table binding only after validating the entire module
+// against current memory, never installing a partial match.
+WASM_EXPORT("vmia_jit_replay") int vmia_jit_replay(const JitReceipt *m, uint32_t size, uint32_t functions) {
+    WasmProcess *p = worker.first;
+    if (!jit_eligible(p) || !jit_receipt_valid(m, size, functions)) return 0;
+    WasmAotJumps *jumps = &p->live_jumps;
+    WasmJitDeps deps = jumps->deps ? *jumps->deps : (WasmJitDeps){0};
+    unsigned char digest[SHA256_DIGEST_BYTES];
+    if (!jit_digest(p, m, functions, &deps, digest) || memcmp(m->digest, digest, sizeof digest)) return 0;
+    if (!jumps->deps && !(jumps->deps = calloc(1, sizeof *jumps->deps))) return 0;
+    uint32_t base = wasm_aot_jit_import(NULL, 0, functions);
+    if (!base) return 0;
+    for (uint32_t i = 0; i < m->count; ++i)
+        if (m->ranges[i].entry) wasm_aot_jumps_put(jumps, m->ranges[i].pc, base++);
+    if (!jumps->entries) return 0;
+    *jumps->deps = deps;
+    p->live_aot.compiled_blocks += functions;
+    ++aot.loaded;
+    return 1;
+}
+
 // Core changed what is mapped, or its permissions (core/task/exec_hooks.h): the kept blocks are
 // compared with their code again before they run (arch/ir/ir_cache.h).
 static void invalidate(void *backend, uint64_t start, size_t size) {
     WasmProcess *self = (WasmProcess *)backend;
+    if ((!start && !size) || (start < self->musl_text + worker.musl.size && start + size > self->musl_text))
+        self->musl_text = 0;
     if (start || size) wasm_aot_jumps_invalidate_range(&self->live_jumps, start, size);
     atomic_fetch_add_explicit(&self->generation, 1, memory_order_release);
+}
+
+// Compare the whole text, not just the symbol's name or entry stub. Only
+// immutable private code qualifies. A reused module must pass this test too.
+static WasmMuslFn musl_entry(WasmProcess *self, uint64_t pc) {
+    const MuslEntries *d = &worker.musl;
+    const GuestMemory *mm = &self->space.memory;
+    for (unsigned k = d->first[(pc >> 4) & 255]; k; k = d->next[k - 1]) {
+        unsigned i = k - 1;
+        if (pc <= d->entries[i].off) continue;
+        uint64_t base = pc - d->entries[i].off;
+        if (base & 4095) continue;
+        if (self->musl_text == base) return d->entries[i].native_fn;
+        size_t idx;
+        if (!mm_find_region(mm, base, &idx)) continue;
+        const GuestRegion *r = guest_region_at(mm, idx);
+        if (r->start.value != base || r->size < d->size ||
+            (r->permissions & (GUEST_EXEC | GUEST_WRITE | GUEST_SHARED)) != GUEST_EXEC) continue;
+        if (guest_memory_ready(mm, base, d->size) || worker.lazy_pending) return 0;
+        size_t off = 0;
+        while (off < d->size) {
+            size_t n = guest_memory_piece(mm, base + off, d->size - off);
+            if (!n || memcmp(guest_memory_data(mm, base + off), d->text + off, n)) break;
+            off += n;
+        }
+        if (off != d->size) continue;
+        self->musl_text = base;
+        return d->entries[i].native_fn;
+    }
+    return 0;
+}
+
+// Only commit after resolving every input and validating the whole output.
+static int musl_write(WasmMuslMemory mem, uint64_t sp, uint64_t dst, const void *data, size_t count) {
+    if (count > 4096 - (dst & 4095) || dst - sp < 8 || sp - dst < count ||
+        guest_memory_prefix(mem.mm, (GuestAddress){dst}, count, GUEST_WRITE) != count ||
+        guest_memory_ready(mem.mm, dst, count) || *mem.pending) return 0;
+    guest_memory_write(mem.mm, dst, data, count);
+    return 1;
+}
+
+static int musl_call(WasmProcess *self, X86CpuState *s, uint64_t pc) {
+    if (s->compat || tls_worker_id != 0) return 0;
+    WasmMuslFn fn = musl_entry(self, pc);
+    if (!fn) return 0;
+    WasmMuslMemory mem = {&self->space.memory, &worker.lazy_pending, self->musl_inputs};
+    uint64_t a = s->gpr[7], b = s->gpr[6], c = s->gpr[2], sp = s->gpr[4], ret;
+    if ((sp & 4095) > 4088) return 0;
+    uintptr_t stack = wasm_direct_span(mem.mm, sp, 8, GUEST_WINDOW_PAGE_READ);
+    if (stack) ret = rd_u64((const unsigned char *)stack);
+    else if (guest_copy_in(mem.mm, sp, &ret, 8) || worker.lazy_pending) return 0;
+    uint64_t result;
+    switch (fn) {
+    case MUSL_STRTOF: case MUSL_STRTOD: case MUSL_STRTOL: case MUSL_STRTOUL: {
+        int fp = fn == MUSL_STRTOF || fn == MUSL_STRTOD;
+        if (fp && (rd_u16(s->fx + X86_FX_FCW) != 0x037f || s->fx[4] ||
+                   (rd_u32(s->fx + X86_FX_MXCSR) & ~63u) != 0x1f80)) return 0;
+        WasmNumber number;
+        if (!wasm_musl_number(mem, fn, a, (unsigned)c, &number)) return 0;
+        uint64_t stop = a + number.used;
+        if (b && !musl_write(mem, sp, b, &stop, sizeof stop)) return 0;
+        if (fp) {
+            memset(s->fx + X86_FX_XMM, 0, 16);
+            memcpy(s->fx + X86_FX_XMM, &number.bits, sizeof number.bits);
+            if (number.inexact) s->fx[X86_FX_FSW] |= 0x20; // x87 precision flag
+        } else s->gpr[0] = number.bits;
+        break;
+    }
+    case MUSL_STRCMP: case MUSL_STRNCMP: case MUSL_STRCHR:
+        if (!wasm_musl_string(mem, fn, a, b, c, &result)) return 0;
+        s->gpr[0] = result;
+        break;
+    case MUSL_SIN: case MUSL_COS: case MUSL_SQRT: {
+        int inexact;
+        if ((rd_u32(s->fx + X86_FX_MXCSR) & ~63u) != 0x1f80 ||
+            !wasm_musl_math(fn, rd_u64(s->fx + X86_FX_XMM), &result, &inexact)) return 0;
+        memcpy(s->fx + X86_FX_XMM, &result, sizeof result);
+        if (inexact) s->fx[X86_FX_MXCSR] |= 0x20;
+        break;
+    }
+    case MUSL_SSCANF: {
+        if (s->gpr[0] & 255) return 0;
+        uint64_t args[] = {c, s->gpr[1], s->gpr[8], s->gpr[9]};
+        unsigned assigned = wasm_musl_scan(mem, a, b, args, sp);
+        if (!assigned) return 0;
+        s->gpr[0] = assigned;
+        break;
+    }
+    case MUSL_SNPRINTF: {
+        if (b > INT32_MAX || (s->gpr[0] & 255)) return 0;
+        uint64_t args[] = {s->gpr[1], s->gpr[8], s->gpr[9]};
+        unsigned char out[WASM_FORMAT_LIMIT];
+        size_t len;
+        if (!wasm_musl_format(mem, c, args, out, &len)) return 0;
+        if (b) {
+            size_t n = b > len ? len : (size_t)b - 1;
+            out[n] = 0;
+            if (!musl_write(mem, sp, a, out, n + 1)) return 0;
+        }
+        s->gpr[0] = len;
+        break;
+    }
+    default: {
+        // The existing portable memory helpers serve both compilers.
+        static const uint8_t memory_kind[MUSL_COUNT] = {
+            [MUSL_MEMCPY] = IR_NATIVE_MEMCPY, [MUSL_MEMMOVE] = IR_NATIVE_MEMMOVE,
+            [MUSL_MEMSET] = IR_NATIVE_MEMSET, [MUSL_MEMCMP] = IR_NATIVE_MEMCMP,
+            [MUSL_MEMCHR] = IR_NATIVE_MEMCHR, [MUSL_STRLEN] = IR_NATIVE_STRLEN,
+            [MUSL_WCSLEN] = IR_NATIVE_WCSLEN,
+        };
+        if (fn >= MUSL_COUNT || !memory_kind[fn] ||
+            !wasm_memory_eval(mem, memory_kind[fn], a, b, c, 4, &result)) return 0;
+        s->gpr[0] = result;
+        break;
+    }
+    }
+    s->gpr[4] = sp + 8;
+    s->rip = ret;
+    if (aot.stats) ++aot.musl_hits[fn];
+    return 1;
 }
 
 static void no_op(void *backend) { (void)backend; }
@@ -2072,9 +2474,16 @@ static void no_op(void *backend) { (void)backend; }
 static const ExecHooks exec_hooks = {.invalidate = invalidate, .host_block = no_op, .host_unblock = no_op};
 
 static int lift(void *ctx, IrBlock *b, uint64_t pc) {
-    X86LiftSource source = {ctx, fetch};
+    WasmDecodeWindow window = {.ctx = ctx, .read = fetch};
+    X86LiftSource source = {&window, wasm_decode_fetch};
     X86LiftOptions options = {.policy = &worker.isa, .superblock = 1};
     if (x86_lift_block(b, pc, &source, &options) || worker.lazy_pending) return -1;
+    // Keep verified entries visible to the dispatcher even when reached in the
+    // middle of an interpreter chain. The live compiler uses this same lift.
+    if (!aot.off && !aot.profiling && tls_worker_id == 0) {
+        b->native_fn = native_entry(ctx, pc);
+        if (worker.lazy_pending) return -1;
+    }
     // The profile has where each run of its code starts: where a block of the image (made
     // ahead of time, one block a run) would.
     if (aot.profiling && !aot.jit_threshold) {
@@ -2086,7 +2495,8 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
 }
 
 static int lift_compat(void *ctx, IrBlock *b, uint64_t pc) {
-    X86LiftSource source = {ctx, fetch};
+    WasmDecodeWindow window = {.ctx = ctx, .read = fetch};
+    X86LiftSource source = {&window, wasm_decode_fetch};
     X86LiftOptions options = {.policy = &worker.isa, .superblock = 1, .compat = 1};
     if (x86_lift_block(b, pc, &source, &options) || worker.lazy_pending) return -1;
     if (aot.profiling && !aot.jit_threshold) {
@@ -2114,7 +2524,15 @@ static const IrInterpCode *block_at(WasmProcess *self, uint64_t pc, int compat) 
     IrCache *c = (wid > 0 && wid < MAX_WASM_WORKERS && worker.helper_cache_ready[wid])
                      ? &worker.helper_caches[wid]
                      : &worker.cache;
-    return ir_cache_block(c, &host, pc);
+    uint64_t before = c->lifts;
+    const IrInterpCode *code = ir_cache_block(c, &host, pc);
+    if (wid == 0 && code && c->aged && c->lifts != before) {
+        // Leave half a GiB of address space for guest mappings, stacks and
+        // the translator. Reclaim excess generations on subsequent misses.
+        int low_memory = __builtin_wasm_memory_size(0) >= 57344;
+        c->budget = wasm_cache_budget(&worker.cache_pressure, c->budget, host.owner, pc, low_memory);
+    }
+    return code;
 }
 
 // The interpreter's way past its direct path (IrMemory): an access the window's tables do not allow
@@ -2356,10 +2774,44 @@ static int safe_point(WasmThread *t, const int fault[2], uint64_t address) {
     return -1;
 }
 
-// KernelSchedRun: one slice of the thread.
+// A hot seed was usually just interpreted. The JIT optimizes its own
+// mutable copy, never the prepared block or a pointer into its arrays.
+static int lift_live_block(void *ctx, IrBlock *b, uint64_t pc) {
+    WasmProcess *self = ctx;
+    const IrCacheHost host = {.guest = &x86_ir_guest, .generation = &self->generation, .owner = self->serial};
+    const IrBlock *src = ir_cache_readonly(&worker.cache, &host, pc);
+    if (!src || src->compat || !src->nops || !src->ninsns) return lift(ctx, b, pc);
+    IrOp *ops = malloc(src->nops * sizeof *ops);
+    uint64_t *pcs = malloc(src->ninsns * sizeof *pcs);
+    if (!ops || !pcs) {
+        free(ops);
+        free(pcs);
+        return -1;
+    }
+    *b = *src;
+    b->ops = memcpy(ops, src->ops, src->nops * sizeof *ops);
+    b->insn_pc = memcpy(pcs, src->insn_pc, src->ninsns * sizeof *pcs);
+    b->op_cap = b->nops;
+    b->insn_cap = b->ninsns;
+    b->native_fn = native_entry(self, pc);
+    return worker.lazy_pending ? -1 : 0;
+}
+
+// Train offline code on the live compiler's selected paths. A superblock
+// can include several discontinuous runs; the offline lifter needs them all.
+static int lift_live(void *ctx, IrBlock *b, uint64_t pc) {
+    int rc = lift_live_block(ctx, b, pc);
+    if (!rc && aot.live_profile) {
+        aot_mt_lock();
+        for (uint32_t r = 0; r < b->nranges; ++r) profile_block(ctx, b->ranges[r].pc, 0);
+        aot_mt_unlock();
+    }
+    return rc;
+}
+
 static const WasmAotLiftOps x86_live_lift_ops = {
     .guest = &x86_ir_guest,
-    .lift = lift,
+    .lift = lift_live,
     .writable = writable,
     .fetch = fetch,
     .align_mask = 0u,
@@ -2377,19 +2829,12 @@ static WasmAotLiftOps a64_live_lift_ops(void) {
 static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int fault_out[2], uint64_t *fault_addr_out) {
     WasmProcess *self = t->process;
     int a64 = is_aarch64(self);
-    const GuestWindow *window = &self->space.paged.view;
-    uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
-    if (!t->aot_ctx_valid || !t->aot_ctx_live || t->aot_ctx_gen != gen || t->aot_jumps_gen != self->live_jumps.alloc_gen) {
-        wasm_aot_ctx_prepare(&t->aot_ctx, a64 ? wasm_dual_a64_cpu_state(t->a64) : (void *)&t->s, window,
-                             self->live_jumps.entries, self->live_jumps.mask, gen, self->serial);
-        t->aot_ctx_gen = gen;
-        t->aot_jumps_gen = self->live_jumps.alloc_gen;
-        t->aot_ctx_valid = 1;
-        t->aot_ctx_live = 1;
-    }
+    prepare_context(t, a64 ? wasm_dual_a64_cpu_state(t->a64) : (void *)&t->s,
+                    self->live_jumps.entries, self->live_jumps.mask);
     t->aot_ctx.fuel = fuel;
-    t->aot_ctx.cross_depth = 0;
     if (aot.stats && tls_worker_id == 0) ++aot.calls;
+    if (fn < worker.jit_slots && self == worker.first && worker.jit_dispatch[fn] != UINT32_MAX)
+        ++worker.jit_dispatch[fn];
     aot_running = self;
     aot_running_thread = t;
     wasm_aot_call(fn, &t->aot_ctx, fuel);
@@ -2457,6 +2902,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             if (worker.lazy_pending) break;
         } else if (!aot.off && !compat && tls_worker_id == 0 && !aot.profiling) {
             uint32_t live_fn = wasm_aot_jumps_lookup(&self->live_jumps, cur_pc);
+            if (!live_fn && worker.deferred && self == worker.first && !a64)
+                live_fn = jit_on_miss(self, cur_pc);
             if (live_fn) {
                 int ran = 1;
                 kind = live_aot_run(t, live_fn, WASM_AOT_SLICE_BLOCKS, &ran, a64_fault, &a64_fault_addr);
@@ -2506,23 +2953,26 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                             ro = 0;
                             break;
                         }
-                    if (ro) ir_interp_link(&t->interp, pc, code);
+                    if (ro && !code->block->native_fn) ir_interp_link(&t->interp, pc, code);
                 }
             }
             int chain_fuel = SLICE_BLOCKS - blocks;
             int live_eligible = !aot.off && !compat && tls_worker_id == 0 && !aot.profiling;
-            if (((aot.profiling && aot.jit_threshold) || live_eligible) && chain_fuel > 16) chain_fuel = 16;
+            if (((aot.profiling && aot.jit_threshold) || live_eligible) && chain_fuel > WASM_AOT_CHAIN)
+                chain_fuel = WASM_AOT_CHAIN;
+            uint64_t path[WASM_AOT_CHAIN];
             IrExit exit;
             int ran = 1;
             kind = ir_interp_exec_chain(&t->interp, code, a64 ? wasm_dual_a64_cpu_state(t->a64) : (void *)&t->s,
-                                        &memory, &exit, chain_fuel, &ran);
-            if (live_eligible) {
+                                        &memory, &exit, chain_fuel, &ran, live_eligible ? path : NULL);
+            if (live_eligible && !kind) {
                 uint64_t hit_serial = self->serial ^ ((uint64_t)self->live_jumps.alloc_gen << 24) ^ ((uint64_t)a64 << 62);
-                uint32_t hits = wasm_aot_hit_bump(&worker.live_hits, hit_serial, pc, a64 ? 3u : 0u);
-                if (hits == WASM_AOT_JIT_THRESHOLD || hits == WASM_AOT_JIT_FLUSH_THRESHOLD) {
+                wasm_aot_record_path(&worker.live_hits, hit_serial, path, ran, &exit);
+                int action = wasm_aot_visit(&self->live_aot, &worker.live_hits, hit_serial, pc, a64 ? 2u : 0u, ran);
+                if (action != WASM_JIT_WAIT) {
                     WasmAotLiftOps ops = a64 ? a64_live_lift_ops() : x86_live_lift_ops;
-                    wasm_aot_live_compile_hot(&self->live_jumps, &self->live_aot, &worker.live_gcache, self, &ops, pc,
-                                              hits == WASM_AOT_JIT_FLUSH_THRESHOLD, &aot.loaded, NULL);
+                    wasm_aot_live_compile_hot(&self->live_jumps, &self->live_aot, &worker.live_gcache, self, &ops,
+                                              &worker.live_hits, hit_serial, pc, action == WASM_JIT_FLUSH, &aot.loaded, NULL);
                 }
             }
             if (!a64 && tls_worker_id == 0 && aot.profiling && kind == 0 && exit.kind == IR_EXIT_JUMP && ran == 1 &&
@@ -2721,6 +3171,8 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     (void)context;
     WasmThread *t = thread_of(task);
     WasmProcess *self = t->process;
+    self->musl_text = 0;
+    if (self == worker.first && worker.deferred) vmia_jit_plan(0, 0);
     wasm_aot_jumps_clear(&self->live_jumps);
     wasm_space_reset(&self->space);
     if (self->fork_lazy) {
@@ -2996,6 +3448,7 @@ static int in_image(const void *contents, uint64_t length) {
 WASM_EXPORT("vmia_alloc") void *vmia_alloc(size_t size) { return malloc(size ? size : 1); }
 WASM_EXPORT("vmia_free") void vmia_free(void *pointer) { free(pointer); }
 
+WASM_IMPORT("image_sha256") int wasm_image_sha256(const unsigned char *bytes, size_t size, unsigned char digest[32]);
 WASM_IMPORT("image_read") int32_t wasm_image_read_import(uint64_t offset, uint32_t length, void *dst);
 
 static int wasm_image_range_read_cb(void *ctx, uint64_t offset, size_t length, void *out) {
@@ -3099,6 +3552,7 @@ static const char *mount_file_systems(WasmProcess *self) {
     if (!image) return "no such image: the embedder registers it first (vmia_image)";
     if (image->bytes) {
         if (kernel_imagefs_init(&worker.image, image->bytes, image->size)) return "the image is not an ELFROOT pack";
+        worker.image.hash_pack = wasm_image_sha256;
     } else {
         KernelImageSource src;
         kernel_image_block_cache_init(&worker.image_cache, (uint64_t)image->size, 1024u * 1024u,
@@ -3107,6 +3561,7 @@ static const char *mount_file_systems(WasmProcess *self) {
         if (kernel_imagefs_open(&worker.image, &src)) return "the lazy image is not an ELFROOT pack";
     }
     if (kernel_files_init(&self->kernel_files, &self->files, GUEST_X86_64, NULL)) return "no memory for the files";
+    musl_init(&worker.musl, &worker.image);
     const KernelGpuDriverBlobs gpu_blobs = {
         .egl_bytes = vmia_guest_egl_so,
         .egl_size = vmia_guest_egl_so_size,
@@ -3488,6 +3943,27 @@ static int wasm_restore_thread_cb(KernelSnapshotRestore *restore, const KernelSn
     return 0;
 }
 
+// Match only windows the recorder can produce. An address alone cannot
+// identify restored executable bytes. Never force lazy pages in at restore.
+static int restored_window_matches(const GuestMemory *mem, const GuestRegion *reg, const ShadowShareRegionKey *key) {
+    if (mem->lazy || (reg->permissions & GUEST_SHARED) || key->kind != SHADOW_SHARE_CONTENT) return 0;
+    uint64_t start;
+    size_t size;
+    profile_window(reg, key->start, &start, &size);
+    if (key->start != start || key->origin != start || key->end != start + size || key->identity[0] != size ||
+        guest_memory_ready(mem, start, size) || worker.lazy_pending)
+        return 0;
+    unsigned char *copy = malloc(size);
+    if (!copy) return 0;
+    guest_memory_read(mem, start, copy, size);
+    ShadowContentIdentity content = {.size = size};
+    if (!wasm_image_sha256(copy, size, content.sha256)) sha256(copy, size, content.sha256);
+    free(copy);
+    ShadowShareRegionKey actual = shadow_share_content_key(&content, start, size, 0);
+    actual.identity[5] = key->identity[5];
+    return !memcmp(actual.identity, key->identity, sizeof(actual.identity));
+}
+
 static void aot_attach_restored(WasmProcess *self) {
     if (aot.off || !aot.image_count) return;
     const GuestMemory *mem = &self->space.memory;
@@ -3500,11 +3976,15 @@ static void aot_attach_restored(WasmProcess *self) {
             if (im->retired || !im->fingerprint) continue;
             for (uint32_t j = 0; j < im->image.header->region_count; ++j) {
                 const ShadowShareRegionKey *k = &im->image.regions[j];
-                if (k->start != start || k->end != end) continue;
+                if (k->start < start || k->start >= end || k->end > end || k->end <= k->start) continue;
                 int dup = 0;
-                for (size_t m = 0; m < self->aot_map_count; ++m)
-                    if (self->aot_maps[m].key.start == start && self->aot_maps[m].key.end == end) dup = 1;
-                if (dup) break;
+                for (size_t m = 0; m < self->aot_map_count; ++m) {
+                    const ShadowShareRegionKey *mapped = &self->aot_maps[m].key;
+                    if (mapped->start < k->end && mapped->end > k->start && mapped->identity[5] == k->identity[5])
+                        dup = 1;
+                }
+                if (dup) continue;
+                if ((k->start != start || k->end != end) && !restored_window_matches(mem, &reg, k)) continue;
                 if (self->aot_map_count == self->aot_map_capacity) {
                     size_t cap = self->aot_map_capacity ? self->aot_map_capacity * 2 : 8;
                     AotMapping *grown = realloc(self->aot_maps, cap * sizeof(*grown));
@@ -3516,7 +3996,6 @@ static void aot_attach_restored(WasmProcess *self) {
                     .key = *k,
                     .generation = aot.generation - 1,
                 };
-                break;
             }
         }
     }
@@ -3806,7 +4285,7 @@ int instance_start(const RunSpec *spec) {
     kernel_sched_init(&worker.sched, &sched_host, run_slice, NULL);
     kernel_wake_use_sched(&worker.instance.wake, &worker.sched);
 
-    if (ir_cache_init(&worker.cache, CACHE_BITS, CACHE_BUDGET)) return fail("no memory for the block cache");
+    if (ir_cache_init(&worker.cache, CACHE_BITS, WASM_CACHE_MIN)) return fail("no memory for the block cache");
     if (spec->gpu != RUN_GPU_OFF) {
         int want_force = spec->gpu == RUN_GPU_ON;
         if (want_force || wasm_gl_available() || wasm_vk_available()) {
@@ -3914,6 +4393,13 @@ int instance_start(const RunSpec *spec) {
     self->live_threads = 1;
     kernel_task_link(&self->main_thread.task);
     kernel_sched_add(&worker.sched, &self->main_thread.sched, &self->main_thread.task);
+#ifdef __wasm_atomics__
+    // Only worker 0 can compile and run live translations. Keep the initial
+    // thread there before publishing the runnable queue to helpers. Forked
+    // processes and additional guest threads remain eligible for any worker.
+    if (!aot.off && !aot.profiling && !aot.image_count && !self->main_thread.s.compat)
+        self->main_thread.sched.pin_worker0 = 1;
+#endif
     kernel_mutex_lock(&worker.mt_lock);
     atomic_store_explicit(&worker.mt_ready, 1, memory_order_release);
     kernel_cond_broadcast(&worker.mt_start_cond);
@@ -4084,6 +4570,7 @@ const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes
 static const DebugOptionInfo wasm_debug_options[] = {
     {"aot", "off|stats", "off: run every block in the interpreter, none of the code made ahead of time (vmia_aot_index); stats: say on stderr how many blocks ran in each"},
     {"aot-profile", NULL, "record which blocks of which files the interpreter ran that no image made ahead of time has, for vmia-aot-build (vmia_aot_profile)"},
+    {"aot-profile-hot", NULL, "record paths selected by the live x86-64 JIT for vmia-aot-build"},
     {"aot-jit", "[N]", "record hot blocks after N interpreter executions (default 16), including anonymous executable pages"},
     {"core-layout", NULL, "use 47-bit core address layout (MM_ARENA..MM_ARENA_END) for 64-bit snapshot compatibility"},
     {"wayland", NULL, "with --gui: trace the display's Wayland requests on stderr"},

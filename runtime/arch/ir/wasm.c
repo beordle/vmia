@@ -102,6 +102,17 @@ enum {
     OP_PREFIX_SIMD = 0xfd,
     V_LOAD = 0x00, V_STORE = 0x0b, V_CONST = 0x0c, V_SHUFFLE = 0x0d, V_SWIZZLE = 0x0e, V_I64X2_SPLAT = 0x12, V_I64X2_EXTRACT_LANE = 0x1d,
     V_I64X2_REPLACE_LANE = 0x1e, V_NOT = 0x4d, V_AND = 0x4e, V_ANDNOT = 0x4f, V_OR = 0x50, V_XOR = 0x51,
+    V_F32X4_EQ = 0x41, V_F64X2_EQ = 0x47, V_I32X4_BITMASK = 0xa4, V_I64X2_BITMASK = 0xc4,
+    V_LOAD32_SPLAT = 0x09, V_STORE32_LANE = 0x5a, V_F32X4_ABS = 0xe0, V_F32X4_ADD = 0xe4,
+    V_LOAD64_SPLAT = 0x0a, V_STORE64_LANE = 0x5b, V_F64X2_ABS = 0xec, V_F64X2_ADD = 0xf0,
+    V_I32X4_LT_S = 0x39, V_I32X4_GT_S = 0x3b, V_I32X4_GE_S = 0x3f, V_I32X4_ALL_TRUE = 0xa3,
+    V_I64X2_GT_S = 0xd9, V_I64X2_GE_S = 0xdb, V_I64X2_ALL_TRUE = 0xc3,
+    V_LOAD64_ZERO = 0x5d, V_F32X4_EXTRACT_LANE = 0x1f, V_F64X2_EXTRACT_LANE = 0x21,
+    V_F32X4_DEMOTE_F64X2_ZERO = 0x5e, V_F64X2_PROMOTE_LOW_F32X4 = 0x5f,
+    V_F32X4_NEAREST = 0x6a, V_F64X2_NEAREST = 0x94, V_F32X4_SQRT = 0xe3, V_F64X2_SQRT = 0xef,
+    V_F32X4_MUL = 0xe6, V_F64X2_MUL = 0xf2,
+    V_I32X4_TRUNC_SAT_F32X4_S = 0xf8, V_F32X4_CONVERT_I32X4_S = 0xfa,
+    V_I32X4_TRUNC_SAT_F64X2_S_ZERO = 0xfc, V_F64X2_CONVERT_LOW_I32X4_S = 0xfe,
     V_BITSELECT = 0x52, V_ANY_TRUE = 0x53, V_I8X16_BITMASK = 0x64, V_I64X2_LT_S = 0xd8,
 };
 
@@ -123,13 +134,13 @@ static const unsigned lane_shr_u[4] = {0x6d, 0x8d, 0xad, 0xcd};
 enum {
     FN_HELPER = 0, FN_OP = 1, FN_ACCESS = 2, IMPORTED_FUNCTIONS = 3,
     TYPE_BLOCK = 0, TYPE_HELPER = 1, TYPE_OP = 2, TYPE_ACCESS = 3, TYPE_LEAVE = 4, TYPE_INTERNAL = 5,
-    TYPE_PC_LOOKUP = 6,
+    TYPE_PC_LOOKUP = 6, TYPE_FLUSH = 7,
 };
 
 // ---- A block's function --------------------------------------------------------------------------------
 
 enum { L_CONTEXT = 0, L_FUEL = 1 };
-enum { TEMP32 = 4, TEMP64 = 8, TEMP128 = 2, STATE_CACHE = 32, HOT_REGS = 8, LOOP_HOT_REGS = 20,
+enum { TEMP32 = 4, TEMP64 = 8, TEMP128 = 3, STATE_CACHE = 32, HOT_REGS = 8, LOOP_HOT_REGS = 20,
        HOT_TOTAL = HOT_REGS + LOOP_HOT_REGS, DEF_SLOTS = 16, TRACE_MAX = 8,
        CFG_MAX = 8, CFG_MAX_OPS = 256, ADDR_CACHE = 4 };
 
@@ -165,10 +176,13 @@ typedef struct {
 
 typedef struct {
     Buffer *b;
+    size_t set_at, set_end;
+    uint32_t set_local;
     const IrBlock *block;
     const IrBlock *const *blocks; // the module's, sorted by pc (`order`)
     const uint32_t *order;
     size_t count;
+    const uint16_t *cold; // one-based recovery lists indexed by exit, NULL for eager blocks
     uint32_t *local; // each operation's value's local
     uint32_t state, load, store, slot, off; // locals: the state, the window's tables, host_address's
     uint32_t t32[TEMP32], t64[TEMP64], t128[TEMP128];
@@ -177,8 +191,11 @@ typedef struct {
     uint32_t hot_loc[HOT_TOTAL];
     uint32_t nhot, mod_nhot, hot_dirty, loop_hot_mask;
     int self_loop;
-    int tight_loop; // self_loop with fuel exit hoisted outside OP_LOOP
+    int charge_at_latch; // loop decrements fuel after the body instead of before it
     int spin_loop;  // spin-wait loop (PAUSE/YIELD/WFE or read-only wait): accelerate fuel burn
+    IrWasmPaths *paths;
+    uint32_t side_op; // one-based IR_EXIT_IF index for a profiled side exit
+    int access_template;
     int cross_tail; // allow cross-module return_call_indirect via shared table 0 (non-WebKit hosts)
     StateSlot state_cache[STATE_CACHE];
     uint32_t state_n;
@@ -244,12 +261,22 @@ static void op_simd(Fn *f, unsigned code) {
     uleb(f->b, code);
 }
 static void get(Fn *f, uint32_t local) {
+    // An adjacent local.set x; local.get x is exactly local.tee x. Track the
+    // instruction boundary, never pattern-match bytes inside an immediate.
+    if (f->set_end && f->set_end == f->b->size && f->set_local == local && !f->b->failed) {
+        f->b->bytes[f->set_at] = OP_LOCAL_TEE;
+        f->set_end = 0;
+        return;
+    }
     op(f, OP_LOCAL_GET);
     uleb(f->b, local);
 }
 static void set(Fn *f, uint32_t local) {
+    f->set_at = f->b->size;
+    f->set_local = local;
     op(f, OP_LOCAL_SET);
     uleb(f->b, local);
+    f->set_end = f->b->size;
 }
 static void tee(Fn *f, uint32_t local) {
     op(f, OP_LOCAL_TEE);
@@ -613,9 +640,14 @@ static uint64_t exit_word(IrExitKind kind, unsigned code, unsigned hint, unsigne
     return (uint64_t)kind | (uint64_t)code << 8 | (uint64_t)hint << 16 | (uint64_t)flags << 24 | (uint64_t)insn << 32;
 }
 
+// Private helpers follow the public entries, then internal block bodies and PC lookup.
+enum { COMMON_HELPERS = 3, HOT_HELPERS = COMMON_HELPERS + 2, STORE_DELTA = 4 };
 static uint32_t fn_leave(const Fn *f) { return IMPORTED_FUNCTIONS + (uint32_t)f->count; }
-static uint32_t fn_mem_slow(const Fn *f) { return IMPORTED_FUNCTIONS + (uint32_t)f->count + 1; }
-static uint32_t fn_stack_slow(const Fn *f) { return IMPORTED_FUNCTIONS + (uint32_t)f->count + 2; }
+static uint32_t fn_mem_slow(const Fn *f) { return fn_leave(f) + 1; }
+static uint32_t fn_chunk(const Fn *f) { return fn_leave(f) + 2; }
+static uint32_t fn_stack_slow(const Fn *f) { return fn_leave(f) + COMMON_HELPERS; }
+static uint32_t fn_flush(const Fn *f) { return fn_stack_slow(f) + 1; }
+static uint32_t internal_base(size_t count) { return IMPORTED_FUNCTIONS + (uint32_t)count + HOT_HELPERS; }
 
 // A jump leaves, to the guest address in i64 local `target`: written in the block, not by `leave`.
 // Going to another module's block is the most frequent way out, and a call more on it slows a loop
@@ -633,7 +665,17 @@ static void exit_jump(Fn *f, uint32_t target, unsigned hint, uint32_t insn) {
 // the i64 local `local` when `from_local` is set. Then the exit's info (an i64), then exit_end.
 static void exit_begin(Fn *f, uint64_t pc, int from_local, uint32_t local) {
     def_flush(f, 0);
-    hot_flush(f, f->hot_dirty);
+    // Fault, fuel and trap exits are cold. Share the full register spill across
+    // the module, but never overwrite a clean slot or lose loop-private locals.
+    uint32_t all = (1u << f->mod_nhot) - 1u;
+    if (f->mod_nhot >= 3 && (f->hot_dirty & all) == all) {
+        hot_flush(f, f->hot_dirty & ~all);
+        get(f, f->state);
+        for (uint32_t k = 0; k < f->mod_nhot; ++k) get(f, f->hot_loc[k]);
+        op(f, OP_CALL), uleb(f->b, fn_flush(f));
+    } else {
+        hot_flush(f, f->hot_dirty);
+    }
     get(f, L_CONTEXT);
     get(f, L_FUEL);
     if (from_local) get(f, local);
@@ -648,10 +690,9 @@ static void exit_end(Fn *f, IrExitKind kind, unsigned code, unsigned hint, unsig
     uleb(f->b, fn_leave(f));
 }
 
-// Looks the guest address in i64 local `pc` up in the jump cache: a tail call to what is there when
-// it is a block of this module, else on (the stack as it was). Never a tail call into another
-// instance: JavaScriptCore on iOS dies on return_call_indirect across instances (refactor/39-aot.md,
-// section 10.7); the caller goes on there instead (the block leaves, IR_EXIT_JUMP).
+// Both callers flush deferred state and loop locals before this lookup.
+// Only hosts advertising cross-tail support can tail-call another instance.
+// WebKit uses the bounded call path below (refactor/39-aot.md, section 10.7).
 static void lookup(Fn *f, uint32_t pc) {
     uint32_t slot = f->t32[0];
     uint32_t fn = f->t32[1];
@@ -678,6 +719,20 @@ static void lookup(Fn *f, uint32_t pc) {
     get(f, slot);
     mem(f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmJump, function));
     tee(f, fn);
+    if (!f->mod_nhot && f->cross_tail) {
+        // Same and foreign targets both use table 0 and the public ABI.
+        // A zero function still falls through to the normal miss path.
+        if_(f, T_EMPTY);
+        get(f, L_CONTEXT);
+        get(f, L_FUEL);
+        get(f, fn);
+        op(f, OP_RETURN_CALL_INDIRECT);
+        uleb(f->b, TYPE_BLOCK);
+        uleb(f->b, 0);
+        op(f, OP_END);
+        op(f, OP_END);
+        return;
+    }
     op(f, OP_GLOBAL_GET);
     uleb(f->b, 0); // "vmia" "base"
     op(f, OP_I32_SUB);
@@ -760,10 +815,42 @@ static int64_t block_at(const Fn *f, uint64_t pc) {
     return low < f->count && f->blocks[f->order[low]]->pc == pc ? (int64_t)f->order[low] : -1;
 }
 
+// Same-width PUT -> first GET. Used only for ranking, never for correctness.
+static int edge_value(const IrBlock *from, uint32_t end, const IrBlock *to, uint32_t off, IrType ty) {
+    for (uint32_t i = 0; i < end; ++i) {
+        const IrOp *o = &from->ops[i];
+        if (o->op != IR_PUT || o->sty != ty || o->imm != off) continue;
+        for (uint32_t j = 0; j < to->nops; ++j) {
+            o = &to->ops[j];
+            if (o->imm != off) continue;
+            if (o->op == IR_PUT && o->sty == ty) return 0;
+            if (o->op == IR_GET && o->ty == ty) return 1;
+        }
+        break;
+    }
+    return 0;
+}
+
+static void count_edge(Fn *f, const IrBlock *to) {
+    IrWasmPaths *p = f->paths;
+    if (!p || !p->capacity || p->count >= p->capacity || f->block == to) return;
+    uint32_t end = f->side_op ? f->side_op - 1 : f->block->nops;
+    uint32_t slots = 0;
+    for (uint32_t i = 0; i < f->mod_nhot; ++i)
+        slots += edge_value(f->block, end, to, f->hot[i], f->hot_is32[i] ? IR_I32 : IR_I64);
+    if (!slots) return;
+    IrWasmEdge *e = &p->edges[p->count++];
+    *e = (IrWasmEdge){.from = f->block->pc, .to = to->pc, .batch = p->batches, .slots = slots};
+    uint32_t addr = (uint32_t)(uintptr_t)&e->hits;
+    i32c(f, addr), i32c(f, addr), mem(f, OP_I64_LOAD, 0);
+    i64c(f, 1), op(f, OP_I64_ADD), mem(f, OP_I64_STORE, 0);
+}
+
 // Goes on at guest address `pc`: the module's block there, else what the jump cache has, else leaves.
 static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
     int64_t to = block_at(f, pc);
     if (to >= 0) {
+        if (f->paths) count_edge(f, f->blocks[to]);
         def_flush(f, 0);
         hot_flush_loop(f);
         get(f, L_CONTEXT);
@@ -771,7 +858,7 @@ static void jump_to(Fn *f, uint64_t pc, unsigned hint, uint32_t insn) {
         if (f->mod_nhot) {
             for (uint32_t k = 0; k < f->mod_nhot; ++k) get(f, 2u + k);
             op(f, OP_RETURN_CALL);
-            uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)f->count + 3 + (uint64_t)to);
+            uleb(f->b, internal_base(f->count) + (uint64_t)to);
         } else {
             op(f, OP_RETURN_CALL);
             uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)to);
@@ -807,7 +894,7 @@ enum {
     PC_LOOKUP_LEAF = 64,
 };
 
-static uint64_t fn_pc_lookup(const Fn *f) { return IMPORTED_FUNCTIONS + 2 * (uint64_t)f->count + 3; }
+static uint64_t fn_pc_lookup(const Fn *f) { return internal_base(f->count) + f->count; }
 
 // Pushes an intra-module return address onto the 4-deep module-private Wasm Global RAS.
 static void ras_push(Fn *f, uint64_t ret_pc) {
@@ -888,7 +975,7 @@ static void jump_indirect(Fn *f, uint32_t target, unsigned hint, uint32_t insn) 
             if (f->mod_nhot) {
                 for (uint32_t k = 0; k < f->mod_nhot; ++k) get(f, 2u + k);
                 op(f, OP_RETURN_CALL);
-                uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)f->count + 3 + (uint64_t)pred);
+                uleb(f->b, internal_base(f->count) + (uint64_t)pred);
             } else {
                 op(f, OP_RETURN_CALL);
                 uleb(f->b, IMPORTED_FUNCTIONS + (uint64_t)pred);
@@ -926,16 +1013,69 @@ static unsigned fault_flags(const IrOp *o, int write) {
     return (write ? IR_WASM_EXIT_WRITE : 0) | ((o->aux & IR_MEM_STACK) ? IR_WASM_EXIT_STACK : 0);
 }
 
+// Schedule only single-exit cold chains. Keep a shared operand eager when
+// its users would need it at different exits. This bounds code duplication
+// without changing the IR, in particular the interpreter's recovery hints.
+enum { COLD_LIMIT = 512 };
+static void schedule_cold(Fn *f, uint16_t *at) {
+    const IrBlock *b = f->block;
+    f->cold = NULL;
+    if (b->nops > COLD_LIMIT) return;
+    uint32_t next = b->nops, second = b->nops;
+    memset(at, 0, b->nops * sizeof(*at));
+    for (uint32_t i = b->nops; i-- > 0;) {
+        const IrOp *o = &b->ops[i];
+        if (ir_op_exits(o)) {
+            second = next;
+            next = i;
+            continue;
+        }
+        if (!(o->flags & IR_OP_COLD)) continue;
+        // A PUT may be needed at several exits before its killer. Aligned
+        // accesses have two fault sites, and a normal side branch stays hot.
+        if (o->op == IR_PUT && next < b->nops) {
+            const IrOp *exit = &b->ops[next];
+            int single = exit->op == IR_EXIT_IF ? exit->aux != IR_TRAP_NONE : !(exit->aux & IR_MEM_ALIGNED);
+            if (single && ir_op_cold_put_applies(b, i, next) &&
+                (second == b->nops || !ir_op_cold_put_applies(b, i, second)))
+                at[i] = (uint16_t)(next + 1);
+        }
+        // Before visiting a definition, at[v] records its users' common
+        // destination. UINT16_MAX pins it to the main path.
+        uint16_t dest = at[i] == UINT16_MAX ? 0 : at[i];
+        const IrValue args[] = {o->a, o->b, o->c};
+        for (unsigned k = 0; k < 3; ++k) {
+            IrValue v = args[k];
+            if (v >= i || !(b->ops[v].flags & IR_OP_COLD)) continue;
+            at[v] = !dest || (at[v] && at[v] != dest) ? UINT16_MAX : dest;
+        }
+        // Prepend in reverse SSA order. A nonzero link on a cold op
+        // suppresses its original emission, including the last list item.
+        at[i] = 0;
+        if (dest) {
+            at[i] = at[dest - 1] ? at[dest - 1] : UINT16_MAX;
+            at[dest - 1] = (uint16_t)(i + 1);
+            f->cold = at;
+        }
+    }
+}
+
+static void recover_cold(Fn *f, const IrOp *exit);
+
 // A memory access of operation `o` failed: `fault` at the address in i64 local `address`.
 static void fault(Fn *f, const IrOp *o, IrFault kind, int write, uint32_t address) {
+    // A fault skips the loop latch. Charge this block on the cold path.
+    if (f->charge_at_latch) get(f, L_FUEL), i32c(f, 1), op(f, OP_I32_SUB), set(f, L_FUEL);
     exit_begin(f, f->block->insn_pc[o->insn], 0, 0);
-    get(f, address);
+    get(f, address); // keep the address on the stack across temporary-local reuse
+    recover_cold(f, o);
     exit_end(f, IR_EXIT_FAULT, kind, 0, fault_flags(o, write), o->insn);
 }
 
 // Pre-analyzes a single block to trace symbolic (base, const_offset) chains through IR_GET/IR_PUT,
 // IR_ADD/IR_SUB with constants, and IR_ZEXT(i32->i64), and counts how many memory ops share each root.
-static void prepare_block_syms(Fn *f) {
+static void prepare_block(Fn *f, uint16_t *cold_at) {
+    schedule_cold(f, cold_at);
     f->addr_n = 0;
     if (!f->addr_slots || !f->sym || !f->root_uses) return;
     const IrBlock *b = f->block;
@@ -1046,9 +1186,11 @@ static void prepare_block_syms(Fn *f) {
             }
             break;
         }
-        case IR_CALL: {
+        case IR_CALL: case IR_CALL_IF: {
+            // The next address may come from scratch written by either kind
+            // of call. Keep this invalidation in sync with IR value forwarding.
             const IrHelper *helper = (const IrHelper *)(uintptr_t)o->imm;
-            if (helper && (helper->effects & IR_HELPER_WRITES_STATE)) reg_n = 0;
+            if (!helper || (helper->effects & (IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH))) reg_n = 0;
             break;
         }
         case IR_LOAD: case IR_STORE: case IR_ATOMIC_RMW: case IR_CMPXCHG: case IR_STORE_STATE:
@@ -1186,6 +1328,19 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
         op(f, OP_ELSE);
     }
 
+    // Keep arena hits inline. Only the caller knows the fault PC and live state.
+    // Callers caching a chunk need its base, so keep their original path too.
+    if (f->access_template && !f->block->compat && !f->has_loop_tlb && record_slot < 0) {
+        get(f, L_CONTEXT), get(f, address), i32c(f, (size << 3) | (store ? STORE_DELTA : 0));
+        op(f, OP_CALL), uleb(f->b, fn_chunk(f)), tee(f, f->slot), op(f, OP_I32_EQZ);
+        if_(f, T_EMPTY);
+        fault(f, o, IR_FAULT_MAPERR, write_outside, address);
+        op(f, OP_END);
+        get(f, f->slot);
+        if (f->has_arena) op(f, OP_END);
+        return;
+    }
+
     // off = address & mask
     get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(f, OP_I32_AND);
     set(f, f->off);
@@ -1217,39 +1372,8 @@ static void host_address(Fn *f, const IrOp *o, uint32_t address, IrValue addr_va
         mem(f, OP_I32_LOAD, 0);
         set(f, f->slot);
     } else {
-        get(f, address), i64c(f, 32), op(f, OP_I64_SHR_U), op(f, OP_I64_EQZ);
-        if_(f, T_EMPTY);
-        get(f, store ? f->store : f->load);
-        get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, IR_WASM_CHUNK_SHIFT), op(f, OP_I32_SHR_U);
-        i32c(f, 2), op(f, OP_I32_SHL), op(f, OP_I32_ADD);
-        mem(f, OP_I32_LOAD, 0);
-        set(f, f->slot);
-        op(f, OP_ELSE);
-        uint32_t band_base = f->t64[1], band_ptr = f->t32[1];
-        uint32_t tbl_off = (uint32_t)(offsetof(IrWasmContext, bands[0]) +
-                                      (store ? offsetof(IrWasmBand, store) : offsetof(IrWasmBand, load)));
-        get(f, L_CONTEXT);
-        get(f, address), i64c(f, IR_WASM_BAND_SHIFT - 4), op(f, OP_I64_SHR_U), op(f, OP_I32_WRAP_I64);
-        i32c(f, 0x70), op(f, OP_I32_AND), op(f, OP_I32_ADD), tee(f, band_ptr);
-        mem(f, OP_I64_LOAD, (uint32_t)offsetof(IrWasmContext, bands[0].base));
-        get(f, address), i64c(f, ~((UINT64_C(1) << IR_WASM_BAND_SHIFT) - 1)), op(f, OP_I64_AND), tee(f, band_base);
-        op(f, OP_I64_EQ);
-        if_(f, T_EMPTY);
-        get(f, band_ptr), mem(f, OP_I32_LOAD, tbl_off), tee(f, band_ptr);
-        if_(f, T_EMPTY);
-        get(f, band_ptr);
-        get(f, address), op(f, OP_I32_WRAP_I64), i32c(f, IR_WASM_CHUNK_SHIFT), op(f, OP_I32_SHR_U);
-        i32c(f, (1 << (IR_WASM_BAND_SHIFT - IR_WASM_CHUNK_SHIFT)) - 1), op(f, OP_I32_AND);
-        i32c(f, 2), op(f, OP_I32_SHL), op(f, OP_I32_ADD);
-        mem(f, OP_I32_LOAD, 0);
-        set(f, f->slot);
-        op(f, OP_ELSE);
-        i32c(f, 0), set(f, f->slot);
-        op(f, OP_END);
-        op(f, OP_ELSE);
-        i32c(f, 0), set(f, f->slot);
-        op(f, OP_END);
-        op(f, OP_END);
+        get(f, L_CONTEXT), get(f, address), i32c(f, store ? STORE_DELTA : 0);
+        op(f, OP_CALL), uleb(f->b, fn_chunk(f)), set(f, f->slot);
     }
 
     // Elsewhere when: past the chunk, or no entry (miss, COW, unmapped, lazy, APART).
@@ -1297,15 +1421,35 @@ static void load(Fn *f, IrType ty) {
     }
 }
 
-static void store(Fn *f, IrType ty) {
+static void store_at(Fn *f, IrType ty, uint32_t offset) {
     switch (ty) {
-    case IR_I8: mem(f, OP_I32_STORE8, 0); break;
-    case IR_I16: mem(f, OP_I32_STORE16, 0); break;
-    case IR_I32: mem(f, OP_I32_STORE, 0); break;
-    case IR_I64: mem(f, OP_I64_STORE, 0); break;
-    default: mem_simd(f, V_STORE, 0); break;
+    case IR_I8: mem(f, OP_I32_STORE8, offset); break;
+    case IR_I16: mem(f, OP_I32_STORE16, offset); break;
+    case IR_I32: mem(f, OP_I32_STORE, offset); break;
+    case IR_I64: mem(f, OP_I64_STORE, offset); break;
+    default: mem_simd(f, V_STORE, offset); break;
     }
 }
+
+#ifdef __wasm_atomics__
+// WebAssembly groups each atomic RMW family by width, starting with
+// i32, i64, i32.rmw8_u and i32.rmw16_u. The memarg requires natural alignment.
+static void shared_rmw(Fn *f, const IrOp *o, IrType ty, uint32_t host) {
+    static const uint8_t rmw[] = {
+        [IR_RMW_ADD] = 0x1e, [IR_RMW_AND] = 0x2c, [IR_RMW_OR] = 0x33,
+        [IR_RMW_XOR] = 0x3a, [IR_RMW_XCHG] = 0x41,
+    };
+    static const uint8_t width[] = {[IR_I8] = 2, [IR_I16] = 3, [IR_I32] = 0, [IR_I64] = 1};
+    static const uint8_t align[] = {[IR_I8] = 0, [IR_I16] = 1, [IR_I32] = 2, [IR_I64] = 3};
+    get(f, host);
+    value_as(f, o->b, ty);
+    if (o->op == IR_CMPXCHG) value_as(f, o->c, ty);
+    op(f, 0xfe);
+    uleb(f->b, (o->op == IR_CMPXCHG ? 0x48 : rmw[o->imm]) + width[ty]);
+    uleb(f->b, align[ty]);
+    uleb(f->b, 0);
+}
+#endif
 
 // ---- Integer operations -----------------------------------------------------------------------------------
 
@@ -1614,11 +1758,326 @@ static int vector(Fn *f, const IrOp *o) {
     }
 }
 
+static void magnitude(Fn *f, uint32_t local, int wide_lane) {
+    get(f, local), op_simd(f, wide_lane ? V_F64X2_ABS : V_F32X4_ABS);
+}
+
+static void zero_lanes(Fn *f, uint32_t local, int wide_lane) {
+    magnitude(f, local, wide_lane);
+    i32c(f, 0), op_simd(f, lane_splat[2]), op_simd(f, lane_eq[wide_lane ? 3 : 2]);
+}
+
+static void fp_limit(Fn *f, int wide_lane, int infinity) {
+    if (wide_lane) i64c(f, infinity ? UINT64_C(0x7ff0000000000000) : UINT64_C(0x0010000000000000));
+    else i32c(f, infinity ? 0x7f800000 : 0x00800000);
+    op_simd(f, lane_splat[wide_lane ? 3 : 2]);
+}
+
+// Sign-cleared integer magnitudes keep subnormals and NaN payloads visible.
+// Only arithmetic can use its result to detect nonfinite inputs.
+static void simd_operands(Fn *f, int d, int reject_nan) {
+    for (unsigned k = 0; k < 2; ++k) {
+        uint32_t x = f->t128[k];
+        magnitude(f, x, d), fp_limit(f, d, 0), op_simd(f, d ? V_I64X2_GE_S : V_I32X4_GE_S);
+        zero_lanes(f, x, d), op_simd(f, V_OR);
+        if (reject_nan) {
+            magnitude(f, x, d), fp_limit(f, d, 1), op_simd(f, d ? V_I64X2_GT_S : V_I32X4_GT_S);
+            op_simd(f, V_ANDNOT);
+        }
+    }
+    op_simd(f, V_AND);
+}
+
+static void simd_compare(Fn *f, const IrSimdCall *v) {
+    unsigned eq = v->lane64 ? V_F64X2_EQ : V_F32X4_EQ;
+    enum { EQ, NE, LT, GT, LE, GE };
+    uint32_t left = f->t128[0], right = f->t128[1];
+    simd_operands(f, v->lane64, 1);
+    op_simd(f, v->lane64 ? V_I64X2_ALL_TRUE : V_I32X4_ALL_TRUE);
+    if_(f, T_I64);
+    if (v->op == IR_SIMD_FLAGS) {
+        // Broadcast inputs make each comparison a single boolean. The
+        // original IR consumes the returned flags, including clearing OF/SF/AF.
+        get(f, left), get(f, right), op_simd(f, eq + LT), op_simd(f, V_ANY_TRUE);
+        i32c(f, v->less), op(f, OP_I32_MUL);
+        get(f, left), get(f, right), op_simd(f, eq + EQ), op_simd(f, V_ANY_TRUE);
+        i32c(f, v->equal), op(f, OP_I32_MUL);
+        op(f, OP_I32_OR), op(f, OP_I64_EXTEND_I32_U);
+    } else {
+        get(f, f->state);
+        if (v->op == IR_SIMD_CMP) {
+            // No unordered operands reach here. Predicates 3 and 7 are constants.
+            static const unsigned relation[8] = {EQ, LT, LE, 0, NE, GE, GT, 0};
+            if (v->predicate == 3 || v->predicate == 7) {
+                v128_zero(f);
+                if (v->predicate == 7) op_simd(f, V_NOT);
+            } else {
+                get(f, left), get(f, right), op_simd(f, eq + relation[v->predicate]);
+            }
+        } else {
+            // SSE selects the right operand on equal inputs, including +/-0.
+            get(f, left), get(f, right);
+            get(f, left), get(f, right), op_simd(f, eq + (v->op == IR_SIMD_MIN ? LT : GT));
+            op_simd(f, V_BITSELECT);
+        }
+        if (v->scalar) mem_simd(f, v->lane64 ? V_STORE64_LANE : V_STORE32_LANE, v->dst), put(f->b, 0);
+        else mem_simd(f, V_STORE, v->dst);
+        i64c(f, 0);
+    }
+    op(f, OP_ELSE);
+}
+
+// The caller has committed state exactly as for a normal helper. Guarded
+// paths produce an i64 and leave the else arm for the original helper.
+enum { SIMD_NONE, SIMD_GUARDED, SIMD_DONE };
+// A guarded replacement leaves the original operands intact for the else arm.
+static void fp_control(Fn *f, const IrSimdCall *v) {
+    get(f, f->state), mem(f, OP_I32_LOAD, v->control);
+    i32c(f, v->mask), op(f, OP_I32_AND), i32c(f, v->expected), op(f, OP_I32_EQ);
+}
+
+static void simd_store(Fn *f, const IrSimdCall *v, uint32_t result) {
+    get(f, f->state), get(f, result);
+    if (v->scalar) mem_simd(f, v->lane64 ? V_STORE64_LANE : V_STORE32_LANE, v->dst), put(f->b, 0);
+    else mem_simd(f, V_STORE, v->dst);
+    i64c(f, 0);
+}
+
+static void simd_guard(Fn *f, const IrSimdCall *v, int d) {
+    op_simd(f, d ? V_I64X2_ALL_TRUE : V_I32X4_ALL_TRUE);
+    fp_control(f, v), op(f, OP_I32_AND);
+    if_(f, T_I64);
+}
+
+// Leave a lane mask. Addition/subtraction cannot round a nonzero sum to
+// zero. Products and quotients require a zero factor or numerator.
+static void simd_result(Fn *f, int d, IrSimdOp op) {
+    uint32_t r = f->t128[2];
+    // A result rounded up to the least normal may have raised underflow.
+    magnitude(f, r, d), fp_limit(f, d, 0), op_simd(f, d ? V_I64X2_GT_S : V_I32X4_GT_S);
+    magnitude(f, r, d), fp_limit(f, d, 1), op_simd(f, d ? V_I64X2_LT_S : V_I32X4_LT_S);
+    op_simd(f, V_AND);
+    zero_lanes(f, r, d);
+    if (op == IR_SIMD_MUL || op == IR_SIMD_DIV) {
+        zero_lanes(f, f->t128[0], d);
+        if (op == IR_SIMD_MUL) zero_lanes(f, f->t128[1], d), op_simd(f, V_OR);
+        op_simd(f, V_AND);
+    }
+    op_simd(f, V_OR);
+}
+
+static void dot_mask(Fn *f, int d, unsigned mask) {
+    if ((mask & (d ? 3u : 15u)) == (d ? 3u : 15u)) return;
+    op_simd(f, V_CONST);
+    for (unsigned i = 0; i < 16; ++i) put(f->b, (mask >> (i >> (2 + d))) & 1 ? 0xff : 0);
+    op_simd(f, V_AND);
+}
+
+// Swap adjacent lanes, then adjacent pairs for DPPS. Test the products
+// and every partial sum, including lanes discarded by the output mask.
+static void simd_dot(Fn *f, const IrSimdCall *v) {
+    int d = v->lane64;
+    uint32_t r = f->t128[2];
+    for (unsigned k = 0; k < 2; ++k) {
+        get(f, f->state), mem_simd(f, V_LOAD, k ? v->src : v->dst);
+        dot_mask(f, d, v->products), tee(f, f->t128[k]);
+    }
+    op_simd(f, d ? V_F64X2_MUL : V_F32X4_MUL), set(f, r);
+    simd_operands(f, d, 0);
+    simd_result(f, d, IR_SIMD_MUL), op_simd(f, V_AND);
+    for (unsigned step = d ? 8 : 4; step <= 8; step *= 2) {
+        unsigned char lanes[16];
+        for (unsigned i = 0; i < 16; ++i) lanes[i] = i ^ step;
+        int swap_first = step == 4;
+        if (!swap_first) get(f, r);
+        get(f, r), get(f, r), shuffle(f, lanes);
+        if (swap_first) get(f, r);
+        op_simd(f, d ? V_F64X2_ADD : V_F32X4_ADD), set(f, r);
+        simd_result(f, d, IR_SIMD_ADD), op_simd(f, V_AND);
+    }
+    simd_guard(f, v, d);
+    get(f, r), dot_mask(f, d, v->outputs), set(f, r);
+    simd_store(f, v, r);
+    op(f, OP_ELSE);
+}
+
+static void simd_sqrt(Fn *f, const IrSimdCall *v) {
+    int d = v->lane64;
+    uint32_t x = f->t128[0];
+    get(f, f->state), mem_simd(f, v->scalar ? (d ? V_LOAD64_SPLAT : V_LOAD32_SPLAT) : V_LOAD, v->src);
+    // Signed comparison on raw bits rejects all negative values except
+    // -0, which must retain its sign. A normal positive root cannot underflow.
+    tee(f, x), fp_limit(f, d, 0), op_simd(f, d ? V_I64X2_GE_S : V_I32X4_GE_S);
+    zero_lanes(f, x, d), op_simd(f, V_OR);
+    get(f, x), fp_limit(f, d, 1), op_simd(f, d ? V_I64X2_GT_S : V_I32X4_GT_S), op_simd(f, V_ANDNOT);
+    simd_guard(f, v, d);
+    get(f, x), op_simd(f, d ? V_F64X2_SQRT : V_F32X4_SQRT), set(f, x);
+    simd_store(f, v, x);
+    op(f, OP_ELSE);
+}
+
+static int simd_from_int(Fn *f, const IrSimdCall *v) {
+    int d = v->lane64, w = v->int64, exact = d && !w;
+    uint32_t x = w ? f->t64[0] : f->t32[0];
+    if (v->scalar) get(f, f->state), mem(f, w ? OP_I64_LOAD : OP_I32_LOAD, v->src), set(f, x);
+    if (!exact) {
+        fp_control(f, v);
+        if (v->scalar) {
+            // Every integer in [-2^p, 2^p] is exact, even with PE clear
+            // or directed rounding. An unsigned range check covers both signs.
+            uint64_t limit = UINT64_C(1) << (d ? 53 : 24);
+            get(f, x);
+            if (w) i64c(f, limit), op(f, OP_I64_ADD), i64c(f, 2 * limit), op(f, OP_I64_LE_U);
+            else i32c(f, limit), op(f, OP_I32_ADD), i32c(f, 2 * limit), op(f, OP_I32_LE_U);
+            op(f, OP_I32_OR);
+        }
+        if_(f, T_I64);
+    }
+    get(f, f->state);
+    if (v->scalar) {
+        get(f, x);
+        op(f, d ? (w ? OP_F64_CONVERT_I64_S : OP_F64_CONVERT_I32_S)
+                : (w ? OP_F32_CONVERT_I64_S : OP_F32_CONVERT_I32_S));
+        op(f, d ? OP_I64_REINTERPRET_F64 : OP_I32_REINTERPRET_F32);
+        mem(f, d ? OP_I64_STORE : OP_I32_STORE, v->dst);
+    } else {
+        get(f, f->state), mem_simd(f, d ? V_LOAD64_ZERO : V_LOAD, v->src);
+        op_simd(f, d ? V_F64X2_CONVERT_LOW_I32X4_S : V_F32X4_CONVERT_I32X4_S);
+        mem_simd(f, V_STORE, v->dst);
+    }
+    i64c(f, 0);
+    if (!exact) op(f, OP_ELSE);
+    return exact ? SIMD_DONE : SIMD_GUARDED;
+}
+
+static void simd_resize(Fn *f, const IrSimdCall *v) {
+    int promote = v->lane64;
+    uint32_t x = f->t128[0];
+    unsigned load = promote ? (v->scalar ? V_LOAD32_SPLAT : V_LOAD64_ZERO) : (v->scalar ? V_LOAD64_SPLAT : V_LOAD);
+    get(f, f->state), mem_simd(f, load, v->src), set(f, x);
+    if (promote) {
+        // A widening conversion is exact. Exclude subnormals and NaNs.
+        magnitude(f, x, 0), fp_limit(f, 0, 0), op_simd(f, V_I32X4_GE_S);
+        zero_lanes(f, x, 0), op_simd(f, V_OR);
+        magnitude(f, x, 0), fp_limit(f, 0, 1), op_simd(f, V_I32X4_GT_S), op_simd(f, V_ANDNOT);
+        op_simd(f, V_I32X4_ALL_TRUE), if_(f, T_I64);
+    } else {
+        // Only demote zero or magnitudes in [2^-126, 2^127]. This cannot
+        // round into the subnormal range or overflow binary32.
+        magnitude(f, x, 1), i64c(f, UINT64_C(0x3810000000000000)), op_simd(f, V_I64X2_SPLAT);
+        op_simd(f, V_I64X2_GE_S), zero_lanes(f, x, 1), op_simd(f, V_OR);
+        magnitude(f, x, 1), i64c(f, UINT64_C(0x47e0000000000000)), op_simd(f, V_I64X2_SPLAT);
+        op_simd(f, V_I64X2_GT_S), op_simd(f, V_ANDNOT);
+        simd_guard(f, v, 1);
+    }
+    get(f, x), op_simd(f, promote ? V_F64X2_PROMOTE_LOW_F32X4 : V_F32X4_DEMOTE_F64X2_ZERO), set(f, x);
+    simd_store(f, v, x);
+    op(f, OP_ELSE);
+}
+
+static void simd_to_int(Fn *f, const IrSimdCall *v) {
+    int d = v->lane64, w = v->int64;
+    uint32_t x = f->t128[0];
+    get(f, f->state), mem_simd(f, v->scalar ? (d ? V_LOAD64_SPLAT : V_LOAD32_SPLAT) : V_LOAD, v->src);
+    set(f, x);
+    magnitude(f, x, d), fp_limit(f, d, 0), op_simd(f, d ? V_I64X2_GE_S : V_I32X4_GE_S);
+    zero_lanes(f, x, d), op_simd(f, V_OR);
+    if (!v->truncate) get(f, x), op_simd(f, d ? V_F64X2_NEAREST : V_F32X4_NEAREST), set(f, x);
+    // Bound the rounded value before trunc_sat. Out-of-range results must
+    // raise IE and return the guest's integer indefinite, not saturate.
+    magnitude(f, x, d);
+    if (d) i64c(f, (uint64_t)(1023 + (w ? 63 : 31)) << 52);
+    else i32c(f, (127 + (w ? 63 : 31)) << 23);
+    op_simd(f, lane_splat[d ? 3 : 2]), op_simd(f, d ? V_I64X2_LT_S : V_I32X4_LT_S), op_simd(f, V_AND);
+    simd_guard(f, v, d);
+    get(f, x);
+    if (v->scalar) {
+        op_simd(f, d ? V_F64X2_EXTRACT_LANE : V_F32X4_EXTRACT_LANE), put(f->b, 0);
+        put(f->b, OP_PREFIX_FC), uleb(f->b, FC_I32_TRUNC_SAT_F32_S + (w ? 4 : 0) + (d ? 2 : 0));
+        if (!w) op(f, OP_I64_EXTEND_I32_U);
+    } else {
+        op_simd(f, d ? V_I32X4_TRUNC_SAT_F64X2_S_ZERO : V_I32X4_TRUNC_SAT_F32X4_S), set(f, x);
+        simd_store(f, v, x);
+    }
+    op(f, OP_ELSE);
+}
+
+static int simd_call(Fn *f, const IrOp *o, uint16_t id) {
+    const IrBlock *b = f->block;
+    IrSimdCall v;
+    if (!b->guest->simd_call || o->a >= b->nops || o->b >= b->nops || o->c >= b->nops ||
+        b->ops[o->a].op != IR_CONST || b->ops[o->b].op != IR_CONST || b->ops[o->c].op != IR_CONST ||
+        !b->guest->simd_call(id, b->ops[o->a].imm, b->ops[o->b].imm, b->ops[o->c].imm, &v))
+        return SIMD_NONE;
+    switch (v.op) {
+    case IR_SIMD_DOT: simd_dot(f, &v); return SIMD_GUARDED;
+    case IR_SIMD_SQRT: simd_sqrt(f, &v); return SIMD_GUARDED;
+    case IR_SIMD_FROM_INT: return simd_from_int(f, &v);
+    case IR_SIMD_TO_INT: simd_to_int(f, &v); return SIMD_GUARDED;
+    case IR_SIMD_RESIZE: simd_resize(f, &v); return SIMD_GUARDED;
+    default: break;
+    }
+    if (v.op == IR_SIMD_MOVEMASK) {
+        get(f, f->state), mem_simd(f, V_LOAD, v.src);
+        op_simd(f, v.lane64 ? V_I64X2_BITMASK : V_I32X4_BITMASK);
+        op(f, OP_I64_EXTEND_I32_U);
+        return SIMD_DONE;
+    }
+    if (v.op == IR_SIMD_SHUFFLE || v.op == IR_SIMD_SWIZZLE || v.op == IR_SIMD_BLEND) {
+        get(f, f->state);
+        if (v.op == IR_SIMD_SHUFFLE) {
+            get(f, f->state), mem_simd(f, V_LOAD, v.dst);
+            get(f, f->state), mem_simd(f, V_LOAD, v.src);
+            shuffle(f, v.lanes);
+            if (v.clear) {
+                op_simd(f, V_CONST);
+                for (unsigned i = 0; i < 16; ++i) put(f->b, (v.clear >> i) & 1 ? 0 : 0xff);
+                op_simd(f, V_AND);
+            }
+        } else if (v.op == IR_SIMD_SWIZZLE) {
+            get(f, f->state), mem_simd(f, V_LOAD, v.dst);
+            get(f, f->state), mem_simd(f, V_LOAD, v.src);
+            i32c(f, v.index_mask), op_simd(f, lane_splat[0]), op_simd(f, V_AND);
+            op_simd(f, V_SWIZZLE);
+        } else {
+            get(f, f->state), mem_simd(f, V_LOAD, v.src);
+            get(f, f->state), mem_simd(f, V_LOAD, v.dst);
+            get(f, f->state), mem_simd(f, V_LOAD, v.mask_reg);
+            i32c(f, (8u << v.blend_shift) - 1), op_simd(f, lane_shr_s[v.blend_shift]);
+            op_simd(f, V_BITSELECT);
+        }
+        mem_simd(f, V_STORE, v.dst);
+        i64c(f, 0);
+        return SIMD_DONE;
+    }
+
+    // Scalar instructions broadcast only the low lane and write only it.
+    int d = v.lane64;
+    uint32_t left = f->t128[0], right = f->t128[1], r = f->t128[2];
+    unsigned load = v.scalar ? (d ? V_LOAD64_SPLAT : V_LOAD32_SPLAT) : V_LOAD;
+    if (v.op == IR_SIMD_CMP || v.op == IR_SIMD_FLAGS || v.op == IR_SIMD_MIN || v.op == IR_SIMD_MAX) {
+        get(f, f->state), mem_simd(f, load, v.dst), set(f, left);
+        get(f, f->state), mem_simd(f, load, v.src), set(f, right);
+        simd_compare(f, &v);
+        return SIMD_GUARDED;
+    }
+    get(f, f->state), mem_simd(f, load, v.dst), tee(f, left);
+    get(f, f->state), mem_simd(f, load, v.src), tee(f, right);
+    op_simd(f, (d ? V_F64X2_ADD : V_F32X4_ADD) + (v.op - IR_SIMD_ADD));
+    set(f, r);
+    simd_operands(f, d, 0);
+    simd_result(f, d, v.op), op_simd(f, V_AND);
+    simd_guard(f, &v, d);
+    simd_store(f, &v, r);
+    op(f, OP_ELSE);
+    return SIMD_GUARDED;
+}
+
 // ---- One operation ------------------------------------------------------------------------------------------
 
 // Operation `i` of the block: its value left in its local. -1 for one the back end cannot do.
 
-static int operation(Fn *f, uint32_t i) {
+static int emit_operation(Fn *f, uint32_t i) {
     const IrOp *o = &f->block->ops[i];
     IrType ty = (IrType)o->ty, sty = (IrType)o->sty;
     int w = wide(ty);
@@ -1730,13 +2189,7 @@ static int operation(Fn *f, uint32_t i) {
         }
         get(f, f->state);
         value_as(f, o->a, sty);
-        switch (sty) {
-        case IR_I8: mem(f, OP_I32_STORE8, (uint32_t)o->imm); break;
-        case IR_I16: mem(f, OP_I32_STORE16, (uint32_t)o->imm); break;
-        case IR_I32: mem(f, OP_I32_STORE, (uint32_t)o->imm); break;
-        case IR_I64: mem(f, OP_I64_STORE, (uint32_t)o->imm); break;
-        default: mem_simd(f, V_STORE, (uint32_t)o->imm); break;
-        }
+        store_at(f, sty, (uint32_t)o->imm);
         if (hm < 0) hot_reload(f, hot_overlap_mask(f, (uint32_t)o->imm, bytes));
         if (o->a != IR_NONE && (IrType)f->block->ops[o->a].ty == sty)
             state_remember(f, (uint32_t)o->imm, sty, f->local[o->a]);
@@ -1886,7 +2339,7 @@ static int operation(Fn *f, uint32_t i) {
         value_as(f, o->a, IR_I64), set(f, address);
         host_address(f, o, address, o->a, ir_type_bytes(sty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 1, 1, 1);
         value_as(f, o->b, sty);
-        store(f, sty);
+        store_at(f, sty, 0);
         return 0;
     }
     case IR_ATOMIC_RMW: case IR_CMPXCHG: {
@@ -1896,6 +2349,16 @@ static int operation(Fn *f, uint32_t i) {
         value_as(f, o->a, IR_I64), set(f, address);
         host_address(f, o, address, o->a, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 0, 1, 1);
         tee(f, host);
+#ifdef __wasm_atomics__
+        // A helper can change a lock word between a plain load and store.
+        // Wasm atomics trap on misalignment, so keep the interpreter's fallback there.
+        i32c(f, ir_type_bytes(ty) - 1), op(f, OP_I32_AND), op(f, OP_I32_EQZ);
+        if_(f, T_EMPTY);
+        shared_rmw(f, o, ty, host);
+        set(f, f->local[i]);
+        op(f, OP_ELSE);
+        get(f, host);
+#endif
         load(f, ty);
         set(f, f->local[i]);
         get(f, host);
@@ -1916,7 +2379,10 @@ static int operation(Fn *f, uint32_t i) {
             default: op(f, w ? OP_I64_XOR : OP_I32_XOR); break;
             }
         }
-        store(f, ty); // a narrow store keeps the low bits
+        store_at(f, ty, 0); // a narrow store keeps the low bits
+#ifdef __wasm_atomics__
+        op(f, OP_END);
+#endif
         return 0;
     }
     case IR_LOAD_STATE: case IR_STORE_STATE: {
@@ -1970,15 +2436,19 @@ static int operation(Fn *f, uint32_t i) {
             hot_flush(f, f->hot_dirty);
             f->hot_dirty = 0;
         }
-        i32c(f, helper->id);
-        get(f, f->state);
-        IrValue args[3] = {o->a, o->b, o->c};
-        for (int a = 0; a < 3; ++a) {
-            if (args[a] == IR_NONE) i64c(f, 0);
-            else value_as(f, args[a], IR_I64);
+        int simd = simd_call(f, o, helper->id);
+        if (simd != SIMD_DONE) {
+            i32c(f, helper->id);
+            get(f, f->state);
+            IrValue args[3] = {o->a, o->b, o->c};
+            for (int a = 0; a < 3; ++a) {
+                if (args[a] == IR_NONE) i64c(f, 0);
+                else value_as(f, args[a], IR_I64);
+            }
+            op(f, OP_CALL);
+            uleb(f->b, FN_HELPER);
+            if (simd == SIMD_GUARDED) op(f, OP_END);
         }
-        op(f, OP_CALL);
-        uleb(f->b, FN_HELPER);
         if (helper->effects & (IR_HELPER_WRITES_STATE | IR_HELPER_WRITES_SCRATCH)) {
             f->state_n = 0;
             if (f->nhot) {
@@ -2055,10 +2525,13 @@ static int operation(Fn *f, uint32_t i) {
         value_as(f, o->a, IR_I32);
         if_(f, T_EMPTY);
         if (o->aux == IR_TRAP_NONE) {
+            if (f->paths && f->paths->capacity) f->side_op = i + 1;
             jump_to(f, o->imm, IR_HINT_NONE, o->insn);
+            if (f->paths && f->paths->capacity) f->side_op = 0;
         } else {
             exit_begin(f, f->block->insn_pc[o->insn], 0, 0);
             i64c(f, o->imm);
+            recover_cold(f, o);
             exit_end(f, IR_EXIT_TRAP, o->aux, 0, 0, o->insn);
         }
         op(f, OP_END);
@@ -2077,6 +2550,30 @@ static int operation(Fn *f, uint32_t i) {
     return 0;
 }
 
+static int operation(Fn *f, uint32_t i) {
+    if (f->cold && f->cold[i] && (f->block->ops[i].flags & IR_OP_COLD)) return 0;
+    return emit_operation(f, i);
+}
+
+// exit_begin has committed older dirty slots. Replay pure SSA definitions
+// in order, then write the exact bytes directly. Do not mutate the normal
+// path's register cache or deferred writes. Exit arguments stay on the stack.
+static void recover_cold(Fn *f, const IrOp *exit) {
+    if (!f->cold) return;
+    const IrOp *ops = f->block->ops;
+    for (uint16_t link = f->cold[exit - ops]; link && link != UINT16_MAX; link = f->cold[link - 1]) {
+        uint32_t i = link - 1;
+        const IrOp *o = &ops[i];
+        if (o->op != IR_PUT) {
+            if (emit_operation(f, i)) f->b->failed = 1;
+            continue;
+        }
+        get(f, f->state);
+        value_as(f, o->a, o->sty);
+        store_at(f, (IrType)o->sty, (uint32_t)o->imm);
+    }
+}
+
 static void emit_fast_syscall(Fn *f, const IrTerm *t);
 
 static void terminator(Fn *f) {
@@ -2085,7 +2582,7 @@ static void terminator(Fn *f) {
     case IR_TERM_BRANCH:
         if (f->self_loop) {
             def_flush(f, 1);
-            if (f->tight_loop) {
+            if (f->charge_at_latch) {
                 // Single back-edge branch: continue while (cond && --fuel > 0); fuel==0 exit is
                 // hoisted out of OP_LOOP so no cold hot_flush/leave path pollutes the hot loop.
                 // Spin-wait loops burn a larger fuel stride (M:1 yields almost immediately; M:N spins briefly).
@@ -2095,9 +2592,12 @@ static void terminator(Fn *f) {
                 enum { SPIN_FUEL_STEP = 16384 };
 #endif
                 int32_t step = f->spin_loop ? SPIN_FUEL_STEP : 1;
-                get(f, L_FUEL), i32c(f, step), op(f, OP_I32_SUB), tee(f, L_FUEL);
-                i32c(f, 0), op(f, step > 1 ? OP_I32_GT_S : OP_I32_NE);
                 value_as(f, t->cond, IR_I32), i32c(f, 0), op(f, OP_I32_NE), tee(f, f->t32[0]);
+                get(f, L_FUEL), i32c(f, step);
+                // Only a taken back edge is spinning. Fallthrough costs one block.
+                if (step > 1) i32c(f, 1), get(f, f->t32[0]), op(f, OP_SELECT);
+                op(f, OP_I32_SUB), tee(f, L_FUEL);
+                i32c(f, 0), op(f, step > 1 ? OP_I32_GT_S : OP_I32_NE);
                 op(f, OP_I32_AND);
                 op(f, OP_BR_IF);
                 uleb(f->b, 0);
@@ -2184,6 +2684,14 @@ static void emit_fast_syscall(Fn *f, const IrTerm *t) {
     exit_end(f, IR_EXIT_SYSCALL, 0, 0, 0, t->insn);
 }
 
+// Loops that charge fuel at the back edge must reach their terminator. An
+// EXIT_IF can jump back to the same block without ever paying for an iteration.
+static int has_side_exit(const IrBlock *block) {
+    for (uint32_t i = 0; i < block->nops; ++i)
+        if (block->ops[i].op == IR_EXIT_IF) return 1;
+    return 0;
+}
+
 // Detects a 2-level reducible nested loop rooted at `blocks[index]` (B0 -> B1(self) -> B2 -> B0)
 // that can be emitted as true structured nested OP_LOOP without any br_table state machine.
 // Returns 1 if B0 ends in JUMP->B1, 2 if B0 ends in BRANCH(B1, B2), or 0 if not a nested loop.
@@ -2214,6 +2722,7 @@ static int detect_nested_loop(const Fn *f, size_t index, const IrBlock *out[3]) 
     if (b2 == b0 || b2 == b1 || b2->bulk.kind != IR_BULK_NONE || b2->native_fn) return 0;
     if (b2->term.kind != IR_TERM_BRANCH || b2->term.pc != b0->pc) return 0;
     if ((size_t)b0->nops + b1->nops + b2->nops > CFG_MAX_OPS) return 0;
+    if (has_side_exit(b0) || has_side_exit(b1) || has_side_exit(b2)) return 0;
     out[0] = b0;
     out[1] = b1;
     out[2] = b2;
@@ -2221,7 +2730,7 @@ static int detect_nested_loop(const Fn *f, size_t index, const IrBlock *out[3]) 
 }
 
 // Detects a spin-wait loop: either explicit PAUSE/YIELD/WFE (spin_hint), or a pure read-only
-// self-loop waiting on shared memory (load/atomic, no store/call, no GPR induction-variable update).
+// self-loop waiting on shared memory. Atomic updates are observable on every iteration.
 static int is_spin_wait_trace(const IrBlock *const *trace, size_t ntrace, int self_loop) {
     for (size_t t = 0; t < ntrace; ++t)
         if (trace[t]->spin_hint) return 1;
@@ -2232,32 +2741,90 @@ static int is_spin_wait_trace(const IrBlock *const *trace, size_t ntrace, int se
     uint32_t f_end = f_off + (b->guest ? b->guest->flags_size : 0);
     for (uint32_t i = 0; i < b->nops; ++i) {
         const IrOp *o = &b->ops[i];
-        if (o->op == IR_STORE || o->op == IR_STORE_STATE || o->op == IR_CALL || o->op == IR_CALL_IF) return 0;
-        if (o->op == IR_LOAD || o->op == IR_ATOMIC_RMW || o->op == IR_CMPXCHG) has_mem_read = 1;
+        if (o->op == IR_LOAD) has_mem_read = 1;
+        else if (ir_op_exits(o) || o->op == IR_CALL || o->op == IR_CALL_IF) return 0;
         if (o->op == IR_PUT && o->a < b->nops) {
             uint32_t off = (uint32_t)o->imm;
             if (f_end > f_off && off >= f_off && off < f_end) continue;
-            IrOpcode src = (IrOpcode)b->ops[o->a].op;
-            if (src == IR_ADD || src == IR_SUB || src == IR_MUL || src == IR_SHL || src == IR_SHR || src == IR_SAR)
-                return 0; // loop-carried induction variable / counter -> not a pure spin-wait
+            // A read followed by an overlapping write can carry state into the
+            // next iteration, including a widened counter or a linked-list cursor.
+            uint32_t end = off + state_bytes((IrType)o->sty);
+            for (uint32_t j = 0; j < i; ++j) {
+                const IrOp *read = &b->ops[j];
+                if (read->op == IR_GET && read->imm < end && off < read->imm + state_bytes((IrType)read->ty))
+                    return 0;
+            }
         }
     }
     return has_mem_read;
+}
+
+// Fuse at most one observed successor. Both blocks still have independent
+// public entries. The profile never supplies code, register offsets or branch
+// outcomes. Recheck the edge and the register flow against this module's IR.
+static const IrBlock *path_successor(Fn *f) {
+    const IrBlock *a = f->block;
+    const IrTerm *t = &a->term;
+    IrWasmPaths *p = f->paths;
+    if (!p || p->capacity || f->nhot || a->native_fn || a->compat || a->spin_hint ||
+        a->bulk.kind != IR_BULK_NONE) return NULL;
+    for (uint32_t i = 0; i < p->count; ++i) {
+        IrWasmEdge *e = &p->edges[i];
+        if (e->from != a->pc || e->to == a->pc) continue;
+        uint32_t end = a->nops;
+        if (!((t->kind == IR_TERM_JUMP && t->pc == e->to) ||
+              (t->kind == IR_TERM_BRANCH && (t->pc == e->to || t->pc_false == e->to)))) {
+            for (end = 0; end < a->nops; ++end) {
+                const IrOp *op = &a->ops[end];
+                if (op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE && op->imm == e->to) break;
+            }
+            if (end == a->nops || t->kind == IR_TERM_SYSCALL) continue;
+        }
+        int64_t index = block_at(f, e->to);
+        if (index < 0) continue;
+        const IrBlock *b = f->blocks[index];
+        if (b->native_fn || b->compat || b->bulk.kind != IR_BULK_NONE || b->nops > CFG_MAX_OPS ||
+            b->term.kind == IR_TERM_SYSCALL) continue;
+        // Peel just the first iteration. A taken back edge re-enters the
+        // original loop. Never change the fuel stride of a spin wait.
+        int loop = b->term.kind == IR_TERM_BRANCH && b->term.pc == b->pc;
+        if (is_spin_wait_trace(&b, 1, loop)) continue;
+        // Reuse the loop-local spill protocol, but start clean. A side exit
+        // before the producer writes the value must see the incoming state.
+        uint32_t pc = a->guest->pc_offset;
+        for (uint32_t j = 0; j < b->nops && f->nhot < 3; ++j) {
+            const IrOp *o = &b->ops[j];
+            if (o->op != IR_GET || o->ty != IR_I64) continue;
+            uint32_t off = (uint32_t)o->imm;
+            if ((off < pc + 8 && pc < off + 8) || hot_overlap_mask(f, off, 8)) continue;
+            if (edge_value(a, end, b, off, IR_I64)) f->hot[f->nhot++] = off;
+        }
+        if (!f->nhot) continue;
+        f->loop_hot_mask = (1u << f->nhot) - 1u;
+        if (end < a->nops) f->side_op = end + 1;
+        e->slots = f->nhot;
+        ++p->specialized;
+        p->promoted += f->nhot;
+        return b;
+    }
+    return NULL;
 }
 
 // The body of block `index`'s function into `out`: either a structured 2-level nested OP_LOOP,
 // a multi-block loop CFG (OP_LOOP + OP_BR_TABLE), or up to TRACE_MAX fused intra-module JUMP blocks.
 static int function(const IrBlock *const *blocks, const uint32_t *order, size_t count, size_t index,
                     const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot, uint32_t flags,
-                    Buffer *out, const char **why) {
-    Fn f = {.b = out, .block = blocks[index], .blocks = blocks, .order = order, .count = count,
+                    IrWasmPaths *paths, Buffer *out, const char **why) {
+    Fn f = {.b = out, .paths = paths, .block = blocks[index], .blocks = blocks, .order = order, .count = count,
             .nhot = nhot, .mod_nhot = nhot, .hot_dirty = nhot ? ((1u << nhot) - 1u) : 0,
+            .access_template = (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0,
             .cross_tail = (flags & IR_WASM_F_CROSS_TAIL) != 0};
     for (uint32_t k = 0; k < nhot; ++k) {
         f.hot[k] = hot[k];
         f.hot_is32[k] = hot_is32[k];
         f.hot_loc[k] = 2u + k;
     }
+    uint16_t cold_at[COLD_LIMIT];
     const IrBlock *trace[TRACE_MAX];
     size_t ntrace = 1, total_nops = 0;
     int nested_loop = detect_nested_loop(&f, index, trace);
@@ -2279,19 +2846,28 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             trace[ntrace++] = next;
         }
     }
+    int self_loop = !nested_loop && trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
+                    trace[ntrace - 1]->term.pc == trace[0]->pc;
+    // A straight-line successor already has a function. Tail-call it instead of
+    // cloning its body at every predecessor. Keep fusion for structured loops.
+    if (!nested_loop && !self_loop) {
+        ntrace = 1;
+        const IrBlock *next = path_successor(&f);
+        if (next) trace[ntrace++] = next;
+    }
     for (size_t t = 0; t < ntrace; ++t) total_nops += trace[t]->nops;
     uint32_t *local = malloc((total_nops ? total_nops : 1) * sizeof(*local));
     if (!local) {
         *why = "out of memory";
         return -1;
     }
-    int self_loop = !nested_loop && trace[ntrace - 1]->term.kind == IR_TERM_BRANCH &&
-                    trace[ntrace - 1]->term.pc == trace[0]->pc;
     f.self_loop = self_loop;
     f.spin_loop = is_spin_wait_trace(trace, ntrace, self_loop);
+    int needs_tables = 0;
     uint32_t load_ops = (self_loop && trace[0]->bulk.kind == IR_BULK_COPY) ? 1u : 0u;
     uint32_t store_ops = (self_loop && trace[0]->bulk.kind != IR_BULK_NONE) ? 1u : 0u;
     for (size_t t = 0; t < ntrace; ++t) {
+        if (trace[t]->compat || trace[t]->bulk.kind != IR_BULK_NONE) needs_tables = 1;
         for (uint32_t i = 0; i < trace[t]->nops; ++i) {
             IrOpcode k = (IrOpcode)trace[t]->ops[i].op;
             if (k == IR_LOAD || k == IR_LOAD_STATE || k == IR_ATOMIC_RMW || k == IR_CMPXCHG) ++load_ops;
@@ -2306,7 +2882,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     // ([loop_tlb chunks], temporaries, values), the v128s.
     // Promote additional loop-local i64 state slots (e.g. AArch64 x13..x28) into function-private
     // Wasm locals across OP_LOOP so tight loops keep all live registers in hardware CPU registers.
-    uint32_t nloop_hot = 0;
+    uint32_t nloop_hot = f.nhot - f.mod_nhot;
     uint32_t loop_written_mask = 0;
     if (self_loop || nested_loop) {
         struct { uint32_t off, hits; uint8_t written; } lcand[64];
@@ -2412,9 +2988,9 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
     uleb(out, n64), put(out, T_I64);
     uleb(out, n128), put(out, T_V128);
     get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, state)), set(&f, f.state);
-    if (uses_load)
+    if (uses_load && needs_tables)
         get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, load)), set(&f, f.load);
-    if (uses_store)
+    if (uses_store && needs_tables)
         get(&f, L_CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, store)), set(&f, f.store);
     if (has_loop_tlb) {
         for (uint32_t s = 0; s < loop_ld_slots; ++s) i64c(&f, ~UINT64_C(0)), set(&f, f.loop_ld_chunk[s]);
@@ -2434,6 +3010,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
 
     int failed = 0;
     if (nested_loop) {
+        f.charge_at_latch = 1;
         // True structured 2-level nested OP_LOOP (B0 -> B1(self) -> B2 -> B0), zero br_table.
         size_t off0 = 0, off1 = trace[0]->nops, off2 = off1 + trace[1]->nops;
         get(&f, L_FUEL), op(&f, OP_I32_EQZ);
@@ -2445,25 +3022,28 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         op(&f, OP_LOOP), put(out, T_EMPTY); // outer loop
         // Emit B0 (outer header)
         f.block = trace[0], f.local = local + off0, f.state_n = 0, f.ndef = 0;
-        prepare_block_syms(&f);
+        prepare_block(&f, cold_at);
         for (uint32_t i = 0; i < trace[0]->nops && !failed; ++i) failed = operation(&f, i) != 0;
         if (!failed) {
             def_flush(&f, 1);
+            // Charge B0 even on the path that skips the inner loop.
+            get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
+            uint32_t header_dirty = f.hot_dirty;
             if (nested_loop == 2) {
                 value_as(&f, trace[0]->term.cond, IR_I32);
                 if_(&f, T_EMPTY);
             }
-            get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), tee(&f, L_FUEL);
-            op(&f, OP_I32_EQZ);
+            get(&f, L_FUEL), op(&f, OP_I32_EQZ);
             if_(&f, T_EMPTY);
             exit_begin(&f, trace[1]->pc, 0, 0);
             i64c(&f, 0);
             exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
             op(&f, OP_END);
-            // Emit B1 (inner self-loop)
+            // B1 can re-enter with dirty locals even if B0 just flushed them.
+            f.hot_dirty |= ((1u << f.mod_nhot) - 1u) | loop_written_mask;
             op(&f, OP_LOOP), put(out, T_EMPTY);
             f.block = trace[1], f.local = local + off1, f.state_n = 0, f.ndef = 0;
-            prepare_block_syms(&f);
+            prepare_block(&f, cold_at);
             for (uint32_t i = 0; i < trace[1]->nops && !failed; ++i) failed = operation(&f, i) != 0;
             if (!failed) {
                 def_flush(&f, 1);
@@ -2480,7 +3060,11 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                 exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
                 op(&f, OP_END);
             }
-            if (nested_loop == 2) op(&f, OP_END); // end if(cond0)
+            if (nested_loop == 2) {
+                op(&f, OP_END); // end if(cond0)
+                // A flush in B1 did not run on the B0 -> B2 edge.
+                f.hot_dirty |= header_dirty;
+            }
         }
         // Emit B2 (outer latch)
         if (!failed) {
@@ -2491,7 +3075,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
             op(&f, OP_END);
             f.block = trace[2], f.local = local + off2, f.state_n = 0, f.ndef = 0;
-            prepare_block_syms(&f);
+            prepare_block(&f, cold_at);
             for (uint32_t i = 0; i < trace[2]->nops && !failed; ++i) failed = operation(&f, i) != 0;
             if (!failed) {
                 def_flush(&f, 1);
@@ -2512,8 +3096,9 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
             }
         }
     } else {
-        int tight_loop = self_loop && ntrace == 1 && trace[0]->bulk.kind == IR_BULK_NONE && !trace[0]->native_fn;
-        f.tight_loop = tight_loop;
+        int tight_loop = self_loop && ntrace == 1 && trace[0]->bulk.kind == IR_BULK_NONE &&
+                         !trace[0]->native_fn && !has_side_exit(trace[0]);
+        f.charge_at_latch = tight_loop;
         if (tight_loop) {
             get(&f, L_FUEL), op(&f, OP_I32_EQZ);
             if_(&f, T_EMPTY);
@@ -2526,34 +3111,35 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
         for (size_t t = 0, off_l = 0; t < ntrace && !failed; off_l += trace[t]->nops, ++t) {
             f.block = trace[t];
             f.local = local + off_l;
-            prepare_block_syms(&f);
-            // Fuel: check once at trace entry (hoisted before OP_LOOP for tight_loop).
-            if (t == 0 && !tight_loop) {
+            prepare_block(&f, cold_at);
+            // An early exit in a fused trace must not charge the blocks it skips.
+            // Check fuel at each block boundary, keeping the spin-wait yield at entry.
+            if (!tight_loop && (t == 0 || !f.spin_loop)) {
 #ifdef __wasm_atomics__
                 enum { SPIN_BLOCK_STEP = 256 };
 #else
                 enum { SPIN_BLOCK_STEP = 16384 };
 #endif
-                int32_t step = f.spin_loop ? SPIN_BLOCK_STEP : (int32_t)ntrace;
+                int32_t step = f.spin_loop ? SPIN_BLOCK_STEP : 1;
                 if (step == 1) {
                     get(&f, L_FUEL), op(&f, OP_I32_EQZ);
                     if_(&f, T_EMPTY);
-                    exit_begin(&f, trace[0]->pc, 0, 0);
+                    exit_begin(&f, trace[t]->pc, 0, 0);
                     i64c(&f, 0);
                     exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
                     op(&f, OP_END);
-                    if (self_loop && trace[0]->bulk.kind != IR_BULK_NONE) emit_bulk_rep(&f, &trace[0]->bulk);
+                    if (self_loop && trace[t]->bulk.kind != IR_BULK_NONE) emit_bulk_rep(&f, &trace[t]->bulk);
                     get(&f, L_FUEL), i32c(&f, 1), op(&f, OP_I32_SUB), set(&f, L_FUEL);
-                    if (trace[0]->native_fn) {
+                    if (trace[t]->native_fn) {
                         // Fallback-safe host native intrinsic (memcpy/memset/memmove/memcmp/strlen):
                         // Helper returns 1 if handled (RAX/RSP/RIP updated in state), else 0 to fall
                         // through to exact original x86 instructions (faults / COW / edge cases).
                         hot_flush(&f, f.hot_dirty);
                         f.hot_dirty = 0;
-                        i32c(&f, 0x1000 + (trace[0]->native_fn & 0x0f));
+                        i32c(&f, 0x1000 + (trace[t]->native_fn & 0x0f));
                         get(&f, f.state);
-                        i64c(&f, (uint64_t)(trace[0]->native_fn >> 4));
-                        i64c(&f, 0);
+                        i64c(&f, (uint64_t)(trace[t]->native_fn >> 4));
+                        i64c(&f, trace[t]->pc); // revalidate a live intrinsic in this process
                         i64c(&f, 0);
                         op(&f, OP_CALL);
                         uleb(out, FN_HELPER);
@@ -2562,7 +3148,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                         if_(&f, T_EMPTY);
                         if (f.nhot) hot_reload(&f, (1u << f.nhot) - 1), f.hot_dirty = 0;
                         get(&f, f.state);
-                        mem(&f, OP_I64_LOAD, trace[0]->guest->pc_offset);
+                        mem(&f, OP_I64_LOAD, trace[t]->guest->pc_offset);
                         set(&f, f.t64[1]);
                         jump_indirect(&f, f.t64[1], IR_HINT_RETURN, 0);
                         op(&f, OP_END);
@@ -2572,7 +3158,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                     if_(&f, T_EMPTY);
                     get(&f, L_FUEL), op(&f, OP_I32_EQZ);
                     if_(&f, T_EMPTY);
-                    exit_begin(&f, trace[0]->pc, 0, 0);
+                    exit_begin(&f, trace[t]->pc, 0, 0);
                     i64c(&f, 0);
                     exit_end(&f, IR_EXIT_JUMP, 0, 0, 0, 0);
                     op(&f, OP_END);
@@ -2581,7 +3167,31 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
                     get(&f, L_FUEL), i32c(&f, step), op(&f, OP_I32_SUB), set(&f, L_FUEL);
                 }
             }
-            for (uint32_t i = 0; i < trace[t]->nops && !failed; ++i) failed = operation(&f, i) != 0;
+            uint32_t end = f.side_op ? f.side_op - 1 : trace[t]->nops;
+            for (uint32_t i = 0; i < end && !failed; ++i) failed = operation(&f, i) != 0;
+            if (!failed && f.side_op) {
+                // The original suffix executes only when the side exit is not
+                // taken. Give it a private copy of the dirty masks and caches.
+                f.side_op = 0;
+                value_as(&f, trace[t]->ops[end].a, IR_I32);
+                op(&f, OP_I32_EQZ);
+                if_(&f, T_EMPTY);
+                Fn cold = f;
+                for (uint32_t i = end + 1; i < trace[t]->nops && !failed; ++i) failed = operation(&cold, i) != 0;
+                if (failed) f.why = cold.why;
+                else terminator(&cold);
+                op(&f, OP_END);
+            } else if (!failed && t + 1 < ntrace && trace[t]->term.kind == IR_TERM_BRANCH) {
+                // Only the observed arm falls through to the fused body.
+                // The other arm leaves with the source block's fuel and state.
+                const IrTerm *term = &trace[t]->term;
+                int taken = term->pc == trace[t + 1]->pc;
+                value_as(&f, term->cond, IR_I32);
+                if (taken) op(&f, OP_I32_EQZ);
+                if_(&f, T_EMPTY);
+                jump_to(&f, taken ? term->pc_false : term->pc, IR_HINT_NONE, term->insn);
+                op(&f, OP_END);
+            }
             if (!failed && t + 1 < ntrace && trace[t]->term.hint == IR_HINT_CALL)
                 ras_push(&f, trace[t]->term.pc_false);
         }
@@ -2599,7 +3209,7 @@ static int function(const IrBlock *const *blocks, const uint32_t *order, size_t 
 }
 
 // Entry stub for block `index` when `nhot > 0`: loads the hot guest slots into parameters and
-// tail-calls the internal block function (`IMPORTED_FUNCTIONS + count + 3 + index`).
+// tail-calls the internal block function (`internal_base(count) + index`).
 static void stub_function(size_t count, size_t index, const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot,
                           Buffer *out) {
     Fn f = {.b = out};
@@ -2629,12 +3239,15 @@ static void stub_function(size_t count, size_t index, const uint32_t *hot, const
         mem(&f, hot_is32[k] ? OP_I32_LOAD : OP_I64_LOAD, hot[k]);
     }
     op(&f, OP_RETURN_CALL);
-    uleb(out, IMPORTED_FUNCTIONS + (uint64_t)count + 3 + (uint64_t)index);
+    uleb(out, internal_base(count) + (uint64_t)index);
     op(&f, OP_END);
 }
 
+// For compact JIT batches use a bit per block. Score only values produced
+// before a direct edge and read before the first definition at its destination.
+// This is a cost hint only. The private ABI still spills at every public exit.
 static uint32_t pick_hot_regs(const IrBlock *const *blocks, size_t count, uint32_t hot[HOT_REGS],
-                              uint8_t hot_is32[HOT_REGS]) {
+                              uint8_t hot_is32[HOT_REGS], int edges) {
     if (count < 2) return 0;
     int all_compat = 1;
     for (size_t b = 0; b < count; ++b)
@@ -2644,7 +3257,7 @@ static uint32_t pick_hot_regs(const IrBlock *const *blocks, size_t count, uint32
         }
     struct {
         uint32_t off;
-        uint32_t hits;
+        uint32_t hits, writes, inputs;
         uint8_t is32;
     } cand[128];
     uint32_t ncand = 0;
@@ -2668,12 +3281,38 @@ static uint32_t pick_hot_regs(const IrBlock *const *blocks, size_t count, uint32
                     ++cand[j].hits;
                     break;
                 }
-            if (j == ncand && ncand < 128)
-                cand[ncand].off = off, cand[ncand].hits = 1, cand[ncand].is32 = is32, ++ncand;
+            if (j == ncand) {
+                if (ncand == 128) continue;
+                cand[j].off = off, cand[j].hits = 1, cand[j].is32 = is32;
+                cand[j].writes = cand[j].inputs = 0;
+                ++ncand;
+            }
+            if (edges) {
+                uint32_t bit = 1u << b;
+                if (o->op == IR_PUT) cand[j].writes |= bit;
+                else if (!(cand[j].writes & bit)) cand[j].inputs |= bit;
+            }
+        }
+    }
+    if (edges) {
+        uint32_t succ[32] = {0};
+        for (size_t b = 0; b < count; ++b) {
+            const IrTerm *t = &blocks[b]->term;
+            if (t->kind != IR_TERM_JUMP && t->kind != IR_TERM_BRANCH) continue;
+            for (size_t d = 0; d < count; ++d) {
+                if (b == d) continue;
+                if (blocks[d]->pc == t->pc || (t->kind == IR_TERM_BRANCH && blocks[d]->pc == t->pc_false))
+                    succ[b] |= 1u << d;
+            }
+        }
+        for (uint32_t j = 0; j < ncand; ++j) {
+            cand[j].hits = 0;
+            for (uint32_t m = cand[j].writes; m; m &= m - 1)
+                cand[j].hits += (uint32_t)__builtin_popcount(succ[__builtin_ctz(m)] & cand[j].inputs);
         }
     }
     uint32_t nhot = 0;
-    while (nhot < HOT_REGS) {
+    while (nhot < (edges ? 3u : HOT_REGS)) {
         int best = -1;
         for (uint32_t j = 0; j < ncand; ++j) {
             uint32_t jb = cand[j].is32 ? 4u : 8u;
@@ -2693,6 +3332,17 @@ static uint32_t pick_hot_regs(const IrBlock *const *blocks, size_t count, uint32
 }
 
 // ---- The module's own functions -------------------------------------------------------------------------
+
+// Parameter 0 is the state pointer, followed by the module's register values.
+static void flush_registers(const uint32_t *hot, const uint8_t *hot_is32, uint32_t nhot, Buffer *out) {
+    Fn f = {.b = out};
+    uleb(out, 0);
+    for (uint32_t k = 0; k < nhot; ++k) {
+        get(&f, 0), get(&f, 1 + k);
+        mem(&f, hot_is32[k] ? OP_I32_STORE : OP_I64_STORE, hot[k]);
+    }
+    op(&f, OP_END);
+}
 
 // leave, of type (i32 context, i32 fuel, i64 pc, i64 info, i64 exit) -> i32, which the ways out of a
 // block that are seldom taken end in (return_call): no fuel, a fault, a trap, a system call. The
@@ -2775,24 +3425,24 @@ static void mem_slow(Buffer *out) {
     op(&f, OP_END);
 }
 
-// stack_slow, of type (i32 context, i64 addr, i32 size_and_store) -> i32 host_addr:
-// Looks up `addr` in the writable `store` chunk table (< 4 GiB flat table or 64 MiB bands[]).
-// On hit, caches (chunk, slot) into module-private globals G_STK_CHUNK / G_STK_BASE so all
-// subsequent stack accesses across every block/function hit in 0 memory loads. On miss (COW,
-// APART, unmapped, chunk crossing), tail-calls mem_slow (intra-module: Safari/JSC safe).
-static void stack_slow(size_t count, Buffer *out) {
-    Fn f = {.b = out};
-    enum { CONTEXT = 0, ADDR = 1, FLAGS = 2, OFF = 3, SLOT = 4, SZ = 5, BAND_PTR = 6, CHUNK = 7 };
-    uleb(out, 2);
-    uleb(out, 4), put(out, T_I32); // OFF, SLOT, SZ, BAND_PTR
-    uleb(out, 1), put(out, T_I64); // CHUNK
-    get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE - 1), op(&f, OP_I32_AND), set(&f, SZ);
-    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(&f, OP_I32_AND), set(&f, OFF);
-    get(&f, ADDR), i64c(&f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(&f, OP_I64_AND), set(&f, CHUNK);
-
+// Shared by ordinary 64-bit accesses and stack/TLS misses. The arena, loop TLB and
+// address-cache hits stay inline. Return a chunk base or zero; the caller still checks
+// crossing, permissions and faults at the original instruction. TABLE selects load/store.
+// In template mode the high bits carry an optional access size. Size zero
+// preserves the base-only contract for stack/TLS, loop and address caches.
+static void chunk_base(size_t count, int access_template, Buffer *out) {
+    _Static_assert(offsetof(IrWasmContext, store) == offsetof(IrWasmContext, load) + STORE_DELTA &&
+                   offsetof(IrWasmBand, store) == offsetof(IrWasmBand, load) + STORE_DELTA, "table offsets");
+    Fn f = {.b = out, .count = count};
+    enum { CONTEXT = 0, ADDR = 1, TABLE = 2, SLOT = 3, BAND_PTR = 4, SIZE = 5, OFF = 6 };
+    uleb(out, 1), uleb(out, access_template ? 4 : 2), put(out, T_I32);
+    if (access_template) {
+        get(&f, TABLE), i32c(&f, 3), op(&f, OP_I32_SHR_U), set(&f, SIZE);
+        get(&f, TABLE), i32c(&f, STORE_DELTA), op(&f, OP_I32_AND), set(&f, TABLE);
+    }
     get(&f, ADDR), i64c(&f, 32), op(&f, OP_I64_SHR_U), op(&f, OP_I64_EQZ);
     if_(&f, T_EMPTY);
-    get(&f, CONTEXT), mem(&f, OP_I32_LOAD, (uint32_t)offsetof(IrWasmContext, store));
+    get(&f, CONTEXT), get(&f, TABLE), op(&f, OP_I32_ADD), mem(&f, OP_I32_LOAD, offsetof(IrWasmContext, load));
     get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, IR_WASM_CHUNK_SHIFT), op(&f, OP_I32_SHR_U);
     i32c(&f, 2), op(&f, OP_I32_SHL), op(&f, OP_I32_ADD);
     mem(&f, OP_I32_LOAD, 0), set(&f, SLOT);
@@ -2804,7 +3454,8 @@ static void stack_slow(size_t count, Buffer *out) {
     get(&f, ADDR), i64c(&f, ~((UINT64_C(1) << IR_WASM_BAND_SHIFT) - 1)), op(&f, OP_I64_AND);
     op(&f, OP_I64_EQ);
     if_(&f, T_EMPTY);
-    get(&f, BAND_PTR), mem(&f, OP_I32_LOAD, (uint32_t)(offsetof(IrWasmContext, bands[0]) + offsetof(IrWasmBand, store)));
+    get(&f, BAND_PTR), get(&f, TABLE), op(&f, OP_I32_ADD);
+    mem(&f, OP_I32_LOAD, offsetof(IrWasmContext, bands[0].load));
     tee(&f, BAND_PTR);
     if_(&f, T_EMPTY);
     get(&f, BAND_PTR);
@@ -2816,7 +3467,42 @@ static void stack_slow(size_t count, Buffer *out) {
     op(&f, OP_END);
     op(&f, OP_END);
 
+    if (access_template) {
+        get(&f, SIZE);
+        if_(&f, T_EMPTY);
+        get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, (1 << IR_WASM_CHUNK_SHIFT) - 1);
+        op(&f, OP_I32_AND), tee(&f, OFF);
+        i32c(&f, 1 << IR_WASM_CHUNK_SHIFT), get(&f, SIZE), op(&f, OP_I32_SUB), op(&f, OP_I32_GT_U);
+        get(&f, SLOT), op(&f, OP_I32_EQZ), op(&f, OP_I32_OR);
+        if_(&f, T_EMPTY);
+        get(&f, CONTEXT), get(&f, ADDR), get(&f, SIZE);
+        i32c(&f, IR_WASM_ACCESS_STORE), i32c(&f, 0), get(&f, TABLE), op(&f, OP_SELECT), op(&f, OP_I32_OR);
+        op(&f, OP_RETURN_CALL), uleb(out, fn_mem_slow(&f));
+        op(&f, OP_END);
+        get(&f, SLOT), get(&f, OFF), op(&f, OP_I32_ADD), op(&f, OP_RETURN);
+        op(&f, OP_END);
+    }
     get(&f, SLOT);
+    op(&f, OP_END);
+}
+
+// stack_slow, of type (i32 context, i64 addr, i32 size_and_store) -> i32 host_addr:
+// Looks up `addr` in the writable `store` chunk table (< 4 GiB flat table or 64 MiB bands[]).
+// On hit, caches (chunk, slot) into module-private globals G_STK_CHUNK / G_STK_BASE so all
+// subsequent stack accesses across every block/function hit in 0 memory loads. On miss (COW,
+// APART, unmapped, chunk crossing), tail-calls mem_slow (intra-module: Safari/JSC safe).
+static void stack_slow(size_t count, Buffer *out) {
+    Fn f = {.b = out, .count = count};
+    enum { CONTEXT = 0, ADDR = 1, FLAGS = 2, OFF = 3, SLOT = 4, SZ = 5, CHUNK = 6 };
+    uleb(out, 2);
+    uleb(out, 3), put(out, T_I32); // OFF, SLOT, SZ
+    uleb(out, 1), put(out, T_I64); // CHUNK
+    get(&f, FLAGS), i32c(&f, IR_WASM_ACCESS_STORE - 1), op(&f, OP_I32_AND), set(&f, SZ);
+    get(&f, ADDR), op(&f, OP_I32_WRAP_I64), i32c(&f, (1 << IR_WASM_CHUNK_SHIFT) - 1), op(&f, OP_I32_AND), set(&f, OFF);
+    get(&f, ADDR), i64c(&f, ~((UINT64_C(1) << IR_WASM_CHUNK_SHIFT) - 1)), op(&f, OP_I64_AND), set(&f, CHUNK);
+
+    get(&f, CONTEXT), get(&f, ADDR), i32c(&f, STORE_DELTA);
+    op(&f, OP_CALL), uleb(out, fn_chunk(&f)), tee(&f, SLOT);
     if_(&f, T_EMPTY);
     get(&f, FLAGS), i32c(&f, STACK_SLOW_TLS), op(&f, OP_I32_AND);
     if_(&f, T_EMPTY);
@@ -2836,7 +3522,7 @@ static void stack_slow(size_t count, Buffer *out) {
     get(&f, CONTEXT), get(&f, ADDR);
     get(&f, FLAGS), i32c(&f, ~STACK_SLOW_TLS), op(&f, OP_I32_AND);
     op(&f, OP_RETURN_CALL);
-    uleb(out, IMPORTED_FUNCTIONS + (uint64_t)count + 1); // mem_slow (same module)
+    uleb(out, fn_mem_slow(&f)); // mem_slow (same module)
     op(&f, OP_END);
 }
 
@@ -2913,8 +3599,8 @@ static int by_pc(const void *x, const void *y) {
     return a < b ? -1 : a > b;
 }
 
-int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t flags, unsigned char **out, size_t *size,
-                         const char **why) {
+int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t flags, IrWasmPaths *paths,
+                         unsigned char **out, size_t *size, const char **why) {
     *out = NULL;
     *size = 0;
     *why = NULL;
@@ -2940,8 +3626,12 @@ int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t fl
 
     uint32_t hot[HOT_REGS];
     uint8_t hot_is32[HOT_REGS];
-    uint32_t nhot = pick_hot_regs(blocks, count, hot, hot_is32);
+    int compact = (flags & IR_WASM_F_COMPACT) != 0;
+    if (!compact || count > 32) paths = NULL;
+    int edges = compact && count <= 32 && ((flags & IR_WASM_F_EDGE_REGS) || (paths && paths->capacity));
+    uint32_t nhot = compact && !edges ? 0 : pick_hot_regs(blocks, count, hot, hot_is32, edges);
 
+    if (paths && paths->capacity && nhot) ++paths->batches;
     Buffer module = {0}, body = {0};
     static const unsigned char magic[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
     put_bytes(&module, magic, sizeof(magic));
@@ -2949,8 +3639,10 @@ int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t fl
     size_t nchunks = nhot ? (count + PC_LOOKUP_LEAF - 1) / PC_LOOKUP_LEAF : 0;
     size_t nlookup = nhot ? (nchunks == 1 ? 1 : (1 + nchunks)) : 0;
 
-    // Types: the block's, the helper's, the operation's, the access's, leave's[, internal, pc_lookup].
-    uleb(&body, nhot ? 7 : 5);
+    size_t nfunctions = nhot ? 2 * count + HOT_HELPERS + nlookup : count + COMMON_HELPERS;
+
+    // Types: the block's, the helper's, the operation's, the access's, leave's[, internal, pc_lookup, flush].
+    uleb(&body, nhot ? 8 : 5);
     put(&body, 0x60), uleb(&body, 2), put(&body, T_I32), put(&body, T_I32), uleb(&body, 1), put(&body, T_I32);
     put(&body, 0x60), uleb(&body, 5), put(&body, T_I32), put(&body, T_I32), put(&body, T_I64), put(&body, T_I64),
         put(&body, T_I64), uleb(&body, 1), put(&body, T_I64);
@@ -2965,6 +3657,9 @@ int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t fl
         for (uint32_t k = 0; k < nhot; ++k) put(&body, hot_is32[k] ? T_I32 : T_I64);
         uleb(&body, 1), put(&body, T_I32);
         put(&body, 0x60), uleb(&body, 1), put(&body, T_I64), uleb(&body, 1), put(&body, T_I32);
+        put(&body, 0x60), uleb(&body, 1 + nhot), put(&body, T_I32);
+        for (uint32_t k = 0; k < nhot; ++k) put(&body, hot_is32[k] ? T_I32 : T_I64);
+        uleb(&body, 0);
     }
     section(&module, 1, &body);
 
@@ -2984,12 +3679,14 @@ int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t fl
     section(&module, 2, &body);
 
     body.size = 0;
-    uleb(&body, nhot ? (2 * count + 3 + nlookup) : (count + 2));
+    uleb(&body, nfunctions);
     for (size_t i = 0; i < count; ++i) uleb(&body, TYPE_BLOCK);
     uleb(&body, TYPE_LEAVE);
-    uleb(&body, TYPE_ACCESS);
+    uleb(&body, TYPE_ACCESS); // mem_slow
+    uleb(&body, TYPE_ACCESS); // chunk_base
     if (nhot) {
         uleb(&body, TYPE_ACCESS); // stack_slow
+        uleb(&body, TYPE_FLUSH);
         for (size_t i = 0; i < count; ++i) uleb(&body, TYPE_INTERNAL);
         for (size_t i = 0; i < nlookup; ++i) uleb(&body, TYPE_PC_LOOKUP);
     }
@@ -3034,12 +3731,12 @@ int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t fl
         put(&body, OP_I32_CONST), sleb(&body, 0), put(&body, OP_END);
         put(&body, 0x00); // elemkind: funcref
         uleb(&body, count);
-        for (size_t i = 0; i < count; ++i) uleb(&body, IMPORTED_FUNCTIONS + (uint64_t)count + 3 + i);
+        for (size_t i = 0; i < count; ++i) uleb(&body, internal_base(count) + i);
     }
     section(&module, 9, &body);
 
     body.size = 0;
-    uleb(&body, nhot ? (2 * count + 3 + nlookup) : (count + 2));
+    uleb(&body, nfunctions);
     Buffer fn = {0};
     int failed = 0;
     if (nhot) {
@@ -3053,7 +3750,7 @@ int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t fl
     } else {
         for (size_t i = 0; i < count && !failed; ++i) {
             fn.size = 0;
-            if (function(blocks, order, count, i, NULL, NULL, 0, flags, &fn, why)) {
+            if (function(blocks, order, count, i, NULL, NULL, 0, flags, paths, &fn, why)) {
                 failed = 1;
                 break;
             }
@@ -3076,6 +3773,13 @@ int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t fl
         put_bytes(&body, fn.bytes, fn.size);
         if (fn.failed) failed = 1;
     }
+    if (!failed) {
+        fn.size = 0;
+        chunk_base(count, (flags & IR_WASM_F_ACCESS_TEMPLATE) != 0, &fn);
+        uleb(&body, fn.size);
+        put_bytes(&body, fn.bytes, fn.size);
+        if (fn.failed) failed = 1;
+    }
     if (nhot && !failed) {
         fn.size = 0;
         stack_slow(count, &fn);
@@ -3084,9 +3788,16 @@ int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t fl
         if (fn.failed) failed = 1;
     }
     if (nhot && !failed) {
+        fn.size = 0;
+        flush_registers(hot, hot_is32, nhot, &fn);
+        uleb(&body, fn.size);
+        put_bytes(&body, fn.bytes, fn.size);
+        if (fn.failed) failed = 1;
+    }
+    if (nhot && !failed) {
         for (size_t i = 0; i < count && !failed; ++i) {
             fn.size = 0;
-            if (function(blocks, order, count, i, hot, hot_is32, nhot, flags, &fn, why)) {
+            if (function(blocks, order, count, i, hot, hot_is32, nhot, flags, paths, &fn, why)) {
                 failed = 1;
                 break;
             }
@@ -3101,7 +3812,7 @@ int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t fl
             put_bytes(&body, fn.bytes, fn.size);
             if (fn.failed) failed = 1;
         } else if (!failed && nchunks > 1) {
-            uint64_t leaf_base = IMPORTED_FUNCTIONS + 2 * (uint64_t)count + 4;
+            uint64_t leaf_base = internal_base(count) + count + 1;
             fn.size = 0;
             pc_lookup_top(blocks, order, count, nchunks, leaf_base, &fn);
             uleb(&body, fn.size);
@@ -3130,6 +3841,11 @@ int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t fl
     *out = module.bytes;
     *size = module.size;
     return 0;
+}
+
+int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t flags, unsigned char **out, size_t *size,
+                         const char **why) {
+    return ir_wasm_module_paths(blocks, count, flags, NULL, out, size, why);
 }
 
 int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **out, size_t *size, const char **why) {

@@ -199,6 +199,35 @@ typedef struct IrTerm {
     uint64_t ic_target; // optional runtime-profiled monomorphic target for IR_TERM_JUMP_IND
 } IrTerm;
 
+// Optional lowering of a constant-argument helper. Comparisons require
+// non-NaN, non-subnormal operands. Arithmetic additionally checks rounding,
+// exceptions and result magnitudes. On failure execute the original call.
+typedef enum {
+    IR_SIMD_NONE, IR_SIMD_ADD, IR_SIMD_SUB, IR_SIMD_MUL, IR_SIMD_DIV,
+    IR_SIMD_SQRT, IR_SIMD_DOT, IR_SIMD_FROM_INT, IR_SIMD_TO_INT, IR_SIMD_RESIZE,
+    IR_SIMD_MIN, IR_SIMD_MAX, IR_SIMD_CMP, IR_SIMD_FLAGS,
+    IR_SIMD_SHUFFLE, IR_SIMD_SWIZZLE, IR_SIMD_BLEND, IR_SIMD_MOVEMASK,
+} IrSimdOp;
+
+typedef struct IrSimdCall {
+    IrSimdOp op;
+    uint32_t dst, src; // byte offsets in guest state
+    uint32_t control, mask, expected;
+    uint8_t scalar, lane64; // floating lane width, destination width for RESIZE
+    uint8_t int64, truncate; // integer width (scalar conversions only), round toward zero
+    uint8_t products, outputs; // DOT input and output lane masks
+    // Mask comparisons in predicate order EQ, LT, LE, false, NE, GE, GT, true.
+    // FLAGS returns the guest's less/equal bits, or zero for greater.
+    uint8_t predicate, less, equal;
+    // Byte shuffle of dst || src followed by clearing selected bytes.
+    uint8_t lanes[16];
+    uint16_t clear;
+    uint8_t index_mask; // SWIZZLE: mask each source byte before indexing dst
+    // Variable blend selects src on a set sign bit in the mask register.
+    uint32_t mask_reg;
+    uint8_t blend_shift; // log2 of mask lane width in bytes
+} IrSimdCall;
+
 // The guest state's layout, as its front end defines it.
 typedef struct IrGuest {
     const char *name;
@@ -209,15 +238,14 @@ typedef struct IrGuest {
     // the precise-state order: what a front end passes to its helpers, and what LOAD_STATE fills
     // and STORE_STATE stores from for memory operands of more than 8 bytes.
     uint32_t scratch_offset, scratch_size;
-    // Arithmetic condition-flag slots (e.g. AArch64 N/Z/C/V, x86-64 CF..OF): cross-block liveness
-    // (ir_optimize_module) preserves their liveness across IR_LOAD/IR_STORE instead of treating
-    // memory accesses as flag reads. Zero size disables this.
+    // Wasm spin-loop detection ignores writes to arithmetic flags when looking for counters.
     uint32_t flags_offset, flags_size;
     // A name for the slot at `offset` (for ir_print), or NULL.
     const char *(*slot_name)(uint32_t offset);
     // Every helper its front end calls, helpers[h->id] == h (NULL where no helper has the number).
     const IrHelper *const *helpers;
     uint32_t helper_count;
+    int (*simd_call)(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out);
 } IrGuest;
 
 enum { IR_BLOCK_RANGES = 8 };
@@ -234,6 +262,7 @@ enum {
     IR_NATIVE_WCSLEN = 6,
     IR_NATIVE_MEMCHR = 7,
     IR_NATIVE_STRCMP = 8,
+    IR_NATIVE_MUSL = 9, // JIT/AOT SysV entry, resolved by its guest PC
     IR_NATIVE_ABI_SYSV64 = 0 << 4,
     IR_NATIVE_ABI_CDECL32 = 1 << 4,
     IR_NATIVE_ABI_WIN64 = 2 << 4,
@@ -356,8 +385,5 @@ int ir_op_cold_put_applies(const IrBlock *b, uint32_t put, uint32_t at);
 // nothing uses, and compacts the block; then marks the cold operations (IR_OP_COLD). Returns how
 // many operations it removed.
 uint32_t ir_optimize(IrBlock *b);
-// Inter-block dead state-PUT elimination across a module's blocks (especially dead x86 flags across
-// branches/jumps); returns total dead PUTs killed.
-uint32_t ir_optimize_module(IrBlock *blocks, size_t count);
 
 #endif

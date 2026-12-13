@@ -533,7 +533,7 @@ static const char *configure_engine(const WindowsWorkerOptions *options) {
 
 enum {
     PART_PROCESS = 1, PART_THREAD, PART_HANDOFF, PART_ALLOCATIONS, PART_ARGV, PART_EGRESS, PART_BROKER, PART_DNS,
-    PART_HANDLES, PART_SOCKETS, PART_REQUEST
+    PART_HANDLES, PART_SOCKETS, PART_REQUEST, PART_IMAGES
 };
 
 static KernelHandoffFiles socket_handoff(const WindowsSnapshotView *view) {
@@ -565,10 +565,23 @@ typedef struct {
     uint32_t executable_inherited;
     WindowsFileRecord executable;
     char exec_path[KERNEL_PATH_MAX], program_path[KERNEL_PATH_MAX];
-    uint64_t mapped_count;
-    struct { uint64_t base, low, size; } mapped[128];
     LinuxSigAction actions[64];
 } ForkProcess;
+
+// The private fork snapshot holds guest addresses only. The new worker owns its
+// reservations, and never inherits the parent's host pointers or ELF parsing plans.
+typedef struct {
+    uint64_t base, low, size;
+} ForkImage;
+
+static int write_fork_images(void *out, const void *context, size_t size, uint32_t pid) {
+    (void)pid;
+    const WindowsMappedElf *mapped = context;
+    ForkImage *records = out;
+    for (size_t i = 0; i < size / sizeof(*records); ++i)
+        records[i] = (ForkImage){.base = (uintptr_t)mapped[i].base, .low = mapped[i].low, .size = mapped[i].size};
+    return 0;
+}
 
 typedef struct {
     uint64_t clear_tid;
@@ -653,17 +666,10 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     process.vdso = image->vdso.value;
     process.vdso_sigreturn = self->process.vdso_sigreturn;
     process.umask = kernel_files->fs->umask;
-    process.mapped_count = image->mapped_count;
     const KernelExec *exec = &self->program.exec;
     strcpy(process.exec_path, exec->path);
     strcpy(process.program_path, exec->program);
     strcpy(process.cwd, kernel_files->fs->cwd.path);
-    for (size_t index = 0; index < image->mapped_count; ++index) {
-        const WindowsMappedElf *elf = &image->mapped[index];
-        process.mapped[index].base = (uintptr_t)elf->base;
-        process.mapped[index].low = elf->low;
-        process.mapped[index].size = elf->size;
-    }
     kernel_signal_copy_actions(task->process, process.actions);
     if (request->flags & KERNEL_CLONE_CLEAR_SIGHAND) kernel_signal_clear_actions(process.actions);
 
@@ -706,6 +712,8 @@ static int64_t spawn_child(KernelTask *task, int32_t pid, const GuestContext *re
     if (!error) error = windows_snapshot_add(snapshot, PART_ARGV, argv, argv_size);
     if (!error) error = windows_snapshot_add(snapshot, PART_PROCESS, &process, sizeof(process));
     if (!error) error = windows_snapshot_add(snapshot, PART_THREAD, &thread, sizeof(thread));
+    if (!error) error = windows_snapshot_add_prepared(snapshot, PART_IMAGES, image->mapped,
+                                                     image->mapped_count * sizeof(ForkImage), write_fork_images);
     if (!error) error = snapshot_handoff(snapshot, &handoff);
     if (!error) error = windows_snapshot_add(snapshot, PART_ALLOCATIONS, allocations,
                                              allocation_count * sizeof(*allocations));
@@ -885,7 +893,7 @@ static MmSpace process_space(void *context, KernelProcess *process) {
     return windows_memory_space(&self->image.memory, &self->image.allocations);
 }
 
-// KernelInprocessOps.space_forked: the heap, the vDSO and the images the loader mapped are the
+// KernelInprocessOps.space_forked: the heap and the vDSO are the
 // child's as the parent's (as a host fork's child gets them, restore_fork); its stack outlives its
 // program, as the loader's own does (windows_allocations_keep).
 static void space_forked(void *context, KernelInprocessChild *child, KernelProcess *parent) {
@@ -896,10 +904,6 @@ static void space_forked(void *context, KernelInprocessChild *child, KernelProce
     image->brk_start = from->brk_start;
     image->brk = from->brk;
     image->vdso = from->vdso;
-    image->mapped_count = from->mapped_count;
-    for (size_t index = 0; index < from->mapped_count; ++index)
-        image->mapped[index] = (WindowsMappedElf){.base = from->mapped[index].base, .low = from->mapped[index].low,
-                                                  .size = from->mapped[index].size, .allocated = 1};
     const GuestRegion *stack = &image->memory.stack;
     windows_allocations_keep(&image->memory, &image->allocations, stack->start.value, stack->size);
 }
@@ -909,6 +913,16 @@ static void space_forked(void *context, KernelInprocessChild *child, KernelProce
 static int thread_fork(void *context, KernelTask *parent, KernelInprocessChild *child, const KernelCloneArgs *request) {
     (void)context;
     WorkerProcess *self = child->host, *from = worker_process(parent->process);
+    // This hook can report allocation failure to core, which discards the child.
+    // The copied pages are owned by the child's address space (mm_fork_copy).
+    WindowsImage *image = &self->image;
+    int error = windows_image_reserve(image, from->image.mapped_count);
+    if (error) return error;
+    for (size_t i = 0; i < from->image.mapped_count; ++i) {
+        const WindowsMappedElf *elf = &from->image.mapped[i];
+        image->mapped[i] = (WindowsMappedElf){.base = elf->base, .low = elf->low, .size = elf->size, .allocated = 1};
+    }
+    image->mapped_count = from->image.mapped_count;
     WindowsThread *first = &self->main_thread;
     first->guest.clear_tid = request->flags & KERNEL_CLONE_CHILD_CLEARTID ? request->child_tid : 0;
     // The child's engine starts from what its parent's shares.
@@ -1053,11 +1067,14 @@ static const char *restore_fork(WorkerProcess *self, const WindowsSnapshotView *
     self->image.brk_start = process->brk_start;
     self->image.brk = process->brk;
     self->image.vdso = (GuestAddress){process->vdso};
-    self->image.mapped_count = process->mapped_count;
-    for (size_t index = 0; index < process->mapped_count; ++index)
-        self->image.mapped[index] = (WindowsMappedElf){.base = (unsigned char *)(uintptr_t)process->mapped[index].base,
-                                                 .low = process->mapped[index].low,
-                                                 .size = (size_t)process->mapped[index].size};
+    const ForkImage *images = windows_snapshot_find(view, PART_IMAGES, &size);
+    if (!images || size % sizeof(*images)) return "fork snapshot with a malformed image table";
+    size_t count = size / sizeof(*images);
+    if (windows_image_reserve(&self->image, count)) return "cannot allocate the fork image table";
+    for (size_t i = 0; i < count; ++i)
+        self->image.mapped[i] = (WindowsMappedElf){.base = (unsigned char *)(uintptr_t)images[i].base,
+                                                   .low = images[i].low, .size = (size_t)images[i].size};
+    self->image.mapped_count = count;
     const WindowsAllocationRecord *allocations = windows_snapshot_find(view, PART_ALLOCATIONS, &size);
     if (allocations && windows_allocations_adopt(allocations, size / sizeof(*allocations), &self->image.memory,
                                                  windows_image_data_protection, &self->image.allocations))

@@ -97,7 +97,6 @@ typedef struct WasmA64Thread {
     IrInterp interp;
     IrWasmContext aot_ctx;
     uint64_t aot_ctx_gen;
-    uint32_t aot_jumps_gen;
     int aot_ctx_valid;
     GuestContext regs;
     _Alignas(16) unsigned char vbuf[32][16];
@@ -332,14 +331,16 @@ WASM_EXPORT("vmia_aot_access") uint32_t vmia_aot_access(uint32_t context, uint64
 
 static int aot_run(WasmA64Thread *t, uint32_t fn, int fuel, int *ran, IrExit *exit_out) {
     WasmA64Process *self = t->process;
-    const GuestWindow *window = &self->space.paged.view;
     uint64_t gen = atomic_load_explicit(&self->generation, memory_order_acquire);
-    if (!t->aot_ctx_valid || t->aot_ctx_gen != gen || t->aot_jumps_gen != self->jumps.alloc_gen) {
-        wasm_aot_ctx_prepare(&t->aot_ctx, &t->s, window, self->jumps.entries, self->jumps.mask, gen, self->serial);
+    if (!t->aot_ctx_valid || t->aot_ctx_gen != gen) {
+        uint32_t pg = (uint32_t)((gen + 1u) ^ (self->serial << 16));
+        wasm_aot_ctx_prepare(&t->aot_ctx, &self->space, pg ? pg : 1u);
         t->aot_ctx_gen = gen;
-        t->aot_jumps_gen = self->jumps.alloc_gen;
         t->aot_ctx_valid = 1;
     }
+    t->aot_ctx.state = (uint32_t)(uintptr_t)&t->s;
+    t->aot_ctx.jumps = (uint32_t)(uintptr_t)self->jumps.entries;
+    t->aot_ctx.jump_mask = self->jumps.mask;
     t->aot_ctx.fuel = fuel;
     t->aot_ctx.cross_depth = 0;
     ++worker.aot_calls;
@@ -565,20 +566,22 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                     }
                 if (ro) ir_interp_link(&t->interp, pc, code);
             }
-            int budget = worker.aot_off ? (slice_limit - blocks) : 16;
+            uint64_t path[WASM_AOT_CHAIN];
+            int budget = worker.aot_off ? (slice_limit - blocks) : WASM_AOT_CHAIN;
             if (budget > slice_limit - blocks) budget = slice_limit - blocks;
-            kind = ir_interp_exec_chain(&t->interp, code, &t->s, &memory, &exit, budget, &ran);
+            kind = ir_interp_exec_chain(&t->interp, code, &t->s, &memory, &exit, budget, &ran, use_aot ? path : NULL);
             worker.interpreted += (uint64_t)(ran > 0 ? ran : 1);
             blocks += ran > 0 ? ran - 1 : 0;
-            if (kind == 0) kind = exit.kind == IR_EXIT_JUMP ? AARCH64_EXIT_MISS : aarch64_cpu_exit(&t->s, &exit);
-            if (use_aot) {
+            if (use_aot && !kind) {
                 uint64_t hit_serial = self->serial ^ ((uint64_t)self->jumps.alloc_gen << 24);
-                uint32_t hits = wasm_aot_hit_bump(&worker.hits, hit_serial, pc, 2u);
-                if (hits == WASM_AOT_JIT_THRESHOLD || hits == WASM_AOT_JIT_FLUSH_THRESHOLD)
-                    wasm_aot_live_compile_hot(&self->jumps, &self->aot_live, &worker.gcache, self, &a64_lift_ops, pc,
-                                              hits == WASM_AOT_JIT_FLUSH_THRESHOLD, &worker.aot_modules,
+                wasm_aot_record_path(&worker.hits, hit_serial, path, ran, &exit);
+                int action = wasm_aot_visit(&self->aot_live, &worker.hits, hit_serial, pc, 2u, ran);
+                if (action != WASM_JIT_WAIT)
+                    wasm_aot_live_compile_hot(&self->jumps, &self->aot_live, &worker.gcache, self, &a64_lift_ops,
+                                              &worker.hits, hit_serial, pc, action == WASM_JIT_FLUSH, &worker.aot_modules,
                                               &worker.aot_compiled);
             }
+            if (kind == 0) kind = exit.kind == IR_EXIT_JUMP ? AARCH64_EXIT_MISS : aarch64_cpu_exit(&t->s, &exit);
         }
 
         if (kind == AARCH64_EXIT_SYSCALL) {
@@ -688,6 +691,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     *program = (KernelProgram){0};
     int error = install_program(self, t);
     if (error) return error;
+    t->aot_ctx_valid = 0;
     self->aot_live = (WasmAotLiveState){0};
     if (!worker.aot_off) wasm_aot_global_preload(&worker.gcache, &self->jumps, self, &a64_lift_ops);
     show_program(self);
@@ -892,6 +896,14 @@ static const HostTask host_task = {
 
 // ---- Wasm embedder exports ------------------------------------------------------------------------
 
+WASM_EXPORT("vmia_jit_set_codegen")
+void vmia_jit_set_codegen(uint32_t access_template, uint32_t edge_regs) {
+    uint32_t *flags = &worker.gcache.wasm_flags;
+    *flags &= ~(uint32_t)(IR_WASM_F_ACCESS_TEMPLATE | IR_WASM_F_EDGE_REGS);
+    if (access_template) *flags |= IR_WASM_F_ACCESS_TEMPLATE;
+    if (edge_regs) *flags |= IR_WASM_F_EDGE_REGS;
+}
+
 WASM_EXPORT("vmia_aot_set_cross_tail")
 void vmia_aot_set_cross_tail(uint32_t on) {
     if (on) worker.gcache.wasm_flags |= IR_WASM_F_CROSS_TAIL;
@@ -910,6 +922,7 @@ static WasmImage *images;
 WASM_EXPORT("vmia_alloc") void *vmia_alloc(size_t size) { return malloc(size ? size : 1); }
 WASM_EXPORT("vmia_free") void vmia_free(void *pointer) { free(pointer); }
 
+WASM_IMPORT("image_sha256") int wasm_image_sha256(const unsigned char *bytes, size_t size, unsigned char digest[32]);
 WASM_IMPORT("image_read") int32_t wasm_image_read_import(uint64_t offset, uint32_t length, void *dst);
 
 static int wasm_image_range_read_cb(void *ctx, uint64_t offset, size_t length, void *out) {
@@ -1307,6 +1320,7 @@ static const char *mount_file_systems(WasmA64Process *self) {
     if (!image) return "no such image: the embedder registers it first (vmia_image)";
     if (image->bytes) {
         if (kernel_imagefs_init(&worker.image, image->bytes, image->size)) return "the image is not an ELFROOT pack";
+        worker.image.hash_pack = wasm_image_sha256;
     } else {
         KernelImageSource src;
         kernel_image_block_cache_init(&worker.image_cache, (uint64_t)image->size, 1024u * 1024u,

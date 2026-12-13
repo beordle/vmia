@@ -22,6 +22,19 @@
 
 // ---- ELF images ---------------------------------------------------------------------------------
 
+int windows_image_reserve(WindowsImage *image, size_t count) {
+    if (count <= image->mapped_capacity) return 0;
+    const size_t limit = SIZE_MAX / sizeof(*image->mapped);
+    if (count > limit) return -LINUX_ENOMEM;
+    size_t capacity = image->mapped_capacity ? image->mapped_capacity : 8;
+    while (capacity < count) capacity = capacity > limit / 2 ? count : capacity * 2;
+    WindowsMappedElf *mapped = realloc(image->mapped, capacity * sizeof(*mapped));
+    if (!mapped) return -LINUX_ENOMEM;
+    image->mapped = mapped;
+    image->mapped_capacity = capacity;
+    return 0;
+}
+
 const char *windows_image_set_page_size(WindowsImage *image, const GuestAbi *abi) {
     SYSTEM_INFO system;
     GetSystemInfo(&system);
@@ -127,12 +140,14 @@ failure:
 // here and in one restored from any host.
 static int map_elf(const WindowsLoader *loader, const KernelImageFile *file, ElfImage *plan, WindowsImage *image,
                    uint64_t hint, GuestAddress *bias) {
-    if (image->mapped_count == WINDOWS_IMAGE_ELF_LIMIT) return -LINUX_ENOMEM;
+    // Both placement paths append only after the mapping succeeds.
+    int error = windows_image_reserve(image, image->mapped_count + 1);
+    if (error) return error;
     // A guest window holds a fixed-address image at its own addresses (window_memory.h).
     if (plan->fixed && loader->place_fixed && !image->memory.window)
         return map_fixed_elf(loader, file->bytes->data, plan, image, hint, bias);
     uint64_t low, high;
-    int error = kernel_image_span(plan, image->memory.page_size, &low, &high);
+    error = kernel_image_span(plan, image->memory.page_size, &low, &high);
     if (error) return error;
     uint64_t at = 0;
     if (!plan->fixed) {
@@ -293,6 +308,7 @@ void windows_image_release(WindowsImage *image) {
         if (!elf->allocated) free_image_pages(elf->placed ? elf->placed : elf->base, elf->size, elf->placed != NULL);
         elf_plan_destroy(&elf->segments);
     }
+    free(image->mapped);
     kernel_objects_forget(&image->memory);
     guest_regions_dispose(&image->memory);
 }

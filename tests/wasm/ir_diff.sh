@@ -4,14 +4,22 @@
 # its x86-64 front end, and runs it in Node: random IR blocks, then x86-64 blocks lifted from
 # VMIA_TEST_ROOTFS's /bin/busybox, each seed's cases run both ways and compared.
 #
-#   sh tests/wasm/ir_diff.sh BUILD_DIR [SEEDS [CASES]]
+#   sh tests/wasm/ir_diff.sh [--mt] BUILD_DIR [SEEDS [CASES]]
 #
 # Needs zig (ZIG) and Node (NODE); without Node it builds and says so (exit 0). SEEDS (default 8)
 # seeds of CASES (default 3000) cases in each mode. Exits 1 at the first difference.
 set -eu
 
+target="-target wasm32-wasi"
+ldflags=
+if [ "${1:-}" = --mt ]; then
+    shift
+    # Match the shared memory imported by code generated for vmia-mt.wasm.
+    target="$target -pthread -matomics -mbulk-memory"
+    ldflags="-Wl,--shared-memory -Wl,--max-memory=4294901760"
+fi
 if [ "$#" -lt 1 ]; then
-    printf '%s\n' 'usage: sh tests/wasm/ir_diff.sh BUILD_DIR [SEEDS [CASES]]' >&2
+    printf '%s\n' 'usage: sh tests/wasm/ir_diff.sh [--mt] BUILD_DIR [SEEDS [CASES]]' >&2
     exit 2
 fi
 mkdir -p "$1"
@@ -27,7 +35,6 @@ sources=$(runtime_target_sources "$runtime" wasm32-ir-tests)
 cflags=$(runtime_target_cflags "$runtime" wasm32-ir-tests)
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
-target="-target wasm32-wasi"
 objects=$(objects_compile "$out/obj" "$zig" cc $target -std=c11 -D_GNU_SOURCE -O2 -msimd128 \
     -Wall -Wextra -Werror -I "$runtime" -I "$runtime/host/nommu" $cflags -- $sources) || {
     objects_failed "$out/obj" $sources >&2
@@ -35,7 +42,7 @@ objects=$(objects_compile "$out/obj" "$zig" cc $target -std=c11 -D_GNU_SOURCE -O
 }
 "$zig" cc $target -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I "$runtime" -I "$runtime/host/nommu" $cflags \
     -o "$out/ir_wasm_diff.wasm" "$repo/tests/wasm/ir_wasm_diff.c" $objects \
-    -Wl,--import-table -Wl,-z,stack-size=1048576
+    $ldflags -Wl,--import-table -Wl,-z,stack-size=1048576
 
 node=${NODE:-$(command -v node || :)}
 if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then

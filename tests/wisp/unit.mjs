@@ -157,7 +157,9 @@ network.wake = () => ++woken;
 {
   // At most 3 streams a session here (the Cloudflare Worker's is 6): the next is refused at once.
   for (const id of [5, 6, 7, 8]) network.open(id, url, '127.0.0.1', echoPort);
-  await until(() => network.state(8) & STATE.FAILED);
+  // The refusal can arrive before the first three TCP handshakes complete.
+  await until(() => (network.state(8) & STATE.FAILED) &&
+        [5, 6, 7].every(id => network.state(id) & (STATE.OPEN | STATE.FAILED)));
   check('a stream over the limit', network.error(8, false) === ERRNO.ECONNREFUSED &&
         [5, 6, 7].every(id => (network.state(id) & (STATE.OPEN | STATE.FAILED)) === STATE.OPEN));
   for (const id of [5, 6, 7, 8]) network.close(id);

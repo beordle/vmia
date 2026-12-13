@@ -2,6 +2,7 @@
 
 #include "cpu_state.h"
 #include "x87.h"
+#include "sse.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,111 @@ static const char *slot_name(uint32_t offset) {
     }
 }
 
+// Decode byte i of a fixed permutation once at translation time. Indices
+// 0..15 select the old destination, 16..31 the source, and 32 means zero.
+static unsigned shuffle_byte(unsigned op, unsigned imm, int memory, unsigned i) {
+    unsigned lane = i / 4;
+    switch (op) {
+    case X86_SSE_SHUFPS: return (i >= 8 ? 16 : 0) + 4 * ((imm >> (2 * lane)) & 3) + i % 4;
+    case X86_SSE_SHUFPD: return (i >= 8 ? 16 : 0) + 8 * ((imm >> (i / 8)) & 1) + i % 8;
+    case X86_SSE_MOVDDUP: return 16 + i % 8;
+    case X86_SSE_MOVSLDUP: case X86_SSE_MOVSHDUP:
+        return 16 + (i & 8) + (op == X86_SSE_MOVSHDUP ? 4 : 0) + i % 4;
+    case X86_SSE_PSHUFLW: case X86_SSE_PSHUFHW: {
+        unsigned base = op == X86_SSE_PSHUFHW ? 8 : 0;
+        if ((i & 8) != base) return 16 + i;
+        return 16 + base + 2 * ((imm >> (i & 6)) & 3) + i % 2;
+    }
+    case X86_SSE_PALIGNR: // concatenation is src || dst
+        return imm + i >= 32 ? 32 : ((imm + i) ^ 16);
+    case X86_SSE_INSERTPS: {
+        unsigned from = memory ? 0 : (imm >> 6) & 3;
+        if ((imm >> lane) & 1) return 32;
+        return lane == ((imm >> 4) & 3) ? 16 + 4 * from + i % 4 : i;
+    }
+    case X86_SSE_PINSRB: case X86_SSE_PINSRW: case X86_SSE_PINSRD: case X86_SSE_PINSRQ: {
+        unsigned size = op == X86_SSE_PINSRB ? 1 : op == X86_SSE_PINSRW ? 2 : op == X86_SSE_PINSRD ? 4 : 8;
+        return i / size == imm % (16 / size) ? 16 + i % size : i;
+    }
+    case X86_SSE_PBLENDW: case X86_SSE_BLENDPS: case X86_SSE_BLENDPD: {
+        unsigned size = op == X86_SSE_PBLENDW ? 2 : op == X86_SSE_BLENDPS ? 4 : 8;
+        return ((imm >> (i / size)) & 1) ? 16 + i : i;
+    }
+    default: return 32;
+    }
+}
+
+// Only regular XMM operations. The lift has already performed any memory
+// access (including alignment/fault checks) and staged its value in xtmp.
+static int simd_call(uint16_t id, uint64_t desc, uint64_t src, uint64_t imm, IrSimdCall *out) {
+    if (id != X86_HELPER_SSE || (desc & X86_SSE_MMX)) return 0;
+    if (src != X86_SLOT_XTMP && (src < X86_SLOT_XMM(0) || src >= X86_SLOT_XMM(16) ||
+                                 (src - X86_SLOT_XMM(0)) % 16)) return 0;
+    static const struct {
+        IrSimdOp op;
+        uint8_t scalar, lane64;
+    } ops[X86_SSE_OP_COUNT] = {
+#define FLOAT_OP(name)                                   \
+        [X86_SSE_##name##PS] = {IR_SIMD_##name, 0, 0},    \
+        [X86_SSE_##name##SS] = {IR_SIMD_##name, 1, 0},    \
+        [X86_SSE_##name##PD] = {IR_SIMD_##name, 0, 1},    \
+        [X86_SSE_##name##SD] = {IR_SIMD_##name, 1, 1}
+        FLOAT_OP(ADD), FLOAT_OP(SUB), FLOAT_OP(MUL), FLOAT_OP(DIV),
+        FLOAT_OP(MIN), FLOAT_OP(MAX), FLOAT_OP(CMP), FLOAT_OP(SQRT),
+#undef FLOAT_OP
+        [X86_SSE_DPPS] = {IR_SIMD_DOT, 0, 0}, [X86_SSE_DPPD] = {IR_SIMD_DOT, 0, 1},
+        [X86_SSE_CVTSI2SS] = {IR_SIMD_FROM_INT, 1, 0}, [X86_SSE_CVTSI2SD] = {IR_SIMD_FROM_INT, 1, 1},
+        [X86_SSE_CVTDQ2PS] = {IR_SIMD_FROM_INT, 0, 0}, [X86_SSE_CVTDQ2PD] = {IR_SIMD_FROM_INT, 0, 1},
+        [X86_SSE_CVTSS2SD] = {IR_SIMD_RESIZE, 1, 1}, [X86_SSE_CVTSD2SS] = {IR_SIMD_RESIZE, 1, 0},
+        [X86_SSE_CVTPS2PD] = {IR_SIMD_RESIZE, 0, 1}, [X86_SSE_CVTPD2PS] = {IR_SIMD_RESIZE, 0, 0},
+        [X86_SSE_CVTSS2SI] = {IR_SIMD_TO_INT, 1, 0}, [X86_SSE_CVTSD2SI] = {IR_SIMD_TO_INT, 1, 1},
+        [X86_SSE_CVTTSS2SI] = {IR_SIMD_TO_INT, 1, 0}, [X86_SSE_CVTTSD2SI] = {IR_SIMD_TO_INT, 1, 1},
+        [X86_SSE_CVTPS2DQ] = {IR_SIMD_TO_INT, 0, 0}, [X86_SSE_CVTPD2DQ] = {IR_SIMD_TO_INT, 0, 1},
+        [X86_SSE_CVTTPS2DQ] = {IR_SIMD_TO_INT, 0, 0}, [X86_SSE_CVTTPD2DQ] = {IR_SIMD_TO_INT, 0, 1},
+        [X86_SSE_COMISS] = {IR_SIMD_FLAGS, 1, 0}, [X86_SSE_UCOMISS] = {IR_SIMD_FLAGS, 1, 0},
+        [X86_SSE_COMISD] = {IR_SIMD_FLAGS, 1, 1}, [X86_SSE_UCOMISD] = {IR_SIMD_FLAGS, 1, 1},
+        [X86_SSE_MOVMSKPS] = {IR_SIMD_MOVEMASK, 0, 0}, [X86_SSE_MOVMSKPD] = {IR_SIMD_MOVEMASK, 0, 1},
+#define SHUFFLE(name) [X86_SSE_##name] = {.op = IR_SIMD_SHUFFLE}
+        SHUFFLE(SHUFPS), SHUFFLE(SHUFPD), SHUFFLE(INSERTPS),
+        SHUFFLE(MOVDDUP), SHUFFLE(MOVSLDUP), SHUFFLE(MOVSHDUP),
+        SHUFFLE(PSHUFLW), SHUFFLE(PSHUFHW), SHUFFLE(PALIGNR),
+        SHUFFLE(PINSRB), SHUFFLE(PINSRW), SHUFFLE(PINSRD), SHUFFLE(PINSRQ),
+        SHUFFLE(PBLENDW), SHUFFLE(BLENDPS), SHUFFLE(BLENDPD),
+#undef SHUFFLE
+        [X86_SSE_PSHUFB] = {.op = IR_SIMD_SWIZZLE},
+        [X86_SSE_BLENDVPS] = {.op = IR_SIMD_BLEND}, [X86_SSE_BLENDVPD] = {.op = IR_SIMD_BLEND},
+        [X86_SSE_PBLENDVB] = {.op = IR_SIMD_BLEND},
+    };
+    unsigned op = (unsigned)(desc & 0xffff);
+    if (op >= X86_SSE_OP_COUNT || ops[op].op == IR_SIMD_NONE) return 0;
+    // Arithmetic requires masked exceptions, nearest rounding and sticky PE.
+    // Comparisons of ordinary operands need no particular rounding mode.
+    *out = (IrSimdCall){
+        .op = ops[op].op, .dst = X86_SLOT_XMM((desc >> X86_SSE_DST_SHIFT) & 15), .src = (uint32_t)src,
+        .control = X86_SLOT_MXCSR, .mask = 0x7fa0, .expected = 0x1fa0,
+        .scalar = ops[op].scalar, .lane64 = ops[op].lane64,
+        .int64 = ops[op].scalar && (desc & X86_SSE_W),
+        .truncate = op == X86_SSE_CVTTSS2SI || op == X86_SSE_CVTTSD2SI ||
+                    op == X86_SSE_CVTTPS2DQ || op == X86_SSE_CVTTPD2DQ,
+        .products = (imm >> 4) & 15, .outputs = imm & 15,
+        .predicate = imm & 7, .less = 1, .equal = 0x40,
+    };
+    if (out->op == IR_SIMD_BLEND) {
+        out->mask_reg = X86_SLOT_XMM(0);
+        out->blend_shift = op == X86_SSE_PBLENDVB ? 0 : op == X86_SSE_BLENDVPS ? 2 : 3;
+    }
+    // PSHUFB ignores bits 4..6. Bit 7 makes the swizzle index out of range.
+    if (out->op == IR_SIMD_SWIZZLE) out->index_mask = 0x8f;
+    if (out->op == IR_SIMD_SHUFFLE) {
+        for (unsigned i = 0; i < 16; ++i) {
+            unsigned byte = shuffle_byte(op, (uint8_t)imm, (desc & X86_SSE_MEMORY) != 0, i);
+            if (byte == 32) out->clear |= 1u << i;
+            else out->lanes[i] = (uint8_t)byte;
+        }
+    }
+    return 1;
+}
+
 const IrGuest x86_ir_guest = {
     .name = "x86-64",
     .state_size = sizeof(X86CpuState),
@@ -48,6 +154,7 @@ const IrGuest x86_ir_guest = {
     .flags_size = 6u * sizeof(uint32_t),
     .helpers = x86_ir_helpers,
     .helper_count = X86_HELPER_COUNT,
+    .simd_call = simd_call,
 };
 _Static_assert(offsetof(X86CpuState, scratch) == offsetof(X86CpuState, xtmp) + 16, "the scratch is one span");
 _Static_assert(X86_SLOT_OF + sizeof(uint32_t) == X86_SLOT_CF + 6u * sizeof(uint32_t),

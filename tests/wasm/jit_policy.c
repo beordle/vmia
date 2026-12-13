@@ -1,0 +1,92 @@
+// Exercise the worker's actual hotness policy without depending on CPU speed or a JIT engine.
+#include "worker/wasm_aot_rt.h"
+#include <assert.h>
+#include <string.h>
+
+static unsigned reads;
+static size_t read_span(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
+    unsigned char *code = ctx;
+    ++reads;
+    if (pc >= 4104) return 0;
+    size_t n = 4104 - pc < max ? 4104 - pc : max;
+    memcpy(out, code + pc, n);
+    return n;
+}
+
+static void check_decode(void) {
+    unsigned char code[4104], bytes[15];
+    for (unsigned i = 0; i < sizeof code; ++i) code[i] = (unsigned char)i;
+    WasmDecodeWindow win = {.ctx = code, .read = read_span};
+    for (unsigned i = 0; i < 100; i += 3) {
+        assert(wasm_decode_fetch(&win, i, bytes, 15) == 15);
+        assert(!memcmp(bytes, code + i, 15));
+    }
+    assert(reads == 1);
+    assert(wasm_decode_fetch(&win, 4080, bytes, 15) == 15 && win.size == 16);
+    assert(wasm_decode_fetch(&win, 4094, bytes, 15) == 10);
+    assert(!memcmp(bytes, code + 4094, 10));
+    assert(wasm_decode_fetch(&win, 4096, bytes, 15) == 8);
+    assert(wasm_decode_fetch(&win, 4104, bytes, 15) == 0);
+    assert(wasm_decode_fetch(&win, 32, bytes, 15) == 15 && !memcmp(bytes, code + 32, 15));
+
+    WasmCachePressure pressure = {0};
+    size_t budget = WASM_CACHE_MIN;
+    for (unsigned i = 0; i < 8192; ++i)
+        budget = wasm_cache_budget(&pressure, budget, 1, i * 16, 0);
+    assert(budget == WASM_CACHE_MIN); // a scan never earns more space
+    for (unsigned i = 0; i < 32768; ++i)
+        budget = wasm_cache_budget(&pressure, budget, 1, (i % 1024) * 16, 0);
+    assert(budget == WASM_CACHE_MAX);
+    assert(wasm_cache_budget(&pressure, budget, 1, 0, 1) == WASM_CACHE_MIN);
+}
+
+int main(void) {
+    check_decode();
+    WasmAotHitTable hits = {0};
+    WasmAotLiveState state = {0};
+    // The last jump is taken even if the next block was not linked or fuel expired.
+    uint64_t path[] = {0x1000, 0x1040, 0x1000};
+    IrExit exit = {.kind = IR_EXIT_JUMP, .pc = 0x1080};
+    wasm_aot_record_path(&hits, 1, path, 3, &exit);
+    assert(wasm_aot_taken(&hits, 1, 0x1000, 0x1040));
+    assert(wasm_aot_taken(&hits, 1, 0x1040, 0x1000));
+    assert(wasm_aot_taken(&hits, 1, 0x1000, 0x1080));
+    assert(!wasm_aot_taken(&hits, 1, 0x1040, 0x1080));
+    assert(!wasm_aot_taken(&hits, 2, 0x1000, 0x1040));
+    assert(wasm_aot_follow(&state, &hits, 1, 0x1040, 0x1080));
+    state.compiled_blocks = WASM_AOT_JIT_INITIAL_BLOCKS;
+    assert(!wasm_aot_follow(&state, &hits, 1, 0x1040, 0x1080));
+    assert(wasm_aot_follow(&state, &hits, 1, 0x1000, 0x1080));
+    state.compiled_blocks = 0;
+    exit.kind = IR_EXIT_FAULT;
+    exit.pc = 0x2000;
+    wasm_aot_record_path(&hits, 1, path, 3, &exit);
+    assert(!wasm_aot_taken(&hits, 1, 0x1000, 0x2000));
+
+    assert(wasm_aot_batch_limit(&state) == WASM_AOT_BFS_MAX);
+    state.compiled_blocks = WASM_AOT_SUPER_MAX_BLOCKS;
+    assert(wasm_aot_batch_limit(&state) == WASM_AOT_BFS_LARGE);
+    state.compiled_blocks = 0;
+    // A small hot loop can still compile before the initial budget is consumed.
+    for (unsigned i = 0; i < 15; ++i)
+        assert(wasm_aot_visit(&state, &hits, 1, 0x8000, 0, 1) == WASM_JIT_WAIT);
+    assert(wasm_aot_visit(&state, &hits, 1, 0x8000, 0, 1) == WASM_JIT_COMPILE);
+    state.compiled_blocks = WASM_AOT_JIT_INITIAL_BLOCKS;
+    // Short-lived code stays interpreted. Changing phase must not lose a compilation or a flush.
+    for (unsigned i = 0; i < 255; ++i)
+        assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_WAIT);
+    state.interpreted = WASM_AOT_JIT_WARM - 1;
+    assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_COMPILE);
+    for (unsigned i = 0; i < 63; ++i)
+        assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_WAIT);
+    state.interpreted = WASM_AOT_JIT_STEADY - 1;
+    assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_FLUSH);
+    assert(wasm_aot_visit(&state, &hits, 1, 0x4000, 0, 1) == WASM_JIT_WAIT);
+
+    // A new mapping at the same PC starts afresh even if only the allocation generation changed.
+    uint64_t serial = 1 ^ (UINT64_C(1) << 24);
+    for (unsigned i = 0; i < 15; ++i)
+        assert(wasm_aot_visit(&state, &hits, serial, 0x4000, 0, 1) == WASM_JIT_WAIT);
+    assert(wasm_aot_visit(&state, &hits, serial, 0x4000, 0, 1) == WASM_JIT_COMPILE);
+    return 0;
+}

@@ -33,7 +33,7 @@
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
 # E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
-# X  x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
+# X  read-only IR reuse (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
@@ -46,13 +46,24 @@
 #    Skipped on other machines.
 # V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
-#    (tests/wasm/run.sh), each again recording a profile and again with the image of code made ahead
+#    (tests/wasm/run.sh), adaptive and path-guided JIT, translation cache sizing and executable
+#    fetch boundaries (tests/wasm/jit_policy.c), bounded JIT tiers, first-use L2, archive pruning and invalidation
+#    (tests/wasm/jit_reuse.mjs), large restored AOT windows and hot profile export
+#    (tests/wasm/aot_large_mapping.mjs, tests/wasm/aot_large_mapping.c), direct memory spans
+#    (tests/wasm/direct_span.c), musl fast paths including sscanf, fallback and SSE in both tiers
+#    (tests/wasm/decimal.c, tests/wasm/libc.c, tests/wasm/simd.c), snapshot pack identity (tests/wasm/snapshot_digest.mjs),
+#    47-bit AOT restore (tests/snapshot-lazy/test_wasm_aot_47bit.mjs),
+#    each command again recording a profile and again with the image of code made ahead
 #    of time of those profiles (vmia-aot-build, the host's C compiler), and guests whose network
 #    goes through a Wisp relay on this machine, with the relay's own checks (tests/wisp/run.sh;
 #    refactor/40-wisp.md); without Node (NODE, else node
 #    on PATH) or a root file system it only builds; and the IR's WebAssembly back end agrees with the
 #    IR interpreter on random IR and on x86-64 blocks lifted from VMIA_TEST_ROOTFS's busybox
-#    (tests/wasm/ir_diff.sh; refactor/39-aot.md). With Node 22+ and npm, install the SDK offline
+#    and checks SSE arithmetic, comparisons, shuffles, conversions, dot products and square roots,
+#    mixed-module calls, returns, shared memory-access templates, edge registers, measured branch
+#    specialization, profile isolation, scratch-only helper writes, cold SSA recovery and code size
+#    (tests/wasm/ir_diff.sh, tests/wasm/ir_wasm_diff.c,
+#    refactor/39-aot.md). With Node 22+ and npm, install the SDK offline
 #    and run a Linux ELF under its single-threaded and threaded modules.
 # H  the browser page (runtime/embed/web/; refactor/39-terminals.md, section 6): tools/build_web.sh
 #    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, driven by Playwright,
@@ -328,6 +339,7 @@ tests/linux/inet_local.c            ILK
 tests/linux/net.c                   LN
 tests/linux/loopback.c              LN
 tests/linux/scope*                  ILS
+tests/linux/dlopen.c                LKS
 tests/linux/share.c                 LS
 tests/linux/known_failures.sh       LS
 tests/linux/*                       LK

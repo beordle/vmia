@@ -74,4 +74,8 @@ void ir_cache_destroy(IrCache *cache);
 // one lifted now. NULL without memory. It stays valid until the next call, whoever makes it.
 const IrInterpCode *ir_cache_block(IrCache *cache, const IrCacheHost *host, uint64_t pc);
 
+// Borrow already checked read-only IR without lifting, evicting or revalidating
+// code. The caller must finish reading before the next cache mutation.
+const IrBlock *ir_cache_readonly(const IrCache *cache, const IrCacheHost *host, uint64_t pc);
+
 #endif

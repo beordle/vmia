@@ -33,12 +33,37 @@ Build runners use the default GitHub labels plus `vmia`. Register each runner se
 
 | Runner labels | Repository variable | Purpose |
 | --- | --- | --- |
-| `self-hosted, Linux, X64, vmia` | Always required | Preflight, cross-builds and packaging |
+| `self-hosted, Linux, X64, vmia` | Always required | Preflight, Blender, both Wasm modules, cross-builds and packaging |
 | `self-hosted, Windows, X64, vmia` | `VMIA_WINDOWS_RUNNER=true` | Native smoke test with Windows PowerShell and the Linux job's artifacts |
-| `self-hosted, macOS, ARM64, vmia` | `VMIA_MACOS_RUNNER=true` | Apple Silicon preflight, required for full releases |
+| `self-hosted, macOS, ARM64, vmia` | `VMIA_MACOS_RUNNER=true` | Apple Silicon and Rosetta preflight, required for full releases |
+| `self-hosted, Linux, ARM64, vmia` | `VMIA_LINUX_ARM64_RUNNER=true` | Build and render with the Linux ARM64 archive |
+| `self-hosted, Windows, ARM64, vmia` | `VMIA_WINDOWS_ARM64_RUNNER=true` | Render with the staged ARM64 ZIP in Windows PowerShell |
 | `self-hosted, Linux, X64, vmia-publish` | `VMIA_RELEASE_RUNNER=true` | Dedicated GitHub Release and optional mirror publisher |
 
-The Windows smoke job runs the checked-in counter in a noninteractive service session with `--sandbox none`. It verifies the shadow engine only. Use an isolated interactive Windows host for AppContainer acceptance. Do not substitute external ELF files or root filesystems in this job.
+The Windows x64 job extracts the verified ZIP and runs the checked-in counter with `--sandbox none`. Only the fixed counter may run unsandboxed. In Session 0 the job skips Blender because AppContainer requires an interactive desktop. Use an isolated interactive Windows runner for the Blender check. The Linux staging host needs zip and Python 3.12 or later.
+
+### Blender preflight
+
+Each enabled native target renders the same [Blender scene](docs/blender/scene.py) with Cycles on the CPU. The Apple Silicon runner also needs Rosetta to run the x86-64 archive. On first use, each target installs Alpine and `blender-headless` under `RUNNER_TOOL_CACHE` (about 550 MiB per installation). Later runs reuse the installation with a freshly built CLI. Rendering runs with guest networking disabled. The test decodes a new 96 × 64 PNG, compares the center and corner pixels and requires exit code 0, catching crashes after the file was saved.
+
+The Linux x64 job also exports its Alpine installation for Node.js. Both `vmia.wasm` and `vmia-mt.wasm` load 160 extra shared libraries, fork, load another library in the child and run Blender's version command. Each preflight also checks that faulting loads and stores preserve guest flags, compares both Wasm back ends with the IR interpreter and verifies a shared counter across four guest threads in Wasm-MT. To include the longer Cycles render and pixel checks in both modules, enable `wasm_render` in a manual preflight or set `WASM_RENDER=true` when running `blender_wasm.sh` locally.
+
+To repeat the checks locally, point the scripts at the extracted archives. Use a separate cache directory for each native target. Run the last two commands on Linux x64.
+
+```sh
+export VMIA_PREFLIGHT_OUT="$(mktemp -d)"
+export VMIA_HOME="$VMIA_PREFLIGHT_OUT/alpine"
+sh tests/release/preflight.sh
+case "$(uname -s)" in
+    Darwin) cli=vmia-macos-arm64 ;;
+    Linux) cli=vmia-linux-x86_64 ;;
+esac
+sh tests/release/blender.sh "$VMIA_PREFLIGHT_OUT/$cli/vmia"
+sh tests/release/preflight.sh wasm
+sh tests/release/blender_wasm.sh "$VMIA_PREFLIGHT_OUT/$cli/vmia" "$VMIA_PREFLIGHT_OUT/vmia-wasm"
+```
+
+In the staged Windows directory, extract the matching ZIP and run `./windows_blender.ps1 -CacheRoot "$env:TEMP/vmia-blender-test"` in Windows PowerShell. Append `-Architecture arm64` on Windows ARM64.
 
 The separate runtime workflow needs additional tools including Clang, Wine and Bash. Its platform probes default to Linux x64 and Windows x64. Set `VMIA_PROBE_LANES` to a JSON array of provisioned lanes when changing that matrix.
 

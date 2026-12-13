@@ -173,6 +173,12 @@ if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; the
     mkdir -p "$root/t"
     "${CC:-cc}" -O1 "$repository/tests/linux/dlopen.c" -o "$root/t/dlopen" -ldl
     "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=1 "$repository/tests/linux/dlopen.c" -o "$root/t/libdlopen.so"
+    # Cross the old 128-image limit before fork. Each copy needs a distinct inode.
+    index=0
+    while [ "$index" -le 160 ]; do
+        cp "$root/t/libdlopen.so" "$root/t/libdlopen.so.$index"
+        index=$((index + 1))
+    done
     for file in $(ldd "$root/t/dlopen" | sed -n 's/^[^/]*\(\/[^ ]*\) (0x[0-9a-f]*)$/\1/p'); do
         mkdir -p "$root$(dirname "$file")"
         cp -L "$file" "$root$file"
@@ -183,7 +189,7 @@ if command -v "${CC:-cc}" >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; the
         dlopen_command="env -i HOME='$HOME' PATH=/usr/bin:/bin WINEPREFIX='$prefix' WINEDEBUG=-all"
         dlopen_command="$dlopen_command '$wine' '$worker' run --root '$(windows_path "$root")$suffix'"
         dlopen_command="$dlopen_command /t/dlopen /t/libdlopen.so"
-        for mode in '' fork; do
+        for mode in '' fork many; do
             status=0
             (cd "$out" && timeout "${TIMEOUT:-300}" sh -c "$dlopen_command $mode") >"$out/dlopen.raw" 2>&1 </dev/null ||
                 status=$?

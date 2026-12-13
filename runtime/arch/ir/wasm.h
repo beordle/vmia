@@ -46,8 +46,9 @@
 //     jump cache (IrWasmJump) and tail-calls what it finds there (return_call_indirect) when it is
 //     a block of the same module (its function is within base and the module's count), or leaves:
 //     a tail call never goes into another instance (JavaScriptCore on iOS dies on one).
-//   - Atomics: none. ATOMIC_RMW and CMPXCHG are a read and a write: one wasm thread runs every
-//     guest thread (34-wasm.md section 6), so nothing comes between.
+//   - Atomics: shared-memory builds use Wasm atomics for naturally aligned ATOMIC_RMW and
+//     CMPXCHG. Single-worker builds and unaligned accesses use separate reads and writes,
+//     matching the interpreter's alignment limitation.
 
 #include "ir.h"
 #include "ir_interp.h"
@@ -56,7 +57,7 @@
 #include <stdint.h>
 
 enum {
-    IR_WASM_ABI = 11,            // this contract's version: part of every fingerprint of the back end's code
+    IR_WASM_ABI = 13,            // this contract's version: part of every fingerprint of the back end's code
     IR_WASM_CHUNK_SHIFT = 16,    // the paged window's chunk (wasm.h, "Memory")
     IR_WASM_BAND_SHIFT = 26,     // 64 MiB high-address band for 47-bit core layout
     IR_WASM_ACCESS_STORE = 1 << 30, // in the import "access"'s size: a write (or read-modify-write)
@@ -160,9 +161,27 @@ void ir_wasm_exit(const IrWasmContext *context, uint64_t pc, IrExit *exit);
 // (malloc'ed, *size), or -1 (*why says why: an operation the back end has no code for, too many
 // blocks, no memory).
 enum {
+    IR_WASM_F_ACCESS_TEMPLATE = 1u << 2, // share checked guest address translation
+    IR_WASM_F_EDGE_REGS = 1u << 3, // permit edge-selected private parameters in small compact batches
+    IR_WASM_F_COMPACT = 1u << 1, // use the public block ABI internally, retaining loop-local promotion
     IR_WASM_F_CROSS_TAIL = 1u << 0, // allow cross-instance return_call_indirect via table 0 (non-WebKit hosts)
 };
 
+// An instrumented module writes into its worker's private counters. Never
+// cache it outside that instance. A consuming module only uses PC pairs as hints.
+typedef struct {
+    uint64_t from, to, hits;
+    uint32_t batch, slots;
+} IrWasmEdge;
+
+typedef struct {
+    IrWasmEdge *edges;
+    uint32_t count, capacity; // capacity > 0 collects, otherwise count is the input length
+    uint32_t batches, specialized, promoted;
+} IrWasmPaths;
+
+int ir_wasm_module_paths(const IrBlock *const *blocks, size_t count, uint32_t flags, IrWasmPaths *paths,
+                         unsigned char **out, size_t *size, const char **why);
 int ir_wasm_module_flags(const IrBlock *const *blocks, size_t count, uint32_t flags, unsigned char **out, size_t *size,
                          const char **why);
 int ir_wasm_module(const IrBlock *const *blocks, size_t count, unsigned char **out, size_t *size, const char **why);

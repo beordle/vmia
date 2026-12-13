@@ -5,7 +5,7 @@
 //   - Direct-mapped jump cache (WasmAotJumps) with zero-overhead inline lookup
 //   - IrWasmContext preparation + Contiguous RW Arena direct-map scanning
 //   - Unified vmia_aot_access handler (lazy paging, COW split, 4 KiB page TLB, 64 MiB high bands)
-//   - Online dynamic Wasm JIT (BFS hot-block discovery, ir_optimize_module, Super-Module merging)
+//   - Online dynamic Wasm JIT (BFS hot-block discovery, per-block optimization, Super-Module merging)
 //
 // All hot-path helpers are static inline; architecture-specific callbacks (WasmAotLiftOps) are
 // invoked only on the cold compilation path.
@@ -17,6 +17,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __wasm__
 #define WASM_AOT_IMPORT(name) __attribute__((import_module("vmia"), import_name(name)))
@@ -41,9 +42,16 @@ enum {
     WASM_AOT_JUMP_INIT = 65536,
     WASM_AOT_JUMP_MAX = 262144,
     WASM_AOT_HITS_SLOTS = 8192,
-    WASM_AOT_JIT_THRESHOLD = 16,
-    WASM_AOT_JIT_FLUSH_THRESHOLD = 32,
+    WASM_AOT_CHAIN = 16,
+    WASM_AOT_EDGE_BITS = 13,
+    WASM_AOT_EDGE_SLOTS = 1 << WASM_AOT_EDGE_BITS,
+    WASM_AOT_JIT_INITIAL_BLOCKS = 512,
+    WASM_AOT_JIT_WARM = 1 << 18,
+    WASM_AOT_JIT_STEADY = 1 << 20,
+    WASM_AOT_JIT_SCORE = 256,
+    WASM_AOT_JIT_FLUSH_SCORE = 2 * WASM_AOT_JIT_SCORE,
     WASM_AOT_BFS_MAX = 256,
+    WASM_AOT_BFS_LARGE = 24,
     WASM_AOT_BATCH_MIN_BLOCKS = 16,
     WASM_AOT_BATCH_SEEDS = 16,
     WASM_AOT_SUPER_TRIGGER = 8,
@@ -53,7 +61,64 @@ enum {
     WASM_AOT_GLOBAL_MAX_MODS = 128,
 };
 
+// One x86 lift, including a superblock's noncontiguous runs. Never
+// prefetch another page. An instruction straddling the page still uses
+// the original reader, which can return a short executable prefix.
+typedef struct WasmDecodeWindow {
+    void *ctx;
+    size_t (*read)(void *, uint64_t, unsigned char *, size_t);
+    uint64_t start;
+    size_t size;
+    unsigned char code[128];
+} WasmDecodeWindow;
+
+static inline size_t wasm_decode_fetch(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
+    WasmDecodeWindow *w = ctx;
+    uint64_t at = pc - w->start;
+    if (at > w->size || max > w->size - (size_t)at) {
+        size_t left = 4096 - (pc & 4095);
+        if (max > left || max > sizeof w->code) return w->read(w->ctx, pc, out, max);
+        w->start = pc;
+        w->size = w->read(w->ctx, pc, w->code, left < sizeof w->code ? left : sizeof w->code);
+        at = 0;
+        if (max > w->size) max = w->size;
+    }
+    memcpy(out, w->code + (size_t)at, max);
+    return max;
+}
+
+// Only cache misses reach this estimator. Repeated lifts of the same PCs
+// after eviction justify more space. A tag collision can only affect size,
+// never which translation executes. The budget does not reserve memory.
+enum { WASM_CACHE_MIN = 16 << 20, WASM_CACHE_MAX = 96 << 20, WASM_CACHE_SAMPLE = 2048 };
+typedef struct WasmCachePressure {
+    uint32_t tags[8192];
+    unsigned misses, repeats;
+} WasmCachePressure;
+
+static inline size_t wasm_cache_budget(WasmCachePressure *p, size_t budget, uint64_t owner, uint64_t pc,
+                                       int low_memory) {
+    if (low_memory) return WASM_CACHE_MIN;
+    if (budget >= WASM_CACHE_MAX) return WASM_CACHE_MAX;
+    uint64_t hash = (pc ^ (owner * UINT64_C(0x85ebca6b))) * UINT64_C(0x9e3779b97f4a7c15);
+    uint32_t tag = (uint32_t)(hash >> 32) | 1u;
+    uint32_t *slot = &p->tags[tag >> 19];
+    p->repeats += *slot == tag;
+    *slot = tag;
+    if (++p->misses == WASM_CACHE_SAMPLE) {
+        if (p->repeats >= WASM_CACHE_SAMPLE / 16) budget *= 2;
+        p->misses = p->repeats = 0;
+    }
+    return budget > WASM_CACHE_MAX ? WASM_CACHE_MAX : budget;
+}
+
+typedef struct WasmJitDeps {
+    struct { uint64_t start, end; } maps[64];
+    uint32_t count;
+} WasmJitDeps;
+
 typedef struct WasmAotJumps {
+    WasmJitDeps *deps; // only allocated for cross-instance replay
     IrWasmJump *entries;
     uint32_t mask;
     uint32_t count;
@@ -62,7 +127,14 @@ typedef struct WasmAotJumps {
     uint64_t max_pc;
 } WasmAotJumps;
 
+// Worker-local, like the hotness scores. Serial includes the process, ISA and
+// jump-table generation. A collision evicts a hint, never a compiled target.
+typedef struct WasmAotEdge {
+    uint64_t serial, from, to;
+} WasmAotEdge;
+
 typedef struct WasmAotHitTable {
+    WasmAotEdge edges[WASM_AOT_EDGE_SLOTS];
     uint64_t pc[WASM_AOT_HITS_SLOTS];
     uint32_t cnt[WASM_AOT_HITS_SLOTS];
 } WasmAotHitTable;
@@ -73,6 +145,7 @@ typedef struct WasmAotLiveState {
     uint32_t super_stride;
     uint32_t cross_exits;
     uint32_t cross_stride;
+    uint32_t interpreted; // only tracked until the steady-state compilation threshold
     uint32_t pending_count;
     uint64_t pending_pcs[WASM_AOT_BATCH_SEEDS];
     uint64_t compiled_blocks;
@@ -97,9 +170,13 @@ typedef struct WasmAotCachedMod {
 } WasmAotCachedMod;
 
 typedef struct WasmAotGlobalCache {
+    void *emitter;
+    const IrBlock *emitting;
+    uint32_t emitting_count;
     WasmAotCachedMod mods[WASM_AOT_GLOBAL_MAX_MODS];
     uint32_t count;
     uint32_t next_slot;
+    IrWasmPaths paths;
     uint32_t wasm_flags; // IR_WASM_F_* flags (e.g. IR_WASM_F_CROSS_TAIL on non-WebKit hosts)
 } WasmAotGlobalCache;
 
@@ -109,23 +186,76 @@ static inline uint32_t wasm_aot_jumps_lookup(const WasmAotJumps *j, uint64_t pc)
     return j->entries[s].pc == pc ? j->entries[s].function : 0;
 }
 
-static inline uint32_t wasm_aot_hit_bump(WasmAotHitTable *ht, uint64_t serial, uint64_t pc, uint32_t shift) {
-    uint64_t key = pc ^ (serial << 48);
+static inline uint32_t wasm_aot_edge_slot(uint64_t from, uint64_t to) {
+    uint32_t key = (uint32_t)(from ^ (from >> 17)) * 0x9e3779b9u ^ (uint32_t)(to ^ (to >> 15));
+    return (key * 0x85ebca6bu) >> (32 - WASM_AOT_EDGE_BITS);
+}
+
+// Consecutive entries are taken edges. A fault, trap or syscall ends the path
+// without an outgoing edge, even if its exit record also contains a PC.
+static inline void wasm_aot_record_path(WasmAotHitTable *ht, uint64_t serial, const uint64_t *path,
+                                        int ran, const IrExit *exit) {
+    for (int i = 0; i < ran; ++i) {
+        if (i + 1 == ran && exit->kind != IR_EXIT_JUMP) break;
+        uint64_t from = path[i], to = i + 1 < ran ? path[i + 1] : exit->pc;
+        ht->edges[wasm_aot_edge_slot(from, to)] = (WasmAotEdge){serial, from, to};
+    }
+}
+
+static inline int wasm_aot_taken(const WasmAotHitTable *ht, uint64_t serial, uint64_t from, uint64_t to) {
+    const WasmAotEdge *e = &ht->edges[wasm_aot_edge_slot(from, to)];
+    return e->serial == serial && e->from == from && e->to == to;
+}
+
+// Bootstrap small hot loops as a unit. Thereafter only follow a static
+// successor taken by the interpreter. A new target can always become a seed.
+static inline int wasm_aot_follow(const WasmAotLiveState *st, const WasmAotHitTable *ht, uint64_t serial,
+                                  uint64_t from, uint64_t to) {
+    return st->compiled_blocks < WASM_AOT_JIT_INITIAL_BLOCKS || wasm_aot_taken(ht, serial, from, to);
+}
+
+// Once a program has enough code to fill a super-module, deep speculative
+// successors are often cold. Keep all queued seeds ahead of any new successors.
+static inline uint32_t wasm_aot_batch_limit(const WasmAotLiveState *st) {
+    _Static_assert(WASM_AOT_BFS_LARGE >= WASM_AOT_BATCH_SEEDS &&
+                   WASM_AOT_BFS_LARGE >= WASM_AOT_BATCH_MIN_BLOCKS &&
+                   WASM_AOT_BFS_LARGE <= WASM_AOT_BFS_MAX, "batch must fit pending seeds");
+    return st->compiled_blocks >= WASM_AOT_SUPER_MAX_BLOCKS ? WASM_AOT_BFS_LARGE : WASM_AOT_BFS_MAX;
+}
+
+// Let a tight loop start quickly. Once the process has paid for two full BFS batches,
+// require stronger evidence of reuse until enough interpreted work has accumulated.
+// Test crossings, not equality: a change of weight must never strand a pending fragment.
+enum { WASM_JIT_WAIT, WASM_JIT_COMPILE, WASM_JIT_FLUSH };
+static inline int wasm_aot_visit(WasmAotLiveState *st, WasmAotHitTable *ht, uint64_t serial,
+                                 uint64_t pc, uint32_t shift, int ran) {
+    uint32_t weight = 16;
+    if (st->interpreted < WASM_AOT_JIT_STEADY) {
+        st->interpreted += (uint32_t)(ran > 0 ? ran : 1);
+        if (st->compiled_blocks >= WASM_AOT_JIT_INITIAL_BLOCKS && st->interpreted < WASM_AOT_JIT_STEADY)
+            weight = st->interpreted < WASM_AOT_JIT_WARM ? 1u : 4u;
+    }
+    uint64_t key = pc ^ (serial * UINT64_C(0x9e3779b97f4a7c15));
     uint32_t mask = WASM_AOT_HITS_SLOTS - 1u;
     uint32_t base = (uint32_t)((pc >> shift) ^ (pc >> (shift + 12u)) ^ (pc >> (shift + 23u)) ^ serial) & mask;
-    uint32_t victim = base;
-    uint32_t min_cnt = UINT32_MAX;
+    uint32_t victim = base, min_cnt = UINT32_MAX;
     for (uint32_t k = 0; k < 4u; ++k) {
         uint32_t s = (base + k) & mask;
-        if (ht->pc[s] == key) return ++ht->cnt[s];
+        if (ht->pc[s] == key) {
+            uint32_t old = ht->cnt[s];
+            if (old >= WASM_AOT_JIT_FLUSH_SCORE) return WASM_JIT_WAIT;
+            uint32_t score = ht->cnt[s] = old + weight;
+            if (score >= WASM_AOT_JIT_FLUSH_SCORE) return WASM_JIT_FLUSH;
+            return old < WASM_AOT_JIT_SCORE && score >= WASM_AOT_JIT_SCORE ? WASM_JIT_COMPILE : WASM_JIT_WAIT;
+        }
         if (ht->cnt[s] < min_cnt) {
             min_cnt = ht->cnt[s];
             victim = s;
         }
     }
     ht->pc[victim] = key;
-    ht->cnt[victim] = 1u;
-    return 1u;
+    ht->cnt[victim] = weight;
+    return WASM_JIT_WAIT;
 }
 
 void wasm_aot_jumps_clear(WasmAotJumps *j);
@@ -137,22 +267,22 @@ void wasm_aot_jumps_put(WasmAotJumps *j, uint64_t pc, uint32_t fn);
 void wasm_aot_global_destroy(WasmAotGlobalCache *gc);
 void wasm_aot_global_preload(const WasmAotGlobalCache *gc, WasmAotJumps *jumps, void *ctx, const WasmAotLiftOps *ops);
 
-// Populates IrWasmContext fields and scans contiguous RW chunks (flat table + 64 MiB high bands)
-// for zero-TLB Arena direct-mapping.
-void wasm_aot_ctx_prepare(IrWasmContext *ctx, void *guest_state, const GuestWindow *window,
-                          const IrWasmJump *jumps, uint32_t jump_mask, uint64_t gen, uint64_t serial);
+// The window, page translations and contiguous RW arena depend only on the address space.
+// A jump table switch or resize does not invalidate them.
+void wasm_aot_ctx_prepare(IrWasmContext *ctx, const WasmSpace *space, uint32_t page_gen);
 
 // Shared slow-path access handler for vmia_aot_access: optional lazy snapshot paging, COW split,
 // 4 KiB direct-mapped page TLB caching, and 64 MiB high-address band caching.
 uint32_t wasm_aot_access_common(IrWasmContext *wasm, WasmSpace *space, _Atomic uint64_t *generation,
                                 uint64_t address, uint32_t size);
 
-// Discovers up to WASM_AOT_BFS_MAX reachable read-only blocks from `seed_pc` (plus any batched
-// pending seeds), runs ir_optimize_module, compiles to Wasm, and registers in `jumps`.
+// Compiles hot seeds and their path-selected successors. Discovery still requires
+// read-only code and the current guest bytes, independently of the branch history.
 // When `force == 0` and fewer than WASM_AOT_BATCH_MIN_BLOCKS new blocks are found, queues `seed_pc`
 // until WASM_AOT_BATCH_SEEDS accumulate (or `force != 0` on a hot tight loop) to avoid tiny module storms.
 void wasm_aot_live_compile_hot(WasmAotJumps *jumps, WasmAotLiveState *st, WasmAotGlobalCache *gcache, void *ctx,
-                               const WasmAotLiftOps *ops, uint64_t seed_pc, int force, uint64_t *total_modules,
+                               const WasmAotLiftOps *ops, const WasmAotHitTable *hits, uint64_t serial,
+                               uint64_t seed_pc, int force, uint64_t *total_modules,
                                uint64_t *total_compiled);
 
 // Consolidates all hot blocks in `jumps` into one single Super-Module for zero cross-module exits.

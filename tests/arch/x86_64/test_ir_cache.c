@@ -34,10 +34,37 @@ static int lift(void *ctx, IrBlock *b, uint64_t pc) {
 
 static const IrCacheHost host = {NULL, &x86_ir_guest, fetch, NULL, lift, NULL, NULL, 0};
 
+static int can_write(void *ctx, uint64_t pc, size_t len) {
+    (void)ctx;
+    (void)len;
+    return pc == BASE + STRIDE;
+}
+
 static uint64_t block(unsigned i) { return BASE + (uint64_t)i * STRIDE; }
 
 int main(void) {
     memset(code, 0xc3, sizeof code); // RET everywhere: a block of one instruction at each address
+
+    // The live compiler may reuse the interpreter's IR only within the
+    // original read-only mapping. A probe never lifts or replaces a block.
+    IrCache probe;
+    CHECK_EQ(ir_cache_init(&probe, 8, 0), 0);
+    _Atomic uint64_t generation = 1;
+    IrCacheHost h = {code, &x86_ir_guest, fetch, NULL, lift, &generation, can_write, 7};
+    CHECK(ir_cache_readonly(&probe, &h, BASE) == NULL);
+    const IrInterpCode *original = ir_cache_block(&probe, &h, BASE);
+    CHECK(original && ir_cache_readonly(&probe, &h, BASE) == original->block);
+    h.owner++;
+    CHECK(ir_cache_readonly(&probe, &h, BASE) == NULL);
+    h.owner--;
+    ++generation;
+    CHECK(ir_cache_readonly(&probe, &h, BASE) == NULL);
+    CHECK(ir_cache_block(&probe, &h, BASE) == original);
+    CHECK(ir_cache_readonly(&probe, &h, BASE) == original->block);
+    CHECK(ir_cache_block(&probe, &h, BASE + STRIDE) != NULL);
+    CHECK(ir_cache_readonly(&probe, &h, BASE + STRIDE) == NULL);
+    CHECK_EQ(probe.lifts, 2);
+    ir_cache_destroy(&probe);
 
     // Without a budget every block stays: running them all again lifts nothing.
     IrCache all;

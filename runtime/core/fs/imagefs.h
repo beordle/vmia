@@ -109,6 +109,8 @@ typedef struct {
     // host maps (core/task/image.h). The host sets it after kernel_imagefs_init, and keeps it open while
     // the file system is mounted.
     int64_t host_file;
+    // Optional host acceleration for a resident pack. Return 1 with its SHA-256, 0 to use core.
+    int (*hash_pack)(const unsigned char *bytes, size_t size, unsigned char digest[32]);
     int has_snapshot_identity;
     char snapshot_identity[65];
 } KernelImageFs;
@@ -132,6 +134,8 @@ KernelFsNode kernel_imagefs_root(const KernelImageFs *fs);
 // in place: a range of the image, so that a host can map or load it without copying. Returns 0, or
 // -LINUX_EINVAL for any other file (the caller reads it instead).
 int kernel_imagefs_contents(const GuestFdResource *file, const void **bytes, size_t *size);
+// Borrow an exact regular file from a resident image without opening it or following links.
+const unsigned char *kernel_imagefs_resident_file(const KernelImageFs *fs, const char *path, size_t *size);
 // Returns 1 if `file` is an open regular file of a KernelImageFs (either in-memory or block-cached).
 int kernel_imagefs_is_file(const GuestFdResource *file);
 // Reads `[offset, offset + length)` from an imagefs file into a freshly allocated buffer `*out_buf`

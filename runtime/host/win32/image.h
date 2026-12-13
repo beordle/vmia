@@ -63,17 +63,19 @@ typedef struct {
     uint64_t file_mapped, bss_mapped;
 } WindowsMappedElf;
 
-enum { WINDOWS_IMAGE_ELF_LIMIT = 128 };
-
 typedef struct {
     GuestMemory memory;
-    WindowsMappedElf mapped[WINDOWS_IMAGE_ELF_LIMIT]; // the program first, then its interpreter
-    size_t mapped_count;
+    WindowsMappedElf *mapped; // the program first, then its interpreter
+    size_t mapped_count, mapped_capacity;
     WindowsAllocation *allocations; // what windows_mmap reserved
     GuestAddress vdso;
     uint64_t brk_start; // where the heap starts: the end of the program's image
     uint64_t brk;       // the heap's end (brk(2)), brk_start until the guest moves it
 } WindowsImage;
+
+// Reserve space for at least count images without publishing any new entries. A successful
+// call can move the array. Returns 0 or a negative Linux errno.
+int windows_image_reserve(WindowsImage *image, size_t count);
 
 // Gives `image` the page size of `abi`'s guests (GuestAbi.page_size), before anything is mapped.
 // NULL, or why this host cannot run them: its pages do not divide the guest's.

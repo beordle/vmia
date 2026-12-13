@@ -57,6 +57,7 @@ void ir_block_reset(IrBlock *b, uint64_t pc) {
     b->ninsns = 0;
     b->nops = 0;
     b->bulk = (IrBulkRep){0};
+    b->native_fn = IR_NATIVE_NONE;
     b->spin_hint = 0;
     b->oom = 0;
     memset(&b->term, 0, sizeof b->term);

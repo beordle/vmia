@@ -127,6 +127,134 @@ const nextTurn = (() => {
 const monotonicNs = () => BigInt(Math.round(performance.now() * 1e6));
 const realtimeNs = () => BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6));
 
+// L2 keeps the worker's encodings. L1 retains a bounded subset of compiled
+// modules, never instances or memories. All byte limits refer to encodings.
+const jitCaches = new WeakMap();
+const jitMaxEntries = 2048;
+const jitSlots = 262144; // WASM_AOT_JUMP_MAX, higher table slots simply miss L1
+
+// A later module may cover all public entry PCs of an earlier batch. Keep
+// whole modules: private functions and their indices are local to the module.
+// This is eviction only. A different mapping still has to pass jit_digest.
+function withoutShadowed(entries) {
+  const seen = new Set(), keep = [];
+  for (let i = entries.length - 1; i >= 0; --i) {
+    const {receipt, functions} = entries[i];
+    // JitReceipt and JitRange in wasm_x86_64.c. On an unknown layout,
+    // preserve the original archive and let the worker validate it.
+    const view = new DataView(receipt.buffer, receipt.byteOffset, receipt.length);
+    if (receipt.length < 40 || view.getUint32(0, true) !== receipt.length ||
+        40 + 16 * view.getUint32(4, true) !== receipt.length) return entries;
+    let count = 0;
+    const before = seen.size;
+    for (let at = 40; at < receipt.length; at += 16) {
+      if (!view.getUint32(at + 12, true)) continue;
+      ++count;
+      seen.add(view.getBigUint64(at, true));
+    }
+    if (count !== functions) return entries;
+    if (seen.size !== before) keep.push(entries[i]);
+  }
+  return keep.reverse();
+}
+
+export class VmiaJitCache {
+  constructor({maxBytes = 48 * 1024 * 1024, maxHotBytes = 16 * 1024 * 1024, maxHotModules = 512, onDemand = false} = {}) {
+    for (const n of [maxBytes, maxHotBytes, maxHotModules]) {
+      if (!Number.isSafeInteger(n) || n < 0) throw new RangeError('invalid JIT cache budget');
+    }
+    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand});
+  }
+
+  // A persistent cache needs the exact worker bytes. Compile and fingerprint
+  // one private copy so an embedder cannot accidentally mix two builds.
+  static async create(workerBytes, options) {
+    const bytes = new Uint8Array(new Uint8Array(workerBytes));
+    const result = new VmiaJitCache(options);
+    const cache = jitCaches.get(result);
+    const [worker, digest] = await Promise.all([
+      WebAssembly.compile(bytes), crypto.subtle.digest('SHA-256', bytes),
+    ]);
+    cache.worker = worker;
+    const version = new TextEncoder().encode('VMIA JIT L2 v1');
+    cache.identity = new Uint8Array(version.length + digest.byteLength);
+    cache.identity.set(version);
+    cache.identity.set(new Uint8Array(digest), version.length);
+    return result;
+  }
+
+  get worker() { return jitCaches.get(this).worker; }
+
+  // The host owns a dedicated secret key and storage. Never accept a key
+  // from the guest or from the same untrusted source as the cache blob.
+  async seal(key, {dropShadowed = false} = {}) {
+    const {entries: source, identity} = jitCaches.get(this);
+    if (!identity) throw new Error('persistent caches require VmiaJitCache.create');
+    if (!source) return null;
+    const entries = dropShadowed ? withoutShadowed(source) : source;
+    const bytes = new Uint8Array(4 + entries.reduce((n, e) => n + 12 + e.size, 0));
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0, entries.length, true);
+    let at = 4;
+    for (const {functions, encoded, receipt} of entries) {
+      view.setUint32(at, functions, true);
+      view.setUint32(at + 4, encoded.length, true);
+      view.setUint32(at + 8, receipt.length, true);
+      at += 12;
+      bytes.set(encoded, at);
+      at += encoded.length;
+      bytes.set(receipt, at);
+      at += receipt.length;
+    }
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const encrypted = await crypto.subtle.encrypt({name: 'AES-GCM', iv, additionalData: identity}, key, bytes);
+    const blob = new Uint8Array(iv.length + encrypted.byteLength);
+    blob.set(iv);
+    blob.set(new Uint8Array(encrypted), iv.length);
+    return blob;
+  }
+
+  // Authentication precedes parsing. Invalid, oversized and stale snapshots
+  // leave the cache unchanged. Compiled modules are always local to L1.
+  async open(blob, key) {
+    const cache = jitCaches.get(this);
+    if (!cache.identity) throw new Error('persistent caches require VmiaJitCache.create');
+    if (cache.entries || !(blob instanceof Uint8Array) ||
+        blob.length < 32 || blob.length > cache.maxBytes + 32 + 12 * jitMaxEntries) return false;
+    let buffer;
+    try {
+      buffer = await crypto.subtle.decrypt({
+        name: 'AES-GCM', iv: blob.subarray(0, 12), additionalData: cache.identity,
+      }, key, blob.subarray(12));
+    } catch {
+      return false;
+    }
+    const view = new DataView(buffer);
+    const count = view.getUint32(0, true);
+    if (!count || count > jitMaxEntries || buffer.byteLength - 4 - 12 * count > cache.maxBytes) return false;
+    const entries = [];
+    let at = 4;
+    for (let i = 0; i < count; ++i) {
+      if (at + 12 > buffer.byteLength) return false;
+      const functions = view.getUint32(at, true);
+      const len = view.getUint32(at + 4, true), meta = view.getUint32(at + 8, true);
+      at += 12;
+      if (!functions || !len || !meta || at + len + meta > buffer.byteLength) return false;
+      entries.push({functions, size: len + meta, encoded: new Uint8Array(buffer, at, len),
+                    receipt: new Uint8Array(buffer, at + len, meta)});
+      at += len + meta;
+    }
+    if (at !== buffer.byteLength || cache.entries || cache !== jitCaches.get(this)) return false;
+    cache.entries = entries;
+    return true;
+  }
+
+  clear() {
+    const {maxBytes, maxHotBytes, maxHotModules, onDemand, worker, identity} = jitCaches.get(this);
+    jitCaches.set(this, {maxBytes, maxHotBytes, maxHotModules, onDemand, identity, worker: identity && worker});
+  }
+}
+
 export class Vmia {
   // `module`: a WebAssembly.Module or the bytes of vmia.wasm. `output.stdout` and `output.stderr`
   // take a Uint8Array each time the module writes (the guest's standard output and error, and
@@ -135,6 +263,27 @@ export class Vmia {
     const vmia = new Vmia(output);
     const compiled = module instanceof WebAssembly.Module ? module : await WebAssembly.compile(module);
     const needsSharedMem = WebAssembly.Module.imports(compiled).some(i => i.module === 'env' && i.name === 'memory');
+    if (output.jitTrainEdges || output.jitHotEdges != null) {
+      if (needsSharedMem || output.jitEdgeRegisters || (output.jitTrainEdges && (output.jitCache || output.jitHotEdges)))
+        throw new TypeError('edge training requires a private, uncached worker. Use one register policy at a time');
+      const edges = output.jitHotEdges ?? [];
+      if (!Array.isArray(edges) || edges.length > 128) throw new RangeError('expected at most 128 JIT edges');
+      const pc = value => {
+        if (typeof value !== 'string' || !/^0x[0-9a-f]{1,16}$/i.test(value)) throw new TypeError('invalid JIT edge PC');
+        return BigInt(value);
+      };
+      if (output.jitTrainEdges || edges.length)
+        vmia.#paths = {training: !!output.jitTrainEdges, pairs: edges.map(e => [pc(e.from), pc(e.to)])};
+    }
+    if (output.jitCache != null) {
+      const cache = jitCaches.get(output.jitCache);
+      if (!cache || module !== compiled) throw new TypeError('jitCache requires VmiaJitCache and a compiled worker');
+      if (cache.worker && cache.worker !== compiled) throw new TypeError('jitCache belongs to a different worker');
+      if (!needsSharedMem) {
+        cache.worker = compiled;
+        vmia.#jitCache = cache;
+      }
+    }
     if (needsSharedMem) {
       vmia.#memory = new WebAssembly.Memory({initial: 256, maximum: 65535, shared: true});
     }
@@ -152,6 +301,7 @@ export class Vmia {
         vmia.#onSnapshotBaseOpen(urlPtr, urlLen, etagPtr, etagLen, sizeOutPtr),
       snapshot_base_read: (handle, offset, length, dstPtr) =>
         vmia.#onSnapshotBaseRead(handle, offset, length, dstPtr),
+      image_sha256: (ptr, length, out) => vmia.#imageSha256(ptr >>> 0, length >>> 0, out >>> 0),
       image_read: (offset, length, dstPtr) => vmia.#onImageRead(offset, length, dstPtr),
       ...vmia.#displayImports(),
       ...netImports(output.network, () => getMemory().buffer, () => vmia.#poke()),
@@ -166,11 +316,16 @@ export class Vmia {
     const instance = await WebAssembly.instantiate(compiled, imports);
     vmia.#exports = instance.exports;
     vmia.#exports._initialize();
+    if (vmia.#paths && !vmia.#exports.vmia_jit_paths) throw new Error('worker does not support JIT edge profiles');
+    if (!instance.exports.vmia_jit_record || !instance.exports.vmia_jit_replay) vmia.#jitCache = undefined;
     // Cross-instance return_call_indirect crashes iOS WebKit/JSC (refactor/39-aot.md §10.7);
     // enable on V8 (Node/Chrome/Edge) and SpiderMonkey (Firefox).
     const ua = globalThis.navigator?.userAgent ?? '';
     const isWebKit = /AppleWebKit\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|Firefox\/|FxiOS\//.test(ua);
     vmia.#exports.vmia_aot_set_cross_tail?.(isWebKit ? 0 : 1);
+    if (output.jitAccessTemplate || output.jitEdgeRegisters) {
+      vmia.#exports.vmia_jit_set_codegen(+!!output.jitAccessTemplate, +!!output.jitEdgeRegisters);
+    }
     if (needsSharedMem) {
       await vmia.#startMtWorkers(compiled, output.workers);
     }
@@ -198,6 +353,8 @@ export class Vmia {
   #baseOpener = null;       // optional (url, etag) => { size, readRange }
   #snapshotRead = null; // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
   #asyncSnapshot = null; // cooperative async range cache for pages without COOP/COEP / SharedArrayBuffer
+  #capture = null; // keep the guest between slices while Web Crypto prepares a snapshot
+  #packs = new Map(); // name -> registered Wasm address and length, never the caller's mutable buffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
 
   constructor(output) {
@@ -595,6 +752,7 @@ export class Vmia {
 
   // Registers a lazy ELFROOT3 rootfs image backed by random-access reads (e.g. COS HTTP 206 Range).
   imageSource(name, size, readRange, url = '') {
+    this.#packs.delete(name);
     this.#imageRead = readRange;
     const rangeUrl = url || readRange?.url || '';
     if (rangeUrl && this.#workers.length) {
@@ -627,8 +785,7 @@ export class Vmia {
   // The root file system image `name`: `vmia run NAME ...` runs in it.
   image(name, bytes) {
     const at = this.#copyIn(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
-    if (this.#exports.vmia_image(this.#string(name), at, bytes.byteLength ?? bytes.length))
-      throw new Error('vmia: no memory for the image');
+    this.#registerPack(name, at, bytes.byteLength ?? bytes.length);
   }
 
   // The same, of `size` bytes that come as `chunks` (an async iterable of Uint8Array: a download's
@@ -651,7 +808,59 @@ export class Vmia {
       this.#exports.vmia_free(at);
       throw error;
     }
+    this.#registerPack(name, at, size);
+  }
+
+  #registerPack(name, at, size) {
     if (this.#exports.vmia_image(this.#string(name), at, size)) throw new Error('vmia: no memory for the image');
+    this.#packs.set(name, {at, size});
+  }
+
+  // Node can hash the mounted pack synchronously without copying it. Web Crypto is asynchronous:
+  // prepare only for a snapshot/restore, never during ordinary startup or for a range-backed root.
+  async snapshotAsync(name) {
+    while (this.#capture) await this.#capture;
+    this.#capture = this.#prepareImageDigest(name);
+    try {
+      await this.#capture;
+      return this.snapshot();
+    } finally {
+      this.#capture = null;
+    }
+  }
+
+  async #prepareImageDigest(name) {
+    const pack = this.#packs.get(name);
+    if (!pack || pack.digest || globalThis.process?.getBuiltinModule || !globalThis.crypto?.subtle) return;
+    try {
+      // Web Crypto does not accept a SharedArrayBuffer.
+      const bytes = this.#bytes().subarray(pack.at, pack.at + pack.size);
+      const result = await crypto.subtle.digest('SHA-256', this.#memory ? bytes.slice() : bytes);
+      pack.digest = new Uint8Array(result);
+    } catch { /* imagefs computes the same digest if the host cannot. */ }
+  }
+
+  #imageSha256(at, size, out) {
+    // Only resident packs are immutable. Temporary code-window buffers
+    // can be recycled at the same address with different contents.
+    let pack;
+    for (const candidate of this.#packs.values()) {
+      if (candidate.at === at && candidate.size === size) {
+        pack = candidate;
+        break;
+      }
+    }
+    let digest = pack?.digest;
+    if (!digest) {
+      try {
+        const crypto = globalThis.process?.getBuiltinModule?.('node:crypto');
+        if (!crypto) return 0;
+        digest = crypto.createHash('sha256').update(this.#bytes().subarray(at, at + size)).digest();
+        if (pack) pack.digest = digest;
+      } catch { return 0; }
+    }
+    this.#bytes().set(digest, out);
+    return 1;
   }
 
   // An image of modules made ahead of time (`index`, its bytes: vmia-aot-build --target wasm32, or
@@ -696,8 +905,9 @@ export class Vmia {
     return digest;
   }
 
-  // How many blocks ran in the images' code (`aot`) and in the interpreter (`interpreted`), how
-  // many modules were put to use, and how many blocks the profile has (`recorded`).
+  // `aot` is scheduling fuel charged to compiled code. A spin loop can spend many
+  // units per iteration. `interpreted` counts interpreter blocks, `modules` counts
+  // loaded modules, and `recorded` counts blocks in the profile.
   aotCounts() {
     const at = this.#alloc(32);
     this.#exports.vmia_aot_counts(at);
@@ -925,20 +1135,236 @@ export class Vmia {
     }
   }
 
+  #paths;
+  #profile;
+
+  // No executable data is retained. The PCs only select candidates in newly lifted IR.
+  jitEdgeProfile() { return this.#profile; }
+
+  // Take the most valuable observed successor per source. Module ordinals
+  // are local to training and must never serve as identities during replay.
+  jitHotEdges(limit = 10) {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('invalid module count');
+    const best = new Map();
+    for (const m of this.#profile?.modules?.slice(0, limit) ?? []) {
+      for (const e of m.edges) {
+        const prev = best.get(e.from);
+        if (!prev || e.hits * e.slots > prev.hits * prev.slots) best.set(e.from, e);
+      }
+    }
+    return [...best.values()].sort((a, b) => b.hits * b.slots - a.hits * a.slots).slice(0, 128);
+  }
+
+  #startPaths() {
+    const p = this.#paths;
+    if (!p) return;
+    const capacity = p.training ? 16384 : 0;
+    const bytes = 32 * (capacity || p.pairs.length);
+    p.ptr = this.#alloc(bytes);
+    if (!p.ptr) throw new Error('cannot allocate JIT edge buffer');
+    this.#bytes().fill(0, p.ptr, p.ptr + bytes);
+    const view = this.#view();
+    p.pairs.forEach(([from, to], i) => {
+      view.setBigUint64(p.ptr + 32 * i, from, true);
+      view.setBigUint64(p.ptr + 32 * i + 8, to, true);
+    });
+    this.#exports.vmia_jit_paths(p.ptr, p.pairs.length, capacity);
+  }
+
+  #finishPaths() {
+    const p = this.#paths;
+    if (!p) return;
+    const stats = this.#exports.vmia_jit_path_stats;
+    this.#profile = {batches: stats(1), specialized: stats(2), promoted: stats(3)};
+    if (!p.training) {
+      const view = this.#view();
+      this.#profile.matched = p.pairs.map((_, i) => view.getUint32(p.ptr + 32 * i + 28, true));
+      return;
+    }
+    const view = this.#view(), modules = new Map(), count = stats(0);
+    for (let i = 0; i < count; ++i) {
+      const at = p.ptr + 32 * i;
+      const hits = Number(view.getBigUint64(at + 16, true));
+      if (!hits) continue;
+      const batch = view.getUint32(at + 24, true), slots = view.getUint32(at + 28, true);
+      const from = '0x' + view.getBigUint64(at, true).toString(16);
+      const to = '0x' + view.getBigUint64(at + 8, true).toString(16);
+      if (!modules.has(batch)) modules.set(batch, {batch, weight: 0, edges: []});
+      const m = modules.get(batch);
+      m.weight += hits * slots;
+      m.edges.push({from, to, hits, slots});
+    }
+    const ranked = [...modules.values()].sort((a, b) => b.weight - a.weight);
+    for (const m of ranked) m.edges.sort((a, b) => b.hits * b.slots - a.hits * a.slots);
+    Object.assign(this.#profile, {modules: ranked, full: count === 16384});
+  }
+
+  #jitCache;
+  #jitRecording;
+  #jitBinding;
+  #jitStats;
+  #jitWatch = 0;
+  #jitCandidates;
+  #jitDeferred = false;
+
+  // Bytes count original Wasm encodings plus validation metadata, not engine RSS.
+  jitCacheStats() { return this.#jitStats ? {...this.#jitStats} : null; }
+
+  #startJitCache() {
+    const cache = this.#jitCache;
+    if (!cache || this.#asyncSnapshot) return;
+    const stats = this.#jitStats = {
+      recorded: 0, skipped: 0, reused: 0, rejected: 0, blocks: 0, bytes: 0,
+      l1Hits: 0, l2Hits: 0, hotModules: 0, hotBytes: 0, hotBudget: 0, repeatBytes: 0,
+      queued: 0, requested: 0, pendingBytes: 0,
+    };
+    if (cache.maxHotBytes && cache.maxHotModules && cache.maxBytes) {
+      this.#jitWatch = this.#exports.vmia_jit_watch?.(jitSlots) >>> 0;
+      if (this.#jitWatch) this.#jitCandidates = [];
+    }
+    if (!cache.entries) {
+      this.#jitRecording = [];
+      return;
+    }
+    if (cache.onDemand && this.#exports.vmia_jit_plan) {
+      const functions = cache.entries.reduce((n, e) => n + (e.compiled ? 0 : e.functions), 0);
+      this.#jitDeferred = !!this.#exports.vmia_jit_plan(functions, cache.entries.length);
+    }
+    for (const [i, entry] of cache.entries.entries()) {
+      this.#loadJit(entry, this.#jitDeferred && !entry.compiled ? i + 1 : 0);
+    }
+  }
+
+  #loadJit(entry, defer) {
+    const stats = this.#jitStats;
+    const ptr = this.#alloc(entry.receipt.length);
+    if (!ptr) {
+      ++stats.rejected;
+      return 0;
+    }
+    try {
+      this.#bytes().set(entry.receipt, ptr);
+      if (defer && this.#exports.vmia_jit_queue(ptr, entry.receipt.length, entry.functions, defer)) {
+        ++stats.queued;
+        stats.pendingBytes += entry.encoded.length;
+        return 0;
+      }
+      this.#jitBinding = entry;
+      if (!this.#exports.vmia_jit_replay(ptr, entry.receipt.length, entry.functions)) {
+        ++stats.rejected;
+        return 0;
+      }
+      ++stats.reused;
+      if (entry.compiled) ++stats.l1Hits;
+      else ++stats.l2Hits;
+      stats.blocks += entry.functions;
+      stats.bytes += entry.size;
+      return 1;
+    } finally {
+      this.#jitBinding = undefined;
+      this.#exports.vmia_free(ptr);
+    }
+  }
+
+  // The first run has no evidence of reuse. Grow only for entries seen in
+  // consecutive runs, including L2 hits that would benefit from promotion.
+  // History lives with the cache, never in the serialized replay receipts.
+  #finishJitCache() {
+    const cache = this.#jitCache;
+    if (!cache || !this.#jitStats) return;
+    if (this.#jitRecording) {
+      if (cache.entries || !this.#jitRecording.length) return;
+      cache.entries = this.#jitRecording;
+    }
+    if (!this.#jitCandidates || !cache.entries) return;
+    const stats = this.#jitStats;
+    const hits = new Uint32Array(this.#bytes().buffer, this.#jitWatch, jitSlots);
+    for (const c of this.#jitCandidates) {
+      let count = 0, active = 0;
+      const end = Math.min(c.base + c.entry.functions, hits.length);
+      for (let i = c.base; i < end; ++i) {
+        count += hits[i];
+        if (hits[i]) ++active;
+      }
+      const bytes = c.entry.encoded.length;
+      const repeated = count && c.entry.active;
+      if (repeated) stats.repeatBytes += bytes;
+      // Baseline compilation is lazy. Reward breadth of execution as well
+      // as hot loops, discounting large modules touched at very few entries.
+      const coverage = active / c.entry.functions;
+      c.score = Math.log2(1 + count) * Math.sqrt(bytes * coverage) * (repeated ? 2 : 1);
+    }
+    stats.hotBudget = Math.min(cache.maxHotBytes, 6 * 1024 * 1024 + Math.floor(stats.repeatBytes / 2));
+    this.#jitCandidates.sort((a, b) => b.score - a.score);
+    for (const entry of cache.entries) {
+      entry.compiled = undefined;
+      entry.active = false;
+    }
+    for (const {entry, compiled, score} of this.#jitCandidates) {
+      if (!score) break;
+      entry.active = true;
+      if (stats.hotModules >= cache.maxHotModules || stats.hotBytes + entry.encoded.length > stats.hotBudget) continue;
+      entry.compiled = compiled;
+      stats.hotBytes += entry.encoded.length;
+      ++stats.hotModules;
+    }
+  }
+
+  #recordJit(encoded, functions) {
+    const length = encoded.length;
+    const stats = this.#jitStats;
+    const left = this.#jitCache.maxBytes - stats.bytes;
+    const ptr = length <= left && stats.recorded < jitMaxEntries ? this.#exports.vmia_jit_record(functions) >>> 0 : 0;
+    if (!ptr) {
+      ++stats.skipped;
+      return;
+    }
+    try {
+      const end = ptr + this.#view().getUint32(ptr, true);
+      const size = length + end - ptr;
+      if (size > left) {
+        ++stats.skipped;
+        return;
+      }
+      const receipt = this.#bytes().slice(ptr, end);
+      const entry = {encoded, receipt, functions, size};
+      this.#jitRecording.push(entry);
+      ++stats.recorded;
+      stats.blocks += functions;
+      stats.bytes += size;
+      return entry;
+    } finally {
+      this.#exports.vmia_free(ptr);
+    }
+  }
+
   // Direct in-worker JIT: compiles a Wasm module emitted by arch/ir/wasm.c into #table and
   // returns its base table slot (or 0 if compilation/instantiation fails).
   #aotJit(ptr, len, functions) {
-    if (!len || !functions) return 0;
-    const bytes = this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
+    // A dispatcher miss asks for a one-based module id, never guest bytes.
+    // Replay verifies the full receipt before calling back for a table slot.
+    if (!ptr && !functions && len && this.#jitDeferred && !this.#jitBinding) {
+      const entry = this.#jitCache.entries[len - 1];
+      if (!entry) return 0;
+      ++this.#jitStats.requested;
+      this.#jitStats.pendingBytes -= entry.encoded.length;
+      return this.#loadJit(entry, 0);
+    }
+    // A zero-length import is a synchronous request from vmia_jit_replay.
+    const binding = this.#jitBinding;
+    if (!functions || (binding ? len || ptr || binding.functions !== functions : !len)) return 0;
     const imports = base => ({vmia: {
       memory: this.#memory ?? this.#exports.memory, table: this.#table,
       base: new WebAssembly.Global({value: 'i32', mutable: false}, base),
       helper: this.#exports.vmia_aot_helper, op: this.#exports.vmia_aot_op, access: this.#exports.vmia_aot_access,
     }});
     try {
-      const compiled = new WebAssembly.Module(bytes);
+      const encoded = binding?.encoded ?? this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
+      const compiled = binding?.compiled ?? new WebAssembly.Module(encoded);
       const base = this.#table.grow(functions);
       new WebAssembly.Instance(compiled, imports(base));
+      const entry = this.#jitRecording ? this.#recordJit(encoded, functions) : binding;
+      if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
       return base;
     } catch {
       return 0;
@@ -1156,6 +1582,10 @@ export class Vmia {
       if (this.#exports.vmia_snapshot_head_cap) this.#exports.vmia_snapshot_head_cap(this.#asyncSnapshot.headBytes);
       await this.#primeAsyncSnapshot();
     }
+    if (args[0] === 'restore' && !args.some((a, i) => a === '--remap' && args[i + 1] === '/')) {
+      const root = args.indexOf('--root');
+      if (root >= 0 && args[root + 1]) await this.#prepareImageDigest(args[root + 1].replace(/:(ro|rw)$/, ''));
+    }
     const argv = this.#alloc(4 * words.length + 4);
     words.forEach((word, i) => this.#view().setUint32(argv + 4 * i, this.#string(word), true));
     this.#view().setUint32(argv + 4 * words.length, 0, true);
@@ -1163,10 +1593,20 @@ export class Vmia {
     if (started) return started;
     const status = this.#alloc(4);
     try {
+      this.#startPaths();
+      this.#startJitCache();
       for (;;) {
+        while (this.#capture) await this.#capture;
         this.#feedInput();
         const next = this.#exports.vmia_step(SLICE_NS, status);
-        if (next === STEP_DONE) return this.#view().getInt32(status, true);
+        if (next === STEP_DONE) {
+          const result = this.#view().getInt32(status, true);
+          if (!result) {
+            this.#finishPaths();
+            this.#finishJitCache();
+          }
+          return result;
+        }
         if (options.onStep?.()) return 0;
         if (next === 0n) {
           await nextTurn();
@@ -1187,6 +1627,15 @@ export class Vmia {
         });
       }
     } finally {
+      if (this.#paths?.ptr) {
+        this.#exports.vmia_jit_paths(0, 0, 0);
+        this.#exports.vmia_free(this.#paths.ptr);
+      }
+      if (this.#jitDeferred) this.#exports.vmia_jit_plan(0, 0);
+      if (this.#jitWatch) this.#exports.vmia_jit_watch(0);
+      this.#jitCandidates = undefined;
+      this.#jitRecording = undefined;
+      this.#jitCache = undefined;
       if (this.#workers.length > 0) await this.#stopMtWorkers();
     }
   }
@@ -1319,7 +1768,7 @@ export class AotTier2Scheduler {
     const dBlocks = c.aot - this.#prevBlocks;
     const dCross = (c.crossJumps ?? 0) - this.#prevCross;
     if (dBlocks <= 0 || dCross <= 0) return false;
-    // Only consolidate when cross-module jumps are genuinely significant (>= 0.2% of blocks)
+    // Only consolidate when cross-module jumps are genuinely significant (>= 0.2% of compiled fuel units)
     // and the 10% compilation amortization budget has elapsed since the previous Tier-2 build.
     if (dCross * 500 < dBlocks) return false;
     const budgetMs = Math.max(500, 4 * this.#lastBuildMs);

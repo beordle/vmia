@@ -411,7 +411,8 @@ static int source_snapshot(void *instance, KernelFsSnapshot *out) {
     }
     unsigned char digest[SHA256_DIGEST_BYTES];
     if (fs->source.bytes) {
-        sha256(fs->source.bytes, fs->size, digest);
+        if (!fs->hash_pack || fs->hash_pack(fs->source.bytes, fs->size, digest) != 1)
+            sha256(fs->source.bytes, fs->size, digest);
     } else if (fs->size > (16u << 20) && fs->bytes) {
         // Lazy/streaming large pack (e.g. 1.9 GiB HTTP Range): hash size + in-memory header/index/pool
         // instead of fetching gigabytes of cold payloads.
@@ -476,6 +477,14 @@ int kernel_imagefs_contents(const GuestFdResource *resource, const void **bytes,
     *bytes = file->fs->source.bytes + record.offset;
     *size = (size_t)record.length;
     return 0;
+}
+
+const unsigned char *kernel_imagefs_resident_file(const KernelImageFs *fs, const char *path, size_t *size) {
+    Entry entry;
+    if (!fs->source.bytes || find(fs, path, strlen(path), &entry) || !is_type(entry.mode, MODE_REGULAR)) return NULL;
+    Record record = record_at(fs, entry.index);
+    *size = (size_t)record.length;
+    return fs->source.bytes + record.offset;
 }
 
 int kernel_imagefs_is_file(const GuestFdResource *resource) {

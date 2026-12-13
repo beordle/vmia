@@ -242,11 +242,12 @@ static int64_t find_wanted_pc(const WantedPc *by_pc, size_t n, uint8_t compat, u
     return -1;
 }
 
-static int region_disjoint_from_mod(const AotRegion *regions, const size_t *mod_regions, size_t mod_region_count,
-                                    size_t cand_region) {
+static int region_fits_module(const AotRegion *regions, const uint8_t *standalone,
+                              const size_t *mod_regions, size_t mod_region_count, size_t cand_region) {
     const AotRegion *cand = &regions[cand_region];
     for (size_t m = 0; m < mod_region_count; ++m) {
         if (mod_regions[m] == cand_region) return 1;
+        if (standalone[cand_region] || standalone[mod_regions[m]]) return 0;
         const AotRegion *prev = &regions[mod_regions[m]];
         if (!(cand->key.end <= prev->key.start || prev->key.end <= cand->key.start)) return 0;
     }
@@ -403,16 +404,22 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     const IrBlock **list = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*list));
     uint32_t *block_regions = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*block_regions));
     uint32_t *region_numbers = calloc(region_count ? region_count : 1, sizeof(*region_numbers));
+    uint8_t *standalone = calloc(region_count ? region_count : 1, 1);
     uint8_t *ro_used = calloc(region_count ? region_count : 1, sizeof(*ro_used));
     size_t *mod_regions = malloc((region_count ? region_count : 1) * sizeof(*mod_regions));
     WantedPc *by_pc = malloc((distinct ? distinct : 1) * sizeof(*by_pc));
     uint8_t *queued = calloc(distinct ? distinct : 1, sizeof(*queued));
     uint32_t *bfs_q = malloc(IR_WASM_MODULE_BLOCKS * sizeof(*bfs_q));
-    int failed = !blocks || !list || !block_regions || !region_numbers || !ro_used || !mod_regions || !by_pc ||
+    int failed = !blocks || !list || !block_regions || !region_numbers || !standalone || !ro_used || !mod_regions || !by_pc ||
                  !queued || !bfs_q || !fingerprint_number;
     if (failed) *why = "out of memory";
     for (size_t i = 0; blocks && i < IR_WASM_MODULE_BLOCKS; ++i) ir_block_init(&blocks[i], &x86_ir_guest);
     if (!failed) {
+        // A module can run only if all its code regions are mapped together.
+        // Keep shared libc independent of whichever executable supplied the
+        // first profile, including when two executables use the same address.
+        for (size_t i = 0; i < distinct; ++i)
+            if (wanted[i].native_fn == IR_NATIVE_MUSL) standalone[wanted[i].region] = 1;
         for (size_t i = 0; i < distinct; ++i)
             by_pc[i] = (WantedPc){
                 .pc = regions[wanted[i].region].key.start + wanted[i].offset,
@@ -445,14 +452,14 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
                 qhead = qtail = 0;
                 while (scan < distinct &&
                        (queued[scan] || wanted[scan].compat != held_compat ||
-                        !region_disjoint_from_mod(regions, mod_regions, mod_region_count, wanted[scan].region)))
+                        !region_fits_module(regions, standalone, mod_regions, mod_region_count, wanted[scan].region)))
                     ++scan;
                 if (scan >= distinct) break;
                 queued[scan] = 1;
                 bfs_q[qtail++] = (uint32_t)scan++;
             }
             uint32_t idx = bfs_q[qhead++];
-            if (!region_disjoint_from_mod(regions, mod_regions, mod_region_count, wanted[idx].region)) {
+            if (!region_fits_module(regions, standalone, mod_regions, mod_region_count, wanted[idx].region)) {
                 queued[idx] = 0;
                 continue;
             }
@@ -506,13 +513,12 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
             for (size_t e = 0; e < nnext && qtail < IR_WASM_MODULE_BLOCKS; ++e) {
                 int64_t to = find_wanted_pc(by_pc, distinct, held_compat, next_pcs[e]);
                 if (to < 0 || queued[to]) continue;
-                if (!region_disjoint_from_mod(regions, mod_regions, mod_region_count, wanted[to].region)) continue;
+                if (!region_fits_module(regions, standalone, mod_regions, mod_region_count, wanted[to].region)) continue;
                 queued[to] = 1;
                 bfs_q[qtail++] = (uint32_t)to;
             }
         }
         if (held && !failed) {
-            ir_optimize_module(blocks, held);
             for (size_t k = 0; k < held; ++k) list[k] = &blocks[k];
             if (add_module(&writer, fingerprint_number, block_regions, list, held, out, stats, why)) failed = 1;
         }
@@ -533,6 +539,7 @@ static int build(const AotOptions *options, const AotRegion *regions, size_t reg
     free(list);
     free(block_regions);
     free(region_numbers);
+    free(standalone);
     free(ro_used);
     free(mod_regions);
     free(by_pc);

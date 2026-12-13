@@ -119,6 +119,7 @@
 #define LINUX_ISA_TRANSLATOR aarch64_isa_translator
 #else
 #include "../abi/x86_64/context.h"
+#include "../abi/x86_64/unmap_exit.h"
 #define LINUX_GUEST_MACHINE GUEST_X86_64
 #define LINUX_GUEST_ABI guest_abi_x86_64
 #define LINUX_GUEST_SYSCALL linux_x86_64_syscall
@@ -1431,22 +1432,6 @@ static const HostTask host_task = {
 };
 
 
-#if !defined(__aarch64__)
-// Whether munmap ends the thread: musl's __unmapself unmaps the thread's own stack, then calls
-// exit(0) without touching it. The thread ends here instead of going back to the guest: an
-// engine that runs anything on the guest's stack on the way (a safe point that a kick or a signal
-// stops it at) would fault on the unmapped stack. As host/win32/shadow_x86_64.c does.
-static int unmap_exits_thread(const GuestMemory *memory, const GuestSyscall *call) {
-    static const unsigned char tail[] = {0x48, 0x31, 0xff, 0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05};
-    size_t mask = memory->page_size - 1;
-    size_t size = (call->args[1] + mask) & ~mask;
-    uint64_t rip = call->regs->rip;
-    return call->regs->rsp - call->args[0] < size &&
-           guest_memory_piece_prefix(memory, (GuestAddress){rip}, sizeof(tail), GUEST_READ | GUEST_EXEC) == sizeof(tail) &&
-           !memcmp(guest_memory_data(memory, rip), tail, sizeof(tail));
-}
-#endif
-
 // core takes the locks of the call's class and returns with them held; it also ends a thread
 // that another thread's execve ends (GUEST_EXIT_THREAD).
 static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
@@ -1455,7 +1440,7 @@ static void handle_syscall(LinuxGuestThread *thread, GuestSyscall *call) {
     GuestSyscallResult result = LINUX_GUEST_SYSCALL(task, call);
 #if !defined(__aarch64__)
     if (call->number == 11 && result.value == 0 && !result.seccomp_blocked && !result.exited &&
-        unmap_exits_thread(task->process->memory, call))
+        x86_unmap_exits_thread(task->process->memory, call))
         result.exited = GUEST_EXIT_THREAD;
 #endif
     kernel_thread_syscall_end(&thread_host, task, call, result);

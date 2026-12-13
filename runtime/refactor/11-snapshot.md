@@ -49,6 +49,16 @@ elfrun run --mount /=C:\vm\root --restore C:\vm\app.snap
 - `--control NAME` 让启动器建立本机命名管道。Worker 一次服务一个客户端。客户端接收镜像，写入同目录的临时文件，同步后发布为 `FILE`。对于 `snapshot-exit`，客户端发布成功后才发送退出授权。发布失败或授权前断开时，worker 解冻源进程。客户端用退出码 1 报告捕获拒绝，用 125 报告传输、发布或授权确认失败。
 - `--restore FILE` 代替 ELF 程序；参数、环境变量和程序都在快照里。`--remap /GUEST`（可重复）同 `ELFRUN_SNAPSHOT_REMAP`。
 
+### Windows 的 ELF 映像与 fork
+
+Windows 加载器按进程维护 `WindowsImage.mapped`。首次映射分配 8 项，容量不足时按需翻倍，先检查分配大小，再映射 ELF，映射成功后才增加计数。进程替换程序或释放映像时一并释放表和各项的 ELF 解析结果。
+
+- Windows 跨进程 fork 的私有快照把映像放在独立的变长 `PART_IMAGES` 中。每条记录只含 guest 基址、ELF 最低地址和长度。子进程按节长度校验记录边界，分配自己的表。没有映像时该节长度为零。
+- 进程内 fork 由 `mm_fork_copy` 复制内存。可报告分配失败的 `thread_fork` 钩子复制映像范围，页仍由子进程的地址空间管理。两种 fork 都不共享父进程的宿主指针或解析结果。
+- `vmia snapshot` 的可移植文件格式保持不变。恢复时已有代码页由内存映射记录重建，加载器从空表开始登记新映像。即使恢复后立即 fork，也能传递空表。
+
+`check_build.sh --only S` 的 `dlopen many` 检查在 fork 前加载 160 份库，子进程再加载一份并调用原有代码。Windows x64 实机还验证了两种 fork，以及加载 160 份库后保存和恢复文件快照、调用旧代码、fork 并在父子进程继续加载。Windows ARM64 仅交叉编译，未实机验证。
+
 ## 格式 1
 
 下文是早期存储布局草案。当前流实现与旧版本的拒绝规则见 [会话快照模型](#会话快照模型)。

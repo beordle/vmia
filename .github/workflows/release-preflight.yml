@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      wasm_render:
+        description: Render and verify the Blender scene in both Wasm modules
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       full:
@@ -38,13 +43,60 @@ jobs:
       startsWith(github.ref, 'refs/tags/v') && inputs.full))
     name: Release baseline (Linux x64)
     runs-on: [self-hosted, Linux, X64, vmia]
-    timeout-minutes: 40
+    timeout-minutes: ${{ inputs.wasm_render && 95 || 65 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: python3 tests/release/runner_policy.py
       - run: sh tests/release/check_host.sh
+        env:
+          VMIA_PREFLIGHT_OUT: ${{ runner.temp }}
+      - name: Render Blender on Linux x64
+        timeout-minutes: 8
+        run: |
+          export VMIA_HOME="$RUNNER_TOOL_CACHE/vmia-$GITHUB_REPOSITORY_ID/blender-linux-x64-v1"
+          sh tests/release/blender.sh "$RUNNER_TEMP/vmia-linux-x86_64/vmia"
+      - name: Check Wasm state and control flow against the interpreter
+        timeout-minutes: 5
+        run: |
+          export VMIA_TEST_ROOTFS="$RUNNER_TOOL_CACHE/vmia-$GITHUB_REPOSITORY_ID/blender-linux-x64-v1/images/default/rootfs"
+          test -f "$VMIA_TEST_ROOTFS/bin/busybox"
+          sh tests/wasm/ir_diff.sh "$RUNNER_TEMP/vmia-ir-diff" 3 3000
+          sh tests/wasm/ir_diff.sh --mt "$RUNNER_TEMP/vmia-ir-diff-mt" 1 3000
+      - name: Check Blender startup and dlopen across fork in both Wasm modules
+        timeout-minutes: ${{ inputs.wasm_render && 45 || 15 }}
+        env:
+          VMIA_PREFLIGHT_OUT: ${{ runner.temp }}
+          WASM_RENDER: ${{ inputs.wasm_render }}
+        run: |
+          sh tests/release/preflight.sh wasm
+          export VMIA_HOME="$RUNNER_TOOL_CACHE/vmia-$GITHUB_REPOSITORY_ID/blender-linux-x64-v1"
+          sh tests/release/blender_wasm.sh "$RUNNER_TEMP/vmia-linux-x86_64/vmia" "$RUNNER_TEMP/vmia-wasm"
+
+  linux-arm64:
+    name: Blender on Linux ARM64
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      ((github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
+      (github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      startsWith(github.ref, 'refs/tags/v') && inputs.full)) &&
+      vars.VMIA_LINUX_ARM64_RUNNER == 'true'
+    runs-on: [self-hosted, Linux, ARM64, vmia]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Render Blender with the Linux ARM64 archive
+        env:
+          VMIA_PREFLIGHT_OUT: ${{ runner.temp }}
+        run: |
+          sh tests/release/preflight.sh linux-aarch64
+          export VMIA_HOME="$RUNNER_TOOL_CACHE/vmia-$GITHUB_REPOSITORY_ID/blender-linux-arm64-v1"
+          sh tests/release/blender.sh "$RUNNER_TEMP/vmia-linux-aarch64/vmia"
 
   macos:
     if: >-
@@ -57,12 +109,29 @@ jobs:
       (inputs.full || vars.VMIA_MACOS_RUNNER == 'true')
     name: Release baseline (macOS ARM64)
     runs-on: [self-hosted, macOS, ARM64, vmia]
-    timeout-minutes: 40
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: sh tests/release/check_host.sh
+        env:
+          VMIA_PREFLIGHT_OUT: ${{ runner.temp }}
+      - name: Render Blender on Apple Silicon
+        id: native_blender
+        timeout-minutes: 8
+        run: |
+          export VMIA_HOME="$RUNNER_TOOL_CACHE/vmia-$GITHUB_REPOSITORY_ID/blender-macos-arm64-v1"
+          sh tests/release/blender.sh "$RUNNER_TEMP/vmia-macos-arm64/vmia"
+      - name: Render Blender under Rosetta and check shutdown
+        if: "!cancelled() && steps.native_blender.outcome != 'skipped'"
+        timeout-minutes: 15
+        env:
+          VMIA_PREFLIGHT_OUT: ${{ runner.temp }}
+        run: |
+          sh tests/release/preflight.sh macos-rosetta-x86_64
+          export VMIA_HOME="$RUNNER_TOOL_CACHE/vmia-$GITHUB_REPOSITORY_ID/blender-rosetta-x64-v1"
+          sh tests/release/blender.sh "$RUNNER_TEMP/vmia-macos-rosetta-x86_64/vmia"
 
   windows-build:
     if: >-
@@ -72,8 +141,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && inputs.full)) &&
-      vars.VMIA_WINDOWS_RUNNER == 'true'
-    name: Cross-build Windows x64 and guest fixture
+      (vars.VMIA_WINDOWS_RUNNER == 'true' || vars.VMIA_WINDOWS_ARM64_RUNNER == 'true')
+    name: Cross-build Windows and guest fixtures
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: 30
     steps:
@@ -81,6 +150,11 @@ jobs:
         with:
           persist-credentials: false
       - run: sh tests/release/windows_fixture.sh dist/windows-smoke
+      - name: Stage Windows ARM64 for the native runner
+        if: vars.VMIA_WINDOWS_ARM64_RUNNER == 'true'
+        run: |
+          sh runtime/tools/release_artifact.sh windows-aarch64 preflight dist/windows-smoke
+          python3 tests/release/verify_archive.py windows-aarch64 dist/windows-smoke/vmia-windows-aarch64.zip preflight "$(git rev-parse HEAD)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-smoke
@@ -88,11 +162,31 @@ jobs:
           retention-days: 2
           if-no-files-found: error
 
+  windows-arm64:
+    name: Blender on Windows ARM64
+    needs: windows-build
+    if: vars.VMIA_WINDOWS_ARM64_RUNNER == 'true'
+    runs-on: [self-hosted, Windows, ARM64, vmia]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-smoke
+          path: ${{ runner.temp }}/vmia-smoke
+      - name: Render Blender with the Windows ARM64 archive
+        shell: powershell
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'vmia-smoke'
+          Expand-Archive -LiteralPath (Join-Path $work 'vmia-windows-aarch64.zip') -DestinationPath $work
+          $cache = Join-Path $env:RUNNER_TOOL_CACHE "vmia-$env:GITHUB_REPOSITORY_ID"
+          & (Join-Path $work 'windows_blender.ps1') -CacheRoot $cache -Architecture arm64
+
   windows:
-    name: Windows x64 shadow engine (trusted fixture only)
+    if: vars.VMIA_WINDOWS_RUNNER == 'true'
+    name: Windows x64 shadow engine and interactive Blender
     needs: windows-build
     runs-on: [self-hosted, Windows, X64, vmia]
-    timeout-minutes: 10
+    timeout-minutes: 16
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -103,7 +197,8 @@ jobs:
         run: |
           $work = Join-Path $env:RUNNER_TEMP 'vmia-smoke'
           $env:VMIA_HOME = Join-Path $work 'state'
-          $vmia = Join-Path $work 'vmia.exe'
+          Expand-Archive -LiteralPath (Join-Path $work 'vmia-windows-x86_64.zip') -DestinationPath $work
+          $vmia = Join-Path $work 'vmia-windows-x86_64/vmia.exe'
           & $vmia --version
           if ($LASTEXITCODE -ne 0) { throw 'vmia --version failed' }
           # Session 0 cannot initialize the AppContainer desktop. Run only the
@@ -113,3 +208,13 @@ jobs:
           $expected = @(1..12 | ForEach-Object { "tick $_" }) + 'DONE'
           $actual
           if (($actual -join "`n") -cne ($expected -join "`n")) { throw 'Unexpected counter output' }
+      - name: Render Blender with the default sandbox in an interactive Windows session
+        timeout-minutes: 6
+        shell: powershell
+        run: |
+          if ((Get-Process -Id $PID).SessionId -eq 0) {
+            Write-Output 'Skipping Blender in Session 0. The trusted counter is the only unsandboxed fixture.'
+            exit 0
+          }
+          $cache = Join-Path $env:RUNNER_TOOL_CACHE "vmia-$env:GITHUB_REPOSITORY_ID"
+          & (Join-Path $env:RUNNER_TEMP 'vmia-smoke/windows_blender.ps1') -CacheRoot $cache

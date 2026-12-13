@@ -26,6 +26,7 @@
 #include "../host/darwin/snapshot_gate.h"
 #include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
+#include "../abi/x86_64/unmap_exit.h"
 #include "../engine/shadow/gdb_rsp.h"
 #include "host/posix/errno_map.h"
 #include "host/posix/host_file.h"
@@ -452,6 +453,9 @@ uintptr_t x86_shadow_host_syscall(X86ThreadState *state, uint64_t next_rip) {
     };
     kernel_current = task;
     GuestSyscallResult result = linux_x86_64_syscall(task, &call);
+    if (call.number == 11 && result.value == 0 && !result.seccomp_blocked && !result.exited &&
+        x86_unmap_exits_thread(task->process->memory, &call))
+        result.exited = GUEST_EXIT_THREAD;
     if (forked_child) {
         forked_child = 0;
         fork_child_returns(thread, &call, &regs);

@@ -56,7 +56,7 @@ target arch-aarch64-guest-tests: arch-aarch64 arch-aarch64-threaded abi shadow-c
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
 target leak-check-probe: host-linux-leak-check
 # tools/aot_build.sh: translations made ahead of time, by every translator (refactor/39-aot.md).
-target aot-build: arch-aarch64 abi shadow-common shadow-aarch64-aot ir ir-x86_64 softfloat3 x86_64-decode aot-x86_64-wasm aot-build-tool
+target aot-build: arch-aarch64 abi aot-image shadow-aarch64-aot ir ir-x86_64 softfloat3 x86_64-decode aot-x86_64-wasm aot-build-tool
 target arch-aarch64-engine-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot engine-test-support
 # tests/cli: the command line's syntax with the parts of core/ it fills in, and no host.
 target cli-tests: cli cli-test-support

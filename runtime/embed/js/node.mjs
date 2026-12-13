@@ -2,29 +2,54 @@
 // `vmia` on Node: runs vmia.wasm (runtime/tools/build_wasm.sh) through the embedder (vmia.mjs) with
 // this process's standard streams. Everything Node-only is here.
 //
-//   node runtime/embed/js/node.mjs [--wasm FILE] --image NAME=PACK ... [--aot INDEX] [--aot-profile FILE]
+//   node runtime/embed/js/node.mjs [--wasm FILE] --image NAME=PACK ... [--aot INDEX] [--aot-profile FILE] [--aot-regions DIR]
 //       run [OPTION...] NAME PROGRAM [ARG...]
 //
 // --wasm names the module (default: vmia.wasm beside this file); each --image hands it an ELFROOT
 // pack (runtime/tools/pack_rootfs.py) under NAME. --aot hands it an image of code made ahead of time
 // (vmia-aot-build --target wasm32 -o INDEX), whose modules are INDEX.d/NAME.wasm; --aot-profile
 // writes the profile of what the interpreter ran to FILE at the end (with `run --debug
-// aot-profile`). The rest is `vmia`'s command line. The guest reads this process's standard input
+// aot-profile` or `--debug aot-profile-hot`). For restored executable mappings,
+// --aot-regions exports the matching content files for vmia-aot-build --root.
+// The rest is `vmia`'s command line. The guest reads this process's standard input
 // when it is not a terminal, else end of file. With -t its standard streams are a terminal of the
 // module's (refactor/39-terminals.md, section 4): this process's terminal, in raw mode, types at it
 // and gives it its size; or, when standard input is not a terminal, what it reads is typed at it.
 // Exits with the instance's status, as `vmia run` does; 125 when vmia itself fails. `run --egress
 // ws://RELAY/` (or wss://) sends the guest's TCP connections through that Wisp relay, over Node's
 // WebSocket (refactor/40-wisp.md; runtime/embed/wisp/server.mjs is one).
-import {closeSync, fstatSync, openSync, readFileSync, readSync, writeFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {join} from 'node:path';
+import {closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {Vmia} from './vmia.mjs';
 import {WispNetwork} from '../wisp/client.mjs';
 
-const usage = 'usage: node node.mjs [--wasm FILE] --image NAME=PACK ... [--aot INDEX] [--aot-profile FILE] [--snapshot FILE] [--snapshot-out FILE] [--snapshot-on-output TEXT] run|restore [OPTION...] ...';
+// One scratch buffer for large packs. imageFrom copies each chunk into the
+// worker before requesting the next, so nothing keeps a whole second image.
+async function loadPack(vm, name, file) {
+  const fd = openSync(file, 'r');
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || !stat.size) return vm.image(name, readFileSync(fd));
+    function* chunks() {
+      const block = Buffer.allocUnsafe(Math.min(stat.size, 1024 * 1024));
+      for (;;) {
+        const n = readSync(fd, block, 0, block.length, null);
+        if (!n) break;
+        yield block.subarray(0, n);
+      }
+    }
+    await vm.imageFrom(name, chunks(), stat.size);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const usage = 'usage: node node.mjs [--wasm FILE] --image NAME=PACK ... [--aot INDEX] [--aot-profile FILE] [--aot-regions DIR] [--snapshot FILE] [--snapshot-out FILE] [--snapshot-on-output TEXT] run|restore [OPTION...] ...';
 let wasm = fileURLToPath(new URL('vmia.wasm', import.meta.url));
 const images = [];
-let aot = null, aotProfile = null;
+let aot = null, aotProfile = null, aotRegions = null;
 let snapshotIn = null, snapshotOut = null, snapshotTrigger = null;
 const args = process.argv.slice(2);
 while (args.length && args[0].startsWith('--')) {
@@ -35,6 +60,7 @@ while (args.length && args[0].startsWith('--')) {
   else if (option === '--image' && value.includes('=')) images.push(value.split(/=(.*)/s).slice(0, 2));
   else if (option === '--aot') aot = value;
   else if (option === '--aot-profile') aotProfile = value;
+  else if (option === '--aot-regions') aotRegions = value;
   else if (option === '--snapshot') snapshotIn = value;
   else if (option === '--snapshot-out') snapshotOut = value;
   else if (option === '--snapshot-on-output') snapshotTrigger = value;
@@ -85,7 +111,7 @@ try {
     }
   };
   const vmia = await Vmia.load(readFileSync(wasm), {stdout: onStdout, stderr: writer(process.stderr), network});
-  for (const [name, file] of images) vmia.image(name, readFileSync(file));
+  for (const [name, file] of images) await loadPack(vmia, name, file);
   if (aot) vmia.aot(readFileSync(aot), name => new Uint8Array(readFileSync(`${aot}.d/${name}.wasm`)));
   if (snapshotIn) {
     snapFd = openSync(snapshotIn, 'r');
@@ -130,6 +156,23 @@ try {
   }
   const status = await vmia.run(args, options);
   if (raw) process.stdin.setRawMode(false);
+  if (aotRegions) {
+    // File-backed entries may describe a segment of a larger executable.
+    // Only a complete content match can serve as input to the offline builder.
+    mkdirSync(aotRegions, {recursive: true, mode: 0o700});
+    const seen = new Set();
+    for (let req; (req = vmia.aotPending(1));) {
+      const digest = createHash('sha256').update(req.bytes).digest('hex');
+      if (digest !== req.region.split(' ')[1] || seen.has(digest)) continue;
+      seen.add(digest);
+      const file = join(aotRegions, digest);
+      try {
+        writeFileSync(file, req.bytes, {flag: 'wx', mode: 0o600});
+      } catch (error) {
+        if (error.code !== 'EEXIST' || !readFileSync(file).equals(req.bytes)) throw error;
+      }
+    }
+  }
   if (aotProfile) writeFileSync(aotProfile, vmia.aotProfile());
   if (reading) process.stdin.destroy();
   if (snapFd >= 0) closeSync(snapFd);

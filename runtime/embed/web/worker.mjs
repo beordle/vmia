@@ -199,7 +199,7 @@ async function createCosRangeReader(rawUrl) {
 async function pushBackSnapshot(targetUrl) {
   if (!vmia) return;
   try {
-    const snap = vmia.snapshot();
+    const snap = await vmia.snapshotAsync('rootfs');
     if (!snap || !snap.length) {
       postMessage({type: 'error', text: 'vmia: snapshot failed (process may have exited or have uncheckpointable fds)'});
       return;
@@ -650,12 +650,7 @@ function apply(message) {
     return;
   }
   if (message.type === 'snapshot') {
-    const snap = vmia.snapshot();
-    if (!snap || !snap.length) {
-      postMessage({type: 'error', text: 'vmia: snapshot failed (process may have exited or have uncheckpointable fds)'});
-    } else {
-      postMessage({type: 'snapshot', bytes: snap}, [snap.buffer]);
-    }
+    sendSnapshot(vmia).catch(error => postMessage({type: 'error', text: String(error)}));
     return;
   }
   if (message.type === 'push_back') {
@@ -665,4 +660,13 @@ function apply(message) {
   if (message.type === 'input') vmia.input(message.bytes);
   else if (message.type === 'resize') vmia.resize(message.cols, message.rows);
   else if (desktop) desktop.input(message);
+}
+
+async function sendSnapshot(instance) {
+  const snap = await instance.snapshotAsync('rootfs');
+  if (!snap || !snap.length) {
+    postMessage({type: 'error', text: 'vmia: snapshot failed (process may have exited or have uncheckpointable fds)'});
+  } else {
+    postMessage({type: 'snapshot', bytes: snap}, [snap.buffer]);
+  }
 }

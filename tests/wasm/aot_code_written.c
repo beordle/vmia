@@ -7,8 +7,12 @@
 #include <string.h>
 #include <sys/mman.h>
 
-// x + 1, in a page of its own so that making it writable makes no other function so.
-__attribute__((noinline, aligned(4096))) int step(int x) { return x + 1; }
+// In a page of its own so making it writable makes no other function so.
+// Build a second executable with a different immediate for the live JIT reuse test.
+#ifndef STEP_DELTA
+#define STEP_DELTA 1
+#endif
+__attribute__((noinline, aligned(4096))) int step(int x) { return x + STEP_DELTA; }
 
 static long sum(int (*volatile f)(int)) {
     long s = 0;

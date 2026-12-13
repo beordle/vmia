@@ -135,11 +135,27 @@ static void use(IrCacheEntry *set, const IrCacheEntry *e) {
     set[1].recent = e == &set[1];
 }
 
+static IrCacheEntry *cache_set(const IrCache *cache, uint64_t pc) {
+    size_t index = (size_t)((pc * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - cache->bits)) & ~(size_t)1;
+    return &cache->entries[index];
+}
+
+const IrBlock *ir_cache_readonly(const IrCache *cache, const IrCacheHost *host, uint64_t pc) {
+    if (!cache->entries || !host->generation) return NULL;
+    const IrCacheEntry *set = cache_set(cache, pc);
+    for (unsigned way = 0; way < 2; ++way) {
+        const IrCacheEntry *e = &set[way];
+        if (e->kept && e->pc == pc && !e->writable && e->owner == host->owner &&
+            e->generation == generation(host) && e->held->block.guest == host->guest)
+            return &e->held->block;
+    }
+    return NULL;
+}
+
 const IrInterpCode *ir_cache_block(IrCache *cache, const IrCacheHost *host, uint64_t pc) {
     // Two ways a set: two hot blocks whose addresses hash alike (it happens, in a loop of a few
     // hundred blocks among thousands) do not take turns being lifted.
-    size_t index = (size_t)((pc * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - cache->bits)) & ~(size_t)1;
-    IrCacheEntry *set = &cache->entries[index], *e = NULL;
+    IrCacheEntry *set = cache_set(cache, pc), *e = NULL;
     for (int way = 0; way < 2 && !e; ++way) {
         if (!set[way].kept || set[way].pc != pc) continue;
         e = &set[way];

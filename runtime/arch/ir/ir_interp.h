@@ -139,8 +139,9 @@ int ir_interp_exec(IrInterp *in, const IrInterpCode *code, void *state, const Ir
 
 // Runs up to `fuel` chained prepared blocks starting at `code`, following jumps/branches whose
 // targets are cached in `in->links`. Writes the number of blocks run into `*ran`.
+// If present, path has room for max(1, fuel) PCs and receives the executed block entries in order.
 int ir_interp_exec_chain(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit,
-                         int fuel, int *ran);
+                         int fuel, int *ran, uint64_t *path);
 
 // Prepares block `b` and runs it (for a block that runs once). 0, or -1 without memory.
 int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *mem, IrExit *exit);

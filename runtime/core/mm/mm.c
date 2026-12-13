@@ -1262,6 +1262,11 @@ static int share_region(const MmSpace *child, const MmSpace *parent, uint64_t st
     if (!child->host->share) return -LINUX_ENOSYS;
     while (size) {
         uint64_t piece = common_piece(child->memory, parent->memory, start, size);
+        // A sparse child may have no band here until share creates it. Only the
+        // parent needs an existing source span in that case.
+        const GuestWindow *window = child->memory->window;
+        if (!piece && window && window->high_window && start >= window->size)
+            piece = host_piece(parent->memory, start, size);
         if (!piece) return -LINUX_EFAULT;
         int error = child->host->share(child, start, piece, access, parent, start);
         if (error) return error;

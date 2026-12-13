@@ -36,10 +36,12 @@ instantiate(const void *bytes, uint32_t size, uint32_t base, uint32_t count);
 enum { MAX_BLOCKS = 12, WINDOW = 65536, JUMP_SLOTS = 1024 };
 
 static const IrGuest *guest;
+static unsigned sse_calls;
 
 // The imports "vmia" "helper", "vmia" "op" and "vmia" "access", as the worker exports them.
 __attribute__((export_name("ir_wasm_diff_helper"))) uint64_t helper_import(uint32_t id, uint32_t state, uint64_t a,
                                                                             uint64_t b, uint64_t c) {
+    if (guest == &x86_ir_guest && id == X86_HELPER_SSE) ++sse_calls;
     const IrHelper *h = id < guest->helper_count ? guest->helpers[id] : NULL;
     return h ? h->fn((void *)(uintptr_t)state, a, b, c) : 0;
 }
@@ -96,7 +98,14 @@ static uint64_t bump_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
 }
 static const IrHelper mix_helper = {"mix", mix_fn, 0, 1, 1};
 static const IrHelper bump_helper = {"bump", bump_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, 2, 1};
-static const IrHelper *const small_helpers[3] = {NULL, &mix_helper, &bump_helper};
+static uint64_t scratch_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
+    (void)b;
+    (void)c;
+    memcpy((unsigned char *)state + SCRATCH, &a, sizeof a);
+    return 0;
+}
+static const IrHelper scratch_helper = {"scratch", scratch_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_SCRATCH, 3, 1};
+static const IrHelper *const small_helpers[] = {NULL, &mix_helper, &bump_helper, &scratch_helper};
 static const IrGuest small_guest = {
     .name = "small",
     .state_size = STATE,
@@ -106,7 +115,7 @@ static const IrGuest small_guest = {
     .flags_offset = 104,
     .flags_size = 24,
     .helpers = small_helpers,
-    .helper_count = 3,
+    .helper_count = sizeof small_helpers / sizeof small_helpers[0],
 };
 
 static const IrType types[] = {IR_I8, IR_I16, IR_I32, IR_I64, IR_V128};
@@ -490,13 +499,14 @@ static const char *exit_differs(const IrExit *a, const IrExit *b) {
 static unsigned stats_exits[4], stats_blocks, stats_ops, stats_refused, stats_cases, stats_chained;
 
 // Runs one module both ways from `state0` and the window as it is in window_a; 0 when they agree.
-// `interp_blocks` is the unoptimized oracle; `wasm_blocks` may have passed through ir_optimize_module().
-static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *const *wasm_blocks, unsigned count,
-                        const unsigned char *state0, size_t state_size, size_t compared, IrInterp *interp) {
+// `interp_blocks` is the unoptimized oracle; `wasm_blocks` may have been optimized block by block.
+static int compare_at(const IrBlock *const *interp_blocks, const IrBlock *const *wasm_blocks, unsigned count,
+                      const unsigned char *state0, size_t state_size, size_t compared, IrInterp *interp,
+                      unsigned first, int fuel, uint32_t flags, IrWasmPaths *paths) {
     unsigned char *module = NULL;
     size_t size = 0;
     const char *why = NULL;
-    if (ir_wasm_module(wasm_blocks, count, &module, &size, &why)) {
+    if (ir_wasm_module_paths(wasm_blocks, count, flags, paths, &module, &size, &why)) {
         ++stats_refused;
         if (getenv("IR_WASM_DIFF_VERBOSE")) fprintf(stderr, "refused: %s\n", why);
         return 0;
@@ -510,11 +520,11 @@ static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *cons
         return 1;
     }
     free(module);
-    unsigned first = rn(count);
-    int fuel = (int)(1 + rn(3 * MAX_BLOCKS));
     static unsigned char state_a[4096] __attribute__((aligned(16))), state_b[4096] __attribute__((aligned(16)));
     memcpy(state_a, state0, state_size);
     memcpy(state_b, state0, state_size);
+    static unsigned char initial[WINDOW];
+    memcpy(initial, window_a, WINDOW);
     memcpy(window_b, window_a, WINDOW);
     Outcome a, b;
     run_interp(interp_blocks, count, first, fuel, state_a, interp, &a);
@@ -524,72 +534,8 @@ static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *cons
     if (a.blocks > 1) ++stats_chained;
     if (a.exit.kind < 4) ++stats_exits[a.exit.kind];
     for (unsigned i = 0; i < count; ++i) stats_ops += wasm_blocks[i]->nops;
-    // When fuel runs out mid-module, a fused trace (ntrace <= 4) deducts `ntrace` fuel up front:
-    // it may either finish its trace (running 1..3 blocks ahead of interp) or exit early on t=0
-    // (running 1..3 blocks behind interp). Step the trailing side up to 3 blocks to align and
-    // verify exact bit-for-bit state/memory/exit equality without false positives.
-    if (a.fuel == 0 && b.fuel == 0 &&
-        (exit_differs(&a.exit, &b.exit) || memcmp(state_a, state_b, compared) || memcmp(window_a, window_b, WINDOW))) {
-        if (interp_blocks != wasm_blocks && a.exit.kind == IR_EXIT_JUMP && b.exit.kind == IR_EXIT_JUMP) return 0;
-        if (a.exit.kind == IR_EXIT_JUMP) {
-            unsigned char sa[4096] __attribute__((aligned(16)));
-            unsigned char *wa = malloc(WINDOW);
-            if (wa) {
-                memcpy(sa, state_a, state_size);
-                memcpy(wa, window_a, WINDOW);
-                Outcome cur = a;
-                for (int extra = 1; extra <= 3; ++extra) {
-                    int nxt = block_of(interp_blocks, count, cur.exit.pc);
-                    if (nxt < 0) break;
-                    Outcome step;
-                    run_interp(interp_blocks, count, (unsigned)nxt, 1, sa, interp, &step);
-                    cur.exit = step.exit;
-                    if (!exit_differs(&cur.exit, &b.exit) && !memcmp(sa, state_b, compared) &&
-                        !memcmp(window_a, window_b, WINDOW)) {
-                        free(wa);
-                        return 0;
-                    }
-                    if (cur.exit.kind != IR_EXIT_JUMP) break;
-                }
-                memcpy(window_a, wa, WINDOW);
-                free(wa);
-            }
-        }
-        if (b.exit.kind == IR_EXIT_JUMP) {
-            unsigned char sb[4096] __attribute__((aligned(16)));
-            unsigned char *wb = malloc(WINDOW);
-            if (wb) {
-                memcpy(sb, state_b, state_size);
-                memcpy(wb, window_b, WINDOW);
-                Outcome cur = b;
-                // Advance interpreter from b's exact stopped state up to 3 blocks to see if it matches a.
-                unsigned char *wa_save = malloc(WINDOW);
-                if (wa_save) {
-                    memcpy(wa_save, window_a, WINDOW);
-                    memcpy(window_a, wb, WINDOW);
-                    for (int extra = 1; extra <= fuel; ++extra) {
-                        int nxt = block_of(interp_blocks, count, cur.exit.pc);
-                        if (nxt < 0) break;
-                        Outcome step;
-                        run_interp(interp_blocks, count, (unsigned)nxt, 1, sb, interp, &step);
-                        cur.exit = step.exit;
-                        if (!exit_differs(&cur.exit, &a.exit) && !memcmp(sb, state_a, compared) &&
-                            !memcmp(window_a, wa_save, WINDOW)) {
-                            memcpy(window_a, wa_save, WINDOW);
-                            free(wa_save), free(wb);
-                            return 0;
-                        }
-                        if (cur.exit.kind != IR_EXIT_JUMP) break;
-                    }
-                    memcpy(window_a, wa_save, WINDOW);
-                    free(wa_save);
-                }
-                free(wb);
-            }
-        }
-    }
     const char *what = exit_differs(&a.exit, &b.exit);
-    if (!what && a.fuel != b.fuel && (a.exit.kind == IR_EXIT_JUMP && a.fuel == 0)) what = "fuel left";
+    if (!what && a.fuel != b.fuel) what = "fuel left";
     size_t at = 0;
     if (!what && memcmp(state_a, state_b, compared)) {
         while (state_a[at] == state_b[at]) ++at;
@@ -609,15 +555,18 @@ static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *cons
             b.exit.hint, (unsigned long long)b.exit.info);
     if (!strcmp(what, "state")) fprintf(stderr, "  state byte %zu: %#x / %#x\n", at, state_a[at], state_b[at]);
     if (!strcmp(what, "memory")) fprintf(stderr, "  memory byte %zu: %#x / %#x\n", at, window_a[at], window_b[at]);
-    // Step-by-step fuel bisect to pinpoint the exact first block where interpreter and wasm diverge!
+    if (!strcmp(what, "fuel left")) fprintf(stderr, "  fuel left: %d / %d\n", a.fuel, b.fuel);
+    // Replay every prefix from the original memory, including for a loop that writes it.
     for (int f = 1; f < fuel; ++f) {
         memcpy(state_a, state0, state_size);
         memcpy(state_b, state0, state_size);
-        memcpy(window_b, window_a, WINDOW);
+        memcpy(window_a, initial, WINDOW);
+        memcpy(window_b, initial, WINDOW);
         Outcome da, db;
         run_interp(interp_blocks, count, first, f, state_a, interp, &da);
         run_wasm(wasm_blocks, count, first, f, state_b, &db);
         const char *dw = exit_differs(&da.exit, &db.exit);
+        if (!dw && da.fuel != db.fuel) dw = "fuel left";
         size_t dat = 0;
         if (!dw && memcmp(state_a, state_b, compared)) {
             while (state_a[dat] == state_b[dat]) ++dat;
@@ -637,6 +586,36 @@ static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *cons
     }
     for (unsigned i = 0; i < count; ++i) ir_print(wasm_blocks[i], stderr);
     return 1;
+}
+
+static int compare_pair(const IrBlock *const *interp_blocks, const IrBlock *const *wasm_blocks, unsigned count,
+                        const unsigned char *state0, size_t state_size, size_t compared, IrInterp *interp) {
+    unsigned first = rn(count);
+    int fuel = (int)(1 + rn(3 * MAX_BLOCKS));
+    // Keep the original random sequence and oracle. Replay a subset with
+    // both experiments, including partial writes, non-entry starts and loops.
+    if ((stats_cases & 15u) == 0) {
+        unsigned char saved[WINDOW];
+        memcpy(saved, window_a, WINDOW);
+        uint32_t flags = IR_WASM_F_COMPACT | IR_WASM_F_ACCESS_TEMPLATE | IR_WASM_F_EDGE_REGS;
+        if (compare_at(interp_blocks, wasm_blocks, count, state0, state_size, compared, interp, first, fuel, flags, NULL))
+            return 1;
+        memcpy(window_a, saved, WINDOW);
+        if (count > 1) {
+            IrWasmEdge edges[MAX_BLOCKS * 2];
+            IrWasmPaths plan = {.edges = edges};
+            for (unsigned i = 0; i < count; ++i) {
+                const IrBlock *b = wasm_blocks[i];
+                edges[plan.count++] = (IrWasmEdge){.from = b->pc, .to = b->term.pc};
+                if (b->term.kind == IR_TERM_BRANCH)
+                    edges[plan.count++] = (IrWasmEdge){.from = b->pc, .to = b->term.pc_false};
+            }
+            if (compare_at(interp_blocks, wasm_blocks, count, state0, state_size, compared, interp, first, fuel,
+                           IR_WASM_F_COMPACT | IR_WASM_F_ACCESS_TEMPLATE, &plan)) return 1;
+            memcpy(window_a, saved, WINDOW);
+        }
+    }
+    return compare_at(interp_blocks, wasm_blocks, count, state0, state_size, compared, interp, first, fuel, 0, NULL);
 }
 
 static int compare(const IrBlock *const *blocks, unsigned count, const unsigned char *state0, size_t state_size,
@@ -659,7 +638,7 @@ static void random_window(void) {
 //   - intra-loop IR_CALL / IR_CALL_IF helpers that mutate state
 //   - same-base multi-access stack/non-stack memory ops (G_STK_CHUNK + 3A Soft-TLB CSE)
 //   - CALL/RET pairs + monomorphic IC targets (G_RAS + guarded OP_RETURN_CALL)
-//   - ir_optimize_module() cross-block dead-store elimination compared against unoptimized oracle
+//   - optimized blocks compared against unoptimized oracle
 
 static void cfg_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigned index, uint8_t compat) {
     ir_block_reset(b, pcs[index]);
@@ -705,13 +684,13 @@ static void cfg_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigned i
             unsigned sub_off = 8 + 8 * rn(8) + rn(8 - ir_type_bytes(sub_ty) + 1);
             ir_put(b, sub_off, ir_conv(b, IR_TRUNC, sub_ty, res));
         }
-        // 4-byte flag slots (def[] deferred writes & ir_optimize_module flag liveness).
+        // 4-byte flag slots (deferred writes and flag liveness).
         IrValue zf = ir_cmp(b, IR_EQ, ir_bin(b, IR_AND, res, ir_const(b, IR_I64, 3)), ir_const(b, IR_I64, 0));
         IrValue sf = ir_cmp(b, IR_LTS, res, ir_const(b, IR_I64, 0));
         ir_put(b, 104 + 4 * rn(6), zf);
         ir_put(b, 104 + 4 * rn(6), sf);
         last_cond = zf;
-        // Occasional intra-module IR_EXIT_IF in its own insn (fuzzes ir_optimize_module exit_t/exit_undef liveness).
+        // Occasional intra-module IR_EXIT_IF in its own insn.
         if (k + 1 < insns && rn(6) == 0) {
             ir_begin_insn(b, pcs[index] + 4 * k + 2);
             IrValue ec = ir_cmp(b, IR_EQ, ir_bin(b, IR_AND, res, ir_const(b, IR_I64, 7)), ir_const(b, IR_I64, 5));
@@ -757,6 +736,459 @@ static void cfg_block(IrBlock *b, const uint64_t *pcs, unsigned npcs, unsigned i
     }
 }
 
+// Fixed regressions must compile, even when the random corpus allows a refusal.
+static int check_fixed(const IrBlock *const *list, unsigned n, const unsigned char *state, IrInterp *interp, int fuel) {
+    unsigned refused = stats_refused;
+    for (unsigned i = 0; i < n; ++i) {
+        char why[200];
+        if (ir_check(list[i], why, sizeof why)) {
+            fprintf(stderr, "malformed regression block %u: %s\n", i, why);
+            return 1;
+        }
+    }
+    const uint32_t modes[] = {IR_WASM_F_ACCESS_TEMPLATE, IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS,
+                              IR_WASM_F_COMPACT | IR_WASM_F_EDGE_REGS | IR_WASM_F_ACCESS_TEMPLATE, 0};
+    unsigned char saved[WINDOW];
+    memcpy(saved, window_a, WINDOW);
+    for (size_t m = 0; m < sizeof modes / sizeof modes[0]; ++m) {
+        memcpy(window_a, saved, WINDOW);
+        if (compare_at(list, list, n, state, STATE, STATE, interp, 0, fuel, modes[m], NULL)) return 1;
+    }
+    if (stats_refused == refused) return 0;
+    fprintf(stderr, "Wasm refused a fixed regression case\n");
+    return 1;
+}
+
+// A measured branch can reverse after training. Both arms, early fuel
+// stops, a partial write and a fault must still agree with the interpreter.
+static int check_edge_paths(IrBlock *blocks, const IrBlock *const *list, IrInterp *interp) {
+    unsigned char state[STATE] = {0};
+    unsigned refused = stats_refused;
+    IrBlock *a = blocks, *b = blocks + 1, *c = blocks + 2;
+    for (unsigned i = 0; i < 3; ++i) ir_block_reset(&blocks[i], 0x1000 + 0x20 * i);
+    ir_begin_insn(a, a->pc);
+    ir_put(a, 8, ir_const(a, IR_I64, 42));
+    ir_term_branch(a, ir_get(a, IR_I32, 32), b->pc, c->pc);
+    for (unsigned i = 1; i < 3; ++i) {
+        IrBlock *dst = &blocks[i];
+        ir_begin_insn(dst, dst->pc);
+        IrValue old = ir_get(dst, IR_I64, 8);
+        ir_put(dst, 9, ir_const(dst, IR_I8, i));
+        ir_call(dst, &bump_helper, IR_I64, old, ir_const(dst, IR_I64, 0), IR_NONE);
+        if (i == 2) {
+            ir_begin_insn(dst, dst->pc + 4);
+            ir_load(dst, IR_I64, ir_const(dst, IR_I64, WINDOW - 1), 0);
+        }
+        ir_term_jump(dst, 0x2000);
+    }
+    IrWasmEdge records[2];
+    IrWasmPaths train = {.edges = records, .capacity = 2};
+    state[32] = 1;
+    if (compare_at(list, list, 3, state, STATE, STATE, interp, 0, 2, IR_WASM_F_COMPACT, &train) ||
+        train.count != 2 || records[0].hits != 1 || records[0].to != b->pc || records[0].slots != 1 ||
+        records[1].hits != 0) return 1;
+    for (unsigned arm = 0; arm < 3; ++arm) {
+        IrWasmEdge edge = {.from = a->pc, .to = arm == 2 ? 0x2000 : records[arm].to};
+        for (unsigned taken = 0; taken < 2; ++taken) {
+            state[32] = (unsigned char)taken;
+            for (int fuel = 1; fuel <= 3; ++fuel) {
+                IrWasmPaths plan = {.edges = &edge, .count = 1};
+                if (compare_at(list, list, 3, state, STATE, STATE, interp, 0, fuel, IR_WASM_F_COMPACT, &plan) ||
+                    plan.specialized != (arm != 2) || plan.promoted != (arm != 2)) return 1;
+            }
+        }
+    }
+    // A cold suffix overwrites the promoted slot. The taken side exit
+    // must instead see the old value, even at the exact fuel boundary.
+    ir_block_reset(a, 0x1000);
+    ir_begin_insn(a, a->pc);
+    ir_put(a, 8, ir_const(a, IR_I64, 99));
+    ir_exit_if(a, ir_get(a, IR_I32, 32), IR_TRAP_NONE, c->pc);
+    ir_begin_insn(a, a->pc + 4);
+    ir_put(a, 8, ir_const(a, IR_I64, 1));
+    ir_term_jump(a, b->pc);
+    for (unsigned taken = 0; taken < 2; ++taken) {
+        state[32] = (unsigned char)taken;
+        for (int fuel = 1; fuel <= 2; ++fuel) {
+            IrWasmEdge edge = {.from = a->pc, .to = c->pc};
+            IrWasmPaths plan = {.edges = &edge, .count = 1};
+            if (compare_at(list, list, 3, state, STATE, STATE, interp, 0, fuel, IR_WASM_F_COMPACT, &plan) ||
+                plan.specialized != 1 || plan.promoted != 1) return 1;
+        }
+    }
+    // Enter a loop from the selected edge. Re-enter the original function
+    // at the first back edge. An explicit spin hint disables this rewrite.
+    ir_block_reset(a, 0x1000);
+    ir_block_reset(b, 0x1020);
+    ir_begin_insn(a, a->pc);
+    ir_put(a, 8, ir_const(a, IR_I64, 3));
+    ir_term_jump(a, b->pc);
+    ir_begin_insn(b, b->pc);
+    IrValue next = ir_bin(b, IR_SUB, ir_get(b, IR_I64, 8), ir_const(b, IR_I64, 1));
+    ir_put(b, 8, next);
+    ir_term_branch(b, ir_get(b, IR_I32, 8), b->pc, 0x2000);
+    for (int fuel = 1; fuel <= 5; ++fuel) {
+        IrWasmEdge edge = {.from = a->pc, .to = b->pc};
+        IrWasmPaths plan = {.edges = &edge, .count = 1};
+        if (compare_at(list, list, 2, state, STATE, STATE, interp, 0, fuel, IR_WASM_F_COMPACT, &plan) ||
+            plan.specialized != 1 || plan.promoted != 1) return 1;
+    }
+    b->spin_hint = 1;
+    IrWasmEdge edge = {.from = a->pc, .to = b->pc};
+    IrWasmPaths plan = {.edges = &edge, .count = 1};
+    if (compare_at(list, list, 2, state, STATE, STATE, interp, 0, 1, IR_WASM_F_COMPACT, &plan) ||
+        plan.specialized != 0) return 1;
+    return stats_refused != refused;
+}
+
+// The fault address lives in a temporary also used by BSWAP. Two writes
+// share this expression. In the last case one survives to a second exit,
+// so the definition must remain available on the successful first access.
+static void cold_block(IrBlock *b, unsigned kind) {
+    uint32_t flag = small_guest.flags_offset;
+    ir_block_reset(b, 0x1000);
+    ir_begin_insn(b, b->pc);
+    IrValue x = ir_un(b, IR_BSWAP, ir_get(b, IR_I64, 8));
+    ir_put(b, 32, x);
+    ir_put(b, flag, ir_conv(b, IR_TRUNC, IR_I32, x));
+    ir_begin_insn(b, 0x1004);
+    IrValue addr = ir_get(b, IR_I64, 16);
+    if (kind == 0) ir_load(b, IR_I64, addr, 0);
+    else if (kind == 1) ir_store(b, addr, ir_const(b, IR_I64, 23), 0);
+    else if (kind == 2) ir_exit_if(b, ir_get(b, IR_I32, 24), IR_TRAP_GENERAL, 123);
+    else ir_load(b, IR_I64, ir_const(b, IR_I64, 8), 0);
+    ir_begin_insn(b, 0x1008);
+    ir_put(b, flag, ir_const(b, IR_I32, 0));
+    if (kind == 3) {
+        ir_begin_insn(b, 0x100c);
+        ir_load(b, IR_I64, addr, 0);
+    }
+    ir_begin_insn(b, 0x1010);
+    ir_put(b, 32, ir_const(b, IR_I64, 0));
+    ir_term_jump(b, 0x2000);
+}
+
+static int check_cold_recovery(IrBlock *orig, IrBlock *opt, IrInterp *interp) {
+    unsigned refused = stats_refused;
+    const IrBlock *a[] = {orig}, *b[] = {opt};
+    for (unsigned kind = 0; kind < 4; ++kind) {
+        cold_block(orig, kind);
+        cold_block(opt, kind);
+        ir_optimize(opt);
+        char why[160];
+        if (ir_check(orig, why, sizeof why) || ir_check(opt, why, sizeof why)) {
+            fprintf(stderr, "cold recovery test malformed: %s\n", why);
+            return 1;
+        }
+        for (unsigned fail = 0; fail < 2; ++fail) {
+            unsigned char state[STATE] = {0};
+            state[15] = 42;
+            state[24] = (unsigned char)fail;
+            uint64_t addr = fail ? WINDOW + 17 : 64;
+            memcpy(state + 16, &addr, sizeof addr);
+            if (compare_at(a, b, 1, state, STATE, STATE, interp, 0, 1, 0, NULL) ||
+                compare_at(a, b, 1, state, STATE, STATE, interp, 0, 1,
+                           IR_WASM_F_COMPACT | IR_WASM_F_ACCESS_TEMPLATE, NULL)) return 1;
+        }
+        // The same optimized IR with hints removed must encode differently.
+        // Otherwise an encoder that always computes eagerly could pass.
+        unsigned char *lazy = NULL, *eager = NULL;
+        size_t n = 0, m = 0;
+        const char *reason = NULL;
+        int failed = ir_wasm_module(b, 1, &lazy, &n, &reason);
+        for (uint32_t i = 0; i < opt->nops; ++i) opt->ops[i].flags &= (uint8_t)~IR_OP_COLD;
+        if (!failed) failed = ir_wasm_module(b, 1, &eager, &m, &reason);
+        if (!failed && n == m && !memcmp(lazy, eager, n)) failed = 1;
+        free(lazy);
+        free(eager);
+        if (failed) {
+            fprintf(stderr, "missing Wasm cold path for case %u\n", kind);
+            return 1;
+        }
+    }
+    return stats_refused != refused;
+}
+
+// Place a fault on either side of a block boundary. The later clear never runs.
+static int check_fault_flags(IrBlock *blocks, const IrBlock *const *list, IrInterp *interp) {
+    uint32_t flag = small_guest.flags_offset;
+    for (unsigned side = 0; side < 2; ++side) {
+        for (unsigned write = 0; write < 2; ++write) {
+            ir_block_reset(&blocks[0], 0x1000);
+            ir_block_reset(&blocks[1], 0x1020);
+            ir_begin_insn(&blocks[0], 0x1000);
+            ir_put(&blocks[0], flag, ir_const(&blocks[0], IR_I32, 1));
+            IrBlock *b = &blocks[side];
+            ir_begin_insn(b, side ? 0x1020 : 0x1004);
+            IrValue addr = ir_const(b, IR_I64, WINDOW);
+            if (write) ir_store(b, addr, ir_const(b, IR_I32, 42), 0);
+            else ir_load(b, IR_I32, addr, 0);
+            ir_term_jump(&blocks[0], 0x1020);
+            ir_begin_insn(&blocks[1], side ? 0x1024 : 0x1020);
+            ir_put(&blocks[1], flag, ir_const(&blocks[1], IR_I32, 0));
+            ir_term_jump(&blocks[1], 0x1040);
+
+            ir_optimize(&blocks[0]);
+            ir_optimize(&blocks[1]);
+            unsigned char state[STATE] __attribute__((aligned(16))) = {0};
+            if (check_fixed(list, 2, state, interp, 4)) return 1;
+            Outcome out;
+            run_interp(list, 2, 0, 4, state, interp, &out);
+            uint32_t saved;
+            memcpy(&saved, state + flag, sizeof saved);
+            if (out.exit.kind != IR_EXIT_FAULT || out.exit.write != write || saved != 1) {
+                fprintf(stderr, "lost flags on faulting %s in block %u\n", write ? "store" : "load", side);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// Every block can hand control back to the scheduler, including a block whose
+// successor immediately overwrites both a general register and a condition flag.
+static int check_boundary_state(IrBlock *blocks, const IrBlock *const *list, IrInterp *interp) {
+    unsigned char state[STATE] = {0};
+    uint32_t flag = small_guest.flags_offset;
+    IrBlock *a = blocks, *b = blocks + 1, *c = blocks + 2;
+    for (unsigned side = 0; side < 2; ++side) {
+        ir_block_reset(a, 0x1000);
+        ir_block_reset(b, 0x1020);
+        ir_begin_insn(a, a->pc);
+        ir_put(a, 8, ir_const(a, IR_I64, 42));
+        ir_put(a, flag, ir_const(a, IR_I32, 1));
+        if (side) {
+            ir_begin_insn(a, 0x1004);
+            ir_exit_if(a, ir_get(a, IR_I32, flag + 4), IR_TRAP_NONE, b->pc);
+        }
+        ir_term_jump(a, b->pc);
+        ir_begin_insn(b, b->pc);
+        ir_put(b, 8, ir_const(b, IR_I64, 0));
+        ir_put(b, flag, ir_const(b, IR_I32, 0));
+        ir_term_jump(b, 0x1040);
+        state[flag + 4] = (unsigned char)side;
+        if (check_fixed(list, 2, state, interp, 1)) return 1;
+    }
+    // B0 can skip the inner loop. Its helper flushes cached registers only
+    // on the taken path, so B2 must still commit B0's write on the other path.
+    ir_block_reset(a, 0x1000);
+    ir_block_reset(b, 0x1020);
+    ir_block_reset(c, 0x1040);
+    ir_begin_insn(a, a->pc);
+    ir_put(a, 8, ir_const(a, IR_I64, 42));
+    ir_term_branch(a, ir_get(a, IR_I32, flag), b->pc, c->pc);
+    ir_begin_insn(b, b->pc);
+    ir_call(b, &bump_helper, IR_I64, ir_get(b, IR_I64, 8), ir_const(b, IR_I64, 0), IR_NONE);
+    ir_term_branch(b, ir_const(b, IR_I32, 0), b->pc, c->pc);
+    ir_begin_insn(c, c->pc);
+    ir_term_branch(c, ir_const(c, IR_I32, 0), a->pc, 0x1060);
+    if (check_fixed(list, 3, state, interp, 1)) return 1;
+    state[flag] = 1;
+    if (check_fixed(list, 3, state, interp, 3)) return 1;
+
+    // Two producer-consumer edges make slot 8 eligible. A partial write
+    // must be visible to the helper. The final access either ends exactly
+    // at the chunk boundary or faults one byte beyond it.
+    for (unsigned write = 0; write < 2; ++write) {
+        for (unsigned cross = 0; cross < 2; ++cross) {
+            ir_block_reset(a, 0x1000);
+            ir_block_reset(b, 0x1020);
+            ir_block_reset(c, 0x1040);
+            ir_begin_insn(a, a->pc);
+            ir_put(a, 8, ir_const(a, IR_I64, 42));
+            ir_term_jump(a, b->pc);
+            ir_begin_insn(b, b->pc);
+            ir_put(b, 8, ir_bin(b, IR_ADD, ir_get(b, IR_I64, 8), ir_const(b, IR_I64, 1)));
+            ir_term_jump(b, c->pc);
+            ir_begin_insn(c, c->pc);
+            IrValue old = ir_get(c, IR_I64, 8);
+            ir_put(c, 9, ir_const(c, IR_I8, 1));
+            ir_call(c, &bump_helper, IR_I64, old, ir_const(c, IR_I64, 0), IR_NONE);
+            ir_begin_insn(c, c->pc + 4);
+            IrValue addr = ir_const(c, IR_I64, WINDOW - 8 + cross);
+            if (write) ir_store(c, addr, ir_get(c, IR_I64, 8), 0);
+            else ir_put(c, 16, ir_load(c, IR_I64, addr, 0));
+            ir_term_jump(c, 0x1060);
+            if (check_fixed(list, 3, state, interp, 3)) return 1;
+        }
+    }
+
+    // A fault before the back edge still consumes the budget for this block.
+    ir_block_reset(a, 0x1000);
+    ir_begin_insn(a, a->pc);
+    ir_load(a, IR_I32, ir_const(a, IR_I64, WINDOW), 0);
+    ir_term_branch(a, ir_const(a, IR_I32, 1), a->pc, 0x1020);
+    if (check_fixed(list, 1, state, interp, 2)) return 1;
+
+    // Two XORs cancel. Treating an atomic update as a spin wait skips one.
+    ir_block_reset(a, 0x1000);
+    ir_begin_insn(a, a->pc);
+    IrValue address = ir_const(a, IR_I64, 0);
+    ir_rmw(a, IR_RMW_XOR, address, ir_const(a, IR_I32, 1), 0);
+    ir_term_branch(a, ir_const(a, IR_I32, 1), a->pc, 0x1020);
+    return check_fixed(list, 1, state, interp, 2);
+}
+
+// The online compiler sees the entries actually visited inside an interpreter
+// chain, including a taken side exit. A fuel stop leaves the next PC in exit.
+static int check_interp_path(IrBlock *blocks, IrInterp *interp) {
+    IrInterpCode code[3] = {0};
+    IrMemory mem = {.paged = &paged_a};
+    unsigned char state[STATE] = {0};
+    int failed = 1;
+    for (unsigned i = 0; i < 3; ++i) {
+        IrBlock *b = &blocks[i];
+        ir_block_reset(b, 0x1000 + 0x40 * i);
+        ir_begin_insn(b, b->pc);
+        if (!i) ir_exit_if(b, ir_get(b, IR_I32, 8), IR_TRAP_NONE, 0x1080);
+        ir_term_jump(b, i ? 0x1000 : 0x1040);
+        if (ir_interp_prepare(&code[i], b)) goto done;
+        ir_interp_link(interp, b->pc, &code[i]);
+    }
+    for (unsigned side = 0; side < 2; ++side) {
+        state[8] = (unsigned char)side;
+        uint64_t path[4] = {0, 0, 0, UINT64_MAX};
+        IrExit exit;
+        int ran;
+        uint64_t target = side ? 0x1080 : 0x1040;
+        if (ir_interp_exec_chain(interp, code, state, &mem, &exit, 3, &ran, path) ||
+            ran != 3 || path[0] != 0x1000 || path[1] != target || path[2] != 0x1000 ||
+            path[3] != UINT64_MAX || exit.kind != IR_EXIT_JUMP || exit.pc != target) goto done;
+    }
+    failed = 0;
+done:
+    ir_interp_links_clear(interp);
+    for (unsigned i = 0; i < 3; ++i) ir_interp_code_destroy(&code[i]);
+    if (failed) fprintf(stderr, "incorrect interpreter chain path\n");
+    return failed;
+}
+
+// A straight chain with eight hot registers and independent 64-bit accesses.
+// Each block is also a possible entry. Growing a copy of the suffix at every
+// entry, or inlining a band lookup at each access, should exceed this budget.
+static int check_chain_size(IrBlock *blocks, const IrBlock *const *list, IrInterp *interp) {
+    enum { N = 8 };
+    unsigned char state[STATE] = {0};
+    for (unsigned i = 0; i < N; ++i) {
+        IrBlock *b = &blocks[i];
+        ir_block_reset(b, 0x1000 + 0x40 * i);
+        for (unsigned k = 0; k < 8; ++k) {
+            ir_begin_insn(b, b->pc + 8 * k);
+            IrValue addr = ir_const(b, IR_I64, 8 * (8 * i + k));
+            IrValue old = ir_get(b, IR_I64, 8 + 8 * k);
+            IrValue val = ir_bin(b, IR_ADD, old, ir_const(b, IR_I64, k + 1));
+            ir_store(b, addr, val, 0);
+            ir_begin_insn(b, b->pc + 8 * k + 4);
+            ir_put(b, 8 + 8 * k, ir_load(b, IR_I64, addr, 0));
+        }
+        ir_term_jump(b, b->pc + 0x40);
+    }
+    if (check_fixed(list, N, state, interp, N) || check_fixed(list, N, state, interp, N / 2)) return 1;
+    unsigned char *bytes = NULL;
+    size_t size = 0;
+    const char *why = NULL;
+    if (ir_wasm_module(list, N, &bytes, &size, &why)) {
+        fprintf(stderr, "Wasm chain: %s\n", why);
+        return 1;
+    }
+    free(bytes);
+    if (size > 24 * 1024) {
+        fprintf(stderr, "Wasm chain exceeds the 24 KiB budget (%zu bytes)\n", size);
+        return 1;
+    }
+    return 0;
+}
+
+// Cross the public table in both directions. One module passes a hot state
+// slot privately, the other uses the public ABI throughout. The final indirect
+// return misses the cache, and shorter runs exhaust fuel on each boundary.
+static int check_fragment_calls(IrBlock *blocks, const IrBlock *const *list, IrInterp *interp) {
+    for (unsigned i = 0; i < 4; ++i) {
+        IrBlock *b = &blocks[i];
+        ir_block_reset(b, 0x1000 + 0x40 * i);
+        ir_begin_insn(b, b->pc);
+        IrValue old = ir_get(b, IR_I64, 8);
+        ir_put(b, 8, ir_bin(b, IR_ADD, old, ir_const(b, IR_I64, 1u << i)));
+        if (i == 0) {
+            ir_term_jump(b, 0x1080);
+            b->term.hint = IR_HINT_CALL;
+            b->term.pc_false = 0x1040;
+        } else if (i == 2) {
+            ir_term_jump_ind(b, ir_const(b, IR_I64, 0x10c0), IR_HINT_NONE);
+        } else {
+            ir_term_jump_ind(b, ir_const(b, IR_I64, i == 3 ? 0x1040 : 0x2000), IR_HINT_RETURN);
+        }
+    }
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        for (unsigned i = 0; i < 2; ++i) {
+            uint32_t flags = mode & 1 ? IR_WASM_F_CROSS_TAIL : 0;
+            if (i == (mode >> 1)) flags |= IR_WASM_F_COMPACT;
+            unsigned char *module = NULL;
+            size_t size = 0;
+            const char *why = NULL;
+            if (ir_wasm_module_flags(list + 2 * i, 2, flags, &module, &size, &why)) {
+                fprintf(stderr, "Wasm fragment refused: %s\n", why);
+                return 1;
+            }
+            int failed = instantiate(module, (uint32_t)size, table_base + 2 * i, 2);
+            free(module);
+            if (failed) return 1;
+        }
+        for (int fuel = 1; fuel <= 5; ++fuel) {
+            unsigned char a[STATE] = {0}, b[STATE] = {0};
+            Outcome expected, actual;
+            run_interp(list, 4, 0, fuel, a, interp, &expected);
+            run_wasm(list, 4, 0, fuel, b, &actual);
+            if (exit_differs(&expected.exit, &actual.exit) || expected.fuel != actual.fuel ||
+                memcmp(a, b, STATE) || context->cross_depth) {
+                fprintf(stderr, "Wasm fragment call mismatch (mode %u, fuel %d)\n", mode, fuel);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// A scratch-only helper can change the next GET in the same instruction.
+// Compare an unoptimized interpreter against Wasm for CALL and both CALL_IF outcomes.
+static int check_scratch_forwarding(IrBlock *orig, IrBlock *opt, IrInterp *interp) {
+    const IrBlock *a[] = {orig}, *b[] = {opt};
+    unsigned char state[STATE] = {0};
+    unsigned refused = stats_refused;
+    // Also check address reuse across helpers. The second access must
+    // follow the new address even if the first address is still cached.
+    window_a[7] = 7;
+    window_a[42] = 42;
+    for (int mode = 0; mode < 3; ++mode) {
+        for (int optimized = 0; optimized < 2; ++optimized) {
+            IrBlock *block = optimized ? opt : orig;
+            ir_block_reset(block, 0x1000);
+            ir_begin_insn(block, block->pc);
+            ir_put(block, SCRATCH, ir_const(block, IR_I64, 7));
+            ir_load(block, IR_I8, ir_get(block, IR_I64, SCRATCH), 0);
+            IrValue value = ir_const(block, IR_I64, 42);
+            if (mode == 0)
+                ir_call(block, &scratch_helper, IR_I64, value, IR_NONE, IR_NONE);
+            else
+                ir_call_if(block, ir_const(block, IR_I32, mode == 1), &scratch_helper, IR_I64, value, IR_NONE);
+            IrValue addr = ir_get(block, IR_I64, SCRATCH);
+            IrValue byte = ir_load(block, IR_I8, addr, 0);
+            ir_put(block, 8, addr);
+            ir_put(block, 16, byte);
+            ir_term_jump(block, 0x2000);
+            if (optimized) ir_optimize(block);
+            char why[160];
+            if (ir_check(block, why, sizeof why)) {
+                fprintf(stderr, "scratch forwarding test malformed: %s\n", why);
+                return 1;
+            }
+        }
+        if (compare_at(a, b, 1, state, STATE, STATE, interp, 0, 1, 0, NULL) || refused != stats_refused) return 1;
+    }
+    window_a[7] = window_a[42] = 0;
+    return 0;
+}
+
 static int run_cfg_cases(unsigned count) {
     guest = &small_guest;
     IrBlock orig[MAX_BLOCKS], opt[MAX_BLOCKS];
@@ -767,6 +1199,18 @@ static int run_cfg_cases(unsigned count) {
     }
     IrInterp interp;
     ir_interp_init(&interp);
+    memset(window_a, 0, WINDOW);
+    if (check_scratch_forwarding(orig, opt, &interp)) return 1;
+    if (check_interp_path(opt, &interp)) return 1;
+    if (check_fragment_calls(opt, opt_list, &interp)) return 1;
+    if (check_chain_size(opt, opt_list, &interp)) return 1;
+    if (check_boundary_state(opt, opt_list, &interp)) return 1;
+    if (check_edge_paths(opt, opt_list, &interp)) {
+        fprintf(stderr, "Wasm path training or specialization failed\n");
+        return 1;
+    }
+    if (check_cold_recovery(orig, opt, &interp)) return 1;
+    if (check_fault_flags(opt, opt_list, &interp)) return 1;
     for (unsigned c = 0; c < count; ++c) {
         unsigned n = 2 + rn(MAX_BLOCKS - 1);
         uint64_t pcs[MAX_BLOCKS];
@@ -782,10 +1226,11 @@ static int run_cfg_cases(unsigned count) {
                 return 1;
             }
         }
-        // Rebuild identical blocks into `opt[]` and optionally run ir_optimize_module() on them.
+        // Rebuild identical blocks into `opt[]` and optionally optimize them as in the JIT.
         rng = saved_rng;
         for (unsigned i = 0; i < n; ++i) cfg_block(&opt[i], pcs, n, i, compat);
-        if (rn(2) == 0) ir_optimize_module(opt, n);
+        if (rn(2) == 0)
+            for (unsigned i = 0; i < n; ++i) ir_optimize(&opt[i]);
         unsigned char state[STATE];
         for (unsigned i = 0; i < STATE; ++i) state[i] = (unsigned char)rnd();
         random_window();
@@ -900,6 +1345,183 @@ static uint64_t x86_value(void) {
     }
 }
 
+// One lifted instruction followed by a direct jump. Count calls only on
+// the generated side so an unconditional fallback can't pass as SIMD.
+static size_t sse_fetch(void *ctx, uint64_t pc, unsigned char *buf, size_t max) {
+    if (pc < 0x1000 || pc >= 0x1008) return 0;
+    size_t n = 0x1008 - pc;
+    if (n > max) n = max;
+    memcpy(buf, (unsigned char *)ctx + (pc - 0x1000), n);
+    return n;
+}
+
+static int check_sse(IrBlock *b, IrInterp *interp, const X86CpuEnv *env, const X86LiftOptions *options) {
+    static const struct {
+        unsigned char op, prefix, rm, fallback;
+        uint32_t mx;
+        uint64_t left, right;
+    } cases[] = {
+        // The last packed lane decides the guard. Other lanes include signed zero.
+        {0x58, 0, 0xc1, 0, 0x1fa0, 0x3f800000, 0x33800000}, // ADDPS, sticky PE
+        {0x5c, 0, 0xc0, 0, 0x9fe0, 0x40000000, 0},          // SUBPS, alias and FTZ/DAZ
+        {0x59, 0, 0x00, 0, 0x1fa0, 0x40000000, 0x40400000}, // MULPS [rax]
+        {0x5e, 0, 0xc1, 0, 0x1fa0, 0x3f800000, 0x40400000}, // DIVPS
+        {0x58, 0xf3, 0xc1, 0, 0x1fa0, 0x7f800001, 1},       // ADDSS ignores high lanes
+        {0xc6, 0, 0xc1, 0, 0x1f80, 0xff800001, 0x7fc00001}, // SHUFPS, preserve bits
+        {0x58, 0, 0xc1, 1, 0x1f80, 0x3f800000, 0x33800000}, // new PE
+        {0x58, 0, 0xc1, 1, 0x5fa0, 0x3f800000, 0x33800000}, // round up
+        {0x58, 0, 0xc1, 1, 0x1fa0, 0x7f800001, 0xffc01234}, // NaN payload
+        {0x5c, 0, 0xc1, 1, 0x9fe0, 0x3f800000, 1},          // DAZ
+        {0x59, 0, 0xc1, 1, 0x9fa0, 0x00800000, 0x3f000000}, // FTZ
+        {0x59, 0, 0xc1, 1, 0x1fa0, 0x00800000, 0x00800000}, // underflow to zero
+        {0x59, 0, 0xc1, 1, 0x1fa0, 0x7f7fffff, 0x40000000}, // overflow
+        {0x5e, 0, 0xc1, 1, 0x1fa0, 0x3f800000, 0},          // division by zero
+        {0x58, 0x66, 0xc1, 0, 0x1fa0, 0x4000000000000000, 0x3ff0000000000000}, // ADDPD
+        {0x5c, 0x66, 0xc1, 0, 0x1fa0, 0x4000000000000000, 0x4000000000000000},
+        {0x59, 0x66, 0xc1, 0, 0x1fa0, 0x4000000000000000, 0x8000000000000000},
+        {0x5e, 0x66, 0xc1, 0, 0x1fa0, 0x4000000000000000, 0x4008000000000000},
+        {0x59, 0xf2, 0xc1, 0, 0x1fa0, 0x7ff0000000000001, 1}, // MULSD preserves high lane
+        {0x59, 0x66, 0xc1, 1, 0x1fa0, 0x0010000000000000, 0x0010000000000000},
+        {0x5e, 0x66, 0xc1, 1, 0x1fa0, 0x3ff0000000000000, 0},
+        {0x58, 0x66, 0xc1, 1, 0x1fa0, 0x7ff0000000000001, 0xfff8000000001234},
+        {0x58, 0, 0xc1, 1, 0x1fa0, 0x3f800000, 1}, // denormal operand flag
+        {0x58, 0, 0xc1, 1, 0x1f20, 0x3f800000, 0x33800000}, // unmasked exception
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        unsigned char bytes[8] = {0};
+        unsigned n = 0;
+        if (cases[i].prefix) bytes[n++] = cases[i].prefix;
+        bytes[n++] = 0x0f;
+        bytes[n++] = cases[i].op;
+        bytes[n++] = cases[i].rm;
+        if (cases[i].op == 0xc6) bytes[n++] = 0x1b;
+        bytes[n] = 0xeb;
+        X86LiftSource src = {bytes, sse_fetch};
+        X86LiftOptions opt = *options;
+        opt.inline_float = 0; // the live JIT sees scalar helper calls too
+        if (x86_lift_block(b, 0x1000, &src, &opt)) return 1;
+        ir_optimize(b);
+        X86CpuState s;
+        x86_cpu_state_init(&s, env);
+        uint32_t a[] = {0x3f800000, 0x80000000, 0x40400000, (uint32_t)cases[i].left};
+        uint32_t r[] = {0x40000000, 0x3f800000, 0xbf800000, (uint32_t)cases[i].right};
+        uint64_t ad[] = {0x4000000000000000, cases[i].left}, rd[] = {0x4008000000000000, cases[i].right};
+        int d = cases[i].prefix == 0x66 || cases[i].prefix == 0xf2;
+        memcpy(s.fx + X86_FX_MXCSR, &cases[i].mx, 4);
+        memcpy(s.fx + X86_FX_XMM, d ? (void *)ad : (void *)a, 16);
+        memcpy(s.fx + X86_FX_XMM + 16, d ? (void *)rd : (void *)r, 16);
+        s.gpr[0] = 0x200;
+        memcpy(window_a + 0x200, s.fx + X86_FX_XMM + 16, 16);
+        s.rip = b->pc;
+        const IrBlock *list[] = {b};
+        unsigned refused = stats_refused;
+        sse_calls = 0;
+        if (compare_at(list, list, 1, (const unsigned char *)&s, sizeof s, offsetof(X86CpuState, xtmp),
+                       interp, 0, 2, 0, NULL) || refused != stats_refused || sse_calls != cases[i].fallback) {
+            fprintf(stderr, "SSE case %zu, helper calls %u (expected %u)\n", i, sse_calls, cases[i].fallback);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Compare the whole state, including the returned RFLAGS or GPR mask.
+// The branch ends the block before any subsequent instruction can hide it.
+static int check_sse_select(IrBlock *b, IrInterp *interp, const X86CpuEnv *env, const X86LiftOptions *options) {
+    static const struct {
+        unsigned char bytes[8], fallback;
+        uint32_t mx;
+        uint64_t a, b;
+    } cases[] = {
+        // Signed zeros must select the second operand in both directions.
+        {{0x0f, 0x5d, 0xc1, 0xeb}, 0, 0x1f80, 0, 0x80000000},
+        {{0x66, 0x0f, 0x5f, 0xc1, 0xeb}, 0, 0x1f80, 0x8000000000000000, 0},
+        {{0xf3, 0x0f, 0x5f, 0xc1, 0xeb}, 0, 0x1f80, 0x7f8000013f800000, 0x40000000},
+        {{0x0f, 0x5d, 0xc1, 0xeb}, 1, 0x1f80, 0x7fc01234, 0x7f800001},
+        {{0x0f, 0x5f, 0xc1, 0xeb}, 1, 0x1fc0, 1, 0x80000000},
+        {{0x0f, 0x2e, 0xc1, 0xeb}, 0, 0x1f80, 0xbf800000, 0x3f800000},
+        {{0x0f, 0x2f, 0xc1, 0xeb}, 0, 0x1f80, 0x80000000, 0},
+        {{0x66, 0x0f, 0x2f, 0xc1, 0xeb}, 0, 0x1f80, 0x7ff0000000000000, 0},
+        {{0x0f, 0x2f, 0xc1, 0xeb}, 1, 0x1f80, 0x7fc01234, 0},
+        {{0x0f, 0x2e, 0xc1, 0xeb}, 1, 0x1f80, 0x7fc01234, 0},
+        {{0x66, 0x0f, 0x2e, 0xc1, 0xeb}, 1, 0x1f80, 0x7ff0000000000001, 0},
+        {{0x0f, 0xc2, 0xc1, 3, 0xeb}, 1, 0x1f80, 0x7fc01234, 0},
+        {{0x66, 0x0f, 0xc2, 0xc1, 1, 0xeb}, 1, 0x1f80, 1, 0},
+        {{0x66, 0x0f, 0xc6, 0xc1, 1, 0xeb}, 0, 0x1f80, 1, 0x7ff0000000000001},
+        {{0x66, 0x0f, 0x3a, 0x21, 0xc1, 0xe2, 0xeb}, 0, 0x1f80, 1, 2},
+        {{0x66, 0x0f, 0x3a, 0x21, 0x00, 0xd4, 0xeb}, 0, 0x1f80, 1, 2},
+        {{0x66, 0x0f, 0x3a, 0x0c, 0xc1, 5, 0xeb}, 0, 0x1f80, 1, 2},
+        {{0x66, 0x0f, 0x38, 0x14, 0xc1, 0xeb}, 0, 0x1f80, 0x80000000, 2},
+        {{0x0f, 0x50, 0xc1, 0xeb}, 0, 0x1f80, 1, 0xff800001},
+        {{0x66, 0x0f, 0x50, 0xc1, 0xeb}, 0, 0x1f80, 1, 0x8000000000000000},
+        {{0x66, 0x0f, 0x38, 0, 0xc1, 0xeb}, 0, 0x1f80, 0x0001020304050607, 0x807f4010},
+        {{0x66, 0x0f, 0x3a, 0x0f, 0xc1, 23, 0xeb}, 0, 0x1f80, 1, 2},
+        {{0xf3, 0x0f, 0x12, 0xc1, 0xeb}, 0, 0x1f80, 1, 2},
+        {{0xf3, 0x0f, 0x16, 0xc1, 0xeb}, 0, 0x1f80, 1, 0x8000000000000001},
+        {{0xf2, 0x0f, 0x12, 0xc1, 0xeb}, 0, 0x1f80, 1, 2},
+        {{0x66, 0x0f, 0x3a, 0x22, 0xc0, 2, 0xeb}, 0, 0x1f80, 1, 2},
+        // SQRT uses only the source. Check -0, an ignored NaN, and sticky PE.
+        {{0x0f, 0x51, 0xc1, 0xeb}, 0, 0x1fa0, 1, 0x8000000040000000},
+        {{0xf3, 0x0f, 0x51, 0xc1, 0xeb}, 0, 0x1fa0, 1, 0x7f80000140000000},
+        {{0x66, 0x0f, 0x51, 0xc1, 0xeb}, 0, 0x1fa0, 1, 0x4000000000000000},
+        {{0xf2, 0x0f, 0x51, 0xc1, 0xeb}, 1, 0x1fa0, 1, 0xbff0000000000000},
+        {{0x0f, 0x51, 0xc1, 0xeb}, 1, 0x1fa0, 1, 1},
+        {{0x0f, 0x51, 0xc1, 0xeb}, 1, 0x1f80, 1, 0x40000000},
+        // Masked input NaNs are ignored. Masked output still raises exceptions.
+        {{0x66, 0x0f, 0x3a, 0x40, 0xc1, 0xe5, 0xeb}, 0, 0x1fa0, 0x400000007f800001, 0x4040000000000001},
+        {{0x66, 0x0f, 0x3a, 0x41, 0x00, 0x32, 0xeb}, 0, 0x1fa0, 0x4000000000000000, 0x3ff0000000000000},
+        {{0x66, 0x0f, 0x3a, 0x40, 0xc0, 0xff, 0xeb}, 0, 0x1fa0, 0x3f800000, 0},
+        {{0x66, 0x0f, 0x3a, 0x40, 0xc1, 0x10, 0xeb}, 1, 0x1fa0, 0x7f800001, 0x40000000},
+        {{0x66, 0x0f, 0x3a, 0x40, 0xc1, 0xff, 0xeb}, 1, 0x9fe0, 0x00800000, 0x00800000},
+        {{0x66, 0x0f, 0x3a, 0x40, 0xc1, 0xff, 0xeb}, 1, 0x1fa0, 0x7f7fffff7f7fffff, 0x3f8000003f800000},
+        // GPR, packed and scalar conversions including saturation and rounding boundaries.
+        {{0xf3, 0x0f, 0x2a, 0xc0, 0xeb}, 0, 0x1f80, 1, 2},
+        {{0xf2, 0x48, 0x0f, 0x2a, 0x00, 0xeb}, 0, 0x1fa0, 1, 0x8000000000000001},
+        {{0xf3, 0x0f, 0x2a, 0x00, 0xeb}, 1, 0x5fa0, 1, 0x01000001},
+        {{0x0f, 0x5b, 0xc1, 0xeb}, 0, 0x1fa0, 0, 0x0100000180000000},
+        {{0xf3, 0x0f, 0xe6, 0xc1, 0xeb}, 0, 0x1f80, 0, 0x0100000180000000},
+        {{0x0f, 0x5a, 0xc1, 0xeb}, 0, 0x1f80, 1, 0x800000003f800000},
+        {{0xf3, 0x0f, 0x5a, 0xc1, 0xeb}, 1, 0x1fa0, 1, 0x7fc01234},
+        {{0x66, 0x0f, 0x5a, 0xc1, 0xeb}, 0, 0x1fa0, 1, 0x3ff0000000000001},
+        {{0xf2, 0x0f, 0x5a, 0xc1, 0xeb}, 1, 0x1fa0, 1, 0x0010000000000000},
+        {{0x66, 0x0f, 0x5b, 0xc1, 0xeb}, 0, 0x1fa0, 0, 0x40200000bfc00000},
+        {{0xf3, 0x0f, 0x5b, 0xc1, 0xeb}, 1, 0x1fa0, 0, 0x4f000000},
+        {{0xf2, 0x0f, 0xe6, 0xc1, 0xeb}, 1, 0x1fa0, 0, 0x41dfffffffe00000},
+        {{0x66, 0x0f, 0xe6, 0xc1, 0xeb}, 0, 0x1fa0, 0, 0x41dfffffffe00000},
+        {{0xf2, 0x48, 0x0f, 0x2d, 0xc1, 0xeb}, 0, 0x1fa0, 0, 0xc00c000000000000},
+        {{0xf3, 0x0f, 0x2c, 0xc1, 0xeb}, 0, 0x1fa0, 0, 0xbfc00000},
+        {{0xf2, 0x48, 0x0f, 0x2c, 0xc1, 0xeb}, 1, 0x1fa0, 0, 0x43e0000000000000},
+    };
+    unsigned fixed = sizeof cases / sizeof cases[0];
+    for (unsigned i = 0; i < fixed + 8; ++i) {
+        unsigned char bytes[8] = {0x0f, 0xc2, 0xc1, (unsigned char)(i - fixed), 0xeb};
+        if (i < fixed) memcpy(bytes, cases[i].bytes, sizeof bytes);
+        X86LiftSource src = {bytes, sse_fetch};
+        X86LiftOptions opt = *options;
+        opt.inline_float = 0;
+        if (x86_lift_block(b, 0x1000, &src, &opt)) return 1;
+        ir_optimize(b);
+        X86CpuState s;
+        x86_cpu_state_init(&s, env);
+        uint64_t data[] = {i < fixed ? cases[i].a : 0x3f80000040000000, 0xbff0000000000000,
+                           i < fixed ? cases[i].b : 0x3f8000003f800000, 0x4000000000000000};
+        if (i < fixed) memcpy(s.fx + X86_FX_MXCSR, &cases[i].mx, 4);
+        memcpy(s.fx + X86_FX_XMM, data, sizeof data);
+        s.gpr[0] = 0x200;
+        memcpy(window_a + 0x200, data + 2, 16);
+        s.rip = b->pc;
+        const IrBlock *list[] = {b};
+        unsigned refused = stats_refused;
+        sse_calls = 0;
+        if (compare_at(list, list, 1, (const unsigned char *)&s, sizeof s, offsetof(X86CpuState, xtmp),
+                       interp, 0, 2, 0, NULL) || refused != stats_refused || sse_calls != (i < fixed ? cases[i].fallback : 0)) {
+            fprintf(stderr, "SSE SIMD case %u, helper calls %u\n", i, sse_calls);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int run_x86_cases(unsigned count, const char *path) {
     if (load_text(path)) {
         fprintf(stderr, "cannot read the code of %s\n", path);
@@ -920,6 +1542,8 @@ static int run_x86_cases(unsigned count, const char *path) {
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_init(&blocks[i], &x86_ir_guest), list[i] = &blocks[i];
     IrInterp interp;
     ir_interp_init(&interp);
+    if (check_sse(blocks, &interp, &env, &options)) return 1;
+    if (check_sse_select(blocks, &interp, &env, &options)) return 1;
     for (unsigned c = 0; c < count; ++c) {
         // The blocks from one place on, as its branches go.
         uint64_t todo[4 * MAX_BLOCKS];

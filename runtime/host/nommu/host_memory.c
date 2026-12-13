@@ -15,7 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { GRANULE = 4096 };
+// aligned_alloc already commits a whole host chunk. Report that same capacity so
+// growing a mapped memfd within its allocation does not require replacing the object.
+enum { GRANULE = WASM_OBJECT_ALIGN };
 
 // Every object, in order of its bytes' address: which object a window's chunk is of.
 static WasmObject **objects;
@@ -87,10 +89,9 @@ int host_memory_capacity_committed(void) {
 
 int host_memory_create(uint64_t capacity, int64_t *handle) {
     capacity = host_memory_capacity(capacity);
-    uint64_t whole = (capacity + WASM_OBJECT_ALIGN - 1) & ~(uint64_t)(WASM_OBJECT_ALIGN - 1);
-    if (whole > SIZE_MAX || room()) return -LINUX_ENOSPC;
+    if (capacity > SIZE_MAX || room()) return -LINUX_ENOSPC;
     WasmObject *object = calloc(1, sizeof(*object));
-    unsigned char *bytes = object ? aligned_alloc(WASM_OBJECT_ALIGN, (size_t)whole) : NULL;
+    unsigned char *bytes = object ? aligned_alloc(WASM_OBJECT_ALIGN, (size_t)capacity) : NULL;
     if (!bytes) {
         free(object);
         return -LINUX_ENOSPC;

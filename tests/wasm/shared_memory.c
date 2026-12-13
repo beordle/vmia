@@ -68,6 +68,7 @@ int main(void) {
     volatile uint32_t *counter = (uint32_t *)(map + 100);
     *counter = 0;
     pid_t child = fork();
+    if (child < 0) { perror("fork"); return 8; }
     if (!child) {
         strcpy((char *)map + 200, "from the child");
         post_byte(to_parent[1]);
@@ -93,6 +94,7 @@ int main(void) {
     volatile uint32_t *anonymous = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     *anonymous = 1;
     child = fork();
+    if (child < 0) { perror("fork"); return 8; }
     if (!child) {
         *anonymous = 42;
         _exit(0);
@@ -104,6 +106,7 @@ int main(void) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return 5;
     child = fork();
+    if (child < 0) { perror("fork"); return 8; }
     if (!child) {
         int received = receive_fd(pair[1]);
         unsigned char *view = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, received, 0);

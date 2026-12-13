@@ -34,6 +34,14 @@ fi
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$root" "$out/rootfs.pack"
 
+for test_name in jit_policy direct_span; do
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$runtime" -I"$runtime/host/nommu" -I"$runtime/host/wasm" \
+        "$repo/tests/wasm/$test_name.c" -o "$out/$test_name"
+    "$out/$test_name"
+done
+"$node" "$repo/tests/wasm/snapshot_digest.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
+"$node" "$repo/tests/snapshot-lazy/test_wasm_aot_47bit.mjs" "$out/vmia.wasm" "$out/rootfs.pack"
+
 failures=0
 # How the checks run (refactor/39-aot.md, section 8): in the interpreter (""), recording a profile
 # of what ran ("profile"), and with the image of code made ahead of time of those profiles ("aot").
@@ -132,8 +140,75 @@ else
 fi
 
 zig=${ZIG:-zig}
+# Three dynamically linked guests, one loader, and three independent tiers.
+# aot-profile disables live compilation on AOT misses, so the image alone must
+# account for every intrinsic hit in the final run.
+loader=$root/lib/ld-musl-x86_64.so.1
+if [ -f "$loader" ]; then
+    mkdir -p "$out/musl/lib"
+    cp "$loader" "$out/musl/lib/ld-musl-x86_64.so.1"
+    for guest in decimal libc simd; do
+        "$zig" cc -target x86_64-linux-musl -O1 -dynamic -fno-builtin -Wall -Wextra -Werror \
+            "$repo/tests/wasm/$guest.c" -o "$out/musl/$guest"
+    done
+    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
+pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/musl" "$out/musl.pack"
+    musl_run() {
+        "$node" "$runtime/embed/js/node.mjs" --wasm "$out/vmia.wasm" --image "musl=$out/musl.pack" \
+            "$@" musl "/$guest" </dev/null
+    }
+    for guest in decimal libc simd; do
+        musl_run run --debug aot=off >"$out/$guest.off"
+        musl_run run --debug aot=stats >"$out/$guest.jit" 2>"$out/$guest.jit.log" ||
+            { cat "$out/$guest.jit.log"; exit 1; }
+        musl_run --aot-profile "$out/aot/musl.$guest" run --debug aot-profile >"$out/$guest.record"
+        diff -u "$out/$guest.off" "$out/$guest.record"
+        if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+            "$out/musl/lib/ld-musl-x86_64.so.1" "$out/musl/$guest" >"$out/$guest.native"
+            diff -u "$out/$guest.native" "$out/$guest.off"
+        else
+            echo "wasm: $guest native comparison requires Linux x86-64, skipped"
+        fi
+    done
+    "$out/aot-tool/vmia-aot-build" -o "$out/aot/musl.idx" --target wasm32 --guest x86_64 \
+        --root "$out/musl" -p "$out/aot/musl.decimal" -p "$out/aot/musl.libc" -p "$out/aot/musl.simd"
+    for guest in decimal libc simd; do
+        musl_run --aot "$out/aot/musl.idx" run --debug aot=stats --debug aot-profile \
+            >"$out/$guest.aot" 2>"$out/$guest.aot.log" || { cat "$out/$guest.aot.log"; exit 1; }
+        expected_fns='strtof strtod'
+        if [ "$guest" = simd ]; then
+            expected_fns=
+        elif [ "$guest" = libc ]; then
+            expected_fns="$expected_fns strtol strtoul strcmp strncmp strchr sin cos sqrt snprintf sscanf"
+            expected_fns="$expected_fns memcpy memmove memset memcmp memchr strlen wcslen"
+        fi
+        for tier in jit aot; do
+            diff -u "$out/$guest.off" "$out/$guest.$tier"
+            if [ "$guest" = simd ]; then
+                # Three 20k-iteration SSE loops. Allow warmup
+                # and startup helpers, but require the compiled loop to run directly.
+                awk '/^vmia: aot: / && $3 >= 10000 {
+                    for (i = 1; i <= NF; i++) if ($i ~ /^helpers=[0-9]+$/) {
+                        split($i, h, "=")
+                        if (h[2] + 0 < 10000) ok = 1
+                    }
+                } END { exit !ok }' "$out/$guest.$tier.log" ||
+                    { cat "$out/$guest.$tier.log"; echo "wasm: missing $tier SIMD fast path"; exit 1; }
+            fi
+            for fn in $expected_fns; do
+                grep -Eq " $fn=[1-9][0-9]*" "$out/$guest.$tier.log" ||
+                    { cat "$out/$guest.$tier.log"; echo "wasm: no $tier hit for $fn"; exit 1; }
+            done
+        done
+        echo "wasm: musl $guest interpreter, live JIT and offline AOT ok"
+    done
+else
+    echo 'wasm: no x86-64 musl loader, skipped libc intrinsics'
+fi
 mkdir -p "$out/written"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/aot_large_mapping.c" -o "$out/written/large"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/wasm/aot_code_written.c" -o "$out/written/written"
+"$zig" cc -target x86_64-linux-musl -O1 -static -DSTEP_DELTA=3 "$repo/tests/wasm/aot_code_written.c" -o "$out/written/written3"
 # SSE floating point (tests/linux/sse_float.c): the interpreter runs it through the helper, the
 # image's code inline behind guards (refactor/37-ir.md, section 5); both print what the CPU does.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$repo/tests/linux/sse_float.c" -o "$out/written/sse_float"
@@ -151,6 +226,8 @@ python3 -c 'import random, sys; random.seed(7); open(sys.argv[1], "wb").write(ra
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$out/written" "$out/written.pack"
 image=written pack=$out/written.pack
+"$node" "$repo/tests/wasm/aot_large_mapping.mjs" "$out/vmia.wasm" "$pack"
+"$node" "$repo/tests/wasm/jit_reuse.mjs" "$out/vmia.wasm" "$pack" "$out/rootfs.pack"
 if "$out/written/written" >"$out/want" 2>&1 && "$out/written/sse_float" >"$out/want-sse" 2>&1 &&
     "$out/written/page_protection" >"$out/want-protection" 2>&1 &&
     "$out/written/lazy_memory" >"$out/want-lazy" 2>&1 && "$out/written/mixed_chunks" >"$out/want-mixed" 2>&1; then

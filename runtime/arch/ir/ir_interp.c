@@ -127,7 +127,12 @@ static int mem_write(IrInterp *in, const IrMemory *mem, uint64_t addr, const uns
     int fault = mem->write(mem->ctx, addr, in_bytes, size);
     // A slow-path paged store can split a copy-on-write chunk, moving the host backing of every
     // page in that chunk; drop cached read translations so subsequent loads see the new slot.
-    if (!fault && mem->paged) ir_interp_invalidate(in);
+    if (!fault && mem->paged) {
+        // ir_interp_invalidate takes effect at the next chain entry. A load in
+        // this very instruction stream may already need the new backing.
+        paged_tlb_invalidate_range(in, mem->paged, addr, size);
+        ir_interp_invalidate(in);
+    }
     return fault;
 }
 
@@ -1276,7 +1281,7 @@ void ir_interp_code_destroy(IrInterpCode *code) {
 }
 
 int ir_interp_exec_chain(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit,
-                         int fuel, int *ran) {
+                         int fuel, int *ran, uint64_t *path) {
     if (mem->paged != in->tlb_window) {
         memset(in->tlb, 0, sizeof in->tlb);
         in->tlb_window = mem->paged;
@@ -1289,6 +1294,7 @@ int ir_interp_exec_chain(IrInterp *in, const IrInterpCode *code, void *state, co
             return -1;
         }
         run(in, code, state, mem, exit, NULL);
+        if (path) path[executed] = code->block->pc;
         ++executed;
         if (executed >= fuel || exit->kind != IR_EXIT_JUMP || code->block->term.no_chain) break;
         uint64_t npc = exit->pc;
@@ -1301,7 +1307,7 @@ int ir_interp_exec_chain(IrInterp *in, const IrInterpCode *code, void *state, co
 }
 
 int ir_interp_exec(IrInterp *in, const IrInterpCode *code, void *state, const IrMemory *mem, IrExit *exit) {
-    return ir_interp_exec_chain(in, code, state, mem, exit, 1, NULL);
+    return ir_interp_exec_chain(in, code, state, mem, exit, 1, NULL, NULL);
 }
 
 int ir_interp_run(IrInterp *in, const IrBlock *b, void *state, const IrMemory *mem, IrExit *exit) {
