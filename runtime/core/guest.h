@@ -78,10 +78,14 @@ typedef struct GuestMemory {
     // Permissions every new mapping gets besides its own, Linux's def_flags: GUEST_LOCKED after
     // mlockall(MCL_FUTURE) (core/mm/mm.h, mm_lock_all). A fork child and a new program start without.
     unsigned default_flags;
-    // Only core MM publishes a verified sorted, disjoint region array.
-    // Clear before replacing, appending or reordering entries outside MM.
-    // This property is local to the live array and need not be serialized.
+    // Small or unverified loader layouts use regions. A promoted layout
+    // owns its VMAs in the tree instead. Neither index nor links are on wire.
+    struct MmGapNode *region_root;
+    struct MmRegionRefs *region_refs;
+    uint64_t region_tail;
     unsigned regions_indexed;
+    // Set before installing the first mapping if another writer can
+    // mutate flat storage outside MM. Survives storage disposal.
     unsigned regions_index_disabled;
     // Active lazy-restore pager (core/snapshot/lazy.h), or NULL when memory is eagerly populated.
     struct SnapshotLazy *lazy;
@@ -89,6 +93,32 @@ typedef struct GuestMemory {
     const struct GuestSwapOps *swap;
     void *swap_context;
 } GuestMemory;
+
+// Region ordinals follow address order after MM has verified the layout.
+// Pointers are borrowed under the MM lock and expire on the next edit.
+const GuestRegion *guest_tree_region(const GuestMemory *memory, size_t index);
+static inline const GuestRegion *guest_region_at(const GuestMemory *memory, size_t index) {
+    return memory->region_root ? guest_tree_region(memory, index) : memory->regions + index;
+}
+
+// Start with NULL. Do not keep a cursor across an edit.
+const GuestRegion *guest_region_next(const GuestMemory *memory, const GuestRegion *current);
+
+// VMA counts, not process holds. An inherited writable view must
+// satisfy both conditions on the same mapping.
+typedef struct {
+    KernelObjectId id;
+    size_t count, writable, inherited, inherited_writable;
+} GuestObjectRefs;
+
+GuestObjectRefs guest_object_refs(const GuestMemory *memory, KernelObjectId id);
+int guest_next_object(const GuestMemory *memory, size_t *cursor, GuestObjectRefs *refs);
+
+// Storage only. Mapping references stay with their owner on transfer.
+// Legacy bulk loaders can request a writable flat table with room to append.
+void guest_regions_dispose(GuestMemory *memory);
+void guest_regions_copy(const GuestMemory *memory, GuestRegion *out);
+GuestRegion *guest_regions_reserve(GuestMemory *memory, size_t capacity);
 
 typedef struct GuestSwapOps {
     int (*ready)(void *context, uint64_t start, size_t size);

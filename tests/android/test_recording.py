@@ -58,7 +58,16 @@ def check(vm, tmp):
             assert e["entries"] > 0 and e["engine_wall_ns"] > 0
     assert summary["latency"]["sched.engine_cpu"]["count"] > 0
     assert summary["vma"]["read_lock"]["calls"] > 0
-    assert summary["vma"]["write_lock"]["acquire_ns"] > 0
+    assert summary["vma"]["write_lock"]["calls"] > 0
+    # The scheduler pair takes few MM write locks, which can individually
+    # measure zero clock ticks. Check elapsed time over a bounded batch of
+    # mmap/munmap pairs instead. Keep the full trace small enough not to wrap.
+    locks = tmp / "placement-locks.vmtrace"
+    cli(*run, "--record", locks, "--record-full", "/hv_vma", "128", "64", "gaps")
+    history = query("timeline", locks)
+    assert not any(history["metadata"][k] for k in ("lost", "gaps", "overwritten"))
+    writes = summarize(history, query("waits", locks))["vma"]["write_lock"]
+    assert writes["calls"] >= 128 and writes["acquire_ns"] > 0, writes
     for page in ("4k", "16k"):
         mapped = tmp / f"map-{page}.vmtrace"
         opts = ["--debug", "aarch64-4k"] if page == "4k" else []
@@ -88,6 +97,42 @@ def check(vm, tmp):
     accesses = summarize(history, query("waits", fragmented))["vma"]["access"]
     assert accesses["peak_regions"] >= 1024 and accesses["calls"] >= 2048, accesses
     assert accesses["probes"] < 16 * accesses["calls"], accesses
+    shared = tmp / "vma-shared.vmtrace"
+    cli(*run, "--record", shared, "/hv_vma", "1024", "256", "shared")
+    events = query("timeline", shared)
+    assert not any(events["metadata"][k] for k in ("lost", "gaps", "overwritten", "missing_states"))
+    work = summarize(events, query("waits", shared))["vma"]
+    for name in ("object_key", "object_ref"):
+        counter = work[name]
+        assert counter["calls"] >= 256 and 0 < counter["probes"] < 4 * counter["calls"], counter
+    assert work["object_ref"]["peak_regions"] >= 1024
+    # Exercise both dense VMAs and many small holes. Each hint either
+    # collides or lacks space, and the top-down search must skip the
+    # fragmented range. Bound the work independently of machine speed.
+    for mode in ("dense", "gaps"):
+        path = tmp / f"placement-{mode}.vmtrace"
+        cli(*run, "--record", path, "/hv_vma", "1024", "256", mode)
+        events = query("timeline", path)
+        assert not any(events["metadata"][k] for k in ("lost", "gaps", "overwritten", "missing_states"))
+        work = summarize(events, query("waits", path))["vma"]
+        for op in ("hint", "search"):
+            counter = work[op]
+            assert counter["calls"] >= 256 and counter["peak_regions"] >= 512, counter
+            bound = 12 if mode == "dense" else 48
+            assert 0 < counter["probes"] < bound * counter["calls"], counter
+        # Local edits may stage adjacent VMAs. Neither the old index nor
+        # the entire region list should be copied on each operation.
+        edits = work["region_edit"]
+        assert edits["calls"] >= 512 and edits["index_bytes"] == 0, edits
+        assert 0 < edits["region_bytes"] < 1024 * edits["calls"], edits
+        updates = work["gap_update"]
+        assert updates["calls"] >= 512 and 0 < updates["rebuilds"] < updates["calls"], updates
+        assert updates["recomputed"] > 0
+        # Creating the holes also counts. Rebuilding after each split
+        # would make setup quadratic even if every query stayed cheap.
+        assert updates["rebuilds"] < 8 and updates["recomputed"] < 64 * updates["calls"], updates
+        exported = query("export", path, "--kind", "memory.vma")["traceEvents"]
+        assert [e["args"] for e in exported] == [e for e in events["events"] if e["event"] == "memory.vma"]
     # Shared pipe closure races with the scheduler borrowing the socket
     # poll array. All mixed poll owners must resume and see EOF.
     for slots in ("1", "4"):

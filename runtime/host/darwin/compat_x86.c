@@ -74,7 +74,7 @@ static void interrupt(uc_engine *engine, uint32_t vector, void *data) {
 static const GuestRegion *mapped_region(const GuestMemory *memory, uint64_t address) {
     if (address - memory->stack.start.value < memory->stack.size) return &memory->stack;
     size_t index;
-    return mm_find_region(memory, address, &index) ? &memory->regions[index] : NULL;
+    return mm_find_region(memory, address, &index) ? guest_region_at(memory, index) : NULL;
 }
 
 static bool map_memory(uc_engine *engine, uc_mem_type type, uint64_t address, int size,

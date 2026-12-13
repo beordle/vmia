@@ -170,7 +170,7 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
         size_t index;
         lock_memory(NULL);
         if (fault.signal == 7 && fault.code == 2 && mm_find_region(&worker.memory, fault.address, &index) &&
-            !(worker.memory.regions[index].permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) {
+            !(guest_region_at(&worker.memory, index)->permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) {
             // Darwin can report BUS_ADRERR on a protected mapping, where Linux reports
             // SEGV_ACCERR.
             fault.signal = 11;

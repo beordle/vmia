@@ -1269,9 +1269,10 @@ void darwin_guest_after_fork_ready(void) {
     atomic_store_explicit(&child_relay_in_flight, 0, memory_order_relaxed);
     GuestMemory *memory = current()->memory;
     DarwinGuestSpace *space = current()->space;
+    if (memory->region_root && !guest_regions_reserve(memory, memory->region_count)) _exit(125);
     size_t retained = 0;
     for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion region = memory->regions[i];
+        GuestRegion region = *guest_region_at(memory, i);
         if (!(region.permissions & GUEST_DONTFORK)) {
             memory->regions[retained++] = region;
             continue;
@@ -1626,7 +1627,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
                 dest = (void *)(uintptr_t)args[0];
             } else {
                 GuestRegion *regions = current()->memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1
-                    ? realloc(current()->memory->regions, (current()->memory->region_count + 1) * sizeof(*regions)) : NULL;
+                    ? guest_regions_reserve(current()->memory, current()->memory->region_count + 1) : NULL;
                 if (!regions) { free(slice); return -LINUX_ENOMEM; }
                 current()->memory->regions_indexed = 0;
                 current()->memory->regions = regions;
@@ -1736,7 +1737,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
 
     int flags = (is_shared ? MAP_SHARED : MAP_PRIVATE) | (is_anon ? MAP_ANON : 0);
     GuestRegion *regions = current()->memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1
-        ? realloc(current()->memory->regions, (current()->memory->region_count + 1) * sizeof(*regions)) : NULL;
+        ? guest_regions_reserve(current()->memory, current()->memory->region_count + 1) : NULL;
     if (!regions) {
         kernel_objects_unlisted(current()->memory, mapping.object);
         return -LINUX_ENOMEM;
@@ -1854,7 +1855,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
     size_t used = 0;
     int changed_code = 0;
     for (size_t index = 0; index < count; ++index) {
-        GuestRegion region = current()->memory->regions[index];
+        GuestRegion region = *guest_region_at(current()->memory, index);
         uint64_t low = region.start.value, high = low + region.size;
         if (low >= end || high <= start) {
             updated[used++] = region;
@@ -1909,15 +1910,18 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         free(updated);
         return -darwin_linux_errno(error);
     }
-    GuestRegion *old = current()->memory->regions;
+    GuestMemory old = *current()->memory;
+    current()->memory->region_refs = NULL;
+    current()->memory->region_root = NULL;
     current()->memory->regions_indexed = 0;
     current()->memory->regions = updated;
     current()->memory->region_count = used;
     if (is_replace) kernel_object_mapping_added(current()->memory, mapping->object, permissions);
     for (size_t i = 0; change != MEMORY_PROTECT && i < count; ++i)
-        if (old[i].start.value < end && old[i].start.value + old[i].size > start)
-            kernel_objects_unlisted(current()->memory, old[i].object);
-    free(old);
+        if (guest_region_at(&old, i)->start.value < end &&
+            guest_region_at(&old, i)->start.value + guest_region_at(&old, i)->size > start)
+            kernel_objects_unlisted(current()->memory, guest_region_at(&old, i)->object);
+    guest_regions_dispose(&old);
     return 0;
 }
 
@@ -1951,8 +1955,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
             void *ext = mmap((void *)(uintptr_t)tail, (size_t)grow, darwin_protection(prot),
                              MAP_ANON | MAP_PRIVATE, -1, 0);
             if (ext == (void *)(uintptr_t)tail) {
-                GuestRegion *regions = realloc(current()->memory->regions,
-                                               (current()->memory->region_count + 1) * sizeof(*regions));
+                GuestRegion *regions = guest_regions_reserve(current()->memory, current()->memory->region_count + 1);
                 if (!regions) {
                     munmap(ext, (size_t)grow);
                     return -LINUX_ENOMEM;
@@ -1985,7 +1988,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
         size_t used = 0;
         uint64_t d_end = new_addr + a_new;
         for (size_t i = 0; i < count; ++i) {
-            GuestRegion r = current()->memory->regions[i];
+            GuestRegion r = *guest_region_at(current()->memory, i);
             uint64_t rl = r.start.value, rh = rl + r.size;
             if (rl >= d_end || rh <= new_addr) {
                 updated[used++] = r;
@@ -2010,8 +2013,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
         if (darwin_protection(prot) != (PROT_READ | PROT_WRITE))
             mprotect(dest_ptr, (size_t)a_new, darwin_protection(prot));
         updated[used++] = (GuestRegion){.start = {new_addr}, .size = a_new, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
-        free(current()->memory->regions);
-        current()->memory->regions_indexed = 0;
+        guest_regions_dispose(current()->memory);
         current()->memory->regions = updated;
         current()->memory->region_count = used;
         change_guest_memory(old_addr, a_old, 0, MEMORY_UNMAP, NULL);
@@ -2019,7 +2021,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
     }
 
     if (current()->memory->region_count >= SIZE_MAX / sizeof(GuestRegion) - 1) return -LINUX_ENOMEM;
-    GuestRegion *regions = realloc(current()->memory->regions, (current()->memory->region_count + 1) * sizeof(*regions));
+    GuestRegion *regions = guest_regions_reserve(current()->memory, current()->memory->region_count + 1);
     if (!regions) return -LINUX_ENOMEM;
     current()->memory->regions_indexed = 0;
     current()->memory->regions = regions;
@@ -2069,7 +2071,7 @@ static int64_t guest_madvise(uint64_t start, uint64_t size, uint64_t advice) {
         return -12;
     uint64_t end = start + size;
     for (size_t index = 0; index < current()->memory->region_count; ++index) {
-        GuestRegion region = current()->memory->regions[index];
+        GuestRegion region = *guest_region_at(current()->memory, index);
         uint64_t low = region.start.value, high = low + region.size;
         if (low >= end || high <= start) continue;
         uint64_t from = low > start ? low : start;

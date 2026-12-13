@@ -32,17 +32,18 @@ static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned
     *region = &memory->stack;
     uint64_t bytes = available(**region, address, required);
     if (!bytes && region_indexed(memory)) {
-        size_t probes = 0, i = region_lower_bound(memory, address, &probes);
-        if (i < memory->region_count) {
-            *region = &memory->regions[i];
-            bytes = available(**region, address, required);
+        size_t probes = 0;
+        const GuestRegion *found = region_bound(memory, address, NULL, &probes);
+        if (found) {
+            *region = found;
+            bytes = available(*found, address, required);
         }
         mm_measure(MM_ACCESS, memory->region_count, probes, !bytes);
         return bytes;
     }
     size_t index = 0;
     for (; !bytes && index < memory->region_count; ++index) {
-        *region = &memory->regions[index];
+        *region = guest_region_at(memory, index);
         bytes = available(**region, address, required);
     }
     mm_measure(MM_ACCESS, memory->region_count, index, !bytes);
@@ -50,19 +51,24 @@ static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned
 }
 
 int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t *index) {
-    if (*index < memory->region_count && address - memory->regions[*index].start.value < memory->regions[*index].size)
-        return 1;
+    if (*index < memory->region_count) {
+        const GuestRegion *cached = guest_region_at(memory, *index);
+        if (address - cached->start.value < cached->size) return 1;
+    }
     if (region_indexed(memory)) {
-        size_t i = region_lower_bound(memory, address, NULL);
-        if (i == memory->region_count || memory->regions[i].start.value > address) return 0;
-        *index = i;
+        size_t rank;
+        const GuestRegion *found = region_bound(memory, address, &rank, NULL);
+        if (!found || found->start.value > address) return 0;
+        *index = rank;
         return 1;
     }
-    for (size_t i = 0; i < memory->region_count; ++i)
-        if (address - memory->regions[i].start.value < memory->regions[i].size) {
+    for (size_t i = 0; i < memory->region_count; ++i) {
+        const GuestRegion *r = guest_region_at(memory, i);
+        if (address - r->start.value < r->size) {
             *index = i;
             return 1;
         }
+    }
     return 0;
 }
 

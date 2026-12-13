@@ -149,7 +149,7 @@ static int writable(void *ctx, uint64_t pc, size_t len) {
     for (uint64_t at = pc & ~(uint64_t)(X86_LIFT_PAGE - 1); at < pc + len && !result; at += X86_LIFT_PAGE) {
         size_t index;
         result = !mm_find_region(memory, at < pc ? pc : at, &index) ||
-                 (memory->regions[index].permissions & (GUEST_WRITE | GUEST_SHARED));
+                 (guest_region_at(memory, index)->permissions & (GUEST_WRITE | GUEST_SHARED));
     }
     if (lock) linux_memory_read_unlock(space);
     return result;

@@ -38,7 +38,7 @@ static inline int nommu_x86_code_writable(const GuestMemory *memory, uint64_t pc
     for (uint64_t at = pc & ~(uint64_t)(X86_LIFT_PAGE - 1); at < pc + len; at += X86_LIFT_PAGE) {
         size_t index;
         if (!mm_find_region(memory, at < pc ? pc : at, &index) ||
-            (memory->regions[index].permissions & (GUEST_WRITE | GUEST_SHARED)))
+            (guest_region_at(memory, index)->permissions & (GUEST_WRITE | GUEST_SHARED)))
             return 1;
     }
     return 0;
@@ -50,7 +50,7 @@ static inline int nommu_x86_access_fault(const GuestMemory *memory, uint64_t add
     uint64_t at = addr + allowed;
     size_t index;
     const GuestRegion *region = at - memory->stack.start.value < memory->stack.size ? &memory->stack
-                                : mm_find_region(memory, at, &index)                 ? &memory->regions[index]
+                                : mm_find_region(memory, at, &index)                 ? guest_region_at(memory, index)
                                                                                      : NULL;
     if (!region) return IR_FAULT_MAPERR;
     return (region->permissions & need) == need ? IR_FAULT_BUS : IR_FAULT_ACCERR;

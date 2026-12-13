@@ -121,11 +121,12 @@ def summarize(history, snapshot, pid=None, tid=None, images=(), frames=None):
                 errors[str(e["result"])] += 1
             if kind == "memory.vma":
                 op = vma.setdefault(e["op"], Counter())
-                for field in ("calls", "probes", "conflicts", "acquire_ns"):
+                for field in ("calls", "probes", "conflicts", "acquire_ns", "recomputed", "rebuilds", "region_bytes", "index_bytes"):
                     if field in e:
                         op[field] += e[field]
-                if "peak_regions" in e:
-                    op["peak_regions"] = max(op["peak_regions"], e["peak_regions"])
+                for field in ("peak_regions", "peak_slots"):
+                    if field in e:
+                        op[field] = max(op[field], e[field])
             if kind == "memory.map":
                 for field in ("map_calls", "map_bytes", "map_ns", "batches", "failures"):
                     mapping[field] += e[field]

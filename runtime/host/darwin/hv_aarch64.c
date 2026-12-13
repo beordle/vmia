@@ -592,7 +592,7 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
     const GuestRegion *region = &mem->stack;
     if (page_va - region->start.value >= region->size) {
         size_t index = 0;
-        region = guest_memory_region_near(mem, page_va, &index) ? &mem->regions[index] : NULL;
+        region = guest_memory_region_near(mem, page_va, &index) ? guest_region_at(mem, index) : NULL;
     }
     int fault = region ? 2 : 1;
     if (region && (region->permissions & access) == access) {
@@ -911,7 +911,7 @@ static int hv_replace_program(KernelProgram *program) {
     MmSpace mm = darwin_space_mm(space);
     GuestMemory *mem = &space->memory;
     while (mem->region_count > 0) {
-        GuestRegion r = mem->regions[mem->region_count - 1];
+        GuestRegion r = *guest_region_at(mem, mem->region_count - 1);
         mm_unmap(&mm, r.start.value, r.size);
     }
     if (mem->stack.size) {

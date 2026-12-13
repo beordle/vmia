@@ -467,7 +467,7 @@ int kernel_image_fill(const MmSpace *space, Instance *instance, const KernelImag
     uint64_t span = high - low;
     size_t index;
     if (!mm_find_region(memory, base, &index)) return -LINUX_EINVAL;
-    unsigned permissions = memory->regions[index].permissions;
+    unsigned permissions = guest_region_at(memory, index)->permissions;
     if ((error = fill_direct(space, instance, file, plan, base, low, span, permissions)) != -LINUX_ENOTSUP) return error;
     if ((error = fill_in_place(space, file, plan, base, low, span, permissions)) != -LINUX_ENOTSUP) return error;
     int64_t handle = -1;

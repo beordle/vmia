@@ -84,7 +84,7 @@ void shadow_watch_init(ShadowWatch *w, const ShadowWatchOps *ops, void *engine, 
 static const GuestRegion *region_at(const ShadowWatch *w, uint64_t address) {
     const GuestMemory *memory = w->memory;
     for (size_t i = 0; i < memory->region_count; ++i)
-        if (address - memory->regions[i].start.value < memory->regions[i].size) return &memory->regions[i];
+        if (address - guest_region_at(memory, i)->start.value < guest_region_at(memory, i)->size) return guest_region_at(memory, i);
     return NULL;
 }
 
@@ -300,13 +300,13 @@ static int arm_anonymous(ShadowWatch *w) {
     if (w->anonymous_armed || w->host_writers) return 0;
     const GuestMemory *memory = w->memory;
     size_t count = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) count += !!(memory->regions[i].permissions & GUEST_SHARED);
+    for (size_t i = 0; i < memory->region_count; ++i) count += !!(guest_region_at(memory, i)->permissions & GUEST_SHARED);
     GuestRegion *list = realloc(w->anonymous_shared, (count ? count : 1) * sizeof(*list));
     if (!list) return -1;
     w->anonymous_shared = list;
     w->anonymous_shared_count = 0;
     for (size_t i = 0; i < memory->region_count; ++i)
-        if (memory->regions[i].permissions & GUEST_SHARED) list[w->anonymous_shared_count++] = memory->regions[i];
+        if (guest_region_at(memory, i)->permissions & GUEST_SHARED) list[w->anonymous_shared_count++] = *guest_region_at(memory, i);
     protect_regions(w, list, w->anonymous_shared_count, 0);
     w->anonymous_armed = 1;
     return 0;
@@ -363,7 +363,7 @@ static int arm_shared(ShadowWatch *w, uint64_t address) {
     // Its writable views, wherever they are mapped.
     const GuestMemory *memory = w->memory;
     for (size_t i = 0; i < memory->region_count; ++i) {
-        const GuestRegion *view = &memory->regions[i];
+        const GuestRegion *view = guest_region_at(memory, i);
         if ((view->permissions & (GUEST_SHARED | GUEST_WRITE)) != (GUEST_SHARED | GUEST_WRITE) ||
             !kernel_object_same(view->object, code->object) || offset < view->offset ||
             offset - view->offset >= view->size)
@@ -527,7 +527,7 @@ void shadow_watch_changed(ShadowWatch *w, uint64_t start, uint64_t size, int res
         uint64_t covered = 0;
         int all = 0;
         for (size_t i = 0; i < memory->region_count && !all; ++i) {
-            const GuestRegion *r = &memory->regions[i];
+            const GuestRegion *r = guest_region_at(memory, i);
             uint64_t r_end = r->start.value + r->size;
             if (r->start.value >= end || r_end <= start) continue;
             uint64_t lo = r->start.value > start ? r->start.value : start, hi = r_end < end ? r_end : end;

@@ -1025,7 +1025,7 @@ typedef struct {
 
 static int region_is_shared_for_addr(const GuestMemory *memory, uint64_t addr) {
     for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion r = memory->regions[i];
+        GuestRegion r = *guest_region_at(memory, i);
         if (addr >= r.start.value && addr < r.start.value + r.size) return (r.permissions & GUEST_SHARED) != 0;
     }
     return 0;
@@ -1157,7 +1157,7 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
                         save->process->darwin.port_slots);
     for (size_t i = 0; i <= memory->region_count; ++i) {
         int stack = i == memory->region_count;
-        GuestRegion region = stack ? memory->stack : memory->regions[i];
+        GuestRegion region = stack ? memory->stack : *guest_region_at(memory, i);
         if (!region.size) continue;
         uint64_t address = region.start.value;
         if ((address | region.size) % memory->page_size || address < save->memory->low ||

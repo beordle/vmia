@@ -160,7 +160,7 @@ static void test_core_lazy_lifecycle(void) {
     CHECK_EQ(snapshot_lazy_step(&lazy), 0);
 
     snapshot_lazy_destroy(&lazy);
-    free(mem.regions);
+    guest_regions_dispose(&mem);
     free(ram);
     free(backing);
 }
@@ -206,7 +206,7 @@ static void test_sha256_verify(void) {
     CHECK_EQ(lazy.stats.errors, 1);
 
     snapshot_lazy_destroy(&lazy);
-    free(mem.regions);
+    guest_regions_dispose(&mem);
     free(ram);
     free(backing);
 }
@@ -266,7 +266,7 @@ static void test_drop_and_split(void) {
     CHECK_EQ(ram[5 * page], 0);
 
     snapshot_lazy_destroy(&lazy);
-    free(mem.regions);
+    guest_regions_dispose(&mem);
     free(ram);
     free(backing);
 }
@@ -357,7 +357,7 @@ static void test_posix_hardware_fault_restore(void) {
     posix_snapshot_lazy_host_destroy(&phost);
     snapshot_lazy_destroy(&lazy);
     munmap(mapped, total);
-    free(mem.regions);
+    guest_regions_dispose(&mem);
     close(fd);
     free(expected);
 }
@@ -531,7 +531,7 @@ static void test_http_range_source_lazy_restore(void) {
     pthread_join(th, NULL);
 
     munmap(mapped, total);
-    free(mem.regions);
+    guest_regions_dispose(&mem);
     free(expected);
 }
 

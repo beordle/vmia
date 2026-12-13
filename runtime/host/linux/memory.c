@@ -206,7 +206,7 @@ void linux_memory_reset(LinuxAddressSpace *space) {
 
 int linux_memory_shared(const LinuxAddressSpace *space) {
     for (size_t i = 0; i < space->memory.region_count; ++i)
-        if (space->memory.regions[i].permissions & GUEST_SHARED) return 1;
+        if (guest_region_at(&space->memory, i)->permissions & GUEST_SHARED) return 1;
     return 0;
 }
 

@@ -191,7 +191,7 @@ int nommu_advise_discard(const MmSpace *view, uint64_t start, uint64_t size, uns
     if (error || kind != MM_DISCARD_FILE) return error;
     size_t index;
     if (!mm_find_region(view->memory, start, &index)) return 0;
-    const GuestRegion *region = &view->memory->regions[index];
+    const GuestRegion *region = guest_region_at(view->memory, index);
     if (!region->file || region->file->drop != nommu_file_drop) return 0;
     const NommuBacking *backing = (const NommuBacking *)(uintptr_t)region->file->handle;
     const unsigned char *bytes = NULL;

@@ -52,6 +52,8 @@ int mm_record_map(GuestMemory *memory, uint64_t start, uint64_t size, unsigned p
 int mm_record_map_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
                          KernelObjectId object, uint64_t offset);
 // Prepare the region split, replace the host backing, then publish the new shared mapping.
+int mm_replace_private(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
+                       int (*replace)(void *), void *context);
 int mm_replace_shared_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
                              KernelObjectId object, int (*replace)(void *), void *context);
 // The same for a private mapping the host made of `source`'s file from `source_offset` on (a

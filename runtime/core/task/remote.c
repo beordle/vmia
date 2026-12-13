@@ -76,7 +76,7 @@ static size_t move_memory(KernelTask *task, uint64_t address, unsigned char *buf
         size_t count = (size_t)(page + memory->page_size - at), index;
         if (count > size - done) count = size - done;
         if (!mm_find_region(memory, at, &index)) break;
-        unsigned permissions = memory->regions[index].permissions;
+        unsigned permissions = guest_region_at(memory, index)->permissions;
         size_t moved;
         if (permissions & required) {
             moved = move_plain(memory, at, buffer + done, count, write);

@@ -109,7 +109,7 @@ int32_t run_wasm_lazy_test(uint32_t total_size, uint32_t chunk_size) {
     MUST(src.read(src.context, 0, sizeof(tmp), tmp) == -LINUX_ESTALE);
 
     snapshot_lazy_destroy(&lazy);
-    free(mem.regions);
+    guest_regions_dispose(&mem);
     free(raw);
     free(expected);
     return 0;

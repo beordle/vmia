@@ -1639,7 +1639,7 @@ static int darwin_mincore(const GuestMemory *memory, uint64_t address, uint64_t 
     // Fill by region so a large sparse query needs only one pass over the guest mappings.
     guest_memory_fill(memory, vector, ANONYMOUS, (size_t)count);
     for (size_t i = 0; i <= memory->region_count; ++i) {
-        const GuestRegion *region = i == memory->region_count ? &memory->stack : &memory->regions[i];
+        const GuestRegion *region = i == memory->region_count ? &memory->stack : guest_region_at(memory, i);
         uint64_t lo = region->start.value, hi = lo + region->size;
         if (!region->size || hi <= start || lo >= end) continue;
         uint64_t first = lo > start ? (lo - start) / page : 0;
@@ -6517,7 +6517,7 @@ static int darwin_make_entry_locked(KernelTask *task, const DarwinHost *darwin,
         size_t index;
         if ((base_address & mask) || !mm_find_region(memory, base_address, &index))
             return darwin_vm_status(memory, response_address, header, DARWIN_KERN_INVALID_ADDRESS);
-        const GuestRegion *region = &memory->regions[index];
+        const GuestRegion *region = guest_region_at(memory, index);
         KernelObjectKey key;
         if (memory->objects && !kernel_object_key(memory->objects, region->object, &key) &&
             key.kind == KERNEL_OBJECT_DARWIN_MEMORY && base_address == region->start.value &&
@@ -6802,6 +6802,21 @@ static int darwin_remote_map_rpc(KernelTask *task, const DarwinHost *darwin, con
            DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
 }
 
+typedef struct {
+    GuestMemory *memory;
+    const DarwinHost *darwin;
+    const DarwinRemapRequest *request;
+    DarwinRemapReply *reply;
+} DarwinFixedEdit;
+
+static int commit_fixed_remap(void *context) {
+    DarwinFixedEdit *edit = context;
+    const DarwinRemapRequest *r = edit->request;
+    if (r->copy) return edit->darwin->remap_private(edit->memory, r->target, r->source, r->size);
+    edit->reply->protection = DARWIN_PROT_DEFAULT;
+    return edit->darwin->remap_shared(edit->memory, r->target, r->source, r->size, &edit->reply->maximum);
+}
+
 static int darwin_fixed_remap(GuestMemory *memory, const DarwinHost *darwin, const DarwinRemapRequest *request,
                               uint64_t reply_address, DarwinRemapReply *reply) {
     enum { RETURN_DATA_ADDR = 0x100000, ANON_RW = GUEST_READ | GUEST_WRITE | GUEST_ANONYMOUS };
@@ -6821,7 +6836,7 @@ static int darwin_fixed_remap(GuestMemory *memory, const DarwinHost *darwin, con
     size_t source_index, target_index;
     if (!mm_find_region(memory, source, &source_index) || !mm_find_region(memory, target, &target_index))
         return DARWIN_KERN_INVALID_ADDRESS;
-    GuestRegion from = memory->regions[source_index], to = memory->regions[target_index];
+    GuestRegion from = *guest_region_at(memory, source_index), to = *guest_region_at(memory, target_index);
     if (target + size > to.start.value + to.size || to.permissions != ANON_RW || kernel_object_valid(to.object))
         return DARWIN_KERN_PROTECTION_FAILURE;
     if (request->copy) {
@@ -6838,39 +6853,17 @@ static int darwin_fixed_remap(GuestMemory *memory, const DarwinHost *darwin, con
         uint64_t at = source;
         while (at < source + size) {
             if (!mm_find_region(memory, at, &source_index)) return DARWIN_KERN_INVALID_ADDRESS;
-            const GuestRegion *part = &memory->regions[source_index];
+            const GuestRegion *part = guest_region_at(memory, source_index);
             if ((part->permissions & ~GUEST_DONTFORK) != ANON_RW || kernel_object_valid(part->object))
                 return DARWIN_KERN_PROTECTION_FAILURE;
             at = part->start.value + part->size;
         }
     }
 
-    // Prepare the replacement in VMIA before asking the backend to change the mapping. The
-    // target is private anonymous memory, so the staged layout does not change object ownership.
-    GuestMemory updated = *memory;
-    size_t bytes = updated.region_count * sizeof(*updated.regions);
-    updated.regions = malloc(bytes);
-    if (!updated.regions) return DARWIN_KERN_NO_SPACE;
-    memcpy(updated.regions, memory->regions, bytes);
-    int result = DARWIN_KERN_NO_SPACE;
+    DarwinFixedEdit edit = {memory, darwin, request, reply};
     unsigned permissions = request->copy ? GUEST_READ | GUEST_EXEC : ANON_RW | GUEST_DONTFORK;
-    if (!mm_record_map(&updated, target, size, permissions)) {
-        if (request->copy) {
-            result = darwin->remap_private(memory, target, source, size);
-        } else {
-            reply->protection = DARWIN_PROT_DEFAULT;
-            result = darwin->remap_shared(memory, target, source, size, &reply->maximum);
-        }
-    }
-    if (result) {
-        free(updated.regions);
-    } else {
-        free(memory->regions);
-        memory->regions_indexed = updated.regions_indexed;
-        memory->regions = updated.regions;
-        memory->region_count = updated.region_count;
-    }
-    return result;
+    int result = mm_replace_private(memory, target, size, permissions, commit_fixed_remap, &edit);
+    return result < 0 ? DARWIN_KERN_NO_SPACE : result;
 }
 
 static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
@@ -6885,7 +6878,7 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
     size_t index;
     unsigned held = kernel_lock_widen(task, KSYS_LOCK_MM_READ);
     int found = mm_find_region(memory, source, &index);
-    GuestRegion from = found ? memory->regions[index] : (GuestRegion){0};
+    GuestRegion from = found ? *guest_region_at(memory, index) : (GuestRegion){0};
     kernel_lock_narrow(task, held);
     if (!found) return DARWIN_KERN_INVALID_ADDRESS;
     uint64_t offset = source - from.start.value;
@@ -6907,7 +6900,7 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
     held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
     int result = DARWIN_KERN_INVALID_ADDRESS;
     if (mm_find_region(memory, source, &index)) {
-        const GuestRegion *current = &memory->regions[index];
+        const GuestRegion *current = guest_region_at(memory, index);
         uint64_t delta = source - current->start.value;
         if (kernel_object_same(current->object, from.object) && current->permissions == from.permissions &&
             size <= current->size - delta && current->offset <= UINT64_MAX - delta &&
@@ -9541,7 +9534,7 @@ static int darwin_gpu_resolve_surface_fd(void *resolve_ctx, const VmiaGpuTexture
         desc->height > desc->pixels_size / desc->bytes_per_row ||
         !instance || !instance->objects || !instance->fetch_handle || !mm_find_region(memory, addr, &index))
         return -1;
-    const GuestRegion *region = &memory->regions[index];
+    const GuestRegion *region = guest_region_at(memory, index);
     const unsigned required = GUEST_READ | GUEST_WRITE | GUEST_SHARED;
     KernelObjectKey key;
     int64_t handle = -1;
@@ -10050,7 +10043,7 @@ static int darwin_vm_region_find(const GuestMemory *memory, uint64_t addr, uint6
     uint64_t best_start = 0, best_size = 0, best_offset = 0;
     unsigned best_perms = 0;
     for (size_t i = 0; i < memory->region_count; ++i) {
-        const GuestRegion *r = &memory->regions[i];
+        const GuestRegion *r = guest_region_at(memory, i);
         if (!r->size) continue;
         if (r->start.value + r->size <= addr) continue;
         // A Darwin mapping may have been appended after higher-address regions.

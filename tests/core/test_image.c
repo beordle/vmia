@@ -202,7 +202,7 @@ static Loaded load_as(const char *path, Instance *with, int change_after_read, i
     int64_t changed = nanoseconds(bytes.status.ctime) > nanoseconds(bytes.status.mtime) ? nanoseconds(bytes.status.ctime)
                                                                                          : nanoseconds(bytes.status.mtime);
     const GuestFdResource *resource = guest_file_resource(file);
-    loaded = (Loaded){.base = (uint64_t)base, .span = high - low, .object = guest.regions[index].object,
+    loaded = (Loaded){.base = (uint64_t)base, .span = high - low, .object = guest_region_at(&guest, index)->object,
                       .age = bytes.read_ns - changed,
                       .tick = resource->ops->time_granularity ? resource->ops->time_granularity(resource->metadata) : -1};
 release:

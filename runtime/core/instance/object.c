@@ -2,6 +2,7 @@
 
 #include "core/instance/object.h"
 #include "core/linux_errno.h"
+#include "core/instance/record_mm.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -45,8 +46,33 @@ static void free_record(KernelObjectTable *table, KernelObjectRecord *record) {
     table->free_record = (uint32_t)(record - table->records) + 1;
 }
 
+static int unique_kind(unsigned kind) {
+    return kind == KERNEL_OBJECT_ANONYMOUS || kind == KERNEL_OBJECT_TMPFS_DESCRIPTION ||
+           kind == KERNEL_OBJECT_HOST_DESCRIPTION || kind == KERNEL_OBJECT_EVENT ||
+           kind == KERNEL_OBJECT_FIFO_END || kind == KERNEL_OBJECT_TMPFS_FIFO_END ||
+           kind == KERNEL_OBJECT_NETLINK || kind == KERNEL_OBJECT_HOST_FIFO_END ||
+           kind == KERNEL_OBJECT_PTY_END;
+}
+
+// Only stable keys enter this chain. Use slot numbers so every process
+// sees the same index even if it maps the shared table elsewhere.
+static size_t key_bucket(unsigned kind, uint64_t a, uint64_t b) {
+    uint64_t x = (a + kind) * UINT64_C(0x9e3779b97f4a7c15) + b;
+    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    return (x ^ (x >> 27)) % KERNEL_OBJECTS;
+}
+
+static void unlink_key(KernelObjectTable *table, KernelObjectRecord *record) {
+    if (unique_kind(record->kind)) return;
+    size_t bucket = key_bucket(record->kind, record->key[0], record->key[1]);
+    uint32_t *link = &table->key_heads[bucket];
+    while (*link && &table->records[*link] != record) link = &table->records[*link].next_key;
+    if (*link) *link = record->next_key;
+}
+
 static int retire_if_unheld(KernelObjectTable *table, KernelObjectRecord *record) {
     if (record->holds || record->inflight) return 0;
+    unlink_key(table, record);
     if (record->kind == KERNEL_OBJECT_TMPFS_DESCRIPTION || record->kind == KERNEL_OBJECT_TMPFS_FIFO_END) {
         // A reaper can run in the broker, which must keep answering workers' requests while
         // they hold the tmpfs lock. Queue the backing references for a worker to release.
@@ -120,12 +146,17 @@ static KernelObjectRecord *new_record(KernelObjectTable *table, const KernelObje
 }
 
 static KernelObjectRecord *find(KernelObjectTable *table, const KernelObjectKey *key) {
-    for (uint32_t index = 1; index < table->records_used; ++index) {
+    if (unique_kind(key->kind)) return NULL;
+    size_t bucket = key_bucket(key->kind, key->key[0], key->key[1]), probes = 0;
+    for (uint32_t index = table->key_heads[bucket]; index; index = table->records[index].next_key) {
         KernelObjectRecord *record = &table->records[index];
-        if ((record->holds || record->inflight) && record->kind == key->kind &&
-            record->key[0] == key->key[0] && record->key[1] == key->key[1])
+        ++probes;
+        if (record->kind == key->kind && record->key[0] == key->key[0] && record->key[1] == key->key[1]) {
+            mm_measure(MM_OBJECT_KEY, table->records_used - 1, probes, 0);
             return record;
+        }
     }
+    mm_measure(MM_OBJECT_KEY, table->records_used - 1, probes, 1);
     return NULL;
 }
 
@@ -141,16 +172,17 @@ int kernel_object_get(KernelObjects *view, const KernelObjectKey *key, KernelObj
     if (key->kind == KERNEL_OBJECT_NONE) return -LINUX_EINVAL;
     KernelObjectTable *table = view->table;
     lock(view);
-    int unkeyed = key->kind == KERNEL_OBJECT_ANONYMOUS || key->kind == KERNEL_OBJECT_TMPFS_DESCRIPTION ||
-                  key->kind == KERNEL_OBJECT_HOST_DESCRIPTION || key->kind == KERNEL_OBJECT_EVENT ||
-                  key->kind == KERNEL_OBJECT_FIFO_END || key->kind == KERNEL_OBJECT_TMPFS_FIFO_END ||
-                  key->kind == KERNEL_OBJECT_NETLINK || key->kind == KERNEL_OBJECT_HOST_FIFO_END ||
-                  key->kind == KERNEL_OBJECT_PTY_END;
+    int unkeyed = unique_kind(key->kind);
     KernelObjectRecord *record = unkeyed ? NULL : find(table, key);
     int made = !record;
     if (made) record = new_record(table, key);
     int error = record ? add_hold(table, (uint32_t)(record - table->records), view->processes->self) : -LINUX_ENFILE;
     if (error && made && record) free_record(table, record);
+    if (!error && made && !unkeyed) {
+        size_t bucket = key_bucket(key->kind, key->key[0], key->key[1]);
+        record->next_key = table->key_heads[bucket];
+        table->key_heads[bucket] = (uint32_t)(record - table->records);
+    }
     if (!error) *out = id_of(table, record);
     unlock(view);
     return error;
@@ -434,15 +466,7 @@ void kernel_objects_process_gone(KernelObjects *view, int32_t pid) {
 
 // ---- The objects a memory maps ------------------------------------------------------------------
 
-// Whether region `index` of `memory` is the first to name its object (each object once).
-static int first_of_object(const GuestMemory *memory, size_t index) {
-    KernelObjectId id = memory->regions[index].object;
-    if (!kernel_object_valid(id)) return 0;
-    for (size_t before = 0; before < index; ++before)
-        if (kernel_object_same(memory->regions[before].object, id)) return 0;
-    return 1;
-}
-
+// Object references are per address space, not per VMA.
 static void mapping_writable(KernelObjects *view, KernelObjectId id, int32_t pid, int writable) {
     lock(view);
     const KernelObjectRecord *record = record_of(view->table, id);
@@ -510,26 +534,14 @@ uint64_t kernel_object_attaches(KernelObjects *view, KernelObjectId id) {
     return count;
 }
 
-void kernel_object_mapping_added(const GuestMemory *memory, KernelObjectId id, unsigned permissions) {
-    if (memory->objects && kernel_object_valid(id) && !(permissions & GUEST_SHARED_NO_WRITE))
-        mapping_writable(memory->objects, id, memory->objects->processes->self, 1);
-}
-
 int kernel_objects_fork(const GuestMemory *memory, int32_t child, int undo) {
     KernelObjects *view = memory->objects;
     if (!view) return 0;
-    for (size_t index = 0; index < memory->region_count; ++index) {
-        // A region of an object the child does not have counts only when another has it too.
-        if (!first_of_object(memory, index)) continue;
-        KernelObjectId id = memory->regions[index].object;
-        int kept = 0, writable = 0;
-        for (size_t other = index; other < memory->region_count && !writable; ++other) {
-            GuestRegion region = memory->regions[other];
-            if (!kernel_object_same(region.object, id) || (region.permissions & GUEST_DONTFORK)) continue;
-            kept = 1;
-            writable = !(region.permissions & GUEST_SHARED_NO_WRITE);
-        }
-        if (!kept) continue;
+    size_t cursor = 0;
+    GuestObjectRefs refs;
+    while (guest_next_object(memory, &cursor, &refs)) {
+        if (!refs.inherited) continue;
+        KernelObjectId id = refs.id;
         int error = kernel_object_hold(view, id, child, undo);
         if (error == -LINUX_ESTALE) continue; // nobody holds it: neither will the child
         if (error && !undo) {
@@ -537,19 +549,11 @@ int kernel_objects_fork(const GuestMemory *memory, int32_t child, int undo) {
             return error;
         }
         if (!undo) {
-            mapping_writable(view, id, child, writable);
+            mapping_writable(view, id, child, refs.inherited_writable != 0);
             fork_attaches(view, id, child);
         }
     }
     return 0;
-}
-
-static int mapped_elsewhere(KernelObjects *view, const GuestMemory *memory, KernelObjectId id);
-
-void kernel_objects_forget(GuestMemory *memory) {
-    for (size_t index = 0; index < memory->region_count; ++index)
-        if (first_of_object(memory, index) && !mapped_elsewhere(memory->objects, memory, memory->regions[index].object))
-            kernel_object_put(memory->objects, memory->regions[index].object);
 }
 
 static void lock_mappings(KernelObjects *view) {
@@ -558,58 +562,145 @@ static void lock_mappings(KernelObjects *view) {
 
 static void unlock_mappings(KernelObjects *view) { atomic_store_explicit(&view->mappings_lock, 0, memory_order_release); }
 
-void kernel_objects_listed(const GuestMemory *memory, KernelObjectId id) {
-    KernelObjects *view = memory->objects;
-    if (!view || !kernel_object_valid(id)) return;
-    lock_mappings(view);
-    size_t at = 0;
-    while (at < view->mapping_count &&
-           !(view->mappings[at].memory == memory && kernel_object_same(view->mappings[at].id, id)))
-        ++at;
-    if (at == view->mapping_count) {
-        if (view->mapping_count == view->mapping_capacity) {
-            size_t capacity = view->mapping_capacity ? 2 * view->mapping_capacity : 16;
-            KernelObjectMapping *grown = realloc(view->mappings, capacity * sizeof(*grown));
-            if (grown) {
-                view->mappings = grown;
-                view->mapping_capacity = capacity;
-            }
-        }
-        // Without room the memory goes unlisted: its last unmap lets go as it did with one memory.
-        if (view->mapping_count < view->mapping_capacity)
-            view->mappings[view->mapping_count++] = (KernelObjectMapping){memory, id};
+// A dense vector and a bucket directory share one allocation. Bucket
+// heads are independent of the item stored at the same index. All
+// memories of an ID share a bucket so the last unmap can check its peers.
+static size_t *mapping_head(KernelObjects *view, KernelObjectId id) {
+    return &view->mappings[id.index & (view->mapping_capacity - 1)].head;
+}
+
+static void link_mapping(KernelObjects *view, size_t i) {
+    KernelObjectMapping *m = &view->mappings[i];
+    size_t *head = mapping_head(view, m->id);
+    m->next = *head;
+    *head = i + 1;
+}
+
+static int grow_mappings(KernelObjects *view) {
+    size_t capacity = view->mapping_capacity ? 2 * view->mapping_capacity : 16;
+    if (capacity > SIZE_MAX / sizeof(*view->mappings)) return 0;
+    KernelObjectMapping *grown = realloc(view->mappings, capacity * sizeof(*grown));
+    if (!grown) return 0;
+    view->mappings = grown;
+    view->mapping_capacity = capacity;
+    for (size_t i = 0; i < capacity; ++i) grown[i].head = 0;
+    for (size_t i = 0; i < view->mapping_count; ++i) link_mapping(view, i);
+    return 1;
+}
+
+static void remove_mapping(KernelObjects *view, size_t *link) {
+    size_t i = *link - 1;
+    KernelObjectMapping *slot = &view->mappings[i];
+    *link = slot->next;
+    size_t last = --view->mapping_count;
+    if (last == i) return;
+    KernelObjectMapping *moved = &view->mappings[last];
+    size_t *from = mapping_head(view, moved->id);
+    while (*from != last + 1) from = &view->mappings[*from - 1].next;
+    *from = i + 1;
+    size_t head = slot->head;
+    *slot = *moved;
+    slot->head = head;
+}
+
+static KernelObjectMapping *mapping_of(KernelObjects *view, const GuestMemory *memory, KernelObjectId id) {
+    if (!view->mapping_capacity) return NULL;
+    for (size_t at = *mapping_head(view, id); at;) {
+        KernelObjectMapping *m = &view->mappings[at - 1];
+        if (m->memory == memory && kernel_object_same(m->id, id)) return m;
+        at = m->next;
     }
+    return NULL;
+}
+
+int kernel_mapping_reserve(const GuestMemory *memory, KernelObjectId id) {
+    KernelObjects *view = memory->objects;
+    int result = 0;
+    lock_mappings(view);
+    if (!mapping_of(view, memory, id)) {
+        if (view->mapping_count + view->mapping_reserved == view->mapping_capacity && !grow_mappings(view)) {
+            result = -LINUX_ENOMEM;
+        } else {
+            ++view->mapping_reserved;
+            result = 1;
+        }
+    }
+    unlock_mappings(view);
+    return result;
+}
+
+static void free_empty_mappings(KernelObjects *view) {
+    if (view->mapping_count || view->mapping_reserved) return;
+    free(view->mappings);
+    view->mappings = NULL;
+    view->mapping_capacity = 0;
+}
+
+void kernel_mapping_finish(const GuestMemory *memory, KernelObjectId id, unsigned permissions,
+                           int reserved, int committed) {
+    KernelObjects *view = memory->objects;
+    int writable = !(permissions & GUEST_SHARED_NO_WRITE);
+    lock_mappings(view);
+    if (reserved) --view->mapping_reserved;
+    if (committed) {
+        // A peer can move slots while the host callback runs, but only
+        // the MM writer for this memory can add or remove this pair.
+        if (reserved) {
+            size_t i = view->mapping_count++;
+            KernelObjectMapping *m = &view->mappings[i];
+            m->memory = memory;
+            m->id = id;
+            m->writable = writable;
+            link_mapping(view, i);
+        } else if (writable) {
+            mapping_of(view, memory, id)->writable = 1;
+        }
+        if (writable) mapping_writable(view, id, view->processes->self, 1);
+    } else free_empty_mappings(view);
     unlock_mappings(view);
 }
 
-// `memory` names `id` no more: whether another memory of the host process still does.
-static int mapped_elsewhere(KernelObjects *view, const GuestMemory *memory, KernelObjectId id) {
+void kernel_object_mapping_added(const GuestMemory *memory, KernelObjectId id, unsigned permissions) {
+    if (memory->objects && kernel_object_valid(id) && !(permissions & GUEST_SHARED_NO_WRITE))
+        mapping_writable(memory->objects, id, memory->objects->processes->self, 1);
+}
+
+static void refresh_mapping(const GuestMemory *memory, GuestObjectRefs refs) {
+    KernelObjects *view = memory->objects;
+    int kept = refs.count != 0, writable = refs.writable != 0;
     lock_mappings(view);
-    int elsewhere = 0;
-    for (size_t at = 0; at < view->mapping_count;) {
-        KernelObjectMapping *mapping = &view->mappings[at];
-        if (!kernel_object_same(mapping->id, id)) {
-            ++at;
-        } else if (mapping->memory == memory) {
-            *mapping = view->mappings[--view->mapping_count];
-        } else {
-            elsewhere = 1;
-            ++at;
+    size_t *remove = NULL;
+    if (view->mapping_capacity) {
+        for (size_t *link = mapping_head(view, refs.id); *link;) {
+            KernelObjectMapping *m = &view->mappings[*link - 1];
+            if (kernel_object_same(m->id, refs.id)) {
+                if (m->memory != memory) {
+                    kept = 1;
+                    writable |= m->writable;
+                } else if (refs.count) m->writable = refs.writable != 0;
+                else remove = link;
+            }
+            link = &m->next;
         }
     }
+    if (remove) {
+        remove_mapping(view, remove);
+        free_empty_mappings(view);
+    }
+    if (kept) mapping_writable(view, refs.id, view->processes->self, writable);
+    else kernel_object_put(view, refs.id);
     unlock_mappings(view);
-    return elsewhere;
+}
+
+void kernel_objects_forget(GuestMemory *memory) {
+    if (!memory->objects) return;
+    size_t cursor = 0;
+    GuestObjectRefs refs;
+    while (guest_next_object(memory, &cursor, &refs))
+        refresh_mapping(memory, (GuestObjectRefs){.id = refs.id});
 }
 
 void kernel_objects_unlisted(GuestMemory *memory, KernelObjectId id) {
     if (!memory->objects || !kernel_object_valid(id)) return;
-    int kept = 0, writable = 0;
-    for (size_t index = 0; index < memory->region_count && !writable; ++index) {
-        GuestRegion region = memory->regions[index];
-        if (!kernel_object_same(region.object, id)) continue;
-        kept = 1;
-        writable = !(region.permissions & GUEST_SHARED_NO_WRITE);
-    }
-    if (kept) mapping_writable(memory->objects, id, memory->objects->processes->self, writable);
-    else if (!mapped_elsewhere(memory->objects, memory, id)) kernel_object_put(memory->objects, id);
+    refresh_mapping(memory, guest_object_refs(memory, id));
 }

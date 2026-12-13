@@ -387,7 +387,7 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
         free(regions);
     } else {
         size_t used = memory->region_count;
-        if (used) memcpy(regions, memory->regions, used * sizeof(*regions));
+        if (used) guest_regions_copy(memory, regions);
         uint64_t next = first;
         for (size_t i = 0; i < count; ++i) {
             const CacheMapping *map = &segments[i].mapping;
@@ -398,8 +398,7 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
                                            .size = map->size, .permissions = guest_permissions(map->init_prot)};
             next = map->address + map->size;
         }
-        free(memory->regions);
-        memory->regions_indexed = 0;
+        guest_regions_dispose(memory);
         memory->regions = regions;
         memory->region_count = used;
         KernelProcess *proc = darwin_guest_process();

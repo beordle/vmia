@@ -998,7 +998,7 @@ void fixed_native_reset(DarwinGuestSpace *space) {
     aarch64_shadow_reset(self->shadow);
     unlock_engine_state();
     for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion r = memory->regions[i];
+        GuestRegion r = *guest_region_at(memory, i);
         if (self->reservation && r.start.value >= memory->fixed_start && r.start.value < memory->fixed_end)
             continue;
         unmap_guest_pages(self, (void *)(uintptr_t)r.start.value, (size_t)r.size);
@@ -1018,10 +1018,7 @@ void fixed_native_reset(DarwinGuestSpace *space) {
                           (size_t)memory->stack.size + memory->page_size);
     }
     kernel_objects_forget(memory);
-    free(memory->regions);
-    memory->regions_indexed = 0;
-    memory->regions = NULL;
-    memory->region_count = 0;
+    guest_regions_dispose(memory);
     memory->stack = (GuestRegion){0};
     memory->fixed_start = 0;
     memory->fixed_end = 0;
@@ -2820,20 +2817,20 @@ static void classify_fault(const GuestMemory *memory, int sig, unsigned esr, uin
     *linux_sig = darwin_darwin_to_linux_sig(sig);
     *code = sig == SIGSEGV ? SEGV_MAPERR_ : sig == SIGBUS ? BUS_ADRERR_ : sig == SIGILL ? ILL_ILLOPC_ : TRAP_BRKPT_;
     if (sig == SIGBUS && (ec == 0x24 || ec == 0x20) && (esr & 0x3fu) != 0x21u &&
-        memory && memory->regions) {
+        memory && memory->region_count) {
         // On macOS XNU ARM64, permission faults on PROT_NONE / PROT_READ mappings deliver
         // SIGBUS instead of Linux's SIGSEGV. Classify against the guest VMA table so
         // protection faults deliver SIGSEGV while true past-EOF file faults stay SIGBUS.
         int is_write = (ec == 0x24) && ((esr & 0x40u) != 0);
         unsigned need = is_write ? GUEST_WRITE : (ec == 0x20 ? GUEST_EXEC : GUEST_READ);
-        const GuestRegion *regs = memory->regions;
         size_t nregs = memory->region_count;
         int matched = 0, perm_denied = 0;
         for (size_t i = 0; i < nregs; ++i) {
-            uint64_t lo = regs[i].start.value;
-            if (guest_addr >= lo && guest_addr - lo < regs[i].size) {
+            const GuestRegion *entry = guest_region_at(memory, i);
+            uint64_t lo = entry->start.value;
+            if (guest_addr >= lo && guest_addr - lo < entry->size) {
                 matched = 1;
-                if ((regs[i].permissions & need) != need) perm_denied = 1;
+                if ((entry->permissions & need) != need) perm_denied = 1;
                 break;
             }
         }
@@ -2872,7 +2869,7 @@ static void safe_point(AArch64ThreadState *arch_state, GuestContext *regs, const
                     (unsigned long long)raised.address, state->fault_host_signal ? (unsigned)state->fault_esr : (unsigned)raised.esr);
             GuestMemory *memory = task->process->memory;
             for (size_t i = 0; i < memory->region_count; ++i) {
-                const GuestRegion *region = &memory->regions[i];
+                const GuestRegion *region = guest_region_at(memory, i);
                 uint64_t start = region->start.value;
                 if (regs->pc - start >= region->size && raised.address - start >= region->size) continue;
                 dprintf(engine.diagnostic_fd, "vmia darwin-fault region=%#llx size=%#llx perm=%x file=%d offset=%#llx\n",

@@ -68,7 +68,7 @@ static int map_fixed_elf(const WindowsLoader *loader, const unsigned char *data,
                          uint64_t hint, GuestAddress *bias) {
     size_t previous_count = image->memory.region_count;
     size_t total = previous_count + plan->region_count;
-    GuestRegion *regions = realloc(image->memory.regions, total * sizeof(*regions));
+    GuestRegion *regions = guest_regions_reserve(&image->memory, total);
     if (!regions) return -LINUX_ENOMEM;
     image->memory.regions_indexed = 0;
     image->memory.regions = regions;
@@ -174,7 +174,7 @@ static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
         return -LINUX_EACCES;
     }
     size_t count = image->memory.region_count;
-    GuestRegion *regions = realloc(image->memory.regions, (count + 1) * sizeof(*regions));
+    GuestRegion *regions = guest_regions_reserve(&image->memory, count + 1);
     if (!regions) {
         windows_guest_free(&image->memory, address, page);
         return -LINUX_ENOMEM;
@@ -258,7 +258,7 @@ int windows_image_exec_overlaps(const KernelProgram *program, const WindowsImage
     }
     for (size_t p = 0; p < 2 && plans[p]; ++p) {
         for (size_t index = 0; index < memory->region_count; ++index)
-            if (plan_overlaps(plans[p], memory->regions[index].start.value, memory->regions[index].size)) return 1;
+            if (plan_overlaps(plans[p], guest_region_at(memory, index)->start.value, guest_region_at(memory, index)->size)) return 1;
     }
     return 0;
 }
@@ -294,7 +294,7 @@ void windows_image_release(WindowsImage *image) {
         elf_plan_destroy(&elf->segments);
     }
     kernel_objects_forget(&image->memory);
-    free(image->memory.regions);
+    guest_regions_dispose(&image->memory);
 }
 
 // ---- File mappings ------------------------------------------------------------------------------
