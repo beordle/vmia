@@ -177,14 +177,56 @@ def check(frames, require_icons=False, require_back_button=False, after_swipe=No
         raise ValueError("\n".join(failures))
 
 
+class GeneralProxy:
+    """Associate bridge descriptions with a specific General proxy, not the topmost item."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self, source=None):
+        self.source = source
+        self.session = self.target = None
+        self.flags = []
+
+    def update(self, message):
+        address = r"(0x[0-9a-fA-F]+)"
+        if message.startswith("Initializing PSGGeneralController."):
+            self.reset()
+        source = re.match(r"Copying toolbarItems from <PSGGeneralController 0x[0-9a-fA-F]+: navItem "
+                          rf"<UINavigationItem: {address}>", message)
+        if source:
+            self.reset(int(source[1], 16))
+        created = re.match(rf"Created UINavigationItemProxySession ObjectIdentifier\({address}\) "
+                           rf"\(from: ObjectIdentifier\({address}\), to: ObjectIdentifier\({address}\)\)", message)
+        if created and int(created[2], 16) == self.source:
+            self.session, self.target = int(created[1], 16), int(created[3], 16)
+            self.flags.clear()
+        ended = re.match(rf"Teardown UINavigationItemProxySession ObjectIdentifier\({address}\)", message)
+        if ended and int(ended[1], 16) == self.session:
+            self.reset()
+        item = re.match(rf"Update Navigation Item for <UINavigationItem: {address}> title='General' (.*)", message)
+        # An interrupted description may end before the flag would be printed.
+        if item and int(item[1], 16) == self.target and "largeTitleDisplayMode=" in item[2]:
+            flag = "listed" if "leftItemsSupplementBackButton" in item[2].split() else "unlisted"
+            if not self.flags or self.flags[-1] != flag:
+                self.flags.append(flag)
+
+    def describe(self):
+        if not self.flags:
+            return ""
+        return (f", General proxy {self.session:#x} to {self.target:#x}, "
+                f"leftItemsSupplementBackButton {' -> '.join(self.flags)}")
+
+
 def general_dispatch(lines, start, end):
     """Trace one isolated tap in a same-day interval, excluding the next action."""
     begin, stop = time.fromisoformat(start), time.fromisoformat(end)
     if begin >= stop:
         raise ValueError("tap interval must end later on the same day")
     record = re.compile(r"(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d+)[+-]\d+ Preferences\[(\d+):\d+\] "
-                        r"\[(Navigation|EventDispatch)\] (.*)")
+                        r"\[(Navigation|EventDispatch|View Controller Bridge)\] (.*)")
     day = active = None
+    proxies = {}
     windows = []
     state = "no exit callback observed"
     for line in lines:
@@ -200,7 +242,11 @@ def general_dispatch(lines, start, end):
         at = time.fromisoformat(stamp)
         if at >= stop:
             continue
-        if category == "Navigation" and message.startswith("PSGGeneralController: "):
+        if category == "View Controller Bridge" and at < begin:
+            if pid not in proxies:
+                proxies[pid] = GeneralProxy()
+            proxies[pid].update(message)
+        elif category == "Navigation" and message.startswith("PSGGeneralController: "):
             if "viewDidAppear:" in message:
                 if at >= begin:
                     raise ValueError("General appeared during the tap interval")
@@ -219,7 +265,9 @@ def general_dispatch(lines, start, end):
                 windows.append((pid, target[1]))
     if not active or windows != [active, active]:
         raise ValueError("expected exactly two dispatches to the visible General window")
-    return f"Preferences[{active[0]}] window {active[1]}: two dispatches, {state}"
+    proxy = proxies.get(active[0])
+    return (f"Preferences[{active[0]}] window {active[1]}: two dispatches, {state}"
+            + (proxy.describe() if proxy else ""))
 
 
 if __name__ == "__main__":

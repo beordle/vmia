@@ -20,6 +20,46 @@ class GeneralDispatchTest(unittest.TestCase):
     def report(self, lines):
         return general_dispatch(lines, "14:15:02", "14:15:04")
 
+    def bridge(self, *messages):
+        prefix = "2026-12-13 14:15:00.050+0800 Preferences[7:7] [View Controller Bridge] "
+        return [prefix + message for message in messages]
+
+    def proxy(self, session):
+        return self.bridge(
+            "Copying toolbarItems from <PSGGeneralController 0x1: navItem <UINavigationItem: 0x2>",
+            f"Created UINavigationItemProxySession ObjectIdentifier({session}) "
+            "(from: ObjectIdentifier(0x0002), to: ObjectIdentifier(0x003)).")
+
+    item = "Update Navigation Item for <UINavigationItem: 0x3> title='General' style=navigator "
+    before = item + "largeTitleDisplayMode=never"
+    after = item + "leftItemsSupplementBackButton largeTitleDisplayMode=never"
+
+    def test_only_updates_for_this_general_proxy_before_tap(self):
+        logs = self.proxy("0x4") + self.bridge(self.before, self.after.replace("0x3", "0x5"),
+                                               self.after.replace("General", "About"))
+        other = self.bridge(self.after)[0].replace("[7:7]", "[8:8]")
+        during = self.bridge(self.after)[0].replace("00.050", "02.400")
+        report = self.report(logs + [other] + self.trace + [during])
+        self.assertIn("General proxy 0x4 to 0x3", report)
+        self.assertTrue(report.endswith("leftItemsSupplementBackButton unlisted"))
+
+    def test_nested_about_does_not_replace_general_proxy(self):
+        logs = self.proxy("0x4") + self.bridge(
+            self.before, "Created UINavigationItemProxySession ObjectIdentifier(0x9) "
+            "(from: ObjectIdentifier(0x6), to: ObjectIdentifier(0x7)).",
+            self.after, "Teardown UINavigationItemProxySession ObjectIdentifier(0x9).", self.after)
+        self.assertTrue(self.report(logs + self.trace).endswith("unlisted -> listed"))
+
+    def test_reused_target_does_not_carry_over_old_state(self):
+        logs = self.proxy("0x4") + self.bridge(self.after, "Teardown UINavigationItemProxySession ObjectIdentifier(0x4).")
+        self.assertNotIn("General proxy", self.report(logs + self.trace))
+        logs += self.proxy("0x5") + self.bridge(self.before)
+        self.assertTrue(self.report(logs + self.trace).endswith("proxy 0x5 to 0x3, leftItemsSupplementBackButton unlisted"))
+
+    def test_incomplete_bridge_is_not_negative_evidence(self):
+        for messages in ([self.item], [self.after, "Initializing PSGGeneralController."]):
+            self.assertNotIn("General proxy", self.report(self.proxy("0x4") + self.bridge(*messages) + self.trace))
+
     def test_later_about_tap_cannot_hide_stuck_return(self):
         report = self.report(self.trace + [self.leave.replace("03.100", "04.000")])
         self.assertIn("no exit callback observed", report)
