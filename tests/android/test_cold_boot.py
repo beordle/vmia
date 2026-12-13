@@ -2,7 +2,7 @@
 import unittest
 
 from boot_perf import boot_timing
-from cold_boot import anr_evidence, process_start_timeouts
+from cold_boot import anr_evidence, guest_health, process_start_timeouts
 
 
 class BootTimingTest(unittest.TestCase):
@@ -51,6 +51,14 @@ I am_kill : [0,1200,com.android.nfc,0,change com.android.nfc]"""
             {"pid": 1026, "process": "android.process.acore"},
             {"pid": 1035, "process": "app:service"}])
         self.assertEqual(anr_evidence({}, guest), {})
+
+    def test_strict_boot_health(self):
+        self.assertFalse(any(guest_health({"system_server_wtf": 2}, "I am_wtf : warning").values()))
+        for tags, log in [({"system_app_crash": 1}, ""), ({"system_server_watchdog": 1}, ""),
+                          ({}, "I am_process_start_timeout: [0,501,10071,app]"),
+                          ({}, "E AndroidRuntime: FATAL EXCEPTION: main"),
+                          ({}, "I am_crash : [0,500,com.android.systemui]")]:
+            self.assertTrue(any(guest_health(tags, log).values()))
 
     def test_package_change_is_not_an_anr(self):
         self.assertEqual(anr_evidence({"system_server_wtf": 3},
