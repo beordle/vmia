@@ -934,7 +934,14 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, S
             }
             // Keep pack runs outside the optional cold blob. Lazy readers skip that blob
             // using its TOC, but must install these local bytes before protecting memory.
+#ifdef VMIA_HANDOFF_PROFILE
+            long long matching = !zero && run_cap_pages ? host_clock_monotonic_ns() : 0;
+#endif
             size_t offset = !zero && run_cap_pages ? kernel_imagefs_match_page(image, contents, page) : 0;
+#ifdef VMIA_HANDOFF_PROFILE
+            if (matching) save->match_ns += host_clock_monotonic_ns() - matching;
+            if (offset) save->matched_bytes += page;
+#endif
             if (pack_length && (!offset || offset != pack_offset + pack_length)) {
                 put_pack_run(main_stream, pack_start, pack_offset, pack_length);
                 pack_length = 0;
@@ -957,8 +964,15 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, S
                 if (run_pages && (zero || run_pages == run_cap_pages || address + page == region.start.value + region.size)) {
                     size_t raw_len = (size_t)(run_pages * page);
                     size_t comp_len = 0;
-                    if (snapshot_lz4_compress(run_buf, raw_len, comp_buf, raw_len, &comp_len) == 0 &&
-                        comp_len + 16 < raw_len) {
+#ifdef VMIA_HANDOFF_PROFILE
+                    long long compressing = host_clock_monotonic_ns();
+#endif
+                    int encoded = snapshot_lz4_compress(run_buf, raw_len, comp_buf, raw_len, &comp_len);
+#ifdef VMIA_HANDOFF_PROFILE
+                    save->compress_ns += host_clock_monotonic_ns() - compressing;
+                    save->compressed_input += raw_len;
+#endif
+                    if (encoded == 0 && comp_len + 16 < raw_len) {
                         begin_section(out, SNAPSHOT_PAGES_COMPRESSED);
                         snapshot_put_u64(out, run_start);
                         snapshot_put_u32(out, (uint32_t)raw_len);
@@ -1933,7 +1947,10 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
 #endif
     if (!error) error = put_memory_pages(save, out, &memory_plan, base_refs_ptr);
 #ifdef VMIA_HANDOFF_PROFILE
+    const KernelSnapshotSave *metrics = &memory_plan.tier_save;
     fprintf(stderr, "handoff pages %lld %lld\n", page_start, (long long)host_clock_monotonic_ns());
+    fprintf(stderr, "handoff encoding %lld %lld %lld %lld %lld\n", page_start, metrics->match_ns,
+            metrics->compress_ns, metrics->matched_bytes, metrics->compressed_input);
 #endif
     memory_plan_destroy(&memory_plan);
     if (!error) error = snapshot_writer_finish(out);

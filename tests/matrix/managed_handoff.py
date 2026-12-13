@@ -142,6 +142,9 @@ def exercise(work, vmia, pack):
         require(timing["snapshot_bytes"] == (store / (snapshot[0] + ".snap")).stat().st_size, "wrong cut size")
         require(timing["request_to_grant_ms"] >= timing["received_to_grant_ms"] >=
                 timing["stage_to_ready_ms"] + timing["ready_to_grant_ms"] >= 0, "invalid handoff timing")
+        require(timing["request_ns"] <= timing["retire_ns"] <= timing["witness_ns"] <= timing["grant_ns"]
+                and timing["exit_polls"] >= 0 and timing["exit_wait_ms"] ==
+                (timing["witness_ns"] - timing["retire_ns"]) // 1_000_000, "invalid exit timing")
         print("managed handoff: aborted standby, source resumed, two transfers, one continuous counter")
 
 
