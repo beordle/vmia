@@ -96,6 +96,9 @@ def smoke(package, target, version_line, work):
                    check=True, timeout=90)
     subprocess.run([sys.executable, ROOT / "tests/matrix/counter_migrate.py", "local",
                     vmia, guest_root, "shadow", "shadow"], check=True, timeout=90)
+    if target == "linux-x86_64":
+        subprocess.run([sys.executable, ROOT / "examples/coding-agent/run.py", "all", "--vmia", vmia],
+                       check=True, timeout=300)
 
 
 def main():

@@ -41,8 +41,9 @@
 #    (tools/check_globals.sh), and gdb and lldb debug guests through --debug gdb=PORT
 #    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped); and the
 #    by-hand migration between hosts (tests/migrate/hosts.sh) freezes and restores its guests with
-#    this worker on both sides, as a Mac carries them to and from the Rosetta worker. Skipped on
-#    other machines.
+#    this worker on both sides, as a Mac carries them to and from the Rosetta worker.
+#    examples/coding-agent runs checkpoint and TCP post-copy against native Python.
+#    Skipped on other machines.
 # V  vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
 #    (tests/wasm/run.sh), each again recording a profile and again with the image of code made ahead
@@ -276,6 +277,7 @@ runtime/tools/wasm_sdk.py           VH
 tests/release/*wasm_sdk*            V
 tests/release/*distribution.py      V
 tests/release/check_snapshot_refs.py V
+tests/release/verify_archive.py     L
 runtime/tools/collect_notices.py    VH
 runtime/tools/release_notices.txt   VH
 LICENSES/*                          VH
@@ -330,6 +332,7 @@ tests/linux/known_failures.sh       LS
 tests/linux/*                       LK
 tests/leak/*                        K
 tests/net/*                         LN
+examples/coding-agent/*             L
 tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
@@ -728,6 +731,9 @@ check_L() {
                  sh "$runtime/../tests/migrate/hosts.sh" restore "$out/L/vmia" "$out/L/hosts"; } >"$out/L.hosts.log" 2>&1; then
             sed 's/^/    /' "$out/L.hosts.log" | tail -n 40
             fail L "migration between hosts, by hand (tests/migrate/hosts.sh)"
+        elif ! python3 "$runtime/../examples/coding-agent/run.py" all --vmia "$out/L/vmia" >"$out/L.agent.log" 2>&1; then
+            sed 's/^/    /' "$out/L.agent.log" | tail -n 40
+            fail L "coding agent checkpoint and TCP post-copy"
         elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
             echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L

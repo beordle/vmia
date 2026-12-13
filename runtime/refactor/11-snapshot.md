@@ -650,3 +650,18 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 POSIX 多进程采集由每个 peer 创建可寻址的私有流，再将描述符交给 broker。
 Linux worker 用匿名 memfd，避免依赖宿主临时目录的写权限。Darwin 仍用 tmpfile。
 Linux 验证入口为 `tests/snapshot-lazy/run_linux_qemu.sh`。
+
+## 编程 Agent 的执行连续性
+
+`examples/coding-agent/run.py` 在 Linux x86-64 上用宿主 CPython 运行一份独立的
+运费修复任务，记录原生事件顺序和补丁字节。每次执行在进程内生成会话标识，
+只在起止事件中输出。快照前后标识必须一致，拼接的事件必须与原生结果相符，
+写入补丁的事件只能出现一次。回归测试在候选代码上运行，不依赖外部模型。
+
+文件路径在提案完成、尚未批准时执行 `snapshot --exit`，确认源退出且代码未改，
+再放行并恢复。迁移路径在补丁写入且首批订单校验完成后截取运行中的解释器，
+等回环 TCP 页服务器就绪、源退出，目标用 `restore --lazy` 完成剩余计算。
+两端使用相同的只读 Python 根和可写临时工作区。快照不代替文件同步。
+
+检查 L 和 Linux x86-64 发布包预检运行这两个场景。这里只覆盖本机的两个实例，
+不验证跨物理机、跨平台、连接迁移、停机时长或外部服务的事务语义。

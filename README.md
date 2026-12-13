@@ -118,6 +118,21 @@ For offline use, replace the `pull default` line with
 
 </details>
 
+### 3. Resume a coding agent
+
+On Linux x86-64 with system Python 3.12 and `ldd`, try the
+[coding agent](examples/coding-agent/README.md) with the CLI built above.
+It fixes a shipping fee bug, pauses for approval before writing the patch,
+then checks the result against an uninterrupted native run.
+
+```sh
+python3 examples/coding-agent/run.py checkpoint --review --vmia dist/native/vmia
+python3 examples/coding-agent/run.py migrate --vmia dist/native/vmia
+```
+
+The second command moves the running verification loop between local instances
+using TCP post-copy. Both examples work offline without model credentials.
+
 ### Moving between hosts
 
 Cross-host restore is **experimental**. For example, the [migration tests](tests/matrix/cross_os_migrate.sh)
