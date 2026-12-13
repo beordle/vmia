@@ -1,0 +1,105 @@
+# What the public export leaves out (runtime/tools/release/export_public.sh).
+# The findings behind each line are in docs/launch/release-audit.md.
+#
+# Syntax, one entry a line; '#' starts a comment, blank lines are ignored:
+#
+#   PATTERN               left out of every export
+#   pending: PATTERN      left out only with --with-pending: it belongs out of the public tree, but
+#                         leaving it out today breaks check_layout.sh or a build until the code
+#                         changes the audit lists are made (release-audit.md, section 3)
+#   deny-text: REGEX      after the export, no text file of the exported tree may match this
+#                         extended regular expression (grep -E); a hit is reported, and fails the
+#                         export with --strict
+#
+# PATTERN is a path relative to the repository's top. "DIR/" is the directory and all below it;
+# "*" matches within one path component, "**" across components. Every PATTERN must match at
+# least one tracked file, so a stale line shows up instead of passing in silence.
+
+# --- 0. The release tooling and the audit itself (internal review material) -----------------------
+docs/launch/
+runtime/tools/release/
+
+# --- 1. Session and handoff notes, not product documentation --------------------------------------
+# Experiment handoff of the Mach-O guest: a personal home path, an internal branch, a third-party
+# company's internal security daemon, unreleased commit hashes.
+runtime/DARWIN_HANDOFF.md
+
+# --- 2. Private CI infrastructure ------------------------------------------------------------------
+# Self-hosted runner policy pinned to the private repository's numeric ID, the maintainer's
+# account ID and `repository.private == true`; every workflow runs on [self-hosted, ..., vmia]
+# runners shared with other projects. A public repository must not offer them to pull requests.
+.github/runner/
+.github/workflows/
+.github/actionlint.yaml
+.github/actions/setup-moon-zig/
+tests/release/runner_policy.py
+
+# --- 3. The Mach-O guest (Darwin userland as a guest: launchd, WindowServer, iOS Simulator UI) -----
+# Files that nothing outside the Mach-O guest itself builds or runs (no script, manifest or check
+# names them): dropping them needs no code change.
+tests/elf-runtime/darwin_boot_metal.sh
+tests/elf-runtime/fixtures/darwin_boot_metal.m
+tests/elf-runtime/fixtures/darwin_bootstrap_child.c
+tests/elf-runtime/fixtures/darwin_exec_parent.c
+tests/elf-runtime/fixtures/darwin_file_flags_child.c
+tests/elf-runtime/fixtures/darwin_launchd_parent.c
+tests/elf-runtime/fixtures/darwin_libsystem_child.c
+tests/elf-runtime/fixtures/darwin_mach_child.c
+tests/elf-runtime/fixtures/darwin_pipe_child.S
+tests/elf-runtime/fixtures/darwin_sandbox_map_child.c
+tests/elf-runtime/fixtures/darwin_sandbox_namespace_child.c
+tests/elf-runtime/fixtures/darwin_screens_child.c
+tests/elf-runtime/fixtures/darwin_session_child.c
+tests/elf-runtime/fixtures/darwin_sysctl_child.c
+tests/elf-runtime/fixtures/darwin_windowserver_child.c
+tests/elf-runtime/fixtures/darwin_workqueue_child.c
+tests/elf-runtime/fixtures/ios_framebuffer.m
+tests/perf/darwin_engine.py
+tests/perf/darwin_metadata.c
+tests/perf/darwin_metadata.py
+
+# The rest of the Mach-O guest. Each is still named by runtime/sources.txt, by check I of
+# runtime/tools/check_build.sh, by tests/elf-runtime/suite.py, by layout_known.txt or
+# environment_known.txt, or compiled into every host through core/: see the audit, section 3.
+pending: runtime/abi/darwin/
+pending: runtime/core/task/darwin_*
+pending: runtime/guest/darwin/
+pending: runtime/host/darwin/boot_ios.*
+pending: runtime/host/darwin/shared_cache.*
+pending: runtime/host/darwin/guest_services.*
+pending: runtime/host/darwin/vp_store.*
+pending: runtime/host/darwin/gpu_server.c
+pending: runtime/host/darwin/gpu_proxy.c
+pending: runtime/host/darwin/gpu_ipc.h
+pending: runtime/host/darwin/gpu_metal.*
+pending: runtime/host/darwin/darwin_trace.*
+pending: runtime/host/darwin/darwin_display.*
+pending: runtime/tools/vtrace_darwin/
+# Unit tests of Mach-O guest code that stays compiled into core/ until it moves out: kept with the
+# code (tests/core/run.sh builds every file of core/ and abi/ and runs every test_*.c it finds).
+pending: tests/core/test_darwin_*.c
+pending: tests/elf-runtime/darwin_*
+pending: tests/elf-runtime/test_darwin_*
+pending: tests/elf-runtime/ios_*
+pending: tests/elf-runtime/test_ios_*
+pending: tests/elf-runtime/claude_desktop_frame.py
+pending: tests/elf-runtime/fixtures/darwin_*
+pending: tests/elf-runtime/fixtures/ios_*
+pending: tests/elf-runtime/fixtures/raw_darwin_aarch64.S
+pending: tests/perf/darwin_*
+pending: tests/perf/test_darwin_*
+
+# --- 4. Text that must not reach the public tree --------------------------------------------------
+# Personal home directories with a tool's state directory in them.
+deny-text: /Users/[A-Za-z0-9._-]+/\.(codex|claude|cursor|ssh|aws|config)/
+deny-text: /home/[A-Za-z0-9._-]+/\.(codex|claude|cursor|ssh|aws|config)/
+# A third-party company's internal endpoint agent, seen on a developer's own Mac.
+deny-text: com\.tencent\.iOA
+# Private keys and well-known token shapes (Mbed TLS's PEM header constants are excluded below by
+# the scan itself: it skips runtime/third_party/ and tests/external/).
+deny-text: -----BEGIN [A-Z ]*PRIVATE KEY-----
+deny-text: (ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|sk-ant-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}
+# The private CI's guard values.
+deny-text: 1494010421|actor_id == '2276098'
+# Branch names of the private repository.
+deny-text: (origin/)?(claude|codex)/[a-z0-9][a-z0-9-]*-[a-z0-9]{6}\b|codex/darwin-abi-experiment
