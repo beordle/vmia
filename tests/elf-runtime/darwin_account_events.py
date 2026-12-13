@@ -31,6 +31,8 @@ def check_events(lines):
             continue
         if "Failed creating new AKS verifier" in fmt:
             failure = "opendirectoryd could not create the AKS verifier"
+        elif "Failed" in fmt and "SEP credential" in fmt:
+            failure = "opendirectoryd failed to set the SEP credential"
         elif "Failed creating first unlock record" in fmt:
             failure = "opendirectoryd could not create the first unlock record"
         elif "Change password failed" in fmt:
@@ -51,7 +53,7 @@ def main():
         parser.error("Expected a positive duration and a live guest control socket")
     predicate = ('process == "opendirectoryd" AND (eventMessage CONTAINS "ODNodeCreateRecord" OR '
                  'eventMessage CONTAINS "ODRecordChangePassword" OR eventMessage CONTAINS "Failed creating" OR '
-                 'eventMessage CONTAINS "Change password failed")')
+                 'eventMessage CONTAINS "SEP credential" OR eventMessage CONTAINS "Change password failed")')
     cmd = [args.vm, "exec-darwin", args.control, "/usr/bin/log", "stream", "--style", "ndjson",
            "--level", "info", "--timeout", str(args.seconds), "--predicate", predicate]
     try:

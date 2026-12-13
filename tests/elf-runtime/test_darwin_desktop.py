@@ -45,6 +45,14 @@ class AccountEventTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, stage):
                 setup.check_events([self.create, self.change, self.event(message)])
 
+    def test_sep_failure_without_verifier_diagnostic(self):
+        failed = "Failed to add or update SEP credential for %@"
+        setup.check_events([self.create, self.change, self.event("Adding SEP credential for %@"),
+                            self.event(failed, "other")])
+        with self.assertRaisesRegex(RuntimeError, "SEP credential") as caught:
+            setup.check_events([self.create, self.change, self.event(failed)])
+        self.assertNotIn("private test data", str(caught.exception))
+
     def test_only_guest_directory_templates_in_order(self):
         setup.check_events(["header", "null", self.failure, self.create, self.change,
                             self.event("Change password failed with %d", "other"), "footer"])

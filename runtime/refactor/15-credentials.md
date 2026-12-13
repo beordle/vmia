@@ -360,6 +360,12 @@ failed log stream are inconclusive and return a nonzero exit code. A clean
 observation cannot establish successful authentication or a graphical login.
 The desktop probe checks the login UI and the GUI domain separately.
 
+A failed SEP credential update can occur without a visible AKS verifier
+message. Include SEP credential events in the guest stream and require both
+the failure marker and the credential label in the same format string.
+Progress messages and other processes do not count. The isolated SEP failure
+is covered by a synthetic test. A live guest showed both failures together.
+
 Check I exercises the parser using synthetic events. The live check depends
 on the macOS log formats and a single setup operation in the observation
 window. Concurrent account changes, different OS releases, missing failure
