@@ -6,6 +6,21 @@
 #include "core/task/task.h"
 
 #include <windows.h>
+#include <psapi.h>
+
+static uint64_t time_ns(FILETIME time) {
+    return ((uint64_t)time.dwHighDateTime << 32 | time.dwLowDateTime) * 100;
+}
+
+int windows_sample_worker(KernelProcessTable *table, void *process, uint32_t host, uint64_t *committed) {
+    PROCESS_MEMORY_COUNTERS_EX counters = {.cb = sizeof(counters)};
+    if (!GetProcessMemoryInfo(process, (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters))) return 0;
+    if (committed) *committed += counters.PrivateUsage;
+    FILETIME created, exited, kernel, user;
+    if (GetProcessTimes(process, &created, &exited, &kernel, &user))
+        kernel_ptable_sample_worker(table, host, time_ns(user), time_ns(kernel), counters.WorkingSetSize);
+    return 1;
+}
 
 // A FILETIME span (100 ns units) as a timeval.
 static KernelTimeval timeval_of(FILETIME time) {

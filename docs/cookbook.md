@@ -64,7 +64,9 @@ On Windows, Top shows the current VMIA instance. Allow a second for the first CP
 - Used memory is the workers' private committed memory. Total is the host's physical RAM as a reference. Free is the difference, so it can overstate what Windows can allocate. Check Task Manager for host memory pressure.
 - Load averages track runnable guest tasks over 1, 5 and 15 minutes. The history starts over with a new broker, including after migration.
 
-These figures describe the summary lines. Individual process CPU and resident memory columns still have limited accuracy on Windows.
+Run `top -d 1` and wait for the second refresh to compare processes. In the default Windows worker mode, each process row uses the CPU time of its worker, including its threads. Alpine's BusyBox Top shows `VSZ` and `%VSZ`. These measure guest virtual mappings, including the initial stack. Reserving address space can increase VSZ without using RAM.
+
+For resident memory, read `VmRSS` in `/proc/<pid>/status`. It measures the Windows worker's working set, including the translator, runtime and shared pages. It may exceed guest VSZ. Adding up working sets can count shared pages more than once. The summary uses private committed memory instead. The experimental shared-worker mode reports guest VSZ only, since a worker's CPU and working set cannot be assigned to each guest process independently.
 
 #### Work with a Windows project
 

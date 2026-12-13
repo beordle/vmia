@@ -840,7 +840,13 @@ static int task_entries(const KernelProcFs *fs, const Target *target, KernelDirE
 // ---- KernelFsOps ------------------------------------------------------------------------------
 
 // A link of another process that the table cannot answer, or a link or directory of its memory.
-static int forbidden(const Target *target, int entry) { return process_entries[entry].own && !target->own; }
+static int forbidden(const Target *target, int entry) {
+    if (target->own) return 0;
+    // Hosts without publication cannot supply another live process's statm.
+    if (process_entries[entry].what == FILE_STATM)
+        return !target->view.process.mapped_bytes && target->view.process.state != KERNEL_PID_ZOMBIE;
+    return process_entries[entry].own;
+}
 
 // fdinfo identifies a slot in this process's table. Its open file holds no reference to
 // the description in that slot. Even an unread fdinfo sees what next occupies the slot.

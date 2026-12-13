@@ -273,14 +273,36 @@ void kernel_ptable_mappings(KernelProcessTable *table, int32_t pid, uint64_t byt
     unlock(table);
 }
 
+static uint32_t host_bucket(int64_t host) {
+    return (uint32_t)(((uint64_t)host * UINT64_C(0x9e3779b97f4a7c15)) >> 53) & 2047u;
+}
+
+static int sampled_worker(const KernelPidRecord *p, int64_t host) {
+    return p->kind == KERNEL_PID_PROCESS && p->host == host && p->dedicated_worker &&
+           (p->state == KERNEL_PID_RUNNING || p->state == KERNEL_PID_STOPPED) &&
+           !p->exiting && !(p->flags & KERNEL_PID_HOST_GONE);
+}
+
 void kernel_ptable_sample_worker(KernelProcessTable *table, int64_t host, uint64_t user_ns,
                                  uint64_t system_ns, uint64_t resident_bytes) {
     if (!host || !kernel_ptable_try_lock_word(table, &table->records->lock)) return;
-    int32_t pid = kernel_ptable_pid_of_host(table, host);
-    KernelPidRecord *p = live_process(table->records, pid);
-    // A vfork child can temporarily name this same host. Never give it its
-    // parent's counters or advance the final sample after exit.
-    if (p && p->host == host && p->dedicated_worker && !(p->flags & KERNEL_PID_HOST_GONE)) {
+    // A vfork child or an unreaped zombie can name the same host ID.
+    // Revalidate even a cached slot. A cold lookup uses only bounded indices.
+    KernelPidTable *records = table->records;
+    uint32_t *hint = &records->host_index[host_bucket(host)];
+    uint32_t slot = __atomic_load_n(hint, __ATOMIC_RELAXED);
+    KernelPidRecord *p = slot && slot <= KERNEL_PID_SLOTS ? &records->records[slot - 1] : NULL;
+    if (!p || !sampled_worker(p, host)) {
+        p = NULL;
+        unsigned used = used_slots(records);
+        for (unsigned i = 0; i < used && i < KERNEL_PID_SLOTS; ++i) {
+            if (!sampled_worker(&records->records[i], host)) continue;
+            p = &records->records[i];
+            __atomic_store_n(hint, i + 1, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+    if (p) {
         if (p->user_ns < user_ns) p->user_ns = user_ns;
         if (p->system_ns < system_ns) p->system_ns = system_ns;
         p->resident_bytes = resident_bytes;
@@ -3211,7 +3233,7 @@ int kernel_ptable_view(KernelProcessTable *table, int32_t id, KernelPidView *out
 
 int32_t kernel_ptable_pid_of_host(const KernelProcessTable *table, int64_t host) {
     if (!table || !host) return 0;
-    const uint32_t bucket = (uint32_t)(((uint64_t)host * UINT64_C(0x9e3779b97f4a7c15)) >> 53) & 2047u;
+    const uint32_t bucket = host_bucket(host);
     const uint32_t hint = __atomic_load_n(&table->records->host_index[bucket], __ATOMIC_RELAXED);
     if (hint > 0 && hint <= KERNEL_PID_SLOTS) {
         const KernelPidRecord *record = &table->records->records[hint - 1];

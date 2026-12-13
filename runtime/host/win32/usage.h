@@ -9,4 +9,9 @@
 // Linux's counters: they stay 0.
 int windows_usage(struct KernelTask *task, int who, KernelRusage *out);
 
+struct KernelProcessTable;
+// Publish one worker's CPU and working set and optionally add its private
+// commit to the instance total. The caller holds the process handle.
+int windows_sample_worker(struct KernelProcessTable *table, void *process, uint32_t host, uint64_t *committed);
+
 #endif

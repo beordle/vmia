@@ -96,6 +96,39 @@ static void check_usage(void) {
     free(records);
 }
 
+static void check_worker_usage(void) {
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 1, 0, SIGCHLD_, 10, 0, NULL), 1);
+    CHECK_EQ(kernel_ptable_add_process(&table, 2, 1, SIGCHLD_, 20, 0, NULL), 2);
+    kernel_ptable_mappings(&table, 2, 98304, 1);
+    kernel_ptable_sample_worker(&table, 20, 31, 7, 8192);
+    kernel_ptable_sample_worker(&table, 20, 21, 5, 4096);
+    KernelPidRecord p;
+    CHECK_EQ(kernel_ptable_get(&table, 2, &p), 0);
+    CHECK_EQ(p.user_ns, 31);
+    CHECK_EQ(p.system_ns, 7);
+    CHECK_EQ(p.resident_bytes, 4096);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 20, EXITED_0, 32, 7, NULL, NULL), 2);
+    // Host PID reused before the parent reaps its zombie. The cached slot
+    // still names the old process. Shared and exiting workers are skipped.
+    CHECK_EQ(kernel_ptable_add_process(&table, 3, 1, SIGCHLD_, 20, 0, NULL), 3);
+    kernel_ptable_mappings(&table, 3, 32768, 0);
+    kernel_ptable_sample_worker(&table, 20, 99, 88, 777);
+    CHECK_EQ(kernel_ptable_get(&table, 3, &p), 0);
+    CHECK_EQ(p.user_ns, 0);
+    kernel_ptable_mappings(&table, 3, 32768, 1);
+    kernel_ptable_sample_worker(&table, 20, 3, 2, 16384);
+    kernel_ptable_begin_exit(&table, 3);
+    kernel_ptable_sample_worker(&table, 20, 87, 65, 4096);
+    CHECK_EQ(kernel_ptable_get(&table, 3, &p), 0);
+    CHECK_EQ(p.user_ns, 3);
+    CHECK_EQ(p.resident_bytes, 16384);
+    CHECK_EQ(kernel_ptable_get(&table, 2, &p), 0);
+    CHECK_EQ(p.user_ns, 32);
+    free(records);
+}
+
 static void check_allocation(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, NULL);
@@ -1332,6 +1365,7 @@ static void check_watch_ready(void) {
 int main(void) {
     check_watch_ready();
     check_usage();
+    check_worker_usage();
     check_allocation();
     check_reaped_status();
     check_exit_and_wait();

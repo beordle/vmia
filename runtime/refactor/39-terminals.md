@@ -269,4 +269,20 @@ Windows 的 exec 客户端可以来自另一个控制台。terminal.c 将控制�
   停止、睡眠和已退出的线程不计入负载，未单独统计 Linux 不可中断的 I/O 等待。
   当前任务数在读取时统计。反复读取不影响平均值。`sysinfo` 共用负载、内存与任务统计。
 
-这些改动只针对汇总行。每个 PID 的 CPU 时间和驻留内存仍有局限。
+### Windows 进程行
+
+默认每个 guest 进程有独立的 Windows worker。worker 进入程序时发布首份读数。
+broker 复用每秒查询的工作集大小，另查一次 GetProcessTimes，包含已退出线程的 CPU 时间。
+它持有进程句柄，按 host ID 查找仍存活的独占 worker，命中缓存也核对记录。
+等待回收的僵尸、正在退出的进程、共享父进程的 vfork 子进程都不接收采样。
+实验性的多进程共用 worker 模式只发布各自的虚拟大小。这里没有逐线程 CPU 拆分。
+
+BusyBox top 默认列出 VSZ 和 %VSZ，来自 guest 映射总大小（含独立的初始栈）。
+在地址空间写锁内发布，映射或解除映射后重新计算。没有大小变化的权限调整沿用已有值。
+`/proc/PID/stat`、`status`、`statm` 分别按字节和页、KiB、页输出。
+RSS 取 worker 的 Windows 工作集，包含运行时、翻译器和共享页，可能大于 guest VSZ。
+不逐页扫描，也不把各行 RSS 相加当作实例私有提交量。statm 的共享页等其他分类尚未拆分。
+
+`tests/release/process_usage.py` 在原生 Linux 和 Windows 上的 guest 中检查父子进程的 CPU 差异，
+以及触碰和释放 48 MiB 映射时的 VSZ、RSS 变化。Windows 预检还用 busybox yes 检查
+top 连续刷新时的进程行。核心测试覆盖只读线程视图、进程退出和宿主 PID 复用。

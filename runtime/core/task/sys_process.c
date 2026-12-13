@@ -30,11 +30,12 @@ KernelProcessTable *kernel_process_table(const KernelProcess *process) {
 
 void kernel_process_publish_memory(KernelProcess *process, int dedicated) {
     KernelProcessTable *table = kernel_process_table(process);
-    const GuestMemory *memory = process->memory;
-    if (!table || !memory || process->shared_locks) return;
+    GuestMemory *memory = process->memory;
+    if (!table || !memory || process->shared_locks || memory->size_published_to == process->pid) return;
     uint64_t bytes = memory->stack.size;
     for (size_t i = 0; i < memory->region_count; ++i) bytes += memory->regions[i].size;
     kernel_ptable_mappings(table, process->pid, bytes, dedicated);
+    memory->size_published_to = process->pid;
 }
 
 void kernel_task_name_after(KernelTask *task, const KernelExec *program) {

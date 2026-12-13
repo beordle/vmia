@@ -1540,7 +1540,13 @@ static int start_engine(WorkerProcess *self) {
 
 // Runs the guest on the first thread, from the registers it was given. Never returns.
 static int enter_guest(void) {
-    kernel_process_publish_memory(active->guest.task.process, !worker.multi);
+    KernelTask *task = &active->guest.task;
+    // Restored siblings may already be running.
+    kernel_lock_acquire(task, KSYS_LOCK_MM_WRITE);
+    kernel_process_publish_memory(task->process, !worker.multi);
+    kernel_lock_release(task);
+    if (!worker.multi)
+        windows_sample_worker(&worker.instance.local.processes, GetCurrentProcess(), GetCurrentProcessId(), NULL);
     engine->run(active->engine);
 }
 

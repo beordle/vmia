@@ -81,6 +81,9 @@ typedef struct GuestMemory {
     // Optional host page-reclaim/swap pager (e.g. ESP32 ZRAM-LZ4 + Flash swap), NULL on desktop.
     const struct GuestSwapOps *swap;
     void *swap_context;
+    // PID whose process table entry has this address space's current size.
+    // Map/unmap clears it. Permission-only changes leave the size alone.
+    int32_t size_published_to;
 } GuestMemory;
 
 typedef struct GuestSwapOps {

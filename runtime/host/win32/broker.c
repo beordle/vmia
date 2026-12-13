@@ -1,4 +1,5 @@
 #include "broker.h"
+#include "usage.h"
 #include "mount_io.h"
 #include "audio.h"
 #include "audio_devices.h"
@@ -17,7 +18,6 @@
 
 #include <bcrypt.h>
 #include <sddl.h>
-#include <psapi.h>
 #include <securityappcontainer.h>
 #include <winsock2.h>
 
@@ -186,15 +186,9 @@ static void sample_job(ULONGLONG now) {
                                 .capacity = memory.ullTotalPhys};
     AcquireSRWLockShared(&broker.lock);
     for (size_t i = 0; i < broker.count; ++i) {
-        PROCESS_MEMORY_COUNTERS_EX counters = {.cb = sizeof(counters)};
         HANDLE process = broker.members[i].process;
-        if (GetProcessMemoryInfo(process, (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters))) {
-            sample.committed += counters.PrivateUsage;
-            FILETIME created, exited, kernel, user;
-            if (GetProcessTimes(process, &created, &exited, &kernel, &user))
-                kernel_ptable_sample_worker(&broker.instance.processes, broker.members[i].pid,
-                                            time_ns(user), time_ns(kernel), counters.WorkingSetSize);
-        } else if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
+        if (!windows_sample_worker(&broker.instance.processes, process, broker.members[i].pid, &sample.committed) &&
+            WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
             // Keep the last complete sample if a live member could not be read.
             ReleaseSRWLockShared(&broker.lock);
             return;

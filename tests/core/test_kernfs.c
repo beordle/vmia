@@ -351,8 +351,6 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK(!error && strstr(buffer, "VmSize:\t48 kB\nVmRSS:\t20 kB\n"));
     read_path(table, "/proc/43/statm", buffer, sizeof(buffer), &error);
     CHECK(!error && !strcmp(buffer, "12 5 0 0 0 0 0\n"));
-    read_path(table, "/proc/43/task/44/statm", buffer, sizeof(buffer), &error);
-    CHECK(!error && !strcmp(buffer, "12 5 0 0 0 0 0\n"));
     read_path(table, "/proc/43/cmdline", buffer, sizeof(buffer), &error);
     CHECK(!error && !memcmp(buffer, "sleep\0" "30\0", 9));
     read_path(table, "/proc/43/comm", buffer, sizeof(buffer), &error);
@@ -381,6 +379,9 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     snprintf(expected, sizeof(expected), " . .. 43 %d", thread);
     CHECK(!strcmp(buffer, expected));
     char path[64];
+    snprintf(path, sizeof(path), "/proc/43/task/%d/statm", thread);
+    read_path(table, path, buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "12 5 0 0 0 0 0\n"));
     snprintf(path, sizeof(path), "/proc/43/task/%d/stat", thread);
     read_path(table, path, buffer, sizeof(buffer), &error);
     snprintf(expected, sizeof(expected), "%d (sleep) R 42 ", thread);

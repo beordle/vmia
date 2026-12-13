@@ -154,9 +154,14 @@ $usage | & $vmia shell -i -- python3 -
 if ($LASTEXITCODE) { throw 'Instance accounting failed' }
 Get-Content -Raw (Join-Path $PSScriptRoot 'process_usage.py') | & $vmia shell -i -- python3 -
 if ($LASTEXITCODE) { throw 'Per-process accounting failed' }
-$summary = & $vmia shell -- /bin/busybox top -b -d 1 -n 2
+# Exercise BusyBox's own interval calculation, not just its input files.
+$summary = & $vmia shell -- /bin/sh -c '/bin/busybox yes >/dev/null & pid=$!; /bin/busybox top -b -d 1 -n 3; rc=$?; kill "$pid"; wait "$pid" 2>/dev/null; exit "$rc"'
 if ($LASTEXITCODE) { throw 'Batch top failed' }
-$summary | Select-Object -First 12
+$summary | Select-Object -First 24
+$busy = $summary | Where-Object { $_ -match '/bin/busybox yes' -and $_ -notmatch '/bin/sh' }
+if (-not ($busy -match '\s+[1-9]\d*[mkg]?\s+[\d.]+%\s+\d+\s+[1-9][\d.]*%\s+')) {
+    throw 'BusyBox top did not show a live VSZ and CPU percentage for the busy child'
+}
 foreach ($field in 'Mem:', 'CPU:', 'Load average:') {
     if (-not ($summary -match $field)) { throw "Missing top summary field $field" }
 }
