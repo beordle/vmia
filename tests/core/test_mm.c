@@ -350,6 +350,20 @@ static void layout(void) {
         // Its hint keeps the offset's place too.
         file[0] = MM_ARENA + 0x400000;
         CHECK_EQ(mm_map(space, file, &source), MM_ARENA + 0x409000);
+
+        // A busy prefix need not push a free shared hint to the top of the arena.
+        // The adjacent granule must still have room for both lead and length.
+        uint64_t prefix = MM_ARENA + 0x500000;
+        args[0] = prefix;
+        CHECK_EQ(mm_map(space, args, NULL), prefix);
+        file[0] = prefix + PAGE;
+        CHECK_EQ(mm_map(space, file, &source), prefix + granule + 0x9000);
+        file[1] = granule;
+        args[0] = prefix + 3 * granule;
+        CHECK_EQ(mm_map(space, args, NULL), args[0]);
+        file[0] = prefix + granule + PAGE;
+        CHECK(mm_map(space, file, &source) > (int64_t)args[0]);
+        CHECK_EQ(permissions_at(space->memory, args[0]), RW | GUEST_ANONYMOUS);
     }
     CHECK_EQ(arena_memory.region_count, wide_memory.region_count);
 

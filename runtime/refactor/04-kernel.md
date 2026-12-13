@@ -324,6 +324,8 @@ typedef struct KernelCloneArgs {
 - 自带地址的保持原地址：固定地址程序（`ET_EXEC`，例如 `0x400000`）和 `MAP_FIXED`，只要在 worker 的窗口内（可以在区间以下）。这些地址在每个宿主上本来就相同。
 - 加载器的映射从粒度（`MM_GRANULE`，64 KiB，Windows 的分配粒度）边界开始，Windows 才能在那里保留。共享映射（区域带 `GUEST_SHARED`）占用它碰到的每个整粒度，起点和末尾都是（`taken_start`，查找空闲时按整粒度算）：Windows 的共享内存是 section 视图，从粒度开始、偏移是 64K 的倍数、独占它的粒度。core 放置的共享文件映射从粒度里的 `offset % 64K` 处开始（`lead_of`），这样视图从粒度边界、64K 对齐的文件偏移开始，任何页对齐的偏移都能映射；`mremap` 搬移共享映射时保持这个位置。`MAP_FIXED` 的共享映射保持 Linux 语义，Windows 映射不了的组合返回 `EINVAL`（见下）。
 
+非固定的共享映射先试提示地址所在的粒度。如果提示页之前已有映射占用同一粒度，向下对齐就会碰撞。此时 `place` 先尝试紧邻的下一个粒度，再回退到从高处向下查找。两次选址都要为文件偏移的前缀和映射末尾留足空间，并遵守原有的地址窗口。该规则只增加一个候选位置，不逐页搜索或保证返回低地址。`MAP_FIXED` 和 `MAP_FIXED_NOREPLACE` 不经过这条路径。
+
 **Windows 的共享文件映射（`windows/memory.c`、`windows/memory.h`）。** 区域表和语义在 core（`MmSpace`、`mm_sync`），`windows/memory.c` 只提供宿主原语：每个 `MAP_SHARED` 映射是一个 section 视图，记录在 `WindowsAllocation`（`section`、`file`、`offset`、`mapped`）。
 
 - 宿主文件：`CreateFileMapping` 打开文件的 section，视图从 64K 对齐的偏移开始，前面多出的页（lead）是 `PAGE_NOACCESS`。有占位 API（`VirtualAlloc2` 的 `MEM_RESERVE_PLACEHOLDER`、`MapViewOfFile3` 的 `MEM_REPLACE_PLACEHOLDER`、`UnmapViewOfFile2` 的 `MEM_PRESERVE_PLACEHOLDER`，从 kernelbase 取）时，视图换掉区间里切出的占位，解除时占位留下，没有空档；没有时（或 `ELFRUN_WINDOWS_PLACEHOLDERS=0`）用 `MapViewOfFileEx` 映射到空闲地址。读写与 `read()`/`write()` 一致，跨进程也一致，因为都是同一个文件的 section。

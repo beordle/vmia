@@ -579,6 +579,15 @@ static int64_t place(const MmSpace *space, uint64_t hint, uint64_t low, uint64_t
     // memory of its own, the mapping goes where the layout puts it. Below the arena a hint is not
     // taken: Windows has no room there, and the layout is the same on every host (mm.h).
     uint64_t span = size > UINT64_MAX - lead ? 0 : span_of(size + lead, alignment), at = hint & ~(alignment - 1);
+    // A free guest page can share a granule with the end of an earlier mapping.
+    // If rounding a shared hint back hits that mapping, try the next granule
+    // before giving up the hint. The same span and file offset rules apply there.
+    uint64_t page = hint & ~page_mask(space);
+    if (page > at && at >= low && at <= space->high && alignment <= space->high - at &&
+        !find_free(space->memory, at, at + alignment, alignment, alignment)) {
+        at += alignment;
+        hint = at;
+    }
     int shared = space->shared_low && at >= space->shared_low && at >= high;
     int window = space->use_window_arena && at >= low;
     if (hint && span && (shared || window) && at <= space->high && span <= space->high - at &&
