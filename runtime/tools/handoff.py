@@ -7,6 +7,7 @@ authenticated channel. They never see the database or choose the next revision.
 
 import argparse
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -38,15 +39,16 @@ def digest(path):
         return stream_digest(stream)
 
 
-def durable(path):
-    with path.open("rb+") as stream:
-        os.fsync(stream.fileno())
+def durable(stream, path):
+    started = time.monotonic_ns()
+    os.fsync(stream.fileno())
     if os.name == "posix":
         directory = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(directory)
         finally:
             os.close(directory)
+    return started, time.monotonic_ns()
 
 
 def token():
@@ -375,16 +377,21 @@ def transmit(path, stream, owner, sha, indexed=None):
     return encoded
 
 
-def receive(stream, path, base=None):
+def unpack_cut(stream, dest, base):
     owner, size, sha, mode = stream.readline(160).decode("ascii").split()
     size = int(size)
     require(owner.isalnum() and len(owner) == 25 and len(sha) == 64, "bad offer")
+    if mode == "delta64":
+        apply_delta(stream, size, base, dest)
+    else:
+        require(mode == "full", "unknown encoding")
+        copy_cut(stream, dest, size)
+    return owner, sha, size
+
+
+def receive(stream, path, base=None):
     with path.open("xb", buffering=WINDOW) as dest:
-        if mode == "delta64":
-            apply_delta(stream, size, base, dest)
-        else:
-            require(mode == "full", "unknown encoding")
-            copy_cut(stream, dest, size)
+        owner, sha, size = unpack_cut(stream, dest, base)
     require(digest(path) == sha, "snapshot digest mismatch")
     return owner, sha, size
 
@@ -432,6 +439,8 @@ def run_target(target, timing=None, trace_owner=None):
             "request_to_cut_ms": elapsed("request", "cut"),
             "cut_to_stage_ms": elapsed("cut", "stage"),
             "stage_to_ready_ms": elapsed("stage", "ready"),
+            "sync_ms": elapsed("sync_start", "synced"),
+            "sync_tail_ms": max(0, elapsed("ready", "synced")),
             "ready_to_retire_ms": elapsed("ready", "retire"),
             "exit_wait_ms": elapsed("retire", "witness"),
             "retire_ns": timing["retire"], "witness_ns": timing["witness"],
@@ -480,7 +489,7 @@ def send_cut(inp, out, vmia, cache=None, timings=False):
         # Scan the immutable baseline while the guest can still make progress.
         indexed = index_runs(base)
         request = time.perf_counter_ns()
-        with child([vmia, "snapshot", "--hold", owner, path]) as source:
+        with child([vmia, "snapshot", "--hold", "--defer-sync", owner, path]) as source:
             expect(source.stdout, b"FROZEN\n")
             frozen = time.perf_counter_ns()
             sha = digest(path)
@@ -548,7 +557,7 @@ def prepare(args, endpoint, instance, path, pack):
         yield target
 
 
-def activate(auth, target, instance, cut, path, source=None, timing=None):
+def stage(target, instance, cut, path, timing=None):
     if timing:
         timing["stage"] = time.monotonic_ns()
     if cut["endpoint"]:
@@ -560,6 +569,9 @@ def activate(auth, target, instance, cut, path, source=None, timing=None):
     expect(target.stdout, b"READY\n")
     if timing:
         timing.update(ready=time.monotonic_ns(), size=path.stat().st_size)
+
+
+def activate(auth, target, instance, cut, source=None, timing=None):
     require(target.poll() is None, "lost standby")
     attempt = cut["attempt"]
     if source is not None:
@@ -601,6 +613,8 @@ def move(auth, args):
     path = auth.directory / (attempt + ".snap")
     head = auth.reserve(args.revision, attempt, args.to)
     owner, endpoint = head["owner"], head["endpoint"]
+    # The local writer owns the recovery file. Keep its original descriptor's
+    # writeback checks. Only a remote sender can discard its temporary copy.
     cmd = [endpoint, "send"] if endpoint else [args.vmia, "snapshot", "--hold", owner, path]
     try:
         print("attempt", attempt, file=sys.stderr, flush=True)
@@ -615,24 +629,38 @@ def move(auth, args):
             require(auth.receipt(attempt)["phase"] == "preparing", "transfer cancelled during preparation")
             previous, prior = auth.previous(owner) if endpoint else ("-", None)
             received = 0
-            with cached_cut(prior, previous) as base:
-                start = time.monotonic_ns()
-                if source is None:
-                    source = children.enter_context(child(cmd))
-                if endpoint:
-                    if base is None:
-                        previous = "-"
-                    send(source.stdin, f"{owner} {previous}\n".encode())
-                    sender, sha, received = receive(source.stdout, path, base)
-                    require(sender == owner, "wrong sender")
-                else:
-                    expect(source.stdout, b"FROZEN\n")
+            with contextlib.ExitStack() as files:
+                with cached_cut(prior, previous) as base:
+                    start = time.monotonic_ns()
+                    if source is None:
+                        source = children.enter_context(child(cmd))
+                    if endpoint:
+                        if base is None:
+                            previous = "-"
+                        send(source.stdin, f"{owner} {previous}\n".encode())
+                        # Sync the original writing descriptor to catch writeback errors.
+                        stream = files.enter_context(path.open("xb", buffering=WINDOW))
+                        sender, expected, received = unpack_cut(source.stdout, stream, base)
+                        require(sender == owner, "wrong sender")
+                        stream.flush()
+                    else:
+                        expect(source.stdout, b"FROZEN\n")
+                        stream = files.enter_context(path.open("rb+"))
+                # The cut is immutable now. READY alone must never retire the source.
+                # Even on a failed stage join the writer before closing its descriptor.
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    sync = worker.submit(durable, stream, path)
                     sha = digest(path)
-            timing = dict(prepare=preparing, request=start, cut=time.monotonic_ns(),
-                          received=received) if args.timings else None
-            durable(path)
-            cut = auth.bind(attempt, sha)
-            return activate(auth, target, instance, cut, path, source, timing)
+                    if endpoint:
+                        require(sha == expected, "snapshot digest mismatch")
+                    timing = dict(prepare=preparing, request=start, cut=time.monotonic_ns(),
+                                  received=received) if args.timings else None
+                    cut = auth.bind(attempt, sha)
+                    stage(target, instance, cut, path, timing)
+                    started, synced = sync.result()
+                    if timing:
+                        timing.update(sync_start=started, synced=synced)
+            return activate(auth, target, instance, cut, source, timing)
     except BaseException:
         if auth.receipt(attempt)["phase"] == "preparing":
             auth.transition(attempt, "preparing", "cancelled")
@@ -689,7 +717,8 @@ def main():
         require(digest(path) == cut["snapshot"], "snapshot changed")
         instance = token()
         with prepare(args, cut["endpoint"], instance, path, auth.head()["pack"]) as target:
-            return activate(auth, target, instance, cut, path)
+            stage(target, instance, cut, path)
+            return activate(auth, target, instance, cut)
     result = auth.receipt(args.attempt) if args.attempt else auth.head()
     if not args.attempt:
         latest = auth.db.execute("SELECT attempt FROM receipt ORDER BY rowid DESC LIMIT 1").fetchone()

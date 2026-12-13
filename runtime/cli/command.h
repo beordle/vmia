@@ -49,7 +49,7 @@ typedef struct {
     // the host's own CPU has no other).
     // compile: the executable to write.
     const char *output;
-    bool exit_after, hold;
+    bool exit_after, hold, defer_sync;
     bool same_cpu;
 
     // compile: the executable to start from (NULL for the running one), and what it is to carry.
