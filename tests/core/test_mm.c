@@ -945,6 +945,59 @@ static void placement_bounds(void) {
     free(memory.regions);
 }
 
+// Same live array, different lookup engines. Exercise ends, gaps, split
+// and coalesced permissions, the independent stack and shared padding.
+static void indexed_regions(void) {
+    GuestMemory memory = empty();
+    for (unsigned i = 0; i < 96; ++i) {
+        uint64_t start = (1 + 3 * ((i * 37) % 96)) * PAGE;
+        CHECK_EQ(mm_record_map(&memory, start, PAGE * 2, RW | (i % 11 ? 0 : GUEST_SHARED)), 0);
+    }
+    memory.stack = (GuestRegion){.start = {300 * PAGE}, .size = 5 * PAGE, .permissions = RW};
+    for (unsigned round = 0; round < 3; ++round) {
+        CHECK(memory.regions_indexed);
+        GuestMemory linear = memory;
+        linear.regions_indexed = 0;
+        for (unsigned i = 1; i < 315; ++i) {
+            uint64_t addr = i * PAGE - (round & 1);
+            size_t a = SIZE_MAX, b = SIZE_MAX;
+            CHECK_EQ(mm_find_region(&memory, addr, &a), mm_find_region(&linear, addr, &b));
+            CHECK_EQ(a, b);
+            a = b = 7;
+            CHECK_EQ(guest_memory_region_near(&memory, addr, &a), guest_memory_region_near(&linear, addr, &b));
+            CHECK_EQ(a, b);
+            for (unsigned mask = GUEST_READ; mask <= RW; ++mask) {
+                GuestAddress at = {addr};
+                CHECK_EQ(guest_memory_prefix(&memory, at, 3 * PAGE, mask),
+                         guest_memory_prefix(&linear, at, 3 * PAGE, mask));
+            }
+            for (unsigned n = 1; n <= 4; ++n) {
+                CHECK_EQ(mm_range_free(&memory, addr, n * PAGE), mm_range_free(&linear, addr, n * PAGE));
+                CHECK_EQ(mm_find_free(&memory, PAGE, i * PAGE, n * PAGE),
+                         mm_find_free(&linear, PAGE, i * PAGE, n * PAGE));
+            }
+        }
+        if (!round) CHECK_EQ(mm_record_protect(&memory, 4 * PAGE, PAGE, GUEST_READ), 0);
+        else CHECK_EQ(mm_record_unmap(&memory, 4 * PAGE, 9 * PAGE), 0);
+    }
+    free(memory.regions);
+
+    // Overlapping loader entries can have different permissions. Keep
+    // checking later entries until one satisfies the requested access.
+    memory = empty();
+    memory.region_count = 24;
+    memory.regions = calloc(memory.region_count, sizeof(*memory.regions));
+    CHECK(memory.regions != NULL);
+    if (!memory.regions) return;
+    for (size_t i = 0; i < memory.region_count; ++i)
+        memory.regions[i] = (GuestRegion){.start = {(24 - i) * PAGE}, .size = 2 * PAGE,
+                                        .permissions = i % 2 ? GUEST_READ : RW};
+    CHECK_EQ(mm_record_map(&memory, 40 * PAGE, PAGE, RW), 0);
+    CHECK(!memory.regions_indexed);
+    CHECK_EQ(guest_memory_prefix(&memory, (GuestAddress){2 * PAGE}, PAGE, GUEST_WRITE), PAGE);
+    free(memory.regions);
+}
+
 int main(void) {
     GuestMemory memory = empty();
 
@@ -1019,6 +1072,7 @@ int main(void) {
     placement_bitmap();
     placement_bounds();
     placement_growth();
+    indexed_regions();
     system_calls();
     advise_discarding();
     shared_window();

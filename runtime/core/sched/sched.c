@@ -2,6 +2,7 @@
 
 #include "core/event/kernel_lock.h"
 #include "core/task/clock.h"
+#include "core/instance/record_mm.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
@@ -559,8 +560,14 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
         const RecordEvent *e = &task->record.current;
         record_producer = task->record.log ?
             (RecordProducer){task->record.log->session, e->identity, e->pid, e->tid} : (RecordProducer){0};
+        MmMetrics metrics = {.owner = task};
+        if (task->record.log && task->record.log->full) metrics.clock_ns = host_clock_monotonic_ns;
+        MmMetrics *outer = mm_metrics;
+        mm_metrics = task->record.log ? &metrics : NULL;
         end = sched->run(sched->run_context, thread);
+        mm_metrics = outer;
         record_producer = previous;
+        if (end != KERNEL_SLICE_GONE) record_vma(task, &metrics);
     } else end = sched->run(sched->run_context, thread);
     if (account && end != KERNEL_SLICE_GONE) {
         uint64_t cpu_ns = kernel_cpu_slice_end(task);

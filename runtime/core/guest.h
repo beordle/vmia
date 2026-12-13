@@ -78,6 +78,10 @@ typedef struct GuestMemory {
     // Permissions every new mapping gets besides its own, Linux's def_flags: GUEST_LOCKED after
     // mlockall(MCL_FUTURE) (core/mm/mm.h, mm_lock_all). A fork child and a new program start without.
     unsigned default_flags;
+    // Only core MM publishes a verified sorted, disjoint region array.
+    // Clear before replacing, appending or reordering entries outside MM.
+    // This property is local to the live array and need not be serialized.
+    unsigned regions_indexed;
     // Active lazy-restore pager (core/snapshot/lazy.h), or NULL when memory is eagerly populated.
     struct SnapshotLazy *lazy;
     // Optional host page-reclaim/swap pager (e.g. ESP32 ZRAM-LZ4 + Flash swap), NULL on desktop.

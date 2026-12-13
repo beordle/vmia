@@ -91,6 +91,7 @@ def summarize(history, snapshot, pid=None, tid=None, images=(), frames=None):
     starts, deliveries, hv = {}, {}, {}
     incomplete = Counter()
     mapping, scheduling = Counter(), Counter()
+    vma = {}
     sources, ready, workers = {}, {}, {}
     longest = None
     interrupts = Counter()
@@ -118,6 +119,13 @@ def summarize(history, snapshot, pid=None, tid=None, images=(), frames=None):
                 pool.update(count=pool["count"] + 1, last=e)
             if kind == "binder.fail" and e["result"] < 0:
                 errors[str(e["result"])] += 1
+            if kind == "memory.vma":
+                op = vma.setdefault(e["op"], Counter())
+                for field in ("calls", "probes", "conflicts", "acquire_ns"):
+                    if field in e:
+                        op[field] += e[field]
+                if "peak_regions" in e:
+                    op["peak_regions"] = max(op["peak_regions"], e["peak_regions"])
             if kind == "memory.map":
                 for field in ("map_calls", "map_bytes", "map_ns", "batches", "failures"):
                     mapping[field] += e[field]
@@ -214,7 +222,7 @@ def summarize(history, snapshot, pid=None, tid=None, images=(), frames=None):
             row["anr_frames"] = stack
         waits.append(row)
     return dict(metadata=meta, wait_metadata=snapshot["metadata"], counts=counts, limits=limits,
-                mapping=mapping, scheduling=scheduling, longest_queue=longest,
+                mapping=mapping, vma=vma, scheduling=scheduling, longest_queue=longest,
                 interrupted_pcs=[dict(samples=n, example=brief(interrupted[key]))
                                  for key, n in interrupts.most_common(20)],
                 wake_edges=[dict(producer=a, target=b, count=n)

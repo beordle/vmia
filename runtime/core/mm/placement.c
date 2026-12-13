@@ -1,4 +1,5 @@
 #include "core/mm/placement.h"
+#include "core/instance/record_mm.h"
 #include "core/linux_errno.h"
 
 // Shared views reserve complete granules even when the visible region is
@@ -25,9 +26,12 @@ static const GuestRegion *region_at(const GuestMemory *memory, size_t index) {
 static uint64_t hinted_base(const GuestMemory *memory, MmInterval hole, uint64_t page,
                             uint64_t span, uint64_t mask) {
     if (!page || page < hole.low || page >= hole.high) return 0;
+    MmCounter *stats = mm_metrics ? &mm_metrics->work[MM_HINT] : NULL;
+    mm_measure(MM_HINT, memory->region_count, 0, 0);
     for (size_t i = 0; i <= memory->region_count; ++i) {
         const GuestRegion *region = region_at(memory, i);
         if (!region->size) continue;
+        if (stats) ++stats->probes;
         MmInterval used = occupied(region);
         // Only padding, never a real mapping, may separate a free hint
         // page from the aligned start of its reservation. Page-aligned
@@ -38,6 +42,7 @@ static uint64_t hinted_base(const GuestMemory *memory, MmInterval hole, uint64_t
         } else if (used.low > page) {
             if (used.low < hole.high) hole.high = used.low;
         } else {
+            if (stats) ++stats->collisions;
             return 0;
         }
     }
@@ -54,14 +59,22 @@ static uint64_t hinted_base(const GuestMemory *memory, MmInterval hole, uint64_t
 // loader regions can be unordered and the stack is separate.
 static uint64_t highest_base(const GuestMemory *memory, MmInterval arena, uint64_t span, uint64_t mask) {
     if (!span || arena.high < arena.low || span > arena.high - arena.low) return 0;
+    MmCounter *stats = mm_metrics ? &mm_metrics->work[MM_SEARCH] : NULL;
+    mm_measure(MM_SEARCH, memory->region_count, 0, 0);
     uint64_t base = (arena.high - span) & ~mask;
     while (base >= arena.low) {
         uint64_t before = base;
         for (size_t i = memory->region_count + 1; i; --i) {
             const GuestRegion *region = region_at(memory, i - 1);
             if (!region->size) continue;
+            if (stats) ++stats->probes;
             MmInterval used = occupied(region);
+            // Earlier entries in a disjoint sorted array can extend only
+            // to the end of their last shared granule. The stack is separate.
+            if (memory->regions_indexed && i <= memory->region_count &&
+                used.high <= (base & ~(MM_GRANULE - 1))) break;
             if (used.low >= base + span || used.high <= base) continue;
+            if (stats) ++stats->collisions;
             if (used.low < span) return 0;
             base = (used.low - span) & ~mask;
             if (base < arena.low) return 0;

@@ -9,6 +9,29 @@
 
 _Thread_local RecordProducer record_producer;
 
+void record_vma(KernelTask *task, const MmMetrics *metrics) {
+    TaskRecording *r = &task->record;
+    if (!r->log) return;
+    for (unsigned op = 0; op < MM_METRIC_COUNT; ++op) {
+        const MmCounter *counter = &metrics->work[op];
+        if (!counter->calls) continue;
+        RecordEvent e = r->current;
+        // Totals describe the entire dispatch, not its last system call.
+        e.kind = REC_VMA;
+        e.call = e.wait = e.entered = e.since = e.deadline = e.pc = 0;
+        e.number = -1;
+        e.time = host_clock_monotonic_ns();
+        e.code = op;
+        e.flags = counter->peak_regions;
+        e.vma.calls = counter->calls;
+        e.vma.probes = counter->probes;
+        e.vma.collisions = counter->collisions;
+        e.peer_pid = e.peer_tid = e.reason = e.resource = 0;
+        e.result = 0;
+        record_emit(r, &e);
+    }
+}
+
 static void flush_mapping(TaskRecording *r) {
     if (!r->map_calls) return;
     RecordEvent e = r->current;
@@ -66,6 +89,8 @@ void record_bind(KernelTask *task, uint64_t identity) {
 void record_end(KernelTask *task) {
     TaskRecording *r = &task->record;
     if (!r->log) return;
+    // The last dispatch can free the task before returning to its scheduler.
+    if (mm_metrics && mm_metrics->owner == task) record_vma(task, mm_metrics);
     flush_mapping(r);
     record_step(task, REC_EXIT, 0);
     if (r->state) __atomic_store_n(&r->state->owner, 0, __ATOMIC_RELEASE);

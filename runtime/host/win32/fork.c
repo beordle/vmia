@@ -539,6 +539,7 @@ int windows_snapshot_restore_memory(const WindowsSnapshotView *view, GuestMemory
     }
     memory->stack = copy[0];
     memory->region_count = count - 1;
+    memory->regions_indexed = 0;
     memory->regions = malloc((count - 1 ? count - 1 : 1) * sizeof(GuestRegion));
     if (!memory->regions) {
         free(copy);

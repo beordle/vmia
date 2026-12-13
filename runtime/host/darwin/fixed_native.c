@@ -811,6 +811,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
         GuestRegion last = regions[program->region_count - 1];
         img_end = last.start.value + last.size;
     }
+    memory->regions_indexed = 0;
     memory->regions = regions;
     memory->region_count = count;
 
@@ -857,6 +858,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
     // Where core/mm keeps the memory, its guard page is a mapping it knows of: nothing is placed over
     // it, and a snapshot has it.
     if (darwin_space_managed(space)) {
+        memory->regions_indexed = 0;
         regions[memory->region_count++] = (GuestRegion){.start = {(uintptr_t)stack - page}, .size = page,
                                                        .permissions = GUEST_ANONYMOUS};
         qsort(regions, memory->region_count, sizeof(*regions), compare_regions);
@@ -1013,6 +1015,7 @@ void fixed_native_reset(DarwinGuestSpace *space) {
     }
     kernel_objects_forget(memory);
     free(memory->regions);
+    memory->regions_indexed = 0;
     memory->regions = NULL;
     memory->region_count = 0;
     memory->stack = (GuestRegion){0};

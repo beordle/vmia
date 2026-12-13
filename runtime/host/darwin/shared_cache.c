@@ -399,6 +399,7 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
             next = map->address + map->size;
         }
         free(memory->regions);
+        memory->regions_indexed = 0;
         memory->regions = regions;
         memory->region_count = used;
         KernelProcess *proc = darwin_guest_process();

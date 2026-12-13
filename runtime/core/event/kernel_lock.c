@@ -7,6 +7,7 @@
 #include "core/task/exec_hooks.h"
 #include "core/task/sys_process.h"
 #include "core/task/task.h"
+#include "core/instance/record_mm.h"
 
 void kernel_locks_init(KernelLocks *locks) {
     kernel_rwlock_init(&locks->mm);
@@ -51,8 +52,14 @@ static _Noreturn void lock_bug(const char *what, unsigned held, unsigned wanted)
 
 // Takes `locks`, in the order of the hierarchy.
 static void take(KernelLocks *locks, unsigned set) {
-    if (set & KERNEL_HELD_MM_READ) kernel_rwlock_read_lock(&locks->mm);
-    if (set & KERNEL_HELD_MM_WRITE) kernel_rwlock_write_lock(&locks->mm);
+    if (set & (KERNEL_HELD_MM_READ | KERNEL_HELD_MM_WRITE)) {
+        int64_t (*clock_ns)(void) = mm_metrics ? mm_metrics->clock_ns : NULL;
+        int64_t begin = clock_ns ? clock_ns() : 0;
+        if (set & KERNEL_HELD_MM_READ) kernel_rwlock_read_lock(&locks->mm);
+        if (set & KERNEL_HELD_MM_WRITE) kernel_rwlock_write_lock(&locks->mm);
+        if (clock_ns) mm_measure(set & KERNEL_HELD_MM_WRITE ? MM_WRITE_LOCK : MM_READ_LOCK,
+                                 0, clock_ns() - begin, 0);
+    }
     if (set & KERNEL_HELD_FILES_READ) kernel_rwlock_read_lock(&locks->files);
     if (set & KERNEL_HELD_FILES) kernel_rwlock_write_lock(&locks->files);
     if (set & KERNEL_HELD_SIGNALS) kernel_mutex_lock(&locks->signals);

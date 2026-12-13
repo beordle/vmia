@@ -1281,6 +1281,7 @@ void darwin_guest_after_fork_ready(void) {
                         : munmap(guest_memory_data(memory, region.start.value), region.size);
         if (err) _exit(125);
     }
+    memory->regions_indexed = 0;
     memory->region_count = retained;
     kernel_wake_set_receiver(&shared_instance.wake, kernel_signal_relay, &root.process);
     kernel_wake_service_arm(&shared_instance.wake, 1);
@@ -1627,6 +1628,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
                 GuestRegion *regions = current()->memory->region_count < SIZE_MAX / sizeof(GuestRegion) - 1
                     ? realloc(current()->memory->regions, (current()->memory->region_count + 1) * sizeof(*regions)) : NULL;
                 if (!regions) { free(slice); return -LINUX_ENOMEM; }
+                current()->memory->regions_indexed = 0;
                 current()->memory->regions = regions;
                 dest = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
                 if (dest == MAP_FAILED) { free(slice); return -darwin_linux_errno(errno); }
@@ -1739,6 +1741,7 @@ static int64_t map_guest_backing(void *context, const uint64_t args[6], const Mm
         kernel_objects_unlisted(current()->memory, mapping.object);
         return -LINUX_ENOMEM;
     }
+    current()->memory->regions_indexed = 0;
     current()->memory->regions = regions;
     void *hint = is_anon ? (void *)(uintptr_t)args[0] : NULL;
     void *address = MAP_FAILED;
@@ -1907,6 +1910,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         return -darwin_linux_errno(error);
     }
     GuestRegion *old = current()->memory->regions;
+    current()->memory->regions_indexed = 0;
     current()->memory->regions = updated;
     current()->memory->region_count = used;
     if (is_replace) kernel_object_mapping_added(current()->memory, mapping->object, permissions);
@@ -1953,6 +1957,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
                     munmap(ext, (size_t)grow);
                     return -LINUX_ENOMEM;
                 }
+                current()->memory->regions_indexed = 0;
                 current()->memory->regions = regions;
                 regions[current()->memory->region_count++] =
                     (GuestRegion){.start = {tail}, .size = grow, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
@@ -2006,6 +2011,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
             mprotect(dest_ptr, (size_t)a_new, darwin_protection(prot));
         updated[used++] = (GuestRegion){.start = {new_addr}, .size = a_new, .permissions = guest_permissions(prot) | GUEST_ANONYMOUS};
         free(current()->memory->regions);
+        current()->memory->regions_indexed = 0;
         current()->memory->regions = updated;
         current()->memory->region_count = used;
         change_guest_memory(old_addr, a_old, 0, MEMORY_UNMAP, NULL);
@@ -2015,6 +2021,7 @@ static int64_t mremap_guest(const uint64_t args[6]) {
     if (current()->memory->region_count >= SIZE_MAX / sizeof(GuestRegion) - 1) return -LINUX_ENOMEM;
     GuestRegion *regions = realloc(current()->memory->regions, (current()->memory->region_count + 1) * sizeof(*regions));
     if (!regions) return -LINUX_ENOMEM;
+    current()->memory->regions_indexed = 0;
     current()->memory->regions = regions;
     dest_ptr = mmap(NULL, (size_t)a_new, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (dest_ptr == MAP_FAILED) return -darwin_linux_errno(errno);

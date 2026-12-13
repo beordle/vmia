@@ -138,3 +138,13 @@ python3 runtime/tools/trace_report.py vmia "$log" --pid 215 > process.json
 - [ReDroid 10 启动验证](43-android-devices.md) 分别使用 off、waits 和 full。读取两次客体属性，复查 system_server 和 Watchdog。
 - 采集配置在启动时确定。Windows 尚无写入端。通用查询保留原始 PC，可按给定加载偏移解析 ELF64 函数，尚未实现自动映射重建、Java 锁归属推断或自动死锁判定。Darwin 专用符号化保留原入口。
 - 本次运行验证使用 Apple Silicon 原生 HV，覆盖 Linux ELF、ReDroid 10 和独立 vtrace_darwin 执行 Mach-O。Linux 宿主仅交叉编译 AArch64，未运行原生 Linux 对照、Windows、完整 Darwin 客体或其 workqueue 端到端测试。
+
+### 虚拟地址查询与锁开销
+
+用 `vmia trace timeline boot.vmtrace --kind memory.vma --json` 过滤单次调度内的汇总，也可用 `trace_report.py` 查看 `vma` 分组。按 PID 或 TID 比较时要使用同一段工作负载。事件复用原有定长记录，不输出映射地址。它们不归属某一个系统调用。
+
+- `access` 统计客体内存可访问性检查，`lookup` 统计按地址查区域。用 `probes / calls` 计算平均检查区域数。栈直接命中时可以为零。这两组的 `conflicts` 表示没有找到符合条件的区域。
+- `hint` 统计有效提示页的空洞检查，`search` 统计自顶向下的选址。这里的 `conflicts` 分别为提示页被占用和候选区间与保留区间相撞的次数。一次搜索可能多次相撞。`peak_regions` 是该组观测到的最大区域数。
+- `--record-full` 还统计内核锁层的 `read_lock`、`write_lock`。用 `acquire_ns / calls` 看平均获取耗时，包括无竞争路径和宿主抢占。不能只凭它推断持锁时间或竞争次数。
+
+统计范围限于调度器执行的已记录任务。未采集的路径和被环形缓冲区覆盖的事件不计入总数。检查元数据后再比较不同运行。

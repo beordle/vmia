@@ -26,7 +26,7 @@ def check(vm, tmp):
         return json.loads(cli("trace", kind, path, *args, "--json"))
 
     for program in ("devices", "record_wait", "boot_kernel", "timerfd_cancel_on_set", "hv_sched_wake",
-                    "hv_poll_local", "hv_map_range"):
+                    "hv_poll_local", "hv_map_range", "hv_vma"):
         base = here.parent / "elf-runtime/fixtures" if program.startswith(("timerfd", "hv_")) else here
         subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", "-O2", "-UNDEBUG", "-Wall",
                         "-Wextra", "-Werror", base / (program + ".c"), "-o", root / program], check=True)
@@ -57,6 +57,8 @@ def check(vm, tmp):
         if e["event"] == "sched.execution":
             assert e["entries"] > 0 and e["engine_wall_ns"] > 0
     assert summary["latency"]["sched.engine_cpu"]["count"] > 0
+    assert summary["vma"]["read_lock"]["calls"] > 0
+    assert summary["vma"]["write_lock"]["acquire_ns"] > 0
     for page in ("4k", "16k"):
         mapped = tmp / f"map-{page}.vmtrace"
         opts = ["--debug", "aarch64-4k"] if page == "4k" else []
@@ -65,12 +67,27 @@ def check(vm, tmp):
         events = query("timeline", mapped)
         assert not any(events["metadata"][k] for k in ("lost", "gaps", "overwritten"))
         summary = summarize(events, query("waits", mapped))
+        vma = summary["vma"]
+        assert vma["access"]["calls"] and vma["search"]["peak_regions"] > 0
+        assert "read_lock" not in vma and "write_lock" not in vma
+        samples = [e for e in events["events"] if e["event"] == "memory.vma"]
+        assert all(not e["call"] and not e["wait"] for e in samples)
+        assert [e["args"] for e in query("export", mapped, "--kind", "memory.vma")["traceEvents"]] == samples
         totals = summary["mapping"]
         assert totals["batches"] > 0 and not totals["failures"], totals
         assert totals["map_bytes"] >= 32 << 20 and totals["map_ns"] > 0
         assert totals["map_calls"] < totals["map_bytes"] // 16384
         assert [e["args"] for e in query("export", mapped, "--kind", "memory.map")["traceEvents"]] == [
             e for e in events["events"] if e["event"] == "memory.map"]
+    # A single dispatch can end with exit_group. Its access counts must
+    # survive teardown and grow logarithmically with the fragmented table.
+    fragmented = tmp / "vma.vmtrace"
+    cli(*run, "--record", fragmented, "/hv_vma", "1024", "2048")
+    history = query("timeline", fragmented)
+    assert not any(history["metadata"][k] for k in ("lost", "gaps", "overwritten"))
+    accesses = summarize(history, query("waits", fragmented))["vma"]["access"]
+    assert accesses["peak_regions"] >= 1024 and accesses["calls"] >= 2048, accesses
+    assert accesses["probes"] < 16 * accesses["calls"], accesses
     # Shared pipe closure races with the scheduler borrowing the socket
     # poll array. All mixed poll owners must resume and see EOF.
     for slots in ("1", "4"):

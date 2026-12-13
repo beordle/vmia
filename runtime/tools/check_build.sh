@@ -152,6 +152,7 @@ tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/fixtures/hv_fault_range.c I
 tests/elf-runtime/fixtures/hv_group_exit.c I
 tests/elf-runtime/fixtures/hv_map_range.c I
+tests/elf-runtime/fixtures/hv_vma.c I
 tests/elf-runtime/fixtures/hv_sched_wake.c I
 tests/elf-runtime/fixtures/hv_sched_clock.c I
 tests/elf-runtime/fixtures/hv_poll_local.c I

@@ -19,6 +19,13 @@ typedef struct {
     const char *kind, *comm, *resource;
 } Query;
 
+static const char *vma_operation(unsigned op) {
+    static const char *const names[MM_METRIC_COUNT] = {
+        "lookup", "access", "hint", "search", "read_lock", "write_lock"
+    };
+    return op < MM_METRIC_COUNT ? names[op] : "unknown";
+}
+
 static const char *const kinds[REC_COUNT] = {
     "unknown", "task.start", "task.name", "task.exec", "task.exit",
     "sys.enter", "sys.return", "sys.retry", "sched.block", "sched.unblock",
@@ -28,7 +35,7 @@ static const char *const kinds[REC_COUNT] = {
     "binder.reply", "binder.free", "binder.notice", "binder.ref",
     "binder.death", "binder.wait", "binder.fail", "binder.notify",
     "binder.notice_queue", "mach.send", "mach.receive", "mach.wait", "workqueue.dispatch", "mach.route",
-    "memory.psi", "memory.oom_adj", "power.acquire", "power.release", "power.stats", "resource.limit", "sched.slice", "sched.wake", "memory.map", "sched.execution"
+    "memory.psi", "memory.oom_adj", "power.acquire", "power.release", "power.stats", "resource.limit", "sched.slice", "sched.wake", "memory.map", "sched.execution", "memory.vma"
 };
 
 static const char *pool_name(unsigned id) {
@@ -193,6 +200,14 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
                    off_cpu, e->slice.queue_ns, e->slice.sync_ns, e->flags, outcome, e->result, e->pc);
             return;
         }
+        if (e->kind == REC_VMA) {
+            printf(" op=%s calls=%" PRIu64, vma_operation(e->code), e->vma.calls);
+            if (e->code == MM_READ_LOCK || e->code == MM_WRITE_LOCK)
+                printf(" acquire_ns=%" PRIu64 "\n", e->vma.probes);
+            else printf(" probes=%" PRIu64 " conflicts=%" PRIu64 " peak_regions=%u\n",
+                        e->vma.probes, e->vma.collisions, e->flags);
+            return;
+        }
         if (e->kind == REC_MAPPING) {
             printf(" calls=%" PRIu64 " bytes=%" PRIu64 " map_ns=%" PRIu64 " batches=%u failures=%u\n",
                    e->mapping.calls, e->mapping.bytes, e->mapping.elapsed_ns, e->code, e->flags);
@@ -247,7 +262,14 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
         else printf("%" PRIu64 ",\"runtime_cpu_ns\":%" PRIu64, e->execution.cpu_ns,
                     e->execution.total_cpu_ns - e->execution.cpu_ns);
     }
-    if (e->kind == REC_MAPPING || e->kind == REC_EXECUTION || e->kind == REC_WAKE_SOURCE) {
+    if (e->kind == REC_VMA) {
+        printf(",\"op\":\"%s\",\"calls\":%" PRIu64, vma_operation(e->code), e->vma.calls);
+        if (e->code == MM_READ_LOCK || e->code == MM_WRITE_LOCK)
+            printf(",\"acquire_ns\":%" PRIu64, e->vma.probes);
+        else printf(",\"probes\":%" PRIu64 ",\"conflicts\":%" PRIu64 ",\"peak_regions\":%u",
+                    e->vma.probes, e->vma.collisions, e->flags);
+    }
+    if (e->kind == REC_MAPPING || e->kind == REC_EXECUTION || e->kind == REC_WAKE_SOURCE || e->kind == REC_VMA) {
         plain = *e;
         plain.object = plain.transaction = plain.parent = 0;
         e = &plain;
