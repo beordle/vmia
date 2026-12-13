@@ -32,6 +32,9 @@ static const char *const skipped_directories[][2] = {
 static const char *const exemptions[][2] = {
     {"core/fs/procfs.c:proc_sysctl_ops", "the setting belongs to the instance; only the read position is copied"},
     {"core/fs/procfs.c:oom_ops", "the same task identity in the shared process table; only the read position is copied"},
+    {"core/fs/procfs.c:qtag_ops", "writes resolve descriptors in the caller's table and update instance accounting"},
+    {"core/fs/procfs.c:quota_ops", "the same quota name and generation in the instance; only the read position is copied"},
+    {"core/net/xtables.c:xt_socket_ops", "the socket holds only family and flags; the rules belong to the instance"},
     {"core/fs/power.c:wake_ops", "wake sources belong to the instance; the read buffer and position are copied"},
     {"core/fs/procfs.c:fd_path_ops", "an O_PATH locator of a /proc/PID/fd link or of a socket inode, fixed at open: "
                                    "a copy names the same pid, descriptor and inode; the child's copy still names "
@@ -54,13 +57,13 @@ static const char *const exemptions[][2] = {
 };
 
 enum { EXEMPTIONS = sizeof(exemptions) / sizeof(exemptions[0]) };
-static int exemption_used[EXEMPTIONS];
+static int exemption_matches[EXEMPTIONS];
 static unsigned tables_found;
 
 static const char *exemption(const char *key) {
     for (size_t index = 0; index < EXEMPTIONS; ++index)
         if (!strcmp(exemptions[index][0], key)) {
-            exemption_used[index] = 1;
+            ++exemption_matches[index];
             return exemptions[index][1];
         }
     return NULL;
@@ -184,9 +187,10 @@ static void check_tables(void) {
     check_directory(root, "");
     CHECK(tables_found >= 15);
     for (size_t index = 0; index < EXEMPTIONS; ++index)
-        if (!exemption_used[index]) {
-            fprintf(stderr, "exemption %s names no process-scope table without after_fork\n", exemptions[index][0]);
-            CHECK(!"every exemption is still needed");
+        if (exemption_matches[index] != 1) {
+            fprintf(stderr, "exemption %s matched %d process-scope tables without after_fork\n",
+                    exemptions[index][0], exemption_matches[index]);
+            CHECK(!"each exemption must name exactly one table");
         }
     for (size_t index = 0; index < QUEUES_FORGOTTEN; ++index)
         if (!queue_forgotten_used[index]) {

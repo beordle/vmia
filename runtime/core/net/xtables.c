@@ -397,15 +397,16 @@ static int xt_stat(void *obj, KernelStat *out) {
 }
 
 int kernel_xt_socket(const GuestSockets *sockets, unsigned family, unsigned type) {
-    static const KernelFileOps ops = {.scope = KSCOPE_PROCESS, .socket_call = xt_call, .stat = xt_stat,
-                                      .get_flags = xt_flags, .close = free};
+    static const KernelFileOps xt_socket_ops = {
+        .scope = KSCOPE_PROCESS, .socket_call = xt_call, .stat = xt_stat, .get_flags = xt_flags, .close = free,
+    };
     if (!kernel_cred_capable(kernel_cred_current(), KERNEL_CAP_NET_RAW)) return -LINUX_EPERM;
     Instance *i = kernel_current->process->instance;
     if (!i || !i->inet_sockets || !i->processes) return -LINUX_ENODEV;
     Control *c = malloc(sizeof(*c));
     if (!c) return -LINUX_ENOMEM;
     *c = (Control){family == LINUX_AF_INET6, KOPEN_RDWR | (type & GUEST_EVENT_NONBLOCK ? KOPEN_NONBLOCK : 0)};
-    GuestFdResource file = {.metadata = c, .kind = GUEST_FILE_KERNEL, .ops = &ops};
+    GuestFdResource file = {.metadata = c, .kind = GUEST_FILE_KERNEL, .ops = &xt_socket_ops};
     return guest_fd_add(sockets->files, file, type & GUEST_EVENT_CLOEXEC ? GUEST_FD_CLOEXEC : 0);
 }
 

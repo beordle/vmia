@@ -1464,7 +1464,7 @@ static int64_t qtag_write(void *object, const void *data, size_t size, unsigned 
 static int qtag_flags(void *object) { return (int)((QtagControl *)object)->flags; }
 
 static int qtag_open(KernelProcFs *fs, uint64_t flags, KernelOpened *out) {
-    static const KernelFileOps ops = {
+    static const KernelFileOps qtag_ops = {
         .scope = KSCOPE_PROCESS, .get_flags = qtag_flags, .stat = qtag_stat, .write = qtag_write, .close = free,
     };
     if (flags & KOPEN_DIRECTORY) return -LINUX_ENOTDIR;
@@ -1472,7 +1472,7 @@ static int qtag_open(KernelProcFs *fs, uint64_t flags, KernelOpened *out) {
     QtagControl *file = malloc(sizeof(*file));
     if (!file) return -LINUX_ENOMEM;
     *file = (QtagControl){.fs = fs, .flags = (unsigned)flags};
-    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = file}};
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &qtag_ops, .metadata = file}};
     return 0;
 }
 
@@ -1532,7 +1532,7 @@ static int64_t quota_seek(void *obj, int64_t offset, int whence) {
 }
 
 static int quota_open(KernelProcFs *fs, const char *name, uint64_t flags, KernelOpened *out) {
-    static const KernelFileOps ops = {
+    static const KernelFileOps quota_ops = {
         .scope = KSCOPE_PROCESS, .get_flags = quota_flags, .stat = quota_stat, .read = quota_read,
         .write = quota_write, .lseek = quota_seek, .close = free,
     };
@@ -1548,7 +1548,7 @@ static int quota_open(KernelProcFs *fs, const char *name, uint64_t flags, Kernel
     if (!file) return -LINUX_ENOMEM;
     *file = (QuotaFile){.instance = fs->instance, .generation = generation, .flags = (unsigned)flags};
     strcpy(file->name, name);
-    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &ops, .metadata = file}};
+    *out = (KernelOpened){.resource = {.kind = GUEST_FILE_KERNEL, .ops = &quota_ops, .metadata = file}};
     return 0;
 }
 
