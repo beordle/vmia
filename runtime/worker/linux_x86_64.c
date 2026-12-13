@@ -2706,10 +2706,14 @@ static void receive_child_signals(LinuxSignals *signals) {
 static WorkerProcess *make_process(void) {
     WorkerProcess *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
-    self->process = (KernelProcess){
-        .machine = LINUX_GUEST_MACHINE, .abi = &LINUX_GUEST_ABI,
-        .host = linux_host_system(&host_mem, &host_task, &host_events), .memory = &self->space.memory,
-        .files = &self->kernel_files, .sockets = &self->sockets};
+    // Field by field into calloc's zeros, never as a value: KernelProcess is over a megabyte
+    // (core/task/task.h), and a fork in a window comes here on a guest thread's dispatch stack.
+    self->process.machine = LINUX_GUEST_MACHINE;
+    self->process.abi = &LINUX_GUEST_ABI;
+    self->process.host = linux_host_system(&host_mem, &host_task, &host_events);
+    self->process.memory = &self->space.memory;
+    self->process.files = &self->kernel_files;
+    self->process.sockets = &self->sockets;
     kernel_locks_init(&self->process.locks);
     self->sockets = (GuestSockets){.memory = &self->space.memory, .files = &self->files,
                                    .kernel_files = &self->kernel_files, .unlock = kernel_block_begin_current,

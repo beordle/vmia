@@ -442,11 +442,15 @@ void kernel_local_instance_forked(KernelLocalInstance *local);
 
 // The host process `host` of the instance ended with wait status `status`, as whoever the host told
 // saw it: the worker that reaped it, or the instance's broker (refactor/13-broker.md, section 7).
-// The one place a dead process is reported. The process table learns it first
-// (kernel_ptable_host_exited), then the instance's channels let go of what the process held (its
-// holds and messages, core/instance/channel.h), then the channels' users (the FUSE open files it held,
-// core/fs/fuse/conn.h), then its AF_UNIX sockets (core/net/unix.h), its futex waiters
-// (core/event/futex.h), its holds on objects (core/instance/object.h) and its doorbell (core/event/wake.h). Workers call this, never the table alone. A host process that was not one
+// The one place a dead process is reported. The process table claims it first
+// (kernel_ptable_host_exited), and before the table makes it waitable, the instance lets go of what
+// it held, as Linux's do_exit does before exit_notify: its file locks, the instance's channels' holds
+// and messages (core/instance/channel.h), the channels' users (the FUSE open files it held,
+// core/fs/fuse/conn.h), its AF_UNIX sockets (core/net/unix.h), its futex waiters
+// (core/event/futex.h), its holds on objects (core/instance/object.h: the open file descriptions
+// among them, so that a pipe's reader sees end of file) and its doorbell (core/event/wake.h). Not
+// after: the caller is often a thread of the parent's host process, which may end as soon as its
+// wait returns. Workers call this, never the table alone. A host process that was not one
 // of the instance's is ignored, but for its part as a keeper: a keeper that is gone keeps nothing.
 // Returns the guest pid when this caller performed reaping, or 0 when already reported.
 void kernel_instance_reap_darwin_backings(Instance *instance);

@@ -1919,10 +1919,8 @@ int kernel_unix_service_snapshot_save(const KernelUnixService *service, int fd, 
     return error;
 }
 
-int kernel_unix_service_snapshot_restore(const KernelUnixService *service,
-                                         struct KernelSnapshotObject **shared_objects,
-                                         SnapshotReader *in, int *out_fd) {
-    if (!service || !service->instance || !service->files || !in || !out_fd) return -LINUX_EINVAL;
+static int service_snapshot_restore(const KernelUnixService *service, KernelProcess *proc,
+                                    struct KernelSnapshotObject **shared_objects, SnapshotReader *in, int *out_fd) {
     *out_fd = -1;
     uint32_t kind = snapshot_get_u32(in);
     if (in->error) return in->error;
@@ -1930,9 +1928,8 @@ int kernel_unix_service_snapshot_restore(const KernelUnixService *service,
     uint32_t version = kind >> 16;
     size_t body_pos = in->position;
 
-    KernelProcess proc = {.instance = service->instance};
     KernelSnapshotRestore fake = {
-        .process = &proc,
+        .process = proc,
         .objects = shared_objects ? *shared_objects : NULL,
     };
     GuestFdResource res = {0};
@@ -1990,4 +1987,18 @@ int kernel_unix_service_snapshot_restore(const KernelUnixService *service,
     }
     *out_fd = fd;
     return 0;
+}
+
+int kernel_unix_service_snapshot_restore(const KernelUnixService *service,
+                                         struct KernelSnapshotObject **shared_objects,
+                                         SnapshotReader *in, int *out_fd) {
+    if (!service || !service->instance || !service->files || !in || !out_fd) return -LINUX_EINVAL;
+    // The process the restore is for: nothing but the instance. On the heap, never the stack: a
+    // KernelProcess is over a megabyte (core/task/task.h).
+    KernelProcess *proc = calloc(1, sizeof(*proc));
+    if (!proc) return -LINUX_ENOMEM;
+    proc->instance = service->instance;
+    int error = service_snapshot_restore(service, proc, shared_objects, in, out_fd);
+    free(proc);
+    return error;
 }

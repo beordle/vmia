@@ -322,6 +322,21 @@ It replaces direct calls of `kernel_ptable_host_exited`: the FUSE work defines i
 (core/instance_local.c, returning nothing: the process table, then the channels, then FUSE's open
 file holds), and every reporter below, the brokers included, calls it.
 
+**Released before it is waitable.** The table claims the death first (`KERNEL_PID_HOST_GONE`), then,
+with the table unlocked and before the process becomes a zombie its parent can wait for, the
+instance lets go of all it held (`release_before_exit` in core/instance/instance_local.c: file locks
+and SEM_UNDO, channels, FUSE, binder, AF_UNIX, futex waiters, object holds, perf, doorbell; then the
+reaps: pipe ends, epoll, sockets, terminals, OFD locks nobody holds any more), as Linux's `do_exit`
+does before `exit_notify`. Only the wake-ups of pollers come after. It used to be the other way
+round, and that lost holds: the reporter is usually the reaper thread of the *parent's* host
+process, and a parent whose wait returned could end, killing that thread between the two. A pipe
+whose write end the dead child held then kept a writer for ever, and its reader never saw end of
+file (`tests/linux/inprocess.c`'s `many_children`: a third of `shadow-inprocess` runs hung on Linux
+6.18; `check_objects_released_before_exit_notice` in tests/core/test_instance.c). A process that
+ended itself (`kernel_process_exit`: a vfork child or one of a window's processes) was a zombie
+before its host process went; its holds still go when the death is reported. Not covered: a parent
+killed (SIGKILL) while its reaper is in the release itself loses the rest of it.
+
 The reporters are whoever the host kernel reports a death to, and the broker is the reporter of
 last resort:
 

@@ -65,6 +65,44 @@ static void check_locks_released_before_exit_notice(void) {
     kernel_local_instance_destroy(&local);
 }
 
+typedef struct {
+    Instance *instance;
+    KernelObjectId held;
+    unsigned notices;
+} ExitObjectCheck;
+
+static void check_objects_at_exit_notice(void *context, const KernelPidNotice *notice) {
+    ExitObjectCheck *check = context;
+    if (!notice->signal) return;
+    CHECK(!kernel_object_held(check->instance->objects, check->held, 2));
+    CHECK(!kernel_object_live(check->instance->objects, check->held));
+    ++check->notices;
+}
+
+// What a dead process held (an open file description: a pipe's last write end) is let go of before
+// its parent is told and can wait: the parent may end as soon as its wait returns, and with it the
+// reaper thread of its host process that reports the death (tests/linux/inprocess.c, many_children).
+static void check_objects_released_before_exit_notice(void) {
+    KernelLocalInstance local;
+    ExitObjectCheck check = {.instance = &local.instance};
+    const KernelProcessTableHost host = {.notify = check_objects_at_exit_notice};
+    memset(&shared, 0, sizeof(shared));
+    CHECK_EQ(kernel_local_instance_init(&local, &shared, 1, &host, NULL, &check), 0);
+    KernelProcessTable *table = local.instance.processes;
+    CHECK_EQ(kernel_ptable_add_process(table, 0, 0, 17, 100, 100, "parent"), 1);
+    CHECK_EQ(kernel_ptable_add_process(table, 0, 1, 17, 101, 101, "child"), 2);
+    const KernelObjectKey key = {.kind = KERNEL_OBJECT_ANONYMOUS};
+    CHECK_EQ(kernel_object_get(local.instance.objects, &key, &check.held), 0);
+    CHECK_EQ(kernel_object_hold(local.instance.objects, check.held, 2, 0), 0);
+    kernel_object_put(local.instance.objects, check.held); // the parent's: only the child holds it
+    CHECK(kernel_object_live(local.instance.objects, check.held));
+    CHECK_EQ(kernel_instance_process_gone(&local.instance, 101, 0, 0, 0), 2);
+    CHECK_EQ(check.notices, 1);
+    KernelWaitResult result;
+    CHECK_EQ(kernel_ptable_wait_once(table, 1, 2, KERNEL_WEXITED, &result, NULL), 2);
+    kernel_local_instance_destroy(&local);
+}
+
 static void check_unix_lock_released_with_unread_right(void) {
     KernelLocalInstance local;
     CHECK_EQ(new_instance(&local), 0);
@@ -247,6 +285,7 @@ static void check_dns_map(void) {
 int main(void) {
     check_table();
     check_locks_released_before_exit_notice();
+    check_objects_released_before_exit_notice();
     check_unix_lock_released_with_unread_right();
     check_posix_cycle_across_files();
     check_loopback();

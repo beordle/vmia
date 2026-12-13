@@ -752,7 +752,9 @@ void kernel_ptable_exit_usage(KernelProcessTable *table, int32_t pid, uint64_t u
 // worker that owns the host child sees when it reaps it. A process that did not end through
 // kernel_ptable_exit (killed by the host, crashed) ends now; for one that did, only its CPU times
 // are taken. Runs release_locks for each newly exiting process before publishing its exit, with
-// the process table unlocked. Returns its pid, or 0 when the table does not know the host process.
+// the process table unlocked: everything the process held goes there (kernel_instance_process_gone),
+// for once the exit is out its parent may wait, end, and take the caller with it. Returns its pid,
+// or 0 when the table does not know the host process.
 int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32_t status, uint64_t user_ns,
                                   uint64_t system_ns, void (*release_locks)(void *, int32_t), void *context);
 // Process `pid` stopped by signal `signal`, or (`signal` 0) continued: its parent is told.

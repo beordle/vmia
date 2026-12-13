@@ -50,6 +50,10 @@ typedef struct KernelProcess {
     // both together (HostMem; host/linux/memory.h, host/win32/memory.c, macOS's execution memory).
     GuestMemory *memory;
     // Mach names belong to the process. Exec installs a fresh namespace for the new image.
+    // It makes a KernelProcess over a megabyte (1.6 MB on x86-64), more than a thread's dispatch
+    // stack holds (1 MB in the Linux worker): a KernelProcess is set field by field where it lies
+    // (in calloc's zeros), never built as a value, a compound literal or a return, which is a
+    // temporary on the stack. A fork in a window makes the child's on a guest thread's stack.
     DarwinAbiState darwin;
     DarwinAuditInfo darwin_audit; // the guest audit session survives exec
     uint32_t darwin_task_qos[2]; // base latency and throughput policies of the task

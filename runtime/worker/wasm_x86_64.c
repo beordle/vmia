@@ -3224,11 +3224,17 @@ static WasmProcess *make_process(void) {
     self->serial = ++worker.processes_made;
     self->space.memory.objects = worker.instance.instance.objects;
     exec_hooks_set(&self->space.memory, &exec_hooks, self);
-    self->process = (KernelProcess){.machine = GUEST_X86_64, .dual_isa = 1, .abi = &guest_abi_x86_64,
-                                    .host = wasm_host_system(&host_worker, &nommu_host_mem, &host_task),
-                                    .memory = &self->space.memory, .files = &self->kernel_files,
-                                    .sockets = &self->sockets, .instance = &worker.instance.instance,
-                                    .sched = &worker.sched};
+    // Field by field into calloc's zeros, never as a value: KernelProcess is over a megabyte
+    // (core/task/task.h), more than a stack it may be built on holds.
+    self->process.machine = GUEST_X86_64;
+    self->process.dual_isa = 1;
+    self->process.abi = &guest_abi_x86_64;
+    self->process.host = wasm_host_system(&host_worker, &nommu_host_mem, &host_task);
+    self->process.memory = &self->space.memory;
+    self->process.files = &self->kernel_files;
+    self->process.sockets = &self->sockets;
+    self->process.instance = &worker.instance.instance;
+    self->process.sched = &worker.sched;
     kernel_locks_init(&self->process.locks);
     kernel_futex_init(&self->futexes);
     self->sockets = (GuestSockets){.memory = &self->space.memory, .files = &self->files,

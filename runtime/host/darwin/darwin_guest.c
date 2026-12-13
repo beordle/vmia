@@ -1002,8 +1002,15 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
                       int restoring) {
     host_system.mem = engine->mem ? engine->mem : &darwin_guest_mem;
     host_system.task = engine->task ? engine->task : &darwin_guest_task;
-    root.process = (KernelProcess){.machine = engine->machine, .abi = engine->abi, .host = &host_system,
-                                   .memory = memory, .files = &root.kernel_files, .sockets = &root.sockets};
+    // Cleared and set in place, never built as a value: KernelProcess is over a megabyte
+    // (core/task/task.h), more than a stack it may be built on holds.
+    memset(&root.process, 0, sizeof(root.process));
+    root.process.machine = engine->machine;
+    root.process.abi = engine->abi;
+    root.process.host = &host_system;
+    root.process.memory = memory;
+    root.process.files = &root.kernel_files;
+    root.process.sockets = &root.sockets;
     root.exit_ran = 0;
     root.memory = memory;
     root.space = space;
@@ -2726,9 +2733,15 @@ int darwin_guest_process_new(const KernelProcess *creator, GuestMemory *memory, 
     const KernelProcess *model = &owner_of(creator)->process;
     DarwinGuestProcess *self = calloc(1, sizeof(*self));
     if (!self) return -LINUX_ENOMEM;
-    self->process = (KernelProcess){.machine = model->machine, .abi = model->abi, .host = &host_system,
-                                    .memory = memory, .instance = model->instance, .files = &self->kernel_files,
-                                    .sockets = &self->sockets};
+    // Field by field into calloc's zeros, never as a value: KernelProcess is over a megabyte
+    // (core/task/task.h), more than a stack it may be built on holds.
+    self->process.machine = model->machine;
+    self->process.abi = model->abi;
+    self->process.host = &host_system;
+    self->process.memory = memory;
+    self->process.instance = model->instance;
+    self->process.files = &self->kernel_files;
+    self->process.sockets = &self->sockets;
     kernel_locks_init(&self->process.locks);
     memory->objects = model->instance->objects;
     self->memory = memory;

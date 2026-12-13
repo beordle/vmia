@@ -263,20 +263,16 @@ static void keepers_process_gone(KernelKeepers *keepers, int64_t host) {
     }
 }
 
-// What a process lets go of before its parent can wait for it (Linux's do_exit, before
-// exit_notify): its file locks, and its SEM_UNDO adjustments are applied.
-static void release_process_locks(void *context, int32_t pid) {
-    kernel_instance_file_locks_reap(context, pid);
-    kernel_sysv_process_exit(context, pid);
-}
-
-int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
-                                     uint64_t system_ns) {
-    if (!instance || !instance->processes) return 0;
-    keepers_process_gone(instance->keepers, host);
-    int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns,
-                                          release_process_locks, instance);
-    if (pid <= 0) return 0;
+// What a dead process lets go of, as Linux's do_exit does before exit_notify: its file locks (its
+// SEM_UNDO adjustments applied), what the instance's channels and their users hold for it, its
+// AF_UNIX sockets, futex waiters, holds on objects (its open file descriptions among them) and
+// doorbell. All of it goes before its parent can wait for it: once the wait returns, the parent
+// may end, and with it the thread that reports the death (the reaper is a thread of the parent's
+// host process), so nothing may be left for after the exit is out. A pipe whose last writer was
+// the child would otherwise keep that writer for ever, and its reader would never see end of file.
+static void release_process(Instance *instance, int64_t host, int32_t pid) {
+    kernel_instance_file_locks_reap(instance, pid);
+    kernel_sysv_process_exit(instance, pid);
     if (instance->channels) kernel_channel_process_gone(instance->channels, pid, host);
     kernel_lease_process_gone(instance->leases, instance->processes, pid);
     kernel_fuse_process_gone(instance, pid);
@@ -284,21 +280,56 @@ int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int statu
     if (instance->unix_sockets) kernel_unix_process_gone(instance->unix_sockets, pid);
     kernel_futex_shared_process_gone(instance->futexes, pid);
     kernel_objects_process_gone(instance->objects, pid);
+    kernel_perf_process_gone(instance->perf, pid);
+    if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
+}
+
+// What the instance's objects do once their holders are gone: the descriptions, sockets and pipe
+// ends nobody holds end, and their peers see it (a pipe's reader end of file).
+static void reap_released(Instance *instance) {
     kernel_instance_reap_darwin_backings(instance);
     if (instance->unix_sockets) kernel_transport_sweep_owners(instance->unix_sockets);
-    kernel_perf_process_gone(instance->perf, pid);
     kernel_udp_reap(instance);
     if (instance->reap_sockets) instance->reap_sockets(instance);
     kernel_shared_epoll_reap(instance);
     kernel_shared_fifo_reap(instance);
     kernel_pty_reap(instance); // a master its process held hangs its replica up
     kernel_instance_file_locks_reap(instance, 0); // OFD locks follow their description's last reference
+}
+
+typedef struct {
+    Instance *instance;
+    int64_t host;
+    int32_t first; // the first process released before its exit was out
+} ProcessGone;
+
+// kernel_ptable_host_exited's release_locks: each process the death ends, before it is waitable.
+static void release_before_exit(void *context, int32_t pid) {
+    ProcessGone *gone = context;
+    if (!gone->first) gone->first = pid;
+    release_process(gone->instance, gone->host, pid);
+    reap_released(gone->instance);
+}
+
+int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
+                                     uint64_t system_ns) {
+    if (!instance || !instance->processes) return 0;
+    keepers_process_gone(instance->keepers, host);
+    ProcessGone gone = {.instance = instance, .host = host};
+    int32_t pid = kernel_ptable_host_exited(instance->processes, host, status, user_ns, system_ns,
+                                          release_before_exit, &gone);
+    if (pid <= 0) return 0;
+    // A process that ended itself (kernel_process_exit) was a zombie before its host process went:
+    // what it held goes now.
+    if (gone.first != pid) {
+        release_process(instance, host, pid);
+        reap_released(instance);
+    }
     if (instance->events) {
         kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_IN);
         kernel_wake_notify(instance->wake, &instance->events->host_requests, GUEST_EVENT_IN);
     }
     if (instance->task_exits) kernel_wake_notify(instance->wake, instance->task_exits, GUEST_EVENT_IN);
-    if (instance->wake) kernel_wake_process_gone(instance->wake->area, pid);
     return pid;
 }
 

@@ -247,7 +247,7 @@ static GuestFdTable *files_of(const KernelTask *task) { return kernel_task_files
 
 // What a guest process of the worker is to core/ (core/task/task.h), before the rest of it is set:
 // its machine, the worker's Host, its memory, files and sockets.
-static KernelProcess process_record(WorkerProcess *self);
+static void process_record(WorkerProcess *self);
 
 // The process the thread that calls runs for (a guest thread's: `active`).
 static WorkerProcess *active_process(void) { return worker_process(active->guest.task.process); }
@@ -1030,7 +1030,7 @@ static const char *restore_worker(WorkerProcess *self, const WindowsSnapshotView
     const char *failure = mount_file_systems(self, engine->machine);
     if (failure) return failure;
 
-    self->process = process_record(self);
+    process_record(self);
     self->process.vdso_sigreturn = process->vdso_sigreturn;
     if (kernel_signal_set_cpu(&self->process, &worker.cpu)) return "the fork snapshot's CPU has no signal frame layout";
     const char *egress = windows_snapshot_find(view, PART_EGRESS, &size);
@@ -1247,9 +1247,16 @@ static const HostTask host_task = {
 static const Host host_system = {.thread = &windows_host_thread, .proc = &windows_host_proc, .mem = &host_mem,
                                  .task = &host_task, .events = &windows_fd_events};
 
-static KernelProcess process_record(WorkerProcess *self) {
-    return (KernelProcess){.machine = engine->machine, .abi = engine->abi, .host = &host_system,
-                           .memory = &self->image.memory, .files = &self->kernel_files, .sockets = &self->sockets};
+// Clears self->process and sets what makes it this worker's, in place: KernelProcess is over a
+// megabyte (core/task/task.h), never built as a value or returned by one on a stack.
+static void process_record(WorkerProcess *self) {
+    memset(&self->process, 0, sizeof(self->process));
+    self->process.machine = engine->machine;
+    self->process.abi = engine->abi;
+    self->process.host = &host_system;
+    self->process.memory = &self->image.memory;
+    self->process.files = &self->kernel_files;
+    self->process.sockets = &self->sockets;
 }
 
 // A guest process of this host process, empty: the root, which the worker's start fills, or one that
@@ -1258,7 +1265,7 @@ static KernelProcess process_record(WorkerProcess *self) {
 static WorkerProcess *make_process(void) {
     WorkerProcess *self = calloc(1, sizeof(*self));
     if (!self) return NULL;
-    self->process = process_record(self);
+    process_record(self);
     kernel_locks_init(&self->process.locks);
     self->sockets = (GuestSockets){.memory = &self->image.memory, .files = &self->files,
                                    .kernel_files = &self->kernel_files, .unlock = kernel_block_begin_current,
@@ -1689,7 +1696,7 @@ static const char *publish_ports(const WindowsWorkerOptions *options) {
 
 // Continues the process the snapshot `options->snapshot` holds. Returns only if it cannot.
 static int restore_guest(WorkerProcess *self, const WindowsWorkerOptions *options) {
-    self->process = process_record(self);
+    process_record(self);
     // The process table comes from the snapshot: the process keeps its pid, its threads their tids.
     const WindowsInstanceMember member = {
         .process = &self->process, .memory = &self->image.memory, .futex = &self->futex,
@@ -1808,7 +1815,7 @@ static int run_first_program(WorkerProcess *self, GuestAddress entry, GuestAddre
 // `options` name. Returns only if it cannot.
 static int start_guest(WorkerProcess *self, const WindowsWorkerOptions *options) {
     GuestAddress entry, sp;
-    self->process = process_record(self);
+    process_record(self);
     if (kernel_signal_set_cpu(&self->process, &worker.cpu)) return reject("the guest's CPU has no signal frame layout");
     // The instance first: its processes share the program's image (core/task/image.h), and the
     // translations of its code, in banks this process makes (shared_banks).
