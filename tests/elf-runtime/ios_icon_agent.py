@@ -31,7 +31,7 @@ GENERAL_DIGESTS = {
 SETTINGS_DESCRIPTOR = UUID("32AFEB06-1183-3764-B197-7B175B199D11")
 
 
-def cached_row(index, directory, name):
+def cached_bitmap(index, directory, name):
     """Read only the observed 29 pt @3x, single 8-bit bitmap layout."""
     key = (ROW_DIGESTS | GENERAL_DIGESTS)[name].bytes
     pos = index.find(key)
@@ -52,7 +52,24 @@ def cached_row(index, directory, name):
     if (len(data) != 48 + length or
             struct.unpack_from("<4Iff", data) != (9, length, 0, 3, 29, 29)):
         raise RuntimeError(f"{path}: unsupported or truncated icon bitmap")
-    return b"".join(data[48 + (87 * y + 12) * 4:48 + (87 * y + 75) * 4] for y in range(12, 75))
+    return data[48:]
+
+
+def cached_row(index, directory, name):
+    pixels = cached_bitmap(index, directory, name)
+    return b"".join(pixels[(87 * y + 12) * 4:(87 * y + 75) * 4] for y in range(12, 75))
+
+
+def check_row_readback(directory, reference):
+    """Verify the writer's complete RGBA images against the two indexed files."""
+    index = read_index(directory)
+    with reference.open("rb") as source:
+        for name in ("gear", "accessibility"):
+            pixels = cached_bitmap(index, directory, name)
+            if source.read(len(pixels)) != pixels:
+                raise RuntimeError(f"{name}: client readback differs from cached bitmap")
+        if source.read(1):
+            raise RuntimeError("trailing client readback bytes")
 
 
 def read_index(directory):

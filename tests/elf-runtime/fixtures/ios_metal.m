@@ -9,6 +9,9 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -213,12 +216,23 @@ static int check_agent(bool registered, bool prepare) {
 
 // A default 29 pt descriptor produces the same pixels under another key.
 // On 23B86 the Settings list uses the bordered 29 pt @3x variant.
-static int check_list_rows(void) {
-    enum { side = 87, bytes = side * side * 4 };
+enum { row_side = 87, row_bytes = row_side * row_side * 4 };
+
+static ISImageDescriptor *list_descriptor(void) {
     ISImageDescriptor *desc = [(ISImageDescriptor *)[NSClassFromString(@"ISImageDescriptor") alloc]
                                initWithSize:CGSizeMake(29, 29) scale:3];
-    CHECK([desc respondsToSelector:@selector(setDrawBorder:)]);
+    if (![desc respondsToSelector:@selector(setDrawBorder:)]) return nil;
     [desc setDrawBorder:YES];
+    return desc;
+}
+
+// A writer captures both full bitmaps. A separate reader must match them
+// on the first lookup, before any local preparation could mask a cache miss.
+static int check_list_rows(NSMutableData *output, NSData *expected) {
+    enum { side = row_side, bytes = row_bytes };
+    ISImageDescriptor *desc = list_descriptor();
+    CHECK(desc);
+    NSUInteger offset = 0;
     fprintf(stderr, "List descriptor: %s\n", desc.description.UTF8String);
     unsigned char first[bytes] = {0};
     bool valid = true;
@@ -231,7 +245,13 @@ static int check_list_rows(void) {
         CHECK([original respondsToSelector:@selector(CGImage)]);
         unsigned char before[bytes] = {0}, retained[bytes] = {0}, pixels[bytes] = {0}, fresh[bytes] = {0};
         CHECK(!read_square([original CGImage], before, side));
-        [icon prepareImagesForDescriptors:@[desc]];
+        if (expected) {
+            CHECK(expected.length == 2 * bytes);
+            CHECK(!memcmp(before, (const unsigned char *)expected.bytes + offset, bytes));
+            offset += bytes;
+        } else {
+            [icon prepareImagesForDescriptors:@[desc]];
+        }
         CHECK(!read_square([original CGImage], retained, side));
         __attribute__((objc_precise_lifetime)) id<SymbolImage> reread = [icon imageForDescriptor:desc];
         CHECK([reread respondsToSelector:@selector(CGImage)]);
@@ -255,6 +275,8 @@ static int check_list_rows(void) {
         }
         // A cold object can stay unchanged. Require real pixels on the new
         // lookup and agreement with a separate icon, even on a warm cache.
+        if (output) [output appendBytes:pixels length:bytes];
+        if (expected) CHECK(!memcmp(before, pixels, bytes));
         bool same = !memcmp(fresh, pixels, bytes);
         fprintf(stderr, "List %s: %s -> %s, %u -> %u opaque, retained %s, fresh %s, span %u, %u colored\n",
                 name.UTF8String, object_getClassName(original), object_getClassName(reread), initial, opaque,
@@ -264,6 +286,84 @@ static int check_list_rows(void) {
         if ([name isEqualToString:@"gear"]) memcpy(first, pixels, bytes);
         else valid &= colored > 256 && changed > 256;
     }
+    CHECK(valid);
+    return 0;
+}
+
+extern char **environ;
+
+static int run_row_client(char *path, char *mode, char *file) {
+    char *args[] = {path, "--auto-device", mode, file, NULL};
+    pid_t child;
+    CHECK(!posix_spawn(&child, path, NULL, NULL, args, environ));
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    fprintf(stderr, "List client %d %s exit %d\n", child, mode, WEXITSTATUS(status));
+    return WEXITSTATUS(status);
+}
+
+@protocol IconManager <NSObject>
++ (id<IconManager>)sharedInstance;
+- (void)addObserver:(id)object;
+- (void)removeObserver:(id)object;
+@end
+
+@interface VMIAIconObserver : NSObject
+@property(atomic) NSUInteger calls;
+@end
+@implementation VMIAIconObserver
+- (void)iconManager:(id)manager didInvalidateIcons:(id)icons {
+    (void)manager;
+    (void)icons;
+    @synchronized (self) { self.calls++; }
+}
+@end
+
+static int check_shared_rows(char *path, char *file) {
+    ISImageDescriptor *desc = list_descriptor();
+    CHECK(desc);
+    Class<IconManager> cls = NSClassFromString(@"ISIconManager");
+    CHECK([(Class)cls respondsToSelector:@selector(sharedInstance)]);
+    id<IconManager> manager = [cls sharedInstance];
+    CHECK([manager respondsToSelector:@selector(addObserver:)] &&
+          [manager respondsToSelector:@selector(removeObserver:)]);
+    VMIAIconObserver *observer = [VMIAIconObserver new];
+    [manager addObserver:observer];
+    ISIcon *icons[2];
+    id<SymbolImage> originals[2];
+    unsigned char before[2][row_bytes] = {0};
+    for (unsigned i = 0; i < 2; ++i) {
+        NSString *type = i ? @"com.apple.graphic-icon.accessibility" : @"com.apple.graphic-icon.gear";
+        icons[i] = [(ISIcon *)[NSClassFromString(@"ISIcon") alloc] initWithType:type];
+        CHECK([icons[i] respondsToSelector:@selector(imageForDescriptor:)]);
+        originals[i] = [icons[i] imageForDescriptor:desc];
+        CHECK([originals[i] respondsToSelector:@selector(CGImage)]);
+        CHECK(!read_square([originals[i] CGImage], before[i], row_side));
+    }
+    CHECK(!run_row_client(path, "--write-rows", file));
+    NSData *reference = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:file]];
+    CHECK(reference.length == 2 * row_bytes);
+    bool valid = true;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        if (pass) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2]];
+        for (unsigned i = 0; i < 2; ++i) {
+            unsigned char held[row_bytes] = {0}, pixels[row_bytes] = {0};
+            CHECK(!read_square([originals[i] CGImage], held, row_side));
+            __attribute__((objc_precise_lifetime)) id<SymbolImage> image = [icons[i] imageForDescriptor:desc];
+            CHECK([image respondsToSelector:@selector(CGImage)]);
+            CHECK(!read_square([image CGImage], pixels, row_side));
+            bool match = !memcmp(pixels, (const unsigned char *)reference.bytes + i * row_bytes, row_bytes);
+            fprintf(stderr, "List %s +%us: %s retained %s, reread %s %s writer\n",
+                    i ? "accessibility" : "gear", 2 * pass, object_getClassName(originals[i]),
+                    memcmp(before[i], held, row_bytes) ? "changed" : "unchanged",
+                    object_getClassName(image), match ? "matches" : "differs from");
+            valid &= match;
+        }
+    }
+    // A first insertion need not invalidate an existing cache entry.
+    [manager removeObserver:observer];
+    fprintf(stderr, "List invalidations observed: %lu\n", (unsigned long)observer.calls);
+    CHECK(!run_row_client(path, "--read-rows", file));
     CHECK(valid);
     return 0;
 }
@@ -443,6 +543,26 @@ int main(int argc, char **argv) {
         const char *coreui = "/System/Library/PrivateFrameworks/CoreUI.framework/CoreUI";
         const char *icons = "/System/Library/PrivateFrameworks/IconServices.framework/IconServices";
 #if VMIA_TEST_EARLY_METAL
+        if (argc == 4 && (!strcmp(argv[2], "--write-rows") || !strcmp(argv[2], "--read-rows"))) {
+            CHECK(dlopen(icons, RTLD_NOW));
+            NSString *file = [NSString stringWithUTF8String:argv[3]];
+            if (!strcmp(argv[2], "--read-rows")) {
+                NSData *reference = [NSData dataWithContentsOfFile:file];
+                CHECK(reference.length == 2 * row_bytes);
+                return check_list_rows(nil, reference);
+            }
+            NSMutableData *output = [NSMutableData data];
+            CHECK(!check_list_rows(output, nil));
+            CHECK([output writeToFile:file atomically:NO]);
+            return 0;
+        }
+        if (argc == 6 && !strcmp(argv[2], "--cross-process-icons")) {
+            if (!freopen(argv[3], "w", stderr)) return 1;
+            setvbuf(stderr, NULL, _IONBF, 0);
+            CHECK(dlopen(icons, RTLD_NOW));
+            CHECK(settings_registered());
+            return check_shared_rows(argv[4], argv[5]);
+        }
         if (argc == 4 && (!strcmp(argv[2], "--icon-agent") || !strcmp(argv[2], "--registered-icons"))) {
             if (!freopen(argv[3], "w", stderr)) return 1;
             setvbuf(stderr, NULL, _IONBF, 0);
@@ -452,7 +572,7 @@ int main(int argc, char **argv) {
             // Run the direct resource control last. Warming the renderer first
             // would change the cold request, and a good control cannot fix it.
             int agent = check_agent(true, false);
-            int rows = check_list_rows();
+            int rows = check_list_rows(nil, nil);
             int prepared = check_agent(true, true);
             int resources = check_settings_rows();
             fprintf(stderr, "Settings checks: agent=%d prepared=%d resources=%d list=%d (0 means success)\n",

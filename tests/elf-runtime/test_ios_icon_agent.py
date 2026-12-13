@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from uuid import UUID
 
-from ios_icon_agent import ROW_DIGESTS, check_icon_agent, check_registration, check_settings_cache, match_rows
+from ios_icon_agent import (ROW_DIGESTS, check_icon_agent, check_registration, check_row_readback,
+                            check_settings_cache, match_rows)
 
 
 def event(pid, status):
@@ -42,6 +43,18 @@ class SettingsCacheTest(unittest.TestCase):
         result = check_settings_cache(self.directory)
         self.assertEqual(result["gear"], (3969, 255, 0))
         self.assertEqual(result["accessibility"], (3969, 255, 1953))
+
+    def test_full_client_readback(self):
+        file = self.directory / "rows.raw"
+        gear, access = (self.files[name].read_bytes()[48:] for name in ("gear", "accessibility"))
+        file.write_bytes(gear + access)
+        check_row_readback(self.directory, file)
+        for images, reason in ((access + gear, "gear"), (gear + access[:-1], "accessibility"),
+                               (gear + access + b"x", "trailing"), (b"x" + gear[1:] + access, "gear")):
+            with self.subTest(reason=reason):
+                file.write_bytes(images)
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    check_row_readback(self.directory, file)
 
     def test_default_descriptor_does_not_prove_settings_cache_hit(self):
         entries = bytearray(self.index.read_bytes())
