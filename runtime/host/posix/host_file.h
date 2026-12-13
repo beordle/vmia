@@ -101,12 +101,14 @@ typedef ssize_t (*HostOwnerBroker)(int dir, const char *name, int nofollow, Host
 ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size);
 // Marks the worker as seccomp-caged: its owner calls go to the owner broker (none: it keeps no
 // records), and the /proc/self/fd pipe reopen is refused. A chown's chmod goes to the fchmod broker
-// and, without Landlock, the fchmodat broker; an open file's times (futimens) go to the futimens
+// and the fchmodat broker; an open file's times (futimens) go to the futimens
 // broker, which, as fchmod's, refuses a file on a read-only mount.
 void host_file_set_caged(int caged);
 void host_file_set_owner_broker(HostOwnerBroker broker);
 void host_file_set_fchmod_broker(int (*fn)(int fd, unsigned mode));
 void host_file_set_fchmodat_broker(int (*fn)(int dir, const char *name, unsigned mode));
+// A resolved path component. The broker never follows a final symlink. Returns -1 with errno on failure.
+int host_file_fchmodat(int dir, const char *name, unsigned mode, int nofollow);
 void host_file_set_futimens_broker(int (*fn)(int fd, const struct timespec times[2]));
 // The locks a caged worker holds on an open file (a snapshot's list) come from the broker, which
 // reads the worker's /proc fdinfo: the cage opens no /proc path.

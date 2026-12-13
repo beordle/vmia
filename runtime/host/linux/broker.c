@@ -667,8 +667,12 @@ int linux_broker_unlinkat(int dir_fd, const char *name, int flags) {
 }
 
 int linux_broker_fchmodat(int dir_fd, const char *name, unsigned mode) {
-    int rc = bio_shm_call(BIO_FCHMODAT, 0, mode, 0, dir_fd, -1, name, strlen(name), NULL, 0, NULL, 0, NULL);
-    if (rc != -2) return rc;
+    // Only brokered opens invalidate the shared directory handle cache. With Landlock
+    // the worker opens directories directly, so pass the current descriptor each time.
+    if (linux_broker_is_caged()) {
+        int rc = bio_shm_call(BIO_FCHMODAT, 0, mode, 0, dir_fd, -1, name, strlen(name), NULL, 0, NULL, 0, NULL);
+        if (rc != -2) return rc;
+    }
     return bio_call(BIO_FCHMODAT, 0, mode, 0, name, strlen(name), NULL, 0, &dir_fd, 1, NULL, 0, NULL);
 }
 
@@ -1203,7 +1207,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         break;
     case BIO_FCHMODAT:
         if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
-        else if (fchmodat(fds[1], n1, (mode_t)(req.arg2 & 07777), 0)) err = -errno;
+        else if (fchmodat(fds[1], n1, (mode_t)(req.arg2 & 07777), AT_SYMLINK_NOFOLLOW)) err = -errno;
         break;
     case BIO_UTIMENSAT: {
         struct timespec ts[2];
@@ -1426,7 +1430,7 @@ static void serve_shm_slot(BioShmSlot *slot) {
         break;
     case BIO_FCHMODAT:
         if (bio_dir_handle_is_readonly(req.dir1)) err = -LINUX_EROFS;
-        else if (fchmodat(fd1, n1, (mode_t)(req.arg2 & 07777), 0)) err = -errno;
+        else if (fchmodat(fd1, n1, (mode_t)(req.arg2 & 07777), AT_SYMLINK_NOFOLLOW)) err = -errno;
         break;
     case BIO_UTIMENSAT:
         if (req.len2 != sizeof(struct timespec) * 2) {

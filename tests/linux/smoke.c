@@ -691,6 +691,16 @@ static void check_overlay(void) {
     report("overlay-rmdir", rmdir("/etc/dir") == -1 && errno == ENOTEMPTY && unlink("/etc/dir/x") == 0 &&
                             rmdir("/etc/dir") == 0 && access("/etc/dir", F_OK) == -1, "rm -r /etc/dir");
     report("overlay-opaque", mkdir("/etc/dir", 0755) == 0 && count_entries("/etc/dir") == 2, "a new /etc/dir is empty");
+    // Package installation changes directory permissions without following the final name.
+    report("overlay-chmod-nofollow", fchmodat(AT_FDCWD, "/etc/dir", 0751, AT_SYMLINK_NOFOLLOW) == 0 &&
+                                        stat("/etc/dir", &after) == 0 && (after.st_mode & 0777) == 0751,
+           "set the mode of a directory in the writable layer");
+    errno = 0;
+    report("overlay-chmod-link", symlink("dir", "/etc/dir-link") == 0 &&
+                                   fchmodat(AT_FDCWD, "/etc/dir-link", 0700, AT_SYMLINK_NOFOLLOW) == -1 &&
+                                   errno == EOPNOTSUPP && stat("/etc/dir", &after) == 0 &&
+                                   (after.st_mode & 0777) == 0751 && unlink("/etc/dir-link") == 0,
+           "leave the target of a symbolic link unchanged");
     // A file of the lower layer, open and mapped while chmod copies it up.
     int fd = open("/usr/lib/a", O_RDONLY);
     char *map = fd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;

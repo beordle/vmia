@@ -2729,7 +2729,6 @@ static const DirFsBrokerOps linux_dir_fs_broker = {
     .mkdirat = linux_broker_mkdirat,
     .mknodat = linux_broker_mknodat,
     .unlinkat = linux_broker_unlinkat,
-    .fchmodat = linux_broker_fchmodat,
     .utimensat = linux_broker_utimensat,
     .symlinkat = linux_broker_symlinkat,
     .renameat2 = linux_broker_renameat2,
@@ -2753,6 +2752,8 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
     host_file_set_futimens_broker(linux_broker_futimens);
     host_file_set_fd_locks_broker(linux_broker_fd_locks);
     host_file_set_fchmod_broker(linux_broker_fchmod);
+    // With AT_SYMLINK_NOFOLLOW musl uses fchmodat2, even on a Landlock host.
+    host_file_set_fchmodat_broker(linux_broker_fchmodat);
     posix_host_net_set_socket_broker(linux_broker_socket);
     if (linux_sandbox_landlock_active()) {
         if (linux_syscall_filter_install_worker(1))
@@ -2760,7 +2761,6 @@ static void enter_worker_cage(const RunSpec *spec, int restore) {
         return;
     }
     dir_fs_set_broker(&linux_dir_fs_broker);
-    host_file_set_fchmodat_broker(linux_broker_fchmodat);
     linux_broker_set_caged(1);
     if (linux_syscall_filter_install_worker(0))
         fail("cannot install worker seccomp cage (--debug no-seccomp or --unsafe runs without it)");
