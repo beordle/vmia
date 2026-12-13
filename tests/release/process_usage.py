@@ -85,6 +85,13 @@ print("Live per-process CPU, VSZ, RSS and unmap passed")
 
 # Only VMIA scopes /proc/meminfo to the processes in this test.
 if "--instance" in sys.argv:
+    import ctypes
+    class Info(ctypes.Structure):
+        _fields_ = [("uptime", ctypes.c_long), ("loads", ctypes.c_ulong * 3),
+                    ("total", ctypes.c_ulong), ("free", ctypes.c_ulong),
+                    ("shared", ctypes.c_ulong), ("rest", ctypes.c_byte * 128)]
+    info = Info()
+    libc = ctypes.CDLL(None)
     length = 24 << 20
     shared = mmap.mmap(-1, length, flags=mmap.MAP_SHARED | mmap.MAP_ANONYMOUS)
     for offset in range(0, length, 4096):
@@ -113,6 +120,10 @@ if "--instance" in sys.argv:
         print("Instance KiB", used, "sum RSS", total, "Shmem", mem["Shmem"], flush=True)
         assert abs(mem["Shmem"] - length // 1024) < 2048
         assert abs(total - used - length // 1024) < 2048
+        assert libc.sysinfo(ctypes.byref(info)) == 0
+        assert info.total // 1024 == mem["MemTotal"]
+        assert abs(info.free // 1024 - mem["MemFree"]) < 2048
+        assert info.shared // 1024 == mem["Shmem"]
     finally:
         os.close(writer)
         os.close(ready)

@@ -169,7 +169,7 @@ typedef struct {
     // Live memory counters belong to this binding only. Never stored in a snapshot.
     uint64_t mapped_bytes, resident_bytes;
     int64_t resident_at_ns; // host monotonic time, 0 until sampled for these mappings
-    int dedicated_worker; // this process alone may charge its host's CPU and working set
+    int dedicated_worker; // this process alone may charge its host's CPU time
     uint64_t children_user_ns, children_system_ns; // process: CPU time credited by consuming guest waits
     uint64_t start_ns;  // when it was created, on the monotonic clock
     uint64_t identity; // each allocation of a numeric pid/tid has its own identity

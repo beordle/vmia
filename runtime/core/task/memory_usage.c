@@ -17,6 +17,7 @@ static int tracked(const GuestRegion *r) {
 
 typedef struct {
     uint64_t private_bytes;
+    int64_t sampled_at_ns;
     KernelObjectId object;
     uint64_t first_page;
     uint32_t pages, more;
@@ -67,6 +68,7 @@ static int report_locked(KernelProcess *process, uint64_t identity, uint64_t ski
     int64_t now = host_clock_monotonic_ns();
     if (!shared && p.resident_at_ns > 0 && now >= p.resident_at_ns && now - p.resident_at_ns < 1000000000) {
         out->private_bytes = p.resident_bytes;
+        out->sampled_at_ns = p.resident_at_ns;
         *size = sizeof(*out);
         return 0;
     }
@@ -150,10 +152,7 @@ static int merge_report(Block **buckets, const Report *part, uint64_t *pages) {
 }
 
 // Neither the process-table lock nor a worker lock spans a remote wait.
-int kernel_memory_usage(KernelTask *task, KernelUsageSample *sample) {
-    int64_t now = host_clock_monotonic_ns();
-    if (sample->memory.at_ns > 0 && now >= sample->memory.at_ns && now - sample->memory.at_ns < 1000000000)
-        return 0;
+static int collect_memory(KernelTask *task, KernelUsageSample *sample, int64_t now) {
     KernelProcess *owner = task->process;
     KernelProcessTable *table = kernel_process_table(owner);
     if (!table || !owner->host || !owner->host->mem || !owner->host->mem->resident) return 0;
@@ -184,6 +183,8 @@ int kernel_memory_usage(KernelTask *task, KernelUsageSample *sample) {
                 error = -LINUX_EIO;
                 break;
             }
+            // Reusing a PID sample must not extend its lifetime by another second.
+            if (part->sampled_at_ns > 0 && part->sampled_at_ns < now) now = part->sampled_at_ns;
             private_bytes += part->private_bytes;
             error = merge_report(buckets, part, &pages);
             skip += part->pages * page;
@@ -202,4 +203,16 @@ int kernel_memory_usage(KernelTask *task, KernelUsageSample *sample) {
     sample->memory = (KernelMemoryTotals){private_bytes + pages * page, pages * page, now};
     kernel_ptable_memory_publish(table, sample->memory);
     return 0;
+}
+
+int kernel_memory_usage(KernelTask *task, KernelUsageSample *sample) {
+    int64_t now = host_clock_monotonic_ns();
+    if (sample->memory.at_ns > 0 && now >= sample->memory.at_ns && now - sample->memory.at_ns < 1000000000)
+        return 0;
+    int error = collect_memory(task, sample, now);
+    // A worker can exit or unmap a range between packets. Discard partial
+    // unions and retry once with a fresh member list, even under churn.
+    if (error == -LINUX_ESRCH || error == -LINUX_EAGAIN)
+        return collect_memory(task, sample, host_clock_monotonic_ns());
+    return error;
 }

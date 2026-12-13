@@ -61,12 +61,14 @@ In Vim press `i` to edit, then Esc, `:wq` and Enter to save and leave. In Nano p
 On Windows, Top shows the current VMIA instance. Allow a second for the first CPU interval and five seconds for the first load sample.
 
 - CPU includes all the instance's workers, including translation overhead. One busy thread uses about 12.5% on eight available CPUs.
-- Used memory is the workers' private committed memory. Total is the host's physical RAM as a reference. Free is the difference, so it can overstate what Windows can allocate. Check Task Manager for host memory pressure.
+- Used memory counts resident Linux mappings across the instance. VMIA counts each tracked shared object page once and excludes the Windows runtime and translator. Total is the host's physical RAM as a reference. Free is the difference, so it can overstate what Windows can allocate. Check Task Manager for host memory pressure.
 - Load averages track runnable guest tasks over 1, 5 and 15 minutes. The history starts over with a new broker, including after migration.
 
 Run `top -d 1` and wait for the second refresh to compare processes. In the default Windows worker mode, each process row uses the CPU time of its worker, including its threads. Alpine's BusyBox Top shows `VSZ` and `%VSZ`. These measure guest virtual mappings, including the initial stack. Reserving address space can increase VSZ without using RAM.
 
-For resident memory, read `VmRSS` in `/proc/<pid>/status`. VMIA counts resident pages in that process's Linux mappings, including its stack. Windows runtime and translator memory are excluded. A shared page counts in each process that maps it, so adding up RSS can double-count shared memory. The summary reports private committed memory and uses a different scope.
+For resident memory, read `VmRSS` in `/proc/<pid>/status`. VMIA counts resident pages in that process's Linux mappings, including its stack. Windows runtime and translator memory are excluded. A shared page counts in each process that maps it, so adding up RSS can double-count shared memory. The summary identifies shared pages by object and offset. Private mappings and pages with no tracked shared identity are counted separately, even when Windows happens to share their physical storage.
+
+Reading `/proc/meminfo` or calling `sysinfo()` refreshes the instance total on demand, with a one-second cache. There is no background memory scan. `Shmem` shows the resident portion of tracked shared mappings.
 
 VMIA samples RSS when opening `stat`, `status` or `statm` under a process directory. The three files share a sample for up to one second. Mapping or unmapping memory invalidates it immediately. The experimental shared-worker mode still lacks separate CPU counters for each guest process.
 

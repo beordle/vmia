@@ -47,6 +47,7 @@ static struct {
     KernelLocalInstance instance;      // over it: where deaths are reported
     int serving;
     ULONGLONG accounting_start;
+    uint64_t capacity_bytes;
     unsigned cpus;
     wchar_t pipe[PIPE_NAME_CHARS];
     char name[PIPE_NAME_CHARS];        // the pipe's, in UTF-8
@@ -177,13 +178,17 @@ static void member_ended(DWORD pid) {
 // Guest memory is measured only when a reader requests it.
 static void sample_job(ULONGLONG now) {
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION cpu;
-    MEMORYSTATUSEX memory = {.dwLength = sizeof(memory)};
-    if (!QueryInformationJobObject(broker.job, JobObjectBasicAccountingInformation, &cpu, sizeof(cpu), NULL) ||
-        !GlobalMemoryStatusEx(&memory)) return;
+    if (!QueryInformationJobObject(broker.job, JobObjectBasicAccountingInformation, &cpu, sizeof(cpu), NULL)) return;
+    if (!broker.capacity_bytes) {
+        // This is a reference capacity, not a periodic query of host free memory.
+        MEMORYSTATUSEX memory = {.dwLength = sizeof(memory)};
+        if (!GlobalMemoryStatusEx(&memory)) return;
+        broker.capacity_bytes = memory.ullTotalPhys;
+    }
     KernelUsageSample sample = {.elapsed_ns = (now - broker.accounting_start) * 1000000,
                                 .user_ns = (uint64_t)cpu.TotalUserTime.QuadPart * 100,
                                 .system_ns = (uint64_t)cpu.TotalKernelTime.QuadPart * 100,
-                                .capacity = memory.ullTotalPhys};
+                                .capacity = broker.capacity_bytes};
     AcquireSRWLockShared(&broker.lock);
     for (size_t i = 0; i < broker.count; ++i)
         windows_sample_worker(&broker.instance.processes, broker.members[i].process, broker.members[i].pid);
