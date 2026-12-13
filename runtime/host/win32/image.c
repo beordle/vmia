@@ -70,6 +70,7 @@ static int map_fixed_elf(const WindowsLoader *loader, const unsigned char *data,
     size_t total = previous_count + plan->region_count;
     GuestRegion *regions = realloc(image->memory.regions, total * sizeof(*regions));
     if (!regions) return -LINUX_ENOMEM;
+    image->memory.regions_indexed = 0;
     image->memory.regions = regions;
     GuestRegion *pages = regions + previous_count;
     uint64_t mask = image->memory.page_size - 1;
@@ -180,6 +181,7 @@ static int install_vdso(const WindowsLoader *loader, WindowsImage *image) {
     }
     image->vdso = (GuestAddress){(uintptr_t)address};
     regions[count] = (GuestRegion){.start = image->vdso, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
+    image->memory.regions_indexed = 0;
     image->memory.regions = regions;
     image->memory.region_count = count + 1;
     return 0;

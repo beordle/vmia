@@ -406,6 +406,7 @@ void darwin_space_destroy(DarwinGuestSpace *space) {
     if (space->kind == DARWIN_SPACE_RESERVED && space->size) {
         kernel_objects_forget(&space->memory);
         free(space->memory.regions);
+        space->memory.regions_indexed = 0;
         space->memory.regions = NULL;
         space->memory.region_count = 0;
         space->memory.stack = (GuestRegion){0};
@@ -422,6 +423,7 @@ void darwin_space_destroy(DarwinGuestSpace *space) {
     // are let go of here.
     kernel_objects_forget(&space->memory);
     free(space->memory.regions);
+    space->memory.regions_indexed = 0;
     space->memory.regions = NULL;
     space->memory.region_count = 0;
     space->memory.stack = (GuestRegion){0};

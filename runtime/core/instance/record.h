@@ -4,6 +4,7 @@
 // Self-contained, little-endian recording. No host pointers, guest buffers or locks.
 // The reader rejects other versions and layouts before interpreting any records.
 #include <stdint.h>
+#include "core/instance/record_mm.h"
 
 enum { RECORD_VERSION = 1, RECORD_SHARDS = 64, RECORD_CAPACITY = 2048, RECORD_TASKS = 8192, RECORD_DELIVERIES = 4096 };
 #define RECORD_MAGIC UINT64_C(0x3145434152544d56)
@@ -18,7 +19,7 @@ typedef enum {
     REC_BINDER_DEATH, REC_BINDER_WAIT, REC_BINDER_FAIL, REC_BINDER_NOTIFY,
     REC_BINDER_NOTICE_QUEUE, REC_MACH_SEND, REC_MACH_RECEIVE, REC_MACH_WAIT, REC_WORKQUEUE,
     REC_MACH_ROUTE, REC_PSI, REC_OOM_ADJ, REC_WAKE_LOCK, REC_WAKE_UNLOCK, REC_WAKE_STATS,
-    REC_LIMIT, REC_SLICE, REC_WAKE_SOURCE, REC_MAPPING, REC_EXECUTION, REC_COUNT
+    REC_LIMIT, REC_SLICE, REC_WAKE_SOURCE, REC_MAPPING, REC_EXECUTION, REC_VMA, REC_COUNT
 } RecordKind;
 // Stable wire IDs. Append new pools, never renumber existing ones.
 typedef enum {
@@ -39,6 +40,7 @@ typedef struct {
         struct { uint64_t used, capacity, requested; } limit;
         struct { uint64_t cpu_ns, queue_ns, sync_ns; } slice;
         struct { uint64_t calls, bytes, elapsed_ns; } mapping;
+        struct { uint64_t calls, probes, collisions; } vma;
         struct { uint64_t wall_ns, cpu_ns, total_cpu_ns; } execution;
     };
     uint64_t pc;
@@ -92,6 +94,7 @@ typedef struct {
 } RecordProducer;
 extern _Thread_local RecordProducer record_producer;
 struct KernelTask;
+void record_vma(struct KernelTask *task, const struct MmMetrics *metrics);
 void record_mapping(struct KernelTask *task, uint64_t bytes, uint64_t elapsed_ns, int batch, int success);
 void record_bind(struct KernelTask *task, uint64_t identity);
 void record_end(struct KernelTask *task);

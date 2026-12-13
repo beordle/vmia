@@ -1,6 +1,8 @@
 // Bounds-checked access to guest memory, shared by every part of core/.
 
 #include "core/guest.h"
+#include "core/instance/record_mm.h"
+#include "core/mm/region_index.h"
 #include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/instance/object.h"
@@ -29,16 +31,33 @@ static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned
                            const GuestRegion **region) {
     *region = &memory->stack;
     uint64_t bytes = available(**region, address, required);
-    for (size_t index = 0; !bytes && index < memory->region_count; ++index) {
+    if (!bytes && region_indexed(memory)) {
+        size_t probes = 0, i = region_lower_bound(memory, address, &probes);
+        if (i < memory->region_count) {
+            *region = &memory->regions[i];
+            bytes = available(**region, address, required);
+        }
+        mm_measure(MM_ACCESS, memory->region_count, probes, !bytes);
+        return bytes;
+    }
+    size_t index = 0;
+    for (; !bytes && index < memory->region_count; ++index) {
         *region = &memory->regions[index];
         bytes = available(**region, address, required);
     }
+    mm_measure(MM_ACCESS, memory->region_count, index, !bytes);
     return bytes;
 }
 
 int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t *index) {
     if (*index < memory->region_count && address - memory->regions[*index].start.value < memory->regions[*index].size)
         return 1;
+    if (region_indexed(memory)) {
+        size_t i = region_lower_bound(memory, address, NULL);
+        if (i == memory->region_count || memory->regions[i].start.value > address) return 0;
+        *index = i;
+        return 1;
+    }
     for (size_t i = 0; i < memory->region_count; ++i)
         if (address - memory->regions[i].start.value < memory->regions[i].size) {
             *index = i;

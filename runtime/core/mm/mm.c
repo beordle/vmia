@@ -1,5 +1,7 @@
 #include "core/mm/mm.h"
 #include "core/mm/placement.h"
+#include "core/instance/record_mm.h"
+#include "core/mm/region_index.h"
 #include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/instance/object.h"
@@ -17,13 +19,22 @@ enum {
 };
 
 int mm_find_region(const GuestMemory *memory, uint64_t addr, size_t *out_index) {
+    if (region_indexed(memory)) {
+        size_t probes = 0, i = region_lower_bound(memory, addr, &probes);
+        int found = i < memory->region_count && memory->regions[i].start.value <= addr;
+        if (found && out_index) *out_index = i;
+        mm_measure(MM_LOOKUP, memory->region_count, probes, !found);
+        return found;
+    }
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion r = memory->regions[i];
         if (addr >= r.start.value && addr - r.start.value < r.size) {
             if (out_index) *out_index = i;
+            mm_measure(MM_LOOKUP, memory->region_count, i + 1, 0);
             return 1;
         }
     }
+    mm_measure(MM_LOOKUP, memory->region_count, memory->region_count, 1);
     return 0;
 }
 
@@ -34,6 +45,10 @@ int mm_range_free(const GuestMemory *memory, uint64_t start, uint64_t size) {
         uint64_t sl = memory->stack.start.value;
         uint64_t sh = sl + memory->stack.size;
         if (sl < end && sh > start) return 0;
+    }
+    if (region_indexed(memory)) {
+        size_t i = region_lower_bound(memory, start, NULL);
+        return i == memory->region_count || memory->regions[i].start.value >= end;
     }
     for (size_t i = 0; i < memory->region_count; ++i) {
         uint64_t rl = memory->regions[i].start.value;
@@ -121,7 +136,7 @@ static int by_start(const void *left, const void *right) {
 
 // Sorts `regions` by address and joins each region to the one before it when they touch and have
 // the same permissions. Returns how many remain.
-static size_t coalesce(GuestRegion *regions, size_t count) {
+static size_t coalesce(GuestRegion *regions, size_t count, unsigned *indexed) {
     // Splits preserve address order. A map appends one replacement, usually the
     // only out-of-order item. Loader-provided lists can still require a full sort.
     for (size_t i = 1; i < count; ++i) {
@@ -138,8 +153,11 @@ static size_t coalesce(GuestRegion *regions, size_t count) {
         break;
     }
     size_t used = 0;
+    *indexed = 1;
     for (size_t i = 0; i < count; ++i) {
         GuestRegion *last = used ? &regions[used - 1] : NULL;
+        if (!regions[i].size || regions[i].size > UINT64_MAX - regions[i].start.value ||
+            (last && last->start.value + last->size > regions[i].start.value)) *indexed = 0;
         if (last && last->start.value + last->size == regions[i].start.value &&
             last->permissions == regions[i].permissions && kernel_object_same(last->object, regions[i].object) &&
             (!kernel_object_valid(last->object) || last->offset + last->size == regions[i].offset) &&
@@ -245,7 +263,7 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
     }
     GuestRegion *old = memory->regions;
     memory->regions = updated;
-    memory->region_count = coalesce(updated, used);
+    memory->region_count = coalesce(updated, used, &memory->regions_indexed);
     // Each region of the new list holds its file, then those of the old let go.
     for (size_t i = 0; i < memory->region_count; ++i) file_hold(updated[i].file);
     for (size_t i = 0; i < count; ++i) file_put(old[i].file);

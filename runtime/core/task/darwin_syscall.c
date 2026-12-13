@@ -6794,6 +6794,7 @@ static int darwin_fixed_remap(GuestMemory *memory, const DarwinHost *darwin, con
         free(updated.regions);
     } else {
         free(memory->regions);
+        memory->regions_indexed = updated.regions_indexed;
         memory->regions = updated.regions;
         memory->region_count = updated.region_count;
     }

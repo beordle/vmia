@@ -63,6 +63,7 @@ target cli-tests: cli cli-test-support
 [core]
 core/task/elf.c
 core/mm/guest_memory.c
+core/instance/record_mm.c
 core/mm/guest_window.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
@@ -233,6 +234,7 @@ include host/posix
 core/util/sha256.c
 host/common/gdb_rsp_host.c
 core/mm/guest_memory.c
+core/instance/record_mm.c
 core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
 core/mm/guest_window.c
@@ -243,6 +245,7 @@ core/util/debug_options.c
 
 # The ELF suite's native FD table unit, linked with the host section's synchronization code.
 [fd-table-test]
+core/instance/record_mm.c
 core/fd/fd_table.c
 core/fd/file_lock.c
 core/instance/lease.c
