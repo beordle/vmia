@@ -46,20 +46,13 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/live"
           python3 public/live_handoff.py endpoint ping
-      - name: Run 100 round trips with faults on a single forked guest
-        if: inputs.soak
-        run: |
-          cd "$RUNNER_TEMP/live"
-          trap 'python3 public/live_handoff.py endpoint stop' ERR
-          timeout 900 python3 public/handoff_soak.py linux/vmia public/guest.pack --cpu x86-64-v2 --remote
       - name: Move live writers to Windows and back
         run: |
           cd "$RUNNER_TEMP/live"
-          if [ "${{ inputs.measure_bytes }}" = true ]; then
-            PYTHONPATH="$PWD" timeout 600 python3 public/live_handoff.py test --measure-bytes
-          else
-            timeout 600 python3 public/live_handoff.py test
-          fi
+          set -- test
+          if [ "${{ inputs.soak }}" = true ]; then set -- "$@" --soak; fi
+          if [ "${{ inputs.measure_bytes }}" = true ]; then set -- "$@" --measure-bytes; fi
+          PYTHONPATH="$PWD" timeout 1100 python3 public/live_handoff.py "$@"
       - name: Remove test identity
         if: always()
         run: python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[1]).unlink(missing_ok=True)' "$RUNNER_TEMP/live/key.pem"

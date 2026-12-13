@@ -392,37 +392,53 @@ def run_target(target, timing=None):
     return status
 
 
-def agent(args):
-    # A private cache, if configured, is scoped to one physical instance.
-    inp, out = sys.stdin.buffer, sys.stdout.buffer
-    sending = args.action == "send"
+def read_owner(inp, sending):
     fields = inp.readline(128).decode("ascii").split()
+    if sending and not fields:
+        return None  # controller cancelled while pinning the local destination
     require(len(fields) == (2 if sending else 1), "invalid agent request")
+    require(fields[0].isalnum() and len(fields[0]) == 25, "invalid instance")
+    return fields
+
+
+def send_cut(inp, out, vmia, cache=None, timings=False):
+    """Serve one request on authenticated binary streams. Only C retires the source."""
+    fields = read_owner(inp, True)
+    if not fields:
+        return False
     owner = fields[0]
-    require(owner.isalnum() and len(owner) == 25, "invalid instance")
-    with agent_directory(None if sending else args.cache, owner) as work:
+    with agent_directory(None, owner) as work:
         path = work / "cut.snap"
-        if sending:
-            started = time.monotonic_ns()
-            base = cached_cut(args.cache / owner / "cut.snap", fields[1]) if args.cache else b""
-            request = time.monotonic_ns()
-            with child([args.vmia, "snapshot", "--hold", owner, path]) as source:
-                expect(source.stdout, b"FROZEN\n")
-                frozen = time.monotonic_ns()
-                sha = digest(path)
-                hashed = time.monotonic_ns()
-                sent = transmit(path, out, owner, sha, base)
-                if args.timings:
-                    print("handoff source", json.dumps({
-                        "base_ms": (request - started) // 1000000,
-                        "snapshot_ms": (frozen - request) // 1000000,
-                        "digest_ms": (hashed - frozen) // 1000000,
-                        "encode_write_ms": (time.monotonic_ns() - hashed) // 1000000,
-                        "sent_bytes": sent,
-                    }), file=sys.stderr, flush=True)
-                require(inp.read(1) == b"C", "transfer cancelled")
-                retire(source)
-                return 0
+        started = time.perf_counter_ns()
+        base = cached_cut(cache / owner / "cut.snap", fields[1]) if cache else b""
+        request = time.perf_counter_ns()
+        with child([vmia, "snapshot", "--hold", owner, path]) as source:
+            expect(source.stdout, b"FROZEN\n")
+            frozen = time.perf_counter_ns()
+            sha = digest(path)
+            hashed = time.perf_counter_ns()
+            sent = transmit(path, out, owner, sha, base)
+            if timings:
+                print("handoff source", json.dumps({
+                    "base_ms": (request - started) // 1000000,
+                    "snapshot_ms": (frozen - request) // 1000000,
+                    "digest_ms": (hashed - frozen) // 1000000,
+                    "encode_write_ms": (time.perf_counter_ns() - hashed) // 1000000,
+                    "sent_bytes": sent,
+                }), file=sys.stderr, flush=True)
+            if inp.read(1) != b"C":
+                return False
+            retire(source)
+            return True
+
+
+def agent(args):
+    inp, out = sys.stdin.buffer, sys.stdout.buffer
+    if args.action == "send":
+        return 0 if send_cut(inp, out, args.vmia, args.cache, args.timings) else 1
+    owner, = read_owner(inp, False)
+    with agent_directory(args.cache, owner) as work:
+        path = work / "cut.snap"
         with child(restore(args, owner, path)) as target:
             send(out, pinned(target))
             offered, sha, _ = receive(inp, path)
@@ -502,25 +518,31 @@ def move(auth, args):
         print("attempt", attempt, file=sys.stderr, flush=True)
         preparing = time.monotonic_ns()
         instance = auth.receipt(attempt)["target"]
-        with prepare(args, args.to, instance, path, head["pack"]) as target:
+        with contextlib.ExitStack() as children:
+            # Overlap a return connection with local pack verification. Do not
+            # identify the guest to the sender until the standby is pinned.
+            # Two remote legs can share a listener, so keep those sequential.
+            source = children.enter_context(child(cmd)) if endpoint and not args.to else None
+            target = children.enter_context(prepare(args, args.to, instance, path, head["pack"]))
             require(auth.receipt(attempt)["phase"] == "preparing", "transfer cancelled during preparation")
             previous, base = auth.previous(owner) if endpoint else ("-", b"")
             received = 0
             start = time.monotonic_ns()
-            with child(cmd) as source:
-                if endpoint:
-                    send(source.stdin, f"{owner} {previous}\n".encode())
-                    sender, sha, received = receive(source.stdout, path, base)
-                    del base
-                    require(sender == owner, "wrong sender")
-                else:
-                    expect(source.stdout, b"FROZEN\n")
-                    sha = digest(path)
-                timing = dict(prepare=preparing, request=start, cut=time.monotonic_ns(),
-                              received=received) if args.timings else None
-                durable(path)
-                cut = auth.bind(attempt, sha)
-                return activate(auth, target, instance, cut, path, source, timing)
+            if source is None:
+                source = children.enter_context(child(cmd))
+            if endpoint:
+                send(source.stdin, f"{owner} {previous}\n".encode())
+                sender, sha, received = receive(source.stdout, path, base)
+                del base
+                require(sender == owner, "wrong sender")
+            else:
+                expect(source.stdout, b"FROZEN\n")
+                sha = digest(path)
+            timing = dict(prepare=preparing, request=start, cut=time.monotonic_ns(),
+                          received=received) if args.timings else None
+            durable(path)
+            cut = auth.bind(attempt, sha)
+            return activate(auth, target, instance, cut, path, source, timing)
     except BaseException:
         if auth.receipt(attempt)["phase"] == "preparing":
             auth.transition(attempt, "preparing", "cancelled")

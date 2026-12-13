@@ -113,6 +113,14 @@ def exercise(work, vmia, pack):
                 require(not line and proc.wait(timeout=10) != 0, "competing transfer was accepted")
         stale = subprocess.run(move, env=env, capture_output=True, timeout=10)
         require(stale.returncode and b"stale revision" in stale.stderr, "stale owner allowed")
+        # A return agent may already be connected when local pinning fails.
+        # It must not freeze or retire the remote guest in that case.
+        before = set(store.glob("*.snap"))
+        wrong = subprocess.run([*script, "move", "--store", store, "--vmia", vmia, "--root", changed,
+                                "--revision", "1"], env=env, capture_output=True, timeout=15)
+        require(wrong.returncode and b"wrong target pack" in wrong.stderr and not wrong.stdout and
+                set(store.glob("*.snap")) == before and target.poll() is None, "return pin failure reached source")
+        auth.check(1, "active")
         # Move the very same guest back via the endpoint's send operation.
         back = launch([*script, "move", *base, "--revision", "1", "--timings"], stderr=subprocess.PIPE)
         middle = [first, *target.stdout.read().splitlines()]

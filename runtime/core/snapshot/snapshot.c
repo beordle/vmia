@@ -1432,6 +1432,17 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
     return 0;
 }
 
+// The default policy assigns only stack/PC/TLS neighbourhoods to tier 0.
+// An entire region outside them belongs to exactly one other tier. Avoid
+// querying the host for untouched pages (potentially a broker round trip)
+// and scanning the region again on passes that cannot emit anything.
+static int overlaps_hot_range(const SnapshotStaticHeat *heat, GuestRegion region) {
+    for (size_t i = 0; i < heat->hot_count; ++i)
+        if (heat->hot_ranges[i][0] < region.start.value + region.size &&
+            region.start.value < heat->hot_ranges[i][1]) return 1;
+    return 0;
+}
+
 static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, MemoryPlan *plan,
                             SaveBaseRefTable *base_refs_ptr) {
     KernelSnapshotSave *tier_save = &plan->tier_save;
@@ -1447,7 +1458,18 @@ static int put_memory_pages(KernelSnapshotSave *save, SnapshotWriter *out, Memor
         for (size_t i = 0; i < plan->item_count; ++i) {
             const PlannedRegion *item = &plan->items[i];
             if (!item->has_pages) continue;
-            error = put_pages_tier_delta(tier_save, dst, out, item->region, tier, &tier_pages, base_refs_ptr,
+            int filter = tier;
+            // Remote references always travel in tier 2, even for writable
+            // regions. Leave that path and custom heat policies unchanged.
+            if (tier_save->heat == &plan->default_policy && !base_refs_ptr) {
+                int ordinary = (item->region.permissions & GUEST_WRITE) ? 1 : 2;
+                if (tier && tier != ordinary) continue;
+                if (!overlaps_hot_range(&plan->default_heat, item->region)) {
+                    if (!tier) continue;
+                    filter = -1;
+                }
+            }
+            error = put_pages_tier_delta(tier_save, dst, out, item->region, filter, &tier_pages, base_refs_ptr,
                                          item->kind == REGION_RW_FILE_REBASED ? item->ro_cache : NULL);
             if (error) {
                 FAIL(save, error, "cannot read guest memory at 0x%llx",
