@@ -143,12 +143,15 @@ def send(stream, data):
     stream.flush()
 
 
-def relay(src, dst):
+def relay(src, dst, dense_mib=0):
     import handoff
     header = src.readline(160)
     check(len(header.split()) == 4, "peer did not supply a snapshot header")
-    _, size, _, _ = header.split()
-    print("handoff payload", int(size), header.split()[3].decode("ascii"), file=sys.stderr, flush=True)
+    _, size, _, encoding = header.split()
+    if dense_mib:
+        check(encoding == b"delta64" and int(size) < (dense_mib << 20) // 10,
+              "dense return did not reuse unchanged pages")
+    print("handoff payload", int(size), encoding.decode("ascii"), file=sys.stderr, flush=True)
     offered = time.monotonic_ns()
     send(dst, header)
     handoff.copy_cut(src, dst, int(size))
@@ -185,7 +188,8 @@ def endpoint(action, path=None):
                     relay(peer, sink)
                 Path("fault").write_text("source-drop")
                 return 1
-            offered = relay(peer, dst)
+            dense_mib = {"memory-128": 128, "memory-1024-dense": 1024}.get(Path("mode").read_text(), 0)
+            offered = relay(peer, dst, dense_mib)
             print("handoff return", json.dumps({
                 "connect_ms": (connected - start) // 1000000,
                 "wait_request_ms": (requested - connected) // 1000000,
@@ -446,6 +450,8 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
             log.append(line(mid))
             print("Windows: continued after source link loss", flush=True)
             Path("mode").write_text(mode)
+        if workload:
+            Path("mode").write_text(workload)
         dst = transfer(mid, back, "Windows -> Linux", recover)
         if workload:
             advance(vmia, authority.check(2, "active")["owner"], 2, env)
@@ -499,7 +505,7 @@ def test(listener_path, measure_bytes=False, soak=False, workloads=False):
     if workloads:
         programs = {"project": ["/usr/bin/python3", "-B", "/live_project.py", "/src"],
                     "build": ["/usr/bin/node", "/live_build.mjs", "/src"]}
-        for n in (32, 128, 1024):
+        for n in (32, 128, 1024, "1024-dense"):
             programs[f"memory-{n}"] = ["/usr/bin/live_memory", str(n)]
         for name, program in programs.items():
             for mode in ("eager", "lazy"):
