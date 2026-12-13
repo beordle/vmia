@@ -35,10 +35,10 @@ def check(vm, tmp):
     cli(*run, "/hv_maps")
     # A supervisor-requested stop, a signal to the supervisor and a worker
     # death can have the same shell status. Attribute them in the recording.
-    for mode in ("control", "interrupt", "worker"):
+    for mode in ("control", "interrupt", "worker", "supervisor"):
         log = tmp / (mode + ".vmtrace")
         with subprocess.Popen([vm, *run, "--name", mode, "--record", log, "/record_wait", "--supervised"],
-                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                              env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             assert child.stdout.readline().strip() == b"waiting"
             start = query("timeline", log, "--kind", "instance.member_start")["events"][0]
             supervisor, member = start["supervisor_pid"], start["member_pid"]
@@ -53,13 +53,30 @@ def check(vm, tmp):
                     raise AssertionError("unexpected supervisor or member PID")
                 if mode == "interrupt":
                     os.kill(supervisor, signal.SIGTERM)
+                elif mode == "supervisor":
+                    # The launcher must still write to the original recording.
+                    original = log
+                    log = original.rename(tmp / "moved.vmtrace")
+                    original.write_bytes(b"replacement")
+                    os.kill(supervisor, signal.SIGKILL)
                 else:
                     os.kill(member, signal.SIGKILL)
             status = child.wait(timeout=25)
-            assert status == 137, (mode, status, child.stderr.read(), query("timeline", log, "--kind", "instance."))
+            _, err = child.communicate(timeout=10)
+            assert status == (125 if mode == "supervisor" else 137), (mode, status, err)
         events = query("timeline", log, "--kind", "instance.")["events"]
         assert [e["args"] for e in query("export", log, "--kind", "instance.")["traceEvents"]] == events
         assert all(e["supervisor_pid"] == supervisor and e["pid"] == e["tid"] == 0 for e in events)
+        reaped, = [e for e in events if e["event"] == "instance.supervisor_exit"]
+        assert reaped["observer_pid"] == child.pid and reaped["comm"] == "launcher"
+        assert reaped["member_pid"] == reaped["sender_pid"] == reaped["result"] == 0
+        assert events[-1] == reaped and all(e["observer_pid"] == supervisor for e in events[:-1])
+        if mode == "supervisor":
+            assert original.read_bytes() == b"replacement"
+            assert reaped["cause"] == "signaled" and reaped["host_signal"] == signal.SIGKILL
+            assert events == [start, reaped], events
+            continue
+        assert reaped["cause"] == "exited" and reaped["host_signal"] == 0
         exit_event, = [e for e in events if e["event"] == "instance.member_exit"]
         assert exit_event["member_pid"] == member and exit_event["host_signal"] == signal.SIGKILL
         stop, = [e for e in events if e["event"] == "instance.stop"]

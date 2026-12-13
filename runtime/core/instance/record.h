@@ -21,9 +21,9 @@ typedef enum {
     REC_MACH_ROUTE, REC_PSI, REC_OOM_ADJ, REC_WAKE_LOCK, REC_WAKE_UNLOCK, REC_WAKE_STATS,
     REC_LIMIT, REC_SLICE, REC_WAKE_SOURCE, REC_MAPPING, REC_EXECUTION, REC_VMA,
     REC_MACH_WAKE, REC_MACH_LOCKED,
-    REC_MEMBER_START, REC_MEMBER_EXIT, REC_INSTANCE_STOP, REC_MEMBER_TERMINATE, REC_COUNT
+    REC_MEMBER_START, REC_MEMBER_EXIT, REC_INSTANCE_STOP, REC_MEMBER_TERMINATE, REC_SUPERVISOR_EXIT, REC_COUNT
 } RecordKind;
-// Supervisor observations use host PIDs and native signal numbers. They are
+// Host observations use host PIDs and native signal numbers. They are
 // history only, never guest tasks or wait dependencies.
 enum {
     REC_HOST_START, REC_HOST_EXIT, REC_HOST_SIGNAL, REC_HOST_DUMP, REC_HOST_WAIT_ERROR,
@@ -45,7 +45,7 @@ typedef struct {
     uint64_t time, identity, process, call, entered, wait, since, deadline;
     union {
         struct { uint64_t object, transaction, parent; };
-        struct { int32_t supervisor, member, signal, sender; } host;
+        struct { int32_t supervisor, member, signal, sender, observer; } host;
         struct { uint64_t used, capacity, requested; } limit;
         struct { uint64_t cpu_ns, queue_ns, sync_ns; } slice;
         struct { uint64_t calls, bytes, elapsed_ns; } mapping;

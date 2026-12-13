@@ -23,7 +23,9 @@ vmia trace timeline /tmp/boot.vmtrace --kind instance. --json
 vmia trace export /tmp/boot.vmtrace --kind instance. > instance.perfetto.json
 ```
 
-macOS 监督进程和 worker 使用同一个环形缓冲区和时钟。监督进程只写历史，不占用客体线程的等待槽。
+macOS 启动器、监督进程和 worker 使用同一个环形缓冲区和时钟。启动器和监督进程只写历史，不占用客体线程的等待槽。
+启动器在 fork 前创建并映射录制文件，回收监督进程后才释放映射。文件改名后，事件仍写入原文件。
+`observer_pid` 是写入事件的宿主进程，旧文件可能缺少该字段。
 `supervisor_pid` 和 `member_pid` 是宿主 PID，`pid`、`tid` 为 0。指定 `--record-tid` 时不采集这些事件。
 先按宿主 PID 找到目标进程，避免把一次 `exec` 的结束当成整个实例退出。
 
@@ -33,13 +35,18 @@ macOS 监督进程和 worker 使用同一个环形缓冲区和时钟。监督进
 | `instance.member_exit` | 监督进程观察到的退出。正常退出时 `result` 是退出值，因信号退出时看 `host_signal`。 |
 | `instance.stop` | `control` 为控制请求，`cleanup` 为启动器收尾，`interrupt` 为监督进程收到中断，`error` 为服务错误，`boot_end` 为启动成员结束。 |
 | `instance.terminate` | 监督进程向进程组发出终止信号的结果。0 表示请求成功，负值是宿主 errno 的相反数。 |
+| `instance.supervisor_exit` | 启动器用 `waitpid` 回收私有监督进程。目标是 `supervisor_pid`，`member_pid` 为 0。正常退出看 `result`，信号退出看 `host_signal`，`wait_error` 的 `result` 为负 errno。 |
 
 先出现 `control`，随后终止进程组并收到信号 9 的退出状态，即使启动器返回 137，也可以是正常停机。
 若先观察到 worker 因信号退出，随后才有 `cleanup`，应继续对照宿主日志。信号编号沿用宿主定义。
 `sender_pid` 仅在宿主向监督进程报告信号发送者时有效，0 表示未知。子进程的等待状态本身不包含发送者。
 macOS 独立监督进程还在子进程退出队列上注册 SIGTERM 和 SIGINT，主循环读取通知后执行原有的停止流程。
 这条路径只知道信号编号。启用或关闭录制不影响停机行为。线程内服务不注册这两项。
-监督进程若被强制杀死，可能没有最后的事件。旧录制文件同样缺少这些事件。
+若 `instance.supervisor_exit` 显示 `cause=signaled`、`host_signal=9`，说明监督进程因 SIGKILL 退出。
+这条记录来自父进程，时间是观察到退出状态的时刻。即使没有 `instance.stop`，也能看到该状态。
+此时 worker 可能仍然存活，控制套接字消失不能证明所有客体任务都已结束。
+若先有主 worker 因信号 9 退出，随后是 `cleanup` 和监督进程正常退出，则应检查主 worker 的终止原因。
+启动器若同时被杀、未完成回收或历史已被覆盖，可能看不到该事件。没有私有监督进程的路径不产生该事件。
 `tests/android/test_recording.py` 在 macOS 原生 HV 上验证事件顺序、过滤与导出。
 
 ## 调度延迟和 CPU 用量

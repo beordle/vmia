@@ -38,7 +38,7 @@ static const char *const kinds[REC_COUNT] = {
     "binder.notice_queue", "mach.send", "mach.receive", "mach.wait", "workqueue.dispatch", "mach.route",
     "memory.psi", "memory.oom_adj", "power.acquire", "power.release", "power.stats", "resource.limit", "sched.slice", "sched.wake", "memory.map", "sched.execution", "memory.vma",
     "mach.wake", "mach.locked",
-    "instance.member_start", "instance.member_exit", "instance.stop", "instance.terminate"
+    "instance.member_start", "instance.member_exit", "instance.stop", "instance.terminate", "instance.supervisor_exit"
 };
 
 static const char *pool_name(unsigned id) {
@@ -108,7 +108,7 @@ static int match(const Query *q, const RecordEvent *e) {
 }
 
 static const char *host_cause(const RecordEvent *event) {
-    if (event->kind < REC_MEMBER_START || event->kind > REC_MEMBER_TERMINATE) return NULL;
+    if (event->kind < REC_MEMBER_START || event->kind > REC_SUPERVISOR_EXIT) return NULL;
     static const char *const causes[] = {
         "started", "exited", "signaled", "dumped", "wait_error", "control", "cleanup", "interrupt",
         "error", "boot_end", "kill_group"
@@ -201,8 +201,9 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
     const char *cause = host_cause(e);
     if (!q->json && !q->perfetto) {
         if (cause) {
-            printf("%" PRIu64 " %u/%" PRIu64 " %s supervisor=%d member=%d cause=%s signal=%d sender=%d result=%" PRId64 "\n",
-                   e->time, s->source, s->seq, category(e->kind), e->host.supervisor, e->host.member, cause,
+            printf("%" PRIu64 " %u/%" PRIu64 " %s observer=%d supervisor=%d member=%d cause=%s signal=%d sender=%d result=%" PRId64 "\n",
+                   e->time, s->source, s->seq, category(e->kind), e->host.observer,
+                   e->host.supervisor, e->host.member, cause,
                    e->host.signal, e->host.sender, e->result);
             return;
         }
@@ -281,6 +282,7 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
     if (cause) {
         printf(",\"supervisor_pid\":%d,\"member_pid\":%d,\"cause\":\"%s\",\"host_signal\":%d,\"sender_pid\":%d",
                e->host.supervisor, e->host.member, cause, e->host.signal, e->host.sender);
+        if (e->host.observer) printf(",\"observer_pid\":%d", e->host.observer);
         plain = *e;
         plain.object = plain.transaction = plain.parent = 0;
         e = &plain;

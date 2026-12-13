@@ -17,9 +17,15 @@ int main(int argc, char **argv) {
         return 0;
     }
     int word = 0;
-    struct timespec limit = {.tv_sec = argc == 2 && !strcmp(argv[1], "--supervised") ? 15 : 2};
+    struct timespec limit = {.tv_sec = 2};
     puts("waiting");
     fflush(stdout);
+    if (argc == 2 && !strcmp(argv[1], "--supervised")) {
+        // The test closes its pipe after the launcher exits. A worker
+        // surviving a killed supervisor must not outlive the test.
+        char byte;
+        return read(STDIN_FILENO, &byte, 1) != 0;
+    }
     if (syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, 0, &limit, NULL, 0) != -1 || errno != ETIMEDOUT) return 1;
     for (int i = 0; i < 3000; ++i)
         if (syscall(SYS_getpid) != getpid()) return 2;
