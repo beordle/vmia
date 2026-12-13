@@ -478,7 +478,7 @@ if freeze_linux "$name" 'count 10' --egress "$egress" --dns "$rules" --root / "$
 then
     status=0
     timeout 120 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" "$windows_worker" \
-        restore --root "$root" "$(windows_path "$out/$name.snap")" >"$out/$name-no-rules.out" \
+        restore --root "$root" --remap / "$(windows_path "$out/$name.snap")" >"$out/$name-no-rules.out" \
         2>"$out/$name-no-rules.err" </dev/null || status=$?
     if [ "$status" -eq 0 ]; then
         fail_case "$name" "the Windows worker restored fake-ip names without the DNS rules"
@@ -505,7 +505,7 @@ name=windows-shared-file
 if freeze_windows "$name" 'count 5' --root "$root" "$guest_dir/snapshot" mapped "$guest_dir/$name.map"
 then
     fail_case "$name" "the Windows worker took a snapshot of a shared file mapping"
-elif ! grep -q 'a shared file mapping at 0x[0-9a-f]*: only shared mappings of tmpfs files are saved' "$out/$name-run.err"; then
+elif ! grep -q 'a shared file mapping at 0x[0-9a-f][0-9a-f]* (size [0-9][0-9]*, flags 0x[0-9a-f][0-9a-f]*, object [0-9][0-9]*): only shared mappings of tmpfs files are saved' "$out/$name-run.err"; then
     fail_case "$name" "the Windows worker's refusal does not say why"
 elif ! grep -qx done "$out/$name-run.out"; then
     fail_case "$name" "the guest did not go on after the refusal"

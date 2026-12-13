@@ -1827,7 +1827,7 @@ snapshot_run "$test_name" 'count 5' --cpu host --root / "$out/snapshot" counter 
 expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: the guest sees the host.s own CPU: .*'
 test_name=snapshot-shared-file
 snapshot_run "$test_name" 'count 5' --cpu x86-64-v2 --root / "$out/snapshot" mapped "$out/$test_name.map"
-expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: a shared file mapping at 0x[0-9a-f]*: only shared mappings of tmpfs files are saved'
+expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: a shared file mapping at 0x[0-9a-f][0-9a-f]* (size [0-9][0-9]*, flags 0x[0-9a-f][0-9a-f]*, object [0-9][0-9]*): only shared mappings of tmpfs files are saved'
 # /dev/shm's files are in the snapshot, and its shared mappings and open files are its files again,
 # an unlinked one's included.
 test_name=shadow-snapshot-shm

@@ -174,7 +174,7 @@ int environment_prepare(const DefaultEnvironment *environment, const char *platf
 }
 
 static int valid_image_name(const char *name) {
-    if (!name || !*name || name[0] == '.') return 0;
+    if (!name || !*name || name[0] == '.' || !strcmp(name, run_image_scratch)) return 0;
     for (const char *p = name; *p; ++p)
         if (*p == '/' || *p == '\\' || *p == ':' || (unsigned char)*p <= ' ') return 0;
     return 1;

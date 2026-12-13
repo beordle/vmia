@@ -96,6 +96,11 @@ def smoke(package, target, version_line, work):
     version = subprocess.check_output([vmia, "--version"], text=True, timeout=15).strip()
     if version != version_line:
         raise RuntimeError(f"{vmia.name} reported the wrong version: {version}")
+    # The built-in empty root must reach argument validation without an image lookup.
+    empty = subprocess.run([vmia, "run", "scratch"], text=True, capture_output=True, timeout=15,
+                           env={**os.environ, "VMIA_HOME": str(work / "fresh-state")})
+    if empty.returncode != 125 or "name the program" not in empty.stderr:
+        raise RuntimeError(f"scratch did not select the empty root: {empty.stderr}")
     guest_root = work / "root"
     fixture = guest_root / "usr/bin/counter"
     fixture.parent.mkdir(parents=True)
