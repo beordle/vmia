@@ -14,6 +14,10 @@ on:
         description: With live_handoff, measure exact Node.js snapshot reuse after each round trip
         type: boolean
         default: false
+      handoff_workloads:
+        description: With live_handoff, run the memory, Git/Python and Node.js workload suite
+        type: boolean
+        default: false
       handoff_soak:
         description: Run 100 round trips locally on Linux, or across both runners with live_handoff
         type: boolean
@@ -43,6 +47,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/live-handoff.yml
     with:
+      workloads: ${{ inputs.handoff_workloads }}
       soak: ${{ inputs.handoff_soak }}
       measure_bytes: ${{ inputs.handoff_bytes }}
 

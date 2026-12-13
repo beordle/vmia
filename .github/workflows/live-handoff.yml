@@ -5,6 +5,9 @@ on:
       measure_bytes:
         type: boolean
         default: false
+      workloads:
+        type: boolean
+        default: false
       soak:
         type: boolean
         default: false
@@ -23,7 +26,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build both launchers and a common guest image
-        run: sh tests/matrix/live_fixture.sh "$RUNNER_TEMP/live"
+        run: sh tests/matrix/live_fixture.sh "$RUNNER_TEMP/live" "${{ inputs.workloads }}"
       - name: Build the offline snapshot measurement codec
         if: inputs.measure_bytes
         run: |
@@ -50,6 +53,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/live"
           set -- test
+          if [ "${{ inputs.workloads }}" = true ]; then set -- "$@" --workloads; fi
           if [ "${{ inputs.soak }}" = true ]; then set -- "$@" --soak; fi
           if [ "${{ inputs.measure_bytes }}" = true ]; then set -- "$@" --measure-bytes; fi
           PYTHONPATH="$PWD" timeout 1100 python3 public/live_handoff.py "$@"
