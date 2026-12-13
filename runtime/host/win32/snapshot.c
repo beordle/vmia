@@ -223,6 +223,35 @@ static int members(int checking) {
     return error;
 }
 
+// All threads in the only guest process can park on the existing control
+// task. Recheck membership under the freeze before using the single-process
+// format. Buffer locally to avoid one pipe write per snapshot section.
+static int take_local(int same_cpu, int (*emit)(void *, const void *, size_t), void *context,
+                      char *message, size_t capacity) {
+    kernel_current = &control_task;
+    InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_LOCAL);
+    kernel_snapshot_freeze(&control_task);
+    int error = members(1);
+    if (error) return kernel_snapshot_fail(message, capacity, error, "session changed during local freeze");
+    WindowsImage *image = served->image;
+    MmSpace space = windows_memory_space(&image->memory, &image->allocations);
+    KernelSnapshotSave save = capture_state(served, &space, same_cpu);
+    SnapshotBuffer bytes = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, snapshot_collect, &bytes);
+    error = kernel_snapshot_capture(&control_task, &save, &writer);
+    snapshot_writer_release(&writer);
+    if (error) snprintf(message, capacity, "%s", save.message);
+    for (size_t at = 0; !error && at < bytes.size;) {
+        size_t n = bytes.size - at;
+        if (n > (1u << 20)) n = 1u << 20;
+        error = emit(context, bytes.data + at, n);
+        at += n;
+    }
+    free(bytes.data);
+    return error;
+}
+
 static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t), void *context, char *message,
                         size_t capacity) {
     if (phase() == WIN_CHECKPOINT_RUN) InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
@@ -238,6 +267,11 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
     int error = members(0);
     if (error) return kernel_snapshot_fail(message, capacity, error, "cannot enumerate the session's live workers");
     unsigned count = windows_checkpoint->count;
+    if (count == 1) {
+        if (windows_checkpoint->member[0].pid != (uint32_t)served->process->pid)
+            return kernel_snapshot_fail(message, capacity, -LINUX_EBUSY, "session owner changed");
+        return take_local(same_cpu, emit, context, message, capacity);
+    }
     LONG generation = windows_checkpoint->capture_generation;
     generation = generation > LONG_MAX - MEMBER_GENERATION_STEP ? MEMBER_GENERATION_STEP
                                                                 : generation + MEMBER_GENERATION_STEP;
@@ -272,15 +306,7 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
         if (error && return_message) kernel_snapshot_fail(message, capacity, error, "%s", return_message);
         else if (error) kernel_snapshot_fail(message, capacity, error, "cannot capture session guest %u", member->pid);
     }
-    if (!error && count == 1) {
-        const unsigned char *bytes = image[0].image.data;
-        for (size_t left = image[0].image.size; left && !error;) {
-            size_t size = left > (1u << 20) ? (1u << 20) : left;
-            error = emit(context, bytes, size);
-            left -= size;
-            bytes += size;
-        }
-    } else if (!error) {
+    if (!error) {
         SnapshotWriter writer;
         snapshot_writer_init(&writer, emit, context);
         error = snapshot_session_write(&writer, image, count);
@@ -324,6 +350,13 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
 // ControlHost.resume
 static void resume_after_snapshot(void *host, int end) {
     (void)host;
+    if (participant && phase() == WIN_CHECKPOINT_LOCAL) {
+        if (end) end_process(0);
+        kernel_snapshot_resume(&control_task);
+        InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
+        kernel_current = NULL;
+        return;
+    }
     if (participant) {
         if (phase() != WIN_CHECKPOINT_FREEZE && phase() != WIN_CHECKPOINT_CAPTURE) return;
         InterlockedExchange(&windows_checkpoint->phase, end ? WIN_CHECKPOINT_EXIT : WIN_CHECKPOINT_ABORT);

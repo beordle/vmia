@@ -578,8 +578,10 @@ static void test_pinned_pages(void) {
     CHECK_EQ(kernel_imagefs_init(&fs, image, size), 0);
     kernel_imagefs_index_pages(&fs);
     CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4096), 0);
+    CHECK(!fs.has_snapshot_identity);
     fs.pinned = 1;
     kernel_imagefs_index_pages(&fs);
+    CHECK(fs.has_snapshot_identity && strlen(fs.snapshot_identity) == 64);
     CHECK_EQ(kernel_imagefs_match_page(&fs, bytes, 4096), size - 8192);
     CHECK_EQ(kernel_imagefs_match_page(&fs, bytes + 4096, 4096), size - 4096);
     bytes[4095] = 'c';

@@ -758,7 +758,14 @@ static size_t page_hash(const unsigned char *data) {
 }
 
 void kernel_imagefs_index_pages(KernelImageFs *fs) {
-    if (!fs->pinned || !fs->source.bytes || fs->page_offsets || fs->size < IMAGE_PAGE) return;
+    if (!fs->pinned || !fs->source.bytes || fs->page_offsets) return;
+    // A fresh run has no standby preflight. Bind the immutable root while
+    // mounting it, so the first freeze never hashes the entire pack.
+    if (!fs->has_snapshot_identity) {
+        KernelFsSnapshot identity = {0};
+        if (source_snapshot(fs, &identity)) return;
+    }
+    if (fs->size < IMAGE_PAGE) return;
     size_t slots = 16;
     while (slots < fs->size / IMAGE_PAGE * 2 && slots < MAX_PAGE_SLOTS) slots *= 2;
     fs->page_offsets = calloc(slots, sizeof(size_t));
