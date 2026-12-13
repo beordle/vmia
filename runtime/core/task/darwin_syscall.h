@@ -374,8 +374,25 @@ typedef struct {
     struct { uint64_t device; char path[64]; } entries[16];
 } DarwinVolumeCache;
 
+// Bounded process diagnostics. No message bodies, property values or client buffers.
+typedef struct {
+    uint64_t options;
+    uint32_t count, destination, id;
+    int kind;
+} DarwinSendFailure;
+
+enum { DARWIN_IO_MISSES = 8 };
+typedef struct {
+    char provider[DARWIN_IO_NAME_MAX];
+    uint32_t count;
+} DarwinIOMiss;
+
 typedef struct {
     uint64_t shared_cache_base;
+    DarwinSendFailure missing_destination, unsupported_send, unsupported_rpc;
+    int32_t unsupported_host_flavor, unsupported_task_port;
+    DarwinIOMiss io_misses[DARWIN_IO_MISSES];
+    unsigned io_miss_next;
     DarwinVolumeCache volume_cache;
     DarwinCacheBacking cache_backings[DARWIN_CACHE_BACKINGS_MAX];
     uint32_t cache_backing_count;

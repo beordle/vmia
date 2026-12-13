@@ -549,3 +549,44 @@ The runtime does not depend on MobileGestalt. The macOS registry fixture
 loads it dynamically to test the consumer path. This does not implement
 other hardware selectors such as `hw.targettype` or `hw.product`, or
 change the pre-existing handlers for `hw.model` and `hw.machine`.
+
+## 18. Mach send failures and VP consumer lookups
+
+For a send to an unallocated name there is no server to reject an RPC.
+The send must fail before the synchronous RPC checks run. After vector
+decoding, the dispatcher checks both the dynamic name table and the fixed
+task, thread and system send rights. A missing destination returns
+`MACH_SEND_INVALID_DEST`. Existing dead names still follow the notification
+path. A live endpoint can still report an unsupported operation. This does
+not change port ownership, retry sends or manufacture replies.
+
+The native and Shadow fixture in check I uses ordinary sends and the
+single-vector form seen in a guest XPC notification. It checks a released
+name, null, the dead sentinel and a live local queue. It also checks the
+two-word HOST_SCHED_INFO and HOST_PREFERRED_USER_ARCH replies and short
+buffers. The existing Darwin host primitive supplies the two values for
+each flavor. The core checks counts, sizes and reply framing.
+
+The per-process inspection report retains counts and the last destination,
+message ID and options separately for missing destinations, unsupported
+one-way sends and unsupported combined calls. A kind of -1 means there
+was no dynamic table entry when the syscall recorded the error, which also
+applies to fixed ports. The two extra selectors record an unsupported
+host_info flavor or task_set_special_port selector when available. These
+observations do not imply that all failures share the latest arguments.
+The test's guest-only `--report` mode deliberately triggers a diagnostic
+trap after the syscall ring has wrapped.
+
+An empty IOKit match records up to eight distinct provider-class
+names in a cyclic table. Only simple class identifiers are retained.
+A more specific selector can miss even when a class exists. An evicted
+class starts counting again on the next miss. No message body or property
+value is copied. Fork and exec rebuild the process state.
+
+Run `python3 -B tests/elf-runtime/darwin_vp_report.py clients` on stdin
+containing the inspection reports of the three guest consumers, once per
+process, from the same boot. It reports the expected class if a lookup
+missed (exit 1) or insufficient evidence (exit 2). It cannot establish
+successful service publication. Use the separate `services` stage to
+check publication, then verify account operations and the GUI separately.
+There is no emulated credential user client or key storage backend here.

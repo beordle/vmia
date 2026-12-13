@@ -182,6 +182,7 @@ runtime/host/darwin/gui_qos.h       BGI
 tests/elf-runtime/fixtures/darwin_sha256.c I
 runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
 tests/elf-runtime/fixtures/darwin_iokit_child.c I
+tests/elf-runtime/fixtures/darwin_mach_destination.c I
 tests/elf-runtime/fixtures/darwin_shm_child.c I
 tests/elf-runtime/fixtures/darwin_notify_child.c I
 tests/elf-runtime/darwin_boot_storage.sh I
@@ -935,6 +936,17 @@ check_I() {
             python3 -B "$runtime/../tests/elf-runtime/test_darwin_desktop.py" &&
             sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
             sh "$runtime/../tests/elf-runtime/darwin_boot_identity.sh" "$darwin_vm" &&
+            xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror "$runtime/../tests/elf-runtime/fixtures/darwin_mach_destination.c" \
+                -framework IOKit -o "$out/I.mach-destination" &&
+            "$out/I.mach-destination" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.mach-destination" &&
+            (ulimit -c 0
+             report_status=0
+             "$darwin_vm" run --engine shadow --egress deny --root /:ro --debug darwin-diag-stderr \
+                 "$out/I.mach-destination" --report >"$out/I.mach-report" 2>&1 || report_status=$?
+             [ "$report_status" = 133 ] &&
+             grep -Fq 'MACH_SEND_MISSING count=6 dest=0xffffffff id=0x30000000 options=0x500040011' "$out/I.mach-report" &&
+             grep -Fq 'IOKIT_NO_MATCH class=VMIAAbsentService count=2' "$out/I.mach-report") &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" --mount-ids &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" --bulk-ids &&

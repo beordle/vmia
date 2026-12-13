@@ -626,6 +626,47 @@ IOResources 匹配正常，但仍缺 AppleVirtualPlatformARMPE、AppleCredential
 IOKit、Mach、mach-platform、notify、shm、27 个桌面诊断用例、布局检查和
 检查 A 的 Linux 交叉编译。未跑完整检查 I、快照和 Linux 实机测试。
 
+## 2026-12-13 Mach 消息目标失效与 VP 客户端采样
+
+原生对照复现了上次 locationd 崩溃前的发送形状。对已释放的名字、
+MACH_PORT_NULL 和 MACH_PORT_DEAD，普通发送与单向向量发送均应返回
+`MACH_SEND_INVALID_DEST`。旧版在同步 RPC 参数检查处返回 46。修复后先查动态
+端口和固定系统端口，活端口仍可收到两条消息。另补齐 host_info 的
+HOST_SCHED_INFO、HOST_PREFERRED_USER_ARCH 和短缓冲区对照。
+
+按[凭据设计第 18 节](refactor/15-credentials.md#18-mach-send-failures-and-vp-consumer-lookups)
+区分检查报告中的缺失目标、未支持的单向发送、未支持的同步调用和 IOKit 类匹配。
+`darwin_vp_report.py clients` 接受同一次采样的三份进程报告，检查真实消费者。
+临时启动来宾的按需服务 applekeystored 后，它和 keybagd 都查询不到 AppleKeyStore。
+AppleCredentialManagerDaemon 查不到 AppleCredentialManager。基础 IOResources
+匹配通过，AppleVirtualPlatformARMPE 仍然缺失。服务进程在运行无法证明驱动已发布。
+未接入宿主密钥服务，未修改认证策略，未提交密码。
+
+两轮均使用原来的只读系统和隔离可写层，沿用 `--unsandboxed`。复制时 ColorSync
+缓存与 DumpPanic/Keys 的扩展属性有权限告警。首轮含端口修复，约第 159 秒
+locationd 已记录目标 0、消息 0x30000000、选项 0x500040011 的发送失败，返回路径
+为目标无效。旧报告只保存前两个系统调用参数，无法追溯证明上次的目标名称。
+观察 451 秒，locationd 与 opendirectoryd 都只启动一次。第 419 秒可见密码框，
+登录检查通过，只有 user/504，未找到 gui/504。Finder 与 Dock 未启动。
+
+加入 host_info 两个选择器后的最终构建通过完整来宾内的发送、host_info 和
+注册表测试。第二轮第 38 秒的采样未见 `HOST_INFO_UNSUPPORTED`。仍有 102 份
+报告记录到 TASK_DEBUG_CONTROL_PORT（which 10）未支持，另外可见
+host_request_notification、host_statistics 和 host_statistics64 返回 46。
+没有证据表明这些同步调用导致前述单向发送崩溃。第二轮已拉起 SecurityAgent，
+但约第 96 秒磁盘剩余不足 10 GiB，监控器停机，未完成登录稳定性复测。
+
+第三轮复用测试可写层，磁盘停机阈值设为 9 GiB。约第 53 秒启动 SecurityAgent，
+第 96 秒截图可见 Desktop Test 密码框，30 秒登录检查通过。173 秒观察期间
+locationd、opendirectoryd 均只启动一次，桌面检查仍只有 user/504。手动启动
+applekeystored 后，三个进程的客户端检查和服务端检查都表明缺少上述服务。
+约第 154 秒的检查未见单向发送返回 46，仍见同步调用 3410（任务端口 10）、
+217（主机通知）、216 和 219（主机统计）。未验证登录后 Finder 的行为。
+
+通过 macOS 构建、原生与 Shadow 发送和 host_info 对照、诊断报告、IOKit、
+notify、Mach、mach-platform、共享内存、28 个桌面和 VP 诊断用例、布局检查、
+检查 A 的 Linux 交叉编译。未运行完整检查 I、快照或 Linux 实机测试。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。

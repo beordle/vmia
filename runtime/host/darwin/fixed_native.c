@@ -1472,6 +1472,26 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
             (unsigned long long)process->darwin.shared_cache_base);
     dprintf(fd, "  WQ workers=%u has_idle=%d pending_jobs=%llu\n",
             wq->workers, wq->idle != NULL, (unsigned long long)pjobs);
+    const DarwinSendFailure *failures[] = {
+        &process->darwin.missing_destination, &process->darwin.unsupported_send, &process->darwin.unsupported_rpc,
+    };
+    static const char *const labels[] = {"MISSING", "UNSUPPORTED", "UNSUPPORTED_RPC"};
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+        const DarwinSendFailure *failure = failures[i];
+        if (failure->count)
+            dprintf(fd, "  MACH_SEND_%s count=%u dest=%#x id=%#x options=%#llx kind=%d\n",
+                    labels[i], failure->count, failure->destination,
+                    failure->id, (unsigned long long)failure->options, failure->kind);
+    }
+    if (process->darwin.unsupported_host_flavor)
+        dprintf(fd, "  HOST_INFO_UNSUPPORTED flavor=%d\n", process->darwin.unsupported_host_flavor);
+    if (process->darwin.unsupported_task_port)
+        dprintf(fd, "  TASK_PORT_UNSUPPORTED which=%d\n", process->darwin.unsupported_task_port);
+    for (unsigned i = 0; i < DARWIN_IO_MISSES; ++i) {
+        const DarwinIOMiss *miss = &process->darwin.io_misses[i];
+        if (miss->count)
+            dprintf(fd, "  IOKIT_NO_MATCH class=%.*s count=%u\n", DARWIN_IO_NAME_MAX, miss->provider, miss->count);
+    }
     for (int hi = 0; hi < 2; ++hi) {
         uint64_t qa = process->darwin.hid_queues[hi].queue_addr;
         uint32_t wp = process->darwin.hid_queues[hi].wake_port;

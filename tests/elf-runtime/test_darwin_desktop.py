@@ -69,6 +69,19 @@ class VirtualPlatformTests(unittest.TestCase):
         "AppleVirtualPlatformARMPE present=1 driver=com.apple.driver.AppleVirtualPlatform parent_IOPlatformExpertDevice=1 provider_match=1",
     ]
 
+    def test_client_misses_follow_the_inspected_process(self):
+        header = "=== VMIA DARWIN INSPECT host_pid=31 guest_pid=7 comm=keybagd cache=0x3000000000 ==="
+        missed = "  IOKIT_NO_MATCH class=AppleKeyStore count=4"
+        foreign = header.replace("keybagd", "other")
+        self.assertEqual(vp.clients([missed, header, foreign, missed])[0], 2)
+        self.assertEqual(vp.clients([header, missed.replace("AppleKeyStore", "AppleKeyStoreTest")])[0], 2)
+        self.assertEqual(vp.clients([header, missed, header])[0], 2)
+        status, details = vp.clients([header, missed, "private data", foreign])
+        self.assertEqual(status, 1)
+        self.assertIn("keybagd -> AppleKeyStore  lookup missed", details)
+        self.assertNotIn("private", str(details))
+        self.assertNotIn("0x", str(details))
+
     def test_boot_stages_are_distinct(self):
         lines = ["Kext com.apple.driver.AppleVirtualPlatform is already loaded.",
                  "Kext com.apple.driver.AppleVPCredentialManager is now started.",

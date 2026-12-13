@@ -400,10 +400,13 @@ static void host_surface_release(void *host_ref) {
 
 static int read_host_info(int32_t flavor, int32_t values[12]) {
     _Static_assert(HOST_BASIC_INFO_COUNT == 12 && HOST_PRIORITY_INFO_COUNT == 8, "host_info ABI");
+    _Static_assert(HOST_SCHED_INFO_COUNT == 2 && HOST_PREFERRED_USER_ARCH_COUNT == 2, "host_info short replies");
     mach_msg_type_number_t count;
     switch (flavor) {
     case HOST_BASIC_INFO: count = HOST_BASIC_INFO_COUNT; break;
     case HOST_PRIORITY_INFO: count = HOST_PRIORITY_INFO_COUNT; break;
+    case HOST_SCHED_INFO: count = HOST_SCHED_INFO_COUNT; break;
+    case HOST_PREFERRED_USER_ARCH: count = HOST_PREFERRED_USER_ARCH_COUNT; break;
     default: return -LINUX_EINVAL;
     }
     mach_msg_type_number_t expected = count;

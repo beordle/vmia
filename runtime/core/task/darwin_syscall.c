@@ -5126,16 +5126,21 @@ static int darwin_semaphore_destroy(const GuestMemory *memory, DarwinAbiState *s
     return DARWIN_KERN_SUCCESS;
 }
 
-static int darwin_host_info_rpc(const GuestMemory *memory, const DarwinHost *darwin, uint64_t send_address,
+static int darwin_host_info_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t send_address,
                                 uint64_t receive_address, uint32_t local, uint32_t sent, uint32_t capacity) {
+    const GuestMemory *memory = task->process->memory;
     DarwinHostInfoRequest request;
     if (sent != sizeof(request) || capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
     if (guest_copy_in(memory, send_address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
     uint32_t count;
     switch (request.flavor) {
     case 1: count = request.count >= 12 ? 12 : 5; break; // HOST_BASIC_INFO or its legacy prefix
+    case 3: count = 2; break;                            // HOST_SCHED_INFO
     case 5: count = 8; break;                            // HOST_PRIORITY_INFO
-    default: return DARWIN_KERN_NOT_SUPPORTED;
+    case 12: count = 2; break;                           // HOST_PREFERRED_USER_ARCH
+    default:
+        task->process->darwin.unsupported_host_flavor = request.flavor;
+        return DARWIN_KERN_NOT_SUPPORTED;
     }
     if (request.count < count) {
         DarwinMachStatusReply error = {
@@ -5471,6 +5476,7 @@ static int darwin_set_special_port(KernelTask *task, uint64_t address, uint32_t 
         else error = darwin_resolve_special_channel(task, request.port.name, &access);
         break;
     default:
+        state->unsupported_task_port = request.which;
         return DARWIN_KERN_NOT_SUPPORTED;
     }
     if (error) return error;
@@ -8981,6 +8987,28 @@ static int darwin_iokit_has_parent(unsigned object, uint32_t providers) {
     return 0;
 }
 
+// A class lookup with no matching instance can be an optional capability
+// probe. Record it separately from failures to decode the match dictionary.
+static void darwin_iokit_record_miss(DarwinAbiState *state, const char *provider) {
+    if (!*provider) return;
+    for (unsigned i = 0; i < DARWIN_IO_MISSES; ++i) {
+        DarwinIOMiss *miss = &state->io_misses[i];
+        if (!strcmp(miss->provider, provider)) {
+            ++miss->count;
+            return;
+        }
+    }
+    size_t n = 0;
+    for (; provider[n]; ++n) {
+        unsigned char c = provider[n];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_')) return;
+    }
+    DarwinIOMiss *miss = &state->io_misses[state->io_miss_next++ % DARWIN_IO_MISSES];
+    memcpy(miss->provider, provider, n + 1);
+    miss->count = 1;
+}
+
 static int darwin_iokit_matching_entries(KernelTask *task, const uint8_t *bytes, uint32_t length,
                                          int flat_properties, uint32_t *matches) {
     DarwinIOMatch match;
@@ -8993,6 +9021,8 @@ static int darwin_iokit_matching_entries(KernelTask *task, const uint8_t *bytes,
                 *matches &= ~IO_ENTRY_BIT(object);
         }
     }
+    if (!*matches && !flat_properties)
+        darwin_iokit_record_miss(&task->process->darwin, match.service.provider_class);
     return 1;
 }
 
@@ -10196,6 +10226,18 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         return darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
     }
     DarwinPort *server = darwin_port(state, destination);
+    // Resolve the destination before validating the synchronous RPC shape.
+    // A destroyed name may already have lost its last dead-name reference.
+    // Fixed kernel ports do not occupy a slot in the dynamic name table.
+    if ((options & MACH_SEND) && !server && destination != DARWIN_TASK_SELF && destination != DARWIN_THREAD_SELF) {
+        const uint32_t *refs = darwin_system_send_refs(state, destination);
+        if (!refs || !*refs) {
+            state->missing_destination = (DarwinSendFailure){
+                args[1], state->missing_destination.count + 1, destination, id, -1,
+            };
+            return DARWIN_MACH_SEND_INVALID_DEST;
+        }
+    }
     if ((options & MACH_SEND) && server && server->kind == DARWIN_PORT_DEAD) {
         if (server->dead_name_notify || server->send_possible_notify)
             darwin_deliver_dead_name(task, darwin, server);
@@ -10310,7 +10352,7 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         return darwin_restartable_rpc(task, darwin, args[0], local, id, sent, capacity);
     if (destination == DARWIN_HOST_SELF && state->host_refs) {
         if (id == DARWIN_IO_MAIN_PORT) return darwin_iokit_rpc(task, darwin, NULL, args[0], local, id, sent, capacity);
-        if (id == 200) return darwin_host_info_rpc(memory, darwin, send_address, receive_address, local, sent, capacity);
+        if (id == 200) return darwin_host_info_rpc(task, darwin, send_address, receive_address, local, sent, capacity);
         if (id == 202) { // host_page_size
             struct {
                 DarwinMachHeader header;
@@ -13291,7 +13333,18 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
         break;
     }
-    case -47: result.value = darwin_mach_rpc(task, darwin, args); break;
+    case -47:
+        result.value = darwin_mach_rpc(task, darwin, args);
+        if (result.value == DARWIN_KERN_NOT_SUPPORTED && (args[1] & MACH_SEND)) {
+            uint32_t destination = (uint32_t)args[3];
+            const DarwinPort *port = darwin_port(state, destination);
+            DarwinSendFailure *failure = args[1] & MACH_RECEIVE ? &state->unsupported_rpc : &state->unsupported_send;
+            *failure = (DarwinSendFailure){
+                args[1], failure->count + 1, destination, (uint32_t)(args[4] >> 32),
+                port ? (int)port->kind : -1,
+            };
+        }
+        break;
     case -51: { // macx_triggers
         enum { SWAP_COMPACT_ENABLE = 0x20 };
         const KernelCredentials *cred = kernel_task_cred(task);

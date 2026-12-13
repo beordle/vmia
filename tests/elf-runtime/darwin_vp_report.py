@@ -1,4 +1,4 @@
-"""Compare one verbose XNU boot or one darwin_iokit_child --account-services capture with the Mac VP profile."""
+"""Check VP driver startup, service publication or a batch of guest client inspections."""
 
 import argparse
 import re
@@ -91,14 +91,47 @@ def services(lines):
     return status, report
 
 
+# Process names and classes are an allowlist. Never echo arbitrary guest fields.
+CLIENTS = {
+    "applekeystored": "AppleKeyStore",
+    "keybagd": "AppleKeyStore",
+    "AppleCredentialManagerDaemon": "AppleCredentialManager",
+}
+
+
+def clients(lines):
+    """Read one batch of VMIA inspect reports. No miss is not proof of a match."""
+    current = None
+    observed, misses = set(), set()
+    for line in lines:
+        if line.startswith("==="):
+            current = None
+            match = re.fullmatch(r"=== VMIA DARWIN INSPECT host_pid=\d+ guest_pid=\d+ comm=(\w+) cache=(?:0x)?[0-9a-fA-F]+ ===",
+                                 line.strip())
+            if match and match[1] in CLIENTS:
+                current = match[1]
+                if current in observed:
+                    return 2, ["Repeated client report. Supply one inspection per process."]
+                observed.add(current)
+        elif current:
+            row = re.fullmatch(r"IOKIT_NO_MATCH class=(\w+) count=[1-9]\d*", line.strip())
+            if row and row[1] == CLIENTS[current]:
+                misses.add(current)
+    report = []
+    for client, service in CLIENTS.items():
+        state = "lookup missed" if client in misses else "no miss recorded" if client in observed else "not sampled"
+        report.append(f"{client} -> {service}  {state}")
+    return (1 if misses else 2), report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         "Exit 0 means this stage matches the VP profile, 1 means a different or missing provider, "
         "2 means insufficient evidence. Check credential setup and login separately."))
-    parser.add_argument("stage", choices=["boot", "services"])
+    parser.add_argument("stage", choices=["boot", "services", "clients"])
     parser.add_argument("capture", nargs="?", default="-", help="text from one run, default stdin")
     args = parser.parse_args()
-    check = boot if args.stage == "boot" else services
+    check = {"boot": boot, "services": services, "clients": clients}[args.stage]
     try:
         if args.capture == "-":
             status, report = check(sys.stdin)
