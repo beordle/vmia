@@ -216,6 +216,83 @@ static void test_mount_prefix(void) {
     kernel_files_release(&files);
 }
 
+// A mounted suffix still belongs to the guest walker. The server can
+// supply a root link's raw target without walking that suffix itself.
+typedef struct {
+    FakeFs base;
+    const char *target;
+    unsigned probes, reads;
+} LinkFs;
+
+static int link_lookup(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    (void)fs;
+    (void)dir;
+    (void)child;
+    if (strcmp(name, "alias")) return -LINUX_ENOENT;
+    *out = (KernelStat){.mode = KERNEL_S_IFLNK | 0777};
+    return 0;
+}
+
+static int link_stat(void *fs, KernelFsNode dir, const char *name, int nofollow, KernelStat *out) {
+    (void)nofollow;
+    return link_lookup(fs, dir, name, out, NULL);
+}
+
+static int link_probe(void *fs, const char *path, unsigned flags, KernelStat *out, char *redirect) {
+    (void)out;
+    LinkFs *link = fs;
+    ++link->probes;
+    CHECK(!strcmp(path, "alias"));
+    CHECK_EQ(flags, KERNEL_TREE_READLINK);
+    if (!link->target) return KERNEL_FS_WALK;
+    strcpy(redirect, link->target);
+    return KERNEL_FS_RAW_LINK;
+}
+
+static int64_t link_read(void *fs, KernelFsNode node, const char *path, char *out, size_t cap) {
+    (void)node;
+    LinkFs *link = fs;
+    ++link->reads;
+    CHECK(!strcmp(path, "alias"));
+    const char *target = link->target ? link->target : "one";
+    if (strlen(target) > cap) return -LINUX_ENAMETOOLONG;
+    memcpy(out, target, strlen(target));
+    return (int64_t)strlen(target);
+}
+
+static void test_root_link(void) {
+    GuestFdTable table;
+    guest_fd_table_init(&table);
+    KernelFiles files;
+    CHECK_EQ(kernel_files_init(&files, &table, GUEST_X86_64, NULL), 0);
+    const KernelFsOps ops = {.stat = link_stat, .lookup = link_lookup, .readlink = link_read};
+    LinkFs link = {.base = {.name = "root"}, .target = "one"};
+    FakeFs one = {.name = "one"}, two = {.name = "two"};
+    CHECK(kernel_files_mount(&files, "/one", &fake_ops, &one, (KernelFsNode){0}, 0));
+    CHECK(kernel_files_mount(&files, "/two", &fake_ops, &two, (KernelFsNode){0}, 0));
+    KernelMount *root = kernel_files_mount(&files, "/", &ops, &link, (KernelFsNode){0}, 0);
+    CHECK(root);
+    if (root) {
+        root->stat_tree = link_probe;
+        CHECK(resolves(&files, KERNEL_AT_FDCWD, "/alias/leaf", 0, "one", "/", "leaf", 0));
+        link.target = "/two";
+        CHECK(resolves(&files, KERNEL_AT_FDCWD, "/alias/leaf/", 0, "two", "/", "leaf", 1));
+        CHECK_EQ(link.probes, 2);
+        CHECK_EQ(link.reads, 0);
+        link.target = NULL;
+        CHECK(resolves(&files, KERNEL_AT_FDCWD, "/alias/leaf", 0, "one", "/", "leaf", 0));
+        CHECK_EQ(link.probes, 3);
+        CHECK_EQ(link.reads, 1);
+        CHECK(fails(&files, KERNEL_AT_FDCWD, "/alias/leaf", KERNEL_PATH_NO_SYMLINKS, -LINUX_ELOOP));
+        CHECK_EQ(link.probes, 3);
+        link.target = "alias";
+        CHECK(fails(&files, KERNEL_AT_FDCWD, "/alias/leaf", 0, -LINUX_ELOOP));
+        CHECK_EQ(link.probes, 3 + KERNEL_LINKS_MAX + 1);
+        CHECK_EQ(link.reads, 1);
+    }
+    kernel_files_release(&files);
+}
+
 static void test_tree_queries(void) {
     GuestFdTable table;
     guest_fd_table_init(&table);
@@ -270,6 +347,7 @@ static void test_tree_queries(void) {
 
 int main(void) {
     test_mount_prefix();
+    test_root_link();
     test_tree_queries();
     GuestFdTable table;
     guest_fd_table_init(&table);

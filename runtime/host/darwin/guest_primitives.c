@@ -30,6 +30,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <time.h>
 
 static int host_mib(const char *name, int *mib, size_t *count) {
     return sysctlnametomib(name, mib, count) ? -darwin_linux_errno(errno) : 0;
@@ -609,6 +610,24 @@ extern mach_msg_return_t mach_msg2_internal(void *data, uint64_t option64, uint6
                                             uint64_t desc_count_and_rcv_name, uint64_t rcv_size_and_priority,
                                             uint64_t timeout);
 
+// Measure the host call alone. Exclude reply port management and trace I/O.
+typedef struct {
+    uint64_t wall, cpu;
+} ServiceTime;
+
+static ServiceTime service_time(int trace) {
+    if (!trace) return (ServiceTime){0};
+    return (ServiceTime){clock_gettime_nsec_np(CLOCK_UPTIME_RAW), clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)};
+}
+
+static void trace_service_rpc(uint32_t endpoint, uint32_t id, uint32_t sent, int result,
+                              const mach_msg_header_t *reply, ServiceTime start, ServiceTime end) {
+    dprintf(STDERR_FILENO, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u"
+            " wall_ns=%llu cpu_ns=%llu\n", endpoint, id, id, sent, result,
+            !result && reply ? (unsigned)reply->msgh_id : 0u, !result && reply ? (unsigned)reply->msgh_size : 0u,
+            end.wall - start.wall, end.cpu - start.cpu);
+}
+
 static int host_service_call(uint32_t endpoint, void *message, uint32_t sent, uint32_t capacity,
                              uint32_t options) {
     mach_msg_header_t *header = message;
@@ -634,6 +653,7 @@ static int host_service_call(uint32_t endpoint, void *message, uint32_t sent, ui
             memcpy(&desc_count, (const uint8_t *)message + sizeof(mach_msg_header_t), sizeof(desc_count));
         uint64_t opt64 = (uint64_t)(MACH_SEND_MSG | MACH_SEND_TIMEOUT) | (UINT64_C(1) << 33); // MACH64_SEND_KOBJECT_CALL
         if (capacity) opt64 |= (uint64_t)(MACH_RCV_MSG | MACH_RCV_TIMEOUT | (options & MACH_RCV_TRAILER_MASK));
+        ServiceTime start = service_time(trace);
         result = mach_msg2_internal(header, opt64,
                                     ((uint64_t)sent << 32) | bits,
                                     ((uint64_t)reply << 32) | endpoint,
@@ -641,31 +661,32 @@ static int host_service_call(uint32_t endpoint, void *message, uint32_t sent, ui
                                     ((uint64_t)reply << 32) | desc_count,
                                     (uint64_t)capacity,
                                     1000);
+        ServiceTime end = service_time(trace);
         if (capacity) mach_port_destruct(mach_task_self(), reply, 0, 0);
         if (!result) header->msgh_local_port = MACH_PORT_NULL;
-        if (trace)
-            dprintf(STDERR_FILENO, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u\n",
-                    endpoint, req_id, req_id, sent, result, !result && capacity ? (unsigned)header->msgh_id : 0u,
-                    !result && capacity ? (unsigned)header->msgh_size : 0u);
+        if (trace) trace_service_rpc(endpoint, req_id, sent, result, capacity ? header : NULL, start, end);
         return result;
     }
     if (!capacity) {
+        ServiceTime start = service_time(trace);
         result = mach_msg(header, MACH_SEND_MSG | MACH_SEND_TIMEOUT | (reply ? options & MACH_MSG_STRICT_REPLY : 0),
                           sent, 0, 0, 1000, MACH_PORT_NULL);
-        if (trace)
-            dprintf(STDERR_FILENO, "vmia darwin-service send ep=0x%x id=0x%x(%u) sent=%u -> kr=%d\n",
-                    endpoint, req_id, req_id, sent, result);
+        if (trace) {
+            ServiceTime end = service_time(trace);
+            dprintf(STDERR_FILENO, "vmia darwin-service send ep=0x%x id=0x%x(%u) sent=%u -> kr=%d"
+                    " wall_ns=%llu cpu_ns=%llu\n", endpoint, req_id, req_id, sent, result,
+                    end.wall - start.wall, end.cpu - start.cpu);
+        }
         return result;
     }
     mach_msg_option_t trailer = options & MACH_RCV_TRAILER_MASK;
+    ServiceTime start = service_time(trace);
     result = mach_msg(header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT | trailer,
                       sent, capacity, reply, 1000, MACH_PORT_NULL);
+    ServiceTime end = service_time(trace);
     mach_port_destruct(mach_task_self(), reply, 0, 0);
     if (!result) header->msgh_local_port = MACH_PORT_NULL;
-    if (trace)
-        dprintf(STDERR_FILENO, "vmia darwin-service rpc ep=0x%x id=0x%x(%u) sent=%u -> kr=%d rep_id=0x%x rep_sz=%u\n",
-                endpoint, req_id, req_id, sent, result, !result ? (unsigned)header->msgh_id : 0u,
-                !result ? (unsigned)header->msgh_size : 0u);
+    if (trace) trace_service_rpc(endpoint, req_id, sent, result, header, start, end);
     return result;
 }
 
