@@ -290,7 +290,7 @@ static const struct {
     {"stat", FILE_STAT, KERNEL_DT_REG, 0},       {"status", FILE_STATUS, KERNEL_DT_REG, 0},
     {"cmdline", FILE_CMDLINE, KERNEL_DT_REG, 0}, {"comm", FILE_COMM, KERNEL_DT_REG, 0},
     {"environ", FILE_ENVIRON, KERNEL_DT_REG, 1}, {"maps", FILE_MAPS, KERNEL_DT_REG, 1},
-    {"statm", FILE_STATM, KERNEL_DT_REG, 1},     {"limits", FILE_LIMITS, KERNEL_DT_REG, 1},
+    {"statm", FILE_STATM, KERNEL_DT_REG, 0},     {"limits", FILE_LIMITS, KERNEL_DT_REG, 1},
     {"auxv", FILE_AUXV, KERNEL_DT_REG, 1},       {"oom_score_adj", FILE_OOM_SCORE_ADJ, KERNEL_DT_REG, 0},
     {"exe", LINK_EXE, KERNEL_DT_LNK, 0},         {"cwd", LINK_CWD, KERNEL_DT_LNK, 1},
     {"fd", DIR_FD, KERNEL_DT_DIR, 1},            {"task", DIR_TASK, KERNEL_DT_DIR, 0},
@@ -404,7 +404,7 @@ static int process_target(const KernelProcFs *fs, const char *path, Target *targ
         error = kernel_ptable_darwin_proc_access(process_table(fs), own, pid, DARWIN_SANDBOX_PROCESS_PIDFDINFO);
         if (error) return error;
     }
-    if (!strcmp(target->sub, "stat")) {
+    if (!strcmp(target->sub, "stat") || !strcmp(target->sub, "statm")) {
         error = kernel_ptable_darwin_proc_access(process_table(fs), own, pid, DARWIN_SANDBOX_PROCESS_RUSAGE);
         if (error) return error;
     }
@@ -433,12 +433,33 @@ static char state_of(const Target *target, const char **name) {
     return *name = "running", 'R';
 }
 
+// stat reports bytes and pages, status KiB, and statm pages. Threads
+// share their process's memory. Zombies retain CPU time but have no mm.
+typedef struct {
+    unsigned long long size, resident, page;
+} ProcMemory;
+
+static ProcMemory process_memory(const KernelProcFs *fs, const Target *target) {
+    const KernelPidRecord *process = &target->view.process;
+    const GuestMemory *memory = own_memory(fs);
+    ProcMemory result = {.page = memory && memory->page_size ? memory->page_size : 4096};
+    if (process->state == KERNEL_PID_ZOMBIE || (process->flags & KERNEL_PID_HOST_GONE)) return result;
+    if (process->mapped_bytes) {
+        result.size = process->mapped_bytes;
+        result.resident = process->resident_bytes;
+    } else if (target->own) {
+        // Hosts without published mapping counters.
+        result.size = 67108864;
+        result.resident = 16777216;
+    }
+    return result;
+}
+
 static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *length) {
     const KernelPidRecord *task = &target->view.task, *process = &target->view.process;
     const char *name;
     char state = state_of(target, &name);
-    // The process's memory is known only to itself.
-    unsigned long long size = target->own ? 67108864 : 0, resident = target->own ? 4096 : 0;
+    ProcMemory memory = process_memory(fs, target);
     uint64_t user_ns = task->user_ns, system_ns = task->system_ns;
     if (target->own && task->id == process->id && fs->local_cpu_times)
         fs->local_cpu_times(target->thread_dir ? task->id : 0, &user_ns, &system_ns);
@@ -450,12 +471,13 @@ static char *process_stat(const KernelProcFs *fs, const Target *target, size_t *
         "0 0 0 0 0 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0 0 0 0 0 0 0 %d\n",
         task->id, task->comm, state, process->parent, process->pgid, process->sid, target->view.foreground,
         (unsigned long long)(user_ns / CLOCK_TICK_NS), (unsigned long long)(system_ns / CLOCK_TICK_NS),
-        target->view.threads, (unsigned long long)(task->start_ns / CLOCK_TICK_NS), size, resident,
+        target->view.threads, (unsigned long long)(task->start_ns / CLOCK_TICK_NS), memory.size,
+        memory.resident / memory.page,
         process->exit_signal, process->state == KERNEL_PID_ZOMBIE ? process->status : 0);
     return text_finish(&text, failed, length);
 }
 
-static char *process_status(const Target *target, size_t *length) {
+static char *process_status(const KernelProcFs *fs, const Target *target, size_t *length) {
     const KernelPidRecord *task = &target->view.task, *process = &target->view.process;
     const char *name;
     char state = state_of(target, &name);
@@ -493,7 +515,10 @@ static char *process_status(const Target *target, size_t *length) {
                              (unsigned long long)cred->cap_inheritable, (unsigned long long)cred->cap_permitted,
                              (unsigned long long)cred->cap_effective, (unsigned long long)cred->cap_bounding,
                              (unsigned long long)cred->cap_ambient, (unsigned)cred->no_new_privs);
-    if (!failed && target->own) failed = text_append(&text, "VmSize:\t65536 kB\nVmRSS:\t16384 kB\n");
+    ProcMemory memory = process_memory(fs, target);
+    if (!failed && memory.size)
+        failed = text_append(&text, "VmSize:\t%llu kB\nVmRSS:\t%llu kB\n",
+                             memory.size / 1024, memory.resident / 1024);
     if (!failed) failed = text_append(&text, "Threads:\t%d\n", target->view.threads);
     return text_finish(&text, failed, length);
 }
@@ -513,7 +538,7 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
     char line[256];
     switch (what) {
     case FILE_STAT: *data = process_stat(fs, target, length); break;
-    case FILE_STATUS: *data = process_status(target, length); break;
+    case FILE_STATUS: *data = process_status(fs, target, length); break;
     case FILE_COMM:
         snprintf(line, sizeof(line), "%s\n", target->view.task.comm);
         *data = copy_text(line, length);
@@ -532,7 +557,13 @@ static int process_file(const KernelProcFs *fs, const Target *target, ProcessEnt
         break;
     case FILE_ENVIRON: *data = copy_text("", length); break;
     case FILE_MAPS: *data = maps(fs, length); break;
-    case FILE_STATM: *data = copy_text("16384 4096 1024 512 0 3072 0\n", length); break;
+    case FILE_STATM: {
+        ProcMemory memory = process_memory(fs, target);
+        snprintf(line, sizeof(line), "%llu %llu 0 0 0 0 0\n",
+                 memory.size / memory.page, memory.resident / memory.page);
+        *data = copy_text(line, length);
+        break;
+    }
     case FILE_OOM_SCORE_ADJ: *data = copy_text("0\n", length); break;
     case FILE_LIMITS:
         snprintf(line, sizeof(line),

@@ -416,6 +416,7 @@ static unsigned __stdcall enter_child(void *argument) {
         kernel_lock_release(task);
         kernel_ptable_set_host(&worker.instance.local.processes, self->process.pid, (int64_t)GetCurrentProcessId(),
                                self->process.pid);
+        kernel_process_publish_memory(&self->process, 0);
         if (thread->at_program) set_entry_state(self, thread, thread->entry, thread->sp);
     }
     engine->run(thread->engine);
@@ -1461,6 +1462,8 @@ void windows_guest_syscall(WindowsThread *thread, GuestSyscall *call, uint64_t p
     // core takes the locks of the call's class and returns with them held (core/event/kernel_lock.h). A
     // vfork child's exit holds them all: it ends in the table, and the thread is the parent's again.
     GuestSyscallResult result = engine->syscall(task, call);
+    if (!result.exited && (task->locks_held & KERNEL_HELD_MM_WRITE))
+        kernel_process_publish_memory(task->process, !worker.multi);
     const GuestMemory *memory = task->process->memory;
     if (!result.exited && !result.seccomp_blocked && engine->call_exits_thread &&
         engine->call_exits_thread(memory, call, result.value))
@@ -1536,7 +1539,10 @@ static int start_engine(WorkerProcess *self) {
 }
 
 // Runs the guest on the first thread, from the registers it was given. Never returns.
-static int enter_guest(void) { engine->run(active->engine); }
+static int enter_guest(void) {
+    kernel_process_publish_memory(active->guest.task.process, !worker.multi);
+    engine->run(active->engine);
+}
 
 // ---- Snapshots (core/snapshot/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
 //

@@ -190,6 +190,10 @@ static void sample_job(ULONGLONG now) {
         HANDLE process = broker.members[i].process;
         if (GetProcessMemoryInfo(process, (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters))) {
             sample.committed += counters.PrivateUsage;
+            FILETIME created, exited, kernel, user;
+            if (GetProcessTimes(process, &created, &exited, &kernel, &user))
+                kernel_ptable_sample_worker(&broker.instance.processes, broker.members[i].pid,
+                                            time_ns(user), time_ns(kernel), counters.WorkingSetSize);
         } else if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
             // Keep the last complete sample if a live member could not be read.
             ReleaseSRWLockShared(&broker.lock);

@@ -28,6 +28,15 @@ KernelProcessTable *kernel_process_table(const KernelProcess *process) {
     return process && process->instance ? process->instance->processes : NULL;
 }
 
+void kernel_process_publish_memory(KernelProcess *process, int dedicated) {
+    KernelProcessTable *table = kernel_process_table(process);
+    const GuestMemory *memory = process->memory;
+    if (!table || !memory || process->shared_locks) return;
+    uint64_t bytes = memory->stack.size;
+    for (size_t i = 0; i < memory->region_count; ++i) bytes += memory->regions[i].size;
+    kernel_ptable_mappings(table, process->pid, bytes, dedicated);
+}
+
 void kernel_task_name_after(KernelTask *task, const KernelExec *program) {
     const char *slash = strrchr(program->path, '/');
     kernel_task_set_comm(task, slash ? slash + 1 : program->path);

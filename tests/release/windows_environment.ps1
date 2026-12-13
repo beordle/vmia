@@ -152,6 +152,8 @@ print("Live instance CPU, committed memory, load and sysinfo passed")
 '@
 $usage | & $vmia shell -i -- python3 -
 if ($LASTEXITCODE) { throw 'Instance accounting failed' }
+Get-Content -Raw (Join-Path $PSScriptRoot 'process_usage.py') | & $vmia shell -i -- python3 -
+if ($LASTEXITCODE) { throw 'Per-process accounting failed' }
 $summary = & $vmia shell -- /bin/busybox top -b -d 1 -n 2
 if ($LASTEXITCODE) { throw 'Batch top failed' }
 $summary | Select-Object -First 12

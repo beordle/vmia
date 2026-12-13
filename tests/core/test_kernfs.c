@@ -341,7 +341,18 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK(!error && !strncmp(buffer, "43 (sleep) S 42 42 42 0 -1 ", 27));
     read_path(table, "/proc/43/status", buffer, sizeof(buffer), &error);
     CHECK(strstr(buffer, "Name:\tsleep\n") && strstr(buffer, "PPid:\t42\n") && strstr(buffer, "Threads:\t2\n"));
-    CHECK(!strstr(buffer, "VmSize")); // its memory is not this process's to tell
+    CHECK(!strstr(buffer, "VmSize")); // no published memory yet
+    CHECK_EQ(kernel_ptable_set_host(&processes, 43, 200, 0), 0);
+    kernel_ptable_mappings(&processes, 43, 12 * 4096, 1);
+    kernel_ptable_sample_worker(&processes, 200, 250000000, 30000000, 5 * 4096);
+    read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
+    CHECK(!error && strstr(buffer, " 25 3 0 0 20 0 2 0 ") && strstr(buffer, " 49152 5 "));
+    read_path(table, "/proc/43/status", buffer, sizeof(buffer), &error);
+    CHECK(!error && strstr(buffer, "VmSize:\t48 kB\nVmRSS:\t20 kB\n"));
+    read_path(table, "/proc/43/statm", buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "12 5 0 0 0 0 0\n"));
+    read_path(table, "/proc/43/task/44/statm", buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "12 5 0 0 0 0 0\n"));
     read_path(table, "/proc/43/cmdline", buffer, sizeof(buffer), &error);
     CHECK(!error && !memcmp(buffer, "sleep\0" "30\0", 9));
     read_path(table, "/proc/43/comm", buffer, sizeof(buffer), &error);
