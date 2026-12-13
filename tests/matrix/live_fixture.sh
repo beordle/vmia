@@ -7,7 +7,7 @@ python3 tests/matrix/live_handoff.py identity linux "$out" openssl
 python3 tests/matrix/live_pages.py >"$out/native-pages.log"
 cp tests/matrix/live_pages.py tests/matrix/handoff_soak.py tests/matrix/crash_after_commit.py tests/matrix/live_handoff.py runtime/tools/handoff.py "$out/public/"
 sh runtime/tools/build_linux.sh "$out/linux" --arch x86_64
-EXTRA_CFLAGS=-DVMIA_HANDOFF_PROFILE sh runtime/tools/build_windows.sh "$out/win"
+sh runtime/tools/build_windows.sh "$out/win"
 cp "$out/win/vmia.exe" "$out/public/"
 curl --retry 3 -fsSL -o "$out/base.tar.gz" \
     https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz

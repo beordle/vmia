@@ -445,7 +445,7 @@ def test(listener_path, measure_bytes=False, soak=False):
     # Repeat the multithreaded workload in both directions. Each run has an
     # independent store. A subsequent pass can never mask a failed transfer.
     cases = []
-    for program in ([*node, "dense"],):
+    for program in (node, [*node, "dense"]):
         for mode in ("base-eager", "eager", "lazy", "base-lazy", "base-lazy", "lazy", "eager", "base-eager"):
             cases.append((program, mode, [], False))
     failures = []

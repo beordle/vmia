@@ -421,13 +421,10 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
             worker.start.ready = false;
             worker.start.publish = (RunStrings){0};
         }
-        fprintf(stderr, "handoff step spawn %lld\n", (long long)host_clock_monotonic_ns());
         status = spawn_worker(sid, folder, program, launch, &worker, probe, &children[i]);
-        fprintf(stderr, "handoff step wait %lld\n", (long long)host_clock_monotonic_ns());
         if (!status) status = wait_restorer(children[i], &checkpoint->member[i]);
         if (worker.start.trace) fprintf(stderr, "vmia: session member %u preparation status %d\n", i, status);
     }
-    fprintf(stderr, "handoff step ready %lld\n", (long long)host_clock_monotonic_ns());
     if (!status && standby && handoff_exchange("READY\n", 6, 'G')) status = 125;
     if (!status) {
         for (unsigned i = 0; i < SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
@@ -463,10 +460,8 @@ static int run_sandbox(const Launch *launch, const wchar_t *probe) {
     if (FAILED(status)) return report("create AppContainer profile", (unsigned long)status);
     wchar_t *folder = NULL;
     wchar_t path[ARGUMENT_LIMIT];
-    fprintf(stderr, "handoff step stage %lld\n", (long long)host_clock_monotonic_ns());
     int result = stage_worker(sid, &folder, path, sizeof(path) / sizeof(path[0]));
     if (!result) {
-        fprintf(stderr, "handoff step launch %lld\n", (long long)host_clock_monotonic_ns());
         result = launch_worker(sid, folder, path, launch, probe);
         DeleteFileW(path);
     }
@@ -714,7 +709,6 @@ static int read_spec(const RunSpec *spec, Request *request) {
                 return fail("handoff: cannot hash pinned root pack");
             if (digest && !strcmp(digest, "-")) {
                 if (handoff_wait_cut(worker->pack_hash, cut)) return fail("handoff: missing standby snapshot digest");
-                fprintf(stderr, "handoff step cut %lld\n", (long long)host_clock_monotonic_ns());
                 digest = cut;
             }
         }
@@ -745,7 +739,6 @@ static int read_spec(const RunSpec *spec, Request *request) {
         if (GetFileType(worker->snapshot) != FILE_TYPE_DISK ||
             win32_snapshot_source_file_init(&src, &file, worker->snapshot))
             return fail("handoff: cannot pin local snapshot");
-        fprintf(stderr, "handoff step verify %lld\n", (long long)host_clock_monotonic_ns());
         const char *why = snapshot_handoff_check(&src, worker->pack_hash, spec->root.read_only, digest);
         if (why) return fail("handoff: %s", why);
     }
