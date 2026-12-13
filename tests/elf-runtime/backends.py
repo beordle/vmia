@@ -17,7 +17,6 @@ A matrix cell is <arch>-<backend>[-<engine>][@<cpu>] (tests/external/README.md, 
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -28,6 +27,26 @@ import subprocess
 import tempfile
 import time
 import uuid
+
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
+
+
+def lock_exclusive(file):
+    """Waits for an exclusive lock on the open file `file`, held until it is closed: flock on POSIX
+    hosts, a lock of its first byte on Windows (which has no fcntl), retried as long as it takes."""
+    if os.name != 'nt':
+        fcntl.flock(file, fcntl.LOCK_EX)
+        return
+    file.seek(0)
+    while True:
+        try:
+            msvcrt.locking(file.fileno(), msvcrt.LK_LOCK, 1)  # retries for about ten seconds
+            return
+        except OSError:
+            continue
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 RUNTIME = REPOSITORY / 'runtime'
@@ -303,7 +322,7 @@ class Backend:
         stamp = out / 'BUILD-KEY'
         out.parent.mkdir(parents=True, exist_ok=True)
         with open(out.parent / f'{name}.lock', 'w') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock_exclusive(lock)
             if stamp.is_file() and stamp.read_text().strip() == digest:
                 return out
             if out.exists():
