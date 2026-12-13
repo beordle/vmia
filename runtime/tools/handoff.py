@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Single-authority controller for pinned vMIA packs with private writable uppers.
+
+Run on the authority's local disk. Agents speak binary stdio over a trusted,
+authenticated channel. They never see the database or choose the next revision.
+"""
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def durable(path):
+    with path.open("rb+") as stream:
+        os.fsync(stream.fileno())
+    if os.name == "posix":
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+def token():
+    return "m" + secrets.token_hex(12)
+
+
+class Authority:
+    """One private directory per workspace. No timeout ever reassigns a lease."""
+
+    def __init__(self, directory, create=False):
+        self.directory = directory.absolute()
+        if create:
+            self.directory.mkdir(mode=0o700)
+        path = self.directory / "authority.sqlite"
+        require(create or path.is_file(), "no such authority")
+        self.db = sqlite3.connect(path, timeout=0, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA synchronous=FULL")
+        if create:
+            self.db.executescript("""
+                CREATE TABLE head(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    revision INTEGER NOT NULL, owner TEXT NOT NULL, pack TEXT NOT NULL,
+                    endpoint TEXT NOT NULL, phase TEXT NOT NULL);
+                CREATE TABLE receipt(attempt TEXT PRIMARY KEY, base INTEGER NOT NULL,
+                    source TEXT NOT NULL, target TEXT NOT NULL UNIQUE, endpoint TEXT NOT NULL,
+                    snapshot TEXT NOT NULL, phase TEXT NOT NULL);
+            """)
+
+    @contextlib.contextmanager
+    def transaction(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def head(self):
+        row = self.db.execute("SELECT * FROM head").fetchone()
+        require(row, "uninitialized workspace")
+        return dict(row)
+
+    def receipt(self, attempt):
+        row = self.db.execute("SELECT * FROM receipt WHERE attempt=?", (attempt,)).fetchone()
+        require(row, "no such attempt")
+        return dict(row)
+
+    def check(self, revision, phase):
+        head = self.head()
+        require(head["revision"] == revision and head["phase"] == phase, "stale revision or wrong phase")
+        return head
+
+    def prepare(self, revision, attempt, endpoint, snapshot):
+        # The authority serializes even preparation. A crashed preparer never gets
+        # a grant. A retry cannot use the ticket to substitute a different cut.
+        with self.transaction():
+            head = self.check(revision, "active")
+            self.db.execute("INSERT INTO receipt VALUES(?,?,?,?,?,?, 'preparing')",
+                            (attempt, revision, head["owner"], token(), endpoint, snapshot))
+            self.db.execute("UPDATE head SET phase='preparing'")
+        return self.receipt(attempt)
+
+    def transition(self, attempt, old, new):
+        allowed = {("preparing", "cancelled"), ("preparing", "retiring"),
+                   ("retiring", "committed"), ("committed", "granted")}
+        require((old, new) in allowed, "invalid transfer")
+        with self.transaction():
+            cut = self.receipt(attempt)
+            require(cut["phase"] == old, "attempt already decided")
+            head = self.check(cut["base"] + (old == "committed"), old)
+            require(head["owner"] == cut["target" if old == "committed" else "source"], "stale lease")
+            if new == "committed":
+                self.db.execute("UPDATE head SET revision=revision+1,owner=?,endpoint=?",
+                                (cut["target"], cut["endpoint"]))
+            phase = "active" if new in ("cancelled", "granted") else new
+            self.db.execute("UPDATE head SET phase=?", (phase,))
+            self.db.execute("UPDATE receipt SET phase=? WHERE attempt=?", (new, attempt))
+
+
+@contextlib.contextmanager
+def child(argv):
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        yield proc
+    finally:
+        with contextlib.suppress(BrokenPipeError):
+            proc.stdin.close()  # before commit EOF resumes the source and discards the target
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+
+
+def send(stream, data):
+    stream.write(data)
+    stream.flush()
+
+
+def expect(stream, expected):
+    require(stream.readline(128) == expected, "peer did not confirm " + expected.decode().strip())
+
+
+def copy_cut(source, dest, length):
+    require(0 < length < 1 << 63, "invalid length")
+    while length:
+        block = source.read(min(length, 1 << 20))
+        require(block, "short snapshot")
+        dest.write(block)
+        length -= len(block)
+
+
+def transmit(path, stream, owner, sha):
+    send(stream, f"{owner} {path.stat().st_size} {sha}\n".encode())
+    with path.open("rb") as src:
+        shutil.copyfileobj(src, stream, 1 << 20)
+    stream.flush()
+
+
+def receive(stream, path):
+    owner, size, sha = stream.readline(160).decode("ascii").split()
+    require(owner.isalnum() and len(owner) == 25 and len(sha) == 64, "bad offer")
+    with path.open("xb") as dest:
+        copy_cut(stream, dest, int(size))
+    require(digest(path) == sha, "snapshot digest mismatch")
+    return owner, sha
+
+
+def restore(args, owner, path, sha):
+    return [args.vmia, "restore", "--handoff", "--standby", sha, "--lazy" if args.lazy else "--eager",
+            "--name", owner, "--root", args.root, "--engine", args.engine, path]
+
+
+def retire(source):
+    send(source.stdin, b"C")
+    source.stdin.close()
+    require(source.wait(timeout=60) == 0, "source retirement unconfirmed")
+
+
+def run_target(target):
+    send(target.stdin, b"G")
+    target.stdin.close()
+    while True:
+        data = target.stdout.read1(65536)
+        if not data:
+            break
+        send(sys.stdout.buffer, data)
+    return target.wait()
+
+
+def agent(args):
+    # A wrapper at each endpoint supplies paths and flags locally. No remote
+    # input is interpreted as a path, shell fragment or additional option.
+    inp, out = sys.stdin.buffer, sys.stdout.buffer
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "cut.snap"
+        if args.action == "send":
+            owner = inp.readline(32).decode("ascii").strip()
+            require(owner.isalnum() and len(owner) == 25, "invalid source")
+            with child([args.vmia, "snapshot", "--hold", owner, path]) as source:
+                expect(source.stdout, b"FROZEN\n")
+                transmit(path, out, owner, digest(path))
+                require(inp.read(1) == b"C", "transfer cancelled")
+                retire(source)
+                return 0
+        owner, sha = receive(inp, path)
+        with child(restore(args, owner, path, sha)) as target:
+            expect(target.stdout, b"READY\n")
+            send(out, b"READY\n")
+            require(inp.read(1) == b"G", "transfer cancelled")
+            return run_target(target)
+
+
+def activate(auth, args, cut, path, source=None):
+    endpoint = cut["endpoint"]
+    require(digest(path) == cut["snapshot"], "snapshot changed")
+    cmd = [endpoint, "receive"] if endpoint else restore(args, cut["target"], path, cut["snapshot"])
+    with child(cmd) as target:
+        if endpoint:
+            transmit(path, target.stdin, cut["target"], cut["snapshot"])
+        expect(target.stdout, b"READY\n")
+        require(target.poll() is None, "lost standby")
+        attempt = cut["attempt"]
+        if source is not None:
+            auth.transition(attempt, "preparing", "retiring")
+            retire(source)
+            auth.transition(attempt, "retiring", "committed")
+        # After a crash in committed, the target can be staged again. Spend the
+        # grant durably BEFORE writing G. Even a lost reply cannot repeat G.
+        require(target.poll() is None, "lost committed standby")
+        auth.transition(attempt, "committed", "granted")
+        return run_target(target)
+
+
+def move(auth, args):
+    head = auth.check(args.revision, "active")
+    attempt = token()
+    path = auth.directory / (attempt + ".snap")
+    owner, endpoint = head["owner"], head["endpoint"]
+    if not args.to:
+        require(digest(args.root) == head["pack"], "wrong target pack")
+    cmd = [endpoint, "send"] if endpoint else [args.vmia, "snapshot", "--hold", owner, path]
+    print("attempt", attempt, file=sys.stderr, flush=True)
+    with child(cmd) as source:
+        if endpoint:
+            send(source.stdin, (owner + "\n").encode())
+            require(receive(source.stdout, path)[0] == owner, "wrong sender")
+        else:
+            expect(source.stdout, b"FROZEN\n")
+        durable(path)
+        cut = auth.prepare(args.revision, attempt, args.to, digest(path))
+        try:
+            return activate(auth, args, cut, path, source)
+        except BaseException:
+            if auth.receipt(attempt)["phase"] == "preparing":
+                auth.transition(attempt, "preparing", "cancelled")
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name in ("run", "move", "resume", "cancel", "status", "send", "receive"):
+        p = commands.add_parser(name)
+        if name not in ("send", "receive"):
+            p.add_argument("--store", type=Path, required=True)
+        if name not in ("status", "cancel"):
+            p.add_argument("--vmia", default="vmia")
+        if name not in ("status", "cancel", "send"):
+            p.add_argument("--root", type=Path, required=True)
+            p.add_argument("--engine", default="shadow")
+            if name != "run":
+                p.add_argument("--lazy", action="store_true")
+        if name == "run":
+            p.add_argument("program", nargs="+")
+        if name == "move":
+            p.add_argument("--revision", type=int, required=True)
+            p.add_argument("--to", default="", help="trusted endpoint wrapper executable")
+        if name in ("status", "resume", "cancel"):
+            p.add_argument("--attempt", required=name != "status")
+    args = parser.parse_args()
+    if args.action in ("send", "receive"):
+        return agent(args)
+    auth = Authority(args.store, args.action == "run")
+    if args.action == "run":
+        owner = token()
+        auth.db.execute("INSERT INTO head VALUES(1,0,?,?,'','active')", (owner, digest(args.root)))
+        return subprocess.call([args.vmia, "run", "--handoff", "--name", owner, "--engine", args.engine,
+                                "--root", args.root, *args.program], stdin=subprocess.DEVNULL)
+    if args.action == "move":
+        if args.to:
+            args.to = str(Path(args.to).resolve(strict=True))
+        return move(auth, args)
+    if args.action == "cancel":
+        auth.transition(args.attempt, "preparing", "cancelled")
+    if args.action == "resume":
+        cut = auth.receipt(args.attempt)
+        require(cut["phase"] == "committed", "no unspent committed grant")
+        return activate(auth, args, cut, auth.directory / (cut["attempt"] + ".snap"))
+    result = auth.receipt(args.attempt) if args.attempt else auth.head()
+    if not args.attempt:
+        latest = auth.db.execute("SELECT attempt FROM receipt ORDER BY rowid DESC LIMIT 1").fetchone()
+        result["last_attempt"] = latest[0] if latest else None
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+        sys.exit(f"handoff: {exc}")

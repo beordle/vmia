@@ -1,0 +1,147 @@
+"""Exercise the durable authority and two isolated VMIA_HOME endpoints."""
+
+import contextlib
+import json
+import os
+from pathlib import Path
+import shlex
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+TOOLS = Path(__file__).resolve().parents[2] / "runtime/tools"
+sys.path.insert(0, str(TOOLS))
+from handoff import Authority, require  # noqa: E402
+
+
+def denied(fn):
+    try:
+        fn()
+    except (RuntimeError, sqlite3.IntegrityError):
+        return
+    raise RuntimeError("stale request accepted")
+
+
+def ledger(store):
+    db = Authority(store, True)
+    db.db.execute("INSERT INTO head VALUES(1,0,'a','pack','','active')")
+    db.prepare(0, "lost", "", "abc")
+    db.transition("lost", "preparing", "cancelled")
+    denied(lambda: db.prepare(0, "lost", "", "other"))
+    denied(lambda: db.transition("lost", "preparing", "retiring"))
+    cut = db.prepare(0, "move", "", "abc")
+    db.transition("move", "preparing", "retiring")
+    # Lost source acknowledgement leaves neither side eligible for a new grant.
+    other = Authority(store)
+    denied(lambda: other.transition("move", "preparing", "cancelled"))
+    denied(lambda: other.transition("move", "committed", "granted"))
+    db.transition("move", "retiring", "committed")
+    db.db.close()  # lose the reply to commit
+    require(other.head()["owner"] == cut["target"], "wrong owner after reopening")
+    denied(lambda: other.transition("move", "retiring", "committed"))
+    other.transition("move", "committed", "granted")
+    denied(lambda: Authority(store).transition("move", "committed", "granted"))
+    denied(lambda: other.prepare(0, "old", "", "abc"))
+
+
+def exercise(work, vmia, pack):
+    store = work / "workspace"
+    script = [sys.executable, str(TOOLS / "handoff.py")]
+    env = dict(os.environ, VMIA_HOME=str(work / "home"))
+    base = ["--store", store, "--vmia", vmia, "--root", pack]
+    move = [*script, "move", *base, "--revision", "0", "--lazy"]
+    # Each side sees a different name registry. Only framed bytes cross this pipe.
+    agent = work / "endpoint"
+    agent.write_text("#!/bin/sh\nexport VMIA_HOME=" + shlex.quote(str(work / "remote")) +
+                     '\nif [ "$1" = send ]; then exec ' + shlex.join([*script, "send", "--vmia", vmia]) +
+                     "; fi\nexec " + shlex.join(script) + ' "$1" --vmia ' + shlex.quote(vmia) +
+                     ' --root ' + shlex.quote(pack) + ' --lazy\n')
+    agent.chmod(0o700)
+    with contextlib.ExitStack() as stack:
+        def launch(argv):
+            proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE)
+            stack.enter_context(proc)
+            stack.callback(lambda: proc.kill() if proc.poll() is None else None)
+            return proc
+
+        source = launch([*script, "run", *base, "--", "/usr/bin/counter", "--fork"])
+        require(source.stdout.readline() == b"tick 1\n", "source did not start")
+        # Target dies before READY. The source should resume even on controller EOF.
+        failed = subprocess.run([*move, "--to", "/usr/bin/false"], env=env, capture_output=True, timeout=30)
+        require(failed.returncode and not failed.stdout, "unexpected grant")
+        state = json.loads(subprocess.check_output([*script, "status", "--store", store], env=env))
+        auth = Authority(store)
+        require(auth.receipt(state["last_attempt"])["phase"] == "cancelled", "lost cancellation")
+        require(source.stdout.readline() == b"tick 2\n", "source did not resume")
+        target = launch([*move, "--to", agent])
+        prefix = [b"tick 1", b"tick 2", *source.stdout.read().splitlines()]
+        require(source.wait(timeout=20) == 0, "source did not retire")
+        first = target.stdout.readline().strip()
+        require(first.startswith(b"tick "), "destination did not start")
+        stale = subprocess.run(move, env=env, capture_output=True, timeout=10)
+        require(stale.returncode and b"stale revision" in stale.stderr, "stale owner allowed")
+        # Move the very same guest back via the endpoint's send operation.
+        back = launch([*script, "move", *base, "--revision", "1"])
+        middle = [first, *target.stdout.read().splitlines()]
+        suffix = back.stdout.read().splitlines()
+        require(target.wait(timeout=30) == back.wait(timeout=30) == 0, "round trip failed")
+        ticks = [f"tick {i}".encode() for i in range(1, 13)] + [b"DONE"]
+        require(suffix and prefix + middle + suffix == ticks, f"counter discontinuity {prefix} {middle} {suffix}")
+        require(auth.check(2, "active")["endpoint"] == "", "wrong endpoint after return")
+        print("managed handoff: aborted standby, source resumed, two transfers, one continuous counter")
+
+
+def lost_reply(work, vmia, pack):
+    store = work / "crash"
+    env = dict(os.environ, VMIA_HOME=str(work / "home"))
+    script = [sys.executable, str(TOOLS / "handoff.py")]
+    base = ["--store", store, "--vmia", vmia, "--root", pack]
+    # Simulate controller death after the durable decision, before writing G.
+    crash = """
+import sys, os
+sys.path.insert(0, sys.argv.pop(1))
+import handoff
+transition = handoff.Authority.transition
+def injected(self, attempt, old, new):
+    transition(self, attempt, old, new)
+    if new == 'committed':
+        os._exit(77)
+handoff.Authority.transition = injected
+handoff.main()
+"""
+    with subprocess.Popen([*script, "run", *base, "--", "/usr/bin/counter"],
+                          stdout=subprocess.PIPE, env=env) as source:
+        require(source.stdout.readline() == b"tick 1\n", "source did not start")
+        outcome = subprocess.run([sys.executable, "-c", crash, TOOLS, "move", *base, "--revision", "0"],
+                                 env=env, capture_output=True, timeout=30)
+        require(outcome.returncode == 77 and not outcome.stdout, f"failed crash injection: {outcome}")
+        require(source.wait(timeout=10) == 0, "source still running")
+        prefix = [b"tick 1", *source.stdout.read().splitlines()]
+    status = json.loads(subprocess.check_output([*script, "status", "--store", store], env=env))
+    require(status["phase"] == "committed", "lost decision")
+    attempt = status["last_attempt"]
+    resume = [*script, "resume", *base, "--attempt", attempt]
+    snap = store / (attempt + ".snap")
+    size = snap.stat().st_size
+    with snap.open("ab") as stream:
+        stream.write(b"x")
+    bad = subprocess.run(resume, env=env, capture_output=True, timeout=10)
+    require(b"snapshot changed" in bad.stderr and not bad.stdout, "wrong cut granted")
+    with snap.open("rb+") as stream:
+        stream.truncate(size)
+    with subprocess.Popen(resume, env=env, stdout=subprocess.PIPE) as winner:
+        first = winner.stdout.readline().strip()
+        replay = subprocess.run(resume, env=env, capture_output=True, timeout=10)
+        require(replay.returncode and b"unspent" in replay.stderr and not replay.stdout, "grant replay")
+        ticks = [*prefix, first, *winner.stdout.read().splitlines()]
+        require(winner.wait(timeout=15) == 0 and ticks == [f"tick {i}".encode() for i in range(1, 13)] +
+                [b"DONE"], "failed to resume exact cut")
+    print("managed handoff: lost commit reply, wrong cut rejected, recovered once, grant replay denied")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        ledger(Path(directory) / "ledger")
+        exercise(Path(directory), *sys.argv[1:])
+        lost_reply(Path(directory), *sys.argv[1:])
