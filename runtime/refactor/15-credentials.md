@@ -671,3 +671,49 @@ and boot into an empty lower. Production boot only opens the store. This
 implements storage for a future provider. The AppleKeyStore and
 AppleCredentialManager user clients, provisioning, rollback protection and
 post-login behavior remain unverified or unimplemented.
+
+## 21. VP client evidence collected on macOS 26
+
+The host's `/System/Library/Extensions` Info.plists give the following
+publication chain. These are driver declarations, not proof that the VMIA
+guest loaded the drivers or that a user client call would succeed.
+
+| Bundle and personality | Declared provider | Declared user client or dependency |
+| --- | --- | --- |
+| AppleVirtualPlatform, AppleVirtualPlatformARMPE | IOPlatformExpertDevice, IONameMatch AppleVirtualPlatformARM | platform expert instance |
+| AppleVPCredentialManager, AppleCredentialManager | IOResources | AppleCredentialManagerUserClient |
+| AppleVPKeyStore, AppleKeyStore | IOResources, IOResourceMatch IOKit | AppleKeyStoreUserClient; bundle depends on AppleVirtualPlatform and AppleVPCredentialManager |
+
+In the retained `vpbackend/two` guest sample, `vp-services` reports all
+three instances absent. The matching `final.inspect` records
+`IOKIT_NO_MATCH` for AppleKeyStore in applekeystored and keybagd and for
+AppleCredentialManager in AppleCredentialManagerDaemon. The same sample
+shows all three launch services running once. A running daemon therefore
+does not establish that its driver service was published. The earlier
+`mach46/one/clients.inspect` has the same three class misses; its
+`MACH_SEND_UNSUPPORTED` counts are a separate failure category and do not
+identify a KeyStore method call.
+
+The macOS SDK's `AppleKeyStore.tbd` exports `_aks_get_lock_state`,
+`_aks_verify_password`, `_aks_change_secret` and other `_aks_*` symbols.
+The export list supplies names only: it does not give the `IOConnectCallMethod`
+selector numbers, argument shapes, return values or the mapping from each
+function to a user client. Do not reuse a selector map from a different OS
+version as if it were the macOS 26 VP protocol.
+
+[QEMU's vmapple AES device](https://github.com/qemu/qemu/blob/master/hw/vmapple/aes.c)
+is a useful reference for the virtual hardware boundary. A
+[Linux macOS guest setup](https://github.com/DenrianWeiss/w515y-vmapple-scripts)
+reports that a missing QEMU crypto backend can leave its guest hanging in
+AppleVPKeyStore before launchd. This is evidence for an AES device dependency,
+not a user client ABI or a diagnosis of VMIA's current service misses.
+
+The missing evidence for a provider implementation is a positive capture
+from a same-version working VP guest: service publication, then for
+applekeystored, keybagd and AppleCredentialManagerDaemon the service class,
+`IOServiceOpen` type/status, `IOConnectCallMethod` selector, scalar counts,
+structure byte counts and status. Capture account creation and successful
+and failed login separately, with no password or message payload in the
+report. Keep those results tied to the same boot and then verify gui/<uid>,
+Finder and Dock. The directories checked on this host did not contain an
+installed macOS reference VM, so this positive capture is still outstanding.
