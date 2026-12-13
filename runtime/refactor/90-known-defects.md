@@ -512,13 +512,13 @@ The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (
 | postgres | 非 root 用户 `mkdir -p /tmp/...` 得 `EACCES` | 权限检查先于存在检查，已存在的目录也报 `EACCES`（cred `child_eacces`） | `core/sys_file.c` 的 `check_create`：已存在时报 `EEXIST` |
 | pip | 证书文件被截断，"PEM lib" | 普通文件的单次 read/write 最多 64 KiB，importlib 只调用一次 `os.write`（`file-large-transfer`） | `core/sys_file.c` 的 `kernel_files_transfer`：普通文件循环到传完 |
 | Go、Java | 多 CPU 上时有时无：go.build 的 `compile` 进程 `signal: segmentation fault`（或 `illegal instruction`），约五次三次；java.stress 的 HotSpot `SIGSEGV`（`SEGV_ACCERR`，C1 编译线程或 Java 线程），约三次一到两次。`taskset -c 0` 时 go.build 不再失败 | x86-64 引擎改写或保护别的线程正在用的东西时的两个竞争（`shadow-jit-relink`、`shadow-jit-neighbour`，修之前在本机 1.5 秒内必失败；check X 的 `test_branches`）。(1) 直接跳转的链接：引擎把不可变块出口的 `jmp rel32` 指向目标块（`link_block`），失效时再改回，别的线程可能正在执行它。rel32 不对齐，可能跨两条缓存行，另一个 CPU 取指时取到半旧半新的 rel32，跳进代码银行的任意处：`SIGILL`，或宿主 PC 就是故障地址的 `SEGV_ACCERR`，不在任何 guest 指令上，进程被杀（故障日志 `ELFRUN_SHADOW_FAULTS` 记下的 go.build 的三次失败都是这样）。Go 的 `compile` 四个线程同时跑同一批刚翻译的代码，链接最多。(2) 写监视：`translate` 把块可能伸进的下一页也临时写保护，块用不到就解除，但没有把页记作"已释放"；其间写这页而故障的线程，拿到引擎锁时看到页既没被监视也没被释放，`SEGV_ACCERR` 交给了 guest。HotSpot 的编译线程正是在运行着的代码旁边写新代码 | `arch/x86_64/shadow_emit.c` 的 `emit_exit_jmp`：可链接的出口前填 NOP，rel32 落在 4 字节边界上；`engine/shadow/x86_64.c` 的 `set_rel32` 用一次对齐的 4 字节存储改写（`rel32_to` 不链接没对齐的）；`release_page_locked`：引擎自己解除的监视（写故障、多监视的下一页）都记作已释放，那时故障的写重试。都在共用的引擎和翻译器里，Windows x64 worker 同样得到（wine 下两个用例修前也失败）。aarch64 引擎两者都没有：链接是 B 换成 B，一条对齐的指令，架构允许并发改写；监视按页，解除后记录还在（`Watch.protected`），故障的写按 guest 权限重试 |
+| nginx | 默认配置 `sendfile on` 时响应体为空，`sendfile() failed (38)` | `sendfile` 没有路由 | `core/fd/sys_file.c` 的 `sys_sendfile`（连同 `copy_file_range`、`fadvise64`），每个宿主共用（`tests/linux/copy.c`） |
 | 通用 | `getrusage` 得 `ENOSYS`；`chdir(".")` 失败 | 没有路由；"." 的解析（`getrusage`、`chdir-dot`） | Linux 和 Windows worker 的 `getrusage`；`core/fs.c` |
 
 ### 未修的缺口（按需要它的应用数排列）
 
 | 缺口 | 需要的应用 | 现象 | 处理 |
 | --- | --- | --- | --- |
-| `sendfile` | nginx（默认配置 `sendfile on`）；任何用 sendfile 发文件的服务器 | nginx 的响应体为空，日志 `sendfile() failed (38: Function not implemented)`；`sendfile off` 时 nginx 全部通过（含 reload） | 在 core 里以 pread + write 实现（in_fd 限普通文件，按写出的字节推进偏移）；单独立项 |
 | ~~SysV IPC（`shm*`、`sem*`、`msg*`）和 itimer~~ | postgres（`initdb` 的 `shmget`） | `could not create shared memory segment: Function not implemented` | SysV IPC 已在 core（28-sysv-ipc.md），`ITIMER_REAL` 和 POSIX 定时器也在 core（31-timers.md），三个 worker 共用；`ITIMER_VIRTUAL`、`ITIMER_PROF` 未做（31-timers.md，2.5） |
 | `io_setup` 一族（Linux AIO） | nginx（只记日志） | `io_setup() failed (38)`，nginx 照常工作 | 不需要 |
 | tmpfs 挂载 | Go 的 `os/exec` 测试 `TestFindExecutableVsNoexec`（矩阵里跳过） | `mount("tmpfs")` 失败 | 随挂载的工作 |
