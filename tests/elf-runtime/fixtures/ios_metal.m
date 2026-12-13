@@ -267,6 +267,9 @@ static int check_async_rows(NSString *file) {
             if (![NSThread isMainThread]) abort();
             result = (id<SymbolImage>)image;
             finished = YES;
+            fprintf(stderr, "Async %s: main received %s after %.3fs\n",
+                    name.UTF8String, image ? object_getClassName(image) : "nil",
+                    NSProcessInfo.processInfo.systemUptime - start);
         };
 #if VMIA_TEST_SWIFT_ICONS
         fprintf(stderr, "Async %s: starting Swift MainActor task\n", name.UTF8String);
@@ -286,8 +289,8 @@ static int check_async_rows(NSString *file) {
         unsigned char pixels[row_bytes] = {0};
         CHECK(!read_square([result CGImage], pixels, row_side));
         [output appendBytes:pixels length:row_bytes];
-        fprintf(stderr, "Async %s: main received %s, original placeholder=%d\n", name.UTF8String,
-                object_getClassName(result), (int)[first placeholder]);
+        fprintf(stderr, "Async %s: read %u bytes, original placeholder=%d\n",
+                name.UTF8String, (unsigned)row_bytes, (int)[first placeholder]);
     }
     CHECK([output writeToFile:file atomically:NO]);
     return 0;

@@ -43,10 +43,8 @@ def simulator_mounts(vm, runtime, root, auto_device):
     return mounts
 
 
-def check_metal(vm, work, runtime, child, env, icon_first, auto_device):
-    client = work / "ios-metal"
-    build_metal(client, auto_device)
-    # This client needs neither a viewer nor a named snapshot instance.
+def standalone_args(vm, work, runtime, child, auto_device):
+    # These clients need neither a viewer nor a named snapshot instance.
     args = [vm, "run", "--engine", "shadow", "--root", "/:ro", "-v", f"{work}:{work}",
             *simulator_mounts(vm, runtime, child["SIMULATOR_ROOT"], auto_device),
             "--egress", "deny", "--sandbox", "none"]
@@ -56,8 +54,24 @@ def check_metal(vm, work, runtime, child, env, icon_first, auto_device):
     # The automatic case must get the Core Image mode from boot-ios.
     if not auto_device:
         args.extend(["-e", "CI_ENABLE_METAL_DAG=0"])
-    args.extend(["-e", "XPC_NULL_BOOTSTRAP=1", "-e", "IOSURFACE_REMOTE_EMULATED=1",
-                 client, "--auto-device" if auto_device else vm.parent / "VMIASimMetal.dylib"])
+    return [*args, "-e", "XPC_NULL_BOOTSTRAP=1", "-e", "IOSURFACE_REMOTE_EMULATED=1"]
+
+
+def check_swift_delivery(vm, work, runtime, child, env):
+    client = work / "ios-swift-delivery"
+    source = Path(__file__).with_name("fixtures") / "ios_metal_async.swift"
+    subprocess.run(["xcrun", "--sdk", "iphonesimulator", "swiftc", "-target", "arm64-apple-ios18.0-simulator",
+                    "-DVMIA_ICON_DELIVERY_CHECK", "-parse-as-library", "-O", "-warnings-as-errors",
+                    source, "-o", client], check=True)
+    args = standalone_args(vm, work, runtime, child, False)
+    subprocess.run([*args, client], env=env, check=True, timeout=90)
+
+
+def check_metal(vm, work, runtime, child, env, icon_first, auto_device):
+    client = work / "ios-metal"
+    build_metal(client, auto_device)
+    args = standalone_args(vm, work, runtime, child, auto_device)
+    args.extend([client, "--auto-device" if auto_device else vm.parent / "VMIASimMetal.dylib"])
     if icon_first:
         args.append("--icon-first")
     subprocess.run(args, env=env, check=True, timeout=240)
@@ -85,7 +99,7 @@ def check_frames(screenshot, sfb):
 
 def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first=False,
           auto_device=False, hid_only=False, icon_agent=False, registered_icons=False, cross_process_icons=False,
-          async_icons=False, swift_icons=False):
+          async_icons=False, swift_icons=False, swift_delivery=False):
     async_icons = async_icons or swift_icons
     env = dict(os.environ, VMIA_HOME=str(work), VMIA_DARWIN_HOST_GPU="0")
     udid = str(uuid.uuid4()).upper()
@@ -128,6 +142,12 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
         return
     if icon_agent and bootstrap["Child"]["SIMULATOR_RUNTIME_VERSION"].split(".")[:2] != ["26", "1"]:
         print("SKIP iconservicesagent: fixture targets iOS 26.1")
+        return
+    if swift_delivery:
+        if int(bootstrap["Child"]["SIMULATOR_RUNTIME_VERSION"].split(".")[0]) < 18:
+            print("SKIP Swift delivery: fixture requires iOS 18 or later")
+            return
+        check_swift_delivery(vm, work, runtime, bootstrap["Child"], env)
         return
     if metal_only:
         check_metal(vm, work, runtime, bootstrap["Child"], env, icon_first, auto_device)
@@ -394,6 +414,8 @@ if __name__ == "__main__":
                       help="compare cold Settings icon completion results against both cached images")
     mode.add_argument("--swift-async-icons", action="store_true",
                       help="receive the same cold callbacks through a Swift continuation and MainActor transaction")
+    mode.add_argument("--swift-delivery", action="store_true",
+                      help="check Swift continuation and row redraw without launchd or IconServices")
     mode.add_argument("--remote-metal", action="store_true", help="test IconServices with the IOSurface service")
     mode.add_argument("--metal-only", action="store_true", help="test CoreUI rendering without starting a viewer")
     parser.add_argument("--icon-first", action="store_true", help="load IconServices first and draw icons before UIKit")
@@ -417,4 +439,4 @@ if __name__ == "__main__":
             check(binary, Path(directory), args.cache.resolve() if args.cache else None,
                   args.metal_only, args.remote_metal, args.icon_first, args.auto_device, args.hid_only, args.icon_agent,
                   registered_icons=args.registered_icons, cross_process_icons=args.cross_process_icons,
-                  async_icons=args.async_icons, swift_icons=args.swift_async_icons)
+                  async_icons=args.async_icons, swift_icons=args.swift_async_icons, swift_delivery=args.swift_delivery)

@@ -1120,6 +1120,10 @@ check_I() {
             fail I "Swift icon continuation delivery"
             return
         fi
+        if ! python3 -B "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --swift-delivery; then
+            fail I "Simulator Swift continuation delivery and row redraw"
+            return
+        fi
         if ! python3 -B "$runtime/../tests/elf-runtime/test_ios_icon_agent.py"; then
             fail I "iOS icon service lifecycle"
             return
