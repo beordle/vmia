@@ -21,16 +21,18 @@ groups = 60
 with mmap.mmap(-1, 4 * groups * page, flags=flags, prot=rw) as memory:
     memory[:] = original * (4 * groups)
     address = ctypes.addressof(ctypes.c_char.from_buffer(memory))
+    assert libc.mprotect(ctypes.c_void_p(address), len(memory), mmap.PROT_READ) == 0
     for i in range(groups):
         pos = 4 * i * page
         # Change an unsampled byte, discard a read-only page (decommit),
         # replace one without writing to it, and keep its neighbour clean.
+        first = ctypes.c_void_p(address + pos)
+        assert libc.mprotect(first, page, rw) == 0
         memory[pos + page - 1] ^= 1
-        second = ctypes.c_void_p(address + pos + page)
-        assert libc.mprotect(second, page, mmap.PROT_READ) == 0
+        assert libc.mprotect(first, page, mmap.PROT_READ) == 0
         memory.madvise(mmap.MADV_DONTNEED, pos + page, page)
         third = address + pos + 2 * page
-        assert libc.mmap(ctypes.c_void_p(third), page, rw, flags | fixed, -1, 0) == third
+        assert libc.mmap(ctypes.c_void_p(third), page, mmap.PROT_READ, flags | fixed, -1, 0) == third
         print(i + 1, flush=True)
         time.sleep(0.08)
     changed = original[:-1] + bytes([original[-1] ^ 1])

@@ -819,7 +819,7 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, S
     const KernelImageFs *image = save->process->instance ? save->process->instance->root_image : NULL;
     uint64_t *origins = NULL;
     if (run_cap_pages && image && image->pinned && image->source.bytes && space->host && space->host->clean_pack &&
-        !rw_cache && !staging && !memory->swap && !base_refs && !(region.permissions & GUEST_SHARED))
+        !rw_cache && !staging && !memory->swap && !base_refs && !(region.permissions & (GUEST_WRITE | GUEST_SHARED)))
         origins = malloc((pages < UNTOUCHED_CHUNK ? pages : UNTOUCHED_CHUNK) * sizeof(*origins));
     uint64_t pack_start = 0, pack_offset = 0, pack_length = 0;
     uint64_t run_start = 0;
@@ -2567,9 +2567,7 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
         }
     } else {
         if (shared) end = state->stream ? shared_run_end(state->stream, end) : end;
-        unsigned flags = shared ? MM_SHARED : 0;
-        if (!shared && state->pinned_root && init_access && space->host->remember_pack) flags |= MM_TRACK_WRITES;
-        error = space->host->map(space, start, end - start, init_access, flags, NULL, 0);
+        error = space->host->map(space, start, end - start, init_access, shared ? MM_SHARED : 0, NULL, 0);
         if (error)
             return FAIL(restore, error, "cannot map guest memory at 0x%llx (%llu bytes) on this host: %s",
                         (unsigned long long)start, (unsigned long long)(end - start),
@@ -2603,6 +2601,13 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     return 0;
 }
 
+// A later record can overlap previously installed pack bytes. Lazy fills
+// are excluded separately before the pager is armed.
+static void forget_origin(KernelSnapshotRestore *restore, uint64_t start, uint64_t size) {
+    const MmSpace *space = restore->memory;
+    if (space->host->forget_pack) space->host->forget_pack(space, start, size);
+}
+
 static int restore_pack_pages(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version,
                               SnapshotReader *in) {
     (void)version;
@@ -2618,9 +2623,11 @@ static int restore_pack_pages(KernelSnapshotRestore *restore, RestoreState *stat
         GuestRegion region = state->regions[i];
         if (start < region.start.value || length > region.size || start - region.start.value > region.size - length ||
             !(region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) continue;
+        forget_origin(restore, start, length);
         guest_memory_write(memory, start, image->source.bytes + offset, (size_t)length);
         const MmSpace *space = restore->memory;
-        if (!(region.permissions & GUEST_SHARED) && space->host->remember_pack)
+        if (!(region.permissions & (GUEST_WRITE | GUEST_SHARED)) && space->host->remember_pack &&
+            space->host->forget_pack)
             space->host->remember_pack(space, image->source.bytes, start, length, offset);
         return 0;
     }
@@ -2647,6 +2654,7 @@ static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, ui
                                      (unsigned long long)start);
                 return 0;
             }
+            forget_origin(restore, start, bytes);
             guest_memory_write(restore->memory->memory, start, snapshot_get_view(in, bytes), bytes);
             return 0;
         }
@@ -2687,7 +2695,10 @@ static int restore_pages_compressed(KernelSnapshotRestore *restore, RestoreState
             int err = (codec == SNAPSHOT_LAZY_CODEC_LZ4)
                           ? snapshot_lz4_decompress(comp, comp_len, buf, raw_len)
                           : -LINUX_ENOTSUP;
-            if (!err) guest_memory_write(restore->memory->memory, start, buf, raw_len);
+            if (!err) {
+                forget_origin(restore, start, raw_len);
+                guest_memory_write(restore->memory->memory, start, buf, raw_len);
+            }
             free(buf);
             if (err) return FAIL(restore, err, "cannot decompress snapshot memory at 0x%llx",
                                  (unsigned long long)start);
@@ -2713,6 +2724,12 @@ static int finish_memory(KernelSnapshotRestore *restore, const RestoreState *sta
         if (error) return FAIL(restore, error, "cannot protect guest memory at 0x%llx", (unsigned long long)region.start.value);
     }
     if (restore->lazy) {
+        if (space->host->forget_pack && state->pinned_root) {
+            for (size_t i = 0; i < restore->lazy->count; ++i) {
+                const SnapshotLazyChunk *chunk = &restore->lazy->chunks[i];
+                forget_origin(restore, chunk->start, chunk->length);
+            }
+        }
         space->memory->lazy = restore->lazy;
         int error = snapshot_lazy_arm_all(restore->lazy);
         if (error) return FAIL(restore, error, "cannot arm lazy snapshot memory");
@@ -3438,6 +3455,7 @@ static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state,
         if (memcmp(got, digest, 32) != 0) err = -LINUX_EIO;
     }
     if (!err) {
+        forget_origin(restore, start, length);
         for (uint64_t off = 0; off < length; off += page)
             memcpy(guest_memory_data(restore->memory->memory, start + off), buf + off, page);
     }
