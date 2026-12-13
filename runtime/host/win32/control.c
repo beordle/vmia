@@ -156,6 +156,8 @@ static struct {
     HANDLE worker, give;
     void (*stop)(void);
     HANDLE places;         // a semaphore: the clients that may still be taken
+    HANDLE accept_thread;
+    volatile LONG stopping;
     CRITICAL_SECTION hand; // one record goes down `give` at a time
 } server;
 
@@ -243,13 +245,22 @@ static DWORD WINAPI client_main(void *argument) {
 static DWORD WINAPI accept_main(void *argument) {
     (void)argument;
     for (;;) {
-        WaitForSingleObject(server.places, INFINITE);
+        if (WaitForSingleObject(server.places, INFINITE) != WAIT_OBJECT_0 ||
+            InterlockedCompareExchange(&server.stopping, 0, 0)) return 0;
         HANDLE pipe = server.name->pipe;
         // A client that connected before this is as good as one that connects now.
         int connected = ConnectNamedPipe(pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED;
+        if (InterlockedCompareExchange(&server.stopping, 0, 0)) return 0;
         // The next client's end exists before this one's can close, so the name never lapses.
         HANDLE next;
-        while ((next = server_end(server.name->path, 0)) == INVALID_HANDLE_VALUE) Sleep(50);
+        while ((next = server_end(server.name->path, 0)) == INVALID_HANDLE_VALUE) {
+            if (InterlockedCompareExchange(&server.stopping, 0, 0)) return 0;
+            Sleep(50);
+        }
+        if (InterlockedCompareExchange(&server.stopping, 0, 0)) {
+            CloseHandle(next);
+            return 0;
+        }
         server.name->pipe = next;
         HANDLE thread = connected ? CreateThread(NULL, 256 * 1024, client_main, pipe, 0, NULL) : NULL;
         if (thread) {
@@ -270,7 +281,26 @@ int windows_control_serve(WindowsControlName *taken, HANDLE worker, HANDLE give,
     if (!(server.places = CreateSemaphoreW(NULL, CLIENTS_AT_ONCE, CLIENTS_AT_ONCE, NULL))) return -1;
     HANDLE thread = CreateThread(NULL, 256 * 1024, accept_main, NULL, 0, NULL);
     if (!thread) return -1;
-    CloseHandle(thread);
+    server.accept_thread = thread;
+    return 0;
+}
+
+int windows_control_quiesce(WindowsControlName *taken) {
+    if (server.name != taken || !server.accept_thread) return 0;
+    InterlockedExchange(&server.stopping, 1);
+    // Wake a waiter with no available client slot; cancel a synchronous
+    // ConnectNamedPipe if it has one. The accept loop checks stopping at both
+    // boundaries, so a cancellation cannot start another blocking accept.
+    (void)ReleaseSemaphore(server.places, 1, NULL);
+    DWORD result = WAIT_TIMEOUT;
+    for (unsigned retry = 0; retry < 100 && result == WAIT_TIMEOUT; ++retry) {
+        (void)CancelSynchronousIo(server.accept_thread);
+        result = WaitForSingleObject(server.accept_thread, 50);
+    }
+    if (result != WAIT_OBJECT_0) return -1;
+    CloseHandle(server.accept_thread);
+    server.accept_thread = NULL;
+    server.name = NULL;
     return 0;
 }
 

@@ -911,6 +911,12 @@ int instance_run(const RunSpec *spec) {
         result = run_sandbox(&request.launch, NULL);
     }
 #endif
+    if (windows_control_quiesce(&request.name)) {
+        // The guest has ended. Let process teardown close the listener if a
+        // host pipe would not cancel, instead of hanging its exit witness.
+        fflush(NULL);
+        ExitProcess((UINT)result);
+    }
     close_request(&request);
 #ifdef VMIA_HANDOFF_PROFILE
     fprintf(stderr, "handoff launcher-return %lld\n", (long long)host_clock_monotonic_ns());
