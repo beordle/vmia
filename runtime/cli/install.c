@@ -109,8 +109,7 @@ static void progress(void *context, uint64_t received, int64_t total) {
     fflush(stderr);
 }
 
-// Fetches `url` into the file `path`, which appears whole or not at all. The caller's network
-// settings are the conventional variables (refactor/34-fetch.md, section 5): the proxy (HTTPS_PROXY,
+// The caller's network settings are the conventional variables (refactor/34-fetch.md, section 5): the proxy (HTTPS_PROXY,
 // NO_PROXY, either case) and the trusted roots (SSL_CERT_FILE, SSL_CERT_DIR); else the host's own.
 void environment_fetch_settings(FetchSettings *out, uint64_t max_bytes) {
     *out = (FetchSettings){

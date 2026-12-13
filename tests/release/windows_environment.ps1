@@ -120,6 +120,8 @@ Write-Output "Developer package installation elapsed $($clock.ElapsedMillisecond
 $oldTerm = $env:TERM
 $env:TERM = $null
 try {
+    & $vmia shell -- /bin/sh -c 'test -z "$TERM"'
+    if ($LASTEXITCODE) { throw 'Non-PTY command received a synthetic TERM' }
     $failed = @()
     foreach ($program in 'vim','nano','top') {
         Write-Output "Full-screen check $program"

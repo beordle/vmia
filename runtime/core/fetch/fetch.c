@@ -239,8 +239,10 @@ static int open_tunnel(Exchange *exchange, const Url *proxy, const Url *url, cha
     char why[256];
     int sent = send_all(exchange->socket, request, (size_t)length, why, sizeof(why));
     memset(request, 0, sizeof(request));
-    if (sent) exchange->retryable = 1;
-    if (sent) return fail(message, capacity, "the proxy %s: %s", proxy->host, why);
+    if (sent) {
+        exchange->retryable = 1;
+        return fail(message, capacity, "the proxy %s: %s", proxy->host, why);
+    }
     exchange->reader = http_reader_new(HTTP_FOR_CONNECT, NULL);
     if (!exchange->reader) return fail(message, capacity, "out of memory");
     while (!http_reader_complete(exchange->reader)) {

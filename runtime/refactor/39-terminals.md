@@ -238,6 +238,12 @@ SIGINT、窗口大小及 SIGWINCH。测试不依赖交互式桌面。
 前台命令。等前台子进程输出就绪标记后才发 Ctrl+C，等新提示符出现后再输入下一行。
 ConPTY 不覆盖资源管理器的界面、输入法或鼠标选择。
 
+分配 PTY 的 Windows 启动器为缺少 `TERM` 的调用环境补充 `xterm-256color`。
+run、shell 和 exec 复用这一规则。现有 `TERM` 和显式 `-e TERM=...` 优先，非 PTY 命令不补。
+手动预检在无 `TERM` 的环境下用真实登录 shell 运行 Vim、Nano 和 BusyBox top。
+检查 Vim 状态栏从 91×27 变成 104×32、两个编辑器保存的内容、top 调整尺寸后重绘，
+以及每个程序退出后的 `stty -g`。这里只验证全屏交互。procfs 的 CPU、内存与负载摘要仍为模拟值。
+
 Windows 的 exec 客户端可以来自另一个控制台。terminal.c 将控制台留在客户端，
 只交给 worker 可复制的管道。exec -t 的输入管道按顺序传递按键和窗口大小：
 三个 16 位字段分别为字节数、列数、行数。字节数为零表示调整大小，否则随后是

@@ -98,6 +98,7 @@ sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.gi
             printf '%s\n' 'Open PowerShell in the extracted folder to read the saved file or start another shell.' '' '```powershell'
             printf '.\\%s shell -- cat /root/note\n.\\%s shell\n' "$exe" "$exe"
             printf '%s\n' '```' '' 'Your home and packages persist under `%LOCALAPPDATA%\VMIA`. Use Tab to complete a filename, Up to recall a command, Ctrl+C to interrupt a foreground command and Ctrl+D at an empty prompt to leave.' \
+                '' 'Setup shows download progress and retries temporary connection failures twice. In the Linux shell, run `apk add vim nano` to install both editors. BusyBox includes `top`. Press `q` to exit Top.' \
                 '' 'If setup fails, run the last command in PowerShell to see the error. Check internet access and write permissions, then retry.'
             ;;
         wasm)

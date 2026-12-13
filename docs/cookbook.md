@@ -31,7 +31,7 @@ Extract the Windows x64 ZIP, then double-click `vmia.exe` to start a persistent 
 .\vmia.exe shell
 ```
 
-The first launch downloads and verifies Alpine 3.21.3. Subsequent launches reuse the local image. If you cannot reach the download server, use `.\vmia.exe import .\alpine.tar.gz` in PowerShell with a trusted x86-64 Alpine minirootfs archive before the first successful launch.
+The first launch downloads and verifies Alpine 3.21.3. In a terminal, VMIA shows the transferred size and the percentage when the server supplies the total. After a connection failure it removes the partial download and tries again from the beginning, waiting one second before the second attempt and two before the third. Certificate or SHA-256 verification failures stop setup. Subsequent launches reuse the local image. If you cannot reach the download server, use `.\vmia.exe import .\alpine.tar.gz` in PowerShell with a trusted x86-64 Alpine minirootfs archive before the first successful launch.
 
 Use Tab to complete paths, Up to recall the last command, Ctrl+U to clear the line before the cursor and Ctrl+C to interrupt a foreground command. Ctrl+D at an empty prompt exits. Resizing the console updates the Linux terminal size.
 
@@ -44,6 +44,19 @@ Inside the shell, run `echo hello > /root/note` and `exit`. From PowerShell, rea
 ```
 
 By default the image, home directory and packages live under `%LOCALAPPDATA%\VMIA`. To keep them elsewhere, set `$env:VMIA_HOME` to a dedicated location on NTFS before the first launch. VMIA initializes access for its own empty `home` and `packages` directories. It leaves access to explicit directory mounts under your control.
+
+#### Full-screen programs
+
+Run these commands inside the Linux shell. BusyBox supplies `top`. Vim and Nano need a one-time install.
+
+```sh
+apk add vim nano
+vim note.txt
+nano note.txt
+top
+```
+
+In Vim press `i` to edit, then Esc, `:wq` and Enter to save and leave. In Nano press Ctrl+O, Enter and Ctrl+X. Press `q` to leave Top. The guest process list belongs to the VMIA instance. The CPU, memory and load summaries use synthetic values from the guest's `/proc`. Use Task Manager for Windows host utilization.
 
 #### Work with a Windows project
 

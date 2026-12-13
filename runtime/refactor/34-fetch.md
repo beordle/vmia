@@ -114,13 +114,22 @@ AES-GCM 与 ChaCha20-Poly1305；签名 ECDSA、RSA PKCS#1 v1.5 与 RSA-PSS（TLS
 - 在本仓库的开发容器里实测（2026-12）：经 CONNECT 代理取 dl-cdn.alpinelinux.org（TLS 1.3，真实证书）；
   经 `NO_PROXY` 直连取 pypi.org，跟随 301；第一次 `vmia shell` 从取到运行 0.96 秒；代理拒绝的主机、
   http URL、未受信任的链都报出原因。
-- Windows（`host/win32/fetch.c`）、Darwin（`host/darwin/fetch_trust.c`）：**只编译过**。Darwin 用
-  `tools/macos-sdk-stubs` 里 CoreFoundation、Security、CFNetwork 的声明桩做类型检查（check B），
-  没有 Darwin 程序链接它，直到 macOS 的 `vmia` 成为共用的命令行（31-cli.md 第 6 节）。
+- Windows x64 自托管预检使用回环端口拒绝连接，检查两次重试、失败状态、空标准输出和临时文件清理。
+  然后在原目录启动，下载、核验并生成 ELFROOT3，进入 Alpine。预检只给子进程指定代理。
+- macOS ARM64 本地 HTTPS 测试按顺序截断正文、返回 503、提供完整镜像。另一组在 TLS 握手阶段断开，
+  第二次分块传输镜像。两组都安装成功。证书不受信任、摘要错误、401 和 404 各只请求一次。
 
-## 8. 还没有的
+## 8. 首次安装与重试
 
-- Windows 上把镜像写成 ELFROOT3 包（`instance_tree_*` 在 Windows 上还是占位），所以 Windows 取得到镜像
-  还解不开。
-- PAC 与代理自动探测；SOCKS 代理；HTTPS 代理（到代理本身的 TLS）。
-- `vmia pull`（OCI 仓库）会在这一层之上加令牌、分层与续传。
+`core/fetch` 报告已写入的正文长度和服务端声明的长度，不解析面向用户的错误文本。
+`cli/install.c` 只在标准错误连接终端时刷新进度。长度已知时显示百分比与 KiB，未知时只显示 KiB。
+下载完成后另行校验 SHA-256。下载到 100% 仍可能校验失败。
+
+默认 Alpine 的首次安装和显式拉取最多尝试三次。连接失败、传输中断、响应截断和
+408、500、502、503、504 可重试。服务端指定 `Retry-After` 时交还调用者处理。
+每次先取消临时文件，等待一秒或两秒，再从头下载。校验证书、写文件、检查摘要或解包失败时立即停止。
+其他 URL、OCI、按范围取页不套用这套策略。没有新增外部下载器或持久化半包。
+
+## 9. 范围
+
+暂不处理 PAC、代理自动探测、SOCKS 或连接代理本身的 TLS。内置镜像下载不做断点续传。
