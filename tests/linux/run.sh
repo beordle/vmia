@@ -1097,6 +1097,7 @@ done
 root=$out/root
 rm -rf "$root"
 mkdir -p "$root/bin" "$root/tmp"
+chmod 1777 "$root/tmp" # a /tmp, whatever the umask that made it (a CI runner's is 0077)
 cp "$out/smoke" "$root/bin/smoke"
 expect "shadow-confined-root" 0 $run -e SMOKE_ENV=yes --root $root /bin/smoke
 expect_line "shadow-confined-root" stdout PASSED
