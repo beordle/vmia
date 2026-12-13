@@ -19,7 +19,10 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <linux/capability.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -51,6 +54,26 @@ static int receive_fd(int channel) {
 }
 
 static int result(int value) { return value < 0 ? -errno : value; }
+
+// linkat(fd, "", AT_EMPTY_PATH) links the open file itself: before Linux 6.10 only a caller with
+// CAP_DAC_READ_SEARCH may (-ENOENT otherwise); since 6.10 also the caller whose credentials opened
+// it. Each side answers as the Linux it says it is (uname), so a host and a guest of different
+// releases agree: "as its release" when the answer is the one that release gives.
+static int may_link_open_file(void) {
+    struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
+    struct __user_cap_data_struct data[2] = {{0}};
+    if (syscall(SYS_capget, &header, data) == 0 && (data[0].effective & (1u << CAP_DAC_READ_SEARCH))) return 1;
+    struct utsname name;
+    int major = 0, minor = 0;
+    if (uname(&name) == 0) sscanf(name.release, "%d.%d", &major, &minor);
+    return major > 6 || (major == 6 && minor >= 10);
+}
+
+static void report_link_empty(int value) {
+    int expected = may_link_open_file() ? -EEXIST : -ENOENT; // the name exists already
+    if (value == expected) printf("  linkat empty as its release\n");
+    else printf("  linkat empty %d\n", value);
+}
 
 // How many entries the directory lists.
 static int entries(const char *dir) {
@@ -104,7 +127,7 @@ static void check(const char *dir) {
     printf("  linkat follow %d\n", result(linkat(AT_FDCWD, link, AT_FDCWD, name, AT_SYMLINK_FOLLOW)));
     printf("  linkat again %d\n", result(linkat(AT_FDCWD, link, AT_FDCWD, second, AT_SYMLINK_FOLLOW)));
     printf("  linkat nofollow %d\n", result(linkat(AT_FDCWD, link, AT_FDCWD, second, 0)));
-    printf("  linkat empty %d\n", result(linkat(fd, "", AT_FDCWD, name, AT_EMPTY_PATH)));
+    report_link_empty(result(linkat(fd, "", AT_FDCWD, name, AT_EMPTY_PATH)));
     fstat(fd, &status);
     struct stat named;
     int found = stat(name, &named);
