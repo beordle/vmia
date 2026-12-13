@@ -5,6 +5,7 @@
 //                           "ids PID TID" again, "user UID GID", "gs kept" and "done"; the
 //                           monotonic clock must never go back, a restore keeps the pid and the
 //                           tid, and the GS base arch_prctl set before the count
+//   snapshot lazy-readers   races the first reads of cold pages, then checks a real access fault
 //   snapshot state GO_FILE  sets up a pipe holding bytes, an eventfd, a timerfd, an epoll
 //                           instance and a thread blocked in read(), prints "ready", and waits
 //                           for GO_FILE; then checks each of them and prints "PASSED". The
@@ -595,8 +596,51 @@ static int open_file(const char *path, const char *go) {
     return !ok;
 }
 
+// New threads start after the cut. If they already existed at snapshot time the restore
+// barrier would prefill writable memory. Synchronize in user space before each cold read.
+enum { READERS = 4, BLOCKS = 16, STRIDE = 65536 };
+static volatile unsigned char *cold;
+static unsigned arrivals[BLOCKS];
+
+static void *read_cold(void *unused) {
+    (void)unused;
+    for (unsigned i = 0; i < BLOCKS; ++i) {
+        __atomic_add_fetch(&arrivals[i], 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&arrivals[i], __ATOMIC_ACQUIRE) < READERS) {}
+        if (cold[i * STRIDE] != i + 1) _exit(4);
+    }
+    return NULL;
+}
+
+static void denied_read(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    _exit(sig == SIGSEGV && info->si_code == SEGV_ACCERR && info->si_addr == cold ? 0 : 5);
+}
+
+static int lazy_readers(void) {
+    cold = mmap(NULL, BLOCKS * STRIDE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (cold == MAP_FAILED) return 1;
+    for (unsigned i = 0; i < BLOCKS; ++i) cold[i * STRIDE] = (unsigned char)(i + 1);
+    dprintf(1, "ready\n");
+    pause_ms(800);
+    pthread_t readers[READERS - 1];
+    for (unsigned i = 0; i < READERS - 1; ++i)
+        if (pthread_create(&readers[i], NULL, read_cold, NULL)) return 2;
+    read_cold(NULL);
+    for (unsigned i = 0; i < READERS - 1; ++i)
+        if (pthread_join(readers[i], NULL)) return 3;
+    // A saved chunk can stay READY after the guest revokes access. Never retry it forever.
+    struct sigaction action = {.sa_sigaction = denied_read, .sa_flags = SA_SIGINFO};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGSEGV, &action, NULL) || mprotect((void *)cold, STRIDE, PROT_NONE)) return 6;
+    dprintf(1, "readers done\n");
+    (void)cold[0];
+    return 7;
+}
+
 int main(int argc, char **argv) {
     last_ns = monotonic_ns();
+    if (argc == 2 && !strcmp(argv[1], "lazy-readers")) return lazy_readers();
     if (argc == 3 && !strcmp(argv[1], "counter")) return counter(atoi(argv[2]));
     if (argc == 4 && !strcmp(argv[1], "open-file")) return open_file(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "state")) return state(argv[2]);
@@ -608,7 +652,7 @@ int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "locks")) return locks(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "pipe-capacity")) return pipe_capacity(argv[2], atoi(argv[3]));
     if (argc == 3 && !strcmp(argv[1], "pipe-slots")) return pipe_slots(argv[2]);
-    dprintf(2, "usage: snapshot counter N | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
+    dprintf(2, "usage: snapshot counter N | snapshot lazy-readers | snapshot state GO_FILE | snapshot signal GO_FILE | snapshot names N |"
                " snapshot mapped FILE | snapshot shm GO_FILE | snapshot pipe-capacity GO_FILE SIZE |"
                " snapshot pipe-slots GO_FILE\n");
     return 2;
