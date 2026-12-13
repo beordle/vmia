@@ -9,6 +9,7 @@
 
 #include <stdalign.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -176,15 +177,26 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     return 0;
 }
 
+// Aligned by hand, since not every host's C library has aligned_alloc (Windows' has not): the block
+// malloc gives holds the instance at the first aligned address after a pointer's room, and that
+// pointer, just before the instance, is the block to free.
 KernelLocalInstance *kernel_local_instance_alloc(void) {
     size_t align = alignof(KernelLocalInstance);
-    size_t size = (sizeof(KernelLocalInstance) + align - 1) & ~(align - 1); // aligned_alloc's rule
-    KernelLocalInstance *local = aligned_alloc(align, size);
-    if (local) memset(local, 0, sizeof(*local));
+    unsigned char *block = malloc(sizeof(KernelLocalInstance) + sizeof(void *) + align - 1);
+    if (!block) return NULL;
+    uintptr_t at = ((uintptr_t)(block + sizeof(void *)) + align - 1) & ~(uintptr_t)(align - 1);
+    KernelLocalInstance *local = (KernelLocalInstance *)at;
+    memcpy((unsigned char *)local - sizeof(void *), &block, sizeof(block));
+    memset(local, 0, sizeof(*local));
     return local;
 }
 
-void kernel_local_instance_free(KernelLocalInstance *local) { free(local); }
+void kernel_local_instance_free(KernelLocalInstance *local) {
+    if (!local) return;
+    void *block;
+    memcpy(&block, (unsigned char *)local - sizeof(void *), sizeof(block));
+    free(block);
+}
 
 void kernel_local_instance_destroy(KernelLocalInstance *local) {
     kernel_tmpfs_rights_destroy(&local->instance);
