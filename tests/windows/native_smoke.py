@@ -75,18 +75,19 @@ def main():
     # variable, and the smoke test checks that SMOKE_ENV arrives. The checks of files that several
     # processes open (file locks) use a host directory mounted at /shared (SMOKE_SHARED_DIR). The
     # programs are files of STAGE, which the run has at /t; the root is empty (the image scratch).
-    command = [os.path.abspath(args.worker), "run", "-e", "SMOKE_ENV", "-e", "SMOKE_TEST_HOOKS=1",
-               "-e", "SMOKE_SHARED_DIR=/shared", "-v", shared + ":/shared", "-v", stage + ":/t",
-               "scratch", "/t/smoke_pie"]
-    environment = dict(os.environ, SMOKE_ENV="yes")
-    status = None
-    try:
-        run = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, env=environment, cwd=out, timeout=args.timeout)
-        output, status = run.stdout, run.returncode
-    except subprocess.TimeoutExpired as expired:
-        output = expired.stdout or b""
-        status = "timeout after %d s" % args.timeout
+    def smoke(options, stderr):
+        command = [os.path.abspath(args.worker), "run"] + options + [
+            "-e", "SMOKE_ENV", "-e", "SMOKE_TEST_HOOKS=1", "-e", "SMOKE_SHARED_DIR=/shared",
+            "-v", shared + ":/shared", "-v", stage + ":/t", "scratch", "/t/smoke_pie"]
+        environment = dict(os.environ, SMOKE_ENV="yes")
+        try:
+            run = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
+                                 env=environment, cwd=out, timeout=args.timeout)
+            return run.stdout, run.stderr, run.returncode
+        except subprocess.TimeoutExpired as expired:
+            return expired.stdout or b"", expired.stderr or b"", "timeout after %d s" % args.timeout
+
+    output, _, status = smoke([], subprocess.STDOUT)
     text = output.decode("utf-8", "replace").replace("\r", "")
     with open(os.path.join(out, "smoke.out"), "w", encoding="utf-8") as f:
         f.write(text)
@@ -115,6 +116,15 @@ def main():
         print("native smoke: %s passes now; remove it from %s" % (name, os.path.basename(args.expected)))
     for name in sorted(expected - failed - passed):
         print("native smoke: %s is a known failure but did not run" % name)
+    # An unexpected failure on a machine nobody can log in to: the same run again with the guest's
+    # system calls traced (--trace), its trace beside smoke.out for the job's artifact.
+    if problems:
+        output, trace, _ = smoke(["--trace=net,fs,sig"], subprocess.PIPE)
+        with open(os.path.join(out, "smoke-trace.out"), "w", encoding="utf-8") as f:
+            f.write(output.decode("utf-8", "replace").replace("\r", ""))
+        with open(os.path.join(out, "smoke-trace.err"), "w", encoding="utf-8") as f:
+            f.write(trace.decode("utf-8", "replace").replace("\r", ""))
+        print("native smoke: ran again with --trace: smoke-trace.out, smoke-trace.err")
     print("native smoke: %d checks passed, %d failed (%d known)" %
           (len(passed), len(failed), len(failed & expected)))
     return problems
