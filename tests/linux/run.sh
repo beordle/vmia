@@ -1233,6 +1233,30 @@ if [ "$(id -u)" = 0 ] && selected shadow-special-refused-root; then
         printf 'shadow-special-refused-root: skipped (no setpriv to drop to an ordinary host user)\n'
     fi
 fi
+# The same where the root is the user's but on a read-only host mount with a writable /tmp below
+# it, as systemd's ProtectSystem=strict and PrivateTmp make a CI runner's "/".
+if [ "$(id -u)" = 0 ] && selected shadow-special-readonly-root; then
+    if command -v setpriv >/dev/null 2>&1 && command -v unshare >/dev/null 2>&1; then
+        readonly_root=$(mktemp -d /tmp/vmia-readonly.XXXXXX)
+        chmod 755 "$readonly_root"
+        mkdir -m 1777 "$readonly_root/tmp"
+        mkdir -m 700 "$readonly_root/home"
+        cp "$vmia" "$out/smoke" "$readonly_root/"
+        chmod 755 "$readonly_root/vmia" "$readonly_root/smoke"
+        chown 65534:65534 "$readonly_root" "$readonly_root/home"
+        expect shadow-special-readonly-root 0 unshare -m --propagation private sh -c '
+            r=$1
+            shift
+            mount --bind "$r/tmp" "$r/tmp" && mount --bind "$r/home" "$r/home" && mount --rbind "$r" "$r" &&
+                mount -o remount,bind,ro "$r" &&
+                exec setpriv --reuid=65534 --regid=65534 --clear-groups env VMIA_HOME="$r/home" "$r/vmia" run "$@"
+        ' sh "$readonly_root" $run_options --root "$readonly_root" /smoke special-files
+        expect_line shadow-special-readonly-root stdout PASSED
+        rm -rf "$readonly_root"
+    else
+        printf 'shadow-special-readonly-root: skipped (no setpriv or unshare)\n'
+    fi
+fi
 cred() { # [OPTION...] -- MODE ARGS...: the guest program, run with those options
     options=
     while [ "$1" != -- ]; do

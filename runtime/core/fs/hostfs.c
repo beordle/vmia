@@ -70,14 +70,15 @@ static int root_flags(KernelHostfs *hostfs) {
 }
 
 // Whether the host refuses this user the root's record (the host's own "/" for a user who does not
-// own it): then no flag of the root can promise that nothing below it is a marker (hostfs.h, "What
-// it costs"). Asked once, of the lower, without writing; a host that keeps no records at all is not
-// refusing: it has no markers.
+// own it, or a root on a read-only host mount, as systemd's ProtectSystem makes "/", with writable
+// mounts below it): then no flag of the root can promise that nothing below it is a marker
+// (hostfs.h, "What it costs"). Asked once, of the lower, without writing; a host that keeps no
+// records at all is not refusing: it has no markers.
 static int root_refuses(KernelHostfs *hostfs) {
     int known = atomic_load_explicit(&hostfs->root_refuses, memory_order_relaxed);
     if (known >= 0) return known;
     int error = hostfs->lower->may_record ? hostfs->lower->may_record(hostfs->fs, hostfs->root, "") : 0;
-    known = error == -LINUX_EACCES || error == -LINUX_EPERM;
+    known = error == -LINUX_EACCES || error == -LINUX_EPERM || error == -LINUX_EROFS;
     atomic_store_explicit(&hostfs->root_refuses, known, memory_order_relaxed);
     return known;
 }

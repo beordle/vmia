@@ -128,7 +128,8 @@ int host_owner_write_fd(int fd, const KernelOwner *record);
 int host_owner_write_new(int dir, const char *name, const KernelOwner *record);
 // Whether this process may write the record of `name` in `dir` (core/fs/hostfs.h, may_record),
 // writing nothing: 0, or -LINUX_EACCES or -LINUX_EPERM where the host refuses this user,
-// -LINUX_EOPNOTSUPP where it keeps no records, another negative errno. Never follows `name`.
+// -LINUX_EROFS on a read-only host mount, -LINUX_EOPNOTSUPP where it keeps no records, another
+// negative errno. Never follows `name`.
 int host_owner_may_write_at(int dir, const char *name);
 
 // A host `struct statvfs` as Linux's statfs reports it.

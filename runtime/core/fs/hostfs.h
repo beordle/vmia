@@ -34,7 +34,8 @@
 // markers may be below it (KERNEL_OWNER_DIR_MARKERS, set before the first is made); a mount that
 // never had one (a rootfs, a project's directory) opens as the lower does. Processes of one instance
 // learn of another's first marker through KernelSharedFifos.host_markers. A mount whose root the host
-// refuses this user (the host's own "/" for a user who does not own it) has no flag to promise
+// refuses this user (the host's own "/" for a user who does not own it, or "/" read-only with
+// writable mounts below it, as systemd's ProtectSystem makes it) has no flag to promise
 // that no marker is below it: every open there looks (KernelHostfsLower.may_record, asked once).
 // Where the host keeps no records, or refuses the user the directory the entry is made in (/tmp,
 // sticky and not this user's), a FIFO or socket is the host's own, and a socket's open is not ENXIO
@@ -62,7 +63,8 @@ typedef struct KernelHostfsLower {
     // Writes it (NULL removes it): 0, -LINUX_EPERM where the host keeps none, or a negative errno.
     int (*write_record)(void *fs, KernelFsNode dir, const char *path, const KernelOwner *record);
     // Whether this process may write that block, writing nothing: 0, -LINUX_EACCES or -LINUX_EPERM
-    // where the host refuses this user, -LINUX_EOPNOTSUPP where it keeps none. Optional: NULL is a yes.
+    // where the host refuses this user, -LINUX_EROFS on a read-only host mount, -LINUX_EOPNOTSUPP
+    // where it keeps none. Optional: NULL is a yes.
     int (*may_record)(void *fs, KernelFsNode dir, const char *path);
     // Whether `file`, which the lower's open made, is a marker: a plain host file whose record has a
     // type. Returns the type (KERNEL_S_IFIFO, KERNEL_S_IFSOCK) with the guest's stat of it in
