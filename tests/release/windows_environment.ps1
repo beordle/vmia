@@ -126,7 +126,7 @@ def sample():
     print("sample", cpu, mem, load, flush=True)
     running, tasks = map(int, load[3].split("/"))
     assert 1 <= running <= tasks and int(load[4]) > 0
-    assert "Committed_AS" in mem
+    assert "Shmem" in mem
     assert 0 <= mem["MemFree"] <= mem["MemTotal"]
     return cpu, mem, list(map(float, load[:3]))
 sample()  # The initial summary is live even before the first timer tick.
@@ -139,7 +139,9 @@ while time.monotonic() < until: pass
 new, after, high = sample()
 assert sum(new[:3]) > sum(old[:3]) and new[3] >= old[3]
 assert before["MemFree"] - after["MemFree"] >= 32768
-assert after["Committed_AS"] - before["Committed_AS"] >= 32768
+# Single process, no shared aliases. The instance and guest RSS must agree.
+rss = int(Path("/proc/self/statm").read_text().split()[1]) * 4
+assert abs(after["MemTotal"] - after["MemFree"] - rss) < 4096
 assert high[0] > low[0]
 class Info(ctypes.Structure):
     _fields_ = [("uptime",ctypes.c_long), ("loads",ctypes.c_ulong * 3),
@@ -148,11 +150,11 @@ info = Info()
 assert ctypes.CDLL(None).sysinfo(ctypes.byref(info)) == 0
 assert info.total // 1024 == after["MemTotal"] and info.loads[0] > 0
 assert abs(info.free // 1024 - after["MemFree"]) < 16384
-print("Live instance CPU, committed memory, load and sysinfo passed")
+print("Live instance CPU, resident memory, load and sysinfo passed")
 '@
 $usage | & $vmia shell -i -- python3 -
 if ($LASTEXITCODE) { throw 'Instance accounting failed' }
-Get-Content -Raw (Join-Path $PSScriptRoot 'process_usage.py') | & $vmia shell -i -- python3 -
+Get-Content -Raw (Join-Path $PSScriptRoot 'process_usage.py') | & $vmia shell -i -- python3 - --instance
 if ($LASTEXITCODE) { throw 'Per-process accounting failed' }
 # Exercise BusyBox's own interval calculation, not just its input files.
 $summary = & $vmia shell -- /bin/sh -c '/bin/busybox yes >/dev/null & pid=$!; /bin/busybox top -b -d 1 -n 3; rc=$?; kill "$pid"; wait "$pid" 2>/dev/null; exit "$rc"'

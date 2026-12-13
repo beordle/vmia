@@ -174,7 +174,7 @@ static void member_ended(DWORD pid) {
 }
 
 // Sample the job once, irrespective of how many Linux pids share a worker.
-// Private commit avoids counting mapped sections once for every member.
+// Guest memory is measured only when a reader requests it.
 static void sample_job(ULONGLONG now) {
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION cpu;
     MEMORYSTATUSEX memory = {.dwLength = sizeof(memory)};
@@ -185,15 +185,8 @@ static void sample_job(ULONGLONG now) {
                                 .system_ns = (uint64_t)cpu.TotalKernelTime.QuadPart * 100,
                                 .capacity = memory.ullTotalPhys};
     AcquireSRWLockShared(&broker.lock);
-    for (size_t i = 0; i < broker.count; ++i) {
-        HANDLE process = broker.members[i].process;
-        if (!windows_sample_worker(&broker.instance.processes, process, broker.members[i].pid, &sample.committed) &&
-            WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
-            // Keep the last complete sample if a live member could not be read.
-            ReleaseSRWLockShared(&broker.lock);
-            return;
-        }
-    }
+    for (size_t i = 0; i < broker.count; ++i)
+        windows_sample_worker(&broker.instance.processes, broker.members[i].process, broker.members[i].pid);
     ReleaseSRWLockShared(&broker.lock);
     kernel_ptable_sample(&broker.instance.processes, sample, broker.cpus);
 }

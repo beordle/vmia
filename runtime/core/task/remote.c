@@ -1,6 +1,7 @@
 // Requests to another process of the instance (core/task/remote.h).
 
 #include "core/task/remote.h"
+#include "core/task/memory_usage.h"
 
 #include "core/linux_errno.h"
 #include "core/event/kernel_lock.h"
@@ -158,7 +159,7 @@ static int sample_resident(KernelProcess *process, uint64_t identity, ResidentSa
     int result = kernel_ptable_get(table, process->pid, &current);
     if (!result && current.identity != identity) result = -LINUX_ESRCH;
     if (!result && !resident_fresh(&current)) {
-        int64_t bytes = mem->resident(process->memory, current.mapped_bytes);
+        int64_t bytes = mem->resident(process->memory, current.mapped_bytes, NULL);
         if (bytes < 0) result = (int)bytes;
         else {
             current.resident_bytes = (uint64_t)bytes;
@@ -207,6 +208,8 @@ static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host
                                      KERNEL_TRANSFER_BLOCK)) {
         int64_t result = -LINUX_EINVAL;
         size_t out = 0;
+        if (request.op == KERNEL_REMOTE_USAGE)
+            result = kernel_memory_report(process, request.address, request.length, bytes, &out);
         if (request.op == KERNEL_REMOTE_RESIDENT) {
             ResidentSample sample;
             result = sample_resident(process, request.address, &sample);

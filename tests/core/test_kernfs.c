@@ -305,7 +305,8 @@ static void read_path(GuestFdTable *table, const char *path, char *buffer, size_
 }
 
 static unsigned resident_queries;
-static int64_t count_resident(const GuestMemory *memory, uint64_t mapped) {
+static int64_t count_resident(const GuestMemory *memory, uint64_t mapped, uint64_t *bits) {
+    CHECK(!bits);
     CHECK_EQ(memory->page_size, 4096);
     CHECK_EQ(mapped, 8192);
     ++resident_queries;

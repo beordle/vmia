@@ -13,16 +13,10 @@ static uint64_t time_ns(FILETIME time) {
     return ((uint64_t)time.dwHighDateTime << 32 | time.dwLowDateTime) * 100;
 }
 
-int windows_sample_worker(KernelProcessTable *table, void *process, uint32_t host, uint64_t *committed) {
-    if (committed) {
-        PROCESS_MEMORY_COUNTERS_EX counters = {.cb = sizeof(counters)};
-        if (!GetProcessMemoryInfo(process, (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters))) return 0;
-        *committed += counters.PrivateUsage;
-    }
+void windows_sample_worker(KernelProcessTable *table, void *process, uint32_t host) {
     FILETIME created, exited, kernel, user;
     if (GetProcessTimes(process, &created, &exited, &kernel, &user))
         kernel_ptable_sample_worker(table, host, time_ns(user), time_ns(kernel));
-    return 1;
 }
 
 // A FILETIME span (100 ns units) as a timeval.
@@ -57,15 +51,19 @@ static const GuestRegion *mapping(const GuestMemory *memory, size_t i) {
     return i == memory->region_count ? &memory->stack : &memory->regions[i];
 }
 
-static int count_batch(PSAPI_WORKING_SET_EX_INFORMATION *pages, size_t used, int64_t *total) {
+static int count_batch(PSAPI_WORKING_SET_EX_INFORMATION *pages, size_t used, int64_t *total, uint64_t *bits) {
     if (!QueryWorkingSetEx(GetCurrentProcess(), pages, (DWORD)(used * sizeof(*pages)))) return 0;
-    for (size_t j = 0; j < used; ++j) *total += pages[j].VirtualAttributes.Valid * WS_PAGE;
+    for (size_t j = 0; j < used; ++j) {
+        if (!pages[j].VirtualAttributes.Valid || !pages[j].VirtualAddress) continue;
+        *total += WS_PAGE;
+        if (bits) bits[j / 64] |= UINT64_C(1) << (j % 64);
+    }
     return 1;
 }
 
 // Bounded scratch space even for a large process. Query each virtual mapping
 // separately, including multiple mappings of the same shared file.
-static int64_t resident_pages(const GuestMemory *memory) {
+static int64_t resident_pages(const GuestMemory *memory, uint64_t *bits) {
     PSAPI_WORKING_SET_EX_INFORMATION *pages = malloc(WS_BATCH * sizeof(*pages));
     if (!pages) return -LINUX_ENOMEM;
     int64_t total = 0;
@@ -74,14 +72,15 @@ static int64_t resident_pages(const GuestMemory *memory) {
         const GuestRegion *r = mapping(memory, i);
         for (uint64_t offset = 0; offset < r->size; offset += WS_PAGE) {
             void *address = guest_memory_data(memory, r->start.value + offset);
-            if (address) pages[used++].VirtualAddress = address;
+            if (address || bits) pages[used++].VirtualAddress = address;
             if (used == WS_BATCH) {
-                if (!count_batch(pages, used, &total)) goto fail;
+                if (!count_batch(pages, used, &total, bits)) goto fail;
+                if (bits) bits += WS_BATCH / 64;
                 used = 0;
             }
         }
     }
-    if (used && !count_batch(pages, used, &total)) goto fail;
+    if (used && !count_batch(pages, used, &total, bits)) goto fail;
     free(pages);
     return total;
 fail:
@@ -136,9 +135,9 @@ done:
     return total;
 }
 
-int64_t windows_guest_resident(const GuestMemory *memory, uint64_t mapped_bytes) {
+int64_t windows_guest_resident(const GuestMemory *memory, uint64_t mapped_bytes, uint64_t *bits) {
     PROCESS_MEMORY_COUNTERS counters = {.cb = sizeof(counters)};
-    if (mapped_bytes >= (256u << 20) && !memory->paged &&
+    if (!bits && mapped_bytes >= (256u << 20) && !memory->paged &&
         GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) &&
         counters.WorkingSetSize < mapped_bytes / 2) {
         // Leave room for the query buffer itself and concurrent page faults.
@@ -150,5 +149,5 @@ int64_t windows_guest_resident(const GuestMemory *memory, uint64_t mapped_bytes)
             if (bytes >= 0) return bytes;
         }
     }
-    return resident_pages(memory);
+    return resident_pages(memory, bits);
 }

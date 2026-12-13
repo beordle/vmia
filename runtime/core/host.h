@@ -166,7 +166,9 @@ typedef struct HostMem {
     int64_t (*memfd_create)(struct KernelTask *task, uint64_t name, uint64_t flags);
     // Resident bytes of guest mappings only. The caller keeps the address space
     // stable. Querying residency must not touch or fault in the guest pages.
-    int64_t (*resident)(const struct GuestMemory *memory, uint64_t mapped_bytes);
+    // With a zeroed bitmap, also mark each resident page in the single
+    // contiguous guest range supplied by the caller, low bit first.
+    int64_t (*resident)(const struct GuestMemory *memory, uint64_t mapped_bytes, uint64_t *bits);
 } HostMem;
 
 // What makes and changes the worker's guest tasks: their host threads and processes, the

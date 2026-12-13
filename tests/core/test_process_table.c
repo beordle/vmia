@@ -48,7 +48,7 @@ static int32_t fork_of(KernelProcessTable *table, int32_t parent) {
 static void check_usage(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, NULL);
-    KernelUsageSample got, sample = {.capacity = 4096, .committed = 1024, .user_ns = 1000000000};
+    KernelUsageSample got, sample = {.capacity = 4096, .user_ns = 1000000000};
     CHECK(!kernel_ptable_usage(&table, &got));
     kernel_ptable_sample(&table, sample, 2);
     CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, "/bin/init"), 1);
@@ -66,23 +66,28 @@ static void check_usage(void) {
     CHECK_EQ(got.running, 1);
     CHECK_EQ(got.tasks, 2);
     CHECK_EQ(got.last_pid, 2);
+    kernel_ptable_memory_publish(&table, (KernelMemoryTotals){.resident = 1024, .at_ns = 10});
+    CHECK(kernel_ptable_usage(&table, &got));
     CHECK_EQ(kernel_usage_free(&got), 3072);
     CHECK_EQ(got.loads[0], 5240);
     CHECK_EQ(got.loads[1], 1083);
     CHECK_EQ(got.loads[2], 363);
     // Contention cannot stall the supervisor or publish a partial sample.
-    sample.committed = 5000;
+    sample.memory.resident = 5000;
     kernel_ptable_lock_word(&table, &records->lock);
     kernel_ptable_sample(&table, sample, 2);
     kernel_ptable_unlock_word(&records->lock);
     CHECK(kernel_ptable_usage(&table, &got));
-    CHECK_EQ(got.committed, 1024);
+    CHECK_EQ(got.memory.resident, 1024);
     kernel_ptable_set_sleeping(&table, 2, &slot, 0);
     sample.elapsed_ns += 1000000000;
     kernel_ptable_sample(&table, sample, 2);
     CHECK(kernel_ptable_usage(&table, &got));
     CHECK_EQ(got.running, 2);
     CHECK_EQ(got.loads[0], 5240);
+    CHECK_EQ(kernel_usage_free(&got), 3072); // a CPU refresh preserves the reader's cache
+    kernel_ptable_memory_publish(&table, (KernelMemoryTotals){.resident = 5000, .at_ns = 11});
+    CHECK(kernel_ptable_usage(&table, &got));
     CHECK_EQ(kernel_usage_free(&got), 0);
     kernel_ptable_remove_thread(&table, 2);
     slot = 0;

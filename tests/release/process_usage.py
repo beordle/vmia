@@ -1,4 +1,4 @@
-import mmap, os, time
+import mmap, os, sys, time
 from pathlib import Path
 
 def usage(pid, quiet=False):
@@ -82,3 +82,43 @@ finally:
     os.close(writer)
     assert os.waitpid(pid, 0) == (pid, 0)
 print("Live per-process CPU, VSZ, RSS and unmap passed")
+
+# Only VMIA scopes /proc/meminfo to the processes in this test.
+if "--instance" in sys.argv:
+    length = 24 << 20
+    shared = mmap.mmap(-1, length, flags=mmap.MAP_SHARED | mmap.MAP_ANONYMOUS)
+    for offset in range(0, length, 4096):
+        shared[offset] = 42
+    ready, notify = os.pipe()
+    reader, writer = os.pipe()
+    child = os.fork()
+    if not child:
+        os.close(ready)
+        os.close(writer)
+        private = mmap.mmap(-1, length, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        for offset in range(0, length, 4096):
+            private[offset] = shared[offset]
+        shared[0] = 99
+        os.write(notify, b"x")
+        os.read(reader, 1)
+        os._exit(0)
+    os.close(notify)
+    os.close(reader)
+    try:
+        assert os.read(ready, 1) == b"x" and shared[0] == 99
+        time.sleep(1.2)
+        mem = {k.rstrip(":"): int(v) for k,v,*_ in (s.split() for s in Path("/proc/meminfo").read_text().splitlines())}
+        used = mem["MemTotal"] - mem["MemFree"]
+        total = usage(own)[2] + usage(child)[2]
+        print("Instance KiB", used, "sum RSS", total, "Shmem", mem["Shmem"], flush=True)
+        assert abs(mem["Shmem"] - length // 1024) < 2048
+        assert abs(total - used - length // 1024) < 2048
+    finally:
+        os.close(writer)
+        os.close(ready)
+        assert os.waitpid(child, 0) == (child, 0)
+    shared.close()
+    time.sleep(1.2)
+    mem = {k.rstrip(":"): int(v) for k,v,*_ in (s.split() for s in Path("/proc/meminfo").read_text().splitlines())}
+    assert mem["Shmem"] < 2048 and abs(mem["MemTotal"] - mem["MemFree"] - usage(own)[2]) < 2048
+    print("Shared page deduplication and child exit passed")

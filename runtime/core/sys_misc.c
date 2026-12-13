@@ -13,6 +13,7 @@
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
 #include "core/task/clock.h"
+#include "core/task/memory_usage.h"
 #include "core/task/sys_task.h"
 #include "core/host_sync.h"
 
@@ -92,6 +93,9 @@ int64_t sysinfo_guest(KernelTask *task, uint64_t address) {
     LinuxSysinfo64 info = {0};
     KernelUsageSample sample;
     if (kernel_ptable_usage(kernel_process_table(task->process), &sample)) {
+        int error = kernel_memory_usage(task, &sample);
+        if (error) return error;
+        info.sharedram = sample.memory.shared;
         info.uptime = kernel_clock_monotonic_ns() / 1000000000;
         for (unsigned i = 0; i < 3; ++i) info.loads[i] = sample.loads[i];
         info.totalram = sample.capacity;

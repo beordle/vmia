@@ -18,6 +18,7 @@
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/remote.h"
+#include "core/task/memory_usage.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -600,16 +601,16 @@ static int descriptor_number(const char *text) {
     return (int)value;
 }
 
-// The guest has no separately reclaimable buffer cache in the commit budget.
+// The guest does not account a separate reclaimable buffer cache.
 static char *summary(const KernelUsageSample *s, uint64_t ino, size_t *length) {
     char line[512];
     if (ino == INO_MEMINFO) {
         unsigned long long free_kb = kernel_usage_free(s) / 1024;
         snprintf(line, sizeof(line),
                  "MemTotal: %12llu kB\nMemFree: %13llu kB\nMemAvailable: %8llu kB\n"
-                 "Buffers: 0 kB\nCached: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\nCommitted_AS: %llu kB\n",
+                 "Buffers: 0 kB\nCached: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\nShmem: %llu kB\n",
                  (unsigned long long)(s->capacity / 1024), free_kb, free_kb,
-                 (unsigned long long)(s->committed / 1024));
+                 (unsigned long long)(s->memory.shared / 1024));
     } else if (ino == INO_LOADAVG) {
         snprintf(line, sizeof(line), "%.2f %.2f %.2f %u/%u %d\n", s->loads[0] / 65536.0,
                  s->loads[1] / 65536.0, s->loads[2] / 65536.0, s->running, s->tasks, s->last_pid);
@@ -1300,7 +1301,17 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
             error = sys_entries(fs, path, &entries, &count);
         } else {
             size_t length = 0;
-            char *data = generate(fs, path, &length, &ino);
+            char *data;
+            KernelUsageSample sample;
+            if (!strcmp(path, "meminfo") && kernel_current && kernel_current->process->instance == fs->instance &&
+                kernel_ptable_usage(process_table(fs), &sample)) {
+                error = kernel_memory_usage(kernel_current, &sample);
+                if (error) return error;
+                ino = INO_MEMINFO;
+                data = summary(&sample, ino, &length);
+            } else {
+                data = generate(fs, path, &length, &ino);
+            }
             if (!data) return ino ? -LINUX_ENOMEM : -LINUX_ENOENT;
             return kernel_blob_open(&kernel_procfs_ops, fs, data, length, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
         }

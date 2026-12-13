@@ -170,6 +170,7 @@ void kernel_ptable_sample(KernelProcessTable *table, KernelUsageSample sample, u
         sample.loads[i] = (uint32_t)(((prev->loads[i] * weight + 32768) >> 16) +
                                      sample.running * (65536 - weight));
     }
+    sample.memory = prev->memory;
     records->usage = sample;
     unlock(table);
 }
@@ -262,6 +263,25 @@ static KernelPidRecord *live_process(KernelPidTable *records, int32_t pid) {
                          *record##_after_used = record + used_slots(table_records);                 \
          record < record##_after_used; ++record)                                                    \
         if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_PROCESS)
+
+size_t kernel_ptable_memory_members(KernelProcessTable *table, KernelMemoryMember *members, size_t capacity) {
+    size_t count = 0;
+    lock(table);
+    FOR_EACH_PROCESS(table->records, p) {
+        if (!p->mapped_bytes || p->state == KERNEL_PID_ZOMBIE || p->exiting || (p->flags & KERNEL_PID_HOST_GONE))
+            continue;
+        if (count == capacity) break;
+        members[count++] = (KernelMemoryMember){p->id, p->identity};
+    }
+    unlock(table);
+    return count;
+}
+
+void kernel_ptable_memory_publish(KernelProcessTable *table, KernelMemoryTotals totals) {
+    lock(table);
+    if (totals.at_ns > table->records->usage.memory.at_ns) table->records->usage.memory = totals;
+    unlock(table);
+}
 
 void kernel_ptable_mappings(KernelProcessTable *table, int32_t pid, uint64_t bytes, int dedicated) {
     lock(table);

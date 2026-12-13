@@ -29,6 +29,7 @@ enum {
     KERNEL_REMOTE_TRAP,        // thread `address` of the process looks at the trap its tracer set
                                // (kernel_signal_trap): PTRACE_INTERRUPT
     KERNEL_REMOTE_RESIDENT,    // refresh the guest RSS of process identity 'address'
+    KERNEL_REMOTE_USAGE,       // private RSS and one slice of shared residency for the instance
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
 

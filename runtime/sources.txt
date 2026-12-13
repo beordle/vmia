@@ -161,6 +161,7 @@ core/task/sys_task.c
 core/task/call_memory.c
 core/task/ptrace.c
 core/task/remote.c
+core/task/memory_usage.c
 core/task/observe.c
 core/task/seccomp.c
 core/fs/binfmt_misc.c

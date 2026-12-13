@@ -11,10 +11,9 @@ int windows_usage(struct KernelTask *task, int who, KernelRusage *out);
 
 struct KernelProcessTable;
 struct GuestMemory;
-int64_t windows_guest_resident(const struct GuestMemory *memory, uint64_t mapped_bytes);
+int64_t windows_guest_resident(const struct GuestMemory *memory, uint64_t mapped_bytes, uint64_t *bits);
 
-// Publish one worker's CPU time and optionally add its private
-// commit to the instance total. The caller holds the process handle.
-int windows_sample_worker(struct KernelProcessTable *table, void *process, uint32_t host, uint64_t *committed);
+// Publish one worker's CPU time. The caller holds the process handle.
+void windows_sample_worker(struct KernelProcessTable *table, void *process, uint32_t host);
 
 #endif

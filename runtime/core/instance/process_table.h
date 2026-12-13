@@ -70,7 +70,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 29,
+    KERNEL_PID_TABLE_VERSION = 30,
     KERNEL_PROC_WATCHES = HOST_PROC_WATCHES,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
@@ -388,11 +388,18 @@ typedef struct {
     uint8_t bytes[KERNEL_DARWIN_SANDBOX_BYTES];
 } KernelDarwinSandboxPolicy;
 
-// Per-instance host accounting, sampled by its supervisor. Never a snapshot
-// record. CPU time includes workers which have since exited, memory does not.
+// Guest memory is sampled by readers, independently of the supervisor's CPU
+// clock. Neither kind of sample is stored in a snapshot.
+typedef struct {
+    uint64_t resident, shared;
+    int64_t at_ns;
+} KernelMemoryTotals;
+
+typedef struct { int32_t pid; uint64_t identity; } KernelMemoryMember;
 typedef struct {
     uint64_t elapsed_ns, user_ns, system_ns, idle_ns;
-    uint64_t capacity, committed;
+    uint64_t capacity;
+    KernelMemoryTotals memory;
     uint32_t loads[3]; // 16 fractional bits, as in sysinfo
     unsigned running, tasks;
     int32_t last_pid;
@@ -887,11 +894,15 @@ void kernel_ptable_pidfd_made(KernelProcessTable *table, int32_t pid, uint64_t i
 int kernel_ptable_reaped_status(KernelProcessTable *table, int32_t observer, uint64_t identity, int32_t *status);
 
 static inline uint64_t kernel_usage_free(const KernelUsageSample *s) {
-    return s->committed < s->capacity ? s->capacity - s->committed : 0;
+    return s->memory.resident < s->capacity ? s->capacity - s->memory.resident : 0;
 }
 // One summary for /proc and sysinfo. Returns 0 on hosts without a sampler.
 int kernel_ptable_usage(KernelProcessTable *table, KernelUsageSample *out);
 void kernel_ptable_sample(KernelProcessTable *table, KernelUsageSample sample, unsigned cpus);
+// Snapshot the identities of the live address spaces without holding the
+// process table lock across host queries or requests to a different worker.
+size_t kernel_ptable_memory_members(KernelProcessTable *table, KernelMemoryMember *members, size_t capacity);
+void kernel_ptable_memory_publish(KernelProcessTable *table, KernelMemoryTotals totals);
 void kernel_ptable_mappings(KernelProcessTable *table, int32_t pid, uint64_t bytes, int dedicated);
 // The supervisor pins the host until after publication. Never waits for a worker.
 void kernel_ptable_sample_worker(KernelProcessTable *table, int64_t host, uint64_t user_ns, uint64_t system_ns);

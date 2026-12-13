@@ -1547,7 +1547,7 @@ static int enter_guest(void) {
     kernel_process_publish_memory(task->process, !worker.multi);
     kernel_lock_release(task);
     if (!worker.multi)
-        windows_sample_worker(&worker.instance.local.processes, GetCurrentProcess(), GetCurrentProcessId(), NULL);
+        windows_sample_worker(&worker.instance.local.processes, GetCurrentProcess(), GetCurrentProcessId());
     engine->run(active->engine);
 }
 
