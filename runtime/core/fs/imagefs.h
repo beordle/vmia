@@ -111,6 +111,7 @@ typedef struct {
     int64_t host_file;
     // Optional host acceleration for a resident pack. Return 1 with its SHA-256, 0 to use core.
     int (*hash_pack)(const unsigned char *bytes, size_t size, unsigned char digest[32]);
+    int pinned; // host holds an immutable local version throughout this instance
     int has_snapshot_identity;
     char snapshot_identity[65];
 } KernelImageFs;

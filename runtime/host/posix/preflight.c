@@ -1,5 +1,10 @@
 #include "core/host_preflight.h"
 #include "snapshot_lazy.h"
+#include "preflight.h"
+#include "core/snapshot/preflight.h"
+
+#include <errno.h>
+#include <stdlib.h>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -35,4 +40,73 @@ int preflight_directory(const char *path, DirectoryCase *behavior) {
 #endif
     close(fd);
     return 0;
+}
+
+// Keeping the original fd open only prevents pathname substitution, not in-place writes.
+// Clone into an unlinked private file, falling back to a bounded copy across filesystems.
+static int copy_contents(int input, int output, off_t size) {
+#ifdef FICLONE
+    if (!ioctl(output, FICLONE, input)) return 0;
+#endif
+    unsigned char buf[65536];
+    while (size > 0) {
+        ssize_t n = read(input, buf, size < (off_t)sizeof(buf) ? (size_t)size : sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        for (ssize_t at = 0; at < n;) {
+            ssize_t written = write(output, buf + at, (size_t)(n - at));
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) return -1;
+            at += written;
+        }
+        size -= n;
+    }
+    return 0;
+}
+
+static int pin_file(const char *path) {
+    int input = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+    if (input < 0) return -1;
+    char tmp[] = "/tmp/vmia-pin.XXXXXX";
+    int output = -1, reader = -1, ok = 0;
+    struct stat before, after, a, b;
+    if (fstat(input, &before) || !S_ISREG(before.st_mode) || before.st_size <= 0) goto done;
+    output = mkstemp(tmp);
+    if (output < 0) goto done;
+    reader = open(tmp, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (unlink(tmp) || reader < 0 || fstat(reader, &a) || fstat(output, &b) ||
+        a.st_dev != b.st_dev || a.st_ino != b.st_ino || a.st_nlink) goto done;
+    if (copy_contents(input, output, before.st_size) || fstat(reader, &a) || a.st_size != before.st_size ||
+        fstat(input, &after) || before.st_size != after.st_size) goto done;
+#ifdef __APPLE__
+    ok = before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec &&
+         before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec;
+#else
+    ok = before.st_ctim.tv_sec == after.st_ctim.tv_sec && before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+#endif
+done:
+    close(input);
+    if (output >= 0 && close(output)) ok = 0;
+    if (!ok && reader >= 0) close(reader);
+    return ok ? reader : -1;
+}
+
+const char *posix_handoff_open(const char *root, const char *restore, int ro, int *pack, int *image) {
+    *image = -1;
+    *pack = pin_file(root);
+    if (*pack < 0) return "cannot pin local root pack";
+    if (!restore) return NULL;
+    *image = pin_file(restore);
+    SnapshotSource src, target;
+    PosixSnapshotFileSource s, t;
+    const char *error = "cannot pin local snapshot";
+    if (*image >= 0 && !posix_snapshot_source_file_init(&src, &s, *image) &&
+        !posix_snapshot_source_file_init(&target, &t, *pack))
+        error = snapshot_handoff_check(&src, &target, ro);
+    if (error) {
+        close(*pack);
+        if (*image >= 0) close(*image);
+        *pack = *image = -1;
+    }
+    return error;
 }

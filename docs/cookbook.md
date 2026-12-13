@@ -52,6 +52,17 @@ The first command lists dependencies and reports missing bindings. Supply the sa
 
 Exit 0 covers mount evidence only. Exit 1 means a blocked or unverified binding. Exit 2 means invalid arguments or unreadable, inconsistent or unsupported metadata. This [read-only diagnostic](../runtime/refactor/47-hostfs-handoff.md) skips page payloads and does not change `restore` or authorize a handoff.
 
+For a controlled local pack transfer, use a trusted snapshot and the same pack bytes on both hosts. Start the first command in one terminal and take the snapshot from another.
+
+```sh
+vmia run --handoff --name source --root base.pack /usr/bin/counter
+vmia snapshot --exit source app.snap
+# Copy app.snap and base.pack to a compatible host.
+vmia restore --handoff --lazy --root base.pack app.snap
+```
+
+Use `:ro` on both roots for a read-only guest root, or omit it on both for a private tmpfs upper. Use `--eager` to restore memory immediately. The launcher checks every session member against the pinned pack before any worker restores guest paths. Local snapshots from an ordinary run, directory binds, persistent uppers, remaps and remote page sources cannot be used for this transfer. On POSIX allow temporary space for both inputs even with lazy memory. On Windows keep the files available under a read-only sharing lock. This is a stopped-source transfer. It provides neither rollback after `--exit` nor exclusive ownership of external services. Recreate snapshots written with the previous mount format.
+
 For remote lazy restore, first upload the trusted `.snap` to an HTTPS endpoint that serves byte-range requests with `206 Partial Content`. Pass that URL in place of the local snapshot path to `vmia restore --lazy` and supply the matching root filesystem on the destination. See the [lazy restore design and compatibility notes](../runtime/refactor/43-lazy-snapshot-cos.md).
 
 ---

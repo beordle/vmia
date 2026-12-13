@@ -41,7 +41,7 @@ typedef struct {
     // The sources: handles that belong to the mounts, NULL when absent.
     void *rootfs;
     const char *rootfs_url; // optional http(s):// URL for remote ELFROOT3 rootfs pack
-    int rootfs_writable;
+    int rootfs_writable, pinned_pack;
     void *rootfs_upper; // the overlay's upper layer in place of a tmpfs, or NULL
     WindowsHostMount host[WINDOWS_WORKER_MOUNTS];
     size_t host_count;
@@ -84,7 +84,7 @@ typedef struct {
         char path[WINDOWS_MOUNTS_PATH];
         uint32_t read_only, immutable;
     } host[WINDOWS_WORKER_MOUNTS];
-    uint32_t rootfs_writable;
+    uint32_t rootfs_writable, pinned_pack;
 } WindowsMountsRecord;
 
 // Fills `record` and lists the sources' handles in `snapshot` for a fork child. 0 or a negative

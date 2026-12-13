@@ -432,6 +432,28 @@ static Line as_pack(Line line) {
     } while (0)
 
 static void test_host(void) {
+    CHECK_HOST(as_pack(parse("run", "--handoff", "--root", "a.pack", "/bin/a", NULL)), &full_host, "");
+    CHECK_HOST(parse("run", "--handoff", "--root", "/srv", "/bin/a", NULL), &snapshot_host, "local root pack");
+    CHECK_HOST(as_pack(parse("restore", "--handoff", "--root", "a.pack", "https://srv/a", NULL)),
+               &snapshot_host, "local snapshot");
+    CHECK_HOST(as_pack(parse("restore", "--handoff", "--remap", "/", "--root", "a.pack", "a", NULL)),
+               &snapshot_host, "cannot use");
+    CHECK_HOST(as_pack(parse("run", "--handoff", "-v", "/data:/data:ro", "--root", "a.pack", "/a", NULL)),
+               &snapshot_host, "cannot use");
+    Line shared = parse("run", "-v", "C:\\project files:/work:share,ro", "--root", "/srv", "/bin/true", NULL);
+    CHECK_EQ(shared.result, 0);
+    CHECK_EQ(shared.command.spec.mount_count, 1);
+    if (shared.command.spec.mount_count) {
+        const RunMount *mount = shared.command.spec.mounts;
+        CHECK(mount->share && mount->read_only);
+        CHECK_STR(mount->host, "C:\\project files");
+        CHECK_STR(mount->guest, "/work");
+    }
+    CHECK_HOST(shared, &full_host, "");
+    CHECK_HOST(parse("run", "-v", "/data:/d:share", "--root", "/srv", "/bin/true", NULL), &bare_host, "-v with share");
+    CHECK_HOST(parse("run", "-v", "/data:/d:share", "--sandbox", "none", "--root", "/srv", "/bin/true", NULL),
+               &full_host, "requires the AppContainer sandbox");
+    CHECK_HOST(parse("run", "--root", "/srv:share", "/bin/true", NULL), &full_host, "only available with -v");
     // What every host takes.
     CHECK_HOST(parse("run", "--root", "/srv", "/bin/true", NULL), &bare_host, "");
     CHECK_HOST(parse("run", "--sandbox", "none", "--platform", "linux/amd64", "--root", "/srv", "/bin/true", NULL),
@@ -501,6 +523,11 @@ static void test_host(void) {
 }
 
 static void test_restore(void) {
+    Line pinned = parse("restore", "--handoff", "--lazy", "--root", "base.pack:ro", "app.snap", NULL);
+    CHECK_EQ(pinned.result, 0);
+    CHECK(pinned.command.spec.handoff && pinned.command.spec.restore_lazy && pinned.command.spec.root.read_only);
+    done(&pinned);
+    CHECK_REFUSED(parse("preflight", "--handoff", "app.snap", NULL), "does not take");
     Line check = parse("preflight", "--root", "/x.pack:ro", "-v", "C:/src:/work:ro", "app.snap", NULL);
     CHECK_EQ(check.result, 0);
     CHECK_EQ(check.command.kind, VMIA_PREFLIGHT);

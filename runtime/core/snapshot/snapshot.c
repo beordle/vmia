@@ -1567,6 +1567,7 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
         snapshot_put_string(out, what.kind);
         snapshot_put_string(out, what.identity);
         snapshot_put_u8(out, (uint8_t)what.rebind);
+        snapshot_put_u8(out, (uint8_t)what.pack);
         snapshot_end(out);
     }
     return 0;
@@ -1826,6 +1827,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     int error = hold_camera ? kernel_camera_checkpoint_begin(process->instance, camera, &has_camera_record, &event_head) : 0;
     if (error) return FAIL(save, error, "unplug the camera before taking a snapshot");
     put_header(save, out);
+    error = put_mounts(save, out);
     if (has_camera_record) {
         begin_section(out, SNAPSHOT_CAMERA);
         snapshot_put_bytes(out, camera, sizeof(camera));
@@ -1833,7 +1835,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         snapshot_end(out);
     }
     // The files first: the shared mappings and open files of tmpfs files name them.
-    error = save->session_member == SNAPSHOT_SESSION_PEER ? 0 : put_tmpfs(save, out);
+    if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_tmpfs(save, out);
     // The System V records after the files: a segment's bytes are a tmpfs file.
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) {
         begin_section(out, SNAPSHOT_SYSV_IPC);
@@ -1851,7 +1853,6 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     if (!error) error = put_process(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_process_table(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER) error = put_dns_map(save, out);
-    if (!error) error = put_mounts(save, out);
     if (!error) error = put_files(save, out);
     if (!error) error = put_threads(save, out);
     if (!error && save->session_member != SNAPSHOT_SESSION_PEER && process->darwin.channels)
@@ -2731,15 +2732,19 @@ static int restore_camera(KernelSnapshotRestore *restore, RestoreState *state, u
 // bound anew (a host directory); or any file system where the restore remaps it
 // (KernelSnapshotRestore.remap).
 static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
-    (void)version;
+    if (version != 1) return FAIL(restore, -LINUX_ENOTSUP, "unsupported mount record version");
     char prefix[64];
     snapshot_get_string(in, prefix, sizeof(prefix));
-    (void)snapshot_get_u32(in); // its flags
+    unsigned flags = snapshot_get_u32(in);
     KernelFsSnapshot recorded;
     snapshot_get_string(in, recorded.kind, sizeof(recorded.kind));
     snapshot_get_string(in, recorded.identity, sizeof(recorded.identity));
-    recorded.rebind = snapshot_get_u8(in) != 0;
-    if (in->error) return FAIL(restore, in->error, "the snapshot's mount table is damaged");
+    recorded.rebind = snapshot_get_u8(in);
+    recorded.pack = snapshot_get_u8(in);
+    if (in->error || snapshot_more(in) || recorded.rebind > 1 || recorded.pack > KERNEL_PACK_PINNED_SHA256)
+        return FAIL(restore, -LINUX_EINVAL, "invalid mount record");
+    if (recorded.pack == KERNEL_PACK_PINNED_SHA256 && restore->remap && *restore->remap)
+        return FAIL(restore, -LINUX_EINVAL, "cannot remap a handoff snapshot");
     if (remapped(restore->remap, prefix)) return 0;
     const KernelFiles *files = restore->files;
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
@@ -2748,6 +2753,8 @@ static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, ui
         KernelFsSnapshot here = {0};
         if (!mount->ops->snapshot || mount->ops->snapshot(mount->fs, &here) || strcmp(here.kind, recorded.kind))
             return FAIL(restore, -LINUX_ENODEV, "%s is not a file system of kind %s here", prefix, recorded.kind);
+        if (recorded.pack != here.pack || (recorded.pack && (flags != mount->flags || recorded.rebind)))
+            return FAIL(restore, -LINUX_ENODEV, "%s pack binding differs, check --handoff and :ro", prefix);
         if (strcmp(here.identity, recorded.identity)) {
             if (!recorded.rebind)
                 return FAIL(restore, -LINUX_ENODEV, "%s is another %s file system here (%s, the snapshot's is %s)",
@@ -3384,7 +3391,7 @@ static const struct {
     {SNAPSHOT_PROCESS, 0, "process", restore_process},
     // 2 adds user namespaces to version 1's process and thread records.
     {SNAPSHOT_PROCESS_TABLE, SNAPSHOT_PROCESS_TABLE_VERSION, "process table", restore_process_table},
-    {SNAPSHOT_MOUNT, 0, "mount", restore_mount},
+    {SNAPSHOT_MOUNT, 1, "mount", restore_mount},
     {SNAPSHOT_FILE, 0, "file", restore_file},
     {SNAPSHOT_FILE_REFERENCE, 0, "session file reference", restore_file_reference},
     {SNAPSHOT_DESCRIPTOR, 1, "descriptor", restore_descriptor}, // 1: Darwin guarded FD (guard, guard_flags)

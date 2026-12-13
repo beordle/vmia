@@ -96,6 +96,7 @@
 #include "../host/linux/snapshot_lazy.h"
 #include "../host/posix/postcopy_tcp.h"
 #include "host/posix/snapshot_session.h"
+#include "host/posix/preflight.h"
 #include "core/snapshot/http_source.h"
 #include "core/snapshot/session_coord.h"
 #include "core/event/shared_pipe.h"
@@ -1666,13 +1667,14 @@ static KernelFsLayer open_pack(const char *path) {
                                kernel_imagefs_root(&worker.http_image.image)};
     }
     struct stat status;
-    worker.pack = open(path, O_RDONLY | O_CLOEXEC);
+    if (!worker.spec->handoff) worker.pack = open(path, O_RDONLY | O_CLOEXEC);
     if (worker.pack < 0 || fstat(worker.pack, &status) || !S_ISREG(status.st_mode) || !status.st_size)
         fail_setting("--root", "cannot open the rootfs pack");
     worker.pack_size = (size_t)status.st_size;
     worker.pack_bytes = mmap(NULL, worker.pack_size, PROT_READ, MAP_PRIVATE, worker.pack, 0);
     if (worker.pack_bytes == MAP_FAILED) fail_setting("--root", "cannot map the rootfs pack");
     if (kernel_imagefs_init(&worker.image, worker.pack_bytes, worker.pack_size)) fail_setting("--root", "not a rootfs pack");
+    worker.image.pinned = worker.spec->handoff;
     worker.image.host_file = worker.pack;
     return (KernelFsLayer){kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)};
 }
@@ -2827,6 +2829,11 @@ int instance_run(const RunSpec *spec) {
     }
     int restore = spec->restore != NULL;
     worker.spec = spec;
+    if (spec->handoff) {
+        const char *why = posix_handoff_open(spec->root.host, spec->restore, spec->root.read_only,
+                                             &worker.pack, &worker.restore_fd);
+        if (why) fail_setting("--handoff", why);
+    }
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     // Who the guest's first process is (--user), and whether execve honors set-ID bits; a restore
     // takes both from its snapshot instead (kernel_cred_adopt).
@@ -2860,7 +2867,7 @@ int instance_run(const RunSpec *spec) {
     }
     take_name();
     open_instance(self);
-    if (restore && !snapshot_is_http(spec->restore) && !snapshot_is_tcp(spec->restore))
+    if (!spec->handoff && restore && !snapshot_is_http(spec->restore) && !snapshot_is_tcp(spec->restore))
         worker.restore_fd = open(spec->restore, O_RDONLY | O_CLOEXEC); // restore_snapshot says when it failed
     enter_linux_sandbox(spec);
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).

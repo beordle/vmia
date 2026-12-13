@@ -11,6 +11,8 @@
 #include "dir_fs.h"
 #include "fork.h"
 #include "snapshot.h"
+#include "snapshot_lazy.h"
+#include "core/snapshot/preflight.h"
 #include "host/win32/postcopy_tcp.h"
 #include "core/snapshot/http_source.h"
 #include "core/linux_errno.h"
@@ -696,6 +698,21 @@ static int read_spec(const RunSpec *spec, Request *request) {
             return fail("out of memory");
         worker->start.argv = spec->argv;
         worker->start.env = request->environment;
+    }
+    if (spec->handoff) {
+        // open_host grants FILE_SHARE_READ only. Pass those exact handles to every worker.
+        if (GetFileType(worker->rootfs) != FILE_TYPE_DISK) return fail("handoff: expected local pack");
+        worker->start.pinned_pack = true;
+        if (spec->restore) {
+            SnapshotSource src, target;
+            Win32SnapshotFileSource s, t;
+            if (GetFileType(worker->snapshot) != FILE_TYPE_DISK ||
+                win32_snapshot_source_file_init(&src, &s, worker->snapshot) ||
+                win32_snapshot_source_file_init(&target, &t, worker->rootfs))
+                return fail("handoff: cannot pin local inputs");
+            const char *why = snapshot_handoff_check(&src, &target, spec->root.read_only);
+            if (why) return fail("handoff: %s", why);
+        }
     }
     if (spec->name) {
         char message[CONTROL_MESSAGE_BYTES];

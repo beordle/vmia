@@ -8,16 +8,17 @@
 #include <string.h>
 
 static void mount_entry(SnapshotWriter *w, const char *prefix) {
-    snapshot_begin(w, SNAPSHOT_MOUNT, SNAPSHOT_REQUIRED);
+    snapshot_begin(w, SNAPSHOT_MOUNT, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));
     snapshot_put_string(w, prefix);
     snapshot_put_u32(w, KERNEL_MOUNT_READ_ONLY);
     snapshot_put_string(w, "dir");
     snapshot_put_string(w, "source-only");
     snapshot_put_u8(w, 0);
+    snapshot_put_u8(w, KERNEL_PACK_NONE);
     snapshot_end(w);
 }
 
-static SnapshotBuffer member(unsigned pid, int peer) {
+static SnapshotBuffer member(unsigned pid, int peer, const char *digest, KernelPackProof proof) {
     SnapshotBuffer bytes = {0};
     SnapshotWriter w;
     snapshot_writer_init(&w, snapshot_collect, &bytes);
@@ -56,8 +57,19 @@ static SnapshotBuffer member(unsigned pid, int peer) {
     snapshot_put_u32(&w, 0);
     snapshot_put_u32(&w, 32);
     snapshot_end(&w);
-    mount_entry(&w, "/");
-    mount_entry(&w, "/work");
+    if (digest) {
+        snapshot_begin(&w, SNAPSHOT_MOUNT, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(1));
+        snapshot_put_string(&w, "/");
+        snapshot_put_u32(&w, KERNEL_MOUNT_READ_ONLY);
+        snapshot_put_string(&w, "imagefs");
+        snapshot_put_string(&w, digest);
+        snapshot_put_u8(&w, 0);
+        snapshot_put_u8(&w, (uint8_t)proof);
+        snapshot_end(&w);
+    } else {
+        mount_entry(&w, "/");
+        mount_entry(&w, "/work");
+    }
     snapshot_begin(&w, SNAPSHOT_FILE, SNAPSHOT_REQUIRED);
     snapshot_put_u32(&w, 0);
     snapshot_put_u64(&w, 42); // description shared across both processes
@@ -92,8 +104,39 @@ static int read_metadata(void *context, uint64_t offset, size_t size, void *data
     return 0;
 }
 
+static void handoff(void) {
+    unsigned char data[32] = "ELFROOT3";
+    SnapshotBuffer buf = {.data = data, .size = sizeof(data)};
+    SnapshotSource pack = {.context = &buf, .size = buf.size, .read = read_metadata};
+    char id[65];
+    CHECK_EQ(snapshot_pack_digest(&pack, id), 0);
+    for (int mode = 0; mode < 4; ++mode) {
+        KernelPackProof proof = mode == 1 ? KERNEL_PACK_INDEX :
+                                mode == 2 ? KERNEL_PACK_SHA256 : KERNEL_PACK_PINNED_SHA256;
+        SnapshotBuffer a = member(42, 0, id, proof);
+        SnapshotBuffer b = member(51, 1, mode == 3 ? "wrong" : id, proof);
+        SnapshotMember members[] = {{.pid = 42, .image = {.data = a.data, .size = a.size}},
+                                    {.pid = 51, .image = {.data = b.data, .size = b.size}}};
+        SnapshotBuffer envelope = {0};
+        SnapshotWriter writer;
+        snapshot_writer_init(&writer, snapshot_collect, &envelope);
+        CHECK_EQ(snapshot_session_write(&writer, members, 2), 0);
+        snapshot_writer_release(&writer);
+        SnapshotSource src = {.context = &envelope, .size = envelope.size, .read = read_metadata};
+        CHECK_EQ(snapshot_handoff_check(&src, &pack, 1) == NULL, mode == 0);
+        CHECK(snapshot_handoff_check(&src, &pack, 0));
+        data[31] ^= 1;
+        CHECK(snapshot_handoff_check(&src, &pack, 1));
+        data[31] ^= 1;
+        free(a.data);
+        free(b.data);
+        free(envelope.data);
+    }
+}
+
 int main(void) {
-    SnapshotBuffer pieces[] = {member(42, 0), member(51, 1)};
+    handoff();
+    SnapshotBuffer pieces[] = {member(42, 0, NULL, KERNEL_PACK_NONE), member(51, 1, NULL, KERNEL_PACK_NONE)};
     SnapshotSource src = {.context = &pieces[0], .size = pieces[0].size, .read = read_metadata};
     SnapshotInventory *inv = snapshot_inventory(&src);
     const SnapshotUse *a, *b;

@@ -23,6 +23,7 @@ typedef struct {
 typedef struct {
     unsigned count, members;
     size_t bytes;
+    int external_pages;
     SnapshotMount mounts[KERNEL_MOUNT_MAX];
 } SnapshotInventory;
 
@@ -30,6 +31,13 @@ typedef struct {
 // or over-budget input. This inspects mount dependencies, not page data or restore eligibility.
 SnapshotInventory *snapshot_inventory(const struct SnapshotSource *source);
 void snapshot_inventory_free(SnapshotInventory *inventory);
+
+// Both sources must remain pinned through execution, including all lazy reads.
+// Returns a static explanation on refusal, NULL if the complete session can bind this pack.
+const char *snapshot_handoff_check(const struct SnapshotSource *snapshot, const struct SnapshotSource *pack,
+                                   int read_only);
+int snapshot_internal_fs(const char *kind);
+int snapshot_pack_digest(const struct SnapshotSource *source, char hex[65]);
 
 // Detect distinct recorded files that would alias as direct children under ASCII folding.
 // Returns 1 with an example pair, 0 for no evidence, -1 if the check could not complete.

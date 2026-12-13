@@ -124,6 +124,7 @@ typedef struct {
 
     // A restore: the snapshot to go on from, in place of a program.
     const char *restore;
+    bool handoff; // pin the local pack, and validate all snapshot members on restore
     bool restore_lazy; // --lazy: restore memory pages on demand instead of eagerly
     RunStrings remap; // guest mount points taken from this specification whatever the snapshot recorded
 
