@@ -17,6 +17,7 @@ typedef enum {
     VMIA_STOP,
     VMIA_RM,
     VMIA_SNAPSHOT, // a running instance into a file
+    VMIA_PREFLIGHT, // inspect local snapshot mounts without restoring
     VMIA_RESTORE,  // an instance from a snapshot
     VMIA_COMPILE,  // an executable that carries a root file system or a snapshot
     VMIA_IMAGES,

@@ -80,6 +80,7 @@ core/sys_misc.c
 core/task/clock.c
 core/task/timer.c
 core/snapshot/snapshot.c
+core/snapshot/preflight.c
 core/snapshot/device.c
 core/snapshot/lazy.c
 core/snapshot/postcopy.c
@@ -738,6 +739,7 @@ host/darwin/unnamed.c
 # directory's files (refactor/31-cli.md, section 6.1), and the commands that reach a running
 # instance through its control channel (host/posix/control.h).
 [launch-posix]
+host/posix/preflight.c
 host/posix/state_dir.c
 host/posix/launch_client.c
 host/posix/detach.c
@@ -967,6 +969,7 @@ host/darwin/fetch_trust.c
 [cli-main]
 cli/main.c
 cli/trace.c
+cli/preflight.c
 cli/install.c
 cli/oci.c
 
@@ -988,6 +991,7 @@ display/display_cocoa.m
 # Both Windows workers: the launcher (host/win32/worker.h, which a worker build's own windows_run_worker
 # and windows_run_fork serve), the mounts and program images, memory, fork and snapshots.
 [windows-common]
+host/win32/preflight.c
 host/win32/launcher.c
 host/win32/state_dir.c
 host/win32/fetch.c

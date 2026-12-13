@@ -16,6 +16,7 @@ const char vmia_usage[] =
     "       vmia stop NAME...\n"
     "       vmia rm [-f] NAME...\n"
     "       vmia snapshot [--exit] [--same-cpu] NAME FILE\n"
+    "       vmia preflight [--root DIR_OR_PACK[:MODE]] [-v HOST:GUEST[:MODE]]... FILE\n"
     "       vmia restore [OPTIONS] [--remap /GUEST]... FILE\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
     "       vmia import ARCHIVE [default]\n"
@@ -64,6 +65,7 @@ enum {
     FOR_RUN = 1,
     FOR_RESTORE = 2,
     FOR_EXEC = 4,
+    FOR_PREFLIGHT = 8,
 };
 
 typedef struct {
@@ -80,9 +82,9 @@ static const Option options[] = {
     {"--tty-size", FOR_RUN | FOR_RESTORE | FOR_EXEC, 1, false},
     {"-d", FOR_RUN | FOR_RESTORE, 0, false},
     {"--rm", FOR_RUN | FOR_RESTORE, 0, false},
-    {"--root", FOR_RUN | FOR_RESTORE, 1, false},
+    {"--root", FOR_RUN | FOR_RESTORE | FOR_PREFLIGHT, 1, false},
     {"--upper", FOR_RUN | FOR_RESTORE, 1, false},
-    {"-v", FOR_RUN | FOR_RESTORE, 1, false},
+    {"-v", FOR_RUN | FOR_RESTORE | FOR_PREFLIGHT, 1, false},
     {"-w", FOR_RUN | FOR_EXEC, 1, false},
     {"-e", FOR_RUN | FOR_EXEC, 1, false},
     {"--env-host", FOR_RUN | FOR_EXEC, 0, false},
@@ -194,6 +196,7 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     else if (!strcmp(name, "-d")) spec->detach = true;
     else if (!strcmp(name, "--rm")) spec->remove = true;
     else if (!strcmp(name, "--root")) {
+        if (command->kind == VMIA_PREFLIGHT && spec->root.host) return wrong(report, "duplicate --root");
         if (take_mount(report, name, values[0], false, &spec->root)) return -1;
         spec->root_kind = RUN_ROOT_DIRECTORY;
     } else if (!strcmp(name, "--upper")) spec->upper = value;
@@ -401,6 +404,14 @@ int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error,
     }
     if (!strcmp(word, "shell")) return parse_run(&report, true, argc, argv, 2, command);
     if (!strcmp(word, "run")) return parse_run(&report, false, argc, argv, 2, command);
+    if (!strcmp(word, "preflight")) {
+        int at = 2;
+        command->kind = VMIA_PREFLIGHT;
+        if (take_options(&report, word, FOR_PREFLIGHT, argc, argv, &at, command)) return -1;
+        if (argc - at != 1) return wrong(&report, "preflight needs one snapshot");
+        command->snapshot = argv[at];
+        return 0;
+    }
     if (!strcmp(word, "restore")) return parse_restore(&report, argc, argv, 2, command);
     if (!strcmp(word, "exec")) return parse_exec(&report, argc, argv, 2, command);
     if (!strcmp(word, "compile")) return parse_compile(&report, argc, argv, 2, command);
