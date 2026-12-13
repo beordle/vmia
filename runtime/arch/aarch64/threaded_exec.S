@@ -149,6 +149,503 @@ FN_SYM(aarch64_threaded_load_delta):
     mov x28, x9
     ret
 
+// FP/LR stack pairs and other integer pairs. Only the guest access may fault. Keep the old pair
+// intact until LDP succeeds. SP writeback is done by the calling gadget.
+.p2align 3
+.globl FN_SYM(aarch64_threaded_push_frame)
+FN_SYM(aarch64_threaded_push_frame):
+    ldp x10, x11, [x1]
+    mov x9, x28
+    mov x28, x2
+    stp x10, x11, [x0]
+    mov x28, x9
+    ret
+
+.p2align 3
+.globl FN_SYM(aarch64_threaded_pop_frame)
+FN_SYM(aarch64_threaded_pop_frame):
+    mov x9, x28
+    mov x28, x2
+    ldp x10, x11, [x0]
+    mov x28, x9
+    stp x10, x11, [x1]
+    ret
+
+// Vector copies, one guest instruction at a time. Only a guest access
+// runs with x28 set to the state. Update the vector after a successful load.
+.p2align 3
+.globl FN_SYM(aarch64_threaded_read_q)
+FN_SYM(aarch64_threaded_read_q):
+    mov x9, x28
+    mov x28, x2
+    ldr q0, [x0]
+    mov x28, x9
+    str q0, [x1]
+    ret
+
+// Compare full groups within both pages. C supplied the first vector
+// and committed its first LDRB. x4 points to the guest registers for
+// the bytes, index or first base, optional second base, PC and NZCV.
+// Return 16 after complete groups or the stop lane in the final pair.
+.p2align 3
+.globl FN_SYM(aarch64_threaded_compare_run)
+FN_SYM(aarch64_threaded_compare_run):
+    ldp x7, x8, [x4]
+    ldp x10, x11, [x4, #16]
+    ldp x12, x13, [x4, #32]
+    ldr x14, [x12]
+    ldr q0, [x2]
+    mov x9, x28
+    mov x28, x6
+    mov x15, #0
+    mov w17, #0x60000000
+1:
+    ldr q1, [x1, x15]
+    cmeq v2.16b, v0.16b, v1.16b
+    and v2.16b, v2.16b, v0.16b
+    uminv b3, v2.16b
+    fmov w16, s3
+    cbz w16, 5f
+
+    // All 16 pairs were equal and nonzero. Commit before polling or
+    // touching the next pair, including the last CMP's Z and C flags.
+    umov w16, v0.b[15]
+    str x16, [x7]
+    str x16, [x8]
+    str x17, [x13]
+    ldr x16, [x10]
+    add x16, x16, #16
+    cbz x11, 2f
+    sub x16, x16, #1
+    ldr x4, [x11]
+    add x4, x4, #16
+    str x4, [x11]
+2:
+    str x16, [x10]
+    add x15, x15, #16
+    ldr w4, [x5]
+    cbnz w4, 4f
+    cmp x15, x3
+    b.hs 4f
+
+    sub x4, x14, #4
+    str x4, [x12]
+    ldr q0, [x0, x15]
+    umov w4, v0.b[0]
+    str x4, [x7]
+    cbz x11, 3f
+    add x16, x16, #1
+    str x16, [x10]
+3:
+    str x14, [x12]
+    b 1b
+4:
+    mov x28, x9
+    mov w0, #16
+    ret
+5:
+    // Snapshot once. SHRN packs one nibble per byte, lowest lane first.
+    stp q0, q1, [x2]
+    cmeq v2.16b, v2.16b, #0
+    shrn v2.8b, v2.8h, #4
+    fmov x0, d2
+    rbit x0, x0
+    clz x0, x0
+    lsr x0, x0, #2
+    mov x28, x9
+    ret
+
+.p2align 3
+.globl FN_SYM(aarch64_threaded_write_q)
+FN_SYM(aarch64_threaded_write_q):
+    ldr q0, [x1]
+    mov x9, x28
+    mov x28, x2
+    str q0, [x0]
+    mov x28, x9
+    ret
+
+// Same load PC throughout. Publish all vector and scalar results before
+// polling or issuing another load.
+.p2align 3
+.globl FN_SYM(aarch64_threaded_zero_run)
+FN_SYM(aarch64_threaded_zero_run):
+    mov x9, x28
+    mov x28, x7
+    ldr x8, [x2]
+1:
+    ldr q0, [x0], #16
+    add x8, x8, #16
+    str x8, [x2]
+    cmeq v0.16b, v0.16b, #0
+    umaxv b1, v0.16b
+    str q0, [x3]
+    str q1, [x4]
+    fmov w10, s1
+    str x10, [x5]
+    cbnz w10, 2f
+    ldr w10, [x6]
+    cbnz w10, 2f
+    subs x1, x1, #1
+    b.ne 1b
+2:
+    mov x28, x9
+    ret
+
+// Word scans. x2 lists the base, result, temporary, NZCV, optional
+// length, mask or original end, and aligned end. Leave the last test's
+// flags for the original branch, including when an interrupt is pending.
+.p2align 3
+.globl FN_SYM(aarch64_threaded_word_run)
+FN_SYM(aarch64_threaded_word_run):
+    mov x9, x28
+    mov x28, x7
+    ldp x10, x11, [x2]
+    ldp x12, x13, [x2, #16]
+    ldp x14, x15, [x2, #32]
+    ldr x16, [x2, #48]
+    ldr x17, [x10]
+    ldr x15, [x15]
+    ldr x16, [x16]
+1:
+    ldr x7, [x0], #8
+    eor x7, x7, x4
+    cmp w5, #2
+    b.eq 2f
+    add x8, x7, x3
+    bic x7, x8, x7
+    tst x7, #0x8080808080808080
+    b 3f
+2:
+    sub x8, x3, x7
+    orr x7, x8, x7
+    bics xzr, x15, x7
+3:
+    str x7, [x11]
+    str x8, [x12]
+    mrs x2, nzcv
+    str x2, [x13]
+    b.ne 6f
+    ldr w7, [x6]
+    cbnz w7, 6f
+    subs x1, x1, #1
+    b.eq 6f
+    add x17, x17, #8
+    str x17, [x10]
+    cbz w5, 1b
+    cmp w5, #2
+    b.eq 4f
+    sub x8, x15, x17
+    cmp x17, x16
+    b 5f
+4:
+    ldr x8, [x14]
+    sub x8, x8, #8
+    cmp x8, #7
+5:
+    str x8, [x14]
+    mrs x2, nzcv
+    str x2, [x13]
+    b 1b
+6:
+    mov x28, x9
+    ret
+
+// Counted compare, x2 points to the bases, count, bytes, PC and NZCV.
+// x4 selects SUBS before the pointer increments. C supplies the second
+// load PC and has already checked the count and both page boundaries.
+.p2align 3
+.globl FN_SYM(aarch64_threaded_counted)
+FN_SYM(aarch64_threaded_counted):
+    mov x9, x28
+    mov x28, x7
+    ldp x10, x11, [x2]
+    ldp x12, x13, [x2, #16]
+    ldp x14, x15, [x2, #32]
+    ldr x2, [x2, #48]
+    ldr x16, [x15]
+    sub x17, x16, #8
+    cbz w4, 1f
+    add x17, x17, #4
+1:
+    str x17, [x15]
+    // An 8-byte final group zeroes the upper lanes of both vectors.
+    cmp x3, #8
+    b.eq 6f
+    ldr q0, [x0], #16
+    b 7f
+6:
+    ldr d0, [x0]
+7:
+    umov w7, v0.b[0]
+    str x7, [x13]
+    ldr x8, [x12]
+    cbnz w4, 2f
+    sub x7, x8, #1
+    str x7, [x12]
+2:
+    str x16, [x15]
+    cmp x3, #8
+    b.eq 6f
+    ldr q1, [x1], #16
+    b 7f
+6:
+    ldr d1, [x1]
+7:
+    eor v2.16b, v0.16b, v1.16b
+    umaxv b3, v2.16b
+    fmov w7, s3
+    cbnz w7, 5f
+    cmp x3, #8
+    b.ne 6f
+    umov w7, v1.b[7]
+    sub x8, x8, #7
+    b 7f
+6:
+    umov w7, v1.b[15]
+    sub x8, x8, #15
+7:
+    str x7, [x14]
+    str x7, [x13]
+    subs x8, x8, #1
+    str x8, [x12]
+    mov w7, #0x60000000
+    cbz w4, 3f
+    str xzr, [x13]
+    mrs x7, nzcv
+3:
+    str x7, [x2]
+    ldr x7, [x10]
+    ldr x8, [x11]
+    cmp x3, #8
+    b.ne 6f
+    add x7, x7, #8
+    add x8, x8, #8
+    b 7f
+6:
+    add x7, x7, #16
+    add x8, x8, #16
+7:
+    str x7, [x10]
+    str x8, [x11]
+    ldr w7, [x6]
+    cbnz w7, 4f
+    subs x3, x3, #16
+    b.hi 1b
+4:
+    mov w0, #16
+    mov x28, x9
+    ret
+5:
+    stp q0, q1, [x5]
+    cmeq v2.16b, v2.16b, #0
+    not v2.16b, v2.16b
+    shrn v2.8b, v2.8h, #4
+    fmov x0, d2
+    rbit x0, x0
+    clz x0, x0
+    lsr x0, x0, #2
+    mov x28, x9
+    ret
+
+// The first LDR, SUBS and STR completed before entering this leaf.
+// The two biases are valid throughout the remainder of this span.
+.p2align 3
+.globl FN_SYM(aarch64_threaded_copy_q_run)
+FN_SYM(aarch64_threaded_copy_q_run):
+    mov x9, x28
+    mov x28, x6
+    ldr x10, [x5]
+    sub x11, x10, #8
+    ldp x12, x13, [x7]
+    ldp x14, x15, [x7, #16]
+    ldr x16, [x12]
+1:
+    str x11, [x5]
+    ldr q0, [x1], #16
+    str q0, [x2]
+    ldr x8, [x4]
+    add x8, x8, #16
+    str x8, [x4]
+    subs x16, x16, #1
+    mrs x17, nzcv
+    str x16, [x12]
+    str x17, [x13]
+    str x10, [x5]
+    str q0, [x0], #16
+    ldr x8, [x3]
+    add x8, x8, #16
+    str x8, [x3]
+    b.eq 2f
+    ldr w8, [x14]
+    cbnz w8, 2f
+    subs x15, x15, #1
+    b.ne 1b
+2:
+    mov x28, x9
+    ret
+
+// x7 = optional LoopControl, x8 = remaining groups. Commit SUBS
+// before the B.HI back edge. A single unfused group has no SUBS.
+.macro bulk_advance
+    cbz x7, 9f
+    ldp x13, x14, [x7]
+    ldr x15, [x13]
+    subs x15, x15, #64
+    mrs x16, nzcv
+    str x15, [x13]
+    str x16, [x14]
+    b.ls 9f
+    subs x8, x8, #1
+    b.eq 9f
+    ldr x17, [x7, #16]
+    ldr w17, [x17]
+    cbnz w17, 9f
+.endm
+
+// ADD; DC ZVA; SUBS; B.HI. C has advanced the first base. Keep the
+// actual DC ZVA instruction and its alignment and fault semantics.
+.p2align 3
+.globl FN_SYM(aarch64_threaded_zva_run)
+FN_SYM(aarch64_threaded_zva_run):
+    mov x9, x28
+    mov x28, x3
+    mov x7, x2
+    ldr x8, [x7, #24]
+1:
+    dc zva, x0
+    bulk_advance
+    ldr x10, [x1]
+    add x10, x10, #64
+    str x10, [x1]
+    add x0, x0, #64
+    b 1b
+9:
+    mov x28, x9
+    ret
+
+// Two consecutive STP Qn,Qn. Commit writeback only after both stores.
+.p2align 3
+.globl FN_SYM(aarch64_threaded_fill64)
+FN_SYM(aarch64_threaded_fill64):
+    ldr q0, [x1]
+    ldr x10, [x2]
+    mov x9, x28
+    mov x28, x3
+    mov x7, x5
+    cbz x7, 1f
+    ldr x8, [x7, #24]
+1:
+    str x10, [x2]
+    stp q0, q0, [x0]
+    add x11, x10, #4
+    str x11, [x2]
+    stp q0, q0, [x0, #32]
+    ldr x11, [x4]
+    add x11, x11, #64
+    str x11, [x4]
+    bulk_advance
+    add x0, x0, #64
+    b 1b
+9:
+    mov x28, x9
+    ret
+
+// Four interleaved STP/LDP X pairs. The first STP already succeeded
+// before resolving the source. x0/x1 point at the first destination/source
+// pair, x2 at the eight guest registers, x3/x4 at the base registers,
+// x5 at the second guest PC. Preserve ordering even for overlapping spans.
+.macro next_access
+    add x10, x10, #4
+    str x10, [x5]
+.endm
+.p2align 3
+.globl FN_SYM(aarch64_threaded_copy_pairs)
+FN_SYM(aarch64_threaded_copy_pairs):
+    ldr x10, [x5]
+    mov x9, x28
+    mov x28, x6
+    cbz x7, 1f
+    ldr x8, [x7, #24]
+1:
+    ldp x11, x12, [x1]
+    stp x11, x12, [x2]
+    next_access
+    ldp x11, x12, [x2, #16]
+    stp x11, x12, [x0, #16]
+    next_access
+    ldp x11, x12, [x1, #16]
+    stp x11, x12, [x2, #16]
+    next_access
+    ldp x11, x12, [x2, #32]
+    stp x11, x12, [x0, #32]
+    next_access
+    ldp x11, x12, [x1, #32]
+    stp x11, x12, [x2, #32]
+    next_access
+    ldp x11, x12, [x2, #48]
+    stp x11, x12, [x0, #48]
+    ldr x11, [x3]
+    add x11, x11, #64
+    str x11, [x3]
+    next_access
+    ldp x11, x12, [x1, #48]
+    stp x11, x12, [x2, #48]
+    ldr x11, [x4]
+    add x11, x11, #64
+    str x11, [x4]
+    bulk_advance
+    add x0, x0, #64
+    add x1, x1, #64
+    sub x10, x10, #28
+    str x10, [x5]
+    ldp x11, x12, [x2]
+    stp x11, x12, [x0]
+    next_access
+    b 1b
+9:
+    mov x28, x9
+    ret
+
+// Like load_delta, keep the caller's x28 in a volatile register across
+// the guest access. Each leaf returns the zero-extended value in x0.
+.macro read_routine name, load, reg
+.p2align 3
+.globl FN_SYM(\name)
+FN_SYM(\name):
+    mov x9, x28
+    mov x28, x1
+    \load \reg\()0, [x0]
+    mov x28, x9
+    ret
+.endm
+read_routine aarch64_threaded_load8, ldarb, w
+read_routine aarch64_threaded_load16, ldarh, w
+read_routine aarch64_threaded_load32, ldar, w
+read_routine aarch64_threaded_load64, ldar, x
+
+// Plain integer accesses. Keep their width and ordering, and do not
+// borrow the guest's NZCV, FPCR or FPSR for an instruction that ignores them.
+read_routine aarch64_threaded_read8, ldrb, w
+read_routine aarch64_threaded_read16, ldrh, w
+read_routine aarch64_threaded_read32, ldr, w
+read_routine aarch64_threaded_read64, ldr, x
+
+.macro write_routine name, store, reg
+.p2align 3
+.globl FN_SYM(\name)
+FN_SYM(\name):
+    mov x9, x28
+    mov x28, x2
+    \store \reg\()1, [x0]
+    mov x28, x9
+    ret
+.endm
+write_routine aarch64_threaded_write8, strb, w
+write_routine aarch64_threaded_write16, strh, w
+write_routine aarch64_threaded_write32, str, w
+write_routine aarch64_threaded_write64, str, x
+
 // uint64_t aarch64_threaded_casN(uintptr_t host, uint64_t expected, uint64_t desired,
 //                                AArch64ThreadState *state): the old value; it was replaced when it
 // equals `expected` (of N bits). Acquire and release.
@@ -156,9 +653,7 @@ FN_SYM(aarch64_threaded_load_delta):
 .p2align 3
 .globl FN_SYM(\name)
 FN_SYM(\name):
-    stp x29, x30, [sp, #-32]!
-    mov x29, sp
-    str x28, [sp, #16]
+    mov x11, x28
     mov x28, x3
 1:  \load \reg\()9, [x0]
     \cmp
@@ -168,8 +663,7 @@ FN_SYM(\name):
     b 3f
 2:  clrex
 3:  mov x0, x9
-    ldr x28, [sp, #16]
-    ldp x29, x30, [sp], #32
+    mov x28, x11
     ret
 .endm
 cas_routine aarch64_threaded_cas8, ldaxrb, stlxrb, w, "cmp w9, w1, uxtb"
@@ -250,3 +744,16 @@ FN_SYM(aarch64_tf_hint):
 
 .globl FN_SYM(aarch64_threaded_code_end)
 FN_SYM(aarch64_threaded_code_end):
+
+// CMEQ Vd.16B,Vn.16B,#0; UMAXV Bm,Vd.16B; FMOV Wt,Sm.
+// Only register data here, never a speculative guest load.
+.p2align 3
+.globl FN_SYM(aarch64_threaded_zero_mask)
+FN_SYM(aarch64_threaded_zero_mask):
+    ldr q0, [x0]
+    cmeq v0.16b, v0.16b, #0
+    umaxv b1, v0.16b
+    str q0, [x1]
+    str q1, [x2]
+    fmov w0, s1
+    ret

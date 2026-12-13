@@ -246,7 +246,9 @@ static int relay_thread(void *context, const KernelWakeThread *start) {
     (void)context;
     pthread_t thread;
     int error = darwin_guest_create_host_thread(&thread, run_relay, (void *)start);
-    if (!error) pthread_detach(thread);
+    InstanceJobs *jobs = darwin_guest_local_jobs();
+    if (!error && jobs) jobs->local_relay = thread;
+    else if (!error) pthread_detach(thread);
     return -linux_errno_from_posix(error);
 }
 
@@ -295,18 +297,30 @@ static const KernelProcessTableHost process_host = {
     .receive = receive_children,
 };
 
+void darwin_instance_shared_detach(KernelLocalInstance *local) {
+    InstanceJobs *jobs = darwin_guest_local_jobs();
+    KernelInstanceShared *shared = local->shared;
+    kernel_local_instance_destroy(local);
+    if (!jobs->local_shared) host_memory_unmap(shared, sizeof(*shared));
+    local->shared = NULL;
+}
+
 int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     JobReply reply;
     int file = -1;
     int error = instance_job_call(broker, (JobRequest){.operation = JOB_INSTANCE_SHARE}, -1, &reply, &file);
-    if (error || file < 0) return error ? -linux_errno_from_posix(error) : -LINUX_EIO;
-    KernelInstanceShared *shared = host_memory_map(file, sizeof(*shared));
-    close(file);
+    if (error) return -linux_errno_from_posix(error);
+    InstanceJobs *jobs = darwin_guest_local_jobs();
+    KernelInstanceShared *shared = jobs ? jobs->local_shared : NULL;
+    if (file >= 0) {
+        if (!shared) shared = host_memory_map(file, sizeof(*shared));
+        close(file);
+    } else if (!shared) return -LINUX_EIO;
     if (!shared) return -LINUX_ENOMEM;
     broker_channel = broker;
     error = kernel_local_instance_init(local, shared, 0, &process_host, &wake_host, local);
     if (error) {
-        host_memory_unmap(shared, sizeof(*shared));
+        if (!jobs || !jobs->local_shared) host_memory_unmap(shared, sizeof(*shared));
         return error;
     }
     local->processes.lock_host = getpid();
@@ -331,7 +345,7 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
         if (fd >= 0) close(fd);
         if (!local->instance.record) {
             kernel_local_instance_destroy(local);
-            host_memory_unmap(shared, sizeof(*shared));
+            if (!jobs || !jobs->local_shared) host_memory_unmap(shared, sizeof(*shared));
             return -LINUX_EIO;
         }
     }
@@ -341,7 +355,7 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     if (error < 0) {
         if (local->instance.record) host_memory_unmap(local->instance.record, sizeof(*local->instance.record));
         kernel_local_instance_destroy(local);
-        host_memory_unmap(shared, sizeof(*shared));
+        if (!jobs || !jobs->local_shared) host_memory_unmap(shared, sizeof(*shared));
         return error;
     }
     local->processes.self = pid;

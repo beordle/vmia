@@ -64,18 +64,52 @@ static void *fs_shard_loop(void *argument) {
     return NULL;
 }
 
+// Only the service loop attaches channels. Start a shard on its first
+// attachment, before publishing the fd. Failed starts leave the channel
+// with the caller, which can still try another shard or the direct list.
+static int fs_shard_start(InstanceFsShard *shard, const Rootfs *root, int gui_host) {
+    if (pthread_mutex_init(&shard->lock, NULL)) return -1;
+    shard->root = root;
+    if (pipe(shard->wake) == 0) {
+        sigset_t all, saved;
+        sigfillset(&all);
+        if (!fcntl(shard->wake[0], F_SETFD, FD_CLOEXEC) && !fcntl(shard->wake[1], F_SETFD, FD_CLOEXEC) &&
+            !fcntl(shard->wake[0], F_SETFL, O_NONBLOCK) && !pthread_sigmask(SIG_SETMASK, &all, &saved)) {
+            // Match the priority of the GUI thread waiting for a direct reply.
+            pthread_attr_t attr;
+            int have_attr = gui_host && pthread_attr_init(&attr) == 0;
+            if (have_attr) (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+            int error = pthread_create(&shard->thread, have_attr ? &attr : NULL, fs_shard_loop, shard);
+            if (have_attr) pthread_attr_destroy(&attr);
+            pthread_sigmask(SIG_SETMASK, &saved, NULL);
+            if (!error) {
+                shard->started = 1;
+                return 0;
+            }
+        }
+        close(shard->wake[0]);
+        close(shard->wake[1]);
+        shard->wake[0] = shard->wake[1] = -1;
+    }
+    pthread_mutex_destroy(&shard->lock);
+    return -1;
+}
+
+static void fs_shard_wake(InstanceFsShard *shard) {
+    char byte = 1;
+    while (write(shard->wake[1], &byte, 1) < 0 && errno == EINTR) {}
+}
+
 static int fs_shard_attach(InstanceService *service, int fd) {
     for (size_t tries = 0; tries < INSTANCE_FS_SHARDS; ++tries) {
         InstanceFsShard *shard = &service->shards[(service->next_shard++) % INSTANCE_FS_SHARDS];
-        if (!shard->started) continue;
+        if (!shard->started && fs_shard_start(shard, &service->root, service->gui_host)) continue;
         pthread_mutex_lock(&shard->lock);
         int ok = !shard->stop && shard->pending_count < INSTANCE_SHARD_LIMIT;
         if (ok) shard->pending[shard->pending_count++] = fd;
         pthread_mutex_unlock(&shard->lock);
         if (ok) {
-            char byte = 1;
-            ssize_t ignored = write(shard->wake[1], &byte, 1);
-            (void)ignored;
+            fs_shard_wake(shard);
             return 1;
         }
     }
@@ -84,7 +118,7 @@ static int fs_shard_attach(InstanceService *service, int fd) {
 
 int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, const char *scratch,
                           const HostSerialConfig *serial, const char *egress, int gui_host) {
-    *service = (InstanceService){.jobs = {.events = -1, .shared_fd = -1, .record_fd = -1}, .broker = {-1, -1}, .stop = {-1, -1}};
+    *service = (InstanceService){.gui_host = gui_host, .jobs = {.events = -1, .shared_fd = -1, .record_fd = -1}, .broker = {-1, -1}, .stop = {-1, -1}};
     for (size_t i = 0; i < INSTANCE_FS_SHARDS; ++i) {
         service->shards[i].wake[0] = -1;
         service->shards[i].wake[1] = -1;
@@ -97,47 +131,27 @@ int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, 
         if (fcntl(service->broker[end], F_SETFD, FD_CLOEXEC)) error = errno;
     if (!error) {
         umask(0);
-        sigset_t all, saved;
-        sigfillset(&all);
-        pthread_sigmask(SIG_SETMASK, &all, &saved);
-        // A host GUI main thread blocks on each direct reply. Give its file
-        // servers a user-initiated QoS only for this kind of instance.
         if (gui_host) darwin_gui_application_role();
-        pthread_attr_t attr;
-        int have_attr = gui_host && pthread_attr_init(&attr) == 0;
-        if (have_attr) (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
-        for (size_t i = 0; i < INSTANCE_FS_SHARDS; ++i) {
-            InstanceFsShard *shard = &service->shards[i];
-            shard->root = &service->root;
-            pthread_mutex_init(&shard->lock, NULL);
-            if (pipe(shard->wake) == 0) {
-                fcntl(shard->wake[0], F_SETFD, FD_CLOEXEC);
-                fcntl(shard->wake[1], F_SETFD, FD_CLOEXEC);
-                fcntl(shard->wake[0], F_SETFL, O_NONBLOCK);
-                if (pthread_create(&shard->thread, have_attr ? &attr : NULL, fs_shard_loop, shard) == 0)
-                    shard->started = 1;
-            }
-        }
-        if (have_attr) pthread_attr_destroy(&attr);
-        pthread_sigmask(SIG_SETMASK, &saved, NULL);
     }
     if (error) instance_service_destroy(service);
     return error;
 }
 
 void instance_service_destroy(InstanceService *service) {
+    // Wake all active shards before waiting for any one of them.
     for (size_t i = 0; i < INSTANCE_FS_SHARDS; ++i) {
         InstanceFsShard *shard = &service->shards[i];
-        if (shard->started) {
-            pthread_mutex_lock(&shard->lock);
-            shard->stop = 1;
-            pthread_mutex_unlock(&shard->lock);
-            char byte = 1;
-            ssize_t ignored = write(shard->wake[1], &byte, 1);
-            (void)ignored;
-            pthread_join(shard->thread, NULL);
-            shard->started = 0;
-        }
+        if (!shard->started) continue;
+        pthread_mutex_lock(&shard->lock);
+        shard->stop = 1;
+        pthread_mutex_unlock(&shard->lock);
+        fs_shard_wake(shard);
+    }
+    for (size_t i = 0; i < INSTANCE_FS_SHARDS; ++i) {
+        InstanceFsShard *shard = &service->shards[i];
+        if (!shard->started) continue;
+        pthread_join(shard->thread, NULL);
+        shard->started = 0;
         for (size_t j = 0; j < shard->pending_count; ++j) close(shard->pending[j]);
         shard->pending_count = 0;
         if (shard->wake[0] >= 0) close(shard->wake[0]);

@@ -5,6 +5,7 @@
 #include <stdatomic.h>
 #include "../../core/guest.h"
 #include "core/task/inprocess.h"
+#include "core/task/darwin_syscall.h"
 #include "core/task/program.h"
 #include "core/task/task.h"
 #include "core/event/futex.h"
@@ -147,8 +148,16 @@ typedef struct {
     const char *const *publish;
     size_t publish_count;
     int gui_host;
+    const DarwinHost *mach; // NULL for ELF-only workers.
+    struct InstanceJobs *local_jobs; // only for the embedded service, never received over IPC
 } DarwinGuestSettings;
-void darwin_guest_set_settings(const DarwinGuestSettings *settings);
+const DarwinHost *darwin_guest_mach_host(void);
+struct InstanceJobs *darwin_guest_local_jobs(void);
+// Once the embedded root has joined, quiesce observers before releasing
+// the guest address space, then detach before destroying the service.
+void darwin_guest_stop_relays(void);
+void darwin_guest_detach_local(void);
+void darwin_guest_set_settings(DarwinGuestSettings *settings);
 int darwin_guest_host_display(void);
 int32_t darwin_guest_display_session(void);
 // The guest's terminal sent `signal` (a Linux signal: SIGWINCH as its size changed, SIGINT for a

@@ -69,6 +69,37 @@ static void check_requeue(void) {
 static KernelProcess process;
 static KernelTask task = {.process = &process};
 
+// A mismatch can finish before the bucket lock. A match or a request
+// needing validation must still go through normal dispatch.
+static void check_fast_wait(void) {
+    process.memory = &memory;
+    kernel_locks_init(&process.locks);
+    uint64_t args[6] = {(uintptr_t)&words[0], KERNEL_FUTEX_WAIT | FUTEX_PRIVATE, 4};
+    int64_t value = 0;
+    CHECK(kernel_futex_try_mismatch(&table, &task, args, &value));
+    CHECK_EQ(value, -LINUX_EAGAIN);
+    CHECK_EQ(task.locks_held, 0);
+    args[2] = words[0];
+    CHECK(!kernel_futex_try_mismatch(&table, &task, args, &value));
+    args[2] = 4;
+    args[3] = (uintptr_t)guest.timeout;
+    CHECK(!kernel_futex_try_mismatch(&table, &task, args, &value));
+    args[3] = 0;
+    args[1] = KERNEL_FUTEX_WAIT;
+    CHECK(!kernel_futex_try_mismatch(&table, &task, args, &value));
+    args[1] = KERNEL_FUTEX_WAIT_BITSET | FUTEX_PRIVATE;
+    CHECK(!kernel_futex_try_mismatch(&table, &task, args, &value));
+    args[5] = 1;
+    CHECK(kernel_futex_try_mismatch(&table, &task, args, &value));
+    kernel_lock_acquire(&task, KSYS_LOCK_MM_READ);
+    CHECK(!kernel_futex_try_mismatch(&table, &task, args, &value));
+    CHECK_EQ(task.locks_held, KERNEL_HELD_MM_READ);
+    kernel_lock_release(&task);
+    args[0] = (uintptr_t)(&guest + 1);
+    CHECK(!kernel_futex_try_mismatch(&table, &task, args, &value));
+    CHECK_EQ(task.locks_held, 0);
+}
+
 // Waits on words[1] as the guest thread `task`, which a signal interrupts.
 static void *interruptible_waiter(void *arg) {
     (void)arg;
@@ -296,6 +327,7 @@ int main(void) {
 
     // The value check happens before sleeping.
     words[0] = 5;
+    check_fast_wait();
     CHECK_EQ(futex(&words[0], KERNEL_FUTEX_WAIT, 4, NULL), -LINUX_EAGAIN);
     // Unaligned or unmapped addresses fault.
     CHECK_EQ(futex((uint32_t *)((char *)&words[0] + 1), KERNEL_FUTEX_WAIT, 0, NULL), -LINUX_EINVAL);

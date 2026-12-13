@@ -83,6 +83,20 @@ _Static_assert(offsetof(AArch64ShadowPage, generation) == FN_PAGE_GEN, "FN_PAGE_
 _Static_assert(offsetof(AArch64ShadowPage, lookup_gen) == FN_PAGE_LOOKUP_GEN, "FN_PAGE_LOOKUP_GEN");
 _Static_assert(offsetof(AArch64ShadowPage, immutable) == FN_PAGE_IMMUTABLE, "FN_PAGE_IMMUTABLE");
 
+// Hints local to one dispatch thread. Only a matching published generation
+// makes the saved operation address usable again.
+typedef struct {
+    uint64_t pc, generation;
+    uintptr_t op;
+} AArch64ThreadedTarget;
+
+enum { FN_THREADED_RETURNS = 8 };
+typedef struct {
+    uint64_t generation;
+    unsigned top;
+    AArch64ThreadedTarget returns[FN_THREADED_RETURNS];
+} AArch64ThreadedCache;
+
 // The guest's registers while its thread runs in the threaded tier (arch/aarch64/threaded.h), not
 // in the host's: x[31] reads as zero, sp as saved_sp (the host address of the guest's stack in a
 // window), nzcv as saved_nzcv. A thread's registers are here while `active`, and in saved_x and
@@ -100,6 +114,9 @@ typedef struct {
     unsigned monitor_size;
     uint64_t monitor_value[2];
     int active;
+    // A host kick may arrive inside a gadget. Consume it at the next dispatch boundary.
+    _Atomic int interrupt_pending;
+    AArch64ThreadedCache cache;
 } AArch64ThreadedRegs;
 
 typedef struct AArch64ThreadState {
@@ -282,6 +299,9 @@ typedef struct {
     // translated: the code of a page without it is the same, word for word.
     int window;
     unsigned window_shift;
+    // Threaded tier only. The source is also readable as private data
+    // for the lifetime of this publication. Never implies another unit.
+    int fold_literals;
 } AArch64TranslateRequest;
 
 // A direct branch out of a page translated ahead of time: the B at branch_offset bytes from the
@@ -326,6 +346,7 @@ uintptr_t aarch64_shadow_resolve_direct(AArch64ThreadState *state, uintptr_t pat
 // An inline target site whose entry word is at `site` went to guest_pc, not its first target
 // (FN_BANK_LEARN): the engine learns or counts it (aarch64_inline_site_learn).
 uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *state, uintptr_t site, uint64_t guest_pc);
+uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t guest_pc);
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *state, uint64_t next_pc);
 uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind);
 

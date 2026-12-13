@@ -1177,6 +1177,52 @@ tasks:
       xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$PACK" --state "$STATE" -- /bin/busybox cat /etc/alpine-release | grep -qx '3.21.3'
       xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$PACK" --state "$STATE" -- /bin/busybox sh -c 'ls / | wc -l && echo IOS_FORK_OK' | grep -q '^IOS_FORK_OK$'
       xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$PACK" --state "$STATE" -- /usr/bin/threads_test | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+      # The exited callback must follow the last buffer of each stream.
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$PACK" --state "$STATE" -- /bin/busybox sh -c \
+        'printf "%065536dEND" 1; printf "%065536dERR" 2 >&2' >"$STATE/out" 2>"$STATE/err"
+      printf "%065536dEND" 1 | cmp - "$STATE/out"
+      printf "%065536dERR" 2 | cmp - "$STATE/err"
+      mkdir "$STATE/threads"
+      zig cc -target aarch64-linux-musl -mcpu=baseline -O2 -static -pthread -Wl,-z,max-page-size=16384 \
+        tests/elf-runtime/fixtures/signal_thread.c -o "$STATE/threads/signal_thread"
+      zig cc -target aarch64-linux-musl -mcpu=baseline -mno-outline-atomics -O2 -static -pthread \
+        -Wl,-z,max-page-size=16384 tests/ios/thread_contention.c -o "$STATE/threads/contention"
+      zig cc -target aarch64-linux-musl -mcpu=baseline -O2 -nostdlib -ffreestanding -fno-stack-protector \
+        -static -Wl,-z,max-page-size=16384 tests/elf-runtime/fixtures/seccomp_filter.c -o "$STATE/threads/seccomp"
+      zig cc -target aarch64-linux-musl -mcpu=baseline -mno-outline-atomics -O2 -static -pthread \
+        -Wl,-z,max-page-size=16384 tests/ios/dispatch.c -o "$STATE/threads/dispatch"
+      zig cc -target aarch64-linux-musl -mcpu=baseline -mno-outline-atomics -O2 -static -pthread \
+        -Wl,-z,max-page-size=16384 tests/ios/fusion.c -o "$STATE/threads/fusion"
+      for probe in atomic_pair blocks memory bulk scan strcmp loops; do
+        zig cc -target aarch64-linux-musl -mcpu=baseline -mno-outline-atomics -O2 -static -pthread \
+          -Wl,-z,max-page-size=16384 "tests/ios/$probe.c" -o "$STATE/threads/$probe"
+      done
+      mkdir -p "$STATE/threads/lib"
+      cp -L "$ROOT/lib/ld-musl-aarch64.so.1" "$STATE/threads/lib/"
+      zig cc -target aarch64-linux-musl -mcpu=baseline -mno-outline-atomics -O2 -dynamic -pthread \
+        -DVMIA_BULK_DYNAMIC -Wl,-z,max-page-size=16384 tests/ios/bulk.c -o "$STATE/threads/bulk_dynamic"
+      zig cc -target aarch64-linux-musl -mcpu=baseline -mno-outline-atomics -O2 -dynamic -pthread \
+        -DVMIA_SCAN_DYNAMIC -Wl,-z,max-page-size=16384 tests/ios/scan.c -o "$STATE/threads/scan_dynamic"
+      zig cc -target aarch64-linux-musl -mcpu=baseline -mno-outline-atomics -O2 -dynamic -pthread \
+        -DVMIA_STRCMP_DYNAMIC -Wl,-z,max-page-size=16384 tests/ios/strcmp.c -o "$STATE/threads/strcmp_dynamic"
+      zig cc -target aarch64-linux-musl -mcpu=baseline -mno-outline-atomics -O2 -dynamic -pthread \
+        -DVMIA_LOOPS_DYNAMIC -Wl,-z,max-page-size=16384 tests/ios/loops.c -o "$STATE/threads/loops_dynamic"
+      for probe in contention seccomp dispatch fusion atomic_pair blocks memory bulk bulk_dynamic scan scan_dynamic strcmp strcmp_dynamic loops loops_dynamic; do
+        xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$STATE/threads" --state "$STATE" -- "/$probe"
+      done
+      xcrun simctl spawn "$UDID" "$BIN" --lifecycle --threaded --root "$ROOT" --state "$STATE" -- /bin/busybox true
+      # Reap guest pthreads repeatedly while the same shell keeps running.
+      mkdir -p "$STATE/threads/bin"
+      cp -L "$ROOT/bin/busybox" "$STATE/threads/bin/"
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$STATE/threads" --state "$STATE" -- \
+        /bin/busybox sh -ec 'for i in 1 2 3 4; do /memory; /atomic_pair; /contention; done'
+      for mode in cpu futex pending; do
+        xcrun simctl spawn "$UDID" "$BIN" --threaded --root "$STATE/threads" --state "$STATE" -- /signal_thread "$mode"
+      done
+      xcrun simctl spawn "$UDID" "$BIN" --threaded --trace proc --root "$STATE/threads" --state "$STATE" \
+        -- /signal_thread pending >"$STATE/identity.log" 2>&1
+      grep -q 'getpid(#172)' "$STATE/identity.log"
+      grep -q 'gettid(#178)' "$STATE/identity.log"
       OUT="$(xcrun simctl spawn "$UDID" "$BIN" --tty --threaded --root "$PACK" --state "$STATE" -- /bin/busybox sh -c 'test -t 0 && test -t 1 && stty size && test -c /dev/ptmx && test -d /dev/pts && echo IOS_PTY_OK' | tr -d '\r')"
       echo "$OUT" | grep -qx '30 100'
       echo "$OUT" | grep -qx 'IOS_PTY_OK'
@@ -1198,6 +1244,20 @@ tasks:
       - 'runtime/core/tty/**/*'
       - 'runtime/host/darwin/**/*'
       - 'tests/ios/smoke.c'
+      - 'tests/ios/thread_contention.c'
+      - 'tests/ios/dispatch.c'
+      - 'tests/ios/fusion.c'
+      - 'tests/ios/atomic_pair.c'
+      - 'tests/ios/blocks.c'
+      - 'tests/ios/memory.c'
+      - 'tests/ios/bulk.c'
+      - 'tests/ios/scan.c'
+      - 'tests/ios/strcmp.c'
+      - 'tests/ios/loops.c'
+      - 'tests/elf-runtime/fixtures/seccomp_filter.c'
+      - 'tests/elf-runtime/fixtures/signal_thread.c'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/engine/shadow/**/*'
 
   live-snapshot-multiprocess:
     script: |

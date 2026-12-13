@@ -27,7 +27,8 @@
 # G  macOS's vmia links, AArch64 and x86-64 for Rosetta, each also its instances' worker (zig;
 #    unsigned, catches missing symbols but those of the frameworks zig has no SDK for); the iOS
 #    worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
-#    library, and its files link for aarch64-macos with a caller of its interface (check_ios)
+#    library, and its files link for aarch64-macos with a caller of its interface (check_ios). Build the
+#    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64.
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
@@ -302,6 +303,17 @@ runtime/tools/trace_report.py       I
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/darwin_*             BG
 runtime/worker/ios_*                G
+tests/ios/thread_contention.c       G
+tests/ios/dispatch.c                G
+tests/ios/fusion.c                  G
+tests/ios/smoke.c                   G
+tests/ios/atomic_pair.c             G
+tests/ios/blocks.c                  G
+tests/ios/memory.c                  G
+tests/ios/bulk.c                    G
+tests/ios/scan.c                    G
+tests/ios/strcmp.c                  G
+tests/ios/loops.c                   G
 runtime/tools/build_macos.sh                    BGI
 runtime/tools/build_macos_rosetta.sh      G
 runtime/display/*                   B
@@ -569,6 +581,22 @@ cannot assemble $assembly"
 check_ios() {
     dir="$out/G/ios"
     mkdir -p "$dir"
+    # The simulator harness checks callback order and exit status.
+    "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" "$@" \
+        -c "$runtime/../tests/ios/smoke.c" -o "$dir/ios_smoke.o" || return 1
+    # live-ios-sim runs the same guests inside the threaded worker.
+    for probe in thread_contention dispatch fusion atomic_pair blocks memory bulk scan strcmp loops; do
+        "$zig" cc -target aarch64-linux-musl -mcpu=baseline -mno-outline-atomics -O2 -static -pthread \
+            -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 "$runtime/../tests/ios/$probe.c" \
+            -o "$dir/$probe" || return 1
+    done
+    if [ "$(uname -s)-$(uname -m)" = Linux-aarch64 ]; then
+        for probe in thread_contention dispatch fusion atomic_pair blocks memory bulk scan strcmp loops; do
+            "$dir/$probe" || return 1
+        done
+    else
+        echo "    SKIP native thread and no-JIT tests (needs Linux AArch64)"
+    fi
     files=$(runtime_target_sources "$runtime" ios-aarch64-worker)
     cflags=$(runtime_target_cflags "$runtime" ios-aarch64-worker)
     if [ -n "${IOS_SDK:-}" ]; then

@@ -2,6 +2,7 @@
 #define ELF_RUNTIME_INSTANCE_JOBS_H
 
 #include "core/instance/process_table.h"
+#include "core/instance/instance.h"
 #include "core/instance/broker.h"
 #include "core/net/dialer.h"
 #include "instance_control.h"
@@ -9,6 +10,7 @@
 #include "tty_mode.h"
 #include "vp_store.h"
 #include <sys/types.h>
+#include <pthread.h>
 
 enum { INSTANCE_JOB_MAGIC = 0x33464c45 };
 // What a worker asks the supervisor (JobRequest.operation): what the sandboxed worker cannot do
@@ -59,10 +61,13 @@ typedef struct InstanceJobs {
     KernelProcessTable table;
     DarwinVPStore vp_store; // supervisor only, borrowed upper for boot-darwin
     int events;
+    int (*start_gpu_server)(int fd); // Optional local Metal service supplied by the macOS launcher.
     int gpu_channel; // borrowed from the private supervisor, zero for a local service
     unsigned calendar_port[2]; // distinct receive rights for CHANGE and SET
     int record_fd;
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
+    KernelInstanceShared *local_shared; // owned anonymous backing for an in-process service
+    pthread_t local_relay; // joined by the worker before the service releases the mapping
     KernelBrokerHolds *holds;
     InstanceExitWatch *exit_watches;
     unsigned exit_watch_count;

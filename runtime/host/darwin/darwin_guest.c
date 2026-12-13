@@ -12,7 +12,6 @@
 #include "darwin_guest.h"
 #include "gui_qos.h"
 #include "core/task/darwin_syscall.h"
-#include "guest_primitives.h"
 #include "window_memory.h"
 #include "darwin_file.h"
 #include "fixed_native.h"
@@ -61,7 +60,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include "darwin_vm.h"
 #include <sys/event.h>
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -108,6 +107,7 @@ typedef struct DarwinGuestProcess {
     // The thread that relays its signals (relay_signals), until `relay_stop`.
     pthread_t relay;
     int relay_started;
+    int exit_ran;
     _Atomic int relay_stop;
     struct DarwinGuestProcess *next; // the host process's processes, under threads_lock
 } DarwinGuestProcess;
@@ -164,9 +164,13 @@ static KernelLocalInstance shared_instance;
 static KernelEgressConfig darwin_egress;
 
 // What the worker gives (darwin_guest_set_settings), or NULL: its own streams, a direct network.
-static const DarwinGuestSettings *given;
+static DarwinGuestSettings *given;
 
-void darwin_guest_set_settings(const DarwinGuestSettings *settings) {
+InstanceJobs *darwin_guest_local_jobs(void) { return given ? given->local_jobs : NULL; }
+
+const DarwinHost *darwin_guest_mach_host(void) { return given ? given->mach : NULL; }
+
+void darwin_guest_set_settings(DarwinGuestSettings *settings) {
     given = settings;
     if (darwin_guest_host_display()) darwin_gui_application_role();
 }
@@ -482,9 +486,14 @@ static void default_action(int signal) {
 
 static void interrupt_task(KernelTask *target) { darwin_guest_kick((DarwinGuestThread *)target); }
 
-// HostProc.end_alone: a guest process of the host process other than the root ends alone
-// (kernel_inprocess_end_signal).
+// A relay can deliver a fatal signal while holding the signal lock. In an app,
+// pthread_exit on the relay would strand that lock. Let the guest threads
+// unwind instead, including the root when the app stops the instance.
 static int end_alone(KernelProcess *process, int signal) {
+    if (process == &root.process && !darwin_host_abilities()->owns_process) {
+        kernel_process_end_request(process, signal);
+        return 1;
+    }
     return inprocess ? kernel_inprocess_end_signal(inprocess, &owner_of(process)->process, signal) : 0;
 }
 
@@ -560,13 +569,13 @@ int darwin_guest_create_host_thread(pthread_t *thread, void *(*start)(void *), v
     return error;
 }
 
-// The relay of the root runs as long as the host process does; another process's is joined as the
-// process goes (stop_relay).
+// Only a standalone worker can leave the root relay to process exit.
 static int start_relay(DarwinGuestProcess *self) {
     atomic_store_explicit(&self->relay_stop, 0, memory_order_relaxed);
     int error = darwin_guest_create_host_thread(&self->relay, relay_signals, self);
-    if (!error && self == &root) pthread_detach(self->relay);
-    self->relay_started = !error && self != &root;
+    int detached = self == &root && !darwin_guest_local_jobs();
+    if (!error && detached) pthread_detach(self->relay);
+    self->relay_started = !error && !detached;
     return error;
 }
 
@@ -577,6 +586,33 @@ static void stop_relay(DarwinGuestProcess *self) {
     __ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, &self->process.signal_events, 0);
     pthread_join(self->relay, NULL);
     self->relay_started = 0;
+}
+
+// The embedding application outlives its worker. Stop both relays while
+// the service can still answer a pending broker call.
+void darwin_guest_stop_relays(void) {
+    InstanceJobs *jobs = darwin_guest_local_jobs();
+    if (!jobs) return;
+    stop_relay(&root);
+    if (jobs->local_relay) {
+        kernel_wake_stop_relay(&shared_instance.wake);
+        pthread_join(jobs->local_relay, NULL);
+        jobs->local_relay = NULL;
+    }
+}
+
+void darwin_guest_detach_local(void) {
+    if (!darwin_guest_local_jobs()) return;
+    if (root.process.instance == &shared_instance.instance) {
+        guest_fd_table_close_all(&root.files);
+        kernel_builtin_set_executable(&mounts.vfs, NULL);
+        kernel_files_release(&root.kernel_files);
+        darwin_instance_shared_detach(&shared_instance);
+        root.process.instance = NULL;
+    }
+    root.threads = NULL;
+    root.process.tasks = NULL;
+    given = NULL;
 }
 
 // The guest starts with the signals ignored that the host ignored, as after execve.
@@ -696,9 +732,11 @@ static void measure_platform_code(KernelProgram *program) {
 }
 
 static int prepare_program(KernelFiles *files, KernelProgram *program) {
+    const DarwinHost *mach = darwin_guest_mach_host();
+    if (!mach) return kernel_program_prepare(files, root.process.machine, program);
     int error = kernel_program_prepare_darwin(files, program);
 #if defined(__aarch64__)
-    if (!error && program->exec.file && darwin_host_immutable_code(guest_file_resource(program->exec.file)))
+    if (!error && program->exec.file && mach->immutable_code && mach->immutable_code(guest_file_resource(program->exec.file)))
         kernel_program_verify_darwin_signer(program);
 #endif
     if (!error && task.boot_code.verified && system_root_file(program->exec.file) &&
@@ -903,7 +941,10 @@ static int install_standard_streams(void) {
         if (host < 0 || fcntl(host, F_GETFD) < 0) continue;
         GuestFdResource stream;
         int error = darwin_standard_file(host, fd, &stream);
-        if (error || guest_fd_install(&root.files, fd, stream, 0) < 0) return -1;
+        if (error) return -1;
+        // guest_fd_install consumes the resource even when installation fails.
+        if (darwin_guest_local_jobs()) given->streams[fd] = -1;
+        if (guest_fd_install(&root.files, fd, stream, 0) < 0) return -1;
     }
     return 0;
 }
@@ -914,6 +955,7 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
     host_system.task = engine->task ? engine->task : &darwin_guest_task;
     root.process = (KernelProcess){.machine = engine->machine, .abi = engine->abi, .host = &host_system,
                                    .memory = memory, .files = &root.kernel_files, .sockets = &root.sockets};
+    root.exit_ran = 0;
     root.memory = memory;
     root.space = space;
     task.broker = broker;
@@ -2351,8 +2393,7 @@ static int64_t fork_inline_exec(KernelTask *caller, KernelFiles *files, int *ins
 void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&root.process, 0, signal); }
 
 static void darwin_guest_on_exit_locked(int status, int signal_lock_held) {
-    static int exit_ran = 0;
-    if (__atomic_exchange_n(&exit_ran, 1, __ATOMIC_ACQ_REL)) return;
+    if (__atomic_exchange_n(&root.exit_ran, 1, __ATOMIC_ACQ_REL)) return;
     // Mark all sibling threads exiting before tearing down Mach ports, so any thread woken
     // from mach_msg_receive with MACH_RECEIVE_PORT_DIED exits cleanly instead of returning
     // to userspace and trapping (e.g. CFRunLoop BRK turning clean exit(0) into SIGTRAP).
@@ -2363,10 +2404,11 @@ static void darwin_guest_on_exit_locked(int status, int signal_lock_held) {
     kernel_wake_service_arm(&shared_instance.wake, 0);
     stop_relay(&root);
 #if defined(__aarch64__)
-    if (darwin_host_abilities()->owns_process)
-        kernel_darwin_worker_exit(&root.process, &darwin_guest_primitives);
-    else
-        kernel_darwin_reset(&root.process.darwin, &darwin_guest_primitives, 0);
+    const DarwinHost *mach = darwin_guest_mach_host();
+    if (mach && darwin_host_abilities()->owns_process)
+        kernel_darwin_worker_exit(&root.process, mach);
+    else if (mach)
+        kernel_darwin_reset(&root.process.darwin, mach, 0);
 #endif
     int held_signal = signal_lock_held ||
                       (kernel_current && kernel_current->process == &root.process &&

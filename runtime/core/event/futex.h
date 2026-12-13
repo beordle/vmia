@@ -184,6 +184,11 @@ void kernel_futex_share(KernelFutexTable *table, KernelFutexShared *shared);
 void kernel_futex_table_words(KernelFutexWords *words, KernelFutexTable *table, const KernelFutexHooks *hooks,
                               int interruptible);
 
+// A native thread with saved registers can finish an unobserved private wait
+// without leaving guest execution if the word already differs. Zero: dispatch normally.
+int kernel_futex_try_mismatch(const KernelFutexTable *table, struct KernelTask *task,
+                              const uint64_t args[6], int64_t *value);
+
 // futex(2) for thread `tid`. FUTEX_WAIT and FUTEX_WAIT_BITSET sleep interruptibly: a signal the
 // calling thread (kernel_current) can take ends them with -LINUX_EINTR, also one that
 // kernel_task_interrupt announces from another thread. The PI commands are kernel_futex_pi's over

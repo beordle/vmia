@@ -84,7 +84,7 @@ static int host_validate_library(const GuestMemory *memory, int guest_fd, uint64
     return error;
 }
 
-int darwin_host_immutable_code(const GuestFdResource *file) {
+static int darwin_host_immutable_code(const GuestFdResource *file) {
     int fd = darwin_file_mappable(file);
     struct statfs fs;
     return fd >= 0 && !fstatfs(fd, &fs) && (fs.f_flags & MNT_RDONLY);

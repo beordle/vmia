@@ -183,7 +183,7 @@ macOS 的 `worker_spawn` 在调用 `posix_spawn` 时把缺失的宿主标准流�
 - 两个 AArch64 worker 共用的部分（引擎在内核层眼中的样子、进程内操作、第一个程序）移到了 `host/darwin/aarch64_guest.{h,c}`；macOS worker 只剩它自己的：supervisor 给的描述符、从环境读的设置、窗口和宿主 fork 的选择、快照。
 - 给外壳的 C 接口（`worker/ios_aarch64.h`；`runtime/` 里没有 Objective-C 或 Swift）：`vmia_ios_start`（RunSpec 加回调，第一个程序装好后返回）、`vmia_ios_write`、`vmia_ios_close_input`、`vmia_ios_set_terminal_size`（`TIOCSWINSZ` 加 `SIGWINCH`，经 `darwin_guest_terminal_signal`）、`vmia_ios_signal`、`vmia_ios_stop`（SIGKILL）、`vmia_ios_wait`；输出和结束经 `VmiaIosCallbacks`。
 - 从 RunSpec 取：`--root`（只读与否）、`--upper`、`-v`（与 macOS 同一张挂载表，31-cli.md"挂载"）、`-w`、程序和参数、`-e`（没有调用者的环境可传；有终端时给 `TERM`）、`--user`、`--egress`、`--dns`、`--tty`、`state_dir`（容器里的短路径）。拒绝其余（`--cpu`、快照、`-p`、显示、音频、串口、`--trace`、`--debug`、`--name`），各有一句原因。
-- 代码生成：能力按探测。设备上没有 `MAP_JIT`，引擎走线程化层（32 号文档 M1）；它还没有安全点和快照（M2），速度是 M1 的通用 gadget（M3 之前）。模拟器里 `MAP_JIT` 可能可用，那时走今天的 JIT。
+- 代码生成：能力按探测。设备上没有 `MAP_JIT`，引擎走线程化层（32 号文档 M1）；安全点、快照恢复和跨单元分派的进展见 32 号文档 M2。模拟器里 `MAP_JIT` 可能可用，那时走今天的 JIT。
 
 ### Darwin 的锁
 
@@ -351,9 +351,20 @@ Darwin 文件操作中的 `chdir`（5）从操作记录偏移 8 读取路径，`
 
 ### 6.4.4 验证了什么、没验证什么
 
-- **编译**：检查 G 把 `ios-aarch64-worker` 的每个文件用 `zig cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror` 编译。zig 不带 iOS SDK（`-target aarch64-ios` 连 `stdio.h` 都找不到）：G 用 zig 自带的 Darwin（macOS）头文件（zig 0.15 的 `lib/libc/include/any-macos-any`，更新的版本叫 `any-darwin-any`，G 取存在的那个）加 `tools/macos-sdk-stubs`，目标是 `aarch64-ios.18.0`，所以头文件里的 iOS 可用性标注按 18.0 生效（`pthread_jit_write_protect_np` 就是这样发现的），目标文件的 `LC_BUILD_VERSION` 是 iOS（platform 2，最低 18.0）。最低版本写在目标里，不随 zig 的默认值变：zig 0.15.2 的默认值更低，`mkfifoat`（iOS 16）会因此报错。没有用"`-target aarch64-macos` 加一个宏"的退路。全部目标文件归档成 `libvmia-ios.a`。设了 `IOS_SDK` 时改用真的 SDK（这里没有，**没有跑过**）。
+- **编译**：检查 G 把 `ios-aarch64-worker` 的每个文件用 `zig cc -target aarch64-ios -std=c11 -O2 -Wall -Wextra -Werror` 编译。zig 不带 iOS SDK（`-target aarch64-ios` 连 `stdio.h` 都找不到）：G 用 zig 自带的 Darwin（macOS）头文件（zig 0.15 的 `lib/libc/include/any-macos-any`，更新的版本叫 `any-darwin-any`，G 取存在的那个）加 `tools/macos-sdk-stubs`，目标是 `aarch64-ios.18.0`，所以头文件里的 iOS 可用性标注按 18.0 生效（`pthread_jit_write_protect_np` 就是这样发现的），目标文件的 `LC_BUILD_VERSION` 是 iOS（platform 2，最低 18.0）。最低版本写在目标里，不随 zig 的默认值变：zig 0.15.2 的默认值更低，`mkfifoat`（iOS 16）会因此报错。没有用"`-target aarch64-macos` 加一个宏"的退路。全部目标文件归档成 `libvmia-ios.a`。设了 `IOS_SDK` 时改用真的 SDK。
 - **链接**：zig 没有 iOS 的 libSystem，不能链接 iOS 可执行文件。G 把同一组文件加一个调用接口每个函数的 `main` 链接成 aarch64-macos 的可执行文件，证明库里不缺运行时自己的符号（不证明 iOS 的 libSystem 有库要的每个符号）。
-- **没有运行**：iOS 设备、模拟器、Mac 上都没有跑过任何一行。
+- **iOS SDK 实验**（2026-12-13）。用 Xcode 的 iphoneos 和 iphonesimulator 26.1 SDK 从源码打包 ARM64 XCFramework，并分别链接 `tests/ios/smoke.c`。只在模拟器上运行。Darwin worker 用 `DarwinGuestSettings.mach` 提供 Mach-O 所需的宿主操作，实例服务按需接入 GPU 服务。iOS 只装载 Linux ELF，保留自己的 GLES 后端。
+- **线程**。guest 的线程各有宿主 pthread。no-JIT 执行时，在回跳和跨单元查找处响应线程中断（见 32 号文档 M2）。模拟器验证了四线程计数、TLS、join、定向信号、futex 和进程内 fork。嵌入式线程化引擎实验采用 pthread 默认互斥策略，仍由同一把锁保护引擎。其他宿主保留原策略。真机吞吐、等待时间和长期公平性待测。
+- **文件服务线程按需启动**。Darwin 的实例服务循环串行接收文件通道。轮到某一分片的第一条通道时先初始化锁、唤醒管道和屏蔽信号的服务线程，成功后才交付描述符。创建失败时释放本次资源，依次尝试其他分片及原有直接服务队列。实例停止后先唤醒全部已启动分片，再逐一等待并关闭资源。guest 线程与宿主 pthread 的一一映射不变。检查 G 和 live-ios-sim 的 thread_contention.c 增加了四线程并发打开和读取。模拟器另分段测量启动、执行、退出、共享文件关闭，整个同步清理仍计入 SDK 耗时。未在 iOS 真机或独立 macOS 监督进程上验证。
+- **进程内实例的共享内存**。宿主不能创建进程且不独占宿主进程时，InstanceJobs 为每个实例创建一份新的匿名共享映射。服务与 worker 通过本进程的启动设置借用它，JOB_INSTANCE_SHARE 仍校验成员并返回 PID 和恢复状态，通道上不传地址。匿名映射失败或有独立监督进程时沿用文件描述符传递与按次映射。不会跨实例重用内容。此处只处理实例共享记录，guest 自己的共享文件与页表语义不变。
+- **嵌入式实例的销毁**。主线程与输出线程退出后，停止信号和唤醒转发线程。唤醒线程先读取通知字再看停止标记，通知字改变可避免遗漏并发停止。停止请求不依赖已经退出的 guest PID。文件服务保持到回调退出、释放描述符和分离本地视图之后，最后由服务同步解除映射。文件请求直连的 pthread 键和初始化状态属于宿主进程，键值只持有调用线程的连接，线程退出自动关闭。启动失败与正常退出共用释放逻辑。live-ios-sim 的 smoke --lifecycle 在同一进程交替启动不存在的 ELF 与有效命令，检查描述符数量。另用强制匿名映射失败的独立测试构建验证文件回退。未在真机和独立 macOS 监督进程上运行。
+- **子线程退出栈**。模拟器并发混合回归中，匿名和文件映射都出现过宿主 PC 为零的异常。追踪显示，回收方已从 pthread_join 返回并开始释放引擎调度栈时，退出线程的 SP 仍在该区间。嵌入式 worker 在 fn_thread_start 保存本线程的原生栈上下文。exit_thread 释放内核锁并完成进程清理后，回到同一 pthread 的入口登记回收并正常返回，让宿主在线程原生栈上终止。入口由宿主提供的根线程和独立进程路径保持原样。live-ios-sim 在同一个 shell 中循环创建访存和多线程子进程，覆盖持续回收。模拟器有限次数的并发测试不能排除所有调度竞态。
+- **管道输出与退出通知**。诊断描述符可能保持 stderr 写端打开。非终端模式的输出线程将实例私有管道的读端与 stdout、stderr 一同交给 poll。写端在实例锁下发布，实例结束时在同一把锁下置位 ended 并关闭写端。先退出的实例由读线程检查 ended 时发现，正在等待的线程由管道挂断唤醒。读线程在报告退出前非阻塞地读完已就绪的数据，退出回调只执行一次。建立通知管道失败时保留 200 ms 超时。PTY 沿用原有等待队列。live-ios-sim 验证两路输出均大于读缓冲时的最后一段和回调顺序。本地另测无输出、关闭两路流和非零退出码。用单独的测试构建模拟通知管道创建失败，验证超时回退。未在真机上测量。
+
+- **线程和锁的第二轮实验**。iOS 继续用 `start_guest_thread` 为每个 guest 线程创建一个宿主 pthread。Linux `getpid` 和 `gettid` 在系统调用表中已经属于 `KSYS_LOCK_NONE`。嵌入式线程化执行在释放引擎的代码页引用之前调用 `kernel_syscall_fast`。只有 core 确认 ID 可直接读取且没有跟踪、过滤、信号等待处理事项，才直接把结果写回 x0。这样省去引擎的退出和重入两次加锁，返回仍经过中断检查和指令查找。调试、线程退出、代码同步和已有中断都走完整路径。文件表、地址空间和信号锁的保护范围保持不变。移除了 Darwin 宿主重复处理 `gettid` 的分支，跟踪时由 core 记录进程和线程 ID 查询。
+- **私有 futex 的失败等待**。嵌入式 Darwin 的 AArch64 线程化路径在保存寄存器后检查 `kernel_syscall_quiet`。只在无超时的 `FUTEX_WAIT_PRIVATE` 或非零掩码的 `FUTEX_WAIT_BITSET_PRIVATE` 上尝试提前返回。没有跟踪、过滤、记录、信号、退出和延迟恢复等工作时，尝试取得地址空间读锁。读锁保护映射检查和一次原子读取。值不同就返回 `-EAGAIN`，省去退出和重新进入引擎以及获取等待队列锁。取锁失败、地址异常或值相等都走完整路径，入队前仍在桶锁保护下重新比较。唤醒、共享等待和 PI 操作维持原路径。
+- **测试**。`tests/core/test_futex.c` 直接检查提前返回和回退时的锁状态。`tests/ios/dispatch.c` 在同一个静态 Linux ELF 中分别测量值不匹配、跨单元调用返回、跨单元往返跳转。检查 G 编译测试，在 Linux AArch64 上原生运行。`live-ios-sim` 用模拟器运行，按返回值判断正确性，不设置耗时阈值。
+- **结束实例**。信号转发线程可能持有信号锁。在那里直接退出 pthread，会让根线程等锁，外壳再等根线程。嵌入模式通过 `kernel_process_end_request` 请求结束，guest 线程在安全点退出，由最后一个线程报告状态。模拟器上计数程序在第 1 次输出后保存并退出，新进程恢复后从第 2 次输出继续到结束。
 - **Linux 上的进程内配置**：Linux worker 的窗口模式（`ELFRUN_WINDOW=1`：分块窗口、进程内 fork 和 execve、进程内 broker 线程）就是 iOS 要的配置；`tests/linux/run.sh` 已有的窗口测试（`shadow-inprocess-window*`、`fork_file`、busybox sh 的管道和子 shell）在检查 L 里通过。为看共享的 core 还有哪些地方依赖"另一个宿主进程"，把整个 `tests/linux/run.sh` 在 `ELFRUN_WINDOW=1` 下跑了一部分（机器过载，跑到 118 个通过后停下，**不完整**），不通过的（不带窗口时检查 L 全部通过）：
   - `shadow-smoke`、`_pie`、`_dynamic`：`fcntl-getlk`、`fcntl-setlkw`（另一个 guest 进程的记录锁看不见、`F_SETLKW` 不等：锁的持有者按宿主进程记），`sigchld-wnohang`（子进程丢了，可能是负载下的时序）；
   - `shadow-pidfd`：线程的 pidfd（`thread-poll-ended`、`clone-thread-running`、`clone-thread-ended`）；
@@ -363,7 +374,7 @@ Darwin 文件操作中的 `chdir`（5）从操作记录偏移 8 读取路径，`
 
 ### 6.4.5 iOS app 外壳要提供的
 
-- **生命周期和挂起**：app 进入后台不久就被挂起，guest 的线程、定时器、网络连接都停住；回到前台时继续（时钟的跳变由 core 的时钟和 timerfd 处理，网络连接可能已经断了）。长任务要 `beginBackgroundTask` 或告诉用户。挂起前保存的办法以后是快照，现在没有接。一个 app 进程只能跑一个实例；实例结束后要再跑，只能请用户重启 app（还没有拆掉实例的代码，guest 的线程不回收）。
+- **生命周期和挂起**：app 进入后台不久就被挂起，guest 的线程、定时器、网络连接都停住；回到前台时继续（时钟的跳变由 core 的时钟和 timerfd 处理，网络连接可能已经断了）。长任务要 `beginBackgroundTask` 或告诉用户。外壳可调用 `vmia_ios_snapshot` 保存支持快照的实例，挂起前可用的时间还需真机验证。一个 app 进程只能跑一个实例；实例结束后要再跑，只能请用户重启 app（还没有拆掉实例的代码，guest 的线程不回收）。
 - **内存警告**：收到内存警告时没有可以丢的缓存接口（翻译的银行、页缓存都不归外壳管），外壳至少要提示用户，必要时 `vmia_ios_stop`。要 `com.apple.developer.kernel.extended-virtual-addressing`（分块窗口的 arena）和 `com.apple.developer.kernel.increased-memory-limit`。
 - **终端界面**：外壳画终端（例如 SwiftTerm），把按键交给 `vmia_ios_write`，把 `output` 回调的字节交给终端模拟器，尺寸变化交给 `vmia_ios_set_terminal_size`。没有 core 的伪终端之前，若运行时拿不到宿主伪终端，guest 看到的是管道（没有回显、行编辑、`TIOCGWINSZ`），^C 要外壳自己翻成 `vmia_ios_signal(2)`。
 - **网络权限**：直连不需要权限；访问本地网络（局域网地址、Bonjour）要 `NSLocalNetworkUsageDescription`，第一次访问时系统弹框。guest 监听的端口只在 app 前台时可达。
@@ -377,11 +388,11 @@ Darwin 文件操作中的 `chdir`（5）从操作记录偏移 8 读取路径，`
 
 ### 6.4.6 还没做的
 
-1. 线程化层（32 号文档 M1，另一条工作线）：没有它，设备上的 iOS worker 起不来。
+1. 在真机上验证线程化层、信号响应和持续负载下的调度。
 2. `__ulock_*` 换成 `os_sync_wait_on_address`（App Store 不收私有符号）。
 3. core 的伪终端，或确认 iOS 允许 `posix_openpt`。
 4. Unix socket 的宿主名字放不进容器路径（core 的 Unix socket，或相对路径的 bind）。
-5. 用真 iOS SDK 编译（`IOS_SDK`），特别是 `<libproc.h>`、`<mach/mach_vm.h>`、`<removefile.h>`。 已知的一条：iOS SDK 里没有 `mach_vm_*`（`mach_vm.h` 直接 `#error`），`window_memory.c` 和 `fixed_native.c` 用的 `mach_vm_remap`、`mach_vm_copy` 要换成公开的 `vm_remap`、`vm_copy`、`vm_map`、`mach_make_memory_entry_64`。
+5. 在真机上检查应用签名、内存预算和后台挂起时的行为。
 6. 拆掉一个实例而不结束进程（第二个实例）。
 7. 不建进程的宿主上直接挂 `DirFs`，省掉每个文件操作的一次 socket 往返（性能）。
 8. Darwin worker 取 RunSpec 的 `--cpu`、`--insn-policy`、`-w`（macOS 也没有）。
