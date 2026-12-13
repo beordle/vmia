@@ -428,7 +428,7 @@ typedef struct KernelSnapshotSave {
     // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
     int compress_blocks;
 #ifdef VMIA_HANDOFF_PROFILE
-    long long match_ns, compress_ns, matched_bytes, compressed_input;
+    long long match_ns, compress_ns, matched_bytes, compressed_input, reused_bytes;
 #endif
     // Optional: emits worker/subsystem sections (e.g. SNAPSHOT_WAYLAND) before SNAPSHOT_END.
     int (*extra_save)(void *host, SnapshotWriter *out);

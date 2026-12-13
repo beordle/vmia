@@ -68,6 +68,10 @@ struct WindowsAllocation {
     // The view: `mapped` bytes from `offset`, whole guest pages. `section_size` is the section's
     // own size, a file's to the byte, which the view may not pass (view_map).
     uint64_t offset, mapped, section_size;
+    // Private reservations only. Never inherited or serialized.
+    int watched;
+    const void *pack;
+    uint64_t *origins;
 };
 
 #if defined(__x86_64__)
@@ -225,16 +229,16 @@ static int in_shared_part(const MmSpace *space, uint64_t at) {
     return at < space->shared_high || (space->shared_low && at >= space->shared_low);
 }
 
-static int reserve_runs(const MmSpace *space, uint64_t start, uint64_t end);
+static int reserve_runs(const MmSpace *space, uint64_t start, uint64_t end, int watch);
 
 // Reserves the free address space in [start, end), in whole allocation units, and lists the new
 // reservations in `space`'s allocations. Reserved private memory there is taken as the guest's: in
 // the arena all of it, elsewhere what guest_reservation says. -LINUX_EEXIST when part of the range
 // belongs to something else; then what this call reserved is released again, and nothing else is
 // touched.
-static int reserve(const MmSpace *space, uint64_t start, uint64_t end) {
+static int reserve(const MmSpace *space, uint64_t start, uint64_t end, int watch) {
     WindowsAllocation **allocations = space->context, *before = *allocations;
-    int error = reserve_runs(space, start, end);
+    int error = reserve_runs(space, start, end, watch);
     while (error && *allocations != before) {
         WindowsAllocation *added = *allocations;
         *allocations = added->next;
@@ -276,7 +280,7 @@ static int reserve_window_runs(const MmSpace *space, uint64_t start, uint64_t en
     return 0;
 }
 
-static int reserve_runs(const MmSpace *space, uint64_t start, uint64_t end) {
+static int reserve_runs(const MmSpace *space, uint64_t start, uint64_t end, int watch) {
     if (space_window(space)) return reserve_window_runs(space, start, end);
     WindowsAllocation **allocations = space->context;
     uint64_t unit = granularity();
@@ -299,12 +303,17 @@ static int reserve_runs(const MmSpace *space, uint64_t start, uint64_t end) {
         if (high > free_high) high = free_high;
         WindowsAllocation *allocation = calloc(1, sizeof(*allocation));
         if (!allocation) return -LINUX_ENOMEM;
-        if (VirtualAlloc((void *)(uintptr_t)low, (size_t)(high - low), MEM_RESERVE, PAGE_NOACCESS) !=
-            (void *)(uintptr_t)low) {
+        // Huge reservations can be sparse. Bound the optional metadata to
+        // one MiB per reservation. A host without write watch still restores.
+        void *base = (void *)(uintptr_t)low;
+        SIZE_T span = (SIZE_T)(high - low);
+        int watched = watch && span <= (512u << 20) && host_page() == 4096 &&
+                      VirtualAlloc(base, span, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS) == base;
+        if (!watched && VirtualAlloc(base, span, MEM_RESERVE, PAGE_NOACCESS) != base) {
             free(allocation);
             return -LINUX_EEXIST;
         }
-        *allocation = (WindowsAllocation){.base = (uintptr_t)low, .size = (size_t)(high - low), .next = *allocations};
+        *allocation = (WindowsAllocation){.base = (uintptr_t)low, .size = span, .next = *allocations, .watched = watched};
         *allocations = allocation;
     }
     return 0;
@@ -873,11 +882,74 @@ static int map_view(const MmSpace *space, uint64_t start, uint64_t size, unsigne
     return 0;
 }
 
+// The restore has just copied this range, with guest threads still parked.
+// Reset only these pages. A later overlapping write (including lazy fill)
+// must dirty the page again. Never reset at capture, even on success: the
+// source may resume after a cancelled transfer.
+enum { WATCH_PAGE = 4096, WATCH_BATCH = 512 };
+
+static void remember_pack(const MmSpace *space, const void *pack, uint64_t start, uint64_t size, uint64_t offset) {
+    if (space->memory->page_size != WATCH_PAGE || !space->context) return;
+    for (WindowsAllocation *a = *(WindowsAllocation **)space->context; a; a = a->next) {
+        uint64_t lo = greater(start, a->base), hi = lesser(start + size, a->base + a->size);
+        if (lo >= hi || !a->watched || (a->pack && a->pack != pack)) continue;
+        if (!a->origins) {
+            a->origins = calloc(a->size / WATCH_PAGE, sizeof(*a->origins));
+            if (!a->origins) continue;
+            a->pack = pack;
+        }
+        uint64_t *at = a->origins + (lo - a->base) / WATCH_PAGE;
+        if (ResetWriteWatch((void *)(uintptr_t)lo, (SIZE_T)(hi - lo))) {
+            memset(at, 0, (size_t)((hi - lo) / WATCH_PAGE) * sizeof(*at));
+            continue;
+        }
+        for (uint64_t page = lo; page < hi; page += WATCH_PAGE) *at++ = offset + (page - start);
+    }
+}
+
+// A decommit can clear write history without writing. Forget provenance
+// before changing the backing, even if the operation then fails partway.
+static void forget_pack(const MmSpace *space, uint64_t start, uint64_t size) {
+    for (WindowsAllocation *a = *(WindowsAllocation **)space->context; a; a = a->next) {
+        if (!a->origins) continue;
+        uint64_t lo = greater(start, a->base), hi = lesser(start + size, a->base + a->size);
+        if (lo < hi) memset(a->origins + (lo - a->base) / WATCH_PAGE, 0,
+                            (size_t)((hi - lo) / WATCH_PAGE) * sizeof(*a->origins));
+    }
+}
+
+static void clean_pack(const MmSpace *space, const void *pack, uint64_t start, uint64_t size, uint64_t *offsets) {
+    if (space->memory->page_size != WATCH_PAGE || !space->context) return;
+    void *written[WATCH_BATCH];
+    for (const WindowsAllocation *a = *(WindowsAllocation **)space->context; a; a = a->next) {
+        if (!a->origins || a->pack != pack) continue;
+        uint64_t hi = lesser(start + size, a->base + a->size);
+        for (uint64_t lo = greater(start, a->base); lo < hi; lo += WATCH_BATCH * WATCH_PAGE) {
+            SIZE_T bytes = (SIZE_T)lesser(hi - lo, WATCH_BATCH * WATCH_PAGE);
+            ULONG_PTR count = WATCH_BATCH;
+            DWORD page;
+            if (GetWriteWatch(0, (void *)(uintptr_t)lo, bytes, written, &count, &page) ||
+                page != WATCH_PAGE || count >= bytes / WATCH_PAGE) continue;
+            uint64_t *dest = offsets + (lo - start) / WATCH_PAGE;
+            memcpy(dest, a->origins + (lo - a->base) / WATCH_PAGE, bytes / WATCH_PAGE * sizeof(*dest));
+            for (ULONG_PTR i = 0; i < count; ++i) {
+                uint64_t delta = (uintptr_t)written[i] - lo;
+                if (delta >= bytes || delta % WATCH_PAGE) {
+                    memset(dest, 0, bytes / WATCH_PAGE * sizeof(*dest));
+                    break;
+                }
+                dest[delta / WATCH_PAGE] = 0;
+            }
+        }
+    }
+}
+
 // ---- The host's side of core/mm/mm.h -----------------------------------------------------------------
 
 static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
     const GuestWindow *window = space_window(space);
     uint64_t end = start + size;
+    forget_pack(space, start, size);
     int error = cut_views(space, start, end);
     MEMORY_BASIC_INFORMATION run;
     for (uint64_t at = start, to; !error && at < end; at = to) {
@@ -893,6 +965,7 @@ static int host_unmap(const MmSpace *space, uint64_t start, uint64_t size) {
         if (!allocation->shared && low < end && high > start && !holds_mapping(space->memory, low, high, start, end)) {
             *slot = allocation->next;
             give_back(window, *(WindowsAllocation **)space->context, allocation->base, allocation->size);
+            free(allocation->origins);
             free(allocation);
         } else {
             slot = &allocation->next;
@@ -912,9 +985,10 @@ static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigne
     DWORD protection = host_protection(access);
     int error = give_slots(window, start, size);
     if (!error && (flags & MM_REPLACE)) error = cut_views(space, start, end);
-    if (!error) error = reserve(space, start, end);
+    if (!error) error = reserve(space, start, end, flags & MM_TRACK_WRITES);
     // The range is not the guest's: reserve gave back what it took, and nothing else may go.
     if (error == -LINUX_EEXIST) return flags & MM_REPLACE ? -LINUX_ENOMEM : error;
+    if (!error && (flags & MM_REPLACE)) forget_pack(space, start, size);
     if (!error) error = renew(window, start, end, source ? PAGE_READWRITE : access ? protection : 0);
     if (!error && source) {
         if (offset < source->length) {
@@ -1012,7 +1086,10 @@ static int discard_range(const MmSpace *space, uint64_t start, uint64_t size, un
                          void *context) {
     (void)access, (void)context;
     const GuestWindow *window = space_window(space);
-    if (kind == MM_DISCARD_ANONYMOUS) return discard(window, start, start + size);
+    if (kind == MM_DISCARD_ANONYMOUS) {
+        forget_pack(space, start, size);
+        return discard(window, start, start + size);
+    }
     uint64_t end = start + size;
     for (const WindowsAllocation *view = *(WindowsAllocation **)space->context; view; view = view->next) {
         if (!view->copy || view->base >= end || view->base + view->size <= start) continue;
@@ -1121,6 +1198,7 @@ static int host_untouched(const MmSpace *space, uint64_t start, uint64_t size, u
 // (core/task/image.h, MmHost.file_granule).
 static const MmHost windows_host = {
     .map = host_map, .unmap = host_unmap, .protect = host_protect, .advise = host_advise, .sync = host_sync,
+    .remember_pack = remember_pack, .clean_pack = clean_pack,
     .share = host_share, .untouched = host_untouched, .file_granule = MM_GRANULE,
 };
 
@@ -1238,6 +1316,7 @@ void windows_release_allocations(const GuestMemory *memory, WindowsAllocation *a
             view_release(memory->window, next, allocations);
         } else {
             give_back(memory->window, next, allocations->base, allocations->size);
+            free(allocations->origins);
             free(allocations);
         }
         allocations = next;
@@ -1248,6 +1327,7 @@ void windows_allocations_free(WindowsAllocation *allocations) {
     while (allocations) {
         WindowsAllocation *next = allocations->next;
         if (allocations->shared) close_view_handles(allocations);
+        free(allocations->origins);
         free(allocations);
         allocations = next;
     }
@@ -1295,6 +1375,7 @@ void windows_allocations_keep(const GuestMemory *memory, WindowsAllocation **all
                 allocation->next = *loader_of(memory->window);
                 *loader_of(memory->window) = allocation;
             } else {
+                free(allocation->origins);
                 free(allocation);
             }
         } else {
@@ -1373,7 +1454,7 @@ static int take_window(void *context, uint64_t start, uint64_t size) {
         if (held->base < granule_up(start + size) && held->base + held->size > granule_down(start))
             return -LINUX_EEXIST;
     int error = give_slots(window, start, size);
-    if (!error) error = reserve(&space, start, start + size);
+    if (!error) error = reserve(&space, start, start + size, 0);
     if (!error && (allocation->type & MEM_COMMIT)) {
         error = set_protection(window, start, start + size, allocation->protection, 0);
         if (error) windows_guest_free(allocation->memory, (void *)(uintptr_t)start, (size_t)size);
@@ -1416,7 +1497,7 @@ int windows_reserve_at(const GuestMemory *memory, uint64_t base, uint64_t size) 
                    ? 0 : -LINUX_EEXIST;
     MmSpace space = {.memory = (GuestMemory *)memory, .host = &windows_host, .context = loader_of(window)};
     int error = give_slots(window, base, size);
-    return error ? error : reserve(&space, base, base + size);
+    return error ? error : reserve(&space, base, base + size, 0);
 }
 
 void windows_copy_to_guest(const GuestMemory *memory, uint64_t guest, const void *bytes, uint64_t size) {

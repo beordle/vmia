@@ -816,12 +816,20 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, S
         }
     }
     const KernelImageFs *image = save->process->instance ? save->process->instance->root_image : NULL;
+    uint64_t *origins = NULL;
+    if (run_cap_pages && image && image->pinned && image->source.bytes && space->host && space->host->clean_pack &&
+        !rw_cache && !staging && !memory->swap && !base_refs && !(region.permissions & GUEST_SHARED))
+        origins = malloc((pages < UNTOUCHED_CHUNK ? pages : UNTOUCHED_CHUNK) * sizeof(*origins));
     uint64_t pack_start = 0, pack_offset = 0, pack_length = 0;
     uint64_t run_start = 0;
     uint64_t run_pages = 0;
     for (uint64_t chunk = 0; chunk < pages && !error; chunk += UNTOUCHED_CHUNK) {
         uint64_t count = pages - chunk < UNTOUCHED_CHUNK ? pages - chunk : UNTOUCHED_CHUNK;
         uint64_t chunk_start = region.start.value + chunk * page;
+        if (origins) {
+            memset(origins, 0, count * sizeof(*origins));
+            space->host->clean_pack(space, image->source.bytes, chunk_start, count * page, origins);
+        }
         int known = untouched &&
                     !(save->untouched ? save->untouched(save->host, chunk_start, count * page, untouched)
                                       : space->host->untouched(space, chunk_start, count * page, untouched));
@@ -867,8 +875,10 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, S
                 error = memory->swap->ready(memory->swap_context, address, page);
                 if (error) break;
             }
-            const void *contents = zero ? NULL : guest_memory_data(memory, address);
-            if (!zero) {
+            uint64_t offset = !zero && origins ? origins[i] : 0;
+            if (offset && (offset > image->size || page > image->size - offset)) offset = 0;
+            const void *contents = zero || offset ? NULL : guest_memory_data(memory, address);
+            if (!zero && !offset) {
                 if (unreadable && !opened) {
                     if ((error = space->host->protect(space, region.start.value, region.size, GUEST_READ))) break;
                     opened = 1;
@@ -934,9 +944,10 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, S
             // Keep pack runs outside the optional cold blob. Lazy readers skip that blob
             // using its TOC, but must install these local bytes before protecting memory.
 #ifdef VMIA_HANDOFF_PROFILE
-            long long matching = !zero && run_cap_pages ? host_clock_monotonic_ns() : 0;
+            if (offset) save->reused_bytes += page;
+            long long matching = !zero && !offset && run_cap_pages ? host_clock_monotonic_ns() : 0;
 #endif
-            size_t offset = !zero && run_cap_pages ? kernel_imagefs_match_page(image, contents, page) : 0;
+            if (!zero && !offset && run_cap_pages) offset = kernel_imagefs_match_page(image, contents, page);
 #ifdef VMIA_HANDOFF_PROFILE
             if (matching) save->match_ns += host_clock_monotonic_ns() - matching;
             if (offset) save->matched_bytes += page;
@@ -1013,6 +1024,7 @@ static int put_pages_tier_delta(KernelSnapshotSave *save, SnapshotWriter *out, S
         int restored = space->host->protect(space, region.start.value, region.size, access);
         if (!error) error = restored;
     }
+    free(origins);
     free(clean_buf);
     free(slide_buf);
     if (rw_desc) guest_file_release(rw_desc);
@@ -1944,6 +1956,7 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     fprintf(stderr, "handoff pages %lld %lld\n", page_start, (long long)host_clock_monotonic_ns());
     fprintf(stderr, "handoff encoding %lld %lld %lld %lld %lld\n", page_start, metrics->match_ns,
             metrics->compress_ns, metrics->matched_bytes, metrics->compressed_input);
+    fprintf(stderr, "handoff reused %lld %lld\n", page_start, metrics->reused_bytes);
 #endif
     memory_plan_destroy(&memory_plan);
     if (!error) error = snapshot_writer_finish(out);
@@ -2547,7 +2560,9 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
         }
     } else {
         if (shared) end = state->stream ? shared_run_end(state->stream, end) : end;
-        error = space->host->map(space, start, end - start, init_access, shared ? MM_SHARED : 0, NULL, 0);
+        unsigned flags = shared ? MM_SHARED : 0;
+        if (!shared && state->pinned_root && init_access && space->host->remember_pack) flags |= MM_TRACK_WRITES;
+        error = space->host->map(space, start, end - start, init_access, flags, NULL, 0);
         if (error)
             return FAIL(restore, error, "cannot map guest memory at 0x%llx (%llu bytes) on this host: %s",
                         (unsigned long long)start, (unsigned long long)(end - start),
@@ -2597,6 +2612,9 @@ static int restore_pack_pages(KernelSnapshotRestore *restore, RestoreState *stat
         if (start < region.start.value || length > region.size || start - region.start.value > region.size - length ||
             !(region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) continue;
         guest_memory_write(memory, start, image->source.bytes + offset, (size_t)length);
+        const MmSpace *space = restore->memory;
+        if (!(region.permissions & GUEST_SHARED) && space->host->remember_pack)
+            space->host->remember_pack(space, image->source.bytes, start, length, offset);
         return 0;
     }
     return FAIL(restore, -LINUX_EINVAL, "pack pages outside restored memory");
