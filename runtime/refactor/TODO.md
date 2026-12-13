@@ -24,6 +24,7 @@
 
 - **Wine 下 `wine_share` 的四个失败**（有 Wine 环境即可）。`patch`、`rejoin` 及其 `-unshared` 报 `"the thread never ran the patched code"`（`runtime/tools/wine_share.sh` 与 `tests/linux/share.c`）。
 - **检查 K（LeakSanitizer）在容器里的误报**（Linux 容器）：shadow 引擎分配报告附带 `"Running thread … was not suspended. False leaks are possible"`，需进一步确认。
+- **检查 X 的两个 aarch64 翻译器测试**（本机）：`test_digest` 的 8 个摘要和 `test_position_independent` 的对照（"有低窗口时两个宿主地址的翻译大多不同"，实测 200 个里 0 个不同）。导入提交 `e078db57` 起就失败，生成器输出从那时起未变：像是低窗口改为按基址寄存器寻址（`redirect_low_window`，32-no-jit.md）之后，摘要和对照没跟上。先确认那次生成器改动是有意的，再更新摘要（`DIGEST_PRINT=1`），把对照改成仍然嵌入宿主地址的请求；27-shared-translations.md 引用了旧的对照结果。
 - **检查 L 的三个既有失败**（Linux 容器）：`part-shared`、`shell-import-run`、`shell-import-run-stdout`。
 
 ## 4. 还没有的功能
