@@ -189,6 +189,7 @@ void mm_regions_release(GuestMemory *memory);
 enum {
     MM_REPLACE = 1, // map: guest mappings in the range are replaced, as MAP_FIXED does
     MM_SHARED = 2,  // map: a shared mapping (MAP_SHARED)
+    MM_TRACK_WRITES = 8, // map: optionally watch private pages restored from a pinned root
     MM_KEEP_OLD = 4, // move: the old range stays mapped, with new zero-filled memory (MREMAP_DONTUNMAP)
 };
 
@@ -247,6 +248,13 @@ typedef struct {
     // on the host, that was never touched (neither present nor swapped out), and reads as zero. 0, or
     // a negative Linux errno (the caller then copies every page).
     int (*untouched)(const MmSpace *space, uint64_t start, uint64_t size, unsigned char *map);
+    // Optional snapshot accelerator. After copying verified bytes of a pinned
+    // pack, record their provenance on the private allocation. While frozen,
+    // fill only proven unchanged pages of the SAME pack into a zeroed array
+    // (one byte offset per guest page). Replacements and discards invalidate
+    // provenance. Failed queries leave zeros. Never reset tracking on save.
+    void (*remember_pack)(const MmSpace *space, const void *pack, uint64_t start, uint64_t size, uint64_t offset);
+    void (*clean_pack)(const MmSpace *space, const void *pack, uint64_t start, uint64_t size, uint64_t *offsets);
     // What `map` of a private file mapping takes: the offset and the address a multiple of this many
     // bytes (a page on a host that maps files page by page; 64 KiB on Windows). 0: none at all.
     uint64_t file_granule;

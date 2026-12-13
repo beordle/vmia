@@ -428,7 +428,8 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
         else:
             writes = 180 if program[-1] == "dense" else 60
             check(log == [str(i).encode() for i in range(1, writes + 1)] + [b"VERIFIED"], log)
-            print("PASS", program, writes, "ordered writes and readback, revisions 0->1->2", flush=True)
+            label = "page provenance" if "-c" in program else program
+            print("PASS", label, writes, "ordered writes and readback, revisions 0->1->2", flush=True)
             if measure_bytes and program[0] == "/usr/bin/node" and writes == 60:
                 import handoff_bytes
                 handoff_bytes.measure(store, authority, PACK, "codec.so", mode)
@@ -437,12 +438,15 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
 def test(listener_path, measure_bytes=False, soak=False):
     python = ["/usr/bin/python3", "-B", "/live_writer.py"]
     node = ["/usr/bin/node", "/live_writer.js"]
+    # Pass the probe as source so the measured root pack stays unchanged.
+    pages = ["/usr/bin/python3", "-B", "-c", (PUBLIC / "live_pages.py").read_text()]
     # Repeat the multithreaded workload in both directions. Each run has an
     # independent store. A subsequent pass can never mask a failed transfer.
     cases = [(python, "lazy", ["drop", "crash"], False),
              (node, "eager", [], False), (node, "lazy", [], False),
              (node, "eager", [], False), (node, "lazy", [], False),
              (python, "eager", [], True),
+             (pages, "eager", [], False), (pages, "lazy", [], True),
              (["/usr/bin/counter", "--fork", "--shared-image"], "lazy", [], False)]
     # Sample the output gap at a shorter interval without replacing the
     # original writer or changing the offline size experiment.
@@ -454,7 +458,7 @@ def test(listener_path, measure_bytes=False, soak=False):
             subprocess.run([sys.executable, PUBLIC / "handoff_soak.py", "linux/vmia", PACK, "--cpu", "x86-64-v2",
                             "--remote", "--listener", listener_path], check=True, timeout=900)
         for program, mode, faults, recover in cases:
-            print("Live handoff", program, mode, flush=True)
+            print("Live handoff", program[:3] if "-c" in program else program, mode, flush=True)
             try:
                 with tempfile.TemporaryDirectory(dir="/tmp") as work:
                     exercise(Path(work), program, mode, faults, recover, measure_bytes, listener_path)
