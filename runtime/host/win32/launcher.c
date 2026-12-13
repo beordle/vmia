@@ -25,6 +25,7 @@
 #include "../../core/net/egress.h"
 
 #include <limits.h>
+#include <locale.h>
 #include <objbase.h>
 #include <sddl.h>
 #include <userenv.h>
@@ -1097,6 +1098,16 @@ static void utf8_variable(const wchar_t *name, const char *narrow) {
     free(value);
 }
 
+// With Explorer there is no parent shell to keep a failed first launch visible.
+// Never read a redirected stream, or pause a command started in another shell.
+static bool own_console(void) {
+    DWORD mode, pid;
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) &&
+           GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode) &&
+           GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode) &&
+           GetConsoleProcessList(&pid, 1) == 1 && pid == GetCurrentProcessId();
+}
+
 int wmain(int argc, wchar_t **argv) {
     // A worker of an instance, which only this file starts.
     if (argc >= 2 && !wcscmp(argv[1], L"--fork")) return fork_worker(argc, argv);
@@ -1125,6 +1136,22 @@ int wmain(int argc, wchar_t **argv) {
             return 2;
         }
     if (!words) return report("read the command line", ERROR_NOT_ENOUGH_MEMORY);
+    // The CLI uses UTF-8 paths, including for the CRT calls that reopen a
+    // verified download and remove it. Console code pages only affect the TTY.
+    setlocale(LC_CTYPE, ".UTF8");
     utf8_variable(L"VMIA_HOME", "VMIA_HOME");
-    return main(argc, words);
+    if (argc != 1 || !own_console()) return main(argc, words);
+
+    UINT cp = GetConsoleOutputCP();
+    if (cp) SetConsoleOutputCP(CP_UTF8);
+    fputs("VMIA Linux shell   |   Tab completes paths   |   Type exit to close\n", stderr);
+    int status = main(argc, words);
+    if (status == INSTANCE_FAILED) {
+        fputs("\nRun vmia.exe shell from PowerShell to retry. Press Enter to close.\n", stderr);
+        wchar_t line[64];
+        DWORD count;
+        ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE), line, 64, &count, NULL);
+    }
+    if (cp) SetConsoleOutputCP(cp);
+    return status;
 }

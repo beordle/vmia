@@ -89,11 +89,16 @@ sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.gi
                 '' '```sh' './vmia --version' './vmia run --root /path/to/rootfs:ro /bin/busybox uname -m' '```'
             ;;
         windows-*)
-            printf '%s\n' 'Use a trusted Alpine rootfs pack for the guest architecture. The source checkout includes a packing tool. Run the first command from the checkout and the PowerShell commands in the extracted VMIA directory after copying the pack there.' \
-                '' '```sh' 'python3 runtime/tools/pack_rootfs.py alpine.tar.gz alpine.pack' '```' '' '```powershell'
-            printf '.\\%s --version\n' "$exe"
-            printf '.\\%s run --root .\\alpine.pack /bin/busybox uname -m\n' "$exe"
-            printf '%s\n' '```'
+            if [ "$target" = windows-aarch64 ]; then
+                printf '%s\n\n' 'ARM64 preview. Cross-compiled only. Native testing covers x64.'
+            fi
+            printf 'Extract the ZIP and double-click `%s` to open a Linux shell. The first launch needs internet access to download and verify Alpine.\n\n' "$exe"
+            printf '%s\n' 'In the Linux shell, try the following commands.' '' '```sh' \
+                'cat /etc/alpine-release' 'echo hello > /root/note' 'exit' '```' ''
+            printf '%s\n' 'Open PowerShell in the extracted folder to read the saved file or start another shell.' '' '```powershell'
+            printf '.\\%s shell -- cat /root/note\n.\\%s shell\n' "$exe" "$exe"
+            printf '%s\n' '```' '' 'Your home and packages persist under `%LOCALAPPDATA%\VMIA`. Use Tab to complete a filename, Up to recall a command, Ctrl+C to interrupt a foreground command and Ctrl+D at an empty prompt to leave.' \
+                '' 'If setup fails, run the last command in PowerShell to see the error. Check internet access and write permissions, then retry.'
             ;;
         wasm)
             printf '%s\n' 'This preview archive contains `vmia.wasm` and `vmia-mt.wasm` for a browser or Node.js embedder. Both modules support x86-64 and AArch64 guests. Use the cookbook for the browser runner and a trusted root filesystem.'

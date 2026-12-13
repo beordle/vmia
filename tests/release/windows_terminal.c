@@ -71,9 +71,9 @@ static void send_keys(Session *s, const char *keys) {
     if (!WriteFile(s->input, keys, (DWORD)strlen(keys), &n, NULL) || n != strlen(keys)) fail("send keys");
 }
 
-static void expect(Session *s, const char *marker) {
+static void expect_within(Session *s, const char *marker, DWORD timeout) {
     if (strstr(s->seen, marker)) return;
-    ULONGLONG until = GetTickCount64() + 12000;
+    ULONGLONG until = GetTickCount64() + timeout;
     int exited = 0;
     while (GetTickCount64() < until) {
         DWORD n;
@@ -99,6 +99,10 @@ static void expect(Session *s, const char *marker) {
     GetExitCodeProcess(s->process, &code);
     fprintf(stderr, "waiting for %s, process status %lu, received [%s]\n", marker, code, s->seen);
     exit(1);
+}
+
+static void expect(Session *s, const char *marker) {
+    expect_within(s, marker, 12000);
 }
 
 // Use shell expansions so an echoed command cannot satisfy its own check.
@@ -157,12 +161,18 @@ int main(int argc, char **argv) {
     wchar_t bare[] = L".\\vmia-windows-x86_64\\vmia.exe";
     wchar_t login[] = L".\\vmia-windows-x86_64\\vmia.exe shell";
     if (argc == 2) {
-        if (!strcmp(argv[1], "bare")) return client(bare);
+        if (!strcmp(argv[1], "setup-error")) {
+            Session sh = {0};
+            start(&sh, bare);
+            expect(&sh, "Press Enter to close");
+            send_keys(&sh, "\r");
+            return finish(&sh, 125);
+        }
         if (!strcmp(argv[1], "first")) {
             Session sh = {0};
-            wchar_t command[] = L".\\terminal.exe bare";
-            start(&sh, command);
-            expect(&sh, "#");
+            start(&sh, bare);
+            expect(&sh, "VMIA Linux shell");
+            expect_within(&sh, "#", 75000);
             send_keys(&sh, "cat /etc/alpine-release\r");
             expect(&sh, "3.21.3");
             send_keys(&sh, "echo home-ok > /root/vmia-note && echo saved''note\r");

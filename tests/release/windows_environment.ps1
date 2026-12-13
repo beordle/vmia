@@ -3,12 +3,17 @@ $ErrorActionPreference = 'Stop'
 $vmia = Join-Path $PSScriptRoot 'vmia-windows-x86_64/vmia.exe'
 # Windows PowerShell reads BOM-less scripts in the system code page.
 $folder = 'VMIA ' + [char]0x4e2d + [char]0x6587 + ' ' + [guid]::NewGuid().ToString('N')
-$env:VMIA_HOME = Join-Path $PSScriptRoot $folder
-
 Set-Location $PSScriptRoot
+# A file cannot serve as the state directory. Only the standalone console
+# should wait for Enter so the user can read the failure.
+$env:VMIA_HOME = Join-Path $PSScriptRoot 'counter.pack'
+.\terminal.exe setup-error
+if ($LASTEXITCODE) { throw 'First-launch error was not visible' }
+$env:VMIA_HOME = Join-Path $PSScriptRoot $folder
 Write-Output 'First shell in an empty VMIA_HOME with spaces and non-ASCII characters'
 .\terminal.exe first
 if ($LASTEXITCODE) { throw 'No-argument launch failed' }
+if (@(Get-ChildItem (Join-Path $env:VMIA_HOME 'cache/downloads') -Force).Count) { throw 'Left download behind' }
 if ((& $vmia shell -- cat /root/vmia-note) -cne 'home-ok' -or $LASTEXITCODE) { throw 'Lost first-session file' }
 $version = & $vmia shell -- /bin/busybox cat /etc/alpine-release
 if ($LASTEXITCODE -or $version -cne '3.21.3') { throw "Unexpected Alpine release ($version)" }

@@ -43,6 +43,15 @@ Apple HV (M:N)       (VEH lazy pager)           MT (SAB) / no-COOP    (8 MiB PSR
 
 ### 1. Get a native CLI
 
+**Windows x64 preview** — Extract `vmia-windows-x86_64.zip` from the [downloads](https://wisp.me/downloads/) and double-click `vmia.exe`. The first launch downloads and verifies Alpine. In the Linux shell, run `echo hello > /root/note` and then `exit`. Open PowerShell in the extracted folder to read it back and reopen the shell.
+
+```powershell
+.\vmia.exe shell -- cat /root/note
+.\vmia.exe shell
+```
+
+Your home and installed packages persist under `%LOCALAPPDATA%\VMIA`. See the [Windows guide](docs/cookbook.md#windows-x64-with-the-default-appcontainer) for terminal shortcuts and sharing a project folder.
+
 On Linux x86-64 or Apple Silicon macOS, extract the matching [Alpha archive](https://wisp.me/downloads/) and change into the directory containing `vmia`. Keep the macOS worker bundle beside the executable.
 
 To build from a repository checkout on Apple Silicon, install the Xcode Command Line Tools and run this block from the checkout.

@@ -25,13 +25,17 @@ sh runtime/tools/build_windows.sh /tmp/vmia-win-arm64 --arch aarch64
 
 ### Windows x64 with the default AppContainer
 
-To start a persistent Alpine session, extract the Windows x64 archive and open PowerShell in the directory containing `vmia.exe`.
+Extract the Windows x64 ZIP, then double-click `vmia.exe` to start a persistent Alpine session. You can also open PowerShell in the extracted folder and run the following command.
 
 ```powershell
 .\vmia.exe shell
 ```
 
-The first launch downloads and verifies Alpine 3.21.3. Inside the shell, run `echo hello > /root/note` and `exit`. From PowerShell, read the file in another session.
+The first launch downloads and verifies Alpine 3.21.3. Subsequent launches reuse the local image. If you cannot reach the download server, use `.\vmia.exe import .\alpine.tar.gz` in PowerShell with a trusted x86-64 Alpine minirootfs archive before the first successful launch.
+
+Use Tab to complete paths, Up to recall the last command, Ctrl+U to clear the line before the cursor and Ctrl+C to interrupt a foreground command. Ctrl+D at an empty prompt exits. Resizing the console updates the Linux terminal size.
+
+Inside the shell, run `echo hello > /root/note` and `exit`. From PowerShell, read the file in another session.
 
 ```powershell
 .\vmia.exe shell -- cat /root/note

@@ -38,6 +38,11 @@ def verify_docs(package, target, version, commit):
     if f"]({source_docs}README.md)" not in quick_start:
         raise RuntimeError("Quick Start must link to the source README at the release ref")
 
+    if target.startswith("windows-"):
+        exe, = NATIVE[target]
+        if f"double-click `{exe}`" not in quick_start or f".\\{exe} shell\n" not in quick_start or "pack_rootfs.py" in quick_start:
+            raise RuntimeError("Windows Quick Start must start the bundled CLI without a source checkout")
+
     for name in ("THIRD_PARTY_NOTICES.md", "RELEASE_SUPPORT.md"):
         packaged = (package / name).read_text().replace(f"]({source_docs}", "](")
         if packaged != (ROOT / name).read_text():
