@@ -26,6 +26,13 @@ test "${#other}" = 32
 test "$first" = "$again"
 test "$first" != "$other"
 if /usr/bin/xattr -p "$attr" "$tmp/lower" >/dev/null 2>&1; then exit 1; fi
+for slot in org.vmia.darwin.vp-keystore org.vmia.darwin.vp-credential-manager; do
+    /usr/bin/xattr -w "$slot" invalid "$tmp/b"
+    attempt b "configure Darwin platform"
+    test "$(/usr/bin/xattr -p "$slot" "$tmp/b")" = invalid
+    /usr/bin/xattr -d "$slot" "$tmp/b"
+    test "$(platform b)" = "$other"
+done
 for invalid in short 0000000000000000 00000000000000000; do
     /usr/bin/xattr -w "$attr" "$invalid" "$tmp/a"
     attempt a "configure Darwin platform"

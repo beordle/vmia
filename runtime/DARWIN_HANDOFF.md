@@ -667,6 +667,67 @@ applekeystored 后，三个进程的客户端检查和服务端检查都表明�
 notify、Mach、mach-platform、共享内存、28 个桌面和 VP 诊断用例、布局检查、
 检查 A 的 Linux 交叉编译。未运行完整检查 I、快照或 Linux 实机测试。
 
+## 2026-12-13 VP 持久化、主机统计和日历通知
+
+从 5a56c71bb 继续，测试期间 main 前进到 0827e1414，已快进同步。
+三轮完整启动用 macOS arm64，系统根只读，沿用隔离的 vmtestui 可写层和
+`--unsandboxed`。初次克隆有 ColorSync 缓存读取和 DumpPanic/Keys 扩展属性
+权限告警。三轮均未输入密码。未为来宾安装宿主认证或内核扩展服务。
+
+VP 存储在 supervisor 初始化，复用可写层的虚拟平台 UUID。两个独立属性分别供
+KeyStore 和 CredentialManager 保存由服务封装的数据。版本号防止协作写入者
+相互覆盖，不能防止复制、篡改和回滚。现有启动流程只校验格式和归属，
+读写接口仅由合成数据测试调用。尚需实现 Apple 用户客户端协议与服务发布。
+三轮服务发现都缺少 AppleVirtualPlatformARMPE、AppleKeyStore 和
+AppleCredentialManager。第三轮核对本轮进程报告，applekeystored、keybagd
+查找 AppleKeyStore 失败，AppleCredentialManagerDaemon 查找 AppleCredentialManager
+失败。不能靠创建同名节点或返回成功来验证账户功能。
+
+任务特殊端口 10 现在支持同一来宾内的读写、替换和清空。主机统计 216、219
+按白名单读取聚合计数。217 订阅日历变化或设置，转发一次后由来宾重新注册。
+拒绝重复订阅的返回码为 20，拒绝未知类型的返回码为 4，收到的 send-once
+通知及其队列计数均以原生对照。测试未修改宿主时间。
+
+第一轮加入端口和统计后，124 份检查报告中仍有 14 份报告 217 未支持。
+约第 482 秒仍黑屏。第二轮加入 217 后，116 份报告未见上述四项未支持，
+约第 225 秒仍黑屏。第三轮包含队列计数修正，来宾内 Mach 用例通过。
+约第 66 秒取得 115 份报告，未见上述四项未支持。剩余的 425 是
+`kext_request`，logd 和 UserEventAgent 各一份。三次取样时刻不同，
+结果不能当作吞吐比较。约第 96 秒桌面检查仅有 user/504，没有 gui/504。
+
+第三轮第 160 秒左右每隔约 1.2 秒采集 24 次线程栈。loginwindow 的等待线程
+24 次都在 `_LSCopyServerStore`。系统 lsd 主线程 14 次位于
+`FileIDTree_GetCurrentFModWatchEventID_rpc`，4 次在注册应用，1 次在 CFBundle，
+5 次无有效回溯。消息 17020 的另一端为 coreservicesd（来宾 PID 299）。
+第一、二轮也看到 loginwindow 同步等待系统 lsd。后续应针对该调用分别测量
+入队到接收、接收后处理和回复唤醒的时间。不能由栈样本推断哪段耗时最长，
+也没有证据表明凭据服务查找失败引起这段等待。
+
+第 244 秒左右又生成 LaunchServices 的 SystemDataOnly 数据库。随后 loginwindow
+转到 `_LSRegisterItemInfo`，对应的系统 lsd 线程 1515 在
+`_LSDModifyClient registerItemInfo` 内同步等待 com.apple.lsd.registrationIO。
+该队列的线程 1230 在另外 12 次采样中有 4 次进入同一 FileIDTree RPC，
+4 次无有效回溯。同期 loginwindow 12 次均在等注册回复。第三轮第 322 秒
+画面仍黑，第 334 秒因可用磁盘低于 9 GiB 自动停机，退出码 0。临近停机的
+桌面复查与停机重叠，返回 125，不用它推断会话状态。三轮 launchd 日志的
+locationd 和 opendirectoryd 各只有一次启动，均未见 SecurityAgent、Finder 或 Dock
+启动。前一批曾显示登录界面，本批未复现，不能排除启动回归。
+
+通过 macOS 构建、原生和 Shadow 的 Mach 对照、VP 记录和损坏启动用例、
+模拟日历批次、IOKit、notify、Mach、mach-platform、shm、28 个桌面诊断用例和
+布局检查。三轮 macOS 可执行文件基于 5a56c71bb。快进后重跑检查 A，
+Linux 交叉编译通过。未跑完整检查 I、快照恢复、调整真实时钟或 Linux 实机。
+
+停机后用 tests/perf/darwin_ipc.py 默认代理模式交错比较原生、旧构建和本轮
+最终构建，单位为每次往返的中位微秒数。两组改善方向相反，不能据此声称提速。
+
+| 场景 | 轮次 | 原生 | 旧构建 | 本轮 | 本轮更快 |
+| --- | --- | --- | --- | --- | --- |
+| Mach 跨进程 | 6 | 7.13 | 32.62 | 25.17 | 5/6 |
+| Mach 跨进程 | 10 | 8.91 | 37.11 | 43.52 | 4/10 |
+| Mach 跨线程 | 6 | 7.09 | 19.42 | 23.38 | 2/6 |
+| Mach 跨线程 | 10 | 8.23 | 27.63 | 25.85 | 4/10 |
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。

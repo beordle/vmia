@@ -9,6 +9,7 @@
 #include "host/posix/errno_map.h"
 #include "core/host_memory.h"
 #include "core/instance/instance.h"
+#include "core/task/darwin_syscall.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -28,7 +29,6 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/un.h>
-#include <sys/xattr.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
 
@@ -81,21 +81,6 @@ int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) 
 }
 
 // Format on the trusted side before the descriptor is offered to any worker.
-// Only the public platform UUID persists. Use the already opened upper directory,
-// so no guest pathname (including symlinks) can redirect the metadata write.
-static int platform_uuid_load(int upper_fd, uuid_t id) {
-    static const char name[] = "org.vmia.darwin.platform-uuid";
-    ssize_t n = fgetxattr(upper_fd, name, id, sizeof(uuid_t), 0, 0);
-    if (n < 0 && errno == ENOATTR) {
-        if (!fsetxattr(upper_fd, name, id, sizeof(uuid_t), 0, XATTR_CREATE)) return 0;
-        if (errno != EEXIST) return errno;
-        n = fgetxattr(upper_fd, name, id, sizeof(uuid_t), 0, 0);
-    }
-    if (n < 0) return errno;
-    if (n != sizeof(uuid_t) || (id[6] >> 4) != 4 || (id[8] & 0xc0) != 0x80) return EINVAL;
-    return 0;
-}
-
 static int create_shared(int *fd) {
     int64_t handle;
     int error = host_memory_create(sizeof(KernelInstanceShared), &handle);
@@ -146,21 +131,48 @@ static void attach_shared_table(InstanceJobs *jobs, KernelInstanceShared *shared
     table->lock_host = getpid();
 }
 
-enum InstanceChange { CAMERA_REMOVE, CAMERA_ADD, WATCH_CALENDAR, CALENDAR_SET };
+typedef struct {
+    InstanceJobs *jobs;
+    KernelLocalInstance *view;
+} InstanceChangeContext;
+
+static int change_alive(void *context, int64_t host) {
+    return shared_table_alive(((InstanceChangeContext *)context)->jobs, host);
+}
+
+static void change_notify(void *context, const KernelPidNotice *notice) {
+    KernelWake *wake = &((InstanceChangeContext *)context)->view->wake;
+    if (notice->channel && notice->pid > 0 && kernel_wake_channel_notify(wake, notice->pid, notice->channel)) return;
+    camera_wake(NULL, notice->host, notice->events);
+    kernel_wake_ring_host(wake, notice->host);
+    if (notice->pid > 0) kernel_wake_ring_pid(wake, notice->pid);
+}
+
+enum InstanceChange { CAMERA_REMOVE, CAMERA_ADD, WATCH_CALENDAR, CALENDAR_CHANGE, CALENDAR_SET };
 static int instance_change(InstanceJobs *jobs, enum InstanceChange change) {
     if (jobs->restoring) return EBUSY;
     KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
     if (!shared) return ENOMEM;
     static const KernelWakeHost wake_host = {.wake = camera_wake};
-    static const KernelProcessTableHost process_host = {.yield = shared_table_yield, .alive = shared_table_alive};
+    static const KernelProcessTableHost process_host = {
+        .yield = shared_table_yield, .alive = change_alive, .notify = change_notify,
+    };
     // The supervisor's own view of the instance, for as long as the change takes.
     KernelLocalInstance *view = malloc(sizeof(*view));
-    int error = view ? kernel_local_instance_init(view, shared, 0, &process_host, &wake_host, jobs) : -LINUX_ENOMEM;
+    InstanceChangeContext context = {jobs, view};
+    int error = view ? kernel_local_instance_init(view, shared, 0, &process_host, &wake_host, &context) : -LINUX_ENOMEM;
     if (!error) {
         view->processes.lock_host = getpid();
-        if (change == WATCH_CALENDAR) kernel_timerfd_monitor_realtime(&view->instance);
-        else if (change == CALENDAR_SET) kernel_timerfd_realtime_changed(&view->instance);
-        else error = kernel_camera_set(&view->instance, change == CAMERA_ADD);
+        if (change == CAMERA_ADD || change == CAMERA_REMOVE) {
+            error = kernel_camera_set(&view->instance, change == CAMERA_ADD);
+        } else {
+            unsigned mask = (jobs->calendar_port[0] ? 1u : 0u) | (jobs->calendar_port[1] ? 2u : 0u);
+            atomic_store(&shared->darwin_host_ports.calendar_mask, mask);
+            if (change == WATCH_CALENDAR && jobs->calendar_port[1]) kernel_timerfd_monitor_realtime(&view->instance);
+            if (!jobs->calendar_port[1]) atomic_store(&shared->events.realtime_monitored, 0);
+            if (change == CALENDAR_SET) kernel_timerfd_realtime_changed(&view->instance);
+            if (change != WATCH_CALENDAR) kernel_darwin_calendar_changed(&view->instance, change == CALENDAR_SET);
+        }
         kernel_local_instance_destroy(view);
     }
     free(view);
@@ -178,11 +190,12 @@ int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int 
     if (!shared) return ENOMEM;
     if (boot_darwin && upper_fd >= 0) {
         KernelDarwinIdentity *id = &shared->darwin_devices.identity;
-        int error = platform_uuid_load(upper_fd, id->platform);
+        int error = darwin_vp_store_init(&instance->vp_store, upper_fd, id->platform);
         if (error) {
             host_memory_unmap(shared, sizeof(*shared));
             return error;
         }
+        uuid_copy(id->platform, instance->vp_store.platform);
         uuid_unparse_upper(id->platform, id->platform_string);
     }
     if (boot_darwin) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
@@ -197,31 +210,34 @@ int instance_jobs_camera(InstanceJobs *jobs, int present) {
     return instance_change(jobs, present ? CAMERA_ADD : CAMERA_REMOVE);
 }
 
-// Mach consumes one send-once right per discontinuous calendar change.
-// Re-arm before waking readers. Rate adjustments alone must not cancel
-// absolute realtime timerfds.
-static int watch_calendar(mach_port_t port) {
+// A host receive right accepts only one outstanding calendar subscription.
+// Re-arm before waking readers. Only discontinuous SET events cancel timerfds.
+static int watch_calendar(mach_port_t port, int type) {
     mach_port_t host = mach_host_self();
-    kern_return_t result = host_request_notification(host, HOST_NOTIFY_CALENDAR_SET, port);
+    kern_return_t result = host_request_notification(host, type, port);
     mach_port_deallocate(mach_task_self(), host);
     return result == KERN_SUCCESS;
 }
 
+static void close_calendar(InstanceJobs *jobs, int type) {
+    mach_port_t port = jobs->calendar_port[type];
+    if (port) mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
+    jobs->calendar_port[type] = MACH_PORT_NULL;
+}
+
 static void read_calendar(InstanceJobs *jobs) {
-    if (!jobs->calendar_port || jobs->restoring) return;
-    struct { mach_msg_header_t header; mach_msg_max_trailer_t trailer; } msg;
-    mach_msg_return_t result = mach_msg(&msg.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
-                                       0, sizeof(msg), jobs->calendar_port, 0, MACH_PORT_NULL);
-    if (result != MACH_MSG_SUCCESS) return;
-    if (msg.header.msgh_id == HOST_CALENDAR_SET_REPLYID) {
-        if (!watch_calendar(jobs->calendar_port)) {
-            KernelInstanceShared *shared = host_memory_map(jobs->shared_fd, sizeof(*shared));
-            if (shared) {
-                atomic_store(&shared->events.realtime_monitored, 0);
-                host_memory_unmap(shared, sizeof(*shared));
-            }
-        }
-        instance_change(jobs, CALENDAR_SET);
+    if (jobs->restoring) return;
+    for (int type = HOST_NOTIFY_CALENDAR_CHANGE; type <= HOST_NOTIFY_CALENDAR_SET; ++type) {
+        mach_port_t port = jobs->calendar_port[type];
+        if (!port) continue;
+        struct { mach_msg_header_t header; mach_msg_max_trailer_t trailer; } msg;
+        mach_msg_return_t result = mach_msg(&msg.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                           0, sizeof(msg), port, 0, MACH_PORT_NULL);
+        int set = type == HOST_NOTIFY_CALENDAR_SET;
+        if (result != MACH_MSG_SUCCESS ||
+            msg.header.msgh_id != (set ? HOST_CALENDAR_SET_REPLYID : HOST_CALENDAR_CHANGED_REPLYID)) continue;
+        if (!watch_calendar(port, type)) close_calendar(jobs, type);
+        instance_change(jobs, set ? CALENDAR_SET : CALENDAR_CHANGE);
     }
 }
 
@@ -238,18 +254,22 @@ int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     }
     kernel_ptable_format(instance->records);
     kernel_ptable_attach(&instance->table, instance->records, NULL, NULL);
-    mach_port_t port;
-    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) == KERN_SUCCESS) {
-        if (watch_calendar(port) && !instance_change(instance, WATCH_CALENDAR)) instance->calendar_port = port;
-        else mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
+    for (int type = HOST_NOTIFY_CALENDAR_CHANGE; type <= HOST_NOTIFY_CALENDAR_SET; ++type) {
+        mach_port_t *port = &instance->calendar_port[type];
+        if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, port) == KERN_SUCCESS &&
+            !watch_calendar(*port, type)) close_calendar(instance, type);
+    }
+    if (instance_change(instance, WATCH_CALENDAR)) {
+        close_calendar(instance, HOST_NOTIFY_CALENDAR_CHANGE);
+        close_calendar(instance, HOST_NOTIFY_CALENDAR_SET);
     }
     start_dials(instance, egress);
     return 0;
 }
 
 void instance_jobs_destroy(InstanceJobs *instance) {
-    if (instance->calendar_port) mach_port_mod_refs(mach_task_self(), instance->calendar_port, MACH_PORT_RIGHT_RECEIVE, -1);
-    instance->calendar_port = MACH_PORT_NULL;
+    close_calendar(instance, HOST_NOTIFY_CALENDAR_CHANGE);
+    close_calendar(instance, HOST_NOTIFY_CALENDAR_SET);
     while (instance->exit_watches) {
         InstanceExitWatch *watch = instance->exit_watches;
         instance->exit_watches = watch->next;

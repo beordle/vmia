@@ -26,6 +26,8 @@ target darwin-x86_64-compat: macos-x86_64-compat
 
 # Tests: tests/linux (the instance broker, the system call filter), tests/windows (the Windows host
 # layer), tests/arch (each translator with the CPU model it shows the guest).
+target test-darwin-calendar: test-darwin-calendar
+target test-darwin-vp-store: test-darwin-vp-store
 target test-darwin-sha256: test-darwin-sha256
 target test-darwin-dispatch-read: test-darwin-dispatch-read
 target test-darwin-guarded-db: test-darwin-guarded-db
@@ -596,6 +598,7 @@ host/darwin/rootfs_ipc.c
 host/posix/ipc.c
 host/posix/dialer_host.c
 host/darwin/instance_jobs.c
+host/darwin/vp_store.c
 host/darwin/gpu_server.c
 host/darwin/gpu_proxy.c
 host/darwin/instance_service.c
@@ -702,6 +705,7 @@ host/darwin/process.c
 host/darwin/rootfs.c
 host/darwin/rootfs_ipc.c
 host/darwin/instance_jobs.c
+host/darwin/vp_store.c
 host/darwin/gpu_server.c
 host/darwin/gpu_proxy.c
 host/darwin/instance_service.c
@@ -1147,6 +1151,17 @@ host/linux/shadow_aarch64.c
 # (host/linux/leak_check.h); without LeakSanitizer linked it does nothing.
 [host-linux-leak-check]
 host/linux/leak_check.c
+
+[test-darwin-calendar]
+include host/posix
+include third_party/mbedtls/vmia
+include third_party/mbedtls/include
+../tests/elf-runtime/fixtures/darwin_calendar.c
+core/task/darwin_syscall.c
+
+[test-darwin-vp-store]
+../tests/elf-runtime/fixtures/darwin_vp_store.c
+host/darwin/vp_store.c
 
 [test-darwin-sha256]
 include third_party/mbedtls/vmia

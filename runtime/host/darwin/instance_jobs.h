@@ -7,6 +7,7 @@
 #include "instance_control.h"
 #include "serial.h"
 #include "tty_mode.h"
+#include "vp_store.h"
 #include <sys/types.h>
 
 enum { INSTANCE_JOB_MAGIC = 0x33464c45 };
@@ -56,9 +57,10 @@ typedef struct InstanceExitWatch InstanceExitWatch;
 typedef struct InstanceJobs {
     KernelPidTable *records;
     KernelProcessTable table;
+    DarwinVPStore vp_store; // supervisor only, borrowed upper for boot-darwin
     int events;
     int gpu_channel; // borrowed from the private supervisor, zero for a local service
-    unsigned calendar_port; // HOST_NOTIFY_CALENDAR_SET receive right
+    unsigned calendar_port[2]; // distinct receive rights for CHANGE and SET
     int record_fd;
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
     KernelBrokerHolds *holds;

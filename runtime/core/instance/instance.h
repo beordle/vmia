@@ -92,9 +92,12 @@ typedef struct {
     char text[KERNEL_DARWIN_CLIPBOARD_MAX];
 } KernelDarwinClipboard;
 
-enum { KERNEL_DARWIN_HOST_PORTS = 36 };
+enum { KERNEL_DARWIN_HOST_PORTS = 36, KERNEL_DARWIN_CALENDAR_WATCHES = 256 };
 typedef struct {
     _Atomic uint32_t channels[KERNEL_DARWIN_HOST_PORTS];
+    _Atomic uint32_t calendar_mask;
+    // One send-once right per receive channel, protected by the instance channel lock.
+    struct { uint32_t channel, type; } calendar[KERNEL_DARWIN_CALENDAR_WATCHES];
 } KernelDarwinHostPorts;
 
 enum {

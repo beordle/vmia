@@ -4961,6 +4961,82 @@ static int darwin_semaphore_create(const GuestMemory *memory, DarwinAbiState *st
     return DARWIN_KERN_SUCCESS;
 }
 
+// A notification right belongs to the instance, not the registrant's name
+// space. Generation-tagged channel handles survive a receive-right transfer.
+static int darwin_calendar_watch(Instance *instance, uint32_t channel, unsigned type) {
+    KernelDarwinHostPorts *ports = instance->darwin_host_ports;
+    if (!ports || !(atomic_load(&ports->calendar_mask) & (1u << type))) return DARWIN_KERN_NOT_SUPPORTED;
+    unsigned slot = KERNEL_DARWIN_CALENDAR_WATCHES;
+    kernel_channel_lock(instance->channels);
+    for (unsigned i = 0; i < KERNEL_DARWIN_CALENDAR_WATCHES; ++i) {
+        uint32_t other = ports->calendar[i].channel;
+        if (other == channel) {
+            kernel_channel_unlock(instance->channels);
+            return DARWIN_KERN_INVALID_CAPABILITY;
+        }
+        if (slot == KERNEL_DARWIN_CALENDAR_WATCHES && (!other || kernel_channel_is_dead(instance->channels, other)))
+            slot = i;
+    }
+    if (slot < KERNEL_DARWIN_CALENDAR_WATCHES) {
+        ports->calendar[slot].type = type;
+        ports->calendar[slot].channel = channel;
+    }
+    kernel_channel_unlock(instance->channels);
+    return slot < KERNEL_DARWIN_CALENDAR_WATCHES ? 0 : DARWIN_KERN_NO_SPACE;
+}
+
+void kernel_darwin_calendar_changed(Instance *instance, unsigned type) {
+    KernelDarwinHostPorts *ports = instance->darwin_host_ports;
+    if (type > 1 || !ports || !instance->channels) return;
+    uint32_t destinations[KERNEL_DARWIN_CALENDAR_WATCHES];
+    unsigned count = 0;
+    // Detach the whole batch before delivery. A receiver may immediately rearm.
+    kernel_channel_lock(instance->channels);
+    for (unsigned i = 0; i < KERNEL_DARWIN_CALENDAR_WATCHES; ++i) {
+        if (!ports->calendar[i].channel || ports->calendar[i].type != type) continue;
+        destinations[count++] = ports->calendar[i].channel;
+        ports->calendar[i].channel = 0;
+    }
+    kernel_channel_unlock(instance->channels);
+    DarwinMachEnvelope message = {
+        .header = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = sizeof(DarwinMachHeader), .id = 950 + (int)type},
+    };
+    KernelChannelPart part = {&message, sizeof(message)};
+    for (unsigned i = 0; i < count; ++i)
+        (void)kernel_channel_try_send_urgent(instance->channels, destinations[i], &part, 1, 0);
+}
+
+static int darwin_calendar_rpc(KernelTask *task, uint64_t send_address, uint64_t receive_address,
+                               uint32_t local, uint32_t sent, uint32_t capacity) {
+    const GuestMemory *memory = task->process->memory;
+    struct {
+        DarwinMachHeader header;
+        uint32_t descriptors;
+        DarwinMachPortDescriptor port;
+        uint8_t ndr[8];
+        uint32_t type;
+    } request;
+    if (sent != sizeof(request) || capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (guest_copy_in(memory, send_address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
+    if (!(request.header.bits & 0x80000000u) || request.descriptors != 1 || request.port.type ||
+        request.port.disposition != MACH_MAKE_SEND_ONCE) return MACH_SEND_INVALID_RIGHT;
+    DarwinPort *port = kernel_darwin_receive_port(&task->process->darwin, request.port.name);
+    if (!port && request.port.name && request.port.name != UINT32_MAX) return MACH_SEND_INVALID_RIGHT;
+    int status = request.type > 1 ? DARWIN_KERN_INVALID_ARGUMENT : DARWIN_KERN_INVALID_CAPABILITY;
+    if (port) {
+        int error = darwin_mach_export(task, port);
+        if (error) return error;
+        if (request.type <= 1) status = darwin_calendar_watch(task->process->instance, port->channel, request.type);
+        if (status) darwin_mach_send_once_notify_channel(task->process->darwin.channels, port->channel);
+    }
+    DarwinMachStatusReply reply = {
+        .header = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                   .local_port = local, .id = 317},
+        .ndr = {[4] = 1}, .result = status, .trailer_size = 8,
+    };
+    return guest_copy_out(memory, receive_address, &reply, sizeof(reply)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+}
+
 static int darwin_port_get_attributes_trap(const GuestMemory *memory, DarwinAbiState *state, const uint64_t args[6]) {
     enum { LIMITS_INFO = 1, RECEIVE_STATUS = 2, DNREQUESTS_SIZE = 3, INFO_EXT = 5 };
     if (args[0] != DARWIN_TASK_SELF) return DARWIN_MACH_SEND_INVALID_DEST;
@@ -4980,6 +5056,16 @@ static int darwin_port_get_attributes_trap(const GuestMemory *memory, DarwinAbiS
         words[3] = port->queue_limit ? port->queue_limit : 5;
         words[4] = port->message_count;
         words[5] = port->send_once_refs;
+        // A queued send-once message still owns its destination right until receive.
+        for (DarwinMachPacket *packet = port->messages; packet; packet = packet->next)
+            if (((packet->header.bits >> 8) & 255u) == MACH_MOVE_SEND_ONCE) ++words[5];
+        Instance *instance = state->memory_instance;
+        if (port->channel && instance && instance->darwin_host_ports) {
+            kernel_channel_lock(instance->channels);
+            for (unsigned i = 0; i < KERNEL_DARWIN_CALENDAR_WATCHES; ++i)
+                if (instance->darwin_host_ports->calendar[i].channel == port->channel) ++words[5];
+            kernel_channel_unlock(instance->channels);
+        }
         words[6] = port->send_refs ? 1u : 0u;
     } else if (args[2] == DNREQUESTS_SIZE) {
         needed = 1;
@@ -5160,6 +5246,49 @@ static int darwin_host_info_rpc(KernelTask *task, const DarwinHost *darwin, uint
         return DARWIN_KERN_NOT_SUPPORTED;
     reply.words[count] = 0;
     reply.words[count + 1] = 8;
+    return guest_copy_out(memory, receive_address, &reply, size + 8) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+}
+
+// mach_host.defs 216 and 219 share a request format. The host chooses
+// the revision based on the word count (not the receive buffer size).
+static int darwin_host_statistics_rpc(const GuestMemory *memory, const DarwinHost *darwin,
+                                      uint64_t address, uint64_t receive_address, uint32_t local, uint32_t sent,
+                                      uint32_t capacity, int32_t id) {
+    DarwinHostInfoRequest request;
+    if (sent != sizeof(request) || capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (guest_copy_in(memory, address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
+    int wide = id == 219;
+    uint32_t limit = wide ? 256 : 68;
+    if (request.count < limit) limit = request.count;
+    struct {
+        DarwinMachHeader header;
+        uint8_t ndr[8];
+        int32_t result;
+        uint32_t count;
+        int32_t words[256 + 2];
+    } reply = {
+        .header = {.bits = 18u << 8, .local_port = local, .id = id + 100},
+        .ndr = {[4] = 1}, .count = limit,
+    };
+    int status = DARWIN_KERN_INVALID_ARGUMENT;
+    // Load averages, VM and CPU counters, plus the two 64-bit extensions.
+    if (request.flavor >= 1 && request.flavor <= (wide ? 5 : 3)) {
+        if (!darwin->read_host_statistics) return DARWIN_KERN_NOT_SUPPORTED;
+        status = darwin->read_host_statistics(wide, request.flavor, reply.words, &reply.count);
+    }
+    if (status) {
+        DarwinMachStatusReply error = {
+            .header = {.bits = 18u << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                       .local_port = local, .id = id + 100},
+            .ndr = {[4] = 1}, .result = status, .trailer_size = 8,
+        };
+        return guest_copy_out(memory, receive_address, &error, sizeof(error)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
+    if (reply.count > limit) return DARWIN_KERN_FAILURE;
+    uint32_t size = offsetof(DarwinHostInfoReply, words) + reply.count * sizeof(int32_t);
+    if (capacity < size + 8) return DARWIN_KERN_INVALID_ARGUMENT;
+    reply.header.size = size;
+    reply.words[reply.count + 1] = 8;
     return guest_copy_out(memory, receive_address, &reply, size + 8) ? DARWIN_KERN_INVALID_ADDRESS : 0;
 }
 
@@ -5359,8 +5488,8 @@ static int darwin_task_special_port(KernelTask *task, uint64_t address,
         return DARWIN_KERN_INVALID_ARGUMENT;
     DarwinMachIntRequest request;
     if (guest_copy_in(memory, address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
-    if (request.value == 10) // TASK_DEBUG_CONTROL_PORT has no debugger attached to this guest
-        return darwin_port_reply(memory, address, local, DARWIN_MACH_PORT_NULL, 3509);
+    if (request.value == DARWIN_TASK_DEBUG_CONTROL_PORT)
+        return darwin_channel_reply(task, address, local, 3509, state->debug_control_channel);
     uint32_t channel;
     switch (request.value) {
     case DARWIN_TASK_BOOTSTRAP_PORT: {
@@ -5471,6 +5600,9 @@ static int darwin_set_special_port(KernelTask *task, uint64_t address, uint32_t 
     case DARWIN_TASK_BOOTSTRAP_PORT:
         error = darwin_resolve_bootstrap(task, request.port.name, &bootstrap);
         break;
+    case DARWIN_TASK_DEBUG_CONTROL_PORT:
+        error = darwin_resolve_special_channel(task, request.port.name, &access);
+        break;
     case DARWIN_TASK_ACCESS_PORT:
         if (state->task_access_channel) status = DARWIN_KERN_NO_ACCESS;
         else error = darwin_resolve_special_channel(task, request.port.name, &access);
@@ -5488,7 +5620,14 @@ static int darwin_set_special_port(KernelTask *task, uint64_t address, uint32_t 
     if (guest_copy_out(memory, address, &response, sizeof(response))) return DARWIN_KERN_INVALID_ADDRESS;
     if (status == DARWIN_KERN_SUCCESS) {
         if (request.which == DARWIN_TASK_BOOTSTRAP_PORT) state->bootstrap = bootstrap;
-        else state->task_access_channel = access;
+        else if (request.which == DARWIN_TASK_ACCESS_PORT) state->task_access_channel = access;
+        else if (state->debug_control_channel != access) {
+            // Hold a guest send right independently of the caller's port name.
+            if (access) kernel_channel_sender_add(state->channels, access);
+            if (state->debug_control_channel)
+                kernel_channel_sender_drop(state->channels, state->debug_control_channel);
+            state->debug_control_channel = access;
+        }
     }
     return DARWIN_KERN_SUCCESS;
 }
@@ -10353,6 +10492,10 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
     if (destination == DARWIN_HOST_SELF && state->host_refs) {
         if (id == DARWIN_IO_MAIN_PORT) return darwin_iokit_rpc(task, darwin, NULL, args[0], local, id, sent, capacity);
         if (id == 200) return darwin_host_info_rpc(task, darwin, send_address, receive_address, local, sent, capacity);
+        if (id == 217)
+            return darwin_calendar_rpc(task, send_address, receive_address, local, sent, capacity);
+        if (id == 216 || id == 219)
+            return darwin_host_statistics_rpc(memory, darwin, send_address, receive_address, local, sent, capacity, (int32_t)id);
         if (id == 202) { // host_page_size
             struct {
                 DarwinMachHeader header;
@@ -13286,7 +13429,11 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case -33: case -36: case -38:
         result.value = darwin_semaphore_trap(darwin, state, number, args);
         break;
-    case -40: result.value = darwin_port_get_attributes_trap(memory, state, args); break;
+    case -40:
+        if (args[0] == DARWIN_TASK_SELF && (args[2] == 2 || args[2] == 5))
+            kernel_darwin_poll_mach(task, darwin);
+        result.value = darwin_port_get_attributes_trap(memory, state, args);
+        break;
     case -41: case -42:
         result.value = darwin_port_guard(state, args, number == -41);
         break;
@@ -14449,6 +14596,8 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     darwin_inherit_registered(state, handles, 1);
     DarwinBootstrapPort bootstrap = state->bootstrap;
     uint32_t access = state->task_access_channel;
+    uint32_t debug = state->debug_control_channel;
+    if (debug) kernel_channel_sender_add(state->channels, debug);
     int storage_folders = state->storage_folders;
     enum DarwinPlatformCode platform_code = state->platform_code;
     uint64_t shared_cache_base = state->shared_cache_base;
@@ -14465,6 +14614,7 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     darwin_restore_registered(state, state->channels, handles, reused_page0);
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
+    state->debug_control_channel = debug;
     state->storage_folders = storage_folders;
     state->platform_code = platform_code;
     state->shared_cache_base = shared_cache_base;
@@ -14486,6 +14636,10 @@ void kernel_darwin_set_platform_code(KernelProcess *process, enum DarwinPlatform
 static void darwin_release_resources(DarwinAbiState *state, const DarwinHost *darwin) {
     state->pending_vault = (DarwinVaultLabel){0};
     darwin_sandbox_references_clear(state);
+    if (state->debug_control_channel) {
+        kernel_channel_sender_drop(state->channels, state->debug_control_channel);
+        state->debug_control_channel = 0;
+    }
     for (size_t i = 0; i < state->port_slots; ++i) {
         DarwinPort *port = darwin_port_at(state, i);
         if (port->counted_sender && port->channel && state->channels) {
@@ -14543,6 +14697,8 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     uint32_t handles[3] = {0};
     DarwinBootstrapPort bootstrap = preserve_registered ? state->bootstrap : (DarwinBootstrapPort){0};
     uint32_t access = preserve_registered ? state->task_access_channel : 0;
+    uint32_t debug = preserve_registered ? state->debug_control_channel : 0;
+    if (debug) state->debug_control_channel = 0; // transfer the reference across exec
     if (preserve_registered) darwin_inherit_registered(state, handles, 0);
     darwin_release_resources(state, darwin);
     free(state->active_channel_ports);
@@ -14561,6 +14717,7 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     darwin_restore_registered(state, state->channels, handles, NULL);
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
+    state->debug_control_channel = debug;
     kernel_mutex_init_fair(&state->abi_lock);
     state->abi_lock_ready = 1;
 }
@@ -14587,7 +14744,8 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
             return;
         }
     }
-    snapshot_begin(out, SNAPSHOT_DARWIN_PROCESS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(2));
+    snapshot_begin(out, SNAPSHOT_DARWIN_PROCESS,
+                   SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(st->debug_control_channel ? 3 : 2));
     snapshot_put_u64(out, st->shared_cache_base);
     snapshot_put_u32(out, (uint32_t)st->platform_code);
     snapshot_put_u32(out, st->next_port);
@@ -14596,6 +14754,7 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
     snapshot_put_u32(out, st->bootstrap.channel);
     snapshot_put_u32(out, (uint32_t)st->bootstrap.cleared);
     snapshot_put_u32(out, st->task_access_channel);
+    if (st->debug_control_channel) snapshot_put_u32(out, st->debug_control_channel);
     snapshot_put_u32(out, st->clock_refs[0]);
     snapshot_put_u32(out, st->clock_refs[1]);
     snapshot_put_u32(out, st->registered_ports[0]);
@@ -14748,6 +14907,7 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
     st->bootstrap.channel = snapshot_get_u32(in);
     st->bootstrap.cleared = (int)snapshot_get_u32(in);
     st->task_access_channel = snapshot_get_u32(in);
+    if (version >= 3) st->debug_control_channel = snapshot_get_u32(in);
     st->clock_refs[0] = snapshot_get_u32(in);
     st->clock_refs[1] = snapshot_get_u32(in);
     st->registered_ports[0] = snapshot_get_u32(in);

@@ -590,3 +590,57 @@ missed (exit 1) or insufficient evidence (exit 2). It cannot establish
 successful service publication. Use the separate `services` stage to
 check publication, then verify account operations and the GUI separately.
 There is no emulated credential user client or key storage backend here.
+
+## 19. VP records and Mach dependencies during boot
+
+The supervisor opens a DarwinVPStore on the already open upper directory
+when it configures a Darwin boot. It retains a borrowed descriptor for the
+mount lifetime. The public v4 platform UUID from section 17 is still the
+identity. The store never resolves a guest pathname. Separate KeyStore and
+CredentialManager xattrs contain a 40-byte little-endian header (VPS1,
+domain index, platform UUID, revision, byte length and reserved zero)
+and up to 16 KiB of opaque bytes. An absent record has revision zero.
+A write with no data is a tombstone. Cooperating writers use a fresh open
+file description, flock and an expected revision to serialize replacement
+of one attribute. A stale writer gets EAGAIN. There is no transaction
+across the two domains. Boot rejects orphaned or malformed records and
+leaves them in place.
+
+The upper is untrusted. Its owner can remove, replay or change attributes,
+including the UUID. A provider must seal and authenticate its own records,
+bind them to the correct platform and domain, and address rollback. Only
+initialization and validation are wired to boot. Read and commit are
+exercised with synthetic fixtures. No Apple credential user client calls
+these operations yet. This layer does not publish services or read host
+credentials.
+
+Mach behavior is independent of the provider lookup result.
+
+* A task may set and retrieve its own guest debug control port (selector
+  10). Retain a guest send right across replacement, fork and exec, and
+  drop it on clear or teardown. The optional channel follows the task
+  access channel in Darwin process snapshot version 3. Without it the
+  writer still emits version 2.
+* Host statistics calls 216 and 219 use bounded scratch storage for
+  read-only host aggregates. The legacy flavors are load, VM and CPU.
+  The wide form adds VM64 and EXTMOD64. Guest addresses and port names
+  stay in core. Invalid flavors and short buffers return MIG errors.
+* Host notification 217 uses two independent supervisor receive rights for
+  calendar change and calendar set. The supervisor rearms before waking
+  readers. Only SET cancels absolute realtime timerfds. One instance can
+  hold 256 transient subscriptions, at most one per receive channel.
+  The channel lock protects registration and batch removal. Send after
+  unlocking so a receiver can rearm. The generation is part of the handle,
+  so delivery to a destroyed channel cannot target its replacement.
+  Duplicate or invalid requests with a valid receive right return a
+  send-once notification. Receive status includes outstanding watches and
+  queued send-once destinations. Subscriptions are not snapshotted.
+  As with other urgent notifications, global queue exhaustion can drop
+  delivery. Host kext requests (425) remain unsupported.
+
+Check I covers store isolation, contention, malformed metadata during
+boot, the native and Shadow Mach fixture, and a simulated calendar batch
+with re-registration during delivery. The batch test substitutes the
+channel transport and leaves the host clock untouched. Real clock changes,
+snapshot restoration, the full check I and a post-login Finder session
+have not been verified.

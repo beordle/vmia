@@ -416,6 +416,18 @@ static int read_host_info(int32_t flavor, int32_t values[12]) {
     return result == KERN_SUCCESS && count == expected ? 0 : -LINUX_EIO;
 }
 
+// The kernel supplies a bounded scratch buffer. No guest pointer or guest
+// port name crosses into the host RPC.
+static int read_host_statistics(int wide, int32_t flavor, int32_t *words, uint32_t *count) {
+    mach_port_t host = mach_host_self();
+    mach_msg_type_number_t n = *count;
+    kern_return_t result = wide ? host_statistics64(host, flavor, words, &n)
+                                : host_statistics(host, flavor, words, &n);
+    mach_port_deallocate(mach_task_self(), host);
+    *count = n;
+    return result;
+}
+
 static int host_timebase(uint32_t values[2]) {
     mach_timebase_info_data_t info;
     if (mach_timebase_info(&info) != KERN_SUCCESS) return -LINUX_EIO;
@@ -853,6 +865,7 @@ const DarwinHost darwin_guest_primitives = {
     .sysctl_mib = host_mib,
     .sysctl_read = host_sysctl,
     .read_host_info = read_host_info,
+    .read_host_statistics = read_host_statistics,
     .timebase = host_timebase,
     .absolute_ticks = mach_absolute_time,
     .continuous_ticks = mach_continuous_time,

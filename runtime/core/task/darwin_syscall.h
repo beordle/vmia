@@ -182,6 +182,7 @@ typedef struct {
     int (*sysctl_mib)(const char *name, int *mib, size_t *count);
     int (*sysctl_read)(const char *name, void *data, size_t *size);
     int (*read_host_info)(int32_t flavor, int32_t result[12]);
+    int (*read_host_statistics)(int wide, int32_t flavor, int32_t *words, uint32_t *count);
     int (*timebase)(uint32_t result[2]);
     uint64_t (*absolute_ticks)(void); // Same clock and units as the guest's mach_absolute_time.
     uint64_t (*continuous_ticks)(void); // Same clock and units as the guest's mach_continuous_time.
@@ -401,7 +402,7 @@ typedef struct {
     int executable_signer_verified;
     uint32_t next_port, host_refs, bootstrap_refs;
     DarwinBootstrapPort bootstrap;
-    uint32_t task_access_channel;
+    uint32_t task_access_channel, debug_control_channel;
     uint32_t clock_refs[2];
     uint32_t registered_ports[3];
     struct KernelChannels *channels;
@@ -494,6 +495,7 @@ void kernel_darwin_fork(DarwinAbiState *state);
 void kernel_darwin_set_platform_code(struct KernelProcess *process, enum DarwinPlatformCode code);
 void kernel_darwin_kevent_proc_ready(struct KernelProcess *process);
 void kernel_darwin_kevent_proc_reset(struct KernelProcess *process);
+void kernel_darwin_calendar_changed(struct Instance *instance, unsigned type);
 void kernel_darwin_poll_mach(struct KernelTask *task, const DarwinHost *darwin);
 uint32_t kernel_darwin_thread_port(DarwinAbiState *state);
 void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name);

@@ -183,6 +183,8 @@ tests/elf-runtime/fixtures/darwin_sha256.c I
 runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
 tests/elf-runtime/fixtures/darwin_iokit_child.c I
 tests/elf-runtime/fixtures/darwin_mach_destination.c I
+tests/elf-runtime/fixtures/darwin_calendar.c I
+tests/elf-runtime/fixtures/darwin_vp_store.c I
 tests/elf-runtime/fixtures/darwin_shm_child.c I
 tests/elf-runtime/fixtures/darwin_notify_child.c I
 tests/elf-runtime/darwin_boot_storage.sh I
@@ -936,6 +938,15 @@ check_I() {
             python3 -B "$runtime/../tests/elf-runtime/test_darwin_desktop.py" &&
             sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
             sh "$runtime/../tests/elf-runtime/darwin_boot_identity.sh" "$darwin_vm" &&
+            src=$(runtime_target_sources "$runtime" test-darwin-calendar) &&
+            cflags=$(runtime_target_cflags "$runtime" test-darwin-calendar) &&
+            xcrun clang -arch arm64 -O1 -Wall -Wextra -Werror -I "$runtime" $cflags -Wl,-dead_strip $src -o "$out/I.calendar" &&
+            "$out/I.calendar" &&
+            src=$(runtime_target_sources "$runtime" test-darwin-vp-store) &&
+            xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -I "$runtime" $src -o "$out/I.vp-store" &&
+            store_tmp=$(mktemp -d "$out/vp-store.XXXXXX") &&
+            mkdir "$store_tmp/first" "$store_tmp/second" &&
+            "$out/I.vp-store" "$store_tmp/first" "$store_tmp/second" &&
             xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror "$runtime/../tests/elf-runtime/fixtures/darwin_mach_destination.c" \
                 -framework IOKit -o "$out/I.mach-destination" &&
             "$out/I.mach-destination" &&
