@@ -902,9 +902,28 @@ case "$run_options" in
     *window-fork=host*) ;;
     *window=*) host_processes=1 ;;
 esac
-filters() { # expected-mode option...
-    mode=$1
+# What is counted is the filters each process has beyond the ones this script already runs under:
+# a CI runner's service manager filters its jobs (systemd's RestrictSUIDSGID, ProtectKernel...), so
+# the mode alone ("2") cannot tell the worker's filter from the runner's. Seccomp_filters (Linux 5.9)
+# counts them; without it, only an unfiltered script can tell, and a filtered one says it skipped.
+seccomp_field() { # field file...
+    field=$1
     shift
+    sed -n "s/^$field:[[:space:]]*//p" "$@" | tr '\n' ' '
+}
+own_filters=$(seccomp_field Seccomp_filters /proc/self/status)
+own_mode=$(seccomp_field Seccomp /proc/self/status)
+filters() { # added|none option...
+    want=$1
+    shift
+    if [ -n "$own_filters" ]; then
+        field=Seccomp_filters base=${own_filters% }
+    elif [ "${own_mode% }" = 0 ]; then
+        field=Seccomp base=0
+    else
+        printf 'filters: skipped (this script is filtered already, mode %s, and the kernel does not count filters)\n' "$own_mode"
+        return 0
+    fi
     $run "$@" --root / "$out/smoke" pause &
     broker=$!
     found=
@@ -913,22 +932,29 @@ filters() { # expected-mode option...
         if [ "$host_processes" = 1 ]; then
             # The guest has started once the process has a thread besides the first (the guest's).
             [ "$(ls "/proc/$broker/task" 2>/dev/null | wc -l)" -ge 2 ] &&
-                found="$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$broker/status")" &&
-                [ "$found" = "$mode" ] && found="$mode $mode " && break
+                found="$(seccomp_field $field "/proc/$broker/status")" && break
         else
-            guest=$(pgrep -P "$broker") && found="$(sed -n 's/^Seccomp:[[:space:]]*//p' "/proc/$broker/status" \
-                "/proc/$guest/status" | tr '\n' ' ')" && [ "$found" = "$mode $mode " ] && break
+            guest=$(pgrep -P "$broker") && found="$(seccomp_field $field "/proc/$broker/status" \
+                "/proc/$guest/status")" && [ -n "$found" ] && break
         fi
         tries=$((tries + 1))
         sleep 0.1
     done
     kill "$broker"
     wait "$broker" || :
-    printf 'filters: %s\n' "$found"
-    test "$found" = "$mode $mode "
+    printf 'filters: %s (%s; this script: %s)\n' "$found" "$field" "$base"
+    [ -n "$found" ] || return 1
+    for count in $found; do
+        if [ "$field" = Seccomp ]; then
+            # Without counts, "added" is mode 2 over an unfiltered script and "none" is mode 0.
+            case $want in added) [ "$count" = 2 ] ;; none) [ "$count" = 0 ] ;; esac || return 1
+        else
+            case $want in added) [ "$count" -gt "$base" ] ;; none) [ "$count" -eq "$base" ] ;; esac || return 1
+        fi
+    done
 }
-expect syscall-filter-worker 0 filters 2
-expect syscall-filter-worker-unsafe 0 filters 0 --debug no-seccomp
+expect syscall-filter-worker 0 filters added
+expect syscall-filter-worker-unsafe 0 filters none --debug no-seccomp
 
 # Instructions that would leave translated code, enter a kernel or change the host's thread state
 # (tests/linux/escape.c): each does what it does on 64-bit Linux, never on the host. Linux's
