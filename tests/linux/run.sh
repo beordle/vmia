@@ -438,6 +438,11 @@ for window in chunked linear; do
     expect shadow-ptrace-syscall-window-$window 0 timeout 60 $run --debug window=$window --root / \
         "$out/ptrace_syscall"
 done
+# Hybrid execution is not for a guest window (refactor/44-hybrid-native.md): its signal shells take GS
+# for the thread block, so the worker does not turn it on by itself for a window (the breakpoint of
+# shadow-ptrace-window-* ended in a host SIGSEGV when it did), and refuses the two together.
+expect shadow-window-hybrid-refused 125 $run --debug window=chunked --debug shadow-hybrid --root / "$out/ptrace"
+expect_line shadow-window-hybrid-refused stderr 'vmia: --debug shadow-hybrid: does not run with --debug window'
 # A fork child's private file mappings (written, dropped, protected, moved pages, a file written after
 # the fork) and the memory of processes that get the window of one that ended (fork_file.c): natively,
 # and in the worker without windows, in both kinds of window in-process, and with host forks.

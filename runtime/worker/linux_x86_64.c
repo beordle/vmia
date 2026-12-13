@@ -2870,7 +2870,13 @@ int instance_run(const RunSpec *spec) {
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
         fail("--engine hv is only supported on macOS Apple Silicon");
 #if !defined(__aarch64__)
-    if (!debug_option("shadow-hybrid") && !debug_option("no-seccomp")) {
+    // Hybrid execution and a guest window exclude each other (refactor/44-hybrid-native.md): the
+    // hybrid signal shells take GS for the thread block (gs:0x28, its engine state), where a
+    // window's translated code has the window's base or its chunks' delta table in GS, so a host
+    // signal in translated code (a guest's int3, a kick) would read and write guest memory there.
+    if (debug_option("window") && debug_option("shadow-hybrid"))
+        fail_setting("--debug shadow-hybrid", "does not run with --debug window");
+    if (!debug_option("shadow-hybrid") && !debug_option("no-seccomp") && !debug_option("window")) {
         // Auto-enable native/shadow hybrid acceleration on audited Linux x86-64 CPUs in BOTH
         // default safe mode (protected by Landlock / zero-open seccomp-bpf cage + zero-trust
         // broker) and --unsafe mode. Unaudited CPUs fall back to pure shadow automatically.
