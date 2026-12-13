@@ -234,8 +234,8 @@ JS
 
 </details>
 
-See the [SDK guide](runtime/embed/README.md) for browser integration and worker
-threads. The [browser recipes](docs/cookbook.md#4-browser-webassembly--single-file-html5-oci2html)
+See the [SDK guide](runtime/embed/README.md) for the OCI image tool, browser
+integration and worker threads. The [browser recipes](docs/cookbook.md#4-browser-webassembly--single-file-html5-oci2html)
 cover static hosting and offline HTML.
 
 ## Platform support

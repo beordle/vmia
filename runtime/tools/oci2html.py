@@ -3,7 +3,7 @@
 
 Pulls an image directly from any OCI Distribution v2 registry (Docker Hub, GHCR,
 Quay, Harbor, ACR, TCR, etc.) or reads a local `docker save` / OCI tarball,
-merges layers in memory with full OCI whiteout semantics (no root, no host
+merges layers with OCI whiteout semantics (no root, no host
 symlink issues), packs an ELFROOT3 rootfs.pack, and bundles it with vmia.wasm
 into a single double-clickable HTML5 file via build_html.py.
 
@@ -18,11 +18,12 @@ Examples:
 """
 
 import argparse
+from contextlib import contextmanager
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import shutil
@@ -129,7 +130,7 @@ class OciClient:
             raise RuntimeError(f"OCI token endpoint {realm} returned no token")
         return tok
 
-    def request_bytes(self, path: str, accept: str = "*/*") -> bytes:
+    def request(self, path: str, accept: str = "*/*"):
         url = self._url(path)
         for attempt in range(2):
             headers = {"Accept": accept, "User-Agent": "vmia-oci2html/1.0"}
@@ -137,8 +138,7 @@ class OciClient:
                 headers["Authorization"] = f"Bearer {self.token}"
             req = urllib.request.Request(url, headers=headers)
             try:
-                with urllib.request.urlopen(req, timeout=180) as resp:
-                    return resp.read()
+                return urllib.request.urlopen(req, timeout=180)
             except urllib.error.HTTPError as e:
                 if e.code == 401 and attempt == 0:
                     www = e.headers.get("WWW-Authenticate", "")
@@ -150,9 +150,13 @@ class OciClient:
                 raise RuntimeError(f"HTTP {e.code} for {url}: {body}") from e
         raise RuntimeError(f"failed to fetch {url}")
 
+    def request_bytes(self, path: str, accept: str = "*/*") -> bytes:
+        with self.request(path, accept) as response:
+            return response.read()
+
     def pull_manifest_and_config(
         self, repo: str, ref: str, requested_arch: str
-    ) -> tuple[dict, dict, str]:
+    ) -> tuple[dict, dict, str, str]:
         raw = self.request_bytes(f"/v2/{repo}/manifests/{ref}", accept=MANIFEST_ACCEPT)
         doc = json.loads(raw.decode("utf-8"))
 
@@ -195,38 +199,58 @@ class OciClient:
             config = json.loads(cfg_bytes.decode("utf-8"))
             if requested_arch == "auto" and config.get("architecture") in ("arm64", "amd64"):
                 chosen_arch = config["architecture"]
-        return doc, config, chosen_arch
+        return doc, config, chosen_arch, "sha256:" + hashlib.sha256(raw).hexdigest()
 
     def fetch_blob(self, repo: str, digest: str, cache_dir: Path) -> Path:
         algo, hex_hash = digest.split(":", 1)
+        if not re.fullmatch(r"[a-z0-9]+", algo):
+            raise RuntimeError(f"unsupported layer digest: {digest}")
+        checksum = hashlib.new(algo)
+        if not checksum.digest_size or not re.fullmatch(r"[0-9a-f]+", hex_hash) or len(hex_hash) != 2 * checksum.digest_size:
+            raise ValueError(f"invalid layer digest: {digest}")
         cached = cache_dir / f"{algo}_{hex_hash}.blob"
         if cached.is_file():
             return cached
-        data = self.request_bytes(f"/v2/{repo}/blobs/{digest}")
-        if algo == "sha256":
-            actual = hashlib.sha256(data).hexdigest()
-            if actual != hex_hash:
-                raise RuntimeError(f"digest mismatch for {digest}: got {actual}")
         cached.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cached.with_suffix(".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(cached)
+        with tempfile.NamedTemporaryFile(dir=cache_dir, delete=False) as output:
+            tmp = Path(output.name)
+        try:
+            with self.request(f"/v2/{repo}/blobs/{digest}") as response, tmp.open("wb") as output:
+                while chunk := response.read(1 << 20):
+                    checksum.update(chunk)
+                    output.write(chunk)
+            if checksum.hexdigest() != hex_hash:
+                raise RuntimeError(f"digest mismatch for {digest}: got {checksum.hexdigest()}")
+            tmp.replace(cached)
+        finally:
+            tmp.unlink(missing_ok=True)
         return cached
 
 
-def _decompress_if_zstd(raw: bytes) -> bytes:
-    if raw[:4] != b"\x28\xb5\x2f\xfd":
-        return raw
+@contextmanager
+def open_layer(stream):
+    zstd_magic = stream.read(4) == b"\x28\xb5\x2f\xfd"
+    stream.seek(0)
+    if not zstd_magic:
+        with tarfile.open(fileobj=stream, mode="r:*") as tar:
+            yield tar
+        return
     try:
-        import compression.zstd as zstd  # Python 3.14+
-        return zstd.decompress(raw)
+        from compression.zstd import ZstdFile  # Python 3.14+
     except ImportError:
-        pass
-    zstd_bin = shutil.which("zstd")
-    if not zstd_bin:
-        raise RuntimeError("zstd layer encountered, but `zstd` CLI is not installed")
-    res = subprocess.run([zstd_bin, "-dc"], input=raw, capture_output=True, check=True)
-    return res.stdout
+        zstd_bin = shutil.which("zstd")
+        if not zstd_bin:
+            raise RuntimeError("zstd layer encountered, but `zstd` CLI is not installed") from None
+        with tempfile.TemporaryFile() as packed, tempfile.TemporaryFile() as unpacked:
+            shutil.copyfileobj(stream, packed)
+            packed.seek(0)
+            subprocess.run([zstd_bin, "-dc"], stdin=packed, stdout=unpacked, check=True)
+            unpacked.seek(0)
+            with tarfile.open(fileobj=unpacked, mode="r:") as tar:
+                yield tar
+    else:
+        with ZstdFile(stream, "rb") as unpacked, tarfile.open(fileobj=unpacked, mode="r:") as tar:
+            yield tar
 
 
 def _remove_subtree(entries: dict, target: bytes) -> None:
@@ -250,19 +274,17 @@ def _ensure_parent_dirs(entries: dict, path: bytes) -> None:
             entries[cur] = (0o040755, 0, 0, 0, cur, b"")
 
 
-def apply_layer_bytes(entries: dict, raw: bytes) -> None:
-    """Apply one OCI/Docker tar layer into `entries` with full whiteout semantics."""
-    raw = _decompress_if_zstd(raw)
-    bio = io.BytesIO(raw)
-    with tarfile.open(fileobj=bio, mode="r:*") as tar:
+def apply_layer(entries: dict, stream, scratch: Path) -> None:
+    """Apply an OCI/Docker tar layer, spooling regular files under private host names."""
+    with open_layer(stream) as tar:
         members = tar.getmembers()
         # Pass 1: handle OCI opaque & file whiteouts first
         for m in members:
-            rel = os.path.normpath(m.name.lstrip("/")).replace(os.sep, "/")
-            if rel in (".", "") or rel.startswith("../"):
+            rel = posixpath.normpath(m.name.lstrip("/"))
+            if rel in (".", "", "..") or rel.startswith("../"):
                 continue
-            base = os.path.basename(rel)
-            parent = os.path.dirname(rel)
+            base = posixpath.basename(rel)
+            parent = posixpath.dirname(rel)
             parent_b = b"/" if not parent or parent == "." else os.fsencode("/" + parent)
             if base == ".wh..wh..opq":
                 _remove_children(entries, parent_b)
@@ -272,12 +294,11 @@ def apply_layer_bytes(entries: dict, raw: bytes) -> None:
                 _remove_subtree(entries, victim_b)
 
         # Pass 2: apply actual entries
-        regular: dict[str, bytes] = {}
         for m in members:
-            rel = os.path.normpath(m.name.lstrip("/")).replace(os.sep, "/")
-            if rel in (".", "") or rel.startswith("../"):
+            rel = posixpath.normpath(m.name.lstrip("/"))
+            if rel in (".", "", "..") or rel.startswith("../"):
                 continue
-            base = os.path.basename(rel)
+            base = posixpath.basename(rel)
             if base.startswith(".wh."):
                 continue
             name = os.fsencode("/" + rel)
@@ -289,19 +310,19 @@ def apply_layer_bytes(entries: dict, raw: bytes) -> None:
                 target = os.fsencode(m.linkname)
                 entries[name] = (0o120000 | mode, m.uid, m.gid, len(target), name, target)
             elif m.isfile():
-                f = tar.extractfile(m)
-                contents = f.read() if f is not None else b""
-                regular[rel] = name
-                entries[name] = (0o100000 | mode, m.uid, m.gid, len(contents), name, contents)
+                with tar.extractfile(m) as source, tempfile.NamedTemporaryFile(dir=scratch, delete=False) as data:
+                    shutil.copyfileobj(source, data)
+                    path = Path(data.name)
+                entries[name] = (0o100000 | mode, m.uid, m.gid, m.size, path, pack_rootfs.Copier(path))
             elif m.islnk():
-                src_rel = os.path.normpath(m.linkname.lstrip("/")).replace(os.sep, "/")
-                src_name = regular.get(src_rel) or os.fsencode("/" + src_rel)
+                src_rel = posixpath.normpath(m.linkname.lstrip("/"))
+                src_name = os.fsencode("/" + src_rel)
                 if src_name in entries:
                     first = entries[src_name]
                     entries[name] = (0o100000 | mode, m.uid, m.gid, first[3], first[4], first[5])
 
 
-def load_local_tar(tar_path: Path) -> tuple[dict, dict, str]:
+def load_local_tar(tar_path: Path, scratch: Path) -> tuple[dict, dict, str]:
     """Load layers & config from a `docker save` or OCI archive tarball."""
     entries: dict = {}
     config: dict = {}
@@ -318,7 +339,8 @@ def load_local_tar(tar_path: Path) -> tuple[dict, dict, str]:
                     chosen_arch = config["architecture"]
             for layer_name in item.get("Layers", []):
                 print(f"oci2html: applying layer {layer_name}")
-                apply_layer_bytes(entries, outer.extractfile(layer_name).read())
+                with outer.extractfile(layer_name) as layer:
+                    apply_layer(entries, layer, scratch)
         elif "index.json" in names:
             idx = json.loads(outer.extractfile("index.json").read().decode("utf-8"))
             m_desc = idx["manifests"][0]
@@ -331,11 +353,13 @@ def load_local_tar(tar_path: Path) -> tuple[dict, dict, str]:
             for layer in m_doc.get("layers", []):
                 l_algo, l_h = layer["digest"].split(":", 1)
                 print(f"oci2html: applying layer {l_h[:12]}")
-                apply_layer_bytes(entries, outer.extractfile(f"blobs/{l_algo}/{l_h}").read())
+                with outer.extractfile(f"blobs/{l_algo}/{l_h}") as layer:
+                    apply_layer(entries, layer, scratch)
         else:
             # Plain rootfs tar archive (e.g., alpine-minirootfs.tar.gz)
             print(f"oci2html: loading plain rootfs tar {tar_path}")
-            apply_layer_bytes(entries, tar_path.read_bytes())
+            with tar_path.open("rb") as layer:
+                apply_layer(entries, layer, scratch)
     return entries, config, chosen_arch
 
 
@@ -357,6 +381,86 @@ def default_cmd_from_config(config: dict) -> str:
     if parts in (["/bin/sh"], ["sh"], ["/bin/ash"]):
         return "/bin/sh -l"
     return " ".join(shlex.quote(p) for p in parts)
+
+
+def image_identity(entries, user: str) -> str:
+    """Resolve the image user against its own passwd and group files."""
+    if not user:
+        return ""
+    if not isinstance(user, str):
+        raise ValueError("image user must be a string")
+
+    def account(path, name, column):
+        entry = entries.get(path)
+        if entry and isinstance(entry[5], pack_rootfs.Copier):
+            with entry[5].path.open(encoding="utf-8", errors="replace") as records:
+                for line in records:
+                    fields = line.rstrip("\n").split(":")
+                    if len(fields) > column and (fields[column] == name if name.isdecimal() else fields[0] == name):
+                        return fields
+        return None
+
+    uid, _, gid = user.partition(":")
+    passwd = account(b"/etc/passwd", uid, 2)
+    if not uid.isdecimal():
+        if not passwd:
+            raise ValueError(f"image user is missing from /etc/passwd: {uid}")
+        uid = passwd[2]
+    if not gid:
+        gid = passwd[3] if passwd and len(passwd) > 3 else "0"
+    elif not gid.isdecimal():
+        group = account(b"/etc/group", gid, 2)
+        if not group:
+            raise ValueError(f"image group is missing from /etc/group: {gid}")
+        gid = group[2]
+    if any(not re.fullmatch(r"[0-9]+", value) or int(value) >= 0xFFFFFFFF for value in (uid, gid)):
+        raise ValueError(f"invalid image identity: {user}")
+    return f"{int(uid)}:{int(gid)}"
+
+
+def prepare_rootfs(pack_path: Path, image, archive, arch, *, token="", mirror="", strip=False, resolve_user=False):
+    """Prepare an ELFROOT3 file and return the image configuration and provenance."""
+    digest = None
+    with tempfile.TemporaryDirectory(prefix="vmia-oci-layers-") as scratch_dir:
+        scratch = Path(scratch_dir)
+        if archive:
+            entries, config, chosen_arch = load_local_tar(Path(archive), scratch)
+            if not config and arch != "auto":
+                chosen_arch = arch
+            label = Path(archive).stem
+        else:
+            registry, repo, ref = parse_image_ref(image)
+            label = image
+            print(f"oci2html: pulling {registry}/{repo}:{ref} (arch={arch}) ...")
+            cache_dir = Path(os.environ.get("VMIA_HOME", Path.home() / ".vmia")) / "oci-cache"
+            client = OciClient(registry, token=token, mirror=mirror)
+            manifest, config, chosen_arch, digest = client.pull_manifest_and_config(repo, ref, arch)
+            layers = manifest.get("layers") or []
+            if not layers:
+                raise RuntimeError(f"manifest for {image} has no layers")
+            entries = {}
+            for index, layer in enumerate(layers, 1):
+                layer_digest = layer["digest"]
+                size_kb = (layer.get("size") or 0) // 1024
+                print(f"oci2html: [{index}/{len(layers)}] layer {layer_digest[:19]}... ({size_kb} KiB)")
+                with client.fetch_blob(repo, layer_digest, cache_dir).open("rb") as stream:
+                    apply_layer(entries, stream, scratch)
+        actual_arch = config.get("architecture", chosen_arch)
+        actual_os = config.get("os", "linux")
+        if actual_os != "linux" or actual_arch not in ("arm64", "amd64"):
+            raise ValueError(f"unsupported image platform: {actual_os}/{actual_arch}")
+        if arch != "auto" and actual_arch != arch:
+            raise ValueError(f"requested linux/{arch}, image is linux/{actual_arch}")
+        if strip:
+            removed = strip_bloat(entries)
+            if removed:
+                print(f"oci2html: stripped {removed} doc/man/cache entries")
+        print(f"oci2html: merged rootfs has {len(entries)} entries (linux/{actual_arch})")
+        user = (config.get("config") or {}).get("User") or ""
+        identity = image_identity(entries, user) if resolve_user else ""
+        pack_path.parent.mkdir(parents=True, exist_ok=True)
+        pack_rootfs.write_image(pack_path, entries)
+    return config, actual_arch, label, digest, identity
 
 
 def ensure_wasm(explicit_wasm: str) -> Path:
@@ -418,42 +522,13 @@ def main() -> None:
     if not args.image and not args.tar:
         ap.error("provide an OCI image reference (e.g., alpine:3.21) or --tar PATH")
 
-    cache_dir = Path(os.environ.get("VMIA_HOME", Path.home() / ".vmia")) / "oci-cache"
-
-    if args.tar:
-        entries, config, chosen_arch = load_local_tar(Path(args.tar))
-        if args.arch != "auto":
-            chosen_arch = args.arch
-        label = Path(args.tar).stem
-    else:
-        registry, repo, ref = parse_image_ref(args.image)
-        label = args.image
-        print(f"oci2html: pulling {registry}/{repo}:{ref} (arch={args.arch}) ...")
-        client = OciClient(registry, token=args.token, mirror=args.mirror)
-        manifest, config, chosen_arch = client.pull_manifest_and_config(repo, ref, args.arch)
-        layers = manifest.get("layers") or []
-        if not layers:
-            raise RuntimeError(f"manifest for {args.image} has no layers")
-        entries = {}
-        for i, layer in enumerate(layers, 1):
-            digest = layer["digest"]
-            size_kb = (layer.get("size") or 0) // 1024
-            print(f"oci2html: [{i}/{len(layers)}] layer {digest[:19]}... ({size_kb} KiB)")
-            blob_path = client.fetch_blob(repo, digest, cache_dir)
-            apply_layer_bytes(entries, blob_path.read_bytes())
-
-    if not args.no_strip:
-        stripped = strip_bloat(entries)
-        if stripped:
-            print(f"oci2html: stripped {stripped} doc/man/cache entries")
-
-    print(f"oci2html: merged rootfs has {len(entries)} entries (linux/{chosen_arch})")
-
     with tempfile.TemporaryDirectory(prefix="vmia-oci2html-") as tmp:
         tmp_dir = Path(tmp)
         pack_path = Path(args.output) if args.pack_only else (tmp_dir / "rootfs.pack")
-        pack_path.parent.mkdir(parents=True, exist_ok=True)
-        pack_rootfs.write_image(pack_path, entries)
+        config, chosen_arch, label, _, _ = prepare_rootfs(
+            pack_path, args.image, args.tar, args.arch,
+            token=args.token, mirror=args.mirror, strip=not args.no_strip,
+        )
         pack_mib = pack_path.stat().st_size / 1048576
         print(f"oci2html: packed {pack_path} ({pack_mib:.2f} MiB ELFROOT3)")
         if args.pack_only:

@@ -5,8 +5,9 @@
 //   node runtime/embed/js/node.mjs [--wasm FILE] --image NAME=PACK ... [--aot INDEX] [--aot-profile FILE] [--aot-regions DIR]
 //       run [OPTION...] NAME PROGRAM [ARG...]
 //
-// --wasm names the module (default: vmia.wasm beside this file); each --image hands it an ELFROOT
-// pack (runtime/tools/pack_rootfs.py) under NAME. --aot hands it an image of code made ahead of time
+// --wasm names the module (default: vmia.wasm beside this file). --sdk uses the installed
+// @vmia/runtime instead. --image loads an ELFROOT pack, and --image-file reads one pack on demand.
+// --aot hands it an image of code made ahead of time
 // (vmia-aot-build --target wasm32 -o INDEX), whose modules are INDEX.d/NAME.wasm; --aot-profile
 // writes the profile of what the interpreter ran to FILE at the end (with `run --debug
 // aot-profile` or `--debug aot-profile-hot`). For restored executable mappings,
@@ -19,11 +20,11 @@
 // ws://RELAY/` (or wss://) sends the guest's TCP connections through that Wisp relay, over Node's
 // WebSocket (refactor/40-wisp.md; runtime/embed/wisp/server.mjs is one).
 import {createHash} from 'node:crypto';
+import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import {closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync} from 'node:fs';
-import {fileURLToPath} from 'node:url';
-import {Vmia} from './vmia.mjs';
-import {WispNetwork} from '../wisp/client.mjs';
+import {fileURLToPath, pathToFileURL} from 'node:url';
+import {Vmia, WispNetwork} from '../sdk.mjs';
 
 // One scratch buffer for large packs. imageFrom copies each chunk into the
 // worker before requesting the next, so nothing keeps a whole second image.
@@ -46,18 +47,24 @@ async function loadPack(vm, name, file) {
   }
 }
 
-const usage = 'usage: node node.mjs [--wasm FILE] --image NAME=PACK ... [--aot INDEX] [--aot-profile FILE] [--aot-regions DIR] [--snapshot FILE] [--snapshot-out FILE] [--snapshot-on-output TEXT] run|restore [OPTION...] ...';
+const usage = 'usage: node node.mjs [--wasm FILE | --sdk] [--image NAME=PACK]... [--image-file NAME=PACK] [--aot INDEX] [--aot-profile FILE] [--aot-regions DIR] [--snapshot FILE] [--snapshot-out FILE] [--snapshot-on-output TEXT] run|restore [OPTION...] ...';
 let wasm = fileURLToPath(new URL('vmia.wasm', import.meta.url));
 const images = [];
+let imageFile = null, useSdk = false;
 let aot = null, aotProfile = null, aotRegions = null;
 let snapshotIn = null, snapshotOut = null, snapshotTrigger = null;
 const args = process.argv.slice(2);
 while (args.length && args[0].startsWith('--')) {
   const option = args.shift();
+  if (option === '--sdk') {
+    useSdk = true;
+    continue;
+  }
   const value = args.shift();
   if (value === undefined) break;
   if (option === '--wasm') wasm = value;
   else if (option === '--image' && value.includes('=')) images.push(value.split(/=(.*)/s).slice(0, 2));
+  else if (option === '--image-file' && !imageFile && /^[^=]+=.+/s.test(value)) imageFile = value.split(/=(.*)/s).slice(0, 2);
   else if (option === '--aot') aot = value;
   else if (option === '--aot-profile') aotProfile = value;
   else if (option === '--aot-regions') aotRegions = value;
@@ -94,9 +101,32 @@ const wantsTerminal = words => {
   return false;
 };
 
-let snapFd = -1;
+function readRange(fd, offset, length, dst) {
+  let done = 0;
+  while (done < length) {
+    const count = readSync(fd, dst, done, length - done, offset + done);
+    if (count <= 0) return -5; // EIO
+    done += count;
+  }
+  return 0;
+}
+
+let snapFd = -1, imageFd = -1;
 try {
-  const network = new WispNetwork();
+  let sdk = null;
+  if (useSdk) {
+    // Resolve from outside runtime/embed, where @vmia/runtime is the checkout's own package name.
+    const resolve = createRequire(new URL('../../../package.json', import.meta.url)).resolve;
+    let installed;
+    try {
+      installed = resolve('@vmia/runtime');
+    } catch (error) {
+      if (error.code !== 'MODULE_NOT_FOUND') throw error;
+      throw new Error('from the repository root, run npm install --prefix . @vmia/runtime@alpha, or pass --wasm FILE', {cause: error});
+    }
+    sdk = await import(pathToFileURL(installed));
+  }
+  const network = sdk ? new sdk.WispNetwork() : new WispNetwork();
   let wantSnapshot = Boolean(snapshotOut && !snapshotTrigger);
   let snapshotTaken = false;
   let captured = '';
@@ -110,21 +140,21 @@ try {
         captured = captured.slice(-snapshotTrigger.length * 2);
     }
   };
-  const vmia = await Vmia.load(readFileSync(wasm), {stdout: onStdout, stderr: writer(process.stderr), network});
+  const output = {stdout: onStdout, stderr: writer(process.stderr), network};
+  const vmia = sdk ? await sdk.createRuntime(output) : await Vmia.load(readFileSync(wasm), output);
   for (const [name, file] of images) await loadPack(vmia, name, file);
+  if (imageFile) {
+    const [name, file] = imageFile;
+    imageFd = openSync(file, 'r');
+    const stat = fstatSync(imageFd);
+    if (!stat.isFile() || !stat.size) throw new Error(`expected a nonempty rootfs pack: ${file}`);
+    vmia.imageSource(name, stat.size, (offset, length, dst) => readRange(imageFd, Number(offset), length, dst));
+  }
   if (aot) vmia.aot(readFileSync(aot), name => new Uint8Array(readFileSync(`${aot}.d/${name}.wasm`)));
   if (snapshotIn) {
     snapFd = openSync(snapshotIn, 'r');
     const size = fstatSync(snapFd).size;
-    vmia.snapshotSource(size, (offset, length, dst) => {
-      let done = 0;
-      while (done < length) {
-        const n = readSync(snapFd, dst, done, length - done, Number(offset) + done);
-        if (n <= 0) return -5;
-        done += n;
-      }
-      return 0;
-    });
+    vmia.snapshotSource(size, (offset, length, dst) => readRange(snapFd, Number(offset), length, dst));
   }
   const terminal = wantsTerminal(args);
   const raw = terminal && process.stdin.isTTY;
@@ -176,6 +206,7 @@ try {
   if (aotProfile) writeFileSync(aotProfile, vmia.aotProfile());
   if (reading) process.stdin.destroy();
   if (snapFd >= 0) closeSync(snapFd);
+  if (imageFd >= 0) closeSync(imageFd);
   if (snapshotOut && !snapshotTaken) {
     process.stderr.write(`vmia: guest exited (${status}) before snapshot trigger\n`);
     finish(1);
@@ -184,6 +215,7 @@ try {
   }
 } catch (error) {
   if (snapFd >= 0) closeSync(snapFd);
+  if (imageFd >= 0) closeSync(imageFd);
   process.stderr.write(`vmia: ${error.message}\n`);
   finish(125);
 }

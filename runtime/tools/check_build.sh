@@ -48,7 +48,8 @@
 # V  Test the external kernel CPU boundary (offline, no Linux image needed).
 #    vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
-#    (tests/wasm/run.sh), adaptive and path-guided JIT, translation cache sizing and executable
+#    (tests/wasm/run.sh), OCI image packaging and file-backed execution (tests/wasm/image_tool.py),
+#    adaptive and path-guided JIT, translation cache sizing and executable
 #    fetch boundaries (tests/wasm/jit_policy.c), bounded JIT tiers, first-use L2, archive pruning and invalidation
 #    (tests/wasm/jit_reuse.mjs), large restored AOT windows and hot profile export
 #    (tests/wasm/aot_large_mapping.mjs, tests/wasm/aot_large_mapping.c), direct memory spans
@@ -307,7 +308,9 @@ runtime/embed/wisp/cloudflare/*     V
 runtime/embed/*                     VH
 runtime/third_party/xterm/*         H
 runtime/tools/build_web.sh          H
-runtime/tools/build_html.py         H
+runtime/tools/build_html.py         VH
+runtime/tools/oci2html.py           V
+runtime/tools/vmia_image.py          V
 tests/wasm/*                        V
 tests/wisp/*                        V
 tests/web/*                         H

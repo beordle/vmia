@@ -26,6 +26,7 @@ import argparse
 import base64
 import gzip
 import hashlib
+from html import escape
 import json
 import os
 import re
@@ -194,7 +195,7 @@ self.onmessage = async ({ data }) => {
       if (isElf || isScript) {
         cmd = `/tmp/${safeName}\n`;
       } else if (isExe) {
-        cmd = `[ -e /proc/sys/fs/binfmt_misc/DOSWin ] || echo ':DOSWin:M::MZ::/usr/bin/wine:' > /proc/sys/fs/binfmt_misc/register 2>/dev/null; if [ -x /usr/bin/wine ]; then /tmp/${safeName}; else echo "[EXE detected: /tmp/${safeName} (${raw.length} bytes)] binfmt_misc -> /usr/bin/wine (Wine not installed in this image)"; fi\n`;
+        cmd = `if [ -x /usr/bin/wine ]; then [ -e /proc/sys/fs/binfmt_misc/DOSWin ] || echo ':DOSWin:M::MZ::/usr/bin/wine:' > /proc/sys/fs/binfmt_misc/register 2>/dev/null; /tmp/${safeName}; else echo 'Windows .exe requires a Wine-enabled image.'; fi\n`;
       } else {
         cmd = `ls -lh /tmp/${safeName}\n`;
       }
@@ -218,6 +219,9 @@ self.onmessage = async ({ data }) => {
     let lazyRootfsSize = 0;
     if (!rootfsBytes && data.rootfsUrl) {
       self.postMessage({ type: 'status', text: `Probing lazy rootfs ${data.rootfsUrl}...` });
+      const probe = await fetch(data.rootfsUrl, { headers: { Range: 'bytes=0-0' } });
+      await probe.body?.cancel();
+      if (probe.status !== 206) throw new Error(`Rootfs server must support HTTP Range (got ${probe.status})`);
       const info = await headHttpSize(data.rootfsUrl);
       lazyRootfsSize = info.size;
     }
@@ -311,9 +315,9 @@ self.onmessage = async ({ data }) => {
     } else {
       const cmd = data.cmd && data.cmd.length ? data.cmd : ['/bin/sh', '-l'];
       self.postMessage({ type: 'ready', mode: 'run', text: `Ready in ${dt} ms (Blob Worker, COOP=${self.crossOriginIsolated ? 'on' : 'off'}${rootfsTag}${netTag})` });
-      const args = ['run', '-w', '/root'];
+      const args = ['run', ...(data.runOptions ?? ['-w', '/root'])];
       if (wisp) args.push('--egress', wisp);
-      args.push('alpine', ...cmd);
+      args.push('alpine', '--', ...cmd);
       const code = await vmia.run(args, {
         terminal: { cols: data.cols || 80, rows: data.rows || 24 },
       });
@@ -337,7 +341,7 @@ self.onmessage = async ({ data }) => {
 def build_shell_html(runtime: Path, title: str, default_cmd: list[str],
                      default_wisp: str = "", default_rootfs_url: str = "",
                      default_snap_url: str = "", default_aot_url: str = "",
-                     default_gui: str = "") -> bytes:
+                     default_gui: str = "", run_options=None) -> bytes:
     xterm_css = (runtime / "third_party/xterm/xterm.css").read_text("utf-8")
     xterm_js = wrap_es_module_global((runtime / "third_party/xterm/xterm.mjs").read_text("utf-8"))
     fit_js = wrap_es_module_global((runtime / "third_party/xterm/addon-fit.mjs").read_text("utf-8"))
@@ -346,6 +350,7 @@ def build_shell_html(runtime: Path, title: str, default_cmd: list[str],
     safe_worker_json = json.dumps(worker_js).replace("</", "<\\/")
     cfg_json = json.dumps({
         "cmd": default_cmd,
+        "runOptions": run_options,
         "wisp": default_wisp,
         "rootfsUrl": default_rootfs_url,
         "snapUrl": default_snap_url,
@@ -358,7 +363,7 @@ def build_shell_html(runtime: Path, title: str, default_cmd: list[str],
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title}</title>
+<title>{escape(title)}</title>
 <style>
 {xterm_css}
 html,body{{margin:0;height:100%;background:#101010;color:#d4d4d4;font:13px/1.4 ui-monospace,Menlo,Consolas,monospace;display:flex;flex-direction:column}}
@@ -366,20 +371,22 @@ html,body{{margin:0;height:100%;background:#101010;color:#d4d4d4;font:13px/1.4 u
 #title{{font-weight:600;color:#fff}}
 #status{{flex:1;color:#9cdcfe;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:160px}}
 #status.failed{{color:#f48771}}
+#fileHint{{color:#b8b8b8;font-size:12px}}
 button{{background:#2d2d2d;color:#e0e0e0;border:1px solid #444;border-radius:4px;padding:3px 10px;cursor:pointer;font:inherit}}
 button:hover{{background:#3c3c3c}}
 #terminal{{flex:1;min-height:0;padding:4px;position:relative}}
 #screen{{display:none;flex:1;width:100%;min-height:0;background:#000;outline:none}}
 body.desktop #screen{{display:block}}
 body.desktop #terminal{{flex:0 0 140px;border-top:1px solid #2d2d2d}}
-body.dragover #terminal::after{{content:'Drop ELF / EXE to execute, or .snap to restore';position:absolute;inset:8px;border:2px dashed #4ec9b0;background:rgba(16,16,16,0.88);color:#4ec9b0;display:flex;align-items:center;justify-content:center;font-size:16px;pointer-events:none;z-index:10}}
+body.dragover #terminal::after{{content:'Drop a Linux ELF (ARM64 or AMD64) to run, or .snap to restore';position:absolute;inset:8px;border:2px dashed #4ec9b0;background:rgba(16,16,16,0.88);color:#4ec9b0;display:flex;align-items:center;justify-content:center;text-align:center;font-size:16px;pointer-events:none;z-index:10}}
 </style>
 </head>
 <body>
 <div id="bar">
-  <span id="title">{title}</span>
+  <span id="title">{escape(title)}</span>
   <span id="status">Booting VMIA single-file HTML...</span>
-  <button id="runFileBtn" title="Pick a local Linux ELF or Windows EXE to run inside VMIA">Run ELF/EXE</button>
+  <button id="runFileBtn" aria-describedby="fileHint">Run ELF</button>
+  <span id="fileHint">Linux ELF (ARM64 / AMD64). Windows .exe requires Wine.</span>
   <button onclick="document.getElementById('vmia-licenses').click()">Licenses</button>
   <button id="wispBtn" title="Configure Wisp WebSocket relay URL">Net</button>
   <button id="loadBtn" title="Restore a local .snap memory snapshot (or drag & drop)">Load .snap</button>
@@ -399,7 +406,8 @@ body.dragover #terminal::after{{content:'Drop ELF / EXE to execute, or .snap to 
   const CFG = {cfg_json};
   const query = new URLSearchParams(location.search);
   let wispUrl = query.get('wisp') === 'off' ? '' : (query.get('wisp') || CFG.wisp || '');
-  const rootfsUrl = query.get('rootfs') || CFG.rootfsUrl || '';
+  const rootfsRef = query.get('rootfs') || CFG.rootfsUrl || '';
+  const rootfsUrl = rootfsRef ? new URL(rootfsRef, document.baseURI).href : '';
   const snapUrl = query.get('snap') || query.get('restore') || CFG.snapUrl || '';
   const aotUrl = query.get('aot') === 'off' ? '' : (query.get('aot') || CFG.aotUrl || '');
   const guiRaw = query.get('gui') === 'off' ? '' : (query.has('gui') ? (query.get('gui') || CFG.gui || '/usr/local/bin/vmia-desktop') : (CFG.gui || ''));
@@ -430,6 +438,7 @@ body.dragover #terminal::after{{content:'Drop ELF / EXE to execute, or .snap to 
   term.loadAddon(fit);
   term.open(document.getElementById('terminal'));
   fit.fit();
+  term.focus();
   window.__vmiaTerm = term;
   window.__vmiaStatus = () => statusEl.textContent;
 
@@ -525,6 +534,7 @@ body.dragover #terminal::after{{content:'Drop ELF / EXE to execute, or .snap to 
       snapBytes: snapCopy,
       snapUrl: snapCopy ? '' : overrideSnapUrl,
       cmd: CFG.cmd,
+      runOptions: CFG.runOptions,
       wisp: wispUrl,
       cols: term.cols,
       rows: term.rows,
@@ -608,9 +618,9 @@ body.dragover #terminal::after{{content:'Drop ELF / EXE to execute, or .snap to 
       const code = await vmia.run(args, {{ stdin: true }});
       say(`Guest exited (${{code}})`);
     }} else {{
-      const args = ['run', '-w', '/root'];
+      const args = ['run', ...(CFG.runOptions ?? ['-w', '/root'])];
       if (wispUrl) args.push('--egress', wispUrl);
-      args.push('alpine', ...CFG.cmd);
+      args.push('alpine', '--', ...CFG.cmd);
       const code = await vmia.run(args, {{ terminal: {{ cols: term.cols, rows: term.rows }} }});
       say(`Guest exited (${{code}})`);
     }}
@@ -627,21 +637,24 @@ body.dragover #terminal::after{{content:'Drop ELF / EXE to execute, or .snap to 
   let mainThreadVmia = null;
   function dropHostFile(name, bytes) {{
     const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const isExe = raw.length >= 2 && raw[0] === 0x4d && raw[1] === 0x5a;
+    const message = isExe
+      ? 'Windows .exe requires a Wine-enabled image.'
+      : `Dropped ${{name}} (${{raw.length}} B) -> /tmp/${{name}}`;
     if (activeWorker) {{
       const copy = raw.slice();
       activeWorker.postMessage({{ type: 'drop_file', name, bytes: copy, run: true }}, [copy.buffer]);
-      say(`Dropped ${{name}} (${{raw.length}} B) -> /tmp/${{name}}`);
+      say(message);
     }} else if (mainThreadVmia) {{
       const safeName = String(name || 'dropped.bin').replace(/[^A-Za-z0-9._-]/g, '_');
       const rc = mainThreadVmia.writeTmpFile(safeName, raw, 0o755);
       if (rc !== 0) {{ say(`Drop failed (${{rc}})`, true); return; }}
       const isElf = raw.length >= 4 && raw[0] === 0x7f && raw[1] === 0x45 && raw[2] === 0x4c && raw[3] === 0x46;
-      const isExe = raw.length >= 2 && raw[0] === 0x4d && raw[1] === 0x5a;
       const cmd = isElf ? `/tmp/${{safeName}}\\n` : isExe
-        ? `[ -e /proc/sys/fs/binfmt_misc/DOSWin ] || echo ':DOSWin:M::MZ::/usr/bin/wine:' > /proc/sys/fs/binfmt_misc/register 2>/dev/null; if [ -x /usr/bin/wine ]; then /tmp/${{safeName}}; else echo "[EXE detected: /tmp/${{safeName}} (${{raw.length}} bytes)] binfmt_misc -> /usr/bin/wine (Wine not installed in this image)"; fi\\n`
+        ? `if [ -x /usr/bin/wine ]; then [ -e /proc/sys/fs/binfmt_misc/DOSWin ] || echo ':DOSWin:M::MZ::/usr/bin/wine:' > /proc/sys/fs/binfmt_misc/register 2>/dev/null; /tmp/${{safeName}}; else echo 'Windows .exe requires a Wine-enabled image.'; fi\\n`
         : `ls -lh /tmp/${{safeName}}\\n`;
       mainThreadVmia.input(enc.encode(cmd));
-      say(`Dropped ${{safeName}} (${{raw.length}} B) -> /tmp/${{safeName}}`);
+      say(message);
     }}
   }}
   window.__vmiaDropFile = dropHostFile;
@@ -669,7 +682,7 @@ body.dragover #terminal::after{{content:'Drop ELF / EXE to execute, or .snap to 
     startInstance(null, snapUrl);
   }};
 
-  // Drag & drop .snap to restore, or any ELF / EXE / script to write into /tmp and run immediately.
+  // Drag & drop .snap to restore or copy a local file into the guest's /tmp.
   window.addEventListener('dragover', e => {{ e.preventDefault(); document.body.classList.add('dragover'); }});
   window.addEventListener('dragleave', e => {{ if (e.target === document.documentElement || e.target === document.body) document.body.classList.remove('dragover'); }});
   window.addEventListener('drop', async e => {{
@@ -726,17 +739,18 @@ def parse_footer(path: Path) -> dict:
     return json.loads(m.group(1))
 
 
-def cmd_build(args: argparse.Namespace) -> None:
+def cmd_build(args: argparse.Namespace, *, command=None, run_options=None) -> None:
     runtime = Path(__file__).resolve().parent.parent
     shell_raw = build_shell_html(
         runtime,
         args.title,
-        args.cmd.split(),
+        args.cmd.split() if command is None else command,
         default_wisp=args.wisp or "",
         default_rootfs_url=args.rootfs_url or "",
         default_snap_url=args.snap_url or "",
         default_aot_url=args.aot_url or "",
         default_gui=args.gui or "",
+        run_options=run_options,
     )
     wasm_raw = Path(args.wasm).read_bytes()
     rootfs_raw = Path(args.rootfs).read_bytes() if args.rootfs else None

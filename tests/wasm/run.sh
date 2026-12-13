@@ -26,6 +26,7 @@ if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then
     printf '%s\n' 'wasm: no Node (NODE): built vmia.wasm, ran nothing'
     exit 0
 fi
+python3 "$repo/tests/wasm/image_tool.py" "$out/vmia.wasm" "${ZIG:-zig}" "$node"
 root=${VMIA_TEST_ROOTFS:-}
 if [ -z "$root" ] || [ ! -x "$root/bin/busybox" ]; then
     printf '%s\n' 'wasm: no VMIA_TEST_ROOTFS with /bin/busybox: built vmia.wasm, ran nothing'

@@ -638,3 +638,11 @@ npm 的 alpha 版只由新建的 `npm/vX.Y.Z-alpha.N` 标签触发。标签指�
 版本、仓库和提交后原样发布已验证的压缩包。npm 端需为 `@vmia/runtime` 授权
 `beordle/vmia` 的 `npm-publish.yml` 执行 `npm publish`。发布使用 `alpha` 分发标签。
 普通 main 推送、开发构建和完整平台版本的 `v*` 标签都不向 npm 发布。
+
+## 15. OCI 镜像工具
+
+`tools/vmia_image.py build` 从仓库或本地 tar 准备 Linux 镜像目录。镜像层按 digest 缓存，下载时流式写入临时文件并校验，然后原子发布。合并层时，文件内容暂存于私有临时目录，内存保留路径和元数据。ELFROOT3 写入沿用 `pack_rootfs.Copier`。目录写完后一次发布 `rootfs.pack` 和 `image.json`。后者的第一版记录来源、平台、仓库 manifest digest、`Entrypoint`、`Cmd`、`Env`、`WorkingDir` 和用户设置。构建阶段从镜像里的 `/etc/passwd` 与 `/etc/group` 解析数字身份。
+
+`run` 默认通过已安装的 `@vmia/runtime` 创建实例，也可通过 `--wasm` 指定当前源码的本地构建。`export` 使用当前源码生成内联 worker，需要显式提供同版本的 `vmia.wasm`。两条路径使用同一份启动配置。命令行余下的参数替换 `Cmd`，保留 `Entrypoint`。Node 通过 `--image-file` 给 `imageSource()` 提供本地文件的按偏移读取。HTML 可内嵌镜像，也可在 Web Worker 中对外部镜像按块发出 HTTP Range 请求。外部模式可独立部署和缓存大镜像，单文件导出仍需要在浏览器中装入整个 pack。客机网络默认关闭。
+
+验收在检查 V 的 `tests/wasm/image_tool.py`，以本地两层镜像验证替换、删除、硬链接、带空格的参数、工作目录、环境、身份、退出码和 HTML 配置。
