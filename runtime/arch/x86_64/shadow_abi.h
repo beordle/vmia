@@ -105,6 +105,10 @@ extern uint32_t x86_darwin_state_offset;
 #define X86_IN_NATIVE_FS 3496
 #define X86_HAS_FSGSBASE 3500
 #define X86_HYBRID_SAVE 3504
+// Whether the thread's guest has AMD's x87 pointers (X86ThreadState.x87_capture), and the
+// environment the exit stub stores them with (x87_env, FNSTENV's 28 bytes).
+#define X86_X87_CAPTURE 3528
+#define X86_X87_ENV 3532
 
 #define X86_TABLE_EMPTY_KEY 1
 

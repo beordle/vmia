@@ -3,12 +3,14 @@
 // (GuestCpuModel.vendor), whatever the host is: so AMD's rules are checked on an Intel machine too.
 //
 // - DPPS and DPPD when NaNs meet: which product's NaN each lane returns. Intel's are measured (an
-//   Intel Xeon, tests/linux/sse_float.c and a probe of every subset of NaN products); AMD's are the
-//   SDM's pseudo-code order, (p0 + p1) + (p2 + p3) in every lane: not measured yet.
+//   Intel Xeon, tests/linux/sse_float.c and a probe of every subset of NaN products), and so are
+//   AMD's (an AMD EPYC 9754, the same probe): the SDM's pseudo-code order, (p0 + p1) + (p2 + p3) in
+//   every lane, and p0 + p1 in both of DPPD's.
 // - The x87 pointers: AMD's FXSAVE stores FOP, FIP and FDP only while FSW.ES is set (APM vol. 5;
-//   measured on an AMD EPYC 9754, which reports XSaveErPtr), FXRSTOR loads them only then, and
-//   every non-control x87 instruction sets FOP and FDP (APM vol. 1, 6.3.5); Intel's FXSAVE stores
-//   them always, and FOP and FDP change only with an unmasked exception (FDP_EXCPTN_ONLY).
+//   measured on that EPYC, which reports XSaveErPtr), FXRSTOR loads them whatever ES is (measured:
+//   a following FNSTENV shows the image's), and every non-control x87 instruction sets FOP and
+//   FDP (APM vol. 1, 6.3.5; measured: FLDS sets FOP 0x105 and FDP); Intel's FXSAVE stores them
+//   always, and FOP and FDP change only with an unmasked exception (FDP_EXCPTN_ONLY).
 // - Leaf 0 of CPUID: a named model shows its own vendor on the other vendor's host.
 
 #include "abi/cpu_model.h"
@@ -72,11 +74,19 @@ static const uint8_t intel_dpps[16][4] = {
 };
 static const uint8_t intel_dppd[4][2] = {{0, 0}, {1, 1}, {2, 2}, {1, 2}};
 
-// AMD's (the SDM's order): the first NaN of p0, p1, then of p2, p3, the same in every lane.
+// AMD's (the SDM's order, measured): the first NaN of p0, p1, then of p2, p3, the same in every lane.
 static unsigned amd_dpps(unsigned nans) {
     for (unsigned i = 0; i < 4; ++i)
         if (nans >> i & 1) return i + 1;
     return 0;
+}
+
+// DPPS $0xff of `a` and `b`: each lane's product is a[i] * b[i].
+static void dpps_of(X86CpuState *s, const uint32_t a[4], const uint32_t b[4], uint32_t out[4]) {
+    memcpy(s->fx + X86_FX_XMM, a, 16);
+    memcpy(s->fx + X86_FX_XMM + 16, b, 16);
+    x86_sse_helper.fn(s, X86_SSE_DPPS, X86_SLOT_XMM(1), 0xff);
+    memcpy(out, s->fx + X86_FX_XMM, 16);
 }
 
 static void check_dpp(void) {
@@ -97,6 +107,15 @@ static void check_dpp(void) {
                 CHECK_EQ(got[i], expected);
             }
         }
+        // NaNs in both operands (the probe's "dpps mixed"): the products are NaN 0x22,
+        // 1, NaN 0x11, NaN 0x44. Both rows are measured.
+        static const uint32_t a[4] = {0x3f800000u, 0x3f800000u, 0x7fc00011u, 0x3f800000u};
+        static const uint32_t b[4] = {0x7fc00022u, 0x3f800000u, 0x3f800000u, 0x7fc00044u};
+        static const uint32_t mixed[2][4] = {{0x7fc00022u, 0x7fc00022u, 0x7fc00044u, 0x7fc00011u},
+                                             {0x7fc00022u, 0x7fc00022u, 0x7fc00022u, 0x7fc00022u}};
+        uint32_t got_mixed[4];
+        dpps_of(&s, a, b, got_mixed);
+        for (unsigned i = 0; i < 4; ++i) CHECK_EQ(got_mixed[i], mixed[amd][i]);
         for (unsigned nans = 0; nans < 4; ++nans) {
             uint64_t got[2];
             dppd(&s, nans, got);
@@ -139,15 +158,24 @@ static void check_x87(void) {
         X86CpuEnv env;
         state_for(&s, &env, &model);
 
-        // FXRSTOR without ES: AMD's keeps the pointers it had (FNINIT's zeros), Intel's loads them.
+        // FXRSTOR without ES: both load the pointers; AMD's FXSAVE then stores none, and its
+        // FNSTENV shows them (measured on the EPYC: fip 3456789a, fop 5a5, fdp aa55aa55).
         fxrstor_with_pointers(&s, 0);
-        CHECK(ld(s.fx + FIP, 8) == (amd ? 0 : UINT64_C(0x123456789a)));
-        CHECK(ld(s.fx + FDP, 8) == (amd ? 0 : UINT64_C(0x55aa55aa55)));
-        CHECK(ld(s.fx + FOP, 2) == (amd ? 0 : 0x5a5));
+        CHECK(ld(s.fx + FIP, 8) == UINT64_C(0x123456789a));
+        CHECK(ld(s.fx + FDP, 8) == UINT64_C(0x55aa55aa55));
+        CHECK(ld(s.fx + FOP, 2) == 0x5a5);
+        const unsigned char *image = fxsave(&s);
+        CHECK(ld(image + FIP, 8) == (amd ? 0 : UINT64_C(0x123456789a)));
+        CHECK(ld(image + FDP, 8) == (amd ? 0 : UINT64_C(0x55aa55aa55)));
+        CHECK(ld(image + FOP, 2) == (amd ? 0 : 0x5a5));
+        CHECK(x86_x87_store_helper.fn(&s, 0x130 | X86_X87_MEM, 0x6000, 0) == 1); // FNSTENV
+        CHECK(ld(s.scratch + 12, 4) == 0x3456789au);
+        CHECK((ld(s.scratch + 16, 4) >> 16 & 0x7ff) == 0x5a5u);
+        CHECK(ld(s.scratch + 20, 4) == 0xaa55aa55u);
         // With ES both load them, and both FXSAVEs store them.
         fxrstor_with_pointers(&s, 1);
         CHECK(ld(s.fx + FIP, 8) == UINT64_C(0x123456789a));
-        const unsigned char *image = fxsave(&s);
+        image = fxsave(&s);
         CHECK(ld(image + FIP, 8) == UINT64_C(0x123456789a));
         CHECK(ld(image + FDP, 8) == UINT64_C(0x55aa55aa55));
         CHECK(ld(image + FOP, 2) == 0x5a5);
@@ -174,6 +202,19 @@ static void check_x87(void) {
         CHECK(env_fip == (uint32_t)fip);
         CHECK((env_fop >> 16 & 0x7ff) == (amd ? 0x100u : 0));
         CHECK(env_fdp == (amd ? 0x4000u : 0));
+        // Their selectors: Intel's 0; AMD's 64-bit code's CS and DS (measured: 0x33 and 0), and
+        // 32-bit code's (measured: 0x23 and 0x2b), here also in the 32-bit FXSAVE's image with ES.
+        CHECK((env_fop & 0xffff) == (amd ? 0x33u : 0));
+        CHECK((ld(s.scratch + 24, 4) & 0xffff) == 0);
+        s.compat = 1;
+        CHECK(x86_x87_store_helper.fn(&s, 0x130 | X86_X87_MEM, 0x6000, 0) == 1);
+        CHECK((ld(s.scratch + 16, 4) & 0xffff) == (amd ? 0x23u : 0));
+        CHECK((ld(s.scratch + 24, 4) & 0xffff) == (amd ? 0x2bu : 0));
+        fxrstor_with_pointers(&s, 1);
+        CHECK(x86_x87_store_helper.fn(&s, X86_X87_FXSAVE | X86_X87_MEM, 0x2000, 0) == 1); // 32-bit FXSAVE
+        CHECK(ld(s.scratch + FIP, 4) == 0x3456789au && ld(s.scratch + FDP, 4) == 0xaa55aa55u);
+        CHECK(ld(s.scratch + 12, 2) == (amd ? 0x23u : 0) && ld(s.scratch + 20, 2) == (amd ? 0x2bu : 0));
+        s.compat = 0;
     }
 }
 

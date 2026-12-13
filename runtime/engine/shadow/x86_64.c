@@ -698,6 +698,7 @@ void x86_shadow_thread_init(X86ShadowSpace *engine, X86ThreadState *state, void 
     // from the legacy area regardless.
     state->xsave_mask = engine->xsave_mask;
     state->use_xsaveopt = engine->use_xsaveopt;
+    state->x87_capture = guest_cpu_vendor(&engine->host.policy.cpu) == GUEST_CPU_VENDOR_AMD;
     uint32_t mxcsr = 0x1f80;
     memcpy(x86_xsave_area(state) + 24, &mxcsr, sizeof(mxcsr));
     state->saved_rip = rip;
@@ -3318,29 +3319,73 @@ static int find_instruction(X86ShadowSpace *engine, X86ThreadState *state, uintp
     return precise;
 }
 
+// The guest instruction whose translation holds host address `fip`, a block's (the last that
+// starts at or before it), 0 for none; and *fop its FOP, (opcode & 7) << 8 | ModRM, when it is an
+// x87 instruction with a ModRM, else -1.
+static uint64_t guest_insn_holding_locked(X86ShadowSpace *engine, uintptr_t fip, int *fop) {
+    *fop = -1;
+    const X86Block *found = block_holding_locked(engine, fip, 1);
+    X86InsnBoundary boundaries[X86_MAX_BLOCK_INSNS + 1];
+    X86TranslateResult res;
+    if (!found || translate_again_locked(engine, found, boundaries, NULL, &res)) return 0;
+    size_t offset = fip - (found->shadow_pc - X86_BLOCK_HEADER_BYTES), at = 0;
+    int any = 0;
+    for (size_t i = 0; i + 1 < res.boundary_count && boundaries[i].shadow_offset <= offset; ++i)
+        at = boundaries[i].guest_offset, any = 1;
+    if (!any) return 0;
+    uint64_t guest = block_start(found) + at;
+    // Its bytes, as the block was translated from (translate_again_locked reads them so too).
+    const unsigned char *code = found->source;
+    if (!code) code = guest_memory_data(engine->host.memory, block_start(found));
+    X86Decoded d;
+    int compat = x86_rip_compat(found->guest_rip);
+    if (code && at < found->guest_bytes &&
+        !(compat ? x86_decode_compat : x86_decode)(code + at, found->guest_bytes - at, &d) && !d.has_vex && d.map == 0 &&
+        (d.opcode & 0xf8u) == 0xd8 && d.has_modrm)
+        *fop = (int)((d.opcode & 7u) << 8 | d.modrm);
+    return guest;
+}
+
 // The x87's last instruction pointer (FIP) in the thread state's image, which the CPU set to the
 // translated code's address, becomes the guest instruction's whose translation that is (the last
-// that starts at or before it), as the guest's images and signal frames show it. An FIP that is
+// that starts at or before it), as the guest's images and signal frames show it, and a FOP of it
+// (which the translation may encode with another ModRM) the guest instruction's. An FIP that is
 // not translated code's (the guest's own, loaded with FLDENV or FXRSTOR, or none) stays.
+//
+// A guest of AMD's (X86ThreadState.x87_capture) has only the low 32 bits of a translated FIP
+// (shadow_entry.S, x86_save_vector: FNSTENV's): the code bank whose address with those low bits
+// lies in it, at an x87 instruction's translation, is where it ran (refactor/37-ir.md, 11.6).
 void x86_shadow_guest_fip(X86ThreadState *state) {
     X86ShadowSpace *engine = state->engine;
     unsigned char *image = x86_xsave_area(state);
     uint64_t xstate_bv, fip;
     memcpy(&xstate_bv, image + 512, 8);
     memcpy(&fip, image + 8, 8); // FXSAVE64's layout: a 64-bit FIP
-    if (!(xstate_bv & 1) || !in_bank(engine, (uintptr_t)fip)) return;
+    if (!(xstate_bv & 1) || !fip) return;
+    int whole = in_bank(engine, (uintptr_t)fip);
+    if (!whole && !(state->x87_capture && fip <= UINT32_MAX)) return;
     x86_shadow_lock(engine);
-    const X86Block *found = block_holding_locked(engine, (uintptr_t)fip, 1);
-    X86InsnBoundary boundaries[X86_MAX_BLOCK_INSNS + 1];
-    X86TranslateResult res;
     uint64_t guest = 0;
-    if (found && !translate_again_locked(engine, found, boundaries, NULL, &res)) {
-        size_t offset = (uintptr_t)fip - (found->shadow_pc - X86_BLOCK_HEADER_BYTES);
-        for (size_t i = 0; i + 1 < res.boundary_count && boundaries[i].shadow_offset <= offset; ++i)
-            guest = block_start(found) + boundaries[i].guest_offset;
+    int fop = -1;
+    if (whole) guest = guest_insn_holding_locked(engine, (uintptr_t)fip, &fop);
+    for (size_t i = 0; !whole && !guest && i < engine->bank_count; ++i) {
+        uintptr_t bank = (uintptr_t)engine->banks[i];
+        uint64_t low = (bank & ~(uint64_t)UINT32_MAX) | fip, candidates[2] = {low, low + (UINT64_C(1) << 32)};
+        for (unsigned c = 0; c < 2 && !guest; ++c) {
+            if (candidates[c] - bank >= X86_BANK_BYTES) continue;
+            guest = guest_insn_holding_locked(engine, (uintptr_t)candidates[c], &fop);
+            if (fop < 0) guest = 0; // not an x87 instruction's: not where it ran
+        }
     }
     x86_shadow_unlock(engine);
-    if (guest) memcpy(image + 8, &guest, 8);
+    if (!guest) return;
+    memcpy(image + 8, &guest, 8);
+    uint16_t old_fop;
+    memcpy(&old_fop, image + 6, 2);
+    if (fop >= 0 && (old_fop || state->x87_capture)) {
+        uint16_t value = (uint16_t)fop;
+        memcpy(image + 6, &value, 2);
+    }
 }
 
 // --debug shadow-faults: each fault of translated code the engine hands to the guest goes to stderr,
