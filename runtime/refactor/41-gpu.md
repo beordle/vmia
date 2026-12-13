@@ -555,3 +555,28 @@ python3 -B tests/elf-runtime/ios_framebuffer.py "$vmia" --cross-process-icons
 首次插入期间观察到的 `iconManager:didInvalidateIcons:` 次数为 0。此计数只作
 诊断。缓存失效与新图生成完成是两种事件，不能据此判定通知丢失。测试没有验证
 设置首页的图标视图是否重新发起请求，也没有覆盖通用页的返回按钮。
+
+### 7.20 检查占位图之后的异步回调
+
+离线核对 23B86 模拟器的 Preferences 和框架。首页的
+`PrimarySettingsListLinkModel.icon` 保存 `IconType`，其中有应用标识和类型标识
+两个分支。应用内可见这两个分支构造 `AsyncIconImage` 的调用。仅凭行模型和
+`handlePrefetchForItem` 的日志不能确定视图持有哪个图像实例。
+
+`_IconServices_SwiftUI` 的取图路径检查 `imageForDescriptor:` 的结果、占位标志
+和 CGImage。遇到占位图时还有 `getImageForImageDescriptor:completion:` 路径。
+在 `ISConcreteIcon` 中此方法会重查图像和存储，仍未命中才请求生成。成功回复会用
+数据、UUID 和验证令牌构造图像，错误分支可以返回占位图。只有服务端缓存文件
+或 `didInvalidateIcons:` 计数，无法判断完成回调传给视图的内容。
+
+`ios_framebuffer.py --async-icons` 单独启动已注册服务的测试流程。沿用 29 点
+@3x 带边框的描述符，依次请求通用和辅助功能。初次必须取得占位图，热命中会使
+本项检查失败。后台调用异步接口，记录回调类型与耗时，再将回调对象交给主队列。
+每行最多等 30 秒。空值、仍为占位图、无有效位图或超时均失败。期间不主动准备
+图像，也不用后续查询替换回调结果。宿主检查服务缓存细节并逐字节比较两张完整位图。
+
+已有桌面记录中，首页首次预取发生于场景激活之前。图像附加层长度为零的记录
+也在此期间出现，随后场景激活，列表请求新快照。首页初次显示、等待 20 秒和
+从通用返回后三帧均有八个灰块。这些记录没有给出具体回调结果。
+本次只编译了新客户端并离线复查旧数据。即使独立回调检查通过，仍需在实际
+SwiftUI 视图中验证异步任务的完成、状态更新及重新绘制。

@@ -9,7 +9,7 @@ import tempfile
 import time
 import uuid
 
-from ios_icon_agent import check_icon_agent, check_registration, check_row_readback
+from ios_icon_agent import check_icon_agent, check_registration, check_row_readback, check_settings_cache
 from ios_navigation import decode, viewer_patch
 
 
@@ -73,7 +73,8 @@ def check_frames(screenshot, sfb):
 
 
 def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first=False,
-          auto_device=False, hid_only=False, icon_agent=False, registered_icons=False, cross_process_icons=False):
+          auto_device=False, hid_only=False, icon_agent=False, registered_icons=False, cross_process_icons=False,
+          async_icons=False):
     env = dict(os.environ, VMIA_HOME=str(work), VMIA_DARWIN_HOST_GPU="0")
     udid = str(uuid.uuid4()).upper()
     # Let boot-ios discover the installed runtime and generate its plists. --debug
@@ -150,7 +151,7 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
                 # lsd needs the user container as well as the system container.
                 services.extend(["com.apple.containermanagerd.plist", "com.apple.lsd.plist",
                                  "com.apple.mobile.installd.plist"])
-                if cross_process_icons:
+                if cross_process_icons or async_icons:
                     services.extend(["com.apple.cfprefsd.xpc.daemon.plist", "com.apple.cfprefsd.xpc.daemon.system.plist",
                                      "com.apple.notifyd.plist"])
                 startup_timeout = 900  # cold registration includes bundled app extensions
@@ -161,6 +162,8 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
                 (daemon_dir / name).write_bytes(plistlib.dumps(service))
             if cross_process_icons:
                 arguments.extend(["--cross-process-icons", str(report), f"{root}/Tests/ios-metal", str(work / "rows.raw")])
+            elif async_icons:
+                arguments.extend(["--async-icons", str(report), str(work / "rows.raw")])
             else:
                 arguments.extend(["--registered-icons" if registered_icons else "--icon-agent", str(report)])
         elif icon_first:
@@ -181,13 +184,17 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
                         if ((" iconservicesagent[" in line and "[connection]" not in line)
                                 or "VMIA DARWIN CRASH" in line or "Service could not initialize:" in line):
                             print(line.rstrip(), flush=True)
-        if cross_process_icons:
+        if cross_process_icons or async_icons:
             group = data / "var/mobile/Containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache"
             indices = list((group / "Library/Caches/com.apple.IconsCache").glob("*/store.index"))
             if len(indices) != 1:
                 raise RuntimeError(f"expected one icon cache index, found {len(indices)}")
+            check_settings_cache(indices[0].parent)
             check_row_readback(indices[0].parent, work / "rows.raw")
-            print("iOS Metal: the writer, existing client and fresh client matched both cached Settings icons")
+            if async_icons:
+                print("iOS Metal: both cold icon callbacks delivered the cached Settings pixels to the main queue")
+            else:
+                print("iOS Metal: the writer, existing client and fresh client matched both cached Settings icons")
         elif icon_agent:
             print("iOS Metal: iconservicesagent returned distinct Settings icons and a matching repeat")
         else:
@@ -369,12 +376,14 @@ if __name__ == "__main__":
                       help="start Launch Services and confirm Settings is listed before requesting its icons")
     mode.add_argument("--cross-process-icons", action="store_true",
                       help="compare Settings row images in the writer, an existing client and a fresh client")
+    mode.add_argument("--async-icons", action="store_true",
+                      help="compare cold Settings icon completion results against both cached images")
     mode.add_argument("--remote-metal", action="store_true", help="test IconServices with the IOSurface service")
     mode.add_argument("--metal-only", action="store_true", help="test CoreUI rendering without starting a viewer")
     parser.add_argument("--icon-first", action="store_true", help="load IconServices first and draw icons before UIKit")
     parser.add_argument("--auto-device", action="store_true", help="request the guest Metal driver during +load")
     args = parser.parse_args()
-    if args.cross_process_icons:
+    if args.cross_process_icons or args.async_icons:
         args.registered_icons = True
     if args.registered_icons:
         args.icon_agent = True
@@ -391,4 +400,5 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory(prefix="vmia-fb-", dir="/private/tmp") as directory:
             check(binary, Path(directory), args.cache.resolve() if args.cache else None,
                   args.metal_only, args.remote_metal, args.icon_first, args.auto_device, args.hid_only, args.icon_agent,
-                  registered_icons=args.registered_icons, cross_process_icons=args.cross_process_icons)
+                  registered_icons=args.registered_icons, cross_process_icons=args.cross_process_icons,
+                  async_icons=args.async_icons)

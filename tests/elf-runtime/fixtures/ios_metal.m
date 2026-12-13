@@ -27,6 +27,7 @@
 
 @protocol SymbolImage <NSObject>
 - (CGImageRef)CGImage;
+- (BOOL)placeholder;
 @end
 
 @protocol SymbolResource
@@ -104,6 +105,7 @@ static int check_icons(void) {
 - (instancetype)initWithType:(NSString *)type;
 - (void)prepareImagesForDescriptors:(NSArray *)descriptors;
 - (id<SymbolImage>)imageForDescriptor:(id)descriptor;
+- (void)getImageForImageDescriptor:(id)descriptor completion:(void (^)(id<SymbolImage>))completion;
 - (id<SymbolImage>)prepareImageForDescriptor:(id)descriptor;
 - (CGImageRef)CGImageForDescriptor:(id)descriptor;
 @end
@@ -224,6 +226,55 @@ static ISImageDescriptor *list_descriptor(void) {
     if (![desc respondsToSelector:@selector(setDrawBorder:)]) return nil;
     [desc setDrawBorder:YES];
     return desc;
+}
+
+// Exercise the placeholder branch of AsyncIconImage on 23B86. Keep the
+// callback's own pixels: an explicit prepare or a later lookup can succeed
+// even when the view never received usable image data.
+static int check_async_rows(NSString *file) {
+    ISImageDescriptor *desc = list_descriptor();
+    CHECK(desc && [NSThread isMainThread]);
+    NSMutableData *output = [NSMutableData data];
+    for (NSString *name in @[@"gear", @"accessibility"]) @autoreleasepool {
+        NSString *type = [@"com.apple.graphic-icon." stringByAppendingString:name];
+        ISIcon *icon = [(ISIcon *)[NSClassFromString(@"ISIcon") alloc] initWithType:type];
+        CHECK([icon respondsToSelector:@selector(imageForDescriptor:)]);
+        CHECK([icon respondsToSelector:@selector(getImageForImageDescriptor:completion:)]);
+        __attribute__((objc_precise_lifetime)) id<SymbolImage> first = [icon imageForDescriptor:desc];
+        CHECK([first respondsToSelector:@selector(placeholder)]);
+        fprintf(stderr, "Async %s: %s initial %s, placeholder=%d\n", name.UTF8String,
+                object_getClassName(icon), object_getClassName(first), (int)[first placeholder]);
+        CHECK([first placeholder]);
+        __block id<SymbolImage> result = nil;
+        __block BOOL finished = NO;
+        NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                [icon getImageForImageDescriptor:desc completion:^(id<SymbolImage> image) {
+                    fprintf(stderr, "Async %s: callback %s after %.3fs\n", name.UTF8String,
+                            image ? object_getClassName(image) : "nil", NSProcessInfo.processInfo.systemUptime - start);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        result = image;
+                        finished = YES;
+                    });
+                }];
+            }
+        });
+        // Pump the main queue even when the completion runs synchronously on
+        // the worker. A nil reply and a timeout must remain distinguishable.
+        while (!finished && NSProcessInfo.processInfo.systemUptime - start < 30)
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+        CHECK(finished);
+        CHECK([result respondsToSelector:@selector(placeholder)] && ![result placeholder]);
+        CHECK([result respondsToSelector:@selector(CGImage)]);
+        unsigned char pixels[row_bytes] = {0};
+        CHECK(!read_square([result CGImage], pixels, row_side));
+        [output appendBytes:pixels length:row_bytes];
+        fprintf(stderr, "Async %s: main received %s, original placeholder=%d\n", name.UTF8String,
+                object_getClassName(result), (int)[first placeholder]);
+    }
+    CHECK([output writeToFile:file atomically:NO]);
+    return 0;
 }
 
 // A writer captures both full bitmaps. A separate reader must match them
@@ -556,11 +607,13 @@ int main(int argc, char **argv) {
             CHECK([output writeToFile:file atomically:NO]);
             return 0;
         }
-        if (argc == 6 && !strcmp(argv[2], "--cross-process-icons")) {
+        if ((argc == 6 && !strcmp(argv[2], "--cross-process-icons")) ||
+            (argc == 5 && !strcmp(argv[2], "--async-icons"))) {
             if (!freopen(argv[3], "w", stderr)) return 1;
             setvbuf(stderr, NULL, _IONBF, 0);
             CHECK(dlopen(icons, RTLD_NOW));
             CHECK(settings_registered());
+            if (argc == 5) return check_async_rows([NSString stringWithUTF8String:argv[4]]);
             return check_shared_rows(argv[4], argv[5]);
         }
         if (argc == 4 && (!strcmp(argv[2], "--icon-agent") || !strcmp(argv[2], "--registered-icons"))) {
