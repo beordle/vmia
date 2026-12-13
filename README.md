@@ -2,14 +2,33 @@
 
 **A portable user-space runtime for AI agents.**
 
-Run Linux tools without root access, Docker, or a Linux VM. VMIA runs supported
-Linux ELF binaries as ordinary user processes and can save their state to disk.
+Run Linux tools without root access, Docker, or a Linux VM. When an agent needs
+approval, save the running process and release the worker. Resume with the
+proposed patch still in memory.
 
-When an agent pauses for human review, it can checkpoint a running tool and
-release the worker. After approval, restore the tool with its variables and
-execution state intact. The host supplies the matching filesystem and mounts.
+[Quick start](#quick-start) · [Render with Blender](#render-with-blender) · [Resume an agent](#3-resume-a-coding-agent) · [JavaScript SDK](#javascript-sdk) · [Platform support](#platform-support)
 
-[Run a Linux tool](#quick-start) · [Pause and resume](#2-checkpoint-and-resume-a-live-counter) · [Move between hosts](#moving-between-hosts) · [JavaScript SDK](#javascript-sdk) · [Platform support](#platform-support)
+<p align="center">
+  <a href="docs/blender/README.md"><img src="docs/blender/stack.gif" width="384" height="256" alt="Three rounded tiles separate, twist and stack again beneath a white V. Linux Blender rendered the animation in VMIA on Apple Silicon."></a>
+</p>
+
+**Linux Blender on Apple Silicon.** VMIA ran Blender 4.3 on the CPU to
+[render all 48 frames](docs/blender/README.md#render-the-animation) without a GPU or display server.
+We also rendered a single test frame on [four VMIA configurations](docs/blender/README.md#compare-the-renders).
+Linux x86-64, Rosetta and Node.js WebAssembly produced identical pixels.
+
+## What can you do with VMIA?
+
+- **Run an existing Linux binary.** Mount a workspace, run a supported ELF program
+  and read the results on the host. The [Blender demo](#render-with-blender) turns
+  a Python script into a PNG.
+- **Pause for human review.** The [coding agent](examples/coding-agent/README.md)
+  finds a shipping fee bug, exits before editing the checkout and applies the
+  fix only after approval. You can try it offline without a model API key.
+- **Move a running process.** Restore on a [compatible host](#moving-between-hosts)
+  with the same guest files and mounts. Cross-host migration is experimental.
+- **Embed Linux tools in JavaScript.** Load a guest filesystem and run a binary
+  in Node.js or a browser with [`@vmia/runtime`](#javascript-sdk).
 
 > [!IMPORTANT]
 > Use the native CLI with **trusted programs, filesystems, and snapshots**. For untrusted
@@ -42,6 +61,36 @@ printf 'PASS build\nFAIL lint\nPASS tests\n' > dist/task/build.log
 
 The tool prints `FAIL lint`. On first use the host downloads and verifies an Alpine
 minirootfs. Run `"$VMIA_BIN" shell` to explore it interactively.
+
+### Render with Blender
+
+After [building the CLI](#1-run-a-linux-tool), run these commands from the
+repository root. Alpine installs Blender and its dependencies once (about
+550 MiB). The render runs offline with a read-only scene and a writable
+output directory.
+
+```sh
+export VMIA_BIN="$PWD/dist/native/vmia"
+"$VMIA_BIN" shell -- apk add --no-cache blender-headless
+mkdir -p outputs/blender
+"$VMIA_BIN" shell --egress deny \
+    -v "$PWD/docs/blender:/scene:ro" -v "$PWD/outputs/blender:/out" -- \
+    /usr/bin/blender-headless -b --factory-startup -t 4 --python-exit-code 1 \
+    -P /scene/scene.py -o '/out/frame_####' -f 1
+```
+
+After Blender exits successfully, open `outputs/blender/frame_0001.png`.
+Expect a [600 × 400 PNG](docs/blender/preview.png). Append `-- --small` to
+the render command for a 96 × 64 test. These are the actual test frames.
+
+| Linux x86-64 in QEMU | macOS ARM64 | macOS via Rosetta | Node.js Wasm |
+| :---: | :---: | :---: | :---: |
+| ![Linux x86-64](docs/blender/linux-x64.png) | ![Apple Silicon](docs/blender/macos-arm64.png) | ![Rosetta x86-64](docs/blender/rosetta-x64.png) | ![Node.js Wasm](docs/blender/node-wasm.png) |
+
+Try changing the colors in [scene.py](docs/blender/scene.py) and run the render
+command again. See [how we compared pixels](docs/blender/README.md#compare-the-renders)
+or try the [Wasm](docs/blender/README.md#render-in-nodejs-with-wasm) and
+[Windows](docs/blender/README.md#windows-powershell) recipes.
 
 ### 2. Checkpoint and resume a live counter
 
@@ -122,16 +171,20 @@ For offline use, replace the `pull default` line with
 
 On Linux x86-64 with system Python 3.12 and `ldd`, try the
 [coding agent](examples/coding-agent/README.md) with the CLI built above.
-It fixes a shipping fee bug, pauses for approval before writing the patch,
-then checks the result against an uninterrupted native run.
+An order worth exactly $50 should ship for free. The agent finds the faulty
+comparison and proposes a one-character fix. At the prompt, the original
+process has exited and the file is unchanged. The proposed edit lives in the
+snapshot as a Python variable.
 
 ```sh
 python3 examples/coding-agent/run.py checkpoint --review --vmia dist/native/vmia
 python3 examples/coding-agent/run.py migrate --vmia dist/native/vmia
 ```
 
-The second command moves the running verification loop between local instances
-using TCP post-copy. Both examples work offline without model credentials.
+Enter `y` at the first command's prompt to restore the agent and apply the
+patch. The second command moves the verification loop between local instances
+using TCP post-copy. Both runs check the result against an uninterrupted native
+run. The demo uses a deterministic planner and works offline.
 
 ### Moving between hosts
 
@@ -194,10 +247,10 @@ execution from build and archive checks.
 | --- | --- | --- |
 | Linux x86-64 | x86-64 | Shadow execution, local checkpoint and restore, core unit tests |
 | Apple Silicon macOS | AArch64 | Shadow execution, local checkpoint and restore in the native release check |
-| Windows x64 | x86-64 | Preview. A native runner executes a trusted counter with Shadow in a service session. AppContainer and interactive use need separate testing. |
+| Windows x64 | x86-64 | Preview. A native runner executes a trusted counter with Shadow in a service session. The Blender check requires an interactive session with the default sandbox. |
 | Node.js / browser | x86-64, AArch64 | Preview. CI installs the SDK offline and runs an x86-64 ELF in Node.js in both threading modes. Browser checks run separately. |
 | Linux ARM64 and Windows ARM64 | AArch64 | Preview. Archive contents and build metadata. |
-| macOS under Rosetta | x86-64 | Preview. Archive contents and build metadata. |
+| macOS under Rosetta | x86-64 | Preview. Archive checks and an optional Blender render on Apple Silicon with Rosetta. |
 
 **Experimental work** includes the Darwin guest ABI, iOS and ESP32-S3 ports,
 graphics and audio support, and cross-host migration. Check the
