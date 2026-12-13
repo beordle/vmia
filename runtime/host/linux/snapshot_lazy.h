@@ -29,7 +29,15 @@ void linux_snapshot_lazy_host_destroy(LinuxSnapshotLazyHost *host);
 int linux_snapshot_lazy_start(LinuxSnapshotLazyHost *host, SnapshotLazy *lazy, int background_fetch);
 void linux_snapshot_lazy_stop(LinuxSnapshotLazyHost *host);
 
-// Called from SIGSEGV handler when in PROT_NONE fallback mode (no-op returning 0 under uffd).
-int linux_snapshot_lazy_fault(LinuxSnapshotLazyHost *host, uint64_t fault_addr);
+// Zero-initialized per shadow thread. Several threads can fault on the same
+// chunk before the pager publishes it, each with its own pending signal.
+typedef struct {
+    uint64_t address;
+    int retried;
+    int drained;
+} LinuxLazyRetry;
+
+// For a PROT_NONE fault, 1 retries the instruction, 0 passes it on, <0 is a pager error.
+int linux_snapshot_lazy_fault(LinuxSnapshotLazyHost *host, uint64_t fault_addr, LinuxLazyRetry *retry);
 
 #endif

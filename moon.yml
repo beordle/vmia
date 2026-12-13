@@ -92,6 +92,7 @@ tasks:
       - 'runtime/core/**/*'
       - 'runtime/abi/**/*'
       - 'runtime/host/darwin/host_sync.c'
+      - 'runtime/host/linux/snapshot_lazy.*'
       - 'runtime/host/posix/**/*'
       - 'runtime/sources.txt'
       - 'runtime/host/gles/**/*'
@@ -118,6 +119,7 @@ tasks:
     inputs:
       - 'runtime/core/**/*'
       - 'runtime/abi/**/*'
+      - 'runtime/host/linux/snapshot_lazy.*'
       - 'runtime/host/posix/**/*'
       - 'runtime/sources.txt'
       - 'tests/core/**/*'
@@ -131,6 +133,7 @@ tasks:
     inputs:
       - 'runtime/core/**/*'
       - 'runtime/abi/**/*'
+      - 'runtime/host/linux/snapshot_lazy.*'
       - 'runtime/host/posix/**/*'
       - 'runtime/sources.txt'
       - 'tests/core/**/*'
@@ -144,6 +147,7 @@ tasks:
     inputs:
       - 'runtime/core/**/*'
       - 'runtime/abi/**/*'
+      - 'runtime/host/linux/snapshot_lazy.*'
       - 'runtime/host/posix/**/*'
       - 'runtime/sources.txt'
       - 'tests/core/**/*'

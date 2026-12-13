@@ -41,6 +41,7 @@ typedef struct {
     LinuxEngineSpace *space;
     uint64_t start_pc;
     void *dispatch_top;
+    LinuxLazyRetry lazy_retry;
 } ShadowThread;
 
 static struct {
@@ -203,12 +204,12 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     if (signal == SIGSEGV && space && space->address_space) {
         uintptr_t raw = (uintptr_t)info->si_addr;
         if (guest_window_table_fault(&space->address_space->window, raw)) return;
-        if (snapshot_lazy_active(space->address_space->memory.lazy) &&
-            linux_snapshot_lazy_fault((LinuxSnapshotLazyHost *)space->address_space->memory.lazy->host, raw))
-            return;
         if (info->si_code == SEGV_ACCERR) {
             const GuestWindow *window = space->address_space->memory.window;
             uint64_t gaddr = window ? (guest_window_holds(window, raw) ? guest_window_guest(window, raw) : raw) : raw;
+            SnapshotLazy *lazy = space->address_space->memory.lazy;
+            if (lazy && linux_snapshot_lazy_fault(lazy->host, gaddr, st ? &st->lazy_retry : NULL) == 1)
+                return;
             lock_engine();
             int watched = aarch64_shadow_write_fault(space->shadow, gaddr, NULL);
             unlock_engine();

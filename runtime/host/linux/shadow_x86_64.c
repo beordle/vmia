@@ -132,6 +132,7 @@ typedef struct {
     void *dispatch_top;
     LinuxGuestThread *thread; // whose state it is (shadow_kick_state)
     LinuxEngineSpace *space;  // the engine the thread runs in (LinuxEngine.attach)
+    LinuxLazyRetry lazy_retry;
 } ShadowThread;
 
 static const LinuxEngineSpace *shadow_space_of(X86ThreadState *state) { return ((ShadowThread *)state)->space; }
@@ -1049,9 +1050,10 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
         LinuxEngineSpace *eng = own ? (LinuxEngineSpace *)((ShadowThread *)own)->space : NULL;
         LinuxAddressSpace *space = eng ? eng->space : NULL;
         if (space && guest_window_table_fault(&space->window, (uintptr_t)info->si_addr)) return;
-        if (space && snapshot_lazy_active(space->memory.lazy) &&
-            linux_snapshot_lazy_fault((LinuxSnapshotLazyHost *)space->memory.lazy->host,
-                                      guest_of(eng, (uintptr_t)info->si_addr)) == 1)
+        if (space && space->memory.lazy && info->si_code == SEGV_ACCERR &&
+            holds(eng, (uintptr_t)info->si_addr) &&
+            linux_snapshot_lazy_fault(space->memory.lazy->host, guest_of(eng, (uintptr_t)info->si_addr),
+                                      &((ShadowThread *)own)->lazy_retry) == 1)
             return;
     }
     if (signal == SIGSEGV && info->si_code == SEGV_ACCERR) {

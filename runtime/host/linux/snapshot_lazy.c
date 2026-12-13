@@ -224,7 +224,25 @@ void linux_snapshot_lazy_host_destroy(LinuxSnapshotLazyHost *host) {
     posix_snapshot_lazy_host_destroy(&host->posix);
 }
 
-int linux_snapshot_lazy_fault(LinuxSnapshotLazyHost *host, uint64_t fault_addr) {
-    if (!host || host->use_uffd) return 0;
-    return posix_snapshot_lazy_fault(&host->posix, fault_addr);
+int linux_snapshot_lazy_fault(LinuxSnapshotLazyHost *host, uint64_t fault_addr, LinuxLazyRetry *retry) {
+    if (!host || host->use_uffd || !host->posix.lazy) return 0;
+    if (!retry) return posix_snapshot_lazy_fault(&host->posix, fault_addr);
+
+    // Sample before the RPC. The pager can finish the last chunk before
+    // signal delivery or while the request waits in the pipe. Only the first
+    // synchronous fault on this thread after drain can still be in flight.
+    int drained = !snapshot_lazy_active(host->posix.lazy);
+    if (drained && retry->drained) return 0;
+    retry->drained = drained;
+    int filled = posix_snapshot_lazy_fault(&host->posix, fault_addr);
+    if (filled < 0) return filled;
+    if (!filled) {
+        // READY alone does not imply permission. If the instruction faults
+        // again, let the write watch or normal guest fault handler decide.
+        if (retry->retried && retry->address == fault_addr) return 0;
+        if (posix_snapshot_lazy_chunk_ready(&host->posix, fault_addr) != 1) return 0;
+    }
+    retry->address = fault_addr;
+    retry->retried = 1;
+    return 1;
 }
