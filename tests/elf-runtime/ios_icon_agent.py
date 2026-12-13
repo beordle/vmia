@@ -29,28 +29,30 @@ GENERAL_DIGESTS = {
 # A default 29 pt @3x request can produce identical pixels under a different
 # descriptor. Only this descriptor was observed on the 23B86 Settings list.
 SETTINGS_DESCRIPTOR = UUID("32AFEB06-1183-3764-B197-7B175B199D11")
+GENERAL_HEADER_DESCRIPTOR = UUID("9E1D8C88-D314-329D-BE0F-1D262142B74B")
 
 
-def cached_bitmap(index, directory, name):
-    """Read only the observed 29 pt @3x, single 8-bit bitmap layout."""
+def cached_bitmap(index, directory, name, *, header=False):
+    """Read the observed 29 pt row or 60 pt General header at 3x."""
+    points, descriptor = (60, GENERAL_HEADER_DESCRIPTOR) if header else (29, SETTINGS_DESCRIPTOR)
     key = (ROW_DIGESTS | GENERAL_DIGESTS)[name].bytes
     pos = index.find(key)
     candidates = set()
     while pos >= 0:
         # The same key can occur for different descriptors (e.g. 60 pt gear).
         if (pos + 152 <= len(index) and index[pos+28:pos+44] == key
-                and struct.unpack_from("<ddI", index, pos + 52) == (29, 29, 3)
-                and index[pos+72:pos+88] == SETTINGS_DESCRIPTOR.bytes):
+                and struct.unpack_from("<ddI", index, pos + 52) == (points, points, 3)
+                and index[pos+72:pos+88] == descriptor.bytes):
             candidates.add(UUID(bytes=index[pos+88:pos+104]))
         pos = index.find(key, pos + 1)
     if len(candidates) != 1:
-        raise RuntimeError(f"{name}: expected one 29 pt cache entry, found {len(candidates)}")
+        raise RuntimeError(f"{name}: expected one {points} pt cache entry, found {len(candidates)}")
     path = directory / (str(candidates.pop()).upper() + ".isdata")
-    length = 87 * 87 * 4
+    length = (points * 3) ** 2 * 4
     with path.open("rb") as source:
         data = source.read(48 + length + 1)
     if (len(data) != 48 + length or
-            struct.unpack_from("<4Iff", data) != (9, length, 0, 3, 29, 29)):
+            struct.unpack_from("<4Iff", data) != (9, length, 0, 3, points, points)):
         raise RuntimeError(f"{path}: unsupported or truncated icon bitmap")
     return data[48:]
 
@@ -147,18 +149,43 @@ def match_rows(rows, samples):
     return scores
 
 
-def check_frame(directory, image, page):
+def match_header(bitmap, sample):
+    """Compare the inner 40x40 viewer pixels with the 180x180 placard image."""
+    if len(bitmap) != 180 * 180 * 4 or len(sample) != 40 * 40:
+        raise RuntimeError("invalid General header dimensions")
+    if max(sample) - min(sample) < 40:
+        raise RuntimeError("General header: no icon detail")
+    # The viewer samples 852 points at 3x into 720 rows. Allow a
+    # pixel of rounding in each direction around the placard center.
+    offsets = [[int(90 + (i - 19.5 + shift / 4) * (3 * 852 / 720)) for i in range(40)]
+               for shift in range(-4, 5)]
+    green = bitmap[1::4]
+    actual = normalized(sample)
+    best = 0
+    for xs in offsets:
+        for ys in offsets:
+            ref = normalized([green[y * 180 + x] for y in ys for x in xs])
+            best = max(best, sum(a * b for a, b in zip(actual, ref)))
+    if best < 0.75:
+        raise RuntimeError(f"General header: weak match ({best:.3f})")
+    return best
+
+
+def check_frame(directory, image, page, *, header=False):
     from ios_navigation import GENERAL_PRIVACY, SETTINGS, decode, measure, viewer_patch
     with tempfile.TemporaryDirectory() as tmp:
         data = decode(image, Path(tmp) / "frame.bmp")
     if measure(data, image).page != page:
         raise RuntimeError(f"expected a settled {page} frame")
+    index = read_index(directory)
+    patch = viewer_patch(data, image)
+    if header:
+        bitmap = cached_bitmap(index, directory, "gear", header=True)
+        return {"header": match_header(bitmap, patch(507, 96, 40, 40)[1::3])}
     # These two positions are common to the full and reduced installations.
     centers = ({"gear": SETTINGS["General"], "accessibility": SETTINGS["Accessibility"]}
                if page == "Settings" else GENERAL_PRIVACY)
-    index = read_index(directory)
     rows = {name: cached_row(index, directory, name) for name in centers}
-    patch = viewer_patch(data, image)
     samples = {name: [patch(504, y - 8, 16, 16)[1::3] for y in range(center - 2, center + 3)]
                for name, center in centers.items()}
     return match_rows(rows, samples)
@@ -246,8 +273,9 @@ if __name__ == "__main__":
     parser.add_argument("--settings-cache", type=Path, help="also check a 23B86 Settings store.index directory")
     parser.add_argument("--settings-frame", type=Path, help="compare General and Accessibility with --settings-cache")
     parser.add_argument("--general-frame", type=Path, help="compare reduced 23B86 General rows with --settings-cache")
+    parser.add_argument("--general-header-frame", type=Path, help="compare the General placard with the 60 pt gear")
     args = parser.parse_args()
-    if (args.settings_frame or args.general_frame) and not args.settings_cache:
+    if (args.settings_frame or args.general_frame or args.general_header_frame) and not args.settings_cache:
         parser.error("frame checks require --settings-cache")
     try:
         with args.log.open(errors="replace") as source:
@@ -259,10 +287,11 @@ if __name__ == "__main__":
         parser.exit(1, f"{args.log}: {error}\n")
     print(f"{args.log}: iconservicesagent ran without a recorded abnormal exit")
     failures = []
-    for page, image in (("Settings", args.settings_frame), ("General", args.general_frame)):
+    for page, image, header in (("Settings", args.settings_frame, False), ("General", args.general_frame, False),
+                                ("General", args.general_header_frame, True)):
         if image:
             try:
-                for name, score in check_frame(args.settings_cache, image, page).items():
+                for name, score in check_frame(args.settings_cache, image, page, header=header).items():
                     print(f"{page} {name}: cache correlation {score:.3f}")
             except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
                 failures.append(f"{image}: {error}")

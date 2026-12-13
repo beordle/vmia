@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from uuid import UUID
 
-from ios_icon_agent import (ROW_DIGESTS, check_icon_agent, check_registration, check_row_readback,
-                            check_settings_cache, match_rows)
+from ios_icon_agent import (GENERAL_HEADER_DESCRIPTOR, ROW_DIGESTS, cached_bitmap, check_icon_agent,
+                            check_registration, check_row_readback, check_settings_cache, match_header, match_rows)
 
 
 def event(pid, status):
@@ -91,6 +91,31 @@ class SettingsCacheTest(unittest.TestCase):
         self.index.write_bytes(self.index.read_bytes()[:152])
         with self.assertRaisesRegex(RuntimeError, "found 0"):
             check_settings_cache(self.directory)
+
+    def test_header_requires_its_own_descriptor_and_bitmap(self):
+        index = bytearray(self.index.read_bytes())
+        with self.assertRaisesRegex(RuntimeError, "60 pt cache entry"):
+            cached_bitmap(index, self.directory, "gear", header=True)
+        index[72:88] = GENERAL_HEADER_DESCRIPTOR.bytes
+        index = bytes(index)
+        uid = UUID(bytes=index[88:104])
+        path = self.directory / (str(uid).upper() + ".isdata")
+        path.write_bytes(self.files["gear"].read_bytes())
+        with self.assertRaisesRegex(RuntimeError, "truncated"):
+            cached_bitmap(index, self.directory, "gear", header=True)
+        pixels = (bytes([0, 0, 0, 255]) * 90 + bytes([255] * 4) * 90) * 180
+        path.write_bytes(struct.pack("<4Iff24x", 9, len(pixels), 0, 3, 60, 60) + pixels)
+        self.assertEqual(cached_bitmap(index, self.directory, "gear", header=True), pixels)
+        self.assertEqual(cached_bitmap(index, self.directory, "gear"), self.files["gear"].read_bytes()[48:])
+
+    def test_header_rejects_placeholder_and_wrong_artwork(self):
+        pixels = (bytes([0, 0, 0, 255]) * 90 + bytes([255] * 4) * 90) * 180
+        sample = ([130] * 20 + [235] * 20) * 40
+        self.assertGreater(match_header(pixels, sample), 0.99)
+        with self.assertRaisesRegex(RuntimeError, "no icon detail"):
+            match_header(pixels, [225] * 1600)
+        with self.assertRaisesRegex(RuntimeError, "weak match"):
+            match_header(pixels, [130] * 800 + [235] * 800)
 
 
 class GeneralImageTest(unittest.TestCase):
