@@ -3,6 +3,7 @@
 #include "core/host_memory.h"
 #include "core/snapshot/session_coord.h"
 #include "core/snapshot/format.h"
+#include "core/snapshot/preflight.h"
 #include "core/snapshot/lazy.h"
 #include "core/task/darwin_syscall.h"
 #include "core/util/sha256.h"
@@ -2732,17 +2733,11 @@ static int restore_camera(KernelSnapshotRestore *restore, RestoreState *state, u
 // bound anew (a host directory); or any file system where the restore remaps it
 // (KernelSnapshotRestore.remap).
 static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
-    if (version != 1) return FAIL(restore, -LINUX_ENOTSUP, "unsupported mount record version");
-    char prefix[64];
-    snapshot_get_string(in, prefix, sizeof(prefix));
-    unsigned flags = snapshot_get_u32(in);
+    char prefix[sizeof(((KernelMount *)0)->prefix)];
+    unsigned flags;
     KernelFsSnapshot recorded;
-    snapshot_get_string(in, recorded.kind, sizeof(recorded.kind));
-    snapshot_get_string(in, recorded.identity, sizeof(recorded.identity));
-    recorded.rebind = snapshot_get_u8(in);
-    recorded.pack = snapshot_get_u8(in);
-    if (in->error || snapshot_more(in) || recorded.rebind > 1 || recorded.pack > KERNEL_PACK_PINNED_SHA256)
-        return FAIL(restore, -LINUX_EINVAL, "invalid mount record");
+    if (!snapshot_read_mount(in, version, prefix, sizeof(prefix), &flags, &recorded))
+        return FAIL(restore, -LINUX_EINVAL, "invalid or unsupported mount record");
     if (recorded.pack == KERNEL_PACK_PINNED_SHA256 && restore->remap && *restore->remap)
         return FAIL(restore, -LINUX_EINVAL, "cannot remap a handoff snapshot");
     if (remapped(restore->remap, prefix)) return 0;

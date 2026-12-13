@@ -3,6 +3,10 @@
 
 #include "snapshot.h"
 
+// Decode one complete mount record with the same checks in the inspector and the worker.
+int snapshot_read_mount(SnapshotReader *in, unsigned version, char *prefix, size_t capacity,
+                        unsigned *flags, KernelFsSnapshot *fs);
+
 // Read-only inventory. Nothing in this interface can open guest paths or launch a worker.
 typedef struct SnapshotUse {
     struct SnapshotUse *next;
