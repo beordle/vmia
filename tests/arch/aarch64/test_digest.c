@@ -8,6 +8,12 @@
 // other half common instructions (loads and stores of every addressing form, pairs, exclusives
 // and atomics, branches of every kind, system calls, system registers) with random fields. Only
 // the emitted code is inspected, so this runs on any host. DIGEST_PRINT=1 prints the digests.
+//
+// The digests were set again when every one of them had differed since the repository's import
+// (whose squashed history does not say which change of the emitter moved them): from the emitter
+// with which every aarch64 engine_* and guest_* test of check X passes on qemu-aarch64's
+// cortex-a57, neoverse-n1 and max. They are the same built by gcc and clang for x86-64 and by zig
+// for aarch64.
 
 #include "arch/aarch64/shadow_emit.h"
 #include "arch/aarch64/insn_isa.h"
@@ -90,14 +96,14 @@ typedef struct {
 } Kind;
 
 static Kind kinds[] = {
-    {"immutable", 1, 0, 0, 0, 0x9129feb71e3fbfc9u, AARCH64_WINDOW_NONE},
-    {"mutable", 0, 0, 0, 0, 0xcaec97bf74dfb39fu, AARCH64_WINDOW_NONE},
-    {"low-window", 1, 1, 0, 0, 0xfba49b9e438a38f7u, AARCH64_WINDOW_NONE},
-    {"emulated-lse", 1, 0, 0, 1, 0xc06e7a2a956d908au, AARCH64_WINDOW_NONE},
-    {"ahead-of-time", 1, 0, 1, 0, 0xec5d921d78a97c9eu, AARCH64_WINDOW_NONE},
-    {"window", 1, 0, 0, 0, 0x624fde1e701b3520u, AARCH64_WINDOW_LINEAR},
-    {"window-4g", 0, 0, 0, 1, 0x05fe05c9ce039e93u, AARCH64_WINDOW_LINEAR_4G},
-    {"window-chunked", 1, 0, 0, 1, 0x707773f5be365cfau, AARCH64_WINDOW_CHUNKED},
+    {"immutable", 1, 0, 0, 0, 0x450c2f471bfd6886u, AARCH64_WINDOW_NONE},
+    {"mutable", 0, 0, 0, 0, 0x5cc39f7fc734e413u, AARCH64_WINDOW_NONE},
+    {"low-window", 1, 1, 0, 0, 0xd8b0899a659779dcu, AARCH64_WINDOW_NONE},
+    {"emulated-lse", 1, 0, 0, 1, 0x610521b9f47ab7f3u, AARCH64_WINDOW_NONE},
+    {"ahead-of-time", 1, 0, 1, 0, 0x3aff1a1236d116aeu, AARCH64_WINDOW_NONE},
+    {"window", 1, 0, 0, 0, 0x1331a927167f6ba9u, AARCH64_WINDOW_LINEAR},
+    {"window-4g", 0, 0, 0, 1, 0xa6a06398a057db20u, AARCH64_WINDOW_LINEAR_4G},
+    {"window-chunked", 1, 0, 0, 1, 0x2bfd29565115d2b6u, AARCH64_WINDOW_CHUNKED},
 };
 
 static uint32_t source[FN_CODE_WORDS];
