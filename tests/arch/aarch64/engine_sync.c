@@ -107,7 +107,7 @@ int main(void) {
     engine_tier_start();
     engine_host_map(CODE_BYTES);
     static GuestRegion region;
-    region = (GuestRegion){{(uintptr_t)code}, CODE_BYTES, GUEST_READ | GUEST_WRITE | GUEST_EXEC, {0, 0}, 0, NULL, 0};
+    region = (GuestRegion){.start = {(uintptr_t)code}, .size = CODE_BYTES, .permissions = GUEST_READ | GUEST_WRITE | GUEST_EXEC};
     memcpy(code + PATCH_SAY, patch_say, sizeof(patch_say));
     memcpy(code + PATCH_SILENT, patch_silent, sizeof(patch_silent));
     memcpy(code + SAY_ONLY, say_only, sizeof(say_only));

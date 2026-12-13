@@ -20,13 +20,7 @@
 
 // shadow_entry.S is aarch64 assembly, not built here. Only aarch64_build_bank_header refers to it,
 // which no test calls.
-const unsigned char aarch64_shadow_bank_indirect[1], aarch64_shadow_bank_direct[1], aarch64_shadow_bank_hit[1],
-    aarch64_shadow_bank_miss[1], aarch64_shadow_bank_indirect_end[1];
-void aarch64_shadow_dispatch_indirect(void) { abort(); }
-void aarch64_shadow_direct_trampoline(void) { abort(); }
-void aarch64_shadow_learn_trampoline(void) { abort(); }
-void aarch64_shadow_syscall_trampoline(void) { abort(); }
-void aarch64_shadow_trap_trampoline(void) { abort(); }
+#include "shadow_entry_stubs.h"
 
 enum { PAGES = 15000 };
 

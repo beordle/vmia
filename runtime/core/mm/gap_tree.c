@@ -2,7 +2,6 @@
 #include "core/instance/record_mm.h"
 
 #include <stdlib.h>
-#include <string.h>
 
 // A fit needs an aligned start, even if the caller asks for an odd size.
 // Subtract the leading slop instead of rounding a near-UINT64_MAX address.
@@ -209,27 +208,6 @@ MmGapNode *mm_splice_regions(GuestMemory *memory, size_t first, size_t after,
         memory->region_tail = gap_before(last, NULL).low;
     }
     return removed;
-}
-
-const GuestRegion *guest_tree_region(const GuestMemory *memory, size_t index) {
-    return &gap_at(memory->region_root, index)->region;
-}
-
-const GuestRegion *guest_region_next(const GuestMemory *memory, const GuestRegion *current) {
-    if (memory->region_root) {
-        // GuestRegion is the first member of MmGapNode.
-        const MmGapNode *node = current ? ((const MmGapNode *)current)->next : gap_at(memory->region_root, 0);
-        return node ? &node->region : NULL;
-    }
-    if (!memory->region_count) return NULL;
-    if (!current) return memory->regions;
-    return current + 1 == memory->regions + memory->region_count ? NULL : current + 1;
-}
-
-void guest_regions_copy(const GuestMemory *memory, GuestRegion *out) {
-    if (memory->region_root) {
-        for (const MmGapNode *p = gap_at(memory->region_root, 0); p; p = p->next) *out++ = p->region;
-    } else if (memory->region_count) memcpy(out, memory->regions, memory->region_count * sizeof(*out));
 }
 
 void guest_regions_dispose(GuestMemory *memory) {
