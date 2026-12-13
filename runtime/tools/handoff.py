@@ -206,12 +206,14 @@ def expect(stream, expected):
     require(stream.readline(128) == expected, "peer did not confirm " + expected.decode().strip())
 
 
-def copy_cut(source, dest, length):
+def copy_cut(source, dest, length, checksum=None):
     require(0 < length < 1 << 63, "invalid length")
     while length:
         block = source.read(min(length, 1 << 20))
         require(block, "short snapshot")
         dest.write(block)
+        if checksum is not None:
+            checksum.update(block)
         length -= len(block)
 
 
@@ -225,29 +227,54 @@ TOTAL = struct.Struct("<Q")
 SPAN = struct.Struct("<QQ")  # base offset plus one (zero for literal), length
 
 
-def stored_runs(stream):
+def stored_runs(stream, checksum=None):
+    # The baseline index needs only addresses. On the current cut, read
+    # forward exactly once, hashing metadata and unrecognized records too.
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(0)
+    cursor = 0
+
+    def read_at(pos, length):
+        nonlocal cursor
+        if checksum is None:
+            stream.seek(pos)
+            return stream.read(length)
+        require(pos >= cursor, "overlapping snapshot records")
+        while cursor < pos:
+            block = stream.read(min(WINDOW, pos - cursor))
+            require(block, "short snapshot")
+            checksum.update(block)
+            cursor += len(block)
+        data = stream.read(length)
+        require(len(data) == length, "short snapshot record")
+        checksum.update(data)
+        cursor += length
+        return data
+
     def walk(pos, end, depth, member):
         if depth > 2 or pos + 16 > end:
             return
-        stream.seek(pos)
-        if stream.read(16) != struct.pack("<8sII", b"VMIASNAP", 2, 0):
+        if read_at(pos, 16) != struct.pack("<8sII", b"VMIASNAP", 2, 0):
             return
         pos += 16
         while pos + 16 <= end:
-            stream.seek(pos)
-            kind, _, length = struct.unpack("<IIQ", stream.read(16))
+            kind, _, length = struct.unpack("<IIQ", read_at(pos, 16))
             start = pos + 16
             pos = start + length
             if pos > end or not kind:
                 return
             if kind == 16 and length >= 4:  # session member
-                yield from walk(start + 4, pos, depth + 1, stream.read(4))
+                yield from walk(start + 4, pos, depth + 1, read_at(start, 4))
             elif kind == 27:  # cold stream
                 yield from walk(start, pos, depth + 1, member)
             elif kind in (4, 22) and 64 < length <= WINDOW:
                 # Address and size only locate a candidate. Compare every byte.
-                yield (member, kind, stream.read(8), length), start
-    yield from walk(0, stream.seek(0, os.SEEK_END), 0, None)
+                body = read_at(start, length if checksum is not None else 8)
+                yield (member, kind, body[:8], length), start, body
+
+    yield from walk(0, size, 0, None)
+    if checksum is not None:
+        read_at(size, 0)
 
 
 def matches(current, prior, raw):
@@ -270,28 +297,27 @@ def index_runs(base):
     if base is None:
         return None
     index = {}
-    for key, start in stored_runs(base):
+    for key, start, _ in stored_runs(base):
         index.setdefault(key, start)
         if len(index) == MAX_RUNS:
             break
     return (base, index) if index else None
 
 
-def make_delta(src, size, indexed):
+def make_delta(src, size, indexed, checksum):
     base, index = indexed
     spans = []
     cursor = 0
     encoded = TOTAL.size
-    for key, start in stored_runs(src):
+    for key, start, body in stored_runs(src, checksum):
         if not index or len(spans) >= 2 * MAX_RUNS:
-            break
+            continue  # still hash the literal tail
         offset = index.pop(key, None)  # use each base run at most once
         if offset is None:
             continue
-        src.seek(start)
         base.seek(offset)
         _, kind, _, length = key
-        for skip, count in matches(src.read(length), base.read(length), kind == 4):
+        for skip, count in matches(body, base.read(length), kind == 4):
             if len(spans) >= 2 * MAX_RUNS:
                 break
             gap = start + skip - cursor
@@ -313,7 +339,7 @@ def read_record(stream, record):
     return record.unpack(data)
 
 
-def apply_delta(stream, size, base, dest):
+def apply_delta(stream, size, base, dest, checksum=None):
     require(base is not None and size >= TOTAL.size, "missing base or invalid patch")
     remaining, = read_record(stream, TOTAL)
     available = base_size = base.seek(0, os.SEEK_END)
@@ -330,10 +356,10 @@ def apply_delta(stream, size, base, dest):
             require(ref - 1 + length <= base_size and length <= available, "invalid base reference")
             available -= length
             base.seek(ref - 1)
-            copy_cut(base, dest, length)
+            copy_cut(base, dest, length, checksum)
         else:
             require(length <= size, "short literal")
-            copy_cut(stream, dest, length)
+            copy_cut(stream, dest, length, checksum)
             size -= length
         remaining -= length
     require(not remaining, "short reconstructed snapshot")
@@ -355,10 +381,17 @@ def cached_cut(path, expected):
         yield base
 
 
-def transmit(path, stream, owner, sha, indexed=None):
+def transmit(path, stream, owner, *, sha=None, indexed=None):
     with path.open("rb", buffering=WINDOW) as src:
         size = src.seek(0, os.SEEK_END)
-        encoded, spans = make_delta(src, size, indexed) if indexed else (size, None)
+        encoded, spans = size, None
+        if indexed:
+            checksum = hashlib.sha256()
+            encoded, spans = make_delta(src, size, indexed, checksum)
+            sha = checksum.hexdigest()
+        elif sha is None:
+            src.seek(0)
+            sha = stream_digest(src)
         mode = "delta64" if spans else "full"
         send(stream, f"{owner} {encoded} {sha} {mode}\n".encode())
         if spans:
@@ -381,19 +414,19 @@ def unpack_cut(stream, dest, base):
     owner, size, sha, mode = stream.readline(160).decode("ascii").split()
     size = int(size)
     require(owner.isalnum() and len(owner) == 25 and len(sha) == 64, "bad offer")
+    checksum = hashlib.sha256()
     if mode == "delta64":
-        apply_delta(stream, size, base, dest)
+        apply_delta(stream, size, base, dest, checksum)
     else:
         require(mode == "full", "unknown encoding")
-        copy_cut(stream, dest, size)
+        copy_cut(stream, dest, size, checksum)
+    require(checksum.hexdigest() == sha, "snapshot digest mismatch")
     return owner, sha, size
 
 
 def receive(stream, path, base=None):
     with path.open("xb", buffering=WINDOW) as dest:
-        owner, sha, size = unpack_cut(stream, dest, base)
-    require(digest(path) == sha, "snapshot digest mismatch")
-    return owner, sha, size
+        return unpack_cut(stream, dest, base)
 
 
 @contextlib.contextmanager
@@ -492,9 +525,7 @@ def send_cut(inp, out, vmia, cache=None, timings=False):
         with child([vmia, "snapshot", "--hold", "--defer-sync", owner, path]) as source:
             expect(source.stdout, b"FROZEN\n")
             frozen = time.perf_counter_ns()
-            sha = digest(path)
-            hashed = time.perf_counter_ns()
-            sent = transmit(path, out, owner, sha, indexed)
+            sent = transmit(path, out, owner, indexed=indexed)
             if base is not None:
                 base.close()  # Windows supervisor removes its cache on retirement.
             if timings:
@@ -502,8 +533,7 @@ def send_cut(inp, out, vmia, cache=None, timings=False):
                     "instance": owner, "request_ns": request, "frozen_ns": frozen,
                     "base_ms": (request - started) // 1000000,
                     "snapshot_ms": (frozen - request) // 1000000,
-                    "digest_ms": (hashed - frozen) // 1000000,
-                    "encode_write_ms": (time.perf_counter_ns() - hashed) // 1000000,
+                    "digest_encode_write_ms": (time.perf_counter_ns() - frozen) // 1000000,
                     "sent_bytes": sent,
                 }), file=sys.stderr, flush=True)
             if inp.read(1) != b"C":
@@ -561,7 +591,7 @@ def stage(target, instance, cut, path, timing=None):
     if timing:
         timing["stage"] = time.monotonic_ns()
     if cut["endpoint"]:
-        sent = transmit(path, target.stdin, instance, cut["snapshot"])
+        sent = transmit(path, target.stdin, instance, sha=cut["snapshot"])
         if timing:
             timing["sent"] = sent
     else:
@@ -640,7 +670,7 @@ def move(auth, args):
                         send(source.stdin, f"{owner} {previous}\n".encode())
                         # Sync the original writing descriptor to catch writeback errors.
                         stream = files.enter_context(path.open("xb", buffering=WINDOW))
-                        sender, expected, received = unpack_cut(source.stdout, stream, base)
+                        sender, sha, received = unpack_cut(source.stdout, stream, base)
                         require(sender == owner, "wrong sender")
                         stream.flush()
                     else:
@@ -650,9 +680,10 @@ def move(auth, args):
                 # Even on a failed stage join the writer before closing its descriptor.
                 with ThreadPoolExecutor(max_workers=1) as worker:
                     sync = worker.submit(durable, stream, path)
-                    sha = digest(path)
-                    if endpoint:
-                        require(sha == expected, "snapshot digest mismatch")
+                    # Remote cuts were hashed during reconstruction. The native
+                    # standby independently checks the actual file before READY.
+                    if not endpoint:
+                        sha = digest(path)
                     timing = dict(prepare=preparing, request=start, cut=time.monotonic_ns(),
                                   received=received) if args.timings else None
                     cut = auth.bind(attempt, sha)

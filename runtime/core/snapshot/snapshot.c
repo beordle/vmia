@@ -1134,9 +1134,9 @@ static int emit_lazy_toc_and_cold(KernelSnapshotSave *save, SnapshotWriter *out,
         snapshot_end(out);
     }
     free(entries);
-    snapshot_begin(out, SNAPSHOT_COLD_BLOB, 0);
-    snapshot_put_bytes(out, cold->data, cold->size);
-    snapshot_end(out);
+    // The TOC fixes the size and offsets. Emit the existing blob directly
+    // instead of copying it through the writer's growable record buffer.
+    snapshot_section(out, SNAPSHOT_COLD_BLOB, 0, cold->data, cold->size);
     return out->error;
 }
 

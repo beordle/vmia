@@ -1936,35 +1936,46 @@ static int linux_restore_devices(WorkerProcess *self, KernelSnapshotRestore *res
     return err;
 }
 
+static int linux_capture_process(LinuxSessionSaveCtx *ctx, unsigned index, SnapshotMemberRole role,
+                                 int (*emit)(void *, const void *, size_t), void *context,
+                                 char *err_msg, size_t err_cap) {
+    WorkerProcess *self = ctx->inproc_count > 1 ? ctx->inproc[index] : ctx->leader;
+    KernelTask *ctrl = ctx->inproc_count > 1 ? &ctx->inproc_ctrl[index] : ctx->control_task;
+    MmSpace space = linux_memory_view(&self->space);
+    KernelSnapshotSave save = {
+        .process = &self->process, .files = &self->kernel_files, .memory = &space,
+        .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
+        .isa = &guest_isa, .same_cpu_only = ctx->same_cpu,
+        .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self,
+        .thread_state = thread_state, .session_member = role,
+        .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
+        .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
+        .compress_blocks = 1};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, emit, context);
+    int err = kernel_snapshot_capture(ctrl, &save, &writer);
+    snapshot_writer_release(&writer);
+    if (err) snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "member capture failed");
+    return err;
+}
+
 static int linux_capture_member_cb(void *host, unsigned index, uint32_t pid, SnapshotMemberRole role,
                                    SnapshotBuffer *out_buf, char *err_msg, size_t err_cap) {
     (void)pid;
     LinuxSessionSaveCtx *ctx = host;
-    if (index == 0 || ctx->inproc_count > 1) {
-        WorkerProcess *self = ctx->inproc_count > 1 ? ctx->inproc[index] : ctx->leader;
-        KernelTask *ctrl = ctx->inproc_count > 1 ? &ctx->inproc_ctrl[index] : ctx->control_task;
-        MmSpace space = linux_memory_view(&self->space);
-        KernelSnapshotSave save = {
-            .process = &self->process, .files = &self->kernel_files, .memory = &space,
-            .brk_start = self->space.brk_start, .brk = self->space.brk, .cpu = &worker.cpu,
-            .isa = &guest_isa, .same_cpu_only = ctx->same_cpu,
-            .proc = &worker.mounts.vfs.proc, .untouched = untouched_pages, .host = self,
-            .thread_state = thread_state, .session_member = role,
-            .description_key = role == SNAPSHOT_STANDALONE ? NULL : linux_description_key,
-            .extra_save = (role != SNAPSHOT_SESSION_PEER && worker.gui) ? linux_extra_save_cb : NULL,
-            .compress_blocks = 1};
-        SnapshotWriter writer;
-        snapshot_writer_init(&writer, snapshot_collect, out_buf);
-        int err = kernel_snapshot_capture(ctrl, &save, &writer);
-        snapshot_writer_release(&writer);
-        if (err) {
-            snprintf(err_msg, err_cap, "%s", save.message[0] ? save.message : "member capture failed");
-            free(out_buf->data);
-            *out_buf = (SnapshotBuffer){0};
-        }
-        return err;
-    }
+    if (index == 0 || ctx->inproc_count > 1)
+        return linux_capture_process(ctx, index, role, snapshot_collect, out_buf, err_msg, err_cap);
     return posix_snapshot_leader_fetch_peer(ctx->inst, index, out_buf, err_msg, err_cap);
+}
+
+// Only sessions need complete member images to deduplicate their shared objects.
+static int linux_emit_snapshot(LinuxSessionSaveCtx *ctx, const uint32_t *pids, unsigned count,
+                               int (*emit)(void *, const void *, size_t), void *context,
+                               char *message, size_t capacity) {
+    if (count == 1)
+        return linux_capture_process(ctx, 0, SNAPSHOT_STANDALONE, emit, context, message, capacity);
+    const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
+    return kernel_snapshot_session_save(emit, context, pids, count, &ops, ctx, message, capacity);
 }
 
 static void linux_peer_after_freeze(void *opaque, KernelProcess *process) {
@@ -2055,8 +2066,7 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
             kernel_signal_receive_children(processes(), &ctx.inproc[i]->process, NULL);
         }
         *control_task = ctx.inproc_ctrl[0];
-        const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
-        int err = kernel_snapshot_session_save(emit, context, pids, ctx.inproc_count, &ops, &ctx, message, capacity);
+        int err = linux_emit_snapshot(&ctx, pids, ctx.inproc_count, emit, context, message, capacity);
         for (unsigned i = 1; i < ctx.inproc_count; ++i) kernel_snapshot_resume(&ctx.inproc_ctrl[i]);
         return err;
     }
@@ -2090,8 +2100,7 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
         LinuxSessionSaveCtx ctx = {
             .leader = self, .control_task = control_task, .inst = inst, .same_cpu = same_cpu,
         };
-        const KernelSnapshotSessionSaveOps ops = {.capture_member = linux_capture_member_cb};
-        error = kernel_snapshot_session_save(emit, context, pids, count, &ops, &ctx, message, capacity);
+        error = linux_emit_snapshot(&ctx, pids, count, emit, context, message, capacity);
     }
     if (error && multi) posix_snapshot_leader_abort(inst, count);
     return error;
