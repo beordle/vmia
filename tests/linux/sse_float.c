@@ -247,6 +247,27 @@ static uint64_t input(int kind, unsigned i) {
 }
 static unsigned count(int kind) { return kind == K_D ? ND : kind == K_F ? NF : NI; }
 
+// Which NaN DPPS and DPPD return when lanes hold several is the vendor's (Intel's and AMD's orders
+// of the sums differ, refactor/37-ir.md 11.6), and a guest keeps its vendor whatever CPU it runs on
+// (a WebAssembly guest's is Intel's): here every NaN lane counts as one NaN, so the answers agree
+// between vendors; tests/arch/x86_64/test_ir_vendor.c checks each vendor's choice.
+static void canonical_nans(V *d, int kind) {
+    uint64_t *lanes[2] = {&d->lo, &d->hi};
+    for (int i = 0; i < 2; ++i) {
+        if (kind == K_D) {
+            if ((*lanes[i] & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000) &&
+                (*lanes[i] & UINT64_C(0x000fffffffffffff)))
+                *lanes[i] = UINT64_C(0x7ff8000000000000);
+        } else {
+            for (int half = 0; half < 64; half += 32) {
+                uint32_t f = (uint32_t)(*lanes[i] >> half);
+                if ((f & 0x7f800000u) == 0x7f800000u && (f & 0x007fffffu))
+                    *lanes[i] = (*lanes[i] & ~(UINT64_C(0xffffffff) << half)) | (uint64_t)0x7fc00000u << half;
+            }
+        }
+    }
+}
+
 static void run(const Case *c) {
     hash = UINT64_C(0xcbf29ce484222325);
     unsigned n = count(c->kind);
@@ -260,6 +281,7 @@ static void run(const Case *c) {
                 uint64_t r = 0;
                 V before = d;
                 c->fn(&d, &s, &m, &r);
+                if (c->fn == op_dpps || c->fn == op_dppd) canonical_nans(&d, c->kind);
                 mix(d.lo), mix(d.hi), mix(m), mix(r);
                 if (verbose)
                     printf("%s %04x %016llx:%016llx %016llx:%016llx -> %016llx:%016llx %08x %016llx\n", c->name,
