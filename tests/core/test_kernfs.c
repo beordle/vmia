@@ -6,6 +6,7 @@
 #include "instance.h"
 #include "linux_errno.h"
 #include "core/event/epoll.h"
+#include "core/task/task.h"
 #include "core/event/pipe.h"
 #include "core/instance/instance.h"
 #include "fs/builtin.h"
@@ -303,6 +304,43 @@ static void read_path(GuestFdTable *table, const char *path, char *buffer, size_
     if (fd >= 0) guest_fd_close(table, fd);
 }
 
+static unsigned resident_queries;
+static int64_t count_resident(const GuestMemory *memory, uint64_t mapped) {
+    CHECK_EQ(memory->page_size, 4096);
+    CHECK_EQ(mapped, 8192);
+    ++resident_queries;
+    return 4096;
+}
+
+static void check_resident_cache(Instance *instance, GuestFdTable *table) {
+    HostMem mem = {.resident = count_resident};
+    Host host = {.mem = &mem};
+    GuestMemory memory = {.page_size = 4096};
+    KernelProcess process = {.instance = instance, .pid = 42, .host = &host, .memory = &memory};
+    KernelTask task = {.process = &process, .tid = 42};
+    kernel_locks_init(&process.locks);
+    KernelTask *saved = kernel_current;
+    kernel_current = &task;
+    kernel_ptable_mappings(instance->processes, 42, 8192, 1);
+    KernelStat st;
+    int error;
+    char buffer[2048];
+    CHECK_EQ(try_stat("/proc/42/status", 0, &st), 0);
+    read_path(table, "/proc/42/comm", buffer, sizeof(buffer), &error);
+    CHECK(!error && resident_queries == 0);
+    read_path(table, "/proc/42/stat", buffer, sizeof(buffer), &error);
+    CHECK(!error && strstr(buffer, " 8192 1 "));
+    read_path(table, "/proc/42/status", buffer, sizeof(buffer), &error);
+    CHECK(!error && strstr(buffer, "VmRSS:\t4 kB\n"));
+    read_path(table, "/proc/42/statm", buffer, sizeof(buffer), &error);
+    CHECK(!error && !strcmp(buffer, "2 1 0 0 0 0 0\n"));
+    CHECK_EQ(resident_queries, 1);
+    kernel_ptable_mappings(instance->processes, 42, 8192, 1);
+    read_path(table, "/proc/42/statm", buffer, sizeof(buffer), &error);
+    CHECK(!error && resident_queries == 2);
+    kernel_current = saved;
+}
+
 // Every process of the instance's table has its /proc/PID; what only its own memory holds is
 // the process's alone.
 static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table) {
@@ -443,6 +481,7 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK_EQ(buffer[0], '/');
     read_path(table, "/proc/42/environ", buffer, sizeof(buffer), &error);
     CHECK_EQ(error, 0);
+    check_resident_cache(&instance, table);
     vfs->proc.instance = NULL;
     free(records);
 }

@@ -14,9 +14,11 @@ static uint64_t time_ns(FILETIME time) {
 }
 
 int windows_sample_worker(KernelProcessTable *table, void *process, uint32_t host, uint64_t *committed) {
-    PROCESS_MEMORY_COUNTERS_EX counters = {.cb = sizeof(counters)};
-    if (!GetProcessMemoryInfo(process, (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters))) return 0;
-    if (committed) *committed += counters.PrivateUsage;
+    if (committed) {
+        PROCESS_MEMORY_COUNTERS_EX counters = {.cb = sizeof(counters)};
+        if (!GetProcessMemoryInfo(process, (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters))) return 0;
+        *committed += counters.PrivateUsage;
+    }
     FILETIME created, exited, kernel, user;
     if (GetProcessTimes(process, &created, &exited, &kernel, &user))
         kernel_ptable_sample_worker(table, host, time_ns(user), time_ns(kernel));
@@ -55,6 +57,12 @@ static const GuestRegion *mapping(const GuestMemory *memory, size_t i) {
     return i == memory->region_count ? &memory->stack : &memory->regions[i];
 }
 
+static int count_batch(PSAPI_WORKING_SET_EX_INFORMATION *pages, size_t used, int64_t *total) {
+    if (!QueryWorkingSetEx(GetCurrentProcess(), pages, (DWORD)(used * sizeof(*pages)))) return 0;
+    for (size_t j = 0; j < used; ++j) *total += pages[j].VirtualAttributes.Valid * WS_PAGE;
+    return 1;
+}
+
 // Bounded scratch space even for a large process. Query each virtual mapping
 // separately, including multiple mappings of the same shared file.
 static int64_t resident_pages(const GuestMemory *memory) {
@@ -68,16 +76,12 @@ static int64_t resident_pages(const GuestMemory *memory) {
             void *address = guest_memory_data(memory, r->start.value + offset);
             if (address) pages[used++].VirtualAddress = address;
             if (used == WS_BATCH) {
-                if (!QueryWorkingSetEx(GetCurrentProcess(), pages, (DWORD)(used * sizeof(*pages)))) goto fail;
-                for (size_t j = 0; j < used; ++j) total += pages[j].VirtualAttributes.Valid * WS_PAGE;
+                if (!count_batch(pages, used, &total)) goto fail;
                 used = 0;
             }
         }
     }
-    if (used) {
-        if (!QueryWorkingSetEx(GetCurrentProcess(), pages, (DWORD)(used * sizeof(*pages)))) goto fail;
-        for (size_t j = 0; j < used; ++j) total += pages[j].VirtualAttributes.Valid * WS_PAGE;
-    }
+    if (used && !count_batch(pages, used, &total)) goto fail;
     free(pages);
     return total;
 fail:

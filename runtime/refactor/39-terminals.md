@@ -272,17 +272,31 @@ Windows 的 exec 客户端可以来自另一个控制台。terminal.c 将控制�
 ### Windows 进程行
 
 默认每个 guest 进程有独立的 Windows worker。worker 进入程序时发布首份读数。
-broker 复用每秒查询的工作集大小，另查一次 GetProcessTimes，包含已退出线程的 CPU 时间。
+broker 每秒查询一次 GetProcessTimes，包含已退出线程的 CPU 时间。
 它持有进程句柄，按 host ID 查找仍存活的独占 worker，命中缓存也核对记录。
 等待回收的僵尸、正在退出的进程、共享父进程的 vfork 子进程都不接收采样。
-实验性的多进程共用 worker 模式只发布各自的虚拟大小。这里没有逐线程 CPU 拆分。
+实验性的多进程共用 worker 模式没有拆分 CPU 时间。这里也没有逐线程 CPU 拆分。
 
 BusyBox top 默认列出 VSZ 和 %VSZ，来自 guest 映射总大小（含独立的初始栈）。
 在地址空间写锁内发布，映射或解除映射后重新计算。没有大小变化的权限调整沿用已有值。
 `/proc/PID/stat`、`status`、`statm` 分别按字节和页、KiB、页输出。
-RSS 取 worker 的 Windows 工作集，包含运行时、翻译器和共享页，可能大于 guest VSZ。
-不逐页扫描，也不把各行 RSS 相加当作实例私有提交量。statm 的共享页等其他分类尚未拆分。
+
+### Windows 按需统计驻留内存
+
+进程目录中的 stat、status、statm 在打开文件生成内容时请求 RSS。枚举目录和查询文件属性不触发采样。
+三者共用进程表中的样本，最长缓存一秒。映射变化（包括同样大小的替换）与更换宿主进程会清空缓存。
+CPU 定时采样不读写 RSS。缓存不进入快照。
+
+本进程直接采样，跨进程请求由目标的现有 relay 经 KERNEL_REMOTE_RESIDENT 处理。
+请求携带 PID 的分配标识，目标核对后在地址空间读锁下采样，一起返回 VSZ 和 RSS。
+同一进程的并发采样由独立互斥锁串行化。扫描期间不持有共享进程表锁。
+
+只查询 guest 映射和初始栈对应的宿主页，不读取页内容。通常每批最多向 QueryWorkingSetEx
+查询 4096 个地址。映射达到 256 MiB 且 worker 工作集小于映射一半时，优先用 QueryWorkingSet
+枚举驻留页并与翻译后的地址范围匹配。临时缓冲区限制为 16 MiB。地址不连续、别名、工作集
+增长导致缓冲区不足等情况退回分批查询。共享页按映射计入每个进程，不能相加当作实例私有提交量。
+statm 的共享页等其他分类尚未拆分。
 
 `tests/release/process_usage.py` 在原生 Linux 和 Windows 上的 guest 中检查父子进程的 CPU 差异，
-以及触碰和释放 48 MiB 映射时的 VSZ、RSS 变化。Windows 预检还用 busybox yes 检查
+以及触碰和释放 48 MiB 映射时的 VSZ、RSS 变化。另用 384 MiB 映射检查只写入 24 MiB 时的驻留量。Windows 预检还用 busybox yes 检查
 top 连续刷新时的进程行。核心测试覆盖只读线程视图、进程退出和宿主 PID 复用。

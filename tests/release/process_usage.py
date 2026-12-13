@@ -1,12 +1,13 @@
 import mmap, os, time
 from pathlib import Path
 
-def usage(pid):
+def usage(pid, quiet=False):
     proc = Path("/proc") / str(pid)
     fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
     cpu = int(fields[11]) + int(fields[12])
     vsz, rss = int(fields[20]) // 1024, int(fields[21]) * 4
-    print("pid", pid, "cpu ticks", cpu, "VSZ KiB", vsz, "RSS KiB", rss, flush=True)
+    if not quiet:
+        print("pid", pid, "cpu ticks", cpu, "VSZ KiB", vsz, "RSS KiB", rss, flush=True)
     assert 0 < rss <= vsz
     return cpu, vsz, rss
 
@@ -38,7 +39,14 @@ if not pid:
     while time.monotonic() < stop: pass
     os.read(reader, 1)
     data.close()
-    os.read(reader, 1)
+    if os.read(reader, 1) == b"z":
+        for _ in range(40):
+            tmp = mmap.mmap(-1, 2 << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+            tmp[0] = 1
+            time.sleep(0.005)
+            tmp.close()
+            time.sleep(0.005)
+        os.read(reader, 1)
     os._exit(0)
 
 os.close(reader)
@@ -65,6 +73,11 @@ try:
     after = usage(pid)
     assert after[0] >= high[0] and high[1] - after[1] >= 48 * 1024
     assert high[2] - after[2] >= 32 * 1024
+    os.write(writer, b"z")
+    for _ in range(64):
+        usage(pid, quiet=True)  # RSS and VSZ must describe the same set of mappings.
+        time.sleep(0.004)
+    print("Concurrent map/unmap and remote RSS reads passed", flush=True)
 finally:
     os.close(writer)
     assert os.waitpid(pid, 0) == (pid, 0)

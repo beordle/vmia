@@ -449,6 +449,8 @@ static ProcMemory process_memory(const KernelProcFs *fs, const Target *target) {
         result.size = process->mapped_bytes;
         result.resident = process->resident_bytes;
     } else if (target->own) {
+        const Host *host = kernel_current ? kernel_current->process->host : NULL;
+        if (host && host->mem && host->mem->resident) return result;
         // Hosts without published mapping counters.
         result.size = 67108864;
         result.resident = 16777216;

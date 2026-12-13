@@ -66,7 +66,9 @@ On Windows, Top shows the current VMIA instance. Allow a second for the first CP
 
 Run `top -d 1` and wait for the second refresh to compare processes. In the default Windows worker mode, each process row uses the CPU time of its worker, including its threads. Alpine's BusyBox Top shows `VSZ` and `%VSZ`. These measure guest virtual mappings, including the initial stack. Reserving address space can increase VSZ without using RAM.
 
-For resident memory, read `VmRSS` in `/proc/<pid>/status`. It measures the Windows worker's working set, including the translator, runtime and shared pages. It may exceed guest VSZ. Adding up working sets can count shared pages more than once. The summary uses private committed memory instead. The experimental shared-worker mode reports guest VSZ only, since a worker's CPU and working set cannot be assigned to each guest process independently.
+For resident memory, read `VmRSS` in `/proc/<pid>/status`. VMIA counts resident pages in that process's Linux mappings, including its stack. Windows runtime and translator memory are excluded. A shared page counts in each process that maps it, so adding up RSS can double-count shared memory. The summary reports private committed memory and uses a different scope.
+
+VMIA samples RSS when opening `stat`, `status` or `statm` under a process directory. The three files share a sample for up to one second. Mapping or unmapping memory invalidates it immediately. The experimental shared-worker mode still lacks separate CPU counters for each guest process.
 
 #### Work with a Windows project
 

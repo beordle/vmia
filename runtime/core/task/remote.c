@@ -143,9 +143,13 @@ static int resident_fresh(const KernelPidRecord *p) {
     return p->resident_at_ns > 0 && now >= p->resident_at_ns && now - p->resident_at_ns < 1000000000;
 }
 
+// Capture both fields under the same address-space lock. A mapping change
+// after the reply may invalidate the shared cache before the reader resumes.
+typedef struct { uint64_t mapped, resident; } ResidentSample;
+
 // Only the owner can translate all of its guest mappings. Both the local open
 // and the relay hold the memory read lock. Never scan under the shared table lock.
-static int sample_resident(KernelProcess *process, uint64_t identity) {
+static int sample_resident(KernelProcess *process, uint64_t identity, ResidentSample *sample) {
     KernelProcessTable *table = kernel_process_table(process);
     const HostMem *mem = process->host ? process->host->mem : NULL;
     if (!mem || !mem->resident || !process->memory) return -LINUX_ENOSYS;
@@ -155,9 +159,14 @@ static int sample_resident(KernelProcess *process, uint64_t identity) {
     if (!result && current.identity != identity) result = -LINUX_ESRCH;
     if (!result && !resident_fresh(&current)) {
         int64_t bytes = mem->resident(process->memory, current.mapped_bytes);
-        result = bytes < 0 ? (int)bytes : kernel_ptable_resident(table, process->pid, identity,
-                                                                 (uint64_t)bytes, host_clock_monotonic_ns());
+        if (bytes < 0) result = (int)bytes;
+        else {
+            current.resident_bytes = (uint64_t)bytes;
+            result = kernel_ptable_resident(table, process->pid, identity, current.resident_bytes,
+                                            host_clock_monotonic_ns());
+        }
     }
+    if (!result) *sample = (ResidentSample){current.mapped_bytes, current.resident_bytes};
     kernel_mutex_unlock(&process->locks.resident);
     return result;
 }
@@ -167,20 +176,22 @@ int kernel_remote_resident(KernelTask *task, KernelPidRecord *process) {
     if (!host || !host->mem || !host->mem->resident || !process->mapped_bytes ||
         process->state == KERNEL_PID_ZOMBIE || (process->flags & KERNEL_PID_HOST_GONE) ||
         resident_fresh(process)) return 0;
-    KernelProcessTable *table = kernel_process_table(task->process);
+    ResidentSample sample;
     uint64_t identity = process->identity;
     int32_t pid = process->id;
     int64_t result;
     if (pid == task->process->pid) {
-        result = sample_resident(task->process, identity);
+        result = sample_resident(task->process, identity, &sample);
     } else {
         KernelRemoteRequest request = {.answerer = KERNEL_REMOTE_MEMORY, .op = KERNEL_REMOTE_RESIDENT,
                                        .target = pid, .address = identity};
-        result = kernel_remote_call(task, &request, NULL, NULL, 0);
+        result = kernel_remote_call(task, &request, NULL, &sample, sizeof(sample));
+        if (!result && request.size != sizeof(sample)) return -LINUX_EIO;
     }
-    if (result < 0) return (int)result;
-    // A remote wait can span exit or PID reuse. Keep VSZ and RSS from one view.
-    if (kernel_ptable_get(table, pid, process) || process->identity != identity) return -LINUX_ESRCH;
+    if (result) return result < 0 ? (int)result : -LINUX_EIO;
+    if (sample.resident > sample.mapped) return -LINUX_EIO;
+    process->mapped_bytes = sample.mapped;
+    process->resident_bytes = sample.resident;
     return 0;
 }
 
@@ -196,7 +207,14 @@ static void serve_for(KernelProcessTable *table, KernelTask *relay, int64_t host
                                      KERNEL_TRANSFER_BLOCK)) {
         int64_t result = -LINUX_EINVAL;
         size_t out = 0;
-        if (request.op == KERNEL_REMOTE_RESIDENT) result = sample_resident(process, request.address);
+        if (request.op == KERNEL_REMOTE_RESIDENT) {
+            ResidentSample sample;
+            result = sample_resident(process, request.address, &sample);
+            if (!result) {
+                out = sizeof(sample);
+                memcpy(bytes, &sample, out);
+            }
+        }
         if (request.op == KERNEL_REMOTE_TRAP) result = kernel_signal_trap(process, (int32_t)request.address);
         int read = request.op == KERNEL_REMOTE_READ || request.op == KERNEL_REMOTE_FORCE_READ;
         int write = request.op == KERNEL_REMOTE_WRITE || request.op == KERNEL_REMOTE_FORCE_WRITE;
