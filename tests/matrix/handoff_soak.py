@@ -44,7 +44,7 @@ if [ "$1" = receive ]; then
     set -- "$1" --root "$pack"
     if [ "$mode" = lazy ]; then set -- "$@" --lazy; fi
 fi
-exec {shlex.join(tool)} "$@" --vmia {shlex.quote(str(vmia))}"""
+exec {shlex.join(tool)} "$@" --cache {shlex.quote(str(root / 'active-bases'))} --vmia {shlex.quote(str(vmia))}"""
     endpoint.write_text("#!/bin/sh\nset -eu\n" + command + "\n")
     endpoint.chmod(0o700)
     processes = {}
@@ -203,6 +203,14 @@ exec {shlex.join(tool)} "$@" --vmia {shlex.quote(str(vmia))}"""
              receipt=receipt() if auth else None)
         for proc, log in processes.items():
             emit(process=log.name, status=proc.poll(), diagnostics=log.read_text(errors="replace")[-2048:])
+        # Ask the named supervisor to reap its workers before process-group cleanup.
+        if auth:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                head = auth.head()
+                if not (remote and head["endpoint"]):
+                    registry = root / ("peer" if head["endpoint"] else "home")
+                    subprocess.run([vmia, "stop", head["owner"]], env=dict(env, VMIA_HOME=str(registry)),
+                                   capture_output=True, timeout=5)
         raise
     finally:
         signal.alarm(0)
