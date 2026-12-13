@@ -118,7 +118,9 @@ static void ended(Instance *instance, pid_t host, int status) {
     pthread_mutex_unlock(&clients.lock);
     if (!found) return;
     ControlStream stream = posix_control_stream(&found->fd);
-    kernel_control_exited(&stream, status); // a client that went away is no matter
+    // A process that ended with the instance is the instance's end, which the client reads as the
+    // connection's close (kernel_instance_ending); a client that went away is no matter.
+    if (!kernel_instance_ending(instance)) kernel_control_exited(&stream, status);
     close(found->fd);
     free(found);
 }

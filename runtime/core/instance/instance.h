@@ -466,6 +466,14 @@ int kernel_instance_register_darwin_backing(Instance *instance, uint32_t kind, i
 int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
                                      uint64_t system_ns);
 
+// The instance is ending: its first process (pid 1) has ended, which the broker reports to the
+// table (kernel_instance_process_gone) before it ends the other members, as a pid namespace's
+// end kills its members. A process that ends after this ended with the instance, and whoever reports
+// its end to a client of the control channel (vmia exec) says that instead: the client reads the
+// connection's close ("the instance ended before the process did", 31-cli.md section 5.1), however
+// the host's teardown orders the member's end and the reporter's.
+int kernel_instance_ending(Instance *instance);
+
 // Host process `keeper` keeps the memory of host process `host`, which calls this once it has
 // memory another process can see, before it runs guest code on it. 0, or -ENOSPC (no entry
 // left: the process goes without a keeper).

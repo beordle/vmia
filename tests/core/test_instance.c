@@ -282,10 +282,29 @@ static void check_dns_map(void) {
     munmap(memory, sizeof(*memory));
 }
 
+// The instance ends with its first process (kernel_instance_ending): a member that ends before pid 1
+// leaves it running, and pid 1's end, which the broker reports before it ends the other members,
+// makes every later end the instance's (what vmia exec's client hears, 31-cli.md section 5.1).
+static void check_instance_ending(void) {
+    KernelLocalInstance local;
+    CHECK_EQ(new_instance(&local), 0);
+    KernelProcessTable *table = local.instance.processes;
+    CHECK_EQ(kernel_ptable_add_process(table, 0, 0, 17, 100, 100, "first"), 1);
+    CHECK_EQ(kernel_ptable_add_process(table, 0, 0, 17, 101, 101, "exec"), 2);
+    CHECK_EQ(kernel_ptable_add_process(table, 0, 0, 17, 102, 102, "exec"), 3);
+    CHECK_EQ(kernel_instance_ending(&local.instance), 0);
+    CHECK_EQ(kernel_instance_process_gone(&local.instance, 101, 0, 0, 0), 2);
+    CHECK_EQ(kernel_instance_ending(&local.instance), 0);
+    CHECK_EQ(kernel_instance_process_gone(&local.instance, 100, 9, 0, 0), 1);
+    CHECK_EQ(kernel_instance_ending(&local.instance), 1);
+    kernel_local_instance_destroy(&local);
+}
+
 int main(void) {
     check_table();
     check_locks_released_before_exit_notice();
     check_objects_released_before_exit_notice();
+    check_instance_ending();
     check_unix_lock_released_with_unread_right();
     check_posix_cycle_across_files();
     check_loopback();

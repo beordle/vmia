@@ -336,6 +336,13 @@ static void release_before_exit(void *context, int32_t pid) {
     reap_released(gone->instance);
 }
 
+int kernel_instance_ending(Instance *instance) {
+    if (!instance || !instance->processes) return 0;
+    KernelPidRecord first;
+    if (kernel_ptable_get(instance->processes, 1, &first)) return 1;
+    return first.state != KERNEL_PID_RUNNING && first.state != KERNEL_PID_STOPPED;
+}
+
 int32_t kernel_instance_process_gone(Instance *instance, int64_t host, int status, uint64_t user_ns,
                                      uint64_t system_ns) {
     if (!instance || !instance->processes) return 0;
