@@ -540,16 +540,18 @@ static int tree_link(KernelFsLayer layer, KernelFsNode node, const char *name, c
 // Keep only the current directory's layer handles. step() applies the
 // same whiteout, opacity and bottom-inode rules as the regular walker.
 // Validate every component here as well: this path can come over IPC.
-int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
-                               const char *path, unsigned flags, KernelStat *out, KernelFsNode *lower_dir,
-                               char *redirect) {
+static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
+                      const char *path, unsigned flags, KernelStat *out, KernelFsNode *lower_dir,
+                      char *redirect, size_t *volume) {
     KernelOverlayFs fs = {.layers = {above, below}, .count = 2, .device = device};
     View parent = {.merge = bit(0) | bit(1), .layers = {above.root, below.root}};
     if (has_marker(&fs, 0, above.root, OPAQUE_NAME)) parent.merge = bit(0);
     Found held = {0};
     const char *start = path;
     int search_all = (flags & KERNEL_TREE_SEARCH_ALL) != 0;
-    int can_descend = search_all && below.ops->descend && below.ops->node_release;
+    // A lower-only shortcut would skip the device of an intermediate directory.
+    int can_descend = !volume && search_all && below.ops->descend && below.ops->node_release;
+    uint64_t previous = 0;
     int result = KERNEL_FS_WALK;
     while (*path) {
         size_t len = strcspn(path, "/");
@@ -593,6 +595,11 @@ int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_
             result = -LINUX_ENOENT;
             break;
         }
+        if (volume) {
+            if (!is_directory(&held.status) || !held.bottom_dev) break;
+            if (held.bottom_dev != previous) *volume = (size_t)(path - start) + len;
+            previous = held.bottom_dev;
+        }
         if (!path[len]) {
             if (lower_dir) {
                 if (held.merge != bit(1) || !(held.owned & bit(1))) break;
@@ -617,6 +624,24 @@ int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_
         memcpy(parent.layers, held.child, sizeof(parent.layers));
     }
     found_release(&fs, &held);
+    return result;
+}
+
+int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
+                               const char *path, unsigned flags, KernelStat *out, KernelFsNode *lower_dir,
+                               char *redirect) {
+    return probe_tree(above, below, device, path, flags, out, lower_dir, redirect, NULL);
+}
+
+int kernel_overlayfs_volume_tree(KernelFsLayer above, KernelFsLayer below, const char *path,
+                                 unsigned flags, uint64_t *device, size_t *prefix) {
+    KernelStat st;
+    size_t length = 0;
+    int result = probe_tree(above, below, 0, path, flags & KERNEL_TREE_SEARCH_ALL, &st, NULL, NULL, &length);
+    if (!result) {
+        *device = st.backing_dev;
+        *prefix = length;
+    }
     return result;
 }
 
@@ -1498,6 +1523,12 @@ static int statfs_upper(const KernelOverlayFs *fs, KernelStatfs *out) {
     return error;
 }
 
+int kernel_overlayfs_statfs_known(const KernelOverlayFs *fs, KernelStatfs *out) {
+    int error = statfs_upper(fs, out);
+    if (!error) out->f_fsid[0] = (int32_t)fs->device;
+    return error;
+}
+
 static int overlay_statfs(void *instance, KernelFsNode node, const char *path, KernelStatfs *out) {
     KernelOverlayFs *fs = instance;
     Where at;
@@ -1505,9 +1536,7 @@ static int overlay_statfs(void *instance, KernelFsNode node, const char *path, K
     int error = resolve_existing(fs, node, path, 0, &at, &found);
     if (error) return error;
     done(fs, &at, &found);
-    error = statfs_upper(fs, out);
-    if (!error) out->f_fsid[0] = (int32_t)fs->device;
-    return error;
+    return kernel_overlayfs_statfs_known(fs, out);
 }
 
 static int64_t overlay_readlink(void *instance, KernelFsNode node, const char *path, char *out, size_t cap) {

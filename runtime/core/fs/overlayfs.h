@@ -115,9 +115,19 @@ int kernel_overlayfs_stat_tree(KernelFsLayer upper, KernelFsLayer lower, uint32_
                                const char *path, unsigned flags, KernelStat *out, KernelFsNode *lower_dir,
                                char *redirect);
 
+// Like stat_tree for a directory. Inspect every component and return the
+// top of the final run of equal backing devices, excluding the mount root.
+// No symlink following and no cached result across requests.
+int kernel_overlayfs_volume_tree(KernelFsLayer upper, KernelFsLayer lower, const char *path,
+                                 unsigned flags, uint64_t *device, size_t *prefix);
+
 // Consume the node from the tree lookup, even on failure.
 int kernel_overlayfs_open_lower(KernelOverlayFs *fs, const char *path, uint64_t generation, KernelFsNode node,
                                 const KernelStat *status, uint64_t kflags, KernelOpened *out);
+
+// The caller has already established existence with a fresh stat in
+// this syscall. The volume counters still come from the upper layer.
+int kernel_overlayfs_statfs_known(const KernelOverlayFs *fs, KernelStatfs *out);
 
 // The volume backing the root after the first successful lookup, or zero.
 uint64_t kernel_overlayfs_root_device(const KernelOverlayFs *fs);

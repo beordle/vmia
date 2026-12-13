@@ -40,7 +40,7 @@ typedef struct {
     int (*record)(void *object, const char *name, KernelOwner *out);
 } KernelListingSource;
 
-enum { KERNEL_LISTING_BATCH = 8192 };
+enum { KERNEL_LISTING_BATCH = 8192, KERNEL_LISTING_ONESHOT = 2 * KERNEL_LISTING_BATCH };
 
 typedef struct {
     unsigned char *batch; // KERNEL_LISTING_BATCH bytes, at the first read

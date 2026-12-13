@@ -29,7 +29,7 @@ def measure(command, direct, cases):
     return results
 
 
-def run(source_file, cases, unit):
+def run(source_file, cases, unit, *, probe_args=()):
     source = Path(source_file).with_suffix(".c")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("vmia", type=Path, help="build being measured")
@@ -55,14 +55,14 @@ def run(source_file, cases, unit):
         base = Path(tmp).resolve()
         probe = base / "probe"
         subprocess.run(["xcrun", "clang", "-Wall", "-Wextra", "-Werror", "-O2", source, "-o", probe], check=True)
-        commands = {"native": [probe]}
+        commands = {"native": [probe, *probe_args]}
         sandbox = ["--sandbox", "none"] if args.direct_unsandboxed else []
         for name, binary in (("before", args.before), ("after", args.vmia)):
             if binary:
                 upper = base / name
                 (upper / "System").mkdir(parents=True)
                 commands[name] = [binary.resolve(), "run", *sandbox, "--engine", "shadow", "--egress", "deny",
-                                  "--root", "/:ro", "--upper", upper, probe]
+                                  "--root", "/:ro", "--upper", upper, probe, *probe_args]
         for i in range(args.rounds):
             order = list(commands)
             if i % 2:

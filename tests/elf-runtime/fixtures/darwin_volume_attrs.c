@@ -271,6 +271,11 @@ static int check_merged_paths(void) {
     if (stat("/System/Library/../Library/CoreServices/Finder.app", &st) || !S_ISDIR(st.st_mode)) return 5;
     if (stat("/var/db", &st) || !S_ISDIR(st.st_mode)) return 6;
     if (stat("/System/Library/cross/dir", &st) || !S_ISDIR(st.st_mode)) return 7;
+    struct statfs fs;
+    if (!statfs("/bin/ls", &fs) || errno != ENOENT) return 8;
+    if (!statfs("/usr/bin/true", &fs) || errno != ENOENT) return 9;
+    if (statfs("/usr/bin/upper-only", &fs) || statfs("/var/db", &fs)) return 10;
+    if (statfs("/System/Library/cross/dir", &fs) || strcmp(fs.f_mntonname, "/System/Library/cross")) return 11;
     return 0;
 }
 
@@ -541,7 +546,80 @@ static int check_bulk_ids(const char *path) {
     return failed || !seen || (!strcmp(path, "/System") && !library);
 }
 
+// The host mutates the file or the directory above its mount after each
+// reply. The next lookup must see the change without a guest-side write.
+static int check_refresh(const char *path) {
+    struct stat st;
+    for (int step = 0; step < 7; ++step) {
+        int rc = stat(path, &st);
+        if (step == 2 || step == 4) {
+            if (!rc || errno != (step == 2 ? ENOENT : ENOTDIR)) return step + 1;
+        } else if (step == 3 || step == 5) {
+            if (rc || !S_ISDIR(st.st_mode)) return step + 1;
+        } else {
+            if (rc || !S_ISREG(st.st_mode) || st.st_size != (step == 0 ? 1 : step == 1 ? 6 : 2)) return step + 1;
+        }
+        struct attrlist request = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_OBJTYPE};
+        struct { uint32_t size, type; } attr;
+        rc = getattrlist(path, &request, &attr, sizeof(attr), FSOPT_NOFOLLOW);
+        if (step == 2 || step == 4) {
+            if (!rc || errno != (step == 2 ? ENOENT : ENOTDIR)) return step + 20;
+        } else {
+            uint32_t type = step == 6 ? 5 : S_ISDIR(st.st_mode) ? 2 : 1;
+            if (rc || attr.size != sizeof(attr) || attr.type != type) return step + 20;
+        }
+        struct statfs fs;
+        rc = statfs(path, &fs);
+        if (step == 2 || step == 4) {
+            if (!rc || errno != (step == 2 ? ENOENT : ENOTDIR)) return step + 10;
+        } else if (rc) return step + 10;
+        char ack;
+        if (step < 6 && (write(1, "+", 1) != 1 || read(0, &ack, 1) != 1 || ack != '+')) return 8;
+    }
+    return lstat(path, &st) || !S_ISLNK(st.st_mode);
+}
+
+// A single walk must yield each name exactly once, even when a one-shot
+// listing overflows and has to start over with a seekable snapshot.
+static int check_listing(const char *path, unsigned count) {
+    unsigned char seen[640] = {0};
+    if (count > sizeof(seen)) return 1;
+    DIR *dir = opendir(path);
+    if (!dir) return 2;
+    unsigned found = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(dir);
+        if (!e) {
+            if (errno) return 3;
+            break;
+        }
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char *end;
+        unsigned long index = strtoul(e->d_name + 1, &end, 10);
+        if (e->d_name[0] != 'n' || strlen(e->d_name) != 6 || *end || index >= count || seen[index]) return 4;
+        seen[index] = 1;
+        ++found;
+    }
+    return closedir(dir) || found != count ? 5 : 0;
+}
+
+static int check_listing_refresh(const char *path) {
+    // nNNNNN occupies 32 bytes in linux_dirent64, plus two dot records.
+    const unsigned counts[] = {12, 125, 126, 127, 274, 509, 510, 511, 640, 11};
+    const size_t rounds = sizeof(counts) / sizeof(counts[0]);
+    for (size_t i = 0; i < rounds; ++i) {
+        int error = check_listing(path, counts[i]);
+        if (error) return 10 * (int)i + error;
+        char ack;
+        if (i + 1 < rounds && (write(1, "+", 1) != 1 || read(0, &ack, 1) != 1 || ack != '+')) return 90;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--listing-refresh")) return check_listing_refresh(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "--refresh")) return check_refresh(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "--descendant"))
         return check_descendant(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "--bookmark-volume")) return check_bookmark_volume();
@@ -573,6 +651,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--permissions")) {
         struct stat st;
         if (stat("/public/child", &st) || !S_ISREG(st.st_mode)) return 1;
+        struct statfs fs;
+        if (statfs("/public/child", &fs) || !statfs("/locked/child", &fs) || errno != EACCES) return 4;
         if (stat("/locked", &st) || st.st_uid != 54321 || (st.st_mode & 0777) != 0700 || geteuid() != 12345) {
             fputs("Unexpected private directory owner, mode or user\n", stderr);
             return 3;

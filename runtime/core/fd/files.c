@@ -709,13 +709,42 @@ static int follow_link(Resolve *at, const char *name, int by_node) {
 // The directory entry cache does not learn the directories between: the host's answer is the check
 // that they still lead there, which on a revalidating mount is what the cache would have asked.
 
+// A whole-path stat can combine the check before a mount with the
+// lookup below it. Retain the usual exclusions on both sides. Only
+// canonical suffixes are worth combining; leave all others to the walker.
+static int stat_crossing(Resolve *at, const KernelMount *mount, const char *suffix, KernelStat *leaf) {
+    if (!leaf || !at->mount->stat_crossing || mount->fallback || mount->bind_origin ||
+        mount->runtime_id || !mount->ops->stat_whole || !mount->ops->open_whole ||
+        may_use(mount->ops) || kernel_dcache_policy(mount, at->journal) > KERNEL_FS_CACHE_REVALIDATE ||
+        !kernel_cred_overrides(kernel_cred_current()) || *suffix != '/' || !suffix[1]) return 0;
+    size_t n = mount->prefix_length;
+    size_t len = strlen(suffix);
+    if (n + len >= sizeof(at->scratch)) return 0;
+    memcpy(at->scratch, mount->prefix, n);
+    memcpy(at->scratch + n, suffix, len + 1);
+    for (const char *p = suffix; *p;) {
+        ++p;
+        size_t step = strcspn(p, "/");
+        if (!step || step > KERNEL_NAME_MAX || (p[0] == '.' && (step == 1 || (step == 2 && p[1] == '.'))))
+            return 0;
+        p += step;
+        if (mount_at(at->files, at->scratch, n + (size_t)(p - suffix))) return 0;
+    }
+    KernelStat status;
+    int result = at->mount->stat_crossing(at->mount->fs, at->sub, mount, suffix + 1, &status);
+    if (result == -LINUX_ENOENT) at->tree_miss = 1;
+    else if (result) return 0;
+    else *leaf = status;
+    return 1;
+}
+
 // The rest of the path, from component `name` (`length` bytes, where the walk is now: extend has
 // appended it) on, into at->sub for open_whole. 1 when it can be, 0 when the walk goes on by
 // component (sub "" and absolute as extend left it again).
 // For a root tree probe, crossing may instead receive the next mount:
 // only its parent is probed, and the caller enters the mount itself.
 static int take_whole(Resolve *at, const char *name, size_t length, int *trailing,
-                      const KernelMount **crossing) {
+                      const KernelMount **crossing, KernelStat *leaf) {
     size_t used = length, end = at->candidate_length;
     memcpy(at->sub, name, length);
     const char *cursor = at->walk.cursor;
@@ -750,8 +779,9 @@ static int take_whole(Resolve *at, const char *name, size_t length, int *trailin
                 (!fallback || !kernel_path_below(mount->prefix, fallback->prefix))) {
                 at->sub[parent] = 0;
                 KernelStat dir;
-                if (!at->mount->stat_tree(at->mount->fs, at->sub, 0, &dir, NULL) && is_dir(&dir) &&
-                    !kernel_cred_permission(kernel_cred_current(), dir.mode, dir.uid, dir.gid, KERNEL_MAY_EXECUTE)) {
+                if (stat_crossing(at, mount, cursor + step, leaf) ||
+                    (!at->mount->stat_tree(at->mount->fs, at->sub, 0, &dir, NULL) && is_dir(&dir) &&
+                     !kernel_cred_permission(kernel_cred_current(), dir.mode, dir.uid, dir.gid, KERNEL_MAY_EXECUTE))) {
                     *crossing = mount;
                     at->walk.cursor = cursor + step;
                 }
@@ -846,12 +876,14 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
         // A server holding both layers can do a metadata walk locally.
         // Keep take_whole's mount, fallback and dot-component exclusions.
         // On an inconclusive probe restore the candidate and walk normally.
-        if ((leaf || target) && !last && !at->lexical && at->mount->stat_tree && !at->files->root.mount &&
+        // Even one root entry can require upper, whiteout and lower queries.
+        if ((leaf || (target && !last)) && !at->lexical && at->mount->stat_tree && !at->files->root.mount &&
             (!(flags & KERNEL_PATH_ACCESS) || !at->mount->ops->access) &&
             at_mount_root(at) && at->absolute_length == 1 && at->policy <= KERNEL_FS_CACHE_REVALIDATE) {
             int ends_in_slash = *trailing;
             const KernelMount *crossing = NULL;
-            if (take_whole(at, name, at->walk.length, &ends_in_slash, &crossing)) {
+            KernelStat *combine = (flags & KERNEL_PATH_WHOLE) && (flags & KERNEL_PATH_FOLLOW) ? leaf : NULL;
+            if (take_whole(at, name, at->walk.length, &ends_in_slash, &crossing, combine)) {
                 KernelStat status;
                 unsigned query = 0;
                 if (!ends_in_slash && !(flags & (KERNEL_PATH_FOLLOW | KERNEL_PATH_ACCESS | KERNEL_PATH_NO_SYMLINKS)))
@@ -882,11 +914,17 @@ static int walk_path(Resolve *at, const char *path, unsigned flags, int *trailin
                 at->absolute[at->candidate_length] = 0;
             } else if (crossing) {
                 if ((error = enter_mount(at, crossing))) return error;
+                if (at->tree_miss || (combine && combine->mode)) {
+                    strcpy(at->absolute, at->scratch);
+                    strcpy(at->sub, at->walk.cursor + 1);
+                    at->whole = KERNEL_PATH_WHOLE;
+                    return 0;
+                }
                 continue;
             }
         }
         unsigned op = whole_operation(at, flags);
-        if (op && take_whole(at, name, at->walk.length, trailing, NULL)) {
+        if (op && take_whole(at, name, at->walk.length, trailing, NULL, NULL)) {
             at->whole = op;
             return 0;
         }

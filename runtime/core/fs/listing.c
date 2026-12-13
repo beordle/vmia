@@ -149,11 +149,15 @@ int kernel_fs_list_open(const GuestFdResource *directory,
 int kernel_fs_list(const KernelFsOps *ops, void *fs, KernelFsNode dir,
                    int (*each)(void *context, const char *name, uint64_t ino, uint8_t type), void *context) {
     if (ops->list_small) {
-        unsigned char records[KERNEL_PATH_MAX];
-        int64_t length = ops->list_small(fs, dir, records, sizeof(records));
-        if (length > (int64_t)sizeof(records)) return -LINUX_EIO;
-        if (length >= 0) return list_records(records, (size_t)length, each, context);
-        if (length != -LINUX_EOVERFLOW) return (int)length;
+        unsigned char *records = malloc(KERNEL_LISTING_ONESHOT);
+        if (records) {
+            int64_t length = ops->list_small(fs, dir, records, KERNEL_LISTING_ONESHOT);
+            int result = length > KERNEL_LISTING_ONESHOT ? -LINUX_EIO :
+                         length < 0 ? (int)length : list_records(records, (size_t)length, each, context);
+            free(records);
+            // A callback can itself return EOVERFLOW. Never replay entries it has seen.
+            if (length != -LINUX_EOVERFLOW) return result;
+        }
     }
     KernelOpened opened = {0};
     int error = ops->open(fs, dir, "", KOPEN_RDONLY | KOPEN_DIRECTORY, 0, NULL, &opened);

@@ -624,11 +624,18 @@ again:
     KernelNewOwner owner;
     uint32_t made = KERNEL_S_IFREG | mode;
     if (open_flags & KOPEN_CREAT) new_owner(&dir, have_dir, &made, &owner);
-    if (!error)
-        error = create_only
-                    ? open_new_file(&path, open_flags, made & 07777, &owner, &opened)
-                    : open_resolved_link(&path, open_flags, made & 07777, open_flags & KOPEN_CREAT ? &owner : NULL,
-                                         &opened, &link);
+    if (!error && create_only) {
+        error = open_new_file(&path, open_flags, made & 07777, &owner, &opened);
+    } else if (!error) {
+        error = open_resolved_link(&path, open_flags, made & 07777, open_flags & KOPEN_CREAT ? &owner : NULL,
+                                   &opened, &link);
+        // open_tree reports an inconclusive probe as KERNEL_FS_WALK.
+        // A denied final open must not resolve and open a second time.
+        if (path.whole == KERNEL_PATH_OPEN_READ && error == -LINUX_EACCES) {
+            kernel_path_release(&path);
+            return error;
+        }
+    }
     if (resolve_again(&path, error, &link, name, &whole, &links, walked)) goto again;
     if (create_denied && error == -LINUX_ENOENT) error = -LINUX_EPERM;
     if (!error && (kflags & KOPEN_CREAT)) kernel_path_changed(&path);

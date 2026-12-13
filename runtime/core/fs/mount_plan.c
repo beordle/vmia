@@ -83,6 +83,8 @@ const char *kernel_mount_table_build(KernelMountTable *table, const KernelMountP
         root->fallback = &table->vfs.etc;
         if (table->overlaid) {
             root->stat_tree = plan->overlay_stat_tree;
+            root->volume_tree = plan->overlay_volume_tree;
+            root->stat_crossing = plan->overlay_stat_crossing;
             root->open_tree = plan->overlay_open_tree;
         }
     }

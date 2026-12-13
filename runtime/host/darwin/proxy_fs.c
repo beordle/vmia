@@ -263,6 +263,37 @@ static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kfla
                                        &reply.stat, kflags, out);
 }
 
+static int proxy_stat_crossing(void *opaque, const char *parent, const KernelMount *mounted,
+                               const char *suffix, KernelStat *out) {
+    const KernelOverlayFs *overlay = opaque;
+    const KernelHostfs *lower = overlay->layers[1].fs;
+    const ProxyFs *root = lower->fs;
+    const ProxyFs *fs = kernel_hostfs_lower_of(mounted->ops, mounted->fs, &proxy_fs_hostfs);
+    if (!fs || fs->channel != root->channel || fs->mount < 2 || mounted->root.handle != ROOT_NODE.handle)
+        return KERNEL_FS_WALK;
+    RootfsRequest request = {.query = ROOTFS_STAT_WHOLE, .nodes = {node_at(fs, ROOT_NODE), {-1, fs->mount}},
+                             .paths = {suffix, parent}, .mode = ROOTFS_TREE_PARENT};
+    RootfsReply reply;
+    int unused;
+    if (proxy_rootfs_call(fs->channel, &request, &reply, &unused)) return KERNEL_FS_WALK;
+    if (reply.outcome) return reply.outcome == -LINUX_ENOENT ? -LINUX_ENOENT : KERNEL_FS_WALK;
+    *out = reply.stat;
+    return 0;
+}
+
+static int proxy_overlay_volume_tree(void *opaque, const char *path, uint64_t *device, size_t *prefix) {
+    const KernelOverlayFs *overlay = opaque;
+    const KernelHostfs *lower = overlay->layers[1].fs;
+    RootfsReply reply;
+    unsigned mode = ROOTFS_TREE_VOLUME;
+    if (kernel_cred_overrides(kernel_cred_current())) mode |= KERNEL_TREE_SEARCH_ALL;
+    if (call(lower->fs, ROOTFS_OVERLAY_STAT, ROOT_NODE, path, overlay->device, mode, &reply, NULL) ||
+        reply.outcome) return KERNEL_FS_WALK;
+    *device = reply.volume.device;
+    *prefix = reply.volume.prefix;
+    return 0;
+}
+
 static int proxy_overlay_stat_tree(void *opaque, const char *path, unsigned flags, KernelStat *out,
                                    char *redirect) {
     const KernelOverlayFs *overlay = opaque;
@@ -314,10 +345,16 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
 
 static int64_t fs_list_small(void *opaque, KernelFsNode dir, void *buffer, size_t capacity) {
     RootfsReply reply;
-    int error = call(opaque, ROOTFS_LIST_SMALL, dir, "", 0, 0, &reply, NULL);
+    int fd = -1;
+    int error = call(opaque, ROOTFS_LIST_SMALL, dir, "", capacity, 0, &reply, &fd);
     if (error) return error;
-    if ((size_t)reply.outcome > sizeof(reply.records)) return -LINUX_EIO;
-    if ((size_t)reply.outcome > capacity) return -LINUX_EOVERFLOW;
+    if (fd >= 0) {
+        int valid = reply.outcome > (int)sizeof(reply.records) && (size_t)reply.outcome <= capacity &&
+                    !rootfs_read_payload(fd, buffer, (size_t)reply.outcome);
+        close(fd);
+        return valid ? reply.outcome : -LINUX_EIO;
+    }
+    if ((size_t)reply.outcome > sizeof(reply.records) || (size_t)reply.outcome > capacity) return -LINUX_EIO;
     memcpy(buffer, reply.records, (size_t)reply.outcome);
     return reply.outcome;
 }
@@ -578,6 +615,8 @@ int proxy_fs_open(ProxyFs fs[ROOTFS_MOUNT_MAX], int channel, struct Instance *in
     if (plan->root_is_host && plan->upper == KERNEL_MOUNT_UPPER_DIR &&
         !((fs[0].flags | fs[1].flags) & ROOTFS_IMMUTABLE) && !fs[0].is_direct && !fs[1].is_direct) {
         plan->overlay_stat_tree = proxy_overlay_stat_tree;
+        plan->overlay_volume_tree = proxy_overlay_volume_tree;
+        plan->overlay_stat_crossing = proxy_stat_crossing;
         plan->overlay_open_tree = proxy_overlay_open_tree;
     }
     return 0;

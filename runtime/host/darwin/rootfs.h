@@ -69,7 +69,7 @@ enum RootfsQuery {
     ROOTFS_MEASURE_PLATFORM_CODE, // Apple-signed executable from the lower root
     ROOTFS_VERIFY_PLATFORM_TEXT, // lower-root library descriptor, flags = file offset, mode = length
     ROOTFS_OVERLAY_STAT, // relative to the merged root, flags = overlay device, mode = KERNEL_TREE_* plus ROOTFS_TREE_REDIRECT
-    ROOTFS_LIST_SMALL, // one-shot listing, in reply.records with byte count in outcome
+    ROOTFS_LIST_SMALL, // flags: capacity. Complete records inline or in a pipe, byte count in outcome
     ROOTFS_OVERLAY_OPEN_DIR, // lower-only directory, returns a node as LOOKUP does
     ROOTFS_OVERLAY_OPEN_READ, // lower directory or lower parent of a regular file
     ROOTFS_QUERY_COUNT,
@@ -112,7 +112,7 @@ typedef struct {
     int stage;         // ROOTFS_CREATE (KERNEL_HOSTFS_STAGE_*)
 } RootfsRequest;
 
-enum { ROOTFS_TREE_REDIRECT = 8 };
+enum { ROOTFS_TREE_REDIRECT = 8, ROOTFS_TREE_VOLUME = 16, ROOTFS_TREE_PARENT = 32 };
 
 typedef struct {
     // A Linux errno, as a positive number; 0 on success.
@@ -123,6 +123,7 @@ typedef struct {
     int outcome;
     union {
         KernelStat stat;
+        struct { uint64_t device; size_t prefix; } volume;
         KernelStatfs statfs;
         uint64_t root_device_status;
         uint64_t xattr_size;
@@ -146,6 +147,10 @@ typedef struct {
 // The host errno of a negative Linux errno from a path lookup, for the callers that speak the
 // host's errnos. Linux and Darwin share the numbers up to ERANGE.
 int rootfs_host_error(int error);
+
+// One nonblocking transfer, with only the read end passed to the peer.
+int rootfs_payload_pipe(const void *first, size_t length, const void *second, size_t extra);
+int rootfs_read_payload(int fd, void *buffer, size_t size);
 
 // ---- The worker's side --------------------------------------------------------------------------
 

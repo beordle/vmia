@@ -442,6 +442,43 @@ static int darwin_may_be_nested(const KernelMount *mount, uint64_t dev) {
     return __atomic_load_n(&mount->has_root_id, __ATOMIC_ACQUIRE) != 1 || mount->root_id.dev != dev;
 }
 
+// Ask the overlay to identify a contiguous run of parents during one
+// walk. Never reuse it for another statfs: either layer may have changed.
+static int darwin_volume_parents(KernelFiles *files, const KernelMount *mount, char *path, size_t *length,
+                                 uint64_t dev) {
+    if (!mount->volume_tree || files->fs->root.mount || files->fs->root_unavailable ||
+        mount->detached || mount->bind_origin || kernel_files_may_use(mount->ops)) return 0;
+    char *slash = strrchr(path, '/');
+    if (!slash || slash == path) return 0;
+    *slash = 0;
+    size_t parent = (size_t)(slash - path);
+    size_t prefix = 0;
+    uint64_t device = 0;
+    KernelTask *task = kernel_current;
+    int eligible = strchr(path + 1, '/') && kernel_files_find_mount(files, path, NULL) == mount &&
+                   (!mount->fallback || !kernel_path_below(path, mount->fallback->prefix));
+    // A single broker walk must not skip a guest container boundary.
+    for (char *end = slash; eligible && task && task->process && end > path;) {
+        char saved = *end;
+        *end = 0;
+        eligible = !kernel_ptable_darwin_container_access(kernel_cred_table(task->process), task->process->pid,
+                                                          kernel_task_cred(task)->euid, path);
+        *end = saved;
+        do { --end; } while (*end != '/');
+    }
+    int ok = eligible && !mount->volume_tree(mount->fs, path + 1, &device, &prefix);
+    *slash = '/';
+    if (!ok || !prefix || prefix >= parent || path[1 + prefix] != '/') return 0;
+    // The fd's own name need not still exist. Its parent on another
+    // device means that the original name is already the volume root.
+    if (device != dev) return 1;
+    *length = 1 + prefix;
+    path[*length] = 0;
+    // A transition inside the probe is conclusive. Otherwise the
+    // mount root itself must still be checked by the normal resolver.
+    return strchr(path + 1, '/') != NULL;
+}
+
 static const char *darwin_volume_root(KernelFiles *files, const KernelMount *mount, const char *path,
                                       uint64_t dev, char storage[DARWIN_PATH_MAX]) {
     if (!mount) return "/";
@@ -450,6 +487,9 @@ static const char *darwin_volume_root(KernelFiles *files, const KernelMount *mou
     if (length == DARWIN_PATH_MAX) return mount->prefix;
     memcpy(storage, path, length + 1);
     while (length > 1 && storage[length - 1] == '/') storage[--length] = 0;
+    if (kernel_current && kernel_current->process)
+        kernel_files_sync(files, kernel_current->process->instance);
+    if (darwin_volume_parents(files, mount, storage, &length, dev)) return storage;
     while (length > 1) {
         char *slash = strrchr(storage, '/');
         size_t parent_len = slash == storage ? 1 : (size_t)(slash - storage);
@@ -522,13 +562,20 @@ static int darwin_statfs(KernelTask *task, const GuestMemory *memory, uint64_t n
     if (error) return error;
     if (!*pathname) return -LINUX_ENOENT;
     KernelPath path;
-    error = kernel_path_resolve(task->process->files, KERNEL_AT_FDCWD, pathname, KERNEL_PATH_FOLLOW, &path);
+    KernelStat st = {0};
+    error = kernel_path_resolve_stat(task->process->files, KERNEL_AT_FDCWD, pathname,
+                                     KERNEL_PATH_FOLLOW, &path, &st);
     if (error) return error;
     const KernelMount *mount = path.mount;
     KernelStatfs status = {0};
-    KernelStat st = {0};
-    if (mount->ops->stat) (void)mount->ops->stat(mount->fs, path.node, path.rest, 0, &st);
-    error = mount->ops->statfs ? mount->ops->statfs(mount->fs, path.node, path.rest, &status) : -LINUX_EOPNOTSUPP;
+    // A successful overlay probe already checked the path in this call.
+    // Keep the normal existence check for misses and inconclusive probes.
+    if (st.mode && mount->ops == &kernel_overlayfs_ops) {
+        error = kernel_overlayfs_statfs_known(mount->fs, &status);
+    } else {
+        if (!st.mode && mount->ops->stat) (void)mount->ops->stat(mount->fs, path.node, path.rest, 0, &st);
+        error = mount->ops->statfs ? mount->ops->statfs(mount->fs, path.node, path.rest, &status) : -LINUX_EOPNOTSUPP;
+    }
     darwin_volume_identity(&st, mount);
     if (!error) {
         char storage[DARWIN_PATH_MAX];

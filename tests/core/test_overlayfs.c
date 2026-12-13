@@ -7,6 +7,7 @@
 #include "fs/imagefs.h"
 #include "fs/dcache.h"
 #include "fs/kernfs.h"
+#include "fs/listing.h"
 #include "fs/overlayfs.h"
 
 #include <stdio.h>
@@ -264,6 +265,48 @@ static void test_tree_descent(void) {
     CHECK_EQ(descents, 0);
     CHECK_EQ(unlink_at("/upper/usr/.wh.lib", 0), 0);
     CHECK_EQ(remove_dir("/upper/usr"), 0);
+}
+
+// Change the device observed for an intermediate directory without
+// changing the lookup key. A prior walk must not decide the next boundary.
+static int volume_lookup(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    int error = kernel_indexfs_ops.lookup(fs, dir, name, out, child);
+    if (!error) out->dev = !strcmp(name, "lib") ? 42 : 41;
+    return error;
+}
+
+static void test_volume_tree(void) {
+    KernelFsLayer upper = overlay.layers[0], lower = overlay.layers[2];
+    KernelFsOps ops = *lower.ops;
+    ops.lookup = volume_lookup;
+    ops.descend = descend_image;
+    lower.ops = &ops;
+    size_t prefix;
+    uint64_t device;
+    descents = 0;
+    CHECK_EQ(kernel_overlayfs_volume_tree(upper, lower, "usr/lib", KERNEL_TREE_SEARCH_ALL, &device, &prefix), 0);
+    CHECK_EQ(device, 42);
+    CHECK_EQ(prefix, 7);
+    CHECK_EQ(descents, 0);
+    CHECK_EQ(make_dir("/upper/usr", 0755), 0);
+    make_file("/upper/usr/.wh.lib", "");
+    CHECK_EQ(kernel_overlayfs_volume_tree(upper, lower, "usr/lib", 0, &device, &prefix), -LINUX_ENOENT);
+    CHECK_EQ(unlink_at("/upper/usr/.wh.lib", 0), 0);
+    CHECK_EQ(kernel_overlayfs_volume_tree(upper, lower, "usr/lib", 0, &device, &prefix), 0);
+    CHECK_EQ(device, 42);
+    make_file("/upper/usr/.wh..wh..opq", "");
+    CHECK_EQ(kernel_overlayfs_volume_tree(upper, lower, "usr/lib", 0, &device, &prefix), -LINUX_ENOENT);
+    CHECK_EQ(unlink_at("/upper/usr/.wh..wh..opq", 0), 0);
+    CHECK_EQ(kernel_overlayfs_volume_tree(upper, lower, "usr/lib", 0, &device, &prefix), 0);
+    CHECK_EQ(device, 42);
+    CHECK_EQ(change_mode("/upper/usr", 0700), 0);
+    CHECK_EQ(kernel_overlayfs_volume_tree(upper, lower, "usr/lib", 0, &device, &prefix), KERNEL_FS_WALK);
+    CHECK_EQ(remove_dir("/upper/usr"), 0);
+    CHECK_EQ(kernel_overlayfs_volume_tree(upper, lower, "etc/dir", 0, &device, &prefix), 0);
+    CHECK_EQ(prefix, 3);
+    CHECK_EQ(device, 41);
+    CHECK_EQ(kernel_overlayfs_volume_tree(upper, lower, "etc/link", 0, &device, &prefix), KERNEL_FS_WALK);
+    CHECK_EQ(kernel_overlayfs_volume_tree(upper, lower, "usr/../bin", 0, &device, &prefix), KERNEL_FS_WALK);
 }
 
 static void test_tree_directory(void) {
@@ -617,6 +660,57 @@ static int test_not_root(void) {
     return check_result();
 }
 
+typedef struct {
+    int64_t length;
+    int visits, stop;
+} ListProbe;
+
+static int64_t probe_small(void *fs, KernelFsNode dir, void *buffer, size_t capacity) {
+    (void)dir;
+    ListProbe *probe = fs;
+    if (probe->length) return probe->length;
+    size_t used = 0;
+    for (int i = 0; i < 200; i++) {
+        size_t n = kernel_dirent64((char *)buffer + used, capacity - used, i + 1, i + 1, 8, "record");
+        if (!n) return -LINUX_EOVERFLOW;
+        used += n;
+    }
+    return (int64_t)used;
+}
+
+static int probe_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags, uint32_t mode,
+                      const KernelNewOwner *owner, KernelOpened *out) {
+    (void)fs;
+    (void)dir;
+    (void)path;
+    (void)flags;
+    (void)mode;
+    (void)owner;
+    (void)out;
+    return -LINUX_ENOENT;
+}
+
+static int probe_visit(void *context, const char *name, uint64_t ino, uint8_t type) {
+    ListProbe *probe = context;
+    probe->visits++;
+    CHECK(!strcmp(name, "record") && ino == (uint64_t)probe->visits && type == 8);
+    return probe->stop;
+}
+
+static void test_list_small(void) {
+    const KernelFsOps ops = {.list_small = probe_small, .open = probe_open};
+    KernelFsNode node = {0};
+    ListProbe p = {0};
+    CHECK(kernel_fs_list(&ops, &p, node, probe_visit, &p) == 0 && p.visits == 200);
+    // Only the source can ask to retry. Never repeat a callback after it returns EOVERFLOW.
+    p = (ListProbe){.stop = -LINUX_EOVERFLOW};
+    CHECK(kernel_fs_list(&ops, &p, node, probe_visit, &p) == -LINUX_EOVERFLOW && p.visits == 1);
+    p = (ListProbe){.length = -LINUX_EOVERFLOW};
+    CHECK(kernel_fs_list(&ops, &p, node, probe_visit, &p) == -LINUX_ENOENT && !p.visits);
+    p = (ListProbe){.length = KERNEL_LISTING_ONESHOT + 1};
+    CHECK(kernel_fs_list(&ops, &p, node, probe_visit, &p) == -LINUX_EIO && !p.visits);
+}
+
 int main(void) {
     // A child runs as an ordinary user (--user 1000), then this process as root, the default.
     pid_t child = fork();
@@ -628,9 +722,11 @@ int main(void) {
     CHECK(child > 0 && waitpid(child, &status, 0) == child);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     setup();
+    test_list_small();
     test_tree_stat();
     test_tree_links();
     test_tree_descent();
+    test_volume_tree();
     test_tree_directory();
     test_merge();
     test_stat();

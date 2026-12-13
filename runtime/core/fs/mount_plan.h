@@ -54,6 +54,8 @@ typedef struct {
     KernelMountUpper upper;
     KernelFsLayer upper_dir;
     KernelTreeOpen overlay_open_tree;
+    KernelTreeCross overlay_stat_crossing;
+    KernelTreeVolume overlay_volume_tree;
     KernelTreeStat overlay_stat_tree; // optional probe on the assembled overlay
     const KernelMountPlanDir *dirs;
     size_t dir_count;

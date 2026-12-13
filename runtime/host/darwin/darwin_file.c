@@ -294,24 +294,30 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
     off_t offset = lseek(listing, 0, SEEK_CUR);
     if (offset < 0) return failure();
     enum { HEADER = 19 };
+    // The snapshot is a regular file of complete linux_dirent64 records.
+    // Read ahead into the caller's staging buffer, but advance the shared
+    // offset only over whole records. A short first buffer must distinguish
+    // EOF from EINVAL, even if it cannot hold the header.
+    unsigned char header[HEADER];
+    unsigned char *records = capacity < HEADER ? header : buffer;
+    size_t limit = capacity < HEADER ? HEADER : capacity;
+    ssize_t count = pread(listing, records, limit, offset);
+    if (count < 0) return failure();
+    if (!count) return 0;
     size_t written = 0;
-    for (;;) {
-        unsigned char header[HEADER];
-        ssize_t count = pread(listing, header, HEADER, offset);
-        if (!count) break;
-        if (count < 0) return failure();
+    while ((size_t)count - written >= HEADER) {
         uint16_t size;
-        memcpy(&size, header + 16, sizeof(size));
-        if (count != HEADER || size < 24 || (size & 7)) return -LINUX_EIO;
+        memcpy(&size, records + written + 16, sizeof(size));
+        if (size < 24 || (size & 7)) return -LINUX_EIO;
         if (size > capacity - written) {
             if (!written) return -LINUX_EINVAL;
             break;
         }
-        if (pread(listing, (unsigned char *)buffer + written, size, offset) != size) return -LINUX_EIO;
+        if (size > (size_t)count - written) return -LINUX_EIO;
         written += size;
-        offset += size;
     }
-    if (lseek(listing, offset, SEEK_SET) < 0) return failure();
+    if (!written || (written != (size_t)count && (size_t)count < limit)) return -LINUX_EIO;
+    if (lseek(listing, offset + (off_t)written, SEEK_SET) < 0) return failure();
     return (int64_t)written;
 }
 

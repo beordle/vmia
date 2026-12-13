@@ -2,6 +2,7 @@
 
 #include "rootfs.h"
 #include "core/fs/overlayfs.h"
+#include "core/fs/listing.h"
 #include "abi/darwin/codesign.h"
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
@@ -900,9 +901,9 @@ static int allow_list_contains(const char *allow, const char *name) {
 }
 
 // The sandbox keeps the worker from listing a directory. Return a complete
-// snapshot of getdents64 records, inline for a small one-shot request and
-// in a seekable temporary file for an open directory. Use the same filters.
-static int list_entries(const Rootfs *fs, RootfsNode node, int *file, RootfsReply *small) {
+// snapshot of getdents64 records. A one-shot walk can consume a pipe;
+// only an open directory needs a seekable file. Use the same filters.
+static int list_entries(const Rootfs *fs, RootfsNode node, int *file, RootfsReply *small, uint64_t capacity) {
     const char *allow = getenv("ELFRUN_LAUNCHD_ALLOW");
     int filter_daemons = 0;
     if (allow && *allow && node.fd >= 0) {
@@ -919,6 +920,7 @@ static int list_entries(const Rootfs *fs, RootfsNode node, int *file, RootfsRepl
     if (error) return error;
     FILE *output = small ? NULL : tmpfile();
     if (!small && !output) error = failure();
+    unsigned char *large = NULL;
     unsigned char records[16384];
     uint64_t position = 0;
     while (!error) {
@@ -935,11 +937,16 @@ static int list_entries(const Rootfs *fs, RootfsNode node, int *file, RootfsRepl
                 position += length;
                 memcpy(records + at + 8, &position, sizeof(position));
                 if (small) {
-                    if (position > sizeof(small->records)) {
+                    if (position > capacity || position > KERNEL_LISTING_ONESHOT) {
                         error = -LINUX_EOVERFLOW;
                         break;
                     }
-                    memcpy(small->records + position - length, records + at, length);
+                    if (!large && position > sizeof(small->records)) {
+                        large = malloc(KERNEL_LISTING_ONESHOT);
+                        if (!large) { error = -LINUX_EOVERFLOW; break; }
+                        memcpy(large, small->records, position - length);
+                    }
+                    memcpy((large ? large : small->records) + position - length, records + at, length);
                 } else if (fwrite(records + at, 1, length, output) != length) {
                     error = -LINUX_EIO;
                     break;
@@ -950,6 +957,11 @@ static int list_entries(const Rootfs *fs, RootfsNode node, int *file, RootfsRepl
     }
     if (small) {
         guest_resource_close(opened.resource);
+        // Publish only a complete listing. A short nonblocking write discards
+        // the pipe and lets the caller fall back before consuming any names.
+        if (!error && large && (*file = rootfs_payload_pipe(large, (size_t)position, NULL, 0)) < 0)
+            error = -LINUX_EOVERFLOW;
+        free(large);
         if (!error) small->outcome = (int)position;
         return error;
     }
@@ -1107,11 +1119,32 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         return error;
     }
     case ROOTFS_STAT_WHOLE: {
+        // The mount covers its own name. Check only its parent on the
+        // overlay, freshly, before doing the usual stat on the mounted fs.
+        int crossing = request->mode == ROOTFS_TREE_PARENT;
+        if (crossing) {
+            if (node.mount < 2 || node.fd >= 0 || !(fs->mounts[1].flags & ROOTFS_UPPER) ||
+                ((fs->mounts[0].flags | fs->mounts[1].flags) &
+                 (ROOTFS_PACK | ROOTFS_PACK_URL | ROOTFS_EMPTY | ROOTFS_IMMUTABLE))) return -LINUX_EINVAL;
+            ProbeLayer upper = {fs, 1}, lower = {fs, ROOT_MOUNT};
+            KernelFsNode root = {.handle = (uintptr_t)(intptr_t)-1};
+            KernelFsLayer above = {&probe_ops, &upper, root}, below = {&probe_ops, &lower, root};
+            KernelStat parent;
+            if (kernel_overlayfs_stat_tree(above, below, 0, request->paths[1], KERNEL_TREE_SEARCH_ALL,
+                                           &parent, NULL, NULL) || !S_ISDIR(parent.mode)) {
+                reply->outcome = KERNEL_FS_WALK;
+                return 0;
+            }
+        }
         KernelFsLink link;
         int result = !dir_fs_ops.stat_whole ? KERNEL_FS_WALK
                                             : dir_fs_ops.stat_whole(dir, at, path, nonzero, &reply->stat, &link);
         if (!result && S_ISDIR(reply->stat.mode))
             result = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
+        if (crossing && result == -LINUX_ENOENT) {
+            reply->outcome = result;
+            return 0;
+        }
         return whole_reply(result, &link, reply);
     }
     case ROOTFS_LOOKUP: return lookup_entry(fs, node, path, nonzero, &reply->stat, file);
@@ -1129,6 +1162,11 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         int opening = request->query != ROOTFS_OVERLAY_STAT;
         unsigned flags = request->mode & (KERNEL_TREE_SEARCH_ALL | KERNEL_TREE_NOFOLLOW);
         if (!opening) flags |= request->mode & KERNEL_TREE_READLINK;
+        if (!opening && (request->mode & ROOTFS_TREE_VOLUME)) {
+            reply->outcome = kernel_overlayfs_volume_tree(above, below, path, flags, &reply->volume.device,
+                                                          &reply->volume.prefix);
+            return 0;
+        }
         char *redirect = request->mode & ROOTFS_TREE_REDIRECT ? reply->path : NULL;
         reply->outcome = kernel_overlayfs_stat_tree(above, below, (uint32_t)request->flags, path, flags,
                                                     &reply->stat, opening ? &child : NULL, redirect);
@@ -1161,8 +1199,8 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         reply->record.has = has;
         return 0;
     }
-    case ROOTFS_LIST: return list_entries(fs, node, file, NULL);
-    case ROOTFS_LIST_SMALL: return list_entries(fs, node, file, reply);
+    case ROOTFS_LIST: return list_entries(fs, node, file, NULL, 0);
+    case ROOTFS_LIST_SMALL: return list_entries(fs, node, file, reply, request->flags);
     default: break;
     }
     // The rest change the mount.

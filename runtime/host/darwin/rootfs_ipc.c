@@ -56,19 +56,19 @@ int rootfs_host_error(int error) {
     return EINVAL;
 }
 
-// Darwin limits Unix datagrams to 2 KiB by default. Larger paths go through a pipe whose read
-// end goes to the launcher.
-static int path_pipe(const char *path, size_t first, const char *other, size_t second) {
+// Large paths to the launcher and one-shot directory snapshots to the worker
+// share this nonblocking transport. Only complete writes can reach the peer.
+int rootfs_payload_pipe(const void *first, size_t length, const void *second, size_t extra) {
     int ends[2];
     if (pipe(ends)) return -1;
     int error = 0;
     if (fcntl(ends[0], F_SETFD, FD_CLOEXEC) || fcntl(ends[0], F_SETFL, O_NONBLOCK) ||
         fcntl(ends[1], F_SETFL, O_NONBLOCK)) error = errno;
     if (!error) {
-        struct iovec vectors[] = {{(void *)path, first}, {(void *)other, second}};
+        struct iovec vectors[] = {{(void *)first, length}, {(void *)second, extra}};
         ssize_t size;
-        do { size = writev(ends[1], vectors, 2); } while (size < 0 && errno == EINTR);
-        if (size != (ssize_t)(first + second)) error = size < 0 ? errno : EIO;
+        do { size = writev(ends[1], vectors, extra ? 2 : 1); } while (size < 0 && errno == EINTR);
+        if (size != (ssize_t)(length + extra)) error = size < 0 ? errno : EIO;
     }
     close(ends[1]);
     if (!error) return ends[0];
@@ -77,7 +77,8 @@ static int path_pipe(const char *path, size_t first, const char *other, size_t s
     return -1;
 }
 
-static int read_path_pipe(int fd, char *paths, size_t size) {
+int rootfs_read_payload(int fd, void *buffer, size_t size) {
+    unsigned char *bytes = buffer;
     struct stat info;
     if (fstat(fd, &info)) return errno;
     if (!S_ISFIFO(info.st_mode)) return EINVAL;
@@ -86,7 +87,7 @@ static int read_path_pipe(int fd, char *paths, size_t size) {
     if (!(flags & O_NONBLOCK)) return EINVAL;
     size_t offset = 0;
     while (offset < size) {
-        ssize_t count = read(fd, paths + offset, size - offset);
+        ssize_t count = read(fd, bytes + offset, size - offset);
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) return count ? errno : EIO;
         offset += (size_t)count;
@@ -202,7 +203,7 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
         memcpy(frame.message.paths + first_length, other, next_length);
         bytes += length;
     } else {
-        pipe_fd = path_pipe(path, first_length, other, next_length);
+        pipe_fd = rootfs_payload_pipe(path, first_length, other, next_length);
         if (pipe_fd < 0) return linux_errno_from_posix(errno);
         fds[count++] = pipe_fd;
     }
@@ -258,7 +259,7 @@ static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, 
         if (bytes != sizeof(*packet) + total) return EINVAL;
     } else {
         if (bytes != sizeof(*packet) || count < 2) return EINVAL;
-        int error = read_path_pipe(fds[--count], storage, total);
+        int error = rootfs_read_payload(fds[--count], storage, total);
         if (error) return error;
         payload = storage;
     }

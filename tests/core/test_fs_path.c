@@ -120,11 +120,18 @@ static void test_leaf_stat(KernelFiles *files) {
 }
 
 static int counted_tree(void *fs, const char *path, unsigned flags, KernelStat *out, char *redirect) {
-    (void)flags;
     (void)redirect;
     unsigned *calls = fs;
     ++*calls;
-    if (!strcmp(path, "gone/missing")) return -LINUX_ENOENT;
+    if (!strcmp(path, "root-link") && flags == KERNEL_TREE_NOFOLLOW) {
+        *out = (KernelStat){.mode = KERNEL_S_IFLNK | 0777, .ino = *calls};
+        return 0;
+    }
+    if (!strcmp(path, "root-file")) {
+        *out = (KernelStat){.mode = KERNEL_S_IFREG | 0644, .ino = *calls};
+        return 0;
+    }
+    if (!strcmp(path, "gone/missing") || !strcmp(path, "missing")) return -LINUX_ENOENT;
     if (strcmp(path, "a/b/leaf")) return KERNEL_FS_WALK;
     *out = (KernelStat){.mode = KERNEL_S_IFREG | 0644, .ino = *calls};
     return 0;
@@ -132,16 +139,15 @@ static int counted_tree(void *fs, const char *path, unsigned flags, KernelStat *
 
 static int counted_open_tree(void *fs, const char *path, uint64_t flags, KernelOpened *out, char *redirect) {
     (void)redirect;
-    (void)path;
     (void)flags;
     (void)out;
     unsigned *calls = fs;
     ++*calls;
-    return KERNEL_FS_WALK;
+    return !strcmp(path, "a/b/denied") ? -LINUX_EACCES : KERNEL_FS_WALK;
 }
 
-// The tree server can validate the directories before a mount in one
-// request. It must never see the mount name, or decide what is below it.
+// A prefix probe validates only the directories before the mount.
+// An optional combined call stats the suffix on the mounted fs itself.
 typedef struct {
     unsigned probes, lookups;
     int refuse;
@@ -170,6 +176,82 @@ static int prefix_lookup(void *fs, KernelFsNode dir, const char *name, KernelSta
 static int prefix_stat(void *fs, KernelFsNode dir, const char *name, int nofollow, KernelStat *out) {
     (void)nofollow;
     return prefix_lookup(fs, dir, name, out, NULL);
+}
+
+static int mounted_stat(void *fs, KernelFsNode dir, const char *path, int nofollow,
+                        KernelStat *out, KernelFsLink *link) {
+    (void)link;
+    return counted_stat(fs, dir, path, nofollow, out);
+}
+
+static int mounted_open(void *fs, KernelFsNode dir, const char *path, uint64_t flags,
+                        KernelOpened *out, KernelFsLink *link) {
+    (void)dir;
+    (void)link;
+    return counted_open_tree(fs, path, flags, out, NULL);
+}
+
+static int combined_stat(void *fs, const char *parent, const KernelMount *mounted,
+                         const char *suffix, KernelStat *out) {
+    PrefixFs *prefix = fs;
+    CHECK(!strcmp(parent, "a/b"));
+    CHECK(!strcmp(mounted->prefix, "/a/b/mnt"));
+    CHECK(!strcmp(suffix, "leaf"));
+    ++prefix->probes;
+    if (prefix->refuse) return KERNEL_FS_WALK;
+    unsigned *calls = mounted->fs;
+    if (++*calls == 2) return -LINUX_ENOENT;
+    *out = (KernelStat){.mode = KERNEL_S_IFREG | 0644, .ino = *calls};
+    return 0;
+}
+
+static void test_combined_stat(void) {
+    GuestFdTable table;
+    guest_fd_table_init(&table);
+    KernelFiles files;
+    CHECK_EQ(kernel_files_init(&files, &table, GUEST_X86_64, NULL), 0);
+    const KernelFsOps ops = {.stat = prefix_stat, .lookup = prefix_lookup};
+    const KernelFsOps mounted_ops = {.stat = counted_stat, .stat_whole = mounted_stat, .open_whole = mounted_open};
+    PrefixFs prefix = {0};
+    unsigned calls = 0;
+    KernelMount *mounted = kernel_files_mount(&files, "/a/b/mnt", &mounted_ops, &calls, (KernelFsNode){0}, 0);
+    KernelMount *root = kernel_files_mount(&files, "/", &ops, &prefix, (KernelFsNode){0}, 0);
+    CHECK(root && mounted);
+    if (root && mounted) {
+        root->stat_tree = prefix_tree;
+        root->stat_crossing = combined_stat;
+        char name[KERNEL_PATH_MAX] = "/a/b/mnt/leaf";
+        KernelStat st;
+        const KernelMount *owner;
+        for (unsigned i = 1; i <= 3; ++i) {
+            int rc = kernel_files_stat_named(&files, KERNEL_AT_FDCWD, name, 0, &st, &owner, NULL, 0);
+            CHECK_EQ(rc, i == 2 ? -LINUX_ENOENT : 0);
+            if (!rc) {
+                CHECK(owner == mounted);
+                CHECK_EQ(st.ino, i);
+            }
+            CHECK_EQ(calls, i);
+            CHECK_EQ(prefix.probes, i);
+        }
+        CHECK_EQ(prefix.lookups, 0);
+        // A changed parent now forces a component walk, not the old answer.
+        prefix.refuse = 1;
+        CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, name, 0, &st, NULL, NULL, 0), -LINUX_ENOTDIR);
+        CHECK_EQ(prefix.lookups, 1);
+        CHECK_EQ(calls, 3);
+        // A newly attached mount must take precedence over the former suffix.
+        prefix.refuse = 0;
+        unsigned child_calls = 0;
+        KernelMount *child = kernel_files_mount(&files, "/a/b/mnt/child", &mounted_ops,
+                                                 &child_calls, (KernelFsNode){0}, 0);
+        CHECK(child);
+        strcpy(name, "/a/b/mnt/child/leaf");
+        CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, name, 0, &st, &owner, NULL, 0), 0);
+        CHECK(owner == child);
+        CHECK_EQ(child_calls, 1);
+        CHECK_EQ(calls, 3);
+    }
+    kernel_files_release(&files);
 }
 
 static void test_mount_prefix(void) {
@@ -341,12 +423,43 @@ static void test_tree_queries(void) {
         char missing[KERNEL_PATH_MAX] = "/gone/missing";
         CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, missing, 0, &st, NULL, NULL, 0), -LINUX_ENOENT);
         CHECK_EQ(calls, 4);
+        // A single component under the root still needs a fresh tree probe.
+        char single[KERNEL_PATH_MAX] = "/root-file";
+        for (unsigned i = 5; i <= 6; ++i) {
+            CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, single, 0, &st, NULL,
+                                             resolved, sizeof(resolved)), 0);
+            CHECK(!strcmp(resolved, single));
+            CHECK_EQ(st.ino, i);
+            CHECK_EQ(calls, i);
+        }
+        strcpy(single, "/root-file/");
+        CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, single, 0, &st, NULL, NULL, 0), -LINUX_ENOTDIR);
+        strcpy(single, "/root-link");
+        CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, single, KERNEL_AT_SYMLINK_NOFOLLOW,
+                                         &st, NULL, NULL, 0), 0);
+        CHECK_EQ(st.mode, KERNEL_S_IFLNK | 0777);
+        strcpy(single, "/missing");
+        CHECK_EQ(kernel_files_stat_named(&files, KERNEL_AT_FDCWD, single, 0, &st, NULL, NULL, 0), -LINUX_ENOENT);
+        CHECK_EQ(calls, 9);
+
+        // Only an inconclusive probe should retry by component. The mock
+        // walker cannot find "a", so a second walk would hide a real denial.
+        char request[] = "/a/b/denied";
+        GuestRegion region = {.start = {(uintptr_t)request}, .size = sizeof(request), .permissions = GUEST_READ};
+        GuestMemory memory = {.regions = &region, .region_count = 1, .page_size = 4096};
+        uint64_t args[6] = {(uint64_t)(int64_t)KERNEL_AT_FDCWD, (uintptr_t)request, KOPEN_RDONLY};
+        CHECK_EQ(kernel_files_openat(&files, &memory, args, 0), -LINUX_EACCES);
+        CHECK_EQ(calls, 10);
+        strcpy(request, "/a/b/retry");
+        CHECK_EQ(kernel_files_openat(&files, &memory, args, 0), -LINUX_ENOENT);
+        CHECK_EQ(calls, 11);
     }
     kernel_files_release(&files);
 }
 
 int main(void) {
     test_mount_prefix();
+    test_combined_stat();
     test_root_link();
     test_tree_queries();
     GuestFdTable table;

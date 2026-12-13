@@ -39,9 +39,19 @@ enum { KERNEL_MOUNT_MAX = 48, KERNEL_MOUNT_ROOT_MAX = 192 };
 // can return KERNEL_FS_RAW_LINK with its original contents in redirect.
 typedef int (*KernelTreeStat)(void *fs, const char *path, unsigned flags, KernelStat *out, char *redirect);
 
+// For a directory path, return the backing device and the relative prefix
+// length of the highest directory on that same device in this single walk.
+typedef int (*KernelTreeVolume)(void *fs, const char *path, uint64_t *device, size_t *prefix);
+
 // Like stat_tree, for a read-only open by a caller with search override.
 // Under KOPEN_NOFOLLOW only an intermediate link may redirect the walk.
+// Return KERNEL_FS_WALK for an inconclusive probe. EACCES is the final
+// open's permission error and will not be retried by component.
 typedef int (*KernelTreeOpen)(void *fs, const char *path, uint64_t kflags, KernelOpened *out, char *redirect);
+
+struct KernelMount;
+typedef int (*KernelTreeCross)(void *fs, const char *parent, const struct KernelMount *mounted,
+                               const char *suffix, KernelStat *out);
 
 typedef struct KernelMount {
     char prefix[64];          // where it is mounted, "/" or "/a/b"
@@ -70,6 +80,10 @@ typedef struct KernelMount {
     // strlen(prefix): a walk compares only a path of this length with the prefix.
     uint32_t prefix_length;
     KernelTreeStat stat_tree;
+    KernelTreeVolume volume_tree;
+    // Validate the parent on this tree and stat a suffix on another
+    // mount of the same server. No links or reuse between requests.
+    KernelTreeCross stat_crossing;
     KernelTreeOpen open_tree;
 } KernelMount;
 
@@ -162,7 +176,7 @@ typedef struct KernelPath {
     // (KERNEL_PATH_WHOLE): it may hold links, which only core/ may follow, so no other operation
     // is given it. buffer then holds the whole guest path, which ends with rest
     // (kernel_path_relink). KERNEL_PATH_OPEN_READ uses the mount's tree
-    // probes with the same restrictions and retry protocol.
+    // probes. A definitive EACCES from open_tree ends the request.
     int whole;
     char buffer[KERNEL_PATH_MAX];
 } KernelPath;
@@ -182,7 +196,7 @@ enum {
     // error but ENOENT and ENOTDIR, sends the caller to resolve the path again without it.
     KERNEL_PATH_WHOLE = 8,
     KERNEL_PATH_NO_SYMLINKS = 16,
-    KERNEL_PATH_OPEN_READ = 32, // allow open_tree with the same retry rules as WHOLE
+    KERNEL_PATH_OPEN_READ = 32, // allow open_tree (see KernelTreeOpen)
     KERNEL_PATH_ACCESS = 64, // keep the parent and final name for a filesystem access callback
 };
 

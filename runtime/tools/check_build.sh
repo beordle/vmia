@@ -178,6 +178,7 @@ runtime/host/darwin/darwin_display.* BGI
 runtime/host/darwin/launch.* BGI
 tests/elf-runtime/fixtures/darwin_net_accounting.c I
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
+tests/elf-runtime/darwin_overlay_refresh.py I
 tests/elf-runtime/fixtures/darwin_gui_qos.c I
 runtime/host/darwin/gui_qos.h       BGI
 tests/elf-runtime/fixtures/darwin_sha256.c I
@@ -210,6 +211,8 @@ tests/elf-runtime/fixtures/darwin_channel_wake.c I
 tests/elf-runtime/fixtures/darwin_vault_owner.c I
 tests/elf-runtime/fixtures/darwin_kevent_exit.c I
 tests/elf-runtime/fixtures/darwin_kevent_memory.c I
+tests/elf-runtime/fixtures/darwin_engine_contention.c I
+runtime/host/darwin/fixed_native.* BGI
 tests/elf-runtime/fixtures/darwin_kevent_close.c I
 tests/elf-runtime/fixtures/darwin_kevent_proc.c I
 tests/elf-runtime/fixtures/darwin_signal_wait.c I
@@ -257,6 +260,8 @@ runtime/host/darwin/instance_shared.* BGI
 runtime/host/darwin/instance_jobs.*  BGI
 runtime/host/darwin/instance.*       BGI
 runtime/host/darwin/guest_primitives.* BGI
+runtime/host/darwin/proxy_fs.*      BGI
+runtime/host/darwin/rootfs.*        BGI
 runtime/host/darwin/*               BG
 runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
@@ -988,6 +993,7 @@ check_I() {
             mkdir -p "$volume_upper/System/Volumes" &&
             touch "$volume_upper/System/Volumes/.wh.VM" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --hidden-volume &&
+            python3 "$runtime/../tests/elf-runtime/darwin_overlay_refresh.py" "$darwin_vm" "$volume_test" &&
             merged=$(mktemp -d "$out/volume-merged.XXXXXX") &&
             mkdir -p "$merged/upper/System/Library/cross" "$merged/upper/usr/bin" "$merged/upper/bin" "$merged/mount/dir" &&
             touch "$merged/upper/bin/.wh.ls" "$merged/upper/usr/bin/.wh..wh..opq" "$merged/upper/usr/bin/upper-only" &&
@@ -1180,6 +1186,16 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin kevent process exit: passed on macOS and Shadow'
+        contention=$out/I.engine-contention
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_engine_contention.c" -o "$contention" &&
+            python3 "$concurrent" "$darwin_vm" "$contention" "Shadow engine and mprotect" 3
+        } >"$out/I.engine-contention.log" 2>&1; then
+            sed 's/^/    /' "$out/I.engine-contention.log" | tail -n 40
+            fail I "Darwin engine and mprotect contention"
+            return
+        fi
+        printf '%s\n' '    Darwin engine and mprotect contention: passed on macOS and Shadow'
         kevent_memory=$out/I.kevent-memory
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_kevent_memory.c" -o "$kevent_memory" &&

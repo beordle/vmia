@@ -546,6 +546,22 @@ startup. These figures do not measure boot time. Use a quiet machine for compari
 and report inconsistent results when the host is busy. Check I separately tests
 metadata correctness and imposes no timing threshold.
 
+### Darwin Shadow contention on Apple Silicon
+
+```sh
+python3 tests/perf/darwin_engine.py /path/to/new/vmia \
+    --before /path/to/old/vmia --rounds 6 --out /tmp/vmia-engine.json
+```
+
+Four threads check the same mapped byte and call `fstat` while a writer toggles
+the page between read-only and read-write. After one warmup batch the probe
+records ten batches of 256 calls. Each batch reports elapsed time per call
+(including loop and clock overhead) and the nearest-rank p99 of individual
+calls. The driver reports the median of batch results per run, then the median
+across runs. These end-to-end times include guest entry, lock contention, host
+scheduling and protection changes. They cannot isolate write-lock wait time.
+Check I uses the same fixture for correctness without per-call timestamps.
+
 ### Darwin IPC on Apple Silicon
 
 ```sh
