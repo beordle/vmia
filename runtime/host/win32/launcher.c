@@ -258,9 +258,16 @@ static int spawn_worker(PSID sid, wchar_t *folder, wchar_t *program, const Launc
                                    allowed, count * sizeof(*allowed), NULL, NULL))
         error = GetLastError();
     PROCESS_INFORMATION child;
-    // Everything the worker needs is in its options: its Windows environment is empty. It starts
-    // once it is a member of the instance.
-    wchar_t environment[2] = {0, 0};
+    // Everything the worker needs is in its options: its Windows environment holds only what
+    // Windows's own libraries read there, never the caller's. Winsock loads its providers from
+    // %SystemRoot% (WSAEPROVIDERFAILEDINIT, 10106, from every socket() without it; Wine does not
+    // care), so that one is the system's directory, asked of the system. It starts once it is a
+    // member of the instance.
+    wchar_t environment[MAX_PATH + 16] = L"SystemRoot=";
+    size_t prefix = wcslen(environment);
+    UINT length = GetSystemWindowsDirectoryW(environment + prefix, MAX_PATH);
+    if (!length || length >= MAX_PATH) environment[0] = environment[1] = 0; // none, not a truncated one
+    else environment[prefix + length + 1] = 0;                             // the block's second terminator
     if (!error && !CreateProcessW(program, command->value, NULL, NULL, count != 0,
                                   EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                                   environment, folder, &startup.StartupInfo, &child))
