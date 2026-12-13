@@ -787,7 +787,13 @@ AuthenticationAuthority 为 ShadowHash。使用创建时的正确密码和错误
 IORegistry 诊断显示 AppleKeyStore、AppleCredentialManager、
 AppleVirtualPlatformARMPE、AppleSEPManager 均不存在。VPS2 目前只是
 宿主加密记录存储，尚无 Apple 凭据客户端连接它。正常密码登录未通过，
-因此未建立 gui/504，也未启动 Finder 与 Dock。
+因此未建立 gui/504，也未启动 Finder 与 Dock。后续对照中，宿主
+`dscl . -authonly` 对不存在的测试用户名返回 eDSAuthFailed，来宾的
+新账户对正确和错误密码都返回 eDSAuthMethodNotSupported。macOS 26
+AppleVPKeyStore 的 Info.plist 声明 AppleKeyStore 服务位于 IOResources，
+依赖 AppleVirtualPlatform 和 AppleVPCredentialManager，后者发布
+AppleCredentialManager。当前 VPS2 存储和这两个 IOKit 客户端尚未连通，
+尚不能从错误码单独确定哪一段导致 ShadowHash 认证失败。
 
 ## 下一步可选优化
 
