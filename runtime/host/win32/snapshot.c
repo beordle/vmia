@@ -243,11 +243,17 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
                                                                 : generation + MEMBER_GENERATION_STEP;
     windows_checkpoint->capture_generation = generation;
     for (unsigned i = 0; i < count; ++i) InterlockedExchange(&windows_checkpoint->member[i].state, generation);
+#ifdef VMIA_HANDOFF_PROFILE
+    ULONGLONG start = GetTickCount64();
+#endif
     InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_FREEZE);
     for (unsigned i = 0; !error && i < count; ++i)
         error = wait_member(&windows_checkpoint->member[i], WIN_MEMBER_FROZEN);
     if (!error) error = members(1);
     if (error) return kernel_snapshot_fail(message, capacity, error, "a session worker did not freeze or membership changed");
+#ifdef VMIA_HANDOFF_PROFILE
+    ULONGLONG frozen = GetTickCount64();
+#endif
     InterlockedExchange(&windows_checkpoint->capture_index, -1);
     InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_CAPTURE);
     SnapshotMember image[SNAPSHOT_SESSION_LIMIT] = {0};
@@ -272,6 +278,9 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
         if (error && return_message) kernel_snapshot_fail(message, capacity, error, "%s", return_message);
         else if (error) kernel_snapshot_fail(message, capacity, error, "cannot capture session guest %u", member->pid);
     }
+#ifdef VMIA_HANDOFF_PROFILE
+    ULONGLONG captured = GetTickCount64();
+#endif
     if (!error && count == 1) {
         const unsigned char *bytes = image[0].image.data;
         for (size_t left = image[0].image.size; left && !error;) {
@@ -287,6 +296,10 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
         snapshot_writer_release(&writer);
         if (error) kernel_snapshot_fail(message, capacity, error, "cannot write the session object directory");
     }
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff native freeze=%llu capture=%llu emit=%llu ms\n", frozen - start, captured - frozen,
+            GetTickCount64() - captured);
+#endif
     for (unsigned i = 0; i < count; ++i)
         if (image[i].image.data) UnmapViewOfFile(image[i].image.data);
     return error;
@@ -315,7 +328,15 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
     KernelSnapshotSave save = capture_state(served, &space, same_cpu);
     SnapshotWriter writer;
     snapshot_writer_init(&writer, emit, context);
+#ifdef VMIA_HANDOFF_PROFILE
+    ULONGLONG start = GetTickCount64();
+    kernel_snapshot_freeze(&control_task);
+    ULONGLONG frozen = GetTickCount64();
+    int error = kernel_snapshot_capture(&control_task, &save, &writer);
+    fprintf(stderr, "handoff native freeze=%llu capture=%llu ms\n", frozen - start, GetTickCount64() - frozen);
+#else
     int error = kernel_snapshot_take(&control_task, &save, &writer);
+#endif
     snapshot_writer_release(&writer);
     if (error) snprintf(message, capacity, "%s", save.message);
     return error;

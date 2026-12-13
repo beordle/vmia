@@ -97,9 +97,11 @@ def relay(src, dst):
     check(len(header.split()) == 4, "peer did not supply a snapshot header")
     _, size, _, _ = header.split()
     print("handoff payload", int(size), header.split()[3].decode("ascii"), file=sys.stderr, flush=True)
+    offered = time.monotonic_ns()
     send(dst, header)
     handoff.copy_cut(src, dst, int(size))
     dst.flush()
+    return offered
 
 
 def endpoint(action):
@@ -127,7 +129,12 @@ def endpoint(action):
                     relay(peer, sink)
                 Path("fault").write_text("source-drop")
                 return 1
-            relay(peer, dst)
+            offered = relay(peer, dst)
+            print("handoff return", json.dumps({
+                "connect_ms": (connected - start) // 1000000,
+                "offer_ms": (offered - connected) // 1000000,
+                "relay_ms": (time.monotonic_ns() - offered) // 1000000,
+            }), file=sys.stderr, flush=True)
             if src.read(1) != b"C":
                 return 1
             send(peer, b"C")
@@ -176,15 +183,18 @@ def endpoint(action):
 def serve(peer, mode):
     import handoff
     cmd = [sys.executable, TOOL, "send" if mode == "send" else "receive", "--vmia", PUBLIC / "vmia.exe"]
-    cmd += ["--cache", Path("active-bases").absolute()]
+    cmd += ["--cache", Path("active-bases").absolute(), "--timings"]
     if mode != "send":
-        cmd += ["--root", PACK, "--timings"]
+        cmd += ["--root", PACK]
         if mode == "lazy":
             cmd.append("--lazy")
+    launched = time.monotonic_ns()
     with handoff.child(cmd) as worker:
         if mode == "send":
             send(worker.stdin, peer.readline(128))
-            relay(worker.stdout, peer)
+            offered = relay(worker.stdout, peer)
+            print("handoff agent", json.dumps({"launch_to_offer_ms": (offered - launched) // 1000000,
+                  "relay_ms": (time.monotonic_ns() - offered) // 1000000}), flush=True)
             if peer.read(1) == b"C":
                 handoff.retire(worker)
                 send(peer, b"RETIRED\n")
