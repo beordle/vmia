@@ -20,13 +20,15 @@ def test_wire(work):
     check(current != prior)
     source.write_bytes(current)
     sha = handoff.digest(source)
-    check(handoff.cached_cut(source, sha) == current)
-    check(not handoff.cached_cut(source, "0" * 64))
-    check(not handoff.cached_cut(work / "evicted", sha))
-    for n, base in enumerate((b"", fixture(b"B" * PAGE), prior)):
+    with handoff.cached_cut(source, sha) as cached:
+        check(cached is not None)
+    for path, expected in ((source, "0" * 64), (work / "evicted", sha)):
+        with handoff.cached_cut(path, expected) as cached:
+            check(cached is None)
+    for n, base in enumerate((None, io.BytesIO(fixture(b"B" * PAGE)), io.BytesIO(prior))):
         buf = io.BytesIO()
         sent = handoff.transmit(source, buf, owner, sha, base)
-        check((sent < len(current)) == (base == prior))
+        check((sent < len(current)) == (n == 2))
         check(len(buf.getvalue().split(b"\n", 1)[1]) == sent)
         buf.seek(0)
         target = work / str(n)
@@ -37,13 +39,14 @@ def test_wire(work):
                                        (wire[:-1], prior), (wire[:-1] + b"x", prior),
                                        (wire.replace(sha.encode(), b"0" * 64), prior))):
         try:
-            handoff.receive(io.BytesIO(offer), work / ("bad" + str(n)), base)
+            handoff.receive(io.BytesIO(offer), work / ("bad" + str(n)), io.BytesIO(base) if base else None)
         except RuntimeError:
             continue
         raise AssertionError("accepted an incomplete or mismatched return")
     for span in ((1, 0), (0, 100), (len(prior), 100), (1, 101)):
         try:
-            handoff.apply_delta(struct.pack("<III", 100, *span), prior, io.BytesIO())
+            patch = struct.pack("<QQQ", 100, *span)
+            handoff.apply_delta(io.BytesIO(patch), len(patch), io.BytesIO(prior), io.BytesIO())
         except RuntimeError:
             continue
         raise AssertionError("accepted invalid span")
@@ -55,12 +58,49 @@ def test_wire(work):
 
     base = mixed(b"X" * PAGE, b"Y" * PAGE)
     updated = mixed(b"Z" * (2 * PAGE), b"W" * PAGE)
-    delta = handoff.make_delta(updated, base)
-    check(delta and len(delta) < len(updated))
-    restored = io.BytesIO()
-    handoff.apply_delta(delta, base, restored)
-    check(restored.getvalue() == updated)
+    source.write_bytes(updated)
+    wire = io.BytesIO()
+    sent = handoff.transmit(source, wire, owner, handoff.digest(source), io.BytesIO(base))
+    check(sent < len(updated))
+    wire.seek(0)
+    handoff.receive(wire, work / "mixed", io.BytesIO(base))
+    check((work / "mixed").read_bytes() == updated)
     print("PASS full and incremental transfers, cache eviction and rejection of changed inputs")
+
+
+def test_large(work):
+    # Cross the former cutoff on both sides. Touch one interior page per MiB.
+    old, new = work / "old", work / "new"
+    run = 16 * PAGE
+    body = b"A" * run
+    dirty = body[:PAGE] + b"B" * PAGE + body[2*PAGE:]
+    with old.open("wb") as a, new.open("wb") as b:
+        for f in (a, b):
+            f.write(struct.pack("<8sII", b"VMIASNAP", 2, 0))
+        for n in range(1024):
+            addr = struct.pack("<Q", n * run)
+            a.write(record(4, addr + body))
+            b.write(record(4, addr + (body if n % 16 else dirty)))
+    wire = io.BytesIO()
+    owner, sha = handoff.token(), handoff.digest(new)
+    with handoff.cached_cut(old, handoff.digest(old)) as base:
+        sent = handoff.transmit(new, wire, owner, sha, base)
+        check(64 * PAGE <= sent < 128 * PAGE)
+        check(wire.tell() - sent < 160)
+        wire.seek(0)
+        check(handoff.receive(wire, work / "large", base) == (owner, sha, sent))
+        check(not wire.read())
+
+    # Exercise high offset bits without writing a multi-GiB fixture.
+    offset = (1 << 32) + PAGE
+    with tempfile.TemporaryFile(dir=work) as sparse:
+        sparse.seek(offset)
+        sparse.write(body)
+        patch = struct.pack("<QQQ", run, offset + 1, run)
+        restored = io.BytesIO()
+        handoff.apply_delta(io.BytesIO(patch), len(patch), sparse, restored)
+        check(restored.getvalue() == body)
+    print("PASS large file-backed delta, partial raw runs and 64-bit offsets")
 
 
 class Stored:
@@ -108,3 +148,4 @@ if __name__ == "__main__":
     test(Path(sys.argv[1]).read_bytes())
     with tempfile.TemporaryDirectory() as directory:
         test_wire(Path(directory))
+        test_large(Path(directory))

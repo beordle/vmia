@@ -25,8 +25,12 @@ static void generate(uint64_t *out, size_t page, int dense, int changed) {
 
 int main(int argc, char **argv) {
     if (argc != 2) return 1;
-    int mib = atoi(argv[1]);
-    if (mib != 32 && mib != 128 && mib != 1024) return 2;
+    int dense = strcmp(argv[1], "1024") != 0;
+    int mib;
+    if (!strcmp(argv[1], "32")) mib = 32;
+    else if (!strcmp(argv[1], "128")) mib = 128;
+    else if (!dense || !strcmp(argv[1], "1024-dense")) mib = 1024;
+    else return 2;
     size_t pages = (size_t)mib * PER_MIB;
     unsigned char *data = mmap(NULL, pages * PAGE, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -44,16 +48,16 @@ int main(int argc, char **argv) {
         }
         for (size_t p = 0; p < pages; ++p) {
             uint64_t page[PAGE / sizeof(uint64_t)];
-            generate(page, p, mib != 1024, phase == 2);
+            generate(page, p, dense, phase == 2);
             unsigned char *at = data + p * PAGE;
             if (phase && memcmp(at, page, PAGE)) {
                 fprintf(stderr, "phase %d mismatch at page %zu\n", phase, p);
                 return 5;
             }
-            if (phase == 1 && p % PER_MIB == 17) generate(page, p, mib != 1024, 1);
+            if (phase == 1 && p % PER_MIB == 17) generate(page, p, dense, 1);
             if (!phase || (phase == 1 && p % PER_MIB == 17)) memcpy(at, page, PAGE);
         }
-        printf("phase %d %d MiB %zu pages\n", phase, mib, pages);
+        printf("phase %d %d MiB %zu pages %s\n", phase, mib, pages, dense ? "dense" : "repeated");
     }
     return munmap(data, pages * PAGE) != 0;
 }

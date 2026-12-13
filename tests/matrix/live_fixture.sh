@@ -39,7 +39,7 @@ if [ "$workloads" = true ]; then
     (cd "$out/native-build"; "$out/root/lib/ld-musl-x86_64.so.1" --library-path "$out/root/lib:$out/root/usr/lib" \
         "$out/root/usr/bin/node" "$out/root/live_build.mjs" "$src") >"$out/native-build.log"
     grep '^phase ' "$out/native-build.log" >"$out/build.expected"
-    for n in 32 128 1024; do
+    for n in 32 128 1024 1024-dense; do
         (cd "$out/native-memory"; "$out/root/usr/bin/live_memory" "$n") >"$out/memory-$n.expected"
     done
     cat "$out"/*.expected

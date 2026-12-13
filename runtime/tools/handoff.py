@@ -26,12 +26,16 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
-def digest(path):
+def stream_digest(stream):
     h = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            h.update(block)
+    for block in iter(lambda: stream.read(1 << 20), b""):
+        h.update(block)
     return h.hexdigest()
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return stream_digest(stream)
 
 
 def durable(path):
@@ -101,10 +105,8 @@ class Authority:
         row = self.db.execute("SELECT attempt,snapshot FROM receipt WHERE target=? AND phase='granted'",
                               (owner,)).fetchone()
         if row:
-            data = cached_cut(self.directory / (row["attempt"] + ".snap"), row["snapshot"])
-            if data:
-                return row["snapshot"], data
-        return "-", b""
+            return row["snapshot"], self.directory / (row["attempt"] + ".snap")
+        return "-", None
 
     def reserve(self, revision, attempt, endpoint):
         # Claim the revision before contacting the source. Even a second
@@ -211,117 +213,165 @@ def copy_cut(source, dest, length):
         length -= len(block)
 
 
-# Only the remote source and the authority share the last *granted* cut.
-# Compare stored runs, so neither end has to decompress or regenerate LZ4.
-# Bound both the temporary buffers and the number of references per delta.
-DELTA_LIMIT = 64 << 20
+# Only the source and the authority share the last granted cut. Keep offsets,
+# never snapshot contents, in the index and plan. Unindexed bytes stay literal.
 MAX_RUNS = 65536
-SPAN = struct.Struct("<II")  # base offset plus one (zero for literal), length
+TOTAL = struct.Struct("<Q")
+SPAN = struct.Struct("<QQ")  # base offset plus one (zero for literal), length
 
 
-def stored_runs(data):
-    def walk(pos, end, depth):
-        if depth > 2 or pos + 16 > end or data[pos:pos+16] != struct.pack("<8sII", b"VMIASNAP", 2, 0):
+def stored_runs(stream):
+    def walk(pos, end, depth, member):
+        if depth > 2 or pos + 16 > end:
+            return
+        stream.seek(pos)
+        if stream.read(16) != struct.pack("<8sII", b"VMIASNAP", 2, 0):
             return
         pos += 16
         while pos + 16 <= end:
-            kind, _, length = struct.unpack_from("<IIQ", data, pos)
+            stream.seek(pos)
+            kind, _, length = struct.unpack("<IIQ", stream.read(16))
             start = pos + 16
             pos = start + length
             if pos > end or not kind:
                 return
-            if kind in (16, 27):  # session member with pid prefix, cold stream
-                yield from walk(start + (4 if kind == 16 else 0), pos, depth + 1)
-            elif kind in (4, 22) and length > 64:  # raw or compressed page run
-                yield start, pos
-    yield from walk(0, len(data), 0)
+            if kind == 16 and length >= 4:  # session member
+                yield from walk(start + 4, pos, depth + 1, stream.read(4))
+            elif kind == 27:  # cold stream
+                yield from walk(start, pos, depth + 1, member)
+            elif kind in (4, 22) and 64 < length <= (1 << 20):
+                # Address and size only locate a candidate. Compare every byte.
+                yield (member, kind, stream.read(8), length), start
+    yield from walk(0, stream.seek(0, os.SEEK_END), 0, None)
 
 
-def make_delta(data, base):
-    if not base or not 0 < len(data) <= DELTA_LIMIT or len(base) > DELTA_LIMIT:
-        return None
+def matches(current, prior, raw):
+    if current == prior:
+        yield 0, len(current)
+    elif raw:
+        # A single changed page need not invalidate a whole raw run. The
+        # first eight bytes are the address. Keep LZ4 records indivisible.
+        begin = 8
+        for pos in range(8, len(current), 4096):
+            if current[pos:pos+4096] != prior[pos:pos+4096]:
+                if pos > begin:
+                    yield begin, pos - begin
+                begin = pos + 4096
+        if begin < len(current):
+            yield begin, len(current) - begin
+
+
+def make_delta(src, base, size):
     index = {}
-    for start, end in stored_runs(base):
-        if len(index) >= MAX_RUNS:
+    for key, start in stored_runs(base):
+        index.setdefault(key, start)
+        if len(index) == MAX_RUNS:
             break
-        index.setdefault(base[start:end], start)
-    patch = bytearray(struct.pack("<I", len(data)))
+    spans = []
     cursor = 0
-    for n, (start, end) in enumerate(stored_runs(data)):
-        if n >= MAX_RUNS:
+    encoded = TOTAL.size
+    for key, start in stored_runs(src):
+        if not index or len(spans) >= 2 * MAX_RUNS:
             break
-        offset = index.get(data[start:end])
+        offset = index.pop(key, None)  # use each base run at most once
         if offset is None:
             continue
-        patch.extend(SPAN.pack(0, start - cursor))
-        patch.extend(data[cursor:start])
-        patch.extend(SPAN.pack(offset + 1, end - start))
-        cursor = end
-    if not cursor or len(patch) + SPAN.size + len(data) - cursor >= len(data):
-        return None
-    if cursor < len(data):
-        patch.extend(SPAN.pack(0, len(data) - cursor))
-        patch.extend(data[cursor:])
-    return patch
+        src.seek(start)
+        base.seek(offset)
+        _, kind, _, length = key
+        for skip, count in matches(src.read(length), base.read(length), kind == 4):
+            if len(spans) >= 2 * MAX_RUNS:
+                break
+            gap = start + skip - cursor
+            if gap:
+                spans.append((0, gap))
+                encoded += SPAN.size + gap
+            spans.append((offset + skip + 1, count))
+            encoded += SPAN.size
+            cursor = start + skip + count
+    if cursor < size:
+        spans.append((0, size - cursor))
+        encoded += SPAN.size + size - cursor
+    return (encoded, spans) if encoded < size else (size, None)
 
 
-def apply_delta(patch, base, dest):
-    require(base and 4 < len(patch) <= DELTA_LIMIT, "missing base or invalid patch")
-    remaining, = struct.unpack_from("<I", patch)
-    require(len(patch) < remaining <= DELTA_LIMIT, "invalid reconstructed length")
-    pos = 4
-    while pos < len(patch):
-        require(pos + SPAN.size <= len(patch), "short span")
-        ref, length = SPAN.unpack_from(patch, pos)
-        pos += SPAN.size
+def read_record(stream, record):
+    data = stream.read(record.size)
+    require(len(data) == record.size, "short delta record")
+    return record.unpack(data)
+
+
+def apply_delta(stream, size, base, dest):
+    require(base is not None and size >= TOTAL.size, "missing base or invalid patch")
+    remaining, = read_record(stream, TOTAL)
+    available = base_size = base.seek(0, os.SEEK_END)
+    require(size < remaining < 1 << 63, "invalid reconstructed length")
+    size -= TOTAL.size
+    spans = 0
+    while size:
+        spans += 1
+        require(spans <= 2 * MAX_RUNS + 1 and size >= SPAN.size, "invalid span table")
+        ref, length = read_record(stream, SPAN)
+        size -= SPAN.size
         require(0 < length <= remaining, "invalid span length")
         if ref:
-            require(ref - 1 + length <= len(base), "invalid base offset")
-            dest.write(base[ref-1:ref-1+length])
+            require(ref - 1 + length <= base_size and length <= available, "invalid base reference")
+            available -= length
+            base.seek(ref - 1)
+            copy_cut(base, dest, length)
         else:
-            require(pos + length <= len(patch), "short literal")
-            dest.write(patch[pos:pos+length])
-            pos += length
+            require(length <= size, "short literal")
+            copy_cut(stream, dest, length)
+            size -= length
         remaining -= length
     require(not remaining, "short reconstructed snapshot")
 
 
+@contextlib.contextmanager
 def cached_cut(path, expected):
-    try:
-        if path and expected != "-" and 0 < path.stat().st_size <= DELTA_LIMIT:
-            with path.open("rb") as stream:
-                data = stream.read(DELTA_LIMIT + 1)
-            if len(data) <= DELTA_LIMIT and hashlib.sha256(data).hexdigest() == expected:
-                return data
-    except OSError:
-        pass  # A missing or evicted cache only changes the byte count.
-    return b""
+    with contextlib.ExitStack() as files:
+        base = None
+        if path and expected != "-":
+            try:
+                stream = files.enter_context(path.open("rb"))
+                if stream_digest(stream) == expected:
+                    base = stream
+            except OSError:
+                pass  # A missing or evicted cache only changes the byte count.
+        if base is None:
+            files.close()
+        yield base
 
 
-def transmit(path, stream, owner, sha, base=b""):
-    size = path.stat().st_size
-    patch = make_delta(path.read_bytes(), base) if base and size <= DELTA_LIMIT else None
-    if patch:
-        send(stream, f"{owner} {len(patch)} {sha} delta\n".encode())
-        send(stream, patch)
-        return len(patch)
-    send(stream, f"{owner} {size} {sha} full\n".encode())
+def transmit(path, stream, owner, sha, base=None):
     with path.open("rb") as src:
-        shutil.copyfileobj(src, stream, 1 << 20)
+        size = src.seek(0, os.SEEK_END)
+        encoded, spans = make_delta(src, base, size) if base is not None else (size, None)
+        mode = "delta64" if spans else "full"
+        send(stream, f"{owner} {encoded} {sha} {mode}\n".encode())
+        if spans:
+            stream.write(TOTAL.pack(size))
+            cursor = 0
+            for ref, length in spans:
+                stream.write(SPAN.pack(ref, length))
+                if not ref:
+                    src.seek(cursor)
+                    copy_cut(src, stream, length)
+                cursor += length
+        else:
+            src.seek(0)
+            copy_cut(src, stream, size)
     stream.flush()
-    return size
+    return encoded
 
 
-def receive(stream, path, base=b""):
+def receive(stream, path, base=None):
     owner, size, sha, mode = stream.readline(160).decode("ascii").split()
     size = int(size)
     require(owner.isalnum() and len(owner) == 25 and len(sha) == 64, "bad offer")
     with path.open("xb") as dest:
-        if mode == "delta":
-            require(base and 0 < size <= DELTA_LIMIT, "unexpected delta")
-            patch = stream.read(size)
-            require(len(patch) == size, "short delta")
-            apply_delta(patch, base, dest)
+        if mode == "delta64":
+            apply_delta(stream, size, base, dest)
         else:
             require(mode == "full", "unknown encoding")
             copy_cut(stream, dest, size)
@@ -413,10 +463,10 @@ def send_cut(inp, out, vmia, cache=None, timings=False):
     if not fields:
         return False
     owner = fields[0]
-    with agent_directory(None, owner) as work:
+    started = time.perf_counter_ns()
+    previous = cache / owner / "cut.snap" if cache else None
+    with agent_directory(None, owner) as work, cached_cut(previous, fields[1]) as base:
         path = work / "cut.snap"
-        started = time.perf_counter_ns()
-        base = cached_cut(cache / owner / "cut.snap", fields[1]) if cache else b""
         request = time.perf_counter_ns()
         with child([vmia, "snapshot", "--hold", owner, path]) as source:
             expect(source.stdout, b"FROZEN\n")
@@ -424,6 +474,8 @@ def send_cut(inp, out, vmia, cache=None, timings=False):
             sha = digest(path)
             hashed = time.perf_counter_ns()
             sent = transmit(path, out, owner, sha, base)
+            if base is not None:
+                base.close()  # Windows supervisor removes its cache on retirement.
             if timings:
                 print("handoff source", json.dumps({
                     "instance": owner, "request_ns": request, "frozen_ns": frozen,
@@ -549,19 +601,21 @@ def move(auth, args):
             source = children.enter_context(child(cmd)) if endpoint and not args.to else None
             target = children.enter_context(prepare(args, args.to, instance, path, head["pack"]))
             require(auth.receipt(attempt)["phase"] == "preparing", "transfer cancelled during preparation")
-            previous, base = auth.previous(owner) if endpoint else ("-", b"")
+            previous, prior = auth.previous(owner) if endpoint else ("-", None)
             received = 0
-            start = time.monotonic_ns()
-            if source is None:
-                source = children.enter_context(child(cmd))
-            if endpoint:
-                send(source.stdin, f"{owner} {previous}\n".encode())
-                sender, sha, received = receive(source.stdout, path, base)
-                del base
-                require(sender == owner, "wrong sender")
-            else:
-                expect(source.stdout, b"FROZEN\n")
-                sha = digest(path)
+            with cached_cut(prior, previous) as base:
+                start = time.monotonic_ns()
+                if source is None:
+                    source = children.enter_context(child(cmd))
+                if endpoint:
+                    if base is None:
+                        previous = "-"
+                    send(source.stdin, f"{owner} {previous}\n".encode())
+                    sender, sha, received = receive(source.stdout, path, base)
+                    require(sender == owner, "wrong sender")
+                else:
+                    expect(source.stdout, b"FROZEN\n")
+                    sha = digest(path)
             timing = dict(prepare=preparing, request=start, cut=time.monotonic_ns(),
                           received=received) if args.timings else None
             durable(path)
