@@ -22,6 +22,10 @@ SETTINGS_NO_CAMERA = {"General": 235, "Accessibility": 279, "Apple Intelligence 
                       "Screen Time": 528, "Passcode": 602}
 GENERAL_PRIVACY = {"About": 318, "Health Data": 393, "In-App Web Browsing": 437, "Photo Library": 482,
                    "Screen Capture": 526, "Local Capture": 570, "AutoFill & Passwords": 646, "Dictionary": 691}
+# One scroll in the reduced installation. About is behind the translucent
+# navigation bar. Keep the already visible rows as controls in the same frame.
+GENERAL_SCROLLED = {name: y - 263 for name, y in GENERAL_PRIVACY.items() if name != "About"}
+GENERAL_SCROLLED.update({"Fonts": 473, "Keyboard": 518, "Language & Region": 563, "VPN & Device Management": 637})
 
 
 @dataclass
@@ -99,6 +103,9 @@ def measure(data, name):
         compact = (ink(534, 488, 136, 22) < 30 and ink(534, 517, 136, 22) > 100
                    and ink(534, 591, 136, 22) > 100)
         page, slots = "Settings", SETTINGS_NO_CAMERA if compact else SETTINGS
+    elif (ink(615, 28, 50, 18) > 90 and ink(534, 584, 210, 24) < 30
+          and all(ink(534, y - 10, 210, 20) > 60 for y in GENERAL_SCROLLED.values())):
+        page, slots = "General (scrolled)", GENERAL_SCROLLED
     elif title < 100 and ink(501, 154, 79, 20) > 150 and ink(534, 349, 122, 24) > 120:
         page, slots = "General", GENERAL
     elif (title < 100 and ink(501, 154, 79, 20) > 150 and ink(534, 382, 136, 22) > 120
@@ -130,7 +137,8 @@ def difference(a, b):
     return sum(abs(x - y) > 32 for x, y in zip(a.pixels, b.pixels))
 
 
-def check(frames, require_icons=False, require_back_button=False, after_swipe=None, after_about=None):
+def check(frames, require_icons=False, require_back_button=False, after_swipe=None, after_about=None,
+          scrolled_general=None):
     root, general, back, general2, back2 = frames
     separation = difference(root, general)
     failures = []
@@ -138,10 +146,12 @@ def check(frames, require_icons=False, require_back_button=False, after_swipe=No
     def report_icons(step, frame):
         if frame.missing:
             print(f"  {step}: blank or low-detail icons: {', '.join(frame.missing)}")
-            if require_icons and frame.page == "Settings":
-                failures.append(f"{step}: {len(frame.missing)}/8 Settings icons lack detail")
+            if require_icons and frame.page in ("Settings", "General (scrolled)"):
+                count = 8 if frame.page == "Settings" else len(GENERAL_SCROLLED)
+                failures.append(f"{step}: {len(frame.missing)}/{count} {frame.page} icons lack detail")
         else:
-            print(f"  {step}: all eight icon slots have detail")
+            count = "eleven" if frame.page == "General (scrolled)" else "eight"
+            print(f"  {step}: all {count} icon slots have detail")
 
     for step, frame, page, reference in (("start", root, "Settings", root),
                                           ("open 1", general, "General", general),
@@ -165,6 +175,11 @@ def check(frames, require_icons=False, require_back_button=False, after_swipe=No
                 print(f"back {number}: Search disappeared but General remained")
     if general.page == general2.page == "General" and general.missing and not general2.missing:
         print("open 2: all General icons have detail after reopening")
+    if scrolled_general is not None:
+        if scrolled_general.page != "General (scrolled)":
+            failures.append("scroll: expected reduced General at the recorded scroll position")
+        else:
+            report_icons("scroll", scrolled_general)
     for number, recovery in (after_about or {}).items():
         failed = {1: back, 2: back2}[number]
         about, reopened, returned = recovery
@@ -360,7 +375,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("settings", "general", "back", "general2", "back2"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--require-icons", action="store_true", help="also reject blank Settings icon slots")
+    parser.add_argument("--require-icons", action="store_true", help="reject blank Settings or scrolled General icon slots")
+    parser.add_argument("--scrolled-general", type=Path, help="check an additional reduced General frame scrolled 263 px")
     parser.add_argument("--require-back-button", action="store_true", help="also reject blank back button areas")
     parser.add_argument("--after-swipe", type=Path,
                         help="optional separate capture after a failed second tap and a left-edge swipe")
@@ -383,6 +399,7 @@ if __name__ == "__main__":
                 if number not in ("1", "2") or int(number) in recoveries:
                     parser.error("--after-about expects round 1 or 2 once each")
                 recoveries[int(number)] = [capture(Path(path), Path(folder) / "recovery.bmp") for path in files]
-            check(frames, args.require_icons, args.require_back_button, swiped, recoveries)
+            scrolled = capture(args.scrolled_general, Path(folder) / "scroll.bmp") if args.scrolled_general else None
+            check(frames, args.require_icons, args.require_back_button, swiped, recoveries, scrolled)
         except (OSError, ValueError) as error:
             parser.error(str(error))

@@ -125,7 +125,7 @@ class GeneralDispatchTest(unittest.TestCase):
 
 
 def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False, search=False, reduced=False,
-          about=False):
+          about=False, scrolled=False):
     # Minimal BMP with marks in the title and label regions. No Apple assets
     # or simulator installation required. Coordinates are viewer pixels.
     pixels = bytearray(b"\xff" * (1280 * 720 * 3))
@@ -149,7 +149,14 @@ def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False
             for dy in range(-7, 8):
                 x = 510 - abs(dy) if button == "right" else 501 + abs(dy)
                 mark(x, 36 + dy, 3, 1)
-    if about:
+    if scrolled:
+        mark(620, 30, 39, 10)
+        for y in (130, 175, 219, 264, 308, 383, 428, 473, 518, 563, 637):
+            mark(536, y - 4, 75, 9)
+            mark(500, y - 11, 23, 23, 224)
+            if icons is True or (icons == "mixed" and y < 500):
+                mark(504, y - 6, 12, 12, 64)
+    elif about:
         mark(621, 31, 32, 8)
         for y in (96, 139, 184, 231, 271):
             mark(504, y, 70, 10)
@@ -206,6 +213,23 @@ class SettingsNavigationTest(unittest.TestCase):
         self.assertEqual(len(root.missing), 8)
         self.assertNotIn("Camera", root.missing)
         self.assertIn("Passcode", root.missing)
+
+    def test_general_scroll_checks_newly_visible_rows_in_the_same_frame(self):
+        mixed = frame(True, scrolled=True, icons="mixed", button="scrolled")
+        self.assertEqual(mixed.page, "General (scrolled)")
+        self.assertEqual(mixed.missing, ["Keyboard", "Language & Region", "VPN & Device Management"])
+        self.assertFalse(mixed.back_detail)
+        self.compare(scrolled_general=mixed)
+        with self.assertRaisesRegex(ValueError, "scroll: 3/11"):
+            self.compare(scrolled_general=mixed, require_icons=True)
+        self.compare(scrolled_general=frame(True, scrolled=True, bottom_up=True), require_icons=True)
+
+    def test_general_scroll_does_not_accept_unscrolled_or_replace_a_failed_return(self):
+        with self.assertRaisesRegex(ValueError, "scroll: expected"):
+            self.compare(scrolled_general=self.general)
+        self.frames[-1] = self.general
+        with self.assertRaisesRegex(ValueError, "back 2: expected Settings"):
+            self.compare(scrolled_general=frame(True, scrolled=True))
 
     def test_two_returns(self):
         self.compare(require_icons=True, require_back_button=True)
