@@ -95,6 +95,7 @@ core/tty/line.c
 core/tty/pty.c
 core/event/epoll.c
 core/mm/mm.c
+core/mm/placement.c
 core/task/image.c
 core/instance/object.c
 core/ipc/sysvipc.c
@@ -234,6 +235,7 @@ core/mm/guest_paged.c
 core/mm/guest_paged_apart.c
 core/mm/guest_window.c
 core/mm/mm.c
+core/mm/placement.c
 core/snapshot/lazy.c
 core/util/debug_options.c
 

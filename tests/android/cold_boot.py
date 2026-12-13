@@ -48,6 +48,18 @@ def process_start_timeouts(guest):
     return list(incidents.values())
 
 
+def guest_health(tags, guest):
+    crashes = Counter({tag: count for tag, count in tags.items()
+                       if tag.endswith(("_crash", "_watchdog"))})
+    # Logcat may contain the only surviving evidence if DropBox was rate limited.
+    for marker in ("am_crash", "FATAL EXCEPTION", "WATCHDOG KILLING SYSTEM PROCESS", "Fatal signal"):
+        count = len(re.findall(r"\b" + marker + r"\b", guest))
+        if count:
+            crashes[marker] = count
+    return dict(crashes=crashes, dead_system=guest.count("DeadSystemException"),
+                anr=anr_evidence(tags, guest), process_start_timeouts=process_start_timeouts(guest))
+
+
 def sample(vm, state, out, n):
     path = state / "boot.vmtrace"
     if not path.is_file():
@@ -120,10 +132,10 @@ def attempt(args, out):
         for event in json.loads(read(f))["events"]:
             limits[event["source"], event["seq"]] = event["resource"]
     waits = sorted(out.glob("waits-*.json"))
+    health = guest_health(tags, guest)
     result.update(before=before, after=after, ce=read(state / "ce-available"), dropbox=tags,
                   successful_reads=success, queries=len(reads), limits=Counter(limits.values()),
-                  dead_system=guest.count("DeadSystemException"), samples=len(waits),
-                  anr=anr_evidence(tags, guest), process_start_timeouts=process_start_timeouts(guest))
+                  samples=len(waits), **health)
     if waits:
         info = json.loads(read(waits[-1]))["metadata"]
         result["trace"] = info
@@ -132,7 +144,7 @@ def attempt(args, out):
     result["passed"] = bool(child.returncode == 0 and before and before == after and result["ce"] == "true"
                             and len(success) >= 2 and reads[-1].endswith(" status=0 sys.boot_completed=1")
                             and success[-1] - success[0] >= args.stable_seconds
-                            and waits and not limits and not result["dead_system"] and not result["anr"])
+                            and waits and not limits and not any(health.values()))
     return result
 
 

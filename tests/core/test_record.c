@@ -11,6 +11,11 @@ static Instance instance = {.record = &log_area};
 static KernelProcess process = {.pid = 9, .instance = &instance};
 static KernelTask task = {.tid = 9, .process = &process};
 
+static void on_signal(void *ctx, uint32_t events) {
+    (void)ctx;
+    (void)events;
+}
+
 int main(void) {
     log_area.full = 1;
     log_area.filter_tid = 8;
@@ -58,6 +63,45 @@ int main(void) {
         CHECK_EQ(state->event.entered, entered);
         CHECK_EQ(state->event.call, 1);
     }
+    // Duplicate notifications retain the first publisher. Never leak
+    // another session's identity or overwrite a live Binder dependency.
+    KernelThreadBlocker *blocker = &task.park.blocker;
+    kernel_blocker_init_callback(blocker, on_signal, NULL);
+    record_producer = (RecordProducer){.session = log_area.session, .identity = 123, .pid = 4, .tid = 5};
+    kernel_blocker_signal(blocker, 1);
+    record_producer.identity = 456;
+    kernel_blocker_signal(blocker, 2);
+    head = s->next;
+    record_step(&task, REC_READY, REC_IO);
+    CHECK_EQ(s->next, head + 2);
+    const RecordEvent *source = &s->slots[head % RECORD_CAPACITY].event;
+    CHECK_EQ(source->kind, REC_WAKE_SOURCE);
+    CHECK_EQ(source->object, 123);
+    CHECK_EQ(source->peer_tid, 5);
+    CHECK_EQ(state->event.transaction, 42);
+    kernel_blocker_reset(blocker);
+    ++record_producer.session;
+    kernel_blocker_signal(blocker, 1);
+    head = s->next;
+    record_step(&task, REC_READY, REC_IO);
+    CHECK_EQ(s->next, head + 1);
+    record_producer = (RecordProducer){0};
+    kernel_blocker_destroy(blocker);
+    log_area.full = 0;
+    head = s->next;
+    record_mapping(&task, 65536, 41, 1, 0);
+    record_mapping(&task, 16384, 29, 0, 1);
+    CHECK_EQ(s->next, head);
+    record_slice(&task, 1, REC_SLICE_PARK, 0);
+    const RecordEvent *map = &s->slots[head % RECORD_CAPACITY].event;
+    CHECK_EQ(map->kind, REC_MAPPING);
+    CHECK_EQ(map->mapping.calls, 2);
+    CHECK_EQ(map->mapping.bytes, 16384);
+    CHECK_EQ(map->mapping.elapsed_ns, 70);
+    CHECK_EQ(map->flags, 1);
+    CHECK_EQ(map->code, 0);
+    CHECK_EQ(state->event.transaction, 42);
+    log_area.full = 1;
     for (unsigned i = 0; i < RECORD_CAPACITY; ++i) record_emit(&task.record, &state->event);
     CHECK(s->next > RECORD_CAPACITY);
     CHECK_EQ(state->event.transaction, 42);

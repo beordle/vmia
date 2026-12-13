@@ -149,6 +149,7 @@ typedef struct KernelSchedThread {
     struct KernelSched *sched;
     struct KernelSchedThread *next, *prev;
     struct KernelSchedThread *passive_next, **passive_link;
+    struct KernelSchedThread *native_next, **native_link;
 } KernelSchedThread;
 
 // The worker runs `thread` for one slice: where it was preempted, or its parked call again (the
@@ -166,7 +167,8 @@ typedef struct KernelSched {
     KernelSchedThread *running_list;             // threads currently executing on workers
     KernelSchedThread *waiting[64]; // process hash, matched against signal_events
     _Atomic uint64_t signals_pending;
-    KernelSchedThread *passive; // words, native descriptors and uninstrumented waits
+    KernelSchedThread *passive; // words and uninstrumented waits
+    KernelSchedThread *native_waits; // visited only by the host poller
     KernelSchedTimer *timers;                    // the time queue, earliest first
     KernelSchedWatch *watches;                   // the word watches
     size_t threads;

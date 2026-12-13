@@ -22,9 +22,26 @@ static void expect_fault(volatile unsigned char *p) {
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
 }
 
+// A free page hint following a private mapping must not send a large shared
+// allocation to the top of the address space just because they share a granule.
+static void low_shared_hint(size_t page) {
+    unsigned char *base = (void *)(uintptr_t)0x50000000;
+    const size_t length = 64 * 1024 * 1024;
+    int rw = PROT_READ | PROT_WRITE;
+    assert(mmap(base, page, rw, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == base);
+    base[0] = 37;
+    unsigned char *p = mmap(base + page, length, rw, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert((uintptr_t)p == (uintptr_t)base + 65536);
+    p[0] = 11;
+    p[length - 1] = 13;
+    assert(base[0] == 37 && p[0] == 11 && p[length - 1] == 13);
+    assert(munmap(p, length) == 0 && munmap(base, page) == 0);
+}
+
 int main(int argc, char **argv) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE), size = 256 * 1024;
     assert(argc == 2 && page == strtoul(argv[1], NULL, 10));
+    low_shared_hint(page);
     int fd = open("/pages", O_RDONLY);
     assert(fd >= 0 && (page == 4096 || page == 16384));
     unsigned char *reserve = mmap(NULL, size * 2, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

@@ -115,7 +115,13 @@ static void push_waiting_locked(KernelSched *sched, KernelSchedThread *thread) {
     if (*head) (*head)->prev = thread;
     *head = thread;
     const KernelPark *park = &thread->task->park;
-    if (thread->state == KERNEL_THREAD_HELD || park->wait_word || park->native_count ||
+    if (thread->state == KERNEL_THREAD_PARKED && park->native_count) {
+        thread->native_link = &sched->native_waits;
+        thread->native_next = sched->native_waits;
+        if (thread->native_next) thread->native_next->native_link = &thread->native_next;
+        sched->native_waits = thread;
+    }
+    if (thread->state == KERNEL_THREAD_HELD || park->wait_word ||
         (process->sched != sched && process->mn_sched != sched) ||
         (park->ready && park->blocker.wake_cb != kernel_sched_blocker_ready)) {
         thread->passive_link = &sched->passive;
@@ -320,6 +326,12 @@ static void check_wait_locked(KernelSched *sched, KernelSchedThread *thread) {
     if (!reason) return;
     if (thread->task->record.log) record_step(thread->task, REC_READY, reason);
     unlink_thread(&sched->waiting[signal_slot(thread->task->process)], NULL, thread);
+    if (thread->native_link) {
+        *thread->native_link = thread->native_next;
+        if (thread->native_next) thread->native_next->native_link = thread->native_link;
+        thread->native_link = NULL;
+        thread->native_next = NULL;
+    }
     if (thread->passive_link) {
         *thread->passive_link = thread->passive_next;
         if (thread->passive_next) thread->passive_next->passive_link = thread->passive_link;
@@ -364,14 +376,26 @@ static void wake_ready_locked(KernelSched *sched) {
     }
     for (KernelSchedThread *thread = sched->passive, *next; thread; thread = next) {
         next = thread->passive_next;
-        if (!sched->poller_active) thread->polled = 0;
         check_wait_locked(sched, thread);
     }
 }
 
+// While the host borrows a native array its owner cannot resume, even
+// on timeout or signal. Recheck those owners once when the borrow ends.
+static void finish_poll_locked(KernelSched *sched) {
+    sched->poller_active = 0;
+    for (KernelSchedThread *thread = sched->native_waits, *next; thread; thread = next) {
+        next = thread->native_next;
+        if (!thread->polled) continue;
+        thread->polled = 0;
+        check_wait_locked(sched, thread);
+    }
+    wake_ready_locked(sched);
+}
+
 static const KernelSchedNative *collect_natives_locked(KernelSched *sched, size_t *count) {
     size_t used = 0;
-    for (KernelSchedThread *thread = sched->passive; thread; thread = thread->passive_next) {
+    for (KernelSchedThread *thread = sched->native_waits; thread; thread = thread->native_next) {
         KernelPark *park = &thread->task->park;
         if (thread->state != KERNEL_THREAD_PARKED || !park->native_count) continue;
         if (used == sched->native_capacity) {
@@ -529,7 +553,15 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     int account = sched->host && sched->host->cpu_worker;
     thread->slice_reason = 0;
     if (account) kernel_cpu_slice_begin(task, sched->host->cpu_worker());
-    KernelSliceEnd end = sched->run(sched->run_context, thread);
+    KernelSliceEnd end;
+    if (task->record.log || record_producer.identity) {
+        RecordProducer previous = record_producer;
+        const RecordEvent *e = &task->record.current;
+        record_producer = task->record.log ?
+            (RecordProducer){task->record.log->session, e->identity, e->pid, e->tid} : (RecordProducer){0};
+        end = sched->run(sched->run_context, thread);
+        record_producer = previous;
+    } else end = sched->run(sched->run_context, thread);
     if (account && end != KERNEL_SLICE_GONE) {
         uint64_t cpu_ns = kernel_cpu_slice_end(task);
         if (task->record.log) {
@@ -598,8 +630,7 @@ static void poll_if_free(KernelSched *sched, int64_t deadline_ns) {
     sched->host->idle(sched->host->context, natives, count, deadline_ns);
 
     kernel_mutex_lock(&sched->lock);
-    sched->poller_active = 0;
-    wake_ready_locked(sched);
+    finish_poll_locked(sched);
     if (sched->runnable || !sched->threads) kernel_cond_broadcast(&sched->wakeup);
     kernel_mutex_unlock(&sched->lock);
 }
@@ -645,8 +676,7 @@ void kernel_sched_run_worker(KernelSched *sched, uint32_t worker_id) {
             sched->host->idle(sched->host->context, natives, count, deadline);
 
             kernel_mutex_lock(&sched->lock);
-            sched->poller_active = 0;
-            wake_ready_locked(sched);
+            finish_poll_locked(sched);
             if (sched->runnable || !sched->threads) kernel_cond_broadcast(&sched->wakeup);
             kernel_mutex_unlock(&sched->lock);
             continue;

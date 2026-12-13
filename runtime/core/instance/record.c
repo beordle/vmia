@@ -7,6 +7,37 @@
 #include <stddef.h>
 #include <string.h>
 
+_Thread_local RecordProducer record_producer;
+
+static void flush_mapping(TaskRecording *r) {
+    if (!r->map_calls) return;
+    RecordEvent e = r->current;
+    e.kind = REC_MAPPING;
+    e.time = host_clock_monotonic_ns();
+    e.mapping.calls = r->map_calls;
+    e.mapping.bytes = r->map_bytes;
+    e.mapping.elapsed_ns = r->map_ns;
+    e.code = r->map_batches;
+    e.flags = r->map_failures;
+    e.peer_pid = e.peer_tid = e.reason = e.resource = 0;
+    e.result = 0;
+    record_emit(r, &e);
+    r->map_calls = r->map_bytes = r->map_ns = 0;
+    r->map_failures = r->map_batches = 0;
+}
+
+void record_mapping(KernelTask *task, uint64_t bytes, uint64_t elapsed_ns, int batch, int success) {
+    TaskRecording *r = &task->record;
+    if (!r->log) return;
+    ++r->map_calls;
+    r->map_ns += elapsed_ns;
+    if (success) {
+        r->map_bytes += bytes;
+        r->map_batches += batch != 0;
+    } else ++r->map_failures;
+    if (r->log->full) flush_mapping(r);
+}
+
 static uint64_t process_identity(KernelTask *task, uint64_t identity) {
     if (task->process->pid == task->tid) return identity;
     KernelProcessTable *table = task->process->instance->processes;
@@ -35,6 +66,7 @@ void record_bind(KernelTask *task, uint64_t identity) {
 void record_end(KernelTask *task) {
     TaskRecording *r = &task->record;
     if (!r->log) return;
+    flush_mapping(r);
     record_step(task, REC_EXIT, 0);
     if (r->state) __atomic_store_n(&r->state->owner, 0, __ATOMIC_RELEASE);
     *r = (TaskRecording){0};
@@ -88,6 +120,17 @@ void record_return(KernelTask *task, int64_t result, int exiting) {
     record_update(r, 0);
 }
 
+// Full tracing only. Read the worker counter around the engine call,
+// excluding record publication. Absence of a sample is not zero CPU.
+static int worker_sample(KernelTask *task, uint64_t *ns) {
+    const Host *host = task->process->host;
+    uint64_t user, system;
+    if (!task->cpu_worker || !host || !host->thread || !host->thread->cpu_time ||
+        host->thread->cpu_time(task, &user, &system)) return 0;
+    *ns = user + system;
+    return 1;
+}
+
 void record_step(KernelTask *task, RecordKind kind, int64_t value) {
     TaskRecording *r = &task->record;
     if (!r->log) return;
@@ -111,6 +154,20 @@ void record_step(KernelTask *task, RecordKind kind, int64_t value) {
         break;
     case REC_READY:
         e->reason = (unsigned)value;
+        if (value == REC_IO) {
+            const KernelThreadBlocker *b = &task->park.blocker;
+            if (b->producer.identity && b->producer.session == r->log->session) {
+                RecordEvent source = *e;
+                source.kind = REC_WAKE_SOURCE;
+                source.peer_pid = b->producer.pid;
+                source.peer_tid = b->producer.tid;
+                source.object = b->producer.identity;
+                source.transaction = source.parent = 0;
+                source.since = b->published_ns;
+                source.code = source.flags = source.resource = 0;
+                record_emit(r, &source);
+            }
+        }
         // The history interval ends here. Live state and REC_RUN instead
         // measure time queued for dispatch, starting at this transition.
         record_emit(r, e);
@@ -121,7 +178,27 @@ void record_step(KernelTask *task, RecordKind kind, int64_t value) {
         e->reason = 0;
         e->since = e->time;
         break;
+    case REC_HV:
+        record_update(r, 1);
+        if (r->dispatch && task->cpu_sliced) {
+            if (!worker_sample(task, &r->engine_cpu_start)) r->engine_invalid = 1;
+            r->engine_start = host_clock_monotonic_ns();
+        }
+        return;
+    case REC_HV_EXIT:
+        if (r->engine_start) {
+            uint64_t used;
+            if (!worker_sample(task, &used) || used < r->engine_cpu_start) r->engine_invalid = 1;
+            else r->engine_cpu_ns += used - r->engine_cpu_start;
+            r->engine_ns += e->time - r->engine_start;
+            r->engine_start = 0;
+            ++r->engine_entries;
+        }
+        break;
     case REC_RUN:
+        r->engine_entries = r->engine_invalid = 0;
+        r->engine_start = r->engine_cpu_ns = r->engine_ns = 0;
+        r->dispatch_calls = r->calls;
         r->dispatch = e->time;
         r->queue_ns = e->since && e->time >= e->since ? e->time - e->since : 0;
         r->sync_start = r->sync_ns = 0;
@@ -139,7 +216,20 @@ void record_step(KernelTask *task, RecordKind kind, int64_t value) {
 void record_slice(KernelTask *task, uint64_t cpu_ns, unsigned outcome, unsigned depth) {
     TaskRecording *r = &task->record;
     if (!r->log || !r->dispatch) return;
+    flush_mapping(r);
     RecordEvent e = r->current;
+    if (r->engine_entries) {
+        e.kind = REC_EXECUTION;
+        e.time = host_clock_monotonic_ns();
+        e.execution.wall_ns = r->engine_ns;
+        e.execution.cpu_ns = r->engine_cpu_ns;
+        e.execution.total_cpu_ns = cpu_ns;
+        e.code = r->engine_entries;
+        e.flags = r->engine_invalid || r->engine_cpu_ns > cpu_ns;
+        e.peer_pid = e.peer_tid = e.reason = e.resource = 0;
+        e.result = 0;
+        record_emit(r, &e);
+    }
     e.kind = REC_SLICE;
     e.time = host_clock_monotonic_ns();
     e.since = r->dispatch;
@@ -149,7 +239,7 @@ void record_slice(KernelTask *task, uint64_t cpu_ns, unsigned outcome, unsigned 
     e.code = outcome;
     e.flags = depth;
     e.peer_pid = e.peer_tid = e.reason = e.resource = 0;
-    e.result = 0;
+    e.result = (int64_t)(r->calls - r->dispatch_calls);
     record_emit(r, &e);
     r->dispatch = 0;
 }

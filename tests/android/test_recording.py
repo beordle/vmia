@@ -26,7 +26,7 @@ def check(vm, tmp):
         return json.loads(cli("trace", kind, path, *args, "--json"))
 
     for program in ("devices", "record_wait", "boot_kernel", "timerfd_cancel_on_set", "hv_sched_wake",
-                    "hv_poll_local"):
+                    "hv_poll_local", "hv_map_range"):
         base = here.parent / "elf-runtime/fixtures" if program.startswith(("timerfd", "hv_")) else here
         subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", "-O2", "-UNDEBUG", "-Wall",
                         "-Wextra", "-Werror", base / (program + ".c"), "-o", root / program], check=True)
@@ -41,6 +41,40 @@ def check(vm, tmp):
     ready = [e for e in timeline["events"] if e["event"] == "sched.ready" and e["syscall"] == "pselect6"]
     assert ready and ready[-1]["reason"] == "timer" and len(ready) <= 2, ready
     assert all(e["duration_ns"] > 0 for e in ready)
+    # Keep both participants in one small, unwrapped full recording.
+    pair = tmp / "pair.vmtrace"
+    cli(*run, "--debug", "hv-vcpus=1", "--record", pair, "--record-full", "/hv_sched_wake", "0", "8")
+    events = query("timeline", pair)
+    assert not any(events["metadata"][k] for k in ("lost", "gaps", "overwritten"))
+    summary = summarize(events, query("waits", pair))
+    assert summary["scheduling"]["with_producer"] and summary["longest_queue"]
+    assert sum(edge["count"] for edge in summary["wake_edges"]) == summary["scheduling"]["with_producer"]
+    assert any(e["event"] == "sched.slice" and e["syscalls"] for e in events["events"])
+    participants = {e["identity"]: e["tid"] for e in events["events"] if e["event"] == "task.start"}
+    for e in events["events"]:
+        if e["event"] == "sched.wake":
+            assert participants[e["waker_identity"]] == e["peer_tid"] != e["tid"]
+        if e["event"] == "sched.execution":
+            assert e["entries"] > 0 and e["engine_wall_ns"] > 0
+    assert summary["latency"]["sched.engine_cpu"]["count"] > 0
+    for page in ("4k", "16k"):
+        mapped = tmp / f"map-{page}.vmtrace"
+        opts = ["--debug", "aarch64-4k"] if page == "4k" else []
+        cli("run", "--engine", "hv", *opts, "--root", str(root) + ":immutable",
+            "--record", mapped, "/hv_map_range")
+        events = query("timeline", mapped)
+        assert not any(events["metadata"][k] for k in ("lost", "gaps", "overwritten"))
+        summary = summarize(events, query("waits", mapped))
+        totals = summary["mapping"]
+        assert totals["batches"] > 0 and not totals["failures"], totals
+        assert totals["map_bytes"] >= 32 << 20 and totals["map_ns"] > 0
+        assert totals["map_calls"] < totals["map_bytes"] // 16384
+        assert [e["args"] for e in query("export", mapped, "--kind", "memory.map")["traceEvents"]] == [
+            e for e in events["events"] if e["event"] == "memory.map"]
+    # Shared pipe closure races with the scheduler borrowing the socket
+    # poll array. All mixed poll owners must resume and see EOF.
+    for slots in ("1", "4"):
+        cli(*run, "--debug", "hv-vcpus=" + slots, "/hv_sched_wake", "32", "64", "native")
     # Pipe traffic must not wake the unrelated gate reader every round.
     # Track a single sleeper so shard wrap cannot hide a broadcast storm.
     for slots in ("1", "4"):
