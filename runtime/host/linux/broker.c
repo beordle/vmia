@@ -2013,6 +2013,10 @@ void linux_broker_start(KernelInstanceShared *shared, const KernelProcessTableHo
     kernel_broker_set_egress(&role, egress, &dial_host);
     broker.deny_net = egress && strcmp(egress, "deny") == 0;
     raise_file_limit();
+    // The broker creates files, directories and FIFOs for every member, with the mode core made
+    // from the guest's umask: the host's own (the caller's, 022 as a rule) must not mask it again.
+    // Set before the first fork, so that the first process starts with it too, as a worker does.
+    umask(0);
     // Host orphans of the instance come to the broker, which keeps them its descendants.
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) fail("cannot be the subreaper");
     // Once for the instance: every process of it is forked from here and inherits the filter.
