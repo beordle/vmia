@@ -1,5 +1,5 @@
 // Splitting a mapping in another thread must not invalidate the unchanged
-// pages used for kevent64 buffers and getentropy output.
+// pages used for kevent64, local Mach receives and getentropy output.
 #include <errno.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -39,6 +39,16 @@ int main(void) {
     while (!atomic_load(&changes)) usleep(100);
     int initial = atomic_load(&changes);
     for (int i = 0; i < 2048; ++i) {
+        mach_msg_header_t send = {.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MAKE_SEND, 0),
+                                  .msgh_size = sizeof(send), .msgh_remote_port = port, .msgh_id = i + 1};
+        struct { mach_msg_header_t header; mach_msg_trailer_t trailer; } received = {0};
+        mach_msg_return_t kr = mach_msg(&send, MACH_SEND_MSG, sizeof(send), 0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+        if (!kr) kr = mach_msg(&received.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(received), port, 0,
+                               MACH_PORT_NULL);
+        if (kr || received.header.msgh_id != i + 1 || received.trailer.msgh_trailer_size != sizeof(received.trailer)) {
+            fprintf(stderr, "local Mach message %d failed (kr %#x)\n", i, kr);
+            return 1;
+        }
         unsigned char bytes[8];
         if (getentropy(bytes, sizeof(bytes))) {
             perror("getentropy on stack");

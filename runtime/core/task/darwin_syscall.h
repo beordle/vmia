@@ -173,6 +173,7 @@ enum {
     DARWIN_SERVICE_FLAG_WRITABLE_MEM = 1u << 0, // memory entries returned by this service may map RW
     DARWIN_SERVICE_FLAG_GRAPHICS = 1u << 1,     // graphics-capable external service
     DARWIN_SERVICE_FLAG_CONNECTIONS = 1u << 2,  // accepts a new connection receive right
+    DARWIN_SERVICE_FLAG_NOTIFY = 1u << 3,       // host notification center, separate shared memory namespace
 };
 
 typedef struct {

@@ -179,6 +179,7 @@ tests/elf-runtime/fixtures/darwin_sha256.c I
 runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
 tests/elf-runtime/fixtures/darwin_iokit_child.c I
 tests/elf-runtime/fixtures/darwin_shm_child.c I
+tests/elf-runtime/fixtures/darwin_notify_child.c I
 tests/elf-runtime/darwin_boot_storage.sh I
 tests/elf-runtime/fixtures/darwin_disk_description.c I
 tests/elf-runtime/darwin_finder_paths.sh I
@@ -245,6 +246,7 @@ runtime/host/darwin/gpu_*           BGI
 runtime/host/darwin/instance_shared.* BGI
 runtime/host/darwin/instance_jobs.*  BGI
 runtime/host/darwin/instance.*       BGI
+runtime/host/darwin/guest_primitives.* BGI
 runtime/host/darwin/*               BG
 runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
@@ -1006,12 +1008,16 @@ check_I() {
                 fail I "Darwin POSIX shared memory"
                 return
             fi
+            if ! sh "$runtime/../tests/elf-runtime/darwin_abi_smoke.sh" "$darwin_vm" "$out/I.notify" notify; then
+                fail I "Darwin notification check tokens and Mach port delivery"
+                return
+            fi
             if ! python3 "$runtime/../tests/android/test_recording.py" "$darwin_vm"; then
                 fail I "VMIA recording on HV"
                 return
             fi
         else
-            printf '%s\n' '    Darwin shared memory and HV recording tests skipped (need zig)'
+            printf '%s\n' '    Darwin shared memory, notification and HV recording tests skipped (need zig)'
         fi
         if ! python3 -B "$runtime/../tests/elf-runtime/test_darwin_hid_click.py" "$darwin_vm"; then
             fail I "Darwin viewer click delivery"

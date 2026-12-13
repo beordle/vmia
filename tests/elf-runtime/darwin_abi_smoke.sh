@@ -137,6 +137,18 @@ notify)
         grep -Eq "vmia darwin-service $kind .*kr=0.* wall_ns=[0-9]+ cpu_ns=[0-9]+" "$log" ||
             { echo "missing service timing for $kind" >&2; exit 1; }
     done
+    # Check what this OS actually requested. Do not assume a fixed libnotify message ID or QoS.
+    awk '
+        /vmia darwin-service lookup com[.]apple[.]system[.]notification_center -> kr=0 port=/ {
+            sub(/^.* port=/, "ep=")
+            notify = $0
+        }
+        /vmia darwin-service rpc / && notify && index($0, notify " ") {
+            ++calls
+            if (!/ qos_requested=0 qos_forwarded=0$/ && !/ qos_requested=1 qos_forwarded=1$/) bad = 1
+        }
+        END { exit (!calls || bad) }
+    ' "$log" || { echo "missing or mismatched notification QoS flags" >&2; exit 1; }
     ;;
 screens)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_screens_child.c" -framework CoreGraphics \
