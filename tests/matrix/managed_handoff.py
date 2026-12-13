@@ -84,7 +84,9 @@ def exercise(work, vmia, pack):
             stack.callback(lambda: proc.kill() if proc.poll() is None else None)
             return proc
 
-        source = launch([*script, "run", *base, "--", "/usr/bin/counter", "--fork", "--shared-image"])
+        # Keep both processes alive through all rejection and race checks.
+        # A fixed number of ticks can expire before the return on a busy host.
+        source = launch([*script, "run", *base, "--", "/usr/bin/counter", "--fork", "--shared-image", "--soak"])
         require(source.stdout.readline() == b"tick 1\n", "source did not start")
         # A target that cannot prepare must not interrupt the running source.
         changed = work / "wrong.pack"
@@ -123,13 +125,21 @@ def exercise(work, vmia, pack):
         auth.check(1, "active")
         # Move the very same guest back via the endpoint's send operation.
         back = launch([*script, "move", *base, "--revision", "1", "--timings"], stderr=subprocess.PIPE)
+        returned = back.stdout.readline().strip()
+        if not returned:
+            raise RuntimeError(f"return failed before output: {back.stderr.read()!r}")
+        require(returned.startswith(b"tick "), "returned guest did not continue")
+        home = auth.check(2, "active")
+        subprocess.run([vmia, "exec", home["owner"], "/usr/bin/counter", "--finish"], env=env,
+                       check=True, timeout=15)
         middle = [first, *target.stdout.read().splitlines()]
-        suffix = back.stdout.read().splitlines()
         statuses = target.wait(timeout=30), back.wait(timeout=30)
+        suffix = [returned, *back.stdout.read().splitlines()]
         diagnostics = back.stderr.read().decode(errors="replace")
         require(statuses == (0, 0), f"round trip failed {statuses}: {diagnostics} {prefix} {middle} {suffix}")
-        ticks = [f"tick {i}".encode() for i in range(1, 13)] + [b"DONE"]
-        require(suffix and prefix + middle + suffix == ticks, f"counter discontinuity {prefix} {middle} {suffix}")
+        lines = prefix + middle + suffix
+        ticks = [f"tick {i}".encode() for i in range(1, len(lines))] + [b"DONE"]
+        require(lines == ticks, f"counter discontinuity {prefix} {middle} {suffix}")
         require(auth.check(2, "finished")["endpoint"] == "", "wrong endpoint after return")
         reports = [json.loads(row[len("handoff timing "):]) for row in diagnostics.splitlines()
                    if row.startswith("handoff timing ")]
