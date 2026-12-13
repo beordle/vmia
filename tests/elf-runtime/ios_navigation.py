@@ -257,6 +257,17 @@ def touch_description(events):
     return f", backboardd[{pid}] contact {(micros(up) - micros(down)) / 1000:.3f} ms in region {hit[1]}"
 
 
+def dispatch_policy(records):
+    """Keep the system gesture state change separate from the two window deliveries."""
+    kinds = [kind for _, kind in records]
+    if kinds not in (["allow", "window"] * 2, ["allow", "window"] * 2 + ["gesture"]):
+        return ""
+    if any(a[0] > b[0] for a, b in zip(records, records[1:])):
+        return ""
+    suffix = ", then a suppressed gesture state change" if kinds[-1] == "gesture" else ""
+    return ", UIKit allowed both dispatches" + suffix
+
+
 def general_dispatch(lines, start, end):
     """Trace one isolated tap in a same-day interval, excluding the next action."""
     begin, stop = time.fromisoformat(start), time.fromisoformat(end)
@@ -268,6 +279,7 @@ def general_dispatch(lines, start, end):
     appeared = first_dispatch = None
     proxies = {}
     windows = []
+    policy = []
     touch = []
     selection = ""
     state = "no exit callback observed"
@@ -317,6 +329,14 @@ def general_dispatch(lines, start, end):
               and "selectionWillChangeFrom:to:)): 'Optional(general)' → 'nil'" in message):
             selection = ", selection will clear"
         elif at >= begin and category == "EventDispatch":
+            if active and pid == active[0] and message.startswith("Evaluating dispatch of UIEvent:"):
+                flags = re.search(r"; type: 0; subtype: 0; backing type: 11; shouldSend: ([01]); "
+                                  r"ignoreInteractionEvents: ([01]), systemGestureStateChange: ([01])"
+                                  r"(?=\s|$|\d{4}-\d\d-\d\d )", message)
+                # Another timestamp can immediately follow a complete record.
+                kind = {("1", "0", "0"): "allow", ("0", "0", "1"): "gesture"}.get(
+                    flags.groups() if flags else None, "unknown")
+                policy.append((at, kind))
             target = re.match(r"Sending UIEvent type: 0; subtype: 0; to window: <UIWindow: (0x[0-9a-fA-F]+)>", message)
             if target:
                 if not windows:
@@ -324,12 +344,14 @@ def general_dispatch(lines, start, end):
                 elif at < first_dispatch:
                     raise ValueError("out-of-order window dispatches")
                 windows.append((pid, target[1]))
+                policy.append((at, "window"))
     if not active or windows != [active, active]:
         raise ValueError("expected exactly two dispatches to the visible General window")
     proxy = proxies.get(active[0])
     elapsed = (micros(first_dispatch) - micros(appeared)) / 1000000
     return (f"Preferences[{active[0]}] window {active[1]}: two dispatches, {state}{selection}"
             + f", first dispatch {elapsed:.3f} s after viewDidAppear"
+            + dispatch_policy(policy)
             + touch_description(touch)
             + (proxy.describe() if proxy else ""))
 

@@ -13,15 +13,26 @@ from ios_icon_agent import check_icon_agent, check_registration, check_row_readb
 from ios_navigation import decode, viewer_patch
 
 
-def build_metal(client, auto_device, *, remote=False):
+def build_metal(client, auto_device, *, remote=False, swift_icons=False):
     source = Path(__file__).with_name("fixtures") / "ios_metal.m"
-    subprocess.run(["xcrun", "--sdk", "iphonesimulator", "clang", "-O2", "-Wall", "-Wextra",
-                    f"-DVMIA_TEST_EARLY_METAL={int(auto_device)}", f"-DVMIA_TEST_REMOTE_METAL={int(remote)}",
-                    "-Werror", "-fobjc-arc",
-                    "-target", "arm64-apple-ios18.0-simulator", source,
-                    "-framework", "Foundation", "-framework", "Metal", "-framework", "UIKit", "-framework", "CoreImage",
-                    "-framework", "CoreGraphics", "-framework", "IOSurface",
-                    "-framework", "UniformTypeIdentifiers", "-o", client], check=True)
+    sdk = ["xcrun", "--sdk", "iphonesimulator"]
+    target = ["-target", "arm64-apple-ios18.0-simulator"]
+    objc = [*sdk, "clang", "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", *target,
+            f"-DVMIA_TEST_EARLY_METAL={int(auto_device)}", f"-DVMIA_TEST_REMOTE_METAL={int(remote)}",
+            f"-DVMIA_TEST_SWIFT_ICONS={int(swift_icons)}", source]
+    link = ["-framework", "Foundation", "-framework", "Metal", "-framework", "UIKit", "-framework", "CoreImage",
+            "-framework", "CoreGraphics", "-framework", "IOSurface", "-framework", "UniformTypeIdentifiers", "-o", client]
+    if not swift_icons:
+        subprocess.run(objc + link, check=True)
+        return
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        swift = [*sdk, "swiftc", *target]
+        subprocess.run([*swift, "-O", "-warnings-as-errors", "-parse-as-library", "-c",
+                        source.with_name("ios_metal_async.swift"), "-emit-objc-header-path", tmp / "ios_metal_async.h",
+                        "-o", tmp / "async.o"], check=True)
+        subprocess.run([*objc, "-I", tmp, "-c", "-o", tmp / "client.o"], check=True)
+        subprocess.run([*swift, tmp / "client.o", tmp / "async.o", *link], check=True)
 
 
 def simulator_mounts(vm, runtime, root, auto_device):
@@ -74,7 +85,8 @@ def check_frames(screenshot, sfb):
 
 def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first=False,
           auto_device=False, hid_only=False, icon_agent=False, registered_icons=False, cross_process_icons=False,
-          async_icons=False):
+          async_icons=False, swift_icons=False):
+    async_icons = async_icons or swift_icons
     env = dict(os.environ, VMIA_HOME=str(work), VMIA_DARWIN_HOST_GPU="0")
     udid = str(uuid.uuid4()).upper()
     # Let boot-ios discover the installed runtime and generate its plists. --debug
@@ -137,7 +149,7 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
     # under memory pressure. Each case exits as soon as its checks finish.
     startup_timeout = 240
     if remote_metal:
-        build_metal(clients / "ios-metal", auto_device, remote=True)
+        build_metal(clients / "ios-metal", auto_device, remote=True, swift_icons=swift_icons)
         # Use the remote IOSurface service through launchd in both modes.
         report = work / "icon-first.log"
         arguments = ["/Tests/ios-metal", "--auto-device" if auto_device else f"{root}/VMIA/VMIASimMetal.dylib"]
@@ -191,7 +203,9 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
                 raise RuntimeError(f"expected one icon cache index, found {len(indices)}")
             check_settings_cache(indices[0].parent)
             check_row_readback(indices[0].parent, work / "rows.raw")
-            if async_icons:
+            if swift_icons:
+                print("iOS Metal: both cold icon callbacks matched the cache inside the Swift MainActor transaction")
+            elif async_icons:
                 print("iOS Metal: both cold icon callbacks delivered the cached Settings pixels to the main queue")
             else:
                 print("iOS Metal: the writer, existing client and fresh client matched both cached Settings icons")
@@ -378,12 +392,14 @@ if __name__ == "__main__":
                       help="compare Settings row images in the writer, an existing client and a fresh client")
     mode.add_argument("--async-icons", action="store_true",
                       help="compare cold Settings icon completion results against both cached images")
+    mode.add_argument("--swift-async-icons", action="store_true",
+                      help="receive the same cold callbacks through a Swift continuation and MainActor transaction")
     mode.add_argument("--remote-metal", action="store_true", help="test IconServices with the IOSurface service")
     mode.add_argument("--metal-only", action="store_true", help="test CoreUI rendering without starting a viewer")
     parser.add_argument("--icon-first", action="store_true", help="load IconServices first and draw icons before UIKit")
     parser.add_argument("--auto-device", action="store_true", help="request the guest Metal driver during +load")
     args = parser.parse_args()
-    if args.cross_process_icons or args.async_icons:
+    if args.cross_process_icons or args.async_icons or args.swift_async_icons:
         args.registered_icons = True
     if args.registered_icons:
         args.icon_agent = True
@@ -401,4 +417,4 @@ if __name__ == "__main__":
             check(binary, Path(directory), args.cache.resolve() if args.cache else None,
                   args.metal_only, args.remote_metal, args.icon_first, args.auto_device, args.hid_only, args.icon_agent,
                   registered_icons=args.registered_icons, cross_process_icons=args.cross_process_icons,
-                  async_icons=args.async_icons)
+                  async_icons=args.async_icons, swift_icons=args.swift_async_icons)

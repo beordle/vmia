@@ -28,6 +28,20 @@ class GeneralDispatchTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "out-of-order"):
             self.report([self.appear, self.trace[2], self.trace[1]])
 
+    def test_gesture_state_change_does_not_cancel_two_window_dispatches(self):
+        decision = (self.event.split("Sending UIEvent")[0] + "Evaluating dispatch of UIEvent: 0x7; "
+                    "type: 0; subtype: 0; backing type: 11; shouldSend: 1; ignoreInteractionEvents: 0, "
+                    "systemGestureStateChange: 0")
+        gesture = decision.replace(".300", ".400").replace("shouldSend: 1", "shouldSend: 0")[:-1] + "1"
+        trace = [self.appear, decision + "2026-12-13 14:15:02.310+0800 Other[9:1]", self.event,
+                 decision.replace(".300", ".360"), self.trace[2]]
+        self.assertIn("UIKit allowed both dispatches, then a suppressed gesture", self.report(trace + [gesture]))
+        self.assertIn("UIKit allowed both dispatches", self.report(trace))
+        for bad in (decision[:-1], decision.replace("ignoreInteractionEvents: 0", "ignoreInteractionEvents: 1"),
+                    decision.replace("[7:7]", "[8:8]"), gesture, decision.replace(".300", ".500")):
+            with self.subTest(bad=bad):
+                self.assertNotIn("UIKit allowed", self.report([self.appear, bad] + trace[2:]))
+
     def bridge(self, *messages):
         prefix = "2026-12-13 14:15:00.050+0800 Preferences[7:7] [View Controller Bridge] "
         return [prefix + message for message in messages]

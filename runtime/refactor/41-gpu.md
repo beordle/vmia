@@ -675,3 +675,35 @@ macOS 和模拟器驱动均已编译链接。测试未执行 Apple 私有基类�
 都不能证明单个图标视图已更新。本轮新驱动的两次桌面测试均因其他虚拟机
 负载增长触发保护，第一次设置进程已启动，第二次尚未进入首页。重启设置的
 对照仅通过离线用例，尚无同一次桌面启动的完整两进程记录。
+
+### 7.26 首页图标从回调到视图状态的交付
+
+离线核对 23B86 arm64 模拟器的 `_IconServices_SwiftUI`。按绑定表确认 Swift
+调用，按 `__objc_selrefs` 确认 Objective-C 选择器。以下地址为该文件的
+未滑动地址，不能套用到其他版本。
+
+- 同步取得非占位且含 CGImage 的图像后，0x6028 进入 `withTransaction`。
+  占位图分支创建任务，0x6b24 通过 `withCheckedContinuation` 等待图像。
+  全局队列上的请求调用 `getImageForImageDescriptor:completion:`，回调在
+  0x71bc 调用 `resume(returning:)`。
+- 0x6b88 切回执行器，随后检查空对象、占位标志和 CGImage。成功路径在
+  0x6c48 进入事务。同步和异步成功路径分别经过 0x9330 和 0x95d4，汇入
+  0x734c。0x74fc 创建 SwiftUI.Image，0x7554 写入 SwiftUI.State。
+- 两条成功路径有不同的调试消息 `returning iconImage` 和
+  `returning updateIconImage`。0x7404 检查是否启用 debug 日志。旧桌面记录
+  未捕获这两条消息，不能据此判定任务没恢复。即使记录到消息，记录位置
+  也早于状态写入，且单条消息不能识别具体的列表行。
+
+第 7.19 和 7.24 节通过的取图测试都记录了图标服务的 `layer data size zero`。
+因此这行日志单独出现不足以解释首页的灰块。应分别检查缓存位图、任务恢复、
+视图状态和屏幕更新。
+
+新增 `ios_framebuffer.py --swift-async-icons`，沿用第 7.20 节同一套冷读、
+超时、像素和缓存检查，用 Swift 任务等待回调，在 MainActor 上的
+`withTransaction` 中交付原对象。与 `--async-icons` 分开运行，每次均须从
+占位图开始。若只有 Swift 路径超时，先区分有没有进入图像回调，再核对任务
+恢复。若两种都通过，仍要检查真实视图是否持有对应的状态和收到更新。
+
+检查 I 在 macOS 上以普通对象、空值和同步回复三种情况检查线程和对象身份。
+三项宿主检查通过。模拟器的 Swift 客户端仅编译链接，未启动来宾。该用例
+没有挂载真实视图，也没有模拟视图消失时的任务取消或验证最终画面。

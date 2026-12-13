@@ -176,6 +176,7 @@ tests/elf-runtime/test_ios_icon_agent.py I
 tests/elf-runtime/test_darwin_hid_click.py I
 tests/elf-runtime/fixtures/ios_framebuffer.* I
 tests/elf-runtime/fixtures/ios_metal.m I
+tests/elf-runtime/fixtures/ios_metal_async.swift I
 runtime/guest/darwin/VMIAMetal/*    I
 tests/elf-runtime/fixtures/darwin_gpu_proxy.m I
 tests/elf-runtime/fixtures/darwin_metal_schedule.m I
@@ -1111,6 +1112,12 @@ check_I() {
         fi
         if ! python3 -B "$runtime/../tests/elf-runtime/test_darwin_hid_click.py" "$darwin_vm"; then
             fail I "Darwin viewer click delivery"
+            return
+        fi
+        if ! xcrun swiftc -parse-as-library -O -warnings-as-errors \
+                "$runtime/../tests/elf-runtime/fixtures/ios_metal_async.swift" -o "$out/I.icon-continuation" ||
+           ! "$out/I.icon-continuation"; then
+            fail I "Swift icon continuation delivery"
             return
         fi
         if ! python3 -B "$runtime/../tests/elf-runtime/test_ios_icon_agent.py"; then

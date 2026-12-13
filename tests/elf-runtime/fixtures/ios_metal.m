@@ -15,6 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if VMIA_TEST_SWIFT_ICONS
+#import "ios_metal_async.h"
+#endif
+
 @protocol ShapeEffects
 + (CIContext *)sharedCIContext;
 @end
@@ -248,18 +252,30 @@ static int check_async_rows(NSString *file) {
         __block id<SymbolImage> result = nil;
         __block BOOL finished = NO;
         NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            @autoreleasepool {
-                [icon getImageForImageDescriptor:desc completion:^(id<SymbolImage> image) {
-                    fprintf(stderr, "Async %s: callback %s after %.3fs\n", name.UTF8String,
-                            image ? object_getClassName(image) : "nil", NSProcessInfo.processInfo.systemUptime - start);
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        result = image;
-                        finished = YES;
-                    });
-                }];
-            }
+        void (^request)(void (^)(NSObject *)) = ^(void (^deliver)(NSObject *)) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool {
+                    [icon getImageForImageDescriptor:desc completion:^(id<SymbolImage> image) {
+                        fprintf(stderr, "Async %s: callback %s after %.3fs\n", name.UTF8String,
+                                image ? object_getClassName(image) : "nil", NSProcessInfo.processInfo.systemUptime - start);
+                        deliver((NSObject *)image);
+                    }];
+                }
+            });
+        };
+        void (^receive)(NSObject *) = ^(NSObject *image) {
+            if (![NSThread isMainThread]) abort();
+            result = (id<SymbolImage>)image;
+            finished = YES;
+        };
+#if VMIA_TEST_SWIFT_ICONS
+        fprintf(stderr, "Async %s: starting Swift MainActor task\n", name.UTF8String);
+        [VMIAIconContinuation load:request completion:receive];
+#else
+        request(^(NSObject *image) {
+            dispatch_async(dispatch_get_main_queue(), ^{ receive(image); });
         });
+#endif
         // Pump the main queue even when the completion runs synchronously on
         // the worker. A nil reply and a timeout must remain distinguishable.
         while (!finished && NSProcessInfo.processInfo.systemUptime - start < 30)
