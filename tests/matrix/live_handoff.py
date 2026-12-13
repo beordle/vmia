@@ -1,0 +1,302 @@
+"""Cross-host acceptance. TLS connects only the two jobs in one workflow attempt.
+
+Windows dials out. Each connection carries one fixed handoff operation, never
+a command line. The Linux controller remains the only owner of the journal.
+"""
+import contextlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import shlex
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+PUBLIC = Path("public").absolute()
+PACK = PUBLIC / "guest.pack"
+TOOL = PUBLIC / "handoff.py"
+
+
+def check(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def identity(side, directory, openssl):
+    home = Path(directory)
+    dest = home / "public" if side == "linux" else home
+    os.umask(0o077)
+    subprocess.run([openssl, "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                    "-x509", "-nodes", "-days", "1", "-subj", "/CN=vmia-" + side,
+                    "-addext", "subjectAltName=DNS:vmia-" + side, "-keyout", home / "key.pem",
+                    "-out", dest / (side + ".crt")], check=True)
+    if side == "linux":
+        addresses = subprocess.check_output(["hostname", "-I"], text=True).split()
+        private = [ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+        host = next(a for a in addresses if any(ipaddress.ip_address(a) in net for net in private))
+        with socket.socket() as listener:
+            listener.bind((host, 0))
+            (dest / "address.json").write_text(json.dumps(listener.getsockname()))
+
+
+def tls(server):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if server else ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_verify_locations(str(PUBLIC / ("windows.crt" if server else "linux.crt")))
+    ctx.load_cert_chain(str(PUBLIC / "linux.crt" if server else "windows.crt"), "key.pem")
+    return ctx
+
+
+@contextlib.contextmanager
+def accept():
+    context = tls(True)
+    with socket.socket() as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(address())
+        server.listen(1)
+        server.settimeout(90)
+        conn, _ = server.accept()
+    with conn:
+        conn.settimeout(120)
+        with context.wrap_socket(conn, server_side=True) as secured:
+            with secured.makefile("rwb") as stream:
+                yield stream
+
+
+def address():
+    return tuple(json.loads((PUBLIC / "address.json").read_text()))
+
+
+def send(stream, data):
+    stream.write(data)
+    stream.flush()
+
+
+def relay(src, dst):
+    import handoff
+    header = src.readline(160)
+    _, size, _ = header.split()
+    send(dst, header)
+    handoff.copy_cut(src, dst, int(size))
+    dst.flush()
+
+
+def endpoint(action):
+    # Invoked via handoff.py --to. Forward only the protocol's known messages.
+    src, dst = sys.stdin.buffer, sys.stdout.buffer
+    with accept() as peer:
+        if action == "stop":
+            send(peer, b"stop\n")
+            check(peer.readline() == b"STOPPED\n", "endpoint did not stop")
+            return 0
+        if action == "send":
+            send(peer, b"send\n")
+            send(peer, src.readline(32))
+            relay(peer, dst)
+            if src.read(1) != b"C":
+                return 1
+            send(peer, b"C")
+            check(peer.readline() == b"RETIRED\n", "lost retirement response")
+            return 0
+        check(action == "receive", "unsupported request")
+        mode = Path("mode").read_text()
+        send(peer, (mode + "\n").encode())
+        relay(src, peer)
+        check(peer.readline() == b"READY\n", "Windows restore failed")
+        if mode == "drop":
+            return 1  # lose this connection while all destination threads are parked
+        send(dst, b"READY\n")
+        if src.read(1) != b"G":
+            return 1
+        send(peer, b"G")
+        while True:
+            length, = struct.unpack("!i", peer.read(4))
+            if length <= 0:
+                return -length
+            check(length <= 65536, "oversized output")
+            data = peer.read(length)
+            check(len(data) == length, "truncated output")
+            send(dst, data)
+
+
+def serve(peer, mode):
+    import handoff
+    cmd = [sys.executable, TOOL, "send" if mode == "send" else "receive", "--vmia", PUBLIC / "vmia.exe"]
+    if mode != "send":
+        cmd += ["--root", PACK]
+        if mode == "lazy":
+            cmd.append("--lazy")
+    with handoff.child(cmd) as worker:
+        if mode == "send":
+            send(worker.stdin, peer.readline(32))
+            relay(worker.stdout, peer)
+            if peer.read(1) == b"C":
+                handoff.retire(worker)
+                send(peer, b"RETIRED\n")
+            return
+        relay(peer, worker.stdin)
+        handoff.expect(worker.stdout, b"READY\n")
+        if mode == "crash":
+            worker.kill()
+            worker.wait(timeout=10)
+            check(not worker.stdout.read(), "standby emitted guest output before crash")
+            print("Windows: target agent killed before grant", flush=True)
+            return
+        send(peer, b"READY\n")
+        if peer.read(1) != b"G":
+            worker.stdin.close()
+            check(worker.wait(timeout=15) and not worker.stdout.read(), "disconnected target ran")
+            print("Windows: disconnected standby discarded", flush=True)
+            return
+        send(worker.stdin, b"G")
+        worker.stdin.close()
+        while True:
+            data = worker.stdout.read1(65536)
+            if not data:
+                break
+            send(peer, struct.pack("!i", len(data)) + data)
+        status = worker.wait(timeout=15)
+        send(peer, struct.pack("!i", -int(status != 0)))
+
+
+def windows():
+    ctx = tls(False)
+    errors = []
+    workers = []
+
+    def session(sock, mode):
+        try:
+            with sock, sock.makefile("rwb") as stream:
+                serve(stream, mode)
+        except Exception as exc:
+            traceback.print_exc()
+            errors.append(str(exc))
+
+    os.environ["VMIA_HOME"] = str(Path("state").absolute())
+    deadline = time.monotonic() + 540
+    while time.monotonic() < deadline:
+        try:
+            raw = socket.create_connection(address(), timeout=4)
+        except OSError:
+            time.sleep(0.1)
+            continue
+        raw.settimeout(120)
+        sock = ctx.wrap_socket(raw, server_hostname="vmia-linux")
+        with sock.makefile("rb", buffering=0) as stream:
+            # Read only the operation, leaving the offer for the connection worker.
+            mode = stream.readline(24).decode().strip()
+        check(mode in ("stop", "send", "crash", "drop", "eager", "lazy"), "unknown operation")
+        print("Windows endpoint", mode, flush=True)
+        if mode == "stop":
+            for worker in workers:
+                worker.join(15)
+                check(not worker.is_alive(), "agent did not exit")
+            with sock:
+                sock.sendall(b"STOPPED\n")
+            check(not errors, errors)
+            return
+        thread = threading.Thread(target=session, args=(sock, mode), daemon=True)
+        thread.start()
+        workers.append(thread)
+    raise RuntimeError("no more controller requests")
+
+
+def exercise(root, program, mode, failovers):
+    import handoff
+    store = root / "ledger"
+    base = ["--store", store, "--vmia", Path("linux/vmia").absolute(), "--root", PACK]
+    tool = [sys.executable, TOOL]
+    wrapper = root / "endpoint"
+    wrapper.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "endpoint"]) +
+                       ' "$1"\n')
+    wrapper.chmod(0o700)
+    move = [*tool, "move", *base, "--revision", "0", "--to", wrapper]
+    env = dict(os.environ, VMIA_HOME=str(root / "home"))
+
+    with contextlib.ExitStack() as stack:
+        def launch(cmd):
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=env)
+            stack.enter_context(p)
+            stack.callback(lambda: p.kill() if p.poll() is None else None)
+            return p
+
+        def line(p):
+            data = p.stdout.readline()
+            check(data, f"guest stopped early (exit={p.poll()})")
+            return data.strip()
+
+        src = launch([*tool, "run", *base, "--cpu", "x86-64-v2", "--", *program])
+        log = [line(src)]
+        authority = handoff.Authority(store)
+        for failure in failovers:
+            Path("mode").write_text(failure)
+            failed = subprocess.run(move, env=env, stdout=subprocess.PIPE, timeout=110)
+            check(failed.returncode and not failed.stdout, "unexpected grant")
+            authority.check(0, "active")
+            log.append(line(src))
+            print(f"{failure}: source continued at {log[-1].decode()}", flush=True)
+
+        def transfer(before, cmd, label):
+            log.append(line(before))
+            start = time.monotonic()
+            after = launch(cmd)
+            check(before.wait(timeout=110) == 0, "source did not retire")
+            extra = before.stdout.read().splitlines()
+            log.extend(extra)
+            first = line(after)
+            elapsed = time.monotonic() - start
+            log.append(first)
+            print(f"{label}: request to first output {elapsed*1000:.0f} ms, "
+                  f"{(log[-2], first)}, extra source writes={len(extra)}", flush=True)
+            return after
+
+        Path("mode").write_text(mode)
+        mid = transfer(src, move, "Linux -> Windows")
+        authority.check(1, "active")
+        back = [*tool, "move", *base, "--revision", "1"]
+        if mode == "eager":
+            back.append("--lazy")
+        dst = transfer(mid, back, "Windows -> Linux")
+        log.extend(dst.stdout.read().splitlines())
+        check(dst.wait(timeout=30) == 0, "return failed")
+        authority.check(2, "finished")
+        check(log == [str(i).encode() for i in range(1, 61)] + [b"VERIFIED"], log)
+        print("PASS", program, "60 ordered durable writes, revisions 0->1->2", flush=True)
+
+
+def test():
+    cases = [(["/usr/bin/python3", "-B", "/live_writer.py"], "lazy", ["drop", "crash"]),
+             (["/usr/bin/node", "/live_writer.js"], "eager", [])]
+    failures = []
+    try:
+        for program, mode, faults in cases:
+            print("Live handoff", program, mode, flush=True)
+            try:
+                with tempfile.TemporaryDirectory(dir="/tmp") as work:
+                    exercise(Path(work), program, mode, faults)
+            except Exception:
+                traceback.print_exc()
+                failures.append(program)
+    finally:
+        endpoint("stop")
+    check(not failures, failures)
+
+
+if __name__ == "__main__":
+    action = sys.argv[1]
+    if action == "identity":
+        identity(*sys.argv[2:])
+    elif action == "windows":
+        windows()
+    elif action == "endpoint":
+        sys.exit(endpoint(sys.argv[2]))
+    elif action == "test":
+        test()
