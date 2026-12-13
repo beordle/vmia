@@ -13,6 +13,7 @@
 #include "host/win32/errno_map.h"
 #include "../../core/fs/kernfs.h"
 #include "core/fs/tmpfs.h"
+#include "core/fs/imagefs.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
@@ -120,6 +121,13 @@ static DWORD WINAPI checkpoint_member(void *argument) {
     (void)argument;
     KernelTask task = {.process = participant->process};
     kernel_current = &task;
+    // Restorers start serially. Let them all reach READY before scanning
+    // the pack. A concurrent local cut can always send literal pages.
+    KernelImageFs *image = task.process->instance->root_image;
+    if (image && image->pinned && image->has_snapshot_identity) {
+        while (phase() == WIN_CHECKPOINT_RESTORE) Sleep(1);
+        kernel_imagefs_index_pages(image);
+    }
     for (;;) {
         if (phase() != WIN_CHECKPOINT_FREEZE) { Sleep(10); continue; }
         unsigned slot = 0;

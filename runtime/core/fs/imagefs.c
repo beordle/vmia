@@ -765,7 +765,6 @@ void kernel_imagefs_index_pages(KernelImageFs *fs) {
     while (slots < fs->size / IMAGE_PAGE * 2 && slots < MAX_PAGE_SLOTS) slots *= 2;
     fs->page_offsets = calloc(slots, sizeof(size_t));
     if (!fs->page_offsets) return;
-    fs->page_slots = slots;
     // Bound indexing work even for images with overlapping file records.
     size_t budget = slots / 2;
     for (size_t i = 0; i < fs->count && budget; ++i) {
@@ -782,13 +781,16 @@ void kernel_imagefs_index_pages(KernelImageFs *fs) {
             }
         }
     }
+    atomic_store_explicit(&fs->page_slots, slots, memory_order_release);
 }
 
 size_t kernel_imagefs_match_page(const KernelImageFs *fs, const void *data, size_t size) {
-    if (!fs || !fs->pinned || !fs->page_slots || size != IMAGE_PAGE) return 0;
+    if (!fs || !fs->pinned || size != IMAGE_PAGE) return 0;
+    size_t slots = atomic_load_explicit(&fs->page_slots, memory_order_acquire);
+    if (!slots) return 0;
     size_t h = page_hash(data);
     for (size_t k = 0; k < PAGE_PROBES; ++k) {
-        size_t at = fs->page_offsets[(h + k) & (fs->page_slots - 1)];
+        size_t at = fs->page_offsets[(h + k) & (slots - 1)];
         if (!at || !memcmp(fs->source.bytes + at, data, size)) return at;
     }
     return 0;

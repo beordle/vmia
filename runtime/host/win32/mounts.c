@@ -141,6 +141,9 @@ const char *windows_mounts_mount(WindowsMounts *mounts, KernelFiles *files, Gues
                                         kernel_imagefs_root(&himg->image)};
         } else {
             if (open_pack(mounts, &plan.root)) return "invalid read-only Linux rootfs pack";
+            // A standby inherits the launcher's verified identity. Only a future
+            // capture needs the reverse page index, not restoration.
+            plan.defer_page_index = mounts->image.has_snapshot_identity;
         }
         plan.root_flags = KERNEL_MOUNT_READ_ONLY;
         if (mounts->rootfs_upper) {
