@@ -1537,6 +1537,24 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
                     call->command, (unsigned long long)call->first_scalar, call->status);
         }
     }
+    unsigned backlog_lines = 0;
+    if (process->instance && process->instance->channels)
+        for (size_t pg = 0; pg < DARWIN_PORT_PAGES && backlog_lines < 64; ++pg) {
+            const DarwinPort *page = process->darwin.port_pages[pg];
+            if (!page) continue;
+            for (size_t i = 0; i < DARWIN_PORT_PAGE && backlog_lines < 64; ++i) {
+                const DarwinPort *port = &page[i];
+                if (!port->channel || port->channel_owner != process->pid) continue;
+                uint32_t queued = 0;
+                kernel_channel_debug_info(process->instance->channels, port->channel,
+                                          NULL, NULL, NULL, &queued, NULL);
+                if (queued < 3) continue;
+                dprintf(fd, "  MACH_RECEIVE_BACKLOG name=%#x ch=%u q=%u local=%u limit=%u sets=%u waiting=%u\n",
+                        port->name, port->channel, queued, port->message_count,
+                        port->queue_limit, port->sets, port->receivers != NULL);
+                ++backlog_lines;
+            }
+        }
     for (int hi = 0; hi < 2; ++hi) {
         uint64_t qa = process->darwin.hid_queues[hi].queue_addr;
         uint32_t wp = process->darwin.hid_queues[hi].wake_port;
@@ -1603,6 +1621,19 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
                             }
                             dprintf(fd, "    MSG id=%#x(%u) remote=%#x ch=%u peer_pid=%d st=%u rin=%u rown=%d q=%u so=%d lch=%u lm=%u lq=%u lso=%d b=%#x local=%#x bits=%#x size=%u\n",
                                     hdr[5], hdr[5], hdr[2], ch, peer_pid, cst, rin, rown, q, so, lch, lmsgs, lq, lso, hdr[0], hdr[3], hdr[0], hdr[1]);
+                            uint32_t carrier = rin;
+                            for (unsigned depth = 0; carrier && depth < 4; ++depth) {
+                                uint32_t next = 0, state = 0, queued = 0;
+                                int32_t owner = 0, send_once = 0;
+                                kernel_channel_debug_info(process->instance->channels, carrier,
+                                                          &state, &next, &owner, &queued, &send_once);
+                                dprintf(fd, "    RECEIVE_CARRIER depth=%u ch=%u peer_pid=%d st=%u rin=%u rown=%d q=%u so=%d\n",
+                                        depth + 1, carrier,
+                                        kernel_channel_receiver_pid(process->instance->channels, carrier),
+                                        state, next, owner, queued, send_once);
+                                if (next == carrier || next == ch) break;
+                                carrier = next;
+                            }
                         } else {
                             dprintf(fd, "    MSG id=%#x(%u) remote=%#x ch=%u peer_pid=%d local=%#x bits=%#x size=%u\n",
                                     hdr[5], hdr[5], hdr[2], ch, peer_pid, hdr[3], hdr[0], hdr[1]);
@@ -1631,6 +1662,29 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
                     t->tid, dt->self_port, (unsigned long long)dt->workloop, dt->event_manager,
                     darwin_syscall_name(dt->trace_syscall), (long long)dt->trace_syscall,
                     (unsigned long long)dt->trace_pc);
+        }
+        if ((dt->trace_syscall == 515 || dt->trace_syscall == 544) && dt->trace_arg1 >= 0x10000) {
+            uint32_t word = 0;
+            if (!guest_copy_in(process->memory, dt->trace_arg1, &word, sizeof(word))) {
+                uint32_t owner = word | 3u;
+                const DarwinPort *port = NULL;
+                for (size_t pg = 0; pg < DARWIN_PORT_PAGES && !port; ++pg) {
+                    const DarwinPort *page = process->darwin.port_pages[pg];
+                    if (!page) continue;
+                    for (size_t i = 0; i < DARWIN_PORT_PAGE; ++i)
+                        if (page[i].name == owner) { port = &page[i]; break; }
+                }
+                int owner_tid = 0;
+                for (KernelTask *candidate = process->tasks; candidate; candidate = candidate->next_task)
+                    if (candidate->darwin.self_port == owner ||
+                        (owner == DARWIN_THREAD_SELF && candidate->tid == process->pid && !candidate->exiting)) {
+                        owner_tid = candidate->tid;
+                        break;
+                    }
+                dprintf(fd, "    ULOCK_STATE addr=%#llx value=%#x owner=%#x kind=%u owner_tid=%d self=%#x\n",
+                        (unsigned long long)dt->trace_arg1, word, owner, port ? port->kind : 0,
+                        owner_tid, dt->self_port);
+            }
         }
         if (dt->trace_syscall != 368 || !dt->trace_in_syscall)
             dump_darwin_trace_ring(dt, fd, 8);
