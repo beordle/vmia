@@ -12,6 +12,7 @@
 #include "core/task/sys_cred.h"
 #include "core/fd/sys_file.h"
 #include "core/task/sys_process.h"
+#include "core/task/clock.h"
 #include "core/task/sys_task.h"
 #include "core/host_sync.h"
 
@@ -86,13 +87,23 @@ typedef struct {
     uint32_t pad3;
 } LinuxSysinfo64;
 
-int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
+int64_t sysinfo_guest(KernelTask *task, uint64_t address) {
+    const GuestMemory *memory = task->process->memory;
     LinuxSysinfo64 info = {0};
-    info.uptime = 3600;
-    info.totalram = UINT64_C(16) * 1024 * 1024 * 1024;
-    info.freeram  = UINT64_C(8)  * 1024 * 1024 * 1024;
-    info.bufferram = UINT64_C(512) * 1024 * 1024;
-    info.procs = 64;
+    KernelUsageSample sample;
+    if (kernel_ptable_usage(kernel_process_table(task->process), &sample)) {
+        info.uptime = kernel_clock_monotonic_ns() / 1000000000;
+        for (unsigned i = 0; i < 3; ++i) info.loads[i] = sample.loads[i];
+        info.totalram = sample.capacity;
+        info.freeram = kernel_usage_free(&sample);
+        info.procs = (uint16_t)sample.tasks;
+    } else {
+        info.uptime = 3600;
+        info.totalram = UINT64_C(16) * 1024 * 1024 * 1024;
+        info.freeram  = UINT64_C(8)  * 1024 * 1024 * 1024;
+        info.bufferram = UINT64_C(512) * 1024 * 1024;
+        info.procs = 64;
+    }
     info.mem_unit = 1;
     if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
         return -LINUX_EFAULT;

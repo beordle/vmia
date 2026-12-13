@@ -1143,7 +1143,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 176: return (GuestSyscallResult){.value = kernel_sys_getid(task, KERNEL_GETGID)};
     case 177: return (GuestSyscallResult){.value = kernel_sys_getid(task, KERNEL_GETEGID)};
     case 178: return (GuestSyscallResult){.value = kernel_gettid(task)};
-    case 179: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
+    case 179: return (GuestSyscallResult){.value = sysinfo_guest(task, args[0])};
     case 76: return (GuestSyscallResult){.value = splice_guest(task, args[0], args[2])}; // splice
     case 77: return (GuestSyscallResult){.value = splice_guest(task, args[0], args[1])}; // tee
     case 71: return (GuestSyscallResult){.value = file_call(task, KFILE_SENDFILE, args)};
@@ -1417,7 +1417,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 203: return (GuestSyscallResult){.value = 0}; // sched_setaffinity
     case 204: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
     case 309: return (GuestSyscallResult){.value = getcpu_guest(memory, args)};
-    case 99: return (GuestSyscallResult){.value = sysinfo_guest(memory, args[0])};
+    case 99: return (GuestSyscallResult){.value = sysinfo_guest(task, args[0])};
     case 275: return (GuestSyscallResult){.value = splice_guest(task, args[0], args[2])}; // splice
     case 276: return (GuestSyscallResult){.value = splice_guest(task, args[0], args[1])}; // tee
     case 40: return (GuestSyscallResult){.value = file_call(task, KFILE_SENDFILE, args)};

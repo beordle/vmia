@@ -172,10 +172,12 @@ static char *cpuinfo(const KernelProcFs *fs, size_t *length) {
     return text_finish(&text, failed, length);
 }
 
-static char *uptime(size_t *length) {
+static char *uptime(const KernelProcFs *fs, size_t *length) {
+    KernelUsageSample sample;
+    int live = kernel_ptable_usage(fs->instance ? fs->instance->processes : NULL, &sample);
     double seconds = (double)kernel_clock_monotonic_ns() / 1e9;
     char line[64];
-    snprintf(line, sizeof(line), "%.2f %.2f\n", seconds, seconds * 4.0);
+    snprintf(line, sizeof(line), "%.2f %.2f\n", seconds, live ? (double)sample.idle_ns / 1e9 : seconds * 4.0);
     return copy_text(line, length);
 }
 
@@ -562,6 +564,28 @@ static int descriptor_number(const char *text) {
     return (int)value;
 }
 
+// The guest has no separately reclaimable buffer cache in the commit budget.
+static char *summary(const KernelUsageSample *s, uint64_t ino, size_t *length) {
+    char line[512];
+    if (ino == 1002) {
+        unsigned long long free_kb = kernel_usage_free(s) / 1024;
+        snprintf(line, sizeof(line),
+                 "MemTotal: %12llu kB\nMemFree: %13llu kB\nMemAvailable: %8llu kB\n"
+                 "Buffers: 0 kB\nCached: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\nCommitted_AS: %llu kB\n",
+                 (unsigned long long)(s->capacity / 1024), free_kb, free_kb,
+                 (unsigned long long)(s->committed / 1024));
+    } else if (ino == 1005) {
+        snprintf(line, sizeof(line), "%.2f %.2f %.2f %u/%u %d\n", s->loads[0] / 65536.0,
+                 s->loads[1] / 65536.0, s->loads[2] / 65536.0, s->running, s->tasks, s->last_pid);
+    } else {
+        int64_t boot = (kernel_clock_realtime_ns() - kernel_clock_monotonic_ns()) / 1000000000;
+        snprintf(line, sizeof(line), "cpu  %llu 0 %llu %llu 0 0 0 0 0 0\nbtime %lld\nprocs_running %u\n",
+                 (unsigned long long)(s->user_ns / CLOCK_TICK_NS), (unsigned long long)(s->system_ns / CLOCK_TICK_NS),
+                 (unsigned long long)(s->idle_ns / CLOCK_TICK_NS), (long long)boot, s->running);
+    }
+    return copy_text(line, length);
+}
+
 // The contents of the regular file at `path` outside the process directories, or NULL with *ino
 // 0 when there is none.
 static char *generate(const KernelProcFs *fs, const char *path, size_t *length, uint64_t *ino) {
@@ -569,6 +593,9 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
     for (size_t i = 0; i < sizeof(fixed_files) / sizeof(fixed_files[0]); ++i)
         if (!strcmp(path, fixed_files[i].name)) {
             *ino = fixed_files[i].ino;
+            KernelUsageSample sample;
+            if ((*ino == 1002 || *ino == 1005 || *ino == 1006) && kernel_ptable_usage(process_table(fs), &sample))
+                return summary(&sample, *ino, length);
             return copy_text(fixed_files[i].text, length);
         }
     for (size_t i = 0; i < sizeof(identity_files) / sizeof(identity_files[0]); ++i)
@@ -594,7 +621,7 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
             return kernel_sysv_render_proc(fs->instance, kind, length);
         }
     if (!strcmp(path, "cpuinfo")) return *ino = 1001, cpuinfo(fs, length);
-    if (!strcmp(path, "uptime")) return *ino = 1003, uptime(length);
+    if (!strcmp(path, "uptime")) return *ino = 1003, uptime(fs, length);
     return NULL;
 }
 

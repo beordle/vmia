@@ -70,7 +70,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 26,
+    KERNEL_PID_TABLE_VERSION = 27,
     KERNEL_PROC_WATCHES = HOST_PROC_WATCHES,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
@@ -384,6 +384,16 @@ typedef struct {
     uint8_t bytes[KERNEL_DARWIN_SANDBOX_BYTES];
 } KernelDarwinSandboxPolicy;
 
+// Per-instance host accounting, sampled by its supervisor. Never a snapshot
+// record. CPU time includes workers which have since exited, memory does not.
+typedef struct {
+    uint64_t elapsed_ns, user_ns, system_ns, idle_ns;
+    uint64_t capacity, committed;
+    uint32_t loads[3]; // 16 fractional bits, as in sysinfo
+    unsigned running, tasks;
+    int32_t last_pid;
+} KernelUsageSample;
+
 typedef struct {
     uint32_t magic, version, size;
     uint32_t flags;        // KERNEL_PID_TABLE_*
@@ -393,6 +403,7 @@ typedef struct {
     // The instance's standard user (core/task/cred.h, KernelIdentity): the owner of host files that
     // record none, and the identity its first process started with.
     uint32_t standard_uid, standard_gid;
+    KernelUsageSample usage;
     uint64_t last_identity; // increases even when the pid allocator wraps
     KernelPidTerminal terminals[KERNEL_PID_TERMINALS];
     KernelPidRecord records[KERNEL_PID_SLOTS];
@@ -870,6 +881,13 @@ void kernel_ptable_pidfd_made(KernelProcessTable *table, int32_t pid, uint64_t i
 // when the table does not have it (not reaped yet, named by no pidfd, or past the last
 // KERNEL_PID_EXITS).
 int kernel_ptable_reaped_status(KernelProcessTable *table, int32_t observer, uint64_t identity, int32_t *status);
+// One summary for /proc and sysinfo. Returns 0 on hosts without a sampler.
+static inline uint64_t kernel_usage_free(const KernelUsageSample *s) {
+    return s->committed < s->capacity ? s->capacity - s->committed : 0;
+}
+int kernel_ptable_usage(KernelProcessTable *table, KernelUsageSample *out);
+void kernel_ptable_sample(KernelProcessTable *table, KernelUsageSample sample, unsigned cpus);
+
 // The ids of the processes (threads too with `threads`) from `after` up, in order, at most `max`:
 // how many. For /proc.
 int kernel_ptable_list(KernelProcessTable *table, int32_t after, int threads, int32_t *ids, int max);

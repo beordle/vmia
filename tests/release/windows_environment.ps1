@@ -115,6 +115,40 @@ $clock.Restart()
 if ($LASTEXITCODE) { throw 'Developer package installation failed' }
 Write-Output "Developer package installation elapsed $($clock.ElapsedMilliseconds)ms"
 
+# Read the same summaries as BusyBox, across a load sample and a real allocation.
+$usage = @'
+import ctypes, time
+from pathlib import Path
+def sample():
+    cpu = list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:]))
+    mem = {k.rstrip(":"): int(v) for k,v,*_ in (s.split() for s in Path("/proc/meminfo").read_text().splitlines())}
+    load = Path("/proc/loadavg").read_text().split()
+    print("sample", cpu, mem, load, flush=True)
+    assert int(load[3].split("/")[1]) >= 1 and int(load[4]) > 0
+    assert 0 <= mem["MemFree"] <= mem["MemTotal"]
+    return cpu, mem, list(map(float, load[:3]))
+time.sleep(1.5)
+old, before, low = sample()
+data = bytearray(48 << 20)
+for i in range(0, len(data), 4096): data[i] = 42
+until = time.monotonic() + 6.2
+while time.monotonic() < until: pass
+new, after, high = sample()
+assert sum(new[:3]) > sum(old[:3]) and new[3] >= old[3]
+assert before["MemFree"] - after["MemFree"] >= 32768
+assert high[0] > low[0]
+class Info(ctypes.Structure):
+    _fields_ = [("uptime",ctypes.c_long), ("loads",ctypes.c_ulong * 3),
+                ("total",ctypes.c_ulong), ("free",ctypes.c_ulong), ("rest",ctypes.c_byte * 128)]
+info = Info()
+assert ctypes.CDLL(None).sysinfo(ctypes.byref(info)) == 0
+assert info.total // 1024 == after["MemTotal"] and info.loads[0] > 0
+assert abs(info.free // 1024 - after["MemFree"]) < 16384
+print("Live instance CPU, committed memory, load and sysinfo passed")
+'@
+$usage | & $vmia shell -i -- python3 -
+if ($LASTEXITCODE) { throw 'Instance accounting failed' }
+
 # A normal Windows profile does not set TERM. Exercise all three programs
 # independently even if one fails.
 $oldTerm = $env:TERM

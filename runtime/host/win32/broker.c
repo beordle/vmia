@@ -17,6 +17,7 @@
 
 #include <bcrypt.h>
 #include <sddl.h>
+#include <psapi.h>
 #include <securityappcontainer.h>
 #include <winsock2.h>
 
@@ -170,15 +171,43 @@ static void member_ended(DWORD pid) {
     if (process) CloseHandle(process);
 }
 
+// Sample the job once, irrespective of how many Linux pids share a worker.
+// Private commit avoids counting mapped sections once for every member.
+static void sample_job(ULONGLONG elapsed_ms, unsigned cpus) {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION cpu;
+    MEMORYSTATUSEX memory = {.dwLength = sizeof(memory)};
+    if (!QueryInformationJobObject(broker.job, JobObjectBasicAccountingInformation, &cpu, sizeof(cpu), NULL) ||
+        !GlobalMemoryStatusEx(&memory)) return;
+    KernelUsageSample sample = {.elapsed_ns = elapsed_ms * 1000000,
+                                .user_ns = (uint64_t)cpu.TotalUserTime.QuadPart * 100,
+                                .system_ns = (uint64_t)cpu.TotalKernelTime.QuadPart * 100,
+                                .capacity = memory.ullTotalPhys};
+    AcquireSRWLockShared(&broker.lock);
+    for (size_t i = 0; i < broker.count; ++i) {
+        PROCESS_MEMORY_COUNTERS_EX counters = {.cb = sizeof(counters)};
+        if (GetProcessMemoryInfo(broker.members[i].process, (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters)))
+            sample.committed += counters.PrivateUsage;
+    }
+    ReleaseSRWLockShared(&broker.lock);
+    kernel_ptable_sample(&broker.instance.processes, sample, cpus);
+}
+
 // The job's port: every process that joins the job (the first worker, which the launcher puts
 // there, and every process a member starts, which the host puts there) and every one that ends.
 static DWORD WINAPI watch_job(void *argument) {
     (void)argument;
+    ULONGLONG start = GetTickCount64(), next = start;
+    unsigned cpus = (unsigned)host_online_cpus();
     for (;;) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= next) {
+            sample_job(now - start, cpus);
+            next = now + 1000;
+        }
         DWORD message;
         ULONG_PTR key;
         OVERLAPPED *detail;
-        if (!GetQueuedCompletionStatus(broker.port, &message, &key, &detail, INFINITE)) continue;
+        if (!GetQueuedCompletionStatus(broker.port, &message, &key, &detail, (DWORD)(next - now))) continue;
         DWORD pid = (DWORD)(uintptr_t)detail;
         if (message == JOB_OBJECT_MSG_NEW_PROCESS) {
             HANDLE process = hold(pid, 1);
@@ -646,6 +675,8 @@ DWORD windows_broker_mount(unsigned slot, HANDLE root, int read_only) {
 DWORD windows_broker_admit(HANDLE process) {
     if (!AssignProcessToJobObject(broker.job, process)) return GetLastError();
     if (broker.serving) return ERROR_SUCCESS;
+    HANDLE first = hold(GetProcessId(process), 0);
+    if (first) CloseHandle(first);
     LPTHREAD_START_ROUTINE serve[] = {watch_job, listen_pipe};
     for (size_t index = 0; index < sizeof(serve) / sizeof(*serve); ++index) {
         HANDLE thread = CreateThread(NULL, 64 * 1024, serve[index], NULL, 0, NULL);
