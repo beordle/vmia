@@ -166,6 +166,9 @@ void kernel_wake_channel_disarm(KernelChannelWait *wait);
 // Rings the doorbell of host process `host`: its relay runs. Nothing when it has none yet (it takes
 // what it was sent as it takes one, kernel_wake_set_receiver).
 void kernel_wake_ring_host(KernelWake *wake, int64_t host);
+// Process `pid` runs in host process `host` now (KernelProcessTable.rehost): its doorbell, if it
+// has one, is found by `host` from now on, and rings.
+void kernel_wake_rehost(KernelWake *wake, int32_t pid, int64_t host);
 // Rings this process's own doorbell, if it has one. Async-signal-safe.
 void kernel_wake_ring_self(KernelWake *wake);
 // After the last user exits, before joining an embedded host's relay thread.

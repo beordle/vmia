@@ -83,6 +83,9 @@ static int64_t local_dns_cache(const KernelDnsCacheAccess *access, KernelDnsCach
 
 // KernelProcessTable.ring: through the instance's doorbells (core/event/wake.h).
 static void ring_host(KernelProcessTable *table, int64_t host) { kernel_wake_ring_host(table->ring_context, host); }
+static void rehost(KernelProcessTable *table, int32_t pid, int64_t host) {
+    kernel_wake_rehost(table->ring_context, pid, host);
+}
 
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context) {
@@ -147,6 +150,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     local->channels.space_changed = channel_space_changed;
     local->channels.space_context = local;
     local->processes.ring = ring_host;
+    local->processes.rehost = rehost;
     local->processes.ring_context = &local->wake;
     local->processes.transfers = &shared->transfers;
     kernel_host_ready_init(&local->host_ready, &local->instance);

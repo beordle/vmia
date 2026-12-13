@@ -527,6 +527,11 @@ typedef struct KernelProcessTable {
     // the processes it runs (kernel_ptable_queue_signal): set by the instance
     // (kernel_local_instance_init, through its wake-ups, core/event/wake.h). NULL: nothing rings.
     void (*ring)(struct KernelProcessTable *table, int64_t host);
+    // Process `pid` runs in host process `host` from now on (kernel_ptable_set_host): its doorbell,
+    // found by the host process it is in, moves with it and rings, so that what was queued for it
+    // meanwhile is taken. A vfork child's execve tells its new host process after that process may
+    // have taken its doorbell under the host it ran on. NULL: nothing moves. Its context is ring's.
+    void (*rehost)(struct KernelProcessTable *table, int32_t pid, int64_t host);
     void *ring_context;
     // The instance's transfer blocks in this process (KernelRemoteRequest), NULL where the table is
     // not an instance's (requests then fail with ENOSYS).

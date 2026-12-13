@@ -286,6 +286,12 @@ static int doorbell(KernelWake *wake) {
         if (wake->pid > 0 && wake->pid < KERNEL_PID_MAX)
             atomic_store_explicit(&wake->area->pid_doorbell[wake->pid], (int16_t)(index + 1), memory_order_release);
         atomic_store(&wake->doorbell, index);
+        // The table may have moved the process to another host process since it was read (a vfork
+        // child's execve tells its new one late): either that move found this doorbell, published
+        // above (kernel_wake_rehost), or this reads the new host.
+        KernelPidRecord now;
+        if (wake->table && !kernel_ptable_get(wake->table, pid, &now) && now.host && now.host != record.host)
+            atomic_store_explicit(&bell->host, now.host, memory_order_release);
         if (!wake->relay && wake->sched) {
             // Its first pass at the next step: the watch sees a ring other than the one it has.
             uint32_t ring = atomic_load(&bell->ring);
@@ -427,6 +433,15 @@ void kernel_wake_ring_host(KernelWake *wake, int64_t host) {
             return;
         }
     }
+}
+
+void kernel_wake_rehost(KernelWake *wake, int32_t pid, int64_t host) {
+    int slot = pid_slot(wake, pid);
+    if (slot < 0 || !host) return;
+    // Before the ring: a sender that read the new host from the table either finds the bell under
+    // it, or queued before this ring, whose pass takes what it queued.
+    atomic_store_explicit(&wake->area->doorbells[slot].host, host, memory_order_release);
+    ring_doorbell(wake, slot);
 }
 
 void kernel_wake_service_arm(KernelWake *wake, int enabled) {

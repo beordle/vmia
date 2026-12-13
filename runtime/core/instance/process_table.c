@@ -1427,6 +1427,7 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
     KernelPidTable *records = table->records;
     lock(table);
     KernelPidRecord *record = find(records, id);
+    int moved = record && host && host != record->host && record->kind == KERNEL_PID_PROCESS;
     if (record) {
         // A process's parent and its first thread both tell its host (kernel_clone_task,
         // kernel_process_forked), in either order: the parent's word, which has no host thread,
@@ -1454,6 +1455,7 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
             }
     }
     unlock(table);
+    if (moved && table->rehost) table->rehost(table, id, host);
     return record ? 0 : -LINUX_ESRCH;
 }
 

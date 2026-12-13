@@ -291,6 +291,17 @@ typedef struct {
 - The ring and the relay's sleep are a Dekker pair on `ring` and `sleeping` (sequentially
   consistent), so a notification between the relay's look and its sleep is never lost, and a
   busy relay costs the notifier no host call.
+- **Which host process a doorbell answers for.** A signal sent to another process is queued in
+  the process table and rings the doorbell of the host process that runs its receiver
+  (`kernel_wake_ring_host`), which is found by the doorbell's `host`. The table says which host
+  process runs a process, and the doorbell follows it: when `kernel_ptable_set_host` moves a
+  process to another host process, the table's `rehost` (`kernel_wake_rehost`) gives its doorbell
+  the new `host` and rings it, so the relay takes what was queued meanwhile; and a doorbell taken
+  while the table still named the old host process reads the table again once it is published.
+  The case is a vfork child's execve: its new host process can take a doorbell before its parent's
+  table entry names it, and the doorbell then stood under the parent's host process, so a SIGKILL
+  sent to it was queued and never taken (`vfork-exec-cloexec` in `tests/linux/smoke.c` hung in
+  its `waitpid`).
 
 `KernelWakeHost` provides `wait(word, seen, timeout_ms)` for the relay, `wake(host, word)`, and
 `thread(run, argument)` (a host thread that takes no guest signals). The host readiness publisher
