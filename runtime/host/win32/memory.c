@@ -348,6 +348,13 @@ static int set_protection(const GuestWindow *window, uint64_t start, uint64_t en
 }
 
 int windows_commit(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned long protection) {
+    // The pager usually changes a single committed chunk. Querying the
+    // remaining homogeneous run for every chunk can repeatedly scan the
+    // entire tail of a large mapping. Try the bounded range first. Reserved
+    // pages, split reservations and guest windows still need the run walk.
+    DWORD previous;
+    if (!memory->window && size && start <= UINT64_MAX - size &&
+        VirtualProtect((void *)(uintptr_t)start, (size_t)size, protection, &previous)) return 0;
     return set_protection(memory->window, start, start + size, protection, 0);
 }
 
