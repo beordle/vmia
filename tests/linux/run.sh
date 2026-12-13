@@ -256,7 +256,9 @@ watched() { # stdout stderr command...: runs the command; sets hung=1 if it had 
     shift 2
     hung=
     rm -f "$out/.hung"
-    "$@" >"$watched_out" 2>"$watched_err" </dev/null &
+    # In a list with ||, as expect ran its command before it was watched: set -e does not end a
+    # function at its first failing command.
+    { "$@" || exit "$?"; } >"$watched_out" 2>"$watched_err" </dev/null &
     watched_job=$!
     (
         trap 'kill "$nap" 2>/dev/null; exit 0' TERM
