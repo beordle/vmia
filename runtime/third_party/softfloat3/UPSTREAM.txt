@@ -1,0 +1,10 @@
+# Flattened subset of source/, source/include/ and source/8086-SSE/.
+# Local integration and platform settings are documented in runtime/refactor/37-ir.md, section 11.1.
+# The tree digest describes the checked-in sources including local changes.
+# (LC_ALL=C; export LC_ALL; sha256sum *.c *.h | sort -k2) | sha256sum
+component  Berkeley SoftFloat
+license    BSD-3-Clause COPYING.txt
+repository https://github.com/ucb-bar/berkeley-softfloat-3
+version    3e
+commit     f74b1e48110ac3a27dd49b787d164e55e42d81d1
+tree       75751404b19fcf54f9d82dfb10e15344949e0b8fa9da465069a963a580f7ccbf

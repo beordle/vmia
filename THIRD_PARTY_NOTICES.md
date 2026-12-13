@@ -7,7 +7,7 @@ This repository vendors two distinct categories of third-party software:
 1. **Runtime vendored libraries (`runtime/third_party/`)** — compiled into or bundled with VMIA binaries/pages. Every runtime library is under a permissive license compatible with MIT (Apache-2.0, BSD-3-Clause, or MIT).
 2. **External conformance test suites (`tests/external/`)** — unmodified upstream Linux test suites compiled only as guest ELF test binaries during testing. They are **never** linked into or distributed with VMIA runtime binaries.
 
-Each vendored directory carries an `UPSTREAM.txt` with exact version pins, source URLs, and tree SHA-256 digests.
+Each component has an `UPSTREAM.txt` in the source checkout with its version, source and SHA-256 digests for the tree or individual files.
 
 ---
 
@@ -17,7 +17,7 @@ Each vendored directory carries an `UPSTREAM.txt` with exact version pins, sourc
 | --- | --- | --- | --- | --- |
 | **Mbed TLS** | 3.6.8 (`v3.6.8`) | Apache-2.0 *(dual Apache-2.0 / GPL-2.0-or-later; VMIA selects Apache-2.0)* | https://github.com/Mbed-TLS/mbedtls | [LICENSE](runtime/third_party/mbedtls/LICENSE) |
 | **Zstandard (decoder)** | 1.5.7 | BSD-3-Clause *(dual BSD-3-Clause / GPL-2.0; VMIA selects BSD-3-Clause)* | https://github.com/facebook/zstd | [LICENSE](runtime/third_party/zstd/LICENSE) |
-| **Berkeley SoftFloat** | 3e | BSD-3-Clause | http://www.jhauser.us/arithmetic/SoftFloat.html | [COPYING.txt](runtime/third_party/softfloat3/COPYING.txt) |
+| **Berkeley SoftFloat** | 3e | BSD-3-Clause | https://github.com/ucb-bar/berkeley-softfloat-3/tree/f74b1e48110ac3a27dd49b787d164e55e42d81d1 | [COPYING.txt](runtime/third_party/softfloat3/COPYING.txt) |
 | **virglrenderer** | 1.1.0 | MIT *(plus Khronos `gl.xml` registry, Apache-2.0)* | https://gitlab.freedesktop.org/virgl/virglrenderer | [COPYING](runtime/third_party/virglrenderer/COPYING) |
 | **xterm.js** | `@xterm/xterm` 6.0.0, `@xterm/addon-fit` 0.11.0 | MIT | https://github.com/xtermjs/xterm.js | [LICENSE](runtime/third_party/xterm/LICENSE), [LICENSE-addon-fit](runtime/third_party/xterm/LICENSE-addon-fit) |
 
