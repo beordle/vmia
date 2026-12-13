@@ -351,15 +351,17 @@ static void new_owner(const KernelStat *dir, int have_dir, uint32_t *mode, Kerne
     kernel_cred_new_owner(caller(), have_dir ? dir : NULL, mode, &out->uid, &out->gid);
 }
 
-// stamp_owner of a file made with no name (open(O_TMPFILE)), through the open file itself.
+// stamp_owner of a file made with no name (open(O_TMPFILE)) with `made` (07777), through the open
+// file itself: its owner, and the set-ID and sticky bits a file system may not have taken from
+// the mode (a host directory keeps them in the record, refactor/15-credentials.md section 4).
 static void stamp_file_owner(const KernelPath *dir_path, const GuestFdResource *file, const KernelStat *dir,
-                             int have_dir) {
+                             int have_dir, uint32_t made) {
     if (decides_itself(dir_path) || !file->ops || !file->ops->chown || !file->ops->stat) return;
     const KernelCredentials *cred = caller();
-    if (plain_owner(cred) && !(have_dir && (dir->mode & MODE_SETGID))) return;
+    if (plain_owner(cred) && !(have_dir && (dir->mode & MODE_SETGID)) && !(made & 07000)) return;
     KernelStat status;
     if (file->ops->stat(file->metadata, &status)) return;
-    uint32_t mode = status.mode, uid, gid;
+    uint32_t mode = (status.mode & ~07000u) | (made & 07000), uid, gid;
     kernel_cred_new_owner(cred, have_dir ? dir : NULL, &mode, &uid, &gid);
     if (uid != status.uid || gid != status.gid || mode != status.mode)
         (void)file->ops->chown(file->metadata, uid, gid, mode & 07777);
@@ -536,12 +538,12 @@ static int64_t open_tmpfile(KernelFiles *files, const GuestMemory *memory, const
         kernel_path_release(&path);
         return error;
     }
+    uint32_t made = sandbox_creation_mode((uint32_t)args[3] & 07777 & ~kernel_files_umask(files));
     error = read_only(&path)        ? -LINUX_EROFS
             : !mount->ops->tmpfile ? -LINUX_EOPNOTSUPP
                                    : mount->ops->tmpfile(mount->fs, path.node, path.rest, kflags & ~(uint64_t)KOPEN_TMPFILE,
-                                                         sandbox_creation_mode((uint32_t)args[3] & 07777 &
-                                                                               ~kernel_files_umask(files)), &opened);
-    if (!error) stamp_file_owner(&path, kernel_opened_resource(&opened), &dir, have_dir);
+                                                         made, &opened);
+    if (!error) stamp_file_owner(&path, kernel_opened_resource(&opened), &dir, have_dir, made);
     kernel_path_release(&path);
     return error ? error : kernel_files_install(files->table, &opened, kflags);
 }
@@ -855,7 +857,9 @@ int kernel_files_mkdir(const KernelPath *path, uint32_t mode) {
     int have_dir;
     int error = check_create(path, &dir, &have_dir);
     if (!error) error = sandbox_check_create(path, MODE_DIRECTORY);
-    mode = MODE_DIRECTORY | sandbox_creation_mode(mode & 07777);
+    // As Linux's vfs_mkdir: the permission bits and the sticky bit of the mode; set-group-ID only
+    // from a set-group-ID parent (new_owner), set-user-ID never.
+    mode = MODE_DIRECTORY | sandbox_creation_mode(mode & 01777);
     KernelNewOwner owner;
     new_owner(&dir, have_dir, &mode, &owner);
     if (!error)

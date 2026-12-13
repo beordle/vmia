@@ -94,6 +94,9 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/exec_wait.c" -o "$out/exec_wait"
 # Credentials, ownership and permissions (runtime/refactor/15-credentials.md).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/cred.c" -o "$out/cred"
+# systemd's RestrictSUIDSGID=yes for a program, as the CI runner's service has it (restrict_suid.c).
+"${CC:-cc}" -O1 "$here/restrict_suid.c" -o "$out/restrict_suid" ||
+    printf 'restrict_suid: not built (the checks that use it say they skipped)\n'
 # Process creation under load: fork, exec, vfork and posix_spawn, many times over.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/spawn.c" -o "$out/spawn"
 # Processes that fork, exec, wait, signal and kill each other, natively, with host forks and with
@@ -1233,6 +1236,10 @@ if [ "$(id -u)" = 0 ] && selected shadow-special-refused-root; then
         printf 'shadow-special-refused-root: skipped (no setpriv to drop to an ordinary host user)\n'
     fi
 fi
+no_host_setid() { # DIR: no file below DIR has a set-user-ID or set-group-ID bit on the host
+    found=$(find "$1" -perm /6000 -print)
+    [ -z "$found" ] || { printf 'host set-ID bits on:\n%s\n' "$found"; return 1; }
+}
 cred() { # [OPTION...] -- MODE ARGS...: the guest program, run with those options
     options=
     while [ "$1" != -- ]; do
@@ -1280,6 +1287,57 @@ if selected shadow-cred-root; then
     expect "shadow-cred-setuid-off" 0 cred -- setuid-exec "$dir/setuid-off" 0
     expect "shadow-cred-setuid-on" 0 cred --allow-setuid -- setuid-exec "$dir/setuid-on" 1
     expect_line "shadow-cred-setuid-on" stdout 'ok setuid-exec-no-new-privs'
+    # A file made before the record held the set-ID bits, which has them on the host and no record:
+    # the guest sees them, and its chmod moves them into the record.
+    legacy=$dir/legacy-setid
+    : >"$legacy"
+    if chmod 4755 "$legacy" 2>/dev/null; then
+        expect "shadow-cred-legacy-setid" 0 cred -- owner "$legacy" 0 0 4755
+        expect "shadow-cred-legacy-chmod" 0 cred -- chmod "$legacy" 2711
+        expect "shadow-cred-legacy-moved" 0 cred -- owner "$legacy" 0 0 2711
+        expect "shadow-cred-legacy-host" 0 test "$(stat -c %a "$legacy")" = 711
+    else
+        printf 'shadow-cred-legacy-setid: skipped (the host refuses this user a set-user-ID file)\n'
+    fi
+    # The set-ID bits the guest gave are in records: no host file has one.
+    expect "shadow-cred-no-host-setid" 0 no_host_setid "$dir"
+fi
+# The CI runner's service runs with systemd's RestrictSUIDSGID=yes, as an ordinary user: a host call
+# that would give a file a set-ID bit is EPERM. As root, the worker drops to nobody and runs under
+# the same filter (restrict_suid.c), and the checks above must pass all the same.
+if [ "$(id -u)" = 0 ] && selected shadow-cred-restricted; then
+    if ! command -v setpriv >/dev/null 2>&1; then
+        printf 'shadow-cred-restricted: skipped (no setpriv to drop to an ordinary host user)\n'
+    elif [ ! -x "$out/restrict_suid" ]; then
+        printf 'shadow-cred-restricted: skipped (restrict_suid was not built)\n'
+    else
+        restricted=$(mktemp -d /tmp/vmia-restricted.XXXXXX)
+        chmod 755 "$restricted"
+        mkdir -m 755 "$restricted/home" "$restricted/root" "$restricted/setuid-off" "$restricted/setuid-on"
+        cp "$vmia" "$out/cred" "$out/restrict_suid" "$restricted/"
+        chown 65534:65534 "$restricted/home" "$restricted/root" "$restricted/setuid-off" "$restricted/setuid-on"
+        : >"$restricted/probe"
+        # The filter is in place: a set-user-ID chmod is refused.
+        expect shadow-cred-restricted-filter 1 "$restricted/restrict_suid" chmod 4755 "$restricted/probe"
+        restricted_run() { # OPTION... -- MODE ARGS...: cred as nobody, under the filter
+            options=
+            while [ "$1" != -- ]; do
+                options="$options $1"
+                shift
+            done
+            shift
+            # shellcheck disable=SC2086 # options without spaces
+            setpriv --reuid=65534 --regid=65534 --clear-groups env VMIA_HOME="$restricted/home" \
+                "$restricted/restrict_suid" "$restricted/vmia" run $run_options $options --root / "$restricted/cred" "$@"
+        }
+        expect shadow-cred-restricted 0 restricted_run -- root "$restricted/root"
+        expect_line shadow-cred-restricted stdout PASSED
+        expect shadow-cred-restricted-setuid-off 0 restricted_run -- setuid-exec "$restricted/setuid-off" 0
+        expect shadow-cred-restricted-setuid-on 0 restricted_run --allow-setuid -- setuid-exec "$restricted/setuid-on" 1
+        expect_line shadow-cred-restricted-setuid-on stdout 'ok setuid-exec-no-new-privs'
+        expect shadow-cred-restricted-no-host-setid 0 no_host_setid "$restricted"
+        rm -rf "$restricted"
+    fi
 fi
 [ "$cred_base" = "$out" ] || rm -rf "$cred_base"
 

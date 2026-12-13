@@ -59,7 +59,7 @@ int host_unnamed_create(int64_t dir, uint64_t kflags, uint32_t mode, int64_t *fi
     for (int attempt = 0; !error; ++attempt) {
         snprintf(path, sizeof(path), "%s/" STAGING "%c%08x%08x", base, kflags & KOPEN_EXCL ? 'x' : 'l',
                  arc4random(), arc4random());
-        int fd = open(path, flags | O_CREAT | O_EXCL, (mode_t)(mode & 07777));
+        int fd = open(path, flags | O_CREAT | O_EXCL, (mode_t)(mode & HOST_FILE_PERMISSIONS));
         if (fd >= 0) {
             *file = fd;
             return 0;

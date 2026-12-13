@@ -241,12 +241,24 @@ static int open_creating(KernelHostfs *hostfs, KernelFsNode dir, const char *pat
     return -LINUX_EEXIST;
 }
 
+// A file made with `mode` whose record would only hold its set-ID and sticky bits, on a host that
+// keeps no record (EPERM, refactor/15-credentials.md section 4): made without them, as a file
+// system that cannot store them (vfat) makes it. 1 when that is the case.
+static int drops_special_bits(const KernelHostfs *hostfs, const KernelNewOwner *owner, uint32_t mode, int error) {
+    KernelOwner plain;
+    return error == -LINUX_EPERM && (mode & KERNEL_OWNER_SPECIAL_BITS) &&
+           !new_record(hostfs, owner, mode & ~(uint32_t)KERNEL_OWNER_SPECIAL_BITS, 0, &plain);
+}
+
 static int hostfs_open(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                        const KernelNewOwner *owner, KernelOpened *out) {
     KernelHostfs *hostfs = of(fs);
     KernelOwner record;
-    if ((kflags & KOPEN_CREAT) && hostfs->lower->write_record && new_record(hostfs, owner, mode, 0, &record))
-        return open_creating(hostfs, dir, path, kflags, mode, &record, out);
+    if ((kflags & KOPEN_CREAT) && hostfs->lower->write_record && new_record(hostfs, owner, mode, 0, &record)) {
+        int error = open_creating(hostfs, dir, path, kflags, mode, &record, out);
+        if (!drops_special_bits(hostfs, owner, mode, error)) return error;
+        mode &= ~(uint32_t)KERNEL_OWNER_SPECIAL_BITS;
+    }
     int error = lower_ops(hostfs)->open(hostfs->fs, dir, path, kflags, mode, owner, out);
     return error ? error : open_marker(hostfs, kflags, out);
 }
@@ -256,8 +268,11 @@ static int hostfs_open_exclusive(void *fs, KernelFsNode dir, const char *path, u
     KernelHostfs *hostfs = of(fs);
     uint64_t flags = kflags | KOPEN_CREAT | KOPEN_EXCL;
     KernelOwner record;
-    if (hostfs->lower->write_record && new_record(hostfs, owner, mode, 0, &record))
-        return open_creating(hostfs, dir, path, flags, mode, &record, out);
+    if (hostfs->lower->write_record && new_record(hostfs, owner, mode, 0, &record)) {
+        int error = open_creating(hostfs, dir, path, flags, mode, &record, out);
+        if (!drops_special_bits(hostfs, owner, mode, error)) return error;
+        mode &= ~(uint32_t)KERNEL_OWNER_SPECIAL_BITS;
+    }
     int error = lower_ops(hostfs)->open_exclusive(hostfs->fs, dir, path, flags, mode, owner, out);
     return error ? error : open_marker(hostfs, flags, out);
 }
@@ -269,10 +284,13 @@ static int hostfs_mkdir(void *fs, KernelFsNode dir, const char *path, uint32_t m
     if (!hostfs->lower->write_record || !new_record(hostfs, owner, mode, 0, &record))
         return ops->mkdir(hostfs->fs, dir, path, mode, owner);
     int error = create_with_record(hostfs, dir, path, KERNEL_S_IFDIR | (mode & 07777), 0, &record, NULL);
-    if (error != -LINUX_EOPNOTSUPP) return error;
-    error = ops->mkdir(hostfs->fs, dir, path, mode, owner);
-    if (!error && (error = record_after(hostfs, dir, path, &record)) && ops->unlink) ops->unlink(hostfs->fs, dir, path, 1);
-    return error;
+    if (error == -LINUX_EOPNOTSUPP) {
+        error = ops->mkdir(hostfs->fs, dir, path, mode, owner);
+        if (!error && (error = record_after(hostfs, dir, path, &record)) && ops->unlink)
+            ops->unlink(hostfs->fs, dir, path, 1);
+    }
+    if (!drops_special_bits(hostfs, owner, mode, error)) return error;
+    return ops->mkdir(hostfs->fs, dir, path, mode & ~(uint32_t)KERNEL_OWNER_SPECIAL_BITS, owner);
 }
 
 static int hostfs_open_whole(void *fs, KernelFsNode dir, const char *path, uint64_t kflags, KernelOpened *out,

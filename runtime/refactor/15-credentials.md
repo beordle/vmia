@@ -181,7 +181,22 @@ Files that the guest creates as another user, or `chown`s, get the attribute.
 **File systems without extended attributes** (FAT, some network file systems; `ENOTSUP` from the
 host): every file belongs to the standard user, and a `chown` that would change the owner or the
 group fails with `EPERM`, as Linux answers on vfat. `chmod` of the bits the host holds still goes to
-the host; setting a special bit there is `EPERM` as well. The user extended attributes of Linux
+the host; setting a special bit there is `EPERM` as well, and a file made with one is made without
+it (`hostfs`'s `drops_special_bits`), as vfat makes it: the host file never takes them in their
+place (below).
+
+**The host file holds 0777, always.** No host call vmia makes carries a set-ID or sticky bit
+(`HOST_FILE_PERMISSIONS`, `host/posix/host_file.h`; the broker masks what it is asked too): a
+host set-user-ID file of the host user's is not the guest's to make, and a host that refuses them
+(systemd's `RestrictSUIDSGID=yes`, as the CI runner's service runs) would otherwise refuse the
+guest's `chmod u+s` or `mkdir` in a set-group-ID directory. `chmod` writes the record first
+(`host_owner_chmod_at`, `kernel_owner_chmod`: a file without a record gains one for a special bit,
+and loses it when no longer needed), then the host's permission bits; `chown` the same way. A file
+made before this with set-ID bits on the host and no record shows them (`kernel_owner_apply`
+leaves the host's mode when there is no record), and its next `chmod` or `chown` moves them into
+the record and clears them on the host (refactor/29-host-files.md, 7.6). `mkdir` keeps only the
+permission and sticky bits of its mode, as Linux's `vfs_mkdir`; set-group-ID comes from a
+set-group-ID parent. The user extended attributes of Linux
 cannot be set on symbolic links or on FIFOs, sockets and devices. FIFOs and sockets the guest makes
 in a host directory are therefore plain marker files on every host (core/fs/hostfs.h,
 refactor/29-host-files.md 2.4), whose record holds their type with their owner: they belong to
@@ -193,7 +208,8 @@ but `protected_symlinks`), and the host's own FIFOs, sockets and devices (a `cho
 The host attribute of Linux's `user.` namespace needs write permission on the host file to be set:
 the primitive adds the owner's write bit for the moment of the change when the host mode lacks it.
 For the same reason an `open` that core/ allows but the host refuses (root opening a 0400 file for
-writing, or a 0000 file) is retried once with the host owner's bits added and then restored.
+writing, or a 0000 file) is retried once with the host owner's bits added and then restored
+(`open_lent` in `host/posix/dir_fs.c`, for a regular file or directory the host user owns).
 
 **New files** get the creating thread's `fsuid`, and its `fsgid` unless the directory is
 set-group-ID, when they get the directory's group (and a new directory the bit too):
@@ -290,8 +306,11 @@ table's header, whatever the restoring worker's `--user` says.
   program sees them; `capget`/`capset`; `EACCES` as non-root; a `chown` that persists across runs on
   a host directory, whatever the later run's identity; `EPERM` when the attribute cannot be set
   (`ELFRUN_TEST_HOOKS=owner-unsupported` makes the primitive fail as on vfat); kill permission; the
-  sticky bit; set-user-ID `execve` off, on, and under `no_new_privs`. As root on Linux, `run.sh`
-  first runs the root checks on the host kernel.
+  sticky bit; set-user-ID `execve` off, on, and under `no_new_privs`; set-ID and sticky bits as
+  files are made, `chmod`ed and `chown`ed (`setid-*`), after which no host file has a set-ID bit
+  (`shadow-cred-no-host-setid`). As root on Linux, `run.sh` first runs the root checks on the host
+  kernel, and then runs them again with the worker dropped to nobody under the seccomp filter of
+  systemd's `RestrictSUIDSGID=yes` (`tests/linux/restrict_suid.c`, `shadow-cred-restricted*`).
 - The wine smoke (`tools/wine_smoke.sh`) runs the checks that need no fork: `whoami` as root and
   with `--user`, the user checks on the guest's tmpfs, and a chown refused on a host directory
   (Wine keeps no EAs). Its overlay checks run on an `ELFROOT3` pack.

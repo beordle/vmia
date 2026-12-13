@@ -86,6 +86,12 @@ int kernel_owner_update(const KernelOwner *current, uint32_t uid, uint32_t gid, 
     return needed || type || dir_flags;
 }
 
+int kernel_owner_chmod(const KernelOwner *current, uint32_t mode, int full_mode, KernelOwner *out) {
+    const KernelIdentity *standard = kernel_identity();
+    uint32_t uid = current ? current->uid : standard->uid, gid = current ? current->gid : standard->gid;
+    return kernel_owner_update(current, uid, gid, mode, full_mode, out);
+}
+
 // ---- The owner cache (owner.h) --------------------------------------------------------------------
 
 enum { OWNER_SETS = 2048, OWNER_WAYS = 4 }; // sets: a power of two
