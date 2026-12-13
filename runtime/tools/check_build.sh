@@ -190,6 +190,7 @@ tests/elf-runtime/fixtures/darwin_task_threads.* I
 tests/elf-runtime/fixtures/darwin_task_name.c I
 tests/elf-runtime/fixtures/darwin_cs_identity.* I
 tests/elf-runtime/fixtures/darwin_guarded_db.* I
+tests/elf-runtime/fixtures/darwin_host_info.c I
 tests/elf-runtime/fixtures/darwin_channel_wake.c I
 tests/elf-runtime/fixtures/darwin_vault_owner.c I
 tests/elf-runtime/fixtures/darwin_kevent_exit.c I
@@ -1055,6 +1056,16 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin task name send rights: passed on Shadow'
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_host_info.c" -o "$out/I.host-info" &&
+            "$out/I.host-info" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.host-info"
+        } >"$out/I.host-info.log" 2>&1; then
+            tail -n 40 "$out/I.host-info.log"
+            fail I "Darwin Mach host_info replies"
+            return
+        fi
+        printf '%s\n' '    Darwin Mach host_info: passed on macOS and Shadow'
         channel_wake=$out/I.channel-wake
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_channel_wake.c" -o "$channel_wake" &&

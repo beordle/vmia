@@ -171,7 +171,7 @@ typedef struct {
     void (*coalition_write_limit_exceeded)(uint64_t id, uint64_t threshold_bytes);
     int (*sysctl_mib)(const char *name, int *mib, size_t *count);
     int (*sysctl_read)(const char *name, void *data, size_t *size);
-    int (*host_priorities)(int32_t result[8]);
+    int (*read_host_info)(int32_t flavor, int32_t result[12]);
     int (*timebase)(uint32_t result[2]);
     uint64_t (*absolute_ticks)(void); // Same clock and units as the guest's mach_absolute_time.
     uint64_t (*continuous_ticks)(void); // Same clock and units as the guest's mach_continuous_time.

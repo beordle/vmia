@@ -397,15 +397,19 @@ static void host_surface_release(void *host_ref) {
     free(h);
 }
 
-static int host_priorities(int32_t values[8]) {
-    host_priority_info_data_t priorities;
-    mach_msg_type_number_t count = HOST_PRIORITY_INFO_COUNT;
+static int read_host_info(int32_t flavor, int32_t values[12]) {
+    _Static_assert(HOST_BASIC_INFO_COUNT == 12 && HOST_PRIORITY_INFO_COUNT == 8, "host_info ABI");
+    mach_msg_type_number_t count;
+    switch (flavor) {
+    case HOST_BASIC_INFO: count = HOST_BASIC_INFO_COUNT; break;
+    case HOST_PRIORITY_INFO: count = HOST_PRIORITY_INFO_COUNT; break;
+    default: return -LINUX_EINVAL;
+    }
+    mach_msg_type_number_t expected = count;
     mach_port_t host = mach_host_self();
-    kern_return_t result = host_info(host, HOST_PRIORITY_INFO, (host_info_t)&priorities, &count);
+    kern_return_t result = host_info(host, flavor, values, &count);
     mach_port_deallocate(mach_task_self(), host);
-    if (result != KERN_SUCCESS || count != 8) return -LINUX_EIO;
-    memcpy(values, &priorities, sizeof(priorities));
-    return 0;
+    return result == KERN_SUCCESS && count == expected ? 0 : -LINUX_EIO;
 }
 
 static int host_timebase(uint32_t values[2]) {
@@ -819,7 +823,7 @@ const DarwinHost darwin_guest_primitives = {
     .coalition_write_limit_exceeded = coalition_write_notice,
     .sysctl_mib = host_mib,
     .sysctl_read = host_sysctl,
-    .host_priorities = host_priorities,
+    .read_host_info = read_host_info,
     .timebase = host_timebase,
     .absolute_ticks = mach_absolute_time,
     .continuous_ticks = mach_continuous_time,

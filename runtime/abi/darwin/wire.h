@@ -246,9 +246,9 @@ typedef struct {
     uint8_t ndr[8];
     int32_t result;
     uint32_t count;
-    int32_t priorities[8];
-    uint32_t trailer_type, trailer_size;
-} DarwinHostPriorityReply;
+    // Up to twelve integer_t values, immediately followed by the two trailer words.
+    int32_t words[12 + 2];
+} DarwinHostInfoReply;
 
 typedef struct {
     DarwinMachHeader header;
@@ -307,7 +307,7 @@ typedef struct {
 } DarwinMachStatusReply;
 
 _Static_assert(sizeof(DarwinHostInfoRequest) == 40, "Darwin Mach host_info request");
-_Static_assert(sizeof(DarwinHostPriorityReply) == 80, "Darwin Mach host_info reply and trailer");
+_Static_assert(sizeof(DarwinHostInfoReply) == 96, "Darwin Mach host_info reply and trailer");
 _Static_assert(sizeof(DarwinTaskAuditReply) == 80, "Darwin Mach task audit reply and trailer");
 _Static_assert(sizeof(DarwinMachIntRequest) == 36, "Darwin Mach one-int request");
 _Static_assert(sizeof(DarwinMachPortReply) == 48, "Darwin Mach one-port reply and trailer");

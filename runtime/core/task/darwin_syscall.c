@@ -5048,24 +5048,36 @@ static int darwin_semaphore_destroy(const GuestMemory *memory, DarwinAbiState *s
     return DARWIN_KERN_SUCCESS;
 }
 
-static int darwin_host_priority_rpc(const GuestMemory *memory, const DarwinHost *darwin, uint64_t address,
-                                    uint32_t local, uint32_t sent, uint32_t capacity) {
-    if (sent != sizeof(DarwinHostInfoRequest) || capacity < sizeof(DarwinHostPriorityReply))
-        return DARWIN_KERN_INVALID_ARGUMENT;
+static int darwin_host_info_rpc(const GuestMemory *memory, const DarwinHost *darwin, uint64_t send_address,
+                                uint64_t receive_address, uint32_t local, uint32_t sent, uint32_t capacity) {
     DarwinHostInfoRequest request;
-    if (guest_copy_in(memory, address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
-    if (request.flavor != 5 || request.count < 8 || !darwin->host_priorities)
-        return DARWIN_KERN_NOT_SUPPORTED;
-
-    DarwinHostPriorityReply reply = {
-        .header = {.bits = 18u << 8, .size = offsetof(DarwinHostPriorityReply, trailer_type),
-                   .local_port = local, .id = 300},
-        .count = 8, .trailer_size = 8,
+    if (sent != sizeof(request) || capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (guest_copy_in(memory, send_address, &request, sizeof(request))) return DARWIN_KERN_INVALID_ADDRESS;
+    uint32_t count;
+    switch (request.flavor) {
+    case 1: count = request.count >= 12 ? 12 : 5; break; // HOST_BASIC_INFO or its legacy prefix
+    case 5: count = 8; break;                            // HOST_PRIORITY_INFO
+    default: return DARWIN_KERN_NOT_SUPPORTED;
+    }
+    if (request.count < count) {
+        DarwinMachStatusReply error = {
+            .header = {.bits = 18u << 8, .size = offsetof(DarwinMachStatusReply, trailer_type),
+                       .local_port = local, .id = 300},
+            .ndr = {[4] = 1}, .result = DARWIN_KERN_FAILURE, .trailer_size = 8,
+        };
+        return guest_copy_out(memory, receive_address, &error, sizeof(error)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
+    uint32_t size = offsetof(DarwinHostInfoReply, words) + count * sizeof(int32_t);
+    if (capacity < size + 8) return DARWIN_KERN_INVALID_ARGUMENT;
+    DarwinHostInfoReply reply = {
+        .header = {.bits = 18u << 8, .size = size, .local_port = local, .id = 300},
+        .ndr = {[4] = 1}, .count = count,
     };
-    memcpy(reply.ndr, request.ndr, sizeof(reply.ndr));
-    if (darwin->host_priorities(reply.priorities)) return DARWIN_KERN_NOT_SUPPORTED;
-    return guest_copy_out(memory, address, &reply, sizeof(reply)) ?
-           DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+    if (!darwin->read_host_info || darwin->read_host_info(request.flavor, reply.words))
+        return DARWIN_KERN_NOT_SUPPORTED;
+    reply.words[count] = 0;
+    reply.words[count + 1] = 8;
+    return guest_copy_out(memory, receive_address, &reply, size + 8) ? DARWIN_KERN_INVALID_ADDRESS : 0;
 }
 
 static int darwin_host_clock_rpc(const GuestMemory *memory, DarwinAbiState *state, uint64_t address,
@@ -10159,7 +10171,7 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         return darwin_restartable_rpc(task, darwin, args[0], local, id, sent, capacity);
     if (destination == DARWIN_HOST_SELF && state->host_refs) {
         if (id == DARWIN_IO_MAIN_PORT) return darwin_iokit_rpc(task, darwin, NULL, args[0], local, id, sent, capacity);
-        if (id == 200) return darwin_host_priority_rpc(memory, darwin, args[0], local, sent, capacity);
+        if (id == 200) return darwin_host_info_rpc(memory, darwin, send_address, receive_address, local, sent, capacity);
         if (id == 202) { // host_page_size
             struct {
                 DarwinMachHeader header;
