@@ -1,13 +1,18 @@
 # Manual preflight only. Start without any cached images, packages or user files.
 $ErrorActionPreference = 'Stop'
 $vmia = Join-Path $PSScriptRoot 'vmia-windows-x86_64/vmia.exe'
-$env:VMIA_HOME = Join-Path $PSScriptRoot ('shell-' + [guid]::NewGuid().ToString('N'))
+# Windows PowerShell reads BOM-less scripts in the system code page.
+$folder = 'VMIA ' + [char]0x4e2d + [char]0x6587 + ' ' + [guid]::NewGuid().ToString('N')
+$env:VMIA_HOME = Join-Path $PSScriptRoot $folder
 
 Set-Location $PSScriptRoot
-Write-Output 'First shell in an empty VMIA_HOME'
+Write-Output 'First shell in an empty VMIA_HOME with spaces and non-ASCII characters'
+.\terminal.exe first
+if ($LASTEXITCODE) { throw 'No-argument launch failed' }
+if ((& $vmia shell -- cat /root/vmia-note) -cne 'home-ok' -or $LASTEXITCODE) { throw 'Lost first-session file' }
 $version = & $vmia shell -- /bin/busybox cat /etc/alpine-release
 if ($LASTEXITCODE -or $version -cne '3.21.3') { throw "Unexpected Alpine release ($version)" }
-& $vmia shell -- /bin/sh -ec 'pwd; echo home-ok > /root/vmia-note; echo layer-ok > /etc/vmia-note'
+& $vmia shell -- /bin/sh -ec 'pwd; echo layer-ok > /etc/vmia-note'
 if ($LASTEXITCODE) { throw 'Cannot write home or package layer' }
 $lines = & $vmia shell -- /bin/sh -ec 'cat /root/vmia-note /etc/vmia-note'
 if ($LASTEXITCODE -or ($lines -join ',') -cne 'home-ok,layer-ok') { throw "Persistence failed ($lines)" }

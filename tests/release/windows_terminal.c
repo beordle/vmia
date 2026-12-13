@@ -101,6 +101,23 @@ static void expect(Session *s, const char *marker) {
     exit(1);
 }
 
+// Use shell expansions so an echoed command cannot satisfy its own check.
+static void editing(Session *s) {
+    send_keys(s, "n=0\rn=$((n+1)); echo history=$n\r");
+    expect(s, "history=1");
+    send_keys(s, "\033[A\r");
+    expect(s, "history=2");
+    send_keys(s, "echo edXit\033[D\033[D\177-ok\005\r");
+    expect(s, "ed-okit");
+    send_keys(s, "echo bad\025echo good''line\r");
+    expect(s, "goodline");
+    send_keys(s, "echo interrupt''ible; sleep 30\r");
+    expect(s, "interruptible");
+    send_keys(s, "\003");
+    send_keys(s, "echo shell''alive\r");
+    expect(s, "shellalive");
+}
+
 static void exercise(Session *s) {
     expect(s, "KEY_READY");
     expect(s, "SIZE=91x27");
@@ -134,8 +151,24 @@ int main(int argc, char **argv) {
     wchar_t first[] = L".\\vmia-windows-x86_64\\vmia.exe run -it --name term --root counter.pack /usr/bin/terminal";
     wchar_t second[] = L".\\vmia-windows-x86_64\\vmia.exe exec -it term /usr/bin/terminal";
     wchar_t shell[] = L".\\vmia-windows-x86_64\\vmia.exe run -it --root alpine.pack -e PS1=VMIA_READY /bin/sh -i";
+    wchar_t bare[] = L".\\vmia-windows-x86_64\\vmia.exe";
     wchar_t login[] = L".\\vmia-windows-x86_64\\vmia.exe shell";
     if (argc == 2) {
+        if (!strcmp(argv[1], "bare")) return client(bare);
+        if (!strcmp(argv[1], "first")) {
+            Session sh = {0};
+            wchar_t command[] = L".\\terminal.exe bare";
+            start(&sh, command);
+            expect(&sh, "#");
+            send_keys(&sh, "cat /etc/alpine-release\r");
+            expect(&sh, "3.21.3");
+            send_keys(&sh, "echo home-ok > /root/vmia-note && echo saved''note\r");
+            expect(&sh, "savednote");
+            send_keys(&sh, "\004");
+            if (finish(&sh, 0)) return 1;
+            puts("No-argument first launch and Ctrl+D passed");
+            return 0;
+        }
         if (!strcmp(argv[1], "login")) return client(login);
         if (!strcmp(argv[1], "default")) {
             Session sh = {0};
@@ -159,6 +192,7 @@ int main(int argc, char **argv) {
         expect(&sh, "VMIA_READY");
         send_keys(&sh, "cat /etc/alpine-rel\t\r");
         expect(&sh, "3.21.3");
+        editing(&sh);
         send_keys(&sh, "exit 37\r");
         if (finish(&sh, 37)) return 1;
         puts("Alpine interactive shell and filename completion passed");
