@@ -1660,12 +1660,22 @@ static int darwin_map_shared_cache(KernelTask *task, const DarwinHost *darwin,
     return result;
 }
 
-static int64_t darwin_entropy(const DarwinHost *darwin, const GuestMemory *memory, uint64_t address, uint64_t count) {
+// Direct Darwin calls enter without the BSD syscall locks. Protect the
+// region table through validation and copy, outside the ABI lock and any
+// host work. A sibling can replace it by changing even an unrelated page.
+static int darwin_copy_out_mm_read(KernelTask *task, uint64_t address, const void *data, size_t size) {
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int error = guest_copy_out(task->process->memory, address, data, size);
+    kernel_lock_release(task);
+    return error;
+}
+
+static int64_t darwin_entropy(KernelTask *task, const DarwinHost *darwin, uint64_t address, uint64_t count) {
     unsigned char bytes[256];
     if (count > sizeof(bytes)) return -LINUX_EIO;
     if (!darwin->entropy) return -LINUX_ENOSYS;
     darwin->entropy(bytes, (size_t)count);
-    return guest_copy_out(memory, address, bytes, (size_t)count);
+    return darwin_copy_out_mm_read(task, address, bytes, (size_t)count);
 }
 
 static DarwinAuditInfo darwin_audit_info(const KernelTask *task) {
@@ -12055,13 +12065,6 @@ static int kevent_copy_in(KernelTask *task, uint64_t address, void *out, size_t 
     return error;
 }
 
-static int kevent_copy_out(KernelTask *task, uint64_t address, const void *data, size_t size) {
-    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
-    int error = guest_copy_out(task->process->memory, address, data, size);
-    kernel_lock_release(task);
-    return error;
-}
-
 static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8], int is_64) {
     enum {
         EV_ADD = 0x0001, EV_DELETE = 0x0002, EV_ENABLE = 0x0004, EV_DISABLE = 0x0008,
@@ -12250,7 +12253,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                     .ident = ev.ident, .filter = ev.filter, .flags = EV_ERROR,
                     .data = err ? darwin_abi_errno(err) : 0, .udata = ev.udata,
                 };
-                if (kevent_copy_out(task, eventlist + (uint64_t)out_count * entry_size, &receipt, entry_size))
+                if (darwin_copy_out_mm_read(task, eventlist + (uint64_t)out_count * entry_size, &receipt, entry_size))
                     return -LINUX_EFAULT;
                 ++out_count;
             } else if (err) {
@@ -12372,7 +12375,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         if (virt_count > 0) {
             kernel_darwin_abi_unlock(task->process);
             for (size_t i = 0; i < virt_count; ++i) {
-                if (kevent_copy_out(task, eventlist + (uint64_t)i * entry_size, &virt_out[i], entry_size))
+                if (darwin_copy_out_mm_read(task, eventlist + (uint64_t)i * entry_size, &virt_out[i], entry_size))
                     return -LINUX_EFAULT;
             }
             return (int64_t)virt_count;
@@ -12434,7 +12437,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                                       .udata = state->kevents[slot].udata};
                 kernel_darwin_abi_unlock(task->process);
                 if (ready[i].flags & (GUEST_EVENT_HUP | GUEST_EVENT_RDHUP)) out.flags |= EV_EOF;
-                if (kevent_copy_out(task, eventlist + delivered * entry_size, &out, entry_size))
+                if (darwin_copy_out_mm_read(task, eventlist + delivered * entry_size, &out, entry_size))
                     return -LINUX_EFAULT;
                 ++delivered;
             }
@@ -14236,7 +14239,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         }
         break;
     }
-    case 500: result.value = darwin_entropy(darwin, memory, call.args[0], call.args[1]); break;
+    case 500: result.value = darwin_entropy(task, darwin, call.args[0], call.args[1]); break; // getentropy
     case 515: case 516: case 544: result.value = darwin_ulock(task, darwin, number, args); break;
     case 0x80000000:                           // ARM64 thread_set_tsd_base
         if (args[3] == 2) {

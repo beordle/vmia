@@ -1406,6 +1406,7 @@ static const char *darwin_syscall_name(int64_t number) {
     case 478: return "bsdthread_ctl";
     case 483: return "csr_check";
     case 484: return "guarded_open_dprotected_np";
+    case 500: return "getentropy";
     case 515: return "ulock_wait";
     case 516: return "ulock_wake";
     case 536: return "shared_region_map_and_slide_2_np";
