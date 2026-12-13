@@ -268,9 +268,28 @@ void kernel_ptable_mappings(KernelProcessTable *table, int32_t pid, uint64_t byt
     KernelPidRecord *p = live_process(table->records, pid);
     if (p) {
         p->mapped_bytes = bytes;
+        // Even a same-size MAP_FIXED replacement can change residency.
+        p->resident_at_ns = 0;
+        p->resident_bytes = 0;
         p->dedicated_worker = dedicated;
     }
     unlock(table);
+}
+
+int kernel_ptable_resident(KernelProcessTable *table, int32_t pid, uint64_t identity, uint64_t bytes, int64_t now) {
+    lock(table);
+    KernelPidRecord *p = live_process(table->records, pid);
+    int error = -LINUX_ESRCH;
+    if (p && p->identity == identity && !p->exiting && !(p->flags & KERNEL_PID_HOST_GONE)) {
+        error = -LINUX_EIO;
+        if (bytes <= p->mapped_bytes) {
+            p->resident_bytes = bytes;
+            p->resident_at_ns = now;
+            error = 0;
+        }
+    }
+    unlock(table);
+    return error;
 }
 
 static uint32_t host_bucket(int64_t host) {
@@ -283,8 +302,7 @@ static int sampled_worker(const KernelPidRecord *p, int64_t host) {
            !p->exiting && !(p->flags & KERNEL_PID_HOST_GONE);
 }
 
-void kernel_ptable_sample_worker(KernelProcessTable *table, int64_t host, uint64_t user_ns,
-                                 uint64_t system_ns, uint64_t resident_bytes) {
+void kernel_ptable_sample_worker(KernelProcessTable *table, int64_t host, uint64_t user_ns, uint64_t system_ns) {
     if (!host || !kernel_ptable_try_lock_word(table, &table->records->lock)) return;
     // A vfork child or an unreaped zombie can name the same host ID.
     // Revalidate even a cached slot. A cold lookup uses only bounded indices.
@@ -305,7 +323,6 @@ void kernel_ptable_sample_worker(KernelProcessTable *table, int64_t host, uint64
     if (p) {
         if (p->user_ns < user_ns) p->user_ns = user_ns;
         if (p->system_ns < system_ns) p->system_ns = system_ns;
-        p->resident_bytes = resident_bytes;
     }
     unlock(table);
 }
@@ -1490,6 +1507,7 @@ int kernel_ptable_set_host(KernelProcessTable *table, int32_t id, int64_t host, 
         if (host && host != record->host) {
             record->host_thread = host_thread;
             record->resident_bytes = 0;
+            record->resident_at_ns = 0;
             record->dedicated_worker = 0;
             record->flags &= (uint8_t)~KERNEL_PID_HOST_GONE;
             record->child_receiver = 0;

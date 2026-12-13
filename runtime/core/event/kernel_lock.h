@@ -76,6 +76,7 @@ typedef struct KernelLocks {
     KernelRwLock files;   // level 4: the mount table, cwd, umask, and the descriptor table's
                           // contents (what a descriptor names; GuestFdTable.lock adds one)
     KernelMutex signals;  // after files: the signal dispositions and the thread list
+    KernelMutex resident; // leaf: serialize concurrent cold RSS requests under mm
 } KernelLocks;
 
 // The locks a task holds, as KernelTask.locks_held records them.

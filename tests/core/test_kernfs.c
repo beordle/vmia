@@ -344,7 +344,10 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK(!strstr(buffer, "VmSize")); // no published memory yet
     CHECK_EQ(kernel_ptable_set_host(&processes, 43, 200, 0), 0);
     kernel_ptable_mappings(&processes, 43, 12 * 4096, 1);
-    kernel_ptable_sample_worker(&processes, 200, 250000000, 30000000, 5 * 4096);
+    kernel_ptable_sample_worker(&processes, 200, 250000000, 30000000);
+    KernelPidRecord owner;
+    CHECK_EQ(kernel_ptable_get(&processes, 43, &owner), 0);
+    CHECK_EQ(kernel_ptable_resident(&processes, 43, owner.identity, 5 * 4096, 100), 0);
     read_path(table, "/proc/43/stat", buffer, sizeof(buffer), &error);
     CHECK(!error && strstr(buffer, " 25 3 0 0 20 0 2 0 ") && strstr(buffer, " 49152 5 "));
     read_path(table, "/proc/43/status", buffer, sizeof(buffer), &error);

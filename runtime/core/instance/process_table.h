@@ -70,7 +70,7 @@ enum {
     KERNEL_PID_EXE = 256,         // the longest executable path a process shows others
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
-    KERNEL_PID_TABLE_VERSION = 28,
+    KERNEL_PID_TABLE_VERSION = 29,
     KERNEL_PROC_WATCHES = HOST_PROC_WATCHES,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
@@ -168,6 +168,7 @@ typedef struct {
     uint64_t user_ns, system_ns; // process: cumulative CPU, including the final sample at exit
     // Live memory counters belong to this binding only. Never stored in a snapshot.
     uint64_t mapped_bytes, resident_bytes;
+    int64_t resident_at_ns; // host monotonic time, 0 until sampled for these mappings
     int dedicated_worker; // this process alone may charge its host's CPU and working set
     uint64_t children_user_ns, children_system_ns; // process: CPU time credited by consuming guest waits
     uint64_t start_ns;  // when it was created, on the monotonic clock
@@ -893,8 +894,9 @@ int kernel_ptable_usage(KernelProcessTable *table, KernelUsageSample *out);
 void kernel_ptable_sample(KernelProcessTable *table, KernelUsageSample sample, unsigned cpus);
 void kernel_ptable_mappings(KernelProcessTable *table, int32_t pid, uint64_t bytes, int dedicated);
 // The supervisor pins the host until after publication. Never waits for a worker.
-void kernel_ptable_sample_worker(KernelProcessTable *table, int64_t host, uint64_t user_ns,
-                                 uint64_t system_ns, uint64_t resident_bytes);
+void kernel_ptable_sample_worker(KernelProcessTable *table, int64_t host, uint64_t user_ns, uint64_t system_ns);
+// Only the address space owner publishes RSS, under the memory read lock.
+int kernel_ptable_resident(KernelProcessTable *table, int32_t pid, uint64_t identity, uint64_t bytes, int64_t now);
 
 // The ids of the processes (threads too with `threads`) from `after` up, in order, at most `max`:
 // how many. For /proc.

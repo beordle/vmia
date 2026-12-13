@@ -7,7 +7,25 @@ def usage(pid):
     cpu = int(fields[11]) + int(fields[12])
     vsz, rss = int(fields[20]) // 1024, int(fields[21]) * 4
     print("pid", pid, "cpu ticks", cpu, "VSZ KiB", vsz, "RSS KiB", rss, flush=True)
+    assert 0 < rss <= vsz
     return cpu, vsz, rss
+
+# Allocate a sparse mapping large enough to exercise working-set filtering.
+# Merely observing it must not fault pages into the guest.
+own = os.getpid()
+base = usage(own)
+sparse = mmap.mmap(-1, 384 << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+empty = usage(own)
+assert empty[1] >= base[1] + 384 * 1024 and abs(empty[2] - base[2]) < 8192
+for offset in range(0, len(sparse), 16 * 4096):
+    sparse[offset] = 1
+time.sleep(1.15)
+touched = usage(own)
+assert 20 * 1024 < touched[2] - empty[2] < 28 * 1024
+sparse.close()
+released = usage(own)
+assert abs(released[2] - base[2]) < 8192
+print("Sparse guest RSS and immediate unmap passed", flush=True)
 
 reader, writer = os.pipe()
 pid = os.fork()
@@ -41,6 +59,7 @@ try:
     pages = list(map(int,(proc / "statm").read_text().split()))
     assert len(pages) == 7 and pages[0] * 4 == status["VmSize"] == high[1]
     assert abs(pages[1] * 4 - status["VmRSS"]) < 2048
+    assert abs(high[2] - status["VmRSS"]) < 2048
     os.write(writer, b"y")
     time.sleep(2.5)
     after = usage(pid)

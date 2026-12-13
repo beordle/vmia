@@ -17,6 +17,7 @@
 #include "../net/loopback.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
+#include "core/task/remote.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -1370,6 +1371,12 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         if (!fs->exe_file) return -LINUX_ENOENT;
         *out = (KernelOpened){.existing = guest_file_retain(fs->exe_file)};
         return 0;
+    }
+    // Materialize RSS only for a contents open, not a directory walk or stat(2).
+    if ((what == FILE_STAT || what == FILE_STATUS || what == FILE_STATM) && kernel_current &&
+        kernel_current->process->instance == fs->instance) {
+        error = kernel_remote_resident(kernel_current, &target.view.process);
+        if (error) return error == -LINUX_ESRCH ? -LINUX_ENOENT : error;
     }
     // The other links are followed by path (procfs_readlink); nothing else is left to open.
     if (what == LINK_EXE || what == LINK_CWD) return -LINUX_ELOOP;

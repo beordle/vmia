@@ -28,6 +28,7 @@ enum {
     KERNEL_REMOTE_FORCE_WRITE, // as a debugger writes (FOLL_FORCE): its code too
     KERNEL_REMOTE_TRAP,        // thread `address` of the process looks at the trap its tracer set
                                // (kernel_signal_trap): PTRACE_INTERRUPT
+    KERNEL_REMOTE_RESIDENT,    // refresh the guest RSS of process identity 'address'
     KERNEL_REMOTE_THREAD_OPS = 16,
 };
 
@@ -52,6 +53,9 @@ int64_t kernel_remote_write(struct KernelTask *task, int32_t pid, uint32_t space
 // The relay of `process`'s host process (`relay`, its stand-in task, holding the SIGNAL class's
 // locks, or the host's lock): answers the memory requests made of it.
 void kernel_remote_serve(struct KernelProcess *process, struct KernelTask *relay);
+
+// Refresh a procfs view on demand, without sending guest addresses to the reader.
+int kernel_remote_resident(struct KernelTask *task, KernelPidRecord *process);
 
 // process_vm_readv and process_vm_writev (`write`).
 int64_t kernel_sys_process_vm(struct KernelTask *task, const uint64_t args[6], int write);

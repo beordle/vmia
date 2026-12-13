@@ -12,6 +12,7 @@
 #include "abi_wire.h"
 
 struct KernelProcess;
+struct GuestMemory;
 struct KernelTask;
 struct GuestFdResource;
 struct KernelHandoff;
@@ -163,6 +164,9 @@ typedef struct HostMem {
     int (*noreplace_collision)(struct KernelTask *task, const uint64_t args[6]);
     // memfd_create(2) where the instance keeps no tmpfs of its own (core/fs/tmpfs.h).
     int64_t (*memfd_create)(struct KernelTask *task, uint64_t name, uint64_t flags);
+    // Resident bytes of guest mappings only. The caller keeps the address space
+    // stable. Querying residency must not touch or fault in the guest pages.
+    int64_t (*resident)(const struct GuestMemory *memory, uint64_t mapped_bytes);
 } HostMem;
 
 // What makes and changes the worker's guest tasks: their host threads and processes, the

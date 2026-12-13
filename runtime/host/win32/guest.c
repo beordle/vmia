@@ -1216,6 +1216,7 @@ static void task_thread_bases(KernelTask *task, int set, uint64_t bases[2]) {
 }
 
 static const HostMem host_mem = {
+    .resident = windows_guest_resident,
     .map = mem_map, .unmap = mem_unmap, .protect = mem_protect, .remap = mem_remap, .advise = mem_advise,
     .mincore = mem_mincore, .sync = mem_sync, .brk = mem_brk, .map_file = map_file,
 };
