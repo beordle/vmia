@@ -51,7 +51,11 @@ typedef struct {
     DarwinIOPropMatch props[DARWIN_IO_PROP_MATCH_MAX];
     uint32_t prop_count;
     uint64_t entry_id;
-    int unmatched;
+    int unmatched, present;
+} DarwinIOSelector;
+
+typedef struct {
+    DarwinIOSelector service, parent;
 } DarwinIOMatch;
 
 typedef struct {

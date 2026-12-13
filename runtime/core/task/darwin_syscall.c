@@ -8881,45 +8881,72 @@ static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_
     return DARWIN_KERN_INVALID_ADDRESS;
 }
 
-static int darwin_iokit_matching_entries(KernelTask *task, const uint8_t *bytes, uint32_t length,
-                                         int flat_properties, uint32_t *matches) {
-    DarwinIOMatch match;
-    if (!darwin_iokit_match(bytes, length, &match, flat_properties)) return 0;
-    *matches = 0;
-    if (match.unmatched) return 1;
+static uint32_t darwin_iokit_select(KernelTask *task, const DarwinIOSelector *match) {
+    uint32_t matches = 0;
+    if (match->unmatched) return 0;
     const KernelDarwinDevices *devices = task->process->instance ? task->process->instance->darwin_devices : NULL;
-    if (*match.property_exists && kernel_ptable_darwin_sandbox_iokit_property(
-            kernel_cred_table(task->process), task->process->pid, match.property_exists)) return 1;
+    if (*match->property_exists && kernel_ptable_darwin_sandbox_iokit_property(
+            kernel_cred_table(task->process), task->process->pid, match->property_exists)) return 0;
     for (unsigned object = IO_PLATFORM; object < IO_REGISTRY_END; ++object) {
         const DarwinRegistryEntry *entry = &darwin_io_registry[object];
-        if (match.entry_id && ((UINT64_C(1) << 32) | (uint64_t)object) != match.entry_id) continue;
-        if (*match.provider_class && !darwin_iokit_conforms(object, match.provider_class)) continue;
-        if (*match.name && strcmp(match.name, entry->name)) continue;
+        if (match->entry_id && ((UINT64_C(1) << 32) | (uint64_t)object) != match->entry_id) continue;
+        if (*match->provider_class && !darwin_iokit_conforms(object, match->provider_class)) continue;
+        if (*match->name && strcmp(match->name, entry->name)) continue;
         DarwinIOProperty dynamic_prop = {0};
-        if (*match.property_exists && !darwin_iokit_find_property(devices, object, match.property_exists, &dynamic_prop))
+        if (*match->property_exists && !darwin_iokit_find_property(devices, object, match->property_exists, &dynamic_prop))
             continue;
-        if (*match.resource && (object != IO_RESOURCES || !darwin_iokit_find_property(NULL, object, match.resource, &dynamic_prop))) continue;
+        if (*match->resource && (object != IO_RESOURCES || !darwin_iokit_find_property(NULL, object, match->resource, &dynamic_prop))) continue;
         int props_ok = 1;
-        for (uint32_t p = 0; p < match.prop_count; ++p) {
-            const DarwinIOProperty *prop = darwin_iokit_find_property(NULL, object, match.props[p].key, &dynamic_prop);
+        for (uint32_t p = 0; p < match->prop_count; ++p) {
+            const DarwinIOProperty *prop = darwin_iokit_find_property(NULL, object, match->props[p].key, &dynamic_prop);
             if (!prop) { props_ok = 0; break; }
-            if (match.props[p].type == DARWIN_IO_PROPERTY_BOOL) {
+            if (match->props[p].type == DARWIN_IO_PROPERTY_BOOL) {
                 if ((prop->type != DARWIN_IO_PROPERTY_BOOL && prop->type != DARWIN_IO_PROPERTY_NUMBER) || !prop->value ||
-                    ((*(const uint64_t *)prop->value != 0) != (match.props[p].number != 0))) { props_ok = 0; break; }
-            } else if (match.props[p].type == DARWIN_IO_PROPERTY_NUMBER) {
+                    ((*(const uint64_t *)prop->value != 0) != (match->props[p].number != 0))) { props_ok = 0; break; }
+            } else if (match->props[p].type == DARWIN_IO_PROPERTY_NUMBER) {
                 if (prop->type != DARWIN_IO_PROPERTY_NUMBER || !prop->value ||
-                    *(const uint64_t *)prop->value != match.props[p].number) { props_ok = 0; break; }
-            } else if (match.props[p].type == DARWIN_IO_PROPERTY_STRING) {
-                size_t slen = strlen(match.props[p].string);
+                    *(const uint64_t *)prop->value != match->props[p].number) { props_ok = 0; break; }
+            } else if (match->props[p].type == DARWIN_IO_PROPERTY_STRING) {
+                size_t slen = strlen(match->props[p].string);
                 if (prop->type != DARWIN_IO_PROPERTY_STRING || !prop->value ||
-                    prop->size != slen || memcmp(prop->value, match.props[p].string, slen)) { props_ok = 0; break; }
+                    prop->size != slen || memcmp(prop->value, match->props[p].string, slen)) { props_ok = 0; break; }
             } else {
                 props_ok = 0;
                 break;
             }
         }
         if (!props_ok) continue;
-        *matches |= IO_ENTRY_BIT(object);
+        matches |= IO_ENTRY_BIT(object);
+    }
+    return matches;
+}
+
+// IOParentMatch is a strict ancestor test in the service plane. A provider
+// may be several levels up, and a service can have more than one parent.
+static int darwin_iokit_has_parent(unsigned object, uint32_t providers) {
+    uint32_t seen = IO_ENTRY_BIT(object);
+    uint32_t pending = darwin_io_registry[object].planes[IO_SERVICE_PLANE].parents;
+    while (pending & ~seen) {
+        unsigned parent = darwin_iokit_first_entry(pending & ~seen);
+        if (!parent) break;
+        if (providers & IO_ENTRY_BIT(parent)) return 1;
+        seen |= IO_ENTRY_BIT(parent);
+        pending |= darwin_io_registry[parent].planes[IO_SERVICE_PLANE].parents;
+    }
+    return 0;
+}
+
+static int darwin_iokit_matching_entries(KernelTask *task, const uint8_t *bytes, uint32_t length,
+                                         int flat_properties, uint32_t *matches) {
+    DarwinIOMatch match;
+    if (!darwin_iokit_match(bytes, length, &match, flat_properties)) return 0;
+    *matches = darwin_iokit_select(task, &match.service);
+    if (*matches && match.parent.present) {
+        uint32_t providers = darwin_iokit_select(task, &match.parent);
+        for (unsigned object = IO_PLATFORM; object < IO_REGISTRY_END; ++object) {
+            if ((*matches & IO_ENTRY_BIT(object)) && !darwin_iokit_has_parent(object, providers))
+                *matches &= ~IO_ENTRY_BIT(object);
+        }
     }
     return 1;
 }

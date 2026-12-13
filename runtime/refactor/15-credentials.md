@@ -394,3 +394,40 @@ itself. This change does not implement a key store, run kernel extensions or
 forward requests to host security services. On this machine the native
 diagnostic passed and the guest was missing both providers. No successful
 account login or other macOS version was tested.
+
+## 15. Darwin service providers and IOParentMatch
+
+A service can be matched through a provider above its immediate parent.
+The macOS 26 registry, for example, matches IOSurfaceRoot with either
+IOResources or IOPlatformExpertDevice as an ancestor. IOResources does not
+match itself. Decode the outer dictionary and one IOParentMatch dictionary
+with the same binary object table. IOCFSerialize can refer to the original
+IOProviderClass symbol by index. It can also reuse the IOKit property name
+as a string value in IOResourceMatch. A symbol includes a terminating zero
+in its serialized length while a string does not.
+
+The core computes candidates and providers separately using the same
+selector and caller visibility for IOPropertyExistsMatch. For each candidate
+walk the IOService plane with a visited mask, excluding the candidate itself.
+IOPropertyMatch inside the provider dictionary applies to that provider.
+Nested IOParentMatch chains and loading kernel drivers are outside this
+implementation. Check I runs the registry fixture on macOS and Shadow,
+including direct, transitive, self, absent and resource-constrained queries,
+a shared symbol, the actual platform name, and property presence.
+The Shadow IOKit smoke also
+checks that a restricted platform property cannot satisfy an ancestor query.
+
+The read-only account probe reports platform and resource matching before
+looking for published services. On this macOS installation the personality
+in AppleVirtualPlatform requires IOPlatformExpertDevice with IONameMatch
+AppleVirtualPlatformARM to publish AppleVirtualPlatformARMPE. AppleVPKeyStore
+declares dependencies on AppleVirtualPlatform and AppleVPCredentialManager.
+The service classes AppleKeyStore and AppleCredentialManager are shared
+with other drivers. Report CFBundleIdentifier where available to identify
+their implementations. A matching IOResources node establishes neither
+driver availability nor a working user client. These checks do not change
+the platform identity, create credential providers or verify login.
+
+The fixture ran on this Mac and Shadow, including full guest discovery.
+It has not been validated on an Apple virtual machine publishing the VP
+drivers. No complete check I, snapshot run or Windows run was performed.

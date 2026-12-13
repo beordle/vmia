@@ -22,6 +22,17 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static int check_platform_parent(mach_port_t port, int visible) {
+    CFMutableDictionaryRef query = IOServiceMatching("IOResources");
+    CFMutableDictionaryRef parent = IOServiceMatching("IOPlatformExpertDevice");
+    CFDictionarySetValue(parent, CFSTR("IOPropertyExistsMatch"), CFSTR("model"));
+    CFDictionarySetValue(query, CFSTR("IOParentMatch"), parent);
+    CFRelease(parent);
+    io_service_t result = IOServiceGetMatchingService(port, query);
+    if (result) IOObjectRelease(result);
+    return !!result != visible;
+}
+
 static int verify_registry_and_audit_policy(io_registry_entry_t platform, io_registry_entry_t resources) {
     struct SandboxProfile;
     void *library = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_LAZY);
@@ -53,6 +64,7 @@ static int verify_registry_and_audit_policy(io_registry_entry_t platform, io_reg
     if (!query) return 1;
     CFDictionarySetValue(query, CFSTR("IOPropertyExistsMatch"), CFSTR("model"));
     if (IOServiceGetMatchingService(kIOMainPortDefault, query)) return 1;
+    if (check_platform_parent(kIOMainPortDefault, 0)) return 1;
     CFTypeRef allowed = IORegistryEntryCreateCFProperty(resources, CFSTR("IOKit"), NULL, 0);
     if (!allowed) return 1;
     CFRelease(allowed);
@@ -589,16 +601,15 @@ static int verify_storage(mach_port_t main_port) {
     return !same || provider_error;
 }
 
-// A launch event can select a service by property presence, without
-// specifying a value. Check the registry and the per-service predicate.
-static int check_property_exists(mach_port_t port, const char *class_name, CFStringRef key) {
+// Check both lookup paths against the same positive and negative selector.
+static int check_selector(mach_port_t port, const char *class_name, CFStringRef selector, CFStringRef value) {
     io_service_t service = IOServiceGetMatchingService(port, IOServiceMatching(class_name));
     if (!service) return 1;
     int error = 0;
     for (int present = 0; present <= 1 && !error; ++present) {
         CFMutableDictionaryRef query = IOServiceMatching(class_name);
         if (!query) { error = 1; break; }
-        CFDictionarySetValue(query, CFSTR("IOPropertyExistsMatch"), present ? key : CFSTR("VMIAAbsentProperty"));
+        CFDictionarySetValue(query, selector, present ? value : CFSTR("VMIAAbsentValue"));
         boolean_t matches = 0;
         kern_return_t kr = IOServiceMatchPropertyTable(service, query, &matches);
         io_service_t found = IOServiceGetMatchingService(port, query);
@@ -606,24 +617,140 @@ static int check_property_exists(mach_port_t port, const char *class_name, CFStr
         if (found) IOObjectRelease(found);
     }
     IOObjectRelease(service);
-    if (error) fprintf(stderr, "Incorrect IOPropertyExistsMatch for %s\n", class_name);
+    if (error) fprintf(stderr, "Incorrect registry selector for %s\n", class_name);
     return error;
 }
 
-// Report only registry topology. Do not open a user client or request
-// any key material. The virtual platform need not have a physical SEP.
+// A platform-specific name miss only means something if the actual name works.
+static int check_platform_name(mach_port_t port) {
+    io_service_t platform = IOServiceGetMatchingService(port, IOServiceMatching("IOPlatformExpertDevice"));
+    if (!platform) return 1;
+    io_name_t name;
+    kern_return_t kr = IORegistryEntryGetName(platform, name);
+    IOObjectRelease(platform);
+    if (kr) return 1;
+    CFStringRef current = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+    if (!current) return 1;
+    int error = check_selector(port, "IOPlatformExpertDevice", CFSTR("IONameMatch"), current);
+    CFRelease(current);
+    return error;
+}
+
+// IOParentMatch searches the IOService ancestors, excluding the service itself.
+static CFMutableDictionaryRef with_parent(const char *child, const char *ancestor, const char *resource) {
+    CFMutableDictionaryRef query = IOServiceMatching(child);
+    CFMutableDictionaryRef parent = IOServiceMatching(ancestor);
+    if (resource) {
+        CFStringRef key = CFStringCreateWithCString(NULL, resource, kCFStringEncodingASCII);
+        CFDictionarySetValue(parent, CFSTR("IOResourceMatch"), key);
+        CFRelease(key);
+    }
+    CFDictionarySetValue(query, CFSTR("IOParentMatch"), parent);
+    CFRelease(parent);
+    return query;
+}
+
+// IOCFSerialize may encode the resource value as a reference to the
+// identically named symbol in the preceding IOPropertyMatch dictionary.
+static int check_resource_reference(mach_port_t port) {
+    CFMutableDictionaryRef query = IOServiceMatching("IOSurfaceRoot");
+    CFMutableDictionaryRef parent = IOServiceMatching("IOResources");
+    CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                           &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(props, CFSTR("IOKit"), CFSTR("IOService"));
+    CFDictionarySetValue(parent, CFSTR("IOPropertyMatch"), props);
+    CFDictionarySetValue(parent, CFSTR("IOResourceMatch"), CFSTR("IOKit"));
+    CFDictionarySetValue(query, CFSTR("IOParentMatch"), parent);
+    CFRelease(props);
+    CFRelease(parent);
+    io_service_t service = IOServiceGetMatchingService(port, query);
+    if (service) IOObjectRelease(service);
+    else fputs("Incorrect IOResources property and resource match\n", stderr);
+    return !service;
+}
+
+static int check_parent_match(mach_port_t port) {
+    static const struct {
+        const char *child, *ancestor, *resource;
+        int expected;
+    } cases[] = {
+        {"IOResources", "IOPlatformExpertDevice", NULL, 1},
+        {"IOResources", "IOResources", NULL, 0},
+        {"IOSurfaceRoot", "IOPlatformExpertDevice", NULL, 1},
+        {"IOSurfaceRoot", "IOResources", "IOKit", 1},
+        {"IOSurfaceRoot", "IOResources", "VMIAAbsentResource", 0},
+        {"IOSurfaceRoot", "VMIAMissingClass", NULL, 0},
+    };
+    int error = 0;
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        io_service_t service = IOServiceGetMatchingService(port, IOServiceMatching(cases[i].child));
+        if (!service) return 1;
+        CFMutableDictionaryRef query = with_parent(cases[i].child, cases[i].ancestor, cases[i].resource);
+        boolean_t matches = 0;
+        kern_return_t kr = IOServiceMatchPropertyTable(service, query, &matches);
+        io_iterator_t iter = IO_OBJECT_NULL;
+        kern_return_t status = IOServiceGetMatchingServices(port, query, &iter);
+        io_service_t found = iter ? IOIteratorNext(iter) : IO_OBJECT_NULL;
+        if (kr || status || !!matches != cases[i].expected || !!found != cases[i].expected ||
+            (found && !IOObjectIsEqualTo(service, found))) {
+            fprintf(stderr, "Incorrect IOParentMatch case %u: table=%d iterator=%d\n", i, matches, !!found);
+            error = 1;
+        }
+        if (found) IOObjectRelease(found);
+        if (iter) IOObjectRelease(iter);
+        IOObjectRelease(service);
+    }
+    return error;
+}
+
+// A class name alone cannot distinguish AppleSEPKeyStore from AppleVPKeyStore.
+// Check the provider selectors separately from the services they would publish.
+// This is registry discovery only. It never opens a user client.
 static int check_account_services(mach_port_t port) {
-    const char *classes[] = {"AppleKeyStore", "AppleCredentialManager", "AppleSEPManager",
-                             "AppleVirtualPlatformARMPE"};
+    CFMutableDictionaryRef platform = IOServiceMatching("IOPlatformExpertDevice");
+    CFDictionarySetValue(platform, CFSTR("IONameMatch"), CFSTR("AppleVirtualPlatformARM"));
+    io_service_t vp = IOServiceGetMatchingService(port, platform);
+    CFMutableDictionaryRef resources = IOServiceMatching("IOResources");
+    CFDictionarySetValue(resources, CFSTR("IOResourceMatch"), CFSTR("IOKit"));
+    io_service_t kit = IOServiceGetMatchingService(port, resources);
+    printf("IOPlatformExpertDevice AppleVirtualPlatformARM=%d\n", !!vp);
+    printf("IOResources IOKit=%d\n", !!kit);
+    if (vp) IOObjectRelease(vp);
+    if (kit) IOObjectRelease(kit);
+
+    static const struct {
+        const char *name, *parent, *resource;
+        int required;
+    } classes[] = {
+        {"AppleKeyStore", "IOResources", "IOKit", 1},
+        {"AppleCredentialManager", "IOResources", NULL, 1},
+        {"AppleVirtualPlatformARMPE", "IOPlatformExpertDevice", NULL, 0},
+        {"AppleSEPManager", NULL, NULL, 0},
+    };
     int missing = 0;
     for (unsigned i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
-        io_service_t service = IOServiceGetMatchingService(port, IOServiceMatching(classes[i]));
-        io_registry_entry_t parent = IO_OBJECT_NULL;
-        int resources = service && !IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) &&
-                        IOObjectConformsTo(parent, "IOResources");
-        printf("%s present=%d parent_IOResources=%d\n", classes[i], !!service, resources);
-        if (i < 2 && !resources) missing = 1;
-        if (parent) IOObjectRelease(parent);
+        const char *name = classes[i].name;
+        io_service_t service = IOServiceGetMatchingService(port, IOServiceMatching(name));
+        char bundle[192] = {0};
+        if (service) {
+            CFTypeRef id = IORegistryEntryCreateCFProperty(service, CFSTR("CFBundleIdentifier"), NULL, 0);
+            if (id && CFGetTypeID(id) == CFStringGetTypeID() &&
+                !CFStringGetCString(id, bundle, sizeof(bundle), kCFStringEncodingUTF8)) bundle[0] = 0;
+            if (id) CFRelease(id);
+        }
+        printf("%s present=%d driver=%s", name, !!service, *bundle ? bundle : "-");
+        if (classes[i].parent) {
+            io_registry_entry_t parent = IO_OBJECT_NULL;
+            int direct = service && !IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) &&
+                         IOObjectConformsTo(parent, classes[i].parent);
+            io_service_t found = IOServiceGetMatchingService(port, with_parent(name, classes[i].parent,
+                                                                             classes[i].resource));
+            printf(" parent_%s=%d provider_match=%d", classes[i].parent, direct, !!found);
+            if (classes[i].required && (!direct || !found)) missing = 1;
+            if (found) IOObjectRelease(found);
+            if (parent) IOObjectRelease(parent);
+        }
+        putchar('\n');
         if (service) IOObjectRelease(service);
     }
     if (missing) fputs("Missing account providers under IOResources\n", stderr);
@@ -636,8 +763,13 @@ int main(int argc, char **argv) {
     mach_port_t main_port;
     if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
     if (argc == 2 && (!strcmp(argv[1], "--registry") || !strcmp(argv[1], "--account-services"))) {
-        int error = check_property_exists(main_port, "IOResources", CFSTR("IOKit"));
-        error |= check_property_exists(main_port, "IOPlatformExpertDevice", CFSTR("model"));
+        int error = check_platform_name(main_port);
+        CFStringRef exists = CFSTR("IOPropertyExistsMatch");
+        error |= check_selector(main_port, "IOResources", exists, CFSTR("IOKit"));
+        error |= check_selector(main_port, "IOPlatformExpertDevice", exists, CFSTR("model"));
+        error |= check_parent_match(main_port);
+        error |= check_resource_reference(main_port);
+        error |= check_platform_parent(main_port, 1);
         if (!strcmp(argv[1], "--account-services")) error |= check_account_services(main_port);
         return mach_port_deallocate(mach_task_self(), main_port) || error;
     }

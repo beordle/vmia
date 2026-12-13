@@ -70,22 +70,10 @@ const char *darwin_iokit_string(const uint8_t *bytes, size_t size, size_t max) {
     return size ? NULL : name;
 }
 
-static const uint8_t *read_binary(const uint8_t **bytes, size_t *size, uint32_t *tag) {
-    if (*size < 4) return NULL;
-    memcpy(tag, *bytes, 4);
-    // A number's low bits describe its integer width. Its value occupies eight bytes.
-    uint32_t padded = (*tag & ~(END | LENGTH)) == NUMBER ? 8 : ((*tag & LENGTH) + 3) & ~3u;
-    if (padded > *size - 4) return NULL;
-    const uint8_t *value = *bytes + 4;
-    *bytes += 4 + padded;
-    *size -= 4 + padded;
-    return value;
-}
-
 typedef struct {
     uint32_t type, width;
     uint64_t number;
-    const char *symbol;
+    const char *text;
 } DarwinBinaryObject;
 
 typedef struct {
@@ -141,15 +129,18 @@ static int parse_binary_value(const uint8_t **bytes, size_t *size, int depth, Da
     if (type != SYMBOL && type != STRING && type != DATA) return 0;
     size_t padded = (len + 3u) & ~3u;
     if (padded > *size) return 0;
-    if (table && type == SYMBOL) table->items[slot].symbol = counted_string(*bytes, len);
+    if (table && type == STRING) {
+        table->items[slot].width = len;
+        table->items[slot].text = (const char *)*bytes;
+    }
+    if (table && type == SYMBOL) {
+        table->items[slot].text = counted_string(*bytes, len);
+        table->items[slot].width = len ? len - 1 : 0;
+    }
     *bytes += padded;
     *size -= padded;
     if (out_obj) *out_obj = table ? &table->items[slot] : NULL;
     return 1;
-}
-
-static int skip_binary_value(const uint8_t **bytes, size_t *size, int depth, uint32_t *out_tag) {
-    return parse_binary_value(bytes, size, depth, NULL, out_tag, NULL);
 }
 
 static int parse_plane_dict(const uint8_t **bytes, size_t *size, DarwinBinaryTable *table,
@@ -170,13 +161,13 @@ static int parse_plane_dict(const uint8_t **bytes, size_t *size, DarwinBinaryTab
         uint32_t ktag, vtag;
         const DarwinBinaryObject *kobj = NULL, *vobj = NULL;
         if (!parse_binary_value(bytes, size, 1, table, &ktag, &kobj) ||
-            (ktag & END) || !kobj || kobj->type != SYMBOL || !kobj->symbol)
+            (ktag & END) || !kobj || kobj->type != SYMBOL || !kobj->text)
             return 0;
         if (!parse_binary_value(bytes, size, 1, table, &vtag, &vobj) || !vobj)
             return 0;
         if ((vtag & END) != (i + 1 == count ? END : 0)) return 0;
         if (vobj->type != NUMBER) continue;
-        const char *k = kobj->symbol;
+        const char *k = kobj->text;
         if (!strcmp(k, "IOSurfacePlaneWidth")) plane->width = (uint32_t)vobj->number;
         else if (!strcmp(k, "IOSurfacePlaneHeight")) plane->height = (uint32_t)vobj->number;
         else if (!strcmp(k, "IOSurfacePlaneBytesPerElement")) plane->bytes_per_element = (uint32_t)vobj->number;
@@ -215,9 +206,9 @@ uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t
         uint32_t tag;
         const DarwinBinaryObject *key_obj = NULL, *val_obj = NULL;
         if (!parse_binary_value(&bytes, &size, 0, &table, &tag, &key_obj) ||
-            (tag & END) || !key_obj || key_obj->type != SYMBOL || !key_obj->symbol)
+            (tag & END) || !key_obj || key_obj->type != SYMBOL || !key_obj->text)
             return DARWIN_IO_RETURN_BAD_ARGUMENT;
-        const char *key = key_obj->symbol;
+        const char *key = key_obj->text;
         unsigned field = 0;
         while (field < KEYS && strcmp(keys[field], key)) ++field;
         uint32_t end = i + 1 == count ? END : 0;
@@ -319,152 +310,97 @@ uint32_t darwin_iokit_surface_layout(const uint8_t *bytes, size_t size, uint64_t
     return 0;
 }
 
-static int read_prop_match_value(const uint8_t **bytes, size_t *size, const char *pkey, int is_end,
-                                 DarwinIOMatch *match) {
-    if (strlen(pkey) >= DARWIN_IO_NAME_MAX || *size < 4 || match->prop_count >= DARWIN_IO_PROP_MATCH_MAX) return 0;
-    uint32_t vtag;
-    memcpy(&vtag, *bytes, 4);
-    if ((vtag & END) != (is_end ? END : 0)) return 0;
-    uint32_t vtype = vtag & ~(END | LENGTH);
-    uint32_t vlen = vtag & LENGTH;
-    DarwinIOPropMatch *pm = &match->props[match->prop_count];
-    *pm = (DarwinIOPropMatch){0};
-    memcpy(pm->key, pkey, strlen(pkey) + 1);
-    if (vtype == BOOLEAN) {
-        *bytes += 4;
-        *size -= 4;
-        pm->type = DARWIN_IO_PROPERTY_BOOL;
-        pm->number = vlen != 0;
-        match->prop_count++;
-        return 1;
-    }
-    if (vtype == NUMBER && *size >= 12) {
-        uint64_t val = 0;
-        memcpy(&val, *bytes + 4, 8);
-        *bytes += 12;
-        *size -= 12;
-        pm->type = DARWIN_IO_PROPERTY_NUMBER;
-        pm->number = val;
-        match->prop_count++;
-        return 1;
-    }
-    if (vtype == STRING && vlen > 0 && vlen < DARWIN_IO_NAME_MAX) {
-        size_t padded = (vlen + 3u) & ~(size_t)3u;
-        if (*size < 4 + padded || memchr(*bytes + 4, 0, vlen)) return 0;
-        pm->type = DARWIN_IO_PROPERTY_STRING;
-        memcpy(pm->string, *bytes + 4, vlen);
-        *bytes += 4 + padded;
-        *size -= 4 + padded;
-        match->prop_count++;
-        return 1;
-    }
-    return 0;
+static int match_string(const DarwinBinaryObject *value, char *out) {
+    if ((value->type != STRING && value->type != SYMBOL) || !value->text ||
+        !value->width || value->width >= DARWIN_IO_NAME_MAX ||
+        memchr(value->text, 0, value->width)) return 0;
+    memcpy(out, value->text, value->width);
+    out[value->width] = 0;
+    return 1;
 }
 
-int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match, int flat_properties) {
-    uint32_t signature, dictionary;
-    if (size < 8) return 0;
-    memcpy(&signature, bytes, 4);
-    memcpy(&dictionary, bytes + 4, 4);
-    uint32_t count = dictionary & LENGTH;
-    if (signature != SIGNATURE || (dictionary & ~LENGTH) != (END | DICTIONARY) || !count || count > 32) return 0;
-    bytes += 8;
-    size -= 8;
-    *match = (DarwinIOMatch){0};
+static int match_property(DarwinIOSelector *selector, const char *key, const DarwinBinaryObject *value) {
+    if (strlen(key) >= DARWIN_IO_NAME_MAX || selector->prop_count >= DARWIN_IO_PROP_MATCH_MAX) return 0;
+    DarwinIOPropMatch *pm = &selector->props[selector->prop_count];
+    if (value->type == STRING || value->type == SYMBOL) {
+        if (!match_string(value, pm->string)) return 0;
+    } else if (value->type == BOOLEAN || value->type == NUMBER) {
+        pm->number = value->number;
+    } else return 0;
+    memcpy(pm->key, key, strlen(key) + 1);
+    pm->type = value->type == SYMBOL ? STRING : value->type;
+    ++selector->prop_count;
+    return 1;
+}
+
+// The serializer can reuse the IOProviderClass symbol from the outer dictionary
+// in IOParentMatch. All dictionaries in a query share one object index space.
+static int match_dictionary(const uint8_t **bytes, size_t *size, DarwinBinaryTable *table,
+                            DarwinIOSelector *selector, DarwinIOSelector *parent, uint32_t end,
+                            int properties_only, int flat_properties) {
+    uint32_t tag;
+    if (*size < 4 || table->count >= sizeof(table->items) / sizeof(table->items[0])) return 0;
+    memcpy(&tag, *bytes, 4);
+    uint32_t count = tag & LENGTH;
+    if ((tag & ~LENGTH) != (DICTIONARY | end) || count > 32) return 0;
+    *bytes += 4;
+    *size -= 4;
+    table->items[table->count++] = (DarwinBinaryObject){.type = DICTIONARY};
+    if (!properties_only && !count) return 0;
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t tag;
-        const uint8_t *symbol = read_binary(&bytes, &size, &tag);
-        if (!symbol || (tag & ~LENGTH) != SYMBOL) return 0;
-        const char *key = counted_string(symbol, tag & LENGTH);
-        if (!key) return 0;
-        if (!strcmp(key, "IOPropertyMatch")) {
-            const uint8_t *saved_bytes = bytes;
-            size_t saved_size = size;
-            if (size < 4) return 0;
-            uint32_t dtag;
-            memcpy(&dtag, bytes, 4);
-            uint32_t dcount = dtag & LENGTH;
-            if ((dtag & ~(END | LENGTH)) == DICTIONARY && (dtag & END) == (i + 1 == count ? END : 0) &&
-                match->prop_count + dcount <= DARWIN_IO_PROP_MATCH_MAX) {
-                bytes += 4;
-                size -= 4;
-                int ok = 1;
-                for (uint32_t j = 0; j < dcount; ++j) {
-                    uint32_t ktag;
-                    const uint8_t *ksym = read_binary(&bytes, &size, &ktag);
-                    if (!ksym || (ktag & ~LENGTH) != SYMBOL) { ok = 0; break; }
-                    const char *pkey = counted_string(ksym, ktag & LENGTH);
-                    if (!pkey || !read_prop_match_value(&bytes, &size, pkey, j + 1 == dcount, match)) { ok = 0; break; }
-                }
-                if (ok) continue;
+        const DarwinBinaryObject *key_obj, *value;
+        if (!parse_binary_value(bytes, size, 0, table, &tag, &key_obj) ||
+            (tag & END) || key_obj->type != SYMBOL || !key_obj->text || *size < 4) return 0;
+        const char *key = key_obj->text;
+        uint32_t last = i + 1 == count ? END : 0;
+        memcpy(&tag, *bytes, 4);
+        if (!properties_only && (tag & ~(LENGTH | END)) == DICTIONARY) {
+            if (!strcmp(key, "IOPropertyMatch")) {
+                if (!match_dictionary(bytes, size, table, selector, NULL, last, 1, 0)) return 0;
+                continue;
             }
-            bytes = saved_bytes;
-            size = saved_size;
-            if (!skip_binary_value(&bytes, &size, 0, &tag)) return 0;
-            if ((tag & END) != (i + 1 == count ? END : 0)) return 0;
-            match->unmatched = 1;
+            if (parent && !strcmp(key, "IOParentMatch")) {
+                if (parent->present || !match_dictionary(bytes, size, table, parent, NULL, last, 0, 0)) return 0;
+                parent->present = 1;
+                continue;
+            }
+        }
+        if (!parse_binary_value(bytes, size, 0, table, &tag, &value) || (tag & END) != last) return 0;
+        if (properties_only) {
+            if (!match_property(selector, key, value)) selector->unmatched = 1;
             continue;
         }
         if (!strcmp(key, "IORegistryEntryID")) {
-            const uint8_t *saved_bytes = bytes;
-            size_t saved_size = size;
-            if (size >= 12) {
-                uint32_t vtag;
-                memcpy(&vtag, bytes, 4);
-                if ((vtag & ~(END | LENGTH)) == NUMBER && (vtag & END) == (i + 1 == count ? END : 0)) {
-                    uint64_t id = 0;
-                    memcpy(&id, bytes + 4, 8);
-                    bytes += 12;
-                    size -= 12;
-                    match->entry_id = id;
-                    continue;
-                }
-            }
-            bytes = saved_bytes;
-            size = saved_size;
-            if (!skip_binary_value(&bytes, &size, 0, &tag)) return 0;
-            if ((tag & END) != (i + 1 == count ? END : 0)) return 0;
-            match->unmatched = 1;
+            if (value->type != NUMBER) selector->unmatched = 1;
+            else selector->entry_id = value->number;
             continue;
         }
         char *output = NULL;
-        if (!strcmp(key, "IOProviderClass")) output = match->provider_class;
-        else if (!strcmp(key, "IOResourceMatch")) output = match->resource;
-        else if (!strcmp(key, "IOPropertyExistsMatch")) output = match->property_exists;
-        else if (!strcmp(key, "IONameMatch")) output = match->name;
-        if (!output) {
-            // IOBSDNameMatching emits a top-level BSD Name property, without
-            // an IOPropertyMatch dictionary or an IOProviderClass constraint.
-            if (flat_properties || !strcmp(key, "BSD Name")) {
-                const uint8_t *saved_bytes = bytes;
-                size_t saved_size = size;
-                if (read_prop_match_value(&bytes, &size, key, i + 1 == count, match)) continue;
-                bytes = saved_bytes;
-                size = saved_size;
-            }
-            if (!skip_binary_value(&bytes, &size, 0, &tag)) return 0;
-            if ((tag & END) != (i + 1 == count ? END : 0)) return 0;
-            match->unmatched = 1;
-            continue;
+        if (!strcmp(key, "IOProviderClass")) output = selector->provider_class;
+        else if (!strcmp(key, "IOResourceMatch")) output = selector->resource;
+        else if (!strcmp(key, "IOPropertyExistsMatch")) output = selector->property_exists;
+        else if (!strcmp(key, "IONameMatch")) output = selector->name;
+        if (output) {
+            if (*output) return 0;
+            if (!match_string(value, output)) selector->unmatched = 1;
+        } else if ((!flat_properties && strcmp(key, "BSD Name")) || !match_property(selector, key, value)) {
+            selector->unmatched = 1;
         }
-        if (*output) return 0;
-        const uint8_t *saved_bytes = bytes;
-        size_t saved_size = size;
-        const uint8_t *value = read_binary(&bytes, &size, &tag);
-        uint32_t expected = DARWIN_IO_PROPERTY_STRING | (i + 1 == count ? END : 0);
-        uint32_t length = tag & LENGTH;
-        if (!value || (tag & ~LENGTH) != expected || !length ||
-            length >= DARWIN_IO_NAME_MAX || memchr(value, 0, length)) {
-            bytes = saved_bytes;
-            size = saved_size;
-            if (!skip_binary_value(&bytes, &size, 0, &tag)) return 0;
-            if ((tag & END) != (i + 1 == count ? END : 0)) return 0;
-            match->unmatched = 1;
-            continue;
-        }
-        memcpy(output, value, length);
     }
-    return size == 0;
+    return 1;
+}
+
+int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match, int flat_properties) {
+    uint32_t signature;
+    if (size < 8) return 0;
+    memcpy(&signature, bytes, 4);
+    if (signature != SIGNATURE) return 0;
+    bytes += 4;
+    size -= 4;
+    *match = (DarwinIOMatch){0};
+    DarwinBinaryTable table;
+    table.count = 0;
+    return match_dictionary(&bytes, &size, &table, &match->service, &match->parent, END, 0, flat_properties) && !size;
 }
 
 static int write_binary(uint8_t **bytes, size_t *capacity, uint32_t tag, const void *data, size_t length) {

@@ -512,6 +512,52 @@ notify 跟踪、IOKit、注册表、存储、Mach、mach-platform、共享内存
 kevent64 与 getentropy 并发保护测试，以及 22 项桌面测试。没有在合并后的
 二进制上重跑完整启动。只遇到 SEP 错误时的观察器行为用合成事件验证。
 
+## 2026-12-13 AppleVPKeyStore 的提供者匹配
+
+以 `65cbdf155` 重跑完整来宾。11:24:27 启动，11:32:35 启动 SecurityAgent，
+11:33:39 通过 30 秒登录界面观察。画面显示用户选择与密码框。仅发现后台
+`user/504`，未发现 `gui/504`，查询 Finder 返回 125。11:33:55 停机完成。
+
+本机扩展的 IOKitPersonalities 与实际注册表说明了三层不同的条件。
+
+1. AppleVirtualPlatform 的 AppleVirtualPlatformARMPE 要求 IOPlatformExpertDevice
+   和名称 AppleVirtualPlatformARM。来宾 `ioreg -r -c IOPlatformExpertDevice -d 1 -l`
+   返回 VMIA。以实际名称查询可命中，按上述虚拟平台名称查询未命中。
+2. AppleVPKeyStore 需要 IOResources 的 IOKit 资源。AppleVPCredentialManager
+   以 IOResources 为提供者。这两个提供者查询在来宾均可满足。提供者可见
+   并不会让用户态运行时加载这些内核扩展。
+3. 查看发布的服务及驱动标识。本机同名服务的实际驱动为 AppleSEPKeyStore 和
+   AppleCredentialManager，本机不提供 AppleVPKeyStore 正例。来宾未发布
+   AppleVirtualPlatformARMPE、AppleKeyStore 或 AppleCredentialManager。
+   不应仅改设备名来宣告一个没有后端的能力。
+
+按检查 I 编译 `darwin_iokit_child.c`。先跑 `--registry`，再用同一探针跑
+`--account-services`。旧 Shadow 在三个正例上漏掉 IOParentMatch。修复后
+额外发现 IOPropertyMatch 中的符号被 IOResourceMatch 引用时会漏匹配。
+补齐引用解析后，原生、Shadow 及完整来宾均通过基础检查。完整来宾 11:34:52
+确认凭据管理守护进程与 keybagd 均在运行，服务探针仍返回 1。11:38:27
+磁盘可用空间降至约 13 GiB，监督进程主动结束该轮。账户创建返回 137，
+未观察到完整设置请求，不能用于判定凭据是否已经建立。
+
+在交叉编译结束后，11:39:53 用同一修复版二进制和基线停机后的独立副本重跑。
+11:40:39 与 11:49:17 两次检查中基础注册表查询均通过，IOKit 资源存在，
+平台名称不匹配，三个服务仍未发布。11:47:17 SecurityAgent 启动。
+11:48:27 登录界面通过 30 秒观察，实测显示密码输入框。11:49:00 来宾
+sysadminctl 创建临时用户并返回 0，505:20 身份的目录记录、主目录、模板、
+mdfind 和第二轮登录界面检查通过。仅发现 `user/504` 和 `user/505`，
+查询 `gui/505`、Finder 与 Dock 均返回 125。未提交登录，未验证登录后行为。
+
+此轮账户事件观察不完整。来宾实时日志流退出 0，但没有捕获目录服务事件，
+独立测试标记也没有收到。来宾 log show 无法打开本地日志库。不能据此判定
+凭据设置成功，也不能把上次的 AKS 错误码归为本次结果。11:53:04 主动停机，
+监督进程退出 0。副本复制时跳过不可读的 ColorSync 缓存，DumpPanic/Keys
+未复制扩展属性。未改变平台身份、认证策略或宿主的密钥服务。
+
+macOS 构建、原生及 Shadow 注册表、IOKit、存储、notify、Mach、mach-platform、
+共享内存、工作队列及 22 项桌面测试通过。检查 A 使用 macOS 默认编译器时
+找不到 Linux 头文件，改用 Zig 的 x86_64-linux-gnu 目标后通过。
+未跑完整检查 I、快照、Windows 或发布上述 VP 驱动的 Apple 虚拟机。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。
