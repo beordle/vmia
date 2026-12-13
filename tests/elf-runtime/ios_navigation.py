@@ -218,31 +218,55 @@ class GeneralProxy:
                 f"leftItemsSupplementBackButton {' -> '.join(self.flags)}")
 
 
+def touch_description(events):
+    """Only report one complete contact. The system region is not a UIKit control."""
+    if len(events) != 3:
+        return ""
+    (pid, down, first), (other, entered, region), (last, up, final) = events
+    contact = re.match(r"contact (\d+) presence: touching\b", first)
+    hit = re.match(r"Touch entered \(insideExclusive\) <BKSHitTestRegion: (0x[0-9a-fA-F]+);", region)
+    if not (pid == other == last and down <= entered <= up and contact and hit
+            and re.match(rf"contact {contact[1]} presence: none\b", final)):
+        return ""
+
+    def micros(t):
+        return ((t.hour * 60 + t.minute) * 60 + t.second) * 1000000 + t.microsecond
+
+    return f", backboardd[{pid}] contact {(micros(up) - micros(down)) / 1000:.3f} ms in region {hit[1]}"
+
+
 def general_dispatch(lines, start, end):
     """Trace one isolated tap in a same-day interval, excluding the next action."""
     begin, stop = time.fromisoformat(start), time.fromisoformat(end)
     if begin >= stop:
         raise ValueError("tap interval must end later on the same day")
-    record = re.compile(r"(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d+)[+-]\d+ Preferences\[(\d+):\d+\] "
-                        r"\[(Navigation|EventDispatch|View Controller Bridge)\] (.*)")
+    record = re.compile(r"(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d+)[+-]\d+ (Preferences|backboardd)\[(\d+):\d+\] "
+                        r"\[(Navigation|EventDispatch|View Controller Bridge|TouchEvents)\] (.*)")
     day = active = None
     proxies = {}
     windows = []
+    touch = []
+    selection = ""
     state = "no exit callback observed"
     for line in lines:
-        if "Preferences[" not in line:
+        if "Preferences[" not in line and "[TouchEvents]" not in line:
             continue
         match = record.search(line)
         if not match:
             continue
-        date, stamp, pid, category, message = match.groups()
+        date, stamp, process, pid, category, message = match.groups()
+        at = time.fromisoformat(stamp)
+        if process == "backboardd" and not (begin <= at < stop and category == "TouchEvents"):
+            continue
         if day and day != date:
             raise ValueError("expected one day of Preferences events")
         day = date
-        at = time.fromisoformat(stamp)
         if at >= stop:
             continue
-        if category == "View Controller Bridge" and at < begin:
+        if process == "backboardd":
+            if message.startswith(("contact ", "Touch entered ")):
+                touch.append((pid, at, message))
+        elif category == "View Controller Bridge" and at < begin:
             if pid not in proxies:
                 proxies[pid] = GeneralProxy()
             proxies[pid].update(message)
@@ -257,8 +281,17 @@ def general_dispatch(lines, start, end):
                     active = None
                 elif not active or pid != active[0] or len(windows) != 2:
                     raise ValueError("cannot attribute General exit to this tap")
+                elif "viewDidDisappear:" in message:
+                    state = "exit completed"
+                    if "navigationController: (null)" in message:
+                        state += ", navigation controller detached"
+                    elif "navigationController: <" in message:
+                        state += ", navigation controller still attached"
                 else:
-                    state = "exit completed" if "viewDidDisappear:" in message else "exit started"
+                    state = "exit started"
+        elif (category == "Navigation" and at >= begin and active and pid == active[0] and len(windows) == 2
+              and "selectionWillChangeFrom:to:)): 'Optional(general)' → 'nil'" in message):
+            selection = ", selection will clear"
         elif at >= begin and category == "EventDispatch":
             target = re.match(r"Sending UIEvent type: 0; subtype: 0; to window: <UIWindow: (0x[0-9a-fA-F]+)>", message)
             if target:
@@ -266,7 +299,8 @@ def general_dispatch(lines, start, end):
     if not active or windows != [active, active]:
         raise ValueError("expected exactly two dispatches to the visible General window")
     proxy = proxies.get(active[0])
-    return (f"Preferences[{active[0]}] window {active[1]}: two dispatches, {state}"
+    return (f"Preferences[{active[0]}] window {active[1]}: two dispatches, {state}{selection}"
+            + touch_description(touch)
             + (proxy.describe() if proxy else ""))
 
 

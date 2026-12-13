@@ -69,6 +69,28 @@ class GeneralDispatchTest(unittest.TestCase):
         done = self.leave.replace("Will", "Did").replace(".100", ".500")
         self.assertIn("exit completed", self.report(self.trace + [self.leave, done]))
 
+    def test_only_a_single_contact_with_a_region_has_a_duration(self):
+        def event(stamp, message):
+            return f"2026-12-13 14:15:{stamp}+0800 backboardd[9:3] [TouchEvents] {message}"
+
+        down = event("02.950", "contact 1 presence: touching")
+        region = event("02.960", "Touch entered (insideExclusive) <BKSHitTestRegion: 0xfe; ...>")
+        up = event("03.015", "contact 1 presence: none")
+        self.assertIn("contact 65.000 ms in region 0xfe", self.report(self.trace + [down, region, up]))
+        for events in ([down, region], [down, region, up, up], [down, region, up.replace("1 presence", "2 presence")],
+                       [down, region, up.replace("[9:3]", "[10:3]")], [down, region, up.replace("03.015", "04.000")]):
+            self.assertNotIn("contact", self.report(self.trace + events))
+
+    def test_disappearance_does_not_imply_return_to_root(self):
+        done = self.leave.replace("Will", "Did").replace(".100", ".500")
+        pushed = self.report(self.trace + [self.leave, done + " navigationController: <NavController>"])
+        self.assertIn("still attached", pushed)
+        self.assertNotIn("selection will clear", pushed)
+        clear = self.leave.split("PSGGeneralController")[0] + "selectionWillChangeFrom:to:)): 'Optional(general)' → 'nil'"
+        popped = self.trace + [self.leave, done + " navigationController: (null)"]
+        self.assertIn("detached, selection will clear", self.report(popped + [clear]))
+        self.assertNotIn("selection will clear", self.report(popped + [clear.replace("[7:7]", "[8:8]")]))
+
     def test_only_one_tap_on_the_appeared_window(self):
         for other in ("SpringBoard[7:7]", "Preferences[8:8]", "Preferences[7:7]"):
             event = self.event.replace("Preferences[7:7]", other)
