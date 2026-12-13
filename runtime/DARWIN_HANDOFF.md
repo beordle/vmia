@@ -770,6 +770,25 @@ opendirectoryd 未退出，SecurityAgent 已启动。监控第 651 秒主动停�
 未输入密码，Finder 与 Dock 仍待验证。其他宿主保留索引。
 这个对照确认关闭索引能恢复登录界面，具体映射竞争仍需定位。
 
+## 2026-12-13 登录凭据复查
+
+在 753d4161e 上复用隔离账户可写层，登录窗口约第 96 秒可见，
+SecurityAgent、opendirectoryd 与 WindowServer 持续运行，
+`darwin_desktop.py login` 的 30 秒稳定性检查通过。
+截图保存在本机 `/Users/skipzhang/.codex/vmia-dec13-mds/fileid/nine/login.png`。
+测试后主动停机。
+
+为验证登录链路，在隔离层新建 UID 506 的一次性账户 vmiatmp，
+`sysadminctl -addUser` 返回 0，目录记录和主目录可读，
+AuthenticationAuthority 为 ShadowHash。使用创建时的正确密码和错误密码
+分别执行 `dscl . -authonly vmiatmp`，两者均返回 11，
+目录服务错误为 eDSAuthMethodNotSupported。对原有 vmtestui 的密码重设
+返回“Operation is not permitted without secure token unlock”。
+IORegistry 诊断显示 AppleKeyStore、AppleCredentialManager、
+AppleVirtualPlatformARMPE、AppleSEPManager 均不存在。VPS2 目前只是
+宿主加密记录存储，尚无 Apple 凭据客户端连接它。正常密码登录未通过，
+因此未建立 gui/504，也未启动 Finder 与 Dock。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。
