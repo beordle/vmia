@@ -142,6 +142,11 @@ xcrun clang -O2 -fobjc-arc -DVMIA_APPKIT_SMOKE_EVENTS=1 -DVMIA_APPKIT_SMOKE_ONSC
 ```
 
 `--debug darwin-service-trace` 输出服务、消息编号、传输结果和回复长度。
+发送和同步请求的 `wall_ns`、`cpu_ns` 分别给出宿主 Mach 调用的经过时间和调用线程的
+CPU 时间，不含回复端口的创建、销毁及日志写入。差值包含等待回复和调度延迟，不能
+直接当成服务端处理时间。不开启跟踪时不读取这两个时钟。
+`darwin_abi_smoke.sh` 的 `notify` 模式分别在关闭和开启跟踪时检查通知的发送和接收，
+并核对发送及同步请求的计时字段。
 `--debug darwin-diag-stderr` 把崩溃和采样报告写到 worker 启动时的标准错误。
 在客体第一次执行前保存独立的描述符，客体的 `dup2` 和关闭操作不会改写报告去向。
 检查 I 让客体 zsh 的子进程重定向标准错误后向自己发送 SIGABRT，核对父进程看到

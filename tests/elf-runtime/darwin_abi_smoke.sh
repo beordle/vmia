@@ -123,7 +123,20 @@ windowserver)
     ;;
 notify)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_notify_child.c" -o "$out/root/notify-child"
-    exec "$elfrun" run --rootfs / "$out/root/parent" "$out/root/notify-child"
+    "$elfrun" run --root /:ro --egress deny "$out/root/parent" "$out/root/notify-child" 2>"$out/notify.log" ||
+        { cat "$out/notify.log" >&2; exit 1; }
+    if grep -q 'vmia darwin-service rpc .* wall_ns=' "$out/notify.log"; then
+        echo 'unexpected service timing without tracing' >&2
+        exit 1
+    fi
+    log="$out/notify-trace.log"
+    "$elfrun" run --root /:ro --egress deny --debug darwin-service-trace \
+        "$out/root/parent" "$out/root/notify-child" 2>"$log" ||
+        { cat "$log" >&2; exit 1; }
+    for kind in rpc send; do
+        grep -Eq "vmia darwin-service $kind .*kr=0.* wall_ns=[0-9]+ cpu_ns=[0-9]+" "$log" ||
+            { echo "missing service timing for $kind" >&2; exit 1; }
+    done
     ;;
 screens)
     xcrun clang -arch arm64 -O2 "$fixtures/darwin_screens_child.c" -framework CoreGraphics \
