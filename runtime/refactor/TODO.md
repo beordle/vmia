@@ -28,6 +28,7 @@
 - **检查 K（LeakSanitizer）在容器里的误报**（Linux 容器）：shadow 引擎分配报告附带 `"Running thread … was not suspended. False leaks are possible"`，需进一步确认。
 - **宿主进程持着进程表锁结束**（Linux 容器）：worker 的一个线程（例如信号中继正在取信号）还在进程表的临界区里，另一个线程就让整个宿主进程退出了，锁只能等别人接管（07-instance.md "Lock"）。2026-12-13 在 `vfork` 加 `execve` 的压力复现里遇到过（zygote 因此死锁，已修接管那一侧）。还没查：哪条退出路径会这样，以及接管之后表是否处于一致状态。退出前应当让本进程的线程都离开临界区（Linux 的 exit_group 等其他线程走到安全点），而不是依赖接管。
 - **检查 L 的三个既有失败**（Linux 容器）：`part-shared`、`shell-import-run`、`shell-import-run-stdout`。
+- **check L 的 `shadow-dynamic-on-v2` 挂在 `lease-write` 一次**：2026-12-13 在 `0482bc03` 的构建上跑完整 L 时，smoke 打完 `ok lease-read-break` 后停住，被看门狗在 1200 s 时结束（之前用行缓冲输出，所以停在那一行就是卡在那里：`check_leases` 里本进程 `open(O_RDWR)` 到 `lease-write` 之间）。租约的等待最长 45 s（`core/instance/lease.c`），挂满 1200 s 不像租约本身，更像有人持着租约表的锁不放（与 `宿主进程持着进程表锁结束` 同类）。在 `f322e415` 上，`smoke_dynamic --cpu x86-64-v2` 三个并行跑 12 次、单独循环租约序列（4 个 CPU 占满）都没有复现。再遇到时先抓 gdb 的各线程栈和租约表的 `lock` 字。
 
 ## 4. 还没有的功能
 
