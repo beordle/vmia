@@ -795,6 +795,39 @@ AppleVPKeyStore 的 Info.plist 声明 AppleKeyStore 服务位于 IOResources，
 AppleCredentialManager。当前 VPS2 存储和这两个 IOKit 客户端尚未连通，
 尚不能从错误码单独确定哪一段导致 ShadowHash 认证失败。
 
+## 2026-12-13 功能标记共享内存与认证复查
+
+在 `1036600a1` 的隔离账户层副本上冷启动，`opendirectoryd` 首次进程在
+`libsystem_featureflags` 访问 `0x70102a1ba0` 后 SIGSEGV。只读探针发现
+`com.apple.featureflags.shm` 长度为 32768，但开头是 VMIA 的
+`translated ARM64 stopped` 诊断文字；同机原生对象以 `FEATFLAG` 开头。
+旧版 worker 若缺少宿主标准流，会留下 0–2 号描述符空位，随后创建的
+tmpfs 后备文件可占据该编号。`worker_spawn` 现在把缺失的宿主标准流
+接到 `/dev/null`。定向回归旧版返回 2，新版返回 0。
+
+修复版在同一原始账户层的另一独立副本上冷启动。功能标记共享内存
+在启动和三次认证探针后均为 `FEATFLAG`，`opendirectoryd` 保持
+`runs=1`，没有对应崩溃报告。新账户 `vmiatmp` 的正确与错误密码均返回
+`eDSAuthMethodNotSupported`，不存在的账户返回 `eDSAuthFailed`。
+服务探针仍显示 AppleKeyStore、AppleCredentialManager、
+AppleVirtualPlatformARMPE 未发布。此结果确认标准流修复消除了本轮
+共享内存污染，尚未打通 VP 凭据后端或密码登录。
+启动约 6 分钟后 SecurityAgent 出现，随后画面显示 Desktop Test 密码框。
+`darwin_desktop.py login` 的 30 秒稳定性检查通过，窗口服务、目录服务、
+loginwindow 与 SecurityAgent 未重启。停机前 `gui/504` 和 `gui/506`
+均不存在，Finder 与 Dock 没有启动；监督进程由 `stop-darwin` 正常结束。
+
+`tests/elf-runtime/fixtures/darwin_worker_stdio.c` 是检查 I 的定向回归；
+`darwin_featureflags_shm.c` 可在原生和完整来宾内读取表头与标准错误流
+的文件身份。后者只在 macOS 26.0.1 实测，检查 I 仅编译它。
+
+把同一改动应用到 `6835edf85` 的 main（含新 VMA 索引）后，另用原始
+账户层副本冷启动。来宾功能标记表持续以 `FEATFLAG` 开头，正确和错误
+密码仍返回 `eDSAuthMethodNotSupported`；`opendirectoryd` 和
+loginwindow 没有退出。约第 5 分钟出现 Desktop Test 密码框，登录界面
+30 秒稳定性检查通过。`gui/504`、`gui/506`、Finder 与 Dock 均未出现。
+这验证了标准流修复与新索引一起可达登录界面，仍未验证密码登录。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。

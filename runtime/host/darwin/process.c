@@ -89,7 +89,15 @@ int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int s
     int copies[WORKER_FIRST_FREE_FD];
     for (int fd = 0; fd < WORKER_FIRST_FREE_FD; ++fd) copies[fd] = -1;
     for (int target = 0; !error && target < WORKER_FIRST_FREE_FD; ++target) {
-        if (sources[target] < 0) continue;
+        if (sources[target] < 0) {
+            // A guest daemon may close a standard stream before spawning another worker.
+            // Keep host descriptors 0..2 reserved so a later tmpfs backing file cannot
+            // become libc's stdin, stdout or stderr in the new host process.
+            if (target < 3)
+                error = posix_spawn_file_actions_addopen(&actions, target, "/dev/null",
+                                                         target ? O_WRONLY : O_RDONLY, 0);
+            continue;
+        }
         int copy = fcntl(sources[target], F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);
         if (copy < 0) error = errno;
         else {

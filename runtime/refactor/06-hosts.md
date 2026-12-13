@@ -166,6 +166,12 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 | sandbox 的 entitlements（`sandbox.plist`、`codesign`） | `build.sh` | 仅 macOS | iOS 的签名和权限是 app 外壳的 |
 | `getenv("ELFRUN_*")` | `fixed_native.c`、`rootfs.c`、`core/trace.c`、`darwin_guest.c` | 共用 | iOS worker 不设，取默认值；`darwin_guest_set_settings` 给出流和网络设置后，`darwin_guest.c` 不再读环境。其余调试开关等 macOS 的命令行改用 RunSpec 时（31-cli.md）一起换 |
 
+macOS 的 `worker_spawn` 在调用 `posix_spawn` 时把缺失的宿主标准流接到
+`/dev/null`。宿主运行时随后可能创建 tmpfs 文件，若 0–2 号描述符空缺，
+文件会占用标准流编号，诊断输出便可能写坏共享内存。来宾会看到这些流
+指向 `/dev/null`。`darwin_worker_stdio.c` 在旧实现上返回 2，在新实现上
+返回 0；完整系统中的功能标记表可用 `darwin_featureflags_shm.c` 只读检查。
+
 ### 6.4.3 iOS worker（`worker/ios_aarch64.{h,c}`，只编译过）
 
 从一个 RunSpec 在 app 自己的进程里拼出实例，没有 launcher、没有 supervisor、不建进程、不读环境：

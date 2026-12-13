@@ -187,6 +187,8 @@ tests/elf-runtime/fixtures/darwin_iokit_child.c I
 tests/elf-runtime/fixtures/darwin_mach_destination.c I
 tests/elf-runtime/fixtures/darwin_calendar.c I
 tests/elf-runtime/fixtures/darwin_vp_store.c I
+tests/elf-runtime/fixtures/darwin_worker_stdio.c I
+tests/elf-runtime/fixtures/darwin_featureflags_shm.c I
 tests/elf-runtime/fixtures/darwin_shm_child.c I
 tests/elf-runtime/fixtures/darwin_notify_child.c I
 tests/elf-runtime/darwin_boot_storage.sh I
@@ -953,6 +955,12 @@ check_I() {
             xcrun clang -arch arm64 -Wall -Wextra -Werror -fsyntax-only "$runtime/../tests/elf-runtime/fixtures/darwin_finder_paths.c" &&
             sh -n "$runtime/../tests/elf-runtime/darwin_abi_smoke.sh" &&
             python3 -B "$runtime/../tests/elf-runtime/test_darwin_desktop.py" &&
+            src=$(runtime_target_sources "$runtime" test-darwin-worker-stdio) &&
+            cflags=$(runtime_target_cflags "$runtime" test-darwin-worker-stdio) &&
+            xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -I "$runtime" $cflags $src -o "$out/I.worker-stdio" &&
+            "$out/I.worker-stdio" &&
+            xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -fsyntax-only \
+                "$runtime/../tests/elf-runtime/fixtures/darwin_featureflags_shm.c" &&
             sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
             src=$(runtime_target_sources "$runtime" test-darwin-calendar) &&
             cflags=$(runtime_target_cflags "$runtime" test-darwin-calendar) &&

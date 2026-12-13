@@ -28,6 +28,7 @@ target darwin-x86_64-compat: macos-x86_64-compat
 # layer), tests/arch (each translator with the CPU model it shows the guest).
 target test-darwin-calendar: test-darwin-calendar
 target test-darwin-vp-store: test-darwin-vp-store
+target test-darwin-worker-stdio: test-darwin-worker-stdio
 target test-darwin-sha256: test-darwin-sha256
 target test-darwin-dispatch-read: test-darwin-dispatch-read
 target test-darwin-guarded-db: test-darwin-guarded-db
@@ -1176,6 +1177,10 @@ third_party/mbedtls/library/platform_util.c
 third_party/mbedtls/library/constant_time.c
 ../tests/elf-runtime/fixtures/darwin_vp_store.c
 host/darwin/vp_store.c
+
+[test-darwin-worker-stdio]
+../tests/elf-runtime/fixtures/darwin_worker_stdio.c
+host/darwin/process.c
 
 [test-darwin-sha256]
 include third_party/mbedtls/vmia
