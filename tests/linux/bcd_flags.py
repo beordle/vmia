@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Reads `tests/linux/compat bcd-table` (compat.c) on stdin and says, for DAA, DAS, AAA, AAS, AAM and
 # AAD and each flag the SDM leaves undefined, how many of the 8192 inputs each candidate rule gets
-# wrong ("intel" is the engine's, engine/shadow/x86_64_system.c decimal_adjust; 0 is the rule), with
+# wrong ("intel" and "amd" are arch/x86_64/bcd.h's rules for each vendor; 0 is the rule), with
 # samples where the best one is wrong: for working out another CPU's (refactor/37-ir.md, 11.6).
 import sys
 AHS = [0x00, 0x7F, 0x80, 0xFF]
@@ -25,7 +25,7 @@ def model(op, i):
         if old > 0x99 or cf:
             al = (al - 0x60) & 0xFF if sub else (al + 0x60) & 0xFF; ncf = 1
         delta = (d1 + (0x60 if (old > 0x99 or cf) else 0)) & 0xFF
-        ov = {'intel': 0, 'c1': 1, 'in': oth,
+        ov = {'intel': 0, 'amd': ovf_sub(old, delta, al) if sub else ovf_add(old, delta, al), 'c1': 1, 'in': oth,
               'whole': ovf_sub(old, delta, al) if sub else ovf_add(old, delta, al),
               'last60': (ovf_sub(mid, 0x60, al) if sub else ovf_add(mid, 0x60, al)) if (old > 0x99 or cf) else 0,
               'first6': (ovf_sub(old, 6, mid) if sub else ovf_add(old, 6, mid)) if d1 else 0}
@@ -37,10 +37,14 @@ def model(op, i):
         else:
             mid = al; adj = 0
         res = mid & 15
+        ax = ah << 8 | al; d = 0x106 if adj else 0
+        w = (ax - d) & 0xFFFF if sub else (ax + d) & 0xFFFF  # AMD: the 16-bit AX -/+ 0x106
+        wov = int(((ax ^ d) & (ax ^ w) & 0x8000) != 0) if sub else int((~(ax ^ d) & (ax ^ w) & 0x8000) != 0)
+        amd = {'SF': w >> 15, 'ZF': int(w == 0), 'PF': par(w)}
         out = {}
         for fl, fn in (('SF', lambda v: v >> 7 & 1), ('ZF', lambda v: int((v & 0xFF) == 0)), ('PF', par)):
-            out[fl] = {'intel': fn(res), 'mid': fn(mid), 'old': fn(old), 'in': oth, 'c0': 0, 'c1': 1}
-        o = {'intel': 0, 'c1': 1, 'in': oth,
+            out[fl] = {'intel': fn(res), 'amd': amd[fl], 'mid': fn(mid), 'old': fn(old), 'in': oth, 'c0': 0, 'c1': 1}
+        o = {'intel': 0, 'amd': wov, 'c1': 1, 'in': oth,
              'mid6': (ovf_sub(old, 6, mid) if sub else ovf_add(old, 6, mid)) if adj else 0}
         out['OF'] = o
         return out
@@ -49,14 +53,15 @@ def model(op, i):
         r = (al % base) & 0xFF
         out = {}
         for fl in ('OF', 'AF', 'CF'):
-            out[fl] = {'intel': 0, 'c1': 1, 'in': {'OF': oth, 'AF': af, 'CF': cf}[fl]}
+            out[fl] = {'intel': 0, 'amd': 0, 'c1': 1, 'in': {'OF': oth, 'AF': af, 'CF': cf}[fl]}
         return out
     if op.startswith('aad'):
         base = 10 if op == 'aad' else 0x12
         prod = (ah * base) & 0xFF; r = (al + prod) & 0xFF
-        out = {'CF': {'intel': int(al + prod > 0xFF), 'c0': 0, 'in': cf},
-               'AF': {'intel': int(((al ^ prod ^ r) & 0x10) != 0), 'c0': 0, 'in': af},
-               'OF': {'intel': ovf_add(al, prod, r), 'c0': 0, 'in': oth}}
+        c = int(al + prod > 0xFF); a = int(((al ^ prod ^ r) & 0x10) != 0); v = ovf_add(al, prod, r)
+        out = {'CF': {'intel': c, 'amd': c, 'c0': 0, 'in': cf},
+               'AF': {'intel': a, 'amd': a, 'c0': 0, 'in': af},
+               'OF': {'intel': v, 'amd': v, 'c0': 0, 'in': oth}}
         return out
 for line in sys.stdin:
     parts = line.split()
