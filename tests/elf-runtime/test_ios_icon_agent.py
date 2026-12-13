@@ -26,6 +26,7 @@ class SettingsCacheTest(unittest.TestCase):
             entry = bytearray(152)
             entry[:16] = entry[28:44] = digest
             struct.pack_into("<ddI", entry, 52, size, size, 3)
+            entry[72:88] = UUID("32AFEB06-1183-3764-B197-7B175B199D11").bytes
             entry[88:104] = uid.bytes
             entries.extend(entry)
             if size != 29:
@@ -41,6 +42,21 @@ class SettingsCacheTest(unittest.TestCase):
         result = check_settings_cache(self.directory)
         self.assertEqual(result["gear"], (3969, 255, 0))
         self.assertEqual(result["accessibility"], (3969, 255, 1953))
+
+    def test_default_descriptor_does_not_prove_settings_cache_hit(self):
+        entries = bytearray(self.index.read_bytes())
+        entries[152+72:152+88] = UUID("9E1D8C88-D314-329D-BE0F-1D262142B74B").bytes
+        self.index.write_bytes(entries)
+        with self.assertRaisesRegex(RuntimeError, "gear: .*found 0"):
+            check_settings_cache(self.directory)
+
+    def test_same_size_different_descriptor_is_not_ambiguous(self):
+        entries = self.index.read_bytes()
+        other = bytearray(entries[152:304])
+        other[72:88] = UUID("9E1D8C88-D314-329D-BE0F-1D262142B74B").bytes
+        other[88:104] = UUID(int=99).bytes
+        self.index.write_bytes(other + entries)
+        self.assertIn("gear", check_settings_cache(self.directory))
 
     def test_same_placeholder(self):
         self.files["gear"].write_bytes(self.files["accessibility"].read_bytes())
