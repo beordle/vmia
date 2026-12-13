@@ -236,7 +236,9 @@ static int refusing_port(int type, int *holder) {
     int port;
     *holder = hold_port(type, address_of(0), &port);
     if (type == SOCK_DGRAM) {
-        Address there = elsewhere();
+        // Of the holder's own family: 127.0.0.73 on IPv4, and on IPv6 the loopback's discard port
+        // (::1 is IPv6's one loopback address), which sends nothing.
+        Address there = ipv6 ? address_of(9) : elsewhere();
         set_port(&there, 9);
         CHECK(connect(*holder, (struct sockaddr *)&there.storage, there.length) == 0);
     }
