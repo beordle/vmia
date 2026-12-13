@@ -1413,7 +1413,7 @@ static int64_t shmdt(const Space *space, KernelTask *task, const GuestMemory *me
     KernelObjectId object = {0, 0};
     lock(space);
     for (size_t r = 0; r < memory->region_count && !found; ++r) {
-        const GuestRegion *region = &memory->regions[r];
+        const GuestRegion *region = guest_region_at(memory, r);
         if (region->start.value != address || region->offset || !kernel_object_valid(region->object)) continue;
         for (uint32_t i = 0; i < space->area->segments_used && !found; ++i) {
             KernelSysvSegment *segment = &space->area->segments[i];
@@ -1436,7 +1436,7 @@ static int64_t shmdt(const Space *space, KernelTask *task, const GuestMemory *me
     // Every piece of this attach within the segment's length: the regions that map the object at
     // the offset their distance from `address` says (do_shmdt).
     for (size_t r = 0; r < memory->region_count;) {
-        const GuestRegion *region = &memory->regions[r];
+        const GuestRegion *region = guest_region_at(memory, r);
         uint64_t start = region->start.value;
         if (start < address || start >= address + size || !kernel_object_same(region->object, object) ||
             region->offset != start - address) {
@@ -1987,7 +1987,7 @@ void kernel_sysv_snapshot_attached(Instance *instance, const GuestMemory *memory
     if (space_of(instance, &space) || !space.instance || !space.instance->objects) return;
     lock(&space);
     for (size_t r = 0; r < memory->region_count; ++r) {
-        const GuestRegion *region = &memory->regions[r];
+        const GuestRegion *region = guest_region_at(memory, r);
         if (region->offset || !kernel_object_valid(region->object)) continue;
         for (uint32_t i = 0; i < space.area->segments_used; ++i) {
             const KernelSysvSegment *segment = &space.area->segments[i];

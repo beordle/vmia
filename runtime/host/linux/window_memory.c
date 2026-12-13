@@ -259,10 +259,7 @@ void linux_memory_destroy(LinuxAddressSpace *space) {
     int empty = !space->memory.region_count && !space->memory.stack.size;
     // What the host could not unmap leaves the list all the same, with the objects and files it names.
     if (!empty) mm_record_unmap(&space->memory, space->low, space->high - space->low);
-    free(space->memory.regions);
-    space->memory.regions_indexed = 0;
-    space->memory.regions = NULL;
-    space->memory.region_count = 0;
+    guest_regions_dispose(&space->memory);
     if (empty) guest_window_close(&space->window);
     else guest_window_destroy(&space->window);
     space->memory.window = NULL;

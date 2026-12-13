@@ -242,7 +242,7 @@ int windows_snapshot_add_memory(WindowsSnapshot *snapshot, const GuestMemory *me
     if (regions[0].permissions & GUEST_DONTFORK) regions[0].size = 0; // a child without a stack
     count = 1;
     for (size_t index = 0; index < memory->region_count; ++index)
-        if (!(memory->regions[index].permissions & GUEST_DONTFORK)) regions[count++] = memory->regions[index];
+        if (!(guest_region_at(memory, index)->permissions & GUEST_DONTFORK)) regions[count++] = *guest_region_at(memory, index);
     // A region may span several reservations (host/win32/memory.h).
     uint64_t (*reservations)[2] = NULL;
     size_t reserved = 0, capacity = 0;

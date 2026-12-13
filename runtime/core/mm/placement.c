@@ -12,12 +12,12 @@ static uint64_t search_gaps(const MmGapNode *root, MmInterval arena,
         if ((mask >= MM_GRANULE - 1 ? root->max_granule : root->max_page) < span) break;
         MmInterval gap = root->gap;
         if (gap.high <= arena.low) {
-            root = gap_right(root);
+            root = root->right;
             continue;
         }
         if (gap.low < arena.high) {
             if (gap.high < arena.high) {
-                uint64_t upper = search_gaps(gap_right(root), arena, span, mask, stats);
+                uint64_t upper = search_gaps(root->right, arena, span, mask, stats);
                 if (upper) return upper;
             }
             uint64_t top = gap.high < arena.high ? gap.high : arena.high;
@@ -28,38 +28,34 @@ static uint64_t search_gaps(const MmGapNode *root, MmInterval arena,
             if (stats) ++stats->collisions;
             if (gap.low <= arena.low) break;
         }
-        root = gap_left(root);
+        root = root->left;
     }
     return 0;
 }
 
-static int hint_gap(const GuestMemory *memory, const MmGapTree *tree, MmInterval *hole,
-                    uint64_t page, uint64_t mask, MmCounter *stats) {
-    size_t low = 0, high = tree->count;
-    while (low < high) {
-        size_t mid = low + (high - low) / 2;
+static int hint_gap(const GuestMemory *memory, MmInterval *hole, uint64_t page,
+                    uint64_t mask, MmCounter *stats) {
+    const MmGapNode *node = memory->region_root, *next = NULL;
+    while (node) {
         if (stats) ++stats->probes;
-        if (tree->nodes[mid].gap.high <= page) low = mid + 1;
-        else high = mid;
+        if (node->region.start.value + node->region.size <= page) node = node->right;
+        else {
+            next = node;
+            node = node->left;
+        }
     }
-    if (low == tree->count) return 0;
-    MmInterval gap = tree->nodes[low].gap;
-    if (page < gap.low) {
-        // A granule-aligned request can step out of trailing shared
-        // padding, but must never step over a visible VMA. Leading
-        // padding necessarily has its VMA before the next gap.
-        if (mask <= memory->page_size - 1) return 0;
-        size_t probes = 0, i = region_lower_bound(memory, page, &probes);
-        if (stats) stats->probes += probes;
-        if (i < memory->region_count && memory->regions[i].start.value < gap.low) return 0;
-    }
+    MmInterval gap = next ? next->gap : (MmInterval){memory->region_tail, UINT64_MAX};
+    // No visible mapping may intervene. Only trailing shared padding
+    // can be skipped to satisfy a stronger alignment.
+    if ((next && next->region.start.value <= page) || page >= gap.high ||
+        gap.low >= gap.high || (page < gap.low && mask <= memory->page_size - 1)) return 0;
     if (gap.low > hole->low) hole->low = gap.low;
     if (gap.high < hole->high) hole->high = gap.high;
     return 1;
 }
 
 static const GuestRegion *region_at(const GuestMemory *memory, size_t index) {
-    return index == memory->region_count ? &memory->stack : &memory->regions[index];
+    return index == memory->region_count ? &memory->stack : guest_region_at(memory, index);
 }
 
 // Bound the hole on both sides of the guest page, independent of loader
@@ -70,8 +66,8 @@ static uint64_t hinted_base(const GuestMemory *memory, MmInterval hole, uint64_t
     if (!page || page < hole.low || page >= hole.high) return 0;
     MmCounter *stats = mm_metrics ? &mm_metrics->work[MM_HINT] : NULL;
     mm_measure(MM_HINT, memory->region_count, 0, 0);
-    const MmGapTree *tree = gap_tree(memory);
-    if (tree && !hint_gap(memory, tree, &hole, page, mask, stats)) {
+    const MmGapNode *tree = memory->regions_indexed ? memory->region_root : NULL;
+    if (tree && !hint_gap(memory, &hole, page, mask, stats)) {
         if (stats) ++stats->collisions;
         return 0;
     }
@@ -102,13 +98,21 @@ static uint64_t hinted_base(const GuestMemory *memory, MmInterval hole, uint64_t
     return base <= hole.high && span <= hole.high - base ? base : 0;
 }
 
+static uint64_t indexed_base(const GuestMemory *memory, MmInterval arena, uint64_t span,
+                             uint64_t mask, MmCounter *stats) {
+    uint64_t base = (arena.high - span) & ~mask;
+    if (stats) ++stats->probes;
+    if (base >= memory->region_tail && base >= arena.low) return base;
+    return search_gaps(memory->region_root, arena, span, mask, stats);
+}
+
 static uint64_t highest_base(const GuestMemory *memory, MmInterval arena, uint64_t span, uint64_t mask) {
     if (!span || arena.high < arena.low || span > arena.high - arena.low) return 0;
     MmCounter *stats = mm_metrics ? &mm_metrics->work[MM_SEARCH] : NULL;
     mm_measure(MM_SEARCH, memory->region_count, 0, 0);
-    const MmGapTree *tree = gap_tree(memory);
+    const MmGapNode *tree = memory->regions_indexed ? memory->region_root : NULL;
     if (tree) {
-        uint64_t base = search_gaps(gap_root(tree), arena, span, mask, stats);
+        uint64_t base = indexed_base(memory, arena, span, mask, stats);
         if (!base || !memory->stack.size) return base;
         if (stats) ++stats->probes;
         MmInterval stack = mm_occupied(&memory->stack);
@@ -118,7 +122,7 @@ static uint64_t highest_base(const GuestMemory *memory, MmInterval arena, uint64
         if (stats) ++stats->collisions;
         arena.high = stack.low;
         if (arena.high <= arena.low || span > arena.high - arena.low) return 0;
-        return search_gaps(gap_root(tree), arena, span, mask, stats);
+        return indexed_base(memory, arena, span, mask, stats);
     }
     // Unordered loader lists and layouts without an index retain the
     // reverse scan. Every collision lowers the candidate across a reservation.

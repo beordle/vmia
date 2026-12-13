@@ -2,53 +2,34 @@
 #define VMIA_GAP_TREE_H
 
 #include "core/mm/placement.h"
-#include "core/mm/region_index.h"
 
-// The VMA array is published as a whole. Store its immutable gap tree in
-// the same allocation, immediately after the final coalesced region.
-// Nodes are in address order. Each nonzero child link is the distance
-// in nodes to its parent, so a splice can relocate intact subtrees.
-enum { REGION_GAP_TREE = 2, REGION_RECOALESCE = 4 };
+enum { REGION_RECOALESCE = 4 };
 
-typedef struct {
+// Each node owns one VMA and the usable hole immediately before it.
+// Subtree cardinality preserves the ordinal API used by the ABI and
+// snapshot code. Neighbours allow sequential edits without rank lookups.
+typedef struct MmGapNode {
+    GuestRegion region;
+    struct MmGapNode *left, *right, *prev, *next;
+    size_t count;
+    unsigned height;
     MmInterval gap;
     uint64_t max_page, max_granule;
-    uint32_t left, right, height;
 } MmGapNode;
 
-typedef struct {
-    size_t count, root;
-    uint64_t page_size;
-    MmGapNode nodes[];
-} MmGapTree;
+static inline size_t gap_count(const MmGapNode *node) { return node ? node->count : 0; }
 
-_Static_assert(sizeof(GuestRegion) % _Alignof(MmGapTree) == 0, "gap tree must stay aligned");
-
-// At most n + 1 gaps, including the ones outside the first and last VMA.
-static inline size_t gap_storage(size_t capacity) {
-    size_t overhead = sizeof(MmGapTree) + sizeof(MmGapNode);
-    size_t stride = sizeof(GuestRegion) + sizeof(MmGapNode);
-    if (capacity < REGION_INDEX_MIN || capacity > (SIZE_MAX - overhead) / stride) return 0;
-    if (capacity >= UINT32_MAX) return 0;
-    return overhead + capacity * stride;
-}
-
-static inline const MmGapNode *gap_root(const MmGapTree *tree) {
-    return tree->count ? tree->nodes + tree->root : NULL;
-}
-
-static inline const MmGapNode *gap_left(const MmGapNode *node) {
-    return node->left ? node - node->left : NULL;
-}
-
-static inline const MmGapNode *gap_right(const MmGapNode *node) {
-    return node->right ? node + node->right : NULL;
-}
-
-static inline const MmGapTree *gap_tree(const GuestMemory *memory) {
-    if (!(memory->regions_indexed & REGION_GAP_TREE)) return NULL;
-    const MmGapTree *tree = (const void *)(memory->regions + memory->region_count);
-    return tree->page_size == memory->page_size ? tree : NULL;
+static inline MmGapNode *gap_at(MmGapNode *node, size_t index) {
+    while (node) {
+        size_t before = gap_count(node->left);
+        if (index == before) return node;
+        if (index < before) node = node->left;
+        else {
+            index -= before + 1;
+            node = node->right;
+        }
+    }
+    return NULL;
 }
 
 static inline MmInterval mm_granule_interval(uint64_t start, uint64_t end) {
@@ -65,7 +46,11 @@ static inline MmInterval mm_occupied(const GuestRegion *region) {
     return (MmInterval){start, end};
 }
 
-void mm_build_gaps(GuestMemory *memory, const MmGapTree *previous, uint64_t start, uint64_t end,
-                   int unchanged);
+// Staging allocates before the host callback. Commit is infallible under
+// the MM write lock. The detached chain remains valid for reference drops.
+MmGapNode *mm_stage_regions(const GuestRegion *items, size_t count);
+void mm_free_regions(MmGapNode *first);
+MmGapNode *mm_splice_regions(GuestMemory *memory, size_t first, size_t after,
+                             MmGapNode *items, size_t count, MmInterval dirty);
 
 #endif

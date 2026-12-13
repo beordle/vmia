@@ -505,7 +505,7 @@ static VdsoClockData *open_page(int locked, unsigned *access, int *busy) {
     size_t index;
     uint64_t page = memory->page_size;
     if (mm_find_region(memory, keeper.base, &index)) {
-        GuestRegion region = memory->regions[index];
+        GuestRegion region = *guest_region_at(memory, index);
         unsigned char *bytes = guest_memory_data(memory, keeper.base);
         VdsoClockData *vvar = (VdsoClockData *)(bytes + VDSO_VVAR_OFFSET);
         *access = mm_host_access(region.permissions);

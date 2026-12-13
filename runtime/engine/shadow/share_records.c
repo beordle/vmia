@@ -120,7 +120,7 @@ static void trim_records(ShadowShare *share, uint64_t start, uint64_t end) {
 // region of a private mapping of an image that is executable and not writable.
 static void add_images(ShadowShare *share, const GuestMemory *memory, uint64_t start, uint64_t end) {
     for (size_t i = 0; memory->objects && i < memory->region_count; ++i) {
-        const GuestRegion *r = &memory->regions[i];
+        const GuestRegion *r = guest_region_at(memory, i);
         uint64_t image[2];
         if (r->start.value >= end || r->start.value + r->size <= start) continue;
         if (!(r->permissions & GUEST_EXEC) || (r->permissions & (GUEST_WRITE | GUEST_SHARED)) ||
@@ -183,7 +183,7 @@ int shadow_share_changed(ShadowShare *share, uint64_t start, uint64_t size) {
 static int join(ShadowShare *share, const GuestMemory *memory, size_t index, ShadowShareRecord *record) {
     for (uint64_t at = record->key.start; at < record->key.end;) {
         if (!guest_memory_region_near(memory, at, &index)) return 0;
-        const GuestRegion *r = &memory->regions[index];
+        const GuestRegion *r = guest_region_at(memory, index);
         if (!(r->permissions & GUEST_EXEC) || (r->permissions & (GUEST_WRITE | GUEST_SHARED))) return 0;
         at = r->start.value + r->size;
     }

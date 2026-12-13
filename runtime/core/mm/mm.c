@@ -1,7 +1,7 @@
 #include "core/mm/mm.h"
 #include "core/mm/placement.h"
 #include "core/instance/record_mm.h"
-#include "core/mm/gap_tree.h"
+#include "core/mm/region_index.h"
 #include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/instance/object.h"
@@ -20,14 +20,15 @@ enum {
 
 int mm_find_region(const GuestMemory *memory, uint64_t addr, size_t *out_index) {
     if (region_indexed(memory)) {
-        size_t probes = 0, i = region_lower_bound(memory, addr, &probes);
-        int found = i < memory->region_count && memory->regions[i].start.value <= addr;
+        size_t probes = 0, i;
+        const GuestRegion *r = region_bound(memory, addr, &i, &probes);
+        int found = r && r->start.value <= addr;
         if (found && out_index) *out_index = i;
         mm_measure(MM_LOOKUP, memory->region_count, probes, !found);
         return found;
     }
     for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion r = memory->regions[i];
+        GuestRegion r = *guest_region_at(memory, i);
         if (addr >= r.start.value && addr - r.start.value < r.size) {
             if (out_index) *out_index = i;
             mm_measure(MM_LOOKUP, memory->region_count, i + 1, 0);
@@ -47,12 +48,13 @@ int mm_range_free(const GuestMemory *memory, uint64_t start, uint64_t size) {
         if (sl < end && sh > start) return 0;
     }
     if (region_indexed(memory)) {
-        size_t i = region_lower_bound(memory, start, NULL);
-        return i == memory->region_count || memory->regions[i].start.value >= end;
+        const GuestRegion *r = region_bound(memory, start, NULL, NULL);
+        return !r || r->start.value >= end;
     }
     for (size_t i = 0; i < memory->region_count; ++i) {
-        uint64_t rl = memory->regions[i].start.value;
-        uint64_t rh = rl + memory->regions[i].size;
+        const GuestRegion *r = guest_region_at(memory, i);
+        uint64_t rl = r->start.value;
+        uint64_t rh = rl + r->size;
         if (rl < end && rh > start) return 0;
     }
     return 1;
@@ -109,15 +111,15 @@ int mm_validate_mremap(const GuestMemory *memory,
     if (!mm_find_region(memory, old_addr, &idx)) return -LINUX_EFAULT;
     if (aligned_old) *aligned_old = a_old;
     if (aligned_new) *aligned_new = a_new;
-    if (out_perms) *out_perms = memory->regions[idx].permissions;
+    if (out_perms) *out_perms = guest_region_at(memory, idx)->permissions;
     return 0;
 }
 
 void mm_copy_readable(const GuestMemory *memory, void *dst_host, uint64_t src_guest, uint64_t bytes) {
     unsigned char *dst = (unsigned char *)dst_host;
     uint64_t end = src_guest + bytes;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion r = memory->regions[i];
+    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
+        GuestRegion r = *p;
         if (!(r.permissions & GUEST_READ)) continue;
         uint64_t rl = r.start.value, rh = rl + r.size;
         if (rl >= end || rh <= src_guest) continue;
@@ -201,8 +203,9 @@ static MmFile *keep_file(const MmSpace *space, const MmSource *source, unsigned 
     uint64_t identity[2] = {0, 0};
     if (host->file_keep(source->host_file, &handle, identity)) return NULL;
     const GuestMemory *memory = space->memory;
-    for (size_t i = 0; (identity[0] || identity[1]) && i < memory->region_count; ++i) {
-        MmFile *file = memory->regions[i].file;
+    const GuestRegion *first = identity[0] || identity[1] ? guest_region_next(memory, NULL) : NULL;
+    for (const GuestRegion *p = first; p; p = guest_region_next(memory, p)) {
+        MmFile *file = p->file;
         if (file && file->drop == host->file_drop && file->identity[0] == identity[0] &&
             file->identity[1] == identity[1]) {
             host->file_drop(handle);
@@ -219,7 +222,7 @@ static MmFile *keep_file(const MmSpace *space, const MmSource *source, unsigned 
     return file;
 }
 
-// Rebuilds the region list with [start, end) changed by `mode`: mapped with permissions `bits`,
+// Replaces the affected run with [start, end) changed by `mode`: mapped with permissions `bits`,
 // unmapped, or with the bits in `mask` of each region there replaced by those of `bits`
 // (RECORD_FLAGS). A disjoint list gains at most two entries. Overlapping loader
 // regions can each straddle both boundaries. An object that no region names any more is let go of
@@ -231,80 +234,100 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
     uint64_t end = start + size;
     size_t count = memory->region_count;
     if (count > SIZE_MAX / sizeof(GuestRegion) - 3) return -LINUX_ENOMEM;
-    // A verified disjoint layout can only merge across the two edges
-    // of the edit. Transfer the untouched runs and their file references
-    // verbatim. A change of flags across the whole array can leave more
-    // mergeable neighbours, so do a full coalesce on its next edit.
     size_t first = 0, after = count, capacity = count + 3;
-    if (region_indexed(memory) && !(memory->regions_indexed & REGION_RECOALESCE)) {
+    int tree = memory->region_root != NULL;
+    if (tree && !(memory->regions_indexed & REGION_RECOALESCE)) {
         first = region_lower_bound(memory, start, NULL);
-        if (first) --first;
         after = region_lower_bound(memory, end, NULL);
-        if (after < count) ++after;
+        // Only touching neighbours can coalesce with a replacement.
+        if (first) {
+            const GuestRegion *prev = guest_region_at(memory, first - 1);
+            if (prev->start.value + prev->size == start) --first;
+        }
+        if (after < count && guest_region_at(memory, after)->start.value <= end) ++after;
+        capacity = after - first + 3;
     } else if (!memory->regions_indexed) {
         // Several loader regions may split at the very same address.
         capacity = count + 1;
         for (size_t i = 0; i < count; ++i) {
-            const GuestRegion *r = &memory->regions[i];
+            const GuestRegion *r = guest_region_at(memory, i);
             uint64_t low = r->start.value, high = low + r->size;
             capacity += (low < start && start < high) + (low < end && end < high);
         }
         if (capacity > SIZE_MAX / sizeof(GuestRegion)) return -LINUX_ENOMEM;
     }
-    // Index storage is optional. Never fail an otherwise feasible map
-    // just because its derived search tree would exceed the memory budget.
-    size_t bytes = gap_storage(capacity);
-    GuestRegion *updated = bytes ? malloc(bytes) : NULL;
-    int with_gaps = updated != NULL;
-    if (!updated) updated = malloc(capacity * sizeof(*updated));
+    GuestRegion local[8];
+    GuestRegion *updated = tree && capacity <= 8 ? local : malloc(capacity * sizeof(*updated));
     if (!updated) return -LINUX_ENOMEM;
     GuestRegion *old = memory->regions;
-    if (first) memcpy(updated, old, first * sizeof(*old));
-    size_t used = first;
+    MmGapNode *cursor = tree ? gap_at(memory->region_root, first) : NULL;
+    size_t used = 0;
+    int shared = mode == RECORD_MAP && (bits & GUEST_SHARED);
     for (size_t i = first; i < after; ++i) {
-        GuestRegion r = old[i];
+        GuestRegion r = tree ? cursor->region : old[i];
+        if (tree) cursor = cursor->next;
         uint64_t low = r.start.value, high = low + r.size;
         if (low >= end || high <= start) {
             updated[used++] = r;
             continue;
         }
+        if (r.permissions & GUEST_SHARED) shared = 1;
         uint64_t from = low > start ? low : start, to = high < end ? high : end;
         if (low < from) updated[used++] = piece(r, low, from - low, r.permissions);
         if (mode == RECORD_FLAGS)
             updated[used++] = piece(r, from, to - from, (r.permissions & ~mask) | (bits & mask));
         if (high > to) updated[used++] = piece(r, to, high - to, r.permissions);
     }
-    int named = 0; // whether a region named the object before (kernel_objects_listed)
-    for (size_t i = 0; mode == RECORD_MAP && kernel_object_valid(object) && i < count && !named; ++i)
-        named = kernel_object_same(memory->regions[i].object, object);
+    int named = 0;
+    if (mode == RECORD_MAP && kernel_object_valid(object)) {
+        for (const GuestRegion *p = guest_region_next(memory, NULL); p && !named; p = guest_region_next(memory, p))
+            named = kernel_object_same(p->object, object);
+    }
     if (mode == RECORD_MAP)
         updated[used++] = (GuestRegion){.start = {start}, .size = size, .permissions = bits, .object = object,
                                         .offset = kernel_object_valid(object) ? offset : 0, .file = file,
                                         .file_offset = file ? file_offset : 0};
-    if (replace) {
-        int error = replace(context);
-        if (error) {
-            free(updated);
-            return error;
-        }
+
+    // Stage only the changed run. No fallible allocation after replace,
+    // and no modification of the live tree until the host has committed.
+    size_t written = used;
+    unsigned ordered;
+    used = coalesce(updated, used, &ordered);
+    MmGapNode *staged = NULL;
+    if (tree || (ordered && used >= REGION_INDEX_MIN)) staged = mm_stage_regions(updated, used);
+    int error = tree && used && !staged ? -LINUX_ENOMEM : 0;
+    if (!error && replace) error = replace(context);
+    if (error) {
+        mm_free_regions(staged);
+        if (updated != local) free(updated);
+        return error;
     }
-    const MmGapTree *previous = gap_tree(memory);
-    used = first + coalesce(updated + first, used - first, &memory->regions_indexed);
-    if (after < count) memcpy(updated + used, old + after, (count - after) * sizeof(*old));
-    memory->regions = updated;
-    memory->region_count = used + (count - after);
-    if (with_gaps && region_indexed(memory))
-        mm_build_gaps(memory, previous, start, end, mode == RECORD_FLAGS && !(mask & GUEST_SHARED));
-    // Only the edited slice exchanges references. Take the new ones first.
-    for (size_t i = first; i < used; ++i) file_hold(updated[i].file);
-    for (size_t i = first; i < after; ++i) file_put(old[i].file);
+    for (size_t i = 0; i < used; ++i) file_hold(updated[i].file);
+    MmGapNode *removed = NULL;
+    if (tree || staged) {
+        MmInterval dirty = shared || (mask & GUEST_SHARED) ? mm_granule_interval(start, end) : (MmInterval){0};
+        removed = mm_splice_regions(memory, first, tree ? after : 0, staged, used, dirty);
+        written += used;
+        if (updated != local) free(updated);
+    } else {
+        memory->regions = updated;
+        memory->region_count = used;
+        memory->regions_indexed = ordered;
+    }
+    mm_measure(MM_REGION_EDIT, count, written * sizeof(GuestRegion), 0);
     if (mode == RECORD_MAP) kernel_object_mapping_added(memory, object, bits);
     if (mode == RECORD_MAP && !named) kernel_objects_listed(memory, object);
-    // The objects of what was replaced or unmapped.
-    for (size_t i = first; mode != RECORD_FLAGS && memory->objects && i < after; ++i) {
-        uint64_t low = old[i].start.value, high = low + old[i].size;
-        if (low < end && high > start) kernel_objects_unlisted(memory, old[i].object);
+    // Removed nodes still own their old references. Object accounting
+    // must see the complete new layout before dropping the final hold.
+    cursor = removed;
+    for (size_t i = first; i < after; ++i) {
+        const GuestRegion *r = tree ? &cursor->region : old + i;
+        file_put(r->file);
+        if (mode != RECORD_FLAGS && memory->objects && r->start.value < end && r->start.value + r->size > start)
+            kernel_objects_unlisted(memory, r->object);
+        if (tree) cursor = cursor->next;
     }
+    mm_free_regions(removed);
     free(old);
     return 0;
 }
@@ -312,6 +335,12 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
 static int record(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
                   KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset) {
     return record_change(memory, start, size, mode, bits, mask, object, offset, file, file_offset, NULL, NULL);
+}
+
+int mm_replace_private(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
+                       int (*replace)(void *), void *context) {
+    return record_change(memory, start, size, RECORD_MAP, permissions, 0,
+                         (KernelObjectId){0}, 0, NULL, 0, replace, context);
 }
 
 int mm_replace_shared_object(GuestMemory *memory, uint64_t start, uint64_t size, unsigned permissions,
@@ -461,8 +490,8 @@ static int each_piece_within(const MmSpace *space, uint64_t start, uint64_t size
     while (at < end) {
         // The guest's mapping that ends past `at` and starts first: a region, or the stack.
         uint64_t next = end, next_end = end;
-        for (size_t i = 0; i < memory->region_count; ++i) {
-            uint64_t region = memory->regions[i].start.value, region_end = region + memory->regions[i].size;
+        for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
+            uint64_t region = p->start.value, region_end = region + p->size;
             if (region_end > at && region < next) next = region, next_end = region_end;
         }
         uint64_t stack = memory->stack.start.value, stack_end = stack + memory->stack.size;
@@ -869,7 +898,7 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
         return error ? error : (int64_t)old;
     }
     // Everything else needs one mapping.
-    GuestRegion region = memory->regions[index];
+    GuestRegion region = *guest_region_at(memory, index);
     if (old_size > region.start.value + region.size - old) return -LINUX_EFAULT;
     unsigned permissions = region.permissions;
     // Only a host that moves mappings can grow or move a shared one: a copy would share nothing.
@@ -907,8 +936,8 @@ int64_t mm_remap(const MmSpace *space, const uint64_t args[6]) {
 
 // Whether a region with `flag` overlaps [start, start + size).
 static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned flag) {
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion region = memory->regions[i];
+    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
+        GuestRegion region = *p;
         if ((region.permissions & flag) && region.start.value < start + size && start < region.start.value + region.size)
             return 1;
     }
@@ -925,8 +954,8 @@ static int fork_advice(const MmSpace *space, uint64_t start, uint64_t size, uint
     int stack = stack_overlap(memory, start, size);
     if (stack < 0) return -LINUX_EINVAL;
     if (advice == MADV_WIPEONFORK) {
-        for (size_t i = 0; i < memory->region_count; ++i) {
-            GuestRegion region = memory->regions[i];
+        for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
+            GuestRegion region = *p;
             if (region.start.value < start + size && start < region.start.value + region.size &&
                 (region.permissions & (GUEST_ANONYMOUS | GUEST_SHARED)) != GUEST_ANONYMOUS)
                 return -LINUX_EINVAL;
@@ -971,8 +1000,10 @@ int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t ad
 
 // Every mapping's GUEST_LOCKED becomes `set` (GUEST_LOCKED or 0).
 static void mark_all_locked(GuestMemory *memory, unsigned set) {
+    MmGapNode *node = gap_at(memory->region_root, 0);
     for (size_t i = 0; i < memory->region_count; ++i) {
-        unsigned *perms = &memory->regions[i].permissions;
+        unsigned *perms = node ? &node->region.permissions : &memory->regions[i].permissions;
+        if (node) node = node->next;
         if ((*perms & GUEST_LOCKED) != set && memory->regions_indexed)
             memory->regions_indexed |= REGION_RECOALESCE;
         *perms = (*perms & ~(unsigned)GUEST_LOCKED) | set;
@@ -1012,7 +1043,7 @@ static int mapping_at(const GuestMemory *memory, uint64_t at, unsigned *permissi
     size_t index;
     GuestRegion region;
     if (mm_find_region(memory, at, &index)) {
-        region = memory->regions[index];
+        region = *guest_region_at(memory, index);
     } else if (memory->stack.size && at - memory->stack.start.value < memory->stack.size) {
         region = memory->stack;
         region.permissions |= GUEST_ANONYMOUS;
@@ -1072,8 +1103,8 @@ int mm_sync(const MmSpace *space, uint64_t start, uint64_t length, uint64_t flag
     if (!space->host->sync) return 0;
     // Only shared file mappings have anything to write back.
     uint64_t end = start + size;
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion region = memory->regions[i];
+    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
+        GuestRegion region = *p;
         uint64_t low = region.start.value, high = low + region.size;
         if ((region.permissions & (GUEST_SHARED | GUEST_ANONYMOUS)) != GUEST_SHARED || low >= end || high <= start)
             continue;
@@ -1287,8 +1318,8 @@ int mm_fork_copy(const MmSpace *child, const MmSpace *parent) {
         if (child->host->grow(child, parent->high, &larger)) return -LINUX_ENOMEM;
         child = &larger;
     }
-    for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion region = memory->regions[i];
+    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
+        GuestRegion region = *p;
         if (region.permissions & GUEST_DONTFORK) continue;
         int error = fork_region(child, parent, region, 0);
         if (error) return error;

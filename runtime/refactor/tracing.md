@@ -145,7 +145,8 @@ python3 runtime/tools/trace_report.py vmia "$log" --pid 215 > process.json
 
 - `access` 统计客体内存可访问性检查，`lookup` 统计按地址查区域。用 `probes / calls` 计算平均检查区域数。栈直接命中时可以为零。这两组的 `conflicts` 表示没有找到符合条件的区域。
 - `hint` 统计有效提示页的空洞检查，`search` 统计从高到低的选址。`probes` 统计检查的索引节点、区域和独立栈。`conflicts` 分别统计提示被占用，以及检查时发现不合适的候选或与保留区间相撞的次数。剪枝跳过的子树不逐项计数。`peak_regions` 是该组观测到的最大区域数。
-- `gap_update` 统计发布空洞索引的次数。`recomputed` 是重新计算子树最大值的节点总数，`rebuilds` 是首次建树和整个空洞表被替换时的全量构建次数。只复制原索引时两者均为零。它们不衡量区域数组复制时间。
+- `gap_update` 统计空洞树更新次数。`recomputed` 统计重算子树最大值的次数，包括拆分、旋转、连接与边界修复。同一节点可能计入多次。`rebuilds` 统计首次建树和整棵替换。
+- `region_edit` 统计成功提交的区域修改。`region_bytes` 按合并前写入暂存区和合并后写入新节点的区域条目累计字节数。`index_bytes` 只统计批量复制的旧索引字节，原地重连为零。两者都不代表总内存流量或分配器开销。对固定大小的局部修改，比较不同区域规模下的 `(region_bytes + index_bytes) / calls`，同时检查 `gap_update` 的重算量和全树重建次数。
 - `--record-full` 还统计内核锁层的 `read_lock`、`write_lock`。用 `acquire_ns / calls` 看平均获取耗时，包括无竞争路径和宿主抢占。不能只凭它推断持锁时间或竞争次数。
 
 统计范围限于调度器执行的已记录任务。未采集的路径和被环形缓冲区覆盖的事件不计入总数。检查元数据后再比较不同运行。

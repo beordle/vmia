@@ -38,7 +38,7 @@ static int native_region(uint64_t start, uint64_t *end, vm_region_submap_info_da
 static int private_file(const GuestMemory *memory, uint64_t address, unsigned access) {
     size_t index;
     if (!mm_find_region(memory, address, &index)) return 0;
-    unsigned permissions = memory->regions[index].permissions;
+    unsigned permissions = guest_region_at(memory, index)->permissions;
     return !(permissions & (GUEST_ANONYMOUS | GUEST_SHARED)) && (permissions & access) == access;
 }
 
@@ -96,13 +96,13 @@ static int visit_holes(const GuestMemory *memory, uint64_t start, uint64_t end, 
     while (start < end) {
         size_t index;
         if (mm_find_region(memory, start, &index)) {
-            GuestRegion region = memory->regions[index];
+            GuestRegion region = *guest_region_at(memory, index);
             start = region.start.value + region.size;
             continue;
         }
         uint64_t next = end;
         for (size_t i = 0; i < memory->region_count; ++i) {
-            uint64_t region_start = memory->regions[i].start.value;
+            uint64_t region_start = guest_region_at(memory, i)->start.value;
             if (region_start > start && region_start < next) next = region_start;
         }
         if (reserve) {
@@ -188,7 +188,7 @@ static int unmap(const MmSpace *space, uint64_t start, uint64_t size) {
     if (fixed_range < 0) return -LINUX_EINVAL;
     if (fixed_range) return map(space, start, size, 0, 0, NULL, 0);
     for (size_t i = 0; i < space->memory->region_count; ++i) {
-        GuestRegion region = space->memory->regions[i];
+        GuestRegion region = *guest_region_at(space->memory, i);
         uint64_t low = region.start.value, high = low + region.size;
         if (low >= end) break;
         if (high <= start) continue;
@@ -233,7 +233,7 @@ static int advise(const MmSpace *space, uint64_t start, uint64_t size, uint64_t 
     while (start < end) {
         size_t index;
         if (!mm_find_region(space->memory, start, &index)) return -LINUX_ENOMEM;
-        GuestRegion region = space->memory->regions[index];
+        GuestRegion region = *guest_region_at(space->memory, index);
         uint64_t limit = region.start.value + region.size;
         uint64_t length = (end < limit ? end : limit) - start;
         if ((region.permissions & (GUEST_ANONYMOUS | GUEST_SHARED)) == GUEST_ANONYMOUS) {
@@ -296,7 +296,7 @@ void darwin_x86_memory_destroy(DarwinX86Memory *address_space) {
     uint64_t fixed_start = address_space->fixed_start;
     uint64_t fixed_end = fixed_start + address_space->fixed_size;
     for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion region = memory->regions[i];
+        GuestRegion region = *guest_region_at(memory, i);
         uint64_t start = region.start.value, end = start + region.size;
         if (fixed_end > fixed_start && reserved(start, end, fixed_start, fixed_end)) {
             if (start < fixed_start) munmap((void *)(uintptr_t)start, fixed_start - start);
@@ -306,7 +306,7 @@ void darwin_x86_memory_destroy(DarwinX86Memory *address_space) {
     }
     if (address_space->fixed_size)
         munmap((void *)(uintptr_t)address_space->fixed_start, address_space->fixed_size);
-    free(memory->regions);
+    guest_regions_dispose(memory);
     *memory = (GuestMemory){.page_size = memory->page_size};
     *address_space = (DarwinX86Memory){0};
 }

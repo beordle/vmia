@@ -373,7 +373,7 @@ static int discard(const GuestWindow *window, uint64_t start, uint64_t end) {
 // Whether a guest mapping other than [start, end) lies in [low, high).
 static int holds_mapping(const GuestMemory *memory, uint64_t low, uint64_t high, uint64_t start, uint64_t end) {
     for (size_t index = 0; index <= memory->region_count; ++index) {
-        GuestRegion region = index < memory->region_count ? memory->regions[index] : memory->stack;
+        GuestRegion region = index < memory->region_count ? *guest_region_at(memory, index) : memory->stack;
         uint64_t from = region.start.value > low ? region.start.value : low;
         uint64_t to = region.start.value + region.size < high ? region.start.value + region.size : high;
         if (region.size && from < to && (from < start || to > end)) return 1;
@@ -1257,7 +1257,7 @@ void windows_allocations_free(WindowsAllocation *allocations) {
 // does not keep from its children (MADV_DONTFORK).
 static int forked(const GuestMemory *memory, uint64_t base, uint64_t size) {
     for (size_t index = 0; index <= memory->region_count; ++index) {
-        GuestRegion region = index ? memory->regions[index - 1] : memory->stack;
+        GuestRegion region = index ? *guest_region_at(memory, index - 1) : memory->stack;
         if (region.size && !(region.permissions & GUEST_DONTFORK) && region.start.value < base + size &&
             base < region.start.value + region.size)
             return 1;
@@ -1314,7 +1314,7 @@ static int adopt_view(const WindowsAllocation *view, const GuestMemory *memory,
     uint64_t end = view->base + view->mapped;
     if (!error && view->mapped) error = set_protection(window, view->base, end, PAGE_NOACCESS, 0);
     for (size_t index = 0; !error && index < memory->region_count; ++index) {
-        GuestRegion region = memory->regions[index];
+        GuestRegion region = *guest_region_at(memory, index);
         uint64_t from = greater(region.start.value, view->base), to = lesser(region.start.value + region.size, end);
         if (from < to) error = set_protection(window, from, to, protection(region.permissions), 0);
     }

@@ -169,7 +169,7 @@ int main(int argc, char **argv) {
     snapshot_lazy_destroy(&lazy);
     snapshot_source_http_destroy(&hsrc);
     munmap(mapped, total);
-    free(mem.regions);
+    guest_regions_dispose(&mem);
     free(expected);
     return check_result();
 }

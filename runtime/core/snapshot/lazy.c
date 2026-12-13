@@ -410,7 +410,7 @@ static int current_perms_at(const GuestMemory *memory, uint64_t addr, unsigned *
     }
     size_t idx = 0;
     if (mm_find_region(memory, addr, &idx)) {
-        const GuestRegion *r = &memory->regions[idx];
+        const GuestRegion *r = guest_region_at(memory, idx);
         *perms = r->permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
         *end_out = r->start.value + r->size;
         return 1;
@@ -1031,7 +1031,7 @@ int snapshot_lazy_fork(SnapshotLazy *dst, SnapshotLazy *src, const GuestMemory *
         if (c->state != SNAPSHOT_CHUNK_MISSING && c->state != SNAPSHOT_CHUNK_FETCHING) continue;
         size_t ridx = 0;
         if (mm_find_region(child_memory, c->start, &ridx)) {
-            if (child_memory->regions[ridx].permissions & GUEST_WIPEONFORK) continue;
+            if (guest_region_at(child_memory, ridx)->permissions & GUEST_WIPEONFORK) continue;
         } else if (!child_memory->stack.size || c->start < child_memory->stack.start.value ||
                    c->start - child_memory->stack.start.value >= child_memory->stack.size) {
             continue;
@@ -1049,8 +1049,8 @@ int snapshot_lazy_fork(SnapshotLazy *dst, SnapshotLazy *src, const GuestMemory *
     lazy_unlock(src);
     if (!err && dst->count) {
         for (size_t i = 0; i < child_memory->region_count; ++i) {
-            if (child_memory->regions[i].permissions & GUEST_WIPEONFORK)
-                snapshot_lazy_drop(dst, child_memory->regions[i].start.value, child_memory->regions[i].size);
+            if (guest_region_at(child_memory, i)->permissions & GUEST_WIPEONFORK)
+                snapshot_lazy_drop(dst, guest_region_at(child_memory, i)->start.value, guest_region_at(child_memory, i)->size);
         }
     }
     if (err || !snapshot_lazy_active(dst)) {

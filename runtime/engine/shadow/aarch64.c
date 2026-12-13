@@ -656,7 +656,7 @@ static void invalidate_copy_aliases(AArch64ShadowSpace *engine, const GuestMemor
     uint64_t available = dst.size - (base - dst.start.value);
     if (bytes > available) bytes = available;
     for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion alias = memory->regions[i];
+        GuestRegion alias = *guest_region_at(memory, i);
         if ((alias.permissions & (GUEST_SHARED | GUEST_EXEC)) != (GUEST_SHARED | GUEST_EXEC)) continue;
         if (!kernel_object_valid(dst.object) || !kernel_object_valid(alias.object)) {
             // Without an object identity these views may overlap anywhere.
@@ -766,7 +766,7 @@ static int page_is_immutable(AArch64ShadowSpace *engine, const GuestMemory *memo
     // protect_shared.
     unsigned shared = engine->host->protect_shared ? GUEST_SHARED : 0;
     for (size_t i = 0; i < memory->region_count; ++i) {
-        GuestRegion r = memory->regions[i];
+        GuestRegion r = *guest_region_at(memory, i);
         uint64_t off = guest_page - r.start.value;
         if (off < r.size && FN_CODE_SIZE <= r.size - off)
             return (r.permissions & (GUEST_EXEC | GUEST_WRITE | shared)) == GUEST_EXEC;

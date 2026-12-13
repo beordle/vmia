@@ -20,12 +20,12 @@ static GuestMemory empty(void) {
 
 static unsigned permissions_at(const GuestMemory *memory, uint64_t address) {
     size_t index;
-    return mm_find_region(memory, address, &index) ? memory->regions[index].permissions : 0;
+    return mm_find_region(memory, address, &index) ? guest_region_at(memory, index)->permissions : 0;
 }
 
 static uint64_t tracked_bytes(const GuestMemory *memory) {
     uint64_t total = 0;
-    for (size_t i = 0; i < memory->region_count; ++i) total += memory->regions[i].size;
+    for (size_t i = 0; i < memory->region_count; ++i) total += guest_region_at(memory, i)->size;
     return total;
 }
 
@@ -169,7 +169,7 @@ static void system_calls(void) {
     CHECK_EQ(mm_advise(&space, advised, 2 * PAGE, KEEPONFORK), 0);
     CHECK_EQ(permissions_at(&memory, advised + PAGE), RW | GUEST_ANONYMOUS);
     size_t whole = 0;
-    CHECK(mm_find_region(&memory, advised, &whole) && memory.regions[whole].size >= 4 * PAGE);
+    CHECK(mm_find_region(&memory, advised, &whole) && guest_region_at(&memory, whole)->size >= 4 * PAGE);
     uint64_t shared_args[6] = {0, PAGE, PROT_RW, ANONYMOUS_SHARED, 0, 0};
     int64_t shared_anonymous = mm_map(&space, shared_args, NULL);
     CHECK(shared_anonymous > 0);
@@ -216,7 +216,7 @@ static void system_calls(void) {
     grow_shared[2] = PAGE;
     CHECK_EQ(mm_remap(&copying, grow_shared), shared);
 
-    free(memory.regions);
+    guest_regions_dispose(&memory);
 }
 
 // The layout two workers give the same loader and system calls: one whose window is the arena
@@ -288,7 +288,7 @@ static void shared_window(void) {
     CHECK_EQ(mm_remap(&space, moved), -LINUX_ENOMEM);
     CHECK_EQ(permissions_at(&memory, (uint64_t)placed), RW | GUEST_ANONYMOUS);
     CHECK_EQ(trespasses, 0);
-    free(memory.regions);
+    guest_regions_dispose(&memory);
 }
 
 static void layout(void) {
@@ -383,8 +383,8 @@ static void layout(void) {
     taken = 0;
     CHECK_EQ(mm_place_with(&loader, MM_ARENA_PROGRAMS, 0x23000, fake_take, NULL), MM_ARENA_PROGRAMS);
 
-    free(arena_memory.regions);
-    free(wide_memory.regions);
+    guest_regions_dispose(&arena_memory);
+    guest_regions_dispose(&wide_memory);
 }
 
 // The page size belongs to the guest's ABI, and a host with smaller pages runs it.
@@ -473,8 +473,8 @@ static void large_guest_pages(void) {
     CHECK_EQ(mm_find_free(&search, 0x10000, 0xf4000, GPAGE), 0xf0000 - GPAGE);
 
     CHECK_EQ(unaligned, 0);
-    free(memory.regions);
-    free(search.regions);
+    guest_regions_dispose(&memory);
+    guest_regions_dispose(&search);
 }
 
 // mm_advise_discarding: what a host whose madvise only advises (macOS, Windows) is asked to discard,
@@ -561,7 +561,7 @@ static void advise_discarding(void) {
     // A hole is ENOMEM, before the host hears of it.
     CHECK_EQ(mm_advise(&space, stack, 4 * PAGE, DONTNEED), -LINUX_ENOMEM);
     CHECK_EQ(discard_count, 1);
-    free(memory.regions);
+    guest_regions_dispose(&memory);
 }
 
 // mm_fork_copy: two memories at the same guest addresses, each on a buffer of its own
@@ -627,6 +627,7 @@ static void fork_copy(void) {
     CHECK_EQ(share_offsets_ok, 1);
     // A host that cannot share: a shared mapping cannot be forked into another space.
     GuestMemory lone = child;
+    lone.region_root = NULL;
     lone.regions = NULL;
     lone.region_count = 0;
     MmSpace without = to;
@@ -635,9 +636,9 @@ static void fork_copy(void) {
     no_share.share = NULL;
     without.host = &no_share;
     CHECK_EQ(mm_fork_copy(&without, &from), -LINUX_ENOSYS);
-    free(lone.regions);
-    free(parent.regions);
-    free(child.regions);
+    guest_regions_dispose(&lone);
+    guest_regions_dispose(&parent);
+    guest_regions_dispose(&child);
 }
 
 // Private file mappings name their file (GuestRegion.file, MmHost.file_keep): one MmFile per file of a
@@ -687,7 +688,7 @@ static const MmHost file_host = {.map = file_map, .unmap = fake_change, .protect
 
 static const GuestRegion *region_at(const GuestMemory *memory, uint64_t address) {
     size_t index;
-    return mm_find_region(memory, address, &index) ? &memory->regions[index] : NULL;
+    return mm_find_region(memory, address, &index) ? guest_region_at(memory, index) : NULL;
 }
 
 static void file_mappings(void) {
@@ -729,6 +730,7 @@ static void file_mappings(void) {
     memset(parent_bytes + 2 * PAGE, '?', PAGE);
     memset(parent_bytes + 4 * PAGE, 'n', PAGE);
     GuestMemory child = parent;
+    child.region_root = NULL;
     child.regions = NULL;
     child.region_count = 0;
     child.fixed_backing = child_bytes;
@@ -765,8 +767,8 @@ static void file_mappings(void) {
     CHECK(region_at(&parent, FORK_BASE)->file == NULL);
     CHECK_EQ(mm_unmap(&from, FORK_BASE, 2 * PAGE), 0);
     CHECK_EQ(keeps, 2);
-    free(parent.regions);
-    free(child.regions);
+    guest_regions_dispose(&parent);
+    guest_regions_dispose(&child);
 }
 
 // Compare the top-down search with an exhaustive page bitmap, including loader order,
@@ -892,7 +894,7 @@ static void placement_growth(void) {
     args[3] = ANONYMOUS_SHARED;
     CHECK_EQ(mm_map(&window, args, NULL), 3 * MM_GRANULE);
     CHECK_EQ(calls, 1);
-    free(memory.regions);
+    guest_regions_dispose(&memory);
 
     // A shared file at the top must move to grow. Keep the original
     // displacement and reserve both granules of the new view.
@@ -907,7 +909,7 @@ static void placement_growth(void) {
     CHECK_EQ(mm_find_free(&memory, window.low, old - PAGE, PAGE), 5 * MM_GRANULE - PAGE);
     CHECK_EQ(permissions_at(&memory, old), 0);
     CHECK_EQ(calls, 1);
-    free(memory.regions);
+    guest_regions_dispose(&memory);
 }
 
 static void placement_bounds(void) {
@@ -943,7 +945,7 @@ static void placement_bounds(void) {
     CHECK_EQ(mm_map(&window, args, NULL), args[0]);
     args[0] = UINT64_MAX;
     CHECK_EQ(mm_map(&window, args, NULL), window.arena_end - PAGE);
-    free(memory.regions);
+    guest_regions_dispose(&memory);
 }
 
 // Same live array, different lookup engines. Exercise ends, gaps, split
@@ -981,7 +983,7 @@ static void indexed_regions(void) {
         if (!round) CHECK_EQ(mm_record_protect(&memory, 4 * PAGE, PAGE, GUEST_READ), 0);
         else CHECK_EQ(mm_record_unmap(&memory, 4 * PAGE, 9 * PAGE), 0);
     }
-    free(memory.regions);
+    guest_regions_dispose(&memory);
 
     // Overlapping loader entries can have different permissions. Keep
     // checking later entries until one satisfies the requested access.
@@ -996,7 +998,7 @@ static void indexed_regions(void) {
     CHECK_EQ(mm_record_map(&memory, 40 * PAGE, PAGE, RW), 0);
     CHECK(!memory.regions_indexed);
     CHECK_EQ(guest_memory_prefix(&memory, (GuestAddress){2 * PAGE}, PAGE, GUEST_WRITE), PAGE);
-    free(memory.regions);
+    guest_regions_dispose(&memory);
 }
 
 // The two edges of a gap can belong to different granules. A shared
@@ -1007,9 +1009,13 @@ static void gap_edges(void) {
         CHECK_EQ(mm_record_map(&m, (30 + i * 2) * PAGE, PAGE, RW), 0);
     CHECK_EQ(mm_record_map(&m, 2 * PAGE, PAGE, RW), 0);
     CHECK_EQ(mm_record_map(&m, 5 * PAGE, PAGE, RW), 0);
+    CHECK(m.region_root && !m.regions);
+    const GuestRegion *last = guest_region_at(&m, m.region_count - 1);
     CHECK_EQ(mm_record_map(&m, 8 * PAGE, PAGE, RW | GUEST_SHARED), 0);
+    CHECK(guest_region_at(&m, m.region_count - 1) == last);
     CHECK_EQ(mm_find_free(&m, PAGE, MM_GRANULE, PAGE), 0);
     CHECK_EQ(mm_record_unmap(&m, 8 * PAGE, PAGE), 0);
+    CHECK(guest_region_at(&m, m.region_count - 1) == last);
     CHECK_EQ(mm_find_free(&m, PAGE, MM_GRANULE, PAGE), 15 * PAGE);
     CHECK_EQ(mm_find_free(&m, PAGE, 5 * PAGE, 2 * PAGE), 3 * PAGE);
     Refusals calls = {.error = -LINUX_EEXIST};
@@ -1023,8 +1029,20 @@ static void gap_edges(void) {
     CHECK_EQ(mm_record_map(&m, 3 * PAGE, PAGE, RW | GUEST_LOCKED), 0);
     mm_lock_all(&m, 0);
     CHECK_EQ(mm_record_unmap(&m, 200 * PAGE, PAGE), 0);
-    CHECK_EQ(m.regions[0].size, 2 * PAGE);
-    free(m.regions);
+    CHECK_EQ(guest_region_at(&m, 0)->size, 2 * PAGE);
+    // Loader handoff materializes exactly the in-order sequence.
+    CHECK(!guest_regions_reserve(&m, m.region_count - 1));
+    CHECK(m.region_root && !m.regions);
+    GuestRegion *flat = guest_regions_reserve(&m, m.region_count);
+    CHECK(flat && !m.region_root && !m.regions_indexed);
+    if (flat) {
+        CHECK_EQ(flat[0].size, 2 * PAGE);
+        CHECK_EQ(flat[m.region_count - 1].start.value, 76 * PAGE);
+        CHECK_EQ(mm_record_unmap(&m, 200 * PAGE, PAGE), 0);
+        CHECK(m.region_root && !m.regions);
+        CHECK_EQ(guest_region_at(&m, m.region_count - 1)->start.value, 76 * PAGE);
+    }
+    guest_regions_dispose(&m);
 
     // An unverified loader list may split every entry at both bounds.
     m = empty();
@@ -1037,7 +1055,7 @@ static void gap_edges(void) {
     CHECK_EQ(mm_record_protect(&m, 2 * PAGE, PAGE, GUEST_READ), 0);
     CHECK_EQ(m.region_count, 72);
     CHECK(!m.regions_indexed);
-    free(m.regions);
+    guest_regions_dispose(&m);
 }
 
 static int refuse_shared(void *context) {
@@ -1061,30 +1079,29 @@ static uint64_t fit_length(MmInterval gap, uint64_t alignment) {
 
 // Independently validate every link, the in-order partition, balance,
 // height and both maxima. The full rebuild can have a different shape.
-static void check_avl(const MmGapNode *first, const MmGapNode *node, const MmGapNode *after, uint64_t page) {
-    CHECK(node && first <= node && node < after);
-    if (!node || node < first || node >= after) return;
-    CHECK(node->left <= (size_t)(node - first));
-    CHECK(node->right < (size_t)(after - node));
-    if (node->left > (size_t)(node - first) || node->right >= (size_t)(after - node)) return;
-    const MmGapNode *l = gap_left(node), *r = gap_right(node);
-    CHECK((l != NULL) == (node > first));
-    CHECK((r != NULL) == (node + 1 < after));
-    if (l) check_avl(first, l, node, page);
-    if (r) check_avl(node + 1, r, after, page);
+static void check_avl(const MmGapNode *node, const MmGapNode **prev, uint64_t page) {
+    if (!node) return;
+    const MmGapNode *l = node->left, *r = node->right;
+    check_avl(l, prev, page);
+    CHECK(node->prev == *prev);
+    if (*prev) {
+        CHECK((*prev)->next == node);
+        CHECK((*prev)->region.start.value + (*prev)->region.size <= node->region.start.value);
+    }
+    *prev = node;
+    check_avl(r, prev, page);
     unsigned lh = l ? l->height : 0, rh = r ? r->height : 0;
     CHECK(lh <= rh + 1 && rh <= lh + 1);
     CHECK_EQ(node->height, 1 + (lh > rh ? lh : rh));
-    uint64_t max_page = 0, max_granule = 0;
-    for (const MmGapNode *p = first; p < after; ++p) {
-        uint64_t visible = fit_length(p->gap, page), shared = fit_length(p->gap, MM_GRANULE);
-        if (visible > max_page) max_page = visible;
-        if (shared > max_granule) max_granule = shared;
-    }
-    CHECK_EQ(node->max_page, max_page);
-    CHECK_EQ(node->max_granule, max_granule);
+    CHECK_EQ(node->count, gap_count(l) + 1 + gap_count(r));
+    uint64_t a = fit_length(node->gap, page), b = fit_length(node->gap, MM_GRANULE);
+    if (l && l->max_page > a) a = l->max_page;
+    if (l && l->max_granule > b) b = l->max_granule;
+    if (r && r->max_page > a) a = r->max_page;
+    if (r && r->max_granule > b) b = r->max_granule;
+    CHECK_EQ(node->max_page, a);
+    CHECK_EQ(node->max_granule, b);
 }
-
 
 static void indexed_placement(uint64_t page) {
     GuestMemory memory = {.page_size = page};
@@ -1107,19 +1124,22 @@ static void indexed_placement(uint64_t page) {
         rebuilt.regions = malloc(bytes);
         CHECK(rebuilt.regions != NULL);
         if (!rebuilt.regions) break;
-        memcpy(rebuilt.regions, memory.regions, bytes);
+        guest_regions_copy(&memory, rebuilt.regions);
         CHECK_EQ(mm_record_unmap(&rebuilt, 513 * page, page), 0);
-        const MmGapTree *a = gap_tree(&memory), *b = gap_tree(&rebuilt);
-        CHECK(a && b && a->count == b->count);
-        if (a && b && a->count == b->count) {
-            for (size_t i = 0; i < a->count; ++i) {
-                CHECK_EQ(a->nodes[i].gap.low, b->nodes[i].gap.low);
-                CHECK_EQ(a->nodes[i].gap.high, b->nodes[i].gap.high);
-            }
-            CHECK(a->root < a->count);
-            if (a->root < a->count) check_avl(a->nodes, gap_root(a), a->nodes + a->count, page);
+        const MmGapNode *prev = NULL;
+        check_avl(memory.region_root, &prev, page);
+        CHECK(prev && !prev->next);
+        CHECK_EQ(gap_count(memory.region_root), memory.region_count);
+        CHECK_EQ(memory.region_tail, rebuilt.region_tail);
+        CHECK_EQ(memory.region_count, rebuilt.region_count);
+        for (size_t i = 0; i < memory.region_count; ++i) {
+            const MmGapNode *a = gap_at(memory.region_root, i), *b = gap_at(rebuilt.region_root, i);
+            CHECK(a && b);
+            if (!a || !b) break;
+            CHECK_EQ(a->gap.low, b->gap.low);
+            CHECK_EQ(a->gap.high, b->gap.high);
         }
-        free(rebuilt.regions);
+        guest_regions_dispose(&rebuilt);
         memory.stack = (GuestRegion){.start = {(1 + gap_random(&seed) % 500) * page},
                                     .size = 5 * page, .permissions = step % 3 ? RW : GUEST_SHARED};
         GuestMemory linear = memory;
@@ -1139,17 +1159,17 @@ static void indexed_placement(uint64_t page) {
     }
     // Failed host replacement must leave the old index and layout live.
     unsigned calls = 0;
-    const MmGapTree *tree = gap_tree(&memory);
+    const MmGapNode *tree = memory.region_root;
     CHECK_EQ(mm_replace_shared_object(&memory, page, 510 * page, RW, (KernelObjectId){0},
                                       refuse_shared, &calls), -LINUX_EIO);
     CHECK_EQ(calls, 1);
-    CHECK(tree == gap_tree(&memory));
+    CHECK(tree == memory.region_root);
     memory.stack.size = 0;
     CHECK_EQ(mm_record_map(&memory, UINT64_MAX - page, page, GUEST_SHARED), 0);
     CHECK_EQ(mm_find_free(&memory, UINT64_MAX - MM_GRANULE + 1, UINT64_MAX, page), 0);
     CHECK_EQ(mm_record_unmap(&memory, 0, UINT64_MAX), 0);
-    CHECK(gap_tree(&memory) == NULL);
-    free(memory.regions);
+    CHECK(memory.region_root == NULL);
+    guest_regions_dispose(&memory);
 }
 
 
@@ -1186,7 +1206,7 @@ int main(void) {
     CHECK_EQ(joined.region_count, 1);
     CHECK_EQ(mm_record_map(&joined, 0x15000, PAGE, RW | GUEST_ANONYMOUS), 0);
     CHECK_EQ(joined.region_count, 2);
-    free(joined.regions);
+    guest_regions_dispose(&joined);
 
     // An unmap across several regions removes only the range.
     CHECK_EQ(mm_record_unmap(&memory, 0x11000, 2 * PAGE), 0);
@@ -1221,8 +1241,8 @@ int main(void) {
     CHECK_EQ(mm_find_free(&search, 0xcf000, 0x100000, 2 * PAGE), 0);
     CHECK_EQ(mm_find_free(&search, 0x10000, 0x20000, 0x20000), 0);
 
-    free(memory.regions);
-    free(search.regions);
+    guest_regions_dispose(&memory);
+    guest_regions_dispose(&search);
     fragmented_search();
     placement_bitmap();
     placement_bounds();

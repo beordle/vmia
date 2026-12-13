@@ -434,12 +434,11 @@ void kernel_objects_process_gone(KernelObjects *view, int32_t pid) {
 
 // ---- The objects a memory maps ------------------------------------------------------------------
 
-// Whether region `index` of `memory` is the first to name its object (each object once).
-static int first_of_object(const GuestMemory *memory, size_t index) {
-    KernelObjectId id = memory->regions[index].object;
-    if (!kernel_object_valid(id)) return 0;
-    for (size_t before = 0; before < index; ++before)
-        if (kernel_object_same(memory->regions[before].object, id)) return 0;
+// Object references are per address space, not per VMA.
+static int first_of_object(const GuestMemory *memory, const GuestRegion *region) {
+    if (!kernel_object_valid(region->object)) return 0;
+    for (const GuestRegion *p = guest_region_next(memory, NULL); p != region; p = guest_region_next(memory, p))
+        if (kernel_object_same(p->object, region->object)) return 0;
     return 1;
 }
 
@@ -518,13 +517,13 @@ void kernel_object_mapping_added(const GuestMemory *memory, KernelObjectId id, u
 int kernel_objects_fork(const GuestMemory *memory, int32_t child, int undo) {
     KernelObjects *view = memory->objects;
     if (!view) return 0;
-    for (size_t index = 0; index < memory->region_count; ++index) {
+    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
         // A region of an object the child does not have counts only when another has it too.
-        if (!first_of_object(memory, index)) continue;
-        KernelObjectId id = memory->regions[index].object;
+        if (!first_of_object(memory, p)) continue;
+        KernelObjectId id = p->object;
         int kept = 0, writable = 0;
-        for (size_t other = index; other < memory->region_count && !writable; ++other) {
-            GuestRegion region = memory->regions[other];
+        for (const GuestRegion *q = p; q && !writable; q = guest_region_next(memory, q)) {
+            GuestRegion region = *q;
             if (!kernel_object_same(region.object, id) || (region.permissions & GUEST_DONTFORK)) continue;
             kept = 1;
             writable = !(region.permissions & GUEST_SHARED_NO_WRITE);
@@ -547,9 +546,9 @@ int kernel_objects_fork(const GuestMemory *memory, int32_t child, int undo) {
 static int mapped_elsewhere(KernelObjects *view, const GuestMemory *memory, KernelObjectId id);
 
 void kernel_objects_forget(GuestMemory *memory) {
-    for (size_t index = 0; index < memory->region_count; ++index)
-        if (first_of_object(memory, index) && !mapped_elsewhere(memory->objects, memory, memory->regions[index].object))
-            kernel_object_put(memory->objects, memory->regions[index].object);
+    for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p))
+        if (first_of_object(memory, p) && !mapped_elsewhere(memory->objects, memory, p->object))
+            kernel_object_put(memory->objects, p->object);
 }
 
 static void lock_mappings(KernelObjects *view) {
@@ -604,8 +603,8 @@ static int mapped_elsewhere(KernelObjects *view, const GuestMemory *memory, Kern
 void kernel_objects_unlisted(GuestMemory *memory, KernelObjectId id) {
     if (!memory->objects || !kernel_object_valid(id)) return;
     int kept = 0, writable = 0;
-    for (size_t index = 0; index < memory->region_count && !writable; ++index) {
-        GuestRegion region = memory->regions[index];
+    for (const GuestRegion *p = guest_region_next(memory, NULL); p && !writable; p = guest_region_next(memory, p)) {
+        GuestRegion region = *p;
         if (!kernel_object_same(region.object, id)) continue;
         kept = 1;
         writable = !(region.permissions & GUEST_SHARED_NO_WRITE);

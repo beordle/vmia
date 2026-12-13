@@ -1104,7 +1104,7 @@ static AotMapping *jit_register_region(WasmProcess *self, uint64_t pc, int compa
     size_t idx = 0;
     const GuestMemory *memory = &self->space.memory;
     if (!mm_find_region(memory, pc, &idx)) return NULL;
-    const GuestRegion *r = &memory->regions[idx];
+    const GuestRegion *r = guest_region_at(memory, idx);
     uint64_t size = r->size;
     if (!(r->permissions & GUEST_EXEC) || !size || size > (UINT64_C(16) << 20)) return NULL;
     unsigned char *copy = malloc((size_t)size);
@@ -1465,7 +1465,7 @@ WASM_EXPORT("vmia_aot_ro_regions") AotRoList *vmia_aot_ro_regions(void) {
     size_t n = 0, total = 0;
     const GuestMemory *mm = &self->space.memory;
     for (size_t i = 0; i < mm->region_count && n < MAX_RO; ++i) {
-        const GuestRegion *r = &mm->regions[i];
+        const GuestRegion *r = guest_region_at(mm, i);
         if ((r->permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC | GUEST_SHARED)) != GUEST_READ) continue;
         uint64_t rstart = r->start.value, len = r->size, rend = rstart + len;
         if (!len || len > MAX_RO_ONE || total + len > MAX_RO_TOTAL) continue;
@@ -1606,7 +1606,7 @@ static int module_regions_mapped(const WasmProcess *self, AotImage *im, uint32_t
                     all_ok = 0;
                     break;
                 }
-                const GuestRegion *mr = &mm->regions[idx];
+                const GuestRegion *mr = guest_region_at(mm, idx);
                 if (mr->start.value > rk->start || mr->start.value + mr->size < rk->end ||
                     (mr->permissions & (GUEST_READ | GUEST_WRITE | GUEST_SHARED)) != GUEST_READ) {
                     all_ok = 0;
@@ -2053,7 +2053,7 @@ static int writable(void *ctx, uint64_t pc, size_t len) {
     for (uint64_t at = pc & ~(uint64_t)(X86_LIFT_PAGE - 1); at < pc + len; at += X86_LIFT_PAGE) {
         size_t index;
         if (!mm_find_region(memory, at < pc ? pc : at, &index) ||
-            (memory->regions[index].permissions & (GUEST_WRITE | GUEST_SHARED)))
+            (guest_region_at(memory, index)->permissions & (GUEST_WRITE | GUEST_SHARED)))
             return 1;
     }
     return 0;
@@ -3492,7 +3492,7 @@ static void aot_attach_restored(WasmProcess *self) {
     if (aot.off || !aot.image_count) return;
     const GuestMemory *mem = &self->space.memory;
     for (size_t r = 0; r < mem->region_count; ++r) {
-        GuestRegion reg = mem->regions[r];
+        GuestRegion reg = *guest_region_at(mem, r);
         if (!(reg.permissions & GUEST_EXEC) || (reg.permissions & GUEST_WRITE)) continue;
         uint64_t start = reg.start.value, end = start + reg.size;
         for (size_t i = 0; i < aot.image_count; ++i) {

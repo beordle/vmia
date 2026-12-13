@@ -482,7 +482,7 @@ static int exec_region(X86ShadowSpace *engine, uint64_t guest_rip, size_t *avail
     const GuestMemory *mem = engine->host.memory;
     guest_rip = x86_rip_address(guest_rip);
     if (!guest_memory_region_near(mem, guest_rip, &engine->last_region)) return 0;
-    const GuestRegion *r = &mem->regions[engine->last_region];
+    const GuestRegion *r = guest_region_at(mem, engine->last_region);
     if (!(r->permissions & GUEST_EXEC)) return 0;
     uint64_t rem = r->size - (guest_rip - r->start.value);
     *avail_bytes = rem > 1024 ? 1024 : (size_t)rem;
@@ -1250,7 +1250,7 @@ static int hybrid_check_page_locked(X86ShadowSpace *engine, uint64_t page, uint6
     HybridPage **slot = hybrid_page_slot(engine, page);
     if (*slot) return (*slot)->state == HYBRID_STATE_NATIVE;
     if (!guest_memory_region_near(engine->host.memory, page, &engine->last_region)) return 0;
-    const GuestRegion *r = &engine->host.memory->regions[engine->last_region];
+    const GuestRegion *r = guest_region_at(engine->host.memory, engine->last_region);
     if (!(r->permissions & GUEST_EXEC) || (r->permissions & GUEST_SHARED) ||
         r->start.value + r->size - page < X86_PAGE_SIZE)
         return 0;
@@ -2497,7 +2497,7 @@ enum {
 static int guest_mapped(X86ShadowSpace *engine, uint64_t address) {
     const GuestMemory *memory = engine->host.memory;
     for (size_t i = 0; i < memory->region_count; ++i)
-        if (address - memory->regions[i].start.value < memory->regions[i].size) return 1;
+        if (address - guest_region_at(memory, i)->start.value < guest_region_at(memory, i)->size) return 1;
     return 0;
 }
 
@@ -3039,7 +3039,7 @@ uintptr_t x86_shadow_hybrid_enter(X86ShadowSpace *engine, X86ThreadState *state,
     uint64_t caller_ret = 0;
     size_t rsp_idx = 0;
     if (guest_rsp && guest_memory_region_near(engine->host.memory, guest_rsp, &rsp_idx)) {
-        const GuestRegion *rr = &engine->host.memory->regions[rsp_idx];
+        const GuestRegion *rr = guest_region_at(engine->host.memory, rsp_idx);
         if ((rr->permissions & GUEST_READ) && rr->start.value + rr->size - guest_rsp >= sizeof(caller_ret)) {
             guest_memory_read(engine->host.memory, guest_rsp, &caller_ret, sizeof(caller_ret));
             uint64_t cpage = caller_ret & ~(uint64_t)(X86_PAGE_SIZE - 1);
@@ -3353,9 +3353,9 @@ static void trace_fault(X86ShadowSpace *engine, const X86ThreadState *state, uin
     unsigned permissions = 0;
     int mapped = 0;
     for (size_t i = 0; i < memory->region_count && !mapped; ++i)
-        if (signal->address - memory->regions[i].start.value < memory->regions[i].size) {
+        if (signal->address - guest_region_at(memory, i)->start.value < guest_region_at(memory, i)->size) {
             mapped = 1;
-            permissions = memory->regions[i].permissions;
+            permissions = guest_region_at(memory, i)->permissions;
         }
     x86_shadow_unlock(engine);
     fprintf(stderr,
@@ -3717,7 +3717,7 @@ static unsigned holds_code(X86ShadowSpace *engine, uint64_t start, size_t size) 
     const GuestMemory *memory = engine->host.memory;
     unsigned holds = 0;
     for (size_t i = 0; i < memory->region_count; ++i) {
-        const GuestRegion *r = &memory->regions[i];
+        const GuestRegion *r = guest_region_at(memory, i);
         if ((r->permissions & GUEST_EXEC) && r->start.value < start + size && start < r->start.value + r->size) {
             holds |= HOLDS_CODE;
             if (!(r->permissions & (GUEST_WRITE | GUEST_SHARED))) return HOLDS_CODE | HOLDS_FIXED_CODE;

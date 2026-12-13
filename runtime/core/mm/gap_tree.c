@@ -1,6 +1,7 @@
-#include "core/mm/gap_tree.h"
+#include "core/mm/region_index.h"
 #include "core/instance/record_mm.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 // A fit needs an aligned start, even if the caller asks for an odd size.
@@ -22,16 +23,11 @@ typedef struct {
 
 static unsigned height(const MmGapNode *node) { return node ? node->height : 0; }
 
-static MmGapNode *left(MmGapNode *node) { return node->left ? node - node->left : NULL; }
-static MmGapNode *right(MmGapNode *node) { return node->right ? node + node->right : NULL; }
-
-// All rewiring goes through here, including both halves of a rotation.
-// Child offsets are relative to the parent. An untouched subtree can be
-// moved as one sorted run without fixing any of its links.
 static MmGapNode *link_node(GapEdit edit, MmGapNode *l, MmGapNode *root, MmGapNode *r) {
     if (edit.stats) ++edit.stats->probes;
-    root->left = l ? (uint32_t)(root - l) : 0;
-    root->right = r ? (uint32_t)(r - root) : 0;
+    root->left = l;
+    root->right = r;
+    root->count = gap_count(l) + gap_count(r) + 1;
     root->height = 1 + (height(l) > height(r) ? height(l) : height(r));
     root->max_page = capacity(root->gap, edit.mask);
     root->max_granule = capacity(root->gap, MM_GRANULE - 1);
@@ -44,139 +40,213 @@ static MmGapNode *link_node(GapEdit edit, MmGapNode *l, MmGapNode *root, MmGapNo
 // one level. A single or double rotation restores the AVL invariant.
 static MmGapNode *balance(GapEdit edit, MmGapNode *l, MmGapNode *root, MmGapNode *r) {
     if (height(l) > height(r) + 1) {
-        MmGapNode *a = left(l), *b = right(l);
+        MmGapNode *a = l->left, *b = l->right;
         if (height(a) >= height(b)) return link_node(edit, a, l, link_node(edit, b, root, r));
-        return link_node(edit, link_node(edit, a, l, left(b)), b, link_node(edit, right(b), root, r));
+        return link_node(edit, link_node(edit, a, l, b->left), b, link_node(edit, b->right, root, r));
     }
     if (height(r) > height(l) + 1) {
-        MmGapNode *a = left(r), *b = right(r);
+        MmGapNode *a = r->left, *b = r->right;
         if (height(b) >= height(a)) return link_node(edit, link_node(edit, l, root, a), r, b);
-        return link_node(edit, link_node(edit, l, root, left(a)), a, link_node(edit, right(a), r, b));
+        return link_node(edit, link_node(edit, l, root, a->left), a, link_node(edit, a->right, r, b));
     }
     return link_node(edit, l, root, r);
 }
 
 static MmGapNode *join(GapEdit edit, MmGapNode *l, MmGapNode *pivot, MmGapNode *r) {
     if (height(l) > height(r) + 1) {
-        MmGapNode *inner = join(edit, right(l), pivot, r);
-        return balance(edit, left(l), l, inner);
+        MmGapNode *inner = join(edit, l->right, pivot, r);
+        return balance(edit, l->left, l, inner);
     }
     if (height(r) > height(l) + 1) {
-        MmGapNode *inner = join(edit, l, pivot, left(r));
-        return balance(edit, inner, r, right(r));
+        MmGapNode *inner = join(edit, l, pivot, r->left);
+        return balance(edit, inner, r, r->right);
     }
     return link_node(edit, l, pivot, r);
 }
 
-// Walk the OLD tree down to the cut. Only access links in the copy
-// when their entire subtree is on the retained side of the cut.
-static MmGapNode *prefix(GapEdit edit, const MmGapNode *old, const MmGapNode *cut, MmGapNode *dest_end) {
-    if (!old) return NULL;
-    if (old >= cut) return prefix(edit, gap_left(old), cut, dest_end);
-    MmGapNode *node = dest_end - (cut - old);
-    return join(edit, left(node), node, prefix(edit, gap_right(old), cut, dest_end));
+// Split by rank. Only spine links change. In-order neighbour links are
+// repaired once at the two splice boundaries, never during rotations.
+typedef struct { MmGapNode *before, *after; } Split;
+
+static Split split(GapEdit edit, MmGapNode *root, size_t rank) {
+    if (!rank) return (Split){NULL, root};
+    if (rank == gap_count(root)) return (Split){root, NULL};
+    size_t left = gap_count(root->left);
+    if (rank <= left) {
+        Split cut = split(edit, root->left, rank);
+        cut.after = join(edit, cut.after, root, root->right);
+        return cut;
+    }
+    Split cut = split(edit, root->right, rank - left - 1);
+    cut.before = join(edit, root->left, root, cut.before);
+    return cut;
 }
 
-static MmGapNode *suffix(GapEdit edit, const MmGapNode *old, const MmGapNode *cut, MmGapNode *dest) {
-    if (!old) return NULL;
-    if (old < cut) return suffix(edit, gap_right(old), cut, dest);
-    MmGapNode *node = dest + (old - cut);
-    return join(edit, suffix(edit, gap_left(old), cut, dest), node, right(node));
+static MmGapNode *concat(GapEdit edit, MmGapNode *left, MmGapNode *right) {
+    if (!left || !right) return left ? left : right;
+    Split pivot = split(edit, right, 1);
+    return join(edit, left, pivot.before, pivot.after);
 }
 
-static MmGapNode *build(GapEdit edit, MmGapNode *nodes, size_t count) {
+static MmGapNode *build(GapEdit edit, MmGapNode **cursor, size_t count) {
     if (!count) return NULL;
-    size_t mid = count / 2;
-    return link_node(edit, build(edit, nodes, mid), nodes + mid,
-                     build(edit, nodes + mid + 1, count - mid - 1));
+    MmGapNode *left = build(edit, cursor, count / 2);
+    MmGapNode *root = *cursor;
+    *cursor = root->next;
+    return link_node(edit, left, root, build(edit, cursor, count - count / 2 - 1));
 }
 
-
-// Emit the complement inside [low, high). Both boundaries lie on granule
-// edges or extend into an existing free gap. No shared view outside the
-// original granules can reach the edited range.
-static size_t emit_gaps(const GuestMemory *memory, MmGapNode *nodes, uint64_t low, uint64_t high) {
-    size_t count = 0;
-    size_t first = low ? region_lower_bound(memory, low, NULL) : 0;
-    for (size_t i = first; i < memory->region_count; ++i) {
-        const GuestRegion *region = &memory->regions[i];
-        if (region->start.value >= high) break;
-        MmInterval used = mm_occupied(region);
-        // Visible VMAs are ordered, but a later shared view may extend
-        // backwards across several previously emitted gaps. Each gap can
-        // be popped only once. Never shorten a preceding shared tail.
-        if (used.low < low && (region->permissions & GUEST_SHARED)) {
-            while (count && nodes[count - 1].gap.low >= used.low) --count;
-            if (count && nodes[count - 1].gap.high > used.low) nodes[count - 1].gap.high = used.low;
+// The visible gap can be covered at either end by a shared VMA several
+// neighbours away. Only views touching the two boundary granules matter.
+// A null successor represents the free tail above the last VMA.
+static MmInterval gap_before(const MmGapNode *prev, const MmGapNode *next) {
+    uint64_t low = prev ? prev->region.start.value + prev->region.size : 0;
+    uint64_t high = next ? next->region.start.value : UINT64_MAX;
+    if (low == high) return (MmInterval){low, high};
+    uint64_t mask = MM_GRANULE - 1;
+    if (low & mask) {
+        uint64_t edge = low & ~mask;
+        for (const MmGapNode *p = prev; p && p->region.start.value + p->region.size > edge; p = p->prev) {
+            if (p->region.permissions & GUEST_SHARED) {
+                low = mm_occupied(&p->region).high;
+                break;
+            }
         }
-        if (low < used.low) nodes[count++].gap = (MmInterval){low, used.low};
-        if (used.high > low) low = used.high;
     }
-    if (low < high) nodes[count++].gap = (MmInterval){low, high};
-    return count;
+    if (next && (high & mask)) {
+        uint64_t edge = high & ~mask;
+        for (const MmGapNode *p = next; p && (p->region.start.value & ~mask) == edge; p = p->next) {
+            if (p->region.permissions & GUEST_SHARED) {
+                high = edge;
+                break;
+            }
+        }
+    }
+    if (low >= high) low = high = next ? next->region.start.value : UINT64_MAX;
+    return (MmInterval){low, high};
 }
 
-// Include gaps touching either boundary: a newly freed range can join
-// both, while a new mapping can cut one gap into two.
-static void gap_slice(const MmGapTree *tree, MmInterval *window, size_t *first, size_t *after) {
-    size_t lo = 0, hi = tree->count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (tree->nodes[mid].gap.high < window->low) lo = mid + 1;
-        else hi = mid;
-    }
-    *first = lo;
-    hi = tree->count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (tree->nodes[mid].gap.low <= window->high) lo = mid + 1;
-        else hi = mid;
-    }
-    *after = lo;
-    if (*first < *after) {
-        uint64_t start = tree->nodes[*first].gap.low, end = tree->nodes[*after - 1].gap.high;
-        if (start < window->low) window->low = start;
-        if (end > window->high) window->high = end;
+// Recompute the intersecting gaps and their ancestors bottom-up. Empty
+// gaps use the visible start so search order is preserved through padding.
+static void refresh(GapEdit edit, MmGapNode *node, size_t begin, size_t end) {
+    if (!node || begin >= end) return;
+    size_t rank = gap_count(node->left);
+    if (begin < rank) refresh(edit, node->left, begin, end < rank ? end : rank);
+    if (begin <= rank && rank < end) node->gap = gap_before(node->prev, node);
+    if (end > rank + 1) refresh(edit, node->right, begin > rank ? begin - rank - 1 : 0, end - rank - 1);
+    link_node(edit, node->left, node, node->right);
+}
+
+void mm_free_regions(MmGapNode *node) {
+    while (node) {
+        MmGapNode *next = node->next;
+        free(node);
+        node = next;
     }
 }
 
-void mm_build_gaps(GuestMemory *memory, const MmGapTree *previous, uint64_t start, uint64_t end,
-                   int unchanged) {
-    MmGapTree *tree = (void *)(memory->regions + memory->region_count);
-    memory->regions_indexed |= REGION_GAP_TREE;
-    MmCounter *stats = mm_metrics ? &mm_metrics->work[MM_GAP_UPDATE] : NULL;
-    mm_measure(MM_GAP_UPDATE, memory->region_count, 0, 0);
-    if (previous && unchanged) {
-        memcpy(tree, previous, sizeof(*tree) + previous->count * sizeof(*tree->nodes));
-        return;
+MmGapNode *mm_stage_regions(const GuestRegion *items, size_t count) {
+    MmGapNode *head = NULL, *last = NULL;
+    for (size_t i = 0; i < count; ++i) {
+        MmGapNode *node = malloc(sizeof(*node));
+        if (!node) {
+            mm_free_regions(head);
+            return NULL;
+        }
+        *node = (MmGapNode){.region = items[i], .prev = last};
+        if (last) last->next = node;
+        else head = node;
+        last = node;
     }
-    MmGapNode *nodes = tree->nodes;
-    MmInterval window = {0, UINT64_MAX};
-    size_t first = 0, after = 0;
-    if (previous) {
-        window = mm_granule_interval(start, end);
-        gap_slice(previous, &window, &first, &after);
-        memcpy(nodes, previous->nodes, first * sizeof(*nodes));
+    return head;
+}
+
+static void connect(MmGapNode *l, MmGapNode *r) {
+    if (l) l->next = r;
+    if (r) r->prev = l;
+}
+
+MmGapNode *mm_splice_regions(GuestMemory *memory, size_t first, size_t after,
+                             MmGapNode *items, size_t count, MmInterval dirty) {
+    GapEdit edit = {memory->page_size - 1, mm_metrics ? &mm_metrics->work[MM_GAP_UPDATE] : NULL};
+    MmGapNode *old = memory->region_root;
+    Split prefix = split(edit, old, first);
+    Split suffix = split(edit, prefix.after, after - first);
+    MmGapNode *removed = gap_at(suffix.before, 0);
+    if (removed) {
+        removed->prev = NULL;
+        gap_at(suffix.before, after - first - 1)->next = NULL;
     }
-    size_t last = first + emit_gaps(memory, nodes + first, window.low, window.high);
-    size_t tail = previous ? previous->count - after : 0;
-    if (tail) memcpy(nodes + last, previous->nodes + after, tail * sizeof(*nodes));
-    tree->count = last + tail;
-    tree->page_size = memory->page_size;
-    GapEdit edit = {memory->page_size - 1, stats};
-    if (stats && !first && !tail) ++stats->collisions;
-    MmGapNode *root = build(edit, nodes + first, last - first);
-    // Use the retained neighbour on either side as the joining pivot.
-    // The old layout stays read-only until all references are transferred.
-    if (first) {
-        MmGapNode *pivot = nodes + first - 1;
-        MmGapNode *l = prefix(edit, gap_root(previous), previous->nodes + first - 1, pivot);
-        root = join(edit, l, pivot, root);
+    MmGapNode *l = first ? gap_at(prefix.before, first - 1) : NULL;
+    MmGapNode *r = gap_at(suffix.after, 0);
+    MmGapNode *cursor = items, *middle = build(edit, &cursor, count);
+    if (middle) {
+        connect(l, items);
+        connect(gap_at(middle, count - 1), r);
+    } else connect(l, r);
+    memory->region_root = concat(edit, concat(edit, prefix.before, middle), suffix.after);
+    memory->region_count = gap_count(memory->region_root);
+    memory->regions = NULL;
+    memory->regions_indexed = 1;
+    mm_measure(MM_GAP_UPDATE, memory->region_count, 0, !l && !r);
+    size_t begin = first, end = first + count + (r != NULL);
+    if (dirty.low < dirty.high) {
+        size_t a = region_lower_bound(memory, dirty.low, NULL);
+        size_t b = region_lower_bound(memory, dirty.high, NULL);
+        if (a < begin) begin = a;
+        if (b < memory->region_count) ++b;
+        if (b > end) end = b;
     }
-    if (tail) {
-        MmGapNode *pivot = nodes + last;
-        MmGapNode *r = suffix(edit, gap_root(previous), previous->nodes + after + 1, pivot + 1);
-        root = join(edit, root, pivot, r);
+    refresh(edit, memory->region_root, begin, end);
+    if (end == memory->region_count) {
+        MmGapNode *last = end ? gap_at(memory->region_root, end - 1) : NULL;
+        memory->region_tail = gap_before(last, NULL).low;
     }
-    tree->root = root ? (size_t)(root - nodes) : 0;
+    return removed;
+}
+
+const GuestRegion *guest_tree_region(const GuestMemory *memory, size_t index) {
+    return &gap_at(memory->region_root, index)->region;
+}
+
+const GuestRegion *guest_region_next(const GuestMemory *memory, const GuestRegion *current) {
+    if (memory->region_root) {
+        // GuestRegion is the first member of MmGapNode.
+        const MmGapNode *node = current ? ((const MmGapNode *)current)->next : gap_at(memory->region_root, 0);
+        return node ? &node->region : NULL;
+    }
+    if (!memory->region_count) return NULL;
+    if (!current) return memory->regions;
+    return current + 1 == memory->regions + memory->region_count ? NULL : current + 1;
+}
+
+void guest_regions_copy(const GuestMemory *memory, GuestRegion *out) {
+    if (memory->region_root) {
+        for (const MmGapNode *p = gap_at(memory->region_root, 0); p; p = p->next) *out++ = p->region;
+    } else if (memory->region_count) memcpy(out, memory->regions, memory->region_count * sizeof(*out));
+}
+
+void guest_regions_dispose(GuestMemory *memory) {
+    mm_free_regions(gap_at(memory->region_root, 0));
+    free(memory->regions);
+    memory->regions = NULL;
+    memory->region_count = 0;
+    memory->regions_indexed = 0;
+    memory->region_root = NULL;
+    memory->region_tail = 0;
+}
+
+GuestRegion *guest_regions_reserve(GuestMemory *memory, size_t capacity) {
+    if (capacity < memory->region_count || capacity > SIZE_MAX / sizeof(GuestRegion)) return NULL;
+    GuestRegion *regions = realloc(memory->regions, (capacity ? capacity : 1) * sizeof(*regions));
+    if (!regions) return NULL;
+    if (memory->region_root) {
+        guest_regions_copy(memory, regions);
+        mm_free_regions(gap_at(memory->region_root, 0));
+    }
+    memory->region_root = NULL;
+    memory->region_tail = 0;
+    memory->regions_indexed = 0;
+    memory->regions = regions;
+    return regions;
 }

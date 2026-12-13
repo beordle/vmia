@@ -110,6 +110,11 @@ def check(vm, tmp):
             counter = work[op]
             assert counter["calls"] >= 256 and counter["peak_regions"] >= 512, counter
             assert 0 < counter["probes"] < 48 * counter["calls"], counter
+        # Local edits may stage adjacent VMAs. Neither the old index nor
+        # the entire region list should be copied on each operation.
+        edits = work["region_edit"]
+        assert edits["calls"] >= 512 and edits["index_bytes"] == 0, edits
+        assert 0 < edits["region_bytes"] < 1024 * edits["calls"], edits
         updates = work["gap_update"]
         assert updates["calls"] >= 512 and 0 < updates["rebuilds"] < updates["calls"], updates
         assert updates["recomputed"] > 0

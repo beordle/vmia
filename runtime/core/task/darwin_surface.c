@@ -424,7 +424,7 @@ static uint32_t reclaim(KernelTask *task, const DarwinSurface *surface) {
     const GuestMemory *memory = task->process->memory;
     const uint64_t end = surface->mapping + surface->length;
     for (size_t i = 0; i < memory->region_count;) {
-        const GuestRegion *region = &memory->regions[i++];
+        const GuestRegion *region = guest_region_at(memory, i++);
         uint64_t start = region->start.value;
         if (start < surface->mapping || start >= end || region->offset != memory->page_size + start - surface->mapping ||
             !kernel_object_same(region->object, surface->object)) continue;
@@ -497,8 +497,8 @@ uint32_t kernel_darwin_surface_trap(KernelTask *task, uint32_t connection,
     uint64_t seed_address = surface->mapping + SEED_OFFSET;
     size_t index;
     if (!mm_find_region(memory, seed_address, &index) ||
-        !kernel_object_same(memory->regions[index].object, surface->object) ||
-        memory->regions[index].offset + seed_address - memory->regions[index].start.value !=
+        !kernel_object_same(guest_region_at(memory, index)->object, surface->object) ||
+        guest_region_at(memory, index)->offset + seed_address - guest_region_at(memory, index)->start.value !=
             memory->page_size + SEED_OFFSET ||
         guest_memory_prefix(memory, (GuestAddress){seed_address}, sizeof(uint32_t), GUEST_READ | GUEST_WRITE) !=
             sizeof(uint32_t)) return DARWIN_IO_RETURN_VM_ERROR;

@@ -85,7 +85,7 @@ static void fork_cases(const WindowSetting *setting, int chunked) {
     uintptr_t base = child.window->base;
     size_t size = (size_t)child.window->size;
     windows_release_allocations(&child, other_allocations);
-    free(child.regions);
+    guest_regions_dispose(&child);
     windows_window_close(&other);
     guest_window_drop_kept(); // the window core kept for the next process goes too
     MEMORY_BASIC_INFORMATION info = {0};

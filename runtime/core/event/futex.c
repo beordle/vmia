@@ -38,7 +38,7 @@ KernelFutexKey kernel_futex_key(const GuestMemory *memory, uint64_t address, int
     KernelFutexKey key = local_key(address, private_op);
     size_t index;
     if (private_op || !memory->objects || !mm_find_region(memory, address, &index)) return key;
-    const GuestRegion *region = &memory->regions[index];
+    const GuestRegion *region = guest_region_at(memory, index);
     if (!(region->permissions & GUEST_SHARED) || !kernel_object_valid(region->object)) return key;
     return (KernelFutexKey){.object = region->object, .offset = region->offset + (address - region->start.value)};
 }

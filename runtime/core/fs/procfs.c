@@ -160,7 +160,7 @@ static char *maps(const KernelProcFs *fs, size_t *length) {
     const GuestMemory *memory = own_memory(fs);
     GuestRegion stack = memory ? memory->stack : (GuestRegion){0};
     for (size_t i = 0; memory && i < memory->region_count && !failed; ++i) {
-        GuestRegion region = memory->regions[i];
+        GuestRegion region = *guest_region_at(memory, i);
         if (stack.size && stack.start.value < region.start.value) {
             failed = map_line(&text, stack, 1);
             stack.size = 0;
@@ -957,7 +957,7 @@ static char state_of(const Target *target, const char **name) {
 static uint64_t virtual_size(const GuestMemory *memory) {
     if (!memory) return 0;
     uint64_t size = memory->stack.size;
-    for (size_t m = 0; m < memory->region_count; ++m) size += memory->regions[m].size;
+    for (size_t m = 0; m < memory->region_count; ++m) size += guest_region_at(memory, m)->size;
     return size;
 }
 
