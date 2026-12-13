@@ -172,7 +172,7 @@ static int carry_out(int argc, char **argv) {
         if (command.shell) {
             int status = environment_prepare(&environment, instance_host.platform);
             if (status) return status;
-            if (default_environment_spec(&command.spec, &environment, &instance_host)) {
+            if (default_environment_spec(&command.spec, &environment, &instance_host, instance_input_terminal())) {
                 fputs("vmia: out of memory\n", stderr);
                 return INSTANCE_FAILED;
             }

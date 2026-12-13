@@ -39,7 +39,8 @@ const DefaultArchive *default_environment_archive(const char *platform) {
     return NULL;
 }
 
-int default_environment_spec(RunSpec *spec, const DefaultEnvironment *environment, const RunHost *host) {
+int default_environment_spec(RunSpec *spec, const DefaultEnvironment *environment, const RunHost *host,
+                             bool input_terminal) {
     spec->root_kind = RUN_ROOT_DIRECTORY;
     spec->root = (RunMount){.host = environment->root, .guest = "/", .read_only = true};
     spec->image = NULL;
@@ -55,10 +56,11 @@ int default_environment_spec(RunSpec *spec, const DefaultEnvironment *environmen
     }
     if (!spec->cwd) spec->cwd = "/root";
     if (!spec->argv.count) {
-        // Alpine's /etc/profile, and the guest reads the caller's terminal.
+        // Alpine's /etc/profile, and the guest reads the caller's terminal, when it has one (-t
+        // asks for one all the same).
         if (run_strings_add(&spec->argv, "/bin/sh") || run_strings_add(&spec->argv, "-l")) return -1;
         spec->interactive = true;
-        spec->tty = !spec->detach;
+        spec->tty = spec->tty || (input_terminal && !spec->detach);
     }
     return 0;
 }

@@ -90,3 +90,5 @@ int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) 
     return INSTANCE_FAILED;
 }
 
+
+bool instance_input_terminal(void) { return isatty(STDIN_FILENO) == 1; }

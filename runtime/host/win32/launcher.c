@@ -951,6 +951,11 @@ int instance_role(int argc, char **argv) {
 }
 
 // %LOCALAPPDATA%\VMIA.
+bool instance_input_terminal(void) {
+    DWORD mode;
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+}
+
 const char *instance_default_state_dir(char *buffer, size_t size) {
     wchar_t wide[MAX_PATH];
     DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", wide, MAX_PATH);

@@ -116,7 +116,7 @@ static void test_default_environment(void) {
     // No command: a login shell in home, on the caller's terminal.
     Line line = parse(NULL);
     RunSpec *spec = &line.command.spec;
-    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache), 0);
+    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache, true), 0);
     CHECK_EQ(spec->root_kind, RUN_ROOT_DIRECTORY);
     CHECK_STR(spec->root.host, environment.root);
     CHECK_STR(spec->root.guest, "/");
@@ -135,10 +135,22 @@ static void test_default_environment(void) {
     CHECK_EQ(run_spec_check(spec, &with_cache, message, sizeof(message)), 0);
     done(&line);
 
+    // Its input is not a terminal (a pipe): the shell reads it without one, unless -t asks.
+    line = parse(NULL);
+    spec = &line.command.spec;
+    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache, false), 0);
+    CHECK(spec->interactive && !spec->tty);
+    done(&line);
+    line = parse("shell", "-t", NULL);
+    spec = &line.command.spec;
+    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache, false), 0);
+    CHECK(spec->interactive && spec->tty);
+    done(&line);
+
     // A command runs as run runs it; the user's settings stay, and a -v at /root takes home's place.
     line = parse("shell", "-w", "/tmp", "-v", "/srv/data:/data", "--", "apk", "add", "tree", NULL);
     spec = &line.command.spec;
-    CHECK_EQ(default_environment_spec(spec, &environment, &without_cache), 0);
+    CHECK_EQ(default_environment_spec(spec, &environment, &without_cache, true), 0);
     CHECK_STR(spec->cwd, "/tmp");
     CHECK_EQ(spec->mount_count, 2);
     CHECK_STR(spec->mounts[1].guest, "/root");
@@ -151,7 +163,7 @@ static void test_default_environment(void) {
 
     line = parse("shell", "-v", "/srv/me:/root", "true", NULL);
     spec = &line.command.spec;
-    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache), 0);
+    CHECK_EQ(default_environment_spec(spec, &environment, &with_cache, true), 0);
     CHECK_EQ(spec->mount_count, 1);
     CHECK_STR(spec->mounts[0].host, "/srv/me");
     done(&line);

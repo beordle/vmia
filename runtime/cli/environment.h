@@ -35,11 +35,14 @@ const DefaultArchive *default_environment_archive(const char *platform);
 
 // Makes `spec`, as `vmia shell` parsed it, the run it stands for: the root is the image, read
 // only, with the layer over it; home is at /root, where the guest starts unless -w says otherwise;
-// with no command the program is a login shell on the caller's terminal. `host` says whether home
-// can be revalidated (RunHost.cache_policy): it can change from the host while the guest runs.
+// with no command the program is a login shell, on the caller's terminal when its standard input
+// is one (`input_terminal`, instance_input_terminal), as ssh gives a terminal only then: a shell
+// fed by a pipe reads its commands and ends at their end. `host` says whether home can be
+// revalidated (RunHost.cache_policy): it can change from the host while the guest runs.
 // The spec's strings then point into *environment, which must outlive it. Returns 0, or -1 when
 // memory runs out.
-int default_environment_spec(RunSpec *spec, const DefaultEnvironment *environment, const RunHost *host);
+int default_environment_spec(RunSpec *spec, const DefaultEnvironment *environment, const RunHost *host,
+                             bool input_terminal);
 
 // cli/install.c, which asks the host (core/instance/launch.h). Each returns 0, INSTANCE_FAILED with
 // why on stderr, or (import) 2 for words it does not understand.
