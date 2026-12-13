@@ -49,6 +49,7 @@ engine/shadow/gdb_rsp.c gdb_rsp_enabled host  whether that session is open, read
 engine/shadow/x86_64_gdb.c description host  the debugger's target description, made once from the register table
 engine/shadow/share.c renumbered host  scratch of an export of the shared index, under its lock
 host/linux/broker.c broker host  this process's connection to the instance's broker
+host/linux/broker.c cancel_installed host  once per host process: the FIFO open cancel handler is installed
 host/linux/broker.c cache instance  the instance's file of kept translations, which the broker names and its first process reads and writes (refactor/30-persistent-translations.md)
 host/linux/broker.c channel host  this process's connection to the instance's broker
 host/linux/broker.c control_clients host  the broker's connections to the instance's control socket (PosixControlClients), each until its line is whole
@@ -66,8 +67,6 @@ host/linux/leak_check.c forked_stack host  the stack of the thread that forked, 
 host/linux/leak_check.c forked_stack_end host  its end
 host/linux/leak_check.c forked_thread host  the thread that forked
 host/linux/process_table.c reaper host  the thread that reaps host children
-host/linux/shadow_aarch64.c engine host  the AArch64 shadow engine's settings and its spaces
-host/linux/shadow_aarch64.c held_mm thread  mm read lock held across engine_lock on this host thread
 host/linux/shadow_x86_64.c banks host  the code banks, host memory of every engine space
 host/linux/shadow_x86_64.c closed_lock host  the engine spaces of guest processes that ended, which the next ones take
 host/linux/shadow_x86_64.c engine host  the engine's settings and its spaces
@@ -96,6 +95,10 @@ host/posix/host_file.c missing host  host facts probed once
 host/posix/host_file.c serial_ports instance  the instance's serial ports (--serial), set once before its first process runs
 host/posix/host_file.c host_file_caged instance  whether the worker is seccomp-caged (disables path-based xattr/procfs calls)
 host/posix/host_file.c fchmod_broker instance  brokered fchmod() hook enforcing :ro immutability in caged mode
+host/posix/host_file.c fchmodat_broker instance  brokered fchmodat() hook of a caged worker
+host/posix/host_file.c futimens_broker instance  brokered futimens() hook of a caged worker
+host/posix/host_file.c fd_locks_broker instance  brokered read of a descriptor's host locks for a caged worker
+host/posix/host_file.c owner_broker instance  brokered owner records (user attributes) of a caged worker
 host/posix/host_net.c offline_net instance  the sockets of an instance with no network (--egress deny; host/common/offline_net.h), set once before any guest socket; each host process has its copy, as of its descriptors
 host/posix/host_net.c socket_broker instance  brokered socket() hook set once before worker cage lockdown
 host/linux/sandbox.c landlock_active instance  whether Landlock LSM ruleset was enforced for this worker
@@ -122,3 +125,5 @@ worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held 
 worker/linux_x86_64.c host_words host  futex words of host memory
 worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time
 worker/linux_x86_64.c worker instance  what the worker's guest processes share
+
+display/wayland.c wl_debug host  the trace switch (WaylandOptions.debug) of the compositor this host process made last
