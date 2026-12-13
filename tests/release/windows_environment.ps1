@@ -4,11 +4,6 @@ $vmia = Join-Path $PSScriptRoot 'vmia-windows-x86_64/vmia.exe'
 # Windows PowerShell reads BOM-less scripts in the system code page.
 $folder = 'VMIA ' + [char]0x4e2d + [char]0x6587 + ' ' + [guid]::NewGuid().ToString('N')
 Set-Location $PSScriptRoot
-# A file cannot serve as the state directory. Only the standalone console
-# should wait for Enter so the user can read the failure.
-$env:VMIA_HOME = Join-Path $PSScriptRoot 'counter.pack'
-.\terminal.exe setup-error
-if ($LASTEXITCODE) { throw 'First-launch error was not visible' }
 $env:VMIA_HOME = Join-Path $PSScriptRoot $folder
 Write-Output 'First shell in an empty VMIA_HOME with spaces and non-ASCII characters'
 .\terminal.exe first
@@ -22,6 +17,13 @@ if ($LASTEXITCODE) { throw 'Cannot write home or package layer' }
 $lines = & $vmia shell -- /bin/sh -ec 'cat /root/vmia-note /etc/vmia-note'
 if ($LASTEXITCODE -or ($lines -join ',') -cne 'home-ok,layer-ok') { throw "Persistence failed ($lines)" }
 Write-Output 'Home and package files survived a new shell'
+
+# A file cannot serve as the state directory. Only the standalone console
+# should wait for Enter so the user can read the failure.
+$env:VMIA_HOME = Join-Path $PSScriptRoot 'counter.pack'
+.\terminal.exe setup-error
+if ($LASTEXITCODE) { throw 'First-launch error was not visible' }
+$env:VMIA_HOME = Join-Path $PSScriptRoot $folder
 
 # Explicit mounts must never opt into managed storage. Exercise an ordinary AppContainer
 # with the same directory, and check access through the explicit grant.

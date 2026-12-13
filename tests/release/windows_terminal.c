@@ -20,7 +20,7 @@ static _Noreturn void fail(const char *why) {
 
 // Run inside the pseudoconsole. The service's own standard streams may be
 // redirected. Open the actual console, and compare its settings after VMIA exits.
-static int client(wchar_t *command) {
+static int client(wchar_t *command, int standalone) {
     SECURITY_ATTRIBUTES inherit = {.nLength = sizeof(inherit), .bInheritHandle = TRUE};
     DWORD access = GENERIC_READ | GENERIC_WRITE, share = FILE_SHARE_READ | FILE_SHARE_WRITE;
     HANDLE in = CreateFileW(L"CONIN$", access, share, &inherit, OPEN_EXISTING, 0, NULL);
@@ -31,10 +31,17 @@ static int client(wchar_t *command) {
     STARTUPINFOW si = {.cb = sizeof(si), .dwFlags = STARTF_USESTDHANDLES,
                        .hStdInput = in, .hStdOutput = out, .hStdError = out};
     PROCESS_INFORMATION child;
-    if (!CreateProcessW(NULL, command, NULL, NULL, TRUE, 0, NULL, NULL, &si, &child)) fail("start vmia");
+    DWORD flags = standalone ? CREATE_SUSPENDED : 0;
+    if (!CreateProcessW(NULL, command, NULL, NULL, TRUE, flags, NULL, NULL, &si, &child)) fail("start vmia");
+    // For the Explorer case leave the new console to VMIA alone. It must
+    // still inherit CONIN$ and CONOUT$, not the CI service's log pipes.
+    if (standalone && (!FreeConsole() || ResumeThread(child.hThread) == (DWORD)-1)) fail("leave console");
+    CloseHandle(child.hThread);
     DWORD status;
     if (WaitForSingleObject(child.hProcess, 90000) != WAIT_OBJECT_0 ||
         !GetExitCodeProcess(child.hProcess, &status)) fail("wait for vmia");
+    CloseHandle(child.hProcess);
+    if (standalone) return (int)status;
     if (!GetConsoleMode(in, &after_in) || !GetConsoleMode(out, &after_out) ||
         before_in != after_in || before_out != after_out || in_cp != GetConsoleCP() || out_cp != GetConsoleOutputCP()) {
         fprintf(stderr, "console changed in=%lx/%lx out=%lx/%lx cp=%u/%u -> %u/%u status=%lu\n",
@@ -161,20 +168,23 @@ int main(int argc, char **argv) {
     wchar_t bare[] = L".\\vmia-windows-x86_64\\vmia.exe";
     wchar_t login[] = L".\\vmia-windows-x86_64\\vmia.exe shell";
     if (argc == 2) {
+        if (!strcmp(argv[1], "alone")) return client(bare, 1);
+        if (!strcmp(argv[1], "bare")) return client(bare, 0);
         if (!strcmp(argv[1], "setup-error")) {
             Session sh = {0};
-            start(&sh, bare);
+            wchar_t command[] = L".\\terminal.exe alone";
+            start(&sh, command);
             expect(&sh, "Press Enter to close");
             send_keys(&sh, "\r");
             return finish(&sh, 125);
         }
         if (!strcmp(argv[1], "first")) {
             Session sh = {0};
-            start(&sh, bare);
-            expect(&sh, "VMIA Linux shell");
+            wchar_t command[] = L".\\terminal.exe bare";
+            start(&sh, command);
             expect_within(&sh, "#", 75000);
-            send_keys(&sh, "cat /etc/alpine-release\r");
-            expect(&sh, "3.21.3");
+            send_keys(&sh, "echo version=$(cat /etc/alpine-release)\r");
+            expect(&sh, "version=3.21.3");
             send_keys(&sh, "echo home-ok > /root/vmia-note && echo saved''note\r");
             expect(&sh, "savednote");
             send_keys(&sh, "\004");
@@ -182,7 +192,7 @@ int main(int argc, char **argv) {
             puts("No-argument first launch and Ctrl+D passed");
             return 0;
         }
-        if (!strcmp(argv[1], "login")) return client(login);
+        if (!strcmp(argv[1], "login")) return client(login, 0);
         if (!strcmp(argv[1], "default")) {
             Session sh = {0};
             wchar_t command[] = L".\\terminal.exe login";
@@ -195,9 +205,9 @@ int main(int argc, char **argv) {
             puts("Default login shell reopened the saved home");
             return 0;
         }
-        if (!strcmp(argv[1], "run")) return client(first);
-        if (!strcmp(argv[1], "exec")) return client(second);
-        if (!strcmp(argv[1], "shell")) return client(shell);
+        if (!strcmp(argv[1], "run")) return client(first, 0);
+        if (!strcmp(argv[1], "exec")) return client(second, 0);
+        if (!strcmp(argv[1], "shell")) return client(shell, 0);
         if (strcmp(argv[1], "alpine")) return 2;
         Session sh = {0};
         wchar_t command[] = L".\\terminal.exe shell";
