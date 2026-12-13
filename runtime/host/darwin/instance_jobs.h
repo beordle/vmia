@@ -61,7 +61,9 @@ typedef struct InstanceJobs {
     int events;
     int gpu_channel; // borrowed from the private supervisor, zero for a local service
     unsigned calendar_port[2]; // distinct receive rights for CHANGE and SET
+    int stop_signal; // standalone supervisor only
     int record_fd;
+    struct KernelRecording *history; // borrowed by the supervisor loop only
     int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
     KernelBrokerHolds *holds;
     InstanceExitWatch *exit_watches;

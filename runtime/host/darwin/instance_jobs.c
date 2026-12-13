@@ -554,6 +554,8 @@ void instance_jobs_reap(InstanceJobs *instance) {
     int count;
     while ((count = kevent(instance->events, NULL, 0, ready, 32, &now)) > 0) {
         for (int i = 0; i < count; ++i) {
+            if (ready[i].filter == EVFILT_SIGNAL && !instance->stop_signal)
+                instance->stop_signal = (int)ready[i].ident;
             if (ready[i].filter == EVFILT_PROC) {
                 InstanceExitWatch *watch = ready[i].udata;
                 if (watch && (ready[i].fflags & NOTE_EXITSTATUS)) record_exit(watch, &ready[i]);

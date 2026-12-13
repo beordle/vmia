@@ -20,8 +20,15 @@ typedef enum {
     REC_BINDER_NOTICE_QUEUE, REC_MACH_SEND, REC_MACH_RECEIVE, REC_MACH_WAIT, REC_WORKQUEUE,
     REC_MACH_ROUTE, REC_PSI, REC_OOM_ADJ, REC_WAKE_LOCK, REC_WAKE_UNLOCK, REC_WAKE_STATS,
     REC_LIMIT, REC_SLICE, REC_WAKE_SOURCE, REC_MAPPING, REC_EXECUTION, REC_VMA,
-    REC_MACH_WAKE, REC_MACH_LOCKED, REC_COUNT
+    REC_MACH_WAKE, REC_MACH_LOCKED,
+    REC_MEMBER_START, REC_MEMBER_EXIT, REC_INSTANCE_STOP, REC_MEMBER_TERMINATE, REC_COUNT
 } RecordKind;
+// Supervisor observations use host PIDs and native signal numbers. They are
+// history only, never guest tasks or wait dependencies.
+enum {
+    REC_HOST_START, REC_HOST_EXIT, REC_HOST_SIGNAL, REC_HOST_DUMP, REC_HOST_WAIT_ERROR,
+    REC_HOST_CONTROL, REC_HOST_CLEANUP, REC_HOST_INTERRUPT, REC_HOST_ERROR, REC_HOST_BOOT_END, REC_HOST_KILL
+};
 // Stable wire IDs. Append new pools, never renumber existing ones.
 typedef enum {
     POOL_UNKNOWN, POOL_BINDER_NODES, POOL_BINDER_REFS, POOL_BINDER_EVENTS,
@@ -38,6 +45,7 @@ typedef struct {
     uint64_t time, identity, process, call, entered, wait, since, deadline;
     union {
         struct { uint64_t object, transaction, parent; };
+        struct { int32_t supervisor, member, signal, sender; } host;
         struct { uint64_t used, capacity, requested; } limit;
         struct { uint64_t cpu_ns, queue_ns, sync_ns; } slice;
         struct { uint64_t calls, bytes, elapsed_ns; } mapping;

@@ -1,5 +1,6 @@
 #include "instance.h"
 #include "host/posix/record_file.h"
+#include "core/instance/record_ring.h"
 #include "../posix/ipc.h"
 #include "checkpoint_channel.h"
 #include "instance_control.h"
@@ -21,13 +22,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
-enum { START = 1, STOP = 2, CAMERA_ATTACH = 3, CAMERA_DETACH = 4, MEMBER_LIMIT = 256 };
+enum { START = 1, STOP = 2, CAMERA_ATTACH = 3, CAMERA_DETACH = 4, FINISH = 5, MEMBER_LIMIT = 256 };
 // A start's descriptors: the reply's, the start record's and the three standard streams, then, as
 // DarwinInstanceRequest.options says, the snapshot it restores (WORKER_RESTORE_FD), the stream and
 // gate of its snapshots (WORKER_CHECKPOINT_FD, WORKER_CHECKPOINT_CONTROL_FD), and where it says it
@@ -62,8 +65,24 @@ typedef struct { pid_t leader; int lifetime, reply, exited; } Member;
 
 static volatile sig_atomic_t interrupted;
 
-static void interrupt(int signal) {
+static volatile sig_atomic_t interrupt_sender;
+
+static void interrupt(int signal, siginfo_t *info, void *context) {
+    (void)context;
+    interrupt_sender = info && info->si_code == SI_USER ? info->si_pid : 0;
     interrupted = signal;
+}
+
+// Only the supervisor loop writes these records. Keep the wire clock and ring
+// shared with workers, including when a worker cannot report its own death.
+static void observe(KernelRecording *log, RecordKind kind, pid_t member, unsigned cause, int signal, int result) {
+    if (!log || log->filter_tid) return;
+    RecordEvent event = {.kind = kind, .identity = UINT64_MAX, .comm = "supervisor", .number = -1,
+                         .time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), .code = cause, .result = result,
+                         .host = {.supervisor = getpid(), .member = member, .signal = signal,
+                                  .sender = cause == REC_HOST_INTERRUPT ? interrupt_sender : 0}};
+    TaskRecording writer = {.log = log};
+    record_emit(&writer, &event);
 }
 
 // A member's end as Linux's wait reports it. Its worker exits with the guest's status, or dies of
@@ -162,7 +181,7 @@ static int transact(const char *control, unsigned op, int record, const int stre
     if (error) return failure("instance request", error);
     if (reply.error) {
         const char *operation = record >= 0 ? "launch instance worker" :
-                                op == STOP ? "stop instance" : "change simulated camera";
+                                (op == STOP || op == FINISH) ? "stop instance" : "change simulated camera";
         return failure(operation, reply.error);
     }
     if (status) *status = reply.status;
@@ -264,7 +283,7 @@ int instance_private_start(PrivateInstance *instance, const char *worker, const 
 
 void instance_private_stop(PrivateInstance *instance) {
     if (instance->supervisor > 0) {
-        if (transact(instance->control, STOP, -1, NULL, NULL, -1, NULL)) kill(instance->supervisor, SIGTERM);
+        if (transact(instance->control, FINISH, -1, NULL, NULL, -1, NULL)) kill(instance->supervisor, SIGTERM);
         while (waitpid(instance->supervisor, NULL, 0) < 0 && errno == EINTR) {}
         pthread_join(instance->gpu_thread, NULL);
     }
@@ -369,7 +388,10 @@ static int start_member(Member *member, const char *worker, int broker, const in
         }
     }
     if (error) close(lifetime[0]);
-    else *member = (Member){.leader = pid, .lifetime = lifetime[0], .reply = fds[0]};
+    else {
+        *member = (Member){.leader = pid, .lifetime = lifetime[0], .reply = fds[0]};
+        observe(jobs->history, REC_MEMBER_START, pid, REC_HOST_START, 0, 0);
+    }
     return error;
 }
 
@@ -603,7 +625,9 @@ static void request_member(int control, const char *worker, int broker, Member *
             }
             return;
         }
-        if (request.operation == STOP && count == 1 && !request.options) {
+        if ((request.operation == STOP || request.operation == FINISH) && count == 1 && !request.options) {
+            observe(jobs->history, REC_INSTANCE_STOP, 0,
+                    request.operation == STOP ? REC_HOST_CONTROL : REC_HOST_CLEANUP, 0, 0);
             *stop = fds[0];
             return;
         }
@@ -624,13 +648,17 @@ static void request_member(int control, const char *worker, int broker, Member *
     for (size_t i = 1; i < count; ++i) close(fds[i]);
 }
 
-static int reap_finished(Member *member) {
+static int reap_finished(Member *member, KernelRecording *log) {
     if (!member->leader) return -1;
     int code = -1;
     if (!member->exited) {
         siginfo_t status = {0};
         if (waitid(P_PID, (id_t)member->leader, &status, WEXITED | WNOHANG | WNOWAIT) || !status.si_pid) return -1;
-        code = status.si_code == CLD_EXITED ? status.si_status : 128 + status.si_status;
+        int normal = status.si_code == CLD_EXITED;
+        observe(log, REC_MEMBER_EXIT, member->leader,
+                normal ? REC_HOST_EXIT : status.si_code == CLD_DUMPED ? REC_HOST_DUMP : REC_HOST_SIGNAL,
+                normal ? 0 : status.si_status, normal ? status.si_status : 0);
+        code = normal ? status.si_status : 128 + status.si_status;
         reply_and_close(member->reply, 0,
                         linux_wait_status(status.si_code != CLD_EXITED, status.si_status, status.si_code == CLD_DUMPED));
         member->reply = -1;
@@ -647,16 +675,29 @@ static int reap_finished(Member *member) {
     return code;
 }
 
-static void terminate_members(Member *members) {
-    for (size_t i = 0; i < MEMBER_LIMIT; ++i)
-        if (members[i].leader) kill(-members[i].leader, SIGKILL);
+static void terminate_members(Member *members, KernelRecording *log) {
+    for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
+        pid_t pid = members[i].leader;
+        if (pid) {
+            int result = kill(-pid, SIGKILL) ? -errno : 0;
+            observe(log, REC_MEMBER_TERMINATE, pid, REC_HOST_KILL, SIGKILL, result);
+        }
+    }
     for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
         Member *member = &members[i];
         if (!member->leader) continue;
         int status;
         pid_t result;
         do { result = waitpid(member->leader, &status, 0); } while (result < 0 && errno == EINTR);
-        reply_and_close(member->reply, result < 0 ? errno : 0,
+        int error = result < 0 ? errno : 0;
+        if (!member->exited) {
+            if (error) observe(log, REC_MEMBER_EXIT, member->leader, REC_HOST_WAIT_ERROR, 0, -error);
+            else if (WIFSIGNALED(status))
+                observe(log, REC_MEMBER_EXIT, member->leader, WCOREDUMP(status) ? REC_HOST_DUMP : REC_HOST_SIGNAL,
+                        WTERMSIG(status), 0);
+            else observe(log, REC_MEMBER_EXIT, member->leader, REC_HOST_EXIT, 0, WEXITSTATUS(status));
+        }
+        reply_and_close(member->reply, error,
                         result < 0 ? 0 : WIFSIGNALED(status) ? linux_wait_status(1, WTERMSIG(status), WCOREDUMP(status))
                                                              : linux_wait_status(0, WEXITSTATUS(status), 0));
         // All members of the group's process tree have been signalled. Their
@@ -757,9 +798,20 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
             fprintf(stderr, "elfrun Darwin Sandbox schema=%u\n", sandbox_schema);
     }
     int control = -1, stop = -1;
-    struct sigaction stop_signal = {.sa_handler = interrupt}, child_signal = {.sa_handler = SIG_DFL};
+    if (service.jobs.record_fd >= 0) service.jobs.history = record_file_map(service.jobs.record_fd);
+    KernelRecording *log = service.jobs.history;
+    struct sigaction stop_signal = {.sa_sigaction = interrupt, .sa_flags = SA_SIGINFO};
+    struct sigaction child_signal = {.sa_handler = SIG_DFL};
     if (!error && (sigaction(SIGINT, &stop_signal, NULL) || sigaction(SIGTERM, &stop_signal, NULL) ||
                    sigaction(SIGCHLD, &child_signal, NULL))) error = errno;
+    // A supervisor forked without exec can receive a process signal without
+    // running a userspace handler. Observe it on the same queue as child exits.
+    if (!error) {
+        struct kevent changes[2];
+        EV_SET(&changes[0], SIGINT, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, 0, NULL);
+        EV_SET(&changes[1], SIGTERM, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, 0, NULL);
+        if (kevent(service.jobs.events, changes, 2, NULL, 0, NULL) < 0) error = errno;
+    }
     if (!error && path && (control = darwin_instance_control_socket(path, 1)) < 0) error = errno;
     Member members[MEMBER_LIMIT] = {0};
     int boot_gate[2] = {-1, -1}, boot_stream[2] = {-1, -1};
@@ -842,13 +894,19 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
     while (!error && !interrupted && stop < 0 && boot_status < 0) {
         pollers[0] = (struct pollfd){control, POLLIN, 0};
         size_t count = instance_service_waits(&service, pollers + 1, 1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS);
-        if (poll(pollers, (nfds_t)(1 + count), 20) < 0 && errno != EINTR) { error = errno; break; }
+        if (poll(pollers, (nfds_t)(1 + count), 20) < 0) {
+            if (errno == EINTR) continue;
+            error = errno;
+            break;
+        }
         instance_service_step(&service, pollers + 1, count);
+        if (!interrupted && service.jobs.stop_signal) interrupted = service.jobs.stop_signal;
+        if (interrupted) break;
         if (pollers[0].revents & POLLIN)
             request_member(control, worker, service.broker[1], members, &stop, &service.jobs,
                            boot_darwin ? &boot_snap : NULL);
         for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
-            int code = reap_finished(&members[i]);
+            int code = reap_finished(&members[i], log);
             if (boot_darwin && i == 0) boot_status = code;
         }
     }
@@ -856,7 +914,12 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
     if (boot_gate[0] >= 0) close(boot_gate[0]);
     if (boot_stream[0] >= 0) close(boot_stream[0]);
     if (restore_fd >= 0) close(restore_fd);
-    terminate_members(members);
+    if (stop < 0)
+        observe(log, REC_INSTANCE_STOP, 0, error ? REC_HOST_ERROR : interrupted ? REC_HOST_INTERRUPT : REC_HOST_BOOT_END,
+                interrupted, error ? -error : interrupted ? 0 : boot_status);
+    terminate_members(members, log);
+    if (log) munmap(log, sizeof(*log));
+    service.jobs.history = NULL;
     if (control >= 0) unlink(path);
     instance_service_destroy(&service);
     reply_and_close(stop, error, 0);

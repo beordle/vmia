@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,45 @@ def check(vm, tmp):
                         "-Wextra", "-Werror", base / (program + ".c"), "-o", root / program], check=True)
     run = ["run", "--engine", "hv", "--debug", "aarch64-4k", "--root", str(root) + ":immutable"]
     cli(*run, "/hv_maps")
+    # A supervisor-requested stop, a signal to the supervisor and a worker
+    # death can have the same shell status. Attribute them in the recording.
+    for mode in ("control", "interrupt", "worker"):
+        log = tmp / (mode + ".vmtrace")
+        with subprocess.Popen([vm, *run, "--name", mode, "--record", log, "/record_wait", "--supervised"],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            assert child.stdout.readline().strip() == b"waiting"
+            start = query("timeline", log, "--kind", "instance.member_start")["events"][0]
+            supervisor, member = start["supervisor_pid"], start["member_pid"]
+            assert supervisor > 1 and member > 1 and supervisor != member
+            if mode == "control":
+                cli("stop", mode)
+            else:
+                # Scope signals to the test subprocess tree.
+                def parent(pid):
+                    return int(subprocess.check_output(["ps", "-p", str(pid), "-o", "ppid="]))
+                if supervisor <= 1 or member <= 1 or parent(supervisor) != child.pid or parent(member) != supervisor:
+                    raise AssertionError("unexpected supervisor or member PID")
+                if mode == "interrupt":
+                    os.kill(supervisor, signal.SIGTERM)
+                else:
+                    os.kill(member, signal.SIGKILL)
+            status = child.wait(timeout=25)
+            assert status == 137, (mode, status, child.stderr.read(), query("timeline", log, "--kind", "instance."))
+        events = query("timeline", log, "--kind", "instance.")["events"]
+        assert [e["args"] for e in query("export", log, "--kind", "instance.")["traceEvents"]] == events
+        assert all(e["supervisor_pid"] == supervisor and e["pid"] == e["tid"] == 0 for e in events)
+        exit_event, = [e for e in events if e["event"] == "instance.member_exit"]
+        assert exit_event["member_pid"] == member and exit_event["host_signal"] == signal.SIGKILL
+        stop, = [e for e in events if e["event"] == "instance.stop"]
+        if mode == "worker":
+            assert stop["cause"] == "cleanup" and events.index(exit_event) < events.index(stop)
+        else:
+            assert stop["cause"] == mode, events
+            kill, = [e for e in events if e["event"] == "instance.terminate"]
+            assert events.index(stop) < events.index(kill) < events.index(exit_event)
+            assert not kill["result"] and kill["member_pid"] == member
+            if mode == "interrupt":
+                assert stop["host_signal"] == signal.SIGTERM and stop["sender_pid"] in (0, os.getpid())
     # A local stream has no host fd. With stdin at EOF, polling fd 0 by
     # mistake would generate thousands of retries during this single wait.
     local = tmp / "local.vmtrace"
@@ -240,6 +280,8 @@ def check(vm, tmp):
         assert chain[0]["peer_tid"] == chain[1]["tid"] and chain[0]["tx"]
         assert child.wait(timeout=30) == 0
     assert not query("waits", pending)["events"]
+    ended = query("timeline", pending, "--kind", "instance.member_exit")["events"]
+    assert len(ended) == 1 and ended[0]["cause"] == "exited" and ended[0]["result"] == 0, ended
 
     live = tmp / "live.vmtrace"
     with subprocess.Popen([vm, *run, "--name", "record-wait", "--record", live, "--record-full", "--record-tid", "1", "/record_wait"],

@@ -17,7 +17,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     int word = 0;
-    struct timespec limit = {.tv_sec = 2};
+    struct timespec limit = {.tv_sec = argc == 2 && !strcmp(argv[1], "--supervised") ? 15 : 2};
     puts("waiting");
     fflush(stdout);
     if (syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, 0, &limit, NULL, 0) != -1 || errno != ETIMEDOUT) return 1;
