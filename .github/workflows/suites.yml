@@ -73,11 +73,22 @@ jobs:
       - name: Run moon vmia:ci-linux
         if: inputs.letters == ''
         run: |
+          # As many compilations at once as there are CPUs, within the job's share of the runner's
+          # tasks: zig runs a thread per CPU in each compilation, and the runner's service has a
+          # cgroup limit on tasks (pids.max), which "Cannot fork" meets (run 49137676932). A third
+          # of the limit goes to compilations, the rest to the tests and their guests.
           cpus=$(nproc)
+          compilations=$cpus
+          limit=$(cat "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/pids.max" 2>/dev/null || echo max)
+          case $limit in
+          ''|max) ;;
+          *) fit=$(( limit / 3 / (cpus + 1) )); [ "$fit" -ge "$compilations" ] || compilations=$fit ;;
+          esac
+          [ "$compilations" -ge 1 ] || compilations=1
           tasks=4
-          [ "$cpus" -ge "$tasks" ] || tasks=$cpus
-          export MOON_CONCURRENCY=$tasks BUILD_JOBS=$(( cpus / tasks ))
-          echo "$cpus CPUs: $MOON_CONCURRENCY tasks at once, $BUILD_JOBS compilations each"
+          [ "$compilations" -ge "$tasks" ] || tasks=$compilations
+          export MOON_CONCURRENCY=$tasks BUILD_JOBS=$(( compilations / tasks ))
+          echo "$cpus CPUs, task limit $limit: $MOON_CONCURRENCY tasks at once, $BUILD_JOBS compilations each"
           moon run vmia:ci-linux
       - name: Run check_build.sh --only ${{ inputs.letters }}
         if: inputs.letters != ''

@@ -110,6 +110,10 @@ def run(command, payload=b'', environment=None, cwd=None, timeout=30, start_new_
         command = command[0].command(command[1:])
         environment = (environment if environment is not None else clean_environment()) | {'WINEDEBUG': '-all'}
         timeout = max(timeout, 90)
+    else:
+        # A host directory is named as this host names it (HostMount.__str__): CrossOver's names
+        # it its own way, above.
+        command = [str(part) if isinstance(part, HostMount) else part for part in command]
     return subprocess.run(command, capture_output=True, input=payload, timeout=timeout,
                           start_new_session=start_new_session,
                           cwd=cwd, env=environment if environment is not None else clean_environment())

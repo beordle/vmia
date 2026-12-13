@@ -180,9 +180,35 @@ _Noreturn void windows_guest_crash(unsigned code) {
 
 static _Noreturn void crash(UINT code) { windows_guest_crash(code); }
 
-// A host exception that no handler took: the worker crashes, and walks its robust lists.
+// A host exception that no handler took: the worker crashes, and walks its robust lists. It says
+// first what the exception was and where, as an offset into the module it was in (the worker's own
+// image, whose symbols the build has), on its standard error: a crash in a run nobody watches (CI)
+// leaves no dump, and the exit status alone (0xC0000005) does not say where.
 static LONG WINAPI unhandled_exception(EXCEPTION_POINTERS *exception) {
-    (void)exception;
+    const EXCEPTION_RECORD *record = exception->ExceptionRecord;
+    uintptr_t at = (uintptr_t)record->ExceptionAddress;
+    HMODULE module = NULL;
+    wchar_t path[MAX_PATH] = L"?";
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)at, &module))
+        GetModuleFileNameW(module, path, MAX_PATH);
+    const wchar_t *name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    char line[512];
+    int length = snprintf(line, sizeof(line), "vmia: unhandled exception 0x%08lx at %ls+0x%llx (0x%llx)",
+                          (unsigned long)record->ExceptionCode, name,
+                          (unsigned long long)(at - (uintptr_t)module), (unsigned long long)at);
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 && length > 0 &&
+        (size_t)length < sizeof(line))
+        length += snprintf(line + length, sizeof(line) - (size_t)length, ", %s 0x%llx",
+                           record->ExceptionInformation[0] == 0 ? "reading"
+                           : record->ExceptionInformation[0] == 8 ? "executing" : "writing",
+                           (unsigned long long)record->ExceptionInformation[1]);
+    if (length > 0 && (size_t)length < sizeof(line) - 1) {
+        line[length++] = '\n';
+        DWORD written;
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, (DWORD)length, &written, NULL);
+    }
     kernel_process_robust_exit(&worker.root->process);
     return EXCEPTION_CONTINUE_SEARCH;
 }
