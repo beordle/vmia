@@ -14,17 +14,20 @@ const cache = await createLocalBlobCache();
 assert.equal(cache.tier, "memory");
 const input = new Map(fs.readdirSync(src).filter(f => f.endsWith(".mjs")).sort()
     .map(name => [name, fs.readFileSync(path.join(src, name))]));
-const delay = new Int32Array(new SharedArrayBuffer(4));
+// Keep doing useful work while the controller prepares and freezes the
+// guest. Each tick acknowledges one complete, verified archive rebuild.
+const bundle = Buffer.concat([...input.values()]);
 let tick = 0;
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 fs.mkdirSync("dist");
 for (let phase = 0; phase < 3; phase++) {
     if (phase) {
-        while (!fs.existsSync("stage-" + phase)) {
+        do {
+            const archive = gzipSync(bundle, {level: 1});
+            assert.deepEqual(gunzipSync(archive), bundle);
             assert.ok(++tick <= 3600);
             fs.writeSync(1, "tick " + tick + "\n");
-            Atomics.wait(delay, 0, 0, 50);
-        }
+        } while (!fs.existsSync("stage-" + phase));
         assert.deepEqual(gunzipSync(fs.readFileSync("dist/revision.mjs.gz")), input.get("revision.mjs"));
     }
     assert.equal(evdevKey("KeyA"), 30);
