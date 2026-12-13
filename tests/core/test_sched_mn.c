@@ -164,6 +164,10 @@ static KernelSliceEnd direct_slice(void *ctx, KernelSchedThread *st) {
     KernelThreadBlocker *b = kernel_park_blocker(st->task);
     kernel_blocker_reset(b);
     if (*turn == 1) kernel_blocker_signal(b, 1);
+    if (*turn == 2) {
+        if (!kernel_park_reserve_native(st->task, 1)) abort();
+        st->task->park.native_count = 1;
+    } else st->task->park.native_count = 0;
     st->task->park.deadline_ns = *turn == 4 ? 0 : INT64_MAX;
     return KERNEL_SLICE_PARKED;
 }
@@ -180,8 +184,12 @@ static int check_direct(void) {
     int ok = kernel_sched_step(&sched, &deadline) == 1 && kernel_sched_has_runnable(&sched) &&
              !sched.timers && kernel_sched_step(&sched, &deadline) == 1 && !sched.passive &&
              !kernel_sched_has_runnable(&sched) && sched.timers == &st.timer;
+    size_t count = 0;
+    const KernelSchedNative *native = kernel_sched_natives(&sched, &count);
+    ok = ok && sched.native_waits == &st && count == 1 && native[0].blocker == &task.park.blocker;
     kernel_blocker_signal(&task.park.blocker, 1);
     kernel_blocker_signal(&task.park.blocker, 4);
+    ok = ok && !sched.native_waits;
     ok = ok && atomic_load(&sched.runnable_count) == 1 && !sched.timers &&
          kernel_sched_step(&sched, &deadline) == 1 && !kernel_sched_has_runnable(&sched);
     kernel_signal_events_changed(&process);

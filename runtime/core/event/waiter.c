@@ -34,6 +34,10 @@ void kernel_blocker_signal(KernelThreadBlocker *b, uint32_t events) {
     KernelWakeCallback cb = NULL;
     void *ctx = NULL;
     kernel_mutex_lock(&b->lock);
+    if (b->wake_cb && !atomic_load_explicit(&b->signaled, memory_order_relaxed)) {
+        b->producer = record_producer;
+        b->published_ns = record_producer.identity ? host_clock_monotonic_ns() : 0;
+    }
     b->events |= events;
     atomic_store_explicit(&b->signaled, 1, memory_order_release);
     cb = b->wake_cb;

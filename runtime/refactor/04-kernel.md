@@ -344,6 +344,10 @@ typedef struct KernelCloneArgs {
 
 4 KiB 客体可以共用一次 16 KiB 的 Stage 2 映射。`guest_memory_piece` 确认整块连续时，按缺页地址推算相邻页的宿主地址。跨后备区间时逐页翻译。每个页表项仍须属于同一个区域和同一个宿主页，已生效的项保持原样。`tests/elf-runtime/hv_fixed_elf.sh` 覆盖固定入口、文件偏移、局部替换、保护和访存异常。
 
+Apple HV 对顺序访问的私有匿名区域尝试合并 2 到 4 个完整宿主页。缺页地址对应的宿主地址须按 16 KiB 对齐，前一项已存在，整段位于同一权限区域、连续后备和同一末级页表，且不覆盖已有翻译。跳过文件、共享映射、延迟恢复和分页写时复制后备。IPA 空闲栈尾部连续时复用这段空间。碎片化时回到单页路径。只有宿主映射成功才提交 IPA 分配和页表项。失败后仅重试实际缺页的宿主页。
+
+客体地址和宿主地址在 16 KiB 内的偏移可能不同。删除单个叶项时，前后各检查至多三个相邻的 4 KiB 项，最后一个引用消失才释放对应的 16 KiB 映射。一次范围撤销仍只发布一次翻译代数。批次大小不会改变客体页大小。`tests/elf-runtime/fixtures/hv_map_range.c` 检查批次内的写保护异常、局部重映射、零填充和邻页内容，`tests/android/test_recording.py` 在两种客体页大小下核对记录。
+
 **guest 页大小。** 页大小属于 guest 架构的 ABI，不随宿主变化：`GuestAbi.page_size`（`abi/<arch>/signal_frame.c`）是唯一出处，x86-64 是 4K，aarch64 是 16K。每个 worker 把 `GuestMemory.page_size` 设成它（Windows 的两个 worker 经 `windows_image_set_page_size`），并在 guest 启动前用 `guest_abi_check_host_page` 检查宿主页能整除它（宿主页不大于 guest 页），否则拒绝运行。此后 `mmap`、`munmap`、`mprotect`、`mremap`、`madvise`、`mincore`、`brk` 的对齐检查和长度取整（`core/mm/mm.c`）、ELF 段的布局（`linux/program.c` 的 `load_elf`，Windows 共用的 `windows/image.c`，macOS 的加载器）、vDSO 和栈保护页、`AT_PAGESZ`（`guest_initial_stack`，`/proc/self/auxv`）都按 guest 页：宿主只会收到整 guest 页的范围，例如 aarch64 guest 在 4K 页的 Windows 上，只按 4K 对齐的地址是 `EINVAL`，长度取整到 16K。aarch64 取 16K 是因为 macOS 宿主只能是 16K，这样 macOS、Linux、Windows 上同一个 aarch64 进程的内存布局相同，跨系统的快照和恢复才可能；x86-64 在所有宿主上都是 4K。
 
 兼容性：在 aarch64 上写死 4K 页的软件可能出错，例如按 `max-page-size=4096` 链接、两个 `PT_LOAD` 段落在同一个 16K 页里的 ELF（各 worker 的加载器都以 `ENOEXEC` 或错误拒绝装入），或者自己假设 4K 对齐的 `mmap` 调用方和分配器。这与 Linux 自己的情况一致：RHEL 的 aarch64 内核用 64K 页，Asahi Linux 用 16K 页，主流发行版的 aarch64 软件已为此调整。引擎的翻译和代码页监视单位（`FN_PAGE_SIZE`，Windows ARM64 上 4K）是引擎内部的事，只要整除 guest 页，与这里无关。

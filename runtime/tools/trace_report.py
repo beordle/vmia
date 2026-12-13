@@ -90,6 +90,12 @@ def summarize(history, snapshot, pid=None, tid=None, images=(), frames=None):
     maxima, counts, errors, exits, limits = {}, Counter(), Counter(), Counter(), {}
     starts, deliveries, hv = {}, {}, {}
     incomplete = Counter()
+    mapping, scheduling = Counter(), Counter()
+    sources, ready, workers = {}, {}, {}
+    longest = None
+    interrupts = Counter()
+    interrupted = {}
+    producer_counts = Counter()
 
     def latency(name, begin, end):
         if not begin or end["time_ns"] < begin["time_ns"]:
@@ -112,7 +118,53 @@ def summarize(history, snapshot, pid=None, tid=None, images=(), frames=None):
                 pool.update(count=pool["count"] + 1, last=e)
             if kind == "binder.fail" and e["result"] < 0:
                 errors[str(e["result"])] += 1
+            if kind == "memory.map":
+                for field in ("map_calls", "map_bytes", "map_ns", "batches", "failures"):
+                    mapping[field] += e[field]
+            if kind == "sched.wake":
+                sources[identity] = e
+            elif kind in ("sched.ready", "sched.yield"):
+                source = sources.pop(identity, None)
+                # Wake source and ready are written together. Refuse a stale
+                # source even when an older ring interval has been overwritten.
+                if source and (source["time_ns"], source["call"], source["wait"]) != (
+                        e["time_ns"], e["call"], e["wait"]):
+                    source = None
+                ready[identity] = e, source
+            elif kind == "sched.run":
+                old = workers.get(identity)
+                workers[identity] = e["worker"]
+                start, source = ready.pop(identity, (None, None))
+                if start and start["time_ns"] + e["duration_ns"] == e["time_ns"]:
+                    scheduling["matched"] += 1
+                    if old is not None and old != e["worker"]:
+                        scheduling["migrations"] += 1
+                    if source:
+                        scheduling["with_producer"] += 1
+                        producer_counts[source["waker_identity"], identity] += 1
+                    if not longest or e["duration_ns"] > longest["queue_ns"]:
+                        longest = dict(queue_ns=e["duration_ns"], worker=e["worker"], previous_worker=old,
+                                       reason=start["reason"] if start["event"] == "sched.ready" else "yield",
+                                       blocked_ns=start["duration_ns"], ready=brief(start), run=brief(e),
+                                       producer=dict(identity=source["waker_identity"], pid=source["peer_pid"],
+                                                     tid=source["peer_tid"], publish_to_ready_ns=source["duration_ns"])
+                                       if source else None)
+                else:
+                    scheduling["initial_or_unmatched"] += 1
+            if kind == "sched.execution":
+                for field in ("engine_wall_ns", "engine_cpu_ns", "runtime_cpu_ns"):
+                    if e[field] is None:
+                        incomplete[field] += 1
+                        continue
+                    label = "sched." + field[:-3]
+                    metrics[label].append(e[field])
+                    if label not in maxima or e[field] > maxima[label]["ns"]:
+                        maxima[label] = dict(ns=e[field], end=brief(e))
             if kind == "sched.slice":
+                if e["outcome"] in ("service", "quantum", "kick") and e["pc"] and not e["call"]:
+                    key = e["process"], e["pc"]
+                    interrupts[key] += 1
+                    interrupted[key] = e
                 for field in ("cpu_ns", "off_cpu_ns", "queue_ns", "sync_ns"):
                     label = "sched." + field[:-3]
                     metrics[label].append(e[field])
@@ -162,6 +214,11 @@ def summarize(history, snapshot, pid=None, tid=None, images=(), frames=None):
             row["anr_frames"] = stack
         waits.append(row)
     return dict(metadata=meta, wait_metadata=snapshot["metadata"], counts=counts, limits=limits,
+                mapping=mapping, scheduling=scheduling, longest_queue=longest,
+                interrupted_pcs=[dict(samples=n, example=brief(interrupted[key]))
+                                 for key, n in interrupts.most_common(20)],
+                wake_edges=[dict(producer=a, target=b, count=n)
+                            for (a, b), n in producer_counts.most_common(20)],
                 binder_errors=errors, hv_exit_reasons=exits, missing_starts=incomplete, latency=stats,
                 waits=waits)
 
