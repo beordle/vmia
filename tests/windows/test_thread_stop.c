@@ -74,7 +74,8 @@ static void start_threads(void) {
     for (int kind = 0; kind < THREADS; ++kind) {
         Thread *thread = &threads[kind];
         thread->kind = kind;
-        windows_thread_add(&thread->guest, &main_thread, 0);
+        // A thread as pthread_create makes one: it shares the files and the file system.
+        windows_thread_add(&thread->guest, &main_thread, 0, KERNEL_CLONE_FILES | KERNEL_CLONE_FS);
         // As clone links a thread: under its locks, once it can be interrupted.
         kernel_lock_acquire(&main_thread.task, KSYS_LOCK_ALL);
         kernel_task_link(&thread->guest.task);

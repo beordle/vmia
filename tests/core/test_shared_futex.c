@@ -111,26 +111,30 @@ static int64_t parked_call(Process *process, uint32_t *word, uint32_t value, uin
 // Whether a waiter of process `pid` is queued in the shared table.
 // Whether a waiter of `pid` is on its bucket's queue, where a wake finds it. Its record says
 // queued before it is (the wait takes the bucket's lock and checks the word after): a wake
-// before then finds none and the waiter sees the changed word, as Linux's would.
-static int queued(int32_t pid) {
+// before then finds none and the waiter sees the changed word, as Linux's would. The queue is
+// read under the bucket's lock, as the kernel's own code reads it.
+static int queued(KernelProcessTable *table, int32_t pid) {
     for (int index = 0; index < KERNEL_SHARED_FUTEX_WAITERS; ++index) {
         KernelSharedFutexWaiter *waiter = &shared->futexes.waiters[index];
         if (atomic_load(&waiter->pid) != pid || atomic_load(&waiter->state) != 1) continue;
         uint32_t bucket = atomic_load(&waiter->bucket);
         if (bucket >= KERNEL_SHARED_FUTEX_BUCKETS) continue;
-        // Read without the bucket's lock: a waiter that stays queued stays linked.
-        uint32_t at = __atomic_load_n(&shared->futexes.buckets[bucket].head, __ATOMIC_ACQUIRE);
-        for (int steps = 0; at && steps < KERNEL_SHARED_FUTEX_WAITERS; ++steps) {
-            if (at - 1 == (uint32_t)index) return 1;
-            at = __atomic_load_n(&shared->futexes.waiters[at - 1].next, __ATOMIC_ACQUIRE);
+        KernelSharedFutexBucket *queue = &shared->futexes.buckets[bucket];
+        int linked = 0;
+        kernel_ptable_lock_word(table, &queue->lock);
+        for (uint32_t at = queue->head, steps = 0; at && steps < KERNEL_SHARED_FUTEX_WAITERS && !linked; ++steps) {
+            linked = at - 1 == (uint32_t)index;
+            at = shared->futexes.waiters[at - 1].next;
         }
+        kernel_ptable_unlock_word(&queue->lock);
+        if (linked) return 1;
     }
     return 0;
 }
 
-static void wait_until_queued(int32_t pid) {
-    for (int tries = 0; !queued(pid) && tries < 5000; ++tries) usleep(1000);
-    CHECK(queued(pid));
+static void wait_until_queued(KernelProcessTable *table, int32_t pid) {
+    for (int tries = 0; !queued(table, pid) && tries < 5000; ++tries) usleep(1000);
+    CHECK(queued(table, pid));
     usleep(20000); // asleep: the wake must cross processes
 }
 
@@ -434,15 +438,15 @@ static void check_processes(KernelObjectId object) {
     // at view_a, the parent wakes at view_b.
     memset(view_b, 0, PAGE);
     pid_t child = start_child(2, object, &view_a[0], 1);
-    wait_until_queued(2);
+    wait_until_queued(&parent.table, 2);
     __atomic_store_n(&view_b[0], 1, __ATOMIC_SEQ_CST);
     CHECK_EQ(wake_on(&parent, &view_b[0], 1), 1);
     CHECK_EQ(child_status(child), 0);
-    CHECK(!queued(2));
+    CHECK(!queued(&parent.table, 2));
 
     // FUTEX_CMP_REQUEUE between two shared keys moves the waiter, which the target's wake finds.
     child = start_child(2, object, &view_a[1], 0);
-    wait_until_queued(2);
+    wait_until_queued(&parent.table, 2);
     CHECK_EQ(futex_call(&parent, &view_b[1], KERNEL_FUTEX_CMP_REQUEUE, 0, 1, &view_b[2], 1), -LINUX_EAGAIN);
     CHECK_EQ(futex_call(&parent, &view_b[1], KERNEL_FUTEX_CMP_REQUEUE, 0, 1, &view_b[2], 0), 1);
     CHECK_EQ(wake_on(&parent, &view_b[1], 1), 0);
@@ -451,7 +455,7 @@ static void check_processes(KernelObjectId object) {
 
     // FUTEX_WAKE_OP: the operation on the second word, then each key's wake.
     child = start_child(2, object, &view_a[3], 1);
-    wait_until_queued(2);
+    wait_until_queued(&parent.table, 2);
     uint32_t op = (1u << 28) | (1u << 12); // FUTEX_OP_ADD 1; FUTEX_OP_CMP_EQ 0
     CHECK_EQ(futex_call(&parent, &view_b[4], KERNEL_FUTEX_WAKE_OP, 1, 1, &view_b[3], op), 1);
     CHECK_EQ(view_b[3], 1);
@@ -461,16 +465,16 @@ static void check_processes(KernelObjectId object) {
     child_parks = 1;
     view_b[0] = 0;
     child = start_child(2, object, &view_a[0], 1);
-    wait_until_queued(2);
+    wait_until_queued(&parent.table, 2);
     __atomic_store_n(&view_b[0], 1, __ATOMIC_SEQ_CST);
     CHECK_EQ(wake_on(&parent, &view_b[0], 1), 1);
     CHECK_EQ(child_status(child), 0);
-    CHECK(!queued(2));
+    CHECK(!queued(&parent.table, 2));
     child_parks = 0;
 
     // A process that dies waiting: its records go free once it is gone, and a wake finds nobody.
     child = start_child(3, object, &view_a[7], 1);
-    wait_until_queued(3);
+    wait_until_queued(&parent.table, 3);
     syscall(SYS_kill, child, SIGKILL_);
     CHECK_EQ(child_status(child), -1);
     kernel_futex_shared_process_gone(&parent.futexes, 3);
@@ -487,7 +491,7 @@ static void check_processes(KernelObjectId object) {
     memcpy(&private_words[8], timeout, sizeof(timeout));
     CHECK_EQ(futex_call(&parent, &view_b[6], KERNEL_FUTEX_WAIT, 0, (uintptr_t)&private_words[8], NULL, 0),
              -LINUX_ETIMEDOUT);
-    CHECK(!queued(PARENT));
+    CHECK(!queued(&parent.table, PARENT));
 
     // Parked, the same: its timeout stays the one it began with, and its record goes free.
     park_rounds = 0;
@@ -496,19 +500,19 @@ static void check_processes(KernelObjectId object) {
     int64_t waited = kernel_clock_monotonic_ns() - began;
     CHECK(waited >= 20 * MS && waited < 500 * MS);
     CHECK(park_rounds > 0);
-    CHECK(!queued(PARENT));
+    CHECK(!queued(&parent.table, PARENT));
 
     // A signal ends a parked one with EINTR, and its record goes free.
     view_b[9] = 0;
     pthread_t parked;
     pthread_create(&parked, NULL, parked_waiter, &parent);
-    wait_until_queued(PARENT);
+    wait_until_queued(&parent.table, PARENT);
     kernel_signal_queue_post(&park_task.pending, &(LinuxSignalfdSiginfo){.ssi_signo = 10, .ssi_code = LINUX_SI_TKILL});
     kernel_task_interrupt(&park_task);
     void *ended;
     pthread_join(parked, &ended);
     CHECK_EQ((intptr_t)ended, -LINUX_EINTR);
-    CHECK(!queued(PARENT));
+    CHECK(!queued(&parent.table, PARENT));
     LinuxSignalfdSiginfo taken;
     kernel_signal_queue_take(&park_task.pending, UINT64_MAX, &taken);
 
