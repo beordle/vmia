@@ -109,10 +109,21 @@ static int64_t parked_call(Process *process, uint32_t *word, uint32_t value, uin
 }
 
 // Whether a waiter of process `pid` is queued in the shared table.
+// Whether a waiter of `pid` is on its bucket's queue, where a wake finds it. Its record says
+// queued before it is (the wait takes the bucket's lock and checks the word after): a wake
+// before then finds none and the waiter sees the changed word, as Linux's would.
 static int queued(int32_t pid) {
     for (int index = 0; index < KERNEL_SHARED_FUTEX_WAITERS; ++index) {
         KernelSharedFutexWaiter *waiter = &shared->futexes.waiters[index];
-        if (atomic_load(&waiter->pid) == pid && atomic_load(&waiter->state) == 1) return 1;
+        if (atomic_load(&waiter->pid) != pid || atomic_load(&waiter->state) != 1) continue;
+        uint32_t bucket = atomic_load(&waiter->bucket);
+        if (bucket >= KERNEL_SHARED_FUTEX_BUCKETS) continue;
+        // Read without the bucket's lock: a waiter that stays queued stays linked.
+        uint32_t at = __atomic_load_n(&shared->futexes.buckets[bucket].head, __ATOMIC_ACQUIRE);
+        for (int steps = 0; at && steps < KERNEL_SHARED_FUTEX_WAITERS; ++steps) {
+            if (at - 1 == (uint32_t)index) return 1;
+            at = __atomic_load_n(&shared->futexes.waiters[at - 1].next, __ATOMIC_ACQUIRE);
+        }
     }
     return 0;
 }
