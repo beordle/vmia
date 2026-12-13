@@ -56,6 +56,7 @@
 #include <mach/mach.h>
 #include "darwin_vm.h"
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -124,6 +125,9 @@ typedef struct DarwinThread {
     // The host thread is one this engine made (not the worker's first): once its guest thread
     // ended, it is joined and its storage goes (bury).
     int joinable;
+    // Live only in a pthread started by fn_thread_start. Its original stack
+    // belongs to libpthread, independently of the engine's dispatch stack.
+    sigjmp_buf host_return;
     struct DarwinThread *next_buried;
 } DarwinThread;
 
@@ -1199,8 +1203,8 @@ static void reap_buried(void) {
     while (buried) {
         DarwinThread *st = buried;
         buried = st->next_buried;
-        pthread_join(st->thread.host, NULL);
-        free_thread_state(st);
+        // A failed join gives us no lifetime guarantee for these mappings.
+        if (!pthread_join(st->thread.host, NULL)) free_thread_state(st);
     }
 }
 
@@ -1254,9 +1258,22 @@ static void enter_thread(DarwinThread *st) {
 
 static _Noreturn void exit_thread(DarwinThread *state, int status);
 
+enum { RETURN_FIRST = 1, RETURN_AND_BURY };
+
 static void *fn_thread_start(void *opaque) {
     DarwinThread *st = opaque;
     while (!atomic_load_explicit(&st->started, memory_order_acquire)) sched_yield();
+    // A joiner can wake while libpthread is still finishing pthread_exit.
+    // Resume the pthread entry frame before publishing the dispatch stack
+    // for reuse. Keep the running mask, not the blocked mask from creation.
+    switch (sigsetjmp(st->host_return, 0)) {
+    case RETURN_AND_BURY:
+        bury(st);
+        return NULL;
+    case RETURN_FIRST:
+        // The process owns the first thread until fixed_native_process_release.
+        return NULL;
+    }
     KernelTask *task = &st->thread.task;
     enter_thread(st);
     kernel_current = task;
@@ -2115,7 +2132,10 @@ static _Noreturn void exit_thread(DarwinThread *state, int status) {
     if (last) process_ended(self, status);
     // Publish onto engine.buried only after releasing all kernel locks and completing process_ended
     // so reap_buried() -> pthread_join() can never deadlock against relaying or KSYS_LOCK_*.
-    if (do_bury) bury(state);
+    kernel_current = NULL;
+    if (state->joinable)
+        siglongjmp(state->host_return, do_bury ? RETURN_AND_BURY : RETURN_FIRST);
+    // The worker's initial thread and the survivor of fork have no joiner.
     pthread_exit(NULL);
 }
 

@@ -190,6 +190,21 @@ macOS 的两个 worker（AArch64 和 Rosetta 下的 x86-64）和 iOS worker 都�
 - **安全点。** 引擎的两个入口（`aarch64_shadow_handle_async_signal`、`aarch64_shadow_handle_trap` 的信号路径）先在宿主锁下离开翻译代码（推迟的故障在这里算出 guest 地址），放掉宿主锁，把寄存器和故障交给 `AArch64ShadowHost.safe_point`：宿主在那里调用 core 的 `kernel_thread_safe_point`（`core/task/guest_thread.h`），由它拿 SIGNAL 类的锁投递信号、引发故障、为快照停驻、结束被结束的线程；回来后再拿宿主锁回到翻译代码。引擎自己不再碰内核的锁和信号。原来它们在宿主锁下做这些：`engine.lock` 是叶子以后不能这样，冻结时停在 `kernel_signal_park` 里的线程会一直挡住引擎。Windows ARM64 的引擎适配层（`host/win32/shadow_aarch64.c`）用的是同一个形状，见 6.5。
 - **引擎钩子。** `ExecHooks` 的四个（`invalidate`、`copy_out`、`host_block`、`host_unblock`）和写作用域（`host_enter`、`host_leave`）原来靠调用者持有进程锁，现在 `fixed_native.c` 在调用引擎前拿宿主锁。宿主信号处理里的写监视故障也一样。
 
+**ARM64 Shadow 的线程退出。** 来宾在系统调用中结束线程时，宿主正在引擎分配的
+调度栈上运行。macOS 上实测，`pthread_join` 成功后，退出中的宿主线程仍可能
+执行最后的清理代码。如果此时释放调度栈并交给下一条线程，两条线程就可能同时
+使用同一片地址。2026-12-13 在 M1 Max 上用临时探针在 join 后立即查看线程状态，
+两轮各统计前 5888 和 12032 次回收，旧版分别有 3 和 1 次仍在调度栈上，修改后均为 0。
+没有读取到寄存器的样本不能说明线程是否仍在运行。
+
+`fn_thread_start` 在原生 pthread 栈上保留返回点。客体线程摘除并释放内核锁后，
+通过 `siglongjmp` 回到这个线程自己的入口帧，保留运行时信号掩码。普通线程在
+原生栈上登记回收并正常返回，进程首线程仍由进程释放路径登记。只有 join 成功后
+才释放线程状态和两块栈。worker 初始线程及 fork 后留存的线程不进入 join 队列。
+检查 I 的 `darwin_thread_exit.c` 在原生和 Shadow 上连续创建、汇合 64 批短线程，
+逐个核对返回值，并由 `darwin_concurrent.py` 检查超时和退出期间的故障记录。
+压力用例不能保证复现这一竞争。iOS 只做了编译检查。
+
 **锁竞争回归。** 检查 I 的 `darwin_engine_contention.c` 在 macOS 原生和 AArch64 Shadow
 中启动四个并发读取线程，主线程在只读、读写之间切换同一页 256 次。读取线程
 检查映射内容并调用 `fstat` 反复进出引擎。全部线程必须按时退出，最终可写，测试

@@ -212,6 +212,7 @@ tests/elf-runtime/fixtures/darwin_vault_owner.c I
 tests/elf-runtime/fixtures/darwin_kevent_exit.c I
 tests/elf-runtime/fixtures/darwin_kevent_memory.c I
 tests/elf-runtime/fixtures/darwin_engine_contention.c I
+tests/elf-runtime/fixtures/darwin_thread_exit.c I
 runtime/host/darwin/fixed_native.* BGI
 tests/elf-runtime/fixtures/darwin_kevent_close.c I
 tests/elf-runtime/fixtures/darwin_kevent_proc.c I
@@ -1186,6 +1187,16 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin kevent process exit: passed on macOS and Shadow'
+        thread_exit=$out/I.thread-exit
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_thread_exit.c" -o "$thread_exit" &&
+            python3 "$concurrent" "$darwin_vm" "$thread_exit" "pthread exit and stack reuse" 3
+        } >"$out/I.thread-exit.log" 2>&1; then
+            sed 's/^/    /' "$out/I.thread-exit.log" | tail -n 40
+            fail I "Darwin thread exit and stack reuse"
+            return
+        fi
+        printf '%s\n' '    Darwin thread exit and stack reuse passed on macOS and Shadow'
         contention=$out/I.engine-contention
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_engine_contention.c" -o "$contention" &&
