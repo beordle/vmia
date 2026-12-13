@@ -224,7 +224,17 @@ void linux_snapshot_lazy_host_destroy(LinuxSnapshotLazyHost *host) {
     posix_snapshot_lazy_host_destroy(&host->posix);
 }
 
-int linux_snapshot_lazy_fault(LinuxSnapshotLazyHost *host, uint64_t fault_addr) {
+int linux_snapshot_lazy_fault(LinuxSnapshotLazyHost *host, uint64_t fault_addr, uint64_t *last_retry) {
     if (!host || host->use_uffd) return 0;
-    return posix_snapshot_lazy_fault(&host->posix, fault_addr);
+    int filled = posix_snapshot_lazy_fault(&host->posix, fault_addr);
+    if (filled < 0) return 0;
+    // Another thread can finish the fill between the CPU fault and our turn on the pager pipe,
+    // even for the last missing chunk. READY alone says nothing about current permissions. Let
+    // the CPU check once, then pass a repeated fault to the write watch or the guest. Encode
+    // the address plus one so a zero-initialized thread can retry guest address zero too.
+    if (!filled && (!last_retry || *last_retry == fault_addr + 1 ||
+                    !posix_snapshot_lazy_chunk_ready(&host->posix, fault_addr)))
+        return 0;
+    if (last_retry) *last_retry = fault_addr + 1;
+    return 1;
 }

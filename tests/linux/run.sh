@@ -271,6 +271,8 @@ expect_line() { # name stdout|stderr pattern
 for program in smoke smoke_pie smoke_dynamic; do
     expect "$program-host" 0 env SMOKE_ENV=yes "$out/$program"
 done
+expect lazy-readers-host 0 timeout 15 "$out/snapshot" lazy-readers
+expect_line lazy-readers-host stdout 'readers done'
 expect spawn-host 0 "$out/spawn"
 expect fork-blocked-host 0 timeout 60 "$out/fork_blocked"
 expect exec-blocked-host 0 timeout 60 "$out/fork_blocked" exec
@@ -1699,6 +1701,20 @@ test_name=shadow-snapshot-confined-lazy
 expect "$test_name" 0 $restore --lazy --root "$confined" "$out/shadow-snapshot-confined.snap"
 expect_line "$test_name" stdout 'count 59'
 expect_line "$test_name" stdout done
+# A pinned handoff pages in the local cut on demand, without a background fetcher.
+test_name=shadow-snapshot-lazy-readers
+if selected "$test_name"; then
+    if command -v python3 >/dev/null 2>&1; then
+        python3 "$runtime/tools/pack_rootfs.py" "$confined" "$out/readers.pack"
+        snapshot_options=--exit
+        snapshot_run "$test_name" ready --handoff --cpu x86-64-v2 --root "$out/readers.pack" /counter lazy-readers
+        snapshot_options=
+        expect "$test_name" 0 timeout 15 $restore --handoff --lazy --root "$out/readers.pack" "$out/$test_name.snap"
+        expect_line "$test_name" stdout 'readers done'
+    else
+        echo "$test_name: skipped (python3 is needed to pack the guest)"
+    fi
+fi
 # The host processes of a run: the first and all its descendants.
 host_tree() { # pid
     printf '%s\n' "$1"

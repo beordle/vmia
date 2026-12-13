@@ -261,6 +261,8 @@ SHA-256 用 core 已有的 `core/sha256.{h,c}`。它是可移植的 C，每秒�
 
 不能用 userfaultfd 时的后备：缺块的页设成 `PROT_NONE`，引擎的 `SIGSEGV` 处理函数（`linux/shadow.c` 的 `on_fault`）在判断写监视和 guest 故障之前，先问缺块表：地址在缺块里就把请求交给服务、等它填完、返回重做那条访问。服务填块时先经 `/proc/self/mem` 把内容写进仍是 `PROT_NONE` 的页（私有映射允许这样写），再 `mprotect` 成映射当前的权限，所以 guest 看不到写了一半的块；共享映射经 memfd 写。这条路要求宿主系统调用不直接碰缺块（见下面的"拷贝路径"）。两者都不行（`/proc/self/mem` 不让写，如内核参数 `proc_mem.force_override=never`）时，只能急切恢复。
 
+Linux 的两个线程可以同时在同一缺块上触发 `SIGSEGV`。分页线程串行处理请求，后一个请求到达时，前一个可能已经填完最后一块。这时 `missing_count` 为零也要检查地址对应的块。若块已就绪，故障线程只重试一次，仍由 CPU 按当前页权限判定。再次失败交给写监视或客体信号处理。每个宿主线程只记录上次重试的地址，无须保存到快照。x86-64 已在场的页发生保护错误时直接交给原有处理路径。check L 的 `shadow-snapshot-lazy-readers` 同时检查并发读取和撤销访问权限后的真实故障。
+
 **Windows。** 没有 userfaultfd。缺块的页设成 `PAGE_NOACCESS`，向量异常处理（`windows/worker.c` 的 `shadow_exception`，aarch64 worker 的 `win_veh_handler`）先问缺块表，同 Linux 的后备。难处是私有内存（`VirtualAlloc`）没有第二个视图，填块时要先把页改成可写：在这期间不缺页的线程会看到写了一半的块。所以填块时先把要放的内容准备好，再用 worker 已有的打断机制（`kick_thread` 的 `SuspendThread`）停住其他 guest 线程，`VirtualProtect` 成可写、复制、改成映射当前的权限、放行；停住期间不分配内存、不取锁。一块 256 KiB 的复制约几十微秒，加上停线程，1 GiB 的内存总共多出不到一秒，分散在运行中。共享映射是 section 的视图，可以经另一个视图写好再改 guest 视图的权限，不用停线程。另一种做法是占位符（`VirtualAlloc2`、`MapViewOfFile3` 的 `MEM_REPLACE_PLACEHOLDER`）把填好的 section 原子地换进去，但那样私有内存就变成了 64 KiB 粒度的视图，`munmap` 一部分做不到，不采用。
 
 **拷贝路径**（Linux 后备和 Windows 要做的；Linux 的 userfaultfd 不需要）：

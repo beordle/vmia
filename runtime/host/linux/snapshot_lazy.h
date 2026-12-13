@@ -29,7 +29,8 @@ void linux_snapshot_lazy_host_destroy(LinuxSnapshotLazyHost *host);
 int linux_snapshot_lazy_start(LinuxSnapshotLazyHost *host, SnapshotLazy *lazy, int background_fetch);
 void linux_snapshot_lazy_stop(LinuxSnapshotLazyHost *host);
 
-// Called from SIGSEGV handler when in PROT_NONE fallback mode (no-op returning 0 under uffd).
-int linux_snapshot_lazy_fault(LinuxSnapshotLazyHost *host, uint64_t fault_addr);
+// SIGSEGV on a PROT_NONE page. Return 1 to retry, 0 to let the engine handle the fault.
+// The caller keeps last_retry (initially zero) in the faulting host thread, not the snapshot.
+int linux_snapshot_lazy_fault(LinuxSnapshotLazyHost *host, uint64_t fault_addr, uint64_t *last_retry);
 
 #endif

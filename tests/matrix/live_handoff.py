@@ -396,7 +396,7 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
             log.append(line(src))
             print(f"{failure}: source continued at {log[-1].decode()}", flush=True)
 
-        def transfer(before, cmd, label, restart=False):
+        def transfer(before, cmd, label, restore_mode, restart=False):
             log.append(line(before))
             start = time.monotonic()
             last = start
@@ -420,7 +420,10 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
                 check(status["phase"] == "committed", "lost transfer decision")
                 resume = [*tool, "resume", *base, "--attempt", status["last_attempt"]]
                 after = launch(resume)
-            first = line(after)
+            try:
+                first = line(after)
+            except RuntimeError as exc:
+                raise RuntimeError(f"{label} ({restore_mode}) before first output, last={log[-1][:80]!r}: {exc}") from exc
             now = time.monotonic()
             log.append(first)
             print(f"{label}: request to first output {(now-start)*1000:.0f} ms, "
@@ -432,7 +435,7 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
             return after
 
         Path("mode").write_text("work-" + mode if workload else mode)
-        mid = transfer(src, move, "Linux -> Windows")
+        mid = transfer(src, move, "Linux -> Windows", mode)
         authority.check(1, "active")
         if workload:
             while log[-1].startswith(b"tick "):
@@ -452,7 +455,7 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
             Path("mode").write_text(mode)
         if workload:
             Path("mode").write_text(workload)
-        dst = transfer(mid, back, "Windows -> Linux", recover)
+        dst = transfer(mid, back, "Windows -> Linux", "lazy" if "--lazy" in back else "eager", recover)
         if workload:
             advance(vmia, authority.check(2, "active")["owner"], 2, env)
         log.extend(dst.stdout.read().splitlines())
@@ -516,7 +519,8 @@ def test(listener_path, measure_bytes=False, soak=False, workloads=False):
             subprocess.run([sys.executable, PUBLIC / "handoff_soak.py", "linux/vmia", PACK, "--cpu", "x86-64-v2",
                             "--remote", "--listener", listener_path], check=True, timeout=900)
         for program, mode, faults, recover, workload in cases:
-            print("Live handoff", program[:3] if "-c" in program else program, mode, flush=True)
+            print("Live handoff", program[:3] if "-c" in program else program, "outbound", mode,
+                  "return", "lazy" if mode == "eager" else "eager", flush=True)
             try:
                 with tempfile.TemporaryDirectory(dir="/tmp") as work:
                     exercise(Path(work), program, mode, faults, recover, measure_bytes, listener_path, workload)
