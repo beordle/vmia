@@ -11595,6 +11595,24 @@ static void darwin_kevent_detach(KernelTask *task, int fd, const uint64_t *guard
     kernel_darwin_abi_unlock(process);
 }
 
+// kevent enters without the BSD syscall locks. A sibling's mmap or
+// mprotect can replace the region table even for an unrelated address.
+// Keep validation and copying together, outside the ABI lock. Never hold
+// mm over event control or a wait: the result buffer may change meanwhile.
+static int kevent_copy_in(KernelTask *task, uint64_t address, void *out, size_t size) {
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int error = guest_copy_in(task->process->memory, address, out, size);
+    kernel_lock_release(task);
+    return error;
+}
+
+static int kevent_copy_out(KernelTask *task, uint64_t address, const void *data, size_t size) {
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int error = guest_copy_out(task->process->memory, address, data, size);
+    kernel_lock_release(task);
+    return error;
+}
+
 static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8], int is_64) {
     enum {
         EV_ADD = 0x0001, EV_DELETE = 0x0002, EV_ENABLE = 0x0004, EV_DISABLE = 0x0008,
@@ -11626,7 +11644,6 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
     } DarwinKevent64;
     _Static_assert(sizeof(DarwinKevent32) == 32 && sizeof(DarwinKevent64) == 48, "Darwin kevent ABI");
 
-    const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
     const int kq = (int)args[0];
     const uint64_t changelist = args[1];
@@ -11645,7 +11662,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
     int out_count = 0;
     for (int i = 0; i < nchanges; ++i) {
         DarwinKevent64 ev = {0};
-        if (guest_copy_in(memory, changelist + (uint64_t)i * entry_size, &ev, entry_size))
+        if (kevent_copy_in(task, changelist + (uint64_t)i * entry_size, &ev, entry_size))
             return -LINUX_EFAULT;
         int err = 0;
         if (ev.filter == EVFILT_READ || ev.filter == EVFILT_WRITE) {
@@ -11784,7 +11801,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                     .ident = ev.ident, .filter = ev.filter, .flags = EV_ERROR,
                     .data = err ? darwin_abi_errno(err) : 0, .udata = ev.udata,
                 };
-                if (guest_copy_out(memory, eventlist + (uint64_t)out_count * entry_size, &receipt, entry_size))
+                if (kevent_copy_out(task, eventlist + (uint64_t)out_count * entry_size, &receipt, entry_size))
                     return -LINUX_EFAULT;
                 ++out_count;
             } else if (err) {
@@ -11799,7 +11816,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         deadline_ns = 0;
     } else if (timeout_addr) {
         struct { int64_t tv_sec, tv_nsec; } ts;
-        if (guest_copy_in(memory, timeout_addr, &ts, sizeof(ts))) return -LINUX_EFAULT;
+        if (kevent_copy_in(task, timeout_addr, &ts, sizeof(ts))) return -LINUX_EFAULT;
         if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) return -LINUX_EINVAL;
         deadline_ns = (ts.tv_sec == 0 && ts.tv_nsec == 0) ? 0 :
                       kernel_clock_monotonic_ns() + ts.tv_sec * 1000000000LL + ts.tv_nsec;
@@ -11906,7 +11923,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         if (virt_count > 0) {
             kernel_darwin_abi_unlock(task->process);
             for (size_t i = 0; i < virt_count; ++i) {
-                if (guest_copy_out(memory, eventlist + (uint64_t)i * entry_size, &virt_out[i], entry_size))
+                if (kevent_copy_out(task, eventlist + (uint64_t)i * entry_size, &virt_out[i], entry_size))
                     return -LINUX_EFAULT;
             }
             return (int64_t)virt_count;
@@ -11968,7 +11985,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                                       .udata = state->kevents[slot].udata};
                 kernel_darwin_abi_unlock(task->process);
                 if (ready[i].flags & (GUEST_EVENT_HUP | GUEST_EVENT_RDHUP)) out.flags |= EV_EOF;
-                if (guest_copy_out(memory, eventlist + delivered * entry_size, &out, entry_size))
+                if (kevent_copy_out(task, eventlist + delivered * entry_size, &out, entry_size))
                     return -LINUX_EFAULT;
                 ++delivered;
             }

@@ -191,6 +191,7 @@ tests/elf-runtime/fixtures/darwin_guarded_db.* I
 tests/elf-runtime/fixtures/darwin_channel_wake.c I
 tests/elf-runtime/fixtures/darwin_vault_owner.c I
 tests/elf-runtime/fixtures/darwin_kevent_exit.c I
+tests/elf-runtime/fixtures/darwin_kevent_memory.c I
 tests/elf-runtime/fixtures/darwin_kevent_close.c I
 tests/elf-runtime/fixtures/darwin_kevent_proc.c I
 tests/elf-runtime/fixtures/darwin_signal_wait.c I
@@ -1088,6 +1089,16 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin kevent process exit: passed on macOS and Shadow'
+        kevent_memory=$out/I.kevent-memory
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_kevent_memory.c" -o "$kevent_memory" &&
+            python3 "$concurrent" "$darwin_vm" "$kevent_memory" "kevent64 concurrent mprotect" 3
+        } >"$out/I.kevent-memory.log" 2>&1; then
+            sed 's/^/    /' "$out/I.kevent-memory.log" | tail -n 40
+            fail I "Darwin kevent guest memory"
+            return
+        fi
+        printf '%s\n' '    Darwin kevent guest memory: passed on macOS and Shadow'
         kevent_exit=$out/I.kevent-exit
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_kevent_exit.c" -o "$kevent_exit" &&

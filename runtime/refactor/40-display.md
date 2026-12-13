@@ -158,6 +158,13 @@ xcrun clang -O2 -fobjc-arc -DVMIA_APPKIT_SMOKE_EVENTS=1 -DVMIA_APPKIT_SMOKE_ONSC
 检查 I 的 `darwin_kevent_close` 在原生 macOS 和 Shadow 中覆盖关闭、复用、失败与
 同号的 `dup2`、同编号用户事件和复用为普通文件后的延迟删除。
 
+`kevent` 和 `kevent64` 从 Darwin 入口直接执行。兄弟线程即使只修改其他页的权限，
+也可能替换整个客体内存区域表。读取变更列表和超时参数、写回回执及事件时，每次都在
+地址空间读锁内校验并复制。获取读锁前先释放 ABI 锁，注册和等待事件时不持有读锁。
+等待期间若输出页变为只读，返回时仍应报告 `EFAULT`。检查 E 的 `test_darwin_kevent`
+核对这些锁边界和错误返回。检查 I 的 `darwin_kevent_memory` 在同一映射的另一页上
+反复执行 `mprotect`，同时在权限不变的页上注册 Mach 端口、读取回执并收取用户事件。
+
 独占宿主进程的 worker 退出时，先标记兄弟线程退出，再持有 ABI 锁清理跨进程引用和通知。
 线程可能仍在扫描端口表，也可能携带页内指针等待唤醒。端口页和锁由宿主在进程结束时
 收回。`exec` 和嵌入模式保留原有重置路径。检查 I 的 `darwin_kevent_exit` 用四个线程
