@@ -112,8 +112,13 @@ tasks:
       - 'runtime/embed/web/*.mjs'
       - 'runtime/embed/web/cloudflare/downloads/*.mjs'
 
+  # The second compiler of the unit tests is clang: zig's (the pinned toolchain the build already
+  # needs), so that no runner needs one of its own.
   unit-core-clang:
-    command: 'CC=clang sh tests/core/run.sh $VMIA_MOON_OUT/unit-clang'
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      CC="$ZIG cc" sh tests/core/run.sh "$VMIA_MOON_OUT/unit-clang"
     options:
       os: 'linux'
     inputs:

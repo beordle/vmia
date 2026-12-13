@@ -7,7 +7,10 @@
 #include "core/linux_errno.h"
 #include "core/net/unix_socket.h"
 
+#include <stdalign.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
 static KernelLocalInstance *local_of(Instance *instance) { return (KernelLocalInstance *)instance; }
 
@@ -172,6 +175,16 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
     local->instance.perf = &local->perf;
     return 0;
 }
+
+KernelLocalInstance *kernel_local_instance_alloc(void) {
+    size_t align = alignof(KernelLocalInstance);
+    size_t size = (sizeof(KernelLocalInstance) + align - 1) & ~(align - 1); // aligned_alloc's rule
+    KernelLocalInstance *local = aligned_alloc(align, size);
+    if (local) memset(local, 0, sizeof(*local));
+    return local;
+}
+
+void kernel_local_instance_free(KernelLocalInstance *local) { free(local); }
 
 void kernel_local_instance_destroy(KernelLocalInstance *local) {
     kernel_tmpfs_rights_destroy(&local->instance);

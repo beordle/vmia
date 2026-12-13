@@ -107,7 +107,7 @@ static int create_shared(InstanceJobs *jobs) {
     }
     KernelInstanceShared *shared = shared_view(jobs);
     if (!shared) return -LINUX_ENOMEM;
-    KernelLocalInstance *format = calloc(1, sizeof(*format));
+    KernelLocalInstance *format = kernel_local_instance_alloc();
     int error = format ? kernel_local_instance_init(format, shared, 1, NULL, NULL, NULL) : -LINUX_ENOMEM;
     if (!error) {
         KernelDarwinIdentity *id = &shared->darwin_devices.identity;
@@ -118,7 +118,7 @@ static int create_shared(InstanceJobs *jobs) {
         uuid_unparse_upper(session, id->boot_session);
         kernel_local_instance_destroy(format);
     }
-    free(format);
+    kernel_local_instance_free(format);
     release_view(jobs, shared);
     return error;
 }
@@ -174,7 +174,7 @@ static int instance_change(InstanceJobs *jobs, enum InstanceChange change) {
         .yield = shared_table_yield, .alive = change_alive, .notify = change_notify,
     };
     // The supervisor's own view of the instance, for as long as the change takes.
-    KernelLocalInstance *view = malloc(sizeof(*view));
+    KernelLocalInstance *view = kernel_local_instance_alloc();
     InstanceChangeContext context = {jobs, view};
     int error = view ? kernel_local_instance_init(view, shared, 0, &process_host, &wake_host, &context) : -LINUX_ENOMEM;
     if (!error) {
@@ -191,7 +191,7 @@ static int instance_change(InstanceJobs *jobs, enum InstanceChange change) {
         }
         kernel_local_instance_destroy(view);
     }
-    free(view);
+    kernel_local_instance_free(view);
     release_view(jobs, shared);
     if (error == -LINUX_EOVERFLOW) return EOVERFLOW;
     return error == -LINUX_EBUSY ? EBUSY : error ? EIO : 0;

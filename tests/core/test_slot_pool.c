@@ -102,7 +102,7 @@ static void check_pipe_high_count_and_two_page_shrink(void) {
     CHECK(shared != MAP_FAILED);
     if (shared == MAP_FAILED) return;
 
-    KernelLocalInstance *local = calloc(1, sizeof(*local));
+    KernelLocalInstance *local = kernel_local_instance_alloc();
     CHECK(local != NULL);
     if (!local) {
         munmap(shared, sizeof(*shared));
@@ -175,7 +175,7 @@ static void check_pipe_high_count_and_two_page_shrink(void) {
 
     guest_fd_table_close_all(&files);
     kernel_local_instance_destroy(local);
-    free(local);
+    kernel_local_instance_free(local);
     munmap(shared, sizeof(*shared));
 }
 

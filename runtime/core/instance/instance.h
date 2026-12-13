@@ -436,6 +436,13 @@ typedef struct {
 int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared *shared, int format,
                                const KernelProcessTableHost *host, const KernelWakeHost *wake, void *context);
 void kernel_local_instance_destroy(KernelLocalInstance *local);
+// A KernelLocalInstance of its own on the heap, zeroed, for a process whose view is not a static
+// (a test, a supervisor's short-lived view): its alignment is a cache line's (KernelPerf keeps its
+// hot words apart), more than malloc gives, and a compiler may store to it with aligned vector
+// instructions. NULL without memory. kernel_local_instance_free releases it (after
+// kernel_local_instance_destroy, when it was set up).
+KernelLocalInstance *kernel_local_instance_alloc(void);
+void kernel_local_instance_free(KernelLocalInstance *local);
 // In a fork child whose memory the host's fork copied (Linux): what of this process's views a
 // thread of the parent may have held at the fork (kernel_wake_forked).
 void kernel_local_instance_forked(KernelLocalInstance *local);
