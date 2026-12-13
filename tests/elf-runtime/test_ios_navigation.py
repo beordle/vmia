@@ -4,7 +4,40 @@ import io
 import struct
 import unittest
 
-from ios_navigation import check, measure
+from ios_navigation import check, general_dispatch, measure
+
+
+class GeneralDispatchTest(unittest.TestCase):
+    def setUp(self):
+        self.appear = ("2026-12-13 14:15:00.100+0800 Preferences[7:7] [Navigation] "
+                       "PSGGeneralController: viewDidAppear: window of viewIfLoaded: <UIWindow: 0x12;")
+        self.event = ("2026-12-13 14:15:02.300+0800 Preferences[7:7] [EventDispatch] "
+                      "Sending UIEvent type: 0; subtype: 0; to window: <UIWindow: 0x12>")
+        self.leave = ("2026-12-13 14:15:03.100+0800 Preferences[7:7] [Navigation] "
+                      "PSGGeneralController: viewWillDisappear: Was called")
+        self.trace = [self.appear, self.event, self.event.replace(".300", ".380")]
+
+    def report(self, lines):
+        return general_dispatch(lines, "14:15:02", "14:15:04")
+
+    def test_later_about_tap_cannot_hide_stuck_return(self):
+        report = self.report(self.trace + [self.leave.replace("03.100", "04.000")])
+        self.assertIn("no exit callback observed", report)
+
+    def test_partial_and_complete_exit_differ(self):
+        self.assertIn("exit started", self.report(self.trace + [self.leave]))
+        done = self.leave.replace("Will", "Did").replace(".100", ".500")
+        self.assertIn("exit completed", self.report(self.trace + [self.leave, done]))
+
+    def test_only_one_tap_on_the_appeared_window(self):
+        for other in ("SpringBoard[7:7]", "Preferences[8:8]", "Preferences[7:7]"):
+            event = self.event.replace("Preferences[7:7]", other)
+            if other == "Preferences[7:7]":
+                event = event.replace("0x12", "0x34")
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                self.report([self.appear, self.event, event])
+        with self.assertRaises(ValueError):
+            self.report(self.trace + [self.event])
 
 
 def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False, search=False, reduced=False,

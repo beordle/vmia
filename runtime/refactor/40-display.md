@@ -774,3 +774,38 @@ python3 tests/elf-runtime/ios_navigation.py \
 将刚进入通用与从关于本机回到通用的画面对比，每轮都有 1255 个变化像素，
 全部位于 x=488…524、y=17…59 的左上角按钮区域。第二轮失败和恢复后的点击
 都能在 backboardd 找到接触和抬起记录。该日志不能确认设置内部的控件命中结果。
+
+### 7.12 分开核对事件送达、控制器退出和最终画面
+
+在 23B86 精简布局复测两轮。使用已有的 `darwin-diag-stderr` 调试选项，运行
+测试的宿主进程保留 `ELFRUN_OSLOG_STDERR=Preferences`。这个已有的诊断开关按
+可执行文件路径的子串筛选。测试启动脚本最后组装环境时如果覆盖成 `1`，就可能
+收不到设置应用的事件日志。不要只凭 SpringBoard 的系统手势窗口判断应用是否收到事件。
+
+`ios_navigation.py` 可重复指定 `--dispatch LOG START END`。用同一天的一份
+Preferences 日志，为每次点击单独指定起始时间和排除在外的结束时间，避免把随后
+进入关于本机的退出事件归给返回按钮。下例的 `p` 为截图前缀，`log` 为诊断日志。
+
+```sh
+python3 -B tests/elf-runtime/ios_navigation.py \
+  "$p"-{settings,general,back,general2,back2}.png --require-icons --require-back-button \
+  --after-about 1 "$p"-{about,fromabout,toroot}.png \
+  --dispatch "$log" 14:38:36 14:38:45 --dispatch "$log" 14:38:59 14:39:05 \
+  --dispatch "$log" 14:39:15 14:39:24 --dispatch "$log" 14:39:38 14:39:43
+```
+
+脚本从通用页的 `viewDidAppear:` 确定应用进程和窗口，要求区间内恰有两条类型为 0
+的事件发往该窗口。它记录 `viewWillDisappear:` 和 `viewDidDisappear:`，截图判定
+仍独立执行。事件日志只能说明 UIKit 向窗口分发了事件，不能证明具体控件被命中。
+
+实测同一进程和同一窗口，四次都点查看器坐标 (506,40)。两次直接点击时箭头不可见，
+均收到两条窗口事件，未观察到控制器退出回调，截图文件内容不变。第二次进入通用时
+八个图案都已经通过[缓存比对](41-gpu.md#718-将可见图标与服务端位图逐行比对)。进入关于本机再回到通用后，箭头两次
+都出现。第一次再点返回时两个退出回调齐全，最终为首页。第二次再点返回时只看到
+退出开始，此后宿主内存快速下降，监控停止了桌面，未取得稳定的最终截图。
+
+首页的通用与辅助功能缓存写入后，设置后台线程有 `layer data size zero` 记录。
+随后首页列表因应用启动完成请求了新的数据快照。第一次回到首页时两个条目再次
+预取，八个图标仍缺少细节。第二次进入通用时日志记录了新的
+`PSGGeneralController` 实例。条目预取和图像读取应分别验证，当前没有记录到
+首页各行的图像对象是否被替换。

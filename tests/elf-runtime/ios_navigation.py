@@ -1,7 +1,9 @@
 """Check five settled Settings captures from the 1280x720 Simulator viewer on macOS."""
 import argparse
 from dataclasses import dataclass
+from datetime import time
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -175,6 +177,51 @@ def check(frames, require_icons=False, require_back_button=False, after_swipe=No
         raise ValueError("\n".join(failures))
 
 
+def general_dispatch(lines, start, end):
+    """Trace one isolated tap in a same-day interval, excluding the next action."""
+    begin, stop = time.fromisoformat(start), time.fromisoformat(end)
+    if begin >= stop:
+        raise ValueError("tap interval must end later on the same day")
+    record = re.compile(r"(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d+)[+-]\d+ Preferences\[(\d+):\d+\] "
+                        r"\[(Navigation|EventDispatch)\] (.*)")
+    day = active = None
+    windows = []
+    state = "no exit callback observed"
+    for line in lines:
+        if "Preferences[" not in line:
+            continue
+        match = record.search(line)
+        if not match:
+            continue
+        date, stamp, pid, category, message = match.groups()
+        if day and day != date:
+            raise ValueError("expected one day of Preferences events")
+        day = date
+        at = time.fromisoformat(stamp)
+        if at >= stop:
+            continue
+        if category == "Navigation" and message.startswith("PSGGeneralController: "):
+            if "viewDidAppear:" in message:
+                if at >= begin:
+                    raise ValueError("General appeared during the tap interval")
+                window = re.search(r"window of viewIfLoaded: <UIWindow: (0x[0-9a-fA-F]+);", message)
+                active = (pid, window[1]) if window else None
+            elif "viewWillDisappear:" in message or "viewDidDisappear:" in message:
+                if at < begin:
+                    active = None
+                elif not active or pid != active[0] or len(windows) != 2:
+                    raise ValueError("cannot attribute General exit to this tap")
+                else:
+                    state = "exit completed" if "viewDidDisappear:" in message else "exit started"
+        elif at >= begin and category == "EventDispatch":
+            target = re.match(r"Sending UIEvent type: 0; subtype: 0; to window: <UIWindow: (0x[0-9a-fA-F]+)>", message)
+            if target:
+                windows.append((pid, target[1]))
+    if not active or windows != [active, active]:
+        raise ValueError("expected exactly two dispatches to the visible General window")
+    return f"Preferences[{active[0]}] window {active[1]}: two dispatches, {state}"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("settings", "general", "back", "general2", "back2"):
@@ -186,9 +233,14 @@ if __name__ == "__main__":
     parser.add_argument("--after-about", nargs=4, action="append", default=[],
                         metavar=("ROUND", "ABOUT", "GENERAL", "SETTINGS"),
                         help="verify a separate recovery via About after failed tap 1 or 2")
+    parser.add_argument("--dispatch", nargs=3, action="append", default=[], metavar=("LOG", "START", "END"),
+                        help="diagnose one General tap in [START, END) using Preferences logs and HH:MM:SS times")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         try:
+            for log, start, end in args.dispatch:
+                with Path(log).open(errors="replace") as lines:
+                    print(f"{start} to {end}: {general_dispatch(lines, start, end)}")
             paths = (args.settings, args.general, args.back, args.general2, args.back2)
             frames = [capture(path, Path(folder) / f"{i}.bmp") for i, path in enumerate(paths)]
             swiped = capture(args.after_swipe, Path(folder) / "swipe.bmp") if args.after_swipe else None
@@ -198,5 +250,5 @@ if __name__ == "__main__":
                     parser.error("--after-about expects round 1 or 2 once each")
                 recoveries[int(number)] = [capture(Path(path), Path(folder) / "recovery.bmp") for path in files]
             check(frames, args.require_icons, args.require_back_button, swiped, recoveries)
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             parser.error(str(error))
