@@ -951,6 +951,21 @@ static void darwin_attrlist_pack_str(uint8_t *out, size_t *pos, size_t cap, size
     *pos += (len + 3u) & ~3u;
 }
 
+static size_t darwin_pack_device(uint8_t *out, uint32_t cmn, uint32_t dev, const KernelMount *owner) {
+    size_t pos = 0;
+    if (cmn & DARWIN_CMN_DEVID) {
+        memcpy(out, &dev, sizeof(dev));
+        pos += sizeof(dev);
+    }
+    if (cmn & DARWIN_CMN_FSID) {
+        const char *on = owner ? owner->prefix : "/";
+        uint32_t fsid[2] = {dev, darwin_mount_type(owner, on)};
+        memcpy(out + pos, fsid, sizeof(fsid));
+        pos += sizeof(fsid);
+    }
+    return pos;
+}
+
 static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, const GuestMemory *memory,
                                 const GuestFileDescription *file, const char *path_hint,
                                 const KernelStat *st, const char *fullpath, const KernelMount *owner,
@@ -988,19 +1003,7 @@ static int darwin_pack_attrlist(KernelFiles *files, const DarwinHost *darwin, co
         pos += sizeof(ret_attrs);
     }
     if (cmn & DARWIN_CMN_NAME) { name_ref_pos = pos; pos += 8; }
-    if (cmn & DARWIN_CMN_DEVID) {
-        uint32_t dev = (uint32_t)st->dev;
-        memcpy(out + pos, &dev, 4);
-        pos += 4;
-    }
-    if (cmn & DARWIN_CMN_FSID) {
-        // Use the same mount type and synthetic identity as statfs. A nonzero
-        // device number alone does not mean the object is on an APFS volume.
-        const char *on = owner ? owner->prefix : "/";
-        uint32_t fsid[2] = {(uint32_t)st->dev, darwin_mount_type(owner, on)};
-        memcpy(out + pos, fsid, 8);
-        pos += 8;
-    }
+    pos += darwin_pack_device(out + pos, cmn, (uint32_t)st->dev, owner);
     if (cmn & DARWIN_CMN_OBJTYPE) {
         static const uint8_t vtypes[16] = {
             [010] = 1, [004] = 2, [006] = 3, [002] = 4, [012] = 5, [014] = 6, [001] = 7,
@@ -1297,17 +1300,12 @@ static int darwin_getattrlist(KernelTask *task, const DarwinHost *darwin,
 }
 
 static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]) {
-    enum {
-        BITMAP_COUNT = 5,
-        CMN_NAME = 0x00000001,
-        CMN_OBJTYPE = 0x00000008,
-        CMN_FILEID = 0x02000000,
-        CMN_RETURNED_ATTRS = 0x80000000,
-        CMN_SUPPORTED = CMN_NAME | CMN_OBJTYPE | CMN_FILEID | CMN_RETURNED_ATTRS,
-    };
+    enum { BITMAP_COUNT = 5 };
+    const uint32_t supported = DARWIN_CMN_NAME | DARWIN_CMN_DEVID | DARWIN_CMN_FSID |
+                               DARWIN_CMN_OBJTYPE | DARWIN_CMN_FILEID | DARWIN_CMN_RETURNED_ATTRS;
     DarwinAttrList request;
     if (guest_copy_in(memory, args[1], &request, sizeof(request))) return -LINUX_EFAULT;
-    if (request.count != BITMAP_COUNT || request.reserved || !(request.common & CMN_RETURNED_ATTRS))
+    if (request.count != BITMAP_COUNT || request.reserved || !(request.common & DARWIN_CMN_RETURNED_ATTRS))
         return -LINUX_EINVAL;
     size_t capacity = (size_t)args[3];
     if (!capacity || args[2] > UINT64_MAX - capacity) return -LINUX_EINVAL;
@@ -1316,7 +1314,26 @@ static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memor
     const GuestFdResource *resource = guest_file_resource(file);
     int64_t result = -LINUX_ENOTDIR;
     if (resource->ops && resource->ops->getdents && resource->ops->lseek) {
-        const uint32_t cmn = request.common & CMN_SUPPORTED;
+        uint32_t cmn = request.common & supported;
+        // Even a mount point describes the directory entry on this volume.
+        // Resolve the open directory once, before taking the position lock.
+        uint8_t device[12];
+        size_t device_size = 0;
+        if (cmn & (DARWIN_CMN_DEVID | DARWIN_CMN_FSID)) {
+            KernelStat st = {0};
+            KernelNodeId id;
+            if (kernel_overlayfs_directory_id(resource, &id)) st.dev = id.dev;
+            else if (kernel_file_stat(file, &st)) cmn &= ~(DARWIN_CMN_DEVID | DARWIN_CMN_FSID);
+            const KernelMount *mount = darwin_file_mount(task->process->files, resource);
+            if (!mount && (!st.dev || (cmn & DARWIN_CMN_FSID))) {
+                char path[DARWIN_PATH_MAX];
+                if (kernel_files_describe_file_mount(task->process->files, resource, path, sizeof(path), &mount))
+                    cmn &= ~DARWIN_CMN_FSID;
+            }
+            darwin_volume_identity(&st, mount);
+            if (!st.dev) cmn &= ~(DARWIN_CMN_DEVID | DARWIN_CMN_FSID);
+            device_size = darwin_pack_device(device, cmn, (uint32_t)st.dev, mount);
+        }
         guest_file_position_lock(file);
         int64_t last_off = resource->ops->lseek(resource->metadata, 0, 1);
         if (last_off < 0) {
@@ -1327,7 +1344,7 @@ static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memor
             int64_t count = 0;
             int err = 0;
             while (!err) {
-                int64_t nread = resource->ops->getdents(resource->metadata, raw, sizeof(raw));
+                int64_t nread = kernel_overlayfs_volume_dirents(resource, raw, sizeof(raw));
                 if (nread < 0) {
                     err = (int)nread;
                     break;
@@ -1354,11 +1371,13 @@ static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memor
                     memcpy(entry + pos, ret_attrs, sizeof(ret_attrs));
                     pos += sizeof(ret_attrs);
                     size_t name_ref_pos = 0;
-                    if (cmn & CMN_NAME) {
+                    if (cmn & DARWIN_CMN_NAME) {
                         name_ref_pos = pos;
                         pos += 8;
                     }
-                    if (cmn & CMN_OBJTYPE) {
+                    memcpy(entry + pos, device, device_size);
+                    pos += device_size;
+                    if (cmn & DARWIN_CMN_OBJTYPE) {
                         uint32_t objtype = 0;
                         switch (d_type) {
                         case 8: objtype = 1; break;  // DT_REG -> VREG
@@ -1373,11 +1392,11 @@ static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memor
                         memcpy(entry + pos, &objtype, sizeof(objtype));
                         pos += sizeof(objtype);
                     }
-                    if (cmn & CMN_FILEID) {
+                    if (cmn & DARWIN_CMN_FILEID) {
                         memcpy(entry + pos, &d_ino, sizeof(d_ino));
                         pos += sizeof(d_ino);
                     }
-                    if (cmn & CMN_NAME) {
+                    if (cmn & DARWIN_CMN_NAME) {
                         uint32_t nlen = (uint32_t)strlen(name) + 1;
                         if (pos + nlen + 8 > sizeof(entry)) {
                             last_off = d_off;
@@ -1392,7 +1411,7 @@ static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memor
                     pos = (pos + 7u) & ~7u;
                     if (written + pos > capacity) {
                         if (count == 0) err = -LINUX_ERANGE;
-                        else resource->ops->lseek(resource->metadata, last_off, 0);
+                        resource->ops->lseek(resource->metadata, last_off, 0);
                         full = 1;
                         break;
                     }

@@ -2,6 +2,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -479,12 +480,75 @@ static int measure_bookmarks(void) {
     return 0;
 }
 
+// A bulk scan describes entries on the enumerated volume. Even for a
+// mounted child, crossing into that volume is a separate path lookup.
+static int check_bulk_ids(const char *path) {
+    struct attrlist request = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID |
+                      ATTR_CMN_FSID | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID,
+    };
+    struct entry {
+        uint32_t size;
+        attribute_set_t attrs;
+        attrreference_t name;
+        dev_t device;
+        fsid_t fsid;
+        uint32_t type;
+        uint64_t ino;
+    };
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 1;
+    struct attrlist keys = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_DEVID | ATTR_CMN_FSID};
+    struct { uint32_t size; dev_t device; fsid_t fsid; } parent = {0};
+    int failed = fgetattrlist(fd, &keys, &parent, sizeof(parent), 0) || !parent.device;
+    // ERANGE must not consume the first batch of entries.
+    unsigned char small[32];
+    if (getattrlistbulk(fd, &request, small, sizeof(small), 0) != -1 || errno != ERANGE) failed = 1;
+    int seen = 0, library = 0;
+    while (!failed) {
+        unsigned char buffer[512];
+        int n = getattrlistbulk(fd, &request, buffer, sizeof(buffer), 0);
+        if (!n) break;
+        if (n < 0 || n > 4096 - seen) { failed = 1; break; }
+        seen += n;
+        size_t offset = 0;
+        for (int i = 0; i < n; ++i) {
+            struct entry entry;
+            if (sizeof(buffer) - offset < sizeof(entry)) { failed = 1; break; }
+            memcpy(&entry, buffer + offset, sizeof(entry));
+            if (entry.size > sizeof(buffer) - offset || entry.size <= sizeof(entry) ||
+                entry.attrs.commonattr != request.commonattr || entry.device != parent.device ||
+                memcmp(&entry.fsid, &parent.fsid, sizeof(entry.fsid)) ||
+                entry.name.attr_dataoffset != (int)(sizeof(entry) - offsetof(struct entry, name)) ||
+                !entry.name.attr_length || entry.name.attr_length > entry.size - sizeof(entry)) {
+                fprintf(stderr, "Invalid bulk attributes on %s, mask %#x\n", path, entry.attrs.commonattr);
+                failed = 1;
+                break;
+            }
+            const char *name = (const char *)buffer + offset + sizeof(entry);
+            if (name[entry.name.attr_length - 1]) { failed = 1; break; }
+            if (!strcmp(path, "/System") && !strcmp(name, "Library")) {
+                struct stat st;
+                if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) || st.st_ino != entry.ino ||
+                    entry.type != 2 || library) { failed = 1; break; }
+                library = 1;
+            }
+            offset += entry.size;
+        }
+    }
+    close(fd);
+    return failed || !seen || (!strcmp(path, "/System") && !library);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--descendant"))
         return check_descendant(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "--bookmark-volume")) return check_bookmark_volume();
     if (argc == 2 && !strcmp(argv[1], "--measure-bookmarks")) return measure_bookmarks();
     if (argc == 2 && !strcmp(argv[1], "--measure-mounts")) return measure_mounts();
+    if (argc == 2 && !strcmp(argv[1], "--bulk-ids"))
+        return check_bulk_ids("/System") || check_bulk_ids("/System/Volumes");
     if (argc == 2 && !strcmp(argv[1], "--mount-ids")) return check_mount_ids();
     if (argc == 2 && !strcmp(argv[1], "--hidden-volume")) {
         const char *hidden = "/System/Volumes/VM";

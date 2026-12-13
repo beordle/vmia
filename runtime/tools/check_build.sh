@@ -908,6 +908,7 @@ check_I() {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_volume_attrs.c" -framework CoreFoundation -o "$volume_test" &&
             volume_native=$(mktemp -d "$out/volume-native.XXXXXX") &&
             "$volume_test" "$(cd "$volume_native" && pwd -P)" &&
+            "$volume_test" --bulk-ids &&
             sh -n "$runtime/../tests/elf-runtime/darwin_boot_storage.sh" &&
             xcrun clang -arch arm64 -Wall -Wextra -Werror -fsyntax-only "$runtime/../tests/elf-runtime/fixtures/darwin_disk_description.c" &&
             sh -n "$runtime/../tests/elf-runtime/darwin_finder_paths.sh" &&
@@ -917,12 +918,14 @@ check_I() {
             sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" --mount-ids &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" --bulk-ids &&
             xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations "$runtime/../tests/elf-runtime/fixtures/darwin_iokit_child.c" \
                 -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/I.iokit" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --storage &&
             volume_upper=$(mktemp -d "$out/volume-upper.XXXXXX") &&
             mkdir -p "$volume_upper/System" "$volume_upper/Users/vmia/Desktop" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --mount-ids &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --bulk-ids &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --measure-mounts &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --bookmark-volume &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$volume_upper" "$volume_test" --measure-bookmarks &&

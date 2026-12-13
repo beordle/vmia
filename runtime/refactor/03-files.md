@@ -398,6 +398,14 @@ Linux 和内部目录缓存继续使用 overlay 匿名设备及带层号的 inod
 FileIDTree 也能按设备号区分两者。卷能力和标识查询不需要读取剩余空间，
 只有请求容量、块大小或文件计数时才额外调用文件系统的 `statfs`。
 
+Darwin 的 `getattrlistbulk` 在一次调用内只查询一次打开目录的设备号和文件系统
+标识，在目录位置锁之外按 `fgetattrlist` 的字段顺序打包。即使目录项下面另挂了
+一个卷，批量枚举仍描述父卷上的目录项。文件编号使用 Darwin 目录枚举的底层
+inode，避免泄漏 overlay 的层号。首项放不下时回到该项之前再返回 ERANGE。
+检查 I 的 `--bulk-ids` 在原生、只读根和合并根分别检查 `/System` 及
+`/System/Volumes`、小缓冲区重试和 Library 的文件编号。未扩展时间戳等其他
+批量字段，也没有测量并发修改目录的情形。
+
 Darwin 的卷容量按 `statvfs` 的 `f_frsize` 计算，`f_bsize` 是建议传输大小。
 这两者依次对应 Darwin `statfs` 的 `f_bsize` 和 `f_iosize`。在 4 KiB 分配单元和
 1 MiB 传输大小的原生 APFS 对照中，交换二者会把卷容量放大 256 倍。
