@@ -366,9 +366,14 @@ int main(int argc, char **argv) {
             if (!freopen(argv[3], "w", stderr)) return 1;
             setvbuf(stderr, NULL, _IONBF, 0);
             CHECK(dlopen(icons, RTLD_NOW));
-            bool registered = !strcmp(argv[2], "--registered-icons");
-            if (registered) CHECK(settings_registered());
-            return check_agent(registered);
+            if (!strcmp(argv[2], "--icon-agent")) return check_agent(false);
+            CHECK(settings_registered());
+            // Run the direct resource control last. Warming the renderer first
+            // would change the cold request, and a good control cannot fix it.
+            int agent = check_agent(true);
+            int resources = check_settings_rows();
+            fprintf(stderr, "Settings checks: agent=%d resources=%d (0 means success)\n", agent, resources);
+            return agent || resources;
         }
 #endif
         int icon_first = (argc == 3 || argc == 4) && !strcmp(argv[2], "--icon-first");
