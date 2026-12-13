@@ -63,12 +63,13 @@ vmia restore --handoff --lazy --root base.pack app.snap
 
 Use `:ro` on both roots for a read-only guest root, or omit it on both for a private tmpfs upper. Use `--eager` to restore memory immediately. The launcher checks every session member against the pinned pack before any worker restores guest paths. Local snapshots from an ordinary run, directory binds, persistent uppers, remaps and remote page sources cannot be used for this transfer. On POSIX allow temporary space for both inputs even with lazy memory. On Windows keep the files available under a read-only sharing lock. This is a stopped-source transfer. It provides neither rollback after `--exit` nor exclusive ownership of external services. Recreate snapshots written with the previous mount format.
 
-### Transfer the writable upper with a single controller
+### Transfer a private writable upper with a single controller
+
 Native packages include [handoff.py](../runtime/tools/handoff.py). Use Python 3 with SQLite and a private local directory on **one** trusted controller. The initial directory must not exist. The example uses an executable named `vmia` on PATH and a long-running guest. You can also pass `--vmia /path/to/vmia`. Keep the same local `VMIA_HOME` for the controller commands. Leave the foreground supervisor running. It records the source process exit separately from the control reply. Both confirmations are required before changing ownership.
 
 ```sh
 # Terminal 1. Run in the foreground with a private writable tmpfs over the pack.
-python3 handoff.py run --store ./job --root base.pack -- /usr/bin/my-worker
+python3 handoff.py run --store ./job --root base.pack --cpu x86-64-v2 -- /usr/bin/my-worker
 # Terminal 2. Stage the new worker and transfer revision 0. The guest output continues here.
 python3 handoff.py move --store ./job --root base.pack --revision 0 --lazy
 # Another terminal can check progress or look up the last attempt.
@@ -86,9 +87,11 @@ Keep the authority database, snapshots and endpoint wrappers private. Never clon
 
 ### Testing a live transfer on two self-hosted runners
 
-Dispatch `release-preflight.yml` with `live_handoff=true` from a trusted branch. Use one Linux x64 and one Windows x64 runner labelled `vmia`. The Windows runner needs a private route to TCP 47961 on the Linux runner. Limit access to that peer. The job makes no network policy changes. Both jobs need outbound access to Actions and the fixture downloads. They exchange only public certificates and the static guest fixture through workflow artifacts. Each attempt generates a fresh pair of identities. The test transfers guest snapshots directly over mutual TLS. A rerun needs both jobs.
+Dispatch `release-preflight.yml` with `live_handoff=true` on `main`. Use one Linux x64 and one Windows x64 runner labelled `vmia`. The Windows runner needs a private route to TCP 47961 on the Linux runner. Limit access to that peer. The job makes no network policy changes. Both jobs need outbound access to Actions and the fixture downloads. They exchange only public certificates and the static guest fixture through workflow artifacts. Each attempt generates a fresh pair of identities. The test transfers guest snapshots directly over mutual TLS. A rerun needs both jobs.
 
 The [test](../tests/matrix/live_handoff.py) verifies sequential file writes, readback and ownership revisions. Its output gap is the interval between the last observed source line and the first target line on the controller. This includes the guest sleep interval and output transport. Snapshot size excludes the preinstalled pack and transport overhead.
+
+For 100 consecutive round trips of one parent and child on the Linux runner, dispatch with `handoff_soak=true`. For 100 independent Node.js build round trips across both runners, dispatch with `node_return_soak=true`. The latter starts each round with a new ledger and guest instance, checks each build phase, and fails on any unexpected exit. Run the Node.js soak separately from the other paired suites.
 
 ### Remote page loading outside managed handoff
 

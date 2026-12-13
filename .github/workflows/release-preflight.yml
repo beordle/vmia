@@ -10,6 +10,26 @@ on:
         description: Render and verify the Blender scene in both Wasm modules
         type: boolean
         default: false
+      live_handoff:
+        description: Run Linux and Windows managed handoff on the paired runners
+        type: boolean
+        default: false
+      handoff_soak:
+        description: Run 100 local handoff round trips, or include the paired soak
+        type: boolean
+        default: false
+      node_return_soak:
+        description: Run 100 independent Node.js Linux-Windows-Linux round trips
+        type: boolean
+        default: false
+      handoff_workloads:
+        description: Exercise Git, Python and Node.js during paired handoff
+        type: boolean
+        default: false
+      handoff_bytes:
+        description: Measure paired handoff payloads
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       full:
@@ -24,12 +44,56 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  live-handoff:
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      (inputs.live_handoff || inputs.node_return_soak)
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/live-handoff.yml
+    with:
+      soak: ${{ inputs.handoff_soak }}
+      workloads: ${{ inputs.handoff_workloads }}
+      measure_bytes: ${{ inputs.handoff_bytes }}
+      node_return_soak: ${{ inputs.node_return_soak }}
+
+  local-handoff-soak:
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      inputs.handoff_soak && !inputs.live_handoff && !inputs.node_return_soak
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-moon-zig
+        with:
+          node: 'false'
+      - name: Stress local parent and child handoff
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/handoff-soak"
+          sh runtime/tools/build_linux.sh "$out/linux" --arch x86_64
+          mkdir -p "$out/root/usr/bin"
+          zig cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wl,-z,max-page-size=4096 \
+            tests/matrix/counter.c -o "$out/root/usr/bin/counter"
+          python3 runtime/tools/pack_rootfs.py "$out/root" "$out/test.pack"
+          python3 tests/matrix/managed_handoff.py "$out/linux/vmia" "$out/test.pack"
+          python3 tests/matrix/handoff_soak.py "$out/linux/vmia" "$out/test.pack" --rounds 100
+
   wasm-sdk:
     if: >-
       github.repository_id == '1494010421' && github.event.repository.private == true &&
       github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) && !inputs.full
+      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) &&
+      !inputs.full && !inputs.live_handoff && !inputs.handoff_soak && !inputs.node_return_soak
     # The full release builds its own versioned SDK from the same commit.
     uses: ./.github/workflows/wasm-sdk.yml
 
@@ -40,7 +104,8 @@ jobs:
       ((github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&
-      startsWith(github.ref, 'refs/tags/v') && inputs.full))
+      startsWith(github.ref, 'refs/tags/v') && inputs.full)) &&
+      !inputs.live_handoff && !inputs.handoff_soak && !inputs.node_return_soak
     name: Release baseline (Linux x64)
     runs-on: [self-hosted, Linux, X64, vmia]
     timeout-minutes: ${{ inputs.wasm_render && 95 || 65 }}
@@ -83,6 +148,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && inputs.full)) &&
+      !inputs.live_handoff && !inputs.handoff_soak && !inputs.node_return_soak &&
       vars.VMIA_LINUX_ARM64_RUNNER == 'true'
     runs-on: [self-hosted, Linux, ARM64, vmia]
     timeout-minutes: 20
@@ -106,6 +172,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && inputs.full)) &&
+      !inputs.live_handoff && !inputs.handoff_soak && !inputs.node_return_soak &&
       (inputs.full || vars.VMIA_MACOS_RUNNER == 'true')
     name: Release baseline (macOS ARM64)
     runs-on: [self-hosted, macOS, ARM64, vmia]
@@ -141,6 +208,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && inputs.full)) &&
+      !inputs.live_handoff && !inputs.handoff_soak && !inputs.node_return_soak &&
       (vars.VMIA_WINDOWS_RUNNER == 'true' || vars.VMIA_WINDOWS_ARM64_RUNNER == 'true')
     name: Cross-build Windows and guest fixtures
     runs-on: [self-hosted, Linux, X64, vmia]

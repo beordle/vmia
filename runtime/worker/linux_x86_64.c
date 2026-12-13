@@ -297,6 +297,7 @@ typedef struct WorkerProcess {
     // reads.
     KernelTask control_task;
     int control;
+    int restored_peer; // a restored session peer never answers the instance's named control channel
     // The threads of the process being restored, the first to run on the main host thread.
     struct {
         WorkerThread **threads;
@@ -2280,6 +2281,7 @@ static void *control_listen_main(void *argument) {
 // The instance's first process takes the commands the broker hands it, or, with the broker
 // in-process, those of the name it holds.
 static void start_control(WorkerProcess *self) {
+    if (self->restored_peer) return;
     void *(*serve)(void *) = control_main;
     self->control = linux_broker_control();
     if (worker.multi && worker.control_name.listener >= 0) serve = control_listen_main;
@@ -2420,6 +2422,8 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             if (child < 0) fail("cannot fork peer process for multi-process snapshot restore");
             if (child == 0) {
                 my_index = i;
+                self->restored_peer = 1;
+                linux_broker_control_discard();
                 linux_broker_watch();
                 linux_signals_forked(&self->signals);
                 guest_vdso_clock_forked();
