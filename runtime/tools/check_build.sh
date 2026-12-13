@@ -181,6 +181,7 @@ tests/elf-runtime/fixtures/darwin_iokit_child.c I
 tests/elf-runtime/fixtures/darwin_shm_child.c I
 tests/elf-runtime/fixtures/darwin_notify_child.c I
 tests/elf-runtime/darwin_boot_storage.sh I
+tests/elf-runtime/darwin_boot_identity.sh I
 tests/elf-runtime/fixtures/darwin_disk_description.c I
 tests/elf-runtime/darwin_finder_paths.sh I
 tests/elf-runtime/fixtures/darwin_finder_paths.c I
@@ -929,6 +930,7 @@ check_I() {
             sh -n "$runtime/../tests/elf-runtime/darwin_abi_smoke.sh" &&
             python3 -B "$runtime/../tests/elf-runtime/test_darwin_desktop.py" &&
             sh "$runtime/tools/build_macos.sh" "$out/I.worker" &&
+            sh "$runtime/../tests/elf-runtime/darwin_boot_identity.sh" "$darwin_vm" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" --mount-ids &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" --bulk-ids &&
@@ -936,6 +938,10 @@ check_I() {
                 -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/I.iokit" &&
             "$out/I.iokit" --registry &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --registry &&
+            id_first=$("$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --identity) &&
+            id_second=$("$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --identity) &&
+            test "${id_first% *}" != "${id_second% *}" &&
+            test "${id_first#* }" != "${id_second#* }" &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --storage &&
             volume_upper=$(mktemp -d "$out/volume-upper.XXXXXX") &&
             mkdir -p "$volume_upper/System" "$volume_upper/Users/vmia/Desktop" &&

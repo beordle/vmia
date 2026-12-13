@@ -18,6 +18,8 @@
 #include <sys/attr.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/sysctl.h>
+#include <time.h>
 #include <uuid/uuid.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -33,6 +35,26 @@ static int check_platform_parent(mach_port_t port, int visible) {
     return !!result != visible;
 }
 
+static int check_uuid_match(mach_port_t port, io_service_t platform, CFTypeRef value, int expected) {
+    CFMutableDictionaryRef query = IOServiceMatching("IOPlatformExpertDevice");
+    if (!query) return 1;
+    const void *key = CFSTR("IOPlatformUUID");
+    CFDictionaryRef props = CFDictionaryCreate(NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks,
+                                               &kCFTypeDictionaryValueCallBacks);
+    if (!props) {
+        CFRelease(query);
+        return 1;
+    }
+    CFDictionarySetValue(query, CFSTR("IOPropertyMatch"), props);
+    CFRelease(props);
+    boolean_t matches = 0;
+    kern_return_t kr = IOServiceMatchPropertyTable(platform, query, &matches);
+    io_service_t found = IOServiceGetMatchingService(port, query);
+    int error = kr || !!matches != expected || !!found != expected || (found && !IOObjectIsEqualTo(platform, found));
+    if (found) IOObjectRelease(found);
+    return error;
+}
+
 static int verify_registry_and_audit_policy(io_registry_entry_t platform, io_registry_entry_t resources) {
     struct SandboxProfile;
     void *library = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_LAZY);
@@ -43,11 +65,14 @@ static int verify_registry_and_audit_policy(io_registry_entry_t platform, io_reg
     if (!compile || !apply || !release) return 1;
     struct SandboxProfile *profile = compile(
         "(version 1) (allow default) (deny iokit-get-properties (iokit-property \"model\")) "
-        "(deny system-audit)", NULL, NULL);
+        "(deny iokit-get-properties (iokit-property \"IOPlatformUUID\")) (deny system-audit)", NULL, NULL);
     if (!profile) return 1;
+    CFTypeRef uuid = IORegistryEntryCreateCFProperty(platform, CFSTR("IOPlatformUUID"), NULL, 0);
     int result = apply(profile);
     release(profile);
-    if (result) return 1;
+    int disclosed = result || !uuid || check_uuid_match(kIOMainPortDefault, platform, uuid, 0);
+    if (uuid) CFRelease(uuid);
+    if (disclosed) return 1;
     au_asflgs_t flags;
     if (auditon(A_GETSFLAGS, &flags, sizeof(flags)) != -1 || errno != EPERM) return 1;
     CFTypeRef model = IORegistryEntryCreateCFProperty(platform, CFSTR("model"), NULL, 0);
@@ -57,7 +82,7 @@ static int verify_registry_and_audit_policy(io_registry_entry_t platform, io_reg
     }
     CFMutableDictionaryRef all;
     if (IORegistryEntryCreateCFProperties(platform, &all, NULL, 0)) return 1;
-    int exposed = CFDictionaryContainsKey(all, CFSTR("model"));
+    int exposed = CFDictionaryContainsKey(all, CFSTR("model")) || CFDictionaryContainsKey(all, CFSTR("IOPlatformUUID"));
     CFRelease(all);
     if (exposed) return 1;
     CFMutableDictionaryRef query = IOServiceMatching("IOPlatformExpertDevice");
@@ -621,6 +646,58 @@ static int check_selector(mach_port_t port, const char *class_name, CFStringRef 
     return error;
 }
 
+// The public CTL_HW query and MobileGestalt's hardware model must agree.
+// Never print the model or release a missing answer.
+static int check_hardware_model(void) {
+    int mib[] = {CTL_HW, HW_TARGET};
+    char numeric[128] = {0}, named[128] = {0}, text[128] = {0};
+    size_t n = sizeof(numeric), m = sizeof(named);
+    if (sysctl(mib, 2, numeric, &n, NULL, 0) || n < 2 || n > sizeof(numeric) || numeric[n - 1] ||
+        sysctlbyname("hw.target", named, &m, NULL, 0) || m != n || memcmp(numeric, named, n)) return 1;
+    void *lib = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
+    if (!lib) return 1;
+    CFTypeRef (*answer)(CFStringRef, void *) = dlsym(lib, "MGCopyAnswer");
+    CFTypeRef model = answer ? answer(CFSTR("HWModelStr"), NULL) : NULL;
+    int error = !model || CFGetTypeID(model) != CFStringGetTypeID() ||
+                !CFStringGetCString(model, text, sizeof(text), kCFStringEncodingASCII) || strcmp(text, numeric);
+    if (model) CFRelease(model);
+    dlclose(lib);
+    return error;
+}
+
+// Native and guest must agree across the syscall, dictionary, key and match paths.
+// The optional output is used only for comparing disposable guests across launches.
+static int check_platform_identity(mach_port_t port, int report) {
+    io_service_t p = IOServiceGetMatchingService(port, IOServiceMatching("IOPlatformExpertDevice"));
+    if (!p) return 1;
+    CFStringRef key = CFSTR("IOPlatformUUID");
+    CFTypeRef value = IORegistryEntryCreateCFProperty(p, key, NULL, 0);
+    CFMutableDictionaryRef all = NULL;
+    char text[37], session[37];
+    uuid_t platform, host, boot;
+    size_t n = sizeof(session);
+    struct timespec timeout = {1, 0};
+    int error = 1;
+    if (!value || CFGetTypeID(value) != CFStringGetTypeID() ||
+        !CFStringGetCString(value, text, sizeof(text), kCFStringEncodingASCII) ||
+        uuid_parse(text, platform) || uuid_is_null(platform) ||
+        IORegistryEntryCreateCFProperties(p, &all, NULL, 0) ||
+        !CFDictionaryContainsKey(all, key) || !CFEqual(value, CFDictionaryGetValue(all, key))) goto done;
+    if (check_uuid_match(port, p, value, 1) ||
+        check_uuid_match(port, p, CFSTR("00000000-0000-0000-0000-000000000000"), 0) ||
+        gethostuuid(host, &timeout) || uuid_compare(host, platform) ||
+        sysctlbyname("kern.bootsessionuuid", session, &n, NULL, 0) || n != sizeof(session) ||
+        session[n - 1] || uuid_parse(session, boot) || uuid_is_null(boot) || !uuid_compare(host, boot)) goto done;
+    if (report) printf("%s %s\n", text, session);
+    error = 0;
+done:
+    if (all) CFRelease(all);
+    if (value) CFRelease(value);
+    IOObjectRelease(p);
+    if (error) fputs("Inconsistent Darwin platform or boot session identity\n", stderr);
+    return error;
+}
+
 // A platform-specific name miss only means something if the actual name works.
 static int check_platform_name(mach_port_t port) {
     io_service_t platform = IOServiceGetMatchingService(port, IOServiceMatching("IOPlatformExpertDevice"));
@@ -762,8 +839,17 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "surface-receiver")) return surface_receiver(atoi(argv[2]));
     mach_port_t main_port;
     if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
+    if (argc == 2 && !strcmp(argv[1], "--identity")) {
+        int error = check_platform_identity(main_port, 1);
+        return mach_port_deallocate(mach_task_self(), main_port) || error;
+    }
     if (argc == 2 && (!strcmp(argv[1], "--registry") || !strcmp(argv[1], "--account-services"))) {
         int error = check_platform_name(main_port);
+        error |= check_platform_identity(main_port, 0);
+        if (check_hardware_model()) {
+            fputs("Missing or inconsistent hw.target and hardware model\n", stderr);
+            error = 1;
+        }
         CFStringRef exists = CFSTR("IOPropertyExistsMatch");
         error |= check_selector(main_port, "IOResources", exists, CFSTR("IOKit"));
         error |= check_selector(main_port, "IOPlatformExpertDevice", exists, CFSTR("model"));

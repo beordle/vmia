@@ -122,9 +122,17 @@ typedef struct {
     int32_t running;
 } KernelDarwinVsndStream;
 
+// Published by the supervisor before the first worker attaches. Immutable until shutdown.
+typedef struct KernelDarwinIdentity {
+    uint8_t platform[16];
+    char platform_string[37];
+    char boot_session[37];
+} KernelDarwinIdentity;
+
 // Pointer-free, zero-initialized = default mutable state for virtual Darwin IOKit devices
 // (AppleARMBacklight, AppleVirtIOSound, IODTNVRAM, AppleSMC), shared across all guest processes.
 typedef struct KernelDarwinDevices {
+    KernelDarwinIdentity identity;
     _Atomic uint32_t lock;
     uint32_t bl_initialized; // 0 = defaults (brightness=512, nits=300)
     uint64_t bl_brightness;

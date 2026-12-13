@@ -28,6 +28,9 @@ struct Instance;
 enum { DARWIN_IFLIST_PER_INTERFACE = 180 + 60 + 104 };
 size_t darwin_device_iflist(struct Instance *instance, int family, int index, uint8_t *out);
 
+// The model reported by the virtual platform and CTL_HW.HW_TARGET.
+#define DARWIN_PLATFORM_MODEL "VMIA"
+
 // Static property tables for each modeled device.
 DarwinDevicePropertyTable darwin_device_platform_properties(void);
 DarwinDevicePropertyTable darwin_device_nvram_properties(void);
@@ -63,6 +66,8 @@ int darwin_device_consumer_hid_conforms(const char *class_name);
 int darwin_device_watchdog_conforms(const char *class_name);
 
 struct KernelDarwinDevices;
+struct KernelDarwinIdentity;
+const struct KernelDarwinIdentity *darwin_device_identity(const struct KernelDarwinDevices *dev);
 
 // Mutable virtual NVRAM key-value store (IODTNVRAM), backed by Instance.darwin_devices.
 const DarwinIOProperty *darwin_device_nvram_get(const struct KernelDarwinDevices *dev, const char *key,

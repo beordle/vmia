@@ -16,6 +16,17 @@ xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
 "$1" exec-darwin "$3" "/${probe##*/}/volume" --mount-ids
 "$1" exec-darwin "$3" "/${probe##*/}/iokit" --storage
 echo "Guest volume identities and IOMedia lookup passed"
+# Separate workers must see the same platform and session. Only the former
+# belongs to the upper directory. Do not print either identifier.
+first=$("$1" exec-darwin "$3" "/${probe##*/}/iokit" --identity)
+second=$("$1" exec-darwin "$3" "/${probe##*/}/iokit" --identity)
+stored=$(/usr/bin/xattr -px org.vmia.darwin.platform-uuid "$2" | tr -d '[:space:]' | tr 'a-f' 'A-F')
+platform=$(printf '%s' "${first% *}" | tr -d '-')
+if [ -z "$stored" ] || [ "$platform" != "$stored" ] || [ "$first" != "$second" ]; then
+    echo "Inconsistent guest identities across workers or upper directory" >&2
+    exit 1
+fi
+echo "Guest platform and boot session identities passed"
 if [ "$#" = 4 ]; then
     xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror "$fixtures/darwin_disk_description.c" \
         -framework DiskArbitration -framework IOKit -framework CoreFoundation -o "$probe/disk"

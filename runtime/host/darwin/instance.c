@@ -746,7 +746,12 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
     }
     unsigned sandbox_schema = rootfs_darwin_sandbox_schema(&service.root);
     if (boot_darwin || external_darwin_root || sandbox_schema) {
-        error = instance_jobs_configure_darwin(&service.jobs, boot_darwin, external_darwin_root, sandbox_schema);
+        error = instance_jobs_configure_darwin(&service.jobs, boot_darwin, external_darwin_root, sandbox_schema,
+                                               has_upper ? service.root.mounts[1].dir.root : -1);
+        if (error) {
+            instance_service_destroy(&service);
+            return failure("configure Darwin platform", error);
+        }
         if (getenv("ELFRUN_TRACE"))
             fprintf(stderr, "elfrun Darwin Sandbox schema=%u\n", sandbox_schema);
     }

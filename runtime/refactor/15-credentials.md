@@ -495,3 +495,57 @@ parser was exercised on selected public log records and the service parser
 on local native, Shadow and saved full-system captures. No Linux-hosted
 macOS guest, real VP registry positive sample, full check I or successful
 login was verified in this comparison.
+
+## 17. Darwin platform identity and boot sessions
+
+On the reference Mac, parsing the IOPlatformExpertDevice property
+`IOPlatformUUID` yielded the 16 bytes returned by `gethostuuid`. The
+registry dictionary, a single property read and matching by the property's
+value all agreed. The original Shadow worker used two different constants.
+The native comparison checks these relationships without logging host IDs.
+
+The Darwin supervisor generates two independent random v4 UUIDs when it
+formats an instance. Before the first worker starts, `boot-darwin` loads
+or creates a 16-byte `org.vmia.darwin.platform-uuid` extended attribute on
+the open upper directory. Creation uses XATTR_CREATE and a competing creator
+reads back the winning value. A malformed value or an unsupported filesystem
+fails configuration without replacing existing data. This does not make it
+safe for two systems to write the same upper concurrently.
+
+All workers share the resulting immutable bytes and uppercase text.
+`kern.bootsessionuuid` includes its trailing NUL and changes at each cold
+start. Ordinary `run` creates a fresh identity even with an explicit upper.
+An automatic scratch upper is disposable. Copying the upper with its extended
+attributes preserves platform identity. Create a fresh upper for a different
+machine. Core tests without a Darwin supervisor use a consistent fixed pair.
+
+The UUID is public metadata controlled by the owner of the upper. It cannot
+serve as a secret, proof of hardware identity or authorization for credentials.
+No host hardware identifiers are read by this implementation. There is no
+change to device class names, the serial number, user clients, login policy
+or persistent key storage. Snapshot resume semantics remain unverified.
+
+Check I runs the native and Shadow registry checks, compares two independent
+instances and exercises the metadata lifecycle with an empty lower in
+`darwin_boot_identity.sh`. In a disposable live system run
+`sh tests/elf-runtime/darwin_boot_storage.sh VMIA UPPER CONTROL_SOCKET` to
+check two separate workers and compare with the upper. For a cold restart
+comparison, capture the fixture's `--identity` output in each guest. The
+first field must stay equal and the second must change. Keep both fields
+out of logs. Run `--account-services` separately to check actual providers.
+
+### Hardware model
+
+On the same macOS 26 build, the string from MobileGestalt's `HWModelStr`
+matched `sysctl({CTL_HW, HW_TARGET})` and `sysctlbyname("hw.target")`.
+The worker previously reported ENOENT for the numeric query and the
+MobileGestalt call returned NULL. Repeated locationd reports ended in
+CFRelease after this query. A minimal native and Shadow probe reproduced
+the difference without launching the daemon.
+
+Both forms now return the virtual platform's model including the trailing
+NUL. They use the normal read-only sysctl path and its sandbox checks.
+The runtime does not depend on MobileGestalt. The macOS registry fixture
+loads it dynamically to test the consumer path. This does not implement
+other hardware selectors such as `hw.targettype` or `hw.product`, or
+change the pre-existing handlers for `hw.model` and `hw.machine`.

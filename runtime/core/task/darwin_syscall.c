@@ -7744,13 +7744,22 @@ static int darwin_iokit_plane(const char *name) {
     return -1;
 }
 
+static void darwin_iokit_resolve_property(const KernelDarwinDevices *dev, unsigned object, DarwinIOProperty *prop) {
+    if (object == IO_PLATFORM && !strcmp(prop->key, "IOPlatformUUID"))
+        prop->value = darwin_device_identity(dev)->platform_string;
+}
+
 static const DarwinIOProperty *darwin_iokit_find_property(const KernelDarwinDevices *dev, unsigned object,
                                                           const char *key, DarwinIOProperty *storage) {
     const DarwinRegistryEntry *entry = &darwin_io_registry[object];
     if (entry->find_property_fn) return entry->find_property_fn(dev, key, storage);
     DarwinDevicePropertyTable table = darwin_iokit_entry_properties(object);
     for (size_t i = 0; i < table.count; ++i)
-        if (!strcmp(table.properties[i].key, key)) return &table.properties[i];
+        if (!strcmp(table.properties[i].key, key)) {
+            *storage = table.properties[i];
+            darwin_iokit_resolve_property(dev, object, storage);
+            return storage;
+        }
     return NULL;
 }
 
@@ -8869,8 +8878,11 @@ static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_
     if (dictionary) {
         size_t allowed = 0;
         for (size_t i = 0; i < count; ++i)
-            if (!kernel_ptable_darwin_sandbox_iokit_property(table, pid, properties[i].key))
-                visible[allowed++] = properties[i];
+            if (!kernel_ptable_darwin_sandbox_iokit_property(table, pid, properties[i].key)) {
+                visible[allowed] = properties[i];
+                darwin_iokit_resolve_property(dev, object, &visible[allowed]);
+                ++allowed;
+            }
         properties = visible;
         count = allowed;
     }
@@ -8914,6 +8926,9 @@ static uint32_t darwin_iokit_select(KernelTask *task, const DarwinIOSelector *ma
     const KernelDarwinDevices *devices = task->process->instance ? task->process->instance->darwin_devices : NULL;
     if (*match->property_exists && kernel_ptable_darwin_sandbox_iokit_property(
             kernel_cred_table(task->process), task->process->pid, match->property_exists)) return 0;
+    for (uint32_t p = 0; p < match->prop_count; ++p)
+        if (kernel_ptable_darwin_sandbox_iokit_property(kernel_cred_table(task->process),
+                                                        task->process->pid, match->props[p].key)) return 0;
     for (unsigned object = IO_PLATFORM; object < IO_REGISTRY_END; ++object) {
         const DarwinRegistryEntry *entry = &darwin_io_registry[object];
         if (match->entry_id && ((UINT64_C(1) << 32) | (uint64_t)object) != match->entry_id) continue;
@@ -8925,7 +8940,10 @@ static uint32_t darwin_iokit_select(KernelTask *task, const DarwinIOSelector *ma
         if (*match->resource && (object != IO_RESOURCES || !darwin_iokit_find_property(NULL, object, match->resource, &dynamic_prop))) continue;
         int props_ok = 1;
         for (uint32_t p = 0; p < match->prop_count; ++p) {
-            const DarwinIOProperty *prop = darwin_iokit_find_property(NULL, object, match->props[p].key, &dynamic_prop);
+            // Only platform identity is immutable per instance. Other selectors
+            // continue to match the device defaults, not unsynchronized mutable state.
+            const DarwinIOProperty *prop = darwin_iokit_find_property(object == IO_PLATFORM ? devices : NULL,
+                                                                       object, match->props[p].key, &dynamic_prop);
             if (!prop) { props_ok = 0; break; }
             if (match->props[p].type == DARWIN_IO_PROPERTY_BOOL) {
                 if ((prop->type != DARWIN_IO_PROPERTY_BOOL && prop->type != DARWIN_IO_PROPERTY_NUMBER) || !prop->value ||
@@ -11848,7 +11866,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     enum { BOOTARGS, OSTYPE, OSRELEASE, VERSION, OSVERSION, OSPRODUCTVERSION,
            OSRELEASETYPE, IOSSUPPORTVERSION,
            PAGE_SIZE, PAGE_SIZE_COMPAT, PAGE_SIZE_32, MAXPROC, HOSTNAME, HOSTID, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
-           MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
+           MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, HW_TARGET, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
            PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT };
     static const int guest_mibs[][2] = {
         [OSTYPE] = {1, 1},   // CTL_KERN, KERN_OSTYPE
@@ -11872,6 +11890,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [HW_NCPU] = {6, 3},   // CTL_HW, HW_NCPU
         [HW_MODEL] = {6, 2},  // CTL_HW, HW_MODEL
         [HW_MACHINE] = {6, 1}, // CTL_HW, HW_MACHINE
+        [HW_TARGET] = {6, 26}, // CTL_HW, HW_TARGET
     };
     static const char *const supported[] = {
         [BOOTARGS] = "kern.bootargs", [OSTYPE] = "kern.ostype", [OSRELEASE] = "kern.osrelease",
@@ -11888,6 +11907,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [HW_NCPU] = "hw.ncpu",
         [HW_MODEL] = "hw.model",
         [HW_MACHINE] = "hw.machine",
+        [HW_TARGET] = "hw.target",
         [SANDBOX_SENTINEL] = "security.mac.sandbox.sentinel",
         [PRNG_RESEED] = "kern.prng.user_reseed_count",
         [PRNG_SCHED_RESEED] = "kern.prng.scheduled_reseed_count",
@@ -11990,10 +12010,14 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
             };
             length = sizeof(boottime);
             memcpy(output, &boottime, length);
+        } else if (i == HW_TARGET) {
+            length = sizeof(DARWIN_PLATFORM_MODEL);
+            memcpy(output, DARWIN_PLATFORM_MODEL, length);
         } else if (i == BOOTSESSIONUUID) {
-            static const char uuid[] = "00000000-0000-4000-8000-000000000001";
-            length = sizeof(uuid);
-            memcpy(output, uuid, length);
+            const KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
+            const KernelDarwinIdentity *id = darwin_device_identity(dev);
+            length = sizeof(id->boot_session);
+            memcpy(output, id->boot_session, length);
         } else if (i == SANDBOX_SENTINEL) {
             static const char sentinel[] = ".sb-vmia0001";
             length = sizeof(sentinel);
@@ -13886,11 +13910,9 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         call.number = 34;
         break;
     case 142: { // gethostuuid
-        static const uint8_t guest_uuid[16] = {
-            0x56, 0x4d, 0x49, 0x41, 0x2d, 0x44, 0x41, 0x52,
-            0x80, 0x57, 0x49, 0x4e, 0x00, 0x00, 0x00, 0x01,
-        };
-        result.value = guest_copy_out(memory, args[0], guest_uuid, sizeof(guest_uuid)) ? -LINUX_EFAULT : 0;
+        const KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
+        const KernelDarwinIdentity *id = darwin_device_identity(dev);
+        result.value = guest_copy_out(memory, args[0], id->platform, sizeof(id->platform)) ? -LINUX_EFAULT : 0;
         break;
     }
     case 147: // setsid has no arguments

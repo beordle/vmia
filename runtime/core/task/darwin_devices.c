@@ -380,12 +380,23 @@ uint32_t darwin_device_virtio_sound_call_method(KernelDarwinDevices *dev, const 
 // 1. Platform Identity (IOPlatformExpertDevice)
 // ============================================================================
 
+// Core-only instances without a Darwin supervisor still have one coherent identity.
+static const KernelDarwinIdentity default_identity = {
+    .platform = {0, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0x02, 0x56, 0x4d, 0x49, 0x41, 0x01},
+    .platform_string = "00000000-0000-1000-8000-02564D494101",
+    .boot_session = "00000000-0000-4000-8000-000000000001",
+};
+
+const KernelDarwinIdentity *darwin_device_identity(const KernelDarwinDevices *dev) {
+    return dev && dev->identity.platform_string[0] ? &dev->identity : &default_identity;
+}
+
 static const DarwinIOProperty darwin_dev_platform_props[] = {
-    {"model", "VMIA", DARWIN_IO_PROPERTY_DATA, sizeof("VMIA")},
+    {"model", DARWIN_PLATFORM_MODEL, DARWIN_IO_PROPERTY_DATA, sizeof(DARWIN_PLATFORM_MODEL)},
     {"board-id", "Mac-VMIA", DARWIN_IO_PROPERTY_DATA, sizeof("Mac-VMIA")},
     {"product-name", "VMIA Virtual Mac", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA Virtual Mac") - 1},
-    {"IOPlatformUUID", "00000000-0000-1000-8000-02564D494101", DARWIN_IO_PROPERTY_STRING,
-     sizeof("00000000-0000-1000-8000-02564D494101") - 1},
+    {"IOPlatformUUID", default_identity.platform_string, DARWIN_IO_PROPERTY_STRING,
+     sizeof(default_identity.platform_string) - 1},
     {"IOPlatformSerialNumber", "VMIA00000001", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA00000001") - 1},
 };
 

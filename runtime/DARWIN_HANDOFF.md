@@ -585,6 +585,47 @@ Finder 与 Dock 的 PID 和画面。VMIA 当前在 `darwin_io_registry` 这一�
 服务行为。若保留用户态路线，应先定义独立于宿主、按实例隔离且可持久化的
 后端边界，再发布相应能力。未修改任何凭据、登录策略和运行时设备。
 
+## 2026-12-13 虚拟平台 UUID、硬件型号和 locationd 重启
+
+`gethostuuid` 与 IOKit 原来使用不同常量。现在单项、整表、属性匹配和系统调用
+共用实例 UUID。完整系统在可写层根目录的扩展属性保存随机平台 UUID。保留
+扩展属性复制可写层会沿用身份。启动会话 UUID 每次冷启动更新。损坏的属性
+不会被自动覆盖。不支持扩展属性的可写层会配置失败。详见
+[凭据设计第 17 节](refactor/15-credentials.md#17-darwin-platform-identity-and-boot-sessions)。
+
+另一处问题来自硬件型号查询。重启循环中反复出现同一组记录，最后一次
+`sysctl` 返回 ENOENT，崩溃在 `CFRelease`。调用方对 `HWModelStr` 的回答执行
+释放。最小探针确认原生 macOS 26 上该字符串等于 `hw.target`，Shadow 与完整
+来宾得到空值。补上数值 MIB 和名字查询，共用 IOKit 的 VMIA 型号。
+
+实测使用只读系统根目录和测试可写层，沿用 `--unsandboxed`。两次复制基线
+都遇到 ColorSync 缓存权限和 DumpPanic/Keys 扩展属性的告警。计时从启动
+supervisor 到 launchd 记录 SecurityAgent 启动。首张登录画面按周期截图人工
+确认。宿主负载和缓存不同，时间仅为启动观察，不能推算整体加速比。
+
+| 完整系统运行 | 头 120 秒 locationd 退出 133 | SecurityAgent | 登录界面 |
+| --- | --- | --- | --- |
+| 仅统一 UUID，重启同一来宾 | 30 | 约 402 秒 | 约 452 秒截图可见 |
+| 增加 hw.target，沿用上轮可写层 | 0 | 约 45 秒 | 约 64 秒截图可见 |
+| 增加 hw.target，从初始基线另复制 | 0 | 约 151 秒停止时未启动 | 第 129 秒仍是黑屏 |
+
+最后一次测试中，loginwindow 主线程等文件缓存锁，另一线程在
+`_LSCopyServerStore` 同步等 XPC。系统 lsd 主线程 12 次采样中 7 次含
+FileIDTree，2 次没有可用回溯。不要把登录耗时波动都归因于 locationd。
+约第 145 秒 locationd 在 `_xpc_connection_release_message.cold.4` 崩溃一次并重启。
+此前的 `mach_msg2_trap` 返回 46，选项为 `0x500040011`。应单独定位哪条发送路径
+返回 KERN_NOT_SUPPORTED。未复现先前的型号查询崩溃。
+
+两轮显示登录界面的测试均通过 30 秒登录检查。vmtestui 的记录和主目录可用，
+只有 user/504，没有 gui/504。未提交密码，未观察到 Finder 或 Dock 启动。
+AppleCredentialManagerDaemon、keybagd 和 opendirectoryd 处于运行状态，
+IOResources 匹配正常，但仍缺 AppleVirtualPlatformARMPE、AppleCredentialManager
+和 AppleKeyStore 的服务实例。未验证登录后 Finder 的稳定性。
+
+通过 macOS 构建、原生和 Shadow 探针、可写层生命周期、完整系统存储检查、
+IOKit、Mach、mach-platform、notify、shm、27 个桌面诊断用例、布局检查和
+检查 A 的 Linux 交叉编译。未跑完整检查 I、快照和 Linux 实机测试。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。

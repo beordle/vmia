@@ -28,7 +28,9 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
 
 struct InstanceExitWatch {
     InstanceExitWatch *next;
@@ -79,7 +81,22 @@ int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) 
 }
 
 // Format on the trusted side before the descriptor is offered to any worker.
-static int create_shared(int *fd, int boot_darwin, int external_darwin_root, unsigned sandbox_schema) {
+// Only the public platform UUID persists. Use the already opened upper directory,
+// so no guest pathname (including symlinks) can redirect the metadata write.
+static int platform_uuid_load(int upper_fd, uuid_t id) {
+    static const char name[] = "org.vmia.darwin.platform-uuid";
+    ssize_t n = fgetxattr(upper_fd, name, id, sizeof(uuid_t), 0, 0);
+    if (n < 0 && errno == ENOATTR) {
+        if (!fsetxattr(upper_fd, name, id, sizeof(uuid_t), 0, XATTR_CREATE)) return 0;
+        if (errno != EEXIST) return errno;
+        n = fgetxattr(upper_fd, name, id, sizeof(uuid_t), 0, 0);
+    }
+    if (n < 0) return errno;
+    if (n != sizeof(uuid_t) || (id[6] >> 4) != 4 || (id[8] & 0xc0) != 0x80) return EINVAL;
+    return 0;
+}
+
+static int create_shared(int *fd) {
     int64_t handle;
     int error = host_memory_create(sizeof(KernelInstanceShared), &handle);
     if (error) return error;
@@ -89,9 +106,12 @@ static int create_shared(int *fd, int boot_darwin, int external_darwin_root, uns
     if (format) {
         error = kernel_local_instance_init(format, shared, 1, NULL, NULL, NULL);
         if (!error) {
-            if (boot_darwin) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
-            if (external_darwin_root) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
-            shared->processes.darwin_sandbox_schema = sandbox_schema;
+            KernelDarwinIdentity *id = &shared->darwin_devices.identity;
+            uuid_t session;
+            uuid_generate_random(id->platform);
+            uuid_unparse_upper(id->platform, id->platform_string);
+            uuid_generate_random(session);
+            uuid_unparse_upper(session, id->boot_session);
             kernel_local_instance_destroy(format);
         }
         free(format);
@@ -152,10 +172,19 @@ static int instance_change(InstanceJobs *jobs, enum InstanceChange change) {
 static void start_dials(InstanceJobs *jobs, const char *egress);
 
 int instance_jobs_configure_darwin(InstanceJobs *instance, int boot_darwin, int external_darwin_root,
-                                   unsigned sandbox_schema) {
+                                   unsigned sandbox_schema, int upper_fd) {
     if (instance->shared_fd < 0) return EINVAL;
     KernelInstanceShared *shared = host_memory_map(instance->shared_fd, sizeof(*shared));
     if (!shared) return ENOMEM;
+    if (boot_darwin && upper_fd >= 0) {
+        KernelDarwinIdentity *id = &shared->darwin_devices.identity;
+        int error = platform_uuid_load(upper_fd, id->platform);
+        if (error) {
+            host_memory_unmap(shared, sizeof(*shared));
+            return error;
+        }
+        uuid_unparse_upper(id->platform, id->platform_string);
+    }
     if (boot_darwin) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_BOOT;
     if (external_darwin_root) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_EXTERNAL_ROOT;
     if (getenv("ELFRUN_UNSANDBOXED")) shared->processes.flags |= KERNEL_PID_TABLE_DARWIN_UNSANDBOXED;
@@ -203,7 +232,7 @@ int instance_jobs_init(InstanceJobs *instance, const char *egress) {
     instance->records = calloc(1, sizeof(*instance->records));
     instance->holds = calloc(1, sizeof(*instance->holds));
     if (!instance->records || !instance->holds) return ENOMEM;
-    int error = create_shared(&instance->shared_fd, 0, 0, 0);
+    int error = create_shared(&instance->shared_fd);
     if (error) {
         return error == -LINUX_ENOMEM ? ENOMEM : EIO;
     }
