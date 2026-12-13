@@ -203,14 +203,12 @@ static MmFile *keep_file(const MmSpace *space, const MmSource *source, unsigned 
     uint64_t identity[2] = {0, 0};
     if (host->file_keep(source->host_file, &handle, identity)) return NULL;
     const GuestMemory *memory = space->memory;
-    const GuestRegion *first = identity[0] || identity[1] ? guest_region_next(memory, NULL) : NULL;
-    for (const GuestRegion *p = first; p; p = guest_region_next(memory, p)) {
-        MmFile *file = p->file;
-        if (file && file->drop == host->file_drop && file->identity[0] == identity[0] &&
-            file->identity[1] == identity[1]) {
+    if (identity[0] || identity[1]) {
+        MmFile *existing = mm_find_file(memory, identity, host->file_drop);
+        if (existing) {
             host->file_drop(handle);
-            file_hold(file);
-            return file;
+            file_hold(existing);
+            return existing;
         }
     }
     MmFile *file = malloc(sizeof(*file));
@@ -240,11 +238,16 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
         first = region_lower_bound(memory, start, NULL);
         after = region_lower_bound(memory, end, NULL);
         // Only touching neighbours can coalesce with a replacement.
-        if (first) {
+        if (mode != RECORD_UNMAP && first) {
             const GuestRegion *prev = guest_region_at(memory, first - 1);
-            if (prev->start.value + prev->size == start) --first;
+            if (prev->start.value + prev->size == start &&
+                (mode != RECORD_MAP || prev->permissions == bits)) --first;
         }
-        if (after < count && guest_region_at(memory, after)->start.value <= end) ++after;
+        if (after < count) {
+            const GuestRegion *next = guest_region_at(memory, after);
+            if (next->start.value < end || (next->start.value == end && mode != RECORD_UNMAP &&
+                                            (mode != RECORD_MAP || next->permissions == bits))) ++after;
+        }
         capacity = after - first + 3;
     } else if (!memory->regions_indexed) {
         // Several loader regions may split at the very same address.
@@ -278,17 +281,12 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
             updated[used++] = piece(r, from, to - from, (r.permissions & ~mask) | (bits & mask));
         if (high > to) updated[used++] = piece(r, to, high - to, r.permissions);
     }
-    int named = 0;
-    if (mode == RECORD_MAP && kernel_object_valid(object)) {
-        for (const GuestRegion *p = guest_region_next(memory, NULL); p && !named; p = guest_region_next(memory, p))
-            named = kernel_object_same(p->object, object);
-    }
     if (mode == RECORD_MAP)
         updated[used++] = (GuestRegion){.start = {start}, .size = size, .permissions = bits, .object = object,
                                         .offset = kernel_object_valid(object) ? offset : 0, .file = file,
                                         .file_offset = file ? file_offset : 0};
 
-    // Stage only the changed run. No fallible allocation after replace,
+    // Stage only the changed run. No required allocation after replace,
     // and no modification of the live tree until the host has committed.
     size_t written = used;
     unsigned ordered;
@@ -296,8 +294,12 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
     MmGapNode *staged = NULL;
     if (tree || (ordered && used >= REGION_INDEX_MIN)) staged = mm_stage_regions(updated, used);
     int error = tree && used && !staged ? -LINUX_ENOMEM : 0;
+    int listing = !error && mode == RECORD_MAP && memory->objects && kernel_object_valid(object);
+    int reserved = listing ? kernel_mapping_reserve(memory, object) : 0;
+    if (reserved < 0) error = reserved;
     if (!error && replace) error = replace(context);
     if (error) {
+        if (reserved > 0) kernel_mapping_finish(memory, object, bits, reserved, 0);
         mm_free_regions(staged);
         if (updated != local) free(updated);
         return error;
@@ -315,8 +317,7 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
         memory->regions_indexed = ordered;
     }
     mm_measure(MM_REGION_EDIT, count, written * sizeof(GuestRegion), 0);
-    if (mode == RECORD_MAP) kernel_object_mapping_added(memory, object, bits);
-    if (mode == RECORD_MAP && !named) kernel_objects_listed(memory, object);
+    if (listing) kernel_mapping_finish(memory, object, bits, reserved, 1);
     // Removed nodes still own their old references. Object accounting
     // must see the complete new layout before dropping the final hold.
     cursor = removed;
@@ -490,7 +491,9 @@ static int each_piece_within(const MmSpace *space, uint64_t start, uint64_t size
     while (at < end) {
         // The guest's mapping that ends past `at` and starts first: a region, or the stack.
         uint64_t next = end, next_end = end;
-        for (const GuestRegion *p = guest_region_next(memory, NULL); p; p = guest_region_next(memory, p)) {
+        int ordered = region_indexed(memory);
+        const GuestRegion *first = ordered ? region_bound(memory, at, NULL, NULL) : guest_region_next(memory, NULL);
+        for (const GuestRegion *p = first; p; p = ordered ? NULL : guest_region_next(memory, p)) {
             uint64_t region = p->start.value, region_end = region + p->size;
             if (region_end > at && region < next) next = region, next_end = region_end;
         }

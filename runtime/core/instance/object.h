@@ -80,7 +80,10 @@ typedef struct {
     uint32_t kind;       // KERNEL_OBJECT_*; KERNEL_OBJECT_NONE in a free record
     uint32_t generation; // bumped each time the record is used again
     uint32_t holds;      // the first of its holds (index + 1), 0 for none
-    uint32_t next_free;  // in a free record, the next free one (index + 1)
+    union {
+        uint32_t next_free; // free or retired list (index + 1)
+        uint32_t next_key;  // key bucket while live (index, zero ends the chain)
+    };
     uint32_t inflight;   // references owned by queued messages
     uint32_t payload_slot; // 1-based slot in the kind's primary typed pool (0 if none)
     uint32_t aux_slot;     // 1-based slot in a secondary pool (tmpfs description or broker socket)
@@ -113,16 +116,19 @@ typedef struct {
     uint32_t free_record, free_hold;   // index + 1
     _Atomic uint32_t retired_descriptions; // index + 1, awaiting tmpfs's release of their backing refs
     uint32_t retired_darwin_backings; // index + 1, awaiting release of a broker hold
+    uint32_t key_heads[KERNEL_OBJECTS];
     KernelObjectRecord records[KERNEL_OBJECTS]; // record 0 is never used: index 0 is "none"
     KernelObjectHold holds[KERNEL_OBJECT_HOLDS];
 } KernelObjectTable;
 
-// Which of the host process's guest memories map which object (kernel_objects_listed): a host
+// Which of the host process's guest memories map which object: a host
 // process that runs several guest processes (refactor/22-single-process.md, section 15) holds an
 // object for all of them, and lets go of it once none maps it any more.
 typedef struct {
     const GuestMemory *memory;
     KernelObjectId id;
+    int writable;
+    size_t head, next; // head belongs to the bucket at this slot, next to its entry
 } KernelObjectMapping;
 
 // A process's view of the table: which process it is and whose lock words it takes; and, the host
@@ -131,7 +137,7 @@ typedef struct KernelObjects {
     KernelObjectTable *table;
     KernelProcessTable *processes;
     KernelObjectMapping *mappings;
-    size_t mapping_count, mapping_capacity;
+    size_t mapping_count, mapping_capacity, mapping_reserved;
     _Atomic int mappings_lock;
 } KernelObjects;
 
@@ -204,14 +210,16 @@ int kernel_objects_fork(const GuestMemory *memory, int32_t child, int undo);
 // `memory`'s region list goes whole (an execve that replaces it, not through core/mm/mm.h): the
 // objects it maps are held no more.
 void kernel_objects_forget(GuestMemory *memory);
+// Under the MM write lock. A positive reservation is consumed once by
+// finish, even on failure. No registry allocation after host replacement.
+int kernel_mapping_reserve(const GuestMemory *memory, KernelObjectId id);
+void kernel_mapping_finish(const GuestMemory *memory, KernelObjectId id, unsigned permissions,
+                           int reserved, int committed);
 // Records the access capability of a newly installed shared view.
 void kernel_object_mapping_added(const GuestMemory *memory, KernelObjectId id, unsigned permissions);
 // Refreshes the mapping's capabilities after an unmap, or drops the process hold when no region names
-// it, of `memory` or of another memory of the host process (kernel_objects_listed).
+// it, of `memory` or of another memory of the host process.
 void kernel_objects_unlisted(GuestMemory *memory, KernelObjectId id);
-// A region of `memory` names `id` now, where none did before (core/mm/mm.c records it): the host
-// process keeps its hold until no memory of its own names it (kernel_objects_unlisted).
-void kernel_objects_listed(const GuestMemory *memory, KernelObjectId id);
 // This process's hold of `id` counts `delta` more System V attaches (shmat 1, shmdt -1). Nothing
 // when it holds no such object.
 void kernel_object_attach(KernelObjects *view, KernelObjectId id, int delta);

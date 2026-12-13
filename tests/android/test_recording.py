@@ -97,6 +97,15 @@ def check(vm, tmp):
     accesses = summarize(history, query("waits", fragmented))["vma"]["access"]
     assert accesses["peak_regions"] >= 1024 and accesses["calls"] >= 2048, accesses
     assert accesses["probes"] < 16 * accesses["calls"], accesses
+    shared = tmp / "vma-shared.vmtrace"
+    cli(*run, "--record", shared, "/hv_vma", "1024", "256", "shared")
+    events = query("timeline", shared)
+    assert not any(events["metadata"][k] for k in ("lost", "gaps", "overwritten", "missing_states"))
+    work = summarize(events, query("waits", shared))["vma"]
+    for name in ("object_key", "object_ref"):
+        counter = work[name]
+        assert counter["calls"] >= 256 and 0 < counter["probes"] < 4 * counter["calls"], counter
+    assert work["object_ref"]["peak_regions"] >= 1024
     # Exercise both dense VMAs and many small holes. Each hint either
     # collides or lacks space, and the top-down search must skip the
     # fragmented range. Bound the work independently of machine speed.
@@ -109,7 +118,8 @@ def check(vm, tmp):
         for op in ("hint", "search"):
             counter = work[op]
             assert counter["calls"] >= 256 and counter["peak_regions"] >= 512, counter
-            assert 0 < counter["probes"] < 48 * counter["calls"], counter
+            bound = 12 if mode == "dense" else 48
+            assert 0 < counter["probes"] < bound * counter["calls"], counter
         # Local edits may stage adjacent VMAs. Neither the old index nor
         # the entire region list should be copied on each operation.
         edits = work["region_edit"]

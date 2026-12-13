@@ -7,7 +7,8 @@
 // higher addresses first and check both arena limits at the chosen gap.
 static uint64_t search_gaps(const MmGapNode *root, MmInterval arena,
                             uint64_t span, uint64_t mask, MmCounter *stats) {
-    while (root) {
+    while (root && root->holes) {
+        root = root->holes;
         if (stats) ++stats->probes;
         if ((mask >= MM_GRANULE - 1 ? root->max_granule : root->max_page) < span) break;
         MmInterval gap = root->gap;
@@ -36,9 +37,15 @@ static uint64_t search_gaps(const MmGapNode *root, MmInterval arena,
 static int hint_gap(const GuestMemory *memory, MmInterval *hole, uint64_t page,
                     uint64_t mask, MmCounter *stats) {
     const MmGapNode *node = memory->region_root, *next = NULL;
+    // For a page-aligned request, a hint has to be inside a usable
+    // gap. Stronger alignments can skip trailing shared padding and
+    // need the actual successor, including VMAs with empty gaps.
+    int projected = mask == memory->page_size - 1;
     while (node) {
+        if (projected && !(node = node->holes)) break;
         if (stats) ++stats->probes;
-        if (node->region.start.value + node->region.size <= page) node = node->right;
+        uint64_t end = projected ? node->gap.high : node->region.start.value + node->region.size;
+        if (end <= page) node = node->right;
         else {
             next = node;
             node = node->left;

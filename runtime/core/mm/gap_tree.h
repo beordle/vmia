@@ -3,7 +3,7 @@
 
 #include "core/mm/placement.h"
 
-enum { REGION_RECOALESCE = 4 };
+enum { REGION_RECOALESCE = 4, REGION_REFS_MISSING = 8 };
 
 // Each node owns one VMA and the usable hole immediately before it.
 // Subtree cardinality preserves the ordinal API used by the ABI and
@@ -11,6 +11,8 @@ enum { REGION_RECOALESCE = 4 };
 typedef struct MmGapNode {
     GuestRegion region;
     struct MmGapNode *left, *right, *prev, *next;
+    // Root of the subtree with empty, single-child gap paths bypassed.
+    struct MmGapNode *holes;
     size_t count;
     unsigned height;
     MmInterval gap;
@@ -45,6 +47,10 @@ static inline MmInterval mm_occupied(const GuestRegion *region) {
     if (region->permissions & GUEST_SHARED) return mm_granule_interval(start, end);
     return (MmInterval){start, end};
 }
+
+// Borrowed reference summaries follow the same commit as the VMA tree.
+MmFile *mm_find_file(const GuestMemory *memory, const uint64_t identity[2], void (*drop)(int64_t));
+void mm_edit_refs(GuestMemory *memory, const MmGapNode *removed, const MmGapNode *added);
 
 // Staging allocates before the host callback. Commit is infallible under
 // the MM write lock. The detached chain remains valid for reference drops.

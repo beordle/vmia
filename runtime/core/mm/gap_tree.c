@@ -25,6 +25,10 @@ static unsigned height(const MmGapNode *node) { return node ? node->height : 0; 
 
 static MmGapNode *link_node(GapEdit edit, MmGapNode *l, MmGapNode *root, MmGapNode *r) {
     if (edit.stats) ++edit.stats->probes;
+    // Project the AVL onto nonempty gaps. Keep empty separators only
+    // where two live branches meet. A contiguous run costs no descent.
+    MmGapNode *a = l ? l->holes : NULL, *b = r ? r->holes : NULL;
+    root->holes = root->gap.low < root->gap.high || (a && b) ? root : (a ? a : b);
     root->left = l;
     root->right = r;
     root->count = gap_count(l) + gap_count(r) + 1;
@@ -177,6 +181,7 @@ MmGapNode *mm_splice_regions(GuestMemory *memory, size_t first, size_t after,
         removed->prev = NULL;
         gap_at(suffix.before, after - first - 1)->next = NULL;
     }
+    mm_edit_refs(memory, removed, items);
     MmGapNode *l = first ? gap_at(prefix.before, first - 1) : NULL;
     MmGapNode *r = gap_at(suffix.after, 0);
     MmGapNode *cursor = items, *middle = build(edit, &cursor, count);
@@ -187,7 +192,8 @@ MmGapNode *mm_splice_regions(GuestMemory *memory, size_t first, size_t after,
     memory->region_root = concat(edit, concat(edit, prefix.before, middle), suffix.after);
     memory->region_count = gap_count(memory->region_root);
     memory->regions = NULL;
-    memory->regions_indexed = 1;
+    memory->regions_indexed = 1 | (memory->regions_indexed & REGION_REFS_MISSING);
+    if (!memory->region_root) memory->regions_indexed = 1;
     mm_measure(MM_GAP_UPDATE, memory->region_count, 0, !l && !r);
     size_t begin = first, end = first + count + (r != NULL);
     if (dirty.low < dirty.high) {
@@ -232,6 +238,8 @@ void guest_regions_dispose(GuestMemory *memory) {
     memory->regions = NULL;
     memory->region_count = 0;
     memory->regions_indexed = 0;
+    free(memory->region_refs);
+    memory->region_refs = NULL;
     memory->region_root = NULL;
     memory->region_tail = 0;
 }
@@ -244,6 +252,8 @@ GuestRegion *guest_regions_reserve(GuestMemory *memory, size_t capacity) {
         guest_regions_copy(memory, regions);
         mm_free_regions(gap_at(memory->region_root, 0));
     }
+    free(memory->region_refs);
+    memory->region_refs = NULL;
     memory->region_root = NULL;
     memory->region_tail = 0;
     memory->regions_indexed = 0;

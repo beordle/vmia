@@ -6,6 +6,7 @@
 #include "check.h"
 #include "linux_errno.h"
 #include "core/event/futex.h"
+#include "core/mm/mm.h"
 #include "core/event/park.h"
 #include "core/task/sys_signal.h"
 #include "host_sync.h"
@@ -228,6 +229,72 @@ static void check_inflight_descriptions(void) {
 
     process_close(&receiver);
     process_close(&sender);
+}
+
+static int reject_replacement(void *opaque) {
+    ++*(int *)opaque;
+    return -LINUX_EIO;
+}
+
+static void indexed_object_holds(void) {
+    Process process;
+    process_open(&process, PARENT, view_a, (KernelObjectId){0});
+    KernelObjects *objects = &process.objects;
+    GuestMemory a = {.objects = objects, .page_size = PAGE}, b = a;
+    unsigned ro = GUEST_SHARED | GUEST_READ | GUEST_SHARED_NO_WRITE;
+    enum { N = 65 };
+    KernelObjectId ids[N];
+    for (int i = 0; i < N; ++i) {
+        KernelObjectKey key = kernel_object_tmpfs_key(100 + 256 * i);
+        CHECK_EQ(kernel_object_get(objects, &key, &ids[i]), 0);
+        CHECK_EQ(mm_record_map_object(&a, (4 * i + 1) * PAGE, 3 * PAGE, ro, ids[i], 0), 0);
+        CHECK_EQ(mm_record_map_object(&b, (4 * i + 1) * PAGE, PAGE, ro, ids[i], 0), 0);
+    }
+    KernelObjectId id = ids[N / 2];
+    uint64_t at = (4 * (N / 2) + 2) * PAGE;
+    KernelObjectKey other = kernel_object_tmpfs_key(12345);
+    KernelObjectId pending;
+    CHECK_EQ(kernel_object_get(objects, &other, &pending), 0);
+    int called = 0;
+    CHECK_EQ(mm_replace_shared_object(&a, at, PAGE, GUEST_READ, pending, reject_replacement, &called), -LINUX_EIO);
+    CHECK_EQ(called, 1);
+    CHECK_EQ(objects->mapping_reserved, 0);
+    CHECK_EQ(objects->mapping_count, 2 * N);
+    CHECK_EQ(guest_object_refs(&a, pending).count, 0);
+    CHECK_EQ(guest_object_refs(&a, id).count, 1);
+    kernel_object_put(objects, pending);
+    CHECK_EQ(mm_record_map_object(&a, at, PAGE, GUEST_SHARED | GUEST_READ | GUEST_DONTFORK, id, 0), 0);
+    GuestObjectRefs refs = guest_object_refs(&a, id);
+    CHECK_EQ(refs.count, 3);
+    CHECK_EQ(refs.writable, 1);
+    CHECK_EQ(refs.inherited, 2);
+    CHECK_EQ(refs.inherited_writable, 0);
+    CHECK_EQ(kernel_objects_fork(&a, 2, 0), 0);
+    CHECK(kernel_object_held(objects, id, 2));
+    CHECK(kernel_object_has_writable_mapping(objects, id));
+    CHECK_EQ(mm_record_unmap(&a, at, PAGE), 0);
+    CHECK(!kernel_object_has_writable_mapping(objects, id));
+    CHECK_EQ(kernel_objects_fork(&a, 2, 1), 0);
+    CHECK(!kernel_object_held(objects, id, 2));
+    // A read-only peer must not clear our writable hold, nor retain
+    // that capability once our address space exits.
+    CHECK_EQ(mm_record_map_object(&a, at, PAGE, GUEST_SHARED | GUEST_READ, id, 0), 0);
+    kernel_objects_unlisted(&b, id);
+    CHECK(kernel_object_has_writable_mapping(objects, id));
+    kernel_objects_forget(&a);
+    CHECK(!kernel_object_has_writable_mapping(objects, id));
+    guest_regions_dispose(&a);
+    for (int i = 0; i < N; ++i) {
+        int j = (i * 17) % N;
+        KernelObjectKey key = kernel_object_tmpfs_key(100 + 256 * j);
+        CHECK(kernel_object_same(kernel_object_lookup(objects, &key), ids[j]));
+        CHECK_EQ(mm_record_unmap(&b, (4 * j + 1) * PAGE, PAGE), 0);
+        CHECK(!kernel_object_live(objects, ids[j]));
+        CHECK(!kernel_object_valid(kernel_object_lookup(objects, &key)));
+    }
+    CHECK_EQ(objects->mapping_count, 0);
+    guest_regions_dispose(&b);
+    process_close(&process);
 }
 
 // A fork child may keep a tmpfs mapping writable after its parent unmaps its own view.
@@ -472,6 +539,7 @@ int main(void) {
     check_objects();
     check_inflight_descriptions();
     check_writable_mapping_holds();
+    indexed_object_holds();
     Process process;
     process_open(&process, PARENT, view_b, (KernelObjectId){0, 0});
     KernelObjectKey key = kernel_object_tmpfs_key(42);

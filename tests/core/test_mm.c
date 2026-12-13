@@ -7,6 +7,7 @@
 #include "core/mm/mm.h"
 #include "core/mm/placement.h"
 #include "core/mm/gap_tree.h"
+#include "core/instance/record_mm.h"
 #include "abi/guest_abi.h"
 
 #include <stdlib.h>
@@ -691,6 +692,44 @@ static const GuestRegion *region_at(const GuestMemory *memory, uint64_t address)
     return mm_find_region(memory, address, &index) ? guest_region_at(memory, index) : NULL;
 }
 
+// Reuse by identity even across promotion, collisions, deletion and
+// rebalance. Each surviving VMA owns a hold, the accelerator owns none.
+static void indexed_files(void) {
+    GuestMemory m = empty();
+    MmSpace space = {.memory = &m, .host = &file_host};
+    unsigned held = keeps - drops;
+    MmMetrics work = {0};
+    MmMetrics *saved = mm_metrics;
+    enum { N = 193 };
+    MmFile *files[N];
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) mm_metrics = &work;
+        for (int i = 0; i < N; ++i) {
+            unsigned k = (i * 37) % N;
+            MmSource source = {.host_file = 1 + k * 256};
+            uint64_t at = (1 + 2 * (pass * N + k)) * PAGE;
+            CHECK_EQ(mm_record_map_file(&space, at, PAGE, RW, (KernelObjectId){0}, 0, &source, 0), 0);
+            MmFile *file = region_at(&m, at)->file;
+            if (!pass) files[k] = file;
+            CHECK(file && file == files[k]);
+            CHECK_EQ(file->refs, pass + 1);
+        }
+    }
+    mm_metrics = saved;
+    CHECK_EQ(work.work[MM_FILE_REF].calls, N);
+    CHECK_EQ(work.work[MM_FILE_REF].collisions, 0);
+    CHECK(work.work[MM_FILE_REF].probes < 4 * N);
+    for (int i = 0; i < N; ++i) {
+        unsigned k = (i * 43) % N;
+        CHECK_EQ(mm_record_unmap(&m, (1 + 2 * k) * PAGE, PAGE), 0);
+        CHECK_EQ(files[k]->refs, 1);
+        CHECK(mm_find_file(&m, files[k]->identity, file_drop) == files[k]);
+        CHECK_EQ(mm_record_unmap(&m, (1 + 2 * (N + k)) * PAGE, PAGE), 0);
+    }
+    CHECK_EQ(keeps - drops, held);
+    guest_regions_dispose(&m);
+}
+
 static void file_mappings(void) {
     static unsigned char parent_bytes[FORK_PAGES * PAGE], child_bytes[FORK_PAGES * PAGE];
     for (int i = 0; i < FILE_PAGES; ++i) memset(file_bytes + i * PAGE, 'A' + i, PAGE);
@@ -1001,6 +1040,25 @@ static void indexed_regions(void) {
     guest_regions_dispose(&memory);
 }
 
+static void dense_search(void) {
+    GuestMemory m = empty();
+    for (int i = 0; i < 128; ++i)
+        CHECK_EQ(mm_record_map(&m, (32 + i) * PAGE, PAGE, i % 2 ? RW : RX), 0);
+    MmMetrics work = {0};
+    MmMetrics *saved = mm_metrics;
+    mm_metrics = &work;
+    for (int i = 0; i < 128; ++i) {
+        MmPlacement r = {.arena = {PAGE, 160 * PAGE}, .hint = (32 + i) * PAGE,
+                         .size = PAGE, .alignment = PAGE};
+        CHECK_EQ(mm_allocate(&m, r, NULL, NULL), 31 * PAGE);
+    }
+    mm_metrics = saved;
+    CHECK_EQ(work.work[MM_SEARCH].calls, 128);
+    CHECK(work.work[MM_SEARCH].probes <= 2 * 128);
+    CHECK(work.work[MM_HINT].probes <= 128);
+    guest_regions_dispose(&m);
+}
+
 // The two edges of a gap can belong to different granules. A shared
 // mapping can hide multiple earlier gaps, then expose them on unmap.
 static void gap_edges(void) {
@@ -1094,6 +1152,9 @@ static void check_avl(const MmGapNode *node, const MmGapNode **prev, uint64_t pa
     CHECK(lh <= rh + 1 && rh <= lh + 1);
     CHECK_EQ(node->height, 1 + (lh > rh ? lh : rh));
     CHECK_EQ(node->count, gap_count(l) + 1 + gap_count(r));
+    const MmGapNode *a_gap = l ? l->holes : NULL, *b_gap = r ? r->holes : NULL;
+    if (node->gap.high > node->gap.low || (a_gap && b_gap)) CHECK(node->holes == node);
+    else CHECK(node->holes == (a_gap ? a_gap : b_gap));
     uint64_t a = fit_length(node->gap, page), b = fit_length(node->gap, MM_GRANULE);
     if (l && l->max_page > a) a = l->max_page;
     if (l && l->max_granule > b) b = l->max_granule;
@@ -1248,6 +1309,7 @@ int main(void) {
     placement_bounds();
     placement_growth();
     indexed_regions();
+    dense_search();
     gap_edges();
     indexed_placement(4096);
     indexed_placement(16384);
@@ -1260,5 +1322,6 @@ int main(void) {
     large_guest_pages();
     fork_copy();
     file_mappings();
+    indexed_files();
     return check_result();
 }

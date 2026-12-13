@@ -81,6 +81,7 @@ typedef struct GuestMemory {
     // Small or unverified loader layouts use regions. A promoted layout
     // owns its VMAs in the tree instead. Neither index nor links are on wire.
     struct MmGapNode *region_root;
+    struct MmRegionRefs *region_refs;
     uint64_t region_tail;
     unsigned regions_indexed;
     // Active lazy-restore pager (core/snapshot/lazy.h), or NULL when memory is eagerly populated.
@@ -99,6 +100,16 @@ static inline const GuestRegion *guest_region_at(const GuestMemory *memory, size
 
 // Start with NULL. Do not keep a cursor across an edit.
 const GuestRegion *guest_region_next(const GuestMemory *memory, const GuestRegion *current);
+
+// VMA counts, not process holds. An inherited writable view must
+// satisfy both conditions on the same mapping.
+typedef struct {
+    KernelObjectId id;
+    size_t count, writable, inherited, inherited_writable;
+} GuestObjectRefs;
+
+GuestObjectRefs guest_object_refs(const GuestMemory *memory, KernelObjectId id);
+int guest_next_object(const GuestMemory *memory, size_t *cursor, GuestObjectRefs *refs);
 
 // Storage only. Mapping references stay with their owner on transfer.
 // Legacy bulk loaders can request a writable flat table with room to append.
