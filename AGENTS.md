@@ -196,7 +196,7 @@ moon run vmia:live-wasm-mt-node  # vmia-mt.wasm in Node worker_threads (nproc>1 
 moon run vmia:live-macos         # full local macOS suite (shadow + hv + Rosetta + GPU/Audio/GUI/pack/migrate)
 moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + wasm/wasm-mt)
 moon run vmia:ci-macos           # exact GitHub Actions macOS CI suite (headless shadow/rosetta + wasm/wasm-mt)
-moon run vmia:ci-wine            # exact GitHub Actions Wine suite (S, N, M)
+moon run vmia:ci-wine            # the Windows worker under wine (S, N, M), locally
 moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress suite (U)
 ```
 
@@ -230,7 +230,11 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   worker is glibc's (`CC=clang`). Set `VMIA_TEST_ROOTFS=/tmp/alpine` for the guest checks; it
   must have Alpine's symbolic links (see above: `vmia import` when `tar` will not make them). L
   also drives the debugger's server with lldb (`tests/vdebug/run.sh`) and says so when it skips it.
-- Checks that run the Windows worker (S, N, M) need wine and are skipped without it.
+- Checks that run the Windows worker (S, N, M) need wine and are skipped without it. CI runs the
+  Windows worker on Windows itself instead (the `windows` job of `suites.yml`): zig stages it on the
+  Linux runner (`tests/windows/native_stage.sh`) and `tests/windows/native_smoke.py` runs the guest
+  smoke test on the Windows runner, against `tests/windows/smoke_expected_failures_native.txt`.
+  N and M have no native run yet.
 - Performance: `tests/perf/README.md`; committed runs are in `tests/perf/results/`. Report a
   performance change as a ratio to native from an interleaved run, with the machine it ran on.
 

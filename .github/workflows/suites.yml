@@ -23,8 +23,8 @@ on:
         description: macOS arm64 (moon vmia:ci-macos), where vars.VMIA_MACOS_RUNNER is 'true'
         type: boolean
         default: false
-      wine:
-        description: Windows x64 worker under wine (moon vmia:ci-wine)
+      windows:
+        description: Windows x64 worker on the Windows runner (tests/windows/native_smoke.py)
         type: boolean
         default: false
       go:
@@ -125,9 +125,10 @@ jobs:
           retention-days: 14
           overwrite: true
 
-  wine:
-    if: inputs.wine
-    # Windows x64 shadow worker under wine: smoke (S), SOCKS5 sockets (N), cross-host snapshots (M).
+  windows-stage:
+    if: inputs.windows
+    # The Windows runner has no compiler: zig makes the Windows x64 worker and the guest programs
+    # here, and the windows job runs them there.
     runs-on: [self-hosted, Linux, X64, vmia]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -137,21 +138,49 @@ jobs:
       - uses: ./.github/actions/setup-moon-zig
         with:
           node: 'false'
-      - name: Wine prefix
+      - name: Stage the Windows worker and the guest smoke test
         run: |
-          echo "WINEPREFIX=$RUNNER_TEMP/wineprefix" >> "$GITHUB_ENV"
-          WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
-          wineserver=$(command -v wineserver wineserver-stable wineserver-development 2>/dev/null | head -n 1)
-          test -n "$wineserver" || wineserver=$(find /usr/lib /usr/libexec -name 'wineserver*' -type f -perm -u+x 2>/dev/null | head -n 1)
-          test -n "$wineserver" || { echo "wineserver not found" >&2; exit 1; }
-          WINEPREFIX="$RUNNER_TEMP/wineprefix" "$wineserver" --wait
-      - name: Run moon vmia:ci-wine
-        run: moon run vmia:ci-wine
+          export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+          sh tests/windows/native_stage.sh "$RUNNER_TEMP/windows-stage"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
         with:
-          name: logs-wine
-          path: .moon/cache/out/**/*.log
+          name: windows-stage
+          path: ${{ runner.temp }}/windows-stage/
+          retention-days: 3
+          overwrite: true
+
+  windows:
+    if: inputs.windows
+    needs: windows-stage
+    # The Windows x64 worker on Windows itself: the guest smoke test against its list of known
+    # failures (tests/windows/native_smoke.py). The runner is a service (Session 0), so the worker
+    # is the engine-test build, which needs no AppContainer; it runs only what windows-stage built.
+    runs-on: [self-hosted, Windows, X64, vmia]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-stage
+          path: ${{ runner.temp }}/windows-stage
+      - name: Guest smoke test
+        shell: powershell
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'windows-stage'
+          python tests/windows/native_smoke.py --worker (Join-Path $stage 'vmia-engine-test.exe') `
+            --stage $stage --out (Join-Path $env:RUNNER_TEMP 'windows-smoke')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-windows
+          path: ${{ runner.temp }}/windows-smoke/smoke.out
           if-no-files-found: ignore
           retention-days: 14
           overwrite: true

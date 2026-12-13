@@ -10,7 +10,7 @@
 #   moon run vmia:live-cross-migrate # bidirectional Linux (QEMU) <-> macOS arm64/Rosetta snapshot/restore
 #   moon run vmia:ci-linux           # GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + wasm/wasm-mt)
 #   moon run vmia:ci-macos           # GitHub Actions macOS CI suite (headless shadow/rosetta + wasm/wasm-mt)
-#   moon run vmia:ci-wine            # GitHub Actions Wine suite (S, N, M)
+#   moon run vmia:ci-wine            # the Windows worker under wine (S, N, M), locally; CI runs it natively
 #   moon run vmia:ci-go              # GitHub Actions Go preemption & stress suite (U)
 #   moon run vmia:matrix-report      # generate matrix.md + matrix.json with timestamps & branch@commit
 #   moon ci                          # run only affected tasks in CI

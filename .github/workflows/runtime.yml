@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   # Every suite of suites.yml on the pushed commit: Linux (vmia:ci-linux), macOS where
-  # vars.VMIA_MACOS_RUNNER is 'true', the Windows x64 worker under wine, and Go on each host.
+  # vars.VMIA_MACOS_RUNNER is 'true', the Windows x64 worker on the Windows runner, and Go on each host.
   # regression.yml runs the same suites on any ref.
   suites:
     if: >-
@@ -34,7 +34,7 @@ jobs:
       ref: ${{ github.sha }}
       linux: true
       macos: true
-      wine: true
+      windows: true
       go: true
 
   # The Linux suite (vmia:ci-linux) on the merge of a pull request into main, from a branch of this

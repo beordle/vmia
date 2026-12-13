@@ -1,0 +1,10 @@
+# Checks of tests/linux/smoke.c that fail with the Windows x64 worker on Windows itself
+# (tests/windows/native_smoke.py, run by the windows job of .github/workflows/suites.yml). One
+# check name per line; "#" starts a comment. Take a check off the list in the commit that makes it
+# pass: native_smoke.py names the listed checks that pass.
+#
+# Seeded from smoke_expected_failures.txt (wine) before the first native run: each entry below that
+# the native run passes comes off, and each new one is added with what it is, from that run.
+# The program a Windows worker runs is a host file that no guest mount names: a program exec'd
+# through /proc/self/exe is shown by that path, not by the file it leads to.
+proc-child-exe
