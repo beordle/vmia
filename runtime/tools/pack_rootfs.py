@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Packs a directory or a tar archive into an ELFROOT3 rootfs image (runtime/core/fs/imagefs.h).
 
+Usage: python3 runtime/tools/pack_rootfs.py DIRECTORY_OR_TARBALL OUTPUT.pack
+
 pack_rootfs and pack_rootfs_tar are imported by tests/windows/fixtures.py, tools/wine_smoke.sh and
 tests/migrate/run.sh.
 """
@@ -187,7 +189,7 @@ def pack_rootfs(root, archive_path, folders, hot=None):
     write_image(archive_path, entries, hot=hot)
 
 
-def pack_rootfs_tar(tar_path, archive_path):
+def pack_rootfs_tar(tar_path, archive_path, hot=None):
     """Packs a tar archive (a rootfs, such as Alpine's minirootfs) into an ELFROOT3 image.
 
     Each file's mode, uid and gid are its header's. Directories, regular files, symbolic links and
@@ -219,3 +221,24 @@ def pack_rootfs_tar(tar_path, archive_path):
                     first = entries[regular[source]]
                     entries[name] = 0o100000 | mode, member.uid, member.gid, first[3], first[4], first[5]
     write_image(archive_path, entries, hot=hot)
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="Build an ELFROOT3 pack from a directory or rootfs tarball.")
+    parser.add_argument("source", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    source, output = args.source.resolve(), args.output.resolve()
+    if not source.exists() or not (source.is_dir() or source.is_file()):
+        parser.error("source must be a directory or tarball")
+    if source == output or (output.exists() and source.samefile(output)):
+        parser.error("input and output must be different files")
+    if source.is_dir():
+        pack_rootfs(source, output, ['.'])
+    else:
+        pack_rootfs_tar(source, output)
+
+
+if __name__ == '__main__':
+    main()

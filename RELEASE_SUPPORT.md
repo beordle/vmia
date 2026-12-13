@@ -9,7 +9,7 @@
 
 Run the same host checks locally with `sh tests/release/check_host.sh` on either release-tested host. It needs Moon 2.6.8, Zig 0.15.2, Python 3.12 or later, Node.js 22 or later and the host C toolchain. The SDK check also needs npm on PATH. The native archive test uses a compiled ELF fixture and a temporary state directory.
 
-[Blender checks](CONTRIBUTING.md#blender-preflight) render a 96 × 64 frame on supported native runners, verify the pixels and require a clean exit. Linux x64 also checks Blender startup and dynamic loading across fork in both Wasm modules. Enable wasm_render on a manual preflight for the full Wasm render.
+[Blender checks](tests/release/blender.sh) render a 96 × 64 frame on supported native runners, verify the pixels and require a clean exit. Linux x64 also checks Blender startup and dynamic loading across fork in both Wasm modules. Enable `wasm_render` on a manual preflight for the full Wasm render.
 
 ## Release-tested configurations
 
