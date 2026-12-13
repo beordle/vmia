@@ -451,7 +451,13 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         if (checkpoint->phase == WIN_CHECKPOINT_ABORT) WaitForSingleObject(children[i], INFINITE);
         CloseHandle(children[i]);
     }
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff members-closed %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     UnmapViewOfFile(shared);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff session-unmapped %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     if (launch->audio) windows_audio_stop();
     return status;
 }
@@ -541,13 +547,22 @@ typedef struct {
 
 static void close_request(Request *request) {
     WindowsWorkerOptions *worker = &request->launch.worker;
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff request-close %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     close_handle(worker->rootfs);
     close_handle(worker->rootfs_upper);
     for (size_t index = 0; index < worker->mount_count; ++index) close_handle(worker->mounts[index].root);
     close_handle(worker->snapshot);
     close_handle(worker->control);
     close_handle(worker->ready);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff handles-closed %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     windows_control_release(&request->name);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff name-released %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     close_handle(request->launch.give);
     free(request->environment.items);
     for (char **entry = request->caller; entry && *entry; ++entry) free(*entry);
