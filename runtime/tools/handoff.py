@@ -215,6 +215,9 @@ def copy_cut(source, dest, length):
 
 # Only the source and the authority share the last granted cut. Keep offsets,
 # never snapshot contents, in the index and plan. Unindexed bytes stay literal.
+# Keep neighboring headers, page data and small seeks in the same read window.
+# The default Windows file buffer is smaller than a typical 64 KiB run.
+WINDOW = 1 << 20
 MAX_RUNS = 65536
 TOTAL = struct.Struct("<Q")
 SPAN = struct.Struct("<QQ")  # base offset plus one (zero for literal), length
@@ -239,7 +242,7 @@ def stored_runs(stream):
                 yield from walk(start + 4, pos, depth + 1, stream.read(4))
             elif kind == 27:  # cold stream
                 yield from walk(start, pos, depth + 1, member)
-            elif kind in (4, 22) and 64 < length <= (1 << 20):
+            elif kind in (4, 22) and 64 < length <= WINDOW:
                 # Address and size only locate a candidate. Compare every byte.
                 yield (member, kind, stream.read(8), length), start
     yield from walk(0, stream.seek(0, os.SEEK_END), 0, None)
@@ -261,12 +264,19 @@ def matches(current, prior, raw):
             yield begin, len(current) - begin
 
 
-def make_delta(src, base, size):
+def index_runs(base):
+    if base is None:
+        return None
     index = {}
     for key, start in stored_runs(base):
         index.setdefault(key, start)
         if len(index) == MAX_RUNS:
             break
+    return (base, index) if index else None
+
+
+def make_delta(src, size, indexed):
+    base, index = indexed
     spans = []
     cursor = 0
     encoded = TOTAL.size
@@ -333,7 +343,7 @@ def cached_cut(path, expected):
         base = None
         if path and expected != "-":
             try:
-                stream = files.enter_context(path.open("rb"))
+                stream = files.enter_context(path.open("rb", buffering=WINDOW))
                 if stream_digest(stream) == expected:
                     base = stream
             except OSError:
@@ -343,10 +353,10 @@ def cached_cut(path, expected):
         yield base
 
 
-def transmit(path, stream, owner, sha, base=None):
-    with path.open("rb") as src:
+def transmit(path, stream, owner, sha, indexed=None):
+    with path.open("rb", buffering=WINDOW) as src:
         size = src.seek(0, os.SEEK_END)
-        encoded, spans = make_delta(src, base, size) if base is not None else (size, None)
+        encoded, spans = make_delta(src, size, indexed) if indexed else (size, None)
         mode = "delta64" if spans else "full"
         send(stream, f"{owner} {encoded} {sha} {mode}\n".encode())
         if spans:
@@ -369,7 +379,7 @@ def receive(stream, path, base=None):
     owner, size, sha, mode = stream.readline(160).decode("ascii").split()
     size = int(size)
     require(owner.isalnum() and len(owner) == 25 and len(sha) == 64, "bad offer")
-    with path.open("xb") as dest:
+    with path.open("xb", buffering=WINDOW) as dest:
         if mode == "delta64":
             apply_delta(stream, size, base, dest)
         else:
@@ -467,13 +477,15 @@ def send_cut(inp, out, vmia, cache=None, timings=False):
     previous = cache / owner / "cut.snap" if cache else None
     with agent_directory(None, owner) as work, cached_cut(previous, fields[1]) as base:
         path = work / "cut.snap"
+        # Scan the immutable baseline while the guest can still make progress.
+        indexed = index_runs(base)
         request = time.perf_counter_ns()
         with child([vmia, "snapshot", "--hold", owner, path]) as source:
             expect(source.stdout, b"FROZEN\n")
             frozen = time.perf_counter_ns()
             sha = digest(path)
             hashed = time.perf_counter_ns()
-            sent = transmit(path, out, owner, sha, base)
+            sent = transmit(path, out, owner, sha, indexed)
             if base is not None:
                 base.close()  # Windows supervisor removes its cache on retirement.
             if timings:
