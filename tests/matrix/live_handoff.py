@@ -194,8 +194,10 @@ def endpoint(action, path=None):
             }), file=sys.stderr, flush=True)
             if src.read(1) != b"C":
                 return 1
+            command = time.monotonic_ns()
             send(peer, b"C")
             check(peer.readline() == b"RETIRED\n", "lost retirement response")
+            print("handoff accepted", command, time.monotonic_ns(), file=sys.stderr, flush=True)
             return 0
         check(action == "receive", "unsupported request")
         mode = Path("mode").read_text()
@@ -230,6 +232,7 @@ def endpoint(action, path=None):
         while True:
             length, = struct.unpack("!i", peer.read(4))
             if length <= 0:
+                print("handoff remote-exit", time.monotonic_ns(), file=sys.stderr, flush=True)
                 return -length
             check(length <= 65536, "oversized output")
             data = peer.read(length)
@@ -277,7 +280,9 @@ def serve(peer, mode):
             if not data:
                 break
             send(peer, struct.pack("!i", len(data)) + data)
+        eof = time.perf_counter_ns()
         status = worker.wait(timeout=15)
+        print("handoff agent-exit", eof, time.perf_counter_ns(), file=sys.stderr, flush=True)
         if status:
             print("Windows: running guest exited with status", status, flush=True)
         send(peer, struct.pack("!i", -int(status != 0)))
@@ -441,9 +446,8 @@ def test(listener_path, measure_bytes=False, soak=False):
              (["/usr/bin/counter", "--fork", "--shared-image"], "lazy", [], False)]
     # Sample the output gap at a shorter interval without replacing the
     # original writer or changing the offline size experiment.
-    if soak:
-        for mode in ("eager", "lazy", "eager", "lazy"):
-            cases.append(([*node, "dense"], mode, [], False))
+    for mode in ("eager", "lazy", "eager", "lazy"):
+        cases.append(([*node, "dense"], mode, [], False))
     failures = []
     try:
         if soak:

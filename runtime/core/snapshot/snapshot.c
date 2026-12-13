@@ -1928,7 +1928,13 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
         error = save->extra_save(save->host, out);
         if (error && !save->message[0]) FAIL(save, error, "cannot save extra worker state");
     }
+#ifdef VMIA_HANDOFF_PROFILE
+    long long page_start = host_clock_monotonic_ns();
+#endif
     if (!error) error = put_memory_pages(save, out, &memory_plan, base_refs_ptr);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff pages %lld %lld\n", page_start, (long long)host_clock_monotonic_ns());
+#endif
     memory_plan_destroy(&memory_plan);
     if (!error) error = snapshot_writer_finish(out);
     if (hold_camera) kernel_camera_checkpoint_end(process->instance);

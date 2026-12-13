@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include "core/task/clock.h"
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -464,12 +465,18 @@ static int sink_write(void *sink, const void *data, size_t size) {
 
 static int sink_publish(void *context) {
     FileSink *sink = context;
+#ifdef VMIA_HANDOFF_PROFILE
+    long long start = host_clock_monotonic_ns();
+#endif
     int flushed = FlushFileBuffers(sink->file);
     CloseHandle(sink->file);
     sink->file = INVALID_HANDLE_VALUE;
     if (!flushed || !MoveFileExW(sink->partial, sink->path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return -LINUX_EIO;
     sink->partial[0] = 0;
+#ifdef VMIA_HANDOFF_PROFILE
+    if (sink->hold) fprintf(stderr, "handoff publish %lld %lld\n", start, (long long)host_clock_monotonic_ns());
+#endif
     return sink->hold ? handoff_exchange("FROZEN\n", 7, 'C') : 0;
 }
 
