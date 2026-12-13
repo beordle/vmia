@@ -37,7 +37,8 @@ if [ "$workloads" = true ]; then
     done
     (cd "$out/native-project"; python3 -B "$out/root/live_project.py" "$src") >"$out/project.expected"
     (cd "$out/native-build"; "$out/root/lib/ld-musl-x86_64.so.1" --library-path "$out/root/lib:$out/root/usr/lib" \
-        "$out/root/usr/bin/node" "$out/root/live_build.mjs" "$src") >"$out/build.expected"
+        "$out/root/usr/bin/node" "$out/root/live_build.mjs" "$src") >"$out/native-build.log"
+    grep '^phase ' "$out/native-build.log" >"$out/build.expected"
     for n in 32 128 1024; do
         (cd "$out/native-memory"; "$out/root/usr/bin/live_memory" "$n") >"$out/memory-$n.expected"
     done

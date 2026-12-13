@@ -493,10 +493,10 @@ def test(listener_path, measure_bytes=False, soak=False, workloads=False):
     # original writer or changing the offline size experiment.
     for mode in ("eager", "lazy", "eager", "lazy"):
         cases.append(([*node, "dense"], mode, [], False))
-    cases = [(program, mode, faults, recover, None) for program, mode, faults, recover in cases]
+    if workloads and not (measure_bytes or soak):
+        cases.clear()
+    cases = [(*case, None) for case in cases]
     if workloads:
-        if not (measure_bytes or soak):
-            cases.clear()
         programs = {"project": ["/usr/bin/python3", "-B", "/live_project.py", "/src"],
                     "build": ["/usr/bin/node", "/live_build.mjs", "/src"]}
         for n in (32, 128, 1024):
