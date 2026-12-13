@@ -70,6 +70,9 @@ def check_account(command, name, uid, gid):
     # installing the user's template. An empty home is not sufficient.
     for child in ("Desktop", "Library"):
         command(*user, "/bin/test", "-d", str(Path(home) / child))
+    # An empty search may return success even if mds died serving the request.
+    # The surrounding observation also checks its PID and launchd exit history.
+    command(*user, "/usr/bin/mdfind", "-onlyin", home, 'kMDItemFSName == "vmia-test-absent"')
     print(f"Verified {name} ({uid}:{gid}) and guest home {home}", flush=True)
 
 
@@ -97,6 +100,8 @@ def check(args):
     else:
         labels.extend([f"gui/{args.uid}/com.apple.Finder", f"gui/{args.uid}/com.apple.Dock.agent"])
 
+    if args.account:
+        labels.append("system/com.apple.metadata.mds")
     initial = {label: inspect(label) for label in labels}
     print("Initial services", initial, flush=True)
     if args.account:

@@ -190,6 +190,7 @@ tests/elf-runtime/fixtures/darwin_task_threads.* I
 tests/elf-runtime/fixtures/darwin_task_name.c I
 tests/elf-runtime/fixtures/darwin_cs_identity.* I
 tests/elf-runtime/fixtures/darwin_guarded_db.* I
+tests/elf-runtime/fixtures/darwin_thread_ids.c I
 tests/elf-runtime/fixtures/darwin_host_info.c I
 tests/elf-runtime/fixtures/darwin_channel_wake.c I
 tests/elf-runtime/fixtures/darwin_vault_owner.c I
@@ -1066,6 +1067,20 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin Mach host_info: passed on macOS and Shadow'
+        ids_upper=$out/I.thread-ids
+        if ! {
+            mkdir -p "$ids_upper" &&
+            xcrun clang -Wall -Wextra -Werror -Wno-deprecated-declarations -O2 \
+                "$runtime/../tests/elf-runtime/fixtures/darwin_thread_ids.c" -o "$ids_upper/thread-ids" &&
+            "$ids_upper/thread-ids" &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$ids_upper" --user 503:20 /thread-ids &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro --upper "$ids_upper" --user 0:0 /thread-ids --guest
+        } >"$out/I.thread-ids.log" 2>&1; then
+            tail -n 40 "$out/I.thread-ids.log"
+            fail I "Darwin per-thread IDs"
+            return
+        fi
+        printf '%s\n' '    Darwin thread IDs: unprivileged native and guest checks, restricted guest worker'
         channel_wake=$out/I.channel-wake
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_channel_wake.c" -o "$channel_wake" &&

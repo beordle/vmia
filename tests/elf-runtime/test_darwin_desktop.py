@@ -58,14 +58,22 @@ class DesktopTests(unittest.TestCase):
 
     def test_guest_home(self):
         record = "NFSHomeDirectory: /Users/Test User\nUniqueID: 502\nPrimaryGroupID: 20\n"
-        command = Mock(side_effect=["502\n", record, "502 Directory\n", "", "", "", ""])
+        command = Mock(side_effect=["502\n", record, "502 Directory\n", "", "", "", "", ""])
         with patch("builtins.print"):
             desktop.check_account(command, "vmuitest", 502, 20)
         self.assertEqual(command.call_args_list[2].args,
                          ("exec-darwin", "--user", "502:20", "/usr/bin/stat", "-f", "%u %HT", "/Users/Test User"))
-        self.assertEqual([call.args[-2] for call in command.call_args_list[3:]], ["-w", "-x", "-d", "-d"])
-        self.assertEqual(command.call_args_list[-2].args[-1], "/Users/Test User/Desktop")
-        self.assertEqual(command.call_args_list[-1].args[-1], "/Users/Test User/Library")
+        self.assertEqual([call.args[-2] for call in command.call_args_list[3:7]], ["-w", "-x", "-d", "-d"])
+        self.assertEqual(command.call_args_list[5].args[-1], "/Users/Test User/Desktop")
+        self.assertEqual(command.call_args_list[6].args[-1], "/Users/Test User/Library")
+        self.assertEqual(command.call_args_list[7].args,
+                         ("exec-darwin", "--user", "502:20", "/usr/bin/mdfind", "-onlyin",
+                          "/Users/Test User", 'kMDItemFSName == "vmia-test-absent"'))
+
+    def test_spotlight_crash_after_successful_search(self):
+        history = "(system/com.apple.metadata.mds [59]) <Notice>: exited due to exit(133), ran for 0ms"
+        with self.assertRaisesRegex(RuntimeError, r"metadata.mds exited due to exit\(133\)"):
+            desktop.check_service_exits(history, 503)
 
     def test_empty_home_after_template_failure(self):
         record = "UniqueID: 502\nPrimaryGroupID: 20\nNFSHomeDirectory: /Users/vmuitest\n"

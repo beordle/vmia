@@ -1697,6 +1697,40 @@ static int darwin_set_audit_info(KernelTask *task, uint64_t address, uint64_t le
     return 0;
 }
 
+static int darwin_thread_ids(KernelTask *task, int set, const uint64_t args[8]) {
+    DarwinAbiThread *thread = &task->darwin;
+    if (!set) {
+        if (!thread->has_thread_ids) return -LINUX_ESRCH;
+        uint32_t uid = kernel_cred_guest_id(task, KERNEL_UID_MAP, thread->thread_cred.uid);
+        uint32_t gid = kernel_cred_guest_id(task, KERNEL_GID_MAP, thread->thread_cred.gid);
+        const GuestMemory *memory = task->process->memory;
+        return guest_copy_out(memory, args[0], &uid, sizeof(uid)) ||
+               guest_copy_out(memory, args[1], &gid, sizeof(gid)) ? -LINUX_EFAULT : 0;
+    }
+    const uint32_t none = UINT32_MAX - 100; // KAUTH_UID_NONE
+    if ((uint32_t)args[0] == none) {
+        if (!thread->has_thread_ids) return -LINUX_EPERM;
+        thread->has_thread_ids = 0;
+        thread->thread_cred = (KernelCredentials){0};
+        return 0;
+    }
+    if (thread->has_thread_ids) return -LINUX_EPERM;
+    KernelCredentials cred = *kernel_task_cred(task);
+    uint32_t root = kernel_cred_canonical_id(task, KERNEL_UID_MAP, 0);
+    if (root == UINT32_MAX || cred.euid != root) return -LINUX_EPERM;
+    uint32_t uid = kernel_cred_canonical_id(task, KERNEL_UID_MAP, (uint32_t)args[0]);
+    uint32_t gid = kernel_cred_canonical_id(task, KERNEL_GID_MAP, (uint32_t)args[1]);
+    if (uid == UINT32_MAX || gid == UINT32_MAX) return -LINUX_EINVAL;
+    // Drop supplementary groups before dropping the ability to change them.
+    int error = kernel_cred_setgroups(&cred, &gid, 1);
+    if (!error) error = kernel_cred_setresgid(&cred, gid, gid, gid);
+    if (!error) error = kernel_cred_setresuid(&cred, uid, uid, uid, root);
+    if (error) return error;
+    thread->thread_cred = cred;
+    thread->has_thread_ids = 1;
+    return 0;
+}
+
 static int darwin_set_effective_id(KernelTask *task, KernelIdType type, uint32_t id) {
     uint32_t wanted = kernel_cred_canonical_id(task, type, id);
     if (wanted == UINT32_MAX) return -LINUX_EINVAL;
@@ -13015,6 +13049,18 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     GuestSyscall call = {0};
     memcpy(call.args, args, sizeof(call.args));
     GuestSyscallResult result = {.value = -LINUX_ENOSYS};
+    // Do not commit a thread-only identity to the whole process or lose it
+    // across a program replacement. These transitions require reverting first.
+    if (task->darwin.has_thread_ids) {
+        switch (number) {
+        case 23: case 80: case 126: case 127: case 181: case 182: case 183: case 243:
+            result.value = -LINUX_EPERM;
+            return result;
+        case 2: case 59: case 244:
+            result.value = -LINUX_ENOTSUP;
+            return result;
+        }
+    }
     int locked = darwin_syscall_needs_abi_lock(number);
     if (locked) {
         darwin_abi_lock_ensure(state);
@@ -13546,7 +13592,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 82: call.number = 154; break;         // setpgid
     case 151: call.number = 155; break;        // getpgid
     case 117: call.number = 165; break;        // getrusage
-    case 286: result.value = -LINUX_ENOENT; break; // gettid (pthread_getugid_np: no per-thread override)
+    case 285: case 286: result.value = darwin_thread_ids(task, number == 285, args); break;
     case 310: call.number = 156; break;        // getsid
     case 187: call.number = 83; break;         // fdatasync
     case 240:                                  // listxattr
@@ -14361,6 +14407,14 @@ static uint16_t darwin_snapshot_iokit_tag(uint16_t object) {
 void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *process) {
     if (!out || !process) return;
     const DarwinAbiState *st = &process->darwin;
+    // Version 2 stores only the process identity. Never restore a restricted
+    // worker with the process's potentially more privileged credentials.
+    for (const KernelTask *t = process->tasks; t; t = t->next_task) {
+        if (t->darwin.has_thread_ids) {
+            if (!out->error) out->error = -LINUX_ENOTSUP;
+            return;
+        }
+    }
     snapshot_begin(out, SNAPSHOT_DARWIN_PROCESS, SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(2));
     snapshot_put_u64(out, st->shared_cache_base);
     snapshot_put_u32(out, (uint32_t)st->platform_code);

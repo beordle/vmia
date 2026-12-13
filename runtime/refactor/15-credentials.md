@@ -319,3 +319,27 @@ table's header, whatever the restoring worker's `--user` says.
   their fallback (standard user, `EPERM` for another owner) is tested.
 - System V IPC objects check permissions (ipcperms) and `IPC_SET`/`IPC_RMID` ownership, but the
   arena of the macOS and Windows workers is the process's own.
+
+## 12. Darwin thread IDs
+
+Darwin calls 285 and 286 implement the guest side of `pthread_setugid_np` and
+`pthread_getugid_np`. A privileged guest worker can adopt one UID and one GID.
+Core maps the IDs, replaces the groups, then changes real, effective, saved and
+filesystem IDs in a private copy. The normal credential transitions drop capabilities.
+`kernel_task_cred` uses that copy for the calling thread, including file permission
+checks. No host identity changes. The process table and sibling threads keep the
+process credentials. Reverting with `KAUTH_UID_NONE` exposes the current process
+credentials again. A nested change or a revert without an override returns EPERM.
+The native unprivileged probe on macOS 26 returns ESRCH for a missing override.
+
+Check I compares the unprivileged case on macOS and Shadow. Only the disposable
+root guest exercises a restricted worker, a sibling, access to its own test file
+and restoration. The desktop account probe additionally runs a scoped Spotlight
+query and checks the service's original PID and exit history. A successful client
+exit alone does not establish that the service survived the query.
+
+Not covered here are `settid_with_pid`, process-wide ID changes, fork, spawn or
+exec by an overridden thread. The latter transitions are rejected while the
+override is active. Saving a snapshot in that interval returns ENOTSUP because
+version 2 cannot represent the restricted identity. Snapshot restore, privileged
+native calls, iOS and other host platforms were not tested.

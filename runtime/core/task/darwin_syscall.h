@@ -69,6 +69,9 @@ typedef struct {
     uint32_t trace_ring_pos;
     DarwinTraceEntry trace_ring[DARWIN_TRACE_RING];
     int abi_lock_held;
+    // pthread_setugid_np changes this thread's view, never the process credential.
+    uint8_t has_thread_ids;
+    KernelCredentials thread_cred;
     uint8_t cancel_state; // bit 0: canceled, bit 1: cancel disabled
 } DarwinAbiThread;
 
