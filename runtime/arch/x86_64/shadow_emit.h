@@ -8,6 +8,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 _Static_assert(X86_TABLE_BITS == 16, "translated code indexes the table with 16-bit movzx");
 
@@ -228,6 +229,27 @@ _Static_assert(offsetof(X86ThreadState, x87_env) == X86_X87_ENV, "X86_X87_ENV");
 // state itself need not have.
 static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
     return (unsigned char *)(((uintptr_t)state->xsave_buffer + 63) & ~(uintptr_t)63);
+}
+
+// A host signal or exception that interrupted the thread, whose CPU state the host resumes from
+// `fx` (its FXSAVE64-layout image of the x87 and SSE state, as the host kernel saved it): of a
+// guest of AMD's (X86ThreadState.x87_capture), FOP, FIP and FDP, which an AMD host's XSAVE does
+// not store while FSW.ES is clear (and the kernel's return loads from `fx`), are put back from the
+// thread state's image when `fx` has none and its x87 registers are the image's: no x87
+// instruction changed them since the thread entered translated code with that image, so its
+// pointers are still the image's (refactor/37-ir.md, 11.6). Async-signal-safe.
+static inline void x86_resume_x87_pointers(const X86ThreadState *state, void *fx) {
+    if (!state || !fx || !state->x87_capture) return;
+    const unsigned char *image = x86_xsave_area((X86ThreadState *)state);
+    unsigned char *live = (unsigned char *)fx;
+    static const unsigned char none[18];
+    uint64_t bv;
+    memcpy(&bv, image + 512, 8);
+    // FCW, FSW (ES clear: else the host's stored them), the abridged tag word and ST(0)..ST(7).
+    if (!(bv & 1) || live[2] & 0x80 || memcmp(live + 6, none, sizeof(none)) || memcmp(live, image, 5)) return;
+    for (unsigned i = 0; i < 8; ++i)
+        if (memcmp(live + 32 + 16 * i, image + 32 + 16 * i, 10)) return;
+    memcpy(live + 6, image + 6, 18); // FOP, FIP, FDP
 }
 
 typedef struct {

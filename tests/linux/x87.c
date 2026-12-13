@@ -10,7 +10,9 @@
 //   changed it;
 // - FNSTENV, FLDENV, FNSAVE, FRSTOR and FXSAVE, FXRSTOR keep the state across;
 // - FNSTENV after an FLDS: FIP is the FLDS's address on every CPU, and on AMD's FOP is its opcode,
-//   FDP its operand's address and FCS 0x33 (refactor/37-ir.md, 11.6).
+//   FDP its operand's address and FCS 0x33 (refactor/37-ir.md, 11.6); the same when a store
+//   between them writes the page of the code that runs (which the shadow engine watches: the
+//   store faults on the host, whose kernel's XSAVE drops an AMD CPU's pointers).
 // Prints PASSED, or what differs and exits 1.
 
 #define _GNU_SOURCE
@@ -19,6 +21,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <ucontext.h>
 
 static int failures;
@@ -240,11 +243,40 @@ static void pointers(void) {
     }
 }
 
+// The same with a store to the code's own page between FLDS and FNSTENV: flds [P+0x100];
+// mov [P+0x200], eax; fnstenv [P+0x300]; fstp st(0); ret, on a page P of its own, run three times
+// (each time the engine translates the page, watches it and takes the store's fault).
+static void pointers_after_store(void) {
+    static const unsigned char code[] = {0xd9, 0x05, 0xfa, 0x00, 0x00, 0x00,  // flds [rip + 0xfa]
+                                         0x89, 0x05, 0xf4, 0x01, 0x00, 0x00,  // mov [rip + 0x1f4], eax
+                                         0xd9, 0x35, 0xee, 0x02, 0x00, 0x00,  // fnstenv [rip + 0x2ee]
+                                         0xdd, 0xd8, 0xc3};                    // fstp st(0); ret
+    unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(page != MAP_FAILED, "mmap");
+    if (page == MAP_FAILED) return;
+    memcpy(page, code, sizeof(code));
+    memcpy(page + 0x100, &one_f, 4);
+    int amd = amd_cpu();
+    for (int round = 0; round < 3; ++round) {
+        __asm__ volatile("fninit\n\tcall *%0\n\tfninit" ::"r"(page) : "rax", "memory");
+        uint32_t fip, word, fdp;
+        memcpy(&fip, page + 0x300 + 12, 4), memcpy(&word, page + 0x300 + 16, 4), memcpy(&fdp, page + 0x300 + 20, 4);
+        uint32_t fop = word >> 16 & 0x7ff, want_fdp = (uint32_t)(uintptr_t)(page + 0x100);
+        CHECK(fip == (uint32_t)(uintptr_t)page, "round %d: fip %#x, flds at %p", round, fip, (void *)page);
+        if (amd) {
+            CHECK(fop == 0x105, "round %d: fop %#x", round, fop);
+            CHECK(fdp == want_fdp, "round %d: fdp %#x, expected %#x", round, fdp, want_fdp);
+        }
+    }
+    munmap(page, 4096);
+}
+
 int main(void) {
     arithmetic();
     exception();
     environments();
     pointers();
+    pointers_after_store();
     if (failures) return 1;
     printf("PASSED\n");
     return 0;

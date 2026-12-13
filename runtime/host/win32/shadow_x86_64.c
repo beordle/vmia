@@ -741,6 +741,10 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     CONTEXT *context = pointers->ContextRecord;
     WindowsThread *thread = windows_guest_active();
     GuestContext regs;
+    // An AMD CPU's x87 pointers, which the saved context may lack, for a guest of AMD's
+    // (x86_resume_x87_pointers). Compiled only: not run on Windows on an AMD CPU.
+    if (thread && (context->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT)
+        x86_resume_x87_pointers(&thread->engine->shadow, &context->FltSave);
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
         thread && thread->guest.task.process && thread->guest.task.process->memory &&
         lazy_access(thread->guest.task.process->memory, (uintptr_t)record->ExceptionInformation[1],

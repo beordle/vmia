@@ -12,10 +12,13 @@
 //   FDP (APM vol. 1, 6.3.5; measured: FLDS sets FOP 0x105 and FDP); Intel's FXSAVE stores them
 //   always, and FOP and FDP change only with an unmasked exception (FDP_EXCPTN_ONLY).
 // - Leaf 0 of CPUID: a named model shows its own vendor on the other vendor's host.
+// - The shadow engine's thread of an AMD guest: a host signal's image without the pointers (an
+//   AMD host's XSAVE) gets them back from the thread state's (x86_resume_x87_pointers).
 
 #include "abi/cpu_model.h"
 #include "abi/signal_layout.h"
 #include "arch/x86_64/cpu_state.h"
+#include "arch/x86_64/shadow_emit.h"
 #include "arch/x86_64/sse.h"
 #include "arch/x86_64/x87.h"
 #include "check.h"
@@ -218,6 +221,56 @@ static void check_x87(void) {
     }
 }
 
+// ---- The shadow engine's x87 pointers across a host signal ------------------------------------
+
+static X86ThreadState thread; // large: not on the stack
+
+static void check_resume(void) {
+    unsigned char *image = x86_xsave_area(&thread);
+    memset(image, 0, 576);
+    uint16_t fcw = 0x37f, fsw = 0x2800, fop = 0x305;
+    uint64_t fip = UINT64_C(0x200100ab), fdp = UINT64_C(0x34001008), bv = 3;
+    memcpy(image, &fcw, 2), memcpy(image + 2, &fsw, 2), image[4] = 0xe0, memcpy(image + FOP, &fop, 2);
+    memcpy(image + FIP, &fip, 8), memcpy(image + FDP, &fdp, 8), memcpy(image + 512, &bv, 8);
+    memset(image + 32 + 16 * 5, 0x41, 10); // ST(5)..ST(7) hold values
+    memset(image + 32 + 16 * 6, 0x42, 10);
+    memset(image + 32 + 16 * 7, 0x43, 10);
+    unsigned char fx[512];
+    // What an AMD host's kernel saves: the same registers, no pointers.
+#define HOST_IMAGE() (memcpy(fx, image, 512), memset(fx + FOP, 0, 18))
+    thread.x87_capture = 0; // an Intel guest: as the host saved it
+    HOST_IMAGE();
+    x86_resume_x87_pointers(&thread, fx);
+    CHECK(ld(fx + FIP, 8) == 0);
+    thread.x87_capture = 1;
+    HOST_IMAGE();
+    x86_resume_x87_pointers(&thread, fx);
+    CHECK(ld(fx + FIP, 8) == fip && ld(fx + FDP, 8) == fdp && ld(fx + FOP, 2) == fop);
+    // An x87 instruction ran since the thread entered with the image (ST(0) changed): unknown.
+    HOST_IMAGE();
+    fx[32] ^= 1;
+    x86_resume_x87_pointers(&thread, fx);
+    CHECK(ld(fx + FIP, 8) == 0);
+    // ES set: the host stored them itself (here 0, kept).
+    HOST_IMAGE();
+    fx[2] |= 0x80;
+    x86_resume_x87_pointers(&thread, fx);
+    CHECK(ld(fx + FIP, 8) == 0);
+    // The host's image has pointers (an Intel host's): kept.
+    HOST_IMAGE();
+    uint64_t other = 0x1234;
+    memcpy(fx + FIP, &other, 8);
+    x86_resume_x87_pointers(&thread, fx);
+    CHECK(ld(fx + FIP, 8) == other && ld(fx + FDP, 8) == 0);
+    // The x87 state initial in the thread state's image (XSTATE_BV bit 0 clear): nothing to give.
+    bv = 2;
+    memcpy(image + 512, &bv, 8);
+    HOST_IMAGE();
+    x86_resume_x87_pointers(&thread, fx);
+    CHECK(ld(fx + FIP, 8) == 0);
+#undef HOST_IMAGE
+}
+
 // ---- Signal frames and CPUID ---------------------------------------------------------------------
 
 static void check_model(void) {
@@ -254,6 +307,7 @@ int main(void) {
     check_dpp();
     check_x87();
     check_model();
+    check_resume();
     printf("vendor rules: %s\n", check_failures ? "FAILED" : "ok");
     return check_failures != 0;
 }
