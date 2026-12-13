@@ -8,6 +8,8 @@
 //   compat            every case
 //   compat CASE...    only those
 //   compat list       the cases' names
+//   compat bcd-table  DAA, DAS, AAA, AAS, AAM and AAD over all their inputs, one line each: what the
+//                     bcd case hashes, for working out a CPU's undefined flags
 
 #define _GNU_SOURCE
 #include <signal.h>
@@ -27,6 +29,9 @@ uint64_t compat_saved[8];
 uint32_t compat_arg; // the case's argument, which 32-bit code reads at its absolute address
 uint32_t compat_table[4];
 uint8_t compat_buffer[256];
+// The bcd case: AX and FLAGS after each of the inputs (bcd_input).
+enum { BCD_INPUTS = 8192 };
+uint32_t compat_bcd_out[BCD_INPUTS];
 
 __asm__(
     ".text\n"
@@ -149,6 +154,41 @@ __asm__(
     " movl $42, 1(%ebx)\n call *%ebx\n add %esi, %eax\n"
     " ljmp $0x33, $compat_back\n"
 
+    // The x87's selectors as FNSTENV stores them: FDS after an operand through CS (an override), SS
+    // (an ESP base), DS and ES (an override), a byte each in EAX, and FCS in compat_table+8.
+    // Intel's are 0 (CPUID's FPU CS and FPU DS deprecated), AMD's the segments.
+    "c32_x87_selectors:\n"
+    " fninit\n movl $0, compat_table\n movl $0, compat_table+4\n"
+    " fldl %cs:compat_table\n fnstenv compat_buffer\n mov compat_buffer+24, %eax\n shl $8, %eax\n"
+    " push $0\n push $0\n fldl (%esp)\n add $8, %esp\n fnstenv compat_buffer\n or compat_buffer+24, %al\n shl $8, %eax\n"
+    " fldl compat_table\n fnstenv compat_buffer\n or compat_buffer+24, %al\n shl $8, %eax\n"
+    " fldl %es:compat_table\n fnstenv compat_buffer\n or compat_buffer+24, %al\n"
+    " movzwl compat_buffer+16, %ecx\n mov %ecx, compat_table+8\n fninit\n"
+    " ljmp $0x33, $compat_back\n"
+
+    // DAA, DAS, AAA, AAS, AAM or AAD (the routine at compat_arg: the instruction and RET) on each
+    // input i (bcd_input): AL i's low byte; CF its bit 8, AF bit 9; SF, ZF, PF and OF all set with
+    // bit 10; AH 0, 0x7f, 0x80 or 0xff by bits 11 and 12. AX and FLAGS after it go to
+    // compat_bcd_out[i].
+    "c32_bcd:\n"
+    " mov compat_arg, %ebx\n mov $compat_bcd_out, %edi\n xor %esi, %esi\n"
+    "1: mov %esi, %eax\n mov %esi, %edx\n shr $11, %edx\n and $3, %edx\n movb c32_bcd_ah(%edx), %ah\n"
+    " mov $2, %edx\n test $0x100, %esi\n jz 2f\n or $1, %edx\n"
+    "2: test $0x200, %esi\n jz 3f\n or $0x10, %edx\n"
+    "3: test $0x400, %esi\n jz 4f\n or $0x8c4, %edx\n"
+    "4: push %edx\n popf\n call *%ebx\n pushf\n pop %edx\n"
+    " mov %ax, (%edi)\n mov %dx, 2(%edi)\n add $4, %edi\n inc %esi\n cmp $8192, %esi\n jb 1b\n"
+    " ljmp $0x33, $compat_back\n"
+    "c32_bcd_ah: .byte 0x00, 0x7f, 0x80, 0xff\n"
+    "c32_daa: daa\n ret\n"
+    "c32_das: das\n ret\n"
+    "c32_aaa: aaa\n ret\n"
+    "c32_aas: aas\n ret\n"
+    "c32_aam: aam\n ret\n"
+    "c32_aad: aad\n ret\n"
+    "c32_aam_c8: aam $0xc8\n ret\n"
+    "c32_aad_12: aad $0x12\n ret\n"
+
     // 32-bit code that calls 64-bit code and back (Wine's system calls go so): a far call to 0x33,
     // where the 64-bit code returns with a 32-bit far return.
     "c32_call64:\n"
@@ -167,7 +207,9 @@ __asm__(
     ".code64\n");
 
 extern char c32_arith[], c32_stack[], c32_indirect[], c32_string[], c32_legacy[], c32_float[], c32_loop[],
-    c32_fs[], c32_fault[], c32_fault_at[], c32_fault_resume[], c32_smc[], c32_call64[], c32_far_mem[];
+    c32_fs[], c32_fault[], c32_fault_at[], c32_fault_resume[], c32_smc[], c32_call64[], c32_far_mem[],
+    c32_x87_selectors[], c32_bcd[], c32_daa[], c32_das[], c32_aaa[], c32_aas[], c32_aam[], c32_aad[],
+    c32_aam_c8[], c32_aad_12[];
 
 static uint32_t stack_top;
 
@@ -238,12 +280,53 @@ static void case_smc(void) {
 static const struct {
     const char *name;
     const char *fn;
+} bcd_ops[] = {
+    {"daa", c32_daa}, {"das", c32_das}, {"aaa", c32_aaa}, {"aas", c32_aas},
+    {"aam", c32_aam}, {"aad", c32_aad}, {"aam_c8", c32_aam_c8}, {"aad_12", c32_aad_12},
+};
+
+// Each of the instructions over all its inputs: a hash of AX and of FLAGS' arithmetic flags after
+// each, which tells a CPU's undefined flags apart (the SDM leaves OF undefined after DAA and DAS;
+// OF, SF, ZF and PF after AAA and AAS; OF, AF and CF after AAM and AAD).
+static void case_x87_selectors(void) {
+    uint32_t fds = run32(c32_x87_selectors);
+    printf("x87_selectors fds %08x fcs %04x\n", fds, compat_table[2]);
+}
+
+static void case_bcd(void) {
+    for (size_t op = 0; op < sizeof(bcd_ops) / sizeof(bcd_ops[0]); ++op) {
+        compat_arg = (uint32_t)(uintptr_t)bcd_ops[op].fn;
+        run32(c32_bcd);
+        uint64_t hash = UINT64_C(0xcbf29ce484222325);
+        for (size_t i = 0; i < BCD_INPUTS; ++i) {
+            hash = (hash ^ (compat_bcd_out[i] & 0x08d5ffffu)) * UINT64_C(0x100000001b3);
+        }
+        printf("bcd %s %016llx\n", bcd_ops[op].name, (unsigned long long)hash);
+    }
+}
+
+// The bcd case's results themselves: per instruction, one line of each input's AX and arithmetic
+// flags (8 hex digits), in the order of the inputs.
+static void bcd_table(void) {
+    for (size_t op = 0; op < sizeof(bcd_ops) / sizeof(bcd_ops[0]); ++op) {
+        compat_arg = (uint32_t)(uintptr_t)bcd_ops[op].fn;
+        run32(c32_bcd);
+        printf("%s", bcd_ops[op].name);
+        for (size_t i = 0; i < BCD_INPUTS; ++i) printf(" %08x", compat_bcd_out[i] & 0x08d5ffffu);
+        printf("\n");
+    }
+}
+
+static const struct {
+    const char *name;
+    const char *fn;
     void (*run)(void);
 } cases[] = {
     {"arith", c32_arith, NULL},     {"stack", c32_stack, NULL},   {"indirect", c32_indirect, NULL},
     {"string", c32_string, NULL},   {"legacy", c32_legacy, NULL}, {"float", c32_float, NULL},
     {"loop", c32_loop, NULL},       {"fs", NULL, case_fs},        {"fault", NULL, case_fault},
     {"smc", NULL, case_smc},        {"call64", c32_call64, NULL}, {"far_mem", c32_far_mem, NULL},
+    {"x87_selectors", NULL, case_x87_selectors}, {"bcd", NULL, case_bcd},
 };
 
 static void run_case(size_t i) {
@@ -265,6 +348,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     stack_top = (uint32_t)(uintptr_t)stack + (1 << 16) - 256;
+    if (argc > 1 && !strcmp(argv[1], "bcd-table")) {
+        bcd_table();
+        return 0;
+    }
     for (size_t i = 0; i < count; ++i) {
         int wanted = argc == 1;
         for (int a = 1; a < argc; ++a) wanted |= !strcmp(argv[a], cases[i].name);

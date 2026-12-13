@@ -17,6 +17,7 @@
 
 #include "abi/cpu_model.h"
 #include "abi/signal_layout.h"
+#include "arch/x86_64/bcd.h"
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/shadow_emit.h"
 #include "arch/x86_64/sse.h"
@@ -289,6 +290,48 @@ static void check_resume(void) {
 #undef HOST_IMAGE
 }
 
+// ---- DAA, DAS, AAA, AAS, AAM, AAD (arch/x86_64/bcd.h) ------------------------------------------------
+
+// Over tests/linux/compat.c's inputs (case bcd: AL, CF, AF, the other arithmetic flags all clear
+// or all set, AH 0, 0x7f, 0x80 or 0xff), the hash of AX and the arithmetic flags after each, as
+// that case hashes them: against what the case printed natively on a Xeon (Intel) and on the CI's
+// EPYC 9754 (AMD, Zen 4c) (refactor/37-ir.md, 11.6).
+static void check_bcd(void) {
+    static const struct {
+        uint8_t op, imm;
+        uint64_t intel, amd;
+    } ops[] = {
+        {0x27, 0, UINT64_C(0x40297e78441efb25), UINT64_C(0x7265c50f341efb25)},    // DAA
+        {0x2f, 0, UINT64_C(0x7559439499ca4925), UINT64_C(0x8fed7d7989ca4925)},    // DAS
+        {0x37, 0, UINT64_C(0xf6846f11eafd5325), UINT64_C(0x304fa81d65655325)},    // AAA
+        {0x3f, 0, UINT64_C(0xe9deba5b507c2b25), UINT64_C(0x86210c78c0d42b25)},    // AAS
+        {0xd4, 10, UINT64_C(0xac645bb7eb15f925), UINT64_C(0xac645bb7eb15f925)},   // AAM
+        {0xd5, 10, UINT64_C(0xb891f36950bb3325), UINT64_C(0xb891f36950bb3325)},   // AAD
+        {0xd4, 0xc8, UINT64_C(0x29707455939cd725), UINT64_C(0x29707455939cd725)}, // AAM 0xc8
+        {0xd5, 0x12, UINT64_C(0xd7844e792a8bb325), UINT64_C(0xd7844e792a8bb325)}, // AAD 0x12
+    };
+    static const uint8_t ahs[4] = {0x00, 0x7f, 0x80, 0xff};
+    for (size_t k = 0; k < sizeof ops / sizeof ops[0]; ++k)
+        for (int amd = 0; amd < 2; ++amd) {
+            uint64_t hash = UINT64_C(0xcbf29ce484222325);
+            for (uint32_t i = 0; i < 8192; ++i) {
+                uint16_t ax = (uint16_t)(ahs[(i >> 11) & 3] << 8 | (i & 0xff));
+                uint32_t flags = 0x202 | (i & 0x100 ? X86_BCD_CF : 0) | (i & 0x200 ? X86_BCD_AF : 0) |
+                                 (i & 0x400 ? X86_BCD_SF | X86_BCD_ZF | X86_BCD_PF | X86_BCD_OF : 0);
+                CHECK(x86_bcd(ops[k].op, ops[k].imm, amd, &ax, &flags) == 0);
+                hash = (hash ^ (ax | (flags & X86_BCD_FLAGS) << 16)) * UINT64_C(0x100000001b3);
+            }
+            if (hash != (amd ? ops[k].amd : ops[k].intel)) {
+                fprintf(stderr, "bcd %02x/%02x %s: %016llx\n", ops[k].op, ops[k].imm, amd ? "amd" : "intel",
+                        (unsigned long long)hash);
+                ++check_failures;
+            }
+        }
+    uint16_t ax = 0x1234;
+    uint32_t flags = 0x202;
+    CHECK(x86_bcd(0xd4, 0, 0, &ax, &flags) == -1 && ax == 0x1234 && flags == 0x202); // AAM 0: #DE
+}
+
 // ---- Signal frames and CPUID ---------------------------------------------------------------------
 
 static void check_model(void) {
@@ -326,6 +369,7 @@ int main(void) {
     check_x87();
     check_model();
     check_resume();
+    check_bcd();
     printf("vendor rules: %s\n", check_failures ? "FAILED" : "ok");
     return check_failures != 0;
 }

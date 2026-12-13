@@ -32,6 +32,7 @@
 #include "x86_64_internal.h"
 #include "../../core/guest.h"
 #include "../../core/linux_errno.h"
+#include "../../arch/x86_64/bcd.h"
 #include "../../arch/x86_64/compat.h"
 #include "../../abi/guest_abi.h"
 
@@ -469,16 +470,18 @@ static int guest_amd(const X86ThreadState *state) {
 
 // The selectors of the x87 pointers of a guest of AMD's, which FNSTENV, FNSAVE and 32-bit code's
 // FXSAVE store (APM vol. 1, 6.3.5): FCS the code segment of the last non-control x87 instruction,
-// FDS the data segment of the last with a memory operand. The engine keeps neither (64-bit mode's
-// images have none, and the CPU's are the translation's): FCS is the guest's CS, FDS its DS (no
-// segment override or SS-based operand counted), each 0 where its pointer is (FNINIT's)
-// (refactor/37-ir.md, 11.6). Intel's guests have theirs as the CPU stores them.
+// FDS the data segment of the last with a memory operand. 64-bit mode's images have neither, and
+// the CPU's are the translation's: FCS is the guest's CS; FDS the selector of the segment register
+// translated code noted for that operand (X86_X87_NOTE_FDS: an override, SS for an EBP or ESP
+// base), else, after FLDENV, FRSTOR or XRSTOR, the guest's DS; each 0 where its pointer is
+// (FNINIT's) (refactor/37-ir.md, 11.6). Intel's guests have theirs as the CPU stores them.
 static void amd_x87_selectors(const X86ThreadState *state, uint16_t *fcs, uint16_t *fds) {
     const unsigned char *image = x86_xsave_area((X86ThreadState *)state);
     uint64_t fip, fdp;
     memcpy(&fip, image + 8, 8), memcpy(&fdp, image + 16, 8);
     *fcs = fip ? state->segment_selectors[1] : 0;
-    *fds = fdp ? state->segment_selectors[3] : 0;
+    unsigned segment = state->x87_note[X86_X87_NOTE_FDS];
+    *fds = fdp ? state->segment_selectors[segment && segment <= 6 ? segment - 1 : 3] : 0;
 }
 
 // An AMD host's XSAVE does not store FOP, FIP and FDP while FSW.ES is clear, which its XRSTOR
@@ -520,6 +523,7 @@ static void load_extended(X86ThreadState *state, const void *area, uint64_t load
     uint64_t area_bv;
     memcpy(&area_bv, (const unsigned char *)area + 512, 8);
     if (load & area_bv & 1) keep_x87_pointers(state, saved, area, rex_w);
+    if (load & 1) state->x87_note[X86_X87_NOTE_FDS] = 0; // FDS: the guest's DS (amd_x87_selectors)
 }
 
 static void restore_extended_state(Insn *insn) {
@@ -686,59 +690,20 @@ static void set_flag(X86ThreadState *state, uint64_t flag, int on) {
     state->saved_rflags = on ? state->saved_rflags | flag : state->saved_rflags & ~flag;
 }
 
-// SF, ZF and PF of an 8-bit result.
-static void result_flags8(X86ThreadState *state, uint8_t value) {
-    set_flag(state, FLAG_SF, value & 0x80u);
-    set_flag(state, FLAG_ZF, !value);
-    set_flag(state, FLAG_PF, !(__builtin_popcount(value) & 1));
-}
-
-static uint8_t get_al(const X86ThreadState *s) { return (uint8_t)s->saved_rax; }
-static uint8_t get_ah(const X86ThreadState *s) { return (uint8_t)(s->saved_rax >> 8); }
 static void set_al(X86ThreadState *s, uint8_t v) { s->saved_rax = (s->saved_rax & ~UINT64_C(0xff)) | v; }
-static void set_ah(X86ThreadState *s, uint8_t v) { s->saved_rax = (s->saved_rax & ~UINT64_C(0xff00)) | (uint64_t)v << 8; }
 
-// DAA (27), DAS (2F), AAA (37), AAS (3F), as the SDM's pseudocode has them. The flags the SDM
-// leaves undefined are what the CPU gives them (measured exhaustively on Intel, against Linux's
-// compatibility mode): DAA and DAS clear OF; AAA and AAS clear OF and set SF, ZF and PF by the
-// AL they leave.
-static void decimal_adjust(X86ThreadState *state, uint8_t op) {
-    set_flag(state, FLAG_OF, 0);
-    uint8_t al = get_al(state), old_al = al;
-    int cf = (int)(state->saved_rflags & FLAG_CF), af = (state->saved_rflags & FLAG_AF) != 0;
-    if (op == 0x27 || op == 0x2f) {
-        int sub = op == 0x2f, new_cf = 0;
-        if ((al & 0x0fu) > 9 || af) {
-            al = (uint8_t)(sub ? al - 6 : al + 6);
-            new_cf = cf || (sub ? old_al < 6 : old_al > 0xf9);
-            af = 1;
-        } else {
-            af = 0;
-        }
-        if (old_al > 0x99 || cf) {
-            al = (uint8_t)(sub ? al - 0x60 : al + 0x60);
-            new_cf = 1;
-        }
-        set_al(state, al);
-        set_flag(state, FLAG_CF, new_cf);
-        set_flag(state, FLAG_AF, af);
-        result_flags8(state, al);
+// DAA, DAS, AAA, AAS, AAM and AAD, as the guest's vendor's CPU does them (arch/x86_64/bcd.h).
+static void decimal_adjust(Insn *insn, uint8_t op, uint8_t imm) {
+    X86ThreadState *state = insn->state;
+    uint16_t ax = (uint16_t)state->saved_rax;
+    uint32_t flags = (uint32_t)state->saved_rflags;
+    if (x86_bcd(op, imm, guest_amd(state), &ax, &flags)) {
+        raise_at(insn, 8, 1, insn->rip, 0); // AAM 0: #DE, SIGFPE, FPE_INTDIV
         return;
     }
-    int sub = op == 0x3f;
-    if ((al & 0x0fu) > 9 || af) {
-        uint16_t ax = (uint16_t)state->saved_rax;
-        ax = (uint16_t)(sub ? ax - 6 : ax + 6);
-        uint8_t ah = (uint8_t)((ax >> 8) + (sub ? -1 : 1));
-        state->saved_rax = (state->saved_rax & ~UINT64_C(0xffff)) | ((uint64_t)ah << 8) | (ax & 0x0fu);
-        af = cf = 1;
-    } else {
-        set_al(state, al & 0x0fu);
-        af = cf = 0;
-    }
-    set_flag(state, FLAG_AF, af);
-    set_flag(state, FLAG_CF, cf);
-    result_flags8(state, get_al(state));
+    state->saved_rax = (state->saved_rax & ~UINT64_C(0xffff)) | ax;
+    state->saved_rflags = (state->saved_rflags & ~(uint64_t)X86_BCD_FLAGS) | (flags & X86_BCD_FLAGS);
+    state->saved_rip = insn->next;
 }
 
 // PUSH of a segment register with a 32-bit operand: ESP moves by 4, and the selector is written
@@ -895,36 +860,9 @@ static void compat_instruction(Insn *insn) {
         state->saved_rip = insn->next;
         return;
     }
-    case 0x27: case 0x2f: case 0x37: case 0x3f:
-        decimal_adjust(state, op);
-        state->saved_rip = insn->next;
+    case 0x27: case 0x2f: case 0x37: case 0x3f: case 0xd4: case 0xd5:
+        decimal_adjust(insn, op, d->imm_size ? insn->raw[d->imm_pos] : 0);
         return;
-    case 0xd4: { // AAM imm8
-        uint8_t base = insn->raw[d->imm_pos], al = get_al(state);
-        if (!base) {
-            raise_at(insn, 8, 1, insn->rip, 0); // #DE: SIGFPE, FPE_INTDIV
-            return;
-        }
-        set_ah(state, al / base);
-        set_al(state, al % base);
-        result_flags8(state, get_al(state));
-        set_flag(state, FLAG_CF, 0); // undefined in the SDM: the CPU clears them
-        set_flag(state, FLAG_AF, 0);
-        set_flag(state, FLAG_OF, 0);
-        state->saved_rip = insn->next;
-        return;
-    }
-    case 0xd5: { // AAD imm8: the CPU adds AH * imm8 to AL, and CF, AF and OF are that addition's
-        uint8_t low = get_al(state), product = (uint8_t)(get_ah(state) * insn->raw[d->imm_pos]);
-        uint8_t al = (uint8_t)(low + product);
-        state->saved_rax = (state->saved_rax & ~UINT64_C(0xffff)) | al;
-        result_flags8(state, al);
-        set_flag(state, FLAG_CF, low + product > 0xff);
-        set_flag(state, FLAG_AF, (low ^ product ^ al) & 0x10u);
-        set_flag(state, FLAG_OF, ~(low ^ product) & (low ^ al) & 0x80u);
-        state->saved_rip = insn->next;
-        return;
-    }
     case 0xd6: // SALC
         set_al(state, state->saved_rflags & FLAG_CF ? 0xff : 0);
         state->saved_rip = insn->next;

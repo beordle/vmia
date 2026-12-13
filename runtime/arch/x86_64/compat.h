@@ -61,4 +61,11 @@ X86CompatKind x86_compat_kind(const X86Decoded *d);
 // Returns 0, or -1 when it has none (not plain).
 int x86_compat_lower(const unsigned char *raw, const X86Decoded *d, unsigned char out[16], X86Decoded *lowered);
 
+// Whether an AMD CPU refuses the plain 32-bit instruction `d` (#UD) where Intel's runs it: VEX.W1
+// VPEXTRD and VPINSRD (VPEXTRQ and VPINSRQ, 64-bit mode's alone), whose W Intel's ignores outside
+// 64-bit mode. Measured on Zen 4c through compat_fuzz; the other W1 forms whose W widens a general
+// register (VMOVD, VCVTSI2SD, the BMI instructions, RORX) it runs as W0, as Intel's do. EVEX's
+// forms are not measured (refactor/37-ir.md, 11.6).
+int x86_compat_invalid_on_amd(const X86Decoded *d);
+
 #endif

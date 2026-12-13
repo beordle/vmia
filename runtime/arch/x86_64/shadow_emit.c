@@ -1109,6 +1109,35 @@ static void emit_store_imm32(X86Emit *e, unsigned base, int32_t disp, uint32_t i
     eu32(e, imm);
 }
 
+// mov word ptr [base + disp32], imm16
+static void emit_store_imm16(X86Emit *e, unsigned base, int32_t disp, uint16_t imm) {
+    eb(e, 0x66u);
+    if (base >= 8) eb(e, 0x41u);
+    eb(e, 0xc7u);
+    eb(e, (uint8_t)(0x80u | (base & 7u)));
+    if ((base & 7u) == 4) eb(e, 0x24u);
+    eu32(e, (uint32_t)disp);
+    eb(e, (uint8_t)imm), eb(e, (uint8_t)(imm >> 8));
+}
+
+// The segment register (ES 0, CS 1, SS 2, DS 3, FS 4, GS 5) a 32-bit or 64-bit memory operand of
+// the guest's instruction `d` at `raw` goes through: the last segment override among its prefixes,
+// else SS for an EBP or ESP base, else DS.
+static unsigned operand_segment(const unsigned char *raw, const X86Decoded *d) {
+    int segment = -1;
+    for (size_t i = 0; i < d->prefix_end; ++i) {
+        static const int8_t of[8] = {0, 1, 2, 3, -1, -1, -1, -1};
+        uint8_t b = raw[i];
+        if (b == 0x26u || b == 0x2eu || b == 0x36u || b == 0x3eu) segment = of[(b >> 3) & 3u];
+        else if (b == 0x64u || b == 0x65u) segment = 4 + (b & 1u);
+    }
+    if (segment >= 0) return (unsigned)segment;
+    unsigned mod = d->modrm >> 6, base = d->has_sib ? d->sib & 7u : d->modrm & 7u;
+    if (base == 4 && d->has_sib) return 2;           // ESP
+    if (base == 5 && mod != 0 && !d->is_rip_rel) return 2; // EBP (mod 00 has no base)
+    return 3;
+}
+
 // mov byte ptr [base + disp32], imm8
 static void emit_store_imm8(X86Emit *e, unsigned base, int32_t disp, uint8_t imm) {
     if (base >= 8) eb(e, 0x41u);
@@ -1119,19 +1148,20 @@ static void emit_store_imm8(X86Emit *e, unsigned base, int32_t disp, uint8_t imm
     eb(e, imm);
 }
 
-// A guest of AMD's (X86TranslateRequest.x87_note), after an x87 instruction (changes_x87_pointers)
+// A guest of AMD's (X86TranslateRequest.vendor_amd), after an x87 instruction (changes_x87_pointers)
 // at `guest_rip` whose guest encoding is `guest` (its opcode and ModRM make FOP; `d` and `raw` are
 // the instruction as translated): the pointers it leaves, the guest's, go into the thread state's
 // x87_note (shadow_abi.h, X86_X87_NOTE_*), where a host signal's frame finds them
 // (x86_resume_x87_pointers), since an AMD host's kernel saves none while FSW.ES is clear and
 // sigreturn loads the frame's. FIP and FOP are constants; FDP, of a memory operand, its address
-// (LEA of the operand: x87 instructions change no general register). FNINIT's are 0. FLDENV,
+// (LEA of the operand: x87 instructions change no general register), and its segment register
+// (operand_segment, as the guest encodes it: FDS). FNINIT's are 0. FLDENV,
 // FRSTOR and FXRSTOR load theirs from memory: FNSTENV reads them back from the CPU (FLDCW then
 // restores the control word it masked, and nothing it unmasks is pending at the time), which
 // costs more, for instructions that are rare. Nothing here changes RFLAGS; the scratch registers
 // wait as emit_scratch_save keeps them. The rest of a guest's x87 instructions cost a few moves.
-static void emit_x87_note(X86Emit *e, const unsigned char *raw, const X86Decoded *d, const X86Decoded *guest,
-                          uint64_t guest_rip, uint64_t guest_next) {
+static void emit_x87_note(X86Emit *e, const unsigned char *raw, const X86Decoded *d, const unsigned char *guest_raw,
+                          const X86Decoded *guest, uint64_t guest_rip, uint64_t guest_next) {
     uint32_t avoid = named_gprs(d);
     unsigned tmp = pick_free_tmp(avoid, 1);
     unsigned tmp2 = pick_free_tmp(avoid | 1u << tmp, 1);
@@ -1162,7 +1192,7 @@ static void emit_x87_note(X86Emit *e, const unsigned char *raw, const X86Decoded
         eb(e, 0x66u), eb(e, (uint8_t)(0x40u | ((tmp2 >> 3) << 2) | (tmp >> 3))), eb(e, 0x89u);
         eb(e, (uint8_t)(0x80u | (tmp2 & 7u) << 3 | (tmp & 7u))), eu32(e, (uint32_t)(note + X86_X87_NOTE_FOP));
         emit_store_imm8(e, tmp, note + X86_X87_NOTE_FIP_SET, 1);
-        emit_store_imm8(e, tmp, note + X86_X87_NOTE_FDP_SET, 1);
+        emit_store_imm16(e, tmp, note + X86_X87_NOTE_FDP_SET, 1); // and FDS unknown
     } else {
         uint64_t fip = fninit ? 0 : guest_rip;
         uint32_t fop = fninit ? 0 : (uint32_t)((guest->opcode & 7u) << 8 | guest->modrm);
@@ -1175,10 +1205,10 @@ static void emit_x87_note(X86Emit *e, const unsigned char *raw, const X86Decoded
             uint64_t fdp = fninit ? 0 : guest_next + (uint64_t)(int64_t)disp;
             emit_store_imm32(e, tmp, note + X86_X87_NOTE_FDP, (uint32_t)fdp);
             emit_store_imm32(e, tmp, note + X86_X87_NOTE_FDP + 4, (uint32_t)(fdp >> 32));
-            emit_store_imm8(e, tmp, note + X86_X87_NOTE_FDP_SET, 1);
+            emit_store_imm16(e, tmp, note + X86_X87_NOTE_FDP_SET, (uint16_t)(fninit ? 1 : (operand_segment(guest_raw, guest) + 1) << 8 | 1));
         } else if (mem) {
             emit_mem_disp32(e, 0x89u, tmp2, tmp, note + X86_X87_NOTE_FDP);
-            emit_store_imm8(e, tmp, note + X86_X87_NOTE_FDP_SET, 1);
+            emit_store_imm16(e, tmp, note + X86_X87_NOTE_FDP_SET, (uint16_t)((operand_segment(guest_raw, guest) + 1) << 8 | 1));
         }
     }
     emit_scratch_restore2(e, &s);
@@ -2186,7 +2216,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .position_independent = req->position_independent,
         .window_slot = req->window_slot,
         .frames_on_stack = req->frames_on_stack,
-        .x87_note = req->x87_note,
+        .vendor_amd = req->vendor_amd,
         .overflow = 0,
         .inline_site = {.narrow = req->guest_rip < X86_INLINE_NARROW_LIMIT},
         .fixups = req->fixups,
@@ -2250,7 +2280,8 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         if (req->boundaries)
             req->boundaries[boundary_count++] = (X86InsnBoundary){(uint16_t)pos, (uint16_t)e.len};
         const unsigned char *raw = req->bytes + pos;
-        const X86Decoded guest_d = d; // as the guest encodes it (FOP: emit_x87_note)
+        const X86Decoded guest_d = d; // as the guest encodes it (FOP and FDS: emit_x87_note)
+        const unsigned char *guest_raw = raw;
         e.guest_offset = (uint16_t)pos;
         uint64_t g_rip = guest_start + pos;
         uint64_t g_next = e.compat ? (uint32_t)(g_rip + d.len) : g_rip + d.len;
@@ -2285,6 +2316,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             }
             X86CompatKind kind = x86_compat_kind(&d);
             X86Decoded lowered_d;
+            if (kind == X86_COMPAT_PLAIN && e.vendor_amd && x86_compat_invalid_on_amd(&d)) kind = X86_COMPAT_INVALID;
             if (kind == X86_COMPAT_PLAIN && x86_compat_lower(raw, &d, lowered, &lowered_d)) kind = X86_COMPAT_INVALID;
             if (kind != X86_COMPAT_PLAIN) {
                 // What the guest's CPU lacks raises SIGILL here as below (1c): VZEROUPPER without
@@ -2523,7 +2555,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
 
         // 8. Every other instruction (emit_plain).
         emit_plain(&e, raw, &d, g_next);
-        if (e.x87_note && changes_x87_pointers(&d)) emit_x87_note(&e, raw, &d, &guest_d, g_rip, g_next);
+        if (e.vendor_amd && changes_x87_pointers(&d)) emit_x87_note(&e, raw, &d, guest_raw, &guest_d, g_rip, g_next);
     }
 
     if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){(uint16_t)pos, (uint16_t)e.len};
