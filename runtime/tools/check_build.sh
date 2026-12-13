@@ -931,6 +931,8 @@ check_I() {
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$volume_test" --bulk-ids &&
             xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations "$runtime/../tests/elf-runtime/fixtures/darwin_iokit_child.c" \
                 -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/I.iokit" &&
+            "$out/I.iokit" --registry &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --registry &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --storage &&
             volume_upper=$(mktemp -d "$out/volume-upper.XXXXXX") &&
             mkdir -p "$volume_upper/System" "$volume_upper/Users/vmia/Desktop" &&

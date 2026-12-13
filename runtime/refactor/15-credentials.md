@@ -364,3 +364,27 @@ Check I exercises the parser using synthetic events. The live check depends
 on the macOS log formats and a single setup operation in the observation
 window. Concurrent account changes, different OS releases, missing failure
 messages and successful login have not been validated.
+
+## 14. Darwin account provider discovery
+
+The launch events of AppleCredentialManagerDaemon on macOS 26 use a string
+`IOPropertyExistsMatch` alongside the provider class. Decode this selector in
+the binary matching dictionary. Check the named property directly on each
+candidate in the instance registry, subject to the caller's property policy.
+The value and type do not matter. Matching a service, obtaining an iterator,
+registering for matching notifications and matching a property table share
+this predicate. Array selectors and later publication events remain unsupported.
+
+Check I runs `darwin_iokit_child.c --registry` on native macOS and Shadow.
+It checks present and absent properties against both the global registry and
+specific entries. The full guest IOKit smoke also checks a restricted property.
+The separate `--account-services` diagnostic checks for AppleKeyStore and
+AppleCredentialManager under IOResources. It reports physical SEP and virtual
+platform presence separately. These checks only inspect the registry. No user
+clients are opened by either mode.
+
+A running user-space daemon cannot supply the missing kernel provider by
+itself. This change does not implement a key store, run kernel extensions or
+forward requests to host security services. On this machine the native
+diagnostic passed and the guest was missing both providers. No successful
+account login or other macOS version was tested.

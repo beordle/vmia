@@ -8871,19 +8871,23 @@ static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_
     return DARWIN_KERN_INVALID_ADDRESS;
 }
 
-static int darwin_iokit_matching_entries(const DarwinHost *darwin, const uint8_t *bytes, uint32_t length,
+static int darwin_iokit_matching_entries(KernelTask *task, const uint8_t *bytes, uint32_t length,
                                          int flat_properties, uint32_t *matches) {
-    (void)darwin;
     DarwinIOMatch match;
     if (!darwin_iokit_match(bytes, length, &match, flat_properties)) return 0;
     *matches = 0;
     if (match.unmatched) return 1;
+    const KernelDarwinDevices *devices = task->process->instance ? task->process->instance->darwin_devices : NULL;
+    if (*match.property_exists && kernel_ptable_darwin_sandbox_iokit_property(
+            kernel_cred_table(task->process), task->process->pid, match.property_exists)) return 1;
     for (unsigned object = IO_PLATFORM; object < IO_REGISTRY_END; ++object) {
         const DarwinRegistryEntry *entry = &darwin_io_registry[object];
         if (match.entry_id && ((UINT64_C(1) << 32) | (uint64_t)object) != match.entry_id) continue;
         if (*match.provider_class && !darwin_iokit_conforms(object, match.provider_class)) continue;
         if (*match.name && strcmp(match.name, entry->name)) continue;
         DarwinIOProperty dynamic_prop = {0};
+        if (*match.property_exists && !darwin_iokit_find_property(devices, object, match.property_exists, &dynamic_prop))
+            continue;
         if (*match.resource && (object != IO_RESOURCES || !darwin_iokit_find_property(NULL, object, match.resource, &dynamic_prop))) continue;
         int props_ok = 1;
         for (uint32_t p = 0; p < match.prop_count; ++p) {
@@ -8910,7 +8914,7 @@ static int darwin_iokit_matching_entries(const DarwinHost *darwin, const uint8_t
     return 1;
 }
 
-static int darwin_iokit_matching_notification(KernelTask *task, const DarwinHost *darwin, uint64_t address, uint32_t capacity,
+static int darwin_iokit_matching_notification(KernelTask *task, uint64_t address, uint32_t capacity,
                                             DarwinMachHeader header, const uint8_t *args, size_t size) {
     typedef struct {
         DarwinMachHeader header;
@@ -8943,7 +8947,7 @@ static int darwin_iokit_matching_notification(KernelTask *task, const DarwinHost
     const int is_terminate = !strcmp(kind, "IOServiceTerminate") || !strcmp(kind, "IOServiceWillTerminate");
     if ((!is_terminate && strcmp(kind, "IOServiceFirstMatch") && strcmp(kind, "IOServiceMatched") &&
          strcmp(kind, "IOServicePublish") && strcmp(kind, "IOServiceFirstPublish")) ||
-        !darwin_iokit_matching_entries(darwin, args + 4, match_size, 0, &matches))
+        !darwin_iokit_matching_entries(task, args + 4, match_size, 0, &matches))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
     if (is_terminate) matches = 0;
     // A fixed registry has only the initially matched services to drain.
@@ -9425,7 +9429,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
     if (id == DARWIN_IO_SERVICE_OPEN_EXTENDED)
         return darwin_iokit_open(task, darwin, address, sent, capacity, header, object, request);
     if (id == DARWIN_IO_ADD_MATCH_NOTIFICATION_BIN && object == IO_MAIN)
-        return darwin_iokit_matching_notification(task, darwin, address, capacity, header, request, sent);
+        return darwin_iokit_matching_notification(task, address, capacity, header, request, sent);
     if (id == DARWIN_IO_ADD_INTEREST_NOTIFICATION_64 && object >= IO_REGISTRY_ROOT && object < IO_REGISTRY_END)
         return darwin_iokit_interest_notification(task, address, capacity, header, request, sent);
     if (id == DARWIN_IO_CONNECT_ASYNC_METHOD &&
@@ -9611,7 +9615,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             memcpy(&count, args, 4);
             if (count <= DARWIN_IO_INBAND_MAX && ((count + 3) & ~3u) == arg_size - 4) {
                 uint32_t matches;
-                if (!darwin_iokit_matching_entries(darwin, args + 4, count, 0, &matches)) status = DARWIN_IO_RETURN_UNSUPPORTED;
+                if (!darwin_iokit_matching_entries(task, args + 4, count, 0, &matches)) status = DARWIN_IO_RETURN_UNSUPPORTED;
                 else {
                     if (id == DARWIN_IO_MATCH_SERVICE_BIN && matches)
                         return darwin_iokit_port_reply(task, darwin, address, capacity, header, darwin_iokit_first_entry(matches), 0);
@@ -9695,7 +9699,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             memcpy(&count, args, 4);
             if (count <= DARWIN_IO_INBAND_MAX && ((count + 3) & ~3u) == arg_size - 4) {
                 uint32_t matches = 0;
-                if (!darwin_iokit_matching_entries(darwin, args + 4, count, 1, &matches))
+                if (!darwin_iokit_matching_entries(task, args + 4, count, 1, &matches))
                     status = DARWIN_IO_RETURN_UNSUPPORTED;
                 else {
                     uint32_t matched = (matches & IO_ENTRY_BIT(object)) ? 1u : 0u;

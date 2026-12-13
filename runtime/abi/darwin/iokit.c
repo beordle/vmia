@@ -430,6 +430,7 @@ int darwin_iokit_match(const uint8_t *bytes, size_t size, DarwinIOMatch *match, 
         char *output = NULL;
         if (!strcmp(key, "IOProviderClass")) output = match->provider_class;
         else if (!strcmp(key, "IOResourceMatch")) output = match->resource;
+        else if (!strcmp(key, "IOPropertyExistsMatch")) output = match->property_exists;
         else if (!strcmp(key, "IONameMatch")) output = match->name;
         if (!output) {
             // IOBSDNameMatching emits a top-level BSD Name property, without

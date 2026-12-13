@@ -49,6 +49,10 @@ static int verify_registry_and_audit_policy(io_registry_entry_t platform, io_reg
     int exposed = CFDictionaryContainsKey(all, CFSTR("model"));
     CFRelease(all);
     if (exposed) return 1;
+    CFMutableDictionaryRef query = IOServiceMatching("IOPlatformExpertDevice");
+    if (!query) return 1;
+    CFDictionarySetValue(query, CFSTR("IOPropertyExistsMatch"), CFSTR("model"));
+    if (IOServiceGetMatchingService(kIOMainPortDefault, query)) return 1;
     CFTypeRef allowed = IORegistryEntryCreateCFProperty(resources, CFSTR("IOKit"), NULL, 0);
     if (!allowed) return 1;
     CFRelease(allowed);
@@ -585,11 +589,58 @@ static int verify_storage(mach_port_t main_port) {
     return !same || provider_error;
 }
 
+// A launch event can select a service by property presence, without
+// specifying a value. Check the registry and the per-service predicate.
+static int check_property_exists(mach_port_t port, const char *class_name, CFStringRef key) {
+    io_service_t service = IOServiceGetMatchingService(port, IOServiceMatching(class_name));
+    if (!service) return 1;
+    int error = 0;
+    for (int present = 0; present <= 1 && !error; ++present) {
+        CFMutableDictionaryRef query = IOServiceMatching(class_name);
+        if (!query) { error = 1; break; }
+        CFDictionarySetValue(query, CFSTR("IOPropertyExistsMatch"), present ? key : CFSTR("VMIAAbsentProperty"));
+        boolean_t matches = 0;
+        kern_return_t kr = IOServiceMatchPropertyTable(service, query, &matches);
+        io_service_t found = IOServiceGetMatchingService(port, query);
+        error = kr || !!matches != present || !!found != present;
+        if (found) IOObjectRelease(found);
+    }
+    IOObjectRelease(service);
+    if (error) fprintf(stderr, "Incorrect IOPropertyExistsMatch for %s\n", class_name);
+    return error;
+}
+
+// Report only registry topology. Do not open a user client or request
+// any key material. The virtual platform need not have a physical SEP.
+static int check_account_services(mach_port_t port) {
+    const char *classes[] = {"AppleKeyStore", "AppleCredentialManager", "AppleSEPManager",
+                             "AppleVirtualPlatformARMPE"};
+    int missing = 0;
+    for (unsigned i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
+        io_service_t service = IOServiceGetMatchingService(port, IOServiceMatching(classes[i]));
+        io_registry_entry_t parent = IO_OBJECT_NULL;
+        int resources = service && !IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) &&
+                        IOObjectConformsTo(parent, "IOResources");
+        printf("%s present=%d parent_IOResources=%d\n", classes[i], !!service, resources);
+        if (i < 2 && !resources) missing = 1;
+        if (parent) IOObjectRelease(parent);
+        if (service) IOObjectRelease(service);
+    }
+    if (missing) fputs("Missing account providers under IOResources\n", stderr);
+    return missing;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "framebuffer-observer")) return verify_virtual_display(argv[0], 1);
     if (argc == 3 && !strcmp(argv[1], "surface-receiver")) return surface_receiver(atoi(argv[2]));
     mach_port_t main_port;
     if (IOMainPort(MACH_PORT_NULL, &main_port) || !main_port) return 1;
+    if (argc == 2 && (!strcmp(argv[1], "--registry") || !strcmp(argv[1], "--account-services"))) {
+        int error = check_property_exists(main_port, "IOResources", CFSTR("IOKit"));
+        error |= check_property_exists(main_port, "IOPlatformExpertDevice", CFSTR("model"));
+        if (!strcmp(argv[1], "--account-services")) error |= check_account_services(main_port);
+        return mach_port_deallocate(mach_task_self(), main_port) || error;
+    }
     if (verify_lifs_registry(main_port)) return 62;
     if (verify_lifs_client(main_port)) {
         fputs("LiveFS client registration failed\n", stderr);

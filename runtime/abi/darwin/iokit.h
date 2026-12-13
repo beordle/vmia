@@ -46,6 +46,7 @@ typedef struct {
 typedef struct {
     char provider_class[DARWIN_IO_NAME_MAX];
     char resource[DARWIN_IO_NAME_MAX];
+    char property_exists[DARWIN_IO_NAME_MAX];
     char name[DARWIN_IO_NAME_MAX];
     DarwinIOPropMatch props[DARWIN_IO_PROP_MATCH_MAX];
     uint32_t prop_count;
