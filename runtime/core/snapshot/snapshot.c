@@ -1431,7 +1431,7 @@ static int put_memory_regions(KernelSnapshotSave *save, SnapshotWriter *out, con
     return 0;
 }
 
-// The default policy assigns only stack/PC/TLS neighbourhoods to tier 0.
+// The default policy assigns only its explicit hot ranges to tier 0.
 // An entire region outside them belongs to exactly one other tier. Avoid
 // querying the host for untouched pages (potentially a broker round trip)
 // and scanning the region again on passes that cannot emit anything.

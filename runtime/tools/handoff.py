@@ -464,7 +464,7 @@ def pinned(target):
 @contextlib.contextmanager
 def prepare(args, endpoint, instance, path, pack):
     # Warm the actual receiver, including its authenticated transport and
-    # immutable pack handle. No source has been contacted yet on a new move.
+    # immutable pack handle. The source has not been asked to freeze yet.
     cmd = [endpoint, "receive"] if endpoint else restore(args, instance, path)
     with child(cmd) as target:
         if endpoint:
