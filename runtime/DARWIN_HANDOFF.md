@@ -335,6 +335,70 @@ WindowServer 崩溃。另用普通文本检查“其他”用户名字段，简�
 `test_darwin_desktop.py` 的 14 个用例通过。主目录模板检查在同一来宾中拒绝了
 上一轮留下的空目录，接受了完整的新主目录。
 
+#### Spotlight 启动、用户请求与跨进程唤醒（2026-12-13，macOS 26.0.1）
+
+本轮依次在三个完整系统里开启来宾 `/Support/mds` 的进程跟踪。
+
+1. `ad3821022` 用空写入层启动，77 秒内 mds 以 1 退出 7 次。退出前的
+   Mach 消息 200 返回 46。mds 请求的是容量 12 的 HOST_BASIC_INFO，
+   随后读取 max_mem。原生探针成功，旧 Shadow 返回 46。
+2. 补齐 host_info 后另用空写入层启动，mds 保持 PID 59。来宾 sysadminctl
+   自行返回 0，UID 502 的目录记录、主目录和模板检查通过。没有移出或重启服务。
+   lsd 主线程的 95 个样本中，63 个含 FileIDTree，8 个含日志流转发。
+   来宾启动约 150 秒后发起的 Finder 路径检查耗时约 368 秒，根卷及 6 个辅助卷
+   全部通过。约 12 分钟时显示登录界面。首次登录检查通过 30 秒观察。
+   提交登录后 authorizationhost 启动，但没有 gui/502。随后第二个临时账户
+   也正常建好，选择“其他”并切为美式键盘，界面上的用户名和输入长度都符合预期。
+   提交后同样回到输入框，未出现 gui/503。opendirectoryd 保持 PID 74。
+3. 第二次启动约 13 分钟时，mds 因 BRK 退出 133。来宾新用户重复执行下列只读查询，
+   同一指令再次停止。mdfind 本身仍返回 0。两次停止前 `__settid` 都返回 -38。
+   第三次启动使用第二次停机后的写入层副本，重新收集 launchd 日志。ColorSync
+   的一个缓存文件无读权限，DumpPanic 的一个目录的扩展属性未复制。加入线程身份后，
+   PID 113 的 mds 成功为 UID 503、502、503、501 依次切换并恢复身份。
+   来宾新建的 UID 504 也通过目录、属主、可写、模板检查与同一查询。
+
+```sh
+"$vm" exec-darwin "$control" --user 503:20 /usr/bin/mdfind -onlyin /Users/vmwindow 'kMDItemFSName == "vmia-test-absent"'
+"$vm" exec-darwin "$control" /bin/launchctl print system/com.apple.metadata.mds
+```
+
+`darwin_desktop.py --account` 已加上用户查询、mds 启动次数、PID 与历史异常退出检查。
+原有的 Finder 与 Dock 检查仍要求 gui/UID。键盘报告发送失败现在会使 CLI 报错，
+但队列接收的报告不保证窗口已处理。没有证据证明初次登录失败是丢键导致的。
+
+独立 Shadow 跨进程测试还有一次 PID 不一致。临时计时构建里，父进程的进程号为
+50735，唤醒槽仍属于 PID 1。该轮入队中位数约 0.12 微秒，重新获取 ABI 锁约
+0.12 至 0.17 微秒。从发布消息到等待返回，中继路径约 17.54 微秒，直接等待约
+4.17 微秒。计时包含调度和并发开销，各项不能直接相加。修复启动重绑定后，
+无插桩的独立 Mach 跨进程往返从 47.35 降至 21.95 微秒。完整系统的首进程
+不经历该 PID 变更。交替测试方法见 `refactor/06-hosts.md`。
+
+第三次启动使用 `648c76f08` 的运行时代码。09:40:47 用户界面可用，
+WindowServer 577、opendirectoryd 127、loginwindow 351、SecurityAgent 2794
+和 mds 113 的 30 秒登录检查通过。选择 UID 504 的 Session Test，使用美式键盘，
+确认密码框掩码数量与这次临时输入长度一致后，于 09:42:02 提交一次正常登录。
+来宾 `log show` 无法打开本地日志库。另用来宾 `log stream` 做限时观察，只保留
+诊断关键字和状态码。09:42:04 opendirectoryd 报告 Authentication failure，
+09:42:06 authorizationhost 报告 PAM 错误 9（PAM_AUTH_ERR），SecurityAgent 报告
+-14090（eDSAuthFailed）。这些状态不能进一步区分输入、建用户时的数据写入或
+认证服务内部的错误。没有修改认证策略。登录之前后台的 user/504 已存在，
+提交后仍不能查询 gui/504。桌面检查现会分别检查两个域，避免混淆 Finder 缺失
+和未建立图形会话。此次没有观察到登录后的 Finder 或 Dock。
+
+09:42:29 才以 UID 504 独立启动 Finder，约 09:43:47 走过
+`_LSCopyServerStore` 的等待。在同一来宾、同一 UID 下另跑 DesktopServices
+路径探针，根卷和 6 个辅助卷全部通过。FinderSync 反复报告 FileProvider 连接
+错误 4099，停机前已超过 2900 条。约 130 秒内未复现 Finder 崩溃，
+09:44:39 主动停机，Finder 返回 137，监督进程退出 0。停机前 mds、
+opendirectoryd 和 WindowServer 仍各只启动过一次。其他进程有独立异常，
+包括 universalaccessd 退出 133，尚未建立与登录失败的因果关系。
+
+本轮通过 macOS 构建、host_info 和线程身份探针、Mach、mach-platform、
+共享内存、IOKit、跨进程 IPC 与通道唤醒、键盘鼠标队列以及 17 项桌面判定测试。
+未跑完整检查 I、Linux 全套、快照或其他平台。后续应在同一次临时用户创建
+和登录期间，分别检查账户设置操作的返回状态和登录服务的失败阶段。
+仍需成功建立 gui/UID，观察 Finder 与 Dock 的服务 PID，并通过 open 打开用户目录。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。

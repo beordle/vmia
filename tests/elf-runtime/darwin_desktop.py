@@ -86,7 +86,23 @@ def check(args):
         return result.stdout
 
     def inspect(label):
-        return service_pid(command("exec-darwin", "/bin/launchctl", "print", label), label)
+        try:
+            return service_pid(command("exec-darwin", "/bin/launchctl", "print", label), label)
+        except RuntimeError as error:
+            if not label.startswith("gui/"):
+                raise
+            # A background user domain can exist before the first graphical login.
+            # Query the domains separately because launchctl may return 125 for both
+            # a missing domain and a failed service lookup.
+            for domain in (f"gui/{args.uid}", f"user/{args.uid}"):
+                try:
+                    command("exec-darwin", "/bin/launchctl", "print", domain)
+                except RuntimeError:
+                    continue
+                if domain.startswith("gui/"):
+                    raise RuntimeError(f"{domain} is available but {label} failed inspection\n{error}") from error
+                raise RuntimeError(f"Only {domain} is available. Could not inspect gui/{args.uid}\n{error}") from error
+            raise
 
     if not args.control.is_socket():
         raise RuntimeError("Expected a live guest control socket")

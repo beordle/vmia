@@ -94,7 +94,7 @@ class DesktopTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 desktop.check_frame(f"frame serial=1 1280x720 stride=5120 nonblack={pixels}")
 
-    def run_probe(self, second_finder=23, open_status=0, gui_status=0, stage="desktop"):
+    def run_probe(self, second_finder=23, open_status=0, gui_status=0, stage="desktop", domains=()):
         args = SimpleNamespace(vm="vmia", control=Path("control"), upper=Path("upper"), stage=stage,
                                uid=501, gid=20, account=None, folder="/Users/vmia", timeout=2, observe=1, frame=Path("frame"))
         pids = iter([1, 2, 7, 17] * 2 if stage == "login" else [1, 2, 7, 23, 24, 1, 2, 7, second_finder, 24])
@@ -104,6 +104,8 @@ class DesktopTests(unittest.TestCase):
             calls.append(cmd)
             if gui_status and "gui/501/com.apple.Finder" in cmd:
                 return subprocess.CompletedProcess(cmd, gui_status, "Could not print domain")
+            if cmd[-1] in ("gui/501", "user/501"):
+                return subprocess.CompletedProcess(cmd, 0 if cmd[-1] in domains else 125, "")
             if "/usr/bin/open" in cmd:
                 return subprocess.CompletedProcess(cmd, open_status, "")
             if cmd[1] == "trace-darwin":
@@ -128,6 +130,14 @@ class DesktopTests(unittest.TestCase):
     def test_missing_gui_domain(self):
         with self.assertRaisesRegex(RuntimeError, "gui/501/com.apple.Finder exited 125"):
             self.run_probe(gui_status=125)
+
+    def test_background_user_does_not_count_as_login(self):
+        with self.assertRaisesRegex(RuntimeError, "Only user/501 is available"):
+            self.run_probe(gui_status=125, domains=("user/501",))
+
+    def test_gui_without_finder(self):
+        with self.assertRaisesRegex(RuntimeError, "gui/501 is available but gui/501/com.apple.Finder"):
+            self.run_probe(gui_status=125, domains=("user/501", "gui/501"))
 
     def test_login_probe(self):
         calls = self.run_probe(stage="login")
