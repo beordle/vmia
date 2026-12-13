@@ -754,10 +754,12 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
 void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status);
 // Stops signal delivery before tearing down a process's files. It is not yet waitable.
 void kernel_ptable_begin_exit(KernelProcessTable *table, int32_t pid);
-// A signal's default action ends process `pid` (core/task/guest_thread.h, kernel_thread_die): its
+// A signal's default action ends process `pid` (core/task/sys_signal.c's default_action,
+// core/task/guest_thread.h's kernel_thread_die): its
 // wait status is that signal's, with the core dump bit the table decides (kernel_ptable_exit), when
 // its host process goes. The host process need not die of the signal itself: a host may not let
 // it (a caged Linux worker on a kernel without PIDFD_SELF_THREAD cannot signal itself, and exits).
+// Takes no lock (it may run in a host signal handler).
 void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal);
 // Save a host CPU sample before the worker exits, without publishing its wait status.
 void kernel_ptable_exit_usage(KernelProcessTable *table, int32_t pid, uint64_t user_ns, uint64_t system_ns);

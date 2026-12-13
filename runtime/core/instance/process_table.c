@@ -2474,7 +2474,10 @@ int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32
     for (size_t i = 0; i < count; ++i) {
         KernelPidRecord *process = live_process(table->records, exiting[i].pid);
         if (process && process->identity == exiting[i].identity && (process->flags & KERNEL_PID_HOST_GONE))
-            end_process(table, process, process->fatal_signal ? (int32_t)process->fatal_signal : status, &notices);
+            {
+            uint32_t fatal = __atomic_load_n(&process->fatal_signal, __ATOMIC_ACQUIRE);
+            end_process(table, process, fatal ? (int32_t)fatal : status, &notices);
+        }
     }
     unlock(table);
     deliver(table, &notices);
@@ -2596,10 +2599,18 @@ void kernel_ptable_begin_exit(KernelProcessTable *table, int32_t pid) {
 }
 
 void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal) {
-    lock(table);
-    KernelPidRecord *record = live_process(table->records, pid);
-    if (record && !(record->flags & KERNEL_PID_HOST_GONE)) record->fatal_signal = (uint32_t)signal & 0x7f;
-    unlock(table);
+    // No lock, as kernel_ptable_work: the record stays in its slot while its process lives, and
+    // this may run in a host signal handler that interrupted the lock's holder.
+    KernelPidRecord *records = table->records->records;
+    unsigned used = used_slots(table->records);
+    for (unsigned index = 0; index < used; ++index) {
+        KernelPidRecord *record = &records[probe(pid, index, used)];
+        if (__atomic_load_n(&record->id, __ATOMIC_RELAXED) == pid &&
+            __atomic_load_n(&record->state, __ATOMIC_RELAXED) != KERNEL_PID_FREE) {
+            __atomic_store_n(&record->fatal_signal, (uint32_t)signal & 0x7f, __ATOMIC_RELEASE);
+            return;
+        }
+    }
 }
 
 void kernel_ptable_exit_usage(KernelProcessTable *table, int32_t pid, uint64_t user_ns, uint64_t system_ns) {

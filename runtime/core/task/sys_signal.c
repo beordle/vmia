@@ -342,8 +342,13 @@ static void default_action(KernelProcess *process, int signal) {
     if (ignored_by_default(signal) || group_exiting(process)) return;
     if (!stops_by_default(signal)) kernel_process_robust_exit(process);
     if (!stops_by_default(signal) && kernel_vfork_active(process)) kernel_vfork_kill(process, signal);
-    else if (stops_by_default(signal) || !process->host->proc->end_alone || !process->host->proc->end_alone(process, signal))
+    else if (stops_by_default(signal) || !process->host->proc->end_alone || !process->host->proc->end_alone(process, signal)) {
+        // The kernel's verdict before the host's act, which may not be a death by the signal
+        // (kernel_ptable_dying).
+        KernelProcessTable *table = stops_by_default(signal) ? NULL : kernel_process_table(process);
+        if (table) kernel_ptable_dying(table, process->pid, signal);
         process->host->proc->default_action(signal);
+    }
 }
 
 void kernel_process_end_request(KernelProcess *process, int32_t status) {
