@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/futex.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -16,13 +17,18 @@ int main(int argc, char **argv) {
         printf("%d\n", getpid());
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--exit-137")) return 137;
+    if (argc == 2 && !strcmp(argv[1], "--self-kill")) {
+        kill(getpid(), SIGKILL);
+        return 1;
+    }
     int word = 0;
     struct timespec limit = {.tv_sec = 2};
     puts("waiting");
     fflush(stdout);
     if (argc == 2 && !strcmp(argv[1], "--supervised")) {
-        // The test closes its pipe after the launcher exits. A worker
-        // surviving a killed supervisor must not outlive the test.
+        // Hold the guest until supervisor loss. EOF also lets a failed
+        // test release the fixture without a second signal.
         char byte;
         return read(STDIN_FILENO, &byte, 1) != 0;
     }

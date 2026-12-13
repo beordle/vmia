@@ -1,4 +1,5 @@
 #include "instance_jobs.h"
+#include "instance_record.h"
 #include "gpu_ipc.h"
 #include "host_abilities.h"
 #include "../posix/ipc.h"
@@ -559,6 +560,16 @@ void instance_jobs_reap(InstanceJobs *instance) {
             if (ready[i].filter == EVFILT_PROC) {
                 InstanceExitWatch *watch = ready[i].udata;
                 if (watch && (ready[i].fflags & NOTE_EXITSTATUS)) record_exit(watch, &ready[i]);
+                // Only the supervisor's direct children request detail. Keep
+                // these optional hints separate from the authoritative wait.
+                if (!watch && instance->history && (ready[i].fflags & NOTE_EXIT_DETAIL)) {
+                    unsigned bits = (unsigned)ready[i].data & NOTE_EXIT_DETAIL_MASK;
+                    unsigned cause = bits & NOTE_EXIT_MEMORY ? REC_HOST_MEMORY :
+                                     bits & NOTE_EXIT_CSERROR ? REC_HOST_CODE_SIGNATURE :
+                                     bits & NOTE_EXIT_DECRYPTFAIL ? REC_HOST_DECRYPT : REC_HOST_UNSPECIFIED;
+                    instance_record(instance->history, REC_EXIT_DETAIL, cause, getpid(),
+                                    (pid_t)ready[i].ident, 0, 0, 0);
+                }
                 int32_t guest = kernel_ptable_pid_of_host(&instance->table, (int64_t)ready[i].ident);
                 if (guest) jobs_exit(instance, guest);
             }
@@ -580,7 +591,14 @@ static int register_process(InstanceJobs *instance, pid_t host, int32_t guest, i
     struct kevent change;
     EV_SET(&change, (uintptr_t)host, EVFILT_PROC, EV_ADD | EV_ONESHOT,
            NOTE_EXIT | (watch ? NOTE_EXITSTATUS : 0), 0, watch);
-    if (!kevent(instance->events, &change, 1, NULL, 0, NULL)) {
+    int detail = !watch && instance->history && !instance->history->filter_tid;
+    if (detail) change.fflags |= NOTE_EXIT_DETAIL | NOTE_EXITSTATUS;
+    int result = kevent(instance->events, &change, 1, NULL, 0, NULL);
+    if (result && detail) {
+        change.fflags = NOTE_EXIT;
+        result = kevent(instance->events, &change, 1, NULL, 0, NULL);
+    }
+    if (!result) {
         if (watch) {
             *watch = (InstanceExitWatch){.next = instance->exit_watches, .pid = guest, .host = host,
                                          .identity = identity, .started = started};

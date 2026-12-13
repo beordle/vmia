@@ -38,7 +38,8 @@ static const char *const kinds[REC_COUNT] = {
     "binder.notice_queue", "mach.send", "mach.receive", "mach.wait", "workqueue.dispatch", "mach.route",
     "memory.psi", "memory.oom_adj", "power.acquire", "power.release", "power.stats", "resource.limit", "sched.slice", "sched.wake", "memory.map", "sched.execution", "memory.vma",
     "mach.wake", "mach.locked",
-    "instance.member_start", "instance.member_exit", "instance.stop", "instance.terminate", "instance.supervisor_exit"
+    "instance.member_start", "instance.member_exit", "instance.stop", "instance.terminate", "instance.supervisor_exit",
+    "instance.worker_end", "instance.exit_detail"
 };
 
 static const char *pool_name(unsigned id) {
@@ -108,10 +109,11 @@ static int match(const Query *q, const RecordEvent *e) {
 }
 
 static const char *host_cause(const RecordEvent *event) {
-    if (event->kind < REC_MEMBER_START || event->kind > REC_SUPERVISOR_EXIT) return NULL;
+    if (event->kind < REC_MEMBER_START || event->kind > REC_EXIT_DETAIL) return NULL;
     static const char *const causes[] = {
         "started", "exited", "signaled", "dumped", "wait_error", "control", "cleanup", "interrupt",
-        "error", "boot_end", "kill_group"
+        "error", "boot_end", "kill_group", "supervisor_lost", "lifetime_error", "guest_end", "guest_signal",
+        "unspecified", "memory", "code_signature", "decrypt"
     };
     return event->code < sizeof(causes) / sizeof(*causes) ? causes[event->code] : "unknown";
 }

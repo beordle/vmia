@@ -1,6 +1,6 @@
 #include "instance.h"
 #include "host/posix/record_file.h"
-#include "core/instance/record_ring.h"
+#include "instance_record.h"
 #include "../posix/ipc.h"
 #include "checkpoint_channel.h"
 #include "instance_control.h"
@@ -76,17 +76,10 @@ static void interrupt(int signal, siginfo_t *info, void *context) {
 // The launcher can observe supervisor death even when no child can write.
 // Neither observer needs a guest thread slot.
 static void observe(KernelRecording *log, RecordKind kind, pid_t member, unsigned cause, int signal, int result) {
-    if (!log || log->filter_tid) return;
+    if (!log) return;
     int launcher = kind == REC_SUPERVISOR_EXIT;
-    pid_t observer = getpid();
-    RecordEvent event = {.kind = kind, .identity = UINT64_MAX, .number = -1,
-                         .time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), .code = cause, .result = result,
-                         .host = {.observer = observer, .supervisor = launcher ? member : observer,
-                                  .member = launcher ? 0 : member, .signal = signal,
-                                  .sender = cause == REC_HOST_INTERRUPT ? interrupt_sender : 0}};
-    strcpy(event.comm, launcher ? "launcher" : "supervisor");
-    TaskRecording writer = {.log = log};
-    record_emit(&writer, &event);
+    instance_record(log, kind, cause, launcher ? member : getpid(), launcher ? 0 : member,
+                    signal, cause == REC_HOST_INTERRUPT ? interrupt_sender : 0, result);
 }
 
 static void observe_wait(KernelRecording *log, RecordKind kind, pid_t pid, int status, int error) {

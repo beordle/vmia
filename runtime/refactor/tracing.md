@@ -35,6 +35,8 @@ macOS 启动器、监督进程和 worker 使用同一个环形缓冲区和时钟
 | `instance.member_exit` | 监督进程观察到的退出。正常退出时 `result` 是退出值，因信号退出时看 `host_signal`。 |
 | `instance.stop` | `control` 为控制请求，`cleanup` 为启动器收尾，`interrupt` 为监督进程收到中断，`error` 为服务错误，`boot_end` 为启动成员结束。 |
 | `instance.terminate` | 监督进程向进程组发出终止信号的结果。0 表示请求成功，负值是宿主 errno 的相反数。 |
+| `instance.worker_end` | worker 观察到的退出路径。客体收尾为 `guest_end`，进入默认终止信号处理为 `guest_signal`，监督端关闭为 `supervisor_lost`，生命周期套接字异常为 `lifetime_error`。 |
+| `instance.exit_detail` | macOS 为直接子进程报告的可选退出信息。原因有 `memory`、`code_signature`、`decrypt`，`unspecified` 表示没有具体提示。 |
 | `instance.supervisor_exit` | 启动器用 `waitpid` 回收私有监督进程。目标是 `supervisor_pid`，`member_pid` 为 0。正常退出看 `result`，信号退出看 `host_signal`，`wait_error` 的 `result` 为负 errno。 |
 
 先出现 `control`，随后终止进程组并收到信号 9 的退出状态，即使启动器返回 137，也可以是正常停机。
@@ -44,7 +46,13 @@ macOS 独立监督进程还在子进程退出队列上注册 SIGTERM 和 SIGINT�
 这条路径只知道信号编号。启用或关闭录制不影响停机行为。线程内服务不注册这两项。
 若 `instance.supervisor_exit` 显示 `cause=signaled`、`host_signal=9`，说明监督进程因 SIGKILL 退出。
 这条记录来自父进程，时间是观察到退出状态的时刻。即使没有 `instance.stop`，也能看到该状态。
-此时 worker 可能仍然存活，控制套接字消失不能证明所有客体任务都已结束。
+独立 worker 在生命周期套接字上观察到监督端消失后记录 `supervisor_lost`，随即以 125 结束自身。
+该事件与启动器回收监督进程的事件可能按任意顺序出现。确认 worker 实际结束要看宿主进程退出通知。
+收到 SIGKILL 的进程本身无法记录收尾。若主 worker 先消失，应对照同一 `member_pid` 的 `instance.member_exit`
+和 `instance.exit_detail`。后者来自宿主 kqueue，可能缺失，不能由 `unspecified` 推断发送者或排除内存压力。
+例如客体主动返回 137 时可见 `guest_end` 和 `exited`，两者的 `result` 都为 137。客体向自己发送 SIGKILL 时，
+worker 先记录 `guest_signal`，随后监督进程观察到 `signaled` 与信号 9。直接向宿主 worker 发送 SIGKILL 时，
+通常只能看到后者。单凭缺失的 worker 事件无法证明是谁发出了信号。
 若先有主 worker 因信号 9 退出，随后是 `cleanup` 和监督进程正常退出，则应检查主 worker 的终止原因。
 启动器若同时被杀、未完成回收或历史已被覆盖，可能看不到该事件。没有私有监督进程的路径不产生该事件。
 `tests/android/test_recording.py` 在 macOS 原生 HV 上验证事件顺序、过滤与导出。
