@@ -177,6 +177,8 @@ static inline void reset(void) {
 // the guest is held to (NULL: run every instruction as it is).
 static const uint8_t *test_insn_actions;
 static const GuestIsaPolicy *test_isa;
+// X86TranslateRequest.x87_note: an AMD guest's x87 pointers noted in `state` (0: Intel's).
+static int test_x87_note;
 
 // Translates the guest instructions at `guest_rip` into `code`, `offset` bytes from its start;
 // returns the block's entry.
@@ -199,6 +201,7 @@ static inline unsigned char *translate_at(const unsigned char *insns, size_t len
         .cell_top = (uintptr_t)code + CODE_BYTES - 8,
         .insn_actions = test_insn_actions,
         .isa = test_isa,
+        .x87_note = test_x87_note,
         .immutable = 1,
     };
     memset(result, 0, sizeof *result);

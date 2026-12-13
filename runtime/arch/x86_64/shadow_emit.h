@@ -143,6 +143,12 @@ typedef struct X86ThreadState {
     // (refactor/37-ir.md, 11.6).
     uint32_t x87_capture;
     unsigned char x87_env[28];
+    // The same thread's translated code, after each x87 instruction (X86TranslateRequest.x87_note):
+    // the guest's FDP, FIP and FOP it left, each with whether it is newer than the thread state's
+    // image (the exit stub clears those, having put the CPU's into the image); shadow_abi.h,
+    // X86_X87_NOTE_*. A host signal's frame, which an AMD host's kernel saves without them, takes
+    // them from here (x86_resume_x87_pointers).
+    unsigned char x87_note[24];
     // The engine's own (engine/shadow/x86_64.c, "Translating outside the lock"): the part of a
     // code bank the thread translates into.
     X86CodeSpace space;
@@ -224,6 +230,7 @@ _Static_assert(offsetof(X86ThreadState, has_fsgsbase) == X86_HAS_FSGSBASE, "X86_
 _Static_assert(offsetof(X86ThreadState, hybrid_save) == X86_HYBRID_SAVE, "X86_HYBRID_SAVE");
 _Static_assert(offsetof(X86ThreadState, x87_capture) == X86_X87_CAPTURE, "X86_X87_CAPTURE");
 _Static_assert(offsetof(X86ThreadState, x87_env) == X86_X87_ENV, "X86_X87_ENV");
+_Static_assert(offsetof(X86ThreadState, x87_note) == X86_X87_NOTE, "X86_X87_NOTE");
 
 // Where in its buffer a thread's XSAVE area is: XSAVE needs 64-byte alignment, which the thread
 // state itself need not have.
@@ -234,22 +241,21 @@ static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
 // A host signal or exception that interrupted the thread, whose CPU state the host resumes from
 // `fx` (its FXSAVE64-layout image of the x87 and SSE state, as the host kernel saved it): of a
 // guest of AMD's (X86ThreadState.x87_capture), FOP, FIP and FDP, which an AMD host's XSAVE does
-// not store while FSW.ES is clear (and the kernel's return loads from `fx`), are put back from the
-// thread state's image when `fx` has none and its x87 registers are the image's: no x87
-// instruction changed them since the thread entered translated code with that image, so its
-// pointers are still the image's (refactor/37-ir.md, 11.6). Async-signal-safe.
+// not store while FSW.ES is clear (and the kernel's return loads from `fx`), are put back when
+// `fx` has none: those translated code noted since the thread last entered it (x87_note, the
+// guest's), else the thread state's image's, which the CPU had since (refactor/37-ir.md, 11.6).
+// Async-signal-safe.
 static inline void x86_resume_x87_pointers(const X86ThreadState *state, void *fx) {
     if (!state || !fx || !state->x87_capture) return;
-    const unsigned char *image = x86_xsave_area((X86ThreadState *)state);
     unsigned char *live = (unsigned char *)fx;
     static const unsigned char none[18];
+    if (live[2] & 0x80 || memcmp(live + 6, none, sizeof(none))) return; // ES: the host stored them
+    const unsigned char *image = x86_xsave_area((X86ThreadState *)state), *note = state->x87_note;
     uint64_t bv;
     memcpy(&bv, image + 512, 8);
-    // FCW, FSW (ES clear: else the host's stored them), the abridged tag word and ST(0)..ST(7).
-    if (!(bv & 1) || live[2] & 0x80 || memcmp(live + 6, none, sizeof(none)) || memcmp(live, image, 5)) return;
-    for (unsigned i = 0; i < 8; ++i)
-        if (memcmp(live + 32 + 16 * i, image + 32 + 16 * i, 10)) return;
-    memcpy(live + 6, image + 6, 18); // FOP, FIP, FDP
+    if (bv & 1) memcpy(live + 6, image + 6, 18); // FOP, FIP, FDP
+    if (note[X86_X87_NOTE_FIP_SET]) memcpy(live + 6, note + X86_X87_NOTE_FOP, 2), memcpy(live + 8, note + X86_X87_NOTE_FIP, 8);
+    if (note[X86_X87_NOTE_FDP_SET]) memcpy(live + 16, note + X86_X87_NOTE_FDP, 8);
 }
 
 typedef struct {
@@ -327,6 +333,10 @@ typedef struct {
     // code then keeps nothing it still needs below RSP (x86_64_staging_jump). Elsewhere it keeps
     // guest registers below the red zone while it needs them, which costs less.
     int frames_on_stack;
+    // A guest of AMD's (X86ThreadState.x87_capture): after each x87 instruction (and FXRSTOR), the
+    // code stores the x87 pointers with FNSTENV into the thread state (emit_x87_note), where a host
+    // signal's frame finds them, which an AMD host's kernel saves without them.
+    int x87_note;
     // Check for a safe point in translated code without a host single-step exception.
     int poll_safe_points;
     // The engine may divert threads out of the block instead (x86_shadow_divert_threads): emit

@@ -1,0 +1,154 @@
+// The note an AMD guest's translated x87 instructions leave in the thread state
+// (X86TranslateRequest.x87_note, shadow_emit.c emit_x87_note): the FIP, FOP and FDP the guest's
+// instruction leaves, for the host signal frames an AMD host's kernel saves without them
+// (x86_resume_x87_pointers; runtime/refactor/37-ir.md, 11.6). Runs the translations on any x86-64
+// host: the note is the translator's, not the CPU's.
+
+#include "block_harness.h"
+
+#include <stdint.h>
+#include <string.h>
+
+static _Alignas(64) unsigned char data[256];
+
+static uint64_t note64(unsigned off) {
+    uint64_t v;
+    memcpy(&v, state.x87_note + off, 8);
+    return v;
+}
+static unsigned note16(unsigned off) { return (unsigned)state.x87_note[off] | (unsigned)state.x87_note[off + 1] << 8; }
+
+static int run(const unsigned char *insns, size_t len, uint64_t guest_rip) {
+    X86TranslateResult result;
+    unsigned char *entry = translate(insns, len, guest_rip, &result);
+    CHECK(entry != NULL);
+    if (!entry) return 0;
+    CHECK_EQ(result.guest_bytes, len);
+    free(result.code);
+    test_entry = (uintptr_t)entry;
+    if (sigsetjmp(fault_env, 1)) {
+        fprintf(stderr, "%s:%d: the translation faulted\n", __FILE__, __LINE__);
+        ++check_failures;
+        return 0;
+    }
+    test_run_block();
+    CHECK_EQ(test_exit_rip, guest_rip + len);
+    return 1;
+}
+
+static void put_float(size_t off, float v) { memcpy(data + off, &v, 4); }
+static float get_float(size_t off) {
+    float v;
+    memcpy(&v, data + off, 4);
+    return v;
+}
+
+// The last x87 instruction that changes the pointers gives them; FNSTCW does not; an instruction
+// with no memory operand leaves FDP; FNINIT's are 0.
+static void test_sequence(void) {
+    static const unsigned char insns[] = {
+        0xdb, 0xe3,       // 0: fninit
+        0xd9, 0x43, 0x08, // 2: fld dword [rbx + 8]
+        0xd8, 0xc0,       // 5: fadd st0, st0
+        0xd9, 0x7b, 0x20, // 7: fnstcw [rbx + 0x20]
+        0xd9, 0x5b, 0x10, // 10: fstp dword [rbx + 0x10]
+    };
+    reset();
+    memset(data, 0, sizeof data);
+    put_float(8, 1.5f);
+    test_regs_in.gpr[RBX] = (uint64_t)(uintptr_t)data;
+    memset(state.x87_note, 0xee, sizeof state.x87_note);
+    test_x87_note = 1;
+    if (run(insns, sizeof insns, GUEST_RIP)) {
+        CHECK(get_float(0x10) == 3.0f);
+        CHECK_EQ(note64(X86_X87_NOTE_FIP), GUEST_RIP + 10);
+        CHECK_EQ(note16(X86_X87_NOTE_FOP), 0x15bu);
+        CHECK_EQ(note64(X86_X87_NOTE_FDP), (uint64_t)(uintptr_t)data + 0x10);
+        CHECK(state.x87_note[X86_X87_NOTE_FIP_SET] == 1 && state.x87_note[X86_X87_NOTE_FDP_SET] == 1);
+        check_others_kept(0);
+    }
+    // fninit; fadd st0, st0 (on an empty stack: masked, a NaN): FDP stays FNINIT's 0.
+    static const unsigned char reg_only[] = {0xdb, 0xe3, 0xd8, 0xc0, 0xdd, 0xd8};
+    memset(state.x87_note, 0xee, sizeof state.x87_note);
+    if (run(reg_only, sizeof reg_only, GUEST_RIP)) {
+        CHECK_EQ(note64(X86_X87_NOTE_FIP), GUEST_RIP + 4);
+        CHECK_EQ(note16(X86_X87_NOTE_FOP), 0x5d8u);
+        CHECK_EQ(note64(X86_X87_NOTE_FDP), 0);
+        CHECK(state.x87_note[X86_X87_NOTE_FDP_SET] == 1);
+    }
+    // FNCLEX and FNSTSW AX change nothing: the note of fninit alone.
+    static const unsigned char control[] = {0xdb, 0xe3, 0xdb, 0xe2, 0xdf, 0xe0};
+    memset(state.x87_note, 0xee, sizeof state.x87_note);
+    if (run(control, sizeof control, GUEST_RIP)) {
+        CHECK_EQ(note64(X86_X87_NOTE_FIP), 0);
+        CHECK_EQ(note16(X86_X87_NOTE_FOP), 0);
+    }
+    test_x87_note = 0;
+}
+
+// A RIP-relative operand: FDP is the guest's address, a constant of the translation.
+static void test_rip_relative(void) {
+    reset();
+    memset(data, 0, sizeof data);
+    put_float(8, 2.5f);
+    uint64_t rip = (uint64_t)(uintptr_t)data + 0x1000;
+    int32_t disp = (int32_t)((int64_t)((uintptr_t)data + 8) - (int64_t)(rip + 6));
+    unsigned char insns[8] = {0xd9, 0x05, 0, 0, 0, 0, 0xdd, 0xd8}; // fld dword [rip + disp]; fstp st0
+    memcpy(insns + 2, &disp, 4);
+    memset(state.x87_note, 0xee, sizeof state.x87_note);
+    test_x87_note = 1;
+    if (run(insns, sizeof insns, rip)) {
+        CHECK_EQ(note64(X86_X87_NOTE_FIP), rip + 6);
+        CHECK_EQ(note16(X86_X87_NOTE_FOP), 0x5d8u);
+        CHECK_EQ(note64(X86_X87_NOTE_FDP), (uint64_t)(uintptr_t)data + 8);
+        CHECK(state.x87_note[X86_X87_NOTE_FDP_SET] == 1);
+    }
+    test_x87_note = 0;
+}
+
+// FLDENV loads the pointers: the note reads them back from the CPU, and the control word the
+// read-back masks is the environment's again.
+static void test_fldenv(void) {
+    reset();
+    memset(data, 0, sizeof data);
+    unsigned char *env = data + 0x40;
+    uint16_t fcw = 0x27f, tag = 0xffff, fop = 0x1ab;
+    uint32_t fip = 0x12345678u, fdp = 0x9abcdef0u;
+    memcpy(env, &fcw, 2), memcpy(env + 8, &tag, 2), memcpy(env + 12, &fip, 4);
+    memcpy(env + 18, &fop, 2), memcpy(env + 20, &fdp, 4);
+    static const unsigned char insns[] = {0xd9, 0x63, 0x40, 0xd9, 0x7b, 0x7f}; // fldenv [rbx + 0x40]; fnstcw [rbx + 0x7f]
+    test_regs_in.gpr[RBX] = (uint64_t)(uintptr_t)data;
+    memset(state.x87_note, 0xee, sizeof state.x87_note);
+    test_x87_note = 1;
+    if (run(insns, sizeof insns, GUEST_RIP)) {
+        CHECK_EQ(note64(X86_X87_NOTE_FIP), fip);
+        CHECK_EQ(note16(X86_X87_NOTE_FOP), fop);
+        CHECK_EQ(note64(X86_X87_NOTE_FDP), fdp);
+        CHECK(state.x87_note[X86_X87_NOTE_FIP_SET] == 1 && state.x87_note[X86_X87_NOTE_FDP_SET] == 1);
+        uint16_t after;
+        memcpy(&after, data + 0x7f, 2);
+        CHECK_EQ(after, fcw);
+    }
+    __asm__ volatile("fninit");
+    test_x87_note = 0;
+}
+
+// Without x87_note (an Intel guest's), nothing is noted.
+static void test_off(void) {
+    static const unsigned char insns[] = {0xdb, 0xe3, 0xd9, 0xe8, 0xdd, 0xd8}; // fninit; fld1; fstp st0
+    reset();
+    memset(state.x87_note, 0xee, sizeof state.x87_note);
+    test_x87_note = 0;
+    if (run(insns, sizeof insns, GUEST_RIP))
+        for (size_t i = 0; i < sizeof state.x87_note; ++i) CHECK(state.x87_note[i] == 0xee);
+}
+
+int main(void) {
+    if (harness_init(NULL)) return 1;
+    test_sequence();
+    test_rip_relative();
+    test_fldenv();
+    test_off();
+    __asm__ volatile("fninit");
+    return check_result();
+}
