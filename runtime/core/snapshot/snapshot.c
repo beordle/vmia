@@ -1495,9 +1495,12 @@ static int put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
 // The host identities in it are the old host's and stay out; a restore gives the process and its
 // threads new ones. Holding one process, the table may have no other: no parent, child or zombie
 // in the instance. Its threads are stopped, and no other process can change it.
-static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
+// Whether the table can be saved as it is: no PID namespace the format cannot hold and, for a
+// snapshot of one process, no other process. Checked before anything is written, as what the
+// instance is decides first whether a snapshot can be taken at all.
+static int check_process_table(KernelSnapshotSave *save) {
     KernelProcessTable *table = kernel_process_table(save->process);
-    if (!table) return 0; // a host without one: the process's pid is in SNAPSHOT_PROCESS
+    if (!table || save->session_member == SNAPSHOT_SESSION_PEER) return 0;
     int allow_darwin_pidns = (table->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) != 0;
     for (size_t i = 0; i < KERNEL_PID_SLOTS; ++i) {
         const KernelPidRecord *record = &table->records->records[i];
@@ -1508,6 +1511,12 @@ static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
             return FAIL(save, -LINUX_ENOTSUP,
                         "the instance has another process (pid %d): a snapshot holds one process, alone", record->id);
     }
+    return 0;
+}
+
+static int put_process_table(KernelSnapshotSave *save, SnapshotWriter *out) {
+    KernelProcessTable *table = kernel_process_table(save->process);
+    if (!table) return 0; // a host without one: the process's pid is in SNAPSHOT_PROCESS
     snapshot_begin(out, SNAPSHOT_PROCESS_TABLE,
                    SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(kernel_snapshot_process_table_version(table->records)));
     kernel_snapshot_put_process_table(out, table->records);
@@ -1835,7 +1844,10 @@ int kernel_snapshot_save(KernelSnapshotSave *save, SnapshotWriter *out) {
     bool has_camera_record = false;
     uint64_t event_head = 0;
     int hold_camera = save->session_member != SNAPSHOT_SESSION_PEER;
-    int error = hold_camera ? kernel_camera_checkpoint_begin(process->instance, camera, &has_camera_record, &event_head) : 0;
+    // What the instance is: checked before anything is taken or written.
+    int error = check_process_table(save);
+    if (error) return error;
+    error = hold_camera ? kernel_camera_checkpoint_begin(process->instance, camera, &has_camera_record, &event_head) : 0;
     if (error) return FAIL(save, error, "unplug the camera before taking a snapshot");
     put_header(save, out);
     if (has_camera_record) {

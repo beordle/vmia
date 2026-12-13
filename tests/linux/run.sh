@@ -1859,11 +1859,21 @@ if [ "$host_v3" = 1 ]; then
     expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
     expect_line "$test_name" stdout PASSED
 fi
-# What a snapshot cannot hold is refused, and the guest goes on: another process, a shared file
-# mapping, and the host's own CPU unless the snapshot may restore only on this CPU.
-test_name=snapshot-other-process
-snapshot_run "$test_name" started --cpu x86-64-v2 --root / /bin/sh -c 'sleep 2 & echo started; wait'
-expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: the instance has another process (pid [0-9]*): .*'
+# The instance's processes are saved together (a session snapshot, refactor/11-snapshot.md): a
+# shell and the child it waits for go on from where they were, the child's sleep to its end and
+# the shell's wait with it. The root is the test rootfs, whose musl programs map no host file shared
+# (a glibc /bin/sh may: its gconv cache, which is refused below).
+if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
+    test_name=snapshot-processes
+    snapshot_run "$test_name" started --cpu x86-64-v2 --root "$VMIA_TEST_ROOTFS" /bin/sh -c \
+        'sleep 3 & echo started; wait $!; echo "waited $?"'
+    expect "$test_name" 0 $restore --root "$VMIA_TEST_ROOTFS" "$out/$test_name.snap"
+    expect_line "$test_name" stdout 'waited 0'
+else
+    printf 'snapshot-processes: skipped (needs VMIA_TEST_ROOTFS)\n'
+fi
+# What a snapshot cannot hold is refused, and the guest goes on: a shared file mapping, and the
+# host's own CPU unless the snapshot may restore only on this CPU.
 test_name=snapshot-host-cpu
 snapshot_run "$test_name" 'count 5' --cpu host --root / "$out/snapshot" counter 60
 expect_line "$test_name-snapshot" stderr 'vmia: no snapshot: the guest sees the host.s own CPU: .*'

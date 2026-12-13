@@ -631,7 +631,7 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 
 | 缺口 | 现状 |
 | --- | --- |
-| 多进程 | 只保存一个进程；有子进程时拒绝 |
+| 多进程 | Linux worker 把实例的进程一起保存和恢复（会话快照，最多 `SNAPSHOT_SESSION_LIMIT` 个，见下面的"Linux 多进程暂存"；检查 L 的 `snapshot-processes`：shell 和它等待的子进程从原处接着跑）；其他 worker 上没有在这里验证 |
 | 相对睡眠和超时 | `nanosleep`、`poll`/`epoll_wait` 的超时被冻结打断后按原时长重新开始 |
 | CPU 时间时钟 | `CLOCK_PROCESS_CPUTIME_ID`、`CLOCK_THREAD_CPUTIME_ID` 恢复后从零开始 |
 | 原生 RDTSC | 只有模拟的 RDTSC 跟随 guest 时钟；在宿主上原生执行的 RDTSC 不受偏移影响 |
