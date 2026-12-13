@@ -82,6 +82,18 @@ class GeneralDispatchTest(unittest.TestCase):
         for messages in ([self.item], [self.after, "Initializing PSGGeneralController."]):
             self.assertNotIn("General proxy", self.report(self.proxy("0x4") + self.bridge(*messages) + self.trace))
 
+    def test_adjacent_general_descriptions_differ_only_by_flag(self):
+        suffix = " compactScrollEdgeAppearance=0xab"
+        before, after = self.bridge(self.before + suffix, self.after + suffix)
+        logs = self.proxy("0x4") + [before]
+        later = after.replace("00.050", "00.051867")
+        result = self.report(logs + [later, later] + self.trace)
+        self.assertIn("descriptions differ only by flag (1.867 ms apart)", result)
+        for invalid in ([after], [later.replace("0xab", "0xcd")], [later.replace("00.051867", "00.049")],
+                        self.bridge(self.item) + [later], self.proxy("0x5") + [later]):
+            with self.subTest(invalid=invalid):
+                self.assertNotIn("differ only by flag", self.report(logs + invalid + self.trace))
+
     def test_later_about_tap_cannot_hide_stuck_return(self):
         report = self.report(self.trace + [self.leave.replace("03.100", "04.000")])
         self.assertIn("no exit callback observed", report)

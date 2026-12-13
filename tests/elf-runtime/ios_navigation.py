@@ -223,8 +223,9 @@ class GeneralProxy:
         self.source = source
         self.session = self.target = None
         self.flags = []
+        self.previous = self.change_ms = None
 
-    def update(self, message):
+    def update(self, message, at):
         address = r"(0x[0-9a-fA-F]+)"
         if message.startswith("Initializing PSGGeneralController."):
             self.reset()
@@ -237,20 +238,34 @@ class GeneralProxy:
         if created and int(created[2], 16) == self.source:
             self.session, self.target = int(created[1], 16), int(created[3], 16)
             self.flags.clear()
+            self.previous = self.change_ms = None
         ended = re.match(rf"Teardown UINavigationItemProxySession ObjectIdentifier\({address}\)", message)
         if ended and int(ended[1], 16) == self.session:
             self.reset()
         item = re.match(rf"Update Navigation Item for <UINavigationItem: {address}> title='General' (.*)", message)
         # An interrupted description may end before the flag would be printed.
-        if item and int(item[1], 16) == self.target and "largeTitleDisplayMode=" in item[2]:
-            flag = "listed" if "leftItemsSupplementBackButton" in item[2].split() else "unlisted"
-            if not self.flags or self.flags[-1] != flag:
-                self.flags.append(flag)
+        if not item or int(item[1], 16) != self.target:
+            return
+        if "largeTitleDisplayMode=" not in item[2]:
+            self.previous = None
+            return
+        flag = "listed" if "leftItemsSupplementBackButton" in item[2].split() else "unlisted"
+        if not self.flags or self.flags[-1] != flag:
+            self.change_ms = None
+            if flag == "listed" and self.previous and self.flags[-1] == "unlisted":
+                previous_at, previous_item = self.previous
+                if (at > previous_at and re.search(r" compactScrollEdgeAppearance=0x[0-9a-fA-F]+$", previous_item)
+                        and previous_item == item[2].replace("leftItemsSupplementBackButton ", "", 1)):
+                    self.change_ms = (micros(at) - micros(previous_at)) / 1000
+            self.flags.append(flag)
+        self.previous = at, item[2]
 
     def describe(self):
         if not self.flags:
             return ""
-        return (f", General proxy {self.session:#x} to {self.target:#x}, "
+        timing = (f", descriptions differ only by flag ({self.change_ms:.3f} ms apart)"
+                  if self.change_ms is not None else "")
+        return (f", General proxy {self.session:#x} to {self.target:#x}{timing}, "
                 f"leftItemsSupplementBackButton {' -> '.join(self.flags)}")
 
 
@@ -319,7 +334,7 @@ def general_dispatch(lines, start, end):
         elif category == "View Controller Bridge" and at < begin:
             if pid not in proxies:
                 proxies[pid] = GeneralProxy()
-            proxies[pid].update(message)
+            proxies[pid].update(message, at)
         elif category == "Navigation" and message.startswith("PSGGeneralController: "):
             if "viewDidAppear:" in message:
                 if at >= begin:
