@@ -207,7 +207,7 @@ x86 解码器每条指令请求最多 15 字节。一次提升内，worker 缓�
 | macOS、Windows ARM64 | arm64 映像文件，或者直接用持久缓存（30） | 随发行包 | 持久缓存 |
 | x86-64 宿主 | 不需要 AOT：JIT 加持久缓存 | — | 持久缓存 |
 
-profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不从用户的设备收集。浏览器的集合由 `tools/aot_wasm_image.sh VMIA_WASM ROOT PACK` 做：在 Node 里用这个构建的 `vmia.wasm` 跑一组固定的命令（shell、busybox 里计算的命令、musl 的字符串和 stdio），每条录一份 profile，再用同一棵树的 `vmia-aot-build` 在 `PACK` 旁边写出 `NAME.aot` 和 `NAME.aot.d/`。集合与做它的构建配套：换了 `vmia.wasm` 就要重做。
+profile 只来自开发者自己录制的负载（32 第 8 节决定 5），不从用户的设备收集。浏览器的集合由 `tools/aot_wasm_image.sh VMIA_WASM ROOT PACK` 做：在 Node 里用这个构建的 `vmia.wasm` 跑一组固定的命令（shell、busybox 里计算的命令、musl 的字符串和 stdio），每条录一份 profile，再用同一棵树的 `vmia-aot-build` 在 `PACK` 旁边写出 `NAME.aot` 和 `NAME.aot.d/`。集合与做它的构建配套：换了 `vmia.wasm` 就要重做。块按“几份 profile 跑过它”排先后（`wanted_hot_order`），多区域、超过一个模块的集合最多装 4 个模块（16384 块），装不下的留给解释器；截断只看这个预算，不看次数。起初还有一条：下一个种子只出现在一份 profile 里就停，假定每份 profile 是同一个程序的一次采样、只出现一次的是冷的初始化代码。这里每份 profile 是另一条命令：只有 `sha256sum` 跑的那段循环被当成冷的丢掉（10279 个单元只翻译了 7692 个），检查 H 第一次访问只有约 81% 的块走提前翻译（门槛 95%）。
 
 **iOS 包的规矩**（查的资料，没有在真 SDK 或真机上验证）：可执行的翻译只能放在 `.framework` 里（不收裸 dylib，不收嵌套的 framework，同一个 Team ID 签名，可以 `dlopen`）；app 解压后不超过 4 GB，每个可执行文件的 `__TEXT` 不超过 500 MB（是否按 framework 分别计要实测），超过 200 MB 时 App Store Connect 有蜂窝网络下载的警告。数据可以后下载、代码不行：按需资源明确不含可执行代码，所以 rootfs 的数据镜像可以首次启动后下载，用"版本号加内容摘要"和随 app 的 AOT 集合配对（AOT 的键本来就是内容摘要）。
 
