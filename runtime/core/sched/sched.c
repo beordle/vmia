@@ -21,6 +21,7 @@ void kernel_sched_init(KernelSched *sched, const KernelSchedHost *host, KernelSc
     kernel_cond_init(&sched->wakeup);
     atomic_init(&sched->runnable_count, 0);
     atomic_init(&sched->slices, 0);
+    atomic_init(&sched->signals_pending, 0);
 }
 
 void kernel_sched_destroy(KernelSched *sched) {
@@ -39,6 +40,32 @@ int kernel_sched_needs_service(KernelSched *sched) {
     int pending = sched->threads > sched->running || sched->timers || sched->watches;
     kernel_mutex_unlock(&sched->lock);
     return pending;
+}
+
+static int ready(KernelSchedThread *thread);
+
+// A wall timer may have expired while the host descheduled the worker.
+// Never defer an already due timer, signal, freeze or a changed passive word.
+uint64_t kernel_sched_remaining(KernelSchedThread *thread, uint64_t budget_ns, uint64_t used_ns) {
+    if (!used_ns || used_ns >= budget_ns || thread->lent) return 0;
+    KernelSched *sched = thread->sched;
+    uint64_t remaining = budget_ns - used_ns;
+    kernel_mutex_lock(&sched->lock);
+    if (sched->freezing || atomic_load_explicit(&sched->signals_pending, memory_order_acquire) ||
+        thread->signals_seen != atomic_load_explicit(&thread->task->process->signal_events, memory_order_acquire))
+        remaining = 0;
+    for (KernelSchedWatch *w = sched->watches; remaining && w; w = w->next)
+        if (atomic_load_explicit(w->word, memory_order_acquire) != w->seen) remaining = 0;
+    for (KernelSchedThread *p = sched->passive; remaining && p; p = p->passive_next)
+        if (ready(p)) remaining = 0;
+    if (remaining && sched->timers) {
+        int64_t now = kernel_clock_monotonic_ns();
+        int64_t deadline = sched->timers->deadline_ns;
+        if (deadline <= now) remaining = 0;
+        else if ((uint64_t)(deadline - now) < remaining) remaining = (uint64_t)(deadline - now);
+    }
+    kernel_mutex_unlock(&sched->lock);
+    return remaining;
 }
 
 // ---- Lists (caller holds sched->lock) -------------------------------------------------------------
@@ -71,11 +98,31 @@ static void push_running_locked(KernelSched *sched, KernelSchedThread *thread, u
     ++sched->running;
 }
 
+static unsigned signal_slot(const KernelProcess *process) {
+    uintptr_t address = (uintptr_t)process;
+    return (unsigned)((address >> 6) ^ (address >> 14) ^ (address >> 22)) % 64;
+}
+
+void kernel_sched_signal_changed(KernelSched *sched, const KernelProcess *process) {
+    atomic_fetch_or_explicit(&sched->signals_pending, UINT64_C(1) << signal_slot(process), memory_order_release);
+}
+
 static void push_waiting_locked(KernelSched *sched, KernelSchedThread *thread) {
+    KernelProcess *process = thread->task->process;
+    KernelSchedThread **head = &sched->waiting[signal_slot(process)];
     thread->prev = NULL;
-    thread->next = sched->waiting;
-    if (sched->waiting) sched->waiting->prev = thread;
-    sched->waiting = thread;
+    thread->next = *head;
+    if (*head) (*head)->prev = thread;
+    *head = thread;
+    const KernelPark *park = &thread->task->park;
+    if (thread->state == KERNEL_THREAD_HELD || park->wait_word || park->native_count ||
+        (process->sched != sched && process->mn_sched != sched) ||
+        (park->ready && park->blocker.wake_cb != kernel_sched_blocker_ready)) {
+        thread->passive_link = &sched->passive;
+        thread->passive_next = sched->passive;
+        if (sched->passive) sched->passive->passive_link = &thread->passive_next;
+        sched->passive = thread;
+    }
 }
 
 static void wake_poller_if_needed(KernelSched *sched, int need_poller) {
@@ -88,6 +135,7 @@ void kernel_sched_add(KernelSched *sched, KernelSchedThread *thread, KernelTask 
     task->sched = thread;
     kernel_mutex_lock(&sched->lock);
     ++sched->threads;
+    if (task->record.log) task->record.current.since = host_clock_monotonic_ns();
     push_runnable_locked(sched, thread);
     kernel_cond_signal(&sched->wakeup);
     int need_poller = sched->poller_active;
@@ -138,6 +186,8 @@ void kernel_sched_timer_add(KernelSched *sched, KernelSchedTimer *timer, int64_t
     wake_poller_if_needed(sched, need_poller);
 }
 
+static void check_wait_locked(KernelSched *sched, KernelSchedThread *thread);
+
 // Pops due timers under sched->lock, then fires them with the lock released.
 static void fire_due_locked(KernelSched *sched, int64_t now) {
     KernelSchedTimer *due = NULL, *due_tail = NULL;
@@ -146,6 +196,14 @@ static void fire_due_locked(KernelSched *sched, int64_t now) {
         sched->timers = timer->next;
         timer->next = NULL;
         timer->queued = 0;
+        // An embedded deadline must never escape this lock: a concurrent
+        // notification could rearm or retire its owner before a callback ran.
+        if (!timer->fire) {
+            KernelSchedThread *thread = (KernelSchedThread *)((char *)timer - offsetof(KernelSchedThread, timer));
+            thread->due = 1;
+            check_wait_locked(sched, thread);
+            continue;
+        }
         if (due_tail) due_tail->next = timer;
         else due = timer;
         due_tail = timer;
@@ -222,11 +280,6 @@ static void fire_moved_locked(KernelSched *sched) {
     kernel_mutex_lock(&sched->lock);
 }
 
-static void thread_due(KernelSchedTimer *timer) {
-    KernelSchedThread *thread = (KernelSchedThread *)((char *)timer - offsetof(KernelSchedThread, timer));
-    thread->due = 1;
-}
-
 // ---- Waits ----------------------------------------------------------------------------------------
 
 static uint32_t signal_events(const KernelTask *task) {
@@ -238,7 +291,7 @@ static uint32_t signal_events(const KernelTask *task) {
 static int ready(KernelSchedThread *thread) {
     KernelTask *task = thread->task;
     if (thread->due) return REC_TIMER;
-    if (task->exiting) return REC_STOP;
+    if (__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) return REC_STOP;
     if (signal_events(task) != thread->signals_seen) return REC_SIGNAL;
     if (thread->state == KERNEL_THREAD_HELD)
         return atomic_load_explicit(thread->hold.word, memory_order_acquire) != thread->hold.seen;
@@ -254,35 +307,71 @@ static void stop_locked(KernelSched *sched, KernelSchedThread *thread, KernelThr
     thread->state = state;
     thread->due = 0;
     int64_t deadline = state == KERNEL_THREAD_HELD ? thread->hold.deadline_ns : task->park.deadline_ns;
-    if (deadline >= 0) timer_add_locked(sched, &thread->timer, deadline, thread_due);
+    if (deadline >= 0) timer_add_locked(sched, &thread->timer, deadline, NULL);
     if (task->record.log) record_step(task, state == KERNEL_THREAD_HELD ? REC_HOLD : REC_PARK, deadline);
     push_waiting_locked(sched, thread);
+    // A producer can publish while this task is RUNNING, before registration.
+    check_wait_locked(sched, thread);
 }
 
-static void wake_locked(KernelSched *sched, KernelSchedThread *thread) {
-    unlink_thread(&sched->waiting, NULL, thread);
+static void check_wait_locked(KernelSched *sched, KernelSchedThread *thread) {
+    if (thread->polled) return;
+    int reason = ready(thread);
+    if (!reason) return;
+    if (thread->task->record.log) record_step(thread->task, REC_READY, reason);
+    unlink_thread(&sched->waiting[signal_slot(thread->task->process)], NULL, thread);
+    if (thread->passive_link) {
+        *thread->passive_link = thread->passive_next;
+        if (thread->passive_next) thread->passive_next->passive_link = thread->passive_link;
+        thread->passive_link = NULL;
+        thread->passive_next = NULL;
+    }
     timer_cancel_locked(sched, &thread->timer);
     thread->due = 0;
     push_runnable_locked(sched, thread);
 }
 
-static int wake_ready_locked(KernelSched *sched) {
-    int woke = 0;
-    for (KernelSchedThread *thread = sched->waiting, *next; thread; thread = next) {
-        next = thread->next;
-        int reason = ready(thread);
-        if (reason) {
-            if (thread->task->record.log) record_step(thread->task, REC_READY, reason);
-            wake_locked(sched, thread);
-            ++woke;
+// Wait registration pins the blocker until removal. A late or duplicate
+// callback must still find a parked task and a currently asserted level.
+void kernel_sched_blocker_ready(void *context, uint32_t events) {
+    (void)events;
+    KernelSchedThread *thread = context;
+    KernelSched *sched = thread->sched;
+    kernel_mutex_lock(&sched->lock);
+    int poll = 0;
+    if (thread->state == KERNEL_THREAD_PARKED) {
+        check_wait_locked(sched, thread);
+        if (thread->state == KERNEL_THREAD_RUNNABLE) {
+            if (thread->pin_worker0) kernel_cond_broadcast(&sched->wakeup);
+            else kernel_cond_signal(&sched->wakeup);
+        }
+        poll = sched->poller_active;
+    }
+    kernel_mutex_unlock(&sched->lock);
+    wake_poller_if_needed(sched, poll);
+}
+
+static void wake_ready_locked(KernelSched *sched) {
+    uint64_t mask = atomic_load_explicit(&sched->signals_pending, memory_order_acquire);
+    if (mask) mask = atomic_exchange_explicit(&sched->signals_pending, 0, memory_order_acquire);
+    while (mask) {
+        unsigned slot = (unsigned)__builtin_ctzll(mask);
+        mask &= mask - 1;
+        for (KernelSchedThread *thread = sched->waiting[slot], *next; thread; thread = next) {
+            next = thread->next;
+            check_wait_locked(sched, thread);
         }
     }
-    return woke;
+    for (KernelSchedThread *thread = sched->passive, *next; thread; thread = next) {
+        next = thread->passive_next;
+        if (!sched->poller_active) thread->polled = 0;
+        check_wait_locked(sched, thread);
+    }
 }
 
 static const KernelSchedNative *collect_natives_locked(KernelSched *sched, size_t *count) {
     size_t used = 0;
-    for (KernelSchedThread *thread = sched->waiting; thread; thread = thread->next) {
+    for (KernelSchedThread *thread = sched->passive; thread; thread = thread->passive_next) {
         KernelPark *park = &thread->task->park;
         if (thread->state != KERNEL_THREAD_PARKED || !park->native_count) continue;
         if (used == sched->native_capacity) {
@@ -292,6 +381,7 @@ static const KernelSchedNative *collect_natives_locked(KernelSched *sched, size_
             sched->natives = bigger;
             sched->native_capacity = grown;
         }
+        thread->polled = sched->poller_active != 0;
         sched->natives[used++] = (KernelSchedNative){park->natives, park->native_count, &park->blocker};
     }
     *count = used;
@@ -314,14 +404,14 @@ static int can_run_locked(const KernelSched *sched) {
 
 void kernel_sched_notify(KernelSched *sched) {
     kernel_mutex_lock(&sched->lock);
-    // If all execution slots are occupied, the first returning worker rescans
-    // the wait list under this lock. Lending a slot also wakes a worker/poller.
+    // Direct blockers already queued their owners. A returning worker will
+    // check pending signal buckets and passive words under this lock.
     if (!can_run_locked(sched)) {
         kernel_mutex_unlock(&sched->lock);
         return;
     }
     wake_ready_locked(sched);
-    kernel_cond_broadcast(&sched->wakeup);
+    if (sched->runnable || !sched->threads || sched->watches) kernel_cond_broadcast(&sched->wakeup);
     int need_poller = sched->poller_active;
     kernel_mutex_unlock(&sched->lock);
     wake_poller_if_needed(sched, need_poller);
@@ -420,6 +510,7 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     unlink_thread(&sched->runnable, &sched->runnable_tail, thread);
     atomic_fetch_sub_explicit(&sched->runnable_count, 1, memory_order_relaxed);
     push_running_locked(sched, thread, worker_id);
+    unsigned depth = thread->task->record.log ? (unsigned)atomic_load(&sched->runnable_count) : 0;
     int more_runnable = (sched->runnable != NULL);
     int need_poller = more_runnable && sched->poller_active;
     if (more_runnable) kernel_cond_signal(&sched->wakeup);
@@ -435,7 +526,18 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     atomic_fetch_add_explicit(&sched->slices, 1, memory_order_relaxed);
     // Catch a signal arriving after a syscall checks for it but before the thread joins the wait list.
     thread->signals_seen = signal_events(task);
+    int account = sched->host && sched->host->cpu_worker;
+    thread->slice_reason = 0;
+    if (account) kernel_cpu_slice_begin(task, sched->host->cpu_worker());
     KernelSliceEnd end = sched->run(sched->run_context, thread);
+    if (account && end != KERNEL_SLICE_GONE) {
+        uint64_t cpu_ns = kernel_cpu_slice_end(task);
+        if (task->record.log) {
+            unsigned reason = end == KERNEL_SLICE_PARKED ? REC_SLICE_PARK :
+                              end == KERNEL_SLICE_HELD ? REC_SLICE_HOLD : thread->slice_reason;
+            record_slice(task, cpu_ns, reason, depth);
+        }
+    }
     if ((end == KERNEL_SLICE_PARKED || end == KERNEL_SLICE_HELD) && !thread->blocked) {
         kernel_block_begin(task);
         thread->blocked = 1;
@@ -462,11 +564,15 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
         --sched->threads;
         break;
     }
-    // Check if the slice just woke another waiting thread (e.g. futex/pipe/signal).
+    // Collect passive changes before the last worker can go idle.
     wake_ready_locked(sched);
     int wake_others = (sched->runnable != NULL || sched->threads == 0);
-    if (wake_others) kernel_cond_broadcast(&sched->wakeup);
-    need_poller = wake_others && sched->poller_active;
+    if (!sched->threads || (sched->runnable && sched->runnable->pin_worker0))
+        kernel_cond_broadcast(&sched->wakeup);
+    else if (sched->runnable && can_run_locked(sched)) kernel_cond_signal(&sched->wakeup);
+    need_poller = sched->poller_active &&
+                  (wake_others || (end == KERNEL_SLICE_PARKED && task->park.native_count) ||
+                   (thread->timer.queued && sched->timers == &thread->timer));
     kernel_mutex_unlock(&sched->lock);
     wake_poller_if_needed(sched, need_poller);
     return 1;
@@ -524,6 +630,9 @@ void kernel_sched_run_worker(KernelSched *sched, uint32_t worker_id) {
             kernel_mutex_unlock(&sched->lock);
             continue;
         }
+        // A concurrent park can have advanced the earliest deadline since step.
+        if (sched->timers && (deadline < 0 || sched->timers->deadline_ns < deadline))
+            deadline = sched->timers->deadline_ns;
         // Single-poller model (2A): at most one idle worker polls host->idle(); other idle workers
         // sleep on sched->wakeup until new runnable work arrives or all threads finish.
         if (!sched->poller_active && sched->host && sched->host->idle) {

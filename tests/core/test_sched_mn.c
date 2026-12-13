@@ -6,6 +6,7 @@
 #include "core/sched/sched.h"
 #include "core/task/clock.h"
 #include "core/task/task.h"
+#include "core/task/sys_signal.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -154,6 +155,65 @@ static int check_notify_during_slice(size_t slots) {
     return ok && waiter.parked_once == 3;
 }
 
+// No generic notify and no word list. Exercise the arm race, coalescing,
+// cancellation of an embedded deadline and a signal after the second park.
+static KernelSliceEnd direct_slice(void *ctx, KernelSchedThread *st) {
+    int *turn = ctx;
+    ++*turn;
+    if (*turn == 5) return KERNEL_SLICE_GONE;
+    KernelThreadBlocker *b = kernel_park_blocker(st->task);
+    kernel_blocker_reset(b);
+    if (*turn == 1) kernel_blocker_signal(b, 1);
+    st->task->park.deadline_ns = *turn == 4 ? 0 : INT64_MAX;
+    return KERNEL_SLICE_PARKED;
+}
+
+static int check_direct(void) {
+    KernelSched sched;
+    KernelProcess process = {.mn_sched = &sched};
+    KernelTask task = {.process = &process};
+    KernelSchedThread st;
+    int turn = 0;
+    int64_t deadline;
+    kernel_sched_init(&sched, NULL, direct_slice, &turn);
+    kernel_sched_add(&sched, &st, &task);
+    int ok = kernel_sched_step(&sched, &deadline) == 1 && kernel_sched_has_runnable(&sched) &&
+             !sched.timers && kernel_sched_step(&sched, &deadline) == 1 && !sched.passive &&
+             !kernel_sched_has_runnable(&sched) && sched.timers == &st.timer;
+    kernel_blocker_signal(&task.park.blocker, 1);
+    kernel_blocker_signal(&task.park.blocker, 4);
+    ok = ok && atomic_load(&sched.runnable_count) == 1 && !sched.timers &&
+         kernel_sched_step(&sched, &deadline) == 1 && !kernel_sched_has_runnable(&sched);
+    kernel_signal_events_changed(&process);
+    ok = ok && kernel_sched_step(&sched, &deadline) == 1 && !kernel_sched_has_runnable(&sched) &&
+         kernel_sched_step(&sched, &deadline) == 1 && turn == 5 && !sched.timers && !sched.threads;
+    kernel_park_release(&task);
+    kernel_sched_destroy(&sched);
+    return ok;
+}
+
+static int check_cpu_budget(void) {
+    KernelSched sched;
+    KernelProcess process = {.mn_sched = &sched};
+    KernelTask task = {.process = &process};
+    KernelSchedThread thread = {.task = &task, .sched = &sched};
+    kernel_sched_init(&sched, NULL, NULL, NULL);
+    int ok = kernel_sched_remaining(&thread, 4 * MS, MS) == 3 * MS &&
+             !kernel_sched_remaining(&thread, 4 * MS, 5 * MS) &&
+             !kernel_sched_remaining(&thread, 4 * MS, 0);
+    KernelSchedTimer due = {.deadline_ns = kernel_clock_monotonic_ns()};
+    sched.timers = &due;
+    ok = ok && !kernel_sched_remaining(&thread, 4 * MS, MS);
+    sched.timers = NULL;
+    thread.lent = 1;
+    ok = ok && !kernel_sched_remaining(&thread, 4 * MS, MS);
+    thread.lent = 0;
+    kernel_signal_events_changed(&process);
+    ok = ok && !kernel_sched_remaining(&thread, 4 * MS, MS);
+    kernel_sched_destroy(&sched);
+    return ok;
+}
+
 static KernelSliceEnd run_slice(void *ctx, KernelSchedThread *st) {
     TestEnv *env = ctx;
     MockThread *mt = (MockThread *)st;
@@ -230,6 +290,10 @@ static void *kicker_main(void *arg) {
 }
 
 int main(void) {
+    if (!check_cpu_budget() || !check_direct()) {
+        fprintf(stderr, "CPU budget or directed wake contract failed\n");
+        return 1;
+    }
     if (!check_notify_during_slice(1) || !check_notify_during_slice(2)) {
         fprintf(stderr, "lost a blocker notification during a slice\n");
         return 1;

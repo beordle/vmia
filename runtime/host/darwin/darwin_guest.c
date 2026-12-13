@@ -10,6 +10,7 @@
 // (darwin_file.h).
 
 #include "darwin_guest.h"
+#include "gui_qos.h"
 #include "core/task/darwin_syscall.h"
 #include "guest_primitives.h"
 #include "window_memory.h"
@@ -165,7 +166,10 @@ static KernelEgressConfig darwin_egress;
 // What the worker gives (darwin_guest_set_settings), or NULL: its own streams, a direct network.
 static const DarwinGuestSettings *given;
 
-void darwin_guest_set_settings(const DarwinGuestSettings *settings) { given = settings; }
+void darwin_guest_set_settings(const DarwinGuestSettings *settings) {
+    given = settings;
+    if (darwin_guest_host_display()) darwin_gui_application_role();
+}
 
 int darwin_guest_host_display(void) { return given && given->gui_host; }
 
@@ -488,10 +492,11 @@ static int end_alone(KernelProcess *process, int signal) {
 static int cpu_time(KernelTask *task, uint64_t *user_ns, uint64_t *system_ns) {
     const DarwinGuestThread *thread = (const DarwinGuestThread *)task;
     *user_ns = *system_ns = 0;
-    if (!thread->host) return 0; // not attached yet
+    pthread_t owner = task->cpu_sliced ? (pthread_t)task->cpu_worker : thread->host;
+    if (!owner) return 0; // not attached or not dispatched
     thread_basic_info_data_t info;
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-    if (thread_info(pthread_mach_thread_np(thread->host), THREAD_BASIC_INFO, (thread_info_t)&info, &count) !=
+    if (thread_info(pthread_mach_thread_np(owner), THREAD_BASIC_INFO, (thread_info_t)&info, &count) !=
         KERN_SUCCESS)
         return -LINUX_ESRCH;
     *user_ns = (uint64_t)info.user_time.seconds * 1000000000 + (uint64_t)info.user_time.microseconds * 1000;
@@ -1360,6 +1365,8 @@ static pid_t fork_host_child(sigset_t *mask) {
     kernel_epoll_before_fork(host_events_registry());
     pid_t pid = fork();
     int error = errno;
+    // Restore scheduling before rebuilding the child's memory and engine.
+    if (!pid && darwin_guest_host_display()) darwin_gui_fork_main();
     if (pid) {
         kernel_epoll_after_fork_parent(host_events_registry());
         kernel_file_locks_after_fork_parent();

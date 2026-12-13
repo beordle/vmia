@@ -9,6 +9,7 @@ import tempfile
 import time
 import uuid
 
+from ios_icon_agent import check_icon_agent, check_registration
 from ios_navigation import decode, viewer_patch
 
 
@@ -19,7 +20,8 @@ def build_metal(client, auto_device, *, remote=False):
                     "-Werror", "-fobjc-arc",
                     "-target", "arm64-apple-ios18.0-simulator", source,
                     "-framework", "Foundation", "-framework", "Metal", "-framework", "UIKit", "-framework", "CoreImage",
-                    "-framework", "CoreGraphics", "-framework", "IOSurface", "-o", client], check=True)
+                    "-framework", "CoreGraphics", "-framework", "IOSurface",
+                    "-framework", "UniformTypeIdentifiers", "-o", client], check=True)
 
 
 def simulator_mounts(vm, runtime, root, auto_device):
@@ -70,7 +72,8 @@ def check_frames(screenshot, sfb):
                     raise AssertionError(f"{png.name}: {region} expected BGR {expected}, got {actual}")
 
 
-def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first=False, auto_device=False, hid_only=False):
+def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first=False,
+          auto_device=False, hid_only=False, icon_agent=False, registered_icons=False):
     env = dict(os.environ, VMIA_HOME=str(work), VMIA_DARWIN_HOST_GPU="0")
     udid = str(uuid.uuid4()).upper()
     # Let boot-ios discover the installed runtime and generate its plists. --debug
@@ -110,6 +113,9 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
     if (metal_only or remote_metal) and not bootstrap["Child"]["SIMULATOR_RUNTIME_VERSION"].startswith("26."):
         print("SKIP iOS Metal: IconServices fixture targets iOS 26")
         return
+    if icon_agent and bootstrap["Child"]["SIMULATOR_RUNTIME_VERSION"].split(".")[:2] != ["26", "1"]:
+        print("SKIP iconservicesagent: fixture targets iOS 26.1")
+        return
     if metal_only:
         check_metal(vm, work, runtime, bootstrap["Child"], env, icon_first, auto_device)
         return
@@ -134,18 +140,45 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
         # Use the remote IOSurface service through launchd in both modes.
         report = work / "icon-first.log"
         arguments = ["/Tests/ios-metal", "--auto-device" if auto_device else f"{root}/VMIA/VMIASimMetal.dylib"]
-        if icon_first:
+        if icon_agent:
+            common.extend(["--debug", "darwin-diag-stderr"])
+            # The agent builds its cache URL from the system group container.
+            # StandardErrorPath triggers an unsupported xpcproxy spawn action.
+            env["ELFRUN_OSLOG_STDERR"] = "1"
+            services = ["com.apple.containermanagerd.system.plist", "com.apple.iconservices.iconservicesagent.plist"]
+            if registered_icons:
+                # lsd needs the user container as well as the system container.
+                services.extend(["com.apple.containermanagerd.plist", "com.apple.lsd.plist",
+                                 "com.apple.mobile.installd.plist"])
+                startup_timeout = 900  # cold registration includes bundled app extensions
+            for name in services:
+                source = Path(runtime) / "System/Library/LaunchDaemons" / name
+                service = plistlib.loads(source.read_bytes())
+                service.setdefault("EnvironmentVariables", {})["ACTIVITY_LOG_STDERR"] = "1"
+                (daemon_dir / name).write_bytes(plistlib.dumps(service))
+            arguments.extend(["--registered-icons" if registered_icons else "--icon-agent", str(report)])
+        elif icon_first:
             arguments.extend(["--icon-first", str(report)])
         job = dict(Label="com.vmia.test", RunAtLoad=True, ProgramArguments=arguments)
         if not auto_device:
             job["EnvironmentVariables"] = dict(CI_ENABLE_METAL_DAG="0")
         try:
-            run_remote(vm, work, env, config, common, job, startup_timeout, present=False)
+            run_remote(vm, work, env, config, common, job, startup_timeout, present=False,
+                       icon_agent=icon_agent, registered_icons=registered_icons)
         finally:
             # Preserve the failing stage even when launchd only reports exit(1).
             if report.is_file():
                 print(report.read_text(errors="replace")[-2000:], end="", flush=True)
-        print("iOS Metal: IconServices rendered through remote IOSurface")
+            if icon_agent and (work / "host.log").is_file():
+                with (work / "host.log").open(errors="replace") as host:
+                    for line in host:
+                        if ((" iconservicesagent[" in line and "[connection]" not in line)
+                                or "VMIA DARWIN CRASH" in line or "Service could not initialize:" in line):
+                            print(line.rstrip(), flush=True)
+        if icon_agent:
+            print("iOS Metal: iconservicesagent returned distinct Settings icons and a matching repeat")
+        else:
+            print("iOS Metal: IconServices rendered through remote IOSurface")
         return
 
     args = common.copy()
@@ -250,7 +283,8 @@ def check_hid(vm, work, env, child, args, startup_timeout, *, settings_viewport=
           "page swipes, six rapid tap pairs and edge swipe passed")
 
 
-def run_remote(vm, work, env, config, common, job, startup_timeout, *, present):
+def run_remote(vm, work, env, config, common, job, startup_timeout, *, present, icon_agent=False,
+               registered_icons=False):
     data = work / "ios-default"
     plist = data / "var/run/launchd_bootstrap.plist"
     clients = work / "clients"
@@ -275,10 +309,12 @@ def run_remote(vm, work, env, config, common, job, startup_timeout, *, present):
             args, stdin=subprocess.DEVNULL, stdout=output, stderr=output, env=env) as proc:
         deadline = time.monotonic() + startup_timeout
         exited = None
+        events = ""
         try:
             while proc.poll() is None and time.monotonic() < deadline:
                 if launch_log.exists():
-                    exited = re.search(r"com\.vmia\.test .*exited due to (.*)", launch_log.read_text(errors="replace"))
+                    events = launch_log.read_text(errors="replace")
+                    exited = re.search(r"com\.vmia\.test .*exited due to (.*)", events)
                     if exited and (not present or not exited[1].startswith("exit(0)") or
                                    b"vmia: display: first frame " in host_log.read_bytes()):
                         break
@@ -292,10 +328,16 @@ def run_remote(vm, work, env, config, common, job, startup_timeout, *, present):
                     if proc.poll() is None:
                         proc.kill()
     assert not (work / "run/test-ios").exists()
+    if registered_icons:
+        with host_log.open(errors="replace") as source:
+            check_registration(source)
     log = host_log.read_text(errors="replace")
     sfb = data / "Library/Logs/sfb.log"
-    remote = launch_log.exists() and re.search(r"com\.vmia\.iosurface\.remote .*service state: running",
-                                              launch_log.read_text(errors="replace"))
+    if icon_agent and events:
+        check_icon_agent(events.splitlines(), require_lsd=registered_icons)
+        if exited and not exited[1].startswith("exit(0)"):
+            raise RuntimeError(f"icon request client failed: {exited[1]}")
+    remote = re.search(r"com\.vmia\.iosurface\.remote .*service state: running", events)
     if (not exited or not exited[1].startswith("exit(0)") or not remote or
             (present and "vmia: display: first frame " not in log)):
         status = exited[1] if exited else "no client exit"
@@ -309,11 +351,18 @@ if __name__ == "__main__":
     parser.add_argument("--cache", type=Path, help="use this boot-ios simulator cache directory")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--hid-only", action="store_true", help="run the touch client without launchd or framebuffer probes")
+    mode.add_argument("--icon-agent", action="store_true", help="ask the iOS 26.1 system icon service for Settings icons")
+    mode.add_argument("--registered-icons", action="store_true",
+                      help="start Launch Services and confirm Settings is listed before requesting its icons")
     mode.add_argument("--remote-metal", action="store_true", help="test IconServices with the IOSurface service")
     mode.add_argument("--metal-only", action="store_true", help="test CoreUI rendering without starting a viewer")
     parser.add_argument("--icon-first", action="store_true", help="load IconServices first and draw icons before UIKit")
     parser.add_argument("--auto-device", action="store_true", help="request the guest Metal driver during +load")
     args = parser.parse_args()
+    if args.registered_icons:
+        args.icon_agent = True
+    if args.icon_agent:
+        args.remote_metal = args.auto_device = True
     if args.auto_device and not (args.metal_only or args.remote_metal):
         parser.error("--auto-device requires --metal-only or --remote-metal")
     if args.icon_first and not (args.metal_only or args.remote_metal):
@@ -324,4 +373,5 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory(prefix="vmia-fb-", dir="/private/tmp") as directory:
             check(binary, Path(directory), args.cache.resolve() if args.cache else None,
-                  args.metal_only, args.remote_metal, args.icon_first, args.auto_device, args.hid_only)
+                  args.metal_only, args.remote_metal, args.icon_first, args.auto_device, args.hid_only, args.icon_agent,
+                  registered_icons=args.registered_icons)

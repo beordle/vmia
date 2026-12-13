@@ -82,10 +82,10 @@ static int reserve_pages_new_pipe(KernelSharedFifos *store, uint32_t requested, 
     return 0;
 }
 
-static void arm(Instance *instance) { kernel_wake_arm(instance->wake, &instance->fifos->changed); }
+static void arm(FifoFile *file) { kernel_wake_arm(file->instance->wake, file->watch.point); }
 
-static void changed(Instance *instance, uint32_t events) {
-    kernel_wake_notify(instance->wake, &instance->fifos->changed, events);
+static void changed(Instance *instance, KernelObjectId source, uint32_t events) {
+    kernel_wake_notify(instance->wake, &instance->fifos->changed[source.index - 1], events);
     kernel_wake_notify(instance->wake, &instance->events->changed, events);
 }
 
@@ -161,6 +161,7 @@ static KernelObjectId retire_end(KernelSharedFifos *store, uint32_t end_slot) {
 static void notify_peer_closed(Instance *instance, KernelObjectId source) {
     if (!kernel_object_valid(source)) return;
     kernel_shared_epoll_fifo_changed(instance, source, GUEST_EVENT_IN | GUEST_EVENT_OUT | GUEST_EVENT_HUP | GUEST_EVENT_ERR, 1);
+    kernel_wake_notify(instance->wake, &instance->fifos->changed[source.index - 1], GUEST_EVENT_HUP | GUEST_EVENT_ERR);
     notify_async(instance, source, 1);
     notify_async(instance, source, 0);
 }
@@ -190,7 +191,7 @@ void kernel_shared_fifo_reap(Instance *instance) {
         for (size_t i = 0; i < count; ++i) notify_peer_closed(instance, retired[i]);
         if (!more) break;
     }
-    if (notify) changed(instance, GUEST_EVENT_HUP | GUEST_EVENT_ERR);
+    if (notify) kernel_wake_notify(instance->wake, &instance->events->changed, GUEST_EVENT_HUP | GUEST_EVENT_ERR);
 }
 
 static int64_t file_read(void *object, void *out, size_t size, unsigned flags) {
@@ -210,11 +211,11 @@ static int64_t file_read(void *object, void *out, size_t size, unsigned flags) {
         notify_writer = size && pipe->async_head;
         wake_writer = was_full && !kernel_pipe_data_full(&pipe->data);
         if (wake_writer) ++pipe->write_generation;
-        if (got == -LINUX_EAGAIN) arm(instance);
+        if (got == -LINUX_EAGAIN) arm(file);
     }
     unlock(instance);
     if (got > 0) kernel_shared_epoll_fifo_changed(instance, source, wake_writer ? GUEST_EVENT_OUT : 0, 0);
-    if (wake_writer) changed(instance, GUEST_EVENT_OUT);
+    if (wake_writer) changed(instance, source, GUEST_EVENT_OUT);
     if (notify_writer) notify_async(instance, source, 0);
     return got;
 }
@@ -233,12 +234,12 @@ static int64_t file_write(void *object, const void *in, size_t size, unsigned fl
         put = kernel_pipe_put(&pipe->data, &storage, pipe->readers != 0, in, size);
         notify_reader = size && pipe->async_head;
         if (put > 0) ++pipe->read_generation;
-        if (put == -LINUX_EAGAIN) arm(instance);
+        if (put == -LINUX_EAGAIN) arm(file);
     }
     unlock(instance);
     if (put > 0) {
         kernel_shared_epoll_fifo_changed(instance, source, GUEST_EVENT_IN, 0);
-        changed(instance, GUEST_EVENT_IN);
+        changed(instance, source, GUEST_EVENT_IN);
     }
     if (put == -LINUX_EPIPE) kernel_signal_broken_pipe(kernel_current);
     if (notify_reader) notify_async(instance, source, 1);
@@ -306,7 +307,7 @@ int kernel_shared_fifo_source_ready(Instance *instance, KernelObjectId source, u
 static uint32_t file_poll(void *object) {
     FifoFile *file = object;
     Instance *instance = file->instance;
-    arm(instance);
+    arm(file);
     lock(instance);
     const KernelSharedFifoEnd *end = end_of(file);
     const KernelSharedFifo *pipe = &instance->fifos->pipes[end->pipe - 1u];
@@ -452,7 +453,7 @@ static int64_t file_capacity(void *object, uint32_t size) {
     unlock(instance);
     if (size) {
         kernel_shared_epoll_fifo_changed(instance, source, GUEST_EVENT_OUT, 0);
-        changed(instance, GUEST_EVENT_OUT);
+        changed(instance, source, GUEST_EVENT_OUT);
     }
     return capacity;
 }
@@ -525,7 +526,8 @@ static GuestFdResource bind_file(FifoFile *file, Instance *instance, KernelObjec
     file->id = id;
     file->end_slot = end_slot;
     file->named = named;
-    kernel_wake_watch(instance->wake, &file->watch, &instance->fifos->changed);
+    // Holding the description keeps its pipe slot stable across fork and adoption.
+    kernel_wake_watch(instance->wake, &file->watch, &instance->fifos->changed[end_of(file)->pipe - 1]);
     return (GuestFdResource){.metadata = file, .ops = &fifo_ops, .kind = GUEST_FILE_KERNEL};
 }
 
@@ -630,7 +632,7 @@ static int reopen_pipe(void *object, uint64_t flags, GuestFdResource *out) {
     *out = bind_file(file, instance, id, end_slot, 0);
     if (wake) {
         kernel_shared_epoll_fifo_changed(instance, queue, wake, 1);
-        changed(instance, wake);
+        changed(instance, queue, wake);
     }
     return 0;
 }
@@ -951,7 +953,7 @@ static int wait_partner(FifoFile *file, unsigned access, uint64_t peers, const K
     for (;;) {
         kernel_blocker_reset(&blocker);
         kernel_wq_add(queue, &waiter);
-        arm(file->instance);
+        arm(file);
         lock(file->instance);
         const KernelSharedFifo *pipe = pipe_of(file);
         int partnered = access == KOPEN_RDONLY ? pipe->writers || pipe->writer_opens != peers :
@@ -986,7 +988,7 @@ static int park_partner(KernelTask *task, FifoFile *file, unsigned access, uint6
     }
     wait->queue = &file->watch.queue;
     kernel_wq_add(wait->queue, &wait->waiter);
-    arm(file->instance);
+    arm(file);
     lock(file->instance);
     const KernelSharedFifo *pipe = pipe_of(file);
     int partnered = access == KOPEN_RDONLY ? pipe->writers || pipe->writer_opens != peers :
@@ -1097,7 +1099,7 @@ static int open_named(Instance *instance, KernelObjectId id, uint64_t device, ui
     }
     GuestFdResource resource = bind_file(file, instance, id, end_slot, named);
     if (wake) kernel_shared_epoll_fifo_changed(instance, queue, wake, 1);
-    changed(instance, GUEST_EVENT_IN | GUEST_EVENT_OUT);
+    changed(instance, queue, GUEST_EVENT_IN | GUEST_EVENT_OUT);
     if (!partnered && access != KOPEN_RDWR && !(flags & KOPEN_NONBLOCK))
         error = kernel_park_may(task) ? park_partner(task, file, access, peers) : wait_partner(file, access, peers, block);
     if (error == KERNEL_PARK) return error; // the park holds the end

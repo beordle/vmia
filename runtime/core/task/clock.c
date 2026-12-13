@@ -5,6 +5,7 @@
 #include "core/event/park.h"
 #include "core/event/waiter.h"
 #include "core/host.h"
+#include "core/sched/sched.h"
 #include "core/task/task.h"
 
 #include <stdatomic.h>
@@ -190,10 +191,19 @@ static KernelTimeval timeval_of(uint64_t ns) {
 }
 
 // The host's usage, with the process's own CPU times where core counts them.
+static KernelCpuTime thread_used(KernelTask *task);
+
 static int own_usage(KernelTask *task, KernelHostUsage usage, int32_t who, KernelRusage *out) {
     int error = usage(task, who, out);
     KernelCpuTime cpu;
-    if (!error && who == KERNEL_RUSAGE_SELF && !kernel_process_cpu(task->process, &cpu)) {
+    if (who == KERNEL_RUSAGE_THREAD && task->cpu_sliced && error == -LINUX_ENOSYS) error = 0;
+    if (!error && who == KERNEL_RUSAGE_THREAD && task->cpu_sliced) {
+        kernel_cpu_lock(task->process);
+        cpu = thread_used(task);
+        kernel_cpu_unlock(task->process);
+        out->utime = timeval_of(cpu.user_ns);
+        out->stime = timeval_of(cpu.system_ns);
+    } else if (!error && who == KERNEL_RUSAGE_SELF && !kernel_process_cpu(task->process, &cpu)) {
         out->utime = timeval_of(cpu.user_ns);
         out->stime = timeval_of(cpu.system_ns);
     }
@@ -254,16 +264,53 @@ static KernelCpuTime thread_cpu(KernelTask *task) {
 
 // What `task` used since it joined its process.
 static KernelCpuTime thread_used(KernelTask *task) {
-    KernelCpuTime now = thread_cpu(task), used = {0, 0};
-    if (now.user_ns > task->cpu_base.user_ns) used.user_ns = now.user_ns - task->cpu_base.user_ns;
-    if (now.system_ns > task->cpu_base.system_ns) used.system_ns = now.system_ns - task->cpu_base.system_ns;
+    KernelCpuTime used = task->cpu_total;
+    if (task->cpu_sliced && !task->cpu_worker) return used;
+    KernelCpuTime now = thread_cpu(task);
+    if (now.user_ns > task->cpu_base.user_ns) used.user_ns += now.user_ns - task->cpu_base.user_ns;
+    if (now.system_ns > task->cpu_base.system_ns) used.system_ns += now.system_ns - task->cpu_base.system_ns;
     return used;
 }
 
-void kernel_cpu_join(KernelTask *task) { task->cpu_base = thread_cpu(task); }
+void kernel_cpu_join(KernelTask *task) {
+    KernelSched *sched = task->process->mn_sched;
+    task->cpu_sliced = sched && sched->host && sched->host->cpu_worker;
+    task->cpu_total = (KernelCpuTime){0};
+    // A vfork switches processes from inside the current dispatch.
+    task->cpu_worker = task->cpu_sliced && task->sched ? sched->host->cpu_worker() : 0;
+    task->cpu_base = task->cpu_sliced && !task->cpu_worker ? (KernelCpuTime){0} : thread_cpu(task);
+}
+
+// Readers of a live thread and transfers to cpu_ended hold the same lock.
+// Once the handle is withdrawn, reading a parked thread needs no host call.
+void kernel_cpu_slice_begin(KernelTask *task, uintptr_t worker) {
+    kernel_cpu_lock(task->process);
+    task->cpu_sliced = 1;
+    task->cpu_worker = worker;
+    task->cpu_base = thread_cpu(task);
+    kernel_cpu_unlock(task->process);
+}
+
+// Only the running task calls this. Other threads can sample but not
+// change its baseline while it owns the worker.
+uint64_t kernel_cpu_slice_used(KernelTask *task) {
+    KernelCpuTime used = thread_used(task);
+    return (used.user_ns - task->cpu_total.user_ns) + (used.system_ns - task->cpu_total.system_ns);
+}
+
+uint64_t kernel_cpu_slice_end(KernelTask *task) {
+    kernel_cpu_lock(task->process);
+    KernelCpuTime old = task->cpu_total;
+    KernelCpuTime used = thread_used(task);
+    task->cpu_total = used;
+    task->cpu_worker = 0;
+    kernel_cpu_unlock(task->process);
+    return (used.user_ns - old.user_ns) + (used.system_ns - old.system_ns);
+}
 
 void kernel_cpu_leave(KernelTask *task) {
     KernelCpuTime used = thread_used(task);
+    task->cpu_worker = 0;
     task->process->cpu_ended.user_ns += used.user_ns;
     task->process->cpu_ended.system_ns += used.system_ns;
 }
@@ -311,12 +358,16 @@ int kernel_cpu_clock(KernelTask *task, uint32_t clock, int resolution, int64_t v
     int32_t id = (int32_t)clock, target = 0, thread = 0;
     if (clock == KERNEL_CLOCK_PROCESS_CPUTIME_ID) {
         target = process->pid;
+    } else if (clock == KERNEL_CLOCK_THREAD_CPUTIME_ID && task->cpu_sliced) {
+        thread = 1;
+        target = task->tid;
     } else if (id < 0) {
         kind = clock & CPUCLOCK_KIND;
         thread = (clock & CPUCLOCK_PERTHREAD) != 0;
         target = ~(id >> 3);
         if (kind == CPUCLOCK_KIND) return -LINUX_EINVAL;
         // The calling thread's (0) is the host's own clock of it.
+        if (thread && !target && task->cpu_sliced) target = task->tid;
         if (thread && !target) return -LINUX_ENOSYS;
         if (!thread && !target) target = process->pid;
     } else {
@@ -334,7 +385,7 @@ int kernel_cpu_clock(KernelTask *task, uint32_t clock, int resolution, int64_t v
         for (KernelTask *other = process->tasks; other && !found; other = other->next_task)
             if (other->tid == target) {
                 found = 1;
-                if (!resolution) time = thread_cpu(other);
+                if (!resolution) time = other->cpu_sliced ? thread_used(other) : thread_cpu(other);
             }
         kernel_cpu_unlock(process);
         if (!found) return -LINUX_ENOSYS;

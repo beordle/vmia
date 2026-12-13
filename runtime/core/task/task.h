@@ -139,6 +139,9 @@ typedef struct KernelProcess {
     // and the timers one too. The worker sets it for the processes it makes; a fork child in the
     // same host process has its parent's (kernel_process_fork_state).
     struct KernelSched *sched;
+    // M:N can use host timer threads while scheduling guest tasks itself. The
+    // worker installs this before execution and outlives all signal producers.
+    struct KernelSched *mn_sched;
     // A guest process that ends while its host process goes on (refactor/22-single-process.md,
     // section 15; HostProc.end_alone): its wait status with KERNEL_PROCESS_END_SET once its end is
     // asked for (kernel_process_end_request), and whether its threads were told
@@ -277,6 +280,9 @@ typedef struct KernelTask {
     // What its host thread had used of the CPU as it joined its process (kernel_cpu_join): the
     // process's is what it used since (core/task/clock.h). Under KernelProcess.cpu_lock.
     KernelCpuTime cpu_base;
+    KernelCpuTime cpu_total; // completed slices, never another guest's CPU time
+    uintptr_t cpu_worker;     // only valid between dispatch and return
+    int cpu_sliced;
     // The thread's credentials (core/task/sys_cred.h): its own copy of what its process table record
     // holds, which only it changes (kernel_cred_commit). `has_cred` is 0 in a task no one gave
     // any, which then has the instance's initial ones (kernel_task_cred).

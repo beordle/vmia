@@ -354,3 +354,80 @@ python3 tests/elf-runtime/ios_icon_agent.py "$log"
 `iconservicesage`。独立探针的请求进程在异常退出前多次找不到
 `com.apple.containermanagerd.system`。客户端首次查询 `com.apple.lsd.mapdb` 失败
 晚于这次退出约 72 毫秒。两者来自不同进程，不能混作同一个错误。
+
+### 7.12 通过系统图标服务取图
+
+下列诊断只在 iOS 26.1 运行。它启动虚拟 Metal、远程 IOSurface、系统容器服务、
+图标服务和客户端，不启动桌面或 `lsd`。故障复现独立于检查 I 的图标资源测试。
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --icon-agent
+```
+
+客户端通过 `ISIcon` 按类型依次请求通用、辅助功能、通用，检查每张 64×64 图像
+中央 48×48 区域的透明度和颜色，比较两张通用图像是否完全相同。检查同时读取
+launchd 的启动和退出记录。不要给服务指定单独的 `StandardErrorPath`。在本次
+测试的构建中，该设置使 xpcproxy_sim 的 posix_spawn 返回 0x2d 并以 78 退出。
+测试通过启动端保留诊断，检查器优先报告启动失败的具体原因。
+
+在 23B86 精简环境中，去掉 `com.apple.containermanagerd.system` 后，图标服务
+两次报告缓存路径查询失败（51），随后把空路径传给 NSURL，因 NSInvalidArgumentException
+收到 SIGABRT。客户端仍然取到三张尺寸正确的图像。加入系统容器服务后，图标服务
+取得 `systemgroup.com.apple.lsd.iconscache` 并写出可解析的 `__cache_info__`。
+未再观察到该退出，但三次取图的中央区域最高 alpha 都是 145，未达到 230 的阈值。
+此时诊断仍应失败，防止把占位图判为成功。
+
+另一次实验只添加 `lsd` 和精简的只读应用、扩展目录时，`lsd` 取得了系统容器，
+因缺少用户容器而主动退出。再启用 `com.apple.containermanagerd` 后，已观察到
+应用和扩展注册。宿主内存保护在客户端取图前停止了该次实验。此处的缓存路径问题
+只解释精简环境的退出，尚未验证真实设置页的图标与第二次返回。
+
+### 7.13 先检查 Launch Services 注册，再检查图标
+
+```sh
+VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --registered-icons
+```
+
+该诊断使用全新数据目录，启动第 7.12 节的服务、用户容器服务、`lsd` 和
+`com.apple.mobile.installd`。首次建库需要扫描系统应用和扩展，最长等待 900 秒。
+宿主内存紧张时可单独运行 `python3 -B tests/elf-runtime/test_ios_icon_agent.py`
+验证日志判定。检查 I 只自动运行离线判定，不自动启动这次建库。
+
+客户端先等待 `LSApplicationWorkspace.allApplications` 返回，按标识和路径确认
+`com.apple.Preferences`，再查询通用和辅助功能的 `UTType.isDeclared` 并比较三张位图。
+启动端检查同一 `lsd` 进程的建库开始与完成记录。遇到 `PartialResultsReturned = YES`
+或数据库需要重建的记录，即便收到 `LSNotificationDatabaseSeedingComplete` 也判定失败。
+只有下一次完整建库才能清除该状态。该判定适用于冷启动，不能要求复用缓存时重新建库。
+
+23B86 的对照实验将应用目录和 ExtensionKit 扩展目录各缩至 9 项，未启动
+`com.apple.mobile.installd`。应用列表在 152.51 秒后返回 7 项，包含设置。日志中
+安装服务枚举失败（4099），随后出现部分结果、建库完成通知和 6 次需要重建的提示。
+通用、辅助功能、通用三张图中央 48×48 的 RGBA 逐像素相同，最高 alpha 为 145。
+这次实验没有验证完整注册后的显示效果。真实设置页需另按[显示验收](40-display.md)
+第 7.8 节检查。
+
+同一组只读目录补上安装服务后，重建未再出现部分结果标志，但两份 CSStore
+替换已有文件都失败，错误为 NSCocoaErrorDomain 512。目录中保留了旧库及新的
+临时文件，随后仍有建库完成通知。检查器也会拒绝系统内容库或会话数据库保存失败的
+日志。前面的 NSURLFileSecurityKey 设置错误被系统标注为非致命，单凭该消息无法
+确定原子替换失败的原因。
+
+在同样的服务和只读目录下，单独留存上轮测试库并从空库建库。日志中 22 个应用包、
+203 个扩展完成注册，`Saved system content database` 和 `_LSSessionSave: saved database`
+都出现在同一进程发出完成通知之前。检查器要求两条保存记录都存在，且从最近一次
+建库开始计数。三组实测日志分别判为部分结果、保存失败和注册完成。空库实验未覆盖
+替换已存在的数据库。
+
+### 7.14 同一进程内的图标服务与直接资源对照
+
+`--registered-icons` 在客户端完成按类型取图后，再做第 7.9 节的八项资源检查。
+前一项失败时仍运行后一项，任一失败都会保留非零退出状态。不要预先渲染资源，
+以免改变图标服务冷请求的条件。
+
+在 23B86 精简环境中，两份库都保存成功，客户端在 124.58 秒后读到设置。
+通用和辅助功能的 `UTType.isDeclared` 都为真，三次按类型取图的最高 alpha 仍为
+145。另一次实验复用这个库，2.73 秒后读到设置。首次按类型取图、运行主循环
+6 秒后重试、直接读取资源并再运行主循环 6 秒后三次结果一致，中央区域均为占位图。
+中间的直接资源检查全部通过，每张图中央 2304 个像素的 alpha 均至少为 230。
+辅助功能有 1812 个彩色像素。直接取图时也出现了第 7.8 节的通知错误，单凭该错误
+无法判定渲染失败。此结果只对比两条取图路径，不代表设置列表的最终合成结果。

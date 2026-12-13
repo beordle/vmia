@@ -42,6 +42,7 @@
 #include "engine/shadow/aarch64.h"
 #include "engine/shadow/gdb_rsp.h"
 #include "host/darwin/darwin_guest.h"
+#include "host/posix/host_events.h"
 #include "host/posix/pty_bridge.h"
 #include "host/darwin/fixed_native.h"
 #include "host/darwin/snapshot_gate.h"
@@ -664,6 +665,8 @@ static int hv_worker_init_vcpu(HvWorker *w) {
     return 0;
 }
 
+static uintptr_t hv_cpu_worker(void) { return (uintptr_t)pthread_self(); }
+
 static void hv_worker_arm_vtimer(HvWorker *w, int enable) {
     // Multiple syscalls in a single slice must share its original deadline.
     if (w->timer_armed == enable) return;
@@ -749,11 +752,7 @@ static void hv_sched_idle(void *ctx, const KernelSchedNative *natives, size_t co
     size_t idx = 1;
     for (size_t i = 0; i < count && idx < total; ++i) {
         for (size_t j = 0; j < natives[i].count && idx < total; ++j) {
-            KernelHostWait *hw = &natives[i].waits[j];
-            short ev = 0;
-            if (hw->events & 1) ev |= POLLIN;
-            if (hw->events & 4) ev |= POLLOUT;
-            fds[idx++] = (struct pollfd){.fd = (int)hw->resource.handle, .events = ev};
+            fds[idx++] = host_events_wait_entry(&natives[i].waits[j]);
         }
     }
 
@@ -1262,9 +1261,6 @@ static int hv_dispatch_syscall(HvThread *t) {
         return t->sched.lent ? 3 : 0;
     }
 
-    if (call->number == 98 /* futex */ || call->number == 64 /* write */ || call->number == 129 /* kill */)
-        kernel_sched_notify(&hv.sched);
-
     task->regs = &t->regs;
     kernel_syscall_exit(task, call->number, result.value);
     kernel_lock_release(task);
@@ -1384,6 +1380,20 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
 
         uint32_t reason = w->exit->reason;
         if (reason == HV_EXIT_VTIMER || reason == HV_EXIT_CANCELED) {
+            if (reason == HV_EXIT_VTIMER) {
+                uint64_t budget = HV_SLICE_MS * UINT64_C(1000000);
+                uint64_t used = kernel_cpu_slice_used(task);
+                uint64_t left = kernel_sched_remaining(st, budget, used);
+                uint64_t ticks = left * read_cntfrq() / UINT64_C(1000000000);
+                if (ticks) {
+                    hv.api.set_sys(w->vcpu, HV_SYS_CNTV_CVAL_EL0, read_cntvct() + ticks);
+                    hv.api.set_vtimer_mask(w->vcpu, false);
+                    continue;
+                }
+                st->slice_reason = used >= budget ? REC_SLICE_QUANTUM : REC_SLICE_SERVICE;
+            } else {
+                st->slice_reason = REC_SLICE_KICK;
+            }
             hv_worker_arm_vtimer(w, 0);
             uint64_t cpsr = 0;
             hv.api.get_reg(w->vcpu, HV_REG_CPSR, &cpsr);
@@ -1573,6 +1583,7 @@ static int hv_setup_common(DarwinGuestSpace *space, int diagnostic_fd, int trace
     hv.sched_host = (KernelSchedHost){
         .caps = {.can_block = 1, .shared_memory = 1},
         .idle = hv_sched_idle,
+        .cpu_worker = hv_cpu_worker,
         .parallelism = hv.max_workers,
         .ensure_workers = hv_ensure_workers,
         .kick_worker = hv_sched_kick_worker,
@@ -1580,6 +1591,7 @@ static int hv_setup_common(DarwinGuestSpace *space, int diagnostic_fd, int trace
         .context = NULL,
     };
     kernel_sched_init(&hv.sched, &hv.sched_host, hv_run_slice, NULL);
+    hv.root.process->mn_sched = &hv.sched;
     kernel_wake_notify_scheduler(darwin_guest_process()->instance->wake, &hv.sched);
     if (hv_start_kick_relay()) {
         dprintf(diagnostic_fd, "vmia: cannot start the HV signal relay\n");

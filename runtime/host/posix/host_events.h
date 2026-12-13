@@ -12,6 +12,10 @@
 
 #include "core/event/epoll.h"
 #include "core/fd/fd_events.h"
+#include <poll.h>
+
+// Shared by the blocking POSIX wait and the HV scheduler poller.
+struct pollfd host_events_wait_entry(const KernelHostWait *wait);
 
 // The operations for Host.events (core/host.h), once host_events_init has run.
 extern const GuestFdEventOps host_events;

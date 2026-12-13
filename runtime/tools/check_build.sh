@@ -173,6 +173,8 @@ runtime/host/darwin/darwin_display.* BGI
 runtime/host/darwin/launch.* BGI
 tests/elf-runtime/fixtures/darwin_net_accounting.c I
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
+tests/elf-runtime/fixtures/darwin_gui_qos.c I
+runtime/host/darwin/gui_qos.h       BGI
 tests/elf-runtime/fixtures/darwin_sha256.c I
 runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
 tests/elf-runtime/fixtures/darwin_iokit_child.c I
@@ -196,6 +198,7 @@ tests/elf-runtime/fixtures/darwin_host_info.c I
 tests/elf-runtime/fixtures/darwin_channel_wake.c I
 tests/elf-runtime/fixtures/darwin_vault_owner.c I
 tests/elf-runtime/fixtures/darwin_kevent_exit.c I
+tests/elf-runtime/fixtures/darwin_kevent_memory.c I
 tests/elf-runtime/fixtures/darwin_kevent_close.c I
 tests/elf-runtime/fixtures/darwin_kevent_proc.c I
 tests/elf-runtime/fixtures/darwin_signal_wait.c I
@@ -903,6 +906,12 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin SHA-256 page hashes match the portable implementation'
+        if ! xcrun clang -Wall -Wextra -Werror -O2 -I "$runtime" \
+            "$runtime/../tests/elf-runtime/fixtures/darwin_gui_qos.c" -o "$out/I.gui-qos" || ! "$out/I.gui-qos"; then
+            fail I "Darwin host GUI child scheduling"
+            return
+        fi
+        printf '%s\n' '    Darwin host GUI child scheduling: passed'
         volume_test=$out/I.volume-attrs
         darwin_vm=$out/I.worker/vmia
         if ! {
@@ -1128,6 +1137,16 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin kevent process exit: passed on macOS and Shadow'
+        kevent_memory=$out/I.kevent-memory
+        if ! {
+            xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_kevent_memory.c" -o "$kevent_memory" &&
+            python3 "$concurrent" "$darwin_vm" "$kevent_memory" "kevent64 concurrent mprotect" 3
+        } >"$out/I.kevent-memory.log" 2>&1; then
+            sed 's/^/    /' "$out/I.kevent-memory.log" | tail -n 40
+            fail I "Darwin kevent guest memory"
+            return
+        fi
+        printf '%s\n' '    Darwin kevent guest memory: passed on macOS and Shadow'
         kevent_exit=$out/I.kevent-exit
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_kevent_exit.c" -o "$kevent_exit" &&

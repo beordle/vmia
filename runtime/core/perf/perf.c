@@ -398,8 +398,13 @@ static void task_add(KernelPerfTask *list, unsigned slot, uint64_t id, unsigned 
     ++list->count;
 }
 
-static void take_marks(KernelPerfTask *list) {
-    list->cpu_mark = host_thread_cpu_ns();
+static int64_t task_cpu_ns(KernelTask *task) {
+    if (!task->cpu_sliced) return host_thread_cpu_ns();
+    return (int64_t)(task->cpu_total.user_ns + task->cpu_total.system_ns + kernel_cpu_slice_used(task));
+}
+
+static void take_marks(KernelTask *task, KernelPerfTask *list) {
+    list->cpu_mark = task_cpu_ns(task);
     host_thread_faults(&list->minor_mark, &list->major_mark);
     list->folded_at = host_clock_coarse_ns();
 }
@@ -434,7 +439,7 @@ static void refresh(KernelPerf *perf, KernelTask *task, uint32_t generation) {
         if (!on_tasks(kind, cpu) || ended || (target && target != task->tid)) continue;
         task_add(&next, i, id, kind, 0);
     }
-    if ((next.kinds & FOLD_KINDS) && (fresh || !(old->kinds & FOLD_KINDS))) take_marks(&next);
+    if ((next.kinds & FOLD_KINDS) && (fresh || !(old->kinds & FOLD_KINDS))) take_marks(task, &next);
     *old = next;
 }
 
@@ -448,9 +453,9 @@ static KernelPerfTask *task_events(KernelPerf *perf, KernelTask *task) {
 }
 
 // The counters of host time take their share of what the thread used since they last did.
-static void fold(KernelPerf *perf, KernelPerfTask *list) {
+static void fold(KernelPerf *perf, KernelTask *task, KernelPerfTask *list) {
     if (!(list->kinds & FOLD_KINDS)) return;
-    int64_t cpu = host_thread_cpu_ns();
+    int64_t cpu = task_cpu_ns(task);
     uint64_t minor = list->minor_mark, major = list->major_mark;
     if (list->kinds & FAULT_KINDS) host_thread_faults(&minor, &major);
     uint64_t spent = cpu > list->cpu_mark ? (uint64_t)(cpu - list->cpu_mark) : 0;
@@ -573,7 +578,7 @@ void kernel_perf_syscall_enter(KernelTask *task, const GuestSyscall *call) {
     if (!perf) return;
     KernelPerfTask *list = task_events(perf, task);
     if (!list->kinds) return;
-    if ((list->kinds & FOLD_KINDS) && host_clock_coarse_ns() - list->folded_at >= FOLD_INTERVAL_NS) fold(perf, list);
+    if ((list->kinds & FOLD_KINDS) && host_clock_coarse_ns() - list->folded_at >= FOLD_INTERVAL_NS) fold(perf, task, list);
     if (list->kinds & KIND(KERNEL_PERF_SYS_ENTER)) trace(perf, task, list, call, KERNEL_PERF_SYS_ENTER, 0);
 }
 
@@ -589,7 +594,7 @@ void kernel_perf_switch(KernelTask *task) {
     if (!perf) return;
     KernelPerfTask *list = task_events(perf, task);
     if (list->kinds & KIND(KERNEL_PERF_SWITCHES)) count_kind(perf, list, KERNEL_PERF_SWITCHES);
-    fold(perf, list);
+    fold(perf, task, list);
 }
 
 void kernel_perf_guest_fault(KernelTask *task) {
@@ -604,7 +609,7 @@ void kernel_perf_exec(KernelTask *task) {
     KernelPerf *perf = kernel_perf_of(task->process);
     if (!perf || !atomic_load_explicit(&perf->gate->live, memory_order_relaxed)) return;
     KernelPerfTask *list = task_events(perf, task);
-    fold(perf, list); // what the old program used is not the new one's
+    fold(perf, task, list); // what the old program used is not the new one's
     lock(perf);
     for (unsigned i = 0; i < list->count; ++i) {
         KernelPerfEvent *event = live(perf, list->slot[i], list->id[i]);
@@ -637,7 +642,7 @@ void kernel_perf_task_exit(KernelTask *task) {
     KernelPerf *perf = kernel_perf_of(task->process);
     if (!perf || !atomic_load_explicit(&perf->gate->live, memory_order_relaxed)) return;
     KernelPerfTask *list = task_events(perf, task);
-    fold(perf, list);
+    fold(perf, task, list);
     end_targets(perf, task->tid, 0);
 }
 
@@ -991,7 +996,7 @@ static int64_t file_read(void *object, void *buffer, size_t size, unsigned open_
     KernelTask *task = kernel_current;
     if (task && event->kind == KERNEL_PERF_TASK_TIME && kernel_perf_of(task->process) == file->perf) {
         KernelPerfTask *list = task_events(file->perf, task);
-        if (task_has(list, file->id)) fold(file->perf, list);
+        if (task_has(list, file->id)) fold(file->perf, task, list);
     }
     int64_t now = kernel_clock_monotonic_ns();
     uint64_t format = event->read_format, values[8];

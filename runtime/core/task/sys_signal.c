@@ -1,5 +1,6 @@
 #include "core/task/sys_signal.h"
 #include "core/task/clock.h"
+#include "core/sched/sched.h"
 #include "core/task/observe.h"
 #include "core/task/ptrace.h"
 #include "core/task/remote.h"
@@ -365,6 +366,8 @@ static void interrupt(KernelProcess *process, KernelTask *task) {
 // The signals pending threads wait for changed: they wake and look again.
 static void signals_changed(KernelProcess *process) {
     atomic_fetch_add_explicit(&process->signal_events, 1, memory_order_release);
+    KernelSched *sched = process->mn_sched ? process->mn_sched : process->sched;
+    if (sched) kernel_sched_signal_changed(sched, process);
     if (process->host && process->host->thread) process->host->thread->signal_posted(process);
 }
 

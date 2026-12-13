@@ -1,6 +1,7 @@
 #include "core/event/park.h"
 
 #include "core/event/epoll.h"
+#include "core/sched/sched.h"
 #include "core/linux_errno.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
@@ -23,7 +24,8 @@ int kernel_park_may(const KernelTask *task) { return task && task->park.open; }
 KernelThreadBlocker *kernel_park_blocker(KernelTask *task) {
     KernelPark *park = &task->park;
     if (!park->ready) {
-        kernel_blocker_init(&park->blocker);
+        if (task->sched) kernel_blocker_init_callback(&park->blocker, kernel_sched_blocker_ready, task->sched);
+        else kernel_blocker_init(&park->blocker);
         park->ready = 1;
     }
     return &park->blocker;

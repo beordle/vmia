@@ -13,6 +13,14 @@ SETTINGS = {"General": 235, "Accessibility": 279, "Apple Intelligence & Siri": 3
 GENERAL = {"About": 318, "Screen Capture": 362, "Local Capture": 406, "AutoFill & Passwords": 482,
            "Dictionary": 526, "Fonts": 570, "Keyboard": 614, "Language & Region": 658}
 
+# In the reduced 26.1 installation Settings omits Camera, and General
+# includes three privacy rows above Screen Capture.
+SETTINGS_NO_CAMERA = {"General": 235, "Accessibility": 279, "Apple Intelligence & Siri": 323,
+                      "Home Screen & App Library": 367, "Search": 411, "StandBy": 455,
+                      "Screen Time": 528, "Passcode": 602}
+GENERAL_PRIVACY = {"About": 318, "Health Data": 393, "In-App Web Browsing": 437, "Photo Library": 482,
+                   "Screen Capture": 526, "Local Capture": 570, "AutoFill & Passwords": 646, "Dictionary": 691}
+
 
 @dataclass
 class Frame:
@@ -71,9 +79,14 @@ def measure(data, name):
     # text locations in the default English light-mode layout.
     title = ink(488, 66, 126, 24)
     if title > 350 and ink(534, 224, 58, 22) > 60:
-        page, slots = "Settings", SETTINGS
+        compact = (ink(534, 488, 136, 22) < 30 and ink(534, 517, 136, 22) > 100
+                   and ink(534, 591, 136, 22) > 100)
+        page, slots = "Settings", SETTINGS_NO_CAMERA if compact else SETTINGS
     elif title < 100 and ink(501, 154, 79, 20) > 150 and ink(534, 349, 122, 24) > 120:
         page, slots = "General", GENERAL
+    elif (title < 100 and ink(501, 154, 79, 20) > 150 and ink(534, 382, 136, 22) > 120
+          and ink(534, 426, 136, 22) > 120):
+        page, slots = "General", GENERAL_PRIVACY
     else:
         page, slots = "unknown", {}
     missing = [label for label, center in slots.items() if not detail(502, center - 9, 18, 18)]

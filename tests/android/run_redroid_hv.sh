@@ -165,12 +165,11 @@ while [ "$i" -lt 200 ] && kill -0 "$runner" 2>/dev/null; do
         if [ "$stable" -gt 0 ]; then
             server_identity before >"$state/server-before"
             sleep "$stable"
-            server_identity after >"$state/server-after"
-            cmp "$state/server-before" "$state/server-after"
+            # Save guest evidence before rejecting a missing or restarted server.
+            server_identity after >"$state/server-after" || true
             if [ "${VMIA_ANDROID_CHECK_USER:-0}" = 1 ]; then
                 timeout -s KILL 15 "$vmia" exec redroid /system/bin/getprop sys.user.0.ce_available \
                     >"$state/ce-available" 2>>"$state/exec.err"
-                grep -qx true "$state/ce-available"
                 timeout -s KILL 15 "$vmia" exec redroid /system/bin/cat /proc/binder/stats \
                     >"$state/binder-stats.log" 2>>"$state/exec.err"
                 timeout -s KILL 15 "$vmia" exec redroid /system/bin/logcat -b events -b crash -b system -d \
@@ -183,6 +182,19 @@ while [ "$i" -lt 200 ] && kill -0 "$runner" 2>/dev/null; do
             fi
             timeout -s KILL 15 "$vmia" exec redroid /system/bin/ls /data/system/dropbox \
                 >"$state/dropbox.log" 2>>"$state/exec.err"
+            if ! cmp "$state/server-before" "$state/server-after"; then
+                timeout -s KILL 15 "$vmia" exec redroid /system/bin/sh -c '
+                    for f in /data/system/dropbox/system_server_*@*; do
+                        case "$f" in
+                            *watchdog*|*crash*) case "$f" in
+                                *.gz) /system/bin/zcat "$f" ;;
+                                *) /system/bin/cat "$f" ;;
+                            esac ;;
+                        esac
+                    done' >"$state/server-failure.txt" 2>>"$state/exec.err" || true
+                exit 1
+            fi
+            if [ "${VMIA_ANDROID_CHECK_USER:-0}" = 1 ]; then grep -qx true "$state/ce-available"; fi
             if grep -E '^system_server_(watchdog|crash|native_crash)@' "$state/dropbox.log" >&2; then exit 1; fi
         fi
         boot_complete || exit 1

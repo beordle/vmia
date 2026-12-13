@@ -45,9 +45,11 @@ build_fixture() {
 }
 build_fixture hv_fault_range
 build_fixture hv_group_exit
+build_fixture hv_sched_clock
 run_hv() {
     VMIA_HOME="$scratch/state" "$vmia" run --engine hv --root "$scratch/root:immutable" "$@"
 }
+run_hv --debug aarch64-4k --debug hv-vcpus=1 /hv_sched_clock
 run_hv --debug aarch64-4k /hv_fault_range 4096
 run_hv /hv_fault_range 16384
 run_hv --debug aarch64-4k --debug hv-vcpus=4 /hv_group_exit

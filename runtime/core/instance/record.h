@@ -18,7 +18,7 @@ typedef enum {
     REC_BINDER_DEATH, REC_BINDER_WAIT, REC_BINDER_FAIL, REC_BINDER_NOTIFY,
     REC_BINDER_NOTICE_QUEUE, REC_MACH_SEND, REC_MACH_RECEIVE, REC_MACH_WAIT, REC_WORKQUEUE,
     REC_MACH_ROUTE, REC_PSI, REC_OOM_ADJ, REC_WAKE_LOCK, REC_WAKE_UNLOCK, REC_WAKE_STATS,
-    REC_LIMIT, REC_COUNT
+    REC_LIMIT, REC_SLICE, REC_COUNT
 } RecordKind;
 // Stable wire IDs. Append new pools, never renumber existing ones.
 typedef enum {
@@ -29,6 +29,7 @@ typedef enum {
 } RecordPool;
 enum { REC_LINUX_ARM = 1, REC_LINUX_X86, REC_DARWIN };
 enum { REC_ONEWAY = 1, REC_REPLY = 2, REC_INTERRUPT = 4 };
+enum { REC_SLICE_YIELD, REC_SLICE_PARK, REC_SLICE_HOLD, REC_SLICE_QUANTUM, REC_SLICE_KICK, REC_SLICE_SERVICE };
 enum { REC_WORD = 1, REC_TIMER, REC_SIGNAL, REC_STOP, REC_IO };
 
 typedef struct {
@@ -36,6 +37,7 @@ typedef struct {
     union {
         struct { uint64_t object, transaction, parent; };
         struct { uint64_t used, capacity, requested; } limit;
+        struct { uint64_t cpu_ns, queue_ns, sync_ns; } slice;
     };
     uint64_t pc;
     int64_t result;
@@ -72,6 +74,7 @@ typedef struct {
     RecordSlot *state;
     RecordEvent current;
     uint64_t calls, waits;
+    uint64_t dispatch, queue_ns, sync_start, sync_ns;
     int parked, defer;
 } TaskRecording;
 
@@ -79,6 +82,7 @@ const char *record_syscall_name(unsigned abi, int number);
 struct KernelTask;
 void record_bind(struct KernelTask *task, uint64_t identity);
 void record_end(struct KernelTask *task);
+void record_slice(struct KernelTask *task, uint64_t cpu_ns, unsigned outcome, unsigned depth);
 void record_enter(struct KernelTask *task, unsigned abi, int number, uint64_t pc);
 void record_return(struct KernelTask *task, int64_t result, int exiting);
 void record_step(struct KernelTask *task, RecordKind kind, int64_t value);

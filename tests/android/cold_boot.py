@@ -106,7 +106,7 @@ def attempt(args, out):
         return result
     sample(args.vm, state, out, n)
     for name in ("boot.vmtrace", "boot.log", "boot-completed.log", "dropbox.log", "guest.log",
-                 "binder-stats.log", "ps-before", "ps-after", "server-before", "server-after",
+                 "binder-stats.log", "ps-before", "ps-after", "server-before", "server-after", "server-failure.txt",
                  "ce-available", "anr.txt", "network.log", "internet.log", "exec.err", "stop.log"):
         if (state / name).is_file():
             shutil.copyfile(state / name, out / name)

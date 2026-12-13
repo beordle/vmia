@@ -728,7 +728,7 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
     static const HostSerialConfig no_serial;
     int error = instance_service_init(&service, rootfs, NULL,
                                       settings && settings->serial ? settings->serial : &no_serial,
-                                      settings ? settings->egress : NULL);
+                                      settings ? settings->egress : NULL, settings && settings->gui_host);
     if (error) return failure("start the instance's service", error);
     service.jobs.gpu_channel = settings ? settings->gpu_channel : 0;
     if (settings && settings->record) {

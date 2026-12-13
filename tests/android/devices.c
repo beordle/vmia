@@ -472,13 +472,13 @@ static void binder_thread_order(void) {
         CHECK(command == BR_TRANSACTION_COMPLETE);
         at += sizeof(command);
     }
-    CHECK(size - at >= sizeof(command) + sizeof(tx));
-    memcpy(&command, buffer + at, sizeof(command));
-    CHECK(command == BR_TRANSACTION);
-    at += sizeof(command);
-    memcpy(&tx, buffer + at, sizeof(tx));
-    // The next one-way call becomes readable when the first buffer is freed.
+    // Even with room left, a read that started with thread work cannot
+    // append an unrelated process call to the completion batch.
+    CHECK(at == size);
     struct pollfd ready = {.fd = fd, .events = POLLIN};
+    CHECK(poll(&ready, 1, 0) == 1 && (ready.revents & POLLIN));
+    binder_receive(fd, BR_TRANSACTION, &tx);
+    // The next one-way call becomes readable when the first buffer is freed.
     CHECK(poll(&ready, 1, 0) == 0);
     binder_send(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
     CHECK(poll(&ready, 1, 0) == 1 && (ready.revents & POLLIN));

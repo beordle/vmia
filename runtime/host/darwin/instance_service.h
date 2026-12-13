@@ -61,7 +61,7 @@ typedef struct InstanceService {
 // `serial` authorized (NULL: none), and the proxy of egress setting `egress` (core/net/egress.h;
 // NULL: no proxy, the service dials nothing). 0, or a host errno.
 int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, const char *scratch,
-                          const HostSerialConfig *serial, const char *egress);
+                          const HostSerialConfig *serial, const char *egress, int gui_host);
 void instance_service_destroy(InstanceService *service);
 
 // One round of the service's waiting loop, for a loop that also waits on more: the descriptors

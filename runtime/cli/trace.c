@@ -28,7 +28,7 @@ static const char *const kinds[REC_COUNT] = {
     "binder.reply", "binder.free", "binder.notice", "binder.ref",
     "binder.death", "binder.wait", "binder.fail", "binder.notify",
     "binder.notice_queue", "mach.send", "mach.receive", "mach.wait", "workqueue.dispatch", "mach.route",
-    "memory.psi", "memory.oom_adj", "power.acquire", "power.release", "power.stats", "resource.limit"
+    "memory.psi", "memory.oom_adj", "power.acquire", "power.release", "power.stats", "resource.limit", "sched.slice"
 };
 
 static const char *pool_name(unsigned id) {
@@ -173,8 +173,11 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
     uint64_t duration = 0;
     if (q->waits && now >= start) duration = now - start;
     else if (e->kind == REC_RETURN && e->entered && e->time >= e->entered) duration = e->time - e->entered;
-    else if ((e->kind == REC_READY || e->kind == REC_RUN) && e->since && e->time >= e->since)
+    else if ((e->kind == REC_READY || e->kind == REC_RUN || e->kind == REC_SLICE) && e->since && e->time >= e->since)
         duration = e->time - e->since;
+    static const char *const outcomes[] = {"yield", "park", "hold", "quantum", "kick", "service"};
+    const char *outcome = e->code < sizeof(outcomes) / sizeof(*outcomes) ? outcomes[e->code] : "unknown";
+    uint64_t off_cpu = duration > e->slice.cpu_ns ? duration - e->slice.cpu_ns : 0;
     if (!q->json && !q->perfetto) {
         printf("%" PRIu64 " %u/%" PRIu64 " %d:%d@%" PRIu64 " ", e->time, s->source, s->seq,
                e->pid, e->tid, e->identity);
@@ -183,6 +186,12 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
                category(e->kind), sysname(e), e->number, e->call, e->wait, e->worker);
         if (edge) printf(" waiting=%s", edge);
         if (duration) printf(" duration_ns=%" PRIu64, duration);
+        if (e->kind == REC_SLICE) {
+            printf(" cpu_ns=%" PRIu64 " off_cpu_ns=%" PRIu64 " queue_ns=%" PRIu64
+                   " sync_ns=%" PRIu64 " runnable=%u outcome=%s\n", e->slice.cpu_ns,
+                   off_cpu, e->slice.queue_ns, e->slice.sync_ns, e->flags, outcome);
+            return;
+        }
         if (e->kind == REC_LIMIT) {
             printf(" resource=%s used=%" PRIu64 " capacity=%" PRIu64 " requested=%" PRIu64
                    " unit=%s result=%" PRId64 "\n", pool_name(e->code), e->limit.used,
@@ -200,7 +209,7 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
     if (q->perfetto) {
         const char *name = category(e->kind);
         if (duration) name = e->kind == REC_RUN ? "sched.runnable" :
-                             e->kind == REC_READY ? "sched.blocked" : sysname(e);
+                             e->kind == REC_READY ? "sched.blocked" : e->kind == REC_SLICE ? "sched.slice" : sysname(e);
         printf("{\"name\":\"%s\",\"cat\":\"vmia\",\"pid\":%d,\"tid\":%d,\"ts\":%" PRIu64 ".%03u,",
                name, e->pid, e->tid, (e->time - duration) / 1000, (unsigned)((e->time - duration) % 1000));
         if (duration) printf("\"ph\":\"X\",\"dur\":%" PRIu64 ".%03u,", duration / 1000, (unsigned)(duration % 1000));
@@ -212,6 +221,14 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
     quote(e->comm);
     const char *resource = resource_name(e);
     RecordEvent plain;
+    if (e->kind == REC_SLICE) {
+        printf(",\"cpu_ns\":%" PRIu64 ",\"off_cpu_ns\":%" PRIu64 ",\"queue_ns\":%" PRIu64
+               ",\"sync_ns\":%" PRIu64 ",\"runnable\":%u,\"outcome\":\"%s\"",
+               e->slice.cpu_ns, off_cpu, e->slice.queue_ns, e->slice.sync_ns, e->flags, outcome);
+        plain = *e;
+        plain.object = plain.transaction = plain.parent = 0;
+        e = &plain;
+    }
     if (e->kind == REC_LIMIT) {
         printf(",\"used\":%" PRIu64 ",\"capacity\":%" PRIu64 ",\"requested\":%" PRIu64
                ",\"unit\":\"%s\"", e->limit.used, e->limit.capacity, e->limit.requested, pool_unit(e->code));

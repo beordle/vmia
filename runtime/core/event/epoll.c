@@ -1668,6 +1668,10 @@ static void hold_native(KernelEpollRegistry *reg, GuestFileDescription *file, Gu
     if (!file || !reg->host_poll.wait_native || res.kind == GUEST_FILE_KERNEL) return;
     uintptr_t sock = 0;
     if (reg->host_poll.is_host_socket && reg->host_poll.is_host_socket(res, &sock)) return;
+    // Resolve the transport while the caller still owns the file. A guest
+    // socket's resource.handle is not its native fd. In particular a local
+    // stream has no native handle and must wait on its instance queue.
+    if (guest_socket_resource(res)) res.handle = guest_socket_handle(res);
     subscribe(&subs[(*nsubs)++], NULL, guest_file_retain(file), NULL);
     natives[(*nnatives)++] = (KernelHostWait){.resource = res, .file = file,
                                             .events = events, .ready = UINT32_MAX};

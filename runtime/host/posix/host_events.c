@@ -80,10 +80,11 @@ uint32_t host_events_poll_ready(uintptr_t handle, unsigned kind) {
 
 // ---- What core/event/epoll.c asks of host files (KernelHostPollOps) -----------------------------------
 
-// The host descriptor behind a host file or a guest socket (core/net/socket.h); -1 for anything else.
-static int host_fd(const GuestFdResource *resource) {
-    if (guest_socket_resource(*resource)) return (int)guest_socket_handle(*resource);
-    return file_fd(resource);
+struct pollfd host_events_wait_entry(const KernelHostWait *wait) {
+    // Both direct socket waits and poll/epoll snapshot their transport.
+    // Wrapped host files retain their description for the borrow.
+    int fd = guest_socket_resource(wait->resource) ? (int)wait->resource.handle : file_fd(&wait->resource);
+    return (struct pollfd){.fd = fd, .events = native_poll_events(wait->events)};
 }
 
 static int poll_other(GuestFdResource resource, uint32_t requested, uint32_t *out) {
@@ -143,8 +144,7 @@ static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker
     struct pollfd *entries = count < 33 ? local : malloc((count + 1) * sizeof(*entries));
     if (entries)
         for (size_t i = 0; i < count; ++i)
-            entries[i + 1] = (struct pollfd){.fd = host_fd(&waits[i].resource),
-                                             .events = native_poll_events(waits[i].events)};
+            entries[i + 1] = host_events_wait_entry(&waits[i]);
     if (host_posix_poll_wait(entries, (nfds_t)count + 1, blocker, deadline_ns)) {
         for (size_t i = 0; i < count; ++i) {
             const struct pollfd *entry = &entries[i + 1];

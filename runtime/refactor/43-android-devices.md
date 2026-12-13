@@ -49,6 +49,8 @@ bind 支持 immutable 启动挂载和实例共享 tmpfs 里的目录。tmpfs bin
 以 700 笔未读取的单向事务和另一 context 的同步往返验证了这一点；还检查无效回复
 会通知原调用者并结束等待。旧实现会在后一场景中一直等待。
 
+Binder 的一次读取在选择第一项工作时就确定能否取进程队列。已有线程工作或同步事务栈时，这次读取只处理线程工作。即使读完所有 `BR_TRANSACTION_COMPLETE` 后缓冲区还有空间，也要等下一次读取重新判断资格。这样持锁发送单向事务的线程等待完成通知时，不会把无关的进程事务带回调用栈。指向祖先线程的同步回调仍属线程工作。`devices.c` 的 `binder_thread_order` 检查同批的两个完成通知、下一次读取前的可读性和按节点串行的单向事务。
+
 macOS 原生 HV 的阻塞 FUSE 读现在停放 guest 线程，不会长期占住有限的宿主 vCPU worker。跨进程 channel 事件会通知目标 worker 的调度器重新检查被停放的字等待。ReDroid 启动时曾观测到 64 个 Binder 事务槽全部占用，其中多数是接收方尚未释放的回复缓冲区，因此扩大了实例事务池；这不改变回复缓冲区的释放时机。
 
 ARM64 Linux 和 Apple Silicon macOS 的设备测试已通过。ARM64 Linux 使用 ReDroid 10 的原装 Bionic、`servicemanager` 和 `service list` 成功完成一次跨进程查询。验证镜像的 OCI manifest 是 `sha256:f41e76f39b5e6343a1608a1c76b117e2f3469f60db068bf8db9b5b6c808724cc`。
