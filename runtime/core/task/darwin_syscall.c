@@ -6777,6 +6777,7 @@ static int darwin_fixed_remap(GuestMemory *memory, const DarwinHost *darwin, con
     // target is private anonymous memory, so the staged layout does not change object ownership.
     GuestMemory updated = *memory;
     size_t bytes = updated.region_count * sizeof(*updated.regions);
+    updated.regions_indexed = 0; // The staging copy contains only the visible VMAs.
     updated.regions = malloc(bytes);
     if (!updated.regions) return DARWIN_KERN_NO_SPACE;
     memcpy(updated.regions, memory->regions, bytes);

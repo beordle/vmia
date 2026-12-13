@@ -21,7 +21,7 @@ typedef struct {
 
 static const char *vma_operation(unsigned op) {
     static const char *const names[MM_METRIC_COUNT] = {
-        "lookup", "access", "hint", "search", "read_lock", "write_lock"
+        "lookup", "access", "hint", "search", "read_lock", "write_lock", "gap_update"
     };
     return op < MM_METRIC_COUNT ? names[op] : "unknown";
 }
@@ -204,6 +204,9 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
             printf(" op=%s calls=%" PRIu64, vma_operation(e->code), e->vma.calls);
             if (e->code == MM_READ_LOCK || e->code == MM_WRITE_LOCK)
                 printf(" acquire_ns=%" PRIu64 "\n", e->vma.probes);
+            else if (e->code == MM_GAP_UPDATE)
+                printf(" recomputed=%" PRIu64 " rebuilds=%" PRIu64 " peak_regions=%u\n",
+                       e->vma.probes, e->vma.collisions, e->flags);
             else printf(" probes=%" PRIu64 " conflicts=%" PRIu64 " peak_regions=%u\n",
                         e->vma.probes, e->vma.collisions, e->flags);
             return;
@@ -266,6 +269,9 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
         printf(",\"op\":\"%s\",\"calls\":%" PRIu64, vma_operation(e->code), e->vma.calls);
         if (e->code == MM_READ_LOCK || e->code == MM_WRITE_LOCK)
             printf(",\"acquire_ns\":%" PRIu64, e->vma.probes);
+        else if (e->code == MM_GAP_UPDATE)
+            printf(",\"recomputed\":%" PRIu64 ",\"rebuilds\":%" PRIu64 ",\"peak_regions\":%u",
+                   e->vma.probes, e->vma.collisions, e->flags);
         else printf(",\"probes\":%" PRIu64 ",\"conflicts\":%" PRIu64 ",\"peak_regions\":%u",
                     e->vma.probes, e->vma.collisions, e->flags);
     }

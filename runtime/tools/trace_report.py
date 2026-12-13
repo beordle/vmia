@@ -121,7 +121,7 @@ def summarize(history, snapshot, pid=None, tid=None, images=(), frames=None):
                 errors[str(e["result"])] += 1
             if kind == "memory.vma":
                 op = vma.setdefault(e["op"], Counter())
-                for field in ("calls", "probes", "conflicts", "acquire_ns"):
+                for field in ("calls", "probes", "conflicts", "acquire_ns", "recomputed", "rebuilds"):
                     if field in e:
                         op[field] += e[field]
                 if "peak_regions" in e:

@@ -79,7 +79,9 @@ typedef struct GuestMemory {
     // mlockall(MCL_FUTURE) (core/mm/mm.h, mm_lock_all). A fork child and a new program start without.
     unsigned default_flags;
     // Only core MM publishes a verified sorted, disjoint region array.
-    // Clear before replacing, appending or reordering entries outside MM.
+    // Bit 0 verifies order. Bit 1 also certifies gap_tree.h's allocation tail.
+    // Bit 2 requests full coalescing after bulk permission changes.
+    // Clear on raw array copies, size, shared status or order changes outside MM.
     // This property is local to the live array and need not be serialized.
     unsigned regions_indexed;
     // Active lazy-restore pager (core/snapshot/lazy.h), or NULL when memory is eagerly populated.

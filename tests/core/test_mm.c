@@ -6,6 +6,7 @@
 #include "linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/mm/placement.h"
+#include "core/mm/gap_tree.h"
 #include "abi/guest_abi.h"
 
 #include <stdlib.h>
@@ -998,6 +999,160 @@ static void indexed_regions(void) {
     free(memory.regions);
 }
 
+// The two edges of a gap can belong to different granules. A shared
+// mapping can hide multiple earlier gaps, then expose them on unmap.
+static void gap_edges(void) {
+    GuestMemory m = empty();
+    for (unsigned i = 0; i < 24; ++i)
+        CHECK_EQ(mm_record_map(&m, (30 + i * 2) * PAGE, PAGE, RW), 0);
+    CHECK_EQ(mm_record_map(&m, 2 * PAGE, PAGE, RW), 0);
+    CHECK_EQ(mm_record_map(&m, 5 * PAGE, PAGE, RW), 0);
+    CHECK_EQ(mm_record_map(&m, 8 * PAGE, PAGE, RW | GUEST_SHARED), 0);
+    CHECK_EQ(mm_find_free(&m, PAGE, MM_GRANULE, PAGE), 0);
+    CHECK_EQ(mm_record_unmap(&m, 8 * PAGE, PAGE), 0);
+    CHECK_EQ(mm_find_free(&m, PAGE, MM_GRANULE, PAGE), 15 * PAGE);
+    CHECK_EQ(mm_find_free(&m, PAGE, 5 * PAGE, 2 * PAGE), 3 * PAGE);
+    Refusals calls = {.error = -LINUX_EEXIST};
+    MmPlacement r = {.arena = {6 * PAGE, 9 * PAGE}, .hint = 7 * PAGE, .size = PAGE, .alignment = PAGE};
+    CHECK_EQ(mm_allocate(&m, r, refuse, &calls), -LINUX_ENOMEM);
+    CHECK_EQ(calls.count, 3);
+    CHECK_EQ(calls.at[0], 7 * PAGE);
+    CHECK_EQ(calls.at[1], 8 * PAGE);
+    CHECK_EQ(calls.at[2], 6 * PAGE);
+    // Bulk flag changes can make regions outside the next edit mergeable.
+    CHECK_EQ(mm_record_map(&m, 3 * PAGE, PAGE, RW | GUEST_LOCKED), 0);
+    mm_lock_all(&m, 0);
+    CHECK_EQ(mm_record_unmap(&m, 200 * PAGE, PAGE), 0);
+    CHECK_EQ(m.regions[0].size, 2 * PAGE);
+    free(m.regions);
+
+    // An unverified loader list may split every entry at both bounds.
+    m = empty();
+    m.region_count = 24;
+    m.regions = calloc(m.region_count, sizeof(*m.regions));
+    CHECK(m.regions != NULL);
+    if (!m.regions) return;
+    for (size_t i = 0; i < m.region_count; ++i)
+        m.regions[i] = (GuestRegion){.start = {PAGE}, .size = 3 * PAGE, .permissions = RW};
+    CHECK_EQ(mm_record_protect(&m, 2 * PAGE, PAGE, GUEST_READ), 0);
+    CHECK_EQ(m.region_count, 72);
+    CHECK(!m.regions_indexed);
+    free(m.regions);
+}
+
+static int refuse_shared(void *context) {
+    ++*(unsigned *)context;
+    return -LINUX_EIO;
+}
+
+// Compare every placement with the unordered implementation after the
+// same mutations. Keep the seed fixed so failures can be replayed.
+static unsigned gap_random(unsigned *state) {
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+    return *state;
+}
+
+static uint64_t fit_length(MmInterval gap, uint64_t alignment) {
+    uint64_t start = (gap.low + alignment - 1) & ~(alignment - 1);
+    return start < gap.low || start > gap.high ? 0 : gap.high - start;
+}
+
+// Independently validate every link, the in-order partition, balance,
+// height and both maxima. The full rebuild can have a different shape.
+static void check_avl(const MmGapNode *first, const MmGapNode *node, const MmGapNode *after, uint64_t page) {
+    CHECK(node && first <= node && node < after);
+    if (!node || node < first || node >= after) return;
+    CHECK(node->left <= (size_t)(node - first));
+    CHECK(node->right < (size_t)(after - node));
+    if (node->left > (size_t)(node - first) || node->right >= (size_t)(after - node)) return;
+    const MmGapNode *l = gap_left(node), *r = gap_right(node);
+    CHECK((l != NULL) == (node > first));
+    CHECK((r != NULL) == (node + 1 < after));
+    if (l) check_avl(first, l, node, page);
+    if (r) check_avl(node + 1, r, after, page);
+    unsigned lh = l ? l->height : 0, rh = r ? r->height : 0;
+    CHECK(lh <= rh + 1 && rh <= lh + 1);
+    CHECK_EQ(node->height, 1 + (lh > rh ? lh : rh));
+    uint64_t max_page = 0, max_granule = 0;
+    for (const MmGapNode *p = first; p < after; ++p) {
+        uint64_t visible = fit_length(p->gap, page), shared = fit_length(p->gap, MM_GRANULE);
+        if (visible > max_page) max_page = visible;
+        if (shared > max_granule) max_granule = shared;
+    }
+    CHECK_EQ(node->max_page, max_page);
+    CHECK_EQ(node->max_granule, max_granule);
+}
+
+
+static void indexed_placement(uint64_t page) {
+    GuestMemory memory = {.page_size = page};
+    unsigned seed = 0x32453a;
+    for (unsigned i = 0; i < 96; ++i)
+        CHECK_EQ(mm_record_map(&memory, (i * 5 + 1) * page, page, RW), 0);
+    for (unsigned step = 0; step < 400; ++step) {
+        uint64_t start = (1 + gap_random(&seed) % 500) * page;
+        uint64_t length = (1 + gap_random(&seed) % 8) * page;
+        switch (gap_random(&seed) % 5) {
+        case 0: CHECK_EQ(mm_record_unmap(&memory, start, length), 0); break;
+        case 1: CHECK_EQ(mm_record_protect(&memory, start, length, GUEST_READ), 0); break;
+        case 2: CHECK_EQ(mm_record_map(&memory, start, length, RW | GUEST_SHARED), 0); break;
+        default: CHECK_EQ(mm_record_map(&memory, start, length, RW), 0); break;
+        }
+        // Force a full rebuild from just the visible VMAs. Compare even
+        // those gaps the random requests never reach.
+        GuestMemory rebuilt = {.page_size = page, .region_count = memory.region_count};
+        size_t bytes = memory.region_count * sizeof(*memory.regions);
+        rebuilt.regions = malloc(bytes);
+        CHECK(rebuilt.regions != NULL);
+        if (!rebuilt.regions) break;
+        memcpy(rebuilt.regions, memory.regions, bytes);
+        CHECK_EQ(mm_record_unmap(&rebuilt, 513 * page, page), 0);
+        const MmGapTree *a = gap_tree(&memory), *b = gap_tree(&rebuilt);
+        CHECK(a && b && a->count == b->count);
+        if (a && b && a->count == b->count) {
+            for (size_t i = 0; i < a->count; ++i) {
+                CHECK_EQ(a->nodes[i].gap.low, b->nodes[i].gap.low);
+                CHECK_EQ(a->nodes[i].gap.high, b->nodes[i].gap.high);
+            }
+            CHECK(a->root < a->count);
+            if (a->root < a->count) check_avl(a->nodes, gap_root(a), a->nodes + a->count, page);
+        }
+        free(rebuilt.regions);
+        memory.stack = (GuestRegion){.start = {(1 + gap_random(&seed) % 500) * page},
+                                    .size = 5 * page, .permissions = step % 3 ? RW : GUEST_SHARED};
+        GuestMemory linear = memory;
+        linear.regions_indexed = 0;
+        for (unsigned j = 0; j < 16; ++j) {
+            uint64_t low = (1 + gap_random(&seed) % 485) * page;
+            uint64_t high = low + 1 + gap_random(&seed) % (512 * page - low);
+            uint64_t size = 1 + gap_random(&seed) % (10 * page);
+            uint64_t align = j % 3 ? page << (j % 6) : MM_GRANULE;
+            MmPlacement request = {.arena = {low, high}, .size = size, .alignment = align,
+                                   .hint = gap_random(&seed) % (512 * page),
+                                   .lead = (gap_random(&seed) % (align / page)) * page};
+            if (j & 1) request.hints = (MmInterval){page, 512 * page};
+            CHECK_EQ(mm_find_free(&memory, low, high, size), mm_find_free(&linear, low, high, size));
+            CHECK_EQ(mm_allocate(&memory, request, NULL, NULL), mm_allocate(&linear, request, NULL, NULL));
+        }
+    }
+    // Failed host replacement must leave the old index and layout live.
+    unsigned calls = 0;
+    const MmGapTree *tree = gap_tree(&memory);
+    CHECK_EQ(mm_replace_shared_object(&memory, page, 510 * page, RW, (KernelObjectId){0},
+                                      refuse_shared, &calls), -LINUX_EIO);
+    CHECK_EQ(calls, 1);
+    CHECK(tree == gap_tree(&memory));
+    memory.stack.size = 0;
+    CHECK_EQ(mm_record_map(&memory, UINT64_MAX - page, page, GUEST_SHARED), 0);
+    CHECK_EQ(mm_find_free(&memory, UINT64_MAX - MM_GRANULE + 1, UINT64_MAX, page), 0);
+    CHECK_EQ(mm_record_unmap(&memory, 0, UINT64_MAX), 0);
+    CHECK(gap_tree(&memory) == NULL);
+    free(memory.regions);
+}
+
+
 int main(void) {
     GuestMemory memory = empty();
 
@@ -1073,6 +1228,10 @@ int main(void) {
     placement_bounds();
     placement_growth();
     indexed_regions();
+    gap_edges();
+    indexed_placement(4096);
+    indexed_placement(16384);
+    indexed_placement(65536);
     system_calls();
     advise_discarding();
     shared_window();

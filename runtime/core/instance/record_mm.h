@@ -5,8 +5,9 @@
 
 // Stable memory.vma operation IDs. Count region comparisons, not guest
 // addresses. Lock acquisition includes uncontended overhead and preemption.
+// For gap_update, probes and collisions carry recomputed nodes and rebuilds.
 enum {
-    MM_LOOKUP, MM_ACCESS, MM_HINT, MM_SEARCH, MM_READ_LOCK, MM_WRITE_LOCK, MM_METRIC_COUNT
+    MM_LOOKUP, MM_ACCESS, MM_HINT, MM_SEARCH, MM_READ_LOCK, MM_WRITE_LOCK, MM_GAP_UPDATE, MM_METRIC_COUNT
 };
 
 typedef struct {

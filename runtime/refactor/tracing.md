@@ -144,7 +144,20 @@ python3 runtime/tools/trace_report.py vmia "$log" --pid 215 > process.json
 用 `vmia trace timeline boot.vmtrace --kind memory.vma --json` 过滤单次调度内的汇总，也可用 `trace_report.py` 查看 `vma` 分组。按 PID 或 TID 比较时要使用同一段工作负载。事件复用原有定长记录，不输出映射地址。它们不归属某一个系统调用。
 
 - `access` 统计客体内存可访问性检查，`lookup` 统计按地址查区域。用 `probes / calls` 计算平均检查区域数。栈直接命中时可以为零。这两组的 `conflicts` 表示没有找到符合条件的区域。
-- `hint` 统计有效提示页的空洞检查，`search` 统计自顶向下的选址。这里的 `conflicts` 分别为提示页被占用和候选区间与保留区间相撞的次数。一次搜索可能多次相撞。`peak_regions` 是该组观测到的最大区域数。
+- `hint` 统计有效提示页的空洞检查，`search` 统计从高到低的选址。`probes` 统计检查的索引节点、区域和独立栈。`conflicts` 分别统计提示被占用，以及检查时发现不合适的候选或与保留区间相撞的次数。剪枝跳过的子树不逐项计数。`peak_regions` 是该组观测到的最大区域数。
+- `gap_update` 统计发布空洞索引的次数。`recomputed` 是重新计算子树最大值的节点总数，`rebuilds` 是首次建树和整个空洞表被替换时的全量构建次数。只复制原索引时两者均为零。它们不衡量区域数组复制时间。
 - `--record-full` 还统计内核锁层的 `read_lock`、`write_lock`。用 `acquire_ns / calls` 看平均获取耗时，包括无竞争路径和宿主抢占。不能只凭它推断持锁时间或竞争次数。
 
 统计范围限于调度器执行的已记录任务。未采集的路径和被环形缓冲区覆盖的事件不计入总数。检查元数据后再比较不同运行。
+
+[`hv_vma.c`](../../tests/elf-runtime/fixtures/hv_vma.c) 可用同一客体程序比较不同版本。以下命令在 Apple Silicon 上用原生 HV 运行。末尾参数 `gaps` 每隔一页留一个单页空洞，改为 `dense` 则保留映射并交替修改各页权限。两种模式都反复申请两个连续页再释放，提示地址按固定顺序遍历。省略模式则测试管道读写。
+
+```sh
+out=$(mktemp -d)
+mkdir "$out/root"
+zig cc -target aarch64-linux-musl -static -O2 -UNDEBUG tests/elf-runtime/fixtures/hv_vma.c -o "$out/root/vma"
+vmia run --engine hv --debug aarch64-4k --root "$out/root:ro" --record "$out/run.vmtrace" /vma 4096 1024 gaps
+vmia trace timeline "$out/run.vmtrace" --kind memory.vma --json
+```
+
+先核对跟踪没有丢失或环回覆盖，再分别累加同一操作的 `probes` 和 `calls` 求比值。跟踪包含准备和清理阶段。比较线程 CPU 时间时去掉 `--record` 和文件名，交替运行两个版本，取多轮 `cpu_ns` 中位数。客体计时只覆盖请求与释放循环，包含循环中的索引维护。

@@ -1,19 +1,61 @@
-#include "core/mm/placement.h"
+#include "core/mm/gap_tree.h"
 #include "core/instance/record_mm.h"
 #include "core/linux_errno.h"
 
-// Shared views reserve complete granules even when the visible region is
-// shorter. Derive occupancy from the live region list, including the separate
-// stack, so splitting, unmapping and restoring need no second free-space index.
-static MmInterval occupied(const GuestRegion *region) {
-    uint64_t start = region->start.value;
-    uint64_t end = region->size > UINT64_MAX - start ? UINT64_MAX : start + region->size;
-    if (region->permissions & GUEST_SHARED) {
-        uint64_t mask = MM_GRANULE - 1;
-        start &= ~mask;
-        end = end > UINT64_MAX - mask ? UINT64_MAX : (end + mask) & ~mask;
+// The page and granule maxima are exact for the two normal alignments.
+// For a stronger power-of-two alignment they are safe upper bounds. Visit
+// higher addresses first and check both arena limits at the chosen gap.
+static uint64_t search_gaps(const MmGapNode *root, MmInterval arena,
+                            uint64_t span, uint64_t mask, MmCounter *stats) {
+    while (root) {
+        if (stats) ++stats->probes;
+        if ((mask >= MM_GRANULE - 1 ? root->max_granule : root->max_page) < span) break;
+        MmInterval gap = root->gap;
+        if (gap.high <= arena.low) {
+            root = gap_right(root);
+            continue;
+        }
+        if (gap.low < arena.high) {
+            if (gap.high < arena.high) {
+                uint64_t upper = search_gaps(gap_right(root), arena, span, mask, stats);
+                if (upper) return upper;
+            }
+            uint64_t top = gap.high < arena.high ? gap.high : arena.high;
+            if (top >= span) {
+                uint64_t base = (top - span) & ~mask;
+                if (base >= gap.low && base >= arena.low) return base;
+            }
+            if (stats) ++stats->collisions;
+            if (gap.low <= arena.low) break;
+        }
+        root = gap_left(root);
     }
-    return (MmInterval){start, end};
+    return 0;
+}
+
+static int hint_gap(const GuestMemory *memory, const MmGapTree *tree, MmInterval *hole,
+                    uint64_t page, uint64_t mask, MmCounter *stats) {
+    size_t low = 0, high = tree->count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (stats) ++stats->probes;
+        if (tree->nodes[mid].gap.high <= page) low = mid + 1;
+        else high = mid;
+    }
+    if (low == tree->count) return 0;
+    MmInterval gap = tree->nodes[low].gap;
+    if (page < gap.low) {
+        // A granule-aligned request can step out of trailing shared
+        // padding, but must never step over a visible VMA. Leading
+        // padding necessarily has its VMA before the next gap.
+        if (mask <= memory->page_size - 1) return 0;
+        size_t probes = 0, i = region_lower_bound(memory, page, &probes);
+        if (stats) stats->probes += probes;
+        if (i < memory->region_count && memory->regions[i].start.value < gap.low) return 0;
+    }
+    if (gap.low > hole->low) hole->low = gap.low;
+    if (gap.high < hole->high) hole->high = gap.high;
+    return 1;
 }
 
 static const GuestRegion *region_at(const GuestMemory *memory, size_t index) {
@@ -28,11 +70,17 @@ static uint64_t hinted_base(const GuestMemory *memory, MmInterval hole, uint64_t
     if (!page || page < hole.low || page >= hole.high) return 0;
     MmCounter *stats = mm_metrics ? &mm_metrics->work[MM_HINT] : NULL;
     mm_measure(MM_HINT, memory->region_count, 0, 0);
-    for (size_t i = 0; i <= memory->region_count; ++i) {
+    const MmGapTree *tree = gap_tree(memory);
+    if (tree && !hint_gap(memory, tree, &hole, page, mask, stats)) {
+        if (stats) ++stats->collisions;
+        return 0;
+    }
+    // The stack is mutable independently of the region array.
+    for (size_t i = tree ? memory->region_count : 0; i <= memory->region_count; ++i) {
         const GuestRegion *region = region_at(memory, i);
         if (!region->size) continue;
         if (stats) ++stats->probes;
-        MmInterval used = occupied(region);
+        MmInterval used = mm_occupied(region);
         // Only padding, never a real mapping, may separate a free hint
         // page from the aligned start of its reservation. Page-aligned
         // requests have no latitude to move within an alignment unit.
@@ -54,13 +102,26 @@ static uint64_t hinted_base(const GuestMemory *memory, MmInterval hole, uint64_t
     return base <= hole.high && span <= hole.high - base ? base : 0;
 }
 
-// A collision rules out every fit down to the start of that reservation.
-// A reverse pass skips an entire sorted run. Repeat only if we moved since
-// loader regions can be unordered and the stack is separate.
 static uint64_t highest_base(const GuestMemory *memory, MmInterval arena, uint64_t span, uint64_t mask) {
     if (!span || arena.high < arena.low || span > arena.high - arena.low) return 0;
     MmCounter *stats = mm_metrics ? &mm_metrics->work[MM_SEARCH] : NULL;
     mm_measure(MM_SEARCH, memory->region_count, 0, 0);
+    const MmGapTree *tree = gap_tree(memory);
+    if (tree) {
+        uint64_t base = search_gaps(gap_root(tree), arena, span, mask, stats);
+        if (!base || !memory->stack.size) return base;
+        if (stats) ++stats->probes;
+        MmInterval stack = mm_occupied(&memory->stack);
+        if (stack.low >= base + span || stack.high <= base) return base;
+        // No fit above this candidate exists. All lower fits must end
+        // before the stack, even when it crosses several gaps.
+        if (stats) ++stats->collisions;
+        arena.high = stack.low;
+        if (arena.high <= arena.low || span > arena.high - arena.low) return 0;
+        return search_gaps(gap_root(tree), arena, span, mask, stats);
+    }
+    // Unordered loader lists and layouts without an index retain the
+    // reverse scan. Every collision lowers the candidate across a reservation.
     uint64_t base = (arena.high - span) & ~mask;
     while (base >= arena.low) {
         uint64_t before = base;
@@ -68,7 +129,7 @@ static uint64_t highest_base(const GuestMemory *memory, MmInterval arena, uint64
             const GuestRegion *region = region_at(memory, i - 1);
             if (!region->size) continue;
             if (stats) ++stats->probes;
-            MmInterval used = occupied(region);
+            MmInterval used = mm_occupied(region);
             // Earlier entries in a disjoint sorted array can extend only
             // to the end of their last shared granule. The stack is separate.
             if (memory->regions_indexed && i <= memory->region_count &&

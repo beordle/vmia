@@ -1,7 +1,7 @@
 #include "core/mm/mm.h"
 #include "core/mm/placement.h"
 #include "core/instance/record_mm.h"
-#include "core/mm/region_index.h"
+#include "core/mm/gap_tree.h"
 #include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/instance/object.h"
@@ -221,8 +221,8 @@ static MmFile *keep_file(const MmSpace *space, const MmSource *source, unsigned 
 
 // Rebuilds the region list with [start, end) changed by `mode`: mapped with permissions `bits`,
 // unmapped, or with the bits in `mask` of each region there replaced by those of `bits`
-// (RECORD_FLAGS). A region that straddles a bound splits in two, so the new list has at most two
-// more entries than the old one. An object that no region names any more is let go of
+// (RECORD_FLAGS). A disjoint list gains at most two entries. Overlapping loader
+// regions can each straddle both boundaries. An object that no region names any more is let go of
 // (core/instance/object.h), and a file that none names (MmFile).
 static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int mode, unsigned bits, unsigned mask,
                          KernelObjectId object, uint64_t offset, MmFile *file, uint64_t file_offset,
@@ -231,11 +231,38 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
     uint64_t end = start + size;
     size_t count = memory->region_count;
     if (count > SIZE_MAX / sizeof(GuestRegion) - 3) return -LINUX_ENOMEM;
-    GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
+    // A verified disjoint layout can only merge across the two edges
+    // of the edit. Transfer the untouched runs and their file references
+    // verbatim. A change of flags across the whole array can leave more
+    // mergeable neighbours, so do a full coalesce on its next edit.
+    size_t first = 0, after = count, capacity = count + 3;
+    if (region_indexed(memory) && !(memory->regions_indexed & REGION_RECOALESCE)) {
+        first = region_lower_bound(memory, start, NULL);
+        if (first) --first;
+        after = region_lower_bound(memory, end, NULL);
+        if (after < count) ++after;
+    } else if (!memory->regions_indexed) {
+        // Several loader regions may split at the very same address.
+        capacity = count + 1;
+        for (size_t i = 0; i < count; ++i) {
+            const GuestRegion *r = &memory->regions[i];
+            uint64_t low = r->start.value, high = low + r->size;
+            capacity += (low < start && start < high) + (low < end && end < high);
+        }
+        if (capacity > SIZE_MAX / sizeof(GuestRegion)) return -LINUX_ENOMEM;
+    }
+    // Index storage is optional. Never fail an otherwise feasible map
+    // just because its derived search tree would exceed the memory budget.
+    size_t bytes = gap_storage(capacity);
+    GuestRegion *updated = bytes ? malloc(bytes) : NULL;
+    int with_gaps = updated != NULL;
+    if (!updated) updated = malloc(capacity * sizeof(*updated));
     if (!updated) return -LINUX_ENOMEM;
-    size_t used = 0;
-    for (size_t i = 0; i < count; ++i) {
-        GuestRegion r = memory->regions[i];
+    GuestRegion *old = memory->regions;
+    if (first) memcpy(updated, old, first * sizeof(*old));
+    size_t used = first;
+    for (size_t i = first; i < after; ++i) {
+        GuestRegion r = old[i];
         uint64_t low = r.start.value, high = low + r.size;
         if (low >= end || high <= start) {
             updated[used++] = r;
@@ -261,16 +288,20 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
             return error;
         }
     }
-    GuestRegion *old = memory->regions;
+    const MmGapTree *previous = gap_tree(memory);
+    used = first + coalesce(updated + first, used - first, &memory->regions_indexed);
+    if (after < count) memcpy(updated + used, old + after, (count - after) * sizeof(*old));
     memory->regions = updated;
-    memory->region_count = coalesce(updated, used, &memory->regions_indexed);
-    // Each region of the new list holds its file, then those of the old let go.
-    for (size_t i = 0; i < memory->region_count; ++i) file_hold(updated[i].file);
-    for (size_t i = 0; i < count; ++i) file_put(old[i].file);
+    memory->region_count = used + (count - after);
+    if (with_gaps && region_indexed(memory))
+        mm_build_gaps(memory, previous, start, end, mode == RECORD_FLAGS && !(mask & GUEST_SHARED));
+    // Only the edited slice exchanges references. Take the new ones first.
+    for (size_t i = first; i < used; ++i) file_hold(updated[i].file);
+    for (size_t i = first; i < after; ++i) file_put(old[i].file);
     if (mode == RECORD_MAP) kernel_object_mapping_added(memory, object, bits);
     if (mode == RECORD_MAP && !named) kernel_objects_listed(memory, object);
     // The objects of what was replaced or unmapped.
-    for (size_t i = 0; mode != RECORD_FLAGS && memory->objects && i < count; ++i) {
+    for (size_t i = first; mode != RECORD_FLAGS && memory->objects && i < after; ++i) {
         uint64_t low = old[i].start.value, high = low + old[i].size;
         if (low < end && high > start) kernel_objects_unlisted(memory, old[i].object);
     }
@@ -940,8 +971,12 @@ int mm_advise(const MmSpace *space, uint64_t start, uint64_t length, uint64_t ad
 
 // Every mapping's GUEST_LOCKED becomes `set` (GUEST_LOCKED or 0).
 static void mark_all_locked(GuestMemory *memory, unsigned set) {
-    for (size_t i = 0; i < memory->region_count; ++i)
-        memory->regions[i].permissions = (memory->regions[i].permissions & ~(unsigned)GUEST_LOCKED) | set;
+    for (size_t i = 0; i < memory->region_count; ++i) {
+        unsigned *perms = &memory->regions[i].permissions;
+        if ((*perms & GUEST_LOCKED) != set && memory->regions_indexed)
+            memory->regions_indexed |= REGION_RECOALESCE;
+        *perms = (*perms & ~(unsigned)GUEST_LOCKED) | set;
+    }
     memory->stack.permissions = (memory->stack.permissions & ~(unsigned)GUEST_LOCKED) | set;
 }
 
