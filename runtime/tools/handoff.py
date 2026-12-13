@@ -403,10 +403,23 @@ def agent(args):
     with agent_directory(None if sending else args.cache, owner) as work:
         path = work / "cut.snap"
         if sending:
+            started = time.monotonic_ns()
             base = cached_cut(args.cache / owner / "cut.snap", fields[1]) if args.cache else b""
+            request = time.monotonic_ns()
             with child([args.vmia, "snapshot", "--hold", owner, path]) as source:
                 expect(source.stdout, b"FROZEN\n")
-                transmit(path, out, owner, digest(path), base)
+                frozen = time.monotonic_ns()
+                sha = digest(path)
+                hashed = time.monotonic_ns()
+                sent = transmit(path, out, owner, sha, base)
+                if args.timings:
+                    print("handoff source", json.dumps({
+                        "base_ms": (request - started) // 1000000,
+                        "snapshot_ms": (frozen - request) // 1000000,
+                        "digest_ms": (hashed - frozen) // 1000000,
+                        "encode_write_ms": (time.monotonic_ns() - hashed) // 1000000,
+                        "sent_bytes": sent,
+                    }), file=sys.stderr, flush=True)
                 require(inp.read(1) == b"C", "transfer cancelled")
                 retire(source)
                 return 0
@@ -533,7 +546,7 @@ def main():
             p.add_argument("program", nargs="+")
         if name in ("send", "receive"):
             p.add_argument("--cache", type=Path, help="private directory for this endpoint's active bases")
-        if name in ("move", "receive"):
+        if name in ("move", "receive", "send"):
             p.add_argument("--timings", action="store_true", help="report handoff timings on stderr")
         if name == "move":
             p.add_argument("--revision", type=int, required=True)
