@@ -178,7 +178,7 @@ try {
     options.onStep = () => {
       if (!wantSnapshot || snapshotTaken) return false;
       const bytes = vmia.snapshot();
-      if (!bytes) throw new Error('vmia.snapshot() failed');
+      if (!bytes) throw new Error(`no snapshot: ${vmia.snapshotError}`);
       writeFileSync(snapshotOut, bytes);
       snapshotTaken = true;
       return true;

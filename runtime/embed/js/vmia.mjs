@@ -354,6 +354,7 @@ export class Vmia {
   #snapshotRead = null; // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
   #asyncSnapshot = null; // cooperative async range cache for pages without COOP/COEP / SharedArrayBuffer
   #capture = null; // keep the guest between slices while Web Crypto prepares a snapshot
+  #snapshotError = ''; // why the last snapshot() gave null (snapshotError)
   #packs = new Map(); // name -> registered Wasm address and length, never the caller's mutable buffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
 
@@ -769,17 +770,40 @@ export class Vmia {
   }
 
   // Takes a live snapshot of the running guest process (call between slices, e.g. from stdout
-  // callback or timer). Returns a Uint8Array of VMIASNAP bytes, or null on failure.
+  // callback or timer). Returns a Uint8Array of VMIASNAP bytes, or null on failure, with the reason
+  // core gave in snapshotError (as `vmia snapshot` says it natively after "no snapshot: ").
   snapshot() {
+    this.#snapshotError = '';
     const sizePtr = this.#alloc(4);
-    if (!sizePtr) return null;
+    if (!sizePtr) {
+      this.#snapshotError = 'out of memory';
+      return null;
+    }
     const ptr = this.#exports.vmia_snapshot_take(sizePtr);
     const size = this.#view().getUint32(sizePtr, true);
     this.#exports.vmia_free(sizePtr);
-    if (!ptr || !size) return null;
+    if (!ptr || !size) {
+      this.#snapshotError = this.#takeSnapshotError() || 'no snapshot was made';
+      return null;
+    }
     const copy = this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + size);
     this.#exports.vmia_free(ptr);
     return copy;
+  }
+
+  // Why the last snapshot() returned null: core's reason, or '' after one that was taken.
+  get snapshotError() {
+    return this.#snapshotError;
+  }
+
+  #takeSnapshotError() {
+    if (!this.#exports.vmia_snapshot_error) return '';
+    const capacity = 512, at = this.#alloc(capacity);
+    if (!at) return '';
+    const length = this.#exports.vmia_snapshot_error(at, capacity);
+    const text = new TextDecoder().decode(this.#bytes().slice(at, at + length));
+    this.#exports.vmia_free(at);
+    return text;
   }
 
   // The root file system image `name`: `vmia run NAME ...` runs in it.

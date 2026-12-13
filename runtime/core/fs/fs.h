@@ -47,6 +47,10 @@ typedef struct {
     // The identity is where it came from, not what it must be: the restore may bind any file
     // system of the same kind there (a host directory, which the restoring worker is given).
     int rebind;
+    // The runtime supplies it with a device, not the guest (the GPU's drivers, core/fs/gpu_driver.h):
+    // its files are the runtime's and are not saved. A restore whose instance has no such device
+    // goes on without it; one that has it must have it of the same kind here.
+    int supplied;
 } KernelFsSnapshot;
 
 // `fs` is the file system instance given at mount time. `path` is relative to `dir`, has no

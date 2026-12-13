@@ -72,7 +72,7 @@ enum {
     KERNEL_TMPFS_MOUNTS = HOST_TMPFS_MOUNTS,
     KERNEL_TMPFS_MOUNT_NAME = 32,
     KERNEL_TMPFS_MAGIC = 0x53504d54, // "TMPS"
-    KERNEL_TMPFS_VERSION = 5,
+    KERNEL_TMPFS_VERSION = 6,
     KERNEL_TMPFS_XATTRS = HOST_TMPFS_XATTRS,
     KERNEL_TMPFS_XATTR_BYTES = HOST_TMPFS_XATTR_BYTES,
     KERNEL_ASHMEM_RANGES = HOST_ASHMEM_RANGES,
@@ -131,6 +131,7 @@ typedef struct {
     uint32_t flags;                      // KERNEL_MOUNT_*, for operations on open files
     int runtime;                        // mounted with mount(2)
     int retired;                        // removed from the namespace, possibly still open
+    int supplied;                       // the runtime's files, not the guest's (kernel_tmpfs_supply)
 } KernelTmpMount;
 
 typedef struct {
@@ -340,6 +341,12 @@ int kernel_tmpfs_adopt_description(struct Instance *instance, KernelObjectId id,
 int kernel_tmpfs_install_right(struct Instance *instance, GuestFdTable *files, KernelObjectId id, unsigned fd_flags);
 // The name `fs` was attached by ("/dev/shm"), which a snapshot records it by.
 const char *kernel_tmpfs_name(const KernelTmpFs *fs);
+// Marks `fs` as holding what the runtime supplies with a device (the GPU's drivers,
+// core/fs/gpu_driver.h), which a snapshot does not save: its mount is recorded as supplied
+// (KernelFsSnapshot.supplied), its files are not, and a process that holds one of them open or
+// mapped is not saved. kernel_tmpfs_supplied says whether it is.
+void kernel_tmpfs_supply(KernelTmpFs *fs);
+int kernel_tmpfs_supplied(const KernelTmpFs *fs);
 // Whether a mapping's identity (GuestRegion.object, KernelFileOps.memory_object) names a file of
 // `fs`: 0 with its inode number, or -LINUX_ENOENT. What a snapshot records of a shared mapping.
 int kernel_tmpfs_identity_ino(const KernelTmpFs *fs, uint64_t identity, uint64_t *ino);

@@ -49,6 +49,15 @@ static int vulkan_json_open(void *source, uint64_t kflags, GuestFdResource *out)
     return error;
 }
 
+// Snapshots (refactor/11-snapshot.md): a manifest is the runtime's, made at every start with the
+// GPU; a restore without one goes on without it (KernelFsSnapshot.supplied).
+static int manifest_snapshot(void *source, KernelFsSnapshot *out) {
+    (void)source;
+    strcpy(out->kind, "gpu-driver");
+    out->supplied = 1;
+    return 0;
+}
+
 static int write_tmpfs_file(KernelTmpFs *fs, const char *name, const uint8_t *data, size_t size) {
     KernelOpened opened;
     int error = kernel_tmpfs_ops.open(fs, (KernelFsNode){0}, name,
@@ -110,6 +119,7 @@ int kernel_gpu_driver_mount(KernelGpuDriverMount *mount, const KernelGpuDriverBl
     int error = kernel_tmpfs_attach(&mount->lib_dir, instance, "/usr/lib/vmia");
     if (error) return error;
     mount->lib_dir.block = files->block;
+    kernel_tmpfs_supply(&mount->lib_dir);
 
     error = populate_if_empty(&mount->lib_dir, blobs);
     if (error) {
@@ -123,7 +133,7 @@ int kernel_gpu_driver_mount(KernelGpuDriverMount *mount, const KernelGpuDriverBl
         return -LINUX_ENOMEM;
     }
 
-    mount->glvnd_json = (KernelFileMount){.open = glvnd_json_open, .snapshot = NULL, .source = NULL};
+    mount->glvnd_json = (KernelFileMount){.open = glvnd_json_open, .snapshot = manifest_snapshot, .source = NULL};
     if (!kernel_files_mount(files, "/usr/share/glvnd/egl_vendor.d/10_vmia.json", &kernel_filemount_ops,
                             &mount->glvnd_json, (KernelFsNode){0}, KERNEL_MOUNT_READ_ONLY)) {
         kernel_tmpfs_process_exit(&mount->lib_dir);
@@ -131,7 +141,7 @@ int kernel_gpu_driver_mount(KernelGpuDriverMount *mount, const KernelGpuDriverBl
     }
 
     if (blobs->vulkan_icd_bytes && blobs->vulkan_icd_size) {
-        mount->vulkan_icd_json = (KernelFileMount){.open = vulkan_json_open, .snapshot = NULL, .source = NULL};
+        mount->vulkan_icd_json = (KernelFileMount){.open = vulkan_json_open, .snapshot = manifest_snapshot, .source = NULL};
         if (!kernel_files_mount(files, "/usr/share/vulkan/icd.d/vmia_icd.json", &kernel_filemount_ops,
                                 &mount->vulkan_icd_json, (KernelFsNode){0}, KERNEL_MOUNT_READ_ONLY)) {
             kernel_tmpfs_process_exit(&mount->lib_dir);
@@ -147,6 +157,7 @@ int kernel_gpu_driver_join(KernelGpuDriverMount *mount, struct Instance *instanc
     if (!mount->mounted) return 0;
     int error = kernel_tmpfs_attach(&mount->lib_dir, instance, "/usr/lib/vmia");
     if (error) return error;
+    kernel_tmpfs_supply(&mount->lib_dir);
     return populate_if_empty(&mount->lib_dir, &mount->blobs);
 }
 

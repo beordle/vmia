@@ -110,6 +110,8 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 | `tests/web/` | 检查 H：headless Chromium（Playwright，机器上有才跑） |
 | `runtime/embed/web/cloudflare/` | 放到 Cloudflare 上（6.3）：`deploy.sh WEB_DIR [DOMAIN]`，Worker `site.mjs` 从 R2 桶 `vmia-web` 服务这个静态目录 |
 
+vmia 自己的消息（stderr，不经 guest 的终端）在 worker 里给每个换行补上回车（`worker.mjs` 的 `crlf`），否则下一行（提示符）从上一行的末尾那一列开始。Push Back 被拒绝后按钮重新可用，按键回到终端。
+
 页面现在不需要跨源隔离：模块是单线程的 M:1，不用 `SharedArrayBuffer`。两种都测（检查 H）。
 
 ### 6.1 为什么用 xterm.js，放在哪里
@@ -132,7 +134,7 @@ MIT 许可，ES 模块，不依赖别的包。
 `tests/web/run.sh` 构建静态目录，用 `serve.mjs` 服务两次（跨源隔离和不隔离），Playwright 驱动
 headless Chromium（视口 1000x620，`deviceScaleFactor` 1）：等提示符；`ls / | wc -l` 是 17；
 `printf '%.3f\n' 3.14159` 是 3.142；`tty` 是 `/dev/pts/0`；`sleep 10` 后 ^C 立刻回到提示符；
-经剪贴板事件粘贴一行；缩小窗口后 `stty size` 是终端的新大小；最后截图 `OUT/page.png`。然后（不隔离）预先翻译的代码：同一个浏览器上下文访问两次，第一次取发布的模块、在页面里翻译、绝大多数块在映像里跑，第二次全部来自 IndexedDB、不取也不再翻译，再和 `?aot=off` 比一组 busybox 计算的时间（39-aot 第 10.4、10.5 节：约 12 到 14 倍）。
+经剪贴板事件粘贴一行；缩小窗口后 `stty size` 是终端的新大小；最后截图 `OUT/page.png`；再 Push Back（两种服务各一次，[11-snapshot.md](11-snapshot.md)"浏览器页面推回"）：打开着 GPU 驱动的文件时页面按 core 的原因拒绝，关上后拍下 shell，页面里的 shell 继续，`run.sh` 构建的原生 vmia（`OUT/native`）`vmia restore` 它，shell 在原生上继续（变量、目录、umask、`/dev/pts/0`）。然后（不隔离）预先翻译的代码：同一个浏览器上下文访问两次，第一次取发布的模块、在页面里翻译、绝大多数块在映像里跑，第二次全部来自 IndexedDB、不取也不再翻译，再和 `?aot=off` 比一组 busybox 计算的时间（39-aot 第 10.4、10.5 节：约 12 到 14 倍）。
 没有 Node、`VMIA_TEST_ROOTFS`、Playwright 或它的 Chromium 时跳过。
 
 没验证：Safari、Firefox、手机和平板（触屏键盘、iOS 的 WKWebView），真正的 GPU 下的渲染，以及

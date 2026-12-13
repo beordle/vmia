@@ -686,7 +686,7 @@ static int put_tmpfs(KernelSnapshotSave *save, SnapshotWriter *out) {
         KernelTmpFs *fs = tmpfs_of(files, index);
         int seen = 0; // one tmpfs mounted twice is saved once
         for (unsigned before = 0; fs && before < index; ++before) seen |= tmpfs_of(files, before) == fs;
-        if (!fs || seen) continue;
+        if (!fs || seen || kernel_tmpfs_supplied(fs)) continue; // the runtime's files are not saved
         begin_section(out, SNAPSHOT_TMPFS);
         int error = kernel_tmpfs_snapshot_save(fs, out);
         if (error) {
@@ -1204,6 +1204,11 @@ static int memory_plan_build(MemoryPlan *plan, KernelSnapshotSave *save) {
             if (err) return FAIL(save, err, "out of memory planning snapshot regions");
             continue;
         }
+        if (tmpfs && kernel_tmpfs_supplied(tmpfs))
+            return FAIL(save, -LINUX_ENOTSUP,
+                        "a mapping at 0x%llx is of a file of %s, which the runtime supplies with the GPU and a "
+                        "snapshot does not hold",
+                        (unsigned long long)region.start.value, kernel_tmpfs_name(tmpfs));
         if (tmpfs) {
             PlannedRegion item = {.region = region, .kind = REGION_TMPFS_FILE, .stack = (uint8_t)stack,
                                   .tmpfs = tmpfs, .ino = ino};
@@ -1587,7 +1592,9 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
         snapshot_put_u32(out, mount->flags);
         snapshot_put_string(out, what.kind);
         snapshot_put_string(out, what.identity);
-        snapshot_put_u8(out, (uint8_t)what.rebind);
+        // 1: it may be bound anew; 2: supplied (a reader that knows only 1 takes it as bound anew,
+        // and so still asks for the mount).
+        snapshot_put_u8(out, (uint8_t)((what.rebind ? 1 : 0) | (what.supplied ? 2 : 0)));
         snapshot_end(out);
     }
     return 0;
@@ -1673,8 +1680,15 @@ static int put_file(KernelSnapshotSave *save, SnapshotWriter *out, uint32_t inde
     int64_t offset;
     unsigned open_flags;
     // Reopening a core pipe or PTY by path cannot reconstruct its queue/termios, even when devfs/tmpfs names it.
-    int by_object = !kernel_tmpfs_file_identity(file, tmpfs, sizeof(tmpfs), &ino, &offset, &open_flags) ||
-                    kernel_fifo_inode(file) || kernel_shared_fifo_file_id(file, &pipe) || kernel_pty_file(file);
+    int of_tmpfs = !kernel_tmpfs_file_identity(file, tmpfs, sizeof(tmpfs), &ino, &offset, &open_flags);
+    const KernelTmpFs *named = of_tmpfs ? kernel_snapshot_tmpfs_named(save->files, tmpfs) : NULL;
+    if (named && kernel_tmpfs_supplied(named)) {
+        snapshot_cancel(out);
+        return FAIL(save, -LINUX_ENOTSUP,
+                    "descriptor %d is a file of %s, which the runtime supplies with the GPU and a snapshot does not hold",
+                    fd, tmpfs);
+    }
+    int by_object = of_tmpfs || kernel_fifo_inode(file) || kernel_shared_fifo_file_id(file, &pipe) || kernel_pty_file(file);
     int error = by_object ? (file->ops->snapshot ? file->ops->snapshot(file->metadata, out) : -LINUX_ENOTSUP)
                           : put_path_file(save, out, file);
     bool darwin_proc = save->process &&
@@ -2753,7 +2767,9 @@ static int restore_camera(KernelSnapshotRestore *restore, RestoreState *state, u
 
 // The mount the snapshot names must be here, of the same kind, and the same one unless it is
 // bound anew (a host directory); or any file system where the restore remaps it
-// (KernelSnapshotRestore.remap).
+// (KernelSnapshotRestore.remap). One the runtime supplies with a device (KernelFsSnapshot.supplied:
+// the GPU's drivers) may be missing, where the restoring instance has no such device; the
+// snapshot holds no file of it.
 static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)version;
     char prefix[64];
@@ -2762,8 +2778,10 @@ static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, ui
     KernelFsSnapshot recorded;
     snapshot_get_string(in, recorded.kind, sizeof(recorded.kind));
     snapshot_get_string(in, recorded.identity, sizeof(recorded.identity));
-    recorded.rebind = snapshot_get_u8(in) != 0;
-    if (in->error) return FAIL(restore, in->error, "the snapshot's mount table is damaged");
+    uint8_t how = snapshot_get_u8(in);
+    recorded.rebind = (how & 1) != 0;
+    recorded.supplied = (how & 2) != 0;
+    if (in->error || how > 3) return FAIL(restore, in->error ? in->error : -LINUX_EINVAL, "the snapshot's mount table is damaged");
     if (remapped(restore->remap, prefix)) return 0;
     const KernelFiles *files = restore->files;
     for (unsigned i = 0; i < files->fs->mount_count; ++i) {
@@ -2773,13 +2791,14 @@ static int restore_mount(KernelSnapshotRestore *restore, RestoreState *state, ui
         if (!mount->ops->snapshot || mount->ops->snapshot(mount->fs, &here) || strcmp(here.kind, recorded.kind))
             return FAIL(restore, -LINUX_ENODEV, "%s is not a file system of kind %s here", prefix, recorded.kind);
         if (strcmp(here.identity, recorded.identity)) {
-            if (!recorded.rebind)
+            if (!recorded.rebind && !recorded.supplied)
                 return FAIL(restore, -LINUX_ENODEV, "%s is another %s file system here (%s, the snapshot's is %s)",
                             prefix, recorded.kind, here.identity, recorded.identity);
             state->rebound[i] = true;
         }
         return 0;
     }
+    if (recorded.supplied) return 0;
     return FAIL(restore, -LINUX_ENODEV, "the snapshot needs a file system of kind %s at %s%s%s", recorded.kind, prefix,
                 recorded.rebind ? ", bound from " : "", recorded.rebind ? recorded.identity : "");
 }

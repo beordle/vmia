@@ -349,7 +349,10 @@ u32 个数, 然后每个进程和线程一条嵌套记录：
 | `/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`（网络身份的文件挂载，`core/fs/filemount.h`） | `etc-identity` | 文件名 | 内容由 `core/net/identity.h` 生成，各处相同，只需同名 |
 | imagefs | `imagefs` | 镜像的 sha256 | 必须是同一个镜像 |
 | tmpfs | `tmpfs` | 挂载名（`kernel_tmpfs_attach` 的名字：`/dev/shm`、`/tmp`、`/`） | 内容在 TMPFS 节里，恢复进恢复方同名的 tmpfs（必须是空的），inode 号不变；Linux 和 Windows 的 `/dev/shm` 同名，可以互相迁移 |
+| GPU 驱动（`--gpu` 时 core 挂的 `/usr/lib/vmia` tmpfs 和 libglvnd、Vulkan 的 ICD 清单，`core/fs/gpu_driver.h`） | `tmpfs`（`/usr/lib/vmia`）、`gpu-driver`（清单） | 挂载名；清单无 | **随设备提供**（`KernelFsSnapshot.supplied`）：文件是运行时自己的、每次带 GPU 启动时重新做出来，不写 TMPFS 节。恢复方没有这个挂载（没有 GPU，例如原生 `vmia restore` 浏览器页面的 shell）时照样恢复，没有它；有时要同种，身份不比。进程打开着或映射着驱动的文件时拍摄拒绝："descriptor N is a file of /usr/lib/vmia, which the runtime supplies with the GPU and a snapshot does not hold"、"a mapping at 0x... is of a file of /usr/lib/vmia, ..."（用着 GL 的程序因此还拍不了；之前带 `--gpu` 的任何进程都拍不了：清单挂载没有快照钩子） |
 | overlayfs（`core/fs/overlayfs.h`） | `overlay` | 各层的种类和身份，上层在前，逗号分隔（如 `dir:/up,dir:/rootfs`） | 每层都可重新绑定时整个 overlay 可重新绑定：Linux worker 的 `ELFRUN_ROOT_UPPER` 覆盖层恢复时照样给 `ELFRUN_ROOT` 和 `ELFRUN_ROOT_UPPER`（可以是别的目录，但内容应当是拍摄时的上层，打开的文件按路径重新打开）；否则身份要相同。有一层不能保存时拍摄被拒绝并说明是哪一层：Windows `--rootfs-writable` 的 tmpfs 上层是 "the overlay's upper layer is a tmpfs, ..."；Windows 的 `--rootfs-upper DIR` 以宿主目录为上层，可以拍，也可以接 Linux 的 overlay |
+
+MOUNT 记录：string 前缀，u32 标志，string 种类，string 身份，u8：1 可重新绑定，2 随设备提供（2 是后加的，节的版本没变：只认 1 的旧构建把 2 当成可重新绑定，仍要求有这个挂载，所以拒绝而不是悄悄少一个挂载）。
 
 **打开的文件。** 每个打开文件描述只写一次（多个 fd 共享同一描述时，恢复后仍共享），按种类恢复：
 
@@ -448,6 +451,8 @@ Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tm
 **pid 和 tid。** 进程表的每条记录照原编号放回；Windows worker 的线程以 guest tid 为宿主身份（`kernel_ptable_set_host`），主线程即使不是 tid 等于 pid 的那个也保留它的 tid。
 
 **内存。** Windows 以 64 KiB 为分配粒度，恢复时一个映射可能从一个空闲粒度的中间开始（`windows/memory.c` 的 `reserve` 按粒度起点检查是否空闲）。恢复的栈不属于 `windows_mmap` 的保留列表（`windows_allocations_keep`），所以 `execve` 换程序时栈留下，新程序接着用，和正常启动的进程一样。
+
+**浏览器页面推回。** 浏览器页面（`embed/web/`）的 Push Back 在页面里拍下终端上的登录 shell（`snapshotAsync`，`vmia.wasm` 的 `vmia_snapshot_take`），PUT 到 `serve.mjs` 的 `/cos/`，原生 `vmia restore --root rootfs.pack SNAP` 接着跑：变量、工作目录和终端（`/dev/pts/0`，PTY 按 `KERNEL_SNAPSHOT_FILE_PTY` 保存）都在。页面默认带 GPU（`?gpu` 缺省为 auto），所以有 GPU 驱动的挂载；它们是"随设备提供"的（见"挂载"），原生恢复方没有 GPU 也接得上。以前清单挂载没有快照钩子，带 GPU 的页面一律拍不了，而 Node（`node.mjs`，没有 `--gpu`）拍得了，这就是两者的差别。拍不了时 worker 不再把原因写进 guest 的终端，而是留给嵌入方：`vmia_snapshot_error` 导出 core 的原因，`vmia.mjs` 的 `snapshotError`，页面显示 "vmia: no snapshot: <原因>"，和原生 `vmia snapshot` 一样。检查：check H（`tests/web/run.sh`、`tests/web/page.mjs` 的 push back，隔离和不隔离各一次）：拍、页面里的 shell 继续、原生恢复后继续，以及打开着驱动文件时按 core 的原因拒绝。
 
 **演示**（`tests/migrate/run.sh` 自动做这些；`$S` 是一个工作目录，Wine 把 Linux 的 `/` 看成 `Z:\`）：
 

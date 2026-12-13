@@ -271,8 +271,10 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   native on Linux); shell-heavy workloads show it.
 - A snapshot is refused while the instance has a FUSE mount, a shared mapping of a host file (a
   glibc program may map its gconv cache so: under `--root /` on such a host), an AF_UNIX socket it
-  cannot carry (descriptors in flight in it, connections not yet accepted) or
-  a pseudo-terminal of its own, and of a guest that sees the host's own CPU (`--cpu host`) unless
-  `vmia snapshot --same-cpu`.
+  cannot carry (descriptors in flight in it, connections not yet accepted) or a file of the GPU's
+  drivers open or mapped, and of a guest that sees the host's own CPU (`--cpu host`) unless
+  `vmia snapshot --same-cpu`. Pseudo-terminals are saved with their line state (`run -t`, the
+  browser page's shell: its Push Back restores natively with `vmia restore`;
+  `runtime/refactor/11-snapshot.md`).
 - The guest runs with the invoking user's permissions. The Linux worker is for trusted programs;
   it is not a security boundary.

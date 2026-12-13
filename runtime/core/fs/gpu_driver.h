@@ -8,6 +8,11 @@
 // libEGL_vmia.so.0 symlinks), and mounts the standard Khronos libglvnd EGL vendor ICD manifest at
 // /usr/share/glvnd/egl_vendor.d/10_vmia.json. Neither the guest rootfs directory nor a rootfs pack
 // is modified on disk.
+//
+// A snapshot records these mounts as supplied (KernelFsSnapshot.supplied), not their files: they are
+// the runtime's, made anew at every start with the GPU. A restore without a GPU (a native `vmia
+// restore` of the browser page's shell) goes on without them; a process that holds one of the
+// drivers open or mapped is not saved (refactor/11-snapshot.md).
 
 #include "core/fd/files.h"
 #include "core/fs/filemount.h"

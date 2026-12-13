@@ -7,7 +7,13 @@
 // `?aot=off`. Playwright drives the page; it is the machine's, not a dependency of vmia's
 // (PLAYWRIGHT names its package directory). VMIA_TEST_ROOTFS gives the workload's native answer.
 //
-//   node tests/web/page.mjs PLAYWRIGHT_DIR SITE_DIR OUT_DIR
+//   node tests/web/page.mjs PLAYWRIGHT_DIR SITE_DIR OUT_DIR [VMIA]
+//
+// Push Back (refactor/11-snapshot.md, "浏览器页面推回"): the page's shell, on its terminal and with
+// the GPU's drivers mounted, is snapshotted in the page, the shell goes on there, and VMIA (a native
+// vmia; without it this step says it skipped) restores the snapshot (`vmia restore`) and the shell
+// goes on there too, with its variables, working directory, umask and terminal. A shell that holds
+// a file of the drivers open is refused with core's reason.
 //
 // The desktop (?gui, refactor/40-display.md section 5) with each of the page's renderers: the
 // guest's Wayland client tests/web/wl_window (at /usr/local/bin in SITE_DIR's root file system)
@@ -15,7 +21,7 @@
 //
 // Exits 0 when every step passed, 1 when one failed; writes OUT_DIR/page.png and
 // OUT_DIR/desktop-RENDERER.png.
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {createServer as createHttp} from 'node:http';
@@ -23,7 +29,7 @@ import {join} from 'node:path';
 import {inflateSync} from 'node:zlib';
 import {pathToFileURL, fileURLToPath} from 'node:url';
 
-const [playwrightDir, site, out] = process.argv.slice(2);
+const [playwrightDir, site, out, nativeVmia] = process.argv.slice(2);
 const {chromium} = await import(pathToFileURL(join(playwrightDir, 'index.mjs')).href);
 const serve = fileURLToPath(new URL('../../runtime/embed/web/serve.mjs', import.meta.url));
 const {startServer: startRelay} = await import(new URL('../../runtime/embed/wisp/server.mjs', import.meta.url).href);
@@ -267,6 +273,55 @@ async function desktop(browser, url, kind) {
   }
 }
 
+// ---- Push Back (refactor/11-snapshot.md) ----------------------------------------------------------
+
+// Clicks Push Back and waits for what the page says: {pushed} (globalThis.vmiaLastPushed) or {error}.
+async function pushBack(page) {
+  await page.evaluate(() => { globalThis.vmiaLastPushed = undefined; });
+  await page.click('#pushBackBtn');
+  for (const until = Date.now() + 120000; Date.now() < until;) {
+    const pushed = await page.evaluate(() => globalThis.vmiaLastPushed);
+    if (pushed) return {pushed};
+    const status = await page.textContent('#status');
+    if (/no snapshot|failed/.test(status)) return {error: status};
+    await page.waitForTimeout(200);
+  }
+  return {error: `nothing in 120 s: ${await page.textContent('#status')}`};
+}
+
+async function pushBackAndRestore(page, name) {
+  try {
+    // A file of the GPU's drivers held open: not saved, and the page says why, as core says it.
+    if ((await run(page, '[ -e /usr/lib/vmia/libEGL.so.1 ] && echo gpu')) === 'gpu') {
+      await run(page, 'exec 3</usr/lib/vmia/libEGL.so.1');
+      const refused = await pushBack(page);
+      if (refused.error && /no snapshot: descriptor 3 is a file of \/usr\/lib\/vmia/.test(refused.error))
+        ok(`${name}: refused with core's reason (${refused.error})`);
+      else failed(`${name}: refusal`, JSON.stringify(refused));
+      await run(page, 'exec 3<&-');
+    } else {
+      console.log(`web: ${name}: the page has no GPU here: the drivers' refusal skipped`);
+    }
+    // The prompts run() waits for are in ~ (/root).
+    await run(page, 'V=pushed-$((6 * 7)); umask 027');
+    const {pushed, error} = await pushBack(page);
+    if (!pushed) return failed(`${name}: snapshot`, error);
+    ok(`${name}: snapshot of the shell (${(pushed.size / 1024).toFixed(0)} KiB)`);
+    await expectOutput(page, `${name}: the page's shell goes on`, 'echo "$V $PWD $(umask)"', 'pushed-42 /root 0027');
+    if (!nativeVmia) return console.log(`web: ${name}: native restore: no native vmia given: skipped`);
+    const restored = spawnSync(nativeVmia, ['restore', '--root', join(site, 'rootfs.pack'), pushed.path], {
+      input: 'echo "restored: $V $PWD $(umask) $(tty)"\nexit 3\n', encoding: 'utf8', timeout: 120000,
+    });
+    const line = restored.stdout?.split(/\r?\n/).find(l => l.startsWith('restored: '));
+    if (restored.status === 3 && line === 'restored: pushed-42 /root 0027 /dev/pts/0')
+      ok(`${name}: vmia restore goes on natively (${line})`);
+    else failed(`${name}: vmia restore`, `status ${restored.status}, stdout ${JSON.stringify(restored.stdout)}, ` +
+                `stderr ${JSON.stringify(restored.stderr)}`);
+  } catch (error) {
+    failed(name, error.message);
+  }
+}
+
 // WebGPU in headless Chromium: SwiftShader's Vulkan under ANGLE and Dawn. Without these Chromium
 // may give an adapter whose canvas never presents (refactor/40-display.md, section 5).
 const WEBGPU = ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan',
@@ -324,6 +379,7 @@ try {
     await run(page, 'uname -sm; cat /etc/alpine-release; ls /');
     await page.screenshot({path: join(out, 'page.png')});
     console.log(`web: screenshot ${join(out, 'page.png')}`);
+    await pushBackAndRestore(page, 'push back');
     await shell.context.close();
   }
 
@@ -335,6 +391,7 @@ try {
     if (!(await second.page.evaluate(() => self.crossOriginIsolated))) ok('not isolated: crossOriginIsolated false');
     else failed('not isolated', 'crossOriginIsolated without the headers');
     await expectOutput(second.page, 'not isolated: ls / | wc -l', 'ls / | wc -l', '17');
+    await pushBackAndRestore(second.page, 'not isolated: push back');
     await second.context.close();
   }
 

@@ -53,8 +53,9 @@ const worker = new Worker(new URL('worker.mjs', import.meta.url), {type: 'module
 const encoder = new TextEncoder();
 
 // Keys and pastes (xterm.js gives both as onData, a paste bracketed when the guest asked for it).
-// A live-migrated process uses pipe stdin/stdout (snapshots exclude PTYs), so in ?restore= mode
-// translate CR to LF and locally echo lines to the terminal.
+// A live-migrated process is taken to use pipe stdin/stdout (a native `vmia run` without -t; a
+// snapshot does keep a pseudo-terminal, refactor/11-snapshot.md), so in ?restore= mode translate
+// CR to LF and locally echo lines to the terminal.
 let pipeLine = '';
 terminal.onData(text => {
   if (!liveMigrated) {
@@ -115,6 +116,15 @@ addEventListener('pagehide', () => {
 });
 step(`page loaded (${navigator.userAgent})`);
 
+// Push Back (refactor/11-snapshot.md): a push is out from the click until the worker says how it
+// went; then the button is there again, and the keys go back to the terminal.
+let pushing = false;
+const pushed = () => {
+  pushing = false;
+  if (pushBackBtn) pushBackBtn.disabled = false;
+  if (!gui) terminal.focus();
+};
+
 worker.onmessage = ({data}) => {
   switch (data.type) {
   case 'trail': step(data.text, data.replace); break;
@@ -127,15 +137,20 @@ worker.onmessage = ({data}) => {
     if (!gui) terminal.focus();
     break;
   case 'pushed':
-    if (pushBackBtn) pushBackBtn.disabled = false;
+    pushed();
     say(`Pushed snapshot (${(data.size / 1024).toFixed(0)} KiB) -> ${data.url}${data.path ? ` (${data.path})` : ''}`);
     globalThis.vmiaLastPushed = data;
     break;
   case 'exit':
+    pushing = false;
     if (pushBackBtn) pushBackBtn.disabled = true;
     say(`The shell ended with status ${data.status}. Reload the page for a new one.`);
     break;
-  case 'error': say(data.text, true); break;
+  case 'error':
+    // A push that was refused (vmia: no snapshot: core's reason) can be tried again.
+    if (pushing) pushed();
+    say(data.text, true);
+    break;
   case 'aot': globalThis.vmiaAot = data.aot; break;
   case 'audio-open': audioPlayer?.open(data.id, data.rate, data.channels, data.bits); break;
   case 'audio-write': audioPlayer?.write(data.id, data.pcm); break;
@@ -168,6 +183,7 @@ globalThis.vmiaLastVisit = lastVisit;
 if (pushBackBtn) {
   pushBackBtn.addEventListener('click', () => {
     pushBackBtn.disabled = true;
+    pushing = true;
     say('Taking live snapshot and uploading to /cos/from-web.snap…');
     worker.postMessage({type: 'push_back', url: query.get('push') || '/cos/from-web.snap'});
   });

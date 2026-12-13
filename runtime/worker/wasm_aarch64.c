@@ -53,6 +53,7 @@
 #include "worker/wasm_aot_rt.h"
 #include "worker/wasm_fast_path.h"
 
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -173,6 +174,7 @@ static struct {
     WasmSnapshotImportSource snap_src;
     SnapshotBlockCache snap_cache;
     int snap_cache_ready;
+    char snapshot_error[256]; // why the last vmia_snapshot_take gave nothing (vmia_snapshot_error)
 } worker;
 
 static const char *const sandboxes[] = {"none", NULL};
@@ -1093,9 +1095,31 @@ static int wasm_a64_capture_member_cb(void *host, unsigned index, uint32_t pid, 
                                 out_buf, err_msg, err_cap);
 }
 
+// Why a snapshot was not taken, as core says it (kernel_snapshot_session_save's message): kept for
+// the embedder (vmia_snapshot_error), which says it as `vmia snapshot` says it natively ("no
+// snapshot: ..."), rather than written into the guest's terminal.
+static void *snapshot_refused(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void *snapshot_refused(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(worker.snapshot_error, sizeof(worker.snapshot_error), format, args);
+    va_end(args);
+    return NULL;
+}
+
+// The reason the last vmia_snapshot_take returned NULL, NUL-terminated in `out` (at most
+// `capacity` bytes): its length, 0 when it was taken.
+WASM_EXPORT("vmia_snapshot_error") uint32_t vmia_snapshot_error(char *out, uint32_t capacity) {
+    if (!out || !capacity) return 0;
+    snprintf(out, capacity, "%s", worker.snapshot_error);
+    return (uint32_t)strlen(out);
+}
+
 WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
     if (out_size) *out_size = 0;
-    if (!worker.started || atomic_load_explicit(&worker.finished, memory_order_acquire) || !worker.first) return NULL;
+    worker.snapshot_error[0] = 0;
+    if (!worker.started || atomic_load_explicit(&worker.finished, memory_order_acquire) || !worker.first)
+        return snapshot_refused("the guest is not running");
 
     WasmA64SessionSaveCtx ctx = {0};
     uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
@@ -1106,11 +1130,12 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
     }
     for (KernelProcess *kp = worker.inprocess.set.first; kp; kp = kp->set_next) {
         if (kp == &worker.first->process || !kp->tasks) continue;
-        if (proc_count >= SNAPSHOT_SESSION_LIMIT) return NULL;
+        if (proc_count >= SNAPSHOT_SESSION_LIMIT)
+            return snapshot_refused("the instance has more than %u processes", (unsigned)SNAPSHOT_SESSION_LIMIT);
         ctx.procs[proc_count] = process_of(kp);
         pids[proc_count++] = (uint32_t)kp->pid;
     }
-    if (!proc_count) return NULL;
+    if (!proc_count) return snapshot_refused("the guest has no live process");
 
     char err_msg[256] = {0};
     SnapshotBuffer out_buf = {0};
@@ -1118,9 +1143,9 @@ WASM_EXPORT("vmia_snapshot_take") void *vmia_snapshot_take(uint32_t *out_size) {
     int err = kernel_snapshot_session_save(snapshot_collect, &out_buf, pids, proc_count, &ops, &ctx,
                                            err_msg, sizeof(err_msg));
     if (err || !out_buf.data) {
-        fprintf(stderr, "vmia-aarch64: snapshot failed (%d): %s\n", err, err_msg[0] ? err_msg : "error");
         free(out_buf.data);
-        return NULL;
+        if (err_msg[0]) return snapshot_refused("%s", err_msg);
+        return snapshot_refused("the snapshot failed (Linux errno %d)", -err);
     }
     if (out_size) *out_size = (uint32_t)out_buf.size;
     return out_buf.data;

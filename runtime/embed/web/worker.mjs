@@ -196,12 +196,25 @@ async function createCosRangeReader(rawUrl) {
   return reader;
 }
 
+// `bytes` with a carriage return before each line feed that has none.
+function crlf(bytes) {
+  let feeds = 0;
+  for (let i = 0; i < bytes.length; ++i) if (bytes[i] === 10 && (i === 0 || bytes[i - 1] !== 13)) ++feeds;
+  if (!feeds) return bytes;
+  const out = new Uint8Array(bytes.length + feeds);
+  for (let i = 0, o = 0; i < bytes.length; ++i) {
+    if (bytes[i] === 10 && (i === 0 || bytes[i - 1] !== 13)) out[o++] = 13;
+    out[o++] = bytes[i];
+  }
+  return out;
+}
+
 async function pushBackSnapshot(targetUrl) {
   if (!vmia) return;
   try {
     const snap = await vmia.snapshotAsync('rootfs');
     if (!snap || !snap.length) {
-      postMessage({type: 'error', text: 'vmia: snapshot failed (process may have exited or have uncheckpointable fds)'});
+      postMessage({type: 'error', text: `vmia: no snapshot: ${vmia.snapshotError}`});
       return;
     }
     const url = new URL(targetUrl || '/cos/from-web.snap', import.meta.url).href;
@@ -239,7 +252,12 @@ onmessage = async ({data}) => {
     let nextAudioId = 1;
     const output = {
       stdout: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
-      stderr: bytes => postMessage({type: 'output', bytes}, [bytes.buffer]),
+      // vmia's own messages: the guest's go through its terminal, which ends lines as a terminal
+      // does; these come past it, so each line feed is given its carriage return here.
+      stderr: bytes => {
+        const lines = crlf(bytes);
+        postMessage({type: 'output', bytes: lines}, [lines.buffer]);
+      },
       network: data.wisp ? new WispNetwork() : undefined,
       audio: data.audio ? {
         open: (rate, channels, bits) => {
@@ -665,7 +683,7 @@ function apply(message) {
 async function sendSnapshot(instance) {
   const snap = await instance.snapshotAsync('rootfs');
   if (!snap || !snap.length) {
-    postMessage({type: 'error', text: 'vmia: snapshot failed (process may have exited or have uncheckpointable fds)'});
+    postMessage({type: 'error', text: `vmia: no snapshot: ${instance.snapshotError}`});
   } else {
     postMessage({type: 'snapshot', bytes: snap}, [snap.buffer]);
   }

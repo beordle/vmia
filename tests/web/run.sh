@@ -9,7 +9,9 @@
 # image's modules and translating what the interpreter ran, the second taking all of it from
 # IndexedDB, and a busybox workload timed against the interpreter alone (?aot=off); then the desktop
 # with each renderer, a Wayland client of its own (tests/web/wl_window.c) in a copy of the root
-# file system (BUILD_DIR/root, with /usr/local/bin/wl_window).
+# file system (BUILD_DIR/root, with /usr/local/bin/wl_window); and Push Back: the page's shell
+# snapshotted in the page and restored by a native vmia (runtime/tools/build_linux.sh, in
+# BUILD_DIR/native), where it goes on (refactor/11-snapshot.md).
 #
 #   sh tests/web/run.sh BUILD_DIR
 #
@@ -55,4 +57,8 @@ cp -a "$root" "$out/root"
 mkdir -p "$out/root/usr/local/bin"
 "$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/web/wl_window.c" -o "$out/root/usr/local/bin/wl_window"
 ZIG=$zig sh "$repo/runtime/tools/build_web.sh" "$out/root" "$out/site"
-"$node" "$repo/tests/web/page.mjs" "$playwright" "$out/site" "$out"
+# The native vmia that restores what the page pushes back.
+ZIG=$zig sh "$repo/runtime/tools/build_linux.sh" "$out/native" >"$out/native.log" 2>&1 ||
+    { cat "$out/native.log" >&2; exit 1; }
+rm -rf "$out/site/cos"
+"$node" "$repo/tests/web/page.mjs" "$playwright" "$out/site" "$out" "$out/native/vmia"

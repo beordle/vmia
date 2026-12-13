@@ -1455,7 +1455,8 @@ static int file_snapshot(void *object, SnapshotWriter *out) {
     KernelTmpFs *fs = file->fs;
     if (is_darwin_shm(fs)) return -LINUX_EOPNOTSUPP; // This name space is not in the snapshot's mount table.
     lock(fs);
-    if (node_at(fs, file->node)->ashmem) {
+    // A file the runtime supplies is not in the snapshot (kernel_tmpfs_supply).
+    if (node_at(fs, file->node)->ashmem || mount_of(fs)->supplied) {
         unlock(fs);
         return -LINUX_ENOTSUP;
     }
@@ -2343,6 +2344,7 @@ static int tmpfs_snapshot(void *instance, KernelFsSnapshot *out) {
     KernelTmpFs *fs = instance;
     strcpy(out->kind, "tmpfs");
     snprintf(out->identity, sizeof(out->identity), "%s", mount_of(fs)->name);
+    out->supplied = mount_of(fs)->supplied;
     return 0;
 }
 
@@ -3531,6 +3533,14 @@ int kernel_tmpfs_install_right(Instance *instance, GuestFdTable *files, KernelOb
 }
 
 const char *kernel_tmpfs_name(const KernelTmpFs *fs) { return mount_of(fs)->name; }
+
+void kernel_tmpfs_supply(KernelTmpFs *fs) {
+    lock(fs);
+    mount_of(fs)->supplied = 1;
+    unlock(fs);
+}
+
+int kernel_tmpfs_supplied(const KernelTmpFs *fs) { return fs->store && mount_of(fs)->supplied; }
 
 int kernel_tmpfs_identity_ino(const KernelTmpFs *fs, uint64_t identity, uint64_t *ino) {
     if (!fs->store || identity >> IDENTITY_SHIFT != mount_of(fs)->device) return -LINUX_ENOENT;
