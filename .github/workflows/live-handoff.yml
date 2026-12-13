@@ -8,6 +8,9 @@ on:
       workloads:
         type: boolean
         default: false
+      node_return_soak:
+        type: boolean
+        default: false
       soak:
         type: boolean
         default: false
@@ -25,8 +28,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check exclusive Node.js soak selection
+        if: inputs.node_return_soak && (inputs.workloads || inputs.soak || inputs.measure_bytes)
+        run: echo "Run the Node.js soak separately from other handoff suites" >&2 && exit 2
       - name: Build both launchers and a common guest image
-        run: sh tests/matrix/live_fixture.sh "$RUNNER_TEMP/live" "${{ inputs.workloads }}"
+        run: sh tests/matrix/live_fixture.sh "$RUNNER_TEMP/live" "${{ inputs.workloads || inputs.node_return_soak }}"
       - name: Build the offline snapshot measurement codec
         if: inputs.measure_bytes
         run: |
@@ -53,6 +59,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/live"
           set -- test
+          if [ "${{ inputs.node_return_soak }}" = true ]; then set -- "$@" --node-return-soak; fi
           if [ "${{ inputs.workloads }}" = true ]; then set -- "$@" --workloads; fi
           if [ "${{ inputs.soak }}" = true ]; then set -- "$@" --soak; fi
           if [ "${{ inputs.measure_bytes }}" = true ]; then set -- "$@" --measure-bytes; fi

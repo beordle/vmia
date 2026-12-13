@@ -378,7 +378,8 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
 
         def line(p):
             data = p.stdout.readline()
-            check(data, f"guest stopped early (exit={p.poll()})")
+            if not data:
+                raise RuntimeError(f"guest stopped early (exit={p.wait(timeout=15)})")
             return data.strip()
 
         src = launch([*tool, "run", *base, "--cpu", "x86-64-v2", "--", *program])
@@ -387,6 +388,7 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
             expected = Path(workload + ".expected").read_bytes().splitlines()
             check(len(expected) == 3 and log == expected[:1], f"native phase 0 mismatch: {log}")
         authority = handoff.Authority(store)
+        stack.callback(authority.db.close)
         for failure in failovers:
             Path("mode").write_text(failure)
             failed = subprocess.run(move, env=env, stdout=subprocess.PIPE, timeout=110)
@@ -396,7 +398,7 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
             log.append(line(src))
             print(f"{failure}: source continued at {log[-1].decode()}", flush=True)
 
-        def transfer(before, cmd, label, restart=False):
+        def transfer(before, cmd, label, restore_mode, restart=False):
             log.append(line(before))
             start = time.monotonic()
             last = start
@@ -420,7 +422,10 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
                 check(status["phase"] == "committed", "lost transfer decision")
                 resume = [*tool, "resume", *base, "--attempt", status["last_attempt"]]
                 after = launch(resume)
-            first = line(after)
+            try:
+                first = line(after)
+            except RuntimeError as exc:
+                raise RuntimeError(f"{label} ({restore_mode}) before first output, last={log[-1][:80]!r}: {exc}") from exc
             now = time.monotonic()
             log.append(first)
             print(f"{label}: request to first output {(now-start)*1000:.0f} ms, "
@@ -432,13 +437,16 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
             return after
 
         Path("mode").write_text("work-" + mode if workload else mode)
-        mid = transfer(src, move, "Linux -> Windows")
+        mid = transfer(src, move, "Linux -> Windows", mode)
         authority.check(1, "active")
         if workload:
             while log[-1].startswith(b"tick "):
                 log.append(line(mid))
             check(log[-1] == expected[1], f"Windows phase 1 mismatch: {log[-1]}")
         back = [*tool, "move", *base, "--timings", "--revision", "1"]
+        if workload == "build":
+            # Only the Linux receiver writes diagnostics. Guest stdout is the workload protocol.
+            back.append("--shadow-faults")
         if mode == "eager":
             back.append("--lazy")
         if recover:
@@ -452,12 +460,19 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
             Path("mode").write_text(mode)
         if workload:
             Path("mode").write_text(workload)
-        dst = transfer(mid, back, "Windows -> Linux", recover)
-        if workload:
-            advance(vmia, authority.check(2, "active")["owner"], 2, env)
-        log.extend(dst.stdout.read().splitlines())
-        check(dst.wait(timeout=30) == 0, "return failed")
-        authority.check(2, "finished")
+        try:
+            dst = transfer(mid, back, "Windows -> Linux", "lazy" if "--lazy" in back else "eager", recover)
+            if workload:
+                advance(vmia, authority.check(2, "active")["owner"], 2, env)
+            log.extend(dst.stdout.read().splitlines())
+            status = dst.wait(timeout=30)
+            check(status == 0, f"return failed (exit={status})")
+            authority.check(2, "finished")
+        except Exception:
+            if workload == "build":
+                with contextlib.suppress(Exception):
+                    report_return_failure(authority, log, mode)
+            raise
         if workload:
             phases = [x for x in log if not x.startswith(b"tick ")]
             ticks = [x for x in log if x.startswith(b"tick ")]
@@ -482,7 +497,20 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
                 handoff_bytes.measure(store, authority, PACK, "codec.so", mode)
 
 
-def test(listener_path, measure_bytes=False, soak=False, workloads=False):
+def report_return_failure(authority, log, mode):
+    # The temporary ledger is about to disappear. Keep identifiers and hashes, never guest pages.
+    head = authority.head()
+    cuts = [dict(row) for row in authority.db.execute(
+        "SELECT base, attempt, phase, snapshot, EXISTS(SELECT 1 FROM retired r "
+        "WHERE r.attempt=receipt.attempt AND r.owner=receipt.source) AS retired FROM receipt ORDER BY base")]
+    print("Node return failure", json.dumps({
+        "restore": "lazy" if mode == "eager" else "eager", "revision": head["revision"],
+        "phase": head["phase"], "owner": head["owner"], "pack": head["pack"], "cuts": cuts,
+        "last": [line[:120].decode("ascii", "replace") for line in log[-3:]],
+    }), file=sys.stderr, flush=True)
+
+
+def test(listener_path, measure_bytes=False, soak=False, workloads=False, node_return_soak=False):
     python = ["/usr/bin/python3", "-B", "/live_writer.py"]
     node = ["/usr/bin/node", "/live_writer.js"]
     # Pass the probe as source so the measured root pack stays unchanged.
@@ -510,21 +538,28 @@ def test(listener_path, measure_bytes=False, soak=False, workloads=False):
         for name, program in programs.items():
             for mode in ("eager", "lazy"):
                 cases.append((program, mode, [], False, name))
+    if node_return_soak:
+        # The original exit 139 was on the lazy Linux return, after an eager Windows restore.
+        cases = [(["/usr/bin/node", "/live_build.mjs", "/src"], "eager", [], False, "build")] * 100
     failures = []
     try:
         if soak:
             subprocess.run([sys.executable, PUBLIC / "handoff_soak.py", "linux/vmia", PACK, "--cpu", "x86-64-v2",
                             "--remote", "--listener", listener_path], check=True, timeout=900)
-        for program, mode, faults, recover, workload in cases:
-            print("Live handoff", program[:3] if "-c" in program else program, mode, flush=True)
+        for number, (program, mode, faults, recover, workload) in enumerate(cases, 1):
+            print("Live handoff", f"{number}/{len(cases)}", program[:3] if "-c" in program else program, "outbound", mode,
+                  "return", "lazy" if mode == "eager" else "eager", flush=True)
             try:
                 with tempfile.TemporaryDirectory(dir="/tmp") as work:
                     exercise(Path(work), program, mode, faults, recover, measure_bytes, listener_path, workload)
             except Exception:
                 traceback.print_exc()
-                failures.append((program, mode, recover))
+                failures.append((number, program, mode, recover))
     finally:
         endpoint("stop", listener_path)
+    if node_return_soak:
+        print("Node return soak", json.dumps({"rounds": len(cases), "passed": len(cases) - len(failures),
+                                             "failed_rounds": [item[0] for item in failures]}), flush=True)
     check(not failures, failures)
 
 
@@ -538,4 +573,5 @@ if __name__ == "__main__":
         sys.exit(endpoint(*sys.argv[2:]))
     elif action == "test":
         with warm_listener() as path:
-            test(path, "--measure-bytes" in sys.argv[2:], "--soak" in sys.argv[2:], "--workloads" in sys.argv[2:])
+            test(path, "--measure-bytes" in sys.argv[2:], "--soak" in sys.argv[2:], "--workloads" in sys.argv[2:],
+                 "--node-return-soak" in sys.argv[2:])
