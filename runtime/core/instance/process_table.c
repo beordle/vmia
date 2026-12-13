@@ -4013,6 +4013,22 @@ static void drop_queued(KernelPidTable *records, unsigned slot) {
     list->tail = 0;
 }
 
+// The threads that may take a signal queued for process `pid` (its thread `tid`, or 0 for any) look
+// at the table as their system calls end (KERNEL_PID_WORK_QUEUED). Under the lock.
+static void mark_queued(KernelPidTable *records, int32_t pid, int32_t tid) {
+    if (tid) {
+        KernelPidRecord *thread = find(records, tid);
+        if (thread) atomic_fetch_or_explicit(&thread->work, KERNEL_PID_WORK_QUEUED, memory_order_release);
+        return;
+    }
+    unsigned used = used_slots(records);
+    for (unsigned index = 0; index < used; ++index) {
+        KernelPidRecord *record = &records->records[index];
+        if (record->state != KERNEL_PID_FREE && record->state != KERNEL_PID_ZOMBIE && record->tgid == pid)
+            atomic_fetch_or_explicit(&record->work, KERNEL_PID_WORK_QUEUED, memory_order_release);
+    }
+}
+
 int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t tid, const LinuxSignalfdSiginfo *info) {
     KernelPidTable *records = table->records;
     int signal = (int)info->ssi_signo;
@@ -4061,6 +4077,10 @@ int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t t
             else list->head = link;
             list->tail = link;
             queued = 1;
+            // Linux makes a signal pending before kill returns: what the receiver sees of the
+            // sender's next steps (a pipe it closes, a futex it wakes) must not come before it.
+            // Its relay may run later than that, so the receiver looks as its call ends.
+            mark_queued(records, pid, tid);
         } else {
             error = info->ssi_code == SI_USER_ ? 1 : -LINUX_EAGAIN;
         }

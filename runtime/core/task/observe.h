@@ -11,7 +11,8 @@
 // Only the thread sets and clears the bits that say what to do. Anyone else adds
 // KERNEL_WORK_REFRESH (kernel_ptable_observe, kernel_observe_mark), and the thread, at its next
 // call, works the word out again from what it has (kernel_observe_refresh): its seccomp filter,
-// --trace, the perf events that count it, its tracer.
+// --trace, the perf events that count it, its tracer. A sender of a signal adds KERNEL_WORK_QUEUED,
+// which the thread clears as its call ends.
 
 #include "core/instance/process_table.h"
 #include "core/task/task.h"
@@ -24,6 +25,11 @@ enum {
     KERNEL_WORK_PERF = 1u << 2,                // perf events count the thread, or its process maps rings
     KERNEL_WORK_TRACE = 1u << 3,               // --trace prints each call (linux_trace_syscall)
     KERNEL_WORK_PTRACE = 1u << 4,              // a tracer traces the thread (kernel_ptrace_syscall_enter)
+    // Signals wait in the process table for the thread's process (kernel_ptable_queue_signal): the
+    // thread takes them as its call ends (kernel_syscall_exit), so that what the sender did after
+    // sending does not reach it first. Added by any sender, like KERNEL_WORK_REFRESH; cleared by the
+    // thread. Nothing to do on the way in.
+    KERNEL_WORK_QUEUED = KERNEL_PID_WORK_QUEUED,
 };
 
 // The way out (KernelTask.exit_work), as Linux's TIF_SIGPENDING and TIF_NOTIFY_RESUME: what a

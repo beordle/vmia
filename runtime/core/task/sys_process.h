@@ -162,7 +162,9 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
 // sender's pid is shown as the receiver sees it, and one for a process the sender's host process
 // runs is pending before this returns (it adds the SIGNAL class's locks to what `sender` holds),
 // unless the sender sleeps (between kernel_block_begin and kernel_block_end); otherwise, and
-// without a sender (a reaper's), the receiver takes it when its relay runs. 0, -ESRCH or -EAGAIN.
+// without a sender (a reaper's), the receiver takes it when its relay runs, or as a system call of
+// one of its threads ends (KERNEL_WORK_QUEUED, kernel_syscall_exit), whichever comes first.
+// 0, -ESRCH or -EAGAIN.
 int64_t kernel_process_queue_signal(KernelProcessTable *table, struct KernelTask *sender,
                                     const struct KernelSignalTarget *target, int32_t tid,
                                     const LinuxSignalfdSiginfo *info);

@@ -138,8 +138,11 @@ enum {
 };
 
 // What a new record's thread has to do at its first system call, and what kernel_ptable_observe adds:
-// look again at everything (KERNEL_WORK_REFRESH of core/task/observe.h).
-enum { KERNEL_PID_WORK_NEW = 1 };
+// look again at everything (KERNEL_WORK_REFRESH of core/task/observe.h). And what
+// kernel_ptable_queue_signal adds to the records of the threads a signal it queued may be for:
+// signals wait in the table for the thread's process (KERNEL_WORK_QUEUED), which the thread takes
+// as its system call ends (kernel_syscall_exit), not only when its host process's relay runs.
+enum { KERNEL_PID_WORK_NEW = 1, KERNEL_PID_WORK_QUEUED = 1u << 31 };
 
 typedef struct {
     uint32_t role;
@@ -167,7 +170,8 @@ typedef struct {
     // What the thread's system calls have to do on the way in and out besides running
     // (KERNEL_WORK_*, core/task/observe.h): the word the thread reads before each call. Its owner
     // thread sets and clears the bits; anyone else, in any host process of the instance, only adds
-    // KERNEL_WORK_REFRESH (kernel_ptable_observe), which the thread acts on at its next call.
+    // KERNEL_WORK_REFRESH (kernel_ptable_observe), which the thread acts on at its next call, and
+    // KERNEL_WORK_QUEUED (kernel_ptable_queue_signal), which it acts on as its call ends.
     _Atomic uint32_t work;
     // What the host needs to reach it: for a process, its host process; for a thread, its host
     // process and its host thread. Opaque to core/ (a host pid, a Windows process id...).
@@ -1122,8 +1126,9 @@ int kernel_ptable_in_foreground(const KernelProcessTable *table, int32_t pid, ui
 // another host process meanwhile (a vfork child's execve) waits for the new one, which takes what
 // is queued for it as it starts.
 
-// Queues `info` for guest process `pid`, for its thread `tid` (0: the process), and rings the
-// doorbell of the host process that runs it. A standard signal already queued for the same
+// Queues `info` for guest process `pid`, for its thread `tid` (0: the process), marks the records of
+// the threads that may take it (KERNEL_PID_WORK_QUEUED: `tid`'s, or every thread's of the process),
+// and rings the doorbell of the host process that runs it. A standard signal already queued for the same
 // receiver is not queued twice. 0, -ESRCH (no such live process), or -EAGAIN (no room: a
 // kill(2)'s signal, whose info Linux may lose, then counts as sent).
 int kernel_ptable_queue_signal(KernelProcessTable *table, int32_t pid, int32_t tid, const LinuxSignalfdSiginfo *info);

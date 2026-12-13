@@ -917,6 +917,11 @@ static void deliver(KernelTask *task, GuestContext *regs, uint64_t number, int i
 static void force_signal(KernelTask *task, const LinuxSignalfdSiginfo *info);
 static void exit_work(KernelTask *task, uint64_t number, int64_t result);
 
+// Whether signals wait in the table for the thread's process (KERNEL_WORK_QUEUED).
+static inline uint32_t queued_work(const KernelTask *task) {
+    return task->work ? atomic_load_explicit(task->work, memory_order_acquire) & KERNEL_WORK_QUEUED : 0;
+}
+
 int kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     GuestContext *quiet = task->regs;
     KernelProcess *process = task->process;
@@ -924,7 +929,9 @@ int kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     // state of its own waits, and the call was not interrupted (EINTR, ERESTARTNOINTR), which a
     // restart may take back.
     if (__builtin_expect(!(atomic_load_explicit(&task->exit_work, memory_order_acquire) |
-                           atomic_load_explicit(&process->exit_work, memory_order_acquire)), 1) &&
+                           atomic_load_explicit(&process->exit_work, memory_order_acquire) |
+                           queued_work(task)),
+                         1) &&
         quiet && result != -LINUX_EINTR && result != -LINUX_ERESTARTNOINTR && delivers(process)) {
         task->regs = NULL;
         process->abi->syscall_return(quiet, result);
@@ -934,6 +941,17 @@ int kernel_syscall_exit(KernelTask *task, uint64_t number, int64_t result) {
     atomic_exchange_explicit(&task->exit_work, 0, memory_order_seq_cst);
     if (atomic_load_explicit(&process->exit_work, memory_order_relaxed))
         atomic_exchange_explicit(&process->exit_work, 0, memory_order_seq_cst);
+    // Signals another process queued for this one in the table (KERNEL_WORK_QUEUED): pending now,
+    // as they were when their kill returned, before the call returns what the sender did next. The
+    // bit goes first: one queued meanwhile marks it again. The relay may have taken them already.
+    if (queued_work(task)) {
+        atomic_fetch_and_explicit(task->work, ~(uint32_t)KERNEL_WORK_QUEUED, memory_order_seq_cst);
+        KernelProcessTable *table = kernel_process_table(process);
+        if (table) {
+            kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+            kernel_signal_receive(table, process);
+        }
+    }
     exit_work(task, number, result);
     // A vfork child's thread looks at its parents' signals at each return (deliver, forward).
     if (task->process->vfork) kernel_observe_exit(task, KERNEL_EXIT_STATE);

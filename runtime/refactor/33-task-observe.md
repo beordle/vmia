@@ -34,8 +34,9 @@ Linux 早就把这件事统一了：5.11 起的 generic entry（`kernel/entry/co
 | `KERNEL_WORK_PERF` | 有 perf 事件计数这个线程，或本进程映射着要回收的环 |
 | `KERNEL_WORK_TRACE` | `--trace` 打开 |
 | `KERNEL_WORK_PTRACE` | 有 tracer 跟踪这个线程（32-ptrace.md 第 5 节第 3 步） |
+| `KERNEL_WORK_QUEUED` | 进程表里有发给本线程所在进程（或本线程）的信号等着取（`kernel_ptable_queue_signal`）；系统调用**返回**时取（见 2.4），进入时不用做什么 |
 
-规则只有一条：**只有线程自己设、清 SECCOMP/PERF/TRACE/PTRACE；别人只能加 REFRESH**（`kernel_ptable_observe`、`kernel_observe_mark`）。线程在下一次系统调用时先清 REFRESH、再读各来源、再写回（`kernel_observe_refresh`）；期间别人加的 REFRESH 会保留，下次再算。这样没有丢更新的竞争，也不需要锁。新记录生来带 REFRESH（`KERNEL_PID_WORK_NEW`）。
+规则只有一条：**只有线程自己设、清 SECCOMP/PERF/TRACE/PTRACE；别人只能加 REFRESH**（`kernel_ptable_observe`、`kernel_observe_mark`）**和 QUEUED**（发信号的一方，在进程表的锁下；线程自己在返回时清）。线程在下一次系统调用时先清 REFRESH、再读各来源、再写回（`kernel_observe_refresh`）；期间别人加的 REFRESH 会保留，下次再算。这样没有丢更新的竞争，也不需要锁。新记录生来带 REFRESH（`KERNEL_PID_WORK_NEW`）。
 
 谁加 REFRESH：
 
@@ -68,6 +69,8 @@ return run_syscall(...);  // 只执行调用本身
 | `KERNEL_EXIT_STATE` | 线程自己的状态：要恢复的掩码（`sigsuspend`、`ppoll`），seccomp 陷阱，不能重启的调用（套接字超时），正在运行 vfork 子进程 |
 
 还有一个进程级的字 `KernelProcess.exit_work`：信号发给进程、但没有选出接收线程时，由下一个返回的线程去看。
+
+另一个进程发来的信号先排在进程表里（`kernel_ptable_queue_signal`），再按门铃让接收方宿主进程的 relay 线程取走、挂到线程上。relay 是异步的：发送方的 `kill`/`pidfd_send_signal` 返回后接着做的事（关掉管道、唤醒 futex）可能先到接收方，接收方的 `read` 读到 EOF 返回时信号还没挂上，处理函数就没在 `read` 返回之前运行。Linux 在 `kill` 返回前信号已经挂起，接收方从这次调用返回时一定先处理它。所以发送方在表锁下给可能接收它的线程记录的工作字加 `KERNEL_WORK_QUEUED`（发给线程的只加那个线程的，发给进程的加进程里每个线程的），接收线程返回时看到这一位（快路径多读一次自己的工作字），先清位，再拿 SIGNAL 锁按 relay 的做法取走本进程排着的信号（`kernel_signal_receive`），然后照常投递。relay 先取走了也没关系，取是在表锁下的。不论接收方和发送方是不是同一个宿主进程（窗口模式下 fork 出的子进程在同一个宿主进程里，管道是进程内的，唤醒更快），都走这一条。检查：`tests/linux/pidfd.c` 的 `send-before-eof`（200 轮，`kill` 和 `pidfd_send_signal` 交替），原生、普通模式、两种窗口都跑；改动前三种模式都稳定失败，原来的 `shadow-pidfd-window-chunked` 的 `send-received` 在负载下偶发失败（4 个 CPU 占满时约 1/50）也是它。没覆盖到的：vfork 子进程运行时，信号发给它的父进程，线程的工作字是子进程那条记录的，仍然等 relay。
 
 - **规则**：这个字是线程自己的，所有写者都在它所在的宿主进程里（发信号的线程、信号处理函数、线程自己），所以不需要放进共享内存。写者只能加位。线程在慢路径一开始就用 `seq_cst` 的交换把字清零，然后再看这些位代表的状态。这样期间新加的位会留到下一次返回，不会丢。
 - **快路径**：字为 0、调用不是被中断的（EINTR、ERESTARTNOINTR）时，`kernel_syscall_exit` 只写回返回值，然后返回 0，worker 就跳过 vfork 检查和 `kernel_signal_park`。字为 0 之后才到的信号，和以前一样靠 `HostThread.interrupt` 把线程踢到安全点；没有 interrupt 的宿主，在下一次系统调用返回时取走（那时字已经被加了位）。

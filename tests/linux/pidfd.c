@@ -163,6 +163,52 @@ static void test_nonblock(void) {
     close(fd);
 }
 
+// A signal is pending in its receiver once pidfd_send_signal (or kill) returns: what the receiver
+// sees of what the sender did after it (here the end of a pipe) comes after the signal. The child
+// blocks in read until its parent closes the pipe; it must have taken the signal by the time the
+// read returns end of file. Many rounds, as a receiver that took the signal late would pass one by
+// chance; kill and pidfd_send_signal by turns.
+static volatile sig_atomic_t ordered_signal;
+
+static void on_ordered(int signal) { ordered_signal = signal; }
+
+static void test_send_ordered(void) {
+    int late = 0, rounds = 200;
+    for (int round = 0; round < rounds && !late; ++round) {
+        int gate[2], ready[2];
+        if (pipe(gate) || pipe(ready)) return;
+        pid_t pid = fork();
+        if (!pid) {
+            struct sigaction action = {.sa_handler = on_ordered, .sa_flags = SA_RESTART};
+            sigaction(SIGUSR1, &action, NULL);
+            close(gate[1]);
+            close(ready[0]);
+            write(ready[1], "r", 1);
+            char byte;
+            while (read(gate[0], &byte, 1) < 0 && errno == EINTR) {}
+            _exit(ordered_signal == SIGUSR1 ? 0 : 1);
+        }
+        close(gate[0]);
+        close(ready[1]);
+        // The child's handler is in place: the signal may come before its read begins or during it.
+        char byte;
+        read(ready[0], &byte, 1);
+        close(ready[0]);
+        if (round % 2) {
+            int fd = pidfd_open(pid, 0);
+            if (fd < 0 || pidfd_send_signal(fd, SIGUSR1, NULL, 0)) late = 1;
+            if (fd >= 0) close(fd);
+        } else if (kill(pid, SIGUSR1)) {
+            late = 1;
+        }
+        close(gate[1]);
+        int status = -1;
+        waitpid(pid, &status, 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status)) late = 1;
+    }
+    check(!late, "send-before-eof", "the child read end of file before it took the signal sent before the close");
+}
+
 static void test_open_errors(void) {
     errno = 0;
     check(pidfd_open(getpid(), 1) < 0 && errno == EINVAL, "open-flags", "EINVAL for unknown flags");
@@ -571,6 +617,7 @@ static int run_all(void) {
     test_nonblock();
     test_open_errors();
     test_send_signal();
+    test_send_ordered();
     test_clone3();
     test_clone();
     test_vfork();
