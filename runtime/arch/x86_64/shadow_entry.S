@@ -25,6 +25,8 @@
     // set, or the x87 state initial (XSTATE_BV bit 0 clear), the image is the CPU's already.
     cmp dword ptr [\state + X86_X87_CAPTURE], 0
     je .Lcapture_done\@
+    mov byte ptr [\state + X86_X87_NOTE + X86_X87_NOTE_FDP_SET], 0 // the image is newer than the note
+    mov byte ptr [\state + X86_X87_NOTE + X86_X87_NOTE_FIP_SET], 0
     test byte ptr [r8 + 512], 1
     jz .Lcapture_done\@
     test byte ptr [r8 + 2], 0x80

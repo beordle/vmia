@@ -246,16 +246,28 @@ static void check_resume(void) {
     HOST_IMAGE();
     x86_resume_x87_pointers(&thread, fx);
     CHECK(ld(fx + FIP, 8) == fip && ld(fx + FDP, 8) == fdp && ld(fx + FOP, 2) == fop);
-    // An x87 instruction ran since the thread entered with the image (ST(0) changed): unknown.
+    // An x87 instruction ran in translated code since the thread entered: its note, newer than the
+    // image, gives the pointers; FIP alone when the instruction had no memory operand.
+    unsigned char *note = thread.x87_note;
+    uint64_t nfip = UINT64_C(0x8049000), nfdp = UINT64_C(0x804a010);
+    uint16_t nfop = 0x105;
+    memcpy(note + X86_X87_NOTE_FIP, &nfip, 8), memcpy(note + X86_X87_NOTE_FOP, &nfop, 2);
+    note[X86_X87_NOTE_FIP_SET] = 1;
     HOST_IMAGE();
     fx[32] ^= 1;
     x86_resume_x87_pointers(&thread, fx);
-    CHECK(ld(fx + FIP, 8) == 0);
-    // ES set: the host stored them itself (here 0, kept).
+    CHECK(ld(fx + FIP, 8) == nfip && ld(fx + FOP, 2) == nfop && ld(fx + FDP, 8) == fdp);
+    memcpy(note + X86_X87_NOTE_FDP, &nfdp, 8);
+    note[X86_X87_NOTE_FDP_SET] = 1;
+    HOST_IMAGE();
+    x86_resume_x87_pointers(&thread, fx);
+    CHECK(ld(fx + FIP, 8) == nfip && ld(fx + FOP, 2) == nfop && ld(fx + FDP, 8) == nfdp);
+    // ES set: the host stored them itself (here 0, kept), whatever the note says.
     HOST_IMAGE();
     fx[2] |= 0x80;
     x86_resume_x87_pointers(&thread, fx);
     CHECK(ld(fx + FIP, 8) == 0);
+    note[X86_X87_NOTE_FIP_SET] = note[X86_X87_NOTE_FDP_SET] = 0; // the exit stub's clearing
     // The host's image has pointers (an Intel host's): kept.
     HOST_IMAGE();
     uint64_t other = 0x1234;
@@ -268,6 +280,12 @@ static void check_resume(void) {
     HOST_IMAGE();
     x86_resume_x87_pointers(&thread, fx);
     CHECK(ld(fx + FIP, 8) == 0);
+    // ... but a note still does.
+    note[X86_X87_NOTE_FIP_SET] = 1;
+    HOST_IMAGE();
+    x86_resume_x87_pointers(&thread, fx);
+    CHECK(ld(fx + FIP, 8) == nfip && ld(fx + FDP, 8) == 0);
+    note[X86_X87_NOTE_FIP_SET] = 0;
 #undef HOST_IMAGE
 }
 

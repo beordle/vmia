@@ -97,6 +97,7 @@ enum { X86_SHARE_VERSION = 2 }; // ShadowShareFingerprint.version: 2, position_i
 typedef struct {
     uint8_t immutable, frames_on_stack, divert, poll_safe_points;
     uint8_t table_hash, counting;
+    uint8_t x87_note; // X86TranslateRequest.x87_note: a guest of AMD's
     uint32_t table_size;
     uint64_t counts; // where a counting build's code counts (shadow_emit.h, x86_64_site_counts)
     uint8_t actions[X86_INSN_CLASS_COUNT];

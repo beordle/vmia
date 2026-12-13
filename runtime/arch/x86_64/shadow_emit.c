@@ -1086,6 +1086,105 @@ static void emit_scratch_fixup(X86Emit *e, const Scratch *s, int with_tmp2) {
         fixup_restore(f, (unsigned)s->tmp2, s->in_state ? X86_RESTORE_STAGE : X86_RESTORE_STACK, s->in_state ? 1 : 8 - s->below);
 }
 
+// Whether an instruction the translation runs may change the x87's FOP, FIP or FDP: an x87
+// instruction (D8 to DF; FNSTENV and FNSAVE are the engine's, x86_insn_system), or FXRSTOR. The
+// control instructions but FNINIT, FLDENV and FRSTOR (FNSTCW, FNSTSW, FLDCW, FNCLEX, FENI, FDISI,
+// FSETPM: x86_x87_is_control) do not, and need no note.
+static int changes_x87_pointers(const X86Decoded *d) {
+    if (d->has_vex) return 0;
+    if (d->map == 1) return d->opcode == 0xaeu && d->has_modrm && (d->modrm >> 6) != 3 && ((d->modrm >> 3) & 7u) == 1;
+    if (d->map != 0 || (d->opcode & 0xf8u) != 0xd8u || !d->has_modrm) return 0;
+    unsigned op = d->opcode & 7u, reg = (d->modrm >> 3) & 7u;
+    if ((d->modrm >> 6) != 3) return !(op == 1 && (reg == 5 || reg == 7)) && !(op == 5 && reg == 7);
+    return !(op == 3 && d->modrm >= 0xe0u && d->modrm <= 0xe4u && d->modrm != 0xe3u) && !(op == 7 && d->modrm == 0xe0u);
+}
+
+// mov dword ptr [base + disp32], imm32
+static void emit_store_imm32(X86Emit *e, unsigned base, int32_t disp, uint32_t imm) {
+    if (base >= 8) eb(e, 0x41u);
+    eb(e, 0xc7u);
+    eb(e, (uint8_t)(0x80u | (base & 7u)));
+    if ((base & 7u) == 4) eb(e, 0x24u);
+    eu32(e, (uint32_t)disp);
+    eu32(e, imm);
+}
+
+// mov byte ptr [base + disp32], imm8
+static void emit_store_imm8(X86Emit *e, unsigned base, int32_t disp, uint8_t imm) {
+    if (base >= 8) eb(e, 0x41u);
+    eb(e, 0xc6u);
+    eb(e, (uint8_t)(0x80u | (base & 7u)));
+    if ((base & 7u) == 4) eb(e, 0x24u);
+    eu32(e, (uint32_t)disp);
+    eb(e, imm);
+}
+
+// A guest of AMD's (X86TranslateRequest.x87_note), after an x87 instruction (changes_x87_pointers)
+// at `guest_rip` whose guest encoding is `guest` (its opcode and ModRM make FOP; `d` and `raw` are
+// the instruction as translated): the pointers it leaves, the guest's, go into the thread state's
+// x87_note (shadow_abi.h, X86_X87_NOTE_*), where a host signal's frame finds them
+// (x86_resume_x87_pointers), since an AMD host's kernel saves none while FSW.ES is clear and
+// sigreturn loads the frame's. FIP and FOP are constants; FDP, of a memory operand, its address
+// (LEA of the operand: x87 instructions change no general register). FNINIT's are 0. FLDENV,
+// FRSTOR and FXRSTOR load theirs from memory: FNSTENV reads them back from the CPU (FLDCW then
+// restores the control word it masked, and nothing it unmasks is pending at the time), which
+// costs more, for instructions that are rare. Nothing here changes RFLAGS; the scratch registers
+// wait as emit_scratch_save keeps them. The rest of a guest's x87 instructions cost a few moves.
+static void emit_x87_note(X86Emit *e, const unsigned char *raw, const X86Decoded *d, const X86Decoded *guest,
+                          uint64_t guest_rip, uint64_t guest_next) {
+    uint32_t avoid = named_gprs(d);
+    unsigned tmp = pick_free_tmp(avoid, 1);
+    unsigned tmp2 = pick_free_tmp(avoid | 1u << tmp, 1);
+    int mem = (d->modrm >> 6) != 3;
+    int loads = d->map == 1 || (mem && ((d->opcode & 7u) == 1 || (d->opcode & 7u) == 5) && ((d->modrm >> 3) & 7u) == 4);
+    int fninit = d->map == 0 && d->opcode == 0xdbu && d->modrm == 0xe3u;
+    Scratch s = emit_scratch_save(e, d, tmp, (int)tmp2, 0);
+    // The operand's address first, while the guest's registers are all there.
+    if (mem && !loads && !d->is_rip_rel) emit_operand_lea(e, raw, d, tmp2, mem_base(d));
+    emit_load_thread_state(e, tmp);
+    int32_t note = X86_X87_NOTE;
+    if (loads) {
+        int32_t env = X86_X87_ENV;
+        if (tmp >= 8) eb(e, 0x41u);
+        eb(e, 0xd9u), eb(e, (uint8_t)(0xb0u | (tmp & 7u))), eu32(e, (uint32_t)env); // fnstenv [tmp + env]
+        if (tmp >= 8) eb(e, 0x41u);
+        eb(e, 0xd9u), eb(e, (uint8_t)(0xa8u | (tmp & 7u))), eu32(e, (uint32_t)env); // fldcw [tmp + env]
+        // mov tmp2d, [tmp + env + 12] (zero-extends); mov [tmp + note + FIP], tmp2
+        eb(e, (uint8_t)(0x40u | ((tmp2 >> 3) << 2) | (tmp >> 3))), eb(e, 0x8bu);
+        eb(e, (uint8_t)(0x80u | (tmp2 & 7u) << 3 | (tmp & 7u))), eu32(e, (uint32_t)(env + 12));
+        emit_mem_disp32(e, 0x89u, tmp2, tmp, note + X86_X87_NOTE_FIP);
+        eb(e, (uint8_t)(0x40u | ((tmp2 >> 3) << 2) | (tmp >> 3))), eb(e, 0x8bu);
+        eb(e, (uint8_t)(0x80u | (tmp2 & 7u) << 3 | (tmp & 7u))), eu32(e, (uint32_t)(env + 20));
+        emit_mem_disp32(e, 0x89u, tmp2, tmp, note + X86_X87_NOTE_FDP);
+        // movzx tmp2d, word [tmp + env + 18] (FOP: the bits above it are 0); mov [tmp + note + FOP], tmp2w
+        eb(e, (uint8_t)(0x40u | ((tmp2 >> 3) << 2) | (tmp >> 3))), eb(e, 0x0fu), eb(e, 0xb7u);
+        eb(e, (uint8_t)(0x80u | (tmp2 & 7u) << 3 | (tmp & 7u))), eu32(e, (uint32_t)(env + 18));
+        eb(e, 0x66u), eb(e, (uint8_t)(0x40u | ((tmp2 >> 3) << 2) | (tmp >> 3))), eb(e, 0x89u);
+        eb(e, (uint8_t)(0x80u | (tmp2 & 7u) << 3 | (tmp & 7u))), eu32(e, (uint32_t)(note + X86_X87_NOTE_FOP));
+        emit_store_imm8(e, tmp, note + X86_X87_NOTE_FIP_SET, 1);
+        emit_store_imm8(e, tmp, note + X86_X87_NOTE_FDP_SET, 1);
+    } else {
+        uint64_t fip = fninit ? 0 : guest_rip;
+        uint32_t fop = fninit ? 0 : (uint32_t)((guest->opcode & 7u) << 8 | guest->modrm);
+        emit_store_imm32(e, tmp, note + X86_X87_NOTE_FIP, (uint32_t)fip);
+        emit_store_imm32(e, tmp, note + X86_X87_NOTE_FIP + 4, (uint32_t)(fip >> 32));
+        emit_store_imm32(e, tmp, note + X86_X87_NOTE_FOP, fop | 1u << 16); // and X86_X87_NOTE_FIP_SET
+        if (fninit || (mem && d->is_rip_rel)) {
+            int32_t disp = 0;
+            if (mem) memcpy(&disp, raw + d->disp_pos, 4);
+            uint64_t fdp = fninit ? 0 : guest_next + (uint64_t)(int64_t)disp;
+            emit_store_imm32(e, tmp, note + X86_X87_NOTE_FDP, (uint32_t)fdp);
+            emit_store_imm32(e, tmp, note + X86_X87_NOTE_FDP + 4, (uint32_t)(fdp >> 32));
+            emit_store_imm8(e, tmp, note + X86_X87_NOTE_FDP_SET, 1);
+        } else if (mem) {
+            emit_mem_disp32(e, 0x89u, tmp2, tmp, note + X86_X87_NOTE_FDP);
+            emit_store_imm8(e, tmp, note + X86_X87_NOTE_FDP_SET, 1);
+        }
+    }
+    emit_scratch_restore2(e, &s);
+    emit_scratch_restore(e, &s, 0);
+}
+
 // Rewrites an instruction whose operand has an FS or GS prefix to use the guest's base,
 // from the thread state, without touching RFLAGS or the
 // guest's red zone: a scratch register (emit_scratch_save) takes fs base + base (or + the
@@ -2087,6 +2186,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         .position_independent = req->position_independent,
         .window_slot = req->window_slot,
         .frames_on_stack = req->frames_on_stack,
+        .x87_note = req->x87_note,
         .overflow = 0,
         .inline_site = {.narrow = req->guest_rip < X86_INLINE_NARROW_LIMIT},
         .fixups = req->fixups,
@@ -2150,6 +2250,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         if (req->boundaries)
             req->boundaries[boundary_count++] = (X86InsnBoundary){(uint16_t)pos, (uint16_t)e.len};
         const unsigned char *raw = req->bytes + pos;
+        const X86Decoded guest_d = d; // as the guest encodes it (FOP: emit_x87_note)
         e.guest_offset = (uint16_t)pos;
         uint64_t g_rip = guest_start + pos;
         uint64_t g_next = e.compat ? (uint32_t)(g_rip + d.len) : g_rip + d.len;
@@ -2422,6 +2523,7 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
 
         // 8. Every other instruction (emit_plain).
         emit_plain(&e, raw, &d, g_next);
+        if (e.x87_note && changes_x87_pointers(&d)) emit_x87_note(&e, raw, &d, &guest_d, g_rip, g_next);
     }
 
     if (req->boundaries) req->boundaries[boundary_count++] = (X86InsnBoundary){(uint16_t)pos, (uint16_t)e.len};

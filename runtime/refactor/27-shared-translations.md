@@ -96,7 +96,7 @@
 6. **快照恢复的进程不共享**（共享银行可能占用快照映射要的地址）。
 7. **实例锁字**：链接和学习用 trylock（本来就可选）；发布索引项先写全再一次 release 写入；分配器是一次写入的递增；锁序是 内存锁 → 引擎锁 → 实例锁，所以 fork（持引擎锁）不会复制一个被持有的锁字。
 8. **Windows 的转向**改写共享代码、且"正在转向"是每进程的：第一版 Windows 不做，第二步再定（实例级的转向计数，或共享块里轮询安全点）。
-9. **翻译器指纹**确切包含：`immutable && !refresh_code`、`frames_on_stack`、`divert`、`poll_safe_points`（`x86_shadow_reset_with_polling` 会在运行中改它）、`insn_actions` 和 `isa`、查找表哈希（CRC32C 取决于 CPU）、`X86_TABLE_SIZE`、计数构建（它在代码里嵌入 `&x86_64_site_counts`）。
+9. **翻译器指纹**确切包含：`immutable && !refresh_code`、`frames_on_stack`、`divert`、`poll_safe_points`（`x86_shadow_reset_with_polling` 会在运行中改它）、`insn_actions` 和 `isa`、查找表哈希（CRC32C 取决于 CPU）、`X86_TABLE_SIZE`、计数构建（它在代码里嵌入 `&x86_64_site_counts`）、`x87_note`（AMD 的 guest 的翻译在 x87 指令之后记指针，37-ir.md 第 11.6 节）。
 
 **性能上的结论**：共享代码里学到私有目标时不学（也不放弃比较），每进程另有"别再问"的办法，免得一个进程把内联点为所有进程关掉；共享银行要放在 guest 代码 ±2 GiB 以内（程序区和库区各一组），否则 RIP 相对操作数多用远形式，私有银行到共享银行的 rel32 也可能够不着；每进程的统计（`shadow_bytes_used`）要分开记共享部分。
 
