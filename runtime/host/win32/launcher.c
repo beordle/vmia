@@ -433,8 +433,16 @@ static int launch_worker(PSID sid, wchar_t *folder, wchar_t *program, const Laun
         }
         InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_RUN);
         if (worker.start.trace) fputs("vmia: released the session\n", stderr);
-        if (!(status = serve_control(launch, children[0]))) status = wait_worker(children[0]);
-        else windows_broker_end(125);
+        if (!(status = serve_control(launch, children[0]))) {
+            status = wait_worker(children[0]);
+            // The foreground instance ends with its first worker. Retire any
+            // remaining restored or forked members now, so none keeps the
+            // inherited output pipe open after a handoff source exits.
+            windows_broker_end((unsigned)status);
+#ifdef VMIA_HANDOFF_PROFILE
+            fprintf(stderr, "handoff job-end %lld\n", (long long)host_clock_monotonic_ns());
+#endif
+        } else windows_broker_end(125);
     } else {
         InterlockedExchange(&checkpoint->phase, WIN_CHECKPOINT_ABORT);
         for (unsigned i = 0; i < session.members; ++i) if (children[i]) TerminateProcess(children[i], 125);
@@ -889,6 +897,9 @@ int instance_run(const RunSpec *spec) {
     }
 #endif
     close_request(&request);
+#ifdef VMIA_HANDOFF_PROFILE
+    fprintf(stderr, "handoff launcher-return %lld\n", (long long)host_clock_monotonic_ns());
+#endif
     return result;
 }
 
