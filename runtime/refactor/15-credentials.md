@@ -815,3 +815,36 @@ was still blocked in a Mach receive when inspected. This is a separate
 account-provisioning issue; the `dscl` attempts used an existing account.
 The call-history build and `--vp-clients` Shadow fixture passed. The
 historical-snapshot restore path and successful GUI login remain untested.
+
+## 24. Local password hash isolation test
+
+The original account upper had five local users with UID >= 500. All five
+plists had a `ShadowHash` authentication authority but lacked
+`ShadowHashData`; the disposable clone inherited this state. Their `passwd`
+values were the normal `********` placeholder. That is an incomplete local
+password record. For this test
+only, a stopped disposable clone's `vpiaprobe` plist was given a nested
+binary `ShadowHashData` plist containing a random salt and a
+`SALTED-SHA512-PBKDF2` derived key, following the [vz-macos implementation](https://github.com/tmc/vz-macos/blob/main/password.go).
+The original upper was not modified, and the test password was kept in a
+local mode-0600 file outside the repository.
+
+After reboot, `dscl . -authonly vpiaprobe` returned 0 for that password,
+`eDSAuthFailed` for a wrong password, and `eDSAuthFailed` for a nonexistent
+account. Before the hash was added, the existing account returned
+`eDSAuthMethodNotSupported`. `tests/elf-runtime/darwin_auth.py` repeats
+these three live-guest assertions without printing the password; it passed
+against the disposable clone. This isolates the observed directory error to
+an incomplete account record, independent of selector 78's unsupported
+response.
+
+On a different existing account in the same disposable boot, root's
+`dscl . -passwd /Users/vmiatmp` returned `eDSOperationFailed` and still did
+not write `ShadowHashData`. The `opendirectoryd` VP call history added
+AppleKeyStore selector 84 (four scalars in, 4096-byte output capacity) and
+then selector 76 (three scalars in, 4096-byte output capacity); both returned
+unsupported. Unlike selector 78's first-use queries, these occurred on the
+password-setting path. Their exact macOS 26 operations and response formats
+remain unknown. A `sysadminctl -addUser` attempt in the preceding boot also
+timed out before creating its account record. GUI login and Finder remain
+unverified.
