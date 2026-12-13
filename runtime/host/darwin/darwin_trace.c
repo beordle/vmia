@@ -446,12 +446,23 @@ static uint8_t ascii_to_hid_usage(char c, uint8_t *mod) {
     return 0;
 }
 
-static void hid_tap(int control, uint8_t mod, uint8_t usage) {
+static int hid_tap(int control, uint8_t mod, uint8_t usage) {
     uint64_t report = (uint64_t)mod | ((uint64_t)usage << 16);
-    darwin_instance_keyboard(control, report);
-    usleep(60000);
-    darwin_instance_keyboard(control, 0);
-    usleep(60000);
+    for (int up = 0; up <= 1; ++up) {
+        int error = 0;
+        // Retry only the rejected report. Replaying a press can duplicate input.
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            if (attempt) usleep(5000);
+            error = darwin_instance_keyboard(control, up ? 0 : report);
+            if (error != EAGAIN && error != ENOBUFS) break;
+        }
+        if (error) {
+            fprintf(stderr, "vmia trace-darwin hid: keyboard %s failed: %s\n", up ? "up" : "down", strerror(error));
+            return 1;
+        }
+        usleep(60000);
+    }
+    return 0;
 }
 
 static int trace_hid(int argc, char **argv) {
@@ -489,10 +500,21 @@ static int trace_hid(int argc, char **argv) {
             if (i != 2) usleep(60000);
         }
     } else if (!strcmp(action, "type") && argc >= 3) {
+        // Reject unsupported text before sending a partial string. Never print the input.
+        uint8_t mod;
         for (const char *s = argv[2]; *s; ++s) {
-            uint8_t mod = 0;
+            if (!ascii_to_hid_usage(*s, &mod)) {
+                fputs("vmia trace-darwin hid: unsupported keyboard character\n", stderr);
+                close(control);
+                return 2;
+            }
+        }
+        for (const char *s = argv[2]; *s; ++s) {
             uint8_t usage = ascii_to_hid_usage(*s, &mod);
-            if (usage) hid_tap(control, mod, usage);
+            if (hid_tap(control, mod, usage)) {
+                close(control);
+                return 1;
+            }
         }
     } else if (!strcmp(action, "key") && argc >= 3) {
         uint8_t usage = 0;
@@ -501,8 +523,19 @@ static int trace_hid(int argc, char **argv) {
         else if (!strcasecmp(argv[2], "backspace")) usage = 0x2a;
         else if (!strcasecmp(argv[2], "tab")) usage = 0x2b;
         else if (!strcasecmp(argv[2], "space")) usage = 0x2c;
-        else usage = (uint8_t)strtoul(argv[2], NULL, 0);
-        if (usage) hid_tap(control, 0, usage);
+        else {
+            char *end;
+            unsigned long code = strtoul(argv[2], &end, 0);
+            if (!code || code > UINT8_MAX || *end) {
+                fputs("vmia trace-darwin hid: invalid keyboard usage\n", stderr);
+                close(control);
+                return 2;
+            }
+            usage = (uint8_t)code;
+        }
+        int result = hid_tap(control, 0, usage);
+        close(control);
+        return result;
     } else {
         close(control);
         fputs("usage: vmia trace-darwin hid CONTROL_SOCK <click X Y | type TEXT | key NAME_OR_HEX>\n", stderr);

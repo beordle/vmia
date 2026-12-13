@@ -1,4 +1,4 @@
-"""Check Settings navigation clicks at the macOS viewer control socket."""
+"""Check pointer clicks and keyboard delivery at the macOS viewer control socket."""
 from pathlib import Path
 import socket
 import struct
@@ -12,8 +12,52 @@ def click(vm, control, x, y):
                           capture_output=True, text=True, timeout=5)
 
 
+def keyboard(vm, folder):
+    for size in (1024, 16, 64, 128, 256):
+        control = Path(folder) / f"keyboard-{size}"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
+            listener.bind(str(control))
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+            listener.setblocking(False)
+            if size == 1024:
+                for action, text in (("type", "Aa0☃"), ("key", "0x28bad"), ("key", "0x28xyz")):
+                    result = subprocess.run([vm, "trace-darwin", "hid", control, action, text],
+                                            capture_output=True, text=True, timeout=5)
+                    assert result.returncode == 2 and text not in result.stderr, result
+                    try:
+                        listener.recv(256)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        raise AssertionError("Unexpected partial keyboard input")
+            for action, text, reports in (("type", "Aa0", [0x40002, 0, 0x40000, 0, 0x270000, 0]),
+                                          ("key", "enter", [0x280000, 0])):
+                result = subprocess.run([vm, "trace-darwin", "hid", control, action, text],
+                                        capture_output=True, text=True, timeout=5)
+                accepted = []
+                try:
+                    while True:
+                        packet = struct.unpack("=4IQ", listener.recv(256))
+                        assert packet[:4] == (0x31464C45, 11, 0, 0), packet
+                        accepted.append(packet[-1])
+                except BlockingIOError:
+                    pass
+                assert accepted == reports[:len(accepted)], accepted
+                if size == 1024:
+                    assert accepted == reports, accepted
+                if size == 16:
+                    assert not accepted, accepted
+                if accepted == reports:
+                    assert result.returncode == 0, result
+                else:
+                    phase = "up" if len(accepted) % 2 else "down"
+                    assert result.returncode == 1 and f"keyboard {phase}" in result.stderr, result
+                    assert text not in result.stderr
+
+
 def check(vm):
     with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
+        keyboard(vm, folder)
         control = Path(folder) / "viewer"
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
             listener.bind(str(control))
@@ -49,7 +93,7 @@ def check(vm):
                 else:
                     phase = ("move", "down", "up")[len(accepted)]
                     assert result.returncode == 1 and f"pointer {phase} at 506 40" in result.stderr, result
-    print("Darwin HID: two round trips and failure on an unavailable pointer queue passed")
+    print("Darwin HID: pointer and keyboard reports and queue rejection passed")
 
 
 if __name__ == "__main__":
