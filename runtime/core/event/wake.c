@@ -259,8 +259,16 @@ static int doorbell(KernelWake *wake) {
     KernelPidRecord record = {.host = wake->self_host};
     if (!wake->area || pid <= 0 || (wake->table && kernel_ptable_get(wake->table, pid, &record))) return -1;
     kernel_rwlock_write_lock(&wake->lock);
-    wake->pid = pid;
+    // Another thread of this process took it while this one waited for the lock (a process's
+    // first arm and its receiver can come at once, kernel_wake_set_receiver): it is set up, and
+    // its relay may already sleep on it. Setting it up again would clear `sleeping` under that
+    // relay, after which a ring would not wake it and what it was to take would wait forever.
     index = atomic_load(&wake->doorbell);
+    if (index >= 0) {
+        kernel_rwlock_write_unlock(&wake->lock);
+        return index;
+    }
+    wake->pid = pid;
     for (int slot = 0; index < 0 && slot < KERNEL_WAKE_DOORBELLS; ++slot) { // an execve keeps its own
         if (atomic_load(&wake->area->doorbells[slot].pid) == wake->pid) index = slot;
     }

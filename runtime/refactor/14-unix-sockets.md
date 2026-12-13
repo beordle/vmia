@@ -291,6 +291,14 @@ typedef struct {
 - The ring and the relay's sleep are a Dekker pair on `ring` and `sleeping` (sequentially
   consistent), so a notification between the relay's look and its sleep is never lost, and a
   busy relay costs the notifier no host call.
+- **One setup per process.** A process's doorbell is set up once, by whichever thread uses it
+  first: two threads can come at once (the Linux worker's main thread registers the signal
+  receiver, `kernel_wake_set_receiver`, while its snapshot peer thread arms its first wait), and
+  the one that gets the lock second finds it set up and leaves it. Setting it up again cleared
+  `sleeping` under the relay the first had started, which by then could be asleep: a ring then
+  saw a relay awake, did not wake it, and a signal queued for the process waited forever (a
+  SIGKILL that did not kill, in about one host process in fifty under load; `test_wake`
+  `check_doorbell_taken_once`).
 - **Which host process a doorbell answers for.** A signal sent to another process is queued in
   the process table and rings the doorbell of the host process that runs its receiver
   (`kernel_wake_ring_host`), which is found by the doorbell's `host`. The table says which host

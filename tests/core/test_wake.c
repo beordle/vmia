@@ -9,6 +9,7 @@
 #include "core/instance/process_table.h"
 #include "core/event/wake.h"
 
+#include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -296,6 +297,64 @@ static void check_last_sender(void) {
     kernel_rwlock_destroy(&wake.lock);
 }
 
+// Two threads of one process take its doorbell at once (its first arm and kernel_wake_set_receiver).
+// The second finds it set up once it has the lock, and must leave it: the relay the first started
+// may already sleep on it, and a second setup would clear `sleeping` under it, so that a ring would
+// no longer wake it. A host whose relay "sleeps" as it starts stands for that relay.
+static void relay_asleep(void *context, const KernelWakeThread *start) {
+    KernelWake *wake = context;
+    (void)start;
+    atomic_store(&wake->area->doorbells[atomic_load(&wake->doorbell)].sleeping, 1);
+}
+
+static int start_asleep(void *context, const KernelWakeThread *start) {
+    relay_asleep(context, start);
+    return 0;
+}
+
+static void ignore_wait(void *context, _Atomic uint32_t *word, uint32_t seen, int timeout_ms) {
+    (void)context, (void)word, (void)seen, (void)timeout_ms;
+}
+
+static void ignore_wake(void *context, int64_t host, _Atomic uint32_t *word) { (void)context, (void)host, (void)word; }
+
+static void *take_by_arm(void *argument) {
+    kernel_wake_arm(argument, &shared->point);
+    return NULL;
+}
+
+static void receive_nothing(void *context) { (void)context; }
+
+static void *take_by_receiver(void *argument) {
+    kernel_wake_set_receiver(argument, receive_nothing, NULL);
+    return NULL;
+}
+
+static void check_doorbell_taken_once(void) {
+    memset(shared, 0, sizeof(*shared));
+    kernel_ptable_format(&shared->records);
+    KernelProcessTable table;
+    kernel_ptable_attach(&table, &shared->records, NULL, NULL);
+    CHECK_EQ(kernel_ptable_add_process(&table, 0, 0, 17, getpid(), 0, "both"), 1);
+    table.self = 1;
+    static const KernelWakeHost host = {.wait = ignore_wait, .wake = ignore_wake, .thread = start_asleep};
+    KernelWake wake;
+    kernel_wake_init(&wake, &shared->area, &table, &host, &wake);
+    // Both read that it has none, then wait for the lock, which this thread holds until they do.
+    kernel_rwlock_write_lock(&wake.lock);
+    pthread_t first, second;
+    CHECK(!pthread_create(&first, NULL, take_by_arm, &wake));
+    CHECK(!pthread_create(&second, NULL, take_by_receiver, &wake));
+    usleep(50000);
+    kernel_rwlock_write_unlock(&wake.lock);
+    pthread_join(first, NULL);
+    pthread_join(second, NULL);
+    int slot = atomic_load(&wake.doorbell);
+    CHECK(slot >= 0);
+    if (slot >= 0) CHECK_EQ(atomic_load(&shared->area.doorbells[slot].sleeping), 1);
+    kernel_wake_destroy(&wake);
+}
+
 int main(void) {
     check_last_sender();
     shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -306,5 +365,6 @@ int main(void) {
     check_rebind();
     check_channel_wait();
     check_processes();
+    check_doorbell_taken_once();
     return check_result();
 }
