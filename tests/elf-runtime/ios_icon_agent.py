@@ -1,8 +1,11 @@
-"""Check one launchd_sim log for iconservicesagent startup and abnormal exits."""
+"""Check iconservicesagent, its Settings cache and an optional General capture."""
 import argparse
+import math
 from pathlib import Path
 import re
 import struct
+import subprocess
+import tempfile
 from uuid import UUID
 
 
@@ -10,6 +13,18 @@ from uuid import UUID
 ROW_DIGESTS = {"gear": UUID("A9A11A74-CC99-3498-9359-DA418488C560"),
                "accessibility": UUID("C0F52B2B-BB57-38E7-9348-6BF3A264F630")}
 
+# The 23B86 reduced installation. Identified from the cached bitmaps
+# and settled General frame, independently of the order of agent writes.
+GENERAL_DIGESTS = {
+    "About": UUID("45ADFC25-34A8-3D51-B5D8-8EB483975A18"),
+    "Health Data": UUID("7D3AC1FF-0CDF-3F98-BA4D-D8EBB047B994"),
+    "In-App Web Browsing": UUID("7CA95089-B911-373B-B6B1-79FF0559FBE6"),
+    "Photo Library": UUID("EE24B82F-5CDE-3431-8BD4-2DC40A630CE3"),
+    "Screen Capture": UUID("492516EB-95EA-3CDA-8668-A5A1469BAB24"),
+    "Local Capture": UUID("1DA9C0AF-78A4-3915-8867-77F2955FBEEB"),
+    "AutoFill & Passwords": UUID("3C91BB75-BDBD-3278-86D6-2DF63078F2E4"),
+    "Dictionary": UUID("62422869-6DFA-3721-8151-B9427076DC47"),
+}
 
 # A default 29 pt @3x request can produce identical pixels under a different
 # descriptor. Only this descriptor was observed on the 23B86 Settings list.
@@ -18,7 +33,7 @@ SETTINGS_DESCRIPTOR = UUID("32AFEB06-1183-3764-B197-7B175B199D11")
 
 def cached_row(index, directory, name):
     """Read only the observed 29 pt @3x, single 8-bit bitmap layout."""
-    key = ROW_DIGESTS[name].bytes
+    key = (ROW_DIGESTS | GENERAL_DIGESTS)[name].bytes
     pos = index.find(key)
     candidates = set()
     while pos >= 0:
@@ -40,8 +55,7 @@ def cached_row(index, directory, name):
     return b"".join(data[48 + (87 * y + 12) * 4:48 + (87 * y + 75) * 4] for y in range(12, 75))
 
 
-def check_settings_cache(directory):
-    """Diagnose stored pixels separately from what a client or viewer shows."""
+def read_index(directory):
     with (directory / "store.index").open("rb") as source:
         # Read a bounded snapshot. A concurrent cache reset can truncate the
         # file and invalidate pages in a mapped index.
@@ -49,6 +63,12 @@ def check_settings_cache(directory):
         index = source.read(limit + 1)
         if not index or len(index) > limit:
             raise RuntimeError("empty or oversized icon index")
+    return index
+
+
+def check_settings_cache(directory):
+    """Diagnose stored pixels separately from what a client or viewer shows."""
+    index = read_index(directory)
     rows = {name: cached_row(index, directory, name) for name in ROW_DIGESTS}
     if rows["gear"] == rows["accessibility"]:
         raise RuntimeError("identical cached icons")
@@ -62,6 +82,69 @@ def check_settings_cache(directory):
             raise RuntimeError(f"{name}: insufficient detail in cached icon")
         results[name] = (len(opaque), span, colored)
     return results
+
+
+def normalized(values):
+    mean = sum(values) / len(values)
+    centered = [v - mean for v in values]
+    length = math.sqrt(sum(v*v for v in centered))
+    return [v / length for v in centered] if length else centered
+
+
+def reference_patches(row):
+    # 852 points @3x rendered into a 720-pixel viewer. Compare green so
+    # BGRA/RGBA ordering and differences in overall brightness do not matter.
+    # Use a 4x4 box per pixel, allowing half a pixel of alignment error.
+    def starts(shift):
+        return [round(31 + (i - 7.5 + shift) * (852 * 3 / 720) - 1.5) for i in range(16)]
+
+    green = row[1::4]
+    for dx in (-0.5, 0, 0.5):
+        for dy in (-0.5, 0, 0.5):
+            xs, ys = starts(dx), starts(dy)
+            yield normalized([sum(sum(green[i:i+4]) for i in range(y*63+x, (y+4)*63+x, 63))
+                              for y in ys for x in xs])
+
+
+def match_rows(rows, samples):
+    if rows.keys() != samples.keys() or len(rows) < 2:
+        raise RuntimeError("expected the same set of at least two cached and visible rows")
+    refs = {name: list(reference_patches(row)) for name, row in rows.items()}
+    scores = {}
+    failures = []
+    for name, patches in samples.items():
+        candidates = [normalized(patch) for patch in patches if max(patch) - min(patch) >= 40]
+        if not candidates:
+            failures.append(f"{name}: no icon detail")
+            continue
+        ranking = {key: max(sum(x*y for x, y in zip(patch, ref))
+                            for patch in candidates for ref in variants)
+                   for key, variants in refs.items()}
+        best = max(ranking, key=ranking.get)
+        score = ranking.pop(name)
+        if score < 0.75 or score - max(ranking.values()) < 0.08:
+            failures.append(f"{name}: weak or ambiguous match ({score:.3f}, best {best})")
+        scores[name] = score
+    if failures:
+        raise RuntimeError(", ".join(failures))
+    return scores
+
+
+def check_frame(directory, image, page):
+    from ios_navigation import GENERAL_PRIVACY, SETTINGS, decode, measure, viewer_patch
+    with tempfile.TemporaryDirectory() as tmp:
+        data = decode(image, Path(tmp) / "frame.bmp")
+    if measure(data, image).page != page:
+        raise RuntimeError(f"expected a settled {page} frame")
+    # These two positions are common to the full and reduced installations.
+    centers = ({"gear": SETTINGS["General"], "accessibility": SETTINGS["Accessibility"]}
+               if page == "Settings" else GENERAL_PRIVACY)
+    index = read_index(directory)
+    rows = {name: cached_row(index, directory, name) for name in centers}
+    patch = viewer_patch(data, image)
+    samples = {name: [patch(504, y - 8, 16, 16)[1::3] for y in range(center - 2, center + 3)]
+               for name, center in centers.items()}
+    return match_rows(rows, samples)
 
 
 def check_registration(lines):
@@ -144,7 +227,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path, help="launchd.log or combined output from one Simulator run")
     parser.add_argument("--settings-cache", type=Path, help="also check a 23B86 Settings store.index directory")
+    parser.add_argument("--settings-frame", type=Path, help="compare General and Accessibility with --settings-cache")
+    parser.add_argument("--general-frame", type=Path, help="compare reduced 23B86 General rows with --settings-cache")
     args = parser.parse_args()
+    if (args.settings_frame or args.general_frame) and not args.settings_cache:
+        parser.error("frame checks require --settings-cache")
     try:
         with args.log.open(errors="replace") as source:
             check_icon_agent(source)
@@ -154,3 +241,13 @@ if __name__ == "__main__":
     except (OSError, RuntimeError) as error:
         parser.exit(1, f"{args.log}: {error}\n")
     print(f"{args.log}: iconservicesagent ran without a recorded abnormal exit")
+    failures = []
+    for page, image in (("Settings", args.settings_frame), ("General", args.general_frame)):
+        if image:
+            try:
+                for name, score in check_frame(args.settings_cache, image, page).items():
+                    print(f"{page} {name}: cache correlation {score:.3f}")
+            except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+                failures.append(f"{image}: {error}")
+    if failures:
+        parser.exit(1, "\n".join(failures) + "\n")

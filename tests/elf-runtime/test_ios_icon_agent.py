@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from uuid import UUID
 
-from ios_icon_agent import ROW_DIGESTS, check_icon_agent, check_registration, check_settings_cache
+from ios_icon_agent import ROW_DIGESTS, check_icon_agent, check_registration, check_settings_cache, match_rows
 
 
 def event(pid, status):
@@ -78,6 +78,44 @@ class SettingsCacheTest(unittest.TestCase):
         self.index.write_bytes(self.index.read_bytes()[:152])
         with self.assertRaisesRegex(RuntimeError, "found 0"):
             check_settings_cache(self.directory)
+
+
+class GeneralImageTest(unittest.TestCase):
+    def setUp(self):
+        # Independent half-plane patterns at the two resolutions. Vary the
+        # contrast to exercise correlation rather than exact color equality.
+        self.rows = {}
+        self.visible = {}
+        for axis in ("horizontal", "vertical"):
+            def mask(x, y, side):
+                return (y if axis == "horizontal" else x) < side // 2
+
+            self.rows[axis] = b"".join(bytes((0, 220 if mask(x, y, 63) else 60, 0, 255))
+                                       for y in range(63) for x in range(63))
+            self.visible[axis] = [bytes(180 if mask(x, y, 16) else 80 for y in range(16) for x in range(16))]
+
+    def test_recognizes_distinct_rows(self):
+        scores = match_rows(self.rows, self.visible)
+        self.assertEqual(len(scores), 2)
+        self.assertGreater(min(scores.values()), 0.95)
+
+    def test_rejects_swapped_images_with_detail(self):
+        self.visible["horizontal"], self.visible["vertical"] = self.visible["vertical"], self.visible["horizontal"]
+        with self.assertRaisesRegex(RuntimeError, "horizontal: .*best vertical"):
+            match_rows(self.rows, self.visible)
+
+    def test_rejects_ambiguous_match(self):
+        self.rows["vertical"] = self.rows["horizontal"]
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            match_rows(self.rows, self.visible)
+
+    def test_rejects_placeholder_and_missing_row(self):
+        self.visible["horizontal"] = [bytes([224, 226] * 128)]
+        with self.assertRaisesRegex(RuntimeError, "no icon detail"):
+            match_rows(self.rows, self.visible)
+        del self.visible["horizontal"]
+        with self.assertRaisesRegex(RuntimeError, "same set"):
+            match_rows(self.rows, self.visible)
 
 
 class RegistrationTest(unittest.TestCase):
