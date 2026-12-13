@@ -752,7 +752,7 @@ int linux_broker_link_file(int file, int dir_fd, const char *name) {
 }
 
 int linux_broker_fchmod(int fd, unsigned mode) {
-    return bio_call(BIO_FCHMOD, 0, mode & 07777u, 0, NULL, 0, NULL, 0, &fd, 1, NULL, 0, NULL);
+    return bio_call(BIO_FCHMOD, 0, mode & HOST_FILE_PERMISSIONS, 0, NULL, 0, NULL, 0, &fd, 1, NULL, 0, NULL);
 }
 
 int linux_broker_pagemap(uint64_t first_page, size_t count, uint64_t *entries) {
@@ -1320,10 +1320,10 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         if (wants_write && bio_fd_is_readonly(fds[1])) {
             err = -LINUX_EROFS;
         } else if (open_may_wait(fds[1], n1, fl)) {
-            if (!open_fifo_later(fds[0], fds[1], n1, fl, (mode_t)(req.arg2 & 07777))) return; // answered there
+            if (!open_fifo_later(fds[0], fds[1], n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS))) return; // answered there
             err = -errno;
         } else {
-            out_fd = openat(fds[1], n1, fl, (mode_t)(req.arg2 & 07777));
+            out_fd = openat(fds[1], n1, fl, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS));
             if (out_fd < 0) err = -errno;
         }
         break;
@@ -1369,12 +1369,12 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     }
     case BIO_MKDIRAT:
         if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
-        else if (mkdirat(fds[1], n1, (mode_t)(req.arg2 & 07777))) err = -errno;
+        else if (mkdirat(fds[1], n1, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS))) err = -errno;
         break;
     case BIO_MKNODAT:
         if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
         else if (!S_ISFIFO(req.arg2) && !S_ISSOCK(req.arg2)) err = -LINUX_EPERM;
-        else if (mknodat(fds[1], n1, (mode_t)req.arg2, 0)) err = -errno;
+        else if (mknodat(fds[1], n1, (mode_t)(req.arg2 & (S_IFMT | HOST_FILE_PERMISSIONS)), 0)) err = -errno;
         break;
     case BIO_UNLINKAT:
         if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
@@ -1382,7 +1382,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
         break;
     case BIO_FCHMODAT:
         if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
-        else if (fchmodat(fds[1], n1, (mode_t)(req.arg2 & 07777), AT_SYMLINK_NOFOLLOW)) err = -errno;
+        else if (fchmodat(fds[1], n1, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS), AT_SYMLINK_NOFOLLOW)) err = -errno;
         break;
     case BIO_UTIMENSAT: {
         struct timespec ts[2];
@@ -1562,7 +1562,7 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     case BIO_FCHMOD:
         if (count < 2) err = -LINUX_EBADF;
         else if (bio_fd_is_readonly(fds[1])) err = -LINUX_EROFS;
-        else if (fchmod(fds[1], (mode_t)(req.arg2 & 07777))) err = -errno;
+        else if (fchmod(fds[1], (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS))) err = -errno;
         break;
     default:
         err = -LINUX_ENOSYS;
@@ -1623,12 +1623,12 @@ static void serve_shm_slot(BioShmSlot *slot) {
     }
     case BIO_MKDIRAT:
         if (bio_dir_handle_is_readonly(req.dir1)) err = -LINUX_EROFS;
-        else if (mkdirat(fd1, n1, (mode_t)(req.arg2 & 07777))) err = -errno;
+        else if (mkdirat(fd1, n1, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS))) err = -errno;
         break;
     case BIO_MKNODAT:
         if (bio_dir_handle_is_readonly(req.dir1)) err = -LINUX_EROFS;
         else if (!S_ISFIFO(req.arg2) && !S_ISSOCK(req.arg2)) err = -LINUX_EPERM;
-        else if (mknodat(fd1, n1, (mode_t)req.arg2, 0)) err = -errno;
+        else if (mknodat(fd1, n1, (mode_t)(req.arg2 & (S_IFMT | HOST_FILE_PERMISSIONS)), 0)) err = -errno;
         break;
     case BIO_UNLINKAT:
         if (bio_dir_handle_is_readonly(req.dir1)) err = -LINUX_EROFS;
@@ -1636,7 +1636,7 @@ static void serve_shm_slot(BioShmSlot *slot) {
         break;
     case BIO_FCHMODAT:
         if (bio_dir_handle_is_readonly(req.dir1)) err = -LINUX_EROFS;
-        else if (fchmodat(fd1, n1, (mode_t)(req.arg2 & 07777), AT_SYMLINK_NOFOLLOW)) err = -errno;
+        else if (fchmodat(fd1, n1, (mode_t)(req.arg2 & HOST_FILE_PERMISSIONS), AT_SYMLINK_NOFOLLOW)) err = -errno;
         break;
     case BIO_UTIMENSAT:
         if (req.len2 != sizeof(struct timespec) * 2) {

@@ -804,9 +804,11 @@ int host_file_fchmodat(int dir, const char *name, unsigned mode, int nofollow) {
     return fchmodat(dir, name, (mode_t)mode, nofollow ? AT_SYMLINK_NOFOLLOW : 0);
 }
 
-static int chmod_at(int dir, const char *name, mode_t mode) {
+// The host's permission bits of the file (never a set-ID or sticky bit: host_file.h).
+static int chmod_at(int dir, const char *name, int nofollow, mode_t mode) {
+    mode &= HOST_FILE_PERMISSIONS;
     if (!strcmp(name, ".")) return fchmod_broker ? fchmod_broker(dir, mode) : fchmod(dir, mode);
-    return host_file_fchmodat(dir, name, mode, 0);
+    return host_file_fchmodat(dir, name, mode, nofollow);
 }
 
 // The owner record of the file named by `dir` and `name` (KernelOwnerReader): what the cache
@@ -842,7 +844,10 @@ int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, u
     needed = kernel_owner_update(read_owner(dir, name, nofollow, &current) > 0 ? &current : NULL, uid, gid, mode, 0, &owner);
     error = write_owner(dir, name, nofollow, needed ? &owner : NULL);
     kernel_owner_forget((uint64_t)status.st_dev, (uint64_t)status.st_ino);
-    if (!error && (status.st_mode & 07777) != (mode & 07777) && chmod_at(dir, name, (mode_t)(mode & 07777)))
+    // The host's bits: the permissions alone, which also takes away set-ID bits a file made before
+    // the record held them still has on the host.
+    if (!error && (status.st_mode & 07777) != (mode & HOST_FILE_PERMISSIONS) &&
+        chmod_at(dir, name, nofollow, (mode_t)mode))
         error = -linux_errno_from_posix(errno);
     return error;
 }
@@ -875,13 +880,32 @@ int host_owner_write_new(int dir, const char *name, const KernelOwner *record) {
     return write_owner(dir, name, 1, record);
 }
 
-void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode) {
-    KernelOwner owner;
-    if (read_owner(dir, name, nofollow, &owner) <= 0) return;
-    // The record holds the bits the host may drop (set-ID); it changes with the mode.
-    KernelOwner current = owner;
-    int needed = kernel_owner_update(&current, owner.uid, owner.gid, mode, 0, &owner);
-    (void)write_owner(dir, name, nofollow, needed ? &owner : NULL);
+// The record a chmod to `mode` leaves (host_owner_chmod_at): written, removed, or, for a file
+// without one that needs none, left alone. `status` is the file's host stat.
+static int chmod_record(int dir, const char *name, int nofollow, const struct stat *status, uint32_t mode) {
+    int special = (mode & KERNEL_OWNER_SPECIAL_BITS) != 0;
+    if (!keeps_owner(status->st_mode)) return special ? -LINUX_EPERM : 0;
+    KernelOwner current, owner;
+    int has = read_owner(dir, name, nofollow, &current);
+    if (has < 0) return has;
+    int needed = kernel_owner_chmod(has ? &current : NULL, mode, 0, &owner);
+    if (!needed && !has) return 0;
+    if (needed && has && !memcmp(&owner, &current, sizeof(owner))) return 0;
+    int error = write_owner(dir, name, nofollow, needed ? &owner : NULL);
+    kernel_owner_forget((uint64_t)status->st_dev, (uint64_t)status->st_ino);
+    return error;
+}
+
+int host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode) {
+    struct stat status;
+    int error = owner_stat(dir, name, nofollow, &status);
+    if (error) return error;
+    // A symbolic link's mode does not change (core/ refuses it; a host that follows one changes the target's).
+    if (S_ISLNK(status.st_mode)) return 0;
+    error = chmod_record(dir, name, nofollow, &status, mode);
+    if (error) return error;
+    if ((status.st_mode & 07777) == (mode & HOST_FILE_PERMISSIONS)) return 0;
+    return chmod_at(dir, name, nofollow, (mode_t)mode) ? -linux_errno_from_posix(errno) : 0;
 }
 
 static int file_read_owner(void *object, KernelOwner *owner) {
@@ -1029,25 +1053,12 @@ static int file_fsync(void *object, int data_only) {
     return (int)value;
 }
 
-static int file_chmod(void *object, uint32_t mode) {
-    int fd = ((HostFile *)object)->fd;
-    if (fchmod_broker ? fchmod_broker(fd, mode & 07777u) : fchmod(fd, (mode_t)(mode & 07777)))
-        return (int)result_of(-1);
-    host_owner_chmod_at(fd, ".", 0, mode);
-    return 0;
-}
+// An open file's mode and owner: as host_owner_chmod_at and host_owner_chown_at, whose chmod of "."
+// is the fchmod broker's for a caged worker (chmod_at).
+static int file_chmod(void *object, uint32_t mode) { return host_owner_chmod_at(((HostFile *)object)->fd, ".", 0, mode); }
 
 static int file_chown(void *object, uint32_t uid, uint32_t gid, uint32_t mode) {
-    int fd = ((HostFile *)object)->fd;
-    if (fchmod_broker) {
-        struct stat status;
-        if (fstat(fd, &status)) return (int)result_of(-1);
-        if (!S_ISLNK(status.st_mode) && (status.st_mode & 07777) != (mode & 07777) &&
-            fchmod_broker(fd, mode & 07777u))
-            return (int)result_of(-1);
-        return 0;
-    }
-    return host_owner_chown_at(fd, ".", 0, uid, gid, mode);
+    return host_owner_chown_at(((HostFile *)object)->fd, ".", 0, uid, gid, mode);
 }
 
 void host_times_from_kernel(const KernelTimespec times[2], struct timespec out[2]) {

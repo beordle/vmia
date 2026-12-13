@@ -561,6 +561,28 @@ typedef struct {
 
 需要记录的创建反而快了：以前是建、stat、经 `/proc/self/fd/N/name` 写扩展属性，现在 Linux 的文件是 `O_TMPFILE`、`fsetxattr`、`linkat`，目录是 `mkdirat`、`setxattrat`（6.13 起，旧内核退回路径方式）、`renameat2`。Windows 少两次 `NtCreateFile`（只编译过）；macOS 走暂存加 `RENAME_EXCL`（只编译过）。
 
+### 7.6 set-ID、粘滞位只在记录里
+
+guest 的 set-user-ID、set-group-ID、粘滞位（07000）是 guest 内核的语义，放在记录里；宿主文件只有权限位（0777，`HOST_FILE_PERMISSIONS`，`host/posix/host_file.h`）。设计一直这样写（15-credentials.md 第 4 节），实现以前却把 07777 交给宿主：`dir_fs.c` 的 `open`、`O_TMPFILE`、`mkdir`、`mknod`、`chmod` 和带记录创建的几条路，`host_file.c` 的 `fchmod` 和 `chown` 里的 chmod，broker 的 `openat`、`mkdirat`、`mknodat`、`fchmodat`、`fchmod`。后果有两个：
+
+- systemd 的 `RestrictSUIDSGID=yes`（CI runner 的服务就这样跑，`.github/runner/service.conf`）用 seccomp 让带 `S_ISUID`、`S_ISGID` 的 `chmod`、`mkdir`、`open(O_CREAT)` 等得 `EPERM`，于是 L 的 `shadow-cred-root`、`shadow-cred-setuid-*` 在 runner 上失败（`setgid-dir`、`new-owner`、`chown-clears-setuid`、`setuid-made`）。
+- guest 做一个 set-user-ID 程序，就在宿主上留下一个真的、属于宿主用户的 set-user-ID 文件。
+
+现在宿主的调用一律只带 0777（broker 自己也只取 0777，被关的 worker 给不了它别的）。哪条路写记录：
+
+- 创建：`hostfs` 的 `new_record` 本来就为特殊位要记录（`kernel_owner_record`），文件和记录一起出现（7.5）。`O_TMPFILE` 的文件没有名字可用 `create`，core 在 `stamp_file_owner` 里用请求的模式补上（经打开文件的 `chown`，即 `host_owner_chown_at`）。
+- `chmod`、`fchmod`：`host_owner_chmod_at` 先改记录（`kernel_owner_chmod`：没有记录的文件是标准用户的，得到特殊位就写一条；去掉特殊位、记录不再需要就删），再改宿主的权限位。以前只改已有的记录，没有记录的文件靠宿主拿着 set-ID 位。
+- `chown`、`fchown`：记录里的模式是 core 算好的（去掉 set-ID 的那个），宿主只拿 0777。被关的 worker 的 `fchown` 以前只 chmod、不写记录（打开的文件 chown 给别的属主不生效，set-ID 也不清），现在同样走 `host_owner_chown_at`，记录的调用经 broker。
+- `mkdir`：Linux 的 `vfs_mkdir` 只取模式的权限位和粘滞位，set-group-ID 只从 set-group-ID 的父目录继承。以前宿主的 mkdir 替 core 做了这件事；记录接手以后，core 自己做（`kernel_files_mkdir`，对每种文件系统都对）。
+
+**之前建的文件**：宿主上带着 set-ID 位、没有记录。`kernel_owner_apply` 只在有记录时用记录的 07000，所以 stat 仍显示宿主的位；之后的第一次 `chmod`（或 `chown`）把它们写进记录（要的话），并把宿主的位清掉。不主动迁移：没有一次扫描能找到它们，也不需要。
+
+**宿主不存记录时**（`--debug test-owner-unsupported`、没有用户扩展属性的文件系统、没有 broker 的被关 worker；宿主自己的 FIFO、socket、设备也放不了记录）：没有地方放这些位，宿主上又不该放。照 vfat 的做法：`chmod` 要设特殊位是 `EPERM`（15-credentials.md 本来就这样写；overlay 的 copy-up 遇到 `EPERM` 退回不带特殊位的模式），创建时请求的特殊位丢掉（`hostfs` 的 `drops_special_bits`：记录只为特殊位而要、写记录得 `EPERM` 时，不带它们再建一次），去掉特殊位的 `chmod` 照常到宿主（也清掉旧文件宿主上的位）。
+
+**借权限打开**：15-credentials.md 第 4 节说 core 允许、宿主拒绝的 `open`（root 打开 0000 的文件）借属主的位再试一次，实现里以前没有：宿主用户是 root 时宿主不拒绝，看不出来；runner 上以普通用户跑，`root-reads` 得 `EACCES`。现在 `dir_fs.c` 的 `open_lent` 对宿主用户自己的普通文件、目录补上这次 open 需要的属主读、写位，打开后改回。core 一定先查过（`whole` 路径只给能越过模式的调用者，`dir_fs` 不自己决定权限），所以借位不越过 guest 的检查。
+
+**验证。** `tests/linux/cred.c` 的 `root` 加了 `setid-create`、`setid-fchmod`、`setid-fchown`、`setid-chmod`、`setid-mkdir`，先在宿主内核上跑（`cred-host-root`），再在 worker 上；`run.sh` 之后断言测试目录里没有宿主 set-ID 位（`shadow-cred-no-host-setid`），宿主让设时再做一个"之前建的"文件（`shadow-cred-legacy-*`）。以 root 跑 L 时 `shadow-cred-restricted*` 降成 nobody，在 `tests/linux/restrict_suid.c`（与 systemd 相同的 seccomp 过滤，更严：`open` 不论有没有 `O_CREAT` 都查）下跑 `root`、`setuid-exec` 两种，再断言没有宿主 set-ID 位；改之前它重现了 runner 上的五行失败。macOS 的 `dir_fs.c`、`host_file.c`、`rootfs.c` 只交叉编译（B、G）；Windows 的 EA 本来存整个模式（`KERNEL_OWNER_FULL_MODE`），没有改动，只编译（C）。
+
 ## 8. 迁移步骤
 
 每一步结束时：Linux 跑 `tests/linux/run.sh`、`tests/core/run.sh`；Windows 在 wine 下跑 `runtime/tools/wine_smoke.sh`、`runtime/tools/wine_share.sh` 和 `tests/windows/run.sh`；macOS 用 `runtime/tools/check_build.sh` 的 B、G（zig 加 `tools/macos-sdk-stubs`）编译、链接通过。

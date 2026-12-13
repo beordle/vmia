@@ -466,6 +466,27 @@ static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelSta
     return error;
 }
 
+// The host refuses its user a file it owns that core/ let the guest open (root, whose
+// CAP_DAC_OVERRIDE opens a 0000 file; refactor/15-credentials.md, section 4): the owner's bits the
+// open needs are lent to the file for the call, and taken back. A regular file or a directory only
+// (no FIFO, whose open waits). The descriptor, or -1 with errno (EACCES where nothing was lent).
+static int open_lent(int dir, const char *name, int flags, int nofollow) {
+    int access = flags & O_ACCMODE;
+    mode_t needed = (access != O_WRONLY ? S_IRUSR : 0) | (access != O_RDONLY || (flags & O_TRUNC) ? S_IWUSR : 0);
+    struct stat status;
+    if (sys_fstatat(dir, name, &status, nofollow ? AT_SYMLINK_NOFOLLOW : 0) || status.st_uid != geteuid() ||
+        !(S_ISREG(status.st_mode) || S_ISDIR(status.st_mode)) || (status.st_mode & needed) == needed ||
+        host_file_fchmodat(dir, name, (status.st_mode & 07777) | needed, nofollow)) {
+        errno = EACCES;
+        return -1;
+    }
+    int fd = open_at(dir, name, flags | (nofollow ? O_NOFOLLOW : 0), 0);
+    int saved = errno;
+    (void)host_file_fchmodat(dir, name, status.st_mode & 07777, nofollow);
+    errno = saved;
+    return fd;
+}
+
 static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kflags, uint32_t mode,
                    const KernelNewOwner *owner, KernelOpened *out) {
     (void)owner; // kept by the file system above it (core/fs/hostfs.h)
@@ -497,9 +518,13 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
 #endif
         // Opening a FIFO waits for the other end.
         block_begin(fs);
-        int fd = open_at(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & 07777));
+        int fd = open_at(walk_top(&walk), walk.name, flags | nofollow, (mode_t)(mode & HOST_FILE_PERMISSIONS));
         error = fd < 0 ? failure() : 0;
         block_end(fs);
+        if (error == -LINUX_EACCES && !(kflags & KOPEN_PATH)) {
+            fd = open_lent(walk_top(&walk), walk.name, flags & ~(O_CREAT | O_EXCL), walk.nofollow);
+            error = fd < 0 ? failure() : 0;
+        }
         if (error == -LINUX_ELOOP && walk.unresolved && !again) {
             // A link where the call follows one.
             error = walk_again(fs, dir, path, &walk);
@@ -641,7 +666,7 @@ static int fs_tmpfile(void *opaque, KernelFsNode dir, const char *path, uint64_t
     if (!error && dir_fs_broker) {
         // A caged worker opens nothing itself: the broker makes the file in the directory it is sent.
         int flags = host_open_flags(kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_DIRECTORY));
-        int made = flags < 0 ? -1 : dir_fs_broker->openat(directory, ".", flags | O_TMPFILE, mode & 07777);
+        int made = flags < 0 ? -1 : dir_fs_broker->openat(directory, ".", flags | O_TMPFILE, mode & HOST_FILE_PERMISSIONS);
         if (flags < 0) error = -LINUX_EOPNOTSUPP;
         else if (made < 0) error = failure();
         else file = made;
@@ -740,7 +765,7 @@ static int fs_mkdir(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     DirFs *fs = opaque;
     Walk walk;
     int error = walk_path(fs, dir, path, 0, &walk);
-    if (!error && sys_mkdirat(walk_top(&walk), walk.name, (mode_t)(mode & 07777))) error = failure();
+    if (!error && sys_mkdirat(walk_top(&walk), walk.name, (mode_t)(mode & HOST_FILE_PERMISSIONS))) error = failure();
     walk_close(&walk);
     return error;
 }
@@ -754,12 +779,14 @@ static int fs_mknod(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     Walk walk;
     int error = walk_path(fs, dir, path, 0, &walk);
 #ifdef __linux__
+    // A host FIFO or socket keeps no record: no set-ID or sticky bit (as host_owner_chmod_at).
+    mode &= (uint32_t)S_IFMT | HOST_FILE_PERMISSIONS;
     if (!error && (dir_fs_broker ? dir_fs_broker->mknodat(walk_top(&walk), walk.name, mode)
                                  : mknodat(walk_top(&walk), walk.name, (mode_t)mode, 0)))
         error = failure();
 #else
     if (!error && !S_ISFIFO(mode)) error = -LINUX_EPERM;
-    if (!error && mkfifoat(walk_top(&walk), walk.name, (mode_t)(mode & 07777))) error = failure();
+    if (!error && mkfifoat(walk_top(&walk), walk.name, (mode_t)(mode & HOST_FILE_PERMISSIONS))) error = failure();
 #endif
     walk_close(&walk);
     return error;
@@ -848,9 +875,8 @@ static int fs_chmod(void *opaque, KernelFsNode dir, const char *path, uint32_t m
     if (!error && walk.nofollow && !sys_fstatat(walk_top(&walk), walk.name, &status, AT_SYMLINK_NOFOLLOW) &&
         S_ISLNK(status.st_mode))
         error = -LINUX_EOPNOTSUPP;
-    if (!error && host_file_fchmodat(walk_top(&walk), walk.name, mode & 07777, nofollow && walk.nofollow))
-        error = failure();
-    if (!error) host_owner_chmod_at(walk_top(&walk), walk.name, walk.nofollow, mode);
+    // The record first (the set-ID and sticky bits), then the host's permission bits.
+    if (!error) error = host_owner_chmod_at(walk_top(&walk), walk.name, walk.nofollow, mode);
     walk_close(&walk);
     return error;
 }
@@ -1148,7 +1174,7 @@ static int create_unnamed(int parent, const char *name, uint32_t mode, uint64_t 
     if (flags < 0) return -LINUX_EINVAL;
     int access = flags & O_ACCMODE;
     int made = openat(parent, ".", (flags & ~O_ACCMODE) | O_TMPFILE | (access == O_RDONLY ? O_RDWR : access) | O_CLOEXEC,
-                      (mode_t)(mode & 07777));
+                      (mode_t)(mode & HOST_FILE_PERMISSIONS));
     if (made < 0) return errno == EOPNOTSUPP || errno == EISDIR || errno == EINVAL ? KERNEL_HOSTFS_STAGES : failure();
     int error = host_owner_write_fd(made, record);
     char link[32];
@@ -1202,12 +1228,12 @@ static int record_create(void *opaque, KernelFsNode dir, const char *path, uint3
     for (int tries = 0; !error; ++tries) {
         staging_name(name, sizeof(name));
         if (directory) {
-            fd = sys_mkdirat(staging, name, (mode_t)(mode & 07777)) ? -1 : 0; // nothing to open
+            fd = sys_mkdirat(staging, name, (mode_t)(mode & HOST_FILE_PERMISSIONS)) ? -1 : 0; // nothing to open
         } else {
             int flags = made_flags(kflags);
             fd = flags < 0 ? -1
                            : sys_openat(staging, name, flags | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                                        (mode_t)(mode & 07777));
+                                        (mode_t)(mode & HOST_FILE_PERMISSIONS));
         }
         if (fd >= 0) break;
         if (errno != EEXIST || tries == 16) error = failure();

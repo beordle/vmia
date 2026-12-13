@@ -15,7 +15,7 @@ static int failure(void) { return -(int)linux_errno_from_posix(errno); }
 int host_unnamed_create(int64_t dir, uint64_t kflags, uint32_t mode, int64_t *file) {
     int flags = host_open_flags(kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_DIRECTORY));
     if (flags < 0) return -LINUX_EOPNOTSUPP;
-    int fd = openat((int)dir, ".", flags | O_TMPFILE, (mode_t)(mode & 07777));
+    int fd = openat((int)dir, ".", flags | O_TMPFILE, (mode_t)(mode & HOST_FILE_PERMISSIONS));
     if (fd < 0) return failure();
     *file = fd;
     return 0;

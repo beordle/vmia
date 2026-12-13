@@ -83,13 +83,20 @@ void host_stat_to_kernel(const struct stat *host, KernelStat *out);
 // the open file `dir` itself with name ".".
 //   host_owner_apply_at: what *status, the host's stat of the file, says once its record applies.
 //   host_owner_chown_at: the file's owner, group and mode (07777) become these (KernelFsOps.chown).
-//   host_owner_chmod_at: the file's mode changed to `mode`; its record follows.
+//   host_owner_chmod_at: the file's mode becomes `mode` (07777): its record first, then the host
+//   file's permission bits. 0, or a negative Linux errno: EPERM for a set-ID or sticky bit where
+//   the file can have no record (a host that keeps none, a FIFO, socket or device of the host's).
+// The host file holds the permission bits alone (HOST_FILE_PERMISSIONS): set-user-ID, set-group-ID
+// and sticky are the guest's, in the record (refactor/15-credentials.md, section 4). A file made
+// before that may still carry them on the host and have no record: its stat shows them
+// (kernel_owner_apply), and its next chmod or chown moves them into the record.
 // --debug test-owner-unsupported makes the host keep no records, as a file system without
 // extended attributes.
+enum { HOST_FILE_PERMISSIONS = 0777 };
 extern const DebugOptionInfo host_file_debug_options[];
 void host_owner_apply_at(int dir, const char *name, int nofollow, KernelStat *status);
 int host_owner_chown_at(int dir, const char *name, int nofollow, uint32_t uid, uint32_t gid, uint32_t mode);
-void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode);
+int host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode);
 // The calls behind a record, on the file `name` in `dir` (".": `dir` itself): its stat (into `value`,
 // a struct stat), or its attribute read (up to `size` bytes), written or removed. host_owner_attribute
 // makes them itself, lending the owner's permission bit where the host refuses a file its user owns;

@@ -387,6 +387,23 @@ static void test_owner_record(void) {
     CHECK_EQ(changed.type, KERNEL_S_IFIFO);
     CHECK_EQ(kernel_owner_update(NULL, 1000, 1000, 0600, 0, &changed), 0);
     CHECK_EQ(changed.type, 0);
+    // chmod: a file without a record (the standard user's) gains one for a set-ID bit, keeps its
+    // owner, and needs none once the bit goes; a host without the bits on its file keeps them there.
+    CHECK_EQ(kernel_owner_chmod(NULL, 04755, 0, &changed), 1);
+    CHECK_EQ(changed.uid, 1000);
+    CHECK_EQ(changed.gid, 1000);
+    CHECK_EQ(changed.mode, 04000);
+    CHECK_EQ(kernel_owner_chmod(&changed, 0755, 0, &changed), 0);
+    KernelOwner others = {.uid = 5, .gid = 6, .mode = 02000};
+    CHECK_EQ(kernel_owner_chmod(&others, 0700, 0, &changed), 1);
+    CHECK_EQ(changed.uid, 5);
+    CHECK_EQ(changed.mode, 0);
+    CHECK_EQ(kernel_owner_chmod(NULL, 0644, 1, &changed), 1);
+    CHECK_EQ(changed.mode, 0644);
+    // A file made before the record held its set-ID bits: the host's show while it has no record.
+    KernelStat legacy = file(0104755, 0, 0);
+    kernel_owner_apply(&legacy, NULL);
+    CHECK_EQ(legacy.mode, 0104755);
 
     // Applied to a host stat: the owner, and the special bits over the host's mode.
     KernelStat status = file(0100755, 1000, 1000);

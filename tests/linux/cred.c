@@ -13,6 +13,7 @@
 //   cred owner FILE UID GID MODE
 //                        check that stat says FILE is UID:GID with permission bits MODE (octal):
 //                        what an earlier run's chown left, or an image's tar header gave
+//   cred chmod FILE MODE chmod FILE to MODE (octal)
 //   cred chown-refused FILE
 //                        a chown to another owner fails with EPERM (a file system that cannot
 //                        record owners), and a chmod still works
@@ -415,6 +416,36 @@ static int run_root(const char *where) {
            !syscall(SYS_fchownat, AT_FDCWD, open_file, 4321, 8765, 0) && !stat(open_file, &status) &&
                status.st_uid == 4321 && status.st_gid == 8765,
            "fchownat or stat");
+
+    // Set-user-ID, set-group-ID and sticky bits as a file is made and changed. Under vmia they are
+    // the guest's, kept in the owner record, never on the host file (run.sh looks for host set-ID
+    // bits afterwards); the host may refuse them (systemd's RestrictSUIDSGID=yes).
+    char special[600], special_dir[600];
+    path_in(special, sizeof(special), "special");
+    path_in(special_dir, sizeof(special_dir), "special-dir");
+    mode_t mask = umask(0);
+    fd = open(special, O_CREAT | O_EXCL | O_WRONLY, 06755);
+    report("setid-create", fd >= 0 && !fstat(fd, &status) && (status.st_mode & 07777) == 06755, "open");
+    report("setid-fchmod",
+           fd >= 0 && !fchmod(fd, 0711) && !fstat(fd, &status) && (status.st_mode & 07777) == 0711 &&
+               !fchmod(fd, 04711) && !stat(special, &status) && (status.st_mode & 07777) == 04711,
+           "fchmod");
+    // fchown drops set-user-ID, and set-group-ID of a group-executable file, root's too.
+    report("setid-fchown",
+           fd >= 0 && !fchmod(fd, 06755) && !fchown(fd, 1234, 1234) && !fstat(fd, &status) && status.st_uid == 1234 &&
+               (status.st_mode & 07777) == 0755,
+           "fchown");
+    if (fd >= 0) close(fd);
+    report("setid-chmod",
+           !chmod(special, 02755) && !stat(special, &status) && (status.st_mode & 07777) == 02755 &&
+               !chmod(special, 01755) && !stat(special, &status) && (status.st_mode & 07777) == 01755 &&
+               !chmod(special, 0755) && !stat(special, &status) && (status.st_mode & 07777) == 0755,
+           "chmod");
+    // mkdir keeps the sticky bit of its mode, not the set-ID bits (a set-group-ID directory's own
+    // come from its parent: new-owner).
+    report("setid-mkdir", !mkdir(special_dir, 07755) && !stat(special_dir, &status) &&
+                              (status.st_mode & 07777) == 01755, "mkdir");
+    umask(mask);
     return finish();
 }
 
@@ -458,6 +489,11 @@ static int run_owner(const char *file, uid_t uid, gid_t gid, unsigned mode) {
     snprintf(detail, sizeof(detail), "%u:%u mode %o", found ? (unsigned)status.st_uid : 0,
              found ? (unsigned)status.st_gid : 0, found ? (unsigned)(status.st_mode & 07777) : 0);
     report("owner", found && status.st_uid == uid && status.st_gid == gid && (status.st_mode & 07777) == mode, detail);
+    return finish();
+}
+
+static int run_chmod(const char *file, unsigned mode) {
+    report("chmod", !chmod(file, mode), file);
     return finish();
 }
 
@@ -623,6 +659,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "owner") && argc == 6)
         return run_owner(argv[2], (uid_t)strtoul(argv[3], NULL, 10), (gid_t)strtoul(argv[4], NULL, 10),
                          (unsigned)strtoul(argv[5], NULL, 8));
+    if (!strcmp(mode, "chmod") && argc == 4) return run_chmod(argv[2], (unsigned)strtoul(argv[3], NULL, 8));
     if (!strcmp(mode, "chown-refused") && argc == 3) return run_chown_refused(argv[2]);
     if (!strcmp(mode, "setuid-exec") && argc == 4) return run_setuid_exec(argv[2], atoi(argv[3]));
     if (!strcmp(mode, "whoami")) return run_whoami();

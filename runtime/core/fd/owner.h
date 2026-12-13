@@ -81,6 +81,9 @@ int kernel_owner_record(uint32_t uid, uint32_t gid, uint32_t mode, int full_mode
 // marker's type, a directory's flags) stays, and such a file always needs its record.
 int kernel_owner_update(const KernelOwner *current, uint32_t uid, uint32_t gid, uint32_t mode, int full_mode,
                         KernelOwner *out);
+// The same for a chmod to `mode` (07777) of a file whose record is `current` (NULL: none, a file of
+// the standard user's): its owner stays.
+int kernel_owner_chmod(const KernelOwner *current, uint32_t mode, int full_mode, KernelOwner *out);
 
 // ---- The owner cache ----------------------------------------------------------------------------
 //
