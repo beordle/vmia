@@ -11,6 +11,11 @@ ROW_DIGESTS = {"gear": UUID("A9A11A74-CC99-3498-9359-DA418488C560"),
                "accessibility": UUID("C0F52B2B-BB57-38E7-9348-6BF3A264F630")}
 
 
+# A default 29 pt @3x request can produce identical pixels under a different
+# descriptor. Only this descriptor was observed on the 23B86 Settings list.
+SETTINGS_DESCRIPTOR = UUID("32AFEB06-1183-3764-B197-7B175B199D11")
+
+
 def cached_row(index, directory, name):
     """Read only the observed 29 pt @3x, single 8-bit bitmap layout."""
     key = ROW_DIGESTS[name].bytes
@@ -19,7 +24,8 @@ def cached_row(index, directory, name):
     while pos >= 0:
         # The same key can occur for different descriptors (e.g. 60 pt gear).
         if (pos + 152 <= len(index) and index[pos+28:pos+44] == key
-                and struct.unpack_from("<ddI", index, pos + 52) == (29, 29, 3)):
+                and struct.unpack_from("<ddI", index, pos + 52) == (29, 29, 3)
+                and index[pos+72:pos+88] == SETTINGS_DESCRIPTOR.bytes):
             candidates.add(UUID(bytes=index[pos+88:pos+104]))
         pos = index.find(key, pos + 1)
     if len(candidates) != 1:
