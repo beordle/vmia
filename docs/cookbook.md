@@ -179,7 +179,7 @@ If the controller dies, check the attempt before acting. A stranded `preparing` 
 
 To instrument the remote source, use `send --timings`. Its `snapshot_ms` starts immediately before launching the native snapshot command and ends when the complete file is available and the source is held. It includes command startup, freeze, capture and publication. The agent also reports base verification, digest calculation and encoding plus writing. These intervals overlap the controller's measurements.
 
-For a persistent Python endpoint, `handoff.send_cut(reader, writer, vmia, cache, timings=True)` serves one request over an already authenticated binary channel. Pass the local executable and a private cache path or `None`. A true return confirms retirement. Close the channel on failure or cancellation. The paired test uses this entry point on Windows and queues an incoming TCP connection on Linux. Each request still authenticates a fresh TLS session. A wrapper that opens a new transport or interpreter for every transfer will have different setup costs.
+For a persistent Python endpoint, `handoff.send_cut(reader, writer, vmia, cache, timings=True)` serves one request over an already authenticated binary channel. Pass the local executable and a private cache path or `None`. A true return confirms the retirement command succeeded. The authority still waits for the separate supervisor exit record. Close the channel on failure or cancellation. The paired test uses this entry point on Windows and queues an incoming TCP connection on Linux. Each request still authenticates a fresh TLS session. A wrapper that opens a new transport or interpreter for every transfer will have different setup costs.
 
 Keep the authority database, snapshots and endpoint wrappers private. Never clone the store, restore its snapshots manually or use a network filesystem for the database. Snapshots contain guest memory. This protects one managed pack and its private upper during transfer. It does not fence external services, shared directories or arbitrary copies launched outside the controller. Running writes remain in memory between cuts. The controller uses stdin for the protocol, so use a noninteractive guest.
 
@@ -199,7 +199,7 @@ The Linux job prints three `node bytes` JSON records per successful Node.js roun
 
 ### Stressing a single writer for 100 round trips
 
-Use a trusted ref with the following workflow inputs. The first command runs on one self-hosted Linux runner with separate instance directories. The second runs on the private pair described above, then runs the regular live suite.
+Use a trusted ref with the following workflow inputs. The first command runs on one self-hosted Linux runner with separate instance directories. The second runs on the private pair described above, then runs the regular live suite and four additional Node.js round trips. These extra cases use 180 ordered writes with a 20 ms requested delay to sample output gaps more closely. The regular writer uses 60 writes with a 150 ms delay.
 
 ```sh
 gh workflow run release-preflight.yml --ref BRANCH -f handoff_soak=true

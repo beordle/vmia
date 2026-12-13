@@ -421,9 +421,10 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
             check(log == [f"tick {i}".encode() for i in range(1, 13)] + [b"DONE"], log)
             print("PASS fork, dup, independent opens, shared cursors and flags", flush=True)
         else:
-            check(log == [str(i).encode() for i in range(1, 61)] + [b"VERIFIED"], log)
-            print("PASS", program, "60 ordered writes and readback, revisions 0->1->2", flush=True)
-            if measure_bytes and program[0] == "/usr/bin/node":
+            writes = 180 if program[-1] == "dense" else 60
+            check(log == [str(i).encode() for i in range(1, writes + 1)] + [b"VERIFIED"], log)
+            print("PASS", program, writes, "ordered writes and readback, revisions 0->1->2", flush=True)
+            if measure_bytes and program[0] == "/usr/bin/node" and writes == 60:
                 import handoff_bytes
                 handoff_bytes.measure(store, authority, PACK, "codec.so", mode)
 
@@ -438,6 +439,11 @@ def test(listener_path, measure_bytes=False, soak=False):
              (node, "eager", [], False), (node, "lazy", [], False),
              (python, "eager", [], True),
              (["/usr/bin/counter", "--fork", "--shared-image"], "lazy", [], False)]
+    # Sample the output gap at a shorter interval without replacing the
+    # original writer or changing the offline size experiment.
+    if soak:
+        for mode in ("eager", "lazy", "eager", "lazy"):
+            cases.append(([*node, "dense"], mode, [], False))
     failures = []
     try:
         if soak:
