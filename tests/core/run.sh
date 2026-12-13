@@ -69,19 +69,31 @@ ar rcs "$out/libcore.a" $objects
 
 # shellcheck disable=SC2086
 objects_compile "$out/tests" $cc "$@" -- $tests >/dev/null || :
+# The links, BUILD_JOBS at once as the compilations are (runtime/tools/objects.sh): a linker can be
+# a process of many threads (zig's, one per CPU), and a hundred at once is more tasks than a CI
+# runner's cgroup allows ("Cannot fork").
+jobs=${BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
+links= running=0
 for test in $tests; do
     name=$(basename "$test" .c)
     object=$(objects_name "$out/tests" "$test")
     rm -f "$out/$name" "$out/$name.build.failed"
     if [ -f "$object" ]; then
+        if [ "$running" -ge "$jobs" ]; then
+            wait "${links%% *}" || :
+            links=${links#* }
+            running=$((running - 1))
+        fi
         # shellcheck disable=SC2086 # CFLAGS reaches the link too: a sanitizer needs its runtime
         { $cc ${CFLAGS:-} "$object" "$out/libcore.a" -lpthread -o "$out/$name" || : >"$out/$name.build.failed"; } >"$out/$name.build.log" 2>&1 &
+        links="$links$! "
+        running=$((running + 1))
     else
         cp "${object%.o}.log" "$out/$name.build.log"
         : >"$out/$name.build.failed"
     fi
 done
-wait
+for link in $links; do wait "$link" || :; done
 
 passed=0
 failed=
