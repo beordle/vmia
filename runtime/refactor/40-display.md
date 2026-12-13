@@ -973,3 +973,30 @@ python3 -B tests/elf-runtime/ios_navigation.py settings.png general.png back.png
 外观地址改变，compactScrollEdge 地址保留。两次直接返回前都没有后续的
 标记恢复记录。进入关于本机时才有第 7.19 节的反向变化。这里只能对比对象
 地址和描述，不能证明控件已隐藏、外观内容变化或触摸命中。
+
+### 7.22 同一次启动中验证首页刷新和两次直接返回
+
+2026-12-13 的桌面记录 nav107 使用 iOS 26.1（23B86）精简应用集、shadow
+引擎和 framebuffer 显示，关闭宿主 GPU 直通。实测版本为 `12aebb23`，
+随后从 `ad5e800b` 在空目录重新编译，两次构建目录的文件内容一致。
+
+从首次拍到设置首页起，每 5 秒采样一次。首次、5 秒和 10 秒的截图中，受测的
+8 行都是灰块。15 秒时全部显示图案，20 秒时截图与 15 秒时完全一致。
+这期间没有点击、滚动或离开首页。通用和辅助功能的缓存位图合计 60,552 字节，
+与独立 Swift 客户端此前取得的两张位图逐字节一致。
+
+随后在同一 Preferences 进程、同一窗口内连续两次进入通用。两次都有返回箭头，
+各点一次即回到首页。两个点击时间窗内均记录到通用控制器退出、脱离导航控制器，
+首页选中项从 general 变为 nil。两次返回后的截图完全一致，8 行图标均保留。
+复核时将第 7.20 节的截图检查与两次点击各自的日志时间窗合并，时间取自采集记录。
+
+```sh
+python3 -B tests/elf-runtime/ios_navigation.py settings.png general.png back.png general2.png back2.png \
+    --initial-settings cold.png --require-icons --require-back-button \
+    --dispatch desktop.log 19:37:34 19:37:42 --dispatch desktop.log 19:37:52 19:38:00
+```
+
+两轮都出现了第 7.21 节所述的标记消失和四个外观地址中三个改变的现象。
+因此仅凭这些变化无法判断返回箭头是否显示。日志中另有两次
+`IOSurfaceClientSetSurfaceNotify failed e00002c7`，本轮仍能刷新并返回。
+这次只验证了一次冷启动，完整应用集和多次冷启动的稳定性仍待验证。
