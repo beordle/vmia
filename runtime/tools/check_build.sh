@@ -182,6 +182,7 @@ tests/elf-runtime/fixtures/darwin_disk_description.c I
 tests/elf-runtime/darwin_finder_paths.sh I
 tests/elf-runtime/fixtures/darwin_finder_paths.c I
 tests/elf-runtime/darwin_abi_smoke.sh I
+tests/elf-runtime/darwin_account_events.py I
 tests/elf-runtime/darwin_desktop.py I
 tests/elf-runtime/test_darwin_desktop.py I
 tests/perf/darwin_ipc.c I

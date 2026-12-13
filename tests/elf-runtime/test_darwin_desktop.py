@@ -1,10 +1,12 @@
 """Exercise the desktop probe without starting a guest."""
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
+import darwin_account_events as setup
 import darwin_desktop as desktop
 
 
@@ -12,6 +14,40 @@ LOGIN = "(system/com.apple.loginwindow.DEF [7]) <Notice>: Successfully spawned l
 
 AGENT = ("(system/com.apple.security.agent.login.ABC [17]) <Notice>: "
          "Successfully spawned SecurityAgent[17] because ipc")
+
+
+class AccountEventTests(unittest.TestCase):
+    @staticmethod
+    def event(fmt, process="opendirectoryd"):
+        return json.dumps({"processImagePath": "/usr/libexec/" + process,
+                           "formatString": fmt, "eventMessage": "private test data"})
+
+    def setUp(self):
+        self.create = self.event("%{public}s ODNodeCreateRecord request, NodeID: %@")
+        self.change = self.event("%{public}s ODRecordChangePassword request, NodeID: %@")
+        self.failure = self.event("Failed creating new AKS verifier for %@: 0x%x")
+
+    def test_record_and_home_are_insufficient(self):
+        home = self.event("Creating home directory at %@", "sysadminctl")
+        for events in ([], [self.create], [self.change, self.create], [self.create, home]):
+            with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+                setup.check_events(events)
+
+    def test_first_failure_survives_later_requests(self):
+        with self.assertRaisesRegex(RuntimeError, "AKS verifier") as caught:
+            setup.check_events([self.create, self.change, self.failure,
+                                self.event("Change password failed with %d"), self.change])
+        self.assertNotIn("private test data", str(caught.exception))
+
+    def test_other_setup_failures(self):
+        for message, stage in (("Failed creating first unlock record %@", "unlock record"),
+                               ("Change password failed with %d", "account password")):
+            with self.assertRaisesRegex(RuntimeError, stage):
+                setup.check_events([self.create, self.change, self.event(message)])
+
+    def test_only_guest_directory_templates_in_order(self):
+        setup.check_events(["header", "null", self.failure, self.create, self.change,
+                            self.event("Change password failed with %d", "other"), "footer"])
 
 
 class DesktopTests(unittest.TestCase):

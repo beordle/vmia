@@ -399,6 +399,66 @@ opendirectoryd 和 WindowServer 仍各只启动过一次。其他进程有独立
 和登录期间，分别检查账户设置操作的返回状态和登录服务的失败阶段。
 仍需成功建立 gui/UID，观察 Finder 与 Dock 的服务 PID，并通过 open 打开用户目录。
 
+#### 账户创建阶段与批量目录属性（2026-12-13，macOS 26.0.1）
+
+在上次停机写入层的不同副本上启动，分别隔离本地目录库并重新收集 launchd 日志。
+复制时一个 ColorSync 缓存文件不可读，DumpPanic/Keys 的扩展属性未复制。
+下面的创建操作只针对临时来宾中的新标准账户，未修改登录策略或宿主账户。
+
+1. `43611a0ae` 上，sysadminctl 在 `_LSCopyServerStore` 等待后创建了 UID 505
+   的目录记录和主目录，退出 0。但 10:19:34 和 10:19:36 两次出现
+   `Failed creating new AKS verifier` 和 `Failed creating first unlock record`。
+   随后 opendirectoryd 报告无法添加或更新 SEP 凭据，设置操作返回 5103。
+   10:19:42 新账户通过本地 OpenDirectory 接口验证自己时得到 5100。
+   此时尚未使用键盘或登录窗口，未再尝试图形登录。没有复现 NULL 数组崩溃。
+2. 实验构建只改了 `kern.hv_vmm_present`，两种查询方式都从 0 变为 1。
+   10:26:31 起仍出现 `aks connection failed`，创建 AKS 验证记录返回
+   `0xe00002bc`（SDK 的通用 `kIOReturnError`）。来宾 IOKit 能匹配
+   IOPlatformExpertDevice 和 IOMedia，未匹配到 AppleKeyStore 或 AppleSEPManager。
+   opendirectoryd 仍为 PID 136，runs=1。DesktopServices 路径检查通过根卷
+   与 6 个辅助卷，346 秒观察期间未取得帧。未保留虚拟机标志实验。
+3. 在系统 lsd 的日志中曾观察到 `FileIDTreeGetVRefNumForDevice(0)` 返回 -36。
+   对照原生确认批量枚举遗漏设备号和文件系统标识，返回掩码为 0x82000009，
+   原生为 0x8200000f。ERANGE 后重试还会丢掉一批目录项。
+   `cf5a250c4` 的 `--bulk-ids` 在原生、Shadow 只读根、合并根以及完整来宾的
+   普通用户下均通过。启动 97 秒时已有黑帧。10:31:56 起一分钟内记录到 4203 条
+   lsd 事件，无上述错误。FileIDTree 仍有跨进程等待，采样区间和系统负载有差异，
+   不能据此推断整体启动提速。
+
+在一次性来宾内仅创建一个用户时，先启动下面的观察器，在观察期内完成创建。
+只消费来宾日志的进程名及静态格式，输出不含具体记录内容。若缺少创建或设置
+请求，检查会明确报错。工具本身不会创建用户、读取凭据文件或执行登录。
+
+```sh
+python3 -B tests/elf-runtime/darwin_account_events.py "$vm" "$control" --seconds 600
+```
+
+最终构建在同一启动的另一个 60 秒窗口内记录了 3796 条 lsd 事件，同样未见上述卷号错误。
+10:33:48 开始创建用户记录，10:33:59 sysadminctl 退出 0。UID 505、主目录属主、
+模板和 Spotlight 查询均通过。新观察器在同一次创建期间明确报告
+`opendirectoryd could not create the AKS verifier` 并返回 1。未在此账户提交图形登录。
+UID 501 的 DesktopServices 路径检查耗时 258.47 秒，通过根卷和 6 个辅助卷。
+
+10:34:52 另以临时 UID 505 直接运行 Finder 做进程回归。10:35:17 桌面检查只查到
+`user/505`，查询 `gui/505/com.apple.Finder` 返回 125。
+登录窗口等待 `_LSRegisterItemInfo` 期间，系统 lsd 同一工作线程的 14 个样本
+中有 11 个涉及注册、4 个涉及 FileIDTree、7 个涉及日志。调用栈有重叠。
+10:37:40 启动 SecurityAgent。10:38:28 的登录界面检查通过了 30 秒观察，
+实际画面显示用户选择及密码框（1280×720）。WindowServer 718、opendirectoryd 137、
+loginwindow 364、SecurityAgent 3741 和 mds 123 的 PID 保持稳定。
+10:39:13 同 UID 的路径检查也通过根卷及全部 6 个辅助卷。独立 Finder 走过
+`_LSCopyServerStore` 的等待，FinderSync 开始反复报告 FileProvider 连接错误
+4099。10:39:25 查询图形域的 Finder 和 Dock 均返回 125。独立运行约 5 分钟，
+未复现路径崩溃。10:39:55 主动停机，Finder 返回 137，监督进程退出 0。
+
+后续需要核对来宾所需的 AppleKeyStore 服务及平台能力。现有观察只能确认连接
+和验证记录创建失败，尚不能确认缺少哪项设备实现或服务依赖。未创建登录后的
+图形会话，也未确认登录后 Finder 和 Dock 的行为。未改动认证结果或策略。
+
+本轮运行 macOS 构建、卷属性和书签、IOKit 与存储、Mach、mach-platform、
+共享内存、原生和 Shadow 的 IPC 一致性检查及 21 项桌面相关测试。
+未跑完整检查 I、其他平台和快照测试。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。

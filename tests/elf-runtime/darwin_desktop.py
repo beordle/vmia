@@ -73,7 +73,7 @@ def check_account(command, name, uid, gid):
     # An empty search may return success even if mds died serving the request.
     # The surrounding observation also checks its PID and launchd exit history.
     command(*user, "/usr/bin/mdfind", "-onlyin", home, 'kMDItemFSName == "vmia-test-absent"')
-    print(f"Verified {name} ({uid}:{gid}) and guest home {home}", flush=True)
+    print(f"Verified directory record for {name} ({uid}:{gid}) and guest home {home}", flush=True)
 
 
 def check(args):

@@ -343,3 +343,24 @@ exec by an overridden thread. The latter transitions are rejected while the
 override is active. Saving a snapshot in that interval returns ENOTSUP because
 version 2 cannot represent the restricted identity. Snapshot restore, privileged
 native calls, iOS and other host platforms were not tested.
+
+## 13. Darwin account creation diagnostics
+
+On macOS 26 an account can have a UID and a populated home even when
+opendirectoryd failed to finish setting up the account. In a disposable guest
+use `darwin_account_events.py` during one creation operation. It starts the
+guest's log stream over the control socket. It does not create a user or
+submit a login. It classifies static format strings for opendirectoryd, with
+no record names or interpolated log messages in the output.
+
+The observation must include a record creation request followed by password
+setup. The first known failure during setup survives further requests. The
+observer drains the stream until the guest timeout. Missing requests and a
+failed log stream are inconclusive and return a nonzero exit code. A clean
+observation cannot establish successful authentication or a graphical login.
+The desktop probe checks the login UI and the GUI domain separately.
+
+Check I exercises the parser using synthetic events. The live check depends
+on the macOS log formats and a single setup operation in the observation
+window. Concurrent account changes, different OS releases, missing failure
+messages and successful login have not been validated.
