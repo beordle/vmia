@@ -503,14 +503,18 @@ def activate(auth, target, instance, cut, path, source=None, timing=None):
         retire(source)
         if timing:
             timing["retire"] = time.monotonic_ns()
-        deadline = time.monotonic() + 30
-        interval = 0.003
+        # A normal remote exit takes tens of milliseconds. Keep the
+        # observation lag small for that window, then back off for stragglers.
+        started = time.monotonic()
+        deadline = started + 30
+        interval = 0.002
         polls = 0
         while not auth.retired(cut):
             polls += 1
             require(time.monotonic() < deadline, "source exit unconfirmed, grant withheld")
             time.sleep(interval)
-            interval = min(interval * 1.5, 0.025)
+            if time.monotonic() - started >= 0.1:
+                interval = min(interval * 1.5, 0.025)
         if timing:
             timing["witness"] = time.monotonic_ns()
             timing["polls"] = polls

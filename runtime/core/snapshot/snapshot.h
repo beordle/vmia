@@ -427,6 +427,9 @@ typedef struct KernelSnapshotSave {
     // When nonzero, compress 64 KiB page runs with built-in LZ4 (SNAPSHOT_PAGES_COMPRESSED)
     // whenever compression shrinks the section; falls back to RAW SNAPSHOT_PAGES otherwise.
     int compress_blocks;
+#ifdef VMIA_HANDOFF_PROFILE
+    long long match_ns, compress_ns, matched_bytes, compressed_input;
+#endif
     // Optional: emits worker/subsystem sections (e.g. SNAPSHOT_WAYLAND) before SNAPSHOT_END.
     int (*extra_save)(void *host, SnapshotWriter *out);
     char message[256]; // why the snapshot failed
