@@ -1709,8 +1709,9 @@ if selected "$test_name"; then
         snapshot_options=--exit
         snapshot_run "$test_name" ready --handoff --cpu x86-64-v2 --root "$out/readers.pack" /counter lazy-readers
         snapshot_options=
-        expect "$test_name" 0 timeout 15 $restore --handoff --lazy --root "$out/readers.pack" "$out/$test_name.snap"
+        expect "$test_name" 0 timeout 15 $restore --handoff --lazy --debug shadow-faults --root "$out/readers.pack" "$out/$test_name.snap"
         expect_line "$test_name" stdout 'readers done'
+        expect_line "$test_name" stderr 'vmia-x86-shadow: guest fault tid=.* signal=11 .* lazy=1 .*ready=1 .*'
     else
         echo "$test_name: skipped (python3 is needed to pack the guest)"
     fi

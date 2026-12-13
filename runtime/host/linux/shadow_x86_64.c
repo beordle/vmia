@@ -80,6 +80,7 @@ static struct {
     X86InsnPolicy insn_policy;
     // --debug shadow-stats: the engine's statistics go to stderr when the guest calls exit_group.
     int print_stats;
+    int trace_faults;
     int write_guest; // whether write_guest works here (write_guest_works)
     uint32_t has_fsgsbase; // kernel-enabled user-space WRFSBASE/RDFSBASE (AT_HWCAP2 bit 1)
     int hybrid_allowed;    // host CPUID passed the audited-ISA gate for --debug shadow-hybrid
@@ -861,7 +862,10 @@ static int write_guest_works(void) {
 }
 
 static _Noreturn void fault(void *context, uint64_t guest_rip, X86ShadowFault kind) {
-    (void)context, (void)guest_rip;
+    (void)context;
+    if (engine.trace_faults)
+        fprintf(stderr, "vmia-x86-shadow: fatal translation fault kind=%d rip=%#llx\n",
+                (int)kind, (unsigned long long)guest_rip);
     if (kind == X86_SHADOW_FAULT_INTERNAL) _exit(EXIT_WORKER_FAILURE);
     // There is no guest handler to run: the process ends with the signal, as on Linux.
     int signal_number = kind == X86_SHADOW_FAULT_ILLEGAL ? SIGILL : SIGSEGV;
@@ -1131,6 +1135,11 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
             return;
         }
     }
+    // No stdio or pager queries here: the fault can interrupt the worker itself.
+    if (engine.trace_faults && signal == SIGSEGV) {
+        static const char message[] = "vmia-x86-shadow: unhandled host SIGSEGV\n";
+        (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+    }
     // Not guest code's: the process ends with the signal, once this handler returns.
     struct sigaction action = {.sa_handler = SIG_DFL};
     sigemptyset(&action.sa_mask);
@@ -1183,6 +1192,19 @@ static void safe_point(X86ThreadState *state, const X86ShadowSignal *signal) {
     GuestContext regs;
     worker_context(&regs, thread, state);
     if (signal) x86_shadow_fault_context(&regs, signal);
+    if (signal && engine.trace_faults && (signal->signal == SIGSEGV || signal->signal == SIGBUS)) {
+        // The engine has left the signal handler. Sample the pager now, outside the translation
+        // lock. A READY chunk here may have been filled by another thread since the fault.
+        SnapshotLazy *lazy = shadow_space_of(state)->space->memory.lazy;
+        fprintf(stderr, "vmia-x86-shadow: guest fault tid=%u signal=%d code=%d rip=%#llx address=%#llx "
+                        "trap=%llu error=%#llx lazy=%d missing=%zu ready=%d last_retry_matches=%d\n",
+                thread->tid, signal->signal, signal->code, (unsigned long long)regs.rip,
+                (unsigned long long)signal->address, (unsigned long long)regs.trapno,
+                (unsigned long long)regs.error, !!lazy,
+                lazy ? atomic_load_explicit(&lazy->missing_count, memory_order_acquire) : (size_t)0,
+                lazy ? snapshot_lazy_chunk_ready(lazy, signal->address) : 0,
+                ((ShadowThread *)state)->lazy_retry == signal->address + 1);
+    }
     KernelGuestFault fault;
     if (signal)
         fault = (KernelGuestFault){.signal = signal->signal, .code = signal->code, .address = signal->address,
@@ -1372,6 +1394,7 @@ static const char *shadow_init(const LinuxEngineConfig *config) {
     engine.sent_signal = config->sent_signal;
     engine.insn_policy = config->insn_policy;
     engine.print_stats = debug_option("shadow-stats") != NULL;
+    engine.trace_faults = debug_option("shadow-faults") != NULL;
     engine.write_guest = write_guest_works();
     engine.has_fsgsbase = (getauxval(AT_HWCAP2) & 2UL) != 0;
     engine.hybrid_allowed = debug_option("shadow-hybrid") != NULL && hybrid_host_cpu_audited();

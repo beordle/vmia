@@ -447,7 +447,8 @@ def agent_directory(cache, owner):
 
 def restore(args, owner, path):
     return [args.vmia, "restore", "--handoff", "--standby", "-", "--lazy" if args.lazy else "--eager",
-            "--name", owner, "--root", args.root, "--engine", args.engine, path]
+            "--name", owner, "--root", args.root, "--engine", args.engine,
+            *(["--debug", "shadow-faults"] if args.shadow_faults else []), path]
 
 
 def retire(source):
@@ -634,7 +635,7 @@ def activate(auth, target, instance, cut, source=None, timing=None):
     exited = time.monotonic_ns()
     result = auth.observe_exit(instance, status)
     if timing:
-        print("handoff supervisor", json.dumps({"instance": instance, "exit_ns": exited,
+        print("handoff supervisor", json.dumps({"instance": instance, "status": status, "exit_ns": exited,
               "recorded_ns": time.monotonic_ns()}), file=sys.stderr, flush=True)
     return result
 
@@ -714,6 +715,7 @@ def main():
             p.add_argument("--engine", default="shadow")
             if name != "run":
                 p.add_argument("--lazy", action="store_true")
+                p.add_argument("--shadow-faults", action="store_true", help="trace faults on this local restore")
         if name == "run":
             p.add_argument("--cpu", help="guest CPU baseline supported on both hosts")
             p.add_argument("program", nargs="+")

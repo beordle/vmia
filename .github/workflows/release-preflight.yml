@@ -18,6 +18,10 @@ on:
         description: With live_handoff, run the memory, Git/Python and Node.js workload suite
         type: boolean
         default: false
+      node_return_soak:
+        description: With live_handoff, run 100 Node.js builds with eager outbound and lazy return
+        type: boolean
+        default: false
       handoff_soak:
         description: Run 100 round trips locally on Linux, or across both runners with live_handoff
         type: boolean
@@ -48,6 +52,7 @@ jobs:
     uses: ./.github/workflows/live-handoff.yml
     with:
       workloads: ${{ inputs.handoff_workloads }}
+      node_return_soak: ${{ inputs.node_return_soak }}
       soak: ${{ inputs.handoff_soak }}
       measure_bytes: ${{ inputs.handoff_bytes }}
 
