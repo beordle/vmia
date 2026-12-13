@@ -1519,7 +1519,7 @@ int kernel_ptable_set_program(KernelProcessTable *table, int32_t pid, const char
                               size_t argc, char *const argv[], const uint8_t *darwin_uuid) {
     KernelPidProgram program = {0};
     size_t length = exe ? strlen(exe) : 0;
-    if (length < sizeof(program.exe)) memcpy(program.exe, exe, length);
+    if (exe && length < sizeof(program.exe)) memcpy(program.exe, exe, length);
     for (size_t index = 0; index < argc && argv && argv[index]; ++index) {
         size_t room = sizeof(program.cmdline) - program.cmdline_length;
         size_t size = strlen(argv[index]) + 1;

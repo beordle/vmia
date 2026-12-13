@@ -361,6 +361,8 @@ static void finish(void) {
     }
     CHECK(sched.timers == NULL);
     kernel_sched_destroy(&sched);
+    kernel_files_release(&files);
+    guest_fd_table_close_all(&table);
     kernel_wq_destroy(&chan.readers);
     kernel_local_instance_destroy(&test.local);
     kernel_current = NULL;

@@ -28,6 +28,14 @@ typedef struct {
     int parked_once;
 } MockThread;
 
+// A KernelProcess is large (its tables are fields), too large for a test's stack under
+// AddressSanitizer: each check takes this one, zeroed, and uses it alone.
+static KernelProcess the_process;
+static KernelProcess *fresh_process(void) {
+    memset(&the_process, 0, sizeof the_process);
+    return &the_process;
+}
+
 typedef struct {
     KernelSched *sched;
     _Atomic int total_slices;
@@ -106,8 +114,8 @@ static KernelSliceEnd signal_while_parking(void *ctx, KernelSchedThread *thread)
 
 static int check_signal_while_parking(void) {
     KernelSched sched;
-    KernelProcess proc = {0};
-    KernelTask task = {.process = &proc};
+    KernelProcess *proc = fresh_process();
+    KernelTask task = {.process = proc};
     KernelSchedThread thread = {0};
     int calls = 0;
     int64_t deadline;
@@ -136,8 +144,8 @@ static KernelSliceEnd notify_during_slice(void *ctx, KernelSchedThread *thread) 
 static int check_notify_during_slice(size_t slots) {
     KernelSchedHost host = {.parallelism = slots};
     KernelSched sched;
-    KernelProcess proc = {0};
-    MockThread waiter = {.task.process = &proc}, sender = {.task.process = &proc};
+    KernelProcess *proc = fresh_process();
+    MockThread waiter = {.task.process = proc}, sender = {.task.process = proc};
     waiter.task.park.deadline_ns = -1;
     kernel_blocker_init(&waiter.task.park.blocker);
     waiter.task.park.ready = 1;
@@ -174,8 +182,9 @@ static KernelSliceEnd direct_slice(void *ctx, KernelSchedThread *st) {
 
 static int check_direct(void) {
     KernelSched sched;
-    KernelProcess process = {.mn_sched = &sched};
-    KernelTask task = {.process = &process};
+    KernelProcess *process = fresh_process();
+    process->mn_sched = &sched;
+    KernelTask task = {.process = process};
     KernelSchedThread st;
     int turn = 0;
     int64_t deadline;
@@ -192,7 +201,7 @@ static int check_direct(void) {
     ok = ok && !sched.native_waits;
     ok = ok && atomic_load(&sched.runnable_count) == 1 && !sched.timers &&
          kernel_sched_step(&sched, &deadline) == 1 && !kernel_sched_has_runnable(&sched);
-    kernel_signal_events_changed(&process);
+    kernel_signal_events_changed(process);
     ok = ok && kernel_sched_step(&sched, &deadline) == 1 && !kernel_sched_has_runnable(&sched) &&
          kernel_sched_step(&sched, &deadline) == 1 && turn == 5 && !sched.timers && !sched.threads;
     kernel_park_release(&task);
@@ -202,8 +211,9 @@ static int check_direct(void) {
 
 static int check_cpu_budget(void) {
     KernelSched sched;
-    KernelProcess process = {.mn_sched = &sched};
-    KernelTask task = {.process = &process};
+    KernelProcess *process = fresh_process();
+    process->mn_sched = &sched;
+    KernelTask task = {.process = process};
     KernelSchedThread thread = {.task = &task, .sched = &sched};
     kernel_sched_init(&sched, NULL, NULL, NULL);
     int ok = kernel_sched_remaining(&thread, 4 * MS, MS) == 3 * MS &&
@@ -216,7 +226,7 @@ static int check_cpu_budget(void) {
     thread.lent = 1;
     ok = ok && !kernel_sched_remaining(&thread, 4 * MS, MS);
     thread.lent = 0;
-    kernel_signal_events_changed(&process);
+    kernel_signal_events_changed(process);
     ok = ok && !kernel_sched_remaining(&thread, 4 * MS, MS);
     kernel_sched_destroy(&sched);
     return ok;
@@ -324,8 +334,8 @@ int main(void) {
     kernel_sched_init(&sched, &host, run_slice, &env);
     env.sched = &sched;
 
-    KernelProcess proc = {0};
-    atomic_init(&proc.signal_events, 0);
+    KernelProcess *proc = fresh_process();
+    atomic_init(&proc->signal_events, 0);
 
     MockThread threads[NTHREADS + 3];
     memset(threads, 0, sizeof(threads));
@@ -333,20 +343,20 @@ int main(void) {
         threads[i].id = i;
         threads[i].kind = 0;
         threads[i].slices_left = SLICES_PER_THREAD;
-        threads[i].task.process = &proc;
+        threads[i].task.process = proc;
         kernel_sched_add(&sched, &threads[i].sched, &threads[i].task);
     }
     // +1 timer sleeper
     threads[NTHREADS].kind = 1;
-    threads[NTHREADS].task.process = &proc;
+    threads[NTHREADS].task.process = proc;
     kernel_sched_add(&sched, &threads[NTHREADS].sched, &threads[NTHREADS].task);
     // +1 word waiter
     threads[NTHREADS + 1].kind = 2;
-    threads[NTHREADS + 1].task.process = &proc;
+    threads[NTHREADS + 1].task.process = proc;
     kernel_sched_add(&sched, &threads[NTHREADS + 1].sched, &threads[NTHREADS + 1].task);
     // +1 preemptible spinner
     threads[NTHREADS + 2].kind = 3;
-    threads[NTHREADS + 2].task.process = &proc;
+    threads[NTHREADS + 2].task.process = proc;
     kernel_sched_add(&sched, &threads[NTHREADS + 2].sched, &threads[NTHREADS + 2].task);
 
     KernelSchedWatch watch = {0};
