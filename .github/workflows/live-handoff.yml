@@ -66,6 +66,14 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/live"
           set -- test
+          if [ "$(cat public/windows-session.txt)" = 0 ]; then
+            if [ "${{ inputs.workloads }}" = true ] || [ "${{ inputs.node_return_soak }}" = true ] ||
+               [ "${{ inputs.measure_bytes }}" = true ]; then
+              echo "Development workloads and memory measurements require an interactive Windows runner" >&2
+              exit 2
+            fi
+            set -- "$@" --counter-only
+          fi
           if [ "${{ inputs.node_return_soak }}" = true ]; then set -- "$@" --node-return-soak; fi
           if [ "${{ inputs.workloads }}" = true ]; then set -- "$@" --workloads; fi
           if [ "${{ inputs.soak }}" = true ]; then set -- "$@" --soak; fi
@@ -102,10 +110,13 @@ jobs:
           $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP live) -Force
           $openssl = Join-Path (Split-Path (Split-Path (Get-Command git.exe).Source)) 'usr\bin\openssl.exe'
           python tests/matrix/live_handoff.py identity windows $work.FullName $openssl
+          (Get-Process -Id $PID).SessionId | Set-Content -NoNewline (Join-Path $work.FullName 'windows-session.txt')
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: client-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/live/windows.crt
+          path: |
+            ${{ runner.temp }}/live/windows.crt
+            ${{ runner.temp }}/live/windows-session.txt
           if-no-files-found: error
           retention-days: 1
       - uses: ./.github/actions/live-peer

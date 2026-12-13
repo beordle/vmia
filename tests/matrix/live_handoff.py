@@ -260,9 +260,14 @@ def serve(peer, mode):
             send(peer, b"RETIRED\n")
         return
     workload = mode.startswith("work-")
+    check(not workload or not windows_session_zero(), "development workloads require an interactive Windows runner")
     mode = mode.removeprefix("work-")
     cmd = [sys.executable, TOOL, "receive", "--vmia", PUBLIC / "vmia.exe",
            "--cache", cache, "--timings", "--root", PACK]
+    if windows_session_zero():
+        # The shared service runner has no interactive AppContainer desktop. Only the
+        # fixed counter fixture is selected for this path by the Linux controller.
+        cmd += ["--sandbox", "none"]
     if mode == "lazy":
         cmd.append("--lazy")
     with handoff.child(cmd) as worker:
@@ -354,6 +359,14 @@ def windows():
         thread.start()
         workers.append(thread)
     raise RuntimeError("timed out waiting for a controller request") from last_error
+
+
+def windows_session_zero():
+    import ctypes
+    session = ctypes.c_ulong()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)):
+        raise OSError("cannot determine Windows session")
+    return session.value == 0
 
 
 def exercise(root, program, mode, failovers, recover, measure_bytes, listener_path, workload=None):
@@ -510,7 +523,7 @@ def report_return_failure(authority, log, mode):
     }), file=sys.stderr, flush=True)
 
 
-def test(listener_path, measure_bytes=False, soak=False, workloads=False, node_return_soak=False):
+def test(listener_path, measure_bytes=False, soak=False, workloads=False, node_return_soak=False, counter_only=False):
     python = ["/usr/bin/python3", "-B", "/live_writer.py"]
     node = ["/usr/bin/node", "/live_writer.js"]
     # Pass the probe as source so the measured root pack stays unchanged.
@@ -541,6 +554,12 @@ def test(listener_path, measure_bytes=False, soak=False, workloads=False, node_r
     if node_return_soak:
         # The original exit 139 was on the lazy Linux return, after an eager Windows restore.
         cases = [(["/usr/bin/node", "/live_build.mjs", "/src"], "eager", [], False, "build")] * 100
+    if counter_only:
+        check(not (workloads or node_return_soak or measure_bytes),
+              "development workloads and memory measurements require an interactive Windows runner")
+        counter = ["/usr/bin/counter", "--fork", "--shared-image"]
+        cases = [(counter, "eager", ["drop", "crash"], False, None),
+                 (counter, "lazy", [], False, None)]
     failures = []
     try:
         if soak:
@@ -574,4 +593,4 @@ if __name__ == "__main__":
     elif action == "test":
         with warm_listener() as path:
             test(path, "--measure-bytes" in sys.argv[2:], "--soak" in sys.argv[2:], "--workloads" in sys.argv[2:],
-                 "--node-return-soak" in sys.argv[2:])
+                 "--node-return-soak" in sys.argv[2:], "--counter-only" in sys.argv[2:])

@@ -448,6 +448,7 @@ def agent_directory(cache, owner):
 def restore(args, owner, path):
     return [args.vmia, "restore", "--handoff", "--standby", "-", "--lazy" if args.lazy else "--eager",
             "--name", owner, "--root", args.root, "--engine", args.engine,
+            *(["--sandbox", args.sandbox] if args.sandbox else []),
             *(["--debug", "shadow-faults"] if args.shadow_faults else []), path]
 
 
@@ -713,6 +714,7 @@ def main():
         if name not in ("status", "cancel", "send"):
             p.add_argument("--root", type=Path, required=True)
             p.add_argument("--engine", default="shadow")
+            p.add_argument("--sandbox", help="host sandbox passed to vmia run or restore")
             if name != "run":
                 p.add_argument("--lazy", action="store_true")
                 p.add_argument("--shadow-faults", action="store_true", help="trace faults on this local restore")
@@ -737,6 +739,7 @@ def main():
         auth.db.execute("INSERT INTO head VALUES(1,0,?,?,'','active')", (owner, digest(args.root)))
         cpu = ["--cpu", args.cpu] if args.cpu else []
         status = subprocess.call([args.vmia, "run", "--handoff", *cpu, "--name", owner, "--engine", args.engine,
+                                  *(["--sandbox", args.sandbox] if args.sandbox else []),
                                   "--root", args.root, *args.program], stdin=subprocess.DEVNULL)
         return auth.observe_exit(owner, status)
     if args.action == "move":
