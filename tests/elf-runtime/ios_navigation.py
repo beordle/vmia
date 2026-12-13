@@ -87,6 +87,10 @@ def measure(data, name):
     elif (title < 100 and ink(501, 154, 79, 20) > 150 and ink(534, 382, 136, 22) > 120
           and ink(534, 426, 136, 22) > 120):
         page, slots = "General", GENERAL_PRIVACY
+    elif (title < 100 and ink(620, 28, 40, 18) > 90 and ink(501, 92, 52, 18) > 75
+          and ink(501, 135, 83, 19) > 120 and ink(501, 180, 91, 20) > 120):
+        # About: centered title, Name, iOS Version and Model Name labels.
+        page, slots = "About", {}
     else:
         page, slots = "unknown", {}
     missing = [label for label, center in slots.items() if not detail(502, center - 9, 18, 18)]
@@ -109,7 +113,7 @@ def difference(a, b):
     return sum(abs(x - y) > 32 for x, y in zip(a.pixels, b.pixels))
 
 
-def check(frames, require_icons=False, require_back_button=False, after_swipe=None):
+def check(frames, require_icons=False, require_back_button=False, after_swipe=None, after_about=None):
     root, general, back, general2, back2 = frames
     separation = difference(root, general)
     failures = []
@@ -138,6 +142,23 @@ def check(frames, require_icons=False, require_back_button=False, after_swipe=No
             print(f"open {number}: Search is visible over General")
             if returned.page == "General" and not returned.search_visible:
                 print(f"back {number}: Search disappeared but General remained")
+    if general.page == general2.page == "General" and general.missing and not general2.missing:
+        print("open 2: all General icons have detail after reopening")
+    for number, recovery in (after_about or {}).items():
+        failed = {1: back, 2: back2}[number]
+        about, reopened, returned = recovery
+        prefix = f"after About {number}"
+        if failed.page != "General":
+            failures.append(f"{prefix}: requires a separate failed tap on General")
+        elif about.page != "About" or not about.back_detail:
+            failures.append(f"{prefix}: expected About with a back button")
+        elif (reopened.page != "General" or not reopened.back_detail
+              or difference(reopened, general) > separation // 4):
+            failures.append(f"{prefix}: expected General with a back button")
+        elif returned.page != "Settings" or difference(returned, root) > separation // 4:
+            failures.append(f"{prefix}: expected Settings")
+        else:
+            print(f"{prefix}: General has a back button and returned to Settings")
     if after_swipe is not None:
         # A subsequent swipe cannot turn a failed back button into a pass.
         changed = difference(after_swipe, root)
@@ -162,12 +183,20 @@ if __name__ == "__main__":
     parser.add_argument("--require-back-button", action="store_true", help="also reject blank back button areas")
     parser.add_argument("--after-swipe", type=Path,
                         help="optional separate capture after a failed second tap and a left-edge swipe")
+    parser.add_argument("--after-about", nargs=4, action="append", default=[],
+                        metavar=("ROUND", "ABOUT", "GENERAL", "SETTINGS"),
+                        help="verify a separate recovery via About after failed tap 1 or 2")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         try:
             paths = (args.settings, args.general, args.back, args.general2, args.back2)
             frames = [capture(path, Path(folder) / f"{i}.bmp") for i, path in enumerate(paths)]
             swiped = capture(args.after_swipe, Path(folder) / "swipe.bmp") if args.after_swipe else None
-            check(frames, args.require_icons, args.require_back_button, swiped)
+            recoveries = {}
+            for number, *files in args.after_about:
+                if number not in ("1", "2") or int(number) in recoveries:
+                    parser.error("--after-about expects round 1 or 2 once each")
+                recoveries[int(number)] = [capture(Path(path), Path(folder) / "recovery.bmp") for path in files]
+            check(frames, args.require_icons, args.require_back_button, swiped, recoveries)
         except ValueError as error:
             parser.error(str(error))

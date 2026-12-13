@@ -7,7 +7,8 @@ import unittest
 from ios_navigation import check, measure
 
 
-def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False, search=False, reduced=False):
+def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False, search=False, reduced=False,
+          about=False):
     # Minimal BMP with marks in the title and label regions. No Apple assets
     # or simulator installation required. Coordinates are viewer pixels.
     pixels = bytearray(b"\xff" * (1280 * 720 * 3))
@@ -21,11 +22,19 @@ def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False
             start = (row * 1280 + x) * 3
             pixels[start:start + width * 3] = bytes([value]) * width * 3
 
-    if general:
+    if about:
+        mark(621, 31, 32, 8)
+        for y in (96, 139, 184, 231, 271):
+            mark(504, y, 70, 10)
+        if button:
+            mark(501, 32, 4, 14)
+    elif general:
         mark(502, 160, 62, 10)
-        labels = (315, 389, 433, 478, 522, 566, 642, 687) if reduced else (315, 359, 403, 479, 523, 567, 611)
+        labels = (315, 389, 433, 478, 522, 566, 642, 687) if reduced else (315, 359, 403, 479, 523, 567, 611, 655)
         for y in labels:
             mark(536, y, 85, 9)
+            if icons:
+                mark(504, y - 2, 12, 12, 64)
         if button:
             mark(501, 32, 4, 14)
     else:
@@ -61,7 +70,8 @@ class SettingsNavigationTest(unittest.TestCase):
         root = frame(False, reduced=True)
         general = frame(True, reduced=True)
         self.assertEqual((root.page, general.page), ("Settings", "General"))
-        self.assertIn("In-App Web Browsing", general.missing)
+        self.assertFalse(general.missing)
+        self.assertIn("In-App Web Browsing", frame(True, reduced=True, icons=False).missing)
         self.frames = [root, general, root, general, root]
         self.compare(require_icons=True, require_back_button=True)
         self.frames[-1] = general
@@ -121,6 +131,40 @@ class SettingsNavigationTest(unittest.TestCase):
             self.compare(after_swipe=self.general)
         self.assertIn("back 2: expected Settings", str(result.exception))
         self.assertIn("swipe: expected Settings", str(result.exception))
+
+    def test_reopened_icons_do_not_hide_missing_button(self):
+        self.frames[1] = frame(True, icons=False)
+        self.frames[3] = self.frames[4] = frame(True, button=False)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(ValueError) as result:
+            check(self.frames, require_back_button=True)
+        self.assertIn("all General icons have detail after reopening", output.getvalue())
+        self.assertIn("open 2: blank back button", str(result.exception))
+        self.assertIn("back 2: expected Settings", str(result.exception))
+
+    def test_about_recovery_preserves_both_failures(self):
+        about = frame(False, about=True)
+        self.assertEqual(about.page, "About")
+        missing = frame(True, button=False)
+        self.frames = [self.root, missing, missing, missing, missing]
+        recovery = (about, self.general, self.root)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(ValueError) as result:
+            check(self.frames, after_about={1: recovery, 2: recovery})
+        for number in (1, 2):
+            self.assertIn(f"back {number}: expected Settings", str(result.exception))
+            self.assertIn(f"after About {number}: General has a back button", output.getvalue())
+
+    def test_about_recovery_requires_each_frame(self):
+        about = frame(False, about=True)
+        with self.assertRaisesRegex(ValueError, "requires a separate failed tap"):
+            self.compare(after_about={2: (about, self.general, self.root)})
+        self.frames[4] = self.general
+        for frames, reason in (((self.general, self.general, self.root), "expected About"),
+                               ((about, frame(True, button=False), self.root), "expected General"),
+                               ((about, self.general, self.general), "expected Settings")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, f"after About 2: {reason}"):
+                self.compare(after_about={2: frames})
 
     def test_extra_swipe_requires_failed_tap(self):
         with self.assertRaisesRegex(ValueError, "swipe requires a separate failed tap"):
