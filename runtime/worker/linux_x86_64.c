@@ -1005,6 +1005,10 @@ static int64_t vfork_end(KernelTask *task, int32_t status) {
     if (worker.multi) {
         kernel_vfork_exit(task, status); // in the table alone (core/task/vfork.h)
     } else {
+        // A death by a signal is the kernel's verdict first (kernel_ptable_dying): the host child
+        // below may not be let to die of it.
+        KernelProcessTable *table = kernel_process_table(task->process);
+        if ((status & 0x7f) && table) kernel_ptable_dying(table, task->process->pid, status & 0x7f);
         pid = fork_child(task, task->process->pid, 0);
         if (!pid) {
             if (status & 0x7f) linux_signals_die(status & 0x7f);

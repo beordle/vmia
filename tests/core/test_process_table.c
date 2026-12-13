@@ -1176,6 +1176,32 @@ static void check_core_dumps(void) {
     free(records);
 }
 
+// A signal's default action ends a process (kernel_ptable_dying), and its host process exits
+// instead of dying of it (a caged Linux worker that cannot signal itself, on a kernel without
+// PIDFD_SELF_THREAD): its parent's wait still sees the signal, with the core bit the table decides.
+static void check_kernel_verdict(void) {
+    enum { SIGABRT_ = 6, CORE = 0x80, PAGE = 4096 };
+    KernelProcessTable table;
+    KernelPidTable *records = new_table(&table, &recording);
+    kernel_ptable_add_process(&table, 0, 0, SIGCHLD_, 500, 500, NULL);
+    CHECK_EQ(kernel_ptable_core_limit(&table, 1, (uint64_t[2]){PAGE, PAGE}, NULL, 0), 0);
+    KernelWaitResult got;
+    int32_t child = fork_of(&table, 1);
+    kernel_ptable_set_host(&table, child, 4545, 4545);
+    kernel_ptable_dying(&table, child, SIGABRT_);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4545, (128 + SIGABRT_) << 8, 0, 0, NULL, NULL), child);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
+    CHECK_EQ(got.status, SIGABRT_ | CORE);
+    CHECK_EQ(got.code, 3); // CLD_DUMPED
+    // Without a verdict the host's word stands: an exit is an exit.
+    child = fork_of(&table, 1);
+    kernel_ptable_set_host(&table, child, 4646, 4646);
+    CHECK_EQ(kernel_ptable_host_exited(&table, 4646, (128 + SIGABRT_) << 8, 0, 0, NULL, NULL), child);
+    CHECK_EQ(kernel_ptable_wait_once(&table, 1, child, KERNEL_WEXITED, &got, NULL), child);
+    CHECK_EQ(got.status, (128 + SIGABRT_) << 8);
+    free(records);
+}
+
 static void check_darwin_first_program(void) {
     KernelProcessTable table;
     KernelPidTable *records = new_table(&table, NULL);
@@ -1358,6 +1384,7 @@ int main(void) {
     check_notice_pending();
     check_robust_lists();
     check_core_dumps();
+    check_kernel_verdict();
     check_darwin_first_program();
     check_darwin_coalitions();
     return check_result();

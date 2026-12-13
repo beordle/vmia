@@ -2474,7 +2474,7 @@ int32_t kernel_ptable_host_exited(KernelProcessTable *table, int64_t host, int32
     for (size_t i = 0; i < count; ++i) {
         KernelPidRecord *process = live_process(table->records, exiting[i].pid);
         if (process && process->identity == exiting[i].identity && (process->flags & KERNEL_PID_HOST_GONE))
-            end_process(table, process, status, &notices);
+            end_process(table, process, process->fatal_signal ? (int32_t)process->fatal_signal : status, &notices);
     }
     unlock(table);
     deliver(table, &notices);
@@ -2592,6 +2592,13 @@ void kernel_ptable_begin_exit(KernelProcessTable *table, int32_t pid) {
     lock(table);
     KernelPidRecord *record = live_process(table->records, pid);
     if (record) record->exiting = 1;
+    unlock(table);
+}
+
+void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal) {
+    lock(table);
+    KernelPidRecord *record = live_process(table->records, pid);
+    if (record && !(record->flags & KERNEL_PID_HOST_GONE)) record->fatal_signal = (uint32_t)signal & 0x7f;
     unlock(table);
 }
 

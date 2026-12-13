@@ -190,6 +190,10 @@ typedef struct {
     uint32_t dumpable;
     int16_t oom_score_adj, oom_score_adj_min; // signal_struct values shared by a thread group
     uint32_t exiting; // signal delivery has stopped, but object teardown still precedes wait
+    // Process: the signal whose default action ends it, as the kernel decided before its host
+    // process went (kernel_ptable_dying), 0 for none. Its wait status is this, whatever the host
+    // reports of that host process (kernel_ptable_host_exited).
+    uint32_t fatal_signal;
     uint32_t leader_exited; // the first thread ended, but this record still represents its group
     // The thread's credentials (core/task/cred.h; refactor/15-credentials.md): a process record holds
     // its first thread's. Only the thread itself changes them (kernel_cred_commit), under the lock.
@@ -746,6 +750,11 @@ int32_t kernel_ptable_exec(KernelProcessTable *table, int32_t pid, int32_t tid, 
 void kernel_ptable_exit(KernelProcessTable *table, int32_t pid, int32_t status);
 // Stops signal delivery before tearing down a process's files. It is not yet waitable.
 void kernel_ptable_begin_exit(KernelProcessTable *table, int32_t pid);
+// A signal's default action ends process `pid` (core/task/guest_thread.h, kernel_thread_die): its
+// wait status is that signal's, with the core dump bit the table decides (kernel_ptable_exit), when
+// its host process goes. The host process need not die of the signal itself: a host may not let
+// it (a caged Linux worker on a kernel without PIDFD_SELF_THREAD cannot signal itself, and exits).
+void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal);
 // Save a host CPU sample before the worker exits, without publishing its wait status.
 void kernel_ptable_exit_usage(KernelProcessTable *table, int32_t pid, uint64_t user_ns, uint64_t system_ns);
 // The host process `host` ended with `status` (its host wait status, which is Linux's): what the

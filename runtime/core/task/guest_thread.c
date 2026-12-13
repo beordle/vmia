@@ -4,6 +4,7 @@
 
 #include "abi/guest_abi.h"
 #include "core/event/kernel_lock.h"
+#include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 #include "core/task/vfork.h"
@@ -12,9 +13,18 @@ int kernel_thread_ends_alone(const KernelThreadHost *host, const KernelProcess *
     return kernel_inprocess_ends_alone(*host->inprocess, process);
 }
 
+// The host process ends of `signal`, as the guest process does: the table holds the kernel's verdict
+// first (kernel_ptable_dying), so that the wait status is the signal's however the host lets the
+// host process end.
+static _Noreturn void host_process_dies(const KernelThreadHost *host, KernelTask *task, int signal) {
+    KernelProcessTable *table = kernel_process_table(task->process);
+    if (table) kernel_ptable_dying(table, task->process->pid, signal);
+    host->process_dies(task, signal);
+}
+
 _Noreturn void kernel_thread_die(const KernelThreadHost *host, KernelTask *task, int signal) {
     if (host->dying) host->dying(task->process, signal);
-    if (!kernel_thread_ends_alone(host, task->process)) host->process_dies(task, signal);
+    if (!kernel_thread_ends_alone(host, task->process)) host_process_dies(host, task, signal);
     kernel_process_end_request(task->process, signal);
     kernel_process_end_apply(task->process);
     kernel_lock_release(task);
@@ -77,7 +87,7 @@ void kernel_thread_safe_point(const KernelThreadHost *host, KernelTask *task, Gu
     // ends the process (alone, when it is not the host process's root), or a vfork child alone.
     int fatal = fault && !fault->precise;
     if (fatal && !kernel_vfork_active(task->process) && !kernel_thread_ends_alone(host, task->process))
-        host->process_dies(task, fault->signal);
+        host_process_dies(host, task, fault->signal);
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     if (task->exiting) { // another thread's execve ended it (kernel_exec_end_threads)
         kernel_lock_release(task);
