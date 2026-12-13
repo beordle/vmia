@@ -242,7 +242,7 @@ ConPTY 不覆盖资源管理器的界面、输入法或鼠标选择。
 run、shell 和 exec 复用这一规则。现有 `TERM` 和显式 `-e TERM=...` 优先，非 PTY 命令不补。
 手动预检在无 `TERM` 的环境下用真实登录 shell 运行 Vim、Nano 和 BusyBox top。
 检查 Vim 状态栏从 91×27 变成 104×32、两个编辑器保存的内容、top 调整尺寸后重绘，
-以及每个程序退出后的 `stty -g`。这里只验证全屏交互。procfs 的 CPU、内存与负载摘要仍为模拟值。
+以及每个程序退出后的 `stty -g`。另用 Python 分配并写入 48 MiB、运行忙循环，检查 procfs、sysinfo 和批处理 top。
 
 Windows 的 exec 客户端可以来自另一个控制台。terminal.c 将控制台留在客户端，
 只交给 worker 可复制的管道。exec -t 的输入管道按顺序传递按键和窗口大小：
@@ -253,3 +253,20 @@ Windows 的 exec 客户端可以来自另一个控制台。terminal.c 将控制�
 这样在退出清理时关闭 PTY master 不会让 SIGHUP 替换进程的退出状态。正常运行的
 会话首进程仍接收挂断信号。test_process_table.c 同时检查两条路径，原生 Windows
 预检检查 run 和 exec 返回 0、Alpine 交互式 shell 执行 exit 37 后返回 37。
+
+### Windows 实例的资源汇总
+
+同一实例的 shell、exec 和子进程共享进程表中的最新样本。broker 在恢复首个 worker 前发布初值，
+随后由现有的作业完成端口线程每秒采集一次。采样拿不到进程表锁时保留上次结果，不阻塞退出通知。
+样本不写入快照，迁移后新 broker 从头累计。
+
+- `/proc/stat` 汇总 Windows Job 的用户态和内核态 CPU 时间，包含翻译开销和已退出 worker。
+  空闲时间由可用逻辑处理器数乘以经过时间，再扣除实例消耗的时间估算。没有逐核拆分。
+- `/proc/meminfo` 的 `Committed_AS` 汇总各 worker 的私有提交量，共享映射不计入。
+  实例没有内存配额，`MemTotal` 取宿主物理内存作参照。`MemFree` 和 `MemAvailable`
+  都取参照值减去提交量，下限为零。这个差额不反映宿主内存压力，也不保证能分配到。
+- `/proc/loadavg` 每五秒按进程表中的可运行线程数更新一次 1、5、15 分钟指数平均。
+  停止、睡眠和已退出的线程不计入负载，未单独统计 Linux 不可中断的 I/O 等待。
+  当前任务数在读取时统计。反复读取不影响平均值。`sysinfo` 共用负载、内存与任务统计。
+
+这些改动只针对汇总行。每个 PID 的 CPU 时间和驻留内存仍有局限。

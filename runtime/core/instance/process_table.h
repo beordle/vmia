@@ -881,10 +881,11 @@ void kernel_ptable_pidfd_made(KernelProcessTable *table, int32_t pid, uint64_t i
 // when the table does not have it (not reaped yet, named by no pidfd, or past the last
 // KERNEL_PID_EXITS).
 int kernel_ptable_reaped_status(KernelProcessTable *table, int32_t observer, uint64_t identity, int32_t *status);
-// One summary for /proc and sysinfo. Returns 0 on hosts without a sampler.
+
 static inline uint64_t kernel_usage_free(const KernelUsageSample *s) {
     return s->committed < s->capacity ? s->capacity - s->committed : 0;
 }
+// One summary for /proc and sysinfo. Returns 0 on hosts without a sampler.
 int kernel_ptable_usage(KernelProcessTable *table, KernelUsageSample *out);
 void kernel_ptable_sample(KernelProcessTable *table, KernelUsageSample sample, unsigned cpus);
 

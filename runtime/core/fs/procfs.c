@@ -181,18 +181,20 @@ static char *uptime(const KernelProcFs *fs, size_t *length) {
     return copy_text(line, length);
 }
 
+enum { INO_MEMINFO = 1002, INO_LOADAVG = 1005, INO_STAT = 1006 };
+
 static const struct {
     const char *name;
     uint64_t ino;
     const char *text;
 } fixed_files[] = {
-    {"meminfo", 1002,
+    {"meminfo", INO_MEMINFO,
      "MemTotal:        8388608 kB\nMemFree:         6291456 kB\nMemAvailable:    6291456 kB\n"
      "Buffers:          262144 kB\nCached:          1048576 kB\nSwapTotal:             0 kB\n"
      "SwapFree:              0 kB\n"},
     {"version", 1004, "Linux version 6.6.0-vmia (gcc 14.2.0) #1 SMP\n"},
-    {"loadavg", 1005, "0.05 0.05 0.05 1/16 1\n"},
-    {"stat", 1006, "cpu  100 0 100 10000 0 0 0 0 0 0\ncpu0 25 0 25 2500 0 0 0 0 0 0\nbtime 1700000000\n"},
+    {"loadavg", INO_LOADAVG, "0.05 0.05 0.05 1/16 1\n"},
+    {"stat", INO_STAT, "cpu  100 0 100 10000 0 0 0 0 0 0\ncpu0 25 0 25 2500 0 0 0 0 0 0\nbtime 1700000000\n"},
     {"sys/fs/inotify/max_user_watches", 1007, "524288\n"},
     {"sys/fs/inotify/max_user_instances", 1008, "1024\n"},
     // System V IPC's limits (core/ipc/sysvipc.h), Linux's defaults; read only.
@@ -567,14 +569,14 @@ static int descriptor_number(const char *text) {
 // The guest has no separately reclaimable buffer cache in the commit budget.
 static char *summary(const KernelUsageSample *s, uint64_t ino, size_t *length) {
     char line[512];
-    if (ino == 1002) {
+    if (ino == INO_MEMINFO) {
         unsigned long long free_kb = kernel_usage_free(s) / 1024;
         snprintf(line, sizeof(line),
                  "MemTotal: %12llu kB\nMemFree: %13llu kB\nMemAvailable: %8llu kB\n"
                  "Buffers: 0 kB\nCached: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\nCommitted_AS: %llu kB\n",
                  (unsigned long long)(s->capacity / 1024), free_kb, free_kb,
                  (unsigned long long)(s->committed / 1024));
-    } else if (ino == 1005) {
+    } else if (ino == INO_LOADAVG) {
         snprintf(line, sizeof(line), "%.2f %.2f %.2f %u/%u %d\n", s->loads[0] / 65536.0,
                  s->loads[1] / 65536.0, s->loads[2] / 65536.0, s->running, s->tasks, s->last_pid);
     } else {
@@ -594,7 +596,8 @@ static char *generate(const KernelProcFs *fs, const char *path, size_t *length, 
         if (!strcmp(path, fixed_files[i].name)) {
             *ino = fixed_files[i].ino;
             KernelUsageSample sample;
-            if ((*ino == 1002 || *ino == 1005 || *ino == 1006) && kernel_ptable_usage(process_table(fs), &sample))
+            if ((*ino == INO_MEMINFO || *ino == INO_LOADAVG || *ino == INO_STAT) &&
+                kernel_ptable_usage(process_table(fs), &sample))
                 return summary(&sample, *ino, length);
             return copy_text(fixed_files[i].text, length);
         }
@@ -716,9 +719,9 @@ static int list_numbers(KernelDirEntry **entries, size_t *count, const int32_t *
 static int root_entries(const KernelProcFs *fs, KernelDirEntry **entries, size_t *count) {
     static const KernelDirEntry root[] = {
         {".", 1000, KERNEL_DT_DIR}, {"..", 1, KERNEL_DT_DIR}, {"self", 1100, KERNEL_DT_LNK},
-        {"thread-self", 1101, KERNEL_DT_LNK}, {"cpuinfo", 1001, KERNEL_DT_REG}, {"meminfo", 1002, KERNEL_DT_REG},
-        {"uptime", 1003, KERNEL_DT_REG}, {"version", 1004, KERNEL_DT_REG}, {"loadavg", 1005, KERNEL_DT_REG},
-        {"stat", 1006, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
+        {"thread-self", 1101, KERNEL_DT_LNK}, {"cpuinfo", 1001, KERNEL_DT_REG}, {"meminfo", INO_MEMINFO, KERNEL_DT_REG},
+        {"uptime", 1003, KERNEL_DT_REG}, {"version", 1004, KERNEL_DT_REG}, {"loadavg", INO_LOADAVG, KERNEL_DT_REG},
+        {"stat", INO_STAT, KERNEL_DT_REG}, {"net", 1200, KERNEL_DT_DIR}, {"sys", 1300, KERNEL_DT_DIR},
         {"sysvipc", 1400, KERNEL_DT_DIR},
     };
     *count = sizeof(root) / sizeof(root[0]);

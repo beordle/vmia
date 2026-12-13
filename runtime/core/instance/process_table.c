@@ -120,10 +120,27 @@ void kernel_ptable_unlock_word(_Atomic uint32_t *word) { atomic_store_explicit(w
 static void lock(KernelProcessTable *table) { kernel_ptable_lock_word(table, &table->records->lock); }
 static void unlock(KernelProcessTable *table) { kernel_ptable_unlock_word(&table->records->lock); }
 
+static void count_tasks(const KernelPidTable *records, KernelUsageSample *sample) {
+    sample->last_pid = records->last;
+    sample->tasks = sample->running = 0;
+    unsigned used = used_slots(records);
+    for (unsigned i = 0; i < used && i < KERNEL_PID_SLOTS; ++i) {
+        const KernelPidRecord *r = &records->records[i];
+        if (r->state != KERNEL_PID_RUNNING && r->state != KERNEL_PID_STOPPED) continue;
+        if (r->flags & KERNEL_PID_HOST_GONE) continue;
+        ++sample->tasks;
+        if (r->state == KERNEL_PID_RUNNING && !atomic_load_explicit(&r->sleeping, memory_order_acquire))
+            ++sample->running;
+    }
+}
+
+// The first worker can start and read /proc before the first timer tick.
+// Count tasks at read time without advancing the load averages.
 int kernel_ptable_usage(KernelProcessTable *table, KernelUsageSample *out) {
     if (!table) return 0;
     lock(table);
     *out = table->records->usage;
+    if (out->capacity) count_tasks(table->records, out);
     unlock(table);
     return out->capacity != 0;
 }
@@ -138,22 +155,12 @@ void kernel_ptable_sample(KernelProcessTable *table, KernelUsageSample sample, u
     uint64_t busy = sample.user_ns + sample.system_ns;
     sample.idle_ns = busy < capacity_ns ? capacity_ns - busy : 0;
     if (sample.idle_ns < prev->idle_ns) sample.idle_ns = prev->idle_ns;
-    sample.last_pid = records->last;
-    sample.tasks = sample.running = 0;
-    unsigned used = used_slots(records);
-    for (unsigned i = 0; i < used && i < KERNEL_PID_SLOTS; ++i) {
-        const KernelPidRecord *r = &records->records[i];
-        if (r->state != KERNEL_PID_RUNNING && r->state != KERNEL_PID_STOPPED) continue;
-        if (r->flags & KERNEL_PID_HOST_GONE) continue;
-        ++sample.tasks;
-        if (r->state == KERNEL_PID_RUNNING && !atomic_load_explicit(&r->sleeping, memory_order_acquire))
-            ++sample.running;
-    }
     // 5-second samples, exp(-5 / seconds) in Q16. Exponentiation by squaring
     // handles a delayed sample without looping through a laptop's sleep.
     const uint32_t decay[] = {60296, 64453, 65173};
     const uint64_t period = UINT64_C(5000000000);
     uint64_t now = sample.elapsed_ns / period, then = prev->elapsed_ns / period;
+    if (now > then) count_tasks(records, &sample);
     for (unsigned i = 0; i < 3; ++i) {
         uint64_t weight = 65536, factor = decay[i];
         for (uint64_t n = now > then ? now - then : 0; n; n >>= 1) {

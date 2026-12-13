@@ -46,6 +46,8 @@ static struct {
     HANDLE section;                    // the instance's shared memory (KernelInstanceShared)
     KernelLocalInstance instance;      // over it: where deaths are reported
     int serving;
+    ULONGLONG accounting_start;
+    unsigned cpus;
     wchar_t pipe[PIPE_NAME_CHARS];
     char name[PIPE_NAME_CHARS];        // the pipe's, in UTF-8
     SECURITY_ATTRIBUTES security;      // the pipe's
@@ -173,35 +175,40 @@ static void member_ended(DWORD pid) {
 
 // Sample the job once, irrespective of how many Linux pids share a worker.
 // Private commit avoids counting mapped sections once for every member.
-static void sample_job(ULONGLONG elapsed_ms, unsigned cpus) {
+static void sample_job(ULONGLONG now) {
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION cpu;
     MEMORYSTATUSEX memory = {.dwLength = sizeof(memory)};
     if (!QueryInformationJobObject(broker.job, JobObjectBasicAccountingInformation, &cpu, sizeof(cpu), NULL) ||
         !GlobalMemoryStatusEx(&memory)) return;
-    KernelUsageSample sample = {.elapsed_ns = elapsed_ms * 1000000,
+    KernelUsageSample sample = {.elapsed_ns = (now - broker.accounting_start) * 1000000,
                                 .user_ns = (uint64_t)cpu.TotalUserTime.QuadPart * 100,
                                 .system_ns = (uint64_t)cpu.TotalKernelTime.QuadPart * 100,
                                 .capacity = memory.ullTotalPhys};
     AcquireSRWLockShared(&broker.lock);
     for (size_t i = 0; i < broker.count; ++i) {
         PROCESS_MEMORY_COUNTERS_EX counters = {.cb = sizeof(counters)};
-        if (GetProcessMemoryInfo(broker.members[i].process, (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters)))
+        HANDLE process = broker.members[i].process;
+        if (GetProcessMemoryInfo(process, (PROCESS_MEMORY_COUNTERS *)&counters, sizeof(counters))) {
             sample.committed += counters.PrivateUsage;
+        } else if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
+            // Keep the last complete sample if a live member could not be read.
+            ReleaseSRWLockShared(&broker.lock);
+            return;
+        }
     }
     ReleaseSRWLockShared(&broker.lock);
-    kernel_ptable_sample(&broker.instance.processes, sample, cpus);
+    kernel_ptable_sample(&broker.instance.processes, sample, broker.cpus);
 }
 
 // The job's port: every process that joins the job (the first worker, which the launcher puts
 // there, and every process a member starts, which the host puts there) and every one that ends.
 static DWORD WINAPI watch_job(void *argument) {
     (void)argument;
-    ULONGLONG start = GetTickCount64(), next = start;
-    unsigned cpus = (unsigned)host_online_cpus();
+    ULONGLONG next = broker.accounting_start + 1000;
     for (;;) {
         ULONGLONG now = GetTickCount64();
         if (now >= next) {
-            sample_job(now - start, cpus);
+            sample_job(now);
             next = now + 1000;
         }
         DWORD message;
@@ -677,6 +684,10 @@ DWORD windows_broker_admit(HANDLE process) {
     if (broker.serving) return ERROR_SUCCESS;
     HANDLE first = hold(GetProcessId(process), 0);
     if (first) CloseHandle(first);
+    // Publish before the launcher resumes the first worker.
+    broker.cpus = (unsigned)host_online_cpus();
+    broker.accounting_start = GetTickCount64();
+    sample_job(broker.accounting_start);
     LPTHREAD_START_ROUTINE serve[] = {watch_job, listen_pipe};
     for (size_t index = 0; index < sizeof(serve) / sizeof(*serve); ++index) {
         HANDLE thread = CreateThread(NULL, 64 * 1024, serve[index], NULL, 0, NULL);

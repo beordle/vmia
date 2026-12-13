@@ -56,7 +56,15 @@ nano note.txt
 top
 ```
 
-In Vim press `i` to edit, then Esc, `:wq` and Enter to save and leave. In Nano press Ctrl+O, Enter and Ctrl+X. Press `q` to leave Top. The guest process list belongs to the VMIA instance. The CPU, memory and load summaries use synthetic values from the guest's `/proc`. Use Task Manager for Windows host utilization.
+In Vim press `i` to edit, then Esc, `:wq` and Enter to save and leave. In Nano press Ctrl+O, Enter and Ctrl+X. Press `q` to leave Top.
+
+On Windows, Top shows the current VMIA instance. Allow a second for the first CPU interval and five seconds for the first load sample.
+
+- CPU includes all the instance's workers, including translation overhead. One busy thread uses about 12.5% on eight available CPUs.
+- Used memory is the workers' private committed memory. Total is the host's physical RAM as a reference. Free is the difference, so it can overstate what Windows can allocate. Check Task Manager for host memory pressure.
+- Load averages track runnable guest tasks over 1, 5 and 15 minutes. The history starts over with a new broker, including after migration.
+
+These figures describe the summary lines. Individual process CPU and resident memory columns still have limited accuracy on Windows.
 
 #### Work with a Windows project
 

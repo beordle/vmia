@@ -124,9 +124,12 @@ def sample():
     mem = {k.rstrip(":"): int(v) for k,v,*_ in (s.split() for s in Path("/proc/meminfo").read_text().splitlines())}
     load = Path("/proc/loadavg").read_text().split()
     print("sample", cpu, mem, load, flush=True)
-    assert int(load[3].split("/")[1]) >= 1 and int(load[4]) > 0
+    running, tasks = map(int, load[3].split("/"))
+    assert 1 <= running <= tasks and int(load[4]) > 0
+    assert "Committed_AS" in mem
     assert 0 <= mem["MemFree"] <= mem["MemTotal"]
     return cpu, mem, list(map(float, load[:3]))
+sample()  # The initial summary is live even before the first timer tick.
 time.sleep(1.5)
 old, before, low = sample()
 data = bytearray(48 << 20)
@@ -136,6 +139,7 @@ while time.monotonic() < until: pass
 new, after, high = sample()
 assert sum(new[:3]) > sum(old[:3]) and new[3] >= old[3]
 assert before["MemFree"] - after["MemFree"] >= 32768
+assert after["Committed_AS"] - before["Committed_AS"] >= 32768
 assert high[0] > low[0]
 class Info(ctypes.Structure):
     _fields_ = [("uptime",ctypes.c_long), ("loads",ctypes.c_ulong * 3),
@@ -148,6 +152,12 @@ print("Live instance CPU, committed memory, load and sysinfo passed")
 '@
 $usage | & $vmia shell -i -- python3 -
 if ($LASTEXITCODE) { throw 'Instance accounting failed' }
+$summary = & $vmia shell -- /bin/busybox top -b -d 1 -n 2
+if ($LASTEXITCODE) { throw 'Batch top failed' }
+$summary | Select-Object -First 12
+foreach ($field in 'Mem:', 'CPU:', 'Load average:') {
+    if (-not ($summary -match $field)) { throw "Missing top summary field $field" }
+}
 
 # A normal Windows profile does not set TERM. Exercise all three programs
 # independently even if one fails.

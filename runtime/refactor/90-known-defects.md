@@ -190,7 +190,7 @@ Everything here is compiled only: nothing of the shared `vmia` has run on a Mac 
 
 其他不一致：
 
-- `sysinfo` 是固定的假数据（16 GiB 内存）。`sched_getaffinity` 的掩码与 /proc/cpuinfo、/sys 一致（`kernel_online_cpus`）。
+- Windows broker 提供实例统计时，`sysinfo` 与 procfs 共用负载、内存和任务统计。缺少采样器时，`sysinfo` 仍返回固定值（16 GiB 内存）。`sched_getaffinity` 的掩码与 /proc/cpuinfo、/sys 一致（`kernel_online_cpus`）。
 - `prlimit_guest` 调用 `GUEST_GETPID`（`linux.c:651`），是对宿主的隐含依赖。阶段 4a 消除。
 
 ## perf 事件
