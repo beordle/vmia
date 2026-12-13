@@ -1,0 +1,501 @@
+# 内核 personality：Darwin 作为可拆下的一层
+
+状态：设计，代码未改。所有数字和行号对应提交 `0482bc03`。尺寸是在 Linux x86-64 上用宿主 `cc`
+编译 `core/task/task.h`、`core/instance/process_table.h`、`core/instance/instance.h` 后 `sizeof`
+量出来的（`-Ihost/posix`，`KernelMutex` 是 `pthread_mutex_t`）；aarch64 和 macOS 上的尺寸没有量。
+本文说的 "Darwin" 都指 **guest** 的 Darwin（Mach-O 程序、Mach、XNU 的 BSD 层）；宿主 macOS 写作
+"macOS 宿主" 或 `host/darwin/`。`core/` 里有一些 "Darwin" 字样说的是宿主（例如
+`core/net/host_net.h:100-110`、`core/net/socket.c:451,847,2683` 的注释），不属于本文要搬的东西。
+
+## 0. 结论
+
+- core 是 Linux 语义的内核，Linux 是 core 上的**主 personality**，不改写成中立内核。这与 FreeBSD
+  的做法相同：`struct proc` 有 `p_sysent`（一张 `sysentvec`：系统调用表、信号帧 `sv_sendsig`、
+  exec 后修正 `sv_fixup`、`sv_onexec`、`sv_onexit`）和 `p_emuldata`（模拟层自己的每进程数据）。
+- 每个进程有一张 `KernelPersonality` 表和一个指向 personality 私有状态的指针。Darwin 是这样一张表
+  加它的私有状态，链接与否由构建目标决定。
+- 一个实例只有一种 personality；跨 personality 的 exec 拒绝，不做 Linux 与 Darwin 之间的互通。
+- Darwin 的快照在第一次发布前不做，但现在就留好钩子、按 personality 分节、私有状态只存 core 对象的号。
+- 有一个不链接 Darwin 的构建目标，Linux worker 在其中构建并运行。按 `sources.txt` 看，Linux
+  worker **今天已经不链接** Darwin 的单元（第 2.9 节）；缺的是"core 编译时也不认识 Darwin"。
+
+## 1. 已定的决定
+
+仓库所有者已经决定下面各条，本文只写怎么做。
+
+1. **共享 core 层**：任务和线程、内存、描述符和文件系统、等待和唤醒、调度、进程表骨架、快照框架。
+2. **每进程一张 `KernelPersonality` 表**，管：系统调用入口和 errno 翻译；信号帧和投递；exec 映像识别
+   和 personality 选择；fork、exec、exit 的钩子；它自己状态的快照保存和恢复；procfs 视图。
+3. **Linux 留在今天的 core 上做主 personality**（FreeBSD `sysentvec` / `p_emuldata` 的路子），不重写。
+4. **一个实例一种 personality**。没有 Linux↔Darwin 互通：不跨 personality 发信号，不做 pid 与
+   task port 的桥。exec 另一种 personality 的映像被拒绝，错误清楚。
+5. **Darwin 快照第一次发布前不做**，但架构要允许以后做：
+   - personality 的快照钩子现在就留，Darwin 的钩子拒绝并给出原因；
+   - 快照按 personality 分节，每节有名字和版本；
+   - personality 私有状态不含宿主句柄、指针、线程，只含 core 对象的号（channel、描述符、内存区）；
+   - Mach 端口建在 core 的 channel 上（`core/instance/channel.c`）；
+   - `runtime/tools/check_layout.sh` 加一条规则：personality 状态里不许有宿主类型，core 不许包含
+     Darwin 头文件；现有违例记数，只减不增。
+6. **一个不链接 Darwin personality 的构建目标**，Linux worker 在其中构建并运行。
+
+## 2. 现状：Darwin 怎样接在 core 上
+
+### 2.1 规模
+
+| 文件 | 行数 |
+| --- | --- |
+| `core/task/darwin_syscall.c` | 15,408 |
+| `core/task/darwin_workqueue.c` | 1,577 |
+| `core/task/darwin_devices.c` | 1,325 |
+| `core/task/darwin_surface.c` | 524 |
+| `core/task/darwin_program.c` | 61 |
+| `core/task/darwin_*.h`（5 个） | 734 |
+| `abi/darwin/*`（14 个） | 4,611 |
+| 合计 | 24,240 |
+
+另有宿主一侧：`host/darwin/fixed_native.c` 4,007 行（Darwin 的系统调用入口在这里，见 2.3），
+`host/darwin/darwin_guest.c` 2,802 行，`host/darwin/guest_primitives.c` 921 行（`DarwinHost` 表的实现）。
+
+`kernel_darwin_syscall`（`darwin_syscall.c:13649`）一个函数 1,220 行；按 grep 数，它的 switch 里有约
+331 个不同的 case 标号，其中 43 个是负号（Mach trap）。数法含内层 switch，只作量级参考。
+
+按函数名粗分 `darwin_syscall.c` 的 343 个函数（14,116 行在函数体内；分类是按名字的正则，有误差）：
+
+| 子系统（按名字） | 函数 | 行 |
+| --- | --- | --- |
+| Mach 端口、消息、channel、bootstrap、服务 | 107 | 4,485 |
+| IOKit、IOSurface、GPU、HID、共享事件 | 41 | 1,838 |
+| 文件、socket、sysctl 等 BSD 调用 | 39 | 1,731 |
+| 进程、spawn、task、线程、凭据、audit | 30 | 1,067 |
+| VM、共享缓存、映射 | 23 | 782 |
+| kevent、kqueue、workloop | 9 | 466 |
+| 沙箱、签名、容器 | 15 | 429 |
+| 快照 | 3 | 385 |
+| psynch、ulock | 13 | 371 |
+| 未归类（含分派函数本身） | 63 | 2,562 |
+
+### 2.2 进程和线程对象
+
+- `core/task/task.h:15` 包含 `core/task/darwin_syscall.h`，后者又包含 `abi/darwin/` 的 5 个头
+  （`bootstrap.h`、`cache.h`、`iokit.h`、`wire.h`、`sandbox.h`）和 `core/gpu/gpu.h`。`task.h` 被
+  102 个文件直接包含（其中 70 个在 `core/`），所以它们都编译进了 Darwin 的类型。
+- `KernelProcess`（`task.h:52-59`）嵌着 `DarwinAbiState darwin`、`DarwinAuditInfo darwin_audit`、
+  `uint32_t darwin_task_qos[2]`。`sizeof(KernelProcess)` = 1,619,952 字节，其中
+  `DarwinAbiState` 1,603,440（99.0%），而 `DarwinWorkqueue` 一项就 1,356,000。`task.h:53-56` 的注释
+  已经因此规定 `KernelProcess` 不能作为值构造（会压垮 1 MiB 的分派栈），22-single-process.md
+  也提到这件事。Linux 进程从不初始化这部分。
+- `KernelTask`（`task.h:220`）嵌着 `DarwinAbiThread darwin`：17,704 字节里占 2,176（含 32 项的
+  系统调用记录环）。`task.h:240` 的 `suppress_sigpipe` 和 `core/fd/fd_table.c:26` 的 `nosigpipe` 是
+  Darwin 的 `SO_NOSIGPIPE`/`F_SETNOSIGPIPE`，挂在 core 的打开文件描述上。
+- `core/task/sys_cred.c:17` 在 core 的凭据读取里看 `task->darwin.has_thread_ids`
+  （`pthread_setugid_np` 的线程级身份）。
+- `KernelProgram`（`core/task/program.h:26-32`）有 7 个 Darwin 字段（`darwin_macho`、签名者、
+  `DarwinExecutable` 等），`KernelExec`（`core/task/sys_exec.h:22`）有 `darwin_release_policy`。
+
+`DarwinAbiState` 和它的成员类型里，按 `darwin_syscall.h` 的声明行数，有 18 行是指针、宿主地址或宿主
+锁，违反决定 5 的"只存号"：
+
+| 结构 | 成员 |
+| --- | --- |
+| `DarwinAbiState` | `channels`、`poll_mach_buf`、`kevent_waiters`、`active_channel_ports`、`memory_instance`、`surfaces`、`gpu`（`KernelGpuContext`：`backend`、`backend_ctx`、`objects`、`trace` 四个指针）、`sandbox_references`、`host_remaps[].host_base`（宿主地址）、`port_pages[256]`、`abi_lock`（`KernelMutex`，即 `pthread_mutex_t`） |
+| `DarwinPort` | `members`、`receiver`（`uintptr_t`，宿主服务的接收端）、`waiters`、`messages`/`last_message`、`receivers`/`senders` |
+| `DarwinWorkqueue` | `idle` |
+| `DarwinWorkqueueEvent` | `sync_waiter` |
+
+`DarwinSurface`（`darwin_surface.c:11-22`）另有 `host_ref` 和两个函数指针。
+
+### 2.3 系统调用入口和 errno
+
+- Darwin 的入口不在 core，在宿主文件里：`host/darwin/fixed_native.c:2295` 的 `darwin_syscall`，在 `:2385-2392` 判断 `sigreturn`（184）
+  后调 `kernel_darwin_syscall`；返回值的编码（进位标志、`darwin_abi_errno`、Mach trap 的
+  `KERN_NOT_SUPPORTED`、`ERESTARTNOINTR` 时把 PC 退回 `svc #0x80`）在 `fixed_native.c:2590-2615`。
+- 选哪一种入口看 `engine.darwin_image`：`fixed_native.c:689` 在装入映像时按 `image->darwin_macho` 设它，
+  引擎经 `AArch64ShadowHost.darwin_syscalls`（`fixed_native.c:3467`，`engine/shadow/aarch64.h:60`）
+  决定 `svc #0x80` 和 TLS 寄存器的翻译。
+- Darwin 的 BSD 调用大多落到 Linux 的处理函数上：`kernel_darwin_linux_syscall`
+  （`darwin_syscall.c:13480`）放开 Darwin 的 ABI 锁后调 `linux_aarch64_syscall`。`darwin_syscall.c`
+  里有 49 处这样的调用，`darwin_workqueue.c` 和 `darwin_surface.c` 另有 4 处。也就是说，**Darwin 的
+  BSD 层就是 core 的 Linux 语义**，这正是决定 3 的前提：core 不必中立，Darwin 是它上面的一层。
+- 信号帧：`fixed_native.c:661-669` 的 `select_signal_abi` 复制一份 `guest_abi_aarch64`，换上
+  `darwin_signal_frame`（`fixed_native.c:589`），挂到 `process->abi`。信号掩码和 wait 状态的编码在
+  core（`kernel_darwin_signal_mask`、`kernel_darwin_wait_status`，`darwin_syscall.c:11294-11300`）。
+- `DarwinHost`（`darwin_syscall.h:192-267`）是 Darwin 向宿主要的原语表，57 个函数指针，只有
+  `host/darwin/guest_primitives.c:862` 填一份，`worker/darwin_aarch64.c:156` 交给 worker。
+
+### 2.4 exec 和映像识别
+
+- `kernel_program_prepare_darwin`（`core/task/darwin_program.c:7-21`）：不是 Mach-O 的映像退回
+  `kernel_program_prepare(files, GUEST_AARCH64, …)`，按 Linux AArch64 ELF 准备。
+- `host/darwin/darwin_guest.c:783-796` 的 `prepare_program`：只要有 `DarwinHost`（arm64 worker 总有），
+  首个程序和每次 exec 都走上面这条，所以**同一个实例里 ELF 和 Mach-O 可以互相 exec**。
+- 首个程序是 Mach-O、又不是 `boot-darwin` 时，进程表改用宿主 pid（`darwin_guest.c:922-937`，
+  07-instance.md "macOS initially assigns PID 1"）。
+- 安装映像时（`fixed_native.c:686-703`）对每个进程都调 `kernel_darwin_reset`、
+  `kernel_darwin_kevent_proc_reset`、`kernel_darwin_workqueue_proc_reset`，ELF 也不例外；
+  `darwin_guest.c:1020` 对每个 macOS 进程调 `kernel_darwin_abi_init`。
+- Linux 宿主上的 worker 把 Mach-O 交给 `kernel_program_prepare`，得到 `-LINUX_ENOEXEC`
+  （`program.h:46-49` 的约定），没有说明是 Mach-O。
+
+### 2.5 进程表
+
+`core/instance/process_table.c` 4,084 行，"darwin" 出现 357 次；名字含 darwin 或 sandbox 的函数 54 个，
+约 900 行（按函数体数）。`process_table.h` 1,125 行，出现 153 次。
+
+| 位置 | Darwin 部分 | 占比 |
+| --- | --- | --- |
+| `KernelPidRecord`（`process_table.h:208-228`） | 428 字节（`darwin_login` 到 `darwin_thread_disk_policy`） | 1,048 字节的 41%；×4,096 个槽 = 1,753,088 字节 |
+| `KernelPidTable`（`process_table.h:426-442`）的表级字段 | 136,464,752 字节 | 145,487,064 字节的 93.8% |
+| 其中 `darwin_entitlements[KERNEL_PID_SLOTS]` | 135,004,160 字节 | 一项占整表 92.8% |
+
+这些都在实例共享内存里（`KernelInstanceShared.processes`），Linux 实例也有。没碰过的页不占物理内存；
+Windows 在启动时提交 `payloads` 之前的全部区域（`instance.h:398`），所以这部分计入提交量——
+这一点没有在 Windows 上量过。`KERNEL_PID_TABLE_DARWIN_BOOT`、`_EXTERNAL_ROOT`、`_UNSANDBOXED`
+（`process_table.h:464-466`）是进程表头的标志。
+
+### 2.6 沙箱检查散在 core 的调用路径里
+
+Darwin 的 Seatbelt 检查由 core 的 Linux 处理函数直接调用（`kernel_ptable_darwin_*`、
+`kernel_cred_darwin_system_info` 和各文件的本地包装）。按名字 grep，在 `process_table.c`、
+`darwin_*`、`snapshot/` 之外有 96 处，分布在 13 个文件：
+
+| 文件 | 处 | 文件 | 处 |
+| --- | --- | --- | --- |
+| `core/fd/sys_file.c` | 52 | `core/fs/sys_mount.c` | 5 |
+| `core/net/socket.c` | 12 | `core/syscall.c`（fork `:367`、`:1317`） | 2 |
+| `core/fs/tmpfs.c`（Darwin 的 POSIX shm） | 10 | `core/sys_misc.c` | 2 |
+| `core/fs/procfs.c` | 6 | `core/task/sys_cred.c` | 2 |
+| `core/fd/files.c`、`core/fs/camera.c`、`core/fs/sysfs.c`、`core/net/netlink.c`、`core/task/sys_process.c`（kill `:513`） | 各 1 | | |
+
+Linux 实例里它们都因 `darwin_sandbox_schema == 0` 或进程没有策略而放行，但每次都要进一趟进程表。
+策略的解释器 `abi/darwin/sandbox.c`（1,284 行）在 `[abi]` 节里，每个目标都链接（`sources.txt:226`）。
+
+core 包含 Darwin 头的地方共 10 处，都是现行规则允许的（`tools/layout_rules.txt` 里 `from core`、
+`from core/fd`、`from core/instance`、`from core/task` 四行列着 `abi/darwin/*`）：
+`core/task/task.h:15`、`core/snapshot/snapshot.c:8`（`darwin_syscall.h`）；`core/task/program.h:16`
+（`macho.h`）；`core/net/socket.c:3`、`core/snapshot/snapshot_process_table.c:4`、`core/fs/procfs.c:6`、
+`core/instance/process_table.c:6`、`core/fd/sys_file.c:27`、`core/sys_misc.c:5`、`core/syscall.c:2`
+（`sandbox.h`）。`tools/layout_known.txt` 里没有一行与 Darwin 有关。
+
+另有一处默认挂载：`core/fs/mount_plan.c:71-72` 给每个挂载计划（Linux 实例也是）加
+`KERNEL_BUILTIN_DARWIN_SHM`，即 Darwin `shm_open` 的名字空间（`core/fs/builtin.c:91`）。
+
+### 2.7 快照
+
+Darwin 的快照**已经写了一部分**：
+
+- 节号 `SNAPSHOT_DARWIN_PROCESS = 29`、`SNAPSHOT_DARWIN_CHANNELS = 30`、`SNAPSHOT_DARWIN_BACKINGS = 31`
+  （`core/snapshot/snapshot.h:91-96`），恢复表里分别是第 5、2、1 版（`snapshot.c:3659-3661`）；区间种类
+  `REGION_DARWIN_BACKING = 7`（`core/snapshot/format.h:16`）。
+- `DarwinSnapshotOps`（`darwin_syscall.h:538-545`）：保存、恢复、dyld 缓存页的重定位。只有
+  `host/darwin/darwin_guest.c:1122` 填，`KernelSnapshotSave.darwin`、`KernelSnapshotRestore.darwin`
+  （`snapshot.h:394,479`）引用它；没有这张表的 worker 遇到 Darwin 状态返回 ENOTSUP
+  （`snapshot.c:1919-1920`、`:3614`，11-snapshot.md "Darwin 可选快照能力"）。
+- `snapshot.c` 里 "darwin" 出现 98 次，直接读 `process->darwin.*` 20 处（例如 `:1199-1201`、`:1917-1919`
+  判断"这是不是 Darwin 进程"）。`KernelSnapshotCoord` 有 `darwin_backings[2048]`
+  （`core/snapshot/session_coord.h:17,88`）。
+- channel 的快照由 core 自己写（`core/instance/channel.c:1315`），节名却叫 `SNAPSHOT_DARWIN_CHANNELS`。
+- **进程表节的版本把 Linux 和 Darwin 字段交织在一起**（`core/snapshot/snapshot_process_table.c:57-84,
+  133-149`）：第 7 版同时加了 Linux 的 pid 名字空间字段和 Darwin 的 coalition、沙箱槽、UUID；第 9 版
+  的 `oom_score_adj` 与 `darwin_build_platform` 同行。一个只用了 PID 名字空间的 Linux 实例写出的
+  第 7 版里有全零的 Darwin 字节。
+
+没有找到在 Mac 上验证 Darwin 快照的记录（`tests/elf-runtime/darwin_*` 不含 snapshot）；是否有对外发布过的
+Darwin 快照文件，本文没有查到。
+
+### 2.8 实例共享区和对象表
+
+- `KernelInstanceShared`（`core/instance/instance.h:383-389`）有 `darwin_scanout`、`darwin_pointer`、
+  `darwin_keyboard`、`darwin_display_mode`、`darwin_clipboard`、`darwin_host_ports`、`darwin_devices`，
+  共 17,900 字节；`Instance` 里有它们的指针（`instance.h:170-176`）。
+- 对象种类 `KERNEL_OBJECT_DARWIN_SURFACE = 13`、`_MEMORY = 14`、`_FILEPORT = 15`
+  （`core/instance/object.h:56-58`），对象表有 `retired_darwin_backings`（`object.h:118`）。
+- channel（`core/instance/channel.c`，1,525 行）是 core 的对象，FUSE 也用（`core/fs/fuse/`）。它为 Mach
+  加了 SEND_ONCE 的回复 channel（`channel.h:89,119,253-257`）和 `send_count`。Darwin 的端口跨进程时
+  经 channel（`DarwinPort.channel`），进程内的消息队列仍是指针链表（`DarwinPort.messages`）。
+- `REC_DARWIN`（`core/instance/record.h:42`）是录制格式里 ABI 的标签。
+
+### 2.9 构建
+
+- Darwin 的单元在 `sources.txt` 的 `[abi-darwin]` 节（`:426-436`：`abi/darwin/` 4 个、
+  `core/gpu/gpu.c`、`core/task/darwin_*.c` 5 个）。链接它的目标：`darwin-vmia`、`darwin-x86_64-vmia`、
+  `ios-aarch64-worker`（`sources.txt:17,18,22`）。`linux-x86_64-worker`、`linux-aarch64-worker`、两个
+  Windows worker、wasm 和 esp32 的 worker 都不链接（`:10-13,45-47`）。
+- `darwin-x86_64-vmia`（Rosetta 里的 x86-64 worker）链接 Darwin，却从不运行 Mach-O：
+  `worker/darwin_x86_64.c` 不设 `DarwinGuestSettings.mach`，`darwin_guest_mach_host()` 是 NULL。它要链接，
+  只因为共用的 `host/darwin/darwin_guest.c` 无条件调 `kernel_darwin_abi_init`（`:1020`）、
+  `kernel_program_prepare_darwin` 和 `DarwinSnapshotOps` 的函数（该文件 14 处）。
+- 检查 E（`tests/core/run.sh:55-58`）编译 `core/` 和 `abi/` 下的**每一个** `.c`，包括 Darwin 的，并在 Linux
+  上跑 `tests/core/test_darwin_*.c` 11 个。
+
+### 2.10 现存的混合路径
+
+决定 4 不许的东西，今天存在的：
+
+1. **macOS arm64 worker 里 ELF 与 Mach-O 互相 exec**（2.4）。同一实例、同一进程表，父子可以是两种
+   personality；`kernel_darwin_wait_status` 让 Linux 父进程的 `wait` 看见 Mach-O 子进程的状态。
+2. **`tests/elf-runtime/darwin_abi_smoke.sh` 除 `boot-darwin` 外的 18 种模式**（`static`、`libsystem`、
+   `session`、`bootstrap`、`windowserver`、`notify`、`screens`、`appkit`、`appkit-auto`、`mach`、`iokit`、
+   `overlay`、`file-flags`、`sandbox-files`、`sandbox-mmap`、`sandbox-sysctl`、`shm`、`launchd`，另有
+   `launchd-external`）都用一个 Linux 父进程：`zig cc -target aarch64-linux-musl` 编译
+   `fixtures/darwin_exec_parent.c`（fork、`execve` Mach-O、经管道读回、`waitpid`）或
+   `fixtures/darwin_launchd_parent.c`（`clone3(CLONE_NEWPID)` 后 `execl("/sbin/launchd")`）
+   （脚本 `:86-98`）。检查 I 跑其中的 `shm` 和 `notify`（`tools/check_build.sh:1153,1157`）。
+3. **`runtime/DARWIN_HANDOFF.md:7` 把"Linux 父进程 `fork` 后 `exec` 原版 AppKit Mach-O"写成最终验收**。
+4. **Linux 的系统调用经 Darwin 的策略**：`core/task/sys_process.c:513` 的 kill、`core/syscall.c:367` 的 fork
+   等（2.6）对任何进程都问 Darwin 沙箱。在单一 personality 的实例里这只是代价，不是互通；但在
+   第 1 条的混合实例里，它就是 Darwin 策略管 Linux 进程。
+5. 不确定的一处：`host/darwin/boot_ios.c:555-562` 用根里的 `/bin/sh -c '… exec launchd_sim'` 启动 iOS
+   模拟器。根是宿主的 `/` 时这个 `/bin/sh` 是 Mach-O，不算混合；没有在 Mac 上确认。
+
+没有找到反方向的测试（Mach-O 父进程 exec Linux ELF），但代码允许（`darwin_program.c:9-10`）。
+`tools/vtrace_darwin/` 是独立运行 Mach-O 的工具，不经实例，不算。
+
+## 3. 设计
+
+### 3.1 分层
+
+```mermaid
+flowchart TB
+    W["worker：装配，按实例的 personality 选表"]
+    PL["Linux personality<br/>core/personality/linux.c（表），处理函数就是今天的 core"]
+    PD["Darwin personality<br/>personality/darwin/（可不链接）"]
+    C["共享 core：任务和线程、内存、描述符和文件系统、等待和唤醒、调度、<br/>进程表骨架、快照框架、channel、对象表"]
+    W --> PL
+    W --> PD
+    PL --> C
+    PD --> C
+    PD -->|"BSD 调用：kernel_core_call（今天的 linux_aarch64_syscall）"| PL
+```
+
+- core 不认识 Darwin：不包含它的头，不调它的函数，不在自己的结构里留它的字段。core 调 personality
+  只经 `KernelPersonality` 表。
+- Darwin 可以调 core 和 Linux 的处理函数（今天的 53 处 `kernel_darwin_linux_syscall`），反过来不行。
+- Linux personality 的表很薄：大部分项为 NULL（"core 的默认就是 Linux"），这样 Linux 的系统调用路径不多
+  一次间接调用（见 5. 风险）。
+
+### 3.2 `KernelPersonality`
+
+放在 `core/personality.h`。下面是形态，名字在第一次引入时定，之后只增不改（ARCHITECTURE.md "接口"）。
+
+```c
+typedef struct KernelPersonality {
+    const char *name;          // "linux"、"darwin"：快照节名、诊断、错误消息
+    uint32_t id;               // 进程表头记录的编号；0 = Linux
+    // exec：映像是不是它的（只看字节，不改任何东西），以及准备它（今天的 kernel_program_prepare*）。
+    int (*recognize)(const KernelFileBytes *bytes);
+    int (*prepare)(KernelFiles *files, KernelProgram *program);
+    // 系统调用：入口（取号、分派、写回，含 errno 翻译和 restart 的 PC 回退）。NULL：core 的 Linux 分派。
+    void (*syscall)(KernelTask *task, GuestContext *regs);
+    // 信号：帧（今天 GuestAbi.signal_frame_push 被 Darwin 替换的那一项）、sigreturn、掩码和 wait 状态的编码。
+    int (*signal_frame_push)(const GuestMemory *, GuestContext *, const KernelSignalDelivery *);
+    uint64_t (*signal_mask)(uint64_t value, int encode);
+    int32_t (*wait_status)(int32_t status);
+    // 生命周期：私有状态的建立和放下；fork 子进程里的修正；exec 换映像；线程和进程结束。
+    int  (*process_init)(KernelProcess *process);
+    void (*process_fork)(KernelProcess *child);
+    int  (*exec_commit)(KernelProcess *process, const KernelProgram *program);
+    void (*thread_exit)(KernelTask *task);
+    void (*process_exit)(KernelProcess *process);
+    // 策略检查（今天的 Darwin 沙箱）：NULL 一律放行，core 不进进程表。
+    const struct KernelPolicyOps *policy;
+    // 快照：0 或 -errno 加原因。Darwin 第一次发布时恒拒绝。
+    int (*snapshot_save)(SnapshotWriter *out, const KernelProcess *process, const char **why);
+    int (*snapshot_restore)(SnapshotReader *in, uint32_t version, KernelProcess *process,
+                            KernelTask *const *tasks, size_t task_count, const char **why);
+    uint32_t snapshot_version;
+    // procfs：/proc 是否出现、它的 PID 条目里多出或不同的东西。NULL：Linux 的。
+    const struct KernelProcView *proc;
+    // 进程表扩展区的大小（3.5）：每个槽、整个实例各多少字节。
+    uint32_t ptable_slot_bytes, ptable_instance_bytes;
+} KernelPersonality;
+```
+
+对照 FreeBSD：`recognize`/`prepare` 是 image activator（`execsw`），`syscall` 和 `signal_frame_push`
+是 `sysentvec` 的系统调用表和 `sv_sendsig`，`exec_commit` 是 `sv_onexec`/`sv_fixup`，`process_exit`
+是 `sv_onexit`，私有状态是 `p_emuldata`。
+
+`DarwinHost`（57 个宿主原语）不进这张表：它是 Darwin 向**宿主**要的东西，由 macOS 宿主填，经 worker
+交给 Darwin personality（`process_init` 的参数或 personality 自己的设置函数），core 不经手。
+
+### 3.3 每进程和每线程的状态
+
+- `KernelProcess` 去掉 `darwin`、`darwin_audit`、`darwin_task_qos`，加
+  `const KernelPersonality *personality` 和 `void *personality_state`（Linux 为 NULL）。按 2.2 的尺寸，
+  `KernelProcess` 从 1,619,952 字节降到约 16.5 KB，可以重新作为值使用，`task.h:53-56` 的限制可以删。
+- `KernelTask` 去掉 `DarwinAbiThread darwin`，加 `void *personality_thread`。`suppress_sigpipe` 和描述上的
+  `nosigpipe` 留在 core：它们是"写到断开的管道时不发 SIGPIPE"这一 core 语义的开关（Linux 也有
+  `MSG_NOSIGNAL`），不是 Darwin 的状态。
+- `sys_cred.c:17` 的线程级身份改成 core 的概念：`KernelTask` 上一个可选的"覆盖凭据"，Darwin 的
+  `pthread_setugid_np` 设它。core 不再看 Darwin 的结构。
+- `KernelProgram` 的 Darwin 字段换成 personality 自己的一块（`KernelProgram.personality` 指表，
+  `personality_image` 是 personality 的准备结果，定长字节区，core 不解释）。
+- 指针本身（`personality_state`）由 core 持有，可以是指针；**状态里面**只能有号（3.9）。fork 时宿主复制
+  整个内存，指针在子进程里仍有效；`process_fork` 做今天 `kernel_darwin_fork` 的事。
+
+### 3.4 personality 的选择和 exec
+
+- **实例在创建时定 personality**，记在进程表头（`KernelPidTable` 的新字段 `personality`，与 `flags` 同处）。
+  定法：`boot-darwin` 定为 Darwin；`vmia run` 由首个程序的映像定（`recognize` 依次问链接进来的表，Linux
+  的 ELF 识别排第一）；之后不变。`KERNEL_PID_TABLE_DARWIN_BOOT` 保留为 Darwin 内部的标志。
+- **每次 exec 只问实例的那张表**。映像属于另一种 personality 时，guest 得到 `ENOEXEC`（Linux 对不认识的
+  格式就是这个；XNU 对不认识的格式也是），trace 的 `proc` 类记一行
+  `exec: PATH is a Darwin (Mach-O) program; this instance runs Linux programs`。
+  首个程序被拒时 vmia 退出 125，消息同上。
+- 链接里没有某种 personality（例如 Linux 宿主上的 Mach-O）时，消息说"this vmia has no Darwin
+  personality"，与"实例不是这种 personality"分开说。
+- `vmia exec NAME PROGRAM` 按 NAME 实例的 personality 判断。
+- binfmt_misc 照旧：它注册的解释器是本实例 personality 的程序，不是互通。
+
+### 3.5 进程表的扩展区
+
+- core 的 `KernelPidRecord` 和 `KernelPidTable` 只留 Linux 和骨架的字段。2.5 的 428 字节每槽字段和
+  136 MB 的表级字段移进 **personality 扩展区**：一块挂在实例共享内存上的区域，大小由实例的
+  personality 声明（`ptable_slot_bytes`、`ptable_instance_bytes`），Linux 实例为 0。格局仿照 channel 的
+  payload 区（`channel.h`："attached beside the records (kernel_channels_attach)"）：定长、无指针、按槽号找。
+- 进程表的锁、生命周期（槽的分配、回收、僵尸、`exiting`）仍是 core 的；core 在分配和回收槽时清零扩展区
+  的那一槽，personality 不另管生命周期。
+- `kernel_ptable_darwin_*`（54 个函数，约 900 行）搬出 `process_table.c`，进 Darwin personality，经
+  core 提供的"在进程表锁下访问某槽及其扩展区"的接口实现。
+- `darwin_entitlements` 每槽 32 KiB 是否应该进扩展区、还是改成按需的对象（实例对象表里的记录），留待
+  搬的时候量（6. 未决定）。
+
+### 3.6 策略钩子
+
+2.6 的 96 处调用改成 core 的策略检查：`kernel_policy_file(task, KERNEL_POLICY_READ_DATA, path…)` 一类，
+由 `task->process->personality->policy` 实现；表为 NULL 时直接返回放行，不进进程表。这相当于 FreeBSD 的
+MAC 框架或 Linux 的 LSM 钩子，但钩子点的集合由今天的调用点定，不预先铺满。
+
+- `enum KernelDarwinSandboxPathOp` 等枚举变成 core 的中立枚举（读数据、写数据、改属主、映射可执行、
+  mount……），Darwin 把它们映射到自己的操作。
+- `abi/darwin/sandbox.c` 从 `[abi]` 移进 Darwin 的节。
+- `core/fs/tmpfs.c` 里 Darwin POSIX shm 的 10 处：shm 名字空间本身（`KERNEL_BUILTIN_DARWIN_SHM`）是
+  Darwin 的，改为由 Darwin personality 在实例建立时挂上，不再进每个挂载计划（`mount_plan.c:72`）；
+  tmpfs 只提供"按名字、不在路径树里"的节点和策略钩子。
+
+### 3.7 Mach 端口和 channel
+
+- 端口名空间、权利计数仍是 Darwin 私有状态，但每个接收权都由一个 core channel 承载，`DarwinPort` 只存
+  channel 号、对象号（`KernelObjectId`）、计数和标志。进程内的消息、等待者链表（`messages`、
+  `receivers`、`senders`、`waiters`）改为 channel 的槽和 core 的等待点（`core/event/`），这样冻结时可以
+  按 channel 排空或重排（12-fuse.md 第 10 节的规则）。
+- `DarwinPort.receiver`（宿主服务的接收端，`uintptr_t`）是宿主句柄：换成实例里的服务端点号，句柄留在
+  `host/darwin/` 的表里，按号查。
+- `port_pages[256]` 的指针页换成按槽号索引的定长数组或实例对象。
+- channel 的快照节改名为 core 的 `SNAPSHOT_CHANNELS`（新节号），它不是 Darwin 的东西；节号 30 保留不用
+  （3.8）。
+
+### 3.8 快照
+
+- **每个 personality 一节**：新节类型 `SNAPSHOT_PERSONALITY`（下一个空号，今天是 33），内容以名字字符串和
+  u32 版本开头，其后是这个 personality 自己的子节，core 不解释。恢复时按名字找表；没有这张表的 worker
+  报 "this vmia has no NAME personality"；版本比表的新时拒绝。
+- **Linux 写不写这一节**：Linux 今天没有私有状态，不写；以后有了再写，名字 "linux"。
+- **Darwin 第一次发布前**：`snapshot_save` 恒返回 `-ENOTSUP`，原因
+  "Darwin processes cannot be snapshotted yet"；`vmia snapshot` 照 AGENTS.md 的约定打印
+  `no snapshot: …`、退出 1、进程继续。
+- **今天的 29、30、31 号节和 `REGION_DARWIN_BACKING`**：编号不重用（`snapshot.h:51`
+  "Recorded: never renumber them"）。读到它们时拒绝并说明"Darwin snapshot from an earlier vmia"。
+  `kernel_darwin_snapshot_save`/`_restore` 的编解码（约 385 行）留在 Darwin personality 里，不接线，
+  作为以后的起点；若留着不编译就会烂掉，所以要么由检查 E 的单元测试覆盖，要么删掉（6. 未决定）。
+- **进程表节**：新版本 10 只写 core 字段；Darwin 的每槽和表级字段进 Darwin 的 personality 节。读第 4–9 版
+  时，Linux 实例要求其中的 Darwin 字段全零（非零即拒绝，说"written by a Darwin instance"），因为它们
+  今天会出现在纯 Linux 快照里（2.7）。仓库不收进程内存（`tests/snapshot-compat/run.sh:2`），所以对照样本由
+  检查 E 的进程表单元测试（`tests/core/test_snapshot_process_table.c`）在内存里按第 7、9 版写出再读。
+- `snapshot.c` 里判断"这是不是 Darwin 进程"的 20 处（读 `process->darwin.*`）改为问
+  `process->personality`；dyld 缓存分段（`find_darwin_cache_piece`）、`REGION_DARWIN_BACKING` 的写出
+  随 Darwin 快照一起关掉。
+
+### 3.9 状态规则和布局检查
+
+**规则**：personality 的私有状态（每进程、每线程、扩展区）只含定长的值和 core 对象的号：channel 号、描述符号、
+`KernelObjectId`、内存区（guest 地址加长度，或对象号加偏移）、pid/tid。不含：指针（函数指针也不含）、
+`uintptr_t`、宿主地址、`KernelMutex`/`KernelRwLock`/`KernelCond`、宿主线程、宿主描述符或句柄。
+需要锁的用 core 的锁字（如 `kernel_ptable_lock_word`）；需要等的用 core 的等待点。
+
+**检查**（`runtime/tools/check_layout.sh` 加两项，检查 A 跑）：
+
+1. **core 不包含 Darwin 头。** `layout_rules.txt` 从 `from core`、`from core/fd`、`from core/instance`、
+   `from core/task` 四行删掉 `abi/darwin/*`；2.6 列的 10 处写进 `layout_known.txt`。之后照现有机制：新增
+   一处就失败，已修的那行不删也失败，清单只减不增。Darwin personality 的新目录
+   （`personality/darwin/`，加入 `top`）得到 `from personality/darwin: personality/darwin core abi`。
+2. **personality 状态里没有宿主类型。** 新指令 `plain-state FILE...` 列出声明 personality 状态的头文件；
+   check_layout 在这些文件的 `struct` 成员声明里找 `*`、`uintptr_t`、`intptr_t`、`KernelMutex`、
+   `KernelRwLock`、`KernelCond`、`pthread_`、`void *`、函数指针。违例写进新文件
+   `tools/personality_state_known.txt`（`FILE STRUCT.MEMBER` 一行），起始是 2.2 表里的成员（按声明行 18 行，
+   `DarwinSurface` 另计），同样只减不增。这是文本检查，不是类型检查：`typedef` 藏起来的指针它看不见，
+   所以另加一条规则——状态头文件只许包含 `core/types.h`、`core/instance/object.h` 等列出的定长类型头
+   （在 `layout_rules.txt` 里写成 `from` 行）。
+
+### 3.10 不链接 Darwin 的构建
+
+- Linux 的四个 worker 目标今天已不链接 `[abi-darwin]`。第 8 步要求的是更强的：core 编译时不见 Darwin
+  （第 1–3 步做完后 `task.h` 不再带进 Darwin 类型），`[abi]` 不含 `sandbox.c`，Linux worker 的
+  `KernelProcess` 不再有 1.6 MB 的 Darwin 部分，实例共享区不再有 136 MB 的 Darwin 表。
+- 检查 E 分成两次编译：不含 Darwin 的 core 加全部非 Darwin 测试；Darwin 的节加 `test_darwin_*`。前者证明
+  core 独立，后者保住今天在 Linux 上跑的 11 个 Darwin 单元测试。
+- macOS 的 x86-64 worker（`darwin-x86_64-vmia`）是第二个不链接 Darwin 的目标：它本来就不运行 Mach-O
+  （2.9），要做的是让 `host/darwin/darwin_guest.c` 经 personality 表而不是直接调用 `kernel_darwin_*`。
+  只能在检查 G 里链接，不能在这里运行。
+
+## 4. 迁移步骤
+
+每一步单独提交、单独可查；只搬不改的提交和改逻辑的分开（23-roadmap.md 第 3 节）。
+
+| 步 | 内容 | 检查 | 依赖 |
+| --- | --- | --- | --- |
+| 0 | 本文 | 无代码；检查 A 照常 | — |
+| 1 | 布局规则：3.9 的两项，起始清单是今天的违例（10 处包含、18 行状态成员） | 检查 A 通过；故意加一处 `#include "abi/darwin/macho.h"` 到 `core/fd/` 或在 `DarwinAbiState` 加一个指针，A 失败（在提交说明里记这两次试验） | 0 |
+| 2 | 引入 `KernelPersonality`，Linux 表和 Darwin 表（Darwin 表包装现有函数，行为不变）；`KernelProcess.personality` 在装入映像时设上；Darwin 的系统调用入口和返回值编码（`fixed_native.c:2295` 起的 `darwin_syscall`）搬进 Darwin 表的 `syscall` | 检查 L、E、K（Linux 行为、泄漏不变）；B、G（macOS 编译和链接）；I 只能在 Mac 上跑 | 1 |
+| 3 | 每进程、每线程状态移到 `personality_state`、`personality_thread` 后面；`task.h` 不再包含 `darwin_syscall.h`；`sys_cred.c:17` 改为覆盖凭据 | E 加一个断言：`sizeof(KernelProcess)` 小于 64 KiB，`sizeof(KernelTask)` 不含 Darwin；`layout_known.txt` 删去 `task.h:15` 那行；L、K、B、G | 2 |
+| 4 | 进程表扩展区（3.5）和表头的 `personality` 字段；`kernel_ptable_darwin_*` 搬出 `process_table.c` | E 的进程表测试（`test_snapshot_process_table` 等）；E 加一个断言：Linux 实例的扩展区为 0 字节；L 的多进程用例；B、G | 3 |
+| 5 | 拒绝跨 personality 的 exec（3.4）；`darwin_abi_smoke.sh` 的 18 种模式改用 Mach-O 父进程（或首个程序直接是 Mach-O）；改 `DARWIN_HANDOFF.md:7` 的验收说法 | E 加单元测试：Linux 实例里准备 Mach-O 得 ENOEXEC 和消息；L 加 guest 测试：`execve` 一个 Mach-O 头的文件，原生 Linux 也得 ENOEXEC（oracle）；I 在 Mac 上 | 4 |
+| 6 | 策略钩子（3.6）：96 处调用改成 `kernel_policy_*`，`sandbox.c` 移出 `[abi]`，Darwin shm 名字空间改由 Darwin 挂 | E 的 `test_darwin_sandbox` 照旧通过；`layout_known.txt` 删去 8 行 `sandbox.h`；L | 4 |
+| 7 | 按 personality 分快照节（3.8）：`SNAPSHOT_PERSONALITY`、`SNAPSHOT_CHANNELS`、进程表第 10 版；Darwin 恒拒绝；29–31 号节读到即拒绝 | 检查 R（旧格式被拒）；E 的进程表测试写出并读回第 7、9 版（Darwin 字段为零通过、非零被拒）；L 的快照用例；E 加：Darwin 进程保存得到 ENOTSUP 和原因 | 6 |
+| 8 | 按子系统拆 `darwin_syscall.c` 进 `personality/darwin/`：Mach IPC、IOKit/Surface/GPU、BSD 调用、进程和 spawn、VM 和共享缓存、kevent/workloop（并入 `darwin_workqueue.c` 一侧）、psynch/ulock、沙箱和签名、分派表。只搬不改 | 每个文件不超过约 3,000 行；`.git-blame-ignore-revs` 记搬家提交；E 的 11 个 Darwin 测试；B、G | 3；可与 4–7 交错 |
+| 9 | 不含 Darwin 的构建（3.10）：检查 E 分两次编译；`darwin-x86_64-vmia` 去掉 `abi-darwin` | E 的第一次编译不含任何 `personality/darwin/`、`abi/darwin/` 单元且通过；L、K 用同一份 core；G 链接 x86-64 worker 无未定义符号；`layout_known.txt` 中 core 对 Darwin 的包含为 0 行 | 3、6、7 |
+
+第 3 步之后状态规则的清单（3.9 第 2 项）随第 5–8 步逐渐变短；本文不要求在第 9 步前清零，只要求它不增。
+
+## 5. 风险
+
+- **Linux 的热路径多一次间接调用。** 系统调用入口、信号投递若都经表，每次多一次取指针。办法：Linux 表的
+  这些项为 NULL，core 走今天的直接调用；按 AGENTS.md，任何改到系统调用路径的步骤都附一次交替运行的
+  原生比值（`tests/perf/`）。
+- **快照兼容。** 进程表第 4–9 版里交织的 Darwin 字段一旦拆走，旧 Linux 快照的读取要靠第 7 步的"必须为零"
+  规则；漏一个字段就是旧快照恢复失败。仓库不收快照文件，样本只能由单元测试在内存里按旧版本写出，
+  它与真实旧 vmia 写出的字节是否一致，要靠一次用旧版本 vmia 拍、新版本恢复的手工对照。
+- **Darwin 只能在 Mac 上验证。** 第 2–8 步改 Darwin 的每一步，这里只能做到编译（B、G）和 Linux 上的 11 个
+  单元测试；`darwin_abi_smoke.sh`、桌面和登录界面的链路（`DARWIN_HANDOFF.md`）要在 Mac 上重跑。
+  Darwin 的锁（`abi_lock` 与 `kernel_darwin_linux_syscall` 的放锁、重拿）在第 3 步搬状态时最容易出错。
+- **第 5 步拿掉了现有的测试支架。** 18 种 smoke 模式都靠 Linux 父进程的 fork、管道和 `waitpid` 检查结果；
+  换成 Mach-O 父进程要在 Mac 上用 `xcrun clang` 编译，检查 I 的 `shm`、`notify` 两项在这期间可能不能跑。
+- **扩展区的大小。** 136 MB 的表级字段大部分是 `darwin_entitlements`；如果仍按每槽 32 KiB 放进扩展区，
+  Darwin 实例的共享区大小不变，只是 Linux 实例变小。Darwin 实例要变小需要改授权的存法。
+- **状态规则的文本检查会漏**（`typedef` 藏的指针），所以有第二条"只许包含定长类型头"的规则兜底；两条都
+  是近似，不是证明。
+
+## 6. 未决定
+
+- Darwin personality 的目录：本文用 `personality/darwin/`（新的顶层，`abi/darwin/` 是否并入它也未定），
+  也可以是 `core/personality/darwin/` 加一条"core 的其余部分不许包含它"的规则。
+- 扩展区挂在实例共享内存的哪里（与 channel payload 一样附在旁边，还是在 `KernelInstanceShared` 末尾），
+  以及 Windows 上是否提交它。
+- `darwin_entitlements` 的存法（每槽定长、实例对象、或按需的 tmpfs 节点）。
+- 今天的 Darwin 快照编解码（`darwin_syscall.c:15041-15408`）留着不接线并由单元测试覆盖，还是删掉、以后
+  按 3.9 的规则重写。
+- 被拒的 exec 是否在 stderr 也打一行（今天的约定是 guest 只得 errno，诊断走 `--trace`）。
+- `REC_DARWIN` 和录制格式里的 ABI 标签是否改成 personality 名字。
+- `KernelInstanceShared` 里 17,900 字节的 Darwin 显示和设备状态（2.8）进扩展区还是进 display 层。
+- Darwin 的 procfs 视图：Darwin 程序不用 `/proc`（用 `proc_info`），Darwin 实例是否仍挂 `/proc`。
+
+## 7. 没有验证的
+
+- 本文只读代码、编译了三个量尺寸的小程序（Linux x86-64，宿主 `cc`）；没有构建或运行任何 worker，没有跑
+  任何检查字母。
+- aarch64 和 macOS 上的结构尺寸没有量（`KernelMutex` 在 macOS 上是另一个大小，`HOST_PID_SLOTS` 可能不同）。
+- 2.1 的子系统划分是按函数名正则归类，2.6 的 96 处是按名字 grep，都有误差。
+- "Linux 实例里沙箱检查都放行"是读代码得出的（`socket.c:265` 等的早退），没有在运行时确认每一处。
+- Windows 上 Darwin 表级字段是否计入提交量，没有量。
+- `boot_ios.c` 的 `/bin/sh` 是否是 Mach-O（2.10 第 5 条），没有在 Mac 上确认。
+- 是否存在对外发布过的 Darwin 快照，没有查到记录。
+- 对 FreeBSD `sysentvec` 的对照只用到它的公开结构名，没有对照具体版本的源码。
