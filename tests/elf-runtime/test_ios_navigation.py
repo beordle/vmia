@@ -117,12 +117,20 @@ def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False
             start = (row * 1280 + x) * 3
             pixels[start:start + width * 3] = bytes([value]) * width * 3
 
+    if (general or about) and button:
+        if button == "scrolled":
+            # The About icon shows through the translucent bar on scroll.
+            mark(500, 45, 23, 18, 166)
+        elif button == "bar":
+            mark(502, 28, 3, 16)
+        else:
+            for dy in range(-7, 8):
+                x = 510 - abs(dy) if button == "right" else 501 + abs(dy)
+                mark(x, 36 + dy, 3, 1)
     if about:
         mark(621, 31, 32, 8)
         for y in (96, 139, 184, 231, 271):
             mark(504, y, 70, 10)
-        if button:
-            mark(501, 32, 4, 14)
     elif general:
         mark(502, 160, 62, 10)
         labels = (315, 389, 433, 478, 522, 566, 642, 687) if reduced else (315, 359, 403, 479, 523, 567, 611, 655)
@@ -130,8 +138,6 @@ def frame(general, *, icons=True, button=True, bottom_up=False, faint_siri=False
             mark(536, y, 85, 9)
             if icons:
                 mark(504, y - 2, 12, 12, 64)
-        if button:
-            mark(501, 32, 4, 14)
     else:
         mark(490, 72, 115, 12)
         labels = (235, 279, 323, 367, 411, 455, 528, 602) if reduced else (235, 279, 323, 367, 411, 455, 499, 572)
@@ -181,6 +187,20 @@ class SettingsNavigationTest(unittest.TestCase):
 
     def test_two_returns(self):
         self.compare(require_icons=True, require_back_button=True)
+
+    def test_only_left_chevron_counts_as_back(self):
+        self.assertTrue(frame(True, bottom_up=True).back_detail)
+        for button in ("scrolled", "bar", "right"):
+            with self.subTest(button=button):
+                self.assertFalse(frame(True, button=button).back_detail)
+
+    def test_recovery_screens_also_check_settings_icons(self):
+        self.frames[4] = self.general
+        blank = frame(False, icons=False)
+        with self.assertRaisesRegex(ValueError, "after About 2: 8/8 Settings icons"):
+            self.compare(require_icons=True, after_about={2: (frame(False, about=True), self.general, blank)})
+        with self.assertRaisesRegex(ValueError, "after swipe: 8/8 Settings icons"):
+            self.compare(require_icons=True, after_swipe=blank)
 
     def test_late_icons_do_not_change_page_identity(self):
         self.frames[0] = frame(False, icons=False)

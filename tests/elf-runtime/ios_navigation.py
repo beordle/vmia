@@ -62,6 +62,21 @@ def viewer_patch(data, name):
     return patch
 
 
+def back_chevron(patch):
+    # English light-mode layout. Look for two thin strokes meeting on the
+    # left. A scrolled row can be visible behind the translucent bar.
+    region = patch(498, 28, 16, 16)[1::3]
+    hits = [0, 0]
+    for y in range(16):
+        dark = [x for x, value in enumerate(region[y * 16:(y + 1) * 16]) if value < 120]
+        if not dark or dark[-1] - dark[0] > 4:
+            continue
+        expected = 4 + abs(y - 7.5)
+        if abs((dark[0] + dark[-1]) / 2 - expected) <= 2:
+            hits[y // 8] += 1
+    return min(hits) >= 6
+
+
 def measure(data, name):
     patch = viewer_patch(data, name)
 
@@ -108,7 +123,7 @@ def measure(data, name):
 
     search = (search_ink(536, 670, 48, 13) >= 70 and search_ink(514, 670, 17, 14) >= 20
               and search_ink(750, 668, 15, 17) >= 25)
-    return Frame(bytes(pixels), page, missing, detail(485, 26, 37, 30), search)
+    return Frame(bytes(pixels), page, missing, back_chevron(patch), search)
 
 
 def difference(a, b):
@@ -119,6 +134,15 @@ def check(frames, require_icons=False, require_back_button=False, after_swipe=No
     root, general, back, general2, back2 = frames
     separation = difference(root, general)
     failures = []
+
+    def report_icons(step, frame):
+        if frame.missing:
+            print(f"  {step}: blank or low-detail icons: {', '.join(frame.missing)}")
+            if require_icons and frame.page == "Settings":
+                failures.append(f"{step}: {len(frame.missing)}/8 Settings icons lack detail")
+        else:
+            print(f"  {step}: all eight icon slots have detail")
+
     for step, frame, page, reference in (("start", root, "Settings", root),
                                           ("open 1", general, "General", general),
                                           ("back 1", back, "Settings", root),
@@ -129,12 +153,7 @@ def check(frames, require_icons=False, require_back_button=False, after_swipe=No
         if frame.page != page or changed > separation // 4:
             failures.append(f"{step}: expected {page}, observed {frame.page} ({changed} pixels changed)")
             continue
-        if frame.missing:
-            print(f"  blank or low-detail icons: {', '.join(frame.missing)}")
-            if require_icons and page == "Settings":
-                failures.append(f"{step}: {len(frame.missing)}/8 Settings icons lack detail")
-        else:
-            print("  all eight icon slots have detail")
+        report_icons(step, frame)
         if page == "General" and not frame.back_detail:
             print("  back button area lacks detail")
             if require_back_button:
@@ -161,6 +180,7 @@ def check(frames, require_icons=False, require_back_button=False, after_swipe=No
             failures.append(f"{prefix}: expected Settings")
         else:
             print(f"{prefix}: General has a back button and returned to Settings")
+            report_icons(prefix, returned)
     if after_swipe is not None:
         # A subsequent swipe cannot turn a failed back button into a pass.
         changed = difference(after_swipe, root)
@@ -171,6 +191,7 @@ def check(frames, require_icons=False, require_back_button=False, after_swipe=No
             failures.append(f"swipe: expected Settings, observed {after_swipe.page}")
         else:
             print("swipe restored Settings after the failed tap")
+            report_icons("after swipe", after_swipe)
     if separation < 3000:
         failures.append("first open did not produce a distinct General page")
     if failures:
