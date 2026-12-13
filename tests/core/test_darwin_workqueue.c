@@ -22,6 +22,7 @@ int main(void) {
     KernelProcess *process = calloc(1, sizeof(*process));
     KernelTask *task = calloc(1, sizeof(*task));
     if (!process || !task) return 1;
+    kernel_locks_init(&process->locks);
     process->memory = &memory;
     process->tasks = task;
     task->process = process;
@@ -83,6 +84,9 @@ int main(void) {
     CHECK_EQ(kernel_signal_queue_take(&process->shared_pending, UINT64_MAX, NULL), SIGCHLD_LINUX);
     kernel_current = NULL;
 
+    kernel_rwlock_destroy(&process->locks.mm);
+    kernel_rwlock_destroy(&process->locks.files);
+    kernel_mutex_destroy(&process->locks.signals);
     free(task);
     free(process);
     return check_result();

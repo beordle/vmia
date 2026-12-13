@@ -1473,9 +1473,14 @@ static void dump_darwin_trace_ring(const DarwinAbiThread *dt, int fd, int max_en
                 (unsigned long long)e->pc);
         if (dt->kevent_fault_stage[0] && dt->kevent_fault_pos == total - (uint32_t)i)
             dprintf(fd, "      KEVENT_FAULT stage=%.24s\n", dt->kevent_fault_stage);
-        if (dt->receipt_error && dt->receipt_pos == total - (uint32_t)i)
+        if (dt->receipt_error && dt->receipt_pos == total - (uint32_t)i) {
             dprintf(fd, "      KEVENT_ERROR filter=%d flags=%#x fflags=%#x errno=%d\n",
                     dt->receipt_filter, (unsigned)dt->receipt_flags, dt->receipt_fflags, dt->receipt_error);
+            if (dt->receipt_guard.failed)
+                dprintf(fd, "      WORKLOOP_GUARD readable=%u/8 cause=%s\n",
+                        (unsigned)dt->receipt_guard.readable,
+                        dt->receipt_guard.mapped ? "no-read-permission" : "unmapped");
+        }
     }
 }
 

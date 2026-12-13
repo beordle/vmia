@@ -1312,7 +1312,17 @@ check_I() {
                  /KEVENT_ERROR filter=-10 flags=0x4002 fflags=0 errno=2$/ && receipt { found = 1 }
                  { receipt = /RING.* kevent_id[(]375[)].* = 1 / }
                  END { exit !found }
-             ' "$out/I.receipt-report")
+             ' "$out/I.receipt-report") &&
+            (ulimit -c 0
+             guard_status=0
+             "$darwin_vm" run --engine shadow --egress deny --root /:ro --debug darwin-diag-stderr \
+                 "$workqueue_slots" --guard-report >"$out/I.guard-report" 2>&1 || guard_status=$?
+             [ "$guard_status" = 133 ] &&
+             awk '
+                 /WORKLOOP_GUARD readable=0\/8 cause=unmapped$/ && receipt { found = 1 }
+                 { receipt = /KEVENT_ERROR filter=-17 flags=0x4007 fflags=0x1 errno=14$/ }
+                 END { exit !found }
+             ' "$out/I.guard-report")
         } >"$out/I.workqueue-slots.log" 2>&1; then
             sed 's/^/    /' "$out/I.workqueue-slots.log" | tail -n 40
             fail I "Darwin workqueue slots, group notifications or error receipts"

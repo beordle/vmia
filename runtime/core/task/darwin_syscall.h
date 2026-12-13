@@ -57,6 +57,10 @@ typedef struct {
 } DarwinTraceEntry;
 
 typedef struct {
+    uint8_t failed, readable, mapped;
+} DarwinGuardFault;
+
+typedef struct {
     uint64_t stack_bottom, pthread;
     uint64_t workloop;
     uint32_t self_port, special_reply_port, priority, voucher;
@@ -74,6 +78,7 @@ typedef struct {
     int16_t receipt_filter;
     uint16_t receipt_flags;
     int receipt_error;
+    DarwinGuardFault receipt_guard;
     // A failed kevent syscall has no error receipt. Keep its copy stage
     // separate from a successfully delivered EV_ERROR.
     uint32_t kevent_fault_pos;

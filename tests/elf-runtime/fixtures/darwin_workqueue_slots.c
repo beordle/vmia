@@ -70,6 +70,15 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "--fault-report")) __builtin_trap();
         return munmap(unreadable, page) != 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--guard-report")) {
+        // Shadow only. An unmapped guard must produce a receipt before the diagnostic trap.
+        DarwinKevent in = {.ident = loop, .filter = -17, .flags = EV_ADD | EV_DELETE | EV_ENABLE,
+                           .fflags = 1, .ext = {0, 1, 1, 1}}, out = {0};
+        size_t available = 0;
+        int n = kevent_id(loop, &in, 1, &out, 1, NULL, &available, 0x403);
+        if (n != 1 || !(out.flags & EV_ERROR) || out.data != EFAULT) return 1;
+        __builtin_trap();
+    }
     if (argc == 2 && !strcmp(argv[1], "--receipt-report")) {
         // Run only under Shadow to check the diagnostic channel.
         if (change(loop, 42, EV_DELETE, ENOENT)) return 1;

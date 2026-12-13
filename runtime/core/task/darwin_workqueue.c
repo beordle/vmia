@@ -68,6 +68,25 @@ static unsigned priority_qos(uint32_t priority) {
     return (unsigned)__builtin_ctz(qos) + 1;
 }
 
+// The ABI lock serializes queue state, but sibling mapping edits run without it.
+// Protect validation through the copy, preserving a caller's existing read or write
+// lock. Never extend this scope across a sync wait, Mach receive or worker spawn.
+static int workqueue_copy_in(KernelTask *task, uint64_t address, void *dst, size_t size) {
+    unsigned held = task->locks_held;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int result = guest_copy_in(task->process->memory, address, dst, size);
+    kernel_lock_narrow(task, held);
+    return result;
+}
+
+static int workqueue_copy_out(KernelTask *task, uint64_t address, const void *src, size_t size) {
+    unsigned held = task->locks_held;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int result = guest_copy_out(task->process->memory, address, src, size);
+    kernel_lock_narrow(task, held);
+    return result;
+}
+
 static int64_t register_pthread(KernelTask *task, const DarwinHost *darwin, const uint64_t args[6]) {
     const GuestMemory *memory = task->process->memory;
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
@@ -113,9 +132,12 @@ static int64_t create_pthread(KernelTask *task, const DarwinHost *darwin, const 
     if (!queue->pthread_size || !(flags & CUSTOM) || (flags & ~(CUSTOM | SETSCHED | DETACHED | QOSCLASS | QOS_MASK)) ||
         stack < 16 || ((stack | pthread) & 15) || pthread > UINT64_MAX - queue->pthread_size)
         return -LINUX_EINVAL;
-    if (guest_memory_prefix(memory, (GuestAddress){stack - 16}, 16, GUEST_WRITE) != 16 ||
-        guest_memory_prefix(memory, (GuestAddress){pthread}, queue->pthread_size, GUEST_WRITE) != queue->pthread_size)
-        return -LINUX_EFAULT;
+    unsigned held = task->locks_held;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int valid = guest_memory_prefix(memory, (GuestAddress){stack - 16}, 16, GUEST_WRITE) == 16 &&
+                guest_memory_prefix(memory, (GuestAddress){pthread}, queue->pthread_size, GUEST_WRITE) == queue->pthread_size;
+    kernel_lock_narrow(task, held);
+    if (!valid) return -LINUX_EFAULT;
 
     DarwinAbiThread thread = {.pthread = pthread, .priority = flags & QOSCLASS ? flags & QOS_MASK : 0};
     thread.self_port = kernel_darwin_thread_port(state);
@@ -125,8 +147,10 @@ static int64_t create_pthread(KernelTask *task, const DarwinHost *darwin, const 
     uint64_t previous_port = 0, port = thread.self_port;
     int wrote_port = 0, result = 0;
     if (queue->registration.mach_thread_self_offset) {
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
         result = guest_copy_in(memory, port_slot, &previous_port, sizeof(previous_port));
         if (!result) result = guest_copy_out(memory, port_slot, &port, sizeof(port));
+        kernel_lock_narrow(task, held);
         wrote_port = !result;
     }
     if (!result) {
@@ -135,7 +159,7 @@ static int64_t create_pthread(KernelTask *task, const DarwinHost *darwin, const 
         result = darwin->thread_start(task, &start, &thread);
     }
     if (result) {
-        if (wrote_port) guest_copy_out(memory, port_slot, &previous_port, sizeof(previous_port));
+        if (wrote_port) workqueue_copy_out(task, port_slot, &previous_port, sizeof(previous_port));
         kernel_darwin_discard_thread_port(state, thread.self_port);
         return result;
     }
@@ -146,7 +170,7 @@ static int64_t workqueue_configure(KernelTask *task, const uint64_t args[6]) {
     DarwinWorkqueueConfig config = {0};
     size_t size = args[2] < sizeof(config) ? (size_t)args[2] : sizeof(config);
     if (size < offsetof(DarwinWorkqueueConfig, label_offset)) return -LINUX_EINVAL;
-    if (guest_copy_in(task->process->memory, args[1], &config, size)) return -LINUX_EFAULT;
+    if (workqueue_copy_in(task, args[1], &config, size)) return -LINUX_EFAULT;
     if (!config.version || config.flags || (config.version >= 2 && size < sizeof(config)))
         return -LINUX_EOPNOTSUPP;
     task->process->darwin.workqueue.config = config;
@@ -542,25 +566,6 @@ static int workloop_is_busy(KernelProcess *process, uint64_t id) {
         if (thread->darwin.workloop == id) return 1;
     DarwinWorkloop *wl = workloop_find(&process->darwin.workqueue, id);
     return wl && wl->spawning;
-}
-
-// The ABI lock protects the event, but a sibling can replace the VMA
-// array even when changing an unrelated mapping. Pin it for each copy.
-// Restore the caller's locks before dispatch, worker creation or a wait.
-static int workqueue_copy_in(KernelTask *task, uint64_t address, void *out, size_t size) {
-    unsigned held = task->locks_held;
-    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
-    int error = guest_copy_in(task->process->memory, address, out, size);
-    kernel_lock_narrow(task, held);
-    return error;
-}
-
-static int workqueue_copy_out(KernelTask *task, uint64_t address, const void *data, size_t size) {
-    unsigned held = task->locks_held;
-    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
-    int error = guest_copy_out(task->process->memory, address, data, size);
-    kernel_lock_narrow(task, held);
-    return error;
 }
 
 static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
@@ -970,14 +975,34 @@ static int change_sync_waiter(KernelTask *task, const DarwinHost *darwin, uint64
     return result;
 }
 
-static int change_sync_ipc(KernelTask *task, uint64_t workloop, DarwinKevent *event) {
+// Classify the first inaccessible byte under the same lock as the read.
+// By the time the guest reports an error its mappings may have changed.
+static int read_guard(KernelTask *task, uint64_t address, uint64_t *value, DarwinGuardFault *fault) {
+    const GuestMemory *memory = task->process->memory;
+    unsigned held = task->locks_held;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    size_t n = guest_memory_prefix(memory, (GuestAddress){address}, sizeof(*value), GUEST_READ);
+    if (n == sizeof(*value)) {
+        guest_memory_read(memory, address, value, sizeof(*value));
+    } else {
+        uint64_t at = address + n;
+        size_t index = 0;
+        int mapped = at - memory->stack.start.value < memory->stack.size ||
+                     guest_memory_region_near(memory, at, &index);
+        *fault = (DarwinGuardFault){.failed = 1, .readable = (uint8_t)n, .mapped = mapped};
+    }
+    kernel_lock_narrow(task, held);
+    return n == sizeof(*value) ? 0 : -LINUX_EFAULT;
+}
+
+static int change_sync_ipc(KernelTask *task, uint64_t workloop, DarwinKevent *event, DarwinGuardFault *fault) {
     if (!workloop) return -LINUX_EOPNOTSUPP;
     if ((event->flags & EV_DELETE) || !(event->flags & EV_ADD)) return -LINUX_ENOENT;
     if (!(event->flags & EV_DISABLE) || (event->fflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)))
         return -LINUX_EINVAL;
     if (event->ext[1]) {
         uint64_t value;
-        if (workqueue_copy_in(task, event->ext[1], &value, sizeof(value))) return -LINUX_EFAULT;
+        if (read_guard(task, event->ext[1], &value, fault)) return -LINUX_EFAULT;
         uint64_t expected = event->ext[3];
         event->ext[3] = value;
         if ((value ^ expected) & event->ext[2])
@@ -989,7 +1014,7 @@ static int change_sync_ipc(KernelTask *task, uint64_t workloop, DarwinKevent *ev
 }
 
 static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
-                                  uint64_t workloop, DarwinKevent *change) {
+                                  uint64_t workloop, DarwinKevent *change, DarwinGuardFault *fault) {
     DarwinKevent event = *change;
     DarwinAbiState *state = &task->process->darwin;
     DarwinWorkqueue *queue = &state->workqueue;
@@ -997,7 +1022,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
     int sync = 0;
     if (event.filter == EVFILT_WORKLOOP) {
         uint32_t command = event.fflags & NOTE_WL_COMMANDS;
-        if (command == NOTE_WL_SYNC_IPC) return change_sync_ipc(task, workloop, change);
+        if (command == NOTE_WL_SYNC_IPC) return change_sync_ipc(task, workloop, change, fault);
         sync = command == NOTE_WL_SYNC_WAIT || command == NOTE_WL_SYNC_WAKE;
         if (!workloop || (sync ? !event.ident || event.ident == workloop || event.ident > UINT32_MAX :
                                    event.ident != workloop || command != NOTE_WL_REQUEST))
@@ -1006,7 +1031,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
             DarwinWorkloop *wl = workloop_get(task->process, workloop);
             if (wl) wl->dq_addr = event.ext[1];
             uint64_t current;
-            if (workqueue_copy_in(task, event.ext[1], &current, sizeof(current))) return -LINUX_EFAULT;
+            if (read_guard(task, event.ext[1], &current, fault)) return -LINUX_EFAULT;
             change->ext[3] = current;
             if (((current ^ event.ext[3]) & event.ext[2]) != 0) {
                 return (event.fflags & NOTE_WL_IGNORE_ESTALE) ? 0 : -LINUX_ESTALE;
@@ -1146,7 +1171,8 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
                           (cmd == NOTE_WL_SYNC_WAIT || cmd == NOTE_WL_SYNC_WAKE || cmd == NOTE_WL_SYNC_IPC);
             if (!is_sync) *touched_non_sync = 1;
         }
-        int result = workqueue_event_change(task, darwin, workloop, &event);
+        DarwinGuardFault fault = {0};
+        int result = workqueue_event_change(task, darwin, workloop, &event, &fault);
         if (!result && !(event.flags & EV_RECEIPT)) continue;
         if ((uint64_t)written == capacity) {
             if (result == -LINUX_EFAULT) return kevent_fault(task, "apply-change");
@@ -1162,6 +1188,7 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
             thread->receipt_flags = event.flags;
             thread->receipt_fflags = event.fflags;
             thread->receipt_error = (int)event.data;
+            thread->receipt_guard = fault;
             thread->receipt_pos = thread->trace_ring_pos;
         }
         ++written;
@@ -1461,7 +1488,13 @@ int64_t kernel_darwin_workqueue(KernelTask *task, const DarwinHost *darwin,
                                 int64_t number, const uint64_t args[8], DarwinThreadStart *continuation) {
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
     if (number == 360) return create_pthread(task, darwin, args);
-    if (number == 366) return register_pthread(task, darwin, args);
+    if (number == 366) {
+        unsigned held = task->locks_held;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int64_t result = register_pthread(task, darwin, args);
+        kernel_lock_narrow(task, held);
+        return result;
+    }
     if (!queue->pthread_size) return -LINUX_EINVAL;
     if (number == 478) return set_thread_self(task, darwin, args);
     if (number == 374 || number == 375) return workqueue_kevent(task, darwin, number, args);
