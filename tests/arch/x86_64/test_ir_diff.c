@@ -19,6 +19,10 @@
 // result is undefined). Known difference allowed: this CPU stores an m80 as 8 bytes and then 2, so
 // across into the guard page it stores the first 8 before it faults; the IR stores all or nothing.
 //
+// The interpreter's x87 is Intel's; on another CPU the fields the architecture leaves to the
+// vendor are not compared (FOP and FDP, FCS and FDS, reserved bytes, MXCSR_MASK; "What the x87
+// leaves to the vendor" below), as CPUID says, and the test prints which.
+//
 // Not generated (what the interpreter does not model, or what differs by design): MMX, SSE4.2's
 // string comparisons, RCPPS and RSQRTPS (approximations), CPUID, RDTSC, SYSCALL, segment
 // overrides, RIP-relative operands, LZCNT and TZCNT (beyond x86-64-v2: BSR and BSF there), SHLD and
@@ -26,7 +30,8 @@
 //
 // IR_DIFF_SEED and IR_DIFF_COUNT set the seed and the number of instructions; IR_DIFF_VERBOSE=1
 // prints each; IR_DIFF_ONLY=MAP:OPCODE[,...] only those; IR_DIFF_SINGLE no blocks of several;
-// IR_DIFF_PRINT=1 the start of a mismatch (=2 also its IR).
+// IR_DIFF_PRINT=1 the start of a mismatch (=2 also its IR); IR_DIFF_VENDOR=scramble counts every
+// field of the vendor out and scrambles them in the native run (the masks' own check).
 
 #include "../../core/check.h"
 #include "arch/ir/ir_interp.h"
@@ -36,6 +41,7 @@
 #include "arch/x86_64/x87.h"
 #include "abi/isa_policy.h"
 
+#include <cpuid.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -538,6 +544,36 @@ static int make(const Spec *spec, Insn *out) {
     return 0;
 }
 
+// The parts of an instruction's memory operand (never RIP-relative): 0 when it has none.
+static int operand_parts(const Insn *in, int64_t *disp, int *base, int *index, int *scale) {
+    const X86Decoded *d = &in->d;
+    if (!d->has_modrm || (d->modrm >> 6) == 3) return 0;
+    unsigned mod = d->modrm >> 6;
+    *disp = 0;
+    if (d->disp_size == 1) *disp = (int8_t)in->bytes[d->disp_pos];
+    if (d->disp_size == 4) *disp = (int32_t)(in->bytes[d->disp_pos] | in->bytes[d->disp_pos + 1] << 8 |
+                                             in->bytes[d->disp_pos + 2] << 16 | (uint32_t)in->bytes[d->disp_pos + 3] << 24);
+    *base = -1, *index = -1, *scale = 0;
+    if (d->has_sib) {
+        unsigned b = (d->sib & 7u) | ((d->ext & 1u) << 3), x = ((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2);
+        if (!((d->sib & 7u) == 5 && mod == 0)) *base = (int)b;
+        if (x != 4) *index = (int)x;
+        *scale = d->sib >> 6;
+    } else {
+        *base = (int)((d->modrm & 7u) | ((d->ext & 1u) << 3));
+    }
+    return 1;
+}
+
+// The address of an instruction's memory operand with the registers in r (0: none).
+static uint64_t ea_of(const Insn *in, const Regs *r) {
+    int64_t disp;
+    int base, index, scale;
+    if (!operand_parts(in, &disp, &base, &index, &scale)) return 0;
+    uint64_t ea = (uint64_t)disp + (base >= 0 ? r->gpr[base] : 0) + (index >= 0 ? r->gpr[index] << scale : 0);
+    return in->d.has_67 ? ea & 0xffffffffu : ea;
+}
+
 // Registers that the instruction's memory operand uses get values that put it in DATA, mostly well
 // inside, sometimes at the end (where the guard page faults); RSP, RSI and RDI point into DATA; RCX
 // is small for the string instructions and loops.
@@ -551,21 +587,9 @@ static uint64_t aim(const Insn *in, Regs *r) {
         uint64_t f = rnd() & 0xcd5;
         memcpy((void *)(uintptr_t)r->gpr[4], &f, 8);
     }
-    if (!d->has_modrm || (d->modrm >> 6) == 3) return 0;
-    unsigned mod = d->modrm >> 6;
-    int64_t disp = 0;
-    if (d->disp_size == 1) disp = (int8_t)in->bytes[d->disp_pos];
-    if (d->disp_size == 4) disp = (int32_t)(in->bytes[d->disp_pos] | in->bytes[d->disp_pos + 1] << 8 |
-                                            in->bytes[d->disp_pos + 2] << 16 | (uint32_t)in->bytes[d->disp_pos + 3] << 24);
-    int base = -1, index = -1, scale = 0;
-    if (d->has_sib) {
-        unsigned b = (d->sib & 7u) | ((d->ext & 1u) << 3), x = ((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2);
-        if (!((d->sib & 7u) == 5 && mod == 0)) base = (int)b;
-        if (x != 4) index = (int)x;
-        scale = d->sib >> 6;
-    } else {
-        base = (int)((d->modrm & 7u) | ((d->ext & 1u) << 3));
-    }
+    int64_t disp;
+    int base, index, scale;
+    if (!operand_parts(in, &disp, &base, &index, &scale)) return 0;
     uint64_t want = DATA + 0x200 + rn(DATA_BYTES - 0x400);
     if (rn(16) == 0) want = GUARD - 1 - rn(16);
     else if (d->map == 1 && (in->spec->flags & G_X87) && rn(8)) want &= ~(uint64_t)15; // FXSAVE, FXRSTOR
@@ -583,8 +607,7 @@ static uint64_t aim(const Insn *in, Regs *r) {
         for (int i = 0; i < 16; ++i)
             if (i == base || i == index) r->gpr[i] &= 0xffffffffu;
     }
-    uint64_t ea = (uint64_t)disp + (base >= 0 ? r->gpr[base] : 0) + (index >= 0 ? r->gpr[index] << scale : 0);
-    return d->has_67 ? ea & 0xffffffffu : ea;
+    return ea_of(in, r);
 }
 
 // Whether an instruction can come before another in a block of the test: it leaves no flag
@@ -854,6 +877,190 @@ static void print_program(void) {
     for (size_t i = 0; i < program_len; ++i) fprintf(stderr, "%02x ", program[i]);
 }
 
+// ---- What the x87 leaves to the vendor ------------------------------------------------------------
+//
+// The interpreter's x87 is Intel's (refactor/37-ir.md, "x87"; the WebAssembly worker shows the guest
+// a GenuineIntel CPU): FIP is that of the last non-control instruction, FOP and FDP change only with
+// an unmasked exception, FCS and FDS are stored as 0, and FXSAVE writes zeros to the reserved bytes
+// of the register slots. Where this CPU is not that, the architecture leaves the field to the
+// vendor, and the comparison does not count it (but every other bit):
+//
+// - FOP and FDP unless GenuineIntel and CPUID.(EAX=7,ECX=0):EBX[6] (FDP_EXCPTN_ONLY): Intel SDM
+//   vol. 1, 8.1.8 and 8.1.9 (FDP, and FOP, of the last instruction that took an unmasked exception);
+//   AMD APM vol. 1, 6.3.5 "Pointers and Opcode State" (of the last non-control x87 instruction,
+//   whatever its exceptions).
+// - FCS and FDS (in FNSTENV's, FNSAVE's and the 32-bit FXSAVE's images) unless
+//   CPUID.(EAX=7,ECX=0):EBX[13]: Intel SDM vol. 1, 8.1.8 (deprecated: stored as 0000H); without
+//   it they are the CS and DS of the instruction.
+// - FIP (and FOP and FDP) on an AMD CPU without CPUID Fn8000_0008_EBX[2] (XSaveErPtr): APM vol. 5,
+//   FXSAVE and FXRSTOR (the pointers are saved and restored only when FSW.ES is 1).
+// - Reserved bytes, unless GenuineIntel: bytes 10..15 of each register slot of FXSAVE's image, its
+//   high byte of the tag word, FOP's bits 11..15, the reserved halves of the 32-bit FXSAVE image's
+//   pointers and its bytes 416..463 (Intel SDM vol. 1, table 10-2; AMD APM vol. 2, "FXSAVE and
+//   FXRSTOR" image), and the reserved bits of FNSTENV's 28-byte image (SDM vol. 1, figure 8-9).
+// - MXCSR_MASK in FXSAVE's image, unless this CPU's is 0xffff, the interpreter's (SDM vol. 1,
+//   11.6.6: the mask is the implementation's; AMD's with misaligned SSE mode has bit 17).
+typedef struct {
+    int intel;      // GenuineIntel
+    int fop_fdp;    // FOP and FDP as the interpreter's
+    int fcs_fds;    // FCS and FDS stored as 0
+    int fip;        // FIP saved and restored whatever FSW.ES
+    int reserved;   // reserved bytes as the interpreter's (Intel writes zeros)
+    int mxcsr_mask; // MXCSR_MASK 0xffff
+} HostX87;
+static HostX87 host_x87;
+static int scramble;
+
+static void host_x87_init(void) {
+    unsigned a, b, c, d, max;
+    __cpuid(0, max, b, c, d);
+    host_x87.intel = b == 0x756e6547u && d == 0x49656e69u && c == 0x6c65746eu; // "GenuineIntel"
+    int amd = b == 0x68747541u && d == 0x69746e65u && c == 0x444d4163u;       // "AuthenticAMD"
+    unsigned leaf7_ebx = 0;
+    if (max >= 7) __cpuid_count(7, 0, a, leaf7_ebx, c, d);
+    host_x87.fop_fdp = host_x87.intel && (leaf7_ebx >> 6 & 1);
+    host_x87.fcs_fds = (leaf7_ebx >> 13 & 1) != 0;
+    unsigned ext = __get_cpuid_max(0x80000000u, NULL), errptr = 0;
+    if (ext >= 0x80000008u) {
+        __cpuid(0x80000008u, a, b, c, d);
+        errptr = b >> 2 & 1;
+    }
+    host_x87.fip = !amd || errptr;
+    host_x87.reserved = host_x87.intel;
+    _Alignas(16) unsigned char fx[512];
+    memset(fx, 0, sizeof fx);
+    __asm__ volatile("fxsave64 %0" : "+m"(fx));
+    uint32_t mask;
+    memcpy(&mask, fx + 28, 4);
+    host_x87.mxcsr_mask = mask == 0xffff;
+    // IR_DIFF_VENDOR=scramble: every field above counts as the vendor's, and the native run's are
+    // scrambled (scramble_vendor_fields), which the comparison must not see.
+    if (getenv("IR_DIFF_VENDOR") && !strcmp(getenv("IR_DIFF_VENDOR"), "scramble")) {
+        host_x87 = (HostX87){0};
+        scramble = 1;
+    }
+    printf("x87 fields of the vendor (not compared):%s%s%s%s%s%s\n", host_x87.fop_fdp ? "" : " FOP FDP",
+           host_x87.fcs_fds ? "" : " FCS FDS", host_x87.fip ? "" : " FIP", host_x87.reserved ? "" : " reserved",
+           host_x87.mxcsr_mask ? "" : " MXCSR_MASK",
+           host_x87.fop_fdp && host_x87.fcs_fds && host_x87.fip && host_x87.reserved && host_x87.mxcsr_mask ? " none" : "");
+}
+
+// The images an x87 instruction stores: FXSAVE's (64-bit pointers with REX.W, else 32-bit),
+// FNSTENV's and FNSAVE's environment (28 bytes, or 14 with 66 and no REX.W).
+enum { IMAGE_NONE, IMAGE_FX64, IMAGE_FX32, IMAGE_ENV28, IMAGE_ENV14 };
+static int stored_image(const Insn *in) {
+    const X86Decoded *d = &in->d;
+    if (!d->has_modrm || d->modrm >= 0xc0) return IMAGE_NONE;
+    unsigned reg = d->modrm >> 3 & 7;
+    if (d->map == 1 && d->opcode == 0xae && reg == 0) return d->ext & 8 ? IMAGE_FX64 : IMAGE_FX32;
+    if (d->map == 0 && (d->opcode == 0xd9 || d->opcode == 0xdd) && reg == 6)
+        return d->has_66 && !(d->ext & 8) ? IMAGE_ENV14 : IMAGE_ENV28;
+    return IMAGE_NONE;
+}
+
+// Marks in ignore (bits not compared, byte by byte; `room` bytes of it) the fields of an image of
+// `kind` that host_x87 says are the vendor's.
+static void ignore_bytes(unsigned char *ignore, size_t room, size_t at, size_t count, unsigned char bits) {
+    for (size_t i = at; i < at + count && i < room; ++i) ignore[i] |= bits;
+}
+static void ignore_vendor_fields(unsigned char *ignore, size_t room, int kind) {
+    const HostX87 *h = &host_x87;
+    switch (kind) {
+    case IMAGE_FX64:
+    case IMAGE_FX32:
+        if (!h->reserved) {
+            ignore_bytes(ignore, room, 5, 1, 0xff);
+            ignore_bytes(ignore, room, 7, 1, 0xf8);
+            for (size_t i = 0; i < 8; ++i) ignore_bytes(ignore, room, 32 + 16 * i + 10, 6, 0xff);
+            ignore_bytes(ignore, room, 416, 48, 0xff);
+            if (kind == IMAGE_FX32) ignore_bytes(ignore, room, 14, 2, 0xff), ignore_bytes(ignore, room, 22, 2, 0xff);
+        }
+        if (!h->fop_fdp || !h->fip) {
+            ignore_bytes(ignore, room, 6, 1, 0xff);
+            ignore_bytes(ignore, room, 7, 1, 0x07);
+            ignore_bytes(ignore, room, 16, kind == IMAGE_FX64 ? 8 : 4, 0xff);
+        }
+        if (!h->fip) ignore_bytes(ignore, room, 8, kind == IMAGE_FX64 ? 8 : 4, 0xff);
+        if (!h->fcs_fds && kind == IMAGE_FX32) ignore_bytes(ignore, room, 12, 2, 0xff), ignore_bytes(ignore, room, 20, 2, 0xff);
+        if (!h->mxcsr_mask) ignore_bytes(ignore, room, 28, 4, 0xff);
+        break;
+    case IMAGE_ENV28:
+        if (!h->reserved) {
+            ignore_bytes(ignore, room, 2, 2, 0xff), ignore_bytes(ignore, room, 6, 2, 0xff);
+            ignore_bytes(ignore, room, 10, 2, 0xff), ignore_bytes(ignore, room, 26, 2, 0xff);
+            ignore_bytes(ignore, room, 19, 1, 0xf8);
+        }
+        if (!h->fip) ignore_bytes(ignore, room, 12, 4, 0xff);
+        if (!h->fcs_fds) ignore_bytes(ignore, room, 16, 2, 0xff), ignore_bytes(ignore, room, 24, 2, 0xff);
+        if (!h->fop_fdp || !h->fip) {
+            ignore_bytes(ignore, room, 18, 1, 0xff);
+            ignore_bytes(ignore, room, 19, 1, 0x07);
+            ignore_bytes(ignore, room, 20, 4, 0xff);
+        }
+        break;
+    case IMAGE_ENV14:
+        if (!h->fip) ignore_bytes(ignore, room, 6, 2, 0xff);
+        if (!h->fcs_fds) ignore_bytes(ignore, room, 8, 2, 0xff), ignore_bytes(ignore, room, 12, 2, 0xff);
+        if (!h->fop_fdp || !h->fip) ignore_bytes(ignore, room, 10, 2, 0xff);
+        break;
+    default: break;
+    }
+}
+
+// The bits of DATA that the comparison does not count: the vendor's fields of the images the
+// program stores (memory_ignore_any when there are any). An image whose address the block may
+// have changed before the instruction that stores it (an earlier instruction that is not x87, or
+// FNSTSW AX) cannot be found: the memory of that run is not compared where any field would be
+// ignored, and counted.
+static unsigned char memory_ignore[DATA_BYTES];
+static int memory_ignore_any, memory_unlocated;
+static unsigned unlocated_runs;
+
+static int vendor_fields_differ(void) {
+    const HostX87 *h = &host_x87;
+    return !(h->fop_fdp && h->fcs_fds && h->fip && h->reserved && h->mxcsr_mask);
+}
+
+static void ignore_stored_images(const Insn *seq, unsigned n, const Regs *start) {
+    if (memory_ignore_any) memset(memory_ignore, 0, sizeof memory_ignore);
+    memory_ignore_any = memory_unlocated = 0;
+    if (!vendor_fields_differ()) return;
+    int located = 1;
+    for (unsigned j = 0; j < n; ++j) {
+        const Insn *in = &seq[j];
+        int kind = stored_image(in);
+        if (kind != IMAGE_NONE) {
+            uint64_t ea = ea_of(in, start);
+            if (!located) {
+                memory_unlocated = 1;
+            } else if (ea >= DATA && ea < DATA + DATA_BYTES) {
+                ignore_vendor_fields(memory_ignore + (ea - DATA), DATA + DATA_BYTES - ea, kind);
+                memory_ignore_any = 1;
+            }
+        }
+        int fnstsw_ax = in->d.map == 0 && in->d.opcode == 0xdf && in->d.modrm == 0xe0;
+        if (!(in->spec->flags & G_X87) || fnstsw_ax) located = 0;
+    }
+    unlocated_runs += (unsigned)memory_unlocated;
+}
+
+// IR_DIFF_VENDOR=scramble: random values in the native outcome's fields of the vendor.
+static void scramble_vendor_fields(Outcome *native) {
+    unsigned char *fx = native->regs.fx;
+    for (size_t i = 6; i < 24; ++i) fx[i] = (unsigned char)rnd(); // FOP, FIP, FDP
+    for (size_t i = 0; i < 8; ++i)
+        for (size_t j = 10; j < 16; ++j) fx[32 + 16 * i + j] = (unsigned char)rnd();
+    if (!memory_unlocated)
+        for (size_t k = 0; k < DATA_BYTES; ++k) native->memory[k] ^= (unsigned char)(rnd() & memory_ignore[k]);
+}
+
+// The first byte of [from, to) where a and b differ in bits memory_ignore does not mark; -1: none.
+static long memory_differs(const unsigned char *a, const unsigned char *b, size_t from, size_t to) {
+    for (size_t k = from; k < to; ++k)
+        if ((a[k] ^ b[k]) & ~memory_ignore[k]) return (long)k;
+    return -1;
+}
+
 // The transcendental class (refactor/37-ir.md, "x87"): FSIN and the like agree with the hardware
 // to an ulp or so, not bit for bit. Their results compare within 2^-60 of their magnitude (and NaNs,
 // infinities and zeros exactly); C1 and the precision and underflow flags (and so ES) do not count.
@@ -884,16 +1091,21 @@ static void compare_x87(const Insn *in, const unsigned char *n, const unsigned c
     memcpy(&a16, n + 2, 2), memcpy(&b16, v + 2, 2);
     if ((a16 & fsw_mask) != (b16 & fsw_mask)) XDIFF(" fsw %04x vs %04x", a16, b16);
     if (n[4] != v[4]) XDIFF(" ftw %02x vs %02x", n[4], v[4]);
+    // The vendor's fields (host_x87): the trampoline's FXSAVE64 image.
+    const HostX87 *h = &host_x87;
+    int pointers = h->fop_fdp && h->fip;
     memcpy(&a16, n + 6, 2), memcpy(&b16, v + 6, 2);
-    if (a16 != b16) XDIFF(" fop %03x vs %03x", a16, b16);
+    uint16_t fop_mask = (uint16_t)((pointers ? 0x7ff : 0) | (h->reserved ? 0xf800 : 0));
+    if ((a16 & fop_mask) != (b16 & fop_mask)) XDIFF(" fop %03x vs %03x", a16, b16);
     uint64_t a64, b64;
     memcpy(&a64, n + 8, 8), memcpy(&b64, v + 8, 8);
-    if (a64 != b64) XDIFF(" fip %#lx vs %#lx", (unsigned long)a64, (unsigned long)b64);
+    if (h->fip && a64 != b64) XDIFF(" fip %#lx vs %#lx", (unsigned long)a64, (unsigned long)b64);
     memcpy(&a64, n + 16, 8), memcpy(&b64, v + 16, 8);
-    if (a64 != b64) XDIFF(" fdp %#lx vs %#lx", (unsigned long)a64, (unsigned long)b64);
+    if (pointers && a64 != b64) XDIFF(" fdp %#lx vs %#lx", (unsigned long)a64, (unsigned long)b64);
+    size_t slot = h->reserved ? 16 : 10;
     for (int i = 0; i < 8; ++i) {
         const unsigned char *x = n + 32 + 16 * i, *y = v + 32 + 16 * i;
-        if (memcmp(x, y, 16) && !(loose && !memcmp(x + 10, y + 10, 6) && close80(x, y))) {
+        if (memcmp(x, y, slot) && !(loose && !memcmp(x + 10, y + 10, slot - 10) && close80(x, y))) {
             uint64_t sx, sy;
             uint16_t ex, ey;
             memcpy(&sx, x, 8), memcpy(&sy, y, 8), memcpy(&ex, x + 8, 2), memcpy(&ey, y + 8, 2);
@@ -940,13 +1152,13 @@ static int compare(const Insn *in, const Regs *start, const Outcome *n, const Ou
     // This CPU stores an m80 (FSTP, FBSTP) as eight bytes and then two: across into the guard page
     // it stores the first eight before it faults. The IR stores all or nothing (refactor/37-ir.md,
     // "x87").
+    // The vendor's fields of the images the program stores do not count (ignore_stored_images);
+    // where they cannot be found, the memory is not compared (and the run counted).
     int split_m80 = n->signal == SIGSEGV && v->signal == SIGSEGV && program_has_x87 &&
-                    !memcmp(n->memory, v->memory, DATA_BYTES - 16);
-    if (!split_m80 && memcmp(n->memory, v->memory, DATA_BYTES)) {
-        size_t k = 0;
-        while (n->memory[k] == v->memory[k]) ++k;
-        DIFF(" memory at %#lx: %02x vs %02x", (unsigned long)(DATA + k), n->memory[k], v->memory[k]);
-    }
+                    memory_differs(n->memory, v->memory, 0, DATA_BYTES - 16) < 0;
+    long k = memory_unlocated ? -1 : memory_differs(n->memory, v->memory, 0, DATA_BYTES);
+    if (!split_m80 && k >= 0)
+        DIFF(" memory at %#lx: %02x vs %02x", (unsigned long)(DATA + (unsigned long)k), n->memory[k], v->memory[k]);
 #undef DIFF
     if (bad || verbose) {
         print_program();
@@ -983,6 +1195,8 @@ int main(void) {
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
     sigaction(SIGTRAP, &sa, NULL);
+
+    host_x87_init();
 
     // The guest's CPU is x86-64-v2, which the interpreter implements: what the policy forbids is
     // what this host may run but the guest's CPU lacks.
@@ -1087,12 +1301,14 @@ int main(void) {
             if (ea && (seq[j].spec->flags & G_X87)) x87_operand(&seq[j], ea);
         }
         memcpy(data_start, data, DATA_BYTES); // POPF's flags, written by aim
+        ignore_stored_images(seq, n, &start);
         if (verbose > 1) {
             print_program();
             fprintf(stderr, "...\n");
         }
         run_native(&start, &native);
         run_ir(&start, &ir, &b, &interp, (int)(i % 3));
+        if (scramble) scramble_vendor_fields(&native);
         ++run;
         ++per_spec_runs[k];
         if (native.signal) ++faults;
@@ -1141,6 +1357,8 @@ int main(void) {
            run, SPEC_COUNT, faults, abandoned, mismatches);
     printf("%u transcendental x87 instructions, %u of their results within 2^-60 but not equal\n", transcendental_runs,
            transcendental_inexact);
+    if (unlocated_runs)
+        printf("%u runs stored an x87 image the test could not find: their memory not compared\n", unlocated_runs);
     if (mismatches) ++check_failures;
     ir_interp_destroy(&interp);
     ir_block_destroy(&b);
