@@ -1,8 +1,0 @@
-# A golden snapshot: tests/snapshot-compat/add.sh wrote it, run.sh restores it.
-commit 27c2880a809f631dc47decb862c7e9177e3c8990
-written 2026-12-03
-writer linux
-cpu x86-64-v2
-guest state /tmp/vmia-snapshot-compat/27c2880-linux-state.go
-go /tmp/vmia-snapshot-compat/27c2880-linux-state.go
-restore linux windows

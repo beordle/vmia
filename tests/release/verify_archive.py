@@ -11,6 +11,8 @@ import sys
 import tempfile
 from urllib.parse import unquote, urlsplit
 
+from check_distribution import check_notices
+
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = {
     "linux-x86_64": ("vmia",),
@@ -59,17 +61,17 @@ def verify_docs(package, target, version, commit):
 
 
 def verify_contents(package, target, version, commit, version_line):
-    notices = (ROOT / "runtime/tools/release_notices.txt").read_text().splitlines()
-    for name in ["LICENSE", "SECURITY.md", *notices]:
-        if (package / name).read_bytes() != (ROOT / name).read_bytes():
-            raise RuntimeError(f"missing or incorrect release document: {name}")
+    check_notices(package)
     verify_docs(package, target, version, commit)
     if (package / "BUILD-INFO").read_text() != version_line + "\n":
         raise RuntimeError("BUILD-INFO does not match the requested version and commit")
     if target == "wasm":
         for name in ("vmia.wasm", "vmia-mt.wasm"):
             with (package / name).open("rb") as module:
-                if module.read(8) != b"\0asm\x01\0\0\0":
+                data = module.read()
+                if b".debug_info" in data or bytes(ROOT) + b"/" in data:
+                    raise RuntimeError(f"build path or debug information in {name}")
+                if data[:8] != b"\0asm\x01\0\0\0":
                     raise RuntimeError(f"invalid WebAssembly module: {name}")
         return
     for name in NATIVE[target]:

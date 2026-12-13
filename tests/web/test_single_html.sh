@@ -33,14 +33,19 @@ python3 "$REPO/runtime/tools/build_html.py" \
     --wasm "$WASM" --rootfs "$PACK" --title "VMIA H1" -o "$OUT/thick.html" >/dev/null
 
 python3 - "$REPO" "$OUT/thick.html" "$PACK" <<'EOF'
-import hashlib, json, subprocess, sys
+import base64, hashlib, json, re, subprocess, sys
 repo, html, pack = sys.argv[1:4]
 out = subprocess.check_output([sys.executable, f"{repo}/runtime/tools/build_html.py", "--inspect", html], text=True)
 meta = json.loads(out[out.index("{"):])
 assert meta["shell"] == [0, 0x80000], f"unexpected shell slot: {meta['shell']}"
 assert meta["wasm"][0] == 0x80000 and meta["wasm"][1] == 0x180000, f"unexpected wasm slot: {meta['wasm']}"
 assert meta["rootfs"][0] == 0x200000 and meta["rootfs"][1] % 4096 == 0, f"unexpected rootfs slot: {meta['rootfs']}"
-prefix_before = hashlib.sha256(open(html, "rb").read(0x200000)).hexdigest()
+prefix = open(html, "rb").read(0x200000)
+link = re.search(rb'id="vmia-licenses" href="data:text/plain;charset=utf-8;base64,([^"]+)"', prefix)
+assert link, "missing license download"
+notices = base64.b64decode(link[1], validate=True)
+assert b"Michael Ringgaard" in notices and b"Yann Collet" in notices
+prefix_before = hashlib.sha256(prefix).hexdigest()
 subprocess.check_call([sys.executable, f"{repo}/runtime/tools/build_html.py", "--patch-rootfs", html, pack],
                       stdout=subprocess.DEVNULL)
 prefix_after = hashlib.sha256(open(html, "rb").read(0x200000)).hexdigest()

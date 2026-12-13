@@ -2383,7 +2383,8 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
         is_session = snapshot_session_read_source(&self->lazy_source, sess_src);
     }
     if (is_session < 0) {
-        fprintf(stderr, "vmia: cannot restore %s: invalid snapshot stream\n", path);
+        fprintf(stderr, "vmia: cannot restore %s: %s\n", path,
+                is_session == -LINUX_ENOTSUP ? "unsupported snapshot format" : "invalid snapshot stream");
         _exit(EXIT_WORKER_FAILURE);
     }
 

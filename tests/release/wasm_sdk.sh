@@ -14,11 +14,15 @@ npm install --offline --ignore-scripts --no-audit --no-fund --no-package-lock "$
 sdk=node_modules/@vmia/runtime
 commit=$(git -C "$root" rev-parse HEAD)
 test "$(cat "$sdk/BUILD-INFO")" = "vmia $version ($commit)"
-while IFS= read -r notice; do cmp "$root/$notice" "$sdk/$notice"; done <"$root/runtime/tools/release_notices.txt"
+python3 "$root/tests/release/check_distribution.py" --package "$sdk"
+grep -q "LICENSES/virglrenderer.txt" "$sdk/THIRD_PARTY_NOTICES.md"
+grep -q "LICENSES/zig.txt" "$sdk/THIRD_PARTY_NOTICES.md"
 mkdir -p root/bin
 "${ZIG:-zig}" cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wl,-z,max-page-size=4096 \
     "$root/tests/perf/hello.c" -o root/bin/hello
 ln -s hello root/bin/sh
 sh "$root/runtime/tools/build_web.sh" --sdk "$sdk" root site
+grep -q 'Michael Ringgaard' site/LICENSES.txt
+grep -q 'Yann Collet' site/LICENSES.txt
 cp "$root/tests/release/test_wasm_sdk.mjs" .
 node test_wasm_sdk.mjs "$version" "$commit" "$root"

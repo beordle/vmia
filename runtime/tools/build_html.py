@@ -31,6 +31,8 @@ import os
 import re
 from pathlib import Path
 
+from collect_notices import web_notices
+
 PAGE = 4096
 SHELL_OFFSET = 0x00000000
 WASM_OFFSET = 0x00080000   # 512 KiB
@@ -378,6 +380,7 @@ body.dragover #terminal::after{{content:'Drop ELF / EXE to execute, or .snap to 
   <span id="title">{title}</span>
   <span id="status">Booting VMIA single-file HTML...</span>
   <button id="runFileBtn" title="Pick a local Linux ELF or Windows EXE to run inside VMIA">Run ELF/EXE</button>
+  <button onclick="document.getElementById('vmia-licenses').click()">Licenses</button>
   <button id="wispBtn" title="Configure Wisp WebSocket relay URL">Net</button>
   <button id="loadBtn" title="Restore a local .snap memory snapshot (or drag & drop)">Load .snap</button>
   <button id="snapBtn" title="Save live process memory snapshot (.snap)">Snapshot</button>
@@ -745,6 +748,10 @@ def cmd_build(args: argparse.Namespace) -> None:
 
     # Fixed slot 1: vmia.wasm [wasm_off, rootfs_off)
     wasm_block, wasm_gz, wasm_sha = encode_slot("vmia-wasm", wasm_raw)
+    # Keep notices in the immutable Wasm slot when --patch-rootfs replaces the guest.
+    notices = base64.b64encode(web_notices().encode("utf-8"))
+    wasm_block += (b'<a hidden download="LICENSES.txt" id="vmia-licenses" '
+                   b'href="data:text/plain;charset=utf-8;base64,' + notices + b'">Licenses</a>\n')
     rootfs_off = max(ROOTFS_OFFSET, align_up(wasm_off + len(wasm_block), PAGE))
     wasm_slot = pad_html_comment(wasm_block, rootfs_off - wasm_off)
 

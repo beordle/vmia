@@ -9,7 +9,7 @@
 # know checks the development level. --all-quick is the development level: everything builds on
 # every host (A B C D G W), vmia.wasm builds and runs its guests in Node (V) and in the browser
 # page (H), the unit tests pass (E X), the Linux worker runs its guests (L), and
-# the golden snapshots restore (R). --full adds the slow checks that run guests under wine (S N M)
+# the retired snapshot format is rejected (R). --full adds the slow checks that run guests under wine (S N M)
 # and the external conformance suites (U), and it is the level for merging into the main branch;
 # CI runs one job --all-quick and one job S N M with wine.
 # --only picks letters.
@@ -77,7 +77,7 @@
 #    wine and the other way (tests/migrate/run.sh). Needs an x86-64 Linux host; skipped where wine
 #    is missing.
 # R  Retired snapshot formats (tests/snapshot-compat): the Linux x86-64 worker and, under Wine,
-#    the Windows x64 shadow worker reject the historical corpus before running guest code.
+#    the Windows x64 shadow worker reject a synthetic v1 header before running guest code.
 #    Runs after M with its workers. Without Wine, the Linux worker runs alone.
 # Z  Lazy / multi-process / live-migration snapshots (tests/snapshot-lazy/run_multiprocess.sh and
 #    tests/snapshot-lazy/run_live_migration.sh): runs on Apple Silicon macOS with Node and Zig;
@@ -272,6 +272,11 @@ runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
 runtime/tools/wasm_sdk.py           VH
 tests/release/*wasm_sdk*            V
+tests/release/*distribution.py      V
+tests/release/check_snapshot_refs.py V
+runtime/tools/collect_notices.py    VH
+runtime/tools/release_notices.txt   VH
+LICENSES/*                          VH
 runtime/worker/wasm_*               VH
 runtime/embed/web/*                 H
 runtime/embed/wisp/cloudflare/*     V
@@ -650,7 +655,8 @@ check_wasm_sdk() {
 
 check_V() {
     need_zig V || return 0
-    if ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >"$out/V.log" 2>&1 &&
+    if python3 "$runtime/../tests/release/test_distribution.py" >"$out/V.log" 2>&1 &&
+        ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >>"$out/V.log" 2>&1 &&
         ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" >>"$out/V.log" 2>&1 &&
         check_wasm_sdk >>"$out/V.log" 2>&1; then
         grep -E '^(wasm|ir_diff): no ' "$out/V.log" | sed 's/^/    /' || :
@@ -881,11 +887,11 @@ check_R() {
         fi
     fi
     if sh "$runtime/../tests/snapshot-compat/run.sh" --linux "$linux" ${windows:+--windows "$windows"} "$out/R" >>"$out/R.log" 2>&1; then
-        [ -n "$windows" ] || printf '  restored by the Linux worker only: wine not found; set WINE\n'
+        [ -n "$windows" ] || printf '  tested on the Linux worker only: wine not found; set WINE\n'
         pass R
     else
         sed 's/^/    /' "$out/R.log" | tail -n 40
-        fail R "golden snapshots"
+        fail R "retired snapshot format"
     fi
 }
 

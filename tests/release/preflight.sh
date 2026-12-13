@@ -10,6 +10,9 @@ esac
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$root"
+python3 tests/release/test_distribution.py
+python3 tests/release/check_distribution.py
+python3 runtime/tools/collect_notices.py --check
 commit=$(git rev-parse --verify HEAD)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

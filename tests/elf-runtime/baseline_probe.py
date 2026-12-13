@@ -723,7 +723,7 @@ def save_report(args, platform, report_name, results, starting_revision):
 
 def run_linux_snapshots(args):
     if host.system() != 'Linux' or host.machine() != 'x86_64':
-        raise ValueError('golden Linux snapshots require an x86-64 Linux host')
+        raise ValueError('Linux snapshot rejection tests require an x86-64 Linux host')
     starting_revision = clean_revision()
     directory = REPOSITORY / 'tests/snapshot-compat'
     with tempfile.TemporaryDirectory(prefix='baseline-snapshots-') as temporary:
@@ -731,15 +731,9 @@ def run_linux_snapshots(args):
         row = {'case': 'snapshot.reject-obsolete', 'result': 'FAIL'}
         try:
             result = run(['sh', directory / 'run.sh', '--linux', args.worker, raw], timeout=240)
-            corpus = [manifest.parent.name for manifest in directory.glob('*/manifest')
-                      if any(line.startswith('restore ') and 'linux' in line.split()[1:]
-                             for line in manifest.read_text().splitlines())]
-            passed = sum((raw / f'{entry}-linux.verdict').is_file() and
-                         (raw / f'{entry}-linux.verdict').read_text().startswith(f'{entry}-linux: ok\n')
-                         for entry in corpus)
-            row['detail'] = f'{passed}/{len(corpus)} obsolete images refused'
-            if result.returncode == 0 and corpus and passed == len(corpus):
+            if result.returncode == 0 and b'v1-linux: ok' in result.stdout.splitlines():
                 row['result'] = 'PASS'
+                row['detail'] = 'retired v1 snapshot refused'
             print(result.stdout.decode(errors='replace'), end='')
         except (OSError, subprocess.TimeoutExpired) as error:
             row['detail'] = str(error)
@@ -800,7 +794,7 @@ def main():
                        help='two connected virtual COM ports already installed on native Windows')
     probe.add_argument('--serial-loopback', type=Path, help='USB serial device with a physical TX/RX loopback')
     probe.add_argument('--case', action='append')
-    snapshots = actions.add_parser('linux-snapshots', help='collect Linux results from the golden snapshot suite')
+    snapshots = actions.add_parser('linux-snapshots', help='collect Linux results from the retired snapshot format check')
     snapshots.add_argument('--worker', type=lambda p: Path(p).resolve(), required=True)
     snapshots.add_argument('--out', type=Path, required=True)
     snapshots.add_argument('--markdown', type=Path)

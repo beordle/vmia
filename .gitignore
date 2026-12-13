@@ -16,3 +16,8 @@ a.out
 .moon/cache/
 .wrangler/
 runtime/embed/esp32/sdkconfig
+
+# Checkpoints can contain process memory and credentials.
+*.snap
+*.snap.gz
+snapshot.gz

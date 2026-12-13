@@ -1,18 +1,8 @@
 #!/bin/sh
-# The golden corpus holds retired shared snapshot images. Check that the current
-# worker rejects their format before running guest code.
-#
+# Reject the retired v1 stream before any guest runs. No process memory belongs in Git.
 #   sh tests/snapshot-compat/run.sh --linux WORKER [--windows WORKER] OUT_DIR
-#
-#   --linux WORKER     this build's Linux vmia
-#   --windows WORKER   this build's vmia-engine-test.exe: the entries that list windows
-#                      under "restore" are restored with it too, under wine (WINE, WINEPREFIX as
-#                      tests/migrate/run.sh takes them)
-#
-# The restores run at once. Prints a line for each; exits 0 when all pass.
 set -eu
 
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 linux_worker= windows_worker=
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -28,65 +18,33 @@ if [ "$#" -ne 1 ] || [ -z "$linux_worker" ]; then
 fi
 mkdir -p "$1"
 out=$(CDPATH= cd -- "$1" && pwd)
-wine=$(command -v "${WINE:-wine}" || true)
-prefix=${WINEPREFIX:-$out/wineprefix}
-. "$here/lib.sh"
-if [ -n "$windows_worker" ]; then
-    [ -n "$wine" ] || { printf 'snapshot-compat: wine not found; set WINE\n' >&2; exit 2; }
-    windows_worker=$(windows_path "$(CDPATH= cd -- "$(dirname -- "$windows_worker")" && pwd)/${windows_worker##*/}")
-    # The prefix is made here, once: the entries below start wine at once, and wines that each find
-    # no prefix race to make it and its wineserver (one then fails with status 1, before vmia runs).
-    timeout 300 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all "$wine" wineboot -i \
-        >"$out/wineboot.log" 2>&1 </dev/null || {
-        printf 'snapshot-compat: wineboot failed (%s/wineboot.log)\n' "$out" >&2
-        exit 1
-    }
-fi
 
-# Restores ENTRY with RESTORER and writes its verdict line to OUT/ENTRY-RESTORER.verdict.
-check() { # entry restorer
-    name=$1-$2
-    gzip -dc "$here/$1/snapshot.gz" >"$out/$1.snap.$2"
-    if compat_restore "$2" "$here/$1/manifest" "$out/$1.snap.$2" "$out/$name.out" 4242:4242; then
-        printf '%s: FAILED (accepted the retired snapshot format)\n' "$name"
-    elif [ "$compat_status" -eq 125 ] && [ ! -s "$out/$name.out" ] &&
-        grep -q 'unsupported snapshot format' "$out/$name.out.err"; then
-        printf '%s: ok\n' "$name"
-        return 0
-    else
-        printf '%s: FAILED (expected format rejection, received status %s)\n' "$name" "$compat_status"
+# The session probe reads 32 bytes. All retired samples had the same 16-byte
+# preamble. Supply a synthetic first section header, with no guest payload.
+snap=$out/v1.snap
+printf 'VMIASNAP\001\000\000\000\000\000\000\000\001\000\000\000\001\000\000\000\000\000\000\000\000\000\000\000' >"$snap"
+test "$(wc -c <"$snap")" -eq 32
+
+check() {
+    label=$1
+    shift
+    status=0
+    "$@" >"$out/$label.out" 2>"$out/$label.err" </dev/null || status=$?
+    if [ "$status" -ne 125 ] || [ -s "$out/$label.out" ] ||
+        ! grep -q 'unsupported snapshot format' "$out/$label.err"; then
+        printf '%s: expected format rejection with status 125 and no guest output, got %s\n' "$label" "$status" >&2
+        tail -n 5 "$out/$label.err" >&2
+        exit 1
     fi
-    sed 's/^/    stderr: /' "$out/$name.out.err" | tail -n 5
+    printf '%s: ok\n' "$label"
 }
 
-# The entries at once; one entry's restores one after the other, since its guest takes the same
-# files and ports in each.
-pids=
-for manifest in "$here"/*/manifest; do
-    entry=$(basename "$(dirname "$manifest")")
-    rm -f "$out/$entry"-*.verdict
-    for restorer in $(manifest_value "$manifest" restore); do
-        if [ "$restorer" = windows ] && [ -z "$windows_worker" ]; then
-            printf '%s-windows: skipped (no Windows worker)\n' "$entry" >"$out/$entry-windows.verdict"
-            continue
-        fi
-        check "$entry" "$restorer" >"$out/$entry-$restorer.verdict" 2>&1
-    done &
-    pids="$pids $!"
-done
-for pid in $pids; do wait "$pid" || :; done
-
-passed=0 failed=
-for verdict in "$out"/*.verdict; do
-    cat "$verdict"
-    case $(head -n 1 "$verdict") in
-        *': ok') passed=$((passed + 1)) ;;
-        *': skipped'*) ;;
-        *) failed="$failed $(basename "$verdict" .verdict)" ;;
-    esac
-done
-if [ -n "$failed" ]; then
-    printf 'snapshot-compat: %d obsolete images refused, failed:%s\n' "$passed" "$failed"
-    exit 1
+check v1-linux timeout 60 "$linux_worker" restore --root / --user 4242:4242 "$snap"
+if [ -n "$windows_worker" ]; then
+    wine=$(command -v "${WINE:-wine}")
+    prefix=${WINEPREFIX:-$out/wineprefix}
+    windows_path() { printf 'Z:%s' "$1" | tr / '\\'; }
+    exe=$(windows_path "$(CDPATH= cd -- "$(dirname -- "$windows_worker")" && pwd)/${windows_worker##*/}")
+    check v1-windows timeout 300 env -i HOME="$HOME" PATH=/usr/bin:/bin WINEPREFIX="$prefix" WINEDEBUG=-all \
+        "$wine" "$exe" restore --root 'Z:\' --user 4242:4242 "$(windows_path "$snap")"
 fi
-printf 'snapshot-compat: %d obsolete images refused\n' "$passed"

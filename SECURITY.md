@@ -19,7 +19,7 @@ Run only **trusted programs, root filesystems, and snapshots** directly with the
 
 ### Snapshot inputs and storage
 
-A snapshot can contain guest memory, including credentials and other sensitive data. Restrict access to snapshots as you would to the running workload's data. Restore snapshots from trusted producers together with the expected root filesystem and mounts. Apply the same trust requirement to snapshots fetched over HTTP.
+Never commit captured snapshots or upload them as test artifacts. Use synthetic headers for format rejection tests. A snapshot can contain guest memory, including credentials and other sensitive data. Restrict access to snapshots as you would to the running workload's data. Restore snapshots from trusted producers together with the expected root filesystem and mounts. Apply the same trust requirement to snapshots fetched over HTTP.
 
 ### Out-of-Scope Threat Claims
 - Native guest-to-host isolation when the complete VMIA deployment runs without external confinement.

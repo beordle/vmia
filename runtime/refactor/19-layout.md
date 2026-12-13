@@ -172,7 +172,7 @@ cli/ ─► display/          （与上面互不引用）
 2. 共用编排进 `worker/common.c`，一次一个主题（快照恢复、实例和 egress）。有逻辑改动：四个 worker 改为调用同一函数。
 3. core 回答 timerfd、时钟、socket 区间、内核 socketpair 收发；删掉 worker 里对应的分支。
 
-**风险。** 第 2、3 步改变调用路径。Linux 和 Windows x64 有运行级检查（L、S、N、M、R），macOS 和 Windows ARM64 只有编译。快照恢复的改动影响黄金快照（检查 R），必须在 R 通过的前提下合并。
+**风险。** 第 2、3 步改变调用路径。Linux 和 Windows x64 有运行级检查（L、S、N、M、R），macOS 和 Windows ARM64 只有编译。快照恢复的改动影响旧格式拒绝测试（检查 R），必须在 R 通过的前提下合并。
 
 **规模。** 纯搬移约 1.5k 行；共用编排净减约 600 行；core 一侧约 +100、worker 一侧约 -300。共 8-10 个提交。
 
@@ -202,7 +202,7 @@ cli/ ─► display/          （与上面互不引用）
 
 **规则。** 第 1 节的表；`runtime/` 顶层只允许 `abi arch cli core display engine host tools worker`。
 
-**步骤。** 每个宿主一个提交，只搬不改：`git mv`，改 `#include "../` 的相对路径（三个目录里共 250 行），改 `sources.txt`、`check_build.sh` 的 `scenarios` 表和检查 B 的通配、`tests/*/run.sh`、`tests/linux/broker.c` 的 `#include`、`tests/migrate/run.sh`、`tools/wine_smoke.sh`、`tests/snapshot-compat/add.sh`、`tests/perf/bench.py`、`cli/runtime_locate.c`、`runtime/README.md`、`.github/workflows/runtime.yml` 里的路径，删 `check_layout` 里这个旧目录的规则。先 Linux（15 个文件，检查 L、R 跑得到），再 Windows（44 个，检查 C、D、W、S），最后 macOS（32 个，检查 B、G）。
+**步骤。** 每个宿主一个提交，只搬不改：`git mv`，改 `#include "../` 的相对路径（三个目录里共 250 行），改 `sources.txt`、`check_build.sh` 的 `scenarios` 表和检查 B 的通配、`tests/*/run.sh`、`tests/linux/broker.c` 的 `#include`、`tests/migrate/run.sh`、`tools/wine_smoke.sh`、`tests/snapshot-compat/run.sh`、`tests/perf/bench.py`、`cli/runtime_locate.c`、`runtime/README.md`、`.github/workflows/runtime.yml` 里的路径，删 `check_layout` 里这个旧目录的规则。先 Linux（15 个文件，检查 L、R 跑得到），再 Windows（44 个，检查 C、D、W、S），最后 macOS（32 个，检查 B、G）。
 
 **风险。**
 
@@ -286,7 +286,7 @@ target win32-host-tests:     core host-win32 abi-x86_64
 | `dist/vmia` | 与 `vmia` 逐字节相同 | `2a9b31f` |
 | `runtime/a.out` | 空文件，可执行位 | `8f262d3`（加检查 H 的提交，看来是编译时的副产物；`check_build.sh` 里现在已经没有检查 H） |
 
-`tests/snapshot-compat/*/snapshot.gz` 是黄金快照数据，不是产物，保留。
+`tests/snapshot-compat/` 只保留合成旧格式头的测试脚本，快照文件不入库。
 
 [00-baseline.md](00-baseline.md) 0.5 已经提出删除前两个，等仓库所有者确认。建议：三个都从版本库删除；`.gitignore` 加 `/vmia`、`/dist/`、`a.out`；根 `README.md` 说明用 `runtime/build_standalone_macos.sh` 产出 `dist/vmia`；`check_layout.sh` 第 5 条防止再次提交可执行文件。不重写历史（两个文件内容相同，历史里只多一个约 690 KB 的对象，代价小于改写所有分支）。**已做**（用户确认，第 5 节）。
 

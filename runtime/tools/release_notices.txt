@@ -4,3 +4,5 @@ runtime/third_party/softfloat3/COPYING.txt
 runtime/third_party/virglrenderer/COPYING
 runtime/third_party/xterm/LICENSE
 runtime/third_party/xterm/LICENSE-addon-fit
+LICENSES/virglrenderer.txt
+LICENSES/zig.txt

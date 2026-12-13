@@ -43,6 +43,10 @@ case "$target" in
         cp -pR "$build/ELFRuntimeWorker.app" "$stage/"
         ;;
     macos-rosetta-x86_64)
+        if [ -n "${VMIA_X86_COMPAT_UNICORN:-}" ]; then
+            echo 'Release archives cannot include the optional Unicorn backend' >&2
+            exit 2
+        fi
         sh "$tools/build_macos_rosetta.sh" "$stage/vmia"
         ;;
     windows-*)
@@ -53,7 +57,9 @@ case "$target" in
     wasm)
         sh "$tools/build_wasm.sh" "$build"
         sh "$tools/build_wasm.sh" "$build" --mt
-        cp -p "$build/vmia.wasm" "$build/vmia-mt.wasm" "$stage/"
+        for module in vmia.wasm vmia-mt.wasm; do
+            python3 "$tools/wasm_strip_debug.py" "$build/$module" "$stage/$module"
+        done
         ;;
 esac
 

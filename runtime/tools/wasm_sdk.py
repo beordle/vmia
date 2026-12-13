@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
+from collect_notices import web_notices
 from wasm_strip_debug import strip
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -71,6 +72,7 @@ def main():
         if args.sdk and json.loads((args.sdk / "package.json").read_text())["name"] != "@vmia/runtime":
             cli.error("--sdk must point to an installed @vmia/runtime package")
         stage(args.out, args.sdk or EMBED, args.sdk or args.build)
+        (args.out / "LICENSES.txt").write_text(web_notices(args.sdk), encoding="utf-8")
     else:
         pack(args.out, args.version)
 

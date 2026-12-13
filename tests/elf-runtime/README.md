@@ -25,7 +25,7 @@ python3 tests/elf-runtime/baseline.py work/platform-results \
   --markdown tests/elf-runtime/BASELINE.md
 ```
 
-旧报告可以用 `--record 平台 结果.json` 显式导入。动态链接使用 Alpine `loader.musl` 报告。`baseline_probe.py linux-snapshots` 把黄金快照套件结果收进 Linux worker 的同一张表。
+旧报告可以用 `--record 平台 结果.json` 显式导入。动态链接使用 Alpine `loader.musl` 报告。`baseline_probe.py linux-snapshots` 把旧格式快照拒绝测试结果收进 Linux worker 的同一张表。
 
 ### 原装 perf trace
 

@@ -2,7 +2,7 @@
 
 目的：把一个运行中的 guest 进程写成一个与宿主无关的文件，之后在同一台或另一台机器上的新 worker 里从停下的地方继续运行。guest 看不出自己被停过：寄存器、内存、打开的文件、信号状态、pid 和 tid、单调时钟都接得上。
 
-代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/task/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，`core/snapshot/snapshot.c` 的 `kernel_snapshot_take`/`kernel_snapshot_resume`（冻结、按顺序列出线程、写快照，两个 worker 共用），以及各 worker 里只管宿主原语的接线：Linux worker（`linux/worker.c` 的"Snapshots"一节）、Windows x64 影子 worker（`windows/worker.c` 的"Snapshots"一节、`windows/control.{h,c}` 的控制管道、`windows/host_file.c` 和 `windows/host_pipe.c` 的宿主文件种类）。线程寄存器在两个 worker 上都由 `x86_shadow_thread_restore`（`engine/shadow/x86_64.h`）装回，CPU 模型和指令集由 core 按 `KernelSnapshotRestore.translator`（`x86_isa_translator`）检查，再由 `x86_insn_policy_set_cpu` 装上。测试：`tests/core/test_snapshot.c`（流、节的版本、嵌套记录）、`tests/core/test_snapshot_process_table.c`（进程表一节：第 1 版往返，第 0 版的两种布局升级）、`tests/core/test_process_table.c`（进程表）、`tests/snapshot-compat`（黄金快照，check_build 的 R）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/migrate/run.sh`（Linux 和 Wine 下的 Windows 之间双向迁移，check_build 的 M）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
+代码：`core/snapshot.{h,c}`（流格式、保存和恢复的全部逻辑）、`core/clock.{h,c}`（guest 时钟）、`core/task/sys_signal.c` 的 `kernel_signal_stop_others`（与 `execve` 共用的停线程原语）和它之上的 `kernel_signal_freeze`、`kernel_signal_park`、`kernel_signal_thaw`（冻结）、`abi/*/signal_frame.c` 的 `context_encode`/`context_decode`（寄存器记录）、各文件对象的 `KernelFileOps.snapshot` 和各文件系统的 `KernelFsOps.snapshot`，`core/snapshot/snapshot.c` 的 `kernel_snapshot_take`/`kernel_snapshot_resume`（冻结、按顺序列出线程、写快照，两个 worker 共用），以及各 worker 里只管宿主原语的接线：Linux worker（`linux/worker.c` 的"Snapshots"一节）、Windows x64 影子 worker（`windows/worker.c` 的"Snapshots"一节、`windows/control.{h,c}` 的控制管道、`windows/host_file.c` 和 `windows/host_pipe.c` 的宿主文件种类）。线程寄存器在两个 worker 上都由 `x86_shadow_thread_restore`（`engine/shadow/x86_64.h`）装回，CPU 模型和指令集由 core 按 `KernelSnapshotRestore.translator`（`x86_isa_translator`）检查，再由 `x86_insn_policy_set_cpu` 装上。测试：`tests/core/test_snapshot.c`（流、节的版本、嵌套记录）、`tests/core/test_snapshot_process_table.c`（进程表一节：第 1 版往返，第 0 版的两种布局升级）、`tests/core/test_process_table.c`（进程表）、`tests/snapshot-compat`（旧格式拒绝测试，check_build 的 R）、`tests/linux/run.sh` 的快照部分（端到端，`tests/linux/snapshot.c`）、`tests/migrate/run.sh`（Linux 和 Wine 下的 Windows 之间双向迁移，check_build 的 M）、`tests/windows/test_thread_stop.c`（Windows 线程的冻结和放行）。
 
 ## 会话快照模型
 
@@ -20,7 +20,7 @@
 
 保存区分捕获完成、文件发布和源 worker 退出。发布失败时解冻原会话。替换模式先发布文件，再授权源 worker 退出。发布后如果退出授权的回复丢失，保留文件并报告交接未确认。自动恢复只能在源会话退出得到确认后放行。
 
-共享 `VMIASNAP` 流使用版本 2。[共享格式](../core/snapshot/session_format.c)在整组镜像中先写对象目录，再写成员。目录存打开描述、管道队列和 tmpfs backing。FD 槽继续引用进程内的打开描述编号，打开描述通过目录编号跨进程共享。管道两端保留各自的打开状态，引用同一个队列对象，排队字节只装入一次。首个成员按目录记录恢复 tmpfs，其他成员的共享映射按挂载名和 inode 找回 backing。临时保留的无名 inode 等全组准备好后再释放。进程表只保存一次。宿主句柄由恢复端重新创建或复制。旧流 reader 已移除，历史黄金夹具改用于验证旧镜像被拒绝。
+共享 `VMIASNAP` 流使用版本 2。[共享格式](../core/snapshot/session_format.c)在整组镜像中先写对象目录，再写成员。目录存打开描述、管道队列和 tmpfs backing。FD 槽继续引用进程内的打开描述编号，打开描述通过目录编号跨进程共享。管道两端保留各自的打开状态，引用同一个队列对象，排队字节只装入一次。首个成员按目录记录恢复 tmpfs，其他成员的共享映射按挂载名和 inode 找回 backing。临时保留的无名 inode 等全组准备好后再释放。进程表只保存一次。宿主句柄由恢复端重新创建或复制。旧流 reader 已移除，测试用合成的版本头验证旧镜像被拒绝。
 
 Windows x64 的恢复启动器从同一 broker 启动所有成员。每个 worker 通过正常入口准备寄存器、地址空间和 FD，然后等待同一个放行信号。按路径打开的文件由 core 检查文件类型、设备和 inode。即使文件内容相同，替换文件也会导致恢复在放行前失败。旧 worker 等待镜像发布成功后才退出。当前整组路径覆盖同宿主 Windows x64，跨进程共享匿名映射仅支持已有 tmpfs backing 的情况。详细验收见 [同宿主 CrossOver 回归](../../tests/elf-runtime/README.md#快照功能基线)。
 
@@ -507,13 +507,13 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
    - 宿主能不能运行某种 guest，只看它的页能否拼成 guest 的页（`guest_abi_check_host_page`：宿主页整除 guest 页，每个 guest 页由整数个宿主页组成，一起映射、取消和改权限）。所以快照能去的地方由 guest 决定：aarch64 guest（16K）在 4K 和 16K 的宿主上都能恢复；x86-64 guest（4K）在 16K 宿主（Apple Silicon）上不行。
    - 将来跨指令集翻译要在 16K 宿主上运行 x86-64 guest，必须在软件里给出 4 KiB 的语义（一个宿主页里权限不同的几个 guest 页由翻译器处理），而不是改 guest 的页大小。
    - 将来某个后端（例如虚拟化后端）能给同一指令集另一种页大小时，那是另一种 guest ABI：页大小照样写进 HEADER，恢复它的宿主给不出就拒绝。任何构建都不许在恢复时悄悄换页大小。
-6. **测试。** 黄金快照（下一节）由 check_build 的 R 检查。
+6. **测试。** check_build 的 R 项运行[旧格式拒绝测试](#旧格式拒绝测试)。
 
-改一节的格式时：在 `core/snapshot/snapshot.c` 的 `sections[]` 里升它的版本，读者保留旧版本的分支，`tests/core` 里加旧形式的读取测试，并用 `tests/snapshot-compat/add.sh` 加一个新构建写的黄金快照。改一种文件记录时同样升 `KernelSnapshotFileKind.version`。改容器层（前言、目录、块索引、编码）时同样加黄金快照，并在 `tests/core/test_snapshot_format.c` 里加旧形式的读取测试。
+改一节的格式时：在 `core/snapshot/snapshot.c` 的 `sections[]` 里升它的版本，读者保留旧版本的分支，`tests/core` 里加旧形式的读取测试，并为退役流版本添加合成的拒绝测试。改一种文件记录时同样升 `KernelSnapshotFileKind.version`。改容器层（前言、目录、块索引、编码）时同样加合成样本，并在 `tests/core/test_snapshot_format.c` 里加旧形式的读取测试。
 
 ## 迁移到格式 1 的原始草案
 
-本节保留原布局提案的工作量估算。当前的迁移以 [会话快照模型](#会话快照模型) 为准，历史黄金快照用于验证旧格式拒绝。
+本节保留原布局提案的工作量估算。当前的迁移以 [会话快照模型](#会话快照模型) 为准，原草案中的黄金快照已由合成版本头取代。
 
 **删掉。** 旧流的写者和读者（`core/snapshot/snapshot.c` 的流部分、`shared_run_end` 在流上向前看的做法改成在 REGIONS 的记录上看）；进程表第 0 版的两种内存布局和它们的升级（`core/snapshot/snapshot_process_table.c` 的表版本 2、3，`tests/core/test_snapshot_process_table.c` 的相应测试）；HEADER 第 0 版（固定 6 个特性字）；所有"末尾增长、旧记录没有就读作 0"的分支（REGION 的种类、PROCESS 的 vDSO 字段），在格式 1 里它们都是记录的必有字段；`tests/snapshot-compat` 的 11 个条目；`add.sh` 只为旧构建存在的选项（`--expect-user`、`--guest`、`--expected-by`）。进程表的升级规则（凭据取 `--user` 的）随表版本 2 一起删掉，`run.sh` 的 `--user 4242:4242` 保留：格式 1 的快照都带凭据，恢复后显示自己的身份，这仍然检查 worker 的 `--user` 不改变它们。
 
@@ -563,47 +563,32 @@ wine elfrun-engine-test.exe run --rootfs 'Z:\...\alpine.bin' --rootfs-upper 'Z:\
 7. **块的大小。** 256 KiB 是推测，取决于你们的存储的往返时间和典型的访问模式；格式允许 64 KiB 到 16 MiB，改它不需要新版本。
 8. **外部块和差量快照** 什么时候需要（多少个快照共用同一程序或根文件系统）？这决定要不要在 1.0 之后很快实现"内容寻址"的扩展点。
 
-## 黄金快照
+## 旧格式拒绝测试
 
-以下条目来自历史构建，供当前流格式的拒绝测试使用。
+旧的 11 份 Linux 和 Windows 样本都使用相同的 `VMIASNAP` 第 1 版流头。当前格式是第 2 版。
+`snapshot_session_read_source` 先读 32 字节，`snapshot_reader_init` 从前 16 字节识别魔数和版本。
+版本不支持时，在解析节和恢复进程之前返回 `-LINUX_ENOTSUP`。Linux worker 保留这个错误的含义，
+区分版本不支持和流损坏。
 
-`tests/snapshot-compat/` 里每个目录是一个条目，由某个构建的某个 worker 拍下的 `tests/linux/snapshot.c` guest：
+`tests/snapshot-compat/run.sh --linux W [--windows W] OUT` 在输出目录里合成 16 字节旧流头和
+16 字节节头，只包含固定常量。测试要求返回 125、报告格式不支持、guest 输出为空。
+检查 R 复用检查 M 构建的 worker。完整恢复与跨宿主迁移仍由当前版本的测试在运行时生成数据。
 
-- `manifest`：哪个提交（`commit`）、哪个 worker 写的（`writer`）、CPU 基线（`cpu`，总是 `x86-64-v2`）、guest 的模式和参数（`guest`），恢复要给的设置（`go`、`egress`、`dns`），以及由哪些 worker 恢复（`restore`）。
-- `snapshot.gz`：快照，gzip 压缩后约 45 KB。
-- `expected.out`：恢复后 guest 的标准输出，逐行。
+真实快照包含进程内存，可能留有凭据、环境变量及宿主路径。不要从真实运行环境采集快照入库。
+要增加拒绝用例，只在临时目录合成触发目标校验所需的最小数据；节版本变化用
+`tests/core/test_snapshot.c` 的流级测试覆盖。发行预检会检查源码树中的原始或 gzip 压缩快照。
 
-`tests/snapshot-compat/run.sh --linux W [--windows W] OUT` 用当前构建尝试恢复每个旧条目，要求返回 125、报告版本不支持、guest 输出为空。check_build 的 R 在 M 之后运行并复用 M 构建的 worker。
-
-条目：
-
-| 条目 | 写它的构建 | 写它的 worker | 进程表 |
-| --- | --- | --- | --- |
-| `27c2880-linux-counter`、`27c2880-linux-state` | 27c2880（0289191 之前） | Linux | 第 0 版，表版本 2 |
-| `27c2880-windows-counter` | 27c2880 | Wine 下的 Windows | 第 0 版，表版本 2 |
-| `f480f35-linux-counter` | f480f35 | Linux | 第 0 版，表版本 3 |
-| `f480f35-windows-state` | f480f35 | Wine 下的 Windows | 第 0 版，表版本 3 |
-| `0969e86-linux-counter`、`-linux-state`、`-linux-names` | 0969e86（第一个带版本的构建） | Linux | 第 1 版 |
-| `0969e86-windows-counter`、`-windows-state` | 0969e86 | Wine 下的 Windows | 第 1 版 |
-| `7198e11-linux-shm` | 7198e11（第一个带 TMPFS 节的构建） | Linux | 第 1 版；`/dev/shm` 的文件（TMPFS 节）、打开的 tmpfs 文件（文件种类 TMPFS）和 tmpfs 文件的共享映射（REGION 的 `REGION_TMPFS_FILE`） |
-
-所有条目都在 Linux worker 和 Wine 下的 Windows worker 上检查，共 22 次。
-
-**加一个条目**（发布时，以及改了某节或某种文件记录格式的提交里）：
+这项检查只代表当前工作树。准备提交后可用下面的命令检查暂存区的全部内容。
+准备公开时，另用完整克隆检查拟公开分支和每个标签的可达历史。把示例中的引用换成实际清单。
 
 ```sh
-# 当前树（runtime/ 要先提交）：建两个 worker，Linux 上拍
-ZIG=... WINEPREFIX=... sh tests/snapshot-compat/add.sh "$(git rev-parse --short HEAD)-linux-counter" counter 30
-# Windows worker 上拍
-sh tests/snapshot-compat/add.sh --writer windows "$(git rev-parse --short HEAD)-windows-state" state
-# 旧构建：在临时 worktree 里建好它的 worker 再交给 add.sh
-git worktree add --detach /tmp/old 27c2880
-sh /tmp/old/runtime/linux/build.sh /tmp/old-linux
-sh tests/snapshot-compat/add.sh --linux /tmp/old-linux/elfrun-linux --commit 27c2880 \
-    --expect-user "4242 4242" 27c2880-linux-counter counter 30
+python3 tests/release/check_snapshot_refs.py --index
+python3 tests/release/check_snapshot_refs.py --history refs/heads/main refs/tags/v1.0.0
 ```
 
-`add.sh` 用 `x86-64-v2` 跑 guest，等到 `count 10`（counter、names）或 `ready`（state、shm）时 `snapshot-exit`，再用同一构建的 worker 恢复一次得到 `expected.out`。选项：`--expect-user "UID GID"` 改写 `user` 一行（凭据之前的构建要给 `"4242 4242"`）；`--guest SOURCE` 用旧提交自己的 `tests/linux/snapshot.c`（旧构建做不到的模式，如 signalfd）；`--restore` 只让某些 worker 恢复；`--expected-by linux` 用同一构建的 Linux worker 得到 `expected.out`（修复 `windows/dir_fs.c` 的卷根问题之前的 Windows worker 恢复不了 cwd 为 `/` 的快照）。guest 按路径找的文件放在 `/tmp/vmia-snapshot-compat`，两边的 guest 路径相同（只用小写名字，见"Windows：宿主目录里的名字"）。条目只加不改：一个条目失败说明当前构建破坏了兼容，要修读者，不能重写条目。
+检查按 Git 对象去重，读取原始或 gzip 解压后的前 8 字节，只报告可疑对象的短 ID 和数量。
+历史模式拒绝浅克隆，缺失对象会导致检查失败。检查不改暂存区或历史，不验证凭据有效性，
+也不识别其他容器内嵌的快照。历史模式只在准备公开时单独运行，不在日常浅克隆 CI 中执行。
 
 ## aarch64
 
