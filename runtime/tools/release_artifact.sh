@@ -82,7 +82,8 @@ sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.gi
                 printf '%s\n\n' 'Keep `ELFRuntimeWorker.app` beside `vmia`.'
             fi
             printf '%s\n' 'From the extracted directory, run the following commands. The shell downloads Alpine on first use.' \
-                '' '```sh' './vmia --version' './vmia shell' '```'
+                '' '```sh' './vmia --version' './vmia shell -- cat /etc/alpine-release' './vmia shell' '```' \
+                '' 'Expect 3.21.3 on a fresh install. Type `exit` to return. Your home and installed packages persist across launches.'
             ;;
         linux-aarch64|macos-rosetta-x86_64)
             printf '%s\n' 'This preview archive is checked for contents and build metadata. Use a trusted Alpine root filesystem for the guest architecture.' \
@@ -111,7 +112,7 @@ sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.gi
     printf '\n%s\n\n' 'Use trusted programs, root filesystems, and snapshots. See the [security policy](SECURITY.md) for the trust model.'
     printf '%s\n\n' 'Check the archive against `SHA256SUMS.txt` from the same release. [BUILD-INFO](BUILD-INFO) records the version and commit.'
     printf '%s\n' '## Documentation' '' '- [Alpha release support](RELEASE_SUPPORT.md)' '- [Third-party notices](THIRD_PARTY_NOTICES.md)'
-    printf '%s\n' "- [Source README]($source_docs/README.md)" "- [Cookbook]($source_docs/docs/cookbook.md)" \
+    printf '%s\n' "- [Source README]($source_docs/README.md)" "- [Installation and offline setup]($source_docs/docs/install.md)" "- [Cookbook]($source_docs/docs/cookbook.md)" \
         "- [Capability matrix]($source_docs/tests/matrix/CAPABILITY_MATRIX.md)"
 } >"$stage/README.md"
 

@@ -38,6 +38,10 @@ def verify_docs(package, target, version, commit):
     if f"]({source_docs}README.md)" not in quick_start:
         raise RuntimeError("Quick Start must link to the source README at the release ref")
 
+    if f"]({source_docs}docs/install.md)" not in quick_start:
+        raise RuntimeError("Quick Start must link to installation and offline setup")
+    if target in GUEST and "./vmia shell -- cat /etc/alpine-release" not in quick_start:
+        raise RuntimeError("Native Quick Start needs a non-interactive first-run check")
     if target.startswith("windows-"):
         exe, = NATIVE[target]
         if f"double-click `{exe}`" not in quick_start or f".\\{exe} shell\n" not in quick_start or "pack_rootfs.py" in quick_start:

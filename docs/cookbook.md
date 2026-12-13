@@ -1,5 +1,7 @@
 # VMIA Cookbook & Recipes
 
+For a first run from a release archive, start with [Install VMIA](install.md).
+
 Practical commands for building, snapshotting, debugging, and deploying VMIA across hosts. The native recipes use trusted programs, root filesystems, and snapshots. See the [security model](../SECURITY.md) for deployment boundaries.
 
 ---

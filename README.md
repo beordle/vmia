@@ -2,7 +2,7 @@
 
 VMIA runs supported Linux ELF programs in user space without root or a container runtime. It can save a running workload to a local checkpoint and resume it later.
 
-**Get VMIA Alpha** from the [download index](https://wisp.me/downloads/) or [GitHub Releases](https://github.com/beordle/vmia/releases). Extract the archive for your host and follow the Quick Start inside it.
+**Get VMIA Alpha** from the [download index](https://wisp.me/downloads/) or [GitHub Releases](https://github.com/beordle/vmia/releases). Choose your archive and verify the download with the [installation guide](docs/install.md).
 
 **Release-tested** on Linux x86-64 and Apple Silicon macOS with matching Linux guests, using Shadow for ELF execution, checkpoint and restore. Linux AArch64, macOS Rosetta, Windows x64 and ARM64, and WebAssembly archives are previews. See [Alpha release support](RELEASE_SUPPORT.md) for what each archive is checked for.
 
@@ -41,32 +41,19 @@ Apple HV (M:N)       (VEH lazy pager)           MT (SAB) / no-COOP    (8 MiB PSR
 
 ## Quick Start
 
-### 1. Get a native CLI
+### 1. Run your first Linux command
 
-**Windows x64 preview** — Extract `vmia-windows-x86_64.zip` from the [downloads](https://wisp.me/downloads/) and double-click `vmia.exe`. The first launch downloads and verifies Alpine. In the Linux shell, run `echo hello > /root/note` and then `exit`. Open PowerShell in the extracted folder to read it back and reopen the shell.
+Download the archive for your **host** and extract it. Open a terminal in the extracted folder. Keep the macOS worker bundle next to `vmia`. No administrator privileges are required.
 
-```powershell
-.\vmia.exe shell -- cat /root/note
-.\vmia.exe shell
-```
+| Host | Archive | Check the Alpine version | Start a shell |
+| --- | --- | --- | --- |
+| Windows x64 (preview) | `vmia-windows-x86_64.zip` | `.\vmia.exe shell -- cat /etc/alpine-release` | Double-click `vmia.exe` or run `.\vmia.exe shell` |
+| Linux x86-64 | `vmia-linux-x86_64.tar.gz` | `./vmia shell -- cat /etc/alpine-release` | `./vmia shell` |
+| Apple Silicon macOS | `vmia-macos-arm64.tar.gz` | `./vmia shell -- cat /etc/alpine-release` | `./vmia shell` |
 
-Your home and installed packages persist under `%LOCALAPPDATA%\VMIA`. See the [Windows guide](docs/cookbook.md#windows-x64-with-the-default-appcontainer) for terminal shortcuts and sharing a project folder.
+The first command downloads and verifies Alpine. Expect `3.21.3` with the bundled default. Inside the shell, run `top`, press `q` to return, then type `exit`. VMIA keeps your home directory and installed packages between launches.
 
-On Linux x86-64 or Apple Silicon macOS, extract the matching [Alpha archive](https://wisp.me/downloads/) and change into the directory containing `vmia`. Keep the macOS worker bundle beside the executable.
-
-To build from a repository checkout on Apple Silicon, install the Xcode Command Line Tools and run this block from the checkout.
-
-```sh
-sh runtime/tools/build_macos.sh /tmp/vmia && export VMIA_BIN=/tmp/vmia/vmia
-```
-
-On Linux x86-64, put Zig 0.15.2 on `PATH` and run the Linux build from the checkout.
-
-```sh
-sh runtime/tools/build_linux.sh /tmp/vmia && export VMIA_BIN=/tmp/vmia/vmia
-```
-
-Run `"${VMIA_BIN:-./vmia}" shell` for an interactive Alpine shell.
+See [checksums, offline setup and troubleshooting](docs/install.md), [sharing a Windows project](docs/cookbook.md#work-with-a-windows-project) or [building from source](docs/cookbook.md#1-build-for-every-host). For a local build, set `VMIA_BIN` to the absolute path of your executable before running the demo.
 
 ### 2. Checkpoint and resume a live counter
 
