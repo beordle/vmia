@@ -731,7 +731,6 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             else
                 table->self = restore.required_pid;
         }
-        fprintf(stderr, "handoff step decode %lld\n", (long long)host_clock_monotonic_ns());
         if (!error) error = kernel_snapshot_restore_source(&restore, grouped ? &member_src : src);
         if (!error && lazy && win32_snapshot_lazy_start(lazy_host, lazy, pcsrc ? 1 : 0) < 0)
             error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EAGAIN,
@@ -761,7 +760,6 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
             snprintf(message, capacity, "cannot restore the snapshot: %s", restore.message);
             return message;
         }
-        fprintf(stderr, "handoff step done %lld\n", (long long)host_clock_monotonic_ns());
         image->brk_start = restore.brk_start;
         image->brk = restore.brk;
         const GuestRegion *stack = &image->memory.stack;
@@ -805,7 +803,6 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
         }
         table->self = restore.required_pid;
     }
-    fprintf(stderr, "handoff step decode %lld\n", (long long)host_clock_monotonic_ns());
     int error = kernel_snapshot_restore(&restore, member_image.data, member_image.size);
     if (!error && !threads->count)
         error = kernel_snapshot_fail(restore.message, sizeof(restore.message), -LINUX_EINVAL, "the snapshot has no thread");
@@ -822,7 +819,6 @@ const char *windows_snapshot_restore_member(HANDLE file, const char *restore_url
         snprintf(message, capacity, "cannot restore the snapshot: %s", restore.message);
         return message;
     }
-    fprintf(stderr, "handoff step done %lld\n", (long long)host_clock_monotonic_ns());
     image->brk_start = restore.brk_start;
     image->brk = restore.brk;
     const GuestRegion *stack = &image->memory.stack;
