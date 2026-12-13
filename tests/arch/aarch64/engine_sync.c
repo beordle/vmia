@@ -10,8 +10,8 @@
 // - another thread calling a function that one thread patches, on the trusted page and on a page
 //   still watched: it only ever runs a value that was written, and sees the last;
 // - a guest that never says (no IC IVAU): its page stays watched, every patch faults and is seen;
-// - the way back: on the trusted page, code changed without a word is found at the next word for
-//   the page (the audit) and the page is watched again, for good.
+// - the way back: on the trusted page, code changed without a word that the engine still keeps is
+//   found at the next word for the page (the audit) and the page is watched again, for good.
 //
 // Prints what each phase cost the host: write faults, protection changes, translations.
 
@@ -162,10 +162,25 @@ int main(void) {
     // The way back: F changed without a word on its trusted page. Whatever F runs meanwhile (the
     // old code may, as on hardware), once the guest names other code of the page and the page is
     // due for an audit, the change is found, the page is watched again, and F is the new one.
-    run(&main_thread, (uintptr_t)code + PATCH_SILENT, movz_w0(7), f, 0, 0);
-    usleep((useconds_t)(2 * SHADOW_WATCH_AUDIT_NS / 1000));
-    CHECK_EQ(run(&main_thread, (uintptr_t)code + SAY_ONLY, 0, f, (uintptr_t)code + F_OTHER_LINE, 0), 7);
+    // The audit checks the code the engine keeps (watch.h, "Trust"), and the engine may drop F's
+    // at any lookup or way out, with the sparse bank it is in (aarch64.c, retire_sparse_banks):
+    // then the change has nothing to be found in, F is translated anew from its new bytes, and the
+    // page stays trusted. How the threads of the races above filled the banks decides whether that
+    // happens, so the test runs F first (kept, or translated again) and tries again, a few times,
+    // until a change is found; every word still makes F the new one.
+    enum { WAY_BACK_TRIES = 8 };
+    unsigned current = 1000 + ROUNDS, tries = 0;
+    while (tries < WAY_BACK_TRIES && !counts().distrusts) {
+        unsigned value = 7 + tries++;
+        CHECK_EQ(run(&main_thread, (uintptr_t)code + CALLER, 0, f, current, current), current);
+        uint64_t ran = run(&main_thread, (uintptr_t)code + PATCH_SILENT, movz_w0(value), f, 0, 0);
+        CHECK(ran == current || ran == value);
+        usleep((useconds_t)(2 * SHADOW_WATCH_AUDIT_NS / 1000));
+        CHECK_EQ(run(&main_thread, (uintptr_t)code + SAY_ONLY, 0, f, (uintptr_t)code + F_OTHER_LINE, 0), value);
+        current = value;
+    }
     CHECK_EQ(counts().distrusts, 1);
+    printf("%-34s %u tries\n", "way back, found", tries);
     before = counts();
     for (unsigned value = 1; value <= ROUNDS; ++value)
         CHECK_EQ(run(&main_thread, (uintptr_t)code + PATCH_SILENT, movz_w0(value), f, 0, 0), value);
