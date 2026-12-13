@@ -201,6 +201,20 @@ gh workflow run release-preflight.yml --ref BRANCH -f live_handoff=true -f hando
 
 The Linux job prints three `node bytes` JSON records per successful Node.js round trip. Compare `snapshot` with `encoded` for each direction using the shared pack. The third record models the same return snapshot with the outbound snapshot also available. Each reconstruction must match every byte of the original. The offline check measures potential additional reuse after the native pack references have been written. See the controller timings for the live transfer sizes. The encoded size includes references, residual data and metadata. The `files` counts are decoded page bytes credited to the first exact match in the pack. They cannot be subtracted from the compressed snapshot size.
 
+### Testing large working sets and development tools
+
+Run the workload suite on the paired runners. Both use the same pinned Alpine pack with Git, Python, Node.js and the repository's web sources.
+
+```sh
+gh workflow run release-preflight.yml --ref BRANCH -f live_handoff=true -f handoff_workloads=true
+```
+
+Each workload starts in a fresh workspace. It runs once in each direction of the eager/lazy pairing. The Linux runner first produces native reference output. A guest reports progress while waiting for migration. Only after the target starts producing output does its agent create the next stage marker via `vmia exec`. The test compares all three stages against Linux, verifies continuous ticks and checks both grants and source exits.
+
+The [memory test](../tests/matrix/live_memory.c) fills 32 and 128 MiB with pseudorandom data and 1 GiB with a repeated word unique to each page. It verifies every byte on Windows, rewrites one page per MiB and verifies the modified image on Linux. Above the 64 MiB encoded snapshot limit the return path sends the entire snapshot. Size the runners for both working memory and temporary snapshots.
+
+The [Python test](../tests/matrix/live_project.py) builds an ELFROOT3 image with the project's packer and commits the inputs and output with Git. It checks the entire history, pack digest, clean working tree and Git object database. The [Node.js test](../tests/matrix/live_build.mjs) rebuilds compressed web assets using the project's in-memory blob cache. It checks incremental cache hits, output files and decompressed bytes. The Node.js process also continuously compresses and verifies the combined sources while migration is requested. Git and Python migrate between commits with the parent interpreter, an open journal and a waitable child exit status still live. Combine the flag with `handoff_soak=true` to run the 100 round trips and the regular checks before these workloads.
+
 ### Stressing a single writer for 100 round trips
 
 Use a trusted ref with the following workflow inputs. The first command runs on one self-hosted Linux runner with separate instance directories. The second runs on the private pair described above, then runs the regular live suite.
