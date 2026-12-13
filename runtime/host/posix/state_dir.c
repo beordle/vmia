@@ -17,6 +17,9 @@
 #include <time.h>
 #include <unistd.h>
 
+int instance_stderr_terminal(void) { return isatty(STDERR_FILENO); }
+void instance_delay_seconds(unsigned seconds) { sleep(seconds); }
+
 // ~/.vmia: where a POSIX host's user keeps state, as a fact of the host (HOME), not a setting.
 const char *instance_default_state_dir(char *buffer, size_t size) {
     const char *home = getenv("HOME");

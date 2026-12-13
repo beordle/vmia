@@ -188,7 +188,15 @@ typedef struct {
     unsigned char *buffer;
     unsigned char *pending;
     size_t pending_size;
+    int retryable;
 } Exchange;
+
+static int transient_response(const HttpReader *reader) {
+    int status = http_reader_status(reader);
+    // Do not retry earlier than a server's requested delay.
+    return (status == 408 || status == 500 || status == 502 || status == 503 || status == 504) &&
+           !http_reader_field(reader, "Retry-After");
+}
 
 static void exchange_end(Exchange *exchange) {
     http_reader_free(exchange->reader);
@@ -231,11 +239,13 @@ static int open_tunnel(Exchange *exchange, const Url *proxy, const Url *url, cha
     char why[256];
     int sent = send_all(exchange->socket, request, (size_t)length, why, sizeof(why));
     memset(request, 0, sizeof(request));
+    if (sent) exchange->retryable = 1;
     if (sent) return fail(message, capacity, "the proxy %s: %s", proxy->host, why);
     exchange->reader = http_reader_new(HTTP_FOR_CONNECT, NULL);
     if (!exchange->reader) return fail(message, capacity, "out of memory");
     while (!http_reader_complete(exchange->reader)) {
         long got = fetch_socket_receive(exchange->socket, exchange->buffer, RECEIVE_BYTES, why, sizeof(why));
+        if (got <= 0) exchange->retryable = 1;
         if (got < 0) return fail(message, capacity, "the proxy %s: %s", proxy->host, why);
         if (!got) {
             int status = http_reader_close(exchange->reader);
@@ -254,6 +264,7 @@ static int open_tunnel(Exchange *exchange, const Url *proxy, const Url *url, cha
         }
     }
     int status = http_reader_status(exchange->reader);
+    exchange->retryable = transient_response(exchange->reader);
     if (status == 407) return fail(message, capacity, "the proxy %s asks for credentials (407): put them in its URL", proxy->host);
     if (status < 200 || status >= 300)
         return fail(message, capacity, "the proxy %s refused a tunnel to %s (%d)", proxy->host, authority, status);
@@ -288,7 +299,7 @@ static int send_all_plain(FetchSocket *sock, const void *data, size_t size, char
 
 // Requests `url` once. 0: 2xx body written; 1: redirected to `location`; 2: 401 challenge in `resp`; -1: failed.
 static int request_once(TlsClient *client, const FetchSettings *settings, const Url *url,
-                        const char *accept, const char *authorization, LimitedSink *body,
+                        const FetchHeaders *headers, const char *authorization, LimitedSink *body,
                         FetchResponse *resp, char *location, size_t location_capacity,
                         char *message, size_t capacity) {
     Exchange exchange = {0};
@@ -306,12 +317,14 @@ static int request_once(TlsClient *client, const FetchSettings *settings, const 
     exchange.socket = fetch_socket_connect(proxied ? proxy->host : url->host, proxied ? proxy->port : url->port, why,
                                            sizeof(why));
     if (!exchange.socket) {
+        exchange.retryable = 1;
         fail(message, capacity, "%s%s: %s", proxied ? "the proxy " : "", proxied ? proxy->host : url->host, why);
         goto done;
     }
     if (proxied && open_tunnel(&exchange, proxy, url, message, capacity)) goto done;
     if (is_https) {
-        exchange.tls = tls_connect(client, exchange.socket, exchange.pending, exchange.pending_size, url->host, why, sizeof(why));
+        exchange.tls = tls_connect(client, exchange.socket, exchange.pending, exchange.pending_size, url->host,
+                                   &exchange.retryable, why, sizeof(why));
         if (!exchange.tls) {
             fail(message, capacity, "%s: %s", url->host, why);
             goto done;
@@ -319,6 +332,7 @@ static int request_once(TlsClient *client, const FetchSettings *settings, const 
     }
     char authority[URL_HOST_MAX + 16];
     url_authority(url, 0, authority, sizeof(authority));
+    const char *accept = headers ? headers->accept : NULL;
     const char *acc = (accept && *accept) ? accept : "*/*";
     size_t extra = strlen(acc) + (authorization ? strlen(authorization) + 32 : 0);
     size_t req_cap = URL_TARGET_MAX + sizeof(authority) + extra + 256;
@@ -343,6 +357,7 @@ static int request_once(TlsClient *client, const FetchSettings *settings, const 
                         : send_all_plain(exchange.socket, request, (size_t)length, why, sizeof(why));
     free(request);
     if (sent) {
+        exchange.retryable = 1;
         fail(message, capacity, "%s: %s", url->host, why);
         goto done;
     }
@@ -356,28 +371,34 @@ static int request_once(TlsClient *client, const FetchSettings *settings, const 
         long got = is_https ? tls_receive(exchange.tls, exchange.buffer, RECEIVE_BYTES, why, sizeof(why))
                             : fetch_socket_receive(exchange.socket, exchange.buffer, RECEIVE_BYTES, why, sizeof(why));
         if (got < 0) {
+            exchange.retryable = 1;
             fail(message, capacity, "%s: %s", url->host, why);
             goto done;
         }
         if (!got) {
             if (http_reader_close(exchange.reader)) {
+                exchange.retryable = 1;
                 fail(message, capacity, "%s: %s", url->host, http_reader_error(exchange.reader));
                 goto done;
             }
             // The body ran to the connection's end: only TLS's close_notify says it was the end.
             if (is_https && !tls_closed_cleanly(exchange.tls)) {
+                exchange.retryable = 1;
                 fail(message, capacity, "%s: the connection ended without TLS's close_notify: the body may be cut short",
                      url->host);
                 goto done;
             }
             break;
         }
+        uint64_t previous = body->written;
         if (http_reader_feed(exchange.reader, exchange.buffer, (size_t)got) < 0) {
             if (body->over)
                 fail(message, capacity, "%s: the body is larger than %llu bytes", url->host, (unsigned long long)body->limit);
             else fail(message, capacity, "%s: %s", url->host, http_reader_error(exchange.reader));
             goto done;
         }
+        if (body->written != previous && headers && headers->progress)
+            headers->progress(body->sink->context, body->written, http_reader_length(exchange.reader));
         int status = http_reader_status(exchange.reader);
         if (http_reader_headers_complete(exchange.reader) && (status < 200 || status >= 300)) break;
     }
@@ -399,9 +420,11 @@ static int request_once(TlsClient *client, const FetchSettings *settings, const 
             fail(message, capacity, "%s: the Location is too long", url->host);
         else result = 1;
     } else {
+        exchange.retryable = transient_response(exchange.reader);
         fail(message, capacity, "%s answered %d", url->host, status);
     }
 done:
+    if (resp) resp->retryable = exchange.retryable;
     exchange_end(&exchange);
     free(proxy);
     return result;
@@ -414,6 +437,7 @@ int fetch_url_ex(const FetchSettings *settings, const char *url_text, const Fetc
     TlsClient *client = NULL;
     int result = -1;
     char why[512];
+    if (resp) *resp = (FetchResponse){0};
     int allow_http = headers && headers->allow_http;
     if (!url || !next || !location) {
         fail(message, capacity, "out of memory");
@@ -438,7 +462,7 @@ int fetch_url_ex(const FetchSettings *settings, const char *url_text, const Fetc
         const char *auth = (headers && headers->authorization && !strcmp(url->host, initial_host))
                                ? headers->authorization
                                : NULL;
-        int status = request_once(client, settings, url, headers ? headers->accept : NULL, auth,
+        int status = request_once(client, settings, url, headers, auth,
                                   &body, resp, location, HTTP_LINE_MAX, message, capacity);
         if (status <= 0) {
             result = status;
@@ -561,7 +585,7 @@ static int range_once(TlsClient *client, const FetchSettings *settings, const Ur
     if (proxied && open_tunnel(&exchange, proxy, url, message, capacity)) goto done;
     if (is_https) {
         exchange.tls = tls_connect(client, exchange.socket, exchange.pending, exchange.pending_size,
-                                   url->host, why, sizeof(why));
+                                   url->host, NULL, why, sizeof(why));
         if (!exchange.tls) {
             fail(message, capacity, "%s: %s", url->host, why);
             goto done;
@@ -796,7 +820,7 @@ static int session_connect(FetchRangeSession *s, char *message, size_t capacity)
                 return -1;
             }
         }
-        ex.tls = tls_connect(s->client, ex.socket, ex.pending, ex.pending_size, s->url.host, why, sizeof(why));
+        ex.tls = tls_connect(s->client, ex.socket, ex.pending, ex.pending_size, s->url.host, NULL, why, sizeof(why));
         free(ex.pending);
         if (!ex.tls) {
             fetch_socket_close(ex.socket);

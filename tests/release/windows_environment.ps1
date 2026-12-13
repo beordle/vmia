@@ -5,6 +5,31 @@ $vmia = Join-Path $PSScriptRoot 'vmia-windows-x86_64/vmia.exe'
 $folder = 'VMIA ' + [char]0x4e2d + [char]0x6587 + ' ' + [guid]::NewGuid().ToString('N')
 Set-Location $PSScriptRoot
 $env:VMIA_HOME = Join-Path $PSScriptRoot $folder
+# Exercise a real refused connection without touching the runner network.
+# Reserve an unused loopback port without listening on it. Only this child
+# uses the test proxy. A fresh launch must work in the same state directory.
+$offline = [Net.Sockets.Socket]::new('InterNetwork', 'Stream', 'Tcp')
+try {
+    $offline.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+    $info = [Diagnostics.ProcessStartInfo]::new($vmia, 'shell -- true')
+    $info.UseShellExecute = $false
+    $info.RedirectStandardError = $true
+    $info.RedirectStandardOutput = $true
+    $info.EnvironmentVariables['HTTPS_PROXY'] = "http://127.0.0.1:$($offline.LocalEndPoint.Port)"
+    $info.EnvironmentVariables['NO_PROXY'] = ''
+    $child = [Diagnostics.Process]::Start($info)
+    if (!$child.WaitForExit(30000)) { $child.Kill(); throw 'Retry limit exceeded' }
+    $log = $child.StandardError.ReadToEnd()
+    if ($child.ExitCode -ne 125 -or $child.StandardOutput.ReadToEnd() -or
+        [regex]::Matches($log, 'retrying in').Count -ne 2 -or $log -notmatch 'attempt 3/3' -or
+        (Test-Path (Join-Path $env:VMIA_HOME 'images/default/rootfs')) -or
+        @(Get-ChildItem (Join-Path $env:VMIA_HOME 'cache/downloads') -Force).Count) {
+        throw "Offline setup did not stop cleanly ($log)"
+    }
+    Write-Output 'Offline retries bounded, no partial files or stdout'
+} finally {
+    $offline.Dispose()
+}
 Write-Output 'First shell in an empty VMIA_HOME with spaces and non-ASCII characters'
 .\terminal.exe first
 if ($LASTEXITCODE) { throw 'No-argument launch failed' }

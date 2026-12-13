@@ -202,7 +202,7 @@ static int verify_with_host(TlsConnection *connection, const char *host, char *m
 }
 
 TlsConnection *tls_connect(TlsClient *client, FetchSocket *socket, const void *pending, size_t pending_size,
-                           const char *host, char *message, size_t capacity) {
+                           const char *host, int *retryable, char *message, size_t capacity) {
     TlsConnection *connection = calloc(1, sizeof(*connection));
     if (!connection || (pending_size && !(connection->pending = malloc(pending_size)))) {
         free(connection);
@@ -234,6 +234,7 @@ TlsConnection *tls_connect(TlsClient *client, FetchSocket *socket, const void *p
         return NULL;
     }
     if (status) {
+        if (retryable) *retryable = connection->transport_failed || status == MBEDTLS_ERR_SSL_CONN_EOF;
         say_failure(connection, message, capacity, "the TLS handshake failed", status);
         tls_close(connection);
         return NULL;

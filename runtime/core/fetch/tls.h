@@ -30,7 +30,7 @@ typedef struct TlsConnection TlsConnection;
 // server's (after a proxy's answer to CONNECT). NULL, with why in `message`, when the handshake
 // fails or the server is not trusted.
 TlsConnection *tls_connect(TlsClient *client, FetchSocket *socket, const void *pending, size_t pending_size,
-                           const char *host, char *message, size_t capacity);
+                           const char *host, int *retryable, char *message, size_t capacity);
 
 // Sends all `size` bytes: 0, or -1 with why in `message`.
 int tls_send(TlsConnection *connection, const void *data, size_t size, char *message, size_t capacity);

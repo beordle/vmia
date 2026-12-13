@@ -168,12 +168,15 @@ static int fullscreen(const char *app) {
     start(&sh, command);
     expect(&sh, "#");
     send_keys(&sh, "before=$(stty -g); echo terminal=$TERM\r");
+    expect(&sh, "terminal=xterm-256color");
     if (!strcmp(app, "vim")) {
         send_keys(&sh, "echo VIM_''SEED > v.txt; vim v.txt && echo vim''done\r");
         expect(&sh, "VIM_SEED");
+        // Let Vim redraw the dimensions on SIGWINCH instead of racing a
+        // one-shot query against the console's asynchronous resize.
+        send_keys(&sh, ":set laststatus=2 statusline=%{&columns}by%{&lines}\r");
+        expect(&sh, "91by27");
         if (FAILED(ResizePseudoConsole(sh.console, (COORD){104, 32}))) fail("resize vim");
-        // vim must have seen SIGWINCH before it can satisfy this expression.
-        send_keys(&sh, ":echo &columns . 'by' . &lines\r");
         expect(&sh, "104by32");
         send_keys(&sh, "A-saved\033:wq\r");
         expect(&sh, "vimdone");
@@ -232,7 +235,9 @@ int main(int argc, char **argv) {
             Session sh = {0};
             wchar_t command[] = L".\\terminal.exe bare";
             start(&sh, command);
-            expect_within(&sh, "#", 75000);
+            expect_within(&sh, "downloading Alpine", 75000);
+            expect_within(&sh, "verifying SHA-256", 75000);
+            expect(&sh, "#");
             send_keys(&sh, "echo version=$(cat /etc/alpine-release)\r");
             expect(&sh, "version=3.21.3");
             send_keys(&sh, "echo home-ok > /root/vmia-note && echo saved''note\r");

@@ -83,6 +83,10 @@ int instance_list_devices(void);
 // `buffer`, or NULL when the host has no place for it.
 const char *instance_default_state_dir(char *buffer, size_t size);
 
+// Console output and backoff for installing the default environment.
+int instance_stderr_terminal(void);
+void instance_delay_seconds(unsigned seconds);
+
 // The state directory's files (refactor/31-cli.md, section 6.1): what the command line needs of
 // the host to keep the default environment of `vmia shell` under $VMIA_HOME. Each but the first returns 0, or
 // INSTANCE_FAILED with why on stderr.

@@ -597,15 +597,21 @@ static void close_request(Request *request) {
 // The caller's environment as "NAME=VALUE" strings in UTF-8, ended by NULL: without the entries
 // whose names start with "=" (the current directories of the Windows drives), and without those
 // that have no UTF-8 form. NULL when memory runs out.
-static char **caller_environment(void) {
+// Windows consoles normally supply no TERM. Our interactive bridge enables
+// VT sequences. Supply that capability only for a PTY, before explicit -e.
+static char **caller_environment(bool tty) {
     wchar_t *block = GetEnvironmentStringsW();
     if (!block) return NULL;
     size_t count = 0;
     for (const wchar_t *entry = block; *entry; entry += wcslen(entry) + 1) ++count;
-    char **environment = calloc(count + 1, sizeof(*environment));
+    char **environment = calloc(count + 1 + tty, sizeof(*environment));
     size_t used = 0;
-    for (const wchar_t *entry = block; environment && *entry; entry += wcslen(entry) + 1)
-        if (entry[0] != L'=' && (environment[used] = windows_utf8_from_wide(entry))) ++used;
+    for (const wchar_t *entry = block; environment && *entry; entry += wcslen(entry) + 1) {
+        if (entry[0] == L'=' || !(environment[used] = windows_utf8_from_wide(entry))) continue;
+        if (!strncmp(environment[used], "TERM=", 5)) tty = false;
+        ++used;
+    }
+    if (environment && tty) environment[used] = windows_utf8_from_wide(L"TERM=xterm-256color");
     FreeEnvironmentStringsW(block);
     return environment;
 }
@@ -781,7 +787,7 @@ static int read_spec(const RunSpec *spec, Request *request) {
             return fail("cannot open the snapshot %s (0x%lx)", spec->restore, GetLastError());
         }
     } else {
-        if (!(request->caller = caller_environment()) ||
+        if (!(request->caller = caller_environment(spec->tty)) ||
             run_spec_environment(spec, request->caller, &request->environment))
             return fail("out of memory");
         worker->start.argv = spec->argv;
@@ -994,7 +1000,7 @@ int instance_list(const char *state_dir, void (*each)(void *context, const Insta
 // (windows_control_exec). The environment is made here, from the caller's in UTF-8, as
 // instance_run makes the first process's.
 int instance_exec(const char *state_dir, const char *name, const RunSpec *spec) {
-    char **caller = caller_environment();
+    char **caller = caller_environment(spec->tty);
     RunStrings environment = {0};
     if (!caller || run_spec_environment(spec, caller, &environment)) {
         for (char **entry = caller; entry && *entry; ++entry) free(*entry);

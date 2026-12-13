@@ -11,6 +11,13 @@
 #include <stdlib.h>
 #include <wchar.h>
 
+int instance_stderr_terminal(void) {
+    DWORD mode;
+    return GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode) != 0;
+}
+
+void instance_delay_seconds(unsigned seconds) { Sleep(seconds * 1000); }
+
 InstancePathKind instance_path_kind(const char *path) {
     wchar_t *wide = windows_wide_from_utf8(path);
     DWORD attributes = wide ? GetFileAttributesW(wide) : INVALID_FILE_ATTRIBUTES;
