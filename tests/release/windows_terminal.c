@@ -111,9 +111,12 @@ static void editing(Session *s) {
     expect(s, "ed-okit");
     send_keys(s, "echo bad\025echo good''line\r");
     expect(s, "goodline");
-    send_keys(s, "echo interrupt''ible; sleep 30\r");
+    // Let the foreground child signal readiness. Sending the next line
+    // before ash has regained the terminal can lose it to a queue flush.
+    send_keys(s, "PS1=NEXT''PROMPT; sh -c 'echo inter\"\"ruptible; sleep 30'\r");
     expect(s, "interruptible");
     send_keys(s, "\003");
+    expect(s, "NEXTPROMPT");
     send_keys(s, "echo shell''alive\r");
     expect(s, "shellalive");
 }
