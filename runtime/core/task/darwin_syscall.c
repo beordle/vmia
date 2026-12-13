@@ -10608,6 +10608,34 @@ static int darwin_iokit_port_mod_refs(KernelTask *task, const DarwinHost *darwin
     return darwin_port_mod_refs(state, darwin, args);
 }
 
+enum { PSYNCH_FIRST_FIT = 0x80, PSYNCH_FAIR_SHARE = 0x40 };
+
+static unsigned darwin_mutex_policy(uint64_t flags) {
+    enum { SHARED = 0x10, POLICY_MASK = 0x1c0 };
+    unsigned policy = (unsigned)flags & POLICY_MASK;
+    if ((flags & SHARED) || (policy != PSYNCH_FIRST_FIT && policy != PSYNCH_FAIR_SHARE)) return 0;
+    return policy;
+}
+
+// The ABI lock protects the queues. Check the mapping of both words under
+// one MM read lock before taking the ABI lock. The queues only use addresses
+// as keys and never dereference them while dropping a mutex or going to sleep.
+static int darwin_psynch_word(const GuestMemory *memory, uint64_t address) {
+    return address && guest_memory_prefix(memory, (GuestAddress){address}, 8, GUEST_READ | GUEST_WRITE) == 8;
+}
+
+static int darwin_psynch_validate(KernelTask *task, const DarwinHost *darwin, int64_t number, const uint64_t args[8]) {
+    if ((number == 301 || number == 302) && !darwin_mutex_policy(args[4])) return -LINUX_EOPNOTSUPP;
+    if ((number == 301 || number == 302 || number == 305) &&
+        (!darwin->unlock_before_wait || !darwin->lock_after_wait)) return -LINUX_EOPNOTSUPP;
+    const GuestMemory *memory = task->process->memory;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int valid = darwin_psynch_word(memory, args[0]) &&
+                (number != 305 || !args[3] || darwin_psynch_word(memory, args[3]));
+    kernel_lock_release(task);
+    return valid ? 0 : -LINUX_EFAULT;
+}
+
 typedef struct DarwinMutexWait {
     struct DarwinMutexWait *next;
     KernelThreadBlocker blocker;
@@ -10615,13 +10643,10 @@ typedef struct DarwinMutexWait {
 } DarwinMutexWait;
 
 static int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8], int drop) {
-    enum { SHARED = 0x10, POLICY_MASK = 0x1c0, FIRST_FIT = 0x80, FAIR_SHARE = 0x40, LOCKED = 3, TICKET = 0x100 };
+    enum { LOCKED = 3, TICKET = 0x100 };
     const uint32_t mask = UINT32_C(0xffffff00);
-    uint32_t policy = (uint32_t)args[4] & POLICY_MASK;
-    if ((args[4] & SHARED) || (policy != FIRST_FIT && policy != FAIR_SHARE) ||
-        !darwin->unlock_before_wait || !darwin->lock_after_wait) return -LINUX_EOPNOTSUPP;
-    if (!args[0] || guest_memory_prefix(task->process->memory, (GuestAddress){args[0]}, 8, GUEST_READ | GUEST_WRITE) != 8)
-        return -LINUX_EFAULT;
+    unsigned policy = darwin_mutex_policy(args[4]);
+    if (!policy) return -LINUX_EOPNOTSUPP;
 
     DarwinMutexQueue *slots = task->process->darwin.mutexes;
     DarwinMutexQueue *queue = NULL, *empty = NULL;
@@ -10639,7 +10664,7 @@ static int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *dar
     if (drop) {
         uint32_t next = ((uint32_t)args[2] + TICKET) & mask;
         DarwinMutexWait **waiter = &queue->waiters;
-        while (*waiter && policy == FAIR_SHARE && (*waiter)->generation != next) waiter = &(*waiter)->next;
+        while (*waiter && policy == PSYNCH_FAIR_SHARE && (*waiter)->generation != next) waiter = &(*waiter)->next;
         if (*waiter) {
             DarwinMutexWait *ready = *waiter;
             *waiter = ready->next;
@@ -10654,7 +10679,7 @@ static int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *dar
         return 0;
     }
 
-    if (queue->grants && (policy == FIRST_FIT || generation == queue->grant)) {
+    if (queue->grants && (policy == PSYNCH_FIRST_FIT || generation == queue->grant)) {
         --queue->grants;
         if (!queue->waiters && !queue->grants) *queue = (DarwinMutexQueue){0};
         return generation | LOCKED;
@@ -10697,9 +10722,6 @@ static DarwinCondQueue *darwin_cond_queue(DarwinAbiState *state, uint64_t addres
 
 static int64_t darwin_cond_wait(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8]) {
     enum { INC = 0x100u, MASK = 0xffffff00u, CBIT = 0x1u };
-    if (!darwin->unlock_before_wait || !darwin->lock_after_wait) return -LINUX_EOPNOTSUPP;
-    if (!args[0] || guest_memory_prefix(task->process->memory, (GuestAddress){args[0]}, 8, GUEST_READ | GUEST_WRITE) != 8)
-        return -LINUX_EFAULT;
     if (args[3]) {
         uint64_t margs[8] = {args[3], (uint32_t)args[4], (uint32_t)(args[4] >> 32), 0, args[5], 0, 0, 0};
         darwin_mutex_wait_or_drop(task, darwin, margs, 1);
@@ -10881,8 +10903,6 @@ static int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
 
 static int64_t darwin_cond_signal(KernelTask *task, const uint64_t args[8], int broadcast) {
     enum { INC = 0x100u, MASK = 0xffffff00u, CBIT = 0x1u, PBIT = 0x2u };
-    if (!args[0] || guest_memory_prefix(task->process->memory, (GuestAddress){args[0]}, 8, GUEST_READ | GUEST_WRITE) != 8)
-        return -LINUX_EFAULT;
     DarwinCondQueue *queue = darwin_cond_queue(&task->process->darwin, args[0]);
     if (!queue) return -LINUX_ENOMEM;
     uint32_t cgen = (uint32_t)args[1] & MASK;
@@ -13414,6 +13434,10 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             result.value = -LINUX_ENOTSUP;
             return result;
         }
+    }
+    if (number >= 301 && number <= 305) { // psynch mutex and condition variable
+        result.value = darwin_psynch_validate(task, darwin, number, args);
+        if (result.value) return result;
     }
     int locked = darwin_syscall_needs_abi_lock(number);
     if (locked) {

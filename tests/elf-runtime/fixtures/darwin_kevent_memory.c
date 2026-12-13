@@ -1,5 +1,5 @@
 // Splitting a mapping in another thread must not invalidate the unchanged
-// pages used for kevent64, local Mach receives and getentropy output.
+// pages used for kevent64, local Mach receives, getentropy and psynch.
 #include <errno.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -34,6 +34,9 @@ int main(void) {
     struct kevent64_s *change = (void *)(area + 4 * page), *out = change + 1;
     struct timespec *timeout = (void *)(out + 1);
     *timeout = (struct timespec){0, 0};
+    pthread_mutex_t *mutex = (void *)(area + 2 * page);
+    pthread_cond_t *cond = (void *)(area + 4 * page + page / 2);
+    if (pthread_mutex_init(mutex, NULL) || pthread_cond_init(cond, NULL)) return 1;
     pthread_t worker;
     if (pthread_create(&worker, NULL, change_protection, NULL)) return 1;
     while (!atomic_load(&changes)) usleep(100);
@@ -48,6 +51,18 @@ int main(void) {
         if (kr || received.header.msgh_id != i + 1 || received.trailer.msgh_trailer_size != sizeof(received.trailer)) {
             fprintf(stderr, "local Mach message %d failed (kr %#x)\n", i, kr);
             return 1;
+        }
+        if (i % 16 == 0) {
+            // The mapping before the mutex and condition changes while the
+            // caller sleeps. Neither object itself loses write permission.
+            if (pthread_mutex_lock(mutex)) return 1;
+            struct timespec delay = {.tv_nsec = 10000};
+            int result = pthread_cond_timedwait_relative_np(cond, mutex, &delay);
+            if (result && result != ETIMEDOUT) {
+                fprintf(stderr, "condition wait at %d returned %d\n", i, result);
+                return 1;
+            }
+            if (pthread_mutex_unlock(mutex)) return 1;
         }
         unsigned char bytes[8];
         if (getentropy(bytes, sizeof(bytes))) {
@@ -72,6 +87,7 @@ int main(void) {
     }
     atomic_store(&stop, 1);
     if (pthread_join(worker, NULL) || atomic_load(&changes) == initial) return 1;
+    if (pthread_cond_destroy(cond) || pthread_mutex_destroy(mutex)) return 1;
     close(queue);
     if (mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1)) return 1;
     return munmap(area, 5 * page) != 0;
