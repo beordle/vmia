@@ -206,6 +206,8 @@ static inline int aarch64_shadow_window_mode(const GuestWindow *window) {
 // can generate code, as an engine whose host cannot (allocate_code NULL) always does
 // (refactor/32-no-jit.md, section 4.1). Read as the engine starts.
 extern const DebugOptionInfo aarch64_shadow_debug_options[];
+// Select the same dispatch mode as aarch64_shadow_init before creating the host locks.
+int aarch64_shadow_wants_threaded(const AArch64ShadowHost *host);
 
 // What the engine counts, for the host's statistics.
 typedef struct {

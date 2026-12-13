@@ -43,6 +43,7 @@ typedef struct InstanceService {
     // Sharded parallel VFS workers for persistent direct channels.
     InstanceFsShard shards[INSTANCE_FS_SHARDS];
     size_t next_shard;
+    int gui_host;
     // Fallback persistent direct worker channels.
     int direct[INSTANCE_DIRECT_LIMIT];
     size_t direct_count;

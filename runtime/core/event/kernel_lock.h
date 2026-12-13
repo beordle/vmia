@@ -107,6 +107,8 @@ void kernel_locks_after_fork(struct KernelTask *task);
 // after the held ones in the hierarchy; anything else, such as making a held read lock a write
 // lock, is a bug and ends the process with a message.
 void kernel_lock_acquire(struct KernelTask *task, KernelLockClass cls);
+// From an unlocked task only. On success release with kernel_lock_release.
+int kernel_lock_try_mm_read(struct KernelTask *task);
 
 // For a call that needs more than it holds where the order forbids taking the rest now (a write
 // lock of what it holds for reading): lets go of what `task` holds and takes the locks of `cls`,

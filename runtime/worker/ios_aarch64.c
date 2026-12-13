@@ -75,6 +75,7 @@ enum {
 struct VmiaIosInstance {
     VmiaIosCallbacks callbacks;
     InstanceService service;
+    int service_ready;
     DarwinGuestSettings settings;
     WindowSetting window; // what the guest window is (check_spec)
     DarwinGuestSpace space;
@@ -105,6 +106,7 @@ struct VmiaIosInstance {
     pthread_mutex_t lock;
     pthread_cond_t changed;
     int started, reader_ready, ended, reported, status;
+    int output_wake; // write end of the reader's private exit pipe, or -1
     pthread_t root, reader;
 };
 
@@ -251,6 +253,20 @@ static void *read_output(void *argument) {
             }
         }
     } else {
+        // A diagnostic fd can keep stderr open past guest exit. Poll the
+        // end notification alongside the streams, even for a silent guest.
+        // Publish before checking ended. An earlier exit skips the wait.
+        int wake[2] = {-1, -1};
+        if (pipe(wake) == 0) {
+            if (cloexec(wake[0]) || cloexec(wake[1])) {
+                close_all(wake, 2);
+                wake[0] = -1;
+            } else {
+                pthread_mutex_lock(&self->lock);
+                self->output_wake = wake[1];
+                pthread_mutex_unlock(&self->lock);
+            }
+        }
         for (size_t i = 0; i < 2; ++i)
             if (self->outputs[i] >= 0)
                 fcntl(self->outputs[i], F_SETFL, fcntl(self->outputs[i], F_GETFL) | O_NONBLOCK);
@@ -258,7 +274,7 @@ static void *read_output(void *argument) {
             pthread_mutex_lock(&self->lock);
             int ended = self->ended;
             pthread_mutex_unlock(&self->lock);
-            struct pollfd ready[2];
+            struct pollfd ready[3];
             nfds_t count = 0;
             int streams[2];
             for (int i = 0; i < 2; ++i) {
@@ -273,23 +289,38 @@ static void *read_output(void *argument) {
                 pthread_mutex_unlock(&self->lock);
                 continue;
             }
-            if (poll(ready, count, ended ? 0 : 200) < 0 && errno != EINTR) break;
+            // Only stream entries are read. On hangup, recheck ended and
+            // drain both streams nonblocking before reporting the status.
+            nfds_t events = count;
+            if (!ended && wake[0] >= 0) ready[events++] = (struct pollfd){wake[0], POLLIN, 0};
+            int timeout = ended ? 0 : (wake[0] >= 0 ? -1 : 200);
+            if (poll(ready, events, timeout) < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
             int read_some = 0;
             for (nfds_t i = 0; i < count; ++i) {
                 if (!ready[i].revents) continue;
-                ssize_t size = read(ready[i].fd, buffer, sizeof(buffer));
+                ssize_t size;
+                do size = read(ready[i].fd, buffer, sizeof(buffer)); while (size < 0 && errno == EINTR);
                 if (size > 0) {
                     read_some = 1;
                     if (self->callbacks.output)
                         self->callbacks.output(self->callbacks.context, streams[i], buffer, (size_t)size);
-                } else if (!size || (errno != EAGAIN && errno != EINTR)) {
+                } else if (!size || errno != EAGAIN) {
+                    close(ready[i].fd);
                     self->outputs[streams[i] - 1] = -1;
                 }
             }
             if (ended && !read_some) break;
         }
+        if (wake[0] >= 0) close(wake[0]);
     }
     pthread_mutex_lock(&self->lock);
+    if (self->output_wake >= 0) {
+        close(self->output_wake);
+        self->output_wake = -1;
+    }
     self->reported = 1;
     int status = self->status;
     pthread_cond_broadcast(&self->changed);
@@ -304,6 +335,10 @@ static void instance_ended(void *context, int status) {
     pthread_mutex_lock(&self->lock);
     self->status = self->snapshot_exit ? 0 : status;
     self->ended = 1;
+    if (self->output_wake >= 0) {
+        close(self->output_wake);
+        self->output_wake = -1;
+    }
     pthread_cond_broadcast(&self->changed);
     pthread_mutex_unlock(&self->lock);
     if (self->console_blocker_init) kernel_blocker_signal(&self->console_blocker, GUEST_EVENT_HUP);
@@ -406,7 +441,9 @@ static void ios_restore_ready(const void *context) {
     set_state(self, &self->started, 1);
     pthread_mutex_lock(&self->lock);
     while (!self->reader_ready) pthread_cond_wait(&self->changed, &self->lock);
+    int cancelled = self->reader_ready < 0;
     pthread_mutex_unlock(&self->lock);
+    if (cancelled) darwin_host_end(125);
 }
 
 static void *run_root(void *argument) {
@@ -443,7 +480,9 @@ static void *run_root(void *argument) {
     set_state(self, &self->started, 1);
     pthread_mutex_lock(&self->lock);
     while (!self->reader_ready) pthread_cond_wait(&self->changed, &self->lock);
+    int cancelled = self->reader_ready < 0;
     pthread_mutex_unlock(&self->lock);
+    if (cancelled) darwin_host_end(125);
     // Returns only when the engine cannot start (on a host without code generation, until the
     // engine has its threaded tier: refactor/32-no-jit.md); the reason is on the guest's standard
     // error.
@@ -484,6 +523,8 @@ static int peek_snapshot_pid(const char *path, int32_t *pid_out) {
 
 // ---- The shell's calls ------------------------------------------------------------------------
 
+static void release_instance(VmiaIosInstance *self);
+
 int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaIosInstance **out, char *message,
                    size_t capacity) {
     char unused[1];
@@ -496,13 +537,19 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
     if (error) return error;
     if (atomic_flag_test_and_set(&taken)) return refuse(message, capacity, "an instance ran in this process already"), EBUSY;
     VmiaIosInstance *self = calloc(1, sizeof(*self));
-    if (!self) return ENOMEM;
+    if (!self) {
+        atomic_flag_clear(&taken);
+        return ENOMEM;
+    }
+    self->input = self->outputs[0] = self->outputs[1] = self->diagnostic_fd = -1;
+    for (int i = 0; i < 3; ++i) self->settings.streams[i] = -1;
     self->callbacks = *callbacks;
     self->spec = spec;
     self->window = window;
     self->message = message;
     self->capacity = capacity;
     self->restore_fd = -1;
+    self->output_wake = -1;
     if (run_spec_remap(spec, &self->remap)) {
         free(self);
         atomic_flag_clear(&taken);
@@ -520,19 +567,25 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
     darwin_host_set_end(instance_ended, self);
     // The guest's /tmp, below the state directory: the app's container, as the sandbox allows.
     char scratch[1024];
-    if (snprintf(scratch, sizeof(scratch), "%s/tmp", spec->state_dir) >= (int)sizeof(scratch))
-        return refuse(message, capacity, "the state directory's path is too long");
+    if (snprintf(scratch, sizeof(scratch), "%s/tmp", spec->state_dir) >= (int)sizeof(scratch)) {
+        error = refuse(message, capacity, "the state directory's path is too long");
+        goto failed;
+    }
     if (mkdir(scratch, 0700) && errno != EEXIST) {
-        snprintf(message, capacity, "cannot make %s: %s", scratch, strerror(errno));
-        return errno;
+        error = errno;
+        snprintf(message, capacity, "cannot make %s: %s", scratch, strerror(error));
+        goto failed;
     }
     chmod(scratch, 01777);
     int guest[3] = {-1, -1, -1};
     error = open_streams(self, spec->tty, guest);
-    if (error) return refuse(message, capacity, "cannot make the guest's standard streams"), error;
+    if (error) {
+        refuse(message, capacity, "cannot make the guest's standard streams");
+        goto failed;
+    }
     self->settings = (DarwinGuestSettings){.streams = {guest[0], guest[1], guest[2]}, .egress = spec->egress,
                                            .dns = spec->dns, .remap = self->remap, .publish = spec->publish.items,
-                                           .publish_count = spec->publish.count};
+                                           .publish_count = spec->publish.count, .local_jobs = &self->service.jobs};
     self->diagnostic_fd = fcntl(guest[2], F_DUPFD_CLOEXEC, 0);
     // The instance's service, a thread of this process (instance_service.h).
     int32_t restore_pid = 0;
@@ -540,24 +593,29 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
         error = peek_snapshot_pid(spec->restore, &restore_pid);
         if (error) {
             snprintf(message, capacity, "cannot read snapshot %s: %s", spec->restore, strerror(error));
-            return error;
+            goto failed;
         }
     }
     error = instance_service_init(&self->service, &mounts, scratch, NULL, spec->egress, 0);
-    if (!error) error = instance_service_start_restore(&self->service, getpid(), restore_pid);
+    if (!error) {
+        self->service_ready = 1;
+        error = instance_service_start_restore(&self->service, getpid(), restore_pid);
+    }
     if (error) {
         snprintf(message, capacity, "cannot start the instance's service: %s", strerror(error));
-        return error;
+        goto failed;
     }
     // The root's thread, with the stack a process's main thread has.
     pthread_attr_t attributes;
     error = pthread_attr_init(&attributes);
-    if (!error) error = pthread_attr_setstacksize(&attributes, ROOT_STACK);
-    if (!error) error = pthread_create(&self->root, &attributes, run_root, self);
-    pthread_attr_destroy(&attributes);
+    if (!error) {
+        error = pthread_attr_setstacksize(&attributes, ROOT_STACK);
+        if (!error) error = pthread_create(&self->root, &attributes, run_root, self);
+        pthread_attr_destroy(&attributes);
+    }
     if (error) {
         snprintf(message, capacity, "cannot start the guest's thread: %s", strerror(error));
-        return error;
+        goto failed;
     }
     pthread_mutex_lock(&self->lock);
     while (!self->started) pthread_cond_wait(&self->changed, &self->lock);
@@ -565,17 +623,24 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
     pthread_mutex_unlock(&self->lock);
     self->spec = NULL;
     self->message = NULL;
-    if (started < 0) return EINVAL;
+    if (started < 0) {
+        pthread_join(self->root, NULL);
+        error = EINVAL;
+        goto failed;
+    }
     // What the guest writes reaches the shell from now on, and its end after that.
     error = pthread_create(&self->reader, NULL, read_output, self);
     if (error) {
-        set_state(self, &self->reader_ready, 1);
-        vmia_ios_stop(self);
-        return error;
+        set_state(self, &self->reader_ready, -1);
+        pthread_join(self->root, NULL);
+        goto failed;
     }
     set_state(self, &self->reader_ready, 1);
     *out = self;
     return 0;
+failed:
+    release_instance(self);
+    return error;
 }
 
 ssize_t vmia_ios_write(VmiaIosInstance *self, const void *data, size_t size) {
@@ -646,6 +711,12 @@ void vmia_ios_destroy(VmiaIosInstance *self) {
     vmia_ios_wait(self, &status);
     pthread_join(self->reader, NULL);
     pthread_join(self->root, NULL);
+    release_instance(self);
+}
+
+// Both normal destruction and failed starts arrive here with no running
+// root or output reader. Keep the service alive until guest detach finishes.
+static void release_instance(VmiaIosInstance *self) {
     if (self->gui) {
         darwin_gui_stop(self->gui);
         self->gui = NULL;
@@ -667,11 +738,16 @@ void vmia_ios_destroy(VmiaIosInstance *self) {
         if (self->outputs[i] >= 0) close(self->outputs[i]);
     if (self->diagnostic_fd >= 0) close(self->diagnostic_fd);
     if (self->restore_fd >= 0) close(self->restore_fd);
-    free(self->remap);
-    fixed_native_reset(&self->space);
+    darwin_guest_stop_relays();
+    if (self->started > 0) fixed_native_reset(&self->space);
     darwin_space_destroy(&self->space);
-    instance_service_stop(&self->service);
-    instance_service_destroy(&self->service);
+    darwin_guest_detach_local();
+    free(self->remap);
+    close_all(self->settings.streams, 3);
+    if (self->service_ready) {
+        instance_service_stop(&self->service);
+        instance_service_destroy(&self->service);
+    }
     darwin_host_set_end(NULL, NULL);
     if (self->console_blocker_init) kernel_blocker_destroy(&self->console_blocker);
     pthread_cond_destroy(&self->changed);

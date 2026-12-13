@@ -209,6 +209,9 @@ static void relay_main(void *argument) {
     KernelWakeDoorbell *bell = &wake->area->doorbells[index];
     for (;;) {
         uint32_t seen = atomic_load(&bell->ring);
+        // Read the ring first so a concurrent stop either ends this pass
+        // or changes the expected word before the host can sleep.
+        if (atomic_load(&wake->relay) < 0) return;
         int timeout = relay_pass(wake, index);
         atomic_store(&bell->sleeping, 1);
         if (atomic_load(&bell->ring) == seen) wake->host->wait(wake->context, &bell->ring, seen, timeout);
@@ -331,6 +334,17 @@ void kernel_wake_set_receiver(KernelWake *wake, void (*receive)(void *), void *c
     wake->receive = receive;
     int index = doorbell(wake);
     if (index >= 0) ring_doorbell(wake, index);
+}
+
+void kernel_wake_stop_relay(KernelWake *wake) {
+    int index = atomic_load(&wake->doorbell);
+    if (index < 0 || wake->sched || !atomic_load(&wake->relay)) return;
+    atomic_store(&wake->relay, -1);
+    // Exit can have already cleared the guest pid. Wake this host's
+    // listener even if ordinary delivery to that pid is no longer possible.
+    KernelWakeDoorbell *bell = &wake->area->doorbells[index];
+    atomic_fetch_add(&bell->ring, 1);
+    if (wake->host->wake) wake->host->wake(wake->context, atomic_load(&bell->host), &bell->ring);
 }
 
 void kernel_wake_ring_self(KernelWake *wake) {

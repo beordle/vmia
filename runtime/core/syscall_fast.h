@@ -22,6 +22,9 @@
 
 struct KernelTask;
 
+// True when neither syscall observation nor exit work requires dispatch.
+int kernel_syscall_quiet(const struct KernelTask *task);
+
 // Answers system call `number` of `machine`'s ABI for `task` when it is one of the calls above
 // and nothing else is to happen: returns 1 with its result in *value. 0: the call takes the full
 // way, as if this had not been asked.

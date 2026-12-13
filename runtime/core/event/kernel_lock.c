@@ -81,6 +81,12 @@ static KernelLocks *locks_of(const KernelTask *task) {
     return process->shared_locks ? process->shared_locks : &process->locks;
 }
 
+int kernel_lock_try_mm_read(KernelTask *task) {
+    if (task->locks_held || task->block_depth || !kernel_rwlock_try_read_lock(&locks_of(task)->mm)) return 0;
+    task->locks_held = KERNEL_HELD_MM_READ;
+    return 1;
+}
+
 void kernel_lock_acquire(KernelTask *task, KernelLockClass cls) {
     KernelLocks *locks = locks_of(task);
     unsigned held = task->locks_held;

@@ -108,7 +108,7 @@ typedef struct {
     void (*receive)(void *context);
     void *receive_context;
     _Atomic int doorbell; // its index, -1 until the first arm
-    int relay;            // the relay runs: a thread of its own, or the scheduler's watch
+    _Atomic int relay;    // 0 inactive, 1 thread or scheduler watch, -1 stopping a host thread
     KernelWakeThread relay_start; // what it runs, kept while it does (KernelWakeHost.thread)
     // M:1 (kernel_wake_use_sched): the scheduler that runs the relay between two slices, as a watch
     // of the doorbell's ring and, while the service asks for one, a time queue entry.
@@ -168,6 +168,8 @@ void kernel_wake_channel_disarm(KernelChannelWait *wait);
 void kernel_wake_ring_host(KernelWake *wake, int64_t host);
 // Rings this process's own doorbell, if it has one. Async-signal-safe.
 void kernel_wake_ring_self(KernelWake *wake);
+// After the last user exits, before joining an embedded host's relay thread.
+void kernel_wake_stop_relay(KernelWake *wake);
 void kernel_wake_service_arm(KernelWake *wake, int enabled);
 
 // Starts and ends watching `point` (its queue is where this process's waiters sleep).

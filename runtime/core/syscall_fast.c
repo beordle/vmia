@@ -13,8 +13,9 @@ static int unwatched(const KernelTask *task) { return !kernel_observe_work(task)
 
 // Whether the call's end has nothing to do: its thread's way out is clear (KernelTask.exit_work,
 // core/task/observe.h), as kernel_syscall_exit's own quick return asks.
-static int quiet(const KernelTask *task) {
-    return !(atomic_load_explicit(&task->exit_work, memory_order_acquire) |
+int kernel_syscall_quiet(const KernelTask *task) {
+    return unwatched(task) &&
+           !(atomic_load_explicit(&task->exit_work, memory_order_acquire) |
              atomic_load_explicit(&task->process->exit_work, memory_order_acquire));
 }
 
@@ -32,7 +33,7 @@ int kernel_syscall_fast(KernelTask *task, GuestMachine machine, uint64_t number,
     enum { GETPID, GETTID, OTHER } call = OTHER;
     if (machine == GUEST_X86_64) call = number == 39 ? GETPID : number == 186 ? GETTID : OTHER;
     else if (machine == GUEST_AARCH64) call = number == 172 ? GETPID : number == 178 ? GETTID : OTHER;
-    if (call == OTHER || !unwatched(task) || !quiet(task) || !plain_ids(task->process)) return 0;
+    if (call == OTHER || !kernel_syscall_quiet(task) || !plain_ids(task->process)) return 0;
     *value = call == GETPID ? task->process->pid : task->tid;
     return 1;
 }

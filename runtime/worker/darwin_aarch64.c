@@ -8,6 +8,7 @@
 // (process.h), with its start record (worker_start.h).
 #include "../host/darwin/aarch64_guest.h"
 #include "../host/darwin/darwin_guest.h"
+#include "../host/darwin/guest_primitives.h"
 #include "../host/darwin/audio_aq.h"
 #include "display/gui_darwin.h"
 #include "../host/darwin/fixed_native.h"
@@ -152,6 +153,7 @@ int darwin_worker_main(const WorkerStart *start) {
         return report("--debug: a switch this worker does not have");
     linux_trace_set_mask(linux_trace_parse(start->trace));
     static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
+    settings.mach = &darwin_guest_primitives;
     settings.egress = start->egress;
     settings.dns = start->dns;
     settings.remap = start->remap;

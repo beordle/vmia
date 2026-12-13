@@ -2,11 +2,12 @@
 // xcrun simctl spawn on an arm64 iOS Simulator with --debug engine=threaded (no JIT).
 //
 // Usage:
-//   ios_smoke [--tty] [--threaded] --root ROOT_OR_PACK --state STATE_DIR -- PROG [ARG...]
+//   ios_smoke [--lifecycle] [--tty] [--threaded] --root ROOT_OR_PACK --state STATE_DIR -- PROG [ARG...]
 
 #include "worker/ios_aarch64.h"
 
 #include <pthread.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,8 @@ typedef struct {
 
 static void on_output(void *context, int stream, const void *data, size_t size) {
     SmokeCtx *ctx = context;
+    // The library serializes both callbacks on its reader thread.
+    if (ctx->exited) abort();
     int fd = stream == 2 ? STDERR_FILENO : STDOUT_FILENO;
     const char *p = data;
     size_t left = size;
@@ -59,13 +62,14 @@ static void on_output(void *context, int stream, const void *data, size_t size) 
 static void on_exited(void *context, int status) {
     SmokeCtx *ctx = context;
     pthread_mutex_lock(&ctx->lock);
+    if (ctx->exited) abort();
     ctx->exit_status = status;
     ctx->exited = 1;
     pthread_cond_broadcast(&ctx->cond);
     pthread_mutex_unlock(&ctx->lock);
 }
 
-int main(int argc, char **argv) {
+static int run_once(int argc, char **argv, int missing) {
     const char *root = NULL;
     const char *state_dir = NULL;
     const char *gui = NULL;
@@ -109,7 +113,7 @@ int main(int argc, char **argv) {
     }
     if (!root || !state_dir || (!restore && (arg_start < 0 || arg_start >= argc))) {
         fprintf(stderr,
-                "usage: ios_smoke [--tty] [--threaded] [--restore SNAP] [--snapshot-on-tick1 SNAP] --root PATH "
+                "usage: ios_smoke [--lifecycle] [--tty] [--threaded] [--restore SNAP] [--snapshot-on-tick1 SNAP] --root PATH "
                 "--state DIR [-- PROG [ARG...]]\n");
         return 2;
     }
@@ -144,6 +148,11 @@ int main(int argc, char **argv) {
         spec.debug.count = 1;
     }
 
+    const char *invalid[] = {"/__vmia_missing_for_lifecycle_test__"};
+    if (missing) {
+        spec.argv.items = invalid;
+        spec.argv.count = 1;
+    }
     SmokeCtx ctx = {.exit_status = -1, .want_snap = snap_out != NULL};
     pthread_mutex_init(&ctx.lock, NULL);
     pthread_cond_init(&ctx.cond, NULL);
@@ -152,6 +161,9 @@ int main(int argc, char **argv) {
     char message[256] = {0};
     int err = vmia_ios_start(&spec, &cbs, &inst, message, sizeof(message));
     if (err) {
+        pthread_cond_destroy(&ctx.cond);
+        pthread_mutex_destroy(&ctx.lock);
+        if (missing && strstr(message, invalid[0])) return 0;
         fprintf(stderr, "ios_smoke: vmia_ios_start failed (%d): %s\n", err, message);
         return 125;
     }
@@ -175,7 +187,31 @@ int main(int argc, char **argv) {
     int waited = -1;
     vmia_ios_wait(inst, &waited);
     vmia_ios_destroy(inst);
+    if (!ctx.exited || ctx.exit_status != waited) abort();
     pthread_cond_destroy(&ctx.cond);
     pthread_mutex_destroy(&ctx.lock);
-    return snap_err ? 125 : waited;
+    return snap_err || missing ? 125 : waited;
+}
+
+static int count_descriptors(void) {
+    int n = 0;
+    for (int fd = 0; fd < 1024; ++fd) n += fcntl(fd, F_GETFD) >= 0;
+    return n;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || strcmp(argv[1], "--lifecycle")) return run_once(argc, argv, 0);
+    // Reuse the embedding process across failed starts and normal exits.
+    // Warm up first so the loader's own persistent files are accounted for.
+    int initial = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (run_once(argc - 1, argv + 1, 1) || run_once(argc - 1, argv + 1, 0)) return 125;
+        int n = count_descriptors();
+        if (!i) initial = n;
+        if (n > initial) {
+            fprintf(stderr, "ios_smoke: descriptors grew from %d to %d\n", initial, n);
+            return 125;
+        }
+    }
+    return 0;
 }

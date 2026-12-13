@@ -7,6 +7,7 @@
 #include "host/posix/errno_map.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -104,6 +105,22 @@ static _Thread_local struct {
     int disabled;
 } rootfs_direct = {.fd = -1};
 
+// One key for the lifetime of the host, one stream per calling thread.
+// The descriptor belongs to this thread even when pthread_exit ends it.
+static pthread_once_t direct_once = PTHREAD_ONCE_INIT;
+static pthread_key_t direct_key;
+static int direct_key_error;
+
+static void direct_close(void *value) { close((int)((uintptr_t)value - 1)); }
+
+static void direct_init(void) { direct_key_error = pthread_key_create(&direct_key, direct_close); }
+
+static void direct_reset(void) {
+    pthread_setspecific(direct_key, NULL);
+    close(rootfs_direct.fd);
+    rootfs_direct.fd = -1;
+}
+
 static int stream_write_all(int fd, const void *buf, size_t size, const int *fds, size_t fd_count) {
     const unsigned char *p = buf;
     size_t sent_total = 0;
@@ -135,14 +152,15 @@ static int rootfs_ensure_direct(int channel) {
     pid_t pid = getpid();
     if (rootfs_direct.fd >= 0) {
         if (rootfs_direct.pid == pid && rootfs_direct.channel == channel) return rootfs_direct.fd;
-        close(rootfs_direct.fd);
-        rootfs_direct.fd = -1;
+        direct_reset();
         rootfs_direct.disabled = 0;
     }
     if (rootfs_direct.disabled && rootfs_direct.pid == pid && rootfs_direct.channel == channel) return -1;
     rootfs_direct.pid = pid;
     rootfs_direct.channel = channel;
 
+    pthread_once(&direct_once, direct_init);
+    if (direct_key_error) return -1;
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
         rootfs_direct.disabled = 1;
@@ -163,7 +181,7 @@ static int rootfs_ensure_direct(int channel) {
     uint32_t ack = 1;
     int ar = stream_read_all(pair[0], &ack, sizeof(ack), NULL, 0, NULL);
     close(pair[1]);
-    if (ar != 0 || ack != 0) {
+    if (ar != 0 || ack != 0 || pthread_setspecific(direct_key, (void *)((uintptr_t)pair[0] + 1))) {
         close(pair[0]);
         rootfs_direct.disabled = 1;
         return -1;
@@ -219,14 +237,12 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
                 result = 0;
             } else {
                 error = EIO;
-                close(direct);
-                rootfs_direct.fd = -1;
+                direct_reset();
                 rootfs_direct.disabled = 1;
             }
         } else {
             error = errno;
-            close(direct);
-            rootfs_direct.fd = -1;
+            direct_reset();
             rootfs_direct.disabled = 1;
         }
     } else {

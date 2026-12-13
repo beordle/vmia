@@ -4,6 +4,7 @@
 #include "core/instance/broker.h"
 #include "core/instance/instance.h"
 
+void darwin_instance_shared_detach(KernelLocalInstance *local);
 int darwin_instance_shared_attach(KernelLocalInstance *local, int broker);
 // Imports into the table the ends of the instance's processes that the supervisor attests (each
 // in its guest parent's worker), and those of processes it no longer has. Takes a lock of its own,

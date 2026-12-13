@@ -730,6 +730,7 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
                                       settings && settings->serial ? settings->serial : &no_serial,
                                       settings ? settings->egress : NULL, settings && settings->gui_host);
     if (error) return failure("start the instance's service", error);
+    service.jobs.start_gpu_server = darwin_gpu_server_start;
     service.jobs.gpu_channel = settings ? settings->gpu_channel : 0;
     if (settings && settings->record) {
         error = record_file_create(settings->record, settings->record_full, settings->record_tid,

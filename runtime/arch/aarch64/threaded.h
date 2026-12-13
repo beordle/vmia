@@ -23,15 +23,18 @@
 //     "Guest windows": linear, 4 GiB, chunked with its delta table read where translated code reads
 //     it, or none with the low window of fixed programs), and the access itself is the guest's
 //     instruction of the same width and kind, at the same host address: a fault has the same host
-//     address, and the same guest address once the engine converts it.
+//     address, and the same guest address once the engine converts it. Fused compares can
+//     widen ordinary LDRB pairs after both pages have been read, within both 4 KiB spans
+//     and any byte count. They stop at the first mismatch (also NUL for string compares).
 //   - A fault happens in threaded_exec.S's code, with x28 the thread's state and the instruction's
 //     guest pc in threaded.pc, its registers as before it (the tier writes no register of an
 //     instruction before its access): aarch64_threaded_holds says so for a host pc, and the engine
 //     takes such a fault as one of translated code (aarch64_shadow_find, the async trampoline).
 //   - A thread calls out (a system call, a trap, an engine lookup that must lock) with its registers
 //     in saved_x and the rest, as from translated code, and takes them back after.
-// Safe points at any instruction boundary (an interrupt that finds the thread in a gadget) are
-// M2's: in M1 a thread of the tier reaches the kernel only at its system calls, traps and faults.
+// A host can set threaded.interrupt_pending even in the middle of a gadget. A taken back
+// edge or a unit lookup services it with the next guest PC and the completed instruction's state.
+// Fused loops poll at most 16 byte pairs or one original scan/copy/fill iteration apart.
 
 #include "shadow_emit.h"
 
@@ -57,6 +60,12 @@ _Static_assert(sizeof(AArch64ThreadedOp) == 16, "an operation is 16 bytes");
 // operation of each guest word (as a translation's offsets, in 4-byte words), main_code_bytes its
 // size. 0, or -1 when there is no memory.
 int aarch64_threaded_translate_page(const AArch64TranslateRequest *req, AArch64TranslateResult *out);
+
+// Optional finalization before publication, under the engine lock. A
+// non-null epoch must outlive the bank and change before the data can.
+typedef const _Atomic uint64_t *(*AArch64ReadEpoch)(void *context, uint64_t address, unsigned width);
+void aarch64_threaded_bind_reads(AArch64TranslateResult *out, uint64_t guest_page,
+                                 AArch64ReadEpoch epoch_for, void *context);
 
 // Where the engine sends a thread that is to run in the tier (aarch64_shadow_enter_locked returns
 // it, with the guest pc in threaded.pc): the trampoline in shadow_entry.S, which saves the guest's

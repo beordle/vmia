@@ -1,12 +1,13 @@
 #include "fixed_native.h"
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
-#include "guest_primitives.h"
 #include "../../arch/aarch64/insn_isa.h"
+#include "../../arch/aarch64/threaded.h"
 #include "../../engine/shadow/aarch64.h"
 #include "../../engine/shadow/gdb_rsp.h"
 #include "../../engine/shadow/share_cache.h"
 #include "core/task/exec_hooks.h"
+#include "core/syscall_fast.h"
 #include "core/task/image.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/task/clock.h"
@@ -183,7 +184,7 @@ static struct {
     uint32_t rendezvous_waiters;
     uint64_t syscalls; // atomically
     int diagnostic_fd, trace, seccomp_trace, active, watch_enabled;
-    int darwin_image;
+    int darwin_image, threaded;
     dispatch_source_t memory_pressure_source;
     int forked_child;
     char exec_comm[64];
@@ -328,7 +329,10 @@ static void engine_locks_init(void) {
     memset(&engine.rendezvous, 0, sizeof(engine.rendezvous));
     pthread_mutexattr_t attributes;
     pthread_mutexattr_init(&attributes);
-    pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
+    // The threaded tier enters twice even for short system calls. Forced handoff to
+    // a sleeping waiter can dominate the call. Limit this experiment to embedded workers.
+    if (!engine.threaded || darwin_host_abilities()->owns_process)
+        pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP);
     pthread_mutex_init(&engine.lock, &attributes);
     pthread_mutexattr_destroy(&attributes);
     pthread_mutex_init(&engine.wait_lock, NULL);
@@ -687,7 +691,8 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
     kernel_darwin_set_platform_code(process, DARWIN_PLATFORM_CODE_UNKNOWN);
     kernel_darwin_kevent_proc_reset(process);
     kernel_darwin_workqueue_proc_reset(process);
-    kernel_darwin_reset(&process->darwin, &darwin_guest_primitives, engine.darwin_image);
+    const DarwinHost *mach = darwin_guest_mach_host();
+    if (mach) kernel_darwin_reset(&process->darwin, mach, engine.darwin_image);
     if (image && image->darwin_signer_verified) {
         memcpy(process->darwin.executable_signer, image->darwin_signer, sizeof(process->darwin.executable_signer));
         process->darwin.executable_signer_verified = 1;
@@ -1901,7 +1906,7 @@ static void relay_memory_pressure(void *context) {
             init_holder_task(&holder, proc);
             holder.darwin.abi_lock_held = 1;
             kernel_current = &holder;
-            kernel_darwin_memory_pressure(&holder, &darwin_guest_primitives, notes);
+            kernel_darwin_memory_pressure(&holder, darwin_guest_mach_host(), notes);
             kernel_current = NULL;
         }
         atomic_fetch_sub_explicit(&relay_in_flight, 1, memory_order_release);
@@ -1941,9 +1946,9 @@ void fixed_native_poll_mach_locked(void) {
             init_holder_task(&holder, proc);
             holder.darwin.abi_lock_held = 1;
             kernel_current = &holder;
-            kernel_darwin_poll_mach(&holder, &darwin_guest_primitives);
+            kernel_darwin_poll_mach(&holder, darwin_guest_mach_host());
             kernel_darwin_kevent_proc_ready(proc);
-            kernel_darwin_workqueue_proc_ready(&holder, &darwin_guest_primitives);
+            kernel_darwin_workqueue_proc_ready(&holder, darwin_guest_mach_host());
             kernel_current = NULL;
         }
         atomic_fetch_sub_explicit(&relay_in_flight, 1, memory_order_release);
@@ -1966,7 +1971,7 @@ int fixed_native_ingest_mach(uint32_t name, uintptr_t receiver, const void *mess
             init_holder_task(&holder, proc);
             holder.darwin.abi_lock_held = 1;
             kernel_current = &holder;
-            accepted = kernel_darwin_ingest_mach(&holder, &darwin_guest_primitives,
+            accepted = kernel_darwin_ingest_mach(&holder, darwin_guest_mach_host(),
                                                 name, receiver, message, capacity);
             kernel_current = NULL;
         }
@@ -2137,7 +2142,12 @@ static _Noreturn void exit_thread(DarwinThread *state, int status) {
     aarch64_shadow_thread_exit(&state->arch);
     unlock_engine_state();
     if (self->threads == 1 && !ends_alone(task->process)) {
+        if (!darwin_host_abilities()->owns_process) {
+            int32_t ending = kernel_process_ending(task->process);
+            if (ending > 0 && (ending & 127)) status = 128 + (ending & 127);
+        }
         darwin_guest_on_exit(status);
+        kernel_lock_release(task);
         report_stats();
         darwin_host_end(status);
     }
@@ -2319,7 +2329,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
         result.value = darwin_sigreturn(task, arch, &next_pc);
         kernel_lock_release(task);
     } else if (number != 59 || fixed_native_exec_ready())
-        result = kernel_darwin_syscall(task, &darwin_guest_primitives,
+        result = kernel_darwin_syscall(task, darwin_guest_mach_host(),
                                       number, arch->saved_x, &arch->tls, &second_result, &continuation);
     // Process teardown wakes blocked Mach receivers. A sibling marked for exit
     // must not resume a guest run loop with a port that teardown just destroyed.
@@ -2568,6 +2578,21 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     DarwinThread *state = (DarwinThread *)arch_state;
     KernelTask *task = &state->thread.task;
     GuestSyscall call = {.number = arch_state->saved_x[8]};
+    // Stay pinned for quiet identity reads and nonblocking private futex
+    // mismatches with resident memory. The dispatch loop checks for a kick
+    // and looks up the continuation again before executing another instruction.
+    int64_t value;
+    if (engine.threaded && !darwin_host_abilities()->owns_process && !engine.trace && !arch_state->sync_hi &&
+        !gdb_rsp_active() && !__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE) &&
+        !atomic_load_explicit(&arch_state->threaded.interrupt_pending, memory_order_relaxed) &&
+        (kernel_syscall_fast(task, GUEST_AARCH64, call.number, &value) ||
+         (call.number == 98 && !engine.lazy_host && kernel_syscall_quiet(task) &&
+          kernel_futex_try_mismatch(darwin_guest_futex_table(task->process), task, arch_state->saved_x, &value)))) {
+        __atomic_add_fetch(&engine.syscalls, 1, __ATOMIC_RELAXED);
+        arch_state->saved_x[0] = (uint64_t)value;
+        arch_state->threaded.pc = next_pc;
+        return (uintptr_t)aarch64_threaded_entry;
+    }
     for (int i = 0; i < 6; ++i) call.args[i] = arch_state->saved_x[i];
 
     // Out of translated code, the thread is the kernel's: the dispatcher takes the locks of the
@@ -2681,9 +2706,6 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         result.value = 0;
         break;
     }
-    case 178:
-        result.value = kernel_gettid(task);
-        break;
     case 123: { // sched_getaffinity
         kernel_lock_acquire(task, KSYS_LOCK_SIGNAL); // the thread list, guest memory
         int32_t tid = kernel_ptable_pid_resolve(kernel_process_table(task->process), task->process->pid,
@@ -2804,9 +2826,13 @@ static void interrupt_guest(void *context) {
     ucontext_t *uc = context;
     DarwinThread *state = running_thread();
     uint64_t guest_pc;
-    if (state && (atomic_load_explicit(&state->arch.shadow_reentry, memory_order_relaxed) ||
-                  kernel_signal_deliverable(&state->thread.task)) &&
-        aarch64_shadow_find_exact(process_of(state->thread.task.process)->shadow,
+    if (!state || (!atomic_load_explicit(&state->arch.shadow_reentry, memory_order_relaxed) &&
+                   !kernel_signal_deliverable(&state->thread.task))) return;
+    if (engine.threaded) {
+        atomic_store_explicit(&state->arch.threaded.interrupt_pending, 1, memory_order_release);
+        return;
+    }
+    if (aarch64_shadow_find_exact(process_of(state->thread.task.process)->shadow,
                                   __darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss), &guest_pc, NULL))
         divert_to_signals(state, uc, guest_pc);
 }
@@ -3421,12 +3447,10 @@ static void init_host(FixedProcess *self) {
 static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     FixedProcess *self = bind_space(space);
     self->process = darwin_guest_process();
-    engine_locks_init();
     engine.diagnostic_fd = diagnostic_fd;
     engine.trace = trace || engine.trace;
     engine.seccomp_trace = debug_option("seccomp-trace") != NULL;
     self->threads = 1;
-    engine.active = 1;
     engine.watch_enabled = !debug_option("shadow-unchecked");
     shadow_host.watch = engine.watch_enabled;
     shadow_host.safe_point = safe_point;
@@ -3440,6 +3464,9 @@ static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
         shadow_host.write_code = NULL;
         shadow_host.patch_code = NULL;
     }
+    engine.threaded = aarch64_shadow_wants_threaded(&shadow_host);
+    engine_locks_init();
+    engine.active = 1;
     // The instance's shared banks, one set for the host process: every guest process's engine
     // starts with them (init_host copies shadow_host). They hold generated code, which a host
     // that cannot generate it has none of (the threaded tier shares nothing yet: 32-no-jit.md, M4).
@@ -3606,6 +3633,7 @@ int fixed_native_restore(DarwinGuestSpace *memory_space, int diagnostic_fd, int 
     if (getenv("ELFRUN_DARWIN_INIT") != NULL ||
         (pt && pt->records && (pt->records->flags & KERNEL_PID_TABLE_DARWIN_BOOT)))
         engine.darwin_image = 1;
+    if (engine.darwin_image && !darwin_guest_mach_host()) return 125;
     if (start_engine(memory_space, diagnostic_fd, trace)) return 125;
     select_signal_abi(&engine.root, gp);
     map_darwin_commpage(memory_space);

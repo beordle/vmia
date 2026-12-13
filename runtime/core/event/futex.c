@@ -1186,6 +1186,26 @@ void kernel_futex_exit_robust_list(KernelFutexWords *words, const GuestMemory *m
                           (int)(head.list_op_pending & 1u), 1);
 }
 
+int kernel_futex_try_mismatch(const KernelFutexTable *table, KernelTask *task,
+                              const uint64_t args[6], int64_t *value) {
+    uint32_t op = (uint32_t)args[1];
+    if (op != (KERNEL_FUTEX_WAIT | KERNEL_FUTEX_PRIVATE_FLAG) &&
+        (op != (KERNEL_FUTEX_WAIT_BITSET | KERNEL_FUTEX_PRIVATE_FLAG) || !(uint32_t)args[5])) return 0;
+    uint64_t address = args[0];
+    if (args[3] || (address & 3) || !table->initialized || task->sched || task->record.log ||
+        kernel_signal_deliverable(task) || !kernel_lock_try_mm_read(task)) return 0;
+
+    // The load linearizes a failed wait. A match proves nothing: the full
+    // path must compare again under the bucket lock before enqueueing.
+    const GuestMemory *memory = task->process->memory;
+    int mismatch = memory && guest_memory_prefix(memory, (GuestAddress){address}, 4, GUEST_READ) == 4 &&
+                   __atomic_load_n((const uint32_t *)guest_memory_data(memory, address), __ATOMIC_SEQ_CST) !=
+                       (uint32_t)args[2];
+    kernel_lock_release(task);
+    if (mismatch) *value = -LINUX_EAGAIN;
+    return mismatch;
+}
+
 int64_t kernel_futex_op_tid(KernelFutexTable *table, const GuestMemory *memory,
                             const uint64_t args[6], const KernelFutexHooks *hooks, uint32_t tid) {
     if (!table->initialized) return -LINUX_ENOSYS;

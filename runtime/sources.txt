@@ -607,8 +607,6 @@ host/posix/ipc.c
 host/posix/dialer_host.c
 host/darwin/instance_jobs.c
 host/darwin/vp_store.c
-host/darwin/gpu_server.c
-host/darwin/gpu_proxy.c
 host/darwin/instance_service.c
 host/darwin/tty_mode.c
 host/darwin/serial_control.c
@@ -629,11 +627,11 @@ host/posix/ipc.c
 host/darwin/aarch64_guest.c
 host/darwin/shared_cache.c
 host/darwin/fixed_native.c
-host/darwin/guest_primitives.c
 host/darwin/shadow_share.c
 
 # The macOS AArch64 worker: a process its instance's supervisor spawns.
 [macos-worker]
+host/darwin/guest_primitives.c
 worker/darwin_aarch64.c
 host/darwin/hv_aarch64.c
 host/darwin/hv_aarch64_vm.c

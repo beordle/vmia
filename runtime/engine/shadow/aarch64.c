@@ -37,6 +37,7 @@ enum {
     // What a thread's code space is cut as (code_space.h).
     SPACE_CODE = RESERVE_PAGE_BYTES,
     PAGE_BUCKETS = FN_TABLE_SIZE / 4,
+    READ_EPOCHS = 256,
     REENTRY_INTERVAL_NS = 10 * 1000 * 1000,
 };
 
@@ -100,6 +101,8 @@ struct AArch64ShadowSpace {
     int64_t next_kick_ns;
     AArch64ThreadState *active;
     _Atomic(uint64_t) next_gen;
+    _Atomic uint64_t read_epochs[READ_EPOCHS];
+    size_t read_region;
     // The threads' return stacks (arch/aarch64/shadow_emit.c, "The return stack") hold host
     // addresses of translations: `returns_stale` once one of those goes or stops being right (its
     // page dropped or replaced, its bank retired), until drop_return_stacks empties them all.
@@ -153,7 +156,7 @@ const DebugOptionInfo aarch64_shadow_debug_options[] = {
     {NULL, NULL, NULL},
 };
 
-static int threaded_wanted(const AArch64ShadowHost *host) {
+int aarch64_shadow_wants_threaded(const AArch64ShadowHost *host) {
     const char *engine = debug_option("engine");
     return !host->allocate_code ||
            (engine && (!strcmp(engine, "threaded") || !strcmp(engine, "threaded-only")));
@@ -169,7 +172,7 @@ AArch64ShadowSpace *aarch64_shadow_init(const AArch64ShadowHost *host) {
     AArch64ShadowSpace *engine = calloc(1, sizeof(*engine));
     if (!engine) return NULL;
     engine->host = host;
-    engine->threaded = threaded_wanted(host);
+    engine->threaded = aarch64_shadow_wants_threaded(host);
     engine->return_gen = 1; // the threads' states start zeroed, their ret_gen 0
     engine->watch_ops = watch_ops;
     if (host->write_guest) engine->watch_ops.write_through = watch_write_through;
@@ -190,6 +193,8 @@ static const GuestWindow *window_of(const AArch64ShadowSpace *engine) {
 void aarch64_shadow_thread_attach(AArch64ShadowSpace *engine, AArch64ThreadState *state) {
     state->engine = engine;
     state->table_base = (uintptr_t)engine->table;
+    // Generations are unique only within this engine.
+    memset(&state->threaded.cache, 0, sizeof(state->threaded.cache));
     const GuestWindow *window = window_of(engine);
     if (window) {
         // x27 (the trampolines load it from here): the base, or a chunked window's delta table.
@@ -606,6 +611,44 @@ static void flush_synced(AArch64ShadowSpace *engine, AArch64ThreadState *state) 
 
 static void share_changed_locked(AArch64ShadowSpace *engine, uint64_t start, uint64_t size);
 
+// An epoch is shared by pages whose page numbers hash to the same bucket. A
+// collision discards an optimization, never grants a guest memory access.
+// Only engine-private threaded banks hold these pointers.
+// Fold high bits too. The heap and loader mappings often grow down
+// from different large powers of two with the same low page numbers.
+static inline uint64_t read_bucket(uint64_t page) {
+    page ^= page >> 32;
+    page ^= page >> 16;
+    page ^= page >> 8;
+    return page % READ_EPOCHS;
+}
+
+static void invalidate_reads(AArch64ShadowSpace *engine, uint64_t start, size_t size) {
+    if (!engine->threaded || !size) return;
+    uint64_t first = start >> FN_PAGE_SHIFT;
+    uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) >> FN_PAGE_SHIFT;
+    if (last - first >= READ_EPOCHS - 1) {
+        for (unsigned i = 0; i < READ_EPOCHS; ++i)
+            atomic_fetch_add_explicit(&engine->read_epochs[i], 1, memory_order_release);
+        return;
+    }
+    for (uint64_t page = first; page <= last; ++page)
+        atomic_fetch_add_explicit(&engine->read_epochs[read_bucket(page)], 1, memory_order_release);
+}
+
+static const _Atomic uint64_t *read_epoch(void *context, uint64_t addr, unsigned width) {
+    AArch64ShadowSpace *engine = context;
+    const GuestMemory *memory = engine->host->memory;
+    if (memory->lazy || memory->swap || !guest_memory_region_near(memory, addr, &engine->read_region)) return NULL;
+    const GuestRegion *r = &memory->regions[engine->read_region];
+    unsigned access = GUEST_READ | GUEST_WRITE | GUEST_SHARED | GUEST_SYSV_SHARED | GUEST_NO_ACCESS;
+    if ((r->permissions & access) != GUEST_READ || r->file || width > r->size - (addr - r->start.value))
+        return NULL;
+    // Exclude private mappings of external files without an owned image.
+    if (!(r->permissions & GUEST_ANONYMOUS) && !kernel_object_valid(r->object)) return NULL;
+    return &engine->read_epochs[read_bucket(addr >> FN_PAGE_SHIFT)];
+}
+
 void aarch64_shadow_invalidate(AArch64ShadowSpace *engine, uint64_t start, size_t size) {
     if (size) {
         share_changed_locked(engine, start, size);
@@ -620,6 +663,7 @@ void aarch64_shadow_invalidate(AArch64ShadowSpace *engine, uint64_t start, size_
 }
 
 static void invalidate_code_locked(AArch64ShadowSpace *engine, uint64_t start, size_t size) {
+    invalidate_reads(engine, start, size);
     uint64_t mask = FN_CODE_SIZE - 1;
     uint64_t first = start & ~mask;
     uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) & ~mask;
@@ -680,6 +724,7 @@ size_t aarch64_shadow_copy_out(AArch64ShadowSpace *engine, const GuestMemory *me
                                const void *src, size_t size) {
     unsigned permissions = region->permissions;
     if (!(permissions & (GUEST_SHARED | GUEST_EXEC))) {
+        if (!(permissions & GUEST_WRITE)) invalidate_reads(engine, dst.value, size);
         guest_memory_write(memory, dst.value, src, size);
         return size;
     }
@@ -761,15 +806,21 @@ int aarch64_shadow_write_fault(AArch64ShadowSpace *engine, uint64_t guest_addr, 
     return result == SHADOW_WATCH_RETRY ? AARCH64_WRITE_RETRY : 0;
 }
 
-static int page_is_immutable(AArch64ShadowSpace *engine, const GuestMemory *memory, uint64_t guest_page) {
+static int page_is_immutable(AArch64ShadowSpace *engine, const GuestMemory *memory, uint64_t guest_page,
+                             int *literal_data) {
+    *literal_data = 0;
     // Shared code can change through another mapping, which the engine watches for only with
     // protect_shared.
     unsigned shared = engine->host->protect_shared ? GUEST_SHARED : 0;
     for (size_t i = 0; i < memory->region_count; ++i) {
         GuestRegion r = *guest_region_at(memory, i);
         uint64_t off = guest_page - r.start.value;
-        if (off < r.size && FN_CODE_SIZE <= r.size - off)
+        if (off < r.size && FN_CODE_SIZE <= r.size - off) {
+            // A code digest alone does not grant a data read. Reject
+            // execute-only mappings, shared aliases and retained files.
+            *literal_data = !r.file && (r.permissions & (GUEST_READ | GUEST_SHARED | GUEST_SYSV_SHARED)) == GUEST_READ;
             return (r.permissions & (GUEST_EXEC | GUEST_WRITE | shared)) == GUEST_EXEC;
+        }
     }
     return 0;
 }
@@ -876,7 +927,8 @@ static void share_quit_locked(AArch64ShadowSpace *engine);
 // cannot be translated.
 static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t unit, size_t *need, AArch64ShadowPage **out) {
     const GuestMemory *memory = engine->host->memory;
-    int immutable = page_is_immutable(engine, memory, unit);
+    int literal_data;
+    int immutable = page_is_immutable(engine, memory, unit, &literal_data);
     int writable = guest_memory_piece_prefix(memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_WRITE) == FN_CODE_SIZE;
     if (writable && engine->host->watch) shadow_watch_arm(&engine->watch, unit & ~(uint64_t)(FN_PAGE_SIZE - 1));
     if (engine->host->protect_shared && engine->host->watch &&
@@ -928,6 +980,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
             ? engine->host->fixed_window_tail_bits : 0,
         .darwin_syscalls = engine->host->darwin_syscalls && *engine->host->darwin_syscalls,
         .immutable = immutable, .cpu = engine->host->cpu, .isa = engine->host->isa,
+        .fold_literals = engine->threaded && immutable && literal_data,
         // A shared unit's code is followed by what the engine keeps of it (AArch64UnitMeta).
         .max_code_bytes = space->code_end - space->code - (shared ? SHARE_META_MAX : 0),
         .window = aarch64_shadow_window_mode(window_of(engine)),
@@ -964,6 +1017,9 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
         free(copy);
         return -1;
     }
+
+    if (req.fold_literals && !req.single_step && !req.breakpoint_count)
+        aarch64_threaded_bind_reads(&res, unit, read_epoch, engine);
 
     // The code goes where it was translated for, the start of the code space, which had room.
     size_t shadow_bytes = (res.code_bytes + 15u) & ~(size_t)15u;
@@ -1210,6 +1266,7 @@ found:
             goto retry;
         }
         pin_entry(engine, state);
+        if (engine->threaded) state->threaded.cache.generation = page->generation;
         state->seen_gen = atomic_load_explicit(&engine->next_gen, memory_order_acquire);
     }
     drop_return_stacks(engine);
@@ -1273,7 +1330,10 @@ const AArch64ThreadedOp *aarch64_shadow_threaded_lookup(AArch64ThreadState *stat
         __atomic_store_n(&state->shadow_epoch, __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
         atomic_thread_fence(memory_order_seq_cst);
         AArch64ShadowPage *page = published_page(engine, guest_pc);
-        if (page) return (const AArch64ThreadedOp *)translation_of(page, guest_pc);
+        if (page) {
+            state->threaded.cache.generation = page->generation;
+            return (const AArch64ThreadedOp *)translation_of(page, guest_pc);
+        }
     }
     lock_engine(engine);
     aarch64_shadow_leave_locked(state);
@@ -1443,8 +1503,8 @@ uintptr_t aarch64_shadow_resolve_learn(AArch64ThreadState *state, uintptr_t site
 // a host signal steered the thread: its safe point (aarch64.h).
 uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t guest_pc) {
     AArch64ShadowSpace *engine = state->engine;
-    // A fault of the threaded tier: the trampoline saved the library's registers, and the guest's
-    // are the tier's, at the instruction it ran.
+    // A threaded fault names the faulting instruction. A cooperative kick names the
+    // instruction to resume. In either case the tier still owns the guest registers.
     if (state->threaded.active) {
         aarch64_threaded_save(state);
         guest_pc = state->threaded.pc;
@@ -1606,6 +1666,7 @@ void aarch64_shadow_reset(AArch64ShadowSpace *engine) {
     memset(engine->page_buckets, 0, sizeof(engine->page_buckets));
     shadow_watch_reset(&engine->watch);
     // What other threads translate meanwhile is of the old program (their banks go below).
+    invalidate_reads(engine, 0, SIZE_MAX);
     shadow_translations_stale(&engine->translations, 0, UINT64_MAX);
     engine->static_bank = engine->jit_bank = NULL;
     for (CodeBank *bank = atomic_load(&engine->banks); bank; bank = atomic_load(&bank->next))
