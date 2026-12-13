@@ -173,6 +173,8 @@ runtime/host/darwin/darwin_display.* BGI
 runtime/host/darwin/launch.* BGI
 tests/elf-runtime/fixtures/darwin_net_accounting.c I
 tests/elf-runtime/fixtures/darwin_volume_attrs.c I
+tests/elf-runtime/fixtures/darwin_gui_qos.c I
+runtime/host/darwin/gui_qos.h       BGI
 tests/elf-runtime/fixtures/darwin_sha256.c I
 runtime/third_party/mbedtls/vmia/mbedtls/mbedtls_config.h I
 tests/elf-runtime/fixtures/darwin_iokit_child.c I
@@ -895,6 +897,12 @@ check_I() {
             return
         fi
         printf '%s\n' '    Darwin SHA-256 page hashes match the portable implementation'
+        if ! xcrun clang -Wall -Wextra -Werror -O2 -I "$runtime" \
+            "$runtime/../tests/elf-runtime/fixtures/darwin_gui_qos.c" -o "$out/I.gui-qos" || ! "$out/I.gui-qos"; then
+            fail I "Darwin host GUI child scheduling"
+            return
+        fi
+        printf '%s\n' '    Darwin host GUI child scheduling: passed'
         volume_test=$out/I.volume-attrs
         darwin_vm=$out/I.worker/vmia
         if ! {

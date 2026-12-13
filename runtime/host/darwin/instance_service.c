@@ -1,9 +1,11 @@
 // An instance's service on a Darwin host (instance_service.h).
 
 #include "instance_service.h"
+#include "gui_qos.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread/qos.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -81,7 +83,7 @@ static int fs_shard_attach(InstanceService *service, int fd) {
 }
 
 int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, const char *scratch,
-                          const HostSerialConfig *serial, const char *egress) {
+                          const HostSerialConfig *serial, const char *egress, int gui_host) {
     *service = (InstanceService){.jobs = {.events = -1, .shared_fd = -1, .record_fd = -1}, .broker = {-1, -1}, .stop = {-1, -1}};
     for (size_t i = 0; i < INSTANCE_FS_SHARDS; ++i) {
         service->shards[i].wake[0] = -1;
@@ -98,6 +100,12 @@ int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, 
         sigset_t all, saved;
         sigfillset(&all);
         pthread_sigmask(SIG_SETMASK, &all, &saved);
+        // A host GUI main thread blocks on each direct reply. Give its file
+        // servers a user-initiated QoS only for this kind of instance.
+        if (gui_host) darwin_gui_application_role();
+        pthread_attr_t attr;
+        int have_attr = gui_host && pthread_attr_init(&attr) == 0;
+        if (have_attr) (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
         for (size_t i = 0; i < INSTANCE_FS_SHARDS; ++i) {
             InstanceFsShard *shard = &service->shards[i];
             shard->root = &service->root;
@@ -106,10 +114,11 @@ int instance_service_init(InstanceService *service, const RootfsConfig *rootfs, 
                 fcntl(shard->wake[0], F_SETFD, FD_CLOEXEC);
                 fcntl(shard->wake[1], F_SETFD, FD_CLOEXEC);
                 fcntl(shard->wake[0], F_SETFL, O_NONBLOCK);
-                if (pthread_create(&shard->thread, NULL, fs_shard_loop, shard) == 0)
+                if (pthread_create(&shard->thread, have_attr ? &attr : NULL, fs_shard_loop, shard) == 0)
                     shard->started = 1;
             }
         }
+        if (have_attr) pthread_attr_destroy(&attr);
         pthread_sigmask(SIG_SETMASK, &saved, NULL);
     }
     if (error) instance_service_destroy(service);

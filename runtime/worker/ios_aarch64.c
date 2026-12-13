@@ -543,7 +543,7 @@ int vmia_ios_start(const RunSpec *spec, const VmiaIosCallbacks *callbacks, VmiaI
             return error;
         }
     }
-    error = instance_service_init(&self->service, &mounts, scratch, NULL, spec->egress);
+    error = instance_service_init(&self->service, &mounts, scratch, NULL, spec->egress, 0);
     if (!error) error = instance_service_start_restore(&self->service, getpid(), restore_pid);
     if (error) {
         snprintf(message, capacity, "cannot start the instance's service: %s", strerror(error));

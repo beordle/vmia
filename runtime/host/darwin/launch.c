@@ -1071,7 +1071,8 @@ int instance_run(const RunSpec *spec) {
         int error = darwin_serial_authorize(&serial, spec->serials[i].host, spec->serials[i].guest);
         if (error) return fail("--serial %s:%s: %s", spec->serials[i].host, spec->serials[i].guest, strerror(error));
     }
-    const InstanceSettings settings = {.egress = spec->egress, .serial = &serial, .record = spec->record,
+    const InstanceSettings settings = {.gui_host = spec->gui && !strcmp(spec->gui, "host"),
+                                       .egress = spec->egress, .serial = &serial, .record = spec->record,
                                        .record_full = spec->record_full, .record_tid = spec->record_tid};
 #if !defined(__aarch64__)
     if (spec->engine && strcmp(spec->engine, "hv") == 0)

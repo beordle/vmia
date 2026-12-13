@@ -10,6 +10,7 @@
 // (darwin_file.h).
 
 #include "darwin_guest.h"
+#include "gui_qos.h"
 #include "core/task/darwin_syscall.h"
 #include "guest_primitives.h"
 #include "window_memory.h"
@@ -165,7 +166,10 @@ static KernelEgressConfig darwin_egress;
 // What the worker gives (darwin_guest_set_settings), or NULL: its own streams, a direct network.
 static const DarwinGuestSettings *given;
 
-void darwin_guest_set_settings(const DarwinGuestSettings *settings) { given = settings; }
+void darwin_guest_set_settings(const DarwinGuestSettings *settings) {
+    given = settings;
+    if (darwin_guest_host_display()) darwin_gui_application_role();
+}
 
 int darwin_guest_host_display(void) { return given && given->gui_host; }
 
@@ -1359,6 +1363,8 @@ static pid_t fork_host_child(sigset_t *mask) {
     kernel_epoll_before_fork(host_events_registry());
     pid_t pid = fork();
     int error = errno;
+    // Restore scheduling before rebuilding the child's memory and engine.
+    if (!pid && darwin_guest_host_display()) darwin_gui_fork_main();
     if (pid) {
         kernel_epoll_after_fork_parent(host_events_registry());
         kernel_file_locks_after_fork_parent();
