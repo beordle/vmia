@@ -667,7 +667,16 @@ static int follow_link(Resolve *at, const char *name, int by_node) {
             kernel_dcache_put(entry);
             return -LINUX_ENAMETOOLONG;
         }
-        length = mount->ops->readlink(mount->fs, at->here.node, at->scratch, at->target, sizeof(at->target));
+        // For a single link at the root the tree server can select the
+        // visible layer and read the raw target in one trip. The pending
+        // suffix, mount crossings and link limit stay with this walk.
+        KernelStat ignored;
+        if (by_node && mount->stat_tree && at_mount_root(at) && at->absolute_length == 1 &&
+            !at->files->root.mount && at->policy <= KERNEL_FS_CACHE_REVALIDATE &&
+            mount->stat_tree(mount->fs, name, KERNEL_TREE_READLINK, &ignored, at->target) == KERNEL_FS_RAW_LINK)
+            length = (int64_t)strlen(at->target);
+        else
+            length = mount->ops->readlink(mount->fs, at->here.node, at->scratch, at->target, sizeof(at->target));
         if (entry && length >= 0 && (size_t)length < sizeof(at->target))
             kernel_dentry_set_link(entry, at->target, (size_t)length);
     }
