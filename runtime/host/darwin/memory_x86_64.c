@@ -306,19 +306,21 @@ void darwin_x86_memory_destroy(DarwinX86Memory *address_space) {
     }
     if (address_space->fixed_size)
         munmap((void *)(uintptr_t)address_space->fixed_start, address_space->fixed_size);
-    guest_regions_dispose(memory);
+    mm_regions_release(memory);
     *memory = (GuestMemory){.page_size = memory->page_size};
     *address_space = (DarwinX86Memory){0};
 }
 
 static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const uint64_t args[6]) {
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(space, args, NULL);
-    const GuestFdResource *resource = guest_fd_get(files, (int)(uint32_t)args[4]);
+    GuestFileDescription *file = guest_fd_file(files, (int)(uint32_t)args[4]);
+    const GuestFdResource *resource = guest_file_resource(file);
     if (!resource) return -LINUX_EBADF;
+    GuestMapping mapping = mm_file_mapping(file, args[5]);
     const void *pack_bytes;
     size_t pack_size;
     if (!kernel_imagefs_contents(resource, &pack_bytes, &pack_size)) {
-        MmSource copy = {.host_file = -1, .contents = pack_bytes, .length = pack_size};
+        MmSource copy = {.mapping = mapping, .host_file = -1, .contents = pack_bytes, .length = pack_size};
         return mm_map(space, args, &copy);
     }
     if (kernel_imagefs_is_file(resource)) {
@@ -327,7 +329,7 @@ static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const 
         int err = kernel_imagefs_read_slice(resource, args[5], (size_t)args[1], &slice, &slice_len);
         if (err) return err;
         uint64_t zero_off[6] = {args[0], args[1], args[2], args[3], args[4], 0};
-        MmSource copy = {.host_file = -1, .contents = slice, .length = slice_len};
+        MmSource copy = {.mapping = mapping, .host_file = -1, .contents = slice, .length = slice_len};
         int64_t res = mm_map(space, zero_off, &copy);
         free(slice);
         return res;
@@ -346,7 +348,7 @@ static int64_t map_guest(const MmSpace *space, const GuestFdTable *files, const 
         fd = (int)handle;
     }
     if (fd < 0) return -LINUX_ENODEV;
-    MmSource source = {.host_file = fd};
+    MmSource source = {.mapping = mapping, .host_file = fd};
     return mm_map(space, at, &source);
 }
 

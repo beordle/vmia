@@ -292,7 +292,17 @@ thread start. A member that forks re-arms the watch for its child, and one that 
 already hung up ends at once. Where the host refuses (no `/proc`), a thread blocked in `poll`
 does the same, ending the process with `_exit`, status 128 + `SIGKILL`. A member stopped by a
 host `SIGSTOP` goes when continued.
-Windows: kill on job close. macOS: the lifetime socket.
+Windows kills the members when the job closes.
+
+On macOS each member has a separate lifetime socket pair. The supervisor keeps its end
+until the entire member group has closed the other end. A standalone worker starts one
+signal-masked host thread before guest execution. It blocks on `WORKER_LIFETIME_FD` without
+polling. A native fork inherits the socket and starts its own watcher. Guest processes that
+share a worker share its watcher. Embedded guests do not start one. EOF or reset means the
+supervisor is gone. The worker records the loss if recording is available and ends only its
+own host process with `_exit(125)`, without taking guest locks or waiting for broker replies.
+A stopped host process observes the loss when it resumes. For an intentional shutdown the
+supervisor still terminates member groups and waits for their lifetime endpoints to close.
 
 **Who reports a dead host process.** The FUSE design introduces one fan-out,
 `kernel_instance_process_gone`, which ends the process in the table and drops what it held in

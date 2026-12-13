@@ -191,6 +191,8 @@ void darwin_guest_set_engine(const DarwinGuestEngine *engine);
 // the thread's SIGNAL locks held (the thread list is SIGNAL's in core); neither with the engine's lock.
 void darwin_guest_thread_attach(DarwinGuestThread *thread, pthread_t host);
 void darwin_guest_thread_detach(DarwinGuestThread *thread);
+// Called only by a standalone worker. The other socket end belongs solely to its supervisor.
+int darwin_guest_watch_supervisor(int lifetime);
 // pthread_create for the worker: the new thread starts with every host signal blocked, until it
 // enters the guest thread it runs.
 int darwin_guest_create_host_thread(pthread_t *thread, void *(*start)(void *), void *argument);

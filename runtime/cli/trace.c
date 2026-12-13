@@ -37,7 +37,9 @@ static const char *const kinds[REC_COUNT] = {
     "binder.death", "binder.wait", "binder.fail", "binder.notify",
     "binder.notice_queue", "mach.send", "mach.receive", "mach.wait", "workqueue.dispatch", "mach.route",
     "memory.psi", "memory.oom_adj", "power.acquire", "power.release", "power.stats", "resource.limit", "sched.slice", "sched.wake", "memory.map", "sched.execution", "memory.vma",
-    "mach.wake", "mach.locked"
+    "mach.wake", "mach.locked",
+    "instance.member_start", "instance.member_exit", "instance.stop", "instance.terminate", "instance.supervisor_exit",
+    "instance.worker_end", "instance.exit_detail"
 };
 
 static const char *pool_name(unsigned id) {
@@ -104,6 +106,16 @@ static int match(const Query *q, const RecordEvent *e) {
            (!q->kind || !strncmp(category(e->kind), q->kind, strlen(q->kind))) &&
            (!q->resource || !strcmp(resource_name(e), q->resource)) &&
            (!q->comm || !strcmp(q->comm, e->comm));
+}
+
+static const char *host_cause(const RecordEvent *event) {
+    if (event->kind < REC_MEMBER_START || event->kind > REC_EXIT_DETAIL) return NULL;
+    static const char *const causes[] = {
+        "started", "exited", "signaled", "dumped", "wait_error", "control", "cleanup", "interrupt",
+        "error", "boot_end", "kill_group", "supervisor_lost", "lifetime_error", "guest_end", "guest_signal",
+        "unspecified", "memory", "code_signature", "decrypt"
+    };
+    return event->code < sizeof(causes) / sizeof(*causes) ? causes[event->code] : "unknown";
 }
 
 static const char *reason(unsigned value) {
@@ -188,7 +200,15 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
     static const char *const outcomes[] = {"yield", "park", "hold", "quantum", "kick", "service"};
     const char *outcome = e->code < sizeof(outcomes) / sizeof(*outcomes) ? outcomes[e->code] : "unknown";
     uint64_t off_cpu = duration > e->slice.cpu_ns ? duration - e->slice.cpu_ns : 0;
+    const char *cause = host_cause(e);
     if (!q->json && !q->perfetto) {
+        if (cause) {
+            printf("%" PRIu64 " %u/%" PRIu64 " %s observer=%d supervisor=%d member=%d cause=%s signal=%d sender=%d result=%" PRId64 "\n",
+                   e->time, s->source, s->seq, category(e->kind), e->host.observer,
+                   e->host.supervisor, e->host.member, cause,
+                   e->host.signal, e->host.sender, e->result);
+            return;
+        }
         printf("%" PRIu64 " %u/%" PRIu64 " %d:%d@%" PRIu64 " ", e->time, s->source, s->seq,
                e->pid, e->tid, e->identity);
         quote(e->comm);
@@ -261,6 +281,14 @@ static void render(const Query *q, const Sample *s, const char *edge, uint64_t n
     quote(e->comm);
     const char *resource = resource_name(e);
     RecordEvent plain;
+    if (cause) {
+        printf(",\"supervisor_pid\":%d,\"member_pid\":%d,\"cause\":\"%s\",\"host_signal\":%d,\"sender_pid\":%d",
+               e->host.supervisor, e->host.member, cause, e->host.signal, e->host.sender);
+        if (e->host.observer) printf(",\"observer_pid\":%d", e->host.observer);
+        plain = *e;
+        plain.object = plain.transaction = plain.parent = 0;
+        e = &plain;
+    }
     if (e->kind == REC_WAKE_SOURCE) printf(",\"waker_identity\":%" PRIu64, e->object);
     if (e->kind == REC_MAPPING)
         printf(",\"map_calls\":%" PRIu64 ",\"map_bytes\":%" PRIu64 ",\"map_ns\":%" PRIu64

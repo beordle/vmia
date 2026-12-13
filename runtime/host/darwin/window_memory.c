@@ -402,13 +402,13 @@ void darwin_space_destroy(DarwinGuestSpace *space) {
     if (space->kind == DARWIN_SPACE_SUBPAGES) {
         kernel_objects_forget(&space->memory);
         subpage_destroy(space->subpage_mappings);
-        guest_regions_dispose(&space->memory);
+        mm_regions_release(&space->memory);
         *space = (DarwinGuestSpace){0};
         return;
     }
     if (space->kind == DARWIN_SPACE_RESERVED && space->size) {
         kernel_objects_forget(&space->memory);
-        guest_regions_dispose(&space->memory);
+        mm_regions_release(&space->memory);
         space->memory.stack = (GuestRegion){0};
         space->memory.window = NULL;
         darwin_advice_release(&space->advice);
@@ -422,7 +422,7 @@ void darwin_space_destroy(DarwinGuestSpace *space) {
     // What the guest mapped goes with the window's reservations: only the objects its regions name
     // are let go of here.
     kernel_objects_forget(&space->memory);
-    guest_regions_dispose(&space->memory);
+    mm_regions_release(&space->memory);
     space->memory.stack = (GuestRegion){0};
     space->memory.window = NULL;
     darwin_advice_release(&space->advice);

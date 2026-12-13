@@ -1,7 +1,10 @@
 """Integration test for VMIA recording on Apple Silicon. Runs only native HV."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -26,11 +29,97 @@ def check(vm, tmp):
         return json.loads(cli("trace", kind, path, *args, "--json"))
 
     for program in ("devices", "record_wait", "boot_kernel", "timerfd_cancel_on_set", "hv_sched_wake",
-                    "hv_poll_local", "hv_map_range", "hv_vma"):
+                    "hv_poll_local", "hv_map_range", "hv_vma", "hv_maps"):
         base = here.parent / "elf-runtime/fixtures" if program.startswith(("timerfd", "hv_")) else here
         subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-static", "-O2", "-UNDEBUG", "-Wall",
                         "-Wextra", "-Werror", base / (program + ".c"), "-o", root / program], check=True)
     run = ["run", "--engine", "hv", "--debug", "aarch64-4k", "--root", str(root) + ":immutable"]
+    cli(*run, "/hv_maps")
+    # A supervisor-requested stop, a signal to the supervisor and a worker
+    # death can have the same shell status. Attribute them in the recording.
+    for mode in ("control", "interrupt", "worker", "supervisor"):
+        log = tmp / (mode + ".vmtrace")
+        with subprocess.Popen([vm, *run, "--name", mode, "--record", log, "/record_wait", "--supervised"],
+                              env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            assert child.stdout.readline().strip() == b"waiting"
+            start = query("timeline", log, "--kind", "instance.member_start")["events"][0]
+            supervisor, member = start["supervisor_pid"], start["member_pid"]
+            assert supervisor > 1 and member > 1 and supervisor != member
+            if mode == "control":
+                cli("stop", mode)
+            else:
+                # Scope signals to the test subprocess tree.
+                def parent(pid):
+                    return int(subprocess.check_output(["ps", "-p", str(pid), "-o", "ppid="]))
+                if supervisor <= 1 or member <= 1 or parent(supervisor) != child.pid or parent(member) != supervisor:
+                    raise AssertionError("unexpected supervisor or member PID")
+                if mode == "interrupt":
+                    os.kill(supervisor, signal.SIGTERM)
+                elif mode == "supervisor":
+                    # The launcher must still write to the original recording.
+                    original = log
+                    log = original.rename(tmp / "moved.vmtrace")
+                    original.write_bytes(b"replacement")
+                    # Leave stdin open. Closing it would release the fixture
+                    # even if it never noticed the supervisor's death.
+                    with closing(select.kqueue()) as queue:
+                        watch = select.kevent(member, filter=select.KQ_FILTER_PROC,
+                                              flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                              fflags=select.KQ_NOTE_EXIT)
+                        queue.control([watch], 0)
+                        os.kill(supervisor, signal.SIGKILL)
+                        observed = queue.control(None, 1, 5)
+                        assert observed and observed[0].ident == member and observed[0].fflags & select.KQ_NOTE_EXIT
+                else:
+                    os.kill(member, signal.SIGKILL)
+            status = child.wait(timeout=25)
+            _, err = child.communicate(timeout=10)
+            assert status == (125 if mode == "supervisor" else 137), (mode, status, err)
+        events = query("timeline", log, "--kind", "instance.")["events"]
+        assert [e["args"] for e in query("export", log, "--kind", "instance.")["traceEvents"]] == events
+        assert all(e["supervisor_pid"] == supervisor and e["pid"] == e["tid"] == 0 for e in events)
+        reaped, = [e for e in events if e["event"] == "instance.supervisor_exit"]
+        assert reaped["observer_pid"] == child.pid and reaped["comm"] == "launcher"
+        assert reaped["member_pid"] == reaped["sender_pid"] == reaped["result"] == 0
+        assert all(e["observer_pid"] == supervisor for e in events if e["comm"] == "supervisor")
+        if mode == "supervisor":
+            assert original.read_bytes() == b"replacement"
+            assert reaped["cause"] == "signaled" and reaped["host_signal"] == signal.SIGKILL
+            # EOF and waitpid are independently observed, in either order.
+            lost, = [e for e in events if e["event"] == "instance.worker_end"]
+            assert lost["comm"] == "worker" and lost["observer_pid"] == lost["member_pid"] == member
+            assert lost["cause"] == "supervisor_lost" and lost["result"] == 125 and not lost["host_signal"]
+            assert len(events) == 3 and events[0] == start, events
+            continue
+        assert events[-1] == reaped and not any(e["event"] == "instance.worker_end" for e in events)
+        assert reaped["cause"] == "exited" and reaped["host_signal"] == 0
+        exit_event, = [e for e in events if e["event"] == "instance.member_exit"]
+        assert exit_event["member_pid"] == member and exit_event["host_signal"] == signal.SIGKILL
+        stop, = [e for e in events if e["event"] == "instance.stop"]
+        if mode == "worker":
+            assert stop["cause"] == "cleanup" and events.index(exit_event) < events.index(stop)
+        else:
+            assert stop["cause"] == mode, events
+            kill, = [e for e in events if e["event"] == "instance.terminate"]
+            assert events.index(stop) < events.index(kill) < events.index(exit_event)
+            assert not kill["result"] and kill["member_pid"] == member
+            if mode == "interrupt":
+                assert stop["host_signal"] == signal.SIGTERM and stop["sender_pid"] in (0, os.getpid())
+    # Same shell status as a host SIGKILL. A guest signal reaches the
+    # worker's default action before the host observes signal death.
+    for arg, cause, outcome, sig, result in (
+            ("--exit-137", "guest_end", "exited", 0, 137),
+            ("--self-kill", "guest_signal", "signaled", signal.SIGKILL, 0)):
+        log = tmp / (arg + ".vmtrace")
+        ended = subprocess.run([vm, *run, "--record", log, "/record_wait", arg], env=env, timeout=20)
+        assert ended.returncode == 137
+        events = query("timeline", log, "--kind", "instance.")["events"]
+        report, = [e for e in events if e["event"] == "instance.worker_end"]
+        observed, = [e for e in events if e["event"] == "instance.member_exit"]
+        assert report["cause"] == cause and observed["cause"] == outcome
+        assert report["result"] == 137 and observed["result"] == result
+        assert report["host_signal"] == observed["host_signal"] == sig
+        assert events.index(report) < events.index(observed)
     # A local stream has no host fd. With stdin at EOF, polling fd 0 by
     # mistake would generate thousands of retries during this single wait.
     local = tmp / "local.vmtrace"
@@ -239,6 +328,11 @@ def check(vm, tmp):
         assert chain[0]["peer_tid"] == chain[1]["tid"] and chain[0]["tx"]
         assert child.wait(timeout=30) == 0
     assert not query("waits", pending)["events"]
+    ended = query("timeline", pending, "--kind", "instance.member_exit")["events"]
+    assert len(ended) == 1 and ended[0]["cause"] == "exited" and ended[0]["result"] == 0, ended
+    reported, = query("timeline", pending, "--kind", "instance.worker_end")["events"]
+    assert reported["cause"] == "guest_end" and reported["result"] == 0
+    assert reported["observer_pid"] == ended[0]["member_pid"] and reported["time_ns"] <= ended[0]["time_ns"]
 
     live = tmp / "live.vmtrace"
     with subprocess.Popen([vm, *run, "--name", "record-wait", "--record", live, "--record-full", "--record-tid", "1", "/record_wait"],

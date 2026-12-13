@@ -14,6 +14,7 @@
 #include "boot_ios.h"
 #include "checkpoint_channel.h"
 #include "darwin_display.h"
+#include "darwin_guest.h"
 #include "darwin_trace.h"
 #include "instance.h"
 #include "vp_store.h"
@@ -527,7 +528,8 @@ int instance_role(int argc, char **argv) {
             return INSTANCE_FAILED;
         }
     }
-    int status = darwin_worker_main(&start);
+    error = darwin_guest_watch_supervisor(WORKER_LIFETIME_FD);
+    int status = error ? fail("cannot watch worker lifetime: %s", strerror(error)) : darwin_worker_main(&start);
     worker_start_free(&start);
     free(bytes);
     return status;

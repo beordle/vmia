@@ -470,7 +470,7 @@ int nommu_space_cache_page(NommuSpace *space, uint64_t va, unsigned access, uint
 void nommu_space_destroy(NommuSpace *space) {
     if (!space->paged.slot) return;
     nommu_space_reset(space);
-    guest_regions_dispose(&space->memory);
+    mm_regions_release(&space->memory);
     free_window_tables(space);
 }
 

@@ -871,6 +871,10 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
         regions[memory->region_count++] = (GuestRegion){.start = {(uintptr_t)stack - page}, .size = page,
                                                        .permissions = GUEST_ANONYMOUS};
         qsort(regions, memory->region_count, sizeof(*regions), compare_regions);
+        if (!engine.darwin_image &&
+            (kernel_image_mappings(memory, program_file, program, prog_view.entry.value - program->entry.value) ||
+             (has_interpreter && kernel_image_mappings(memory, interpreter_file, interpreter, loader_bias))))
+            return "cannot record ELF file mappings";
     }
     uint64_t random[4];
     arc4random_buf(random, sizeof(random));
@@ -1023,7 +1027,7 @@ void fixed_native_reset(DarwinGuestSpace *space) {
                           (size_t)memory->stack.size + memory->page_size);
     }
     kernel_objects_forget(memory);
-    guest_regions_dispose(memory);
+    mm_regions_release(memory);
     memory->stack = (GuestRegion){0};
     memory->fixed_start = 0;
     memory->fixed_end = 0;

@@ -18,13 +18,14 @@ static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
     enum { MAP_ANONYMOUS = 0x20 };
     MmSpace view = nommu_space_view(space_of_task(task));
     if (args[3] & MAP_ANONYMOUS) return mm_map(&view, args, NULL);
-    const GuestFdResource *file = guest_fd_get(task->process->files->table, (int)(uint32_t)args[4]);
-    return file ? nommu_map_open_file(&view, file, args) : -LINUX_EBADF;
+    GuestFileDescription *file = guest_fd_file(task->process->files->table, (int)(uint32_t)args[4]);
+    if (!file) return -LINUX_EBADF;
+    return nommu_map_open_file(&view, guest_file_resource(file), args, mm_file_mapping(file, args[5]));
 }
 
 static int64_t map_file(KernelTask *task, const GuestFdResource *file, const uint64_t args[6]) {
     MmSpace view = nommu_space_view(space_of_task(task));
-    return nommu_map_open_file(&view, file, args);
+    return nommu_map_open_file(&view, file, args, (GuestMapping){0});
 }
 
 static int64_t mem_unmap(KernelTask *task, uint64_t addr, uint64_t len) {

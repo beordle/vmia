@@ -21,6 +21,7 @@
 #include "guest_services.h"
 #include "host_abilities.h"
 #include "instance_jobs.h"
+#include "instance_record.h"
 #include "instance_shared.h"
 #include "proxy_fs.h"
 #include "shared_cache.h"
@@ -152,6 +153,9 @@ static struct {
     DarwinBootCode boot_code;
     KernelMount devices; // the lower layer of the kernel's /dev (darwin_devices_ops)
     int broker;
+    int lifetime; // only standalone workers, inherited across native fork
+    pid_t supervisor;
+    _Atomic(KernelRecording *) history;
     int trace_fd;
     const DarwinGuestEngine *engine;
     DarwinHostChild *host_children;
@@ -455,6 +459,11 @@ extern void darwin_host_crash_report(int linux_sig) __attribute__((weak));
 
 static void darwin_guest_on_exit_locked(int status, int signal_lock_held);
 
+static void record_worker_end(unsigned cause, int signal, int result) {
+    KernelRecording *log = atomic_load_explicit(&task.history, memory_order_acquire);
+    if (log) instance_record(log, REC_WORKER_END, cause, task.supervisor, getpid(), signal, 0, result);
+}
+
 static void default_action(int signal) {
 #if defined(__aarch64__)
     if (darwin_host_crash_report) darwin_host_crash_report(signal);
@@ -466,6 +475,7 @@ static void default_action(int signal) {
         if (signal >= 19 && signal <= 22) return; // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
         darwin_host_end(128 + signal);
     }
+    if (signal < 19 || signal > 22) record_worker_end(REC_HOST_GUEST_SIGNAL, host, 128 + signal);
     if (!host) {
         darwin_guest_on_exit_locked(128 + signal, 1);
         _exit(128 + signal);
@@ -567,6 +577,33 @@ int darwin_guest_create_host_thread(pthread_t *thread, void *(*start)(void *), v
     int error = pthread_create(thread, NULL, start, argument);
     pthread_sigmask(SIG_SETMASK, &mask, NULL);
     return error;
+}
+
+// This socket carries no data. The supervisor keeps its end until it has
+// observed the entire member group die. EOF can therefore only mean that
+// it abandoned the group. Never signal a numeric PID or take guest locks.
+static void *watch_supervisor(void *unused) {
+    (void)unused;
+    char byte;
+    ssize_t n;
+    do { n = recv(task.lifetime, &byte, 1, 0); } while (n < 0 && errno == EINTR);
+    if (!n || (n < 0 && errno == ECONNRESET)) record_worker_end(REC_HOST_SUPERVISOR_LOST, 0, 125);
+    else record_worker_end(REC_HOST_LIFETIME_ERROR, 0, n < 0 ? -errno : -EPROTO);
+    _exit(125);
+}
+
+static int start_lifetime_watch(void) {
+    pthread_t thread;
+    int error = darwin_guest_create_host_thread(&thread, watch_supervisor, NULL);
+    if (!error) pthread_detach(thread);
+    return error;
+}
+
+int darwin_guest_watch_supervisor(int lifetime) {
+    if (lifetime <= 0 || fcntl(lifetime, F_GETFD) < 0) return EBADF;
+    task.lifetime = lifetime;
+    task.supervisor = getppid();
+    return start_lifetime_watch();
 }
 
 // Only a standalone worker can leave the root relay to process exit.
@@ -970,6 +1007,8 @@ int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, 
     root.rlimits[7][0] = root.rlimits[7][1] = GUEST_FD_LIMIT;
     guest_fd_table_init(&root.files);
     if (darwin_instance_shared_attach(&shared_instance, broker)) return -1;
+    // The successful mapping lives until host process exit.
+    if (task.lifetime) atomic_store_explicit(&task.history, shared_instance.instance.record, memory_order_release);
     shared_instance.unix_sockets.block = darwin_io_hooks;
     root.process.instance = &shared_instance.instance;
     root.process.pid = shared_instance.processes.self;
@@ -1409,6 +1448,8 @@ static pid_t fork_host_child(sigset_t *mask) {
     kernel_epoll_before_fork(host_events_registry());
     pid_t pid = fork();
     int error = errno;
+    // fork copies descriptors, but not the thread blocked on the lifetime socket.
+    if (!pid && task.lifetime && start_lifetime_watch()) _exit(125);
     // Restore scheduling before rebuilding the child's memory and engine.
     if (!pid && darwin_guest_host_display()) darwin_gui_fork_main();
     if (pid) {
@@ -1489,17 +1530,19 @@ static int64_t managed_map(void *space, const uint64_t args[6], const MmSource *
     return mm_map(space, args, source);
 }
 
-static int64_t map_managed_guest(const GuestFdResource *resource, const uint64_t args[6]) {
+static int64_t map_managed_guest(GuestFileDescription *file, const uint64_t args[6]) {
     MmSpace space = memory_space();
     if (args[3] & LINUX_MAP_ANONYMOUS) return mm_map(&space, args, NULL);
-    if (resource->ops && resource->ops->mmap) return resource->ops->mmap(resource->metadata, args, managed_map, &space);
+    const GuestFdResource *resource = guest_file_resource(file);
+    MmFileMap call = {&space, managed_map, mm_file_mapping(file, args[5])};
+    if (resource->ops && resource->ops->mmap) return resource->ops->mmap(resource->metadata, args, mm_map_backing, &call);
     if (kernel_tmpfs_is_memfd(resource) || kernel_tmpfs_is_darwin_shm(resource))
-        return kernel_tmpfs_object_map(resource, args, managed_map, &space);
+        return kernel_tmpfs_object_map(resource, args, mm_map_backing, &call);
     const void *pack_bytes;
     size_t pack_size;
     if (!kernel_imagefs_contents(resource, &pack_bytes, &pack_size)) {
         MmSource copy = {.host_file = -1, .contents = pack_bytes, .length = pack_size};
-        return mm_map(&space, args, &copy);
+        return mm_map_backing(&call, args, &copy);
     }
     if (kernel_imagefs_is_file(resource)) {
         unsigned char *slice = NULL;
@@ -1508,7 +1551,7 @@ static int64_t map_managed_guest(const GuestFdResource *resource, const uint64_t
         if (err) return err;
         uint64_t zero_off[6] = {args[0], args[1], args[2], args[3], args[4], 0};
         MmSource copy = {.host_file = -1, .contents = slice, .length = slice_len};
-        int64_t res = mm_map(&space, zero_off, &copy);
+        int64_t res = mm_map_backing(&call, zero_off, &copy);
         free(slice);
         return res;
     }
@@ -1529,7 +1572,7 @@ static int64_t map_managed_guest(const GuestFdResource *resource, const uint64_t
         if (access == O_WRONLY) return -LINUX_EACCES;
         MmSource source = {.host_file = handle, .writable = access == O_RDWR,
                            .shared_no_write = access == O_RDONLY, .object = kernel_object_tmpfs_key(identity)};
-        return mm_map(&space, at, &source);
+        return mm_map_backing(&call, at, &source);
     }
     if (fd < 0) return -LINUX_ENODEV;
     struct stat status;
@@ -1540,12 +1583,12 @@ static int64_t map_managed_guest(const GuestFdResource *resource, const uint64_t
     if ((mode & O_ACCMODE) == O_WRONLY) return -LINUX_EACCES;
     MmSource source = {.host_file = fd, .writable = (mode & O_ACCMODE) == O_RDWR,
                        .immutable_file = host->immutable_data != 0};
-    if ((args[3] & 0x0f) == 2) return mm_map(&space, args, &source);
+    if ((args[3] & 0x0f) == 2) return mm_map_backing(&call, args, &source);
     if (!source.writable && (args[2] & 2)) return -LINUX_EACCES;
     source.shared_no_write = !source.writable;
     if (current()->memory->objects)
         source.object = (KernelObjectKey){.kind = KERNEL_OBJECT_HOST_FILE, .key = {status.st_dev, status.st_ino}};
-    int64_t mapped = mm_map(&space, args, &source);
+    int64_t mapped = mm_map_backing(&call, args, &source);
     if (mapped >= 0 && current()->memory->objects)
         remember_snapshot_mapping(resource, kernel_object_lookup(current()->memory->objects, &source.object));
     return mapped;
@@ -2394,6 +2437,7 @@ void darwin_guest_terminal_signal(int signal) { kernel_signal_from_terminal(&roo
 
 static void darwin_guest_on_exit_locked(int status, int signal_lock_held) {
     if (__atomic_exchange_n(&root.exit_ran, 1, __ATOMIC_ACQ_REL)) return;
+    if (!signal_lock_held) record_worker_end(REC_HOST_GUEST_END, 0, status);
     // Mark all sibling threads exiting before tearing down Mach ports, so any thread woken
     // from mach_msg_receive with MACH_RECEIVE_PORT_DIED exits cleanly instead of returning
     // to userspace and trapping (e.g. CFRunLoop BRK turning clean exit(0) into SIGTRAP).
@@ -2501,7 +2545,7 @@ static int64_t mem_map(KernelTask *task, const uint64_t args[6]) {
         file = guest_fd_acquire(kernel_task_files(task)->table, (int)(uint32_t)args[4]);
         if (!file) return -LINUX_EBADF;
     }
-    int64_t result = memory_managed() ? map_managed_guest(guest_file_resource(file), args) : map_guest(file, args);
+    int64_t result = memory_managed() ? map_managed_guest(file, args) : map_guest(file, args);
     if (file) guest_file_release(file);
     return result;
 }

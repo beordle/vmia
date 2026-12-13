@@ -65,6 +65,7 @@ int instance_camera(const char *control, int present);
 typedef struct {
     pid_t supervisor;
     pthread_t gpu_thread;
+    struct KernelRecording *history; // launcher mapping, valid through waitpid
     char directory[64];
     char control[96];
 } PrivateInstance;

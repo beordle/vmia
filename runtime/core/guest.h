@@ -25,6 +25,13 @@ enum {
     GUEST_MAY_NOT_SHIFT = 12,   // shifted GUEST_READ/WRITE/EXEC that mprotect cannot add
 };
 
+// Guest file identity and byte position at the start of a VMA. Independent of the
+// host view (possibly a slice, a copy, or a different file) and of the futex key.
+typedef struct {
+    GuestFileDescription *file;
+    uint64_t offset, dev, ino;
+} GuestMapping;
+
 typedef struct {
     GuestAddress start;
     uint64_t size;
@@ -44,6 +51,7 @@ typedef struct {
     // mapping. Only core/mm/mm.c's region list sets it; a copy of a region elsewhere holds nothing.
     struct MmFile *file;
     uint64_t file_offset;
+    GuestMapping mapping; // one reference per live region, borrowed in temporary copies
 } GuestRegion;
 
 struct KernelObjects;

@@ -496,6 +496,24 @@ void kernel_image_copy(const GuestMemory *memory, uint64_t base, const KernelIma
     copy_segments((ImageSink){put_guest, &sink}, file, plan, plan->regions[0].start.value & ~(page_size - 1), page_size);
 }
 
+int kernel_image_mappings(GuestMemory *memory, const KernelImageFile *file, const ElfImage *plan, uint64_t bias) {
+    if (!file || !file->bytes || !plan->file_segments) return 0;
+    const KernelStat *st = &file->bytes->status;
+    GuestMapping mapping = {.file = file->file, .dev = st->dev, .ino = st->ino};
+    if (!mapping.ino && file->file) mapping = mm_file_mapping(file->file, 0);
+    if (!mapping.ino && !mapping.file) return 0;
+    uint64_t page = memory->page_size, mask = page - 1;
+    for (size_t i = 0; i < plan->region_count; ++i) {
+        KernelImageSegment segment;
+        kernel_image_segment(plan, i, page, &segment);
+        if (!segment.bytes || (segment.address & mask) || (segment.offset & mask)) continue;
+        mapping.offset = segment.offset;
+        int error = mm_record_mapping(memory, bias + segment.address, (segment.bytes + mask) & ~mask, mapping);
+        if (error) return error;
+    }
+    return 0;
+}
+
 static uint64_t linux_protection(unsigned permissions) {
     return (permissions & GUEST_READ ? 1 : 0) | (permissions & GUEST_WRITE ? 2 : 0) | (permissions & GUEST_EXEC ? 4 : 0);
 }
@@ -509,6 +527,7 @@ int64_t kernel_image_load(const MmSpace *space, Instance *instance, const Kernel
     if (base < 0) return base;
     if ((error = kernel_image_fill(space, instance, file, plan, (uint64_t)base))) goto failure;
     uint64_t bias = (uint64_t)base - low, previous_end = (uint64_t)base;
+    if ((error = kernel_image_mappings(space->memory, file, plan, bias))) goto failure;
     for (size_t i = 0; i < plan->region_count; ++i) {
         uint64_t start = (plan->regions[i].start.value & ~mask) + bias;
         if (start > previous_end && (error = mm_unmap(space, previous_end, start - previous_end))) goto failure;
