@@ -770,7 +770,7 @@ check_V() {
     else
         # A failed case's lines may be far above the end: those of the guests' checks that did not
         # end in ok (each prints "wasm: NAME ok" when it passed), then the end of the log.
-        grep -E '^(wasm|wisp|ir_wasm_diff|step) ' "$out/V.log" | grep -v ' ok$' | sed 's/^/    /' | tail -n 30
+        grep -E '^(wasm|wisp|ir_wasm_diff|step) |Error|FAILED' "$out/V.log" | grep -v ' ok$' | sed 's/^/    /' | tail -n 30
         printf '%s\n' '    ...'
         sed 's/^/    /' "$out/V.log" | tail -n 15
         fail V "vmia.wasm"

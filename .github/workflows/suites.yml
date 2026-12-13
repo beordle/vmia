@@ -102,14 +102,26 @@ jobs:
           { echo '### check_build.sh --only '"$LETTERS"; echo '```'; grep -E '^check [A-Z]:' "$RUNNER_TEMP/check.log" || :
             echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      # The checks leave directories no one may read (an immutable root's test): the upload's own
+      # walk stops at them, so the logs are gathered first, past what cannot be read.
+      - name: Gather logs
+        if: failure()
+        run: |
+          dest="$RUNNER_TEMP/logs-linux"
+          mkdir -p "$dest"
+          cp "$RUNNER_TEMP/check.log" "$dest/" 2>/dev/null || :
+          for root in "$RUNNER_TEMP/check" .moon/cache/out; do
+            [ -d "$root" ] || continue
+            find "$root" -type f \( -name '*.log' -o -name '*.out' -o -name '*.err' \) -size -4M 2>/dev/null |
+              while IFS= read -r file; do
+                mkdir -p "$dest/${file%/*}" && cp "$file" "$dest/$file" 2>/dev/null || :
+              done || : # find's status: some directories could not be read
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: logs-linux
-          path: |
-            ${{ runner.temp }}/check.log
-            ${{ runner.temp }}/check/**/*.log
-            .moon/cache/out/**/*.log
+          path: ${{ runner.temp }}/logs-linux
           if-no-files-found: ignore
           retention-days: 14
           overwrite: true
