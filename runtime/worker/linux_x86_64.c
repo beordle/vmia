@@ -2802,6 +2802,12 @@ static void enter_linux_sandbox(const RunSpec *spec) {
     if (host_sandbox_enter(&policy)) fail("cannot enter the host sandbox");
 }
 
+static void open_handoff(const RunSpec *spec) {
+    const char *why = posix_handoff_open(spec->root.host, spec->restore, spec->root.read_only, spec->standby,
+                                         &worker.pack, &worker.restore_fd, worker.pack_hash);
+    if (why) fail_setting("--handoff", why);
+}
+
 int instance_run(const RunSpec *spec) {
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
         fail("--engine hv is only supported on macOS Apple Silicon");
@@ -2826,11 +2832,8 @@ int instance_run(const RunSpec *spec) {
     }
     int restore = spec->restore != NULL;
     worker.spec = spec;
-    if (spec->handoff) {
-        const char *why = posix_handoff_open(spec->root.host, spec->restore, spec->root.read_only, spec->standby,
-                                             &worker.pack, &worker.restore_fd, worker.pack_hash);
-        if (why) fail_setting("--handoff", why);
-    }
+    int waiting_for_cut = spec->handoff && spec->standby && !strcmp(spec->standby, "-");
+    if (spec->handoff && !waiting_for_cut) open_handoff(spec);
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     // Who the guest's first process is (--user), and whether execve honors set-ID bits; a restore
     // takes both from its snapshot instead (kernel_cred_adopt).
@@ -2860,6 +2863,9 @@ int instance_run(const RunSpec *spec) {
     }
     take_name();
     open_instance(self);
+    // Initialise the empty process table and broker before the standby
+    // announces PINNED. No snapshot is opened or guest started here.
+    if (waiting_for_cut) open_handoff(spec);
     if (!spec->handoff && restore && !snapshot_is_http(spec->restore) && !snapshot_is_tcp(spec->restore))
         worker.restore_fd = open(spec->restore, O_RDONLY | O_CLOEXEC); // restore_snapshot says when it failed
     enter_linux_sandbox(spec);
