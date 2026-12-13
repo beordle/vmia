@@ -444,18 +444,34 @@ void nommu_space_reset(NommuSpace *space) {
     space->brk_start = space->brk = 0;
 }
 
-void nommu_space_destroy(NommuSpace *space) {
-    if (!space->paged.slot) return;
+static void free_window_tables(NommuSpace *space) {
     const NommuSpaceConfig *cfg = space->config;
     void *tables = space->tables;
-    nommu_space_reset(space);
-    guest_regions_dispose(&space->memory);
     if (cfg && cfg->free_tables) {
         cfg->free_tables(tables, guest_paged_table_bytes(cfg->chunk_shift, cfg->low_bytes));
     } else {
         free(tables);
     }
     *space = (NommuSpace){0};
+}
+
+void nommu_space_discard_window(NommuSpace *space) {
+    if (!space->paged.slot) return;
+    guest_paged_clear(&space->paged);
+    clear_high_bands(space);
+    free_window_tables(space);
+}
+
+int nommu_space_cache_page(NommuSpace *space, uint64_t va, unsigned access, uintptr_t bytes) {
+    if (!bytes || va >= space->high || ((va | bytes) & (NOMMU_PAGE - 1))) return -LINUX_EINVAL;
+    return paged_map_bytes(space, va, NOMMU_PAGE, page_access(access), bytes);
+}
+
+void nommu_space_destroy(NommuSpace *space) {
+    if (!space->paged.slot) return;
+    nommu_space_reset(space);
+    guest_regions_dispose(&space->memory);
+    free_window_tables(space);
 }
 
 int64_t nommu_space_map_stack(NommuSpace *space, uint64_t size) {
