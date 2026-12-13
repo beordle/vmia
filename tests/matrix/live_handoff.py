@@ -262,8 +262,8 @@ def serve(peer, mode):
     if mode == "lazy":
         cmd.append("--lazy")
     with handoff.child(cmd) as worker:
-        owner, = handoff.read_owner(peer, False)
-        send(worker.stdin, (owner + "\n").encode("ascii"))
+        owner = peer.readline(32)
+        send(worker.stdin, owner)
         send(peer, handoff.pinned(worker))
         if not peer.peek(1):
             return
@@ -290,7 +290,7 @@ def serve(peer, mode):
                 break
             send(peer, struct.pack("!i", len(data)) + data)
             if workload:
-                advance(PUBLIC / "vmia.exe", owner, 1)
+                advance(PUBLIC / "vmia.exe", owner.decode("ascii").strip(), 1)
                 workload = False
         eof = time.perf_counter_ns()
         status = worker.wait(timeout=15)
@@ -402,6 +402,13 @@ def exercise(root, program, mode, failovers, recover, measure_bytes, listener_pa
             for entry in before.stdout:
                 last = time.monotonic()
                 log.append(entry.strip())
+                if workload and after.poll() not in (None, 0):
+                    # A rejected move leaves a healthy source ticking until
+                    # the next stage marker, which cannot arrive on failure.
+                    head = authority.head()
+                    if not head["endpoint"]:
+                        subprocess.run([vmia, "stop", head["owner"]], env=env, timeout=10)
+                    raise RuntimeError(f"{label} failed while the source was still running")
             check(before.wait(timeout=110) == 0, "source did not retire")
             if restart:
                 check(after.wait(timeout=30) == 77 and not after.stdout.read(), "missed controller crash")
