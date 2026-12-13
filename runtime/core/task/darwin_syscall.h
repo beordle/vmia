@@ -403,13 +403,16 @@ typedef struct {
     uint64_t first_scalar;
 } DarwinVPCall;
 
+enum { DARWIN_VP_CALLS = 16 };
+
 typedef struct {
     uint64_t shared_cache_base;
     DarwinSendFailure missing_destination, unsupported_send, unsupported_rpc;
     int32_t unsupported_host_flavor, unsupported_task_port;
     DarwinIOMiss io_misses[DARWIN_IO_MISSES];
     unsigned io_miss_next;
-    DarwinVPCall vp_calls[2];
+    DarwinVPCall vp_calls[2][DARWIN_VP_CALLS];
+    uint32_t vp_call_counts[2];
     DarwinVolumeCache volume_cache;
     DarwinCacheBacking cache_backings[DARWIN_CACHE_BACKINGS_MAX];
     uint32_t cache_backing_count;

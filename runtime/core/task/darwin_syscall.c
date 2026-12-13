@@ -9726,8 +9726,10 @@ static int darwin_vp_client_rpc(KernelTask *task, DarwinPort *port, uint64_t add
     DarwinIOMethod method;
     if (!darwin_iokit_method(args, size, &method))
         return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
-    DarwinVPCall *call = &task->process->darwin.vp_calls[port->iokit_object == IO_APPLE_CREDENTIAL_MANAGER_CLIENT];
-    ++call->count;
+    unsigned class_index = port->iokit_object == IO_APPLE_CREDENTIAL_MANAGER_CLIENT;
+    uint32_t sequence = ++task->process->darwin.vp_call_counts[class_index];
+    DarwinVPCall *call = &task->process->darwin.vp_calls[class_index][(sequence - 1) % DARWIN_VP_CALLS];
+    call->count = sequence;
     call->selector = method.selector;
     call->scalar_count = method.scalar_count;
     call->input_size = method.input_size;

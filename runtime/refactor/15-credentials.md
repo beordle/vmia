@@ -750,9 +750,10 @@ run. No platform-expert personality or kernel driver has been loaded.
 
 The client dispatcher accepts only calls observed in an isolated full guest
 or identified by a matching open-source ABI header. It rejects every other
-method as unsupported and records only the last selector, argument counts,
-buffer sizes, the ACM command byte and KeyStore's first handle for inspection.
-No message payload or password is recorded.
+method as unsupported and records the last 16 calls per class in sequence,
+with selector, argument counts, buffer sizes, the ACM command byte and
+KeyStore's first scalar for inspection. No message payload or password is
+recorded.
 
 | Guest consumer | Observed request | Implemented response |
 | --- | --- | --- |
@@ -785,3 +786,32 @@ The new `--vp-clients` fixture passed under Shadow. Check I reached the
 pre-existing guarded SQLite test, then failed because `--root /:ro` made its
 mounted database directory read-only; the same test passed with `--root /`.
 The remainder of check I was not run in this pass.
+
+## 23. Authentication call order
+
+After pulling `main` (already current at `a35030e9`), an isolated account
+upper was rebooted with a 16-entry per-class VP call history. Before the
+first authentication request, `opendirectoryd` had made no KeyStore client
+calls. `dscl . -authonly vpiaprobe` with an incorrect password returned
+`eDSAuthMethodNotSupported` and left this ordered sequence:
+
+| Sequence | Selector | Shape | Result |
+| --- | --- | --- | --- |
+| 1 | 0 | no arguments | success |
+| 2 | 78 | one scalar `2`, four input bytes, one scalar output | unsupported |
+| 3 | 78 | one scalar `1`, four input bytes, one scalar output | unsupported |
+
+An authentication attempt for a nonexistent account returned `eDSAuthFailed`
+without adding KeyStore calls. A second incorrect password for `vpiaprobe`
+again returned `eDSAuthMethodNotSupported`, also without adding calls. Thus
+selector 78 occurs during the first request's initialization but is not
+repeated for each failed authentication. The public iOS 16.7 selector map
+places 78 among FileVault operations; it does not specify the macOS 26
+operation or justify a fabricated success response. The previous run's
+selector 76 was not reproduced in this `dscl` path.
+
+In this boot, `sysadminctl -addUser` did not return within 120 seconds and
+was still blocked in a Mach receive when inspected. This is a separate
+account-provisioning issue; the `dscl` attempts used an existing account.
+The call-history build and `--vp-clients` Shadow fixture passed. The
+historical-snapshot restore path and successful GUI login remain untested.
