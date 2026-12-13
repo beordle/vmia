@@ -49,25 +49,25 @@ typedef struct {
 // digests of every kind but ahead-of-time are those the translator without guest windows and without
 // ahead-of-time translation emits for the same requests.
 static Kind kinds[] = {
-    {"immutable", {.immutable = 1}, X86_TABLE_HASH_SWAP, 0xfc98e8085f6d9e80u},
-    {"immutable-crc32c", {.immutable = 1}, X86_TABLE_HASH_CRC32C, 0x08b8b769417a7b14u},
-    {"mutable", {.immutable = 0}, X86_TABLE_HASH_SWAP, 0x80386cd927606706u},
+    {"immutable", {.immutable = 1}, X86_TABLE_HASH_SWAP, 0xde6940c546888e25u},
+    {"immutable-crc32c", {.immutable = 1}, X86_TABLE_HASH_CRC32C, 0xb38a62f0c3c02ed9u},
+    {"mutable", {.immutable = 0}, X86_TABLE_HASH_SWAP, 0xd6eee26a2144e1a5u},
     {"windows", {.immutable = 1, .frames_on_stack = 1, .poll_safe_points = 1, .divert = 1}, X86_TABLE_HASH_SWAP,
-     0x9a0f98123051d0e4u},
-    {"checked", {.immutable = 0, .check_source = 1}, X86_TABLE_HASH_SWAP, 0x524e7a79f1eb6394u},
-    {"ahead-of-time", {.immutable = 1, .ahead_of_time = 1}, X86_TABLE_HASH_SWAP, 0x53655056a19818f5u},
+     0xea32312cbe6971e9u},
+    {"checked", {.immutable = 0, .check_source = 1}, X86_TABLE_HASH_SWAP, 0x0967253a4bbaaf78u},
+    {"ahead-of-time", {.immutable = 1, .ahead_of_time = 1}, X86_TABLE_HASH_SWAP, 0xab276de59dbcb88au},
     // The guest window's variants (arch/x86_64/window.h): Linux's GS base, and Windows' TEB slot and
     // reserved r15.
     {"window-gs", {.immutable = 1, .window = X86_WINDOW_LINEAR, .position_independent = 1}, X86_TABLE_HASH_SWAP,
-     0xd0057d0ee7402ea5u},
+     0xa65352ce783fdfbau},
     {"window-slot",
      {.immutable = 1, .frames_on_stack = 1, .poll_safe_points = 1, .divert = 1, .window = X86_WINDOW_SLOT,
       .position_independent = 1, .window_slot = 0x1488},
-     X86_TABLE_HASH_SWAP, 0x2be0bf1fb31f69e9u},
+     X86_TABLE_HASH_SWAP, 0x8c58c7a44615acabu},
     {"window-reg",
      {.immutable = 1, .frames_on_stack = 1, .poll_safe_points = 1, .divert = 1, .window = X86_WINDOW_REG,
       .position_independent = 1, .window_slot = 0x1488},
-     X86_TABLE_HASH_SWAP, 0x12e31aa20c450a6fu},
+     X86_TABLE_HASH_SWAP, 0x47c40df47710376cu},
 };
 
 static unsigned char source[SOURCE_BYTES];

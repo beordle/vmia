@@ -30,6 +30,8 @@
 - **检查 L 的三个既有失败**（Linux 容器）：`part-shared`、`shell-import-run`、`shell-import-run-stdout`。
 - **check L 的 `shadow-dynamic-on-v2` 挂在 `lease-write` 一次**：2026-12-13 在 `0482bc03` 的构建上跑完整 L 时，smoke 打完 `ok lease-read-break` 后停住，被看门狗在 1200 s 时结束（之前用行缓冲输出，所以停在那一行就是卡在那里：`check_leases` 里本进程 `open(O_RDWR)` 到 `lease-write` 之间）。租约的等待最长 45 s（`core/instance/lease.c`），挂满 1200 s 不像租约本身，更像有人持着租约表的锁不放（与 `宿主进程持着进程表锁结束` 同类）。在 `f322e415` 上，`smoke_dynamic --cpu x86-64-v2` 三个并行跑 12 次、单独循环租约序列（4 个 CPU 占满）都没有复现。再遇到时先抓 gdb 的各线程栈和租约表的 `lock` 字。
 
+- **`sigchld-once` 偶发失败一次**（`--debug interp`，检查 L 满负载时；2026-12）：`39 of 40 rounds saw one, 0 more than one`，即某一轮 waitpid 返回时 handler 还没收到这个子进程的 SIGCHLD，或收到的 `si_pid` 不是它。单独放大到几千轮（空闲、16 个忙循环加压、有无第二个线程、shadow 和 interp）都没复现，wait 返回前取走子进程信号、按 forking 线程选接收者这两处也与 Linux 一致。可疑点：smoke 里更早的检查留下的子进程在这一轮退出，SIGCHLD 合并后 `si_pid` 不同。下次复现时先看 smoke 前面有没有没收尸的子进程。
+
 ## 4. 还没有的功能
 
 - `ptrace` 第 4 步：单步、调试寄存器、`NT_X86_XSTATE`（32-ptrace.md 第 5 节）。
