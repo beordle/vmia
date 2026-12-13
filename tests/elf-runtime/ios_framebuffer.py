@@ -224,7 +224,7 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
             check_settings_cache(indices[0].parent)
             check_row_readback(indices[0].parent, work / "rows.raw")
             if swift_icons:
-                print("iOS Metal: both cold icon callbacks matched the cache inside the Swift MainActor transaction")
+                print("iOS Metal: both SwiftUI rows redrew from cold callbacks and matched the indexed bitmaps")
             elif async_icons:
                 print("iOS Metal: both cold icon callbacks delivered the cached Settings pixels to the main queue")
             else:

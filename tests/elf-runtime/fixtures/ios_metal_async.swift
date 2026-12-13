@@ -1,6 +1,7 @@
 // Model the continuation and transaction in 23B86 AsyncIconImage. The
 // caller inspects the callback object itself, without another cache read.
 import Foundation
+import Combine
 import SwiftUI
 
 @objc(VMIAIconContinuation)
@@ -24,34 +25,74 @@ public final class IconContinuation: NSObject {
     }
 }
 
-#if os(macOS) || VMIA_ICON_DELIVERY_CHECK
 // Keep the same renderer alive across the callback. Rebuilding its root
 // with a cached image would mask a missing invalidation of the first view.
 @MainActor
 private final class RowProbe {
-    var binding: Binding<CGImage?>?
+    var binding: Binding<CGImage>?
     var evaluations = 0
 
-    func attach(_ binding: Binding<CGImage?>) {
+    func attach(_ binding: Binding<CGImage>) {
         self.binding = binding
         evaluations += 1
     }
 }
 
 private struct IconRow: View {
-    @State var icon: CGImage?
+    @State var icon: CGImage
     let probe: RowProbe
 
     var body: some View {
         let _ = probe.attach($icon)
-        if let icon {
-            Image(decorative: icon, scale: 3).interpolation(.none)
-        } else {
-            Color(white: 0.88).frame(width: 29, height: 29)
-        }
+        Image(decorative: icon, scale: 3).interpolation(.none)
     }
 }
 
+@available(macOS 13, *)
+@MainActor
+@objc(VMIAIconRowRenderer)
+public final class IconRowRenderer: NSObject {
+    private let probe = RowProbe()
+    private let renderer: ImageRenderer<IconRow>
+    private var observer: AnyCancellable?
+    private var invalidated = false
+    private var previous = 0
+
+    @objc(initWithPlaceholder:)
+    public init(placeholder: CGImage) {
+        renderer = ImageRenderer(content: IconRow(icon: placeholder, probe: probe))
+        renderer.scale = 3
+        super.init()
+    }
+
+    @objc public func initialImage() -> CGImage? {
+        guard let image = renderer.cgImage, probe.binding != nil else { return nil }
+        return image
+    }
+
+    @objc(updateIcon:)
+    public func updateIcon(_ image: CGImage) {
+        previous = probe.evaluations
+        invalidated = false
+        observer = renderer.objectWillChange.sink { [weak self] _ in self?.invalidated = true }
+        probe.binding?.wrappedValue = image
+    }
+
+    // Pump only after leaving the transaction. A forced draw alone could
+    // hide a missed invalidation, so wait for an actual change notification.
+    @objc public func refreshedImage() -> CGImage? {
+        guard observer != nil else { return nil }
+        defer { observer = nil }
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while !invalidated && ProcessInfo.processInfo.systemUptime < deadline {
+            CFRunLoopRunInMode(.defaultMode, 0.05, true)
+        }
+        guard invalidated, let image = renderer.cgImage, probe.evaluations > previous else { return nil }
+        return image
+    }
+}
+
+#if os(macOS) || VMIA_ICON_DELIVERY_CHECK
 private final class RowImage: NSObject, Sendable {
     let image: CGImage
 
@@ -65,15 +106,18 @@ private final class RowImage: NSObject, Sendable {
 private func checkRefresh(_ pixels: Data) {
     let color = CGColorSpaceCreateDeviceRGB()
     let alpha = CGImageAlphaInfo.premultipliedLast.rawValue
-    let source = CGImage(width: 87, height: 87, bitsPerComponent: 8, bitsPerPixel: 32,
-                         bytesPerRow: 348, space: color, bitmapInfo: CGBitmapInfo(rawValue: alpha),
-                         provider: CGDataProvider(data: pixels as CFData)!, decode: nil,
-                         shouldInterpolate: false, intent: .defaultIntent)!
-    let probe = RowProbe()
-    let renderer = ImageRenderer(content: IconRow(probe: probe))
-    renderer.scale = 3
-    func draw() -> Data {
-        let image = renderer.cgImage!
+    func bitmap(_ bytes: Data) -> CGImage {
+        CGImage(width: 87, height: 87, bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: 348, space: color, bitmapInfo: CGBitmapInfo(rawValue: alpha),
+                provider: CGDataProvider(data: bytes as CFData)!, decode: nil,
+                shouldInterpolate: false, intent: .defaultIntent)!
+    }
+    // Keep the Image branch mounted throughout, just like an actual
+    // placeholder returned by IconServices.
+    var gray = Data(repeating: 224, count: pixels.count)
+    for index in stride(from: 3, to: gray.count, by: 4) { gray[index] = 255 }
+    let row = IconRowRenderer(placeholder: bitmap(gray))
+    func draw(_ image: CGImage) -> Data {
         precondition(image.width == 87 && image.height == 87)
         var result = Data(count: pixels.count)
         result.withUnsafeMutableBytes { pointer in
@@ -83,27 +127,24 @@ private func checkRefresh(_ pixels: Data) {
         }
         return result
     }
-    precondition(draw() != pixels && probe.binding != nil)
-    let previous = probe.evaluations
-    var invalidated = false
+    precondition(draw(row.initialImage()!) == gray && gray != pixels)
+    precondition(row.refreshedImage() == nil)
     var received = false
-    let observer = renderer.objectWillChange.sink { _ in invalidated = true }
-    defer { observer.cancel() }
-    let payload = RowImage(source)
+    let payload = RowImage(bitmap(pixels))
     IconContinuation.load({ reply in
         DispatchQueue.global(qos: .userInitiated).async { reply(payload) }
     }, completion: { result in
         precondition(Thread.isMainThread && result === payload)
-        probe.binding!.wrappedValue = (result as! RowImage).image
+        row.updateIcon((result as! RowImage).image)
         received = true
     })
     let deadline = ProcessInfo.processInfo.systemUptime + 10
-    while (!received || !invalidated) && ProcessInfo.processInfo.systemUptime < deadline {
+    while !received && ProcessInfo.processInfo.systemUptime < deadline {
         CFRunLoopRunInMode(.defaultMode, 0.05, true)
     }
     precondition(received, "missing MainActor image")
-    precondition(invalidated, "no SwiftUI invalidation after image delivery")
-    precondition(draw() == pixels && probe.evaluations > previous, "stale SwiftUI row")
+    guard let refreshed = row.refreshedImage() else { preconditionFailure("no SwiftUI row refresh") }
+    precondition(draw(refreshed) == pixels, "stale SwiftUI row")
 }
 
 // Exercise delivery without requiring a booted Simulator or an icon service.

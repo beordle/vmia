@@ -249,6 +249,15 @@ static int check_async_rows(NSString *file) {
         fprintf(stderr, "Async %s: %s initial %s, placeholder=%d\n", name.UTF8String,
                 object_getClassName(icon), object_getClassName(first), (int)[first placeholder]);
         CHECK([first placeholder]);
+#if VMIA_TEST_SWIFT_ICONS
+        CHECK([first respondsToSelector:@selector(CGImage)]);
+        CGImageRef placeholder = [first CGImage];
+        CHECK(placeholder);
+        VMIAIconRowRenderer *row = [[VMIAIconRowRenderer alloc] initWithPlaceholder:placeholder];
+        unsigned char before[row_bytes] = {0};
+        CHECK(!read_square([row initialImage], before, row_side));
+        fprintf(stderr, "Async %s: SwiftUI rendered placeholder\n", name.UTF8String);
+#endif
         __block id<SymbolImage> result = nil;
         __block BOOL finished = NO;
         NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
@@ -270,6 +279,14 @@ static int check_async_rows(NSString *file) {
             fprintf(stderr, "Async %s: main received %s after %.3fs\n",
                     name.UTF8String, image ? object_getClassName(image) : "nil",
                     NSProcessInfo.processInfo.systemUptime - start);
+#if VMIA_TEST_SWIFT_ICONS
+            // Use the callback's image in this transaction. A fresh lookup
+            // would bypass the state change that the Settings row needs.
+            if ([result respondsToSelector:@selector(CGImage)]) {
+                CGImageRef delivered = [result CGImage];
+                if (delivered) [row updateIcon:delivered];
+            }
+#endif
         };
 #if VMIA_TEST_SWIFT_ICONS
         fprintf(stderr, "Async %s: starting Swift MainActor task\n", name.UTF8String);
@@ -288,6 +305,13 @@ static int check_async_rows(NSString *file) {
         CHECK([result respondsToSelector:@selector(CGImage)]);
         unsigned char pixels[row_bytes] = {0};
         CHECK(!read_square([result CGImage], pixels, row_side));
+#if VMIA_TEST_SWIFT_ICONS
+        unsigned char after[row_bytes] = {0};
+        CHECK(!read_square([row refreshedImage], after, row_side));
+        CHECK(memcmp(before, after, row_bytes) != 0);
+        CHECK(memcmp(after, pixels, row_bytes) == 0);
+        fprintf(stderr, "Async %s: SwiftUI redrew the delivered pixels\n", name.UTF8String);
+#endif
         [output appendBytes:pixels length:row_bytes];
         fprintf(stderr, "Async %s: read %u bytes, original placeholder=%d\n",
                 name.UTF8String, (unsigned)row_bytes, (int)[first placeholder]);
