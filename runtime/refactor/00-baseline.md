@@ -78,6 +78,8 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法�
 
 另加检查 G：用 zig 把 macOS worker 和启动器链接成 Mach-O 可执行文件。产物没有签名，不能运行，作用是发现"某个符号在任何文件里都没有定义"这类单独编译每个文件发现不了的错误（0.3 的 ARM64 链接错误就属于这一类）。
 
+后来声明桩扩展到 `CoreFoundation`、`CFNetwork`、`Security`、`CoreGraphics`、`ImageIO`、`IOKit/IOKitLib.h`、`IOSurface`、`servers/bootstrap.h`、`sys/fsgetpath.h`，仍然只声明用到的部分（`CFSTR` 按 SDK 在编译器有该内建时的定义，用 `__builtin___CFStringMakeConstantString`）。`serial_discovery.c` 以 `__has_include(<IOKit/serial/IOSerialKeys.h>)` 选择实现，桩里故意没有这个头，所以检查里编译的是它的退路。检查 B 不编译 `display/` 里 Windows 的显示（`display-win32` 一节，要 `<windows.h>`，由检查 C 编译）。检查 G 链接时可以未定义的只有：zig 没有 SDK 可链接的系统库的符号（`CF`、`kCF`、CFSTR 的 `__CFConstantStringClassReference`、`CG`、`Sec`、`IO`、`kIO`，以及 libobjc 的 `objc_`、`sel_`，`host/darwin/gles_eagl.c` 直接调 Objective-C 运行时），和 zig 编译不了的 Objective-C 单元（`display-cocoa`、`darwin-metal` 两节，`build_macos.sh` 另行编译后一起链接）在文件作用域定义的名字；iOS worker 的链接探针用同一个名单。其余任何未定义的符号都算失败。
+
 **脚本的注意事项。**
 
 - `zig cc` 不接受 `-fsyntax-only` 和 `-Werror` 同时使用（会报 `argument unused during compilation: '-c'`），所以检查 B 用 `-c -o` 输出到临时目录。

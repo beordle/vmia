@@ -21,11 +21,13 @@
 # A  the source layout holds (tools/check_layout.sh: include directions, no host system headers in
 #    core/, abi/, arch/ and engine/, every compilation unit in sources.txt, no committed
 #    executables), and core/ compiles with the host C compiler (Linux)
-# B  core/, display/, arch/aarch64/, the aarch64 engine and host/darwin/ compile for aarch64-macos (zig)
+# B  core/, display/ (but its Windows display, C's), arch/aarch64/, the aarch64 engine and host/darwin/
+#    compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
 # D  Windows ARM64 worker links (zig)
 # G  macOS's vmia links, AArch64 and x86-64 for Rosetta, each also its instances' worker (zig;
-#    unsigned, catches missing symbols but those of the frameworks zig has no SDK for); the iOS
+#    unsigned, catches missing symbols but those of the frameworks and libobjc zig has no SDK for,
+#    and those the Objective-C units it cannot compile define); the iOS
 #    worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios). Build the
 #    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64.
@@ -536,7 +538,12 @@ check_B() {
         printf '%s\n' "$darwin_files"
         find "$runtime/core" "$runtime/display" -type f -name '*.c'
     )
-    files=$(printf '%s\n' "$files" | LC_ALL=C sort -u)
+    # display/'s Windows display includes <windows.h>: the Windows builds (C) compile it, not macOS.
+    win32_files=$(runtime_sources "$runtime" display-win32) || {
+        fail B "display-win32 source manifest"
+        return
+    }
+    files=$(printf '%s\n' "$files" | LC_ALL=C sort -u | grep -vxF "$win32_files")
     # shellcheck disable=SC2046
     set -- "$zig" cc -target aarch64-macos -std=c11 -O2 -Wall -Wextra -Werror -I "$runtime" \
         $(runtime_target_cflags "$runtime" darwin-vmia)
@@ -557,16 +564,28 @@ check_G() {
         set -- -isystem "$runtime/tools/macos-sdk-stubs"
     fi
     g_failed=
-    # zig has no macOS SDK to link the frameworks with: their symbols are the only ones that may be
-    # undefined (`xcrun clang` links them in build.sh).
-    frameworks='^_\{0,1\}k\{0,1\}\(CF\|Sec\|IO\)'
+    # zig has no macOS SDK to link the system's libraries with: their symbols are the only ones of
+    # the system that may be undefined (`xcrun clang` links them in build_macos.sh). They are those
+    # of CoreFoundation and CFNetwork (CF, kCF, and __CFConstantStringClassReference of CFSTR),
+    # CoreGraphics and ImageIO (CG), Security (Sec), IOKit and IOSurface (IO, kIO), and the
+    # Objective-C runtime, libobjc (objc_, sel_), which host/darwin/gles_eagl.c calls.
+    frameworks='^_*k\{0,1\}\(CF\|CG\|Sec\|IO\)\|^\(objc\|sel\)_'
+    # The Objective-C units (display-cocoa, darwin-metal) need the SDK's Foundation, Cocoa and Metal
+    # to compile; build_macos.sh and build_macos_rosetta.sh link them beside the C files. What they
+    # define at file scope may be undefined here too, and nothing else of VMIA.
+    # shellcheck disable=SC2046 # one path per word; paths contain no spaces
+    sed -n -e '/^static[^A-Za-z0-9_]/d' -e '/^typedef[^A-Za-z0-9_]/d' -e '/^extern[^A-Za-z0-9_]/d' \
+        -e 's/^[A-Za-z_][A-Za-z0-9_ *]*[ *]\([A-Za-z_][A-Za-z0-9_]*\) *[(=].*/\1/p' \
+        $(runtime_sources "$runtime" display-cocoa darwin-metal) | LC_ALL=C sort -u >"$out/G/objc-defined"
     files=$(runtime_target_sources "$runtime" darwin-vmia)
     cflags=$(runtime_target_cflags "$runtime" darwin-vmia)
     log="$out/G/vmia.log"
     # shellcheck disable=SC2086 # word lists; paths contain no spaces
     "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags $files \
         -o "$out/G/vmia" >"$log" 2>&1 || true
-    missing=$(sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$log" | grep -v "$frameworks" || true)
+    sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$log" | grep -v "$frameworks" |
+        LC_ALL=C sort -u >"$out/G/vmia-undefined"
+    missing=$(LC_ALL=C comm -23 "$out/G/vmia-undefined" "$out/G/objc-defined")
     other=$(grep 'error:' "$log" | grep -v 'undefined symbol' || true)
     if [ -n "$missing$other" ]; then
         printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
@@ -574,13 +593,14 @@ check_G() {
     fi
     # The x86-64 vmia that Rosetta runs. zig's Mach-O linker takes no x86-64 assembly (its
     # branch relocations), so the assembly is only assembled, and the rest links with nothing
-    # undefined but what the assembly and the frameworks define.
+    # undefined but what the assembly, the Objective-C units and the frameworks define.
     files=$(runtime_target_sources "$runtime" darwin-x86_64-vmia)
     cflags=$(runtime_target_cflags "$runtime" darwin-x86_64-vmia)
     log="$out/G/x86_64-vmia.log"
     assembly=$(printf '%s\n' $files | grep '\.S$' || true)
     # shellcheck disable=SC2086
-    sed -n 's/^\.globl X86_SYM(\([A-Za-z0-9_]*\)).*/\1/p' $assembly | LC_ALL=C sort -u >"$out/G/defined"
+    sed -n 's/^\.globl X86_SYM(\([A-Za-z0-9_]*\)).*/\1/p' $assembly | cat - "$out/G/objc-defined" |
+        LC_ALL=C sort -u >"$out/G/defined"
     # shellcheck disable=SC2086
     "$zig" cc -target x86_64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags \
         $(printf '%s\n' $files | grep -v '\.S$') -o "$out/G/x86_64-vmia" >"$log" 2>&1 || true
@@ -598,7 +618,7 @@ cannot assemble $assembly"
         printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
         g_failed="$g_failed x86_64-vmia"
     fi
-    check_ios "$@" || g_failed="$g_failed ios-worker"
+    check_ios "$frameworks" "$@" || g_failed="$g_failed ios-worker"
     if [ -z "$g_failed" ]; then pass G; else fail G "Darwin link:$g_failed"; fi
 }
 
@@ -609,8 +629,11 @@ cannot assemble $assembly"
 # static library an app links. zig has no iOS libSystem to link with, so the same files are also
 # linked for aarch64-macos with a caller of every call of worker/ios_aarch64.h: nothing the library
 # calls is missing from the runtime.
-# Arguments: the SDK options check_G uses for macOS.
+# Arguments: the pattern of the system's symbols that may be undefined, then the SDK options
+# check_G uses for macOS.
 check_ios() {
+    frameworks=$1
+    shift
     dir="$out/G/ios"
     mkdir -p "$dir"
     # The simulator harness checks callback order and exit status.
@@ -681,10 +704,15 @@ int main(void) {
     return status;
 }
 EOF
+    # As for vmia, only the system's symbols may be undefined: zig has no SDK to link them with.
     # shellcheck disable=SC2086
-    if ! "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags $files "$dir/shell.c" \
-            -o "$dir/link-probe" >"$dir/link.log" 2>&1; then
-        sed 's/^/    /' "$dir/link.log" | tail -n 30
+    "$zig" cc -target aarch64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags $files "$dir/shell.c" \
+        -o "$dir/link-probe" >"$dir/link.log" 2>&1 || true
+    missing=$(sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$dir/link.log" |
+        grep -v "$frameworks" | LC_ALL=C sort -u || true)
+    other=$(grep 'error:' "$dir/link.log" | grep -v 'undefined symbol' || true)
+    if [ -n "$missing$other" ]; then
+        printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
         return 1
     fi
 }
