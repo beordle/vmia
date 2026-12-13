@@ -274,7 +274,10 @@ core/instance/lease.c
 core/instance/process_table.c
 core/instance/user_namespace.c
 core/event/waiter.c
+core/event/kernel_lock.c
 core/event/wake.c
+core/sched/sched.c
+core/task/clock.c
 core/task/sys_task.c
 core/task/observe.c
 core/task/seccomp.c
