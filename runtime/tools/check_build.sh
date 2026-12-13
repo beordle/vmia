@@ -1206,13 +1206,25 @@ check_I() {
         workqueue_slots=$out/I.workqueue-slots
         if ! {
             xcrun clang -Wall -Wextra -Werror -O2 "$runtime/../tests/elf-runtime/fixtures/darwin_workqueue_slots.c" -o "$workqueue_slots" &&
-            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$workqueue_slots"
+            "$workqueue_slots" --groups &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$workqueue_slots" --groups &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$workqueue_slots" &&
+            (ulimit -c 0
+             receipt_status=0
+             "$darwin_vm" run --engine shadow --egress deny --root /:ro --debug darwin-diag-stderr \
+                 "$workqueue_slots" --receipt-report >"$out/I.receipt-report" 2>&1 || receipt_status=$?
+             [ "$receipt_status" = 133 ] &&
+             awk '
+                 /KEVENT_ERROR filter=-10 flags=0x4002 fflags=0 errno=2$/ && receipt { found = 1 }
+                 { receipt = /RING.* kevent_id[(]375[)].* = 1 / }
+                 END { exit !found }
+             ' "$out/I.receipt-report")
         } >"$out/I.workqueue-slots.log" 2>&1; then
             sed 's/^/    /' "$out/I.workqueue-slots.log" | tail -n 40
-            fail I "Darwin workqueue slot reuse"
+            fail I "Darwin workqueue slots, group notifications or error receipts"
             return
         fi
-        printf '%s\n' '    Darwin workqueue slot reuse: passed on Shadow'
+        printf '%s\n' '    Darwin workqueue groups passed on macOS and Shadow, slots and error receipts passed on Shadow'
         darwin_fixtures="$runtime/../tests/elf-runtime/fixtures"
         retry_test=$out/I.bootstrap-retry
         if ! {

@@ -165,6 +165,17 @@ xcrun clang -O2 -fobjc-arc -DVMIA_APPKIT_SMOKE_EVENTS=1 -DVMIA_APPKIT_SMOKE_ONSC
 核对这些锁边界和错误返回。检查 I 的 `darwin_kevent_memory` 在同一映射的另一页上
 反复执行 `mprotect`，同时在权限不变的页上注册 Mach 端口、读取回执并收取用户事件。
 
+工作队列的 `kevent_id` 返回回执数，返回 1 时不能据此判断是哪种错误。每个线程在
+成功写回失败回执后，保存最近一条的过滤器、标志、Darwin errno 及系统调用序号。
+崩溃报告按序号将 `KEVENT_ERROR` 列在对应调用下。环形记录覆盖该调用后不再输出。
+同一批出现多个错误时只保留最后一个。这个诊断不改变事件投递或错误处理。
+
+检查 I 的 `darwin_workqueue_slots --groups` 在原生 macOS 和 Shadow 上检查
+16 个串行队列、32 批工作共 512 次执行和 512 次完成通知。`--receipt-report`
+仅在 Shadow 子进程运行，删除不存在的用户事件，确认回执为 `ENOENT` 后主动触发
+陷阱，断言诊断包含对应的错误。尚未复现完整系统中目录服务的偶发陷阱，未跑完整
+检查 I 或其他平台。
+
 独占宿主进程的 worker 退出时，先标记兄弟线程退出，再持有 ABI 锁清理跨进程引用和通知。
 线程可能仍在扫描端口表，也可能携带页内指针等待唤醒。端口页和锁由宿主在进程结束时
 收回。`exec` 和嵌入模式保留原有重置路径。检查 I 的 `darwin_kevent_exit` 用四个线程

@@ -1121,6 +1121,14 @@ static int workqueue_changes(KernelTask *task, const DarwinHost *darwin,
         event.data = result ? darwin_abi_errno(-result) : 0;
         if (guest_copy_out(task->process->memory, receipts + (uint64_t)written * sizeof(event), &event, sizeof(event)))
             return -LINUX_EFAULT;
+        if (result) {
+            DarwinAbiThread *thread = &task->darwin;
+            thread->receipt_filter = event.filter;
+            thread->receipt_flags = event.flags;
+            thread->receipt_fflags = event.fflags;
+            thread->receipt_error = (int)event.data;
+            thread->receipt_pos = thread->trace_ring_pos;
+        }
         ++written;
     }
     return written;

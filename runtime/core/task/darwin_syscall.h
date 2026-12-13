@@ -68,6 +68,12 @@ typedef struct {
     unsigned trace_in_syscall;
     uint32_t trace_ring_pos;
     DarwinTraceEntry trace_ring[DARWIN_TRACE_RING];
+    // The most recent workqueue error receipt, keyed by absolute syscall
+    // sequence so it cannot be attributed to a reused ring slot.
+    uint32_t receipt_pos, receipt_fflags;
+    int16_t receipt_filter;
+    uint16_t receipt_flags;
+    int receipt_error;
     int abi_lock_held;
     // pthread_setugid_np changes this thread's view, never the process credential.
     uint8_t has_thread_ids;

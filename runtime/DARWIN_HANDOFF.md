@@ -459,6 +459,40 @@ loginwindow 364、SecurityAgent 3741 和 mds 123 的 PID 保持稳定。
 共享内存、原生和 Shadow 的 IPC 一致性检查及 21 项桌面相关测试。
 未跑完整检查 I、其他平台和快照测试。
 
+## 2026-12-13 AppleKeyStore 与目录服务复测
+
+在 macOS 26 上检查本机扩展的 Info.plist。AppleVPKeyStore 声明依赖
+AppleVirtualPlatform 和 AppleVPCredentialManager，未直接依赖 AppleSEPManager。
+物理和虚拟实现均以 AppleKeyStore 类挂在 IOResources 下，虚拟凭据管理器发布
+AppleCredentialManager。因此单独缺少物理 SEP 不能判定虚拟来宾缺少哪些服务。
+
+按检查 I 编译 `darwin_iokit_child.c`。先运行 `--registry` 核对基础属性匹配，
+再运行 `--account-services` 检查服务和父节点。用 `exec-darwin` 在来宾内运行
+同一二进制。本机两项通过。两轮来宾的基础匹配均通过，但两项账户服务都缺失，
+第二项返回 1。当前 `boot-darwin /` 运行用户空间，虚拟 IOKit 服务表没有这些
+提供者，也不加载上述内核扩展。后续需要能提供这些接口的虚拟平台和来宾独立的
+密钥存储后端。只发布同名节点无法完成操作。
+
+第一轮启动后，opendirectoryd 136 在 10:50:31 退出 133，重启为 616。
+崩溃点在 `_dispatch_group_wake` 调用的 `_dispatch_event_loop_poke + 0x47c`。
+最后的 `kevent_id` 返回 1，旧记录无法还原回执错误码。AppleCredentialManagerDaemon
+与 keybagd 已运行。10:51:04 在来宾启动按需服务 applekeystored，仍报
+`failed open connection` 和 `aks connection failed`。随后用 sysadminctl
+创建一次性测试用户，UID 505 和主目录可见，但 10:54:45 起记录 AKS 验证数据
+创建失败（0xe00002bc）和 SEP 凭据更新失败。创建进程随后等待 WriteConfigClient，
+writeconfig 等待 `_MDUserListChange`，mds 在 `ODQueryCopyResults` 等待。
+尝试在来宾重启 mds 超时。10:56:46 停机，创建进程此时才退出 137，未正常完成。
+
+两轮使用同一已停机来宾的独立可写副本。复制时没有读权限访问一项 ColorSync 缓存，
+DumpPanic/Keys 的扩展属性未复制。未使用宿主密钥服务，未改变认证策略。
+
+第二轮加入工作队列错误回执诊断。检查 I 的分组执行与通知用例在本机和 Shadow
+通过，Shadow 槽位复用和模拟失败回执测试通过。主动触发的测试陷阱记录到
+`kevent_id(375) = 1` 对应 `EVFILT_USER` 删除错误 2，这不能推断第一轮崩溃的错误码。
+11:01:34 查询确认 opendirectoryd、mds、WindowServer 仍是首次启动的进程。
+macOS 构建、IOKit、存储、Mach、mach-platform、共享内存和 21 项桌面测试通过。
+未跑完整检查 I、快照或其他平台。
+
 ## 下一步可选优化
 
 1. **键鼠登录与进入完整桌面**：验证在 `vmia display` 中输入密码完成认证、`loginwindow` 拉起 `Finder` / `Dock` / `SystemUIServer` 及用户会话桌面。
