@@ -463,6 +463,41 @@ static void keep_wide_registers(unsigned char *saved, const unsigned char *befor
     memcpy(saved + 512, &new_bv, 8);
 }
 
+static int guest_amd(const X86ThreadState *state) {
+    return guest_cpu_vendor(&x86_shadow_host(state)->policy.cpu) == GUEST_CPU_VENDOR_AMD;
+}
+
+// The selectors of the x87 pointers of a guest of AMD's, which FNSTENV, FNSAVE and 32-bit code's
+// FXSAVE store (APM vol. 1, 6.3.5): FCS the code segment of the last non-control x87 instruction,
+// FDS the data segment of the last with a memory operand. The engine keeps neither (64-bit mode's
+// images have none, and the CPU's are the translation's): FCS is the guest's CS, FDS its DS (no
+// segment override or SS-based operand counted), each 0 where its pointer is (FNINIT's)
+// (refactor/37-ir.md, 11.6). Intel's guests have theirs as the CPU stores them.
+static void amd_x87_selectors(const X86ThreadState *state, uint16_t *fcs, uint16_t *fds) {
+    const unsigned char *image = x86_xsave_area((X86ThreadState *)state);
+    uint64_t fip, fdp;
+    memcpy(&fip, image + 8, 8), memcpy(&fdp, image + 16, 8);
+    *fcs = fip ? state->segment_selectors[1] : 0;
+    *fds = fdp ? state->segment_selectors[3] : 0;
+}
+
+// An AMD host's XSAVE does not store FOP, FIP and FDP while FSW.ES is clear, which its XRSTOR
+// loaded: of a guest of AMD's, the thread state's image `saved` takes them from `from` (FXSAVE64's
+// layout with `wide`, else the 32-bit one's) after the engine ran XSAVE into it.
+static void keep_x87_pointers(const X86ThreadState *state, unsigned char *saved, const unsigned char *from, int wide) {
+    uint64_t bv;
+    uint16_t fsw;
+    memcpy(&bv, saved + 512, 8);
+    memcpy(&fsw, saved + 2, 2);
+    if (!guest_amd(state) || !(bv & 1) || fsw & 0x80) return;
+    uint64_t fip = 0, fdp = 0;
+    memcpy(saved + 6, from + 6, 2);
+    memcpy(&fip, from + 8, wide ? 8 : 4);
+    memcpy(&fdp, from + 16, wide ? 8 : 4);
+    memcpy(saved + 8, &fip, 8);
+    memcpy(saved + 16, &fdp, 8);
+}
+
 // Loads the components `load` of the XSAVE image at `area` (REX.W's format with rex_w, else the
 // 32-bit one) into the thread state's (x86_xsave_area). The CPU reads the image: XRSTOR loads only
 // `load`, and XSAVE stores only those into the thread state's, so the live registers in between,
@@ -482,6 +517,9 @@ static void load_extended(X86ThreadState *state, const void *area, uint64_t load
         __asm__ volatile("xrstor (%0)\n\txsave64 (%1)" : : "r"(area), "r"(saved), "a"(load_low), "d"(load_high) : VECTOR_CLOBBERS);
 #undef VECTOR_CLOBBERS
     if (compat) keep_wide_registers(saved, before, load);
+    uint64_t area_bv;
+    memcpy(&area_bv, (const unsigned char *)area + 512, 8);
+    if (load & area_bv & 1) keep_x87_pointers(state, saved, area, rex_w);
 }
 
 static void restore_extended_state(Insn *insn) {
@@ -789,6 +827,21 @@ static void vector_image(Insn *insn, unsigned group, int xsavec) {
     // What 32-bit code's leaves as it was: xmm8-15, the upper halves of ymm8-15 and zmm8-15, zmm16-31.
     uint64_t xcomp_bv = 0, offset, bytes;
     if (!fx) memcpy(&xcomp_bv, image + 520, 8);
+    // The x87 pointers as the guest's vendor's CPU saves them: an AMD one only while ES is set
+    // (refactor/37-ir.md, 11.6). An AMD host's does so itself; an Intel host's, for a guest that
+    // started on AMD's, is told here.
+    uint16_t fsw;
+    uint64_t xstate_bv = 1;
+    memcpy(&fsw, image + 2, 2);
+    if (!fx) memcpy(&xstate_bv, image + 512, 8); // the x87 state written (not left for its initial state)
+    if ((fx || (rfbm & xstate_bv & 1)) && guest_amd(state)) {
+        if (!(fsw & 0x80)) memset(image + 6, 0, 18); // FOP, FIP and FCS, FDP and FDS
+        else {                                       // the 32-bit layout's FCS and FDS
+            uint16_t fcs, fds;
+            amd_x87_selectors(state, &fcs, &fds);
+            memcpy(image + 12, &fcs, 2), memcpy(image + 20, &fds, 2);
+        }
+    }
     if (fx || rfbm & SSE) memcpy(image + 288, original + 288, 128);
     if (!fx && rfbm & AVX && (xstate_place(2, xcomp_bv, &offset, &bytes), bytes))
         memcpy(image + offset + 128, original + offset + 128, 128);
@@ -957,7 +1010,9 @@ static void compat_instruction(Insn *insn) {
 // FNSTENV (D9 /6) and FNSAVE (DD /6), 14 or 28 and 94 or 108 bytes: the CPU stores the thread
 // state's x87 environment, its instruction pointer the guest's (x86_shadow_guest_fip), and then masks
 // the exceptions (FNSTENV) or initializes the FPU (FNSAVE), which the thread state then has, once
-// the guest's memory took the image.
+// the guest's memory took the image. Of a guest of AMD's: XRSTOR loads FOP, FIP and FDP whatever
+// ES is (refactor/37-ir.md, 11.6), FCS and FDS are the guest's (amd_x87_selectors), and FNSTENV
+// leaves the pointers to the thread state, which the CPU's XSAVE may not store.
 static void store_fpu_environment(Insn *insn) {
     X86ThreadState *state = insn->state;
     int save = insn->d.opcode == 0xdd, o16 = insn->d.has_66;
@@ -981,7 +1036,16 @@ static void store_fpu_environment(Insn *insn) {
     else if (o16) STORE_AS(".byte 0x66\n\tfnstenv");
     else STORE_AS("fnstenv");
 #undef STORE_AS
+    if (guest_amd(state)) {
+        uint16_t fcs, fds;
+        amd_x87_selectors(state, &fcs, &fds);
+        memcpy(image + (o16 ? 8 : 16), &fcs, 2);
+        memcpy(image + (o16 ? 12 : 24), &fds, 2);
+    }
     if (access_guest(insn, address, image, size, 1)) return;
+    uint64_t state_bv;
+    memcpy(&state_bv, x86_xsave_area(state) + 512, 8);
+    if (!save && state_bv & 1) keep_x87_pointers(state, after, x86_xsave_area(state), 1);
     memcpy(x86_xsave_area(state), after, X86_XSAVE_BYTES);
     state->saved_rip = insn->next;
 }

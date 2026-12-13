@@ -248,6 +248,20 @@ static inline int guest_cpu_words_have(const uint64_t words[GUEST_CPU_WORDS], Gu
 // The Linux /proc/cpuinfo name of a feature ("avx2", "aes", ...), or NULL.
 const char *guest_cpu_feature_name(GuestMachine machine, GuestCpuFeature feature);
 
+// x86-64: whose CPU the guest's is, where the architecture leaves a result to the vendor and an
+// engine computes it rather than the host's CPU (refactor/37-ir.md, 11.6): the x87 pointers in
+// FXSAVE's and XSAVE's images and in signal frames (Intel's: always; AMD's: only while FSW.ES is
+// set), FOP and FDP after an instruction without an exception, and which NaN DPPS and DPPD return.
+// It is the vendor CPUID leaf 0 named when the model was made (guest_cpu_host: the host's; a named
+// baseline takes it from the host it starts on, whose leaf 0 the guest is shown), and it stays with
+// the guest: a snapshot records it, and a guest moved to another vendor's CPU keeps its own
+// (guest_cpu_x86_cpuid shows it in leaf 0). Intel's where no x86-64 CPU was asked (the WebAssembly
+// worker, which shows GenuineIntel). The values are recorded in snapshots: never renumber them.
+typedef enum {
+    GUEST_CPU_VENDOR_INTEL = 0, // GenuineIntel, and every vendor not named below
+    GUEST_CPU_VENDOR_AMD = 1,   // AuthenticAMD, HygonGenuine
+} GuestCpuVendor;
+
 // What a guest is shown, as it is recorded: fixed-size fields without padding, in the host's byte
 // order (little-endian on every host the runtime supports), so a snapshot stores the struct as it
 // is. A zeroed model is "not set": the host's CPU, nothing hidden.
@@ -256,9 +270,18 @@ typedef struct {
     uint16_t machine;  // GuestMachine
     uint16_t baseline; // GuestCpuBaseline
     uint64_t words[GUEST_CPU_WORDS];
+    uint32_t vendor;   // GuestCpuVendor (x86-64; 0 on aarch64)
+    uint32_t reserved; // 0
 } GuestCpuModel;
 
-_Static_assert(sizeof(GuestCpuModel) == 56, "GuestCpuModel is recorded as it is");
+_Static_assert(sizeof(GuestCpuModel) == 64, "GuestCpuModel is recorded as it is");
+
+// x86-64: the vendor of CPUID leaf 0's EBX, EDX, ECX.
+GuestCpuVendor guest_cpu_x86_vendor_of(uint32_t ebx, uint32_t edx, uint32_t ecx);
+// The vendor whose results the engines give a guest of `model` (NULL: Intel's).
+static inline GuestCpuVendor guest_cpu_vendor(const GuestCpuModel *model) {
+    return model && model->vendor == GUEST_CPU_VENDOR_AMD ? GUEST_CPU_VENDOR_AMD : GUEST_CPU_VENDOR_INTEL;
+}
 
 // The baseline a worker uses unless told otherwise: a named one, so that every guest can be
 // snapshotted and restored on another machine (refactor/05-engine.md): the first of x86-64-v3-crypto,
@@ -310,7 +333,8 @@ size_t guest_cpu_features_text(const GuestCpuModel *model, char *out, size_t siz
 
 // x86-64: CPUID as the guest sees it. `regs` (EAX, EBX, ECX, EDX) hold what the host's CPUID
 // returned for `leaf` and `subleaf`, and are changed in place. A GUEST_CPU_HOST model changes
-// nothing.
+// nothing. Leaf 0 of a named model names its vendor (GuestCpuModel.vendor) when the host's names
+// the other one: a guest moved to another vendor's CPU keeps the vendor it started with.
 void guest_cpu_x86_cpuid(const GuestCpuModel *model, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]);
 // x86-64: XGETBV as the guest sees it, from what the host's returned. Returns -1 when the guest
 // may not execute it (its CPU has no XSAVE, or `index` is not one it has).
@@ -353,7 +377,7 @@ int guest_cpu_x86_host_xstate(GuestX86Xstate *out);
 // still reach the host's (arch/x86_64/insn_policy.h): they ask for leaves this does not keep.
 //
 // Fixed-size and without pointers, in the host's byte order: it lives in shared memory.
-enum { GUEST_HOST_CPU_FORMAT = 1 };
+enum { GUEST_HOST_CPU_FORMAT = 2 }; // 2: GuestCpuModel.vendor
 typedef struct {
     uint32_t format;        // GUEST_HOST_CPU_FORMAT once read
     int32_t model_known;    // 1 when the host could be asked (an x86-64 or aarch64 host)

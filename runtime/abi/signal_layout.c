@@ -22,6 +22,7 @@ static void x86_layout(const GuestCpuModel *model, GuestSignalLayout *out) {
     // A frame holds what a process has without asking: AMX's tile data only after
     // arch_prctl(ARCH_REQ_XCOMP_PERM), which no guest can make.
     out->xstate = all;
+    out->x87_pointers_on_error = guest_cpu_vendor(model) == GUEST_CPU_VENDOR_AMD;
     GuestX86Xstate *frame = &out->xstate;
     if (frame->features >> GUEST_X86_XTILEDATA & 1) {
         frame->features &= ~(UINT64_C(1) << GUEST_X86_XTILEDATA);

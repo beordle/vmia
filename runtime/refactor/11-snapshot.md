@@ -147,7 +147,7 @@ Windows 加载器按进程维护 `WindowsImage.mapped`。首次映射分配 8 �
 
 | 节 | 编号 | 必需 | 内容 | 大小 |
 | --- | --- | --- | --- | --- |
-| HEADER | 1 | 是 | guest 架构、guest 页大小、CPU 模型（`GuestCpuModel`：格式、架构、基线、u32 特性字个数和特性字）、指令集是否强制执行（`X86IsaPolicy.enforced`）。读者遇到本构建没有的非零特性字时拒绝 | 约 100 字节 |
+| HEADER | 2 | 是 | guest 架构、guest 页大小、CPU 模型（`GuestCpuModel`：格式、架构、基线、u32 特性字个数和特性字，第 2 版起加 u32 厂商，更早的读作 Intel）、指令集是否强制执行（`X86IsaPolicy.enforced`）。读者遇到本构建没有的非零特性字时拒绝 | 约 100 字节 |
 | CLOCK | 2 | 是 | 拍摄时 guest 的单调时间和实时时间 | 16 字节 |
 | PROCESS | 3 | 是 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk 的起点和当前值、comm、exe、cmdline、fd 软上限、worker 维护的 vDSO 页的基址和版本（没有则为 0）、新映射的默认权限（`GuestMemory.default_flags`：`mlockall(MCL_FUTURE)` 后的 `GUEST_LOCKED`）；后两项是追加的，没有则读作 0 | 几 KB（处置表 64 项、cmdline） |
 | PROCESS_TABLE | 4 | 是 | 实例的进程表，逐记录写（见"进程表和身份"，格式在 `core/snapshot/snapshot_process_table.h`，就是今天的第 1 版） | 几百字节 |

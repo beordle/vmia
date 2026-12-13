@@ -18,6 +18,27 @@
 .Lxsaveopt\@:
     xsaveopt64 [r8]
 .Lxsave_done\@:
+    // A guest of AMD's (X86_X87_CAPTURE): FOP, FIP and FDP, which an AMD host's XSAVE stores only
+    // while FSW.ES is set, go into the image from FNSTENV (FIP and FDP their low 32 bits, which
+    // x86_shadow_guest_fip makes whole), and FLDCW undoes FNSTENV's masking (with ES clear no
+    // exception it unmasks is pending). XRSTOR loads them back (AMD's whatever ES is). With ES
+    // set, or the x87 state initial (XSTATE_BV bit 0 clear), the image is the CPU's already.
+    cmp dword ptr [\state + X86_X87_CAPTURE], 0
+    je .Lcapture_done\@
+    test byte ptr [r8 + 512], 1
+    jz .Lcapture_done\@
+    test byte ptr [r8 + 2], 0x80
+    jnz .Lcapture_done\@
+    fnstenv [\state + X86_X87_ENV]
+    fldcw [\state + X86_X87_ENV]
+    movzx eax, word ptr [\state + X86_X87_ENV + 18]
+    and eax, 0x7ff
+    mov word ptr [r8 + 6], ax
+    mov eax, dword ptr [\state + X86_X87_ENV + 12]
+    mov qword ptr [r8 + 8], rax
+    mov eax, dword ptr [\state + X86_X87_ENV + 20]
+    mov qword ptr [r8 + 16], rax
+.Lcapture_done\@:
     mov dword ptr [\state + X86_VECTOR_LIVE], 0
 .endm
 

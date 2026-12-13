@@ -1186,20 +1186,35 @@ static uint16_t full_tag(const X87 *x) {
 
 static uint16_t status(const X87 *x) { return (uint16_t)(x->fsw | x->top << 11 | es_bits(x->fsw, x->fcw)); }
 
+// The selectors of FIP and FDP, as FNSTENV, FNSAVE and the 32-bit FXSAVE store them: Intel's 0
+// (CPUID's "FPU CS and FPU DS deprecated"); AMD's the code segment of the last non-control
+// instruction and the data segment of the last with a memory operand (APM vol. 1, 6.3.5), here
+// Linux's user segments (the interpreter keeps no others): 0x23 and 0x2b in 32-bit code, 0x33 and
+// 0 in 64-bit code (measured on Zen 4c), and 0 where the pointer is 0 (FNINIT's)
+// (refactor/37-ir.md, 11.6).
+static void selectors(const X87 *x, const X86CpuState *s, uint16_t *fcs, uint16_t *fds) {
+    *fcs = *fds = 0;
+    if (x86_cpu_vendor(s) != GUEST_CPU_VENDOR_AMD) return;
+    *fcs = x->fip ? (s->compat ? 0x23 : 0x33) : 0;
+    *fds = x->fdp && s->compat ? 0x2b : 0;
+}
+
 // FNSTENV's 28 bytes (the protected-mode layout of 32 bits, which 64-bit mode uses), or 14 (o16).
-static unsigned store_env(const X87 *x, unsigned char *p, int o16) {
+static unsigned store_env(const X87 *x, unsigned char *p, int o16, const X86CpuState *s) {
+    uint16_t fcs, fds;
+    selectors(x, s, &fcs, &fds);
     if (o16) {
         wr16(p, x->fcw), wr16(p + 2, status(x)), wr16(p + 4, full_tag(x)), wr16(p + 6, (uint16_t)x->fip);
-        wr16(p + 8, 0), wr16(p + 10, (uint16_t)x->fdp), wr16(p + 12, 0);
+        wr16(p + 8, fcs), wr16(p + 10, (uint16_t)x->fdp), wr16(p + 12, fds);
         return 14;
     }
     wr32(p, 0xffff0000u | x->fcw);
     wr32(p + 4, 0xffff0000u | status(x));
     wr32(p + 8, 0xffff0000u | full_tag(x));
     wr32(p + 12, (uint32_t)x->fip);
-    wr32(p + 16, (uint32_t)x->fop << 16);
+    wr32(p + 16, (uint32_t)x->fop << 16 | fcs);
     wr32(p + 20, (uint32_t)x->fdp);
-    wr32(p + 24, 0xffff0000u);
+    wr32(p + 24, 0xffff0000u | fds);
     return 28;
 }
 
@@ -1400,9 +1415,15 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
             memcpy(x->out + X86_FX_XMM, s->fx + X86_FX_XMM, 256);
             memset(x->out + 416, 0, 48);
             if (!(a & X86_X87_REX_W)) {
-                wr32(x->out + FX_FIP + 4, 0);
-                wr32(x->out + FX_FDP + 4, 0);
+                uint16_t fcs, fds;
+                selectors(x, s, &fcs, &fds);
+                wr32(x->out + FX_FIP + 4, fcs);
+                wr32(x->out + FX_FDP + 4, fds);
             }
+            // AMD's saves FOP, FIP and FDP only while an unmasked exception is pending (ES): APM
+            // vol. 5, FXSAVE; measured on Zen 4c, CPUID's XSaveErPtr notwithstanding.
+            if (x86_cpu_vendor(s) == GUEST_CPU_VENDOR_AMD && !(rd16(x->out + FX_FSW) & SW_ES))
+                memset(x->out + FX_FOP, 0, X86_FX_MXCSR - FX_FOP); // FOP, FIP (FCS), FDP (FDS)
             x->out_bytes = 464;
             x->store = 1;
         } else { // FXRSTOR
@@ -1413,6 +1434,9 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
                 wr32(image + FX_FDP + 4, 0);
             }
             x86_x87_normalize(image);
+            // FOP, FIP and FDP whatever the image's ES, on AMD's too: measured on Zen 4c, FXRSTOR64
+            // of an image with ES clear and a following FXSAVE64 show 0, a following FNSTENV the
+            // image's (refactor/37-ir.md, 11.6). Only AMD's FXSAVE hides them.
             load(x, image);
             x->fx_restore = 1;
         }
@@ -1433,7 +1457,7 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
             case 4: load_env(x, x->in, o16); return;
             case 5: x->fcw = (uint16_t)((x->value & CW_KEPT) | CW_RESERVED_ONE); return;
             case 6:
-                x->out_bytes = store_env(x, x->out, o16);
+                x->out_bytes = store_env(x, x->out, o16, s);
                 x->store = 1;
                 x->fcw |= SW_FLAGS; // every exception masked after
                 return;
@@ -1475,7 +1499,7 @@ static void run(X87 *x, unsigned a, X86CpuState *s) {
                 return;
             }
             case 6: { // FNSAVE, then FNINIT
-                unsigned at = store_env(x, x->out, o16);
+                unsigned at = store_env(x, x->out, o16, s);
                 for (unsigned k = 0; k < 8; ++k) wr80(x->out + at + 10 * k, x->st[k]);
                 x->out_bytes = at + 80;
                 x->store = 1;
@@ -1639,7 +1663,14 @@ static uint64_t execute(void *state, uint64_t a, uint64_t addr, uint64_t value, 
                                            (x.fcw & SW_UE ? 0 : softfloat_extF80_wrapUnderflow));
     run(&x, (unsigned)a, s);
     softfloat_extF80_wrap = 0;
-    if (x.raised & ~fcw_before & SW_FLAGS) note_operand(&x, (unsigned)a & X86_X87_FOP, (a & X86_X87_MEM) != 0, addr);
+    // FOP and FDP: Intel's change only with an unmasked exception (CPUID FDP_EXCPTN_ONLY; FOP as
+    // since the Pentium 4 by default), AMD's with every non-control instruction (APM vol. 1, 6.3.5
+    // "Pointers and Opcode State"). FIP is the front end's (lift_x87.c), the same for both.
+    unsigned fop = (unsigned)a & X86_X87_FOP;
+    int mem = (a & X86_X87_MEM) != 0;
+    if ((x.raised & ~fcw_before & SW_FLAGS) ||
+        (x86_cpu_vendor(s) == GUEST_CPU_VENDOR_AMD && !(a & X86_X87_FXSAVE) && !x86_x87_is_control(fop, mem)))
+        note_operand(&x, fop, mem, addr);
     x.fsw |= (uint16_t)x.raised;
     if (!commit) {
         memcpy(s->scratch, x.out, x.out_bytes);

@@ -8,10 +8,13 @@
 //   the moment (the status word with the exception, the stack); the handler starts with a clean
 //   x87 (FNINIT's control word); sigreturn brings back the state of the frame, as the handler
 //   changed it;
-// - FNSTENV, FLDENV, FNSAVE, FRSTOR and FXSAVE, FXRSTOR keep the state across.
+// - FNSTENV, FLDENV, FNSAVE, FRSTOR and FXSAVE, FXRSTOR keep the state across;
+// - FNSTENV after an FLDS: FIP is the FLDS's address on every CPU, and on AMD's FOP is its opcode,
+//   FDP its operand's address and FCS 0x33 (refactor/37-ir.md, 11.6).
 // Prints PASSED, or what differs and exits 1.
 
 #define _GNU_SOURCE
+#include <cpuid.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -198,10 +201,50 @@ static void environments(void) {
     __asm__ volatile("fninit");
 }
 
+static float one_f = 1.0f;
+
+static int amd_cpu(void) {
+    unsigned eax, ebx, ecx, edx;
+    __cpuid(0, eax, ebx, ecx, edx);
+    return ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u; // AuthenticAMD
+}
+
+// The FLDS's pointers, which the FNSTENV after it stores (low 32 bits in 64-bit mode). The shadow
+// engine emulates FNSTENV, after the thread left translated code: its FIP and FOP are the guest's
+// instruction's, not the translation's, and on AMD's they outlive the engine's XSAVE.
+static void pointers(void) {
+    unsigned char env[28];
+    const unsigned char *at;
+    __asm__ volatile("fninit\n\t"
+                     "lea 1f(%%rip), %[at]\n\t"
+                     "1: flds %[one]\n\t"
+                     "fnstenv %[env]\n\t"
+                     "fninit"
+                     : [at] "=&r"(at), [env] "=m"(env)
+                     : [one] "m"(one_f));
+    uint32_t fip, word, fdp, fds;
+    memcpy(&fip, env + 12, 4), memcpy(&word, env + 16, 4), memcpy(&fdp, env + 20, 4), memcpy(&fds, env + 24, 4);
+    unsigned k = 0;
+    while (at[k] >= 0x40 && at[k] <= 0x4f) ++k; // REX
+    CHECK(at[k] == 0xd9, "flds's opcode %#x", at[k]);
+    uint32_t fop = word >> 16 & 0x7ff, fcs = word & 0xffff, want_fop = 0x100u | at[k + 1];
+    uint32_t want_fdp = (uint32_t)(uintptr_t)&one_f;
+    CHECK(fip == (uint32_t)(uintptr_t)at, "fip %#x, flds at %p", fip, (const void *)at);
+    if (amd_cpu()) {
+        CHECK(fop == want_fop, "fop %#x, expected %#x", fop, want_fop);
+        CHECK(fdp == want_fdp, "fdp %#x, expected %#x", fdp, want_fdp);
+        CHECK(fcs == 0x33 && (fds & 0xffff) == 0, "fcs %#x fds %#x", fcs, fds & 0xffff);
+    } else {
+        CHECK(fop == 0 || fop == want_fop, "fop %#x, expected 0 or %#x", fop, want_fop);
+        CHECK(fdp == 0 || fdp == want_fdp, "fdp %#x, expected 0 or %#x", fdp, want_fdp);
+    }
+}
+
 int main(void) {
     arithmetic();
     exception();
     environments();
+    pointers();
     if (failures) return 1;
     printf("PASSED\n");
     return 0;

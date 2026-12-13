@@ -49,6 +49,9 @@ typedef struct GuestSignalLayout {
     // FXSAVE image (no XSAVE, no sw_reserved bytes). `size` is its xstate_size: the image, without
     // the FP_XSTATE_MAGIC2 after it. Offsets are the guest's (CPUID 0xd), not the host's.
     GuestX86Xstate xstate;
+    // x86-64: the frame's FOP, FIP and FDP are 0 unless FSW.ES is set, as the XSAVE of an AMD CPU
+    // leaves them (GuestCpuModel.vendor; refactor/37-ir.md, 11.6).
+    uint8_t x87_pointers_on_error;
 } GuestSignalLayout;
 
 // The frame layout of a guest shown `model`. Returns 0, or -1 for a model whose frame this cannot

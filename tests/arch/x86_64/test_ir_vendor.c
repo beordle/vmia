@@ -1,0 +1,259 @@
+// What the IR's helpers give where the architecture leaves the result to the CPU's vendor
+// (runtime/refactor/37-ir.md, 11.6), for a guest shown Intel's CPU and for one shown AMD's
+// (GuestCpuModel.vendor), whatever the host is: so AMD's rules are checked on an Intel machine too.
+//
+// - DPPS and DPPD when NaNs meet: which product's NaN each lane returns. Intel's are measured (an
+//   Intel Xeon, tests/linux/sse_float.c and a probe of every subset of NaN products), and so are
+//   AMD's (an AMD EPYC 9754, the same probe): the SDM's pseudo-code order, (p0 + p1) + (p2 + p3) in
+//   every lane, and p0 + p1 in both of DPPD's.
+// - The x87 pointers: AMD's FXSAVE stores FOP, FIP and FDP only while FSW.ES is set (APM vol. 5;
+//   measured on that EPYC, which reports XSaveErPtr), FXRSTOR loads them whatever ES is (measured:
+//   a following FNSTENV shows the image's), and every non-control x87 instruction sets FOP and
+//   FDP (APM vol. 1, 6.3.5; measured: FLDS sets FOP 0x105 and FDP); Intel's FXSAVE stores them
+//   always, and FOP and FDP change only with an unmasked exception (FDP_EXCPTN_ONLY).
+// - Leaf 0 of CPUID: a named model shows its own vendor on the other vendor's host.
+
+#include "abi/cpu_model.h"
+#include "abi/signal_layout.h"
+#include "arch/x86_64/cpu_state.h"
+#include "arch/x86_64/sse.h"
+#include "arch/x86_64/x87.h"
+#include "check.h"
+
+#include <stdint.h>
+#include <string.h>
+
+static GuestCpuModel model_of(GuestCpuVendor vendor) {
+    GuestCpuModel model;
+    guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL);
+    model.vendor = vendor;
+    return model;
+}
+
+static void state_for(X86CpuState *s, X86CpuEnv *env, const GuestCpuModel *model) {
+    *env = (X86CpuEnv){.cpu = model};
+    x86_cpu_state_init(s, env);
+}
+
+static uint64_t ld(const unsigned char *p, unsigned n) {
+    uint64_t v = 0;
+    memcpy(&v, p, n);
+    return v;
+}
+
+// ---- DPPS, DPPD ----------------------------------------------------------------------------------
+
+// Lane i of the destination is a quiet NaN of payload i + 1 where bit i of `nans` is set, else 1.0;
+// the source is 1.0 everywhere: the products are the destination's lanes.
+static void dpps(X86CpuState *s, unsigned nans, uint32_t out[4]) {
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t a = nans >> i & 1 ? 0x7fc00000u | (i + 1) : 0x3f800000u, b = 0x3f800000u;
+        memcpy(s->fx + X86_FX_XMM + 4 * i, &a, 4);
+        memcpy(s->fx + X86_FX_XMM + 16 + 4 * i, &b, 4);
+    }
+    x86_sse_helper.fn(s, X86_SSE_DPPS, X86_SLOT_XMM(1), 0xff);
+    for (unsigned i = 0; i < 4; ++i) out[i] = (uint32_t)ld(s->fx + X86_FX_XMM + 4 * i, 4);
+}
+
+static void dppd(X86CpuState *s, unsigned nans, uint64_t out[2]) {
+    for (unsigned i = 0; i < 2; ++i) {
+        uint64_t a = nans >> i & 1 ? UINT64_C(0x7ff8000000000000) | (i + 1) : UINT64_C(0x3ff0000000000000);
+        uint64_t b = UINT64_C(0x3ff0000000000000);
+        memcpy(s->fx + X86_FX_XMM + 8 * i, &a, 8);
+        memcpy(s->fx + X86_FX_XMM + 16 + 8 * i, &b, 8);
+    }
+    x86_sse_helper.fn(s, X86_SSE_DPPD, X86_SLOT_XMM(1), 0x33);
+    for (unsigned i = 0; i < 2; ++i) out[i] = ld(s->fx + X86_FX_XMM + 8 * i, 8);
+}
+
+// The payload of each lane's NaN (0: not a NaN), for each subset of NaN products: Intel's as an
+// Intel Xeon gives them (dpps $0xff).
+static const uint8_t intel_dpps[16][4] = {
+    {0, 0, 0, 0}, {1, 1, 1, 1}, {2, 2, 2, 2}, {2, 1, 2, 1}, {3, 3, 3, 3}, {1, 1, 3, 3}, {2, 2, 3, 3}, {2, 1, 3, 3},
+    {4, 4, 4, 4}, {1, 1, 4, 4}, {2, 2, 4, 4}, {2, 1, 4, 4}, {4, 3, 4, 3}, {1, 1, 4, 3}, {2, 2, 4, 3}, {2, 1, 4, 3},
+};
+static const uint8_t intel_dppd[4][2] = {{0, 0}, {1, 1}, {2, 2}, {1, 2}};
+
+// AMD's (the SDM's order, measured): the first NaN of p0, p1, then of p2, p3, the same in every lane.
+static unsigned amd_dpps(unsigned nans) {
+    for (unsigned i = 0; i < 4; ++i)
+        if (nans >> i & 1) return i + 1;
+    return 0;
+}
+
+// DPPS $0xff of `a` and `b`: each lane's product is a[i] * b[i].
+static void dpps_of(X86CpuState *s, const uint32_t a[4], const uint32_t b[4], uint32_t out[4]) {
+    memcpy(s->fx + X86_FX_XMM, a, 16);
+    memcpy(s->fx + X86_FX_XMM + 16, b, 16);
+    x86_sse_helper.fn(s, X86_SSE_DPPS, X86_SLOT_XMM(1), 0xff);
+    memcpy(out, s->fx + X86_FX_XMM, 16);
+}
+
+static void check_dpp(void) {
+    for (int amd = 0; amd <= 1; ++amd) {
+        GuestCpuModel model = model_of(amd ? GUEST_CPU_VENDOR_AMD : GUEST_CPU_VENDOR_INTEL);
+        X86CpuState s;
+        X86CpuEnv env;
+        state_for(&s, &env, &model);
+        for (unsigned nans = 0; nans < 16; ++nans) {
+            uint32_t got[4];
+            dpps(&s, nans, got);
+            for (unsigned i = 0; i < 4; ++i) {
+                unsigned want = amd ? amd_dpps(nans) : intel_dpps[nans][i];
+                uint32_t expected = want ? 0x7fc00000u | want : 0x40800000u; // 4.0 without a NaN
+                if (got[i] != expected)
+                    fprintf(stderr, "%s dpps nans %x lane %u: %08x, expected %08x\n", amd ? "AMD" : "Intel", nans, i,
+                            got[i], expected);
+                CHECK_EQ(got[i], expected);
+            }
+        }
+        // NaNs in both operands (the probe's "dpps mixed"): the products are NaN 0x22,
+        // 1, NaN 0x11, NaN 0x44. Both rows are measured.
+        static const uint32_t a[4] = {0x3f800000u, 0x3f800000u, 0x7fc00011u, 0x3f800000u};
+        static const uint32_t b[4] = {0x7fc00022u, 0x3f800000u, 0x3f800000u, 0x7fc00044u};
+        static const uint32_t mixed[2][4] = {{0x7fc00022u, 0x7fc00022u, 0x7fc00044u, 0x7fc00011u},
+                                             {0x7fc00022u, 0x7fc00022u, 0x7fc00022u, 0x7fc00022u}};
+        uint32_t got_mixed[4];
+        dpps_of(&s, a, b, got_mixed);
+        for (unsigned i = 0; i < 4; ++i) CHECK_EQ(got_mixed[i], mixed[amd][i]);
+        for (unsigned nans = 0; nans < 4; ++nans) {
+            uint64_t got[2];
+            dppd(&s, nans, got);
+            for (unsigned i = 0; i < 2; ++i) {
+                unsigned want = amd ? (nans & 1 ? 1 : nans & 2 ? 2 : 0) : intel_dppd[nans][i];
+                uint64_t expected = want ? UINT64_C(0x7ff8000000000000) | want : UINT64_C(0x4000000000000000);
+                CHECK(got[i] == expected);
+            }
+        }
+    }
+}
+
+// ---- The x87 pointers ----------------------------------------------------------------------------
+
+enum { FOP = 6, FIP = 8, FDP = 16 };
+
+// FXRSTOR64 of an image with FOP, FIP and FDP set and the FPU otherwise as FNINIT leaves it, with
+// FSW.ES `pending` (an unmasked invalid operation).
+static void fxrstor_with_pointers(X86CpuState *s, int pending) {
+    unsigned char *image = s->scratch;
+    memset(image, 0, 512);
+    uint16_t fcw = pending ? 0x37e : 0x37f, fsw = pending ? 0x81 : 0, fop = 0x5a5;
+    uint64_t fip = UINT64_C(0x123456789a), fdp = UINT64_C(0x55aa55aa55);
+    uint32_t mxcsr = 0x1f80;
+    memcpy(image, &fcw, 2), memcpy(image + 2, &fsw, 2), memcpy(image + FOP, &fop, 2);
+    memcpy(image + FIP, &fip, 8), memcpy(image + FDP, &fdp, 8), memcpy(image + 24, &mxcsr, 4);
+    x86_x87_helper.fn(s, X86_X87_FXSAVE | X86_X87_REX_W | X86_X87_MEM | 1u << 3, 0x1000, 0);
+}
+
+// FXSAVE64: the image the store helper prepares.
+static const unsigned char *fxsave(X86CpuState *s) {
+    CHECK(x86_x87_store_helper.fn(s, X86_X87_FXSAVE | X86_X87_REX_W | X86_X87_MEM, 0x2000, 0) == 1);
+    return s->scratch;
+}
+
+static void check_x87(void) {
+    for (int amd = 0; amd <= 1; ++amd) {
+        GuestCpuModel model = model_of(amd ? GUEST_CPU_VENDOR_AMD : GUEST_CPU_VENDOR_INTEL);
+        X86CpuState s;
+        X86CpuEnv env;
+        state_for(&s, &env, &model);
+
+        // FXRSTOR without ES: both load the pointers; AMD's FXSAVE then stores none, and its
+        // FNSTENV shows them (measured on the EPYC: fip 3456789a, fop 5a5, fdp aa55aa55).
+        fxrstor_with_pointers(&s, 0);
+        CHECK(ld(s.fx + FIP, 8) == UINT64_C(0x123456789a));
+        CHECK(ld(s.fx + FDP, 8) == UINT64_C(0x55aa55aa55));
+        CHECK(ld(s.fx + FOP, 2) == 0x5a5);
+        const unsigned char *image = fxsave(&s);
+        CHECK(ld(image + FIP, 8) == (amd ? 0 : UINT64_C(0x123456789a)));
+        CHECK(ld(image + FDP, 8) == (amd ? 0 : UINT64_C(0x55aa55aa55)));
+        CHECK(ld(image + FOP, 2) == (amd ? 0 : 0x5a5));
+        CHECK(x86_x87_store_helper.fn(&s, 0x130 | X86_X87_MEM, 0x6000, 0) == 1); // FNSTENV
+        CHECK(ld(s.scratch + 12, 4) == 0x3456789au);
+        CHECK((ld(s.scratch + 16, 4) >> 16 & 0x7ff) == 0x5a5u);
+        CHECK(ld(s.scratch + 20, 4) == 0xaa55aa55u);
+        // With ES both load them, and both FXSAVEs store them.
+        fxrstor_with_pointers(&s, 1);
+        CHECK(ld(s.fx + FIP, 8) == UINT64_C(0x123456789a));
+        image = fxsave(&s);
+        CHECK(ld(image + FIP, 8) == UINT64_C(0x123456789a));
+        CHECK(ld(image + FDP, 8) == UINT64_C(0x55aa55aa55));
+        CHECK(ld(image + FOP, 2) == 0x5a5);
+
+        // FLD m32 (D9 /0, ModRM 0x00) at 0x4000, without an exception: AMD's sets FOP and FDP.
+        state_for(&s, &env, &model);
+        uint64_t fip = UINT64_C(0x401000);
+        memcpy(s.fx + FIP, &fip, 8); // the front end's, after the instruction
+        x86_x87_helper.fn(&s, 0x100 | X86_X87_MEM, 0x4000, 0x3fc00000u);
+        CHECK(ld(s.fx + FOP, 2) == (amd ? 0x100 : 0));
+        CHECK(ld(s.fx + FDP, 8) == (amd ? 0x4000 : 0));
+        // FNSTCW (D9 /7) is a control instruction: it changes neither.
+        x86_x87_helper.fn(&s, 0x138 | X86_X87_MEM, 0x5000, 0);
+        CHECK(ld(s.fx + FDP, 8) == (amd ? 0x4000 : 0));
+        // FXSAVE without ES: AMD's stores no pointers, Intel's stores FIP (and its FOP and FDP).
+        image = fxsave(&s);
+        CHECK(ld(image + FIP, 8) == (amd ? 0 : fip));
+        CHECK(ld(image + FOP, 2) == 0);
+        CHECK(ld(image + FDP, 8) == 0);
+        // The state keeps them: FNSTENV (D9 /6) shows them.
+        CHECK(x86_x87_store_helper.fn(&s, 0x130 | X86_X87_MEM, 0x6000, 0) == 1);
+        uint32_t env_fip, env_fop, env_fdp;
+        memcpy(&env_fip, s.scratch + 12, 4), memcpy(&env_fop, s.scratch + 16, 4), memcpy(&env_fdp, s.scratch + 20, 4);
+        CHECK(env_fip == (uint32_t)fip);
+        CHECK((env_fop >> 16 & 0x7ff) == (amd ? 0x100u : 0));
+        CHECK(env_fdp == (amd ? 0x4000u : 0));
+        // Their selectors: Intel's 0; AMD's 64-bit code's CS and DS (measured: 0x33 and 0), and
+        // 32-bit code's (measured: 0x23 and 0x2b), here also in the 32-bit FXSAVE's image with ES.
+        CHECK((env_fop & 0xffff) == (amd ? 0x33u : 0));
+        CHECK((ld(s.scratch + 24, 4) & 0xffff) == 0);
+        s.compat = 1;
+        CHECK(x86_x87_store_helper.fn(&s, 0x130 | X86_X87_MEM, 0x6000, 0) == 1);
+        CHECK((ld(s.scratch + 16, 4) & 0xffff) == (amd ? 0x23u : 0));
+        CHECK((ld(s.scratch + 24, 4) & 0xffff) == (amd ? 0x2bu : 0));
+        fxrstor_with_pointers(&s, 1);
+        CHECK(x86_x87_store_helper.fn(&s, X86_X87_FXSAVE | X86_X87_MEM, 0x2000, 0) == 1); // 32-bit FXSAVE
+        CHECK(ld(s.scratch + FIP, 4) == 0x3456789au && ld(s.scratch + FDP, 4) == 0xaa55aa55u);
+        CHECK(ld(s.scratch + 12, 2) == (amd ? 0x23u : 0) && ld(s.scratch + 20, 2) == (amd ? 0x2bu : 0));
+        s.compat = 0;
+    }
+}
+
+// ---- Signal frames and CPUID ---------------------------------------------------------------------
+
+static void check_model(void) {
+    GuestCpuModel intel = model_of(GUEST_CPU_VENDOR_INTEL), amd = model_of(GUEST_CPU_VENDOR_AMD);
+    GuestSignalLayout layout;
+    guest_signal_layout(&intel, &layout);
+    CHECK(!layout.x87_pointers_on_error);
+    guest_signal_layout(&amd, &layout);
+    CHECK(layout.x87_pointers_on_error);
+
+    CHECK(guest_cpu_x86_vendor_of(0x756e6547u, 0x49656e69u, 0x6c65746eu) == GUEST_CPU_VENDOR_INTEL);
+    CHECK(guest_cpu_x86_vendor_of(0x68747541u, 0x69746e65u, 0x444d4163u) == GUEST_CPU_VENDOR_AMD);
+    CHECK(guest_cpu_x86_vendor_of(0x6f677948u, 0x6e65476eu, 0x656e6975u) == GUEST_CPU_VENDOR_AMD);
+    // Leaf 0: the model's vendor on the other's host; a host it does not tell apart stays.
+    uint32_t regs[4] = {0x10, 0x68747541u, 0x444d4163u, 0x69746e65u}; // AuthenticAMD: EAX, EBX, ECX, EDX
+    guest_cpu_x86_cpuid(&intel, 0, 0, regs);
+    CHECK(regs[0] == 0x10 && regs[1] == 0x756e6547u && regs[3] == 0x49656e69u && regs[2] == 0x6c65746eu);
+    guest_cpu_x86_cpuid(&amd, 0, 0, regs);
+    CHECK(regs[1] == 0x68747541u && regs[3] == 0x69746e65u && regs[2] == 0x444d4163u);
+    uint32_t none[4] = {0, 0, 0, 0};
+    guest_cpu_x86_cpuid(&amd, 0, 0, none);
+    CHECK(!none[0] && !none[1] && !none[2] && !none[3]);
+    // A model made from a host takes its vendor.
+    GuestCpuModel host = intel, made;
+    host.baseline = GUEST_CPU_HOST;
+    host.vendor = GUEST_CPU_VENDOR_AMD;
+    CHECK(!guest_cpu_model_init(&made, GUEST_X86_64, GUEST_CPU_X86_64_V1, &host, NULL));
+    CHECK(made.vendor == GUEST_CPU_VENDOR_AMD);
+    CHECK(!guest_cpu_model_init(&made, GUEST_X86_64, GUEST_CPU_X86_64_V1, NULL, NULL));
+    CHECK(made.vendor == GUEST_CPU_VENDOR_INTEL);
+}
+
+int main(void) {
+    check_dpp();
+    check_x87();
+    check_model();
+    printf("vendor rules: %s\n", check_failures ? "FAILED" : "ok");
+    return check_failures != 0;
+}

@@ -135,6 +135,13 @@ typedef struct X86ThreadState {
     uint32_t in_native_fs;
     uint32_t has_fsgsbase;
     uint64_t hybrid_save[3];
+    // Set when the guest's CPU is AMD's (GuestCpuModel.vendor), whose FOP, FIP and FDP change with
+    // every non-control x87 instruction and which XSAVE does not store while FSW.ES is clear (an
+    // AMD host's does not): the exit stub (shadow_entry.S, x86_save_vector) then stores them with
+    // FNSTENV into x87_env and puts them into the image, so that they outlive the engine
+    // (refactor/37-ir.md, 11.6).
+    uint32_t x87_capture;
+    unsigned char x87_env[28];
     // The engine's own (engine/shadow/x86_64.c, "Translating outside the lock"): the part of a
     // code bank the thread translates into.
     X86CodeSpace space;
@@ -214,6 +221,8 @@ _Static_assert(offsetof(X86ThreadState, host_fs) == X86_HOST_FS, "X86_HOST_FS");
 _Static_assert(offsetof(X86ThreadState, in_native_fs) == X86_IN_NATIVE_FS, "X86_IN_NATIVE_FS");
 _Static_assert(offsetof(X86ThreadState, has_fsgsbase) == X86_HAS_FSGSBASE, "X86_HAS_FSGSBASE");
 _Static_assert(offsetof(X86ThreadState, hybrid_save) == X86_HYBRID_SAVE, "X86_HYBRID_SAVE");
+_Static_assert(offsetof(X86ThreadState, x87_capture) == X86_X87_CAPTURE, "X86_X87_CAPTURE");
+_Static_assert(offsetof(X86ThreadState, x87_env) == X86_X87_ENV, "X86_X87_ENV");
 
 // Where in its buffer a thread's XSAVE area is: XSAVE needs 64-byte alignment, which the thread
 // state itself need not have.

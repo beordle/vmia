@@ -682,12 +682,16 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
         uint64_t p[4];
         for (unsigned i = 0; i < 4; ++i)
             p[i] = (imm >> (4 + i)) & 1 ? arith(&fe, F_MUL, ld(a + 4 * i, 4), ld(b + 4 * i, 4), 4, 1) : 0;
-        // Each lane sums in its own order, which shows when NaNs meet (x86 returns the first
-        // operand's): t[i] = p[i ^ 1] + p[i], then t[i] + t[i ^ 2], as this CPU does.
+        // The order of the additions shows when NaNs meet (an addition returns its first operand's).
+        // Intel's (measured): each lane its own, t[i] = p[i ^ 1] + p[i], then t[i] + t[i ^ 2]. AMD's
+        // (measured on Zen 4c): the SDM's pseudo-code, (p[0] + p[1]) + (p[2] + p[3]) in every lane,
+        // so every lane has the first NaN of p[0] to p[3] (refactor/37-ir.md, 11.6).
         uint64_t t[4];
-        for (unsigned i = 0; i < 4; ++i) t[i] = arith(&fe, F_ADD, p[i ^ 1], p[i], 4, 1);
+        int amd = x86_cpu_vendor(s) == GUEST_CPU_VENDOR_AMD;
+        for (unsigned i = 0; i < 4; ++i)
+            t[i] = amd ? arith(&fe, F_ADD, p[i & 2], p[(i & 2) | 1], 4, 1) : arith(&fe, F_ADD, p[i ^ 1], p[i], 4, 1);
         for (unsigned i = 0; i < 4; ++i) { // computed (its flags raised) whether or not it is kept
-            uint64_t sum = arith(&fe, F_ADD, t[i], t[i ^ 2], 4, 1);
+            uint64_t sum = amd ? arith(&fe, F_ADD, t[0], t[2], 4, 1) : arith(&fe, F_ADD, t[i], t[i ^ 2], 4, 1);
             st(r + 4 * i, (imm >> i) & 1 ? sum : 0, 4);
         }
         break;
@@ -696,9 +700,12 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
         uint64_t p[2];
         for (unsigned i = 0; i < 2; ++i)
             p[i] = (imm >> (4 + i)) & 1 ? arith(&fe, F_MUL, ld(a + 8 * i, 8), ld(b + 8 * i, 8), 8, 1) : 0;
-        // Lane i sums p[i] + p[i ^ 1] (the order shows when NaNs meet), as this CPU does.
+        // The order shows when NaNs meet. Intel's (measured): lane i sums p[i] + p[i ^ 1]; AMD's
+        // (measured on Zen 4c): the SDM's pseudo-code, p[0] + p[1] in both.
+        int amd = x86_cpu_vendor(s) == GUEST_CPU_VENDOR_AMD;
         for (unsigned i = 0; i < 2; ++i) { // computed (its flags raised) whether or not it is kept
-            uint64_t sum = arith(&fe, F_ADD, p[i], p[i ^ 1], 8, 1);
+            unsigned first = amd ? 0 : i;
+            uint64_t sum = arith(&fe, F_ADD, p[first], p[first ^ 1], 8, 1);
             st(r + 8 * i, (imm >> i) & 1 ? sum : 0, 8);
         }
         break;
