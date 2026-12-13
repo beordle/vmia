@@ -5,6 +5,7 @@
 #include "check.h"
 #include "linux_errno.h"
 #include "core/mm/mm.h"
+#include "core/mm/placement.h"
 #include "abi/guest_abi.h"
 
 #include <stdlib.h>
@@ -799,6 +800,151 @@ static void fragmented_search(void) {
     }
 }
 
+// Exhaustive reference on a small page bitmap. Enumerate every legal
+// reservation before applying the hint preference, without using the
+// allocator's interval arithmetic. Include a stack, unordered regions,
+// padding on both sides of a shared file view, and unaligned window ends.
+static void placement_bitmap(void) {
+    enum { PAGES = 160 };
+    for (unsigned page = PAGE; page <= MM_GRANULE; page *= 4) {
+        unsigned unit = (unsigned)MM_GRANULE / page;
+        GuestRegion regions[] = {
+            {.start = {111 * page}, .size = 5 * page},
+            {.start = {37 * page}, .size = 2 * page, .permissions = GUEST_SHARED},
+            {.start = {19 * page}, .size = 3 * page},
+        };
+        GuestMemory memory = {.page_size = page, .regions = regions, .region_count = 3,
+                              .stack = {.start = {85 * page}, .size = 3 * page}};
+        unsigned char busy[PAGES] = {0};
+        memset(busy + 19, 1, 3);
+        memset(busy + 85, 1, 3);
+        memset(busy + 111, 1, 5);
+        for (unsigned i = 37; i < 39; ++i) memset(busy + i / unit * unit, 1, unit);
+
+        for (unsigned lead = 0; lead < unit; ++lead) {
+            for (unsigned size = 1; size <= 2 * unit + 1; size += 3) {
+                unsigned span = ((size + lead + unit - 1) / unit) * unit;
+                unsigned char fits[PAGES] = {0};
+                unsigned highest = 0;
+                for (unsigned i = unit; i + span <= PAGES - 1; i += unit) {
+                    if (i < 3 || memchr(busy + i, 1, span)) continue;
+                    fits[i] = 1;
+                    highest = i;
+                }
+                for (unsigned h = 0; h < PAGES; ++h) {
+                    unsigned best = highest;
+                    if (h >= 3 && h < PAGES - 1) {
+                        unsigned base = h / unit * unit;
+                        if (fits[base]) best = base;
+                        else if (base + unit < PAGES && fits[base + unit]) {
+                            // A free hint can be in the trailing padding of
+                            // the shared view. A real intervening VMA blocks it.
+                            unsigned i = h;
+                            if (i >= 39 && i / unit == 38 / unit) i = base + unit;
+                            while (i < base + unit && !busy[i]) ++i;
+                            if (i == base + unit) best = i;
+                        }
+                    }
+                    MmPlacement request = {.arena = {3 * page, (PAGES - 1) * page}, .size = size * page,
+                                           .alignment = MM_GRANULE, .lead = lead * page, .hint = h * page + 7};
+                    int64_t want = best ? (int64_t)(best + lead) * page : -LINUX_ENOMEM;
+                    CHECK_EQ(mm_allocate(&memory, request, NULL, NULL), want);
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    uint64_t at[4];
+    unsigned count;
+    int error;
+} Refusals;
+
+static int refuse(void *context, uint64_t start, uint64_t size) {
+    Refusals *calls = context;
+    CHECK_EQ(size, PAGE);
+    if (calls->count >= 4) return -LINUX_EIO;
+    calls->at[calls->count++] = start;
+    return calls->error;
+}
+
+static int grow_window(const MmSpace *space, uint64_t high, MmSpace *grown) {
+    unsigned *calls = space->context;
+    ++*calls;
+    *grown = *space;
+    grown->high = high;
+    return 0;
+}
+
+static void placement_growth(void) {
+    GuestMemory memory = empty();
+    MmHost host = fake_host;
+    host.grow = grow_window;
+    unsigned calls = 0;
+    MmSpace window = {.memory = &memory, .low = MM_GRANULE, .high = 2 * MM_GRANULE,
+                      .use_window_arena = 1, .host = &host, .context = &calls,
+                      .map_32bit_limit = UINT64_C(1) << 31};
+    uint64_t args[6] = {0, 2 * MM_GRANULE, PROT_RW, ANONYMOUS_SHARED | MAP_32BIT, 0, 0};
+    CHECK_EQ(mm_map(&window, args, NULL), -LINUX_ENOMEM);
+    CHECK_EQ(calls, 0);
+    args[3] = ANONYMOUS_SHARED;
+    CHECK_EQ(mm_map(&window, args, NULL), 3 * MM_GRANULE);
+    CHECK_EQ(calls, 1);
+    free(memory.regions);
+
+    // A shared file at the top must move to grow. Keep the original
+    // displacement and reserve both granules of the new view.
+    memory = empty();
+    window.high = 8 * MM_GRANULE;
+    MmSource file = {.host_file = 3};
+    uint64_t view[6] = {0, PAGE, PROT_RW, 0x01, 3, PAGE};
+    uint64_t old = 7 * MM_GRANULE + PAGE;
+    CHECK_EQ(mm_map(&window, view, &file), old);
+    uint64_t move[6] = {old, PAGE, MM_GRANULE, LINUX_MREMAP_MAYMOVE, 0, 0};
+    CHECK_EQ(mm_remap(&window, move), 5 * MM_GRANULE + PAGE);
+    CHECK_EQ(mm_find_free(&memory, window.low, old - PAGE, PAGE), 5 * MM_GRANULE - PAGE);
+    CHECK_EQ(permissions_at(&memory, old), 0);
+    CHECK_EQ(calls, 1);
+    free(memory.regions);
+}
+
+static void placement_bounds(void) {
+    GuestMemory memory = empty();
+    MmPlacement request = {.arena = {PAGE, 4 * PAGE}, .size = PAGE, .alignment = PAGE, .hint = 2 * PAGE};
+    Refusals calls = {.error = -LINUX_EEXIST};
+    CHECK_EQ(mm_allocate(&memory, request, refuse, &calls), -LINUX_ENOMEM);
+    CHECK_EQ(calls.count, 3);
+    CHECK_EQ(calls.at[0], 2 * PAGE);
+    CHECK_EQ(calls.at[1], 3 * PAGE);
+    CHECK_EQ(calls.at[2], PAGE);
+    calls = (Refusals){.error = -LINUX_EIO};
+    CHECK_EQ(mm_allocate(&memory, request, refuse, &calls), -LINUX_EIO);
+    CHECK_EQ(calls.count, 1);
+    CHECK_EQ(memory.region_count, 0);
+    request.alignment = 3 * PAGE;
+    CHECK_EQ(mm_allocate(&memory, request, NULL, NULL), -LINUX_EINVAL);
+    request.alignment = MM_GRANULE;
+    request.lead = MM_GRANULE;
+    CHECK_EQ(mm_allocate(&memory, request, NULL, NULL), -LINUX_EINVAL);
+    request.lead = PAGE;
+    request.size = UINT64_MAX;
+    CHECK_EQ(mm_allocate(&memory, request, NULL, NULL), -LINUX_ENOMEM);
+    request.size = UINT64_MAX - PAGE;
+    CHECK_EQ(mm_allocate(&memory, request, NULL, NULL), -LINUX_ENOMEM);
+
+    MmSpace window = {.memory = &memory, .low = MM_GRANULE, .high = UINT64_C(1) << 34,
+                      .use_window_arena = 1, .arena_end = UINT64_C(1) << 32,
+                      .map_32bit_limit = UINT64_C(1) << 31, .host = &fake_host};
+    uint64_t args[6] = {window.arena_end + PAGE, PAGE, PROT_RW, ANONYMOUS_PRIVATE | MAP_32BIT, 0, 0};
+    CHECK_EQ(mm_map(&window, args, NULL), window.map_32bit_limit - PAGE);
+    args[3] = ANONYMOUS_PRIVATE;
+    CHECK_EQ(mm_map(&window, args, NULL), args[0]);
+    args[0] = UINT64_MAX;
+    CHECK_EQ(mm_map(&window, args, NULL), window.arena_end - PAGE);
+    free(memory.regions);
+}
+
 int main(void) {
     GuestMemory memory = empty();
 
@@ -870,6 +1016,9 @@ int main(void) {
     free(memory.regions);
     free(search.regions);
     fragmented_search();
+    placement_bitmap();
+    placement_bounds();
+    placement_growth();
     system_calls();
     advise_discarding();
     shared_window();

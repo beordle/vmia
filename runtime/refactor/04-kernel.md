@@ -315,16 +315,23 @@ typedef struct KernelCloneArgs {
 
 **Darwin `mincore`。** 系统调用 78 在 `core/task/darwin_syscall.c` 中按 Darwin 语义处理非对齐起点、跨页范围和空洞。空范围不写结果。非空范围每个覆盖页返回一个字节，映射中的页按 VMIA 的常驻模型设置 `MINCORE_INCORE`，空洞清除此位。匿名映射、栈和空洞设置 `MINCORE_ANONYMOUS`。结果只使用客体映射表，不读取被查询页，不跟踪引用、修改或换出历史。检查 I 的 `darwin_mincore.c` 在 macOS 和 Shadow 上验证页边界、空洞、保护属性和错误返回。
 
-**guest 地址布局（`core/mm/mm.h`）。** guest 地址就是宿主地址，没有翻译，所以一个进程的快照只有在每个映射都能回到原地址时才能恢复，换一个宿主也一样。因此 guest 内存放在哪里是 core 的规则，不是各宿主自己的选择：
+**客体地址布局（`core/mm/mm.h`）。** 快照恢复需要重建原来的客体虚拟地址。直接映射的 worker 还要在宿主保留对应地址，窗口和分页后端可以把客体地址翻译到别处。布局由 core 统一决定，宿主提供可用窗口和映射原语。
 
 - 区间（arena）`[MM_ARENA, MM_ARENA_END)` = `[0x100000000000, 0x500000000000)`，16 TiB 到 80 TiB，在每个 worker 里只放 guest 内存。Windows 把这段留给主动要它的程序；Linux worker 是 PIE，Linux 把它装在 47 位空间的三分之二处（`0x555555554000` 起，ASLR 再加至多 1 TiB），`brk` 堆紧跟其后，库、线程栈和其他映射更高，所以区间止于 80 TiB；macOS 自己的内存在低处，nano malloc 区在 96 TiB。Linux worker 的窗口是 `[0x10000, GuestAbi.task_size)`，即 Linux 的整个用户地址空间（x86-64 到 `0x7ffffffff000`）：`MM_ARENA_END` 以下只属于 guest，启动时检查 worker 自己的映射都在其上（Linux 的 legacy 布局，即栈 rlimit 无限时，库从三分之一处向上排，会被拒绝）；`MM_ARENA_END` 以上与 worker 共用（`MmSpace.shared_low`）：guest 显式给出的地址（arena 以上的提示地址、`MAP_FIXED`、`MREMAP_FIXED`）只在 worker 没有内存的地方生效，`MAP_FIXED` 落在 worker 内存上返回 `ENOMEM`（先以不覆盖方式占位，见 `core/mm/mm.c` 的 `claim_unowned`），`munmap` 和 `execve` 只拆 guest 自己的映射。内核自选的位置仍只在 arena 里，布局在各宿主上相同。64 位 Wine 把内置 DLL 放在 `0x700000000000` 以下、并预留地址空间顶部，各进程须在同一地址映射同一 DLL（KnownDlls），所以需要这一段。Windows worker 的窗口是 Windows 进程能分配的整个地址空间 `[0x10000, 0x7fffffff0000)`，与 worker 共用的有两段：arena 以下（`MmSpace.shared_high`：worker 的可执行文件、堆、栈）和 arena 以上（`shared_low`：系统 DLL；wine 把 `VirtualAlloc` 的内存也放在这里），规则与 Linux 的上段相同，core 只有一份（`each_shared_piece` 依次走两段）。arena 以下的提示地址仍不采用，布局在各宿主上相同。宿主只判断归属：`host/win32/memory.c` 的 `reserve` 在共用段里只把 guest 自己的保留（列在 `WindowsAllocation` 里，或装有 guest 映射的装载器保留）当作 guest 的，worker 的私有内存是别人的；保留失败时只释放本次新建的保留。`munmap` 在共用段里逐段拆、逐段记账，宿主看到的区域表与已拆的一致，空出的保留随之释放。`tests/core/test_mm.c` 的 `shared_window` 和 `tests/windows/test_memory.c`（wine 下）核对 worker 的内存不被覆盖、不被拆。
-- guest 不指定地址的东西都放进区间，从顶部向下，按请求的先后：栈（`MM_STACK_BYTES`，8 MiB）、加载器不指定地址的映射（解释器、vDSO）、不带 `MAP_FIXED` 的 `mmap`、`mremap` 的搬移。提示地址只在区间内且空闲时采用。`MAP_32BIT` 放在 2 GiB 以下（只有 Linux worker 的窗口有这段，Windows 上是 `ENOMEM`）。
-- `find_free` 从高地址向低地址扫描。候选范围遇到占用区间时，直接将候选末端移到该区间的保留范围之前，并重新对齐。只要本轮发生过移动，就再检查独立的栈和可能乱序的加载器映射。共享文件视图仍按整个分配粒度保留。拆分保持地址顺序，末尾新增的单个乱序区间用插入归位，其他乱序输入先排序再合并。
+- 自动选址通常从区间顶部向下，包括栈（`MM_STACK_BYTES`，8 MiB）、解释器、vDSO、非固定 `mmap` 和异址 `mremap`。使用独立窗口的后端可指定自己的自动分配区间。有 `MAP_32BIT` 限制时还要与低 2 GiB 取交集，无可用空间则返回 `ENOMEM`。
+- `highest_base` 从高地址向低地址扫描。候选范围遇到占用区间时，直接将候选末端移到该区间的保留范围之前，并重新对齐。只要本轮发生过移动，就再检查独立的栈和可能乱序的加载器映射。共享文件视图仍按整个分配粒度保留。拆分保持地址顺序，末尾新增的单个乱序区间用插入归位，其他乱序输入先排序再合并。
 - 位置无关的程序放在 `MM_ARENA_PROGRAMS`（`0x400000000000`），被占时同上；`brk` 从它的末尾向上长。
 - 自带地址的保持原地址：固定地址程序（`ET_EXEC`，例如 `0x400000`）和 `MAP_FIXED`，只要在 worker 的窗口内（可以在区间以下）。这些地址在每个宿主上本来就相同。
 - 加载器的映射从粒度（`MM_GRANULE`，64 KiB，Windows 的分配粒度）边界开始，Windows 才能在那里保留。共享映射（区域带 `GUEST_SHARED`）占用它碰到的每个整粒度，起点和末尾都是（`taken_start`，查找空闲时按整粒度算）：Windows 的共享内存是 section 视图，从粒度开始、偏移是 64K 的倍数、独占它的粒度。core 放置的共享文件映射从粒度里的 `offset % 64K` 处开始（`lead_of`），这样视图从粒度边界、64K 对齐的文件偏移开始，任何页对齐的偏移都能映射；`mremap` 搬移共享映射时保持这个位置。`MAP_FIXED` 的共享映射保持 Linux 语义，Windows 映射不了的组合返回 `EINVAL`（见下）。
 
-非固定的共享映射先试提示地址所在的粒度。如果提示页之前已有映射占用同一粒度，向下对齐就会碰撞。此时 `place` 先尝试紧邻的下一个粒度，再回退到从高处向下查找。两次选址都要为文件偏移的前缀和映射末尾留足空间，并遵守原有的地址窗口。该规则只增加一个候选位置，不逐页搜索或保证返回低地址。`MAP_FIXED` 和 `MAP_FIXED_NOREPLACE` 不经过这条路径。
+**通用虚拟地址分配器（[`placement.h`](../core/mm/placement.h)、[`placement.c`](../core/mm/placement.c)）。** `mm_allocate` 在调用方持有的地址空间锁下读取区域表和独立栈。它不持有额外的空闲表，拆分、解除映射、恢复快照后直接使用当下的区域。它只分配虚拟地址范围，物理页、页表和批量映射由后端管理。
+
+1. `MmPlacement` 指定自动分配区间、可选的提示窗口、可见长度、对齐以及首部偏移。所有区间左闭右开。对齐为 A、首部偏移为 L、长度为 N 时，从 A 的整数倍 B 开始保留 `align_up(L + N, A)` 字节，实际映射 `[B + L, B + L + N)`。先检查加法和向上对齐是否溢出。移动共享映射时 L 来自旧地址的粒度内偏移。
+2. 按 [Linux 的提示与回退次序](https://github.com/torvalds/linux/blob/v5.10/mm/mmap.c#L2068-L2109)，先看提示页所在的空洞。VMIA 额外考虑跨宿主布局的保留边界。用相邻占用区间收紧空洞上下界，先试提示页所在的对齐单元。若前一映射挡住单元开头，取空洞下界向上对齐后的起点。只有完整保留范围能放进同一空洞才接受。提示页与实际映射重叠时回退，不能越过另一段映射挪动提示，也不推断应用的地址上限。
+3. 回退到自动分配区间时，从高处跳过占用区间。扫描按区域数计，提示搜索只需一遍，乱序输入和单独存放的栈可能让回退重复扫描。搜索不按地址跨度逐页探测。普通提示可使用上方窗口，`MAP_32BIT` 和固定地址不允许借用该窗口。只有普通自动分配可以请求扩大已用尽的可增长窗口。
+4. 调用方可只查询地址，或传 `MmTake` 提交可见区间。宿主返回 `-EEXIST` 时放弃该候选，提示失败后仍然搜索它上方的空间，拒绝过的地址不会在同一次分配里重试。其他错误立即返回调用方。区域登记、回滚和对象引用由 `mm.c` 管理。`MAP_FIXED`、`MAP_FIXED_NOREPLACE` 和 `MREMAP_FIXED` 保持独立的替换及冲突检查。
+
+`tests/core/test_mm.c` 的 `placement_bitmap` 用逐页位图枚举合法位置，核对 4、16、64 KiB 页下的偏移、窗口边界和碎片。另有宿主拒绝顺序、整数溢出和低地址限制测试。
 
 **Windows 的共享文件映射（`windows/memory.c`、`windows/memory.h`）。** 区域表和语义在 core（`MmSpace`、`mm_sync`），`windows/memory.c` 只提供宿主原语：每个 `MAP_SHARED` 映射是一个 section 视图，记录在 `WindowsAllocation`（`section`、`file`、`offset`、`mapped`）。
 
@@ -340,7 +347,7 @@ typedef struct KernelCloneArgs {
 
 验证：`tests/linux/smoke.c` 的 `check_shared_mappings`（两个进程经映射和 `read()` 共享文件、`msync` 后的持久化、`fork` 继承、非对齐偏移、部分 `munmap`、只读映射、文件末尾、映射时 `ftruncate`、在一页中间结束的文件），在 Linux 和 wine 上运行（wine 上有占位和 `ELFRUN_WINDOWS_PLACEHOLDERS=0` 两种）；Alpine rootfs 里的 python3 用 sqlite 的 WAL 模式（`-shm` 是共享映射）在两个进程间读写，wine 上结果正确。
 
-加载顺序因此固定为：栈、程序、解释器、vDSO。Linux worker 用 `mm_place`（`linux/program.c`），Windows x64 的加载器不经 `MmSpace`，用同一套查找的 `mm_place_with`（`windows_guest_alloc`），宿主占用的地址跳过、往下找。同一个程序在两个 worker 上全新启动后布局相同，`tests/core/test_mm.c` 的 `layout` 用两种窗口逐项比对。尚不相同的部分见 90-known-defects.md 的“快照”一行。
+加载顺序因此固定为：栈、程序、解释器、vDSO。Linux worker 用 `mm_place`（`linux/program.c`），Windows 加载器通过 `mm_place_in` 使用同一分配器（`windows_guest_alloc`），宿主占用的地址跳过、往下找。同一个程序在两个 worker 上全新启动后布局相同，`tests/core/test_mm.c` 的 `layout` 用两种窗口逐项比对。尚不相同的部分见 90-known-defects.md 的“快照”一行。
 
 **Apple HV 缺页。** 先检查 EL0 上界。受管理的地址空间还要检查窗口边界。固定地址 ELF 也可以使用没有窗口的 `DARWIN_SPACE_HOST`，这时程序段有独立的后备内存。两种模式都在 mm 读锁下检查区域和权限，通过 `guest_memory_data` 翻译地址。撤销映射时采用相同的边界，保留 EL1 向量页。无窗口的固定地址模式仍不能通过 `darwin_space_init_like` 建立子进程（`fork` 返回 `ENOTSUP`）。在 16 KiB 客体中测试需要 fork 的固定地址 ELF 时，可用 `--debug window=linear:8` 显式选择独立的线性窗口。
 

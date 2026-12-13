@@ -1,4 +1,5 @@
 #include "core/mm/mm.h"
+#include "core/mm/placement.h"
 #include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/instance/object.h"
@@ -302,82 +303,6 @@ int mm_record_restrict(GuestMemory *memory, uint64_t start, uint64_t size, unsig
     return record(memory, start, size, RECORD_FLAGS, restrictions, restrictions, no_object, 0, NULL, 0);
 }
 
-// What `region` takes from the layout: a shared mapping takes the whole granules it touches (mm.h).
-static uint64_t taken_start(GuestRegion region) {
-    return region.permissions & GUEST_SHARED ? region.start.value & ~(MM_GRANULE - 1) : region.start.value;
-}
-
-static uint64_t taken_end(GuestRegion region) {
-    uint64_t end = region.start.value + region.size;
-    if (!(region.permissions & GUEST_SHARED) || end > UINT64_MAX - (MM_GRANULE - 1)) return end;
-    return (end + MM_GRANULE - 1) & ~(MM_GRANULE - 1);
-}
-
-static int takes(GuestRegion region, uint64_t start, uint64_t end) {
-    return region.size && taken_start(region) < end && taken_end(region) > start;
-}
-
-// The highest multiple A of `alignment` in [low, high - size] such that the layout sees
-// [A, A + size) free, or 0 when there is none.
-static uint64_t find_free(const GuestMemory *memory, uint64_t low, uint64_t high, uint64_t size,
-                          uint64_t alignment) {
-    if (!size || high < low || size > high - low) return 0;
-    uint64_t candidate = (high - size) & ~(alignment - 1);
-    while (candidate >= low) {
-        // Each collision rules out every fit down to the start of that reservation.
-        // Descend as we go, so one pass skips a whole sorted run. Repeat only if we
-        // moved, since the stack is separate and loader regions can be unordered.
-        uint64_t before = candidate;
-        for (size_t i = memory->region_count + 1; i; --i) {
-            const GuestRegion *r = i > memory->region_count ? &memory->stack : &memory->regions[i - 1];
-            if (!takes(*r, candidate, candidate + size)) continue;
-            uint64_t bound = taken_start(*r);
-            if (bound < size) return 0;
-            candidate = (bound - size) & ~(alignment - 1);
-            if (candidate < low) return 0;
-        }
-        if (candidate == before) return candidate;
-    }
-    return 0;
-}
-
-uint64_t mm_find_free(const GuestMemory *memory, uint64_t low, uint64_t high, uint64_t size) {
-    return find_free(memory, low, high, size, memory->page_size);
-}
-
-// The bytes a mapping of `size` keeps free from its start when it starts on `alignment`, or 0
-// when that does not fit in 64 bits.
-static uint64_t span_of(uint64_t size, uint64_t alignment) {
-    return size > UINT64_MAX - (alignment - 1) ? 0 : (size + alignment - 1) & ~(alignment - 1);
-}
-
-// Finds the place in [low, high) the layout gives a new mapping of `size` bytes that starts `lead`
-// bytes (less than `alignment`) past a multiple of `alignment` and keeps the rest of its first and
-// last `alignment` free: `hint` (rounded down to a multiple, plus `lead`) when that is free, else as
-// high as possible. Calls `take` there, and again lower down while it returns -LINUX_EEXIST.
-// Returns the address or a negative Linux errno.
-static int64_t seek(const GuestMemory *memory, uint64_t hint, uint64_t low, uint64_t high, uint64_t size,
-                    uint64_t alignment, uint64_t lead, MmTake take, void *context) {
-    uint64_t span = size > UINT64_MAX - lead ? 0 : span_of(size + lead, alignment);
-    hint &= ~(alignment - 1);
-    if (span && hint >= low && hint <= high && span <= high - hint &&
-        find_free(memory, hint, hint + span, span, alignment) == hint) {
-        int error = take(context, hint + lead, size);
-        if (error != -LINUX_EEXIST) return error ? error : (int64_t)(hint + lead);
-    }
-    for (;;) {
-        uint64_t address = find_free(memory, low, high, span, alignment);
-        if (!address) return -LINUX_ENOMEM;
-        int error = take(context, address + lead, size);
-        if (error != -LINUX_EEXIST) return error ? error : (int64_t)(address + lead);
-        high = address;
-    }
-}
-
-int64_t mm_place_with(const GuestMemory *memory, uint64_t hint, uint64_t size, MmTake take, void *context) {
-    return seek(memory, hint, MM_ARENA, MM_ARENA_END, size, MM_GRANULE, 0, take, context);
-}
-
 // ---- The memory system calls ---------------------------------------------------------------------
 
 static uint64_t page_mask(const MmSpace *space) { return space->memory->page_size - 1; }
@@ -436,28 +361,25 @@ static int take_new(void *context, uint64_t start, uint64_t size) {
 
 // Where the layout places what the guest leaves to the kernel: the arena, as far as the window
 // reaches (mm.h).
-static void arena_of(const MmSpace *space, uint64_t *low, uint64_t *high) {
-    if (space->use_window_arena) {
-        *low = space->arena_low ? space->arena_low : space->low;
-        *high = space->arena_end ? space->arena_end : space->high;
-        return;
-    }
-    *low = space->low > MM_ARENA ? space->low : MM_ARENA;
-    *high = space->high < MM_ARENA_END ? space->high : MM_ARENA_END;
+static MmInterval arena_of(const MmSpace *space) {
+    if (space->use_window_arena)
+        return (MmInterval){space->arena_low ? space->arena_low : space->low,
+                            space->arena_end ? space->arena_end : space->high};
+    return (MmInterval){space->low > MM_ARENA ? space->low : MM_ARENA,
+                        space->high < MM_ARENA_END ? space->high : MM_ARENA_END};
 }
 
-// What was placed in `*space`'s arena [*low, *high) found no room for `size` bytes: where that arena
-// reaches the top of a window the host can make larger (MmHost.grow), the window grows by as much
-// (and a granule, for the placement's alignment and lead), `*space` becomes `larger` and [*low,
-// *high) its arena. 1 when it did; once for each placement (`*space` is `larger` then).
-static int enlarge(const MmSpace **space, MmSpace *larger, uint64_t size, uint64_t *low, uint64_t *high) {
+// Retry at most once, only when the arena reached the end of a growable
+// window. Leave room for both the displacement and alignment padding.
+static int enlarge(const MmSpace **space, MmSpace *larger, MmPlacement *request) {
     const MmSpace *now = *space;
-    uint64_t room = size + MM_GRANULE;
-    if (now == larger || !now->host->grow || *high != now->high || room < size || room > UINT64_MAX - now->high)
-        return 0;
-    if (now->host->grow(now, now->high + room, larger)) return 0;
+    if (now == larger || !now->host->grow || request->arena.high != now->high ||
+        request->size > UINT64_MAX - request->lead) return 0;
+    uint64_t size = request->size + request->lead;
+    if (size > UINT64_MAX - MM_GRANULE || size + MM_GRANULE > UINT64_MAX - now->high) return 0;
+    if (now->host->grow(now, now->high + size + MM_GRANULE, larger)) return 0;
     *space = larger;
-    arena_of(larger, low, high);
+    request->arena = arena_of(larger);
     return 1;
 }
 
@@ -567,35 +489,18 @@ static void release_unowned(const MmSpace *space, uint64_t start, uint64_t size)
     if (reaches_shared(space, start, size)) each_shared_piece(space, start, size, 0, host_unmap_piece, NULL);
 }
 
-// Maps without replacing anything, at `hint` when that range is free and inside [low, high), else
-// as high as possible there, `lead` bytes past a multiple of `alignment`; a range the host reports
-// taken is skipped. Records nothing. Returns the address or a negative Linux errno.
-static int64_t place(const MmSpace *space, uint64_t hint, uint64_t low, uint64_t high, uint64_t size,
-                     uint64_t alignment, uint64_t lead, unsigned access, unsigned flags, const MmSource *source,
-                     uint64_t offset) {
+// The address space sets the policy. A guest window can accept hints above
+// the arena, as can the upper range shared with the host. Exact requests and
+// MAP_32BIT must stay within their own bounds even when the window is larger.
+static int64_t place(const MmSpace *space, MmPlacement request, int allow_upper, unsigned access,
+                     unsigned flags, const MmSource *source, uint64_t offset) {
     NewMapping mapping = {space, access, flags, source, offset};
-    // A hint in the part of the window above the arena that the host shares (MmSpace.shared_low)
-    // is taken where it is free, as Linux takes any hint in the address space; where the host has
-    // memory of its own, the mapping goes where the layout puts it. Below the arena a hint is not
-    // taken: Windows has no room there, and the layout is the same on every host (mm.h).
-    uint64_t span = size > UINT64_MAX - lead ? 0 : span_of(size + lead, alignment), at = hint & ~(alignment - 1);
-    // A free guest page can share a granule with the end of an earlier mapping.
-    // If rounding a shared hint back hits that mapping, try the next granule
-    // before giving up the hint. The same span and file offset rules apply there.
-    uint64_t page = hint & ~page_mask(space);
-    if (page > at && at >= low && at <= space->high && alignment <= space->high - at &&
-        !find_free(space->memory, at, at + alignment, alignment, alignment)) {
-        at += alignment;
-        hint = at;
-    }
-    int shared = space->shared_low && at >= space->shared_low && at >= high;
-    int window = space->use_window_arena && at >= low;
-    if (hint && span && (shared || window) && at <= space->high && span <= space->high - at &&
-        find_free(space->memory, at, at + span, span, alignment) == at) {
-        int error = take_new(&mapping, at + lead, size);
-        if (error != -LINUX_EEXIST) return error ? error : (int64_t)(at + lead);
-    }
-    return seek(space->memory, hint, low, high, size, alignment, lead, take_new, &mapping);
+    if (allow_upper && space->use_window_arena)
+        request.hints = (MmInterval){request.arena.low, space->high};
+    else if (allow_upper && space->shared_low && request.hint >= space->shared_low &&
+             request.hint >= request.arena.high)
+        request.hints = (MmInterval){space->shared_low, space->high};
+    return mm_allocate(space->memory, request, take_new, &mapping);
 }
 
 // Records the new mapping [start, start + size) the host made. When the list cannot take it, the
@@ -637,30 +542,26 @@ uint64_t mm_program_hint(const MmSpace *space) {
 }
 
 int64_t mm_place_in(const MmSpace *space, uint64_t hint, uint64_t size, MmTake take, void *context) {
-    uint64_t low, high;
-    arena_of(space, &low, &high);
     if (hint == MM_ARENA_PROGRAMS) hint = mm_program_hint(space);
+    MmPlacement request = {.arena = arena_of(space), .hint = hint, .size = size, .alignment = MM_GRANULE};
     MmSpace larger;
     int64_t address;
-    do address = seek(space->memory, hint, low, high, size, MM_GRANULE, 0, take, context);
-    while (address == -LINUX_ENOMEM && enlarge(&space, &larger, size, &low, &high));
+    do address = mm_allocate(space->memory, request, take, context);
+    while (address == -LINUX_ENOMEM && enlarge(&space, &larger, &request));
     return address;
 }
 
 int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned permissions, int fixed) {
-    uint64_t low, high, alignment = MM_GRANULE;
+    MmPlacement request = {.arena = arena_of(space), .hint = start, .size = size, .alignment = MM_GRANULE};
     if (fixed) {
-        if (start > UINT64_MAX - size) return -LINUX_ENOMEM;
-        low = start > space->low ? start : space->low;
-        high = start + size < space->high ? start + size : space->high;
-        alignment = space->memory->page_size;
-    } else {
-        arena_of(space, &low, &high);
+        if (!in_window(space, start, size)) return -LINUX_ENOMEM;
+        request.arena = (MmInterval){start, start + size};
+        request.alignment = space->memory->page_size;
     }
     MmSpace larger;
     int64_t address;
-    do address = place(space, start, low, high, size, alignment, 0, mm_host_access(permissions), 0, NULL, 0);
-    while (!fixed && address == -LINUX_ENOMEM && enlarge(&space, &larger, size, &low, &high));
+    do address = place(space, request, !fixed, mm_host_access(permissions), 0, NULL, 0);
+    while (!fixed && address == -LINUX_ENOMEM && enlarge(&space, &larger, &request));
     return address < 0 ? address : record_new(space, (uint64_t)address, size, permissions);
 }
 
@@ -684,22 +585,22 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
         if (error && replace) release_unowned(space, start, size);
         return error ? error : record_source(space, start, size, permissions, object, offset, source);
     }
-    uint64_t low, high;
-    if ((flags & MAP_32BIT) && space->map_32bit_limit) {
-        low = space->low;
-        high = space->high < space->map_32bit_limit ? space->high : space->map_32bit_limit;
-    } else {
-        arena_of(space, &low, &high);
+    MmPlacement request = {.arena = arena_of(space), .hint = start, .size = size,
+                           .alignment = alignment_of(space, permissions), .lead = lead_of(permissions, offset)};
+    int limited = (flags & MAP_32BIT) && space->map_32bit_limit;
+    if (limited) {
+        request.arena.low = space->low;
+        request.arena.high = space->high < space->map_32bit_limit ? space->high : space->map_32bit_limit;
     }
-    uint64_t alignment = alignment_of(space, permissions), lead = lead_of(permissions, offset);
     MmSpace larger;
     int64_t address;
-    do address = place(space, start, low, high, size, alignment, lead, access, host_flags, source, offset);
-    while (address == -LINUX_ENOMEM && size <= UINT64_MAX - lead && enlarge(&space, &larger, size + lead, &low, &high));
-    if (address == -LINUX_ENOMEM && !(flags & MAP_32BIT) &&
-        space->use_window_arena && space->arena_end && space->arena_end < space->high) {
-        address = place(space, start, space->arena_end, space->high, size, alignment, lead,
-                        access, host_flags, source, offset);
+    do address = place(space, request, !limited, access, host_flags, source, offset);
+    while (!limited && address == -LINUX_ENOMEM && enlarge(&space, &larger, &request));
+    if (address == -LINUX_ENOMEM && !limited && space->use_window_arena &&
+        space->arena_end && space->arena_end < space->high) {
+        request.arena = (MmInterval){space->arena_end, space->high};
+        request.hint = 0;
+        address = place(space, request, 0, access, host_flags, source, offset);
     }
     if (address < 0) return address;
     // A new view of a shared object can write code the engine translated from another view.
@@ -837,8 +738,8 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
     const MmHost *host = space->host;
     int fixed = (flags & LINUX_MREMAP_FIXED) != 0, keep = (flags & LINUX_MREMAP_DONTUNMAP) != 0;
     unsigned access = mm_host_access(permissions);
-    uint64_t destination = target, low, high, alignment = alignment_of(space, permissions);
-    arena_of(space, &low, &high);
+    uint64_t destination = target;
+    MmPlacement request = {.arena = arena_of(space), .size = new_size, .alignment = alignment_of(space, permissions)};
     MmSpace larger;
     int error;
     if (fixed) {
@@ -854,13 +755,14 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
     }
     if (host->move) {
         // A shared mapping keeps its place in its granule, as one of a file starts in mm_map.
-        uint64_t lead = lead_of(permissions, old);
-        uint64_t span = new_size > UINT64_MAX - lead ? 0 : span_of(new_size + lead, alignment);
-        if (!fixed && span && !(destination = find_free(memory, low, high, span, alignment)) &&
-            enlarge(&space, &larger, span, &low, &high))
-            destination = find_free(memory, low, high, span, alignment);
-        if (!fixed && (!span || !destination)) return -LINUX_ENOMEM;
-        if (!fixed) destination += lead;
+        if (!fixed) {
+            request.lead = lead_of(permissions, old);
+            int64_t placed;
+            do placed = mm_allocate(memory, request, NULL, NULL);
+            while (placed == -LINUX_ENOMEM && enlarge(&space, &larger, &request));
+            if (placed < 0) return (int)placed;
+            destination = (uint64_t)placed;
+        }
         error = host->move(space, old, old_size, destination, new_size, keep ? MM_KEEP_OLD : 0);
     } else {
         // The destination is mapped writable for the copy, then given the mapping's access.
@@ -869,8 +771,8 @@ static int64_t relocate(const MmSpace *space, uint64_t old, uint64_t old_size, u
             error = host->map(space, target, new_size, writable, MM_REPLACE, NULL, 0);
         } else {
             int64_t placed;
-            do placed = place(space, 0, low, high, new_size, alignment, 0, writable, 0, NULL, 0);
-            while (placed == -LINUX_ENOMEM && enlarge(&space, &larger, new_size, &low, &high));
+            do placed = place(space, request, 0, writable, 0, NULL, 0);
+            while (placed == -LINUX_ENOMEM && enlarge(&space, &larger, &request));
             error = placed < 0 ? (int)placed : 0;
             destination = (uint64_t)placed;
         }
