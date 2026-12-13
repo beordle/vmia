@@ -1,4 +1,5 @@
-// copy_file_range, sendfile and posix_fadvise as Linux answers them, in directory argv[1]: what
+// copy_file_range, sendfile and posix_fadvise as Linux answers them, in a directory of its own made
+// below argv[1] (and removed after: /tmp is shared, and another run's files are not this one's): what
 // each call returns (or its errno), where the offsets and positions end, and what the files hold.
 // run.sh runs it natively and under the worker and compares the two outputs line by line.
 
@@ -7,6 +8,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <sys/sendfile.h>
 #include <unistd.h>
 
@@ -42,7 +44,8 @@ static void holds(const char *name) {
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
-    snprintf(directory, sizeof(directory), "%s", argv[1]);
+    snprintf(directory, sizeof(directory), "%s/copy.XXXXXX", argv[1]);
+    if (!mkdtemp(directory)) return 1;
     int in = make("in", "0123456789"), out = make("out", "");
     if (in < 0 || out < 0) return 1;
 
@@ -96,5 +99,8 @@ int main(int argc, char **argv) {
     printf("fadvise negative length: %s\n", strerrorname_np(posix_fadvise(in, 0, -1, 0)) ?: "0");
     printf("fadvise pipe: %s\n", strerrorname_np(posix_fadvise(pipes[0], 0, 0, 0)) ?: "0");
     printf("fadvise bad descriptor: %s\n", strerrorname_np(posix_fadvise(99, 0, 0, 0)) ?: "0");
+    static const char *const names[] = {"in", "out", "source", "target"};
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i) unlink(at(names[i]));
+    rmdir(directory);
     return 0;
 }

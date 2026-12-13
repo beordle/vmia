@@ -3567,9 +3567,21 @@ static void check_mlock(size_t page) {
     }
     int status = -1;
     all = all && child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    all = all && mlockall(MCL_CURRENT) == 0 && locked_at(area, page) == 1;
-    unsigned char *after = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    all = all && after != MAP_FAILED && locked_at(after, page) == 0; // MCL_CURRENT alone ends MCL_FUTURE
+    // MCL_CURRENT locks the whole process: more than RLIMIT_MEMLOCK lets an ordinary user (a CI
+    // runner's 8 MiB, a dynamic program's) is ENOMEM, as Linux's mlockall says.
+    errno = 0;
+    int current = all ? mlockall(MCL_CURRENT) : -1;
+    struct rlimit memlock;
+    unsigned char *after = MAP_FAILED;
+    if (all && current == -1 && errno == ENOMEM && !getrlimit(RLIMIT_MEMLOCK, &memlock) &&
+        memlock.rlim_cur != RLIM_INFINITY) {
+        printf("skip mlockall-current: more than RLIMIT_MEMLOCK (%llu bytes) to lock\n",
+               (unsigned long long)memlock.rlim_cur);
+    } else {
+        all = all && current == 0 && locked_at(area, page) == 1;
+        after = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        all = all && after != MAP_FAILED && locked_at(after, page) == 0; // MCL_CURRENT alone ends MCL_FUTURE
+    }
     all = all && munlockall() == 0 && locked_at(area, page) == 0 && locked_at(later, page) == 0;
     report("mlockall", all, "mlockall and munlockall, MCL_FUTURE and a fork child");
     if (later != MAP_FAILED) munmap(later, page);
