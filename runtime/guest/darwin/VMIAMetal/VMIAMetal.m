@@ -213,6 +213,11 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
 }
 @end
 
+// The Simulator SDK omits this selector from MTLDrawable.
+@protocol VMIADurationDrawable <MTLDrawable>
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration;
+@end
+
 @interface VMIAMetalCommandBuffer : _MTLCommandBuffer <MTLCommandBuffer> {
     @public
     VMIAMetalCommandQueue *_vmiaQueue;
@@ -2089,9 +2094,12 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
 - (void)commit {
     _vmiaStatus = MTLCommandBufferStatusCommitted;
     _fence = [_vmiaQueue->_vmiaDevice submitCommandData:_cmdStream];
+    // The synchronous bridge has no drawable fence to pass to the compositor.
+    // Keep the wait before scheduled handlers can expose the shared pixels.
     [_vmiaQueue->_vmiaDevice waitFence:_fence];
-    _vmiaStatus = MTLCommandBufferStatusCompleted;
+    _vmiaStatus = MTLCommandBufferStatusScheduled;
     [self didScheduleWithStartTime:0 endTime:0 error:nil];
+    _vmiaStatus = MTLCommandBufferStatusCompleted;
     [self didCompleteWithStartTime:0 endTime:0 error:nil];
     _retainedObjects = nil;
 }
@@ -2233,15 +2241,23 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
     [self encodeWaitForEvent:event value:value];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
-    if (drawable && [drawable respondsToSelector:@selector(present)]) [drawable present];
+    [self addScheduledHandler:^(id<MTLCommandBuffer> buffer) {
+        if (!buffer.error) [drawable present];
+    }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
-    (void)presentationTime;
-    [self presentDrawable:drawable];
+    [self addScheduledHandler:^(id<MTLCommandBuffer> buffer) {
+        if (!buffer.error) [drawable presentAtTime:presentationTime];
+    }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
-    (void)duration;
-    [self presentDrawable:drawable];
+    if (![drawable respondsToSelector:@selector(presentAfterMinimumDuration:)]) {
+        [self presentDrawable:drawable];
+        return;
+    }
+    [self addScheduledHandler:^(id<MTLCommandBuffer> buffer) {
+        if (!buffer.error) [(id<VMIADurationDrawable>)drawable presentAfterMinimumDuration:duration];
+    }];
 }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}

@@ -524,6 +524,31 @@ static int check_settings_rows(void) {
 }
 #endif
 
+// The Simulator SDK omits the duration variant from MTLCommandBuffer.
+@protocol DurationBuffer
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration;
+@end
+
+@interface TestDrawable : NSObject <MTLDrawable>
+@property(nonatomic, weak) id<MTLCommandBuffer> buffer;
+@property(nonatomic) unsigned calls;
+@property(nonatomic) SEL method;
+@property(nonatomic) CFTimeInterval argument;
+@property(nonatomic) MTLCommandBufferStatus status;
+@end
+
+@implementation TestDrawable
+- (void)record:(SEL)method argument:(CFTimeInterval)value {
+    self.calls++;
+    self.method = method;
+    self.argument = value;
+    self.status = self.buffer.status;
+}
+- (void)present { [self record:_cmd argument:0]; }
+- (void)presentAtTime:(CFTimeInterval)time { [self record:_cmd argument:time]; }
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration { [self record:_cmd argument:duration]; }
+@end
+
 // Simulator notifications may be unavailable. Verify that the completion
 // handler can see each new frame on the same shared surface without a sleep.
 static int check_surface_completion(id<MTLDevice> device) {
@@ -539,19 +564,30 @@ static int check_surface_completion(id<MTLDevice> device) {
     id<MTLTexture> texture = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
     id<MTLCommandQueue> queue = [device newCommandQueue];
     CHECK(texture && queue);
-    for (unsigned frame = 0; frame < 2; ++frame) {
+    for (unsigned frame = 0; frame < 3; ++frame) {
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = texture;
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(!frame, frame, 0, 1);
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(frame == 0, frame == 1, frame == 2, 1);
         id<MTLCommandBuffer> buffer = [queue commandBuffer];
         id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
         CHECK(encoder);
         [encoder endEncoding];
+        TestDrawable *drawable = [TestDrawable new];
+        drawable.buffer = buffer;
+        const SEL methods[] = {@selector(present), @selector(presentAtTime:), @selector(presentAfterMinimumDuration:)};
+        const CFTimeInterval values[] = {0, 123.5, 0.125};
+        if (frame == 0) [buffer presentDrawable:drawable];
+        if (frame == 1) [buffer presentDrawable:drawable atTime:values[frame]];
+        if (frame == 2) [(id<DurationBuffer>)buffer presentDrawable:drawable afterMinimumDuration:values[frame]];
+        CHECK(drawable.calls == 0);
+        uint32_t expected = 0xff000000u | (0xff0000u >> (8 * frame));
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         __block unsigned matched = 0;
+        __block BOOL presented = NO;
         [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            presented = drawable.calls == 1 && drawable.status == MTLCommandBufferStatusScheduled;
             if (completed.status == MTLCommandBufferStatusCompleted && !completed.error &&
                 !IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL)) {
                 const uint8_t *base = IOSurfaceGetBaseAddress(surface);
@@ -559,7 +595,7 @@ static int check_surface_completion(id<MTLDevice> device) {
                 for (unsigned y = 0; base && y < 64; ++y) {
                     const uint32_t *row = (const uint32_t *)(base + y * stride);
                     for (unsigned x = 0; x < 64; ++x)
-                        matched += row[x] == (frame ? 0xff00ff00u : 0xffff0000u);
+                        matched += row[x] == expected;
                 }
                 if (IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL)) matched = 0;
             }
@@ -567,6 +603,8 @@ static int check_surface_completion(id<MTLDevice> device) {
         }];
         [buffer commit];
         CHECK(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
+        CHECK(presented && drawable.calls == 1 && drawable.method == methods[frame]);
+        CHECK(drawable.argument == values[frame]);
         fprintf(stderr, "IOSurface completion %u: %u/4096 pixels matched\n", frame + 1, matched);
         CHECK(matched == 4096);
     }
