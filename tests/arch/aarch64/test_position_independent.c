@@ -5,9 +5,10 @@
 // refactor/27-shared-translations.md, section 15): its branches to the bank's header and within the
 // unit are relative, and the addresses it names are the guest's, which every window of the same kind
 // holds alike (in a guest window), or the host's own (without a window and without a low window).
-// The same units translated with a low window (redirect_low_window, fixed_bias) differ, as they name
-// the host's address of the window: the engine does not share those. Random units, every window mode,
-// with and without ahead_of_time. Only the emitted code is inspected, so this runs on any host.
+// With a low window (redirect_low_window) too: the code finds the window's host address in x27
+// (FN_FIXED_BIAS, runtime/arch/aarch64/shadow_abi.h), never in itself, so two windows at different
+// host addresses give the same units. Random units, every window mode, with and without
+// ahead_of_time. Only the emitted code is inspected, so this runs on any host.
 
 #include "arch/aarch64/shadow_emit.h"
 #include "arch/aarch64/shadow_abi.h"
@@ -136,8 +137,8 @@ int main(void) {
         CHECK_EQ(differing, 0);
     }
 
-    // The control: with a low window (what fixed programs have without a guest window), the code
-    // names the window's host address, and two of them differ.
+    // A low window (what fixed programs have without a guest window) at two host addresses: the
+    // code reads the address from x27, so the units are the same.
     unsigned differing = 0, compared = 0;
     for (unsigned unit = 0; unit < 200; ++unit) {
         for (size_t w = 0; w < FN_CODE_WORDS; ++w) source[w] = random_word();
@@ -152,6 +153,7 @@ int main(void) {
         if (!made_b) release(&b);
     }
     printf("low window at two host addresses: %u of %u units differ\n", differing, compared);
-    CHECK(differing > compared / 2);
+    CHECK(compared > 100);
+    CHECK_EQ(differing, 0);
     return check_result();
 }

@@ -86,7 +86,6 @@ typedef struct {
     uint64_t guest_page;
     uintptr_t bank_base;
     uintptr_t shadow_base;
-    uintptr_t fixed_bias;
     int darwin_syscalls;
     unsigned fixed_window_bits, fixed_window_tail_bits;
     int immutable;
@@ -1876,7 +1875,7 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .low_mem = low_mem, .low_mem_count = 0,
         .stub_pcs = stub_pcs_tmp, .stub_pc_count = 0,
         .guest_page = req->guest_page, .bank_base = req->bank_base,
-        .shadow_base = req->shadow_base, .fixed_bias = req->fixed_bias,
+        .shadow_base = req->shadow_base,
         .fixed_window_bits = req->redirect_low_window ? (req->fixed_window_bits ? req->fixed_window_bits : 32) : 0,
         .fixed_window_tail_bits = req->fixed_window_tail_bits, .immutable = req->immutable,
         .darwin_syscalls = req->darwin_syscalls,
