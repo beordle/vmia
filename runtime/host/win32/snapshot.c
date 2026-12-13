@@ -234,7 +234,7 @@ static int members(int checking) {
 
 // All threads in the only guest process can park on the existing control
 // task. Recheck membership under the freeze before using the single-process
-// format. Buffer locally to avoid one pipe write per snapshot section.
+// format. The control stream already frames large writes.
 static int take_local(int same_cpu, int (*emit)(void *, const void *, size_t), void *context,
                       char *message, size_t capacity) {
     kernel_current = &control_task;
@@ -251,26 +251,14 @@ static int take_local(int same_cpu, int (*emit)(void *, const void *, size_t), v
     WindowsImage *image = served->image;
     MmSpace space = windows_memory_space(&image->memory, &image->allocations);
     KernelSnapshotSave save = capture_state(served, &space, same_cpu);
-    SnapshotBuffer bytes = {0};
     SnapshotWriter writer;
-    snapshot_writer_init(&writer, snapshot_collect, &bytes);
+    snapshot_writer_init(&writer, emit, context);
     error = kernel_snapshot_capture(&control_task, &save, &writer);
     snapshot_writer_release(&writer);
     if (error) snprintf(message, capacity, "%s", save.message);
 #ifdef VMIA_HANDOFF_PROFILE
-    long long captured = host_clock_monotonic_ns();
+    fprintf(stderr, "handoff capture-stream %lld %lld %lld\n", start, frozen, (long long)host_clock_monotonic_ns());
 #endif
-    for (size_t at = 0; !error && at < bytes.size;) {
-        size_t n = bytes.size - at;
-        if (n > (1u << 20)) n = 1u << 20;
-        error = emit(context, bytes.data + at, n);
-        at += n;
-    }
-#ifdef VMIA_HANDOFF_PROFILE
-    fprintf(stderr, "handoff capture %lld %lld %lld %lld\n", start, frozen, captured,
-            (long long)host_clock_monotonic_ns());
-#endif
-    free(bytes.data);
     return error;
 }
 

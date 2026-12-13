@@ -535,6 +535,37 @@ static void test_http_range_source_lazy_restore(void) {
     free(expected);
 }
 
+// A long incompressible prefix must not prevent finding later matches.
+static void test_lz4_mixed_runs(void) {
+    size_t size = 65536;
+    unsigned char *raw = malloc(size), *comp = malloc(size + 512), *out = malloc(size);
+    CHECK(raw && comp && out);
+    uint32_t x = 1;
+    for (size_t i = 0; i < size; ++i) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        raw[i] = (unsigned char)x;
+    }
+    const size_t lengths[] = {1023, 1024, 1025, 2048, 8192, 65535, 65536};
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+        size_t n = lengths[i], written = 0;
+        CHECK_EQ(snapshot_lz4_compress(raw, n, comp, size + 512, &written), 0);
+        CHECK_EQ(snapshot_lz4_decompress(comp, written, out, n), 0);
+        CHECK_EQ(memcmp(raw, out, n), 0);
+        CHECK_EQ(snapshot_lz4_compress(raw, n, comp, written - 1, &written), -LINUX_ENOSPC);
+    }
+    memset(raw + 32771, 0x5a, size - 32771);
+    size_t written = 0;
+    CHECK_EQ(snapshot_lz4_compress(raw, size, comp, size, &written), 0);
+    CHECK(written < 34000);
+    CHECK_EQ(snapshot_lz4_decompress(comp, written, out, size), 0);
+    CHECK_EQ(memcmp(raw, out, size), 0);
+    free(raw);
+    free(comp);
+    free(out);
+}
+
 static void test_lz4_codec_and_lazy_decompress(void) {
     const size_t raw_len = 65536;
     unsigned char *raw = malloc(raw_len);
@@ -668,6 +699,7 @@ int main(void) {
     test_drop_and_split();
     test_posix_hardware_fault_restore();
     test_http_range_source_lazy_restore();
+    test_lz4_mixed_runs();
     test_lz4_codec_and_lazy_decompress();
     test_block_cache_hits_and_eviction();
     test_lazy_fork_zero_pull_and_unarm_on_drop();

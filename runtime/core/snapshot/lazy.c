@@ -1281,7 +1281,11 @@ int snapshot_lz4_compress(const void *src_ptr, size_t src_len, void *dst_ptr, si
                 }
                 continue;
             }
-            ++ip;
+            // After 1 KiB without a match, probe every eighth byte. Skipped
+            // bytes remain literals. Any match advances anchor and immediately
+            // restores the dense search, including in mixed page runs.
+            if (__builtin_expect(ip - anchor >= 1024, 0)) ip += 8;
+            else ++ip;
         }
     }
 
