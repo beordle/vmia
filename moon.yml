@@ -253,6 +253,10 @@ tasks:
       sh runtime/tools/build_wasm.sh "$VMIA_MOON_OUT/wasm"
     inputs:
       - 'runtime/core/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/**/*'
+      - 'runtime/third_party/softfloat3/**/*'
+      - 'runtime/tools/build_wasm.sh'
       - 'runtime/host/wasm/**/*'
       - 'runtime/host/nommu/**/*'
       - 'runtime/host/gles/**/*'
@@ -269,6 +273,10 @@ tasks:
       sh runtime/tools/build_wasm.sh "$VMIA_MOON_OUT/wasm-mt" --mt
     inputs:
       - 'runtime/core/**/*'
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/**/*'
+      - 'runtime/third_party/softfloat3/**/*'
+      - 'runtime/tools/build_wasm.sh'
       - 'runtime/host/wasm/**/*'
       - 'runtime/host/nommu/**/*'
       - 'runtime/host/gles/**/*'

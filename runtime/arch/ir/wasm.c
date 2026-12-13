@@ -1890,12 +1890,33 @@ static int operation(Fn *f, uint32_t i) {
         return 0;
     }
     case IR_ATOMIC_RMW: case IR_CMPXCHG: {
-        // A read and a write (wasm.h, "Atomics"). A fault of the read is a read's, of the alignment a
-        // write's, as the interpreter has them.
+        // Check guest permissions and alignment before translating the operation.
         uint32_t address = f->t64[0], host = f->t32[0];
         value_as(f, o->a, IR_I64), set(f, address);
         host_address(f, o, address, o->a, ir_type_bytes(ty), (o->aux & IR_MEM_ALIGNED) != 0, 1, 0, 1, 1);
         tee(f, host);
+#ifdef __wasm_atomics__
+        // Shared memory requires one RMW, including while other threads are
+        // interpreting. Wasm atomics trap on unaligned addresses, so use the
+        // interpreter's load/store fallback for those guest accesses.
+        unsigned bytes = ir_type_bytes(ty);
+        i32c(f, bytes - 1), op(f, OP_I32_AND), op(f, OP_I32_EQZ);
+        if_(f, T_EMPTY);
+        get(f, host);
+        value_as(f, o->b, ty);
+        if (o->op == IR_CMPXCHG) value_as(f, o->c, ty);
+        // Each 0xfe RMW family starts with i32, i64, i32.8_u, i32.16_u.
+        static const unsigned char rmw_base[] = {
+            [IR_RMW_ADD] = 0x1e, [IR_RMW_AND] = 0x2c, [IR_RMW_OR] = 0x33,
+            [IR_RMW_XOR] = 0x3a, [IR_RMW_XCHG] = 0x41,
+        };
+        unsigned base = o->op == IR_CMPXCHG ? 0x48 : rmw_base[o->imm];
+        unsigned variant = ty == IR_I32 ? 0 : ty == IR_I64 ? 1 : ty == IR_I8 ? 2 : 3;
+        op(f, 0xfe), uleb(f->b, base + variant), uleb(f->b, __builtin_ctz(bytes)), uleb(f->b, 0);
+        set(f, f->local[i]);
+        op(f, OP_ELSE);
+        get(f, host);
+#endif
         load(f, ty);
         set(f, f->local[i]);
         get(f, host);
@@ -1917,6 +1938,9 @@ static int operation(Fn *f, uint32_t i) {
             }
         }
         store(f, ty); // a narrow store keeps the low bits
+#ifdef __wasm_atomics__
+        op(f, OP_END);
+#endif
         return 0;
     }
     case IR_LOAD_STATE: case IR_STORE_STATE: {

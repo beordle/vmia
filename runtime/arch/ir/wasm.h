@@ -46,8 +46,8 @@
 //     jump cache (IrWasmJump) and tail-calls what it finds there (return_call_indirect) when it is
 //     a block of the same module (its function is within base and the module's count), or leaves:
 //     a tail call never goes into another instance (JavaScriptCore on iOS dies on one).
-//   - Atomics: none. ATOMIC_RMW and CMPXCHG are a read and a write: one wasm thread runs every
-//     guest thread (34-wasm.md section 6), so nothing comes between.
+//   - Shared-memory builds use Wasm atomics for naturally aligned RMW and CMPXCHG.
+//     Single-threaded builds and unaligned operands use a load and a store.
 
 #include "ir.h"
 #include "ir_interp.h"
