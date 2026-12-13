@@ -96,14 +96,21 @@ class Authority:
         require(head["revision"] == revision and head["phase"] == phase, "stale revision or wrong phase")
         return head
 
-    def prepare(self, revision, attempt, endpoint, snapshot):
-        # The authority serializes even preparation. A crashed preparer never gets
-        # a grant. A retry cannot use the ticket to substitute a different cut.
+    def reserve(self, revision, attempt, endpoint):
+        # Claim the revision before contacting the source. Even a second
+        # snapshot request queued on its control channel can delay its exit.
         with self.transaction():
             head = self.check(revision, "active")
             self.db.execute("INSERT INTO receipt VALUES(?,?,?,?,?,?, 'preparing')",
-                            (attempt, revision, head["owner"], token(), endpoint, snapshot))
+                            (attempt, revision, head["owner"], token(), endpoint, ""))
             self.db.execute("UPDATE head SET phase='preparing'")
+        return head
+
+    def bind(self, attempt, snapshot):
+        with self.transaction():
+            updated = self.db.execute("""UPDATE receipt SET snapshot=?
+                WHERE attempt=? AND phase='preparing' AND snapshot=''""", (snapshot, attempt))
+            require(updated.rowcount == 1, "cancelled or already bound")
         return self.receipt(attempt)
 
     def observe_exit(self, owner, status):
@@ -132,6 +139,8 @@ class Authority:
             require(cut["phase"] == old, "attempt already decided")
             head = self.check(cut["base"] + (old == "committed"), old)
             require(head["owner"] == cut["target" if old == "committed" else "source"], "stale lease")
+            if new == "retiring":
+                require(cut["snapshot"], "unbound snapshot")
             if new == "committed":
                 require(self.retired(cut), "source supervisor did not confirm exit")
                 self.db.execute("UPDATE head SET revision=revision+1,owner=?,endpoint=?",
@@ -265,25 +274,26 @@ def move(auth, args):
     head = auth.check(args.revision, "active")
     attempt = token()
     path = auth.directory / (attempt + ".snap")
-    owner, endpoint = head["owner"], head["endpoint"]
     if not args.to:
         require(digest(args.root) == head["pack"], "wrong target pack")
+    head = auth.reserve(args.revision, attempt, args.to)
+    owner, endpoint = head["owner"], head["endpoint"]
     cmd = [endpoint, "send"] if endpoint else [args.vmia, "snapshot", "--hold", owner, path]
-    print("attempt", attempt, file=sys.stderr, flush=True)
-    with child(cmd) as source:
-        if endpoint:
-            send(source.stdin, (owner + "\n").encode())
-            require(receive(source.stdout, path)[0] == owner, "wrong sender")
-        else:
-            expect(source.stdout, b"FROZEN\n")
-        durable(path)
-        cut = auth.prepare(args.revision, attempt, args.to, digest(path))
-        try:
+    try:
+        print("attempt", attempt, file=sys.stderr, flush=True)
+        with child(cmd) as source:
+            if endpoint:
+                send(source.stdin, (owner + "\n").encode())
+                require(receive(source.stdout, path)[0] == owner, "wrong sender")
+            else:
+                expect(source.stdout, b"FROZEN\n")
+            durable(path)
+            cut = auth.bind(attempt, digest(path))
             return activate(auth, args, cut, path, source)
-        except BaseException:
-            if auth.receipt(attempt)["phase"] == "preparing":
-                auth.transition(attempt, "preparing", "cancelled")
-            raise
+    except BaseException:
+        if auth.receipt(attempt)["phase"] == "preparing":
+            auth.transition(attempt, "preparing", "cancelled")
+        raise
 
 
 def main():

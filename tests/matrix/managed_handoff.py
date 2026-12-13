@@ -26,11 +26,14 @@ def denied(fn):
 def ledger(store):
     db = Authority(store, True)
     db.db.execute("INSERT INTO head VALUES(1,0,'a','pack','','active')")
-    db.prepare(0, "lost", "", "abc")
+    db.reserve(0, "lost", "")
     db.transition("lost", "preparing", "cancelled")
-    denied(lambda: db.prepare(0, "lost", "", "other"))
+    denied(lambda: db.reserve(0, "lost", ""))
     denied(lambda: db.transition("lost", "preparing", "retiring"))
-    cut = db.prepare(0, "move", "", "abc")
+    db.reserve(0, "move", "")
+    denied(lambda: db.transition("move", "preparing", "retiring"))
+    cut = db.bind("move", "abc")
+    denied(lambda: db.bind("move", "def"))
     db.transition("move", "preparing", "retiring")
     # Lost source acknowledgement leaves neither side eligible for a new grant.
     other = Authority(store)
@@ -47,7 +50,7 @@ def ledger(store):
     denied(lambda: other.transition("move", "retiring", "committed"))
     other.transition("move", "committed", "granted")
     denied(lambda: Authority(store).transition("move", "committed", "granted"))
-    denied(lambda: other.prepare(0, "old", "", "abc"))
+    denied(lambda: other.reserve(0, "old", ""))
 
 
 def exercise(work, vmia, pack):
@@ -79,11 +82,18 @@ def exercise(work, vmia, pack):
         auth = Authority(store)
         require(auth.receipt(state["last_attempt"])["phase"] == "cancelled", "lost cancellation")
         require(source.stdout.readline() == b"tick 2\n", "source did not resume")
-        target = launch([*move, "--to", agent])
-        prefix = [b"tick 1", b"tick 2", *source.stdout.read().splitlines()]
+        # Race independent controllers before either one gets the frozen cut.
+        contenders = [launch([*move, "--to", agent]) for _ in range(2)]
         require(source.wait(timeout=20) == 0, "source did not retire")
-        first = target.stdout.readline().strip()
-        require(first.startswith(b"tick "), "destination did not start")
+        prefix = [b"tick 1", b"tick 2", *source.stdout.read().splitlines()]
+        # Read either a tick or EOF from each, independent of scheduling order.
+        outputs = [(p, p.stdout.readline().strip()) for p in contenders]
+        winners = [(p, line) for p, line in outputs if line.startswith(b"tick ")]
+        require(len(winners) == 1, "expected exactly one running target")
+        target, first = winners[0]
+        for proc, line in outputs:
+            if proc is not target:
+                require(not line and proc.wait(timeout=10) != 0, "competing transfer was accepted")
         stale = subprocess.run(move, env=env, capture_output=True, timeout=10)
         require(stale.returncode and b"stale revision" in stale.stderr, "stale owner allowed")
         # Move the very same guest back via the endpoint's send operation.
