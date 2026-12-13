@@ -40,7 +40,7 @@ void snapshot_inventory_free(SnapshotInventory *inventory);
 // Both sources must remain pinned through execution, including all lazy reads.
 // Returns a static explanation on refusal, NULL if the complete session can bind this pack.
 const char *snapshot_handoff_check(const struct SnapshotSource *snapshot, const struct SnapshotSource *pack,
-                                   int read_only);
+                                   int read_only, const char *expected_sha256);
 int snapshot_internal_fs(const char *kind);
 int snapshot_pack_digest(const struct SnapshotSource *source, char hex[65]);
 

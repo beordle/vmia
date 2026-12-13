@@ -334,7 +334,7 @@ int snapshot_internal_fs(const char *kind) {
     return 0;
 }
 
-int snapshot_pack_digest(const SnapshotSource *source, char hex[65]) {
+static int source_digest(const SnapshotSource *source, char hex[65], int pack) {
     if (source->size < 24) return -1;
     Sha256 full;
     unsigned char buf[65536], hash[SHA256_DIGEST_BYTES];
@@ -342,7 +342,7 @@ int snapshot_pack_digest(const SnapshotSource *source, char hex[65]) {
     for (uint64_t pos = 0; pos < source->size;) {
         size_t n = source->size - pos > sizeof(buf) ? sizeof(buf) : (size_t)(source->size - pos);
         if (source->read(source->context, pos, n, buf)) return -1;
-        if (!pos && (memcmp(buf, "ELFROOT", 7) || buf[7] < '1' || buf[7] > '3')) return -1;
+        if (pack && !pos && (memcmp(buf, "ELFROOT", 7) || buf[7] < '1' || buf[7] > '3')) return -1;
         sha256_update(&full, buf, n);
         pos += n;
     }
@@ -354,6 +354,10 @@ int snapshot_pack_digest(const SnapshotSource *source, char hex[65]) {
     }
     hex[64] = 0;
     return 0;
+}
+
+int snapshot_pack_digest(const SnapshotSource *source, char hex[65]) {
+    return source_digest(source, hex, 1);
 }
 
 static int by_inode(const void *left, const void *right) {
@@ -421,7 +425,11 @@ static const char *bind_pack(const SnapshotInventory *inv, const SnapshotSource 
     return strcmp(hash, id) ? "full SHA-256 does not match recorded identity" : NULL;
 }
 
-const char *snapshot_handoff_check(const SnapshotSource *snapshot, const SnapshotSource *pack, int read_only) {
+const char *snapshot_handoff_check(const SnapshotSource *snapshot, const SnapshotSource *pack, int read_only,
+                                   const char *expected_sha256) {
+    char actual[65];
+    if (expected_sha256 && (source_digest(snapshot, actual, 0) || strcmp(actual, expected_sha256)))
+        return "snapshot SHA-256 does not match the transfer";
     SnapshotInventory *inv = snapshot_inventory(snapshot);
     if (!inv) return "invalid snapshot metadata or inconsistent session mounts";
     const char *error = bind_pack(inv, pack, read_only);
