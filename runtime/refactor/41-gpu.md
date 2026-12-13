@@ -405,3 +405,15 @@ VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" 
 通用、辅助功能、通用三张图中央 48×48 的 RGBA 逐像素相同，最高 alpha 为 145。
 这次实验没有验证完整注册后的显示效果。真实设置页需另按[显示验收](40-display.md)
 第 7.8 节检查。
+
+同一组只读目录补上安装服务后，重建未再出现部分结果标志，但两份 CSStore
+替换已有文件都失败，错误为 NSCocoaErrorDomain 512。目录中保留了旧库及新的
+临时文件，随后仍有建库完成通知。检查器也会拒绝系统内容库或会话数据库保存失败的
+日志。前面的 NSURLFileSecurityKey 设置错误被系统标注为非致命，单凭该消息无法
+确定原子替换失败的原因。
+
+在同样的服务和只读目录下，单独留存上轮测试库并从空库建库。日志中 22 个应用包、
+203 个扩展完成注册，`Saved system content database` 和 `_LSSessionSave: saved database`
+都出现在同一进程发出完成通知之前。检查器要求两条保存记录都存在，且从最近一次
+建库开始计数。三组实测日志分别判为部分结果、保存失败和注册完成。空库实验未覆盖
+替换已存在的数据库。

@@ -7,6 +7,7 @@ import re
 def check_registration(lines):
     """Require a clean database build in a fresh Simulator data directory."""
     builder = None
+    system_saved = session_saved = False
     complete = False
     incomplete = None
     for line in lines:
@@ -17,14 +18,25 @@ def check_registration(lines):
             continue
         if "#LSDatabaseBuilder Seeding database with UID:" in line:
             builder = match[1]
+            system_saved = session_saved = False
             complete = False
             incomplete = None
         elif "PartialResultsReturned = YES" in line or "Database seeding is incomplete" in line:
             # A completion notification can follow a partial MobileInstallation
             # result. Only a new build can clear that failure.
             incomplete = incomplete or line.strip()
-        elif builder == match[1] and "posting LSNotificationDatabaseSeedingComplete" in line:
-            complete = True
+        elif ("could not write out system content database!" in line or
+              "Failed to save database to " in line or "_LSSessionSave: error saving database" in line):
+            # lsd can publish an in-memory database even if CSStore could not
+            # replace the previous file. A subsequent launch sees the old seed.
+            incomplete = incomplete or line.strip()
+        elif builder == match[1]:
+            if "Saved system content database to " in line:
+                system_saved = True
+            elif "_LSSessionSave: saved database for session" in line:
+                session_saved = True
+            elif "posting LSNotificationDatabaseSeedingComplete" in line:
+                complete = system_saved and session_saved
     if incomplete:
         raise RuntimeError(f"Launch Services registration incomplete: {incomplete}")
     if not complete:

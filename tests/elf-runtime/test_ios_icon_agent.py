@@ -10,28 +10,38 @@ def event(pid, status):
 
 class RegistrationTest(unittest.TestCase):
     start = "lsd[12:12] [appinstallation] #LSDatabaseBuilder Seeding database with UID: 0, EUID 0"
+    system = "lsd[12:25] [appinstallation] Saved system content database to file:///system.csstore"
+    session = "lsd[12:25] [db] _LSSessionSave: saved database for session LSSessionKey(system: 0 uid: 0)"
     partial = "lsd[12:25] [appinstallation] #LSDatabaseBuilder MobileInstallation reported PartialResultsReturned = YES"
     end = "lsd[12:25] [default] [12]: LSDatabaseBuilder: posting LSNotificationDatabaseSeedingComplete for UID 0"
     rebuild = "lsd[12:26] [db] Database seeding is incomplete, need to rebuild"
 
     def test_clean_registration(self):
-        check_registration([self.start, self.end])
+        check_registration([self.start, self.system, self.session, self.end])
 
     def test_partial_registration_also_posts_completion(self):
         with self.assertRaisesRegex(RuntimeError, "PartialResultsReturned"):
-            check_registration([self.start, self.partial, self.end, self.rebuild])
+            check_registration([self.start, self.system, self.partial, self.session, self.end, self.rebuild])
         with self.assertRaisesRegex(RuntimeError, "need to rebuild"):
-            check_registration([self.start, self.end, self.rebuild])
+            check_registration([self.start, self.system, self.session, self.end, self.rebuild])
+
+    def test_failed_database_replacement_also_posts_completion(self):
+        for message in ("could not write out system content database!", "Failed to save database to file:///db",
+                        "_LSSessionSave: error saving database for session"):
+            failed = f"lsd[12:25] [db] {message} Error Domain=NSCocoaErrorDomain Code=512"
+            with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, "Code=512"):
+                check_registration([self.start, failed, self.end])
 
     def test_registration_progress_is_insufficient(self):
         for lines in ([self.end], [self.start, "lsd[12:26] Preferences: registered app bundle"],
-                      [self.start, self.end.replace("lsd[12:", "lsd[13:")],
-                      [self.start, self.end, self.start]):
+                      [self.start, self.system, self.end], [self.start, self.session, self.end],
+                      [self.start, self.system, self.session, self.end.replace("lsd[12:", "lsd[13:")],
+                      [self.start, self.system, self.session, self.end, self.start, self.end]):
             with self.subTest(lines=lines), self.assertRaisesRegex(RuntimeError, "no completed"):
                 check_registration(lines)
 
     def test_rebuild_can_recover(self):
-        check_registration([self.start, self.partial, self.end, self.start, self.end])
+        check_registration([self.start, self.partial, self.end, self.start, self.system, self.session, self.end])
 
 
 class IconAgentTest(unittest.TestCase):
