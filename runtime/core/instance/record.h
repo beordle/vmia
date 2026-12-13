@@ -18,7 +18,7 @@ typedef enum {
     REC_BINDER_DEATH, REC_BINDER_WAIT, REC_BINDER_FAIL, REC_BINDER_NOTIFY,
     REC_BINDER_NOTICE_QUEUE, REC_MACH_SEND, REC_MACH_RECEIVE, REC_MACH_WAIT, REC_WORKQUEUE,
     REC_MACH_ROUTE, REC_PSI, REC_OOM_ADJ, REC_WAKE_LOCK, REC_WAKE_UNLOCK, REC_WAKE_STATS,
-    REC_LIMIT, REC_SLICE, REC_COUNT
+    REC_LIMIT, REC_SLICE, REC_WAKE_SOURCE, REC_MAPPING, REC_EXECUTION, REC_COUNT
 } RecordKind;
 // Stable wire IDs. Append new pools, never renumber existing ones.
 typedef enum {
@@ -38,6 +38,8 @@ typedef struct {
         struct { uint64_t object, transaction, parent; };
         struct { uint64_t used, capacity, requested; } limit;
         struct { uint64_t cpu_ns, queue_ns, sync_ns; } slice;
+        struct { uint64_t calls, bytes, elapsed_ns; } mapping;
+        struct { uint64_t wall_ns, cpu_ns, total_cpu_ns; } execution;
     };
     uint64_t pc;
     int64_t result;
@@ -73,13 +75,24 @@ typedef struct {
     KernelRecording *log;
     RecordSlot *state;
     RecordEvent current;
-    uint64_t calls, waits;
+    uint64_t calls, waits, dispatch_calls;
     uint64_t dispatch, queue_ns, sync_start, sync_ns;
+    uint64_t engine_start, engine_cpu_start, engine_ns, engine_cpu_ns;
+    uint64_t map_calls, map_bytes, map_ns;
+    uint32_t map_failures, map_batches, engine_entries, engine_invalid;
     int parked, defer;
 } TaskRecording;
 
 const char *record_syscall_name(unsigned abi, int number);
+// A producer is scoped to a running dispatch. Host relays and idle
+// workers must not be attributed to the last task that used the worker.
+typedef struct {
+    uint64_t session, identity;
+    int32_t pid, tid;
+} RecordProducer;
+extern _Thread_local RecordProducer record_producer;
 struct KernelTask;
+void record_mapping(struct KernelTask *task, uint64_t bytes, uint64_t elapsed_ns, int batch, int success);
 void record_bind(struct KernelTask *task, uint64_t identity);
 void record_end(struct KernelTask *task);
 void record_slice(struct KernelTask *task, uint64_t cpu_ns, unsigned outcome, unsigned depth);

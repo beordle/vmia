@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "core/host_sync.h"
+#include "core/instance/record.h"
 
 // ============================================================================
 // Global 8-Level Monotonic Lock Hierarchy (strictly Level i -> Level j, i < j)
@@ -34,6 +35,8 @@ typedef void (*KernelWakeCallback)(void *ctx, uint32_t events);
 typedef struct KernelThreadBlocker {
     KernelMutex lock;
     KernelCond cond;
+    RecordProducer producer; // first publisher, immutable until reset
+    uint64_t published_ns;
     _Atomic int signaled; // scheduler observes readiness without taking every blocker lock
     uint32_t events;
     KernelWakeCallback wake_cb;

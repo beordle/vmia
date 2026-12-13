@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from uuid import UUID
 
-from ios_icon_agent import ROW_DIGESTS, check_icon_agent, check_registration, check_settings_cache
+from ios_icon_agent import ROW_DIGESTS, check_icon_agent, check_registration, check_settings_cache, match_rows
 
 
 def event(pid, status):
@@ -26,6 +26,7 @@ class SettingsCacheTest(unittest.TestCase):
             entry = bytearray(152)
             entry[:16] = entry[28:44] = digest
             struct.pack_into("<ddI", entry, 52, size, size, 3)
+            entry[72:88] = UUID("32AFEB06-1183-3764-B197-7B175B199D11").bytes
             entry[88:104] = uid.bytes
             entries.extend(entry)
             if size != 29:
@@ -41,6 +42,21 @@ class SettingsCacheTest(unittest.TestCase):
         result = check_settings_cache(self.directory)
         self.assertEqual(result["gear"], (3969, 255, 0))
         self.assertEqual(result["accessibility"], (3969, 255, 1953))
+
+    def test_default_descriptor_does_not_prove_settings_cache_hit(self):
+        entries = bytearray(self.index.read_bytes())
+        entries[152+72:152+88] = UUID("9E1D8C88-D314-329D-BE0F-1D262142B74B").bytes
+        self.index.write_bytes(entries)
+        with self.assertRaisesRegex(RuntimeError, "gear: .*found 0"):
+            check_settings_cache(self.directory)
+
+    def test_same_size_different_descriptor_is_not_ambiguous(self):
+        entries = self.index.read_bytes()
+        other = bytearray(entries[152:304])
+        other[72:88] = UUID("9E1D8C88-D314-329D-BE0F-1D262142B74B").bytes
+        other[88:104] = UUID(int=99).bytes
+        self.index.write_bytes(other + entries)
+        self.assertIn("gear", check_settings_cache(self.directory))
 
     def test_same_placeholder(self):
         self.files["gear"].write_bytes(self.files["accessibility"].read_bytes())
@@ -62,6 +78,44 @@ class SettingsCacheTest(unittest.TestCase):
         self.index.write_bytes(self.index.read_bytes()[:152])
         with self.assertRaisesRegex(RuntimeError, "found 0"):
             check_settings_cache(self.directory)
+
+
+class GeneralImageTest(unittest.TestCase):
+    def setUp(self):
+        # Independent half-plane patterns at the two resolutions. Vary the
+        # contrast to exercise correlation rather than exact color equality.
+        self.rows = {}
+        self.visible = {}
+        for axis in ("horizontal", "vertical"):
+            def mask(x, y, side):
+                return (y if axis == "horizontal" else x) < side // 2
+
+            self.rows[axis] = b"".join(bytes((0, 220 if mask(x, y, 63) else 60, 0, 255))
+                                       for y in range(63) for x in range(63))
+            self.visible[axis] = [bytes(180 if mask(x, y, 16) else 80 for y in range(16) for x in range(16))]
+
+    def test_recognizes_distinct_rows(self):
+        scores = match_rows(self.rows, self.visible)
+        self.assertEqual(len(scores), 2)
+        self.assertGreater(min(scores.values()), 0.95)
+
+    def test_rejects_swapped_images_with_detail(self):
+        self.visible["horizontal"], self.visible["vertical"] = self.visible["vertical"], self.visible["horizontal"]
+        with self.assertRaisesRegex(RuntimeError, "horizontal: .*best vertical"):
+            match_rows(self.rows, self.visible)
+
+    def test_rejects_ambiguous_match(self):
+        self.rows["vertical"] = self.rows["horizontal"]
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            match_rows(self.rows, self.visible)
+
+    def test_rejects_placeholder_and_missing_row(self):
+        self.visible["horizontal"] = [bytes([224, 226] * 128)]
+        with self.assertRaisesRegex(RuntimeError, "no icon detail"):
+            match_rows(self.rows, self.visible)
+        del self.visible["horizontal"]
+        with self.assertRaisesRegex(RuntimeError, "same set"):
+            match_rows(self.rows, self.visible)
 
 
 class RegistrationTest(unittest.TestCase):

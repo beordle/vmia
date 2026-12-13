@@ -151,6 +151,10 @@ tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/fixtures/hv_fault_range.c I
 tests/elf-runtime/fixtures/hv_group_exit.c I
+tests/elf-runtime/fixtures/hv_map_range.c I
+tests/elf-runtime/fixtures/hv_sched_wake.c I
+tests/elf-runtime/fixtures/hv_sched_clock.c I
+tests/elf-runtime/fixtures/hv_poll_local.c I
 tests/elf-runtime/ios_framebuffer.py I
 tests/elf-runtime/ios_navigation.py I
 tests/elf-runtime/test_ios_navigation.py I

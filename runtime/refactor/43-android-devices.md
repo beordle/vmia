@@ -94,7 +94,7 @@ python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs
 
 `cold_boot.py` 只在 Apple Silicon macOS 运行。每轮使用新目录和同一份二进制，保存 SHA-256、两次成功读取的时间、system_server 和父进程身份、用户 0 的凭据存储状态、DropBox 标签、客体日志和内核跟踪。遇到失败立即退出，不跳过失败轮次。默认观察时间 150 秒。记录结果在新目录的 `results.json` 和各轮子目录中，运行期间每隔约 10 秒保留等待快照和容量事件。历史是有限环，采样可能遗漏已覆盖的短事件。
 
-启动验收要求两次 `getprop sys.boot_completed` 均返回 `1`、`sys.user.0.ce_available=true`、system_server 与父进程 PID 一致，且未发现系统服务崩溃、Watchdog、容量事件、DeadSystemException 或 ANR。StrictMode 和其他 DropBox 标签单列。
+启动验收要求两次 `getprop sys.boot_completed` 均返回 `1`、`sys.user.0.ce_available=true`、system_server 与父进程 PID 一致，且未发现系统服务或应用崩溃、进程启动超时、Watchdog、容量事件、DeadSystemException 或 ANR。即使两次属性读取成功，`am_process_start_timeout` 或因 `start timeout` 被杀的进程也会使这轮失败。StrictMode 和其他 DropBox 标签单列。
 
 ### 开机广播与应用 ANR
 
@@ -105,9 +105,15 @@ python3 -B tests/android/cold_boot.py "$vmia" "$rootfs" "$new_report_dir" --runs
 `results.json` 的 `process_start_timeouts` 单列未在期限内向 ActivityManager 报到的进程。
 脚本合并 `am_process_start_timeout` 和 `am_kill` 的 `start timeout` 记录，保留 PID 和进程名。
 可用 `vmia trace timeline boot.vmtrace --pid PID --json` 对照调度和阻塞事件。
-进程可能被重新拉起，这个列表独立于 ANR 和启动通过条件。检查应用启动质量时还需核对后续的 `am_proc_bound`。
+进程启动超时和 ANR 分开统计。即使进程被重新拉起，本轮仍判为失败。检查应用启动质量时还需核对后续的 `am_proc_bound`。
 
 `cold_boot.py` 对每轮检查 DropBox 的 `*_anr`、事件日志的 `am_anr` 和 `am_kill` 的 `bg anr` 原因，任一命中即失败。`results.json` 的 `anr` 分开报告 DropBox 计数和日志中去重的进程名。同一事件可同时出现于多个来源。复查时会尝试将客体 `/data/anr/anr_*` 保存到本轮的 `anr.txt`，可配合 [统一跟踪](tracing.md) 的 `--anr` 分析。核对 `guest.log` 中两个接收器的进程启动记录以及 `Finished processing BOOT_COMPLETED for u0`，可以区分广播已处理和观察窗口过短。日志和等待快照都可能被覆盖，空记录本身不能证明广播已完成。
+
+### 从进程启动超时定位低地址映射重试
+
+按超时 PID 查看主线程 `sched.slice` 的 `pc` 和 `syscalls`。若大量时间片在同一条系统调用指令后结束，用本轮 libc 的加载偏移和镜像里的 ELF 核对符号。不同冷启动有地址随机化，不能直接比较绝对 PC。环形缓冲区会覆盖旧事件，排查时应在应用启动期间采样。
+
+ReDroid 10 上曾看到主线程反复从 `msync` 返回。ART 的 `MemMap::MapInternalArtLow4GBAllocator` 要求映射落在低 4 GiB，收到高地址会撤销映射，再探测空闲页。一次 64 MiB 分配在 4 KiB 客体上每轮可触发 16,384 次探测。复现时先占住一个 64 KiB 粒度的前几页，再把下一页作为非固定共享映射的提示地址。检查返回地址是否落在相邻的空闲粒度，并验证前面的数据完好。对应回归在 `tests/elf-runtime/fixtures/hv_fault_range.c`，文件偏移和相邻粒度放不下的情况在 `tests/core/test_mm.c`。
 
 ### 分析冷启动耗时
 

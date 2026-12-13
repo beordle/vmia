@@ -320,9 +320,9 @@ static int pt_map_page_locked(HvProcess *proc, uint64_t va, uint64_t ipa, uint64
     return 0;
 }
 
-// A Stage-2 mapping may serve adjacent PTEs in one naturally aligned
-// HV_PAGE_SIZE guest block. The block never crosses a leaf table. Retire
-// the host mapping only after the last PTE using this particular IPA goes.
+// One host page can back adjacent leaves at a shifted guest address.
+// Both mapping paths stay inside one leaf table. Look up to one host
+// page in either direction before retiring this particular IPA.
 static void pt_drop_leaf_locked(HvProcess *proc, uint64_t *table, size_t index, int recycle) {
     uint64_t mask = pt_address_mask(proc) & ~(uint64_t)(HV_PAGE_SIZE - 1);
     uint64_t ipa = table[index] & mask;
@@ -330,8 +330,10 @@ static void pt_drop_leaf_locked(HvProcess *proc, uint64_t *table, size_t index, 
     if (ipa < proc->ipa_base || ipa >= proc->ipa_base + HV_GUEST_VA_SIZE) return;
     proc->resident -= proc->space->memory.page_size;
     size_t count = HV_PAGE_SIZE / proc->space->memory.page_size;
-    size_t first = index & ~(count - 1);
-    for (size_t i = first; i < first + count; ++i)
+    size_t entries = proc->space->memory.page_size / sizeof(*table);
+    size_t first = index >= count - 1 ? index - (count - 1) : 0;
+    size_t limit = index + count < entries ? index + count : entries;
+    for (size_t i = first; i < limit; ++i)
         if ((table[i] & PTE_VALID) && (table[i] & mask) == ipa) return;
     hv.api.vm_unmap(ipa, HV_PAGE_SIZE);
     if (recycle) proc_ipa_free_locked(proc, ipa);
@@ -515,8 +517,68 @@ static int hv_init_vm(void) {
     return 0;
 }
 
-// Installs the guest EL0 translation on demand. Stage-2 maps the containing host page
-// and Stage-1 selects the guest-sized slice of it and its own permissions.
+// Measure only the host mapping call. Page-table work remains part of runtime CPU.
+static hv_return_t map_backing(uintptr_t host, uint64_t ipa, size_t length, uint64_t access) {
+    KernelTask *task = kernel_current;
+    int recording = task && task->record.log;
+    uint64_t start = recording ? host_clock_monotonic_ns() : 0;
+    hv_return_t result = hv.api.vm_map((void *)host, ipa, length, access);
+    if (recording)
+        record_mapping(task, length, host_clock_monotonic_ns() - start, length > HV_PAGE_SIZE, result == HV_OK);
+    return result;
+}
+
+// Try a sequential run of whole host pages. mm and pt_lock keep the
+// backing, permissions, free stack and leaves stable until publication.
+// No speculative access to file, device, lazy restore or paged COW data.
+static int map_run_locked(HvProcess *proc, const GuestRegion *region, uint64_t va, uintptr_t bytes,
+                          uint64_t *entry, uint64_t flags, uint64_t access) {
+    const GuestMemory *mem = &proc->space->memory;
+    if ((bytes & (HV_PAGE_SIZE - 1)) || mem->lazy || mem->paged || region->file ||
+        (region->permissions & (GUEST_ANONYMOUS | GUEST_SHARED | GUEST_SYSV_SHARED)) != GUEST_ANONYMOUS)
+        return 0;
+    size_t page = mem->page_size;
+    size_t entries = page / sizeof(*entry);
+    size_t index = (va / page) & (entries - 1);
+    if (!index || !(entry[-1] & PTE_VALID)) return 0;
+    uint64_t limit = region->size - (va - region->start.value);
+    if (limit > HV_EL1_VA - va) limit = HV_EL1_VA - va;
+    if (darwin_space_managed(proc->space) && limit > proc->space->high - va) limit = proc->space->high - va;
+    size_t length = 4 * HV_PAGE_SIZE;
+    if (length > limit) length = (size_t)limit;
+    if (length > (entries - index) * page) length = (entries - index) * page;
+    if (length < 2 * HV_PAGE_SIZE) return 0;
+    length = guest_memory_piece(mem, va, length);
+    for (size_t i = 0; i < length / page; ++i) {
+        if (entry[i] & PTE_VALID) {
+            length = i * page;
+            break;
+        }
+    }
+    length &= ~(size_t)(HV_PAGE_SIZE - 1);
+    if (length < 2 * HV_PAGE_SIZE) return 0;
+
+    // Reuse a contiguous tail if possible. Fragmented space is consumed
+    // by the single-page allocator instead of growing the IPA high water.
+    size_t n = length / HV_PAGE_SIZE;
+    uint64_t ipa = proc->next_ipa;
+    int recycled = proc->free_ipa_count >= n;
+    if (recycled) {
+        const uint64_t *tail = proc->free_ipas + proc->free_ipa_count - n;
+        ipa = tail[0];
+        for (size_t i = 1; i < n; ++i)
+            if (tail[i] != ipa + i * HV_PAGE_SIZE) return 0;
+    } else if (ipa + length > proc->ipa_base + HV_GUEST_VA_SIZE) return 0;
+    if (map_backing(bytes, ipa, length, access) != HV_OK) return 0;
+    if (recycled) proc->free_ipa_count -= n;
+    else proc->next_ipa += length;
+    for (size_t off = 0; off < length; off += page)
+        entry[off / page] = (ipa + off) | PTE_VALID | PTE_PAGE | PTE_AF | PTE_SH_INNER | flags;
+    proc->resident += length;
+    publish_resident(proc);
+    return 1;
+}
+
 static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
     GuestMemory *mem = &proc->space->memory;
     uint64_t page_va = va & ~(uint64_t)(mem->page_size - 1);
@@ -547,15 +609,18 @@ static int hv_proc_demand_map(HvProcess *proc, uint64_t va, unsigned access) {
                 fault = 0;
             } else if (entry) {
                 if (!proc->next_ipa) proc->next_ipa = proc->ipa_base;
-                uint64_t ipa = proc_ipa_alloc_locked(proc);
                 uintptr_t host = bytes & ~(uintptr_t)(HV_PAGE_SIZE - 1);
                 // Stage 2 cannot wire an O_RDONLY shared file view for writing.
                 // The backing can be wired with the same access as the guest PTE.
                 uint64_t access_mask = HV_MEM_READ;
                 if (region->permissions & GUEST_WRITE) access_mask |= HV_MEM_WRITE;
                 if (region->permissions & GUEST_EXEC) access_mask |= HV_MEM_EXEC;
-                hv_return_t result = ipa ? hv.api.vm_map((void *)host, ipa, HV_PAGE_SIZE, access_mask) : -1;
-                if (ipa && result == HV_OK) {
+                int mapped = map_run_locked(proc, region, page_va, bytes, entry, flags, access_mask);
+                uint64_t ipa = mapped ? 0 : proc_ipa_alloc_locked(proc);
+                hv_return_t result = ipa ? map_backing(host, ipa, HV_PAGE_SIZE, access_mask) : -1;
+                if (mapped) {
+                    fault = 0;
+                } else if (ipa && result == HV_OK) {
                     // Stage 2 already covers the whole host page. Install
                     // only leaves in this guest block that share both the
                     // same region (permissions) and the same host page.
@@ -1408,6 +1473,8 @@ static KernelSliceEnd hv_run_slice(void *ctx, KernelSchedThread *st) {
                 t->need_tlbi = 1;
             }
             hv_save_context(w->vcpu, t, in_el1);
+            // Sample the interrupted guest even when no syscall is active.
+            if (task->record.log && !task->record.current.call) task->record.current.pc = t->regs.pc;
             task->regs = &t->regs;
             held = kernel_signal_hold(task, &t->regs, &t->sched.hold);
             if (held) {

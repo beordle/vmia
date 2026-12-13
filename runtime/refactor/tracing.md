@@ -38,6 +38,20 @@ python3 runtime/tools/trace_report.py "$(command -v vmia)" /tmp/boot.vmtrace --t
 
 离线报告中的 `sched.cpu`、`sched.off_cpu`、`sched.queue`、`sched.sync` 提供样本数、总量、P50、P95 和最大值对应的原始事件。总量只覆盖留存的样本。比较短测试前核对 metadata 中的 overwritten、gaps、lost，长时间启动可用 `--record-tid` 缩小范围或分段保存，再按 session、source、seq 去重。
 
+### 追踪唤醒来源、执行区间和映射开销
+
+```sh
+vmia trace timeline /tmp/boot.vmtrace --kind sched.wake --tid 123 --json
+vmia trace timeline /tmp/boot.vmtrace --kind memory.map --json
+python3 runtime/tools/trace_report.py "$(command -v vmia)" /tmp/boot.vmtrace --tid 123
+```
+
+- `sched.wake` 记录同一会话内首次置位 blocker 的已记录调度任务。目标是事件自身的 `identity`，来源是 `waker_identity` 和 `peer_pid/peer_tid`。`duration_ns` 从发布到目标进入就绪队列。该区间可能和停放区间重叠。中继、计时器、过滤掉的生产者和没有可靠来源的事件不填来源。要看两端，采集时不要限制单一 TID，查询时再过滤。
+- 报告的 `scheduling` 汇总配对、迁移和已知生产者次数。`longest_queue` 展示排队最久的配对、前后 worker、就绪原因及可追溯的生产者。只关联同一线程身份、区间起点精确相符的就绪和运行事件。首次运行和缺失起点的样本归入 `initial_or_unmatched`。
+- `wake_edges` 给出匹配次数最多的 20 对生产者和目标身份。HV 在定时器或外部中断让出时保存客体 PC。`interrupted_pcs` 按进程身份和地址汇总前 20 位，可用 `--elf` 标注。采样频率受时间片和外部打断影响。它只表示中断时的位置，不能当作指令执行次数。`sched.slice.syscalls` 统计该片新进入的调用，不重复计算停放后的重试。
+- `--record-full` 模式下，支持计时的执行引擎额外记录 `sched.execution`。每个有引擎入口的非终止片汇总 `entries`、引擎墙钟 `engine_wall_ns`、引擎调用消耗的 worker CPU `engine_cpu_ns` 和片内其余 CPU `runtime_cpu_ns`。采样失败或差值不一致时两项 CPU 输出 null。引擎区间包含进出虚拟化的开销，不能据此推算纯客体指令时间。逐次采样有额外成本，性能基线应使用普通模式。
+- `memory.map` 记录宿主按需映射调用。普通模式按片汇总，完整模式逐次写入。`mapping` 汇总 `map_calls`、成功的 `map_bytes`、调用墙钟 `map_ns`、成功的多页 `batches` 和 `failures`。重映射重复计数，不能用累计字节替代常驻内存。调用耗时不包含页表遍历和更新。
+
 ## 容量诊断
 
 `resource.limit` 是内核分配失败时的瞬时事件。各分配器在判断失败时记录同一时刻的已用量 `used`、上限 `capacity`、本次请求 `requested`、单位 `unit` 和负错误码 `result`。三个量均按分配器实际计费口径统计。若总空闲量够但找不到连续区间，申请仍可能失败。按 `identity` 和 `call` 对应同一次系统调用，避免用接近的时间猜归属。该事件不改写当前等待，也不占用事务编号。

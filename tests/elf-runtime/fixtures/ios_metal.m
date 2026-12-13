@@ -35,17 +35,21 @@
 - (id<SymbolImage>)imageForSize:(CGSize)size scale:(double)scale;
 @end
 
-static int read_bitmap(CGImageRef cg, unsigned char *pixels) {
-    CHECK(cg && CGImageGetWidth(cg) == 64 && CGImageGetHeight(cg) == 64);
+static int read_square(CGImageRef cg, unsigned char *pixels, size_t side) {
+    CHECK(cg && CGImageGetWidth(cg) == side && CGImageGetHeight(cg) == side);
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     CHECK(space);
-    CGContextRef ctx = CGBitmapContextCreate(pixels, 64, 64, 8, 64 * 4, space,
+    CGContextRef ctx = CGBitmapContextCreate(pixels, side, side, 8, side * 4, space,
                                              (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(space);
     CHECK(ctx);
-    CGContextDrawImage(ctx, CGRectMake(0, 0, 64, 64), cg);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, side, side), cg);
     CGContextRelease(ctx);
     return 0;
+}
+
+static int read_bitmap(CGImageRef cg, unsigned char *pixels) {
+    return read_square(cg, pixels, 64);
 }
 
 // IconServices returns a wrapper even when the GPU's output never reaches
@@ -95,10 +99,14 @@ static int check_icons(void) {
 // unlike the direct resource test which already has the symbol recipe.
 @interface ISIcon : NSObject
 - (instancetype)initWithType:(NSString *)type;
+- (void)prepareImagesForDescriptors:(NSArray *)descriptors;
+- (id<SymbolImage>)imageForDescriptor:(id)descriptor;
+- (id<SymbolImage>)prepareImageForDescriptor:(id)descriptor;
 - (CGImageRef)CGImageForDescriptor:(id)descriptor;
 @end
 
 @interface ISImageDescriptor : NSObject
+- (void)setDrawBorder:(BOOL)border;
 - (instancetype)initWithSize:(CGSize)size scale:(CGFloat)scale;
 @end
 
@@ -141,11 +149,16 @@ static bool settings_registered(void) {
     return false;
 }
 
-static int check_agent(bool registered) {
+static int check_agent(bool registered, bool prepare) {
     ISImageDescriptor *desc = [(ISImageDescriptor *)[NSClassFromString(@"ISImageDescriptor") alloc]
                                initWithSize:CGSizeMake(32, 32) scale:2];
     CHECK(desc);
-    unsigned char first[64 * 64 * 4] = {0};
+    // 23B86 generates a 38 pt @2x image for this 32 pt request. Preserve
+    // the native size and compare the same central 48x48 region in both cases.
+    enum { prepared_side = 76 };
+    unsigned char first[prepared_side * prepared_side * 4] = {0};
+    const unsigned side = prepare ? prepared_side : 64;
+    const unsigned inset = (side - 48) / 2;
     unsigned index = 0;
     bool valid = true;
     for (NSString *name in @[@"gear", @"accessibility", @"gear"]) @autoreleasepool {
@@ -160,11 +173,21 @@ static int check_agent(bool registered) {
             [(ISIcon *)[NSClassFromString(@"ISIcon") alloc] initWithType:type];
         CHECK([icon respondsToSelector:@selector(CGImageForDescriptor:)]);
         unsigned char pixels[sizeof(first)] = {0};
-        CHECK(!read_bitmap([icon CGImageForDescriptor:desc], pixels));
+        if (prepare) {
+            CHECK([icon respondsToSelector:@selector(prepareImageForDescriptor:)]);
+            __attribute__((objc_precise_lifetime)) id<SymbolImage> image = [icon prepareImageForDescriptor:desc];
+            CHECK([image respondsToSelector:@selector(CGImage)]);
+            unsigned char generated[sizeof(first)] = {0};
+            CHECK(!read_square([image CGImage], generated, side));
+            CHECK(!read_square([icon CGImageForDescriptor:desc], pixels, side));
+            CHECK(!memcmp(generated, pixels, sizeof(pixels)));
+        } else {
+            CHECK(!read_bitmap([icon CGImageForDescriptor:desc], pixels));
+        }
         unsigned opaque = 0, colored = 0, changed = 0, low = 255, high = 0, alpha = 0;
-        for (unsigned y = 8; y < 56; ++y) {
-            for (unsigned x = 8; x < 56; ++x) {
-                unsigned offset = 4 * (y * 64 + x);
+        for (unsigned y = inset; y < inset + 48; ++y) {
+            for (unsigned x = inset; x < inset + 48; ++x) {
+                unsigned offset = 4 * (y * side + x);
                 const unsigned char *pixel = pixels + offset;
                 changed += memcmp(pixel, first + offset, 4) != 0;
                 alpha = MAX(alpha, pixel[3]);
@@ -175,13 +198,71 @@ static int check_agent(bool registered) {
                 colored += abs(pixel[0] - pixel[2]) > 40;
             }
         }
-        fprintf(stderr, "Agent %s: peak alpha %u, %u opaque, green span %u, %u colored, %u different from first\n",
-                name.UTF8String, alpha, opaque, opaque ? high - low : 0, colored, index ? changed : 0);
+        fprintf(stderr, "%s %s: peak alpha %u, %u opaque, green span %u, %u colored, %u different from first\n",
+                prepare ? "Prepared" : "Agent", name.UTF8String, alpha, opaque, opaque ? high - low : 0,
+                colored, index ? changed : 0);
         valid &= opaque >= 1024 && high >= low + 40;
         if (!index) memcpy(first, pixels, sizeof(first));
         else if (index == 1) valid &= colored > 256 && changed > 256;
         else valid &= !memcmp(first, pixels, sizeof(first));
         ++index;
+    }
+    CHECK(valid);
+    return 0;
+}
+
+// A default 29 pt descriptor produces the same pixels under another key.
+// On 23B86 the Settings list uses the bordered 29 pt @3x variant.
+static int check_list_rows(void) {
+    enum { side = 87, bytes = side * side * 4 };
+    ISImageDescriptor *desc = [(ISImageDescriptor *)[NSClassFromString(@"ISImageDescriptor") alloc]
+                               initWithSize:CGSizeMake(29, 29) scale:3];
+    CHECK([desc respondsToSelector:@selector(setDrawBorder:)]);
+    [desc setDrawBorder:YES];
+    fprintf(stderr, "List descriptor: %s\n", desc.description.UTF8String);
+    unsigned char first[bytes] = {0};
+    bool valid = true;
+    for (NSString *name in @[@"gear", @"accessibility"]) @autoreleasepool {
+        NSString *type = [@"com.apple.graphic-icon." stringByAppendingString:name];
+        ISIcon *icon = [(ISIcon *)[NSClassFromString(@"ISIcon") alloc] initWithType:type];
+        CHECK([icon respondsToSelector:@selector(imageForDescriptor:)]);
+        CHECK([icon respondsToSelector:@selector(prepareImagesForDescriptors:)]);
+        id<SymbolImage> original = [icon imageForDescriptor:desc];
+        CHECK([original respondsToSelector:@selector(CGImage)]);
+        unsigned char before[bytes] = {0}, retained[bytes] = {0}, pixels[bytes] = {0}, fresh[bytes] = {0};
+        CHECK(!read_square([original CGImage], before, side));
+        [icon prepareImagesForDescriptors:@[desc]];
+        CHECK(!read_square([original CGImage], retained, side));
+        __attribute__((objc_precise_lifetime)) id<SymbolImage> reread = [icon imageForDescriptor:desc];
+        CHECK([reread respondsToSelector:@selector(CGImage)]);
+        CHECK(!read_square([reread CGImage], pixels, side));
+        __attribute__((objc_precise_lifetime)) ISIcon *another =
+            [(ISIcon *)[NSClassFromString(@"ISIcon") alloc] initWithType:type];
+        CHECK(!read_square([another CGImageForDescriptor:desc], fresh, side));
+
+        unsigned initial = 0, opaque = 0, colored = 0, low = 255, high = 0, changed = 0;
+        for (unsigned y = 12; y < side - 12; ++y) {
+            for (unsigned x = 12; x < side - 12; ++x) {
+                unsigned i = (y * side + x) * 4;
+                initial += before[i + 3] >= 230;
+                if (pixels[i + 3] < 230) continue;
+                ++opaque;
+                low = MIN(low, pixels[i + 1]);
+                high = MAX(high, pixels[i + 1]);
+                colored += abs(pixels[i] - pixels[i + 2]) > 40;
+                changed += memcmp(first + i, pixels + i, 4) != 0;
+            }
+        }
+        // A cold object can stay unchanged. Require real pixels on the new
+        // lookup and agreement with a separate icon, even on a warm cache.
+        bool same = !memcmp(fresh, pixels, bytes);
+        fprintf(stderr, "List %s: %s -> %s, %u -> %u opaque, retained %s, fresh %s, span %u, %u colored\n",
+                name.UTF8String, object_getClassName(original), object_getClassName(reread), initial, opaque,
+                memcmp(before, retained, bytes) ? "changed" : "unchanged", same ? "matches" : "differs",
+                opaque ? high - low : 0, colored);
+        valid &= same && opaque >= 2000 && high >= low + 40;
+        if ([name isEqualToString:@"gear"]) memcpy(first, pixels, bytes);
+        else valid &= colored > 256 && changed > 256;
     }
     CHECK(valid);
     return 0;
@@ -366,14 +447,17 @@ int main(int argc, char **argv) {
             if (!freopen(argv[3], "w", stderr)) return 1;
             setvbuf(stderr, NULL, _IONBF, 0);
             CHECK(dlopen(icons, RTLD_NOW));
-            if (!strcmp(argv[2], "--icon-agent")) return check_agent(false);
+            if (!strcmp(argv[2], "--icon-agent")) return check_agent(false, false);
             CHECK(settings_registered());
             // Run the direct resource control last. Warming the renderer first
             // would change the cold request, and a good control cannot fix it.
-            int agent = check_agent(true);
+            int agent = check_agent(true, false);
+            int rows = check_list_rows();
+            int prepared = check_agent(true, true);
             int resources = check_settings_rows();
-            fprintf(stderr, "Settings checks: agent=%d resources=%d (0 means success)\n", agent, resources);
-            return agent || resources;
+            fprintf(stderr, "Settings checks: agent=%d prepared=%d resources=%d list=%d (0 means success)\n",
+                    agent, prepared, resources, rows);
+            return agent || prepared || resources || rows;
         }
 #endif
         int icon_first = (argc == 3 || argc == 4) && !strcmp(argv[2], "--icon-first");
