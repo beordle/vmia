@@ -744,7 +744,12 @@ kevent 工作队列退出 133。两次抓到错误码 14 的工作队列回执�
 修复为工作队列每次读写来宾地址时持有内存映射读锁，且在派发和等待前释放。
 新增并发 mprotect 与工作队列用例，原生与 Shadow 均通过。同步至 d49124117 的修复版完整启动，前 96 秒 opendirectoryd 未退出。
 loginwindow 在特性开关查询发生一次 SIGSEGV，重启后 SIGABRT，
-当时没有图形帧。崩溃与后续 Finder 状态仍待定位。
+当时没有图形帧。第三次 loginwindow 启动保持运行至第 752 秒，
+opendirectoryd 始终 runs=1、PID 135，画面仍黑，未见 SecurityAgent、
+Finder 或 Dock。等待图中 loginwindow 线程等系统 lsd，lsd 再等下游
+Mach 回复，另两条 loginwindow 线程等 CoreServicesInternal 文件缓存锁。
+登录前的 SIGSEGV 栈位于 libsystem_featureflags 的特性开关查询。
+启动监控主动停机，退出码 0，未获得桌面。
 
 VP 后端增加 VPS2 ChaCha20-Poly1305 加密记录，密钥从专用 FD 输入，
 检查 I 覆盖错误密钥、篡改、槽位替换、版本拒绝和损坏启动。
