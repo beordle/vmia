@@ -768,7 +768,10 @@ static void check_filesystem(void) {
                      read(fd, buffer, 11) == 11 && !memcmp(buffer, "hello World", 11), "pwrite");
     struct stat status;
     report("ftruncate", ftruncate(fd, 5) == 0 && fstat(fd, &status) == 0 && status.st_size == 5, "ftruncate");
-    report("create-mode", (status.st_mode & 0777) == 0640 && S_ISREG(status.st_mode), "mode of a new file");
+    // The mode asked for less the umask, whatever umask the caller gave (a CI service's is 0077).
+    mode_t mask = umask(0);
+    umask(mask);
+    report("create-mode", (status.st_mode & 0777) == (0640 & ~mask) && S_ISREG(status.st_mode), "mode of a new file");
     // SEEK_DATA and SEEK_HOLE of a file with no holes: data where asked, the hole at the end.
     errno = 0;
     report("seek-data-hole",

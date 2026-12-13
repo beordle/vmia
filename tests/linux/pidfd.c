@@ -2,8 +2,10 @@
 // on a pidfd, waitid(P_PIDFD), pidfd_send_signal with a pidfd and with a /proc/ID directory, what a
 // child of the clone that made one has of it, pidfds of one thread (PIDFD_THREAD, CLONE_PIDFD with
 // CLONE_THREAD) and ioctl's PIDFD_GET_INFO. The expectations are Linux's (6.15 and later): run it
-// on the host kernel first. Prints "ok NAME" or "FAIL NAME: DETAIL", then "DONE"; exit 0 when all
-// passed.
+// on the host kernel first. A kernel without PIDFD_THREAD (before 6.9), which also does not hang up
+// a reaped child's pidfd, or without PIDFD_GET_INFO (before 6.13) has those checks skipped, each
+// group with a "skip" line: the worker has both. Prints "ok NAME" or "FAIL NAME: DETAIL", then
+// "DONE"; exit 0 when all passed.
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -58,6 +60,7 @@ struct clone_args_v0 {
 };
 
 static int failures;
+static int has_thread_pidfds, has_info; // what this kernel has (probe_kernel)
 
 static void check(int ok, const char *name, const char *detail) {
     if (ok) {
@@ -130,7 +133,8 @@ static void test_open_poll_wait(void) {
     int waited = waitid(P_PIDFD, (id_t)fd, &info, WEXITED);
     check(!waited && info.si_pid == pid && info.si_code == CLD_EXITED && info.si_status == 7, "waitid-pidfd",
           "waitid(P_PIDFD) reaps the child with its status");
-    check(revents(fd, 0) == (POLLIN | POLLHUP), "poll-reaped", "readable and hung up once reaped");
+    if (has_thread_pidfds)
+        check(revents(fd, 0) == (POLLIN | POLLHUP), "poll-reaped", "readable and hung up once reaped");
     check(fdinfo_pid(fd) == -1, "fdinfo-reaped", "fdinfo's Pid: is -1 once reaped");
     errno = 0;
     check(waitid(P_PIDFD, (id_t)fd, &info, WEXITED) < 0 && errno == ECHILD, "waitid-reaped", "ECHILD once reaped");
@@ -425,8 +429,10 @@ static void test_thread(void) {
     check(waitid(P_PIDFD, (id_t)fd, &info, WEXITED | WNOHANG) < 0 && errno == ECHILD, "thread-waitid",
           "ECHILD: a thread is nobody's child");
     struct pidfd_info_v0 details = {0};
-    check(!ioctl(fd, PIDFD_GET_INFO, &details) && details.pid == (uint32_t)tid && details.tgid == (uint32_t)getpid(),
-          "info-thread", "PIDFD_GET_INFO of a thread: its id and its process's");
+    if (has_info)
+        check(!ioctl(fd, PIDFD_GET_INFO, &details) && details.pid == (uint32_t)tid &&
+                  details.tgid == (uint32_t)getpid(),
+              "info-thread", "PIDFD_GET_INFO of a thread: its id and its process's");
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d", (int)tid);
     int directory = open(path, O_DIRECTORY | O_CLOEXEC);
@@ -447,8 +453,9 @@ static void test_thread(void) {
     check(directory >= 0 && pidfd_send_signal(directory, 0, NULL, 0) < 0 && errno == ESRCH, "send-proc-thread-gone",
           "ESRCH for the directory of a thread that ended");
     errno = 0;
-    check(ioctl(fd, PIDFD_GET_INFO, &details) < 0 && errno == ESRCH, "info-thread-gone",
-          "PIDFD_GET_INFO: ESRCH once it ended");
+    if (has_info)
+        check(ioctl(fd, PIDFD_GET_INFO, &details) < 0 && errno == ESRCH, "info-thread-gone",
+              "PIDFD_GET_INFO: ESRCH once it ended");
     close(directory);
     close(thread_gate[0]);
     close(process);
@@ -612,7 +619,23 @@ static void test_proc_identity(void) {
     close(directory);
 }
 
+// Whether the kernel has PIDFD_THREAD (EINVAL for an unknown flag otherwise) and PIDFD_GET_INFO
+// (ENOTTY otherwise).
+static void probe_kernel(void) {
+    int fd = pidfd_open(getpid(), PIDFD_THREAD);
+    has_thread_pidfds = fd >= 0 || errno != EINVAL;
+    if (fd >= 0) close(fd);
+    fd = pidfd_open(getpid(), 0);
+    struct pidfd_info_v0 info = {0};
+    has_info = fd >= 0 && (!ioctl(fd, PIDFD_GET_INFO, &info) || errno != ENOTTY);
+    if (fd >= 0) close(fd);
+    if (!has_thread_pidfds)
+        printf("skip PIDFD_THREAD, CLONE_PIDFD with CLONE_THREAD and poll-reaped: this kernel has no PIDFD_THREAD\n");
+    if (!has_info) printf("skip PIDFD_GET_INFO: this kernel has none\n");
+}
+
 static int run_all(void) {
+    probe_kernel();
     test_open_poll_wait();
     test_nonblock();
     test_open_errors();
@@ -622,9 +645,11 @@ static int run_all(void) {
     test_clone();
     test_vfork();
     test_epoll_and_fork();
-    test_thread();
-    test_clone_thread();
-    test_info();
+    if (has_thread_pidfds) {
+        test_thread();
+        test_clone_thread();
+    }
+    if (has_info) test_info();
     test_proc_identity();
     return failures ? 1 : 0;
 }

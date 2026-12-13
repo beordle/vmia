@@ -241,14 +241,33 @@ static void check_attach(void) {
 }
 
 // A tracer that ends lets its tracees go: the tracee, stopped by the tracer's attach, runs on.
+// Yama's ptrace_scope (Documentation/admin-guide/LSM/Yama.rst): 1 or more lets a process attach
+// only to its descendants, so the sibling below may not. 0 without Yama.
+static int yama_scope(void) {
+    int fd = open("/proc/sys/kernel/yama/ptrace_scope", O_RDONLY);
+    char text[8] = {0};
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    return n > 0 ? atoi(text) : 0;
+}
+
 static void check_tracer_exit(void) {
     pid_t tracee = waiting_child();
     pid_t tracer = fork();
     if (tracer == 0) {
-        if (request(PTRACE_ATTACH, tracee, 0, 0) || !stopped_with(tracee, SIGSTOP)) _exit(5);
+        if (request(PTRACE_ATTACH, tracee, 0, 0)) _exit(errno == EPERM && yama_scope() >= 1 ? 6 : 5);
+        if (!stopped_with(tracee, SIGSTOP)) _exit(5);
         _exit(0); // without a detach
     }
-    int tracer_done = exited_with(tracer, 0);
+    int status = 0;
+    if (waitpid(tracer, &status, 0) == tracer && WIFEXITED(status) && WEXITSTATUS(status) == 6) {
+        printf("skip tracer-exit: Yama's ptrace_scope lets only a descendant be attached to\n");
+        kill(tracee, SIGKILL);
+        waitpid(tracee, NULL, 0);
+        return;
+    }
+    int tracer_done = WIFEXITED(status) && WEXITSTATUS(status) == 0;
     sleep_ms(20);
     report("tracer-exit", tracer_done && !kill(tracee, SIGUSR1) && exited_with(tracee, 0),
            "the tracee of a tracer that ended did not run on");
