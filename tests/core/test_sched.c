@@ -360,6 +360,8 @@ static void finish(void) {
         CHECK(test.process.timers == NULL);
     }
     CHECK(sched.timers == NULL);
+    guest_fd_table_close_all(&table);
+    kernel_files_release(&files);
     kernel_sched_destroy(&sched);
     kernel_wq_destroy(&chan.readers);
     kernel_local_instance_destroy(&test.local);
