@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <linux/capability.h>
 #include <sys/socket.h>
@@ -85,8 +86,7 @@ static int entries(const char *dir) {
     return count;
 }
 
-static void check(const char *dir) {
-    printf("%s:\n", dir);
+static void check_in(const char *dir) {
     int before = entries(dir);
     int fd = open(dir, O_TMPFILE | O_RDWR, 0640);
     printf("  open %s\n", fd >= 0 ? "ok" : strerror(errno));
@@ -143,6 +143,20 @@ static void check(const char *dir) {
     if (exclusive >= 0) close(exclusive);
     printf("  rdonly %d\n", result(open(dir, O_TMPFILE | O_RDONLY, 0600)));
     printf("  creat %d\n", result(open(dir, O_TMPFILE | O_CREAT | O_RDWR, 0600)));
+}
+
+// Each check works in a directory of its own below `parent`: other programs (a CI runner's other
+// tests) add and remove files in /tmp while it counts the entries.
+static void check(const char *parent) {
+    printf("%s:\n", parent);
+    char dir[200];
+    snprintf(dir, sizeof(dir), "%s/tmpfile.XXXXXX", parent);
+    if (!mkdtemp(dir)) {
+        printf("  mkdtemp %s\n", strerror(errno));
+        return;
+    }
+    check_in(dir);
+    rmdir(dir);
 }
 
 int main(int argc, char **argv) {

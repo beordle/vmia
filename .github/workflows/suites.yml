@@ -63,8 +63,10 @@ jobs:
               echo "$sum  $partial" | sha256sum -c -
               mv "$partial" "$archive"
           fi
-          mkdir "$RUNNER_TEMP/alpine"
-          tar -xzf "$archive" -C "$RUNNER_TEMP/alpine"
+          # The archive's own modes, not the runner's umask (0077): the guest's other users
+          # (check L's overlay-users runs a shell as alice) need /bin/sh readable and executable.
+          mkdir -m 755 "$RUNNER_TEMP/alpine"
+          tar -xzpf "$archive" -C "$RUNNER_TEMP/alpine"
           echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
       # One budget of compilations for the machine: moon runs MOON_CONCURRENCY tasks at once and
       # each build BUILD_JOBS compilations (runtime/tools/objects.sh), so that their product is the
