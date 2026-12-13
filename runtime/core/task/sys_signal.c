@@ -330,8 +330,16 @@ static int stops_by_default(int signal) {
 // can read (kernel_process_robust_exit): this may run in the host's signal handler. A vfork child
 // that it ends ends alone, as its thread delivers the signal (arrives leaves it pending there): the
 // host ends it as it would an exit, and the thread goes on as the parent (core/task/vfork.h).
+static int group_exiting(const KernelProcess *process) {
+    return atomic_load_explicit(&process->group_exit, memory_order_acquire);
+}
+
+void kernel_process_group_exit(KernelProcess *process) {
+    atomic_store_explicit(&process->group_exit, 1, memory_order_release);
+}
+
 static void default_action(KernelProcess *process, int signal) {
-    if (ignored_by_default(signal)) return;
+    if (ignored_by_default(signal) || group_exiting(process)) return;
     if (!stops_by_default(signal)) kernel_process_robust_exit(process);
     if (!stops_by_default(signal) && kernel_vfork_active(process)) kernel_vfork_kill(process, signal);
     else if (stops_by_default(signal) || !process->host->proc->end_alone || !process->host->proc->end_alone(process, signal))
@@ -494,6 +502,7 @@ static int report_stopped(KernelProcess *process) {
 // dropped; one whose default action ends or stops the process does so at once. Whatever is left
 // waits to be delivered. 1 when the signal is to be pending.
 static int arrives(KernelProcess *process, uint64_t mask, int signal, int traced) {
+    if (group_exiting(process)) return 0; // an exiting process takes none
     if (!delivers(process) || (mask & signal_bit(signal))) return 1;
     // A traced thread stops for its tracer with any signal but SIGKILL first, ignored or not
     // (Linux's sig_ignored and the ptrace check of sig_task_ignored).

@@ -148,6 +148,10 @@ typedef struct KernelProcess {
     // (kernel_process_end_apply), under the locks of the SIGNAL class.
     _Atomic uint32_t end_status;
     int end_applied;
+    // Its exit_group has begun (Linux's SIGNAL_GROUP_EXIT, kernel_process_group_exit): its status
+    // is decided, and a signal that arrives from then on is not delivered, so that none ends it
+    // with another status while its host process lets go of what it held.
+    _Atomic int group_exit;
     // The next process of the same host process (core/task/process_set.h).
     struct KernelProcess *set_next;
     // What the threads that left it used of the CPU (core/task/clock.h, kernel_process_cpu), under

@@ -176,6 +176,10 @@ void kernel_signal_fatal(KernelProcess *process, int signal);
 // reaches the kernel, as another thread's execve ends it. Nothing when no end was asked for, or the
 // threads were told already. kernel_process_ending: the wait status asked for, or -1.
 void kernel_process_end_request(KernelProcess *process, int32_t status);
+// The process's exit_group has begun: from now on no signal is delivered to it, nor pending, as
+// Linux's prepare_signal drops each once SIGNAL_GROUP_EXIT is set. Its status is the one exit_group
+// gave, whatever arrives while its threads and files are let go of. Async-signal-safe.
+void kernel_process_group_exit(KernelProcess *process);
 void kernel_process_end_apply(KernelProcess *process);
 int32_t kernel_process_ending(const KernelProcess *process);
 // Stopping every thread of a process but one, so that none runs guest code: execve ends them

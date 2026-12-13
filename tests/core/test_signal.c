@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SIGINT_ = 2, SIGUSR1_ = 10, SIGUSR2_ = 12, SIGTERM_ = 15, SIGCHLD_ = 17, SET = 8 };
+enum { SIGHUP_ = 1, SIGINT_ = 2, SIGUSR1_ = 10, SIGUSR2_ = 12, SIGTERM_ = 15, SIGCHLD_ = 17, SET = 8 };
 enum { READ_ = 0, PAUSE_ = 34 };
 
 static unsigned char guest[256];
@@ -378,6 +378,15 @@ static void check_delivery(KernelTask *task) {
     CHECK_EQ(default_actions[0], SIGTERM_);
     CHECK_EQ(regs.rip, CODE - 2);
     CHECK_EQ(regs.rax, PAUSE_);
+
+    // Once exit_group has begun, a signal neither ends the process with another status nor waits:
+    // it is dropped (Linux's SIGNAL_GROUP_EXIT).
+    kernel_process_group_exit(&process);
+    kernel_signal_post(&process, task, HOST_SIGNAL_THREAD, &(LinuxSignalfdSiginfo){.ssi_signo = SIGHUP_});
+    kernel_signal_post(&process, NULL, HOST_SIGNAL_PROCESS, &(LinuxSignalfdSiginfo){.ssi_signo = SIGTERM_});
+    CHECK_EQ(default_count, 1);
+    CHECK_EQ(kernel_signal_deliverable(task), 0);
+    atomic_store(&process.group_exit, 0); // the rest of the test goes on with a live process
 
     // sigsuspend: the handler runs with the temporary mask, and sigreturn restores the old one.
     uint64_t wait_mask = bit(SIGTERM_);

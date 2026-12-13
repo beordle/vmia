@@ -1627,7 +1627,12 @@ static inline __attribute__((always_inline)) GuestSyscallResult run_call(KernelT
         result = (GuestSyscallResult){.value = 0, .exited = GUEST_EXIT_THREAD};
     if (result.value == -LINUX_EAGAIN || result.value == -LINUX_EINPROGRESS) note_drained(task, machine, call);
     // exit_group: the robust futexes of all its threads go before the host ends them together.
-    if (result.exited == GUEST_EXIT_PROCESS) kernel_process_robust_exit(process);
+    // Its status is decided first: a signal that arrives while the host lets go of the process
+    // ends it no more (kernel_process_group_exit).
+    if (result.exited == GUEST_EXIT_PROCESS) {
+        kernel_process_group_exit(process);
+        kernel_process_robust_exit(process);
+    }
     return result;
 }
 
