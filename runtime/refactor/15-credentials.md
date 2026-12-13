@@ -717,3 +717,22 @@ and failed login separately, with no password or message payload in the
 report. Keep those results tied to the same boot and then verify gui/<uid>,
 Finder and Dock. The directories checked on this host did not contain an
 installed macOS reference VM, so this positive capture is still outstanding.
+
+### Open-source implementations found
+
+Two independently maintained UniXNU components implement the relevant IOKit
+service and user-client shape. Their code is useful for the VMIA user-space
+provider, but their supported operations are deliberately narrower than the
+Apple VP drivers and the versions do not match this macOS 26 guest.
+
+| Project | Implemented boundary | Evidence and limit |
+| --- | --- | --- |
+| [AppleKeyStoreState](https://github.com/UniXNU/AppleKeyStoreState/blob/main/NativeKeyStoreEvents.cpp) | Registers AppleKeyStore and AppleKeyStoreUserClient; handles open, lock/device state, system bag, key wrap/unwrap and bookkeeping selectors | Its source says the selector set was established for iOS 16.7. Per-user keybags and passcode operations remain unsupported. The software wrapping key derives from a board identity. |
+| [MinimalAppleACM](https://github.com/TongHuaQWQ/MinimalAppleACM) | Registers AppleCredentialManager and AppleCredentialManagerUserClient; selector 0 carries an 8-byte command header and variable-size data, selectors 1 and 2 return scalars | Its [ABI header](https://github.com/TongHuaQWQ/MinimalAppleACM/blob/main/MinimalAppleACMAbi.h) identifies macOS 27.3 build 26C5035r. It implements a subset for LocalAuthentication and leaves actual password verification to authd/opendirectoryd. |
+
+Both projects include host-only tests. At the reviewed revisions
+`309cf58559f4` (AppleKeyStoreState) and `2f85f24baa59`
+(MinimalAppleACM), `python3 test_closed_boundary.py` and the documented
+`minimal_acm_host_test` compile/run both passed locally. Those tests validate
+their own state machines and dispatch, not compatibility with VMIA's macOS 26
+guest. Compare actual guest call shapes before copying selector behavior.
