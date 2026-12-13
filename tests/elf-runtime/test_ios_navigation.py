@@ -226,6 +226,23 @@ class SettingsNavigationTest(unittest.TestCase):
         self.assertNotIn("Camera", root.missing)
         self.assertIn("Passcode", root.missing)
 
+    def test_first_frame_may_have_placeholders_but_return_cannot_mask_stale_root(self):
+        initial = frame(False, icons=False)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            check(self.frames, require_icons=True, initial_settings=initial)
+        self.assertIn("8 gained detail, 0 stayed low-detail", output.getvalue())
+        self.frames[0] = initial
+        with self.assertRaisesRegex(ValueError, "start: 8/8 Settings"):
+            self.compare(require_icons=True, initial_settings=initial)
+        with self.assertRaisesRegex(ValueError, "lost detail in General"):
+            self.compare(initial_settings=self.root)
+
+    def test_first_frame_requires_matching_rows(self):
+        for wrong in (self.general, frame(False, reduced=True, icons=False)):
+            with self.assertRaisesRegex(ValueError, "same Settings layout"):
+                self.compare(initial_settings=wrong)
+
     def test_general_scroll_checks_newly_visible_rows_in_the_same_frame(self):
         mixed = frame(True, scrolled=True, icons="mixed", button="scrolled")
         self.assertEqual(mixed.page, "General (scrolled)")

@@ -940,3 +940,21 @@ python3 -B tests/elf-runtime/ios_navigation.py \
 并看到末尾的 compactScrollEdgeAppearance 地址。截断的描述、新的代理、
 外观对象变化和时间倒序均不能据此报告仅标记变化。间隔来自日志时间戳，
 不代表这段时间内屏幕已重绘。
+
+### 7.20 在首次导航前检查设置首页刷新
+
+`ios_navigation.py` 的可选参数 `--initial-settings` 传入第一次能辨认出首页的截图。
+第一个位置参数仍是点击通用前的稳定首页。两张图必须属于同一布局且标题和文字列
+相符。按行报告哪些图标从低细节变为有图案、哪些一直只有灰块、哪些丢失了细节。
+丢失细节会使此对照失败。`--require-icons` 仍要求稳定首页和每次返回后都有图案。
+第一张截图已经显示图标也能通过，不要求人为制造占位图。
+
+```sh
+python3 -B tests/elf-runtime/ios_navigation.py settings.png general.png back.png general2.png back2.png \
+    --initial-settings cold.png --require-icons --require-back-button
+```
+
+两张首页图要由同一次启动的采集器在首次点击前依次保存。单靠图像不能证明进程
+身份或采集顺序。旧记录 nav49 中间隔 20 秒的两张首页截图有相同的文字列，
+8 个图标均未从灰块变为有图案。第二次进入通用时，通用页的 8 个图标有图案，
+返回箭头仍未出现。不能用重新打开的通用页替代首页刷新或第二次返回的判断。

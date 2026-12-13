@@ -35,6 +35,7 @@ class Frame:
     missing: list
     back_detail: bool
     search_visible: bool
+    slots: tuple
 
 
 def decode(png, bmp):
@@ -130,7 +131,7 @@ def measure(data, name):
 
     search = (search_ink(536, 670, 48, 13) >= 70 and search_ink(514, 670, 17, 14) >= 20
               and search_ink(750, 668, 15, 17) >= 25)
-    return Frame(bytes(pixels), page, missing, back_chevron(patch), search)
+    return Frame(bytes(pixels), page, missing, back_chevron(patch), search, tuple(slots))
 
 
 def difference(a, b):
@@ -138,10 +139,28 @@ def difference(a, b):
 
 
 def check(frames, require_icons=False, require_back_button=False, after_swipe=None, after_about=None,
-          scrolled_general=None):
+          scrolled_general=None, initial_settings=None):
     root, general, back, general2, back2 = frames
     separation = difference(root, general)
     failures = []
+
+    if initial_settings is not None:
+        # Use captures before the first tap. Coming back from General can
+        # create a different row with an already populated image cache.
+        initial = initial_settings
+        if (initial.page != "Settings" or root.page != "Settings" or initial.slots != root.slots
+                or difference(initial, root) > separation // 4):
+            failures.append("initial: expected the same Settings layout as the settled frame")
+        else:
+            gained = [name for name in initial.missing if name not in root.missing]
+            stale = [name for name in initial.missing if name in root.missing]
+            lost = [name for name in root.missing if name not in initial.missing]
+            print(f"before navigation: {len(initial.missing)} initially low-detail, "
+                  f"{len(gained)} gained detail, {len(stale)} stayed low-detail, {len(lost)} lost detail")
+            if gained:
+                print(f"  gained detail: {', '.join(gained)}")
+            if lost:
+                failures.append(f"before navigation: lost detail in {', '.join(lost)}")
 
     def report_icons(step, frame):
         if frame.missing:
@@ -391,6 +410,8 @@ if __name__ == "__main__":
     for name in ("settings", "general", "back", "general2", "back2"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--require-icons", action="store_true", help="reject blank Settings or scrolled General icon slots")
+    parser.add_argument("--initial-settings", type=Path,
+                        help="compare first visible Settings rows to the settled frame before the first tap")
     parser.add_argument("--scrolled-general", type=Path, help="check an additional reduced General frame scrolled 263 px")
     parser.add_argument("--require-back-button", action="store_true", help="also reject blank back button areas")
     parser.add_argument("--after-swipe", type=Path,
@@ -415,6 +436,7 @@ if __name__ == "__main__":
                     parser.error("--after-about expects round 1 or 2 once each")
                 recoveries[int(number)] = [capture(Path(path), Path(folder) / "recovery.bmp") for path in files]
             scrolled = capture(args.scrolled_general, Path(folder) / "scroll.bmp") if args.scrolled_general else None
-            check(frames, args.require_icons, args.require_back_button, swiped, recoveries, scrolled)
+            initial = capture(args.initial_settings, Path(folder) / "initial.bmp") if args.initial_settings else None
+            check(frames, args.require_icons, args.require_back_button, swiped, recoveries, scrolled, initial)
         except (OSError, ValueError) as error:
             parser.error(str(error))
