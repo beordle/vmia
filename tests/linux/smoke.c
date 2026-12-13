@@ -278,6 +278,17 @@ static void check_code(void) {
         toggled |= before ^ after;
     }
     report("code-alignment-flag", (toggled & 0x40000) != 0, "RFLAGS.AC did not toggle");
+    // AC stays the guest's through a system call, whose engine code may not run with it: set it,
+    // call getpid, read it back, put the old flags back. Only aligned accesses meanwhile, which a
+    // CPU that checks alignment lets through.
+    uint64_t kept = 0;
+    __asm__ volatile("pushfq\n\tpop %%rcx\n\tmov %%rcx, %%rax\n\tor $0x40000, %%rax\n\tpush %%rax\n\tpopfq\n\t"
+                     "mov $39, %%eax\n\tpush %%rcx\n\tsyscall\n\tpop %%rcx\n\t"
+                     "pushfq\n\tpop %0\n\tpush %%rcx\n\tpopfq"
+                     : "=r"(kept)
+                     :
+                     : "rax", "rcx", "r11", "cc", "memory");
+    report("code-alignment-flag-kept", (kept & 0x40000) != 0, "RFLAGS.AC was lost across a system call");
 }
 
 // A transaction (RTM) that aborts goes on at XBEGIN's fallback, relative to XBEGIN as a branch is,

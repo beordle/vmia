@@ -500,7 +500,7 @@ The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (
 
 | 应用 | 现象 | 根因 | 修在 |
 | --- | --- | --- | --- |
-| Java | `java -version` 让 worker 死于宿主 SIGBUS | HotSpot 用 POPF 置 RFLAGS.AC 来检测 486，引擎自己的非对齐访问随即触发 #AC（`code-alignment-flag`） | `host/linux/shadow_x86_64.c` 的 `on_fault`：AC 置位时的 `BUS_ADRALN` 清掉 AC 后返回 |
+| Java | `java -version` 让 worker 死于宿主 SIGBUS | HotSpot 用 POPF 置 RFLAGS.AC 来检测 486，引擎自己的非对齐访问随即触发 #AC（`code-alignment-flag`） | 客户的 AC 由引擎保存（`X86ThreadState.guest_ac`，05-engine.md），翻译后的代码不带 AC 运行；原先 Linux 宿主清掉 AC 重试，会丢掉客户的 AC（`code-alignment-flag-kept`），Windows 上则无法恢复 |
 | Java | "Too small maximum heap" | musl 的 `sysconf(_SC_PHYS_PAGES)` 调 `sysinfo`，x86-64 没有路由（`sysinfo`） | 路由 `sysinfo`，以及 `sched_*`、`getcpu`、`getpriority`/`setpriority`（`sched`） |
 | Java | JVM 退出时 SIGSEGV | musl 的 `__unmapself` 先 munmap 自己的栈再 `exit`；两者之间落下的安全点（信号或 kick）让引擎的恢复路径写已解除映射的栈（`thread-detached-exit`） | `worker/linux_x86_64.c` 的 `unmap_exits_thread`：munmap 当前栈且后面紧跟 `exit` 时，按线程退出处理（`host/win32/shadow_x86_64.c` 已如此） |
 | Go | `net/http` 测试挂住（`TestInterruptWithPanic/h2`） | 边沿触发的宿主 TCP socket 在两次等待之间被读到 `EAGAIN` 后又变可读，边沿丢失（`epoll-edge-tcp`） | `core/epoll.c`：描述上记"读到 EAGAIN"的计数（`guest_file_note_drained`），订阅后再查一次 |

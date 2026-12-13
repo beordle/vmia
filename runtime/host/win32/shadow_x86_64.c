@@ -615,7 +615,7 @@ static _Noreturn void shadow_fault(void *context, uint64_t guest_rip, X86ShadowF
 // when a signal can be taken without a fault. That frame can overwrite a neighboring Go goroutine
 // stack.
 
-enum { RFLAGS_TF = 0x100, RFLAGS_AC = 0x40000 };
+enum { RFLAGS_TF = 0x100 };
 
 // The integer registers of a Windows CONTEXT (CONTEXT_CONTROL | CONTEXT_INTEGER), and back.
 static void host_registers(GuestContext *regs, const CONTEXT *context) {
@@ -749,14 +749,6 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
         record->ExceptionInformation[0] == 1 && watched_write(thread, (uintptr_t)record->ExceptionInformation[1]))
         return EXCEPTION_CONTINUE_EXECUTION;
-    // Guest code that sets RFLAGS.AC with POPF (HotSpot's 486 test toggles it and reads it back)
-    // turns on alignment checks for the engine's code too, which then faults on its first unaligned
-    // access. The engine does not check alignment for the guest: AC is cleared and the access
-    // retried, as the Linux host does with BUS_ADRALN (host/linux/shadow_x86_64.c).
-    if (record->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && (context->EFlags & RFLAGS_AC)) {
-        context->EFlags &= ~(DWORD)RFLAGS_AC;
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
     if (!thread) return EXCEPTION_CONTINUE_SEARCH;
     X86ThreadState *state = &thread->engine->shadow;
     host_registers(&regs, context);

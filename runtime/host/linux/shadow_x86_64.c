@@ -1050,10 +1050,10 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
         if (watch == X86_WRITE_REPLAYED) set_host_registers(context, &regs);
         if (watch) return;
     }
-    // Guest code that sets RFLAGS.AC with POPF (HotSpot's 486 test toggles it and reads it back)
-    // turns on alignment checks for the engine's code too, which then faults with #AC on its
-    // first unaligned access. The engine does not check alignment for the guest: AC is cleared
-    // and the access retried.
+    // Translated code never runs with the guest's AC (X86ThreadState.guest_ac), but a page the
+    // guest runs natively (protect_exec) does: its POPF turns on alignment checks for the engine's
+    // code too, which then faults with #AC on its first unaligned access. The engine does not
+    // check alignment for the guest: AC is cleared and the access retried.
     greg_t *flags = &((ucontext_t *)context)->uc_mcontext.gregs[REG_EFL];
     if (signal == SIGBUS && info->si_code == BUS_ADRALN && (*flags & RFLAGS_AC)) {
         *flags &= ~(greg_t)RFLAGS_AC;

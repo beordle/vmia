@@ -1625,7 +1625,7 @@ static X86Block *translate_locked(X86ShadowSpace *engine, X86ThreadState *state,
     size_t bank_idx = space->bank;
     X86TranslateRequest req = block_request(engine, bank_idx, space->code, guest_rip, avail, immutable, checked);
     req.single_instruction = single;
-    req.step = single && state->guest_tf;
+    req.step = single && (state->guest_tf || state->guest_ac);
     req.cell_top = space->cells + share_shift(engine, bank_idx);
     req.max_code_bytes = space->code_end - space->code;
     unsigned char source[X86_CHECK_MAX_GUEST_BYTES];
@@ -2769,8 +2769,9 @@ static uintptr_t continue_learning(X86ShadowSpace *engine, X86ThreadState *state
                                                     .address = state->saved_rip, .has_trap = 1, .trapno = 1});
         patch_site = learn_jump = 0;
     }
-    if (state->guest_tf && !on_compat_cpu(engine, state)) {
-        state->step_pending = 1;
+    // AC set (X86ThreadState.guest_ac): the same one at a time, without the SIGTRAP.
+    if ((state->guest_tf || state->guest_ac) && !on_compat_cpu(engine, state)) {
+        state->step_pending = state->guest_tf;
         state->single_rip = thread_block_id(state);
         patch_site = learn_jump = 0;
     }
@@ -2885,7 +2886,7 @@ uintptr_t x86_64_shadow_handle_trap(X86ThreadState *state, uint64_t guest_rip, u
 
 // ---- Safe points ----------------------------------------------------------------------------------
 
-enum { RFLAGS_TF = 0x100 };
+enum { RFLAGS_TF = 0x100, RFLAGS_AC = 0x40000 };
 
 void x86_shadow_request_safe_point(X86ThreadState *state) {
     __atomic_store_n(&state->safe_point, 1, __ATOMIC_SEQ_CST);
@@ -4008,7 +4009,7 @@ void x86_shadow_save_context(GuestContext *regs, X86ThreadState *state) {
         .rdi = state->saved_rdi, .rsi = state->saved_rsi, .rbp = state->saved_rbp, .rbx = state->saved_rbx,
         .rdx = state->saved_rdx, .rax = state->saved_rax, .rcx = state->saved_rcx,
         .rsp = x86_guest_rsp(state),
-        .rip = state->saved_rip, .rflags = state->saved_rflags | (state->guest_tf ? RFLAGS_TF : 0),
+        .rip = state->saved_rip, .rflags = state->saved_rflags | (state->guest_tf ? RFLAGS_TF : 0) | (state->guest_ac ? RFLAGS_AC : 0),
         .cs = state->segment_selectors[1], .ss = state->segment_selectors[2],
         .fs = state->segment_selectors[4], .gs = state->segment_selectors[5],
         .compat_mode = 1,
@@ -4039,7 +4040,8 @@ void x86_shadow_load_context(X86ThreadState *state, const GuestContext *regs) {
     if (regs->rip != state->saved_rip) state->step_pending = 0;
     state->saved_rip = regs->rip;
     state->guest_tf = (regs->rflags & RFLAGS_TF) != 0;
-    state->saved_rflags = regs->rflags & ~(uint64_t)RFLAGS_TF;
+    state->guest_ac = (regs->rflags & RFLAGS_AC) != 0;
+    state->saved_rflags = regs->rflags & ~(uint64_t)(RFLAGS_TF | RFLAGS_AC);
     if (regs->cs) state->segment_selectors[1] = regs->cs;
     if (regs->ss) state->segment_selectors[2] = regs->ss;
     state->segment_selectors[4] = regs->fs;
@@ -4058,8 +4060,9 @@ static void load_host_registers(X86ThreadState *state, const GuestContext *regs)
     // guest's in its word.
     guest.rsp = state->window ? guest_window_guest(state->window, (uintptr_t)regs->rsp) : regs->rsp;
     if (state->window_words && x86_window_reg_slot) guest.r15 = state->window_words[X86_WINDOW_WORD_R15 / 8];
-    // The host's TF is the engine's (x86_shadow_steer): the guest's stays.
-    guest.rflags = (guest.rflags & ~(uint64_t)RFLAGS_TF) | (state->guest_tf ? RFLAGS_TF : 0);
+    // The host's TF is the engine's (x86_shadow_steer): the guest's stays, as its AC does.
+    guest.rflags = (guest.rflags & ~(uint64_t)(RFLAGS_TF | RFLAGS_AC)) | (state->guest_tf ? RFLAGS_TF : 0) |
+                   (state->guest_ac ? RFLAGS_AC : 0);
     if (cs == X86_USER32_CS) memcpy(&guest.r8, state->compat_high, sizeof(state->compat_high));
     x86_shadow_load_context(state, &guest);
 }

@@ -162,6 +162,12 @@ typedef struct X86ThreadState {
     // and the engine runs the guest's instructions one at a time while it is set, with a SIGTRAP
     // after each (step_pending: one ran since TF was set at its start).
     uint32_t guest_tf, step_pending;
+    // The guest's AC (RFLAGS bit 18), which saved_rflags never has either: a host CPU with AC set
+    // checks the alignment of the engine's own accesses too, and Windows ends the process on the
+    // first before any handler runs. The engine keeps it for PUSHF, IRET and signal frames to read
+    // back and does not check the guest's alignment (Linux would, with SIGBUS); while it is set the
+    // thread's instructions run one at a time, so that a PUSHF among them reads it.
+    uint32_t guest_ac;
     // The guest window the thread runs in (arch/window.h), NULL for none: saved_rsp is then the host
     // address of the guest's stack pointer, whose guest address GuestContext has
     // (engine/shadow/x86_64.c, x86_shadow_save_context).
@@ -311,8 +317,8 @@ typedef struct {
     // One instruction only, then an exit to the next: the block of an instruction restarted after it
     // wrote the code that follows it in its own block (x86_shadow_write_fault).
     int single_instruction;
-    // The guest single-steps (its TF, X86ThreadState.guest_tf): the one instruction's PUSHF and POPF
-    // go to the engine, which knows its TF.
+    // The guest single-steps (its TF, X86ThreadState.guest_tf) or has AC set (guest_ac): the one
+    // instruction's PUSHF and POPF go to the engine, which knows both.
     int step;
     // Optional software breakpoints (vdebug): end block before any matching RIP (after insn 0).
     const uint64_t *breakpoints;

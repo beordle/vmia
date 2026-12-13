@@ -54,6 +54,7 @@ enum {
     // the engine's (it drops the guest's), the rest the kernel's.
     USER_FLAGS = 0x244dd5,
     RFLAGS_TF = 0x100,
+    RFLAGS_AC = 0x40000,
     RFLAGS_RF = 0x10000,
     RFLAGS_VM = 0x20000,
     XSTATE_PKRU = 1 << 9,
@@ -262,8 +263,9 @@ static void interrupt_return(Insn *insn) {
         return;
     }
     uint64_t rsp = compat ? stack_address(state, x86_guest_rsp(state) + 3 * width) : frame[3];
-    state->saved_rflags = (state->saved_rflags & ~(uint64_t)USER_FLAGS) | (frame[2] & USER_FLAGS);
+    state->saved_rflags = (state->saved_rflags & ~(uint64_t)USER_FLAGS) | (frame[2] & USER_FLAGS & ~(uint64_t)RFLAGS_AC);
     state->guest_tf = (frame[2] & RFLAGS_TF) != 0;
+    state->guest_ac = (frame[2] & RFLAGS_AC) != 0;
     set_code_segment(state, (uint16_t)frame[1], frame[0]);
     x86_set_guest_rsp(state, rsp);
 }
@@ -995,11 +997,13 @@ static void push_or_pop_flags(Insn *insn, int pop) {
         if (read_guest(insn, stack_address(state, x86_guest_rsp(state)), &value, width)) return;
         uint64_t mask = (uint64_t)USER_FLAGS | RFLAGS_TF;
         if (width == 2) mask &= 0xffff;
-        state->saved_rflags = (state->saved_rflags & ~mask) | (value & mask & ~(uint64_t)RFLAGS_TF);
+        state->saved_rflags = (state->saved_rflags & ~mask) | (value & mask & ~(uint64_t)(RFLAGS_TF | RFLAGS_AC));
         state->guest_tf = (value & RFLAGS_TF) != 0;
+        if (mask & RFLAGS_AC) state->guest_ac = (value & RFLAGS_AC) != 0;
         x86_set_guest_rsp(state, stack_address(state, x86_guest_rsp(state) + width));
     } else {
-        value = (state->saved_rflags & ~(uint64_t)(RFLAGS_RF | RFLAGS_VM)) | (state->guest_tf ? RFLAGS_TF : 0);
+        value = (state->saved_rflags & ~(uint64_t)(RFLAGS_RF | RFLAGS_VM)) | (state->guest_tf ? RFLAGS_TF : 0) |
+                (state->guest_ac ? RFLAGS_AC : 0);
         uint64_t rsp = stack_address(state, x86_guest_rsp(state) - width);
         if (access_guest(insn, rsp, &value, width, 1)) return;
         x86_set_guest_rsp(state, rsp);

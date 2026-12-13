@@ -43,11 +43,13 @@ uintptr_t x86_64_shadow_handle_syscall(X86ThreadState *state, uint64_t next_rip)
         state->saved_r11 |= 0x100;
         state->step_pending = 0;
     }
+    // Its AC, which the engine keeps (X86ThreadState.guest_ac), is in R11 as well.
+    if (state->guest_ac) state->saved_r11 |= 0x40000;
     if (state->task && kernel_syscall_fast(state->task, GUEST_X86_64, state->saved_rax, &value)) {
         state->saved_rax = (uint64_t)value;
         state->saved_rip = next_rip;
         // Compatibility-mode code is found by the engine's lookup alone (x86_64.c, continue_learning).
-        uintptr_t pc = state->segment_selectors[1] != X86_USER32_CS && !state->guest_tf && !gdb_rsp_active()
+        uintptr_t pc = state->segment_selectors[1] != X86_USER32_CS && !state->guest_tf && !state->guest_ac && !gdb_rsp_active()
                            ? lookup(state, next_rip)
                            : 0;
         if (pc) return pc;

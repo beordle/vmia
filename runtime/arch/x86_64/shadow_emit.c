@@ -1865,9 +1865,9 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         return 0;
     case X86_COMPAT_POPF: {
         emit_esp32(e, 0x8bu, 8, 0);
-        // A value with TF goes to the engine (X86_SYSTEM_POPF): translated code never runs with
-        // the guest's TF. TEST changes only flags the POPF replaces.
-        eb(e, 0x41u); eb(e, 0xf7u); eb(e, 0xc0u); eu32(e, 0x100u); // test r8d, 0x100
+        // A value with TF or AC goes to the engine (X86_SYSTEM_POPF): translated code never runs
+        // with the guest's TF or AC. TEST changes only flags the POPF replaces.
+        eb(e, 0x41u); eb(e, 0xf7u); eb(e, 0xc0u); eu32(e, 0x40100u); // test r8d, TF | AC
         eb(e, 0x0fu); eb(e, 0x84u);                                 // jz past the exit
         size_t over = e->len;
         eu32(e, 0);
@@ -2155,7 +2155,8 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
         uint64_t g_next = e.compat ? (uint32_t)(g_rip + d.len) : g_rip + d.len;
         pos += d.len;
         ++insn_count;
-        // A guest that single-steps: PUSHF and POPF read and write its TF, which the engine keeps.
+        // A guest that single-steps or has AC set: PUSHF and POPF read and write its TF and AC, which
+        // the engine keeps.
         if (req->step && !d.has_vex && d.map == 0 && (d.opcode == 0x9cu || d.opcode == 0x9du)) {
             emit_trap_exit(&e, g_rip, x86_trap_info_system((unsigned)d.len, d.opcode == 0x9cu ? X86_SYSTEM_PUSHF : X86_SYSTEM_POPF));
             terminated = 1;
@@ -2268,10 +2269,11 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             }
         }
 
-        // 1d. POPF of a value with TF goes to the engine (X86_SYSTEM_POPF): translated code never
-        //     runs with the guest's TF. TEST changes only flags the POPF replaces.
+        // 1d. POPF of a value with TF or AC goes to the engine (X86_SYSTEM_POPF): translated code
+        //     never runs with the guest's TF or AC (X86ThreadState.guest_ac). TEST changes only
+        //     flags the POPF replaces; a 16-bit POPF's AC is the next word's, a needless exit only.
         if (!e.compat && d.map == 0 && d.opcode == 0x9du && !d.has_vex) {
-            eb(&e, 0xf6u); eb(&e, 0x44u); eb(&e, 0x24u); eb(&e, 0x01u); eb(&e, 0x01u); // test byte [rsp + 1], 1
+            eb(&e, 0xf7u); eb(&e, 0x04u); eb(&e, 0x24u); eu32(&e, 0x40100u);           // test dword [rsp], TF | AC
             eb(&e, 0x0fu); eb(&e, 0x84u);                                               // jz past the exit
             size_t over = e.len;
             eu32(&e, 0);
