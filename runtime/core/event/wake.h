@@ -126,6 +126,9 @@ void kernel_wake_init(KernelWake *wake, KernelWakeArea *area, KernelProcessTable
 // doorbell and relay (threads do not survive fork) and takes its own at its first arm. Safe when
 // a thread of the parent held the lock at the fork.
 void kernel_wake_forked(KernelWake *wake);
+// At single-threaded startup only, after the process table replaces the initial
+// PID. Keep the already running relay and all watcher bits on their original slot.
+void kernel_wake_rebind_pid(KernelWake *wake);
 void kernel_wake_destroy(KernelWake *wake);
 // Where processes have no process table (`table` NULL): this process is guest process `pid`, host
 // process `host`. A fork child says so again after kernel_wake_forked.

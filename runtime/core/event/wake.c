@@ -41,6 +41,22 @@ void kernel_wake_set_self(KernelWake *wake, int32_t pid, int64_t host) {
     wake->self_host = host;
 }
 
+void kernel_wake_rebind_pid(KernelWake *wake) {
+    int index = atomic_load(&wake->doorbell);
+    if (index < 0 || !wake->area || !wake->table) return; // First arm will read the new PID.
+    int32_t old = wake->pid, pid = wake->table->self;
+    if (old <= 0 || pid <= 0 || pid == old) return;
+    KernelWakeArea *area = wake->area;
+    if (!atomic_compare_exchange_strong(&area->doorbells[index].pid, &old, pid)) return;
+    if (old < KERNEL_PID_MAX) {
+        int16_t slot = (int16_t)(index + 1);
+        atomic_compare_exchange_strong(&area->pid_doorbell[old], &slot, 0);
+    }
+    if (pid < KERNEL_PID_MAX)
+        atomic_store_explicit(&area->pid_doorbell[pid], (int16_t)(index + 1), memory_order_release);
+    wake->pid = pid;
+}
+
 void kernel_wake_destroy(KernelWake *wake) {
     if (wake->sched) {
         kernel_sched_watch_cancel(wake->sched, &wake->relay_watch);

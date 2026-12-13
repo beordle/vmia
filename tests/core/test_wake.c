@@ -212,6 +212,39 @@ static void channel_wake(void *context, int64_t host, _Atomic uint32_t *word) {
     ++probe->wakes;
 }
 
+// The first worker may be assigned a different PID after arming its service.
+static void check_rebind(void) {
+    KernelWakeArea *area = &shared->area;
+    memset(area, 0, sizeof(*area));
+    KernelWakeDoorbell *bell = &area->doorbells[2];
+    atomic_store(&bell->pid, 1);
+    atomic_store(&bell->host, 42);
+    atomic_store(&area->pid_doorbell[1], 3);
+    ChannelProbe probe = {.word = &bell->channel};
+    const KernelWakeHost host = {.wait_ns = channel_sleep, .wake = channel_wake};
+    KernelProcessTable table = {.self = 7};
+    KernelWake wake = {.area = area, .host = &host, .context = &probe, .table = &table, .pid = 1};
+    atomic_store(&wake.doorbell, 2);
+    kernel_wake_rebind_pid(&wake);
+    CHECK_EQ(wake.pid, 7);
+    CHECK_EQ(atomic_load(&area->pid_doorbell[1]), 0);
+    CHECK_EQ(atomic_load(&area->pid_doorbell[7]), 3);
+    KernelChannelWait wait;
+    CHECK(kernel_wake_channel_arm(&wake, 23, &wait));
+    CHECK(!kernel_wake_channel_notify(&wake, 1, 23));
+    CHECK(kernel_wake_channel_notify(&wake, 7, 23));
+    kernel_wake_channel_disarm(&wait);
+    table.self = KERNEL_PID_MAX + 7;
+    kernel_wake_rebind_pid(&wake);
+    CHECK_EQ(atomic_load(&area->pid_doorbell[7]), 0);
+    CHECK_EQ(atomic_load(&bell->pid), table.self);
+    CHECK(kernel_wake_channel_arm(&wake, 24, &wait));
+    CHECK(!kernel_wake_channel_notify(&wake, 7, 24));
+    CHECK(kernel_wake_channel_notify(&wake, table.self, 24));
+    kernel_wake_channel_disarm(&wait);
+    CHECK_EQ(probe.wakes, 2);
+}
+
 static void check_channel_wait(void) {
     KernelWakeArea *area = &shared->area;
     memset(area, 0, sizeof(*area));
@@ -270,6 +303,7 @@ int main(void) {
     check_local();
     check_groups();
     check_targeted_ring();
+    check_rebind();
     check_channel_wait();
     check_processes();
     return check_result();

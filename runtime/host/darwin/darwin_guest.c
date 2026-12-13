@@ -834,6 +834,8 @@ int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, cha
             kernel_program_release(program);
             return pid;
         }
+        // The service relay may already be listening under the initial PID 1.
+        kernel_wake_rebind_pid(&shared_instance.wake);
         root.process.pid = pid;
         current_thread->tid = pid;
         kernel_task_set_tid(&current_thread->task, pid);
