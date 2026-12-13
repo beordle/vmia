@@ -33,9 +33,12 @@
 // it opened (one fstat, and the record of an empty plain file) only in a mount whose root says that
 // markers may be below it (KERNEL_OWNER_DIR_MARKERS, set before the first is made); a mount that
 // never had one (a rootfs, a project's directory) opens as the lower does. Processes of one instance
-// learn of another's first marker through KernelSharedFifos.host_markers. A mount whose root cannot
-// take the flag (the host's own "/" for a user who does not own it) gets the host's own FIFOs, and
-// sockets whose open is not ENXIO there (their connect is right: it goes by stat).
+// learn of another's first marker through KernelSharedFifos.host_markers. A mount whose root the host
+// refuses this user (the host's own "/" for a user who does not own it) has no flag to promise
+// that no marker is below it: every open there looks (KernelHostfsLower.may_record, asked once).
+// Where the host keeps no records, or refuses the user the directory the entry is made in (/tmp,
+// sticky and not this user's), a FIFO or socket is the host's own, and a socket's open is not ENXIO
+// there (its connect is right: it goes by stat); such a FIFO is the standard user's.
 //
 // Everything else is the lower file system's, unchanged: hostfs's table has the lower's members,
 // NULL where the lower's is NULL, so core/ treats the mount as it treats the lower.
@@ -58,6 +61,9 @@ typedef struct KernelHostfsLower {
     int (*read_record)(void *fs, KernelFsNode dir, const char *path, KernelOwner *out);
     // Writes it (NULL removes it): 0, -LINUX_EPERM where the host keeps none, or a negative errno.
     int (*write_record)(void *fs, KernelFsNode dir, const char *path, const KernelOwner *record);
+    // Whether this process may write that block, writing nothing: 0, -LINUX_EACCES or -LINUX_EPERM
+    // where the host refuses this user, -LINUX_EOPNOTSUPP where it keeps none. Optional: NULL is a yes.
+    int (*may_record)(void *fs, KernelFsNode dir, const char *path);
     // Whether `file`, which the lower's open made, is a marker: a plain host file whose record has a
     // type. Returns the type (KERNEL_S_IFIFO, KERNEL_S_IFSOCK) with the guest's stat of it in
     // *status, or 0 for any other file (a host FIFO of the host's own among them).
@@ -98,6 +104,9 @@ typedef struct KernelHostfs {
     // at the instance's generation `markers_seen` (KernelSharedFifos.host_markers).
     _Atomic int markers;
     _Atomic uint32_t markers_seen;
+    // Whether the host refuses this user the root's block (KernelHostfsLower.may_record): -1 not
+    // asked yet, 0, 1. Then every open in the mount looks for a marker.
+    _Atomic int root_refuses;
 } KernelHostfs;
 
 // Puts hostfs over file system `fs` of `lower`, whose root is `root`. `instance` may be joined later;

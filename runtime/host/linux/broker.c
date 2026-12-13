@@ -1331,12 +1331,12 @@ static void serve_broker_io(int64_t sender, const unsigned char *msg, size_t siz
     case BIO_OWNER: {
         // vmia's one attribute of a file in a directory the worker holds (core/fd/owner.h), or the
         // file's stat: never another attribute, never through a symbolic link (but "." is the file
-        // the worker holds), never written on a read-only mount.
+        // the worker holds), never written on a read-only mount. HOST_OWNER_PROBE writes nothing.
         int itself = req.len1 == 1 && n1[0] == '.';
         HostOwnerOp op = (HostOwnerOp)req.arg1;
         int changes = op == HOST_OWNER_SET || op == HOST_OWNER_REMOVE;
         unsigned char value[KERNEL_OWNER_MAX];
-        if (req.arg1 < HOST_OWNER_STAT || req.arg1 > HOST_OWNER_REMOVE || req.arg3 < 0 ||
+        if (req.arg1 < HOST_OWNER_STAT || req.arg1 > HOST_OWNER_PROBE || req.arg3 < 0 ||
             (op == HOST_OWNER_SET ? req.len2 > sizeof(value) : req.len2 != 0)) {
             err = -LINUX_EINVAL;
         } else if (changes && bio_fd_is_readonly(fds[1])) {

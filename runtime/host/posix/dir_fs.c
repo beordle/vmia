@@ -1069,6 +1069,15 @@ static int record_write(void *opaque, KernelFsNode dir, const char *path, const 
     return error;
 }
 
+static int record_may_write(void *opaque, KernelFsNode dir, const char *path) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, 0, &walk);
+    if (!error) error = host_owner_may_write_at(walk_top(&walk), walk.name);
+    walk_close(&walk);
+    return error;
+}
+
 static uint32_t record_marker(void *opaque, const GuestFdResource *file, KernelStat *status) {
     int fd = host_file_owner(file) == opaque ? host_file_fd(file) : -1;
     struct stat host;
@@ -1234,6 +1243,7 @@ const KernelHostfsLower dir_fs_hostfs = {
     .attach = record_attach,
     .read_record = record_read,
     .write_record = record_write,
+    .may_record = record_may_write,
     .marker = record_marker,
     .create = record_create,
     .native_fifo = 1,

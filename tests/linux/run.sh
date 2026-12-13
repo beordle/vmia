@@ -1212,6 +1212,27 @@ if [ "$(id -u)" = 0 ] && selected cred-host-root; then
     expect cred-host-root 0 "$out/cred" root "$cred_base/cred-host"
     expect_line cred-host-root stdout PASSED
 fi
+# A root whose records the host refuses the worker's user (the host's own "/" for a user who does
+# not own it, as on a CI runner): another guest user's FIFOs and sockets are theirs all the same,
+# marker files that every open in the mount looks for (core/fs/hostfs.h, KernelHostfsLower.may_record).
+# Run as root, the worker drops to an ordinary host user, nobody, whose root is root's.
+if [ "$(id -u)" = 0 ] && selected shadow-special-refused-root; then
+    if command -v setpriv >/dev/null 2>&1; then
+        refused=$(mktemp -d /tmp/vmia-refused.XXXXXX)
+        chmod 755 "$refused"
+        mkdir -m 1777 "$refused/tmp"
+        mkdir -m 700 "$refused/home"
+        cp "$vmia" "$out/smoke" "$refused/"
+        chmod 755 "$refused/vmia" "$refused/smoke"
+        chown 65534:65534 "$refused/home"
+        expect shadow-special-refused-root 0 setpriv --reuid=65534 --regid=65534 --clear-groups \
+            env VMIA_HOME="$refused/home" "$refused/vmia" run $run_options --root "$refused" /smoke special-files
+        expect_line shadow-special-refused-root stdout PASSED
+        rm -rf "$refused"
+    else
+        printf 'shadow-special-refused-root: skipped (no setpriv to drop to an ordinary host user)\n'
+    fi
+fi
 cred() { # [OPTION...] -- MODE ARGS...: the guest program, run with those options
     options=
     while [ "$1" != -- ]; do

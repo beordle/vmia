@@ -533,7 +533,11 @@ typedef struct {
 
 所以一个放过 socket 的 rootfs（`/run`、`/tmp` 在 rootfs 里时）每次 open 多一个 fstat。更细的门槛（按目录的 `NONLITERAL`）要解析器把它解析到的目录记录交给 `open`，留给第 8 节第 1 步：那一步本来就要让 `hostfs` 自己做按节点的解析。
 
-**挂载根写不上标志时**（没有 `ELFRUN_ROOT` 时根是宿主的 `/`，普通用户改不了它的扩展属性）：FIFO 用宿主原生的（Linux、macOS 有），socket 照样是标记文件，但在这样的挂载里 `open` 一个 socket 打开的是那个空文件而不是 `ENXIO`；`connect` 不受影响（它经 stat 认类型）。没有实例的进程（不带 `--instance` 的 macOS、Windows ARM64、macOS x86-64）FIFO 也用宿主原生的：标记 FIFO 要实例的 FIFO 才能在进程之间相通。
+**挂载根写不上标志时**（`--root /` 时根是宿主的 `/`，普通用户改不了它的扩展属性，CI 的 runner 正是这样）：根上的 `MARKERS` 只是"下面没有标记文件"的承诺，用来省掉 open 后那次 fstat；根写不上，就没有谁能做这个承诺，这个挂载里每次 `open` 都看（`KernelHostfsLower.may_record`：宿主不写任何东西地回答"这个用户能不能写这条记录"，Linux 的做法是删一个没有文件会有的属性 `user.vmia.probe`，由内核做权限检查，`ENODATA` 就是能；每个进程每个挂载问一次）。代价是上表第二行那一次 fstat，只落在根写不上的挂载里。标记文件照常建在所在目录里，所以别的 guest 用户的 FIFO、socket 仍归它，FIFO 经实例相通。
+
+退回宿主原生节点只剩两种情形：宿主文件系统根本不存扩展属性（`may_record` 是 `EOPNOTSUPP`，没有记录也就没有标记文件），或宿主拒绝写所在目录的记录（直接建在别的用户的、带粘滞位的 `/tmp` 下：`EPERM`）。这时 FIFO 用宿主原生的（Linux、macOS 有），属主是标准用户；socket 是宿主的 socket 节点，`open` 它不是 `ENXIO`，`connect` 不受影响（它经 stat 认类型）。
+
+这个缺口以前没有被看见：本机的检查以 root 跑，`/` 上早已写下 `MARKERS`；CI 的 runner 以普通用户跑，`/` 写不上，`special-*` 全部失败（宿主 6.8 内核，2026-12）。L 的 `shadow-special-refused-root` 以 root 跑时降成 nobody，用一个 root 的目录当 `--root`，在本机重现这个情形。没有实例的进程（不带 `--instance` 的 macOS、Windows ARM64、macOS x86-64）FIFO 也用宿主原生的：标记 FIFO 要实例的 FIFO 才能在进程之间相通。
 
 **验证。** `tests/linux/smoke.c` 的 `special-*`：非 root 用户在宿主目录里 `mkfifo`、`bind`，属主是它、`chmod` 生效、FIFO 传数据、socket 能连、`open` socket 是 `ENXIO`、getdents 给出 `DT_FIFO`、`DT_SOCK`，原生和 Linux worker 相同。Wine 下 smoke 也全过，但那里的 `/tmp` 是 tmpfs；Windows 宿主目录里的标记文件要 NTFS 的 EA，Wine 没有（写记录是 `EPERM`，`mknod` 因此失败），所以只编译过，没有在真的 Windows 上运行。macOS 两个 worker 只交叉编译（检查 B、G）。
 

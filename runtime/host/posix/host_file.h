@@ -95,8 +95,11 @@ void host_owner_chmod_at(int dir, const char *name, int nofollow, uint32_t mode)
 // makes them itself, lending the owner's permission bit where the host refuses a file its user owns;
 // a caged worker, which has no attribute calls (nor path calls without Landlock), has the broker
 // make them for it (host/linux/broker.c, BIO_OWNER). Return the size of what was read (0 for a write
-// or a removal), or -1 with errno.
-typedef enum { HOST_OWNER_STAT, HOST_OWNER_GET, HOST_OWNER_SET, HOST_OWNER_REMOVE } HostOwnerOp;
+// or a removal), or -1 with errno. HOST_OWNER_PROBE changes nothing: 0 when this process may write
+// the record (the host's own check, made by removing an attribute no file has, HOST_OWNER_PROBE_XATTR,
+// and the owner's lent permission as a write would lend it), or -1 with the host's errno.
+typedef enum { HOST_OWNER_STAT, HOST_OWNER_GET, HOST_OWNER_SET, HOST_OWNER_REMOVE, HOST_OWNER_PROBE } HostOwnerOp;
+#define HOST_OWNER_PROBE_XATTR "user.vmia.probe" // never written: what HOST_OWNER_PROBE removes
 typedef ssize_t (*HostOwnerBroker)(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size);
 ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size);
 // Marks the worker as seccomp-caged: its owner calls go to the owner broker (none: it keeps no
@@ -123,6 +126,10 @@ int host_owner_write_fd(int fd, const KernelOwner *record);
 // The record of `name` in `dir`, a file this process has just made and nothing knows yet: in one call
 // where the host has setxattrat, else as host_owner_write_at.
 int host_owner_write_new(int dir, const char *name, const KernelOwner *record);
+// Whether this process may write the record of `name` in `dir` (core/fs/hostfs.h, may_record),
+// writing nothing: 0, or -LINUX_EACCES or -LINUX_EPERM where the host refuses this user,
+// -LINUX_EOPNOTSUPP where it keeps no records, another negative errno. Never follows `name`.
+int host_owner_may_write_at(int dir, const char *name);
 
 // A host `struct statvfs` as Linux's statfs reports it.
 void host_statfs_to_kernel(const struct statvfs *host, KernelStatfs *out);

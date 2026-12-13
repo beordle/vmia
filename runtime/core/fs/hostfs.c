@@ -69,10 +69,25 @@ static int root_flags(KernelHostfs *hostfs) {
     return flags;
 }
 
-// Whether a marker may be below the mount's root (hostfs.h, "What it costs").
-int kernel_hostfs_markers_possible(KernelHostfs *hostfs) { return (root_flags(hostfs) & KERNEL_OWNER_DIR_MARKERS) != 0; }
+// Whether the host refuses this user the root's record (the host's own "/" for a user who does not
+// own it): then no flag of the root can promise that nothing below it is a marker (hostfs.h, "What
+// it costs"). Asked once, of the lower, without writing; a host that keeps no records at all is not
+// refusing: it has no markers.
+static int root_refuses(KernelHostfs *hostfs) {
+    int known = atomic_load_explicit(&hostfs->root_refuses, memory_order_relaxed);
+    if (known >= 0) return known;
+    int error = hostfs->lower->may_record ? hostfs->lower->may_record(hostfs->fs, hostfs->root, "") : 0;
+    known = error == -LINUX_EACCES || error == -LINUX_EPERM;
+    atomic_store_explicit(&hostfs->root_refuses, known, memory_order_relaxed);
+    return known;
+}
 
-int kernel_hostfs_nonliteral_possible(KernelHostfs *hostfs) { return root_flags(hostfs) != 0; }
+// Whether a marker may be below the mount's root (hostfs.h, "What it costs").
+int kernel_hostfs_markers_possible(KernelHostfs *hostfs) {
+    return (root_flags(hostfs) & KERNEL_OWNER_DIR_MARKERS) || root_refuses(hostfs);
+}
+
+int kernel_hostfs_nonliteral_possible(KernelHostfs *hostfs) { return root_flags(hostfs) != 0 || root_refuses(hostfs); }
 
 // The mount's root gains `flag`, and the instance's other processes learn of it. 0, or why the root
 // cannot take it.
@@ -86,8 +101,12 @@ static int root_gains(KernelHostfs *hostfs, uint32_t flag) {
     return 0;
 }
 
-// The mount's root says from now on that markers may be below it.
-static int allow_markers(KernelHostfs *hostfs) { return root_gains(hostfs, KERNEL_OWNER_DIR_MARKERS); }
+// The mount's root says from now on that markers may be below it; one whose record the host refuses
+// this user says nothing, and every open in the mount looks.
+static int allow_markers(KernelHostfs *hostfs) {
+    if (root_flags(hostfs) & KERNEL_OWNER_DIR_MARKERS) return 0;
+    return root_refuses(hostfs) ? 0 : root_gains(hostfs, KERNEL_OWNER_DIR_MARKERS);
+}
 
 // ---- Files made with their owner ------------------------------------------------------------
 
@@ -138,8 +157,9 @@ static int record_after(KernelHostfs *hostfs, KernelFsNode dir, const char *path
 }
 
 // mknod of a FIFO or socket: an empty plain file whose record says what it is, in a directory that
-// says it may hold one. A FIFO without an instance, and a FIFO or socket in a mount whose root
-// cannot say that it holds markers, is the host's own, where the host has them.
+// says it may hold one. A FIFO without an instance, and a FIFO or socket where the host keeps no
+// records, or in a directory whose record the host refuses this user (/tmp, sticky, not this
+// user's), is the host's own, where the host has them.
 static int make_marker(KernelHostfs *hostfs, KernelFsNode dir, const char *path, uint32_t mode, uint64_t device,
                        const KernelNewOwner *owner) {
     const KernelFsOps *ops = lower_ops(hostfs);
@@ -156,6 +176,8 @@ static int make_marker(KernelHostfs *hostfs, KernelFsNode dir, const char *path,
     error = parent_of(path, parent, sizeof(parent));
     // The directory first: a reader that sees the entry sees the flag (hostfs.h).
     if (!error) error = add_to_record(hostfs, dir, parent, 0, KERNEL_OWNER_DIR_NONLITERAL);
+    if (error && native && error != -LINUX_ENOENT && error != -LINUX_ENOTDIR)
+        return ops->mknod(hostfs->fs, dir, path, mode, device, owner);
     if (error) return error;
     KernelOwner record;
     new_record(hostfs, owner, mode, mode & KERNEL_S_IFMT, &record);
@@ -452,6 +474,7 @@ void kernel_hostfs_init(KernelHostfs *hostfs, const KernelHostfsLower *lower, vo
         .instance = instance,
         .block = block,
         .markers = -1,
+        .root_refuses = -1,
     };
     if (lower->attach) lower->attach(fs, hostfs);
 }

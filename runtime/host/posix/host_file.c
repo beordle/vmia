@@ -600,33 +600,37 @@ static int owner_name(int dir, const char *name, int nofollow, OwnerName *out) {
     return 0;
 }
 
+// The attribute an op is on: the record, or, for HOST_OWNER_PROBE, one that no file has, removed.
+static const char *attribute_of(HostOwnerOp op) { return op == HOST_OWNER_PROBE ? HOST_OWNER_PROBE_XATTR : KERNEL_OWNER_XATTR; }
+
 static ssize_t path_attribute(const OwnerName *file, HostOwnerOp op, void *value, size_t size) {
+    const char *attribute = attribute_of(op);
 #ifdef __APPLE__
     int options = file->nofollow ? XATTR_NOFOLLOW : 0;
-    if (op == HOST_OWNER_GET) return getxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0, options);
-    if (op == HOST_OWNER_SET) return setxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0, options);
-    return removexattr(file->path, KERNEL_OWNER_XATTR, options);
+    if (op == HOST_OWNER_GET) return getxattr(file->path, attribute, value, size, 0, options);
+    if (op == HOST_OWNER_SET) return setxattr(file->path, attribute, value, size, 0, options);
+    return removexattr(file->path, attribute, options);
 #else
     if (op == HOST_OWNER_GET)
-        return file->nofollow ? lgetxattr(file->path, KERNEL_OWNER_XATTR, value, size)
-                              : getxattr(file->path, KERNEL_OWNER_XATTR, value, size);
+        return file->nofollow ? lgetxattr(file->path, attribute, value, size) : getxattr(file->path, attribute, value, size);
     if (op == HOST_OWNER_SET)
-        return file->nofollow ? lsetxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0)
-                              : setxattr(file->path, KERNEL_OWNER_XATTR, value, size, 0);
-    return file->nofollow ? lremovexattr(file->path, KERNEL_OWNER_XATTR) : removexattr(file->path, KERNEL_OWNER_XATTR);
+        return file->nofollow ? lsetxattr(file->path, attribute, value, size, 0)
+                              : setxattr(file->path, attribute, value, size, 0);
+    return file->nofollow ? lremovexattr(file->path, attribute) : removexattr(file->path, attribute);
 #endif
 }
 
 // The attribute of open file `fd` itself; EBADF for a descriptor opened with O_PATH.
 static ssize_t fd_attribute(int fd, HostOwnerOp op, void *value, size_t size) {
+    const char *attribute = attribute_of(op);
 #ifdef __APPLE__
-    if (op == HOST_OWNER_GET) return fgetxattr(fd, KERNEL_OWNER_XATTR, value, size, 0, 0);
-    if (op == HOST_OWNER_SET) return fsetxattr(fd, KERNEL_OWNER_XATTR, value, size, 0, 0);
-    return fremovexattr(fd, KERNEL_OWNER_XATTR, 0);
+    if (op == HOST_OWNER_GET) return fgetxattr(fd, attribute, value, size, 0, 0);
+    if (op == HOST_OWNER_SET) return fsetxattr(fd, attribute, value, size, 0, 0);
+    return fremovexattr(fd, attribute, 0);
 #else
-    if (op == HOST_OWNER_GET) return fgetxattr(fd, KERNEL_OWNER_XATTR, value, size);
-    if (op == HOST_OWNER_SET) return fsetxattr(fd, KERNEL_OWNER_XATTR, value, size, 0);
-    return fremovexattr(fd, KERNEL_OWNER_XATTR);
+    if (op == HOST_OWNER_GET) return fgetxattr(fd, attribute, value, size);
+    if (op == HOST_OWNER_SET) return fsetxattr(fd, attribute, value, size, 0);
+    return fremovexattr(fd, attribute);
 #endif
 }
 
@@ -639,6 +643,34 @@ static int lend_permission(const OwnerName *file, mode_t bit, mode_t *restore) {
         return 0;
     *restore = status.st_mode & 07777;
     return !chmod(file->path, *restore | bit);
+}
+
+// HOST_OWNER_PROBE: whether a write of the record would be let, the host deciding (the attribute
+// it removes is one no file has: ENODATA is "yes"). Where the host refuses a file its user owns,
+// a write lends the owner's bit (lend_permission): that is a "yes" as well, and nothing is lent.
+static int no_such_attribute(int error) {
+#ifdef ENOATTR
+    if (error == ENOATTR) return 1;
+#endif
+    return error == ENODATA;
+}
+
+static ssize_t probe_attribute(int dir, const char *name, int nofollow) {
+    if (!strcmp(name, ".")) {
+        if (!fd_attribute(dir, HOST_OWNER_PROBE, NULL, 0) || no_such_attribute(errno)) return 0;
+        if (errno != EBADF && errno != EACCES) return -1;
+    }
+    OwnerName file;
+    if (owner_name(dir, name, nofollow, &file)) return -1;
+    if (!path_attribute(&file, HOST_OWNER_PROBE, NULL, 0) || no_such_attribute(errno)) return 0;
+    if (errno != EACCES) return -1;
+    struct stat status;
+    if ((file.nofollow ? lstat(file.path, &status) : stat(file.path, &status)) || status.st_uid != geteuid() ||
+        S_ISLNK(status.st_mode)) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
 }
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -694,6 +726,7 @@ static int setxattr_at(int dir, const char *name, const void *value, size_t size
 
 ssize_t host_owner_attribute(int dir, const char *name, int nofollow, HostOwnerOp op, void *value, size_t size) {
     int itself = !strcmp(name, ".");
+    if (op == HOST_OWNER_PROBE) return probe_attribute(dir, name, nofollow);
     if (op == HOST_OWNER_STAT) {
         if (size < sizeof(struct stat)) {
             errno = EINVAL;
@@ -820,6 +853,12 @@ int host_owner_write_fd(int fd, const KernelOwner *record) {
 }
 
 int host_owner_read_at(int dir, const char *name, KernelOwner *out) { return read_owner(dir, name, 1, out); }
+
+int host_owner_may_write_at(int dir, const char *name) {
+    if (owner_unsupported()) return -LINUX_EOPNOTSUPP;
+    if (owner_call(dir, name, 1, HOST_OWNER_PROBE, NULL, 0) >= 0) return 0;
+    return errno == ENOTSUP || errno == EOPNOTSUPP ? -LINUX_EOPNOTSUPP : -linux_errno_from_posix(errno);
+}
 
 int host_owner_write_at(int dir, const char *name, const KernelOwner *record) {
     struct stat status;

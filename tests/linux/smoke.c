@@ -4873,6 +4873,13 @@ int main(int argc, char **argv) {
         return failures != 0;
     }
     if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
+    // The FIFOs and sockets of another guest user, alone (tests/linux/run.sh, special-refused-root:
+    // a root the host refuses the worker's user).
+    if (argc == 2 && !strcmp(argv[1], "special-files")) {
+        check_special_files();
+        printf("%s\n", failures ? "FAILED" : "PASSED");
+        return failures != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "stdio")) return run_stdio();
     if (argc == 2 && !strcmp(argv[1], "fixed-image")) return run_fixed_image();
     if (argc == 3 && !strcmp(argv[1], "sigchld")) return run_sigchld_race(atoi(argv[2]));
