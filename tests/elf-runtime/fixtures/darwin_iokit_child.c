@@ -834,6 +834,40 @@ static int check_account_services(mach_port_t port) {
     return missing;
 }
 
+static int check_vp_clients(mach_port_t port) {
+    static const char *const names[] = {"AppleKeyStore", "AppleCredentialManager"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        io_service_t service = IOServiceGetMatchingService(port, IOServiceMatching(names[i]));
+        if (!service) return 1;
+        io_connect_t connection = IO_OBJECT_NULL;
+        kern_return_t status = IOServiceOpen(service, mach_task_self(), 0, &connection);
+        IOObjectRelease(service);
+        if (status != KERN_SUCCESS || !connection) return 2;
+        if (!i && IOConnectCallMethod(connection, 0, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL)
+                     != KERN_SUCCESS) return 4;
+        if (!i) {
+            uint64_t bag = (uint64_t)-3, lock_state = 0;
+            uint32_t output_count = 1;
+            if (IOConnectCallMethod(connection, 7, &bag, 1, NULL, 0,
+                                    &lock_state, &output_count, NULL, NULL) != KERN_SUCCESS ||
+                output_count != 1 || lock_state != 4) return 5;
+            bag = (uint64_t)-504;
+            output_count = 1;
+            if (IOConnectCallMethod(connection, 7, &bag, 1, NULL, 0,
+                                    &lock_state, &output_count, NULL, NULL) != kIOReturnNotFound) return 7;
+        } else {
+            const uint8_t probe[9] = {'D', 'R', 'C', 'S', 0x16, 0, 0, 2, 2};
+            uint8_t answer = 0xff;
+            size_t answer_size = sizeof(answer);
+            if (IOConnectCallMethod(connection, 0, NULL, 0, probe, sizeof(probe),
+                                    NULL, NULL, &answer, &answer_size) != KERN_SUCCESS ||
+                answer_size != 1 || answer != 0) return 6;
+        }
+        if (IOServiceClose(connection) != KERN_SUCCESS) return 3;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "framebuffer-observer")) return verify_virtual_display(argv[0], 1);
     if (argc == 3 && !strcmp(argv[1], "surface-receiver")) return surface_receiver(atoi(argv[2]));
@@ -843,6 +877,8 @@ int main(int argc, char **argv) {
         int error = check_platform_identity(main_port, 1);
         return mach_port_deallocate(mach_task_self(), main_port) || error;
     }
+    if (argc == 2 && !strcmp(argv[1], "--vp-clients"))
+        return check_vp_clients(main_port);
     if (argc == 2 && (!strcmp(argv[1], "--registry") || !strcmp(argv[1], "--account-services"))) {
         int error = check_platform_name(main_port);
         error |= check_platform_identity(main_port, 0);

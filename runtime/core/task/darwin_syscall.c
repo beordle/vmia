@@ -7529,21 +7529,20 @@ enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SUR
        IO_DIAGNOSTIC_DATA, IO_PM_ROOT_DOMAIN, IO_NVRAM, IO_POWER_SOURCE, IO_SMC,
        IO_NET_CONTROLLER, IO_NET_INTERFACE, IO_BACKLIGHT, IO_ALS, IO_VIRTIO_SOUND,
        IO_STORAGE_DEVICE, IO_MEDIA, IO_USB_CONTROLLER, IO_BLUETOOTH, IO_MEDIA_KEYS, IO_WATCHDOG, IO_CHOSEN,
-       IO_MANIFEST_PROPS, IO_LIFS, IO_APFS_CONTAINER,
+       IO_MANIFEST_PROPS, IO_LIFS, IO_APFS_CONTAINER, IO_APPLE_KEYSTORE, IO_APPLE_CREDENTIAL_MANAGER,
        IO_REGISTRY_END, IO_CLOSED_CLIENT = IO_REGISTRY_END,
        IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_KBD_CLIENT, IO_HID_KBD_OPEN_CLIENT,
        IO_HID_EVENT_POINTER_CLIENT, IO_HID_EVENT_KBD_CLIENT,
        IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT, IO_ACCELERATOR_CLIENT, IO_SMC_CLIENT,
        IO_BACKLIGHT_CLIENT, IO_VIRTIO_SOUND_CLIENT, IO_WATCHDOG_CLIENT, IO_REGISTRY_ITERATOR,
-       IO_SURFACE_CLIENT, IO_LIFS_CLIENT, IO_FRAMEBUFFER_CLIENT, IO_APFS_CLIENT };
+       IO_SURFACE_CLIENT, IO_LIFS_CLIENT, IO_FRAMEBUFFER_CLIENT, IO_APFS_CLIENT,
+       IO_APPLE_KEYSTORE_CLIENT, IO_APPLE_CREDENTIAL_MANAGER_CLIENT };
 enum { IO_SERVICE_PLANE, IO_DEVICE_TREE_PLANE, IO_POWER_PLANE, IO_PLANE_COUNT };
 
-// The main port and ordinary iterator are not registry entries. Reuse
-// their bits for entries 32 and 33 without renumbering existing masks.
-_Static_assert(IO_REGISTRY_END - IO_REGISTRY_ROOT <= 32, "registry entries fit in the iterator mask");
-#define IO_ENTRY_BIT(entry) (UINT32_C(1) << ((entry) % 32))
+_Static_assert(IO_REGISTRY_END < 64, "registry entries fit in the iterator mask");
+#define IO_ENTRY_BIT(entry) (UINT64_C(1) << (entry))
 
-static unsigned darwin_iokit_first_entry(uint32_t matches) {
+static unsigned darwin_iokit_first_entry(uint64_t matches) {
     for (unsigned i = IO_REGISTRY_ROOT; i < IO_REGISTRY_END; ++i)
         if (matches & IO_ENTRY_BIT(i)) return i;
     return 0;
@@ -7551,7 +7550,7 @@ static unsigned darwin_iokit_first_entry(uint32_t matches) {
 
 typedef struct {
     const char *path;
-    uint32_t children, parents;
+    uint64_t children, parents;
 } DarwinRegistryPlaneEntry;
 
 typedef struct {
@@ -7574,6 +7573,26 @@ static const DarwinIOProperty darwin_lifs_properties[] = {
 
 static const DarwinIOProperty darwin_io_resources_properties[] = {
     {"IOKit", "IOService", DARWIN_IO_PROPERTY_STRING, sizeof("IOService") - 1},
+};
+
+static const DarwinIOProperty darwin_vp_keystore_properties[] = {
+    {"IOClass", "AppleKeyStore", DARWIN_IO_PROPERTY_STRING, sizeof("AppleKeyStore") - 1},
+    {"IOProviderClass", "IOResources", DARWIN_IO_PROPERTY_STRING, sizeof("IOResources") - 1},
+    {"IOResourceMatch", "IOKit", DARWIN_IO_PROPERTY_STRING, sizeof("IOKit") - 1},
+    {"IOUserClientClass", "AppleKeyStoreUserClient", DARWIN_IO_PROPERTY_STRING,
+     sizeof("AppleKeyStoreUserClient") - 1},
+    {"CFBundleIdentifier", "com.apple.driver.AppleVPKeyStore", DARWIN_IO_PROPERTY_STRING,
+     sizeof("com.apple.driver.AppleVPKeyStore") - 1},
+};
+
+static const DarwinIOProperty darwin_vp_credential_properties[] = {
+    {"IOClass", "AppleCredentialManager", DARWIN_IO_PROPERTY_STRING,
+     sizeof("AppleCredentialManager") - 1},
+    {"IOProviderClass", "IOResources", DARWIN_IO_PROPERTY_STRING, sizeof("IOResources") - 1},
+    {"IOUserClientClass", "AppleCredentialManagerUserClient", DARWIN_IO_PROPERTY_STRING,
+     sizeof("AppleCredentialManagerUserClient") - 1},
+    {"CFBundleIdentifier", "com.apple.driver.AppleVPCredentialManager", DARWIN_IO_PROPERTY_STRING,
+     sizeof("com.apple.driver.AppleVPCredentialManager") - 1},
 };
 
 static const uint32_t darwin_io_canvas_width = DARWIN_FRAMEBUFFER_WIDTH;
@@ -7717,90 +7736,104 @@ static const DarwinIOProperty darwin_io_accelerator_properties[] = {
 // This describes the VMIA registry. Driver objects and per-host presentation are separate.
 static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_REGISTRY_ROOT] = {.name = "Root", .class = "IORegistryEntry",
-                          .planes = {{.children = 1u << IO_PLATFORM}, {.children = 1u << IO_PLATFORM}}},
+                          .planes = {{.children = IO_ENTRY_BIT(IO_PLATFORM)}, {.children = IO_ENTRY_BIT(IO_PLATFORM)}}},
     [IO_PLATFORM] = {
         .name = "VMIA", .class = "IOPlatformExpertDevice",
         .planes = {{"IOService:/",
-                    (1u << IO_RESOURCES) | (1u << IO_ARM_IO) | (1u << IO_POINTER) | (1u << IO_KEYBOARD) |
-                    (1u << IO_ACCELERATOR) | (1u << IO_PM_ROOT_DOMAIN) | (1u << IO_NVRAM) |
-                    (1u << IO_SMC) | (1u << IO_NET_CONTROLLER) | (1u << IO_ALS) | (1u << IO_VIRTIO_SOUND) |
-                    (1u << IO_STORAGE_DEVICE) | (1u << IO_USB_CONTROLLER) | (1u << IO_BLUETOOTH) | (1u << IO_MEDIA_KEYS) | (1u << IO_WATCHDOG),
-                    1u << IO_REGISTRY_ROOT},
-                   {"IODeviceTree:/", (1u << IO_ARM_IO) | (1u << IO_NVRAM) | (1u << IO_CHOSEN), 1u << IO_REGISTRY_ROOT}},
+                    IO_ENTRY_BIT(IO_RESOURCES) | IO_ENTRY_BIT(IO_ARM_IO) | IO_ENTRY_BIT(IO_POINTER) | IO_ENTRY_BIT(IO_KEYBOARD) |
+                    IO_ENTRY_BIT(IO_ACCELERATOR) | IO_ENTRY_BIT(IO_PM_ROOT_DOMAIN) | IO_ENTRY_BIT(IO_NVRAM) |
+                    IO_ENTRY_BIT(IO_SMC) | IO_ENTRY_BIT(IO_NET_CONTROLLER) | IO_ENTRY_BIT(IO_ALS) | IO_ENTRY_BIT(IO_VIRTIO_SOUND) |
+                    IO_ENTRY_BIT(IO_STORAGE_DEVICE) | IO_ENTRY_BIT(IO_USB_CONTROLLER) | IO_ENTRY_BIT(IO_BLUETOOTH) | IO_ENTRY_BIT(IO_MEDIA_KEYS) | IO_ENTRY_BIT(IO_WATCHDOG),
+                    IO_ENTRY_BIT(IO_REGISTRY_ROOT)},
+                   {"IODeviceTree:/", IO_ENTRY_BIT(IO_ARM_IO) | IO_ENTRY_BIT(IO_NVRAM) | IO_ENTRY_BIT(IO_CHOSEN), IO_ENTRY_BIT(IO_REGISTRY_ROOT)}},
         .properties_fn = darwin_device_platform_properties,
     },
     [IO_RESOURCES] = {
         .name = "IOResources", .class = "IOResources",
-        .planes = {{"IOService:/IOResources", (1u << IO_SURFACE_ROOT) | (1u << IO_HID_SYSTEM) | (1u << IO_LIFS), 1u << IO_PLATFORM}},
+        .planes = {{"IOService:/IOResources", IO_ENTRY_BIT(IO_SURFACE_ROOT) | IO_ENTRY_BIT(IO_HID_SYSTEM) |
+                    IO_ENTRY_BIT(IO_LIFS) | IO_ENTRY_BIT(IO_APPLE_KEYSTORE) |
+                    IO_ENTRY_BIT(IO_APPLE_CREDENTIAL_MANAGER), IO_ENTRY_BIT(IO_PLATFORM)}},
         .properties = darwin_io_resources_properties,
         .property_count = sizeof(darwin_io_resources_properties) / sizeof(DarwinIOProperty),
     },
     [IO_LIFS] = {
         .name = "com_apple_filesystems_lifs", .class = "com_apple_filesystems_lifs",
-        .planes = {{"IOService:/IOResources/com_apple_filesystems_lifs", 0, 1u << IO_RESOURCES}},
+        .planes = {{"IOService:/IOResources/com_apple_filesystems_lifs", 0, IO_ENTRY_BIT(IO_RESOURCES)}},
         .properties = darwin_lifs_properties,
         .property_count = sizeof(darwin_lifs_properties) / sizeof(darwin_lifs_properties[0]),
     },
+    [IO_APPLE_KEYSTORE] = {
+        .name = "AppleKeyStore", .class = "AppleKeyStore",
+        .planes = {{"IOService:/IOResources/AppleKeyStore", 0, IO_ENTRY_BIT(IO_RESOURCES)}},
+        .properties = darwin_vp_keystore_properties,
+        .property_count = sizeof(darwin_vp_keystore_properties) / sizeof(darwin_vp_keystore_properties[0]),
+    },
+    [IO_APPLE_CREDENTIAL_MANAGER] = {
+        .name = "AppleCredentialManager", .class = "AppleCredentialManager",
+        .planes = {{"IOService:/IOResources/AppleCredentialManager", 0, IO_ENTRY_BIT(IO_RESOURCES)}},
+        .properties = darwin_vp_credential_properties,
+        .property_count = sizeof(darwin_vp_credential_properties) / sizeof(darwin_vp_credential_properties[0]),
+    },
     [IO_SURFACE_ROOT] = {
         .name = "IOSurfaceRoot", .class = "IOSurfaceRoot",
-        .planes = {{"IOService:/IOResources/IOSurfaceRoot", 0, 1u << IO_RESOURCES}},
+        .planes = {{"IOService:/IOResources/IOSurfaceRoot", 0, IO_ENTRY_BIT(IO_RESOURCES)}},
     },
     [IO_ARM_IO] = {
         .name = "arm-io", .class = "IOPlatformDevice",
-        .planes = {{"IOService:/arm-io", 1u << IO_DISPLAY_CONTROLLER, 1u << IO_PLATFORM},
-                   {"IODeviceTree:/arm-io", (1u << IO_DISPLAY_CONTROLLER) | (1u << IO_SMC) | (1u << IO_BACKLIGHT) | (1u << IO_WATCHDOG), 1u << IO_PLATFORM}},
+        .planes = {{"IOService:/arm-io", IO_ENTRY_BIT(IO_DISPLAY_CONTROLLER), IO_ENTRY_BIT(IO_PLATFORM)},
+                   {"IODeviceTree:/arm-io", IO_ENTRY_BIT(IO_DISPLAY_CONTROLLER) | IO_ENTRY_BIT(IO_SMC) | IO_ENTRY_BIT(IO_BACKLIGHT) | IO_ENTRY_BIT(IO_WATCHDOG), IO_ENTRY_BIT(IO_PLATFORM)}},
     },
     [IO_DISPLAY_CONTROLLER] = {
         .name = "display", .class = "IOPlatformDevice",
-        .planes = {{"IOService:/arm-io/display", (1u << IO_FRAMEBUFFER) | (1u << IO_BACKLIGHT), 1u << IO_ARM_IO},
-                   {"IODeviceTree:/arm-io/display", 0, 1u << IO_ARM_IO}},
+        .planes = {{"IOService:/arm-io/display", IO_ENTRY_BIT(IO_FRAMEBUFFER) | IO_ENTRY_BIT(IO_BACKLIGHT), IO_ENTRY_BIT(IO_ARM_IO)},
+                   {"IODeviceTree:/arm-io/display", 0, IO_ENTRY_BIT(IO_ARM_IO)}},
         .properties = darwin_io_display_properties,
         .property_count = sizeof(darwin_io_display_properties) / sizeof(DarwinIOProperty),
     },
     [IO_FRAMEBUFFER] = {
         .name = "VMIAFramebuffer", .class = "VMIAFramebuffer", .superclass = "IOMobileFramebuffer",
-        .planes = {{"IOService:/arm-io/display/VMIAFramebuffer", 0, 1u << IO_DISPLAY_CONTROLLER}},
+        .planes = {{"IOService:/arm-io/display/VMIAFramebuffer", 0, IO_ENTRY_BIT(IO_DISPLAY_CONTROLLER)}},
         .properties = darwin_io_framebuffer_properties,
         .property_count = sizeof(darwin_io_framebuffer_properties) / sizeof(DarwinIOProperty),
     },
     [IO_POINTER] = {
         .name = "VMIAAbsolutePointer", .class = "VMIAAbsolutePointer", .superclass = "IOHIDDevice",
-        .planes = {{"IOService:/VMIAAbsolutePointer", 0, 1u << IO_PLATFORM}},
+        .planes = {{"IOService:/VMIAAbsolutePointer", 0, IO_ENTRY_BIT(IO_PLATFORM)}},
         .properties = darwin_io_pointer_properties,
         .property_count = sizeof(darwin_io_pointer_properties) / sizeof(DarwinIOProperty),
     },
     [IO_KEYBOARD] = {
         .name = "VMIAKeyboard", .class = "VMIAKeyboard", .superclass = "IOHIDDevice",
-        .planes = {{"IOService:/VMIAKeyboard", 0, 1u << IO_PLATFORM}},
+        .planes = {{"IOService:/VMIAKeyboard", 0, IO_ENTRY_BIT(IO_PLATFORM)}},
         .properties = darwin_io_keyboard_properties,
         .property_count = sizeof(darwin_io_keyboard_properties) / sizeof(DarwinIOProperty),
     },
     [IO_HID_SYSTEM] = {
         .name = "IOHIDSystem", .class = "IOHIDSystem",
-        .planes = {{"IOService:/IOResources/IOHIDSystem", 0, 1u << IO_RESOURCES}},
+        .planes = {{"IOService:/IOResources/IOHIDSystem", 0, IO_ENTRY_BIT(IO_RESOURCES)}},
     },
     [IO_ACCELERATOR] = {
         .name = "IOAccelVMIA", .class = "IOAccelVMIA", .superclass = "IOAccelerator",
-        .planes = {{"IOService:/IOAccelerator", 0, 1u << IO_PLATFORM}},
+        .planes = {{"IOService:/IOAccelerator", 0, IO_ENTRY_BIT(IO_PLATFORM)}},
         .properties = darwin_io_accelerator_properties,
         .property_count = sizeof(darwin_io_accelerator_properties) / sizeof(DarwinIOProperty),
     },
     [IO_DIAGNOSTIC_DATA] = {
         .name = "AppleDiagnosticDataAccessReadOnly", .class = "AppleDiagnosticDataAccessReadOnly",
-        .planes = {{"IOService:/AppleDiagnosticDataAccessReadOnly", 0, 1u << IO_PLATFORM}},
+        .planes = {{"IOService:/AppleDiagnosticDataAccessReadOnly", 0, IO_ENTRY_BIT(IO_PLATFORM)}},
     },
     [IO_PM_ROOT_DOMAIN] = {
         .name = "IOPMrootDomain", .class = "IOPMrootDomain", .superclass = "IOService",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/IOPMrootDomain", 1u << IO_POWER_SOURCE, 1u << IO_PLATFORM},
-            [IO_POWER_PLANE] = {"IOPower:/IOPowerConnection/IOPMrootDomain", 1u << IO_POWER_SOURCE, 1u << IO_PLATFORM},
+            [IO_SERVICE_PLANE] = {"IOService:/IOPMrootDomain", IO_ENTRY_BIT(IO_POWER_SOURCE), IO_ENTRY_BIT(IO_PLATFORM)},
+            [IO_POWER_PLANE] = {"IOPower:/IOPowerConnection/IOPMrootDomain", IO_ENTRY_BIT(IO_POWER_SOURCE), IO_ENTRY_BIT(IO_PLATFORM)},
         },
     },
     [IO_NVRAM] = {
         .name = "options", .class = "IODTNVRAM", .superclass = "IONVRAMController",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/options", 0, 1u << IO_PLATFORM},
-            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/options", 0, 1u << IO_PLATFORM},
+            [IO_SERVICE_PLANE] = {"IOService:/options", 0, IO_ENTRY_BIT(IO_PLATFORM)},
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/options", 0, IO_ENTRY_BIT(IO_PLATFORM)},
         },
         .properties_fn = darwin_device_nvram_properties,
         .find_property_fn = darwin_device_nvram_get,
@@ -7809,8 +7842,8 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_POWER_SOURCE] = {
         .name = "AppleSmartBattery", .class = "AppleSmartBattery", .superclass = "IOPMPowerSource",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/IOPMrootDomain/AppleSmartBattery", 0, 1u << IO_PM_ROOT_DOMAIN},
-            [IO_POWER_PLANE] = {"IOPower:/IOPowerConnection/IOPMrootDomain/AppleSmartBattery", 0, 1u << IO_PM_ROOT_DOMAIN},
+            [IO_SERVICE_PLANE] = {"IOService:/IOPMrootDomain/AppleSmartBattery", 0, IO_ENTRY_BIT(IO_PM_ROOT_DOMAIN)},
+            [IO_POWER_PLANE] = {"IOPower:/IOPowerConnection/IOPMrootDomain/AppleSmartBattery", 0, IO_ENTRY_BIT(IO_PM_ROOT_DOMAIN)},
         },
         .properties_fn = darwin_device_power_source_properties,
         .conforms_fn = darwin_device_power_source_conforms,
@@ -7818,8 +7851,8 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_SMC] = {
         .name = "AppleSMC", .class = "AppleSMC", .superclass = "AppleSMCKeys",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/AppleSMC", 0, 1u << IO_PLATFORM},
-            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/arm-io/smc", 0, 1u << IO_ARM_IO},
+            [IO_SERVICE_PLANE] = {"IOService:/AppleSMC", 0, IO_ENTRY_BIT(IO_PLATFORM)},
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/arm-io/smc", 0, IO_ENTRY_BIT(IO_ARM_IO)},
         },
         .properties_fn = darwin_device_smc_properties,
         .conforms_fn = darwin_device_smc_conforms,
@@ -7827,7 +7860,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_NET_CONTROLLER] = {
         .name = "VMIAEthernet", .class = "VMIAEthernetController", .superclass = "IOEthernetController",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIAEthernet", 1u << IO_NET_INTERFACE, 1u << IO_PLATFORM},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAEthernet", IO_ENTRY_BIT(IO_NET_INTERFACE), IO_ENTRY_BIT(IO_PLATFORM)},
         },
         .properties_fn = darwin_device_net_controller_properties,
         .conforms_fn = darwin_device_net_controller_conforms,
@@ -7835,7 +7868,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_NET_INTERFACE] = {
         .name = "en0", .class = "IOEthernetInterface", .superclass = "IONetworkInterface",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIAEthernet/en0", 0, 1u << IO_NET_CONTROLLER},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAEthernet/en0", 0, IO_ENTRY_BIT(IO_NET_CONTROLLER)},
         },
         .properties_fn = darwin_device_net_interface_properties,
         .conforms_fn = darwin_device_net_interface_conforms,
@@ -7843,8 +7876,8 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_BACKLIGHT] = {
         .name = "AppleARMBacklight", .class = "AppleARMBacklight", .superclass = "IODisplayParameterHandler",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/arm-io/display/AppleARMBacklight", 0, 1u << IO_DISPLAY_CONTROLLER},
-            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/arm-io/backlight", 0, 1u << IO_ARM_IO},
+            [IO_SERVICE_PLANE] = {"IOService:/arm-io/display/AppleARMBacklight", 0, IO_ENTRY_BIT(IO_DISPLAY_CONTROLLER)},
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/arm-io/backlight", 0, IO_ENTRY_BIT(IO_ARM_IO)},
         },
         .properties_fn = darwin_device_backlight_properties,
         .find_property_fn = darwin_device_backlight_get,
@@ -7853,7 +7886,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_ALS] = {
         .name = "VMIAAmbientLightSensor", .class = "VMIAAmbientLightSensor", .superclass = "IOHIDDevice",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIAAmbientLightSensor", 0, 1u << IO_PLATFORM},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAAmbientLightSensor", 0, IO_ENTRY_BIT(IO_PLATFORM)},
         },
         .properties_fn = darwin_device_als_properties,
         .conforms_fn = darwin_device_als_conforms,
@@ -7861,7 +7894,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_VIRTIO_SOUND] = {
         .name = "AppleVirtIOSound", .class = "AppleVirtIOSound", .superclass = "IOService",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/AppleVirtIOSound", 0, 1u << IO_PLATFORM},
+            [IO_SERVICE_PLANE] = {"IOService:/AppleVirtIOSound", 0, IO_ENTRY_BIT(IO_PLATFORM)},
         },
         .properties_fn = darwin_device_virtio_sound_properties,
         .conforms_fn = darwin_device_virtio_sound_conforms,
@@ -7869,8 +7902,8 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_WATCHDOG] = {
         .name = "IOWatchdog", .class = "IOWatchdog", .superclass = "IOService",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/IOWatchdog", 0, 1u << IO_PLATFORM},
-            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/arm-io/wdt", 0, 1u << IO_ARM_IO},
+            [IO_SERVICE_PLANE] = {"IOService:/IOWatchdog", 0, IO_ENTRY_BIT(IO_PLATFORM)},
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/arm-io/wdt", 0, IO_ENTRY_BIT(IO_ARM_IO)},
         },
         .properties_fn = darwin_device_watchdog_properties,
         .conforms_fn = darwin_device_watchdog_conforms,
@@ -7878,7 +7911,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_CHOSEN] = {
         .name = "chosen", .class = "IOService", .superclass = "IORegistryEntry",
         .planes = {
-            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/chosen", 1u << IO_MANIFEST_PROPS, 1u << IO_PLATFORM},
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/chosen", IO_ENTRY_BIT(IO_MANIFEST_PROPS), IO_ENTRY_BIT(IO_PLATFORM)},
         },
         .properties_fn = darwin_device_chosen_properties,
         .conforms_fn = darwin_device_chosen_conforms,
@@ -7886,7 +7919,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_MANIFEST_PROPS] = {
         .name = "manifest-properties", .class = "IOService", .superclass = "IORegistryEntry",
         .planes = {
-            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/chosen/manifest-properties", 0, 1u << IO_CHOSEN},
+            [IO_DEVICE_TREE_PLANE] = {"IODeviceTree:/chosen/manifest-properties", 0, IO_ENTRY_BIT(IO_CHOSEN)},
         },
         .properties_fn = darwin_device_manifest_properties,
         .conforms_fn = darwin_device_chosen_conforms,
@@ -7894,7 +7927,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_STORAGE_DEVICE] = {
         .name = "VMIAVirtIOBlock", .class = "VMIAVirtIOBlock", .superclass = "IOBlockStorageDevice",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock", IO_ENTRY_BIT(IO_APFS_CONTAINER), 1u << IO_PLATFORM},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock", IO_ENTRY_BIT(IO_APFS_CONTAINER), IO_ENTRY_BIT(IO_PLATFORM)},
         },
         .properties_fn = darwin_device_storage_device_properties,
         .conforms_fn = darwin_device_storage_device_conforms,
@@ -7902,7 +7935,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_APFS_CONTAINER] = {
         .name = "AppleAPFSContainer", .class = "AppleAPFSContainer", .superclass = "IOService",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock/AppleAPFSContainer", 1u << IO_MEDIA, 1u << IO_STORAGE_DEVICE},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock/AppleAPFSContainer", IO_ENTRY_BIT(IO_MEDIA), IO_ENTRY_BIT(IO_STORAGE_DEVICE)},
         },
     },
     [IO_MEDIA] = {
@@ -7916,7 +7949,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_USB_CONTROLLER] = {
         .name = "VMIAUSBHostController", .class = "VMIAUSBHostController", .superclass = "IOUSBHostController",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIAUSBHostController", 0, 1u << IO_PLATFORM},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAUSBHostController", 0, IO_ENTRY_BIT(IO_PLATFORM)},
         },
         .properties_fn = darwin_device_usb_controller_properties,
         .conforms_fn = darwin_device_usb_controller_conforms,
@@ -7924,7 +7957,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_BLUETOOTH] = {
         .name = "VMIABluetoothHCI", .class = "VMIABluetoothHCI", .superclass = "IOBluetoothHCIController",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIABluetoothHCI", 0, 1u << IO_PLATFORM},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIABluetoothHCI", 0, IO_ENTRY_BIT(IO_PLATFORM)},
         },
         .properties_fn = darwin_device_bluetooth_properties,
         .conforms_fn = darwin_device_bluetooth_conforms,
@@ -7932,7 +7965,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_MEDIA_KEYS] = {
         .name = "VMIAConsumerHID", .class = "VMIAConsumerHID", .superclass = "IOHIDDevice",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIAConsumerHID", 0, 1u << IO_PLATFORM},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAConsumerHID", 0, IO_ENTRY_BIT(IO_PLATFORM)},
         },
         .properties_fn = darwin_device_consumer_hid_properties,
         .conforms_fn = darwin_device_consumer_hid_conforms,
@@ -7976,16 +8009,16 @@ static const DarwinIOProperty *darwin_iokit_find_property(const KernelDarwinDevi
 
 enum { IO_WALK_RECURSIVE = 1, IO_WALK_PARENTS = 2 };
 
-// The registry is immutable and fits in a 32-bit mask. Replaying the
+// The registry is immutable and fits in a 64-bit mask. Replaying the
 // depth-first walk avoids storing pointers or a traversal stack in a port.
 // For a registry iterator iokit_matches describes the start, plane and
 // flags. iokit_remaining excludes each entry after a successful reply.
 static unsigned darwin_iokit_walk(unsigned start, unsigned plane, unsigned flags,
-                                  uint32_t remaining, uint32_t *seen) {
+                                  uint64_t remaining, uint64_t *seen) {
     const DarwinRegistryPlaneEntry *location = &darwin_io_registry[start].planes[plane];
-    uint32_t links = flags & IO_WALK_PARENTS ? location->parents : location->children;
+    uint64_t links = flags & IO_WALK_PARENTS ? location->parents : location->children;
     for (unsigned i = IO_REGISTRY_ROOT; i < IO_REGISTRY_END; ++i) {
-        uint32_t bit = IO_ENTRY_BIT(i);
+        uint64_t bit = IO_ENTRY_BIT(i);
         if (!(links & bit) || (*seen & bit)) continue;
         *seen |= bit;
         if (remaining & bit) return i;
@@ -8004,7 +8037,7 @@ static const DarwinIOProperty *darwin_iokit_search_property(const KernelDarwinDe
     const DarwinIOProperty *property = darwin_iokit_find_property(dev, object, key, storage);
     if (property || !(options & IO_WALK_RECURSIVE) || plane < 0) return property;
     const DarwinRegistryPlaneEntry *location = &entry->planes[plane];
-    uint32_t links = options & IO_WALK_PARENTS ? location->parents : location->children;
+    uint64_t links = options & IO_WALK_PARENTS ? location->parents : location->children;
     for (unsigned index = IO_REGISTRY_ROOT; index < IO_REGISTRY_END; ++index) {
         if (!(links & IO_ENTRY_BIT(index))) continue;
         property = darwin_iokit_search_property(dev, index, key, plane, options, storage);
@@ -8028,7 +8061,7 @@ static int darwin_iokit_reply(const GuestMemory *memory, uint64_t address, uint3
                               DarwinMachHeader header, uint32_t status, const void *data, size_t size);
 
 static int darwin_iokit_port_reply(KernelTask *task, const DarwinHost *darwin, uint64_t address, uint32_t capacity,
-                                  DarwinMachHeader header, unsigned object, uint32_t matches) {
+                                  DarwinMachHeader header, unsigned object, uint64_t matches) {
     if (capacity < sizeof(DarwinMachPortReply)) return 0x10004004; // MACH_RCV_TOO_LARGE
     DarwinAbiState *state = &task->process->darwin;
     if (object == IO_ACCELERATOR && darwin && darwin->iokit_accelerator_enabled &&
@@ -8072,7 +8105,7 @@ static int darwin_iokit_port_reply(KernelTask *task, const DarwinHost *darwin, u
         port->kind = DARWIN_PORT_IOKIT;
         port->iokit_object = (uint16_t)object;
         port->iokit_matches = matches;
-        port->iokit_remaining = object == IO_REGISTRY_ITERATOR ? UINT32_MAX : matches;
+        port->iokit_remaining = object == IO_REGISTRY_ITERATOR ? UINT64_MAX : matches;
     }
     if (port->send_refs == UINT16_MAX) return DARWIN_KERN_NO_SPACE;
     int result = darwin_port_reply(task->process->memory, address, header.local_port, port->name, header.id);
@@ -8190,7 +8223,8 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
                ((object != IO_SURFACE_ROOT && object != IO_FRAMEBUFFER && object != IO_PM_ROOT_DOMAIN &&
                  object != IO_ACCELERATOR && object != IO_SMC &&
                  object != IO_BACKLIGHT && object != IO_VIRTIO_SOUND && object != IO_LIFS &&
-                 object != IO_APFS_CONTAINER) || request.type)) {
+                 object != IO_APFS_CONTAINER && object != IO_APPLE_KEYSTORE &&
+                 object != IO_APPLE_CREDENTIAL_MANAGER) || request.type)) {
         status = DARWIN_IO_RETURN_UNSUPPORTED;
     } else if ((object == IO_POINTER || object == IO_KEYBOARD) &&
                kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
@@ -8247,6 +8281,14 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
             "AppleAPFSUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
         };
         static const char *const apfs_services[] = {"AppleAPFSContainer", "IOService", NULL};
+        static const char *const aks_classes[] = {
+            "AppleKeyStoreUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
+        };
+        static const char *const aks_services[] = {"AppleKeyStore", "IOService", NULL};
+        static const char *const acm_classes[] = {
+            "AppleCredentialManagerUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
+        };
+        static const char *const acm_services[] = {"AppleCredentialManager", "IOService", NULL};
         DarwinSandboxIOClient client = {client_classes, service_classes};
         if (object == IO_APFS_CONTAINER) client = (DarwinSandboxIOClient){apfs_classes, apfs_services};
         if (object == IO_LIFS) client = (DarwinSandboxIOClient){lifs_classes, lifs_services};
@@ -8260,6 +8302,8 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
         if (object == IO_BACKLIGHT) client = (DarwinSandboxIOClient){bl_classes, bl_services};
         if (object == IO_VIRTIO_SOUND) client = (DarwinSandboxIOClient){vsnd_classes, vsnd_services};
         if (object == IO_WATCHDOG) client = (DarwinSandboxIOClient){wdt_classes, wdt_services};
+        if (object == IO_APPLE_KEYSTORE) client = (DarwinSandboxIOClient){aks_classes, aks_services};
+        if (object == IO_APPLE_CREDENTIAL_MANAGER) client = (DarwinSandboxIOClient){acm_classes, acm_services};
         if (kernel_ptable_darwin_sandbox_iokit_open(kernel_cred_table(task->process), task->process->pid, &client))
             status = DARWIN_IO_RETURN_NOT_PERMITTED;
     }
@@ -8291,6 +8335,8 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
     if (object == IO_VIRTIO_SOUND) port->iokit_object = IO_VIRTIO_SOUND_CLIENT;
     if (object == IO_LIFS) port->iokit_object = IO_LIFS_CLIENT;
     if (object == IO_APFS_CONTAINER) port->iokit_object = IO_APFS_CLIENT;
+    if (object == IO_APPLE_KEYSTORE) port->iokit_object = IO_APPLE_KEYSTORE_CLIENT;
+    if (object == IO_APPLE_CREDENTIAL_MANAGER) port->iokit_object = IO_APPLE_CREDENTIAL_MANAGER_CLIENT;
     if (object == IO_WATCHDOG) port->iokit_object = IO_WATCHDOG_CLIENT;
     if (object == IO_ACCELERATOR) port->iokit_object = IO_ACCELERATOR_CLIENT;
     port->send_refs = 1;
@@ -9131,8 +9177,8 @@ static int darwin_iokit_property_rpc(KernelTask *task, uint64_t address, uint32_
     return DARWIN_KERN_INVALID_ADDRESS;
 }
 
-static uint32_t darwin_iokit_select(KernelTask *task, const DarwinIOSelector *match) {
-    uint32_t matches = 0;
+static uint64_t darwin_iokit_select(KernelTask *task, const DarwinIOSelector *match) {
+    uint64_t matches = 0;
     if (match->unmatched) return 0;
     const KernelDarwinDevices *devices = task->process->instance ? task->process->instance->darwin_devices : NULL;
     if (*match->property_exists && kernel_ptable_darwin_sandbox_iokit_property(
@@ -9179,9 +9225,9 @@ static uint32_t darwin_iokit_select(KernelTask *task, const DarwinIOSelector *ma
 
 // IOParentMatch is a strict ancestor test in the service plane. A provider
 // may be several levels up, and a service can have more than one parent.
-static int darwin_iokit_has_parent(unsigned object, uint32_t providers) {
-    uint32_t seen = IO_ENTRY_BIT(object);
-    uint32_t pending = darwin_io_registry[object].planes[IO_SERVICE_PLANE].parents;
+static int darwin_iokit_has_parent(unsigned object, uint64_t providers) {
+    uint64_t seen = IO_ENTRY_BIT(object);
+    uint64_t pending = darwin_io_registry[object].planes[IO_SERVICE_PLANE].parents;
     while (pending & ~seen) {
         unsigned parent = darwin_iokit_first_entry(pending & ~seen);
         if (!parent) break;
@@ -9215,12 +9261,12 @@ static void darwin_iokit_record_miss(DarwinAbiState *state, const char *provider
 }
 
 static int darwin_iokit_matching_entries(KernelTask *task, const uint8_t *bytes, uint32_t length,
-                                         int flat_properties, uint32_t *matches) {
+                                         int flat_properties, uint64_t *matches) {
     DarwinIOMatch match;
     if (!darwin_iokit_match(bytes, length, &match, flat_properties)) return 0;
     *matches = darwin_iokit_select(task, &match.service);
     if (*matches && match.parent.present) {
-        uint32_t providers = darwin_iokit_select(task, &match.parent);
+        uint64_t providers = darwin_iokit_select(task, &match.parent);
         for (unsigned object = IO_PLATFORM; object < IO_REGISTRY_END; ++object) {
             if ((*matches & IO_ENTRY_BIT(object)) && !darwin_iokit_has_parent(object, providers))
                 *matches &= ~IO_ENTRY_BIT(object);
@@ -9260,7 +9306,7 @@ static int darwin_iokit_matching_notification(KernelTask *task, uint64_t address
     memcpy(&refs, args + 4 + padded, sizeof(refs));
     if (refs > 8 || size - padded - 8 != refs * sizeof(uint64_t)) return DARWIN_KERN_INVALID_ARGUMENT;
 
-    uint32_t matches = 0;
+    uint64_t matches = 0;
     const int is_terminate = !strcmp(kind, "IOServiceTerminate") || !strcmp(kind, "IOServiceWillTerminate");
     if ((!is_terminate && strcmp(kind, "IOServiceFirstMatch") && strcmp(kind, "IOServiceMatched") &&
          strcmp(kind, "IOServicePublish") && strcmp(kind, "IOServiceFirstPublish")) ||
@@ -9667,6 +9713,60 @@ static int darwin_apfs_client_rpc(KernelTask *task, DarwinPort *port, uint64_t a
     return darwin_iokit_reply(memory, address, capacity, header, 0, reply, sizeof(reply));
 }
 
+static int darwin_vp_client_rpc(KernelTask *task, DarwinPort *port, uint64_t address, uint32_t capacity,
+                                DarwinMachHeader header, uint32_t id, const uint8_t *args, size_t size) {
+    const GuestMemory *memory = task->process->memory;
+    if (id == DARWIN_IO_SERVICE_CLOSE && !size) {
+        int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
+        if (!result) port->iokit_object = IO_CLOSED_CLIENT;
+        return result;
+    }
+    if (id != DARWIN_IO_CONNECT_METHOD)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+    DarwinIOMethod method;
+    if (!darwin_iokit_method(args, size, &method))
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    DarwinVPCall *call = &task->process->darwin.vp_calls[port->iokit_object == IO_APPLE_CREDENTIAL_MANAGER_CLIENT];
+    ++call->count;
+    call->selector = method.selector;
+    call->scalar_count = method.scalar_count;
+    call->input_size = method.input_size;
+    call->output_scalars = method.output_scalars;
+    call->output_size = method.output_size;
+    call->command = port->iokit_object == IO_APPLE_CREDENTIAL_MANAGER_CLIENT && method.input_size >= 8 ?
+                    method.input[4] : 0;
+    call->first_scalar = 0;
+    if (port->iokit_object == IO_APPLE_KEYSTORE_CLIENT && method.scalar_count)
+        memcpy(&call->first_scalar, method.scalars, sizeof(call->first_scalar));
+    call->status = DARWIN_IO_RETURN_UNSUPPORTED;
+    if (port->iokit_object == IO_APPLE_KEYSTORE_CLIENT && method.selector == 0 &&
+        !method.scalar_count && !method.input_size && !method.output_scalars && !method.output_size) {
+        const uint32_t empty[4] = {0};
+        call->status = 0;
+        return darwin_iokit_reply(memory, address, capacity, header, 0, empty, sizeof(empty));
+    }
+    if (port->iokit_object == IO_APPLE_KEYSTORE_CLIENT && method.selector == 7 &&
+        method.scalar_count == 1 && !method.input_size && method.output_scalars == 1 && !method.output_size) {
+        if ((int32_t)call->first_scalar < -3) {
+            call->status = DARWIN_IO_RETURN_NOT_FOUND;
+            return darwin_iokit_reply(memory, address, capacity, header, call->status, NULL, 0);
+        }
+        if (call->first_scalar != (uint64_t)-3 && call->first_scalar != 0)
+            return darwin_iokit_reply(memory, address, capacity, header, call->status, NULL, 0);
+        const struct { uint32_t bytes, scalars; uint64_t state, ool_bytes; } reply = {0, 1, 4, 0};
+        call->status = 0;
+        return darwin_iokit_reply(memory, address, capacity, header, 0, &reply, sizeof(reply));
+    }
+    if (port->iokit_object == IO_APPLE_CREDENTIAL_MANAGER_CLIENT && method.selector == 0 &&
+        !method.scalar_count && method.input_size == 9 && !method.output_scalars && method.output_size >= 1 &&
+        !memcmp(method.input, "DRCS", 4) && method.input[4] == 0x16) {
+        const uint32_t reply[5] = {1}; // One zero feature byte, no scalar or out-of-line output.
+        call->status = 0;
+        return darwin_iokit_reply(memory, address, capacity, header, 0, reply, sizeof(reply));
+    }
+    return darwin_iokit_reply(memory, address, capacity, header, call->status, NULL, 0);
+}
+
 // LiveFS selects a domain before registering the daemon's receive port.
 // Only the default domain exists in the guest. The virtual root is already
 // mounted, so there are no filesystem requests to enqueue on this endpoint.
@@ -9876,6 +9976,8 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
         return DARWIN_KERN_INVALID_ARGUMENT;
     if (object == IO_APFS_CLIENT)
         return darwin_apfs_client_rpc(task, port, address, capacity, header, id, args, arg_size);
+    if (object == IO_APPLE_KEYSTORE_CLIENT || object == IO_APPLE_CREDENTIAL_MANAGER_CLIENT)
+        return darwin_vp_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     if (object == IO_SURFACE_CLIENT || object == IO_CLOSED_CLIENT)
         return darwin_surface_client_rpc(task, darwin, port, address, capacity, header, id, args, arg_size);
     if (object == IO_FRAMEBUFFER_CLIENT)
@@ -9931,7 +10033,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             uint32_t count;
             memcpy(&count, args, 4);
             if (count <= DARWIN_IO_INBAND_MAX && ((count + 3) & ~3u) == arg_size - 4) {
-                uint32_t matches;
+                uint64_t matches;
                 if (!darwin_iokit_matching_entries(task, args + 4, count, 0, &matches)) status = DARWIN_IO_RETURN_UNSUPPORTED;
                 else {
                     if (id == DARWIN_IO_MATCH_SERVICE_BIN && matches)
@@ -9948,7 +10050,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             if (object == IO_REGISTRY_ITERATOR) {
                 unsigned start = port->iokit_matches & 255, plane = (port->iokit_matches >> 8) & 255;
                 if (start >= IO_REGISTRY_ROOT && start < IO_REGISTRY_END && plane < IO_PLANE_COUNT) {
-                    uint32_t seen = IO_ENTRY_BIT(start);
+                    uint64_t seen = IO_ENTRY_BIT(start);
                     entry = darwin_iokit_walk(start, plane, port->iokit_matches >> 16, port->iokit_remaining, &seen);
                 }
             } else {
@@ -9962,7 +10064,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             status = DARWIN_IO_RETURN_NO_DEVICE;
         } else if (id == DARWIN_IO_ITERATOR_RESET) {
             int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
-            if (!result) port->iokit_remaining = object == IO_REGISTRY_ITERATOR ? UINT32_MAX : port->iokit_matches;
+            if (!result) port->iokit_remaining = object == IO_REGISTRY_ITERATOR ? UINT64_MAX : port->iokit_matches;
             return result;
         } else if (id == DARWIN_IO_ITERATOR_IS_VALID) {
             const uint32_t valid = 1; // The VMIA registry currently has no mutable devices.
@@ -9981,7 +10083,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             if (index >= 0) {
                 const DarwinRegistryPlaneEntry *location = &entry->planes[index];
                 if (id == DARWIN_IO_ENTRY_GET_CHILDREN || id == DARWIN_IO_ENTRY_GET_PARENTS) {
-                    uint32_t links = id == DARWIN_IO_ENTRY_GET_CHILDREN ? location->children : location->parents;
+                    uint64_t links = id == DARWIN_IO_ENTRY_GET_CHILDREN ? location->children : location->parents;
                     return darwin_iokit_port_reply(task, darwin, address, capacity, header, IO_ITERATOR, links);
                 }
                 if (location->path) {
@@ -10015,7 +10117,7 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
             uint32_t count;
             memcpy(&count, args, 4);
             if (count <= DARWIN_IO_INBAND_MAX && ((count + 3) & ~3u) == arg_size - 4) {
-                uint32_t matches = 0;
+                uint64_t matches = 0;
                 if (!darwin_iokit_matching_entries(task, args + 4, count, 1, &matches))
                     status = DARWIN_IO_RETURN_UNSUPPORTED;
                 else {
@@ -14812,15 +14914,16 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     state->abi_lock_ready = 1;
 }
 
-// New registry nodes reuse in-memory tags that older snapshots use for
-// clients. Swap each node/client pair in both directions on disk.
+// Versions 1-3 used the client tags before the two VP registry entries
+// were inserted. Decode their swapped LIFS/APFS tags before shifting clients.
 static uint16_t darwin_snapshot_iokit_tag(uint16_t object) {
-    _Static_assert(IO_LIFS == 31 && IO_APFS_CONTAINER == 32 && IO_CLOSED_CLIENT == 33, "stable IOKit snapshot tags");
-    if (object == IO_APFS_CONTAINER) return IO_FRAMEBUFFER_CLIENT;
-    if (object == IO_FRAMEBUFFER_CLIENT) return IO_APFS_CONTAINER;
+    _Static_assert(IO_LIFS == 31 && IO_APFS_CONTAINER == 32 && IO_APPLE_KEYSTORE == 33,
+                   "stable IOKit snapshot tags");
     if (object == IO_LIFS) return IO_SURFACE_CLIENT;
-    if (object == IO_SURFACE_CLIENT) return IO_LIFS;
-    return object;
+    if (object == IO_APFS_CONTAINER) return IO_FRAMEBUFFER_CLIENT;
+    if (object == IO_SURFACE_CLIENT - 2) return IO_LIFS;
+    if (object == IO_FRAMEBUFFER_CLIENT - 2) return IO_APFS_CONTAINER;
+    return object >= 33 ? object + 2 : object;
 }
 
 void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *process) {
@@ -14835,7 +14938,7 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
         }
     }
     snapshot_begin(out, SNAPSHOT_DARWIN_PROCESS,
-                   SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(st->debug_control_channel ? 3 : 2));
+                   SNAPSHOT_REQUIRED | SNAPSHOT_VERSION(4));
     snapshot_put_u64(out, st->shared_cache_base);
     snapshot_put_u32(out, (uint32_t)st->platform_code);
     snapshot_put_u32(out, st->next_port);
@@ -14844,7 +14947,7 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
     snapshot_put_u32(out, st->bootstrap.channel);
     snapshot_put_u32(out, (uint32_t)st->bootstrap.cleared);
     snapshot_put_u32(out, st->task_access_channel);
-    if (st->debug_control_channel) snapshot_put_u32(out, st->debug_control_channel);
+    snapshot_put_u32(out, st->debug_control_channel);
     snapshot_put_u32(out, st->clock_refs[0]);
     snapshot_put_u32(out, st->clock_refs[1]);
     snapshot_put_u32(out, st->registered_ports[0]);
@@ -14904,9 +15007,9 @@ void kernel_darwin_snapshot_save(SnapshotWriter *out, const KernelProcess *proce
         snapshot_put_u64(out, p->timer_expiration);
         snapshot_put_u64(out, (uint64_t)p->timer_deadline);
         snapshot_put_u32(out, p->service_flags);
-        snapshot_put_u16(out, darwin_snapshot_iokit_tag(p->iokit_object));
-        snapshot_put_u32(out, p->iokit_matches);
-        snapshot_put_u32(out, p->iokit_remaining);
+        snapshot_put_u16(out, p->iokit_object);
+        snapshot_put_u64(out, p->iokit_matches);
+        snapshot_put_u64(out, p->iokit_remaining);
         snapshot_put_u32(out, p->object.index);
         snapshot_put_u32(out, p->object.generation);
         snapshot_put_u32(out, (uint32_t)p->count);
@@ -15059,10 +15162,11 @@ int kernel_darwin_snapshot_restore(SnapshotReader *in, unsigned version, KernelP
         p->timer_expiration = snapshot_get_u64(in);
         p->timer_deadline = (int64_t)snapshot_get_u64(in);
         p->service_flags = snapshot_get_u32(in);
-        p->iokit_object = darwin_snapshot_iokit_tag(snapshot_get_u16(in));
+        uint16_t saved_iokit_object = snapshot_get_u16(in);
+        p->iokit_object = version >= 4 ? saved_iokit_object : darwin_snapshot_iokit_tag(saved_iokit_object);
         if (version >= 2) {
-            p->iokit_matches = snapshot_get_u32(in);
-            p->iokit_remaining = snapshot_get_u32(in);
+            p->iokit_matches = version >= 4 ? snapshot_get_u64(in) : snapshot_get_u32(in);
+            p->iokit_remaining = version >= 4 ? snapshot_get_u64(in) : snapshot_get_u32(in);
             uint32_t obj_idx = snapshot_get_u32(in);
             uint32_t obj_gen = snapshot_get_u32(in);
             if (obj_idx && process->instance && process->instance->objects && process->instance->snapshot_coord &&

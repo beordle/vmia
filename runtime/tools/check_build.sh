@@ -997,6 +997,7 @@ check_I() {
                 -framework IOKit -framework CoreFoundation -framework IOSurface -o "$out/I.iokit" &&
             "$out/I.iokit" --registry &&
             "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --registry &&
+            "$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --vp-clients &&
             id_first=$("$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --identity) &&
             id_second=$("$darwin_vm" run --engine shadow --egress deny --root /:ro "$out/I.iokit" --identity) &&
             test "${id_first% *}" != "${id_second% *}" &&

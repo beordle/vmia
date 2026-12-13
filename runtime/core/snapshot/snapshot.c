@@ -3408,7 +3408,7 @@ static const struct {
     {SNAPSHOT_FILE_LOCK, 0, "file locks", restore_file_lock},
     {SNAPSHOT_LAZY_TOC, 0, "lazy TOC", restore_lazy_toc},
     {SNAPSHOT_COLD_BLOB, 0, "cold pages", restore_cold_blob},
-    {SNAPSHOT_DARWIN_PROCESS, 3, "darwin process", restore_darwin_process},
+    {SNAPSHOT_DARWIN_PROCESS, 4, "darwin process", restore_darwin_process},
     {SNAPSHOT_DARWIN_CHANNELS, 2, "darwin channels", restore_darwin_channels},
     {SNAPSHOT_DARWIN_BACKINGS, 1, "darwin backings", restore_darwin_backings},
 };

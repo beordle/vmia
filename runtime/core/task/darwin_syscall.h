@@ -284,7 +284,7 @@ typedef struct {
     uint32_t service_flags;
     uint16_t iokit_object;
     union {
-        struct { uint32_t iokit_matches, iokit_remaining; };
+        struct { uint64_t iokit_matches, iokit_remaining; };
         struct { uint32_t configured, notification; } lifs;
     };
     uint32_t framebuffer_completed_swap, framebuffer_pending_swap;
@@ -398,11 +398,18 @@ typedef struct {
 } DarwinIOMiss;
 
 typedef struct {
+    uint32_t count, selector, scalar_count, input_size, output_size, output_scalars, status;
+    uint32_t command;
+    uint64_t first_scalar;
+} DarwinVPCall;
+
+typedef struct {
     uint64_t shared_cache_base;
     DarwinSendFailure missing_destination, unsupported_send, unsupported_rpc;
     int32_t unsupported_host_flavor, unsupported_task_port;
     DarwinIOMiss io_misses[DARWIN_IO_MISSES];
     unsigned io_miss_next;
+    DarwinVPCall vp_calls[2];
     DarwinVolumeCache volume_cache;
     DarwinCacheBacking cache_backings[DARWIN_CACHE_BACKINGS_MAX];
     uint32_t cache_backing_count;

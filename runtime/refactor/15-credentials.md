@@ -736,3 +736,52 @@ Both projects include host-only tests. At the reviewed revisions
 `minimal_acm_host_test` compile/run both passed locally. Those tests validate
 their own state machines and dispatch, not compatibility with VMIA's macOS 26
 guest. Compare actual guest call shapes before copying selector behavior.
+
+## 22. VMIA VP service discovery and first client calls
+
+The static IOKit registry now has AppleKeyStore and AppleCredentialManager
+under IOResources with their macOS 26 bundle and user-client classes. Their
+`IOServiceOpen` connections pass through the existing sandbox class checks.
+The registry entry and iterator masks expand to 64 bits. Darwin process
+snapshot section version 4 stores the full masks and the current IOKit object
+tags; restore still maps versions 1-3's former client tags to their current
+values. Restore from a historical Darwin snapshot was not exercised in this
+run. No platform-expert personality or kernel driver has been loaded.
+
+The client dispatcher accepts only calls observed in an isolated full guest
+or identified by a matching open-source ABI header. It rejects every other
+method as unsupported and records only the last selector, argument counts,
+buffer sizes, the ACM command byte and KeyStore's first handle for inspection.
+No message payload or password is recorded.
+
+| Guest consumer | Observed request | Implemented response |
+| --- | --- | --- |
+| keybagd | AppleKeyStore selector 0, no arguments | Empty open handshake |
+| keybagd | AppleKeyStore selector 7, input handle -3, one scalar output | Lock-state scalar 4 (unlocked since boot) |
+| AppleCredentialManagerDaemon | AppleCredentialManager selector 0, 9-byte `DRCS` command 0x16, one-byte output | Zero feature byte |
+
+The last two responses follow the limited operation in AppleKeyStoreState
+and MinimalAppleACM respectively. VMIA's fixture checks matching, opening,
+the handshake, state query and feature probe. A full-system run confirmed
+the three requests above returned success and both daemons stayed running
+through the sampled boot interval. It did not establish user provisioning,
+successful login, a GUI domain or Finder. The existing VPS2 store is still
+not connected to either user client.
+
+On an account-bearing copy of the upper, the full guest reached the Desktop
+Test password screen. The 30-second `darwin_desktop.py login` check passed for
+vmtestui (504:20), with stable WindowServer, opendirectoryd, loginwindow,
+SecurityAgent and mds PIDs. A disposable account created by `sysadminctl`
+then returned `eDSAuthMethodNotSupported` for both its correct and an
+incorrect password through `dscl . -authonly`. In the subsequent
+opendirectoryd inspection, AppleKeyStore decimal selector 76 was the last
+unsupported call (three scalar inputs, 4096-byte output capacity). This
+does not establish that the call caused the directory error. The public
+iOS 16.7 selector map groups 74-79 with FileVault, but is insufficient to
+implement macOS 26 selector 76. Keep it unsupported until the operation and
+response are identified. No password was recorded in the inspection report.
+
+The new `--vp-clients` fixture passed under Shadow. Check I reached the
+pre-existing guarded SQLite test, then failed because `--root /:ro` made its
+mounted database directory read-only; the same test passed with `--root /`.
+The remainder of check I was not run in this pass.

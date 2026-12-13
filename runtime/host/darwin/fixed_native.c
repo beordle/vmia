@@ -1516,6 +1516,15 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
         if (miss->count)
             dprintf(fd, "  IOKIT_NO_MATCH class=%.*s count=%u\n", DARWIN_IO_NAME_MAX, miss->provider, miss->count);
     }
+    for (unsigned i = 0; i < 2; ++i) {
+        const DarwinVPCall *call = &process->darwin.vp_calls[i];
+        if (call->count)
+            dprintf(fd, "  VP_CLIENT_CALL class=%s count=%u selector=%u scalars_in=%u bytes_in=%u "
+                        "scalars_out=%u bytes_out=%u command=%#x first_scalar=%#llx status=%#x\n",
+                    i ? "AppleCredentialManager" : "AppleKeyStore", call->count, call->selector,
+                    call->scalar_count, call->input_size, call->output_scalars, call->output_size,
+                    call->command, (unsigned long long)call->first_scalar, call->status);
+    }
     for (int hi = 0; hi < 2; ++hi) {
         uint64_t qa = process->darwin.hid_queues[hi].queue_addr;
         uint32_t wp = process->darwin.hid_queues[hi].wake_port;
