@@ -66,9 +66,19 @@ jobs:
           mkdir "$RUNNER_TEMP/alpine"
           tar -xzf "$archive" -C "$RUNNER_TEMP/alpine"
           echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
+      # One budget of compilations for the machine: moon runs MOON_CONCURRENCY tasks at once and
+      # each build BUILD_JOBS compilations (runtime/tools/objects.sh), so that their product is the
+      # CPU count. Unsplit, every one of a dozen tasks took the CPU count, and zig failed a unit
+      # with SystemResources (run 49125081024).
       - name: Run moon vmia:ci-linux
         if: inputs.letters == ''
-        run: moon run vmia:ci-linux
+        run: |
+          cpus=$(nproc)
+          tasks=4
+          [ "$cpus" -ge "$tasks" ] || tasks=$cpus
+          export MOON_CONCURRENCY=$tasks BUILD_JOBS=$(( cpus / tasks ))
+          echo "$cpus CPUs: $MOON_CONCURRENCY tasks at once, $BUILD_JOBS compilations each"
+          moon run vmia:ci-linux
       - name: Run check_build.sh --only ${{ inputs.letters }}
         if: inputs.letters != ''
         env:
