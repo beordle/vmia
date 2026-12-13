@@ -82,6 +82,25 @@ class GeneralDispatchTest(unittest.TestCase):
         for messages in ([self.item], [self.after, "Initializing PSGGeneralController."]):
             self.assertNotIn("General proxy", self.report(self.proxy("0x4") + self.bridge(*messages) + self.trace))
 
+    def test_general_item_before_and_after_proxy_creation(self):
+        init, first, last = self.bridge("Initializing PSGGeneralController.", self.after, self.before)
+        first += (" standardAppearance=0xa scrollEdgeAppearance=0xb compactAppearance=0xc"
+                  " compactScrollEdgeAppearance=0xd")
+        last += (" standardAppearance=0x1 scrollEdgeAppearance=0x2 compactAppearance=0x3"
+                 " compactScrollEdgeAppearance=0xd")
+        first = first.replace("00.050", "00.020")
+        init = init.replace("00.050", "00.010")
+        last = last.replace("00.050", "00.103066")
+        proxy = self.proxy("0x4")
+        result = self.report([init, first] + proxy + [last] + self.trace)
+        self.assertIn("across proxy creation: listed -> unlisted, 83.066 ms, 3/4 appearance addresses changed", result)
+        for before in ([first], [init, first, init], [init, first.replace("0x3>", "0xf>")],
+                       [init, first.replace("[7:7]", "[8:8]")], [init, first.split(" compactAppearance")[0]]):
+            self.assertNotIn("across proxy creation", self.report(before + proxy + [last] + self.trace))
+        for after in ([last.replace("00.103066", "00.030")], self.bridge(self.item) + [last],
+                      self.proxy("0x5") + [last]):
+            self.assertNotIn("across proxy creation", self.report([init, first] + proxy + after + self.trace))
+
     def test_adjacent_general_descriptions_differ_only_by_flag(self):
         suffix = " compactScrollEdgeAppearance=0xab"
         before, after = self.bridge(self.before + suffix, self.after + suffix)

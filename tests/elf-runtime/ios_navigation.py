@@ -238,33 +238,66 @@ class GeneralProxy:
     def __init__(self):
         self.reset()
 
-    def reset(self, source=None):
-        self.source = source
+    def reset(self):
+        self.source = None
         self.session = self.target = None
         self.flags = []
         self.previous = self.change_ms = None
+        self.initializing = self.pending = self.setup = None
+        self.handoff = ""
+
+    @staticmethod
+    def compare_setup(setup, at, description):
+        start, initial, created_at = setup
+        address = r"(0x[0-9a-fA-F]+)"
+        pattern = (r"style=navigator (leftItemsSupplementBackButton )?largeTitleDisplayMode=never "
+                   rf"standardAppearance={address} scrollEdgeAppearance={address} "
+                   rf"compactAppearance={address} compactScrollEdgeAppearance={address}")
+        before, after = re.fullmatch(pattern, initial), re.fullmatch(pattern, description)
+        if not before or not after or at <= created_at:
+            return ""
+        changed = sum(int(before[i], 16) != int(after[i], 16) for i in range(2, 6))
+        elapsed = (micros(at) - micros(start)) / 1000
+        flags = ["listed" if match[1] else "unlisted" for match in (before, after)]
+        return (f", across proxy creation: {flags[0]} -> {flags[1]}, {elapsed:.3f} ms, "
+                f"{changed}/4 appearance addresses changed")
 
     def update(self, message, at):
         address = r"(0x[0-9a-fA-F]+)"
         if message.startswith("Initializing PSGGeneralController."):
             self.reset()
+            self.initializing = at
         source = re.match(r"Copying toolbarItems from <PSGGeneralController 0x[0-9a-fA-F]+: navItem "
                           rf"<UINavigationItem: {address}>", message)
         if source:
-            self.reset(int(source[1], 16))
+            if self.source is not None:
+                self.reset()
+            self.source = int(source[1], 16)
         created = re.match(rf"Created UINavigationItemProxySession ObjectIdentifier\({address}\) "
                            rf"\(from: ObjectIdentifier\({address}\), to: ObjectIdentifier\({address}\)\)", message)
         if created and int(created[2], 16) == self.source:
             self.session, self.target = int(created[1], 16), int(created[3], 16)
             self.flags.clear()
             self.previous = self.change_ms = None
+            self.setup = None
+            self.handoff = ""
+            if self.pending and self.pending[0] == self.target and self.pending[1] < at:
+                self.setup = (*self.pending[1:], at)
+            self.initializing = self.pending = None
         ended = re.match(rf"Teardown UINavigationItemProxySession ObjectIdentifier\({address}\)", message)
         if ended and int(ended[1], 16) == self.session:
             self.reset()
         item = re.match(rf"Update Navigation Item for <UINavigationItem: {address}> title='General' (.*)", message)
+        # The hosting controller can reuse the same item on the next push.
+        # Only pair observations inside this initialization and across its own proxy.
+        if item and self.initializing is not None:
+            self.pending = (int(item[1], 16), at, item[2]) if at > self.initializing else None
         # An interrupted description may end before the flag would be printed.
         if not item or int(item[1], 16) != self.target:
             return
+        if self.setup:
+            self.handoff = self.compare_setup(self.setup, at, item[2])
+            self.setup = None
         if "largeTitleDisplayMode=" not in item[2]:
             self.previous = None
             return
@@ -284,7 +317,7 @@ class GeneralProxy:
             return ""
         timing = (f", descriptions differ only by flag ({self.change_ms:.3f} ms apart)"
                   if self.change_ms is not None else "")
-        return (f", General proxy {self.session:#x} to {self.target:#x}{timing}, "
+        return (f", General proxy {self.session:#x} to {self.target:#x}{self.handoff}{timing}, "
                 f"leftItemsSupplementBackButton {' -> '.join(self.flags)}")
 
 
