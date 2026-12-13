@@ -718,13 +718,25 @@ check_wasm_sdk() {
         ZIG="$zig" sh "$runtime/../tests/release/wasm_sdk.sh" dev "$out/V-sdk/vmia-runtime.tar.gz"
 }
 
+# Runs one step of a check with its output appended to LOG; a step that fails says which it was and
+# its status in LOG, so a step that dies without a word (a signal, a limit on tasks) is still named.
+check_step() {
+    step_log=$1 step_name=$2
+    shift 2
+    "$@" >>"$step_log" 2>&1 && return 0
+    step_status=$?
+    printf '%s\n' "step $step_name failed with status $step_status" >>"$step_log"
+    return "$step_status"
+}
+
 check_V() {
     need_zig V || return 0
-    if python3 "$runtime/../tests/release/test_distribution.py" >"$out/V.log" 2>&1 &&
-        ZIG="$zig" sh "$runtime/../tests/wasm/linux/build.sh" "$out/V-external" >>"$out/V.log" 2>&1 &&
-        ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" >>"$out/V.log" 2>&1 &&
-        ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" >>"$out/V.log" 2>&1 &&
-        check_wasm_sdk >>"$out/V.log" 2>&1; then
+    : >"$out/V.log"
+    if check_step "$out/V.log" distribution python3 "$runtime/../tests/release/test_distribution.py" &&
+        check_step "$out/V.log" external env ZIG="$zig" sh "$runtime/../tests/wasm/linux/build.sh" "$out/V-external" &&
+        check_step "$out/V.log" run env ZIG="$zig" sh "$runtime/../tests/wasm/run.sh" "$out/V" &&
+        check_step "$out/V.log" ir_diff env ZIG="$zig" sh "$runtime/../tests/wasm/ir_diff.sh" "$out/V-ir" &&
+        check_step "$out/V.log" sdk check_wasm_sdk; then
         grep -E '^(wasm|ir_diff): no ' "$out/V.log" | sed 's/^/    /' || :
         pass V
     else
