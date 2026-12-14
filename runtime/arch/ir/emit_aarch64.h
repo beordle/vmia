@@ -1,0 +1,31 @@
+#ifndef ELF_RUNTIME_ARCH_IR_EMIT_AARCH64_H
+#define ELF_RUNTIME_ARCH_IR_EMIT_AARCH64_H
+
+// Native AArch64 JIT backend for IrBlock (refactor/56-host-emit.md, M2).
+//
+// Compiles a well-formed straight-line SSA IrBlock into position-independent AArch64 machine code
+// using arch/emit/aarch64_asm.h. Knows no guest architecture and no host OS: memory accesses use
+// the same IrMemory contract (linear fast path + paged/callback fallback) and produce the same
+// IrExit as ir_interp_exec.
+
+#include "ir.h"
+#include "ir_interp.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Entry signature of a compiled AArch64 block:
+//   state  : guest state buffer (layout block->guest)
+//   mem    : guest memory descriptor (linear direct path or paged/callbacks)
+//   exit   : filled with how the block left (same contract as ir_interp_exec)
+//   values : caller-provided scratch array of at least (2 * block->nops) uint64_t elements
+//            (16 bytes per SSA value to accommodate both scalars and V128).
+typedef void (*IrA64Fn)(void *state, const IrMemory *mem, IrExit *exit, uint64_t *values);
+
+// Compiles `block` into `out[0..cap_words)`. On success writes the emitted 32-bit word count to
+// `*out_words` and returns 0. Returns -1 on buffer overflow, encoding error, or out-of-memory.
+// Note: the compiled code embeds pointers to `block` (for slow-path C helpers) and `IrHelper.fn`,
+// so `block` must stay alive while the compiled code is executed.
+int ir_a64_emit(const IrBlock *block, uint32_t *out, size_t cap_words, size_t *out_words);
+
+#endif
