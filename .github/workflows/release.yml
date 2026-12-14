@@ -103,9 +103,13 @@ jobs:
               proceed=false
               echo "::notice::No nightly: the nightly is already $GITHUB_SHA"
             fi
-            { printf 'Nightly prerelease of `main` at %s, built %s. Not a release: install it with\n' \
-                "$GITHUB_SHA" "$(date -u +%Y-%m-%d)"
-              printf '`install.sh --version nightly` or `install.ps1 -Version nightly`.\n\n## Unreleased\n\n'
+            { cat <<NOTES
+          Nightly prerelease of \`main\` at $GITHUB_SHA, built $(date -u +%Y-%m-%d). Not a release: install it with
+          \`install.sh --version nightly\` or \`install.ps1 -Version nightly\`.
+
+          ## Unreleased
+
+          NOTES
               python3 -I runtime/tools/changelog.py Unreleased CHANGELOG.md || echo 'Nothing listed under Unreleased.'
             } >"$notes"
           else
