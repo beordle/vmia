@@ -136,7 +136,7 @@ FLAKY_SUITE = 'elf-runtime'
 
 def rerun_failures(args, cases, results, cell):
     """The cases, each again, alone, while it fails, up to flaky.RERUNS more times
-    (runtime/refactor/49-flaky.md): the loop over them appends one record per attempt to results,
+    (runtime/refactor/50-flaky.md): the loop over them appends one record per attempt to results,
     which then become one record. Failed every attempt: FAIL. Failed, then passed: a flake, FAIL
     labelled so unless tests/flaky/known.txt registers it for this cell with a signature every
     failed attempt's detail matches, then PASS with the entry named. Every failed attempt is kept."""
@@ -161,7 +161,7 @@ def judge_reruns(args, case, cell, attempts):
     elif passed:
         verdict = 'flaky'
         line = (f'flaky (passed on rerun): failed, then passed on attempt {len(attempts)} alone; '
-                f'not registered in tests/flaky/known.txt (runtime/refactor/49-flaky.md)')
+                f'not registered in tests/flaky/known.txt (runtime/refactor/50-flaky.md)')
         record.update(result='FAIL', detail=f'{line}; first failure: {failed[0]}')
     else:
         verdict, line = 'fail', f'failed all {len(attempts)} attempts'
@@ -1587,7 +1587,7 @@ def main():
     parser.add_argument('--list', action='store_true', help='show backend coverage')
     parser.add_argument('--repeat', type=int, default=1)
     parser.add_argument('--no-rerun', action='store_true',
-                        help='a failed case is not run again alone (runtime/refactor/49-flaky.md)')
+                        help='a failed case is not run again alone (runtime/refactor/50-flaky.md)')
     parser.add_argument('--json', type=Path, help='write results to this path')
     args = parser.parse_args()
     if args.list:

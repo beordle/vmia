@@ -154,7 +154,7 @@
 # A test case that fails (tests/linux, tests/core, tests/arch, the external suites) runs again alone,
 # and one that then passes is a flake: its check fails unless tests/flaky/known.txt registers it.
 # The last lines list the failures, the flakes and the registered flakes that fired, each with a
-# command that reproduces it (tests/flaky/flaky.py report; runtime/refactor/49-flaky.md).
+# command that reproduces it (tests/flaky/flaky.py report; runtime/refactor/50-flaky.md).
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)

@@ -490,7 +490,7 @@ cases that need root (a large share of LTP).
 - A `regression` runs again alone, up to twice: one that then passes is `flaky-unregistered` (an
   error, labelled as a flake) or, when `tests/flaky/known.txt` registers it for the cell with a
   signature its failed logs match, `flaky-registered` (not an error, reported). The failed
-  attempts' logs are kept as `NAME.attemptN.txt`; `runtime/refactor/49-flaky.md`.
+  attempts' logs are kept as `NAME.attemptN.txt`; `runtime/refactor/50-flaky.md`.
 
 ### Result JSON
 

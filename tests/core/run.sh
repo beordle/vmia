@@ -96,7 +96,7 @@ done
 for link in $links; do wait "$link" || :; done
 
 # A test that fails runs again alone, and one that then passes is a flake: it fails the run unless
-# tests/flaky/known.txt registers it (tests/flaky/flaky.sh, refactor/49-flaky.md). The cell names
+# tests/flaky/known.txt registers it (tests/flaky/flaky.sh, refactor/50-flaky.md). The cell names
 # the sanitizer, whose timing differs.
 case " ${CFLAGS:-} " in
     *sanitize=address*) flaky_variant=-asan ;;

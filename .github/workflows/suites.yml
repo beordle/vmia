@@ -108,7 +108,7 @@ jobs:
       # again alone (registered in tests/flaky/known.txt or not), each with its reproduction command,
       # into the job's summary; the failed attempts' logs as an artifact. The history of the
       # registry's entries (how many runs each has been quiet) is kept in the cache, saved by
-      # main's pushes only (runtime/refactor/49-flaky.md). An older ref has no tests/flaky.
+      # main's pushes only (runtime/refactor/50-flaky.md). An older ref has no tests/flaky.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ !cancelled() }}
         with:

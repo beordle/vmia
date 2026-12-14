@@ -1,6 +1,6 @@
 #!/bin/sh
 # Self-test of the reruns and the registry of known intermittent failures
-# (runtime/refactor/49-flaky.md), run by check E:
+# (runtime/refactor/50-flaky.md), run by check E:
 #
 #   sh tests/flaky/selftest.sh [OUT_DIR]
 #
@@ -37,21 +37,21 @@ flaky  fixture:registered-*  -- the fixture's registered cases
     first      2026-12-14
     signature  ^FAIL registered: .* \(attempt 1\)$
     reproduce  sh tests/flaky/selftest.sh
-    todo       runtime/refactor/49-flaky.md 自检
+    todo       runtime/refactor/50-flaky.md 自检
 
 flaky  fixture:elsewhere  -- registered on another cell only
     cells      no-such-cell
     first      2026-12-14
     signature  ^FAIL registered:
     reproduce  sh tests/flaky/selftest.sh
-    todo       runtime/refactor/49-flaky.md 自检
+    todo       runtime/refactor/50-flaky.md 自检
 
 flaky  fixture:never-fails  -- a case that does not fail any more: its entry goes quiet
     cells      *
     first      2026-12-14
     signature  ^FAIL
     reproduce  sh tests/flaky/selftest.sh
-    todo       runtime/refactor/49-flaky.md 自检
+    todo       runtime/refactor/50-flaky.md 自检
 EOF
 
 status=0
@@ -134,7 +134,7 @@ out = Path(sys.argv[2])
 out.mkdir(parents=True)
 (out / 'known.txt').write_text('flaky  elf-runtime:registered-*  -- stand-ins\n    cells      linux-native-*\n'
                                '    first      2026-12-14\n    signature  ^FAIL attempt [0-9]$\n'
-                               '    reproduce  sh tests/flaky/selftest.sh\n    todo       runtime/refactor/49-flaky.md 自检\n')
+                               '    reproduce  sh tests/flaky/selftest.sh\n    todo       runtime/refactor/50-flaky.md 自检\n')
 load = suite.flaky.load
 suite.flaky.load = lambda: load(out / 'known.txt')
 failing = {'passes': 0, 'fails-once': 1, 'registered-once': 1, 'registered-always': 9}

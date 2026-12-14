@@ -1,5 +1,5 @@
 # Reruns of a test case that failed, and the registry of known intermittent failures
-# (runtime/refactor/49-flaky.md). Sourced by a harness that runs cases one by one:
+# (runtime/refactor/50-flaky.md). Sourced by a harness that runs cases one by one:
 #
 #   . "$repository/tests/flaky/flaky.sh"
 #   flaky_init ROOT SUITE DIR 'COMMAND {case}'

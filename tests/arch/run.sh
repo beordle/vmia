@@ -52,7 +52,7 @@ translator_built=1
 for object in $translator_objects; do [ -f "$object" ] || translator_built=0; done
 
 # A test that fails runs again alone, and one that then passes is a flake: it fails the run unless
-# tests/flaky/known.txt registers it (tests/flaky/flaky.sh, refactor/49-flaky.md). A guest's case
+# tests/flaky/known.txt registers it (tests/flaky/flaky.sh, refactor/50-flaky.md). A guest's case
 # is NAME(CPU).
 . "$here/../../flaky/flaky.sh"
 flaky_init "$(CDPATH= cd -- "$here/../../.." && pwd)" "arch-$arch" "$out" \

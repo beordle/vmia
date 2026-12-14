@@ -20,7 +20,7 @@
 #
 # A test that fails runs again alone, at once, and one that then passes is a flake: it fails the
 # run unless tests/flaky/known.txt registers it, and is labelled either way (tests/flaky/flaky.sh,
-# runtime/refactor/49-flaky.md). OUT_DIR/part-*/flaky-records.tsv lists every test that failed an
+# runtime/refactor/50-flaky.md). OUT_DIR/part-*/flaky-records.tsv lists every test that failed an
 # attempt, and NAME.attemptN.log keeps each failed attempt's output.
 set -eu
 

@@ -53,7 +53,7 @@ import flaky  # noqa: E402
 RESULT_FORMAT = 'vmia-compat-results/1'
 SUMMARY_FORMAT = 'vmia-compat-summary/1'
 # flaky-unregistered and flaky-registered: a regression that passed when it ran again alone
-# (Run.rerun, runtime/refactor/49-flaky.md); tests/flaky/known.txt registers the second.
+# (Run.rerun, runtime/refactor/50-flaky.md); tests/flaky/known.txt registers the second.
 VERDICTS = ('pass', 'expected-fail', 'flaky', 'skipped', 'invalid', 'regression', 'unexpected-pass',
             'flaky-unregistered', 'flaky-registered')
 ERRORS = ('regression', 'unexpected-pass', 'flaky-unregistered')

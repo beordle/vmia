@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Known intermittent failures: the registry (known.txt), and the report of a run's reruns
-(runtime/refactor/49-flaky.md).
+(runtime/refactor/50-flaky.md).
 
     python3 tests/flaky/flaky.py lint [REGISTRY]
     python3 tests/flaky/flaky.py lookup SUITE CASE CELL [LOG...]
@@ -259,7 +259,7 @@ def report(args):
     count = (f'{len(failures)} failures, {len(flakes)} unregistered flakes, {len(registered)} registered '
              f'flakes that fired (of {len(entries)} entries in {Path(args.registry).name})')
     text.append(f'flaky: {count}')
-    markdown += ['### Failures and flakes (tests/flaky, runtime/refactor/49-flaky.md)', '', count + '.', '']
+    markdown += ['### Failures and flakes (tests/flaky, runtime/refactor/50-flaky.md)', '', count + '.', '']
 
     def section(title, explanation, items, extra=None):
         if not items:
