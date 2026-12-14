@@ -324,11 +324,11 @@ typedef struct ShadowTranslator {
 
 1. **以 `windows/x86_shadow.c` 为起点。** 它已经是独立模块。把其中的 Win32 调用换成 `Host` 的调用，把对 `arch/x86_64` 的直接调用换成经 `ShadowTranslator`。移到 `engine/shadow/`。这一步只影响 Windows x64。
 2. **Windows ARM64 接入。** 给 `arch/aarch64` 写 `ShadowTranslator` 实现，`windows/aarch64_worker.c` 删除自己的十组函数，改用 `engine/shadow/`。这个 worker 功能最少、用户最少，适合先验证骨架对"按页翻译"也成立。
-3. **macOS 接入。** `macos/fixed_native.c` 删除同样的十组函数。这是风险最大的一步，单独提交，按 `PERFORMANCE_HANDOFF.md` 复测。
+3. **macOS 接入。** `macos/fixed_native.c` 删除同样的十组函数。这是风险最大的一步，单独提交，按 `tests/perf/README.md` 复测。
 
 骨架里"翻译单元"的抽象要同时容纳按页和按块两种粒度：查找表的键是 guest PC，值是影子地址；淘汰和失效按 guest 地址范围进行。翻译器在 `ShadowTranslateResult` 里报告这个单元覆盖的 guest 地址范围。
 
-**性能约束。** 间接跳转的快路径在汇编里，不经过骨架的 C 代码。骨架只在未命中、回填、失效时被调用。本步骤不得改变快路径的指令序列；每一步之后对比 `PERFORMANCE_HANDOFF.md` 里的指标，下降超过 2% 就停下来查原因。
+**性能约束。** 间接跳转的快路径在汇编里，不经过骨架的 C 代码。骨架只在未命中、回填、失效时被调用。本步骤不得改变快路径的指令序列；每一步之后对比 `tests/perf/README.md` 里的指标，下降超过 2% 就停下来查原因。
 
 **完成标准。**
 
@@ -625,7 +625,7 @@ typedef struct ShadowUnit {
    - `python3 tests/elf-runtime/suite.py --backend macos-runtime --case loader.fixed-arm64 --case rewrite.elf-jit-shadow-aarch64 --case rewrite.elf-jit-batch-aarch64 --repeat 3`；
    - 回归套件和 gVisor 的 `fork`、`exec`、`sigaction`、`sigaltstack`、`fault`、`mmap`、`mprotect` 套件，失败名单与迁移前相同；
    - 从影子引擎里 fork 然后在子进程里执行新代码（覆盖 `aarch64_shadow_fork_child`），从影子引擎里 execve（覆盖 `aarch64_shadow_reset_all`）；
-   - `PERFORMANCE_HANDOFF.md` "路线 B"一节的指标，与迁移前同机交错比较，下降超过 2% 就停：Bun 整条命令墙钟（交错 736.44 ms，轻载 221.37 ms）、Bun 预热后热循环（18.01 和 15.85 ns/轮）、DFG 预热、混合对象形状校验、Claude Code 首个字节（0.974 s）、提示符就绪（1.343 s）、首次输入回显（1.628 s）、Worker CPU（1.44 s）。命令见该文件"重跑命令"一节。热循环一项最能反映快路径是否受影响，它应当在噪声范围内不变。
+   - `tests/perf/README.md` "路线 B"一节的指标，与迁移前同机交错比较，下降超过 2% 就停：Bun 整条命令墙钟（交错 736.44 ms，轻载 221.37 ms）、Bun 预热后热循环（18.01 和 15.85 ns/轮）、DFG 预热、混合对象形状校验、Claude Code 首个字节（0.974 s）、提示符就绪（1.343 s）、首次输入回显（1.628 s）、Worker CPU（1.44 s）。命令见该文件"重跑命令"一节。热循环一项最能反映快路径是否受影响，它应当在噪声范围内不变。
 5. **收尾。** `grep -n "translate_page_locked\|allocate_bank\|evict_page_from_table\|enter_guest_pc_locked" runtime/` 只在 `engine/shadow/aarch64.c` 里有结果；`engine/shadow/` 不包含宿主头文件；`shadow_abi.h` 的页大小改由构建传入（正文不符之处第 5 条）。
 
 可选但值得做：在 Linux 上给 aarch64 引擎一个最小宿主（`mmap` 加 `SIGSEGV`，4 KiB 页），用 `qemu-aarch64` 用户态或 aarch64 CI 机器跑翻译、回填、失效和写监视的单元测试。这是本环境里唯一能真正执行这份引擎的办法，阶段 6 的 Linux 宿主也会用到它。
@@ -646,4 +646,4 @@ typedef struct ShadowUnit {
 
 **不共用的**：快表及其发布和淘汰（布局由各自的汇编决定）、单元记录里汇编可见的部分、翻译请求和结果、aarch64 的版本复用和 generation、x86 的格子。
 
-**为什么不做正文目标里的 `ShadowTranslator` 函数表。** 5.3 定下"一个宿主架构的构建产物只链接它能运行的翻译器"，所以运行时永远只有一个翻译器；函数表只在跨架构翻译时才有用，而那不在本计划内。用编译期选择（每个架构一个引擎文件，调用公共模块）就够了，也保证公共模块里没有经函数指针的热调用。快路径本来就在两份汇编里，不经过任何 C 代码，共用与否都不影响它；共用的模块只在未命中以后才被调用。验收照旧：x86 对照本文进度注里的数字（fib、qsort、函数指针调用、直接调用加返回），aarch64 对照 `PERFORMANCE_HANDOFF.md`，各自下降不超过 2%。
+**为什么不做正文目标里的 `ShadowTranslator` 函数表。** 5.3 定下"一个宿主架构的构建产物只链接它能运行的翻译器"，所以运行时永远只有一个翻译器；函数表只在跨架构翻译时才有用，而那不在本计划内。用编译期选择（每个架构一个引擎文件，调用公共模块）就够了，也保证公共模块里没有经函数指针的热调用。快路径本来就在两份汇编里，不经过任何 C 代码，共用与否都不影响它；共用的模块只在未命中以后才被调用。验收照旧：x86 对照本文进度注里的数字（fib、qsort、函数指针调用、直接调用加返回），aarch64 对照 `tests/perf/README.md`，各自下降不超过 2%。

@@ -594,7 +594,7 @@ errno 这一层挡住了后面所有的错误。
 | **M3** | wasm 第 1 层（第 5.6 节），翻译结果持久化。第一部分是同一个后端的离线用法（AOT，[39-aot.md](39-aot.md)）：存储的键、构建工具、IR → wasm 后端、worker 里的采用 | 第一组性能数字：和原生交替运行比较。第一部分已做（39 第 8 节）：在 Node 里，计算为主的 busybox 命令用 AOT 映像比解释快 24 到 70 倍，是原生 vmia 的 5.5 到 19 倍（含 Node 的启动）；还没有第二部分（39 第 10 节）：页面用发布的映像（第二次访问从 IndexedDB 取，不再下载），并在浏览器里翻译自己跑过的块；headless Chromium 里一组 busybox 计算比 `?aot=off` 快 12 倍，第二次访问 100% 的块在映像里 |
 | **M4** | 浏览器宿主：终端、中继网络（出网和反向代理）、两档地址空间；按 06-hosts 第 6.1 节把 `core/net/socket.c` 拆成 core 语义和宿主实现（POSIX、Winsock、中继三种） | Chrome 和 Safari 里能打开 shell |
 | **M5** | 快照从 Linux 原生到浏览器 | 在原生上打的快照在浏览器里恢复，这是 vmia 独有的能力 |
-| **M6** | 32 位兼容模式（`claude/compat32-wip` 的解码和旧指令模拟可以复用）、Wine 命令行程序；然后图形、声音、输入 | Wine 的命令行程序能跑；游戏是展示，不是核心价值 |
+| **M6** | 32 位兼容模式（一个未合并分支的解码和旧指令模拟可以复用）、Wine 命令行程序；然后图形、声音、输入 | Wine 的命令行程序能跑；游戏是展示，不是核心价值 |
 
 已有的前提：一个宿主进程里放多个 guest 进程，也就是进程内的 fork 和 execve（22 第 15 节，`core/task/inprocess.c`），Linux 和 Windows worker 都已做好，浏览器里多个 guest 进程共用一个 `vmia.wasm` 实例就靠它；跨进程的请求（ptrace 读写寄存器等）走 `core/task/remote.h`，正好适合 M:1 下用"问一次"的方式回答。
 
@@ -636,7 +636,7 @@ npm 的 alpha 版只由新建的 `npm/vX.Y.Z-alpha.N` 标签触发。标签指�
 在链接时去掉调试信息，检查 V 确认安装后的两个 Wasm 模块都不含构建目录。
 只有最后一个作业在 GitHub 托管机上运行，使用 npm Trusted Publishing 授权，核对包名、
 版本、仓库和提交后原样发布已验证的压缩包。npm 端需为 `@vmia/runtime` 授权
-`beordle/vmia` 的 `npm-publish.yml` 执行 `npm publish`。发布使用 `alpha` 分发标签。
+本仓库的 `npm-publish.yml` 执行 `npm publish`。发布使用 `alpha` 分发标签。
 普通 main 推送、开发构建和完整平台版本的 `v*` 标签都不向 npm 发布。
 
 ## 15. OCI 镜像工具

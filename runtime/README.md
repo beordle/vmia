@@ -36,8 +36,12 @@ The recorder does no synchronous file I/O in this path and leaves wait edges int
 
 ## Experimental Darwin boot on Apple Silicon
 
+This section is about running macOS's own userland (`launchd` as PID 1) as a guest, an experiment
+separate from running Linux programs. It is not part of the release, and its design is
+`refactor/48-personality.md`.
+
 ```sh
-elfrun boot-darwin --rootfs /path/to/macos-rootfs
+vmia boot-darwin --rootfs /path/to/macos-rootfs
 ```
 
 Pass a mounted macOS root with its matching dyld cache and system files. On the validation Mac, `/` selects its installed macOS root. The launcher mounts the root read-only, creates a temporary upper layer, and loads the supplied root's original `/sbin/launchd` as PID 1 in the VMIA core. Ctrl+C stops the instance and removes its temporary layer.
@@ -45,7 +49,7 @@ Pass a mounted macOS root with its matching dyld cache and system files. On the 
 To reuse warm guest state (such as `securityd` MDS databases, `opendirectoryd` local nodes, and `authd` state) across boots, point `ELFRUN_ROOT_UPPER` at a persistent host directory. The launcher keeps existing files in place and leaves the directory on exit.
 
 ```sh
-ELFRUN_ROOT_UPPER=/path/to/upper elfrun boot-darwin --rootfs /path/to/macos-rootfs
+ELFRUN_ROOT_UPPER=/path/to/upper vmia boot-darwin --rootfs /path/to/macos-rootfs
 ```
 
 ### Apple Silicon translation cache trade-offs
@@ -67,18 +71,18 @@ Select the mode at runtime with `ELFRUN_SHADOW_SHARE` (`auto` / `1` default: try
 To view the virtual display, start the instance with a control socket. Run the viewer in another terminal.
 
 ```sh
-elfrun boot-darwin --rootfs /path/to/macos-rootfs --instance /path/to/control.sock
+vmia boot-darwin --rootfs /path/to/macos-rootfs --instance /path/to/control.sock
 vmia display /path/to/control.sock
 ```
 
-The host window appears after the first guest frame. Closing it disconnects the viewer. Use `elfrun instance-stop /path/to/control.sock` to shut down the instance.
+The host window appears after the first guest frame. Closing it disconnects the viewer. Use `vmia stop-darwin /path/to/control.sock` to shut down the instance.
 
 Use `ELFRUN_TRACE=1` to trace guest system calls and child program loads. On the installed macOS root, `com.apple.nfsconf` ran the original `/sbin/mount_nfs configupdate` and exited successfully. The original `syslogd` activated `com.apple.system.logger`. The original `dirhelper` daemon registers with guest `launchd` after setting up activity tracking in the VMIA process table.
 
 On macOS build `25A362` the boot smoke test checks that the original Mach-O `launchd` starts as guest PID 1 and launches `com.apple.xpc.smd` from the same root.
 
 ```sh
-sh tests/elf-runtime/darwin_abi_smoke.sh /absolute/path/to/elfrun work/darwin-boot boot-darwin /path/to/macos-rootfs
+sh tests/elf-runtime/darwin_abi_smoke.sh /absolute/path/to/vmia work/darwin-boot boot-darwin /path/to/macos-rootfs
 ```
 
 Each boot starts with an empty `/private/var/folders` in the upper layer. On the installed macOS root, the original `dirhelper` creates the boot user's cache tree with its `folders` storage label and `SF_NOUNLINK` flags. The macOS launcher verifies the Apple signatures of `dirhelper` and dyld and supplies their digests to the core. The core matches the actual executable and interpreter loaded from the read-only root and limits label assignment to descendants of `/private/var/folders`. The protection prevents guest deletion, renaming or replacement of the marked directories.

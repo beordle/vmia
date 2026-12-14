@@ -323,7 +323,7 @@ Darwin 和 Linux 现在共用 `host/posix/host_sync_host.h` 的原子读写锁�
 
 **`GuestContext` 的开销。** syscall 是热路径，不能每次都复制全部寄存器（包括向量寄存器）。`GuestContext` 分成两部分：通用寄存器、PC、SP、标志是一个定长结构，引擎的线程状态里直接内嵌它，所以"转换"是取一个指针；浮点和向量寄存器经两个函数按需读写，只有信号帧和 `ptrace` 类操作会用到。
 
-**完成标准。** `core/` 里没有 `machine == GUEST_MACHINE_X86_64` 这类判断（剩余的在阶段 3、4 随对应语义一起消除，本阶段结束时用 `grep` 记录剩余数量）；回归套件的失败名单不变；按 `PERFORMANCE_HANDOFF.md` 复测 syscall 密集的指标，没有下降。
+**完成标准。** `core/` 里没有 `machine == GUEST_MACHINE_X86_64` 这类判断（剩余的在阶段 3、4 随对应语义一起消除，本阶段结束时用 `grep` 记录剩余数量）；回归套件的失败名单不变；按 `tests/perf/README.md` 复测 syscall 密集的指标，没有下降。
 
 ## 完成标准
 

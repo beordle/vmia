@@ -28,7 +28,7 @@
 | gVisor syscall 测试 | 当时由 `tests/elf-runtime/gvisor/build.py` 构建（现为 `suite.py --suite gvisor`，见 `tests/external/`） | 83 个套件共 883 项通过 |
 | musl libc-test | 仓库内没有入口，待确认运行方式 | 135/144 |
 | Open POSIX Test Suite | 仓库内没有入口，待确认运行方式 | 566/580 |
-| 性能 | `runtime/PERFORMANCE_HANDOFF.md` 的"重跑命令"一节 | 见该文档的表格 |
+| 性能 | `tests/perf/README.md` | 见 `tests/perf/results/` |
 
 **记录格式。** 每个套件一节，写明：宿主系统版本、构建命令和环境变量、通过数和总数、失败用例名单。失败名单比通过数更重要，后续每一步对比的是名单。
 
@@ -144,7 +144,6 @@ zig 自带的 macOS 头文件不含上面三个 SDK 头文件。**实际做法�
 
 ## 0.6 文档里的小错误
 
-- `runtime/PERFORMANCE_HANDOFF.md:60` 写的是 `build_aarch64.py`，实际文件是 `build_aarch64.sh`。
 - 同一行说 ARM64 worker"已交叉编译通过"，与 0.3 的现状不符。0.3 完成后这句话才成立。
 
 ## 0.7 同步原语从 `core/` 里分离，`core/` 在 Linux 上编译

@@ -224,7 +224,7 @@ const ExecHooks *exec_hooks(void);
 | --- | --- |
 | `runtime/README.md` 的 "Fixed-address AArch64 ELF on macOS"、"Load-time AOT"、"Offline packages and RocksDB" | 移到 `archive/exec-legacy/README.md`；固定地址 ELF 一节改写为"走影子引擎" |
 | `runtime/README.md` | 新增一节"执行引擎"（原地执行退役后只说明影子引擎） |
-| 根 `README.md`、`PERFORMANCE_HANDOFF.md`、`tests/elf-runtime/README.md` | 去掉指向 `TRACE_COMPILATION.md` 和 Unicorn 的内容，改指 `archive/exec-legacy/` |
+| 根 `README.md`、`tests/elf-runtime/README.md` | 去掉指向 `TRACE_COMPILATION.md` 和 Unicorn 的内容，改指 `archive/exec-legacy/` |
 
 ## 本阶段完成后的状态
 

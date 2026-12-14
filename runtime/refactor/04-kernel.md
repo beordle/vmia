@@ -189,7 +189,7 @@ void kernel_signal_swap_mask(KernelTask *task, uint64_t new_mask, uint64_t *old_
 - `abi/aarch64/signal_frame.c` 不包含任何宿主头文件，在 Linux 上有单元测试：写入一个帧再读回，寄存器一致；帧内各字段的偏移与 Linux 的 `struct rt_sigframe` 一致。
 - `tests/core/test_signal.c`：`kernel_signal_take` 的选择顺序（线程级先于进程级，标准信号先于实时信号，实时信号按号码从小到大）、`SA_RESETHAND`、`SA_NODEFER`、`SIGKILL` 和 `SIGSTOP` 不可屏蔽、`SA_RESTART` 对可重启和不可重启 syscall 的区别。
 
-**验证用例。** `signal.*`、`thread.*`；gVisor 的 `sigaction`、`sigprocmask`、`sigaltstack`、`sigtimedwait`、`kill`、`signalfd`、`ppoll`、`pselect`、`epoll`。按 `PERFORMANCE_HANDOFF.md` 复测，确认异步投递路径没有变慢。
+**验证用例。** `signal.*`、`thread.*`；gVisor 的 `sigaction`、`sigprocmask`、`sigaltstack`、`sigtimedwait`、`kill`、`signalfd`、`ppoll`、`pselect`、`epoll`。按 `tests/perf/README.md` 复测，确认异步投递路径没有变慢。
 
 **进展。** 第一次提交（处置表、掩码）已完成：`core/task/sys_signal.c` 实现 `rt_sigaction`、`rt_sigprocmask`、`kernel_signal_swap_mask`（`ppoll`、`pselect6`、`epoll_pwait` 的临时掩码）和 `kernel_signal_on_exec`；处置表是 `KernelProcess.actions`，掩码是 `KernelTask.signal_mask`，新线程经 `kernel_task_clone` 继承。`GUEST_SIGACTION`、`GUEST_SIGMASK` 和 `GuestHost.exchange_signal_mask` 已删除，四个 worker 的副本随之删除；macOS 只剩一份掩码（2.3 的修正一并完成：`darwin_guest.c` 的线程局部掩码和 `DarwinThread.signal_mask` 都换成当前线程的 `KernelTask`，经 `darwin_guest_attach_task` 指定）。单元测试是 `tests/core/test_signal.c`。备用栈随第三次提交（信号帧）一起进 core，因为 `SS_ONSTACK` 要看 guest 的栈指针。
 
@@ -383,7 +383,7 @@ Apple HV 对顺序访问的私有匿名区域尝试合并 2 到 4 个完整宿�
 
 **完成标准。** 8 个枚举项删除；`grep -n 'regions\[' macos/darwin_guest.c windows/memory.c windows/worker.c` 无结果（区域表只由 `core/mm/mm.c` 修改）；平台代码里没有 `process->engine->invalidate` 以外的失效调用，且这些调用也都在 `core/`。
 
-**验证用例。** `fixtures/memory_permissions.c`、`fixtures/mmap_alias.c`；`rewrite.elf-jit-*` 中保留下来的用例；`node.*`（V8 大量使用 `mprotect`）；gVisor 的 `mmap`、`mprotect`、`mremap`、`munmap`、`brk`、`madvise`、`mincore`、`msync`。**必须**按 `PERFORMANCE_HANDOFF.md` 复测 Bun 和 Claude Code 的启动指标。
+**验证用例。** `fixtures/memory_permissions.c`、`fixtures/mmap_alias.c`；`rewrite.elf-jit-*` 中保留下来的用例；`node.*`（V8 大量使用 `mprotect`）；gVisor 的 `mmap`、`mprotect`、`mremap`、`munmap`、`brk`、`madvise`、`mincore`、`msync`。**必须**按 `tests/perf/README.md` 复测 Bun 和 Claude Code 的启动指标。
 
 **风险。** 这是本阶段风险最高的一步。JIT 引擎依赖 `mprotect` 之后旧翻译被及时丢弃，漏掉一处失效会表现为偶发的错误执行。单独合并，不与其他子步骤混在一起。
 

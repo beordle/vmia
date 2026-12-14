@@ -23,6 +23,9 @@ runtime/tools/release/
 # Experiment handoff of the Mach-O guest: a personal home path, an internal branch, a third-party
 # company's internal security daemon, unreleased commit hashes.
 runtime/DARWIN_HANDOFF.md
+# An agent skill sheet that advertises experiments far beyond the release (GPU hot-plug migration,
+# WebRTC post-copy, CloudFs); AGENTS.md is the agents' guide of the public tree.
+SKILL.md
 
 # --- 2. Private CI infrastructure ------------------------------------------------------------------
 # Self-hosted runner policy pinned to the private repository's numeric ID, the maintainer's
@@ -30,6 +33,7 @@ runtime/DARWIN_HANDOFF.md
 # runners shared with other projects. A public repository must not offer them to pull requests.
 # Its own checks are .github/workflows/ci.yml, on GitHub's hosted runners, which stays.
 .github/runner/
+.github/workflows/live-handoff.yml
 .github/workflows/npm-publish.yml
 .github/workflows/platform-baseline.yml
 .github/workflows/regression.yml

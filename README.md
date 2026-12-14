@@ -20,11 +20,13 @@ tick 1000000
 tick 1100000
 ```
 
-The shell kept its counter in memory across the move. Every migration direction in the
-[capability matrix](tests/matrix/CAPABILITY_MATRIX.md) checks that the count continues
-without missing or repeating a tick. These directions include Linux ↔ macOS (Apple Silicon and Rosetta),
-WebAssembly ↔ macOS Rosetta and iOS Simulator ↔ macOS and Linux. Cross-host migration is
-**experimental** and is not part of the release checks.
+The shell kept its counter in memory across the move. Every push to `main` carries a running
+guest between Linux x86-64, native Windows x64 and WebAssembly (Node.js), in all six directions,
+and checks that the count continues without missing or repeating a tick
+([`tests/migrate/across.py`](tests/migrate/across.py)). Linux ↔ macOS (Apple Silicon and Rosetta),
+WebAssembly ↔ macOS Rosetta and iOS Simulator ↔ macOS have been run by hand on a Mac and are not
+checked continuously ([capability matrix](tests/matrix/CAPABILITY_MATRIX.md)). Migration is alpha
+like the rest of VMIA: it is not yet part of the release archive checks.
 
 **Use case: AI agents that wait for a human.** An agent proposes a patch and asks for approval.
 VMIA saves the agent process, so the worker can be released. After approval, the agent resumes
@@ -100,7 +102,7 @@ succeeds but nobody has run it on that host yet.
 | Linux x86-64 | x86-64 | Runs; the reference host. Release-checked: run, snapshot, restore |
 | Linux ARM64 | AArch64 | Runs (tested in QEMU) |
 | macOS, Apple Silicon | AArch64; x86-64 through Rosetta | Runs. Release-checked: AArch64 run, snapshot, restore. Engines: `shadow` and Apple Hypervisor (`hv`) |
-| Windows x64 | x86-64 | Tested under Wine. Native Windows results are not recorded in the matrix yet |
+| Windows x64 | x86-64 | Runs. Every push to `main` runs the guest smoke test (about 300 checks) and migration on a native Windows machine |
 | Windows ARM64 | AArch64 | Compiled only |
 | WebAssembly: Node.js, Chromium | x86-64, AArch64 | Runs; one `vmia.wasm` for both ISAs. Networking only through a Wisp relay (TCP and DNS, no raw UDP) |
 | iOS (in an app) | AArch64 | iOS Simulator only; physical devices are compiled only |
