@@ -530,7 +530,7 @@ The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (
 
 ### CI 运行器上的未修失败（AMD EPYC 9754，非特权用户，2026-12-14）
 
-矩阵改为与提交的参考答案比较、rootfs 由 vmia 里的 apk 构建之后（49-app-matrix.md），在项目的 Linux 运行器上以 CI 用户、在 CI 的 systemd 沙箱里跑完整矩阵（`check_build.sh --only T`）。三个工作负载时有时无地失败（最后一次完整运行 15 通过、3 失败：`go.test-nethttp`、`java.stress`、`node.npm`），都在共用的 x86-64 shadow 引擎或 Linux worker 一侧，未修，未在 Intel 机器上对照：
+矩阵改为与提交的参考答案比较、rootfs 由 vmia 里的 apk 构建之后（52-app-matrix.md），在项目的 Linux 运行器上以 CI 用户、在 CI 的 systemd 沙箱里跑完整矩阵（`check_build.sh --only T`）。三个工作负载时有时无地失败（最后一次完整运行 15 通过、3 失败：`go.test-nethttp`、`java.stress`、`node.npm`），都在共用的 x86-64 shadow 引擎或 Linux worker 一侧，未修，未在 Intel 机器上对照：
 
 | 应用 | 现象（失败签名） | 频率 | 已知的 | 处理 |
 | --- | --- | --- | --- | --- |

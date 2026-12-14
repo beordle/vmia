@@ -5,7 +5,7 @@ exercises what that kind of program needs from a kernel, under vmia, and compare
 with what it answers natively. The question it answers is "does this program work under vmia, and
 how much slower is it". The syscall-level suites (`tests/linux`, LTP) cannot answer that question.
 Defects found with it are in `runtime/refactor/90-known-defects.md`, "应用矩阵" (the application
-matrix); the design is `runtime/refactor/49-app-matrix.md`.
+matrix); the design is `runtime/refactor/52-app-matrix.md`.
 
 ## Running it
 
