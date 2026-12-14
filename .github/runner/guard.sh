@@ -10,12 +10,17 @@ import sys
 env = os.environ
 with open(env["GITHUB_EVENT_PATH"], encoding="utf-8-sig") as source:
     event = json.load(source)
-repo = event["repository"]
 kind = env["GITHUB_EVENT_NAME"]
+# A scheduled run's payload may hold no repository: then the runner's own word for it. Every other
+# event's must.
+if kind == "schedule" and "repository" not in event:
+    repo_id = int(env.get("GITHUB_REPOSITORY_ID") or 0)
+else:
+    repo_id = event["repository"]["id"]
 ref = env["GITHUB_REF"]
 workflow = env["GITHUB_WORKFLOW_REF"]
 prefix = "beordle/vmia/.github/workflows/"
-if not (repo["id"] == 1494010421
+if not (repo_id == 1494010421
         and env["GITHUB_REPOSITORY"] == "beordle/vmia"
         and env["GITHUB_ACTOR_ID"] == "2276098"
         and env["GITHUB_TRIGGERING_ACTOR"] == "beordle"):
@@ -28,7 +33,11 @@ if ref == "refs/heads/main":
     if push:
         allowed = ("release-preflight", "runtime")
     elif kind == "workflow_dispatch":
-        allowed = ("release-preflight", "runtime", "release", "wasm-sdk")
+        allowed = ("release-preflight", "runtime", "release", "wasm-sdk", "site")
+    elif kind == "schedule":
+        # The nightly prerelease: release.yml's schedule, on main's commit (refactor/51-release.md,
+        # section 4.2). GitHub runs a schedule only on the default branch.
+        allowed = ("release",)
 elif kind == "merge_group" and re.fullmatch(r"refs/heads/gh-readonly-queue/main/pr-[0-9]+-[0-9a-f]{40}", ref):
     # The merge queue's candidate for main: the maintainer put the pull request in the queue.
     allowed = ("runtime",)
