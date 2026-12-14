@@ -179,6 +179,7 @@ for obj in "$WORK/musl_objs"/*.o; do
     KEPT=$((KEPT + 1))
 done
 
+rm -f "$OUT_DIR/lib/libvmia_musl_pure.a"
 xargs "$ZIG_BIN" ar rcs "$OUT_DIR/lib/libvmia_musl_pure.a" < "$PURE_LIST"
 echo "    kept $KEPT pure-C musl objects (filtered $SKIPPED WASI/overlapping objects)"
 
@@ -600,9 +601,10 @@ while [ "\$I" -le "\$N" ]; do
             IDX=\$((IDX + 1))
             obj="\$TMP/obj_\$IDX.o"
             # shellcheck disable=SC2086
-            "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -I "\$SDK/include" \$CCFLAGS_LIST -c "\$arg" -o "\$obj"
+            "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -mno-tail-call -I "\$SDK/include" \$CCFLAGS_LIST -c "\$arg" -o "\$obj"
             OBJ_LIST="\$OBJ_LIST \$obj"
             ;;
+        -lm|-lpthread|-lrt) ;;
         *)
             LFLAGS_LIST="\$LFLAGS_LIST \$arg"
             ;;
@@ -611,7 +613,7 @@ while [ "\$I" -le "\$N" ]; do
 done
 
 # shellcheck disable=SC2086
-exec "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -nostdlib \\
+"\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -nostdlib \\
     -Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=262144 \\
     \$OBJ_LIST \$LFLAGS_LIST -o "\$OUT_FILE" \\
     "\$SDK/lib/libc++.a" \\
@@ -619,6 +621,7 @@ exec "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -no
     "\$SDK/lib/libvmia_libc.a" \\
     "\$SDK/lib/libvmia_musl_pure.a" \\
     "\$SDK/lib/libcompiler_rt.a"
+exit \$?
 EOF
 chmod +x "$OUT_DIR/bin/vmia-c++"
 
