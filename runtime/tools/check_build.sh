@@ -20,7 +20,8 @@
 #
 # A  the source layout holds (tools/check_layout.sh: include directions, no host system headers in
 #    core/, abi/, arch/ and engine/, every compilation unit in sources.txt, no committed
-#    executables), and core/ compiles with the host C compiler (Linux); and the capability results'
+#    executables), every GitHub workflow parses (tools/check_workflows.sh: and actionlint passes,
+#    where it is installed), and core/ compiles with the host C compiler (Linux); and the capability results'
 #    tools pass their unit tests on synthetic reports (tests/results/test_results.py: collection,
 #    the regression diff, the results branch's store and tables; tests/elf-runtime/test_baseline.py;
 #    refactor/49-results.md), with python3, else A says it skipped them
@@ -181,7 +182,8 @@ full=ABCDEGHIVWXLKSNMRU
 scenarios='
 *.md                                -
 runtime/refactor/*                  -
-.github/*                           -
+.github/*                           A
+runtime/tools/check_workflows.sh    A
 tests/results/*                     A
 tests/elf-runtime/baseline*.py      A
 tests/elf-runtime/test_baseline.py  A
@@ -547,6 +549,12 @@ check_A() {
         fail A "source layout (tools/check_layout.sh)"
         return
     fi
+    if ! sh "$runtime/tools/check_workflows.sh" >"$out/A.workflows.log" 2>&1; then
+        sed 's/^/  /' "$out/A.workflows.log" | tail -n 40
+        fail A "GitHub workflows (tools/check_workflows.sh)"
+        return
+    fi
+    sed 's/^/  /' "$out/A.workflows.log"
     files="$(find "$runtime/core" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
     # core/fetch includes Mbed TLS through the [fetch] section's include path.
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces

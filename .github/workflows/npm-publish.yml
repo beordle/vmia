@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   version:
-    if: &trusted-alpha >-
+    if: >-
       github.repository_id == '1494010421' && github.event.repository.private == true &&
       github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.event_name == 'push' && github.event.created && !github.event.deleted &&
@@ -51,7 +51,11 @@ jobs:
       version: ${{ needs.version.outputs.label }}
 
   publish:
-    if: *trusted-alpha
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      startsWith(github.ref, 'refs/tags/npm/v')
     needs: [version, sdk]
     runs-on: ubuntu-latest
     timeout-minutes: 10
