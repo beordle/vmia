@@ -26,6 +26,12 @@
 # SANITIZE=leak builds the leak-checking worker instead (tests/leak/run.sh): LeakSanitizer, which
 # needs no shadow memory, linked as an ordinary PIE (a sanitizer's runtime is not linked
 # statically), and the process's end asks for its check (host/linux/leak_check.h).
+# SANITIZE=undefined builds the worker with UndefinedBehaviorSanitizer (tests/ubsan/run.sh): it has
+# no shadow memory either, and its reports go on (recoverable), each to UBSAN_OPTIONS's log_path.
+# Not -fsanitize=function: the worker calls the code its engine generates through function
+# pointers, and that code has no type signature before it for the check to read. The no-vector
+# zone (core/no_vector.h) cannot call the sanitizer's runtime, which uses vector registers while
+# the guest's are live: its sources check the same with -fsanitize-trap, an inline ud2 for each.
 # AddressSanitizer cannot build a worker: its shadow memory lies in the guest's arena.
 set -eu
 
@@ -139,8 +145,13 @@ case ${SANITIZE:-} in
         cflags="$cflags -fsanitize=leak -fno-omit-frame-pointer"
         link='-pie -fsanitize=leak'
         ;;
+    undefined)
+        cflags="$cflags -fsanitize=undefined -fno-sanitize=function -fno-omit-frame-pointer"
+        zone_cflags='-fsanitize-trap=undefined'
+        link='-pie -fsanitize=undefined'
+        ;;
     *)
-        printf 'build_linux.sh: SANITIZE=%s: only leak is supported\n' "$SANITIZE" >&2
+        printf 'build_linux.sh: SANITIZE=%s: only leak and undefined are supported\n' "$SANITIZE" >&2
         exit 2
         ;;
 esac
@@ -149,12 +160,31 @@ esac
 # (tools/objects.sh), into BUILD_DIR/obj.
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
+# The no-vector zone's sources (core/no_vector.h) apart, when the build gives them flags of their own.
+zone_sources= other_sources=$sources
+if [ -n "${zone_cflags:-}" ]; then
+    other_sources=
+    for source in $sources; do
+        if grep -q '^#include "core/no_vector.h"' "$source"; then zone_sources="$zone_sources $source"
+        else other_sources="$other_sources $source"; fi
+    done
+fi
 # shellcheck disable=SC2086 # one path per word; paths contain no spaces
 if ! objects=$(objects_compile "$build_dir/obj" "$cc" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -fPIE \
-        -I "$runtime" $cflags -- $sources); then
+        -I "$runtime" $cflags -- $other_sources); then
     # shellcheck disable=SC2086
-    objects_failed "$build_dir/obj" $sources >&2
+    objects_failed "$build_dir/obj" $other_sources >&2
     exit 1
+fi
+if [ -n "$zone_sources" ]; then
+    # shellcheck disable=SC2086
+    if ! zone_objects=$(objects_compile "$build_dir/obj" "$cc" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror \
+            -fPIE -I "$runtime" $cflags $zone_cflags -- $zone_sources); then
+        # shellcheck disable=SC2086
+        objects_failed "$build_dir/obj" $zone_sources >&2
+        exit 1
+    fi
+    objects="$objects $zone_objects"
 fi
 # The no-vector zone's objects keep to its rules (core/no_vector.h), x86-64 only.
 if [ "$arch" = "x86_64" ]; then

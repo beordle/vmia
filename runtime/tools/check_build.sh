@@ -91,11 +91,13 @@
 #    (embed/web/cloudflare/snapshots.mjs, its unit test first), the link restores the shell in another
 #    context and natively (section 6.7). Skipped without Node, VMIA_TEST_ROOTFS, Playwright
 #    (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
-# K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
-#    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
-#    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
-#    a process with threads (LLVM 18's compiler-rt; Ubuntu: libclang-rt-18-dev); skipped without
-#    one. In --full, not the development level: it runs L's programs a second time.
+# K  the worker's sanitizers. Leak checks (tests/leak/run.sh): the Linux x86-64 worker built with
+#    LeakSanitizer runs L's guest programs, and every process it is checks its heap as it ends;
+#    fails on a leak. Then undefined behaviour checks (tests/ubsan/run.sh): the worker built with
+#    UndefinedBehaviorSanitizer runs them again; fails on any report. Needs an x86-64 Linux host,
+#    zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of a process
+#    with threads and with UBSan's runtime (LLVM 18's compiler-rt; Ubuntu: libclang-rt-18-dev);
+#    skipped without one. In --full, not the development level: it runs L's programs twice more.
 # F  fuzzing of the parsers that read what others send (tests/fuzz/run.sh; refactor/53-fuzzing.md):
 #    libFuzzer harnesses of the snapshot reader, the rootfs pack, the archive unpacker, the ELF
 #    loader and the HTTP/1.1 response reader, built with clang's AddressSanitizer and
@@ -371,7 +373,7 @@ tests/web/*                         H
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              LR
-runtime/tools/build_linux.sh        LR
+runtime/tools/build_linux.sh        LRK
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
 runtime/tools/pack_rootfs.py        SMVHF
@@ -421,6 +423,7 @@ tests/linux/share.c                 LS
 tests/linux/known_failures.sh       LS
 tests/linux/*                       LK
 tests/leak/*                        K
+tests/ubsan/*                       K
 tests/fuzz/*                        F
 tests/net/*                         LN
 examples/coding-agent/*             L
@@ -980,11 +983,14 @@ check_K() {
     elif ! "$leak_cc" -fsanitize=leak "$probe.c" -o "$probe" >/dev/null 2>&1; then
         skip K "$leak_cc has no LeakSanitizer; set LEAK_CC (clang needs its compiler-rt)"
     elif need_zig K; then
-        if ZIG="$zig" CC="$leak_cc" sh "$runtime/../tests/leak/run.sh" "$out/K" >"$out/K.log" 2>&1; then
-            pass K
-        else
+        if ! ZIG="$zig" CC="$leak_cc" sh "$runtime/../tests/leak/run.sh" "$out/K" >"$out/K.log" 2>&1; then
             sed 's/^/    /' "$out/K.log" | tail -n 40
             fail K "leaks in the Linux worker"
+        elif ! ZIG="$zig" CC="$leak_cc" sh "$runtime/../tests/ubsan/run.sh" "$out/K-ubsan" >"$out/K-ubsan.log" 2>&1; then
+            sed 's/^/    /' "$out/K-ubsan.log" | tail -n 40
+            fail K "undefined behaviour in the Linux worker"
+        else
+            pass K
         fi
     fi
 }

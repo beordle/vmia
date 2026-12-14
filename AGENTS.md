@@ -228,8 +228,9 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   overflows) and its leak checker; every `*_init` there needs its `*_destroy` before the test ends.
   The worker cannot run under AddressSanitizer (its shadow memory lies in the guest's arena), so
   check K builds it with LeakSanitizer alone (`SANITIZE=leak`, clang with `libclang-rt-18-dev`:
-  GCC 13's deadlocks in a forked child) and fails when any guest process leaks.
-  `tests/leak/run.sh` says what it covers and what it cannot.
+  GCC 13's deadlocks in a forked child) and fails when any guest process leaks, then with
+  UndefinedBehaviorSanitizer (`SANITIZE=undefined`, which has no shadow memory) and fails on any
+  report. `tests/leak/run.sh` and `tests/ubsan/run.sh` say what they cover and what they cannot.
 - Untrusted input. The parsers of what others send (snapshots, which the browser page shares by
   link, rootfs packs, tar/gzip/zstd archives, ELF files, HTTP responses) are fuzzed with libFuzzer
   under AddressSanitizer and UBSan: check F (`tests/fuzz/run.sh`, `runtime/refactor/53-fuzzing.md`).
