@@ -7090,13 +7090,20 @@ static int darwin_service_reply(KernelTask *task, const DarwinHost *darwin,
             if (type == 0) {
                 DarwinMachPortDescriptor descriptor;
                 memcpy(&descriptor, native + offset, sizeof(descriptor));
-                if (descriptor.name && descriptor.disposition == MACH_MOVE_SEND) {
+                if (descriptor.name && (descriptor.disposition == MACH_MOVE_SEND ||
+                                        descriptor.disposition == MACH_MOVE_SEND_ONCE)) {
                     DarwinPort *port = darwin_import_service(&task->process->darwin, darwin, service_flags, descriptor.name);
                     memset(native + offset, 0, sizeof(descriptor.name));
                     if (!port) { result = DARWIN_KERN_NO_SPACE; break; }
-                    ++port->send_refs;
-                    imported[imports].name = port->name;
-                    imported[imports++].right = 0;
+                    if (descriptor.disposition == MACH_MOVE_SEND_ONCE) {
+                        ++port->send_once_refs;
+                        imported[imports].name = port->name;
+                        imported[imports++].right = 2;
+                    } else {
+                        ++port->send_refs;
+                        imported[imports].name = port->name;
+                        imported[imports++].right = 0;
+                    }
                     descriptor.name = port->name;
                 } else if (descriptor.name && descriptor.disposition == MACH_MOVE_RECEIVE && darwin->service_receiver_adopt) {
                     DarwinAbiState *state = &task->process->darwin;
@@ -7117,6 +7124,45 @@ static int darwin_service_reply(KernelTask *task, const DarwinHost *darwin,
                 }
                 memcpy(output + offset, &descriptor, sizeof(descriptor));
                 offset += sizeof(descriptor);
+            } else if (type == 4 && header.size - offset >= sizeof(DarwinMachGuardedPortDescriptor)) {
+                DarwinMachGuardedPortDescriptor guarded;
+                memcpy(&guarded, native + offset, sizeof(guarded));
+                size_t name_off = offset + offsetof(DarwinMachGuardedPortDescriptor, name);
+                if (guarded.name && (guarded.disposition == MACH_MOVE_SEND ||
+                                     guarded.disposition == MACH_MOVE_SEND_ONCE)) {
+                    DarwinPort *port = darwin_import_service(&task->process->darwin, darwin, service_flags, guarded.name);
+                    memset(native + name_off, 0, sizeof(guarded.name));
+                    if (!port) { result = DARWIN_KERN_NO_SPACE; break; }
+                    if (guarded.disposition == MACH_MOVE_SEND_ONCE) {
+                        ++port->send_once_refs;
+                        imported[imports].name = port->name;
+                        imported[imports++].right = 2;
+                    } else {
+                        ++port->send_refs;
+                        imported[imports].name = port->name;
+                        imported[imports++].right = 0;
+                    }
+                    guarded.name = port->name;
+                } else if (guarded.name && guarded.disposition == MACH_MOVE_RECEIVE && darwin->service_receiver_adopt) {
+                    DarwinAbiState *state = &task->process->darwin;
+                    uint32_t gopts = (guarded.flags & 1u) ? DARWIN_MPO_CONTEXT_AS_GUARD : 0;
+                    uint32_t name = darwin_receive_port(state, gopts, 16, guarded.context);
+                    if (!name) { result = DARWIN_KERN_NO_SPACE; break; }
+                    DarwinPort *port = darwin_port(state, name);
+                    result = darwin->service_receiver_adopt(name, guarded.name, &port->receiver);
+                    if (result) { *port = (DarwinPort){0}; break; }
+                    port->endpoint = guarded.name;
+                    port->service_flags = service_flags;
+                    memset(native + name_off, 0, sizeof(guarded.name));
+                    imported[imports].name = name;
+                    imported[imports++].right = 1;
+                    guarded.name = name;
+                } else if (guarded.name) {
+                    result = DARWIN_KERN_NOT_SUPPORTED;
+                    break;
+                }
+                memcpy(output + offset, &guarded, sizeof(guarded));
+                offset += sizeof(guarded);
             } else if ((type == 1 || type == 3) && header.size - offset >= sizeof(DarwinMachOolDescriptor)) {
                 DarwinMachOolDescriptor descriptor;
                 memcpy(&descriptor, native + offset, sizeof(descriptor));
