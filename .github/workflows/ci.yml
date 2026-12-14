@@ -32,6 +32,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # GitHub's hosted runners are of more than one CPU, and some checks depend on which: the
+      # compat fuzzing in L picks its vector instructions from what the CPU has (avx512, avx2, sse).
+      - name: CPU
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          grep -m1 '^flags' /proc/cpuinfo
+          # Five levels of page tables (Linux lists la57 only when it enabled them): the native
+          # user address space then ends at 2^56 less a page, not 2^47 (tests/linux/smoke.c,
+          # user_space_end; tests/arch/x86_64/test_ir_diff.c).
+          if grep -m1 '^flags' /proc/cpuinfo | grep -qw la57; then echo 'la57: yes'; else echo 'la57: no'; fi
+          echo "kernel: $(uname -r)"
       - name: Tools
         run: |
           set -eu

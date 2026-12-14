@@ -379,6 +379,10 @@ static void check_hangup(int detach) {
 // A session leader on the replica `name` (TOSTOP set) whose grandchild, in a group of its own,
 // is orphaned when its parent ends: in the background, it reads and writes the terminal, and
 // tells `to` whether both failed with EIO. The leader waits for a byte on `hold` before it ends.
+// The grandchild reads only once its parent has ended, which it knows by its parent's id, taken
+// before it was forked: getppid() in the grandchild may already be the subreaper's. Before, its
+// group is not orphaned, and SIGTTIN would stop it. However long that takes: the caller's read of
+// the verdict is the watchdog.
 static _Noreturn void orphan_reader(const char *name, int to, int hold) {
     setsid();
     int terminal = open(name, O_RDWR);
@@ -388,11 +392,11 @@ static _Noreturn void orphan_reader(const char *name, int to, int hold) {
     tcsetattr(terminal, TCSANOW, &modes);
     pid_t middle = fork();
     if (middle == 0) {
+        pid_t parent = getpid();
         pid_t reader = fork();
         if (reader == 0) {
             setpgid(0, 0);
-            pid_t parent = getppid();
-            for (int waited = 0; getppid() == parent && waited < 500; ++waited) sleep_ms(10);
+            while (getppid() == parent) sleep_ms(10);
             char byte;
             int read_eio = read(terminal, &byte, 1) == -1 && errno == EIO;
             int write_eio = write(terminal, "x", 1) == -1 && errno == EIO;

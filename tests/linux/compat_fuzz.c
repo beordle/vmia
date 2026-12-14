@@ -1406,6 +1406,7 @@ static int u_call(void) {
 
 // Far branches: within 32-bit code, into 64-bit code and back (Wine's thunks), IRET.
 extern char fz_helper64[];
+static int calls64; // the case calls 64-bit code (run_case)
 static int u_far(void) {
     unsigned k = below(7);
     switch (k) {
@@ -1432,6 +1433,7 @@ static int u_far(void) {
     case 2: case 3: { // CALL FAR 0x33:helper, directly or through an m16:32
         if (!is_free(EAX) || !is_free(EDX)) return 0;
         uint32_t helper = (uint32_t)(uintptr_t)fz_helper64;
+        calls64 = 1;
         if (k == 2) b(0x9a), d32(helper), w16(0x33);
         else {
             uint32_t addr = DATA_BASE + 0x1000u + below(0xd000u);
@@ -1696,6 +1698,9 @@ static void epilogue(void) {
     if (isa == 2)
         for (unsigned i = 0; i < 8; ++i) b(0xc4), b(0xe1), b(0xf8), b(0x91), b(0x05 | i << 3), d32(OUT(OUT_K) + i * 8);
     b(0xfc); // cld: 64-bit code expects DF clear
+    // ESP off the case's stack, which run_case hashes whole: 64-bit code may find what lies below
+    // its red zone written over (a translation may keep its own data there).
+    b(0xbc), d32(OUT(OUT_SIZE));
     b(0xea), d32(0), w16(0x33);
 }
 
@@ -1803,7 +1808,7 @@ static void run_case(uint64_t seed, unsigned index) {
 
     rng ^= 0x7f4a7c159e3779b9ull;
     slot = (uint8_t *)(uintptr_t)(CODE_BASE + (index % opt_slots) * CODE_SLOT);
-    P = slot, code_end = slot + CODE_JIT - 64, overflow = 0, R = 0, stack_depth = 0;
+    P = slot, code_end = slot + CODE_JIT - 64, overflow = 0, R = 0, stack_depth = 0, calls64 = 0;
     prologue();
     uint32_t unit_at[256];
     unsigned n = 0;
@@ -1835,9 +1840,17 @@ static void run_case(uint64_t seed, unsigned index) {
     __asm__ volatile("ldmxcsr %0" ::"m"(mxcsr));
     if (fz_avx) __asm__ volatile("vzeroupper");
 
-    // The stack from ESP up: what lies below ESP is not the program's (a signal frame may land there
-    // at any time).
-    uint32_t esp = fz_fault.sig ? (uint32_t)fz_fault.gpr[ESP] : ((const uint32_t *)(uintptr_t)OUT(OUT_GPR))[ESP];
+    // The stack from ESP up; of a case that ran to its end without calling 64-bit code, the whole
+    // stack. Below ESP is not the program's to write (a signal frame may land there), but the
+    // handlers here run on the alternate stack, so natively nothing but the case's code writes
+    // there: code that lowers ESP (ENTER, SUB) and reads what it has not written reads what was
+    // left there, and a translation that kept its own data below ESP would show (case 383 of seed 1
+    // with isa=avx2: ENTER, then VPERMD from [ESP]). 64-bit code has a red zone of 128 bytes only,
+    // below which the worker's translation of it keeps data, as signal frames may land there
+    // (arch/x86_64/shadow_emit.c).
+    uint32_t esp = fz_fault.sig ? (uint32_t)fz_fault.gpr[ESP]
+                   : calls64    ? ((const uint32_t *)(uintptr_t)OUT(OUT_GPR))[ESP]
+                                : STACK_BASE;
     if (esp < STACK_BASE || esp > STACK_BASE + STACK_SIZE) esp = STACK_BASE;
     uint64_t data = fnv((void *)(uintptr_t)DATA_BASE, DATA_SIZE, 0xcbf29ce484222325ull);
     if (opt_data)
