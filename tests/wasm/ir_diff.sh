@@ -1,8 +1,9 @@
 #!/bin/sh
 # The IR's WebAssembly back end (runtime/arch/ir/wasm.h) against the IR interpreter
 # (refactor/39-aot.md, section 5): builds tests/wasm/ir_wasm_diff.c for wasm32-wasi with the IR and
-# its x86-64 front end, and runs it in Node: random IR blocks, then x86-64 blocks lifted from
-# VMIA_TEST_ROOTFS's /bin/busybox, each seed's cases run both ways and compared.
+# its x86-64 front end, and runs it in Node: random IR blocks, blocks of random x86-64-v3-crypto
+# instructions (VEX and the rest), then x86-64 blocks lifted from VMIA_TEST_ROOTFS's /bin/busybox,
+# each seed's cases run both ways and compared.
 #
 #   sh tests/wasm/ir_diff.sh [--mt] BUILD_DIR [SEEDS [CASES]]
 #
@@ -56,6 +57,7 @@ seed=1
 while [ "$seed" -le "$seeds" ]; do
     run cfg "$seed" "$cases"
     run ir "$seed" "$cases"
+    run vex "$seed" "$cases"
     seed=$((seed + 1))
 done
 busybox=${VMIA_TEST_ROOTFS:+$VMIA_TEST_ROOTFS/bin/busybox}

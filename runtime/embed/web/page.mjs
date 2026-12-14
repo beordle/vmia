@@ -196,7 +196,7 @@ const showHint = () => {
     code(`curl -fsSL ${new URL('install.sh', location.href).href} | sh`), ', Windows (PowerShell) ',
     code(`irm ${new URL('install.ps1', location.href).href} | iex`), '; then ', code(`vmia restore ${SAVED_NAME}`),
     '. Load (or drop a file here) takes it back, or a native ', code('vmia snapshot'),
-    ' of a guest run with ', code('--cpu x86-64-v2'), ' (this page has no AVX or PCLMULQDQ); a Linux program ',
+    ' from any host: the programs this page starts see an x86-64-v2 CPU, and it runs snapshots of guests that saw up to x86-64-v3-crypto (AVX2, AES-NI), the native default; a Linux program ',
     '(an x86-64 or AArch64 ELF file, static or musl) dropped here runs in the shell.');
   hint.hidden = false;
 };

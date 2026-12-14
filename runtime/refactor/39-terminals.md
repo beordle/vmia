@@ -149,7 +149,7 @@ MIT 许可，ES 模块，不依赖别的包。
 | | Chromium | Firefox | WebKit |
 | --- | --- | --- | --- |
 | 终端、^C、粘贴、改大小，隔离和不隔离 | 过 | 过（粘贴见上） | 过 |
-| Push Back，保存和载入（6.5），隔离和不隔离 | 过 | 过 | 过 |
+| Push Back，保存和载入（6.5），隔离和不隔离 | 过 | 过 | 修后过（6.5 节，"WebKit 里载入卡在 Loading…"） |
 | 页面里的 GPU（`/usr/lib/vmia`） | 有（SwiftShader 上的 WebGPU/WebGL2） | 没有：headless Firefox 没有 WebGL2，驱动的拒绝那一步不做 | 没有：worker 里没有 WebGL2 |
 | Wisp | 过 | 过 | 过 |
 | 预先翻译的代码，两次访问 | 过 | 过 | 修后过（下面） |
@@ -274,6 +274,7 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 - **上限**：Save 在 wasm32 的 4 GiB 地址空间里做快照，guest 的内存也在里面，所以快照加 guest 的内存不能超过它（以及浏览器给一个页面的内存）；`Blob` 由浏览器存放。Load 不受文件大小限制（按段读），但恢复出来的 guest 内存同样在那 4 GiB 里。
 - **跨源隔离**：两种都行，都测：隔离时用线程版的 `vmia-mt.wasm`，不隔离时用 `vmia.wasm`。
 - **检查 H**（`tests/web/page.mjs` 的 `saveAndLoad`，每个引擎、隔离和不隔离各一次）：打开着驱动文件时拒绝并给出 core 的原因（有 GPU 时）；Save，页面里的 shell 接着跑；原生 vmia 在空的 `VMIA_HOME` 里不给 `--root` 恢复它（从页面的服务器取 `rootfs.pack`），shell 的变量、目录、umask、`/dev/pts/0` 都在；载入一个不是快照的文件；把 `session.vmia-snap` 载回页面，shell 接着跑；计数程序（`tests/matrix/counter.c`，和 `tests/migrate/across.py` 的一样）在页面里第 2 拍时 Save & stop，原生恢复从第 3 拍数到 DONE，没有缺也没有重复；原生 vmia（`--cpu x86-64-v2`）第 2 拍时拍下的计数程序在页面里从第 3 拍数到 DONE；默认基线的那个被拒绝，页面给出原因。只有 x86-64：页面的 `vmia.wasm` 有 AArch64 的 worker（`wasm_aarch64.c` 也记 `--root-source`），但页面还没有 AArch64 的根，这里也没有 AArch64 的原生 vmia 可以对照，没有测。
+- **WebKit 里载入卡在 "Loading…"**（2026-12-14 查清）：检查 H 在 WebKit 里时常（大约三次里一次）在 "save" 那组超时（`page.waitForFunction: Timeout 120000ms`），Chromium 和 Firefox 不会。超时的是 Load 或分享链接的另一个访客等 `vmiaLoaded`：新 worker 取完 `rootfs.pack`，进了 `Vmia.load`，停在 `await WebAssembly.instantiate(AOT_TRAMPOLINE, …)`，那个 promise 既不兑现也不拒绝，worker 的事件循环照常转（之后在同一个 worker 里再做同样的异步 instantiate、`WebAssembly.compile` 都在毫秒内回来）。七次卡住都在这一处，从没卡在后面对已编译模块的 `WebAssembly.instantiate(compiled, imports)`。单独的页面里反复起 worker、做同样的 instantiate（几千次，加上内存压力、在编译中途终止上一个 worker）没有复现，所以是 JSC 里异步实例化字节的那条路（先 `validateAsync`，再在延迟任务里实例化，两张 `DeferredWorkTimer` 的票）在某种时机下丢了完成，具体哪里没有查到。修法：跳板只有 71 字节，`Vmia.load` 和线程版的帮手（`mt_worker.mjs`）都改成同步的 `new WebAssembly.Module` / `new WebAssembly.Instance`（哪个浏览器都不限制这么小的同步编译，主线程也不限）。WebKit 只跑 Save 和 Load 那组（隔离和不隔离，`page.mjs` 的其余步骤跳过）：修之前 23 次里 7 次卡住；修之后 18 次都过（其中 8 次带着日志）。卡住的里面有隔离（线程版 `vmia-mt.wasm`）时另一个访客打开分享链接，状态栏停在 "Loading …"：另一个分支给 TODO.md 记的"WebKit 里线程版恢复分享链接有时停在 Loading…"多半就是它。没验证：真正的 Safari；预先翻译的代码的模块（`worker.mjs` 的 `WebAssembly.compile(bytes)`）和翻译器（`translator.mjs`）也走异步编译字节，WebKit 在 AOT 那一步开头不动的情形可能同源，这里没有复现过，没改。
 
 ### 6.6 拖进来的 Linux 程序和示例
 

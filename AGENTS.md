@@ -91,7 +91,7 @@ one between hosts by hand) (`runtime/refactor/11-snapshot.md`,
 | `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |
 | `--name NAME` | the name `vmia exec`, `vmia snapshot` and `vmia stop` find the instance by |
 | `-t`, `--tty-size COLSxROWS` | a terminal for the guest: the caller's own, or where vmia makes one (WebAssembly) one of that size |
-| `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has; `host` cannot be snapshotted for another machine |
+| `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has (WebAssembly: `x86-64-v2`, and nothing above `x86-64-v3-crypto`); `host` cannot be snapshotted for another machine |
 | `--engine auto\|hv\|shadow` | execution engine: `auto` (host default), `hv` (Apple `Hypervisor.framework` M:N engine on macOS arm64), or `shadow` |
 | `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct; on WebAssembly `wss://RELAY/`, a Wisp relay (`runtime/refactor/40-wisp.md`) |
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
@@ -144,7 +144,7 @@ they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image i
 | macOS Intel | x86-64 | the same universal `vmia`: its x86_64 slice runs natively | a new claim, checked only by CI on GitHub's hosted `macos-15-intel` and `macos-26-intel` runners (VMs, the same `tests/release/macos_cross.sh`; no recorded run yet), never on a physical Intel Mac; no development suite runs there |
 | Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | CI runs it on a real Windows machine on each push to main (the `windows` job of `suites.yml`): the guest smoke test (`tests/windows/native_smoke.py`) and migration between Linux, Windows and WebAssembly (`tests/migrate/across.py`). The runner is a service in Session 0, so it runs the engine-test build (`vmia-engine-test.exe`), which runs without the AppContainer as `--sandbox none` does: the default sandbox users get is not exercised there. Wine runs checks S, N and M locally, not in CI |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
-| WebAssembly (Node, a browser page) | x86-64, on the IR interpreter | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it; `runtime/tools/build_web.sh ROOTFS OUT` makes the page's static directory, `node runtime/embed/web/serve.mjs OUT` serves it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; the page runs a login shell on a terminal in headless Chromium (check H, `tests/web/run.sh`); outbound TCP and DNS through a Wisp relay (`--egress wss://...`; the page's default relay from `build_web.sh --wisp`, or `?wisp=`; Node relay `runtime/embed/wisp/server.mjs`, Cloudflare Worker `runtime/embed/wisp/cloudflare/`; no UDP but DNS; `runtime/refactor/40-wisp.md`); an iPhone (iOS 27.2.1, in an app's web view) runs it with code made ahead of time; Firefox and other devices not tried (`runtime/refactor/39-terminals.md` section 6, `39-aot.md` section 10.7) |
+| WebAssembly (Node, a browser page) | x86-64, on the IR interpreter: it executes all of x86-64-v3-crypto, so snapshots of the native default restore there, but its own guests see x86-64-v2 unless `--cpu` (`runtime/refactor/34-wasm.md` section 5.4) | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it; `runtime/tools/build_web.sh ROOTFS OUT` makes the page's static directory, `node runtime/embed/web/serve.mjs OUT` serves it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; the page runs a login shell on a terminal in headless Chromium (check H, `tests/web/run.sh`); outbound TCP and DNS through a Wisp relay (`--egress wss://...`; the page's default relay from `build_web.sh --wisp`, or `?wisp=`; Node relay `runtime/embed/wisp/server.mjs`, Cloudflare Worker `runtime/embed/wisp/cloudflare/`; no UDP but DNS; `runtime/refactor/40-wisp.md`); an iPhone (iOS 27.2.1, in an app's web view) runs it with code made ahead of time; Firefox and other devices not tried (`runtime/refactor/39-terminals.md` section 6, `39-aot.md` section 10.7) |
 | iOS (in an app) | AArch64 | check G (`ios-aarch64-worker`, a static library; `worker/ios_aarch64.h`) | compiles for aarch64-ios against zig's Darwin headers; runs in the iOS Simulator on a Mac (`moon run vmia:live-ios-sim`, by hand, not in CI); has not been run on a device, which needs the threaded tier (`runtime/refactor/06-hosts.md` section 6.4) |
 
 Per-capability results: `tests/elf-runtime/BASELINE.md` and `tests/matrix/CAPABILITY_MATRIX.md`. There is no Android host. macOS and iOS are one
@@ -196,14 +196,23 @@ moon run vmia:build-all          # parallel cross-compile of all host targets (i
 moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + threads + self-migrate)
 moon run vmia:live-wasm-mt-node  # vmia-mt.wasm in Node worker_threads (nproc>1 + fork+exec + 4-thread M:N)
 moon run vmia:live-macos         # full local macOS suite (shadow + hv + Rosetta + GPU/Audio/GUI/pack/migrate)
-moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + wasm/wasm-mt)
+moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + fuzzing + wasm/wasm-mt)
 moon run vmia:ci-macos           # exact GitHub Actions macOS CI suite (headless shadow/rosetta + wasm/wasm-mt)
 moon run vmia:ci-wine            # the Windows worker under wine (S, N, M), locally
 moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress suite (U)
 ```
 
-`.github/workflows/ci.yml` runs what `check_build.sh --all-quick` runs on GitHub's hosted runners,
-for every push to main and every pull request, forks' included.
+CI is split by whether a check's result depends on the machine (`runtime/refactor/53-merge-queue.md`,
+section 6). `.github/workflows/ci.yml` runs, on GitHub's hosted runners, for every push to main,
+every pull request (forks' included) and every queue candidate, what depends on the CPU and the
+kernel: E, X and L, one job per letter and L in four shards (`LINUX_TEST_SHARD=I/N`,
+`tests/linux/shard.sh`), all at once, and beside them the quick machine-independent checks a fork's
+pull request must not skip (A, B, C, D, G, W, R); `linux` passes when they all did. On `ubuntu-24.04-arm` it
+runs E, X, L and V as `check_build.sh` does on an AArch64 Linux host (L there is the Linux AArch64
+worker's guests, `tests/linux/aarch64.sh`); those jobs do not gate yet. Once a day it runs the same
+on ubuntu-22.04, ubuntu-24.04 and ubuntu-24.04-arm, gating nothing. Everything else (V on
+x86-64, sanitizers and leaks, the external suites, the Windows runner, migration) runs on the
+project's own runners only.
 
 main changes only through GitHub's merge queue (`runtime/refactor/53-merge-queue.md`): push a
 branch, open a pull request into main and enable auto-merge; the queue runs `runtime.yml`'s suites
@@ -228,8 +237,13 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   overflows) and its leak checker; every `*_init` there needs its `*_destroy` before the test ends.
   The worker cannot run under AddressSanitizer (its shadow memory lies in the guest's arena), so
   check K builds it with LeakSanitizer alone (`SANITIZE=leak`, clang with `libclang-rt-18-dev`:
-  GCC 13's deadlocks in a forked child) and fails when any guest process leaks.
-  `tests/leak/run.sh` says what it covers and what it cannot.
+  GCC 13's deadlocks in a forked child) and fails when any guest process leaks, then with
+  UndefinedBehaviorSanitizer (`SANITIZE=undefined`, which has no shadow memory) and fails on any
+  report. `tests/leak/run.sh` and `tests/ubsan/run.sh` say what they cover and what they cannot.
+- Untrusted input. The parsers of what others send (snapshots, which the browser page shares by
+  link, rootfs packs, tar/gzip/zstd archives, ELF files, HTTP responses) are fuzzed with libFuzzer
+  under AddressSanitizer and UBSan: check F (`tests/fuzz/run.sh`, `runtime/refactor/54-fuzzing.md`).
+  A parser fix comes with its input in `tests/fuzz/regressions.py`.
 
 - Most checks beyond the unit tests need zig 0.15.2 (`pip install ziglang==0.15.2`, then
   `ZIG=.../ziglang/zig`), which builds the Linux worker against musl, cross-compiles the macOS and
