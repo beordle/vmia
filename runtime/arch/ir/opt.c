@@ -6,6 +6,7 @@
 #include "ir.h"
 #include "ir_ops.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -391,7 +392,10 @@ static void mark_cold(IrBlock *b) {
             }
             for (uint32_t k = 0; k < bytes; ++k) writer[offset + k] = i;
         } else if (op->op == IR_GET && bytes) {
-            for (uint32_t k = 0; k < bytes; ++k) writer[offset + k] = IR_NONE;
+            for (uint32_t k = 0; k < bytes; ++k) {
+                assert(offset + k < size);
+                writer[offset + k] = IR_NONE;
+            }
         } else if (op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE) {
             // A branch out of the block, which may be taken as often as not: it reads everything,
             // so that leaving there costs no more than the end.
@@ -486,6 +490,7 @@ static void canon_place(Canon *k, IrValue v) {
                 k->table[slot] = k->count;
                 break;
             }
+            assert(at < k->count); // the table holds placed operations
             const IrOp *p = &k->out[at];
             if (p->op == op.op && p->ty == op.ty && p->sty == op.sty && p->aux == op.aux && p->imm == op.imm &&
                 p->a == op.a && p->b == op.b && p->c == op.c && p->flags == op.flags && k->out_epoch[at] == epoch) {
@@ -514,7 +519,11 @@ static void canon_tree(Canon *k, IrValue root) {
         const IrValue operands[3] = {op->a, op->b, op->c};
         int pushed = 0;
         for (int i = 0; i < 3 && !pushed; ++i)
-            if (operands[i] != IR_NONE && k->map[operands[i]] == IR_NONE) k->stack[depth++] = operands[i], pushed = 1;
+            if (operands[i] != IR_NONE && k->map[operands[i]] == IR_NONE) {
+                // Operands come before their operation: the stack holds each operation at most once.
+                assert(depth < k->b->nops);
+                k->stack[depth++] = operands[i], pushed = 1;
+            }
         if (!pushed) {
             canon_place(k, v);
             --depth;

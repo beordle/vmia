@@ -19,6 +19,7 @@
 #include "core/task/vfork.h"
 
 #include <stdio.h>
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -573,6 +574,7 @@ int64_t kernel_process_signal(KernelTask *sender, HostSignalTarget kind, int32_t
         capacity = KERNEL_PID_SLOTS;
     }
     int count = kernel_ptable_kill_targets(table, sender->process->pid, target, targets, capacity);
+    assert(count <= capacity); // it fills at most `capacity` targets
     int64_t result = count < 0 ? count : -LINUX_ESRCH;
     int sent = 0;
     for (int index = 0; index < count; ++index) {

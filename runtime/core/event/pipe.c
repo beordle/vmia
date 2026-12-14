@@ -6,6 +6,7 @@
 #include "core/task/sys_signal.h"
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -72,7 +73,8 @@ static void fifo_free(KernelFifo *fifo) {
     free(fifo);
 }
 
-static void ring_release(PipeRing *r, int is_write) {
+// Whether the ring went with this release (its last end).
+static int ring_release(PipeRing *r, int is_write) {
     int destroy = 0;
     uint32_t wake_ev = 0;
     KernelFifo *fifo = r->fifo;
@@ -97,6 +99,7 @@ static void ring_release(PipeRing *r, int is_write) {
     if (fifo) kernel_mutex_unlock(&fifo->lock);
     if (destroy) ring_free(r);
     if (fifo_gone) fifo_free(fifo);
+    return destroy;
 }
 
 static uint16_t pipe_buffer_at(const KernelPipeData *data, unsigned relative) {
@@ -370,8 +373,10 @@ static int64_t pipe_capacity(void *obj, uint32_t size) {
 static void pipe_close(void *obj) {
     PipeEnd *end = obj;
     if (end->is_write == END_BOTH) {
-        // The write end goes first, so the ring outlives the first release.
-        ring_release(end->ring, 1);
+        // The write end goes first, so the ring outlives the first release: this end is a reader.
+        int gone = ring_release(end->ring, 1);
+        assert(!gone);
+        (void)gone;
         ring_release(end->ring, 0);
     } else {
         ring_release(end->ring, end->is_write);

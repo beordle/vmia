@@ -142,6 +142,7 @@ static void check_request(KernelHttpConnect *http, const char *expected) {
     kernel_http_connect_sent(http, size / 2); // a short send leaves the rest
     bytes = kernel_http_connect_output(http, &size);
     CHECK_EQ(size, strlen(expected) - strlen(expected) / 2);
+    CHECK(!memcmp(bytes, expected + strlen(expected) / 2, size));
     kernel_http_connect_sent(http, size);
     CHECK_EQ(http->want, KERNEL_HTTP_CONNECT_READ);
 }

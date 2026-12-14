@@ -725,7 +725,7 @@ async function shellCases(browser, url, mode) {
     // The banner: one sentence, what to try; no repository, as this site's site.json names none
     // (the ticketed page's names one: below).
     const banner = await bannerOf(page);
-    if (banner.shown && /Run something, then Save/.test(banner.text) && !banner.link) ok('banner, no repository named: no link');
+    if (banner.shown && /Run something, then save it/.test(banner.text) && !banner.link) ok('banner, no repository named: no link');
     else failed('banner', JSON.stringify(banner));
     // The hint names both installers.
     const hint = await page.evaluate(() => document.getElementById('hint')?.textContent ?? '');

@@ -21,6 +21,7 @@
 #include "../linux_errno.h"
 #include "core/util/sha256.h"
 
+#include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -166,7 +167,10 @@ static int next_child(const KernelImageFs *fs, Entry dir, size_t *cursor, Child 
         // The record is inside a subdirectory. One with a record of its own was listed at that
         // record, which sorts before everything below it.
         *cursor = bound(fs, path, length, 1, 1);
-        find(fs, path, length, &out->entry);
+        // The record below it makes the directory: it is found, of a record or implied.
+        int missing = find(fs, path, length, &out->entry);
+        assert(!missing);
+        (void)missing;
         if (!has_record(fs, out->entry)) return 1;
     }
     return 0;
