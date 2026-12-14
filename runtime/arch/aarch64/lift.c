@@ -758,7 +758,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
     if (((insn >> 26) & 7u) == 5u) {
         // Unconditional branch (immediate): B (0x14000000), BL (0x94000000)
         if ((insn & 0x7c000000u) == 0x14000000u) {
-            int64_t off = sext(insn & 0x3ffffffu, 26) << 2;
+            int64_t off = sext(insn & 0x3ffffffu, 26) * 4;
             uint64_t target = pc + (uint64_t)off;
             if (sf) put_reg(b, 30, 1, 0, ir_const(b, IR_I64, pc + 4u));
             if (superblock) {
@@ -776,7 +776,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
         // Compare and branch (immediate): CBZ / CBNZ
         if ((insn & 0x7e000000u) == 0x34000000u) {
             unsigned is_nz = (insn >> 24) & 1u;
-            int64_t off = sext((insn >> 5) & 0x7ffffu, 19) << 2;
+            int64_t off = sext((insn >> 5) & 0x7ffffu, 19) * 4;
             uint64_t target = pc + (uint64_t)off;
             IrValue v = get_reg(b, rd, sf, 0);
             IrValue cond = ir_cmp(b, is_nz ? IR_NE : IR_EQ, v, ir_const(b, gpr_ty(sf), 0));
@@ -791,7 +791,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
         if ((insn & 0x7e000000u) == 0x36000000u) {
             unsigned is_nz = (insn >> 24) & 1u;
             unsigned bit = (sf << 5) | ((insn >> 19) & 0x1fu);
-            int64_t off = sext((insn >> 5) & 0x3fffu, 14) << 2;
+            int64_t off = sext((insn >> 5) & 0x3fffu, 14) * 4;
             uint64_t target = pc + (uint64_t)off;
             IrValue v = get_reg(b, rd, 1, 0);
             IrValue masked = ir_bin(b, IR_AND, v, ir_const(b, IR_I64, UINT64_C(1) << bit));
@@ -805,7 +805,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
         }
         // Conditional branch (immediate): B.cond
         if ((insn & 0xff000010u) == 0x54000000u) {
-            int64_t off = sext((insn >> 5) & 0x7ffffu, 19) << 2;
+            int64_t off = sext((insn >> 5) & 0x7ffffu, 19) * 4;
             uint64_t target = pc + (uint64_t)off;
             IrValue cond = eval_cond(b, insn & 0xfu, fh);
             if (superblock && target > pc) {
@@ -989,7 +989,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
             unsigned opc = (insn >> 30) & 3u;
             unsigned V = (insn >> 26) & 1u;
             if (!V && opc == 3) return 0; // PRFM literal -> NOP
-            int64_t off = sext((insn >> 5) & 0x7ffffu, 19) << 2;
+            int64_t off = sext((insn >> 5) & 0x7ffffu, 19) * 4;
             IrValue addr = ir_const(b, IR_I64, pc + (uint64_t)off);
             if (!V) {
                 if (opc == 0) put_reg(b, rd, 0, 0, ir_load(b, IR_I32, addr, 0));
@@ -1011,7 +1011,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
             unsigned L = (insn >> 22) & 1u;
             unsigned rt2 = ra;
             unsigned scale = V ? (2u + opc) : (2u + (opc >> 1));
-            int64_t imm = sext((insn >> 15) & 0x7fu, 7) << scale;
+            int64_t imm = sext((insn >> 15) & 0x7fu, 7) * (INT64_C(1) << scale);
             unsigned eb = 1u << scale;
             IrValue base = get_reg(b, rn, 1, 1);
             IrValue wb_addr = imm ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, (uint64_t)imm)) : base;

@@ -306,7 +306,9 @@ static SysvSleep *sleep_begin(const Space *space, KernelTask *task, SysvSleep *s
     }
     *sleeper = (SysvSleep){.point = point_of(space, kind, index), .space = *space, .wait = wait,
                            .pid = pid_of(task)};
-    kernel_wake_watch(space->wake, &sleeper->watch, sleeper->point);
+    // On the stack, the call's own; a parked sleep's outlives the call (kernel_park_reserve).
+    if (sleeper == stack) kernel_wake_watch_call(space->wake, &sleeper->watch, sleeper->point);
+    else kernel_wake_watch(space->wake, &sleeper->watch, sleeper->point);
     if (wait) {
         wait->queue = &sleeper->watch.queue;
         wait->waiter.interest_mask = GUEST_EVENT_IN;
