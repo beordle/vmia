@@ -12392,7 +12392,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     enum { BOOTARGS, OSTYPE, OSRELEASE, VERSION, OSVERSION, OSPRODUCTVERSION,
            OSRELEASETYPE, IOSSUPPORTVERSION,
            PAGE_SIZE, PAGE_SIZE_COMPAT, PAGE_SIZE_32, MAXPROC, HOSTNAME, HOSTID, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
-           MEMSIZE, HW_NCPU, HW_AVAILCPU, HW_ACTIVECPU, HW_LOGICALCPU, HW_PHYSICALCPU,
+           MEMSIZE, HW_NCPU, HW_AVAILCPU, HW_LOGICALCPU, HW_PHYSICALCPU,
            HW_MODEL, HW_MACHINE, HW_TARGET, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
            PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT };
     static const int guest_mibs[][2] = {
@@ -12433,8 +12433,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [MEMPATH] = "hw.mempath",
         [MEMSIZE] = "hw.memsize",
         [HW_NCPU] = "hw.ncpu",
-        [HW_AVAILCPU] = "hw.availcpu",
-        [HW_ACTIVECPU] = "hw.activecpu",
+        [HW_AVAILCPU] = "hw.activecpu",
         [HW_LOGICALCPU] = "hw.logicalcpu",
         [HW_PHYSICALCPU] = "hw.physicalcpu",
         [HW_MODEL] = "hw.model",

@@ -566,6 +566,8 @@ static void host_service_connection_cancel(uint32_t endpoint) {
     mach_port_destruct(mach_task_self(), endpoint, -1, 0);
 }
 
+__attribute__((weak)) extern void vmia_gpu_metal_flush_surfaces(void);
+
 // Publish a private snapshot for the render server. No global surface ID or
 // host GPU connection is exposed to the guest. Uses a per-PID IOSurfaceRoot
 // IOConnect instead of IOSurfaceCreate(), because IOSurface.framework caches
@@ -574,6 +576,7 @@ static int host_service_surface(const DarwinSurfaceLayout *layout, const uint8_t
     uint64_t bytes = (uint64_t)layout->height * layout->bytes_per_row;
     if (!layout->width || !layout->height || !layout->bytes_per_element || bytes > layout->size ||
         (uint64_t)layout->width * layout->bytes_per_element > layout->bytes_per_row) return KERN_INVALID_ARGUMENT;
+    if (vmia_gpu_metal_flush_surfaces) vmia_gpu_metal_flush_surfaces();
     io_connect_t conn = host_surface_root_connect();
     if (!conn) return KERN_FAILURE;
     char fmt_tag[64] = "";

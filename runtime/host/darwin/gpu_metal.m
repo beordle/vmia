@@ -3,9 +3,24 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static pthread_mutex_t g_surface_cmd_lock = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLCommandBuffer> g_pending_surface_cmd = nil;
+
+void vmia_gpu_metal_flush_surfaces(void) {
+    @autoreleasepool {
+        pthread_mutex_lock(&g_surface_cmd_lock);
+        id<MTLCommandBuffer> cb = g_pending_surface_cmd;
+        g_pending_surface_cmd = nil;
+        pthread_mutex_unlock(&g_surface_cmd_lock);
+        if (cb && cb.status < MTLCommandBufferStatusCompleted)
+            [cb waitUntilCompleted];
+    }
+}
 #include <unistd.h>
 
 #include "host/darwin/gpu_metal.h"
@@ -2105,7 +2120,11 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
         }
 
         [cb commit];
-        if (written_count > 0) [cb waitUntilCompleted];
+        if (written_count > 0) {
+            pthread_mutex_lock(&g_surface_cmd_lock);
+            g_pending_surface_cmd = cb;
+            pthread_mutex_unlock(&g_surface_cmd_lock);
+        }
         ctx->last_cmd = cb;
         ctx->last_fence = fence_out ? *fence_out : ctx->last_fence + 1;
         static int trace_gpu = -1;
