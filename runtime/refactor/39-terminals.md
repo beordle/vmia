@@ -160,7 +160,7 @@ WebKit 上找到并修了的（都是我们的）：WebKit 在 IndexedDB 里存�
 - **为什么是 R2 而不是 Workers 静态资源**：静态资源一个文件最大 25 MiB，`vmia.wasm` 加上以后的 AOT
   映像会超过；静态资源的上传要用一次上传会话发的 JWT，而 R2 的对象接口只用账户的 API token，
   在凭据由代理注入的环境里（云端会话）也能用。
-- **Worker 只做静态服务**：按扩展名给类型（`application/wasm` 是 `compileStreaming` 要的），
+- **Worker 只做静态服务**，`/s` 除外（分享的会话，6.7 节，另一个桶）：按扩展名给类型（`application/wasm` 是 `compileStreaming` 要的），
   ETag 和条件请求交给 R2（`onlyIf`），`cache-control: no-cache`（文件名不带内容哈希，每次重新验证，
   没变就是 304），拒绝 `..` 和以点开头的路径。不加 COOP/COEP：页面不需要（6 节开头）。
 - **同步，不是追加**：第一版逐个文件 `wrangler r2 object put`，每个文件 3 秒多，而且旧文件留在桶里；
@@ -200,7 +200,7 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 
 ### 6.5 保存和载入
 
-页面的栏上：**Save**（拍下正在跑的会话，下载成 `session.vmia-snap`，会话接着跑）、**Save & stop**（拍完不再跑，同 `vmia snapshot --exit`）、**Load…**（选一个文件，或把文件拖到页面上）。栏下一行写着怎样在本机接着跑：`curl -fsSL https://HOST/install.sh | sh`，然后 `vmia restore session.vmia-snap`。
+页面的栏上：**Share link**（6.7 节）、**Download file**（下面说的 Save：拍下正在跑的会话，下载成 `session.vmia-snap`，会话接着跑）、**Download & stop**（下面的 Save & stop：拍完不再跑，同 `vmia snapshot --exit`）、**Load…**（选一个文件，或把文件拖到页面上）。栏下一行写着怎样在本机接着跑：`curl -fsSL https://HOST/install.sh | sh`，然后 `vmia restore session.vmia-snap`。
 
 - **Save** 和原生的 `vmia snapshot` 写同一种快照（`snapshotAsync`，`vmia.wasm` 的 `vmia_snapshot_take`）。拍不了时状态栏写 core 的原因（"vmia: no snapshot: …"），会话接着跑，按键回到终端。快照在模块的内存里做成，再一段一段（4 MiB）交给一个 `Blob`（`Vmia.snapshotBlob`；线程版的共享内存先逐段复制），JavaScript 里没有整份的副本；页面用 `blob:` 链接下载它。页面给 vmia `--root-source` 自己的 `rootfs.pack` 的绝对 URL，所以原生的 `vmia restore` 不给 `--root` 也找得到根（11-snapshot.md "根从哪里来"）。
 - **Load** 先问一句（有会话在跑时），然后起一个新的 worker：`vmia restore --root rootfs`，快照从文件里按恢复要读的地方读（worker 里的 `FileReaderSync`，不先把整个文件读进 JavaScript），恢复是 eager 的，之后不再读它。快照是页面的，或者原生 vmia 拍的，只要 CPU 基线允许：页面的翻译器没有 AVX 和 PCLMULQDQ，所以 `--cpu x86-64-v2` 的能载入，默认基线（`x86-64-v3-crypto`）的不能，页面写 core 的原因（"the guest cannot run on this CPU: … pclmulqdq"）。根是另一种（宿主目录）时再试一次 `--remap /`，用页面的 `rootfs.pack` 按路径找文件，状态栏说明。载入失败时原因写在终端上（红字）和状态栏里，不会留下空白的终端；不是快照的文件说 "… is not a vmia snapshot"。用管道而不是终端拍下的程序载入后，页面自己回显、换行（和 `?restore=` 一样）。
@@ -216,6 +216,32 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 示例：`runtime/guest/examples/`（`sources.txt` 的 `guest-examples`，现在一个 `hello.c`：打印 `uname` 的机器名和 pid）由 `tools/build_web.sh` 用 zig 静态编译成 x86-64 和 AArch64 两份（`examples/hello-x86_64`、`hello-aarch64`，各 20 KiB 左右）和清单 `examples/examples.json`；横幅上的按钮取来运行它们，同上面的路径。仓库里不放二进制文件。没有 zig 时 build_web 说没有示例，页面不显示按钮。
 
 检查 H（`tests/web/page.mjs` 的 `elfCases`，每个引擎，隔离的那页）：横幅的 x86-64 按钮，Load 选上 AArch64 的示例，各自输出 `Hello from a static x86_64/aarch64 Linux program` 并回到提示符；宿主自己的 glibc `/bin/true` 被拒绝并说明 glibc 和 musl。
+
+### 6.7 分享链接
+
+**Share link** 先问一句（一行：快照里有这个会话里程序的全部内存，包括敲进去的东西和里面的秘密，拿到链接的人在过期前都能打开它，要上传吗？），然后和 Download file 一样拍一个活的快照（会话接着跑），`POST` 到网站的 `/s`，栏下出现一行：链接（`https://play.wisp.me/?restore=https://play.wisp.me/s/ID`）、Copy、Delete now、过期时间，以及标明"给你自己的会话"的原生一行命令：Linux 和 macOS `curl -fsSL https://HOST/install.sh | sh -s -- --restore URL`，Windows `& ([scriptblock]::Create((irm https://HOST/install.ps1))) -Restore URL`，装好以后 `vmia restore URL`（安装脚本不在这里写，另有人做）。
+
+**信任模型**：打开分享链接默认在浏览器里恢复，页面就是沙箱：别人的快照在访客的标签页里跑，碰不到访客的文件，网络只有页面的 Wisp 中继给的那些。原生的 `vmia restore URL` 以本人的身份、带着本人的文件跑程序（Linux worker 不是安全边界，AGENTS.md），所以页面把那几行命令标成给自己的会话的，旁边写着只打开自己做的链接。
+
+**`?restore=URL`**：页面取整个快照（`fetch`，任何 http 或 https 的 URL，跨源的要有 CORS，`/s` 给 `access-control-allow-origin: *`），然后和 Load 一样恢复（6.5 节：eager，按段读，根按 SHA-256 配，不配时 `--remap /`）。取不到（404：过期、删了、写错）或者恢复不了时，原因写在终端上和状态栏里，不会是空白的终端。原来按区间懒读的恢复还在，`?restore=URL&lazy=1`。
+
+**端点**（`runtime/embed/web/cloudflare/snapshots.mjs`，Worker `site.mjs` 和开发服务器 `serve.mjs` 用的是同一份代码，后面是一个有 R2 方法的存储：Worker 里是 R2 桶 `vmia-snapshots`，`serve.mjs` 里是一个目录，`--shared DIR`）：
+
+- `POST /s`，正文是快照，要有 `Content-Length`：`201 {id, url, link, token, size, expires}`。正文边流边查：开头必须是快照头（`VMIASNAP`、今天的恢复认的格式 2、0），长度和说的一样，否则不存（400）；没有长度 411，超过上限 413。
+- `GET`/`HEAD /s/ID`：`Range: bytes=A-B` 或 `A-` 给 206 和 `Content-Range`（原生的 `vmia restore URL` 就这样按需读），区间不对 416，`If-Match` 不符 412，没有或过期 404。`cache-control: private, no-store`，`x-vmia-expires` 是过期时间。
+- `DELETE /s/ID`，`Authorization: Bearer TOKEN`：204；令牌不对 403。令牌只在上传的回答里给一次，存的是它的 SHA-256。
+- 没有列表：`GET /s` 是 404。ID 是 128 位随机数（base64url 的 22 个字符）。
+
+**限制**：
+
+- 大小上限 64 MiB。一个 shell 的快照 1.1 MiB（检查 H 量的），一个堆很大的程序是它的堆那么大；64 MiB 比前者大得多，又在 Workers 请求正文 100 MB 的限制（Free、Pro）以下。
+- 7 天过期：每次读都看上传时存下的时间，过期就删掉并回答 404；没人读的由桶的生命周期规则删（`deploy.sh` 加一条 `s/` 前缀 7 天的规则）。
+- 每个地址每分钟 10 次上传：有 Workers 的限流绑定（`wrangler.jsonc` 的 `ratelimits`，`UPLOADS`）时用它，没有时（`serve.mjs`）用 isolate 内存里的计数，只是尽力而为（一个 isolate 只是许多个里的一个，活几分钟）。限流绑定本身也是按位置近似计数的。
+
+**检查 H**（`tests/web/page.mjs` 的 `shareCase`，每个引擎、隔离和不隔离各一次，在 6.5 的 Save 之后，shell 里有 `V=saved-42`）：点 Share link（对话框自动答是），得到链接，栏下有原生命令，页面里的 shell 接着跑；在另一个浏览器上下文（另一个访客）里打开链接，shell 在那里接着跑（变量、目录、umask、`/dev/pts/0`）；原生 vmia 在空的 `VMIA_HOME` 里 `vmia restore URL`，不给 `--root`，按区间读快照、取 `rootfs.pack`，接着跑；Delete now 以后 URL 是 404，再打开链接终端上写着 404。2026-12-14，Chromium 158、Firefox 155、WebKit 26.6，隔离和不隔离都过：快照 1.14 到 1.18 MiB，上传 11 到 45 ms，从点击到出现链接 96 到 251 ms；另一个上下文打开链接到 shell 接着跑 0.5 到 1.1 秒（其中恢复 105 到 221 ms）。端点自己的单元测试 `tests/web/snapshots_unit.mjs`（`tests/web/run.sh` 先跑它）查上传、区间、条件请求、过期、删除、令牌、大小、格式、限流。
+
+**没做的、没跑过的**：没有部署（桶、生命周期规则、限流绑定的 `namespace_id` 都没在 Cloudflare 上建过，`deploy.sh` 的那几行没跑过）；Workers 的 `FixedLengthStream` 和 R2 的流式写入只在 Node 里用替身测过；限流绑定的真实行为没测；没有防滥用的内容检查（快照可以装任何内存），只靠大小、过期和限流；安装脚本的 `--restore`/`-Restore` 不在这里，没有测。
+
 
 ## 5. 没做的
 

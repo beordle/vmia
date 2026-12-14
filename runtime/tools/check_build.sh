@@ -78,7 +78,9 @@
 #    (OUT_DIR/H/page.png); a busybox workload runs mostly in the shipped code made ahead of time and
 #    in what the page translated itself, and a second visit fetches and translates nothing again
 #    (refactor/39-aot.md, section 10); Save and Load carry the page's shell and a counter to the
-#    native vmia and back (section 6.5). Skipped without Node, VMIA_TEST_ROOTFS, Playwright
+#    native vmia and back (section 6.5); Share link uploads to the shared sessions' endpoint
+#    (embed/web/cloudflare/snapshots.mjs, its unit test first), the link restores the shell in another
+#    context and natively (section 6.7). Skipped without Node, VMIA_TEST_ROOTFS, Playwright
 #    (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
 # K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
 #    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64

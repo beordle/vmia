@@ -17,6 +17,11 @@
 // on the page) restores a snapshot, the page's or one a native vmia took, in place of the session,
 // with its terminal. The line under the bar (#hint) says how to go on natively: `vmia restore FILE`,
 // which fetches the root file system from where the snapshot says it is published (--root-source).
+// Share link (section 6.7) uploads the snapshot to the site's /s (cloudflare/snapshots.mjs) after a
+// one-line notice, and gives a link to this page with ?restore=URL: opening it restores the session
+// in the visitor's browser, the page being the sandbox; the native one-liners beside it are for one's
+// own sessions. ?restore=URL loads as Load does (the whole snapshot fetched, an eager restore);
+// ?restore=URL&lazy=1 is the older restore that reads it lazily with range requests.
 // Push Back (?push=URL) uploads the snapshot to a server instead (refactor/11-snapshot.md).
 //
 // With ?gpu the guest has a GPU (vmia run --gpu; refactor/41-gpu.md): /dev/dri/renderD128, its
@@ -28,6 +33,8 @@ import {WebAudioPlayer} from './audio.mjs';
 const status = document.getElementById('status');
 const pushBackBtn = document.getElementById('pushBackBtn');
 const saveBtn = document.getElementById('saveBtn');
+const shareBtn = document.getElementById('shareBtn');
+const sharePanel = document.getElementById('share');
 const saveStopBtn = document.getElementById('saveStopBtn');
 const loadBtn = document.getElementById('loadBtn');
 const loadFile = document.getElementById('loadFile');
@@ -40,7 +47,7 @@ const intro = document.getElementById('intro');
 if (intro && !new URLSearchParams(location.search).has('gui')) {
   const link = Object.assign(document.createElement('a'), {href: REPO_URL, textContent: 'GitHub', target: '_blank', rel: 'noopener'});
   intro.append('Unmodified Linux programs running in this tab: no virtual machine, nothing to install. ',
-    Object.assign(document.createElement('span'), {className: 'tip', textContent: 'Run something, then Save. '}), link);
+    Object.assign(document.createElement('span'), {className: 'tip', textContent: 'Run something, then Save it: Share link or Download file. '}), link);
   intro.hidden = false;
 }
 const say = (text, failed = false) => {
@@ -66,7 +73,12 @@ const gpu = (gpuParam === '0' || gpuParam === 'off' || gpuParam === 'false') ? n
 const audio = query.has('audio');
 const audioPlayer = audio ? new WebAudioPlayer() : null;
 globalThis.vmiaAudio = audioPlayer;
-const restoreUrl = query.get('restore') || undefined;
+// ?restore=URL: a shared session (or any snapshot an http(s) URL serves), loaded as Load loads a
+// file; with &lazy=1 restored lazily over range requests instead (worker.mjs).
+const restoreParam = query.get('restore') || undefined;
+const restoreLazily = Boolean(restoreParam) && query.get('lazy') === '1';
+const restoreUrl = restoreLazily ? restoreParam : undefined;
+const restoreLink = restoreLazily ? undefined : restoreParam;
 const postcopyUrl = query.get('postcopy') || undefined;
 const liveMigrated = Boolean(restoreUrl || postcopyUrl);
 const fit = new FitAddon();
@@ -167,6 +179,7 @@ let live = false, saving = false;
 const controls = () => {
   const can = live && !saving && !gui;
   if (saveBtn) saveBtn.disabled = saveStopBtn.disabled = !can;
+  if (shareBtn) shareBtn.disabled = !can;
   if (loadBtn) loadBtn.disabled = saving || Boolean(gui);
 };
 // The page's root file system, where it is published: a snapshot records it (worker.mjs, --root-source)
@@ -175,10 +188,10 @@ const packUrl = new URL('rootfs.pack', location.href).href;
 const SAVED_NAME = 'session.vmia-snap';
 const mib = bytes => `${(bytes / 1048576).toFixed(bytes < 10485760 ? 1 : 0)} MiB`;
 // How to go on natively with what was saved here, beside the controls.
+const code = text => Object.assign(document.createElement('code'), {textContent: text});
 const showHint = () => {
   if (!hint || gui) return;
-  const code = text => Object.assign(document.createElement('code'), {textContent: text});
-  hint.replaceChildren('Save downloads ', code(SAVED_NAME), '; to go on with it on Linux, macOS or Windows: ',
+  hint.replaceChildren('Download file saves ', code(SAVED_NAME), '; to go on with your own session on Linux, macOS or Windows: ',
     code(`curl -fsSL ${new URL('install.sh', location.href).href} | sh`), ' then ', code(`vmia restore ${SAVED_NAME}`),
     '. Load (or drop a file here) takes it back, or a native ', code('vmia snapshot'),
     ' of a guest run with ', code('--cpu x86-64-v2'), ' (this page has no AVX or PCLMULQDQ); a Linux program ',
@@ -188,6 +201,7 @@ const showHint = () => {
 showHint();
 function saved(data) {
   saving = false;
+  if (sharing) return upload(data);
   const name = SAVED_NAME;
   const url = URL.createObjectURL(data.blob);
   const link = Object.assign(document.createElement('a'), {href: url, download: name});
@@ -209,9 +223,88 @@ function saved(data) {
 }
 function save(stop) {
   saving = true;
+  sharing = false;
   controls();
   say(stop ? 'Saving the session, then stopping it…' : 'Saving the session…');
   worker.postMessage({type: 'save', stop});
+}
+
+// Share link (section 6.7): the notice first, then a live snapshot (the session goes on), uploaded to
+// the site's /s; the link opens this page with ?restore=URL, the session restored in that browser.
+const SHARED = new URL('s', location.href).href;
+let sharing = false;
+function share() {
+  const notice = 'The snapshot holds the whole memory of the programs in this session (what you typed and ' +
+    'any secrets in it), and anyone with the link can open it until it expires in 7 days. Upload it?';
+  if (!confirm(notice)) return;
+  saving = sharing = true;
+  controls();
+  say('Saving the session to share it…');
+  worker.postMessage({type: 'save', stop: false});
+}
+async function upload(data) {
+  say(`Uploading the session (${mib(data.size)})…`);
+  let answer;
+  const began = performance.now();
+  try {
+    const response = await fetch(SHARED, {method: 'POST', body: data.blob, headers: {'content-type': 'application/octet-stream'}});
+    const text = await response.text();
+    if (response.status !== 201) throw new Error(`${response.status} ${text.trim() || response.statusText}`);
+    answer = JSON.parse(text);
+  } catch (error) {
+    sharing = false;
+    controls();
+    globalThis.vmiaLastShared = {error: error.message};
+    say(`vmia: the session was not shared: ${error.message}. Download file still works.`, true);
+    if (!gui) terminal.focus();
+    return;
+  }
+  sharing = false;
+  controls();
+  globalThis.vmiaLastShared = {...answer, ms: data.ms, uploadMs: performance.now() - began};
+  showShared(answer);
+  say(`Shared (${mib(data.size)}): the link opens this session in a browser until ${new Date(answer.expires).toLocaleString()}; ` +
+      'the session goes on here.');
+  if (!gui) terminal.focus();
+}
+// The link, Copy, Delete now, and the native one-liners for one's own sessions.
+function showShared({link, url, token, expires}) {
+  if (!sharePanel) return;
+  const input = Object.assign(document.createElement('input'), {value: link, readOnly: true, id: 'shareLink'});
+  input.addEventListener('focus', () => input.select());
+  const copy = Object.assign(document.createElement('button'), {className: 'btn', textContent: 'Copy'});
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(link);
+      copy.textContent = 'Copied';
+    } catch {
+      input.select();
+      copy.textContent = 'Press Ctrl+C';
+    }
+  });
+  const remove = Object.assign(document.createElement('button'), {className: 'btn', textContent: 'Delete now', id: 'shareDelete'});
+  remove.addEventListener('click', async () => {
+    remove.disabled = true;
+    const response = await fetch(url, {method: 'DELETE', headers: {authorization: `Bearer ${token}`}}).catch(error => ({status: 0, statusText: error.message}));
+    if (response.status === 204 || response.status === 404) {
+      sharePanel.replaceChildren(`Deleted: ${url} no longer opens.`);
+      globalThis.vmiaLastShared = {...globalThis.vmiaLastShared, deleted: true};
+    } else {
+      remove.disabled = false;
+      say(`vmia: not deleted: ${response.status} ${response.statusText}`, true);
+    }
+  });
+  const origin = new URL('.', location.href).href;
+  sharePanel.replaceChildren('Link: ', input, ' ', copy, ' ', remove,
+    Object.assign(document.createElement('span'), {className: 'note',
+      textContent: ` Anyone with it can open this session in their browser until ${new Date(expires).toLocaleString()}.`}),
+    document.createElement('br'),
+    'For your own sessions, natively: Linux, macOS ', code(`curl -fsSL ${origin}install.sh | sh -s -- --restore ${url}`),
+    ' Windows (PowerShell) ', code(`& ([scriptblock]::Create((irm ${origin}install.ps1))) -Restore ${url}`),
+    ' or, with vmia there, ', code(`vmia restore ${url}`),
+    Object.assign(document.createElement('span'), {className: 'note',
+      textContent: ': a native restore runs the program as you, with your files; open only links you made.'}));
+  sharePanel.hidden = false;
 }
 // An ELF file (dropped, picked, or an example): what it is, from its header. {machine} for one this
 // page runs (x86-64, AArch64), else {problem}: a 32-bit or big-endian file, another machine, or a
@@ -275,14 +368,14 @@ fetch('examples/examples.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() 
 
 // Load: a snapshot in place of the session (asked first while one runs), with a new worker; an ELF
 // file runs in the session instead.
-async function load(file) {
+async function load(file, {ask = true} = {}) {
   if (!file) return;
   const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
   if (head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
     const name = file.name.replace(/[^A-Za-z0-9._-]/g, '_') || 'program';
     return runElf(name, new Uint8Array(await file.arrayBuffer()));
   }
-  if (live && !confirm(`Replace the running session with ${file.name}?`)) return;
+  if (ask && live && !confirm(`Replace the running session with ${file.name}?`)) return;
   saving = false;
   live = false;
   controls();
@@ -297,6 +390,7 @@ async function load(file) {
                       ...settings, restore: undefined, postcopy: undefined});
 }
 saveBtn?.addEventListener('click', () => save(false));
+shareBtn?.addEventListener('click', share);
 saveStopBtn?.addEventListener('click', () => save(true));
 loadBtn?.addEventListener('click', () => loadFile.click());
 loadFile?.addEventListener('change', () => {
@@ -357,7 +451,7 @@ function fromWorker({data}) {
     // session runs on. A load that failed says why on the terminal too: never a blank one.
     if (pushing) pushed();
     if (data.save) {
-      saving = false;
+      saving = sharing = false;
       if (!gui) terminal.focus(); // the keys go back to the shell, which runs on
     }
     if (data.load) {
@@ -415,7 +509,39 @@ const settings = {isolated: self.crossOriginIsolated, wisp: relay, dns, aot: que
                   preload: query.get('preload'), translate: query.get('translate'),
                   restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root')};
 if (gui) startDesktop();
+else if (restoreLink) openShared(restoreLink);
 else worker.postMessage({type: 'start', gpu, audio, cols: terminal.cols, rows: terminal.rows, ...settings});
+
+// ?restore=URL (a Share link): the snapshot fetched whole, then loaded as a file is. What fails says
+// why on the terminal: never a blank one.
+async function openShared(link) {
+  const fail = text => {
+    terminal.write(`\x1b[31mvmia: ${text}\x1b[0m\r\n`);
+    say(`vmia: ${text}`, true);
+    globalThis.vmiaLoaded = {error: text};
+  };
+  let url;
+  try {
+    url = new URL(link, location.href);
+  } catch {
+    return fail(`${link} is not a URL`);
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return fail(`${link}: only http and https links restore`);
+  say(`Fetching the shared session ${url.href}…`);
+  let blob;
+  try {
+    const response = await fetch(url, {cache: 'no-store'});
+    if (!response.ok) {
+      const why = (await response.text().catch(() => '')).trim();
+      return fail(`${url.href}: ${response.status}${why ? ` (${why})` : ''}: the link has expired, was deleted, or is wrong`);
+    }
+    blob = await response.blob();
+  } catch (error) {
+    return fail(`${url.href}: ${error.message}`);
+  }
+  const name = url.pathname.split('/').pop() || 'shared session';
+  await load(new File([blob], name), {ask: false});
+}
 
 // The desktop's canvas, handed to the worker, and the input on it.
 function startDesktop() {

@@ -475,6 +475,8 @@ async function saveAndLoad(page, name, home) {
       note(`${name}: native restore: no native vmia given: not tried`);
     }
 
+    await shareCase(page, name, home);
+
     // Load: not a snapshot; then the saved file back in the page, in place of the running shell.
     const junk = join(work, 'notes.txt');
     writeFileSync(junk, 'not a snapshot\n');
@@ -544,6 +546,76 @@ async function saveAndLoad(page, name, home) {
   } catch (error) {
     failed(name, error.message);
   }
+}
+
+// Share link (refactor/39-terminals.md section 6.7), the shell holding V=saved-42: the upload to
+// serve.mjs's /s (the Worker's own code), the shell goes on; the link opened in another context (another
+// visitor) restores it there; `vmia restore URL` with no --root goes on natively, reading the snapshot
+// with range requests; Delete now, and then the link says it no longer opens, on the terminal.
+async function shareCase(page, name, home) {
+  await page.evaluate(() => { globalThis.vmiaLastShared = undefined; });
+  const began = Date.now();
+  await page.click('#shareBtn');
+  await page.waitForFunction(() => globalThis.vmiaLastShared, null, {timeout: 120000});
+  const shared = await page.evaluate(() => globalThis.vmiaLastShared);
+  const origin = new URL(page.url()).origin;
+  if (shared.error) return failed(`${name}: share link`, shared.error);
+  const panel = await page.textContent('#share');
+  if (shared.link === `${origin}/?restore=${encodeURIComponent(shared.url)}` && panel.includes(shared.url) &&
+      panel.includes('install.sh | sh -s -- --restore') && panel.includes('-Restore'))
+    ok(`${name}: share link (${(shared.size / 1048576).toFixed(2)} MiB, upload ${shared.uploadMs.toFixed(0)} ms, ` +
+       `${Date.now() - began} ms from the click to the link)`);
+  else failed(`${name}: share link`, `${JSON.stringify(shared)} ${JSON.stringify(panel)}`);
+  await expectOutput(page, `${name}: the shell goes on after sharing`, 'echo "$V $PWD $(umask)"', 'saved-42 /root 0027');
+
+  // Another visitor opens the link: the session is restored in that browser.
+  const visitor = await page.context().browser().newContext({viewport: {width: 1000, height: 620}, deviceScaleFactor: 1});
+  try {
+    const other = await visitor.newPage();
+    const opened = Date.now();
+    await other.goto(shared.link);
+    await other.waitForFunction(() => globalThis.vmiaLoaded, null, {timeout: 120000});
+    const loaded = await other.evaluate(() => globalThis.vmiaLoaded);
+    if (loaded.error) failed(`${name}: the link opened`, loaded.error);
+    else {
+      ok(`${name}: the link opened in another context (${Date.now() - opened} ms: ${loaded.text})`);
+      await expectOutput(other, `${name}: the shared shell goes on in the visitor's page`, 'echo "$V $PWD $(umask) $(tty)"',
+                         'saved-42 /root 0027 /dev/pts/0');
+    }
+    await other.close();
+  } catch (error) {
+    failed(`${name}: the link opened`, error.message);
+  }
+
+  // Natively, from the URL, with no --root.
+  if (nativeVmia) {
+    rmSync(home, {recursive: true, force: true});
+    const restored = nativeRestore(shared.url, [], 'echo "restored: $V $PWD $(umask) $(tty)"\nexit 3\n', home);
+    const line = restored.stdout?.split(/\r?\n/).find(l => l.startsWith('restored: '));
+    if (restored.status === 3 && line === 'restored: saved-42 /root 0027 /dev/pts/0')
+      ok(`${name}: vmia restore of the shared URL without --root goes on natively`);
+    else failed(`${name}: vmia restore of the shared URL`, `status ${restored.status}, stdout ` +
+                `${JSON.stringify(restored.stdout)}, stderr ${JSON.stringify(restored.stderr)}`);
+  }
+
+  // Delete now: the URL is gone, and the link says so on the terminal.
+  await page.click('#shareDelete');
+  await page.waitForFunction(() => globalThis.vmiaLastShared?.deleted, null, {timeout: 30000}).catch(() => {});
+  const gone = await page.evaluate(url => fetch(url).then(r => r.status), shared.url);
+  try {
+    const other = await visitor.newPage();
+    await other.goto(shared.link);
+    await other.waitForFunction(() => globalThis.vmiaLoaded, null, {timeout: 60000});
+    const loaded = await other.evaluate(() => globalThis.vmiaLoaded);
+    const shown = await screen(other);
+    if (gone === 404 && loaded.error && /404/.test(loaded.error) && shown.includes('404'))
+      ok(`${name}: deleted: the URL is 404 and the link says so (${loaded.error})`);
+    else failed(`${name}: delete`, `GET ${gone}, ${JSON.stringify(loaded)}`);
+  } catch (error) {
+    failed(`${name}: delete`, error.message);
+  }
+  await visitor.close();
+  await page.focus('.xterm-helper-textarea');
 }
 
 // The counter under the native vmia (no terminal), frozen with `vmia snapshot --exit` at its second

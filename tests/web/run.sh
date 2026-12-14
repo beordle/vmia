@@ -55,6 +55,10 @@ process.stdout.write(["chromium", "firefox", "webkit"].filter(name => existsSync
     "$playwright/index.mjs" 2>/dev/null || :)
 [ -n "$browsers" ] || skip "no browser for Playwright (PLAYWRIGHT_BROWSERS_PATH)"
 
+# The shared sessions' endpoint (runtime/embed/web/cloudflare/snapshots.mjs) on its own, then in
+# the page (page.mjs's Share link, through serve.mjs).
+"$node" "$repo/tests/web/snapshots_unit.mjs" || exit 1
+
 zig=${ZIG:-zig}
 rm -rf "$out/root"
 cp -a "$root" "$out/root"
