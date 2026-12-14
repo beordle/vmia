@@ -567,41 +567,56 @@ static void host_service_connection_cancel(uint32_t endpoint) {
 }
 
 // Publish a private snapshot for the render server. No global surface ID or
-// host GPU connection is exposed to the guest.
+// host GPU connection is exposed to the guest. Uses a per-PID IOSurfaceRoot
+// IOConnect instead of IOSurfaceCreate(), because IOSurface.framework caches
+// its Mach connection port before fork() and returns NULL in forked workers.
 static int host_service_surface(const DarwinSurfaceLayout *layout, const uint8_t *pixels, uint32_t *endpoint) {
     uint64_t bytes = (uint64_t)layout->height * layout->bytes_per_row;
     if (!layout->width || !layout->height || !layout->bytes_per_element || bytes > layout->size ||
         (uint64_t)layout->width * layout->bytes_per_element > layout->bytes_per_row) return KERN_INVALID_ARGUMENT;
-    const void *keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement,
-                          kIOSurfaceBytesPerRow, kIOSurfacePixelFormat};
-    int64_t values[] = {layout->width, layout->height, layout->bytes_per_element,
-                        layout->bytes_per_row, layout->pixel_format};
-    CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-                                                             &kCFTypeDictionaryValueCallBacks);
-    if (!props) return KERN_RESOURCE_SHORTAGE;
-    for (size_t i = 0; i < sizeof(values) / sizeof(*values); ++i) {
-        CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &values[i]);
-        if (!number) {
-            CFRelease(props);
-            return KERN_RESOURCE_SHORTAGE;
-        }
-        CFDictionarySetValue(props, keys[i], number);
-        CFRelease(number);
-    }
-    IOSurfaceRef surface = IOSurfaceCreate(props);
-    CFRelease(props);
-    if (!surface) return KERN_FAILURE;
+    io_connect_t conn = host_surface_root_connect();
+    if (!conn) return KERN_FAILURE;
+    char fmt_tag[64] = "";
+    if (layout->pixel_format)
+        snprintf(fmt_tag, sizeof(fmt_tag), "<key>IOSurfacePixelFormat</key><integer>%u</integer>", layout->pixel_format);
+    char xml[512];
+    int n = snprintf(xml, sizeof(xml),
+                     "<dict>"
+                     "<key>IOSurfaceWidth</key><integer>%u</integer>"
+                     "<key>IOSurfaceHeight</key><integer>%u</integer>"
+                     "<key>IOSurfaceBytesPerElement</key><integer>%u</integer>"
+                     "<key>IOSurfaceBytesPerRow</key><integer>%u</integer>"
+                     "%s"
+                     "</dict>",
+                     layout->width, layout->height, layout->bytes_per_element, layout->bytes_per_row, fmt_tag);
+    if (n <= 0 || (size_t)n >= sizeof(xml)) return KERN_INVALID_ARGUMENT;
+    uint64_t scalar = 0;
+    DarwinSurfaceInfo out = {0};
+    size_t out_sz = sizeof(out);
+    if (IOConnectCallMethod(conn, DARWIN_SURFACE_CREATE, &scalar, 1, xml, (size_t)n + 1,
+                            NULL, NULL, &out, &out_sz) != KERN_SUCCESS || !out.pixels || !out.id)
+        return KERN_FAILURE;
     int result = KERN_FAILURE;
-    if (IOSurfaceGetAllocSize(surface) >= bytes && IOSurfaceGetBytesPerRow(surface) == layout->bytes_per_row &&
-        !IOSurfaceLock(surface, 0, NULL)) {
-        void *base = IOSurfaceGetBaseAddress(surface);
-        if (base) memcpy(base, pixels, bytes);
-        if (!IOSurfaceUnlock(surface, 0, NULL) && base) {
-            *endpoint = IOSurfaceCreateMachPort(surface);
-            if (MACH_PORT_VALID(*endpoint)) result = KERN_SUCCESS;
+    size_t host_bpr = (size_t)out.bytes_per_row;
+    size_t row_bytes = (size_t)layout->width * (size_t)layout->bytes_per_element;
+    if (host_bpr >= row_bytes && out.size >= (uint64_t)host_bpr * (uint64_t)layout->height) {
+        uint8_t *base = (uint8_t *)(uintptr_t)out.pixels;
+        if (host_bpr == layout->bytes_per_row) {
+            memcpy(base, pixels, bytes);
+        } else {
+            for (uint32_t y = 0; y < layout->height; ++y)
+                memcpy(base + (size_t)y * host_bpr, pixels + (size_t)y * layout->bytes_per_row, row_bytes);
+        }
+        uint64_t exp_in[2] = {out.id, 0};
+        uint64_t out_port = 0;
+        uint32_t out_cnt = 1;
+        if (IOConnectCallScalarMethod(conn, DARWIN_SURFACE_EXPORT_PORT, exp_in, 2, &out_port, &out_cnt) == KERN_SUCCESS &&
+            out_cnt == 1 && out_port <= UINT32_MAX && MACH_PORT_VALID((mach_port_t)out_port)) {
+            *endpoint = (uint32_t)out_port;
+            result = KERN_SUCCESS;
         }
     }
-    CFRelease(surface);
+    (void)IOConnectTrap1(conn, 1, out.id);
     return result;
 }
 

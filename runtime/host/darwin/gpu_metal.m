@@ -2105,6 +2105,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
         }
 
         [cb commit];
+        if (written_count > 0) [cb waitUntilCompleted];
         ctx->last_cmd = cb;
         ctx->last_fence = fence_out ? *fence_out : ctx->last_fence + 1;
         static int trace_gpu = -1;
