@@ -7601,6 +7601,81 @@ static int darwin_task_policy(KernelTask *task, const DarwinPort *target, uint64
     return DARWIN_KERN_SUCCESS;
 }
 
+static int darwin_thread_policy(KernelTask *task, uint64_t address, uint32_t local,
+                                uint32_t sent, uint32_t capacity, uint32_t id) {
+    enum {
+        THREAD_POLICY_SET = 3617,
+        THREAD_EXTENDED_POLICY = 1,
+        THREAD_TIME_CONSTRAINT_POLICY = 2,
+        THREAD_PRECEDENCE_POLICY = 3,
+        THREAD_AFFINITY_POLICY = 4,
+        THREAD_BACKGROUND_POLICY = 5,
+        THREAD_LATENCY_QOS_POLICY = 7,
+        THREAD_THROUGHPUT_QOS_POLICY = 8,
+        MAX_WORDS = 16,
+    };
+    typedef struct {
+        DarwinMachHeader header;
+        uint8_t ndr[8];
+        uint32_t flavor, count;
+        uint32_t info[MAX_WORDS];
+    } PolicyRequest;
+    typedef struct {
+        DarwinMachHeader header;
+        uint8_t ndr[8];
+        int32_t result;
+        uint32_t count;
+        uint32_t words[MAX_WORDS + 3];
+    } PolicyReply;
+    const GuestMemory *memory = task->process->memory;
+    const int set = id == THREAD_POLICY_SET;
+    const size_t prefix = offsetof(PolicyRequest, info);
+    if (sent < prefix || capacity < sizeof(DarwinMachStatusReply)) return DARWIN_KERN_INVALID_ARGUMENT;
+    PolicyRequest request = {0};
+    if (guest_copy_in(memory, address, &request, prefix)) return DARWIN_KERN_INVALID_ADDRESS;
+    size_t info_bytes = set ? (uint64_t)request.count * sizeof(uint32_t) : sizeof(uint32_t);
+    if (info_bytes != sent - prefix) return DARWIN_KERN_INVALID_ARGUMENT;
+    unsigned required = 0;
+    switch (request.flavor) {
+    case THREAD_EXTENDED_POLICY:
+    case THREAD_PRECEDENCE_POLICY:
+    case THREAD_AFFINITY_POLICY:
+    case THREAD_BACKGROUND_POLICY:
+    case THREAD_LATENCY_QOS_POLICY:
+    case THREAD_THROUGHPUT_QOS_POLICY:
+        required = 1;
+        break;
+    case THREAD_TIME_CONSTRAINT_POLICY:
+        required = 4;
+        break;
+    default:
+        break;
+    }
+    int result = DARWIN_KERN_SUCCESS;
+    if (!required || request.count < required || (set && request.count > MAX_WORDS))
+        result = DARWIN_KERN_INVALID_ARGUMENT;
+    if (!result && guest_copy_in(memory, address + prefix, request.info,
+                                 (set ? required : 1) * sizeof(uint32_t)))
+        return DARWIN_KERN_INVALID_ADDRESS;
+    DarwinMachHeader header = {.bits = 18u << 8, .local_port = local, .id = (int32_t)id + 100};
+    if (set || result) {
+        header.size = offsetof(DarwinMachStatusReply, trailer_type);
+        DarwinMachStatusReply reply = {.header = header, .ndr = {[4] = 1}, .result = result, .trailer_size = 8};
+        if (guest_copy_out(memory, address, &reply, sizeof(reply))) return DARWIN_KERN_INVALID_ADDRESS;
+    } else {
+        unsigned count = required;
+        header.size = offsetof(PolicyReply, words) + (count + 1) * sizeof(uint32_t);
+        size_t bytes = header.size + 8;
+        if (capacity < bytes) return DARWIN_KERN_INVALID_ARGUMENT;
+        PolicyReply reply = {.header = header, .ndr = {[4] = 1}, .count = count};
+        if (request.flavor == THREAD_EXTENDED_POLICY) reply.words[0] = 1; // timeshare = TRUE
+        reply.words[count] = request.info[0] != 0;
+        reply.words[count + 2] = 8;
+        if (guest_copy_out(memory, address, &reply, bytes)) return DARWIN_KERN_INVALID_ADDRESS;
+    }
+    return DARWIN_KERN_SUCCESS;
+}
+
 enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SURFACE_ROOT,
        IO_ARM_IO, IO_DISPLAY_CONTROLLER, IO_FRAMEBUFFER, IO_POINTER, IO_KEYBOARD, IO_HID_SYSTEM, IO_ACCELERATOR,
        IO_DIAGNOSTIC_DATA, IO_PM_ROOT_DOMAIN, IO_NVRAM, IO_POWER_SOURCE, IO_SMC,
@@ -10684,6 +10759,14 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
         int status = darwin_task_policy(task, destination == DARWIN_TASK_SELF ? NULL : server,
                                         args[0], local, sent, capacity, id);
+        kernel_lock_narrow(task, held);
+        return status;
+    }
+    if ((id == 3617 || id == 3618) && (destination == DARWIN_THREAD_SELF ||
+        (server && server->kind == DARWIN_PORT_THREAD && server->send_refs))) {
+        unsigned held = task->locks_held;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int status = darwin_thread_policy(task, args[0], local, sent, capacity, id);
         kernel_lock_narrow(task, held);
         return status;
     }
