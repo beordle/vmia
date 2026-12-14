@@ -60,7 +60,7 @@ master 那边边读边收，写一次返回 200000（`pty.c` 的 `bulk-output`�
 
 | 宿主 | guest 自己建的伪终端 | 说明 |
 | --- | --- | --- |
-| Linux x86-64 | core（`KERNEL_BUILTIN_PTS`） | `tests/linux/pty.c`、`tty.c`（作业控制、busybox sh 的交互模式）都通过。宿主的终端名只剩实例启动时拿到的：标准流里宿主的伪终端（`-t` 时的 stdin），worker 交给 devfs（`kernel_devfs_give_terminal`），这几个编号 core 没有时退回到宿主；`/dev/pts/` 下别的名字 core 没有就是 `ENOENT`，不再退到宿主（`KernelFsOps.hides`）。 |
+| Linux x86-64 | core（`KERNEL_BUILTIN_PTS`） | `tests/linux/pty.c`、`tty.c`（作业控制、busybox sh 的交互模式）都通过。`tty.c` 的前台作业检查等作业结束、停下和另一个进程的字节都不设时限（卡住由 harness 的 `EXPECT_HUNG` 结束）：原来 10 秒的时限在 CI 上把一次慢的 `^\` 作业死亡变成了四个检查失败（慢的原因推测是 worker 死于 SIGQUIT 时宿主的 systemd-coredump，见 `90-known-defects.md` 的 Core dumps；没有在 runner 上证实）。宿主的终端名只剩实例启动时拿到的：标准流里宿主的伪终端（`-t` 时的 stdin），worker 交给 devfs（`kernel_devfs_give_terminal`），这几个编号 core 没有时退回到宿主；`/dev/pts/` 下别的名字 core 没有就是 `ENOENT`，不再退到宿主（`KernelFsOps.hides`）。 |
 | wasm | core | 唯一的终端来源。 |
 | Windows x64、ARM64 | core | 挂载表由 core 建（`core/fs/mount_plan.h`），`KERNEL_BUILTIN_PTS` 在每个宿主上都开着。只编译过：本机没有 wine，S、N、M 没跑。 |
 | macOS | core | 同上；core 没有的名字仍退回 `darwin_devices_ops`（根的 `dev/` 和实例的终端）。只编译过。 |
