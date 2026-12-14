@@ -522,6 +522,38 @@ static void test_host(void) {
     CHECK_STR(run_spec_sandbox(&spec, &full_host), "none");
 }
 
+// A snapshot from another machine's URL: vmia restore names its host and asks, unless --yes.
+static void test_restore_trust(void) {
+    char host[64];
+    CHECK(vmia_restore_remote_host("https://play.wisp.me/s/abc", host, sizeof(host)));
+    CHECK_STR(host, "play.wisp.me");
+    CHECK(vmia_restore_remote_host("HTTP://User:pw@Example.COM:8080/a?b#c", host, sizeof(host)));
+    CHECK_STR(host, "example.com");
+    CHECK(vmia_restore_remote_host("tcp://10.0.0.2:9000", host, sizeof(host)));
+    CHECK_STR(host, "10.0.0.2");
+    CHECK(vmia_restore_remote_host("https://[2001:db8::1]:443/x", host, sizeof(host)));
+    CHECK_STR(host, "[2001:db8::1]");
+    CHECK(vmia_restore_remote_host("http://127.0.0.1.evil.example/x", host, sizeof(host)));
+    CHECK(vmia_restore_remote_host("http://localhost@evil.example/x", host, sizeof(host)));
+    CHECK_STR(host, "evil.example");
+    CHECK(!vmia_restore_remote_host("http://127.0.0.1:8080/a.snap", host, sizeof(host)));
+    CHECK(!vmia_restore_remote_host("http://127.1.2.3/a.snap", host, sizeof(host)));
+    CHECK(!vmia_restore_remote_host("http://LocalHost/a.snap", host, sizeof(host)));
+    CHECK(!vmia_restore_remote_host("http://[::1]:80/a.snap", host, sizeof(host)));
+    CHECK(!vmia_restore_remote_host("app.snap", host, sizeof(host)));
+    CHECK(!vmia_restore_remote_host("/srv/app.snap", host, sizeof(host)));
+    CHECK(!vmia_restore_remote_host("C:\\snaps\\app.snap", host, sizeof(host)));
+    Line yes = parse("restore", "--yes", "--root", "/srv", "https://play.wisp.me/s/abc", NULL);
+    CHECK_EQ(yes.result, 0);
+    CHECK(yes.command.yes);
+    done(&yes);
+    Line no = parse("restore", "--root", "/srv", "app.snap", NULL);
+    CHECK_EQ(no.result, 0);
+    CHECK(!no.command.yes);
+    done(&no);
+    CHECK_REFUSED(parse("run", "--yes", "--root", "/srv", "/bin/true", NULL), "does not take");
+}
+
 static void test_restore(void) {
     CHECK_REFUSED(parse("run", "--standby", "scratch", "a", NULL), "does not take");
     CHECK_REFUSED(parse("restore", "--standby", "bad", "a", NULL), "snapshot SHA-256");
@@ -714,6 +746,7 @@ int main(void) {
     test_host();
     test_environment();
     test_restore();
+    test_restore_trust();
     test_instances();
     test_compile_and_others();
     test_debug_options();

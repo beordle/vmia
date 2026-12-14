@@ -36,4 +36,26 @@ grep -v " $archive\$" "$dir/SHA256SUMS.txt" >"$work/bad/SHA256SUMS.txt" || true
 if sh "$installer" --from "$work/bad" --prefix "$work/q" >"$work/log" 2>&1; then fail 'an archive without a checksum was installed'; fi
 grep -q 'has no line' "$work/log" || fail "no line: $(cat "$work/log")"
 [ ! -e "$work/q" ] || fail 'a refused install left files behind'
-echo "installer: $archive installed, reinstalled, a tampered and an unlisted archive refused"
+
+# --restore URL: https only; the host and the warning first; no terminal and no --yes is a
+# refusal before anything is downloaded; with --yes (here a dry run) the vmia already in the prefix
+# restores the URL itself, with --yes so that it does not ask again.
+url=https://snapshots.example/s/abc
+if sh "$installer" --from "$dir" --prefix "$work/q" --restore http://snapshots.example/s/abc --dry-run \
+        >"$work/log" 2>&1; then fail 'an http snapshot URL was taken'; fi
+grep -q 'takes an https URL' "$work/log" || fail "http URL: $(cat "$work/log")"
+if command -v setsid >/dev/null 2>&1; then
+    if setsid sh "$installer" --from "$dir" --prefix "$work/q" --restore "$url" </dev/null >"$work/log" 2>&1; then
+        fail 'restored without a terminal or --yes'
+    fi
+    grep -q 'comes from snapshots.example' "$work/log" && grep -q "with your account's permissions" "$work/log" &&
+        grep -q 'no terminal to ask on' "$work/log" || fail "no terminal: $(cat "$work/log")"
+    [ ! -e "$work/q" ] || fail 'a refused restore installed vmia'
+else
+    echo 'installer: no setsid: the refusal without a terminal is not checked'
+fi
+sh "$installer" --from "$dir" --prefix "$work/p" --restore "$url" --yes --dry-run >"$work/log" 2>&1 ||
+    fail "restore dry run: $(cat "$work/log")"
+grep -q "using $work/p/bin/vmia" "$work/log" && grep -q "running: $work/p/bin/vmia restore --yes $url" "$work/log" ||
+    fail "restore dry run: $(cat "$work/log")"
+echo "installer: $archive installed, reinstalled, a tampered and an unlisted archive refused; --restore checked"

@@ -15,11 +15,14 @@
 #   --target TARGET  the archive to install (default: this machine's: linux-x86_64,
 #                    linux-aarch64 or macos-arm64)
 #   --restore URL    then run `vmia restore URL` on this terminal (a snapshot saved by the browser
-#                    page). A vmia already on PATH or in PREFIX/bin is used as it is, when it is
-#                    TAG's (--version) or no TAG was given; otherwise one is installed first.
-#                    URL is https, or http://127.0.0.1 (tests)
+#                    page; https only). It names the URL's host, warns that the snapshot's program
+#                    runs with your account's permissions, and asks (y/N) on the terminal; with
+#                    no terminal it refuses. A vmia already on PATH or in PREFIX/bin is used as it
+#                    is, when it is TAG's (--version) or no TAG was given; otherwise one is
+#                    installed first
+#   --yes            restore without asking
 #   --dry-run        download and check the archive, say where it would go and what it would run,
-#                    install and run nothing; with --restore, check that URL answers
+#                    install and run nothing
 #
 # The archive must match its line in the release's SHA256SUMS.txt, or nothing is installed. Nothing
 # is sent anywhere but the downloads themselves. Design: runtime/refactor/49-release.md.
@@ -30,7 +33,7 @@ REPO=beordle/vmia
 
 usage() {
     printf '%s\n' 'usage: install.sh [--version TAG] [--prefix DIR] [--repo OWNER/NAME] [--from DIR|URL] [--target TARGET]' \
-        '                  [--restore URL] [--dry-run]' \
+        '                  [--restore URL [--yes]] [--dry-run]' \
         'Installs vmia from a GitHub Release into PREFIX/lib/vmia (default ~/.local), linked as PREFIX/bin/vmia.'
 }
 fail() {
@@ -43,6 +46,7 @@ prefix=${HOME:?HOME is not set}/.local
 from=
 target=
 restore=
+yes=0
 dry_run=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -59,6 +63,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --dry-run) dry_run=1; shift ;;
+        --yes) yes=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -73,14 +78,34 @@ case "$version" in
     *) fail "not a release tag: $version (one looks like v0.1.0 or v0.1.0-alpha.1)" ;;
 esac
 case "$version" in *[!A-Za-z0-9._-]*) fail "not a release tag: $version" ;; esac
-# The snapshot's URL: https, or the loopback address over http for a test. No characters a shell or
-# a terminal would read as anything but the URL.
+# The snapshot's URL: https only, and no characters a shell or a terminal would read as anything
+# but the URL.
 case "$restore" in
     '') ;;
     *[!A-Za-z0-9._~:/?#@\&+,=%-]*) fail "not a URL this script restores: $restore" ;;
-    https://?*|http://127.0.0.1/*|http://127.0.0.1:[0-9]*/*) ;;
+    https://?*) ;;
     *) fail "--restore takes an https URL: $restore" ;;
 esac
+if [ -n "$restore" ]; then
+    # The same rule as vmia restore's own (runtime/refactor/31-cli.md, section 5.3), asked before
+    # anything is downloaded: name the host, warn, and ask on the terminal, which under
+    # `curl ... | sh` is /dev/tty, not this shell's input.
+    restore_host=${restore#https://}
+    restore_host=${restore_host%%[/?#]*}
+    restore_host=${restore_host##*@}
+    printf 'vmia install: the snapshot comes from %s\n' "$restore_host"
+    printf '%s\n' "vmia install: this runs a program from a snapshot with your account's permissions; only restore snapshots you made or trust"
+    if [ "$yes" = 0 ] && [ "$dry_run" = 0 ]; then
+        (: </dev/tty) 2>/dev/null || fail 'no terminal to ask on; give --yes to restore it'
+        printf 'Restore it? [y/N] ' >/dev/tty
+        answer=
+        read -r answer </dev/tty || answer=
+        case "$answer" in
+            y|Y|yes|YES|Yes) ;;
+            *) fail 'not restored' ;;
+        esac
+    fi
+fi
 
 # This machine's archive.
 host=
@@ -126,6 +151,8 @@ present() {
     for candidate in "$(command -v vmia 2>/dev/null || true)" "$prefix/bin/vmia"; do
         [ -n "$candidate" ] && [ -x "$candidate" ] || continue
         line=$("$candidate" --version 2>/dev/null) || continue
+        # One older than restore's --yes cannot run what follows.
+        if "$candidate" restore --yes 2>&1 | grep -q 'does not take'; then continue; fi
         case "$line" in
             "vmia $version "*|"vmia $version") printf '%s\n' "$candidate"; return 0 ;;
             "vmia "*) [ -z "$version" ] && { printf '%s\n' "$candidate"; return 0; } ;;
@@ -237,23 +264,18 @@ else
 fi
 
 if [ -n "$restore" ]; then
-    printf 'vmia install: running: %s restore %s\n' "$vmia" "$restore"
+    # Asked above: vmia restore does not ask again.
+    printf 'vmia install: running: %s restore --yes %s\n' "$vmia" "$restore"
     if [ "$dry_run" = 1 ]; then
-        # The snapshot answers: its first byte, through the same rules as the downloads above but
-        # the loopback test address.
-        case "$restore" in
-            http://*) curl -fsS -r 0-0 -o /dev/null "$restore" ;;
-            *) curl --proto '=https' --tlsv1.2 -fsS -r 0-0 -o /dev/null "$restore" ;;
-        esac || fail "cannot reach $restore"
-        printf '%s\n' 'vmia install: --dry-run: the snapshot answers; nothing was run'
+        printf '%s\n' 'vmia install: --dry-run: nothing was run'
         exit 0
     fi
     # With `curl ... | sh` this shell's input is the pipe: the restored program gets the terminal.
     status=0
-    if [ ! -t 0 ] && { : </dev/tty; } 2>/dev/null; then
-        "$vmia" restore "$restore" </dev/tty || status=$?
+    if [ ! -t 0 ] && (: </dev/tty) 2>/dev/null; then
+        "$vmia" restore --yes "$restore" </dev/tty || status=$?
     else
-        "$vmia" restore "$restore" || status=$?
+        "$vmia" restore --yes "$restore" || status=$?
     fi
     exit "$status"
 fi

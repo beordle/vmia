@@ -112,6 +112,32 @@ static int start(RunSpec *spec, const char *state_dir) {
     return instance_run(spec);
 }
 
+// A snapshot from another machine's URL runs its program with the caller's permissions, outside
+// any sandbox of the guest's own (refactor/31-cli.md, section 5.3): name the host and ask, on a
+// terminal; without one, refuse unless --yes.
+static bool restore_trusted(const char *snapshot, bool yes) {
+    char host[256];
+    if (yes || !vmia_restore_remote_host(snapshot, host, sizeof(host))) return true;
+    fprintf(stderr,
+            "vmia: the snapshot comes from %s\n"
+            "vmia: this runs a program from a snapshot with your account's permissions; only restore snapshots you made or trust\n",
+            host);
+    if (!instance_input_terminal()) {
+        fputs("vmia: no terminal to ask on; restore with --yes to restore it\n", stderr);
+        return false;
+    }
+    fputs("Restore it? [y/N] ", stderr);
+    fflush(stderr);
+    char answer[16];
+    if (!fgets(answer, sizeof(answer), stdin) || (strcmp(answer, "y\n") && strcmp(answer, "yes\n") &&
+                                                  strcmp(answer, "Y\n") && strcmp(answer, "y\r\n") &&
+                                                  strcmp(answer, "yes\r\n"))) {
+        fputs("vmia: not restored\n", stderr);
+        return false;
+    }
+    return true;
+}
+
 // One more process in the running instance `name` (vmia exec), if this host can.
 static int exec_in(const RunSpec *spec, const char *name, const char *state_dir) {
     if (!instance_host.exec) {
@@ -196,6 +222,7 @@ static int carry_out(int argc, char **argv) {
         }
         return start(&command.spec, state_dir);
     case VMIA_RESTORE:
+        if (!restore_trusted(command.spec.restore, command.yes)) return INSTANCE_FAILED;
         return start(&command.spec, state_dir);
     case VMIA_IMPORT:
         return environment_import(state_dir, &command.rest);

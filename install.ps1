@@ -13,11 +13,14 @@
 #   -Target TARGET   windows-x86_64 or windows-aarch64 (default: this machine's)
 #   -NoPath          do not add the directory to the user's PATH
 #   -Restore URL     then run `vmia restore URL` on this console (a snapshot saved by the browser
-#                    page). A vmia.exe already on PATH or in the install directory is used as it is,
-#                    when it is TAG's (-Version) or no TAG was given; otherwise one is installed
-#                    first. URL is https, or http://127.0.0.1 (tests)
+#                    page; https only). It names the URL's host, warns that the snapshot's program
+#                    runs with your account's permissions, and asks (y/N) on the console; without
+#                    an interactive console it refuses. A vmia.exe already on PATH or in the install
+#                    directory is used as it is, when it is TAG's (-Version) or no TAG was given;
+#                    otherwise one is installed first
+#   -Yes             restore without asking
 #   -DryRun          download and check the archive, say where it would go and what it would run,
-#                    install and run nothing; with -Restore, check that URL answers
+#                    install and run nothing
 #
 # The archive must match its line in the release's SHA256SUMS.txt, or nothing is installed. Nothing
 # is sent anywhere but the downloads themselves. Windows PowerShell 5.1 and PowerShell 7 both run it.
@@ -30,6 +33,7 @@ param(
     [string]$From = '',
     [string]$Target = '',
     [string]$Restore = '',
+    [switch]$Yes,
     [switch]$NoPath,
     [switch]$DryRun
 )
@@ -45,11 +49,26 @@ if ($Repo -notmatch '\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\z') { Fail "not a GitHub 
 if ($Version -and $Version -notmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') {
     Fail "not a release tag: $Version (one looks like v0.1.0 or v0.1.0-alpha.1)"
 }
-# The snapshot's URL: https, or the loopback address over http for a test; nothing a console reads
-# as anything but the URL.
-if ($Restore -and ($Restore -notmatch '\A(https://[^/\s]|http://127\.0\.0\.1(:[0-9]+)?/)' -or
-                   $Restore -notmatch '\A[A-Za-z0-9._~:/?#@&+,=%-]+\z')) {
+# The snapshot's URL: https only, and nothing a console reads as anything but the URL.
+if ($Restore -and ($Restore -notmatch '\Ahttps://[^/\s]' -or $Restore -notmatch '\A[A-Za-z0-9._~:/?#@&+,=%-]+\z')) {
     Fail "-Restore takes an https URL: $Restore"
+}
+if ($Restore) {
+    # The same rule as vmia restore's own (runtime/refactor/31-cli.md, section 5.3), asked before
+    # anything is downloaded: name the host, warn, and ask on an interactive console.
+    $restoreHost = ($Restore.Substring(8) -split '[/?#]', 2)[0]
+    $restoreHost = ($restoreHost -split '@')[-1]
+    Write-Output "vmia install: the snapshot comes from $restoreHost"
+    Write-Output "vmia install: this runs a program from a snapshot with your account's permissions; only restore snapshots you made or trust"
+    if (-not $Yes -and -not $DryRun) {
+        $interactive = $false
+        try { $interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected } catch { }
+        if (-not $interactive) { Fail 'no console to ask on; give -Yes to restore it' }
+        # A PowerShell started with -NonInteractive refuses Read-Host: no console to ask on either.
+        $answer = $null
+        try { $answer = Read-Host 'Restore it? [y/N]' } catch { Fail 'no console to ask on; give -Yes to restore it' }
+        if ($answer -notmatch '\A(y|yes)\z') { Fail 'not restored' }
+    }
 }
 
 # The machine's own architecture, also from a 32-bit or emulated PowerShell.
@@ -89,6 +108,10 @@ function Find-Vmia {
         $line = $null
         try { $line = & $candidate --version 2>$null | Select-Object -First 1 } catch { }
         if ($LASTEXITCODE -ne 0 -or -not $line) { continue }
+        # One older than restore's --yes cannot run what follows.
+        $usage = ''
+        try { $usage = (& $candidate restore --yes 2>&1 | Out-String) } catch { $usage = "$_" }
+        if ($usage -match 'does not take') { continue }
         if (($Version -and ($line -ceq "vmia $Version" -or $line.StartsWith("vmia $Version "))) -or
             (-not $Version -and $line.StartsWith('vmia '))) {
             return $candidate
@@ -209,23 +232,15 @@ if ($installed -and -not $NoPath) {
 }
 
 if ($Restore) {
-    Write-Output "vmia install: running: & '$vmia' restore $Restore"
+    # Asked above: vmia restore does not ask again.
+    Write-Output "vmia install: running: & '$vmia' restore --yes $Restore"
     if ($DryRun) {
-        # The snapshot answers: its first byte.
-        try {
-            $request = [Net.HttpWebRequest]::Create($Restore)
-            $request.AddRange(0, 0)
-            $request.UserAgent = 'vmia-install'
-            $request.GetResponse().Close()
-        } catch {
-            Fail "cannot reach ${Restore}: $($_.Exception.Message)"
-        }
-        Write-Output 'vmia install: -DryRun: the snapshot answers; nothing was run'
+        Write-Output 'vmia install: -DryRun: nothing was run'
         return
     }
     # Called directly, not through a pipeline: vmia.exe gets this console for its input and output.
     # Its status is the caller's $LASTEXITCODE; no exit, which would close the caller's PowerShell.
-    & $vmia restore $Restore
+    & $vmia restore --yes $Restore
     return
 }
 if ($DryRun) { return }

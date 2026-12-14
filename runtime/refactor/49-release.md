@@ -115,20 +115,24 @@ worker 上运行过（第 6 节）。
   没有的归档被拒绝且不留文件。检查 L 用 L 自己的 vmia 做一个发布目录跑 `installer.sh`；release 工作流在
   Linux runner 和 Windows runner 上对真正的归档各跑一次。
 
-### 3.1 `--restore URL`（暂缓：所有者在重新考虑分享链接）
+### 3.1 `--restore URL`
 
 浏览器页面的保存会给出 `https://play.wisp.me/s/ID`，并显示一行命令：
 `curl -fsSL https://play.wisp.me/install.sh | sh -s -- --restore URL`，Windows 上
 `& ([scriptblock]::Create((irm https://play.wisp.me/install.ps1))) -Restore URL`。
 
-- 只收 https 地址，和测试用的 `http://127.0.0.1[:PORT]/`；字符限于 URL 的安全子集（没有引号、`;`、`$`、空白）。
-- PATH 上或安装位置已有 vmia 时直接用：给了 `--version` 时它必须是那个版本，没给时任何版本都行；否则先按第 3 节安装。
-- 运行前打印要运行的命令，然后在前台运行 `vmia restore URL`。`curl | sh` 时 shell 的标准输入是管道，所以
-  恢复的程序从 `/dev/tty` 读；Windows 上直接调用 `vmia.exe`（不经管道），控制台就是它的，用 `return` 而不是
-  `exit`，不关掉调用者的 PowerShell。
-- `--dry-run` 只取 URL 的第一个字节，确认它应答，不运行。在本机对 127.0.0.1 上的 http 服务器手工试过；
-  没有写进 `tests/release/installer.sh`，`install.ps1` 的这部分没有运行过；`vmia restore` 本身取 http(s)
-  快照的能力不在本文。
+- **只收 https**；字符限于 URL 的安全子集（没有引号、`;`、`$`、空白）。
+- **先问再下载。** 恢复出的程序以用户自己的权限运行，没有沙箱。所以脚本先写出 URL 的主机和警告 "this runs a
+  program from a snapshot with your account's permissions; only restore snapshots you made or trust"，然后在
+  终端上问 y/N：`curl | sh` 时 shell 的标准输入是管道，问题和回答走 `/dev/tty`；Windows 上是交互的控制台
+  （`Read-Host`）。`--yes`/`-Yes` 不问；没有终端又没有 `--yes` 时拒绝，什么也不下载。这是 `vmia restore`
+  自己的规则（31-cli.md 第 5.3 节）在脚本里的一份，问过以后以 `vmia restore --yes URL` 运行。
+- PATH 上或安装位置已有 vmia 时直接用：给了 `--version` 时它必须是那个版本，没给时任何版本都行，但要认得
+  `restore --yes`；否则先按第 3 节安装。
+- 运行前打印要运行的命令，然后在前台运行：恢复的程序从 `/dev/tty` 读；Windows 上直接调用 `vmia.exe`（不经
+  管道），控制台就是它的，用 `return` 而不是 `exit`，不关掉调用者的 PowerShell。`--dry-run` 只打印。
+- 测试：`tests/release/installer.sh` 查 http 被拒、无终端（`setsid`）无 `--yes` 被拒且没有安装、`--yes`
+  的 dry run 用已装的 vmia；`installer.ps1` 查同样三条（没有运行过）。本机还在伪终端里手工答过 n 和 y。
 
 ## 4. 发布工作流与 runner 的权衡
 

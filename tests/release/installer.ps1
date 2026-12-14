@@ -17,10 +17,11 @@ $Dir = (Resolve-Path -LiteralPath $Dir).ProviderPath
 $work = Join-Path ([IO.Path]::GetTempPath()) ('vmia-installer-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 
-function Install([string]$from, [string]$into, [switch]$DryRun) {
-    # A fresh PowerShell, as `irm ... | iex` gives the script one; its output and status come back.
-    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installer, '-From', $from,
-                   '-InstallDir', $into, '-NoPath')
+function Install([string]$from, [string]$into, [switch]$DryRun, [string[]]$More = @()) {
+    # A fresh PowerShell, as `irm ... | iex` gives the script one, with no console input to answer
+    # a question; its output and status come back.
+    $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $installer, '-From', $from,
+                   '-InstallDir', $into, '-NoPath') + $More
     if ($DryRun) { $arguments += '-DryRun' }
     $output = & powershell.exe @arguments 2>&1 | Out-String
     return @{ Status = $LASTEXITCODE; Output = $output }
@@ -56,7 +57,23 @@ try {
     $run = Install $bad $refused
     if ($run.Status -eq 0 -or $run.Output -notmatch 'no single line') { throw "no line: $($run.Output)" }
     if (Test-Path -LiteralPath $refused) { throw 'a refused install left files behind' }
-    Write-Output "installer: $archive installed, reinstalled, a tampered and an unlisted archive refused"
+
+    # -Restore URL: https only; the host and the warning first; without a console to ask on and
+    # without -Yes a refusal before anything is downloaded; with -Yes (here a dry run) the vmia.exe
+    # already installed restores the URL itself, with --yes so that it does not ask again.
+    $url = 'https://snapshots.example/s/abc'
+    $run = Install $Dir $refused -DryRun -More @('-Restore', 'http://snapshots.example/s/abc')
+    if ($run.Status -eq 0 -or $run.Output -notmatch 'takes an https URL') { throw "http URL: $($run.Output)" }
+    $run = Install $Dir $refused -More @('-Restore', $url)
+    if ($run.Status -eq 0 -or $run.Output -notmatch 'comes from snapshots\.example' -or
+        $run.Output -notmatch "with your account's permissions" -or $run.Output -notmatch 'no console to ask on') {
+        throw "no console: $($run.Output)"
+    }
+    if (Test-Path -LiteralPath $refused) { throw 'a refused restore installed vmia' }
+    $run = Install $Dir $into -DryRun -More @('-Restore', $url, '-Yes')
+    $expected = "running: & '" + (Join-Path $into 'vmia.exe') + "' restore --yes $url"
+    if ($run.Status -ne 0 -or -not $run.Output.Contains($expected)) { throw "restore dry run: $($run.Output)" }
+    Write-Output "installer: $archive installed, reinstalled, a tampered and an unlisted archive refused; -Restore checked"
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }

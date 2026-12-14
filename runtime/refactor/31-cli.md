@@ -219,6 +219,23 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 - **"跑起来"由离程序最近的那一方说。** 调用者和实例之间是一个管道，实例在上面写一个字节；在它写之前所有持有写端的进程都结束了，调用者读到 EOF，就是失败。Linux：`instance_run` 一开始 `fork`（`host/posix/detach.c` 的 `posix_detach`），子进程 `setsid`、换掉标准流后照常启动实例，worker 在 `linux_program_install` 之后（恢复时在 `start_control` 之后）调 `posix_detach_ready`；zygote 是在这之前 fork 的，也持有写端，但它随实例结束，不影响失败时的 EOF。macOS：同样的 `posix_detach`，但程序是 sandbox 里的 worker 装的，所以写端经 supervisor 交给第一个 worker（请求的 `options` 位 `OPTION_READY`，描述符排在最后，worker 里是 `WORKER_READY_FD`，启动记录里的 `ready` 告诉它有这个描述符），worker 在找到程序、装好之后（`worker_start_ready`；恢复时在 `fixed_native_restore` 装好快照之后）写。Windows 没有 fork：调用者以 `vmia.exe --detached READY NAME 原来的命令行` 起自己的一个副本（`host/win32/launcher.c` 的 `start_detached`），`DETACHED_PROCESS`、新的进程组、尽量脱离调用者的 job，标准句柄是 `NUL` 和日志，只继承这三个句柄；副本照常解析命令行（名字用 `instance_detached_name` 交回，不再另起），把写端复制进第一个 worker 的选项（`WindowsWorkerOptions.ready`），worker 在进入 guest 之前写（`windows_worker_ready`）。
 - **测试。** `tests/linux/run.sh` 的 `detached`；wine 下 `tools/wine_smoke.sh` 的 detached；macOS 只编译过。
 
+### 5.3 从别处的 URL 恢复：先问
+
+`vmia restore` 的快照可以是 URL（`https://`、`http://`、`tcp://`，`core/snapshot/http_source.c`、
+`postcopy.c`）。恢复出的程序以调用者的账号和权限运行，Linux worker 没有沙箱，所以别人给的快照等于别人给的
+程序。规则（`cli/command.c` 的 `vmia_restore_remote_host`，`cli/main.c` 的 `restore_trusted`，每个宿主相同）：
+
+- 快照是 URL、主机不是本机回环（`localhost`、`127.0.0.0/8`、`[::1]`）时，先在 stderr 写出主机名和
+  "this runs a program from a snapshot with your account's permissions; only restore snapshots you made or
+  trust"，标准输入是终端（`instance_input_terminal`）时问 `Restore it? [y/N]`，只有 `y`/`yes` 继续；
+- 标准输入不是终端时拒绝，状态 125，除非给了 `--yes`；`--yes` 不问；
+- 本地文件和回环地址照旧，不问。
+
+主机名取自 URL 的 authority：去掉 `user@` 和端口，小写；`http://127.0.0.1.evil.example/` 不算回环。
+一行安装脚本的 `--restore URL`（`install.sh`、`install.ps1`，`49-release.md` 第 3.1 节）在下载任何东西之前
+按同样的规则问（它只收 https），问过以后以 `vmia restore --yes` 运行，不问第二次。验证：`tests/cli` 的
+`test_restore_trust`，以及本机手工在伪终端里答 n 和 y、无终端时被拒；Windows 和 macOS 只编译过。
+
 ## 6. 镜像和状态目录
 
 `$VMIA_HOME` 默认是 `~/.vmia`（macOS、Linux）和 `%LOCALAPPDATA%\VMIA`（Windows）。Linux 今天的 `$XDG_DATA_HOME/vmia` 改为同一个默认值，三个宿主的文档只需写一处。
