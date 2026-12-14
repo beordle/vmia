@@ -84,6 +84,26 @@ getdents_test:GetdentsTest/0.VerifyEntries
 getdents_test:GetdentsTest/0.SmallDir
 getdents_test:GetdentsTest/0.NotDir
 getdents_test:GetdentsTest/0.SeekResetsCursor
+readv_test:ReadvTest.ReadOneHalfAtATime_File
+preadv2_test:Preadv2Test.TestInvalidFlag
+preadv2_test:Preadv2Test.TestValidPositiveOffset
+pwritev2_test:Pwritev2Test.InvalidOffset
+pwritev2_test:Pwritev2Test.ValidPositiveOffset
+partial_bad_buffer_test:PartialBadBufferTest.WritevBig
+rename_test:RenameTest.FileOverwritesFile
+rename_test:Renameat2Test.ExchangeFiles
+rename_test:Renameat2Test.NoReplaceExisting
+fallocate_test:AllocateTest.Fallocate
+fallocate_test:AllocateTest.FallocateInvalid
+truncate_test:FixtureTruncateTest.FtruncateShrinkGrow
+truncate_test:TruncateTest.TruncateNonExist
+mknod_test:MknodTest.RegularFile
+mknod_test:MknodTest.Socket
+statfs_test:StatfsTest.TempPath
+open_create_test:CreateTest.CreateExclusively
+utimes_test:UtimensatTest.InvalidNsec
+utimes_test:UtimensatTest.OmitNoop
+utimes_test:FutimesatTest.InvalidNsec
 
 # fd
 dup_test:DupTest.Dup
@@ -166,6 +186,14 @@ inotify_test:Inotify.IllegalPread
 inotify_test:Inotify.IllegalPwrite
 inotify_test:Inotify.InitFlags
 inotify_test:Inotify.NonBlockingReadReturnsEagain
+ioctl_test:IoctlTest.BadFileDescriptor
+ioctl_test:IoctlTest.InvalidControlNumber
+ioctl_test:IoctlTest.FIONBIOSucceeds
+ioctl_test:IoctlTest.FIOCLEXSucceeds
+ioctl_test:IoctlTest.FIONCLEXSucceeds
+ioctl_test:IoctlTest.FIOASYNCSucceeds
+splice_test:TeeTest.RegularFile
+splice_test:TeeTest.SamePipe
 
 # mem
 mmap_test:MMapTest.SmallMap
@@ -241,6 +269,11 @@ exec_binary_test:ElfTest.NoExecute
 exec_binary_test:ExecveTest.SymlinkLoop
 exec_binary_test:ExecveTest.Directory
 exec_binary_test:ExecveTest.BinaryAsDirectory
+uname_test:UnameTest.Sanity
+arch_prctl_test:ArchPrctlTest.GetSetFS
+priority_test:GetpriorityTest.Implemented
+priority_test:GetpriorityTest.ValidWho
+priority_test:SetpriorityTest.NiceSucceeds
 
 # sig
 sigprocmask_test:SigProcMaskTest.NullAddress
@@ -280,6 +313,7 @@ exceptions_test:ExceptionTest.SSEDivideByZeroUnmasked
 exceptions_test:ExceptionTest.Int3Normal
 fpsig_fork_test:FPSigTest.Fork
 fpsig_fork_test:FPSigTest.ForkWithZeroMxcsr
+sigreturn_test:SigIretTest.BadHandler
 
 # time
 clock_gettime_test:ClockGettime.RealtimeWorks
@@ -287,6 +321,7 @@ clock_gettime_test:ClockGettime.BoottimeIsAtLeastMonotonic
 clock_gettime_test:ClockGettime.InvalidClockIDReturnsEINVAL
 clock_nanosleep_test:Sleepers/WallClockNanosleepTest.InvalidValues/0
 clock_nanosleep_test:Sleepers/WallClockNanosleepTest.InvalidValues/1
+time_test:TimeTest.VsyscallTime_InvalidAddressSIGSEGV
 
 # net
 socket_test:SocketTest.UnixSocketPairProtocol
@@ -340,6 +375,12 @@ udp_socket_test:AllInetTests/UdpSocketTest.Listen/0
 udp_socket_test:AllInetTests/UdpSocketTest.ReadShutdown/0
 udp_socket_test:AllInetTests/UdpSocketTest.BoundaryPreserved_SendRecv/0
 udp_socket_test:AllInetTests/UdpSocketTest.Fionread/0
+socket_unix_unbound_seqpacket_test:AllUnixDomainSockets/UnboundUnixSeqpacketSocketPairTest.SendtoWithoutConnect/0
+socket_unix_unbound_filesystem_test:AllUnixDomainSockets/UnboundFilesystemUnixSocketPairTest.GetSockNameLength/0
+socket_unix_unbound_filesystem_test:AllUnixDomainSockets/UnboundFilesystemUnixSocketPairTest.OpenSocketWithTruncate/0
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.AutoBindSuccess/0
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.GetSockNameFullLength/0
+udp_bind_test:UdpBindTest/SendtoTest.Sendto/0
 
 # creds
 uidgid_test:UidGidTest.Getuid
@@ -350,6 +391,14 @@ prctl_setuid_test:PrctlKeepCapsSetuidTest.PrctlBadArgsToKeepCaps
 prctl_setuid_test:PrctlKeepCapsSetuidTest.NoKeepCapsAfterExec
 prctl_setuid_test:PrctlKeepCapsSetuidTest.NoKeepCapsAfterNewUserNamespace
 prctl_setuid_test:PrctlKeepCapsSetuidTest.PrGetKeepCaps
+chmod_test:ChmodTest.ChmodFileSucceeds
+chmod_test:ChmodTest.FchmodBadF
+chmod_test:ChmodTest.FchmodatNotDir
+chmod_test:ChmodTest.ChmodDowngradeWritability
+chown_test:ChownTest.FchownBadF
+chown_test:ChownTest.FchownatWithOpath
+chown_test:ChownKinds/ChownParamTest.ChownFileSucceeds/0
+chown_test:ChownKinds/ChownParamTest.ChownFileSucceeds/1
 
 # ipc
 futex_test:PrivateFutexTest.WakeOp0Set
@@ -377,3 +426,29 @@ semaphore_test:SemaphoreTest.SemOpSimple
 semaphore_test:SemaphoreTest.SemCtlVal
 semaphore_test:SemaphoreTest.SemCtlValAll
 semaphore_test:SemaphoreTest.SemIpcSet
+semaphore_test:SemaphoreTest.SemOpNoBlock
+semaphore_test:SemaphoreTest.SemCtlGetPidFork
+semaphore_test:SempahoreTest.RemoveNonExistentSemaphore
+semaphore_test:SempahoreTest.RemoveDeletedSemaphore
+shm_test:ShmTest.RemovedSegmentsAreDestroyed
+shm_test:ShmTest.MultipleDetachFails
+
+# tty
+pty_test:BasicPtyTest.OpenMasterReplica
+pty_test:BasicPtyTest.OpenSetsControllingTTY
+pty_test:BasicPtyTest.StatUnopenedMaster
+pty_test:PtyTest.DefaultTermios
+pty_test:PtyTest.TermiosICRNL
+pty_test:PtyTest.TermiosINLCR
+pty_test:PtyTest.TermiosONLCR
+pty_test:PtyTest.CanonMultiline
+pty_test:PtyTest.WriteMasterToReplica
+pty_test:PtyTest.GetWindowSize
+pty_test:PtyTest.SetReplicaWindowSize
+pty_test:JobControlTest.SetTTY
+pty_test:JobControlTest.SetTTYNonLeader
+pty_test:JobControlTest.SetGetSession
+pty_test:JobControlTest.GetSessionId
+pty_test:JobControlTest.SetForegroundProcessGroup
+pty_test:JobControlTest.SetForegroundProcessGroupNegPgid
+pty_test:JobControlTest.ReleaseTTY
