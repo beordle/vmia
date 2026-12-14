@@ -39,15 +39,19 @@ case "$target" in
         cp -p "$build/vmia" "$stage/"
         ;;
     macos-arm64)
-        # On a Mac, with Xcode; elsewhere cross-built with zig, without Cocoa and Metal, and signed
-        # with rcodesign (refactor/51-release.md): compiled only until it is run on a Mac.
+        # The arm64 vmia and its worker, and the x86-64 vmia beside it that it hands an x86-64 guest
+        # to, which Rosetta runs (refactor/06-hosts.md section 6.4.7). On a Mac, with Xcode; elsewhere
+        # cross-built with zig, without Cocoa and Metal, and signed with rcodesign
+        # (refactor/51-release.md): compiled only until it is run on a Mac.
         if [ "$(uname -s)" = Darwin ]; then
             sh "$tools/build_macos.sh" "$build"
+            sh "$tools/build_macos_rosetta.sh" "$build/vmia-x86_64"
         else
             cross=1
-            sh "$tools/build_macos_cross.sh" "$build"
+            sh "$tools/build_macos_cross.sh" "$build" --arch arm64
+            sh "$tools/build_macos_cross.sh" "$build" --arch x86_64
         fi
-        cp -p "$build/vmia" "$stage/"
+        cp -p "$build/vmia" "$build/vmia-x86_64" "$stage/"
         cp -pR "$build/ELFRuntimeWorker.app" "$stage/"
         ;;
     macos-rosetta-x86_64)
@@ -93,7 +97,7 @@ sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.gi
                 printf '%s\n\n' 'The Alpha release checks ELF execution, checkpoint and restore on this host.'
             fi
             if [ "$target" = macos-arm64 ]; then
-                printf '%s\n\n' 'Keep `ELFRuntimeWorker.app` beside `vmia`.'
+                printf '%s\n\n' 'Keep `ELFRuntimeWorker.app` and `vmia-x86_64` beside `vmia`. `vmia` runs AArch64 guests itself and hands an x86-64 guest (an x86-64 program, or a snapshot of one, such as the browser page saves) to `vmia-x86_64`, which needs Rosetta: `softwareupdate --install-rosetta --agree-to-license`.'
             fi
             printf '%s\n' 'From the extracted directory, run the following commands. The shell downloads Alpine on first use.' \
                 '' '```sh' './vmia --version' './vmia shell' '```'
