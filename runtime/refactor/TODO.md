@@ -28,6 +28,7 @@
 - **检查 K（LeakSanitizer）在容器里的误报**（Linux 容器）：shadow 引擎分配报告附带 `"Running thread … was not suspended. False leaks are possible"`，需进一步确认。
 - **宿主进程持着进程表锁结束**（Linux 容器）：worker 的一个线程（例如信号中继正在取信号）还在进程表的临界区里，另一个线程就让整个宿主进程退出了，锁只能等别人接管（07-instance.md "Lock"）。2026-12-13 在 `vfork` 加 `execve` 的压力复现里遇到过（zygote 因此死锁，已修接管那一侧）。还没查：哪条退出路径会这样，以及接管之后表是否处于一致状态。退出前应当让本进程的线程都离开临界区（Linux 的 exit_group 等其他线程走到安全点），而不是依赖接管。
 - **检查 L 的三个既有失败**（Linux 容器）：`part-shared`、`shell-import-run`、`shell-import-run-stdout`。
+- **检查 U 的 `vendored-trees` 在不是 git 检出的源码树里第二次起必然失败**（CI 的 Linux 机器，2026-12-14，`84320e23`，扩 guard 子集时）：`import.py --check` 不在 git 里时把 `upstream/` 下每个文件都算进摘要，而 LTP 的构建在 `tests/external/ltp/upstream/include/lapi/syscalls.h` 生成文件，所以同一棵解包的树跑完一次 U 后，之后每次都报 `ltp: upstream/ differs from UPSTREAM.txt`；git 检出里这个文件被 LTP 自己的 `.gitignore` 排除，CI 不受影响。要么构建不写进 `upstream/`，要么不在 git 里时也按 LTP 的 `.gitignore` 排除。扩 guard 时加进去的 73 个用例在 5 次 U（在 git 里的树）和 3 路并行 `--repeat 5` 里都没有失败或与原生不一致，没有因此剔除的用例。
 
 ### 间歇失败
 

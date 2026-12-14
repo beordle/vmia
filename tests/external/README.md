@@ -589,7 +589,7 @@ generated reasons with real ones as failures get understood.
 #    linux-native, the Linux worker and, where wine is present, the Windows x64
 #    worker under wine, against the expectation files. Needs an x86-64 Linux host; skipped on
 #    other machines. Builds the smoke subsets for aarch64 as well. gVisor's guard subset
-#    (about 350 cases across the syscall families) runs on linux-native and the Linux worker only.
+#    (about 425 cases across the syscall families) runs on linux-native and the Linux worker only.
 ```
 
 The smoke subsets (`<suite>/subsets/smoke.txt`, the same pattern syntax as expectations, one per
@@ -602,20 +602,21 @@ wine, the wine cell is reported as skipped, like `S` and `N`.
 ### The guard subset
 
 `gvisor/subsets/guard.txt` guards Linux's syscall semantics against regressions on every push to
-the main branch; it does not measure coverage. It lists 355 gVisor cases, by case id, that pass
+the main branch; it does not measure coverage. It lists 428 gVisor cases, by case id, that pass
 natively and under the Linux worker, a few from each family:
 
 | Family | Cases | Binaries |
 | --- | --- | --- |
-| files and directories | 78 | access, chdir, creat, mkdir, fsync, read, lseek, open, stat, unlink, link, getdents |
-| descriptors | 80 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), pipe, select, poll, epoll, eventfd, timerfd, inotify |
+| files and directories | 98 | access, chdir, creat, mkdir, fsync, read, readv, preadv2, pwritev2, partial bad buffers, lseek, open, open_create, stat, statfs, unlink, link, rename and renameat2, truncate, fallocate, mknod, utimes, getdents |
+| descriptors | 88 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), ioctl (FIONBIO, FIOCLEX, FIOASYNC), pipe, tee, select, poll, epoll, eventfd, timerfd, inotify |
 | memory | 44 | mmap and mprotect, munmap, mincore, mremap, madvise, msync |
-| processes | 27 | fork and clone3, exit, prctl, execve's failures |
-| signals | 37 | sigprocmask, kill, tgkill, tkill, rt_sigqueueinfo, sigtimedwait, CPU exceptions, FP state across fork |
-| clocks | 5 | clock_gettime, clock_nanosleep's argument checks |
-| sockets | 51 | AF_UNIX stream and datagram (socketpair, unbound, listener close), TCP and UDP on loopback |
-| credentials | 8 | uidgid, prctl's keep-caps |
-| futex and System V IPC | 25 | futex (wait, wake, wake-op, PI, robust lists), shm, semaphores |
+| processes | 32 | fork and clone3, exit, prctl, execve's failures, uname, arch_prctl, getpriority and setpriority |
+| signals | 38 | sigprocmask, kill, tgkill, tkill, rt_sigqueueinfo, sigtimedwait, CPU exceptions, FP state across fork, iret to a bad handler |
+| clocks | 6 | clock_gettime, clock_nanosleep's argument checks, time's bad address |
+| sockets | 57 | AF_UNIX stream, datagram and seqpacket (socketpair, unbound, filesystem and abstract names, listener close), TCP and UDP on loopback |
+| credentials and ownership | 16 | uidgid, prctl's keep-caps, chmod, chown |
+| futex and System V IPC | 31 | futex (wait, wake, wake-op, PI, robust lists), shm, semaphores |
+| terminals | 18 | pseudo-terminals: open, termios input and output flags, canonical mode, window size, controlling terminal, sessions and foreground process group |
 
 It runs after the gVisor smoke subset, in the same work directory, on `x86_64-linux-native` and
 `x86_64-linux-worker-shadow` only, with its results in `OUT/U/results-guard`; `U` prints its two
@@ -640,10 +641,28 @@ hangs under the worker), POSIX timers (the expectation file lists all of `timers
 failing, though some cases pass now) and itimers (most of `itimer_test` fails). What that run
 found about `wait_test`, `timers_test` and the expectation file is in `runtime/refactor/TODO.md`.
 
+Grown by 73 cases on 2026-12-14 (commit `84320e23`), where the first set was thinnest: terminals
+(none before), `ioctl` on descriptors, credentials and ownership
+(`chmod`, `chown`), processes, System V IPC, AF_UNIX seqpacket and abstract and filesystem names,
+and the files the first set did not touch (`rename`, `truncate`, `fallocate`, `mknod`, vectored and
+positional I/O). Chosen the same way, from a run of 78 binaries in both cells on the same runner in
+the CI's sandbox; left out: cases that wait on a short timeout or sleep (pty's
+`SwitchCanonToNoncanon`, `TermiosICANONEOF` and `TermiosONOCR`, semaphore's `SemCtlIpcStat` and
+blocking `semop`s, `stat_times_test`, `getrusage_test`, `clock_gettime_test`'s and
+`vdso_clock_gettime_test`'s monotonicity loops, `getcpu_test`), cases that read state shared by
+every process on the host (`SemInfo`, `IpcInfo`, `ShmInfo`, `SIOCGIFCONF`), `SpliceTest` (seconds
+under the worker) and the smoke subset's binaries. Then five runs of `U` there with the grown
+subset, and the added cases alone three times at once with `--repeat 5`: none failed or differed
+in either cell, so none was dropped. Clocks stay thin: what else passes in both cells measures
+time.
+
 Cost, measured there with a warm zig cache: the guard's run takes about 13 s of the worker
 cell and adds about 2 s to `U`'s wall time, since it runs while LTP builds for aarch64. `U`
 before and after, interleaved: 61 and 63 s, 60 and 62 s, 79 and 78 s (the machine is shared). The
-first run after the change compiles the guard's binaries once (about 45 s; `U` took 168 s).
+first run after the change compiles the guard's binaries once (about 45 s; `U` took 168 s). The
+73 added cases cost nothing measurable: `U` with the 355 and the 428 cases, interleaved, 78 and
+79 s, 79 and 78 s, 78 and 79 s, 78 and 79 s, 80 and 79 s; the guard's worker cell 12.6 and 12.8 s.
+The 25 binaries it adds are compiled once, which the zig cache made quick there.
 
 ### Nightly full matrix
 
