@@ -1557,6 +1557,8 @@ static void install_standard_streams(WorkerProcess *self) {
         GuestFdResource stream;
         if (host_file_open(copy, NULL, &kernel_block_hooks, &stream) || guest_fd_install(&self->files, fd, stream, 0) < 0)
             fail("cannot install the standard streams");
+        // Its name below /dev/pts, when it is one of the host's pseudo-terminals.
+        kernel_devfs_give_terminal(&worker.mounts.vfs.dev, &stream);
         // The host's controlling terminal is the guest's first session's too (core/task/sys_process.h,
         // "Terminals"); the host's session and groups stay as they are.
         if (isatty(fd) && tcgetsid(fd) == getsid(0) && !worker.host_terminal)
