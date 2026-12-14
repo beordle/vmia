@@ -24,7 +24,10 @@
 #    where it is installed), and core/ compiles with the host C compiler (Linux); and the capability results'
 #    tools pass their unit tests on synthetic reports (tests/results/test_results.py: collection,
 #    the regression diff, the results branch's store and tables; tests/elf-runtime/test_baseline.py;
-#    refactor/49-results.md), with python3, else A says it skipped them
+#    refactor/49-results.md), the runners' job-start hook admits what it should on synthetic events
+#    (tests/release/runner_policy.py: guard.sh), and the release notes come out of CHANGELOG.md
+#    (tests/release/test_changelog.py: tools/changelog.py; refactor/51-release.md), with python3,
+#    else A says it skipped them
 # B  core/, display/ (but its Windows display, C's), arch/aarch64/, the aarch64 engine and host/darwin/
 #    compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
@@ -182,9 +185,13 @@ full=ABCDEGHIVWXLKSNMRU
 # every build that can include it: abi/ and core/ include headers of arch/ and engine/, and every
 # build has core/, so those headers check everything.
 scenarios='
+CHANGELOG.md                        A
 *.md                                -
 runtime/refactor/*                  -
 .github/*                           A
+runtime/tools/changelog.py          A
+tests/release/test_changelog.py     A
+tests/release/runner_policy.py      A
 runtime/tools/check_workflows.sh    A
 tests/results/*                     A
 tests/elf-runtime/baseline*.py      A
@@ -567,11 +574,16 @@ check_A() {
         return
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '  %s\n' 'tests/results, test_baseline.py: skipped (no python3)'
+        printf '  %s\n' 'tests/results, test_baseline.py, runner_policy.py, test_changelog.py: skipped (no python3)'
     elif ! { python3 "$runtime/../tests/results/test_results.py" &&
              python3 "$runtime/../tests/elf-runtime/test_baseline.py"; } >"$out/A.results.log" 2>&1; then
         sed 's/^/  /' "$out/A.results.log" | tail -n 40
         fail A "capability results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py)"
+        return
+    elif ! { python3 "$runtime/../tests/release/runner_policy.py" &&
+             python3 "$runtime/../tests/release/test_changelog.py"; } >"$out/A.release.log" 2>&1; then
+        sed 's/^/  /' "$out/A.release.log" | tail -n 40
+        fail A "the runners' hook or the release notes (tests/release/runner_policy.py, tests/release/test_changelog.py)"
         return
     fi
     pass A
