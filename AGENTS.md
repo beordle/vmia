@@ -216,18 +216,19 @@ on ubuntu-22.04, ubuntu-24.04 and ubuntu-24.04-arm, gating nothing. Everything e
 x86-64, sanitizers and leaks, the external suites, the Windows runner, migration) runs on the
 project's own runners only.
 
-main changes only through GitHub's merge queue (`runtime/refactor/53-merge-queue.md`): push a
-branch, open a pull request into main and enable auto-merge; the queue runs `runtime.yml`'s suites
-(Linux, Go, the Windows runner, migration; it calls `suites.yml`) and `ci.yml` on the candidate
-commit, and main moves only when the required checks (`merge queue`, `linux`) pass. Locally, check A
-and the letters of what you changed are enough before the pull request. The project's runners are
-shared with other projects, and their job-start hook (`.github/runner/guard.sh`, installed by the
-host's administrator) runs only reviewed code: the maintainer's queue candidates, pushes to main, a
-manual run on main, the nightly schedule on main and release tags. The macOS jobs run after the
-commit is on main. What users install follows release tags, not main: a `v*` tag publishes the
-GitHub Release and deploys play.wisp.me from the same tag, each night's prerelease `nightly` is
-main's newest commit whose suites passed, and a user-visible change adds a line to `CHANGELOG.md`'s
-`[Unreleased]` (`runtime/refactor/51-release.md`, sections 4 and 5.1).
+main changes only through pull requests (`runtime/refactor/53-merge-queue.md`): push a branch of
+this repository, open a pull request into main and enable auto-merge. `runtime.yml` runs its suites
+(Linux, Go, the Windows runner, migration; it calls `suites.yml`) on the pull request's merge with
+main and `ci.yml` runs on GitHub's runners; main moves only when the required checks (`merge queue`,
+`linux`) pass. Locally, check A and the letters of what you changed are enough before the pull
+request. The project's runners are shared with other projects, and their job-start hook
+(`.github/runner/guard.sh`, installed by the host's administrator) runs only reviewed code: the
+maintainer's pull requests from this repository's branches, pushes to main, a manual run on main,
+the nightly schedules on main and release tags. The macOS jobs run after the commit is on main.
+What users install follows release tags, not main: a `v*` tag publishes the GitHub Release and
+deploys play.wisp.me from the same tag, each night's prerelease `nightly` is main's newest commit
+whose suites passed, and a user-visible change adds a line to `CHANGELOG.md`'s `[Unreleased]`
+(`runtime/refactor/51-release.md`, sections 4 and 5.1).
 `.github/workflows/regression.yml` (the suites on any branch, tag or commit) is refused by that hook.
 
 Underlying scripts (still usable directly when running a single letter or sanitizer):
