@@ -1501,7 +1501,7 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         }
         int lmod = 0;
         if (*p == 'l') { ++p; lmod = 1; if (*p == 'l') { ++p; lmod = 2; } }
-        else if (*p == 'h') { ++p; if (*p == 'h') ++p; }
+        else if (*p == 'h') { ++p; lmod = -1; if (*p == 'h') { ++p; lmod = -2; } }
         else if (*p == 'z' || *p == 't') { ++p; lmod = 0; }
         else if (*p == 'j') { ++p; lmod = 2; }
         char spec = *p;
@@ -1552,6 +1552,10 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
                 while (dv >= 10.0) { dv /= 10.0; ++exp10; }
                 while (dv < 1.0) { dv *= 10.0; --exp10; }
             }
+            double rhalf = 0.5;
+            for (int i = 0; i < p_digits; ++i) rhalf *= 0.1;
+            dv += rhalf;
+            if (use_sci && dv >= 10.0) { dv /= 10.0; ++exp10; }
             uint64_t ip = (uint64_t)dv;
             double frac = dv - (double)ip;
             char tmp[32]; int ti = 0;
@@ -1596,27 +1600,42 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         if (spec == 'p') {
             uv = (uint64_t)(uintptr_t)va_arg(ap, void *);
         } else if (is_signed) {
-            int64_t sv = (lmod == 2) ? va_arg(ap, long long) : (lmod == 1) ? (int64_t)va_arg(ap, long) : (int64_t)va_arg(ap, int);
+            int64_t sv = (lmod == 2) ? va_arg(ap, long long)
+                       : (lmod == 1) ? (int64_t)va_arg(ap, long)
+                       : (lmod == -1) ? (int64_t)(short)va_arg(ap, int)
+                       : (lmod == -2) ? (int64_t)(signed char)va_arg(ap, int)
+                       : (int64_t)va_arg(ap, int);
             if (sv < 0) { neg = 1; uv = (uint64_t)(-(sv + 1)) + 1ULL; }
             else uv = (uint64_t)sv;
         } else {
-            uv = (lmod == 2) ? va_arg(ap, unsigned long long) : (lmod == 1) ? (uint64_t)va_arg(ap, unsigned long) : (uint64_t)va_arg(ap, unsigned);
+            uv = (lmod == 2) ? va_arg(ap, unsigned long long)
+               : (lmod == 1) ? (uint64_t)va_arg(ap, unsigned long)
+               : (lmod == -1) ? (uint64_t)(unsigned short)va_arg(ap, unsigned)
+               : (lmod == -2) ? (uint64_t)(unsigned char)va_arg(ap, unsigned)
+               : (uint64_t)va_arg(ap, unsigned);
         }
+        if (prec >= 0) zero_pad = 0;
         const char *digits = (spec == 'X') ? "0123456789ABCDEF" : "0123456789abcdef";
         int is_nonzero = (uv != 0);
         char tmp[32]; int ti = 0;
-        if (!uv) tmp[ti++] = '0';
-        else while (uv) { tmp[ti++] = digits[uv % (unsigned)base]; uv /= (unsigned)base; }
+        if (!uv) {
+            if (prec != 0 || (alt_form && spec == 'o')) tmp[ti++] = '0';
+        } else {
+            while (uv) { tmp[ti++] = digits[uv % (unsigned)base]; uv /= (unsigned)base; }
+        }
         int sign_ch = neg ? '-' : (is_signed && plus_sign ? '+' : (is_signed && space_sign ? ' ' : 0));
         int prefix_len = (spec == 'p') ? 2
                        : (alt_form && is_nonzero && (spec == 'x' || spec == 'X') ? 2
                        : (alt_form && is_nonzero && spec == 'o' ? 1 : 0));
-        int total = ti + (sign_ch ? 1 : 0) + prefix_len;
+        int prec_zeros = (prec > ti) ? (prec - ti) : 0;
+        if (prefix_len == 1 && prec_zeros > 0) prefix_len = 0;
+        int total = ti + prec_zeros + (sign_ch ? 1 : 0) + prefix_len;
         if (!left_align && !zero_pad) for (int pad = width - total; pad > 0; --pad) fmt_emit(buf, size, &pos, ' ');
         if (sign_ch) fmt_emit(buf, size, &pos, (char)sign_ch);
         if (prefix_len == 2) { fmt_emit(buf, size, &pos, '0'); fmt_emit(buf, size, &pos, spec == 'X' ? 'X' : 'x'); }
         else if (prefix_len == 1) fmt_emit(buf, size, &pos, '0');
         if (!left_align && zero_pad) for (int pad = width - total; pad > 0; --pad) fmt_emit(buf, size, &pos, '0');
+        for (int z = 0; z < prec_zeros; ++z) fmt_emit(buf, size, &pos, '0');
         for (int i = ti - 1; i >= 0; --i) fmt_emit(buf, size, &pos, tmp[i]);
         if (left_align) for (int pad = width - total; pad > 0; --pad) fmt_emit(buf, size, &pos, ' ');
     }

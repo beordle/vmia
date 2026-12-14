@@ -563,6 +563,13 @@ int main(void) {
         if (pthread_key_delete(k) != 0) return 65;
     }
 
+    // 13. Round 15 regressions: vsnprintf float rounding, integer precision, and h/hh modifiers
+    if (snprintf(sbuf, sizeof(sbuf), "%.2f|%.0f|%.4d|%.0d|%hhu|%hhd", 1.999, 2.9, 7, 0, -1, 255) <= 0) return 66;
+    if (strcmp(sbuf, "2.00|3|0007||255|-1") != 0) {
+        fprintf(stderr, "round15 fmt mismatch: %s\\n", sbuf);
+        return 67;
+    }
+
     printf("LIBC_STRESS_OK\\n");
     return 0;
 }
