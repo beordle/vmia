@@ -137,14 +137,17 @@ MmSpace linux_memory_view(LinuxAddressSpace *space) { return view(space); }
 // `count` (at most PAGEMAP_BATCH) of this process's /proc/self/pagemap entries from host page `first`:
 // read here, or by the broker for a caged worker (which opens no /proc path). 0 or -errno.
 enum { PAGEMAP_BATCH = 512 };
+// A failed call's -errno; never 0, which would read as entries that were not written.
+static int pagemap_failure(void) { return errno ? -errno : -LINUX_EIO; }
+
 int linux_memory_pagemap(uint64_t first, size_t count, uint64_t *entries) {
-    if (linux_broker_is_caged()) return linux_broker_pagemap(first, count, entries) ? -errno : 0;
+    if (linux_broker_is_caged()) return linux_broker_pagemap(first, count, entries) ? pagemap_failure() : 0;
     int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -errno;
+    if (fd < 0) return pagemap_failure();
     ssize_t got;
     do got = pread(fd, entries, count * sizeof(uint64_t), (off_t)(first * sizeof(uint64_t)));
     while (got < 0 && errno == EINTR);
-    int error = got < 0 ? -errno : (size_t)got != count * sizeof(uint64_t) ? -LINUX_EIO : 0;
+    int error = got < 0 ? pagemap_failure() : (size_t)got != count * sizeof(uint64_t) ? -LINUX_EIO : 0;
     close(fd);
     return error;
 }

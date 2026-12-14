@@ -419,7 +419,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
                 if (!err && (!inst->hold_handle || (err = inst->hold_handle(inst, fileno(tmp), &hold_id)) != 0)) {
                     if (!err) err = -LINUX_ENOTSUP;
                 }
-                fclose(tmp);
+                (void)fclose(tmp);
             }
         }
         peer_capture_release(coord);
