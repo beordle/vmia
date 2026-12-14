@@ -225,7 +225,9 @@ jobs:
         with:
           name: vmia-release-${{ env.VMIA_RELEASE_VERSION }}
           path: ${{ runner.temp }}/verified
-      - name: Publish GitHub Alpha prerelease
+      # Published as the latest release, not a prerelease: the installers find the newest tag by
+      # the redirect of /releases/latest, which skips prereleases. The tag and the notes say Alpha.
+      - name: Publish GitHub Alpha release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -237,18 +239,20 @@ jobs:
             archive against the attached SHA256SUMS.txt.
 
             - Linux x86-64: run by the release workflow (ELF execution, checkpoint and restore).
-            - Windows x64: run by the release workflow on a Windows runner (a Linux ELF counter,
-              and the installer).
-            - macOS Apple Silicon: cross-compiled on Linux with zig and signed ad hoc with
-              rcodesign; compiled only, not yet run on a Mac by the project. It has no window
-              (`--gui`) and no GPU (`--gpu`).
+            - Windows x64: run by the release workflow on a Windows runner, a service in Session 0:
+              a Linux ELF counter with `--sandbox none`, and the installer. The default AppContainer
+              sandbox is not exercised there.
+            - macOS Apple Silicon: compiled only: cross-built on Linux with zig and signed ad hoc
+              with rcodesign, not yet run on a Mac. It runs AArch64 Linux programs, so it cannot
+              restore the browser page's x86-64 snapshots. It has no window (`--gui`) and no GPU
+              (`--gpu`).
             - Linux AArch64 and Windows ARM64: contents and build metadata checked; not run.
             - The WebAssembly modules and the `@vmia/runtime` package: tested in Node.js.
             - No macOS x86-64 (Rosetta) archive in this release.
         run: |
           cd "$RUNNER_TEMP/verified"
           sha256sum --check --strict SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --generate-notes \
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "$GITHUB_REF_NAME (Alpha)" --generate-notes \
             --notes "$NOTES" \
             ./*.tar.gz ./*.zip ./install.sh ./install.ps1 ./SHA256SUMS.txt
 
