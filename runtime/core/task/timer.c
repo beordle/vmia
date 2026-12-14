@@ -138,16 +138,27 @@ static int rearm_locked(KernelTimers *timers) {
 
 // ---- Expiry --------------------------------------------------------------------------------------
 
+// A periodic timer due at `now` moves on to its first expiry after `now`: the periods it passes,
+// the one due among them.
+static uint64_t forward(Timer *timer, int64_t now) {
+    uint64_t periods = (uint64_t)(now - timer->expires) / (uint64_t)timer->interval + 1;
+    int64_t step = periods > (uint64_t)(INT64_MAX / timer->interval) ? INT64_MAX : (int64_t)periods * timer->interval;
+    timer->expires = add_saturated(timer->expires, step);
+    return periods;
+}
+
+// Adds `count` expiries to what its next signal carries, up to DELAYTIMER_MAX.
+static void count_overruns(Timer *timer, uint64_t count) {
+    timer->overrun = count > TIMER_OVERRUN_MAX - timer->overrun ? TIMER_OVERRUN_MAX : timer->overrun + count;
+}
+
 // Timer `timer` (id `id`, -1 for ITIMER_REAL) is due at `now`: the next expiry, and what to post
 // (*firing; 0 when nothing is to be posted). As Linux's hrtimer_forward, a periodic timer skips
 // the periods it missed and counts them as overruns.
 static int expire(Timer *timer, int32_t id, int64_t now, Firing *firing) {
     uint64_t missed = 0;
     if (timer->interval) {
-        uint64_t periods = (uint64_t)(now - timer->expires) / (uint64_t)timer->interval + 1;
-        missed = periods - 1;
-        int64_t step = periods > (uint64_t)(INT64_MAX / timer->interval) ? INT64_MAX : (int64_t)periods * timer->interval;
-        timer->expires = add_saturated(timer->expires, step);
+        missed = forward(timer, now) - 1;
     } else {
         timer->expires = 0;
     }
@@ -159,12 +170,11 @@ static int expire(Timer *timer, int32_t id, int64_t now, Firing *firing) {
     }
     // Its signal not taken yet: no second one (a real-time signal would queue), an overrun.
     if (timer->queued) {
-        timer->overrun = timer->overrun + 1 + missed > TIMER_OVERRUN_MAX ? TIMER_OVERRUN_MAX
-                                                                        : timer->overrun + 1 + missed;
+        count_overruns(timer, 1 + missed);
         return 0;
     }
     timer->queued = 1;
-    timer->overrun += missed;
+    count_overruns(timer, missed);
     *firing = (Firing){.info = {.ssi_signo = (uint32_t)timer->signo, .ssi_code = LINUX_SI_TIMER, .ssi_tid = (uint32_t)id,
                                 .ssi_int = (int32_t)timer->value, .ssi_ptr = timer->value,
                                 .timer_arming = timer->arming},
@@ -560,6 +570,11 @@ int kernel_timer_taken(KernelProcess *process, LinuxSignalfdSiginfo *info) {
     if (!timer) return 0; // deleted, or gone with an exec
     int current = timer->arming == arming;
     if (current && timer->queued) {
+        // The expiries since the timer thread last looked count too, from the clock, as Linux
+        // counts them when it rearms a timer whose signal is taken (common_hrtimer_rearm): what
+        // the signal carries does not depend on when the timer thread got to run.
+        int64_t now = timer->interval && timer->expires ? clock_now(timer->clock) : 0;
+        if (now && now >= timer->expires) count_overruns(timer, forward(timer, now));
         timer->last_overrun = (uint32_t)timer->overrun;
         info->ssi_overrun = timer->last_overrun;
         timer->overrun = 0;
