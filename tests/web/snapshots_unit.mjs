@@ -154,6 +154,14 @@ for (const [name, body] of Object.entries(sectionCases)) {
   response = await call(store, 'POST', '/s', {body});
   check(`sections: ${name}: 400`, response.status === 400 && count() === before, `${response.status} ${await response.text()}`);
 }
+// A session's frame (more than one process: a shell with a program running in it) begins with the
+// session's section (SNAPSHOT_SESSION, 14) instead: kept.
+{
+  const session = snapshot(1000, 2, [[14, 64], [4, 1000 - 16 - 48 - 64], [0, 0]]);
+  response = await call(store, 'POST', '/s', {body: session});
+  check('sections: a session of processes: 201', response.status === 201 && count() === before + 1, `${response.status} ${await response.text()}`);
+  before = count();
+}
 // The walker over chunks of every size: a section header split anywhere.
 {
   const good = snapshot(5000);

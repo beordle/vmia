@@ -20,7 +20,8 @@
 # the site mints the relay's tickets (the page's Worker: /ticket; refactor/40-wisp.md, section 7.2):
 # the page then fetches one for each WebSocket to the default relay. site.json holds what the page
 # takes from the site (refactor/39-terminals.md, section 6). --repo is the project's repository, which
-# the page's banner links to; without it the banner has no link.
+# the page's banner links to (GitHub, How it works: its README); default https://github.com/beordle/vmia,
+# the repository the installers download from (install.sh's REPO); --repo '' for no links.
 #
 # Needs zig (ZIG) and python3; for the code made ahead of time Node (NODE, default: node on PATH)
 # and a C compiler (CC), without which it says so and the page interprets everything (about a
@@ -32,7 +33,7 @@ set -eu
 sdk=
 relay=
 ticket=
-repo=
+repo=https://github.com/beordle/vmia
 single_file=
 while [ "$#" -gt 0 ]; do
     case "${1:-}" in
@@ -51,9 +52,10 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --repo)
-            case ${2:-} in
-                https://*) repo=$2 ;;
-                *) printf '%s\n' 'build_web: --repo takes an https:// URL' >&2; exit 2 ;;
+            [ "$#" -ge 2 ] || { printf '%s\n' 'build_web: --repo requires a URL' >&2; exit 2; }
+            case $2 in
+                https://* | '') repo=$2 ;;
+                *) printf '%s\n' 'build_web: --repo takes an https:// URL, or nothing' >&2; exit 2 ;;
             esac
             shift 2
             ;;
