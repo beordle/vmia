@@ -276,7 +276,7 @@ static int role_boot_darwin(int argc, char **argv) {
     char worker[PATH_MAX];
     int error = worker_path(worker, unsandboxed);
     if (error) return fail("worker binary unavailable (%s)", strerror(error));
-    if (upper && !strcmp(rootfs, "/")) {
+    if (upper && (!strcmp(rootfs, "/") || !strncmp(rootfs, "/:", 2))) {
         // Audio uses Apple's built-in /System/Library/Audio/Plug-Ins/HAL/AppleVirtIOSound.driver
         // matched natively via in-kernel IOKit (zero rootfs modification).
         install_guest_plugins(worker, upper);
@@ -1223,6 +1223,9 @@ int instance_run(const RunSpec *spec) {
     char worker[PATH_MAX];
     int error = worker_path(worker, unsandboxed);
     if (error) return fail("cannot find the worker beside vmia: %s", strerror(error));
+    if (spec->upper && spec->root.host && !strcmp(spec->root.host, "/")) {
+        install_guest_plugins(worker, spec->upper);
+    }
     char *record;
     size_t size;
     if ((error = start_record(spec, &record, &size)))
