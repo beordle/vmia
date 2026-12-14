@@ -174,20 +174,22 @@ fi
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/follow.c" -o "$out/follow"
 # The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
-# processes, against core/ and the Linux host layer (sources.txt, linux-host-tests).
+# processes, against core/ and the Linux host layer (sources.txt, linux-host-tests); and the guest
+# machine macOS's launcher reads before it starts an instance (host/posix/program_machine.h).
 . "$runtime/tools/sources.sh"
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
 host_sources=$(runtime_target_sources "$runtime" linux-host-tests)
 # shellcheck disable=SC2046,SC2086 # one path or flag per word; paths contain no spaces
 if ! objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
-        $(runtime_target_cflags "$runtime" linux-host-tests) -- $host_sources "$here/broker.c" "$here/syscall_filter.c" >/dev/null; then
+        $(runtime_target_cflags "$runtime" linux-host-tests) -- $host_sources "$here/broker.c" "$here/syscall_filter.c" \
+        "$here/program_machine.c" >/dev/null; then
     # shellcheck disable=SC2086
-    objects_failed "$out/broker-obj" $host_sources "$here/broker.c" "$here/syscall_filter.c"
+    objects_failed "$out/broker-obj" $host_sources "$here/broker.c" "$here/syscall_filter.c" "$here/program_machine.c"
     exit 1
 fi
 objects=$(for source in $host_sources; do objects_name "$out/broker-obj" "$source"; done)
-for test in broker syscall_filter; do
+for test in broker syscall_filter program_machine; do
     # shellcheck disable=SC2086
     "${CC:-cc}" "$(objects_name "$out/broker-obj" "$here/$test.c")" $objects -lpthread -o "$out/$test"
 done
@@ -1946,6 +1948,18 @@ snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root "$confined" /counter
 expect "$test_name" 0 $restore --root "$confined" "$out/$test_name.snap"
 expect_line "$test_name" stdout 'count 59'
 expect_line "$test_name" stdout done
+# The guest machine of a program in a root, and of a snapshot, as macOS's AArch64 vmia reads them
+# to hand an x86-64 guest to its x86-64 vmia (refactor/06-hosts.md section 6.4.7): x86-64 here.
+test_name=shadow-program-machine
+if selected "$test_name"; then
+    if command -v python3 >/dev/null 2>&1; then
+        python3 "$runtime/tools/pack_rootfs.py" "$confined" "$out/machine.pack" >/dev/null
+        expect "$test_name" 0 "$out/program_machine" "$confined" /counter "$out/shadow-snapshot-confined.snap" \
+            "$out/machine.pack"
+    else
+        expect "$test_name" 0 "$out/program_machine" "$confined" /counter "$out/shadow-snapshot-confined.snap"
+    fi
+fi
 test_name=shadow-snapshot-confined-lazy
 expect "$test_name" 0 $restore --lazy --root "$confined" "$out/shadow-snapshot-confined.snap"
 expect_line "$test_name" stdout 'count 59'

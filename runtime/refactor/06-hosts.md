@@ -398,6 +398,26 @@ Darwin 文件操作中的 `chdir`（5）从操作记录偏移 8 读取路径，`
 8. Darwin worker 取 RunSpec 的 `--cpu`、`--insn-policy`、`-w`（macOS 也没有）。
 9. 进程内配置下剩下的语义缺口（22 号文档第 15.6.2 节）：宿主文件的 POSIX 记录锁（等 34-wasm.md 第 7 节的 park 合并后在它上面做），Windows 的每线程 CPU 时间原语；在 Linux 的窗口模式下修，iOS 上同样得到。
 
+### 6.4.7 Apple Silicon 上的 x86-64 guest：交给 Rosetta 下的 x86-64 vmia
+
+macOS 的发布归档（`vmia-macos-arm64.tar.gz`）里有两个 vmia：arm64 的 `vmia`（worker 是它在 `ELFRuntimeWorker.app` 里的副本，跑 AArch64 guest）和 x86-64 的 `vmia-x86_64`（target `darwin-x86_64-vmia`，Rosetta 运行，它自己就是自己实例的 worker，跑 x86-64 guest）。浏览器页面的 guest 是 x86-64 的，它的快照要在 Mac 上恢复，就得交给 `vmia-x86_64`。
+
+- **机器从哪里来：core 已经读的那两处。** guest 的机器是第一个程序 ELF 头的 `e_machine`（`elf_machine`），或快照头里的机器（`kernel_snapshot_machine`），和 Windows 选引擎（6.5 节）是同样的来源。快照的读法放进 core：`kernel_snapshot_source_machine` 从任何 `SnapshotSource`（本地文件、HTTP Range）只读头部，会话快照读第一个成员（一个实例的进程是同一个机器）。程序的读法放在 `host/posix/program_machine.c`（`posix_program_machine`）：宿主只负责打开根（`DirFs` 或映射的 rootfs pack，只读），找程序用的是 core 自己的 `kernel_exec_search`（PATH、根内的链接、`#!` 解释器），所以和 guest 第一个程序被找到的方式一致；`-v` 目录挂在各自的位置，`-w` 是工作目录，`--upper` 先找（不处理 overlay 的 whiteout）。`--platform linux/amd64` 直接说是 x86-64：`RunHost.handoff_platform` 让 arm64 的 `run_spec_check` 接受它。
+- **宿主只知道怎样启动另一个架构的 vmia。** `host/darwin/launch.c` 的 `hand_over`（只在 `__aarch64__` 构建里）在 `instance_run` 一开始、启动任何东西之前（`-d` 的 fork、名字的 socket、supervisor 都还没有）问上面的机器；是 x86-64 时，用这条命令行原来的词（`instance_role` 记下的 `argv`，第 0 个换成路径）`execv` 同目录的 `vmia-x86_64`。之后的一切都是它的：supervisor、worker、`--name` 的控制 socket、`-d`。所以 `vmia exec NAME` 和 `vmia snapshot NAME` 进一个 x86-64 实例不用改：客户端（`host/posix/launch_client.c`）连的是 x86-64 vmia 应答的 socket，exec 的成员由它的 supervisor 用它自己做 worker。决定不在 worker 里做：worker 是 supervisor 在 App Sandbox 里起的，等它读到程序时实例已经起来了（`-d` 已经分离），换不了可执行文件。
+- **没有 Rosetta。** 没装 Rosetta 时 `execv` 一个只有 x86-64 的可执行文件得到 `EBADARCH`；`hand_over` 说 "Rosetta is not installed: install it with `softwareupdate --install-rosetta --agree-to-license`"，状态 125。`vmia-x86_64` 不在旁边时说路径，状态 125。
+- **读不到的留给 arm64 worker。** 根是 URL 上的 pack、post-copy 的 `tcp://` 快照（服务端只服务一个连接）、找不到程序、不是 ELF：都不交出去，arm64 worker 照旧运行或报错（x86-64 的 ELF 是 "Exec format error"）。arm64 实例里的 guest `execve` 一个 x86-64 程序也是 `ENOEXEC`，和没有 binfmt_misc 的 Linux 一样；反过来 x86-64 vmia 不会再交回给 arm64（只在 `__aarch64__` 构建里交，不会循环）。
+- **命令行在两个 vmia 里各解析一次。** arm64 的命令行检查（`run_spec_check`、`--debug` 的开关表）先于交接，所以只有 x86-64 worker 才有的 `--debug` 开关（`shadow-trace` 等）在 arm64 这边就被拒绝；`--sandbox` 的取值是 x86-64 vmia 的（只有 `none`）。从别的机器的 URL 恢复且没有 `--yes` 时，确认问题在两个 vmia 里各问一次（`install.sh --restore` 用的是 `--yes`）。
+- **构建。** `tools/build_macos_cross.sh --arch x86_64` 在 Linux 上用 zig 链接 `darwin-x86_64-vmia`（和 arm64 一样的 SDK 头文件桩、`.tbd` 框架桩、`darwin-objc-absent`），`-Wl,-pagezero_size,0x1000`（和 `build_macos_rosetta.sh` 一样：默认 4 GiB 的 page zero 会占掉 x86-64 guest 的低地址），rcodesign ad hoc 签名，不带权限（Rosetta 没有 Hypervisor.framework，worker 自己进 Seatbelt）。以前说 zig 的 Mach-O 链接器不接受 `arch/x86_64/shadow_entry.S` 的分支重定位，现在（zig 0.15.2）能链接：检查 G 整个链接它（含汇编），反汇编看到 `call`/`jmp` 落在正确的符号上（`_x86_64_shadow_safe_point`、`_x86_64_shadow_restore_and_go` 等），`__PAGEZERO` 是 0x1000。
+
+验证了什么（Linux x86-64 容器，2026-12-14）：
+
+- 检查 G 链接两个 vmia；`build_macos_cross.sh --arch x86_64` 得到 Mach-O x86_64 可执行文件，`__PAGEZERO` 0x1000，rcodesign 读回 ADHOC、无权限。
+- `posix_program_machine` 和 `kernel_snapshot_source_machine` 在 Linux 上跑（`tests/linux/program_machine.c`，检查 L 的 `shadow-program-machine`）：目录根和 pack 根里的 x86-64 程序、`-v` 目录里的 AArch64 ELF 头、`#!` 脚本、PATH 查找、upper 优先、不是程序、找不到、URL 上的 pack 不读、x86-64 快照、不是快照。
+- `tests/release/macos_fixtures.sh` 在 Linux 上做出 Mac 要恢复的快照：浏览器页面的代码路径（`vmia.wasm` 在 Node 里，`--snapshot-out`）和 Linux vmia 的，两者先用 Linux vmia 恢复并接着数下去（原生运行是基准）。
+- `tests/release/macos_cross.sh` 的流程在 Linux 上用 Linux vmia 顶替两个 vmia 跑过一遍（x86-64 的各步通过；AArch64 的各步在 x86-64 Linux 上本该失败）：只证明脚本本身的逻辑。
+
+**没运行过**（只编译过）：`hand_over` 本身、`vmia-x86_64` 在 Rosetta 下的任何一次运行、zig 链接的 x86-64 Mach-O 能否被 dyld 加载、没有 Rosetta 时的 `EBADARCH` 和提示、arm64 与 x86-64 两个 vmia 之间的 `vmia exec`/`vmia snapshot`、Rosetta 能否给出快照的 CPU 基线（浏览器页面的快照记的是 `x86-64-v2`；Linux vmia 默认的 `x86-64-v3-crypto` 还要 AVX2、AES-NI 等，Rosetta 不提供的特性会让恢复报 "the guest cannot run on this CPU"，`macos_cross.sh` 把它单独说出来）。这些等所有者在 Mac 上跑 `tests/release/macos_cross.sh`（51-release.md 第 2.3 节）。
+
 ## 6.5 Windows：一个 worker，两个引擎
 
 Windows x64 和 Windows ARM64 是同一个宿主（`host/win32/`），差别只在 guest 的指令集：x64 上跑 x86-64 guest（x86-64 影子引擎，代码银行、VEH 和异常分流），ARM64 上跑 AArch64 guest（AArch64 影子引擎，可选的低地址窗口）。所以只有一个 Windows worker：

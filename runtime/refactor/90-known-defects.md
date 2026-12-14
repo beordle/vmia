@@ -206,6 +206,7 @@ Everything here is compiled only: nothing of the shared `vmia` has run on a Mac 
 | ~~macOS x86-64 的环是具名共享内存，worker 崩溃时名字会留下~~ | 已消除：Rosetta worker 是实例的进程，用实例的 perf | |
 | ~~`__ulock` 唤醒在 `host/darwin/host_wake.c` 和 `host/darwin/instance_shared.c` 各有一份~~ | 已消除：`host_wake.c` 随 Rosetta worker 的家族信箱一起删除 | |
 | macOS x86-64 worker（Rosetta）只用 zig 编译、链接过（check G），没有在 Mac 上运行 | `worker/darwin_x86_64.c`、`host/darwin/shadow_x86_64.c` | 在 Mac 上跑 `macos-rosetta` 的基线 |
+| arm64 vmia 把 x86-64 guest 交给旁边的 `vmia-x86_64`（Rosetta）只编译过：交接、zig 链接的 x86-64 Mach-O 能否被 dyld 装载、没装 Rosetta 时的提示，都没在 Mac 上运行（06-hosts.md 第 6.4.7 节） | `host/darwin/launch.c` 的 `hand_over` | 在 Mac 上跑 `tests/release/macos_cross.sh` |
 
 ## macOS x86-64 worker（Rosetta）并入实例后
 
