@@ -215,12 +215,14 @@ COMPILE_ONLY=0
 HAS_C_SRC=0
 IS_SHARED=0
 IS_DYNAMIC=0
+HAS_DL=0
 for arg in "\$@"; do
     case "\$arg" in
         -c|-E|-S|-M|-MM|-fsyntax-only|--version|-v|-dM) COMPILE_ONLY=1 ;;
         *.c|*.S|*.s) HAS_C_SRC=1 ;;
         -shared) IS_SHARED=1 ;;
         -pie|-rdynamic|-Wl,--export-dynamic|*.so|*.so.*) IS_DYNAMIC=1 ;;
+        -ldl) HAS_DL=1 ;;
     esac
 done
 
@@ -230,10 +232,13 @@ if [ "\$COMPILE_ONLY" = 1 ]; then
     exec "\$ZIG" cc \$COMMON "\$@"
 fi
 
-if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ]; then
+if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ] || [ "\$HAS_DL" = 1 ]; then
     TMPDIR_CC="\$(mktemp -d "\${TMPDIR:-/tmp}/vmia-cc-dyn.XXXXXX")"
     trap 'rm -rf "\$TMPDIR_CC"' EXIT
-    CFLAGS_LIST="-fPIC"
+    CFLAGS_LIST=""
+    if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ]; then
+        CFLAGS_LIST="-fPIC"
+    fi
     LD_ARGS=""
     OUT_FILE=""
     idx=0
@@ -248,7 +253,9 @@ if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ]; then
             expect=""
             continue
         elif [ "\$expect" = "l" ]; then
-            LD_ARGS="\$LD_ARGS -l \$arg"
+            if [ "\$arg" != "dl" ]; then
+                LD_ARGS="\$LD_ARGS -l \$arg"
+            fi
             expect=""
             continue
         fi
@@ -256,6 +263,7 @@ if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ]; then
             -o) expect="o" ;;
             -L) expect="L" ;;
             -l) expect="l" ;;
+            -ldl) ;;
             -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS="\$LD_ARGS \$arg" ;;
             -Wl,*)
                 wl="\${arg#-Wl,}"
@@ -286,10 +294,22 @@ if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ]; then
             \$LD_ARGS -o "\$OUT_FILE"
         exit \$?
     fi
-    # Dynamically-linked PIE executable (dylink.0 + NEEDED)
+    if [ "\$IS_DYNAMIC" = 1 ]; then
+        # Dynamically-linked PIE executable (dylink.0 + NEEDED)
+        # shellcheck disable=SC2086
+        "\$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
+            --import-memory --import-table --unresolved-symbols=import-dynamic \\
+            \$LD_ARGS \\
+            "\$SDK/lib/libvmia_libc.a" \\
+            "\$SDK/lib/libvmia_musl_pure.a" \\
+            "\$SDK/lib/libcompiler_rt.a" \\
+            -o "\$OUT_FILE"
+        exit \$?
+    fi
+    # Static executable with -ldl: growable exported indirect function table for runtime dlopen()
     # shellcheck disable=SC2086
-    "\$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
-        --import-memory --import-table --unresolved-symbols=import-dynamic \\
+    "\$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
+        --global-base=65536 -z stack-size=262144 \\
         \$LD_ARGS \\
         "\$SDK/lib/libvmia_libc.a" \\
         "\$SDK/lib/libvmia_musl_pure.a" \\
