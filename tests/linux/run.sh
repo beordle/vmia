@@ -15,6 +15,13 @@
 # its part, so a new test needs nothing more, as long as it reads only files its own part wrote; a
 # check written out by hand asks `selected NAME` first. LINUX_TEST_PARTS=all runs every test in one
 # process. LINUX_TEST_RUN_OPTIONS adds options to every guest's `vmia run` (below, where $run is set).
+# LINUX_TEST_ONLY="NAME ..." runs only the tests named (and builds everything): how a failure's
+# reproduction command runs one test alone (a test that reads what another wrote needs both named).
+#
+# A test that fails runs again alone, at once, and one that then passes is a flake: it fails the
+# run unless tests/flaky/known.txt registers it, and is labelled either way (tests/flaky/flaky.sh,
+# runtime/refactor/49-flaky.md). OUT_DIR/part-*/flaky-records.tsv lists every test that failed an
+# attempt, and NAME.attemptN.log keeps each failed attempt's output.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -234,6 +241,9 @@ fi
 [ -n "$part" ] || part=all
 # Whether this run's part has the test NAME.
 selected() { # name
+    if [ -n "${LINUX_TEST_ONLY:-}" ]; then
+        case " $LINUX_TEST_ONLY " in *" $1 "*) ;; *) return 1 ;; esac
+    fi
     case $part in all) return 0 ;; esac
     case $1 in
         shadow-*) test "$part" = shadow ;;
@@ -243,6 +253,9 @@ selected() { # name
 
 failed=
 passed=0
+. "$here/../flaky/flaky.sh"
+flaky_init "$(CDPATH= cd -- "$here/../.." && pwd)" linux "$out" \
+    "LINUX_TEST_ONLY={case}${VMIA_TEST_ROOTFS:+ VMIA_TEST_ROOTFS=$VMIA_TEST_ROOTFS} sh tests/linux/run.sh OUT"
 host_tree() { # pid: the process and every process under it, one per line
     printf '%s\n' "$1"
     for child in $(cat /proc/"$1"/task/*/children 2>/dev/null); do host_tree "$child"; done
@@ -278,37 +291,80 @@ watched() { # stdout stderr command...: runs the command; sets hung=1 if it had 
     wait "$watched_job" || watched_status=$?
     kill -TERM "$watched_dog" 2>/dev/null || :
     wait "$watched_dog" 2>/dev/null || :
-    if [ -e "$out/.hung" ]; then rm -f "$out/.hung"; hung=1; fi
+    if [ -e "$out/.hung" ]; then
+        rm -f "$out/.hung"
+        hung=1
+        # For the failed output kept, and a registered hang's signature (tests/flaky/known.txt).
+        printf 'harness: hung after %s s; last line: %s\n' "$EXPECT_HUNG" "$(tail -n 1 "$watched_out")" >>"$watched_err"
+    fi
     return "$watched_status"
+}
+# One run of a test: its status is the expected one, and it did not hang.
+expect_attempt() { # name expected-status command...
+    attempt_name=$1 attempt_expected=$2
+    shift 2
+    status=0
+    watched "$out/$attempt_name.out" "$out/$attempt_name.err" "$@" || status=$?
+    [ -z "$hung" ] && [ "$status" -eq "$attempt_expected" ]
+}
+# The words, quoted for eval: expect keeps its test's command for a rerun that expect_line asks.
+quoted() {
+    for word in "$@"; do
+        case $word in
+            *\'*) printf "'%s' " "$(printf '%s' "$word" | sed "s/'/'\\\\''/g")" ;;
+            *) printf "'%s' " "$word" ;;
+        esac
+    done
 }
 expect() { # name expected-status command...
     selected "$1" || return 0
     name=$1 expected=$2
     shift 2
-    status=0
-    watched "$out/$name.out" "$out/$name.err" "$@" || status=$?
-    if [ "$status" -eq "$expected" ]; then
+    last_name=$name last_expected=$expected last_command=$(quoted "$@")
+    if expect_attempt "$name" "$expected" "$@"; then
         passed=$((passed + 1))
         printf '%s: ok\n' "$name"
+        return
     elif [ -n "$hung" ]; then
-        printf '%s: FAILED (hung: still running after %s s; its last output below)\n' "$name" "$EXPECT_HUNG"
-        sed 's/^/    /' "$out/$name.out" "$out/$name.err" | tail -n 30
-        failed="$failed $name"
+        printf '%s: attempt 1 failed (hung: still running after %s s; its last output below)\n' "$name" "$EXPECT_HUNG"
     else
-        printf '%s: FAILED (status %s, expected %s)\n' "$name" "$status" "$expected"
-        sed 's/^/    /' "$out/$name.out" "$out/$name.err" | tail -n 30
+        printf '%s: attempt 1 failed (status %s, expected %s)\n' "$name" "$status" "$expected"
+    fi
+    sed 's/^/    /' "$out/$name.out" "$out/$name.err" | tail -n 30
+    if flaky_retry "$name" "$out/$name.out $out/$name.err" expect_attempt "$name" "$expected" "$@"; then
+        passed=$((passed + 1))
+    else
         failed="$failed $name"
     fi
 }
-# Checks that the last run of test NAME wrote a line matching PATTERN to stdout or stderr.
-expect_line() { # name stdout|stderr pattern
-    selected "$1" || return 0
-    if grep -qx -- "$3" "$out/$1.$(test "$2" = stdout && echo out || echo err)"; then
+# A rerun of the last test expect ran, then CHECK: for a check of its output that failed.
+rerun_and() { # check...
+    eval "expect_attempt \"\$last_name\" \"\$last_expected\" $last_command" && "$@"
+}
+# After a check of test NAME's output failed: whether a rerun of the test passes it (a registered
+# flake), or the failure stands. Only the last test expect ran can run again.
+recheck() { # name failure check...
+    recheck_name=$1 recheck_failure=$2
+    shift 2
+    if [ "$recheck_name" = "${last_name:-}" ] &&
+            flaky_retry "$recheck_name" "$out/$recheck_name.out $out/$recheck_name.err" rerun_and "$@"; then
         passed=$((passed + 1))
     else
-        printf '%s: FAILED (no %s line "%s")\n' "$1" "$2" "$3"
+        failed="$failed $recheck_failure"
+    fi
+}
+# Whether the last run of test NAME wrote a line matching PATTERN to stdout or stderr.
+has_line() { # name stdout|stderr pattern
+    grep -qx -- "$3" "$out/$1.$(test "$2" = stdout && echo out || echo err)"
+}
+expect_line() { # name stdout|stderr pattern
+    selected "$1" || return 0
+    if has_line "$@"; then
+        passed=$((passed + 1))
+    else
+        printf '%s: attempt 1 failed (no %s line "%s")\n' "$1" "$2" "$3"
         sed 's/^/    /' "$out/$1.out" "$out/$1.err" | tail -n 30
-        failed="$failed $1-$2"
+        recheck "$1" "$1-$2" has_line "$@"
     fi
 }
 
@@ -388,14 +444,15 @@ expect_line shadow-interp-x87 stdout PASSED
 # SSE floating point (sse_float.c): every rounding mode, FTZ, DAZ and MXCSR's flags, as the CPU has
 # them; the shadow engine runs it natively, the interpreter through arch/x86_64/sse.c
 # (runtime/refactor/37-ir.md, section 5).
+same_output() { cmp -s "$2" "$out/$1.out"; } # name file
 expect_same() { # name file: the last run of test NAME printed what FILE holds
     selected "$1" || return 0
-    if cmp -s "$2" "$out/$1.out"; then
+    if same_output "$@"; then
         passed=$((passed + 1))
     else
-        printf '%s: FAILED (not the native output)\n' "$1"
+        printf '%s: attempt 1 failed (not the native output)\n' "$1"
         diff "$2" "$out/$1.out" | head -n 20 | sed 's/^/    /'
-        failed="$failed $1-output"
+        recheck "$1" "$1-output" same_output "$@"
     fi
 }
 expect shadow-sse-float 0 $run --root / "$out/sse_float"
@@ -2366,6 +2423,7 @@ expect_line serial-guest-name stderr 'vmia: --serial /dev/null /dev/ttyS0: the g
 expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
 
+flaky_done
 if [ -n "$failed" ]; then
     printf 'linux engine tests failed:%s\n' "$failed"
     exit 1
