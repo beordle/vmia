@@ -63,6 +63,7 @@ export class AotStore {
   #db;
   #prefix;
   #moduleStorable = true; // until the browser says it cannot clone one into storage
+  #blobStorable = true; // until the browser cannot keep a Blob
 
   constructor(db, translator) {
     this.#db = db;
@@ -90,23 +91,37 @@ export class AotStore {
   }
 
   async #putModules(modules, also) {
-    const put = withModule => {
+    const put = (withModule, raw) => {
       const transaction = this.#db.transaction(['modules', 'images'], 'readwrite');
       const store = transaction.objectStore('modules');
-      for (const {name, bytes, module} of modules)
-        store.put(withModule && module ? {bytes, module} : {bytes}, this.#prefix + name);
+      modules.forEach(({name, bytes, module}, i) => {
+        const kept = raw ? raw[i] : bytes;
+        store.put(withModule && module ? {bytes: kept, module} : {bytes: kept}, this.#prefix + name);
+      });
       also?.(transaction);
       return finished(transaction);
     };
-    if (this.#moduleStorable && modules.some(m => m.module)) {
+    if (this.#moduleStorable && this.#blobStorable && modules.some(m => m.module)) {
       try {
         return await put(true);
-      } catch (error) {
-        if (error?.name !== 'DataCloneError') throw error;
+      } catch {
+        // Chromium says DataCloneError; WebKit (26.6, Linux) aborts the transaction with no error
+        // at all (null). Either way: the bytes alone from now on, which every browser keeps.
         this.#moduleStorable = false;
       }
     }
-    return put(false);
+    if (this.#blobStorable) {
+      try {
+        return await put(false);
+      } catch {
+        // WebKit keeps no Blob in IndexedDB in an ephemeral session (Playwright's contexts, a
+        // private window): the bytes themselves from now on, read out of the Blobs once.
+        this.#blobStorable = false;
+      }
+    }
+    const raw = await Promise.all(modules.map(async ({bytes}) =>
+      (bytes instanceof Blob ? new Uint8Array(await bytes.arrayBuffer()) : bytes)));
+    return put(false, raw);
   }
 
   // The images the page made, of this translator.
