@@ -31,38 +31,65 @@ static void set_state_pc(const IrBlock *b, void *state, uint64_t pc) {
     memcpy((unsigned char *)state + b->guest->pc_offset, &pc, sizeof(pc));
 }
 
-static int mem_read_slow(const IrMemory *m, uint64_t addr, void *out, size_t size, unsigned flags) {
-    if ((flags & IR_MEM_ALIGNED) && size > 1 && (addr & (size - 1)) != 0) return IR_FAULT_GENERAL;
+static void *mem_direct_ptr(const IrMemory *m, uint64_t addr, size_t size, int write) {
     if (m->paged) {
-        uintptr_t host = guest_window_paged_access(m->paged, addr, (unsigned)size, GUEST_WINDOW_PAGE_READ);
-        if (host) {
-            memcpy(out, (const void *)host, size);
-            return 0;
-        }
-        return m->read(m->ctx, addr, out, size);
+        unsigned need = write ? (GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE) : GUEST_WINDOW_PAGE_READ;
+        return (void *)guest_window_paged_access(m->paged, addr, (unsigned)size, need);
     }
     if (m->limit && size <= m->limit && addr <= m->limit - size) {
-        memcpy(out, (const void *)(m->delta + (uintptr_t)addr), size);
+        return (void *)(m->delta + (uintptr_t)addr);
+    }
+    return NULL;
+}
+
+static int mem_read_slow(const IrMemory *m, uint64_t addr, void *out, size_t size) {
+    void *p = mem_direct_ptr(m, addr, size, 0);
+    if (p) {
+        memcpy(out, p, size);
         return 0;
     }
     return m->read(m->ctx, addr, out, size);
 }
 
-static int mem_write_slow(const IrMemory *m, uint64_t addr, const void *in, size_t size, unsigned flags) {
-    if ((flags & IR_MEM_ALIGNED) && size > 1 && (addr & (size - 1)) != 0) return IR_FAULT_GENERAL;
-    if (m->paged) {
-        uintptr_t host = guest_window_paged_access(m->paged, addr, (unsigned)size, GUEST_WINDOW_PAGE_WRITE);
-        if (host) {
-            memcpy((void *)host, in, size);
-            return 0;
-        }
-        return m->write(m->ctx, addr, in, size);
-    }
-    if (m->limit && size <= m->limit && addr <= m->limit - size) {
-        memcpy((void *)(m->delta + (uintptr_t)addr), in, size);
+static int mem_write_slow(const IrMemory *m, uint64_t addr, const void *in, size_t size) {
+    void *p = mem_direct_ptr(m, addr, size, 1);
+    if (p) {
+        memcpy(p, in, size);
         return 0;
     }
     return m->write(m->ctx, addr, in, size);
+}
+
+static uint64_t host_atomic_rmw(void *p, unsigned size, IrOpcode op, IrRmw rmw_op, uint64_t v, uint64_t expected,
+                                int *done) {
+    *done = 1;
+    if (((uintptr_t)p & (size - 1u)) != 0) {
+        *done = 0;
+        return 0;
+    }
+#define A64_ATOMIC_CASE(T)                                                                    \
+    {                                                                                         \
+        T *q = (T *)p, x = (T)v, e = (T)expected;                                             \
+        if (op == IR_CMPXCHG) {                                                               \
+            __atomic_compare_exchange_n(q, &e, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);     \
+            return (uint64_t)e;                                                               \
+        }                                                                                     \
+        switch (rmw_op) {                                                                     \
+        case IR_RMW_ADD: return (uint64_t)__atomic_fetch_add(q, x, __ATOMIC_SEQ_CST);         \
+        case IR_RMW_AND: return (uint64_t)__atomic_fetch_and(q, x, __ATOMIC_SEQ_CST);         \
+        case IR_RMW_OR: return (uint64_t)__atomic_fetch_or(q, x, __ATOMIC_SEQ_CST);           \
+        case IR_RMW_XOR: return (uint64_t)__atomic_fetch_xor(q, x, __ATOMIC_SEQ_CST);         \
+        default: return (uint64_t)__atomic_exchange_n(q, x, __ATOMIC_SEQ_CST);                \
+        }                                                                                     \
+    }
+    switch (size) {
+    case 1: A64_ATOMIC_CASE(uint8_t);
+    case 2: A64_ATOMIC_CASE(uint16_t);
+    case 4: A64_ATOMIC_CASE(uint32_t);
+    case 8: A64_ATOMIC_CASE(uint64_t);
+    default: *done = 0; return 0;
+    }
+#undef A64_ATOMIC_CASE
 }
 
 static void fill_fault(const IrBlock *b, const IrOp *op, void *state, int fault, uint64_t addr, int write,
@@ -216,7 +243,9 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
     case IR_LOAD: {
         unsigned bytes = ir_type_bytes(ty);
         unsigned char buf[16] = {0};
-        int f = mem_read_slow(mem, a, buf, bytes, op->aux);
+        int f = ((op->aux & IR_MEM_ALIGNED) && bytes > 1 && (a & (bytes - 1u)) != 0)
+                    ? IR_FAULT_GENERAL
+                    : mem_read_slow(mem, a, buf, bytes);
         if (f) {
             fill_fault(b, op, state, f, a, 0, exit);
             return 1;
@@ -233,7 +262,9 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
         unsigned char buf[16];
         if (sty == IR_V128) ir_v128_bytes(val_get_v128(values, op->b), buf);
         else ir_store_le(buf, bv, bytes);
-        int f = mem_write_slow(mem, a, buf, bytes, op->aux);
+        int f = ((op->aux & IR_MEM_ALIGNED) && bytes > 1 && (a & (bytes - 1u)) != 0)
+                    ? IR_FAULT_GENERAL
+                    : mem_write_slow(mem, a, buf, bytes);
         if (f) {
             fill_fault(b, op, state, f, a, 1, exit);
             return 1;
@@ -243,7 +274,7 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
     case IR_LOAD_STATE: {
         uint32_t off = ir_state_span_offset(op->imm);
         uint32_t bytes = ir_state_span_bytes(op->imm);
-        int f = mem_read_slow(mem, a, (unsigned char *)state + off, bytes, op->aux);
+        int f = mem_read_slow(mem, a, (unsigned char *)state + off, bytes);
         if (f) {
             fill_fault(b, op, state, f, a, 0, exit);
             return 1;
@@ -254,51 +285,53 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
         if (op->b != IR_NONE && bv == 0) return 0;
         uint32_t off = ir_state_span_offset(op->imm);
         uint32_t bytes = ir_state_span_bytes(op->imm);
-        int f = mem_write_slow(mem, a, (const unsigned char *)state + off, bytes, op->aux);
+        int f = mem_write_slow(mem, a, (const unsigned char *)state + off, bytes);
         if (f) {
             fill_fault(b, op, state, f, a, 1, exit);
             return 1;
         }
         return 0;
     }
-    case IR_ATOMIC_RMW: {
-        unsigned bytes = ir_type_bytes(ty);
-        unsigned char buf[8] = {0};
-        int f = mem_read_slow(mem, a, buf, bytes, op->aux);
-        if (f) {
-            fill_fault(b, op, state, f, a, 1, exit);
-            return 1;
-        }
-        uint64_t old = ir_load_le(buf, bytes);
-        uint64_t nw = bv;
-        switch ((IrRmw)op->imm) {
-        case IR_RMW_XCHG: nw = bv; break;
-        case IR_RMW_ADD: nw = ir_op_add(ty, old, bv); break;
-        case IR_RMW_AND: nw = ir_op_and(ty, old, bv); break;
-        case IR_RMW_OR: nw = ir_op_or(ty, old, bv); break;
-        case IR_RMW_XOR: nw = ir_op_xor(ty, old, bv); break;
-        }
-        ir_store_le(buf, nw, bytes);
-        f = mem_write_slow(mem, a, buf, bytes, op->aux);
-        if (f) {
-            fill_fault(b, op, state, f, a, 1, exit);
-            return 1;
-        }
-        r = old & ir_mask(ty);
-        break;
-    }
+    case IR_ATOMIC_RMW:
     case IR_CMPXCHG: {
         unsigned bytes = ir_type_bytes(ty);
+        if ((op->aux & IR_MEM_ALIGNED) && bytes > 1 && (a & (bytes - 1u)) != 0) {
+            fill_fault(b, op, state, IR_FAULT_GENERAL, a, 1, exit);
+            return 1;
+        }
+        void *direct = mem_direct_ptr(mem, a, bytes, 1);
+        if (direct) {
+            int done = 0;
+            uint64_t old = op->op == IR_CMPXCHG
+                               ? host_atomic_rmw(direct, bytes, IR_CMPXCHG, IR_RMW_XCHG, c, bv, &done)
+                               : host_atomic_rmw(direct, bytes, IR_ATOMIC_RMW, (IrRmw)op->imm, bv, 0, &done);
+            if (done) {
+                r = old & ir_mask(ty);
+                break;
+            }
+        }
         unsigned char buf[8] = {0};
-        int f = mem_read_slow(mem, a, buf, bytes, op->aux);
+        int f = mem_read_slow(mem, a, buf, bytes);
         if (f) {
-            fill_fault(b, op, state, f, a, 1, exit);
+            fill_fault(b, op, state, f, a, 0, exit);
             return 1;
         }
         uint64_t old = ir_load_le(buf, bytes);
-        uint64_t nw = (old == (bv & ir_mask(ty))) ? (c & ir_mask(ty)) : old;
+        uint64_t nw;
+        if (op->op == IR_CMPXCHG) {
+            nw = (old == (bv & ir_mask(ty))) ? (c & ir_mask(ty)) : old;
+        } else {
+            switch ((IrRmw)op->imm) {
+            case IR_RMW_XCHG: nw = bv; break;
+            case IR_RMW_ADD: nw = ir_op_add(ty, old, bv); break;
+            case IR_RMW_AND: nw = ir_op_and(ty, old, bv); break;
+            case IR_RMW_OR: nw = ir_op_or(ty, old, bv); break;
+            case IR_RMW_XOR: nw = ir_op_xor(ty, old, bv); break;
+            default: nw = bv; break;
+            }
+        }
         ir_store_le(buf, nw, bytes);
-        f = mem_write_slow(mem, a, buf, bytes, op->aux);
+        f = mem_write_slow(mem, a, buf, bytes);
         if (f) {
             fill_fault(b, op, state, f, a, 1, exit);
             return 1;

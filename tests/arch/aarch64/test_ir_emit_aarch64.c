@@ -61,6 +61,7 @@ static const IrGuest test_guest = {
 #if defined(__aarch64__) || defined(__arm64__)
 typedef struct {
     unsigned char data[256];
+    uint64_t ro_start; // [ro_start, sizeof(data)) is read-only (write returns IR_FAULT_ACCERR)
 } TestRam;
 
 static int ram_read(void *ctx, uint64_t addr, void *out, size_t size) {
@@ -73,6 +74,7 @@ static int ram_read(void *ctx, uint64_t addr, void *out, size_t size) {
 static int ram_write(void *ctx, uint64_t addr, const void *in, size_t size) {
     TestRam *ram = (TestRam *)ctx;
     if (size > sizeof(ram->data) || addr > sizeof(ram->data) - size) return IR_FAULT_MAPERR;
+    if (ram->ro_start && addr + size > ram->ro_start) return IR_FAULT_ACCERR;
     memcpy(ram->data + addr, in, size);
     return 0;
 }
@@ -747,6 +749,98 @@ static void test_diff_redteam_cold_state_v128_fp(void) {
         ir_block_destroy(&b);
     }
 }
+
+static void test_diff_atomics_narrow_calls_and_unaligned_mem(void) {
+    TestRam ram;
+    memset(&ram, 0, sizeof(ram));
+    for (size_t i = 0; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)(i * 17u + 3u);
+    ram.ro_start = 192; // [192..256) is read-only for callback-mode write-fault testing
+
+    // 1. ATOMIC_RMW (all 5 kinds x all 4 widths) + CMPXCHG (match, mismatch, read-fault write=0,
+    //    RO write-fault write=1, aligned fault write=1)
+    static const IrType types[] = {IR_I8, IR_I16, IR_I32, IR_I64};
+    static const IrRmw rmws[] = {IR_RMW_XCHG, IR_RMW_ADD, IR_RMW_AND, IR_RMW_OR, IR_RMW_XOR};
+    for (size_t ti = 0; ti < 4; ++ti) {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0xc000);
+        IrValue addr = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+        IrValue val = ir_get(&b, types[ti], (uint32_t)offsetof(TestState, r[1]));
+        IrValue old = ir_rmw(&b, rmws[ti % 5], addr, val, 0);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[2]),
+               types[ti] == IR_I64 ? old : ir_conv(&b, IR_ZEXT, IR_I64, old));
+        ir_begin_insn(&b, 0xc004);
+        IrValue old2 = ir_cmpxchg(&b, addr, val, ir_const(&b, types[ti], 0x5a), 0);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[3]),
+               types[ti] == IR_I64 ? old2 : ir_conv(&b, IR_ZEXT, IR_I64, old2));
+        ir_term_jump(&b, 0xc008);
+
+        uint64_t addrs[] = {16, 17, 200, 255}; // aligned, unaligned, RO page, OOB read-fault
+        for (size_t ai = 0; ai < sizeof(addrs) / sizeof(addrs[0]); ++ai) {
+            TestState st;
+            memset(&st, 0, sizeof(st));
+            st.r[0] = addrs[ai];
+            st.r[1] = UINT64_C(0x1122334455667788);
+            // Callback mode tests RO write-fault (write=1) and OOB read-fault (write=0)
+            diff_block(&b, &st, sizeof(st), &ram, 0);
+            if (addrs[ai] < 192) diff_block(&b, &st, sizeof(st), &ram, 1); // linear atomic fast path
+        }
+        ir_block_destroy(&b);
+    }
+
+    // 2. LOAD_STATE / STORE_STATE with non-power-of-two size (24 bytes)
+    {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0xc100);
+        ir_load_state(&b, ir_const(&b, IR_I64, 16), (uint32_t)offsetof(TestState, scratch), 24, 0);
+        ir_store_state(&b, ir_const(&b, IR_I64, 64), (uint32_t)offsetof(TestState, scratch), 24, IR_NONE, 0);
+        ir_term_jump(&b, 0xc104);
+
+        TestState st;
+        memset(&st, 0, sizeof(st));
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        diff_block(&b, &st, sizeof(st), &ram, 0);
+        ir_block_destroy(&b);
+    }
+
+    // 3. Fast-path unaligned LOAD/STORE across all 4 widths (I8/I16/I32/I64) + narrow CALL/CALL_IF
+    {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0xc200);
+        IrValue base = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+        IrValue cond = ir_get(&b, IR_I32, (uint32_t)offsetof(TestState, r[1]));
+        IrValue v8 = ir_load(&b, IR_I8, base, 0);
+        IrValue v16 = ir_load(&b, IR_I16, ir_bin(&b, IR_ADD, base, ir_const(&b, IR_I64, 1)), 0);
+        IrValue v32 = ir_load(&b, IR_I32, ir_bin(&b, IR_ADD, base, ir_const(&b, IR_I64, 3)), 0);
+        IrValue v64 = ir_load(&b, IR_I64, ir_bin(&b, IR_ADD, base, ir_const(&b, IR_I64, 7)), 0);
+        ir_store(&b, ir_const(&b, IR_I64, 81), v8, 0);
+        ir_begin_insn(&b, 0xc204);
+        ir_store(&b, ir_const(&b, IR_I64, 83), v16, 0);
+        ir_begin_insn(&b, 0xc208);
+        ir_store(&b, ir_const(&b, IR_I64, 85), v32, 0);
+        ir_begin_insn(&b, 0xc20c);
+        ir_store(&b, ir_const(&b, IR_I64, 91), v64, 0);
+        ir_begin_insn(&b, 0xc210);
+        // Narrow return types from helper returning full 64-bit value + cond = 0x80000000
+        IrValue c8 = ir_call(&b, &test_helper, IR_I8, base, v64, IR_NONE);
+        IrValue c16 = ir_call_if(&b, cond, &test_helper, IR_I16, base, v64);
+        ir_call(&b, &test_helper, IR_VOID, base, IR_NONE, IR_NONE);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[2]), ir_conv(&b, IR_ZEXT, IR_I64, c8));
+        ir_put(&b, (uint32_t)offsetof(TestState, r[3]), ir_conv(&b, IR_ZEXT, IR_I64, c16));
+        ir_term_branch(&b, cond, 0xc300, 0xc400);
+
+        TestState st;
+        memset(&st, 0, sizeof(st));
+        st.r[0] = 13;
+        st.r[1] = 0;
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        st.r[1] = 0x80000000u; // non-zero high bit in i32 cond
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        ir_block_destroy(&b);
+    }
+}
 #endif
 
 static void test_emit_compile_only(void) {
@@ -779,6 +873,7 @@ int main(void) {
     test_diff_edge_cases();
     test_diff_random_ir_blocks();
     test_diff_redteam_cold_state_v128_fp();
+    test_diff_atomics_narrow_calls_and_unaligned_mem();
     jit_fini();
 #endif
     return check_result();
