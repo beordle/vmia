@@ -71,13 +71,15 @@
 #    refactor/39-aot.md). With Node 22+ and npm, install the SDK offline
 #    and run a Linux ELF under its single-threaded and threaded modules.
 # H  the browser page (runtime/embed/web/; refactor/39-terminals.md, section 6): tools/build_web.sh
-#    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, driven by Playwright,
+#    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, Firefox and WebKit
+#    (each Playwright has; one missing is said, "ENGINE: skipped: ENGINE not installed"), driven by Playwright,
 #    opens a login shell in it, cross-origin isolated and not, types, interrupts, pastes and resizes,
 #    fetches through a Wisp relay (?wisp=) (tests/web/run.sh), and takes a screenshot
 #    (OUT_DIR/H/page.png); a busybox workload runs mostly in the shipped code made ahead of time and
 #    in what the page translated itself, and a second visit fetches and translates nothing again
-#    (refactor/39-aot.md, section 10). Skipped without Node,
-#    VMIA_TEST_ROOTFS, Playwright (PLAYWRIGHT, default: Node's global playwright) or its Chromium.
+#    (refactor/39-aot.md, section 10); Save and Load carry the page's shell and a counter to the
+#    native vmia and back (section 6.5). Skipped without Node, VMIA_TEST_ROOTFS, Playwright
+#    (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
 # K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
 #    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
 #    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
@@ -786,7 +788,7 @@ check_H() {
             skip H "$reason"
             return 0
         fi
-        grep -E '^web: .*(screenshot|aot: workload)' "$out/H.log" | sed 's/^/    /' || :
+        grep -E '^web: [a-z]+: ([0-9]|skipped:)|^web: .*(screenshot|aot: workload)' "$out/H.log" | sed 's/^/    /' || :
         pass H
     else
         sed 's/^/    /' "$out/H.log" | tail -n 30

@@ -110,7 +110,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 | `tests/web/` | 检查 H：headless Chromium（Playwright，机器上有才跑） |
 | `runtime/embed/web/cloudflare/` | 放到 Cloudflare 上（6.3）：`deploy.sh WEB_DIR [DOMAIN]`，Worker `site.mjs` 从 R2 桶 `vmia-web` 服务这个静态目录 |
 
-vmia 自己的消息（stderr，不经 guest 的终端）在 worker 里给每个换行补上回车（`worker.mjs` 的 `crlf`），否则下一行（提示符）从上一行的末尾那一列开始。Push Back 被拒绝后按钮重新可用，按键回到终端。
+vmia 自己的消息（stderr，不经 guest 的终端）在 worker 里给每个换行补上回车（`worker.mjs` 的 `crlf`），否则下一行（提示符）从上一行的末尾那一列开始。Push Back（只在 `?push=URL` 时有这个按钮）和 Save 被拒绝后按钮重新可用，按键回到终端。保存和载入见 6.5。
 
 页面现在不需要跨源隔离：模块是单线程的 M:1，不用 `SharedArrayBuffer`。两种都测（检查 H）。
 
@@ -131,14 +131,23 @@ MIT 许可，ES 模块，不依赖别的包。
 
 ### 6.2 检查 H
 
-`tests/web/run.sh` 构建静态目录，用 `serve.mjs` 服务两次（跨源隔离和不隔离），Playwright 驱动
-headless Chromium（视口 1000x620，`deviceScaleFactor` 1）：等提示符；`ls / | wc -l` 是 17；
-`printf '%.3f\n' 3.14159` 是 3.142；`tty` 是 `/dev/pts/0`；`sleep 10` 后 ^C 立刻回到提示符；
-经剪贴板事件粘贴一行；缩小窗口后 `stty size` 是终端的新大小；最后截图 `OUT/page.png`；再 Push Back（两种服务各一次，[11-snapshot.md](11-snapshot.md)"浏览器页面推回"）：打开着 GPU 驱动的文件时页面按 core 的原因拒绝，关上后拍下 shell，页面里的 shell 继续，`run.sh` 构建的原生 vmia（`OUT/native`）`vmia restore` 它，shell 在原生上继续（变量、目录、umask、`/dev/pts/0`）。然后（不隔离）预先翻译的代码：同一个浏览器上下文访问两次，第一次取发布的模块、在页面里翻译、绝大多数块在映像里跑，第二次全部来自 IndexedDB、不取也不再翻译，再和 `?aot=off` 比一组 busybox 计算的时间（39-aot 第 10.4、10.5 节：约 12 到 14 倍）。
-没有 Node、`VMIA_TEST_ROOTFS`、Playwright 或它的 Chromium 时跳过。
+`tests/web/run.sh` 构建静态目录，用 `serve.mjs` 服务两次（跨源隔离和不隔离），Playwright 依次驱动 headless Chromium、Firefox 和 WebKit（`ENGINES=chromium,firefox,webkit` 可选其中几个；视口 1000x620，`deviceScaleFactor` 1），每一行以引擎名开头，shell 的行再写隔离或不隔离。没装的引擎说 "ENGINE: skipped: ENGINE not installed"（检查 H 的结论里也列出），三个都没有时整个 H 跳过。每个引擎：等提示符；`ls / | wc -l` 是 17；`printf '%.3f\n' 3.14159` 是 3.142；`tty` 是 `/dev/pts/0`；`sleep 10` 后 ^C 立刻回到提示符；粘贴一行（在一个临时的输入框里 Ctrl+C 复制，到终端里 Shift+Insert：浏览器自己的粘贴事件。脚本造的 `ClipboardEvent` 在 Firefox 里 `clipboardData` 是空的，所以不再用它）；缩小窗口后 `stty size` 是终端的新大小；截图 `OUT/page.png`（其他引擎 `OUT/ENGINE-page.png`）；Push Back（`?push=`，只在隔离的那页）；然后 6.5 的保存和载入，隔离和不隔离各一次。然后 Wisp、预先翻译的代码（两次访问，39-aot 第 10.4、10.5 节）、桌面的三种画法和丢失后的退路。
+没有 Node、`VMIA_TEST_ROOTFS`、Playwright 或任何一个浏览器时跳过。
 
-没验证：Safari、Firefox、手机和平板（触屏键盘、iOS 的 WKWebView），真正的 GPU 下的渲染，以及
-在公网上的加载时间（`rootfs.pack` 未压缩，靠服务器的 gzip；本机和 Chromium 模拟限速下的数字在 39-aot 第 10.5 节）。
+**各引擎的结果**（2026-12-14，本容器，Playwright 1.63：Chromium 158、Firefox 155、WebKit 26.6；后两个用同一个 Playwright 装的，在 `/opt/pw-extra`，链接进 `PLAYWRIGHT_BROWSERS_PATH`，没有动原来的 Chromium）：
+
+| | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| 终端、^C、粘贴、改大小，隔离和不隔离 | 过 | 过（粘贴见上） | 过 |
+| Push Back，保存和载入（6.5），隔离和不隔离 | 过 | 过 | 过 |
+| 页面里的 GPU（`/usr/lib/vmia`） | 有（SwiftShader 上的 WebGPU/WebGL2） | 没有：headless Firefox 没有 WebGL2，驱动的拒绝那一步不做 | 没有：worker 里没有 WebGL2 |
+| Wisp | 过 | 过 | 过 |
+| 预先翻译的代码，两次访问 | 过 | 过 | 修后过（下面） |
+| 桌面：WebGPU → WebGL2 → 2D | 三种都画；WebGPU 丢了退到 WebGL2，WebGL2 丢了退到 2D | 没有 WebGPU、WebGL2：退到 2D，画、点、键都过；丢失的两项没有可丢的 | 同 Firefox |
+
+WebKit 上找到并修了的（都是我们的）：WebKit 在 IndexedDB 里存不下 `WebAssembly.Module`，它不报 `DataCloneError`，而是让事务以空错误（`null`）中止；`store.mjs` 只认 `DataCloneError`，于是页面里翻译出的东西一个也没留下，翻译器还在 `error.message` 上再抛一次（`null is not an object`），三个区域都算失败。它在临时会话里（Playwright 的上下文、无痕窗口）也存不下 `Blob`。现在任何失败都退到只存字节，再退到存 `Uint8Array`；第二次访问 6 个模块、3 个页面做的映像都来自存储。
+
+没验证：真正的 Safari（macOS、iOS）、别的操作系统上的 Firefox、有 GPU 的 Firefox 和 WebKit（WebGL2、WebGPU 的画法在它们上面没跑过）、手机和平板（触屏键盘、iOS 的 WKWebView），真正的 GPU 下的渲染，以及在公网上的加载时间（`rootfs.pack` 未压缩，靠服务器的 gzip；本机和 Chromium 模拟限速下的数字在 39-aot 第 10.5 节）。
 
 ### 6.3 部署到 Cloudflare
 
@@ -188,6 +197,17 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 再加两个开关把可疑的部分一个个拿掉：`?preload=off` 不在 shell 开始前取、编译全部发布的模块
 （块第一次要跑时再按模块取，`vmia.mjs` 本来就会），`?translate=off` 不开翻译器（第二个
 `vmia.wasm` 实例）。本地 Chromium 三种都 0.5 秒到提示符。iPhone 上的结果还没有。
+
+### 6.5 保存和载入
+
+页面的栏上：**Save**（拍下正在跑的会话，下载成 `session.vmia-snap`，会话接着跑）、**Save & stop**（拍完不再跑，同 `vmia snapshot --exit`）、**Load…**（选一个文件，或把文件拖到页面上）。栏下一行写着怎样在本机接着跑：`curl -fsSL https://HOST/install.sh | sh`，然后 `vmia restore session.vmia-snap`。
+
+- **Save** 和原生的 `vmia snapshot` 写同一种快照（`snapshotAsync`，`vmia.wasm` 的 `vmia_snapshot_take`）。拍不了时状态栏写 core 的原因（"vmia: no snapshot: …"），会话接着跑，按键回到终端。快照在模块的内存里做成，再一段一段（4 MiB）交给一个 `Blob`（`Vmia.snapshotBlob`；线程版的共享内存先逐段复制），JavaScript 里没有整份的副本；页面用 `blob:` 链接下载它。页面给 vmia `--root-source` 自己的 `rootfs.pack` 的绝对 URL，所以原生的 `vmia restore` 不给 `--root` 也找得到根（11-snapshot.md "根从哪里来"）。
+- **Load** 先问一句（有会话在跑时），然后起一个新的 worker：`vmia restore --root rootfs`，快照从文件里按恢复要读的地方读（worker 里的 `FileReaderSync`，不先把整个文件读进 JavaScript），恢复是 eager 的，之后不再读它。快照是页面的，或者原生 vmia 拍的，只要 CPU 基线允许：页面的翻译器没有 AVX 和 PCLMULQDQ，所以 `--cpu x86-64-v2` 的能载入，默认基线（`x86-64-v3-crypto`）的不能，页面写 core 的原因（"the guest cannot run on this CPU: … pclmulqdq"）。根是另一种（宿主目录）时再试一次 `--remap /`，用页面的 `rootfs.pack` 按路径找文件，状态栏说明。载入失败时原因写在终端上（红字）和状态栏里，不会留下空白的终端；不是快照的文件说 "… is not a vmia snapshot"。用管道而不是终端拍下的程序载入后，页面自己回显、换行（和 `?restore=` 一样）。
+- **大小**：一个 shell 的快照 1.1 MiB（隔离和不隔离都一样），Chromium 里拍 17 到 28 ms，从点击到文件 170 ms 左右；WebKit 拍 42 到 244 ms。载入它 400 到 650 ms（其中恢复 110 到 230 ms）。原生的 `vmia restore` 第一次要取 7.7 MiB 的 `rootfs.pack`，本机 300 到 450 ms。
+- **上限**：Save 在 wasm32 的 4 GiB 地址空间里做快照，guest 的内存也在里面，所以快照加 guest 的内存不能超过它（以及浏览器给一个页面的内存）；`Blob` 由浏览器存放。Load 不受文件大小限制（按段读），但恢复出来的 guest 内存同样在那 4 GiB 里。
+- **跨源隔离**：两种都行，都测：隔离时用线程版的 `vmia-mt.wasm`，不隔离时用 `vmia.wasm`。
+- **检查 H**（`tests/web/page.mjs` 的 `saveAndLoad`，每个引擎、隔离和不隔离各一次）：打开着驱动文件时拒绝并给出 core 的原因（有 GPU 时）；Save，页面里的 shell 接着跑；原生 vmia 在空的 `VMIA_HOME` 里不给 `--root` 恢复它（从页面的服务器取 `rootfs.pack`），shell 的变量、目录、umask、`/dev/pts/0` 都在；载入一个不是快照的文件；把 `session.vmia-snap` 载回页面，shell 接着跑；计数程序（`tests/matrix/counter.c`，和 `tests/migrate/across.py` 的一样）在页面里第 2 拍时 Save & stop，原生恢复从第 3 拍数到 DONE，没有缺也没有重复；原生 vmia（`--cpu x86-64-v2`）第 2 拍时拍下的计数程序在页面里从第 3 拍数到 DONE；默认基线的那个被拒绝，页面给出原因。只有 x86-64：页面的 `vmia.wasm` 有 AArch64 的 worker（`wasm_aarch64.c` 也记 `--root-source`），但页面还没有 AArch64 的根，这里也没有 AArch64 的原生 vmia 可以对照，没有测。
 
 ## 5. 没做的
 

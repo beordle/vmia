@@ -1,5 +1,6 @@
 #!/bin/sh
-# The browser page (refactor/39-terminals.md, section 6) in headless Chromium: builds the static
+# The browser page (refactor/39-terminals.md, section 6) in headless Chromium, Firefox and WebKit
+# (each that Playwright has; ENGINES=chromium,... picks some): builds the static
 # directory (runtime/tools/build_web.sh) from VMIA_TEST_ROOTFS, serves it with
 # runtime/embed/web/serve.mjs, cross-origin isolated and not, and drives it with Playwright
 # (tests/web/page.mjs): a login shell's prompt, `ls / | wc -l`, `printf %.3f`, ^C of `sleep 10`, a
@@ -11,11 +12,13 @@
 # with each renderer, a Wayland client of its own (tests/web/wl_window.c) in a copy of the root
 # file system (BUILD_DIR/root, with /usr/local/bin/wl_window); and Push Back: the page's shell
 # snapshotted in the page and restored by a native vmia (runtime/tools/build_linux.sh, in
-# BUILD_DIR/native), where it goes on (refactor/11-snapshot.md).
+# BUILD_DIR/native), where it goes on (refactor/11-snapshot.md); and Save and Load: the page's shell
+# and the counter (tests/matrix/counter.c) saved as session.vmia-snap and restored natively with no
+# --root, and the native counter's snapshot loaded in the page (tests/web/page.mjs says which).
 #
 #   sh tests/web/run.sh BUILD_DIR
 #
-# Needs zig (ZIG), python3, Node (NODE), VMIA_TEST_ROOTFS, and Playwright with its Chromium: the
+# Needs zig (ZIG), python3, Node (NODE), VMIA_TEST_ROOTFS, and Playwright with a browser: the
 # package directory in PLAYWRIGHT, default: playwright in Node's global modules. Without one of
 # them it says what it skipped and exits 0. Exits 1 when a step failed.
 set -eu
@@ -43,22 +46,25 @@ if [ -z "$playwright" ]; then
     playwright=$global/playwright
 fi
 [ -f "$playwright/index.mjs" ] || skip "no Playwright ($playwright; PLAYWRIGHT names it)"
-# Its Chromium, where Playwright looks for it.
-chromium=$(cd "$out" && "$node" --input-type=module -e '
-const {chromium} = await import(process.argv[1]);
+# Its browsers, where Playwright looks for them: page.mjs says of each engine that is missing
+# "ENGINE: skipped: ENGINE not installed"; with none at all the check is skipped.
+browsers=$(cd "$out" && "$node" --input-type=module -e '
+const playwright = await import(process.argv[1]);
 const {existsSync} = await import("node:fs");
-const path = chromium.executablePath();
-process.stdout.write(existsSync(path) ? path : "");' "$playwright/index.mjs" 2>/dev/null || :)
-[ -n "$chromium" ] || skip "no Chromium for Playwright (PLAYWRIGHT_BROWSERS_PATH)"
+process.stdout.write(["chromium", "firefox", "webkit"].filter(name => existsSync(playwright[name].executablePath())).join(","));' \
+    "$playwright/index.mjs" 2>/dev/null || :)
+[ -n "$browsers" ] || skip "no browser for Playwright (PLAYWRIGHT_BROWSERS_PATH)"
 
 zig=${ZIG:-zig}
 rm -rf "$out/root"
 cp -a "$root" "$out/root"
 mkdir -p "$out/root/usr/local/bin"
 "$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/web/wl_window.c" -o "$out/root/usr/local/bin/wl_window"
+# The counter Save and Load carry between the page and the native vmia (tests/migrate/across.py's).
+"$zig" cc -target x86_64-linux-musl -O1 -static -s "$repo/tests/matrix/counter.c" -o "$out/root/usr/local/bin/counter"
 ZIG=$zig sh "$repo/runtime/tools/build_web.sh" "$out/root" "$out/site"
 # The native vmia that restores what the page pushes back.
 ZIG=$zig sh "$repo/runtime/tools/build_linux.sh" "$out/native" >"$out/native.log" 2>&1 ||
     { cat "$out/native.log" >&2; exit 1; }
-rm -rf "$out/site/cos"
+rm -rf "$out/site/cos" "$out/save"
 "$node" "$repo/tests/web/page.mjs" "$playwright" "$out/site" "$out" "$out/native/vmia"

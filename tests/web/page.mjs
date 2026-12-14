@@ -22,27 +22,45 @@
 // browser would): the desktop goes on with the next way of drawing on a new canvas, the window drawn
 // again from the frame it kept (the guest sends none), and clicks and keys still reach it.
 //
+// Save and Load (refactor/39-terminals.md section 6.5, 11-snapshot.md "根从哪里来"): Save downloads
+// the page's shell as session.vmia-snap (a file of the GPU's drivers held open: refused with core's
+// reason, the shell goes on), the shell goes on in the page, and VMIA restores the file with no
+// --root and a VMIA_HOME of its own: it fetches the page's rootfs.pack once, from where the
+// snapshot says it is published, and the shell goes on there. Load takes the file back into the
+// page, a file that is no snapshot (its reason on the terminal), and a snapshot VMIA took of the
+// counter (tests/matrix/counter.c, /usr/local/bin/counter) at its second tick, which goes on in the
+// page to DONE; and the counter saved with Save & stop in the page goes on natively: each tick
+// once, none missing, none repeated, as tests/migrate/across.py checks it.
+//
+// Every case runs in each engine Playwright has here (chromium, firefox, webkit; ENGINES, a list
+// separated by commas, picks some): an engine that is not installed says "ENGINE: skipped: ENGINE
+// not installed". Each line names its engine and, for the shell, its mode (isolated or not).
+//
 // Exits 0 when every step passed, 1 when one failed; writes OUT_DIR/page.png and
-// OUT_DIR/desktop-RENDERER.png and OUT_DIR/desktop-RENDERER-lost.png.
+// OUT_DIR/desktop-RENDERER.png and OUT_DIR/desktop-RENDERER-lost.png (chromium's; other engines
+// with their name before the file's).
 import {spawn, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {readFileSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {createServer as createHttp} from 'node:http';
 import {join} from 'node:path';
 import {inflateSync} from 'node:zlib';
 import {pathToFileURL, fileURLToPath} from 'node:url';
 
 const [playwrightDir, site, out, nativeVmia] = process.argv.slice(2);
-const {chromium} = await import(pathToFileURL(join(playwrightDir, 'index.mjs')).href);
+const playwright = await import(pathToFileURL(join(playwrightDir, 'index.mjs')).href);
 const serve = fileURLToPath(new URL('../../runtime/embed/web/serve.mjs', import.meta.url));
 const {startServer: startRelay} = await import(new URL('../../runtime/embed/wisp/server.mjs', import.meta.url).href);
 
 let failures = 0;
-const ok = name => console.log(`web: ${name} ok`);
+// The engine the cases run in now: the first word of each line.
+let engine = 'chromium';
+const ok = name => console.log(`web: ${engine}: ${name} ok`);
 const failed = (name, why) => {
-  console.log(`web: ${name}: ${why}`);
+  console.log(`web: ${engine}: ${name}: ${why}`);
   ++failures;
 };
+const note = text => console.log(`web: ${engine}: ${text}`);
 
 // The development server on a free port: its URL, and the process.
 function startServer(extra) {
@@ -109,6 +127,8 @@ async function openShell(browser, url, name, context = null) {
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  // Load asks before it replaces a running session: yes.
+  page.on('dialog', dialog => dialog.accept().catch(() => {}));
   const began = Date.now();
   await page.goto(url);
   try {
@@ -207,7 +227,7 @@ async function aheadOfTime(browser, url) {
     state = await aotState(interpreted.page);
     if (state.counts.aot === 0) ok('aot: ?aot=off ran nothing ahead of time');
     else failed('aot: ?aot=off', JSON.stringify(state.counts));
-    console.log(`web: aot: workload ${firstMs} ms on the first visit, ${secondMs} ms on the second, ` +
+    note(`aot: workload ${firstMs} ms on the first visit, ${secondMs} ms on the second, ` +
       `${interpretedMs} ms interpreted (${(interpretedMs / secondMs).toFixed(1)}x)`);
   } finally {
     await context.close();
@@ -244,7 +264,7 @@ async function desktop(browser, url, kind) {
     await page.waitForFunction(() => globalThis.vmiaDrawnWith, null, {timeout: 120000});
     const drawn = await page.evaluate(() => globalThis.vmiaDrawnWith);
     if (drawn !== kind) {
-      console.log(`web: ${name}: skipped, this browser has none (drew with ${drawn})`);
+      note(`${name}: this browser has none: the page drew with ${drawn} instead`);
       return;
     }
     await waitFor(page, text => text.includes('wl_window: shown'), 120000, 'wl_window: shown');
@@ -265,7 +285,7 @@ async function desktop(browser, url, kind) {
     await page.keyboard.press('a');
     await waitFor(page, text => text.includes('wl_window: key 30'), 30000, 'wl_window: key 30');
     ok(`${name}: key`);
-    await page.screenshot({path: join(out, `desktop-${kind}.png`)});
+    await page.screenshot({path: join(out, `${prefix()}desktop-${kind}.png`)});
     await page.keyboard.press('Escape');
     await waitFor(page, text => text.includes('wl_window: done'), 30000, 'wl_window: done');
     ok(`${name}: Escape ends it`);
@@ -288,7 +308,7 @@ async function screenLost(browser, url, kind) {
     await page.goto(`${url}?gui=/usr/local/bin/wl_window&screen=${kind}`);
     await page.waitForFunction(() => globalThis.vmiaDrawnWith, null, {timeout: 120000});
     if (await page.evaluate(() => globalThis.vmiaDrawnWith) !== kind) {
-      console.log(`web: ${name}: skipped, this browser has no ${kind}`);
+      note(`${name}: this browser has no ${kind}: not tried`);
       return;
     }
     await waitFor(page, text => text.includes('wl_window: shown'), 120000, 'wl_window: shown');
@@ -317,7 +337,7 @@ async function screenLost(browser, url, kind) {
     await page.keyboard.press('a');
     await waitFor(page, text => text.includes('wl_window: key 30'), 30000, 'wl_window: key 30');
     ok(`${name}: key`);
-    await page.screenshot({path: join(out, `desktop-${kind}-lost.png`)});
+    await page.screenshot({path: join(out, `${prefix()}desktop-${kind}-lost.png`)});
     await page.keyboard.press('Escape');
     await waitFor(page, text => text.includes('wl_window: done'), 30000, 'wl_window: done');
     ok(`${name}: Escape ends it`);
@@ -327,6 +347,8 @@ async function screenLost(browser, url, kind) {
     await context.close();
   }
 }
+
+const prefix = () => (engine === 'chromium' ? '' : `${engine}-`);
 
 // ---- Push Back (refactor/11-snapshot.md) ----------------------------------------------------------
 
@@ -344,29 +366,24 @@ async function pushBack(page) {
   return {error: `nothing in 120 s: ${await page.textContent('#status')}`};
 }
 
+// The native vmia restores `file` with what it is given (`args`, before the file), the shell's
+// lines on its standard input; with no --root, a VMIA_HOME of its own (`home`).
+function nativeRestore(file, args, input, home) {
+  return spawnSync(nativeVmia, ['restore', ...args, file], {
+    input, encoding: 'utf8', timeout: 120000, env: {...process.env, ...(home ? {VMIA_HOME: home} : {})},
+  });
+}
+
 async function pushBackAndRestore(page, name) {
   try {
-    // A file of the GPU's drivers held open: not saved, and the page says why, as core says it.
-    if ((await run(page, '[ -e /usr/lib/vmia/libEGL.so.1 ] && echo gpu')) === 'gpu') {
-      await run(page, 'exec 3</usr/lib/vmia/libEGL.so.1');
-      const refused = await pushBack(page);
-      if (refused.error && /no snapshot: descriptor 3 is a file of \/usr\/lib\/vmia/.test(refused.error))
-        ok(`${name}: refused with core's reason (${refused.error})`);
-      else failed(`${name}: refusal`, JSON.stringify(refused));
-      await run(page, 'exec 3<&-');
-    } else {
-      console.log(`web: ${name}: the page has no GPU here: the drivers' refusal skipped`);
-    }
-    // The prompts run() waits for are in ~ (/root).
     await run(page, 'V=pushed-$((6 * 7)); umask 027');
     const {pushed, error} = await pushBack(page);
     if (!pushed) return failed(`${name}: snapshot`, error);
     ok(`${name}: snapshot of the shell (${(pushed.size / 1024).toFixed(0)} KiB)`);
     await expectOutput(page, `${name}: the page's shell goes on`, 'echo "$V $PWD $(umask)"', 'pushed-42 /root 0027');
-    if (!nativeVmia) return console.log(`web: ${name}: native restore: no native vmia given: skipped`);
-    const restored = spawnSync(nativeVmia, ['restore', '--root', join(site, 'rootfs.pack'), pushed.path], {
-      input: 'echo "restored: $V $PWD $(umask) $(tty)"\nexit 3\n', encoding: 'utf8', timeout: 120000,
-    });
+    if (!nativeVmia) return note(`${name}: native restore: no native vmia given: not tried`);
+    const restored = nativeRestore(pushed.path, ['--root', join(site, 'rootfs.pack')],
+                                   'echo "restored: $V $PWD $(umask) $(tty)"\nexit 3\n');
     const line = restored.stdout?.split(/\r?\n/).find(l => l.startsWith('restored: '));
     if (restored.status === 3 && line === 'restored: pushed-42 /root 0027 /dev/pts/0')
       ok(`${name}: vmia restore goes on natively (${line})`);
@@ -377,22 +394,194 @@ async function pushBackAndRestore(page, name) {
   }
 }
 
+// ---- Save and Load (refactor/39-terminals.md section 6.5) -----------------------------------------
+
+// Clicks Save (or Save & stop) and waits for the download: {file, size, ms} or {error}, the status
+// the page shows when it refused.
+async function save(page, stop, file) {
+  await page.evaluate(() => { globalThis.vmiaLastSaved = undefined; });
+  const download = page.waitForEvent('download', {timeout: 120000}).catch(error => ({error}));
+  const began = Date.now();
+  await page.click(stop ? '#saveStopBtn' : '#saveBtn');
+  for (const until = Date.now() + 120000; Date.now() < until;) {
+    const saved = await page.evaluate(() => globalThis.vmiaLastSaved);
+    if (saved) {
+      const got = await download;
+      if (got.error) return {error: `no download: ${got.error.message}`};
+      if (got.suggestedFilename() !== 'session.vmia-snap') return {error: `downloaded as ${got.suggestedFilename()}`};
+      await got.saveAs(file);
+      return {file, size: saved.size, ms: saved.ms, wall: Date.now() - began, status: await page.textContent('#status')};
+    }
+    const status = await page.textContent('#status');
+    if (/no snapshot|failed/.test(status)) return {error: status};
+    await page.waitForTimeout(100);
+  }
+  return {error: `nothing in 120 s: ${await page.textContent('#status')}`};
+}
+
+// Loads `file` with the page's Load (the file input), accepting the question it asks first.
+async function load(page, file) {
+  await page.evaluate(() => { globalThis.vmiaLoaded = undefined; });
+  const began = Date.now();
+  await page.setInputFiles('#loadFile', file);
+  await page.waitForFunction(() => globalThis.vmiaLoaded, null, {timeout: 120000});
+  return {...(await page.evaluate(() => globalThis.vmiaLoaded)), ms: Date.now() - began};
+}
+
+// The counter's ticks in `text`, and whether it said DONE: each tick should appear once.
+const ticks = text => (text.match(/^tick \d+$/gm) ?? []).map(line => Number(line.slice(5)));
+const counted = (before, after) => {
+  const all = [...before, ...after];
+  const want = Array.from({length: 12}, (_, i) => i + 1);
+  return before.length > 0 && after.length > 0 && all.length === 12 && all.every((n, i) => n === want[i]);
+};
+
+// The case's mode, for its lines: isolated or not.
+async function saveAndLoad(page, name, home) {
+  const work = join(out, 'save', `${engine}-${name.replace(/\W+/g, '-')}`);
+  rmSync(work, {recursive: true, force: true});
+  mkdirSync(work, {recursive: true});
+  try {
+    // A file of the GPU's drivers held open: not saved, and the page says why, as core says it.
+    if ((await run(page, '[ -e /usr/lib/vmia/libEGL.so.1 ] && echo gpu')) === 'gpu') {
+      await run(page, 'exec 3</usr/lib/vmia/libEGL.so.1');
+      const refused = await save(page, false, join(work, 'refused.vmia-snap'));
+      if (refused.error && /no snapshot: descriptor 3 is a file of \/usr\/lib\/vmia/.test(refused.error))
+        ok(`${name}: refused with core's reason (${refused.error})`);
+      else failed(`${name}: refusal`, JSON.stringify(refused));
+      await run(page, 'exec 3<&-');
+    } else {
+      note(`${name}: the page has no GPU here: the drivers' refusal not tried`);
+    }
+    // Save: the shell goes on here, and natively from the file with no --root.
+    await run(page, 'V=saved-$((6 * 7)); umask 027');
+    const shell = join(work, 'session.vmia-snap');
+    const saved = await save(page, false, shell);
+    if (saved.error) return failed(`${name}: save`, saved.error);
+    ok(`${name}: saved session.vmia-snap (${(saved.size / 1048576).toFixed(2)} MiB in ${saved.ms.toFixed(0)} ms; ` +
+       `${saved.wall} ms from the click to the file)`);
+    await expectOutput(page, `${name}: the page's shell goes on`, 'echo "$V $PWD $(umask)"', 'saved-42 /root 0027');
+    if (nativeVmia) {
+      rmSync(home, {recursive: true, force: true});
+      const began = Date.now();
+      const restored = nativeRestore(shell, [], 'echo "restored: $V $PWD $(umask) $(tty)"\nexit 3\n', home);
+      const line = restored.stdout?.split(/\r?\n/).find(l => l.startsWith('restored: '));
+      if (restored.status === 3 && line === 'restored: saved-42 /root 0027 /dev/pts/0' &&
+          /fetching the snapshot's root file system from http:\/\/127\.0\.0\.1:\d+\/rootfs\.pack/.test(restored.stderr))
+        ok(`${name}: vmia restore without --root fetched the page's rootfs.pack and goes on (${Date.now() - began} ms)`);
+      else failed(`${name}: vmia restore without --root`, `status ${restored.status}, stdout ` +
+                  `${JSON.stringify(restored.stdout)}, stderr ${JSON.stringify(restored.stderr)}`);
+    } else {
+      note(`${name}: native restore: no native vmia given: not tried`);
+    }
+
+    // Load: not a snapshot; then the saved file back in the page, in place of the running shell.
+    const junk = join(work, 'notes.txt');
+    writeFileSync(junk, 'not a snapshot\n');
+    const wrong = await load(page, junk);
+    if (wrong.error && /not a vmia snapshot/.test(wrong.error) && (await screen(page)).includes('not a vmia snapshot'))
+      ok(`${name}: load of a file that is no snapshot says so (${wrong.error})`);
+    else failed(`${name}: load of a file that is no snapshot`, JSON.stringify(wrong));
+    const back = await load(page, shell);
+    if (back.error) failed(`${name}: load of session.vmia-snap`, back.error);
+    else {
+      ok(`${name}: loaded session.vmia-snap (${back.ms} ms: ${back.text})`);
+      await expectOutput(page, `${name}: the loaded shell goes on`, 'echo "$V $PWD $(umask) $(tty)"', 'saved-42 /root 0027 /dev/pts/0');
+    }
+
+    // The counter, saved with Save & stop at its second tick here, goes on natively: none missing,
+    // none repeated.
+    await page.keyboard.type('exec /usr/local/bin/counter');
+    await page.keyboard.press('Enter');
+    await waitFor(page, text => /^tick 2$/m.test(text), 60000, 'tick 2');
+    const counter = join(work, 'counter.vmia-snap');
+    const stopped = await save(page, true, counter);
+    if (stopped.error) failed(`${name}: save & stop of the counter`, stopped.error);
+    else {
+      await page.waitForTimeout(500);
+      const shown = await screen(page);
+      const here = ticks(shown.split('\n').slice(shown.split('\n').findLastIndex(l => l.includes('exec /usr/local/bin/counter'))).join('\n'));
+      if (!(await page.evaluate(() => document.getElementById('saveBtn').disabled)) || !/stopped/.test(stopped.status))
+        failed(`${name}: save & stop`, `the page still runs it: ${stopped.status}`);
+      if (nativeVmia) {
+        const restored = nativeRestore(counter, [], '', home);
+        const there = ticks(restored.stdout ?? '');
+        if (restored.status === 0 && /^DONE$/m.test(restored.stdout) && counted(here, there))
+          ok(`${name}: the counter saved here at tick ${here.at(-1)} goes on natively from tick ${there[0]} to DONE`);
+        else failed(`${name}: the counter natively`, `page ${JSON.stringify(here)}, native ${JSON.stringify(there)}, ` +
+                    `status ${restored.status}, stderr ${JSON.stringify(restored.stderr)}`);
+      }
+    }
+
+    // A snapshot the native vmia took of the counter (pipes, no terminal) at its second tick, and one
+    // with the host's default CPU baseline, loaded here (the page has stopped).
+    if (nativeVmia) {
+      for (const cpu of ['x86-64-v2', null]) {
+        const file = join(work, `native-${cpu ?? 'default'}.vmia-snap`);
+        const frozen = await freezeCounter(file, cpu, join(work, `native-home-${cpu ?? 'default'}`));
+        if (frozen.error) {
+          failed(`${name}: native snapshot (${cpu ?? 'default CPU'})`, frozen.error);
+          continue;
+        }
+        const loaded = await load(page, file);
+        const what = `${name}: load of a native snapshot (--cpu ${cpu ?? 'default'})`;
+        if (loaded.error) {
+          if (cpu) failed(what, loaded.error);
+          else note(`${what}: refused, the page says why: ${loaded.error}`);
+          continue;
+        }
+        try {
+          const text = await waitFor(page, text => /^DONE$/m.test(text), 60000, 'DONE');
+          const there = ticks(text); // Load starts on a clean terminal
+          if (counted(frozen.ticks, there) && loaded.terminal === false)
+            ok(`${what}: frozen at tick ${frozen.ticks.at(-1)}, goes on here from tick ${there[0]} to DONE (${loaded.ms} ms)`);
+          else failed(what, `native ${JSON.stringify(frozen.ticks)}, page ${JSON.stringify(there)}, ${JSON.stringify(loaded)}`);
+        } catch (error) {
+          failed(what, error.message);
+        }
+      }
+    }
+  } catch (error) {
+    failed(name, error.message);
+  }
+}
+
+// The counter under the native vmia (no terminal), frozen with `vmia snapshot --exit` at its second
+// tick into `file`: {ticks} it printed, or {error}.
+async function freezeCounter(file, cpu, home) {
+  rmSync(home, {recursive: true, force: true});
+  mkdirSync(home, {recursive: true});
+  const env = {...process.env, VMIA_HOME: home};
+  const guest = spawn(nativeVmia, ['run', '--name', 'counter', ...(cpu ? ['--cpu', cpu] : []), '--root',
+                                   join(site, 'rootfs.pack'), '/usr/local/bin/counter'], {env, stdio: ['ignore', 'pipe', 'pipe']});
+  let stdout = '', stderr = '';
+  guest.stdout.on('data', chunk => { stdout += chunk; });
+  guest.stderr.on('data', chunk => { stderr += chunk; });
+  const ended = new Promise(resolve => guest.on('exit', resolve));
+  for (const until = Date.now() + 60000; !/^tick 2$/m.test(stdout) && Date.now() < until;)
+    await new Promise(resolve => setTimeout(resolve, 20));
+  const snapshot = spawnSync(nativeVmia, ['snapshot', '--exit', 'counter', file], {env, encoding: 'utf8', timeout: 60000});
+  const status = await ended;
+  if (snapshot.status || status || !existsSync(file))
+    return {error: `snapshot ${snapshot.status} ${snapshot.stderr}, run ${status}, ${stdout} ${stderr}`};
+  return {ticks: ticks(stdout)};
+}
+
 // WebGPU in headless Chromium: SwiftShader's Vulkan under ANGLE and Dawn. Without these Chromium
 // may give an adapter whose canvas never presents (refactor/40-display.md, section 5).
 const WEBGPU = ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan',
                 '--use-vulkan=swiftshader', '--use-webgpu-adapter=swiftshader'];
-const browser = await chromium.launch();
-const servers = [];
-try {
-  // Cross-origin isolated, as serve.mjs serves it by default.
-  const isolated = await startServer([]);
-  servers.push(isolated.child);
-  const shell = await openShell(browser, isolated.url, 'isolated');
-  if (shell) {
-    const {page} = shell;
-    if (await page.evaluate(() => self.crossOriginIsolated)) ok('crossOriginIsolated');
-    else failed('crossOriginIsolated', 'false under COOP and COEP');
-    await expectOutput(page, 'ls / | wc -l', 'ls / | wc -l', '17');
+
+// The shell's cases, in a page of `url` (isolated or not: `mode`).
+async function shellCases(browser, url, mode) {
+  const shell = await openShell(browser, url, mode);
+  if (!shell) return;
+  const {page} = shell;
+  const isolated = await page.evaluate(() => self.crossOriginIsolated);
+  if (isolated === (mode === 'isolated')) ok(`${mode}: crossOriginIsolated ${isolated}`);
+  else failed(`${mode}: crossOriginIsolated`, `${isolated}`);
+  await expectOutput(page, `${mode}: ls / | wc -l`, 'ls / | wc -l', '17');
+  if (mode === 'isolated') {
     await expectOutput(page, 'printf %.3f', "printf '%.3f\\n' 3.14159", '3.142');
     await expectOutput(page, 'tty', 'tty', '/dev/pts/0');
     // ^C interrupts the foreground job and the prompt comes back at once.
@@ -404,19 +593,28 @@ try {
       const start = Date.now();
       await page.keyboard.press('Control+C');
       const text = await waitFor(page, text => prompts(text) > before, 5000, 'prompt after ^C');
-      if (!text.includes('sleep 10^C') && !text.includes('^C')) failed('^C', `no ^C echoed:\n${text}`);
+      if (!text.includes('^C')) failed('^C', `no ^C echoed:\n${text}`);
       else ok(`^C (prompt after ${Date.now() - start} ms)`);
     } catch (error) {
       failed('^C', error.message);
     }
-    // A paste, as the browser delivers one to xterm.js's textarea.
+    // A paste, as a person makes one: the line copied (Control+C in a field of its own), then
+    // Shift+Insert in the terminal. A trusted paste: Firefox empties the clipboardData of a
+    // ClipboardEvent a script makes, so the test cannot make one there.
     try {
       const before = prompts(await screen(page));
       await page.evaluate(() => {
-        const data = new DataTransfer();
-        data.setData('text/plain', 'echo pas""ted\n');
-        document.querySelector('.xterm-helper-textarea').dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true}));
+        const field = Object.assign(document.createElement('input'), {id: 'clip', value: 'echo pas""ted'});
+        document.body.append(field);
       });
+      await page.focus('#clip');
+      await page.keyboard.press('ControlOrMeta+A');
+      await page.keyboard.press('ControlOrMeta+C');
+      await page.evaluate(() => document.getElementById('clip').remove());
+      await page.focus('.xterm-helper-textarea');
+      await page.keyboard.press('Shift+Insert');
+      await page.waitForTimeout(300);
+      await page.keyboard.press('Enter');
       const text = await waitFor(page, text => prompts(text) > before, 30000, 'prompt after the paste');
       const lines = text.split('\n');
       if (lines[lines.length - 2] === 'pasted') ok('paste');
@@ -432,60 +630,75 @@ try {
     await page.setViewportSize({width: 1000, height: 620});
     await page.waitForTimeout(500);
     await run(page, 'uname -sm; cat /etc/alpine-release; ls /');
-    await page.screenshot({path: join(out, 'page.png')});
-    console.log(`web: screenshot ${join(out, 'page.png')}`);
-    await pushBackAndRestore(page, 'push back');
-    await shell.context.close();
+    await page.screenshot({path: join(out, `${prefix()}page.png`)});
+    note(`screenshot ${join(out, `${prefix()}page.png`)}`);
+    // Push Back, which a page has with ?push=URL only.
+    if (url.includes('push=')) await pushBackAndRestore(page, 'push back');
   }
+  await saveAndLoad(page, `${mode}: save`, join(out, 'save', `${engine}-${mode}-home`));
+  await shell.context.close();
+}
 
-  // Without COOP and COEP: the same page works, not isolated.
+const servers = [];
+const engines = (process.env.ENGINES || 'chromium,firefox,webkit').split(',').filter(Boolean);
+try {
+  // Cross-origin isolated, as serve.mjs serves it by default; and without COOP and COEP.
+  const isolated = await startServer([]);
+  servers.push(isolated.child);
   const plain = await startServer(['--no-isolation']);
   servers.push(plain.child);
-  const second = await openShell(browser, plain.url, 'not isolated');
-  if (second) {
-    if (!(await second.page.evaluate(() => self.crossOriginIsolated))) ok('not isolated: crossOriginIsolated false');
-    else failed('not isolated', 'crossOriginIsolated without the headers');
-    await expectOutput(second.page, 'not isolated: ls / | wc -l', 'ls / | wc -l', '17');
-    await pushBackAndRestore(second.page, 'not isolated: push back');
-    await second.context.close();
-  }
+  for (engine of engines) {
+    const type = playwright[engine];
+    if (!type || !existsSync(type.executablePath())) {
+      note(`skipped: ${engine} not installed`);
+      continue;
+    }
+    const browser = await type.launch();
+    note(`${browser.version()}`);
+    try {
+      await shellCases(browser, `${isolated.url}?push=/cos/from-web.snap`, 'isolated');
+      await shellCases(browser, plain.url, 'not isolated');
 
-  // ?wisp= and ?dns= (refactor/40-wisp.md): the shell's network goes through a Wisp relay (the
-  // Node one, here) over the browser's WebSocket, to an HTTP server on this machine by a name only
-  // the relay knows.
-  const web = createHttp((request, response) => response.end(`hello from ${request.url}\n`));
-  await new Promise(resolve => web.listen(0, '127.0.0.1', resolve));
-  const relay = await startRelay({port: 0, token: 'page', allow: ['127.0.0.1'], map: {'web.test': '127.0.0.1'}});
-  const query = `?wisp=${encodeURIComponent(`${relay.url}?token=page`)}&dns=${encodeURIComponent('localhost answer:127.0.0.1,::1; fake-ip')}`;
-  const third = await openShell(browser, plain.url + query, 'wisp');
-  if (third) {
-    await expectOutput(third.page, 'wisp: wget through the relay', `wget -q -O- http://web.test:${web.address().port}/page`,
-                       'hello from /page');
-    // The network and the code made ahead of time together: the page's default.
-    const state = await settle(third.page);
-    if (state.counts.aot > state.counts.interpreted && !state.made.failed)
-      ok(`wisp: with code made ahead of time (${percent(share(state.counts))} of the blocks; ${state.made.built} images made here)`);
-    else failed('wisp: with code made ahead of time', JSON.stringify(state));
-    await third.context.close();
-  }
-  await relay.close();
-  web.close();
+      // ?wisp= and ?dns= (refactor/40-wisp.md): the shell's network goes through a Wisp relay (the
+      // Node one, here) over the browser's WebSocket, to an HTTP server on this machine by a name only
+      // the relay knows.
+      const web = createHttp((request, response) => response.end(`hello from ${request.url}\n`));
+      await new Promise(resolve => web.listen(0, '127.0.0.1', resolve));
+      const relay = await startRelay({port: 0, token: 'page', allow: ['127.0.0.1'], map: {'web.test': '127.0.0.1'}});
+      const query = `?wisp=${encodeURIComponent(`${relay.url}?token=page`)}&dns=${encodeURIComponent('localhost answer:127.0.0.1,::1; fake-ip')}`;
+      const third = await openShell(browser, plain.url + query, 'wisp');
+      if (third) {
+        await expectOutput(third.page, 'wisp: wget through the relay', `wget -q -O- http://web.test:${web.address().port}/page`,
+                           'hello from /page');
+        // The network and the code made ahead of time together: the page's default.
+        const state = await settle(third.page);
+        if (state.counts.aot > state.counts.interpreted && !state.made.failed)
+          ok(`wisp: with code made ahead of time (${percent(share(state.counts))} of the blocks; ${state.made.built} images made here)`);
+        else failed('wisp: with code made ahead of time', JSON.stringify(state));
+        await third.context.close();
+      }
+      await relay.close();
+      web.close();
 
-  // The code made ahead of time, not isolated: nothing of it needs SharedArrayBuffer.
-  if (workloadWant) await aheadOfTime(browser, plain.url);
-  else console.log('web: aot: no VMIA_TEST_ROOTFS: skipped');
+      // The code made ahead of time, not isolated: nothing of it needs SharedArrayBuffer.
+      if (workloadWant) await aheadOfTime(browser, plain.url);
+      else note('aot: no VMIA_TEST_ROOTFS: not tried');
+    } finally {
+      await browser.close();
+    }
 
-  const gpu = await chromium.launch({args: WEBGPU});
-  try {
-    for (const kind of ['webgpu', 'webgl2', '2d']) await desktop(gpu, isolated.url, kind);
-    for (const kind of ['webgpu', 'webgl2']) await screenLost(gpu, isolated.url, kind);
-  } finally {
-    await gpu.close();
+    // The desktop with each renderer, and its fallback when one is lost.
+    const gpu = await type.launch(engine === 'chromium' ? {args: WEBGPU} : {});
+    try {
+      for (const kind of ['webgpu', 'webgl2', '2d']) await desktop(gpu, isolated.url, kind);
+      for (const kind of ['webgpu', 'webgl2']) await screenLost(gpu, isolated.url, kind);
+    } finally {
+      await gpu.close();
+    }
   }
 } catch (error) {
   failed('page', error.stack);
 } finally {
-  await browser.close();
   for (const child of servers) child.kill();
 }
 process.exit(failures ? 1 : 0);
