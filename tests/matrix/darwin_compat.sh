@@ -440,11 +440,12 @@ echo "$KC_OUT" | grep -q '^KEYCHAIN_SECRET=vmia-secret$'
 echo "  [PASS] Isolated Keychain (XPC listener, guest trustd + securityd, SecItemCopyMatching, generic password)"
 
 # ---------------------------------------------------------------------------
-# 5. Built-in SCDynamicStore (com.apple.SystemConfiguration.configd)
+# 5. Built-in SCDynamicStore & NECP (NWPathMonitor)
 # ---------------------------------------------------------------------------
-echo "[5/5] Built-in SCDynamicStore (com.apple.SystemConfiguration.configd)..."
+echo "[5/5] Built-in SCDynamicStore & NECP (NWPathMonitor)..."
 cat > "$WORK/test_sc.m" << 'EOF'
 #import <Foundation/Foundation.h>
+#import <Network/Network.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #include <stdio.h>
 
@@ -488,18 +489,37 @@ int main(void) {
         }
         SCDynamicStoreSetDispatchQueue(s, NULL);
         CFRelease(s);
-        printf("SCDYNAMICSTORE_OK\n");
+
+        // NECP / Network.framework path evaluation
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block nw_path_status_t st = nw_path_status_invalid;
+        __block bool has_v4 = false;
+        nw_path_monitor_t mon = nw_path_monitor_create();
+        nw_path_monitor_set_update_handler(mon, ^(nw_path_t path) {
+            st = nw_path_get_status(path);
+            has_v4 = nw_path_has_ipv4(path);
+            dispatch_semaphore_signal(sem);
+        });
+        nw_path_monitor_set_queue(mon, dispatch_queue_create("vmia.nw", DISPATCH_QUEUE_SERIAL));
+        nw_path_monitor_start(mon);
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        nw_path_monitor_cancel(mon);
+        if (st != nw_path_status_satisfied || !has_v4) {
+            fprintf(stderr, "NWPathMonitor failed: status=%d has_v4=%d\n", (int)st, has_v4);
+            return 7;
+        }
+        printf("SCDYNAMICSTORE_AND_NECP_OK\n");
     }
     return 0;
 }
 EOF
-clang -O2 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework SystemConfiguration \
+clang -O2 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Network -framework SystemConfiguration \
     "$WORK/test_sc.m" -o "$WORK/bin/test_sc"
 
 SC_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
     -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
     "$WORK/bin/test_sc")"
-echo "$SC_OUT" | grep -q '^SCDYNAMICSTORE_OK$'
-echo "  [PASS] Built-in SCDynamicStore (Create, CopyValue IPv4/DNS, CopyProxies, SetNotificationKeys/DispatchQueue)"
+echo "$SC_OUT" | grep -q '^SCDYNAMICSTORE_AND_NECP_OK$'
+echo "  [PASS] Built-in SCDynamicStore & NECP (NWPathMonitor satisfied + IPv4)"
 
 echo "ALL_DARWIN_COMPAT_OK"

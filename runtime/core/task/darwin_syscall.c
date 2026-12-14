@@ -8,6 +8,7 @@
 #include "core/task/darwin_configd.h"
 #include "core/task/darwin_devices.h"
 #include "core/task/darwin_mdns.h"
+#include "core/task/darwin_necp.h"
 #include "core/task/darwin_surface.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/linux_errno.h"
@@ -6028,6 +6029,89 @@ static void darwin_finish_import(DarwinPort *port, const DarwinHost *darwin, int
 }
 
 static int64_t darwin_mach_unmap(KernelTask *task, uint64_t start, uint64_t size);
+
+static int64_t darwin_necp_client_action(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]) {
+    int fd = (int)args[0];
+    uint32_t action = (uint32_t)args[1];
+    uint64_t client_id_addr = args[2];
+    size_t client_id_len = (size_t)args[3];
+    uint64_t buffer_addr = args[4];
+    size_t buffer_size = (size_t)args[5];
+
+    int err = darwin_necp_check_fd(task->process->files, fd);
+    if (err) return err;
+
+    switch (action) {
+    case DARWIN_NECP_ACTION_ADD: {
+        uint8_t client_id[16] = {0};
+        if (client_id_addr && client_id_len >= sizeof(client_id)) {
+            darwin_necp_add_client(task->process->files, fd, client_id);
+            if (guest_copy_out(memory, client_id_addr, client_id, sizeof(client_id)))
+                return -LINUX_EFAULT;
+        }
+        return 0;
+    }
+    case DARWIN_NECP_ACTION_REMOVE:
+    case DARWIN_NECP_ACTION_COPY_PARAMETERS:
+    case DARWIN_NECP_ACTION_COPY_LIST:
+    case DARWIN_NECP_ACTION_COPY_CLIENT_UPDATE:
+    case DARWIN_NECP_ACTION_AGENT_USE:
+    case DARWIN_NECP_ACTION_ADD_FLOW:
+    case DARWIN_NECP_ACTION_REMOVE_FLOW:
+    case DARWIN_NECP_ACTION_ADD_FLOW_V2:
+    case DARWIN_NECP_ACTION_CLAIM:
+    case DARWIN_NECP_ACTION_SIGN:
+    case DARWIN_NECP_ACTION_UPDATE_CACHE:
+    case DARWIN_NECP_ACTION_COPY_CLIENT_UPDATE_V2:
+    case DARWIN_NECP_ACTION_COPY_TRAFFIC_CLASS:
+        return 0;
+    case DARWIN_NECP_ACTION_COPY_AGENT:
+        return -LINUX_ENOENT;
+    case DARWIN_NECP_ACTION_COPY_RESULT: {
+        uint8_t client_id[16] = {0};
+        if (client_id_addr && client_id_len >= sizeof(client_id)) {
+            if (guest_copy_in(memory, client_id_addr, client_id, sizeof(client_id)))
+                return -LINUX_EFAULT;
+        }
+        unsigned char out[80];
+        size_t n = darwin_necp_build_result(client_id, 1, out, sizeof(out));
+        if (!n) return -LINUX_EINVAL;
+        if (!buffer_addr || buffer_size < n) return -LINUX_ENOBUFS;
+        if (guest_copy_out(memory, buffer_addr, out, n)) return -LINUX_EFAULT;
+        return (int64_t)n;
+    }
+    case DARWIN_NECP_ACTION_COPY_UPDATED_RESULT: {
+        uint8_t client_id[16] = {0};
+        if (!darwin_necp_pop_update(task->process->files, fd, client_id))
+            return -LINUX_ENOENT;
+        if (client_id_addr && client_id_len >= sizeof(client_id)) {
+            if (guest_copy_out(memory, client_id_addr, client_id, sizeof(client_id)))
+                return -LINUX_EFAULT;
+        }
+        unsigned char out[80];
+        size_t n = darwin_necp_build_result(client_id, 1, out, sizeof(out));
+        if (!n) return -LINUX_EINVAL;
+        if (!buffer_addr || buffer_size < n) return -LINUX_ENOBUFS;
+        if (guest_copy_out(memory, buffer_addr, out, n)) return -LINUX_EFAULT;
+        return (int64_t)n;
+    }
+    case DARWIN_NECP_ACTION_COPY_INTERFACE: {
+        uint32_t if_index = 0;
+        if (client_id_addr && client_id_len >= sizeof(if_index)) {
+            if (guest_copy_in(memory, client_id_addr, &if_index, sizeof(if_index)))
+                return -LINUX_EFAULT;
+        }
+        unsigned char out[128];
+        size_t n = darwin_necp_build_interface(if_index, out, sizeof(out));
+        if (!n) return -LINUX_EINVAL;
+        if (!buffer_addr || buffer_size < n) return -LINUX_ENOBUFS;
+        if (guest_copy_out(memory, buffer_addr, out, n)) return -LINUX_EFAULT;
+        return 0;
+    }
+    default:
+        return -LINUX_ENOTSUP;
+    }
+}
 
 static uint32_t darwin_configd_port(DarwinAbiState *state) {
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
@@ -15026,6 +15110,49 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     case 238: case 239: // removexattr, fremovexattr
         result.value = darwin_xattr(task, memory, args, KFILE_REMOVEXATTR, number == 239);
+        break;
+    case 447: { // connectx(fd, endpoints, associd, flags, iov, iovcnt, len, connid)
+        struct {
+            uint32_t srcif, pad0;
+            uint64_t srcaddr;
+            uint32_t srcaddrlen, pad1;
+            uint64_t dstaddr;
+            uint32_t dstaddrlen, pad2;
+        } ep;
+        if (!args[1] || guest_copy_in(memory, args[1], &ep, sizeof(ep))) {
+            result.value = -LINUX_EFAULT;
+            break;
+        }
+        if (ep.srcaddr && ep.srcaddrlen) {
+            uint64_t bargs[8] = {args[0], ep.srcaddr, ep.srcaddrlen};
+            (void)darwin_socket_call(task, 104, bargs);
+        }
+        uint64_t cargs[8] = {args[0], ep.dstaddr, ep.dstaddrlen};
+        result.value = darwin_socket_call(task, 98, cargs);
+        uint64_t written = 0;
+        if (result.value == 0 && args[4] && args[5]) {
+            GuestSyscall wcall = {.number = 66, .args = {args[0], args[4], args[5]}};
+            int64_t wn = kernel_darwin_linux_syscall(task, &wcall).value;
+            if (wn > 0) written = (uint64_t)wn;
+        }
+        if (args[6]) (void)guest_copy_out(memory, args[6], &written, sizeof(written));
+        if (args[7]) {
+            uint32_t cid = 1;
+            (void)guest_copy_out(memory, args[7], &cid, sizeof(cid));
+        }
+        break;
+    }
+    case 448: // disconnectx
+        result.value = 0;
+        break;
+    case 460: // necp_match_policy
+        result.value = 0;
+        break;
+    case 501: // necp_open
+        result.value = darwin_necp_open(task->process->files, 1);
+        break;
+    case 502: // necp_client_action
+        result.value = darwin_necp_client_action(task, memory, args);
         break;
     case 524: { // setattrlistat
         if (!args[1]) {

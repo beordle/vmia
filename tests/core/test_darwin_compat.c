@@ -12,6 +12,7 @@
 #include "core/task/darwin_configd.h"
 #include "core/task/darwin_devices.h"
 #include "core/task/darwin_mdns.h"
+#include "core/task/darwin_necp.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -288,10 +289,42 @@ static void test_darwin_configd(void) {
     CHECK_EQ(data_cnt, 128);
 }
 
+static void test_darwin_necp(void) {
+    GuestFdTable table;
+    guest_fd_table_init(&table);
+    KernelFiles files = {.table = &table};
+    int fd = darwin_necp_open(&files, 1);
+    CHECK(fd >= 0);
+    CHECK_EQ(darwin_necp_check_fd(&files, fd), 0);
+    CHECK_EQ(darwin_necp_check_fd(&files, fd + 1), -LINUX_EBADF);
+
+    uint8_t id1[16] = {0}, id2[16] = {0};
+    darwin_necp_add_client(&files, fd, id1);
+    CHECK(id1[0] == 0x56 && id1[15] == 1);
+    CHECK_EQ(darwin_necp_pop_update(&files, fd, id2), 1);
+    CHECK(!memcmp(id1, id2, sizeof(id1)));
+    // Second pop drains cleanly (0 updates left).
+    CHECK_EQ(darwin_necp_pop_update(&files, fd, id2), 0);
+
+    unsigned char buf[128];
+    size_t n = darwin_necp_build_result(id1, 1, buf, sizeof(buf));
+    CHECK_EQ(n, 66);
+    CHECK_EQ(buf[0], 0x07); // NECP_CLIENT_RESULT_FLAGS
+    CHECK_EQ(buf[9], 0x01); // NECP_CLIENT_RESULT_CLIENT_ID
+    CHECK(!memcmp(buf + 14, id1, 16));
+
+    size_t ifn = darwin_necp_build_interface(2, buf, sizeof(buf));
+    CHECK_EQ(ifn, 116);
+    CHECK(!strcmp((const char *)buf, "en0"));
+
+    guest_fd_table_close_all(&table);
+}
+
 int main(void) {
     test_guarded_fd_and_replace();
     test_darwin_iflist();
     test_darwin_mdns_ipc();
     test_darwin_configd();
+    test_darwin_necp();
     return check_result();
 }

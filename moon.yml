@@ -119,7 +119,8 @@ tasks:
           -fsanitize=address,undefined -fno-sanitize-recover=all \
           -Iruntime -Iruntime/core -Itests/core $CFLAGS \
           tests/core/test_darwin_compat.c \
-          runtime/core/task/darwin_configd.c runtime/core/task/darwin_devices.c runtime/core/task/darwin_mdns.c \
+          runtime/core/task/darwin_configd.c runtime/core/task/darwin_devices.c \
+          runtime/core/task/darwin_mdns.c runtime/core/task/darwin_necp.c \
           $SRCS -lpthread -o "$VMIA_MOON_OUT/test_darwin_compat"
         "$VMIA_MOON_OUT/test_darwin_compat"
       fi
