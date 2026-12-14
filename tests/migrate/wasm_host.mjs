@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // vmia.wasm as one host of a migration (refactor/11-snapshot.md, "跨主机迁移"): freezes the
 // counter guest (tests/matrix/counter.c, /usr/bin/counter in a rootfs pack) at its second tick, or
-// restores a snapshot any host froze, in Node. tests/migrate/across.py drives it; the functions are
+// restores a snapshot any host froze, in Node. The frozen guest is shown CPU (--cpu), or vmia.wasm's
+// default baseline (x86-64-v2) without one. tests/migrate/across.py drives it; the functions are
 // also tests/matrix/wasm_cross_migrate.mjs's.
 //
-//   node tests/migrate/wasm_host.mjs freeze VMIA_WASM PACK SNAPSHOT_OUT BEFORE_OUT
+//   node tests/migrate/wasm_host.mjs freeze VMIA_WASM PACK SNAPSHOT_OUT BEFORE_OUT [CPU]
 //   node tests/migrate/wasm_host.mjs restore VMIA_WASM PACK SNAPSHOT     (the guest's output on stdout)
 //
 // Exits 1 with what it saw when the guest does not run as it should.
@@ -24,8 +25,8 @@ function fail(what, detail) {
 }
 
 // Runs the counter until it prints FREEZE_TICK, snapshots it there and lets it end: the snapshot and
-// the output before it.
-export async function freezeCounter(wasmModule, packBytes) {
+// the output before it. `cpu`: the baseline it is shown (--cpu), or none for vmia.wasm's default.
+export async function freezeCounter(wasmModule, packBytes, cpu) {
   let out = "";
   let err = "";
   let snap = null;
@@ -46,7 +47,7 @@ export async function freezeCounter(wasmModule, packBytes) {
   });
   vmia.image("root", packBytes);
   // core-layout: the guest's addresses as the native workers place them, so that they can take it.
-  const status = await vmia.run(["run", "--debug", "core-layout", "--cpu", "x86-64-v2", "root", "/usr/bin/counter"]);
+  const status = await vmia.run(["run", "--debug", "core-layout", ...(cpu ? ["--cpu", cpu] : []), "root", "/usr/bin/counter"]);
   if (status !== 0 || !snap || snap.length < 4096) fail("wasm freeze failed:", { status, snapLen: snap?.length, out, err });
   return { snap, before };
 }
@@ -78,15 +79,15 @@ export async function restoreCounter(wasmModule, packBytes, snapBytes) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [command, wasmPath, packPath, snapPath, beforePath] = process.argv.slice(2);
+  const [command, wasmPath, packPath, snapPath, beforePath, cpu] = process.argv.slice(2);
   if (!(command === "freeze" && beforePath) && !(command === "restore" && snapPath)) {
-    console.error("usage: wasm_host.mjs freeze VMIA_WASM PACK SNAPSHOT_OUT BEFORE_OUT | restore VMIA_WASM PACK SNAPSHOT");
+    console.error("usage: wasm_host.mjs freeze VMIA_WASM PACK SNAPSHOT_OUT BEFORE_OUT [CPU] | restore VMIA_WASM PACK SNAPSHOT");
     process.exit(2);
   }
   const wasmModule = await WebAssembly.compile(fs.readFileSync(wasmPath));
   const packBytes = fs.readFileSync(packPath);
   if (command === "freeze") {
-    const { snap, before } = await freezeCounter(wasmModule, packBytes);
+    const { snap, before } = await freezeCounter(wasmModule, packBytes, cpu);
     fs.writeFileSync(snapPath, snap);
     fs.writeFileSync(beforePath, before);
   } else {
