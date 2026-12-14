@@ -118,7 +118,10 @@ static void set_code_segment(X86ThreadState *state, uint16_t cs, uint64_t rip) {
     int was = in_compat(state), will = cs == USER32_CS;
     if (!was && will) {
         memcpy(state->compat_high, &state->saved_r8, sizeof(state->compat_high));
-        for (uint64_t *r = &state->saved_rax; r <= &state->saved_rdi; ++r) *r = (uint32_t)*r;
+        // Each by name: walking a pointer from saved_rax would leave the one field it points into.
+        uint64_t *const low[] = {&state->saved_rax, &state->saved_rcx, &state->saved_rdx, &state->saved_rbx,
+                                 &state->saved_rsp, &state->saved_rbp, &state->saved_rsi, &state->saved_rdi};
+        for (size_t i = 0; i < sizeof(low) / sizeof(low[0]); ++i) *low[i] = (uint32_t)*low[i];
     } else if (was && !will) {
         memcpy(&state->saved_r8, state->compat_high, sizeof(state->compat_high));
     }

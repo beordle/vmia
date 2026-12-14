@@ -18,6 +18,7 @@
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -345,9 +346,12 @@ static int64_t sleep_wait(SysvSleep *sleeper, KernelTask *task, int64_t deadline
     return result == -LINUX_ETIMEDOUT ? -LINUX_EAGAIN : result;
 }
 
-static void sleep_end(const Space *space, SysvSleep *sleeper) {
+// `stack` is the caller's, which sleep_begin used when the sleep does not park.
+static void sleep_end(const Space *space, SysvSleep *sleeper, const SysvSleep *stack) {
     if (sleeper->parked) return; // the park lets go of it
     if (sleeper->wait) {
+        assert(sleeper != stack); // only a sleep on the heap has a park's wait
+        (void)stack;
         kernel_park_drop(sleeper->wait, 1);
         kernel_wake_unwatch(space->wake, &sleeper->watch);
         free(sleeper);
@@ -659,7 +663,7 @@ static int64_t msgsnd(const Space *space, KernelTask *task, const GuestMemory *m
     }
     unlock(space);
 done:
-    sleep_end(space, sleeper);
+    sleep_end(space, sleeper, &stack);
     return result;
 }
 
@@ -745,7 +749,7 @@ static int64_t msgrcv(const Space *space, KernelTask *task, const GuestMemory *m
     }
     unlock(space);
 done:
-    sleep_end(space, sleeper);
+    sleep_end(space, sleeper, &stack);
     return result;
 }
 
@@ -1137,7 +1141,7 @@ static int64_t semop(const Space *space, KernelTask *task, const GuestMemory *me
     }
     unlock(space);
 done:
-    sleep_end(space, sleeper);
+    sleep_end(space, sleeper, &stack);
     return result;
 }
 
@@ -1484,6 +1488,7 @@ static void text_add(Text *text, const char *format, ...) {
         text->text = grown;
         text->capacity = capacity;
     }
+    assert(text->text); // made above: capacity 0 is less than one byte
     memcpy(text->text + text->length, line, size);
     text->length += size;
     text->text[text->length] = 0;

@@ -34,9 +34,9 @@ typedef struct {
 #define GPR(name, member, dwarf, generic) {name, 64, REG_GPR, offsetof(GuestContext, member), 8, "int64", "general", generic, dwarf}
 #define SEG(name, member) {name, 32, REG_SEG, offsetof(GuestContext, member), 2, "int32", "general", NULL, -1}
 #define NOSEG(name) {name, 32, REG_SEG, 0, 0, "int32", "general", NULL, -1}
-#define ST(i) {"st" #i, 80, REG_ST, i, 10, "i387_ext", "float", NULL, 33 + i}
+#define ST(i) {"st" #i, 80, REG_ST, i, 10, "i387_ext", "float", NULL, 33 + (i)}
 #define FPU(name, offset, bytes) {name, 32, REG_FPU, offset, bytes, "int", "float", NULL, -1}
-#define XMM(i) {"xmm" #i, 128, REG_XMM, i, 16, "vec128", "vector", NULL, 17 + i}
+#define XMM(i) {"xmm" #i, 128, REG_XMM, i, 16, "vec128", "vector", NULL, 17 + (i)}
 
 // GDB's register numbers: the index here.
 static const Reg regs[] = {

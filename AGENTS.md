@@ -196,7 +196,7 @@ moon run vmia:build-all          # parallel cross-compile of all host targets (i
 moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + threads + self-migrate)
 moon run vmia:live-wasm-mt-node  # vmia-mt.wasm in Node worker_threads (nproc>1 + fork+exec + 4-thread M:N)
 moon run vmia:live-macos         # full local macOS suite (shadow + hv + Rosetta + GPU/Audio/GUI/pack/migrate)
-moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + fuzzing + wasm/wasm-mt)
+moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + static analysis + fuzzing + wasm/wasm-mt)
 moon run vmia:ci-macos           # exact GitHub Actions macOS CI suite (headless shadow/rosetta + wasm/wasm-mt)
 moon run vmia:ci-wine            # the Windows worker under wine (S, N, M), locally
 moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress suite (U)
@@ -260,6 +260,11 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   guest between Linux, Windows and WebAssembly in six directions. That runner is a service in
   Session 0: it runs `vmia-engine-test.exe`, without the AppContainer (as `--sandbox none`), so the
   default sandbox is not exercised. N and M have no native run yet.
+- Static analysis: check J (`tools/static_analysis.sh`, `runtime/refactor/55-static-analysis.md`)
+  runs the Clang Static Analyzer and clang-tidy (the checks of `.clang-tidy`) over the Linux
+  worker and the core unit tests, and fails on any finding. A false positive gets the narrowest
+  honest suppression: an `assert` of the invariant the analyzer cannot see, or
+  `NOLINT(check): reason` for clang-tidy; there is no baseline to add to.
 - Performance: `tests/perf/README.md`; committed runs are in `tests/perf/results/`. Report a
   performance change as a ratio to native from an interleaved run, with the machine it ran on.
 
