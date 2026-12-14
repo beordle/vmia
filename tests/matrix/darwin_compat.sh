@@ -220,6 +220,8 @@ cat >"$WORK/test_darwin_syscalls.c" <<'EOF'
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 extern int guarded_kqueue_np(const uint64_t *guard, unsigned int guardflags);
@@ -348,6 +350,53 @@ int main(void) {
         return 19;
     }
     close(mdns);
+
+    // 5. Path-based xattr on overlayfs/proxy_fs/dir_fs (--upper)
+    const char *xpath = "/var/tmp/vmia_xattr_test";
+    int xfd = open(xpath, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    if (xfd < 0) { perror("open xattr test"); return 20; }
+    close(xfd);
+    if (setxattr(xpath, "com.apple.quarantine", "0081;test", 9, 0, XATTR_CREATE) != 0) {
+        perror("setxattr create");
+        return 21;
+    }
+    if (setxattr(xpath, "com.apple.quarantine", "dup", 3, 0, XATTR_CREATE) == 0 || errno != EEXIST) {
+        fprintf(stderr, "expected EEXIST on duplicate XATTR_CREATE, errno=%d\n", errno);
+        return 22;
+    }
+    if (setxattr(xpath, "com.apple.quarantine", "0082;upd", 8, 0, XATTR_REPLACE) != 0) {
+        perror("setxattr replace");
+        return 23;
+    }
+    char xval[32];
+    memset(xval, 0, sizeof(xval));
+    ssize_t xlen = getxattr(xpath, "com.apple.quarantine", xval, sizeof(xval), 0, 0);
+    if (xlen != 8 || memcmp(xval, "0082;upd", 8) != 0) {
+        fprintf(stderr, "getxattr mismatch: len=%zd val='%s'\n", xlen, xval);
+        return 24;
+    }
+    char xlist[512];
+    ssize_t lsz = listxattr(xpath, xlist, sizeof(xlist), 0);
+    if (lsz <= 0) { perror("listxattr"); return 25; }
+    int found_q = 0, found_internal = 0;
+    for (ssize_t i = 0; i < lsz;) {
+        if (!strcmp(xlist + i, "com.apple.quarantine")) found_q = 1;
+        if (!strncmp(xlist + i, "user.vmia.", 10)) found_internal = 1;
+        i += (ssize_t)strlen(xlist + i) + 1;
+    }
+    if (!found_q || found_internal) {
+        fprintf(stderr, "listxattr invalid: found_q=%d found_internal=%d\n", found_q, found_internal);
+        return 26;
+    }
+    if (removexattr(xpath, "com.apple.quarantine", 0) != 0) {
+        perror("removexattr");
+        return 27;
+    }
+    if (getxattr(xpath, "com.apple.quarantine", xval, sizeof(xval), 0, 0) >= 0 || errno != ENOATTR) {
+        fprintf(stderr, "expected ENOATTR after removexattr, errno=%d\n", errno);
+        return 28;
+    }
+    unlink(xpath);
 
     printf("DARWIN_SYSCALLS_OK ncpu=%d iflen=%zu\n", ncpu, iflen);
     return 0;

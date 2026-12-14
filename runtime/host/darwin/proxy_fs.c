@@ -376,6 +376,85 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
     return 0;
 }
 
+static int64_t fs_xattr_read(void *opaque, enum RootfsQuery query, KernelFsNode dir, const char *path,
+                             int nofollow, const char *name, void *out, size_t cap) {
+    const ProxyFs *fs = opaque;
+    RootfsRequest request = {
+        .query = query,
+        .nodes = {node_at(fs, dir), {-1, fs->mount}},
+        .paths = {path, name},
+        .flags = (uint64_t)cap,
+        .mode = nofollow ? 1u : 0u,
+    };
+    RootfsReply reply;
+    int value = -1;
+    int error = -rootfs_call(fs->channel, &request, &reply, &value);
+    if (error) {
+        if (value >= 0) close(value);
+        return error;
+    }
+    if (!cap || !reply.xattr_size) {
+        if (value >= 0) close(value);
+        return (int64_t)reply.xattr_size;
+    }
+    if (value < 0 || reply.xattr_size > cap) {
+        if (value >= 0) close(value);
+        return -LINUX_EIO;
+    }
+    ssize_t size;
+    do { size = pread(value, out, (size_t)reply.xattr_size, 0); } while (size < 0 && errno == EINTR);
+    close(value);
+    return size == (ssize_t)reply.xattr_size ? size : -LINUX_EIO;
+}
+
+static int64_t fs_getxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow,
+                           const char *name, void *out, size_t cap) {
+    return fs_xattr_read(opaque, ROOTFS_GETXATTR, dir, path, nofollow, name, out, cap);
+}
+
+static int64_t fs_listxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow,
+                            char *out, size_t cap) {
+    return fs_xattr_read(opaque, ROOTFS_LISTXATTR, dir, path, nofollow, "", out, cap);
+}
+
+static int fs_setxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow,
+                       const char *name, const void *value, size_t size, int flags) {
+    const ProxyFs *fs = opaque;
+    int payload_fd = -1;
+    if (size > 0) {
+        payload_fd = rootfs_payload_pipe(value, size, NULL, 0);
+        if (payload_fd < 0) return -LINUX_E2BIG;
+    }
+    RootfsRequest request = {
+        .query = ROOTFS_SETXATTR,
+        .nodes = {node_at(fs, dir), {payload_fd, fs->mount}},
+        .paths = {path, name},
+        .flags = (uint64_t)size,
+        .mode = (nofollow ? 1u : 0u) | (((uint32_t)flags & 3u) << 1),
+    };
+    RootfsReply reply;
+    int unused = -1;
+    int error = -rootfs_call(fs->channel, &request, &reply, &unused);
+    if (payload_fd >= 0) close(payload_fd);
+    if (unused >= 0) close(unused);
+    return error;
+}
+
+static int fs_removexattr(void *opaque, KernelFsNode dir, const char *path, int nofollow, const char *name) {
+    const ProxyFs *fs = opaque;
+    RootfsRequest request = {
+        .query = ROOTFS_REMOVEXATTR,
+        .nodes = {node_at(fs, dir), {-1, fs->mount}},
+        .paths = {path, name},
+        .mode = nofollow ? 1u : 0u,
+    };
+    RootfsReply reply;
+    int unused = -1;
+    int error = -rootfs_call(fs->channel, &request, &reply, &unused);
+    if (unused >= 0) close(unused);
+    return error;
+}
+
 const KernelFsOps proxy_fs_ops = {
     .open = fs_open,
     .open_exclusive = fs_open,
@@ -395,6 +474,10 @@ const KernelFsOps proxy_fs_ops = {
     .chmod = fs_chmod,
     .chown = fs_chown,
     .utimens = fs_utimens,
+    .getxattr = fs_getxattr,
+    .setxattr = fs_setxattr,
+    .listxattr = fs_listxattr,
+    .removexattr = fs_removexattr,
     .set_dir_attribute = fs_set_dir_attribute,
     .describe = fs_describe,
     .describe_file = fs_describe_file,

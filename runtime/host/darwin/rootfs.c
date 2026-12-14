@@ -1095,6 +1095,33 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         if (!error) reply->xattr_size = (uint64_t)size;
         return error;
     }
+    case ROOTFS_GETXATTR:
+    case ROOTFS_LISTXATTR: {
+        if (request->flags > 65536) return -LINUX_EINVAL;
+        if (request->query == ROOTFS_GETXATTR && (!request->paths[1] || !*request->paths[1] || strlen(request->paths[1]) > XATTR_MAXNAMELEN))
+            return -LINUX_EINVAL;
+        size_t capacity = (size_t)request->flags;
+        void *buffer = capacity ? malloc(capacity) : NULL;
+        if (capacity && !buffer) return -LINUX_ENOMEM;
+        int64_t size = request->query == ROOTFS_GETXATTR
+                           ? dir_fs_ops.getxattr(dir, at, path, request->mode != 0, request->paths[1], buffer, capacity)
+                           : dir_fs_ops.listxattr(dir, at, path, request->mode != 0, (char *)buffer, capacity);
+        int error = size < 0 ? (int)size : 0;
+        if (!error && capacity && (size_t)size > capacity) error = -LINUX_ERANGE;
+        if (!error && capacity && size > 0) {
+            FILE *output = tmpfile();
+            if (!output) error = failure();
+            else {
+                if (fwrite(buffer, 1, (size_t)size, output) != (size_t)size) error = -LINUX_EIO;
+                else if (fflush(output) || (*file = fcntl(fileno(output), F_DUPFD_CLOEXEC, 0)) < 0)
+                    error = failure();
+                fclose(output);
+            }
+        }
+        free(buffer);
+        if (!error) reply->xattr_size = (uint64_t)size;
+        return error;
+    }
     case ROOTFS_STAT: {
         if (path && !strcmp(path, "launchd.plist")) {
             const char *override = getenv("ELFRUN_LAUNCHD_PLIST");
@@ -1225,6 +1252,31 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
     }
     case ROOTFS_SYMLINK: return dir_fs_ops.symlink(dir, request->paths[1], at, path, NULL);
     case ROOTFS_CHMOD: return dir_fs_ops.chmod(dir, at, path, request->mode, nonzero);
+    case ROOTFS_SETXATTR: {
+        if (!request->paths[1] || !*request->paths[1] || strlen(request->paths[1]) > XATTR_MAXNAMELEN ||
+            request->flags > 65536)
+            return -LINUX_EINVAL;
+        size_t size = (size_t)request->flags;
+        void *buffer = size ? malloc(size) : NULL;
+        if (size && !buffer) return -LINUX_ENOMEM;
+        int error = 0;
+        if (size) {
+            if (request->nodes[1].fd < 0) error = -LINUX_EBADF;
+            else {
+                int rerr = rootfs_read_payload(request->nodes[1].fd, buffer, size);
+                if (rerr) error = -linux_errno_from_posix(rerr);
+            }
+        }
+        if (!error)
+            error = dir_fs_ops.setxattr(dir, at, path, (request->mode & 1u) != 0,
+                                        request->paths[1], buffer, size, (int)((request->mode >> 1) & 3u));
+        free(buffer);
+        return error;
+    }
+    case ROOTFS_REMOVEXATTR:
+        if (!request->paths[1] || !*request->paths[1] || strlen(request->paths[1]) > XATTR_MAXNAMELEN)
+            return -LINUX_EINVAL;
+        return dir_fs_ops.removexattr(dir, at, path, request->mode != 0, request->paths[1]);
     case ROOTFS_CHOWN:
         return dir_fs_ops.chown(dir, at, path, request->owner.uid, request->owner.gid, request->mode, nonzero);
     case ROOTFS_RECORD_WRITE: return dir_fs_hostfs.write_record(dir, at, path, nonzero ? NULL : &request->owner);
