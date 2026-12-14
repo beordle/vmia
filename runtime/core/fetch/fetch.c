@@ -70,7 +70,6 @@ static int parse_ipv6(const char *text, size_t length, unsigned char out[16]) {
             if (end != length || count > 6 || !parse_ipv4(text + at, length - at, v4)) return 0;
             words[count++] = (unsigned)v4[0] << 8 | v4[1];
             words[count++] = (unsigned)v4[2] << 8 | v4[3];
-            at = length;
             break;
         }
         size_t digits = end - at;
@@ -251,6 +250,7 @@ static int open_tunnel(Exchange *exchange, const Url *proxy, const Url *url, cha
             exchange->pending = malloc(exchange->pending_size);
             if (!exchange->pending) return fail(message, capacity, "out of memory");
             memcpy(exchange->pending, exchange->buffer + took, exchange->pending_size);
+            break; // the reader stops at the response's end: what follows is the tunnel's
         }
     }
     int status = http_reader_status(exchange->reader);
@@ -762,7 +762,7 @@ static void session_close_conn(FetchRangeSession *s) {
 static int session_connect(FetchRangeSession *s, char *message, size_t capacity) {
     session_close_conn(s);
     int is_https = strcmp(s->url.scheme, "https") == 0;
-    Url *proxy = malloc(sizeof(*proxy));
+    Url *proxy = calloc(1, sizeof(*proxy)); // zero: fail() is variadic, which the analyzer does not follow
     if (!proxy) return fail(message, capacity, "out of memory");
     int proxied = is_https ? choose_proxy(&s->settings, &s->url, proxy, message, capacity) : 0;
     if (proxied < 0) {
