@@ -158,6 +158,32 @@ runs (vfork, pidfd); the script's own logic was checked so far. V was not tried.
 job is not among `linux`'s `needs`: its failures are shown, red, and gate nothing. Once it has been
 green, add it there.
 
+The first run on GitHub's ARM64 runner (pull request 17: Neoverse-N2, 4 CPUs, Azure's kernel 7.0)
+passed V and failed E, X and L. What each was, and what was done (90-known-defects.md, "Linux
+ARM64"):
+
+- E, `test_image`: the test planned the host's `/usr/bin/true` as an x86-64 program. It now takes
+  the machine from the file's ELF header; checked by building the test for AArch64 and running it
+  under qemu-aarch64 with an AArch64 `true`.
+- X, `guest_window(host)`: in three or four of 1500 cases a mode, a 32-bit store-exclusive in the
+  window failed where the same one without it succeeded, in all three attempts. The architecture
+  lets the exclusive monitor be lost at any time and qemu never loses it, so a case with a
+  store-exclusive that differs now runs again, up to eight times, and fails only if it differs
+  every time. Whether that is all, or the window loses the monitor every time on a real core, only
+  the next run on that runner says; if it still fails, it is a defect of the window's exclusives.
+- L, `pidfd` and `pidfd-native`: `gated_thread_clone` had x86-64 assembly alone (ENOSYS elsewhere);
+  it has AArch64's now. `fork-file` and `fork-file-native`: the code `recycled` writes and calls was
+  x86-64's; it is AArch64's there now, with the instruction cache cleaned. Both build for AArch64
+  here; their AArch64 runs were not seen to pass.
+- L, `alpine-release` and `alpine-sh` (Alpine's busybox from its directory): the worker ended with
+  `SIGBUS`, while from a pack (copied, not mapped) the same busybox ran. The AArch64 guest's pages
+  are 16 KiB, the runner's 4 KiB: a mapping of a file's last guest page maps host pages wholly past
+  the file's end, and touching them (the loader zeroing a bss, or the guest) faults. Fixed in the
+  Linux host's memory (`linux_memory_zero_tail`, host/linux/memory.h): those pages are anonymous
+  zeros, as Linux with 16 KiB pages shows them. Checked by a program that maps a 5000-byte file as
+  16 KiB pages on this x86-64 machine; the AArch64 worker builds; its run on the ARM64 runner is
+  still to be seen.
+
 ### 6.4 The daily run
 
 `ci.yml` on a schedule (04:41 UTC) runs the hosted set on `ubuntu-22.04` and `ubuntu-24.04`, and
@@ -176,6 +202,6 @@ accumulation of every commit's. A job that finds no cache builds from nothing, a
 
 - No hosted run of this layout yet: the times above are a container's, the jobs' `if`s and the
   matrix are checked by actionlint alone.
-- The ARM64 jobs have never run on GitHub's ARM64 runner (section 6.3).
+- The ARM64 jobs ran once, before the fixes of section 6.3; the fixes have not run there.
 - `ubuntu-22.04`'s qemu-user (6.2) may lack a CPU model X names (`neoverse-n1`); the daily run will
   say.

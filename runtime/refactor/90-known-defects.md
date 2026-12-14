@@ -548,6 +548,16 @@ Linux 在这台机器上启用了五级页表（`/proc/cpuinfo` 有 `la57`），
 | shadow 引擎原生执行 guest 的指令，五级主机上 guest 访问 57 位内规范、48 位内不规范的地址得到 `SEGV_MAPERR`（带地址），四级主机和解释器上是 `SI_KERNEL` 的 #GP/#SS；快照迁移前后同一程序看到的信号不同 | `engine/shadow/x86_64.c` 的故障路径（把这种缺页改报成 #GP/#SS） | 单独修 |
 | CPUID 0x80000008 的线性地址位数照搬主机（五级主机上是 57），与 guest 的四级地址空间不符 | `abi/cpu_model.c` 的 `default` 分支 | 单独修：具名基线给 48 |
 
+### Linux ARM64 (GitHub hosted runner `ubuntu-24.04-arm`, Neoverse-N2, 4 KiB pages, 2026-12-14)
+
+The first run of the `arm64` jobs (53-merge-queue.md section 6.3). Test faults (an x86-64 program or
+x86-64 machine code assumed) were fixed there; these two are vmia's:
+
+| Problem | Where | Status |
+| --- | --- | --- |
+| The Linux AArch64 worker ended with `SIGBUS` running Alpine aarch64's busybox from a directory root (`alpine-release`, `alpine-sh` of `tests/linux/aarch64.sh`); from a pack, whose files are copied rather than mapped, it ran. The AArch64 guest's pages are 16 KiB (`abi/aarch64`, `guest_abi_check_host_page`) and the host's 4 KiB: a file mapping of the guest page that holds a file's end maps host pages wholly past it, where the host faults; the loader's zeroing of a bss on that page (`map_segments` in `core/task/image.c`), or the guest's read, met it | `host/linux/memory.c` `host_map`, `window_memory.c` `map_piece` | Fixed, not yet run on an AArch64 host: `linux_memory_zero_tail` maps those host pages as anonymous zeros, as Linux with 16 KiB pages shows them; pages past that guest page stay the file's and fault, as Linux's do. In a shared mapping the zeros are the process's own. Windows ARM64's host (4 KiB pages, the same 16 KiB guest) has the same shape and is not fixed (never run) |
+| `guest_window(host)` (check X): in 3 to 4 of 1500 cases a window mode, a store-exclusive (`stlxr w`, `stlxp w`) in the window failed where the same case without the window succeeded, in all three attempts; qemu-aarch64 never shows it | `arch/aarch64/shadow_emit.c` (the window's exclusives), `tests/arch/aarch64/guest_window.c` | Open. A real core may lose the exclusive monitor at any time (an interrupt, the hypervisor), so the test now runs such a case again up to eight times (`compare_case_again`). If it still fails on that runner, the window loses the monitor every time for those forms: a defect to find (what the window emits between the load-exclusive and the store, or where) |
+
 ### Wine 下的 32 位 Windows 应用（Linux worker，QQ 音乐）
 
 Alpine rootfs 里的 Wine 11.8（新式 WoW64），由 Linux worker 运行 32 位的 QQMusic.exe（内嵌 Chromium 内核 qbcore.dll），网络经 broker 拨号（`ELFRUN_EGRESS` 设为容器的 HTTP 代理）。程序到达登录界面（二维码已生成）。排查中找到的：
