@@ -38,7 +38,7 @@ of where VMIA loses most.
 
 No raw report is committed yet. The development suites run on an M1 Max; macOS figures will be
 published here with their report in `tests/perf/results/`. The release's macOS archive is
-compiled only: cross-built, not yet run on a Mac.
+tested on GitHub's macOS runners (VMs), which are not a place to measure speed.
 
 ---
 
