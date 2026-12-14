@@ -388,7 +388,9 @@ export class Vmia {
   #nativeWasmSyncMapped(proc, entry) {
     const curBytes = entry.memory.buffer.byteLength >>> 0;
     if (curBytes > entry.mappedBytes) {
-      this.#exports.vmia_native_wasm_chunk(proc, (curBytes >>> 16) - 1);
+      for (let c = entry.mappedBytes >>> 16; c < (curBytes >>> 16); c++) {
+        this.#exports.vmia_native_wasm_chunk(proc, c);
+      }
       entry.mappedBytes = curBytes;
     }
   }
@@ -529,6 +531,7 @@ export class Vmia {
             return e ? this.#nativeWasmReadVfsFile(proc, e, pathStr) : null;
           },
         });
+        dylink.isPicMain = true;
       } else {
         const made = this.#nativeWasmMakeInstance(proc, mod, res.dynamicAsyncBase, 0);
         inst = made.instance;
@@ -786,11 +789,7 @@ export class Vmia {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return -38n; // -ENOSYS
     // If guest called memory.grow (e.g. malloc), extend VMIA WasmSpace mapping before core/ accesses it!
-    const curBytes = entry.memory.buffer.byteLength >>> 0;
-    if (curBytes > entry.mappedBytes) {
-      this.#exports.vmia_native_wasm_chunk(proc, (curBytes >>> 16) - 1);
-      entry.mappedBytes = curBytes;
-    }
+    this.#nativeWasmSyncMapped(proc, entry);
     const bNr = BigInt(nr), b0 = BigInt(a0), b1 = BigInt(a1), b2 = BigInt(a2),
       b3 = BigInt(a3), b4 = BigInt(a4), b5 = BigInt(a5);
 
@@ -923,9 +922,8 @@ export class Vmia {
           childAsyncGlobal = entry.dynamicAsyncBase
             ? new WebAssembly.Global({value: 'i32', mutable: true}, entry.asyncBase)
             : null;
-          childMem = new WebAssembly.Memory({initial: Math.max(1, parentBytes.byteLength >>> 16)});
           const cloned = entry.dylink.cloneForFork({
-            childMemory: childMem,
+            parentMemBytes: parentBytes.byteLength,
             childAsyncGlobal,
             childSyscallFn: (nr, a0, a1, a2, a3, a4, a5) =>
               this.#nativeWasmSyscall(childProc, nr, a0, a1, a2, a3, a4, a5),
@@ -936,6 +934,7 @@ export class Vmia {
           });
           childDylink = cloned.child;
           childInst = cloned.childMainInst;
+          childMem = cloned.childMemory;
           // Overwrite AFTER instantiation so active data segments do not clobber parent state!
           new Uint8Array(childMem.buffer).set(parentBytes);
         } else {

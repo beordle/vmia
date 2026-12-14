@@ -85,12 +85,14 @@ export class WasmDylinkContext {
     // Loaded shared libraries: handle -> libRecord (handle 1 is reserved for dlopen(NULL) main program)
     this.libs = new Map();
     this.libsByName = new Map();
+    this.libsByPath = new Map();
     this.nextHandle = 2;
     this.mainInstance = null;
     this.mainModule = null;
     this.mainMemBase = 0;
     this.mainTableBase = 0;
     this.mainDynamicAsyncBase = false;
+    this.isPicMain = false;
     this.extraSearchPaths = null; // lazily parsed from /proc/self/environ + run -e LD_LIBRARY_PATH
     this.seedSearchPaths = [];
     this.cppExceptionTag = typeof WebAssembly.Tag === 'function'
@@ -305,17 +307,21 @@ export class WasmDylinkContext {
 
   loadLibrary(name, flags = 0x102 /* RTLD_NOW | RTLD_GLOBAL */, runCtors = true) {
     const isGlobal = (flags & 0x100) !== 0;
-    const existingHandle = this.libsByName.get(name);
-    if (existingHandle !== undefined) {
-      const lib = this.libs.get(existingHandle);
-      if (lib) {
-        lib.refCount++;
-        if (isGlobal && !lib.isGlobal) {
-          lib.isGlobal = true;
-          this.#promoteToGlobal(lib.exports);
-        }
-        return {handle: existingHandle, error: null};
+    const reuseHandle = h => {
+      const lib = this.libs.get(h);
+      if (!lib) return null;
+      lib.refCount++;
+      if (isGlobal && !lib.isGlobal) {
+        lib.isGlobal = true;
+        this.#promoteToGlobal(lib.exports);
       }
+      return {handle: h, error: null};
+    };
+
+    const existingByName = this.libsByName.get(name);
+    if (existingByName !== undefined) {
+      const r = reuseHandle(existingByName);
+      if (r) return r;
     }
 
     const found = this.resolveLibraryBytes(name);
@@ -323,21 +329,34 @@ export class WasmDylinkContext {
       return {handle: 0, error: `dlopen: cannot open shared object '${name}': No such file`};
     }
 
-    const fpBytes = this.fpEmulateFn(found.bytes);
-    const res = instrumentNativeWasm(fpBytes);
-    const mod = new WebAssembly.Module(res.bytes);
-    const dylinkInfo = parseDylinkSection(mod) || {memSize: 0, memAlign: 0, tableSize: 0, tableAlign: 0, needed: []};
-
-    // Recursively load transitive NEEDED dependencies first
-    for (const dep of dylinkInfo.needed) {
-      const depRes = this.loadLibrary(dep, flags | 0x100, runCtors);
-      if (!depRes.handle) return depRes;
+    // Deduplicate by resolved canonical VFS path (e.g. "libfoo.so" vs "/lib/libfoo.so")
+    const existingByPath = this.libsByPath.get(found.path);
+    if (existingByPath !== undefined) {
+      this.libsByName.set(name, existingByPath);
+      const r = reuseHandle(existingByPath);
+      if (r) return r;
     }
 
-    const memBase = this.allocPages(dylinkInfo.memSize, dylinkInfo.memAlign);
-    const tableBase = this.allocTable(dylinkInfo.tableSize);
-    const imports = this.buildImports(mod, memBase, tableBase, res.dynamicAsyncBase);
-    const instance = new WebAssembly.Instance(mod, imports);
+    let res, mod, dylinkInfo, memBase, tableBase, instance;
+    try {
+      const fpBytes = this.fpEmulateFn(found.bytes);
+      res = instrumentNativeWasm(fpBytes);
+      mod = new WebAssembly.Module(res.bytes);
+      dylinkInfo = parseDylinkSection(mod) || {memSize: 0, memAlign: 0, tableSize: 0, tableAlign: 0, needed: []};
+
+      // Recursively load transitive NEEDED dependencies first
+      for (const dep of dylinkInfo.needed) {
+        const depRes = this.loadLibrary(dep, flags | 0x100, runCtors);
+        if (!depRes.handle) return depRes;
+      }
+
+      memBase = this.allocPages(dylinkInfo.memSize, dylinkInfo.memAlign);
+      tableBase = this.allocTable(dylinkInfo.tableSize);
+      const imports = this.buildImports(mod, memBase, tableBase, res.dynamicAsyncBase);
+      instance = new WebAssembly.Instance(mod, imports);
+    } catch (e) {
+      return {handle: 0, error: `dlopen: '${name}': ${e?.message || e}`};
+    }
 
     const expMap = this.registerExports(instance, memBase, isGlobal);
 
@@ -369,6 +388,7 @@ export class WasmDylinkContext {
     };
     this.libs.set(handle, record);
     this.libsByName.set(name, handle);
+    this.libsByPath.set(found.path, handle);
     return {handle, error: null};
   }
 
@@ -402,42 +422,87 @@ export class WasmDylinkContext {
           this.symbols.delete(symName);
           const def = this.deferredCalls.get(symName);
           if (def && def.target === sym.fn) def.target = null;
+          const gm = this.gotMem.get(symName);
+          if (gm && sym.kind === 'memory' && (gm.value >>> 0) === sym.addr) gm.value = 0;
+          const gf = this.gotFunc.get(symName);
+          if (gf && sym.kind === 'function' && (gf.value >>> 0) === sym.tableIdx) gf.value = 0;
         }
       }
       this.libs.delete(handle);
-      this.libsByName.delete(lib.name);
+      for (const [k, h] of this.libsByName.entries()) {
+        if (h === handle) this.libsByName.delete(k);
+      }
+      this.libsByPath.delete(lib.path);
     }
     return 0;
   }
 
   // Clone entire dynamic linking state (main + all loaded .so instances) for fork() child.
+  // Supports both PIC main executables (importing env.memory) and static executables (exporting memory).
   // Caller copies parent memory bytes AFTER instantiation so active data segments do not
   // overwrite mutated parent globals/heap/async_stack.
-  cloneForFork({childMemory, childAsyncGlobal, childSyscallFn, childReadFileFn}) {
-    const childTable = new WebAssembly.Table({
-      initial: Math.max(this.table.length, 1),
-      element: 'anyfunc',
-    });
-    const childSp = new WebAssembly.Global(
-      {value: 'i32', mutable: true},
-      this.stackPointer ? this.stackPointer.value : 0,
-    );
+  cloneForFork({parentMemBytes, childAsyncGlobal, childSyscallFn, childReadFileFn}) {
+    const parentPages = Math.max(1, parentMemBytes >>> 16);
+    let childMem, childTable, childSp, childMainInst;
+
     const child = new WasmDylinkContext({
-      memory: childMemory,
-      table: childTable,
-      stackPointer: childSp,
+      memory: null,
+      table: null,
+      stackPointer: null,
       asyncGlobal: childAsyncGlobal,
       syscallFn: childSyscallFn,
       readFileFn: childReadFileFn,
       fpEmulateFn: this.fpEmulateFn,
     });
     child.nextHandle = this.nextHandle;
+    child.isPicMain = this.isPicMain;
+    child.seedSearchPaths = [...this.seedSearchPaths];
+    if (this.extraSearchPaths !== null) child.extraSearchPaths = [...this.extraSearchPaths];
 
-    // 1. Re-instantiate main module at identical memBase/tableBase
-    const mainImports = child.buildImports(
-      this.mainModule, this.mainMemBase, this.mainTableBase, this.mainDynamicAsyncBase,
-    );
-    const childMainInst = new WebAssembly.Instance(this.mainModule, mainImports);
+    if (this.isPicMain) {
+      childMem = new WebAssembly.Memory({initial: parentPages});
+      childTable = new WebAssembly.Table({
+        initial: Math.max(this.table.length, 1),
+        element: 'anyfunc',
+      });
+      childSp = new WebAssembly.Global(
+        {value: 'i32', mutable: true},
+        this.stackPointer ? this.stackPointer.value : 0,
+      );
+      child.memory = childMem;
+      child.table = childTable;
+      child.stackPointer = childSp;
+
+      const mainImports = child.buildImports(
+        this.mainModule, this.mainMemBase, this.mainTableBase, this.mainDynamicAsyncBase,
+      );
+      childMainInst = new WebAssembly.Instance(this.mainModule, mainImports);
+    } else {
+      // Static main module defines and exports its own memory and __indirect_function_table.
+      const vmiaImports = {
+        syscall: (nr, a0, a1, a2, a3, a4, a5) => childSyscallFn(nr, a0, a1, a2, a3, a4, a5),
+      };
+      if (this.mainDynamicAsyncBase && childAsyncGlobal) {
+        vmiaImports.__async_base = childAsyncGlobal;
+      }
+      childMainInst = new WebAssembly.Instance(this.mainModule, {vmia: vmiaImports});
+      childMem = childMainInst.exports.memory;
+      const needPages = parentPages - (childMem.buffer.byteLength >>> 16);
+      if (needPages > 0) childMem.grow(needPages);
+      childTable = childMainInst.exports.__indirect_function_table instanceof WebAssembly.Table
+        ? childMainInst.exports.__indirect_function_table
+        : new WebAssembly.Table({initial: Math.max(this.table.length, 1), element: 'anyfunc'});
+      if (childTable.length < this.table.length) {
+        childTable.grow(this.table.length - childTable.length);
+      }
+      childSp = childMainInst.exports.__stack_pointer instanceof WebAssembly.Global
+        ? childMainInst.exports.__stack_pointer
+        : new WebAssembly.Global({value: 'i32', mutable: true}, this.stackPointer ? this.stackPointer.value : 0);
+      child.memory = childMem;
+      child.table = childTable;
+      child.stackPointer = childSp;
+    }
+
     child.mainModule = this.mainModule;
     child.mainInstance = childMainInst;
     child.mainMemBase = this.mainMemBase;
@@ -458,24 +523,35 @@ export class WasmDylinkContext {
         exports: expMap,
       });
       child.libsByName.set(lib.name, handle);
+      child.libsByPath.set(lib.path, handle);
+    }
+    for (const [alias, handle] of this.libsByName.entries()) {
+      if (child.libs.has(handle)) child.libsByName.set(alias, handle);
     }
 
-    // 3. Mirror any dynamically allocated dlsym table slots so function pointers stay identical!
+    // 3. Mirror dynamically allocated dlsym/GOT table slots for BOTH global AND RTLD_LOCAL libs!
+    const mirrorSym = (name, sym, cSym) => {
+      if (!cSym || sym.kind !== 'function' || cSym.kind !== 'function') return;
+      if (sym.tableIdx === undefined || sym.tableIdx <= 0) return;
+      if (child.table.length <= sym.tableIdx) {
+        child.table.grow(sym.tableIdx - child.table.length + 1);
+      }
+      child.table.set(sym.tableIdx, cSym.fn);
+      cSym.tableIdx = sym.tableIdx;
+      const gf = child.gotFunc.get(name);
+      if (gf) gf.value = sym.tableIdx;
+    };
     for (const [name, sym] of this.symbols.entries()) {
-      if (sym.kind === 'function' && sym.tableIdx !== undefined && sym.tableIdx > 0) {
-        const cSym = child.symbols.get(name);
-        if (cSym && cSym.kind === 'function') {
-          if (child.table.length <= sym.tableIdx) {
-            child.table.grow(sym.tableIdx - child.table.length + 1);
-          }
-          child.table.set(sym.tableIdx, cSym.fn);
-          cSym.tableIdx = sym.tableIdx;
-          const gf = child.gotFunc.get(name);
-          if (gf) gf.value = sym.tableIdx;
-        }
+      mirrorSym(name, sym, child.symbols.get(name));
+    }
+    for (const [handle, lib] of this.libs.entries()) {
+      const cLib = child.libs.get(handle);
+      if (!cLib) continue;
+      for (const [name, sym] of lib.exports.entries()) {
+        mirrorSym(name, sym, cLib.exports.get(name));
       }
     }
 
-    return {child, childMainInst};
+    return {child, childMainInst, childMemory: childMem};
   }
 }

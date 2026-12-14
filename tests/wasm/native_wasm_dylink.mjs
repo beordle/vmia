@@ -79,14 +79,18 @@ fs.writeFileSync(path.join(srcDir, 'libplugin.c'), `
 #include <string.h>
 
 int g_plugin_counter = 7;
+// Multi-page static buffer (> 3 * 64 KiB) to verify all grown pages are mapped into WasmSpace
+char g_big_buf[200 * 1024];
 
 int plugin_read_vfs(char *out, int cap) {
     int fd = open("/etc/greeting.txt", O_RDONLY, 0);
     if (fd < 0) return -1;
-    ssize_t n = read(fd, out, (size_t)(cap - 1));
+    // Read into a middle page of g_big_buf first to catch single-chunk mapping holes
+    ssize_t n = read(fd, g_big_buf + 96 * 1024, (size_t)(cap - 1));
     close(fd);
     if (n < 0) return -2;
-    out[n] = '\\0';
+    g_big_buf[96 * 1024 + n] = '\\0';
+    memcpy(out, g_big_buf + 96 * 1024, (size_t)(n + 1));
     g_plugin_counter += 1;
     return (int)n;
 }
@@ -143,10 +147,14 @@ int main(void) {
     const char *e2 = dlerror();
     printf("DLERR_LIB:%d,%d,%d\\n", bad == NULL ? 1 : 0, (e1 && e1[0]) ? 1 : 0, e2 == NULL ? 1 : 0);
 
-    // 4. dlopen dedup/refcount + missing symbol dlerror + RTLD_DEFAULT + VFS/heap inside .so
+    // 4. dlopen dedup across alias vs canonical path ("libplugin.so" vs "/lib/libplugin.so") + invalid non-wasm file
+    void *bad_fmt = dlopen("/etc/greeting.txt", RTLD_NOW);
+    const char *fe = dlerror();
+    if (bad_fmt != NULL || !fe || !fe[0]) { fprintf(stderr, "invalid wasm dlopen did not report error\\n"); return 9; }
+
     void *h1 = dlopen("libplugin.so", RTLD_NOW | RTLD_GLOBAL);
-    void *h2 = dlopen("libplugin.so", RTLD_NOW | RTLD_GLOBAL);
-    if (!h1 || h1 != h2) { fprintf(stderr, "dlopen dedup failed\\n"); return 10; }
+    void *h2 = dlopen("/lib/libplugin.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!h1 || h1 != h2) { fprintf(stderr, "dlopen canonical path dedup failed\\n"); return 10; }
     void *missing = dlsym(h1, "no_such_symbol_xyz");
     const char *se1 = dlerror();
     const char *se2 = dlerror();
@@ -198,20 +206,42 @@ int main(void) {
 }
 `);
 
-// 5. Ordinary static-linked main executable loading a self-contained .so via dlopen()
+// 5. Ordinary static-linked main executable loading a self-contained .so with RTLD_LOCAL + fork()
 fs.writeFileSync(path.join(srcDir, 'main_static_dlopen.c'), `
 #include <stdio.h>
+#include <unistd.h>
+#include <sys/wait.h>
 #include <dlfcn.h>
 
 typedef int (*base_fn_t)(int x);
 
 int main(void) {
-    void *h = dlopen("/lib/libbase_dyn.so", RTLD_NOW);
+    void *h = dlopen("/lib/libbase_dyn.so", RTLD_NOW | RTLD_LOCAL);
     if (!h) { fprintf(stderr, "static dlopen failed: %s\\n", dlerror()); return 1; }
     base_fn_t fn = (base_fn_t)dlsym(h, "base_add_bias");
     int *bias = (int *)dlsym(h, "g_base_bias");
     if (!fn || !bias) { fprintf(stderr, "static dlsym failed: %s\\n", dlerror()); return 2; }
-    printf("STATIC_DLOPEN:%d,%d\\n", fn(37), *bias);
+    int r0 = fn(37); // 42
+    int pfd[2];
+    if (pipe(pfd) != 0) return 3;
+    pid_t pid = fork();
+    if (pid < 0) return 4;
+    if (pid == 0) {
+        close(pfd[0]);
+        *bias = 77;
+        char cmsg[64];
+        int n = snprintf(cmsg, sizeof(cmsg), "%d,%d", fn(100), *bias); // 177,77
+        write(pfd[1], cmsg, (size_t)n);
+        close(pfd[1]);
+        _exit(0);
+    }
+    close(pfd[1]);
+    char pbuf[64] = {0};
+    read(pfd[0], pbuf, sizeof(pbuf) - 1);
+    close(pfd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    printf("STATIC_DLOPEN:%d,%d,%s\\n", r0, *bias, pbuf);
     dlclose(h);
     return 0;
 }
@@ -381,10 +411,10 @@ async function runProg(prog, extraArgs = []) {
   }
 }
 
-// Run 2: Static executable loading a self-contained .so plugin via dlopen()
+// Run 2: Static executable loading a self-contained .so plugin with RTLD_LOCAL + fork()
 {
   const r = await runProg('/bin/main_static_dlopen.wasm');
-  if (r.status !== 0 || r.out.trim() !== 'STATIC_DLOPEN:42,5') {
+  if (r.status !== 0 || r.out.trim() !== 'STATIC_DLOPEN:42,5,177,77') {
     console.error('FAIL main_static_dlopen status=', r.status, 'stdout=', r.out, 'stderr=', r.err);
     process.exit(1);
   }
