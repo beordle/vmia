@@ -588,7 +588,8 @@ generated reasons with real ones as failures get understood.
 #    digests, and the smoke subsets of LTP and gVisor, built with zig, run on x86-64
 #    linux-native, the Linux worker and, where wine is present, the Windows x64
 #    worker under wine, against the expectation files. Needs an x86-64 Linux host; skipped on
-#    other machines. Builds the smoke subsets for aarch64 as well.
+#    other machines. Builds the smoke subsets for aarch64 as well. gVisor's guard subset
+#    (about 350 cases across the syscall families) runs on linux-native and the Linux worker only.
 ```
 
 The smoke subsets (`<suite>/subsets/smoke.txt`, the same pattern syntax as expectations, one per
@@ -597,6 +598,52 @@ each syscall family once, and the gVisor binaries that `common.json` lists today
 `U` builds only what its subset needs. Expectations are enforced exactly as in the full run, so a
 fix that makes a smoke case pass must update the expectation file in the same commit. Without
 wine, the wine cell is reported as skipped, like `S` and `N`.
+
+### The guard subset
+
+`gvisor/subsets/guard.txt` guards Linux's syscall semantics against regressions on every push to
+the main branch; it does not measure coverage. It lists 355 gVisor cases, by case id, that pass
+natively and under the Linux worker, a few from each family:
+
+| Family | Cases | Binaries |
+| --- | --- | --- |
+| files and directories | 78 | access, chdir, creat, mkdir, fsync, read, lseek, open, stat, unlink, link, getdents |
+| descriptors | 80 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), pipe, select, poll, epoll, eventfd, timerfd, inotify |
+| memory | 44 | mmap and mprotect, munmap, mincore, mremap, madvise, msync |
+| processes | 27 | fork and clone3, exit, prctl, execve's failures |
+| signals | 37 | sigprocmask, kill, tgkill, tkill, rt_sigqueueinfo, sigtimedwait, CPU exceptions, FP state across fork |
+| clocks | 5 | clock_gettime, clock_nanosleep's argument checks |
+| sockets | 51 | AF_UNIX stream and datagram (socketpair, unbound, listener close), TCP and UDP on loopback |
+| credentials | 8 | uidgid, prctl's keep-caps |
+| futex and System V IPC | 25 | futex (wait, wake, wake-op, PI, robust lists), shm, semaphores |
+
+It runs after the gVisor smoke subset, in the same work directory, on `x86_64-linux-native` and
+`x86_64-linux-worker-shadow` only, with its results in `OUT/U/results-guard`; `U` prints its two
+summary lines prefixed with `gvisor guard:`. It is a second subset rather than a larger
+`smoke.txt` because the smoke subset also runs in the wine cell and is built for aarch64, and the
+guard was chosen from the Linux worker's results alone: in the wine cell it would be a different
+set, and the aarch64 build would only cost time. A guard case that stops passing is a regression
+to fix, not an expectation to add.
+
+How it was chosen (2026-12-14, commit `613f00cd`): the full gVisor run of the two cells on the CI's
+Linux runner (AMD EPYC 9754, 32 CPUs, Ubuntu 24.04, Linux 6.8) in the CI's sandbox, as its
+unprivileged user; from the cases that passed in both and that the expectation file does not
+list, a few per family, leaving out those that sleep or measure time (timerfd's periodic and
+blocking reads, clock_nanosleep's sleeps, `ppoll` and `pselect` timeouts, itimers, `vfork_test`)
+and those that cost seconds (most of `futex_test`'s concurrency cases). Case ids rather than
+`binary:*`, so a re-import adds no case unseen and cases that need root are not run. Then `U` ran
+five times there with the subset, and the subset alone three times at once with `--repeat 5`
+(fifteen runs of every case under load): no case failed or differed in either cell, so none was
+dropped. Families it does not have: `flock` and `signalfd` (their test binaries do not build
+against musl), rlimits (`rlimits_test` fails under the worker), `wait` (a batch of `wait_test`
+hangs under the worker), POSIX timers (the expectation file lists all of `timers_test` as
+failing, though some cases pass now) and itimers (most of `itimer_test` fails). What that run
+found about `wait_test`, `timers_test` and the expectation file is in `runtime/refactor/TODO.md`.
+
+Cost, measured there with a warm zig cache: the guard's run takes about 13 s of the worker
+cell and adds about 2 s to `U`'s wall time, since it runs while LTP builds for aarch64. `U`
+before and after, interleaved: 61 and 63 s, 60 and 62 s, 79 and 78 s (the machine is shared). The
+first run after the change compiles the guard's binaries once (about 45 s; `U` took 168 s).
 
 ### Nightly full matrix
 
