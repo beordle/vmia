@@ -415,7 +415,7 @@ typedef struct {
 | `tests/perf/runners.py`、`bench.py`、`README.md`；`tests/apps/apps.py`、`README.md`；`tests/migrate/run.sh` | `ELFRUN_ROOT*`、`--rootfs-upper` | 新选项 |
 | `tests/elf-runtime/suite.py:454`（`--home`）、`usb_camera.py:84`（`ELFRUN_ROOT`）、`baseline_probe.py:390`、`rosetta_smoke.sh:85`、`macos_x64_wine.py`、`claude_startup.py`、`bun_jsc.py`、`windows_audio_hotplug.py`、`windows_session_checkpoint.py`、`backends.py`、`README.md`、`THREADING.md` | macOS 的 `--rootfs DIR`、`--home`、`ELFRUN_ROOT`、Windows 的 `--mount /=` | 新选项 |
 | `tests/gui/e2e/macos_app.py`、`udev_camera.py:53`、`udev_camera_checkpoint.py:31`、`qt_quick_gpu.py:113`、`qt_quick_hotplug.py:83`、`checkpoint_sysv.py:27`（`--home`） | macOS 的 `--rootfs DIR`、`--home` | `--root`、`--mount /root=` |
-| 文字：`README.md`、`runtime/README.md`、`runtime/PERFORMANCE_HANDOFF.md`、`core/fs/indexfs.h:9`、`refactor/03-files.md`、`06-hosts.md`、`11-snapshot.md`、`18-path-resolution.md`、`90-known-defects.md` | 旧选项名 | 新选项名 |
+| 文字：`README.md`、`runtime/README.md`、`core/fs/indexfs.h:9`、`refactor/03-files.md`、`06-hosts.md`、`11-snapshot.md`、`18-path-resolution.md`、`90-known-defects.md` | 旧选项名 | 新选项名 |
 
 ## 6. 快照
 

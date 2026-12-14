@@ -1,6 +1,6 @@
 # 43. 跨宿主惰性快照恢复、COS 统一懒加载与毫秒级启动架构
 
-> 相关设计：[11-snapshot.md](11-snapshot.md)、[34-fetch.md](34-fetch.md)、[34-wasm.md](34-wasm.md)、[39-aot.md](39-aot.md)、[handoff/wasm-core-layout/README.md](handoff/wasm-core-layout/README.md)
+> 相关设计：[11-snapshot.md](11-snapshot.md)、[34-fetch.md](34-fetch.md)、[34-wasm.md](34-wasm.md)、[39-aot.md](39-aot.md)
 
 ## 1. 背景与目标
 
@@ -70,7 +70,7 @@
 ### 3.1 为什么不做原生宿主的兼容模式
 快照保存的是 guest 的逻辑虚拟地址（`MM_ARENA_PROGRAMS = 0x400000000000`，栈和 mmap 在 `0x500000000000` 下方），进程内存里存有大量指向这些 47 位地址的指针，恢复时地址不可重定位。强行把 Rosetta/Linux 压进 128 MiB 低地址窗口会破坏原生 ABI 兼容性且容易和宿主映射冲突。
 
-正确做法是**让 Wasm 侧原生承载 47 位 `core` 地址布局**（参见 [handoff/wasm-core-layout/README.md](handoff/wasm-core-layout/README.md)）。
+正确做法是**让 Wasm 侧原生承载 47 位 `core` 地址布局**（地址空间见 [34-wasm.md](34-wasm.md) 第 4 节）。
 
 ### 3.2 `GuestPaged` + 64 MiB 稀疏高地址段（已实现）
 最新 `main` 的 Wasm 内存模型是 4 GiB 平铺分页窗口（`GuestPaged`，64 KiB 块，4 KiB 软件页保护与 COW）。直接把平表扩到 47 位需要 $2^{31}$ 项（不可行）。

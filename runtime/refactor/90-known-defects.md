@@ -249,7 +249,6 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 - `windows_events_is_virtual` 名不副实：它对所有内核对象都返回真，包括宿主挂载的文件和管道（`windows/fd_events.c:92-94`）。阶段 3b 之后这个函数不再需要。
 - ~~Windows 启动器把 guest 环境、挂载、trace 和 stats 交给 worker~~：`WindowsWorkerOptions` 由 `windows_run_worker` 直接接收；挂载来源（rootfs、宿主目录句柄、交给 worker 的文件）由 `windows/mounts.c` 统一挂载并随 fork 继承。沙箱里的宿主目录挂载仍需启动器给 AppContainer SID 授权。
 - `arch/x86_64/shadow_entry.S:92-94` 有一段像草稿的注释（"Wait: … No, gs:[0x28] is state!"），整理成对最终结论的说明。
-- `PERFORMANCE_HANDOFF.md:60` 把 `build_aarch64.sh` 写成了 `build_aarch64.py`。阶段 0.6。
 - ~~native rebase 在代码里不依赖 Unicorn，但 `README.md` 和 `suite.py` 说它依赖~~：native rebase 已随原地执行一起删除（01-engines.md"退役的进度"）。
 
 ## 快照的随机数（待办，未验证）
