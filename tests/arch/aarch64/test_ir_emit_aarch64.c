@@ -1,0 +1,410 @@
+// Differential tests for runtime/arch/ir/emit_aarch64.c against ir_interp_run:
+//   - On every host: checks compilation & buffer-overflow handling.
+//   - On AArch64 hosts (macOS Apple Silicon MAP_JIT, Linux AArch64 mmap/mprotect): executes every
+//     compiled IrBlock natively and asserts byte-exact parity with ir_interp_run across guest
+//     state, guest memory, and all IrExit fields.
+
+#include "arch/aarch64/cpu_state.h"
+#include "arch/aarch64/lift.h"
+#include "arch/ir/emit_aarch64.h"
+#include "arch/ir/ir.h"
+#include "arch/ir/ir_interp.h"
+#include "check.h"
+#include "shadow_entry_stubs.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__aarch64__) || defined(__arm64__)
+#include <sys/mman.h>
+#if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
+#endif
+
+typedef struct {
+    uint64_t r[8];
+    uint64_t pc;
+    unsigned char v[32]; // two 128-bit slots
+} TestState;
+
+static uint64_t test_helper_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
+    TestState *s = (TestState *)state;
+    s->r[7] += 1;
+    return (a * 3u) ^ (b + 17u) ^ (c << 1);
+}
+
+static const IrHelper test_helper = {
+    .name = "test_helper",
+    .fn = test_helper_fn,
+    .effects = IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE,
+    .id = 0,
+    .version = 1,
+};
+
+static const IrHelper *const test_helpers[] = {&test_helper};
+
+static const IrGuest test_guest = {
+    .name = "test",
+    .state_size = sizeof(TestState),
+    .pc_offset = (uint32_t)offsetof(TestState, pc),
+    .helpers = test_helpers,
+    .helper_count = 1,
+};
+
+#if defined(__aarch64__) || defined(__arm64__)
+typedef struct {
+    unsigned char data[256];
+} TestRam;
+
+static int ram_read(void *ctx, uint64_t addr, void *out, size_t size) {
+    TestRam *ram = (TestRam *)ctx;
+    if (size > sizeof(ram->data) || addr > sizeof(ram->data) - size) return IR_FAULT_MAPERR;
+    memcpy(out, ram->data + addr, size);
+    return 0;
+}
+
+static int ram_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    TestRam *ram = (TestRam *)ctx;
+    if (size > sizeof(ram->data) || addr > sizeof(ram->data) - size) return IR_FAULT_MAPERR;
+    memcpy(ram->data + addr, in, size);
+    return 0;
+}
+
+static void *jit_page = NULL;
+static const size_t jit_page_size = 65536;
+
+static void jit_init(void) {
+#if defined(__APPLE__)
+    jit_page = mmap(NULL, jit_page_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+#else
+    jit_page = mmap(NULL, jit_page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+    CHECK(jit_page != MAP_FAILED && jit_page != NULL);
+}
+
+static void jit_fini(void) {
+    if (jit_page) munmap(jit_page, jit_page_size);
+    jit_page = NULL;
+}
+
+static void diff_block(const IrBlock *b, const void *init_state, size_t state_size, const TestRam *init_ram,
+                       int use_linear) {
+    char why[256];
+    if (ir_check(b, why, sizeof(why)) != 0) {
+        fprintf(stderr, "ir_check failed: %s\n", why);
+        CHECK(0);
+    }
+
+    // 1. Run reference interpreter
+    unsigned char *st_ref = (unsigned char *)malloc(state_size);
+    unsigned char *st_jit = (unsigned char *)malloc(state_size);
+    CHECK(st_ref != NULL && st_jit != NULL);
+    memcpy(st_ref, init_state, state_size);
+    memcpy(st_jit, init_state, state_size);
+
+    TestRam ram_ref = *init_ram;
+    TestRam ram_jit = *init_ram;
+
+    IrMemory mem_ref = {
+        .ctx = &ram_ref,
+        .delta = use_linear ? (uintptr_t)ram_ref.data : 0,
+        .limit = use_linear ? sizeof(ram_ref.data) : 0,
+        .read = ram_read,
+        .write = ram_write,
+        .paged = NULL,
+    };
+    IrMemory mem_jit = {
+        .ctx = &ram_jit,
+        .delta = use_linear ? (uintptr_t)ram_jit.data : 0,
+        .limit = use_linear ? sizeof(ram_jit.data) : 0,
+        .read = ram_read,
+        .write = ram_write,
+        .paged = NULL,
+    };
+
+    IrInterp interp;
+    ir_interp_init(&interp);
+    IrExit ex_ref, ex_jit;
+    memset(&ex_ref, 0xaa, sizeof(ex_ref));
+    memset(&ex_jit, 0x55, sizeof(ex_jit));
+    CHECK_EQ(ir_interp_run(&interp, b, st_ref, &mem_ref, &ex_ref), 0);
+    ir_interp_destroy(&interp);
+
+    // 2. Emit & run native AArch64 JIT
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(0);
+#else
+    CHECK_EQ(mprotect(jit_page, jit_page_size, PROT_READ | PROT_WRITE), 0);
+#endif
+    size_t words = 0;
+    CHECK_EQ(ir_a64_emit(b, (uint32_t *)jit_page, jit_page_size / 4, &words), 0);
+    CHECK(words > 0);
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(jit_page, words * 4);
+#else
+    CHECK_EQ(mprotect(jit_page, jit_page_size, PROT_READ | PROT_EXEC), 0);
+    __builtin___clear_cache((char *)jit_page, (char *)jit_page + words * 4);
+#endif
+
+    uint64_t *values = (uint64_t *)calloc(b->nops ? 2u * b->nops : 2u, sizeof(uint64_t));
+    CHECK(values != NULL);
+    IrA64Fn fn = (IrA64Fn)(uintptr_t)jit_page;
+    fn(st_jit, &mem_jit, &ex_jit, values);
+    free(values);
+
+    // 3. Compare state, memory, and IrExit bit-for-bit
+    CHECK_EQ(ex_jit.kind, ex_ref.kind);
+    CHECK_EQ(ex_jit.trap, ex_ref.trap);
+    CHECK_EQ(ex_jit.hint, ex_ref.hint);
+    CHECK_EQ(ex_jit.fault, ex_ref.fault);
+    CHECK_EQ(ex_jit.write, ex_ref.write);
+    CHECK_EQ(ex_jit.stack, ex_ref.stack);
+    CHECK_EQ(ex_jit.insn, ex_ref.insn);
+    CHECK_EQ(ex_jit.pc, ex_ref.pc);
+    CHECK_EQ(ex_jit.info, ex_ref.info);
+    CHECK_EQ(memcmp(st_jit, st_ref, state_size), 0);
+    CHECK_EQ(memcmp(ram_jit.data, ram_ref.data, sizeof(ram_ref.data)), 0);
+
+    free(st_ref);
+    free(st_jit);
+}
+
+static void test_diff_scalar_ops(void) {
+    static const IrType types[] = {IR_I8, IR_I16, IR_I32, IR_I64};
+    static const uint64_t vals[] = {0, 1, 7, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0x7fffffff, 0x80000000u,
+                                    UINT64_C(0x8000000000000000), UINT64_MAX};
+    TestRam ram;
+    memset(&ram, 0, sizeof(ram));
+
+    for (size_t ti = 0; ti < sizeof(types) / sizeof(types[0]); ++ti) {
+        IrType ty = types[ti];
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0x1000);
+        IrValue a = ir_get(&b, ty, (uint32_t)offsetof(TestState, r[0]));
+        IrValue bv = ir_get(&b, ty, (uint32_t)offsetof(TestState, r[1]));
+
+        IrValue v0 = ir_bin(&b, IR_ADD, a, bv);
+        v0 = ir_bin(&b, IR_SUB, v0, bv);
+        v0 = ir_bin(&b, IR_MUL, v0, a);
+        v0 = ir_bin(&b, IR_ANDN, v0, bv);
+        v0 = ir_bin(&b, IR_XOR, v0, ir_un(&b, IR_NOT, a));
+        v0 = ir_bin(&b, IR_OR, v0, ir_un(&b, IR_NEG, bv));
+        v0 = ir_bin(&b, IR_SHL, v0, bv);
+        v0 = ir_bin(&b, IR_SHR, v0, a);
+        v0 = ir_bin(&b, IR_SAR, v0, bv);
+        v0 = ir_bin(&b, IR_ROL, v0, a);
+        v0 = ir_bin(&b, IR_ROR, v0, bv);
+        IrValue v1 = ir_bin(&b, IR_UDIV, a, bv);
+        IrValue v2 = ir_bin(&b, IR_UREM, a, bv);
+        IrValue v3 = ir_bin(&b, IR_SDIV, a, bv);
+        IrValue v4 = ir_bin(&b, IR_SREM, a, bv);
+        IrValue v5 = ir_un(&b, IR_CLZ, a);
+        IrValue v6 = ir_un(&b, IR_CTZ, bv);
+
+        IrValue w0 = (ty == IR_I64) ? v0 : ir_conv(&b, IR_ZEXT, IR_I64, v0);
+        IrValue w1 = (ty == IR_I64) ? v1 : ir_conv(&b, IR_ZEXT, IR_I64, v1);
+        IrValue w2 = (ty == IR_I64) ? v2 : ir_conv(&b, IR_ZEXT, IR_I64, v2);
+        IrValue w3 = (ty == IR_I64) ? v3 : ir_conv(&b, IR_SEXT, IR_I64, v3);
+        IrValue w4 = (ty == IR_I64) ? v4 : ir_conv(&b, IR_ZEXT, IR_I64, v4);
+        IrValue w5 = (ty == IR_I64) ? v5 : ir_conv(&b, IR_ZEXT, IR_I64, v5);
+        IrValue w6 = (ty == IR_I64) ? v6 : ir_conv(&b, IR_ZEXT, IR_I64, v6);
+
+        ir_put(&b, (uint32_t)offsetof(TestState, r[2]), w0);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[3]), w1);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[4]), w2);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[5]), w3);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[6]), w4);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[7]), ir_bin(&b, IR_ADD, w5, w6));
+        ir_term_jump(&b, 0x1004);
+
+        for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); ++i) {
+            TestState st;
+            memset(&st, 0, sizeof(st));
+            st.r[0] = vals[i];
+            st.r[1] = vals[(i + 5) % (sizeof(vals) / sizeof(vals[0]))];
+            diff_block(&b, &st, sizeof(st), &ram, 1);
+            // Explicitly test div-by-zero and INT_MIN / -1
+            st.r[1] = 0;
+            diff_block(&b, &st, sizeof(st), &ram, 1);
+            st.r[1] = UINT64_MAX;
+            diff_block(&b, &st, sizeof(st), &ram, 1);
+        }
+        ir_block_destroy(&b);
+    }
+}
+
+static void test_diff_mem_calls_exits_and_fp(void) {
+    TestRam ram;
+    for (size_t i = 0; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)(i * 37u + 11u);
+
+    // 1. Memory load/store (linear + callback), atomic RMW, CMPXCHG, CALL, CALL_IF, EXIT_IF
+    IrBlock b;
+    ir_block_init(&b, &test_guest);
+    ir_begin_insn(&b, 0x2000);
+    IrValue addr = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+    IrValue cond = ir_get(&b, IR_I32, (uint32_t)offsetof(TestState, r[1]));
+    IrValue loaded = ir_load(&b, IR_I32, addr, 0);
+    IrValue bumped = ir_bin(&b, IR_ADD, loaded, ir_const(&b, IR_I32, 99));
+    ir_store(&b, addr, bumped, 0);
+    ir_begin_insn(&b, 0x2004);
+    IrValue rmw = ir_rmw(&b, IR_RMW_ADD, ir_const(&b, IR_I64, 32), ir_const(&b, IR_I64, 5), 0);
+    ir_begin_insn(&b, 0x2008);
+    IrValue cas = ir_cmpxchg(&b, ir_const(&b, IR_I64, 40), ir_const(&b, IR_I64, 0), ir_const(&b, IR_I64, 0xbeef), 0);
+    ir_begin_insn(&b, 0x200c);
+    IrValue h1 = ir_call(&b, &test_helper, IR_I64, rmw, cas, addr);
+    IrValue h2 = ir_call_if(&b, cond, &test_helper, IR_I64, h1, addr);
+    ir_put(&b, (uint32_t)offsetof(TestState, r[2]), h1);
+    ir_put(&b, (uint32_t)offsetof(TestState, r[3]), h2);
+    ir_begin_insn(&b, 0x2010);
+    ir_exit_if(&b, ir_cmp(&b, IR_EQ, cond, ir_const(&b, IR_I32, 2)), IR_TRAP_NONE, 0x9999);
+    ir_begin_insn(&b, 0x2014);
+    ir_exit_if(&b, ir_cmp(&b, IR_EQ, cond, ir_const(&b, IR_I32, 3)), IR_TRAP_DIVIDE, 0xdead);
+    ir_begin_insn(&b, 0x2018);
+    ir_term_branch(&b, cond, 0x3000, 0x4000);
+
+    for (int linear = 0; linear <= 1; ++linear) {
+        TestState st;
+        memset(&st, 0, sizeof(st));
+        st.r[0] = 16;
+        for (uint64_t c = 0; c <= 3; ++c) {
+            st.r[1] = c;
+            diff_block(&b, &st, sizeof(st), &ram, linear);
+        }
+        // Out-of-bounds fault test
+        st.r[0] = 255;
+        st.r[1] = 0;
+        diff_block(&b, &st, sizeof(st), &ram, linear);
+    }
+    ir_block_destroy(&b);
+
+    // 2. Floats (with NaN) + V128 vector ops + SYSCALL terminator
+    ir_block_init(&b, &test_guest);
+    ir_begin_insn(&b, 0x5000);
+    IrValue fa = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+    IrValue fb = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[1]));
+    IrValue fsum = ir_bin(&b, IR_FADD, fa, fb);
+    IrValue fsq = ir_un(&b, IR_FSQRT, fsum);
+    IrValue fi = ir_conv(&b, IR_FTOSI, IR_I64, fsq);
+    ir_put(&b, (uint32_t)offsetof(TestState, r[2]), fsq);
+    ir_put(&b, (uint32_t)offsetof(TestState, r[3]), fi);
+    IrValue va = ir_get(&b, IR_V128, (uint32_t)offsetof(TestState, v[0]));
+    IrValue vb = ir_get(&b, IR_V128, (uint32_t)offsetof(TestState, v[16]));
+    IrValue vc = ir_vec(&b, IR_VADD, 2, va, vb);
+    ir_put(&b, (uint32_t)offsetof(TestState, v[0]), vc);
+    IrOp msk = {.op = IR_VMOVMSK8, .ty = IR_I32, .sty = IR_V128, .a = vc, .b = IR_NONE, .c = IR_NONE};
+    ir_put(&b, (uint32_t)offsetof(TestState, r[4]), ir_conv(&b, IR_ZEXT, IR_I64, ir_emit(&b, &msk)));
+    ir_term_syscall(&b, 0x5004);
+
+    TestState st;
+    memset(&st, 0, sizeof(st));
+    double d1 = 12.25, d2 = 3.75;
+    memcpy(&st.r[0], &d1, 8);
+    memcpy(&st.r[1], &d2, 8);
+    for (size_t i = 0; i < 32; ++i) st.v[i] = (unsigned char)(i * 19u + 0x80u);
+    diff_block(&b, &st, sizeof(st), &ram, 1);
+
+    // Negative input to sqrt -> canonical positive quiet NaN
+    d1 = -10.0;
+    memcpy(&st.r[0], &d1, 8);
+    diff_block(&b, &st, sizeof(st), &ram, 1);
+    ir_block_destroy(&b);
+}
+
+static uint64_t xorshift64(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    return *s = x;
+}
+
+typedef struct {
+    uint64_t base;
+    const unsigned char *bytes;
+    size_t len;
+} ProgBuf;
+
+static size_t prog_fetch(void *ctx, uint64_t pc, unsigned char *buf, size_t max) {
+    const ProgBuf *p = (const ProgBuf *)ctx;
+    if (pc < p->base || pc >= p->base + p->len) return 0;
+    size_t off = (size_t)(pc - p->base);
+    size_t avail = p->len - off;
+    size_t n = avail < max ? avail : max;
+    memcpy(buf, p->bytes + off, n);
+    return n;
+}
+
+static void test_diff_real_lifted_aarch64(void) {
+    // Lift a real sequence of AArch64 instructions into IrBlock, optimize with ir_optimize,
+    // and differential-test ir_a64_emit vs ir_interp_run across 200 randomized register states.
+    const uint32_t prog[] = {
+        0x8b010000u, // add x0, x0, x1
+        0xcb020000u, // sub x0, x0, x2
+        0x9b037c04u, // mul x4, x0, x3
+        0xca040025u, // eor x5, x1, x4
+        0x9100a4a5u, // add x5, x5, #41
+        0xeb05001fu, // cmp x0, x5
+        0x9a84b006u, // csel x6, x0, x4, lt
+        0xd65f03c0u, // ret
+    };
+    ProgBuf pb = {0x400000, (const unsigned char *)prog, sizeof(prog)};
+    AArch64LiftSource src = {&pb, prog_fetch};
+    IrBlock b;
+    ir_block_init(&b, &aarch64_ir_guest);
+    AArch64LiftOptions opt;
+    memset(&opt, 0, sizeof(opt));
+    CHECK_EQ(aarch64_lift_block(&b, 0x400000, &src, &opt), 0);
+    ir_optimize(&b);
+
+    TestRam ram;
+    memset(&ram, 0, sizeof(ram));
+    uint64_t seed = UINT64_C(0x9e3779b97f4a7c15);
+    for (int iter = 0; iter < 200; ++iter) {
+        AArch64CpuState st;
+        memset(&st, 0, sizeof(st));
+        for (int r = 0; r < 31; ++r) st.x[r] = xorshift64(&seed);
+        st.pc = 0x400000;
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+    }
+    ir_block_destroy(&b);
+}
+#endif
+
+static void test_emit_compile_only(void) {
+    IrBlock b;
+    ir_block_init(&b, &test_guest);
+    ir_begin_insn(&b, 0x1000);
+    IrValue a = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+    IrValue c = ir_const(&b, IR_I64, 42);
+    ir_put(&b, (uint32_t)offsetof(TestState, r[1]), ir_bin(&b, IR_ADD, a, c));
+    ir_term_jump(&b, 0x1004);
+
+    uint32_t code[256];
+    size_t words = 0;
+    CHECK_EQ(ir_a64_emit(&b, code, 256, &words), 0);
+    CHECK(words > 0 && words <= 256);
+
+    // Tiny buffer must fail cleanly with -1
+    uint32_t tiny[4];
+    CHECK_EQ(ir_a64_emit(&b, tiny, 4, &words), -1);
+    ir_block_destroy(&b);
+}
+
+int main(void) {
+    test_emit_compile_only();
+#if defined(__aarch64__) || defined(__arm64__)
+    jit_init();
+    test_diff_scalar_ops();
+    test_diff_mem_calls_exits_and_fp();
+    test_diff_real_lifted_aarch64();
+    jit_fini();
+#endif
+    return check_result();
+}

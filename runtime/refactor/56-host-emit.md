@@ -22,12 +22,19 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
 - `runtime/arch/emit/aarch64_asm.h`：覆盖整数 ALU、立即数构造（`mov_imm32`/`mov_imm64`）、位运算与移位、乘除（`mul`/`madd`/`msub`/`smulh`/`umulh`/`udiv`/`sdiv`）、位段与扩展、条件选择（`csel`/`csinc`/`cset`）、GPR 访存（无符号偏移、符号扩展、寄存器偏移、`stp`/`ldp`）、标量 IEEE-754 浮点运算与类型转换、屏障（`dmb ish`）以及 `B`/`BL`/`B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ` 前向与后向标签回填。
 - 错误处理：`A64Buf` 记录 `overflow`（缓冲区满）和 `error`（立即数或跳转位移越界），调用方只需在发射结束后检查 `a64_ok(&buf)`。
 
-## 3. 验证与尚未完成项
+## 3. M2 已实现内容（`IrBlock → AArch64` 原生 JIT）
 
-- **已验证**：`tests/arch/aarch64/test_aarch64_asm.c`（随 `tests/arch/run.sh aarch64` 自动运行）：
-  - 在任意宿主上逐位校验编码字与标签回填/越界检测；
-  - 在 AArch64 宿主（macOS Apple Silicon `MAP_JIT`、Linux AArch64 `mmap`/`mprotect`）上实机执行动态生成的整数算术、循环回填、C helper `BLR` 回调、访存与浮点函数。
+- `runtime/arch/ir/emit_aarch64.{h,c}`（`sources.txt` 中独立节 `[ir-emit-aarch64]`）：
+  - 入口签名 `void fn(void *state, const IrMemory *mem, IrExit *exit, uint64_t *values)`，固定 callee-saved 寄存器 `x19..x24` 分别缓存 `state`、`mem`、`exit`、`values`、`mem->delta` 与线性直通区上限 `mem->limit`。
+  - 所有高频标量操作（`CONST`/`GET`/`PUT`、整数 ALU、位运算、移位/旋转、`CLZ`/`CTZ`/`BSWAP`、`UMULH`/`SMULH`、`UDIV`/`UREM`/`SDIV`/`SREM`、有符号/无符号比较、`SELECT`、`ZEXT`/`SEXT`/`TRUNC`、线性直通区快速 `LOAD`/`STORE`、`CALL`/`CALL_IF`、`EXIT_IF`）全部通过 `aarch64_asm.h` 直接生成 AArch64 机器码。
+  - 复杂操作（`V128` 向量、128 位除法、原子 RMW/CMPXCHG、`LOAD_STATE`/`STORE_STATE`、规范化 NaN 浮点以及慢路径/分页访存）通过 `ir_a64_helper_op` 复用 `ir_ops.h` 语义，保证第一版即 100% 覆盖全部 `IrOpcode` 且与 `ir_interp` 逐位一致。
+
+## 4. 验证与尚未完成项
+
+- **已验证**：
+  - `tests/arch/aarch64/test_aarch64_asm.c`（M1）：任意宿主逐位校验编码字与越界检测 + AArch64 宿主实机 JIT 执行；
+  - `tests/arch/aarch64/test_ir_emit_aarch64.c`（M2）：在任意宿主验证 `ir_a64_emit` 编译输出与错误检查；在 AArch64 宿主上把随机/手工构造的 `IrBlock` 及真实抬升的 AArch64 指令块在 `ir_a64_emit` 与 `ir_interp_run` 之间逐位差分对拍（寄存器状态、内存、以及 `IrExit` 全部字段）。
 - **尚未完成**：
-  - M2：`arch/ir/emit_aarch64.c`（`IrBlock → AArch64` 跨架构 ELF JIT）；
+  - M2 后续：接入跨架构块缓存与 `engine/ir_jit/` 运行循环（脱离 Rosetta 在 Apple Silicon 直接跑 x86-64 ELF）；
   - M3：`engine/wasm_jit/`（原生 WASM 单遍基线 JIT）；
   - M4：`arch/emit/x86_64_asm.h` 及对应的 x86-64 后端。

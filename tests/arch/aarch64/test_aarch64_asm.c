@@ -462,5 +462,5 @@ int main(void) {
     test_live_bits_shifts_and_branches();
     test_live_mem_and_fp();
 #endif
-    return 0;
+    return check_result();
 }
