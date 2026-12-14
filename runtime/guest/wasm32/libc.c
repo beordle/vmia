@@ -572,10 +572,13 @@ int ftruncate(int fd, off_t length) {
     return (int)sys_ret(vmia_syscall(NR_FTRUNCATE, fd, length, 0, 0, 0, 0));
 }
 int fcntl(int fd, int cmd, ...) {
-    va_list ap;
-    va_start(ap, cmd);
-    int64_t arg = va_arg(ap, intptr_t);
-    va_end(ap);
+    int64_t arg = 0;
+    if (cmd != F_GETFD && cmd != F_GETFL && cmd != 9 /* F_GETOWN */) {
+        va_list ap;
+        va_start(ap, cmd);
+        arg = va_arg(ap, intptr_t);
+        va_end(ap);
+    }
     return (int)sys_ret(vmia_syscall(NR_FCNTL, fd, cmd, arg, 0, 0, 0));
 }
 int ioctl(int fd, unsigned long request, ...) {
@@ -616,8 +619,19 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
         memset(buf, 0, length);
         return buf;
     }
-    ssize_t n = pread(fd, buf, length, offset);
-    if (n >= 0 && (size_t)n < length) memset((unsigned char *)buf + n, 0, length - (size_t)n);
+    size_t got = 0;
+    while (got < length) {
+        ssize_t n = pread(fd, (unsigned char *)buf + got, length - got, offset + (off_t)got);
+        if (n < 0) {
+            int saved = errno;
+            free(buf);
+            errno = saved;
+            return MAP_FAILED;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    if (got < length) memset((unsigned char *)buf + got, 0, length - got);
     if (flags & MAP_SHARED) {
         for (size_t i = 0; i < 32; ++i) {
             if (!g_shm_maps[i].addr) {
@@ -751,12 +765,17 @@ ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
     return r;
 }
 
+typedef struct {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+} vmia_linux_timespec64_t;
+
 int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
-    struct timespec ts;
-    struct timespec *tsp = NULL;
+    vmia_linux_timespec64_t ts = {0, 0};
+    vmia_linux_timespec64_t *tsp = NULL;
     if (timeout >= 0) {
         ts.tv_sec = timeout / 1000;
-        ts.tv_nsec = (timeout % 1000) * 1000000L;
+        ts.tv_nsec = (int64_t)(timeout % 1000) * 1000000LL;
         tsp = &ts;
     }
     return (int)sys_ret(vmia_syscall(NR_PPOLL, (int64_t)(uintptr_t)fds, (int64_t)nfds,
@@ -870,7 +889,10 @@ off_t lseek(int fd, off_t offset, int whence) {
 }
 int dup(int oldfd) { return (int)sys_ret(vmia_syscall(NR_DUP, oldfd, 0, 0, 0, 0, 0)); }
 int dup2(int oldfd, int newfd) {
-    if (oldfd == newfd) return newfd;
+    if (oldfd == newfd) {
+        if (fcntl(oldfd, F_GETFL) < 0) { errno = EBADF; return -1; }
+        return newfd;
+    }
     return (int)sys_ret(vmia_syscall(NR_DUP3, oldfd, newfd, 0, 0, 0, 0));
 }
 typedef struct {
@@ -1005,7 +1027,13 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
     else if ((uintptr_t)clk_id == (uintptr_t)&_CLOCK_MONOTONIC) linux_clk = 1;
     else if ((uintptr_t)clk_id == (uintptr_t)&_CLOCK_PROCESS_CPUTIME_ID) linux_clk = 2;
     else if ((uintptr_t)clk_id == (uintptr_t)&_CLOCK_THREAD_CPUTIME_ID) linux_clk = 3;
-    return (int)sys_ret(vmia_syscall(NR_CLOCK_GETTIME, linux_clk, (int64_t)(uintptr_t)tp, 0, 0, 0, 0));
+    vmia_linux_timespec64_t kts = {0, 0};
+    int r = (int)sys_ret(vmia_syscall(NR_CLOCK_GETTIME, linux_clk, (int64_t)(uintptr_t)&kts, 0, 0, 0, 0));
+    if (r == 0 && tp) {
+        tp->tv_sec = kts.tv_sec;
+        tp->tv_nsec = (long)kts.tv_nsec;
+    }
+    return r;
 }
 time_t time(time_t *tloc) {
     struct timespec ts = {0, 0};
@@ -1029,7 +1057,16 @@ clock_t times(struct tms *buf) {
     return c;
 }
 int nanosleep(const struct timespec *req, struct timespec *rem) {
-    return (int)sys_ret(vmia_syscall(NR_NANOSLEEP, (int64_t)(uintptr_t)req, (int64_t)(uintptr_t)rem, 0, 0, 0, 0));
+    if (!req) { errno = EFAULT; return -1; }
+    vmia_linux_timespec64_t kreq = { req->tv_sec, (int64_t)req->tv_nsec };
+    vmia_linux_timespec64_t krem = { 0, 0 };
+    int r = (int)sys_ret(vmia_syscall(NR_NANOSLEEP, (int64_t)(uintptr_t)&kreq,
+                                      rem ? (int64_t)(uintptr_t)&krem : 0, 0, 0, 0, 0));
+    if (r < 0 && errno == EINTR && rem) {
+        rem->tv_sec = krem.tv_sec;
+        rem->tv_nsec = (long)krem.tv_nsec;
+    }
+    return r;
 }
 int sched_yield(void) {
     return (int)sys_ret(vmia_syscall(NR_SCHED_YIELD, 0, 0, 0, 0, 0, 0));
@@ -1257,12 +1294,21 @@ int feof(FILE *fp) { return fp ? fp->eof : 0; }
 int ferror(FILE *fp) { return fp ? fp->err : 0; }
 int fflush(FILE *fp) { (void)fp; return 0; }
 
-FILE *fopen(const char *path, const char *mode) {
+static int vmia_parse_fopen_mode(const char *mode, int *out_flags) {
+    if (!mode || !mode[0]) { errno = EINVAL; return -1; }
     int flags = 0;
     if (mode[0] == 'r') flags = strchr(mode, '+') ? O_RDWR : O_RDONLY;
     else if (mode[0] == 'w') flags = (strchr(mode, '+') ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
     else if (mode[0] == 'a') flags = (strchr(mode, '+') ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
-    else return NULL;
+    else { errno = EINVAL; return -1; }
+    *out_flags = flags;
+    return 0;
+}
+
+FILE *fopen(const char *path, const char *mode) {
+    if (!path) { errno = EINVAL; return NULL; }
+    int flags = 0;
+    if (vmia_parse_fopen_mode(mode, &flags) != 0) return NULL;
     int fd = open(path, flags, 0644);
     if (fd < 0) return NULL;
     FILE *fp = (FILE *)malloc(sizeof(FILE));
@@ -1282,14 +1328,12 @@ FILE *fdopen(int fd, const char *mode) {
 
 FILE *freopen(const char *path, const char *mode, FILE *stream) {
     if (!stream) return fopen(path, mode);
-    close(stream->fd);
+    if (!path) { errno = EINVAL; return NULL; }
     int flags = 0;
-    if (mode[0] == 'r') flags = strchr(mode, '+') ? O_RDWR : O_RDONLY;
-    else if (mode[0] == 'w') flags = (strchr(mode, '+') ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
-    else if (mode[0] == 'a') flags = (strchr(mode, '+') ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
-    else return NULL;
+    if (vmia_parse_fopen_mode(mode, &flags) != 0) return NULL;
+    close(stream->fd);
     int fd = open(path, flags, 0644);
-    if (fd < 0) return NULL;
+    if (fd < 0) { stream->fd = -1; return NULL; }
     stream->fd = fd; stream->eof = 0; stream->err = 0; stream->unget_c = -1;
     return stream;
 }
@@ -1332,16 +1376,15 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *fp) {
 size_t __fwritex(const unsigned char *s, size_t l, FILE *f) { return fwrite(s, 1, l, f); }
 
 int fseek(FILE *fp, long offset, int whence) {
-    if (!fp) return -1;
-    fp->eof = 0;
-    fp->unget_c = -1;
-    return lseek(fp->fd, (off_t)offset, whence) < 0 ? -1 : 0;
+    return fseeko(fp, (off_t)offset, whence);
 }
 int fseeko(FILE *fp, off_t offset, int whence) {
-    if (!fp) return -1;
+    if (!fp) { errno = EINVAL; return -1; }
+    if (whence == SEEK_CUR && fp->unget_c >= 0) offset -= 1;
+    if (lseek(fp->fd, offset, whence) < 0) return -1;
     fp->eof = 0;
     fp->unget_c = -1;
-    return lseek(fp->fd, offset, whence) < 0 ? -1 : 0;
+    return 0;
 }
 long ftell(FILE *fp) {
     if (!fp) return -1L;
@@ -2173,9 +2216,15 @@ int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struc
     if (exceptfds) FD_ZERO(exceptfds);
     int ready = 0;
     for (nfds_t i = 0; i < count; ++i) {
-        if (readfds && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) { FD_SET(pfds[i].fd, readfds); ++ready; }
-        if (writefds && (pfds[i].revents & (POLLOUT | POLLERR))) { FD_SET(pfds[i].fd, writefds); ++ready; }
-        if (exceptfds && (pfds[i].revents & POLLPRI)) { FD_SET(pfds[i].fd, exceptfds); ++ready; }
+        if (readfds && (pfds[i].events & POLLIN) && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+            FD_SET(pfds[i].fd, readfds); ++ready;
+        }
+        if (writefds && (pfds[i].events & POLLOUT) && (pfds[i].revents & (POLLOUT | POLLERR))) {
+            FD_SET(pfds[i].fd, writefds); ++ready;
+        }
+        if (exceptfds && (pfds[i].events & POLLPRI) && (pfds[i].revents & POLLPRI)) {
+            FD_SET(pfds[i].fd, exceptfds); ++ready;
+        }
     }
     if (pfds != stack_pfds) free(pfds);
     return ready;
@@ -2264,7 +2313,48 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
     return (int)sys_ret(vmia_syscall(NR_EXECVE, (int64_t)(uintptr_t)path, (int64_t)(uintptr_t)argv, (int64_t)(uintptr_t)envp, 0, 0, 0));
 }
 int execv(const char *path, char *const argv[]) { return execve(path, argv, __environ); }
-int execvp(const char *file, char *const argv[]) { return execve(file, argv, __environ); }
+static char *vmia_lookup_env(const char *name) {
+    if (!name || !__environ) return NULL;
+    size_t len = strlen(name);
+    for (size_t i = 0; __environ[i]; ++i) {
+        if (strncmp(__environ[i], name, len) == 0 && __environ[i][len] == '=') {
+            return __environ[i] + len + 1;
+        }
+    }
+    return NULL;
+}
+
+int execvp(const char *file, char *const argv[]) {
+    if (!file || !*file) { errno = ENOENT; return -1; }
+    if (strchr(file, '/')) return execve(file, argv, __environ);
+    const char *path_env = vmia_lookup_env("PATH");
+    if (!path_env || !*path_env) path_env = "/usr/local/bin:/usr/bin:/bin";
+    size_t flen = strlen(file);
+    int last_err = ENOENT;
+    const char *p = path_env;
+    char cand[4096];
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+        if (dlen == 0) {
+            if (flen < sizeof(cand)) {
+                memcpy(cand, file, flen + 1);
+                execve(cand, argv, __environ);
+                if (errno != ENOENT && errno != ENOTDIR) last_err = errno;
+            }
+        } else if (dlen + 1 + flen < sizeof(cand)) {
+            memcpy(cand, p, dlen);
+            cand[dlen] = '/';
+            memcpy(cand + dlen + 1, file, flen + 1);
+            execve(cand, argv, __environ);
+            if (errno != ENOENT && errno != ENOTDIR) last_err = errno;
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    errno = last_err;
+    return -1;
+}
 
 ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
     ssize_t total = 0;
@@ -2717,14 +2807,7 @@ static void vmia_init_environ(void) {
 }
 
 char *(getenv)(const char *name) {
-    if (!name || !__environ) return NULL;
-    size_t len = strlen(name);
-    for (size_t i = 0; __environ[i]; ++i) {
-        if (strncmp(__environ[i], name, len) == 0 && __environ[i][len] == '=') {
-            return __environ[i] + len + 1;
-        }
-    }
-    return NULL;
+    return vmia_lookup_env(name);
 }
 
 extern int main(int argc, char **argv);

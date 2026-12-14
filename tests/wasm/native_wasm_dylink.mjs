@@ -336,6 +336,9 @@ fs.writeFileSync(path.join(srcDir, 'main_libc_stress.c'), `
 #include <fnmatch.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
 
@@ -497,6 +500,38 @@ int main(void) {
     if (ne != 1 || !(out_ev[0].events & EPOLLIN) || out_ev[0].data.u64 != 0x123456789abcdef0ULL) return 44;
     char srx[8] = {0};
     if (recvfrom(sv[1], srx, sizeof(srx), 0, NULL, NULL) != 4 || strcmp(srx, "ping") != 0) return 45;
+
+    // 10. Round 7 regressions: fseek(SEEK_CUR) after ungetc, select() unrequested fd_set, dup2(bad,bad), mmap(bad_fd), fopen(NULL)/freopen(bad_mode)
+    FILE *fp2 = fopen("/etc/greeting.txt", "r");
+    if (!fp2) return 46;
+    int c0 = fgetc(fp2);
+    if (c0 == EOF || ungetc(c0, fp2) != c0) return 47;
+    if (fseek(fp2, 0, SEEK_CUR) != 0) return 48;
+    if (fgetc(fp2) != c0) return 49; // must re-read c0, NOT skip a byte!
+    errno = 0;
+    if (freopen("/etc/greeting.txt", "badmode", fp2) != NULL || errno != EINVAL) return 50;
+    // fp2 must still be open because freopen failed before closing
+    if (fgetc(fp2) == EOF) return 51;
+    fclose(fp2);
+    errno = 0;
+    if (fopen(NULL, "r") != NULL || errno != EINVAL) return 52;
+
+    errno = 0;
+    if (dup2(999, 999) != -1 || errno != EBADF) return 53;
+    if (fcntl(sv[0], F_GETFL) < 0) return 54;
+
+    errno = 0;
+    if (mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, 999, 0) != MAP_FAILED || errno != EBADF) return 55;
+
+    fd_set rfds, wfds;
+    FD_ZERO(&rfds); FD_ZERO(&wfds);
+    FD_SET(sv[1], &rfds); // sv[1] has no data
+    FD_SET(sv[0], &wfds); // sv[0] is writable ONLY (not in rfds)
+    struct timeval tv = {0, 10000};
+    int maxfd = (sv[0] > sv[1] ? sv[0] : sv[1]) + 1;
+    if (select(maxfd, &rfds, &wfds, NULL, &tv) < 1) return 56;
+    if (FD_ISSET(sv[0], &rfds) || !FD_ISSET(sv[0], &wfds)) return 57;
+
     close(ep); close(sv[0]); close(sv[1]);
 
     printf("LIBC_STRESS_OK\\n");

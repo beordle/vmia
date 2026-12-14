@@ -673,9 +673,14 @@ export class Vmia {
           this.#nativeWasmSyncRange(proc, guestMem, a1, Number(retVal) * 16, false);
         }
         return true;
-      case 29: { // ioctl (sync Linux _IOC_SIZE(req) bytes when pointer arg is non-zero)
+      case 29: { // ioctl (Linux _IOC_SIZE(req) + legacy TTY/socket ioctls whose size bits are 0)
         const req = Number(a1) >>> 0;
-        const size = (req >>> 16) & 0x3fff;
+        let size = (req >>> 16) & 0x3fff;
+        if (size === 0) {
+          if (req === 0x5401 || req === 0x5402 || req === 0x5403 || req === 0x5404) size = 60; // TCGETS/TCSETS*
+          else if (req === 0x5413 || req === 0x5414) size = 8; // TIOCGWINSZ/TIOCSWINSZ
+          else if (req === 0x541b || req === 0x5421 || req === 0x540f || req === 0x5410) size = 4; // FIONREAD/FIONBIO/TIOCGPGRP/TIOCSPGRP
+        }
         if (a2 && size > 0) this.#nativeWasmSyncRange(proc, guestMem, a2, size, toKernel);
         return true;
       }
