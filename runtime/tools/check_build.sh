@@ -47,6 +47,14 @@
 # X  read-only IR reuse (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
+# J  static analysis (tools/static_analysis.sh; refactor/53-static-analysis.md): the Clang Static
+#    Analyzer (clang --analyze, with unix.Malloc, security.insecureAPI and alpha checkers) and
+#    clang-tidy (the checks of .clang-tidy) over every unit of the Linux x86-64 worker and of the
+#    core and command line unit tests, through the shared cache of objects; fails on any finding,
+#    printing each, and on a unit that does not compile for them. runtime/third_party/ is not
+#    analysed. Skipped, saying which, without clang (CLANG, default clang-18) or clang-tidy
+#    (CLANG_TIDY, default clang-tidy-18). Not in the development level: a cold run analyses every
+#    unit (about an hour on four CPUs); the changes to C paths choose it.
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
 #    programs), tools/globals.txt says whose each of its writable globals is
 #    (tools/check_globals.sh), and gdb and lldb debug guests through --debug gdb=PORT
@@ -173,7 +181,7 @@ set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 quick=ABCDEGHIVWXLR
-full=ABCDEGHIVWXLKSNMRU
+full=ABCDEGHIVWXLKJSNMRU
 
 # What a changed path makes the default level check: the first pattern that matches it decides,
 # "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
@@ -289,30 +297,37 @@ tests/elf-runtime/fixtures/tcp_timestamp.c I
 tests/elf-runtime/*                 -
 tests/perf/*                        -
 tests/apps/*                        -
-runtime/cli/command.*               E
+runtime/cli/command.*               EJ
 runtime/cli/embed.*                 VH
-runtime/cli/*                       BCDGLR
+runtime/cli/*                       BCDGJLR
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
 runtime/tools/wine_share.sh         S
 runtime/tools/check_layout.sh       A
+runtime/tools/static_analysis.sh    J
+runtime/tools/static_analysis_known.txt J
+.clang-tidy                         J
 runtime/tools/layout_*              A
-runtime/core/snapshot/*             *M
-runtime/core/*                      *
-runtime/abi/*                       *
-runtime/arch/*.h                    *
-runtime/arch/x86_64/*               CLRVX
+runtime/core/snapshot/*             *JM
+runtime/core/*                      *J
+runtime/abi/*                       *J
+runtime/arch/*.h                    *J
+runtime/arch/x86_64/*               CJLRVX
+runtime/arch/ir/*                   *J
 runtime/arch/aarch64/*              BDGIX
-runtime/engine/*.h                  *
+runtime/engine/*.h                  *J
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
 runtime/host/nommu/paged_space.*    V
-runtime/engine/*                    CLR
-runtime/host/linux/leak_check.*     ALK
-runtime/host/common/offline_net.*   ABEGLRVH
-runtime/host/common/handoff.h       ABEGLRW
-runtime/host/posix/*                ABEGLR
-runtime/host/linux/*                AELR
+runtime/engine/*                    CJLR
+runtime/host/linux/leak_check.*     AJLK
+runtime/host/common/offline_net.*   ABEGJLRVH
+runtime/host/common/handoff.h       ABEGJLRW
+runtime/host/common/*               *J
+runtime/host/gles/*                 *J
+runtime/host/vulkan/*               *J
+runtime/host/posix/*                ABEGJLR
+runtime/host/linux/*                AEJLR
 runtime/host/darwin/hv_aarch64*      BGI
 runtime/host/darwin/gpu_*           BGI
 runtime/host/darwin/instance_shared.* BGI
@@ -355,7 +370,7 @@ tests/wisp/*                        V
 tests/web/*                         H
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
-runtime/worker/linux_*              LR
+runtime/worker/linux_*              JLR
 runtime/tools/build_linux.sh        LR
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
@@ -377,7 +392,9 @@ tests/ios/strcmp.c                  G
 tests/ios/loops.c                   G
 runtime/tools/build_macos.sh                    BGI
 runtime/tools/build_macos_rosetta.sh      G
-runtime/display/*                   B
+runtime/display/*                   BJ
+tests/core/*.c                      EJX
+tests/core/*.h                      EJX
 tests/core/*                        EX
 tests/android/accounting.c          I
 tests/android/xtables.c             I
@@ -393,6 +410,7 @@ tests/android/cold_boot.py          I
 tests/android/boot_perf.py          I
 tests/android/test_cold_boot.py     I
 tests/android/*                     L
+tests/cli/*.c                       EJ
 tests/cli/*                         E
 tests/flaky/*                       ELXU
 tests/arch/*                        X
@@ -971,6 +989,26 @@ check_K() {
             fail K "leaks in the Linux worker"
         fi
     fi
+}
+
+check_J() {
+    status=0
+    sh "$runtime/tools/static_analysis.sh" "$out/J" >"$out/J.log" 2>&1 || status=$?
+    case $status in
+        0)
+            sed -n 's/^static analysis: \([0-9]* units\)/    \1/p' "$out/J.log"
+            pass J
+            ;;
+        77) skip J "$(sed -n 's/^static analysis: skipped, //p' "$out/J.log" | head -n 1)" ;;
+        1)
+            sed 's/^/    /' "$out/J.log" | head -n 80
+            fail J "static analysis findings (tools/static_analysis.sh; refactor/53-static-analysis.md)"
+            ;;
+        *)
+            sed 's/^/    /' "$out/J.log" | tail -n 40
+            fail J "static analysis did not run (tools/static_analysis.sh)"
+            ;;
+    esac
 }
 
 check_S() {
@@ -1848,8 +1886,8 @@ report_stage() {
 }
 
 started=$(now)
-run_stage A B G C D V E W X
-report_stage A B G C D V E W X
+run_stage A B G C D V E W X J
+report_stage A B G C D V E W X J
 run_stage L K S N M H
 report_stage L K S N M H
 run_stage R I Z Q
