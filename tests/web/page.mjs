@@ -701,6 +701,13 @@ async function elfCases(page) {
 const WEBGPU = ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan',
                 '--use-vulkan=swiftshader', '--use-webgpu-adapter=swiftshader'];
 
+// The banner as the page shows it.
+const bannerOf = page => page.evaluate(() => {
+  const intro = document.getElementById('intro');
+  return {shown: Boolean(intro && !intro.hidden && intro.offsetHeight), text: intro?.textContent ?? '',
+          link: intro?.querySelector('a')?.href ?? ''};
+});
+
 // The shell's cases, in a page of `url` (isolated or not: `mode`).
 async function shellCases(browser, url, mode) {
   const shell = await openShell(browser, url, mode);
@@ -710,16 +717,20 @@ async function shellCases(browser, url, mode) {
   if (isolated === (mode === 'isolated')) ok(`${mode}: crossOriginIsolated ${isolated}`);
   else failed(`${mode}: crossOriginIsolated`, `${isolated}`);
   await expectOutput(page, `${mode}: ls / | wc -l`, 'ls / | wc -l', '17');
+  // Push Back is there with ?push= alone.
+  const pushHidden = await page.evaluate(() => document.getElementById('pushBackBtn')?.hidden);
+  if (pushHidden === !url.includes('push=')) ok(`${mode}: Push Back ${pushHidden ? 'hidden without' : 'shown with'} ?push=`);
+  else failed(`${mode}: Push Back`, `hidden: ${pushHidden}`);
   if (mode === 'isolated') {
-    // The banner: one sentence, what to try, the repository.
-    const banner = await page.evaluate(() => {
-      const intro = document.getElementById('intro');
-      return {shown: Boolean(intro && !intro.hidden && intro.offsetHeight), text: intro?.textContent ?? '',
-              link: intro?.querySelector('a')?.href ?? ''};
-    });
-    if (banner.shown && /Run something, then Save/.test(banner.text) && /^https:\/\/github\.com\//.test(banner.link))
-      ok(`banner (${banner.link})`);
+    // The banner: one sentence, what to try; no repository, as this site's site.json names none
+    // (the ticketed page's names one: below).
+    const banner = await bannerOf(page);
+    if (banner.shown && /Run something, then Save/.test(banner.text) && !banner.link) ok('banner, no repository named: no link');
     else failed('banner', JSON.stringify(banner));
+    // The hint names both installers.
+    const hint = await page.evaluate(() => document.getElementById('hint')?.textContent ?? '');
+    if (/curl -fsSL \S+install\.sh \| sh/.test(hint) && /irm \S+install\.ps1 \| iex/.test(hint)) ok('hint: curl and PowerShell');
+    else failed('hint', JSON.stringify(hint));
     await expectOutput(page, 'printf %.3f', "printf '%.3f\\n' 3.14159", '3.142');
     await expectOutput(page, 'tty', 'tty', '/dev/pts/0');
     // ^C interrupts the foreground job and the prompt comes back at once.
@@ -795,7 +806,8 @@ try {
   const relayLog = [];
   ticketRelay = await startRelay({port: 0, ticketSecret: readFileSync(secretFile, 'utf8'), allow: ['127.0.0.1'],
                                         map: {'web.test': '127.0.0.1'}, log: text => relayLog.push(text)});
-  writeFileSync(siteFile, JSON.stringify({wisp: ticketRelay.url, ticket: '/ticket'}));
+  const repo = 'https://github.com/example/vmia';
+  writeFileSync(siteFile, JSON.stringify({wisp: ticketRelay.url, ticket: '/ticket', repo}));
   const ticketed = await startServer(['--no-isolation', '--ticket-secret-file', secretFile, '--site-json', siteFile]);
   servers.push(ticketed.child);
   const served = (await fetch(plain.url)).headers.get('content-security-policy') ?? '';
@@ -840,6 +852,9 @@ try {
       if (fourth) {
         await expectOutput(fourth.page, 'wisp: the site\'s relay with a ticket', `wget -q -O- http://web.test:${web.address().port}/ticketed`,
                            'hello from /ticketed');
+        const banner = await bannerOf(fourth.page);
+        if (banner.shown && banner.link === repo) ok(`banner: the site's repository (${banner.link})`);
+        else failed('banner: the site\'s repository', JSON.stringify(banner));
         await fourth.context.close();
       }
       if (engine === 'chromium') {

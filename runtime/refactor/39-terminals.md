@@ -100,7 +100,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 
 | 文件 | 是什么 |
 | --- | --- |
-| `runtime/embed/web/index.html`、`page.mjs` | 主线程：顶上一条横幅（一句话、"Run something, then Save."、仓库的链接：`page.mjs` 的 `REPO_URL`，公开的仓库名还没定，现在是占位的），终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
+| `runtime/embed/web/index.html`、`page.mjs` | 主线程：顶上一条横幅（一句话、"Run something, then Save."、仓库的链接：`site.json` 的 `repo`，`build_web.sh --repo https://...` 写的；没有给时横幅上没有链接，不再是占位的 `https://github.com/OWNER/vmia`；横幅一开始就显示，例子的按钮接在它后面，链接等读到 `site.json` 再插到提示之后，不让横幅等 `site.json`，否则例子先到时横幅还藏着，按钮就丢了，check H 的 examples 会报），终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
 | `runtime/embed/web/worker.mjs` | 专用 Web Worker：取 `vmia.wasm` 和 `rootfs.pack`（显示进度），经 `vmia.mjs` 运行 `vmia run -t -w /root rootfs /bin/sh -l`。vmia 不在主线程上跑，guest 再忙页面也不卡。开始前装上预先翻译的代码（发布的映像和页面以前做的），运行中把解释器跑过的块交给翻译器（[39-aot.md](39-aot.md) 第 10 节）；`?aot=off` 全部解释 |
 | `runtime/embed/web/translator.mjs` | 嵌套的 Web Worker，自己一个 `vmia.wasm` 实例，用里面的翻译器把解释器跑过的块翻译成模块，存下、发回（39-aot 第 10.2 节） |
 | `runtime/embed/web/store.mjs` | IndexedDB 里的存放：模块和页面做的映像，按翻译器的摘要和内容的摘要（39-aot 第 10.3 节） |
@@ -110,7 +110,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 | `tests/web/` | 检查 H：headless Chromium（Playwright，机器上有才跑） |
 | `runtime/embed/web/cloudflare/` | 放到 Cloudflare 上（6.3）：`deploy.sh WEB_DIR [DOMAIN]`，Worker `site.mjs` 从 R2 桶 `vmia-web` 服务这个静态目录 |
 
-vmia 自己的消息（stderr，不经 guest 的终端）在 worker 里给每个换行补上回车（`worker.mjs` 的 `crlf`），否则下一行（提示符）从上一行的末尾那一列开始。Push Back（只在 `?push=URL` 时有这个按钮）和 Save 被拒绝后按钮重新可用，按键回到终端。保存和载入见 6.5。
+vmia 自己的消息（stderr，不经 guest 的终端）在 worker 里给每个换行补上回车（`worker.mjs` 的 `crlf`），否则下一行（提示符）从上一行的末尾那一列开始。Push Back（只在 `?push=URL` 时有这个按钮；`index.html` 里它一开始就是 `hidden`，以前要等 `site.json` 取回来才藏起来，加载时会闪一下）和 Save 被拒绝后按钮重新可用，按键回到终端。保存和载入见 6.5。
 
 页面现在不需要跨源隔离：模块是单线程的 M:1，不用 `SharedArrayBuffer`。两种都测（检查 H）。
 
@@ -219,6 +219,10 @@ WebKit 上找到并修了的（都是我们的）：WebKit 在 IndexedDB 里存�
   一次把构建目录下一个子目录的 `.build`（编译产物）也传了上去，公开可读。现在桶里只有这次构建的文件，
   没变的不传（AOT 模块的名字是内容哈希，换翻译器才会重传）。
 
+现在的构建：`build_web.sh --wisp wss://proxy.wisp.me/ --wisp-ticket /ticket --repo https://github.com/OWNER/REPO ROOTFS OUT`
+（仓库名由运营者定），部署：`deploy.sh OUT play.wisp.me snap.wisp.me`。检查 H：横幅在没有 `repo` 的站点上没有链接，在
+`site.json` 有 `repo` 的页面上链接到它；栏下一行有 curl 和 PowerShell 两行；没有 `?push=` 时 Push Back 藏着。
+
 2026-12-08 部署在 `https://wisp.me/`：headless Chromium（经本容器的代理）3.1 秒出提示符
 （含下载约 17 MiB），`cat /etc/alpine-release` 是 3.21.3，`ls / | wc -l` 是 17，`crossOriginIsolated`
 是 false。这时页面还是解释器（AOT 进页面是另一步，39-aot.md）。
@@ -252,7 +256,7 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 
 ### 6.5 保存和载入
 
-页面的栏上：**Share link**（6.7 节）、**Download file**（下面说的 Save：拍下正在跑的会话，下载成 `session.vmia-snap`，会话接着跑）、**Download & stop**（下面的 Save & stop：拍完不再跑，同 `vmia snapshot --exit`）、**Load…**（选一个文件，或把文件拖到页面上）。栏下一行写着怎样在本机接着跑：`curl -fsSL https://HOST/install.sh | sh`，然后 `vmia restore session.vmia-snap`。
+页面的栏上：**Share link**（6.7 节）、**Download file**（下面说的 Save：拍下正在跑的会话，下载成 `session.vmia-snap`，会话接着跑）、**Download & stop**（下面的 Save & stop：拍完不再跑，同 `vmia snapshot --exit`）、**Load…**（选一个文件，或把文件拖到页面上）。栏下一行写着怎样在本机接着跑：Linux 和 macOS `curl -fsSL https://HOST/install.sh | sh`，Windows（PowerShell）`irm https://HOST/install.ps1 | iex`，然后 `vmia restore session.vmia-snap`。
 
 - **Save** 和原生的 `vmia snapshot` 写同一种快照（`snapshotAsync`，`vmia.wasm` 的 `vmia_snapshot_take`）。拍不了时状态栏写 core 的原因（"vmia: no snapshot: …"），会话接着跑，按键回到终端。快照在模块的内存里做成，再一段一段（4 MiB）交给一个 `Blob`（`Vmia.snapshotBlob`；线程版的共享内存先逐段复制），JavaScript 里没有整份的副本；页面用 `blob:` 链接下载它。页面给 vmia `--root-source` 自己的 `rootfs.pack` 的绝对 URL，所以原生的 `vmia restore` 不给 `--root` 也找得到根（11-snapshot.md "根从哪里来"）。
 - **Load** 先问一句（有会话在跑时），然后起一个新的 worker：`vmia restore --root rootfs`，快照从文件里按恢复要读的地方读（worker 里的 `FileReaderSync`，不先把整个文件读进 JavaScript），恢复是 eager 的，之后不再读它。快照是页面的，或者原生 vmia 拍的，只要 CPU 基线允许：页面的翻译器没有 AVX 和 PCLMULQDQ，所以 `--cpu x86-64-v2` 的能载入，默认基线（`x86-64-v3-crypto`）的不能，页面写 core 的原因（"the guest cannot run on this CPU: … pclmulqdq"）。根是另一种（宿主目录）时再试一次 `--remap /`，用页面的 `rootfs.pack` 按路径找文件，状态栏说明。载入失败时原因写在终端上（红字）和状态栏里，不会留下空白的终端；不是快照的文件说 "… is not a vmia snapshot"。用管道而不是终端拍下的程序载入后，页面自己回显、换行（和 `?restore=` 一样）。
