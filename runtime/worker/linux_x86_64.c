@@ -2051,26 +2051,11 @@ static const char *linux_peer_prepare(void *opaque, KernelSnapshotSave *save, Mm
     return NULL;
 }
 
-// The Linux worker has no writable host temporary directory. A private
-// anonymous file can be streamed to the broker without opening a pathname.
-static FILE *linux_peer_stream(void) {
-    int fd = memfd_create("vmia-peer-snapshot", MFD_CLOEXEC);
-    if (fd < 0) return NULL;
-    FILE *stream = fdopen(fd, "w+b");
-    if (!stream) {
-        int error = errno;
-        close(fd);
-        errno = error;
-    }
-    return stream;
-}
-
 static void *linux_peer_checkpoint_main(void *arg) {
     WorkerProcess *self = arg;
     const PosixSnapshotPeerOps ops = {
         .after_freeze = linux_peer_after_freeze,
         .prepare = linux_peer_prepare,
-        .open_stream = linux_peer_stream,
     };
     posix_snapshot_peer_serve(&self->process, &ops, self);
     return NULL;
