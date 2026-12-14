@@ -426,7 +426,7 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
         }
         if (!waiting) {
             kernel_blocker_init(&blocker);
-            kernel_wake_watch(instance->wake, &watch, &locks->changed);
+            kernel_wake_watch_call(instance->wake, &watch, &locks->changed);
             kernel_wq_add(&watch.queue, &waiter);
             waiting = 1;
             continue;

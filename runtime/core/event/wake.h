@@ -76,6 +76,7 @@ typedef struct KernelWakeWatch {
     KernelWakePoint *point;
     _Atomic uint32_t in_seen, out_seen; // what the point's counts were when last fanned out
     KernelWaiterQueue queue;
+    uint8_t call; // kernel_wake_watch_call's: one call's, on the stack of the thread making it
 } KernelWakeWatch;
 
 // The host's default provider (host/linux/host_wake.c and host/win32/wake.c).
@@ -123,8 +124,11 @@ typedef struct {
 void kernel_wake_init(KernelWake *wake, KernelWakeArea *area, KernelProcessTable *table, const KernelWakeHost *host,
                       void *context);
 // In a fork child that the host's fork copied the parent's memory into: forgets the parent's
-// doorbell and relay (threads do not survive fork) and takes its own at its first arm. Safe when
-// a thread of the parent held the lock at the fork.
+// doorbell and relay (threads do not survive fork) and takes its own at its first arm, and the
+// watches of calls (kernel_wake_watch_call) that the parent's other threads were making: they are
+// on those threads' stacks, which the child's C library may give to its next thread (glibc's does),
+// whose own watch would then be linked to itself. Safe when a thread of the parent held the lock at
+// the fork.
 void kernel_wake_forked(KernelWake *wake);
 // At single-threaded startup only, after the process table replaces the initial
 // PID. Keep the already running relay and all watcher bits on their original slot.
@@ -178,6 +182,9 @@ void kernel_wake_service_arm(KernelWake *wake, int enabled);
 // Starts and ends watching `point` (its queue is where this process's waiters sleep).
 void kernel_wake_watch(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint *point);
 void kernel_wake_unwatch(KernelWake *wake, KernelWakeWatch *watch);
+// The same for a watch that lives no longer than one call of the calling thread, on its stack (or in
+// what the call alone frees): a fork child, which has only the thread that forked, has none of them.
+void kernel_wake_watch_call(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint *point);
 // For temporary watches on a long-lived point with no independent subscriptions.
 // Disarm this process only when the last watch of that point is removed.
 void kernel_wake_unwatch_and_disarm(KernelWake *wake, KernelWakeWatch *watch);

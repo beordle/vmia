@@ -4300,7 +4300,7 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
     KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_OUT};
     KernelWakePoint *space = &instance->events->channel_space;
     KernelWakeWatch watch;
-    kernel_wake_watch(instance->wake, &watch, space);
+    kernel_wake_watch_call(instance->wake, &watch, space);
     kernel_wq_add(&watch.queue, &waiter);
     for (;;) {
         kernel_blocker_reset(&blocker);
