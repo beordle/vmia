@@ -347,7 +347,10 @@ static void *sbrk_wasm(size_t need) {
         g_brk_end = g_brk + (pages << 16);
     }
     if (need > g_brk_end - g_brk) {
-        size_t extra = ((need - (g_brk_end - g_brk)) + 65535u) >> 16;
+        uintptr_t cur_top = (uintptr_t)__builtin_wasm_memory_size(0) << 16;
+        size_t avail = (cur_top == g_brk_end) ? (size_t)(g_brk_end - g_brk) : 0;
+        size_t deficit = need - avail;
+        size_t extra = (deficit + 65535u) >> 16;
         if (extra < 4) extra = 4;
         long prev = __builtin_wasm_memory_grow(0, extra);
         if (prev < 0) return NULL;
@@ -357,6 +360,12 @@ static void *sbrk_wasm(size_t need) {
         } else {
             g_brk = base;
             g_brk_end = base + (extra << 16);
+            if (need > (size_t)(g_brk_end - g_brk)) {
+                size_t more = ((need - (size_t)(g_brk_end - g_brk)) + 65535u) >> 16;
+                long prev2 = __builtin_wasm_memory_grow(0, more);
+                if (prev2 < 0) return NULL;
+                g_brk_end += (more << 16);
+            }
         }
     }
     void *p = (void *)g_brk;
@@ -1079,7 +1088,7 @@ long sysconf(int name) {
 
 // ---- Standard POSIX pthread runtime (for real _LIBCPP_HAS_THREADS=1 libc++ and upstream TBB) ----
 static void *g_tls_vals[128];
-static unsigned int g_tls_next_key = 0;
+static uint64_t g_tls_used[2];
 
 uintptr_t pthread_self(void) { return 1; }
 int pthread_equal(uintptr_t a, uintptr_t b) { return a == b; }
@@ -1108,13 +1117,21 @@ int pthread_once(int *once, void (*fn)(void)) {
 }
 int pthread_key_create(unsigned int *key, void (*dtor)(void *)) {
     (void)dtor;
-    if (!key || g_tls_next_key >= 128) return EAGAIN;
-    *key = g_tls_next_key++;
-    g_tls_vals[*key] = NULL;
-    return 0;
+    if (!key) return EINVAL;
+    for (unsigned int k = 0; k < 128; ++k) {
+        if ((g_tls_used[k >> 6] & (1ULL << (k & 63))) == 0) {
+            g_tls_used[k >> 6] |= (1ULL << (k & 63));
+            g_tls_vals[k] = NULL;
+            *key = k;
+            return 0;
+        }
+    }
+    return EAGAIN;
 }
 int pthread_key_delete(unsigned int key) {
-    if (key < 128) g_tls_vals[key] = NULL;
+    if (key >= 128) return EINVAL;
+    g_tls_used[key >> 6] &= ~(1ULL << (key & 63));
+    g_tls_vals[key] = NULL;
     return 0;
 }
 void *pthread_getspecific(unsigned int key) {
@@ -1347,6 +1364,7 @@ int fclose(FILE *fp) {
 
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *fp) {
     if (!size || !nmemb || !fp) return 0;
+    if (nmemb > ((size_t)-1) / size) { fp->err = 1; errno = EOVERFLOW; return 0; }
     size_t want = size * nmemb, got = 0;
     unsigned char *dst = (unsigned char *)ptr;
     if (fp->unget_c >= 0 && got < want) {
@@ -1364,6 +1382,7 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *fp) {
 
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *fp) {
     if (!size || !nmemb || !fp) return 0;
+    if (nmemb > ((size_t)-1) / size) { fp->err = 1; errno = EOVERFLOW; return 0; }
     size_t want = size * nmemb, sent = 0;
     const unsigned char *src = (const unsigned char *)ptr;
     while (sent < want) {
@@ -1953,11 +1972,17 @@ const char *gai_strerror(int errcode) {
 
 int getaddrinfo(const char *node, const char *service,
                 const struct addrinfo *hints, struct addrinfo **res) {
-    (void)hints;
     if (!res) return EAI_FAIL;
     *res = NULL;
+    if (hints && hints->ai_family != AF_UNSPEC && hints->ai_family != AF_INET) {
+        return EAI_FAMILY;
+    }
     struct in_addr a;
-    if (!node || strcmp(node, "localhost") == 0) {
+    if (!node) {
+        a.s_addr = (hints && (hints->ai_flags & AI_PASSIVE))
+            ? htonl(INADDR_ANY)
+            : htonl(INADDR_LOOPBACK);
+    } else if (strcmp(node, "localhost") == 0) {
         a.s_addr = htonl(INADDR_LOOPBACK);
     } else if (inet_pton(AF_INET, node, &a) != 1) {
         return EAI_NONAME;
@@ -1971,7 +1996,9 @@ int getaddrinfo(const char *node, const char *service,
     sa->sin_port = htons((uint16_t)port);
     sa->sin_addr = a;
     ai->ai_family = AF_INET;
-    ai->ai_socktype = SOCK_STREAM;
+    ai->ai_socktype = (hints && hints->ai_socktype) ? hints->ai_socktype : SOCK_STREAM;
+    ai->ai_protocol = (hints && hints->ai_protocol) ? hints->ai_protocol
+                    : (ai->ai_socktype == SOCK_DGRAM ? IPPROTO_UDP : IPPROTO_TCP);
     ai->ai_addrlen = sizeof(*sa);
     ai->ai_addr = (struct sockaddr *)sa;
     *res = ai;
@@ -2720,8 +2747,17 @@ struct mntent *getmntent(FILE *stream) {
     return getmntent_r(stream, &m, buf, (int)sizeof(buf));
 }
 char *hasmntopt(const struct mntent *mnt, const char *opt) {
-    if (!mnt || !mnt->mnt_opts || !opt) return NULL;
-    return strstr(mnt->mnt_opts, opt);
+    if (!mnt || !mnt->mnt_opts || !opt || !*opt) return NULL;
+    size_t olen = strlen(opt);
+    const char *p = mnt->mnt_opts;
+    while (*p) {
+        if (strncmp(p, opt, olen) == 0 && (p[olen] == '\0' || p[olen] == ',' || p[olen] == '=')) {
+            return (char *)p;
+        }
+        while (*p && *p != ',') ++p;
+        if (*p == ',') ++p;
+    }
+    return NULL;
 }
 
 // ---- Dynamic linking (dlopen / dlsym / dlclose / dlerror) --------------------------------------

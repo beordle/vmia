@@ -1153,6 +1153,9 @@ export class Vmia {
     const memBytes = dv.getUint32(16, true);
     const rawLen = dv.getUint32(20, true);
     const pageCount = dv.getUint32(24, true);
+    if (28 + rawLen > buf.length || 28 + rawLen + pageCount * 65540 > buf.length) {
+      throw new Error('native wasm snapshot truncated');
+    }
     let at = 28;
     const rawBytes = buf.slice(at, at + rawLen);
     at += rawLen;
@@ -1160,6 +1163,9 @@ export class Vmia {
     for (let i = 0; i < pageCount; ++i) {
       const idx = dv.getUint32(at, true);
       at += 4;
+      if ((idx + 1) * 65536 > memBytes) {
+        throw new Error(`native wasm snapshot page ${idx} out of range`);
+      }
       const data = buf.subarray(at, at + 65536);
       at += 65536;
       pages.push({idx, data});
@@ -2446,10 +2452,19 @@ export class Vmia {
     if (this.#started) throw new Error('vmia: one instance per module');
     this.#started = true;
     this.#nativeLdPaths = [];
-    for (let i = 0; i < args.length; i++) {
+    const optWithVal = new Set([
+      '--root', '--upper', '-v', '-w', '--name', '--user', '--cpu',
+      '--engine', '--egress', '-p', '--tty-size', '--debug',
+    ]);
+    for (let i = (args[0] === 'run' || args[0] === 'exec') ? 1 : 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--') break;
+      if (!a.startsWith('-')) break; // stop at guest program path
       let kv = null;
-      if (args[i] === '-e' && i + 1 < args.length) kv = args[++i];
-      else if (args[i].startsWith('-e=')) kv = args[i].slice(3);
+      if (a === '-e' && i + 1 < args.length) kv = args[++i];
+      else if (a.startsWith('-e=')) kv = a.slice(3);
+      else if (a === '--serial') { i += 2; continue; }
+      else if (optWithVal.has(a)) { i += 1; continue; }
       if (kv && kv.startsWith('LD_LIBRARY_PATH=')) {
         this.#nativeLdPaths.push(...kv.slice('LD_LIBRARY_PATH='.length).split(':').filter(Boolean));
       }

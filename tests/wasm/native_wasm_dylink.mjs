@@ -342,6 +342,10 @@ fs.writeFileSync(path.join(srcDir, 'main_libc_stress.c'), `
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
+#include <mntent.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <pthread.h>
 
 static int cmp_int(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
@@ -535,6 +539,30 @@ int main(void) {
 
     close(ep); close(sv[0]); close(sv[1]);
 
+    // 11. Round 11 regressions: hasmntopt exact option boundaries, getaddrinfo hints/AI_PASSIVE
+    struct mntent me = {0};
+    me.mnt_opts = "errors=remount-ro,noatime,rw";
+    if (hasmntopt(&me, "ro") != NULL) return 58;
+    if (!hasmntopt(&me, "errors") || !hasmntopt(&me, "noatime") || !hasmntopt(&me, "rw")) return 59;
+    struct addrinfo hints = {0}, *ai = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_PASSIVE;
+    if (getaddrinfo(NULL, "8080", &hints, &ai) != 0 || !ai) return 60;
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)ai->ai_addr;
+    if (ai->ai_socktype != SOCK_DGRAM || ai->ai_protocol != IPPROTO_UDP ||
+        sin->sin_addr.s_addr != htonl(INADDR_ANY) || ntohs(sin->sin_port) != 8080) return 61;
+    freeaddrinfo(ai);
+
+    // 12. Round 12 regression: pthread_key_create/delete slot reuse (>128 cycles)
+    for (int i = 0; i < 200; ++i) {
+        pthread_key_t k = 0;
+        if (pthread_key_create(&k, NULL) != 0) return 62;
+        if (pthread_setspecific(k, (void *)(uintptr_t)(i + 1)) != 0) return 63;
+        if (pthread_getspecific(k) != (void *)(uintptr_t)(i + 1)) return 64;
+        if (pthread_key_delete(k) != 0) return 65;
+    }
+
     printf("LIBC_STRESS_OK\\n");
     return 0;
 }
@@ -559,11 +587,21 @@ int cyc_b_fn(int x) { return cyc_a_leaf(x) * 2 + g_cyc_b_ctor_val; }
 `);
 fs.writeFileSync(path.join(srcDir, 'main_cyclic.c'), `
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <dlfcn.h>
 typedef int (*fn_t)(int);
 int main(void) {
+    // Trigger sbrk_wasm discontiguous growth: malloc -> dlopen (memory.grow) -> malloc(300KB)
+    void *p1 = malloc(1024);
+    if (!p1) return 10;
     void *h = dlopen("libcyc_a.so", RTLD_NOW | RTLD_GLOBAL);
     if (!h) { fprintf(stderr, "cyclic dlopen failed: %s\\n", dlerror()); return 1; }
+    void *p2 = malloc(300000);
+    if (!p2) return 11;
+    memset(p2, 0x5a, 300000);
+    if (((unsigned char *)p2)[299999] != 0x5a) return 12;
+    free(p2); free(p1);
     fn_t f = (fn_t)dlsym(h, "cyc_a_entry");
     if (!f) return 2;
     printf("CYCLIC:%d\\n", f(5)); // ((5 + 10) * 2) + 1 = 31
