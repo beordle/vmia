@@ -96,6 +96,10 @@ enum {
     SNAPSHOT_DARWIN_BACKINGS = 31,
     // Required, even for cold pages. u64 guest address, byte offset in pinned root, length.
     SNAPSHOT_PACK_PAGES = 32,
+    // Optional: where the content of the mount before it can be had again (KernelFsSnapshot.source):
+    // string prefix, string url. A restore ignores it; `vmia restore` without --root fetches a root
+    // pack from it (refactor/11-snapshot.md, "根从哪里来").
+    SNAPSHOT_ROOT_SOURCE = 33,
     // Section 14 is the first record in a session envelope, or the System V
     // namespace inside a process image, which always starts with SNAPSHOT_HEADER.
     SNAPSHOT_SYSV_IPC = 14,

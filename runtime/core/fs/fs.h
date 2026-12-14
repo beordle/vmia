@@ -56,6 +56,10 @@ typedef struct {
     // its files are the runtime's and are not saved. A restore whose instance has no such device
     // goes on without it; one that has it must have it of the same kind here.
     int supplied;
+    // Where its content can be had again, when that is known: the URL a rootfs pack was fetched
+    // from or is published at (KernelImageFs.source_url), or "". A snapshot records it beside the
+    // mount (SNAPSHOT_ROOT_SOURCE) so that `vmia restore` can find a root it was not given.
+    char source[1024];
 } KernelFsSnapshot;
 
 // `fs` is the file system instance given at mount time. `path` is relative to `dir`, has no

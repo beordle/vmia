@@ -117,6 +117,10 @@ typedef struct KernelImageFs {
     _Atomic size_t page_slots;
     int has_snapshot_identity;
     char snapshot_identity[65];
+    // Where this image can be fetched again (RunSpec.root_url, or the URL --root named), or NULL:
+    // recorded in a snapshot with the image's digest (KernelFsSnapshot.source). Set by the host
+    // after kernel_imagefs_init; the string outlives the file system.
+    const char *source_url;
 } KernelImageFs;
 
 // One builder per image. With the identity already pinned, lookups may run

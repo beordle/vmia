@@ -986,6 +986,7 @@ cli/trace.c
 cli/preflight.c
 cli/install.c
 cli/oci.c
+cli/restore_root.c
 
 # The command line of an embedded `vmia` (vmia.wasm): entry points an embedder calls, not main.
 [cli-embed]

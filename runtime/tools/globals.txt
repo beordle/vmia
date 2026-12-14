@@ -16,6 +16,8 @@ cli/main.c command host  the command line this host process was started with
 cli/main.c environment host  where the default environment is, which vmia shell's RunSpec points into
 cli/main.c log host  vmia run -d: the instance's log, which its RunSpec points to
 cli/main.c name host  vmia run -d: the name made for an instance started without --name
+cli/restore_root.c pack host  vmia restore without --root: the pack's path, which its RunSpec points to
+cli/restore_root.c url host  vmia restore without --root: where the pack came from, which its RunSpec points to
 core/fd/file_io.c none host  the byte of an empty write
 core/fd/file_lock.c table host  the flock and OFD locks of this host process's descriptions, which the guest processes it runs share as Linux's share one table
 core/fd/files.c resolve_spares host  spare path resolutions, a cache

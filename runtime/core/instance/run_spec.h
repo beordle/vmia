@@ -67,6 +67,10 @@ typedef struct {
     // (instance_path_kind) before it checks the specification.
     RunMount root;
     const char *image; // root_kind RUN_ROOT_IMAGE
+    // Where the root's pack can be fetched again (--root-source URL, http:// or https://; by default
+    // the URL --root names), or NULL: a snapshot records it beside the pack's digest, so that
+    // `vmia restore` without --root finds the root (cli/restore_root.h, refactor/11-snapshot.md).
+    const char *root_source;
     // A host directory that takes what the guest changes of the root, under an overlay
     // (core/fs/root.h), or NULL. Then the root itself is never written, :ro or not. A pack without
     // it keeps the changes in memory, unless :ro, which is the pack alone.
