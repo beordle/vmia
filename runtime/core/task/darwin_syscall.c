@@ -1356,6 +1356,11 @@ static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memor
     if (guest_copy_in(memory, args[1], &request, sizeof(request))) return -LINUX_EFAULT;
     if (request.count != BITMAP_COUNT || request.reserved || !(request.common & DARWIN_CMN_RETURNED_ATTRS))
         return -LINUX_EINVAL;
+    // Only return bulk entries when every requested attribute is supported; otherwise
+    // return ENOTSUP so callers (e.g. fts_read / ls -la) fall back to getdirentries64 + stat
+    // instead of parsing partial records with missing stat/file attributes.
+    if ((request.common & ~supported) || request.volume || request.directory || request.file || request.fork)
+        return -LINUX_EOPNOTSUPP;
     size_t capacity = (size_t)args[3];
     if (!capacity || args[2] > UINT64_MAX - capacity) return -LINUX_EINVAL;
     GuestFileDescription *file = guest_fd_acquire(task->process->files->table, (int)args[0]);
