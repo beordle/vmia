@@ -25,6 +25,12 @@ runs:
       run: |
         grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 'Model name' || :
         grep -m1 -E '^(flags|Features)' /proc/cpuinfo
+        # Five levels of page tables (Linux lists la57 only when it enabled them): the native user
+        # address space then ends at 2^56 less a page, not 2^47 (tests/linux/smoke.c,
+        # user_space_end; tests/arch/x86_64/test_ir_diff.c). And the page size, which an AArch64
+        # kernel may set to 16 or 64 KiB.
+        if grep -m1 '^flags' /proc/cpuinfo | grep -qw la57; then echo 'la57: yes'; else echo 'la57: no'; fi
+        echo "page size: $(getconf PAGESIZE)"
         echo "$(nproc) CPUs, $(uname -srm)"
     - name: Tools
       shell: bash
