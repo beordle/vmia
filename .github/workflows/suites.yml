@@ -41,6 +41,10 @@ on:
         description: The application matrix (check T, tests/apps), against the committed references
         type: boolean
         default: false
+      fuzz_seconds:
+        description: How long check F fuzzes each harness, in seconds (empty for its default, 30)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -57,7 +61,8 @@ jobs:
   linux:
     if: inputs.linux
     # Layout, core/gles unit tests (gcc/clang/ASan/TSan), cross-host builds, Linux guest checks with
-    # LeakSanitizer (K), and Node live wasm and wasm-mt (worker_threads); or the letters asked for.
+    # LeakSanitizer and UndefinedBehaviorSanitizer (K), the parsers' fuzzers (F), and Node live wasm
+    # and wasm-mt (worker_threads); or the letters asked for.
     runs-on: [self-hosted, Linux, X64, vmia]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,6 +91,14 @@ jobs:
           mkdir -m 755 "$RUNNER_TEMP/alpine"
           tar -xzpf "$archive" -C "$RUNNER_TEMP/alpine"
           echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
+      # A longer fuzzing campaign than check F's default (runtime/refactor/54-fuzzing.md, section 6).
+      - name: Fuzzing time
+        if: inputs.fuzz_seconds != ''
+        env:
+          SECONDS_EACH: ${{ inputs.fuzz_seconds }}
+        run: |
+          case $SECONDS_EACH in ''|*[!0-9]*) echo "fuzz_seconds: a number of seconds, not '$SECONDS_EACH'" >&2; exit 2 ;; esac
+          echo "FUZZ_SECONDS=$SECONDS_EACH" >> "$GITHUB_ENV"
       # One budget of compilations for the machine: moon runs MOON_CONCURRENCY tasks at once and
       # each build BUILD_JOBS compilations (runtime/tools/objects.sh), so that their product is the
       # CPU count. Unsplit, every one of a dozen tasks took the CPU count, and zig failed a unit
@@ -309,7 +322,8 @@ jobs:
           retention-days: 3
           overwrite: true
       # A running guest carried between hosts (tests/migrate/across.py): frozen here by the Linux
-      # vmia and by vmia.wasm, restored by each, then by the Windows vmia (windows), whose own
+      # vmia and by vmia.wasm (its default x86-64-v2, and x86-64-v3-crypto), each host with its
+      # default baseline, restored by each, then by the Windows vmia (windows), whose own
       # snapshot goes back to both (migrate-return).
       - name: Migration between Linux and WebAssembly; freeze for Windows
         run: |
@@ -317,11 +331,11 @@ jobs:
           export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
           a="$RUNNER_TEMP/across"
           sh tests/migrate/across_stage.sh "$a" --no-windows
-          for host in linux wasm; do
-            runner="$a/linux/vmia"; [ "$host" = wasm ] && runner="$a/wasm/vmia.wasm"
+          for host in linux wasm wasm-v3; do
+            runner="$a/linux/vmia"; [ "$host" = linux ] || runner="$a/wasm/vmia.wasm"
             python3 tests/migrate/across.py freeze "$host" "$runner" "$a/counter.pack" "$a/snaps"
           done
-          for from in linux wasm; do
+          for from in linux wasm wasm-v3; do
             python3 tests/migrate/across.py restore linux "$a/linux/vmia" "$a/counter.pack" "$a/snaps" "$from"
             python3 tests/migrate/across.py restore wasm "$a/wasm/vmia.wasm" "$a/counter.pack" "$a/snaps" "$from"
           done
@@ -376,7 +390,7 @@ jobs:
           $vmia = Join-Path $env:RUNNER_TEMP 'windows-stage\vmia-engine-test.exe'
           $pack = Join-Path $a 'counter.pack'
           $snaps = Join-Path $a 'snaps'
-          foreach ($from in 'linux', 'wasm') {
+          foreach ($from in 'linux', 'wasm', 'wasm-v3') {
             python tests/migrate/across.py restore windows $vmia $pack $snaps $from
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

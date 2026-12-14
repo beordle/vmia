@@ -231,7 +231,7 @@ jobs:
           git remote add origin "https://github.com/$GITHUB_REPOSITORY"
           # Only the files publish rewrites; runs/ grows and is never read here.
           git sparse-checkout set --no-cone /latest.tsv /index.tsv /BASELINE.md /MATRIX.md
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if git fetch -q --depth 1 --filter=blob:none origin results; then
               git checkout -q -B results FETCH_HEAD
             else

@@ -236,7 +236,7 @@ static uint64_t read_tsc(void *ctx) {
 
 // ---- Registers & thread lifecycle ---------------------------------------------------------------
 
-static void save_regs(Esp32Thread *t) { nommu_x86_save_regs(&t->s, t->xsave, &t->regs); }
+static void save_regs(Esp32Thread *t) { nommu_x86_save_regs(&t->s, t->xsave, sizeof t->xsave, &t->regs); }
 static void load_regs(Esp32Thread *t) { nommu_x86_load_regs(&t->s, &t->regs); }
 
 static KernelInprocessChild child_of(Esp32Process *self) {
@@ -1117,7 +1117,7 @@ static int esp32_finish_member_cb(void *host, unsigned index, uint32_t pid, int 
 
     for (size_t i = 0; i < ctx->threads.count; ++i) {
         Esp32Thread *t = ctx->threads.threads[i].thread;
-        int dec_err = x86_cpu_state_restore(&t->s, &t->regs, t->xsave, &worker.env, &guest_abi_x86_64,
+        int dec_err = x86_cpu_state_restore(&t->s, &t->regs, t->xsave, sizeof t->xsave, &worker.env, &guest_abi_x86_64,
                                             ctx->threads.threads[i].regs, ctx->threads.threads[i].regs_size,
                                             t->s.fs_base, ctx->threads.threads[i].gs_base);
         if (dec_err) {

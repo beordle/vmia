@@ -207,6 +207,7 @@ Everything here is compiled only: nothing of the shared `vmia` has run on a Mac 
 | ~~`__ulock` 唤醒在 `host/darwin/host_wake.c` 和 `host/darwin/instance_shared.c` 各有一份~~ | 已消除：`host_wake.c` 随 Rosetta worker 的家族信箱一起删除 | |
 | macOS x86-64 worker（Rosetta）只用 zig 编译、链接过（check G），没有在 Mac 上运行 | `worker/darwin_x86_64.c`、`host/darwin/shadow_x86_64.c` | 在 Mac 上跑 `macos-rosetta` 的基线 |
 | 通用 vmia 的 arm64 slice 把 x86-64 guest 交给自己的 x86_64 slice（Rosetta）只编译过：交接（`posix_spawn` 的 `POSIX_SPAWN_SETEXEC` 加 `setbinpref`）、拼接后各 slice 的签名能否被 macOS 接受、zig 链接的 x86-64 Mach-O 能否被 dyld 装载、没装 Rosetta 时的提示，都没在 Mac 上运行；Intel Mac 上原生运行 x86_64 slice 是新的宿主声明，只由 GitHub 托管的 `macos-15-intel`、`macos-26-intel` runner 检查；Rosetta 上模拟的 XSAVE 家族和 FXSAVE 保存路径只在 Linux 上强制跑过（06-hosts.md 第 6.4.7 节） | `host/darwin/launch.c` 的 `hand_over`、`host/darwin/slice.h`、`host/darwin/rosetta_cpu.c`、`engine/shadow/x86_64_system.c` | 看 `suites.yml` 的 `macos-cross`（`macos-15`、`macos-26`、`macos-15-intel`、`macos-26-intel`）第一次的结果 |
+| macOS 上恢复浏览器页面的快照（`page.snap`：`vmia.wasm` 在 Node 里取的计数 shell，`--root rootfs.pack`，`x86-64-v2`）很慢：b7adcfea 的 CI 里 `macos-26` 用了 159 秒、`macos-15-intel` 228 秒（都接着数到了 60），`macos-15`、`macos-26-intel` 超过 `macos_cross.sh` 的 120 秒被 SIGALRM 结束；同一个快照在 Linux 上恢复 5.6 秒，Linux vmia 取的 `linux.snap`（同样的进程结构：shell 加正在 `sleep 0.1` 的子进程，`--trace=proc` 两者一致）在这些 Mac 上 12–17 秒。不只 Intel，原因未知：两者的差别只剩根（pack 对目录）、CPU 基线（v2 对 v3-crypto）和数据本身 | `tests/release/macos_cross.sh` 的 `restore_from` | 下一次 macOS CI 给出每行输出的时间（停在开头还是每个 tick 都慢）、过 100 秒仍在跑时各 vmia 进程的 `ps`（CPU 占用）和 `sample` 的栈 |
 
 ## macOS x86-64 worker（Rosetta）并入实例后
 
@@ -547,6 +548,16 @@ Linux 在这台机器上启用了五级页表（`/proc/cpuinfo` 有 `la57`），
 | --- | --- | --- |
 | shadow 引擎原生执行 guest 的指令，五级主机上 guest 访问 57 位内规范、48 位内不规范的地址得到 `SEGV_MAPERR`（带地址），四级主机和解释器上是 `SI_KERNEL` 的 #GP/#SS；快照迁移前后同一程序看到的信号不同 | `engine/shadow/x86_64.c` 的故障路径（把这种缺页改报成 #GP/#SS） | 单独修 |
 | CPUID 0x80000008 的线性地址位数照搬主机（五级主机上是 57），与 guest 的四级地址空间不符 | `abi/cpu_model.c` 的 `default` 分支 | 单独修：具名基线给 48 |
+
+### Linux ARM64 (GitHub hosted runner `ubuntu-24.04-arm`, Neoverse-N2, 4 KiB pages, 2026-12-14)
+
+The first run of the `arm64` jobs (53-merge-queue.md section 6.3). Test faults (an x86-64 program or
+x86-64 machine code assumed) were fixed there; these two are vmia's:
+
+| Problem | Where | Status |
+| --- | --- | --- |
+| The Linux AArch64 worker ended with `SIGBUS` running Alpine aarch64's busybox from a directory root (`alpine-release`, `alpine-sh` of `tests/linux/aarch64.sh`); from a pack, whose files are copied rather than mapped, it ran. The AArch64 guest's pages are 16 KiB (`abi/aarch64`, `guest_abi_check_host_page`) and the host's 4 KiB: a file mapping of the guest page that holds a file's end maps host pages wholly past it, where the host faults; the loader's zeroing of a bss on that page (`map_segments` in `core/task/image.c`), or the guest's read, met it | `host/linux/memory.c` `host_map`, `window_memory.c` `map_piece` | Fixed, not yet run on an AArch64 host: `linux_memory_zero_tail` maps those host pages as anonymous zeros, as Linux with 16 KiB pages shows them; pages past that guest page stay the file's and fault, as Linux's do. In a shared mapping the zeros are the process's own. Windows ARM64's host (4 KiB pages, the same 16 KiB guest) has the same shape and is not fixed (never run) |
+| `guest_window(host)` (check X): in 3 to 4 of 1500 cases a window mode, a store-exclusive (`stlxr w`, `stlxp w`) in the window failed where the same case without the window succeeded, in all three attempts; qemu-aarch64 never shows it | `arch/aarch64/shadow_emit.c` (the window's exclusives), `tests/arch/aarch64/guest_window.c` | Open. A real core may lose the exclusive monitor at any time (an interrupt, the hypervisor), so the test now runs such a case again up to eight times (`compare_case_again`). If it still fails on that runner, the window loses the monitor every time for those forms: a defect to find (what the window emits between the load-exclusive and the store, or where) |
 
 ### Wine 下的 32 位 Windows 应用（Linux worker，QQ 音乐）
 

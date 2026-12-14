@@ -8,7 +8,7 @@
 #   moon run vmia:live-wasm-mt-node  # vmia-mt.wasm in Node worker_threads (nproc>1 + fork+exec + 4-thread M:N)
 #   moon run vmia:live-macos         # macOS arm64 (shadow + hv + migrate) + Rosetta (full local suite)
 #   moon run vmia:live-cross-migrate # bidirectional Linux (QEMU) <-> macOS arm64/Rosetta snapshot/restore
-#   moon run vmia:ci-linux           # GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + wasm/wasm-mt)
+#   moon run vmia:ci-linux           # GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + fuzzing + wasm/wasm-mt)
 #   moon run vmia:ci-macos           # GitHub Actions macOS CI suite (headless shadow/rosetta + wasm/wasm-mt)
 #   moon run vmia:ci-wine            # the Windows worker under wine (S, N, M), locally; CI runs it natively
 #   moon run vmia:ci-go              # GitHub Actions Go preemption & stress suite (U)
@@ -174,6 +174,16 @@ tasks:
       set -eu
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
       LEAK_CC="${LEAK_CC:-clang-18}" sh runtime/tools/check_build.sh --only K "$VMIA_MOON_OUT/leaks"
+    options:
+      os: 'linux'
+      cache: false
+
+  # The parsers of what others send under libFuzzer (check F; runtime/refactor/54-fuzzing.md):
+  # FUZZ_SECONDS each (30 by default). A long campaign: FUZZ_SECONDS=3600 sh tests/fuzz/run.sh OUT.
+  check-linux-fuzz:
+    script: |
+      set -eu
+      FUZZ_CC="${FUZZ_CC:-clang-18}" sh runtime/tools/check_build.sh --only F "$VMIA_MOON_OUT/fuzz"
     options:
       os: 'linux'
       cache: false
@@ -1373,7 +1383,7 @@ tasks:
   ci-linux:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'check-linux-quick', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan', 'check-linux-leak', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
+    deps: ['check-quick', 'check-linux-quick', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan', 'check-linux-leak', 'check-linux-fuzz', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
 
   ci-macos:
     command: 'true'
