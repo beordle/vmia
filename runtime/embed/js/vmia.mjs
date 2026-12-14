@@ -368,6 +368,7 @@ export class Vmia {
   #packs = new Map(); // name -> registered Wasm address and length, never the caller's mutable buffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
   #nativeWasm = new Map(); // proc -> { rawBytes, mod, instance, memory, actionPtr, childPtr, asyncGlobal, asyncBase, dynamicAsyncBase, mappedBytes, instrumented, stats, pendingFork, parked, parkedCall, snapCaptured }
+  #nativeLdPaths = [];     // LD_LIBRARY_PATH dirs passed via -e to vmia run
   #nativeSnapReq = null;   // { exit: boolean, resolve: fn }
   #nativeSnapRestore = null; // { rawBytes, asyncBase, memBytes, pages: [{idx, data}] }
 
@@ -562,6 +563,9 @@ export class Vmia {
         dylink.mainTableBase = 0;
         dylink.mainDynamicAsyncBase = res.dynamicAsyncBase;
         dylink.registerExports(inst, 0, true);
+      }
+      if (dylink && this.#nativeLdPaths.length > 0) {
+        dylink.seedSearchPaths = [...this.#nativeLdPaths];
       }
 
       let asyncBase = res.asyncBase;
@@ -813,7 +817,7 @@ export class Vmia {
       };
       if (nrPriv === 0x564d0001) { // NR_VMIA_DLOPEN(path, flags, errBuf, errCap)
         const name = readCstr(b0);
-        if (!name) return 0n;
+        if (!name) return 1n; // dlopen(NULL, flags) -> valid main-program handle (1)
         const r = entry.dylink.loadLibrary(name, Number(b1) | 0, true);
         this.#nativeWasmSyncMapped(proc, entry);
         if (!r.handle) {
@@ -2344,6 +2348,15 @@ export class Vmia {
   async run(args, options = {}) {
     if (this.#started) throw new Error('vmia: one instance per module');
     this.#started = true;
+    this.#nativeLdPaths = [];
+    for (let i = 0; i < args.length; i++) {
+      let kv = null;
+      if (args[i] === '-e' && i + 1 < args.length) kv = args[++i];
+      else if (args[i].startsWith('-e=')) kv = args[i].slice(3);
+      if (kv && kv.startsWith('LD_LIBRARY_PATH=')) {
+        this.#nativeLdPaths.push(...kv.slice('LD_LIBRARY_PATH='.length).split(':').filter(Boolean));
+      }
+    }
     let words = ['vmia', ...args];
     const size = options.terminal && (this.#size ?? options.terminal);
     if (size) {

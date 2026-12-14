@@ -26,9 +26,11 @@ const rootDir = path.join(tmpDir, 'root');
 fs.mkdirSync(path.join(rootDir, 'bin'), {recursive: true});
 fs.mkdirSync(path.join(rootDir, 'lib'), {recursive: true});
 fs.mkdirSync(path.join(rootDir, 'etc'), {recursive: true});
+fs.mkdirSync(path.join(rootDir, 'opt', 'custom_libs'), {recursive: true});
 fs.writeFileSync(path.join(rootDir, 'etc', 'greeting.txt'), 'hello-from-vfs');
 
 const vmiaCc = path.join(sdkDir, 'bin', 'vmia-cc');
+const vmiaCxx = path.join(sdkDir, 'bin', 'vmia-c++');
 const srcDir = path.join(tmpDir, 'src');
 fs.mkdirSync(srcDir, {recursive: true});
 
@@ -222,14 +224,73 @@ fs.writeFileSync(path.join(srcDir, 'main_rdynamic_dlopen.c'), `
 
 typedef int (*plugin_sum_t)(int n);
 
+int host_exported_fn(int x) { return x + 1000; }
+
 int main(void) {
-    void *h = dlopen("/lib/libplugin.so", RTLD_NOW);
-    if (!h) { fprintf(stderr, "rdynamic dlopen failed: %s\\n", dlerror()); return 1; }
-    plugin_sum_t sum_fn = (plugin_sum_t)dlsym(h, "plugin_sum_heap");
-    int *cnt = (int *)dlsym(h, "g_plugin_counter");
-    if (!sum_fn || !cnt) { fprintf(stderr, "rdynamic dlsym failed: %s\\n", dlerror()); return 2; }
-    printf("RDYNAMIC_DLOPEN:%d,%d\\n", sum_fn(20), *cnt);
-    dlclose(h);
+    // Test dlopen(NULL, RTLD_NOW) -> main program handle
+    void *self = dlopen(NULL, RTLD_NOW);
+    if (!self) { fprintf(stderr, "dlopen(NULL) failed: %s\\n", dlerror()); return 1; }
+    plugin_sum_t self_fn = (plugin_sum_t)dlsym(self, "host_exported_fn");
+    if (!self_fn || self_fn(23) != 1023) { fprintf(stderr, "dlsym(self) failed\\n"); return 2; }
+    if (dlclose(self) != 0) return 3;
+
+    // Test RTLD_LOCAL -> RTLD_GLOBAL promotion & dlclose symbol cleanup
+    void *hl = dlopen("/lib/libplugin.so", RTLD_NOW | RTLD_LOCAL);
+    if (!hl) { fprintf(stderr, "RTLD_LOCAL dlopen failed: %s\\n", dlerror()); return 4; }
+    int hidden_before = (dlsym(RTLD_DEFAULT, "plugin_sum_heap") == NULL) ? 1 : 0;
+    void *hg = dlopen("/lib/libplugin.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!hg || hg != hl) { fprintf(stderr, "RTLD_GLOBAL promotion failed\\n"); return 5; }
+    plugin_sum_t sum_fn = (plugin_sum_t)dlsym(RTLD_DEFAULT, "plugin_sum_heap");
+    int *cnt = (int *)dlsym(hg, "g_plugin_counter");
+    if (!sum_fn || !cnt) { fprintf(stderr, "dlsym after promotion failed\\n"); return 6; }
+    int s20 = sum_fn(20);
+    int cval = *cnt;
+    dlclose(hg);
+    dlclose(hl);
+    int cleaned_after = (dlsym(RTLD_DEFAULT, "plugin_sum_heap") == NULL) ? 1 : 0;
+
+    // Test LD_LIBRARY_PATH lookup for /opt/custom_libs/libcustom.so
+    void *hc = dlopen("libcustom.so", RTLD_NOW);
+    if (!hc) { fprintf(stderr, "LD_LIBRARY_PATH dlopen failed: %s\\n", dlerror()); return 7; }
+    plugin_sum_t cfn = (plugin_sum_t)dlsym(hc, "custom_triple");
+    if (!cfn) { fprintf(stderr, "custom_triple missing\\n"); return 8; }
+    printf("RDYNAMIC_DLOPEN:%d,%d,%d,%d,%d\\n", s20, cval, hidden_before, cleaned_after, cfn(14));
+    dlclose(hc);
+    return 0;
+}
+`);
+
+// 7. Custom library placed in /opt/custom_libs/libcustom.so (found via LD_LIBRARY_PATH)
+fs.writeFileSync(path.join(srcDir, 'libcustom.c'), `
+int custom_triple(int x) { return x * 3; }
+`);
+
+// 8. C++17 + Wasm EH shared library & dynamically-linked C++ executable
+fs.writeFileSync(path.join(srcDir, 'libcpp_dyn.cpp'), `
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+extern "C" int cpp_so_compute(int n) {
+    std::vector<int> v;
+    for (int i = 1; i <= n; ++i) v.push_back(i * i);
+    int sum = 0;
+    for (int x : v) sum += x;
+    try {
+        if (n < 0) throw std::runtime_error("neg");
+        if (n == 5) throw std::runtime_error("boom5");
+    } catch (const std::runtime_error& e) {
+        if (std::string(e.what()) == "boom5") return sum + 1000;
+    }
+    return sum;
+}
+`);
+
+fs.writeFileSync(path.join(srcDir, 'main_cpp_dyn.cpp'), `
+#include <cstdio>
+extern "C" int cpp_so_compute(int n);
+int main() {
+    std::printf("CPP_SO:%d,%d\\n", cpp_so_compute(4), cpp_so_compute(5));
     return 0;
 }
 `);
@@ -237,19 +298,25 @@ int main(void) {
 const libBasePath = path.join(rootDir, 'lib', 'libbase_dyn.so');
 const libMathPath = path.join(rootDir, 'lib', 'libmath_dyn.so');
 const libPluginPath = path.join(rootDir, 'lib', 'libplugin.so');
+const libCustomPath = path.join(rootDir, 'opt', 'custom_libs', 'libcustom.so');
+const libCppPath = path.join(rootDir, 'lib', 'libcpp_dyn.so');
 const mainDynPath = path.join(rootDir, 'bin', 'main_dyn.wasm');
 const mainStaticPath = path.join(rootDir, 'bin', 'main_static_dlopen.wasm');
 const mainRdynPath = path.join(rootDir, 'bin', 'main_rdynamic_dlopen.wasm');
+const mainCppPath = path.join(rootDir, 'bin', 'main_cpp_dyn.wasm');
 
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libbase_dyn.c'), '-o', libBasePath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libmath_dyn.c'), libBasePath, '-o', libMathPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libplugin.c'), '-o', libPluginPath], {stdio: 'inherit'});
+execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libcustom.c'), '-o', libCustomPath], {stdio: 'inherit'});
+execFileSync(vmiaCxx, ['-O2', '-std=c++17', '-shared', path.join(srcDir, 'libcpp_dyn.cpp'), '-o', libCppPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'main_dyn.c'), libMathPath, '-o', mainDynPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'main_static_dlopen.c'), '-ldl', '-o', mainStaticPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'main_rdynamic_dlopen.c'), '-o', mainRdynPath], {stdio: 'inherit'});
+execFileSync(vmiaCxx, ['-O2', '-std=c++17', path.join(srcDir, 'main_cpp_dyn.cpp'), libCppPath, '-o', mainCppPath], {stdio: 'inherit'});
 
 // Verify dylink.0 metadata & zero WASI imports
-for (const p of [libBasePath, libMathPath, libPluginPath, mainDynPath, mainStaticPath, mainRdynPath]) {
+for (const p of [libBasePath, libMathPath, libPluginPath, libCustomPath, libCppPath, mainDynPath, mainStaticPath, mainRdynPath, mainCppPath]) {
   const bytes = fs.readFileSync(p);
   const mod = new WebAssembly.Module(bytes);
   for (const imp of WebAssembly.Module.imports(mod)) {
@@ -278,14 +345,14 @@ const vmiaWasm = fs.readFileSync(vmiaWasmPath);
 const packBytes = fs.readFileSync(packPath);
 const dec = new TextDecoder();
 
-async function runProg(prog) {
+async function runProg(prog, extraArgs = []) {
   let out = '', err = '';
   const vm = await Vmia.load(vmiaWasm, {
     stdout: b => { out += dec.decode(b, {stream: true}); },
     stderr: b => { err += dec.decode(b, {stream: true}); },
   });
   vm.image('root', packBytes);
-  const status = await vm.run(['run', '--root', 'root', prog]);
+  const status = await vm.run(['run', '--root', 'root', ...extraArgs, prog]);
   return {status, out, err};
 }
 
@@ -323,13 +390,22 @@ async function runProg(prog) {
   }
 }
 
-// Run 3: -rdynamic executable (no startup NEEDED) loading a .so that calls back into host libc
+// Run 3: -rdynamic executable: dlopen(NULL), RTLD_LOCAL->RTLD_GLOBAL promotion, dlclose cleanup, LD_LIBRARY_PATH
 {
-  const r = await runProg('/bin/main_rdynamic_dlopen.wasm');
-  if (r.status !== 0 || r.out.trim() !== 'RDYNAMIC_DLOPEN:210,7') {
+  const r = await runProg('/bin/main_rdynamic_dlopen.wasm', ['-e', 'LD_LIBRARY_PATH=/opt/custom_libs']);
+  if (r.status !== 0 || r.out.trim() !== 'RDYNAMIC_DLOPEN:210,7,1,1,42') {
     console.error('FAIL main_rdynamic_dlopen status=', r.status, 'stdout=', r.out, 'stderr=', r.err);
     process.exit(1);
   }
 }
 
-console.log('wasm: native wasm32 dynamic linking (transitive NEEDED, callbacks, dlopen/refcount/RTLD_DEFAULT, static+rdynamic dlopen, fork) ok');
+// Run 4: C++17 + Wasm EH shared library (std::vector + std::string + throw/catch inside .so)
+{
+  const r = await runProg('/bin/main_cpp_dyn.wasm');
+  if (r.status !== 0 || r.out.trim() !== 'CPP_SO:30,1055') {
+    console.error('FAIL main_cpp_dyn status=', r.status, 'stdout=', r.out, 'stderr=', r.err);
+    process.exit(1);
+  }
+}
+
+console.log('wasm: native wasm32 dynamic linking (transitive NEEDED, callbacks, dlopen(NULL)/LOCAL->GLOBAL/cleanup/LD_LIBRARY_PATH, static+rdynamic, C++17+EH .so, fork) ok');

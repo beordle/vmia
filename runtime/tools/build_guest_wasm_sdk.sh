@@ -92,7 +92,7 @@ CXXABI_INCS="-I $ZIG_LIB/libcxxabi/include -I $ZIG_LIB/libcxxabi/src -I $ZIG_LIB
 # shellcheck disable=SC2086
 "$ZIG_BIN" c++ $CXXABI_FLAGS $CXXABI_DEFS $CXXABI_INCS \
     -c "$ZIG_LIB/libcxxabi/src/cxa_personality.cpp" -o "$WORK/cxa_personality.o"
-"$ZIG_BIN" cc -target wasm32-wasi -mcpu=generic+exception_handling -O2 -fwasm-exceptions \
+"$ZIG_BIN" cc -target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fPIC -O2 -fwasm-exceptions \
     -D_LIBUNWIND_IS_BAREMETAL -D_LIBUNWIND_HAS_NO_THREADS -D_LIBUNWIND_HIDE_SYMBOLS \
     -I "$ZIG_LIB/libunwind/include" -I "$ZIG_LIB/libunwind/src" \
     -c "$ZIG_LIB/libunwind/src/Unwind-wasm.c" -o "$WORK/Unwind-wasm.o"
@@ -385,17 +385,117 @@ ZIG="\${ZIG:-$ZIG_BIN}"
 
 COMPILE_ONLY=0
 HAS_SRCS=0
+IS_SHARED=0
+IS_DYNAMIC=0
+HAS_DL=0
 for arg in "\$@"; do
     case "\$arg" in
         -c|-E|-S|-M|-MM|-fsyntax-only|--version|-v|-dM) COMPILE_ONLY=1 ;;
         *.cpp|*.cc|*.cxx|*.C|*.c) HAS_SRCS=1 ;;
+        -shared) IS_SHARED=1 ;;
+        -pie|-rdynamic|-Wl,--export-dynamic|*.so|*.so.*) IS_DYNAMIC=1 ;;
+        -ldl) HAS_DL=1 ;;
     esac
 done
 
-CXX_COMMON="-target wasm32-wasi -mcpu=generic+exception_handling -fwasm-exceptions -D__linux__=1 -D__unix__=1 -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 -I \$SDK/include_cxx_override -idirafter \$SDK/include"
+CXX_COMMON="-target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -D__linux__=1 -D__unix__=1 -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 -I \$SDK/include_cxx_override -idirafter \$SDK/include"
 if [ "\$COMPILE_ONLY" = 1 ]; then
     # shellcheck disable=SC2086
     exec "\$ZIG" c++ \$CXX_COMMON "\$@"
+fi
+
+if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ] || [ "\$HAS_DL" = 1 ]; then
+    TMP=\$(mktemp -d "\${TMPDIR:-/tmp}/vmia-cxx-dyn.XXXXXX")
+    trap 'rm -rf "\$TMP"' EXIT
+    OUT_FILE="a.out"
+    IDX=0
+    OBJ_LIST=""
+    CFLAGS_LIST=""
+    CCFLAGS_LIST=""
+    LD_ARGS=""
+    if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ]; then
+        CFLAGS_LIST="-fPIC"
+        CCFLAGS_LIST="-fPIC"
+    fi
+    N=\$#
+    I=1
+    while [ "\$I" -le "\$N" ]; do
+        eval "arg=\\\${\$I}"
+        case "\$arg" in
+            -o)
+                I=\$((I + 1)); eval "OUT_FILE=\\\${\$I}" ;;
+            -L)
+                I=\$((I + 1)); eval "next=\\\${\$I}"; LD_ARGS="\$LD_ARGS -L \$next" ;;
+            -l)
+                I=\$((I + 1)); eval "next=\\\${\$I}"
+                [ "\$next" = "dl" ] || LD_ARGS="\$LD_ARGS -l \$next" ;;
+            -ldl|-shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
+            -L*|-l*|*.o|*.a|*.so|*.so.*)
+                LD_ARGS="\$LD_ARGS \$arg" ;;
+            -Wl,*)
+                wl="\${arg#-Wl,}"
+                OLD_IFS="\$IFS"; IFS=","
+                for tok in \$wl; do LD_ARGS="\$LD_ARGS \$tok"; done
+                IFS="\$OLD_IFS" ;;
+            -I|-D|-U|-isystem|-idirafter|-include)
+                I=\$((I + 1)); eval "next=\\\${\$I}"
+                CFLAGS_LIST="\$CFLAGS_LIST \$arg \$next"
+                CCFLAGS_LIST="\$CCFLAGS_LIST \$arg \$next" ;;
+            -std=*++*)
+                CFLAGS_LIST="\$CFLAGS_LIST \$arg" ;;
+            -I*|-D*|-U*|-std=*|-O*|-g*|-W*|-f*|-m*|-isystem*|-idirafter*)
+                CFLAGS_LIST="\$CFLAGS_LIST \$arg"
+                CCFLAGS_LIST="\$CCFLAGS_LIST \$arg" ;;
+            *.cpp|*.cc|*.cxx|*.C)
+                IDX=\$((IDX + 1))
+                obj="\$TMP/obj_\$IDX.o"
+                # shellcheck disable=SC2086
+                "\$ZIG" c++ \$CXX_COMMON \$CFLAGS_LIST -c "\$arg" -o "\$obj"
+                OBJ_LIST="\$OBJ_LIST \$obj" ;;
+            *.c)
+                IDX=\$((IDX + 1))
+                obj="\$TMP/obj_\$IDX.o"
+                # shellcheck disable=SC2086
+                "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -mno-tail-call -I "\$SDK/include" \$CCFLAGS_LIST -c "\$arg" -o "\$obj"
+                OBJ_LIST="\$OBJ_LIST \$obj" ;;
+            *)
+                LD_ARGS="\$LD_ARGS \$arg" ;;
+        esac
+        I=\$((I + 1))
+    done
+    if [ "\$IS_SHARED" = 1 ]; then
+        # shellcheck disable=SC2086
+        "\$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic \\
+            \$OBJ_LIST \$LD_ARGS \\
+            "\$SDK/lib/libc++.a" \\
+            "\$SDK/lib/libc++abi_eh.a" \\
+            -o "\$OUT_FILE"
+        exit \$?
+    fi
+    if [ "\$IS_DYNAMIC" = 1 ]; then
+        # shellcheck disable=SC2086
+        "\$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
+            --import-memory --import-table --unresolved-symbols=import-dynamic \\
+            \$OBJ_LIST \$LD_ARGS \\
+            "\$SDK/lib/libc++.a" \\
+            "\$SDK/lib/libc++abi_eh.a" \\
+            "\$SDK/lib/libvmia_libc.a" \\
+            "\$SDK/lib/libvmia_musl_pure.a" \\
+            "\$SDK/lib/libcompiler_rt.a" \\
+            -o "\$OUT_FILE"
+        exit \$?
+    fi
+    # shellcheck disable=SC2086
+    "\$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
+        --global-base=65536 -z stack-size=262144 \\
+        \$OBJ_LIST \$LD_ARGS \\
+        "\$SDK/lib/libc++.a" \\
+        "\$SDK/lib/libc++abi_eh.a" \\
+        "\$SDK/lib/libvmia_libc.a" \\
+        "\$SDK/lib/libvmia_musl_pure.a" \\
+        "\$SDK/lib/libcompiler_rt.a" \\
+        -o "\$OUT_FILE"
+    exit \$?
 fi
 
 if [ "\$HAS_SRCS" = 0 ]; then

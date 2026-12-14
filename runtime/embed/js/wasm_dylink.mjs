@@ -82,15 +82,20 @@ export class WasmDylinkContext {
     this.symbols = new Map();
     // Deferred JS trampolines used ONLY to break circular direct-import cycles
     this.deferredCalls = new Map();
-    // Loaded shared libraries: handle -> libRecord
+    // Loaded shared libraries: handle -> libRecord (handle 1 is reserved for dlopen(NULL) main program)
     this.libs = new Map();
     this.libsByName = new Map();
-    this.nextHandle = 1;
+    this.nextHandle = 2;
     this.mainInstance = null;
     this.mainModule = null;
     this.mainMemBase = 0;
     this.mainTableBase = 0;
     this.mainDynamicAsyncBase = false;
+    this.extraSearchPaths = null; // lazily parsed from /proc/self/environ + run -e LD_LIBRARY_PATH
+    this.seedSearchPaths = [];
+    this.cppExceptionTag = typeof WebAssembly.Tag === 'function'
+      ? new WebAssembly.Tag({parameters: ['i32']})
+      : null;
   }
 
   #getGotMem(name) {
@@ -230,6 +235,12 @@ export class WasmDylinkContext {
           }
         } else if (imp.kind === 'global') {
           envImports[imp.name] = this.#getGotMem(imp.name);
+        } else if (imp.kind === 'tag') {
+          if (imp.name === '__cpp_exception' && this.cppExceptionTag) {
+            envImports[imp.name] = this.cppExceptionTag;
+          } else if (typeof WebAssembly.Tag === 'function') {
+            envImports[imp.name] = new WebAssembly.Tag({parameters: ['i32']});
+          }
         }
       }
     }
@@ -242,13 +253,49 @@ export class WasmDylinkContext {
     };
   }
 
+  #promoteToGlobal(expMap) {
+    for (const [name, sym] of expMap.entries()) {
+      if (!this.symbols.has(name)) {
+        this.symbols.set(name, sym);
+        if (sym.kind === 'function') {
+          const def = this.deferredCalls.get(name);
+          if (def) def.target = sym.fn;
+          const gf = this.gotFunc.get(name);
+          if (gf) gf.value = this.#ensureTableSlot(name, sym);
+        } else if (sym.kind === 'memory') {
+          const gm = this.gotMem.get(name);
+          if (gm) gm.value = sym.addr;
+        }
+      }
+    }
+  }
+
+  #getSearchPaths() {
+    if (this.extraSearchPaths === null) {
+      this.extraSearchPaths = [...this.seedSearchPaths];
+      const envBytes = this.readFileFn('/proc/self/environ');
+      if (envBytes && envBytes.length > 0) {
+        const entries = new TextDecoder().decode(envBytes).split('\0');
+        for (const e of entries) {
+          if (e.startsWith('LD_LIBRARY_PATH=')) {
+            const dirs = e.slice('LD_LIBRARY_PATH='.length).split(':').filter(Boolean);
+            for (const d of dirs) {
+              if (!this.extraSearchPaths.includes(d)) this.extraSearchPaths.push(d);
+            }
+          }
+        }
+      }
+    }
+    return [...this.extraSearchPaths, ...DEFAULT_SEARCH_PATHS];
+  }
+
   resolveLibraryBytes(name) {
     if (name.includes('/')) {
       const bytes = this.readFileFn(name);
       if (bytes) return {path: name, bytes};
       return null;
     }
-    for (const dir of DEFAULT_SEARCH_PATHS) {
+    for (const dir of this.#getSearchPaths()) {
       const full = dir === '.' ? name : `${dir}/${name}`;
       const bytes = this.readFileFn(full);
       if (bytes) return {path: full, bytes};
@@ -257,11 +304,16 @@ export class WasmDylinkContext {
   }
 
   loadLibrary(name, flags = 0x102 /* RTLD_NOW | RTLD_GLOBAL */, runCtors = true) {
+    const isGlobal = (flags & 0x100) !== 0;
     const existingHandle = this.libsByName.get(name);
     if (existingHandle !== undefined) {
       const lib = this.libs.get(existingHandle);
       if (lib) {
         lib.refCount++;
+        if (isGlobal && !lib.isGlobal) {
+          lib.isGlobal = true;
+          this.#promoteToGlobal(lib.exports);
+        }
         return {handle: existingHandle, error: null};
       }
     }
@@ -287,7 +339,6 @@ export class WasmDylinkContext {
     const imports = this.buildImports(mod, memBase, tableBase, res.dynamicAsyncBase);
     const instance = new WebAssembly.Instance(mod, imports);
 
-    const isGlobal = (flags & 0x100) !== 0 || flags === 0;
     const expMap = this.registerExports(instance, memBase, isGlobal);
 
     if (runCtors) {
@@ -323,7 +374,7 @@ export class WasmDylinkContext {
 
   resolveSymbol(handle, name) {
     let sym = null;
-    if (handle === 0 || handle === 0xffffffff) { // RTLD_DEFAULT / RTLD_NEXT
+    if (handle === 0 || handle === 1 || handle === 0xffffffff) { // RTLD_DEFAULT / dlopen(NULL) / RTLD_NEXT
       sym = this.symbols.get(name) || null;
     } else {
       const lib = this.libs.get(handle);
@@ -341,10 +392,18 @@ export class WasmDylinkContext {
   }
 
   closeLibrary(handle) {
+    if (handle === 1) return 0; // dlopen(NULL) main program handle
     const lib = this.libs.get(handle);
     if (!lib) return -1;
     lib.refCount--;
     if (lib.refCount <= 0) {
+      for (const [symName, sym] of lib.exports.entries()) {
+        if (this.symbols.get(symName) === sym) {
+          this.symbols.delete(symName);
+          const def = this.deferredCalls.get(symName);
+          if (def && def.target === sym.fn) def.target = null;
+        }
+      }
       this.libs.delete(handle);
       this.libsByName.delete(lib.name);
     }
