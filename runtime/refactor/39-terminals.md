@@ -60,7 +60,7 @@ master 那边边读边收，写一次返回 200000（`pty.c` 的 `bulk-output`�
 
 | 宿主 | guest 自己建的伪终端 | 说明 |
 | --- | --- | --- |
-| Linux x86-64 | core（`KERNEL_BUILTIN_PTS`） | `tests/linux/pty.c`、`tty.c`（作业控制、busybox sh 的交互模式）都通过。宿主的终端名（`-t` 时的 stdin、`/dev/pts/N` 中 core 没有的编号）仍经 devfs 的退回到宿主。 |
+| Linux x86-64 | core（`KERNEL_BUILTIN_PTS`） | `tests/linux/pty.c`、`tty.c`（作业控制、busybox sh 的交互模式）都通过。宿主的终端名只剩实例启动时拿到的：标准流里宿主的伪终端（`-t` 时的 stdin），worker 交给 devfs（`kernel_devfs_give_terminal`），这几个编号 core 没有时退回到宿主；`/dev/pts/` 下别的名字 core 没有就是 `ENOENT`，不再退到宿主（`KernelFsOps.hides`）。 |
 | wasm | core | 唯一的终端来源。 |
 | Windows x64、ARM64 | core | 挂载表由 core 建（`core/fs/mount_plan.h`），`KERNEL_BUILTIN_PTS` 在每个宿主上都开着。只编译过：本机没有 wine，S、N、M 没跑。 |
 | macOS | core | 同上；core 没有的名字仍退回 `darwin_devices_ops`（根的 `dev/` 和实例的终端）。只编译过。 |
@@ -70,6 +70,16 @@ master 那边边读边收，写一次返回 200000（`pty.c` 的 `bulk-output`�
 `ttyname(0)` 若恰好是宿主的 `/dev/pts/0`，打开它得到的是 core 的 0 号，如果 core 有 0 号）。
 guest 一般不按名字重新打开宿主终端，这个代价先接受；以后可以把 core 的编号从宿主用不到的
 范围开始。
+
+宿主上别的程序的伪终端 guest 看不见（2026-12-14 起）。以前 `/dev/pts/N` 中 core 没有的编号一律
+退到宿主的 `/dev/pts/N`，于是 guest 关掉一个伪终端以后，它的名字还在不在，要看宿主上这时有没有
+别人用着同一个编号：CI 上并行跑的原生测试（`tty_host`、`pty_host`、`pty_expect.py`、`script`）
+常常占着 `/dev/pts/0`，`pty.c` 的 `gone`（主设备关掉后名字随之消失）在 K 和 L 里三次都失败，
+本机加一个占着宿主伪终端的进程就能复现。Linux 上容器自己的 devpts 只有自己的编号。现在 devfs
+的 `hides` 告诉挂载的退路（`KernelMount.fallback`，`core/fd/sys_file.c` 的 `fallback_path`）：
+`pts/` 下除了实例拿到的宿主终端，一律不往下问。实例拿到的是 worker 装标准流时看到的宿主伪终端
+（`worker/linux_x86_64.c` 的 `install_standard_streams`），至多三个；`vmia restore` 不装标准流，
+恢复出来的实例不认宿主的任何 `pts/N`。`/dev/pts` 的列表仍只有 core 的编号，拿到的宿主终端不在里面。
 
 ## 4. 给嵌入方的控制台
 
