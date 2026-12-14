@@ -68,7 +68,9 @@ PATH; the installer then prints the full path to type and the line that adds it.
   checks that it continues without losing or repeating a step
   ([`tests/migrate/across.py`](tests/migrate/across.py)). The Windows runner is a service: it runs
   the worker without the default AppContainer sandbox (as `--sandbox none` does), so that sandbox
-  is not exercised there.
+  is not exercised there. Each host keeps its default CPU baseline, with no `--cpu`: WebAssembly
+  executes all of the native default, `x86-64-v3-crypto` (AVX2, FMA, AES-NI), though the programs
+  it starts itself see `x86-64-v2`, which it runs faster.
 
 ## What it is not
 
@@ -153,7 +155,7 @@ The restored process prints the tick after the last one the source printed. `sna
 ```sh
 python3 runtime/tools/pack_rootfs.py alpine.tar.gz alpine.pack
 sh runtime/tools/build_wasm.sh dist/wasm                  # needs Zig; Node.js 22+ to run
-dist/native/vmia run --name counter --cpu x86-64-v2 --root alpine.pack /bin/sh -c \
+dist/native/vmia run --name counter --root alpine.pack /bin/sh -c \
   'i=0; while :; do i=$((i+1)); [ $((i % 100000)) = 0 ] && echo tick $i; done' &
 sleep 3
 dist/native/vmia snapshot --exit counter counter.snap
@@ -162,8 +164,9 @@ node runtime/embed/js/node.mjs --wasm dist/wasm/vmia.wasm --image alpine=alpine.
   --snapshot counter.snap restore --lazy --root alpine mem://snap
 ```
 
-`--cpu x86-64-v2` limits the guest to CPU features that the WebAssembly runtime also offers.
-Without it, the restore stops and names the missing feature (`pclmulqdq`). The same snapshot also opens in a browser
+No `--cpu` is needed: the native default baseline (`x86-64-v3-crypto` on most machines: AVX2, FMA,
+AES-NI) is one the WebAssembly runtime executes in full. Programs it starts itself see `x86-64-v2`,
+whose SSE code it runs faster. The same snapshot also opens in a browser
 page (`?restore=URL`, see the [cookbook](docs/cookbook.md#4-browser-webassembly--single-file-html5-oci2html)).
 
 ## Where it runs

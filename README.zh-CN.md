@@ -59,7 +59,9 @@ GitHub 的 `macos-15` runner 上已经通过。
 - **能在操作系统之间搬。** 每次推送到 `main`，CI 都会把一个正在运行的进程在 Linux x86-64、Windows x64 真机、
   WebAssembly 之间按全部 6 个方向搬一遍，并检查它不丢一步、不重复一步地接着跑
   （[`tests/migrate/across.py`](tests/migrate/across.py)）。Windows 的 runner 是一个服务：worker 在那里不带默认的
-  AppContainer 沙箱运行（和 `--sandbox none` 一样），所以那条默认路径在 CI 里没有被跑到。
+  AppContainer 沙箱运行（和 `--sandbox none` 一样），所以那条默认路径在 CI 里没有被跑到。各宿主都用默认的
+  CPU 基线，不加 `--cpu`：WebAssembly 能执行原生默认的全部 `x86-64-v3-crypto`（AVX2、FMA、AES-NI），
+  只是它自己启动的程序看到的是 `x86-64-v2`，那样跑得更快。
 
 ## 它不是什么
 

@@ -1,0 +1,176 @@
+name: One check on a hosted runner
+description: >-
+  Runs one letter of runtime/tools/check_build.sh (or one shard of check L) on a GitHub-hosted
+  Linux runner, x86-64 or ARM64: its tools, its root file systems, the shared caches, the check,
+  the report of failures and flakes, and the output of a failed check (ci.yml;
+  runtime/refactor/53-merge-queue.md, section 6). The caller checks out the repository first.
+inputs:
+  check:
+    description: "A letter of check_build.sh (A B C D E G R V W X L), or 'L I/N': shard I of N of check L (tests/linux/shard.sh)"
+    required: true
+  runner:
+    description: The runner's label, for the cache's key and the summary
+    required: true
+  save-cache:
+    description: "'true' on the run that saves the caches it built from nothing (the daily run on main)"
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    # Which machine this was: the checks' results depend on it (L's compat fuzzing picks its vector
+    # instructions from what the CPU has: avx512, avx2, sse).
+    - name: CPU
+      shell: bash
+      run: |
+        grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 'Model name' || :
+        grep -m1 -E '^(flags|Features)' /proc/cpuinfo
+        # Five levels of page tables (Linux lists la57 only when it enabled them): the native user
+        # address space then ends at 2^56 less a page, not 2^47 (tests/linux/smoke.c,
+        # user_space_end; tests/arch/x86_64/test_ir_diff.c). And the page size, which an AArch64
+        # kernel may set to 16 or 64 KiB.
+        if grep -m1 '^flags' /proc/cpuinfo | grep -qw la57; then echo 'la57: yes'; else echo 'la57: no'; fi
+        echo "page size: $(getconf PAGESIZE)"
+        echo "$(nproc) CPUs, $(uname -srm)"
+    - name: Tools
+      shell: bash
+      env:
+        CHECK: ${{ inputs.check }}
+      run: |
+        set -eu
+        case $CHECK in
+        A|B|C|D|E|G|R|V|W|X|L|L\ [1-9]/[1-9]|L\ [1-9]/[1-9][0-9]|L\ [1-9][0-9]/[1-9][0-9]) ;;
+        *) echo "check: one of the letters A B C D E G R V W X L, or 'L I/N', not '$CHECK'" >&2; exit 2 ;;
+        esac
+        # Check A lints the workflows with actionlint (runtime/tools/check_workflows.sh), which says
+        # it skipped without it, and parses them with PyYAML: both here, actionlint pinned by its
+        # release's SHA-256.
+        if [ "$CHECK" = A ]; then
+            python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
+            version=1.7.9
+            case $(uname -m) in
+            x86_64) arch=amd64 sum=233b280d05e100837f4af1433c7b40a5dcb306e3aa68fb4f17f8a7f45a7df7b4 ;;
+            aarch64) arch=arm64 sum=6b82a3b8c808bf1bcd39a95aced22fc1a026eef08ede410f81e274af8deadbbc ;;
+            esac
+            archive=$RUNNER_TEMP/actionlint.tar.gz
+            curl -fsSL -o "$archive" \
+                "https://github.com/rhysd/actionlint/releases/download/v$version/actionlint_${version}_linux_$arch.tar.gz"
+            echo "$sum  $archive" | sha256sum -c -
+            mkdir -p "$RUNNER_TEMP/actionlint"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/actionlint" actionlint
+            echo "ACTIONLINT=$RUNNER_TEMP/actionlint/actionlint" >>"$GITHUB_ENV"
+        fi
+        # qemu for the aarch64 translator's guests on an x86-64 host (X); on ARM64 they run natively.
+        if [ "$CHECK" = X ] && [ "$(uname -m)" = x86_64 ]; then
+            sudo apt-get update
+            sudo apt-get install -y qemu-user
+        fi
+        python3 -m pip install --user ziglang==0.15.2 ||
+            python3 -m pip install --user --break-system-packages ziglang==0.15.2
+        echo "ZIG=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" >>"$GITHUB_ENV"
+        echo "CHECK_LETTER=${CHECK%% *}" >>"$GITHUB_ENV"
+        case $CHECK in L\ *) echo "LINUX_TEST_SHARD=${CHECK#L }" >>"$GITHUB_ENV" ;; esac
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      if: inputs.check == 'V'
+      with:
+        node-version: '22'
+    # Alpine 3.21.3's minirootfs, checked against its SHA-256: x86-64 for L and V on an x86-64 host
+    # and for V anywhere (VMIA_TEST_ROOTFS), aarch64 for L on an ARM64 host (VMIA_TEST_ROOTFS_AARCH64,
+    # tests/linux/aarch64.sh). The archive's own modes; GNU tar keeps Alpine's absolute symbolic
+    # links as links.
+    - name: Alpine root file systems
+      if: startsWith(inputs.check, 'L') || inputs.check == 'V'
+      shell: bash
+      run: |
+        set -eu
+        fetch() { # arch sha256 variable
+            name=alpine-minirootfs-3.21.3-$1.tar.gz
+            curl -fsSL -o "$RUNNER_TEMP/$name" "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/$1/$name"
+            echo "$2  $RUNNER_TEMP/$name" | sha256sum -c -
+            mkdir -m 755 "$RUNNER_TEMP/alpine-$1"
+            tar -xzpf "$RUNNER_TEMP/$name" -C "$RUNNER_TEMP/alpine-$1"
+            rm "$RUNNER_TEMP/$name"
+            echo "$3=$RUNNER_TEMP/alpine-$1" >>"$GITHUB_ENV"
+        }
+        if [ "$(uname -m)" = x86_64 ] || [ "$CHECK_LETTER" = V ]; then
+            fetch x86_64 1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239 VMIA_TEST_ROOTFS
+        fi
+        if [ "$(uname -m)" = aarch64 ] && [ "$CHECK_LETTER" = L ]; then
+            fetch aarch64 ead8a4b37867bd19e7417dd078748e2312c0aea364403d96758d63ea8ff261ea VMIA_TEST_ROOTFS_AARCH64
+        fi
+    # The cache of objects (runtime/tools/objects.sh) and zig's, so that a job compiles only what
+    # changed. Every run reads the newest the daily run saved, and only the daily run on main saves
+    # one, built from nothing on main's code: a pull request's run (a fork's included) never writes a
+    # cache that another run reads, and a cache holds one build, never an accumulation.
+    - name: Cache key
+      id: cache
+      shell: bash
+      env:
+        RUNNER_LABEL: ${{ inputs.runner }}
+      run: |
+        echo "key=ci-objects-v1-$RUNNER_LABEL-$CHECK_LETTER-zig0.15.2" >>"$GITHUB_OUTPUT"
+        echo "VMIA_OBJECT_CACHE=$RUNNER_TEMP/cache/objects" >>"$GITHUB_ENV"
+        echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/cache/zig" >>"$GITHUB_ENV"
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: inputs.save-cache != 'true'
+      with:
+        path: ${{ runner.temp }}/cache
+        key: ${{ steps.cache.outputs.key }}-${{ github.run_id }}
+        restore-keys: ${{ steps.cache.outputs.key }}-
+    - name: check_build.sh --only ${{ inputs.check }}
+      shell: bash
+      env:
+        CHECK: ${{ inputs.check }}
+        RUNNER_LABEL: ${{ inputs.runner }}
+      run: |
+        set -o pipefail
+        status=0
+        sh runtime/tools/check_build.sh --only "$CHECK_LETTER" "$RUNNER_TEMP/checks" 2>&1 | tee "$RUNNER_TEMP/check.log" ||
+            status=$?
+        { echo "### check_build.sh --only $CHECK on $RUNNER_LABEL"; echo '```'
+          grep -m1 'model name' /proc/cpuinfo || :
+          grep -E '^check [A-Z]:' "$RUNNER_TEMP/check.log" || :; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+        exit "$status"
+    # Every test case that failed an attempt: failures and flakes, each with its reproduction command
+    # (tests/flaky/flaky.py report; runtime/refactor/50-flaky.md), into the summary.
+    - name: Report failures and flakes
+      if: ${{ !cancelled() }}
+      shell: bash
+      run: |
+        [ -d "$RUNNER_TEMP/checks" ] || exit 0
+        python3 tests/flaky/flaky.py report "$RUNNER_TEMP/checks" --summary "$GITHUB_STEP_SUMMARY" || :
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: success() && inputs.save-cache == 'true'
+      with:
+        path: ${{ runner.temp }}/cache
+        key: ${{ steps.cache.outputs.key }}-${{ github.run_id }}
+    # The checks' output holds guests' roots, whose symbolic links name paths inside the guest
+    # (absolute ones lead into the host's tree, to directories the runner cannot read), and
+    # directories a check closed. upload-artifact follows every link and fails on the first it
+    # cannot list, so the output goes into one archive first: find never follows a link, takes what
+    # it can read, and leaves out the large files (programs, images). The upload cannot change the
+    # job's result: that is the check's step.
+    - name: Archive the checks' output
+      if: failure()
+      continue-on-error: true
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP/checks"
+        find . \( -type l -o -type f -readable -size -8M \) -print0 |
+            tar --null --no-recursion --ignore-failed-read -czf "$RUNNER_TEMP/checks.tar.gz" -T -
+    - name: Artifact name
+      if: failure()
+      id: artifact
+      shell: bash
+      env:
+        CHECK: ${{ inputs.check }}
+        RUNNER_LABEL: ${{ inputs.runner }}
+      run: echo "name=checks-$RUNNER_LABEL-$(printf '%s' "$CHECK" | tr ' /' '--')" >>"$GITHUB_OUTPUT"
+    - name: Logs of a failed check
+      if: failure()
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.artifact.outputs.name }}
+        path: ${{ runner.temp }}/checks.tar.gz
+        retention-days: 14

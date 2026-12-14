@@ -63,18 +63,21 @@ static void *allocate_code(uintptr_t address, size_t size) {
     // Reserve without overwriting an existing mapping, then install the alias over our reservation.
     mach_port_t task = mach_task_self();
     mach_vm_address_t execution = address;
-    if (mach_vm_allocate(task, &execution, size, address ? VM_FLAGS_FIXED : VM_FLAGS_ANYWHERE))
-        return NULL;
+    // Near a program at low addresses the range may be the guest's reservation (memory_x86_64.c).
+    if (mach_vm_allocate(task, &execution, size, address ? VM_FLAGS_FIXED : VM_FLAGS_ANYWHERE)) {
+        if (!address || darwin_x86_low_claim(address, size)) return NULL;
+        execution = address;
+    }
     void *writable = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (writable == MAP_FAILED) {
-        mach_vm_deallocate(task, execution, size);
+        darwin_x86_low_release(execution, size);
         return NULL;
     }
     vm_prot_t current, maximum;
     if (mach_vm_remap(task, &execution, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, task,
                       (uintptr_t)writable, FALSE, &current, &maximum, VM_INHERIT_NONE) ||
         mprotect((void *)(uintptr_t)execution, size, PROT_NONE)) {
-        mach_vm_deallocate(task, execution, size);
+        darwin_x86_low_release(execution, size);
         munmap(writable, size);
         return NULL;
     }
@@ -95,7 +98,7 @@ static unsigned char *writable_code(void *address, size_t size) {
 static void release_code(void *address, size_t size) {
     CodeBank *bank = bank_for(address);
     munmap(bank->writable, size);
-    munmap(address, size);
+    darwin_x86_low_release((uintptr_t)address, size);
     *bank = (CodeBank){0};
 }
 

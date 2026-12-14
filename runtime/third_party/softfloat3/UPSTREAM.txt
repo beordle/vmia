@@ -4,9 +4,9 @@ license    BSD-3-Clause COPYING.txt
 repository https://www.jhauser.us/arithmetic/SoftFloat.html
 url        https://www.jhauser.us/arithmetic/SoftFloat-3e.zip
 sha256     21130ce885d35c1fe73fc1e1bf2244178167e05c6747cad5f450cc991714c746
-tree       b82a025b2f035ee68c96e94f0e4222d593535603a22af7b16d2901df8870dd94
+tree       83d8444a4f91512ec6ec025a97eecff20ac6f88d272c2ae7c88f35cd6fde9285
 
-The import selects the x87 and SSE helpers, headers and license by filename
+The import selects the x87, SSE, FMA and F16C helpers, headers and license by filename
 from SoftFloat-3e, including the 8086 specializations. Normalize CRLF to LF.
 The tree digest covers every file beside this manifest, sorted by filename,
 as SHA-256 of the lines "<hex SHA-256>  <filename>\n".
@@ -16,5 +16,6 @@ Local changes compared with the release archive:
 - extF80_roundToInt.c, f128_roundToInt.c, f32_roundToInt.c and
   f64_roundToInt.c annotate switch fallthrough.
 - f64_to_i64_r_minMag.c uses an unsigned comparison.
+- s_mulAddF64.c initializes sig128C (GCC -O1's -Wmaybe-uninitialized).
 - s_roundPackToExtF80.c, softfloat.h and softfloat_state.c implement
   thread-local x87 overflow and underflow wrapping.

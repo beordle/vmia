@@ -290,7 +290,11 @@ export class Vmia {
     const getMemory = () => vmia.#memory ?? vmia.#exports.memory;
     // The blocks' table: slot 0 is no block (arch/ir/wasm.h, IrWasmJump).
     vmia.#table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
-    const trampoline = await WebAssembly.instantiate(AOT_TRAMPOLINE, {vmia: {table: vmia.#table}});
+    // Made synchronously: WebKit sometimes never settles the promise of an asynchronous
+    // WebAssembly.instantiate of bytes made right after a worker starts (refactor/39-terminals.md
+    // section 6.5), and the page then waits for ever. The module is 71 bytes: no browser limits a
+    // synchronous compile of it, on the main thread or off it.
+    const trampoline = {instance: new WebAssembly.Instance(new WebAssembly.Module(AOT_TRAMPOLINE), {vmia: {table: vmia.#table}})};
     const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
       aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
       aot_call: trampoline.instance.exports.call,

@@ -2,6 +2,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -10,6 +11,28 @@
 #include "core/task/image.h"
 #include "core/task/vdso.h"
 
+// Why fixed-address `image` did not load: where it is linked, and the host's memory that is there
+// (memory_x86_64.c: what the host had before the guest's low addresses were reserved).
+static const char *fixed_failure(DarwinX86Memory *address_space, const ElfImage *image, const MmSpace *space) {
+    uint64_t low, high, holder_start, holder_end;
+    unsigned tag;
+    char *failure = address_space->failure;
+    size_t room = sizeof(address_space->failure);
+    if (kernel_image_span(image, space->memory->page_size, &low, &high)) {
+        snprintf(failure, room, "Darwin cannot map this ELF at its linked address");
+    } else if (!darwin_x86_low_holder(low, high - low, &holder_start, &holder_end, &tag)) {
+        snprintf(failure, room,
+                 "Darwin cannot map this ELF at its linked address [0x%llx, 0x%llx): the host has memory at "
+                 "[0x%llx, 0x%llx), tag %u",
+                 (unsigned long long)low, (unsigned long long)high, (unsigned long long)holder_start,
+                 (unsigned long long)holder_end, tag);
+    } else {
+        snprintf(failure, room, "Darwin cannot map this ELF at its linked address [0x%llx, 0x%llx)",
+                 (unsigned long long)low, (unsigned long long)high);
+    }
+    return failure;
+}
+
 static const char *load_image(DarwinX86Memory *address_space, struct Instance *instance,
                               const KernelImageFile *file, ElfImage *image, GuestAddress *interpreter_base) {
     MmSpace space = image->fixed ? darwin_x86_memory_view(address_space) : address_space->space;
@@ -17,8 +40,8 @@ static const char *load_image(DarwinX86Memory *address_space, struct Instance *i
     address_space->loading_image = 1;
     int64_t bias = kernel_image_load(&space, instance, file, image, preferred, 0);
     address_space->loading_image = 0;
-    if (bias < 0) return image->fixed ? "Darwin cannot map this ELF at its linked address"
-                                      : "Darwin cannot allocate the PIE ELF image";
+    if (bias < 0 && image->fixed) return fixed_failure(address_space, image, &space);
+    if (bias < 0) return "Darwin cannot allocate the PIE ELF image";
     uint64_t mask = space.memory->page_size - 1;
     if (interpreter_base) {
         interpreter_base->value = (image->regions[0].start.value & ~mask) + (uint64_t)bias;
