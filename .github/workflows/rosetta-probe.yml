@@ -30,16 +30,16 @@ jobs:
           #include <string.h>
           #include <stdint.h>
           #include <cpuid.h>
-          
+
           static sigjmp_buf env;
           static void on_sig(int s) { siglongjmp(env, s); }
-          
+
           #define PROBE(name, ...) do { \
               int s = sigsetjmp(env, 1); \
               if (s == 0) { __VA_ARGS__; printf("%-14s ran\n", name); } \
               else printf("%-14s SIG%s\n", name, s == SIGILL ? "ILL" : "OTHER"); \
               fflush(stdout); } while (0)
-          
+
           int main(void) {
               struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_sig;
               sigaction(SIGILL, &sa, 0); sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGFPE, &sa, 0);
@@ -52,7 +52,7 @@ jobs:
                   (b>>5)&1, (b>>3)&1, (b>>8)&1, (b>>19)&1, (b>>29)&1, (b>>16)&1);
               __cpuid(0x80000001, a, b, c, d);
               printf("cpuid.80000001 ecx: lzcnt=%u\n", (c>>5)&1);
-          
+
               PROBE("xgetbv", { unsigned lo, hi; __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0)); printf("  xcr0=%#x ", lo); });
               PROBE("sse4.2 crc32", { unsigned x = 1; __asm__ volatile("crc32l %1, %0" : "+r"(x) : "r"(2u)); });
               PROBE("popcnt", { unsigned long x; __asm__ volatile("popcnt %1, %0" : "=r"(x) : "r"(7ul)); });
@@ -82,6 +82,39 @@ jobs:
               PROBE("sha256rnds2", __asm__ volatile("sha256rnds2 %%xmm0, %%xmm1, %%xmm2" ::: "xmm2"));
               PROBE("rdrand", { unsigned long r; __asm__ volatile("rdrand %0" : "=r"(r)); });
               PROBE("avx512f zmm", __asm__ volatile("vaddps %%zmm1, %%zmm2, %%zmm0" ::: "xmm0"));
+              {   /* XSAVE family: save/restore x87|SSE|AVX (mask 7) and check the YMM upper halves round-trip. */
+                  static unsigned char area[4096] __attribute__((aligned(64)));
+                  static unsigned char in[32] __attribute__((aligned(32))), out[32] __attribute__((aligned(32)));
+                  for (int i = 0; i < 32; ++i) in[i] = (unsigned char)(i * 7 + 1);
+                  const char *ops[] = {"fxsave", "xsave", "xsaveopt", "xsavec", "xsaves"};
+                  for (int k = 0; k < 5; ++k) {
+                      memset(area, 0, sizeof area); memset(out, 0, sizeof out);
+                      int s = sigsetjmp(env, 1);
+                      if (s == 0) {
+                          __asm__ volatile("vmovdqa %0, %%ymm3" :: "m"(in) : "xmm3");
+                          switch (k) {
+                          case 0: __asm__ volatile("fxsave64 %0" : "=m"(area)); break;
+                          case 1: __asm__ volatile("xsave64 %0" : "=m"(area) : "a"(7), "d"(0)); break;
+                          case 2: __asm__ volatile("xsaveopt64 %0" : "=m"(area) : "a"(7), "d"(0)); break;
+                          case 3: __asm__ volatile("xsavec64 %0" : "=m"(area) : "a"(7), "d"(0)); break;
+                          case 4: __asm__ volatile("xsaves64 %0" : "=m"(area) : "a"(7), "d"(0)); break;
+                          }
+                          __asm__ volatile("vpxor %%ymm3, %%ymm3, %%ymm3" ::: "xmm3");
+                          const char *rt = "";
+                          if (k == 1 || k == 2) {
+                              __asm__ volatile("xrstor64 %0" :: "m"(area), "a"(7), "d"(0));
+                              __asm__ volatile("vmovdqa %%ymm3, %0" : "=m"(out));
+                              rt = memcmp(in, out, 32) == 0 ? " (xrstor: ymm3 round-trips)" : " (xrstor: ymm3 WRONG)";
+                          }
+                          printf("%-14s ran%s\n", ops[k], rt);
+                      } else printf("%-14s SIG%s\n", ops[k], s == SIGILL ? "ILL" : "OTHER");
+                      fflush(stdout);
+                  }
+                  __cpuid_count(0xd, 0, a, b, c, d);
+                  printf("cpuid.d.0: xcr0-low=%#x size-enabled=%u size-max=%u\n", a, b, c);
+                  __cpuid_count(0xd, 1, a, b, c, d);
+                  printf("cpuid.d.1 eax: xsaveopt=%u xsavec=%u xgetbv1=%u xsaves=%u\n", a & 1, (a >> 1) & 1, (a >> 2) & 1, (a >> 3) & 1);
+              }
               return 0;
           }
           SRC
