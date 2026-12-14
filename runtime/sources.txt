@@ -12,9 +12,10 @@ target linux-aarch64-worker: core abi host-linux host-linux-services abi-aarch64
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 # macOS's vmia (host/darwin/launch.c): the command, and the worker of its instances, whose copy in
-# ELFRuntimeWorker.app is signed into the App Sandbox (build.sh). The x86-64 one, which Rosetta runs,
-# is its own worker (build_macos_rosetta.sh, build_macos_cross.sh --arch x86_64), and the AArch64 one
-# hands it an x86-64 guest (program-machine; refactor/06-hosts.md section 6.4.7).
+# ELFRuntimeWorker.app is signed into the App Sandbox (build.sh). The x86-64 one, which Rosetta runs
+# on Apple Silicon, is its own worker (build_macos_rosetta.sh, build_macos_cross.sh --arch x86_64);
+# the release joins the two into one universal vmia (tools/macho_fat.py), whose AArch64 slice hands
+# its x86_64 slice an x86-64 guest (program-machine; refactor/06-hosts.md section 6.4.7).
 target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix program-machine
 target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
@@ -454,6 +455,7 @@ host/darwin/worker_start.c
 host/darwin/program_x86_64.c
 host/darwin/memory_x86_64.c
 host/darwin/shadow_x86_64.c
+host/darwin/rosetta_cpu.c
 
 # The IR, its checker, optimizer and interpreter (refactor/37-ir.md): no host, no guest.
 [ir]

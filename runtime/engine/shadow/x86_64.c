@@ -605,20 +605,54 @@ static void x86_gdb_before_continue(X86ShadowSpace *engine, X86ThreadState *stat
     }
 }
 
-X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
+X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) { return x86_shadow_init_why(host, NULL); }
+
+X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why) {
     enum { XSAVEOPT = 1 }; // CPUID leaf 0xd, subleaf 1, EAX bit 0
+    const char *unused;
+    if (!why) why = &unused;
     X86ShadowHost with = *host;
     if (!with.insn.read_tsc) with.insn.read_tsc = guest_clock_counter;
-    if (!x86_insn_policy_supported(&with.policy, &with.insn)) return NULL;
+    if (!x86_insn_policy_supported(&with.policy, &with.insn)) {
+        *why = "the instruction policy emulates RDRAND or RDSEED and the host gives no random bytes";
+        return NULL;
+    }
     const GuestHostCpu *cpu = guest_host_cpu();
     uint64_t xsave_mask = guest_vector_state(&cpu->xstate);
-    if (!xsave_mask) return NULL;
+    if (!xsave_mask) {
+        *why = (cpu->xstate.features & 3) != 3 ? "the host CPU record has no XSAVE state of x87 and SSE (XCR0)"
+                                                : "the host's XSAVE layout does not fit the engine's save area";
+        return NULL;
+    }
+    // --debug shadow-host-xsave, for measurements: the host's XSAVE all the same (Rosetta 2 on macOS
+    // 26 runs XSAVE and XRSTOR, not XSAVEOPT; on macOS 15 the engine then faults).
+    int host_xsave = debug_option("shadow-host-xsave") != NULL;
+    int emulate_xsave = !host_xsave && (cpu->xsave_emulated || debug_option("shadow-emulate-xsave") != NULL);
+    if (emulate_xsave) {
+        // The guest's XSAVE family is the engine's, of x87, SSE and AVX: a guest whose XCR0 has
+        // more (AVX-512's) cannot run so. Its XGETBV is the engine's whatever the baseline.
+        uint64_t guest_xcr0 = 0;
+        if (guest_cpu_x86_xgetbv(&with.policy.cpu, 0, cpu->model.words[GUEST_CPU_X86_XCR0], &guest_xcr0)) guest_xcr0 = 0;
+        if (guest_xcr0 & ~(uint64_t)7) {
+            *why = "the guest's CPU has XSAVE state beyond x87, SSE and AVX, which the emulated XSAVE family "
+                   "does not keep (choose --cpu x86-64-v3-crypto or lower)";
+            return NULL;
+        }
+        xsave_mask &= 7;
+        if (with.policy.actions[X86_INSN_XGETBV] == X86_INSN_RUN) with.policy.actions[X86_INSN_XGETBV] = X86_INSN_EMULATE;
+    }
     // The engine's records are zero as the host hands them out: what is not set here stays so,
     // untouched until used.
     X86ShadowSpace *engine = with.allocate_tables(sizeof(X86ShadowSpace));
-    if (!engine) return NULL;
+    if (!engine) {
+        *why = "the host cannot allocate the engine's record";
+        return NULL;
+    }
     engine->xsave_mask = xsave_mask;
-    engine->use_xsaveopt = !with.plain_xsave && (cpu->model.words[GUEST_CPU_X86_XSAVE] & XSAVEOPT) != 0;
+    engine->use_xsaveopt = emulate_xsave ? X86_SAVE_FXSAVE
+                                         : !(host_xsave && cpu->xsave_emulated) &&
+                                               (cpu->model.words[GUEST_CPU_X86_XSAVE] & XSAVEOPT) != 0;
+    engine->emulate_xsave = emulate_xsave;
     engine->bank_limit = X86_MAX_BANKS;
     engine->bank_code_limit = X86_BANK_BYTES;
     engine->epoch = 1;
@@ -648,7 +682,10 @@ X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
     engine->trace_faults = debug_option("shadow-faults") != NULL;
     // Before anything is translated (x86_table_index).
     x86_64_table_hash_select(1);
-    if (allocate_tables(engine)) return NULL;
+    if (allocate_tables(engine)) {
+        *why = "the host cannot allocate the engine's lookup tables";
+        return NULL;
+    }
     if (engine->host.shared) share_start(engine);
     engine->watch_ops = watch_ops;
     if (engine->host.write_guest) engine->watch_ops.write_through = watch_write_through;
@@ -668,7 +705,10 @@ X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
     // A debugger (--debug gdb=PORT): one session for the host process, which a forked child keeps.
     int gdb_port = gdb_rsp_port();
     if (gdb_port < 0) fprintf(stderr, "vmia: --debug gdb=%s: not a port\n", debug_option("gdb"));
-    if (gdb_port < 0 || (gdb_port > 0 && !gdb_rsp_active() && x86_gdb_init(engine, gdb_port) != 0)) return NULL;
+    if (gdb_port < 0 || (gdb_port > 0 && !gdb_rsp_active() && x86_gdb_init(engine, gdb_port) != 0)) {
+        *why = "--debug gdb: cannot start the debugger's server";
+        return NULL;
+    }
     return engine;
 }
 
@@ -1207,6 +1247,7 @@ static int hybrid_decode_page_from(X86ShadowSpace *engine, const unsigned char *
             return 0;
         }
         int sys = x86_insn_system(&d);
+        if (engine->emulate_xsave && x86_insn_xsave_family(&d)) sys = X86_SYSTEM_XSAVE;
         if (sys != X86_SYSTEM_NONE &&
             !(sys == X86_SYSTEM_SEGMENT_BRANCH && !d.has_gs && engine->host.hybrid_enter_tramp)) {
             ++engine->stats.hybrid_sys_rejects;
@@ -1436,6 +1477,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine->spaces.banks[bank_idx].cells,
         .insn_actions = engine->host.policy.actions,
         .isa = &engine->host.policy.isa,
+        .emulate_xsave = engine->emulate_xsave,
         .immutable = !engine->host.refresh_code && !gdb_rsp_active(),
         .frames_on_stack = engine->host.frames_on_stack,
         .vendor_amd = guest_cpu_vendor(&engine->host.policy.cpu) == GUEST_CPU_VENDOR_AMD,
@@ -2019,6 +2061,7 @@ static void share_fingerprint_set(X86ShadowSpace *engine) {
     own.immutable = !engine->host.refresh_code;
     own.frames_on_stack = engine->host.frames_on_stack != 0;
     own.vendor_amd = guest_cpu_vendor(&engine->host.policy.cpu) == GUEST_CPU_VENDOR_AMD;
+    own.emulate_xsave = engine->emulate_xsave != 0;
     own.divert = !engine->host.refresh_code && engine->host.pause_thread;
     own.poll_safe_points = engine->host.poll_safe_points && !own.divert;
     own.table_hash = (uint8_t)x86_table_hash;

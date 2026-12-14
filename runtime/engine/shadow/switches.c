@@ -13,5 +13,8 @@ const DebugOptionInfo x86_shadow_debug_options[] = {
     {"shadow-banks", "COUNT[:BYTES]", "at most COUNT banks of translated code per process, of BYTES each"},
     {"shadow-faults", NULL, "report each fault the engine takes for the guest"},
     {"shadow-unchecked", NULL, "check no page of translated code against the guest's writes"},
+    {"shadow-emulate-xsave", NULL,
+     "save the guest's vectors with FXSAVE and emulate its XSAVE family, as on a host without XSAVE (Rosetta 2)"},
+    {"shadow-host-xsave", NULL, "save the guest's vectors with the host's XSAVE even where it is emulated (measurements)"},
     {NULL, NULL, NULL},
 };

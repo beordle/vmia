@@ -35,9 +35,9 @@
 #    worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios). Build the
 #    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64. The release's
-#    macOS vmia, without Objective-C, links whole against the framework stubs
-#    (tools/build_macos_cross.sh --no-sign), and so does the x86-64 one Rosetta runs (--arch x86_64;
-#    refactor/51-release.md).
+#    macOS vmia, without Objective-C, links whole against the framework stubs, its arm64 and x86_64
+#    slices joined into one universal executable (tools/build_macos_cross.sh --no-sign,
+#    tools/macho_fat.py; refactor/51-release.md).
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
@@ -335,6 +335,7 @@ install.ps1                         -
 tests/release/installer.ps1         -
 tests/release/macos_cross.sh        -
 runtime/tools/build_macos_cross.sh  G
+runtime/tools/macho_fat.py          G
 runtime/tools/rcodesign.sh          G
 runtime/tools/collect_notices.py    VH
 runtime/tools/release_notices.txt   VH
@@ -656,16 +657,26 @@ check_G() {
         g_failed="$g_failed x86_64-vmia"
     fi
     check_ios "$frameworks" "$@" || g_failed="$g_failed ios-worker"
-    # The release archive's two vmia (tools/build_macos_cross.sh): no Objective-C, and the
-    # frameworks linked through the .tbd stubs, so a symbol missing from one fails here. Unsigned:
-    # rcodesign is the release's (refactor/51-release.md).
-    for arch in arm64 x86_64; do
-        if ! ZIG="$zig" sh "$runtime/tools/build_macos_cross.sh" "$out/G/cross" --arch "$arch" --no-sign \
-                >"$out/G/cross-$arch.log" 2>&1; then
-            sed 's/^/    /' "$out/G/cross-$arch.log" | tail -n 30
-            g_failed="$g_failed cross-vmia-$arch"
+    # The release archive's universal vmia (tools/build_macos_cross.sh): its two slices, each with
+    # no Objective-C and the frameworks linked through the .tbd stubs, so a symbol missing from one
+    # fails here, joined by tools/macho_fat.py; llvm-lipo, where there is one, reads the result
+    # back. Unsigned: rcodesign is the release's (refactor/51-release.md).
+    if ! ZIG="$zig" sh "$runtime/tools/build_macos_cross.sh" "$out/G/cross" --no-sign >"$out/G/cross.log" 2>&1; then
+        sed 's/^/    /' "$out/G/cross.log" | tail -n 30
+        g_failed="$g_failed cross-vmia"
+    elif [ "$(python3 "$runtime/tools/macho_fat.py" --archs "$out/G/cross/vmia" 2>&1)" != 'x86_64 arm64' ] ||
+            [ "$(python3 "$runtime/tools/macho_fat.py" --archs \
+                "$out/G/cross/ELFRuntimeWorker.app/Contents/MacOS/ELFRuntimeWorker" 2>&1)" != arm64 ]; then
+        printf '    %s\n' "the universal vmia is not x86_64 and arm64, or its worker not arm64 alone"
+        g_failed="$g_failed cross-vmia-universal"
+    else
+        lipo=$(command -v llvm-lipo || command -v llvm-lipo-18 || true)
+        if [ -z "$lipo" ]; then
+            printf '  %s\n' 'G: universal vmia not read back by llvm-lipo (not installed)'
+        elif ! "$lipo" "$out/G/cross/vmia" -verify_arch x86_64 arm64; then
+            g_failed="$g_failed cross-vmia-lipo"
         fi
-    done
+    fi
     if [ -z "$g_failed" ]; then pass G; else fail G "Darwin link:$g_failed"; fi
 }
 

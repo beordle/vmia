@@ -125,7 +125,7 @@ typedef struct X86ThreadState {
     // The guest's PKRU, which RDPKRU and WRPKRU read and write when the guest's CPU has PKU
     // (engine/shadow/x86_64_system.c): the host's is never the guest's.
     uint32_t pkru;
-    uint32_t use_xsaveopt; // the host's save instruction, selected at engine initialization
+    uint32_t use_xsaveopt; // the host's save instruction, selected at engine initialization (X86_SAVE_FXSAVE)
     uint64_t gs_base;
     uint16_t segment_selectors[6]; // ES, CS, SS, DS, FS, GS
     uint32_t compat_tls[3][3]; // Linux GDT entries 12–14: base, limit, flags
@@ -303,6 +303,9 @@ typedef struct {
     const uint8_t *insn_actions;
     // The instruction set the guest is held to (abi/isa_policy.h); NULL holds it to none.
     const struct GuestIsaPolicy *isa;
+    // Non-zero on a host that runs no XSAVE family (X86ShadowSpace.emulate_xsave): the guest's
+    // XSAVE, XSAVEOPT, XSAVEC (x86_insn_xsave_family) go to the engine (X86_SYSTEM_XSAVE).
+    int emulate_xsave;
     int immutable;              // Non-zero for read-only RX code (allows direct jump patching)
     // Non-zero for a block translated ahead of time (with `immutable`), whose code nothing writes
     // once it is placed, as a host that forbids writing code (iOS) requires: its indirect branches

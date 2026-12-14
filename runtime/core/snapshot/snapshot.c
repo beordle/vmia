@@ -2209,8 +2209,14 @@ static int restore_header(KernelSnapshotRestore *restore, RestoreState *state, u
     const char *message =
         guest_isa_restore(&restore->cpu, enforced, restore->host_cpu, restore->translator, &restore->isa, &shortfall);
     if (message)
-        return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s", message,
-                    shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "");
+        return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s%s", message,
+                    shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "",
+                    // What a snapshot more hosts restore is taken from: a lower named baseline.
+                    // x86-64-v2 is what the browser page runs (it has no AVX).
+                    restore->cpu.machine == GUEST_X86_64 && restore->cpu.baseline != GUEST_CPU_HOST
+                        ? " (a snapshot of a guest run with a lower baseline, such as --cpu x86-64-v2, restores on more "
+                          "hosts)"
+                        : "");
     // Its signal frames, the ones on its stacks now among them, are laid out as on the CPU it was
     // shown, which a named baseline fixes whatever the host (abi/signal_layout.h).
     if (kernel_signal_set_cpu(restore->process, &restore->cpu))

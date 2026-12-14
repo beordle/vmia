@@ -4,9 +4,9 @@
 // command, it maps the RunSpec onto an instance, a supervisor process over the guest's host
 // directories (instance.h, instance_service.h), and asks it for the first member, giving it the
 // start record (worker_start.h) that the worker runs from. The AArch64 worker is the copy of this
-// executable in ELFRuntimeWorker.app beside it, signed into the App Sandbox; the x86-64 build,
-// which Rosetta runs, is its own worker, and the AArch64 build hands it an x86-64 guest
-// (hand_over; refactor/06-hosts.md section 6.4.7).
+// executable in ELFRuntimeWorker.app beside it, signed into the App Sandbox; the x86-64 build, the
+// x86_64 slice of the universal vmia, which Rosetta runs on Apple Silicon, is its own worker, and
+// the AArch64 slice hands it an x86-64 guest (hand_over; refactor/06-hosts.md section 6.4.7).
 //
 // An instance with a name answers at STATE_DIR/run/NAME (host/posix/control.h) from a thread of
 // this process: `stop`, `exec`, `snapshot` of its first process (the worker's checkpoint gate,
@@ -24,6 +24,7 @@
 #include "process.h"
 #include "rootfs.h"
 #include "serial.h"
+#include "slice.h"
 #include "worker_start.h"
 #include "host/posix/control.h"
 #include "host/posix/preflight.h"
@@ -1037,21 +1038,20 @@ static void console_input_end(ConsoleInput *console) {
 
 // ---- vmia run, vmia restore -------------------------------------------------------------------------
 
-// ---- An x86-64 guest on Apple Silicon: the x86-64 vmia, under Rosetta ------------------------------
+// ---- An x86-64 guest on Apple Silicon: the x86_64 slice, under Rosetta ------------------------------
 //
-// This build's worker runs AArch64 guests; the x86-64 vmia beside it (X86_64_VMIA, built by
-// build_macos_cross.sh --arch x86_64 or build_macos_rosetta.sh) runs x86-64 ones, as its own
-// launcher, supervisor and worker. The guest's machine is what core reads: the ELF header of its
-// first program, found as the guest would find it (host/posix/program_machine.h), or its snapshot's
-// header (kernel_snapshot_source_machine), or --platform. For an x86-64 one this process becomes
-// that vmia, with this command line, before it starts anything: the instance, its name, -d and
-// what `vmia exec` and `vmia snapshot` reach are that vmia's (refactor/06-hosts.md section 6.4.7).
-// What cannot be told beforehand (a pack at a URL, a post-copy snapshot) stays here, and this
-// worker says it cannot run it.
+// vmia is one universal executable (host/darwin/slice.h). Its arm64 slice's worker runs AArch64
+// guests; its x86_64 slice runs x86-64 ones, as its own launcher, supervisor and worker: under
+// Rosetta on Apple Silicon, natively on an Intel Mac. The guest's machine is what core reads: the
+// ELF header of its first program, found as the guest would find it (host/posix/program_machine.h),
+// or its snapshot's header (kernel_snapshot_source_machine), or --platform. For an x86-64 one the
+// arm64 slice replaces this process with the x86_64 slice of the same executable, with this command
+// line, before it starts anything: the instance, its name, -d and what `vmia exec` and
+// `vmia snapshot` reach are the x86_64 slice's (refactor/06-hosts.md section 6.4.7). What cannot be
+// told beforehand (a pack at a URL, a post-copy snapshot) stays here, and this worker says it cannot
+// run it.
 
 #if defined(__aarch64__)
-#define X86_64_VMIA "vmia-x86_64"
-
 // The machine of the guest `spec` starts: 0 with *machine, or a negative errno when it cannot be
 // told before the instance starts.
 static int guest_machine(const RunSpec *spec, GuestMachine *machine) {
@@ -1091,28 +1091,39 @@ static int guest_machine(const RunSpec *spec, GuestMachine *machine) {
     return error;
 }
 
-// Becomes the x86-64 vmia when `spec` starts an x86-64 guest. Returns -1 for any other guest, and
-// INSTANCE_FAILED, with why, when that vmia cannot be started.
+// Becomes the x86_64 slice of this executable when `spec` starts an x86-64 guest: the same process,
+// the same descriptors and environment (posix_spawn with POSIX_SPAWN_SETEXEC, as execv, but with the
+// slice named). Returns -1 for any other guest, and INSTANCE_FAILED, with why, when that slice
+// cannot be started.
 static int hand_over(const RunSpec *spec) {
     GuestMachine machine;
     if (guest_machine(spec, &machine) || machine != GUEST_X86_64) return -1;
-    char executable[PATH_MAX], resolved[PATH_MAX], x86_64[PATH_MAX];
+    char executable[PATH_MAX], resolved[PATH_MAX];
     uint32_t capacity = sizeof(executable);
     if (!command_words || _NSGetExecutablePath(executable, &capacity) || !realpath(executable, resolved))
-        return fail("an x86-64 guest: cannot find this executable, beside which the x86-64 vmia is");
-    *strrchr(resolved, '/') = '\0';
-    if (snprintf(x86_64, sizeof(x86_64), "%s/" X86_64_VMIA, resolved) >= (int)sizeof(x86_64))
-        return fail("an x86-64 guest: the path of the x86-64 vmia is too long");
-    if (access(x86_64, X_OK))
-        return fail("an x86-64 guest, and this vmia runs AArch64 ones: the x86-64 vmia, %s, is not there (%s)", x86_64,
-                    strerror(errno));
-    command_words[0] = x86_64;
-    fflush(NULL);
-    execv(x86_64, command_words);
-    if (errno == EBADARCH)
-        return fail("an x86-64 guest, which the x86-64 vmia runs under Rosetta, and Rosetta is not installed: "
+        return fail("an x86-64 guest: cannot find this executable, whose x86_64 part runs it");
+    char *command = command_words[0];
+    command_words[0] = resolved;
+    posix_spawnattr_t attributes;
+    int error = posix_spawnattr_init(&attributes);
+    if (error) return fail("an x86-64 guest: %s", strerror(error));
+    error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETEXEC);
+    if (!error) error = darwin_spawn_slice(&attributes, CPU_TYPE_X86_64);
+    if (!error) {
+        fflush(NULL);
+        error = posix_spawn(NULL, resolved, NULL, &attributes, command_words, environ);
+    }
+    posix_spawnattr_destroy(&attributes);
+    command_words[0] = command;
+    // Without Rosetta the kernel will not run an x86_64 slice (EBADARCH); without an x86_64 slice
+    // (a thin arm64 vmia) it cannot honour the preference (EBADEXEC).
+    if (error == EBADARCH)
+        return fail("an x86-64 guest, which vmia runs under Rosetta, and Rosetta is not installed: "
                     "install it with `softwareupdate --install-rosetta --agree-to-license`, then run this again");
-    return fail("an x86-64 guest: cannot start the x86-64 vmia %s: %s", x86_64, strerror(errno));
+    if (error == EBADEXEC)
+        return fail("an x86-64 guest, and this vmia (%s) has no x86_64 part: the release's vmia is universal "
+                    "(lipo -archs %s says x86_64 arm64)", resolved, resolved);
+    return fail("an x86-64 guest: cannot start the x86_64 part of %s: %s", resolved, strerror(error));
 }
 #endif
 
@@ -1169,6 +1180,7 @@ static int spawn_framebuffer_viewer(pid_t *viewer, char *control) {
     error = posix_spawn_file_actions_init(&actions);
     if (!error) {
         error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+        if (!error) error = darwin_spawn_slice(&attr, DARWIN_SLICE_SELF);
         for (int fd = 0; !error && fd <= STDERR_FILENO; ++fd)
             if (fcntl(fd, F_GETFD) >= 0) error = posix_spawn_file_actions_addinherit_np(&actions, fd);
         if (!error) error = posix_spawn(viewer, executable, &actions, &attr, argv, environ);

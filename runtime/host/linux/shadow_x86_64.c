@@ -1351,10 +1351,13 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .name_code = perf_map.fd >= 0 ? name_code : NULL,
         .shared = banks,
     };
-    if (!(own->shadow = x86_shadow_init(&host))) {
+    const char *why = NULL;
+    if (!(own->shadow = x86_shadow_init_why(&host, &why))) {
         if (banks == &shared.banks) shared.taken = 0; // a view stays, unused
         free(own);
-        return "cannot start the shadow engine";
+        static char message[256];
+        snprintf(message, sizeof(message), "cannot start the shadow engine%s%s", why ? ": " : "", why ? why : "");
+        return message;
     }
     LinuxEngineSpace **link = &engine.spaces;
     while (*link) link = &(*link)->next;

@@ -98,6 +98,7 @@ typedef struct {
     uint8_t immutable, frames_on_stack, divert, poll_safe_points;
     uint8_t table_hash, counting;
     uint8_t vendor_amd; // X86TranslateRequest.vendor_amd
+    uint8_t emulate_xsave; // X86TranslateRequest.emulate_xsave (0 in fingerprints from before it)
     uint32_t table_size;
     uint64_t counts; // where a counting build's code counts (shadow_emit.h, x86_64_site_counts)
     uint8_t actions[X86_INSN_CLASS_COUNT];
@@ -193,7 +194,12 @@ struct X86ShadowSpace {
     X86ShadowHost host;
     KernelMutex lock;
     uint64_t xsave_mask; // the guest vector state threads keep (guest_vector_state)
-    uint32_t use_xsaveopt;
+    uint32_t use_xsaveopt; // X86ThreadState.use_xsaveopt: XSAVE, XSAVEOPT or X86_SAVE_FXSAVE
+    // The host runs no XSAVE family (GuestHostCpu.xsave_emulated, Rosetta 2), or --debug
+    // shadow-emulate-xsave says to act so: threads keep x87, SSE and AVX alone, saved with FXSAVE and
+    // vector moves (X86_SAVE_FXSAVE), and the guest's XSAVE, XSAVEOPT, XSAVEC, XRSTOR and XGETBV are
+    // the engine's (x86_64_system.c, emulated_xsave; refactor/06-hosts.md section 6.4.7).
+    int emulate_xsave;
     int gdb_entry_pending; // a debugger is attached and the guest has not yet stopped for it (gdb_rsp.h)
 
     unsigned char *table; // the lookup table's address: its empty header

@@ -280,8 +280,6 @@ typedef struct {
     // RSP (Windows): X86TranslateRequest.frames_on_stack.
     int frames_on_stack;
     int poll_safe_points; // X86TranslateRequest.poll_safe_points
-    // The host probe validated the basic XSAVE instruction for the engine's save area.
-    int plain_xsave;
     // Optional, for profilers: names [start, start + size) of a bank, translated code or a bank's
     // stubs, as shadow.KIND.RIP (KIND: body, lookup, stub, bank; tests/perf/README.md). The
     // engine calls it under its lock, as it places the code.
@@ -308,6 +306,9 @@ typedef struct X86ShadowSpace X86ShadowSpace;
 // for the engine. The engine's records come from host->allocate_tables, zero and untouched until
 // used (a new worker's pages are faulted in as it runs).
 X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host);
+// x86_shadow_init, and on NULL *why (when `why` is not NULL) says which of those it lacked, a
+// constant string.
+X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why);
 // What the guest's RDTSC reads in translated code under `policy`, as the counter of the vDSO's
 // fast clocks (core/task/vdso.h), which read it with RDTSC: the host's TSC (`lfence; rdtsc`, its rate
 // measured) when RDTSC runs as the host does it, the CPU's TSC is invariant and the host keeps its

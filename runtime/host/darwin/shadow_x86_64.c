@@ -6,15 +6,14 @@
 #include "guest_services.h"
 #include "memory_x86_64.h"
 
-#include <cpuid.h>
 #include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
-#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <sys/ucontext.h>
@@ -47,60 +46,6 @@ static pthread_key_t state_key;
 static X86ShadowSpace *shadow; // the engine of the process's memory (darwin_x86_shadow_init)
 static _Thread_local uint64_t private_retry_address, private_retry_pc;
 static const DarwinX86ShadowHost *worker; // darwin_x86_shadow_init
-static sigjmp_buf xsave_probe_return;
-static GuestHostCpu darwin_cpu;
-
-static void xsave_probe_fault(int signal) {
-    (void)signal;
-    siglongjmp(xsave_probe_return, 1);
-}
-
-static uint32_t probe_xsave(void) {
-    struct sigaction action = {.sa_handler = xsave_probe_fault}, previous;
-    sigemptyset(&action.sa_mask);
-    if (sigaction(SIGILL, &action, &previous)) return 0;
-    volatile uint32_t enabled = 0;
-    if (!sigsetjmp(xsave_probe_return, 1)) {
-        uint32_t low, high;
-        _Alignas(64) unsigned char area[X86_XSAVE_BYTES] = {0};
-        __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
-        uint32_t mask = low & 7u; // x87, SSE, AVX
-        if ((mask & 3u) == 3u) {
-            __asm__ volatile("xsave64 %0" : "+m"(area) : "a"(mask), "d"(0) : "memory");
-            __asm__ volatile("xrstor64 %0" :: "m"(area), "a"(mask), "d"(0) : "memory");
-            enabled = mask;
-        }
-    }
-    sigaction(SIGILL, &previous, NULL);
-    return enabled;
-}
-
-static int check_rosetta_xstate(void) {
-    guest_host_cpu_probe(&darwin_cpu);
-    if (darwin_cpu.xstate.features) return 0;
-    int translated = 0;
-    size_t size = sizeof(translated);
-    if (sysctlbyname("sysctl.proc_translated", &translated, &size, NULL, 0) || translated != 1) return 0;
-
-    // Darwin Rosetta can implement XGETBV and XSAVE while hiding OSXSAVE in leaf 1.
-    // This describes the engine's save area, independently of the advertised guest CPU.
-    unsigned a, b, c, d;
-    unsigned mask = probe_xsave();
-    if (!mask) return 0;
-    GuestX86Xstate *area = &darwin_cpu.xstate;
-    area->features = mask;
-    area->size = GUEST_X86_XSTATE_LEGACY + GUEST_X86_XSTATE_HEADER;
-    if (mask & 4u) {
-        __cpuid_count(0xd, 2, a, b, c, d);
-        if (!a || b < area->size || b > X86_XSAVE_BYTES || a > X86_XSAVE_BYTES - b) return 0;
-        area->offset[2] = b;
-        area->bytes[2] = a;
-        area->size = b + a;
-    }
-    guest_host_cpu_adopt(&darwin_cpu);
-    return 1;
-}
-
 static CodeBank *bank_for(void *address) {
     for (size_t i = 0; i < X86_MAX_BANKS; ++i) {
         CodeBank *bank = &banks[i];
@@ -160,8 +105,11 @@ static void refresh_code(void *address, size_t size) {
         abort();
 }
 
+static int tables_errno; // the last allocate_tables that failed: its errno, for the message
+
 static void *allocate_tables(size_t size) {
     void *tables = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (tables == MAP_FAILED) tables_errno = errno;
     return tables == MAP_FAILED ? NULL : tables;
 }
 
@@ -287,7 +235,6 @@ fatal:;
 const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *policy, const DarwinX86ShadowHost *host_of,
                                    X86ShadowSpace **engine) {
     worker = host_of;
-    int plain_xsave = check_rosetta_xstate();
     static X86ThreadState probe;
     if (pthread_key_create(&state_key, NULL) || state_key > INT32_MAX / sizeof(void *) ||
         pthread_setspecific(state_key, &probe))
@@ -318,12 +265,26 @@ const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *pol
         .lock_memory = host_of->lock_memory,
         .unlock_memory = host_of->unlock_memory,
         .try_lock_memory = host_of->try_lock_memory,
-        .plain_xsave = plain_xsave,
         .policy = *policy,
         .insn = {.random = host_random_bytes},
         .trace = debug_option("shadow-trace") != NULL,
     };
-    if (!(shadow = x86_shadow_init(&host))) return "cannot start the x86_64 shadow engine";
+    const char *why = "no reason given";
+    if (!(shadow = x86_shadow_init_why(&host, &why))) {
+        // Each fact the start rests on, so that one failure on a Mac says which.
+        const GuestHostCpu *cpu = guest_host_cpu();
+        int translated = 0;
+        size_t size = sizeof(translated);
+        if (sysctlbyname("sysctl.proc_translated", &translated, &size, NULL, 0)) translated = 0;
+        static char message[512];
+        snprintf(message, sizeof(message),
+                 "cannot start the x86_64 shadow engine: %s (host: translated %d, XSAVE family %s; the host CPU "
+                 "record's XCR0 %#llx, area %u bytes of the engine's %u; last allocation error: %s)",
+                 why, translated, cpu->xsave_emulated ? "emulated (host/darwin/rosetta_cpu.c)" : "the CPU's",
+                 (unsigned long long)cpu->xstate.features, (unsigned)cpu->xstate.size, (unsigned)X86_XSAVE_BYTES,
+                 tables_errno ? strerror(tables_errno) : "none");
+        return message;
+    }
     *engine = shadow;
     const int signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};

@@ -15,7 +15,8 @@
 #                    instead of a release (a local directory is the release workflow's own test of
 #                    this script)
 #   --target TARGET  the archive to install (default: this machine's: linux-x86_64,
-#                    linux-aarch64 or macos-arm64)
+#                    linux-aarch64 or macos-arm64, whose universal vmia is Apple Silicon's and
+#                    Intel's)
 #   --restore URL    then run `vmia restore URL` on this terminal (a snapshot saved by the browser
 #                    page; https only). It names the URL's host, warns that the snapshot's program
 #                    runs with your account's permissions, and asks (y/N) on the terminal; with
@@ -209,9 +210,12 @@ install_vmia() {
     fi
     case "$target" in
         macos-*)
-            printf '%s\n' 'vmia install: the macOS build is compiled only: cross-built on Linux, not yet run on a Mac by' \
-                'the project. It runs AArch64 Linux programs; it cannot restore the browser page'"'"'s snapshots,' \
-                'which are x86-64. It has no window (--gui) and no GPU (--gpu). Please report what you find.'
+            printf '%s\n' 'vmia install: the macOS build is compiled only: cross-built on Linux, run by the project only' \
+                'on GitHub'"'"'s hosted macOS runners (virtual machines), not yet on a Mac of a user'"'"'s own. Its one' \
+                'vmia runs AArch64 Linux programs on Apple Silicon, and x86-64 ones (and the browser page'"'"'s' \
+                'snapshots) with its x86-64 part: under Rosetta on Apple Silicon' \
+                '(softwareupdate --install-rosetta --agree-to-license), natively on an Intel Mac.' \
+                'It has no window (--gui) and no GPU (--gpu). Please report what you find.'
             ;;
     esac
 }
@@ -233,8 +237,12 @@ next_steps() {
             printf '  %s shell\n' "$vmia"
             ;;
         macos-*)
-            arch=aarch64
-            [ "$target" = macos-arm64 ] || arch=x86_64
+            # The guest this Mac runs without Rosetta: AArch64 on Apple Silicon, x86-64 on Intel.
+            arch=x86_64
+            if [ "$target" = macos-arm64 ] && { [ "$(uname -m)" = arm64 ] ||
+                    [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; }; then
+                arch=aarch64
+            fi
             printf '\nNext, with an Alpine Linux root for the guest:\n'
             printf '  curl -fsSLO https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/%s/alpine-minirootfs-3.21.3-%s.tar.gz\n' "$arch" "$arch"
             printf '  mkdir alpine && tar -xzf alpine-minirootfs-3.21.3-%s.tar.gz -C alpine\n' "$arch"
@@ -338,8 +346,9 @@ main() {
         Linux:aarch64|Linux:arm64) host=linux-aarch64 ;;
         Darwin:arm64) host=macos-arm64 ;;
         Darwin:x86_64)
-            # A shell under Rosetta on Apple Silicon says x86_64 too.
-            if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; then host=macos-arm64; fi
+            # One archive, whose vmia is universal (arm64 and x86_64): an Intel Mac runs its x86_64
+            # part. A shell under Rosetta on Apple Silicon says x86_64 too.
+            host=macos-arm64
             ;;
     esac
     if [ -z "$target" ]; then

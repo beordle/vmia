@@ -96,6 +96,10 @@ extern uint32_t x86_darwin_state_offset;
 #define X86_VECTOR_LIVE 3396
 // Whether to save vector state with XSAVEOPT instead of XSAVE.
 #define X86_USE_XSAVEOPT 3428
+// X86ThreadState.use_xsaveopt: 0 XSAVE, 1 XSAVEOPT, X86_SAVE_FXSAVE FXSAVE and the upper halves of
+// ymm0-15 by vector moves, in XSAVE's standard format, on a host that runs no XSAVE family (Rosetta
+// 2; X86ShadowSpace.emulate_xsave, engine/shadow/x86_64_internal.h).
+#define X86_SAVE_FXSAVE 2
 #define X86_GS_BASE 3432
 // The guest's code segment (X86ThreadState.segment_selectors[1]): 0x23 while it runs 32-bit code.
 #define X86_CODE_SEGMENT 3442

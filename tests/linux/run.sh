@@ -144,6 +144,9 @@ fi
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=2 "$here/share.c" -o "$out/libshare_b.so"
 # A program built for x86-64-v3.
 "${CC:-cc}" -O3 -march=x86-64-v3 "$here/march.c" -o "$out/march_v3"
+# The guest's XSAVE family, the CPU's and emulated (xsave.c), static and with glibc's lazy binding.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/xsave.c" -o "$out/xsave"
+"${CC:-cc}" -O1 -Wl,-z,lazy "$here/xsave.c" -o "$out/xsave_dynamic"
 # Snapshots, FUSE and AF_UNIX sockets in the guest.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
@@ -461,6 +464,16 @@ expect shadow-sse-float 0 $run --root / "$out/sse_float"
 expect_same shadow-sse-float "$out/sse_float.want"
 expect shadow-interp-sse-float 0 timeout 300 $run --debug interp --cpu x86-64-v2 --root / "$out/sse_float"
 expect_same shadow-interp-sse-float "$out/sse_float.want"
+# The guest's XSAVE family as a v3 CPU has it: the host's XSAVE, and the engine's emulation of it for
+# a host without one (Rosetta 2; --debug shadow-emulate-xsave), which must print the same; glibc's
+# lazy binding saves the vector registers with XSAVE then (runtime/refactor/06-hosts.md 6.4.7).
+expect shadow-xsave 0 $run --cpu x86-64-v3-crypto --root / "$out/xsave"
+expect_line shadow-xsave stdout PASSED
+selected shadow-xsave && cp "$out/shadow-xsave.out" "$out/xsave.want"
+expect shadow-xsave-emulated 0 $run --cpu x86-64-v3-crypto --debug shadow-emulate-xsave --root / "$out/xsave"
+expect_same shadow-xsave-emulated "$out/xsave.want"
+expect shadow-xsave-emulated-dynamic 0 $run --cpu x86-64-v3-crypto --debug shadow-emulate-xsave --root / "$out/xsave_dynamic"
+expect_line shadow-xsave-emulated-dynamic stdout PASSED
 expect "shadow-spawn" 0 $run --root / "$out/spawn"
 expect_line "shadow-spawn" stdout PASSED
 

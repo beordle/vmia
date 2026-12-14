@@ -20,13 +20,16 @@ GitHub Releases 加一行安装脚本（主渠道）；npm 只发 WebAssembly SD
   自己写的 `.tbd` 链接桩，Objective-C 部分（窗口、Metal）不在其中，用 rcodesign 做 ad hoc 签名。
   `tests/release/macos_cross.sh` 现在在 GitHub 托管的 Apple Silicon runner 上跑（第 2.4 节）：main 的每次 push 和
   每次发布。在它第一次通过并记下之前，归档的 Quick Start、安装脚本和 README 仍说它"compiled only"。
-- **macOS arm64 归档里也有 x86-64 的 vmia（Rosetta）。** `vmia-x86_64` 由同一个脚本
-  `build_macos_cross.sh --arch x86_64` 交叉构建（zig 0.15.2 现在链接得了 `arch/x86_64/shadow_entry.S`，以前说
-  不能是旧结论）。arm64 的 `vmia` 把 x86-64 guest（x86-64 程序，或 x86-64 的快照，浏览器页面的快照就是）交给它
-  （06-hosts.md 第 6.4.7 节）。同样只编译过。单独的 `macos-rosetta-x86_64` 归档仍只能在 Mac 上用 Xcode 构建，
+- **macOS 归档里的 `vmia` 是一个通用（fat）可执行文件：arm64 和 x86_64 两个 slice。** 同一个脚本
+  `build_macos_cross.sh`（默认 `--arch universal`）分别交叉构建、签名两个 slice（zig 0.15.2 现在链接得了
+  `arch/x86_64/shadow_entry.S`，以前说不能是旧结论），再用 `tools/macho_fat.py` 拼起来。arm64 slice 把 x86-64
+  guest（x86-64 程序，或 x86-64 的快照，浏览器页面的快照就是）交给同一个文件的 x86_64 slice，Rosetta 运行它；
+  Intel Mac 原生运行 x86_64 slice（06-hosts.md 第 6.4.7 节）。以前归档里另有一个 `vmia-x86_64`，现在没有了；
+  归档名 `vmia-macos-arm64.tar.gz` 不变（安装脚本、镜像、下载索引都按它找），Intel Mac 的 `install.sh` 也装它。
+  同样只编译过。单独的 `macos-rosetta-x86_64` 归档仍只能在 Mac 上用 Xcode 构建，
   发布不带它。
 - **验证：Linux x86-64 在 Linux runner 上运行，Windows x64 在真 Windows runner 上运行，macOS arm64 在 GitHub
-  托管的 Apple Silicon runner（`macos-15`，一台虚拟机）上运行。** 其余只查内容和构建元数据
+  托管的 Apple Silicon runner（`macos-15`、`macos-26`，虚拟机）上运行。** 其余只查内容和构建元数据
   （`verify_archive.py --inspect-only`）。两个安装脚本在各自的 runner 上对发布目录装一次。
 - **发布在 GitHub 托管的 runner 上。** `publish-github` 不检出仓库，不运行仓库的代码，唯一的凭据是
   `contents: write` 的 `GITHUB_TOKEN`。原先单独的 `vmia-publish` 自托管机器不再需要（第 4 节说权衡）。
@@ -42,7 +45,7 @@ GitHub Releases 加一行安装脚本（主渠道）；npm 只发 WebAssembly SD
 | `vmia-linux-aarch64.tar.gz` | `build_linux.sh --arch aarch64` | `vmia` | 只查内容（有 `VMIA_LINUX_ARM64_RUNNER` 时 preflight 另跑 Blender） |
 | `vmia-windows-x86_64.zip` | `build_windows.sh`（zig，MinGW） | `vmia.exe` | 在 Windows x64 runner 上运行：`--version`、`--sandbox none` 下的计数器；`install.ps1` 装一次（`tests/release/installer.ps1`） |
 | `vmia-windows-aarch64.zip` | `build_windows.sh --arch aarch64` | `vmia-arm64.exe` | 只查内容 |
-| `vmia-macos-arm64.tar.gz` | Linux 上 `build_macos_cross.sh --arch arm64` 和 `--arch x86_64`；Mac 上 `build_macos.sh` 和 `build_macos_rosetta.sh` | `vmia`、`ELFRuntimeWorker.app`、`vmia-x86_64` | 查内容、Mach-O 头（CPU、`vmia-x86_64` 的 page zero）和 rcodesign 读回的签名；`verify-macos` 在 GitHub 托管的 Apple Silicon runner 上跑 `tests/release/macos_cross.sh`（第 2.4 节）；在它第一次通过并记下之前仍算**只编译过** |
+| `vmia-macos-arm64.tar.gz` | Linux 上 `build_macos_cross.sh`（两个 slice，`macho_fat.py` 拼接）；Mac 上 `build_macos.sh` 和 `build_macos_rosetta.sh`，同样拼接 | 通用的 `vmia`（x86_64、arm64）、`ELFRuntimeWorker.app`（只有 arm64） | 查内容、每个 slice 的 Mach-O 头（CPU、x86_64 slice 的 page zero）和 rcodesign 逐个 slice 读回的签名；`verify-macos` 在 GitHub 托管的 `macos-15`、`macos-26`（Apple Silicon）和 `macos-15-intel`、`macos-26-intel` 上跑 `tests/release/macos_cross.sh`（第 2.4 节）；在它第一次通过并记下之前仍算**只编译过** |
 | `vmia-wasm.tar.gz`、`vmia-runtime.tar.gz` | `wasm-sdk.yml` | 两个模块；npm 包 | Node.js 里离线安装并运行（`tests/release/wasm_sdk.sh`） |
 
 每个归档另有 `README.md`（Quick Start）、`BUILD-INFO`、许可与第三方声明，同以前。Quick Start 按构建方式
@@ -52,7 +55,7 @@ GitHub Releases 加一行安装脚本（主渠道）；npm 只发 WebAssembly SD
 
 ### 2.1 编译和链接
 
-与检查 G 的链接相同：`zig cc -target aarch64-macos.13.0`（`--arch x86_64`：`x86_64-macos.13.0`，加
+与检查 G 的链接相同：`zig cc -target aarch64-macos.15.0`（`--arch x86_64`：`x86_64-macos.15.0`；最低 macOS 15，以前是 13.0，加
 `-Wl,-pagezero_size,0x1000`，同 `build_macos_rosetta.sh`），`tools/macos-sdk-stubs` 补 zig 没有的几个 SDK
 头文件。不同在于它要链接成能运行的程序：
 
@@ -79,8 +82,9 @@ arm64 的 macOS 只运行签过名的代码，vmia 还要 `com.apple.security.hy
   核对写在脚本里的 SHA-256（与该版本自己的 `SHA256SUMS` 一致，2026-12-14 取得），放进
   `~/.cache/vmia/rcodesign-0.29.0`；`RCODESIGN` 指向一个现成的也行，但版本必须是 0.29.0。
 - **它只是构建工具**，不进发布物，不链接进 vmia；许可不影响归档的声明。新依赖的说明即本节。
-- **签什么**：与 `build_macos.sh`、`build_macos_rosetta.sh` 相同。`vmia` ad hoc 签名，带 `host/darwin/hv.plist`；
-  `vmia-x86_64` ad hoc 签名，不带权限，不带 hardened runtime（Rosetta 下没有 Hypervisor.framework）；
+- **签什么**：与 `build_macos.sh`、`build_macos_rosetta.sh` 相同，每个 slice 拼接前各签一次（签名只覆盖自己那个
+  slice，偏移从 slice 开头算，拼接不动它）。arm64 slice ad hoc 签名，带 `host/darwin/hv.plist`；
+  x86_64 slice ad hoc 签名，不带权限，不带 hardened runtime（Rosetta 下没有 Hypervisor.framework）；
   `ELFRuntimeWorker.app`（`vmia` 的副本加 `Info.plist`）ad hoc 签名，hardened runtime，带
   `host/darwin/sandbox.plist`。
 - **怎样查**：rcodesign 自己的 `verify` 声明还不可信，所以脚本读回签名（`print-signature-info`），确认标志
@@ -93,12 +97,22 @@ arm64 的 macOS 只运行签过名的代码，vmia 还要 `com.apple.security.hy
 ### 2.3 在 Mac 上第一次运行
 
 `tests/release/macos_cross.sh ARCHIVE [vmia-macos-check.tar.gz]`：不需要检出、Xcode 或 zig，几分钟。每一步打印
-PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发回来的总结（macOS 版本、Rosetta 是否安装、各步结果）。
+PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发回来的总结（macOS 版本、Apple Silicon 还是 Intel、Rosetta 是否安装、
+各步结果）。Apple Silicon 和 Intel Mac 都能跑（Rosetta 下的 shell 被拒：要原生运行）。
 
-- **AArch64，同以前**：`codesign --verify --strict` 三个签名并查权限，`--version` 与 `BUILD-INFO` 相同，Alpine
+- **归档**：`vmia` 是通用的（`lipo -archs` 是 `x86_64 arm64`，没有 lipo 时用 `file`），worker 只有 arm64，
+  没有 `vmia-x86_64`；`codesign --verify --strict` 整个文件、每个 slice（`--arch`）和 worker，arm64 slice 有
+  hypervisor 权限、x86_64 slice 没有权限；`arch -x86_64 vmia --version`（和 Apple Silicon 上的
+  `arch -arm64 vmia --version`）与 `BUILD-INFO` 相同。
+- **哪个 slice 在跑**：带 `--name` 的实例起来后看 `vmia run` 那个进程的 `ps -o flags` 里的 `P_TRANSLATED`
+  （0x20000）：Apple Silicon 上 x86-64 实例的进程被翻译（交接后的 x86_64 slice，pid 不变），AArch64 实例的
+  不被翻译；Intel Mac 上都不被翻译。
+
+- **AArch64（Apple Silicon）**：`--version` 与 `BUILD-INFO` 相同，Alpine
   3.21.3 AArch64（校验 SHA-256）里运行 busybox，`--gpu` 与 `--gui` 被拒，计数 shell 被 `vmia snapshot --exit`
-  后 `vmia restore` 接着数下去。
-- **x86-64，经 `vmia` 交给 Rosetta 下的 `vmia-x86_64`**：`vmia-x86_64 --version`；Alpine x86-64 里的 busybox
+  后 `vmia restore` 接着数下去。Intel Mac 上改为：AArch64 的 busybox 被拒（非零状态，并说原因）；`--gpu` 与
+  `--gui` 用 x86-64 的根查。
+- **x86-64，Apple Silicon 上 arm64 slice 交给 Rosetta 下的 x86_64 slice，Intel 上直接运行**：Alpine x86-64 里的 busybox
   （目录根、rootfs pack 根、`--platform linux/amd64`），`uname -m` 是 `x86_64`；`vmia exec` 进一个带 `--name`
   的 x86-64 实例；在这台 Mac 上快照并恢复一个 x86-64 计数 shell；恢复别处做的两个快照并接着数下去。没装
   Rosetta 时，x86-64 的运行必须以 125 结束并说怎样装（`softwareupdate --install-rosetta`），其余 x86-64 步骤
@@ -111,21 +125,27 @@ PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发
   用 Linux vmia 恢复并接着数下去，才写进归档。`linux.snap` 的基线是 `x86-64-v3-crypto`：Rosetta 不提供其中的
   特性时恢复会报 "the guest cannot run on this CPU"，脚本单独说出这一种失败。
 
-### 2.4 在 GitHub 托管的 Apple Silicon runner 上
+### 2.4 在 GitHub 托管的 macOS runner 上（Apple Silicon 和 Intel）
 
 仓库公开以后，GitHub 托管的 macOS runner 对它免费，所以 2.3 节的脚本不再靠所有者手动在 Mac 上跑：
 
 - **每次 push 到 main**（`runtime.yml` 调 `suites.yml`，`macos_cross: true`；`regression.yml` 也可选它）：
   `macos-cross-stage` 在项目自己的 Linux runner（`[self-hosted, Linux, X64, vmia]`）上用
   `release_artifact.sh macos-arm64 dev` 构建归档、用 `macos_fixtures.sh` 做快照，作为工件 `macos-cross` 上传；
-  `macos-cross` 在 `macos-15`（arm64；`macos-14` 已退役，`macos-latest` 现在是 `macos-26`）上下载它们，跑
-  `macos_cross.sh`，把总结写进作业摘要。
+  `macos-cross` 是一个矩阵，在 `macos-15`、`macos-26`（arm64；`macos-14` 已退役，`macos-latest` 现在是
+  `macos-26`）和 `macos-15-intel`、`macos-26-intel`（x86-64；GitHub 文档 2026-12-14 列出的 Intel 标签就是这两个，
+  `macos-13` 已不在其中）上各下载它们，跑 `macos_cross.sh`，把总结写进作业摘要。macOS 15 和 26 都跑，因为两者的
+  Rosetta 不同（26 能执行 XGETBV 和 XSAVE，15 不能；06-hosts.md 第 6.4.7 节）。Intel Mac 的结果只有这两个
+  runner 给出。
 - **每次发布**（`release.yml` 的 `verify-macos`）：对 `build` 上传的那个归档（`release-native`）和
   `stage-macos-check` 的 `macos-check` 跑同一个脚本，另查总结里的 `BUILD-INFO` 就是这次的版本和提交；
   `bundle` 等它通过才打包，所以发布不再有手动的 Mac 步骤。
 - **托管作业**：没有 secret，令牌只有 `contents: read`，只检出 `macos_cross.sh` 一个文件，运行的是自托管作业
-  构建的字节。先装 Rosetta（`softwareupdate --install-rosetta --agree-to-license`，已有就跳过），让 x86-64 的
-  步骤也跑；有一步 SKIP 也算失败，免得在缺了什么时悄悄通过。
+  构建的字节。arm64 的 runner 上先装 Rosetta（`softwareupdate --install-rosetta --agree-to-license`，已有就跳过），
+  让 x86-64 的步骤也跑；有一步 SKIP 也算失败，免得在缺了什么时悄悄通过。
+- **Xcode 编译**：`ci.yml` 的 `macos-xcode` 在 `macos-15` 上用 Xcode 的 clang（`-Werror`）跑 `build_macos.sh` 和
+  `build_macos_rosetta.sh`，只编译不运行，抓 zig 交叉构建看不到的、只有 Xcode 的编译器和 SDK 才报的错。它在
+  GitHub 托管的 runner 上，所以 pull request（包括 fork 的）也跑；它不碰自托管 runner。
 - **谁能触发**：构建作业在自托管 runner 上，条件与其他自托管作业相同（维护者在 main 上的 push、main 上的手动
   运行、新建的版本标签；守卫 `guard.sh` 也只放这些）。托管作业依赖它，所以也只在这些事件上跑；pull request
   （包括 fork 来的）既不会到自托管 runner，也不会得到这个作业。
@@ -137,7 +157,8 @@ PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发
 
 `install.sh`（POSIX sh）与 `install.ps1`（Windows PowerShell 5.1 和 PowerShell 7）做同样的事：
 
-1. 认出机器：`uname -s`/`uname -m`（Rosetta 里的 shell 由 `sysctl.proc_translated` 认出是 Apple Silicon），
+1. 认出机器：`uname -s`/`uname -m`（macOS 不论 Apple Silicon 还是 Intel 都装 `macos-arm64`，里面的 vmia 是通用的；
+   下一步提示里的 guest 架构按机器选，Rosetta 里的 shell 由 `sysctl.proc_translated` 认出是 Apple Silicon），
    `PROCESSOR_ARCHITEW6432`/`PROCESSOR_ARCHITECTURE`。`--target`/`-Target` 可以指定。
 2. 选版本：`--version TAG`，否则读 `https://github.com/REPO/releases/latest` 的重定向
    （`.../releases/tag/TAG`；curl 的 `%{redirect_url}`，wget 的 `Location` 头，PowerShell 的
@@ -200,7 +221,7 @@ check-hosts ─┬─ preflight (release-preflight.yml, full)
              ├─ build-wasm (wasm-sdk.yml)
              ├─ build ─┬─ verify-linux
              │         ├─ verify-windows
-             │         └─ verify-macos (macos-15, contents: read) ← 也要 stage-macos-check
+             │         └─ verify-macos (macos-15/26, -intel, contents: read) ← 也要 stage-macos-check
              └─ stage-macos-check
 bundle (Linux, 生成 SHA256SUMS.txt) ← preflight、build-wasm 和三个 verify
 publish-github (ubuntu-latest, contents: write) ← bundle，只在标签上
@@ -248,16 +269,19 @@ publish-wisp (vmia-publish, 可选镜像) ← publish-github
   `--version v0.1.0-alpha.4 --dry-run` 对真的 wisp.me 镜像跑过（2026-12-14）；github.com 在这里不可达，
   重定向只对假 curl 跑过。
 - `macos_cross.sh` 的快照步骤用 Linux worker 跑过（计数在快照处停在 19，恢复后从 20 数到 60）。
-- 检查 G 链接交叉构建的两个 vmia（arm64、x86-64）；`release_artifact.sh macos-arm64` 的归档里有
-  `vmia-x86_64`，`verify_archive.py --inspect-only` 查了三个 Mach-O 的 CPU、`vmia-x86_64` 的 `__PAGEZERO`
-  （0x1000）和 rcodesign 读回的签名标志与权限。
+- 检查 G 链接交叉构建的两个 slice 并拼成通用 vmia；`release_artifact.sh macos-arm64` 的归档里只有一个
+  `vmia`，`llvm-lipo-18 -info` 说 `x86_64 arm64`、`-verify_arch x86_64 arm64` 通过，`ELFRuntimeWorker` 只有
+  arm64；`verify_archive.py --inspect-only` 查了每个 slice 的 CPU、x86_64 slice 的 `__PAGEZERO`（0x1000）和
+  rcodesign 逐个 slice 读回的签名标志与权限（2026-12-14）。
 - `macos_fixtures.sh` 做出快照，Linux vmia 恢复它们；`macos_cross.sh` 的流程用 Linux vmia 顶替 Mac 的两个 vmia
   跑过（只证明脚本逻辑，x86-64 的各步通过）。
 
 **没运行过**：
 
-- 交叉构建的 macOS vmia（两个都是）一次也没在 Mac 上运行过：arm64 把 x86-64 guest 交给 `vmia-x86_64`、
-  Rosetta 下的运行和快照恢复、没装 Rosetta 时的提示，都未验证（06-hosts.md 第 6.4.7 节）；Mach-O 能否被 dyld 加载、ad hoc 签名和权限能否被内核
+- 交叉构建的通用 macOS vmia 一次也没在 Mac 上运行过（CI 的 `macos-15`、`macos-26`、`macos-15-intel`、`macos-26-intel` 作业
+  还没有记录到结果）：arm64 slice 以 x86_64 slice 启动自己（`posix_spawn` + `setbinpref`）、Rosetta 下的运行和快照恢复、
+  Intel Mac 上的原生运行、没装 Rosetta 时的提示，都未验证（06-hosts.md 第 6.4.7 节）；macOS 能否接受拼接后
+  各 slice 的签名也未验证；Mach-O 能否被 dyld 加载、ad hoc 签名和权限能否被内核
   接受、worker 能否在 App Sandbox 里起来，都未验证。
 - `install.ps1` 和 `tests/release/installer.ps1` 只写了，没有在 PowerShell 里运行过（这里没有
   PowerShell）；第一次运行是 release 工作流的 `verify-windows`。`& { param(...) } @args` 靠 `@args`

@@ -1,7 +1,8 @@
 name: release
 
 # Every archive is built on the Linux project runner; Linux x86-64 is verified there, Windows x64
-# on the Windows project runner and macOS arm64 on GitHub's hosted Apple Silicon runner; the GitHub
+# on the Windows project runner and the macOS archive's universal vmia on GitHub's hosted Apple
+# Silicon and Intel runners; the GitHub
 # Release is published from a GitHub-hosted runner that checks out nothing and holds no credential
 # but GITHUB_TOKEN (runtime/refactor/51-release.md).
 on:
@@ -67,9 +68,10 @@ jobs:
     with:
       version: ${{ github.event_name == 'push' && github.ref_name || inputs.tag || 'dev' }}
 
-  # Linux x86-64 and AArch64, Windows x64 and ARM64, and macOS arm64 cross-built with zig and
-  # signed with rcodesign. The macOS arm64 archive carries the x86-64 vmia too, which runs x86-64
-  # guests under Rosetta (runtime/refactor/06-hosts.md section 6.4.7).
+  # Linux x86-64 and AArch64, Windows x64 and ARM64, and macOS cross-built with zig and signed with
+  # rcodesign. The macOS archive's vmia is universal: its arm64 slice runs AArch64 guests and hands
+  # x86-64 ones to its x86_64 slice, which Rosetta runs, and which an Intel Mac runs natively
+  # (runtime/refactor/06-hosts.md section 6.4.7).
   build:
     needs: check-hosts
     runs-on: [self-hosted, Linux, X64, vmia]
@@ -199,13 +201,19 @@ jobs:
           } finally { Pop-Location }
           & (Join-Path $check 'tests/release/installer.ps1') $release $env:VMIA_RELEASE_VERSION $env:COMMIT
 
-  # The uploaded macOS arm64 archive on GitHub's hosted Apple Silicon runner (macos-15), as
-  # suites.yml's macos-cross runs it on each push to main: a fresh VM, no secret, a read-only token,
-  # only the script checked out; Rosetta installed, and a skipped step fails as a failed one does.
-  # A VM on GitHub's runner, not a Mac with a user's own setup.
+  # The uploaded macOS archive on GitHub's hosted runners, as suites.yml's macos-cross runs it on
+  # each push to main: macos-15 and macos-26 (Apple Silicon: the arm64 slice, and the x86_64 slice
+  # under Rosetta, installed) and macos-15-intel and macos-26-intel (the x86_64 slice, natively).
+  # Rosetta differs between macOS 15 and 26 (XGETBV and XSAVE run on 26 only), hence both. A fresh VM each, no secret, a
+  # read-only token, only the script checked out; the script asserts which slice ran, and a skipped
+  # step fails as a failed one does. VMs on GitHub's runners, not Macs with a user's own setup.
   verify-macos:
     needs: [build, stage-macos-check]
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26, macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -224,14 +232,17 @@ jobs:
           name: macos-check
           path: ${{ runner.temp }}/check
       - name: Rosetta
+        if: runner.arch == 'ARM64'
         run: /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
-      - name: Run the macOS arm64 archive (tests/release/macos_cross.sh)
+      - name: Run the macOS archive (tests/release/macos_cross.sh)
         shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           status=0
           sh tests/release/macos_cross.sh "$RUNNER_TEMP/release/vmia-macos-arm64.tar.gz" \
             "$RUNNER_TEMP/check/vmia-macos-check.tar.gz" 2>&1 | tee "$RUNNER_TEMP/macos-cross.log" || status=$?
-          { echo "### macOS arm64 archive on GitHub's Apple Silicon runner"; echo '```'
+          { echo "### macOS archive on GitHub's $RUNNER_LABEL runner"; echo '```'
             sed -n '/^==== SUMMARY/,$p' "$RUNNER_TEMP/macos-cross.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           grep -q "^archive: vmia-macos-arm64.tar.gz (vmia $VMIA_RELEASE_VERSION ($GITHUB_SHA))" "$RUNNER_TEMP/macos-cross.log" ||
             { echo "the archive is not $VMIA_RELEASE_VERSION ($GITHUB_SHA)" >&2; status=1; }
@@ -305,13 +316,15 @@ jobs:
             - Windows x64: run by the release workflow on a Windows runner, a service in Session 0:
               a Linux ELF counter with `--sandbox none`, and the installer. The default AppContainer
               sandbox is not exercised there.
-            - macOS Apple Silicon: cross-built on Linux with zig and signed ad hoc with rcodesign;
-              run by the release workflow on GitHub's hosted Apple Silicon runner, a VM
-              (`tests/release/macos_cross.sh`: AArch64 and, under Rosetta, x86-64 guests,
-              snapshots and restores), not on a physical Mac with a user's own setup.
-              It has no window (`--gui`) and no GPU (`--gpu`). The archive also has `vmia-x86_64`,
-              to which `vmia` hands x86-64 programs and snapshots (the browser page's are x86-64);
-              it runs under Rosetta (`softwareupdate --install-rosetta`).
+            - macOS (`vmia-macos-arm64.tar.gz`): one universal `vmia` (arm64 and x86_64),
+              cross-built on Linux with zig and signed ad hoc with rcodesign. Run by the release
+              workflow on GitHub's hosted runners, which are VMs, not physical Macs with a user's
+              own setup (`tests/release/macos_cross.sh`): on Apple Silicon (macOS 15 and 26), AArch64
+              guests, and x86-64 programs and snapshots (the browser page's are x86-64), which
+              `vmia` runs with its own x86_64 part under Rosetta
+              (`softwareupdate --install-rosetta`); on an Intel Mac (macOS 15 and 26), x86-64
+              guests only, natively. The Intel results come from those runners alone.
+              It has no window (`--gui`) and no GPU (`--gpu`).
             - Linux AArch64 and Windows ARM64: contents and build metadata checked; not run.
             - The WebAssembly modules and the `@vmia/runtime` package: tested in Node.js.
         run: |

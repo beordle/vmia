@@ -227,15 +227,22 @@ jobs:
           retention-days: 3
           overwrite: true
 
-  # The archive on Apple Silicon: GitHub's hosted macos-15 runner (arm64), a fresh VM for the job, free
-  # for a public repository. No secret and a read-only token; it checks out only the script and runs
-  # the bytes macos-cross-stage built. With Rosetta installed, so that the x86-64 steps run too; a
-  # step that is skipped fails the job, as one that fails does. A VM on GitHub's runner, not a Mac
+  # The archive's universal vmia on GitHub's hosted runners, a fresh VM for each job, free for a
+  # public repository: macos-15 and macos-26 (Apple Silicon: the arm64 slice, and the x86_64 slice
+  # under Rosetta, installed so that the x86-64 steps run too; Rosetta runs XGETBV and XSAVE on 26
+  # only, hence both) and macos-15-intel and macos-26-intel (an Intel Mac: the x86_64 slice,
+  # natively). No secret and a read-only token; each checks out only the script and runs the bytes
+  # macos-cross-stage built. The script asserts which slice ran (tests/release/macos_cross.sh); a
+  # step that is skipped fails the job, as one that fails does. VMs on GitHub's runners, not Macs
   # with a user's own setup (Gatekeeper's quarantine of a browser download, another macOS version).
   macos-cross:
     if: inputs.macos_cross
     needs: macos-cross-stage
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26, macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -251,15 +258,18 @@ jobs:
           name: macos-cross
           path: ${{ runner.temp }}/macos-cross
       - name: Rosetta
+        if: runner.arch == 'ARM64'
         run: /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
       - name: Run the archive (tests/release/macos_cross.sh)
         shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           in="$RUNNER_TEMP/macos-cross"
           status=0
           sh tests/release/macos_cross.sh "$in/vmia-macos-arm64.tar.gz" "$in/vmia-macos-check.tar.gz" 2>&1 |
             tee "$RUNNER_TEMP/macos-cross.log" || status=$?
-          { echo "### macOS archive on GitHub's Apple Silicon runner"; echo '```'
+          { echo "### macOS archive on GitHub's $RUNNER_LABEL runner"; echo '```'
             sed -n '/^==== SUMMARY/,$p' "$RUNNER_TEMP/macos-cross.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           if [ "$status" = 0 ] && grep -q '^SKIP' "$RUNNER_TEMP/macos-cross.log"; then
             echo 'macos_cross.sh skipped a step: here every step is to run' >&2

@@ -1,4 +1,5 @@
-// The macOS x86-64 worker: `vmia` built for x86-64, which Rosetta runs, started as a worker of an
+// The macOS x86-64 worker: the x86_64 slice of the universal `vmia`, which Rosetta runs on Apple
+// Silicon and an Intel Mac runs natively, started as a worker of an
 // instance (host/darwin/launch.c, instance_role; its supervisor is host/darwin/instance.c). One
 // guest process, whose x86-64 code the shadow engine translates (engine/shadow/x86_64.c, hosted by
 // shadow_x86_64.c); the kernel layer is every macOS worker's, darwin_guest.c over core/. Mirror:
@@ -492,7 +493,7 @@ static const DebugOptionInfo worker_debug_options[] = {
 const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_options, gdb_rsp_debug_options,
                                                          snapshot_session_debug_options, darwin_gui_debug_options,
                                                          worker_debug_options, NULL};
-// Rosetta's process has no App Sandbox: the worker is this executable itself.
+// The x86_64 slice has no App Sandbox: the worker is this executable itself (it enters Seatbelt).
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,
                                .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
