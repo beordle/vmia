@@ -36,7 +36,7 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" HEAD
           label=${GITHUB_REF_NAME#npm/}
           # One version scheme: @vmia/runtime X.Y.Z-alpha.N is the WebAssembly build of the native
-          # release vX.Y.Z-alpha.N (the GitHub Release, runtime/refactor/49-release.md), so its tag
+          # release vX.Y.Z-alpha.N (the GitHub Release, runtime/refactor/51-release.md), so its tag
           # must already exist and name this commit (the checkout above fetched every tag).
           if [[ "$(git rev-parse --verify "refs/tags/$label^{commit}")" != "$GITHUB_SHA" ]]; then
             echo "::error::Tag the native release $label on this commit first"

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the Apple Silicon macOS vmia on a host that is not a Mac (the release archive
-# macos-arm64, refactor/49-release.md): zig cc for aarch64-macos, as check G links it, with
+# macos-arm64, refactor/51-release.md): zig cc for aarch64-macos, as check G links it, with
 #
 # - the declaration stubs of tools/macos-sdk-stubs for the few SDK headers zig does not ship;
 # - link stubs of the frameworks vmia calls (tools/macos-sdk-stubs/Frameworks/*.tbd): text files

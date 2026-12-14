@@ -1036,7 +1036,7 @@ static const char *unsupported(const RunSpec *spec) {
     if (spec->restore && spec->argv.count) return "a restore takes no program";
 #ifndef VMIA_HAS_COCOA
     // The release archive cross-built on Linux (tools/build_macos_cross.sh) links no Objective-C:
-    // no window and no Metal device (host/darwin/objc_absent.c, refactor/49-release.md).
+    // no window and no Metal device (host/darwin/objc_absent.c, refactor/51-release.md).
     if (spec->gui && strcmp(spec->gui, "headless") && strcmp(spec->gui, "headless-once") && strcmp(spec->gui, "host"))
         return "--gui with a window is not in this build (it has no Cocoa); --gui=headless is";
     if (spec->gpu == RUN_GPU_ON) return "--gpu is not in this build (it has no Metal)";

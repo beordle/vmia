@@ -95,7 +95,7 @@ cp "$runtime/embed/web/index.html" "$runtime/embed/web/mini_desktop.html" "$runt
     "$runtime/embed/web/desktop.mjs" "$runtime/embed/web/screen.mjs" "$runtime/embed/web/keys.mjs" \
     "$runtime/embed/web/gl.mjs" "$runtime/embed/web/webgpu_gl.mjs" "$runtime/embed/web/webgpu_vk.mjs" "$runtime/embed/web/audio.mjs" \
     "$runtime/embed/web/translator.mjs" "$runtime/embed/web/store.mjs" "$runtime/embed/web/workspace_store.mjs" "$out/"
-# The one-line installers of the native vmia (refactor/49-release.md): the page's site serves them
+# The one-line installers of the native vmia (refactor/51-release.md): the page's site serves them
 # (curl -fsSL https://play.wisp.me/install.sh | sh); they download from GitHub Releases.
 cp "$runtime/../install.sh" "$runtime/../install.ps1" "$out/"
 if [ -n "$relay" ]; then

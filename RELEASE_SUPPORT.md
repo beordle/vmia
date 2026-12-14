@@ -21,7 +21,7 @@ Run the same host checks locally with `sh tests/release/check_host.sh` on either
 
 Each check extracts the uploaded archive and verifies `vmia --version` against its version label and Git commit. On Linux a Linux ELF counter continues from a checkpoint; on Windows the counter runs to its end. Both runners install their archive with the one-line installer from the release directory. Native binaries report `vmia VERSION (COMMIT)`. Unstamped developer builds report `vmia dev (unknown)`.
 
-The Apple Silicon macOS archive is cross-built on Linux with zig and signed ad hoc with rcodesign (`runtime/refactor/49-release.md`). It is **compiled only**: the project has not run it on a Mac. It has no window (`--gui` takes only `--gui=headless`) and no GPU (`--gpu`); both say "not in this build". There is no macOS x86-64 (Rosetta) archive: zig cannot link its assembly.
+The Apple Silicon macOS archive is cross-built on Linux with zig and signed ad hoc with rcodesign (`runtime/refactor/51-release.md`). It is **compiled only**: the project has not run it on a Mac. It has no window (`--gui` takes only `--gui=headless`) and no GPU (`--gpu`); both say "not in this build". There is no macOS x86-64 (Rosetta) archive: zig cannot link its assembly.
 
 Linux AArch64, Windows ARM64, and the WebAssembly modules are preview archives checked for contents and build metadata. They have separate development tests where noted in the [capability matrix](tests/matrix/CAPABILITY_MATRIX.md). Apple Hypervisor, cross-OS migration, browser integration, and physical iOS or ESP32 devices are outside the release acceptance check.
 

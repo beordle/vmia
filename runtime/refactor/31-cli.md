@@ -232,7 +232,7 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 - 本地文件和回环地址照旧，不问。
 
 主机名取自 URL 的 authority：去掉 `user@` 和端口，小写；`http://127.0.0.1.evil.example/` 不算回环。
-一行安装脚本的 `--restore URL`（`install.sh`、`install.ps1`，`49-release.md` 第 3.1 节）在下载任何东西之前
+一行安装脚本的 `--restore URL`（`install.sh`、`install.ps1`，`51-release.md` 第 3.1 节）在下载任何东西之前
 按同样的规则问（它只收 https），问过以后以 `vmia restore --yes` 运行，不问第二次。验证：`tests/cli` 的
 `test_restore_trust`，以及本机手工在伪终端里答 n 和 y、无终端时被拒；Windows 和 macOS 只编译过。
 

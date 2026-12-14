@@ -40,7 +40,7 @@ case "$target" in
         ;;
     macos-arm64)
         # On a Mac, with Xcode; elsewhere cross-built with zig, without Cocoa and Metal, and signed
-        # with rcodesign (refactor/49-release.md): compiled only until it is run on a Mac.
+        # with rcodesign (refactor/51-release.md): compiled only until it is run on a Mac.
         if [ "$(uname -s)" = Darwin ]; then
             sh "$tools/build_macos.sh" "$build"
         else

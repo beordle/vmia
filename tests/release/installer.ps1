@@ -1,4 +1,4 @@
-# The one-line Windows installer (install.ps1 at the repository's root, refactor/49-release.md)
+# The one-line Windows installer (install.ps1 at the repository's root, refactor/51-release.md)
 # against a release directory: the archives and SHA256SUMS.txt the release workflow publishes.
 # Installs this machine's archive into a temporary directory, checks the installed vmia.exe's
 # version, reinstalls over it, and sees a tampered archive and a missing checksum line refused.

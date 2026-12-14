@@ -1,6 +1,6 @@
 #!/bin/sh
 # The first run on a Mac of the macOS archive cross-built on Linux (runtime/tools/build_macos_cross.sh,
-# runtime/refactor/49-release.md): until this passes on Apple Silicon, that archive is "compiled
+# runtime/refactor/51-release.md): until this passes on Apple Silicon, that archive is "compiled
 # only". A few minutes; needs only the archive, curl and the network (Alpine's minirootfs for
 # AArch64, checked against its SHA-256), no checkout, no Xcode, no zig.
 #

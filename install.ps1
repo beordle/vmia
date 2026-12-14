@@ -24,7 +24,7 @@
 #
 # The archive must match its line in the release's SHA256SUMS.txt, or nothing is installed. Nothing
 # is sent anywhere but the downloads themselves. Windows PowerShell 5.1 and PowerShell 7 both run it.
-# Design: runtime/refactor/49-release.md.
+# Design: runtime/refactor/51-release.md.
 param(
     [string]$Version = '',
     [string]$InstallDir = '',

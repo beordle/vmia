@@ -1,6 +1,6 @@
 #!/bin/sh
 # Prints the path of rcodesign, the Mach-O signer that tools/build_macos_cross.sh signs with on a
-# host that is not a Mac (refactor/49-release.md, section 3). One pinned release of
+# host that is not a Mac (refactor/51-release.md, section 3). One pinned release of
 # apple-codesign (https://github.com/indygreg/apple-platform-rs, MPL-2.0), checked against the
 # SHA-256 below (the values of that release's own SHA256SUMS) before it is run, and kept in
 # DIR (default ~/.cache/vmia/rcodesign-VERSION).

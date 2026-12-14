@@ -1,5 +1,5 @@
 #!/bin/sh
-# The one-line installer (install.sh at the repository's root, refactor/49-release.md) against a
+# The one-line installer (install.sh at the repository's root, refactor/51-release.md) against a
 # release directory: the archives and SHA256SUMS.txt the release workflow publishes. Installs this
 # machine's archive into a temporary prefix, checks the installed vmia's version, reinstalls over
 # it, and sees a tampered archive and a missing checksum line refused with nothing installed.

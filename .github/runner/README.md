@@ -41,7 +41,7 @@ include the current safeguards. Never rerun a historical workflow to bypass thes
 - No project runner holds a write credential. The GitHub release job runs on a
   GitHub-hosted runner without a checkout, with `contents: write` as its only
   permission; the npm publish job uses its GitHub-hosted OIDC flow the same way
-  (runtime/refactor/49-release.md, section 4). Only the optional wisp.me mirror
+  (runtime/refactor/51-release.md, section 4). Only the optional wisp.me mirror
   needs a separate clean VM with the `vmia-publish` label and R2 credentials:
   restrict it to reviewed release tags, destroy it after the job, and install
   GNU coreutils, AWS CLI and curl. Never give a build host that label.

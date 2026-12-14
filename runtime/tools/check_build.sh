@@ -35,7 +35,7 @@
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios). Build the
 #    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64. The release's
 #    macOS vmia, without Objective-C, links whole against the framework stubs
-#    (tools/build_macos_cross.sh --no-sign; refactor/49-release.md).
+#    (tools/build_macos_cross.sh --no-sign; refactor/51-release.md).
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
@@ -652,7 +652,7 @@ cannot assemble $assembly"
     check_ios "$frameworks" "$@" || g_failed="$g_failed ios-worker"
     # The release archive's vmia (tools/build_macos_cross.sh): no Objective-C, and the frameworks
     # linked through the .tbd stubs, so a symbol missing from one fails here. Unsigned: rcodesign
-    # is the release's (refactor/49-release.md).
+    # is the release's (refactor/51-release.md).
     if ! ZIG="$zig" sh "$runtime/tools/build_macos_cross.sh" "$out/G/cross" --no-sign >"$out/G/cross.log" 2>&1; then
         sed 's/^/    /' "$out/G/cross.log" | tail -n 30
         g_failed="$g_failed cross-vmia"
@@ -866,7 +866,7 @@ check_X() {
     fi
 }
 
-# install.sh against a release directory made of L's vmia (refactor/49-release.md): the release
+# install.sh against a release directory made of L's vmia (refactor/51-release.md): the release
 # workflow runs the same test on its own archives.
 check_installer() {
     release=$out/L/release

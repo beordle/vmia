@@ -11,5 +11,5 @@ one of these headers, check B fails and the declaration is added here.
 
 `Frameworks/*.framework/*.tbd` are link stubs, written for VMIA and not taken from Apple's SDK: each
 holds the framework's install name and only the symbols VMIA calls. `tools/build_macos_cross.sh`
-links the release's macOS vmia against them on Linux (refactor/49-release.md), and check G runs it,
+links the release's macOS vmia against them on Linux (refactor/51-release.md), and check G runs it,
 so a symbol missing from one fails G; add it to the framework's file.

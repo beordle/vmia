@@ -175,7 +175,7 @@ jobs:
       !inputs.live_handoff && !inputs.handoff_soak && !inputs.node_return_soak &&
       vars.VMIA_MACOS_RUNNER == 'true'
     # The release no longer waits for a Mac: its macOS archive is cross-built on Linux and
-    # compiled only (runtime/refactor/49-release.md). With the runner registered, this still runs.
+    # compiled only (runtime/refactor/51-release.md). With the runner registered, this still runs.
     name: Release baseline (macOS ARM64)
     runs-on: [self-hosted, macOS, ARM64, vmia]
     timeout-minutes: 65

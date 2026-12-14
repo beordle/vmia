@@ -25,7 +25,7 @@
 #                    install and run nothing
 #
 # The archive must match its line in the release's SHA256SUMS.txt, or nothing is installed. Nothing
-# is sent anywhere but the downloads themselves. Design: runtime/refactor/49-release.md.
+# is sent anywhere but the downloads themselves. Design: runtime/refactor/51-release.md.
 set -eu
 
 # The repository the releases come from: the one place it is named.

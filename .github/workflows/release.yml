@@ -2,7 +2,7 @@ name: release
 
 # Every archive is built on the Linux project runner; Linux x86-64 is verified there and Windows x64
 # on the Windows project runner; the GitHub Release is published from a GitHub-hosted runner that
-# checks out nothing and holds no credential but GITHUB_TOKEN (runtime/refactor/49-release.md).
+# checks out nothing and holds no credential but GITHUB_TOKEN (runtime/refactor/51-release.md).
 on:
   push:
     tags:
