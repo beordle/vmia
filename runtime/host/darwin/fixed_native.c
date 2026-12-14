@@ -576,6 +576,7 @@ static void map_darwin_commpage(DarwinGuestSpace *space) {
             void *dst = darwin_space_at(space, commpage_addr);
             if (dst) memcpy(dst, buf, page);
             (void)mm.host->protect(&mm, commpage_addr, page, GUEST_READ);
+            (void)mm_record_map(memory, commpage_addr, page, GUEST_READ | GUEST_ANONYMOUS | GUEST_PERMANENT);
         }
     }
 }
@@ -719,7 +720,6 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
         space->arena_low = 0;
         space->arena_end = 0;
     }
-    map_darwin_commpage(space);
     uint64_t mask = page - 1;
     size_t count = program->region_count + interpreter->region_count;
     GuestRegion *regions = calloc(count + 2, sizeof(*regions));
@@ -880,6 +880,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
              (has_interpreter && kernel_image_mappings(memory, interpreter_file, interpreter, loader_bias))))
             return "cannot record ELF file mappings";
     }
+    map_darwin_commpage(space);
     uint64_t random[4];
     arc4random_buf(random, sizeof(random));
     uint64_t boot_salt[2] = {0};
@@ -3508,7 +3509,9 @@ static void init_host(FixedProcess *self) {
 static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     FixedProcess *self = bind_space(space);
     self->process = darwin_guest_process();
-    engine.diagnostic_fd = diagnostic_fd;
+    int diag = diagnostic_fd >= 0 ? fcntl(diagnostic_fd, F_DUPFD_CLOEXEC, 3) : -1;
+    if (diag < 0) diag = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    engine.diagnostic_fd = diag;
     engine.trace = trace || engine.trace;
     engine.seccomp_trace = debug_option("seccomp-trace") != NULL;
     self->threads = 1;

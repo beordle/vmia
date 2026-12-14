@@ -758,6 +758,8 @@ int mm_mmap_noreplace_collision(const MmSpace *space, const uint64_t args[6]) {
     return in_window(space, start, size) && !mm_range_free(space->memory, start, size);
 }
 
+static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned flag);
+
 int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *source) {
     uint64_t start = args[0], length = args[1], protection = args[2], flags = args[3], offset = args[5];
     GuestMemory *memory = space->memory;
@@ -800,7 +802,7 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
         if (!in_window(space, start, size)) return -LINUX_ENOMEM;
         if (flags & LINUX_MAP_FIXED_NOREPLACE) {
             if (!mm_range_free(memory, start, size)) return -LINUX_EEXIST;
-        } else if (stack_overlap(memory, start, size)) {
+        } else if (stack_overlap(memory, start, size) || touches(memory, start, size, GUEST_PERMANENT)) {
             return -LINUX_ENOMEM;
         }
     }
@@ -838,10 +840,9 @@ int mm_unmap(const MmSpace *space, uint64_t start, uint64_t length) {
     if ((start & mask) || !length || length > UINT64_MAX - mask) return -LINUX_EINVAL;
     uint64_t size = (length + mask) & ~mask;
     if (!in_window(space, start, size)) return -LINUX_EINVAL;
+    if (touches(space->memory, start, size, GUEST_PERMANENT)) return -LINUX_EINVAL;
     return unmap_range(space, start, size);
 }
-
-static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned flag);
 
 int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t protection) {
     GuestMemory *memory = space->memory;
@@ -851,6 +852,7 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     if (length > UINT64_MAX - mask) return -LINUX_ENOMEM;
     uint64_t size = (length + mask) & ~mask;
     if (!mapped(space, start, size)) return -LINUX_ENOMEM;
+    if (touches(memory, start, size, GUEST_PERMANENT)) return -LINUX_EINVAL;
     int stack = stack_overlap(memory, start, size);
     unsigned permissions = guest_permissions(protection);
     unsigned requested = permissions & (protection & 1 ? ~0u : ~(unsigned)GUEST_READ);

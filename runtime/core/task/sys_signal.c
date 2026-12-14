@@ -1,3 +1,4 @@
+#include "core/task/darwin_workqueue.h"
 #include "core/task/sys_signal.h"
 #include "core/task/clock.h"
 #include "core/sched/sched.h"
@@ -525,6 +526,7 @@ static int arrives(KernelProcess *process, uint64_t mask, int signal, int traced
 int kernel_signal_post(KernelProcess *process, KernelTask *task, HostSignalTarget to, const LinuxSignalfdSiginfo *info) {
     int signal = (int)info->ssi_signo;
     if (signal < 1 || signal > 64) return 0;
+    kernel_darwin_workqueue_signal(process, signal);
     if (task && to == HOST_SIGNAL_THREAD && task->process != process) {
         // For the thread as `process`'s while it runs a vfork child of it: the signal waits until
         // the thread is back (core/task/vfork.h), whatever its disposition, as Linux's parent thread

@@ -358,10 +358,18 @@ static int seed_darwin_dslocal(DirFs *lower_dir, int upper) {
             "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA000001F5</string></array>\n"
             "</dict>\n</plist>\n";
         (void)write_upper_file(upper, "private/var/db/dslocal/nodes/Default/users/vmia.plist", user501);
-        const char *u501_dirs[] = {"Users", "Users/vmia", "Users/vmia/Library",
+        (void)mkdirat(upper, "Users", 0755);
+        const char *u501_dirs[] = {"Users/vmia", "Users/vmia/Library",
                                    "Users/vmia/Library/Preferences", "Users/vmia/Library/Caches"};
-        for (size_t i = 0; i < sizeof(u501_dirs) / sizeof(u501_dirs[0]); ++i)
+        const uint32_t u501_owner[4] = {1u, 501u, 20u, 0u};
+        for (size_t i = 0; i < sizeof(u501_dirs) / sizeof(u501_dirs[0]); ++i) {
             (void)mkdirat(upper, u501_dirs[i], 0755);
+            int dfd = openat(upper, u501_dirs[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd >= 0) {
+                (void)fsetxattr(dfd, "user.vmia.owner", u501_owner, sizeof(u501_owner), 0, 0);
+                close(dfd);
+            }
+        }
     }
 
     // Project all system groups from lower /private/etc/group into dslocal/nodes/Default/groups/.

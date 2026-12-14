@@ -2885,9 +2885,11 @@ done:
 
 static int container_allowed(const KernelPidTable *records, const KernelPidRecord *process,
                              const KernelDarwinContainer *entry, uint32_t uid) {
-    if (!process || process->exiting || !process->darwin_platform_binary || uid != entry->owner) return 0;
+    if (!process || process->exiting || !process->darwin_platform_binary) return 0;
     const char *identity = records->darwin_entitlements[process - records->records].identity;
-    if (process->cred.euid != entry->owner) return 0;
+    if (!strcmp(identity, "com.apple.containermanagerd") &&
+        (process->cred.euid == entry->owner || process->cred.euid == 0)) return 1;
+    if (uid != entry->owner || process->cred.euid != entry->owner) return 0;
     if (!strcmp(identity, "com.apple.secinitd")) return 1;
     return process->darwin_container_handle && !strcmp(identity, entry->identity) &&
            process->darwin_container_slot == 1 + (entry - records->darwin_containers);

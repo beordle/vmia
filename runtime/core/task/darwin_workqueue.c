@@ -33,8 +33,8 @@ enum {
     WORKQ_MAX_EVENTS = 16,
     KEVENT_IMMEDIATE = 1, KEVENT_ERROR_EVENTS = 2, KEVENT_STACK_DATA = 8, KEVENT_WORKQ = 0x20,
     KEVENT_WORKLOOP = 0x400, KEVENT_MUST_EXIST = 0x20000, KEVENT_MUST_NOT_EXIST = 0x40000,
-    EVFILT_READ = -1, EVFILT_WRITE = -2,
-    EVFILT_PROC = -5, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
+    EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_VNODE = -4,
+    EVFILT_PROC = -5, EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
     MEMORY_PRESSURE_NOTES = 7,
     EV_ADD = 1, EV_DELETE = 2, EV_ENABLE = 4, EV_DISABLE = 8, EV_ONESHOT = 0x10, EV_CLEAR = 0x20,
     EV_RECEIPT = 0x40, EV_DISPATCH = 0x80, EV_UDATA_SPECIFIC = 0x100, EV_ERROR = 0x4000,
@@ -523,7 +523,8 @@ static int64_t next_timer_deadline(const KernelProcess *process, int check_fd) {
 static int is_event_manager_event(const DarwinKevent *ev, uint64_t workloop) {
     if (workloop) return 0;
     if (ev->filter == EVFILT_TIMER) return (ev->qos & PTHREAD_PRIORITY_EVENT_MANAGER_FLAG) || !ev->qos;
-    if (ev->filter == EVFILT_USER) return (ev->qos & PTHREAD_PRIORITY_EVENT_MANAGER_FLAG) != 0;
+    if (ev->filter == EVFILT_USER || ev->filter == EVFILT_SIGNAL || ev->filter == EVFILT_VNODE)
+        return (ev->qos & PTHREAD_PRIORITY_EVENT_MANAGER_FLAG) != 0;
     return 0;
 }
 
@@ -732,6 +733,8 @@ static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
             event->event.filter == EVFILT_WORKLOOP)
             wq_set_pending(&process->darwin.workqueue, event, 0);
         if (event->event.filter == EVFILT_MEMORYSTATUS) event->event.fflags = 0;
+        if (event->event.filter == EVFILT_SIGNAL) event->event.data = 0;
+        if (event->event.filter == EVFILT_VNODE) event->event.fflags = 0;
         if (event->event.filter == EVFILT_MACHPORT) {
             const DarwinPort *port = kernel_darwin_receive_port(&process->darwin, (uint32_t)event->event.ident);
             wq_set_pending(&process->darwin.workqueue, event, port && port->message_count);
@@ -1066,6 +1069,16 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         event.flags |= EV_CLEAR;
     } else if (event.filter == EVFILT_TIMER) {
         event.flags |= EV_CLEAR;
+    } else if (event.filter == EVFILT_SIGNAL) {
+        if (event.ident < 1 || event.ident > 31) return -LINUX_EINVAL;
+        event.flags |= EV_CLEAR;
+    } else if (event.filter == EVFILT_VNODE) {
+        if (event.ident > INT32_MAX) return -LINUX_EBADF;
+        if (!(event.flags & EV_DELETE) &&
+            (!task->process->files || !task->process->files->table ||
+             !guest_fd_get(task->process->files->table, (int)event.ident)))
+            return -LINUX_EBADF;
+        event.flags |= EV_CLEAR;
     } else if (event.filter == EVFILT_READ || event.filter == EVFILT_WRITE) {
         if (event.ident > INT32_MAX) return -LINUX_EBADF;
         if (!(event.flags & EV_DELETE) &&
@@ -1125,6 +1138,9 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
     }
     if (event.filter == EVFILT_READ || event.filter == EVFILT_WRITE) {
         refresh_fd_watch(task->process, found);
+        return 0;
+    }
+    if (event.filter == EVFILT_SIGNAL || event.filter == EVFILT_VNODE) {
         return 0;
     }
     if (event.filter == EVFILT_MEMORYSTATUS) {
@@ -1549,6 +1565,36 @@ int64_t kernel_darwin_workqueue(KernelTask *task, const DarwinHost *darwin,
     case WORKQ_RETURN: return return_worker(task, darwin, continuation);
     default: return -LINUX_EOPNOTSUPP;
     }
+}
+
+void kernel_darwin_workqueue_signal(KernelProcess *process, int linux_signal) {
+    if (!process || linux_signal < 1 || linux_signal > 64) return;
+    DarwinWorkqueue *queue = &process->darwin.workqueue;
+    if (!queue->opened) return;
+    uint64_t bit = kernel_darwin_signal_mask(UINT64_C(1) << (linux_signal - 1), 1);
+    if (!bit) return;
+    uint64_t dsig = (uint64_t)(__builtin_ctzll(bit) + 1);
+    kernel_darwin_abi_lock(process);
+    int woke = 0;
+    size_t hw = queue->event_high_water;
+    if (hw > DARWIN_WORKQ_EVENTS_MAX) hw = DARWIN_WORKQ_EVENTS_MAX;
+    for (size_t i = 0; i < hw; ++i) {
+        DarwinWorkqueueEvent *slot = &queue->events[i];
+        if (slot->event.filter != EVFILT_SIGNAL || slot->event.ident != dsig || !slot->enabled)
+            continue;
+        slot->event.data++;
+        wq_set_pending(queue, slot, 1);
+        woke = 1;
+    }
+    if (woke && queue->idle) {
+        for (DarwinWorkqueueWait *w = queue->idle; w; w = w->next) {
+            if (!w->woken) {
+                kernel_blocker_signal(&w->blocker, 0);
+                break;
+            }
+        }
+    }
+    kernel_darwin_abi_unlock(process);
 }
 
 void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue) {

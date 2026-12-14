@@ -5656,7 +5656,19 @@ static int darwin_set_host_special_port(KernelTask *task, uint64_t address,
     };
     uint32_t release = channel;
     if (guest_copy_out(memory, address, &reply, sizeof(reply))) result = DARWIN_KERN_INVALID_ADDRESS;
-    else release = atomic_exchange(&instance->darwin_host_ports->channels[request.which], channel);
+    else {
+        release = atomic_exchange(&instance->darwin_host_ports->channels[request.which], channel);
+        if (request.which == DARWIN_HOST_SYSPOLICY_PORT && channel && !release) {
+            // Model XNU AppleSystemPolicy.kext early-boot upcall on HOST_SYSPOLICY_PORT (29)
+            // so launchd activates syspolicyd before lsd holds LSDBExecutionContext write lock
+            // while calling SecAssessmentTicketRegisterXPC -> com.apple.security.syspolicy.
+            DarwinMachEnvelope ping = {
+                .header = {.bits = MACH_MOVE_SEND << 8, .size = sizeof(DarwinMachHeader), .id = 0},
+            };
+            KernelChannelPart part = {.data = &ping, .length = sizeof(ping)};
+            (void)kernel_channel_try_send(instance->channels, channel, &part, 1);
+        }
+    }
     if (release) kernel_channel_unreference(instance->channels, release);
     return result;
 }
@@ -10213,7 +10225,7 @@ static int darwin_vm_region_find(const GuestMemory *memory, uint64_t addr, uint6
     unsigned best_perms = 0;
     for (size_t i = 0; i < memory->region_count; ++i) {
         const GuestRegion *r = guest_region_at(memory, i);
-        if (!r->size) continue;
+        if (!r->size || (r->permissions & GUEST_PERMANENT)) continue;
         if (r->start.value + r->size <= addr) continue;
         // A Darwin mapping may have been appended after higher-address regions.
         if (found && r->start.value >= best_start) continue;
