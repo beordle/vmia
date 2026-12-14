@@ -529,9 +529,15 @@ static void test_info(void) {
     check(info.ruid == getuid() && info.euid == geteuid() && info.rgid == getgid() && info.egid == getegid() &&
               info.suid == geteuid() && info.fsuid == geteuid() && info.sgid == getegid() && info.fsgid == getegid(),
           "info-creds", "its credentials, the caller's here");
+    // The same request in a larger struct: the mask asks nothing beyond what every kernel gives,
+    // so whatever its version none of the fields past the first is filled. Not 0xaa in the mask
+    // too: 6.19 and 7.0 read bit 5 there as PIDFD_INFO_SUPPORTED_MASK and write supported_mask at
+    // offset 72 of an 80-byte struct (7.1 moved it to 80).
     unsigned char larger[80];
     memset(larger, 0xaa, sizeof(larger));
+    memset(larger, 0, sizeof(uint64_t));
     int tail_zero = 1;
+    errno = 0;
     int done = ioctl(fd, PIDFD_GET_INFO_SIZED(sizeof(larger)), larger);
     for (size_t i = sizeof(struct pidfd_info_v0); i < sizeof(larger); ++i) tail_zero &= larger[i] == 0;
     check(!done && tail_zero && ((struct pidfd_info_v0 *)larger)->pid == (uint32_t)pid, "info-larger",
