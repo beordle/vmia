@@ -536,7 +536,8 @@ async function saveAndLoad(page, name, home) {
     }
 
     // A snapshot the native vmia took of the counter (pipes, no terminal) at its second tick, and one
-    // with the host's default CPU baseline, loaded here (the page has stopped).
+    // with the host's default CPU baseline (x86-64-v3-crypto on most machines, which the page's
+    // interpreter executes: refactor/34-wasm.md section 5.4), loaded here (the page has stopped).
     if (nativeVmia) {
       for (const cpu of ['x86-64-v2', null]) {
         const file = join(work, `native-${cpu ?? 'default'}.vmia-snap`);
@@ -548,8 +549,7 @@ async function saveAndLoad(page, name, home) {
         const loaded = await load(page, file);
         const what = `${name}: load of a native snapshot (--cpu ${cpu ?? 'default'})`;
         if (loaded.error) {
-          if (cpu) failed(what, loaded.error);
-          else note(`${what}: refused, the page says why: ${loaded.error}`);
+          failed(what, loaded.error);
           continue;
         }
         try {

@@ -212,6 +212,14 @@ static void test_cpuid(void) {
     guest_cpu_x86_cpuid(&v3, 0xd, 1, r);
     CHECK_EQ(r[0], 1); // XSAVEOPT only
     CHECK(!r[1] && !r[2] && !r[3]);
+    // No host behind the engine (the IR's on WebAssembly answers zeros): the same leaf, so that a
+    // guest sees one XSAVE on every host it moves between.
+    memset(r, 0, sizeof r);
+    guest_cpu_x86_cpuid(&v3, 0xd, 0, r);
+    CHECK(r[0] == 7 && r[1] == 2696 && r[2] == 2696 && r[3] == 0);
+    memset(r, 0, sizeof r);
+    guest_cpu_x86_cpuid(&v3, 0xd, 1, r);
+    CHECK(r[0] == 1 && !r[1] && !r[2] && !r[3]);
     host_cpuid(0xd, 2, r);
     guest_cpu_x86_cpuid(&v3, 0xd, 2, r); // AVX state: kept
     CHECK_EQ(r[0], 256);

@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -54,9 +55,25 @@ int linux_memory_copy_in(void *host, uint64_t size, int protection, const MmSour
     return mprotect(host, (size_t)size, protection) ? -errno : 0;
 }
 
+int linux_memory_zero_tail(void *host, uint64_t size, int protection, int fd, uint64_t offset, uint64_t guest_page) {
+    long host_page = sysconf(_SC_PAGESIZE);
+    struct stat status;
+    if (host_page <= 0 || guest_page <= (uint64_t)host_page || fstat(fd, &status) || !S_ISREG(status.st_mode))
+        return 0;
+    uint64_t end = (uint64_t)status.st_size, mask = (uint64_t)host_page - 1, guest_mask = guest_page - 1;
+    // The file's offsets from the first host page past its end to the end of the guest page that
+    // holds it, within the mapping.
+    uint64_t from = (end + mask) & ~mask, to = (end + guest_mask) & ~guest_mask;
+    if (from < offset) from = offset;
+    if (to > offset + size) to = offset + size;
+    if (from >= to) return 0;
+    void *at = (unsigned char *)host + (from - offset);
+    void *result = mmap(at, (size_t)(to - from), protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    return result == MAP_FAILED ? -errno : 0;
+}
+
 static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                     const MmSource *source, uint64_t offset) {
-    (void)space;
     void *want = (void *)(uintptr_t)start;
     if (source && source->contents) {
         // A copy, which MM_REPLACE alone may put over what is there.
@@ -75,7 +92,10 @@ static int host_map(const MmSpace *space, uint64_t start, uint64_t size, unsigne
     void *result = mmap(want, (size_t)size, host_protection(access), map_flags, source ? (int)source->host_file : -1,
                         (off_t)offset);
     if (result == MAP_FAILED) return -errno;
-    if (result == want) return 0;
+    if (result == want)
+        return source ? linux_memory_zero_tail(want, size, host_protection(access), (int)source->host_file, offset,
+                                               space->memory->page_size)
+                      : 0;
     // Kernels before 4.17 take MAP_FIXED_NOREPLACE for a hint and map elsewhere.
     munmap(result, (size_t)size);
     return -LINUX_EEXIST;

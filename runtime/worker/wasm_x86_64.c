@@ -33,7 +33,11 @@
 // streams the embedder opens (host/wasm/host_net.c); the guest's names go to a name server through
 // the relay too, unless --dns says otherwise. Without the setting nothing leaves the instance.
 //
-// What it does not do yet: instructions beyond x86-64-v2 (AVX, etc. -> SIGILL); snapshots;
+// The guest's CPU: x86-64-v2 unless --cpu says otherwise (fresh programs take their SSE paths,
+// which the interpreter runs fastest); the interpreter executes all of x86-64-v3-crypto, so a
+// snapshot of the native workers' default baseline restores here (refactor/34-wasm.md section 5.4).
+//
+// What it does not do yet: instructions beyond x86-64-v3-crypto (AVX-512 etc. -> SIGILL); snapshots;
 // shared memory between processes (MAP_SHARED is private); shared futexes between processes;
 // threads' CPU time beyond the slices they ran; translating hot blocks at once (a JIT: 34-wasm.md
 // section 5.6; what ran is translated a region at a time by another module, vmia_aot_build, and
@@ -130,8 +134,6 @@ enum {
     HELPER_CACHE_BUDGET = 4 << 20,
     JUMP_SLOTS_INIT = 1 << 12, // lazy initial jump cache (64 KiB; avoids 2 MiB memset on short fork())
     JUMP_SLOTS = 1 << 17,      // full jump cache for large multi-DLL processes (2 MiB)
-    XSAVE_BYTES = 512 + 64, // the legacy area and the XSAVE header: x87 and SSE
-    XSAVE_X87_SSE = 3,
     USER_CS = 0x33,
     USER_SS = 0x2b,
     HOST_PROCESS = 1, // the one host process, as the process table knows it
@@ -150,7 +152,7 @@ typedef struct WasmThread {
     KernelTask task;
     WasmProcess *process;
     X86CpuState s;
-    _Alignas(64) unsigned char xsave[XSAVE_BYTES];
+    _Alignas(64) unsigned char xsave[X86_CPU_XSAVE_BYTES];
     WasmDualA64 *a64;
     IrInterp interp;
     // The system call the last slice parked in (its registers in `regs`), made again next.
@@ -229,6 +231,7 @@ static struct {
     KernelSched sched;
     WasmStdio stdio;
     GuestCpuModel cpu;
+    GuestCpuModel executes; // what the interpreter executes: x86-64-v3-crypto, the "host" of restores
     GuestCpuAux cpu_aux;
     char cpu_features[1024];
     GuestIsaPolicy isa;
@@ -2574,7 +2577,7 @@ static void wasm_host_cpuid(void *ctx, uint32_t leaf, uint32_t subleaf, uint32_t
     (void)ctx;
     switch (leaf) {
     case 0:
-        regs[0] = 7;
+        regs[0] = 0xd; // up to the XSAVE leaf, which guest_cpu_x86_cpuid fills from the model
         regs[1] = 0x756e6547u; // "Genu"
         regs[3] = 0x49656e69u; // "ineI"
         regs[2] = 0x6c65746eu; // "ntel"
@@ -2610,7 +2613,7 @@ static void save_regs(WasmThread *t) {
         if (t->a64) wasm_dual_a64_save_regs(t->a64);
         return;
     }
-    nommu_x86_save_regs(&t->s, t->xsave, &t->regs);
+    nommu_x86_save_regs(&t->s, t->xsave, sizeof t->xsave, &t->regs);
     t->regs.cs = t->s.compat ? 0x23 : 0x33;
     memset(t->regs.compat_tls, 0, sizeof(t->regs.compat_tls));
     for (int i = 0; i < 3; ++i) {
@@ -4132,7 +4135,7 @@ static int wasm_prepare_member_cb(void *host, unsigned index, uint32_t pid, int 
         .memory = &h->spaces[index],
         .files = &proc->kernel_files,
         .epolls = &proc->epolls,
-        .host_cpu = &worker.cpu,
+        .host_cpu = &worker.executes,
         .translator = &x86_isa_translator,
         .host_kinds = wasm_host_kinds,
         .host_kind_count = sizeof(wasm_host_kinds) / sizeof(wasm_host_kinds[0]),
@@ -4160,7 +4163,7 @@ static int wasm_finish_member_cb(void *host, unsigned index, uint32_t pid, int i
     }
     if (is_leader) {
         worker.cpu = restore->cpu;
-        guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.cpu, &x86_isa_translator);
+        guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.executes, &x86_isa_translator);
         guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
         guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
     }
@@ -4170,7 +4173,7 @@ static int wasm_finish_member_cb(void *host, unsigned index, uint32_t pid, int i
 
     for (size_t i = 0; i < ctx->threads.count; ++i) {
         WasmThread *t = ctx->threads.threads[i].thread;
-        int dec_err = x86_cpu_state_restore(&t->s, &t->regs, t->xsave, &worker.env, &guest_abi_x86_64,
+        int dec_err = x86_cpu_state_restore(&t->s, &t->regs, t->xsave, sizeof t->xsave, &worker.env, &guest_abi_x86_64,
                                             ctx->threads.threads[i].regs, ctx->threads.threads[i].regs_size,
                                             t->s.fs_base, ctx->threads.threads[i].gs_base);
         if (dec_err) {
@@ -4276,16 +4279,23 @@ int instance_start(const RunSpec *spec) {
     worker.spec = spec;
     linux_trace_set_mask(linux_trace_parse(run_spec_trace(spec)));
     if (kernel_identity_setup(spec->user, spec->allow_setuid ? "1" : NULL)) return fail("--user is not UID or UID:GID");
-    // The guest's CPU: x86-64-v2, what the interpreter has (refactor/37-ir.md).
+    // The guest's CPU: x86-64-v2 by default, the fastest the interpreter runs fresh programs; any
+    // named baseline up to x86-64-v3-crypto, all of which it executes (refactor/34-wasm.md
+    // section 5.4, 37-ir.md section 5.2). A restored snapshot brings its own (wasm_finish_member_cb).
+    const char *message = guest_cpu_model_init(&worker.executes, GUEST_X86_64, GUEST_CPU_X86_64_V3_CRYPTO, NULL, NULL);
+    if (message) return fail(message);
     GuestCpuBaseline baseline = GUEST_CPU_X86_64_V2;
-    if (spec->cpu && strcmp(spec->cpu, "x86-64-v2")) {
+    if (spec->cpu) {
         int parsed = guest_cpu_baseline_parse(GUEST_X86_64, spec->cpu);
-        if (parsed != GUEST_CPU_X86_64_V1) return fail("the interpreter runs x86-64-v2 at most: --cpu x86-64-v2");
+        if (parsed < 0 || parsed == GUEST_CPU_HOST)
+            return fail("the interpreter runs a named baseline up to x86-64-v3-crypto: --cpu x86-64-v2, x86-64-v3-crypto, ...");
         baseline = (GuestCpuBaseline)parsed;
     }
-    const char *message = guest_cpu_model_init(&worker.cpu, GUEST_X86_64, baseline, NULL, NULL);
+    message = guest_cpu_model_init(&worker.cpu, GUEST_X86_64, baseline, NULL, NULL);
     if (message) return fail(message);
-    guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.cpu, &x86_isa_translator);
+    if (guest_cpu_model_check(&worker.cpu, &worker.executes, NULL, NULL))
+        return fail("the interpreter runs x86-64-v3-crypto at most: --cpu x86-64-v3-crypto");
+    guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.executes, &x86_isa_translator);
     aot_start();
     worker.env = (X86CpuEnv){.cpu = &worker.cpu, .host_cpuid = wasm_host_cpuid, .tsc = read_tsc};
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);

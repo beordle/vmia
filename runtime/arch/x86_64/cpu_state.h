@@ -75,12 +75,16 @@ typedef struct X86CpuState {
     uint64_t rflags_rest; // RFLAGS without the slots' bits: X86_FLAGS_FIXED and what of X86_FLAGS_KEPT is set
     uint64_t fs_base, gs_base;
     _Alignas(16) unsigned char fx[512]; // FXSAVE's layout: FCW at 0, MXCSR at 24, ST at 32, XMM at 160
+    // The upper halves of YMM0..YMM15 (XSAVE's AVX component, bits 128..255 of each register): zero
+    // for a guest without AVX. Legacy SSE instructions leave them; VEX.128 ones zero them.
+    _Alignas(16) unsigned char ymmh[16][16];
     // Not the guest's: the IR's scratch (IrGuest), xtmp and scratch, which nothing outlives the
     // instruction that writes it. xtmp: where an instruction puts a memory or general-register
     // operand for the SSE helper (x86_sse_helper) to read it from; scratch: an x87 instruction's
-    // memory operand of more than 8 bytes, and what it stores (x87.h).
+    // memory operand of more than 8 bytes, and what it stores (x87.h), a VEX instruction's staged
+    // operands and windows (avx.h), XSAVE's area (832 bytes).
     _Alignas(16) unsigned char xtmp[16];
-    _Alignas(16) unsigned char scratch[512];
+    _Alignas(16) unsigned char scratch[1024];
     uint32_t exit_kind;                 // X86ExitKind
     uint32_t preempt;                   // nonzero: stop between blocks
     uint64_t exit_info[4];
@@ -121,7 +125,14 @@ enum {
 #define X86_SLOT_FTW ((uint32_t)(offsetof(X86CpuState, fx) + 4u))
 #define X86_SLOT_MM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_ST + 16u * ((unsigned)(r) & 7u)))
 #define X86_SLOT_XMM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_XMM + 16u * (unsigned)(r)))
+#define X86_SLOT_YMMH(r) ((uint32_t)(offsetof(X86CpuState, ymmh) + 16u * (unsigned)(r)))
 #define X86_SLOT_XTMP ((uint32_t)offsetof(X86CpuState, xtmp))
+// The 16-byte slots counted as XMM registers are (X86_SLOT_XMM(r)): the upper half of YMMr is
+// X86_SSE_REG_YMMH + r, xtmp X86_SSE_REG_XTMP, the first slots of the scratch the ones after it.
+enum { X86_SSE_REG_YMMH = 22, X86_SSE_REG_XTMP = 38, X86_SSE_REG_SCRATCH = 39 };
+// Where a VEX instruction puts its third vector operand (the mask of VBLENDVPS, the other source
+// of FMA), 32 bytes: the scratch after the second operand's upper half (lift_avx.c).
+#define X86_SLOT_VEX_THIRD ((uint32_t)offsetof(X86CpuState, scratch) + 32u)
 #define X86_SLOT_SCRATCH ((uint32_t)offsetof(X86CpuState, scratch))
 #define X86_SLOT_FCW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FCW))
 #define X86_SLOT_FSW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FSW))
@@ -141,6 +152,8 @@ enum {
     X86_HELPER_X87 = 6,
     X86_HELPER_X87_STORE = 7,
     X86_HELPER_SSE_EXACT = 8,
+    X86_HELPER_AVX = 9,          // avx.h: permutations across lanes, XRSTOR
+    X86_HELPER_AVX_SCRATCH = 10, // avx.h: XSAVE's image, XGETBV, masked stores (writes only the scratch)
     X86_HELPER_COUNT
 };
 extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
@@ -150,12 +163,22 @@ extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
 void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env);
 // Binds the execution environment without resetting architectural registers.
 void x86_cpu_state_set_env(X86CpuState *s, const X86CpuEnv *env);
+// The XSAVE area an engine of the IR keeps a thread's vector registers in (GuestContext.xsave):
+// the legacy area, the header and AVX's upper halves at 576, the standard format's place.
+enum { X86_CPU_XSAVE_BYTES = 832 };
+
+// The XSAVE components the IR's state keeps for a guest of `cpu` in an area of `size` bytes
+// (GuestContext.xsave_features): x87 and SSE, and AVX where the model's XCR0 has it and the area
+// takes it.
+uint64_t x86_cpu_xsave_features(const GuestCpuModel *cpu, size_t size);
+
 // Atomically restores a snapshot thread's full architectural state (GPR/RIP/RFLAGS/XSAVE +
-// fs_base/gs_base) and binds `env`, trimming host-only XSTATE_BV bits for x86-64-v2 baselines.
+// fs_base/gs_base) into `xsave` (`xsave_size` bytes: X86_CPU_XSAVE_BYTES, or 576 for an engine
+// without AVX) and binds `env`, trimming host-only XSTATE_BV bits the model lacks.
 // Returns 0 on success or a negative Linux errno.
-int x86_cpu_state_restore(X86CpuState *s, GuestContext *ctx, unsigned char xsave[576], const X86CpuEnv *env,
-                          const GuestAbi *abi, const unsigned char *encoded, size_t encoded_size,
-                          uint64_t fs_base, uint64_t gs_base);
+int x86_cpu_state_restore(X86CpuState *s, GuestContext *ctx, unsigned char *xsave, size_t xsave_size,
+                          const X86CpuEnv *env, const GuestAbi *abi, const unsigned char *encoded,
+                          size_t encoded_size, uint64_t fs_base, uint64_t gs_base);
 
 uint64_t x86_cpu_state_rflags(const X86CpuState *s);
 void x86_cpu_state_set_rflags(X86CpuState *s, uint64_t rflags);

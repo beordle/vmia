@@ -357,11 +357,17 @@ guest 机器码 ─ 前端（x86-64；以后 AArch64）─ 解码、展开标志
 | 8/16 位寄存器的部分写 | 要和原值合并 | 翻译器直接处理 |
 | `rep` 串指令 | 一条指令可以跑很久 | 按架构语义分段执行，RCX 记进度，中途可以被抢占 |
 | 32 位代码（WoW64） | 很多 Windows 程序是 32 位，新版 Wine 在 64 位进程里直接执行（CS 0x23） | 以后做。`arch/x86_64/decode.c` 已有 `x86_decode_compat` |
-| AVX/AVX2 | 一些新的 Windows 程序和游戏要求 | 先 `x86-64-v2`，以后 `x86-64-v3`，256 位拆成两个 128 位 |
+| AVX/AVX2 | 一些新的 Windows 程序和游戏要求；原生 worker 的默认基线（`x86-64-v3-crypto`）的快照要能在这里恢复 | 已做（37 第 5.2 节）：256 位拆成两个 128 位，FMA 软件单次舍入 |
 
 ### 5.4 CPU 基线
 
-解释器和翻译器只实现一个命名基线：**`x86-64-v2`**（到 SSE4.2，不含 AVX），加 x87。基线机制已有（`abi/cpu_model.h`），翻译器已经按基线拒绝之外的指令（`arch/x86_64/insn_isa.c`）。原生端要拍给 wasm 恢复的快照，启动时用 `--cpu x86-64-v2`。
+**默认 `x86-64-v2` 求快，执行到 `x86-64-v3-crypto` 求可移植。**
+
+- **执行**：前端、IR 和解释器（以及 wasm 后端、AOT）执行 `x86-64-v3-crypto` 的全部指令（v3 加 AES-NI、PCLMULQDQ，即原生 worker 的默认基线，`abi/cpu_model.c`），加 x87；做法和差分测试见 37 第 5.2 节。比它多的（AVX-512、SHA、VAES、ADX 等）是 SIGILL。
+- **默认**：wasm worker 给新启动的 guest 的仍是 `x86-64-v2`：CPUID 只报 SSE4.2，程序选 SSE 的实现。原因是速度：解释器和 wasm 后端没有 256 位的运算，AVX2 的一条指令是两次 128 位通道操作，按字节查表的 AES 轮、软件 FMA 都比 SSE 路径上对应的代码慢（实测见 37 第 5.2 节的表）。原生 worker 的默认仍是宿主完整具备的最好具名基线（05 号文档的"guest 的 CPU 模型"），两者不同是有意的。
+- **`--cpu`**：wasm worker 接受 `x86-64-v3-crypto` 及以下的每个具名基线（`x86-64-v1`、`v2`、`v2-crypto`、`v3`、`v3-crypto`）；`host` 和 `x86-64-v4` 拒绝并说明。
+- **快照**：恢复时 guest 带着它的模型来，wasm worker 把"宿主"当作 `x86-64-v3-crypto`（`worker.executes`）检查，所以原生默认基线的快照不用 `--cpu` 就能在这里恢复，这里的快照（`v2` 或显式选的到 `v3-crypto`）也能在原生恢复。线程的向量寄存器在 832 字节的 XSAVE 区（`X86_CPU_XSAVE_BYTES`：传统区、头、AVX 的高半），模型有 AVX 时 `xsave_features` 是 7。CPUID 0xd 在每个宿主上相同：子叶 0 的 EBX、ECX 是模型的区大小和 2696 中较大的（只有带 AMX 的原生宿主会报更大的值，那是硬件 XSAVE 的需要），子叶 1 是模型的字（只有 `XSAVEOPT`）；wasm 的 CPUID 叶 0 报到 0xd 为止。
+- **测试**：`tests/migrate/across.py` 的宿主有 `linux`、`windows`、`wasm`（默认基线）和 `wasm-v3`（`--cpu x86-64-v3-crypto`），每个都用自己的默认基线，不加 `--cpu`；检查 V（`tests/wasm/run.sh`）在 x86-64 Linux 上建原生 Linux worker，用计数器（`tests/matrix/counter.c`）和把状态放在 YMM 寄存器里睡眠的 `tests/migrate/vector_counter.c`（AVX2、FMA、AES-NI；`x86-64-v2` 下是 XMM）在三种宿主之间双向迁移，逐 tick 检查寄存器的每个通道；`tests/matrix/wasm_cross_migrate.mjs wasm-self` 也跑 `--cpu x86-64-v3-crypto` 的一遍；浏览器页面的检查 H 载入原生默认基线的快照（原来只记一笔"拒绝"）。
 
 ### 5.5 正确性的对照
 
@@ -591,7 +597,7 @@ errno 这一层挡住了后面所有的错误。
 | --- | --- | --- |
 | **M0** | `core/` 编译成 wasm32：最小的 `host/wasm`（锁、时钟）；逐层清掉 32 位问题 | `core/` 除 `socket.c` 外全部编译通过（第 12 节）。完成 |
 | **M1** | 阻塞改成"停下、之后重做"，先在 Linux 原生的 1:1 模型里（第 7.4 节第 1 步），**从 pipe 的读写（重试型）切入**打通机制，再逐类推进；core 访问 guest 内存收口到访问函数（第 4.3 节） | 原生的全部检查照样通过。这一步对单进程的 iOS 方案（22）同样有用 |
-| **M2** | x86-64 前端、IR 和解释器（`x86-64-v2` 加 x87），组成 `vmia.wasm`，先在 Node 里跑；M:1 执行上下文；预载的 rootfs | 随机指令差分测试和原生逐条一致；`busybox sh -c 'ls / \| wc -l'` 的输出和原生一致。进行中：IR、前端（`x86-64-v2` 加 x87，除 MMX、`PCMPxSTRx`、`XSAVE`）和解释器已做，差分测试一致；解释器作为 Linux worker 的调试引擎（`--debug interp`）跑通了 `ls / \| wc -l`（37 第 9 节）；`vmia.wasm` 在 Node 里跑通了 `ls / \| wc -l`（17，和原生一致，检查 V）；剩下的见第 13.1 节 |
+| **M2** | x86-64 前端、IR 和解释器（`x86-64-v2` 加 x87），组成 `vmia.wasm`，先在 Node 里跑；M:1 执行上下文；预载的 rootfs | 随机指令差分测试和原生逐条一致；`busybox sh -c 'ls / \| wc -l'` 的输出和原生一致。进行中：IR、前端（`x86-64-v3-crypto` 加 x87，除 MMX；默认给 guest `x86-64-v2`，第 5.4 节）和解释器已做，差分测试一致；解释器作为 Linux worker 的调试引擎（`--debug interp`）跑通了 `ls / \| wc -l`（37 第 9 节）；`vmia.wasm` 在 Node 里跑通了 `ls / \| wc -l`（17，和原生一致，检查 V）；剩下的见第 13.1 节 |
 | **M3** | wasm 第 1 层（第 5.6 节），翻译结果持久化。第一部分是同一个后端的离线用法（AOT，[39-aot.md](39-aot.md)）：存储的键、构建工具、IR → wasm 后端、worker 里的采用 | 第一组性能数字：和原生交替运行比较。第一部分已做（39 第 8 节）：在 Node 里，计算为主的 busybox 命令用 AOT 映像比解释快 24 到 70 倍，是原生 vmia 的 5.5 到 19 倍（含 Node 的启动）；还没有第二部分（39 第 10 节）：页面用发布的映像（第二次访问从 IndexedDB 取，不再下载），并在浏览器里翻译自己跑过的块；headless Chromium 里一组 busybox 计算比 `?aot=off` 快 12 倍，第二次访问 100% 的块在映像里 |
 | **M4** | 浏览器宿主：终端、中继网络（出网和反向代理）、两档地址空间；按 06-hosts 第 6.1 节把 `core/net/socket.c` 拆成 core 语义和宿主实现（POSIX、Winsock、中继三种） | Chrome 和 Safari 里能打开 shell |
 | **M5** | 快照从 Linux 原生到浏览器 | 在原生上打的快照在浏览器里恢复，这是 vmia 独有的能力 |
