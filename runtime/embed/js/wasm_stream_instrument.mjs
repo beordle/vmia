@@ -556,14 +556,16 @@ function rewriteFunctionBody(
       emitSiteInSet(blockSites.get(i));
       out.push(0x0b);
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: 0x04, hasSites: true, guardOpen: false});
+      const rt = (ins.blockType === 0x7f || ins.blockType === 0x7e || ins.blockType === 0x7d || ins.blockType === 0x7c) ? ins.blockType : 0;
+      ctrlStack.push({op: 0x04, resultType: rt, hasSites: true, guardOpen: false});
       continue;
     }
 
     if ((ins.op === 0x02 || ins.op === 0x03) && hasSitesHere) {
       closeGuard();
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: ins.op, hasSites: true, guardOpen: false});
+      const rt = (ins.blockType === 0x7f || ins.blockType === 0x7e || ins.blockType === 0x7d || ins.blockType === 0x7c) ? ins.blockType : 0;
+      ctrlStack.push({op: ins.op, resultType: rt, hasSites: true, guardOpen: false});
       continue;
     }
 
@@ -571,20 +573,38 @@ function rewriteFunctionBody(
       const inPureBlock = ctrlStack.some(b => !b.hasSites);
       if (!inPureBlock) openGuard();
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: ins.op, hasSites: false, guardOpen: false});
+      ctrlStack.push({op: ins.op, resultType: 0, hasSites: false, guardOpen: false});
       continue;
     }
 
     if (ins.op === 0x05) {
       const top = ctrlStack[ctrlStack.length - 1];
-      if (top.hasSites) closeGuard();
+      if (top.hasSites) {
+        if (top.resultType && top.guardOpen) {
+          emitLocalSet(out, retHolder(top.resultType));
+          closeGuard();
+          emitLocalGet(out, retHolder(top.resultType));
+        } else {
+          closeGuard();
+          if (top.resultType) emitConstZero(out, top.resultType);
+        }
+      }
       out.push(0x05);
       continue;
     }
 
     if (ins.op === 0x0b) {
       const top = ctrlStack[ctrlStack.length - 1];
-      if (top.hasSites) closeGuard();
+      if (top.hasSites) {
+        if (top.resultType && top.guardOpen) {
+          emitLocalSet(out, retHolder(top.resultType));
+          closeGuard();
+          emitLocalGet(out, retHolder(top.resultType));
+        } else {
+          closeGuard();
+          if (top.resultType) emitConstZero(out, top.resultType);
+        }
+      }
       out.push(0x0b);
       ctrlStack.pop();
       continue;
@@ -674,9 +694,11 @@ function rewriteFunctionBody(
     for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
   }
 
-  if (topGuardOpen && funcType.results.length > 0) out.push(0x0f); // return fallthrough value inside guard
-  closeGuard();
-  for (const rt of funcType.results) emitConstZero(out, rt);
+  if (topGuardOpen) {
+    if (funcType.results.length > 0) out.push(0x0f); // return fallthrough value inside guard
+    closeGuard();
+    for (const rt of funcType.results) emitConstZero(out, rt);
+  }
   out.push(0x0b);
   return new Uint8Array(out);
 }

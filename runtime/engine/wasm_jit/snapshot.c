@@ -150,7 +150,7 @@ int wasm_jit_snapshot_apply_mem(const WasmJitSnapshot *snap, WasmJitInstance *in
         uint32_t need_pages = snap->mem_bytes / VMIAWASM_PAGE_BYTES;
         if (wasm_jit_memory_grow(inst, need_pages - cur_pages) == UINT32_MAX) return -1;
     }
-    memset(inst->mem, 0, snap->mem_bytes);
+    memset(inst->mem, 0, (size_t)inst->mem_size);
     for (uint32_t i = 0; i < snap->page_count; ++i) {
         size_t off = (size_t)snap->pages[i].page_idx * VMIAWASM_PAGE_BYTES;
         if (off + VMIAWASM_PAGE_BYTES > inst->mem_size) return -1;

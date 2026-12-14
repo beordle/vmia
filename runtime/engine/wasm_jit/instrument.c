@@ -100,6 +100,7 @@ static int rd_uleb(Rd *r, uint32_t *out) {
         uint8_t b;
         if (rd_u8(r, &b) != 0) return -1;
         if (shift >= 35) return -1;
+        if (shift == 28 && (b & 0xf0u) != 0) return -1;
         v |= (uint32_t)(b & 0x7fu) << shift;
         if ((b & 0x80u) == 0) {
             *out = v;
@@ -116,6 +117,7 @@ static int rd_sleb(Rd *r, int32_t *out) {
     for (;;) {
         if (rd_u8(r, &b) != 0) return -1;
         if (shift >= 35) return -1;
+        if (shift == 28 && (b & 0xf0u) != 0) return -1;
         v |= (uint32_t)(b & 0x7fu) << shift;
         shift += 7;
         if ((b & 0x80u) == 0) break;
@@ -252,7 +254,7 @@ static int step_instr(const uint8_t *buf, size_t len, size_t pos, Instr *out) {
         break;
     case 0x0e: {
         uint32_t n, tmp;
-        if (rd_uleb(&r, &n) != 0) return -1;
+        if (rd_uleb(&r, &n) != 0 || n > 65536) return -1;
         for (uint32_t i = 0; i <= n; ++i) {
             if (rd_uleb(&r, &tmp) != 0) return -1;
         }
@@ -519,7 +521,7 @@ static int shift_global_refs_in_code(const uint8_t *buf, size_t body_start, size
         if (rd_uleb(&r, &cnt) != 0 || rd_u8(&r, &t) != 0) return -1;
     }
     size_t code_start = (size_t)(r.p - buf);
-    if (code_start >= body_end) return -1;
+    if (code_start >= body_end || buf[body_end - 1] != 0x0b) return -1;
     buf_append(out, buf + body_start, code_start - body_start);
 
     size_t p = code_start;
@@ -578,7 +580,7 @@ static int add_global_import(const uint8_t *buf, size_t data_start, size_t data_
     };
     Rd r = {buf + data_start, buf + data_end};
     uint32_t old_count;
-    if (rd_uleb(&r, &old_count) != 0) return -1;
+    if (rd_uleb(&r, &old_count) != 0 || old_count >= 65536) return -1;
     size_t body_len = (size_t)(r.end - r.p);
     Buf cnt = {0};
     buf_uleb(&cnt, old_count + 1);
@@ -613,9 +615,15 @@ typedef struct {
 
 typedef struct {
     uint8_t op;
+    uint8_t result_type; // 0 for void, or WASM_VAL_* for single-result block/loop/if
     int has_sites;
     int guard_open;
 } CtrlEntry;
+
+static uint8_t block_single_result(int32_t bt) {
+    if (bt == WASM_VAL_I32 || bt == WASM_VAL_I64 || bt == WASM_VAL_F32 || bt == WASM_VAL_F64) return (uint8_t)bt;
+    return 0;
+}
 
 static void emit_open_guard(Buf *out, CtrlEntry *ctrl, size_t ctrl_len, int *top_guard_open, uint32_t site_local) {
     if (ctrl_len > 0) {
@@ -716,7 +724,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
     }
 
     size_t code_start = (size_t)(r.p - buf);
-    if (code_start >= body_end) goto cleanup;
+    if (code_start >= body_end || buf[body_end - 1] != 0x0b) goto cleanup;
     size_t code_end = body_end - 1;
 
     uint32_t site_count = 0;
@@ -768,7 +776,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             sf_stack[sf_len].outer_unreachable = unreachable;
             ++sf_len;
         } else if (ins->op == 0x05) {
-            if (ab_len == 0 || sf_len == 0) goto cleanup;
+            if (ab_len == 0 || sf_len == 0 || ab_stack[ab_len - 1].op != 0x04) goto cleanup;
             ab_stack[ab_len - 1].in_else = 1;
             vs.len = sf_stack[sf_len - 1].base_depth;
             unreachable = sf_stack[sf_len - 1].outer_unreachable;
@@ -823,6 +831,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             }
         }
     }
+    if (ab_len != 0 || sf_len != 0) goto cleanup;
 
     static const uint8_t k_vtypes[4] = {WASM_VAL_I32, WASM_VAL_I64, WASM_VAL_F32, WASM_VAL_F64};
     uint32_t saved_local_count = orig_local_total + max_spill[0] + max_spill[1] + max_spill[2] + max_spill[3];
@@ -954,6 +963,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             buf_push(out, 0x0b);
             buf_append(out, buf + ins->start, ins->end - ins->start);
             ctrl[ctrl_len].op = 0x04;
+            ctrl[ctrl_len].result_type = block_single_result(ins->block_type);
             ctrl[ctrl_len].has_sites = 1;
             ctrl[ctrl_len].guard_open = 0;
             ++ctrl_len;
@@ -964,6 +974,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
             buf_append(out, buf + ins->start, ins->end - ins->start);
             ctrl[ctrl_len].op = ins->op;
+            ctrl[ctrl_len].result_type = block_single_result(ins->block_type);
             ctrl[ctrl_len].has_sites = 1;
             ctrl[ctrl_len].guard_open = 0;
             ++ctrl_len;
@@ -974,6 +985,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             if (!in_pure_block(ctrl, ctrl_len)) emit_open_guard(out, ctrl, ctrl_len, &top_guard_open, site_local);
             buf_append(out, buf + ins->start, ins->end - ins->start);
             ctrl[ctrl_len].op = ins->op;
+            ctrl[ctrl_len].result_type = 0;
             ctrl[ctrl_len].has_sites = 0;
             ctrl[ctrl_len].guard_open = 0;
             ++ctrl_len;
@@ -982,14 +994,36 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
 
         if (ins->op == 0x05) {
             if (ctrl_len == 0) goto cleanup;
-            if (ctrl[ctrl_len - 1].has_sites) emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
+            CtrlEntry *top = &ctrl[ctrl_len - 1];
+            if (top->has_sites) {
+                if (top->result_type && top->guard_open) {
+                    uint32_t rh = ret_locals[val_type_slot(top->result_type)];
+                    emit_local_set(out, rh);
+                    emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
+                    emit_local_get(out, rh);
+                } else {
+                    emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
+                    if (top->result_type) emit_const_zero(out, top->result_type);
+                }
+            }
             buf_push(out, 0x05);
             continue;
         }
 
         if (ins->op == 0x0b) {
             if (ctrl_len == 0) goto cleanup;
-            if (ctrl[ctrl_len - 1].has_sites) emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
+            CtrlEntry *top = &ctrl[ctrl_len - 1];
+            if (top->has_sites) {
+                if (top->result_type && top->guard_open) {
+                    uint32_t rh = ret_locals[val_type_slot(top->result_type)];
+                    emit_local_set(out, rh);
+                    emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
+                    emit_local_get(out, rh);
+                } else {
+                    emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
+                    if (top->result_type) emit_const_zero(out, top->result_type);
+                }
+            }
             buf_push(out, 0x0b);
             --ctrl_len;
             continue;
@@ -1125,9 +1159,11 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
         buf_append(out, buf + ins->start, ins->end - ins->start);
     }
 
-    if (top_guard_open && ft->result_count > 0) buf_push(out, 0x0f);
-    emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
-    for (uint32_t k = 0; k < ft->result_count; ++k) emit_const_zero(out, ft->results[k]);
+    if (top_guard_open) {
+        if (ft->result_count > 0) buf_push(out, 0x0f);
+        emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
+        for (uint32_t k = 0; k < ft->result_count; ++k) emit_const_zero(out, ft->results[k]);
+    }
     buf_push(out, 0x0b);
 
     rc = out->oom ? -1 : 0;
@@ -1247,14 +1283,22 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
     int import_sec_idx = -1;
     int code_sec_idx = -1;
 
-    // 1. Parse section directory
+    // 1. Parse section directory (enforce canonical order & no duplicates for sections 1..11)
     {
         Rd r = {raw_bytes + 8, raw_bytes + raw_len};
+        uint8_t last_sec_id = 0;
         while (r.p < r.end) {
             size_t start = (size_t)(r.p - raw_bytes);
             uint8_t id;
             uint32_t sz;
             if (rd_u8(&r, &id) != 0 || rd_uleb(&r, &sz) != 0) goto cleanup;
+            if (id != 0) {
+                if (id > 12) goto cleanup;
+                if (id != 12) {
+                    if (id <= last_sec_id) goto cleanup;
+                    last_sec_id = id;
+                }
+            }
             size_t dstart = (size_t)(r.p - raw_bytes);
             if (rd_skip(&r, sz) != 0) goto cleanup;
             if (sec_count >= sec_cap) {

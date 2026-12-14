@@ -112,6 +112,59 @@ static int test_snapshot_malformed(void) {
 
     free(enc);
     free(mem);
+
+    // Duplicate-section & out-of-order section rejection (prevents memory leaks on malformed WASM)
+    {
+        uint8_t dup_wasm[] = {
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            1, 4, 1, 0x60, 0, 0,
+            1, 4, 1, 0x60, 0, 0,
+            6, 6, 1, 0x7f, 1, 0x41, 0x00, 0x0b,
+            6, 6, 1, 0x7f, 1, 0x41, 0x01, 0x0b,
+        };
+        WasmJitInstrumentResult r;
+        if (wasm_jit_instrument(dup_wasm, sizeof(dup_wasm), &r) == 0) {
+            wasm_jit_instrument_destroy(&r);
+            return 10;
+        }
+        WasmJitModule m;
+        if (wasm_jit_module_parse(&m, dup_wasm, sizeof(dup_wasm)) == 0) {
+            wasm_jit_module_destroy(&m);
+            return 11;
+        }
+    }
+
+    // 1000-iteration deterministic mutation fuzz of instrument(), module_parse(), snapshot_decode()
+    {
+        uint64_t rng = UINT64_C(0x9e3779b97f4a7c15);
+        uint8_t base[64] = {
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            1, 11, 1, 0x60, 7, 0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e, 1, 0x7e,
+            2, 16, 1, 4, 'v','m','i','a', 7, 's','y','s','c','a','l','l', 0, 0,
+            3, 2, 1, 0,
+            10, 4, 1, 2, 0, 0x0b,
+        };
+        uint8_t mut[64];
+        for (int iter = 0; iter < 1000; ++iter) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            size_t mlen = 8 + (size_t)(rng % 40);
+            memcpy(mut, base, sizeof(base));
+            for (int k = 0; k < 4; ++k) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                mut[rng % mlen] ^= (uint8_t)(rng >> 8);
+            }
+            WasmJitInstrumentResult ir;
+            if (wasm_jit_instrument(mut, mlen, &ir) == 0) {
+                WasmJitModule m;
+                if (wasm_jit_module_parse(&m, ir.bytes, ir.len) == 0) wasm_jit_module_destroy(&m);
+                wasm_jit_instrument_destroy(&ir);
+            }
+            WasmJitModule m2;
+            if (wasm_jit_module_parse(&m2, mut, mlen) == 0) wasm_jit_module_destroy(&m2);
+            WasmJitSnapshot sd;
+            if (wasm_jit_snapshot_decode(mut, mlen, &sd) == 0) wasm_jit_snapshot_destroy(&sd);
+        }
+    }
     return 0;
 }
 
@@ -463,6 +516,49 @@ EOF
     printf '  VMIAWASM 3-engine relay (Node V8 -> AArch64 JIT -> x86-64 JIT -> Node V8): ref=%s relay=%s\n' \
         "$ref_hash" "$relay_hash"
     test "$ref_hash" = "$relay_hash"
+
+    # 3. Non-void if (result i32) containing a suspendable call: V8 validation + JS/C byte parity + unwind/rewind
+    VMIA_REPO="$repo" "$node" -e '
+      import fs from "node:fs";
+      import {pathToFileURL} from "node:url";
+      const {instrumentNativeWasm} = await import(pathToFileURL(`${process.env.VMIA_REPO}/runtime/embed/js/wasm_stream_instrument.mjs`).href);
+      const uleb = n => { const a=[]; do { let b=n&127; n>>>=7; if(n)b|=128; a.push(b); } while(n); return a; };
+      const sec = (id, b) => [id, ...uleb(b.length), ...b];
+      const body = [0, 0x41, 1, 0x04, 0x7f, 0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10, 0, 0xa7, 0x41, 2, 0x6a, 0x05, 0x41, 99, 0x0b, 0x0b];
+      const raw = new Uint8Array([
+        0,0x61,0x73,0x6d,1,0,0,0,
+        ...sec(1, [2, 0x60, 7, 0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e, 1, 0x7e, 0x60, 0, 1, 0x7f]),
+        ...sec(2, [1, 4,..."vmia".split("").map(c=>c.charCodeAt(0)), 7,..."syscall".split("").map(c=>c.charCodeAt(0)), 0, 0]),
+        ...sec(3, [1, 1]), ...sec(5, [1, 0, 1]),
+        ...sec(7, [2, 6,..."_start".split("").map(c=>c.charCodeAt(0)), 0, 1, 6,..."memory".split("").map(c=>c.charCodeAt(0)), 2, 0]),
+        ...sec(10, [1, ...uleb(body.length), ...body]),
+      ]);
+      fs.writeFileSync(process.argv[1], raw);
+      const inst = instrumentNativeWasm(raw);
+      fs.writeFileSync(process.argv[2], inst.bytes);
+      const mod = new WebAssembly.Module(inst.bytes);
+      const ag = new WebAssembly.Global({value:"i32", mutable:true}, 0);
+      let mem, paused = false;
+      const {exports} = new WebAssembly.Instance(mod, {vmia:{__async_base:ag, syscall(){
+        const dv = new DataView(mem.buffer);
+        dv.setInt32(0, 1, true); dv.setInt32(4, 16, true); dv.setBigInt64(8, 40n, true);
+        paused = true; return 0n;
+      }}});
+      mem = exports.memory;
+      exports._start();
+      if (!paused) throw new Error("expected pause");
+      new DataView(mem.buffer).setInt32(0, 2, true);
+      const r = exports._start();
+      if (r !== 42) throw new Error(`expected 42, got ${r}`);
+    ' "$out/nv_if.wasm" "$out/nv_if.js.wasm"
+    if [ "$run_a64" = 1 ]; then
+        "$out/relay_a64" --instrument "$out/nv_if.wasm" "$out/nv_if.c.wasm"
+    else
+        # shellcheck disable=SC2086
+        $x64_runner "$out/relay_x64" --instrument "$out/nv_if.wasm" "$out/nv_if.c.wasm"
+    fi
+    cmp "$out/nv_if.js.wasm" "$out/nv_if.c.wasm"
+    printf '  Non-void if (result i32) suspendable call parity & unwind/rewind: ok\n'
 else
     printf '  A1 Node/zig relay skipped (zig or node missing)\n'
 fi

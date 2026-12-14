@@ -144,12 +144,21 @@ int wasm_jit_module_parse(WasmJitModule *mod, const uint8_t *bytes, size_t len) 
     mod->raw_len = len;
 
     Rd r = {mod->raw + 8, mod->raw + len};
+    uint8_t last_sec_id = 0;
     while (r.p < r.end) {
         uint8_t sec_id;
         uint32_t sec_len;
         const uint8_t *sec_bytes;
         if (rd_u8(&r, &sec_id) != 0 || rd_u32(&r, &sec_len) != 0 || rd_bytes(&r, sec_len, &sec_bytes) != 0) {
             goto fail;
+        }
+        if (sec_id != 0) {
+            // Canonical WASM section order (1..12, no duplicates; DataCount=12 may precede Code=10).
+            if (sec_id > 12) goto fail;
+            if (sec_id != 12) {
+                if (sec_id <= last_sec_id) goto fail;
+                last_sec_id = sec_id;
+            }
         }
         Rd s = {sec_bytes, sec_bytes + sec_len};
 
