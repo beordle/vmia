@@ -714,6 +714,186 @@ static void test_live_lifted_x86_64_loop(void) {
     for (uint64_t i = 1; i <= 20; ++i) expected += (i * i) ^ i;
     CHECK_EQ(st_jit.gpr[X86_RAX], expected);
 }
+
+typedef struct {
+    unsigned char pages_mem[3 * 4096];
+    uint8_t perms[3];
+} XPagedRam;
+
+static int xpaged_read(void *ctx, uint64_t addr, void *out, size_t size) {
+    XPagedRam *pr = (XPagedRam *)ctx;
+    if (size > sizeof(pr->pages_mem) || addr > sizeof(pr->pages_mem) - size) return IR_FAULT_MAPERR;
+    for (size_t i = 0; i < size; ++i) {
+        size_t pg = (size_t)((addr + i) >> 12);
+        if (!(pr->perms[pg] & GUEST_WINDOW_PAGE_MAPPED)) return IR_FAULT_MAPERR;
+        if (!(pr->perms[pg] & GUEST_WINDOW_PAGE_READ)) return IR_FAULT_ACCERR;
+    }
+    memcpy(out, pr->pages_mem + addr, size);
+    return 0;
+}
+
+static int xpaged_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    XPagedRam *pr = (XPagedRam *)ctx;
+    if (size > sizeof(pr->pages_mem) || addr > sizeof(pr->pages_mem) - size) return IR_FAULT_MAPERR;
+    for (size_t i = 0; i < size; ++i) {
+        size_t pg = (size_t)((addr + i) >> 12);
+        if (!(pr->perms[pg] & GUEST_WINDOW_PAGE_MAPPED)) return IR_FAULT_MAPERR;
+        if (!(pr->perms[pg] & GUEST_WINDOW_PAGE_WRITE)) return IR_FAULT_ACCERR;
+    }
+    memcpy(pr->pages_mem + addr, in, size);
+    return 0;
+}
+
+static void test_round3_x64_paged_and_wasm_coverage(void) {
+    // 1. Real GuestWindow (paged != NULL alongside non-zero limit) on ir_x64_emit
+    {
+        XPagedRam pr_init;
+        memset(&pr_init, 0, sizeof(pr_init));
+        for (size_t i = 0; i < sizeof(pr_init.pages_mem); ++i) pr_init.pages_mem[i] = (unsigned char)(i * 37u + 3u);
+        pr_init.perms[0] = GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE;
+        pr_init.perms[1] = GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ;
+        pr_init.perms[2] = 0;
+
+        IrBlock b;
+        ir_block_init(&b, &xtest_guest);
+        ir_begin_insn(&b, 0xf000);
+        IrValue ra = ir_get(&b, IR_I64, 0);
+        IrValue wa = ir_get(&b, IR_I64, 8);
+        IrValue v = ir_load(&b, IR_I64, ra, 0);
+        ir_put(&b, 16, v);
+        ir_begin_insn(&b, 0xf004);
+        ir_store(&b, wa, ir_bin(&b, IR_XOR, v, ir_const(&b, IR_I64, UINT64_C(0xaa55aa55aa55aa55))), 0);
+        ir_term_jump(&b, 0xf008);
+
+        size_t jsz = 65536;
+        uint8_t *jit = (uint8_t *)x64_jit_alloc(jsz);
+        CHECK(jit != NULL);
+        size_t nb = 0;
+        CHECK_EQ(ir_x64_emit(&b, jit, jsz, &nb), 0);
+        IrX64Fn fn = (IrX64Fn)(uintptr_t)jit;
+
+        static const uint64_t cases[][2] = {
+            {0x0010, 0x0020}, {0x1010, 0x0040}, {0x0010, 0x1020},
+            {0x2000, 0x0020}, {0x0ffc, 0x0060}, {0x0010, 0x0ffc},
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            XPagedRam r_ref = pr_init, r_jit = pr_init;
+            uintptr_t s_ref[1] = {(uintptr_t)r_ref.pages_mem}, s_jit[1] = {(uintptr_t)r_jit.pages_mem}, z[1] = {0};
+            GuestWindow g_ref = {.size = sizeof(r_ref.pages_mem), .shift = 14, .slot = s_ref, .load = z, .store = z, .pages = r_ref.perms};
+            GuestWindow g_jit = {.size = sizeof(r_jit.pages_mem), .shift = 14, .slot = s_jit, .load = z, .store = z, .pages = r_jit.perms};
+            IrMemory m_ref = {.ctx = &r_ref, .delta = (uintptr_t)r_ref.pages_mem, .limit = sizeof(r_ref.pages_mem),
+                              .read = xpaged_read, .write = xpaged_write, .paged = &g_ref};
+            IrMemory m_jit = {.ctx = &r_jit, .delta = (uintptr_t)r_jit.pages_mem, .limit = sizeof(r_jit.pages_mem),
+                              .read = xpaged_read, .write = xpaged_write, .paged = &g_jit};
+            XTestState st_ref, st_jit;
+            memset(&st_ref, 0, sizeof(st_ref));
+            st_ref.r[0] = cases[ci][0]; st_ref.r[1] = cases[ci][1];
+            st_jit = st_ref;
+            IrInterp interp; ir_interp_init(&interp);
+            IrExit ex_ref, ex_jit;
+            memset(&ex_ref, 0xaa, sizeof(ex_ref)); memset(&ex_jit, 0x55, sizeof(ex_jit));
+            CHECK_EQ(ir_interp_run(&interp, &b, &st_ref, &m_ref, &ex_ref), 0);
+            ir_interp_destroy(&interp);
+            uint64_t vals[64] = {0};
+            fn(&st_jit, &m_jit, &ex_jit, vals);
+            CHECK_EQ(ex_jit.kind, ex_ref.kind);
+            CHECK_EQ(ex_jit.fault, ex_ref.fault);
+            CHECK_EQ(ex_jit.write, ex_ref.write);
+            CHECK_EQ(ex_jit.pc, ex_ref.pc);
+            CHECK_EQ(ex_jit.info, ex_ref.info);
+            CHECK_EQ(memcmp(&st_jit, &st_ref, sizeof(st_ref)), 0);
+            CHECK_EQ(memcmp(r_jit.pages_mem, r_ref.pages_mem, sizeof(r_ref.pages_mem)), 0);
+        }
+        munmap(jit, jsz);
+        ir_block_destroy(&b);
+    }
+
+    // 2. WASM x86-64: signed/unsigned sub-word loads/stores + OOB trap + f64 helpers + trunc_u(-1.0) trap
+    {
+        XWBuf m = {0};
+        static const uint8_t hdr[8] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
+        xwb_bytes(&m, hdr, 8);
+        // Types: 0:(i32)->i64, 1:(f64,f64)->f64, 2:(f64)->i32
+        XWBuf s = {0};
+        xwb_u32(&s, 3);
+        xwb_u8(&s, 0x60); xwb_u32(&s, 1); xwb_u8(&s, 0x7f); xwb_u32(&s, 1); xwb_u8(&s, 0x7e);
+        xwb_u8(&s, 0x60); xwb_u32(&s, 2); xwb_u8(&s, 0x7c); xwb_u8(&s, 0x7c); xwb_u32(&s, 1); xwb_u8(&s, 0x7c);
+        xwb_u8(&s, 0x60); xwb_u32(&s, 1); xwb_u8(&s, 0x7c); xwb_u32(&s, 1); xwb_u8(&s, 0x7f);
+        xwb_sec(&m, 1, &s);
+        s.len = 0; xwb_u32(&s, 3); xwb_u32(&s, 0); xwb_u32(&s, 1); xwb_u32(&s, 2); xwb_sec(&m, 3, &s);
+        s.len = 0; xwb_u32(&s, 1); xwb_u8(&s, 0x00); xwb_u32(&s, 1); xwb_sec(&m, 5, &s);
+
+        s.len = 0; xwb_u32(&s, 3);
+        // func 0: mem_subword(addr): store8(addr, 0xfe), store16(addr+2, 0xff80), store32(addr+4, 0x80000001),
+        //         return load8_s(addr) + load16_s(addr+2) + load32_s(addr+4)
+        {
+            XWBuf f = {0}; xwb_u32(&f, 0);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0x41); xwb_i32(&f, 0xfe); xwb_u8(&f, 0x3a); xwb_u32(&f, 0); xwb_u32(&f, 0);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0x41); xwb_i32(&f, 0xff80); xwb_u8(&f, 0x3b); xwb_u32(&f, 1); xwb_u32(&f, 2);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0x41); xwb_i32(&f, (int32_t)0x80000001u); xwb_u8(&f, 0x36); xwb_u32(&f, 2); xwb_u32(&f, 4);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0x30); xwb_u32(&f, 0); xwb_u32(&f, 0); // i64.load8_s = -2
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0x32); xwb_u32(&f, 1); xwb_u32(&f, 2); // i64.load16_s = -128
+            xwb_u8(&f, 0x7c);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0x34); xwb_u32(&f, 2); xwb_u32(&f, 4); // i64.load32_s = -2147483647
+            xwb_u8(&f, 0x7c); xwb_u8(&f, 0x0b);
+            xwb_u32(&s, (uint32_t)f.len); xwb_bytes(&s, f.data, f.len);
+        }
+        // func 1: fp_helpers(a, b) -> copysign(min(ceil(abs(a)), floor(b)), b)
+        {
+            XWBuf f = {0}; xwb_u32(&f, 0);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0x99); xwb_u8(&f, 0x9b); // ceil(abs(a))
+            xwb_u8(&f, 0x20); xwb_u32(&f, 1); xwb_u8(&f, 0x9c);                   // floor(b)
+            xwb_u8(&f, 0xa4);                                                     // min
+            xwb_u8(&f, 0x20); xwb_u32(&f, 1); xwb_u8(&f, 0xa6);                   // copysign(..., b)
+            xwb_u8(&f, 0x0b);
+            xwb_u32(&s, (uint32_t)f.len); xwb_bytes(&s, f.data, f.len);
+        }
+        // func 2: trunc_u(d) -> i32.trunc_f64_u
+        {
+            XWBuf f = {0}; xwb_u32(&f, 0); xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0xab); xwb_u8(&f, 0x0b);
+            xwb_u32(&s, (uint32_t)f.len); xwb_bytes(&s, f.data, f.len);
+        }
+        xwb_sec(&m, 10, &s);
+
+        WasmJitModule mod;
+        CHECK_EQ(wasm_jit_module_parse(&mod, m.data, m.len), 0);
+        size_t jsz = 65536;
+        uint8_t *jit = (uint8_t *)x64_jit_alloc(jsz);
+        CHECK(jit != NULL);
+        WasmJitCompiled comp;
+        CHECK_EQ(wasm_jit_compile_x64(&mod, jit, jsz, &comp), 0);
+        WasmJitInstance inst;
+        CHECK_EQ(wasm_jit_instance_init(&inst, &comp, NULL, NULL), 0);
+
+        uint64_t args[2] = {16, 0};
+        CHECK_EQ(wasm_jit_call(&inst, 0, args), 0);
+        CHECK_EQ((int64_t)args[0], (int64_t)-2 + (int64_t)-128 + (int64_t)-2147483647);
+        args[0] = 65532; // offset+4 store32 hits 65536..65540 -> OOB trap!
+        CHECK_EQ(wasm_jit_call(&inst, 0, args), WASM_TRAP_MEM_OOB);
+
+        double fa = -2.3, fb = -5.8, fr = 0.0;
+        memcpy(&args[0], &fa, 8); memcpy(&args[1], &fb, 8);
+        CHECK_EQ(wasm_jit_call(&inst, 1, args), 0);
+        memcpy(&fr, &args[0], 8);
+        // ceil(abs(-2.3))=3.0, floor(-5.8)=-6.0, min=-6.0, copysign(-6.0, -5.8)=-6.0
+        CHECK(fabs(fr - (-6.0)) < 1e-12);
+
+        double fneg = -1.0;
+        memcpy(&args[0], &fneg, 8);
+        CHECK_EQ(wasm_jit_call(&inst, 2, args), WASM_TRAP_INT_OVERFLOW);
+
+        // Truncated .wasm fuzzing
+        for (size_t cut = 0; cut < m.len; cut += 5) {
+            WasmJitModule bad;
+            if (wasm_jit_module_parse(&bad, m.data, cut) == 0) wasm_jit_module_destroy(&bad);
+        }
+
+        wasm_jit_instance_destroy(&inst);
+        wasm_jit_compiled_destroy(&comp);
+        wasm_jit_module_destroy(&mod);
+        munmap(jit, jsz);
+    }
+}
 #endif
 
 int main(void) {
@@ -723,6 +903,7 @@ int main(void) {
     test_live_wasm_jit_x64();
     test_redteam_wasm_jit_x64();
     test_live_lifted_x86_64_loop();
+    test_round3_x64_paged_and_wasm_coverage();
 #endif
     return check_result();
 }
