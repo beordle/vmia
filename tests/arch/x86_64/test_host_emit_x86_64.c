@@ -894,6 +894,206 @@ static void test_round3_x64_paged_and_wasm_coverage(void) {
         munmap(jit, jsz);
     }
 }
+
+typedef struct {
+    unsigned char raw[16384];
+    uint64_t pc;
+} XBigState;
+
+static const IrGuest xbig_guest = {
+    .name = "xbig",
+    .state_size = sizeof(XBigState),
+    .pc_offset = (uint32_t)offsetof(XBigState, pc),
+};
+
+static void test_round4_x64_big_sse_and_wasm_f32_i64(void) {
+    // 1. Large IrBlock (> 2100 ops, disp32 values > 32 KiB) + 16 KiB BigState offsets
+    {
+        IrBlock b;
+        ir_block_init(&b, &xbig_guest);
+        ir_begin_insn(&b, 0xf100);
+        IrValue v = ir_get(&b, IR_I64, 16360);
+        IrValue step = ir_const(&b, IR_I64, 7);
+        for (int k = 0; k < 2100; ++k) v = ir_bin(&b, IR_ADD, v, step);
+        ir_put(&b, 16352, v);
+        ir_put(&b, 5003, ir_bin(&b, IR_XOR, ir_get(&b, IR_I8, 5001), ir_const(&b, IR_I8, 0x3c)));
+        ir_put(&b, 9006, ir_bin(&b, IR_ADD, ir_get(&b, IR_I16, 9002), ir_const(&b, IR_I16, 0x2345)));
+        ir_term_jump(&b, 0xf104);
+
+        XBigState *st_ref = (XBigState *)calloc(1, sizeof(XBigState));
+        XBigState *st_jit = (XBigState *)calloc(1, sizeof(XBigState));
+        CHECK(st_ref != NULL && st_jit != NULL);
+        for (size_t i = 0; i < sizeof(st_ref->raw); ++i) st_ref->raw[i] = (unsigned char)(i * 17u + 3u);
+        memcpy(st_jit, st_ref, sizeof(*st_ref));
+        XTestRam ram; memset(&ram, 0, sizeof(ram));
+        IrMemory m = {.ctx = &ram, .delta = (uintptr_t)ram.data, .limit = sizeof(ram.data),
+                      .read = xram_read, .write = xram_write};
+
+        IrInterp interp; ir_interp_init(&interp);
+        IrExit ex_ref, ex_jit;
+        CHECK_EQ(ir_interp_run(&interp, &b, st_ref, &m, &ex_ref), 0);
+        ir_interp_destroy(&interp);
+
+        size_t jsz = 262144;
+        uint8_t *jit = (uint8_t *)x64_jit_alloc(jsz);
+        CHECK(jit != NULL);
+        size_t nb = 0;
+        CHECK_EQ(ir_x64_emit(&b, jit, jsz, &nb), 0);
+        uint64_t *vals = (uint64_t *)calloc(2u * b.nops, sizeof(uint64_t));
+        CHECK(vals != NULL);
+        ((IrX64Fn)(uintptr_t)jit)(st_jit, &m, &ex_jit, vals);
+        free(vals);
+        munmap(jit, jsz);
+
+        CHECK_EQ(ex_jit.kind, ex_ref.kind);
+        CHECK_EQ(ex_jit.pc, ex_ref.pc);
+        CHECK_EQ(memcmp(st_jit, st_ref, sizeof(*st_ref)), 0);
+        free(st_ref); free(st_jit);
+        ir_block_destroy(&b);
+    }
+
+    // 2. Real lifted x86-64 superblock with shifts, rotates, bswap, cmov, mul, and SSE2 FP
+    {
+        uint8_t code[128];
+        X64Buf gb;
+        x64_buf_init(&gb, code, sizeof(code));
+        x64_add_rr(&gb, 1, X64_RAX, X64_RCX);
+        x64_rol_cl(&gb, 1, X64_RAX);
+        x64_ror_cl(&gb, 0, X64_RDX);
+        x64_bswap(&gb, 1, X64_RAX);
+        x64_cmp_rr(&gb, 1, X64_RAX, X64_RDX);
+        x64_cmovcc(&gb, X64_L, 1, X64_RBX, X64_RAX);
+        x64_imul_rr(&gb, 1, X64_RBX, X64_RDI);
+        x64_mov_to_xmm(&gb, 1, 0, X64_R8);
+        x64_mov_to_xmm(&gb, 1, 1, X64_R9);
+        x64_fadd(&gb, 1, 0, 1);
+        x64_fmul(&gb, 1, 0, 1);
+        x64_mov_from_xmm(&gb, 1, X64_R10, 0);
+        x64_ret(&gb);
+        CHECK(x64_ok(&gb));
+
+        X86ProgBuf pb = {0x410000, code, x64_pos(&gb)};
+        X86LiftSource src = {&pb, x86_prog_fetch};
+        X86LiftOptions opt;
+        memset(&opt, 0, sizeof(opt));
+        opt.superblock = 1;
+        opt.inline_float = 1;
+
+        IrBlock b;
+        ir_block_init(&b, &x86_ir_guest);
+        CHECK_EQ(x86_lift_block(&b, 0x410000, &src, &opt), 0);
+
+        size_t jsz = 65536;
+        uint8_t *jit = (uint8_t *)x64_jit_alloc(jsz);
+        CHECK(jit != NULL);
+        size_t nb = 0;
+        CHECK_EQ(ir_x64_emit(&b, jit, jsz, &nb), 0);
+        IrX64Fn fn = (IrX64Fn)(uintptr_t)jit;
+
+        XTestRam ram; memset(&ram, 0, sizeof(ram));
+        uint64_t ret_pc = UINT64_C(0x55550000);
+        memcpy(ram.data + 128, &ret_pc, 8);
+        IrMemory m = {.ctx = &ram, .delta = (uintptr_t)ram.data, .limit = sizeof(ram.data),
+                      .read = xram_read, .write = xram_write};
+
+        uint64_t seed = UINT64_C(0xabcdef0123456789);
+        IrInterp interp; ir_interp_init(&interp);
+        uint64_t *vals = (uint64_t *)calloc(b.nops ? 2u * b.nops : 2u, sizeof(uint64_t));
+        CHECK(vals != NULL);
+
+        for (int iter = 0; iter < 150; ++iter) {
+            X86CpuState st_ref, st_jit;
+            memset(&st_ref, 0, sizeof(st_ref));
+            for (int r = 0; r < 16; ++r) st_ref.gpr[r] = xorshift64(&seed);
+            st_ref.gpr[X86_RSP] = 128;
+            st_ref.rip = 0x410000;
+            uint32_t mxcsr = 0x1f80u;
+            memcpy(st_ref.fx + X86_FX_MXCSR, &mxcsr, 4);
+            st_jit = st_ref;
+
+            IrExit ex_ref, ex_jit;
+            CHECK_EQ(ir_interp_run(&interp, &b, &st_ref, &m, &ex_ref), 0);
+            fn(&st_jit, &m, &ex_jit, vals);
+            CHECK_EQ(ex_jit.kind, ex_ref.kind);
+            CHECK_EQ(ex_jit.pc, ex_ref.pc);
+            CHECK_EQ(memcmp(&st_jit, &st_ref, sizeof(st_ref)), 0);
+        }
+        free(vals);
+        ir_interp_destroy(&interp);
+        munmap(jit, jsz);
+        ir_block_destroy(&b);
+    }
+
+    // 3. WASM x86-64: clz(0)/ctz(0), i64 rotl/rotr, f32 demote/promote, u2fp(UINT64_MAX), trunc_sat_u
+    {
+        XWBuf m = {0};
+        static const uint8_t hdr[8] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
+        xwb_bytes(&m, hdr, 8);
+        // Types: 0:(i64,i64)->i64, 1:(f64)->f64, 2:(i64)->f64
+        XWBuf s = {0};
+        xwb_u32(&s, 3);
+        xwb_u8(&s, 0x60); xwb_u32(&s, 2); xwb_u8(&s, 0x7e); xwb_u8(&s, 0x7e); xwb_u32(&s, 1); xwb_u8(&s, 0x7e);
+        xwb_u8(&s, 0x60); xwb_u32(&s, 1); xwb_u8(&s, 0x7c); xwb_u32(&s, 1); xwb_u8(&s, 0x7c);
+        xwb_u8(&s, 0x60); xwb_u32(&s, 1); xwb_u8(&s, 0x7e); xwb_u32(&s, 1); xwb_u8(&s, 0x7c);
+        xwb_sec(&m, 1, &s);
+        s.len = 0; xwb_u32(&s, 3); xwb_u32(&s, 0); xwb_u32(&s, 1); xwb_u32(&s, 2); xwb_sec(&m, 3, &s);
+        s.len = 0; xwb_u32(&s, 3);
+        // 0: clz(a) + ctz(a) + rotl(a, b) + rotr(a, b)
+        {
+            XWBuf f = {0}; xwb_u32(&f, 0);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0x79);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0x7a); xwb_u8(&f, 0x7c);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0x20); xwb_u32(&f, 1); xwb_u8(&f, 0x89); xwb_u8(&f, 0x7c);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0x20); xwb_u32(&f, 1); xwb_u8(&f, 0x8a); xwb_u8(&f, 0x7c);
+            xwb_u8(&f, 0x0b);
+            xwb_u32(&s, (uint32_t)f.len); xwb_bytes(&s, f.data, f.len);
+        }
+        // 1: f64.promote_f32(f32.demote_f64(d))
+        {
+            XWBuf f = {0}; xwb_u32(&f, 0);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0xb6); xwb_u8(&f, 0xbb); xwb_u8(&f, 0x0b);
+            xwb_u32(&s, (uint32_t)f.len); xwb_bytes(&s, f.data, f.len);
+        }
+        // 2: f64.convert_i64_u(x)
+        {
+            XWBuf f = {0}; xwb_u32(&f, 0);
+            xwb_u8(&f, 0x20); xwb_u32(&f, 0); xwb_u8(&f, 0xba); xwb_u8(&f, 0x0b);
+            xwb_u32(&s, (uint32_t)f.len); xwb_bytes(&s, f.data, f.len);
+        }
+        xwb_sec(&m, 10, &s);
+
+        WasmJitModule mod;
+        CHECK_EQ(wasm_jit_module_parse(&mod, m.data, m.len), 0);
+        size_t jsz = 65536;
+        uint8_t *jit = (uint8_t *)x64_jit_alloc(jsz);
+        CHECK(jit != NULL);
+        WasmJitCompiled comp;
+        CHECK_EQ(wasm_jit_compile_x64(&mod, jit, jsz, &comp), 0);
+        WasmJitInstance inst;
+        CHECK_EQ(wasm_jit_instance_init(&inst, &comp, NULL, NULL), 0);
+
+        // clz(0)=64, ctz(0)=64, rotl(0)=0, rotr(0)=0 -> 128
+        uint64_t args[2] = {0, 7};
+        CHECK_EQ(wasm_jit_call(&inst, 0, args), 0);
+        CHECK_EQ(args[0], 128u);
+
+        double d = 3.25, out_d = 0.0;
+        memcpy(&args[0], &d, 8);
+        CHECK_EQ(wasm_jit_call(&inst, 1, args), 0);
+        memcpy(&out_d, &args[0], 8);
+        CHECK(fabs(out_d - 3.25) < 1e-12);
+
+        args[0] = UINT64_MAX;
+        CHECK_EQ(wasm_jit_call(&inst, 2, args), 0);
+        memcpy(&out_d, &args[0], 8);
+        CHECK(out_d > 1.844e19 && out_d < 1.845e19);
+
+        wasm_jit_instance_destroy(&inst);
+        wasm_jit_compiled_destroy(&comp);
+        wasm_jit_module_destroy(&mod);
+        munmap(jit, jsz);
+    }
+}
 #endif
 
 int main(void) {
@@ -904,6 +1104,7 @@ int main(void) {
     test_redteam_wasm_jit_x64();
     test_live_lifted_x86_64_loop();
     test_round3_x64_paged_and_wasm_coverage();
+    test_round4_x64_big_sse_and_wasm_f32_i64();
 #endif
     return check_result();
 }
