@@ -398,6 +398,15 @@ int environment_pull(const DefaultEnvironment *environment, const char *state_di
 }
 
 int environment_resolve_image(const char *state_dir, const char *name, char *root_out, size_t cap) {
+    if (name && strchr(name, '/')) {
+        // `vmia run /bin/ls`: a program where run takes its root first (an image, or --root DIR).
+        fprintf(stderr,
+                "vmia: run takes the guest's root before the program, and '%s' is a path, not an image name.\n"
+                "  In the default Alpine environment:  vmia shell %s\n"
+                "  In a root directory of your own:    vmia run --root DIR %s\n",
+                name, name, name);
+        return INSTANCE_FAILED;
+    }
     if (!valid_image_name(name)) {
         fprintf(stderr, "vmia: invalid image name '%s'\n", name);
         return INSTANCE_FAILED;

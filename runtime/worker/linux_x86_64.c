@@ -373,6 +373,7 @@ static struct {
     // (enter_linux_sandbox), which grants paths the guest's files are in and not this one: the
     // worker holds the file, not access to its path. -1 when the snapshot is not a local file.
     int restore_fd;
+    int restore_errno; // why opening it failed, for restore_snapshot to say
 } worker = {.restore_fd = -1};
 
 static KernelProcessTable *processes(void) { return &worker.instance.processes; }
@@ -1664,7 +1665,13 @@ static int cache_policy(const RunMount *mount, int confined) {
 // nothing changes it. *flags gets the mount's.
 static KernelFsLayer open_directory(const RunMount *mount, const char *option, DirFs *directory, KernelHostfs *host,
                                     KernelIndexFs *index, unsigned *flags) {
-    if (dir_fs_init(directory, mount->host, &kernel_block_hooks)) fail_setting(option, "cannot open the host directory");
+    int error = dir_fs_init(directory, mount->host, &kernel_block_hooks);
+    if (error) {
+        // The path and the reason: the commonest mistake is a --root that is not there.
+        char message[PATH_MAX + 96];
+        snprintf(message, sizeof(message), "cannot open the host directory %s: %s", mount->host, strerror(-error));
+        fail_setting(option, message);
+    }
     directory->cache = cache_policy(mount, directory->confined);
     kernel_hostfs_init(host, &dir_fs_hostfs, directory, dir_fs_root(directory), &worker.instance.instance,
                        &kernel_block_hooks);
@@ -2375,10 +2382,15 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     if (!is_http && !is_tcp) {
         fd = worker.restore_fd;
         worker.restore_fd = -1; // restore_snapshot owns it from here
-        data = fd < 0 || fstat(fd, &status) || !status.st_size ? MAP_FAILED :
-            mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (data == MAP_FAILED) {
-            fprintf(stderr, "vmia: cannot read %s\n", path);
+        const char *why = NULL;
+        if (fd < 0) why = strerror(worker.restore_errno ? worker.restore_errno : EBADF);
+        else if (fstat(fd, &status)) why = strerror(errno);
+        else if (!status.st_size) why = "the file is empty";
+        else if ((data = mmap(NULL, (size_t)status.st_size, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED)
+            why = strerror(errno);
+        if (why) {
+            // The path is the caller's, as given: a relative one is from the directory vmia was run in.
+            fprintf(stderr, "vmia: cannot read the snapshot %s: %s\n", path, why);
             _exit(EXIT_WORKER_FAILURE);
         }
     }
@@ -2936,8 +2948,10 @@ int instance_run(const RunSpec *spec) {
     // Initialise the empty process table and broker before the standby
     // announces PINNED. No snapshot is opened or guest started here.
     if (waiting_for_cut) open_handoff(spec);
-    if (!spec->handoff && restore && !snapshot_is_http(spec->restore) && !snapshot_is_tcp(spec->restore))
+    if (!spec->handoff && restore && !snapshot_is_http(spec->restore) && !snapshot_is_tcp(spec->restore)) {
         worker.restore_fd = open(spec->restore, O_RDONLY | O_CLOEXEC); // restore_snapshot says when it failed
+        worker.restore_errno = worker.restore_fd < 0 ? errno : 0;
+    }
     enter_linux_sandbox(spec);
     // A restored process has the pid and tids its snapshot recorded (restore_snapshot).
     if (!restore && kernel_process_start(&self->main_thread.task, getpid(), gettid(), NULL))

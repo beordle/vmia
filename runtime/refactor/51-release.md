@@ -26,7 +26,7 @@ GitHub Releases 加一行安装脚本（主渠道）；npm 只发 WebAssembly SD
   构建元数据（`verify_archive.py --inspect-only`）。两个安装脚本在各自的 runner 上对发布目录装一次。
 - **发布在 GitHub 托管的 runner 上。** `publish-github` 不检出仓库，不运行仓库的代码，唯一的凭据是
   `contents: write` 的 `GITHUB_TOKEN`。原先单独的 `vmia-publish` 自托管机器不再需要（第 4 节说权衡）。
-- **安装脚本由浏览器页面的站点提供，从 GitHub Releases 下载。** `build_web.sh` 把仓库根的 `install.sh`、
+- **安装脚本由浏览器页面的站点提供，从 wisp.me 下载镜像取，GitHub Releases 兜底。** `build_web.sh` 把仓库根的 `install.sh`、
   `install.ps1` 复制进页面目录；`embed/web/cloudflare/site.mjs` 和 `serve.mjs` 把 `.sh`、`.ps1` 当
   `text/plain` 给出。它们也作为 Release 的附件上传。
 
@@ -98,18 +98,33 @@ worker 上运行过（第 6 节）。
 
 1. 认出机器：`uname -s`/`uname -m`（Rosetta 里的 shell 由 `sysctl.proc_translated` 认出是 Apple Silicon），
    `PROCESSOR_ARCHITEW6432`/`PROCESSOR_ARCHITECTURE`。`--target`/`-Target` 可以指定。
-2. 选版本：`--version TAG`，否则问 GitHub 的 `releases?per_page=1` 取最新的一个（Alpha 期间每个 Release 都
-   是 prerelease，`/releases/latest` 会跳过它们）。
-3. 下载 `SHA256SUMS.txt` 和归档，只走 https（curl `--proto =https`，wget `--https-only`）。归档必须与清单里
-   唯一的那一行相符，否则什么也不装，退出 1。
+2. 选版本：`--version TAG`，否则读 `https://github.com/REPO/releases/latest` 的重定向
+   （`.../releases/tag/TAG`；curl 的 `%{redirect_url}`，wget 的 `Location` 头，PowerShell 的
+   `HttpWebRequest` 不跟随重定向）。不用 GitHub API：未认证时每个地址每小时 60 次，共用出口的用户会撞上；
+   也不解析 JSON。`/releases/latest` 跳过 prerelease，所以 `publish-github` 把每个 Release 发成 latest
+   （`--latest`，标题写 Alpha），不再是 prerelease。
+3. 下载 `SHA256SUMS.txt` 和归档，只走 https（curl `--proto =https`，wget `--https-only`）：先从 wisp.me 的
+   下载镜像（`https://wisp.me/downloads/TAG/`，`publish-wisp` 在 GitHub Release 之后填它），取不到再从
+   GitHub Release。两个文件取自同一处。归档必须与清单里唯一的那一行相符，否则什么也不装，退出 1；不相符
+   不会去试下一处。
 4. 装：`install.sh` 解到 `PREFIX/lib/vmia`（默认 `~/.local`），`PREFIX/bin/vmia` 是指向它的链接；
    `install.ps1` 解到 `%LOCALAPPDATA%\Programs\vmia`（`-InstallDir`），ARM64 的 `vmia-arm64.exe` 改名为
    `vmia.exe`，加进用户的 PATH（`-NoPath` 不加）。都不用 root 或管理员。先放到旁边再改名，替换旧的安装。
-5. 本机目标时运行一次 `vmia --version`，然后打印下一步命令。
+5. 本机目标时运行一次 `vmia --version`，然后打印下一步命令，用完整路径（`~/.local/bin` 常常不在 PATH
+   上）：Linux x86-64 和 Windows x64 是 `vmia restore ~/Downloads/session.vmia-snap`（浏览器页面
+   Download file 存下的，`$HOME\Downloads` 在 Windows 上）和 Alpine 的 shell；`PREFIX/bin` 不在 PATH 上时，
+   按 `$SHELL` 说把哪一行加进哪个文件（`~/.zshrc`、`~/.bashrc`、`~/.profile`，fish 是 `fish_add_path`），
+   不替用户改。macOS 的归档只编译过，而且只跑 AArch64 程序，恢复不了页面的 x86-64 快照：脚本这样说。
 
-- **仓库名只在一处。** 两个脚本开头各有一行（`REPO=`、`$Repo`），`--repo`/`-Repo` 可覆盖。公开仓库的名字
-  还没定；定下来时改这两行（和 `release_artifact.sh`、`verify_archive.py`、npm 的 `repository.url`）。
-- **不发任何统计。** 除下载本身不访问别处；GitHub API 只在没给版本时问一次。
+- **截断的下载什么也不做。** `install.sh` 整个是函数 `main`，最后一行才调用；`install.ps1` 整个是
+  `& { param(...) ... } @args`：`irm | iex` 在调用者的会话里运行，参数、变量、`StrictMode` 和
+  `ErrorActionPreference` 都留在块里，不漏到用户的会话。
+- **仓库名只在一处，还是占位。** 两个脚本开头各有一行（`REPO=OWNER/NAME`、`$Repo = 'OWNER/NAME'`），
+  `--repo`/`-Repo` 可覆盖。公开仓库的名字还没定：占位时要用 GitHub（没给版本，或镜像取不到）就退出 1，说
+  给 `--repo`、`--from` 或只走镜像的 `--version`。定下来时改这两行，以及 `runtime/embed/package.json` 的
+  `repository.url`（`npm-publish.yml` 检查它）、`runtime/tools/release_artifact.sh` 的 `source_docs`、
+  `tests/release/verify_archive.py`、`RELEASE_SUPPORT.md` 里 npm 的可信发布者、`.github/CODEOWNERS`。
+- **不发任何统计。** 除下载本身不访问别处；没给版本时向 github.com 问一次重定向。
 - **可测试。** `--from DIR`（或一个 https 地址）从本地目录取归档和清单，`--dry-run`/`-DryRun` 下载并校验
   后只说会装到哪里。`tests/release/installer.sh` 和 `installer.ps1` 用它们：装、再装、篡改的归档和清单里
   没有的归档被拒绝且不留文件。检查 L 用 L 自己的 vmia 做一个发布目录跑 `installer.sh`；release 工作流在
@@ -166,7 +181,7 @@ publish-wisp (vmia-publish, 可选镜像) ← publish-github
 
 ## 5. npm 与版本
 
-- 版本标签 `vX.Y.Z` 或 `vX.Y.Z-PRE`（Alpha 期间都是 prerelease）。`BUILD-INFO` 和 `vmia --version` 是
+- 版本标签 `vX.Y.Z` 或 `vX.Y.Z-PRE`（Alpha 期间的 Release 发成 latest，不标 prerelease，见第 3 节）。`BUILD-INFO` 和 `vmia --version` 是
   `vmia TAG (COMMIT)`。
 - `@vmia/runtime` 的版本是同一个号去掉 `v`。npm 发布由 `npm/vX.Y.Z-alpha.N` 标签触发（守卫只允许这种形式），
   `npm-publish.yml` 要求同一提交上已有原生的 `vX.Y.Z-alpha.N` 标签：npm 上的 SDK 总是某个 GitHub Release
@@ -181,7 +196,10 @@ publish-wisp (vmia-publish, 可选镜像) ← publish-github
   `verify_archive.py linux-x86_64` 全部通过，`macos-arm64 --inspect-only` 通过；rcodesign 读回的签名带
   正确的标志和权限。
 - `install.sh` 对本地发布目录：dry run、安装、再装、篡改的归档被拒、没有清单行被拒
-  （`tests/release/installer.sh`）。
+  （`tests/release/installer.sh`）；截断的脚本什么也不做；占位的仓库被拒且不访问网络；不在 PATH 上时
+  下一步用完整路径；没给版本时经重定向取版本、镜像没有时从 GitHub 取（PATH 上的假 curl 代替网络）。
+  `--version v0.1.0-alpha.4 --dry-run` 对真的 wisp.me 镜像跑过（2026-12-14）；github.com 在这里不可达，
+  重定向只对假 curl 跑过。
 - `macos_cross.sh` 的快照步骤用 Linux worker 跑过（计数在快照处停在 19，恢复后从 20 数到 60）。
 - 检查 G 链接交叉构建的 vmia。
 
@@ -190,7 +208,8 @@ publish-wisp (vmia-publish, 可选镜像) ← publish-github
 - 交叉构建的 macOS vmia 一次也没在 Mac 上运行过：Mach-O 能否被 dyld 加载、ad hoc 签名和权限能否被内核
   接受、worker 能否在 App Sandbox 里起来，都未验证。
 - `install.ps1` 和 `tests/release/installer.ps1` 只写了，没有在 PowerShell 里运行过（这里没有
-  PowerShell）；第一次运行是 release 工作流的 `verify-windows`。
+  PowerShell）；第一次运行是 release 工作流的 `verify-windows`。`& { param(...) } @args` 靠 `@args`
+  把具名参数（`-From`、`-Yes`）传进块里，这一点也要在那里第一次被看到。
 - `release.yml` 的新结构、`npm-publish.yml` 的版本检查没有在 GitHub Actions 上运行过。
 - Windows 上的下一步提示（`vmia import` 后 `vmia shell`）在真 Windows 上没有运行过（31-cli.md 2.1）。
 - `install.sh` 在 macOS 上（BSD 的 `mktemp`、`shasum`）没有运行过。

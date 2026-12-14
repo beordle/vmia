@@ -1,5 +1,6 @@
 # VMIA Alpha release support
 
+<!-- strip:private-ci: the private repository's own CI; the public export leaves this out -->
 ## Before tagging a release
 
 1. Check the [release preflight workflow](.github/workflows/release-preflight.yml) on the candidate commit. It runs on pushes to `main` and maintainer dispatches on `main`. Linux checks layout, the CLI, the download index, the native archive and the full core suite. The [Wasm SDK workflow](.github/workflows/wasm-sdk.yml) installs the SDK offline and runs an x86-64 ELF in Node.js in both threading modes. It can also run independently on the Linux host. When enabled, the Windows x64 runner executes a Linux ELF using the cross-built preflight ZIP. The service-session smoke test uses `--sandbox none` for the trusted counter. In Session 0 the Windows job skips Blender. Use an interactive Windows host for AppContainer validation.
@@ -7,6 +8,7 @@
 3. Run the [release workflow](.github/workflows/release.yml) manually on `main`. Use the intended version label in the `tag` input. Verify that all required jobs pass and that the combined workflow artifact contains the six archives, the SDK package, `install.sh`, `install.ps1` and `SHA256SUMS.txt`. A manual run stops at the workflow artifact.
 4. Push the version tag. The GitHub Release is created by a job on a GitHub-hosted runner that checks out nothing and holds only `GITHUB_TOKEN` with `contents: write`; no publisher machine is needed. Under the repository's Actions settings, allow GitHub-hosted runners for this repository and keep the default token read-only: the job asks for write access itself.
 5. Until the macOS archive has been run on a Mac, it is compiled only. On an Apple Silicon Mac, run `sh tests/release/macos_cross.sh vmia-macos-arm64.tar.gz` with the archive of the candidate (a few minutes; no checkout or Xcode needed) and record the result here.
+<!-- /strip:private-ci -->
 
 Run the same host checks locally with `sh tests/release/check_host.sh` on either release-tested host. It needs Moon 2.6.8, Zig 0.15.2, Python 3.12 or later, Node.js 22 or later and the host C toolchain. The SDK check also needs npm on PATH. The native archive test uses a compiled ELF fixture and a temporary state directory.
 
@@ -17,11 +19,13 @@ Run the same host checks locally with `sh tests/release/check_host.sh` on either
 | Host | Guest | What the release check runs |
 | --- | --- | --- |
 | Linux x86-64 | Linux x86-64 | Shadow ELF execution, local checkpoint and restore |
-| Windows x64 | Linux x86-64 | A Linux ELF counter without the AppContainer sandbox; the installer |
+| Windows x64 | Linux x86-64 | A Linux ELF counter with `--sandbox none` in a service session (Session 0), so not the default AppContainer sandbox; the installer |
 
 Each check extracts the uploaded archive and verifies `vmia --version` against its version label and Git commit. On Linux a Linux ELF counter continues from a checkpoint; on Windows the counter runs to its end. Both runners install their archive with the one-line installer from the release directory. Native binaries report `vmia VERSION (COMMIT)`. Unstamped developer builds report `vmia dev (unknown)`.
 
-The Apple Silicon macOS archive is cross-built on Linux with zig and signed ad hoc with rcodesign (`runtime/refactor/51-release.md`). It is **compiled only**: the project has not run it on a Mac. It has no window (`--gui` takes only `--gui=headless`) and no GPU (`--gpu`); both say "not in this build". There is no macOS x86-64 (Rosetta) archive: zig cannot link its assembly.
+Besides the release check, every push to `main` runs the Windows x64 worker on the same real Windows machine (the `windows` job of the suites): the guest smoke test (`tests/windows/native_smoke.py`) and migration between Linux, Windows and WebAssembly (`tests/migrate/across.py`). That machine's runner is a service in Session 0, so those runs use the engine-test build (`vmia-engine-test.exe`), which runs without the AppContainer as `--sandbox none` does. The default AppContainer path that users get is not exercised by CI; wine is no longer used in CI.
+
+The Apple Silicon macOS archive is cross-built on Linux with zig and signed ad hoc with rcodesign (`runtime/refactor/51-release.md`). It is **compiled only**: cross-built, not yet run on a Mac. The development suites run on an M1 Max with Xcode builds, by hand. The archive holds the AArch64 worker alone, so it cannot restore the browser page's x86-64 snapshots. It has no window (`--gui` takes only `--gui=headless`) and no GPU (`--gpu`); both say "not in this build". There is no macOS x86-64 (Rosetta) archive: zig cannot link its assembly.
 
 Linux AArch64, Windows ARM64, and the WebAssembly modules are preview archives checked for contents and build metadata. They have separate development tests where noted in the [capability matrix](tests/matrix/CAPABILITY_MATRIX.md). Apple Hypervisor, cross-OS migration, browser integration, and physical iOS or ESP32 devices are outside the release acceptance check.
 
@@ -32,13 +36,15 @@ curl -fsSL https://play.wisp.me/install.sh | sh        # Linux and macOS
 irm https://play.wisp.me/install.ps1 | iex              # Windows
 ```
 
-The installers are the repository's `install.sh` and `install.ps1`, served by the browser page's site and attached to each Release. They pick this machine's archive from the newest GitHub Release (or `--version TAG`, `-Version TAG`), refuse an archive that does not match its line in `SHA256SUMS.txt`, and install without root or administrator rights: `install.sh` into `~/.local/lib/vmia` with `~/.local/bin/vmia` linked to it (`--prefix DIR`), `install.ps1` into `%LOCALAPPDATA%\Programs\vmia`, added to the user's PATH (`-InstallDir`, `-NoPath`). They send nothing anywhere but the downloads. `--from DIR` and `--dry-run` (`-From`, `-DryRun`) test them against a local release directory. The GitHub repository is named once at the top of each script and can be overridden with `--repo OWNER/NAME` (`-Repo`).
+The installers are the repository's `install.sh` and `install.ps1`, served by the browser page's site and attached to each Release. They find the newest release from the redirect of `https://github.com/REPO/releases/latest` (not the GitHub API, which allows 60 unauthenticated requests an hour per address), or take `--version TAG` (`-Version TAG`). They download this machine's archive and `SHA256SUMS.txt` from the wisp.me mirror (below), falling back to the GitHub Release, refuse an archive that does not match its line in `SHA256SUMS.txt`, and install without root or administrator rights: `install.sh` into `~/.local/lib/vmia` with `~/.local/bin/vmia` linked to it (`--prefix DIR`), `install.ps1` into `%LOCALAPPDATA%\Programs\vmia`, added to the user's PATH (`-InstallDir`, `-NoPath`). They end by printing the next command with the full path; `install.sh` also prints the line that puts the directory on PATH when it is not there. They send nothing anywhere but the downloads. `--from DIR` and `--dry-run` (`-From`, `-DryRun`) test them against a local release directory. Each script is one function (`main`) or script block called on its last line, so a download cut short runs nothing, and `irm | iex` leaves no variables or preferences in the caller's session.
+
+The GitHub repository is named once at the top of each script and can be overridden with `--repo OWNER/NAME` (`-Repo`). The public repository's name is not decided, so it is the placeholder `OWNER/NAME`: until it is replaced, an install that needs GitHub stops and says to give `--repo`, `--from`, or `--version TAG` for the mirror alone. When the name is decided, change it in `install.sh`, `install.ps1`, `runtime/embed/package.json` (`repository.url`), `runtime/tools/release_artifact.sh` (`source_docs`), `tests/release/verify_archive.py`, the npm trusted publisher below, and `.github/CODEOWNERS`.
 
 ## Archives and checksums
 
-Each archive includes a Quick Start, `BUILD-INFO`, the VMIA license, the security policy, [third-party notices](THIRD_PARTY_NOTICES.md), and the license texts of the bundled runtime components. The GitHub Release provides `SHA256SUMS.txt` for the archives. Packaged Quick Starts link to source documentation at the release tag. Dry-run bundles use their build commit when there is no matching tag. Published tags are prereleases during Alpha.
+Each archive includes a Quick Start, `BUILD-INFO`, the VMIA license, the security policy, [third-party notices](THIRD_PARTY_NOTICES.md), and the license texts of the bundled runtime components. The GitHub Release provides `SHA256SUMS.txt` for the archives. Packaged Quick Starts link to source documentation at the release tag. Dry-run bundles use their build commit when there is no matching tag. Each release is published as GitHub's latest release, titled "TAG (Alpha)", not as a prerelease: GitHub's `/releases/latest` redirect, which the installers read, skips prereleases.
 
-A new `vX.Y.Z` or prerelease tag on reviewed `main` history builds the archives, verifies the uploaded bytes on the Linux and Windows runners, and publishes an Alpha prerelease only after verification passes. A manual release workflow dispatch exercises the same build and verification steps and uploads workflow artifacts.
+A new `vX.Y.Z` or prerelease tag on reviewed `main` history builds the archives, verifies the uploaded bytes on the Linux and Windows runners, and publishes an Alpha release only after verification passes. A manual release workflow dispatch exercises the same build and verification steps and uploads workflow artifacts.
 
 ### JavaScript SDK
 
@@ -66,7 +72,7 @@ On npmjs.com, once:
 
 ### Optional wisp.me downloads
 
-Set the repository variable `VMIA_WISP_MIRROR=true` to mirror verified archives after the GitHub prerelease succeeds. A tag such as `v0.1.0` puts them under `https://wisp.me/downloads/v0.1.0/`. The release job downloads each archive over its public URL and checks its bytes before publishing `SHA256SUMS.txt`. The Actions summary lists the public file links. A failed mirror job can be retried independently of GitHub publication. Published filenames are bound to their version tag. Use a new tag for a different build.
+Set the repository variable `VMIA_WISP_MIRROR=true` to mirror verified archives after the GitHub release succeeds. The installers try the mirror first. A tag such as `v0.1.0` puts them under `https://wisp.me/downloads/v0.1.0/`. The release job downloads each archive over its public URL and checks its bytes before publishing `SHA256SUMS.txt`. The Actions summary lists the public file links. A failed mirror job can be retried independently of GitHub publication. Published filenames are bound to their version tag. Use a new tag for a different build.
 
 The wisp.me home page links to the [download index](https://wisp.me/downloads/). The index uses the most recently published checksum manifest in R2, so the version, package links, and SHA-256 hashes update as each verified release finishes uploading.
 

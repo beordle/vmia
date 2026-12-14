@@ -7,6 +7,9 @@
 #   pending: PATTERN      left out only with --with-pending: it belongs out of the public tree, but
 #                         leaving it out today breaks check_layout.sh or a build until the code
 #                         changes the audit lists are made (release-audit.md, section 3)
+#   strip: NAME           in every exported text file, the lines from one that starts with
+#                         "<!-- strip:NAME" to the line "<!-- /strip:NAME -->" are left out (a
+#                         section of a document that is kept). NAME must mark at least one block
 #   deny-text: REGEX      after the export, no text file of the exported tree may match this
 #                         extended regular expression (grep -E); a hit is reported, and fails the
 #                         export with --strict
@@ -45,8 +48,14 @@ SKILL.md
 .github/actionlint.yaml
 .github/actions/setup-moon-zig/
 tests/release/runner_policy.py
+# What AGENTS.md, CONTRIBUTING.md and RELEASE_SUPPORT.md say of those runners and workflows.
+strip: private-ci
 
 # --- 3. The Mach-O guest (Darwin userland as a guest: launchd, WindowServer, iOS Simulator UI) -----
+# Whether the Mach-O guest ships is not decided. Its documentation is one switch: this line leaves
+# runtime/README.md's "Experimental Darwin boot on Apple Silicon" out; delete it to ship that
+# section (with the "pending:" lines below, when the code ships too).
+strip: darwin-guest
 # Files that nothing outside the Mach-O guest itself builds or runs (no script, manifest or check
 # names them): dropping them needs no code change.
 tests/elf-runtime/darwin_boot_metal.sh

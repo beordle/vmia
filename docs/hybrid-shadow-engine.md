@@ -36,8 +36,8 @@ VMIA solves both by keeping **guest code as ordinary data** in a deterministic `
 
 | Tier | Implementation | Hosts | Guest ISA | Key Strength |
 | --- | --- | --- | --- | --- |
-| **Shadow JIT** | [`runtime/engine/shadow/`](../runtime/engine/shadow/) | Linux, macOS (`shadow` / Rosetta), Windows | x86-64, AArch64 | 1.1×–1.7× native CPU, App Sandbox safe, no root or hypervisor |
-| **Hardware HV** | [`runtime/host/darwin/hv_aarch64.c`](../runtime/host/darwin/hv_aarch64.c) | macOS Apple Silicon (`--engine hv`) | AArch64 | Native hardware speed, M:N vCPU pool, 4.6× faster `fork+exec` than macOS `/bin/sh` |
+| **Shadow JIT** | [`runtime/engine/shadow/`](../runtime/engine/shadow/) | Linux, macOS (`shadow` / Rosetta), Windows | x86-64, AArch64 | 1.1×–2.0× native on CPU-bound code on Linux x86-64 ([report](../tests/perf/results/f457797-linux-x86_64.md)), App Sandbox safe, no root or hypervisor |
+| **Hardware HV** | [`runtime/host/darwin/hv_aarch64.c`](../runtime/host/darwin/hv_aarch64.c) | macOS Apple Silicon (`--engine hv`) | AArch64 | Native hardware speed, M:N vCPU pool, in-VM `fork` |
 | **Wasm Online JIT** | [`runtime/arch/ir/wasm.c`](../runtime/arch/ir/wasm.c), [`runtime/worker/wasm_aot_rt.c`](../runtime/worker/wasm_aot_rt.c) | Browsers (Chrome, Safari/iOS, Firefox), Node.js | x86-64, AArch64 | Runs unmodified Linux in Web Workers; ~200 ms cold boot; zero backend |
 | **No-JIT / IR** | [`runtime/arch/ir/ir_interp.c`](../runtime/arch/ir/ir_interp.c), [`runtime/worker/ios_aarch64.c`](../runtime/worker/ios_aarch64.c) | iOS (no-JIT), ESP32-S3 (8 MiB PSRAM) | AArch64, x86-64 | Zero JIT/RWX requirement; fits in 1.6 MiB RAM with Flash XIP |
 
@@ -62,7 +62,7 @@ On desktop and server hosts without `--engine hv`, VMIA runs guests through its 
 On macOS Apple Silicon, passing `--engine hv` activates [`runtime/host/darwin/hv_aarch64.c`](../runtime/host/darwin/hv_aarch64.c), backed by Apple's unprivileged `Hypervisor.framework`:
 
 - **Preemptive M:N vCPU scheduler.** Guest threads are multiplexed onto a pool of hardware `hv_vcpu_t` instances with timer-driven preemption and hardware single-step support for GDB/LLDB (`--debug gdb=PORT`).
-- **In-process `fork` via per-process `TTBR0_EL1`.** Rather than spawning a new macOS host process per Linux `fork`, each guest process receives its own stage-1 page table inside the same VM. Combined with copy-on-write page tracking, `sh fork+exec ×50` runs in **119.8 ms** on M1 Max (**4.6× faster than native macOS `/bin/sh`** at 553.5 ms).
+- **In-process `fork` via per-process `TTBR0_EL1`.** Rather than spawning a new macOS host process per Linux `fork`, each guest process receives its own stage-1 page table inside the same VM. Combined with copy-on-write page tracking, a guest `fork` needs no new host process. (No measurement of it is committed yet: [benchmarks](benchmarks.md) publishes only figures with a raw report.)
 - **Bidirectional `shadow ↔ hv` live migration.** Because `hv` and `shadow` share the exact same AArch64 `GuestAbi` arena (`[0x8000000000, 0x8200000000)`) and `core/` kernel structures, a running process (including live `core/tty` PTYs) can snapshot under `shadow` and restore under `hv`, or migrate directly to/from Linux AArch64.
 
 ---

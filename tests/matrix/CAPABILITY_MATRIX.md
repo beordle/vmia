@@ -39,8 +39,18 @@ Generated from the newest results (`results` branch, newest commit `be0159756752
 
 ## 2. Hand-written evidence (not generated, not checked)
 
-Wine is no longer run by CI (the Windows x64 worker runs on a real Windows machine there); a
-"(Wine ...)" note below is a local run of checks S, N or M.
+Windows x64: CI runs the worker on a real Windows machine on each push to `main` (the `windows`
+job of `.github/workflows/suites.yml`): the guest smoke test (`tests/windows/native_smoke.py`,
+against `tests/windows/smoke_expected_failures_native.txt`) and migration between Linux, Windows and
+WebAssembly in six directions (`tests/migrate/across.py`). The runner is a service in Session 0, so
+it runs the engine-test build (`vmia-engine-test.exe`), which runs without the AppContainer as
+`--sandbox none` does: the default AppContainer path users get is not exercised. Wine is no longer
+run by CI; a "(Wine ...)" note below is a local run of checks S, N or M.
+
+macOS: the macOS columns are the development suites (`moon run vmia:live-macos`,
+`vmia:live-cross-migrate`), built with Xcode and run by hand on an M1 Max. The release's macOS
+archive is compiled only: cross-built on Linux, not yet run on a Mac, with the AArch64 worker alone
+(`RELEASE_SUPPORT.md`).
 
 Legend:
 - `✅` Implemented and verified live on the target host (or QEMU / iOS Simulator / Wine where noted)
@@ -53,13 +63,13 @@ Legend:
 | Capability | Linux amd64 | Linux arm64 | macOS arm64 (`shadow`) | macOS arm64 (`hv`) | macOS Rosetta (`amd64`) | iOS arm64 (`threaded`) | Windows x64 (`amd64`) | Windows arm64 (`arm64`) | WASM (`amd64`) | WASM (`arm64`) | Verification Task (`moon.yml`) |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- |
 | **1. Build & Link (`-Werror`)** | ✅ (`build_linux.sh`) | ✅ (`--arch aarch64`) | ✅ (`build_macos.sh`) | ✅ (`build_macos.sh` + `hv.plist`) | ✅ (`build_macos_rosetta.sh`) | ✅ (`build_ios.sh --xcframework`) | ✅ (`build_windows.sh`) | 🟡 (`--arch aarch64`) | ✅ (`vmia.wasm` unified) | ✅ (`vmia.wasm` unified) | `moon run vmia:build-all vmia:build-ios-xcframework` |
-| **2. Smoke (`busybox` ELF)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ | ✅ | ✅ (iOS Sim no-JIT; device 🟡) | 🟡 (Wine `S` ✅) | 🟡 | ✅ (Node/Browser) | ✅ (Node/Browser) | `live-linux-*-qemu` / `live-macos` / `live-ios-sim` / `live-wasm*-node` |
-| **3. `fork` + `pipe` + `execve`** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ (multi-`TTBR0_EL1`) | ✅ | ✅ (iOS Sim in-proc) | 🟡 (Wine `S` ✅) | 🟡 | ✅ (in-proc) | ✅ (in-proc) | `fork+exec` / `live-wasm*-node` |
-| **4. Threads (`pthread`/TLS/`mprotect`)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ (M:N `hv_vcpu` pool) | ✅ | ✅ (iOS Sim 4 threads) | 🟡 (Wine `S` ✅) | 🟡 | ✅ (`vmia-mt` M:N; `vmia` ⚠️ M:1) | ✅ (`vmia-mt` M:N; `vmia` ⚠️ M:1) | `threads` / `live-wasm*-mt-node` |
+| **2. Smoke (`busybox` ELF)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ | ✅ | ✅ (iOS Sim no-JIT; device 🟡) | ✅ (native CI `windows`, engine-test build; Wine `S` ✅) | 🟡 | ✅ (Node/Browser) | ✅ (Node/Browser) | `live-linux-*-qemu` / `live-macos` / `live-ios-sim` / `live-wasm*-node` |
+| **3. `fork` + `pipe` + `execve`** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ (multi-`TTBR0_EL1`) | ✅ | ✅ (iOS Sim in-proc) | ✅ (native CI `windows`, engine-test build; Wine `S` ✅) | 🟡 | ✅ (in-proc) | ✅ (in-proc) | `fork+exec` / `live-wasm*-node` |
+| **4. Threads (`pthread`/TLS/`mprotect`)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ (M:N `hv_vcpu` pool) | ✅ | ✅ (iOS Sim 4 threads) | ✅ (native CI `windows`, engine-test build; Wine `S` ✅) | 🟡 | ✅ (`vmia-mt` M:N; `vmia` ⚠️ M:1) | ✅ (`vmia-mt` M:N; `vmia` ⚠️ M:1) | `threads` / `live-wasm*-mt-node` |
 | **5. Rootfs Pack (`--root *.pack` / `:ro`)** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ | ✅ | ✅ | ✅ (iOS Sim) | 🟡 | 🟡 | ✅ | ✅ | `live-darwin-pack` / `live-linux-*-qemu` / `live-ios-sim` |
 | **6. Empty Root (`--empty-root`)** | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 | 🟡 | 🟡 | ❌ | ❌ | `RunHost.empty_root` |
-| **7. Local Snapshot / Restore** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ (`sh`↔`hv`) | ✅ (`hv`↔`sh`) | ✅ | ✅ (iOS Sim `vmia_ios_snapshot`) | 🟡 (Wine `M` ✅) | 🟡 | ✅ (Node `wasm-self`) | ✅ (Node `wasm-self`) | `live-darwin-migrate` / `live-ios-sim` / `live-wasm*-node` |
-| **8. Cross-OS Bidirectional Live Migration** | ✅ (↔ Rosetta, incl. PTY) | ✅ (↔ macOS `sh`/`hv` / iOS, incl. PTY & `run -t`) | ✅ (↔ Linux / iOS, incl. PTY & `run -t`) | ✅ (↔ Linux / iOS, incl. PTY) | ✅ (↔ Linux / WASM, incl. PTY) | ✅ (iOS Sim ↔ macOS / Linux) | 🟡 (unified `GuestAbi` arena) | 🟡 (unified `GuestAbi` arena) | ✅ (↔ Rosetta `core-layout` / `--lazy`) | 🟡 (unified `GuestAbi` arena) | `moon run vmia:live-cross-migrate` |
+| **7. Local Snapshot / Restore** | ✅ (QEMU 6.12) | ✅ (QEMU HVF 6.12) | ✅ (`sh`↔`hv`) | ✅ (`hv`↔`sh`) | ✅ | ✅ (iOS Sim `vmia_ios_snapshot`) | ✅ (native CI `across.py` windows→windows; Wine `M` ✅) | 🟡 | ✅ (Node `wasm-self`) | ✅ (Node `wasm-self`) | `live-darwin-migrate` / `live-ios-sim` / `live-wasm*-node` |
+| **8. Cross-OS Bidirectional Live Migration** | ✅ (↔ Rosetta, incl. PTY) | ✅ (↔ macOS `sh`/`hv` / iOS, incl. PTY & `run -t`) | ✅ (↔ Linux / iOS, incl. PTY & `run -t`) | ✅ (↔ Linux / iOS, incl. PTY) | ✅ (↔ Linux / WASM, incl. PTY) | ✅ (iOS Sim ↔ macOS / Linux) | ✅ (native CI `across.py`: ↔ Linux / WASM, engine-test build) | 🟡 (unified `GuestAbi` arena) | ✅ (↔ Rosetta `core-layout` / `--lazy`; ↔ Linux / Windows in CI) | 🟡 (unified `GuestAbi` arena) | `moon run vmia:live-cross-migrate` |
 | **9. GPU (`--gpu`, `capset 25`)** | ✅ (QEMU Mesa llvmpipe) | ✅ (QEMU Mesa llvmpipe) | ✅ (`gles_cgl.c`) | ✅ (`gles_cgl.c`) | ✅ (`gles_cgl.c`) | ✅ (iOS Sim `gles_eagl.c`) | ✅ (Wine `gles_wgl.c`) | 🟡 (`gles_wgl.c`) | ✅ (WebGPU/WebGL2) | ✅ (WebGPU/WebGL2) | `gl_triangle.c` |
 | **10. Audio (`--audio`, `/dev/dsp`)** | ✅ (QEMU `virtio_snd` ALSA) | ✅ (QEMU `virtio_snd` ALSA) | ✅ (`audio_aq.c`) | ✅ (`audio_aq.c`) | ✅ (`audio_aq.c`) | ✅ (iOS Sim `audio_aq.c`) | ✅ (Wine `audio_winmm.c`) | 🟡 (`audio_winmm.c`) | ✅ (WebAudio) | ✅ (WebAudio) | `audio_beep.c` |
 | **11. Display / Wayland (`--gui`)** | ✅ (`headless` QEMU / `display_x11` 🟡) | ✅ (`headless` QEMU / `display_x11` 🟡) | ✅ (`display_cocoa`+headless) | ✅ (`display_cocoa`+headless) | ✅ (`display_cocoa`+headless) | ✅ (iOS Sim `gui_darwin`+`display_hal`) | 🟡 (`display_win32`+headless) | 🟡 (`display_win32`+headless) | ✅ (`?gui=` Canvas) | ✅ (`?gui=` Canvas) | `wl_window.c` |
@@ -89,7 +99,8 @@ Legend:
 
 ### 2.3 Remaining verification gaps
 
-- **Native Windows (non-Wine) and Windows ARM64 hardware verification** (currently verified on x64 under Wine; ARM64 is `compiled only`).
+- **Windows x64 with the default AppContainer sandbox** (CI runs the engine-test build in Session 0, without it), and checks N and M on a real Windows machine; **Windows ARM64** is `compiled only`.
+- **The release's macOS archive on a Mac** (`tests/release/macos_cross.sh`; it is cross-built and compiled only).
 - **Physical iOS device (`ios-arm64`) verification** (currently `compiled only`; iOS Simulator is verified live).
 - **Further `fork` / `fork+exec` latency optimization** on shadow engines.
 

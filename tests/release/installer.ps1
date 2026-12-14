@@ -73,7 +73,16 @@ try {
     $run = Install $Dir $into -DryRun -More @('-Restore', $url, '-Yes')
     $expected = "running: & '" + (Join-Path $into 'vmia.exe') + "' restore --yes $url"
     if ($run.Status -ne 0 -or -not $run.Output.Contains($expected)) { throw "restore dry run: $($run.Output)" }
-    Write-Output "installer: $archive installed, reinstalled, a tampered and an unlisted archive refused; -Restore checked"
+
+    # `irm ... | iex` runs the script in the caller's session: without -Repo it refuses with the
+    # placeholder before any download, and leaves none of its variables or preferences there.
+    $probe = "try { Invoke-Expression (Get-Content -Raw -LiteralPath '$installer') } catch { Write-Output `$_.Exception.Message }; " +
+             "if (`$ErrorActionPreference -ne 'Continue') { Write-Output 'leaked: ErrorActionPreference'; exit 3 }; " +
+             "foreach (`$name in 'Repo', 'Version', 'Mirror', 'vmia') { if (Get-Variable -Name `$name -ErrorAction SilentlyContinue) { Write-Output `"leaked: `$name`"; exit 3 } }"
+    $output = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $probe 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -or $output -notmatch 'does not name its GitHub repository yet') { throw "iex: $output" }
+    Write-Output ("installer: $archive installed, reinstalled, a tampered and an unlisted archive refused; -Restore, " +
+                  'the placeholder repository and a run under iex checked')
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }

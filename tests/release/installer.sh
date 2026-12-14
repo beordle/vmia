@@ -15,10 +15,20 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 fail() { printf 'installer: %s\n' "$*" >&2; exit 1; }
 
+# A download cut short runs nothing: the script is one function, called on its last line.
+size=$(wc -c <"$installer")
+for cut in 200 2000 $((size / 2)) $((size - 12)); do
+    head -c "$cut" "$installer" | HOME="$work/cut" sh >/dev/null 2>&1 || :
+    [ ! -e "$work/cut" ] || fail "install.sh cut after $cut of $size bytes ran"
+done
+
 sh "$installer" --from "$dir" --prefix "$work/p" --dry-run >"$work/log" || fail "dry run: $(cat "$work/log")"
 [ ! -e "$work/p" ] || fail 'the dry run installed something'
-sh "$installer" --from "$dir" --prefix "$work/p" >"$work/log" || fail "install: $(cat "$work/log")"
+PATH=/usr/bin:/bin sh "$installer" --from "$dir" --prefix "$work/p" >"$work/log" || fail "install: $(cat "$work/log")"
 [ "$("$work/p/bin/vmia" --version)" = "vmia $version ($commit)" ] || fail "installed: $("$work/p/bin/vmia" --version)"
+# Off PATH, the next command is given with the full path, and how to put it on PATH.
+grep -q "^  $work/p/bin/vmia " "$work/log" && grep -q "$work/p/bin is not on your PATH" "$work/log" &&
+    grep -qF "export PATH=\"$work/p/bin:\$PATH\"" "$work/log" || fail "next steps: $(cat "$work/log")"
 sh "$installer" --from "$dir" --prefix "$work/p" >"$work/log" || fail "reinstall: $(cat "$work/log")"
 "$work/p/bin/vmia" --version >/dev/null
 
@@ -58,4 +68,45 @@ sh "$installer" --from "$dir" --prefix "$work/p" --restore "$url" --yes --dry-ru
     fail "restore dry run: $(cat "$work/log")"
 grep -q "using $work/p/bin/vmia" "$work/log" && grep -q "running: $work/p/bin/vmia restore --yes $url" "$work/log" ||
     fail "restore dry run: $(cat "$work/log")"
-echo "installer: $archive installed, reinstalled, a tampered and an unlisted archive refused; --restore checked"
+# Without --from: the newest release's tag from the redirect of github.com/REPO/releases/latest
+# (no API), the files from the wisp.me mirror, else from the GitHub Release. A curl on PATH stands
+# for the network: the mirror has nothing, GitHub has the release directory as release v0.0.0-test.
+tag=v0.0.0-test
+mkdir "$work/net"
+cat >"$work/net/curl" <<EOF
+#!/bin/sh
+out= format= url=
+while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+        -o) out=\$2; shift ;;
+        -w) format=\$2; shift ;;
+        --proto|--retry) shift ;;
+        -*) ;;
+        *) url=\$1 ;;
+    esac
+    shift
+done
+printf '%s\n' "\$url" >>"$work/net/log"
+case "\$url" in
+    https://github.com/test/vmia/releases/latest)
+        [ "\$format" = '%{redirect_url}' ] || exit 2
+        printf 'https://github.com/test/vmia/releases/tag/$tag' ;;
+    https://github.com/test/vmia/releases/download/$tag/*) cp "$dir/\${url##*/}" "\$out" ;;
+    *) exit 22 ;;
+esac
+EOF
+chmod +x "$work/net/curl"
+if PATH="$work/net:$PATH" sh "$installer" --prefix "$work/r" --dry-run >"$work/log" 2>&1; then
+    fail 'installed with the placeholder repository'
+fi
+grep -q 'does not name its GitHub repository yet' "$work/log" || fail "placeholder: $(cat "$work/log")"
+[ ! -e "$work/net/log" ] || fail "the placeholder repository asked the network: $(cat "$work/net/log")"
+PATH="$work/net:$PATH" sh "$installer" --repo test/vmia --prefix "$work/r" >"$work/log" 2>&1 ||
+    fail "latest: $(cat "$work/log")"
+[ "$("$work/r/bin/vmia" --version)" = "vmia $version ($commit)" ] || fail "latest installed: $("$work/r/bin/vmia" --version)"
+grep -q "^https://wisp.me/downloads/$tag/SHA256SUMS.txt\$" "$work/net/log" &&
+    grep -q "from https://github.com/test/vmia/releases/download/$tag\$" "$work/log" &&
+    ! grep -q 'api.github.com' "$work/net/log" || fail "latest: $(cat "$work/log" "$work/net/log")"
+
+echo "installer: $archive installed, reinstalled, a tampered and an unlisted archive refused; --restore," \
+    "a cut download, the placeholder repository and the newest release (mirror, then GitHub) checked"

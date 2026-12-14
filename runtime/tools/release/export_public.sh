@@ -11,13 +11,14 @@
 #   --manifest FILE  the exclude list (default: public.manifest beside this script)
 #   --with-pending   also leave out the manifest's "pending:" lines (paths that belong out of the
 #                    public tree but whose removal still needs code changes)
-#   --strict         fail when a "deny-text:" pattern matches a file of the exported tree
+#   --strict         fail when a "deny-text:" pattern matches a file of the exported tree, or when
+#                    a relative link of an exported Markdown file names a path the tree lacks
 #   --list           print the paths that would be exported, one a line, and write nothing
 #
 # OUT_DIR must not exist or be empty. The script prints what it left out to OUT_DIR's sibling
 # OUT_DIR.excluded.txt, never into the tree. It exits 1 when a manifest pattern matches no tracked
-# file, when a left-out path is still in the tree, when the tree holds a .git, or (--strict) on a
-# deny-text hit.
+# file, when a "strip:" name has no block or a block is not closed, when a left-out path is still
+# in the tree, when the tree holds a .git, or (--strict) on a deny-text hit or a dangling link.
 set -eu
 
 usage() {
@@ -71,6 +72,7 @@ awk -v pending="$pending" '
     { sub(/\r$/, "") }
     /^[ \t]*(#|$)/ { next }
     /^deny-text:/ { sub(/^deny-text:[ \t]*/, ""); print "deny\t-\t" $0; next }
+    /^strip:/ { sub(/^strip:[ \t]*/, ""); sub(/[ \t]+$/, ""); print "strip\t" $0 "\t-"; next }
     /^pending:/ {
         sub(/^pending:[ \t]*/, ""); sub(/[ \t]+$/, "")
         if (pending) print "exclude\t" $0 "\t" glob2re($0)
@@ -92,7 +94,7 @@ awk -F '\t' -v patterns="$work/patterns" -v kept="$work/kept" -v left="$work/exc
     BEGIN {
         while ((getline line < patterns) > 0) {
             split(line, f, "\t")
-            if (f[1] == "deny") continue
+            if (f[1] == "deny" || f[1] == "strip") continue
             n++; kind[n] = f[1]; glob[n] = f[2]; re[n] = f[3]; hits[n] = 0
         }
     }
@@ -138,6 +140,35 @@ done <"$work/excluded"
 # Directories the removals emptied (deepest first; rmdir refuses one that still holds files).
 find "$out" -depth -type d ! -path "$out" -exec rmdir {} \; 2>/dev/null || :
 
+# The blocks the manifest's "strip: NAME" lines take out of the kept files: from a line that starts
+# with "<!-- strip:NAME" to the line "<!-- /strip:NAME -->", both included. A name that marks no
+# block, and a block that is not closed, are errors, so that a stale line does not pass in silence.
+while IFS="$(printf '\t')" read -r kind name _; do
+    [ "$kind" = strip ] || continue
+    case "$name" in ''|*[!A-Za-z0-9._-]*) printf 'export_public: not a strip name: %s\n' "$name" >&2; status=1; continue ;; esac
+    files=$(cd "$out" && grep -r -I -l -F -e "<!-- strip:$name" --exclude-dir=third_party --exclude-dir=external . \
+        2>/dev/null | sed 's|^\./||' || :)
+    if [ -z "$files" ]; then
+        printf 'export_public: manifest strip name marks no block: %s\n' "$name" >&2
+        status=1
+        continue
+    fi
+    for file in $files; do
+        if ! awk -v first="<!-- strip:$name" -v last="<!-- /strip:$name -->" '
+                index($0, first) == 1 { if (inside) bad = 1; inside = 1; next }
+                $0 == last { if (!inside) bad = 1; inside = 0; next }
+                !inside { print }
+                END { exit (bad || inside) ? 1 : 0 }
+            ' "$out/$file" >"$work/stripped"; then
+            printf 'export_public: %s: a strip:%s block is not closed\n' "$file" "$name" >&2
+            status=1
+            continue
+        fi
+        cat "$work/stripped" >"$out/$file"
+        printf 'strip:%s %s\n' "$name" "$file" >>"$work/stripped.list"
+    done
+done <"$work/patterns"
+
 # The tree is exactly the kept list.
 (cd "$out" && find . \( -type f -o -type l \) -print | sed 's|^\./||' | LC_ALL=C sort) >"$work/written"
 LC_ALL=C sort "$work/kept" >"$work/kept.sorted"
@@ -163,6 +194,30 @@ while IFS="$(printf '\t')" read -r kind _ regex; do
         hits=1
     fi
 done <"$work/patterns"
+# Relative links of the exported Markdown files (](PATH), href="PATH", src="PATH") must name a path
+# of the tree: a link to a left-out file is a dead link in the public repository.
+dangling=$(cd "$out" && find . -name '*.md' -type f ! -path '*/third_party/*' ! -path '*/external/*' \
+    ! -path '*/node_modules/*' -print | sed 's|^\./||' | LC_ALL=C sort | while read -r file; do
+        dir=$(dirname -- "$file")
+        { grep -o -E '\]\([^) ]+\)' "$file" | sed 's/^](//; s/)$//'
+          grep -o -E '(href|src)="[^"]+"' "$file" | sed 's/^[a-z]*="//; s/"$//'; } 2>/dev/null |
+        while read -r target; do
+            case "$target" in
+                *://*|mailto:*|\#*|'') continue ;;
+            esac
+            path=${target%%#*}
+            path=${path%%\?*}
+            [ -n "$path" ] || continue
+            case "$path" in
+                /*) [ -e ".$path" ] || printf '    %s: %s\n' "$file" "$target" ;;
+                *) [ -e "$dir/$path" ] || printf '    %s: %s\n' "$file" "$target" ;;
+            esac
+        done
+    done)
+if [ -n "$dangling" ]; then
+    printf 'export_public: links to paths the exported tree does not have:\n%s\n' "$dangling" >&2
+    hits=1
+fi
 if [ "$hits" -eq 1 ] && [ "$strict" -eq 1 ]; then status=1; fi
 
 report="$out.excluded.txt"
@@ -170,6 +225,7 @@ report="$out.excluded.txt"
     printf '# export of %s (%s), manifest %s%s\n' "$commit" "$ref" "$manifest" \
         "$([ "$pending" -eq 1 ] && echo ', with pending lines')"
     cat "$work/excluded"
+    [ ! -f "$work/stripped.list" ] || cat "$work/stripped.list"
 } >"$report"
 printf 'export_public: %s: %s files from %s, %s left out (%s)\n' "$out" \
     "$(wc -l <"$work/kept" | tr -d ' ')" "$(git -C "$top" rev-parse --short "$commit")" \

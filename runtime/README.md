@@ -34,6 +34,8 @@ fails. Use consistent byte or slot units, including rounding. Register the pool
 name and unit in `cli/trace.c` and cover the failed allocation and recovery.
 The recorder does no synchronous file I/O in this path and leaves wait edges intact.
 
+<!-- strip:darwin-guest: the Mach-O guest (refactor/48-personality.md); the public export leaves this
+     section out while runtime/tools/release/public.manifest has "strip: darwin-guest" -->
 ## Experimental Darwin boot on Apple Silicon
 
 This section is about running macOS's own userland (`launchd` as PID 1) as a guest, an experiment
@@ -51,22 +53,6 @@ To reuse warm guest state (such as `securityd` MDS databases, `opendirectoryd` l
 ```sh
 vmia boot-darwin /path/to/macos-rootfs --upper /path/to/upper
 ```
-
-### Apple Silicon translation cache trade-offs
-
-The shadow engine's cross-process cache index ([engine/shadow/share.c](engine/shadow/share.c)) and on-disk persistence ([engine/shadow/share_cache.c](engine/shadow/share_cache.c)) are platform-independent. On Apple Silicon macOS, however, `MAP_JIT` mappings are enforced as per-thread W^X by hardware APRR and cannot be shared across processes as common physical pages. This leaves two host-backend strategies, both confined entirely to `host/darwin/` with no impact on Linux or Windows portability:
-
-| Aspect | Route A: Dual-mapped RX + RW alias (`host/darwin/shadow_share.c`) | Route B: Pure `MAP_JIT` + `share_cache` |
-| --- | --- | --- |
-| **On-disk cache persistence** | **Supported.** `share_cache` reads cached machine code as plain data into the RW alias; it does not `mmap(PROT_EXEC)` unsigned files. | **Supported.** `share_cache` reads cached machine code into each process's `MAP_JIT` pool under `pthread_jit_write_protect_np`. |
-| **Live cross-process sharing** | **Supported.** All workers in an instance share one set of physical code pages with zero copy. | **Not supported.** `MAP_JIT` pages are private to each worker process; reuse across processes happens via disk cache on launch. |
-| **Memory footprint** | **Low** (1 physical copy shared across all guest daemons). | **Higher** (1 private copy per worker process). |
-| **W^X security** | **Weaker.** Keeps a live host RW alias to executable pages (isolated from the guest, but a broader host attack surface). | **Stronger.** Hardware APRR enforces W^X per thread with no persistent RW alias. |
-| **Distribution & signing** | Works with local ad-hoc signing. Hardened Runtime / Developer ID notarization requires `com.apple.security.cs.allow-unsigned-executable-memory`; disallowed on the Mac App Store and iOS. | Requires only `com.apple.security.cs.allow-jit`, which is standard for Hardened Runtime and Developer ID notarization. |
-
-In short, Route A optimizes multi-daemon memory footprint and live cross-process reuse at the expense of hardware W^X and stricter distribution entitlements, whereas Route B keeps Apple's standard `allow-jit` security model at the expense of per-process code duplication. Both routes support on-disk translation caching without external compilers or shell hooks.
-
-Select the mode at runtime with `--debug shadow-share=auto|dual|jit|off` (`auto`, the default: try Route A, automatically fall back to Route B via `csops` if Hardened Runtime lacks `allow-unsigned-executable-memory`; `dual` forces Route A; `jit` forces Route B; `off` disables sharing) and enable on-disk persistence with `ELFRUN_CACHE_DIR=/path/to/cache`. To sign the local worker bundle with `allow-unsigned-executable-memory` for Route A, build with `ELFRUN_BUILD_SHARED_CODE=1 sh runtime/build.sh BUILD_DIR`.
 
 To view the virtual display, start the instance with a control socket. Run the viewer in another terminal.
 
@@ -112,6 +98,23 @@ Apple's original IOKit framework and `ioreg` can query the VMIA device registry 
 The registry also publishes `IOSurfaceRoot`. The original IOSurface framework finds it by service name, opens a VMIA-managed Mach connection and queries dimension limits, row stride and alignment. The core applies the guest's `iokit-open-user-client` rules to the client and service class hierarchies. Inside a VMIA instance, `IOSurfaceCreate` can allocate a packed pixel buffer and a control page through the core VM. The core handles the framework's lock, unlock and release traps. `IOSurfaceCreateMachPort` exports a guest send right and `IOSurfaceLookupFromMachPort` maps the same VMIA backing in the receiving process. The Mach queue retains the backing while the right is in transit. The `iokit` smoke test checks pixel and seed changes in two original framework clients, release after the guest replaces a page at the buffer address, and import after the creating process releases its references. Multi-plane surfaces are pending.
 
 Darwin's named POSIX shared memory uses the instance's tmpfs objects and FD table. Names are distinct from filesystem paths. The core checks the guest's Sandbox rules on creation, reopening, sizing, mapping and removal. The `shm` smoke test shares a mapping across a Darwin fork and exec and checks the rules for the name used by WindowServer's watchdog. Checkpointing Darwin shared-memory objects is pending.
+<!-- /strip:darwin-guest -->
+
+## Apple Silicon translation cache trade-offs
+
+The shadow engine's cross-process cache index ([engine/shadow/share.c](engine/shadow/share.c)) and on-disk persistence ([engine/shadow/share_cache.c](engine/shadow/share_cache.c)) are platform-independent. On Apple Silicon macOS, however, `MAP_JIT` mappings are enforced as per-thread W^X by hardware APRR and cannot be shared across processes as common physical pages. This leaves two host-backend strategies, both confined entirely to `host/darwin/` with no impact on Linux or Windows portability:
+
+| Aspect | Route A: Dual-mapped RX + RW alias (`host/darwin/shadow_share.c`) | Route B: Pure `MAP_JIT` + `share_cache` |
+| --- | --- | --- |
+| **On-disk cache persistence** | **Supported.** `share_cache` reads cached machine code as plain data into the RW alias; it does not `mmap(PROT_EXEC)` unsigned files. | **Supported.** `share_cache` reads cached machine code into each process's `MAP_JIT` pool under `pthread_jit_write_protect_np`. |
+| **Live cross-process sharing** | **Supported.** All workers in an instance share one set of physical code pages with zero copy. | **Not supported.** `MAP_JIT` pages are private to each worker process; reuse across processes happens via disk cache on launch. |
+| **Memory footprint** | **Low** (1 physical copy shared across all guest daemons). | **Higher** (1 private copy per worker process). |
+| **W^X security** | **Weaker.** Keeps a live host RW alias to executable pages (isolated from the guest, but a broader host attack surface). | **Stronger.** Hardware APRR enforces W^X per thread with no persistent RW alias. |
+| **Distribution & signing** | Works with local ad-hoc signing. Hardened Runtime / Developer ID notarization requires `com.apple.security.cs.allow-unsigned-executable-memory`; disallowed on the Mac App Store and iOS. | Requires only `com.apple.security.cs.allow-jit`, which is standard for Hardened Runtime and Developer ID notarization. |
+
+In short, Route A optimizes multi-daemon memory footprint and live cross-process reuse at the expense of hardware W^X and stricter distribution entitlements, whereas Route B keeps Apple's standard `allow-jit` security model at the expense of per-process code duplication. Both routes support on-disk translation caching without external compilers or shell hooks.
+
+Select the mode at runtime with `--debug shadow-share=auto|dual|jit|off` (`auto`, the default: try Route A, automatically fall back to Route B via `csops` if Hardened Runtime lacks `allow-unsigned-executable-memory`; `dual` forces Route A; `jit` forces Route B; `off` disables sharing) and enable on-disk persistence with `ELFRUN_CACHE_DIR=/path/to/cache`. To sign the local worker bundle with `allow-unsigned-executable-memory` for Route A, build with `ELFRUN_BUILD_SHARED_CODE=1 sh runtime/build.sh BUILD_DIR`.
 
 ## vmia on macOS
 
