@@ -71,7 +71,7 @@ else
 fi
 
 zig=${ZIG:-$(command -v zig 2>/dev/null || true)}
-if [ -n "$zig" ]; then
+if [ -n "$zig" ] && command -v "$zig" >/dev/null 2>&1; then
     printf '==> [4/4] Cross-arch C -> WASM JIT 3-way bit-exact parity\n'
     cat >"$out/workload.c" <<'EOF'
 #include <stdint.h>
@@ -197,7 +197,7 @@ EOF
     if [ "$run_a64" = 1 ]; then
         wj_a64=$(runtime_sources runtime wasm-jit-aarch64)
         # shellcheck disable=SC2086
-        cc -std=c11 -O1 -I runtime "$out/runner.c" $wj_a64 -lm -o "$out/run_a64"
+        cc -std=c11 -D_GNU_SOURCE -O1 -I runtime "$out/runner.c" $wj_a64 -lm -o "$out/run_a64"
         a64_out=$("$out/run_a64" "$out/workload.wasm")
         printf '  AArch64 JIT  : %s\n' "$a64_out"
         test "$a64_out" = "$ref_out"
@@ -205,7 +205,7 @@ EOF
     if [ "$run_x64" = 1 ]; then
         wj_x64=$(runtime_sources runtime wasm-jit-x86_64)
         # shellcheck disable=SC2086
-        cc $x64_cc_flags -std=c11 -O1 -I runtime "$out/runner.c" $wj_x64 -lm -o "$out/run_x64"
+        cc $x64_cc_flags -std=c11 -D_GNU_SOURCE -O1 -I runtime "$out/runner.c" $wj_x64 -lm -o "$out/run_x64"
         # shellcheck disable=SC2086
         x64_out=$($x64_runner "$out/run_x64" "$out/workload.wasm")
         printf '  x86-64 JIT   : %s\n' "$x64_out"
