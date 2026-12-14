@@ -224,11 +224,28 @@ int wasm_jit_module_parse(WasmJitModule *mod, const uint8_t *bytes, size_t len) 
                 case 3: { // global
                     uint8_t vt, mut;
                     if (rd_u8(&s, &vt) != 0 || rd_u8(&s, &mut) != 0) goto fail;
+                    mod->imports[i].global_val_type = vt;
+                    mod->imports[i].global_mut = mut;
+                    mod->import_global_count++;
                     break;
                 }
                 default:
                     goto fail;
                 }
+            }
+            if (mod->import_global_count > 0) {
+                mod->globals = (WasmGlobalDef *)calloc(mod->import_global_count, sizeof(*mod->globals));
+                if (!mod->globals) goto fail;
+                uint32_t gi = 0;
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (mod->imports[i].kind == 3) {
+                        mod->globals[gi].val_type = mod->imports[i].global_val_type;
+                        mod->globals[gi].mut = mod->imports[i].global_mut;
+                        mod->globals[gi].init_bits = 0;
+                        ++gi;
+                    }
+                }
+                mod->global_count = mod->import_global_count;
             }
             break;
         }
@@ -283,12 +300,20 @@ int wasm_jit_module_parse(WasmJitModule *mod, const uint8_t *bytes, size_t len) 
         case 6: { // global
             uint32_t count;
             if (rd_u32(&s, &count) != 0 || count > 65536) goto fail;
-            mod->globals = (WasmGlobalDef *)calloc(count ? count : 1, sizeof(*mod->globals));
-            if (!mod->globals) goto fail;
-            mod->global_count = count;
+            uint32_t base = mod->import_global_count;
+            uint32_t total = base + count;
+            if (total > 65536) goto fail;
+            WasmGlobalDef *g = (WasmGlobalDef *)calloc(total ? total : 1, sizeof(*g));
+            if (!g) goto fail;
+            if (base > 0 && mod->globals) memcpy(g, mod->globals, base * sizeof(*g));
+            free(mod->globals);
+            mod->globals = g;
+            mod->global_count = total;
             for (uint32_t i = 0; i < count; ++i) {
-                if (rd_u8(&s, &mod->globals[i].val_type) != 0 || rd_u8(&s, &mod->globals[i].mut) != 0) goto fail;
-                if (rd_const_expr(&s, &mod->globals[i].init_bits) != 0) goto fail;
+                if (rd_u8(&s, &mod->globals[base + i].val_type) != 0 ||
+                    rd_u8(&s, &mod->globals[base + i].mut) != 0)
+                    goto fail;
+                if (rd_const_expr(&s, &mod->globals[base + i].init_bits) != 0) goto fail;
             }
             break;
         }
@@ -441,6 +466,34 @@ int32_t wasm_jit_module_find_export_func(const WasmJitModule *mod, const char *n
     for (uint32_t i = 0; i < mod->export_count; ++i) {
         if (mod->exports[i].kind == 0 && strcmp(mod->exports[i].name, name) == 0) {
             return (int32_t)mod->exports[i].index;
+        }
+    }
+    return -1;
+}
+
+int32_t wasm_jit_module_find_import_func(const WasmJitModule *mod, const char *module_name, const char *name) {
+    if (!mod || !module_name || !name) return -1;
+    uint32_t fi = 0;
+    for (uint32_t i = 0; i < mod->import_count; ++i) {
+        if (mod->imports[i].kind == 0) {
+            if (strcmp(mod->imports[i].module, module_name) == 0 && strcmp(mod->imports[i].name, name) == 0) {
+                return (int32_t)fi;
+            }
+            ++fi;
+        }
+    }
+    return -1;
+}
+
+int32_t wasm_jit_module_find_import_global(const WasmJitModule *mod, const char *module_name, const char *name) {
+    if (!mod || !module_name || !name) return -1;
+    uint32_t gi = 0;
+    for (uint32_t i = 0; i < mod->import_count; ++i) {
+        if (mod->imports[i].kind == 3) {
+            if (strcmp(mod->imports[i].module, module_name) == 0 && strcmp(mod->imports[i].name, name) == 0) {
+                return (int32_t)gi;
+            }
+            ++gi;
         }
     }
     return -1;

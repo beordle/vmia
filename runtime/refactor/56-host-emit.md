@@ -41,12 +41,20 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
 - `runtime/arch/ir/emit_x86_64.{h,c}`（`[ir-emit-x86_64]`）：`IrBlock → x86-64`（System V AMD64 ABI）原生 JIT 后端，与 `ir_interp_run` 逐位等价。
 - `runtime/engine/wasm_jit/emit_x86_64.c`（`[wasm-jit-x86_64]`）：单遍 WASM → x86-64 基线 JIT，覆盖结构化控制流、全量标量/浮点（含 `UCOMI` 精确 `NaN` 比较与陷阱版浮点转整数）、线性内存越界检查与 `call`/`call_indirect`/`memory.grow/copy/fill`。
 
-## 6. 验证与后续方向
+## 6. A1 已实现内容（纯 C 流式插桩 + Imported Global + `VMIAWASM` v1 跨端编解码）
+
+- `runtime/engine/wasm_jit/module.c`：补齐导入可变全局变量（`kind == 3`，如 `vmia.__async_base`）解析与 `wasm_jit_module_find_import_func` / `wasm_jit_module_find_import_global`，全局索引空间与规范一致（导入全局在前、定义全局在后）。
+- `runtime/engine/wasm_jit/instrument.{h,c}`：纯 C 零 AST 流式插桩器，与 `runtime/embed/js/wasm_stream_instrument.mjs` 1:1 逐字节等价（支持 `vmia.meta` 零毫秒旁路、未染色函数零解码透传、`-O2` 跨调用操作数栈 spill、`br`/`br_if`/`br_table` 深度修正及动态 `vmia.__async_base` 注入）。
+- `runtime/engine/wasm_jit/snapshot.{h,c}`：平台无关 `VMIAWASM` v1 快照编解码与严格边界校验（与 `vmia.mjs` 字节兼容），支持 `wasm_jit_snapshot_apply_mem` 直接恢复非零 64 KiB 线性内存页。
+
+## 7. 验证与后续方向
 
 - **已验证**：
   - M1/M2/M3（AArch64）：`test_aarch64_asm.c`、`test_ir_emit_aarch64.c`、`test_wasm_jit_aarch64.c` 在 Apple Silicon `MAP_JIT` 与严格 ASan+UBSan 下全部通过，且实机跑通 387 KB 上游 Zstandard 解压。
   - M4（x86-64）：`tests/arch/x86_64/test_host_emit_x86_64.c` 在本机 x86-64（macOS Rosetta `arch -x86_64`）实机执行并通过 `zig cc -target x86_64-linux-gnu -Werror` 编译校验。
+  - A1（跨端互操作）：`tests/arch/wasm_jit_a1_interop.sh` 实测 JS vs C 流式插桩器 3,246 字节 100% 逐字节一致，并跑通 **Node V8 → AArch64 JIT → x86-64 JIT → Node V8** 四棒三引擎 `VMIAWASM` v1 热迁移接力（输出摘要逐位一致）。
 - **后续方向**：
-  - 把 `ir/emit_*` 接入 `engine/ir_jit/` 块缓存循环以直接运行跨架构 ELF；
-  - 把 `engine/wasm_jit/` 接入 `core/` 完整 Linux syscall 与 `VMIAWASM` 快照恢复；
-  - 按需为 `wasm_jit` 补栈顶寄存器缓存与 Win64 ABI 入口包装。
+  - A2：把 `engine/wasm_jit/` 经零拷贝 `MemorySpace` 接入 `core/` 完整 Linux syscall 与 `vmia run` `\0asm` 识别；
+  - A3：把 `VMIAWASM` 接入 `vmia snapshot` / `vmia restore` 控制面完成浏览器 ↔ 桌面全平台命令级热迁移；
+  - 路径 B：把 `ir/emit_*` 接入 `engine/ir_jit/` 块缓存循环以直接运行跨架构 ELF；
+  - 按需为 `wasm_jit` 补栈顶寄存器缓存、Win64 ABI 入口包装与 libFuzzer harness。
