@@ -15,7 +15,7 @@ kind = env["GITHUB_EVENT_NAME"]
 ref = env["GITHUB_REF"]
 workflow = env["GITHUB_WORKFLOW_REF"]
 prefix = "beordle/vmia/.github/workflows/"
-if not (repo["id"] == 1494010421 and repo["private"] is True
+if not (repo["id"] == 1494010421
         and env["GITHUB_REPOSITORY"] == "beordle/vmia"
         and env["GITHUB_ACTOR_ID"] == "2276098"
         and env["GITHUB_TRIGGERING_ACTOR"] == "beordle"):

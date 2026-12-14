@@ -14,8 +14,7 @@ permissions:
 jobs:
   package:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       ((github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&

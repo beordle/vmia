@@ -30,8 +30,7 @@ jobs:
   # regression.yml runs the same suites on any ref.
   suites:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))
     uses: ./.github/workflows/suites.yml
@@ -49,8 +48,7 @@ jobs:
   gate:
     if: >-
       github.event_name == 'pull_request' &&
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.event.pull_request.head.repo.id == github.repository_id &&
+      github.repository_id == '1494010421' && github.event.pull_request.head.repo.id == github.repository_id &&
       github.actor_id == '2276098' && github.triggering_actor == 'beordle'
     uses: ./.github/workflows/suites.yml
     with:
@@ -59,8 +57,7 @@ jobs:
 
   go-crossover:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
       vars.VMIA_CROSSOVER_BOTTLE != ''
     runs-on: [self-hosted, macOS, ARM64, vmia-crossover]
@@ -90,8 +87,7 @@ jobs:
 
   platform-probes:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))
     uses: ./.github/workflows/platform-baseline.yml
@@ -103,8 +99,7 @@ jobs:
   platform-baseline:
     if: >-
       ${{ !cancelled() &&
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) }}
     needs: [suites, platform-probes, go-crossover]
@@ -172,8 +167,7 @@ jobs:
     if: >-
       ${{ !cancelled() && vars.VMIA_RESULTS_PUBLISH == 'true' &&
       needs.platform-baseline.outputs.collected == 'true' &&
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) }}
     needs: platform-baseline

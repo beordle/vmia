@@ -46,8 +46,7 @@ concurrency:
 jobs:
   live-handoff:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
       (inputs.live_handoff || inputs.node_return_soak)
     permissions:
@@ -62,8 +61,7 @@ jobs:
 
   local-handoff-soak:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
       inputs.handoff_soak && !inputs.live_handoff && !inputs.node_return_soak
     runs-on: [self-hosted, Linux, X64, vmia]
@@ -89,8 +87,7 @@ jobs:
 
   wasm-sdk:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) &&
       !inputs.full && !inputs.live_handoff && !inputs.handoff_soak && !inputs.node_return_soak
@@ -99,8 +96,7 @@ jobs:
 
   linux:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       ((github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&
@@ -142,8 +138,7 @@ jobs:
   linux-arm64:
     name: Blender on Linux ARM64
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       ((github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&
@@ -166,8 +161,7 @@ jobs:
 
   macos:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       ((github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&
@@ -204,8 +198,7 @@ jobs:
 
   windows-build:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       ((github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&

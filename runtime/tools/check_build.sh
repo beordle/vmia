@@ -36,7 +36,8 @@
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios). Build the
 #    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64. The release's
 #    macOS vmia, without Objective-C, links whole against the framework stubs
-#    (tools/build_macos_cross.sh --no-sign; refactor/51-release.md).
+#    (tools/build_macos_cross.sh --no-sign), and so does the x86-64 one Rosetta runs (--arch x86_64;
+#    refactor/51-release.md).
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
@@ -639,41 +640,32 @@ check_G() {
         printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
         g_failed="$g_failed vmia"
     fi
-    # The x86-64 vmia that Rosetta runs. zig's Mach-O linker takes no x86-64 assembly (its
-    # branch relocations), so the assembly is only assembled, and the rest links with nothing
-    # undefined but what the assembly, the Objective-C units and the frameworks define.
+    # The x86-64 vmia that Rosetta runs, its assembly with it, the same way.
     files=$(runtime_target_sources "$runtime" darwin-x86_64-vmia)
     cflags=$(runtime_target_cflags "$runtime" darwin-x86_64-vmia)
     log="$out/G/x86_64-vmia.log"
-    assembly=$(printf '%s\n' $files | grep '\.S$' || true)
     # shellcheck disable=SC2086
-    sed -n 's/^\.globl X86_SYM(\([A-Za-z0-9_]*\)).*/\1/p' $assembly | cat - "$out/G/objc-defined" |
-        LC_ALL=C sort -u >"$out/G/defined"
-    # shellcheck disable=SC2086
-    "$zig" cc -target x86_64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags \
-        $(printf '%s\n' $files | grep -v '\.S$') -o "$out/G/x86_64-vmia" >"$log" 2>&1 || true
+    "$zig" cc -target x86_64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags $files \
+        -Wl,-pagezero_size,0x1000 -o "$out/G/x86_64-vmia" >"$log" 2>&1 || true
     sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$log" | grep -v "$frameworks" |
         LC_ALL=C sort -u >"$out/G/undefined"
-    missing=$(LC_ALL=C comm -23 "$out/G/undefined" "$out/G/defined")
+    missing=$(LC_ALL=C comm -23 "$out/G/undefined" "$out/G/objc-defined")
     other=$(grep 'error:' "$log" | grep -v 'undefined symbol' || true)
-    # shellcheck disable=SC2086
-    if ! "$zig" cc -target x86_64-macos -I "$runtime" $cflags -c $assembly -o "$out/G/x86_64-assembly.o" \
-            >>"$log" 2>&1; then
-        other="$other
-cannot assemble $assembly"
-    fi
     if [ -n "$missing$other" ]; then
         printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
         g_failed="$g_failed x86_64-vmia"
     fi
     check_ios "$frameworks" "$@" || g_failed="$g_failed ios-worker"
-    # The release archive's vmia (tools/build_macos_cross.sh): no Objective-C, and the frameworks
-    # linked through the .tbd stubs, so a symbol missing from one fails here. Unsigned: rcodesign
-    # is the release's (refactor/51-release.md).
-    if ! ZIG="$zig" sh "$runtime/tools/build_macos_cross.sh" "$out/G/cross" --no-sign >"$out/G/cross.log" 2>&1; then
-        sed 's/^/    /' "$out/G/cross.log" | tail -n 30
-        g_failed="$g_failed cross-vmia"
-    fi
+    # The release archive's two vmia (tools/build_macos_cross.sh): no Objective-C, and the
+    # frameworks linked through the .tbd stubs, so a symbol missing from one fails here. Unsigned:
+    # rcodesign is the release's (refactor/51-release.md).
+    for arch in arm64 x86_64; do
+        if ! ZIG="$zig" sh "$runtime/tools/build_macos_cross.sh" "$out/G/cross" --arch "$arch" --no-sign \
+                >"$out/G/cross-$arch.log" 2>&1; then
+            sed 's/^/    /' "$out/G/cross-$arch.log" | tail -n 30
+            g_failed="$g_failed cross-vmia-$arch"
+        fi
+    done
     if [ -z "$g_failed" ]; then pass G; else fail G "Darwin link:$g_failed"; fi
 }
 

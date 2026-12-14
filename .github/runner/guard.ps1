@@ -2,8 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $payload = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw -Encoding UTF8 | ConvertFrom-Json
 $ref = $env:GITHUB_REF
-if ($payload.repository.id -ne 1494010421 -or $payload.repository.private -isnot [bool] -or
-    !$payload.repository.private -or $env:GITHUB_REPOSITORY -cne 'beordle/vmia' -or
+if ($payload.repository.id -ne 1494010421 -or $env:GITHUB_REPOSITORY -cne 'beordle/vmia' -or
     $env:GITHUB_ACTOR_ID -cne '2276098' -or $env:GITHUB_TRIGGERING_ACTOR -cne 'beordle') {
     throw 'VMIA runner rejected repository or operator'
 }

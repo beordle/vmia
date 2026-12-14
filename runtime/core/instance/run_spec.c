@@ -66,7 +66,8 @@ int run_spec_check(const RunSpec *spec, const RunHost *host, char *message, size
         if (spec->mount_count || spec->upper || spec->remap.count)
             return refuse(message, capacity, "--handoff", "cannot use -v, --upper or --remap");
     }
-    if (spec->platform && strcmp(spec->platform, host->platform)) {
+    if (spec->platform && strcmp(spec->platform, host->platform) &&
+        !(host->handoff_platform && !strcmp(spec->platform, host->handoff_platform))) {
         snprintf(text, sizeof(text), "this vmia runs %s", host->platform);
         return refuse(message, capacity, "--platform", text);
     }

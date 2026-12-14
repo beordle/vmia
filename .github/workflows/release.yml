@@ -23,8 +23,7 @@ env:
 jobs:
   check-hosts:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v')))
@@ -68,7 +67,8 @@ jobs:
       version: ${{ github.event_name == 'push' && github.ref_name || inputs.tag || 'dev' }}
 
   # Linux x86-64 and AArch64, Windows x64 and ARM64, and macOS arm64 cross-built with zig and
-  # signed with rcodesign. macOS x86-64 (Rosetta) is not built: zig cannot link its assembly.
+  # signed with rcodesign. The macOS arm64 archive carries the x86-64 vmia too, which runs x86-64
+  # guests under Rosetta (runtime/refactor/06-hosts.md section 6.4.7).
   build:
     needs: check-hosts
     runs-on: [self-hosted, Linux, X64, vmia]
@@ -104,6 +104,27 @@ jobs:
           name: windows-check
           retention-days: 2
           path: dist/windows-check/
+          if-no-files-found: error
+
+  # What tests/release/macos_cross.sh restores on a Mac: x86-64 snapshots taken by the browser
+  # page's code path (vmia.wasm in Node) and by the Linux vmia (runtime/refactor/51-release.md,
+  # section 2.3). The owner runs that script by hand; no workflow runs it.
+  stage-macos-check:
+    needs: check-hosts
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-moon-zig
+      - name: Take the snapshots
+        run: sh tests/release/macos_fixtures.sh dist/macos-check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-check
+          retention-days: 30
+          path: dist/macos-check/vmia-macos-check.tar.gz
           if-no-files-found: error
 
   # The uploaded bytes, as a user downloads them.
@@ -210,8 +231,7 @@ jobs:
   # shared project runners.
   publish-github:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v')
     needs: bundle
@@ -242,13 +262,12 @@ jobs:
             - Windows x64: run by the release workflow on a Windows runner, a service in Session 0:
               a Linux ELF counter with `--sandbox none`, and the installer. The default AppContainer
               sandbox is not exercised there.
-            - macOS Apple Silicon: compiled only: cross-built on Linux with zig and signed ad hoc
-              with rcodesign, not yet run on a Mac. It runs AArch64 Linux programs, so it cannot
-              restore the browser page's x86-64 snapshots. It has no window (`--gui`) and no GPU
-              (`--gpu`).
+            - macOS Apple Silicon: cross-built on Linux with zig and signed ad hoc with rcodesign.
+              It has no window (`--gui`) and no GPU (`--gpu`). The archive also has `vmia-x86_64`,
+              to which `vmia` hands x86-64 programs and snapshots (the browser page's are x86-64);
+              it runs under Rosetta (`softwareupdate --install-rosetta`).
             - Linux AArch64 and Windows ARM64: contents and build metadata checked; not run.
             - The WebAssembly modules and the `@vmia/runtime` package: tested in Node.js.
-            - No macOS x86-64 (Rosetta) archive in this release.
         run: |
           cd "$RUNNER_TEMP/verified"
           sha256sum --check --strict SHA256SUMS.txt
@@ -259,8 +278,7 @@ jobs:
   publish-wisp:
     needs: publish-github
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && vars.VMIA_RELEASE_RUNNER == 'true' &&
       vars.VMIA_WISP_MIRROR == 'true'

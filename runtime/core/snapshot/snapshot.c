@@ -3699,6 +3699,23 @@ int kernel_snapshot_machine(const void *data, size_t size, GuestMachine *machine
     return 0;
 }
 
+int kernel_snapshot_source_machine(const SnapshotSource *source, GuestMachine *machine) {
+    SnapshotSessionSource *session = calloc(1, sizeof(*session));
+    if (!session) return -LINUX_ENOMEM;
+    // A session's members are one instance's processes, of one machine: its first member says.
+    int grouped = snapshot_session_read_source(source, session);
+    uint64_t offset = grouped == 1 && session->session.members ? session->member_span[0].offset : 0;
+    uint64_t size = grouped == 1 && session->session.members ? session->member_span[0].size : source->size;
+    snapshot_session_source_release(session);
+    free(session);
+    if (grouped < 0) return grouped;
+    // The header is the stream's first section, a few dozen bytes into it.
+    unsigned char head[512];
+    size_t probe = size < sizeof(head) ? (size_t)size : sizeof(head);
+    int error = probe < 32 ? -LINUX_EINVAL : source->read(source->context, offset, probe, head);
+    return error ? error : kernel_snapshot_machine(head, probe, machine);
+}
+
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size) {
     restore->message[0] = 0;
     // The directory entry cache is host state no snapshot holds: the restored process starts

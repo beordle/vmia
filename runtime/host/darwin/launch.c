@@ -5,7 +5,8 @@
 // directories (instance.h, instance_service.h), and asks it for the first member, giving it the
 // start record (worker_start.h) that the worker runs from. The AArch64 worker is the copy of this
 // executable in ELFRuntimeWorker.app beside it, signed into the App Sandbox; the x86-64 build,
-// which Rosetta runs, is its own worker.
+// which Rosetta runs, is its own worker, and the AArch64 build hands it an x86-64 guest
+// (hand_over; refactor/06-hosts.md section 6.4.7).
 //
 // An instance with a name answers at STATE_DIR/run/NAME (host/posix/control.h) from a thread of
 // this process: `stop`, `exec`, `snapshot` of its first process (the worker's checkpoint gate,
@@ -28,6 +29,7 @@
 #include "host/posix/preflight.h"
 #include "host/posix/detach.h"
 #include "host/posix/postcopy_tcp.h"
+#include "host/posix/program_machine.h"
 #include "host/posix/snapshot_lazy.h"
 #include "core/snapshot/http_source.h"
 #include "core/snapshot/snapshot.h"
@@ -481,7 +483,11 @@ static int role_inspect_darwin(int argc, char **argv) {
     return 0;
 }
 
+// This command line's words, which hand_over gives the x86-64 vmia.
+static char **command_words;
+
 int instance_role(int argc, char **argv) {
+    command_words = argv;
     if (argc >= 2 && !strcmp(argv[1], "boot-darwin")) return role_boot_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "boot-ios")) return role_boot_ios(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "snapshot-darwin")) return role_snapshot_darwin(argc, argv);
@@ -1031,6 +1037,85 @@ static void console_input_end(ConsoleInput *console) {
 
 // ---- vmia run, vmia restore -------------------------------------------------------------------------
 
+// ---- An x86-64 guest on Apple Silicon: the x86-64 vmia, under Rosetta ------------------------------
+//
+// This build's worker runs AArch64 guests; the x86-64 vmia beside it (X86_64_VMIA, built by
+// build_macos_cross.sh --arch x86_64 or build_macos_rosetta.sh) runs x86-64 ones, as its own
+// launcher, supervisor and worker. The guest's machine is what core reads: the ELF header of its
+// first program, found as the guest would find it (host/posix/program_machine.h), or its snapshot's
+// header (kernel_snapshot_source_machine), or --platform. For an x86-64 one this process becomes
+// that vmia, with this command line, before it starts anything: the instance, its name, -d and
+// what `vmia exec` and `vmia snapshot` reach are that vmia's (refactor/06-hosts.md section 6.4.7).
+// What cannot be told beforehand (a pack at a URL, a post-copy snapshot) stays here, and this
+// worker says it cannot run it.
+
+#if defined(__aarch64__)
+#define X86_64_VMIA "vmia-x86_64"
+
+// The machine of the guest `spec` starts: 0 with *machine, or a negative errno when it cannot be
+// told before the instance starts.
+static int guest_machine(const RunSpec *spec, GuestMachine *machine) {
+    if (spec->platform) {
+        *machine = strcmp(spec->platform, "linux/amd64") ? GUEST_AARCH64 : GUEST_X86_64;
+        return 0;
+    }
+    if (spec->restore) {
+        SnapshotSource source;
+        int error;
+        if (is_http_url(spec->restore)) {
+            SnapshotHttpSource *http = calloc(1, sizeof(*http));
+            error = http ? snapshot_source_http_init(&source, http, NULL, spec->restore,
+                                                     !strncmp(spec->restore, "http://", 7))
+                         : -LINUX_ENOMEM;
+            if (!error) {
+                error = kernel_snapshot_source_machine(&source, machine);
+                snapshot_source_http_destroy(http);
+            }
+            free(http);
+            return error;
+        }
+        // A post-copy server (tcp://) serves the one restore that connects.
+        if (is_remote_restore_url(spec->restore)) return -LINUX_ENOTSUP;
+        int fd = open(spec->restore, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return -LINUX_ENOENT;
+        PosixSnapshotFileSource file;
+        error = posix_snapshot_source_file_init(&source, &file, fd);
+        if (!error) error = kernel_snapshot_source_machine(&source, machine);
+        close(fd);
+        return error;
+    }
+    RunStrings environment = {0};
+    if (run_spec_environment(spec, environ, &environment)) return -LINUX_ENOMEM;
+    int error = posix_program_machine(spec, &environment, machine);
+    free(environment.items);
+    return error;
+}
+
+// Becomes the x86-64 vmia when `spec` starts an x86-64 guest. Returns -1 for any other guest, and
+// INSTANCE_FAILED, with why, when that vmia cannot be started.
+static int hand_over(const RunSpec *spec) {
+    GuestMachine machine;
+    if (guest_machine(spec, &machine) || machine != GUEST_X86_64) return -1;
+    char executable[PATH_MAX], resolved[PATH_MAX], x86_64[PATH_MAX];
+    uint32_t capacity = sizeof(executable);
+    if (!command_words || _NSGetExecutablePath(executable, &capacity) || !realpath(executable, resolved))
+        return fail("an x86-64 guest: cannot find this executable, beside which the x86-64 vmia is");
+    *strrchr(resolved, '/') = '\0';
+    if (snprintf(x86_64, sizeof(x86_64), "%s/" X86_64_VMIA, resolved) >= (int)sizeof(x86_64))
+        return fail("an x86-64 guest: the path of the x86-64 vmia is too long");
+    if (access(x86_64, X_OK))
+        return fail("an x86-64 guest, and this vmia runs AArch64 ones: the x86-64 vmia, %s, is not there (%s)", x86_64,
+                    strerror(errno));
+    command_words[0] = x86_64;
+    fflush(NULL);
+    execv(x86_64, command_words);
+    if (errno == EBADARCH)
+        return fail("an x86-64 guest, which the x86-64 vmia runs under Rosetta, and Rosetta is not installed: "
+                    "install it with `softwareupdate --install-rosetta --agree-to-license`, then run this again");
+    return fail("an x86-64 guest: cannot start the x86-64 vmia %s: %s", x86_64, strerror(errno));
+}
+#endif
+
 // Whether macOS can start `spec` beyond what instance_host says. NULL, or why not.
 static const char *unsupported(const RunSpec *spec) {
     if (spec->restore && spec->argv.count) return "a restore takes no program";
@@ -1097,6 +1182,10 @@ int instance_run(const RunSpec *spec) {
     // The viewer consumes Darwin scanout directly. No Wayland server in the worker.
     const char *refused = unsupported(spec);
     if (refused) return fail("%s", refused);
+#if defined(__aarch64__)
+    int handed = hand_over(spec);
+    if (handed >= 0) return handed;
+#endif
     int framebuffer = spec->gui && !strcmp(spec->gui, "framebuffer");
     RunSpec local;
     if (framebuffer) {

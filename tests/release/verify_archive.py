@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,12 +18,25 @@ ROOT = Path(__file__).resolve().parents[2]
 NATIVE = {
     "linux-x86_64": ("vmia",),
     "linux-aarch64": ("vmia",),
-    "macos-arm64": ("vmia", "ELFRuntimeWorker.app/Contents/MacOS/ELFRuntimeWorker"),
+    "macos-arm64": ("vmia", "ELFRuntimeWorker.app/Contents/MacOS/ELFRuntimeWorker", "vmia-x86_64"),
     "macos-rosetta-x86_64": ("vmia",),
     "windows-x86_64": ("vmia.exe",),
     "windows-aarch64": ("vmia-arm64.exe",),
 }
 GUEST = {"linux-x86_64": ("x86_64-linux-musl", "4096"), "macos-arm64": ("aarch64-linux-musl", "16384")}
+# The Mach-O executables of the macOS archive (refactor/51-release.md, refactor/06-hosts.md section
+# 6.4.7): each one's CPU, its page zero, and the ad hoc signature build_macos_cross.sh gives it, as
+# rcodesign prints it: the code signature flags and the one entitlement it must have (None: none).
+CPU_ARM64, CPU_X86_64 = 0x0100000C, 0x01000007
+MACHO = {
+    "macos-arm64": {
+        "vmia": (CPU_ARM64, None, "ADHOC", "com.apple.security.hypervisor"),
+        "ELFRuntimeWorker.app/Contents/MacOS/ELFRuntimeWorker": (CPU_ARM64, None, "ADHOC | RUNTIME",
+                                                                "com.apple.security.app-sandbox"),
+        # An x86-64 guest's low addresses need a page zero of one page (build_macos_rosetta.sh).
+        "vmia-x86_64": (CPU_X86_64, 0x1000, "ADHOC", None),
+    },
+}
 
 
 def verify_docs(package, target, version, commit):
@@ -77,12 +91,66 @@ def verify_contents(package, target, version, commit, version_line):
     for name in NATIVE[target]:
         if (version_line + "\0").encode() not in (package / name).read_bytes():
             raise RuntimeError(f"missing embedded build metadata: {name}")
+    verify_macho(package, target)
+
+
+def macho(path):
+    """The CPU type, the page zero's size and whether it has a code signature, of a thin 64-bit Mach-O executable."""
+    data = path.read_bytes()
+    magic, cpu, _, filetype, commands = struct.unpack_from("<IiiII", data, 0)
+    if magic != 0xFEEDFACF or filetype != 2:
+        raise RuntimeError(f"{path.name}: not a 64-bit Mach-O executable")
+    offset, pagezero, signed = 32, None, False
+    for _ in range(commands):
+        command, size = struct.unpack_from("<II", data, offset)
+        if command == 0x19 and data[offset + 8:offset + 24].rstrip(b"\0") == b"__PAGEZERO":  # LC_SEGMENT_64
+            pagezero = struct.unpack_from("<Q", data, offset + 32)[0]
+        signed |= command == 0x1D  # LC_CODE_SIGNATURE
+        offset += size
+    return cpu & 0xFFFFFFFF, pagezero, signed
+
+
+def rcodesign():
+    """rcodesign, the signer build_macos_cross.sh uses (runtime/tools/rcodesign.sh), or why there is none."""
+    result = subprocess.run(["sh", ROOT / "runtime/tools/rcodesign.sh"], capture_output=True, text=True, timeout=300)
+    if result.returncode:
+        return None, result.stderr.strip() or "runtime/tools/rcodesign.sh failed"
+    return result.stdout.strip(), None
+
+
+def verify_macho(package, target):
+    """The executables' headers, and on a host that is not a Mac their signatures as rcodesign reads them back."""
+    signer = None
+    for name, (cpu, pagezero, flags, entitlement) in MACHO.get(target, {}).items():
+        found_cpu, found_pagezero, signed = macho(package / name)
+        if found_cpu != cpu:
+            raise RuntimeError(f"{name}: CPU type {found_cpu:#x}, expected {cpu:#x}")
+        if pagezero is not None and found_pagezero != pagezero:
+            raise RuntimeError(f"{name}: page zero of {found_pagezero:#x} bytes, expected {pagezero:#x}")
+        if not signed:
+            raise RuntimeError(f"{name}: no code signature")
+        if sys.platform == "darwin":
+            continue  # Apple's codesign checks them in smoke()
+        if signer is None:
+            signer, why = rcodesign()
+            if not signer:
+                print(f"{target}: signatures not read back: no rcodesign ({why})", flush=True)
+                signer = False
+        if not signer:
+            continue
+        info = subprocess.run([signer, "print-signature-info", package / name], capture_output=True, text=True,
+                              timeout=60)
+        if info.returncode or f"flags: CodeSignatureFlags({flags})" not in info.stdout:
+            raise RuntimeError(f"{name}: not an ad hoc signature with the flags {flags}")
+        keys = set(re.findall(r"<key>([^<]+)</key>", info.stdout))
+        if (entitlement and entitlement not in keys) or (not entitlement and keys):
+            raise RuntimeError(f"{name}: entitlements {sorted(keys)}, expected {entitlement or 'none'}")
 
 
 def smoke(package, target, version_line, work):
     vmia = package / "vmia"
     if target == "macos-arm64":
-        for path in (vmia, package / "ELFRuntimeWorker.app"):
+        for path in (vmia, package / "ELFRuntimeWorker.app", package / "vmia-x86_64"):
             subprocess.run(["codesign", "--verify", "--strict", str(path)], check=True, timeout=30)
     version = subprocess.check_output([vmia, "--version"], text=True, timeout=15).strip()
     if version != version_line:
@@ -96,6 +164,15 @@ def smoke(package, target, version_line, work):
                    check=True, timeout=90)
     subprocess.run([sys.executable, ROOT / "tests/matrix/counter_migrate.py", "local",
                     vmia, guest_root, "shadow", "shadow"], check=True, timeout=90)
+    if target == "macos-arm64":
+        # An x86-64 guest, which vmia hands to vmia-x86_64 under Rosetta (refactor/06-hosts.md 6.4.7).
+        x86_root = work / "root-x86_64"
+        (x86_root / "usr/bin").mkdir(parents=True)
+        subprocess.run([os.environ.get("ZIG", "zig"), "cc", "-target", "x86_64-linux-musl", "-O2", "-fPIE", "-static",
+                        "-pie", "-Wl,-z,max-page-size=4096", ROOT / "tests/matrix/counter.c",
+                        "-o", x86_root / "usr/bin/counter"], check=True, timeout=90)
+        subprocess.run([sys.executable, ROOT / "tests/matrix/counter_migrate.py", "local",
+                        vmia, x86_root, "shadow", "shadow"], check=True, timeout=120)
     if target == "linux-x86_64":
         subprocess.run([sys.executable, ROOT / "examples/coding-agent/run.py", "all", "--vmia", vmia],
                        check=True, timeout=300)
