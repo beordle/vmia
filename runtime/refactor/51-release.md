@@ -17,15 +17,17 @@ GitHub Releases 加一行安装脚本（主渠道）；npm 只发 WebAssembly SD
   arm64 和 WebAssembly SDK 都在 `[self-hosted, Linux, X64, vmia]` 上由 zig 构建
   （`runtime/tools/release_artifact.sh`）。发布不再等 Mac runner。
 - **macOS arm64 在 Linux 上交叉构建，只编译过。** `tools/build_macos_cross.sh`：zig 编译链接，框架用我们
-  自己写的 `.tbd` 链接桩，Objective-C 部分（窗口、Metal）不在其中，用 rcodesign 做 ad hoc 签名。在 Mac 上
-  跑过 `tests/release/macos_cross.sh` 之前，发布说明、归档的 Quick Start、安装脚本都说它"compiled only"。
+  自己写的 `.tbd` 链接桩，Objective-C 部分（窗口、Metal）不在其中，用 rcodesign 做 ad hoc 签名。
+  `tests/release/macos_cross.sh` 现在在 GitHub 托管的 Apple Silicon runner 上跑（第 2.4 节）：main 的每次 push 和
+  每次发布。在它第一次通过并记下之前，归档的 Quick Start、安装脚本和 README 仍说它"compiled only"。
 - **macOS arm64 归档里也有 x86-64 的 vmia（Rosetta）。** `vmia-x86_64` 由同一个脚本
   `build_macos_cross.sh --arch x86_64` 交叉构建（zig 0.15.2 现在链接得了 `arch/x86_64/shadow_entry.S`，以前说
   不能是旧结论）。arm64 的 `vmia` 把 x86-64 guest（x86-64 程序，或 x86-64 的快照，浏览器页面的快照就是）交给它
   （06-hosts.md 第 6.4.7 节）。同样只编译过。单独的 `macos-rosetta-x86_64` 归档仍只能在 Mac 上用 Xcode 构建，
   发布不带它。
-- **验证：Linux x86-64 在 Linux runner 上运行，Windows x64 在真 Windows runner 上运行。** 其余只查内容和
-  构建元数据（`verify_archive.py --inspect-only`）。两个安装脚本在各自的 runner 上对发布目录装一次。
+- **验证：Linux x86-64 在 Linux runner 上运行，Windows x64 在真 Windows runner 上运行，macOS arm64 在 GitHub
+  托管的 Apple Silicon runner（`macos-15`，一台虚拟机）上运行。** 其余只查内容和构建元数据
+  （`verify_archive.py --inspect-only`）。两个安装脚本在各自的 runner 上对发布目录装一次。
 - **发布在 GitHub 托管的 runner 上。** `publish-github` 不检出仓库，不运行仓库的代码，唯一的凭据是
   `contents: write` 的 `GITHUB_TOKEN`。原先单独的 `vmia-publish` 自托管机器不再需要（第 4 节说权衡）。
 - **安装脚本由浏览器页面的站点提供，从 wisp.me 下载镜像取，GitHub Releases 兜底。** `build_web.sh` 把仓库根的 `install.sh`、
@@ -40,7 +42,7 @@ GitHub Releases 加一行安装脚本（主渠道）；npm 只发 WebAssembly SD
 | `vmia-linux-aarch64.tar.gz` | `build_linux.sh --arch aarch64` | `vmia` | 只查内容（有 `VMIA_LINUX_ARM64_RUNNER` 时 preflight 另跑 Blender） |
 | `vmia-windows-x86_64.zip` | `build_windows.sh`（zig，MinGW） | `vmia.exe` | 在 Windows x64 runner 上运行：`--version`、`--sandbox none` 下的计数器；`install.ps1` 装一次（`tests/release/installer.ps1`） |
 | `vmia-windows-aarch64.zip` | `build_windows.sh --arch aarch64` | `vmia-arm64.exe` | 只查内容 |
-| `vmia-macos-arm64.tar.gz` | Linux 上 `build_macos_cross.sh --arch arm64` 和 `--arch x86_64`；Mac 上 `build_macos.sh` 和 `build_macos_rosetta.sh` | `vmia`、`ELFRuntimeWorker.app`、`vmia-x86_64` | 查内容、Mach-O 头（CPU、`vmia-x86_64` 的 page zero）和 rcodesign 读回的签名；**只编译过**，直到 `tests/release/macos_cross.sh` 在 Mac 上通过 |
+| `vmia-macos-arm64.tar.gz` | Linux 上 `build_macos_cross.sh --arch arm64` 和 `--arch x86_64`；Mac 上 `build_macos.sh` 和 `build_macos_rosetta.sh` | `vmia`、`ELFRuntimeWorker.app`、`vmia-x86_64` | 查内容、Mach-O 头（CPU、`vmia-x86_64` 的 page zero）和 rcodesign 读回的签名；`verify-macos` 在 GitHub 托管的 Apple Silicon runner 上跑 `tests/release/macos_cross.sh`（第 2.4 节）；在它第一次通过并记下之前仍算**只编译过** |
 | `vmia-wasm.tar.gz`、`vmia-runtime.tar.gz` | `wasm-sdk.yml` | 两个模块；npm 包 | Node.js 里离线安装并运行（`tests/release/wasm_sdk.sh`） |
 
 每个归档另有 `README.md`（Quick Start）、`BUILD-INFO`、许可与第三方声明，同以前。Quick Start 按构建方式
@@ -109,6 +111,28 @@ PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发
   用 Linux vmia 恢复并接着数下去，才写进归档。`linux.snap` 的基线是 `x86-64-v3-crypto`：Rosetta 不提供其中的
   特性时恢复会报 "the guest cannot run on this CPU"，脚本单独说出这一种失败。
 
+### 2.4 在 GitHub 托管的 Apple Silicon runner 上
+
+仓库公开以后，GitHub 托管的 macOS runner 对它免费，所以 2.3 节的脚本不再靠所有者手动在 Mac 上跑：
+
+- **每次 push 到 main**（`runtime.yml` 调 `suites.yml`，`macos_cross: true`；`regression.yml` 也可选它）：
+  `macos-cross-stage` 在项目自己的 Linux runner（`[self-hosted, Linux, X64, vmia]`）上用
+  `release_artifact.sh macos-arm64 dev` 构建归档、用 `macos_fixtures.sh` 做快照，作为工件 `macos-cross` 上传；
+  `macos-cross` 在 `macos-15`（arm64；`macos-14` 已退役，`macos-latest` 现在是 `macos-26`）上下载它们，跑
+  `macos_cross.sh`，把总结写进作业摘要。
+- **每次发布**（`release.yml` 的 `verify-macos`）：对 `build` 上传的那个归档（`release-native`）和
+  `stage-macos-check` 的 `macos-check` 跑同一个脚本，另查总结里的 `BUILD-INFO` 就是这次的版本和提交；
+  `bundle` 等它通过才打包，所以发布不再有手动的 Mac 步骤。
+- **托管作业**：没有 secret，令牌只有 `contents: read`，只检出 `macos_cross.sh` 一个文件，运行的是自托管作业
+  构建的字节。先装 Rosetta（`softwareupdate --install-rosetta --agree-to-license`，已有就跳过），让 x86-64 的
+  步骤也跑；有一步 SKIP 也算失败，免得在缺了什么时悄悄通过。
+- **谁能触发**：构建作业在自托管 runner 上，条件与其他自托管作业相同（维护者在 main 上的 push、main 上的手动
+  运行、新建的版本标签；守卫 `guard.sh` 也只放这些）。托管作业依赖它，所以也只在这些事件上跑；pull request
+  （包括 fork 来的）既不会到自托管 runner，也不会得到这个作业。
+- **它不是什么**：GitHub 的 runner 是一台虚拟机，镜像是 GitHub 配好的，不是用户自己的 Mac：浏览器下载的隔离
+  属性和 Gatekeeper、别的 macOS 版本、没装 Rosetta 的机器，它都不检查（装了 Rosetta 以后，没装时的提示
+  也就不在这里验证）。
+
 ## 3. 安装脚本
 
 `install.sh`（POSIX sh）与 `install.ps1`（Windows PowerShell 5.1 和 PowerShell 7）做同样的事：
@@ -174,9 +198,11 @@ PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发
 ```
 check-hosts ─┬─ preflight (release-preflight.yml, full)
              ├─ build-wasm (wasm-sdk.yml)
-             └─ build ─┬─ verify-linux
-                       └─ verify-windows
-bundle (Linux, 生成 SHA256SUMS.txt) ← 以上全部
+             ├─ build ─┬─ verify-linux
+             │         ├─ verify-windows
+             │         └─ verify-macos (macos-15, contents: read) ← 也要 stage-macos-check
+             └─ stage-macos-check
+bundle (Linux, 生成 SHA256SUMS.txt) ← preflight、build-wasm 和三个 verify
 publish-github (ubuntu-latest, contents: write) ← bundle，只在标签上
 publish-wisp (vmia-publish, 可选镜像) ← publish-github
 ```
@@ -237,6 +263,9 @@ publish-wisp (vmia-publish, 可选镜像) ← publish-github
   PowerShell）；第一次运行是 release 工作流的 `verify-windows`。`& { param(...) } @args` 靠 `@args`
   把具名参数（`-From`、`-Yes`）传进块里，这一点也要在那里第一次被看到。
 - `release.yml` 的新结构、`npm-publish.yml` 的版本检查没有在 GitHub Actions 上运行过。
+- `macos-cross`、`verify-macos`（第 2.4 节）只写了：工作流过了 `check_workflows.sh` 的解析，两个构建命令
+  （`release_artifact.sh macos-arm64`、`macos_fixtures.sh`）在本机跑过，托管的 macOS 作业要在 GitHub 上第一次
+  运行才算数。
 - Windows 上的下一步提示（`vmia import` 后 `vmia shell`）在真 Windows 上没有运行过（31-cli.md 2.1）。
 - `install.sh` 在 macOS 上（BSD 的 `mktemp`、`shasum`）没有运行过。
 

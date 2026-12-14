@@ -6,6 +6,7 @@ name: regression
 #   gh workflow run regression.yml -f ref=main -f letters=X,L                 # Linux: two letters only
 #   gh workflow run regression.yml -f ref=8d6a1e42 -f windows=true -f go=true    # and the Windows and Go suites
 #   gh workflow run regression.yml -f ref=main -f linux=false -f apps=true      # the application matrix
+#   gh workflow run regression.yml -f ref=main -f linux=false -f macos_cross=true  # the macOS archive on GitHub's Mac
 #
 # or from the Actions tab (Run workflow). The runners' job-start hook (.github/runner/guard.sh)
 # refuses it as installed today: it runs only main's pushes and dispatches of the workflows it names,
@@ -30,6 +31,10 @@ on:
         default: ''
       macos:
         description: macOS arm64 suite (needs vars.VMIA_MACOS_RUNNER)
+        type: boolean
+        default: false
+      macos_cross:
+        description: macOS arm64 release archive, built on Linux, run on GitHub's hosted Apple Silicon runner
         type: boolean
         default: false
       windows:
@@ -64,6 +69,7 @@ jobs:
       linux: ${{ inputs.linux }}
       letters: ${{ inputs.letters }}
       macos: ${{ inputs.macos }}
+      macos_cross: ${{ inputs.macos_cross }}
       windows: ${{ inputs.windows }}
       go: ${{ inputs.go }}
       apps: ${{ inputs.apps }}

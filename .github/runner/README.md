@@ -61,7 +61,10 @@ untrusted workflows or undo changes to a runner account. Follow
   a branch of this repository, pushed by the maintainer, and the hook refuses every
   `pull_request` event anyway.
 - Everyone else's pull requests and pushes are checked on GitHub's hosted runners
-  (`.github/workflows/ci.yml`), which hold no secret and only `contents: read`.
+  (`.github/workflows/ci.yml`), which hold no secret and only `contents: read`. The
+  macOS archive runs on GitHub's hosted Apple Silicon runner the same way (`suites.yml`'s
+  `macos-cross`, `release.yml`'s `verify-macos`), after a job of these runners built it:
+  pushes to `main`, dispatches and release tags only.
 - Protect `main`, release tags and CI configuration with repository rules. Require
   review for workflow changes and approval for all outside collaborators when
   available. CODEOWNERS alone does not enforce review.

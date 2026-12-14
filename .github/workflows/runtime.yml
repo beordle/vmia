@@ -26,8 +26,10 @@ permissions:
 
 jobs:
   # Every suite of suites.yml on the pushed commit: Linux (vmia:ci-linux), macOS where
-  # vars.VMIA_MACOS_RUNNER is 'true', the Windows x64 worker on the Windows runner, and Go on each host.
-  # regression.yml runs the same suites on any ref.
+  # vars.VMIA_MACOS_RUNNER is 'true', the Windows x64 worker on the Windows runner, Go on each host,
+  # and the macOS release archive, built on the Linux runner and run on GitHub's hosted Apple Silicon
+  # runner (macos_cross: a push to main or a dispatch, never a pull request, since the hosted job
+  # needs what a job of the project's runners built). regression.yml runs the same suites on any ref.
   suites:
     if: >-
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
@@ -38,6 +40,7 @@ jobs:
       ref: ${{ github.sha }}
       linux: true
       macos: true
+      macos_cross: true
       windows: true
       go: true
       apps: ${{ github.event_name == 'workflow_dispatch' && inputs.apps }}
