@@ -1,0 +1,41 @@
+// What the Objective-C units define (display/display_cocoa.m, host/darwin/gpu_metal.m), for a
+// macOS vmia built without them: the release archive cross-built on Linux with zig
+// (tools/build_macos_cross.sh), which has no SDK to compile Objective-C against. vmia refuses
+// --gui with a window and --gpu before it starts anything (host/darwin/launch.c, unsupported());
+// what is left here only says "none": no window, no Metal device. A guest that probes for a GPU
+// finds none, as on a Mac without one (refactor/41-gpu.md).
+#include "display/display_cocoa.h"
+#include "host/darwin/gpu_metal.h"
+
+#include <stddef.h>
+
+CocoaDisplay *cocoa_display_create(void) { return NULL; }
+
+void cocoa_display_set_callbacks(CocoaDisplay *d, const HostDisplayCallbacks *cb) { (void)d, (void)cb; }
+
+HostDisplayHal cocoa_display_hal(CocoaDisplay *d) {
+    (void)d;
+    return (HostDisplayHal){0};
+}
+
+void cocoa_display_run(CocoaDisplay *d) { (void)d; }
+
+void cocoa_display_stop(CocoaDisplay *d) { (void)d; }
+
+void cocoa_display_destroy(CocoaDisplay *d) { (void)d; }
+
+int cocoa_xwd_to_png(const char *xwd_path, const char *png_path) {
+    (void)xwd_path, (void)png_path;
+    return -1;
+}
+
+static void *no_device(void) { return NULL; }
+
+// context_create alone is called before a context exists; every other entry is reached only
+// through a context, and there is none.
+const KernelGpuBackend darwin_host_metal_backend = {.name = "none", .context_create = no_device};
+
+int darwin_host_metal_write_buffer(void *buf_obj, const void *data, size_t len) {
+    (void)buf_obj, (void)data, (void)len;
+    return -1;
+}

@@ -1137,6 +1137,12 @@ guest/darwin/VMIASimHID/VMIASimHID.m
 [display-cocoa]
 display/display_cocoa.m
 
+# What display-cocoa and darwin-metal define, for a macOS vmia linked without them: the release
+# archive cross-built on Linux with zig (tools/build_macos_cross.sh), which has no SDK for
+# Objective-C. No window and no Metal device; vmia refuses --gui and --gpu (refactor/49-release.md).
+[darwin-objc-absent]
+host/darwin/objc_absent.c
+
 # Separate iOS Simulator executable, built beside vmia with the iphonesimulator SDK.
 [ios-surface-remote]
 guest/darwin/VMIASurfaceRemote/VMIASurfaceRemote.m

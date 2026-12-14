@@ -30,7 +30,9 @@
 #    and those the Objective-C units it cannot compile define); the iOS
 #    worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios). Build the
-#    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64.
+#    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64. The release's
+#    macOS vmia, without Objective-C, links whole against the framework stubs
+#    (tools/build_macos_cross.sh --no-sign; refactor/49-release.md).
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
@@ -619,6 +621,13 @@ cannot assemble $assembly"
         g_failed="$g_failed x86_64-vmia"
     fi
     check_ios "$frameworks" "$@" || g_failed="$g_failed ios-worker"
+    # The release archive's vmia (tools/build_macos_cross.sh): no Objective-C, and the frameworks
+    # linked through the .tbd stubs, so a symbol missing from one fails here. Unsigned: rcodesign
+    # is the release's (refactor/49-release.md).
+    if ! ZIG="$zig" sh "$runtime/tools/build_macos_cross.sh" "$out/G/cross" --no-sign >"$out/G/cross.log" 2>&1; then
+        sed 's/^/    /' "$out/G/cross.log" | tail -n 30
+        g_failed="$g_failed cross-vmia"
+    fi
     if [ -z "$g_failed" ]; then pass G; else fail G "Darwin link:$g_failed"; fi
 }
 

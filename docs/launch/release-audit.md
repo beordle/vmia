@@ -311,7 +311,9 @@ downloads” 写明了项目自己的域名 `wisp.me`、R2 桶名和部署步骤
    Apache-2.0 OR MIT。接口常量的转录风险低，但 THIRD_PARTY_NOTICES.md 对 OpenGL 的 `gl.xml` 写了声明、对 Vulkan
    没有；**建议补一行**。
 3. **macOS SDK 声明桩** `runtime/tools/macos-sdk-stubs/`：按 SDK 原型手写的声明，只用于类型检查，不进发布物。
-   风险低；建议在 README.md 里说明来源，THIRD_PARTY_NOTICES.md 可不列。
+   风险低；建议在 README.md 里说明来源，THIRD_PARTY_NOTICES.md 可不列。后来加的 `Frameworks/*.tbd` 链接桩
+   （交叉构建的 macOS 发布物用它们链接，`refactor/49-release.md`）同样是自己写的：只有框架的 install name
+   和 VMIA 调用的符号名，不进发布物。签名工具 rcodesign（MPL-2.0）只在构建时运行，不进发布物。
 4. **zig 运行时**：`LICENSES/zig.txt` 覆盖 musl、MinGW-w64、wasi-libc，已在 release_notices.txt。无缺口。
 5. **JavaScript**：除 xterm 外没有第三方 JS；`runtime/embed/package.json` 没有依赖。无缺口。
 
