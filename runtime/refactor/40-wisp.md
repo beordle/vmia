@@ -17,7 +17,10 @@ v1 中继连外面的 TCP。Wisp 是 egress 的又一种代理（`KERNEL_PROXY_W
   （`protocol.mjs`）和服务端会话（`session.mjs`）。
 - 页面：站点的默认中继由构建时的 `build_web.sh --wisp wss://RELAY/` 写进 `site.json`，页面不带参数就联网；
   `?wisp=wss://RELAY/` 换一个中继，`?wisp=off` 不联网；没有 `site.json` 也没有 `?wisp=` 就没有网络。
-  `?dns=RULES` 是 shell 的 `--dns`。wisp.me 用 `--wisp wss://proxy.wisp.me/` 构建（用户的决定：默认联网）。
+  `?dns=RULES` 是 shell 的 `--dns`。wisp.me 用 `--wisp wss://proxy.wisp.me/ --wisp-ticket /ticket` 构建（用户的决定：默认联网）。
+- 公开的中继不是开放代理（第 7.2、7.3 节）：进来要页面网站签发的短期票据（或运营者的 token），
+  每个客户端（IPv4 地址或 IPv6 的 /64）每分钟的连接数有上限，一个会话的字节和时长有上限，目的地只有
+  公网地址和端口 53、80、443、9418。
 
 ## 1. 接缝
 
@@ -118,23 +121,12 @@ CLOSE 的原因码到 errno：0x48 blocked → `EACCES`，0x42 unreachable → `
 ## 7. Cloudflare Worker
 
 `runtime/embed/wisp/cloudflare/`：`worker.mjs`（`connect()` of `cloudflare:sockets` 作每条流的 TCP），
-`admit.mjs`（谁能进来、流能去哪里；纯函数，Node 测），`wrangler.jsonc`，`deploy.sh DOMAIN [ORIGIN...]`
-（`npx -y wrangler@4 deploy --domain DOMAIN`，形状照 `runtime/embed/web/cloudflare/`）。本仓库不部署它。
+`admit.mjs`（谁能进来、流能去哪里、会话的上限；纯函数，Node 测），`wrangler.jsonc`（vars、限流绑定
+`CONNECTS`），`deploy.sh DOMAIN [ORIGIN...]`（`npx -y wrangler@4 deploy --domain DOMAIN`，形状照
+`runtime/embed/web/cloudflare/`；部署后说两个 secret 各有没有），`set_ticket_secret.sh`（7.2 节）。
+本仓库不部署它。
 
-**准入**（`admit`）：
-
-- 不是 WebSocket 升级：426。
-- 设了 `WISP_TOKEN`（Worker 的 secret：`npx -y wrangler@4 secret put WISP_TOKEN`）：URL 的
-  `?token=` 必须相等（页面的 WebSocket 不能带自己的头），否则 401。
-- 有 `Origin`（浏览器）：必须在 `ALLOWED_ORIGINS`（var，默认 `https://wisp.me`；`*` 为任意）里，否则
-  403。没有 `Origin`（不是浏览器的客户端）：只有给了 token 才放进来，否则 403。Origin 只是浏览器对
-  页面的说法，别的客户端可以随便填；认证只有 token。Origin 列表防的是别的网站借访问者的浏览器用中继。
-
-**目的地**（`destinationAllowed`，拒绝为 CLOSE 0x48 → guest 的 `EACCES`）：不是公网的地址
-（`policy.mjs`：回环、私网、链路本地、CGNAT、组播、文档地址等，IPv4 映射和 NAT64 按其 IPv4 判断），
-只有本地网络知道的名字（`localhost`、`*.local`、`*.internal`、`*.home.arpa`、`*.lan`），像地址又不是
-正常写法的（`2130706433`、`0x7f.1`），端口 25。Worker 不解析名字，名字解析到私网地址的情况由
-`connect()` 自己拒绝。`ALLOW`（var）只给 `wrangler dev` 的测试放行 127.0.0.1，部署时为空。
+**准入**和**目的地**见 7.2、7.3 节。
 
 **Cloudflare 的限制**：
 
@@ -162,20 +154,94 @@ runtime 的默认规则（`remote:8.8.8.8/tcp`）对每种中继都对；在 run
 到名字服务器的连接在第一条要转发的消息时才建：只问了 AAAA 的流不占 6 个连接中的一个。连接被拒
 （例如 `connect()` 拒绝的地址）时流以那个原因关闭，和直接连一样。
 
+### 7.2 准入：页面网站签发的票据
+
+2026-12 以前中继只看 `Origin`：浏览器之外的客户端可以随便填 `Origin`，所以 `wss://proxy.wisp.me/`
+实际上是给任何人用的 TCP 代理（只挡私网地址和 25 端口）。现在：
+
+- **票据**（`runtime/embed/wisp/ticket.mjs`，两个 Worker 共用这一份）：
+  `EXPIRY "." base64url(HMAC-SHA256(secret, "vmia-wisp-ticket/1 EXPIRY CLIENT"))`。EXPIRY 是秒，
+  有效 120 秒；CLIENT 是 `clientKey(地址)`：IPv4 地址本身，IPv6 地址的 /64（同一个用户的地址在 /64 里
+  会变，一台机器想要多少个 /64 内的地址都有）。密钥 `WISP_TICKET_SECRET` 是两个 Worker 各自的 secret
+  绑定，值相同，至少 32 字节；`runtime/embed/wisp/cloudflare/set_ticket_secret.sh` 生成一个新的
+  （32 个随机字节的 base64），经管道交给两个 Worker 的 `wrangler secret put`，不落在命令行和文件里。
+  两边不共享别的东西：没有存储，Worker 之间不互相调用。
+- **签发**：页面的 Worker（`runtime/embed/web/cloudflare/site.mjs`）`GET /ticket` 回答
+  `{ticket, expires}`（`cache-control: no-store`，没有 CORS 头：别的网站的页面读不到），按
+  `cf-connecting-ip` 的 `clientKey` 签；每个客户端每分钟至多 30 张（限流绑定 `TICKETS`）。没有密钥时 503。
+- **出示**：页面在用网站默认的中继时（`site.json` 的 `wisp` 和 `ticket`，`build_web.sh --wisp URL
+  --wisp-ticket /ticket` 写的）把 `ticket` 的 URL 交给 worker，`WispNetwork({ticket})` 每开一个
+  WebSocket 之前取一张新的，放进 URL 的 `?ticket=`（页面的 WebSocket 不能带自己的头）。会话可以活得
+  比票据长：票据只在升级时查。中继结束了一个会话（到了上限，或断了）以后，下一次连接开新的
+  WebSocket、取新的票据。票据不进 vmia 的 `--egress`，所以不进快照。`?wisp=` 换成别的中继时不取票据
+  （那是别人的中继，用它自己的 token）。
+- **查验**（`cloudflare/admit.mjs` 的 `admit`，依次）：不是 WebSocket 升级 426；这个客户端这一分钟的
+  升级超过限流绑定 `CONNECTS`（30 次）429；`?token=` 等于 `WISP_TOKEN`（可选的 secret，给不是浏览器的
+  客户端，定长比较）或者 `?ticket=` 对这个客户端有效，否则 401（没有、过期、别的地址的、改过的、
+  寿命比签发的还长的都是 401）；两个 secret 都没有时谁也不放（503），不再是谁都放；有 `Origin` 时
+  它必须在 `ALLOWED_ORIGINS` 里，否则 403。仓库的 `wrangler.jsonc` 里不再有 `null`。
+- **票据挡住什么、挡不住什么**：任何人都可以为自己的地址取票据，脚本和页面一样。票据保证的是每个
+  会话都经过了网站的计数（签发的限流），而且绑在中继再计一次的同一个客户端上；它分不出人和程序。
+  一个被放进来的客户端能做多少，由 7.3 节的上限和端口决定。要分出人来需要人机验证（例如 Turnstile）
+  在签发前，没有做：它要第三方的脚本，页面的 CSP 和离线使用都要改。
+- **两个地址族**：页面的网站和中继各自看到浏览器的地址。双栈的浏览器若对一个用 IPv6、对另一个用 IPv4，
+  票据对不上（401，guest 得到 `ENETUNREACH`）。两个域名都在 Cloudflare 后面、都有 A 和 AAAA，浏览器
+  通常对两者用同一族；没有在真实网络上量过它有多常见。
+- **单文件 HTML**（39-terminals.md 第 7 节）：`file://` 的页面 `Origin` 是 `null`，也没有网站可以
+  签发票据，所以它不再能用 `wss://proxy.wisp.me/` 作默认中继：它没有网络，除非给它一个自己的中继
+  （`--wisp`，例如带 `?token=` 的 Node 中继或另一个运营者的）。
+- **Node 中继**（第 8 节）用同一份 `ticket.mjs`：`--ticket-secret-file FILE` 和 `--token` 二者之一给了
+  时，升级必须带有效的票据（按 socket 的对端地址）或 token；都没给时照旧谁都放（127.0.0.1 上自己用）。
+
+### 7.3 目的地、一个会话的上限、速率
+
+- **端口**：`PORTS`（var，默认 `53,80,443,9418`：TCP 上的 DNS、HTTP、HTTPS、git；`policy.mjs`
+  的 `RELAY_PORTS`），`*` 为除 25 以外的任何端口。别的端口的 CONNECT 得到 CLOSE 0x48（guest 的
+  `EACCES`）。SSH（22）、SMTP 提交（587）、IRC 等都不在里面：开放这些端口的中继正是被滥用的那种
+  （扫描、垃圾邮件、暴力破解）。Node 中继默认任何端口（除 25），`--ports LIST` 同样收窄。
+- **地址**：不是公网的地址一律拒绝（`policy.mjs` 的 `NOT_PUBLIC`，`tests/wisp/unit.mjs` 逐个查）：
+  IPv4 的 0/8、10/8、100.64/10、127/8、169.254/16、172.16/12、192.0.0/24、192.0.2/24、192.88.99/24、
+  192.168/16、198.18/15、198.51.100/24、203.0.113/24、224/4、240/4（含 255.255.255.255）；IPv6 的
+  ::/96（::、::1 和 IPv4 兼容地址）、100::/64、2001::/23（含 Teredo）、2001:db8::/32、3fff::/20、
+  2002::/16（6to4，里面可以是任何 IPv4 地址）、5f00::/16、fc00::/7、fec0::/10、fe80::/10、ff00::/8、
+  64:ff9b:1::/48；IPv4 映射（`::ffff:a.b.c.d`）和 64:ff9b::/96 的 NAT64 按其 IPv4 判断。2026-12 加上的是
+  ::/96、3fff::/20、2002::/16、5f00::/16、fec0::/10、64:ff9b:1::/48。名字：`localhost`、`*.local`、
+  `*.internal`、`*.home.arpa`、`*.lan` 拒绝，像地址又不是正常写法的（`2130706433`、`0x7f.1`、
+  `0177.0.0.1`、`127.1`）拒绝；别的名字交给 `connect()`，解析到私网和 Cloudflare 自己地址的由它拒绝。
+- **一个会话的上限**（`session.mjs`，两种中继共用）：`MAX_SESSION_BYTES`（默认 256 MiB，两个方向
+  的 DATA 合计）和 `MAX_SESSION_SECONDS`（默认 30 分钟）。到了任何一个，会话结束：所有流的连接
+  中止，WebSocket 以 1008 关闭，原因写着哪个上限。Wisp v1 没有办法在流上说这个，guest 看到的是开着的
+  流 `ECONNRESET`，下一次 `connect` 开新的 WebSocket（新的票据，计入速率）。256 MiB 够 `apk add`
+  几个大包（python3 和它的依赖约 50 MiB），30 分钟够一次交互；它们限的是一次调用的代价（Cloudflare
+  按调用计 CPU 时间），不是一个客户端的总量。
+- **速率**：每个客户端（`clientKey`）每分钟至多 30 次升级（`CONNECTS`）和 30 张票据（页面网站的
+  `TICKETS`）。页面只在第一次联网和会话结束后才开新的 WebSocket，所以正常使用每分钟一两次；30 是为了
+  一个 NAT 后面（办公室、学校、运营商级 NAT）的许多人。限流绑定是按位置近似计数的（Cloudflare 的文档
+  这么说），不是精确的全局计数。
+- **一个客户端的总量没有上限**：它最多每分钟 30 个会话，每个 256 MiB。按客户端记字节需要一个有状态的
+  计数（Durable Object），没有做；同时打开的会话数也一样。
+
 ## 8. Node 中继
 
-`node runtime/embed/wisp/server.mjs [--host H] [--port P] [--path PATH] [--token T] [--origin O]...
-[--allow RANGE]... [--deny RANGE]... [--allow-port25] [--map NAME=ADDRESS]... [--max-streams N] [--quiet]`
+`node runtime/embed/wisp/server.mjs [--host H] [--port P] [--path PATH] [--token T] [--ticket-secret-file FILE]
+[--origin O]... [--allow RANGE]... [--deny RANGE]... [--allow-port25] [--ports LIST] [--map NAME=ADDRESS]...
+[--max-streams N] [--max-session-bytes N] [--max-session-seconds N] [--quiet]`
 
-默认监听 127.0.0.1:8090。名字由 Node 的解析器解析，每个地址都过策略（默认同第 7 节的地址策略和端口
-25），`--allow`/`--deny` 加减范围。`--token` 同 Worker（`?token=`，定长比较）；`--origin` 给了时，带
-`Origin` 的升级必须来自其中之一。消息最大 1 MiB，只收二进制；给客户端积压超过 4 MiB 时暂停读各条连接。
+默认监听 127.0.0.1:8090。名字由 Node 的解析器解析，每个地址都过策略（默认同第 7.3 节的地址策略和端口
+25，任何别的端口；`--ports` 收窄），`--allow`/`--deny` 加减范围。`--token` 同 Worker（`?token=`，定长
+比较），`--ticket-secret-file` 收同一种票据（7.2 节，按对端地址），二者之一给了就必须带其一；
+`--origin` 给了时，带 `Origin` 的升级必须来自其中之一。`--max-session-bytes`、`--max-session-seconds`
+同 Worker 的上限（默认没有）。消息最大 1 MiB，只收二进制；给客户端积压超过 4 MiB 时暂停读各条连接。
 连接超时 10 s。作为模块：`startServer(options)`，`redirect` 选项把某个端点的流送到另一个端点（测试用，
 把 8.8.8.8:53 送到本机的名字服务器）。
 
 ## 9. 测试
 
-- `tests/wisp/unit.mjs`（Node，不用 `vmia.wasm`）：包的编解码；策略；Worker 的准入和目的地；
+- `tests/wisp/unit.mjs`（Node，不用 `vmia.wasm`）：包的编解码；策略（新加的范围、端口白名单）；
+  `clientKey`（IPv6 的 /64）；票据（有效、过期、别的地址、别的密钥、改过的、寿命过长、密钥太短）；
+  Worker 的准入（票据、token、Origin、`null`、没有密钥时 503、限流按 /64）和目的地（`PORTS`）；
+  会话的字节上限和时长上限（1008）；客户端每个 WebSocket 取票据（取不到的、别的地址的 → `ENETUNREACH`）；
+  Node 中继的 `--ports`；
   Node 中继加客户端：按名字的流 1 MiB 双向、策略拒绝 → 13、没人监听 → 111、token 错 → 101、
   超过流数上限 → 111 且关掉一条后能再开、Origin、UDP 流。
 - `tests/wisp/run.sh BUILD_DIR`（由 `tests/wasm/run.sh` 调，检查 V）：`fixture.mjs` 在 127.0.0.1 起 HTTP、
@@ -185,7 +251,8 @@ runtime 的默认规则（`remote:8.8.8.8/tcp`）对每种中继都对；在 run
   对同样连接给的结果，写在脚本里。
 - `tests/web/page.mjs`（检查 H）：无头 Chromium 打开 `?wisp=...&dns=...` 的页面，shell 里 wget 经 Node
   中继拿到本机 HTTP 服务器的回答。
-- Cloudflare Worker：`wrangler dev`（本地 workerd，不需要账号）手动测过：6 条流开、第 7 条立刻
+- Cloudflare Worker：2026-12-14 的票据、限流、上限只有上面的单元测试（Node 里，限流绑定是替身），
+  没有在 workerd 或 Cloudflare 上跑过（见第 11 节）。以前 `wrangler dev`（本地 workerd，不需要账号）手动测过：6 条流开、第 7 条立刻
   CLOSE 0x49、2 MiB 回显完整、关一条后能再开、token 错 401。不在自动检查里（需要下载 wrangler）。
   workerd 把二进制消息给成 `Blob`，`worker.mjs` 按顺序转成字节。
 
@@ -198,6 +265,10 @@ Wisp 不加快照会默默丢掉的状态：egress 设置是 `RunSpec` 的，恢
 Wisp 设置，所以这些规则还没有机会被测。
 
 ## 11. 没有验证的
+
+- 票据、`CONNECTS` 限流、会话上限、端口白名单在真实的 Cloudflare 上（和 `wrangler dev` 里）：没有部署，
+  这台机器上 `wrangler dev` 也没有跑（见 39-terminals.md 6.3 节的记录）。限流绑定的真实计数没有测过。
+- 双栈浏览器对页面网站和中继用不同地址族时票据对不上的频率。
 
 - 真实的 Cloudflare 部署（只用 `wrangler dev` 的本地 workerd 测过），以及经它访问公网。
 - Chromium 以外的浏览器（Safari、Firefox）和真机。

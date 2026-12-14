@@ -14,6 +14,12 @@
 // as soon as the connection is made; from a relay that sends neither, at `assumeOpenMs` after its
 // CONNECT went out without a CLOSE. Only TCP streams are opened: UDP stays the module's (its DNS
 // answers are its own).
+//
+// With `ticket` (a URL: the page's site's /ticket, refactor/40-wisp.md section 7.2), each WebSocket
+// is opened with ?ticket= a ticket fetched from there just before: a ticket lives two minutes, a
+// WebSocket as long as the relay lets it, and the next one (after the relay ended a session at its
+// cap, or lost it) gets a ticket of its own. The ticket is never part of the URL vmia is given (the
+// egress setting, which a snapshot keeps).
 import {CLOSE, CONTINUE, DATA, REASON, TCP, decode, encodeClose, encodeConnect, encodeData} from './protocol.mjs';
 
 // Linux's errno values, as the module's imports return them (negative) and net_error gives them.
@@ -53,9 +59,26 @@ class Relay {
     this.failed = 0;
     this.waiting = []; // what goes out once the relay spoke first
     this.whenReady = []; // and what runs then
+    this.shut = false;
+    if (!network.ticket) {
+      this.#connect(url);
+      return;
+    }
+    // Asynchronously: until the WebSocket is there its streams wait, as they do for the relay's
+    // first CONTINUE; a ticket that cannot be had is a relay that cannot be reached.
+    network.fetchTicket().then(ticket => {
+      const admitted = new URL(url);
+      admitted.searchParams.set('ticket', ticket);
+      this.#connect(admitted.href);
+      if (this.failed) this.#lost(true);
+    }, () => this.#lost(true));
+  }
+
+  #connect(url) {
+    if (this.shut) return;
     let socket;
     try {
-      socket = new network.WebSocket(url);
+      socket = new this.network.WebSocket(url);
     } catch {
       this.failed = ERRNO.ENETUNREACH;
       return;
@@ -96,8 +119,8 @@ class Relay {
   }
 
   // The WebSocket is gone, or never came: every stream with it.
-  #lost() {
-    if (this.failed) return;
+  #lost(never = false) {
+    if (this.failed && !never) return;
     const open = this.ready;
     this.failed = open ? ERRNO.ECONNRESET : ERRNO.ENETUNREACH;
     this.network.relayGone(this);
@@ -112,6 +135,7 @@ class Relay {
   }
 
   close() {
+    this.shut = true;
     try {
       this.socket?.close();
     } catch {}
@@ -272,8 +296,10 @@ class Stream {
 export class WispNetwork {
   // `options.WebSocket`: the WebSocket constructor (default: the global one). `assumeOpenMs`: when
   // a stream counts as open without the relay saying so (see above).
-  constructor({WebSocket = globalThis.WebSocket, assumeOpenMs = 1000} = {}) {
+  // `ticket`: where to fetch the ticket each WebSocket presents (above), or none.
+  constructor({WebSocket = globalThis.WebSocket, assumeOpenMs = 1000, ticket = null} = {}) {
     this.WebSocket = WebSocket;
+    this.ticket = ticket;
     this.assumeOpenMs = assumeOpenMs;
     this.wake = () => {}; // vmia.mjs: steps the module when a stream moved
     this.relays = new Map(); // URL -> Relay
@@ -282,6 +308,15 @@ export class WispNetwork {
 
   changed() {
     this.wake();
+  }
+
+  // A ticket from `ticket`: the JSON {ticket, expires} of GET /ticket.
+  async fetchTicket() {
+    const response = await fetch(this.ticket, {cache: 'no-store', credentials: 'same-origin'});
+    if (!response.ok) throw new Error(`${this.ticket}: ${response.status}`);
+    const {ticket} = await response.json();
+    if (typeof ticket !== 'string') throw new Error(`${this.ticket}: no ticket`);
+    return ticket;
   }
 
   relayGone(relay) {

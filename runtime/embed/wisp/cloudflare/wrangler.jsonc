@@ -1,14 +1,26 @@
 // The Wisp relay's Worker (worker.mjs; refactor/40-wisp.md, section 7). deploy.sh names the domain
-// and the origins. WISP_TOKEN, when wanted, is a secret: `npx wrangler@4 secret put WISP_TOKEN`.
+// and the origins. Two secrets, neither in this file (`npx -y wrangler@4 secret put NAME`):
+//   WISP_TICKET_SECRET  the key of the tickets the page's site mints (the same value as the page's
+//                       Worker's, runtime/embed/web/cloudflare/; set_ticket_secret.sh puts one in both)
+//   WISP_TOKEN          optional: a token for clients that are no browser (?token=)
+// With neither the relay admits nobody.
 {
   "name": "vmia-wisp",
   "main": "worker.mjs",
   "compatibility_date": "2026-12-01",
   "vars": {
-    // The pages whose browsers may use the relay (Origin), separated by commas; "*" for any.
-    // "null" allows local file:// single-file HTML bundles (build_html.py) in Chrome and Safari.
-    "ALLOWED_ORIGINS": "https://example.com,null",
+    // The pages whose browsers may use the relay (Origin), separated by commas; "*" for any. Not
+    // "null": a file:// page (the single-file HTML) has no site to mint its tickets.
+    "ALLOWED_ORIGINS": "https://example.com",
     // Streams one WebSocket holds at once: Cloudflare opens at most 6 connections per invocation.
-    "MAX_STREAMS": "6"
-  }
+    "MAX_STREAMS": "6",
+    // The ports streams may go to (DNS over TCP, HTTP, HTTPS, git); "*" for any but 25.
+    "PORTS": "53,80,443,9418",
+    // A session's caps: DATA both ways together, and its time; past either its WebSocket closes.
+    "MAX_SESSION_BYTES": "268435456",
+    "MAX_SESSION_SECONDS": "1800"
+  },
+  // WebSocket upgrades from one client (an IPv4 address, an IPv6 /64) a minute (admit.mjs). The
+  // namespace_id is any number of the account's own choosing, unique among its rate limits.
+  "ratelimits": [ { "name": "CONNECTS", "namespace_id": "1002", "simple": { "limit": 30, "period": 60 } } ]
 }

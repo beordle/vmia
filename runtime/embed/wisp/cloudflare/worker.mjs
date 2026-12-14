@@ -1,7 +1,9 @@
 // A Wisp relay on Cloudflare Workers (refactor/40-wisp.md, section 7): the same server side of the
 // protocol as the Node server (../session.mjs), with Cloudflare's outbound TCP (connect() of
 // cloudflare:sockets) for its streams. deploy.sh puts it on a custom domain; admit.mjs says whom it
-// lets in and where their streams may go.
+// lets in (a ticket of the page's site, or the token), where their streams may go (public
+// addresses, PORTS), and how long and how much a session may (MAX_SESSION_SECONDS,
+// MAX_SESSION_BYTES: past either its WebSocket closes with 1008).
 //
 // What Cloudflare decides, and what follows from it here:
 //   - At most 6 connections of an invocation are open at once; one WebSocket is one invocation. A
@@ -22,7 +24,7 @@
 import {connect} from 'cloudflare:sockets';
 import {REASON, TCP} from '../protocol.mjs';
 import {WispSession} from '../session.mjs';
-import {admit, destinationAllowed} from './admit.mjs';
+import {admit, destinationAllowed, sessionCaps} from './admit.mjs';
 import {nameServerConnection} from './dns.mjs';
 
 const CONNECT_TIMEOUT_MS = 10000;
@@ -88,7 +90,7 @@ async function connectTcp(hostname, port) {
 
 export default {
   async fetch(request, env) {
-    const refusal = admit(request, env);
+    const refusal = await admit(request, env);
     if (refusal) return refusal;
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
@@ -100,9 +102,14 @@ export default {
           session.closed();
         }
       },
-      close: () => server.close(1002, 'not Wisp'),
+      close: (code, reason) => {
+        try {
+          server.close(code, reason);
+        } catch {}
+      },
       connect: (type, host, port) => open(type, host, port, env),
       maxStreams: Number(env.MAX_STREAMS) > 0 ? Number(env.MAX_STREAMS) : 6,
+      ...sessionCaps(env),
       log: text => console.log(text),
     });
     // A binary message is an ArrayBuffer, or a Blob (as workerd under `wrangler dev` gives it),
