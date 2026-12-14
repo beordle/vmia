@@ -539,6 +539,15 @@ The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (
 | Go 的 `go vet`（`go.test-nethttp` 的 `TestOmitHTTP2Vet`） | `--- FAIL: TestOmitHTTP2Vet (539.27s)`；先前在 rootfs 构建里 `go test -c` 自带的 vet 在 `crypto/internal/nistec/fiat` 上一直转着不结束 | 完整矩阵三次两次失败，单独重跑三次一次失败（原生整个 net/http 测试 6.4 秒）；通过的几次里有两次 build cache 是前一次运行留在 rootfs 的 `/root` 里的热缓存（5.8 秒），`run.sh` 改为每次运行一个空 `HOME` 之后的那次失败 | 原生通过；vmia 下其余 net/http 测试都通过，测试的 9 分钟内 vet 没有结束 | 待查。rootfs 构建用 `go test -c -vet=off` 避开（测试二进制与是否 vet 无关）；`run.sh` 现在让每次运行的 `HOME`（Go 的 build cache）都从空开始，这项失败因此每次都有机会出现，不会被前一次运行的缓存遮住 |
 | ~~Java：`javac`（rootfs 构建）、`java.stress`~~ | JVM 以 `Segmentation fault`（退出 139）结束，没有 `hs_err` 文件 | javac 五次三次，`java.stress` 完整矩阵三次一次；`-J-Xint`（只用解释器）六次全过；带 `--debug shadow-faults` 四次全过（只看到 HotSpot 正常的隐式空指针检查） | 与 JIT 有关；与上文已修的 `shadow-jit-relink`、`shadow-jit-neighbour` 同类的可能最大，但修了那两处的构建上仍出现。与 `node.npm` 同一个根因的可能最大：HotSpot 的编译线程写代码页（写故障作废翻译），别的线程同时 `mmap`/`mprotect`；JIT 越多越常见，`-Xint` 不写代码页，`--debug shadow-faults` 改了时机 | 修 `node.npm` 的提交之后在本机（Intel Xeon，4 核）对照：`java.stress`（`apps.py run --only java.stress`）修前 20 次 3 次 `Segmentation fault`，修后 20 次全过；`javac`（带 JIT）修前 10 次 2 次，修后 10 次全过。没有在崩溃现场证实是同一处（没有像 node 那样取宿主 PC），AMD 运行器上未重跑。rootfs 构建的 `javac -J-Xint` 仍留着：去掉它改变 rootfs 摘要，参考答案要以 root 重做 |
 
+### 五级页表的主机（GitHub 托管运行器 Intel Xeon 6973P-C，2026-12-14）
+
+Linux 在这台机器上启用了五级页表（`/proc/cpuinfo` 有 `la57`），原生的 `TASK_SIZE_MAX` 是 `2^56` 减一页。检查 L 的原生对照（`smoke-host` 的 `mmap-past-user-space`、`escape-host` 的 `arch_gs`）和检查 X 的 `test_ir_diff` 原先写死了四级的 `2^47`，已改为向运行它们的内核探明（`tests/linux/smoke.c`、`escape.c` 的 `user_space_end`，`37-ir.md` 第 8 节）。guest 看到的仍是四级：`GuestAbi.task_size`、`arch_prctl` 和 ptrace 的基址上限、解释器的 48 位规范地址。未修、未在这种主机上运行过的两处：
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| shadow 引擎原生执行 guest 的指令，五级主机上 guest 访问 57 位内规范、48 位内不规范的地址得到 `SEGV_MAPERR`（带地址），四级主机和解释器上是 `SI_KERNEL` 的 #GP/#SS；快照迁移前后同一程序看到的信号不同 | `engine/shadow/x86_64.c` 的故障路径（把这种缺页改报成 #GP/#SS） | 单独修 |
+| CPUID 0x80000008 的线性地址位数照搬主机（五级主机上是 57），与 guest 的四级地址空间不符 | `abi/cpu_model.c` 的 `default` 分支 | 单独修：具名基线给 48 |
+
 ### Wine 下的 32 位 Windows 应用（Linux worker，QQ 音乐）
 
 Alpine rootfs 里的 Wine 11.8（新式 WoW64），由 Linux worker 运行 32 位的 QQMusic.exe（内嵌 Chromium 内核 qbcore.dll），网络经 broker 拨号（`ELFRUN_EGRESS` 设为容器的 HTTP 代理）。程序到达登录界面（二维码已生成）。排查中找到的：
