@@ -101,7 +101,7 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
           auto_device=False, hid_only=False, icon_agent=False, registered_icons=False, cross_process_icons=False,
           async_icons=False, swift_icons=False, swift_delivery=False):
     async_icons = async_icons or swift_icons
-    env = dict(os.environ, VMIA_HOME=str(work), VMIA_DARWIN_HOST_GPU="0")
+    env = dict(os.environ, VMIA_HOME=str(work))
     udid = str(uuid.uuid4()).upper()
     # Let boot-ios discover the installed runtime and generate its plists. --debug
     # help stops vmia run before launchd_sim, so this test starts no system jobs.

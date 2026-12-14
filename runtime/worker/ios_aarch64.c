@@ -63,8 +63,10 @@
 // device).
 static const char DEFAULT_WINDOW[] = "chunked:8:30";
 
-// The switches this worker takes (core/util/debug_options.h): the guest window's and engine's.
-static const DebugOptionInfo *const debug_tables[] = {window_debug_options, aarch64_shadow_debug_options, NULL};
+// The switches this worker takes (core/util/debug_options.h): the guest window's, the engine's and
+// its host's.
+static const DebugOptionInfo *const debug_tables[] = {window_debug_options, aarch64_shadow_debug_options,
+                                                      fixed_native_debug_options, NULL};
 
 enum {
     ROOT_STACK = 8 << 20,

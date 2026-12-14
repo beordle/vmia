@@ -788,7 +788,7 @@ python3 tests/elf-runtime/ios_navigation.py settings.png general.png back.png ge
 只检查触控时运行下列命令。它不启动 launchd、SpringBoard 或设置，也不验证应用响应。
 
 ```sh
-VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$vm" --hid-only
+python3 tests/elf-runtime/ios_framebuffer.py "$vm" --hid-only
 ```
 
 检查 I 在两种布局中核对客体收到的按下、滑动和抬起。`--hid-only` 使用设置页对应的

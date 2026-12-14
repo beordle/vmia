@@ -383,23 +383,25 @@ static int role_exec_darwin(int argc, char **argv) {
 static int role_inspect_darwin(int argc, char **argv) {
     int crashes_only = 0;
     const char *filter = NULL;
+    // Where the workers write their reports: --debug darwin-diag-dir=DIR of the instance.
+    const char *dir = "/tmp/vmia-diag";
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            fputs("usage: vmia inspect-darwin [--crashes] [COMM_OR_PID]\n"
+            fputs("usage: vmia inspect-darwin [--crashes] [--dir DIR] [COMM_OR_PID]\n"
                   "  Triggers live SIGINFO flight-recorder snapshots for all Darwin workers\n"
-                  "  (or lists recorded crash reports with --crashes) from $VMIA_DIAG_DIR (/tmp/vmia-diag).\n",
+                  "  (or lists recorded crash reports with --crashes) from DIR (/tmp/vmia-diag), the\n"
+                  "  instance's --debug darwin-diag-dir.\n",
                   stdout);
             return 0;
         }
         if (!strcmp(argv[i], "--crashes")) crashes_only = 1;
+        else if (!strcmp(argv[i], "--dir") && i + 1 < argc && *argv[i + 1]) dir = argv[++i];
         else if (!filter) filter = argv[i];
         else {
             fprintf(stderr, "vmia: inspect-darwin: unexpected argument '%s'\n", argv[i]);
             return 2;
         }
     }
-    const char *dir = getenv("VMIA_DIAG_DIR");
-    if (!dir || !*dir) dir = "/tmp/vmia-diag";
     if (!crashes_only) {
         // Remove stale inspect files and signal all live vmia workers.
         DIR *d = opendir(dir);

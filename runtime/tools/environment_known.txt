@@ -41,19 +41,12 @@ host/darwin/aarch64_guest.c ELFRUN_DARWIN_INIT
 host/darwin/fixed_native.c ELFRUN_DARWIN_INIT
 host/darwin/fixed_native.c ELFRUN_SHADOW_CACHE_READ
 host/darwin/fixed_native.c ELFRUN_SHADOW_CACHE_WRITE
-host/darwin/fixed_native.c ELFRUN_SHADOW_SHARE
-host/darwin/fixed_native.c ELFRUN_SHADOW_TRACE
 host/darwin/fixed_native.c ELFRUN_TRACE_PROC
-host/darwin/fixed_native.c VMIA_DIAG_DIR
 host/darwin/gpu_metal.m VMIA_GPU_TRACE
-host/darwin/guest_primitives.c ELFRUN_TRACE
-host/darwin/guest_primitives.c VMIA_DARWIN_HOST_GPU
-host/darwin/guest_primitives.c VMIA_DIAG_DIR
 host/darwin/instance.c ELFRUN_TRACE
 host/darwin/instance_jobs.c ELFRUN_UNSANDBOXED
 host/darwin/launch.c ELFRUN_GRAPHICS
 host/darwin/launch.c ELFRUN_UNSANDBOXED
-host/darwin/launch.c VMIA_DIAG_DIR
 host/darwin/process.c ELFRUN_CACHE_DIR
 host/darwin/process.c ELFRUN_GRAPHICS
 host/darwin/process.c ELFRUN_OSLOG_STDERR
@@ -66,5 +59,4 @@ host/darwin/rootfs.c ELFRUN_ROOT_UPPER
 host/darwin/rootfs.c ELFRUN_TRACE
 worker/darwin_aarch64.c ELFRUN_DARWIN_INIT
 worker/darwin_aarch64.c ELFRUN_OSLOG_STDERR
-worker/darwin_aarch64.c ELFRUN_SYSCALL_STATS
 worker/darwin_aarch64.c ELFRUN_TRACE_PROC

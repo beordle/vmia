@@ -76,11 +76,14 @@
 
 const DebugOptionInfo fixed_native_debug_options[] = {
     {"shadow-stats", NULL, "print the engine's counters when a process ends"},
-    {"shadow-trace", NULL, "report what the engine translates"},
+    {"shadow-trace", NULL, "report what the engine translates, and how the instance's engines share their translations"},
     {"darwin-diag-stderr", NULL, "write Darwin crash and inspection reports to stderr"},
+    {"darwin-diag-dir", "DIR",
+     "write Darwin crash and inspection reports in DIR (default /tmp/vmia-diag), and failed host RPCs to DIR/rpc-errors.log"},
     {"darwin-mig-record", NULL, "record inline host graphics Mach requests and replies on stderr (may contain app data)"},
     {"darwin-service-trace", NULL, "trace external Darwin Mach service lookups and RPCs"},
-    {"shadow-share", NULL, "with --debug window, an experiment: the instance's engines share their translations"},
+    {"shadow-share", "auto|dual|jit|off",
+     "how the instance's engines share their translations: auto (the default) tries dual and falls back to jit"},
     {"shadow-unchecked", NULL, "check no page of translated code against the guest's writes"},
     {"seccomp-trace", NULL, "report each system call a seccomp filter of the guest's blocks"},
     {NULL, NULL, NULL},
@@ -1444,7 +1447,7 @@ static const char *darwin_syscall_name(int64_t number) {
 
 static int diag_open_file(const char *kind, const char *comm) {
     if (debug_option("darwin-diag-stderr")) return dup(engine.diagnostic_fd);
-    const char *dir = getenv("VMIA_DIAG_DIR");
+    const char *dir = debug_option("darwin-diag-dir");
     if (!dir || !*dir) dir = "/tmp/vmia-diag";
     (void)mkdir(dir, 0755);
     char safe[64] = "";
@@ -3134,13 +3137,12 @@ static void release_code(void *address, size_t size) { munmap(address, size); }
 
 // ---- Shared translations (engine/shadow/aarch64.h, "Shared translations"; shadow_share.h) ---------
 //
-// Two host-side backing modes controlled by ELFRUN_SHADOW_SHARE:
-// - default / "1" / "share" / "auto": Route A (dual-mapped Mach memory entry, shared across host
-//   fork), automatically falling back to Route B if Hardened Runtime denies unsigned executable
-//   memory.
-// - "dual" / "a": force Route A (no fallback).
-// - "jit" / "b": Route B (MAP_JIT private banks + MAP_PRIVATE ShadowShareArea + on-disk cache).
-// - "0" / "off" / "none": disabled.
+// Two host-side backing modes, which --debug shadow-share=MODE chooses:
+// - auto (the default): Route A (dual-mapped Mach memory entry, shared across host fork),
+//   automatically falling back to Route B if Hardened Runtime denies unsigned executable memory.
+// - dual: force Route A (no fallback).
+// - jit: Route B (MAP_JIT private banks + MAP_PRIVATE ShadowShareArea + on-disk cache).
+// - off: disabled.
 //
 // On-disk persistence (engine/shadow/share_cache.h) activates whenever the launcher passes an open
 // cache descriptor on WORKER_CACHE_READ_FD / WORKER_CACHE_WRITE_FD (ELFRUN_CACHE_DIR).
@@ -3349,15 +3351,16 @@ static void write_code(void *destination, const void *source, size_t size) {
 // The instance's shared banks for the engines of this host process, NULL when disabled.
 static const ShadowSharedBanks *shared_banks_start(const DarwinGuestSpace *space) {
     (void)space;
-    const char *setting = getenv("ELFRUN_SHADOW_SHARE");
+    // --debug shadow-share=MODE; any other value than these is auto's.
+    const char *setting = debug_option("shadow-share");
     DarwinShadowShareMode requested = DARWIN_SHADOW_SHARE_DUAL_MAP;
     int allow_fallback = 1;
     if (setting && *setting) {
-        if (!strcmp(setting, "0") || !strcmp(setting, "off") || !strcmp(setting, "none")) return NULL;
-        if (!strcmp(setting, "jit") || !strcmp(setting, "b") || !strcmp(setting, "B")) {
+        if (!strcmp(setting, "off")) return NULL;
+        if (!strcmp(setting, "jit")) {
             requested = DARWIN_SHADOW_SHARE_JIT;
             allow_fallback = 0;
-        } else if (!strcmp(setting, "dual") || !strcmp(setting, "a") || !strcmp(setting, "A")) {
+        } else if (!strcmp(setting, "dual")) {
             requested = DARWIN_SHADOW_SHARE_DUAL_MAP;
             allow_fallback = 0;
         }
@@ -3400,8 +3403,7 @@ static const ShadowSharedBanks *shared_banks_start(const DarwinGuestSpace *space
         .image_identity = shared_image_identity,
     };
     darwin_guest_set_mapped_file_hook(shared_mapped_file);
-    const char *trace_env = getenv("ELFRUN_SHADOW_TRACE");
-    if (trace_env && *trace_env && strcmp(trace_env, "0")) {
+    if (debug_option("shadow-trace")) {
         dprintf(engine.diagnostic_fd >= 0 ? engine.diagnostic_fd : 2,
                 "vmia-darwin-share: mode=%s banks=%zu base=%#lx loaded=%ld cache_r=%d cache_w=%d\n",
                 shared_banks.mode == DARWIN_SHADOW_SHARE_DUAL_MAP ? "dual-map(A)" : "map-jit(B)",
