@@ -76,8 +76,17 @@ static unsigned shuffle_byte(unsigned op, unsigned imm, int memory, unsigned i) 
 // access (including alignment/fault checks) and staged its value in xtmp.
 static int simd_call(uint16_t id, uint64_t desc, uint64_t src, uint64_t imm, IrSimdCall *out) {
     if (id != X86_HELPER_SSE || (desc & X86_SSE_MMX)) return 0;
-    if (src != X86_SLOT_XTMP && (src < X86_SLOT_XMM(0) || src >= X86_SLOT_XMM(16) ||
-                                 (src - X86_SLOT_XMM(0)) % 16)) return 0;
+    // The source and the destination are 16-byte slots: XMM registers, the upper halves of the YMM
+    // registers, or the scratch's first ones (where a VEX form stages its operands: lift_avx.c).
+    unsigned dst = (unsigned)(desc >> X86_SSE_DST_SHIFT) & X86_SSE_DST_MASK;
+    if (dst >= X86_SSE_REG_SCRATCH + 4 || (dst >= 16 && dst < X86_SSE_REG_YMMH)) return 0;
+    if (src < X86_SLOT_XMM(0) || src >= X86_SLOT_XMM(X86_SSE_REG_SCRATCH + 4) || (src - X86_SLOT_XMM(0)) % 16 ||
+        (src >= X86_SLOT_XMM(16) && src < X86_SLOT_XMM(X86_SSE_REG_YMMH)))
+        return 0;
+    // VEX's comparison predicates 8..31 are not the inline comparison's
+    if ((desc & X86_SSE_VEX) && (imm & 0xff) > 7 && (unsigned)(desc & 0xffff) >= X86_SSE_CMPPS &&
+        (unsigned)(desc & 0xffff) <= X86_SSE_CMPSD)
+        return 0;
     static const struct {
         IrSimdOp op;
         uint8_t scalar, lane64;
@@ -118,7 +127,7 @@ static int simd_call(uint16_t id, uint64_t desc, uint64_t src, uint64_t imm, IrS
     // Arithmetic requires masked exceptions, nearest rounding and sticky PE.
     // Comparisons of ordinary operands need no particular rounding mode.
     *out = (IrSimdCall){
-        .op = ops[op].op, .dst = X86_SLOT_XMM((desc >> X86_SSE_DST_SHIFT) & 15), .src = (uint32_t)src,
+        .op = ops[op].op, .dst = X86_SLOT_XMM(dst), .src = (uint32_t)src,
         .control = X86_SLOT_MXCSR, .mask = 0x7fa0, .expected = 0x1fa0,
         .scalar = ops[op].scalar, .lane64 = ops[op].lane64,
         .int64 = ops[op].scalar && (desc & X86_SSE_W),
@@ -128,7 +137,7 @@ static int simd_call(uint16_t id, uint64_t desc, uint64_t src, uint64_t imm, IrS
         .predicate = imm & 7, .less = 1, .equal = 0x40,
     };
     if (out->op == IR_SIMD_BLEND) {
-        out->mask_reg = X86_SLOT_XMM(0);
+        out->mask_reg = desc & X86_SSE_VEX ? X86_SLOT_VEX_THIRD + (desc & X86_SSE_HIGH ? 16u : 0u) : X86_SLOT_XMM(0);
         out->blend_shift = op == X86_SSE_PBLENDVB ? 0 : op == X86_SSE_BLENDVPS ? 2 : 3;
     }
     // PSHUFB ignores bits 4..6. Bit 7 makes the swizzle index out of range.
@@ -157,6 +166,9 @@ const IrGuest x86_ir_guest = {
     .simd_call = simd_call,
 };
 _Static_assert(offsetof(X86CpuState, scratch) == offsetof(X86CpuState, xtmp) + 16, "the scratch is one span");
+_Static_assert(X86_SLOT_XMM(X86_SSE_REG_YMMH) == X86_SLOT_YMMH(0) && X86_SLOT_XMM(X86_SSE_REG_XTMP) == X86_SLOT_XTMP &&
+                   X86_SLOT_XMM(X86_SSE_REG_SCRATCH) == X86_SLOT_SCRATCH,
+               "the 16-byte slots the SSE helper counts as registers");
 _Static_assert(X86_SLOT_OF + sizeof(uint32_t) == X86_SLOT_CF + 6u * sizeof(uint32_t),
                "x86 arithmetic flag slots are one contiguous span");
 

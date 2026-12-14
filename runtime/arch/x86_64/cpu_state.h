@@ -81,9 +81,10 @@ typedef struct X86CpuState {
     // Not the guest's: the IR's scratch (IrGuest), xtmp and scratch, which nothing outlives the
     // instruction that writes it. xtmp: where an instruction puts a memory or general-register
     // operand for the SSE helper (x86_sse_helper) to read it from; scratch: an x87 instruction's
-    // memory operand of more than 8 bytes, and what it stores (x87.h).
+    // memory operand of more than 8 bytes, and what it stores (x87.h), a VEX instruction's staged
+    // operands and windows (avx.h), XSAVE's area (832 bytes).
     _Alignas(16) unsigned char xtmp[16];
-    _Alignas(16) unsigned char scratch[512];
+    _Alignas(16) unsigned char scratch[1024];
     uint32_t exit_kind;                 // X86ExitKind
     uint32_t preempt;                   // nonzero: stop between blocks
     uint64_t exit_info[4];
@@ -126,6 +127,12 @@ enum {
 #define X86_SLOT_XMM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_XMM + 16u * (unsigned)(r)))
 #define X86_SLOT_YMMH(r) ((uint32_t)(offsetof(X86CpuState, ymmh) + 16u * (unsigned)(r)))
 #define X86_SLOT_XTMP ((uint32_t)offsetof(X86CpuState, xtmp))
+// The 16-byte slots counted as XMM registers are (X86_SLOT_XMM(r)): the upper half of YMMr is
+// X86_SSE_REG_YMMH + r, xtmp X86_SSE_REG_XTMP, the first slots of the scratch the ones after it.
+enum { X86_SSE_REG_YMMH = 22, X86_SSE_REG_XTMP = 38, X86_SSE_REG_SCRATCH = 39 };
+// Where a VEX instruction puts its third vector operand (the mask of VBLENDVPS, the other source
+// of FMA), 32 bytes: the scratch after the second operand's upper half (lift_avx.c).
+#define X86_SLOT_VEX_THIRD ((uint32_t)offsetof(X86CpuState, scratch) + 32u)
 #define X86_SLOT_SCRATCH ((uint32_t)offsetof(X86CpuState, scratch))
 #define X86_SLOT_FCW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FCW))
 #define X86_SLOT_FSW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FSW))
@@ -145,9 +152,8 @@ enum {
     X86_HELPER_X87 = 6,
     X86_HELPER_X87_STORE = 7,
     X86_HELPER_SSE_EXACT = 8,
-    X86_HELPER_AVX = 9,     // avx.h: the VEX-encoded vector instructions
-    X86_HELPER_XSAVE = 10,  // avx.h: XSAVE's image, XRSTOR's load
-    X86_HELPER_SYSTEM = 11, // avx.h: XGETBV, AES-NI, PCLMULQDQ and the rest that take a few operands
+    X86_HELPER_AVX = 9,          // avx.h: permutations across lanes, XRSTOR
+    X86_HELPER_AVX_SCRATCH = 10, // avx.h: XSAVE's image, XGETBV, masked stores (writes only the scratch)
     X86_HELPER_COUNT
 };
 extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];

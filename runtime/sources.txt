@@ -469,8 +469,10 @@ arch/ir/wasm.c
 
 # The x86-64 front end of the IR: the guest's state, the lifter and what SSE and the x87 compute.
 [ir-x86_64]
+arch/x86_64/avx.c
 arch/x86_64/cpu_state.c
 arch/x86_64/lift.c
+arch/x86_64/lift_avx.c
 arch/x86_64/lift_sse.c
 arch/x86_64/lift_x87.c
 arch/x86_64/sse.c
