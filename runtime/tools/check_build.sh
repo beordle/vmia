@@ -98,7 +98,7 @@
 #    zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of a process
 #    with threads and with UBSan's runtime (LLVM 18's compiler-rt; Ubuntu: libclang-rt-18-dev);
 #    skipped without one. In --full, not the development level: it runs L's programs twice more.
-# F  fuzzing of the parsers that read what others send (tests/fuzz/run.sh; refactor/53-fuzzing.md):
+# F  fuzzing of the parsers that read what others send (tests/fuzz/run.sh; refactor/54-fuzzing.md):
 #    libFuzzer harnesses of the snapshot reader, the rootfs pack, the archive unpacker, the ELF
 #    loader and the HTTP/1.1 response reader, built with clang's AddressSanitizer and
 #    UndefinedBehaviorSanitizer, replay their seeds (made by the project's own tools) and the

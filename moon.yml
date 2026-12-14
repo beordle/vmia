@@ -178,7 +178,7 @@ tasks:
       os: 'linux'
       cache: false
 
-  # The parsers of what others send under libFuzzer (check F; runtime/refactor/53-fuzzing.md):
+  # The parsers of what others send under libFuzzer (check F; runtime/refactor/54-fuzzing.md):
   # FUZZ_SECONDS each (30 by default). A long campaign: FUZZ_SECONDS=3600 sh tests/fuzz/run.sh OUT.
   check-linux-fuzz:
     script: |

@@ -83,7 +83,7 @@ jobs:
           mkdir -m 755 "$RUNNER_TEMP/alpine"
           tar -xzpf "$archive" -C "$RUNNER_TEMP/alpine"
           echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
-      # A longer fuzzing campaign than check F's default (runtime/refactor/53-fuzzing.md, section 6).
+      # A longer fuzzing campaign than check F's default (runtime/refactor/54-fuzzing.md, section 6).
       - name: Fuzzing time
         if: inputs.fuzz_seconds != ''
         env:

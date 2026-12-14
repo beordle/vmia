@@ -24,7 +24,7 @@
 # registers are live: build_linux.sh builds its sources with -fsanitize-trap=undefined, so what it
 # finds there stops the worker (SIGILL at a ud2) and fails a guest test rather than writing a report.
 # The guest's translated code is not instrumented: UBSan checks the worker's C, not what the
-# engine generates (refactor/53-fuzzing.md, section 5).
+# engine generates (refactor/54-fuzzing.md, section 5).
 #
 # CC (default: clang) must have UBSan's runtime: clang needs its compiler-rt (Debian and Ubuntu:
 # libclang-rt-18-dev). suppressions.txt lists the reports known and why each is.

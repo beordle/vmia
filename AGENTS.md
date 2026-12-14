@@ -233,7 +233,7 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   report. `tests/leak/run.sh` and `tests/ubsan/run.sh` say what they cover and what they cannot.
 - Untrusted input. The parsers of what others send (snapshots, which the browser page shares by
   link, rootfs packs, tar/gzip/zstd archives, ELF files, HTTP responses) are fuzzed with libFuzzer
-  under AddressSanitizer and UBSan: check F (`tests/fuzz/run.sh`, `runtime/refactor/53-fuzzing.md`).
+  under AddressSanitizer and UBSan: check F (`tests/fuzz/run.sh`, `runtime/refactor/54-fuzzing.md`).
   A parser fix comes with its input in `tests/fuzz/regressions.py`.
 
 - Most checks beyond the unit tests need zig 0.15.2 (`pip install ziglang==0.15.2`, then

@@ -6,7 +6,7 @@
 OUT_DIR/HARNESS/NAME for each; an input that is a seed changed (a snapshot, say) is made from
 SEEDS_DIR, what tests/fuzz/seeds.py wrote; tests/fuzz/run.sh replays them on every run (they must neither
 crash nor report). Each input is built by a function that says what the bug was and where it was
-fixed (runtime/refactor/53-fuzzing.md lists them all), small enough to read here.
+fixed (runtime/refactor/54-fuzzing.md lists them all), small enough to read here.
 """
 
 import os

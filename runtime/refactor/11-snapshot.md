@@ -425,8 +425,8 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 浏览器页面按链接分享会话（39-terminals.md 第 6.7 节），`vmia restore https://…` 读的是别人上传的快照。所以恢复的读者（`kernel_snapshot_restore`、`kernel_snapshot_restore_source`、`snapshot_inventory`、会话信封、LZ4 页）和它接着读的 rootfs 包（imagefs）都按不可信输入对待：
 
-- **内存。** 在 Linux 上 guest 地址就是宿主地址（core/mm/mm.h），所以"写到 guest 内存"的一页如果落在恢复出的映射之外，就是写 worker 自己的内存。每个页段（`SNAPSHOT_PAGES`、`SNAPSHOT_PAGES_COMPRESSED`、`SNAPSHOT_PAGE_REF`、`SNAPSHOT_PACK_PAGES`，惰性恢复的扫描也一样）都必须整个落在此前恢复的一个映射里（`region_holds`）。曾经有一个回绕：起点在映射末尾之后时 `size - (start - region.start)` 下溢，任何长度都通过，快照能在它指定的地址写它指定的字节（53-fuzzing.md 第 4 节）。
-- **检查。** 这些读者在 libFuzzer 下带 AddressSanitizer 和 UndefinedBehaviorSanitizer 跑（检查 F，`tests/fuzz/`，53-fuzzing.md）：快照、会话、LZ4、rootfs 包、tar/gzip/zstd、ELF、HTTP 响应。worker 本身不能带 AddressSanitizer（影子内存在 guest 的 arena 里），带 UndefinedBehaviorSanitizer 跑检查 L 的 guest（检查 K，`tests/ubsan/run.sh`）。
+- **内存。** 在 Linux 上 guest 地址就是宿主地址（core/mm/mm.h），所以"写到 guest 内存"的一页如果落在恢复出的映射之外，就是写 worker 自己的内存。每个页段（`SNAPSHOT_PAGES`、`SNAPSHOT_PAGES_COMPRESSED`、`SNAPSHOT_PAGE_REF`、`SNAPSHOT_PACK_PAGES`，惰性恢复的扫描也一样）都必须整个落在此前恢复的一个映射里（`region_holds`）。曾经有一个回绕：起点在映射末尾之后时 `size - (start - region.start)` 下溢，任何长度都通过，快照能在它指定的地址写它指定的字节（54-fuzzing.md 第 4 节）。
+- **检查。** 这些读者在 libFuzzer 下带 AddressSanitizer 和 UndefinedBehaviorSanitizer 跑（检查 F，`tests/fuzz/`，54-fuzzing.md）：快照、会话、LZ4、rootfs 包、tar/gzip/zstd、ELF、HTTP 响应。worker 本身不能带 AddressSanitizer（影子内存在 guest 的 arena 里），带 UndefinedBehaviorSanitizer 跑检查 L 的 guest（检查 K，`tests/ubsan/run.sh`）。
 - **不是内存的问题。** 快照能让恢复方去取它指定的 URL：`SNAPSHOT_ROOT_SOURCE`（根包，只认摘要，见下"根从哪里来"）和 `SNAPSHOT_BASE_REF`（增量快照的基底，`snapshot_http_open_base_source`）。后者取的是任意 URL，恢复方的网络能到的地方（本机、内网）它都能让恢复方去请求。分享的快照应当只在恢复方愿意让它取 URL 时恢复；按来源限制 URL（例如只许与快照同源）还没有做。
 - **恢复出的程序。** 快照里的寄存器和内存就是一个程序，它以恢复者的权限运行：Linux worker 不是安全边界（AGENTS.md）。恢复一个陌生人的快照等于运行陌生人的程序；上面这些检查保证的是"解析快照"这一步本身不被利用，不是之后的程序无害。
 

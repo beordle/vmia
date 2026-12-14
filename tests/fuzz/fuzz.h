@@ -1,7 +1,7 @@
 #ifndef VMIA_TESTS_FUZZ_FUZZ_H
 #define VMIA_TESTS_FUZZ_FUZZ_H
 
-// What the harnesses of tests/fuzz share (runtime/refactor/53-fuzzing.md): each is a libFuzzer
+// What the harnesses of tests/fuzz share (runtime/refactor/54-fuzzing.md): each is a libFuzzer
 // target, LLVMFuzzerTestOneInput, built with AddressSanitizer and UndefinedBehaviorSanitizer by
 // tests/fuzz/run.sh. A harness may also check what the parser promises (a length it returns is
 // within what it was given): FUZZ_ASSERT aborts, which libFuzzer reports as a crash with the input.

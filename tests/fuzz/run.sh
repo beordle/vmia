@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fuzzing of the parsers that read bytes from strangers (runtime/refactor/53-fuzzing.md): a shared
+# Fuzzing of the parsers that read bytes from strangers (runtime/refactor/54-fuzzing.md): a shared
 # snapshot (`vmia restore https://...`), a rootfs pack, an archive `vmia import` unpacks, the ELF
 # files a guest runs, an HTTP/1.1 response and the URL in its Location. Each tests/fuzz/fuzz_*.c
 # is a libFuzzer target, built with AddressSanitizer and UndefinedBehaviorSanitizer (every report
@@ -23,7 +23,7 @@
 # input, default 10) or more than FUZZ_RSS_MB (default 2048) of memory. The input that did it is
 # OUT_DIR/findings/HARNESS-*; `OUT_DIR/bin/HARNESS FILE` runs it again. HARNESS names (fuzz_archive,
 # ...) pick some; FUZZ_SECONDS=0 only builds and replays. Exit status 77: no fuzzer here (it says
-# why). A long campaign: refactor/53-fuzzing.md, "A long campaign".
+# why). A long campaign: refactor/54-fuzzing.md, "A long campaign".
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
