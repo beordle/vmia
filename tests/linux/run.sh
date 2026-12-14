@@ -849,31 +849,33 @@ expect_line "shadow-jit-churn" stderr '.* recycles=[1-9][0-9]* .*'
 # watched before its bytes are read).
 expect "shadow-jit-kicks" 0 $run --root / "$out/jit" kicks
 expect_line "shadow-jit-kicks" stdout 'ok kicks 20000'
-# smc, relink, neighbour and dual wait for the other threads each round, so their time grows with
-# the CPUs' load as natively (several hundred times on a loaded machine): 5000 rounds keep them in
-# the limit there; tests/stress repeats them for more.
+# In smc, neighbour, forms, dual and remap the other threads follow the main thread's rounds, a
+# bounded amount of work for each, and wait on a futex for the next (jit.c, await_turn); none spins
+# or yields while it waits, and none has a time limit but the harness's (EXPECT_HUNG): when the
+# callers ran free and the main thread yielded until they caught up, eight runs of forms 5000 at
+# once took 190 s each on 4 CPUs (now under a second). tests/stress repeats them for more.
 expect "shadow-jit-smc" 0 $run --root / "$out/jit" smc 5000
 expect_line "shadow-jit-smc" stdout 'ok smc 5000'
 # Jumps the engine links and unlinks while other threads run them (each rel32 changes whole),
 # and writes into a page the engine watches only while it translates the code before it (a write
 # that faulted meanwhile is retried). Each failed within a second on several CPUs before.
-expect "shadow-jit-relink" 0 timeout 120 $run --root / "$out/jit" relink 5000
+expect "shadow-jit-relink" 0 $run --root / "$out/jit" relink 5000
 expect_line "shadow-jit-relink" stdout 'ok relink 5000'
-expect "shadow-jit-neighbour" 0 timeout 120 $run --root / "$out/jit" neighbour 5000
+expect "shadow-jit-neighbour" 0 $run --root / "$out/jit" neighbour 5000
 expect_line "shadow-jit-neighbour" stdout 'ok neighbour 5000'
 # Code rewritten by every store form the engine replays, with other code in the same 16 KiB and
 # data the guest counts in the same page (engine/shadow/watch.h); functions written a byte at a
 # time, which the engine stops replaying; and code rewritten through the writable view of an
 # anonymous file mapped twice, beside another file's code.
-expect "shadow-jit-forms" 0 timeout 120 $run --root / "$out/jit" forms 5000
+expect "shadow-jit-forms" 0 $run --root / "$out/jit" forms 5000
 expect_line "shadow-jit-forms" stdout 'ok forms 5000'
-expect "shadow-jit-burst" 0 timeout 120 $run --root / "$out/jit" burst
+expect "shadow-jit-burst" 0 $run --root / "$out/jit" burst
 expect_line "shadow-jit-burst" stdout 'ok burst 2000'
-expect "shadow-jit-dual" 0 timeout 120 $run --root / "$out/jit" dual 5000
+expect "shadow-jit-dual" 0 $run --root / "$out/jit" dual 5000
 expect_line "shadow-jit-dual" stdout 'ok dual 5000'
 # More blocks than the lookup table holds, translated while three threads call ones already run:
 # the misses look in the block buckets without the engine's lock while they double.
-expect "shadow-jit-grow" 0 timeout 120 $run --debug shadow-stats --root / "$out/jit" grow
+expect "shadow-jit-grow" 0 $run --debug shadow-stats --root / "$out/jit" grow
 expect_line "shadow-jit-grow" stdout 'ok grow 200000'
 expect_line "shadow-jit-grow" stderr '.* bucket_bytes=2097152 .*'
 # Code rewritten in many pages while other threads split and merge the guest's memory regions:
@@ -881,11 +883,13 @@ expect_line "shadow-jit-grow" stderr '.* bucket_bytes=2097152 .*'
 # rebuilds it (each run of 100000 rewrites killed the host process with SIGSEGV before). By default
 # each write makes its page writable again (the worker cannot replay stores in its cage); without
 # the system call filter the engine replays them instead (host/linux/shadow_x86_64.c, write_guest).
-# The changers go two changes per call and wait for the next: when they ran free they took the CPU
-# from the calls on a loaded machine, and the run passed the 120 seconds with no fault of the worker.
-expect "shadow-jit-remap" 0 timeout 120 $run --root / "$out/jit" remap
+# The main thread calls a batch of functions, then writes them while the two changers make a
+# bounded number of changes each; they hand over once a batch, not once a call. (When the changers
+# went two changes per call, one could go to sleep after the main thread's last call and never be
+# woken: the run hung, 124 under its old 120-second limit, in 10 of 11 attempts on CI's 32 CPUs.)
+expect "shadow-jit-remap" 0 $run --root / "$out/jit" remap
 expect_line "shadow-jit-remap" stdout 'ok remap 100000'
-expect "shadow-jit-remap-replay" 0 timeout 120 $run --debug no-seccomp --debug shadow-stats --root / "$out/jit" remap
+expect "shadow-jit-remap-replay" 0 $run --debug no-seccomp --debug shadow-stats --root / "$out/jit" remap
 expect_line "shadow-jit-remap-replay" stdout 'ok remap 100000'
 expect_line "shadow-jit-remap-replay" stderr '.* watch_replays=[1-9][0-9]* .*'
 
