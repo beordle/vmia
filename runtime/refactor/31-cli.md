@@ -100,6 +100,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `-i`、`-t`、`-d`、`--rm` | 标准输入、终端、后台、结束后删除可写层 | macOS `vmia run` |
 | `--tty-size COLSxROWS` | `-t` 给的终端由 vmia 自己造时（wasm 宿主的控制台，39-terminals 第 4 节）它的大小，默认 80x24；终端是调用者自己的时（Linux、macOS、Windows）忽略，大小就是那个终端的 | 新增 |
 | `--root DIR[:ro\|:immutable]` | 宿主目录作根 | `ELFRUN_ROOT`、`ELFRUN_ROOT_CACHE`、`--mount /=DIR` |
+| `--root-source URL` | 根的包发布在哪里，快照记下它，`vmia restore` 不给 `--root` 时从那里取（11-snapshot.md"根从哪里来"） | |
 | `--upper DIR` | 根之上的可写层 | `ELFRUN_ROOT_UPPER`、`--rootfs-upper` |
 | `-v HOST:GUEST[:ro\|:rw\|:immutable]` | 挂载宿主目录 | `--mount /GUEST=HOST`、macOS `-v` |
 | `-w DIR`、`-e NAME[=VALUE]`、`--env-host` | 工作目录、环境变量 | 见"guest 的环境变量" |
@@ -114,7 +115,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `--trace[=CATEGORIES]` | 系统调用跟踪 | `ELFRUN_TRACE`、Windows `--trace` |
 | `--debug KEY[=VALUE]` | 调试开关，可重复 | 见第 3 节 |
 
-`restore` 接受其中只属于新宿主环境的那些（`--name`、`--root`、`--upper`、`-v`、`--egress`、`--dns`、`-p`、`--user`、`--trace`、`--record` 及其选项、`--debug`），加上 `--remap /GUEST`（今天的 `ELFRUN_SNAPSHOT_REMAP`）。程序、参数、环境变量和 CPU 都在快照里。根由 `--root DIR` 起的实例，恢复时要再给一次 `--root`：快照记的是根的种类和各层，不是宿主路径。
+`restore` 接受其中只属于新宿主环境的那些（`--name`、`--root`、`--upper`、`-v`、`--egress`、`--dns`、`-p`、`--user`、`--trace`、`--record` 及其选项、`--debug`），加上 `--remap /GUEST`（今天的 `ELFRUN_SNAPSHOT_REMAP`）。程序、参数、环境变量和 CPU 都在快照里。根由 `--root DIR` 起的实例，恢复时要再给一次 `--root`：快照记的是根的种类和各层，不是宿主路径。根是按摘要记下的 rootfs 包时可以不给：`restore` 用 `$VMIA_HOME/packs` 里的，或从快照记的 URL 取一次（11-snapshot.md"根从哪里来"）。
 
 `--same-cpu`（今天的 `ELFRUN_SNAPSHOT_SAME_CPU`）是**拍**快照时的许可，属于 `vmia snapshot`：它允许给一个看见宿主 CPU（`--cpu host`）的实例拍一份只能在同样 CPU 上恢复的快照。恢复时没有什么可选的，快照自己带着它的 CPU。
 
@@ -150,7 +151,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `ELFRUN_WAYLAND_SOCK`、`ELFRUN_VIRGL_SOCK`、`ELFRUN_TRAY_SOCK` | 不再是用户可见的配置：`--gui` 时由 `cli/` 放进 `RunSpec` |
 | `ELFRUN_SHADOW_STATS`、`_TRACE`、`_SHARE`、`_BANKS`、`_CHECKED`、`_FAULTS`、`_PERFMAP`，`ELFRUN_SYSCALL_STATS`、`ELFRUN_SECCOMP_TRACE`、`ELFRUN_COMPAT_TRACE`、`ELFRUN_CODE_WRITE_WATCH`、`ELFRUN_TRANSLATION_CACHE_LIMIT`、`ELFRUN_TEST_HOOKS`、`ELFRUN_UNSAFE_NO_SECCOMP` | `--debug shadow-stats`、`--debug translation-cache-limit=N` 等 |
 
-**调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表；未知的键是错误。`check_layout.sh` 的第 7 条规则：`runtime/` 里每一处读环境变量（`getenv`、`secure_getenv`、`_wgetenv`、`GetEnvironmentVariable`）都要在 `tools/environment_known.txt` 里有一行，那里也不能有没有对应调用的行。表里有两类：宿主的事实（`VMIA_HOME`、`HOME`、`TMPDIR`、`LOCALAPPDATA`、代理和证书的变量），可以加，要写理由；macOS 的启动器、显示和 worker 在第 4 步之前读的设置，只删不加。第 4 步的前一半做完后，第二类只剩 `display/` 的四行（`--gui` 到来时删）。
+**调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表；未知的键是错误。`check_layout.sh` 的第 7 条规则：`runtime/` 里每一处读环境变量（`getenv`、`secure_getenv`、`_wgetenv`、`GetEnvironmentVariable`）都要在 `tools/environment_known.txt` 里有一行，那里也不能有没有对应调用的行。表里有两类：宿主的事实（`VMIA_HOME`、`HOME`、`TMPDIR`、`LOCALAPPDATA`、代理和证书的变量），可以加，要写理由；macOS 的启动器、显示和 worker 在第 4 步之前读的设置，只删不加。第 4 步的前一半做完后，第二类只剩 `display/` 的四行（`--gui` 到来时删）；今天 `display/` 只剩 `VMIA_SCALE`（等 `--gui=scale=N`），另有 Darwin personality 的一组（见第 8 节）。客户代码（`guest/darwin/`，模拟 iOS 程序加载的库）读的是 guest 自己的环境，不是 vmia 的设置，也列在表里，单独一节。
 
 `RunSpec` 怎样到达 worker：Linux 上 launcher、broker 和第一个 worker 是同一个进程 fork 出来的，直接在内存里；另两个宿主的 worker 是另一个宿主进程，交给它的是同一种记录，**启动记录**（`core/instance/worker_start.h` 的 `WorkerStart`：`argv`、`env`、`--debug`、`-p`、`-w`、`--user`、`--trace`、`--cpu`、`--insn-policy`、`--egress`、`--dns`、`--remap`、`--allow-setuid`、是否恢复、是否报告已运行），编码和解码只在 core 里有一份（`worker_start_encode`、`worker_start_decode`，实例共有的设置由 `worker_start_of_instance` 从 `RunSpec` 取）。宿主只管送字节：macOS 写成文件作为 worker 的描述符 7，Windows 放在只读 section 里句柄和挂载路径之后（`host/win32/worker_options.c`；`WindowsWorkerOptions` 只剩宿主的东西：句柄、挂载、broker 的管道名、沙箱、快照序号）。fork 和 `execve` 出来的进程从实例继承，不重新解析。
 
@@ -218,6 +219,23 @@ vmia exec [-i] [-w DIR] [-e NAME[=VALUE]]... [--env-host] [--user UID[:GID]] NAM
 - **什么时候算"跑起来"。** 第一个进程的程序已经找到、装好、马上要执行（恢复时是快照已经装好、马上要继续），并且实例的名字已经在应答。这时调用者打印名字、以 0 退出，`vmia ps`、`exec`、`stop`、`snapshot` 立刻可用。在这之前失败（程序不存在、根打不开、名字被占用）是命令本身的失败：日志里的内容转到调用者的标准错误，退出码是实例的（通常 125），与不带 `-d` 时看到的一样。
 - **"跑起来"由离程序最近的那一方说。** 调用者和实例之间是一个管道，实例在上面写一个字节；在它写之前所有持有写端的进程都结束了，调用者读到 EOF，就是失败。Linux：`instance_run` 一开始 `fork`（`host/posix/detach.c` 的 `posix_detach`），子进程 `setsid`、换掉标准流后照常启动实例，worker 在 `linux_program_install` 之后（恢复时在 `start_control` 之后）调 `posix_detach_ready`；zygote 是在这之前 fork 的，也持有写端，但它随实例结束，不影响失败时的 EOF。macOS：同样的 `posix_detach`，但程序是 sandbox 里的 worker 装的，所以写端经 supervisor 交给第一个 worker（请求的 `options` 位 `OPTION_READY`，描述符排在最后，worker 里是 `WORKER_READY_FD`，启动记录里的 `ready` 告诉它有这个描述符），worker 在找到程序、装好之后（`worker_start_ready`；恢复时在 `fixed_native_restore` 装好快照之后）写。Windows 没有 fork：调用者以 `vmia.exe --detached READY NAME 原来的命令行` 起自己的一个副本（`host/win32/launcher.c` 的 `start_detached`），`DETACHED_PROCESS`、新的进程组、尽量脱离调用者的 job，标准句柄是 `NUL` 和日志，只继承这三个句柄；副本照常解析命令行（名字用 `instance_detached_name` 交回，不再另起），把写端复制进第一个 worker 的选项（`WindowsWorkerOptions.ready`），worker 在进入 guest 之前写（`windows_worker_ready`）。
 - **测试。** `tests/linux/run.sh` 的 `detached`；wine 下 `tools/wine_smoke.sh` 的 detached；macOS 只编译过。
+
+### 5.3 从别处的 URL 恢复：先问
+
+`vmia restore` 的快照可以是 URL（`https://`、`http://`、`tcp://`，`core/snapshot/http_source.c`、
+`postcopy.c`）。恢复出的程序以调用者的账号和权限运行，Linux worker 没有沙箱，所以别人给的快照等于别人给的
+程序。规则（`cli/command.c` 的 `vmia_restore_remote_host`，`cli/main.c` 的 `restore_trusted`，每个宿主相同）：
+
+- 快照是 URL、主机不是本机回环（`localhost`、`127.0.0.0/8`、`[::1]`）时，先在 stderr 写出主机名和
+  "this runs a program from a snapshot with your account's permissions; only restore snapshots you made or
+  trust"，标准输入是终端（`instance_input_terminal`）时问 `Restore it? [y/N]`，只有 `y`/`yes` 继续；
+- 标准输入不是终端时拒绝，状态 125，除非给了 `--yes`；`--yes` 不问；
+- 本地文件和回环地址照旧，不问。
+
+主机名取自 URL 的 authority：去掉 `user@` 和端口，小写；`http://127.0.0.1.evil.example/` 不算回环。
+一行安装脚本的 `--restore URL`（`install.sh`、`install.ps1`，`51-release.md` 第 3.1 节）在下载任何东西之前
+按同样的规则问（它只收 https），问过以后以 `vmia restore --yes` 运行，不问第二次。验证：`tests/cli` 的
+`test_restore_trust`，以及本机手工在伪终端里答 n 和 y、无终端时被拒；Windows 和 macOS 只编译过。
 
 ## 6. 镜像和状态目录
 
@@ -327,3 +345,35 @@ $VMIA_HOME/
 environment_known.txt 逐文件记录原有读取点及模拟器提供的环境信息。
 这些兼容项还需迁移到 RunSpec、启动记录和调试选项。不得新增环境变量设置，
 移除读取时同时删除清单项。布局检查会拒绝未登记的读取和过期条目。
+
+已迁移的（macOS 只编译过）：
+
+| 变量 | 今天 |
+| --- | --- |
+| `VMIA_SNAP_PROF` | `--debug snapshot-profile`（`host/posix/snapshot_session.c`） |
+| `VMIA_GUI_DUMP_PNG` | `--debug gui-dump-png=FILE`（`display/gui_darwin.c`；`--gui=framebuffer` 时启动器交给查看器 `vmia display CONTROL --dump-png FILE`） |
+| `ELFRUN_SHADOW_SHARE` | `--debug shadow-share=auto\|dual\|jit\|off` |
+| `ELFRUN_SHADOW_TRACE` | `--debug shadow-trace` |
+| `VMIA_DIAG_DIR` | worker 的 `--debug darwin-diag-dir=DIR`，`vmia inspect-darwin --dir DIR` |
+| `VMIA_DARWIN_HOST_GPU` | `--debug darwin-host-gpu`（`host/darwin/guest_primitives.c`） |
+| `ELFRUN_TRACE`（`guest_primitives.c`） | `--debug darwin-service-trace`，它本是其别名 |
+| `ELFRUN_SYSCALL_STATS` | 删除：已没有代码打印这些统计 |
+| `ELFRUN_ROOT_UPPER` | `vmia boot-darwin --upper DIR` 放进 `RootfsConfig`，不再经环境传给 `rootfs_init` |
+
+macOS 的 worker 由 `host/darwin/process.c` 以固定的环境启动，所以 worker 里读的变量
+（上表前几行）原本就到不了 worker；`--debug` 经启动记录到达每个 worker。
+
+留下的都属于 Darwin personality（`48-personality.md`，待评审），随它的设计迁移：
+`vmia boot-darwin` 没有 `--debug`，它的 worker 只从 supervisor 的环境
+（`process.c` 转交的几个变量）得到这些设置，改成开关要先定 `boot-darwin` 的启动记录带什么。
+
+- `ELFRUN_GRAPHICS`、`ELFRUN_UNSANDBOXED`：`boot-darwin` 自己设置，经 `process.c`
+  交给 worker；后者与 `--unsafe` 的关系要定。
+- `ELFRUN_LAUNCHD_PLIST`、`ELFRUN_LAUNCHD_ALLOW`、`ELFRUN_DARWIN_INIT`：Mach-O 引导的设置；
+  `ELFRUN_DARWIN_INIT` 在 macOS 上到不了 worker，只有 iOS 应用的环境能给。
+- `ELFRUN_OSLOG_STDERR`、`ELFRUN_TRACE_PROC`：`boot-darwin` 的 worker 的诊断，经 `process.c` 转交。
+- `ELFRUN_TRACE`（`rootfs.c`、`instance.c`）：`boot-darwin` 的 supervisor 的跟踪。
+- `ELFRUN_CACHE_DIR`、`ELFRUN_SHADOW_CACHE_READ`、`ELFRUN_SHADOW_CACHE_WRITE`：翻译缓存的目录和
+  描述符交接；按第 3 节放到 `$VMIA_HOME` 之下，交接要进启动记录（worker 不能只看描述符在不在，
+  见 `DARWIN_HANDOFF.md` 的 `833599b8`）。
+- `VMIA_GPU_TRACE`：虚拟 Metal 服务（`gpu_metal.m`，在 supervisor 里）的跟踪。

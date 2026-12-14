@@ -149,12 +149,15 @@ static int host_remap_shared(const GuestMemory *memory, uint64_t target, uint64_
     return KERN_SUCCESS;
 }
 
+const DebugOptionInfo guest_primitives_debug_options[] = {
+    {"darwin-host-gpu", NULL,
+     "let Darwin guests open the host's own IOAccelerator and IOSurfaceRoot (a guest's GPU fault can hang the host's display)"},
+    {NULL, NULL, NULL},
+};
+
 // Host physical GPU (IOAccelerator) and global IOSurfaceRoot passthrough are OFF by default
-// to isolate the host display/GPU from guest command-buffer MMU faults. Opt-in via VMIA_DARWIN_HOST_GPU=1.
-static int host_gpu_passthrough_enabled(void) {
-    const char *v = getenv("VMIA_DARWIN_HOST_GPU");
-    return v && v[0] == '1' && v[1] == '\0';
-}
+// to isolate the host display/GPU from guest command-buffer MMU faults. Opt-in: --debug darwin-host-gpu.
+static int host_gpu_passthrough_enabled(void) { return debug_option("darwin-host-gpu") != NULL; }
 
 static int host_iokit_open_accelerator(uint32_t *endpoint) {
     if (!host_gpu_passthrough_enabled()) return DARWIN_KERN_FAILURE;
@@ -516,8 +519,7 @@ static int host_service_activity_ids(int count, uint64_t *first) {
 }
 
 static int host_service_lookup(const char *name, uint32_t user, uint32_t *endpoint, uint32_t *flags) {
-    int trace = debug_option("darwin-service-trace") ||
-                (getenv("ELFRUN_TRACE") && !strcmp(getenv("ELFRUN_TRACE"), "1"));
+    int trace = debug_option("darwin-service-trace") != NULL;
     uint32_t svc_flags = 0;
     // Resolve WindowManagement only in this worker's own login domain.
     // Never route a guest-supplied UID to another user's bootstrap namespace.
@@ -842,7 +844,7 @@ static void coalition_write_notice(uint64_t id, uint64_t threshold_bytes) {
 }
 
 static void host_diag_log(const char *tag, int64_t a, int64_t b, int64_t c) {
-    const char *dir = getenv("VMIA_DIAG_DIR");
+    const char *dir = debug_option("darwin-diag-dir");
     if (!dir || !*dir) return;
     char path[512];
     int n = snprintf(path, sizeof(path), "%s/rpc-errors.log", dir);

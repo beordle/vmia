@@ -186,6 +186,15 @@ static int inspect(Member *m, unsigned type, unsigned version, SnapshotReader in
     case SNAPSHOT_PROCESS: return process(m, in);
     case SNAPSHOT_REGION: return region(m, in);
     case SNAPSHOT_MOUNT: return mount_record(m, in, version);
+    case SNAPSHOT_ROOT_SOURCE: {
+        // Only the root's is kept; any other is read and passed over. A URL is printable ASCII.
+        char prefix[sizeof(((KernelMount *)0)->prefix)], url[sizeof(m->inventory->root_source)];
+        if (!string(&in, prefix, sizeof(prefix)) || !string(&in, url, sizeof(url))) return 0;
+        for (const char *c = url; *c; ++c)
+            if (*c <= ' ' || *c > '~') return 0;
+        if (!strcmp(prefix, "/")) strcpy(m->inventory->root_source, url);
+        return 1;
+    }
     case SNAPSHOT_FILE:
     case SNAPSHOT_FILE_REFERENCE: return description(m, in, type == SNAPSHOT_FILE_REFERENCE);
     case SNAPSHOT_FILE_LOCK: {
@@ -244,6 +253,7 @@ static int walk(Member *m, const SnapshotSource *src) {
         case SNAPSHOT_HEADER:
         case SNAPSHOT_REGION:
         case SNAPSHOT_MOUNT:
+        case SNAPSHOT_ROOT_SOURCE:
         case SNAPSHOT_FILE_REFERENCE:
         case SNAPSHOT_DESCRIPTOR: break;
         default: pos += length; continue; // includes all page runs and cold blobs
@@ -329,6 +339,24 @@ SnapshotInventory *snapshot_inventory(const SnapshotSource *source) {
     if (ok) return inv;
     snapshot_inventory_free(inv);
     return NULL;
+}
+
+int snapshot_root_pack(const SnapshotInventory *inventory, char sha256[65], int *read_only) {
+    const char lower[] = "tmpfs:/,imagefs:";
+    for (unsigned i = 0; i < inventory->count; ++i) {
+        const SnapshotMount *mount = &inventory->mounts[i];
+        if (strcmp(mount->prefix, "/")) continue;
+        const char *id = mount->fs.identity;
+        int image = !strcmp(mount->fs.kind, "imagefs");
+        if (!image && !(!strcmp(mount->fs.kind, "overlay") && !strncmp(id, lower, sizeof(lower) - 1))) return 0;
+        if (!image) id += sizeof(lower) - 1;
+        if (mount->fs.pack != KERNEL_PACK_SHA256 && mount->fs.pack != KERNEL_PACK_PINNED_SHA256) return 0;
+        if (strlen(id) != 64 || strspn(id, "0123456789abcdef") != 64) return 0;
+        memcpy(sha256, id, 65);
+        *read_only = image;
+        return 1;
+    }
+    return 0;
 }
 
 int snapshot_internal_fs(const char *kind) {

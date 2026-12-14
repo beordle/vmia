@@ -463,6 +463,7 @@ static int source_describe_file(void *instance, const GuestFdResource *resource,
 static int source_snapshot(void *instance, KernelFsSnapshot *out) {
     KernelImageFs *fs = instance;
     strcpy(out->kind, "imagefs");
+    if (fs->source_url) snprintf(out->source, sizeof(out->source), "%s", fs->source_url);
     int index_only = !fs->source.bytes && fs->size > (16u << 20) && fs->bytes;
     out->pack = index_only ? KERNEL_PACK_INDEX :
                 fs->source.bytes && fs->pinned ? KERNEL_PACK_PINNED_SHA256 : KERNEL_PACK_SHA256;

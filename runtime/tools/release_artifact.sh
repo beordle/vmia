@@ -24,6 +24,7 @@ out=$(CDPATH= cd -- "$3" && pwd)
 commit=$(git -C "$root" rev-parse --verify HEAD)
 export EXTRA_CFLAGS="${EXTRA_CFLAGS:-} -DVMIA_BUILD_VERSION=\"$version\" -DVMIA_BUILD_COMMIT=\"$commit\""
 
+cross=0
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 name=vmia-$target
@@ -38,7 +39,14 @@ case "$target" in
         cp -p "$build/vmia" "$stage/"
         ;;
     macos-arm64)
-        sh "$tools/build_macos.sh" "$build"
+        # On a Mac, with Xcode; elsewhere cross-built with zig, without Cocoa and Metal, and signed
+        # with rcodesign (refactor/51-release.md): compiled only until it is run on a Mac.
+        if [ "$(uname -s)" = Darwin ]; then
+            sh "$tools/build_macos.sh" "$build"
+        else
+            cross=1
+            sh "$tools/build_macos_cross.sh" "$build"
+        fi
         cp -p "$build/vmia" "$stage/"
         cp -pR "$build/ELFRuntimeWorker.app" "$stage/"
         ;;
@@ -79,7 +87,11 @@ sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.gi
     printf '# VMIA Quick Start\n\nVMIA Alpha `%s` for `%s`.\n\n' "$version" "$target"
     case "$target" in
         linux-x86_64|macos-arm64)
-            printf '%s\n\n' 'The Alpha release checks ELF execution, checkpoint and restore on this host.'
+            if [ "$cross" = 1 ]; then
+                printf '%s\n\n' 'This build was cross-compiled on Linux and signed ad hoc there. The project has not run it on a Mac yet: it is compiled only. It has no window (`--gui` takes only `--gui=headless`) and no GPU (`--gpu`). If macOS refuses to open it, run `xattr -dr com.apple.quarantine .` once in this directory.'
+            else
+                printf '%s\n\n' 'The Alpha release checks ELF execution, checkpoint and restore on this host.'
+            fi
             if [ "$target" = macos-arm64 ]; then
                 printf '%s\n\n' 'Keep `ELFRuntimeWorker.app` beside `vmia`.'
             fi

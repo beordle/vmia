@@ -84,6 +84,9 @@ jobs:
               probe --platform linux-worker-x86_64 --worker "$RUNNER_TEMP/linux-worker/vmia"
               python tests/elf-runtime/baseline_probe.py linux-snapshots \
                 --worker "$RUNNER_TEMP/linux-worker/vmia" --out "$out"
+              # The WebAssembly cell: vmia.wasm in Node on this runner, the same x86-64 fixtures.
+              sh runtime/tools/build_wasm.sh "$RUNNER_TEMP/wasm"
+              probe --platform wasm-node-x86_64 --worker "$RUNNER_TEMP/wasm/vmia.wasm"
               ;;
             linux-native-aarch64)
               probe --platform "$LANE"
@@ -101,7 +104,10 @@ jobs:
               fi
               ;;
             windows-x64)
-              probe --platform "$LANE" --worker "$binaries/windows-x64/vmia.exe"
+              # The runner is a service (Session 0), where vmia.exe cannot make its AppContainer
+              # ("launch worker (0xcb)" on every probe): the engine-test build, as suites.yml's
+              # smoke test, without the AppContainer boundary probe.
+              probe --platform "$LANE" --worker "$binaries/windows-x64/vmia-engine-test.exe" --engine-test
               ;;
             windows-arm64)
               probe --platform "$LANE" --worker "$binaries/windows-arm64/vmia-arm64.exe"

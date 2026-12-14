@@ -295,13 +295,13 @@ static void *instance_display_run(void *context) {
     return NULL;
 }
 
-int darwin_display_viewer(const char *control_path) {
+int darwin_display_viewer(const char *control_path, const char *dump_png) {
     int control = darwin_instance_control_socket(control_path, 0);
     if (control < 0) {
         fprintf(stderr, "vmia: connect to instance display %s: %s\n", control_path, strerror(errno));
         return 1;
     }
-    CocoaDisplay *display = cocoa_display_create();
+    CocoaDisplay *display = cocoa_display_create(dump_png);
     if (!display) {
         close(control);
         fputs("vmia: create instance display failed\n", stderr);

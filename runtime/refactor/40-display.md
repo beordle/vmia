@@ -711,7 +711,7 @@ SwiftUI 的 AttributeGraph 扩容会先用 `mmap` 分配四倍大小的新区域
 黑边点击、屏内点击、左滑和右滑。`ios_hid.m` 检查两次滑动的每个位置和松开坐标。
 
 完整桌面另在安装了 iOS 26.1 的 Apple Silicon Mac 上验收。使用独立测试实例、
-只读 RuntimeRoot 和可写测试数据，给查看器设置 `VMIA_GUI_DUMP_PNG`，保留
+只读 RuntimeRoot 和可写测试数据，`vmia run` 加 `--debug gui-dump-png=FILE`（交给查看器），保留
 SpringBoard 与 backboardd 日志。下列坐标对应 1280×720 查看器居中显示
 1179×2556 竖屏和默认英文图标布局。若布局不同，先在截图里确认点击位置。
 `control` 指向此实例 `vmia display` 进程的控制套接字，`vm` 为构建出的 vmia 路径。
@@ -788,7 +788,7 @@ python3 tests/elf-runtime/ios_navigation.py settings.png general.png back.png ge
 只检查触控时运行下列命令。它不启动 launchd、SpringBoard 或设置，也不验证应用响应。
 
 ```sh
-VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$vm" --hid-only
+python3 tests/elf-runtime/ios_framebuffer.py "$vm" --hid-only
 ```
 
 检查 I 在两种布局中核对客体收到的按下、滑动和抬起。`--hid-only` 使用设置页对应的

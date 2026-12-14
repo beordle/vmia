@@ -487,6 +487,10 @@ cases that need root (a large share of LTP).
 - Cases run in parallel, `--jobs` defaulting to the CPU count, each in its own scratch directory.
   `exclusive` cases run alone after the others. Cells run one after another.
 - `--repeat N` reruns and records each attempt; `flaky` entries (section 5) are judged on all.
+- A `regression` runs again alone, up to twice: one that then passes is `flaky-unregistered` (an
+  error, labelled as a flake) or, when `tests/flaky/known.txt` registers it for the cell with a
+  signature its failed logs match, `flaky-registered` (not an error, reported). The failed
+  attempts' logs are kept as `NAME.attemptN.txt`; `runtime/refactor/50-flaky.md`.
 
 ### Result JSON
 
@@ -522,8 +526,9 @@ One file per suite and cell, `work/external/results/<suite>/<cell>.json`:
 ```
 
 `verdict` is one of `pass`, `expected-fail`, `flaky`, `skipped`, `invalid`, `regression` (a valid
-case that does not pass and is not listed), `unexpected-pass` (listed `fail` but passed). The last
-two make the run fail. Logs (both streams, first 64 KiB of each) are kept for every case that is not
+case that does not pass and is not listed), `unexpected-pass` (listed `fail` but passed),
+`flaky-unregistered` and `flaky-registered` (a regression that passed when run again alone, above).
+`regression`, `unexpected-pass` and `flaky-unregistered` make the run fail. Logs (both streams, first 64 KiB of each) are kept for every case that is not
 a `pass`.
 
 ## 5. Expectations

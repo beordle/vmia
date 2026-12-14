@@ -1686,6 +1686,7 @@ static KernelFsLayer open_pack(const char *path) {
         char err[256] = {0};
         if (snapshot_http_imagefs_open(&worker.http_image, path, err, sizeof(err)))
             fail_setting("--root", err[0] ? err : "cannot open remote rootfs pack");
+        worker.http_image.image.source_url = worker.spec->root_source;
         return (KernelFsLayer){kernel_indexfs_ops_of(&worker.http_image.image.index),
                                &worker.http_image.image.index,
                                kernel_imagefs_root(&worker.http_image.image)};
@@ -1704,6 +1705,7 @@ static KernelFsLayer open_pack(const char *path) {
         worker.image.has_snapshot_identity = 1;
     }
     worker.image.host_file = worker.pack;
+    worker.image.source_url = worker.spec->root_source;
     return (KernelFsLayer){kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)};
 }
 
@@ -2747,10 +2749,10 @@ const DebugOptionInfo linux_worker_debug_options[] = {
 const DebugOptionInfo *const instance_debug_options[] = {
 #if defined(__aarch64__)
     aarch64_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_syscall_filter_debug_options,
-    host_file_debug_options, linux_worker_debug_options, window_debug_options, NULL,
+    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options, NULL,
 #else
     x86_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
-    host_file_debug_options,  linux_worker_debug_options, window_debug_options, NULL,
+    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options, NULL,
 #endif
 };
 

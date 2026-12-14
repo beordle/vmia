@@ -5,14 +5,21 @@
 // that make the page cross-origin isolated (COOP and COEP), which SharedArrayBuffer needs; the page
 // works without them too (--no-isolation shows it).
 //
-//   node runtime/embed/web/serve.mjs DIR [--port PORT] [--host HOST] [--no-isolation]
+//   node runtime/embed/web/serve.mjs DIR [--port PORT] [--host HOST] [--no-isolation] [--shared DIR]
 //
 // Listens on 127.0.0.1:8080 by default. Only for development: it serves every file below DIR.
+// /s is the shared sessions of the page's Share link (cloudflare/snapshots.mjs, the Worker's own
+// code), kept in --shared DIR (default: a new directory under the system's temporary one).
 import {createServer} from 'node:http';
 import {createConnection} from 'node:net';
 import {createHash} from 'node:crypto';
-import {createReadStream, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync} from 'node:fs';
+import {createReadStream, createWriteStream, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync,
+        writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {basename, extname, join, resolve, sep} from 'node:path';
+import {Readable} from 'node:stream';
+import {pipeline} from 'node:stream/promises';
+import {handleSnapshots} from './cloudflare/snapshots.mjs';
 
 const types = {
   '.html': 'text/html; charset=utf-8',
@@ -22,17 +29,20 @@ const types = {
   '.wasm': 'application/wasm',
   '.json': 'application/json',
   '.txt': 'text/plain; charset=utf-8',
+  '.sh': 'text/plain; charset=utf-8',
+  '.ps1': 'text/plain; charset=utf-8',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
 };
 
-const usage = 'usage: node serve.mjs DIR [--port PORT] [--host HOST] [--cos DIR] [--no-isolation]';
+const usage = 'usage: node serve.mjs DIR [--port PORT] [--host HOST] [--cos DIR] [--shared DIR] [--no-isolation]';
 const args = process.argv.slice(2);
-let root = null, cosDir = null, port = 8080, host = '127.0.0.1', isolation = true;
+let root = null, cosDir = null, sharedDir = null, port = 8080, host = '127.0.0.1', isolation = true;
 while (args.length) {
   const word = args.shift();
   if (word === '--port') port = Number(args.shift());
+  else if (word === '--shared') sharedDir = resolve(args.shift());
   else if (word === '--host') host = args.shift();
   else if (word === '--cos') cosDir = resolve(args.shift());
   else if (word === '--no-isolation') isolation = false;
@@ -44,6 +54,59 @@ if (!root || !Number.isInteger(port) || !host) {
   process.exit(2);
 }
 if (!cosDir) cosDir = join(root, 'cos');
+if (!sharedDir) {
+  // A directory of its own, gone when the server stops.
+  sharedDir = mkdtempSync(join(tmpdir(), 'vmia-shared-'));
+  const made = sharedDir;
+  process.on('exit', () => rmSync(made, {recursive: true, force: true}));
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => process.exit(0));
+}
+mkdirSync(sharedDir, {recursive: true});
+
+// The shared sessions' store: R2's methods (put, head, get with a range, delete) over a directory,
+// one file and its metadata (NAME.json) a key.
+class DirectoryStore {
+  constructor(dir) { this.dir = dir; }
+  #file(key) { return join(this.dir, key.replace(/\//g, '_')); }
+  async put(key, body, {customMetadata = {}} = {}) {
+    const file = this.#file(key);
+    const hash = createHash('sha256');
+    let size = 0;
+    const counted = Readable.fromWeb(body).on('data', chunk => { hash.update(chunk); size += chunk.length; });
+    await pipeline(counted, createWriteStream(file));
+    writeFileSync(`${file}.json`, JSON.stringify({customMetadata, size, httpEtag: `"${hash.digest('hex').slice(0, 32)}"`}));
+  }
+  async head(key) {
+    try { return JSON.parse(readFileSync(`${this.#file(key)}.json`, 'utf8')); } catch { return null; }
+  }
+  async get(key, {range} = {}) {
+    const object = await this.head(key);
+    if (!object) return null;
+    const options = range ? {start: range.offset, end: range.offset + range.length - 1} : {};
+    return {...object, body: object.size ? Readable.toWeb(createReadStream(this.#file(key), options)) : null};
+  }
+  async delete(key) {
+    rmSync(this.#file(key), {force: true});
+    rmSync(`${this.#file(key)}.json`, {force: true});
+  }
+}
+const sharedStore = new DirectoryStore(sharedDir);
+
+// A Node request as a fetch Request to handleSnapshots, its Response written back.
+const serveShared = async (request, response, headers) => {
+  const init = {method: request.method, headers: request.headers};
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    init.body = Readable.toWeb(request);
+    init.duplex = 'half';
+  }
+  const origin = `http://${request.headers.host}`;
+  const answer = await handleSnapshots(new Request(new URL(request.url, origin), init), sharedStore,
+                                       {ip: request.socket.remoteAddress});
+  const merged = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
+  response.writeHead(answer.status, {...merged, ...Object.fromEntries(answer.headers)});
+  if (!answer.body || request.method === 'HEAD') return response.end();
+  await pipeline(Readable.fromWeb(answer.body), response);
+};
 
 const etagOf = (file, size, mtimeMs) => {
   if (size <= 16 * 1024 * 1024) {
@@ -127,6 +190,14 @@ const server = createServer((request, response) => {
     path = decodeURIComponent(new URL(request.url, 'http://host').pathname);
   } catch {
     return fail(400, 'bad path');
+  }
+
+  if (path === '/s' || path.startsWith('/s/')) {
+    serveShared(request, response, headers).catch(error => {
+      if (!response.headersSent) fail(500, error.message);
+      else response.destroy();
+    });
+    return;
   }
 
   // Batch dedup probe: POST /api/blobs/have { keys: [...] } -> { have: [true, false, ...] }.
@@ -409,5 +480,5 @@ server.on('upgrade', (request, socket) => {
 
 server.listen(port, host, () => {
   const {port: bound} = server.address();
-  process.stdout.write(`vmia: serving ${root} (cos: ${cosDir}) at http://${host}:${bound}/${isolation ? '' : ' (not cross-origin isolated)'}\n`);
+  process.stdout.write(`vmia: serving ${root} (cos: ${cosDir}, shared: ${sharedDir}) at http://${host}:${bound}/${isolation ? '' : ' (not cross-origin isolated)'}\n`);
 });

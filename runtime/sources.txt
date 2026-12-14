@@ -781,6 +781,7 @@ target gles-unit-tests: host-gles-core
 target vulkan-unit-tests: host-vulkan-core
 target guest-vulkan: guest-vulkan
 target guest-vmia: guest-vmia
+target guest-examples: guest-examples
 target win32-media-tests: gpu-gles-native gpu-win32
 
 [host-gles-core]
@@ -794,6 +795,11 @@ guest/vulkan/vk_icd.c
 
 [guest-vmia]
 guest/ctl/vmia.c
+
+# The browser page's example programs (refactor/39-terminals.md, section 6.6): guest programs that
+# tools/build_web.sh builds static for x86-64 and AArch64, one program a unit.
+[guest-examples]
+guest/examples/hello.c
 
 [gpu-gles-native]
 host/gles/host_gles.c
@@ -986,6 +992,7 @@ cli/trace.c
 cli/preflight.c
 cli/install.c
 cli/oci.c
+cli/restore_root.c
 
 # The command line of an embedded `vmia` (vmia.wasm): entry points an embedder calls, not main.
 [cli-embed]
@@ -1136,6 +1143,12 @@ guest/darwin/VMIASimHID/VMIASimHID.m
 
 [display-cocoa]
 display/display_cocoa.m
+
+# What display-cocoa and darwin-metal define, for a macOS vmia linked without them: the release
+# archive cross-built on Linux with zig (tools/build_macos_cross.sh), which has no SDK for
+# Objective-C. No window and no Metal device; vmia refuses --gui and --gpu (refactor/51-release.md).
+[darwin-objc-absent]
+host/darwin/objc_absent.c
 
 # Separate iOS Simulator executable, built beside vmia with the iphonesimulator SDK.
 [ios-surface-remote]

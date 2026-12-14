@@ -258,6 +258,109 @@ async function pushBackSnapshot(targetUrl) {
   }
 }
 
+// Save (page.mjs): a live snapshot of the instance, as `vmia snapshot` writes one natively, handed
+// to the page as a Blob made from the module's memory a part at a time (Vmia.snapshotBlob), which
+// the page downloads. With `stop` the guest is not run again: the page ends this worker once it has
+// the Blob (`vmia snapshot --exit`). When none can be taken, core's reason, and the guest runs on.
+async function saveSnapshot(stop) {
+  if (!vmia) return;
+  try {
+    const began = performance.now();
+    const blob = await vmia.snapshotAsync('rootfs', {blob: true});
+    if (!blob || !blob.size) {
+      postMessage({type: 'error', text: `vmia: no snapshot: ${vmia.snapshotError}`, save: true});
+      return;
+    }
+    if (stop) stopped = true;
+    postMessage({type: 'saved', blob, size: blob.size, ms: performance.now() - began, stop: Boolean(stop)});
+  } catch (error) {
+    postMessage({type: 'error', text: `vmia: save failed: ${error.message}`, save: true});
+  }
+}
+let stopped = false; // saved with `stop`: the page ends this worker
+
+// Load (page.mjs): `vmia restore` of a snapshot file the reader picked, with the page's root file
+// system and its terminal. The file is read as the restore asks for it (FileReaderSync, where a
+// worker has it: every browser of today), not copied whole into JavaScript first; the restore is
+// eager, so that nothing is read of it once the guest runs. The root is matched as core matches it
+// (a pack by its SHA-256, refactor/11-snapshot.md "跨主机迁移"); a snapshot whose root was another
+// kind (a host directory) is tried again with `--remap /`, its files then found by path in the
+// page's pack, and the page says so. A restore that fails says core's reason.
+function fileSource(file) {
+  if (typeof FileReaderSync === 'function') {
+    const reader = new FileReaderSync();
+    return (offset, length, into) => {
+      const at = Number(offset);
+      if (at < 0 || at + length > file.size) return -5; // -EIO
+      into.set(new Uint8Array(reader.readAsArrayBuffer(file.slice(at, at + length))));
+      return 0;
+    };
+  }
+  return null;
+}
+
+async function loadSnapshot(data, wasm, output, settings) {
+  const file = data.load;
+  const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+  if (new TextDecoder().decode(head.subarray(0, 4)) !== 'VMIA')
+    throw new Error(`${data.loadName || 'the file'} is not a vmia snapshot`);
+  postMessage({type: 'status', text: `Loading ${data.loadName} (${(file.size / 1048576).toFixed(1)} MiB)…`});
+  const response = await fetch(new URL(data.rootfsUrl || 'rootfs.pack', import.meta.url));
+  if (!response.ok) throw new Error(`rootfs.pack: ${response.status} ${response.statusText}`);
+  const pack = new Uint8Array(await response.arrayBuffer());
+  let read = fileSource(file);
+  if (!read) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    read = (offset, length, into) => {
+      const at = Number(offset);
+      if (at < 0 || at + length > bytes.length) return -5;
+      into.set(bytes.subarray(at, at + length));
+      return 0;
+    };
+  }
+  let said = '';
+  const attempt = async remap => {
+    said = '';
+    const errors = new TextDecoder();
+    const instance = await Vmia.load(wasm, {...output, stderr: bytes => {
+      said += errors.decode(bytes, {stream: true});
+      output.stderr(bytes);
+    }});
+    instance.image('rootfs', pack);
+    instance.snapshotSource(file.size, read);
+    const args = ['restore', ...settings, '--root', 'rootfs', ...(remap ? ['--remap', '/'] : []), 'file.vmia-snap'];
+    let restored = false;
+    const began = performance.now();
+    const running = instance.run(args, {terminal: data.size, onStep: () => {
+      if (!restored) {
+        restored = true;
+        vmia = instance;
+        for (const message of early.splice(0)) if (message.type !== 'resize') apply(message);
+        // A terminal (a shell saved with its pseudo-terminal) takes the page's size; a program saved
+        // with pipes has none, and the page then echoes and ends lines itself.
+        const terminal = instance.resize(data.size.cols, data.size.rows) === 0;
+        postMessage({type: 'ready', restored: true, terminal, text: `Loaded ${data.loadName} ` +
+          `(${(file.size / 1048576).toFixed(1)} MiB, restored in ${(performance.now() - began).toFixed(0)} ms` +
+          `${remap ? ', its root remapped to the page\'s rootfs.pack' : ''})`});
+      }
+      return stopped;
+    }});
+    const status = await running;
+    return {restored, status};
+  };
+  let result = await attempt(false);
+  if (!result.restored && /restore failed/.test(said) && /(^|\s)\/( |:|$)|kind|identity|remap/.test(said)) {
+    postMessage({type: 'output', bytes: new TextEncoder().encode('\r\nvmia: trying again with --remap /\r\n')});
+    result = await attempt(true);
+  }
+  if (!result.restored) {
+    const reason = said.split('\n').filter(line => line.trim()).pop() || `vmia restore exited with ${result.status}`;
+    postMessage({type: 'error', text: reason.startsWith('vmia') ? reason : `vmia: ${reason}`, load: true});
+    return;
+  }
+  if (!stopped) postMessage({type: 'exit', status: result.status});
+}
+
 onmessage = async ({data}) => {
   if (data.type === 'canvas') { // the page's new canvas, for follow
     canvasWanted?.(data.canvas);
@@ -277,8 +380,8 @@ onmessage = async ({data}) => {
     // The pack comes while vmia.wasm is compiled and the code made ahead of time is taken.
     const rootfsPath = data.rootfsUrl || 'rootfs.pack';
     const useLazyRoot = Boolean(data.restore || data.lazyRoot === '1' || data.lazyRoot === true) && data.lazyRoot !== 'off';
-    const pack = useLazyRoot ? null : fetchPack(rootfsPath, 'the root file system');
-    const manifest = aot.enabled && !data.restore ? fetchJson('rootfs.aot.json').catch(() => null) : null;
+    const pack = useLazyRoot || data.load ? null : fetchPack(rootfsPath, 'the root file system');
+    const manifest = aot.enabled && !data.restore && !data.load ? fetchJson('rootfs.aot.json').catch(() => null) : null;
     const canMt = typeof SharedArrayBuffer !== 'undefined' &&
       (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated);
     const wasm = canMt
@@ -314,6 +417,7 @@ onmessage = async ({data}) => {
     const gpu = !data.gpu ? ['--no-gpu'] : data.gpu === 'auto' ? [] : ['--gpu'];
     const audio = data.audio ? ['--audio'] : [];
     if (data.gui) return await startDesktop(wasm, pack, output, data, [...gpu, ...audio]);
+    if (data.load) return await loadSnapshot(data, wasm, output, [...egressOf(data), ...sourceOf(data)]);
     let gpuBackend = '';
     let overlayScreen = null;
     if (data.canvas) overlayScreen = screen = await createScreen(data.canvas, data.prefer);
@@ -448,14 +552,14 @@ onmessage = async ({data}) => {
       return;
     }
     if (Array.isArray(data.command) && data.command.length) {
-      const args = ['run', ...gpu, ...audio, ...egressOf(data), ...(aot.enabled ? [] : ['--debug', 'aot=off']),
+      const args = ['run', ...gpu, ...audio, ...egressOf(data), ...sourceOf(data), ...(aot.enabled ? [] : ['--debug', 'aot=off']),
                     '-w', '/root', 'rootfs', ...data.command];
       const running = vmia.run(args, {stdin: true});
       postMessage({type: 'ready', text: `Running ${data.command[0]}${gpuBackend}`});
       postMessage({type: 'exit', status: await running});
       return;
     }
-    const args = ['run', ...guiOverlayArgs, ...gpu, ...audio, ...egressOf(data),
+    const args = ['run', ...guiOverlayArgs, ...gpu, ...audio, ...egressOf(data), ...sourceOf(data),
                   ...(aot.enabled ? [] : ['--debug', 'aot=off']), '-w', '/root',
                   'rootfs', '/bin/sh', '-l'];
     trail('starting the shell');
@@ -469,7 +573,7 @@ onmessage = async ({data}) => {
       (aot.enabled ? '' : ', every block in the interpreter')});
     postMessage({type: 'exit', status: await running});
   } catch (error) {
-    postMessage({type: 'error', text: `vmia: ${error.message}`});
+    postMessage({type: 'error', text: `vmia: ${error.message}`, load: Boolean(data.load)});
   }
 };
 
@@ -505,6 +609,10 @@ async function takeRoot(pack) {
 
 // The guest's network (refactor/40-wisp.md): `--egress` the page's relay and its --dns, or none.
 const egressOf = data => (data.wisp ? ['--egress', data.wisp, ...(data.dns ? ['--dns', data.dns] : [])] : []);
+// Where the page's rootfs.pack is published (page.mjs): a snapshot records it with the pack's
+// digest, and a native `vmia restore` without --root fetches the pack from there once
+// (refactor/11-snapshot.md, "根从哪里来").
+const sourceOf = data => (data.rootSource ? ['--root-source', data.rootSource] : []);
 const networkOf = data => (data.wisp ? `, network through ${new URL(data.wisp).host}` : ', no network');
 
 // The desktop: the guest's windows on the page's canvas, the page's input to them.
@@ -713,6 +821,10 @@ function apply(message) {
   }
   if (message.type === 'push_back') {
     pushBackSnapshot(message.url);
+    return;
+  }
+  if (message.type === 'save') {
+    saveSnapshot(message.stop);
     return;
   }
   if (message.type === 'lose-screen') { // for the test only: page.mjs's vmiaLoseScreen

@@ -42,7 +42,7 @@
 | `e347ec26` | Workloop / Syscall 530 | 在 `darwin_workqueue.c` / `darwin_syscall.c` 实现 `kqueue_workloop_ctl`（syscall `530`，`KQWL_CTL_ALLOC` / `KQWL_CTL_DESTROY`） | 根治 `WindowServer` 因 `-ENOSYS` 回退到 `_dispatch_workloop_activate_simulator_fallback` 而在第 5 分钟必现的 `_dispatch_source_invoke + 1980` `SIGSEGV (fault_addr=0x2c)`（已验证持续运行 10+ 分钟零崩溃） |
 | `ac19eedd` | Workqueue 并发事件校验 | `darwin_workqueue.c` 的 `spawn_worker` 在 `mmap`/`mprotect` 释放 `abi_lock` 后重新校验 `event->dispatching`/`filter`/`ident`/`workloop`，若已被并发 `EV_DELETE` 清除则中止派生 | 根治 `opendirectoryd` 在 `_dispatch_kevent_merge + 32` 收到被清零 kevent 导致的 `SIGSEGV (fault_addr=0)` |
 | `b345c2e6` | Darwin 进程级凭据模型 | 1) `fixed_native.c` 的合成 `KernelTask holder`（`fixed_native_poll_mach_locked` / `relay_memory_pressure` / `fixed_native_ingest_mach`）及 `darwin_workqueue.c` `spawn_worker` 继承进程真实 `cred`；2) `darwin_syscall.c` 在 Darwin `setuid`/`setgid`/`setreuid`/`setregid`/`setgroups`/`initgroups` 成功后全进程广播 `p_ucred` | 根治非 root 守护进程（如 UID 282 的 `trustd`）由 Mach 回调派生的 workqueue worker 以 UID 0（root）运行、创建 UID 0 `0700` 目录导致主线程 SQLite dotlock `mkdir` 永久 `-EACCES` 死循环阻塞 `MobileInstallationHelperService → appinstalld → lsd → loginwindow` 整条链 |
-| `2579c8f6` | Mach 无发送者通知 / Workqueue | 1) `channel.c` 维护 O(1) 无锁 `send_count`/`make_send_count`，在 `darwin_syscall.c` 实现 `MACH_NOTIFY_NO_SENDERS`（ID `70`）；2) `DarwinWorkqueue.events` 扩至 `8192`、`DARWIN_WORKQ_WORKLOOPS_MAX` 扩至 `1024`；3) 增加 `VMIA_DIAG_DIR` 门控的 `rpc-errors.log` 诊断日志 | 根治 `opendirectoryd` 在 `EV=2048` 撞 `BUG IN LIBDISPATCH: Unexpected error from kevent` 崩溃 |
+| `2579c8f6` | Mach 无发送者通知 / Workqueue | 1) `channel.c` 维护 O(1) 无锁 `send_count`/`make_send_count`，在 `darwin_syscall.c` 实现 `MACH_NOTIFY_NO_SENDERS`（ID `70`）；2) `DarwinWorkqueue.events` 扩至 `8192`、`DARWIN_WORKQ_WORKLOOPS_MAX` 扩至 `1024`；3) 增加 `VMIA_DIAG_DIR` 门控的 `rpc-errors.log` 诊断日志（今天是 `--debug darwin-diag-dir=DIR`） | 根治 `opendirectoryd` 在 `EV=2048` 撞 `BUG IN LIBDISPATCH: Unexpected error from kevent` 崩溃 |
 | `d48a694f` | FD 表并发安全 | `files.c`（`descriptions_with` / `kernel_files_fork_prepare` / `kernel_files_after_fork`）与 `darwin_guest.c`（`prepare_fork_poll_descriptions`）改用 `guest_fd_acquire` + 可扩容数组 + `guest_file_release`，消除无锁遍历期间并发 `open`/`close` 导致的空指针解引用、越界写与 UAF | 根治多线程 `launchd` 在 `posix_spawn(244)` 期间触发 `kernel_files_fork_prepare + 100` 宿主 `SIGSEGV (fault_addr=0x18)` |
 | `815e8f2b` | ARM64 影子翻译 | `shadow_emit.c` 在 `darwin_syscalls` 下放行 Apple Silicon EL0 常用系统寄存器（`S3_4_C15_C10_6` timebase、`S3_6_C15_C1_5` APRR/TPRO），不改 `decode.c`（保留 Linux CBMC 证明） | 解决合入 `origin/main` 后 `dyld` `mach_absolute_time` 触发 `SIGILL` |
 | `9c8cdc2f` + `be86568a` | 致命信号锁秩序 | `darwin_guest.c` 中 `default_action()` 经 `darwin_guest_on_exit_locked(..., signal_lock_held=1)` 进入退出清理，避免宿主 `kernel_signal_relay`（`kernel_current == NULL` 但已持 `KSYS_LOCK_SIGNAL`）或 guest 线程在 `default_action` 路径重入 `KSYS_LOCK_SIGNAL` 自死锁 | 根治崩溃进程（如 `trustd`）卡死为不释放端口的活僵尸、拖死 `lsd → loginwindow` |
@@ -52,7 +52,7 @@
 | `1021f0dd` | Workqueue 扫描复杂度 | `DarwinWorkqueue` 维护 `event_high_water`，消除 11 处 `8192` 槽（~1MB）全表线性扫描 | 显著降低高频 IPC 守护进程（`diagnosticd`、`opendirectoryd`、`WindowServer`）CPU 占用 |
 | `4c753663` + `0db9606a` | Workloop 事件消费模型 | 1) `consume_event()` 派发 `EVFILT_WORKLOOP`（`NOTE_WL_REQUEST`）后按 XNU 语义清零 `event->pending`，消除无 `EV_ONESHOT`/`EV_CLEAR` 时的无限重复派发；2) `pending_event()` 校验 `dq_state` 守卫位 `0x600000001`（`DISPATCH_QUEUE_ROLE_MASK \| DISPATCH_QUEUE_ENQUEUED`） | 根治 `opendirectoryd` 在高并发下触发 `libdispatch` `_dispatch_root_queue_drain_deferred_wlh.cold.4`（`Invalid wlh state`）BRK 崩溃 |
 | `833599b8` | 翻译缓存 FD 接管边界 | `process.c` 仅在真正打开翻译缓存文件时传递 `ELFRUN_SHADOW_CACHE_READ=1`/`ELFRUN_SHADOW_CACHE_WRITE=1`，`fixed_native.c` 必须校验环境变量才接管 `WORKER_CACHE_READ_FD(10)`/`WORKER_CACHE_WRITE_FD(11)` | 根治未开 `--cache` 时 `darwin_shared_cache_load()` 误劫持分配到宿主 FD 11 的 `vmia-tmpfs` 共享内存（`/apple.shm.notification_center`），在进程退出时 `ftruncate(11, 0)` 引发全机 100+ 守护进程同时 `SIGBUS (notify_check)` 的致命事故 |
-| `bf1826dc` | HID 握手与宿主 GPU 默认隔离 | 1) 补齐 `IOHIDEventService`、`IOCFPlugInTypes`、`'esuc'` 及 MIG `2882` 扁平属性匹配 + `instance_jobs_wake_host_requests`；2) 默认关闭宿主原始 `IOAccelerator` / `IOSurfaceRoot` 直通（仅 `VMIA_DARWIN_HOST_GPU=1` 显式开启） | 打通 `WindowServer` HID 握手，彻底隔离宿主屏幕免受 guest 原始 AGX MMU fault 影响（宿主 `0` 条 `gpuEvent`） |
+| `bf1826dc` | HID 握手与宿主 GPU 默认隔离 | 1) 补齐 `IOHIDEventService`、`IOCFPlugInTypes`、`'esuc'` 及 MIG `2882` 扁平属性匹配 + `instance_jobs_wake_host_requests`；2) 默认关闭宿主原始 `IOAccelerator` / `IOSurfaceRoot` 直通（仅 `VMIA_DARWIN_HOST_GPU=1` 显式开启；今天是 `--debug darwin-host-gpu`） | 打通 `WindowServer` HID 握手，彻底隔离宿主屏幕免受 guest 原始 AGX MMU fault 影响（宿主 `0` 条 `gpuEvent`） |
 | `5fb0be8d` + `804fdc6d` | 跨平台虚拟 Metal GPU 栈 | 1) `runtime/core/gpu/gpu.{h,c}` 跨平台虚拟 GPU 协议与句柄管理（含 256 MB `.metallib`、`MTLFunctionConstantValues` 特化、`MTLVertexDescriptor`、零拷贝共享 `MTLBuffer` 与 `IOSurface` 纹理）；2) `gpu_server.c`/`gpu_proxy.c`/`gpu_metal.m` 将宿主官方 `Metal.framework` 隔离在干净非 `fork` 的 `boot-darwin` 进程中执行（规避 macOS `fork`-without-`exec` 的 `libdispatch` 崩溃），通过 `MAP_SHARED` FD + `newBufferWithBytesNoCopy:` + GPU 硬件 blit 实现真零拷贝；3) `VMIAMetal.bundle` 完整审计对齐 macOS 26 `Metal.framework` 643+ SPI 方法；4) 修 `darwin_guest.c` `map_guest_backing` 匿名共享映射 `-EINVAL` | `WindowServer` + `QuartzCore`（122 MB `default.metallib`）通过 `VMIAMetal.bundle` 完整加载 shader、编译管线并输出实时帧缓冲，全程 **0 宿主 `gpuEvent`** |
 | `4d602edc` | GPU IPC 监听套接字 / Binary Archive | 1) `JOB_GPU_CONNECT` 从嵌套 `SCM_RIGHTS` `socketpair` 改为 supervisor `AF_UNIX` 监听套接字（`/tmp/vmia-gpu-<pid>.sock` + `accept()`），彻底规避高并发下 XNU `unp_gc` / `sorflush` 将在途 Unix socket 标为 `SS_CANTRCVMORE` 导致客户端 `EOF` + 服务端 `SCM_RIGHTS` `EINVAL(22)`；2) `VMIAMetalDevice` 覆写 `newBinaryArchiveWithDescriptor:error:` 与 `newPipelineLibraryWithFilePath:error:` 返回 `nil` | 根治多进程并发连接 GPU 的偶发断连、`RenderBox` `MTLLoader sliceIDForDevice:` `MTLReportFailure` 及 `unable to create index buffer` |
 | `6ae86a27` + `658fa75f` | IOKit `IORegistryEntryID` 匹配与 `_deviceWrapper` | 1) `iokit.{h,c}` + `darwin_syscall.c` 支持 `IORegistryEntryIDMatching()`；2) `VMIAMetalDevice` 从 `IORegistryEntryGetRegistryEntryID` 读取真实 `registryID` 并实现 `-_deviceWrapper` 返回 `self` | 打通 `MTLCopyDeviceForRegistryID()`，根治 `SecurityAgent`（`LUI2UserView` → `AvatarKit` → `VFX`）空指针崩溃，实现 `WindowServer` + `loginwindow` + `SecurityAgent` 全程零崩溃共存 |
@@ -63,7 +63,7 @@
 
 1. **进程态与死锁快照**：
    ```sh
-   VMIA_DIAG_DIR=/tmp/vmia-diag /tmp/vmia-darwin-build-fast/vmia inspect-darwin [COMM_OR_PID]
+   /tmp/vmia-darwin-build-fast/vmia inspect-darwin [--dir /tmp/vmia-diag] [COMM_OR_PID]
    /tmp/vmia-darwin-build-fast/vmia inspect-darwin --crashes
    ```
    每次报告包含全部线程阻塞时长、当前 syscall/Mach MSG ID、调用栈 `BT`、最近 32 条 syscall 飞行记录（`RING[-32..-1]`）、workloop `dq_state` 与队列标签。
@@ -846,7 +846,7 @@ sh tests/core/run.sh
 rm -rf /tmp/vmia-ui5-fresh /tmp/vmia-ui-live.sock
 mkdir -p /tmp/vmia-ui5-fresh /tmp/vmia-diag
 find /tmp/vmia-diag -name 'crash-*.txt' -delete 2>/dev/null || true
-VMIA_DIAG_DIR=/tmp/vmia-diag /tmp/vmia-darwin-build-fast/vmia boot-darwin / \
+/tmp/vmia-darwin-build-fast/vmia boot-darwin / \
   --upper /tmp/vmia-ui5-fresh --control /tmp/vmia-ui-live.sock --unsandboxed &
 sleep 4 && /tmp/vmia-darwin-build-fast/vmia display /tmp/vmia-ui-live.sock
 ```

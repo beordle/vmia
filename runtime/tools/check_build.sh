@@ -20,7 +20,10 @@
 #
 # A  the source layout holds (tools/check_layout.sh: include directions, no host system headers in
 #    core/, abi/, arch/ and engine/, every compilation unit in sources.txt, no committed
-#    executables), and core/ compiles with the host C compiler (Linux)
+#    executables), and core/ compiles with the host C compiler (Linux); and the capability results'
+#    tools pass their unit tests on synthetic reports (tests/results/test_results.py: collection,
+#    the regression diff, the results branch's store and tables; tests/elf-runtime/test_baseline.py;
+#    refactor/49-results.md), with python3, else A says it skipped them
 # B  core/, display/ (but its Windows display, C's), arch/aarch64/, the aarch64 engine and host/darwin/
 #    compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
@@ -30,11 +33,14 @@
 #    and those the Objective-C units it cannot compile define); the iOS
 #    worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios). Build the
-#    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64.
+#    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64. The release's
+#    macOS vmia, without Objective-C, links whole against the framework stubs
+#    (tools/build_macos_cross.sh --no-sign; refactor/51-release.md).
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
-# E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
+# E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler), and the
+#    self-test of the reruns and the registry of known intermittent failures (tests/flaky/selftest.sh)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  read-only IR reuse (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
@@ -45,8 +51,9 @@
 #    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped); and the
 #    by-hand migration between hosts (tests/migrate/hosts.sh) freezes and restores its guests with
 #    this worker on both sides, as a Mac carries them to and from the Rosetta worker.
-#    examples/coding-agent runs checkpoint and TCP post-copy against native Python.
-#    Skipped on other machines.
+#    examples/coding-agent runs checkpoint and TCP post-copy against native Python. install.sh
+#    installs that vmia from a release directory and refuses a tampered one
+#    (tests/release/installer.sh). Skipped on other machines.
 # V  Test the external kernel CPU boundary (offline, no Linux image needed).
 #    vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
@@ -71,13 +78,17 @@
 #    refactor/39-aot.md). With Node 22+ and npm, install the SDK offline
 #    and run a Linux ELF under its single-threaded and threaded modules.
 # H  the browser page (runtime/embed/web/; refactor/39-terminals.md, section 6): tools/build_web.sh
-#    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, driven by Playwright,
+#    makes its static directory from VMIA_TEST_ROOTFS, and headless Chromium, Firefox and WebKit
+#    (each Playwright has; one missing is said, "ENGINE: skipped: ENGINE not installed"), driven by Playwright,
 #    opens a login shell in it, cross-origin isolated and not, types, interrupts, pastes and resizes,
 #    fetches through a Wisp relay (?wisp=) (tests/web/run.sh), and takes a screenshot
 #    (OUT_DIR/H/page.png); a busybox workload runs mostly in the shipped code made ahead of time and
 #    in what the page translated itself, and a second visit fetches and translates nothing again
-#    (refactor/39-aot.md, section 10). Skipped without Node,
-#    VMIA_TEST_ROOTFS, Playwright (PLAYWRIGHT, default: Node's global playwright) or its Chromium.
+#    (refactor/39-aot.md, section 10); Save and Load carry the page's shell and a counter to the
+#    native vmia and back (section 6.5); Share link uploads to the shared sessions' endpoint
+#    (embed/web/cloudflare/snapshots.mjs, its unit test first), the link restores the shell in another
+#    context and natively (section 6.7). Skipped without Node, VMIA_TEST_ROOTFS, Playwright
+#    (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
 # K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
 #    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
 #    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
@@ -116,12 +127,16 @@
 #    warns above 1.25x. Skipped where L is, and when not root (native cases run in a chroot).
 #    Not in the default set: run it with --only P (tests/perf/README.md says why).
 # T  application matrix (tests/apps/apps.py run): real applications from Alpine packages (Go,
-#    Java, sqlite, redis, nginx, pip, apk, PostgreSQL, npm, gcc) each run a workload natively in a
-#    chroot and under the Linux worker; fails when one that passes natively fails under the worker
-#    or answers differently. Needs an x86-64 Linux host, root and the network (Alpine's mirror,
-#    PyPI, npm), and takes about half an hour: in no level, not even --full, and never chosen by
-#    the changes; run it with --only T. APPS_CACHE keeps its rootfs (default ~/.cache/vmia-apps).
-#    tests/apps/README.md says what each workload does.
+#    Java, sqlite, redis, nginx, pip, apk, PostgreSQL, npm, gcc) each run a workload under the
+#    Linux worker, whose RESULT lines are compared with the references made natively
+#    (tests/apps/reference/, for the rootfs of tests/apps/packages.lock); fails, naming them, when
+#    one that has a reference fails under the worker or answers differently. Needs an x86-64 Linux
+#    host and the network (Alpine's mirror for a rootfs not yet built, PyPI and npm for their
+#    workloads), not root: the rootfs is built by apk under the worker. Minutes with the rootfs
+#    cached, about 20 more to build it, up to a workload's time limit when one hangs: in no
+#    level, not even --full, and never chosen by the changes; run it with --only T. APPS_CACHE
+#    keeps its rootfs (default ~/.cache/vmia-apps). tests/apps/README.md says what each workload
+#    does.
 # U  shared Go preemption and stress ELFs (tests/elf-runtime): Linux native reference or the
 #    macOS worker, plus the Windows engine-test build when a CrossOver bottle is configured.
 #    Run with --only U. Needs Go, Zig and Python on supported hosts.
@@ -146,6 +161,11 @@
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
 #              build checks run first, then L, S, N, M, H and U, then R, then P alone; each verdict
 #              line ends with its time
+#
+# A test case that fails (tests/linux, tests/core, tests/arch, the external suites) runs again alone,
+# and one that then passes is a flake: its check fails unless tests/flaky/known.txt registers it.
+# The last lines list the failures, the flakes and the registered flakes that fired, each with a
+# command that reproduces it (tests/flaky/flaky.py report; runtime/refactor/50-flaky.md).
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -162,8 +182,11 @@ scenarios='
 *.md                                -
 runtime/refactor/*                  -
 .github/*                           -
+tests/results/*                     A
+tests/elf-runtime/baseline*.py      A
+tests/elf-runtime/test_baseline.py  A
 tests/elf-runtime/backends.py       U
-tests/elf-runtime/suite.py          U
+tests/elf-runtime/suite.py          EU
 tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/fixtures/hv_fault_range.c I
@@ -302,6 +325,13 @@ tests/release/*wasm_sdk*            V
 tests/release/*distribution.py      V
 tests/release/check_snapshot_refs.py V
 tests/release/verify_archive.py     L
+tests/release/installer.sh          L
+install.sh                          L
+install.ps1                         -
+tests/release/installer.ps1         -
+tests/release/macos_cross.sh        -
+runtime/tools/build_macos_cross.sh  G
+runtime/tools/rcodesign.sh          G
 runtime/tools/collect_notices.py    VH
 runtime/tools/release_notices.txt   VH
 LICENSES/*                          VH
@@ -359,6 +389,7 @@ tests/android/boot_perf.py          I
 tests/android/test_cold_boot.py     I
 tests/android/*                     L
 tests/cli/*                         E
+tests/flaky/*                       ELXU
 tests/arch/*                        X
 tests/windows/*                     WS
 tests/linux/inet_local.c            ILK
@@ -519,12 +550,20 @@ check_A() {
     files="$(find "$runtime/core" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
     # core/fetch includes Mbed TLS through the [fetch] section's include path.
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
-    if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
+    if ! compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
             $(runtime_cflags "$runtime" host-linux fetch); then
-        pass A
-    else
         fail A "core/ does not compile on Linux"
+        return
     fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf '  %s\n' 'tests/results, test_baseline.py: skipped (no python3)'
+    elif ! { python3 "$runtime/../tests/results/test_results.py" &&
+             python3 "$runtime/../tests/elf-runtime/test_baseline.py"; } >"$out/A.results.log" 2>&1; then
+        sed 's/^/  /' "$out/A.results.log" | tail -n 40
+        fail A "capability results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py)"
+        return
+    fi
+    pass A
 }
 
 check_B() {
@@ -619,6 +658,13 @@ cannot assemble $assembly"
         g_failed="$g_failed x86_64-vmia"
     fi
     check_ios "$frameworks" "$@" || g_failed="$g_failed ios-worker"
+    # The release archive's vmia (tools/build_macos_cross.sh): no Objective-C, and the frameworks
+    # linked through the .tbd stubs, so a symbol missing from one fails here. Unsigned: rcodesign
+    # is the release's (refactor/51-release.md).
+    if ! ZIG="$zig" sh "$runtime/tools/build_macos_cross.sh" "$out/G/cross" --no-sign >"$out/G/cross.log" 2>&1; then
+        sed 's/^/    /' "$out/G/cross.log" | tail -n 30
+        g_failed="$g_failed cross-vmia"
+    fi
     if [ -z "$g_failed" ]; then pass G; else fail G "Darwin link:$g_failed"; fi
 }
 
@@ -786,7 +832,7 @@ check_H() {
             skip H "$reason"
             return 0
         fi
-        grep -E '^web: .*(screenshot|aot: workload)' "$out/H.log" | sed 's/^/    /' || :
+        grep -E '^web: [a-z]+: ([0-9]|skipped:)|^web: .*(screenshot|aot: workload)' "$out/H.log" | sed 's/^/    /' || :
         pass H
     else
         sed 's/^/    /' "$out/H.log" | tail -n 30
@@ -796,7 +842,8 @@ check_H() {
 
 check_E() {
     if [ -x "$runtime/../tests/core/run.sh" ] || [ -f "$runtime/../tests/core/run.sh" ]; then
-        if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E" && CC="$cc" sh "$runtime/../tests/cli/run.sh" "$out/E/cli"; then
+        if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E" && CC="$cc" sh "$runtime/../tests/cli/run.sh" "$out/E/cli" &&
+                sh "$runtime/../tests/flaky/selftest.sh" "$out/E/flaky"; then
             pass E
         else
             fail E "core and command line unit tests"
@@ -827,6 +874,24 @@ check_X() {
     fi
 }
 
+# install.sh against a release directory made of L's vmia (refactor/51-release.md): the release
+# workflow runs the same test on its own archives.
+check_installer() {
+    release=$out/L/release
+    rm -rf "$release"
+    mkdir -p "$release/vmia-linux-x86_64"
+    cp "$out/L/vmia" "$release/vmia-linux-x86_64/"
+    "$out/L/vmia" --version >"$release/vmia-linux-x86_64/BUILD-INFO"
+    line=$(cat "$release/vmia-linux-x86_64/BUILD-INFO")
+    tar -C "$release" -czf "$release/vmia-linux-x86_64.tar.gz" vmia-linux-x86_64
+    rm -r "$release/vmia-linux-x86_64"
+    (cd "$release" && sha256sum vmia-linux-x86_64.tar.gz >SHA256SUMS.txt)
+    version=${line#vmia }
+    version=${version%% *}
+    commit=${line##*(}
+    sh "$runtime/../tests/release/installer.sh" "$release" "$version" "${commit%)}"
+}
+
 check_L() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip L "needs an x86-64 Linux host"
@@ -854,6 +919,9 @@ check_L() {
                  >"$out/L.managed.log" 2>&1; then
             tail -n 40 "$out/L.managed.log"
             fail L "managed snapshot handoff"
+        elif ! check_installer >"$out/L.installer.log" 2>&1; then
+            tail -n 20 "$out/L.installer.log"
+            fail L "the one-line installer, install.sh (tests/release/installer.sh)"
         elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
             echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L
@@ -1042,7 +1110,7 @@ check_darwin_gpu_proxy() {
         return "$status"
     }
     # Open two independent streams on the same broker, including a fork child.
-    VMIA_DARWIN_HOST_GPU=0 "$darwin_vm" run --engine shadow --egress deny --root /:ro \
+    "$darwin_vm" run --engine shadow --egress deny --root /:ro \
         /bin/sh -c '"$1" & child=$!; "$1" && wait "$child"' check-gpu "$out/I.gpu-guest" &&
     python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --metal-only &&
     python3 "$runtime/../tests/elf-runtime/ios_framebuffer.py" "$darwin_vm" --remote-metal --icon-first &&
@@ -1591,15 +1659,20 @@ check_P() {
 check_T() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip T "needs an x86-64 Linux host"
-    elif [ "$(id -u)" != 0 ]; then
-        skip T "needs root"
     elif ! command -v python3 >/dev/null 2>&1; then
         skip T "python3 not found"
-    elif ZIG="$zig" python3 "$runtime/../tests/apps/apps.py" run --out "$out/T" \
+    elif ZIG="$zig" python3 -u "$runtime/../tests/apps/apps.py" run --out "$out/T" \
             --cache "${APPS_CACHE:-$HOME/.cache/vmia-apps}" >"$out/T.log" 2>&1; then
+        # Passed: every workload with a reference passed; those not compared are named.
+        grep '^apps: \(pass\|n/a\|not compared\)' "$out/T.log" | sed 's/^/  /' || true
         pass T
     else
-        grep '^apps: ' "$out/T.log" | grep -v ' ok$' | sed 's/^/    /' | tail -n 40
+        # The verdicts, the workloads that failed and why, or why the matrix did not run.
+        if grep -q '^apps: \(pass\|fail\|mismatch\|n/a\):' "$out/T.log"; then
+            grep '^apps: \(pass\|fail\|mismatch\|n/a\|failed\|not compared\)' "$out/T.log" | sed 's/^/    /'
+        else
+            tail -n 20 "$out/T.log" | sed 's/^/    /'
+        fi
         fail T "application matrix ($out/T/matrix.md)"
     fi
 }
@@ -1766,6 +1839,10 @@ run_stage T
 report_stage T
 run_stage U
 report_stage U
+# Every test case that failed an attempt, in any check (tests/flaky/flaky.py report).
+if [ -n "$(find "$out" -name flaky-records.tsv -size +0 2>/dev/null | head -n 1)" ] && command -v python3 >/dev/null 2>&1; then
+    python3 "$runtime/../tests/flaky/flaky.py" report "$out" | grep -v '^flaky: history' || :
+fi
 if [ -n "$failed" ]; then
     printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1

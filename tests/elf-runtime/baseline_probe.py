@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from baseline import atomic_write, record_report, render
 from go_fixtures import GO_ENV, GO_WORKLOADS, fixture_path as go_fixture_path
@@ -52,8 +53,21 @@ TARGETS = {
     'windows-crossover': ('Darwin', 'aarch64', 'x86_64'),
     'windows-x64': ('Windows', 'x86_64', 'x86_64'),
     'windows-arm64': ('Windows', 'aarch64', 'aarch64'),
+    # vmia.wasm in Node, on any host Node runs on (system and machine None: not checked).
+    'wasm-node-x86_64': (None, None, 'x86_64'),
 }
 NATIVE = ('linux-native-x86_64', 'linux-native-aarch64')
+WASM = ('wasm-node-x86_64',)
+NODE_EMBEDDER = REPOSITORY / 'runtime/embed/js/node.mjs'
+# What vmia.wasm in Node cannot run at all, with the reason: recorded as NA (not applicable), never
+# as a failure (refactor/49-results.md). Everything else in the lane runs and passes or fails.
+WASM_NOT_APPLICABLE = {
+    'devices.serial-pty': 'the Node embedder has no host serial ports',
+    'devices.serial-pair': 'the Node embedder has no host serial ports',
+    'devices.serial-usb': 'the Node embedder has no host serial ports',
+    'fd.posix-lock-host-peer': 'no host process shares the guest\'s files: its root is a pack in memory',
+    'isolation.host-boundary': 'the module reaches no host file system, only the packs it is handed',
+}
 SCOPE = REPOSITORY / 'tests/linux/scope.c'
 
 
@@ -387,6 +401,10 @@ def command_for(args, binary, case, options=(), root=None):
     platform = args.platform
     if platform in NATIVE:
         return [binary]
+    if platform in WASM:
+        # The fixture is in the lane's pack (wasm_pack), at /probe/NAME.
+        return [args.node, NODE_EMBEDDER, '--wasm', args.worker, '--image', f'probe={args.wasm_pack}',
+                'run', *options, 'probe', f'/probe/{Path(binary).name}']
     if platform == 'linux-worker-x86_64':
         # The host's own root and the probe's environment, as the native run has them.
         return [args.worker, 'run', '--env-host', '--root', '/', binary]
@@ -415,6 +433,8 @@ def check_directory_cookies(args, binary, case):
         if args.platform.startswith('macos-'):
             shutil.copy2(binary, base / binary.name)
             command = macos_program(args.worker, base / binary.name, '/entries')
+        elif args.platform in WASM:
+            command = [*command_for(args, binary, case), '/entries']  # made by wasm_pack
         else:
             command = [*command_for(args, binary, case), entries]
         expect(run(command, environment=clean_environment(), timeout=case.timeout,
@@ -434,7 +454,7 @@ def check_case(args, name, case, binary):
         check_x86_generated_code(command)
     else:
         environment = clean_environment(**(GO_ENV if name in GO_WORKLOADS else {}))
-        if name in GO_WORKLOADS and args.platform.startswith('windows-'):
+        if name in GO_WORKLOADS and (args.platform.startswith('windows-') or args.platform in WASM):
             command = command_for(args, binary, case, options=[
                 word for key, value in GO_ENV.items() for word in ('-e', f'{key}={value}')])
         if args.platform == 'macos-arm64' and name in ('fd.epoll-eventfd', PIPE_WAKE, 'objects.scm-tmpfs',
@@ -566,7 +586,7 @@ def run_probes(args):
     system, machine, architecture = TARGETS[args.platform]
     actual = host.machine().lower()
     actual = {'arm64': 'aarch64', 'amd64': 'x86_64'}.get(actual, actual)
-    if (host.system(), actual) != (system, machine):
+    if system and (host.system(), actual) != (system, machine):
         raise ValueError(f'{args.platform} requires {system} {machine}')
     if args.platform not in NATIVE and (not args.worker or not args.worker.is_file()):
         raise ValueError(f'{args.platform} requires --worker pointing to its built launcher')
@@ -607,7 +627,9 @@ def run_probes(args):
         cases[HOST_LOCK_PEER] = HOST_LOCK_CONTENTION
     if args.platform in ('linux-worker-x86_64', 'macos-rosetta'):
         cases['process.perf-events'] = PERF_EVENTS
-    if args.platform in (*NATIVE, 'linux-worker-x86_64', 'macos-arm64', 'macos-rosetta'):
+    if args.engine_test and args.platform != 'windows-x64':
+        raise ValueError('--engine-test names the Windows x64 engine-test build (build_windows.sh --engine-test)')
+    if args.platform in (*NATIVE, 'linux-worker-x86_64', 'macos-arm64', 'macos-rosetta', *WASM):
         cases[DIRECTORY_COOKIES] = DIRECTORY
         cases[PIPE_SIGNAL] = PIPE_INTERRUPTION
     if args.platform in (*NATIVE, 'macos-arm64'):
@@ -636,6 +658,15 @@ def run_probes(args):
         return elf_path(args.fixtures, architecture, cases[name])
 
     isolated = args.platform in ('windows-x64', 'windows-arm64')
+    # Recorded, not run: what the lane cannot run, with the reason (NA), and the AppContainer
+    # boundary that the engine-test build does not have (SKIP).
+    unrun = {}
+    if args.platform in WASM:
+        unrun = {name: ('NA', reason) for name, reason in WASM_NOT_APPLICABLE.items()}
+    if args.engine_test:
+        isolated = False
+        unrun['isolation.host-boundary'] = ('SKIP', 'the engine-test build runs without the AppContainer '
+                                            '(the CI runner is a service in Session 0)')
     # The Rosetta worker has its own, smaller syscall surface. Report the unprobed cases as unknown.
     selected = ('loader.static-pie', 'loader.vdso', 'clock.sleep', 'memory.red-zone-x86-64', MMAP_NOREPLACE, 'rewrite.generated-code',
                 'signal.cross-process-thread', 'process.clone-tls-x86-64', DIRECTORY_COOKIES,
@@ -651,6 +682,7 @@ def run_probes(args):
             raise ValueError('--wine-rootfs requires --platform macos-rosetta')
         selected += ('wine.cmd', 'wine.eventlog')
     selected = tuple(dict.fromkeys(args.case or selected))
+    selected = tuple(name for name in selected if name not in unrun)
     if 'wine.wow64-unicode' in selected and not args.wine_locale:
         raise ValueError('wine.wow64-unicode requires --wine-locale with glibc C.utf8 data')
     available = set(cases)
@@ -665,9 +697,40 @@ def run_probes(args):
     if missing:
         raise ValueError(f'missing built ELF fixtures: {", ".join(map(str, sorted(missing)))}')
 
-    results = []
+    results = [{'case': name, 'result': result, 'detail': reason}
+               for name, (result, reason) in unrun.items() if not args.case or name in args.case]
+    for row in results:
+        print(f"{row['result']} {row['case']} {row['detail']}", flush=True)
+    with tempfile.TemporaryDirectory(prefix='baseline-wasm-') as temporary:
+        if args.platform in WASM:
+            args.wasm_pack = wasm_pack(Path(temporary), {binary_for(name) for name in selected if name in cases})
+        run_selected(args, selected, cases, binary_for, crossover, crossover_prefix, results)
+    save_report(args, args.platform, args.platform, results, starting_revision)
+
+
+def wasm_pack(directory, binaries):
+    """The root of the WebAssembly lane: the fixtures in /probe and directory_cookies.c's /entries,
+    packed once (tools/pack_rootfs.py) and handed to every run as the image `probe`."""
+    sys.path.insert(0, str(REPOSITORY / 'runtime/tools'))
+    from pack_rootfs import pack_rootfs
+    root = directory / 'root'
+    (root / 'probe').mkdir(parents=True)
+    (root / 'tmp').mkdir(mode=0o1777)
+    entries = root / 'entries'
+    entries.mkdir()
+    for index in range(400):
+        (entries / (f'{index:03}-' + 'x' * 60)).touch()
+    for binary in binaries:
+        shutil.copy2(binary, root / 'probe' / binary.name)
+    pack = directory / 'probe.pack'
+    pack_rootfs(root, pack, ('.',))
+    return pack
+
+
+def run_selected(args, selected, cases, binary_for, crossover, crossover_prefix, results):
     for name in selected:
         row = {'case': name, 'result': 'PASS'}
+        started = time.monotonic()
         try:
             if name == 'isolation.host-boundary':
                 with tempfile.TemporaryDirectory() as temporary:
@@ -707,9 +770,9 @@ def run_probes(args):
                     check_case(args, name, case, binary)
         except (OSError, AssertionError, subprocess.TimeoutExpired) as error:
             row.update(result='FAIL', detail=str(error))
+        row['seconds'] = round(time.monotonic() - started, 3)
         results.append(row)
         print(f"{row['result']} {name} {row.get('detail', '')}".rstrip(), flush=True)
-    save_report(args, args.platform, args.platform, results, starting_revision)
 
 
 def save_report(args, platform, report_name, results, starting_revision):
@@ -774,7 +837,11 @@ def main():
     probe.add_argument('--go-fixtures', type=lambda p: Path(p).resolve(), help='also run the shared Go workloads')
     probe.add_argument('--out', type=Path, required=True)
     probe.add_argument('--markdown', type=Path)
-    probe.add_argument('--worker', type=lambda p: Path(p).resolve())
+    probe.add_argument('--worker', type=lambda p: Path(p).resolve(),
+                       help='the built launcher; vmia.wasm for wasm-node-x86_64')
+    probe.add_argument('--engine-test', action='store_true',
+                       help='windows-x64: the worker is vmia-engine-test.exe, which has no AppContainer')
+    probe.add_argument('--node', default='node', help='Node 22+ for wasm-node-x86_64 (default: node)')
     probe.add_argument('--wine-home', type=Path, help='prepared Wine home for the WoW64 probe')
     probe.add_argument('--wine-locale', type=Path, help='glibc locale directory containing C.utf8')
     probe.add_argument('--wine-rootfs', type=lambda p: Path(p).resolve(), help='clean Rosetta Alpine image with Wine')

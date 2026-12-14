@@ -279,7 +279,7 @@
 
 在真实硬件上计时（尚未做）。在第 7 步之前的提交（`f0ce8a3`）和之后各构建一次 worker，用 `zig cc -target aarch64-linux-musl -O2 -static tests/perf/calls.c -o calls` 构建 guest 程序：
 
-- Apple Silicon：`sh runtime/build.sh OUT`，然后 `hyperfine --warmup 3 -N 'OUT/elfrun run calls fib' 'OUT/elfrun run calls dispatch' 'OUT/elfrun run calls interp' 'OUT/elfrun run calls unwind'`（`calls` 自己也打印各负载的耗时）；`ELFRUN_SYSCALL_STATS=1` 打出 `indirect_misses`，应与之前相同。分支失配用 Instruments 的 CPU Counters 对比 `BRANCH_INDIR_MISPRED_NONSPEC`、`BRANCH_RET_INDIR_MISPRED_NONSPEC`。
+- Apple Silicon：`sh runtime/build.sh OUT`，然后 `hyperfine --warmup 3 -N 'OUT/elfrun run calls fib' 'OUT/elfrun run calls dispatch' 'OUT/elfrun run calls interp' 'OUT/elfrun run calls unwind'`（`calls` 自己也打印各负载的耗时）；`--debug shadow-stats` 打出 `indirect_misses`，应与之前相同。分支失配用 Instruments 的 CPU Counters 对比 `BRANCH_INDIR_MISPRED_NONSPEC`、`BRANCH_RET_INDIR_MISPRED_NONSPEC`。
 - Windows ARM64：`sh runtime/tools/build_windows.sh OUT --arch aarch64 --zig ZIG`，在 Windows ARM64 上 `hyperfine --warmup 3 -N 'OUT\elfrun-arm64.exe run calls fib'`（其余负载同上），失配用 WPR 的 PMU 源（`wpr -pmcsources` 列出的 `BranchMispredictions`）。
 - 预期（未验证）：`fib`、`unwind`（大量 call/ret）和 `dispatch`、`interp`（间接调用、跳表）获益；`unwind` 的 longjmp 会让环失配，退回查找，不应比之前慢。
 
@@ -616,7 +616,7 @@ x86-64 引擎在第 8–13 步（提交 `d6f06d9..1f755ef`）做了五件事，�
 - **失效**：目标的翻译失效或 bank 退役时，`link` 恢复成 `b hit`，`first` 不变。下一次命中经命中桩，由引擎链接到新的翻译。
 - **跳过**：学不到（目标页可写、超出 B 的范围、源 bank 已退役）时立即跳过；否则累计 `SHADOW_INLINE_MISSES` 次别的目标后跳过。已经越过入口的线程仍会走到 `learn`，引擎发现该点已跳过，什么也不做。
 
-**计数构建**（`EXTRA_CFLAGS=-DAARCH64_SHADOW_COUNTERS=1`，Windows 用 `build_windows.sh --arch aarch64`，macOS 用 `runtime/build.sh`）。翻译代码在线程自己的 `AArch64ThreadState.counts`（`FN_COUNTS`）里计数，每次 3 条指令，用一个在该处空闲的寄存器，不改标志。计数项：RET 经返回环、经内联查找、经 bank 头的少见路径；BR/BLR 命中第一目标、经内联查找、经 bank 头。线程离开翻译代码时，引擎把它的计数加进 `aarch64_shadow_stats`。不论是否计数构建，统计都由引擎格式化成一行（`aarch64_shadow_format_stats`）：macOS 在 `ELFRUN_SYSCALL_STATS=1` 时打印 `elfrun shadow ...`，原有的三行保留，因为测试会解析它们；Windows 在 `--stats` 时打印 `elfrun-win-arm64 stats: ...`。两种构建都计入 `inline_sites`、`inline_misses`、`inline_skips`。
+**计数构建**（`EXTRA_CFLAGS=-DAARCH64_SHADOW_COUNTERS=1`，Windows 用 `build_windows.sh --arch aarch64`，macOS 用 `runtime/build.sh`）。翻译代码在线程自己的 `AArch64ThreadState.counts`（`FN_COUNTS`）里计数，每次 3 条指令，用一个在该处空闲的寄存器，不改标志。计数项：RET 经返回环、经内联查找、经 bank 头的少见路径；BR/BLR 命中第一目标、经内联查找、经 bank 头。线程离开翻译代码时，引擎把它的计数加进 `aarch64_shadow_stats`。不论是否计数构建，统计都由引擎格式化成一行（`aarch64_shadow_format_stats`）：macOS 在 `--debug shadow-stats` 时打印 `vmia fixed_native ...` 等几行，原有的三行保留，因为测试会解析它们；Windows 在 `--stats` 时打印 `elfrun-win-arm64 stats: ...`。两种构建都计入 `inline_sites`、`inline_misses`、`inline_skips`。
 
 **结构性指标**（qemu-aarch64，计数构建，`guest_call_return` 的小规模 `calls.c` 负载，不可写页，第二遍运行）：
 
@@ -645,7 +645,7 @@ x86-64 引擎在第 8–13 步（提交 `d6f06d9..1f755ef`）做了五件事，�
 
 真机计时（尚未做）。用 `zig cc -target aarch64-linux-musl -O2 -static tests/perf/calls.c -o calls` 构建 guest，在第 14 步之前的提交（`25abd7e`）和之后各构建一次 worker：
 
-- Apple Silicon：`sh runtime/build.sh OUT`，然后 `hyperfine --warmup 3 -N 'OUT/elfrun run calls ind-fixed' 'OUT/elfrun run calls dispatch' 'OUT/elfrun run calls interp' 'OUT/elfrun run calls jcc' 'OUT/elfrun run calls fib' 'OUT/elfrun run calls unwind'`。计数用 `EXTRA_CFLAGS=-DAARCH64_SHADOW_COUNTERS=1 sh runtime/build.sh OUT-count`，再运行 `ELFRUN_SYSCALL_STATS=1 OUT-count/elfrun run calls ind-fixed`。
+- Apple Silicon：`sh runtime/build.sh OUT`，然后 `hyperfine --warmup 3 -N 'OUT/elfrun run calls ind-fixed' 'OUT/elfrun run calls dispatch' 'OUT/elfrun run calls interp' 'OUT/elfrun run calls jcc' 'OUT/elfrun run calls fib' 'OUT/elfrun run calls unwind'`。计数用 `EXTRA_CFLAGS=-DAARCH64_SHADOW_COUNTERS=1 sh runtime/build.sh OUT-count`，再运行 `OUT-count/elfrun run --debug shadow-stats calls ind-fixed`。
 - Windows ARM64：`sh runtime/tools/build_windows.sh OUT --arch aarch64 --zig ZIG`，`hyperfine --warmup 3 -N 'OUT\elfrun-arm64.exe run calls ind-fixed'`（其余负载同上）。计数构建是 `EXTRA_CFLAGS=-DAARCH64_SHADOW_COUNTERS=1 sh runtime/tools/build_windows.sh OUT-count --arch aarch64 --zig ZIG`，再运行 `OUT-count\elfrun-arm64.exe run --stats calls ind-fixed`。
 - 预期（未验证）：`ind-fixed` 和经 PLT 的库调用（单一目标的 BR x17）获益最多；`dispatch`、`ind-rotate`、`interp` 的点在 4 次 miss 后跳过，只比原来多一条 NOP，应当持平；`jcc` 只受 TBZ 改动的影响（编译器生成的 TBZ 不多），应当持平；`fib`、`unwind` 不受影响（返回走返回环）。若 `dispatch`、`interp` 变慢，先看 `inline_skips` 是否等于点数。
 

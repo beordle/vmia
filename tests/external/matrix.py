@@ -47,11 +47,16 @@ sys.path.insert(0, str(REPOSITORY / 'tests/elf-runtime'))
 import backends  # noqa: E402
 import bridge as common  # noqa: E402
 import expectations  # noqa: E402
+sys.path.insert(0, str(REPOSITORY / 'tests/flaky'))
+import flaky  # noqa: E402
 
 RESULT_FORMAT = 'vmia-compat-results/1'
 SUMMARY_FORMAT = 'vmia-compat-summary/1'
-VERDICTS = ('pass', 'expected-fail', 'flaky', 'skipped', 'invalid', 'regression', 'unexpected-pass')
-ERRORS = ('regression', 'unexpected-pass')
+# flaky-unregistered and flaky-registered: a regression that passed when it ran again alone
+# (Run.rerun, runtime/refactor/50-flaky.md); tests/flaky/known.txt registers the second.
+VERDICTS = ('pass', 'expected-fail', 'flaky', 'skipped', 'invalid', 'regression', 'unexpected-pass',
+            'flaky-unregistered', 'flaky-registered')
+ERRORS = ('regression', 'unexpected-pass', 'flaky-unregistered')
 HARD_TIMEOUT_MARGIN = 30
 BATCH_SIZE = 64            # cases per batch
 BATCH_ARGUMENTS = 6000     # bytes of case ids per batch
@@ -371,6 +376,8 @@ class Run:
 
     def execute(self):
         exit_status = 0
+        # This run's reruns only (Run.rerun): the work directory is kept between runs.
+        (self.results_dir / self.bridge.name / flaky.RECORDS).unlink(missing_ok=True)
         cells = self.cells()
         for arch in sorted({cell.arch for cell in cells}):
             arch_cells = [cell for cell in cells if cell.arch == arch]
@@ -556,6 +563,9 @@ class Run:
             record = ran.get(case.id) or {'id': case.id, 'family': case.family, 'status': 'not-run'}
             record['native'] = native_status(case)
             record['verdict'] = judge(record['status'], record['native'], entry)
+            if record['verdict'] == 'regression' and record['status'] != 'not-run' and not self.args.update_expectations:
+                self.rerun(backend, stage, out, case, record, cell,
+                           {case.id: native[case.id].get('duration', 0.0)} if case.id in native else {})
             if entry and entry.status != 'pass':
                 record['expectation'] = entry.status
                 if entry.bug:
@@ -566,6 +576,8 @@ class Run:
         if expected and not self.filtered:
             stale = expected.unmatched([case.id for case in all_cases])
         self.write(cell, backend, records, time.monotonic() - started, stale)
+        with open(self.results_dir / self.bridge.name / flaky.RECORDS, 'a') as ran_records:
+            ran_records.write(f'ran\t{self.bridge.name}\t{cell.id}\n')
         journal.close(remove=True)
         problems =[record for record in records if record['verdict'] in ERRORS]
         if self.args.update_expectations:
@@ -575,13 +587,58 @@ class Run:
                                                  every_case=None if self.filtered else [case.id for case in all_cases])
             self.log(f'{cell.id}: {path.relative_to(REPOSITORY)}: {added} entries added, {removed} removed')
             return 0
-        for record in problems[:40]:
+        for record in [record for record in records if record['verdict'] == 'flaky-registered'] + problems[:40]:
             self.log(f'  {record["verdict"]}: {record["id"]} ({record["status"]}) {record.get("signature", "")}')
         if len(problems) > 40:
             self.log(f'  ... and {len(problems) - 40} more')
         for entry in stale:
             self.log(f'  stale-expectation: {entry.where()}: {entry.pattern} matches no case')
         return 1 if problems or stale else 0
+
+    def rerun(self, backend, stage, out, case, record, cell, natives):
+        """A regression runs again alone, up to flaky.RERUNS times: when one passes, it is a flake
+        (flaky-unregistered, an error, or flaky-registered when tests/flaky/known.txt names it, this
+        cell and a signature every failed attempt's log matches); else the regression stands. Each
+        failed attempt's log is kept as NAME.attemptN.txt, and the case is a line of
+        flaky-records.tsv in the suite's results (flaky.py report)."""
+        base = self.results_dir / self.bridge.name
+        base.mkdir(parents=True, exist_ok=True)
+        logs = []
+
+        def keep(attempt, number):
+            if 'log' in attempt and (base / attempt['log']).is_file():
+                path = base / attempt['log']
+                kept = path.with_name(f'{path.stem}.attempt{number}.txt')
+                path.replace(kept)
+                logs.append(kept)
+        keep(record, 1)
+        if logs:
+            record['log'] = str(logs[0].relative_to(base))
+        attempts = ['fail']
+        for number in range(2, 2 + flaky.RERUNS):
+            again = self.run_cases(backend, stage, out, [case], natives)[case.id]
+            if again['status'] == 'pass':
+                attempts.append('pass')
+                break
+            attempts.append('fail')
+            keep(again, number)
+        record['reruns'] = attempts
+        entry = None
+        if attempts[-1] == 'pass':
+            entry = flaky.lookup(flaky.load(), self.bridge.name, case.id, cell.id,
+                                 [path.read_text(errors='replace') for path in logs])
+            record['verdict'] = 'flaky-registered' if entry else 'flaky-unregistered'
+            if entry:
+                record['flaky_entry'] = entry.where()
+        verdict = {'flaky-registered': 'flaky-registered', 'flaky-unregistered': 'flaky'}.get(record['verdict'], 'fail')
+        reproduce = (f"python3 tests/elf-runtime/suite.py --suite {self.bridge.name} --cell {cell.id} "
+                     f"--case '{case.id}' --repeat 10 --work OUT")
+        with open(base / flaky.RECORDS, 'a') as records:
+            records.write('\t'.join(['case', self.bridge.name, case.id, cell.id, verdict, ','.join(attempts),
+                                      f'{entry.path}:{entry.line}' if entry else '',
+                                      ' '.join(str(path) for path in logs), reproduce]) + '\n')
+        self.log(f'  {case.id}: attempts {",".join(attempts)}: {record["verdict"]}'
+                 + (f' ({entry.where()})' if entry else ''))
 
     def write(self, cell, backend, records, duration, stale=()):
         counts = {verdict: 0 for verdict in VERDICTS}

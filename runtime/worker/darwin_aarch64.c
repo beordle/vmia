@@ -15,6 +15,7 @@
 #include "../host/darwin/gles_cgl.h"
 #include "../host/darwin/hv_aarch64.h"
 #include "host/posix/pty_bridge.h"
+#include "host/posix/snapshot_session.h"
 #include "../host/darwin/instance.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/rootfs.h"
@@ -64,8 +65,9 @@ static int report(const char *what) {
 // The debugging switches (core/util/debug_options.h): the engine's, its host's and the guest
 // window's (core/instance/window_setting.h).
 const DebugOptionInfo *const instance_debug_options[] = {
-    aarch64_shadow_debug_options, gdb_rsp_debug_options, fixed_native_debug_options, hv_aarch64_debug_options,
-    window_debug_options, NULL,
+    aarch64_shadow_debug_options, gdb_rsp_debug_options, fixed_native_debug_options, guest_primitives_debug_options,
+    hv_aarch64_debug_options,
+    snapshot_session_debug_options, window_debug_options, darwin_gui_debug_options, NULL,
 };
 static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
 const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,
@@ -172,7 +174,6 @@ int darwin_worker_main(const WorkerStart *start) {
     execution.trace = debug_option("shadow-trace") != NULL;
     execution.diagnostic_fd = STDERR_FILENO;
     if (execution.trace || debug_option("shadow-stats") || debug_option("darwin-diag-stderr") ||
-        getenv("ELFRUN_SYSCALL_STATS") ||
         getenv("ELFRUN_TRACE_PROC") || getenv("ELFRUN_OSLOG_STDERR")) {
         // Guest dup2 and close may replace standard error after a fork.
         int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, WORKER_FIRST_FREE_FD);

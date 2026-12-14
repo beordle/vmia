@@ -1,0 +1,200 @@
+# 发布与一行安装
+
+读者用一行命令装上 vmia：
+
+```sh
+curl -fsSL https://play.wisp.me/install.sh | sh        # Linux、macOS
+irm https://play.wisp.me/install.ps1 | iex              # Windows
+```
+
+本文说原生发布物从哪来、怎样构建和验证、怎样发布，以及两个安装脚本做什么。所有者的决定：原生发布物走
+GitHub Releases 加一行安装脚本（主渠道）；npm 只发 WebAssembly SDK `@vmia/runtime`。用户文档是
+`RELEASE_SUPPORT.md`，CI 主机的规矩是 `.github/runner/README.md`。
+
+## 0. 结论
+
+- **一个 Linux runner 构建全部归档。** Linux x86-64、Linux AArch64、Windows x64、Windows ARM64、macOS
+  arm64 和 WebAssembly SDK 都在 `[self-hosted, Linux, X64, vmia]` 上由 zig 构建
+  （`runtime/tools/release_artifact.sh`）。发布不再等 Mac runner。
+- **macOS arm64 在 Linux 上交叉构建，只编译过。** `tools/build_macos_cross.sh`：zig 编译链接，框架用我们
+  自己写的 `.tbd` 链接桩，Objective-C 部分（窗口、Metal）不在其中，用 rcodesign 做 ad hoc 签名。在 Mac 上
+  跑过 `tests/release/macos_cross.sh` 之前，发布说明、归档的 Quick Start、安装脚本都说它"compiled only"。
+- **macOS x86-64（Rosetta）不发布。** zig 的 Mach-O 链接器不接受 x86-64 汇编的分支重定位（检查 G 因此对它
+  只汇编不链接），`darwin-x86_64-vmia` 的 `.S` 文件链接不进去。要它就得有 Mac 和 Xcode
+  （`build_macos_rosetta.sh`）。
+- **验证：Linux x86-64 在 Linux runner 上运行，Windows x64 在真 Windows runner 上运行。** 其余只查内容和
+  构建元数据（`verify_archive.py --inspect-only`）。两个安装脚本在各自的 runner 上对发布目录装一次。
+- **发布在 GitHub 托管的 runner 上。** `publish-github` 不检出仓库，不运行仓库的代码，唯一的凭据是
+  `contents: write` 的 `GITHUB_TOKEN`。原先单独的 `vmia-publish` 自托管机器不再需要（第 4 节说权衡）。
+- **安装脚本由浏览器页面的站点提供，从 GitHub Releases 下载。** `build_web.sh` 把仓库根的 `install.sh`、
+  `install.ps1` 复制进页面目录；`embed/web/cloudflare/site.mjs` 和 `serve.mjs` 把 `.sh`、`.ps1` 当
+  `text/plain` 给出。它们也作为 Release 的附件上传。
+
+## 1. 归档
+
+| 归档 | 构建 | 内容 | 验证 |
+| --- | --- | --- | --- |
+| `vmia-linux-x86_64.tar.gz` | `build_linux.sh`（zig，musl，static-pie） | `vmia` | 在 Linux runner 上运行：`--version`、计数器的检查点与恢复、handoff、coding-agent 示例（`verify_archive.py`）；`install.sh` 装一次（`tests/release/installer.sh`） |
+| `vmia-linux-aarch64.tar.gz` | `build_linux.sh --arch aarch64` | `vmia` | 只查内容（有 `VMIA_LINUX_ARM64_RUNNER` 时 preflight 另跑 Blender） |
+| `vmia-windows-x86_64.zip` | `build_windows.sh`（zig，MinGW） | `vmia.exe` | 在 Windows x64 runner 上运行：`--version`、`--sandbox none` 下的计数器；`install.ps1` 装一次（`tests/release/installer.ps1`） |
+| `vmia-windows-aarch64.zip` | `build_windows.sh --arch aarch64` | `vmia-arm64.exe` | 只查内容 |
+| `vmia-macos-arm64.tar.gz` | Linux 上 `build_macos_cross.sh`；Mac 上 `build_macos.sh` | `vmia`、`ELFRuntimeWorker.app` | 只查内容；**只编译过**，直到 `tests/release/macos_cross.sh` 在 Mac 上通过 |
+| `vmia-wasm.tar.gz`、`vmia-runtime.tar.gz` | `wasm-sdk.yml` | 两个模块；npm 包 | Node.js 里离线安装并运行（`tests/release/wasm_sdk.sh`） |
+
+每个归档另有 `README.md`（Quick Start）、`BUILD-INFO`、许可与第三方声明，同以前。Quick Start 按构建方式
+写：交叉构建的 macOS 归档说它只编译过、没有窗口和 GPU，以及浏览器下载后被隔离时怎么去掉隔离属性。
+
+## 2. 交叉构建的 macOS vmia
+
+### 2.1 编译和链接
+
+与检查 G 的链接相同：`zig cc -target aarch64-macos.13.0`，`tools/macos-sdk-stubs` 补 zig 没有的几个 SDK
+头文件。不同在于它要链接成能运行的程序：
+
+- **框架的链接桩** `tools/macos-sdk-stubs/Frameworks/*.framework/*.tbd`：TAPI 文本文件，由我们写，不取自
+  Apple 的 SDK。每个只有框架的 install name（`/System/Library/Frameworks/X.framework/Versions/A/X`）和 VMIA
+  实际调用的符号。链接时 `-F` 指向它们；少一个符号就链接失败，所以检查 G 现在也跑
+  `build_macos_cross.sh --no-sign`。新用到一个框架函数时把它加进对应 `.tbd`。libSystem 用 zig 自带的。
+- **没有 Objective-C。** zig 没有 Foundation、Cocoa、Metal 可编译 `display/display_cocoa.m` 和
+  `host/darwin/gpu_metal.m`。`host/darwin/objc_absent.c`（`sources.txt` 的 `[darwin-objc-absent]`）给出它们
+  在文件作用域定义的符号：创建窗口得到 NULL，Metal 后端名叫 `none`、建不出上下文。不定义
+  `VMIA_HAS_COCOA`，所以 `display/gui_darwin.c` 只有 headless。`host/darwin/launch.c` 的 `unsupported()` 在
+  启动任何东西之前拒绝 `--gpu` 和带窗口的 `--gui`（`--gui`、`--gui=framebuffer` 等；`headless`、
+  `headless-once`、`host` 照常），说 "not in this build"，状态 125。
+- **不构建的**：`build_macos.sh` 另外做的客机插件 `VMIAMetal.bundle`、`VMIAAudio.driver`、
+  `VMIACamera.plugin` 和 iOS 模拟器的部件。发布归档本来也只带 `vmia` 和 `ELFRuntimeWorker.app`。
+
+### 2.2 签名：rcodesign
+
+arm64 的 macOS 只运行签过名的代码，vmia 还要 `com.apple.security.hypervisor` 权限，worker 要 App Sandbox
+权限和 hardened runtime。Apple 的 `codesign` 只在 macOS 上有，所以 Linux 上用 rcodesign
+（apple-codesign，<https://github.com/indygreg/apple-platform-rs>，MPL-2.0，Rust 写的 Mach-O 签名工具）。
+
+- **钉死版本和校验和。** `tools/rcodesign.sh` 下载 0.29.0 的 Linux musl 静态二进制（x86-64、AArch64），
+  核对写在脚本里的 SHA-256（与该版本自己的 `SHA256SUMS` 一致，2026-12-14 取得），放进
+  `~/.cache/vmia/rcodesign-0.29.0`；`RCODESIGN` 指向一个现成的也行，但版本必须是 0.29.0。
+- **它只是构建工具**，不进发布物，不链接进 vmia；许可不影响归档的声明。新依赖的说明即本节。
+- **签什么**：与 `build_macos.sh` 相同。`vmia` ad hoc 签名，带 `host/darwin/hv.plist`；
+  `ELFRuntimeWorker.app`（`vmia` 的副本加 `Info.plist`）ad hoc 签名，hardened runtime，带
+  `host/darwin/sandbox.plist`。
+- **怎样查**：rcodesign 自己的 `verify` 声明还不可信，所以脚本读回签名（`print-signature-info`），确认标志
+  （`ADHOC`、`ADHOC | RUNTIME`）和权限键。真正的检查是 Mac 上的 `codesign --verify --strict`：
+  `tests/release/macos_cross.sh` 和 Mac runner 上的 `verify_archive.py` 都做。
+- **没有公证（notarization）。** ad hoc 签名的程序用 curl 下载（安装脚本就是）不带隔离属性，可以直接运行；
+  浏览器下载的归档带隔离属性，Gatekeeper 会拦，Quick Start 说用 `xattr -dr com.apple.quarantine .`。
+  要免去这一步需要 Apple Developer ID 证书和公证，这是所有者的决定，没有做。
+
+### 2.3 在 Mac 上第一次运行
+
+`tests/release/macos_cross.sh ARCHIVE [MINIROOTFS]`：不需要检出、Xcode 或 zig，几分钟。解开归档，
+`codesign --verify --strict` 两个签名并查权限，`--version` 与 `BUILD-INFO` 相同，在 Alpine 3.21.3 AArch64
+（校验 SHA-256）里运行 busybox，`--gpu` 与 `--gui` 被拒，一个带 `--name` 的计数 shell 被
+`vmia snapshot --exit` 后 `vmia restore` 接着数下去。打印 PASS 或失败的那一步。同样的快照步骤在 Linux
+worker 上运行过（第 6 节）。
+
+## 3. 安装脚本
+
+`install.sh`（POSIX sh）与 `install.ps1`（Windows PowerShell 5.1 和 PowerShell 7）做同样的事：
+
+1. 认出机器：`uname -s`/`uname -m`（Rosetta 里的 shell 由 `sysctl.proc_translated` 认出是 Apple Silicon），
+   `PROCESSOR_ARCHITEW6432`/`PROCESSOR_ARCHITECTURE`。`--target`/`-Target` 可以指定。
+2. 选版本：`--version TAG`，否则问 GitHub 的 `releases?per_page=1` 取最新的一个（Alpha 期间每个 Release 都
+   是 prerelease，`/releases/latest` 会跳过它们）。
+3. 下载 `SHA256SUMS.txt` 和归档，只走 https（curl `--proto =https`，wget `--https-only`）。归档必须与清单里
+   唯一的那一行相符，否则什么也不装，退出 1。
+4. 装：`install.sh` 解到 `PREFIX/lib/vmia`（默认 `~/.local`），`PREFIX/bin/vmia` 是指向它的链接；
+   `install.ps1` 解到 `%LOCALAPPDATA%\Programs\vmia`（`-InstallDir`），ARM64 的 `vmia-arm64.exe` 改名为
+   `vmia.exe`，加进用户的 PATH（`-NoPath` 不加）。都不用 root 或管理员。先放到旁边再改名，替换旧的安装。
+5. 本机目标时运行一次 `vmia --version`，然后打印下一步命令。
+
+- **仓库名只在一处。** 两个脚本开头各有一行（`REPO=`、`$Repo`），`--repo`/`-Repo` 可覆盖。公开仓库的名字
+  还没定；定下来时改这两行（和 `release_artifact.sh`、`verify_archive.py`、npm 的 `repository.url`）。
+- **不发任何统计。** 除下载本身不访问别处；GitHub API 只在没给版本时问一次。
+- **可测试。** `--from DIR`（或一个 https 地址）从本地目录取归档和清单，`--dry-run`/`-DryRun` 下载并校验
+  后只说会装到哪里。`tests/release/installer.sh` 和 `installer.ps1` 用它们：装、再装、篡改的归档和清单里
+  没有的归档被拒绝且不留文件。检查 L 用 L 自己的 vmia 做一个发布目录跑 `installer.sh`；release 工作流在
+  Linux runner 和 Windows runner 上对真正的归档各跑一次。
+
+### 3.1 `--restore URL`
+
+浏览器页面的保存会给出 `https://play.wisp.me/s/ID`，并显示一行命令：
+`curl -fsSL https://play.wisp.me/install.sh | sh -s -- --restore URL`，Windows 上
+`& ([scriptblock]::Create((irm https://play.wisp.me/install.ps1))) -Restore URL`。
+
+- **只收 https**；字符限于 URL 的安全子集（没有引号、`;`、`$`、空白）。
+- **先问再下载。** 恢复出的程序以用户自己的权限运行，没有沙箱。所以脚本先写出 URL 的主机和警告 "this runs a
+  program from a snapshot with your account's permissions; only restore snapshots you made or trust"，然后在
+  终端上问 y/N：`curl | sh` 时 shell 的标准输入是管道，问题和回答走 `/dev/tty`；Windows 上是交互的控制台
+  （`Read-Host`）。`--yes`/`-Yes` 不问；没有终端又没有 `--yes` 时拒绝，什么也不下载。这是 `vmia restore`
+  自己的规则（31-cli.md 第 5.3 节）在脚本里的一份，问过以后以 `vmia restore --yes URL` 运行。
+- PATH 上或安装位置已有 vmia 时直接用：给了 `--version` 时它必须是那个版本，没给时任何版本都行，但要认得
+  `restore --yes`；否则先按第 3 节安装。
+- 运行前打印要运行的命令，然后在前台运行：恢复的程序从 `/dev/tty` 读；Windows 上直接调用 `vmia.exe`（不经
+  管道），控制台就是它的，用 `return` 而不是 `exit`，不关掉调用者的 PowerShell。`--dry-run` 只打印。
+- 测试：`tests/release/installer.sh` 查 http 被拒、无终端（`setsid`）无 `--yes` 被拒且没有安装、`--yes`
+  的 dry run 用已装的 vmia；`installer.ps1` 查同样三条（没有运行过）。本机还在伪终端里手工答过 n 和 y。
+
+## 4. 发布工作流与 runner 的权衡
+
+`release.yml` 在 `v*` 标签（和 main 上的手动 dry run）上运行：
+
+```
+check-hosts ─┬─ preflight (release-preflight.yml, full)
+             ├─ build-wasm (wasm-sdk.yml)
+             └─ build ─┬─ verify-linux
+                       └─ verify-windows
+bundle (Linux, 生成 SHA256SUMS.txt) ← 以上全部
+publish-github (ubuntu-latest, contents: write) ← bundle，只在标签上
+publish-wisp (vmia-publish, 可选镜像) ← publish-github
+```
+
+- **runner 守卫不用改。** `guard.sh` 和 `guard.ps1` 已允许 `release` 工作流在新建的版本标签和 main 的手动
+  运行上使用项目 runner；被调用的 `release-preflight.yml`、`wasm-sdk.yml` 以调用者的工作流身份运行。
+  `publish-github` 在 GitHub 托管的 runner 上，守卫管不到它，也不需要管：它不检出，不运行仓库里的代码，
+  只下载 bundle 工件、`sha256sum --check`、`gh release create`。
+- **Windows runner 成了发布的必要条件**：`check-hosts` 在 `VMIA_WINDOWS_RUNNER` 不为 true 时失败，与以前
+  对 Mac runner 的要求同类。macOS 的 preflight 只在 `VMIA_MACOS_RUNNER=true` 时跑（以前 `full` 时强制）。
+- **权衡。** 以前写权限令牌在一台单独的、只带 `vmia-publish` 标签的自托管干净虚拟机上，好处是令牌不碰
+  共享主机、也不消耗 GitHub 托管的分钟数；代价是要有人供应、维护、销毁这台机器，没有它就发不了版。现在
+  发布作业在 GitHub 托管的一次性虚拟机上：同样不碰共享主机（令牌只在那台用完即毁的机器上），不需要额外
+  机器；代价是私有仓库会用掉少量托管分钟（一次几分钟），以及信任 GitHub 托管镜像里的 `gh` 和
+  `sha256sum`。验证过的字节由 artifact 传过去，发布前再按 `SHA256SUMS.txt` 校验一次。npm 发布本来就这样做
+  （`npm-publish.yml`，OIDC 也只能在托管 runner 上）。可选的 wisp.me 镜像仍在 `vmia-publish` 上，因为它需要
+  R2 的密钥；不开它就不需要那台机器。
+- **仓库公开以后**：所有自托管作业的条件都要求仓库是私有的，公开后它们一个也不跑（`.github/runner/README.md`
+  "Before changing visibility"）。那时发布要换成一次性的 runner，本节的结构不变。
+
+## 5. npm 与版本
+
+- 版本标签 `vX.Y.Z` 或 `vX.Y.Z-PRE`（Alpha 期间都是 prerelease）。`BUILD-INFO` 和 `vmia --version` 是
+  `vmia TAG (COMMIT)`。
+- `@vmia/runtime` 的版本是同一个号去掉 `v`。npm 发布由 `npm/vX.Y.Z-alpha.N` 标签触发（守卫只允许这种形式），
+  `npm-publish.yml` 要求同一提交上已有原生的 `vX.Y.Z-alpha.N` 标签：npm 上的 SDK 总是某个 GitHub Release
+  的 WebAssembly 构建。发到 `alpha` dist-tag，经 OIDC 可信发布，要求 npm 11.5.1 以上。
+- 所有者要在 npmjs.com 上做的事列在 `RELEASE_SUPPORT.md`。
+
+## 6. 运行过什么，没运行过什么
+
+本机（Linux x86-64 容器，2026-12-14）运行过：
+
+- `release_artifact.sh linux-x86_64` 和 `macos-arm64`（交叉构建并用 rcodesign 签名）；
+  `verify_archive.py linux-x86_64` 全部通过，`macos-arm64 --inspect-only` 通过；rcodesign 读回的签名带
+  正确的标志和权限。
+- `install.sh` 对本地发布目录：dry run、安装、再装、篡改的归档被拒、没有清单行被拒
+  （`tests/release/installer.sh`）。
+- `macos_cross.sh` 的快照步骤用 Linux worker 跑过（计数在快照处停在 19，恢复后从 20 数到 60）。
+- 检查 G 链接交叉构建的 vmia。
+
+**没运行过**：
+
+- 交叉构建的 macOS vmia 一次也没在 Mac 上运行过：Mach-O 能否被 dyld 加载、ad hoc 签名和权限能否被内核
+  接受、worker 能否在 App Sandbox 里起来，都未验证。
+- `install.ps1` 和 `tests/release/installer.ps1` 只写了，没有在 PowerShell 里运行过（这里没有
+  PowerShell）；第一次运行是 release 工作流的 `verify-windows`。
+- `release.yml` 的新结构、`npm-publish.yml` 的版本检查没有在 GitHub Actions 上运行过。
+- Windows 上的下一步提示（`vmia import` 后 `vmia shell`）在真 Windows 上没有运行过（31-cli.md 2.1）。
+- `install.sh` 在 macOS 上（BSD 的 `mktemp`、`shasum`）没有运行过。
+
+**没做的**：macOS x86-64 归档；Developer ID 签名和公证；Linux AArch64、Windows ARM64 的运行验证；
+Homebrew、winget、scoop 等包管理器；安装脚本自身的签名（它们经 HTTPS 从 play.wisp.me 取得，信任落在那个
+站点上）。

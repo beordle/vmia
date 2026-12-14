@@ -114,7 +114,7 @@ WebGL2 的三个缺口怎么补（都在宿主的 GL 层，virglrenderer 不改�
 
 ## 7. Darwin 客户端的 Metal 加速
 
-物理设备直通默认关闭。运行时显式设置 `VMIA_DARWIN_HOST_GPU=0`，禁止将宿主的
+物理设备直通默认关闭：不给 `--debug darwin-host-gpu` 时，不将宿主的
 `IOAccelerator` 和全局 `IOSurfaceRoot` 直通给客户进程。虚拟设备仍可通过 Metal 执行命令。
 
 - 连接了实例代理的 worker 创建一对 Unix 流套接字，随 `JOB_GPU_CONNECT` 把服务端交给
@@ -154,7 +154,7 @@ WebGL2 的三个缺口怎么补（都在宿主的 GL 层，virglrenderer 不改�
 沿用模拟器显示测试的 `--sandbox none` 和 `--egress deny`。不启动查看器或桌面服务。
 
 ```sh
-VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only
+python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only
 ```
 
 iOS 26.1 的 `iconservicesagent` 在 CoreUI 绘制矢量图标时两次停在相同断点。
@@ -185,8 +185,8 @@ Metal 设备时也得到空值。注册后，测试通过该上下文绘制 4×4
 快照预留区与模拟器共享缓存冲突。两条命令都关闭物理 GPU 直通。
 
 ```sh
-VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only
-VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal
+python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only
+python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal
 ```
 
 测试依次绘制齿轮、返回箭头、齿轮。前两张的圆角轮廓相同，测试要求至少 65 个完全不透明的
@@ -212,8 +212,8 @@ VMIA 设备，检查首次取得的共享上下文，在色块和 UIKit 绘制�
 两种启动顺序。各次调用都创建独立进程，以免沿用上次的上下文。
 
 ```sh
-VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only --icon-first
-VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal --icon-first
+python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only --icon-first
+python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal --icon-first
 ```
 
 用例只在自建客户端中调整加载和绘制顺序。未向系统服务加载驱动，未修改模拟器共享缓存。
@@ -283,8 +283,8 @@ Metal 自己登记。工厂不能递归查询默认设备。SpringBoard 可在 O
 让 Core Image 从源码编译内核。驱动尚未实现函数拼接。
 
 ```sh
-VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only --icon-first --auto-device
-VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal --icon-first --auto-device
+python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --metal-only --icon-first --auto-device
+python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --remote-metal --icon-first --auto-device
 ```
 
 第二条纳入检查 I。客户端从自身的 `+load` 请求设备，在 main 中复查对象身份、
@@ -361,7 +361,7 @@ python3 tests/elf-runtime/ios_icon_agent.py "$log"
 图标服务和客户端，不启动桌面或 `lsd`。故障复现独立于检查 I 的图标资源测试。
 
 ```sh
-VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --icon-agent
+python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --icon-agent
 ```
 
 客户端通过 `ISIcon` 按类型依次请求通用、辅助功能、通用，检查每张 64×64 图像
@@ -385,7 +385,7 @@ launchd 的启动和退出记录。不要给服务指定单独的 `StandardError
 ### 7.13 先检查 Launch Services 注册，再检查图标
 
 ```sh
-VMIA_DARWIN_HOST_GPU=0 python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --registered-icons
+python3 tests/elf-runtime/ios_framebuffer.py "$out/vmia" --registered-icons
 ```
 
 该诊断使用全新数据目录，启动第 7.12 节的服务、用户容器服务、`lsd` 和

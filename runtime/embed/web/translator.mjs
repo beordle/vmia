@@ -24,10 +24,10 @@ onmessage = ({data}) => {
     })();
   } else if (data.type === 'build') {
     last = last.then(() => started).then(() => build(data.request))
-      .catch(error => postMessage({type: 'failed', region: data.request.region, text: error.message}));
+      .catch(error => postMessage({type: 'failed', region: data.request.region, text: error?.message ?? String(error)}));
   } else if (data.type === 'build_super') {
     last = last.then(() => started).then(() => buildSuper(data.requests, data.roRegions, data.hotProfile))
-      .catch(error => postMessage({type: 'failed', region: 'super-module', text: error.message}));
+      .catch(error => postMessage({type: 'failed', region: 'super-module', text: error?.message ?? String(error)}));
   }
 };
 
@@ -42,11 +42,11 @@ async function build(request) {
     const modules = await Promise.all(built.modules.map(async m =>
       ({name: m.name, bytes: new Blob([m.bytes]), module: await WebAssembly.compile(m.bytes)})));
     await store?.putImage({region: request.region, profile, index: built.index, blocks: built.translated}, modules)
-      .catch(error => console.warn(`vmia: the image made here was not kept: ${error.message}`));
+      .catch(error => console.warn(`vmia: the image made here was not kept: ${error?.message ?? error}`));
     postMessage({type: 'built', region: request.region, index: built.index, blocks: built.translated,
       units: built.units, ms, modules: modules.map(({name, module}) => ({name, module}))});
   } catch (error) {
-    postMessage({type: 'failed', region: request.region, text: error.message});
+    postMessage({type: 'failed', region: request.region, text: error?.message ?? String(error)});
   }
 }
 
@@ -64,6 +64,6 @@ async function buildSuper(requests, roRegions, hotProfile) {
     postMessage({type: 'built_super', index: built.index, blocks: built.translated,
       units: built.units, ms, modules});
   } catch (error) {
-    postMessage({type: 'failed', region: 'super-module', text: error.message});
+    postMessage({type: 'failed', region: 'super-module', text: error?.message ?? String(error)});
   }
 }

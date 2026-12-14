@@ -95,6 +95,20 @@ for test in $tests; do
 done
 for link in $links; do wait "$link" || :; done
 
+# A test that fails runs again alone, and one that then passes is a flake: it fails the run unless
+# tests/flaky/known.txt registers it (tests/flaky/flaky.sh, refactor/50-flaky.md). The cell names
+# the sanitizer, whose timing differs.
+case " ${CFLAGS:-} " in
+    *sanitize=address*) flaky_variant=-asan ;;
+    *sanitize=thread*) flaky_variant=-tsan ;;
+    *) flaky_variant= ;;
+esac
+FLAKY_CELL=${FLAKY_CELL:-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)$flaky_variant}
+. "$here/../flaky/flaky.sh"
+flaky_init "$(CDPATH= cd -- "$here/../.." && pwd)" core "$out" \
+    "${CFLAGS:+CFLAGS='$CFLAGS' }sh tests/core/run.sh OUT {case}"
+core_attempt() { "$out/$1" >"$out/$1.log" 2>&1; }
+
 passed=0
 failed=
 for test in $tests; do
@@ -110,10 +124,15 @@ for test in $tests; do
         printf '%s: ok\n' "$name"
     else
         sed 's/^/    /' "$out/$name.log"
-        printf '%s: FAILED\n' "$name"
-        failed="$failed $name"
+        printf '%s: attempt 1 failed; it runs again alone\n' "$name"
+        if flaky_retry "$name" "$out/$name.log" core_attempt "$name"; then
+            passed=$((passed + 1))
+        else
+            failed="$failed $name"
+        fi
     fi
 done
+flaky_done
 
 if [ -n "$failed" ]; then
     printf 'core unit tests failed:%s\n' "$failed"

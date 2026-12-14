@@ -9,7 +9,8 @@ extern "C" {
 
 typedef struct CocoaDisplay CocoaDisplay;
 
-CocoaDisplay *cocoa_display_create(void);
+// `dump_png`: a file each presented frame is written to as PNG (--debug gui-dump-png), or NULL.
+CocoaDisplay *cocoa_display_create(const char *dump_png);
 void cocoa_display_set_callbacks(CocoaDisplay *d, const HostDisplayCallbacks *cb);
 HostDisplayHal cocoa_display_hal(CocoaDisplay *d);
 // Must be called on the macOS main thread (thread 0).

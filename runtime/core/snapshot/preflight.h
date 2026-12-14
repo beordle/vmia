@@ -30,6 +30,7 @@ typedef struct {
     size_t bytes;
     int external_pages;
     SnapshotMount mounts[KERNEL_MOUNT_MAX];
+    char root_source[1024]; // SNAPSHOT_ROOT_SOURCE of "/": where its pack can be fetched, or ""
 } SnapshotInventory;
 
 // Caller frees the inventory with snapshot_inventory_free. NULL for malformed, unsupported
@@ -43,6 +44,10 @@ void snapshot_inventory_free(SnapshotInventory *inventory);
 const char *snapshot_handoff_check(const struct SnapshotSource *snapshot, const char pack_sha256[65],
                                    int read_only, const char *expected_sha256);
 int snapshot_internal_fs(const char *kind);
+// Whether the snapshot's root is a rootfs pack, alone (read-only) or under the private tmpfs, that
+// its full SHA-256 names: 1 with the digest (lowercase hex) and *read_only, else 0 (a host
+// directory, or a pack recorded only by its index). `vmia restore` finds such a root itself.
+int snapshot_root_pack(const SnapshotInventory *inventory, char sha256[65], int *read_only);
 int snapshot_pack_digest(const struct SnapshotSource *source, char hex[65]);
 
 // Detect distinct recorded files that would alias as direct children under ASCII folding.

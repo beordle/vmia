@@ -1,0 +1,31 @@
+{
+ "platform": "linux-worker-x86_64",
+ "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "finished_at": "2026-12-01T10:00:00+00:00",
+ "results": [
+  {
+   "case": "loader.static-pie-x86-64",
+   "result": "PASS",
+   "seconds": 0.4
+  },
+  {
+   "case": "net.tcp-http",
+   "result": "PASS",
+   "seconds": 1.2
+  },
+  {
+   "case": "fd.pipe-wake",
+   "result": "FAIL",
+   "detail": "exit=1, stderr=b\"lost wakeup\""
+  },
+  {
+   "case": "process.fork-exec",
+   "result": "PASS"
+  },
+  {
+   "case": "clock.sleep",
+   "result": "SKIP",
+   "detail": "no tracefs"
+  }
+ ]
+}

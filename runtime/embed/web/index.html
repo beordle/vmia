@@ -16,6 +16,20 @@
   .btn:disabled { opacity: 0.45; cursor: default; }
   .btn.primary { border-color: #3a7bd5; background: #1f3b63; color: #eef5ff; }
   .btn.primary:hover:not(:disabled) { background: #294e82; }
+  #intro { flex: none; padding: 5px 10px; border-bottom: 1px solid #2a2a2a; background: #0f1a28; color: #d6e4f5; }
+  #intro a { color: #8cc4ff; }
+  #intro .tip { color: #8aa2bd; }
+  #intro .btn { padding: 0 7px; }
+  body.desktop #intro { display: none; }
+  #hint { flex: none; padding: 3px 10px; border-bottom: 1px solid #2a2a2a; background: #131313; color: #8a8a8a; font-size: 12px; overflow-wrap: anywhere; }
+  #hint code { color: #b8d4f0; user-select: all; }
+  body.dragover #terminal { outline: 2px dashed #3a7bd5; outline-offset: -6px; }
+  body.desktop #hint { display: none; }
+  #share { flex: none; padding: 4px 10px; border-bottom: 1px solid #2a2a2a; background: #12202f; color: #c4d4e6; font-size: 12px; overflow-wrap: anywhere; }
+  #share input { width: 42em; max-width: 60%; font: inherit; background: #0c1520; color: #eef5ff; border: 1px solid #3a7bd5; padding: 1px 4px; }
+  #share code { color: #b8d4f0; user-select: all; }
+  #share .btn { padding: 0 7px; }
+  #share .note { color: #8aa2bd; }
   #terminal { flex: 1; min-height: 0; padding: 4px 0 0 6px; }
   #screen { display: none; }
   body.desktop #screen { display: block; position: relative; flex: 1; min-height: 0; width: 100%; outline: none; cursor: default; }
@@ -24,10 +38,18 @@
 </style>
 </head>
 <body>
+<div id="intro" hidden></div>
 <div id="bar">
   <div id="status" role="status">Loading…</div>
-  <button id="pushBackBtn" class="btn primary" disabled title="Snapshot this live process and upload to /cos/from-web.snap for macOS Rosetta restore">Push Back to Mac</button>
+  <button id="shareBtn" class="btn primary" disabled title="Snapshot the running session and upload it; you get a link that opens it in a browser, for 7 days. It goes on here">Share link</button>
+  <button id="saveBtn" class="btn" disabled title="Snapshot the running session and download it as session.vmia-snap; it goes on here">Download file</button>
+  <button id="saveStopBtn" class="btn" disabled title="Snapshot the running session, download it, and stop it here">Download &amp; stop</button>
+  <button id="loadBtn" class="btn" title="Restore a saved session (.vmia-snap, from this page or a native vmia snapshot) in place of this one, or run a Linux program (an x86-64 or AArch64 ELF file) in it; or drop the file on the page">Load…</button>
+  <input id="loadFile" type="file" hidden>
+  <button id="pushBackBtn" class="btn" disabled title="Snapshot this live process and upload it to the server (?push=URL)">Push Back</button>
 </div>
+<div id="hint" hidden></div>
+<div id="share" hidden></div>
 <div id="screen"><canvas></canvas></div>
 <div id="terminal"></div>
 <script type="module" src="page.mjs"></script>

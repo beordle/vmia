@@ -31,6 +31,9 @@ from desktop_dns import run_dns_cache
 from go_fixtures import GO_ENV, GO_PREEMPT, GO_STRESS, GO_WORKLOADS, fixture_path as go_fixture_path
 from provenance import clean_revision, finished_run
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'flaky'))
+import flaky  # noqa: E402
+
 
 ARCHITECTURES = {62: 'x86_64', 183: 'aarch64'}
 ABI_CASES = ('loader.musl', 'io.wc', 'io.sha256', 'io.sha256-large')
@@ -126,6 +129,67 @@ class Fixture:
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+FLAKY_SUITE = 'elf-runtime'
+
+
+def rerun_failures(args, cases, results, cell):
+    """The cases, each again, alone, while it fails, up to flaky.RERUNS more times
+    (runtime/refactor/50-flaky.md): the loop over them appends one record per attempt to results,
+    which then become one record. Failed every attempt: FAIL. Failed, then passed: a flake, FAIL
+    labelled so unless tests/flaky/known.txt registers it for this cell with a signature every
+    failed attempt's detail matches, then PASS with the entry named. Every failed attempt is kept."""
+    for case in cases:
+        first = len(results)
+        yield case
+        while not args.no_rerun and results[-1]['result'] == 'FAIL' and len(results) - first <= flaky.RERUNS:
+            yield case
+        if len(results) - first > 1:
+            results[first:] = [judge_reruns(args, case, cell, results[first:])]
+
+
+def judge_reruns(args, case, cell, attempts):
+    record = dict(attempts[-1])
+    failed = [attempt.get('detail', '') for attempt in attempts if attempt['result'] == 'FAIL']
+    record['attempts'] = [{'result': attempt['result'], 'detail': attempt.get('detail', '')} for attempt in attempts]
+    passed = attempts[-1]['result'] == 'PASS'
+    entry = flaky.lookup(flaky.load(), FLAKY_SUITE, case, cell, failed) if passed else None
+    if entry:
+        record.update(flaky=entry.where())
+        verdict, line = 'flaky-registered', f'flaky, registered at {entry.where()}: failed, then passed on attempt {len(attempts)}'
+    elif passed:
+        verdict = 'flaky'
+        line = (f'flaky (passed on rerun): failed, then passed on attempt {len(attempts)} alone; '
+                f'not registered in tests/flaky/known.txt (runtime/refactor/50-flaky.md)')
+        record.update(result='FAIL', detail=f'{line}; first failure: {failed[0]}')
+    else:
+        verdict, line = 'fail', f'failed all {len(attempts)} attempts'
+        record.update(detail=f'{line}: {failed[-1]}')
+    print(f'{"PASS" if entry else "FAIL"} {case}: {line}', flush=True)
+    if args.json:
+        directory = args.json.parent / f'{args.json.stem}.flaky'
+        logs = []
+        for number, attempt in enumerate(attempts, 1):
+            if attempt['result'] == 'FAIL':
+                logs.append(directory / f'{case}.attempt{number}.log')
+                logs[-1].write_text(attempt.get('detail', '') + '\n')
+        # The command that runs it alone: this one's arguments without its cases, results and repeats.
+        kept, skip = [], False
+        for argument in sys.argv[1:]:
+            if skip:
+                skip = False
+            elif argument in ('--case', '--json', '--repeat'):
+                skip = True
+            elif not argument.startswith(('--case=', '--json=', '--repeat=')) and argument != '--no-rerun':
+                kept.append(argument)
+        reproduce = ' '.join(['python3', 'tests/elf-runtime/suite.py', *kept, '--case', case, '--repeat', '20', '--no-rerun'])
+        with open(directory / flaky.RECORDS, 'a') as records:
+            records.write('\t'.join(['case', FLAKY_SUITE, case, cell, verdict,
+                                      ','.join(attempt['result'].lower() for attempt in attempts),
+                                      f'{entry.path}:{entry.line}' if entry else '',
+                                      ' '.join(str(log) for log in logs), reproduce]) + '\n')
+    return record
 
 
 def find_fixture(rootfs):
@@ -885,8 +949,15 @@ def execute(args, cases, fixture, host_arch, worker=None):
                 built[key] = binary
             return built[key]
 
+        # A failed case runs again alone (rerun_failures); its records, with every suite.py run's
+        # (flaky.py report), go beside the results.
+        cell = f'{args.backend}-{host_arch}'
+        if args.json:
+            directory = args.json.parent / f'{args.json.stem}.flaky'
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / flaky.RECORDS).write_text(f'ran\t{FLAKY_SUITE}\t{cell}\n')
         for trial in range(1, args.repeat + 1):
-            for case in cases:
+            for case in rerun_failures(args, cases, results, cell):
                 record = {'case': case, 'trial': trial, 'result': 'PASS'}
                 try:
                     if case == 'core.fd-table':
@@ -1515,6 +1586,8 @@ def main():
     parser.add_argument('--cc', default='cc', help='native compiler executable')
     parser.add_argument('--list', action='store_true', help='show backend coverage')
     parser.add_argument('--repeat', type=int, default=1)
+    parser.add_argument('--no-rerun', action='store_true',
+                        help='a failed case is not run again alone (runtime/refactor/50-flaky.md)')
     parser.add_argument('--json', type=Path, help='write results to this path')
     args = parser.parse_args()
     if args.list:

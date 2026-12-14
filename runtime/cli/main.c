@@ -8,6 +8,7 @@
 #include "preflight.h"
 #include "environment.h"
 #include "oci.h"
+#include "restore_root.h"
 
 #include "core/instance/control.h"
 #include "core/instance/launch.h"
@@ -98,6 +99,9 @@ static int start(RunSpec *spec, const char *state_dir) {
         (!strncmp(spec->root.host, "http://", 7) || !strncmp(spec->root.host, "https://", 8) ||
          instance_path_kind(spec->root.host) == INSTANCE_PATH_FILE))
         spec->root_kind = RUN_ROOT_PACK;
+    if (spec->root_kind == RUN_ROOT_PACK && !spec->root_source &&
+        (!strncmp(spec->root.host, "http://", 7) || !strncmp(spec->root.host, "https://", 8)))
+        spec->root_source = spec->root.host;
     if (run_spec_check(spec, &instance_host, message, sizeof(message))) {
         fprintf(stderr, "vmia: %s\n", message);
         return INSTANCE_FAILED;
@@ -110,6 +114,32 @@ static int start(RunSpec *spec, const char *state_dir) {
     }
     if (spec->detach && detach_paths(spec, state_dir)) return INSTANCE_FAILED;
     return instance_run(spec);
+}
+
+// A snapshot from another machine's URL runs its program with the caller's permissions, outside
+// any sandbox of the guest's own (refactor/31-cli.md, section 5.3): name the host and ask, on a
+// terminal; without one, refuse unless --yes.
+static bool restore_trusted(const char *snapshot, bool yes) {
+    char host[256];
+    if (yes || !vmia_restore_remote_host(snapshot, host, sizeof(host))) return true;
+    fprintf(stderr,
+            "vmia: the snapshot comes from %s\n"
+            "vmia: this runs a program from a snapshot with your account's permissions; only restore snapshots you made or trust\n",
+            host);
+    if (!instance_input_terminal()) {
+        fputs("vmia: no terminal to ask on; restore with --yes to restore it\n", stderr);
+        return false;
+    }
+    fputs("Restore it? [y/N] ", stderr);
+    fflush(stderr);
+    char answer[16];
+    if (!fgets(answer, sizeof(answer), stdin) || (strcmp(answer, "y\n") && strcmp(answer, "yes\n") &&
+                                                  strcmp(answer, "Y\n") && strcmp(answer, "y\r\n") &&
+                                                  strcmp(answer, "yes\r\n"))) {
+        fputs("vmia: not restored\n", stderr);
+        return false;
+    }
+    return true;
 }
 
 // One more process in the running instance `name` (vmia exec), if this host can.
@@ -196,6 +226,12 @@ static int carry_out(int argc, char **argv) {
         }
         return start(&command.spec, state_dir);
     case VMIA_RESTORE:
+        if (!restore_trusted(command.spec.restore, command.yes)) return INSTANCE_FAILED;
+        // Without --root, the root the snapshot names, kept here or fetched once (restore_root.h).
+        if (command.spec.root_kind == RUN_ROOT_UNNAMED && !command.spec.handoff && !command.spec.standby) {
+            int status = restore_find_root(state_dir, &command.spec);
+            if (status) return status;
+        }
         return start(&command.spec, state_dir);
     case VMIA_IMPORT:
         return environment_import(state_dir, &command.rest);

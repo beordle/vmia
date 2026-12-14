@@ -17,7 +17,7 @@ const char vmia_usage[] =
     "       vmia rm [-f] NAME...\n"
     "       vmia snapshot [--exit | --hold [--defer-sync]] [--same-cpu] NAME FILE\n"
     "       vmia preflight [--root DIR_OR_PACK[:MODE]] [-v HOST:GUEST[:MODE]]... FILE\n"
-    "       vmia restore [OPTIONS] [--remap /GUEST]... FILE\n"
+    "       vmia restore [OPTIONS] [--remap /GUEST]... [--yes] FILE|URL   (without --root: the pack it names)\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
     "       vmia import ARCHIVE [default]\n"
     "       vmia pull [default|alpine|OCI_REF [NAME]] [--mirror HOST]\n"
@@ -31,6 +31,7 @@ const char vmia_usage[] =
     "  --standby SHA256|-          wait for a grant, with - read the digest after pinning the pack\n"
     "  --handoff                   pin local pack for run or verify pinned pack on restore\n"
     "  --root DIR|PACK[:MODE]      a directory or pack as the guest's root\n"
+    "  --root-source URL           where the root pack is published, kept in snapshots for restore\n"
     "  --upper DIR                 a host directory that takes what the guest changes of the root\n"
     "  -v HOST:GUEST[:MODE]        a host directory in the guest\n"
     "  -w DIR                      the guest's working directory\n"
@@ -60,7 +61,10 @@ const char vmia_usage[] =
     "shell runs in the default environment: the image in $VMIA_HOME/images/default (Alpine's\n"
     "minirootfs, fetched on first use, or what vmia import installed), home at /root kept in\n"
     "$VMIA_HOME/home, every other change, such as installed packages, in $VMIA_HOME/packages.\n"
-    "Without a COMMAND it is a login shell.\n";
+    "Without a COMMAND it is a login shell.\n"
+    "\n"
+    "A restored program runs with your account's permissions. Before restoring a snapshot from\n"
+    "another machine's URL, restore names its host and asks; --yes does not ask.\n";
 
 // The settings a command takes.
 enum {
@@ -85,6 +89,7 @@ static const Option options[] = {
     {"-d", FOR_RUN | FOR_RESTORE, 0, false},
     {"--rm", FOR_RUN | FOR_RESTORE, 0, false},
     {"--root", FOR_RUN | FOR_RESTORE | FOR_PREFLIGHT, 1, false},
+    {"--root-source", FOR_RUN | FOR_RESTORE, 1, false},
     {"--upper", FOR_RUN | FOR_RESTORE, 1, false},
     {"-v", FOR_RUN | FOR_RESTORE | FOR_PREFLIGHT, 1, false},
     {"-w", FOR_RUN | FOR_EXEC, 1, false},
@@ -116,6 +121,7 @@ static const Option options[] = {
     {"--handoff", FOR_RUN | FOR_RESTORE, 0, false},
     {"--lazy", FOR_RESTORE, 0, false},
     {"--eager", FOR_RESTORE, 0, false},
+    {"--yes", FOR_RESTORE, 0, false},
 };
 
 typedef struct {
@@ -203,6 +209,13 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         if (command->kind == VMIA_PREFLIGHT && spec->root.host) return wrong(report, "duplicate --root");
         if (take_mount(report, name, values[0], false, &spec->root)) return -1;
         spec->root_kind = RUN_ROOT_DIRECTORY;
+    } else if (!strcmp(name, "--root-source")) {
+        if (strncmp(value, "https://", 8) && strncmp(value, "http://", 7))
+            return wrong(report, "--root-source takes an http:// or https:// URL");
+        for (const char *c = value; *c; ++c)
+            if (*c <= ' ' || *c > '~') return wrong(report, "--root-source: a URL is printable ASCII without spaces");
+        if (strlen(value) >= 1024) return wrong(report, "--root-source: the URL is too long");
+        spec->root_source = value;
     } else if (!strcmp(name, "--upper")) spec->upper = value;
     else if (!strcmp(name, "-v")) {
         RunMount mount;
@@ -262,6 +275,7 @@ static int apply(const Report *report, const Option *option, char **values, RunS
     }
     else if (!strcmp(name, "--lazy")) spec->restore_lazy = true;
     else if (!strcmp(name, "--eager")) spec->restore_lazy = false;
+    else if (!strcmp(name, "--yes")) command->yes = true;
     return failed ? no_memory(report) : 0;
 }
 
@@ -473,4 +487,41 @@ void vmia_command_free(VmiaCommand *command) {
     free(command->names.items);
     free(command->rest.items);
     *command = (VmiaCommand){0};
+}
+
+bool vmia_restore_remote_host(const char *snapshot, char *host, size_t size) {
+    const char *scheme = snapshot ? strstr(snapshot, "://") : NULL;
+    if (!scheme || scheme == snapshot) return false;
+    for (const char *c = snapshot; c < scheme; ++c)
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '+' ||
+              *c == '-' || *c == '.'))
+            return false;
+    // The authority: up to the path, the query or the fragment; then without user information
+    // and port.
+    const char *start = scheme + 3, *end = start + strcspn(start, "/?#");
+    for (const char *at = start; at < end; ++at)
+        if (*at == '@') start = at + 1;
+    const char *name = start, *name_end;
+    if (*name == '[') {
+        name_end = memchr(name, ']', (size_t)(end - name));
+        name_end = name_end ? name_end + 1 : end;
+    } else {
+        name_end = memchr(name, ':', (size_t)(end - name));
+        if (!name_end) name_end = end;
+    }
+    size_t length = (size_t)(name_end - name);
+    char lower[256];
+    if (length >= sizeof(lower)) length = sizeof(lower) - 1;
+    for (size_t i = 0; i < length; ++i)
+        lower[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] - 'A' + 'a' : name[i]);
+    lower[length] = 0;
+    if (size) snprintf(host, size, "%s", length ? lower : "(no host)");
+    if (!strcmp(lower, "localhost") || !strcmp(lower, "[::1]")) return false;
+    // 127.0.0.0/8, written as four decimal numbers.
+    unsigned a, b, c, d;
+    char rest;
+    if (sscanf(lower, "%u.%u.%u.%u%c", &a, &b, &c, &d, &rest) == 4 && a == 127 && b < 256 && c < 256 && d < 256 &&
+        strspn(lower, "0123456789.") == length)
+        return false;
+    return true;
 }

@@ -1673,6 +1673,13 @@ static int put_mounts(KernelSnapshotSave *save, SnapshotWriter *out) {
         snapshot_put_u8(out, (uint8_t)((what.rebind ? 1 : 0) | (what.supplied ? 2 : 0)));
         snapshot_put_u8(out, (uint8_t)what.pack);
         snapshot_end(out);
+        if (what.source[0]) {
+            // Not required: a reader that does not know it, every restore, goes on without it.
+            snapshot_begin(out, SNAPSHOT_ROOT_SOURCE, 0);
+            snapshot_put_string(out, mount->prefix);
+            snapshot_put_string(out, what.source);
+            snapshot_end(out);
+        }
     }
     return 0;
 }
