@@ -1403,7 +1403,7 @@ static int kernel_dial(const GuestSockets *sockets, SocketObject *socket, unsign
         return -LINUX_ENFILE;
     }
     KernelWakeWatch watch = {0};
-    kernel_wake_watch(instance->wake, &watch, &state->changed);
+    kernel_wake_watch_call(instance->wake, &watch, &state->changed);
     error = instance->dial(instance, id, 1, KERNEL_SOCKS5_CONNECT, family, destination);
     if (!error) error = dial_wait_on(sockets, socket, instance, &watch, state, -1);
     if (!error && atomic_load(&state->dial.state) != KERNEL_SOCKET_DIAL_READY) {
