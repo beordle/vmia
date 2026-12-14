@@ -336,13 +336,14 @@ function rewriteFunctionBody(
   let maxSpillI32 = 0, maxSpillI64 = 0, maxSpillF32 = 0, maxSpillF64 = 0;
   let maxArgI32 = 0, maxArgI64 = 0, maxArgF32 = 0, maxArgF64 = 0;
 
+  let unsafeBlockStack = false;
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
     if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) {
       if (ins.op === 0x04 && !unreachable) valStack.pop(); // if condition
       const s = new Set();
       blockSites.set(i, s);
-      blockStack.push({idx: i, op: ins.op, inElse: false, sites: s, elseSet: null});
+      blockStack.push({idx: i, op: ins.op, inElse: false, sites: s, elseSet: null, entryDepth: unreachable ? 0 : valStack.length});
       stackFrames.push({baseDepth: valStack.length, results: blockResults(ins.blockType), outerUnreachable: unreachable});
     } else if (ins.op === 0x05) {
       const top = blockStack[blockStack.length - 1];
@@ -353,7 +354,10 @@ function rewriteFunctionBody(
       valStack.length = sf.baseDepth;
       unreachable = sf.outerUnreachable;
     } else if (ins.op === 0x0b) {
-      blockStack.pop();
+      const closed = blockStack.pop();
+      if (closed.entryDepth > 0 && ((closed.sites?.size ?? 0) > 0 || (closed.elseSet?.size ?? 0) > 0)) {
+        unsafeBlockStack = true;
+      }
       const sf = stackFrames.pop();
       valStack.length = sf.baseDepth;
       for (const r of sf.results) valStack.push(r);
@@ -509,6 +513,7 @@ function rewriteFunctionBody(
     out.push(0x0b);
   }
 
+  if (unsafeBlockStack) return buf.subarray(bodyStart, bodyEnd);
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
     if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) && ins.blockType !== 0x40 &&

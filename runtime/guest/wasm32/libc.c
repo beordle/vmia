@@ -2785,14 +2785,29 @@ static void vmia_init_environ(void) {
     size_t count = 0;
     int fd = open("/proc/self/environ", O_RDONLY, 0);
     if (fd >= 0) {
-        ssize_t n = read(fd, g_env_buf, sizeof(g_env_buf) - 1);
+        char *ebuf = g_env_buf;
+        size_t cap = sizeof(g_env_buf);
+        size_t total = 0;
+        for (;;) {
+            if (total + 1 >= cap) {
+                size_t new_cap = cap * 2;
+                char *nb = (ebuf == g_env_buf) ? (char *)malloc(new_cap) : (char *)realloc(ebuf, new_cap);
+                if (!nb) break;
+                if (ebuf == g_env_buf) memcpy(nb, g_env_buf, total);
+                ebuf = nb;
+                cap = new_cap;
+            }
+            ssize_t n = read(fd, ebuf + total, cap - 1 - total);
+            if (n <= 0) break;
+            total += (size_t)n;
+        }
         close(fd);
-        if (n > 0) {
-            g_env_buf[n] = '\0';
-            for (ssize_t i = 0; i < n && count + 1 < 256; ) {
-                if (g_env_buf[i] != '\0') {
-                    g_env_ptrs[count++] = &g_env_buf[i];
-                    while (i < n && g_env_buf[i] != '\0') ++i;
+        if (total > 0) {
+            ebuf[total] = '\0';
+            for (size_t i = 0; i < total && count + 1 < 256; ) {
+                if (ebuf[i] != '\0') {
+                    g_env_ptrs[count++] = &ebuf[i];
+                    while (i < total && ebuf[i] != '\0') ++i;
                 }
                 ++i;
             }
