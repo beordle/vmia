@@ -1,0 +1,899 @@
+{
+ "schema": "vmia-perf/1",
+ "backend": "linux",
+ "host": {
+  "os": "Ubuntu 24.04.5 LTS",
+  "kernel": "7.0.0-1020-azure",
+  "arch": "aarch64",
+  "virtualization": "microsoft",
+  "hypervisor_bit": false,
+  "cpu": "Neoverse-V3",
+  "x86_64_level": "v1",
+  "cpus": 4,
+  "memory_kib": 16324084,
+  "pmu": false,
+  "cpufreq": false
+ },
+ "build": {
+  "commit": "d59a87edddc002cc63cf5075cb1036cea6a9e7aa",
+  "dirty": false,
+  "worker_sha256": "68a176e8806ee60bc7ed2a88c4f2b89810431d4125b96bdbd44485696d2a20fe",
+  "zig": "0.15.2",
+  "cc": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "python": "3.12.3"
+ },
+ "comparators": {},
+ "tools": {},
+ "options": {
+  "matrix": "ci",
+  "rootless": true,
+  "repeat": 5,
+  "warmup": 1,
+  "budget_ms": 200,
+  "lock": null,
+  "pin": {
+   "single": [
+    2
+   ],
+   "pair": [
+    2,
+    3
+   ],
+   "all": [
+    0,
+    1,
+    2,
+    3
+   ]
+  }
+ },
+ "started": "2026-12-14T20:40:30Z",
+ "finished": "2026-12-14T20:41:50Z",
+ "noise": {
+  "probes": [
+   {
+    "at": "before",
+    "time": 1797280881.1920505,
+    "probe.spin": 0.939,
+    "sys.getpid": 129.468,
+    "loadavg": [
+     1.61,
+     0.48,
+     0.16
+    ],
+    "runnable": 1,
+    "tasks": 251
+   },
+   {
+    "at": "after proc.fork-exit-wait",
+    "time": 1797280891.4061725,
+    "probe.spin": 0.939,
+    "sys.getpid": 129.91,
+    "loadavg": [
+     1.68,
+     0.53,
+     0.18
+    ],
+    "runnable": 1,
+    "tasks": 251
+   },
+   {
+    "at": "after cpu.dispatch",
+    "time": 1797280900.4741948,
+    "probe.spin": 0.939,
+    "sys.getpid": 130.06,
+    "loadavg": [
+     1.65,
+     0.56,
+     0.2
+    ],
+    "runnable": 1,
+    "tasks": 252
+   },
+   {
+    "at": "after net.tcp-latency",
+    "time": 1797280910.0761728,
+    "probe.spin": 0.94,
+    "sys.getpid": 127.397,
+    "loadavg": [
+     1.62,
+     0.59,
+     0.21
+    ],
+    "runnable": 1,
+    "tasks": 252
+   }
+  ],
+  "before": {
+   "at": "before",
+   "time": 1797280881.1920505,
+   "probe.spin": 0.939,
+   "sys.getpid": 129.468,
+   "loadavg": [
+    1.61,
+    0.48,
+    0.16
+   ],
+   "runnable": 1,
+   "tasks": 251
+  },
+  "after": {
+   "at": "after net.tcp-latency",
+   "time": 1797280910.0761728,
+   "probe.spin": 0.94,
+   "sys.getpid": 127.397,
+   "loadavg": [
+    1.62,
+    0.59,
+    0.21
+   ],
+   "runnable": 1,
+   "tasks": 252
+  }
+ },
+ "results": [
+  {
+   "case": "start.static",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    1.5605,
+    1.3637,
+    1.4463,
+    1.3197,
+    1.3659
+   ],
+   "median": 1.3659,
+   "p95": 1.5605,
+   "min": 1.3197,
+   "max": 1.5605,
+   "cv": 0.0603,
+   "noisy": false,
+   "native_median": 1.3659,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.1424701661907901,
+   "extra": {
+    "exit_ms": 1.427
+   },
+   "probe_drift": 0.0034
+  },
+  {
+   "case": "start.static",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    4.6417,
+    4.5652,
+    4.724,
+    4.4454,
+    4.4794
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 4.5652,
+   "p95": 4.724,
+   "min": 4.4454,
+   "max": 4.724,
+   "cv": 0.0224,
+   "noisy": false,
+   "native_median": 1.3659,
+   "ratio_to_native": 3.342265173145911,
+   "ratio_p95": 3.4585255143129077,
+   "extra": {
+    "exit_ms": 12.3
+   },
+   "probe_drift": 0.0034
+  },
+  {
+   "case": "sys.getpid",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    127.316,
+    129.667,
+    129.845,
+    129.35,
+    128.734
+   ],
+   "median": 129.35,
+   "p95": 129.845,
+   "min": 127.316,
+   "max": 129.845,
+   "cv": 0.0071,
+   "noisy": false,
+   "native_median": 129.35,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0038268264398917,
+   "probe_drift": 0.0034
+  },
+  {
+   "case": "sys.getpid",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    150.187,
+    152.083,
+    149.832,
+    152.172,
+    149.262
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 150.187,
+   "p95": 152.172,
+   "min": 149.262,
+   "max": 152.172,
+   "cv": 0.0079,
+   "noisy": false,
+   "native_median": 129.35,
+   "ratio_to_native": 1.1610900657131815,
+   "ratio_p95": 1.1764360262852724,
+   "probe_drift": 0.0034
+  },
+  {
+   "case": "sys.pipe-rw",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    347.105,
+    347.149,
+    347.567,
+    351.369,
+    348.815
+   ],
+   "median": 347.567,
+   "p95": 351.369,
+   "min": 347.105,
+   "max": 351.369,
+   "cv": 0.0046,
+   "noisy": false,
+   "native_median": 347.567,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.010938898111731,
+   "probe_drift": 0.0034
+  },
+  {
+   "case": "sys.pipe-rw",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    598.281,
+    597.938,
+    595.349,
+    596.352,
+    596.014
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 596.352,
+   "p95": 598.281,
+   "min": 595.349,
+   "max": 598.281,
+   "cv": 0.0019,
+   "noisy": false,
+   "native_median": 347.567,
+   "ratio_to_native": 1.7157900491128328,
+   "ratio_p95": 1.7213400581758336,
+   "probe_drift": 0.0034
+  },
+  {
+   "case": "proc.fork-exit-wait",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    48219.399,
+    48772.7,
+    48530.226,
+    49115.105,
+    48627.538
+   ],
+   "median": 48627.538,
+   "p95": 49115.105,
+   "min": 48219.399,
+   "max": 49115.105,
+   "cv": 0.006,
+   "noisy": false,
+   "native_median": 48627.538,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0100265614927904,
+   "probe_drift": 0.0034
+  },
+  {
+   "case": "proc.fork-exit-wait",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    1130707.582,
+    1129143.227,
+    1120993.169,
+    1132642.74,
+    1142764.571
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 1130707.582,
+   "p95": 1142764.571,
+   "min": 1120993.169,
+   "max": 1142764.571,
+   "cv": 0.0062,
+   "noisy": false,
+   "native_median": 48627.538,
+   "ratio_to_native": 23.252412696690502,
+   "ratio_p95": 23.50035839774574,
+   "probe_drift": 0.0034
+  },
+  {
+   "case": "proc.fork-exec",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    100935.136,
+    100653.774,
+    102153.131,
+    101443.738,
+    101166.264
+   ],
+   "median": 101166.264,
+   "p95": 102153.131,
+   "min": 100653.774,
+   "max": 102153.131,
+   "cv": 0.0051,
+   "noisy": false,
+   "native_median": 101166.264,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0097549020887042,
+   "probe_drift": 0.0012
+  },
+  {
+   "case": "proc.fork-exec",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    1703277.263,
+    1716606.701,
+    1742385.543,
+    1712724.06,
+    1711478.353
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 1712724.06,
+   "p95": 1742385.543,
+   "min": 1703277.263,
+   "max": 1742385.543,
+   "cv": 0.0077,
+   "noisy": false,
+   "native_median": 101166.264,
+   "ratio_to_native": 16.929794501455547,
+   "ratio_p95": 17.222989899083355,
+   "probe_drift": 0.0012
+  },
+  {
+   "case": "mem.page-fault",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    883.667,
+    877.92,
+    878.542,
+    878.23,
+    886.913
+   ],
+   "median": 878.542,
+   "p95": 886.913,
+   "min": 877.92,
+   "max": 886.913,
+   "cv": 0.0041,
+   "noisy": false,
+   "native_median": 878.542,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0095282866385442,
+   "probe_drift": 0.0012
+  },
+  {
+   "case": "mem.page-fault",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    886.856,
+    890.937,
+    886.055,
+    915.171,
+    895.488
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 890.937,
+   "p95": 915.171,
+   "min": 886.055,
+   "max": 915.171,
+   "cv": 0.0119,
+   "noisy": false,
+   "native_median": 878.542,
+   "ratio_to_native": 1.014108602662138,
+   "ratio_p95": 1.041692941259496,
+   "probe_drift": 0.0012
+  },
+  {
+   "case": "cpu.fib",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    16.3,
+    16.3,
+    16.3,
+    16.3,
+    16.3
+   ],
+   "median": 16.3,
+   "p95": 16.3,
+   "min": 16.3,
+   "max": 16.3,
+   "cv": 0.0,
+   "noisy": false,
+   "native_median": 16.3,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0,
+   "probe_drift": 0.0012
+  },
+  {
+   "case": "cpu.fib",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    66.3,
+    66.3,
+    66.3,
+    66.2,
+    66.3
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 66.3,
+   "p95": 66.3,
+   "min": 66.2,
+   "max": 66.3,
+   "cv": 0.0006,
+   "noisy": false,
+   "native_median": 16.3,
+   "ratio_to_native": 4.067484662576687,
+   "ratio_p95": 4.067484662576687,
+   "probe_drift": 0.0012
+  },
+  {
+   "case": "cpu.dispatch",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    107.9,
+    108.0,
+    107.8,
+    107.8,
+    107.4
+   ],
+   "median": 107.8,
+   "p95": 108.0,
+   "min": 107.4,
+   "max": 108.0,
+   "cv": 0.0019,
+   "noisy": false,
+   "native_median": 107.8,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0018552875695732,
+   "probe_drift": 0.0012
+  },
+  {
+   "case": "cpu.dispatch",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    189.8,
+    189.4,
+    189.9,
+    189.4,
+    189.9
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 189.8,
+   "p95": 189.9,
+   "min": 189.4,
+   "max": 189.9,
+   "cv": 0.0012,
+   "noisy": false,
+   "native_median": 107.8,
+   "ratio_to_native": 1.7606679035250465,
+   "ratio_p95": 1.761595547309833,
+   "probe_drift": 0.0012
+  },
+  {
+   "case": "cpu.interp",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    89.2,
+    89.2,
+    89.3,
+    89.3,
+    89.2
+   ],
+   "median": 89.2,
+   "p95": 89.3,
+   "min": 89.2,
+   "max": 89.3,
+   "cv": 0.0005,
+   "noisy": false,
+   "native_median": 89.2,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0011210762331837,
+   "probe_drift": 0.0209
+  },
+  {
+   "case": "cpu.interp",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    90.5,
+    90.6,
+    90.4,
+    90.8,
+    90.5
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 90.5,
+   "p95": 90.8,
+   "min": 90.4,
+   "max": 90.8,
+   "cv": 0.0015,
+   "noisy": false,
+   "native_median": 89.2,
+   "ratio_to_native": 1.01457399103139,
+   "ratio_p95": 1.0179372197309415,
+   "probe_drift": 0.0209
+  },
+  {
+   "case": "cpu.jcc",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    142.4,
+    131.2,
+    130.2,
+    143.4,
+    131.0
+   ],
+   "median": 131.2,
+   "p95": 143.4,
+   "min": 130.2,
+   "max": 143.4,
+   "cv": 0.0438,
+   "noisy": false,
+   "native_median": 131.2,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0929878048780488,
+   "probe_drift": 0.0209
+  },
+  {
+   "case": "cpu.jcc",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    135.8,
+    125.9,
+    125.9,
+    125.4,
+    125.6
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 125.9,
+   "p95": 135.8,
+   "min": 125.4,
+   "max": 135.8,
+   "cv": 0.0317,
+   "noisy": false,
+   "native_median": 131.2,
+   "ratio_to_native": 0.9596036585365855,
+   "ratio_p95": 1.0350609756097562,
+   "probe_drift": 0.0209
+  },
+  {
+   "case": "io.small-files",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/file",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    9736.555,
+    9764.923,
+    9728.11,
+    9760.952,
+    9771.171
+   ],
+   "median": 9760.952,
+   "p95": 9771.171,
+   "min": 9728.11,
+   "max": 9771.171,
+   "cv": 0.0017,
+   "noisy": false,
+   "native_median": 9760.952,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0010469265702773,
+   "probe_drift": 0.0209
+  },
+  {
+   "case": "io.small-files",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ns/file",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    54204.124,
+    53903.565,
+    53948.079,
+    53888.955,
+    53951.473
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 53948.079,
+   "p95": 54204.124,
+   "min": 53888.955,
+   "max": 54204.124,
+   "cv": 0.0021,
+   "noisy": false,
+   "native_median": 9760.952,
+   "ratio_to_native": 5.52692800866145,
+   "ratio_p95": 5.553159568861727,
+   "probe_drift": 0.0209
+  },
+  {
+   "case": "net.tcp-latency",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    17820.087,
+    18851.078,
+    18345.099,
+    18325.742,
+    18156.026
+   ],
+   "median": 18325.742,
+   "p95": 18851.078,
+   "min": 17820.087,
+   "max": 18851.078,
+   "cv": 0.0182,
+   "noisy": false,
+   "native_median": 18325.742,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0286665609501653,
+   "probe_drift": 0.0209
+  },
+  {
+   "case": "net.tcp-latency",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ns/op",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    30323.632,
+    30086.361,
+    29850.512,
+    30041.946,
+    29679.563
+   ],
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 30041.946,
+   "p95": 30323.632,
+   "min": 29679.563,
+   "max": 30323.632,
+   "cv": 0.0073,
+   "noisy": false,
+   "native_median": 18325.742,
+   "ratio_to_native": 1.6393304020104618,
+   "ratio_p95": 1.6547014576544843,
+   "probe_drift": 0.0209
+  }
+ ],
+ "configurations": {
+  "native": {
+   "config": {
+    "comparator": "native"
+   },
+   "available": true,
+   "pin": null,
+   "startup_note": "",
+   "indicative": false
+  },
+  "vmia-shadow": {
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "available": true,
+   "pin": null,
+   "startup_note": "",
+   "indicative": false
+  }
+ },
+ "matrix": {
+  "schema": "vmia-perf-matrix/1",
+  "series": "linux-aarch64-neoverse-v3-hosted",
+  "platform": "linux",
+  "arch": "aarch64",
+  "cpu": "Neoverse-V3",
+  "kind": "hosted",
+  "runner": "ubuntu-24.04-arm",
+  "label": "vmia-shadow",
+  "commit": "d59a87edddc002cc63cf5075cb1036cea6a9e7aa",
+  "dirty": false,
+  "date": "2026-12-14T20:41:50Z",
+  "run_url": "https://github.com/beordle/vmia/actions/runs/49387555447"
+ }
+}
