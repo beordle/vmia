@@ -22,6 +22,15 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
 
 #include "core/gpu/gpu.h"
 
+// Metal 4's MTLTextureViewDescriptor and MTLTextureSparseTier are in the macOS 26 SDK (Xcode 26) and
+// later; the macos-xcode job of ci.yml builds with Xcode 16.4, whose macOS SDK is 15.5. The iOS
+// Simulator's SDK leaves them out as before (TARGET_OS_SIMULATOR).
+#if !TARGET_OS_SIMULATOR && defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#define VMIA_METAL4_SDK 1
+#else
+#define VMIA_METAL4_SDK 0
+#endif
+
 // Private base classes exported by /System/Library/Frameworks/Metal.framework
 @interface _MTLObjectWithLabel : NSObject
 @property (copy, nullable) NSString *label;
@@ -518,8 +527,11 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (MTLResourceID)gpuResourceID { return (MTLResourceID){(uint64_t)_handle}; }
 - (BOOL)isShareable { return _surface != NULL; }
 - (BOOL)allowGPUOptimizedContents { return YES; }
-#if !TARGET_OS_SIMULATOR
+#if VMIA_METAL4_SDK
 - (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
+#elif !TARGET_OS_SIMULATOR
+// The same answer for Metal 4 on macOS 26 when this SDK has no MTLTextureSparseTier: 0 is its None.
+- (NSInteger)sparseTextureTier { return 0; }
 #endif
 - (id<MTLTexture>)createViewWithFormat:(MTLPixelFormat)pixelFormat type:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange swizzle:(const MTLTextureSwizzleChannels *)swizzle {
     if (!_device || !_device->_connect || !_handle) return (id<MTLTexture>)self;
@@ -573,11 +585,23 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange swizzle:(MTLTextureSwizzleChannels)swizzle {
     return [self createViewWithFormat:pixelFormat type:textureType levels:levelRange slices:sliceRange swizzle:&swizzle];
 }
-#if !TARGET_OS_SIMULATOR
+#if VMIA_METAL4_SDK
 - (id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)desc {
     if (!desc) return (id<MTLTexture>)self;
     MTLTextureSwizzleChannels sw = desc.swizzle;
     return [self createViewWithFormat:desc.pixelFormat type:desc.textureType levels:desc.levelRange slices:desc.sliceRange swizzle:&sw];
+}
+#elif !TARGET_OS_SIMULATOR
+// Metal 4's view of a MTLTextureViewDescriptor, which this SDK does not declare: its properties are
+// read by message, so that a bundle built with an older SDK answers macOS 26's callers the same.
+- (id<MTLTexture>)newTextureViewWithDescriptor:(id)desc {
+    if (!desc) return (id<MTLTexture>)self;
+    MTLTextureSwizzleChannels sw = ((MTLTextureSwizzleChannels (*)(id, SEL))objc_msgSend)(desc, sel_registerName("swizzle"));
+    MTLPixelFormat format = ((MTLPixelFormat (*)(id, SEL))objc_msgSend)(desc, sel_registerName("pixelFormat"));
+    MTLTextureType type = ((MTLTextureType (*)(id, SEL))objc_msgSend)(desc, sel_registerName("textureType"));
+    NSRange levels = ((NSRange (*)(id, SEL))objc_msgSend)(desc, sel_registerName("levelRange"));
+    NSRange slices = ((NSRange (*)(id, SEL))objc_msgSend)(desc, sel_registerName("sliceRange"));
+    return [self createViewWithFormat:format type:type levels:levels slices:slices swizzle:&sw];
 }
 #endif
 - (void)getBytes:(void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
