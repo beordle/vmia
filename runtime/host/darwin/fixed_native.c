@@ -3380,7 +3380,7 @@ static const ShadowSharedBanks *shared_banks_start(const DarwinGuestSpace *space
         requested = DARWIN_SHADOW_SHARE_JIT;
         allow_fallback = 0;
     }
-    if (darwin_shared_banks_make(&shared_banks, 8, requested, allow_fallback)) return NULL;
+    if (darwin_shared_banks_make(&shared_banks, 12, requested, allow_fallback)) return NULL;
     shared_base_instance = base_instance;
     shared_instance = local;
     void *area = local->shared->code_share_area.bytes;

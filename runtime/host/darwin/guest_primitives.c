@@ -616,7 +616,8 @@ static int host_service_surface(const DarwinSurfaceLayout *layout, const uint8_t
             result = KERN_SUCCESS;
         }
     }
-    (void)IOConnectTrap1(conn, 1, out.id);
+    (void)IOConnectTrap1(conn, 4, out.id); // RELEASE
+    (void)IOConnectTrap1(conn, 5, out.id); // DESTROY_MAPPING
     return result;
 }
 
