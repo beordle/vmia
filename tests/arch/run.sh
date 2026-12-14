@@ -51,6 +51,14 @@ translator_objects=$(for source in $translator; do objects_name "$out/obj" "$sou
 translator_built=1
 for object in $translator_objects; do [ -f "$object" ] || translator_built=0; done
 
+# A test that fails runs again alone, and one that then passes is a flake: it fails the run unless
+# tests/flaky/known.txt registers it (tests/flaky/flaky.sh, refactor/49-flaky.md). A guest's case
+# is NAME(CPU).
+. "$here/../../flaky/flaky.sh"
+flaky_init "$(CDPATH= cd -- "$here/../../.." && pwd)" "arch-$arch" "$out" \
+    "sh tests/arch/run.sh $arch OUT && OUT/{case}"
+arch_attempt() { "$out/$1" >"$out/$1.log" 2>&1; }
+
 passed=0
 failed=
 for test in $tests; do
@@ -73,8 +81,12 @@ for test in $tests; do
         sed 's/^/    /' "$out/$name.log"
     else
         sed 's/^/    /' "$out/$name.log"
-        printf '%s: FAILED\n' "$name"
-        failed="$failed $name"
+        printf '%s: attempt 1 failed; it runs again alone\n' "$name"
+        if flaky_retry "$name" "$out/$name.log" arch_attempt "$name"; then
+            passed=$((passed + 1))
+        else
+            failed="$failed $name"
+        fi
     fi
 done
 
@@ -97,6 +109,10 @@ if [ -n "$guests" ]; then
     fi
 fi
 translator=$(runtime_target_sources "$runtime" "arch-$arch-tests")
+guest_attempt() { # name cpu
+    # shellcheck disable=SC2086 # runner and its option are words, or none
+    ${runner:+$runner -cpu $2 $qemu_flags} "$out/$1" >"$out/$1.$2.log" 2>&1
+}
 for test in $guests; do
     base_name=$(basename "$test" .c)
     sources=$translator
@@ -142,15 +158,19 @@ for test in $guests; do
             continue
         fi
         for cpu in $cpus; do
-            # shellcheck disable=SC2086 # runner and its option are words, or none
-            if ${runner:+$runner -cpu $cpu $qemu_flags} "$out/$name" >"$out/$name.$cpu.log" 2>&1; then
+            if guest_attempt "$name" "$cpu"; then
                 passed=$((passed + 1))
                 printf '%s (%s): ok\n' "$name" "$cpu"
                 sed 's/^/    /' "$out/$name.$cpu.log"
             else
                 sed 's/^/    /' "$out/$name.$cpu.log"
-                printf '%s (%s): FAILED\n' "$name" "$cpu"
-                failed="$failed $name($cpu)"
+                printf '%s(%s): attempt 1 failed; it runs again alone\n' "$name" "$cpu"
+                flaky_reproduce="${zig:+ZIG=$zig }sh tests/arch/run.sh $arch OUT && ${runner:+$runner -cpu $cpu $qemu_flags }OUT/$name"
+                if flaky_retry "$name($cpu)" "$out/$name.$cpu.log" guest_attempt "$name" "$cpu"; then
+                    passed=$((passed + 1))
+                else
+                    failed="$failed $name($cpu)"
+                fi
             fi
         done
     done
@@ -211,6 +231,8 @@ if [ "$arch" = aarch64 ]; then
         failed="$failed $name"
     fi
 fi
+
+flaky_done
 
 if [ -n "$failed" ]; then
     printf '%s translator tests failed:%s\n' "$arch" "$failed"

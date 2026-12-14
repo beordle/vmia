@@ -34,7 +34,8 @@
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
-# E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler)
+# E  core/ unit tests and the command line's (tests/cli) build and pass (host C compiler), and the
+#    self-test of the reruns and the registry of known intermittent failures (tests/flaky/selftest.sh)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  read-only IR reuse (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
@@ -146,6 +147,11 @@
 #   JOBS       how many checks run at once (default: the CPU count; 1 runs them one by one). The
 #              build checks run first, then L, S, N, M, H and U, then R, then P alone; each verdict
 #              line ends with its time
+#
+# A test case that fails (tests/linux, tests/core, tests/arch, the external suites) runs again alone,
+# and one that then passes is a flake: its check fails unless tests/flaky/known.txt registers it.
+# The last lines list the failures, the flakes and the registered flakes that fired, each with a
+# command that reproduces it (tests/flaky/flaky.py report; runtime/refactor/49-flaky.md).
 set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -163,7 +169,7 @@ scenarios='
 runtime/refactor/*                  -
 .github/*                           -
 tests/elf-runtime/backends.py       U
-tests/elf-runtime/suite.py          U
+tests/elf-runtime/suite.py          EU
 tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/fixtures/hv_fault_range.c I
@@ -359,6 +365,7 @@ tests/android/boot_perf.py          I
 tests/android/test_cold_boot.py     I
 tests/android/*                     L
 tests/cli/*                         E
+tests/flaky/*                       ELXU
 tests/arch/*                        X
 tests/windows/*                     WS
 tests/linux/inet_local.c            ILK
@@ -796,7 +803,8 @@ check_H() {
 
 check_E() {
     if [ -x "$runtime/../tests/core/run.sh" ] || [ -f "$runtime/../tests/core/run.sh" ]; then
-        if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E" && CC="$cc" sh "$runtime/../tests/cli/run.sh" "$out/E/cli"; then
+        if CC="$cc" sh "$runtime/../tests/core/run.sh" "$out/E" && CC="$cc" sh "$runtime/../tests/cli/run.sh" "$out/E/cli" &&
+                sh "$runtime/../tests/flaky/selftest.sh" "$out/E/flaky"; then
             pass E
         else
             fail E "core and command line unit tests"
@@ -1766,6 +1774,10 @@ run_stage T
 report_stage T
 run_stage U
 report_stage U
+# Every test case that failed an attempt, in any check (tests/flaky/flaky.py report).
+if [ -n "$(find "$out" -name flaky-records.tsv -size +0 2>/dev/null | head -n 1)" ] && command -v python3 >/dev/null 2>&1; then
+    python3 "$runtime/../tests/flaky/flaky.py" report "$out" | grep -v '^flaky: history' || :
+fi
 if [ -n "$failed" ]; then
     printf 'failed checks:%s [%ss]\n' "$failed" "$(( $(now) - started ))"
     exit 1
