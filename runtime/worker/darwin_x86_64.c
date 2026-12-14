@@ -484,7 +484,7 @@ static const DebugOptionInfo worker_debug_options[] = {
     {NULL, NULL, NULL},
 };
 const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_options, gdb_rsp_debug_options,
-                                                         worker_debug_options, NULL};
+                                                         snapshot_session_debug_options, worker_debug_options, NULL};
 // Rosetta's process has no App Sandbox: the worker is this executable itself.
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,

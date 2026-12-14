@@ -65,7 +65,6 @@ host/darwin/rootfs.c ELFRUN_LAUNCHD_ALLOW
 host/darwin/rootfs.c ELFRUN_LAUNCHD_PLIST
 host/darwin/rootfs.c ELFRUN_ROOT_UPPER
 host/darwin/rootfs.c ELFRUN_TRACE
-host/posix/snapshot_session.c VMIA_SNAP_PROF
 worker/darwin_aarch64.c ELFRUN_DARWIN_INIT
 worker/darwin_aarch64.c ELFRUN_OSLOG_STDERR
 worker/darwin_aarch64.c ELFRUN_SYSCALL_STATS

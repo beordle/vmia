@@ -7,10 +7,15 @@
 #include "core/instance/instance.h"
 #include "core/snapshot/session_coord.h"
 #include "core/snapshot/snapshot.h"
+#include "core/util/debug_options.h"
 
 // Shared POSIX multi-host-process session snapshot coordination (leader and peer).
 // Used by both host/darwin/snapshot_gate.c and worker/linux_x86_64.c to drive
 // Instance.snapshot_coord (KernelSnapshotCoord) without duplicating the protocol.
+
+// The switches of the session snapshot (core/util/debug_options.h), which the workers that take
+// one list.
+extern const DebugOptionInfo snapshot_session_debug_options[];
 
 // Collects all live guest PIDs in `inst->processes`, placing `leader_pid` at index 0.
 // Returns 0 on success, or -1 if the instance has more than SNAPSHOT_SESSION_LIMIT live processes.

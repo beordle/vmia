@@ -2747,10 +2747,10 @@ const DebugOptionInfo linux_worker_debug_options[] = {
 const DebugOptionInfo *const instance_debug_options[] = {
 #if defined(__aarch64__)
     aarch64_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_syscall_filter_debug_options,
-    host_file_debug_options, linux_worker_debug_options, window_debug_options, NULL,
+    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options, NULL,
 #else
     x86_shadow_debug_options, gdb_rsp_debug_options, linux_shadow_debug_options, linux_interp_debug_options, linux_syscall_filter_debug_options,
-    host_file_debug_options,  linux_worker_debug_options, window_debug_options, NULL,
+    host_file_debug_options, snapshot_session_debug_options, linux_worker_debug_options, window_debug_options, NULL,
 #endif
 };
 
