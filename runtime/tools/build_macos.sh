@@ -42,7 +42,7 @@ codesign --force --sign - --entitlements "$source_dir/host/darwin/hv.plist" "$bu
 # The sandbox grants the network on every build: whether the guest has one is the instance's egress
 # setting (vmia run --egress, core/net/egress.h; deny keeps it off), the same on every host.
 entitlements="$source_dir/host/darwin/sandbox.plist"
-if [ "${ELFRUN_BUILD_SHARED_CODE:-0}" = "1" ]; then
+if [ "${ELFRUN_BUILD_SHARED_CODE:-1}" = "1" ]; then
     entitlements="$build_dir/sandbox-share.plist"
     cp "$source_dir/host/darwin/sandbox.plist" "$entitlements"
     /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.allow-unsigned-executable-memory bool true' "$entitlements"
