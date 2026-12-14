@@ -58,6 +58,7 @@
 - 接入的测试框架：
   - `tests/linux/run.sh`（检查 L、K）：`expect` 的状态不对、`expect_line`/`expect_same` 的输出不对，都重跑该用例（后两者重跑最后一个 `expect` 的命令再检查同一项；对别的用例的输出检查不重跑，直接失败）。用例挂起被看门狗结束时，stderr 末尾加一行 `harness: hung after N s; last line: ...`，挂起也能写特征。`LINUX_TEST_ONLY="NAME ..."` 只跑指定用例，复现命令用它。compat_fuzz 的用例也是 `expect`，一并覆盖。
   - `tests/core/run.sh`（检查 E 和 moon 的 `unit-core-*`）、`tests/arch/run.sh`（检查 X；guest 用例的 id 是 `NAME(CPU)`）。
+  - `tests/elf-runtime/suite.py` 自己的用例（检查 U 的 Go 负载 `app.go-preempt`、`app.go-stress`，以及 macOS、Windows 作业用它跑的用例）：`execute` 的用例循环经过 `rerun_failures`，一个 `FAIL` 的用例当场单独再跑，各次的记录合成一条（`attempts` 字段保留每次的 `detail`）；未登记的 flake 记为 `FAIL`，`detail` 以 `flaky (passed on rerun)` 开头。套件 id 是 `elf-runtime`，cell 是 `BACKEND-ARCH`（如 `linux-native-x86_64`）。有 `--json` 时，失败尝试的 `detail` 存为 `JSON名.flaky/CASE.attemptN.log`，记录写在同一目录的 `flaky-records.tsv`。`--no-rerun` 关掉重跑（复现命令用它，配 `--repeat 20`）。`execute_desktop`（`desktop-runtime` 的图形会话用例）没有接入。
   - 外部套件（`tests/external/matrix.py`，检查 U）：一个 `regression` 判定的用例单独重跑，通过则判 `flaky-registered` 或 `flaky-unregistered`（后者是错误），各次日志存为 `NAME.attemptN.txt`，记录写在结果目录的 `flaky-records.tsv`。
 - `tests/flaky/flaky.py report ROOT`：收集 ROOT 下所有 `flaky-records.tsv`，列出失败、未登记的 flake（附失败输出末尾和一段可以填进登记表的草稿）、触发了的登记项，每项带复现命令。`--summary` 追加 Markdown（CI 的 `GITHUB_STEP_SUMMARY`），`--evidence` 复制失败尝试的日志（CI 上传为 artifact），`--history` 维护历史。`check_build.sh` 在所有检查之后打印同样的文字报告。
 
@@ -69,11 +70,11 @@ CI 上这个文件放在 Actions cache 里（`suites.yml` 的 linux 作业），
 
 ## 6. 没做的、没验证的
 
-- macOS、Windows 原生作业（`tests/windows/native_smoke.py`）、wine 下的 S/N/M、Go 套件（`suite.py` 的 `app.go-*`）、`tests/migrate` 都还没接入重跑；其中 `tests/migrate/run.sh` 的 `windows-snapshot-publication`（90-known-defects.md）因此还不在登记表里。
+- macOS 作业的 shell 测试框架、Windows 原生作业（`tests/windows/native_smoke.py`）、wine 下的 S/N/M、`suite.py` 的 `desktop-runtime` 用例、`tests/migrate` 都还没接入重跑；`suite.py` 自己的用例接入了，但在 macOS、Windows 上没有运行过，`platform-baseline.yml` 也还不收集它们的记录；其中 `tests/migrate/run.sh` 的 `windows-snapshot-publication`（90-known-defects.md）因此还不在登记表里。
 - `vmia:ci-linux` 里由 moon 直接跑的 `unit-core-*` 不经过 `check_build.sh`，所以它们的记录只出现在 CI 的报告步骤里（该步骤扫描整个 `.moon/cache/out`），本地要自己运行 `flaky.py report`。
 - 历史只有在 `main` 上跑过若干次以后才有意义；写这一节时还没在 CI 上运行过。
 - 一个读取别的用例写下的文件的 `tests/linux` 用例，单独重跑时可能因为环境不同而结果不同。判定只会更严格（重跑失败就是失败），不会更宽松；但复现命令要把两个用例都写进 `LINUX_TEST_ONLY`。
 
 ## 7. 自检
 
-`tests/flaky/selftest.sh`（检查 E）：`fixture.sh` 是一个用 `flaky.sh` 的小测试框架，用例按名字在第几次尝试失败；自带一张登记表。它证明：第一次失败、第二次通过的未登记用例让检查失败并标为 flaky；登记过且特征匹配的通过；特征不匹配、cell 不匹配、或第二次失败的输出不匹配特征的都算未登记；每次都失败的即使登记过也失败；失败尝试的日志都保留。Python 一侧（外部套件用的 `flaky.lookup`）对每个用例的判断与 shell 一侧一致；`report` 三类都列出、给出复现命令和登记草稿、把失败日志复制出去，并在两次运行没触发后把一个登记项报告为可以删除。自检的记录在结束时改名为 `fixture-records.tsv`，不会混进检查自己的报告。
+`tests/flaky/selftest.sh`（检查 E）：`fixture.sh` 是一个用 `flaky.sh` 的小测试框架，用例按名字在第几次尝试失败；自带一张登记表。它证明：第一次失败、第二次通过的未登记用例让检查失败并标为 flaky；登记过且特征匹配的通过；特征不匹配、cell 不匹配、或第二次失败的输出不匹配特征的都算未登记；每次都失败的即使登记过也失败；失败尝试的日志都保留。Python 一侧（外部套件用的 `flaky.lookup`）对每个用例的判断与 shell 一侧一致；`report` 三类都列出、给出复现命令和登记草稿、把失败日志复制出去，并在两次运行没触发后把一个登记项报告为可以删除。`suite.py` 的 `rerun_failures` 对几个替身用例（第一次失败后通过、登记过的、每次都失败的）给出同样的判定和记录。自检的记录在结束时改名为 `fixture-records.tsv`，不会混进检查自己的报告。

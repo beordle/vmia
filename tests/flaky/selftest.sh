@@ -11,6 +11,7 @@
 # when the entry is another cell's or its signature misses an attempt. flaky.py lookup (the
 # external suites' side) decides each case as flaky.sh did, and flaky.py report lists the three
 # kinds, keeps the failed attempts' logs, and reports an entry that stays quiet as one to remove.
+# tests/elf-runtime/suite.py's reruns (rerun_failures) decide stand-in cases alike.
 # Without python3 the Python half says that it skipped.
 set -eu
 
@@ -121,11 +122,52 @@ else
         grep -q "^$heading" "$out/summary.md" || problem "the summary has no \"$heading\""
     done
     [ -f "$out/evidence/fixture/fails-twice.attempt2.log" ] || problem 'the evidence does not keep the failed attempts'
+    # tests/elf-runtime/suite.py's own cases (the Go workloads of check U): rerun_failures over
+    # stand-in cases that fail their first N attempts, with a registry of its own.
+    python3 - "$here/../elf-runtime" "$out/suite" >"$out/suite.log" 2>&1 <<'EOF' || problem "suite.py's reruns decided otherwise: $(grep '^problem' "$out/suite.log" | tr '\n' ' ')"
+import sys
+import types
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import suite
+out = Path(sys.argv[2])
+out.mkdir(parents=True)
+(out / 'known.txt').write_text('flaky  elf-runtime:registered-*  -- stand-ins\n    cells      linux-native-*\n'
+                               '    first      2026-12-14\n    signature  ^FAIL attempt [0-9]$\n'
+                               '    reproduce  sh tests/flaky/selftest.sh\n    todo       runtime/refactor/49-flaky.md 自检\n')
+load = suite.flaky.load
+suite.flaky.load = lambda: load(out / 'known.txt')
+failing = {'passes': 0, 'fails-once': 1, 'registered-once': 1, 'registered-always': 9}
+args = types.SimpleNamespace(no_rerun=False, json=out / 'linux-native.json')
+(out / 'linux-native.flaky').mkdir()
+results, tries = [], {}
+for case in suite.rerun_failures(args, list(failing), results, 'linux-native-x86_64'):
+    tries[case] = tries.get(case, 0) + 1
+    record = {'case': case, 'trial': 1, 'result': 'PASS'}
+    if tries[case] <= failing[case]:
+        record.update(result='FAIL', detail=f'FAIL attempt {tries[case]}')
+    results.append(record)
+got = {record['case']: (record['result'], record.get('detail', '')) for record in results}
+want = {'passes': ('PASS', ''), 'fails-once': ('FAIL', 'flaky (passed on rerun): failed, then passed on attempt 2'),
+        'registered-once': ('PASS', ''), 'registered-always': ('FAIL', 'failed all 3 attempts: FAIL attempt 3')}
+problems = [case for case in want if len(results) != 4 or got[case][0] != want[case][0]
+            or not got[case][1].startswith(want[case][1])]
+problems += [] if 'flaky' in results[2] and len(results[1]['attempts']) == 2 else ['registered-once']
+records = (out / 'linux-native.flaky' / 'flaky-records.tsv').read_text().splitlines()
+verdicts = [line.split('\t')[4] + ' ' + line.split('\t')[5] for line in records]
+problems += [] if verdicts == ['flaky fail,pass', 'flaky-registered fail,pass', 'fail fail,fail,fail'] else ['records']
+problems += [] if (out / 'linux-native.flaky' / 'registered-always.attempt3.log').is_file() else ['logs']
+for case in problems:
+    print(f'problem {case}: {got.get(case)}')
+(out / 'linux-native.flaky' / 'flaky-records.tsv').rename(out / 'linux-native.flaky' / 'fixture-records.tsv')
+sys.exit(bool(problems))
+EOF
 fi
 
 # The verdicts, one line each; everything when something is wrong.
 printf 'flaky self-test: the fixture cases decided as they must:\n'
 grep -E '^[a-z-]+: (ok|FAILED)' "$out/run.log" | sed 's/;.*/)/; s/^/  /'
+grep -E '^(PASS|FAIL) ' "$out/suite.log" 2>/dev/null | sed 's/;.*//; s/^/  suite.py: /' || :
 if [ "$problems" -ne 0 ]; then
     sed 's/^/    /' "$out/run.log" "$out/report.3" 2>/dev/null || :
     printf 'flaky self-test: %d problems\n' "$problems"

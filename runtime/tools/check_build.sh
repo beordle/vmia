@@ -169,7 +169,7 @@ scenarios='
 runtime/refactor/*                  -
 .github/*                           -
 tests/elf-runtime/backends.py       U
-tests/elf-runtime/suite.py          U
+tests/elf-runtime/suite.py          EU
 tests/elf-runtime/hv_fixed_elf.sh    I
 tests/elf-runtime/fixtures/hv_fixed_aarch64.* I
 tests/elf-runtime/fixtures/hv_fault_range.c I
