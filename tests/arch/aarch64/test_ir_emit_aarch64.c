@@ -375,6 +375,189 @@ static void test_diff_real_lifted_aarch64(void) {
     }
     ir_block_destroy(&b);
 }
+
+static void test_diff_edge_cases(void) {
+    TestRam ram;
+    for (size_t i = 0; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)(i * 13u + 5u);
+
+    // 1. All 6 comparisons across all 4 integer widths + BSWAP/UMULH/SMULH/POPCNT/PARITY8/DIV2
+    static const IrType types[] = {IR_I8, IR_I16, IR_I32, IR_I64};
+    static const IrOpcode cmps[] = {IR_EQ, IR_NE, IR_LTU, IR_LEU, IR_LTS, IR_LES};
+    static const uint64_t edge[] = {0, 1, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff,
+                                    0x7fffffff, 0x80000000u, UINT64_C(0x7fffffffffffffff),
+                                    UINT64_C(0x8000000000000000), UINT64_MAX};
+    for (size_t ti = 0; ti < 4; ++ti) {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0x6000);
+        IrValue a = ir_get(&b, types[ti], (uint32_t)offsetof(TestState, r[0]));
+        IrValue bv = ir_get(&b, types[ti], (uint32_t)offsetof(TestState, r[1]));
+        IrValue acc = ir_const(&b, IR_I64, 0);
+        for (size_t ci = 0; ci < 6; ++ci) {
+            IrValue c = ir_conv(&b, IR_ZEXT, IR_I64, ir_cmp(&b, cmps[ci], a, bv));
+            acc = ir_bin(&b, IR_OR, ir_bin(&b, IR_SHL, acc, ir_const(&b, IR_I64, 1)), c);
+        }
+        IrValue pc = ir_un(&b, IR_POPCNT, a);
+        IrValue p8 = ir_un(&b, IR_PARITY8, a);
+        IrValue sw = (types[ti] == IR_I8) ? a : ir_un(&b, IR_BSWAP, a);
+        IrValue sel = ir_select(&b, ir_cmp(&b, IR_NE, bv, ir_const(&b, types[ti], 0)), a, bv);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[2]), acc);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[3]), types[ti] == IR_I64 ? pc : ir_conv(&b, IR_ZEXT, IR_I64, pc));
+        ir_put(&b, (uint32_t)offsetof(TestState, r[4]), ir_conv(&b, IR_ZEXT, IR_I64, p8));
+        ir_put(&b, (uint32_t)offsetof(TestState, r[5]), types[ti] == IR_I64 ? sw : ir_conv(&b, IR_ZEXT, IR_I64, sw));
+        ir_put(&b, (uint32_t)offsetof(TestState, r[6]), types[ti] == IR_I64 ? sel : ir_conv(&b, IR_ZEXT, IR_I64, sel));
+        ir_term_jump_ind(&b, ir_const(&b, IR_I64, 0x6100), IR_HINT_RETURN);
+
+        for (size_t i = 0; i < sizeof(edge) / sizeof(edge[0]); ++i) {
+            TestState st;
+            memset(&st, 0, sizeof(st));
+            st.r[0] = edge[i];
+            st.r[1] = edge[(i * 5 + 3) % (sizeof(edge) / sizeof(edge[0]))];
+            diff_block(&b, &st, sizeof(st), &ram, 1);
+        }
+        ir_block_destroy(&b);
+    }
+
+    // 2. 64-bit UMULH/SMULH + 128-by-64 UDIV2/UREM2/SDIV2/SREM2/FAULTS + IR_TERM_TRAP
+    {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0x7000);
+        IrValue hi = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+        IrValue lo = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[1]));
+        IrValue d = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[2]));
+        ir_put(&b, (uint32_t)offsetof(TestState, r[3]), ir_bin(&b, IR_UMULH, lo, d));
+        ir_put(&b, (uint32_t)offsetof(TestState, r[4]), ir_bin(&b, IR_SMULH, lo, d));
+        ir_put(&b, (uint32_t)offsetof(TestState, r[5]), ir_div2(&b, IR_UDIV2, hi, lo, d));
+        ir_put(&b, (uint32_t)offsetof(TestState, r[6]), ir_div2(&b, IR_SREM2, hi, lo, d));
+        IrValue uf = ir_conv(&b, IR_ZEXT, IR_I64, ir_div2(&b, IR_UDIV2_FAULTS, hi, lo, d));
+        IrValue sf = ir_conv(&b, IR_ZEXT, IR_I64, ir_div2(&b, IR_SDIV2_FAULTS, hi, lo, d));
+        ir_put(&b, (uint32_t)offsetof(TestState, r[7]), ir_bin(&b, IR_OR, ir_bin(&b, IR_SHL, uf, ir_const(&b, IR_I64, 1)), sf));
+        ir_term_trap(&b, IR_TRAP_BREAKPOINT, 0x7004, 0x1234);
+
+        TestState st;
+        memset(&st, 0, sizeof(st));
+        st.r[0] = 3;
+        st.r[1] = UINT64_C(0x123456789abcdef0);
+        st.r[2] = 17;
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        st.r[2] = 0; // divide by zero
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        st.r[0] = UINT64_MAX;
+        st.r[1] = UINT64_C(0x8000000000000000);
+        st.r[2] = UINT64_MAX; // signed overflow
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        ir_block_destroy(&b);
+    }
+
+    // 3. Memory edge cases: wraparound addr (UINT64_MAX), boundary straddle, IR_MEM_ALIGNED,
+    //    IR_MEM_STACK, unaligned state offset, and LOAD_STATE/STORE_STATE.
+    {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0x8000);
+        IrValue addr = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+        IrValue v = ir_load(&b, IR_I64, addr, IR_MEM_ALIGNED | IR_MEM_STACK);
+        // Unaligned state offset (offset 3 inside TestState)
+        ir_put(&b, 3, ir_conv(&b, IR_TRUNC, IR_I32, v));
+        ir_term_jump(&b, 0x8004);
+
+        uint64_t addrs[] = {8, 12, 250, 256, UINT64_MAX - 2, UINT64_MAX};
+        for (size_t i = 0; i < sizeof(addrs) / sizeof(addrs[0]); ++i) {
+            TestState st;
+            memset(&st, 0, sizeof(st));
+            st.r[0] = addrs[i];
+            diff_block(&b, &st, sizeof(st), &ram, 1);
+            diff_block(&b, &st, sizeof(st), &ram, 0);
+        }
+        ir_block_destroy(&b);
+    }
+
+    // 4. Large block (> 2100 ops) to exercise emit_load_val / emit_store_val offset > 32760 path.
+    {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0x9000);
+        IrValue v = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+        IrValue step = ir_const(&b, IR_I64, 3);
+        for (int k = 0; k < 2100; ++k) v = ir_bin(&b, IR_ADD, v, step);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[1]), v);
+        ir_term_jump(&b, 0x9004);
+
+        TestState st;
+        memset(&st, 0, sizeof(st));
+        st.r[0] = 100;
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        ir_block_destroy(&b);
+    }
+}
+
+static void test_diff_random_ir_blocks(void) {
+    static const IrType types[] = {IR_I8, IR_I16, IR_I32, IR_I64};
+    static const IrOpcode bin_ops[] = {
+        IR_ADD, IR_SUB, IR_MUL, IR_AND, IR_OR, IR_XOR, IR_ANDN,
+        IR_SHL, IR_SHR, IR_SAR, IR_ROL, IR_ROR,
+        IR_UDIV, IR_UREM, IR_SDIV, IR_SREM,
+    };
+    static const IrOpcode un_ops[] = {IR_NOT, IR_NEG, IR_CLZ, IR_CTZ, IR_POPCNT};
+    static const IrOpcode cmp_ops[] = {IR_EQ, IR_NE, IR_LTU, IR_LEU, IR_LTS, IR_LES};
+
+    TestRam ram;
+    uint64_t seed = UINT64_C(0xdeadbeefcafebabe);
+    for (size_t i = 0; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)xorshift64(&seed);
+
+    for (int iter = 0; iter < 500; ++iter) {
+        IrType ty = types[xorshift64(&seed) & 3u];
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0xa000);
+
+        IrValue pool[32];
+        int npool = 0;
+        for (int r = 0; r < 4; ++r)
+            pool[npool++] = ir_get(&b, ty, (uint32_t)(offsetof(TestState, r[0]) + (size_t)r * 8u));
+
+        int nops = 6 + (int)(xorshift64(&seed) % 14u);
+        for (int k = 0; k < nops && npool < 30; ++k) {
+            uint64_t pick = xorshift64(&seed) % 10u;
+            IrValue a = pool[xorshift64(&seed) % (uint64_t)npool];
+            IrValue bv = pool[xorshift64(&seed) % (uint64_t)npool];
+            if (pick < 5) {
+                IrOpcode op = bin_ops[xorshift64(&seed) % (sizeof(bin_ops) / sizeof(bin_ops[0]))];
+                pool[npool++] = ir_bin(&b, op, a, bv);
+            } else if (pick < 7) {
+                IrOpcode op = un_ops[xorshift64(&seed) % (sizeof(un_ops) / sizeof(un_ops[0]))];
+                pool[npool++] = ir_un(&b, op, a);
+            } else if (pick < 9) {
+                IrOpcode cop = cmp_ops[xorshift64(&seed) % 6u];
+                IrValue cond = ir_cmp(&b, cop, a, bv);
+                IrValue c = pool[xorshift64(&seed) % (uint64_t)npool];
+                pool[npool++] = ir_select(&b, cond, a, c);
+            } else {
+                pool[npool++] = ir_const(&b, ty, xorshift64(&seed));
+            }
+        }
+        // Write final 4 values back to state
+        for (int r = 0; r < 4; ++r) {
+            IrValue v = pool[npool - 1 - (r % npool)];
+            IrValue w = (ty == IR_I64) ? v : ir_conv(&b, (r & 1) ? IR_SEXT : IR_ZEXT, IR_I64, v);
+            ir_put(&b, (uint32_t)(offsetof(TestState, r[4]) + (size_t)r * 8u), w);
+        }
+        if (iter & 1) ir_term_jump(&b, 0xa004);
+        else {
+            IrValue cond = ir_cmp(&b, IR_NE, pool[npool - 1], ir_const(&b, ty, 0));
+            ir_term_branch(&b, cond, 0xa100, 0xa200);
+        }
+
+        if (iter % 2 == 0) ir_optimize(&b);
+
+        TestState st;
+        memset(&st, 0, sizeof(st));
+        for (int r = 0; r < 8; ++r) st.r[r] = xorshift64(&seed);
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        ir_block_destroy(&b);
+    }
+}
 #endif
 
 static void test_emit_compile_only(void) {
@@ -404,6 +587,8 @@ int main(void) {
     test_diff_scalar_ops();
     test_diff_mem_calls_exits_and_fp();
     test_diff_real_lifted_aarch64();
+    test_diff_edge_cases();
+    test_diff_random_ir_blocks();
     jit_fini();
 #endif
     return check_result();
