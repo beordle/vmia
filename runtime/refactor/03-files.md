@@ -656,7 +656,7 @@ Darwin 的 `darwin_abi_smoke.sh` 在 `shm` 模式下使用只读系统根和独�
 
 **验证用例。** `rootfs.*`、`vfs.install`、`isolation.*`（验证沙箱边界没有被新的路径解析绕过）；`python.*`（大量 `stat`、`openat`）；`app.claude-install-arm64`；gVisor 的 `open`、`open_create`、`stat`、`statfs`、`mkdir`、`unlink`、`rename`、`link`、`symlink`、`readlink`、`chdir`、`getcwd`、`access`、`chmod`、`utimes`、`mknod`。
 
-**性能。** 在 macOS 上用 `ELFRUN_SYSCALL_STATS=1` 统计一次 Python 启动的代理请求数，改动前后对比，不应增加。
+**性能。** 在 macOS 上用 `ELFRUN_SYSCALL_STATS=1`（已删除；今天的 `--debug shadow-stats` 只打印系统调用的总数）统计一次 Python 启动的代理请求数，改动前后对比，不应增加。
 
 **风险。**
 
