@@ -1,0 +1,6 @@
+# pip.pure and pip.cext (run.sh): the dependencies of the packages they install, pinned, so that
+# their RESULT lines stay those of the references (reference/) when PyPI gains new releases.
+urllib3==2.3.0
+idna==3.10
+charset-normalizer==3.4.1
+certifi==2024.12.14

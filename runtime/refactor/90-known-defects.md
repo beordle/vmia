@@ -528,6 +528,16 @@ The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (
 
 `membarrier` 故意返回 `ENOSYS`（没有应用因此失败）。其余 x86-64 路由缺口见上文"syscall 表的缺口"。
 
+### CI 运行器上的未修失败（AMD EPYC 9754，非特权用户，2026-12-14）
+
+矩阵改为与提交的参考答案比较、rootfs 由 vmia 里的 apk 构建之后（49-app-matrix.md），在项目的 Linux 运行器上以 CI 用户、在 CI 的 systemd 沙箱里跑完整矩阵（`check_build.sh --only T`）。三个工作负载时有时无地失败（最后一次完整运行 15 通过、3 失败：`go.test-nethttp`、`java.stress`、`node.npm`），都在共用的 x86-64 shadow 引擎或 Linux worker 一侧，未修，未在 Intel 机器上对照：
+
+| 应用 | 现象（失败签名） | 频率 | 已知的 | 处理 |
+| --- | --- | --- | --- | --- |
+| node（`node.npm`） | `npm ci` 的 node 进程以 `Segmentation fault`（退出 139）结束，约 2–4 秒处 | 单独重跑 4 次 3 次失败；完整矩阵三次都失败 | `--debug shadow-faults` 下仍然失败，且引擎没有报告任何故障：不是交给 guest 的 SIGSEGV，而是 worker 宿主进程自己死于 SIGSEGV。`--trace=sig,mem` 的最后几行是各线程的 `mmap`/`munmap`（64 KiB 的线程区），没有 `kill`；峰值 RSS 约 3 GB（原生约 1.4 秒完成） | 待查：在宿主上抓 core，看宿主 PC 落在翻译代码、引擎还是 worker |
+| Go 的 `go vet`（`go.test-nethttp` 的 `TestOmitHTTP2Vet`） | `--- FAIL: TestOmitHTTP2Vet (539.27s)`；先前在 rootfs 构建里 `go test -c` 自带的 vet 在 `crypto/internal/nistec/fiat` 上一直转着不结束 | 完整矩阵三次两次失败，单独重跑三次一次失败（原生整个 net/http 测试 6.4 秒）；通过的几次里有两次 build cache 是前一次运行留在 rootfs 的 `/root` 里的热缓存（5.8 秒），`run.sh` 改为每次运行一个空 `HOME` 之后的那次失败 | 原生通过；vmia 下其余 net/http 测试都通过，测试的 9 分钟内 vet 没有结束 | 待查。rootfs 构建用 `go test -c -vet=off` 避开（测试二进制与是否 vet 无关）；`run.sh` 现在让每次运行的 `HOME`（Go 的 build cache）都从空开始，这项失败因此每次都有机会出现，不会被前一次运行的缓存遮住 |
+| Java：`javac`（rootfs 构建）、`java.stress` | JVM 以 `Segmentation fault`（退出 139）结束，没有 `hs_err` 文件 | javac 五次三次，`java.stress` 完整矩阵三次一次；`-J-Xint`（只用解释器）六次全过；带 `--debug shadow-faults` 四次全过（只看到 HotSpot 正常的隐式空指针检查） | 与 JIT 有关；与上文已修的 `shadow-jit-relink`、`shadow-jit-neighbour` 同类的可能最大，但修了那两处的构建上仍出现 | 待查。rootfs 构建用 `javac -J-Xint`（类文件相同）；`java.stress` 照常用 JIT，失败就是矩阵的失败 |
+
 ### Wine 下的 32 位 Windows 应用（Linux worker，QQ 音乐）
 
 Alpine rootfs 里的 Wine 11.8（新式 WoW64），由 Linux worker 运行 32 位的 QQMusic.exe（内嵌 Chromium 内核 qbcore.dll），网络经 broker 拨号（`ELFRUN_EGRESS` 设为容器的 HTTP 代理）。程序到达登录界面（二维码已生成）。排查中找到的：
