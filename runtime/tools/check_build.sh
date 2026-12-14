@@ -105,11 +105,12 @@
 # U  External conformance suites (tests/external): the vendored trees match their UPSTREAM.txt digests,
 #    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
 #    oracle), the Linux worker and, where wine is present, the Windows x64 worker
-#    under wine, against the expectation files; the smoke subsets also build for aarch64. Needs an
-#    x86-64 Linux host and python3; skipped on other machines. Builds and the native results are
-#    kept in OUT_DIR/U, so a rerun with the same OUT_DIR is faster. In --full, not the development
-#    level: a cold run builds both suites (minutes). The full matrix (every case of both suites) is
-#    sh tests/external/nightly.sh OUT.
+#    under wine, against the expectation files; the smoke subsets also build for aarch64. gVisor's
+#    guard subset (about 350 cases across the syscall families) runs on linux-native and the Linux
+#    worker only. Needs an x86-64 Linux host and python3; skipped on other machines. Builds and the
+#    native results are kept in OUT_DIR/U, so a rerun with the same OUT_DIR is faster. In --full,
+#    not the development level: a cold run builds both suites (minutes). The full matrix (every
+#    case of both suites) is sh tests/external/nightly.sh OUT.
 # P  performance gate (tests/perf/bench.py gate): a fixed subset of the benchmark suite, native
 #    and the Linux worker, each case's ratio to native compared with
 #    tests/perf/baseline/linux-x86_64.json; fails above 1.75x the baseline ratio after a retry,
@@ -966,6 +967,13 @@ check_external_suites() {
         (
             python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/U" --zig "$zig" --jobs "$u_jobs" \
                 >"$out/U-$name.log" 2>&1 || echo "$name" >>"$out/U-$name.failed"
+            if [ "$name" = gvisor ]; then
+                # The guard (gvisor/subsets/guard.txt): about 350 cases across the syscall families that
+                # pass under the Linux worker, against the native run; x86-64 Linux only, no wine.
+                python3 "$suite" --suite gvisor --subset guard --cell x86_64-linux-native \
+                    --cell x86_64-linux-worker-shadow --work "$out/U" --results "$out/U/results-guard" \
+                    --zig "$zig" --jobs "$u_jobs" >"$out/U-guard.log" 2>&1 || echo gvisor-guard >>"$out/U-$name.failed"
+            fi
             python3 "$suite" --suite "$name" --subset smoke --cell aarch64-linux-native --build-only \
                 --work "$out/U" --zig "$zig" --jobs "$u_jobs" >>"$out/U-$name.log" 2>&1 ||
                 echo "$name-aarch64" >>"$out/U-$name.failed"
@@ -980,6 +988,8 @@ check_external_suites() {
         fi
     done
     grep -E '^x86_64-[a-z0-9@-]+: [0-9]+/[0-9]+ valid' "$out/U.log" | sed 's/^/  /' || true
+    grep -E '^x86_64-[a-z0-9@-]+: [0-9]+/[0-9]+ valid' "$out/U-guard.log" | sed 's/^/  gvisor guard: /' || true
+    cat "$out/U-guard.log" >>"$out/U.log"
     if [ -n "$u_failed" ]; then
         sed 's/^/    /' "$out/U.log" | tail -n 40
         printf '  external suites:%s\n' "$u_failed"
