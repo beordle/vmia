@@ -582,6 +582,15 @@ async function shellCases(browser, url, mode) {
   else failed(`${mode}: crossOriginIsolated`, `${isolated}`);
   await expectOutput(page, `${mode}: ls / | wc -l`, 'ls / | wc -l', '17');
   if (mode === 'isolated') {
+    // The banner: one sentence, what to try, the repository.
+    const banner = await page.evaluate(() => {
+      const intro = document.getElementById('intro');
+      return {shown: Boolean(intro && !intro.hidden && intro.offsetHeight), text: intro?.textContent ?? '',
+              link: intro?.querySelector('a')?.href ?? ''};
+    });
+    if (banner.shown && /Run something, then Save/.test(banner.text) && /^https:\/\/github\.com\//.test(banner.link))
+      ok(`banner (${banner.link})`);
+    else failed('banner', JSON.stringify(banner));
     await expectOutput(page, 'printf %.3f', "printf '%.3f\\n' 3.14159", '3.142');
     await expectOutput(page, 'tty', 'tty', '/dev/pts/0');
     // ^C interrupts the foreground job and the prompt comes back at once.
