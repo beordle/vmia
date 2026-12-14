@@ -771,12 +771,23 @@ static uint64_t rdtsc_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
 }
 static const IrHelper rdtsc_helper = {"rdtsc", rdtsc_fn, IR_HELPER_READS_STATE, X86_HELPER_RDTSC, 1};
 
+// 1 when the guest's CPU is AMD's (x86_cpu_vendor), else 0: asked when the code runs, so that a
+// block lifted once (cached, or made ahead of time on another host) follows the guest it runs for,
+// a restored one's included (GuestCpuModel.vendor is the recorded one).
+static uint64_t vendor_amd_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
+    (void)a, (void)b, (void)c;
+    return x86_cpu_vendor(state) == GUEST_CPU_VENDOR_AMD;
+}
+static const IrHelper vendor_amd_helper = {"vendor_amd", vendor_amd_fn, IR_HELPER_READS_STATE, X86_HELPER_VENDOR_AMD,
+                                           1};
+
 const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT] = {
     [X86_HELPER_RCL] = &rcl_helper,         [X86_HELPER_RCR] = &rcr_helper,
     [X86_HELPER_CPUID] = &cpuid_helper,     [X86_HELPER_RDTSC] = &rdtsc_helper,
     [X86_HELPER_SSE] = &x86_sse_helper,     [X86_HELPER_X87] = &x86_x87_helper,
     [X86_HELPER_X87_STORE] = &x86_x87_store_helper, [X86_HELPER_SSE_EXACT] = &x86_sse_exact_helper,
     [X86_HELPER_AVX] = &x86_avx_helper,     [X86_HELPER_AVX_SCRATCH] = &x86_avx_scratch_helper,
+    [X86_HELPER_VENDOR_AMD] = &vendor_amd_helper,
 };
 
 // ---- One instruction -------------------------------------------------------------------------
@@ -1530,12 +1541,23 @@ static void compat_push(Lift *l, unsigned size, IrValue val) {
     lift_write_reg(l, X86_RSP, 4, sp);
 }
 
-// PUSH of a segment register: ESP moves by the operand's size, and the selector is a 16-bit store,
-// which leaves the upper half of a 32-bit slot as it was, as Intel's CPUs do (an AMD CPU
-// zero-extends it, as the shadow engine does for a guest of AMD's: refactor/37-ir.md, 11.6).
+// PUSH of a segment register: ESP moves by the operand's size, and a 32-bit slot gets the selector
+// as the guest's vendor's CPU puts it there, which the SDM leaves to it (refactor/37-ir.md, 11.6):
+// Intel's with a 16-bit store, which leaves the upper half as it was, AMD's zero-extended. Two
+// 16-bit stores: AMD's 0 into the upper half, or Intel's selector into the lower one once more,
+// then the selector; the vendor is asked when the code runs (vendor_amd_helper).
 static void compat_push_selector(Lift *l, unsigned size, uint16_t selector) {
-    IrValue sp = bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, size));
-    ir_store(l->b, lift_zext(l, sp, IR_I64), lift_const(l, IR_I16, selector), IR_MEM_STACK);
+    if (size != 4) {
+        compat_push(l, size, C32(l, selector));
+        return;
+    }
+    IrValue sp = bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, 4));
+    IrValue sp64 = lift_zext(l, sp, IR_I64);
+    IrValue amd = ir_call(l->b, &vendor_amd_helper, IR_I32, IR_NONE, IR_NONE, IR_NONE);
+    IrValue value = lift_const(l, IR_I16, selector);
+    ir_store(l->b, sel(l, amd, bin(l, IR_ADD, sp64, C64(l, 2)), sp64), sel(l, amd, lift_const(l, IR_I16, 0), value),
+             IR_MEM_STACK);
+    ir_store(l->b, sp64, value, IR_MEM_STACK);
     lift_write_reg(l, X86_RSP, 4, sp);
 }
 

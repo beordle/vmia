@@ -1196,6 +1196,7 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
     const char *merr = kernel_mount_table_build(&worker.mounts, &plan, &self->kernel_files, &mproc, &worker.instance.instance);
     if (merr) { fprintf(stderr, "vmia-esp32: mount: %s\n", merr); return 125; }
     worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
+    worker.mounts.vfs.proc.cpu = &worker.cpu;
     if (wasm_stdio_open(&worker.stdio, &self->files)) return 125;
 
     Esp32SessionRestoreHost *sh = calloc(1, sizeof(*sh));
@@ -1341,6 +1342,7 @@ static int vmia_esp32_run_internal(const void *rootfs_pack, size_t rootfs_size, 
     const char *merr = kernel_mount_table_build(&worker.mounts, &plan, &self->kernel_files, &mproc, &worker.instance.instance);
     if (merr) { fprintf(stderr, "vmia-esp32: mount: %s\n", merr); return 125; }
     worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
+    worker.mounts.vfs.proc.cpu = &worker.cpu;
 
     if (tty ? wasm_stdio_open_console(&worker.stdio, &self->main_thread.task, &self->files, cols, rows)
             : wasm_stdio_open(&worker.stdio, &self->files)) {

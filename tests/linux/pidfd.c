@@ -105,6 +105,20 @@ static short revents(int fd, int timeout_ms) {
     return ready < 0 ? -1 : ready ? entry.revents : 0;
 }
 
+// The revents of the pidfd of a thread that is ending, once it has hung up. Linux's pidfd_poll has
+// it readable alone (POLLIN) from exit_notify, while the thread is ending (exit_state) but not yet
+// released, and readable and hung up once release_task has detached its pid, which wakes the pid's
+// pollers (kernel/pid.c __change_pid from 6.9, kernel/exit.c __unhash_process from 6.16);
+// pthread_join returns earlier still, at CLONE_CHILD_CLEARTID (mm_release). So a first poll for
+// POLLIN can see it alone. A poll that asks for no event waits for that wakeup: POLLHUP is always
+// reported. Every kernel with PIDFD_THREAD (6.9) has it; a missing one is the harness watchdog's.
+static short revents_thread_gone(int fd) {
+    struct pollfd entry = {.fd = fd, .events = 0};
+    if (fd < 0 || poll(&entry, 1, -1) < 0) return -1; // poll would wait on a negative one for ever
+    errno = 0; // a stale one would read as the poll's
+    return revents(fd, 0);
+}
+
 // The "Pid:" line of the pidfd's /proc/self/fdinfo, or -2 when it has none.
 static int fdinfo_pid(int fd) {
     char path[64], text[512];
@@ -446,7 +460,7 @@ static void test_thread(void) {
     close(task_directory);
     close(thread_gate[1]);
     pthread_join(thread, NULL);
-    check(revents(fd, 5000) == (POLLIN | POLLHUP), "thread-poll-ended", "readable and hung up once the thread ended");
+    check(revents_thread_gone(fd) == (POLLIN | POLLHUP), "thread-poll-ended", "readable and hung up once the thread ended");
     errno = 0;
     check(pidfd_send_signal(fd, 0, NULL, 0) < 0 && errno == ESRCH, "thread-signal-gone", "ESRCH once it ended");
     errno = 0;
@@ -533,7 +547,7 @@ static void test_clone_thread(void) {
     check(fdinfo_pid(pidfd) == tid, "clone-thread-fdinfo", "fdinfo's Pid: is the thread's id");
     check(revents(pidfd, 0) == 0, "clone-thread-running", "not readable while the thread runs");
     if (write(gate[1], "x", 1) != 1) return;
-    check(revents(pidfd, 5000) == (POLLIN | POLLHUP), "clone-thread-ended", "readable and hung up once it ended");
+    check(revents_thread_gone(pidfd) == (POLLIN | POLLHUP), "clone-thread-ended", "readable and hung up once it ended");
     close(gate[0]);
     close(gate[1]);
     close(pidfd);

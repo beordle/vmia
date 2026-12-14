@@ -33,11 +33,12 @@ if ref == "refs/heads/main":
     if push:
         allowed = ("release-preflight", "runtime")
     elif kind == "workflow_dispatch":
-        allowed = ("release-preflight", "runtime", "release", "wasm-sdk", "site")
+        allowed = ("release-preflight", "runtime", "release", "wasm-sdk", "site", "perf")
     elif kind == "schedule":
-        # The nightly prerelease: release.yml's schedule, on main's commit (refactor/51-release.md,
-        # section 4.2). GitHub runs a schedule only on the default branch.
-        allowed = ("release",)
+        # The nightly prerelease (release.yml, refactor/51-release.md section 4.2) and the nightly
+        # performance matrix (perf.yml, refactor/55-perf-matrix.md), on main's commit. GitHub runs a
+        # schedule only on the default branch.
+        allowed = ("release", "perf")
 elif kind == "merge_group" and re.fullmatch(r"refs/heads/gh-readonly-queue/main/pr-[0-9]+-[0-9a-f]{40}", ref):
     # The merge queue's candidate for main: the maintainer put the pull request in the queue.
     allowed = ("runtime",)

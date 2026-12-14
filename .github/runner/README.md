@@ -9,8 +9,8 @@ repository requires reviewing both layers. A skipped job is no evidence of a pas
 | Event | Allowed work |
 | --- | --- |
 | Push to `main` | Release preflight and runtime checks if enabled |
-| Manual dispatch on `main` | Preflight, SDK, runtime, a release dry run or nightly, or the site of a release tag (`site.yml`, Linux only) |
-| Schedule on `main` | The nightly prerelease (`release.yml` only) |
+| Manual dispatch on `main` | Preflight, SDK, runtime, a release dry run or nightly, the performance matrix (`perf.yml`), or the site of a release tag (`site.yml`, Linux only) |
+| Schedule on `main` | The nightly prerelease (`release.yml`) and the nightly performance matrix (`perf.yml`, runtime/refactor/55-perf-matrix.md) |
 | New `vX.Y.Z` or prerelease tag | Full build and native release, then the site from the same tag |
 | New `npm/vX.Y.Z-alpha.N` tag | SDK build and npm alpha publication |
 
@@ -61,8 +61,8 @@ untrusted workflows or undo changes to a runner account. Follow
 - The runners stay persistent and shared; what keeps others' code off them is the
   two layers above: every self-hosted job's condition names this repository and the
   maintainer, and the hook admits only pushes to `main`, dispatches on `main`, the merge
-  queue's candidates for `main` (`merge_group`, `runtime.yml` only), the nightly schedule
-  on `main` (`release.yml` only) and new release tags
+  queue's candidates for `main` (`merge_group`, `runtime.yml` only), the nightly schedules
+  on `main` (`release.yml` and `perf.yml` only) and new release tags
   (`guard.sh`, `guard.ps1`; `tests/release/runner_policy.py`). A pull request never
   reaches them: the hook refuses every `pull_request` event, and a pull request's code
   runs here only once the maintainer has put it in the merge queue

@@ -1848,6 +1848,9 @@ static _Noreturn void end_instance(int status) {
         int signal = WTERMSIG(status);
         struct rlimit none = {0, 0};
         setrlimit(RLIMIT_CORE, &none); // pid 1 has dumped its core already if it did
+        // Nor to a core_pattern that pipes to a program, which RLIMIT_CORE does not stop (as the
+        // worker's default_action, host/linux/signals.c).
+        prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
         sigset_t one;
         sigemptyset(&one);
         sigaddset(&one, signal);
