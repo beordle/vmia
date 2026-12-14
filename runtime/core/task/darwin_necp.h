@@ -16,10 +16,10 @@ enum {
     DARWIN_NECP_ACTION_COPY_PARAMETERS = 3,
     DARWIN_NECP_ACTION_COPY_RESULT = 4,
     DARWIN_NECP_ACTION_COPY_LIST = 5,
-    DARWIN_NECP_ACTION_COPY_CLIENT_UPDATE = 8,
+    DARWIN_NECP_ACTION_COPY_AGENT = 8,
     DARWIN_NECP_ACTION_COPY_INTERFACE = 9,
     DARWIN_NECP_ACTION_AGENT_USE = 11,
-    DARWIN_NECP_ACTION_COPY_AGENT = 12,
+    DARWIN_NECP_ACTION_COPY_CLIENT_UPDATE = 12,
     DARWIN_NECP_ACTION_ADD_FLOW = 14,
     DARWIN_NECP_ACTION_REMOVE_FLOW = 15,
     DARWIN_NECP_ACTION_COPY_UPDATED_RESULT = 16,
@@ -45,11 +45,17 @@ void darwin_necp_add_client(KernelFiles *files, int fd, uint8_t out_id[16]);
 int darwin_necp_pop_update(KernelFiles *files, int fd, uint8_t out_id[16]);
 
 // Build the TLV result stream for NECP_CLIENT_ACTION_COPY_RESULT /
-// COPY_UPDATED_RESULT. Returns bytes written (66) or 0 if `cap` is too small.
+// COPY_UPDATED_RESULT. Returns bytes written (91 when satisfied, 66 otherwise)
+// or 0 if `cap` is too small.
 size_t darwin_necp_build_result(const uint8_t client_id[16], int satisfied, void *out, size_t cap);
 
 // Build the 116-byte necp_interface_details struct for
 // NECP_CLIENT_ACTION_COPY_INTERFACE. Returns 116 or 0 if `cap` is too small.
 size_t darwin_necp_build_interface(uint32_t if_index, void *out, size_t cap);
+
+// Build the netagent struct (216-byte header + 93-byte bplist00 DNSAgent config)
+// for NECP_CLIENT_ACTION_COPY_AGENT (action 8). Returns 309 or 0 if the UUID
+// does not match the built-in DNS netagent or `cap` is too small.
+size_t darwin_necp_build_dns_agent(const uint8_t agent_uuid[16], void *out, size_t cap);
 
 #endif

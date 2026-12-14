@@ -299,19 +299,39 @@ static void test_darwin_necp(void) {
     CHECK_EQ(darwin_necp_check_fd(&files, fd + 1), -LINUX_EBADF);
 
     uint8_t id1[16] = {0}, id2[16] = {0};
+    const GuestFdResource *necp_res = guest_fd_get(&table, fd);
+    CHECK(necp_res && necp_res->ops && necp_res->ops->poll_mask);
+    CHECK_EQ(necp_res->ops->poll_mask(necp_res->metadata), 0u);
     darwin_necp_add_client(&files, fd, id1);
     CHECK(id1[0] == 0x56 && id1[15] == 1);
+    CHECK_EQ(necp_res->ops->poll_mask(necp_res->metadata), 0x001u); // GUEST_EVENT_IN
     CHECK_EQ(darwin_necp_pop_update(&files, fd, id2), 1);
     CHECK(!memcmp(id1, id2, sizeof(id1)));
-    // Second pop drains cleanly (0 updates left).
+    // Second pop drains cleanly (0 updates left, poll_mask clears to 0).
     CHECK_EQ(darwin_necp_pop_update(&files, fd, id2), 0);
+    CHECK_EQ(necp_res->ops->poll_mask(necp_res->metadata), 0u);
 
     unsigned char buf[128];
     size_t n = darwin_necp_build_result(id1, 1, buf, sizeof(buf));
-    CHECK_EQ(n, 66);
+    CHECK_EQ(n, 91);
     CHECK_EQ(buf[0], 0x07); // NECP_CLIENT_RESULT_FLAGS
     CHECK_EQ(buf[9], 0x01); // NECP_CLIENT_RESULT_CLIENT_ID
     CHECK(!memcmp(buf + 14, id1, 16));
+    CHECK_EQ(buf[66], 0x06); // NECP_CLIENT_RESULT_NETAGENT (DNSAgent)
+
+    // Verify COPY_AGENT for the advertised DNS netagent UUID.
+    uint8_t ag_uuid[16];
+    memcpy(ag_uuid, buf + 66 + 5 + 4, sizeof(ag_uuid));
+    unsigned char ag[512];
+    size_t agn = darwin_necp_build_dns_agent(ag_uuid, ag, sizeof(ag));
+    CHECK_EQ(agn, 309);
+    CHECK(!strcmp((const char *)(ag + 16), "SystemConfig"));
+    CHECK(!strcmp((const char *)(ag + 48), "DNSAgent"));
+    CHECK(!memcmp(ag + 216, "bplist00", 8));
+    uint8_t wrong_uuid[16] = {0};
+    CHECK_EQ(darwin_necp_build_dns_agent(wrong_uuid, ag, sizeof(ag)), 0);
+
+    CHECK_EQ(darwin_necp_build_result(id1, 0, buf, sizeof(buf)), 66);
 
     size_t ifn = darwin_necp_build_interface(2, buf, sizeof(buf));
     CHECK_EQ(ifn, 116);

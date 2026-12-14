@@ -447,10 +447,31 @@ cat > "$WORK/test_sc.m" << 'EOF'
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
 #import <SystemConfiguration/SystemConfiguration.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 static void sc_cb(SCDynamicStoreRef store, CFArrayRef keys, void *info) {
     (void)store; (void)keys; (void)info;
+}
+
+static void *mini_http_thread(void *arg) {
+    int srv = *(int *)arg;
+    const char *rsp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nHELLO";
+    for (int i = 0; i < 2; ++i) {
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) break;
+        char req[512];
+        (void)read(c, req, sizeof(req));
+        (void)write(c, rsp, strlen(rsp));
+        close(c);
+    }
+    return NULL;
 }
 
 int main(void) {
@@ -490,24 +511,105 @@ int main(void) {
         SCDynamicStoreSetDispatchQueue(s, NULL);
         CFRelease(s);
 
-        // NECP / Network.framework path evaluation
+        // NECP / Network.framework path evaluation (satisfied + IPv4 + DNS)
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block nw_path_status_t st = nw_path_status_invalid;
         __block bool has_v4 = false;
+        __block bool has_dns = false;
         nw_path_monitor_t mon = nw_path_monitor_create();
         nw_path_monitor_set_update_handler(mon, ^(nw_path_t path) {
             st = nw_path_get_status(path);
             has_v4 = nw_path_has_ipv4(path);
+            has_dns = nw_path_has_dns(path);
             dispatch_semaphore_signal(sem);
         });
         nw_path_monitor_set_queue(mon, dispatch_queue_create("vmia.nw", DISPATCH_QUEUE_SERIAL));
         nw_path_monitor_start(mon);
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
         nw_path_monitor_cancel(mon);
-        if (st != nw_path_status_satisfied || !has_v4) {
-            fprintf(stderr, "NWPathMonitor failed: status=%d has_v4=%d\n", (int)st, has_v4);
+        if (st != nw_path_status_satisfied || !has_v4 || !has_dns) {
+            fprintf(stderr, "NWPathMonitor failed: status=%d has_v4=%d has_dns=%d\n",
+                    (int)st, has_v4, has_dns);
             return 7;
         }
+
+        // In-guest loopback HTTP server for offline NWConnection + NSURLSession tests
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = 0;
+        if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(srv, 4) != 0) {
+            perror("loopback server bind/listen");
+            return 8;
+        }
+        socklen_t slen = sizeof(sa);
+        getsockname(srv, (struct sockaddr *)&sa, &slen);
+        uint16_t port = ntohs(sa.sin_port);
+        pthread_t th;
+        pthread_create(&th, NULL, mini_http_thread, &srv);
+
+        // 1. NWConnection end-to-end (connectx + EVFILT_SOCK + TCP_INFO)
+        char port_str[16];
+        snprintf(port_str, sizeof(port_str), "%u", port);
+        dispatch_semaphore_t csem = dispatch_semaphore_create(0);
+        __block bool nw_ok = false;
+        nw_endpoint_t ep = nw_endpoint_create_host("127.0.0.1", port_str);
+        nw_parameters_t params = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL,
+                                                                 NW_PARAMETERS_DEFAULT_CONFIGURATION);
+        nw_connection_t conn = nw_connection_create(ep, params);
+        nw_connection_set_queue(conn, dispatch_queue_create("vmia.nwconn", DISPATCH_QUEUE_SERIAL));
+        nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, nw_error_t err) {
+            if (state == nw_connection_state_ready) {
+                const char *req = "GET / HTTP/1.0\r\n\r\n";
+                dispatch_data_t d = dispatch_data_create(req, strlen(req), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+                nw_connection_send(conn, d, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t serr) {
+                    if (serr) { dispatch_semaphore_signal(csem); return; }
+                    nw_connection_receive(conn, 1, 256, ^(dispatch_data_t content, nw_content_context_t cctx, bool is_complete, nw_error_t rerr) {
+                        (void)cctx; (void)is_complete;
+                        if (!rerr && content && dispatch_data_get_size(content) > 0) nw_ok = true;
+                        dispatch_semaphore_signal(csem);
+                    });
+                });
+            } else if (state == nw_connection_state_failed || state == nw_connection_state_waiting) {
+                (void)err;
+                dispatch_semaphore_signal(csem);
+            }
+        });
+        nw_connection_start(conn);
+        dispatch_semaphore_wait(csem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
+        nw_connection_cancel(conn);
+        if (!nw_ok) {
+            fprintf(stderr, "NWConnection loopback HTTP failed\n");
+            return 9;
+        }
+
+        // 2. NSURLSession end-to-end HTTP GET
+        dispatch_semaphore_t usem = dispatch_semaphore_create(0);
+        __block long http_status = -1;
+        __block NSString *http_body = nil;
+        NSURLSession *sess = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
+        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/", port]];
+        [[sess dataTaskWithURL:url completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            if (!e && [r isKindOfClass:[NSHTTPURLResponse class]]) {
+                http_status = ((NSHTTPURLResponse *)r).statusCode;
+                http_body = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"";
+            }
+            dispatch_semaphore_signal(usem);
+        }] resume];
+        dispatch_semaphore_wait(usem, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
+        [sess invalidateAndCancel];
+        pthread_join(th, NULL);
+        close(srv);
+        if (http_status != 200 || ![http_body isEqualToString:@"HELLO"]) {
+            fprintf(stderr, "NSURLSession loopback HTTP failed: status=%ld body=%s\n",
+                    http_status, http_body ? http_body.UTF8String : "(null)");
+            return 10;
+        }
+
         printf("SCDYNAMICSTORE_AND_NECP_OK\n");
     }
     return 0;
@@ -520,6 +622,6 @@ SC_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
     -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
     "$WORK/bin/test_sc")"
 echo "$SC_OUT" | grep -q '^SCDYNAMICSTORE_AND_NECP_OK$'
-echo "  [PASS] Built-in SCDynamicStore & NECP (NWPathMonitor satisfied + IPv4)"
+echo "  [PASS] Built-in SCDynamicStore, NECP (IPv4+DNS), NWConnection & NSURLSession"
 
 echo "ALL_DARWIN_COMPAT_OK"

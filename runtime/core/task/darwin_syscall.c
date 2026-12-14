@@ -6065,15 +6065,25 @@ static int64_t darwin_necp_client_action(KernelTask *task, const GuestMemory *me
     case DARWIN_NECP_ACTION_COPY_CLIENT_UPDATE_V2:
     case DARWIN_NECP_ACTION_COPY_TRAFFIC_CLASS:
         return 0;
-    case DARWIN_NECP_ACTION_COPY_AGENT:
-        return -LINUX_ENOENT;
+    case DARWIN_NECP_ACTION_COPY_AGENT: {
+        uint8_t agent_uuid[16] = {0};
+        if (!client_id_addr || client_id_len < sizeof(agent_uuid)) return -LINUX_EINVAL;
+        if (guest_copy_in(memory, client_id_addr, agent_uuid, sizeof(agent_uuid)))
+            return -LINUX_EFAULT;
+        uint8_t out[512];
+        size_t n = darwin_necp_build_dns_agent(agent_uuid, out, sizeof(out));
+        if (!n) return -LINUX_ENOENT;
+        if (!buffer_addr || buffer_size < n) return -LINUX_ENOBUFS;
+        if (guest_copy_out(memory, buffer_addr, out, n)) return -LINUX_EFAULT;
+        return 0;
+    }
     case DARWIN_NECP_ACTION_COPY_RESULT: {
         uint8_t client_id[16] = {0};
         if (client_id_addr && client_id_len >= sizeof(client_id)) {
             if (guest_copy_in(memory, client_id_addr, client_id, sizeof(client_id)))
                 return -LINUX_EFAULT;
         }
-        unsigned char out[80];
+        unsigned char out[256];
         size_t n = darwin_necp_build_result(client_id, 1, out, sizeof(out));
         if (!n) return -LINUX_EINVAL;
         if (!buffer_addr || buffer_size < n) return -LINUX_ENOBUFS;
@@ -6088,7 +6098,7 @@ static int64_t darwin_necp_client_action(KernelTask *task, const GuestMemory *me
             if (guest_copy_out(memory, client_id_addr, client_id, sizeof(client_id)))
                 return -LINUX_EFAULT;
         }
-        unsigned char out[80];
+        unsigned char out[256];
         size_t n = darwin_necp_build_result(client_id, 1, out, sizeof(out));
         if (!n) return -LINUX_EINVAL;
         if (!buffer_addr || buffer_size < n) return -LINUX_ENOBUFS;
@@ -12976,7 +12986,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     return 0;
 }
 
-enum { DARWIN_EVFILT_READ = -1, DARWIN_EVFILT_WRITE = -2, DARWIN_EVFILT_PROC = -5 };
+enum { DARWIN_EVFILT_READ = -1, DARWIN_EVFILT_WRITE = -2, DARWIN_EVFILT_PROC = -5, DARWIN_EVFILT_SOCK = -13 };
 
 static int kevent_watch_process(KernelTask *task, uint64_t pid, uint32_t notes, unsigned previous) {
     KernelProcessTable *table = kernel_cred_table(task->process);
@@ -13063,7 +13073,9 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         EV_ONESHOT = 0x0010, EV_CLEAR = 0x0020, EV_RECEIPT = 0x0040, EV_DISPATCH = 0x0080,
         EV_ERROR = 0x4000, EV_EOF = 0x8000,
         EVFILT_READ = DARWIN_EVFILT_READ, EVFILT_WRITE = DARWIN_EVFILT_WRITE, EVFILT_VNODE = -4, EVFILT_PROC = DARWIN_EVFILT_PROC,
-        EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10,
+        EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10, EVFILT_SOCK = DARWIN_EVFILT_SOCK,
+        NOTE_SOCK_CONNRESET = 0x0001u, NOTE_SOCK_READCLOSED = 0x0002u, NOTE_SOCK_WRITECLOSED = 0x0004u,
+        NOTE_SOCK_CONNECTED = 0x0800u, NOTE_SOCK_DISCONNECTED = 0x1000u,
         KEVENT_FLAG_IMMEDIATE = 0x0001,
         NOTE_TRIGGER = 0x01000000u,
         NOTE_SECONDS = 0x00000001u, NOTE_USECONDS = 0x00000002u,
@@ -13109,7 +13121,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         if (kevent_copy_in(task, changelist + (uint64_t)i * entry_size, &ev, entry_size))
             return -LINUX_EFAULT;
         int err = 0;
-        if (ev.filter == EVFILT_READ || ev.filter == EVFILT_WRITE) {
+        if (ev.filter == EVFILT_READ || ev.filter == EVFILT_WRITE || ev.filter == EVFILT_SOCK) {
             int fd = (int)ev.ident;
             const GuestFdEventOps *events = task->process->host->events;
             GuestFdTable *files = kernel_process_fds(task->process);
@@ -13138,7 +13150,9 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                 if (slot == cap) slot = free_slot;
                 if (slot == cap) err = LINUX_ENOMEM;
                 else {
-                    uint32_t eflags = (ev.filter == EVFILT_READ ? GUEST_EVENT_IN : GUEST_EVENT_OUT) | GUEST_EVENT_RDHUP;
+                    uint32_t eflags = ev.filter == EVFILT_READ ? (GUEST_EVENT_IN | GUEST_EVENT_RDHUP)
+                                      : ev.filter == EVFILT_WRITE ? (GUEST_EVENT_OUT | GUEST_EVENT_RDHUP)
+                                      : (GUEST_EVENT_OUT | GUEST_EVENT_RDHUP | GUEST_EVENT_ERR);
                     if (ev.flags & EV_CLEAR) eflags |= GUEST_EVENT_EDGE;
                     if (ev.flags & (EV_ONESHOT | EV_DISPATCH)) eflags |= GUEST_EVENT_ONESHOT;
                     uint32_t generation = state->kevents[slot].fd_generation + 1;
@@ -13151,6 +13165,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                         state->kevents[slot].filter = ev.filter;
                         state->kevents[slot].active = 1;
                         state->kevents[slot].flags = 0;
+                        state->kevents[slot].fflags = ev.filter == EVFILT_SOCK ? ev.fflags : 0;
                         state->kevents[slot].ident = ev.ident;
                         state->kevents[slot].udata = ev.udata;
                         state->kevents[slot].fd_generation = generation;
@@ -13420,13 +13435,29 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                 int16_t filter = state->kevents[slot].filter;
                 if (!state->kevents[slot].active || state->kevents[slot].kq != kq ||
                     (state->kevents[slot].flags & EV_DISABLE) ||
-                    (filter != EVFILT_READ && filter != EVFILT_WRITE) ||
+                    (filter != EVFILT_READ && filter != EVFILT_WRITE && filter != EVFILT_SOCK) ||
                     state->kevents[slot].fd_generation != generation) {
                     kernel_darwin_abi_unlock(task->process);
                     continue;
                 }
+                uint32_t sock_notes = filter == EVFILT_SOCK ? state->kevents[slot].fflags : 0;
+                uint32_t fired = 0;
+                if (filter == EVFILT_SOCK) {
+                    if ((ready[i].flags & GUEST_EVENT_OUT) &&
+                        !(ready[i].flags & (GUEST_EVENT_HUP | GUEST_EVENT_RDHUP | GUEST_EVENT_ERR)))
+                        fired |= sock_notes & NOTE_SOCK_CONNECTED;
+                    if (ready[i].flags & GUEST_EVENT_ERR) fired |= sock_notes & NOTE_SOCK_CONNRESET;
+                    if ((ready[i].flags & (GUEST_EVENT_HUP | GUEST_EVENT_RDHUP)) &&
+                        !(sock_notes & NOTE_SOCK_CONNECTED))
+                        fired |= sock_notes & (NOTE_SOCK_DISCONNECTED | NOTE_SOCK_READCLOSED | NOTE_SOCK_WRITECLOSED);
+                    if (!fired) {
+                        kernel_darwin_abi_unlock(task->process);
+                        continue;
+                    }
+                    state->kevents[slot].fflags &= ~(fired & NOTE_SOCK_CONNECTED);
+                }
                 DarwinKevent64 out = {.ident = state->kevents[slot].ident, .filter = filter,
-                                      .udata = state->kevents[slot].udata};
+                                      .fflags = fired, .udata = state->kevents[slot].udata};
                 kernel_darwin_abi_unlock(task->process);
                 if (ready[i].flags & (GUEST_EVENT_HUP | GUEST_EVENT_RDHUP)) out.flags |= EV_EOF;
                 if (darwin_copy_out_mm_read(task, eventlist + delivered * entry_size, &out, entry_size))
@@ -13718,6 +13749,48 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             default: return -LINUX_ENOPROTOOPT;
             }
         } else if (level == 6) { // IPPROTO_TCP: Darwin -> Linux option numbers
+            if (number == 118 && (opt == 0x106 || opt == 0x200)) { // TCP_CONNECTION_INFO / TCP_INFO
+                GuestFdTable *table = task->process->files ? task->process->files->table : NULL;
+                const GuestFdResource *res = table ? guest_fd_get(table, (int)args[0]) : NULL;
+                if (!res) return -LINUX_EBADF;
+                uint32_t len = 0;
+                if (guest_copy_in(memory, args[4], &len, sizeof(len))) return -LINUX_EFAULT;
+                uint32_t mask = (res->ops && res->ops->poll_mask) ? res->ops->poll_mask(res->metadata)
+                                                                  : (GUEST_EVENT_IN | GUEST_EVENT_OUT);
+                uint8_t tcp_state = 2; // TCPS_SYN_SENT
+                if ((mask & GUEST_EVENT_OUT) && !(mask & (GUEST_EVENT_HUP | GUEST_EVENT_ERR)))
+                    tcp_state = 4; // TCPS_ESTABLISHED
+                else if (mask & (GUEST_EVENT_HUP | GUEST_EVENT_ERR))
+                    tcp_state = (mask & GUEST_EVENT_IN) ? 7 : 0; // TCPS_CLOSE_WAIT / TCPS_CLOSED
+                uint8_t info[424];
+                memset(info, 0, sizeof(info));
+                uint32_t struct_size = opt == 0x106 ? 112u : 424u;
+                info[0] = tcp_state;
+                if (opt == 0x106) { // struct tcp_connection_info
+                    info[1] = 6; // tcpi_snd_wscale
+                    info[2] = 6; // tcpi_rcv_wscale
+                    uint32_t v_opt = 7, v_rto = 200, v_mss = 1460, v_wnd = 65536;
+                    memcpy(info + 0x04, &v_opt, 4);
+                    memcpy(info + 0x0c, &v_rto, 4);
+                    memcpy(info + 0x10, &v_mss, 4);
+                    memcpy(info + 0x18, &v_wnd, 4);
+                    memcpy(info + 0x1c, &v_wnd, 4);
+                    memcpy(info + 0x24, &v_wnd, 4);
+                } else { // struct tcp_info (0x200)
+                    info[1] = 7; // tcpi_options
+                    info[2] = 6; // tcpi_snd_wscale
+                    info[3] = 6; // tcpi_rcv_wscale
+                    uint32_t v_mss = 1460, v_wnd = 65536;
+                    memcpy(info + 0x0c, &v_mss, 4);
+                    memcpy(info + 0x10, &v_mss, 4);
+                    memcpy(info + 0x28, &v_wnd, 4);
+                    memcpy(info + 0x2c, &v_wnd, 4);
+                    memcpy(info + 0x30, &v_wnd, 4);
+                }
+                uint32_t out_len = len < struct_size ? len : struct_size;
+                if (out_len && guest_copy_out(memory, args[3], info, out_len)) return -LINUX_EFAULT;
+                return guest_copy_out(memory, args[4], &out_len, sizeof(out_len)) ? -LINUX_EFAULT : 0;
+            }
             switch (opt) {
             case 0x01: opt = 1; break;  // TCP_NODELAY
             case 0x02: opt = 2; break;  // TCP_MAXSEG
