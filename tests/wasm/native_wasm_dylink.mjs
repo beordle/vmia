@@ -26,6 +26,7 @@ const rootDir = path.join(tmpDir, 'root');
 fs.mkdirSync(path.join(rootDir, 'bin'), {recursive: true});
 fs.mkdirSync(path.join(rootDir, 'lib'), {recursive: true});
 fs.mkdirSync(path.join(rootDir, 'etc'), {recursive: true});
+fs.mkdirSync(path.join(rootDir, 'tmp'), {recursive: true});
 fs.mkdirSync(path.join(rootDir, 'opt', 'custom_libs'), {recursive: true});
 fs.writeFileSync(path.join(rootDir, 'etc', 'greeting.txt'), 'hello-from-vfs');
 
@@ -391,6 +392,30 @@ int main(void) {
     int fm2 = fnmatch("/lib/*.so", "/lib/libfoo.so", FNM_PATHNAME);
     int fm3 = fnmatch("/lib/*.so", "/lib/sub/libfoo.so", FNM_PATHNAME);
     if (fm1 != FNM_NOMATCH || fm2 != 0 || fm3 != FNM_NOMATCH) return 11;
+
+    // 6. ungetc + fread / fseek / ftell consistency + >1024-byte fprintf without truncation
+    FILE *fp = fopen("/tmp/io_check.txt", "w+");
+    if (!fp) return 12;
+    char long_str[1600];
+    memset(long_str, 'Z', sizeof(long_str) - 1);
+    long_str[sizeof(long_str) - 1] = '\\0';
+    int wn = fprintf(fp, "%s", long_str);
+    if (wn != 1599) return 13;
+    if (fseek(fp, 0, SEEK_SET) != 0) return 14;
+    if (ungetc('X', fp) != 'X') return 15;
+    char rbuf[4] = {0};
+    if (fread(rbuf, 1, 3, fp) != 3 || rbuf[0] != 'X' || rbuf[1] != 'Z' || rbuf[2] != 'Z') return 16;
+    if (ungetc('Y', fp) != 'Y') return 17;
+    if (fseek(fp, 0, SEEK_SET) != 0) return 18;
+    if (fgetc(fp) != 'Z') return 19;
+    fclose(fp);
+
+    // 7. setenv overwrite & unsetenv (no leak / corruption across 500 overwrites)
+    for (int i = 0; i < 500; ++i) {
+        if (setenv("VMIA_STRESS_ENV", (i & 1) ? "alpha" : "beta", 1) != 0) return 20;
+    }
+    if (strcmp(getenv("VMIA_STRESS_ENV"), "alpha") != 0) return 21;
+    if (unsetenv("VMIA_STRESS_ENV") != 0 || getenv("VMIA_STRESS_ENV") != NULL) return 22;
 
     printf("LIBC_STRESS_OK\\n");
     return 0;

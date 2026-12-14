@@ -720,6 +720,16 @@ FILE *open_memstream(char **ptr, size_t *sizeloc) {
 }
 extern char **__environ;
 static char *g_env_ptrs[256];
+static uint64_t g_env_owned[4]; // bitmask of g_env_ptrs slots allocated by setenv()
+
+static void vmia_env_set_owned(size_t idx, int owned) {
+    if (idx >= 256) return;
+    if (owned) g_env_owned[idx >> 6] |= (1ULL << (idx & 63));
+    else g_env_owned[idx >> 6] &= ~(1ULL << (idx & 63));
+}
+static int vmia_env_is_owned(size_t idx) {
+    return (idx < 256) && ((g_env_owned[idx >> 6] & (1ULL << (idx & 63))) != 0);
+}
 
 int setenv(const char *name, const char *value, int overwrite) {
     if (!name || !*name || strchr(name, '=')) { errno = EINVAL; return -1; }
@@ -736,7 +746,9 @@ int setenv(const char *name, const char *value, int overwrite) {
             memcpy(entry, name, nlen);
             entry[nlen] = '=';
             memcpy(entry + nlen + 1, value, vlen + 1);
+            if (__environ == g_env_ptrs && vmia_env_is_owned(i)) free(__environ[i]);
             __environ[i] = entry;
+            if (__environ == g_env_ptrs) vmia_env_set_owned(i, 1);
             return 0;
         }
     }
@@ -748,6 +760,7 @@ int setenv(const char *name, const char *value, int overwrite) {
     memcpy(entry + nlen + 1, value, vlen + 1);
     __environ[i] = entry;
     __environ[i + 1] = NULL;
+    if (__environ == g_env_ptrs) { vmia_env_set_owned(i, 1); vmia_env_set_owned(i + 1, 0); }
     return 0;
 }
 int putenv(char *string) {
@@ -759,13 +772,16 @@ int putenv(char *string) {
     size_t i = 0;
     for (; __environ[i]; ++i) {
         if (strncmp(__environ[i], string, nlen) == 0 && __environ[i][nlen] == '=') {
+            if (__environ == g_env_ptrs && vmia_env_is_owned(i)) free(__environ[i]);
             __environ[i] = string;
+            if (__environ == g_env_ptrs) vmia_env_set_owned(i, 0);
             return 0;
         }
     }
     if (i + 1 >= 256) { errno = ENOMEM; return -1; }
     __environ[i] = string;
     __environ[i + 1] = NULL;
+    if (__environ == g_env_ptrs) { vmia_env_set_owned(i, 0); vmia_env_set_owned(i + 1, 0); }
     return 0;
 }
 int unsetenv(const char *name) {
@@ -774,7 +790,12 @@ int unsetenv(const char *name) {
     size_t len = strlen(name);
     for (size_t i = 0; __environ[i]; ++i) {
         if (strncmp(__environ[i], name, len) == 0 && __environ[i][len] == '=') {
-            while (__environ[i]) { __environ[i] = __environ[i + 1]; ++i; }
+            if (__environ == g_env_ptrs && vmia_env_is_owned(i)) free(__environ[i]);
+            while (__environ[i]) {
+                __environ[i] = __environ[i + 1];
+                if (__environ == g_env_ptrs) vmia_env_set_owned(i, vmia_env_is_owned(i + 1));
+                ++i;
+            }
             break;
         }
     }
@@ -1219,6 +1240,10 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *fp) {
     if (!size || !nmemb || !fp) return 0;
     size_t want = size * nmemb, got = 0;
     unsigned char *dst = (unsigned char *)ptr;
+    if (fp->unget_c >= 0 && got < want) {
+        dst[got++] = (unsigned char)fp->unget_c;
+        fp->unget_c = -1;
+    }
     while (got < want) {
         ssize_t n = read(fp->fd, dst + got, want - got);
         if (n < 0) { fp->err = 1; break; }
@@ -1244,15 +1269,29 @@ size_t __fwritex(const unsigned char *s, size_t l, FILE *f) { return fwrite(s, 1
 int fseek(FILE *fp, long offset, int whence) {
     if (!fp) return -1;
     fp->eof = 0;
+    fp->unget_c = -1;
     return lseek(fp->fd, (off_t)offset, whence) < 0 ? -1 : 0;
 }
 int fseeko(FILE *fp, off_t offset, int whence) {
     if (!fp) return -1;
     fp->eof = 0;
+    fp->unget_c = -1;
     return lseek(fp->fd, offset, whence) < 0 ? -1 : 0;
 }
-long ftell(FILE *fp) { return fp ? (long)lseek(fp->fd, 0, SEEK_CUR) : -1L; }
-off_t ftello(FILE *fp) { return fp ? lseek(fp->fd, 0, SEEK_CUR) : (off_t)-1; }
+long ftell(FILE *fp) {
+    if (!fp) return -1L;
+    off_t p = lseek(fp->fd, 0, SEEK_CUR);
+    if (p < 0) return -1L;
+    if (fp->unget_c >= 0 && p > 0) p -= 1;
+    return (long)p;
+}
+off_t ftello(FILE *fp) {
+    if (!fp) return (off_t)-1;
+    off_t p = lseek(fp->fd, 0, SEEK_CUR);
+    if (p < 0) return (off_t)-1;
+    if (fp->unget_c >= 0 && p > 0) p -= 1;
+    return p;
+}
 void rewind(FILE *fp) { (void)fseek(fp, 0, SEEK_SET); if (fp) fp->err = 0; }
 int fgetc(FILE *fp) {
     if (!fp) return EOF;
@@ -1387,8 +1426,23 @@ int vsprintf(char *buf, const char *fmt, va_list ap) {
 }
 int vfprintf(FILE *fp, const char *fmt, va_list ap) {
     char tmp[1024];
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    if (n > 0) fwrite(tmp, 1, (size_t)(n < (int)sizeof(tmp) ? n : (int)sizeof(tmp) - 1), fp);
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap2);
+    va_end(ap2);
+    if (n <= 0) return n;
+    if (n < (int)sizeof(tmp)) {
+        fwrite(tmp, 1, (size_t)n, fp);
+        return n;
+    }
+    char *big = (char *)malloc((size_t)n + 1);
+    if (!big) {
+        fwrite(tmp, 1, sizeof(tmp) - 1, fp);
+        return (int)(sizeof(tmp) - 1);
+    }
+    vsnprintf(big, (size_t)n + 1, fmt, ap);
+    fwrite(big, 1, (size_t)n, fp);
+    free(big);
     return n;
 }
 int fprintf(FILE *fp, const char *fmt, ...) {
@@ -1886,9 +1940,21 @@ int iconv_close(iconv_t cd) {
 
 int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout) {
     if (nfds < 0 || nfds > FD_SETSIZE) { errno = EINVAL; return -1; }
-    struct pollfd pfds[64];
+    int ms = -1;
+    if (timeout) {
+        if (timeout->tv_sec < 0 || timeout->tv_usec < 0) { errno = EINVAL; return -1; }
+        long long total = (long long)timeout->tv_sec * 1000LL + (long long)(timeout->tv_usec / 1000);
+        if (total == 0 && timeout->tv_usec > 0) total = 1;
+        ms = total > 0x7fffffffLL ? 0x7fffffff : (int)total;
+    }
+    struct pollfd stack_pfds[64];
+    struct pollfd *pfds = stack_pfds;
+    if (nfds > 64) {
+        pfds = (struct pollfd *)malloc((size_t)nfds * sizeof(struct pollfd));
+        if (!pfds) { errno = ENOMEM; return -1; }
+    }
     nfds_t count = 0;
-    for (int fd = 0; fd < nfds && count < 64; ++fd) {
+    for (int fd = 0; fd < nfds; ++fd) {
         short ev = 0;
         if (readfds && FD_ISSET(fd, readfds)) ev |= POLLIN;
         if (writefds && FD_ISSET(fd, writefds)) ev |= POLLOUT;
@@ -1900,13 +1966,11 @@ int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struc
             ++count;
         }
     }
-    int ms = -1;
-    if (timeout) {
-        long long total = (long long)timeout->tv_sec * 1000LL + (long long)(timeout->tv_usec / 1000);
-        ms = total > 0x7fffffffLL ? 0x7fffffff : (int)total;
-    }
     int r = poll(pfds, count, ms);
-    if (r < 0) return -1;
+    if (r < 0) {
+        if (pfds != stack_pfds) free(pfds);
+        return -1;
+    }
     if (readfds) FD_ZERO(readfds);
     if (writefds) FD_ZERO(writefds);
     if (exceptfds) FD_ZERO(exceptfds);
@@ -1916,6 +1980,7 @@ int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struc
         if (writefds && (pfds[i].revents & (POLLOUT | POLLERR))) { FD_SET(pfds[i].fd, writefds); ++ready; }
         if (exceptfds && (pfds[i].revents & POLLPRI)) { FD_SET(pfds[i].fd, exceptfds); ++ready; }
     }
+    if (pfds != stack_pfds) free(pfds);
     return ready;
 }
 
