@@ -868,6 +868,8 @@ expect_line "shadow-jit-grow" stderr '.* bucket_bytes=2097152 .*'
 # rebuilds it (each run of 100000 rewrites killed the host process with SIGSEGV before). By default
 # each write makes its page writable again (the worker cannot replay stores in its cage); without
 # the system call filter the engine replays them instead (host/linux/shadow_x86_64.c, write_guest).
+# The changers go two changes per call and wait for the next: when they ran free they took the CPU
+# from the calls on a loaded machine, and the run passed the 120 seconds with no fault of the worker.
 expect "shadow-jit-remap" 0 timeout 120 $run --root / "$out/jit" remap
 expect_line "shadow-jit-remap" stdout 'ok remap 100000'
 expect "shadow-jit-remap-replay" 0 timeout 120 $run --debug no-seccomp --debug shadow-stats --root / "$out/jit" remap
