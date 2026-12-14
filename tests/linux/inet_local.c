@@ -832,6 +832,18 @@ static void test_urgent(void) {
 
 // ---- Options, ioctls and signals ----
 
+// A number from /proc/sys (the host's natively, the instance's under vmia), or -1.
+static int sysctl_number(const char *path) {
+    FILE *file = fopen(path, "r");
+    int value = -1;
+    if (file) {
+        if (fscanf(file, "%d", &value) != 1) value = -1;
+        fclose(file);
+    }
+    CHECK(value > 0);
+    return value;
+}
+
 static int option(int fd, int level, int name) {
     int value = -1;
     socklen_t size = sizeof(value);
@@ -852,8 +864,8 @@ static void test_options(void) {
     CHECK(option(fd, SOL_SOCKET, SO_RCVBUF) == 2304);
     value = 1 << 30;
     CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &value, sizeof(value)) == 0);
-    // Twice net.core.wmem_max, which the host sets (212992 by default: the instance's).
-    CHECK(option(fd, SOL_SOCKET, SO_SNDBUF) >= 425984);
+    // Twice net.core.wmem_max: the host's natively, the instance's under vmia.
+    CHECK(option(fd, SOL_SOCKET, SO_SNDBUF) == 2 * sysctl_number("/proc/sys/net/core/wmem_max"));
     value = 1;
     CHECK(setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &value, sizeof(value)) == -1 && errno == EINVAL);
     value = 1000;
@@ -1203,8 +1215,10 @@ static void test_udp_refused(void) {
 // SO_RCVBUF bounds what waits to be read: datagrams beyond it are dropped, the sends succeed.
 static void test_udp_receive_buffer(void) {
     int fd = udp();
-    CHECK(option(fd, SOL_SOCKET, SO_RCVBUF) == 212992);
-    CHECK(option(fd, SOL_SOCKET, SO_SNDBUF) == 212992);
+    // net.core.rmem_default and wmem_default: the host's natively (212992 unless it was tuned, as
+    // some CI machines are), the instance's under vmia.
+    CHECK(option(fd, SOL_SOCKET, SO_RCVBUF) == sysctl_number("/proc/sys/net/core/rmem_default"));
+    CHECK(option(fd, SOL_SOCKET, SO_SNDBUF) == sysctl_number("/proc/sys/net/core/wmem_default"));
     close(fd);
     int port, receiver = udp_bound(&port);
     int value = 4096;
