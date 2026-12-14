@@ -4376,8 +4376,9 @@ int kernel_darwin_ingest_mach(KernelTask *task, const DarwinHost *darwin,
     DarwinMachHeader header;
     if (capacity < sizeof(header)) return 0;
     memcpy(&header, raw, sizeof(header));
-    if (header.remote_port || header.voucher || header.size < sizeof(header) || header.size > capacity ||
-        header.size > MACH_MESSAGE_MAX) return 0;
+    unsigned rdisp = header.bits & 255u;
+    if (header.size < sizeof(header) || header.size > capacity || header.size > MACH_MESSAGE_MAX) return 0;
+    if (header.remote_port && rdisp != MACH_MOVE_SEND && rdisp != MACH_MOVE_SEND_ONCE) return 0;
     header.local_port = name;
     size_t length = header.size - sizeof(header);
     size_t padded = (length + 3) & ~(size_t)3;
@@ -4387,7 +4388,7 @@ int kernel_darwin_ingest_mach(KernelTask *task, const DarwinHost *darwin,
     if (trailer + 8 > capacity) return 0;
     memcpy(&trailer_size, bytes + trailer + 4, sizeof(trailer_size));
     if (trailer_size < 8 || trailer_size > 128 || trailer + trailer_size > capacity) return 0;
-    if (header.bits & 0x80000000u) {
+    if ((header.bits & 0x80000000u) || header.remote_port || header.voucher) {
         DarwinMachPacket *packet = calloc(1, sizeof(*packet));
         if (!packet) return 0;
         packet->forwarded = malloc(trailer + trailer_size);
@@ -7024,7 +7025,10 @@ static int darwin_service_reply(KernelTask *task, const DarwinHost *darwin,
                                 uint64_t address, uint32_t capacity) {
     DarwinMachHeader header;
     memcpy(&header, native, sizeof(header));
-    if (header.size < sizeof(header) || header.size > MACH_MESSAGE_MAX || header.remote_port)
+    unsigned rdisp = header.bits & 255u;
+    if (header.size < sizeof(header) || header.size > MACH_MESSAGE_MAX)
+        return DARWIN_KERN_NOT_SUPPORTED;
+    if (header.remote_port && rdisp != MACH_MOVE_SEND && rdisp != MACH_MOVE_SEND_ONCE)
         return DARWIN_KERN_NOT_SUPPORTED;
     size_t aligned = (header.size + 3) & ~(size_t)3;
     uint32_t trailer;
@@ -7039,14 +7043,37 @@ static int darwin_service_reply(KernelTask *task, const DarwinHost *darwin,
     unsigned char *output = malloc(full);
     if (!output) return DARWIN_KERN_NO_SPACE;
     memcpy(output, native, full);
-    header.local_port = local;
-    header.voucher = 0;
-    memcpy(output, &header, sizeof(header));
-    struct { uint32_t name, right; } imported[16];
+    struct { uint32_t name, right; } imported[17];
     uint32_t imports = 0;
     struct { uint64_t address, size; } mappings[16];
     uint32_t mapped = 0;
     int result = DARWIN_KERN_SUCCESS;
+    if (header.remote_port) {
+        DarwinPort *rport = darwin_import_service(&task->process->darwin, darwin, service_flags, header.remote_port);
+        if (!rport) {
+            free(output);
+            return DARWIN_KERN_NO_SPACE;
+        }
+        if (rdisp == MACH_MOVE_SEND_ONCE) {
+            ++rport->send_once_refs;
+            imported[imports].name = rport->name;
+            imported[imports++].right = 2; // MACH_PORT_RIGHT_SEND_ONCE
+        } else {
+            ++rport->send_refs;
+            imported[imports].name = rport->name;
+            imported[imports++].right = 0; // MACH_PORT_RIGHT_SEND
+        }
+        // Transfer ownership out of `native` so service_discard() will not release it.
+        DarwinMachHeader nhdr = header;
+        nhdr.remote_port = 0;
+        nhdr.bits &= ~255u;
+        memcpy(native, &nhdr, sizeof(nhdr));
+        header.remote_port = rport->name;
+    }
+    header.local_port = local;
+    header.voucher = 0;
+    header.bits &= ~(0xffu << 16);
+    memcpy(output, &header, sizeof(header));
     if (header.bits & 0x80000000u) {
         uint32_t descriptors = 0;
         size_t offset = sizeof(header);
@@ -7327,9 +7354,14 @@ static uint64_t darwin_remap_host_pointer(KernelTask *task, const DarwinHost *da
 static int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
                               DarwinPort *server, DarwinPort *reply, uint64_t address, uint32_t sent,
                               uint32_t capacity, uint32_t bits, uint32_t options, uint32_t id) {
+    unsigned remote_disp = bits & 255u;
+    int send_once = remote_disp == MACH_MOVE_SEND_ONCE;
     if (!darwin->service_exchange || !darwin->service_discard || !darwin->service_release ||
         sent < sizeof(DarwinMachHeader) || sent > MACH_MESSAGE_MAX ||
-        (bits & 255) != MACH_COPY_SEND || ((bits >> 8) & 255) != (reply ? MACH_MAKE_SEND_ONCE : 0u))
+        (remote_disp != MACH_COPY_SEND && !send_once) ||
+        (send_once && !server->send_once_refs) ||
+        (!send_once && !server->send_refs) ||
+        ((bits >> 8) & 255) != (reply ? MACH_MAKE_SEND_ONCE : 0u))
         return DARWIN_KERN_NOT_SUPPORTED;
     // A send with a reply right need not receive on the same trap. Route the
     // later reply through the receive queue used by external notifications.
@@ -7409,12 +7441,21 @@ static int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
                                    .local_port = split ? reply->endpoint : 0};
         memcpy(native, &header, sizeof(header));
         uint32_t endpoint = server->endpoint;
+        uint32_t server_name = server->name;
         uint32_t service_flags = server->service_flags;
         uint32_t reply_name = reply && !split ? reply->name : 0;
         kernel_darwin_wait_unlock(task, darwin);
         result = darwin->service_exchange(endpoint, service_flags, native, sent,
                                           reply_name ? MACH_MESSAGE_MAX + 128 : 0, options);
         kernel_darwin_wait_lock(task, darwin);
+        if (send_once && (!result || ((uint32_t)result & 0xffffc000u) == 0x10004000u)) {
+            DarwinPort *sp = darwin_port(&task->process->darwin, server_name);
+            if (sp && sp->kind == DARWIN_PORT_SERVICE && sp->send_once_refs) {
+                --sp->send_once_refs;
+                if (!sp->send_once_refs && !sp->send_refs) sp->endpoint = 0;
+                darwin_mach_forget_unreferenced(&task->process->darwin, sp);
+            }
+        }
         // A receive-side error can follow a successful send. In both cases the sender
         // transferred ownership of any guest ranges marked for deallocation.
         if (!result || ((uint32_t)result & 0xffffc000u) == 0x10004000u) {
@@ -10674,7 +10715,8 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         return darwin_mach_receive_wait(task, darwin, receive, receive_address, capacity, options, (uint32_t)args[7]);
     }
     DarwinPort *reply = darwin_port(state, local);
-    if ((options & 3) == MACH_SEND && server && server->kind == DARWIN_PORT_SERVICE && server->send_refs) {
+    if ((options & 3) == MACH_SEND && server && server->kind == DARWIN_PORT_SERVICE &&
+        (server->send_refs || ((bits & 255) == MACH_MOVE_SEND_ONCE && server->send_once_refs))) {
         if (local && (!reply || reply->kind != DARWIN_PORT_RECEIVE)) return MACH_SEND_INVALID_RIGHT;
         return darwin_service_rpc(task, darwin, server, reply, send_address, sent, 0, bits, options, id);
     }
