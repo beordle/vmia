@@ -4,6 +4,7 @@
 // macOS --gui Wayland compositor runner (display/wayland_kernel.h + display_cocoa.m / display_headless.c).
 
 #include "core/snapshot/device.h"
+#include "core/util/debug_options.h"
 #include "display_hal.h"
 
 #include <stddef.h>
@@ -12,6 +13,9 @@ struct Instance;
 struct KernelFiles;
 
 typedef struct DarwinGui DarwinGui;
+
+// The display's debugging switches (core/util/debug_options.h), which the macOS workers list.
+extern const DebugOptionInfo darwin_gui_debug_options[];
 
 // Starts the in-instance Wayland compositor at /run/vmia/wayland-0.
 // `mode`: "" for native Cocoa window (when built with VMIA_HAS_COCOA), "headless" or "headless-once" for offscreen.

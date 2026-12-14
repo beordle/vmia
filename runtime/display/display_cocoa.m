@@ -1148,7 +1148,7 @@ static void hal_get_screen_size(void *ctx, int32_t *width, int32_t *height) {
 // Public CocoaDisplay API
 // ============================================================================
 
-CocoaDisplay *cocoa_display_create(void) {
+CocoaDisplay *cocoa_display_create(const char *dump_png) {
     CocoaDisplay *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     pthread_mutex_init(&d->frame_lock, NULL);
@@ -1173,8 +1173,7 @@ CocoaDisplay *cocoa_display_create(void) {
             d->screen_h = 900;
         }
 
-        const char *dump = getenv("VMIA_GUI_DUMP_PNG");
-        if (dump && *dump) snprintf(d->dump_png_path, sizeof(d->dump_png_path), "%s", dump);
+        if (dump_png && *dump_png) snprintf(d->dump_png_path, sizeof(d->dump_png_path), "%s", dump_png);
         sync_pasteboard_from_host_main(d, 1);
     }
     return d;

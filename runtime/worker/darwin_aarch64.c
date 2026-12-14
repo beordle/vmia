@@ -66,7 +66,7 @@ static int report(const char *what) {
 // window's (core/instance/window_setting.h).
 const DebugOptionInfo *const instance_debug_options[] = {
     aarch64_shadow_debug_options, gdb_rsp_debug_options, fixed_native_debug_options, hv_aarch64_debug_options,
-    snapshot_session_debug_options, window_debug_options, NULL,
+    snapshot_session_debug_options, window_debug_options, darwin_gui_debug_options, NULL,
 };
 static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
 const RunHost instance_host = {.platform = "linux/arm64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,

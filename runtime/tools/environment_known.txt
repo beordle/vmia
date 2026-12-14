@@ -16,9 +16,8 @@ host/posix/state_dir.c HOME      # the default VMIA_HOME, on Linux and macOS
 host/win32/launcher.c *          # VMIA_HOME and the proxy variables, made UTF-8 for cli/
 host/win32/launcher.c LOCALAPPDATA
 
-# macOS's display, until --gui comes to its command line (refactor/31-cli.md, section 7, step 4):
+# macOS's display, until --gui takes its settings (--gui=scale=N, refactor/31-cli.md, section 3):
 # remove lines, never add them.
-display/display_cocoa.m VMIA_GUI_DUMP_PNG
 display/display_cocoa.m VMIA_SCALE
 
 # Simulator-provided screen geometry/log path and launcher home/user identity.

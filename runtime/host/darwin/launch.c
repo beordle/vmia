@@ -36,6 +36,7 @@
 #include "core/instance/control.h"
 #include "core/host_sandbox.h"
 #include "core/instance/launch.h"
+#include "core/util/debug_options.h"
 
 #include <copyfile.h>
 #include <dirent.h>
@@ -493,11 +494,13 @@ int instance_role(int argc, char **argv) {
         return instance_stop(argv[2]);
     }
     if (argc >= 2 && !strcmp(argv[1], "display")) {
-        if (argc != 3 || !strcmp(argv[2], "-h") || !strcmp(argv[2], "--help")) {
-            fputs("usage: vmia display CONTROL_SOCKET\n", stderr);
+        // --dump-png FILE: what `vmia run --gui=framebuffer --debug gui-dump-png=FILE` gives its viewer.
+        int dumps = argc == 5 && !strcmp(argv[3], "--dump-png");
+        if ((argc != 3 && !dumps) || !strcmp(argv[2], "-h") || !strcmp(argv[2], "--help")) {
+            fputs("usage: vmia display CONTROL_SOCKET [--dump-png FILE]\n", stderr);
             return argc == 3 ? 0 : 2;
         }
-        return darwin_display_viewer(argv[2]);
+        return darwin_display_viewer(argv[2], dumps ? argv[4] : NULL);
     }
     if (argc != 2 || strcmp(argv[1], WORKER_ROLE)) return -1;
     // Only a supervisor starts a worker (process.c), with its start record.
@@ -1062,7 +1065,9 @@ static int spawn_framebuffer_viewer(pid_t *viewer, char *control) {
     char executable[PATH_MAX];
     uint32_t size = sizeof(executable);
     if (_NSGetExecutablePath(executable, &size)) return ENAMETOOLONG;
-    char *argv[] = {executable, "display", control, NULL};
+    // The launcher's switches are set (cli/main.c): a frame file goes to the viewer that shows the frames.
+    char *dump_png = (char *)debug_option("gui-dump-png");
+    char *argv[] = {executable, "display", control, dump_png ? "--dump-png" : NULL, dump_png, NULL};
     posix_spawnattr_t attr;
     int error = posix_spawnattr_init(&attr);
     if (error) return error;

@@ -253,8 +253,8 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
                     "-framework", "Foundation", "-framework", "IOSurface", "-framework",
                     "CoreGraphics", "-o", client], check=True)
     screenshot = work / "frame.png"
-    env["VMIA_GUI_DUMP_PNG"] = str(screenshot)
-    fb_args = args + [client, child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"], screenshot]
+    fb_args = args + ["--debug", f"gui-dump-png={screenshot}", client, child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"],
+                      screenshot]
     with subprocess.Popen(fb_args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.PIPE, text=True, env=env) as proc:
         try:
@@ -279,11 +279,11 @@ def check(vm, work, cache=None, metal_only=False, remote_metal=False, icon_first
     # only after that process finds the same surface and verifies every pixel.
     sfb.unlink()
     screenshot = work / "remote-frame.png"
-    env["VMIA_GUI_DUMP_PNG"] = str(screenshot)
     job = dict(Label="com.vmia.test", RunAtLoad=True,
                ProgramArguments=["/Tests/client", child["SIMULATOR_FRAMEBUFFER_FRAMEWORK"],
                                  str(screenshot), "/vmia-ios/Tests/client"])
-    run_remote(vm, work, env, config, common, job, startup_timeout, present=True)
+    run_remote(vm, work, env, config, common + ["--debug", f"gui-dump-png={screenshot}"], job, startup_timeout,
+               present=True)
     check_frames(screenshot, sfb)
     print("iOS framebuffer: remote IOSurface shared pixels and five host frames passed")
 
