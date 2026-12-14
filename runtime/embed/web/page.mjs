@@ -40,16 +40,20 @@ const loadBtn = document.getElementById('loadBtn');
 const loadFile = document.getElementById('loadFile');
 const hint = document.getElementById('hint');
 
-// The project's public repository, which the banner links to: the one place to set.
-const REPO_URL = 'https://github.com/beordle/vmia';
-// The banner at the top (not on the desktop): what this is, what to try, and where the code is.
+// The banner at the top (not on the desktop): what this is, what to try (the examples join it below),
+// and where the code is: the project's repository as the site names it (site.json's repo,
+// tools/build_web.sh --repo), put after the tip once site.json is read; no link when it names none.
 const intro = document.getElementById('intro');
 if (intro && !new URLSearchParams(location.search).has('gui')) {
-  const link = Object.assign(document.createElement('a'), {href: REPO_URL, textContent: 'GitHub', target: '_blank', rel: 'noopener'});
   intro.append('Unmodified Linux programs running in this tab: no virtual machine, nothing to install. ',
-    Object.assign(document.createElement('span'), {className: 'tip', textContent: 'Run something, then save it: Share link or Download file. '}), link);
+    Object.assign(document.createElement('span'), {className: 'tip', textContent: 'Run something, then save it: Share link or Download file. '}));
   intro.hidden = false;
 }
+const linkRepo = repo => {
+  if (!intro || intro.hidden || typeof repo !== 'string' || !/^https:\/\/[^\s]+$/.test(repo)) return;
+  intro.querySelector('.tip')?.after(Object.assign(document.createElement('a'),
+    {href: repo, textContent: /^https:\/\/github\.com\//.test(repo) ? 'GitHub' : 'Source', target: '_blank', rel: 'noopener'}));
+};
 const say = (text, failed = false) => {
   status.textContent = text;
   status.classList.toggle('failed', failed);
@@ -182,17 +186,15 @@ const controls = () => {
   if (shareBtn) shareBtn.disabled = !can;
   if (loadBtn) loadBtn.disabled = saving || Boolean(gui);
 };
-// The page's root file system, where it is published: a snapshot records it (worker.mjs, --root-source)
-// so that a native `vmia restore` finds the root by itself.
-const packUrl = new URL('rootfs.pack', location.href).href;
 const SAVED_NAME = 'session.vmia-snap';
 const mib = bytes => `${(bytes / 1048576).toFixed(bytes < 10485760 ? 1 : 0)} MiB`;
 // How to go on natively with what was saved here, beside the controls.
 const code = text => Object.assign(document.createElement('code'), {textContent: text});
 const showHint = () => {
   if (!hint || gui) return;
-  hint.replaceChildren('Download file saves ', code(SAVED_NAME), '; to go on with your own session on Linux, macOS or Windows: ',
-    code(`curl -fsSL ${new URL('install.sh', location.href).href} | sh`), ' then ', code(`vmia restore ${SAVED_NAME}`),
+  hint.replaceChildren('Download file saves ', code(SAVED_NAME), '; to go on with your own session, install vmia: Linux and macOS ',
+    code(`curl -fsSL ${new URL('install.sh', location.href).href} | sh`), ', Windows (PowerShell) ',
+    code(`irm ${new URL('install.ps1', location.href).href} | iex`), '; then ', code(`vmia restore ${SAVED_NAME}`),
     '. Load (or drop a file here) takes it back, or a native ', code('vmia snapshot'),
     ' from any host: the programs this page starts see an x86-64-v2 CPU, and it runs snapshots of guests that saw up to x86-64-v3-crypto (AVX2, AES-NI), the native default; a Linux program ',
     '(an x86-64 or AArch64 ELF file, static or musl) dropped here runs in the shell.');
@@ -234,8 +236,13 @@ function save(stop) {
 const SHARED = new URL('s', location.href).href;
 let sharing = false;
 function share() {
+  // Everyone who opens a link resumes the same memory: a random-number generator a program keeps
+  // there goes on from the same state in each (refactor/90-known-defects.md: a restore does not wipe
+  // MADV_WIPEONFORK memory, nor reseed such generators).
   const notice = 'The snapshot holds the whole memory of the programs in this session (what you typed and ' +
-    'any secrets in it), and anyone with the link can open it until it expires in 7 days. Upload it?';
+    'any secrets in it), and anyone with the link can open it until it expires in 7 days. Everyone who opens it ' +
+    'resumes the same state, the random-number generators of its programs included: they go on with the same ' +
+    'numbers for everyone. Upload it?';
   if (!confirm(notice)) return;
   saving = sharing = true;
   controls();
@@ -478,9 +485,19 @@ function fromWorker({data}) {
 // site.json names when the page was built with one (tools/build_web.sh --wisp), or ?wisp=wss://RELAY/
 // in its place; ?wisp=off: none. Without either the guest has no network. Only ws: and wss: URLs
 // are taken. ?dns=RULES is the shell's --dns (core/net/dns.h), in place of the relay's default.
+// The site's own relay takes a ticket the site mints (site.json's ticket, /ticket; 40-wisp.md 7.2):
+// the worker's Wisp client fetches one for each WebSocket. Another relay (?wisp=) gets none.
 const site = await fetch('site.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() : {})).catch(() => ({}));
+linkRepo(site.repo);
 const wisp = query.has('wisp') ? query.get('wisp') : site.wisp;
 const relay = typeof wisp === 'string' && /^wss?:\/\/[^\s]+$/i.test(wisp) ? wisp : undefined;
+// The page's root file system, where it is published: its content-addressed name (site.json's pack,
+// tools/build_web.sh) where the site has one. A snapshot records it (worker.mjs, --root-source) so
+// that a native `vmia restore` finds the very pack it was taken on, also after the site was built
+// again (refactor/39-terminals.md, section 6.3). The worker loads rootfs.pack, the same file in a
+// build (a hard link), as before: given this URL instead, WebKit's threaded restores hung at times.
+const packUrl = new URL(typeof site.pack === 'string' ? site.pack : 'rootfs.pack', location.href).href;
+const ticket = relay && relay === site.wisp && typeof site.ticket === 'string' ? new URL(site.ticket, location.href).href : undefined;
 const dns = query.get('dns') || undefined;
 say('Loading vmia.wasm and the root file system…');
 if (lastVisit && !lastVisit.ended && lastVisit.steps?.length > 1) {
@@ -495,7 +512,8 @@ globalThis.vmiaLastVisit = lastVisit;
 // ?aot=off: every block in the interpreter (worker.mjs), to compare; ?preload=off, ?translate=off: the
 // code made ahead of time compiled only as it is needed, no translator (worker.mjs). The guest's
 // network and the code made ahead of time are the same with a desktop.
-if (pushBackBtn && !query.has('push')) pushBackBtn.hidden = true;
+// Push Back is there only with ?push= (index.html hides it until then).
+if (pushBackBtn) pushBackBtn.hidden = !query.has('push');
 if (pushBackBtn) {
   pushBackBtn.addEventListener('click', () => {
     pushBackBtn.disabled = true;
@@ -505,7 +523,7 @@ if (pushBackBtn) {
   });
 }
 
-const settings = {isolated: self.crossOriginIsolated, wisp: relay, dns, aot: query.get('aot'), rootSource: packUrl,
+const settings = {isolated: self.crossOriginIsolated, wisp: relay, ticket, dns, aot: query.get('aot'), rootSource: packUrl,
                   preload: query.get('preload'), translate: query.get('translate'),
                   restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root')};
 if (gui) startDesktop();

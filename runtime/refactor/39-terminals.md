@@ -110,7 +110,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 
 | 文件 | 是什么 |
 | --- | --- |
-| `runtime/embed/web/index.html`、`page.mjs` | 主线程：顶上一条横幅（一句话、"Run something, then save it"、仓库的链接：`page.mjs` 的 `REPO_URL`，即公开的仓库 `beordle/vmia`），终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
+| `runtime/embed/web/index.html`、`page.mjs` | 主线程：顶上一条横幅（一句话、"Run something, then save it"、仓库的链接：`site.json` 的 `repo`，`build_web.sh --repo https://...` 写的；没有给时横幅上没有链接，不再是占位的 `https://github.com/OWNER/vmia`；横幅一开始就显示，例子的按钮接在它后面，链接等读到 `site.json` 再插到提示之后，不让横幅等 `site.json`，否则例子先到时横幅还藏着，按钮就丢了，check H 的 examples 会报），终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
 | `runtime/embed/web/worker.mjs` | 专用 Web Worker：取 `vmia.wasm` 和 `rootfs.pack`（显示进度），经 `vmia.mjs` 运行 `vmia run -t -w /root rootfs /bin/sh -l`。vmia 不在主线程上跑，guest 再忙页面也不卡。开始前装上预先翻译的代码（发布的映像和页面以前做的），运行中把解释器跑过的块交给翻译器（[39-aot.md](39-aot.md) 第 10 节）；`?aot=off` 全部解释 |
 | `runtime/embed/web/translator.mjs` | 嵌套的 Web Worker，自己一个 `vmia.wasm` 实例，用里面的翻译器把解释器跑过的块翻译成模块，存下、发回（39-aot 第 10.2 节） |
 | `runtime/embed/web/store.mjs` | IndexedDB 里的存放：模块和页面做的映像，按翻译器的摘要和内容的摘要（39-aot 第 10.3 节） |
@@ -120,7 +120,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 | `tests/web/` | 检查 H：headless Chromium（Playwright，机器上有才跑） |
 | `runtime/embed/web/cloudflare/` | 放到 Cloudflare 上（6.3）：`deploy.sh WEB_DIR [DOMAIN]`，Worker `site.mjs` 从 R2 桶 `vmia-web` 服务这个静态目录 |
 
-vmia 自己的消息（stderr，不经 guest 的终端）在 worker 里给每个换行补上回车（`worker.mjs` 的 `crlf`），否则下一行（提示符）从上一行的末尾那一列开始。Push Back（只在 `?push=URL` 时有这个按钮）和 Save 被拒绝后按钮重新可用，按键回到终端。保存和载入见 6.5。
+vmia 自己的消息（stderr，不经 guest 的终端）在 worker 里给每个换行补上回车（`worker.mjs` 的 `crlf`），否则下一行（提示符）从上一行的末尾那一列开始。Push Back（只在 `?push=URL` 时有这个按钮；`index.html` 里它一开始就是 `hidden`，以前要等 `site.json` 取回来才藏起来，加载时会闪一下）和 Save 被拒绝后按钮重新可用，按键回到终端。保存和载入见 6.5。
 
 页面现在不需要跨源隔离：模块是单线程的 M:1，不用 `SharedArrayBuffer`。两种都测（检查 H）。
 
@@ -170,12 +170,68 @@ WebKit 上找到并修了的（都是我们的）：WebKit 在 IndexedDB 里存�
 - **为什么是 R2 而不是 Workers 静态资源**：静态资源一个文件最大 25 MiB，`vmia.wasm` 加上以后的 AOT
   映像会超过；静态资源的上传要用一次上传会话发的 JWT，而 R2 的对象接口只用账户的 API token，
   在凭据由代理注入的环境里（云端会话）也能用。
-- **Worker 只做静态服务**，`/s` 除外（分享的会话，6.7 节，另一个桶）：按扩展名给类型（`application/wasm` 是 `compileStreaming` 要的），
-  ETag 和条件请求交给 R2（`onlyIf`），`cache-control: no-cache`（文件名不带内容哈希，每次重新验证，
-  没变就是 304），拒绝 `..` 和以点开头的路径。不加 COOP/COEP：页面不需要（6 节开头）。
+- **Worker 只做静态服务**，`/s`（分享的会话，6.7 节，另一个桶）和 `/ticket`（下面）除外：按扩展名给
+  类型（`application/wasm` 是 `compileStreaming` 要的），ETag 和条件请求交给 R2（`onlyIf`），区间请求
+  也交给 R2（206），拒绝 `..` 和以点开头的路径（404），百分号编码不对的路径（`/%E0%A4%A`）是 400，
+  以前 `decodeURIComponent` 抛出成了 500。不加 COOP/COEP：页面不需要（6 节开头）。
+- **缓存**（`site.mjs`，`tests/web/site_unit.mjs` 用 R2、Cache API 的替身查）：
+  - 名字就是内容摘要的文件（`rootfs-SHA256.pack`、`rootfs.aot.d/SHA256.wasm`）给
+    `public, max-age=31536000, immutable`：浏览器一年不再问。
+  - 别的文件（`index.html`、`page.mjs`、`worker.mjs`、`vmia.wasm`、`vendor/xterm/*`、`rootfs.pack`、
+    `rootfs.aot`、`*.json`……）仍是 `no-cache`：它们的名字不随内容变，长缓存会让一个页面拿到新的
+    `page.mjs` 和旧的 `worker.mjs`。没有把它们改成带版本的路径：那要改页面按什么相对路径找文件
+    （`page.mjs`、`worker.mjs`、测试），而另一项工作正在改这两个文件怎样启动 vmia。
+  - 两类都经 Cloudflare 数据中心的缓存（Workers 的 Cache API，`caches.default`）：键带站点的版本
+    `SITE_VERSION`（`deploy.sh` 用 `sync_r2.py` 打印的整站摘要部署 Worker；不可变的文件的键不带版本），
+    命中、`If-None-Match` 的 304、区间都由缓存回答，不读 R2；部署改变了站点就改变了所有的键，不会
+    有旧的内容从缓存出来。整份的 200 回答时 `tee` 一份放进缓存（`waitUntil`）。没有 `SITE_VERSION`
+    （或在 workers.dev 上，那里没有缓存）时只缓存不可变的文件。
+  - Worker 本身每个请求都运行：在自定义域名上 Worker 在缓存前面，Cloudflare 不允许缓存规则绕过它。
+    想让不可变的包连 Worker 都不经过，可以把它们放到一个开了公开访问的 R2 桶的自定义域名上（Cloudflare
+    的缓存在前面，要给那个桶配 CORS），`site.json` 的 `pack` 写成那个 URL；没有做。Workers 免费计划
+    一天 10 万个请求，一次访问页面大约 25 个请求（页面、模块、wasm、包、AOT 模块），上线前应在付费计划上。
+- **安全头**（`headers.mjs`，Worker 和 `serve.mjs` 都发，所以检查 H 在同一个策略下跑页面）：
+  `content-security-policy`：`default-src 'self'`，`script-src 'self' 'wasm-unsafe-eval'`（vmia.wasm 和
+  AOT 模块从字节编译），`worker-src 'self' blob:`，`connect-src 'self' https: wss: blob: data:`（`?restore=`
+  可以取任何 https 的快照，`?wisp=` 任何 wss 中继；`serve.mjs` 再加 `http: ws:`，本机的中继和服务器），
+  `img-src`/`media-src` 加 `blob: data:`，`style-src 'self' 'unsafe-inline'`（`index.html` 和 xterm.js
+  的内联样式），`object-src 'none'`，`base-uri 'none'`，`form-action 'none'`，`frame-ancestors 'self'`；
+  另有 `x-frame-options: SAMEORIGIN`、`x-content-type-options: nosniff`、
+  `referrer-policy: strict-origin-when-cross-origin`。有内联模块的两页（`mini_desktop.html`、
+  `probe/index.html`）的 `script-src` 加 `'unsafe-inline'`。检查 H：页面带着这个策略；每个引擎的所有
+  页面（shell、Wisp、AOT、保存载入、分享、桌面的三种画法）结束时控制台上没有策略拒绝的报告，文档上
+  没有 `securitypolicyviolation`。`'wasm-unsafe-eval'` 要 Chrome 97、Firefox 102、Safari 16 以后的浏览器；
+  更老的 Safari 上页面编译不了 wasm。
+- **中继的票据**（40-wisp.md 7.2 节）：`GET /ticket` 给站点默认的 Wisp 中继签一张 120 秒的票据
+  （`handleTicket`，`serve.mjs` 用同一个函数，`--ticket-secret-file`），密钥是 Worker 的 secret
+  `WISP_TICKET_SECRET`，和中继的同值（`runtime/embed/wisp/cloudflare/set_ticket_secret.sh` 一次放进两个
+  Worker），每个客户端每分钟 30 张（限流绑定 `TICKETS`）。页面构建时 `build_web.sh --wisp
+  wss://proxy.wisp.me/ --wisp-ticket /ticket` 把两者写进 `site.json`。检查 H：Node 中继只收票据，
+  `serve.mjs --site-json` 让页面默认用它，shell 里 `wget` 经它取到本机 HTTP 服务器的回答；同一个中继
+  用 `?wisp=` 给（没有票据）时 `wget` 失败、中继记下拒绝（只在 Chromium 里）。
+- **按内容命名的根**：`build_web.sh` 把 `rootfs.pack` 再放一份 `rootfs-SHA256.pack`（硬链接，名字是
+  内容的 SHA-256），写进 `site.json` 的 `pack`。页面把它的绝对 URL 作为快照的 `--root-source`（6.5 节）；
+  worker 仍旧取 `rootfs.pack`（同一次构建里是同一个文件，部署一起上传）。让 worker 也按这个 URL 取包时，
+  WebKit 里跨源隔离（`vmia-mt.wasm`）打开分享链接的恢复偶尔停在 "Loading…"（`tests/web` 的复现：
+  8 次里 2 次；取 `rootfs.pack` 时 10 次里 0 次，基线也是 0 次）：所有请求都已完成，卡在多线程的恢复里，
+  原因没有查明（`TODO.md`）。页面开着时站点重新部署，之后的快照可能记旧包的 URL 而用的是新包，
+  `vmia restore` 取到的包 SHA 对不上就拒绝并说明，不会恢复错。以前记的是不带版本的 `https://play.wisp.me/rootfs.pack`，而 `vmia restore`
+  只接受 SHA-256 和快照里记的一样的包（`cli/restore_root.c`），所以每次重新部署 `rootfs.pack`，
+  之前保存或分享的会话在本机都恢复不了。`rootfs.pack` 仍在（测试、单文件 HTML、旧的链接用它）。
+  `sync_r2.py` 不删构建不再产生的 `rootfs-*.pack`，从第一次发现它不再构建起留 8 天（分享 7 天，加
+  一天余量），记在桶里的 `.sync/retired.json`（以点开头的键 Worker 不服务、同步不删）；过了才删。
+  `tests/web/sync_r2_unit.py`（检查 H 先跑）查发什么、删什么、留什么。浏览器里打开分享链接时页面用
+  的是当前的包，SHA 不同时照旧 `--remap /`（6.5 节），没有改成取快照记的那个包。
+  **AOT 文件**：快照不依赖它们（`core/snapshot` 里没有 AOT 的东西；恢复的页面不取发布的映像，
+  模块按 guest 代码的摘要找，找不到就解释执行），所以不需要保留旧的；`rootfs.aot.d/` 下的模块名本来
+  就是内容的 SHA-256。
 - **同步，不是追加**：第一版逐个文件 `wrangler r2 object put`，每个文件 3 秒多，而且旧文件留在桶里；
   一次把构建目录下一个子目录的 `.build`（编译产物）也传了上去，公开可读。现在桶里只有这次构建的文件，
   没变的不传（AOT 模块的名字是内容哈希，换翻译器才会重传）。
+
+现在的构建：`build_web.sh --wisp wss://proxy.wisp.me/ --wisp-ticket /ticket --repo https://github.com/OWNER/REPO ROOTFS OUT`
+（仓库名由运营者定），部署：`deploy.sh OUT play.wisp.me snap.wisp.me`。检查 H：横幅在没有 `repo` 的站点上没有链接，在
+`site.json` 有 `repo` 的页面上链接到它；栏下一行有 curl 和 PowerShell 两行；没有 `?push=` 时 Push Back 藏着。
 
 2026-12-08 部署在 `https://wisp.me/`：headless Chromium（经本容器的代理）3.1 秒出提示符
 （含下载约 17 MiB），`cat /etc/alpine-release` 是 3.21.3，`ls / | wc -l` 是 17，`crossOriginIsolated`
@@ -210,7 +266,7 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 
 ### 6.5 保存和载入
 
-页面的栏上：**Share link**（6.7 节）、**Download file**（下面说的 Save：拍下正在跑的会话，下载成 `session.vmia-snap`，会话接着跑）、**Download & stop**（下面的 Save & stop：拍完不再跑，同 `vmia snapshot --exit`）、**Load…**（选一个文件，或把文件拖到页面上）。栏下一行写着怎样在本机接着跑：`curl -fsSL https://HOST/install.sh | sh`，然后 `vmia restore session.vmia-snap`。
+页面的栏上：**Share link**（6.7 节）、**Download file**（下面说的 Save：拍下正在跑的会话，下载成 `session.vmia-snap`，会话接着跑）、**Download & stop**（下面的 Save & stop：拍完不再跑，同 `vmia snapshot --exit`）、**Load…**（选一个文件，或把文件拖到页面上）。栏下一行写着怎样在本机接着跑：Linux 和 macOS `curl -fsSL https://HOST/install.sh | sh`，Windows（PowerShell）`irm https://HOST/install.ps1 | iex`，然后 `vmia restore session.vmia-snap`。
 
 - **Save** 和原生的 `vmia snapshot` 写同一种快照（`snapshotAsync`，`vmia.wasm` 的 `vmia_snapshot_take`）。拍不了时状态栏写 core 的原因（"vmia: no snapshot: …"），会话接着跑，按键回到终端。快照在模块的内存里做成，再一段一段（4 MiB）交给一个 `Blob`（`Vmia.snapshotBlob`；线程版的共享内存先逐段复制），JavaScript 里没有整份的副本；页面用 `blob:` 链接下载它。页面给 vmia `--root-source` 自己的 `rootfs.pack` 的绝对 URL，所以原生的 `vmia restore` 不给 `--root` 也找得到根（11-snapshot.md "根从哪里来"）。
 - **Load** 先问一句（有会话在跑时），然后起一个新的 worker：`vmia restore --root rootfs`，快照从文件里按恢复要读的地方读（worker 里的 `FileReaderSync`，不先把整个文件读进 JavaScript），恢复是 eager 的，之后不再读它。快照是页面的，或者原生 vmia 拍的，只要 CPU 基线允许：页面的翻译器没有 AVX 和 PCLMULQDQ，所以 `--cpu x86-64-v2` 的能载入，默认基线（`x86-64-v3-crypto`）的不能，页面写 core 的原因（"the guest cannot run on this CPU: … pclmulqdq"）。根是另一种（宿主目录）时再试一次 `--remap /`，用页面的 `rootfs.pack` 按路径找文件，状态栏说明。载入失败时原因写在终端上（红字）和状态栏里，不会留下空白的终端；不是快照的文件说 "… is not a vmia snapshot"。用管道而不是终端拍下的程序载入后，页面自己回显、换行（和 `?restore=` 一样）。
@@ -236,22 +292,26 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 
 **`?restore=URL`**：页面取整个快照（`fetch`，任何 http 或 https 的 URL，跨源的要有 CORS，`/s` 给 `access-control-allow-origin: *`），然后和 Load 一样恢复（6.5 节：eager，按段读，根按 SHA-256 配，不配时 `--remap /`）。取不到（404：过期、删了、写错）或者恢复不了时，原因写在终端上和状态栏里，不会是空白的终端。原来按区间懒读的恢复还在，`?restore=URL&lazy=1`。
 
+**分享通知里的随机数**：通知还说，打开链接的每个人都从同一个状态接着跑，程序的随机数生成器也一样，接下来给每个人同样的数（90-known-defects.md：恢复时不清零 `MADV_WIPEONFORK` 的内存，用户态的生成器不会重新播种）。没有在 core 里修。
+
 **端点**（`runtime/embed/web/cloudflare/snapshots.mjs`，Worker `site.mjs` 和开发服务器 `serve.mjs` 用的是同一份代码，后面是一个有 R2 方法的存储：Worker 里是 R2 桶 `vmia-snapshots`，`serve.mjs` 里是一个目录，`--shared DIR`）：
 
-- `POST /s`，正文是快照，要有 `Content-Length`：`201 {id, url, link, token, size, expires}`。正文边流边查：开头必须是快照头（`VMIASNAP`、今天的恢复认的格式 2、0），长度和说的一样，否则不存（400）；没有长度 411，超过上限 413。
+- `POST /s`，正文是快照，要有 `Content-Length`：`201 {id, url, link, token, size, expires}`。正文边流边查：开头必须是快照头（`VMIASNAP`、今天的恢复认的格式 2、0），之后是一节一节（u32 类型、u32 标志、u64 长度、内容）正好铺满正文：第一节是快照的头一节（`SNAPSHOT_HEADER`），最后一节是空的结束节（`SNAPSHOT_END`），正好在末尾（`sectionWalker`，按任意分块查；`core/snapshot/snapshot.h` 的格式，原生和页面拍的都是这样）；长度和说的一样，否则不存（400）；没有长度 411，超过上限 413。各节的内容不查：快照可以装任何内存，所以这挡不住把任意字节包成一个合法的框架上传，只让上传的东西不能直接当别的文件用（还有 `content-disposition: attachment`、`nosniff`）。别的网站的页面（`Origin` 不是网站自己的或 `PAGE_ORIGIN`）上传：403。
 - `GET`/`HEAD /s/ID`：`Range: bytes=A-B` 或 `A-` 给 206 和 `Content-Range`（原生的 `vmia restore URL` 就这样按需读），区间不对 416，`If-Match` 不符 412，没有或过期 404。`cache-control: private, no-store`，`x-vmia-expires` 是过期时间。
 - `DELETE /s/ID`，`Authorization: Bearer TOKEN`：204；令牌不对 403。令牌只在上传的回答里给一次，存的是它的 SHA-256。
 - 没有列表：`GET /s` 是 404。ID 是 128 位随机数（base64url 的 22 个字符）。
 
 **限制**：
 
-- 大小上限 64 MiB。一个 shell 的快照 1.1 MiB（检查 H 量的），一个堆很大的程序是它的堆那么大；64 MiB 比前者大得多，又在 Workers 请求正文 100 MB 的限制（Free、Pro）以下。
+- 大小上限 16 MiB（以前 64 MiB）。量的：页面里一个 shell 的快照 1.14 到 1.18 MiB（检查 H），原生 busybox sh 的 1.13 MiB；横幅上的示例程序（`examples/hello-*`，各 20 KiB）跑过以后只多它的大小；guest 写的文件按压缩后的大小进快照（1 MiB 随机字节多 1 MiB，4 MiB 的零几乎不多）。16 MiB 是这些，加上 `apk update` 的两个索引（约 3 MiB）和几个小包；装了大东西（python3 连依赖约 50 MiB）的会话用 Download file，不用链接。
 - 7 天过期：每次读都看上传时存下的时间，过期就删掉并回答 404；没人读的由桶的生命周期规则删（`deploy.sh` 加一条 `s/` 前缀 7 天的规则）。
-- 每个地址每分钟 10 次上传：有 Workers 的限流绑定（`wrangler.jsonc` 的 `ratelimits`，`UPLOADS`）时用它，没有时（`serve.mjs`）用 isolate 内存里的计数，只是尽力而为（一个 isolate 只是许多个里的一个，活几分钟）。限流绑定本身也是按位置近似计数的。
+- 每个客户端每分钟 10 次上传：客户端是 IPv4 地址或 IPv6 的 /64（`ticket.mjs` 的 `clientKey`：一个用户的 IPv6 地址在 /64 里随便换，按整个地址计数等于不限）。有 Workers 的限流绑定（`wrangler.jsonc` 的 `ratelimits`，`UPLOADS`）时用它，没有时（`serve.mjs`）用 isolate 内存里的计数，只是尽力而为（一个 isolate 只是许多个里的一个，活几分钟）。限流绑定本身也是按位置近似计数的。
+- 每天的字节预算：全站 4 GiB（`SHARE_DAILY_BYTES`），一个客户端 128 MiB（`SHARE_CLIENT_DAILY_BYTES`），按 UTC 日计。上传先按 `Content-Length` 预留，不存（格式不对、断了）就还回去；超了是 503，说明今天不收了或这个地址今天到了上限。计数在一个 Durable Object（`ShareBudget`，按名字 `global` 只有一个实例；它的调用一个接一个地跑，存储是强一致的，两个上传不会同时拿到最后的字节），SQLite 后端（免费计划只有这种）。为什么不用 KV：KV 是最终一致的，同一个键每秒最多写一次，计数会丢。4 GiB 一天约 3500 个 shell 会话，7 天最多存 28 GiB（R2 每月约 0.4 美元）；一个地址 128 MiB 让一个人用不完一天的预算，`serve.mjs` 和测试用内存里的同一份逻辑（`MemoryBudget`）。
+- **分享自己的主机**：`SHARE_ORIGIN`（例如 `https://snap.wisp.me`，同一个 Worker 的第二个自定义域名，`deploy.sh WEB_DIR play.wisp.me snap.wisp.me`）设了时，快照的 URL 在那个主机上，那个主机只回答 `/s`（别的都是 404：不是页面，不签票据）；页面主机上的 `GET`/`HEAD /s/ID` 308 到那里（旧链接还能用，`fetch` 和原生的 `core/fetch` 都跟重定向）。页面照旧 `POST` 到自己的 `/s`（同源，不用 CORS），回答里的 `url` 在分享的主机上、`link` 在 `PAGE_ORIGIN` 上；Delete now 是到分享主机的跨源 `DELETE`（`OPTIONS` 允许 `DELETE` 和 `authorization`）。为什么：谁都能上传的东西不在页面的源上，页面的源（cookie、存储、被安全浏览之类列入黑名单的风险）和它们分开。
 
 **检查 H**（`tests/web/page.mjs` 的 `shareCase`，每个引擎、隔离和不隔离各一次，在 6.5 的 Save 之后，shell 里有 `V=saved-42`）：点 Share link（对话框自动答是），得到链接，栏下有原生命令，页面里的 shell 接着跑；在另一个浏览器上下文（另一个访客）里打开链接，shell 在那里接着跑（变量、目录、umask、`/dev/pts/0`）；原生 vmia 在空的 `VMIA_HOME` 里 `vmia restore URL`，不给 `--root`，按区间读快照、取 `rootfs.pack`，接着跑；Delete now 以后 URL 是 404，再打开链接终端上写着 404。2026-12-14，Chromium 158、Firefox 155、WebKit 26.6，隔离和不隔离都过：快照 1.14 到 1.18 MiB，上传 11 到 45 ms，从点击到出现链接 96 到 251 ms；另一个上下文打开链接到 shell 接着跑 0.5 到 1.1 秒（其中恢复 105 到 221 ms）。端点自己的单元测试 `tests/web/snapshots_unit.mjs`（`tests/web/run.sh` 先跑它）查上传、区间、条件请求、过期、删除、令牌、大小、格式、限流。
 
-**没做的、没跑过的**：没有部署（桶、生命周期规则、限流绑定的 `namespace_id` 都没在 Cloudflare 上建过，`deploy.sh` 的那几行没跑过）；Workers 的 `FixedLengthStream` 和 R2 的流式写入只在 Node 里用替身测过；限流绑定的真实行为没测；没有防滥用的内容检查（快照可以装任何内存），只靠大小、过期和限流；安装脚本的 `--restore`/`-Restore` 不在这里，没有测。
+**没做的、没跑过的**：没有部署（桶、生命周期规则、限流绑定的 `namespace_id`、Durable Object 的迁移、第二个自定义域名都没在 Cloudflare 上建过，`deploy.sh` 的那几行没跑过）；Workers 的 `FixedLengthStream`、R2 的流式写入、Durable Object 只在 Node 里用替身测过；限流绑定的真实行为没测；没有防滥用的内容检查（快照可以装任何内存），只靠大小、框架、预算、过期和限流；安装脚本的 `--restore`/`-Restore` 不在这里，没有测。
 
 
 ## 5. 没做的
@@ -277,5 +337,5 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 | `footer` | `EOF - 256` | 固定 256 B | `<!-- VMIAHTML1 {"v":1,...} -->` JSON 偏移与 SHA-256 目录 |
 
 - 槽位之间用合法 HTML 注释（`<!-- ... -->`）占位填充；`--patch-rootfs FILE.html NEW.pack` 在 `0x00200000` 原地替换 `rootfs`，前 2 MiB（`shell` + `wasm`）字节级不变。
-- `file://` 下浏览器发出的 WebSocket `Origin` 为 `null`；`runtime/embed/wisp/cloudflare/wrangler.jsonc` 默认 `ALLOWED_ORIGINS` 为 `https://wisp.me,null`，离线双击的 HTML 可直连 `wss://proxy.wisp.me/` 出网。
+- `file://` 下浏览器发出的 WebSocket `Origin` 为 `null`，也没有网站可以签发中继的票据（40-wisp.md 7.2 节）。2026-12-14 起公开的中继 `wss://proxy.wisp.me/` 只收票据和运营者的 token，`ALLOWED_ORIGINS` 里也不再有 `null`：离线双击的 HTML **没有默认的中继**，guest 没有网络，除非 `--wisp` 给它一个自己的中继（例如带 `?token=` 的 Node 中继）。
 - 回归测试：`tests/web/test_single_html.sh`（H1 固定偏移与 `--patch-rootfs`、H2 离线厚包 Chrome `file://` 启动、H3 2.0 MiB 轻壳 `file://` + 远程 CORS `--rootfs-url`、H4 页面内 Snapshot → Load `.snap` 闭环）。未验项：iOS 文件 App 无法以 Safari 打开本地 `.html`（需走 HTTPS 链接或 iOS App `WKWebView`）；桌面 Safari 实机已手动确认可打开，自动化测试目前跑在 headless Chrome。

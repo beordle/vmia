@@ -397,7 +397,7 @@ onmessage = async ({data}) => {
         const lines = crlf(bytes);
         postMessage({type: 'output', bytes: lines}, [lines.buffer]);
       },
-      network: data.wisp ? new WispNetwork() : undefined,
+      network: data.wisp ? new WispNetwork({ticket: data.ticket}) : undefined,
       audio: data.audio ? {
         open: (rate, channels, bits) => {
           const id = nextAudioId++;
