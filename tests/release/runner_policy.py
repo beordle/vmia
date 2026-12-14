@@ -14,7 +14,7 @@ NPM = "refs/tags/npm/v1.2.3-alpha.1"
 
 class RunnerPolicy(unittest.TestCase):
     def check(self, accept, *, ref=MAIN, kind="push", workflow="release-preflight",
-              repo_id=1494010421, private=True, created=False, deleted=False, **overrides):
+              repo_id=1494010421, private=False, created=False, deleted=False, **overrides):
         payload = {"repository": {"id": repo_id, "private": private},
                    "created": created, "deleted": deleted}
         with tempfile.TemporaryDirectory() as tmp:
@@ -45,8 +45,8 @@ class RunnerPolicy(unittest.TestCase):
         self.check(False, workflow="npm-publish")
 
     def test_identity(self):
-        self.check(False, private=False)
-        self.check(False, private="true")
+        # The repository is public: whether it is private decides nothing, who and what does.
+        self.check(True, private=True)
         self.check(False, repo_id=1)
         self.check(False, GITHUB_REPOSITORY="someone/vmia")
         self.check(False, GITHUB_ACTOR_ID="1")
