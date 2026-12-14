@@ -32,6 +32,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # GitHub's hosted runners are of more than one CPU, and some checks depend on which: the
+      # compat fuzzing in L picks its vector instructions from what the CPU has (avx512, avx2, sse).
+      - name: CPU
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          grep -m1 '^flags' /proc/cpuinfo
       - name: Tools
         run: |
           set -eu

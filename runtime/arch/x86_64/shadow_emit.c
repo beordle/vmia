@@ -853,6 +853,18 @@ static void emit_source_check(X86Emit *e, size_t entry, uint64_t address, const 
     }
 }
 
+// 32-bit code has no red zone: nothing may be written below its ESP, where natively nothing but the
+// program writes (and a signal frame, only on that stack). So its direct and trap exits do not
+// call through a stub as emit_handover_stub does, which would leave the return address and the
+// guest's rax and rdx below ESP: they hand over in the thread state as the stub's trampoline would
+// (emit_exit_handover; r9, which 32-bit code never names, holds the patch site or the trap's info)
+// and jump to the direct or trap trampoline themselves. About 40 bytes of code an exit.
+static void emit_compat_exit(X86Emit *e, uint64_t rax, uintptr_t tramp) {
+    emit_store_mem_disp8(e, 2, X86_SCRATCH3, 9);
+    emit_movabs(e, 0, rax);
+    emit_jmp_abs_via_disp_tramp(e, tramp);
+}
+
 static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
     // Point the exit's `jmp` or `jcc` here:
     int32_t rel = (int32_t)((int64_t)e->len - (int64_t)(ex.rel_pos + 4));
@@ -860,6 +872,13 @@ static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
 
     if (!e->immutable || e->ahead_of_time) {
         emit_indirect_exit_const(e, ex.target_rip);
+        return;
+    }
+    if (e->compat) { // the patch site, found from here
+        emit_exit_handover(e);
+        int32_t disp = (int32_t)((int64_t)ex.rel_pos - (int64_t)(e->len + 7));
+        eb(e, 0x4cu); eb(e, 0x8du); eb(e, 0x0du); eu32(e, (uint32_t)disp); // lea r9, [rip + disp]
+        emit_compat_exit(e, ex.target_rip, e->direct_tramp);
         return;
     }
     // The data: the target, then the distance of the exit's rel32 from the data.
@@ -872,6 +891,12 @@ static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
 // register intact: the same hand-over as a direct exit, with the trap's info in place of the
 // patch site.
 static void emit_trap_exit(X86Emit *e, uint64_t guest_rip, uint64_t info) {
+    if (e->compat) {
+        emit_exit_handover(e);
+        emit_movabs(e, 9, info);
+        emit_compat_exit(e, guest_rip, e->trap_tramp);
+        return;
+    }
     emit_handover_stub(e, e->trap_exit_tramp);
     eu64(e, guest_rip);
     eu64(e, info);
@@ -1928,6 +1953,19 @@ static void emit_compat_target_r12(X86Emit *e) {
     eb(e, 0x4au); eb(e, 0x8du); eb(e, 0x04u); eb(e, 0x20u); // lea rax, [rax + r12]
 }
 
+// RSP on a slot of the thread state (X86_SCRATCH0, free within a block) for PUSHFQ or POPFQ, with
+// the guest's RSP in r9 (on), and back (off): 32-bit code's RFLAGS go through no stack of its own,
+// below whose ESP natively nothing is written. Moves and LEA leave RFLAGS alone.
+static void emit_rflags_slot(X86Emit *e, int on) {
+    if (!on) {
+        emit_mov_rr(e, 4, 9);
+        return;
+    }
+    emit_mov_rr(e, 9, 4);
+    emit_load_thread_state(e, 10);
+    eb(e, 0x49u); eb(e, 0x8du); eb(e, 0x62u); eb(e, (uint8_t)(X86_SCRATCH0 + 8)); // lea rsp, [r10 + disp8]
+}
+
 // Emits the 32-bit instruction d of kind `kind` (not plain, nor a system instruction), at `eip`,
 // whose successor is at `next`. Returns 1 when it ends the block, 0 when the block goes on.
 static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d, X86CompatKind kind, uint64_t eip,
@@ -1987,8 +2025,11 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         return 0;
     }
     case X86_COMPAT_PUSHF:
-        eb(e, 0x9cu);              // pushfq: 8 bytes below ESP, of which the low 4 are EFLAGS
+        // PUSHFQ, whose 8 bytes would land below the guest's 4, on a slot of the thread state.
+        emit_rflags_slot(e, 1);
+        eb(e, 0x9cu);              // pushfq
         eb(e, 0x41u); eb(e, 0x58u); // pop r8
+        emit_rflags_slot(e, 0);
         emit_fixup(e, 0);
         emit_esp32(e, 0x89u, 8, -4);
         emit_move_esp(e, -4);
@@ -2008,8 +2049,10 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         e->fixup_rsp_bias = -4;
         emit_fixup(e, 0);
         e->fixup_rsp_bias = 0;
+        emit_rflags_slot(e, 1);
         eb(e, 0x41u); eb(e, 0x50u); // push r8
         eb(e, 0x9du);              // popfq
+        emit_rflags_slot(e, 0);
         return 0;
     }
     case X86_COMPAT_ENTER: {

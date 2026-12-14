@@ -20,6 +20,7 @@
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "../net/identity.h"
+#include "core/net/inet_local.h"
 #include "core/net/socket.h"
 #include "core/net/xtables.h"
 #include "../net/loopback.h"
@@ -263,8 +264,15 @@ static const struct {
     {"sys/kernel/sem", 1027, "32000\t1024000000\t500\t32000\n"},
     // The process table's ids (core/instance/process_table.h): 1 .. pid_max - 1, then around.
     {"sys/kernel/pid_max", 1028, "32768\n"},
+    // A socket's buffers (core/net): what SO_SNDBUF and SO_RCVBUF start at, and the most a set
+    // asks for before Linux doubles it. Programs read these to size their buffers; read only.
+    {"sys/net/core/rmem_default", 1029, "212992\n"},
+    {"sys/net/core/wmem_default", 1030, "212992\n"},
+    {"sys/net/core/rmem_max", 1031, "212992\n"},
+    {"sys/net/core/wmem_max", 1032, "212992\n"},
 };
 _Static_assert(KERNEL_PID_MAX == 32768, "/proc/sys/kernel/pid_max shows KERNEL_PID_MAX");
+_Static_assert(KERNEL_INET_BUFFER_MAX == 212992, "/proc/sys/net/core/[rw]mem_max show KERNEL_INET_BUFFER_MAX");
 
 enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT,
        SYSCTL_DISABLE_IPV6, SYSCTL_USE_TEMPADDR, SYSCTL_TCP_RMEM, SYSCTL_TCP_WMEM,
