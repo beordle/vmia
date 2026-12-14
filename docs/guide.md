@@ -29,7 +29,8 @@ Linux x86-64, Rosetta and Node.js WebAssembly produced identical pixels.
   finds a shipping fee bug, exits before editing the checkout and applies the
   fix only after approval. You can try it offline without a model API key.
 - **Move a running process.** Restore on a [compatible host](#moving-between-hosts)
-  with the same guest files and mounts. Cross-host migration is experimental.
+  with the same guest files and mounts. CI checks Linux x86-64, Windows x64 and WebAssembly
+  in every direction; other pairs are development tests.
 - **Embed Linux tools in JavaScript.** Load a guest filesystem and run a binary
   in Node.js or a browser with [`@vmia/runtime`](#javascript-sdk).
 
@@ -191,9 +192,20 @@ run. The demo uses a deterministic planner and works offline.
 
 ### Moving between hosts
 
-Cross-host restore is **experimental**. For example, the [migration tests](../tests/matrix/cross_os_migrate.sh)
-move the same AArch64 process between Apple Silicon macOS and Linux running in QEMU.
-The tests check that the counter continues without missing or repeating a tick.
+What is checked, and where:
+
+- **Every push to `main`:** a running counter moves between Linux x86-64, Windows x64 and
+  WebAssembly in all six directions ([`tests/migrate/across.py`](../tests/migrate/across.py)), and
+  each run checks that it continues without missing or repeating a tick. Windows runs on a real
+  Windows machine, as a service in Session 0, with the engine-test build of the worker, which runs
+  without the AppContainer sandbox (as `--sandbox none` does); the default sandbox is not
+  exercised there.
+- **The browser page (check H):** a session saved by the page is restored natively on Linux,
+  without `--root` (`tests/web/run.sh`).
+- **By hand, on an M1 Max:** the [migration tests](../tests/matrix/cross_os_migrate.sh) move the
+  same AArch64 process between Apple Silicon macOS and Linux running in QEMU, and x86-64 ones
+  between Linux, Rosetta and WebAssembly, with development builds. The macOS release archive is
+  compiled only: cross-built, not yet run on a Mac.
 
 Keep the guest architecture, CPU features, filesystem contents, and mounts compatible.
 For large snapshots, [lazy restore](cookbook.md#3-live-snapshot--http-206-range-lazy-restore)
@@ -249,14 +261,14 @@ execution from build and archive checks.
 | Host | Linux guest | What we check |
 | --- | --- | --- |
 | Linux x86-64 | x86-64 | Shadow execution, local checkpoint and restore, core unit tests |
-| Apple Silicon macOS | AArch64 | Shadow execution, local checkpoint and restore in the native release check |
-| Windows x64 | x86-64 | Preview. A native runner executes a trusted counter with Shadow in a service session. The Blender check requires an interactive session with the default sandbox. |
+| Windows x64 | x86-64 | The release check runs a trusted counter with Shadow and `--sandbox none` in a service session (Session 0), and the installer. CI runs the guest smoke test and migration with Linux and WebAssembly there on every push to `main`, also without the AppContainer. The default sandbox is not exercised; the Blender check requires an interactive session with it. |
+| Apple Silicon macOS | AArch64 | Compiled only: cross-built, not yet run on a Mac (`tests/release/macos_cross.sh` is the first run, by hand). The development suites run on an M1 Max with Xcode builds. |
 | Node.js / browser | x86-64, AArch64 | Preview. CI installs the SDK offline and runs an x86-64 ELF in Node.js in both threading modes. Browser checks run separately. |
 | Linux ARM64 and Windows ARM64 | AArch64 | Preview. Archive contents and build metadata. |
-| macOS under Rosetta | x86-64 | Preview. Archive checks and an optional Blender render on Apple Silicon with Rosetta. |
+| macOS under Rosetta | x86-64 | Not released (zig cannot link it). Development builds: an optional Blender render on Apple Silicon with Rosetta. |
 
-**Experimental work** includes the iOS and ESP32-S3 ports,
-graphics and audio support, and cross-host migration. Check the
+**Experimental work** includes the iOS and ESP32-S3 ports, graphics and audio support, and
+migration between pairs of hosts that CI does not run (above). Check the
 [capability matrix](../tests/matrix/CAPABILITY_MATRIX.md) and
 [platform baselines](../tests/elf-runtime/BASELINE.md) for individual features and test environments.
 

@@ -12,7 +12,7 @@ VMIA's own cells come from the [capability matrix](../tests/matrix/CAPABILITY_MA
 
 | Project | How it runs Linux programs | Guest kernel or VM? | Runs in a browser | Hosts | Guest ISA | Save a running process and resume it elsewhere | Security boundary |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **VMIA** | Binary translation and Linux system calls implemented in user space | No | Yes (Chromium, in Node.js too) | Linux, macOS, Windows (tested under Wine), WebAssembly | x86-64, AArch64 | Yes, across host OSes; **experimental** | **No**; trusted code only ([SECURITY.md](../SECURITY.md)) |
+| **VMIA** | Binary translation and Linux system calls implemented in user space | No | Yes (Chromium, in Node.js too) | Linux, Windows, WebAssembly; macOS compiled only (cross-built, not yet run on a Mac) | x86-64, AArch64 | Yes, between Linux x86-64, Windows x64 and WebAssembly, checked on every push to `main`; **alpha** | **No**; trusted code only ([SECURITY.md](../SECURITY.md)) |
 | WebVM / CheerpX [1][2] | x86-to-WebAssembly JIT and a Linux syscall emulator | No | Yes | Browser | 32-bit x86 [2] | — | "Safe, sandboxed client-side execution" [1] |
 | v86 [3] | Emulates an x86 PC: CPU and hardware, x86-to-wasm JIT | Yes, the guest boots its own OS | Yes | Browser | x86 | Saves and restores emulator state [3] | — |
 | container2wasm [4] | Runs a Linux kernel on an emulated CPU (Bochs, TinyEMU, QEMU), then runc | Yes | Yes | Browser, WASI runtimes | x86_64, riscv64, AArch64 | — | — |
@@ -33,16 +33,20 @@ user, on every host.
 ## Where VMIA is different
 
 - **One process, several host OSes.** All hosts share the same snapshot format and the same Linux
-  semantics in `core/`. A snapshot can move between Linux and macOS (Apple Silicon and Rosetta),
-  between WebAssembly and macOS Rosetta, and between the iOS Simulator and macOS or Linux.
-  [`moon run vmia:live-cross-migrate`](../tests/matrix/cross_os_migrate.sh) checks these
-  directions, and each check verifies that the counter continues with the next tick. In this repository's
-  Linux container we also moved a process from native Linux x86-64 into Node.js WebAssembly and back,
-  and from native Linux into headless Chrome (`?restore=`). These runs are development tests, not
-  release checks ([RELEASE_SUPPORT.md](../RELEASE_SUPPORT.md)).
+  semantics in `core/`. Every push to `main` moves a running counter between Linux x86-64,
+  Windows x64 and WebAssembly in all six directions and checks that it continues with the next
+  tick ([`tests/migrate/across.py`](../tests/migrate/across.py)). The Windows side runs on a real
+  Windows machine, as a service in Session 0, with the engine-test build of the worker, which
+  runs without the AppContainer sandbox (as `--sandbox none` does); the default sandbox that users
+  get is not exercised there. The browser check (check H, `tests/web/run.sh`) restores a session
+  saved by the page natively on Linux, without `--root`. macOS is compiled only: cross-built, not
+  yet run on a Mac. The development suites run on an M1 Max, where
+  [`moon run vmia:live-cross-migrate`](../tests/matrix/cross_os_migrate.sh) moves processes between
+  Linux and macOS (Apple Silicon and Rosetta) and between WebAssembly and Rosetta by hand; those
+  runs are not release checks ([RELEASE_SUPPORT.md](../RELEASE_SUPPORT.md)).
 - **No guest kernel and no VM.** Like Blink, QEMU user mode, box64 and FEX, VMIA runs the program
-  rather than a machine. Unlike them, it also runs on macOS, Windows and in the browser, and it
-  can save the process.
+  rather than a machine. Unlike them, it also runs on Windows and in the browser, and it can
+  save the process.
 - **No privileges.** VMIA needs no root, no capabilities and no hypervisor entitlement, except for
   the optional `hv` engine on macOS.
 

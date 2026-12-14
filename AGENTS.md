@@ -107,7 +107,7 @@ the sockets of named instances and the translations kept between runs.
 named instance: it has no parent there and a session of its own, its
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
 `-i`, and its exit status is vmia's. `-t` is not there yet; on Windows it has run under wine
-only, and on macOS it is compiled only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
+only (locally), and on macOS it is compiled only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
 default environment's) are not there yet: vmia says so and exits.
 
 `vmia run -d` returns once the first process is about to run its program, printing the instance's
@@ -139,8 +139,8 @@ they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image i
 | Host | Guest | How to build | State |
 | --- | --- | --- | --- |
 | Linux x86-64 | x86-64 | `runtime/tools/build_linux.sh` | runs here as `vmia`; the reference for every other host |
-| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/tools/build_macos.sh` (arm64 `vmia`, also its instances' worker), `runtime/tools/build_macos_rosetta.sh` (x86-64 `vmia`); needs Xcode | runs on a Mac only; from Linux it can be compiled, not run |
-| Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | runs under wine from Linux; native Windows results are not recorded yet |
+| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/tools/build_macos.sh` (arm64 `vmia`, also its instances' worker), `runtime/tools/build_macos_rosetta.sh` (x86-64 `vmia`); needs Xcode. The release's archive is cross-built on Linux (`runtime/tools/build_macos_cross.sh`) | the release is compiled only: cross-built, not yet run on a Mac; the development suites (`moon run vmia:live-macos`) run on an M1 Max, by hand. The release's macOS archive has the AArch64 worker alone, so it cannot restore the browser page's x86-64 snapshots |
+| Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | CI runs it on a real Windows machine on each push to main (the `windows` job of `suites.yml`): the guest smoke test (`tests/windows/native_smoke.py`) and migration between Linux, Windows and WebAssembly (`tests/migrate/across.py`). The runner is a service in Session 0, so it runs the engine-test build (`vmia-engine-test.exe`), which runs without the AppContainer as `--sandbox none` does: the default sandbox users get is not exercised there. Wine runs checks S, N and M locally, not in CI |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
 | WebAssembly (Node, a browser page) | x86-64, on the IR interpreter | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it; `runtime/tools/build_web.sh ROOTFS OUT` makes the page's static directory, `node runtime/embed/web/serve.mjs OUT` serves it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; the page runs a login shell on a terminal in headless Chromium (check H, `tests/web/run.sh`); outbound TCP and DNS through a Wisp relay (`--egress wss://...`; the page's default relay from `build_web.sh --wisp`, or `?wisp=`; Node relay `runtime/embed/wisp/server.mjs`, Cloudflare Worker `runtime/embed/wisp/cloudflare/`; no UDP but DNS; `runtime/refactor/40-wisp.md`); an iPhone (iOS 27.2.1, in an app's web view) runs it with code made ahead of time; Firefox and other devices not tried (`runtime/refactor/39-terminals.md` section 6, `39-aot.md` section 10.7) |
 | iOS (in an app) | AArch64 | check G (`ios-aarch64-worker`, a static library; `worker/ios_aarch64.h`) | compiles for aarch64-ios against zig's Darwin headers; runs in the iOS Simulator on a Mac (`moon run vmia:live-ios-sim`, by hand, not in CI); has not been run on a device, which needs the threaded tier (`runtime/refactor/06-hosts.md` section 6.4) |
@@ -230,11 +230,14 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   worker is glibc's (`CC=clang`). Set `VMIA_TEST_ROOTFS=/tmp/alpine` for the guest checks; it
   must have Alpine's symbolic links (see above: `vmia import` when `tar` will not make them). L
   also drives the debugger's server with lldb (`tests/vdebug/run.sh`) and says so when it skips it.
-- Checks that run the Windows worker (S, N, M) need wine and are skipped without it. CI runs the
-  Windows worker on Windows itself instead (the `windows` job of `suites.yml`): zig stages it on the
-  Linux runner (`tests/windows/native_stage.sh`) and `tests/windows/native_smoke.py` runs the guest
-  smoke test on the Windows runner, against `tests/windows/smoke_expected_failures_native.txt`.
-  N and M have no native run yet.
+- Checks that run the Windows worker (S, N, M) need wine and are skipped without it; CI no longer
+  uses wine. CI runs the Windows worker on Windows itself instead (the `windows` job of
+  `suites.yml`): zig stages it on the Linux runner (`tests/windows/native_stage.sh`),
+  `tests/windows/native_smoke.py` runs the guest smoke test on the Windows runner against
+  `tests/windows/smoke_expected_failures_native.txt`, and `tests/migrate/across.py` carries a running
+  guest between Linux, Windows and WebAssembly in six directions. That runner is a service in
+  Session 0: it runs `vmia-engine-test.exe`, without the AppContainer (as `--sandbox none`), so the
+  default sandbox is not exercised. N and M have no native run yet.
 - Performance: `tests/perf/README.md`; committed runs are in `tests/perf/results/`. Report a
   performance change as a ratio to native from an interleaved run, with the machine it ran on.
 

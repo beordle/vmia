@@ -17,11 +17,13 @@ Run the same host checks locally with `sh tests/release/check_host.sh` on either
 | Host | Guest | What the release check runs |
 | --- | --- | --- |
 | Linux x86-64 | Linux x86-64 | Shadow ELF execution, local checkpoint and restore |
-| Windows x64 | Linux x86-64 | A Linux ELF counter without the AppContainer sandbox; the installer |
+| Windows x64 | Linux x86-64 | A Linux ELF counter with `--sandbox none` in a service session (Session 0), so not the default AppContainer sandbox; the installer |
 
 Each check extracts the uploaded archive and verifies `vmia --version` against its version label and Git commit. On Linux a Linux ELF counter continues from a checkpoint; on Windows the counter runs to its end. Both runners install their archive with the one-line installer from the release directory. Native binaries report `vmia VERSION (COMMIT)`. Unstamped developer builds report `vmia dev (unknown)`.
 
-The Apple Silicon macOS archive is cross-built on Linux with zig and signed ad hoc with rcodesign (`runtime/refactor/51-release.md`). It is **compiled only**: the project has not run it on a Mac. It has no window (`--gui` takes only `--gui=headless`) and no GPU (`--gpu`); both say "not in this build". There is no macOS x86-64 (Rosetta) archive: zig cannot link its assembly.
+Besides the release check, every push to `main` runs the Windows x64 worker on the same real Windows machine (the `windows` job of the suites): the guest smoke test (`tests/windows/native_smoke.py`) and migration between Linux, Windows and WebAssembly (`tests/migrate/across.py`). That machine's runner is a service in Session 0, so those runs use the engine-test build (`vmia-engine-test.exe`), which runs without the AppContainer as `--sandbox none` does. The default AppContainer path that users get is not exercised by CI; wine is no longer used in CI.
+
+The Apple Silicon macOS archive is cross-built on Linux with zig and signed ad hoc with rcodesign (`runtime/refactor/51-release.md`). It is **compiled only**: cross-built, not yet run on a Mac. The development suites run on an M1 Max with Xcode builds, by hand. The archive holds the AArch64 worker alone, so it cannot restore the browser page's x86-64 snapshots. It has no window (`--gui` takes only `--gui=headless`) and no GPU (`--gpu`); both say "not in this build". There is no macOS x86-64 (Rosetta) archive: zig cannot link its assembly.
 
 Linux AArch64, Windows ARM64, and the WebAssembly modules are preview archives checked for contents and build metadata. They have separate development tests where noted in the [capability matrix](tests/matrix/CAPABILITY_MATRIX.md). Apple Hypervisor, cross-OS migration, browser integration, and physical iOS or ESP32 devices are outside the release acceptance check.
 
