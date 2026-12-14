@@ -33,8 +33,6 @@
 
 间歇失败（偶发一次、单独重跑能过的）都登记在 `tests/flaky/known.txt`（50-flaky.md）：CI 和 `check_build.sh` 遇到它们时自动单独重跑，带匹配特征的不让检查失败，但每次触发都报告。下面几条是它们查原因的地方；查清修好后，在同一提交里删掉这里的条目和登记项。新的间歇失败先登记（报告里有草稿），再在这里写调查。
 
-- **`park` 在主机 FIFO 上被 SIGSYS 杀掉**（2026-12-14，check L 满载时一次）：`fifo("/tmp")` 一步，无读端的 O_WRONLY 打开被 SIGALRM 打断（`fifo /tmp open cut`）时，worker 被 seccomp 杀掉（"Bad system call"）。单独跑 60 次没出现；四路并行、在 strace 下跑时两次卡在同一步。嫌疑在 `host/linux/broker.c` 的 `open_fifo_later`：观察线程用 FIFO_OPEN_CANCEL 取消打开线程的竞争，以及各线程所在进程的系统调用白名单。
-
 - **check L 的 `shadow-dynamic-on-v2` 挂在 `lease-write` 一次**：2026-12-13 在 `0482bc03` 的构建上跑完整 L 时，smoke 打完 `ok lease-read-break` 后停住，被看门狗在 1200 s 时结束（之前用行缓冲输出，所以停在那一行就是卡在那里：`check_leases` 里本进程 `open(O_RDWR)` 到 `lease-write` 之间）。租约的等待最长 45 s（`core/instance/lease.c`），挂满 1200 s 不像租约本身，更像有人持着租约表的锁不放（与 `宿主进程持着进程表锁结束` 同类）。在 `f322e415` 上，`smoke_dynamic --cpu x86-64-v2` 三个并行跑 12 次、单独循环租约序列（4 个 CPU 占满）都没有复现。再遇到时先抓 gdb 的各线程栈和租约表的 `lock` 字。
 - **`sigchld-once` 偶发失败一次**（`--debug interp`，检查 L 满负载时；2026-12）：`39 of 40 rounds saw one, 0 more than one`，即某一轮 waitpid 返回时 handler 还没收到这个子进程的 SIGCHLD，或收到的 `si_pid` 不是它。单独放大到几千轮（空闲、16 个忙循环加压、有无第二个线程、shadow 和 interp）都没复现，wait 返回前取走子进程信号、按 forking 线程选接收者这两处也与 Linux 一致。可疑点：smoke 里更早的检查留下的子进程在这一轮退出，SIGCHLD 合并后 `si_pid` 不同。下次复现时先看 smoke 前面有没有没收尸的子进程。
 - **aarch64 `engine_threads` 偶发 fault 一次**（检查 X，`qemu-aarch64 -cpu cortex-a57`；2026-12-13，`bf0f639c`）：`fault at 0x40000510faec`。同一个二进制在 cortex-a57 下单独重跑 8 次都通过；这次合并只动了 x86 的翻译器，不涉及 aarch64 引擎。可疑点：多线程下翻译缓存的失效与另一线程正在执行之间的竞争（与 `engine_sync` 那次"引擎有权随时丢掉翻译"同一类时序），或 qemu 本身的多线程模拟。再遇到时记下 fault 地址落在哪个翻译块、当时其他线程在做什么。

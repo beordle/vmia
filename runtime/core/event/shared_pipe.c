@@ -973,7 +973,9 @@ static int wait_partner(FifoFile *file, unsigned access, uint64_t peers, const K
 
 // A blocking open that waits for the other end where the call may park (core/event/park.h): the
 // end it opened stays open, the call's, with the count of the other side's opens it waits to
-// change; the run again takes both back (reclaim_parked).
+// change; the run again takes both back (reclaim_parked). park_partner owns `file` whatever it
+// returns: 0 leaves it open for the caller, KERNEL_PARK with the park, and an error has closed it
+// (kernel_park_hold's EINTR for a signal that came during the open, before it could park).
 static void close_parked(void *file) {
     guest_resource_close((GuestFdResource){.metadata = file, .ops = &fifo_ops, .kind = GUEST_FILE_KERNEL});
 }
@@ -1100,9 +1102,15 @@ static int open_named(Instance *instance, KernelObjectId id, uint64_t device, ui
     GuestFdResource resource = bind_file(file, instance, id, end_slot, named);
     if (wake) kernel_shared_epoll_fifo_changed(instance, queue, wake, 1);
     changed(instance, queue, GUEST_EVENT_IN | GUEST_EVENT_OUT);
-    if (!partnered && access != KOPEN_RDWR && !(flags & KOPEN_NONBLOCK))
-        error = kernel_park_may(task) ? park_partner(task, file, access, peers) : wait_partner(file, access, peers, block);
-    if (error == KERNEL_PARK) return error; // the park holds the end
+    int waits = !partnered && access != KOPEN_RDWR && !(flags & KOPEN_NONBLOCK);
+    if (waits && kernel_park_may(task)) {
+        // The end is park_partner's from here: the park holds it, or it is closed there on an error
+        // (a signal that came before the park, as the reclaimed open's run again needs it).
+        error = park_partner(task, file, access, peers);
+        if (!error) *out = resource;
+        return error;
+    }
+    if (waits) error = wait_partner(file, access, peers, block);
     if (error) guest_resource_close(resource);
     else *out = resource;
     return error;
