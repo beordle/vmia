@@ -41,7 +41,7 @@ on:
         type: boolean
         default: false
       apps:
-        description: Application matrix (check T: minutes, longer while the rootfs is built)
+        description: "Application matrix (check T: minutes, longer while the rootfs is built)"
         type: boolean
         default: false
 

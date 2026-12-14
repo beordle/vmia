@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       apps:
-        description: Also the application matrix (check T: minutes, longer while the rootfs is built)
+        description: "Also the application matrix (check T: minutes, longer while the rootfs is built)"
         type: boolean
         default: false
 
