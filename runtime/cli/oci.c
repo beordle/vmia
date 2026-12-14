@@ -580,7 +580,7 @@ static int oci_apply_layer_file(OciTree *t, const char *blob_path) {
     TarVisitor vis = {oci_tar_entry, oci_tar_data, oci_tar_end, t};
     char msg[512];
     int rc = archive_read(&src, &vis, msg, sizeof(msg));
-    fclose(f);
+    (void)fclose(f);
     if (rc != 0) {
         fprintf(stderr, "vmia: cannot unpack layer %s: %s\n", blob_path, rc < 0 ? msg : "out of memory");
         return -1;
@@ -726,6 +726,7 @@ static int select_platform_digest(const char *index_json, const char *req_arch,
 }
 
 static int parse_layer_digests(const char *manifest_json, char digests[][128], int max_layers) {
+    if (!manifest_json) return 0; // an empty answer: no manifest
     const char *arr = json_obj_find(manifest_json, "layers");
     if (!arr) return 0;
     arr = json_skip_ws(arr);
@@ -754,7 +755,7 @@ static int verify_file_sha256(const char *path, const char *expected_hex) {
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) sha256_update(&h, buf, n);
     int err = ferror(f);
-    fclose(f);
+    (void)fclose(f);
     if (err) return -1;
     unsigned char dig[SHA256_DIGEST_BYTES];
     sha256_final(&h, dig);
@@ -874,7 +875,7 @@ int oci_pull_to_pack(const char *state_dir, const char *image_ref, const char *a
             }
             if (!strncmp(layers[i], "sha256:", 7) && verify_file_sha256(blob_path, hex) != 0) {
                 fprintf(stderr, "vmia: SHA-256 mismatch for layer %s\n", layers[i]);
-                remove(blob_path);
+                (void)remove(blob_path);
                 status = INSTANCE_FAILED;
                 break;
             }
@@ -951,29 +952,35 @@ static int json_array_u64(const char *arr, int idx, uint64_t *out) {
     return -1;
 }
 
+// The size of the regular file `file`, which is then read from its start; -1 when it cannot be had
+// (a pipe, a device), whose bytes could not be read twice.
+static long oci_file_size(FILE *file) {
+    if (fseek(file, 0, SEEK_END)) return -1;
+    long size = ftell(file);
+    return size >= 0 && !fseek(file, 0, SEEK_SET) ? size : -1;
+}
+
 static int oci_patch_html_template(const char *template_path, const char *pack_path, const char *out_html) {
     FILE *tf = fopen(template_path, "rb");
     if (!tf) {
         fprintf(stderr, "vmia: cannot open VMIAHTML1 template '%s'\n", template_path);
         return INSTANCE_FAILED;
     }
-    fseek(tf, 0, SEEK_END);
-    long tsize = ftell(tf);
+    long tsize = oci_file_size(tf);
     if (tsize < VMIAHTML_FOOTER) {
-        fclose(tf);
+        (void)fclose(tf);
         fprintf(stderr, "vmia: '%s' is not a valid VMIAHTML1 file\n", template_path);
         return INSTANCE_FAILED;
     }
     char footer_in[VMIAHTML_FOOTER + 1];
-    fseek(tf, tsize - VMIAHTML_FOOTER, SEEK_SET);
-    if (fread(footer_in, 1, VMIAHTML_FOOTER, tf) != VMIAHTML_FOOTER) {
-        fclose(tf);
+    if (fseek(tf, tsize - VMIAHTML_FOOTER, SEEK_SET) || fread(footer_in, 1, VMIAHTML_FOOTER, tf) != VMIAHTML_FOOTER) {
+        (void)fclose(tf);
         return INSTANCE_FAILED;
     }
     footer_in[VMIAHTML_FOOTER] = 0;
     const char *marker = strstr(footer_in, "<!-- VMIAHTML1 ");
     if (!marker) {
-        fclose(tf);
+        (void)fclose(tf);
         fprintf(stderr, "vmia: '%s' missing VMIAHTML1 footer\n", template_path);
         return INSTANCE_FAILED;
     }
@@ -986,7 +993,7 @@ static int oci_patch_html_template(const char *template_path, const char *pack_p
         json_array_u64(shell_arr, 0, &shell_off) || json_array_u64(shell_arr, 1, &shell_len) ||
         json_array_u64(wasm_arr, 0, &wasm_off) || json_array_u64(wasm_arr, 1, &wasm_len) ||
         json_array_u64(wasm_arr, 2, &wasm_raw)) {
-        fclose(tf);
+        (void)fclose(tf);
         fprintf(stderr, "vmia: malformed VMIAHTML1 directory in '%s'\n", template_path);
         return INSTANCE_FAILED;
     }
@@ -1007,7 +1014,7 @@ static int oci_patch_html_template(const char *template_path, const char *pack_p
         rootfs_off = wasm_off + wasm_len;
     }
     if ((long)rootfs_off > tsize) {
-        fclose(tf);
+        (void)fclose(tf);
         fprintf(stderr, "vmia: invalid rootfs offset in '%s'\n", template_path);
         return INSTANCE_FAILED;
     }
@@ -1015,12 +1022,11 @@ static int oci_patch_html_template(const char *template_path, const char *pack_p
     // Read prefix (shell + wasm slots)
     unsigned char *prefix = malloc((size_t)rootfs_off);
     if (!prefix) {
-        fclose(tf);
+        (void)fclose(tf);
         return INSTANCE_FAILED;
     }
-    fseek(tf, 0, SEEK_SET);
-    size_t pread = fread(prefix, 1, (size_t)rootfs_off, tf);
-    fclose(tf);
+    size_t pread = fseek(tf, 0, SEEK_SET) ? 0 : fread(prefix, 1, (size_t)rootfs_off, tf);
+    (void)fclose(tf);
     if (pread != (size_t)rootfs_off) {
         free(prefix);
         return INSTANCE_FAILED;
@@ -1032,17 +1038,16 @@ static int oci_patch_html_template(const char *template_path, const char *pack_p
         free(prefix);
         return INSTANCE_FAILED;
     }
-    fseek(pf, 0, SEEK_END);
-    long psize = ftell(pf);
-    fseek(pf, 0, SEEK_SET);
-    unsigned char *pack = malloc(psize > 0 ? (size_t)psize : 1);
+    // A size it cannot have (-1) would be hashed and encoded as SIZE_MAX bytes of a one-byte buffer.
+    long psize = oci_file_size(pf);
+    unsigned char *pack = psize < 0 ? NULL : malloc(psize > 0 ? (size_t)psize : 1);
     if (!pack || (psize > 0 && fread(pack, 1, (size_t)psize, pf) != (size_t)psize)) {
-        fclose(pf);
+        (void)fclose(pf);
         free(pack);
         free(prefix);
         return INSTANCE_FAILED;
     }
-    fclose(pf);
+    (void)fclose(pf);
 
     // SHA-256 (16 hex chars) + base64
     Sha256 h;
@@ -1202,6 +1207,6 @@ int oci_cmd_oci2html(const char *state_dir, const RunStrings *words) {
                               chosen_arch, sizeof(chosen_arch));
     if (rc) return rc;
     rc = oci_patch_html_template(tmpl, tmp_pack, output);
-    remove(tmp_pack);
+    (void)remove(tmp_pack);
     return rc;
 }

@@ -654,6 +654,19 @@ int kernel_pty_resize(const GuestFdResource *master, unsigned cols, unsigned row
     return (int)master->ops->ioctl(master->metadata, KERNEL_TIOCSWINSZ, &size);
 }
 
+int kernel_pty_console_attached(const GuestFdResource *master, unsigned cols, unsigned rows) {
+    if (kernel_pty_file(master) != 2) return -LINUX_ENOTTY;
+    if (cols > UINT16_MAX || rows > UINT16_MAX) return -LINUX_EINVAL;
+    const PtyFile *file = master->metadata;
+    struct Instance *instance = file->instance;
+    lock(instance);
+    KernelTtyLine *line = &pty_of(file)->line;
+    if (cols && rows) line->size = (KernelWinsize){.rows = (uint16_t)rows, .cols = (uint16_t)cols};
+    unlock(instance);
+    send_signals(instance, file->index, 1u << (SIGNAL_WINCH - 1));
+    return 0;
+}
+
 // A resource as an open file description of its own, the caller's reference.
 static GuestFileDescription *description(GuestFdResource resource) {
     GuestFdTable scratch;

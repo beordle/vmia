@@ -1,0 +1,170 @@
+name: site
+
+# The play.wisp.me page and the installers it serves (install.sh, install.ps1), built from a release
+# tag and deployed to Cloudflare (runtime/refactor/51-release.md, section 4.3), so that what the site
+# serves is the same version as the archives the installers fetch. release.yml calls this for each
+# new vX.Y.Z tag once its GitHub Release is published; a dispatch on main deploys a given tag again
+# (a redeploy, or back to an earlier release). Nothing else deploys the public site: a push to main
+# never does.
+#
+# The page is built on the Linux project runner, which holds no credential; the Cloudflare token is
+# given only to the deploy job, on GitHub's hosted runner, with only the Worker's sources of the tag
+# checked out. The token: the Actions secret WISP_CLOUDFLARE_API_TOKEN (repository or the
+# environment play.wisp.me); the account: the Actions variable WISP_R2_ACCOUNT_ID, the account that
+# holds wisp.me.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'A published release tag (vX.Y.Z or vX.Y.Z-PRE) whose page to build and deploy'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      startsWith(github.ref, 'refs/tags/v') && github.ref_name == inputs.tag))
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 45
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: A release tag
+        shell: bash
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Expected a release tag such as v0.1.0-alpha.5, not $TAG"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Only reviewed code: the tag is on main's history (as release.yml's check-hosts checks).
+      - name: The tag is main's
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          [ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")" ]
+      - uses: ./.github/actions/setup-moon-zig
+      - name: Alpine x86-64 root file system for the page
+        run: |
+          sum=1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239
+          cache="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/vmia"
+          archive="$cache/alpine-minirootfs-3.21.3-x86_64.tar.gz"
+          mkdir -p "$cache"
+          if ! echo "$sum  $archive" | sha256sum -c - >/dev/null 2>&1; then
+              partial=$(mktemp "$cache/alpine.XXXXXX")
+              curl -fsSL -o "$partial" \
+                  https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
+              echo "$sum  $partial" | sha256sum -c -
+              mv "$partial" "$archive"
+          fi
+          rm -rf "$RUNNER_TEMP/alpine"
+          mkdir -m 755 "$RUNNER_TEMP/alpine"
+          tar -xzpf "$archive" -C "$RUNNER_TEMP/alpine"
+      # As the page is built for wisp.me (refactor/39-terminals.md, section 6.3), its vmia.wasm
+      # stamped with the tag and commit as the release's archives are (release_artifact.sh).
+      - name: Build the page
+        run: |
+          commit=$(git rev-parse --verify HEAD)
+          export EXTRA_CFLAGS="-DVMIA_BUILD_VERSION=\"$TAG\" -DVMIA_BUILD_COMMIT=\"$commit\""
+          rm -rf "$RUNNER_TEMP/web"
+          sh runtime/tools/build_web.sh --wisp wss://proxy.wisp.me/ --wisp-ticket /ticket \
+            --repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$RUNNER_TEMP/alpine" "$RUNNER_TEMP/web"
+          cmp install.sh "$RUNNER_TEMP/web/install.sh"
+          cmp install.ps1 "$RUNNER_TEMP/web/install.ps1"
+      # Hidden paths (.build, the compiler's objects) stay behind: the deploy never sends them.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site-${{ inputs.tag }}
+          retention-days: 7
+          path: ${{ runner.temp }}/web/
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: play.wisp.me
+      url: https://play.wisp.me/
+    # One deploy at a time; a second waits rather than cancels one half done.
+    concurrency:
+      group: wisp-site
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      # The site follows published releases only: never a draft, a prerelease (the nightly) or a tag
+      # without a release.
+      - name: The tag is a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          state=$(gh release view "$TAG" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"') || {
+            echo "::error::$TAG has no GitHub Release: the site follows published releases"
+            exit 1
+          }
+          if [ "$state" != 'false false' ]; then
+            echo "::error::$TAG is a draft or a prerelease (draft, prerelease: $state)"
+            exit 1
+          fi
+          latest=$(gh release view --json tagName --jq .tagName)
+          if [ "$latest" != "$TAG" ]; then
+            echo "::warning::Deploying $TAG, while GitHub's latest release is $latest"
+          fi
+      - name: The Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WISP_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WISP_R2_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Set the Actions secret WISP_CLOUDFLARE_API_TOKEN and the variable WISP_R2_ACCOUNT_ID (runtime/refactor/51-release.md, section 4.3)"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          sparse-checkout: |
+            runtime/embed/web/cloudflare
+            runtime/embed/wisp
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site-${{ inputs.tag }}
+          path: ${{ runner.temp }}/web
+      - name: Deploy to play.wisp.me and snap.wisp.me
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WISP_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WISP_R2_ACCOUNT_ID }}
+        run: sh runtime/embed/web/cloudflare/deploy.sh "$RUNNER_TEMP/web" play.wisp.me snap.wisp.me
+      # What users fetch is what was built from the tag; the new Worker can take a minute to reach
+      # every data centre.
+      - name: Read the installers back
+        run: |
+          for file in install.sh install.ps1; do
+            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+              if curl -fsS --max-time 30 -o "$RUNNER_TEMP/served" "https://play.wisp.me/$file" &&
+                  cmp -s "$RUNNER_TEMP/served" "$RUNNER_TEMP/web/$file"; then
+                break
+              fi
+              [ "$attempt" -lt 12 ] || { echo "::error::https://play.wisp.me/$file is not $TAG's"; exit 1; }
+              sleep 10
+            done
+          done
+          echo "### play.wisp.me: $TAG" >>"$GITHUB_STEP_SUMMARY"

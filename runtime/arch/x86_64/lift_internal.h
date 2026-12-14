@@ -66,6 +66,9 @@ IrValue lift_sext(Lift *l, IrValue v, IrType to); // sign-extends or truncates
 
 unsigned lift_modrm_reg(const Lift *l);
 LiftOperand lift_rm(Lift *l, unsigned size);
+// The memory flags of ModRM's (or VSIB's) memory operand: IR_MEM_STACK when its segment is SS (the
+// base is RSP or RBP; a non-canonical address there is #SS, SIGBUS), IR_MEM_TLS with FS or GS.
+unsigned lift_stack_segment(const Lift *l);
 IrValue lift_read(Lift *l, const LiftOperand *o);
 void lift_write(Lift *l, const LiftOperand *o, IrValue v);
 IrValue lift_read_reg(Lift *l, unsigned reg, unsigned size);
@@ -80,6 +83,25 @@ void lift_general(Lift *l);
 // lift_sse.c: 0 when it lifted the instruction (or ended the block with a trap), -1 when it is not
 // one of its.
 int lift_sse(Lift *l);
+
+// The VEX forms of lift_sse's instructions (with VPERMILPS, VPBLENDD, the variable shifts and
+// VCVTPH2PS, which only VEX has): as lift_sse. lift_sse_vex_test: VPTEST, VTESTPS and VTESTPD.
+int lift_sse_vex(Lift *l);
+int lift_sse_vex_test(Lift *l, int wide);
+// One 128-bit lane of a VEX operation (lift_sse.c): XMM-numbered register dst = op of first source v
+// (nds: it has one) and s, at `src` in the state or (IR_NONE) to be put at `tmp` first.
+void lift_vex_lane(Lift *l, unsigned op, unsigned dst, unsigned v, int nds, IrValue s, uint32_t src, uint32_t tmp,
+                   unsigned extra, unsigned imm);
+void lift_load256(Lift *l, const LiftOperand *m, int aligned, IrValue *lo, IrValue *hi);
+
+// lift_avx.c: every VEX instruction (the AVX-only ones there, the rest through lift_sse_vex); the
+// x86-64-v3 instructions without VEX: MOVBE, the XSAVE family (0F AE /4, /5, /6) and XGETBV.
+void lift_vex(Lift *l);
+void lift_movbe(Lift *l);
+// MASKMOVDQU and VMASKMOVDQU: the bytes of reg where rm's top bits are set, to [rDI].
+void lift_maskmovdqu(Lift *l);
+void lift_xsave(Lift *l, unsigned reg);
+void lift_xgetbv(Lift *l);
 
 // lift_x87.c: the x87 (D8..DF) and FWAIT, as lift_sse; FXSAVE (reg 0) and FXRSTOR (1) of 0F AE.
 int lift_x87(Lift *l);

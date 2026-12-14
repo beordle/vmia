@@ -6,7 +6,9 @@
 #
 # Parameters:
 #   -Version TAG     a release tag (default: the newest release, from the redirect of GitHub's
-#                    https://github.com/REPO/releases/latest; no GitHub API call)
+#                    https://github.com/REPO/releases/latest; no GitHub API call), or nightly: the
+#                    prerelease built from main each night whose suites passed, from GitHub alone
+#                    (never the default)
 #   -InstallDir DIR  where vmia.exe goes (default: %LOCALAPPDATA%\Programs\vmia)
 #   -Repo OWNER/REPO another GitHub repository whose releases to use (default: $Repo below,
 #                    beordle/vmia)
@@ -26,7 +28,9 @@
 #
 # Where the files come from: the release's archives and SHA256SUMS.txt from the wisp.me download
 # mirror ($Mirror below, which the release workflow fills after it publishes on GitHub), else from
-# the GitHub Release itself. The archive must match its line in that SHA256SUMS.txt, or nothing is
+# the GitHub Release itself: a mirror without the version, or with only part of it, is passed over.
+# The nightly is not mirrored (the mirror's files never change; the nightly's do every night). The
+# archive must match its line in that SHA256SUMS.txt, or nothing is
 # installed. Nothing is sent anywhere but the downloads themselves. Windows PowerShell 5.1 and
 # PowerShell 7 both run it. Design: runtime/refactor/51-release.md, section 3.
 #
@@ -61,8 +65,8 @@
     }
 
     if ($Repo -notmatch '\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\z') { Fail "not a GitHub repository: $Repo" }
-    if ($Version -and $Version -notmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') {
-        Fail "not a release tag: $Version (one looks like v0.1.0 or v0.1.0-alpha.1)"
+    if ($Version -and $Version -cne 'nightly' -and $Version -notmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') {
+        Fail "not a release tag: $Version (one looks like v0.1.0 or v0.1.0-alpha.1, or is nightly)"
     }
     # The snapshot's URL: https only, and nothing a console reads as anything but the URL.
     if ($Restore -and ($Restore -notmatch '\Ahttps://[^/\s]' -or $Restore -notmatch '\A[A-Za-z0-9._~:/?#@&+,=%-]+\z')) {
@@ -167,8 +171,12 @@
         try {
             if (-not $From) {
                 if (-not $Version) { $Version = Get-LatestTag }
-                # The mirror first, then the GitHub Release.
-                $bases = @("$Mirror/$Version", "https://github.com/$Repo/releases/download/$Version")
+                # The mirror first, then the GitHub Release; the nightly from GitHub alone.
+                if ($Version -ceq 'nightly') {
+                    $bases = @("https://github.com/$Repo/releases/download/nightly")
+                } else {
+                    $bases = @("$Mirror/$Version", "https://github.com/$Repo/releases/download/$Version")
+                }
                 $get = { param($base, $name) Fetch "$base/$name" (Join-Path $work $name) }
             } elseif ($From -match '\Ahttps://') {
                 $bases = @($From.TrimEnd('/'))
@@ -252,6 +260,9 @@
         }
         if ($Target -eq 'windows-aarch64') {
             Write-Host 'vmia install: the Windows ARM64 build links but has not been run by the project yet.'
+        }
+        if ($Version -ceq 'nightly') {
+            Write-Host 'vmia install: this is the nightly prerelease, built from main; run the installer again without -Version for the newest release.'
         }
         return $vmia
     }

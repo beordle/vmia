@@ -1,6 +1,7 @@
 // Write watches on guest code, shared by both shadow engines (watch.h).
 #include "watch.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -306,7 +307,10 @@ static int arm_anonymous(ShadowWatch *w) {
     w->anonymous_shared = list;
     w->anonymous_shared_count = 0;
     for (size_t i = 0; i < memory->region_count; ++i)
-        if (guest_region_at(memory, i)->permissions & GUEST_SHARED) list[w->anonymous_shared_count++] = *guest_region_at(memory, i);
+        if (guest_region_at(memory, i)->permissions & GUEST_SHARED) {
+            assert(w->anonymous_shared_count < count); // the regions counted just above
+            list[w->anonymous_shared_count++] = *guest_region_at(memory, i);
+        }
     protect_regions(w, list, w->anonymous_shared_count, 0);
     w->anonymous_armed = 1;
     return 0;

@@ -62,6 +62,9 @@ _Static_assert(offsetof(RtSigFrame, uc.mcontext) == 48 && offsetof(RtSigFrame, u
                "struct rt_sigframe");
 _Static_assert(FXSAVE_SW_BYTES + sizeof(FpxSwBytes) == XSAVE_HEADER, "struct _fpx_sw_bytes");
 _Static_assert(offsetof(struct GuestContext, rflags) == 17 * sizeof(uint64_t), "sigcontext order");
+// GuestContext's r8 .. rflags as the bytes they are, copied at once: indexing &regs->r8 as an array
+// would read past the one field it points into.
+#define GENERAL(regs) ((unsigned char *)(regs) + offsetof(struct GuestContext, r8))
 
 static uint64_t program_counter(const GuestContext *regs) { return regs->rip; }
 static uint64_t stack_pointer(const GuestContext *regs) { return regs->rsp; }
@@ -259,7 +262,7 @@ static int frame_push(const GuestMemory *memory, GuestContext *regs, const Kerne
             .sigmask = delivery->saved_mask,
         },
     };
-    memcpy(frame.uc.mcontext.general, &regs->r8, sizeof(frame.uc.mcontext.general));
+    memcpy(frame.uc.mcontext.general, GENERAL(regs), sizeof(frame.uc.mcontext.general));
     kernel_siginfo_encode(&delivery->info, &frame.info);
     if (fpstate) {
         unsigned char small[4096];
@@ -296,7 +299,7 @@ static int frame_pop(const GuestMemory *memory, const GuestSignalLayout *layout,
         regs->cs = selector;
     }
     uint64_t flags = regs->rflags;
-    memcpy(&regs->r8, frame.uc.mcontext.general, sizeof(frame.uc.mcontext.general));
+    memcpy(GENERAL(regs), frame.uc.mcontext.general, sizeof(frame.uc.mcontext.general));
     regs->rflags = (flags & ~FIX_EFLAGS) | (regs->rflags & FIX_EFLAGS);
     uint64_t fpstate = frame.uc.mcontext.fpstate;
     if (regs->xsave) {
@@ -369,8 +372,12 @@ static size_t context_encode(const GuestContext *regs, unsigned char *out, size_
     unsigned char *cursor = out;
     uint32_t format = CONTEXT_RECORD_FORMAT;
     for (int i = 0; i < 4; ++i) *cursor++ = (unsigned char)(format >> (8 * i));
-    const uint64_t *general = &regs->r8;
-    for (int i = 0; i < 18; ++i, cursor += 8) put64(cursor, general[i]);
+    const unsigned char *general = GENERAL(regs);
+    for (int i = 0; i < 18; ++i, cursor += 8) {
+        uint64_t value;
+        memcpy(&value, general + 8 * i, 8);
+        put64(cursor, value);
+    }
     put64(cursor, features & ~(uint64_t)X87_SSE); // x87 and SSE are in the legacy area, always
     cursor += 8;
     if (regs->xsave) memcpy(cursor, regs->xsave, LEGACY_BYTES);
@@ -399,8 +406,11 @@ static int context_decode(GuestContext *regs, const unsigned char *in, size_t si
     uint32_t format = (uint32_t)in[0] | (uint32_t)in[1] << 8 | (uint32_t)in[2] << 16 | (uint32_t)in[3] << 24;
     if (format != CONTEXT_RECORD_FORMAT) return -LINUX_EINVAL;
     const unsigned char *cursor = in + 4;
-    uint64_t *general = &regs->r8;
-    for (int i = 0; i < 18; ++i, cursor += 8) general[i] = get64(cursor);
+    unsigned char *general = GENERAL(regs);
+    for (int i = 0; i < 18; ++i, cursor += 8) {
+        uint64_t value = get64(cursor);
+        memcpy(general + 8 * i, &value, 8);
+    }
     uint64_t features = get64(cursor);
     cursor += 8;
     if (!regs->xsave || regs->xsave_size < XSAVE_HEADER + XSAVE_HEADER_BYTES) return features ? -LINUX_ENOTSUP : 0;

@@ -1,7 +1,7 @@
 <h1 align="center">VMIA</h1>
 
 <p align="center"><b>浏览器里存档，笔记本上读档：给正在运行的 Linux 程序加上存档和读档。</b><br>
-今天是 Linux 和 Windows，macOS 随后就到。不用虚拟机，不用 root，不用改程序。</p>
+支持 Linux、Windows 和 macOS（早期版本）。不用虚拟机，不用 root，不用改程序。</p>
 
 <p align="center">
   <a href="https://play.wisp.me"><b>▶ 在浏览器里试一试</b></a> ·
@@ -31,10 +31,10 @@
    ```
 
 **Share link** 则把会话上传，给你一个链接，7 天内能在另一个浏览器里打开它。**Load…**（或者把文件拖到页面上）
-把存下的会话读回来，拖进来的 x86-64 或 AArch64 Linux 程序也能直接跑。macOS 的发布版只编译过：交叉构建，
-只由 CI 在 GitHub 托管的 macOS runner（虚拟机）上检查，还没在用户自己的 Mac 上运行过（开发用的测试套件在
-M1 Max 上跑）。它只有一个通用（universal）`vmia`，用自己的 x86-64 部分读回页面存的 x86-64 会话，在 Apple
-Silicon 上经 Rosetta。
+把存下的会话读回来，拖进来的 x86-64 或 AArch64 Linux 程序也能直接跑。macOS 的发布版还在早期：只有一个
+通用（universal）`vmia`，在 Linux 上交叉构建，在 GitHub 的 macOS runner（虚拟机）上测试过，还没在用户自己的
+Mac 上运行过。它用自己的 x86-64 部分读回页面存的 x86-64 会话，在 Apple Silicon 上经 Rosetta；这一步在
+GitHub 的 `macos-15` runner 上已经通过。
 
 ## 安装
 
@@ -42,13 +42,15 @@ Silicon 上经 Rosetta。
 | --- | --- |
 | Linux x86-64、Linux AArch64 | `curl -fsSL https://play.wisp.me/install.sh \| sh` |
 | Windows x64（PowerShell） | `irm https://play.wisp.me/install.ps1 \| iex` |
-| macOS（Apple Silicon 或 Intel，macOS 15 起） | `curl -fsSL https://play.wisp.me/install.sh \| sh`（只编译过：只由 CI 在 GitHub 托管的 macOS 15 和 26 runner 上检查，还没在用户的 Mac 上运行过） |
+| macOS（Apple Silicon 或 Intel，macOS 15 起） | `curl -fsSL https://play.wisp.me/install.sh \| sh`（早期版本：只在 GitHub 的 macOS runner 上测试过，还没在用户自己的 Mac 上运行过） |
 | JavaScript：Node.js、浏览器 | `npm install @vmia/runtime` |
 
 安装脚本从 wisp.me 的下载镜像（或 [GitHub Releases](https://github.com/beordle/vmia/releases)）下载对应系统的发布包，校验 SHA-256，装进你自己的用户目录，
 不需要管理员权限：`~/.local/bin/vmia`，或 `%LOCALAPPDATA%\Programs\vmia\vmia.exe`（加进用户 PATH）。
 `~/.local/bin` 不一定在 PATH 上；这时安装脚本会打印要输入的完整路径，以及把它加进 PATH 的那一行。
 想从源码构建，见英文 README 的 [Build from source](README.md#build-from-source)。
+它们装最新的正式版本；`--version nightly`（Windows 上 `-Version nightly`）改装 `main` 每晚的预发布版。
+每个版本改了什么见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 和别的方案有什么不同
 
@@ -59,7 +61,9 @@ Silicon 上经 Rosetta。
 - **能在操作系统之间搬。** 每次推送到 `main`，CI 都会把一个正在运行的进程在 Linux x86-64、Windows x64 真机、
   WebAssembly 之间按全部 6 个方向搬一遍，并检查它不丢一步、不重复一步地接着跑
   （[`tests/migrate/across.py`](tests/migrate/across.py)）。Windows 的 runner 是一个服务：worker 在那里不带默认的
-  AppContainer 沙箱运行（和 `--sandbox none` 一样），所以那条默认路径在 CI 里没有被跑到。
+  AppContainer 沙箱运行（和 `--sandbox none` 一样），所以那条默认路径在 CI 里没有被跑到。各宿主都用默认的
+  CPU 基线，不加 `--cpu`：WebAssembly 能执行原生默认的全部 `x86-64-v3-crypto`（AVX2、FMA、AES-NI），
+  只是它自己启动的程序看到的是 `x86-64-v2`，那样跑得更快。
 
 ## 它不是什么
 
@@ -68,15 +72,15 @@ Silicon 上经 Rosetta。
 - **是检查点，不是“可持久执行”引擎。** 进程从最近一次存档恢复：存档之后、机器出事之前的工作会丢；对外部世界的影响
   （发出的请求、写到沙箱外的文件）不会撤销，也不会重放。到其他机器的网络连接不跨读档保留：程序会看到连接被重置，需要自己重连。
 - **不是完整的 Linux 内核。** VMIA 实现的是程序实际用到的接口，有的还缺、有的不对（[已知缺陷](runtime/refactor/90-known-defects.md)）。
-  有些状态存不下来，例如挂着 FUSE 文件系统时；这时 `vmia snapshot` 会说明原因，进程照常运行。
-  用 `--cpu host` 启动的程序只能在同一种 CPU 上恢复。
+  有些进程存不下来，例如挂着 FUSE 文件系统时，或者某个 AF_UNIX socket 里还有正在传递的描述符；这时
+  `vmia snapshot` 会说明原因，进程照常运行。用 `--cpu host` 启动的程序只能在同一种 CPU 上恢复（`vmia snapshot --same-cpu`）。
 - **浏览器里联网要经过中继**（WebSocket 上的 TCP 和 DNS，不支持 UDP）。
 - **还是 alpha 版。**
 
 ## 原理
 
 VMIA 把未修改的 Linux ELF 程序当作普通用户进程，运行在 Linux、Windows 和 WebAssembly（Node.js、浏览器）上，
-macOS 上目前是开发构建。
+macOS 上目前是早期的发布版。
 它翻译程序的机器码，并在用户态自己实现 Linux 系统调用；不启动内核，不需要容器运行时，也不需要管理员权限。
 所有宿主共用同一份进程、文件、socket 和快照的实现，所以在一个宿主上存的档，能在另一个宿主上读出来。
 

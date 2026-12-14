@@ -2,7 +2,14 @@
 $ErrorActionPreference = 'Stop'
 $payload = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw -Encoding UTF8 | ConvertFrom-Json
 $ref = $env:GITHUB_REF
-if ($payload.repository.id -ne 1494010421 -or $env:GITHUB_REPOSITORY -cne 'beordle/vmia' -or
+# A scheduled run's payload may hold no repository: then the runner's own word for it.
+$repoId = $null
+if ($payload.PSObject.Properties['repository']) {
+    $repoId = $payload.repository.id
+} elseif ($env:GITHUB_EVENT_NAME -ceq 'schedule') {
+    $repoId = $env:GITHUB_REPOSITORY_ID
+}
+if ([string]$repoId -cne '1494010421' -or $env:GITHUB_REPOSITORY -cne 'beordle/vmia' -or
     $env:GITHUB_ACTOR_ID -cne '2276098' -or $env:GITHUB_TRIGGERING_ACTOR -cne 'beordle') {
     throw 'VMIA runner rejected repository or operator'
 }
@@ -13,6 +20,9 @@ if ($ref -ceq 'refs/heads/main') {
         $allowed = 'release-preflight', 'runtime'
     } elseif ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch') {
         $allowed = 'release-preflight', 'runtime', 'release'
+    } elseif ($env:GITHUB_EVENT_NAME -ceq 'schedule') {
+        # The nightly prerelease: release.yml's schedule, on main's commit.
+        $allowed = @('release')
     }
 } elseif ($env:GITHUB_EVENT_NAME -ceq 'merge_group' -and
           $ref -cmatch '\Arefs/heads/gh-readonly-queue/main/pr-[0-9]+-[0-9a-f]{40}\z') {

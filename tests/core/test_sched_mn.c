@@ -121,7 +121,7 @@ static int check_signal_while_parking(void) {
     int64_t deadline;
     kernel_sched_init(&sched, NULL, signal_while_parking, &calls);
     kernel_sched_add(&sched, &thread, &task);
-    int woke = kernel_sched_step(&sched, &deadline) == 1 &&
+    int woke = kernel_sched_step(&sched, &deadline) == 1 && // NOLINT(misc-redundant-expression): two steps
                kernel_sched_step(&sched, &deadline) == 1 && calls == 2;
     kernel_sched_destroy(&sched);
     return woke;

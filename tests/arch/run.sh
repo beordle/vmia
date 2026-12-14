@@ -67,7 +67,7 @@ for test in $tests; do
     rm -f "$out/$name.build.log"
     # shellcheck disable=SC2086 # one path per word; paths contain no spaces
     if [ "$translator_built" = 0 ] || [ ! -f "$object" ] ||
-            ! "$cc" "$object" $translator_objects -o "$out/$name" 2>"$out/$name.build.log"; then
+            ! "$cc" "$object" $translator_objects -lm -o "$out/$name" 2>"$out/$name.build.log"; then
         # shellcheck disable=SC2086
         objects_failed "$out/obj" $translator "$test" | sed 's/^/  /'
         sed 's/^/    /' "$out/$name.build.log" 2>/dev/null || :

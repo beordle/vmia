@@ -1,6 +1,6 @@
 #!/bin/sh
 # Writes a source tree: the files of a commit, minus what public.manifest leaves out, with no git
-# history (docs/launch/release-audit.md says why each path is left out). It was made to produce the
+# history (runtime/refactor/launch/release-audit.md says why each path is left out). It was made to produce the
 # public tree from a private repository; that repository (beordle/vmia) has since been made public
 # itself, history included, so the export no longer decides what is public. What it still does: a
 # history-less tree without internal notes and without the Mach-O guest's documentation, and, with

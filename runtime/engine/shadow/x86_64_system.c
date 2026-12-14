@@ -118,7 +118,10 @@ static void set_code_segment(X86ThreadState *state, uint16_t cs, uint64_t rip) {
     int was = in_compat(state), will = cs == USER32_CS;
     if (!was && will) {
         memcpy(state->compat_high, &state->saved_r8, sizeof(state->compat_high));
-        for (uint64_t *r = &state->saved_rax; r <= &state->saved_rdi; ++r) *r = (uint32_t)*r;
+        // Each by name: walking a pointer from saved_rax would leave the one field it points into.
+        uint64_t *const low[] = {&state->saved_rax, &state->saved_rcx, &state->saved_rdx, &state->saved_rbx,
+                                 &state->saved_rsp, &state->saved_rbp, &state->saved_rsi, &state->saved_rdi};
+        for (size_t i = 0; i < sizeof(low) / sizeof(low[0]); ++i) *low[i] = (uint32_t)*low[i];
     } else if (was && !will) {
         memcpy(&state->saved_r8, state->compat_high, sizeof(state->compat_high));
     }
@@ -814,14 +817,15 @@ static void decimal_adjust(Insn *insn, uint8_t op, uint8_t imm) {
     state->saved_rip = insn->next;
 }
 
-// PUSH of a segment register with a 32-bit operand: ESP moves by 4, and the selector is written
-// with a 16-bit store, which leaves the slot's upper half as it was (as current Intel CPUs do; the
-// SDM allows that or a zero extension).
+// PUSH of a segment register with a 32-bit operand: ESP moves by 4, and the selector goes into the
+// slot as the guest's vendor's CPU puts it there (the SDM allows either): Intel's with a 16-bit
+// store, which leaves the slot's upper half as it was, AMD's zero-extended to 32 bits. Measured:
+// compat_fuzz's stack hash on an AMD EPYC 7763, of the cases that push one (refactor/37-ir.md, 11.6).
 static void push_selector32(Insn *insn, uint16_t selector) {
     X86ThreadState *state = insn->state;
     uint64_t rsp = stack_address(state, x86_guest_rsp(state) - 4);
-    uint32_t slot;
-    if (read_guest(insn, rsp, &slot, 4)) return;
+    uint32_t slot = 0;
+    if (!guest_amd(state) && read_guest(insn, rsp, &slot, 4)) return;
     slot = (slot & 0xffff0000u) | selector;
     if (access_guest(insn, rsp, &slot, 4, 1)) return;
     x86_set_guest_rsp(state, rsp);

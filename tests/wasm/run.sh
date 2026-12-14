@@ -27,6 +27,7 @@ if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then
     exit 0
 fi
 python3 "$repo/tests/wasm/image_tool.py" "$out/vmia.wasm" "${ZIG:-zig}" "$node"
+"$node" "$repo/tests/wasm/native_wasm_guest.mjs" "$out/vmia.wasm" "${ZIG:-zig}" "$out/native-wasm-guest"
 root=${VMIA_TEST_ROOTFS:-}
 if [ -z "$root" ] || [ ! -x "$root/bin/busybox" ]; then
     printf '%s\n' 'wasm: no VMIA_TEST_ROOTFS with /bin/busybox: built vmia.wasm, ran nothing'
@@ -284,6 +285,63 @@ check_tty() {
 }
 check_tty 'terminal' run -t --tty-size 100x30 alpine /bin/busybox sh -c \
     'stty size; tty; [ -t 1 ] && echo a terminal; read x; echo "[$x]"'
+
+# Snapshots between the Linux worker and vmia.wasm, each with its default CPU baseline (the Linux
+# worker's: the best named one this machine has, x86-64-v3-crypto on most; vmia.wasm's: x86-64-v2)
+# and vmia.wasm with --cpu x86-64-v3-crypto (tests/migrate/across.py's wasm-v3): the counter of
+# tests/matrix/counter.c, and tests/migrate/vector_counter.c, whose state is in YMM registers
+# (XMM ones under x86-64-v2) while the snapshot is taken (refactor/34-wasm.md section 5.4).
+# vector_counter reports no CPU (counter.c does, on stderr: across.py checks it).
+across_step() { # program across.py-argument...
+    step_program=$1
+    shift
+    report=
+    [ "$step_program" = vector ] && report=--no-cpu-report
+    if python3 "$repo/tests/migrate/across.py" "$@" $report >"$across/step.log" 2>&1; then
+        sed "s/^/wasm: $step_program: /" "$across/step.log"
+    else
+        sed "s/^/wasm: $step_program: FAILED: /" "$across/step.log"
+        failures=$((failures + 1))
+    fi
+}
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+    across=$out/across
+    rm -rf "$across" && mkdir -p "$across/counter/usr/bin" "$across/vector/usr/bin"
+    sh "$runtime/tools/build_linux.sh" "$across/linux" >"$across/build.log" 2>&1 || {
+        tail -n 20 "$across/build.log"
+        failures=$((failures + 1))
+    }
+    for program in counter vector; do
+        source=$repo/tests/matrix/counter.c
+        [ "$program" = vector ] && source=$repo/tests/migrate/vector_counter.c
+        "$zig" cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wall -Wextra -Werror \
+            -Wl,-z,max-page-size=4096 "$source" -o "$across/$program/usr/bin/counter"
+        python3 "$runtime/tools/pack_rootfs.py" "$across/$program" "$across/$program.pack"
+    done
+    if [ -x "$across/linux/vmia" ] && "$across/vector/usr/bin/counter" >"$across/native.out" 2>&1 &&
+            grep -qx 'vector: avx2 fma aes' "$across/native.out"; then
+        for program in counter vector; do
+            for host in linux wasm wasm-v3; do
+                runner=$across/linux/vmia
+                [ "$host" = linux ] || runner=$out/vmia.wasm
+                across_step "$program" freeze "$host" "$runner" "$across/$program.pack" "$across/$program.snaps"
+            done
+            for from in linux wasm wasm-v3; do
+                for host in linux wasm; do
+                    runner=$across/linux/vmia
+                    [ "$host" = linux ] || runner=$out/vmia.wasm
+                    [ -f "$across/$program.snaps/$from.snap" ] || continue
+                    across_step "$program" restore "$host" "$runner" "$across/$program.pack" \
+                        "$across/$program.snaps" "$from"
+                done
+            done
+        done
+    elif [ -x "$across/linux/vmia" ]; then
+        printf '%s\n' 'wasm: migration with the Linux worker: skipped (this CPU has no AVX2, FMA and AES-NI to run vector_counter natively)'
+    fi
+else
+    printf '%s\n' 'wasm: migration with the Linux worker: skipped (not an x86-64 Linux host)'
+fi
 
 # The network through a Wisp relay (refactor/40-wisp.md): tests/wisp/run.sh, on this vmia.wasm.
 NODE=$node sh "$repo/tests/wisp/run.sh" "$out" || failures=$((failures + 1))

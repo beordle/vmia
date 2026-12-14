@@ -3,17 +3,23 @@
 // connection is the caller's, so that the Node server (server.mjs) and the Cloudflare Worker
 // (cloudflare/worker.mjs) share all of this:
 //
-//   const session = new WispSession({send, close, connect, bufferPackets, maxStreams, log});
+//   const session = new WispSession({send, close, connect, bufferPackets, maxStreams, maxBytes, maxMs, log});
 //   session.start();          // the first CONTINUE: the client may begin
 //   session.message(bytes);   // each binary message from the client
 //   session.closed();         // the WebSocket is gone
 //
-// send(bytes) sends one binary message to the client; close() closes the WebSocket.
+// send(bytes) sends one binary message to the client; close(code, reason) closes the WebSocket.
 // connect(type, host, port) makes a connection (TCP, or UDP where the server has it): a promise of
 // {write(bytes) -> promise, end(), abort(), start({data, end, error})}, rejected with an Error whose
 // `reason` is a close reason (REASON.BLOCKED for what the policy refuses, and so on). Optionally the
 // connection has pause() and resume(), which the server calls while the WebSocket's own buffer is
 // full (backpressure: session.pause(), session.resume()).
+//
+// A session's caps (refactor/40-wisp.md, section 7.3): `maxBytes` of DATA both ways together and
+// `maxMs` from start(); past either the session ends, its WebSocket closed with 1008 (policy
+// violation) and a reason that says which. Wisp v1 has no way to say so on a stream: the client
+// sees its WebSocket go (its open streams fail with ECONNRESET) and opens another for the next
+// connection, admitted afresh.
 //
 // What this server adds to Wisp v1, which leaves it open: a stream's first CONTINUE comes as soon
 // as its connection is made, so that a client knows it is (client.mjs takes it so). A destination's
@@ -80,12 +86,17 @@ class ServerStream {
 }
 
 export class WispSession {
-  constructor({send, close = () => {}, connect, bufferPackets = 128, maxStreams = Infinity, log = () => {}}) {
+  constructor({send, close = () => {}, connect, bufferPackets = 128, maxStreams = Infinity, maxBytes = Infinity,
+               maxMs = Infinity, log = () => {}}) {
     this.sendMessage = send;
     this.closeSocket = close;
     this.connect = connect;
     this.bufferPackets = bufferPackets;
     this.maxStreams = maxStreams;
+    this.maxBytes = maxBytes;
+    this.maxMs = maxMs;
+    this.bytes = 0; // DATA both ways
+    this.timer = null;
     this.log = log;
     this.streams = new Map();
     this.over = false;
@@ -97,7 +108,23 @@ export class WispSession {
   }
 
   start() {
+    if (Number.isFinite(this.maxMs)) this.timer = setTimeout(() => this.#limit(`${Math.round(this.maxMs / 1000)} s`), this.maxMs);
     this.send(encodeContinue(0, this.bufferPackets));
+  }
+
+  // `count` bytes of DATA went one way: false when they took the session past its cap, which ends it.
+  #counted(count) {
+    this.bytes += count;
+    if (this.bytes <= this.maxBytes) return true;
+    this.#limit(`${this.maxBytes} bytes`);
+    return false;
+  }
+
+  #limit(what) {
+    if (this.over) return;
+    this.log(`the session reached its limit (${what}): it ends`);
+    this.closed();
+    this.closeSocket(1008, `session limit: ${what}`);
   }
 
   message(bytes) {
@@ -105,13 +132,15 @@ export class WispSession {
     if (!packet) {
       this.log(`a message that is not a Wisp packet (${bytes?.constructor?.name} ${bytes?.byteLength}): the session ends`);
       this.closed();
-      this.closeSocket();
+      this.closeSocket(1002, 'not Wisp');
       return;
     }
     const stream = this.streams.get(packet.stream);
     switch (packet.type) {
     case CONNECT: return this.#open(packet);
-    case DATA: return stream?.push(packet.data);
+    case DATA:
+      if (stream && this.#counted(packet.data.length)) stream.push(packet.data);
+      return;
     case CLOSE:
       if (!stream) return;
       if (packet.reason === REASON.VOLUNTARY) {
@@ -165,7 +194,7 @@ export class WispSession {
     if (this.paused) connection.pause?.();
     connection.start({
       data: bytes => {
-        if (!stream.gone) this.send(encodeData(id, bytes));
+        if (!stream.gone && this.#counted(bytes.length)) this.send(encodeData(id, bytes));
       },
       end: () => {
         if (stream.gone) return;
@@ -196,6 +225,7 @@ export class WispSession {
   closed() {
     if (this.over) return;
     this.over = true;
+    clearTimeout(this.timer);
     for (const stream of [...this.streams.values()]) stream.drop(() => stream.connection.abort());
   }
 }

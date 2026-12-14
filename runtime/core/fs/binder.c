@@ -22,6 +22,7 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -924,6 +925,7 @@ static void release_buffer_refs(KernelBinder *binder, KernelBinderTransaction *t
     tx->translated_objects = 0;
     if (tx->target_held) {
         tx->target_held = 0;
+        assert(tx->node); // held only on a node (the transaction's send)
         change_local_ref(binder, &binder->nodes[tx->node - 1], 1, 0, 0);
     }
 }
@@ -1101,6 +1103,8 @@ static int queue_transaction(BinderFile *file, const GuestMemory *memory, const 
         return post(binder, file->id, tid, BR_FAILED_REPLY, 0, 0);
     }
     tx->buffer_offset = (uint32_t)at;
+    // allocate_payload found the blocks of `size` bytes inside the arena.
+    assert((uint64_t)tx->payload_block * HOST_BINDER_ARENA_BLOCK + size <= HOST_BINDER_ARENA_BYTES);
     tx->buffer_reserved = 1;
     if (tx->one_way) receiver->async_used += tx->async_charge = (uint32_t)charge;
     unsigned char *payload = transaction_payload(binder, tx);
@@ -1331,6 +1335,7 @@ static int command(BinderFile *file, const GuestMemory *memory, uint32_t code, c
     case BC_REGISTER_LOOPER: case BC_ENTER_LOOPER: case BC_EXIT_LOOPER: {
         KernelBinderThread *thread = thread_of(binder, file->id, tid, 1);
         if (!thread) return -LINUX_ENOSPC;
+        assert(file->id && file->id <= KERNEL_BINDER_PROCS); // an open binder's slot (binder_open)
         KernelBinderProc *proc = &binder->procs[file->id - 1];
         if (code == BC_REGISTER_LOOPER && !thread->looper && proc->requested_threads) {
             --proc->requested_threads;

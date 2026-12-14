@@ -58,6 +58,10 @@ process.stdout.write(["chromium", "firefox", "webkit"].filter(name => existsSync
 # The shared sessions' endpoint (runtime/embed/web/cloudflare/snapshots.mjs) on its own, then in
 # the page (page.mjs's Share link, through serve.mjs).
 "$node" "$repo/tests/web/snapshots_unit.mjs" || exit 1
+# The page's Worker (runtime/embed/web/cloudflare/site.mjs) with stand-ins for R2 and its bindings.
+"$node" "$repo/tests/web/site_unit.mjs" || exit 1
+# What the deploy's sync sends, deletes, and keeps for the shared sessions (sync_r2.py).
+python3 "$repo/tests/web/sync_r2_unit.py" || exit 1
 
 zig=${ZIG:-zig}
 rm -rf "$out/root"

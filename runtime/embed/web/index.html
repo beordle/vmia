@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>vmia</title>
+<title>VMIA</title>
 <link rel="stylesheet" href="vendor/xterm/xterm.css">
 <style>
   html, body { margin: 0; height: 100%; background: #101010; color: #c8c8c8; }
@@ -16,13 +16,16 @@
   .btn:disabled { opacity: 0.45; cursor: default; }
   .btn.primary { border-color: #3a7bd5; background: #1f3b63; color: #eef5ff; }
   .btn.primary:hover:not(:disabled) { background: #294e82; }
-  #intro { flex: none; padding: 5px 10px; border-bottom: 1px solid #2a2a2a; background: #0f1a28; color: #d6e4f5; }
+  #intro { flex: none; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 6px 10px; border-bottom: 1px solid #2a2a2a; background: #0f1a28; color: #d6e4f5; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #intro b { color: #fff; }
   #intro a { color: #8cc4ff; }
-  #intro .tip { color: #8aa2bd; }
-  #intro .btn { padding: 0 7px; }
+  #intro .links, #intro .try { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+  #intro .try { color: #8aa2bd; }
+  #intro .btn { padding: 0 7px; font: 12px/1.6 ui-monospace, Menlo, Consolas, monospace; }
   body.desktop #intro { display: none; }
-  #hint { flex: none; padding: 3px 10px; border-bottom: 1px solid #2a2a2a; background: #131313; color: #8a8a8a; font-size: 12px; overflow-wrap: anywhere; }
-  #hint code { color: #b8d4f0; user-select: all; }
+  #hint { flex: none; padding: 4px 10px; border-bottom: 1px solid #2a2a2a; background: #131313; color: #9a9a9a; font-size: 12px; overflow-wrap: anywhere; }
+  #hint code { color: #b8d4f0; user-select: all; white-space: nowrap; }
+  #hint p { margin: 2px 0; }
   body.dragover #terminal { outline: 2px dashed #3a7bd5; outline-offset: -6px; }
   body.desktop #hint { display: none; }
   #share { flex: none; padding: 4px 10px; border-bottom: 1px solid #2a2a2a; background: #12202f; color: #c4d4e6; font-size: 12px; overflow-wrap: anywhere; }
@@ -30,6 +33,16 @@
   #share code { color: #b8d4f0; user-select: all; }
   #share .btn { padding: 0 7px; }
   #share .note { color: #8aa2bd; }
+  #share details { margin-top: 2px; }
+  #share summary { cursor: pointer; color: #8aa2bd; }
+  /* A phone: the status on a line of its own above the buttons, which wrap; no Download & stop. */
+  @media (max-width: 640px) {
+    #bar { flex-wrap: wrap; }
+    #status { flex-basis: 100%; white-space: normal; }
+    #hint code { white-space: normal; overflow-wrap: anywhere; }
+    #saveStopBtn { display: none; }
+    #share input { width: 100%; max-width: none; box-sizing: border-box; }
+  }
   #terminal { flex: 1; min-height: 0; padding: 4px 0 0 6px; }
   #screen { display: none; }
   body.desktop #screen { display: block; position: relative; flex: 1; min-height: 0; width: 100%; outline: none; cursor: default; }
@@ -41,12 +54,13 @@
 <div id="intro" hidden></div>
 <div id="bar">
   <div id="status" role="status">Loading…</div>
-  <button id="shareBtn" class="btn primary" disabled title="Snapshot the running session and upload it; you get a link that opens it in a browser, for 7 days. It goes on here">Share link</button>
-  <button id="saveBtn" class="btn" disabled title="Snapshot the running session and download it as session.vmia-snap; it goes on here">Download file</button>
-  <button id="saveStopBtn" class="btn" disabled title="Snapshot the running session, download it, and stop it here">Download &amp; stop</button>
-  <button id="loadBtn" class="btn" title="Restore a saved session (.vmia-snap, from this page or a native vmia snapshot) in place of this one, or run a Linux program (an x86-64 or AArch64 ELF file) in it; or drop the file on the page">Load…</button>
+  <button id="shareBtn" class="btn primary" disabled title="Upload a snapshot of this session and get a link that opens it in any browser, for 7 days. It goes on here">Share link</button>
+  <button id="saveBtn" class="btn" disabled title="Download a snapshot of this session (session.vmia-snap) to open later, here or on your computer. It goes on here">Download</button>
+  <button id="saveStopBtn" class="btn" disabled title="Download a snapshot of this session, then stop it here">Download &amp; stop</button>
+  <button id="loadBtn" class="btn" title="Open a saved session (.vmia-snap), or run a Linux program (an x86-64 or AArch64 ELF file) in this shell. You can also drop the file on the page">Open file…</button>
   <input id="loadFile" type="file" hidden>
-  <button id="pushBackBtn" class="btn" disabled title="Snapshot this live process and upload it to the server (?push=URL)">Push Back</button>
+  <button id="localBtn" class="btn" aria-expanded="false" aria-controls="hint" title="How to install vmia and go on with a downloaded session on your own computer">Run locally</button>
+  <button id="pushBackBtn" class="btn" hidden disabled title="Snapshot this live process and upload it to the server (?push=URL)">Push Back</button>
 </div>
 <div id="hint" hidden></div>
 <div id="share" hidden></div>

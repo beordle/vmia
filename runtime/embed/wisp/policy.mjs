@@ -8,7 +8,8 @@
 // shared ranges, link-local, multicast, the reserved and documentation ranges, nor their IPv6
 // counterparts (an IPv4-mapped or NAT64 address is judged by its IPv4 address); and not port 25.
 // `allow` ranges are let through even so (a test's own 127.0.0.1); `deny` ranges are refused
-// even if public. The order: deny, then allow, then the defaults.
+// even if public. The order: deny, then allow, then the defaults. `ports`, when given, is the only
+// ports allowed (the Cloudflare relay's RELAY_PORTS by default; the Node relay's --ports).
 
 // An address as 16 bytes (IPv4 as ::ffff:a.b.c.d), or null.
 export function parseAddress(text) {
@@ -67,14 +68,37 @@ export const NOT_PUBLIC = [
   '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
   '192.0.0.0/24', '192.0.2.0/24', '192.88.99.0/24', '192.168.0.0/16', '198.18.0.0/15', '198.51.100.0/24',
   '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4',
-  '::/128', '::1/128', '100::/64', '2001::/23', '2001:db8::/32', 'fc00::/7', 'fe80::/10', 'ff00::/8',
+  // IPv4-compatible (::a.b.c.d, deprecated) with :: and ::1; the discard prefix; IETF protocol
+  // assignments (Teredo among them); documentation (two); 6to4, which embeds any IPv4 address;
+  // SRv6 segment identifiers; unique local; site-local (deprecated); link-local; multicast; the
+  // local-use NAT64 prefix (64:ff9b:1::/48: its IPv4 part is any network's).
+  '::/96', '100::/64', '2001::/23', '2001:db8::/32', '3fff::/20', '2002::/16', '5f00::/16', 'fc00::/7',
+  'fec0::/10', 'fe80::/10', 'ff00::/8', '64:ff9b:1::/48',
 ].map(parseRange);
 
 const NAT64 = parseRange('64:ff9b::/96');
 
+// The ports a public relay lets streams go to unless told otherwise (refactor/40-wisp.md, section
+// 7.3): DNS over TCP, HTTP, HTTPS, git.
+export const RELAY_PORTS = Object.freeze([53, 80, 443, 9418]);
+
+// "53, 80,443" -> [53, 80, 443]; "*" -> null (any port); '' or undefined -> `fallback`. Throws on
+// what is not a port.
+export function parsePorts(text, fallback = RELAY_PORTS) {
+  const words = String(text ?? '').split(/[\s,]+/).filter(Boolean);
+  if (!words.length) return fallback;
+  if (words.length === 1 && words[0] === '*') return null;
+  return words.map(word => {
+    const port = /^\d{1,5}$/.test(word) ? Number(word) : 0;
+    if (port < 1 || port > 65535) throw new Error(`not a port: ${word}`);
+    return port;
+  });
+}
+
 export class Policy {
-  // `allow`, `deny`: ranges as text; `denyPorts`: ports refused (default 25).
-  constructor({allow = [], deny = [], denyPorts = [25]} = {}) {
+  // `allow`, `deny`: ranges as text; `denyPorts`: ports refused (default 25); `ports`: the only
+  // ports allowed, or null for any.
+  constructor({allow = [], deny = [], denyPorts = [25], ports = null} = {}) {
     const ranges = list => list.map(text => {
       const range = parseRange(text);
       if (!range) throw new Error(`not an address or a range: ${text}`);
@@ -83,10 +107,11 @@ export class Policy {
     this.allow = ranges(allow);
     this.deny = ranges(deny);
     this.denyPorts = new Set(denyPorts);
+    this.ports = ports ? new Set(ports) : null;
   }
 
   port(port) {
-    return port > 0 && port < 65536 && !this.denyPorts.has(port);
+    return port > 0 && port < 65536 && !this.denyPorts.has(port) && (!this.ports || this.ports.has(port));
   }
 
   // Whether the address (text, or 16 bytes) may be connected to.

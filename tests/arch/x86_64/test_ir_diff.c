@@ -1,11 +1,29 @@
 // The IR front end and interpreter (runtime/arch/x86_64/lift.h, runtime/arch/ir/ir_interp.h)
 // against this CPU (refactor/34-wasm.md 5.5, the M2 criterion): random instructions of the
-// x86-64-v2 baseline, each run once natively and once lifted and interpreted, from the same
-// registers, flags, XMM registers, MXCSR, x87 state and memory; both must end with the same of all
-// of them, at the same next instruction, or with the same signal. Compared: the 16 general
-// registers, RIP, the arithmetic flags and DF (but the ones the instruction leaves undefined,
-// x86_lift_undefined_flags), the 16 XMM registers, MXCSR with its exception flags, the x87 state as FXSAVE64 stores it (control, status and tag words, FOP, FIP, FDP,
-// ST(0)..ST(7) with their reserved bytes) and the memory the instruction can reach.
+// x86-64-v3-crypto baseline (of x86-64-v2 on a CPU without all of v3-crypto), each run once
+// natively and once lifted and interpreted, from the same registers, flags, YMM registers, MXCSR,
+// x87 state and memory; both must end with the same of all of them, at the same next instruction,
+// or with the same signal. Compared: the 16 general registers, RIP, the arithmetic flags and DF
+// (but the ones the instruction leaves undefined, x86_lift_undefined_flags), the 16 YMM registers,
+// MXCSR with its exception flags, the x87 state as FXSAVE64 stores it (control, status and tag
+// words, FOP, FIP, FDP, ST(0)..ST(7) with their reserved bytes) and the memory the instruction can
+// reach.
+//
+// x86-64-v3-crypto (refactor/37-ir.md, "AVX"): every VEX-encoded instruction of AVX, AVX2, FMA3,
+// F16C, BMI1, BMI2, VAES-less AES-NI and PCLMULQDQ, in both vector lengths where it has them, with
+// now and then an encoding that is #UD (another L, W or vvvv); gathers with random indices and masks
+// (into the guard page too); masked loads and stores across the guard page; LZCNT, TZCNT, MOVBE,
+// AES-NI, PCLMULQDQ; XSAVE, XSAVEOPT and XRSTOR with RFBM within the guest's XCR0 (7), valid and
+// invalid headers. Not compared there: XSTATE_BV's bits of x87, SSE and AVX that XSAVE stores (the
+// implementation's XINUSE), what XSAVEOPT does not store, and a faulting gather's destination and
+// mask (this CPU gathers some elements before the fault; the IR none). Not generated: XGETBV (it
+// says this CPU's XCR0, not the guest's). What the architecture leaves to the CPU and another CPU
+// does otherwise than the interpreter (Intel's, measured), each said in the summary: MXCSR_MASK
+// in XSAVE's image (as in FXSAVE's, below), MXCSR's bits this CPU's MXCSR_MASK has beyond the
+// guest's (not generated: the guest refuses them), VPERMQ and VPERMPD with VEX.W0 where this
+// CPU runs them (not generated), and which of XRSTOR's #GP and #PF comes first ("XRSTOR's two
+// faults" below). An SSE or AVX exception that a (V)LDMXCSR in the block unmasked (#XM; the IR
+// does not model it) is not compared, and counted.
 //
 // The x87 (refactor/37-ir.md, "x87"): every opcode D8..DF with every ModRM.reg, memory and register
 // forms, FWAIT, FXSAVE and FXRSTOR, from a random x87 state: every class of value (denormals,
@@ -26,14 +44,17 @@
 // leaves to the vendor" below), as CPUID says, and the test prints which.
 //
 // Not generated (what the interpreter does not model, or what differs by design): MMX, SSE4.2's
-// string comparisons, RCPPS and RSQRTPS (approximations), CPUID, RDTSC, SYSCALL, segment
-// overrides, RIP-relative operands, LZCNT and TZCNT (beyond x86-64-v2: BSR and BSF there), SHLD and
-// SHRD of 16 bits (undefined results), and rounding modes other than to-nearest for SSE arithmetic.
+// string comparisons, RCPPS and RSQRTPS (approximations, VEX's too), CPUID, RDTSC, SYSCALL, segment
+// overrides, RIP-relative operands, SHLD and SHRD of 16 bits (undefined results).
+//
+// IR_DIFF_V2=1: the guest's CPU is x86-64-v2 on any CPU; IR_DIFF_V3_ONLY=1: only what is beyond it.
 //
 // IR_DIFF_SEED and IR_DIFF_COUNT set the seed and the number of instructions; IR_DIFF_VERBOSE=1
 // prints each; IR_DIFF_ONLY=MAP:OPCODE[,...] only those; IR_DIFF_SINGLE no blocks of several;
 // IR_DIFF_PRINT=1 the start of a mismatch (=2 also its IR); IR_DIFF_VENDOR=scramble counts every
-// field of the vendor out and scrambles them in the native run (the masks' own check).
+// field of the vendor out and scrambles them in the native run (the masks' own check);
+// IR_DIFF_NOT_INTEL=1 generates as on a host that is not GenuineIntel (the instructions of a run on
+// an AMD CPU, to replay its seed on an Intel one; the comparison is this CPU's).
 
 #include "../../core/check.h"
 #include "arch/ir/ir_interp.h"
@@ -65,11 +86,13 @@ typedef struct {
     uint32_t mxcsr, pad;
     unsigned char xmm[16][16];
     _Alignas(16) unsigned char fx[512]; // FXSAVE64's image: the x87 state (FXRSTOR64 loads it first)
+    unsigned char ymmh[16][16];         // the upper halves of the YMM registers (with AVX)
 } Regs;
 
 static Regs native_in;
 uint64_t ir_diff_saved_rsp, ir_diff_ctx;
 int ir_diff_which;
+unsigned char ir_diff_avx; // this CPU has AVX2: the trampoline loads and stores the YMM registers' upper halves
 
 // ir_diff_enter(Regs *in_out, void *code): loads *in_out, jumps to code, whose exits
 // (ir_diff_exit0, ir_diff_exit1) save the registers back into *in_out and return.
@@ -94,6 +117,17 @@ __asm__(".intel_syntax noprefix\n"
         "  movdqu xmm10, [rdi + 144 + 10*16]\n movdqu xmm11, [rdi + 144 + 11*16]\n"
         "  movdqu xmm12, [rdi + 144 + 12*16]\n movdqu xmm13, [rdi + 144 + 13*16]\n"
         "  movdqu xmm14, [rdi + 144 + 14*16]\n movdqu xmm15, [rdi + 144 + 15*16]\n"
+        "  cmp byte ptr [rip + ir_diff_avx], 0\n"
+        "  je ir_diff_enter_sse\n"
+        "  vinserti128 ymm0, ymm0, [rdi + 912 + 0*16], 1\n vinserti128 ymm1, ymm1, [rdi + 912 + 1*16], 1\n"
+        "  vinserti128 ymm2, ymm2, [rdi + 912 + 2*16], 1\n vinserti128 ymm3, ymm3, [rdi + 912 + 3*16], 1\n"
+        "  vinserti128 ymm4, ymm4, [rdi + 912 + 4*16], 1\n vinserti128 ymm5, ymm5, [rdi + 912 + 5*16], 1\n"
+        "  vinserti128 ymm6, ymm6, [rdi + 912 + 6*16], 1\n vinserti128 ymm7, ymm7, [rdi + 912 + 7*16], 1\n"
+        "  vinserti128 ymm8, ymm8, [rdi + 912 + 8*16], 1\n vinserti128 ymm9, ymm9, [rdi + 912 + 9*16], 1\n"
+        "  vinserti128 ymm10, ymm10, [rdi + 912 + 10*16], 1\n vinserti128 ymm11, ymm11, [rdi + 912 + 11*16], 1\n"
+        "  vinserti128 ymm12, ymm12, [rdi + 912 + 12*16], 1\n vinserti128 ymm13, ymm13, [rdi + 912 + 13*16], 1\n"
+        "  vinserti128 ymm14, ymm14, [rdi + 912 + 14*16], 1\n vinserti128 ymm15, ymm15, [rdi + 912 + 15*16], 1\n"
+        "ir_diff_enter_sse:\n"
         "  pop rax\n"
         "  mov [rip + ir_diff_code], rax\n"
         "  push qword ptr [rdi + 128]\n popfq\n"
@@ -129,6 +163,18 @@ __asm__(".intel_syntax noprefix\n"
         "  movdqu [rax + 144 + 10*16], xmm10\n movdqu [rax + 144 + 11*16], xmm11\n"
         "  movdqu [rax + 144 + 12*16], xmm12\n movdqu [rax + 144 + 13*16], xmm13\n"
         "  movdqu [rax + 144 + 14*16], xmm14\n movdqu [rax + 144 + 15*16], xmm15\n"
+        "  cmp byte ptr [rip + ir_diff_avx], 0\n"
+        "  je ir_diff_save_sse\n"
+        "  vextracti128 [rax + 912 + 0*16], ymm0, 1\n vextracti128 [rax + 912 + 1*16], ymm1, 1\n"
+        "  vextracti128 [rax + 912 + 2*16], ymm2, 1\n vextracti128 [rax + 912 + 3*16], ymm3, 1\n"
+        "  vextracti128 [rax + 912 + 4*16], ymm4, 1\n vextracti128 [rax + 912 + 5*16], ymm5, 1\n"
+        "  vextracti128 [rax + 912 + 6*16], ymm6, 1\n vextracti128 [rax + 912 + 7*16], ymm7, 1\n"
+        "  vextracti128 [rax + 912 + 8*16], ymm8, 1\n vextracti128 [rax + 912 + 9*16], ymm9, 1\n"
+        "  vextracti128 [rax + 912 + 10*16], ymm10, 1\n vextracti128 [rax + 912 + 11*16], ymm11, 1\n"
+        "  vextracti128 [rax + 912 + 12*16], ymm12, 1\n vextracti128 [rax + 912 + 13*16], ymm13, 1\n"
+        "  vextracti128 [rax + 912 + 14*16], ymm14, 1\n vextracti128 [rax + 912 + 15*16], ymm15, 1\n"
+        "  vzeroupper\n"
+        "ir_diff_save_sse:\n"
         "  fxsave64 [rax + 400]\n fninit\n"
         "  mov rcx, [rip + ir_diff_rax]\n mov [rax + 0], rcx\n"
         "  mov eax, 0x1f80\n push rax\n ldmxcsr [rsp]\n pop rax\n"
@@ -141,7 +187,7 @@ __asm__(".intel_syntax noprefix\n"
         ".att_syntax prefix\n");
 
 _Static_assert(offsetof(Regs, rflags) == 128 && offsetof(Regs, mxcsr) == 136 && offsetof(Regs, xmm) == 144 &&
-                   offsetof(Regs, fx) == 400,
+                   offsetof(Regs, fx) == 400 && offsetof(Regs, ymmh) == 912,
                "layout");
 
 // ---- Native faults ---------------------------------------------------------------------------
@@ -191,6 +237,9 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
             memset(fault_regs.fx + 32, 0, 128);
             fault_regs.fx[0] = 0x7f, fault_regs.fx[1] = 0x03;
         }
+        // The YMM registers' upper halves, at 576 of the frame's XSAVE area (0 in their initial state).
+        if (magic == 0x46505853u && (bv & 4)) memcpy(fault_regs.ymmh, frame + 576, sizeof fault_regs.ymmh);
+        else memset(fault_regs.ymmh, 0, sizeof fault_regs.ymmh);
     }
     // Back on the host's own stack, with the host's MXCSR and DF.
     uint32_t mxcsr = 0x1f80;
@@ -350,141 +399,279 @@ enum {
     G_X87 = 512,         // the x87 (and FXSAVE, FXRSTOR): random x87 state, x87 operands in memory
 };
 
+// VEX's (x86-64-v3): Spec.vex
+enum {
+    V_VEX = 1,     // VEX-encoded (the map and pp are VEX's)
+    V_L0 = 2,      // VEX.L 0 only (1 is #UD, or another instruction)
+    V_L1 = 4,      // VEX.L 1 only
+    V_W0 = 8,      // VEX.W 0 only
+    V_W1 = 16,     // VEX.W 1 only
+    V_NOV = 32,    // VEX.vvvv unused (1111b; another value is #UD)
+    V_GATHER = 64, // VSIB: the index is a vector register
+    V_MASKED = 128, // VMASKMOV, VPMASKMOV: near the guard page more often
+    V_XSAVE = 256,  // XSAVE, XSAVEOPT, XRSTOR (legacy-encoded): RFBM, an aligned area, XRSTOR's image
+    V_NOV_MEM = 512, // VEX.vvvv unused in the memory form (VMOVSS, VMOVSD)
+    V_V3 = 1024,     // legacy-encoded, beyond x86-64-v2
+};
+
 typedef struct {
     uint8_t map, opcode;
     uint8_t pp;      // 0 none, 0x66, 0xf3, 0xf2: the mandatory prefix
     uint16_t flags;
     int8_t reg;      // ModRM.reg, or -1 for any
+    uint16_t vex;    // V_*
 } Spec;
+
+// x86-64-v3-crypto beyond x86-64-v2 (VEX and the rest), generated where this CPU has all of it.
+#define VX(map, op, pp, flags, vex) {map, op, pp, flags, ANY, V_VEX | (vex)}
+#define VXR(map, op, pp, flags, reg, vex) {map, op, pp, flags, reg, V_VEX | (vex)}
 
 #define ANY -1
 static const Spec specs[] = {
     // ALU
-    {0, 0x00, 0, 0, ANY}, {0, 0x01, 0, 0, ANY}, {0, 0x02, 0, 0, ANY}, {0, 0x03, 0, 0, ANY}, {0, 0x04, 0, 0, ANY},
-    {0, 0x05, 0, 0, ANY}, {0, 0x08, 0, 0, ANY}, {0, 0x09, 0, 0, ANY}, {0, 0x0b, 0, 0, ANY}, {0, 0x0d, 0, 0, ANY},
-    {0, 0x10, 0, 0, ANY}, {0, 0x11, 0, 0, ANY}, {0, 0x13, 0, 0, ANY}, {0, 0x15, 0, 0, ANY}, {0, 0x18, 0, 0, ANY},
-    {0, 0x19, 0, 0, ANY}, {0, 0x1b, 0, 0, ANY}, {0, 0x1c, 0, 0, ANY}, {0, 0x20, 0, 0, ANY}, {0, 0x21, 0, 0, ANY},
-    {0, 0x23, 0, 0, ANY}, {0, 0x25, 0, 0, ANY}, {0, 0x28, 0, 0, ANY}, {0, 0x29, 0, 0, ANY}, {0, 0x2b, 0, 0, ANY},
-    {0, 0x2c, 0, 0, ANY}, {0, 0x30, 0, 0, ANY}, {0, 0x31, 0, 0, ANY}, {0, 0x33, 0, 0, ANY}, {0, 0x35, 0, 0, ANY},
-    {0, 0x38, 0, 0, ANY}, {0, 0x39, 0, 0, ANY}, {0, 0x3a, 0, 0, ANY}, {0, 0x3b, 0, 0, ANY}, {0, 0x3d, 0, 0, ANY},
-    {0, 0x80, 0, 0, ANY}, {0, 0x81, 0, 0, ANY}, {0, 0x83, 0, 0, ANY}, {0, 0x84, 0, 0, ANY}, {0, 0x85, 0, 0, ANY},
-    {0, 0x86, 0, 0, ANY}, {0, 0x87, 0, 0, ANY}, {0, 0x88, 0, 0, ANY}, {0, 0x89, 0, 0, ANY}, {0, 0x8a, 0, 0, ANY},
-    {0, 0x8b, 0, 0, ANY}, {0, 0x8d, 0, G_MEM, ANY}, {0, 0x63, 0, 0, ANY}, {0, 0x69, 0, 0, ANY}, {0, 0x6b, 0, 0, ANY},
-    {0, 0xa8, 0, 0, ANY}, {0, 0xa9, 0, 0, ANY}, {0, 0xb0, 0, 0, ANY}, {0, 0xb3, 0, 0, ANY}, {0, 0xb8, 0, 0, ANY},
-    {0, 0xbd, 0, 0, ANY}, {0, 0xc6, 0, 0, 0}, {0, 0xc7, 0, 0, 0},
+    {0, 0x00, 0, 0, ANY, 0}, {0, 0x01, 0, 0, ANY, 0}, {0, 0x02, 0, 0, ANY, 0}, {0, 0x03, 0, 0, ANY, 0}, {0, 0x04, 0, 0, ANY, 0},
+    {0, 0x05, 0, 0, ANY, 0}, {0, 0x08, 0, 0, ANY, 0}, {0, 0x09, 0, 0, ANY, 0}, {0, 0x0b, 0, 0, ANY, 0}, {0, 0x0d, 0, 0, ANY, 0},
+    {0, 0x10, 0, 0, ANY, 0}, {0, 0x11, 0, 0, ANY, 0}, {0, 0x13, 0, 0, ANY, 0}, {0, 0x15, 0, 0, ANY, 0}, {0, 0x18, 0, 0, ANY, 0},
+    {0, 0x19, 0, 0, ANY, 0}, {0, 0x1b, 0, 0, ANY, 0}, {0, 0x1c, 0, 0, ANY, 0}, {0, 0x20, 0, 0, ANY, 0}, {0, 0x21, 0, 0, ANY, 0},
+    {0, 0x23, 0, 0, ANY, 0}, {0, 0x25, 0, 0, ANY, 0}, {0, 0x28, 0, 0, ANY, 0}, {0, 0x29, 0, 0, ANY, 0}, {0, 0x2b, 0, 0, ANY, 0},
+    {0, 0x2c, 0, 0, ANY, 0}, {0, 0x30, 0, 0, ANY, 0}, {0, 0x31, 0, 0, ANY, 0}, {0, 0x33, 0, 0, ANY, 0}, {0, 0x35, 0, 0, ANY, 0},
+    {0, 0x38, 0, 0, ANY, 0}, {0, 0x39, 0, 0, ANY, 0}, {0, 0x3a, 0, 0, ANY, 0}, {0, 0x3b, 0, 0, ANY, 0}, {0, 0x3d, 0, 0, ANY, 0},
+    {0, 0x80, 0, 0, ANY, 0}, {0, 0x81, 0, 0, ANY, 0}, {0, 0x83, 0, 0, ANY, 0}, {0, 0x84, 0, 0, ANY, 0}, {0, 0x85, 0, 0, ANY, 0},
+    {0, 0x86, 0, 0, ANY, 0}, {0, 0x87, 0, 0, ANY, 0}, {0, 0x88, 0, 0, ANY, 0}, {0, 0x89, 0, 0, ANY, 0}, {0, 0x8a, 0, 0, ANY, 0},
+    {0, 0x8b, 0, 0, ANY, 0}, {0, 0x8d, 0, G_MEM, ANY, 0}, {0, 0x63, 0, 0, ANY, 0}, {0, 0x69, 0, 0, ANY, 0}, {0, 0x6b, 0, 0, ANY, 0},
+    {0, 0xa8, 0, 0, ANY, 0}, {0, 0xa9, 0, 0, ANY, 0}, {0, 0xb0, 0, 0, ANY, 0}, {0, 0xb3, 0, 0, ANY, 0}, {0, 0xb8, 0, 0, ANY, 0},
+    {0, 0xbd, 0, 0, ANY, 0}, {0, 0xc6, 0, 0, 0, 0}, {0, 0xc7, 0, 0, 0, 0},
     // stack
-    {0, 0x50, 0, G_NO66, ANY}, {0, 0x53, 0, G_NO66, ANY}, {0, 0x58, 0, G_NO66, ANY}, {0, 0x5d, 0, G_NO66, ANY},
-    {0, 0x68, 0, G_NO66, ANY}, {0, 0x6a, 0, G_NO66, ANY}, {0, 0x8f, 0, G_NO66, 0}, {0, 0xff, 0, G_NO66, 6},
-    {0, 0x9c, 0, G_NO66, ANY}, {0, 0x9d, 0, G_NO66 | G_STACK_FLAGS, ANY}, {0, 0xc9, 0, G_NO66, ANY},
+    {0, 0x50, 0, G_NO66, ANY, 0}, {0, 0x53, 0, G_NO66, ANY, 0}, {0, 0x58, 0, G_NO66, ANY, 0}, {0, 0x5d, 0, G_NO66, ANY, 0},
+    {0, 0x68, 0, G_NO66, ANY, 0}, {0, 0x6a, 0, G_NO66, ANY, 0}, {0, 0x8f, 0, G_NO66, 0, 0}, {0, 0xff, 0, G_NO66, 6, 0},
+    {0, 0x9c, 0, G_NO66, ANY, 0}, {0, 0x9d, 0, G_NO66 | G_STACK_FLAGS, ANY, 0}, {0, 0xc9, 0, G_NO66, ANY, 0},
     // misc
-    {0, 0x90, 0, 0, ANY}, {0, 0x91, 0, 0, ANY}, {0, 0x97, 0, 0, ANY}, {0, 0x98, 0, 0, ANY}, {0, 0x99, 0, 0, ANY},
-    {0, 0x9e, 0, 0, ANY}, {0, 0x9f, 0, 0, ANY}, {0, 0xd7, 0, 0, ANY}, {0, 0xf5, 0, 0, ANY}, {0, 0xf8, 0, 0, ANY},
-    {0, 0xf9, 0, 0, ANY}, {0, 0xfc, 0, 0, ANY}, {0, 0xfd, 0, 0, ANY},
+    {0, 0x90, 0, 0, ANY, 0}, {0, 0x91, 0, 0, ANY, 0}, {0, 0x97, 0, 0, ANY, 0}, {0, 0x98, 0, 0, ANY, 0}, {0, 0x99, 0, 0, ANY, 0},
+    {0, 0x9e, 0, 0, ANY, 0}, {0, 0x9f, 0, 0, ANY, 0}, {0, 0xd7, 0, 0, ANY, 0}, {0, 0xf5, 0, 0, ANY, 0}, {0, 0xf8, 0, 0, ANY, 0},
+    {0, 0xf9, 0, 0, ANY, 0}, {0, 0xfc, 0, 0, ANY, 0}, {0, 0xfd, 0, 0, ANY, 0},
     // shifts and rotates
-    {0, 0xc0, 0, 0, ANY}, {0, 0xc1, 0, 0, ANY}, {0, 0xd0, 0, 0, ANY}, {0, 0xd1, 0, 0, ANY}, {0, 0xd2, 0, 0, ANY},
-    {0, 0xd3, 0, 0, ANY},
+    {0, 0xc0, 0, 0, ANY, 0}, {0, 0xc1, 0, 0, ANY, 0}, {0, 0xd0, 0, 0, ANY, 0}, {0, 0xd1, 0, 0, ANY, 0}, {0, 0xd2, 0, 0, ANY, 0},
+    {0, 0xd3, 0, 0, ANY, 0},
     // group 3, 4, 5
-    {0, 0xf6, 0, 0, ANY}, {0, 0xf7, 0, 0, ANY}, {0, 0xfe, 0, 0, 0}, {0, 0xfe, 0, 0, 1}, {0, 0xff, 0, 0, 0},
-    {0, 0xff, 0, 0, 1},
+    {0, 0xf6, 0, 0, ANY, 0}, {0, 0xf7, 0, 0, ANY, 0}, {0, 0xfe, 0, 0, 0, 0}, {0, 0xfe, 0, 0, 1, 0}, {0, 0xff, 0, 0, 0, 0},
+    {0, 0xff, 0, 0, 1, 0},
     // strings, with and without REP
-    {0, 0xa4, 0, 0, ANY}, {0, 0xa5, 0, 0, ANY}, {0, 0xa6, 0, 0, ANY}, {0, 0xa7, 0, 0, ANY}, {0, 0xaa, 0, 0, ANY},
-    {0, 0xab, 0, 0, ANY}, {0, 0xac, 0, 0, ANY}, {0, 0xad, 0, 0, ANY}, {0, 0xae, 0, 0, ANY}, {0, 0xaf, 0, 0, ANY},
-    {0, 0xa4, 0xf3, 0, ANY}, {0, 0xa5, 0xf3, 0, ANY}, {0, 0xa6, 0xf3, 0, ANY}, {0, 0xa7, 0xf2, 0, ANY},
-    {0, 0xaa, 0xf3, 0, ANY}, {0, 0xab, 0xf3, 0, ANY}, {0, 0xae, 0xf2, 0, ANY}, {0, 0xaf, 0xf3, 0, ANY},
+    {0, 0xa4, 0, 0, ANY, 0}, {0, 0xa5, 0, 0, ANY, 0}, {0, 0xa6, 0, 0, ANY, 0}, {0, 0xa7, 0, 0, ANY, 0}, {0, 0xaa, 0, 0, ANY, 0},
+    {0, 0xab, 0, 0, ANY, 0}, {0, 0xac, 0, 0, ANY, 0}, {0, 0xad, 0, 0, ANY, 0}, {0, 0xae, 0, 0, ANY, 0}, {0, 0xaf, 0, 0, ANY, 0},
+    {0, 0xa4, 0xf3, 0, ANY, 0}, {0, 0xa5, 0xf3, 0, ANY, 0}, {0, 0xa6, 0xf3, 0, ANY, 0}, {0, 0xa7, 0xf2, 0, ANY, 0},
+    {0, 0xaa, 0xf3, 0, ANY, 0}, {0, 0xab, 0xf3, 0, ANY, 0}, {0, 0xae, 0xf2, 0, ANY, 0}, {0, 0xaf, 0xf3, 0, ANY, 0},
     // control flow: the target, when taken, is the second exit
-    {0, 0x70, 0, G_BRANCH, ANY}, {0, 0x72, 0, G_BRANCH, ANY}, {0, 0x74, 0, G_BRANCH, ANY}, {0, 0x76, 0, G_BRANCH, ANY},
-    {0, 0x78, 0, G_BRANCH, ANY}, {0, 0x7a, 0, G_BRANCH, ANY}, {0, 0x7c, 0, G_BRANCH, ANY}, {0, 0x7e, 0, G_BRANCH, ANY},
-    {0, 0x7f, 0, G_BRANCH, ANY}, {0, 0x7d, 0, G_BRANCH, ANY}, {0, 0xeb, 0, G_BRANCH, ANY}, {0, 0xe3, 0, G_BRANCH, ANY},
-    {0, 0xe2, 0, G_BRANCH, ANY}, {0, 0xe1, 0, G_BRANCH, ANY}, {1, 0x85, 0, G_BRANCH, ANY}, {1, 0x8c, 0, G_BRANCH, ANY},
+    {0, 0x70, 0, G_BRANCH, ANY, 0}, {0, 0x72, 0, G_BRANCH, ANY, 0}, {0, 0x74, 0, G_BRANCH, ANY, 0}, {0, 0x76, 0, G_BRANCH, ANY, 0},
+    {0, 0x78, 0, G_BRANCH, ANY, 0}, {0, 0x7a, 0, G_BRANCH, ANY, 0}, {0, 0x7c, 0, G_BRANCH, ANY, 0}, {0, 0x7e, 0, G_BRANCH, ANY, 0},
+    {0, 0x7f, 0, G_BRANCH, ANY, 0}, {0, 0x7d, 0, G_BRANCH, ANY, 0}, {0, 0xeb, 0, G_BRANCH, ANY, 0}, {0, 0xe3, 0, G_BRANCH, ANY, 0},
+    {0, 0xe2, 0, G_BRANCH, ANY, 0}, {0, 0xe1, 0, G_BRANCH, ANY, 0}, {1, 0x85, 0, G_BRANCH, ANY, 0}, {1, 0x8c, 0, G_BRANCH, ANY, 0},
     // traps
-    {0, 0xcc, 0, 0, ANY}, {0, 0xf4, 0, 0, ANY}, {1, 0x0b, 0, 0, ANY},
+    {0, 0xcc, 0, 0, ANY, 0}, {0, 0xf4, 0, 0, ANY, 0}, {1, 0x0b, 0, 0, ANY, 0},
     // 0F
-    {1, 0x40, 0, 0, ANY}, {1, 0x42, 0, 0, ANY}, {1, 0x44, 0, 0, ANY}, {1, 0x47, 0, 0, ANY}, {1, 0x4a, 0, 0, ANY},
-    {1, 0x4c, 0, 0, ANY}, {1, 0x4f, 0, 0, ANY}, {1, 0x90, 0, 0, ANY}, {1, 0x93, 0, 0, ANY}, {1, 0x95, 0, 0, ANY},
-    {1, 0x96, 0, 0, ANY}, {1, 0x9a, 0, 0, ANY}, {1, 0x9c, 0, 0, ANY}, {1, 0x9f, 0, 0, ANY},
-    {1, 0xa3, 0, G_REG, ANY}, {1, 0xab, 0, G_REG, ANY}, {1, 0xb3, 0, G_REG, ANY}, {1, 0xbb, 0, G_REG, ANY},
-    {1, 0xba, 0, 0, 4}, {1, 0xba, 0, 0, 5}, {1, 0xba, 0, 0, 6}, {1, 0xba, 0, 0, 7},
-    {1, 0xa4, 0, G_NO66, ANY}, {1, 0xa5, 0, G_NO66, ANY}, {1, 0xac, 0, G_NO66, ANY}, {1, 0xad, 0, G_NO66, ANY},
-    {1, 0xaf, 0, 0, ANY}, {1, 0xb0, 0, 0, ANY}, {1, 0xb1, 0, 0, ANY}, {1, 0xb6, 0, 0, ANY}, {1, 0xb7, 0, 0, ANY},
-    {1, 0xbe, 0, 0, ANY}, {1, 0xbf, 0, 0, ANY}, {1, 0xb8, 0xf3, 0, ANY}, {1, 0xbc, 0, 0, ANY}, {1, 0xbd, 0, 0, ANY},
-    {1, 0xc0, 0, 0, ANY}, {1, 0xc1, 0, 0, ANY}, {1, 0xc7, 0, G_MEM | G_NO66, 1}, {1, 0xc8, 0, G_NO66, ANY},
-    {1, 0xcb, 0, G_NO66, ANY}, {1, 0x1f, 0, 0, 0}, {1, 0xae, 0, G_MEM | G_NO66 | G_NOREX_W, 3},
+    {1, 0x40, 0, 0, ANY, 0}, {1, 0x42, 0, 0, ANY, 0}, {1, 0x44, 0, 0, ANY, 0}, {1, 0x47, 0, 0, ANY, 0}, {1, 0x4a, 0, 0, ANY, 0},
+    {1, 0x4c, 0, 0, ANY, 0}, {1, 0x4f, 0, 0, ANY, 0}, {1, 0x90, 0, 0, ANY, 0}, {1, 0x93, 0, 0, ANY, 0}, {1, 0x95, 0, 0, ANY, 0},
+    {1, 0x96, 0, 0, ANY, 0}, {1, 0x9a, 0, 0, ANY, 0}, {1, 0x9c, 0, 0, ANY, 0}, {1, 0x9f, 0, 0, ANY, 0},
+    {1, 0xa3, 0, G_REG, ANY, 0}, {1, 0xab, 0, G_REG, ANY, 0}, {1, 0xb3, 0, G_REG, ANY, 0}, {1, 0xbb, 0, G_REG, ANY, 0},
+    {1, 0xba, 0, 0, 4, 0}, {1, 0xba, 0, 0, 5, 0}, {1, 0xba, 0, 0, 6, 0}, {1, 0xba, 0, 0, 7, 0},
+    {1, 0xa4, 0, G_NO66, ANY, 0}, {1, 0xa5, 0, G_NO66, ANY, 0}, {1, 0xac, 0, G_NO66, ANY, 0}, {1, 0xad, 0, G_NO66, ANY, 0},
+    {1, 0xaf, 0, 0, ANY, 0}, {1, 0xb0, 0, 0, ANY, 0}, {1, 0xb1, 0, 0, ANY, 0}, {1, 0xb6, 0, 0, ANY, 0}, {1, 0xb7, 0, 0, ANY, 0},
+    {1, 0xbe, 0, 0, ANY, 0}, {1, 0xbf, 0, 0, ANY, 0}, {1, 0xb8, 0xf3, 0, ANY, 0}, {1, 0xbc, 0, 0, ANY, 0}, {1, 0xbd, 0, 0, ANY, 0},
+    {1, 0xc0, 0, 0, ANY, 0}, {1, 0xc1, 0, 0, ANY, 0}, {1, 0xc7, 0, G_MEM | G_NO66, 1, 0}, {1, 0xc8, 0, G_NO66, ANY, 0},
+    {1, 0xcb, 0, G_NO66, ANY, 0}, {1, 0x1f, 0, 0, 0, 0}, {1, 0xae, 0, G_MEM | G_NO66 | G_NOREX_W, 3, 0},
     // SSE: moves
-    {1, 0x10, 0, G_FLOAT, ANY}, {1, 0x10, 0x66, G_FLOAT, ANY}, {1, 0x10, 0xf3, G_FLOAT, ANY}, {1, 0x10, 0xf2, G_FLOAT, ANY},
-    {1, 0x11, 0, G_FLOAT, ANY}, {1, 0x11, 0xf3, G_FLOAT, ANY}, {1, 0x11, 0xf2, G_FLOAT, ANY}, {1, 0x12, 0, 0, ANY},
-    {1, 0x12, 0xf3, 0, ANY}, {1, 0x12, 0xf2, 0, ANY}, {1, 0x13, 0, G_MEM, ANY}, {1, 0x14, 0, 0, ANY},
-    {1, 0x15, 0x66, 0, ANY}, {1, 0x16, 0, 0, ANY}, {1, 0x16, 0xf3, 0, ANY}, {1, 0x17, 0x66, G_MEM, ANY},
-    {1, 0x28, 0, 0, ANY}, {1, 0x29, 0x66, 0, ANY}, {1, 0x2b, 0, G_MEM, ANY}, {1, 0x6e, 0x66, 0, ANY},
-    {1, 0x6f, 0x66, 0, ANY}, {1, 0x6f, 0xf3, 0, ANY}, {1, 0x7e, 0x66, 0, ANY}, {1, 0x7e, 0xf3, 0, ANY},
-    {1, 0x7f, 0x66, 0, ANY}, {1, 0x7f, 0xf3, 0, ANY}, {1, 0xd6, 0x66, 0, ANY}, {1, 0xe7, 0x66, G_MEM, ANY},
-    {1, 0xc3, 0, G_MEM, ANY}, {1, 0x50, 0, G_REG | G_FLOAT, ANY}, {1, 0x50, 0x66, G_REG | G_FLOAT, ANY},
-    {1, 0xd7, 0x66, G_REG, ANY}, {1, 0xf0, 0xf2, G_MEM, ANY},
+    {1, 0x10, 0, G_FLOAT, ANY, 0}, {1, 0x10, 0x66, G_FLOAT, ANY, 0}, {1, 0x10, 0xf3, G_FLOAT, ANY, 0}, {1, 0x10, 0xf2, G_FLOAT, ANY, 0},
+    {1, 0x11, 0, G_FLOAT, ANY, 0}, {1, 0x11, 0xf3, G_FLOAT, ANY, 0}, {1, 0x11, 0xf2, G_FLOAT, ANY, 0}, {1, 0x12, 0, 0, ANY, 0},
+    {1, 0x12, 0xf3, 0, ANY, 0}, {1, 0x12, 0xf2, 0, ANY, 0}, {1, 0x13, 0, G_MEM, ANY, 0}, {1, 0x14, 0, 0, ANY, 0},
+    {1, 0x15, 0x66, 0, ANY, 0}, {1, 0x16, 0, 0, ANY, 0}, {1, 0x16, 0xf3, 0, ANY, 0}, {1, 0x17, 0x66, G_MEM, ANY, 0},
+    {1, 0x28, 0, 0, ANY, 0}, {1, 0x29, 0x66, 0, ANY, 0}, {1, 0x2b, 0, G_MEM, ANY, 0}, {1, 0x6e, 0x66, 0, ANY, 0},
+    {1, 0x6f, 0x66, 0, ANY, 0}, {1, 0x6f, 0xf3, 0, ANY, 0}, {1, 0x7e, 0x66, 0, ANY, 0}, {1, 0x7e, 0xf3, 0, ANY, 0},
+    {1, 0x7f, 0x66, 0, ANY, 0}, {1, 0x7f, 0xf3, 0, ANY, 0}, {1, 0xd6, 0x66, 0, ANY, 0}, {1, 0xe7, 0x66, G_MEM, ANY, 0},
+    {1, 0xc3, 0, G_MEM, ANY, 0}, {1, 0x50, 0, G_REG | G_FLOAT, ANY, 0}, {1, 0x50, 0x66, G_REG | G_FLOAT, ANY, 0},
+    {1, 0xd7, 0x66, G_REG, ANY, 0}, {1, 0xf0, 0xf2, G_MEM, ANY, 0}, {1, 0xf7, 0x66, G_REG, ANY, 0},
     // SSE: floating point
-    {1, 0x51, 0, G_FLOAT, ANY}, {1, 0x51, 0x66, G_FLOAT, ANY}, {1, 0x51, 0xf3, G_FLOAT, ANY}, {1, 0x51, 0xf2, G_FLOAT, ANY},
-    {1, 0x54, 0, G_FLOAT, ANY}, {1, 0x55, 0x66, G_FLOAT, ANY}, {1, 0x56, 0, G_FLOAT, ANY}, {1, 0x57, 0x66, G_FLOAT, ANY},
-    {1, 0x58, 0, G_FLOAT, ANY}, {1, 0x58, 0x66, G_FLOAT, ANY}, {1, 0x58, 0xf3, G_FLOAT, ANY}, {1, 0x58, 0xf2, G_FLOAT, ANY},
-    {1, 0x59, 0, G_FLOAT, ANY}, {1, 0x59, 0x66, G_FLOAT, ANY}, {1, 0x59, 0xf3, G_FLOAT, ANY}, {1, 0x59, 0xf2, G_FLOAT, ANY},
-    {1, 0x5c, 0, G_FLOAT, ANY}, {1, 0x5c, 0x66, G_FLOAT, ANY}, {1, 0x5c, 0xf3, G_FLOAT, ANY}, {1, 0x5c, 0xf2, G_FLOAT, ANY},
-    {1, 0x5d, 0, G_FLOAT, ANY}, {1, 0x5d, 0x66, G_FLOAT, ANY}, {1, 0x5d, 0xf3, G_FLOAT, ANY}, {1, 0x5d, 0xf2, G_FLOAT, ANY},
-    {1, 0x5e, 0, G_FLOAT, ANY}, {1, 0x5e, 0x66, G_FLOAT, ANY}, {1, 0x5e, 0xf3, G_FLOAT, ANY}, {1, 0x5e, 0xf2, G_FLOAT, ANY},
-    {1, 0x5f, 0, G_FLOAT, ANY}, {1, 0x5f, 0x66, G_FLOAT, ANY}, {1, 0x5f, 0xf3, G_FLOAT, ANY}, {1, 0x5f, 0xf2, G_FLOAT, ANY},
-    {1, 0xc2, 0, G_FLOAT, ANY}, {1, 0xc2, 0x66, G_FLOAT, ANY}, {1, 0xc2, 0xf3, G_FLOAT, ANY}, {1, 0xc2, 0xf2, G_FLOAT, ANY},
-    {1, 0x2e, 0, G_FLOAT, ANY}, {1, 0x2e, 0x66, G_FLOAT, ANY}, {1, 0x2f, 0, G_FLOAT, ANY}, {1, 0x2f, 0x66, G_FLOAT, ANY},
-    {1, 0x7c, 0x66, G_FLOAT, ANY}, {1, 0x7c, 0xf2, G_FLOAT, ANY}, {1, 0x7d, 0x66, G_FLOAT, ANY}, {1, 0xd0, 0xf2, G_FLOAT, ANY},
-    {1, 0xd0, 0x66, G_FLOAT, ANY}, {1, 0xc6, 0, G_FLOAT, ANY}, {1, 0xc6, 0x66, G_FLOAT, ANY},
+    {1, 0x51, 0, G_FLOAT, ANY, 0}, {1, 0x51, 0x66, G_FLOAT, ANY, 0}, {1, 0x51, 0xf3, G_FLOAT, ANY, 0}, {1, 0x51, 0xf2, G_FLOAT, ANY, 0},
+    {1, 0x54, 0, G_FLOAT, ANY, 0}, {1, 0x55, 0x66, G_FLOAT, ANY, 0}, {1, 0x56, 0, G_FLOAT, ANY, 0}, {1, 0x57, 0x66, G_FLOAT, ANY, 0},
+    {1, 0x58, 0, G_FLOAT, ANY, 0}, {1, 0x58, 0x66, G_FLOAT, ANY, 0}, {1, 0x58, 0xf3, G_FLOAT, ANY, 0}, {1, 0x58, 0xf2, G_FLOAT, ANY, 0},
+    {1, 0x59, 0, G_FLOAT, ANY, 0}, {1, 0x59, 0x66, G_FLOAT, ANY, 0}, {1, 0x59, 0xf3, G_FLOAT, ANY, 0}, {1, 0x59, 0xf2, G_FLOAT, ANY, 0},
+    {1, 0x5c, 0, G_FLOAT, ANY, 0}, {1, 0x5c, 0x66, G_FLOAT, ANY, 0}, {1, 0x5c, 0xf3, G_FLOAT, ANY, 0}, {1, 0x5c, 0xf2, G_FLOAT, ANY, 0},
+    {1, 0x5d, 0, G_FLOAT, ANY, 0}, {1, 0x5d, 0x66, G_FLOAT, ANY, 0}, {1, 0x5d, 0xf3, G_FLOAT, ANY, 0}, {1, 0x5d, 0xf2, G_FLOAT, ANY, 0},
+    {1, 0x5e, 0, G_FLOAT, ANY, 0}, {1, 0x5e, 0x66, G_FLOAT, ANY, 0}, {1, 0x5e, 0xf3, G_FLOAT, ANY, 0}, {1, 0x5e, 0xf2, G_FLOAT, ANY, 0},
+    {1, 0x5f, 0, G_FLOAT, ANY, 0}, {1, 0x5f, 0x66, G_FLOAT, ANY, 0}, {1, 0x5f, 0xf3, G_FLOAT, ANY, 0}, {1, 0x5f, 0xf2, G_FLOAT, ANY, 0},
+    {1, 0xc2, 0, G_FLOAT, ANY, 0}, {1, 0xc2, 0x66, G_FLOAT, ANY, 0}, {1, 0xc2, 0xf3, G_FLOAT, ANY, 0}, {1, 0xc2, 0xf2, G_FLOAT, ANY, 0},
+    {1, 0x2e, 0, G_FLOAT, ANY, 0}, {1, 0x2e, 0x66, G_FLOAT, ANY, 0}, {1, 0x2f, 0, G_FLOAT, ANY, 0}, {1, 0x2f, 0x66, G_FLOAT, ANY, 0},
+    {1, 0x7c, 0x66, G_FLOAT, ANY, 0}, {1, 0x7c, 0xf2, G_FLOAT, ANY, 0}, {1, 0x7d, 0x66, G_FLOAT, ANY, 0}, {1, 0xd0, 0xf2, G_FLOAT, ANY, 0},
+    {1, 0xd0, 0x66, G_FLOAT, ANY, 0}, {1, 0xc6, 0, G_FLOAT, ANY, 0}, {1, 0xc6, 0x66, G_FLOAT, ANY, 0},
     // SSE: conversions
-    {1, 0x2a, 0xf3, G_ROUND, ANY}, {1, 0x2a, 0xf2, G_ROUND, ANY}, {1, 0x2c, 0xf3, G_FLOAT, ANY}, {1, 0x2c, 0xf2, G_FLOAT, ANY},
-    {1, 0x2d, 0xf3, G_FLOAT | G_ROUND, ANY}, {1, 0x2d, 0xf2, G_FLOAT | G_ROUND, ANY}, {1, 0x5a, 0, G_FLOAT, ANY},
-    {1, 0x5a, 0x66, G_FLOAT | G_ROUND, ANY}, {1, 0x5a, 0xf3, G_FLOAT, ANY}, {1, 0x5a, 0xf2, G_FLOAT | G_ROUND, ANY},
-    {1, 0x5b, 0, G_ROUND, ANY}, {1, 0x5b, 0x66, G_FLOAT | G_ROUND, ANY}, {1, 0x5b, 0xf3, G_FLOAT, ANY},
-    {1, 0xe6, 0x66, G_FLOAT, ANY}, {1, 0xe6, 0xf3, 0, ANY}, {1, 0xe6, 0xf2, G_FLOAT | G_ROUND, ANY},
-    {3, 0x08, 0x66, G_FLOAT | G_ROUND, ANY}, {3, 0x09, 0x66, G_FLOAT | G_ROUND, ANY}, {3, 0x0a, 0x66, G_FLOAT | G_ROUND, ANY},
-    {3, 0x0b, 0x66, G_FLOAT | G_ROUND, ANY}, {3, 0x40, 0x66, G_FLOAT, ANY}, {3, 0x41, 0x66, G_FLOAT, ANY},
+    {1, 0x2a, 0xf3, G_ROUND, ANY, 0}, {1, 0x2a, 0xf2, G_ROUND, ANY, 0}, {1, 0x2c, 0xf3, G_FLOAT, ANY, 0}, {1, 0x2c, 0xf2, G_FLOAT, ANY, 0},
+    {1, 0x2d, 0xf3, G_FLOAT | G_ROUND, ANY, 0}, {1, 0x2d, 0xf2, G_FLOAT | G_ROUND, ANY, 0}, {1, 0x5a, 0, G_FLOAT, ANY, 0},
+    {1, 0x5a, 0x66, G_FLOAT | G_ROUND, ANY, 0}, {1, 0x5a, 0xf3, G_FLOAT, ANY, 0}, {1, 0x5a, 0xf2, G_FLOAT | G_ROUND, ANY, 0},
+    {1, 0x5b, 0, G_ROUND, ANY, 0}, {1, 0x5b, 0x66, G_FLOAT | G_ROUND, ANY, 0}, {1, 0x5b, 0xf3, G_FLOAT, ANY, 0},
+    {1, 0xe6, 0x66, G_FLOAT, ANY, 0}, {1, 0xe6, 0xf3, 0, ANY, 0}, {1, 0xe6, 0xf2, G_FLOAT | G_ROUND, ANY, 0},
+    {3, 0x08, 0x66, G_FLOAT | G_ROUND, ANY, 0}, {3, 0x09, 0x66, G_FLOAT | G_ROUND, ANY, 0}, {3, 0x0a, 0x66, G_FLOAT | G_ROUND, ANY, 0},
+    {3, 0x0b, 0x66, G_FLOAT | G_ROUND, ANY, 0}, {3, 0x40, 0x66, G_FLOAT, ANY, 0}, {3, 0x41, 0x66, G_FLOAT, ANY, 0},
     // SSE: integers
-    {1, 0x60, 0x66, 0, ANY}, {1, 0x61, 0x66, 0, ANY}, {1, 0x62, 0x66, 0, ANY}, {1, 0x63, 0x66, 0, ANY},
-    {1, 0x64, 0x66, 0, ANY}, {1, 0x65, 0x66, 0, ANY}, {1, 0x66, 0x66, 0, ANY}, {1, 0x67, 0x66, 0, ANY},
-    {1, 0x68, 0x66, 0, ANY}, {1, 0x69, 0x66, 0, ANY}, {1, 0x6a, 0x66, 0, ANY}, {1, 0x6b, 0x66, 0, ANY},
-    {1, 0x6c, 0x66, 0, ANY}, {1, 0x6d, 0x66, 0, ANY}, {1, 0x70, 0x66, 0, ANY}, {1, 0x70, 0xf2, 0, ANY},
-    {1, 0x70, 0xf3, 0, ANY}, {1, 0x71, 0x66, G_REG, 2}, {1, 0x71, 0x66, G_REG, 4}, {1, 0x71, 0x66, G_REG, 6},
-    {1, 0x72, 0x66, G_REG, 2}, {1, 0x72, 0x66, G_REG, 4}, {1, 0x72, 0x66, G_REG, 6}, {1, 0x73, 0x66, G_REG, 2},
-    {1, 0x73, 0x66, G_REG, 3}, {1, 0x73, 0x66, G_REG, 6}, {1, 0x73, 0x66, G_REG, 7}, {1, 0x74, 0x66, 0, ANY},
-    {1, 0x75, 0x66, 0, ANY}, {1, 0x76, 0x66, 0, ANY}, {1, 0xc4, 0x66, 0, ANY}, {1, 0xc5, 0x66, G_REG, ANY},
-    {1, 0xd1, 0x66, 0, ANY}, {1, 0xd2, 0x66, 0, ANY}, {1, 0xd3, 0x66, 0, ANY}, {1, 0xd4, 0x66, 0, ANY},
-    {1, 0xd5, 0x66, 0, ANY}, {1, 0xd8, 0x66, 0, ANY}, {1, 0xd9, 0x66, 0, ANY}, {1, 0xda, 0x66, 0, ANY},
-    {1, 0xdb, 0x66, 0, ANY}, {1, 0xdc, 0x66, 0, ANY}, {1, 0xdd, 0x66, 0, ANY}, {1, 0xde, 0x66, 0, ANY},
-    {1, 0xdf, 0x66, 0, ANY}, {1, 0xe0, 0x66, 0, ANY}, {1, 0xe1, 0x66, 0, ANY}, {1, 0xe2, 0x66, 0, ANY},
-    {1, 0xe3, 0x66, 0, ANY}, {1, 0xe4, 0x66, 0, ANY}, {1, 0xe5, 0x66, 0, ANY}, {1, 0xe8, 0x66, 0, ANY},
-    {1, 0xe9, 0x66, 0, ANY}, {1, 0xea, 0x66, 0, ANY}, {1, 0xeb, 0x66, 0, ANY}, {1, 0xec, 0x66, 0, ANY},
-    {1, 0xed, 0x66, 0, ANY}, {1, 0xee, 0x66, 0, ANY}, {1, 0xef, 0x66, 0, ANY}, {1, 0xf1, 0x66, 0, ANY},
-    {1, 0xf2, 0x66, 0, ANY}, {1, 0xf3, 0x66, 0, ANY}, {1, 0xf4, 0x66, 0, ANY}, {1, 0xf5, 0x66, 0, ANY},
-    {1, 0xf6, 0x66, 0, ANY}, {1, 0xf8, 0x66, 0, ANY}, {1, 0xf9, 0x66, 0, ANY}, {1, 0xfa, 0x66, 0, ANY},
-    {1, 0xfb, 0x66, 0, ANY}, {1, 0xfc, 0x66, 0, ANY}, {1, 0xfd, 0x66, 0, ANY}, {1, 0xfe, 0x66, 0, ANY},
-    {2, 0x00, 0x66, 0, ANY}, {2, 0x01, 0x66, 0, ANY}, {2, 0x02, 0x66, 0, ANY}, {2, 0x03, 0x66, 0, ANY},
-    {2, 0x04, 0x66, 0, ANY}, {2, 0x05, 0x66, 0, ANY}, {2, 0x06, 0x66, 0, ANY}, {2, 0x07, 0x66, 0, ANY},
-    {2, 0x08, 0x66, 0, ANY}, {2, 0x09, 0x66, 0, ANY}, {2, 0x0a, 0x66, 0, ANY}, {2, 0x0b, 0x66, 0, ANY},
-    {2, 0x10, 0x66, 0, ANY}, {2, 0x14, 0x66, G_FLOAT, ANY}, {2, 0x15, 0x66, G_FLOAT, ANY}, {2, 0x17, 0x66, 0, ANY},
-    {2, 0x1c, 0x66, 0, ANY}, {2, 0x1d, 0x66, 0, ANY}, {2, 0x1e, 0x66, 0, ANY}, {2, 0x20, 0x66, 0, ANY},
-    {2, 0x21, 0x66, 0, ANY}, {2, 0x22, 0x66, 0, ANY}, {2, 0x23, 0x66, 0, ANY}, {2, 0x24, 0x66, 0, ANY},
-    {2, 0x25, 0x66, 0, ANY}, {2, 0x28, 0x66, 0, ANY}, {2, 0x29, 0x66, 0, ANY}, {2, 0x2a, 0x66, G_MEM, ANY},
-    {2, 0x2b, 0x66, 0, ANY}, {2, 0x30, 0x66, 0, ANY}, {2, 0x31, 0x66, 0, ANY}, {2, 0x32, 0x66, 0, ANY},
-    {2, 0x33, 0x66, 0, ANY}, {2, 0x34, 0x66, 0, ANY}, {2, 0x35, 0x66, 0, ANY}, {2, 0x37, 0x66, 0, ANY},
-    {2, 0x38, 0x66, 0, ANY}, {2, 0x39, 0x66, 0, ANY}, {2, 0x3a, 0x66, 0, ANY}, {2, 0x3b, 0x66, 0, ANY},
-    {2, 0x3c, 0x66, 0, ANY}, {2, 0x3d, 0x66, 0, ANY}, {2, 0x3e, 0x66, 0, ANY}, {2, 0x3f, 0x66, 0, ANY},
-    {2, 0x40, 0x66, 0, ANY}, {2, 0x41, 0x66, 0, ANY}, {2, 0xf0, 0xf2, 0, ANY}, {2, 0xf1, 0xf2, 0, ANY},
-    {3, 0x0c, 0x66, G_FLOAT, ANY}, {3, 0x0d, 0x66, G_FLOAT, ANY}, {3, 0x0e, 0x66, 0, ANY}, {3, 0x0f, 0x66, 0, ANY},
-    {3, 0x14, 0x66, 0, ANY}, {3, 0x15, 0x66, 0, ANY}, {3, 0x16, 0x66, 0, ANY}, {3, 0x17, 0x66, G_FLOAT, ANY},
-    {3, 0x20, 0x66, 0, ANY}, {3, 0x21, 0x66, G_FLOAT, ANY}, {3, 0x22, 0x66, 0, ANY}, {3, 0x42, 0x66, 0, ANY},
+    {1, 0x60, 0x66, 0, ANY, 0}, {1, 0x61, 0x66, 0, ANY, 0}, {1, 0x62, 0x66, 0, ANY, 0}, {1, 0x63, 0x66, 0, ANY, 0},
+    {1, 0x64, 0x66, 0, ANY, 0}, {1, 0x65, 0x66, 0, ANY, 0}, {1, 0x66, 0x66, 0, ANY, 0}, {1, 0x67, 0x66, 0, ANY, 0},
+    {1, 0x68, 0x66, 0, ANY, 0}, {1, 0x69, 0x66, 0, ANY, 0}, {1, 0x6a, 0x66, 0, ANY, 0}, {1, 0x6b, 0x66, 0, ANY, 0},
+    {1, 0x6c, 0x66, 0, ANY, 0}, {1, 0x6d, 0x66, 0, ANY, 0}, {1, 0x70, 0x66, 0, ANY, 0}, {1, 0x70, 0xf2, 0, ANY, 0},
+    {1, 0x70, 0xf3, 0, ANY, 0}, {1, 0x71, 0x66, G_REG, 2, 0}, {1, 0x71, 0x66, G_REG, 4, 0}, {1, 0x71, 0x66, G_REG, 6, 0},
+    {1, 0x72, 0x66, G_REG, 2, 0}, {1, 0x72, 0x66, G_REG, 4, 0}, {1, 0x72, 0x66, G_REG, 6, 0}, {1, 0x73, 0x66, G_REG, 2, 0},
+    {1, 0x73, 0x66, G_REG, 3, 0}, {1, 0x73, 0x66, G_REG, 6, 0}, {1, 0x73, 0x66, G_REG, 7, 0}, {1, 0x74, 0x66, 0, ANY, 0},
+    {1, 0x75, 0x66, 0, ANY, 0}, {1, 0x76, 0x66, 0, ANY, 0}, {1, 0xc4, 0x66, 0, ANY, 0}, {1, 0xc5, 0x66, G_REG, ANY, 0},
+    {1, 0xd1, 0x66, 0, ANY, 0}, {1, 0xd2, 0x66, 0, ANY, 0}, {1, 0xd3, 0x66, 0, ANY, 0}, {1, 0xd4, 0x66, 0, ANY, 0},
+    {1, 0xd5, 0x66, 0, ANY, 0}, {1, 0xd8, 0x66, 0, ANY, 0}, {1, 0xd9, 0x66, 0, ANY, 0}, {1, 0xda, 0x66, 0, ANY, 0},
+    {1, 0xdb, 0x66, 0, ANY, 0}, {1, 0xdc, 0x66, 0, ANY, 0}, {1, 0xdd, 0x66, 0, ANY, 0}, {1, 0xde, 0x66, 0, ANY, 0},
+    {1, 0xdf, 0x66, 0, ANY, 0}, {1, 0xe0, 0x66, 0, ANY, 0}, {1, 0xe1, 0x66, 0, ANY, 0}, {1, 0xe2, 0x66, 0, ANY, 0},
+    {1, 0xe3, 0x66, 0, ANY, 0}, {1, 0xe4, 0x66, 0, ANY, 0}, {1, 0xe5, 0x66, 0, ANY, 0}, {1, 0xe8, 0x66, 0, ANY, 0},
+    {1, 0xe9, 0x66, 0, ANY, 0}, {1, 0xea, 0x66, 0, ANY, 0}, {1, 0xeb, 0x66, 0, ANY, 0}, {1, 0xec, 0x66, 0, ANY, 0},
+    {1, 0xed, 0x66, 0, ANY, 0}, {1, 0xee, 0x66, 0, ANY, 0}, {1, 0xef, 0x66, 0, ANY, 0}, {1, 0xf1, 0x66, 0, ANY, 0},
+    {1, 0xf2, 0x66, 0, ANY, 0}, {1, 0xf3, 0x66, 0, ANY, 0}, {1, 0xf4, 0x66, 0, ANY, 0}, {1, 0xf5, 0x66, 0, ANY, 0},
+    {1, 0xf6, 0x66, 0, ANY, 0}, {1, 0xf8, 0x66, 0, ANY, 0}, {1, 0xf9, 0x66, 0, ANY, 0}, {1, 0xfa, 0x66, 0, ANY, 0},
+    {1, 0xfb, 0x66, 0, ANY, 0}, {1, 0xfc, 0x66, 0, ANY, 0}, {1, 0xfd, 0x66, 0, ANY, 0}, {1, 0xfe, 0x66, 0, ANY, 0},
+    {2, 0x00, 0x66, 0, ANY, 0}, {2, 0x01, 0x66, 0, ANY, 0}, {2, 0x02, 0x66, 0, ANY, 0}, {2, 0x03, 0x66, 0, ANY, 0},
+    {2, 0x04, 0x66, 0, ANY, 0}, {2, 0x05, 0x66, 0, ANY, 0}, {2, 0x06, 0x66, 0, ANY, 0}, {2, 0x07, 0x66, 0, ANY, 0},
+    {2, 0x08, 0x66, 0, ANY, 0}, {2, 0x09, 0x66, 0, ANY, 0}, {2, 0x0a, 0x66, 0, ANY, 0}, {2, 0x0b, 0x66, 0, ANY, 0},
+    {2, 0x10, 0x66, 0, ANY, 0}, {2, 0x14, 0x66, G_FLOAT, ANY, 0}, {2, 0x15, 0x66, G_FLOAT, ANY, 0}, {2, 0x17, 0x66, 0, ANY, 0},
+    {2, 0x1c, 0x66, 0, ANY, 0}, {2, 0x1d, 0x66, 0, ANY, 0}, {2, 0x1e, 0x66, 0, ANY, 0}, {2, 0x20, 0x66, 0, ANY, 0},
+    {2, 0x21, 0x66, 0, ANY, 0}, {2, 0x22, 0x66, 0, ANY, 0}, {2, 0x23, 0x66, 0, ANY, 0}, {2, 0x24, 0x66, 0, ANY, 0},
+    {2, 0x25, 0x66, 0, ANY, 0}, {2, 0x28, 0x66, 0, ANY, 0}, {2, 0x29, 0x66, 0, ANY, 0}, {2, 0x2a, 0x66, G_MEM, ANY, 0},
+    {2, 0x2b, 0x66, 0, ANY, 0}, {2, 0x30, 0x66, 0, ANY, 0}, {2, 0x31, 0x66, 0, ANY, 0}, {2, 0x32, 0x66, 0, ANY, 0},
+    {2, 0x33, 0x66, 0, ANY, 0}, {2, 0x34, 0x66, 0, ANY, 0}, {2, 0x35, 0x66, 0, ANY, 0}, {2, 0x37, 0x66, 0, ANY, 0},
+    {2, 0x38, 0x66, 0, ANY, 0}, {2, 0x39, 0x66, 0, ANY, 0}, {2, 0x3a, 0x66, 0, ANY, 0}, {2, 0x3b, 0x66, 0, ANY, 0},
+    {2, 0x3c, 0x66, 0, ANY, 0}, {2, 0x3d, 0x66, 0, ANY, 0}, {2, 0x3e, 0x66, 0, ANY, 0}, {2, 0x3f, 0x66, 0, ANY, 0},
+    {2, 0x40, 0x66, 0, ANY, 0}, {2, 0x41, 0x66, 0, ANY, 0}, {2, 0xf0, 0xf2, 0, ANY, 0}, {2, 0xf1, 0xf2, 0, ANY, 0},
+    {3, 0x0c, 0x66, G_FLOAT, ANY, 0}, {3, 0x0d, 0x66, G_FLOAT, ANY, 0}, {3, 0x0e, 0x66, 0, ANY, 0}, {3, 0x0f, 0x66, 0, ANY, 0},
+    {3, 0x14, 0x66, 0, ANY, 0}, {3, 0x15, 0x66, 0, ANY, 0}, {3, 0x16, 0x66, 0, ANY, 0}, {3, 0x17, 0x66, G_FLOAT, ANY, 0},
+    {3, 0x20, 0x66, 0, ANY, 0}, {3, 0x21, 0x66, G_FLOAT, ANY, 0}, {3, 0x22, 0x66, 0, ANY, 0}, {3, 0x42, 0x66, 0, ANY, 0},
     // x87: every opcode and ModRM.reg, memory and register forms; FWAIT; FXSAVE, FXRSTOR
 #define X87_FORMS(op)                                                                                                  \
-    {0, op, 0, G_X87 | G_MEM, 0}, {0, op, 0, G_X87 | G_MEM, 1}, {0, op, 0, G_X87 | G_MEM, 2},                           \
-        {0, op, 0, G_X87 | G_MEM, 3}, {0, op, 0, G_X87 | G_MEM, 4}, {0, op, 0, G_X87 | G_MEM, 5},                       \
-        {0, op, 0, G_X87 | G_MEM, 6}, {0, op, 0, G_X87 | G_MEM, 7}, {0, op, 0, G_X87 | G_REG, 0},                       \
-        {0, op, 0, G_X87 | G_REG, 1}, {0, op, 0, G_X87 | G_REG, 2}, {0, op, 0, G_X87 | G_REG, 3},                       \
-        {0, op, 0, G_X87 | G_REG, 4}, {0, op, 0, G_X87 | G_REG, 5}, {0, op, 0, G_X87 | G_REG, 6},                       \
-        {0, op, 0, G_X87 | G_REG, 7}
+    {0, op, 0, G_X87 | G_MEM, 0, 0}, {0, op, 0, G_X87 | G_MEM, 1, 0}, {0, op, 0, G_X87 | G_MEM, 2, 0},                           \
+        {0, op, 0, G_X87 | G_MEM, 3, 0}, {0, op, 0, G_X87 | G_MEM, 4, 0}, {0, op, 0, G_X87 | G_MEM, 5, 0},                       \
+        {0, op, 0, G_X87 | G_MEM, 6, 0}, {0, op, 0, G_X87 | G_MEM, 7, 0}, {0, op, 0, G_X87 | G_REG, 0, 0},                       \
+        {0, op, 0, G_X87 | G_REG, 1, 0}, {0, op, 0, G_X87 | G_REG, 2, 0}, {0, op, 0, G_X87 | G_REG, 3, 0},                       \
+        {0, op, 0, G_X87 | G_REG, 4, 0}, {0, op, 0, G_X87 | G_REG, 5, 0}, {0, op, 0, G_X87 | G_REG, 6, 0},                       \
+        {0, op, 0, G_X87 | G_REG, 7, 0}
     X87_FORMS(0xd8), X87_FORMS(0xd9), X87_FORMS(0xda), X87_FORMS(0xdb), X87_FORMS(0xdc), X87_FORMS(0xdd),
-    X87_FORMS(0xde), X87_FORMS(0xdf), {0, 0x9b, 0, G_X87, ANY},
-    {1, 0xae, 0, G_X87 | G_MEM | G_NO66, 0}, {1, 0xae, 0, G_X87 | G_MEM | G_NO66, 1},
+    X87_FORMS(0xde), X87_FORMS(0xdf), {0, 0x9b, 0, G_X87, ANY, 0},
+    {1, 0xae, 0, G_X87 | G_MEM | G_NO66, 0, 0}, {1, 0xae, 0, G_X87 | G_MEM | G_NO66, 1, 0},
+    // ---- x86-64-v3-crypto ----
+    // legacy-encoded: LZCNT, TZCNT, MOVBE, AES-NI, PCLMULQDQ, XSAVE, XRSTOR, XSAVEOPT
+    {1, 0xbc, 0xf3, 0, ANY, V_V3}, {1, 0xbd, 0xf3, 0, ANY, V_V3}, {2, 0xf0, 0, G_MEM | G_NO66, ANY, V_V3},
+    {2, 0xf1, 0, G_MEM | G_NO66, ANY, V_V3}, {2, 0xf0, 0x66, G_MEM, ANY, V_V3}, {2, 0xf1, 0x66, G_MEM, ANY, V_V3},
+    {2, 0xdb, 0x66, 0, ANY, V_V3}, {2, 0xdc, 0x66, 0, ANY, V_V3}, {2, 0xdd, 0x66, 0, ANY, V_V3}, {2, 0xde, 0x66, 0, ANY, V_V3},
+    {2, 0xdf, 0x66, 0, ANY, V_V3}, {3, 0x44, 0x66, 0, ANY, V_V3}, {3, 0xdf, 0x66, 0, ANY, V_V3},
+    {1, 0xae, 0, G_MEM | G_NO66, 4, V_XSAVE | V_V3}, {1, 0xae, 0, G_MEM | G_NO66, 5, V_XSAVE | V_V3},
+    {1, 0xae, 0, G_MEM | G_NO66, 6, V_XSAVE | V_V3},
+    // VEX, map 0F: moves
+    VX(1, 0x10, 0, G_FLOAT, V_NOV), VX(1, 0x10, 0x66, G_FLOAT, V_NOV), VX(1, 0x10, 0xf3, G_FLOAT, V_NOV_MEM),
+    VX(1, 0x10, 0xf2, G_FLOAT, V_NOV_MEM), VX(1, 0x11, 0, G_FLOAT, V_NOV), VX(1, 0x11, 0x66, G_FLOAT, V_NOV),
+    VX(1, 0x11, 0xf3, G_FLOAT, V_NOV_MEM), VX(1, 0x11, 0xf2, G_FLOAT, V_NOV_MEM), VX(1, 0x12, 0, 0, V_L0),
+    VX(1, 0x12, 0x66, G_MEM, V_L0), VX(1, 0x13, 0, G_MEM, V_L0 | V_NOV), VX(1, 0x13, 0x66, G_MEM, V_L0 | V_NOV),
+    VX(1, 0x16, 0, 0, V_L0), VX(1, 0x16, 0x66, G_MEM, V_L0), VX(1, 0x17, 0, G_MEM, V_L0 | V_NOV),
+    VX(1, 0x17, 0x66, G_MEM, V_L0 | V_NOV), VX(1, 0x12, 0xf3, 0, V_NOV), VX(1, 0x16, 0xf3, 0, V_NOV),
+    VX(1, 0x12, 0xf2, 0, V_NOV), VX(1, 0x28, 0, 0, V_NOV), VX(1, 0x28, 0x66, 0, V_NOV), VX(1, 0x29, 0, 0, V_NOV),
+    VX(1, 0x29, 0x66, 0, V_NOV), VX(1, 0x2b, 0, G_MEM, V_NOV), VX(1, 0x2b, 0x66, G_MEM, V_NOV),
+    VX(1, 0x6e, 0x66, 0, V_L0 | V_NOV), VX(1, 0x7e, 0x66, 0, V_L0 | V_NOV), VX(1, 0x7e, 0xf3, 0, V_L0 | V_NOV),
+    VX(1, 0xd6, 0x66, 0, V_L0 | V_NOV), VX(1, 0x6f, 0x66, 0, V_NOV), VX(1, 0x6f, 0xf3, 0, V_NOV),
+    VX(1, 0x7f, 0x66, 0, V_NOV), VX(1, 0x7f, 0xf3, 0, V_NOV), VX(1, 0xe7, 0x66, G_MEM, V_NOV),
+    VX(1, 0xf0, 0xf2, G_MEM, V_NOV), VX(1, 0x50, 0, G_REG | G_FLOAT, V_NOV), VX(1, 0x50, 0x66, G_REG | G_FLOAT, V_NOV),
+    VX(1, 0xd7, 0x66, G_REG, V_NOV), VX(1, 0xf7, 0x66, G_REG, V_L0 | V_NOV), VX(1, 0xc4, 0x66, 0, V_L0),
+    VX(1, 0xc5, 0x66, G_REG, V_L0 | V_NOV), VX(1, 0x77, 0, 0, V_NOV),
+    VXR(1, 0xae, 0, G_MEM, 2, V_L0 | V_NOV), VXR(1, 0xae, 0, G_MEM, 3, V_L0 | V_NOV),
+    // VEX, map 0F: floating point
+    VX(1, 0x51, 0, G_FLOAT, V_NOV), VX(1, 0x51, 0x66, G_FLOAT, V_NOV), VX(1, 0x51, 0xf3, G_FLOAT, 0),
+    VX(1, 0x51, 0xf2, G_FLOAT, 0), VX(1, 0x54, 0, G_FLOAT, 0), VX(1, 0x54, 0x66, G_FLOAT, 0), VX(1, 0x55, 0, G_FLOAT, 0),
+    VX(1, 0x55, 0x66, G_FLOAT, 0), VX(1, 0x56, 0, G_FLOAT, 0), VX(1, 0x56, 0x66, G_FLOAT, 0), VX(1, 0x57, 0, G_FLOAT, 0),
+    VX(1, 0x57, 0x66, G_FLOAT, 0), VX(1, 0x14, 0, G_FLOAT, 0), VX(1, 0x14, 0x66, G_FLOAT, 0), VX(1, 0x15, 0, G_FLOAT, 0),
+    VX(1, 0x15, 0x66, G_FLOAT, 0), VX(1, 0x58, 0, G_FLOAT, 0), VX(1, 0x58, 0x66, G_FLOAT, 0), VX(1, 0x58, 0xf3, G_FLOAT, 0),
+    VX(1, 0x58, 0xf2, G_FLOAT, 0), VX(1, 0x59, 0, G_FLOAT, 0), VX(1, 0x59, 0x66, G_FLOAT, 0), VX(1, 0x59, 0xf3, G_FLOAT, 0),
+    VX(1, 0x59, 0xf2, G_FLOAT, 0), VX(1, 0x5c, 0, G_FLOAT, 0), VX(1, 0x5c, 0x66, G_FLOAT, 0), VX(1, 0x5c, 0xf3, G_FLOAT, 0),
+    VX(1, 0x5c, 0xf2, G_FLOAT, 0), VX(1, 0x5d, 0, G_FLOAT, 0), VX(1, 0x5d, 0x66, G_FLOAT, 0), VX(1, 0x5d, 0xf3, G_FLOAT, 0),
+    VX(1, 0x5d, 0xf2, G_FLOAT, 0), VX(1, 0x5e, 0, G_FLOAT, 0), VX(1, 0x5e, 0x66, G_FLOAT, 0), VX(1, 0x5e, 0xf3, G_FLOAT, 0),
+    VX(1, 0x5e, 0xf2, G_FLOAT, 0), VX(1, 0x5f, 0, G_FLOAT, 0), VX(1, 0x5f, 0x66, G_FLOAT, 0), VX(1, 0x5f, 0xf3, G_FLOAT, 0),
+    VX(1, 0x5f, 0xf2, G_FLOAT, 0), VX(1, 0xc2, 0, G_FLOAT, 0), VX(1, 0xc2, 0x66, G_FLOAT, 0), VX(1, 0xc2, 0xf3, G_FLOAT, 0),
+    VX(1, 0xc2, 0xf2, G_FLOAT, 0), VX(1, 0x2e, 0, G_FLOAT, V_NOV), VX(1, 0x2e, 0x66, G_FLOAT, V_NOV),
+    VX(1, 0x2f, 0, G_FLOAT, V_NOV), VX(1, 0x2f, 0x66, G_FLOAT, V_NOV), VX(1, 0x7c, 0x66, G_FLOAT, 0),
+    VX(1, 0x7c, 0xf2, G_FLOAT, 0), VX(1, 0x7d, 0x66, G_FLOAT, 0), VX(1, 0x7d, 0xf2, G_FLOAT, 0),
+    VX(1, 0xd0, 0x66, G_FLOAT, 0), VX(1, 0xd0, 0xf2, G_FLOAT, 0), VX(1, 0xc6, 0, G_FLOAT, 0), VX(1, 0xc6, 0x66, G_FLOAT, 0),
+    // VEX, map 0F: conversions
+    VX(1, 0x2a, 0xf3, G_ROUND, 0), VX(1, 0x2a, 0xf2, G_ROUND, 0), VX(1, 0x2c, 0xf3, G_FLOAT, V_NOV),
+    VX(1, 0x2c, 0xf2, G_FLOAT, V_NOV), VX(1, 0x2d, 0xf3, G_FLOAT, V_NOV), VX(1, 0x2d, 0xf2, G_FLOAT, V_NOV),
+    VX(1, 0x5a, 0, G_FLOAT, V_NOV), VX(1, 0x5a, 0x66, G_FLOAT, V_NOV), VX(1, 0x5a, 0xf3, G_FLOAT, 0),
+    VX(1, 0x5a, 0xf2, G_FLOAT, 0), VX(1, 0x5b, 0, 0, V_NOV), VX(1, 0x5b, 0x66, G_FLOAT, V_NOV),
+    VX(1, 0x5b, 0xf3, G_FLOAT, V_NOV), VX(1, 0xe6, 0x66, G_FLOAT, V_NOV), VX(1, 0xe6, 0xf3, 0, V_NOV),
+    VX(1, 0xe6, 0xf2, G_FLOAT, V_NOV),
+    // VEX, map 0F: integers
+    VX(1, 0x60, 0x66, 0, 0), VX(1, 0x61, 0x66, 0, 0), VX(1, 0x62, 0x66, 0, 0), VX(1, 0x63, 0x66, 0, 0),
+    VX(1, 0x64, 0x66, 0, 0), VX(1, 0x65, 0x66, 0, 0), VX(1, 0x66, 0x66, 0, 0), VX(1, 0x67, 0x66, 0, 0),
+    VX(1, 0x68, 0x66, 0, 0), VX(1, 0x69, 0x66, 0, 0), VX(1, 0x6a, 0x66, 0, 0), VX(1, 0x6b, 0x66, 0, 0),
+    VX(1, 0x6c, 0x66, 0, 0), VX(1, 0x6d, 0x66, 0, 0), VX(1, 0x70, 0x66, 0, V_NOV), VX(1, 0x70, 0xf3, 0, V_NOV),
+    VX(1, 0x70, 0xf2, 0, V_NOV), VXR(1, 0x71, 0x66, G_REG, 2, 0), VXR(1, 0x71, 0x66, G_REG, 4, 0),
+    VXR(1, 0x71, 0x66, G_REG, 6, 0), VXR(1, 0x72, 0x66, G_REG, 2, 0), VXR(1, 0x72, 0x66, G_REG, 4, 0),
+    VXR(1, 0x72, 0x66, G_REG, 6, 0), VXR(1, 0x73, 0x66, G_REG, 2, 0), VXR(1, 0x73, 0x66, G_REG, 3, 0),
+    VXR(1, 0x73, 0x66, G_REG, 6, 0), VXR(1, 0x73, 0x66, G_REG, 7, 0), VX(1, 0x74, 0x66, 0, 0), VX(1, 0x75, 0x66, 0, 0),
+    VX(1, 0x76, 0x66, 0, 0), VX(1, 0xd1, 0x66, 0, 0), VX(1, 0xd2, 0x66, 0, 0), VX(1, 0xd3, 0x66, 0, 0),
+    VX(1, 0xd4, 0x66, 0, 0), VX(1, 0xd5, 0x66, 0, 0), VX(1, 0xd8, 0x66, 0, 0), VX(1, 0xd9, 0x66, 0, 0),
+    VX(1, 0xda, 0x66, 0, 0), VX(1, 0xdb, 0x66, 0, 0), VX(1, 0xdc, 0x66, 0, 0), VX(1, 0xdd, 0x66, 0, 0),
+    VX(1, 0xde, 0x66, 0, 0), VX(1, 0xdf, 0x66, 0, 0), VX(1, 0xe0, 0x66, 0, 0), VX(1, 0xe1, 0x66, 0, 0),
+    VX(1, 0xe2, 0x66, 0, 0), VX(1, 0xe3, 0x66, 0, 0), VX(1, 0xe4, 0x66, 0, 0), VX(1, 0xe5, 0x66, 0, 0),
+    VX(1, 0xe8, 0x66, 0, 0), VX(1, 0xe9, 0x66, 0, 0), VX(1, 0xea, 0x66, 0, 0), VX(1, 0xeb, 0x66, 0, 0),
+    VX(1, 0xec, 0x66, 0, 0), VX(1, 0xed, 0x66, 0, 0), VX(1, 0xee, 0x66, 0, 0), VX(1, 0xef, 0x66, 0, 0),
+    VX(1, 0xf1, 0x66, 0, 0), VX(1, 0xf2, 0x66, 0, 0), VX(1, 0xf3, 0x66, 0, 0), VX(1, 0xf4, 0x66, 0, 0),
+    VX(1, 0xf5, 0x66, 0, 0), VX(1, 0xf6, 0x66, 0, 0), VX(1, 0xf8, 0x66, 0, 0), VX(1, 0xf9, 0x66, 0, 0),
+    VX(1, 0xfa, 0x66, 0, 0), VX(1, 0xfb, 0x66, 0, 0), VX(1, 0xfc, 0x66, 0, 0), VX(1, 0xfd, 0x66, 0, 0),
+    VX(1, 0xfe, 0x66, 0, 0),
+    // VEX, map 0F38
+    VX(2, 0x00, 0x66, 0, 0), VX(2, 0x01, 0x66, 0, 0), VX(2, 0x02, 0x66, 0, 0), VX(2, 0x03, 0x66, 0, 0),
+    VX(2, 0x04, 0x66, 0, 0), VX(2, 0x05, 0x66, 0, 0), VX(2, 0x06, 0x66, 0, 0), VX(2, 0x07, 0x66, 0, 0),
+    VX(2, 0x08, 0x66, 0, 0), VX(2, 0x09, 0x66, 0, 0), VX(2, 0x0a, 0x66, 0, 0), VX(2, 0x0b, 0x66, 0, 0),
+    VX(2, 0x0c, 0x66, G_FLOAT, V_W0), VX(2, 0x0d, 0x66, G_FLOAT, V_W0), VX(2, 0x0e, 0x66, G_FLOAT, V_W0 | V_NOV),
+    VX(2, 0x0f, 0x66, G_FLOAT, V_W0 | V_NOV), VX(2, 0x13, 0x66, 0, V_W0 | V_NOV), VX(2, 0x16, 0x66, G_FLOAT, V_L1 | V_W0),
+    VX(2, 0x17, 0x66, 0, V_NOV), VX(2, 0x18, 0x66, G_FLOAT, V_W0 | V_NOV), VX(2, 0x19, 0x66, G_FLOAT, V_L1 | V_W0 | V_NOV),
+    VX(2, 0x1a, 0x66, G_MEM, V_L1 | V_W0 | V_NOV), VX(2, 0x1c, 0x66, 0, V_NOV), VX(2, 0x1d, 0x66, 0, V_NOV),
+    VX(2, 0x1e, 0x66, 0, V_NOV), VX(2, 0x20, 0x66, 0, V_NOV), VX(2, 0x21, 0x66, 0, V_NOV), VX(2, 0x22, 0x66, 0, V_NOV),
+    VX(2, 0x23, 0x66, 0, V_NOV), VX(2, 0x24, 0x66, 0, V_NOV), VX(2, 0x25, 0x66, 0, V_NOV), VX(2, 0x28, 0x66, 0, 0),
+    VX(2, 0x29, 0x66, 0, 0), VX(2, 0x2a, 0x66, G_MEM, V_NOV), VX(2, 0x2b, 0x66, 0, 0),
+    VX(2, 0x2c, 0x66, G_MEM | G_FLOAT, V_W0 | V_MASKED), VX(2, 0x2d, 0x66, G_MEM | G_FLOAT, V_W0 | V_MASKED),
+    VX(2, 0x2e, 0x66, G_MEM | G_FLOAT, V_W0 | V_MASKED), VX(2, 0x2f, 0x66, G_MEM | G_FLOAT, V_W0 | V_MASKED),
+    VX(2, 0x30, 0x66, 0, V_NOV), VX(2, 0x31, 0x66, 0, V_NOV), VX(2, 0x32, 0x66, 0, V_NOV), VX(2, 0x33, 0x66, 0, V_NOV),
+    VX(2, 0x34, 0x66, 0, V_NOV), VX(2, 0x35, 0x66, 0, V_NOV), VX(2, 0x36, 0x66, 0, V_L1 | V_W0), VX(2, 0x37, 0x66, 0, 0),
+    VX(2, 0x38, 0x66, 0, 0), VX(2, 0x39, 0x66, 0, 0), VX(2, 0x3a, 0x66, 0, 0), VX(2, 0x3b, 0x66, 0, 0),
+    VX(2, 0x3c, 0x66, 0, 0), VX(2, 0x3d, 0x66, 0, 0), VX(2, 0x3e, 0x66, 0, 0), VX(2, 0x3f, 0x66, 0, 0),
+    VX(2, 0x40, 0x66, 0, 0), VX(2, 0x41, 0x66, 0, V_L0 | V_NOV), VX(2, 0x45, 0x66, 0, 0), VX(2, 0x46, 0x66, 0, V_W0),
+    VX(2, 0x47, 0x66, 0, 0), VX(2, 0x58, 0x66, 0, V_W0 | V_NOV), VX(2, 0x59, 0x66, 0, V_W0 | V_NOV),
+    VX(2, 0x5a, 0x66, G_MEM, V_L1 | V_W0 | V_NOV), VX(2, 0x78, 0x66, 0, V_W0 | V_NOV), VX(2, 0x79, 0x66, 0, V_W0 | V_NOV),
+    VX(2, 0x8c, 0x66, G_MEM, V_MASKED), VX(2, 0x8e, 0x66, G_MEM, V_MASKED),
+    VX(2, 0x90, 0x66, G_MEM, V_GATHER), VX(2, 0x91, 0x66, G_MEM, V_GATHER), VX(2, 0x92, 0x66, G_MEM | G_FLOAT, V_GATHER),
+    VX(2, 0x93, 0x66, G_MEM | G_FLOAT, V_GATHER),
+    // FMA3
+    VX(2, 0x96, 0x66, G_FLOAT, 0), VX(2, 0x97, 0x66, G_FLOAT, 0), VX(2, 0x98, 0x66, G_FLOAT, 0), VX(2, 0x99, 0x66, G_FLOAT, 0),
+    VX(2, 0x9a, 0x66, G_FLOAT, 0), VX(2, 0x9b, 0x66, G_FLOAT, 0), VX(2, 0x9c, 0x66, G_FLOAT, 0), VX(2, 0x9d, 0x66, G_FLOAT, 0),
+    VX(2, 0x9e, 0x66, G_FLOAT, 0), VX(2, 0x9f, 0x66, G_FLOAT, 0), VX(2, 0xa6, 0x66, G_FLOAT, 0), VX(2, 0xa7, 0x66, G_FLOAT, 0),
+    VX(2, 0xa8, 0x66, G_FLOAT, 0), VX(2, 0xa9, 0x66, G_FLOAT, 0), VX(2, 0xaa, 0x66, G_FLOAT, 0), VX(2, 0xab, 0x66, G_FLOAT, 0),
+    VX(2, 0xac, 0x66, G_FLOAT, 0), VX(2, 0xad, 0x66, G_FLOAT, 0), VX(2, 0xae, 0x66, G_FLOAT, 0), VX(2, 0xaf, 0x66, G_FLOAT, 0),
+    VX(2, 0xb6, 0x66, G_FLOAT, 0), VX(2, 0xb7, 0x66, G_FLOAT, 0), VX(2, 0xb8, 0x66, G_FLOAT, 0), VX(2, 0xb9, 0x66, G_FLOAT, 0),
+    VX(2, 0xba, 0x66, G_FLOAT, 0), VX(2, 0xbb, 0x66, G_FLOAT, 0), VX(2, 0xbc, 0x66, G_FLOAT, 0), VX(2, 0xbd, 0x66, G_FLOAT, 0),
+    VX(2, 0xbe, 0x66, G_FLOAT, 0), VX(2, 0xbf, 0x66, G_FLOAT, 0),
+    // AES, BMI1, BMI2
+    VX(2, 0xdb, 0x66, 0, V_L0 | V_NOV), VX(2, 0xdc, 0x66, 0, V_L0), VX(2, 0xdd, 0x66, 0, V_L0), VX(2, 0xde, 0x66, 0, V_L0),
+    VX(2, 0xdf, 0x66, 0, V_L0), VX(2, 0xf2, 0, 0, V_L0), VXR(2, 0xf3, 0, 0, 1, V_L0), VXR(2, 0xf3, 0, 0, 2, V_L0),
+    VXR(2, 0xf3, 0, 0, 3, V_L0), VX(2, 0xf5, 0, 0, V_L0), VX(2, 0xf5, 0xf2, 0, V_L0), VX(2, 0xf5, 0xf3, 0, V_L0),
+    VX(2, 0xf6, 0xf2, 0, V_L0), VX(2, 0xf7, 0, 0, V_L0), VX(2, 0xf7, 0x66, 0, V_L0), VX(2, 0xf7, 0xf3, 0, V_L0),
+    VX(2, 0xf7, 0xf2, 0, V_L0),
+    // VEX, map 0F3A
+    VX(3, 0x00, 0x66, 0, V_L1 | V_W1 | V_NOV), VX(3, 0x01, 0x66, G_FLOAT, V_L1 | V_W1 | V_NOV), VX(3, 0x02, 0x66, 0, V_W0),
+    VX(3, 0x04, 0x66, G_FLOAT, V_W0 | V_NOV), VX(3, 0x05, 0x66, G_FLOAT, V_W0 | V_NOV), VX(3, 0x06, 0x66, 0, V_L1 | V_W0),
+    VX(3, 0x08, 0x66, G_FLOAT, V_NOV), VX(3, 0x09, 0x66, G_FLOAT, V_NOV), VX(3, 0x0a, 0x66, G_FLOAT, 0),
+    VX(3, 0x0b, 0x66, G_FLOAT, 0), VX(3, 0x0c, 0x66, G_FLOAT, 0), VX(3, 0x0d, 0x66, G_FLOAT, 0), VX(3, 0x0e, 0x66, 0, 0),
+    VX(3, 0x0f, 0x66, 0, 0), VX(3, 0x14, 0x66, 0, V_L0 | V_NOV), VX(3, 0x15, 0x66, 0, V_L0 | V_NOV),
+    VX(3, 0x16, 0x66, 0, V_L0 | V_NOV), VX(3, 0x17, 0x66, G_FLOAT, V_L0 | V_NOV), VX(3, 0x18, 0x66, 0, V_L1 | V_W0),
+    VX(3, 0x19, 0x66, 0, V_L1 | V_W0 | V_NOV), VX(3, 0x1d, 0x66, G_FLOAT, V_W0 | V_NOV), VX(3, 0x20, 0x66, 0, V_L0),
+    VX(3, 0x21, 0x66, G_FLOAT, V_L0), VX(3, 0x22, 0x66, 0, V_L0), VX(3, 0x38, 0x66, 0, V_L1 | V_W0),
+    VX(3, 0x39, 0x66, 0, V_L1 | V_W0 | V_NOV), VX(3, 0x40, 0x66, G_FLOAT, 0), VX(3, 0x41, 0x66, G_FLOAT, V_L0),
+    VX(3, 0x42, 0x66, 0, 0), VX(3, 0x44, 0x66, 0, V_L0), VX(3, 0x46, 0x66, 0, V_L1 | V_W0),
+    VX(3, 0x4a, 0x66, G_FLOAT, V_W0), VX(3, 0x4b, 0x66, G_FLOAT, V_W0), VX(3, 0x4c, 0x66, 0, V_W0),
+    VX(3, 0xdf, 0x66, 0, V_L0 | V_NOV), VX(3, 0xf0, 0xf2, 0, V_L0 | V_NOV),
 };
 enum { SPEC_COUNT = sizeof specs / sizeof specs[0] };
 
@@ -511,8 +698,58 @@ typedef struct {
 static int host_intel = 1; // set by host_x87_init before anything is generated
 static unsigned vendor_skipped;
 
+// This CPU's MXCSR_MASK (host_x87_init). The guest's is 0xffff (the CPU model has no misaligned
+// SSE mode); AMD's with it has bit 17 (MM) too, which this CPU loads and the interpreter refuses
+// (#GP). A value that ought to be refused keeps no bit only this CPU takes.
+static uint32_t host_mxcsr_mask = 0xffff;
+static uint32_t refused_alike(uint32_t mxcsr) {
+    return mxcsr & ~(host_mxcsr_mask & 0xffff0000u);
+}
+
+// VPERMQ and VPERMPD are VEX.256.66.0F3A.W1 00 and 01 (Intel SDM vol. 2): with W0, Intel's CPUs and
+// the interpreter #UD; an AMD EPYC 9V74 (Zen 4, GitHub's runner) runs them. Where this CPU runs
+// them (host_vperm_w0, probed), W0 is not generated for them.
+static int host_vperm_w0;
+static unsigned vperm_w0_skipped;
+
 static int vendor_only(const Spec *spec) {
     return !host_intel && ((spec->flags & G_X87) || (spec->map == 3 && (spec->opcode == 0x40 || spec->opcode == 0x41)));
+}
+
+static int host_v3; // this CPU has all of x86-64-v3-crypto: the guest's CPU is that, and it is generated
+static unsigned v3_skipped;
+
+// A VEX prefix for spec (an encoding that is not the instruction's, now and then: #UD both ways).
+static size_t make_vex(const Spec *spec, unsigned char *p) {
+    static const uint8_t pps[4] = {0, 0x66, 0xf3, 0xf2};
+    unsigned pp = 0;
+    while (pps[pp] != spec->pp) ++pp;
+    int odd = rn(64) == 0;
+    unsigned l = spec->vex & V_L0 ? 0 : spec->vex & V_L1 ? 1 : rn(2);
+    unsigned w = spec->vex & V_W0 ? 0 : spec->vex & V_W1 ? 1 : rn(2);
+    unsigned v = spec->vex & V_NOV ? 0 : rn(16);
+    if (odd) {
+        switch (rn(3)) {
+        case 0: // not where this CPU may have another instruction: VAES, VPCLMULQDQ of 256 bits
+            if (!((spec->map == 2 && spec->opcode >= 0xdc && spec->opcode <= 0xdf) || (spec->map == 3 && spec->opcode == 0x44))) l ^= 1;
+            break;
+        case 1:
+            if (host_vperm_w0 && spec->map == 3 && spec->opcode <= 1) ++vperm_w0_skipped;
+            else w ^= 1;
+            break;
+        default: v = rn(16); break;
+        }
+    }
+    unsigned r = rn(2), x = rn(2), b = rn(2);
+    if (spec->map == 1 && !x && !b && !w && rn(2)) {
+        p[0] = 0xc5;
+        p[1] = (unsigned char)(!r << 7 | (~v & 15) << 3 | l << 2 | pp);
+        return 2;
+    }
+    p[0] = 0xc4;
+    p[1] = (unsigned char)(!r << 7 | !x << 6 | !b << 5 | spec->map);
+    p[2] = (unsigned char)(w << 7 | (~v & 15) << 3 | l << 2 | pp);
+    return 3;
 }
 
 static int make(const Spec *spec, Insn *out) {
@@ -521,6 +758,15 @@ static int make(const Spec *spec, Insn *out) {
     if (vendor_only(spec)) {
         ++vendor_skipped;
         return 1;
+    }
+    if ((spec->vex & (V_VEX | V_V3)) && !host_v3) {
+        ++v3_skipped;
+        return 1;
+    }
+    if (spec->vex & V_VEX) {
+        n = make_vex(spec, p);
+        p[n++] = spec->opcode;
+        goto body;
     }
     if (!(spec->flags & G_NO66) && spec->pp != 0x66 && spec->map == 0 && (host_intel || !(spec->flags & G_BRANCH || spec->opcode == 0x63)) &&
         rn(5) == 0)
@@ -536,6 +782,7 @@ static int make(const Spec *spec, Insn *out) {
     if (spec->map == 2) p[n++] = 0x38;
     if (spec->map == 3) p[n++] = 0x3a;
     p[n++] = spec->opcode;
+body:;
     // The rest: enough random bytes for any ModRM, SIB, displacement and immediate; the decoder
     // says how many belong to the instruction.
     size_t body = n;
@@ -551,10 +798,18 @@ static int make(const Spec *spec, Insn *out) {
         if (spec->reg >= 0) modrm = (unsigned char)((modrm & ~0x38u) | (unsigned)spec->reg << 3);
         modrm = (unsigned char)((modrm & 0x3fu) | mod << 6);
         if (mod == 0 && (modrm & 7) == 5) modrm = (unsigned char)((modrm & ~7u) | 4); // SIB, not RIP-relative
+        if ((spec->vex & V_GATHER) && rn(16)) modrm = (unsigned char)((modrm & ~7u) | 4); // VSIB
+        p[d.modrm_pos] = modrm;
+        // VMOVSS and VMOVSD from or to memory have no vvvv
+        if ((spec->vex & V_NOV_MEM) && mod != 3 && rn(32)) p[d.opcode_pos - 1] |= 0x78;
+        // XSAVE's RFBM is EDX:EAX: neither is part of the address
+        if ((spec->vex & V_XSAVE) && ((modrm & 7) == 0 || (modrm & 7) == 2)) modrm = (unsigned char)((modrm & ~7u) | 3);
         p[d.modrm_pos] = modrm;
         if (mod != 3 && (modrm & 7) == 4 && x86_decode(p, 15, &d) == 0 && d.has_sib) {
             unsigned char sib = p[d.sib ? d.modrm_pos + 1 : d.modrm_pos + 1];
             if ((sib & 7) == 5 && mod == 0) sib = (unsigned char)((sib & ~7u) | 3); // a base, not disp32
+            if ((spec->vex & V_XSAVE) && ((sib & 7) == 0 || (sib & 7) == 2)) sib = (unsigned char)((sib & ~7u) | 3);
+            if ((spec->vex & V_XSAVE) && ((sib >> 3 & 7) == 0 || (sib >> 3 & 7) == 2)) sib = (unsigned char)((sib & ~0x38u) | 6 << 3);
             p[d.modrm_pos + 1] = sib;
         }
     }
@@ -584,6 +839,7 @@ static int operand_parts(const Insn *in, int64_t *disp, int *base, int *index, i
         unsigned b = (d->sib & 7u) | ((d->ext & 1u) << 3), x = ((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2);
         if (!((d->sib & 7u) == 5 && mod == 0)) *base = (int)b;
         if (x != 4) *index = (int)x;
+        if (in->spec->vex & V_GATHER) *index = -1; // VSIB: a vector register (aim)
         *scale = d->sib >> 6;
     } else {
         *base = (int)((d->modrm & 7u) | ((d->ext & 1u) << 3));
@@ -600,6 +856,55 @@ static uint64_t ea_of(const Insn *in, const Regs *r) {
     return in->d.has_67 ? ea & 0xffffffffu : ea;
 }
 
+// A gather's index register: elements that put its addresses around `want` (and its mask register
+// with random selections).
+static void aim_gather(const Insn *in, Regs *r, uint64_t want) {
+    const X86Decoded *d = &in->d;
+    unsigned vindex = ((d->sib >> 3) & 7u) | ((d->ext & 2u) << 2), scale = d->sib >> 6;
+    int qword_index = d->opcode & 1;
+    unsigned char x[32];
+    for (unsigned i = 0; i < 32; i += qword_index ? 8 : 4) {
+        int64_t e = (int64_t)rn(0x100) - 0x80;
+        if (rn(32) == 0) e = (int64_t)((GUARD - want) >> scale) + rn(4); // into the guard page
+        if (rn(64) == 0) e = (int64_t)(int32_t)rnd();
+        memcpy(x + i, &e, qword_index ? 8 : 4);
+    }
+    memcpy(r->xmm[vindex], x, 16);
+    memcpy(r->ymmh[vindex], x + 16, 16);
+    // Now and then a base far from canonical: #SS in SS (a base of RSP or RBP), else #GP
+    if (!((d->sib & 7) == 5 && (d->modrm >> 6) == 0) && rn(32) == 0) r->gpr[(d->sib & 7) | ((d->ext & 1u) << 3)] ^= UINT64_C(1) << 62;
+    unsigned mask = d->vvvv & 15;
+    for (unsigned i = 0; i < 32; ++i)
+        if (rn(2)) {
+            if (i < 16) r->xmm[mask][i] ^= 0x80;
+            else r->ymmh[mask][i - 16] ^= 0x80;
+        }
+}
+
+// XRSTOR's image at addr: a valid one mostly (each kind of field in its range), random now and then.
+static void xsave_image(const Insn *in, uint64_t addr) {
+    unsigned reg = (in->bytes[in->d.modrm_pos] >> 3) & 7;
+    if (reg != 5 || addr < DATA || addr + 832 > DATA + DATA_BYTES) return;
+    unsigned char *p = data + (addr - DATA);
+    Regs image;
+    memset(&image, 0, sizeof image);
+    random_x87(&image);
+    memcpy(p, image.fx, 512);
+    uint32_t mxcsr = rn(16) ? (uint32_t)(0x1f80 | (rnd() & 0xe07f)) & 0xffff : refused_alike((uint32_t)rnd());
+    memcpy(p + 24, &mxcsr, 4);
+    for (unsigned i = 0; i < 16; ++i) random_xmm(p + 160 + 16 * i);
+    uint64_t header[8] = {rnd() & 7};
+    // Now and then a header XRSTOR refuses: XCOMP_BV or the next 8 bytes not 0, or XSTATE_BV with a
+    // component neither the guest's XCR0 nor this CPU's has (one only this CPU's has would be
+    // restored here, refused by the IR's guest)
+    if (rn(16) == 0) {
+        unsigned k = rn(3);
+        header[k] |= UINT64_C(1) << (k ? rn(64) : 32 + rn(31));
+    }
+    memcpy(p + 512, header, sizeof header);
+    for (unsigned i = 0; i < 16; ++i) random_xmm(p + 576 + 16 * i);
+}
+
 // Registers that the instruction's memory operand uses get values that put it in DATA, mostly well
 // inside, sometimes at the end (where the guard page faults); RSP, RSI and RDI point into DATA; RCX
 // is small for the string instructions and loops.
@@ -609,6 +914,7 @@ static uint64_t aim(const Insn *in, Regs *r) {
     r->gpr[6] = DATA + 0x400 + rn(0x800);
     r->gpr[7] = DATA + 0x1000 + rn(0x800);
     if (rn(2)) r->gpr[1] = rn(6);
+    if (d->map == 1 && d->opcode == 0xf7 && rn(4) == 0) r->gpr[7] = GUARD - rn(24); // MASKMOVDQU's selected bytes
     if (in->spec->flags & G_STACK_FLAGS) {
         uint64_t f = rnd() & 0xcd5;
         memcpy((void *)(uintptr_t)r->gpr[4], &f, 8);
@@ -617,8 +923,21 @@ static uint64_t aim(const Insn *in, Regs *r) {
     int base, index, scale;
     if (!operand_parts(in, &disp, &base, &index, &scale)) return 0;
     uint64_t want = DATA + 0x200 + rn(DATA_BYTES - 0x400);
+    unsigned vex = in->spec->vex;
     if (rn(16) == 0) want = GUARD - 1 - rn(16);
     else if (d->map == 1 && (in->spec->flags & G_X87) && rn(8)) want &= ~(uint64_t)15; // FXSAVE, FXRSTOR
+    else if ((vex & V_MASKED) && rn(3) == 0) want = GUARD - rn(40);       // masked lanes past the end
+    else if ((vex & V_VEX) && rn(4) == 0) want &= ~(uint64_t)31;           // VMOVAPS and the like
+    if (vex & V_XSAVE) {
+        // XSAVE's area: aligned to 64 (mostly), sometimes running into the guard page
+        want = rn(8) ? GUARD - 832 - 64 * rn(40) : want;
+        if (rn(16)) want &= ~(uint64_t)63;
+        if (rn(16) == 0) want = GUARD - 64 * (1 + rn(13));
+        // RFBM: what this CPU's XCR0 has beyond the guest's (7) is not asked for
+        r->gpr[0] = rn(8) ? (rnd() & 7) | (rnd() & ~(uint64_t)0xffffffff) : rnd() & 0xff;
+        r->gpr[2] = rn(8) ? 0 : rnd() & ~(uint64_t)0xffffffff;
+        if (r->gpr[0] & 0xf8 || (uint32_t)r->gpr[2]) r->gpr[0] &= ~(uint64_t)0xf8, r->gpr[2] &= ~(uint64_t)0xffffffff;
+    }
     if (index >= 0) r->gpr[index] = rn(32);
     uint64_t rest = (uint64_t)disp + (index >= 0 ? r->gpr[index] << scale : 0);
     if (base >= 0) {
@@ -632,6 +951,23 @@ static uint64_t aim(const Insn *in, Regs *r) {
     if (d->has_67) { // 32-bit addresses wrap at 4 GiB: keep the parts small enough
         for (int i = 0; i < 16; ++i)
             if (i == base || i == index) r->gpr[i] &= 0xffffffffu;
+    }
+    if (vex & V_GATHER) aim_gather(in, r, want);
+    // (V)LDMXCSR: exceptions stay masked (the IR does not model #XM: refactor/37-ir.md, "SSE"), the
+    // rest random (reserved bits now and then: #GP)
+    if (d->map == 1 && d->opcode == 0xae && ((d->modrm >> 3) & 7) == 2) {
+        uint64_t ea = ea_of(in, r);
+        uint32_t mx = (uint32_t)(rnd() & 0xffff) | 0x1f80;
+        if (rn(16) == 0) mx |= 1u << (16 + rn(16));
+        if (mx >> 16 && !(refused_alike(mx) >> 16)) mx = (mx & 0xffff) | 1u << 31;
+        if (ea >= DATA && ea + 4 <= DATA + DATA_BYTES) memcpy(data + (ea - DATA), &mx, 4);
+    }
+    if (vex & V_XSAVE) {
+        // XSAVE and XSAVEOPT across into the guard page: with AVX asked for, so that this CPU
+        // touches the area's end too (the IR's touch all 832 bytes whatever RFBM asks for)
+        uint64_t ea = ea_of(in, r);
+        if (((in->bytes[d->modrm_pos] >> 3) & 7) != 5 && ea + 832 > GUARD) r->gpr[0] |= 4;
+        xsave_image(in, ea);
     }
     return ea_of(in, r);
 }
@@ -862,6 +1198,7 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     x86_x87_normalize(s.fx);
     memcpy(s.fx + X86_FX_MXCSR, &start->mxcsr, 4);
     memcpy(s.fx + X86_FX_XMM, start->xmm, sizeof start->xmm);
+    memcpy(s.ymmh, start->ymmh, sizeof s.ymmh);
     if (lift(b, CODE)) return;
     // Through the callbacks, or directly: guest addresses are this process's own (delta 0) below
     // the guard page's end, and the host's faults there end the block (ir_interp_abandon); or
@@ -895,6 +1232,7 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     memcpy(&out->regs.mxcsr, s.fx + X86_FX_MXCSR, 4);
     memcpy(out->regs.xmm, s.fx + X86_FX_XMM, sizeof out->regs.xmm);
     memcpy(out->regs.fx, s.fx, 512);
+    memcpy(out->regs.ymmh, s.ymmh, sizeof s.ymmh);
     out->rip = s.rip;
     out->signal = kind == X86_EXIT_TRAP ? (int)s.exit_info[0] : 0;
     out->code = kind == X86_EXIT_TRAP ? (int)s.exit_info[1] : 0;
@@ -931,6 +1269,55 @@ static int fault_of_five_levels(const Outcome *n, const Outcome *v) {
            canonical_in(n->addr, 57) && (v->signal == SIGSEGV || v->signal == SIGBUS) && v->code == SI_KERNEL;
 }
 
+// ---- XRSTOR's two faults ---------------------------------------------------------------------------
+//
+// An XRSTOR whose area runs into the guard page (the interpreter's page fault is in the area) and
+// whose MXCSR (in the part before it, RFBM asking for SSE or AVX) has a reserved bit has two
+// faults, #PF and #GP. The architecture orders classes
+// of exceptions, not those within one, which is the implementation's (Intel SDM vol. 3, 6.9 and
+// its table of priorities: both are "faults on executing an instruction"). Intel's CPUs read the
+// header first, #PF, and so does the interpreter (refactor/37-ir.md, "AVX"); an AMD EPYC 9V74
+// (Zen 4) gives the #GP. Such a run is compared as the interpreter's fault, and counted.
+static unsigned xrstor_order_runs;
+
+static int xrstor_fault_order(const Insn *in, const Regs *start, const Outcome *n, const Outcome *v) {
+    if (!(in->spec->vex & V_XSAVE) || ((in->bytes[in->d.modrm_pos] >> 3) & 7) != 5 || program_count != 1) return 0;
+    if (n->signal != SIGSEGV || n->code != SI_KERNEL || v->signal != SIGSEGV || (v->code != SEGV_MAPERR && v->code != SEGV_ACCERR))
+        return 0;
+    uint64_t ea = ea_of(in, start);
+    if (ea < DATA || ea > GUARD - 28 || v->addr < ea || v->addr - ea >= 832 || !(start->gpr[0] & 6)) return 0;
+    uint32_t mxcsr;
+    memcpy(&mxcsr, data_start + (ea - DATA) + 24, 4);
+    return refused_alike(mxcsr) >> 16 != 0;
+}
+
+// ---- Unmasked SSE and AVX exceptions ---------------------------------------------------------------
+//
+// The start's MXCSR masks every exception, and a (V)LDMXCSR's operand keeps them masked (aim,
+// mask_ldmxcsr); but an instruction before it in the block may have moved or overwritten its
+// operand. If it then unmasked one that the CPU raises (#XM, SIGFPE), the run is not compared: the
+// IR does not model #XM (refactor/37-ir.md section 5, 90-known-defects.md). Counted.
+static unsigned unmasked_runs;
+
+static int is_ldmxcsr(const Insn *in) {
+    return in->d.map == 1 && in->d.opcode == 0xae && in->d.has_modrm && in->d.modrm < 0xc0 && ((in->d.modrm >> 3) & 7) == 2;
+}
+
+// (V)LDMXCSR after the first of the block: the aim of one before it may have moved its operand (RSP,
+// RSI, RDI, its base register): where it now reads, exceptions masked too.
+static void mask_ldmxcsr(const Insn *seq, unsigned n, const Regs *start) {
+    for (unsigned j = 1; j < n; ++j) {
+        if (!is_ldmxcsr(&seq[j])) continue;
+        uint64_t ea = ea_of(&seq[j], start);
+        if (ea < DATA || ea > DATA + DATA_BYTES - 4) continue; // (not ea + 4: it may wrap)
+        uint32_t mx;
+        memcpy(&mx, data + (ea - DATA), 4);
+        mx |= 0x1f80;
+        if (mx >> 16 && !(refused_alike(mx) >> 16)) mx = (mx & 0xffff) | 1u << 31;
+        memcpy(data + (ea - DATA), &mx, 4);
+    }
+}
+
 static void print_program(void) {
     for (size_t i = 0; i < program_len; ++i) fprintf(stderr, "%02x ", program[i]);
 }
@@ -958,8 +1345,9 @@ static void print_program(void) {
 //   high byte of the tag word, FOP's bits 11..15, the reserved halves of the 32-bit FXSAVE image's
 //   pointers and its bytes 416..463 (Intel SDM vol. 1, table 10-2; AMD APM vol. 2, "FXSAVE and
 //   FXRSTOR" image), and the reserved bits of FNSTENV's 28-byte image (SDM vol. 1, figure 8-9).
-// - MXCSR_MASK in FXSAVE's image, unless this CPU's is 0xffff, the interpreter's (SDM vol. 1,
-//   11.6.6: the mask is the implementation's; AMD's with misaligned SSE mode has bit 17).
+// - MXCSR_MASK in FXSAVE's image and in the legacy region of XSAVE's and XSAVEOPT's (the same
+//   field), unless this CPU's is 0xffff, the interpreter's (SDM vol. 1, 11.6.6: the mask is the
+//   implementation's; AMD's with misaligned SSE mode has bit 17: 0x2ffff on an EPYC 9V74, Zen 4).
 typedef struct {
     int intel;      // GenuineIntel
     int fop_fdp;    // FOP and FDP as the interpreter's
@@ -975,7 +1363,7 @@ static void host_x87_init(void) {
     unsigned a, b, c, d, max;
     __cpuid(0, max, b, c, d);
     host_x87.intel = b == 0x756e6547u && d == 0x49656e69u && c == 0x6c65746eu; // "GenuineIntel"
-    host_intel = host_x87.intel;
+    host_intel = host_x87.intel && !getenv("IR_DIFF_NOT_INTEL");
     unsigned leaf7_ebx = 0;
     if (max >= 7) __cpuid_count(7, 0, a, leaf7_ebx, c, d);
     host_x87.fop_fdp = host_x87.intel && (leaf7_ebx >> 6 & 1);
@@ -988,6 +1376,7 @@ static void host_x87_init(void) {
     uint32_t mask;
     memcpy(&mask, fx + 28, 4);
     host_x87.mxcsr_mask = mask == 0xffff;
+    host_mxcsr_mask = mask ? mask : 0xffbf; // 0: the default (Intel SDM vol. 1, 11.6.6)
     // IR_DIFF_VENDOR=scramble: every field above counts as the vendor's, and the native run's are
     // scrambled (scramble_vendor_fields), which the comparison must not see.
     if (getenv("IR_DIFF_VENDOR") && !strcmp(getenv("IR_DIFF_VENDOR"), "scramble")) {
@@ -1001,12 +1390,15 @@ static void host_x87_init(void) {
 }
 
 // The images an x87 instruction stores: FXSAVE's (64-bit pointers with REX.W, else 32-bit),
-// FNSTENV's and FNSAVE's environment (28 bytes, or 14 with 66 and no REX.W).
-enum { IMAGE_NONE, IMAGE_FX64, IMAGE_FX32, IMAGE_ENV28, IMAGE_ENV14 };
+// FNSTENV's and FNSAVE's environment (28 bytes, or 14 with 66 and no REX.W); and XSAVE's and
+// XSAVEOPT's area, of which only MXCSR_MASK is the vendor's here (the x87 state XSAVE stores is
+// FNINIT's on a host that is not GenuineIntel: no x87 instruction is generated there).
+enum { IMAGE_NONE, IMAGE_FX64, IMAGE_FX32, IMAGE_ENV28, IMAGE_ENV14, IMAGE_XSAVE };
 static int stored_image(const Insn *in) {
     const X86Decoded *d = &in->d;
     if (!d->has_modrm || d->modrm >= 0xc0) return IMAGE_NONE;
     unsigned reg = d->modrm >> 3 & 7;
+    if ((in->spec->vex & V_XSAVE) && reg != 5) return IMAGE_XSAVE;
     if (d->map == 1 && d->opcode == 0xae && reg == 0) return d->ext & 8 ? IMAGE_FX64 : IMAGE_FX32;
     if (d->map == 0 && (d->opcode == 0xd9 || d->opcode == 0xdd) && reg == 6)
         return d->has_66 && !(d->ext & 8) ? IMAGE_ENV14 : IMAGE_ENV28;
@@ -1053,6 +1445,9 @@ static void ignore_vendor_fields(unsigned char *ignore, size_t room, int kind) {
             ignore_bytes(ignore, room, 20, 4, 0xff);
         }
         break;
+    case IMAGE_XSAVE:
+        if (!h->mxcsr_mask) ignore_bytes(ignore, room, 28, 4, 0xff);
+        break;
     case IMAGE_ENV14:
         if (!h->fip) ignore_bytes(ignore, room, 6, 2, 0xff);
         if (!h->fcs_fds) ignore_bytes(ignore, room, 8, 2, 0xff), ignore_bytes(ignore, room, 12, 2, 0xff);
@@ -1076,9 +1471,37 @@ static int vendor_fields_differ(void) {
     return !(h->fop_fdp && h->fcs_fds && h->fip && h->reserved && h->mxcsr_mask);
 }
 
+// XSAVE and XSAVEOPT: which components are in their initial configuration (XINUSE, the header's
+// XSTATE_BV) is the implementation's to track (Intel SDM vol. 1, 13.6): the IR has x87 and SSE
+// always in use, AVX while an upper half is not zero. Those bits of XSTATE_BV do not count.
+static void ignore_xinuse(const Insn *seq, unsigned n, const Regs *start) {
+    for (unsigned j = 0; j < n; ++j) {
+        const Insn *in = &seq[j];
+        if (!(in->spec->vex & V_XSAVE)) continue;
+        uint64_t ea = ea_of(in, start);
+        if (ea >= DATA && ea + 520 <= DATA + DATA_BYTES) memory_ignore[ea - DATA + 512] |= 7, memory_ignore_any = 1;
+    }
+}
+
+// XSAVEOPT skips a component in its initial configuration (and one not modified since the XRSTOR
+// that loaded it from there): where this CPU's XSTATE_BV or the IR's says it did not write one (each
+// tracks XINUSE its own way), its bytes do not count.
+static void ignore_xsaveopt(const Insn *in, const Regs *start, const Outcome *native, const Outcome *ir) {
+    if (!(in->spec->vex & V_XSAVE) || ((in->bytes[in->d.modrm_pos] >> 3) & 7) != 6 || native->signal || ir->signal) return;
+    uint64_t ea = ea_of(in, start);
+    if (ea < DATA || ea + 832 > DATA + DATA_BYTES) return;
+    size_t at = ea - DATA;
+    unsigned bv = native->memory[at + 512] & ir->memory[at + 512] & 7;
+    if (!(bv & 1)) memset(memory_ignore + at, 0xff, 24), memset(memory_ignore + at + 32, 0xff, 128);
+    if (!(bv & 2)) memset(memory_ignore + at + 160, 0xff, 256);
+    if (!(bv & 4)) memset(memory_ignore + at + 576, 0xff, 256);
+    memory_ignore_any = 1;
+}
+
 static void ignore_stored_images(const Insn *seq, unsigned n, const Regs *start) {
     if (memory_ignore_any) memset(memory_ignore, 0, sizeof memory_ignore);
     memory_ignore_any = memory_unlocated = 0;
+    ignore_xinuse(seq, n, start);
     if (!vendor_fields_differ()) return;
     int located = 1;
     for (unsigned j = 0; j < n; ++j) {
@@ -1170,6 +1593,29 @@ static void compare_x87(const Insn *in, const unsigned char *n, const unsigned c
 #undef XDIFF
 }
 
+// The instructions of the program, for what faulted natively.
+static Insn program_insns[5];
+
+// The instruction at rip in the program (NULL: none).
+static const Insn *insn_at(uint64_t rip) {
+    uint64_t at = CODE;
+    for (unsigned j = 0; j < program_count; ++j) {
+        if (at == rip) return &program_insns[j];
+        at += program_insns[j].len;
+    }
+    return NULL;
+}
+
+// Whether native's signal is #XM of an SSE or AVX instruction after a (V)LDMXCSR of the block
+// unmasked it ("Unmasked SSE and AVX exceptions" above).
+static int unmasked_simd(const Outcome *n) {
+    const Insn *at = n->signal == SIGFPE ? insn_at(n->rip) : NULL;
+    if (!at || (at->spec->flags & G_X87) || (n->regs.mxcsr & 0x1f80) == 0x1f80) return 0;
+    for (const Insn *p = program_insns; p < at; ++p)
+        if (is_ldmxcsr(p)) return 1;
+    return 0;
+}
+
 static int compare(const Insn *in, const Regs *start, const Outcome *n, const Outcome *v, int verbose) {
     int bad = 0;
     char what[400];
@@ -1195,10 +1641,31 @@ static int compare(const Insn *in, const Regs *start, const Outcome *n, const Ou
         if ((n->regs.rflags & m) != (v->regs.rflags & m))
             DIFF(" flags %#lx vs %#lx (from %#lx)", (unsigned long)(n->regs.rflags & m), (unsigned long)(v->regs.rflags & m),
                  (unsigned long)(start->rflags & m));
-        if (n->regs.mxcsr != v->regs.mxcsr) DIFF(" mxcsr %#x vs %#x", n->regs.mxcsr, v->regs.mxcsr);
+        // VCVTPS2PH to memory: this CPU sets MXCSR's flags of the conversion even when the store
+        // faults; the IR's instruction does nothing then (refactor/37-ir.md, "AVX").
+        const Insn *at_fault = n->signal ? insn_at(n->rip) : NULL;
+        uint32_t mx_ignore = at_fault && (at_fault->spec->vex & V_VEX) && at_fault->d.map == 3 && at_fault->d.opcode == 0x1d ? 0x3f : 0;
+        if ((n->regs.mxcsr ^ v->regs.mxcsr) & ~mx_ignore) DIFF(" mxcsr %#x vs %#x", n->regs.mxcsr, v->regs.mxcsr);
         compare_x87(in, n->regs.fx, v->regs.fx, what, sizeof what, &at, &bad);
+        // A gather that faults has gathered some of its elements first (and cleared their bits of the
+        // mask); the IR's gathers all of them or none (refactor/37-ir.md, "AVX"): its destination
+        // and mask do not count then.
+        const Insn *faulted = n->signal ? insn_at(n->rip) : NULL;
+        int gather_fault = faulted && (faulted->spec->vex & V_GATHER);
+        unsigned gather_dst = gather_fault ? ((faulted->d.modrm >> 3) & 7u) | ((faulted->d.ext & 4u) << 1) : 0;
+        unsigned gather_mask = gather_fault ? faulted->d.vvvv & 15u : 0;
+        for (int i = 0; i < 16; ++i) {
+            if (gather_fault && ((unsigned)i == gather_dst || (unsigned)i == gather_mask)) continue;
+            if (memcmp(n->regs.ymmh[i], v->regs.ymmh[i], 16)) {
+                uint64_t a[2], c[2];
+                memcpy(a, n->regs.ymmh[i], 16);
+                memcpy(c, v->regs.ymmh[i], 16);
+                DIFF(" ymmh%d %016lx%016lx vs %016lx%016lx", i, (unsigned long)a[1], (unsigned long)a[0], (unsigned long)c[1],
+                     (unsigned long)c[0]);
+            }
+        }
         for (int i = 0; i < 16; ++i)
-            if (memcmp(n->regs.xmm[i], v->regs.xmm[i], 16)) {
+            if (!(gather_fault && ((unsigned)i == gather_dst || (unsigned)i == gather_mask)) && memcmp(n->regs.xmm[i], v->regs.xmm[i], 16)) {
                 uint64_t a[2], c[2];
                 memcpy(a, n->regs.xmm[i], 16);
                 memcpy(c, v->regs.xmm[i], 16);
@@ -1222,6 +1689,29 @@ static int compare(const Insn *in, const Regs *start, const Outcome *n, const Ou
         fprintf(stderr, "%s%s\n", bad ? "MISMATCH" : "ok", what);
     }
     return bad;
+}
+
+// Whether this CPU runs the instruction in bytes rather than #UD (it may write YMM0 and nothing else).
+static sigjmp_buf probe_jump;
+static void on_probe(int sig) {
+    (void)sig;
+    siglongjmp(probe_jump, 1);
+}
+static int host_runs(const unsigned char *bytes, size_t len) {
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_probe;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGILL, &sa, &old);
+    memcpy(code, bytes, len);
+    code[len] = 0xc3; // RET
+    volatile int ran = 0;
+    if (!sigsetjmp(probe_jump, 1)) {
+        ((void (*)(void))(uintptr_t)code)();
+        ran = 1;
+    }
+    sigaction(SIGILL, &old, NULL);
+    return ran;
 }
 
 int main(void) {
@@ -1256,11 +1746,35 @@ int main(void) {
     host_x87_init();
     five_levels = host_has_five_levels();
 
-    // The guest's CPU is x86-64-v2, which the interpreter implements: what the policy forbids is
-    // what this host may run but the guest's CPU lacks.
+    // The guest's CPU is x86-64-v3-crypto, all of which the interpreter implements, where this CPU
+    // has it (else x86-64-v2, and nothing beyond it generated): what the policy forbids is what this
+    // host may run but the guest's CPU lacks.
+    {
+        unsigned a, b, c, d, b7 = 0, c7 = 0, ext_c = 0;
+        __cpuid(1, a, b, c, d);
+        unsigned c1 = c;
+        if (__get_cpuid_max(0, NULL) >= 7) __cpuid_count(7, 0, a, b7, c7, d);
+        if (__get_cpuid_max(0x80000000u, NULL) >= 0x80000001u) __cpuid(0x80000001u, a, b, ext_c, d);
+        // FMA, MOVBE, OSXSAVE, AVX, F16C, PCLMULQDQ, AES; BMI1, AVX2, BMI2; LZCNT
+        unsigned want1 = 1u << 12 | 1u << 22 | 1u << 27 | 1u << 28 | 1u << 29 | 1u << 1 | 1u << 25;
+        unsigned want7 = 1u << 3 | 1u << 5 | 1u << 8;
+        int os_avx = 0;
+        if ((c1 & want1) == want1) {
+            uint32_t lo, hi;
+            __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+            os_avx = (lo & 6) == 6;
+        }
+        host_v3 = (c1 & want1) == want1 && (b7 & want7) == want7 && (ext_c & 1u << 5) && os_avx && !getenv("IR_DIFF_V2");
+        ir_diff_avx = (unsigned char)host_v3;
+        (void)c7;
+    }
+    if (host_v3) {
+        static const unsigned char vpermq_w0[] = {0xc4, 0xe3, 0x7d, 0x00, 0xc0, 0x1b}, vpermpd_w0[] = {0xc4, 0xe3, 0x7d, 0x01, 0xc0, 0x1b};
+        host_vperm_w0 = host_runs(vpermq_w0, sizeof vpermq_w0) || host_runs(vpermpd_w0, sizeof vpermpd_w0);
+    }
     GuestCpuModel host;
-    if (guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL)) {
-        fprintf(stderr, "no x86-64-v2 model\n");
+    if (guest_cpu_model_init(&model, GUEST_X86_64, host_v3 ? GUEST_CPU_X86_64_V3_CRYPTO : GUEST_CPU_X86_64_V2, NULL, NULL)) {
+        fprintf(stderr, "no CPU model\n");
         return 1;
     }
     host = model;
@@ -1278,6 +1792,10 @@ int main(void) {
         o = *end == ',' ? end + 1 : end + strlen(end);
     }
 
+    // IR_DIFF_V3_ONLY=1: only the instructions beyond x86-64-v2 (the VEX ones, LZCNT and the rest).
+    if (!only_count && getenv("IR_DIFF_V3_ONLY"))
+        for (unsigned k = 0; k < SPEC_COUNT; ++k)
+            if (specs[k].vex) only[only_count++] = k;
     unsigned x87_first = 0, x87_count = 0;
     for (unsigned k = 0; k < SPEC_COUNT; ++k)
         if (specs[k].flags & G_X87) {
@@ -1329,6 +1847,7 @@ int main(void) {
             program_len += seq[j].len;
         }
         program_count = n;
+        memcpy(program_insns, seq, n * sizeof *seq);
         in = seq[n - 1];
         Regs start;
         memset(&start, 0, sizeof start);
@@ -1338,6 +1857,8 @@ int main(void) {
         start.mxcsr = 0x1f80 | (rn(4) == 0 ? 0x40 : 0) | (rn(4) == 0 ? 0x8000 : 0) | (rn(2) ? (uint32_t)rn(4) << 13 : 0) |
                       (rn(2) ? (uint32_t)rn(64) : 0);
         for (int r = 0; r < 16; ++r) random_xmm(start.xmm[r]);
+        if (host_v3 && rn(4))
+            for (int r = 0; r < 16; ++r) random_xmm(start.ymmh[r]);
         int any_x87 = 0;
         for (unsigned j = 0; j < n; ++j) any_x87 |= (seq[j].spec->flags & G_X87) != 0;
         program_has_x87 = any_x87;
@@ -1358,6 +1879,7 @@ int main(void) {
             ea = aim(&seq[j], &start);
             if (ea && (seq[j].spec->flags & G_X87)) x87_operand(&seq[j], ea);
         }
+        mask_ldmxcsr(seq, n, &start);
         memcpy(data_start, data, DATA_BYTES); // POPF's flags, written by aim
         ignore_stored_images(seq, n, &start);
         if (verbose > 1) {
@@ -1365,7 +1887,8 @@ int main(void) {
             fprintf(stderr, "...\n");
         }
         run_native(&start, &native);
-        run_ir(&start, &ir, &b, &interp, (int)(i % 3));
+        run_ir(&start, &ir, &b, &interp, getenv("IR_DIFF_PATH") ? atoi(getenv("IR_DIFF_PATH")) : (int)(i % 3));
+        ignore_xsaveopt(&in, &start, &native, &ir);
         if (scramble) scramble_vendor_fields(&native);
         ++run;
         ++per_spec_runs[k];
@@ -1378,6 +1901,18 @@ int main(void) {
             }
             native.signal = ir.signal, native.code = ir.code, native.addr = ir.addr;
             ++wider_faults;
+        }
+        if (xrstor_fault_order(&in, &start, &native, &ir)) {
+            native.signal = ir.signal, native.code = ir.code, native.addr = ir.addr;
+            ++xrstor_order_runs;
+        }
+        if (unmasked_simd(&native)) {
+            if (verbose) {
+                print_program();
+                fprintf(stderr, "#XM natively (MXCSR %#x): not compared\n", native.regs.mxcsr);
+            }
+            ++unmasked_runs;
+            continue;
         }
         if (compare(&in, &start, &native, &ir, verbose)) {
             if (getenv("IR_DIFF_PRINT")) {
@@ -1410,6 +1945,14 @@ int main(void) {
                     for (int j = 0; j < 16; ++j) fprintf(stderr, " %02x", data_start[ea - DATA + (unsigned)j]);
                     fprintf(stderr, "\n");
                 }
+                if (in.spec->vex & V_XSAVE && ea >= DATA && ea + 576 <= GUARD) {
+                    uint64_t h[3];
+                    uint32_t mx;
+                    memcpy(h, data_start + (ea - DATA) + 512, sizeof h);
+                    memcpy(&mx, data_start + (ea - DATA) + 24, 4);
+                    fprintf(stderr, "  xsave area at %#lx: XSTATE_BV %#lx, XCOMP_BV %#lx, %#lx, MXCSR %#x\n", (unsigned long)ea,
+                            (unsigned long)h[0], (unsigned long)h[1], (unsigned long)h[2], mx);
+                }
                 if (atoi(getenv("IR_DIFF_PRINT")) > 1) ir_print(&b, stderr);
             }
             ++mismatches;
@@ -1428,11 +1971,26 @@ int main(void) {
                wider_faults);
     printf("%u transcendental x87 instructions, %u of their results within 2^-60 but not equal\n", transcendental_runs,
            transcendental_inexact);
+    printf("the guest's CPU: %s\n", host_v3 ? "x86-64-v3-crypto (VEX, FMA, F16C, BMI, AES-NI, PCLMULQDQ, XSAVE generated)"
+                                             : "x86-64-v2 (this CPU lacks some of x86-64-v3-crypto: none of it generated)");
+    if (v3_skipped) printf("%u instructions of x86-64-v3-crypto not generated\n", v3_skipped);
     if (vendor_skipped)
         printf("not GenuineIntel: %u x87, DPPS and DPPD instructions not generated, nor a 66 prefix on near branches and MOVSXD "
                "(the interpreter's are Intel's; refactor/37-ir.md, 11.6)\n", vendor_skipped);
     if (unlocated_runs)
         printf("%u runs stored an x87 image the test could not find: their memory not compared\n", unlocated_runs);
+    if (host_mxcsr_mask != 0xffff)
+        printf("this CPU's MXCSR_MASK is %#x, the guest's 0xffff: MXCSR_MASK in XSAVE's image not compared, MXCSR's bits "
+               "beyond 0xffff that this CPU takes not generated\n",
+               host_mxcsr_mask);
+    if (host_vperm_w0)
+        printf("this CPU runs VPERMQ and VPERMPD with VEX.W0 (the interpreter's #UD, Intel's): %u not generated\n",
+               vperm_w0_skipped);
+    if (xrstor_order_runs)
+        printf("%u XRSTOR with both #PF and #GP: this CPU's #GP compared as the interpreter's #PF (the order is the "
+               "implementation's)\n",
+               xrstor_order_runs);
+    if (unmasked_runs) printf("%u runs with #XM natively that a (V)LDMXCSR unmasked: not compared\n", unmasked_runs);
     if (mismatches) ++check_failures;
     ir_interp_destroy(&interp);
     ir_block_destroy(&b);

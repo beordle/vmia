@@ -12,6 +12,122 @@
 #include "core/fs/imagefs.h"
 #include "core/task/task.h"
 
+// ---- The guest's low addresses -------------------------------------------------------------------
+//
+// The x86_64 slice's page zero is one page (tools/build_macos_cross.sh), so that a guest can have
+// its addresses below 4 GiB: a fixed-address program (0x400000, or 0x1000000 as lld links one),
+// MAP_32BIT, a snapshot's mappings. Darwin then hands out those addresses to the host too: a
+// mapping the host places without an address (mmap without one, mach_vm_allocate anywhere: not
+// malloc's, which XNU starts high) takes the lowest free range above page zero, and the guest's
+// fixed program later finds its own addresses taken. So the slice reserves them, before main
+// (a constructor, as rosetta_cpu.c's): every range of [DARWIN_X86_LOW_START, DARWIN_X86_LOW_END)
+// free then becomes a reservation (no access, tagged DARWIN_X86_LOW_TAG), which the host's later
+// placements pass over. What was there before the constructor stays the host's: vmia's own image
+// (placed by the kernel, slid by ASLR within its first 256 MiB), dyld and what they allocated; a
+// guest mapping over any of it still fails (load_image says where the host's memory is).
+//
+// A guest mapping in the window replaces the reservation (darwin_x86_low_claim, then MAP_FIXED);
+// one that goes becomes reservation again (darwin_x86_low_release), never a hole the host could take.
+enum { DARWIN_X86_LOW_TAG = VM_MEMORY_APPLICATION_SPECIFIC_1 + 7 };
+#define DARWIN_X86_LOW_START UINT64_C(0x10000)
+#define DARWIN_X86_LOW_END UINT64_C(0x100000000)
+
+// The host's region that holds `address`, or the first above it: 0 with [*start, *end) and its
+// tag, -1 when there is none.
+static int host_region(uint64_t address, uint64_t *start, uint64_t *end, unsigned *tag) {
+    mach_vm_address_t at = address;
+    mach_vm_size_t size = 0;
+    natural_t depth = 0;
+    vm_region_submap_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    if (mach_vm_region_recurse(mach_task_self(), &at, &size, &depth, (vm_region_recurse_info_t)&info, &count) !=
+            KERN_SUCCESS || !size)
+        return -1;
+    *start = at;
+    *end = at + size;
+    *tag = info.user_tag;
+    return 0;
+}
+
+static int reserve_free(uint64_t start, uint64_t end) {
+    mach_vm_address_t address = start;
+    return mach_vm_map(mach_task_self(), &address, end - start, 0, VM_FLAGS_FIXED | VM_MAKE_TAG(DARWIN_X86_LOW_TAG),
+                       MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY) == KERN_SUCCESS &&
+                   address == start
+               ? 0
+               : -1;
+}
+
+__attribute__((constructor)) static void reserve_low_addresses(void) {
+    uint64_t at = DARWIN_X86_LOW_START;
+    while (at < DARWIN_X86_LOW_END) {
+        uint64_t start, end;
+        unsigned tag;
+        int found = host_region(at, &start, &end, &tag) == 0 && start < DARWIN_X86_LOW_END;
+        uint64_t free_end = found ? start : DARWIN_X86_LOW_END;
+        if (free_end > at) (void)reserve_free(at, free_end); // a range taken meanwhile stays the host's
+        if (!found) break;
+        at = end;
+    }
+}
+
+int darwin_x86_low_claim(uint64_t start, uint64_t size) {
+    uint64_t end = start + size;
+    // First that nothing but the reservation is there, then the free ranges: a range another
+    // thread takes in between fails the second pass.
+    for (uint64_t at = start; at < end;) {
+        uint64_t region_start, region_end;
+        unsigned tag;
+        if (host_region(at, &region_start, &region_end, &tag) || region_start >= end) break;
+        if (tag != DARWIN_X86_LOW_TAG) return -LINUX_EEXIST;
+        at = region_end;
+    }
+    for (uint64_t at = start; at < end;) {
+        uint64_t region_start, region_end;
+        unsigned tag;
+        int found = host_region(at, &region_start, &region_end, &tag) == 0 && region_start < end;
+        uint64_t free_end = found ? region_start : end;
+        if (free_end > at && reserve_free(at, free_end)) {
+            if (at > start) darwin_x86_low_release(start, at - start);
+            return -LINUX_EEXIST;
+        }
+        if (!found) break;
+        if (tag != DARWIN_X86_LOW_TAG) {
+            if (region_start > start) darwin_x86_low_release(start, region_start - start);
+            return -LINUX_EEXIST;
+        }
+        at = region_end;
+    }
+    return 0;
+}
+
+void darwin_x86_low_release(uint64_t start, uint64_t size) {
+    uint64_t end = start + size;
+    uint64_t low = start > DARWIN_X86_LOW_START ? start : DARWIN_X86_LOW_START;
+    uint64_t high = end < DARWIN_X86_LOW_END ? end : DARWIN_X86_LOW_END;
+    if (low >= high) {
+        munmap((void *)(uintptr_t)start, size);
+        return;
+    }
+    if (start < low) munmap((void *)(uintptr_t)start, low - start);
+    if (end > high) munmap((void *)(uintptr_t)high, end - high);
+    // In one step, so that no other thread's placement finds the range free in between.
+    if (mmap((void *)(uintptr_t)low, high - low, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON,
+             VM_MAKE_TAG(DARWIN_X86_LOW_TAG), 0) == MAP_FAILED)
+        munmap((void *)(uintptr_t)low, high - low);
+}
+
+int darwin_x86_low_holder(uint64_t start, uint64_t size, uint64_t *holder_start, uint64_t *holder_end,
+                          unsigned *tag) {
+    uint64_t end = start + size;
+    for (uint64_t at = start; at < end;) {
+        if (host_region(at, holder_start, holder_end, tag) || *holder_start >= end) return -1;
+        if (*tag != DARWIN_X86_LOW_TAG) return 0;
+        at = *holder_end;
+    }
+    return -1;
+}
+
 static int protection(unsigned access) {
     return (access & GUEST_READ ? PROT_READ : 0) | (access & GUEST_WRITE ? PROT_WRITE : 0);
 }
@@ -106,15 +222,12 @@ static int visit_holes(const GuestMemory *memory, uint64_t start, uint64_t end, 
             if (region_start > start && region_start < next) next = region_start;
         }
         if (reserve) {
-            mach_vm_address_t address = start;
-            kern_return_t status = mach_vm_allocate(mach_task_self(), &address, next - start, VM_FLAGS_FIXED);
-            if (status != KERN_SUCCESS || address != start) {
-                if (status == KERN_SUCCESS) mach_vm_deallocate(mach_task_self(), address, next - start);
+            if (darwin_x86_low_claim(start, next - start)) {
                 *stopped = start;
                 return -LINUX_EEXIST;
             }
         } else {
-            mach_vm_deallocate(mach_task_self(), start, next - start);
+            darwin_x86_low_release(start, next - start);
         }
         start = next;
     }
@@ -174,7 +287,7 @@ static int map(const MmSpace *space, uint64_t start, uint64_t size, unsigned acc
         return error;
     }
     if (live_file && mach_vm_protect(mach_task_self(), start, size, TRUE, VM_PROT_READ) != KERN_SUCCESS) {
-        munmap(mapped, size);
+        darwin_x86_low_release(start, size);
         return -LINUX_ENOMEM;
     }
     return 0;
@@ -194,12 +307,11 @@ static int unmap(const MmSpace *space, uint64_t start, uint64_t size) {
         if (high <= start) continue;
         if (low < start) low = start;
         if (high > end) high = end;
-        if (munmap((void *)(uintptr_t)low, high - low)) return -linux_errno_from_posix(errno);
+        darwin_x86_low_release(low, high - low);
     }
     GuestRegion stack = space->memory->stack;
     if (stack.size && start <= stack.start.value && end >= stack.start.value + stack.size)
-        munmap((void *)(uintptr_t)(stack.start.value - space->memory->page_size),
-               stack.size + space->memory->page_size);
+        darwin_x86_low_release(stack.start.value - space->memory->page_size, stack.size + space->memory->page_size);
     return 0;
 }
 
@@ -291,7 +403,7 @@ void darwin_x86_memory_destroy(DarwinX86Memory *address_space) {
     if (!memory) return;
     if (memory->stack.size) {
         uint64_t guard = memory->stack.start.value - memory->page_size;
-        munmap((void *)(uintptr_t)guard, memory->stack.size + memory->page_size);
+        darwin_x86_low_release(guard, memory->stack.size + memory->page_size);
     }
     uint64_t fixed_start = address_space->fixed_start;
     uint64_t fixed_end = fixed_start + address_space->fixed_size;
@@ -302,7 +414,7 @@ void darwin_x86_memory_destroy(DarwinX86Memory *address_space) {
             if (start < fixed_start) munmap((void *)(uintptr_t)start, fixed_start - start);
             start = fixed_end;
         }
-        if (start < end) munmap((void *)(uintptr_t)start, end - start);
+        if (start < end) darwin_x86_low_release(start, end - start);
     }
     if (address_space->fixed_size)
         munmap((void *)(uintptr_t)address_space->fixed_start, address_space->fixed_size);

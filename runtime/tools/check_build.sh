@@ -10,8 +10,9 @@
 # every host (A B C D G W), vmia.wasm builds and runs its guests in Node (V) and in the browser
 # page (H), the unit tests pass (E X), the Linux worker runs its guests (L), and
 # the retired snapshot format is rejected (R). --full adds the slow checks that run guests under wine (S N M)
-# and the external conformance suites (U), and it is the level for merging into the main branch;
-# CI runs one job --all-quick and one job S N M with wine.
+# and the external conformance suites (U), and it is the level for merging into the main branch.
+# CI runs letters at once on GitHub's hosted runners (the short ones several to a job, X alone, L in
+# shards: .github/workflows/ci.yml) and the suites on the project's own (refactor/53-merge-queue.md, section 6).
 # --only picks letters.
 #
 # Every C compilation goes through a cache of objects that all runs share (tools/objects.sh:
@@ -24,7 +25,11 @@
 #    where it is installed), and core/ compiles with the host C compiler (Linux); and the capability results'
 #    tools pass their unit tests on synthetic reports (tests/results/test_results.py: collection,
 #    the regression diff, the results branch's store and tables; tests/elf-runtime/test_baseline.py;
-#    refactor/49-results.md), with python3, else A says it skipped them
+#    refactor/49-results.md), the performance matrix's records, retention and tables
+#    (tests/perf/test_matrix.py; refactor/55-perf-matrix.md), the runners' job-start hook admits what it
+#    should on synthetic events (tests/release/runner_policy.py: guard.sh), and the release notes come
+#    out of CHANGELOG.md (tests/release/test_changelog.py: tools/changelog.py; refactor/51-release.md),
+#    with python3, else A says it skipped them
 # B  core/, display/ (but its Windows display, C's), arch/aarch64/, the aarch64 engine and host/darwin/
 #    compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
@@ -45,8 +50,18 @@
 #    self-test of the reruns and the registry of known intermittent failures (tests/flaky/selftest.sh)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  read-only IR reuse (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
-#    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
-#    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
+#    Linux host); with qemu-aarch64, aarch64 guest code translated by arch/aarch64/ also runs on
+#    several emulated CPUs (zig builds it). On an AArch64 Linux host the aarch64 ones alone, its
+#    guests on this CPU and its IR against the CPU (tests/arch/aarch64/test_ir_diff.c); skipped on
+#    other machines
+# J  static analysis (tools/static_analysis.sh; refactor/55-static-analysis.md): the Clang Static
+#    Analyzer (clang --analyze, with unix.Malloc, security.insecureAPI and alpha checkers) and
+#    clang-tidy (the checks of .clang-tidy) over every unit of the Linux x86-64 worker and of the
+#    core and command line unit tests, through the shared cache of objects; fails on any finding,
+#    printing each, and on a unit that does not compile for them. runtime/third_party/ is not
+#    analysed. Skipped, saying which, without clang (CLANG, default clang-18) or clang-tidy
+#    (CLANG_TIDY, default clang-tidy-18). Not in the development level: a cold run analyses every
+#    unit (about an hour on four CPUs); the changes to C paths choose it.
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
 #    programs), tools/globals.txt says whose each of its writable globals is
 #    (tools/check_globals.sh), and gdb and lldb debug guests through --debug gdb=PORT
@@ -55,7 +70,10 @@
 #    this worker on both sides, as a Mac carries them to and from the Rosetta worker.
 #    examples/coding-agent runs checkpoint and TCP post-copy against native Python. install.sh
 #    installs that vmia from a release directory and refuses a tampered one
-#    (tests/release/installer.sh). Skipped on other machines.
+#    (tests/release/installer.sh). LINUX_TEST_SHARD=I/N runs the I-th of N shards of all that
+#    (tests/linux/shard.sh), each building the worker and the guests. On an AArch64 Linux host,
+#    the Linux AArch64 worker's guests against the native run instead (tests/linux/aarch64.sh;
+#    VMIA_TEST_ROOTFS_AARCH64 an Alpine aarch64 root). Skipped on other machines.
 # V  Test the external kernel CPU boundary (offline, no Linux image needed).
 #    vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
@@ -91,11 +109,21 @@
 #    (embed/web/cloudflare/snapshots.mjs, its unit test first), the link restores the shell in another
 #    context and natively (section 6.7). Skipped without Node, VMIA_TEST_ROOTFS, Playwright
 #    (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
-# K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
-#    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
-#    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
-#    a process with threads (LLVM 18's compiler-rt; Ubuntu: libclang-rt-18-dev); skipped without
-#    one. In --full, not the development level: it runs L's programs a second time.
+# K  the worker's sanitizers. Leak checks (tests/leak/run.sh): the Linux x86-64 worker built with
+#    LeakSanitizer runs L's guest programs, and every process it is checks its heap as it ends;
+#    fails on a leak. Then undefined behaviour checks (tests/ubsan/run.sh): the worker built with
+#    UndefinedBehaviorSanitizer runs them again; fails on any report. Needs an x86-64 Linux host,
+#    zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of a process
+#    with threads and with UBSan's runtime (LLVM 18's compiler-rt; Ubuntu: libclang-rt-18-dev);
+#    skipped without one. In --full, not the development level: it runs L's programs twice more.
+# F  fuzzing of the parsers that read what others send (tests/fuzz/run.sh; refactor/54-fuzzing.md):
+#    libFuzzer harnesses of the snapshot reader, the rootfs pack, the archive unpacker, the ELF
+#    loader and the HTTP/1.1 response reader, built with clang's AddressSanitizer and
+#    UndefinedBehaviorSanitizer, replay their seeds (made by the project's own tools) and the
+#    regression inputs, then each fuzzes FUZZ_SECONDS (default 30); fails on any finding, naming
+#    the input under OUT_DIR/F/findings. Needs FUZZ_CC (default: clang) with libFuzzer (Ubuntu:
+#    libclang-rt-18-dev) and python3; skipped without them. In --full and chosen by the parsers'
+#    paths, not the development level.
 # S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists, the shared translation tests
 #    (tools/wine_share.sh), and the Windows host layer tests (tests/windows) run under wine.
@@ -150,6 +178,8 @@
 #                pip install --target "$tmp/zigpkg" "$tmp"/whl/*.whl
 #   CC         host C compiler for checks A, E, X and L (default: cc)
 #   LEAK_CC    C compiler with LeakSanitizer for check K (default: clang)
+#   FUZZ_CC    clang with libFuzzer for check F (default: clang); FUZZ_SECONDS how long F fuzzes
+#              each harness (default 30; 0 builds and replays only)
 #   MACOS_SDK  path to a macOS SDK; when unset, checks B and G use the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
 #   IOS_SDK    path to an iOS SDK (iPhoneOS.sdk) for G's iOS worker; when unset, zig's macOS headers
@@ -173,7 +203,7 @@ set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 quick=ABCDEGHIVWXLR
-full=ABCDEGHIVWXLKSNMRU
+full=ABCDEGHIVWXLKJFSNMRU
 
 # What a changed path makes the default level check: the first pattern that matches it decides,
 # "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
@@ -182,9 +212,13 @@ full=ABCDEGHIVWXLKSNMRU
 # every build that can include it: abi/ and core/ include headers of arch/ and engine/, and every
 # build has core/, so those headers check everything.
 scenarios='
+CHANGELOG.md                        A
 *.md                                -
 runtime/refactor/*                  -
 .github/*                           A
+runtime/tools/changelog.py          A
+tests/release/test_changelog.py     A
+tests/release/runner_policy.py      A
 runtime/tools/check_workflows.sh    A
 tests/results/*                     A
 tests/elf-runtime/baseline*.py      A
@@ -287,32 +321,46 @@ tests/elf-runtime/fixtures/tcp_queued_bytes.c I
 tests/elf-runtime/fixtures/tcp_recvmmsg.c I
 tests/elf-runtime/fixtures/tcp_timestamp.c I
 tests/elf-runtime/*                 -
+tests/perf/matrix.py                A
+tests/perf/test_matrix.py           A
 tests/perf/*                        -
 tests/apps/*                        -
-runtime/cli/command.*               E
+runtime/cli/command.*               EJ
 runtime/cli/embed.*                 VH
-runtime/cli/*                       BCDGLR
+runtime/cli/*                       BCDGJLR
 runtime/tools/macos-sdk-stubs/*     BG
 runtime/tools/wine_smoke.sh         S
 runtime/tools/wine_share.sh         S
 runtime/tools/check_layout.sh       A
+runtime/tools/static_analysis.sh    J
+runtime/tools/static_analysis_known.txt J
+.clang-tidy                         J
 runtime/tools/layout_*              A
-runtime/core/snapshot/*             *M
-runtime/core/*                      *
-runtime/abi/*                       *
-runtime/arch/*.h                    *
-runtime/arch/x86_64/*               CLRVX
+runtime/core/snapshot/*             *JMF
+runtime/core/fetch/*                *JF
+runtime/core/fs/imagefs*            *JF
+runtime/core/util/archive*          *JF
+runtime/core/util/inflate*          *JF
+runtime/core/task/elf*              *JF
+runtime/core/*                      *J
+runtime/abi/*                       *J
+runtime/arch/*.h                    *J
+runtime/arch/x86_64/*               CJLRVX
+runtime/arch/ir/*                   *J
 runtime/arch/aarch64/*              BDGIX
-runtime/engine/*.h                  *
+runtime/engine/*.h                  *J
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
 runtime/host/nommu/paged_space.*    V
-runtime/engine/*                    CLR
-runtime/host/linux/leak_check.*     ALK
-runtime/host/common/offline_net.*   ABEGLRVH
-runtime/host/common/handoff.h       ABEGLRW
-runtime/host/posix/*                ABEGLR
-runtime/host/linux/*                AELR
+runtime/engine/*                    CJLR
+runtime/host/linux/leak_check.*     AJLK
+runtime/host/common/offline_net.*   ABEGJLRVH
+runtime/host/common/handoff.h       ABEGJLRW
+runtime/host/common/*               *J
+runtime/host/gles/*                 *J
+runtime/host/vulkan/*               *J
+runtime/host/posix/*                ABEGJLR
+runtime/host/linux/*                AEJLR
 runtime/host/darwin/hv_aarch64*      BGI
 runtime/host/darwin/gpu_*           BGI
 runtime/host/darwin/instance_shared.* BGI
@@ -355,11 +403,11 @@ tests/wisp/*                        V
 tests/web/*                         H
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
-runtime/worker/linux_*              LR
-runtime/tools/build_linux.sh        LR
+runtime/worker/linux_*              JLR
+runtime/tools/build_linux.sh        LRK
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
-runtime/tools/pack_rootfs.py        SMVH
+runtime/tools/pack_rootfs.py        SMVHF
 runtime/tools/trace_report.py       I
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/darwin_*             BG
@@ -377,7 +425,9 @@ tests/ios/strcmp.c                  G
 tests/ios/loops.c                   G
 runtime/tools/build_macos.sh                    BGI
 runtime/tools/build_macos_rosetta.sh      G
-runtime/display/*                   B
+runtime/display/*                   BJ
+tests/core/*.c                      EJX
+tests/core/*.h                      EJX
 tests/core/*                        EX
 tests/android/accounting.c          I
 tests/android/xtables.c             I
@@ -393,6 +443,7 @@ tests/android/cold_boot.py          I
 tests/android/boot_perf.py          I
 tests/android/test_cold_boot.py     I
 tests/android/*                     L
+tests/cli/*.c                       EJ
 tests/cli/*                         E
 tests/flaky/*                       ELXU
 tests/arch/*                        X
@@ -406,6 +457,8 @@ tests/linux/share.c                 LS
 tests/linux/known_failures.sh       LS
 tests/linux/*                       LK
 tests/leak/*                        K
+tests/ubsan/*                       K
+tests/fuzz/*                        F
 tests/net/*                         LN
 examples/coding-agent/*             L
 tests/matrix/managed_handoff.py     L
@@ -567,11 +620,17 @@ check_A() {
         return
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '  %s\n' 'tests/results, test_baseline.py: skipped (no python3)'
+        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, runner_policy.py, test_changelog.py: skipped (no python3)'
     elif ! { python3 "$runtime/../tests/results/test_results.py" &&
-             python3 "$runtime/../tests/elf-runtime/test_baseline.py"; } >"$out/A.results.log" 2>&1; then
+             python3 "$runtime/../tests/elf-runtime/test_baseline.py" &&
+             python3 "$runtime/../tests/perf/test_matrix.py"; } >"$out/A.results.log" 2>&1; then
         sed 's/^/  /' "$out/A.results.log" | tail -n 40
-        fail A "capability results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py)"
+        fail A "results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py, tests/perf/test_matrix.py)"
+        return
+    elif ! { python3 "$runtime/../tests/release/runner_policy.py" &&
+             python3 "$runtime/../tests/release/test_changelog.py"; } >"$out/A.release.log" 2>&1; then
+        sed 's/^/  /' "$out/A.release.log" | tail -n 40
+        fail A "the runners' hook or the release notes (tests/release/runner_policy.py, tests/release/test_changelog.py)"
         return
     fi
     pass A
@@ -876,14 +935,27 @@ check_W() {
 }
 
 check_X() {
-    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
-        skip X "needs an x86-64 Linux host"
-    elif CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
-        ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
-        pass X
-    else
-        fail X "translator unit tests"
-    fi
+    case $(uname -s)-$(uname -m) in
+    Linux-x86_64)
+        if CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
+            pass X
+        else
+            fail X "translator unit tests"
+        fi
+        ;;
+    Linux-aarch64)
+        # The aarch64 translator's tests, its guests on this CPU, and its IR against the CPU
+        # (tests/arch/aarch64/test_ir_diff.c); the x86-64 ones need an x86-64 host.
+        echo "    x86_64 translator tests: skipped (need an x86-64 Linux host)"
+        if ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
+            pass X
+        else
+            fail X "translator unit tests"
+        fi
+        ;;
+    *) skip X "needs an x86-64 or AArch64 Linux host" ;;
+    esac
 }
 
 # install.sh against a release directory made of L's vmia (refactor/51-release.md): the release
@@ -904,25 +976,44 @@ check_installer() {
     sh "$runtime/../tests/release/installer.sh" "$release" "$version" "${commit%)}"
 }
 
+# Check L's steps beside the guests of tests/linux/run.sh, each in one shard of LINUX_TEST_SHARD
+# (tests/linux/shard.sh) by its own key, as the guests are by their names.
+l_step() { linux_shard_has "$1"; }
+
 check_L() {
+    if [ "$(uname -s)-$(uname -m)" = Linux-aarch64 ]; then
+        check_L_aarch64
+        return
+    fi
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
-        skip L "needs an x86-64 Linux host"
-    elif need_zig L; then
+        skip L "needs an x86-64 or AArch64 Linux host"
+        return
+    fi
+    . "$runtime/../tests/linux/shard.sh"
+    if ! linux_shard_init 2>"$out/L.shard.log"; then
+        sed 's/^/    /' "$out/L.shard.log"
+        fail L "LINUX_TEST_SHARD"
+        return
+    fi
+    [ "$linux_shard_count" = 1 ] || echo "    shard $linux_shard_index of $linux_shard_count (LINUX_TEST_SHARD)"
+    if need_zig L; then
         if ! ZIG="$zig" CC="$cc" sh "$runtime/../tests/linux/run.sh" "$out/L" >"$out/L.log" 2>&1; then
             sed 's/^/    /' "$out/L.log" | tail -n 40
             fail L "Linux worker guests"
-        elif ! sh "$runtime/tools/check_globals.sh" "$out/L/obj" >>"$out/L.log" 2>&1; then
+        elif l_step globals && ! sh "$runtime/tools/check_globals.sh" "$out/L/obj" >>"$out/L.log" 2>&1; then
             grep '^check_globals' "$out/L.log" | sed 's/^/    /'
             fail L "the scope of the worker's globals (tools/globals.txt)"
-        elif ! { rm -rf "$out/L/hosts" && ZIG="$zig" sh "$runtime/../tests/migrate/hosts.sh" prepare "$out/L/hosts" &&
+        elif l_step migrate-hosts &&
+             ! { rm -rf "$out/L/hosts" && ZIG="$zig" sh "$runtime/../tests/migrate/hosts.sh" prepare "$out/L/hosts" &&
                  sh "$runtime/../tests/migrate/hosts.sh" freeze "$out/L/vmia" "$out/L/hosts" &&
                  sh "$runtime/../tests/migrate/hosts.sh" restore "$out/L/vmia" "$out/L/hosts"; } >"$out/L.hosts.log" 2>&1; then
             sed 's/^/    /' "$out/L.hosts.log" | tail -n 40
             fail L "migration between hosts, by hand (tests/migrate/hosts.sh)"
-        elif ! python3 "$runtime/../examples/coding-agent/run.py" all --vmia "$out/L/vmia" >"$out/L.agent.log" 2>&1; then
+        elif l_step coding-agent &&
+             ! python3 "$runtime/../examples/coding-agent/run.py" all --vmia "$out/L/vmia" >"$out/L.agent.log" 2>&1; then
             sed 's/^/    /' "$out/L.agent.log" | tail -n 40
             fail L "coding agent checkpoint and TCP post-copy"
-        elif ! { mkdir -p "$out/L/managed/usr/bin" &&
+        elif l_step managed-handoff && ! { mkdir -p "$out/L/managed/usr/bin" &&
                  "$zig" cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wl,-z,max-page-size=4096 \
                      "$runtime/../tests/matrix/counter.c" -o "$out/L/managed/usr/bin/counter" &&
                  python3 "$runtime/tools/pack_rootfs.py" "$out/L/managed" "$out/L/managed.pack" &&
@@ -931,9 +1022,11 @@ check_L() {
                  >"$out/L.managed.log" 2>&1; then
             tail -n 40 "$out/L.managed.log"
             fail L "managed snapshot handoff"
-        elif ! check_installer >"$out/L.installer.log" 2>&1; then
+        elif l_step installer && ! check_installer >"$out/L.installer.log" 2>&1; then
             tail -n 20 "$out/L.installer.log"
             fail L "the one-line installer, install.sh (tests/release/installer.sh)"
+        elif ! l_step vdebug; then
+            pass L
         elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
             echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L
@@ -954,6 +1047,20 @@ check_L() {
     fi
 }
 
+# Check L on a Linux AArch64 host: the Linux AArch64 worker's guests (tests/linux/aarch64.sh).
+check_L_aarch64() {
+    need_zig L || return 0
+    l_status=0
+    ZIG="$zig" sh "$runtime/../tests/linux/aarch64.sh" "$out/L" >"$out/L.log" 2>&1 || l_status=$?
+    if [ "$l_status" = 0 ]; then
+        grep -E '^(alpine|linux-aarch64)' "$out/L.log" | sed 's/^/    /' || :
+        pass L
+    else
+        sed 's/^/    /' "$out/L.log" | tail -n 40
+        fail L "Linux AArch64 worker guests"
+    fi
+}
+
 check_K() {
     leak_cc=${LEAK_CC:-clang}
     probe=$out/K.probe
@@ -964,13 +1071,50 @@ check_K() {
     elif ! "$leak_cc" -fsanitize=leak "$probe.c" -o "$probe" >/dev/null 2>&1; then
         skip K "$leak_cc has no LeakSanitizer; set LEAK_CC (clang needs its compiler-rt)"
     elif need_zig K; then
-        if ZIG="$zig" CC="$leak_cc" sh "$runtime/../tests/leak/run.sh" "$out/K" >"$out/K.log" 2>&1; then
-            pass K
-        else
+        if ! ZIG="$zig" CC="$leak_cc" sh "$runtime/../tests/leak/run.sh" "$out/K" >"$out/K.log" 2>&1; then
             sed 's/^/    /' "$out/K.log" | tail -n 40
             fail K "leaks in the Linux worker"
+        elif ! ZIG="$zig" CC="$leak_cc" sh "$runtime/../tests/ubsan/run.sh" "$out/K-ubsan" >"$out/K-ubsan.log" 2>&1; then
+            sed 's/^/    /' "$out/K-ubsan.log" | tail -n 40
+            fail K "undefined behaviour in the Linux worker"
+        else
+            pass K
         fi
     fi
+}
+
+check_J() {
+    status=0
+    sh "$runtime/tools/static_analysis.sh" "$out/J" >"$out/J.log" 2>&1 || status=$?
+    case $status in
+        0)
+            sed -n 's/^static analysis: \([0-9]* units\)/    \1/p' "$out/J.log"
+            pass J
+            ;;
+        77) skip J "$(sed -n 's/^static analysis: skipped, //p' "$out/J.log" | head -n 1)" ;;
+        1)
+            sed 's/^/    /' "$out/J.log" | head -n 80
+            fail J "static analysis findings (tools/static_analysis.sh; refactor/55-static-analysis.md)"
+            ;;
+        *)
+            sed 's/^/    /' "$out/J.log" | tail -n 40
+            fail J "static analysis did not run (tools/static_analysis.sh)"
+            ;;
+    esac
+}
+
+check_F() {
+    mkdir -p "$out/F"
+    status=0
+    FUZZ_SECONDS="${FUZZ_SECONDS:-30}" sh "$runtime/../tests/fuzz/run.sh" "$out/F" >"$out/F.log" 2>&1 || status=$?
+    case $status in
+    0) pass F ;;
+    77) skip F "$(sed -n 's/^fuzz: skipped: //p' "$out/F.log" | head -n 1)" ;;
+    *)
+        sed 's/^/    /' "$out/F.log" | tail -n 40
+        fail F "the fuzzers found something, or did not build; see $out/F.log"
+        ;;
+    esac
 }
 
 check_S() {
@@ -1800,7 +1944,8 @@ check_Q() {
 
 # The checks run in stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, K, S, N, M, U), so that the guests' timeouts do
-# not compete with the builds for the CPU, then R, which restores with M's workers, then the
+# not compete with the builds for the CPU, then R, which restores with M's workers, and the
+# fuzzers (F), which take every CPU they are given, then the
 # performance gate (P) on its own, since it measures, and last the application matrix (T). JOBS
 # bounds how many run at once (default: the CPU count; JOBS=1 runs them one after another). Each
 # check writes its report to $out/<check>.report; the
@@ -1848,12 +1993,12 @@ report_stage() {
 }
 
 started=$(now)
-run_stage A B G C D V E W X
-report_stage A B G C D V E W X
+run_stage A B G C D V E W X J
+report_stage A B G C D V E W X J
 run_stage L K S N M H
 report_stage L K S N M H
-run_stage R I Z Q
-report_stage R I Z Q
+run_stage R F I Z Q
+report_stage R F I Z Q
 run_stage P
 report_stage P
 run_stage T
