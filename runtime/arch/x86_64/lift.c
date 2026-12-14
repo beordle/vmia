@@ -1530,6 +1530,15 @@ static void compat_push(Lift *l, unsigned size, IrValue val) {
     lift_write_reg(l, X86_RSP, 4, sp);
 }
 
+// PUSH of a segment register: ESP moves by the operand's size, and the selector is a 16-bit store,
+// which leaves the upper half of a 32-bit slot as it was, as Intel's CPUs do (an AMD CPU
+// zero-extends it, as the shadow engine does for a guest of AMD's: refactor/37-ir.md, 11.6).
+static void compat_push_selector(Lift *l, unsigned size, uint16_t selector) {
+    IrValue sp = bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, size));
+    ir_store(l->b, lift_zext(l, sp, IR_I64), lift_const(l, IR_I16, selector), IR_MEM_STACK);
+    lift_write_reg(l, X86_RSP, 4, sp);
+}
+
 static IrValue compat_pop(Lift *l, unsigned size) {
     IrValue sp = lift_read_reg(l, X86_RSP, 4);
     IrValue sp64 = lift_zext(l, sp, IR_I64);
@@ -1721,11 +1730,11 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
             return;
         }
         if (d->map == 1 && (d->opcode == 0xa0 || d->opcode == 0xa8)) { // PUSH FS / PUSH GS
-            compat_push(l, v, C32(l, 0x63));
+            compat_push_selector(l, v, 0x63);
             return;
         }
         if (d->map == 0 && (d->opcode == 0x06 || d->opcode == 0x0e || d->opcode == 0x16 || d->opcode == 0x1e)) {
-            compat_push(l, v, C32(l, d->opcode == 0x0e ? 0x23 : 0x2b));
+            compat_push_selector(l, v, d->opcode == 0x0e ? 0x23 : 0x2b);
             return;
         }
         if (d->map == 0 && (d->opcode == 0x07 || d->opcode == 0x17 || d->opcode == 0x1f)) {
