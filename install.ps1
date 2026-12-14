@@ -2,6 +2,7 @@
 #
 #   irm https://play.wisp.me/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://play.wisp.me/install.ps1))) -Version v0.1.0
+#   & ([scriptblock]::Create((irm https://play.wisp.me/install.ps1))) -Restore https://play.wisp.me/s/ID
 #
 # Parameters:
 #   -Version TAG     a release tag (default: the newest release, prereleases included)
@@ -11,7 +12,12 @@
 #                    of a GitHub Release (a local directory is the release workflow's own test)
 #   -Target TARGET   windows-x86_64 or windows-aarch64 (default: this machine's)
 #   -NoPath          do not add the directory to the user's PATH
-#   -DryRun          download and check the archive, say where it would go, install nothing
+#   -Restore URL     then run `vmia restore URL` on this console (a snapshot saved by the browser
+#                    page). A vmia.exe already on PATH or in the install directory is used as it is,
+#                    when it is TAG's (-Version) or no TAG was given; otherwise one is installed
+#                    first. URL is https, or http://127.0.0.1 (tests)
+#   -DryRun          download and check the archive, say where it would go and what it would run,
+#                    install and run nothing; with -Restore, check that URL answers
 #
 # The archive must match its line in the release's SHA256SUMS.txt, or nothing is installed. Nothing
 # is sent anywhere but the downloads themselves. Windows PowerShell 5.1 and PowerShell 7 both run it.
@@ -23,6 +29,7 @@ param(
     [string]$Repo = 'beordle/vmia',
     [string]$From = '',
     [string]$Target = '',
+    [string]$Restore = '',
     [switch]$NoPath,
     [switch]$DryRun
 )
@@ -38,6 +45,13 @@ if ($Repo -notmatch '\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\z') { Fail "not a GitHub 
 if ($Version -and $Version -notmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') {
     Fail "not a release tag: $Version (one looks like v0.1.0 or v0.1.0-alpha.1)"
 }
+# The snapshot's URL: https, or the loopback address over http for a test; nothing a console reads
+# as anything but the URL.
+if ($Restore -and ($Restore -notmatch '\A(https://[^/\s]|http://127\.0\.0\.1(:[0-9]+)?/)' -or
+                   $Restore -notmatch '\A[A-Za-z0-9._~:/?#@&+,=%-]+\z')) {
+    Fail "-Restore takes an https URL: $Restore"
+}
+
 # The machine's own architecture, also from a 32-bit or emulated PowerShell.
 $arch = $env:PROCESSOR_ARCHITEW6432
 if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
@@ -61,6 +75,26 @@ try {
 function Fetch([string]$url, [string]$file) {
     if ($url -notmatch '\Ahttps://') { Fail "refusing a download that is not https: $url" }
     Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file -Headers @{ 'User-Agent' = 'vmia-install' }
+}
+
+# A vmia.exe that is already there, for -Restore: on PATH or in the install directory, and TAG's
+# when -Version names one. Its path, or nothing.
+function Find-Vmia {
+    $candidates = @()
+    $command = Get-Command vmia.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { $candidates += $command.Source }
+    $candidates += (Join-Path $InstallDir 'vmia.exe')
+    foreach ($candidate in $candidates) {
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        $line = $null
+        try { $line = & $candidate --version 2>$null | Select-Object -First 1 } catch { }
+        if ($LASTEXITCODE -ne 0 -or -not $line) { continue }
+        if (($Version -and ($line -ceq "vmia $Version" -or $line.StartsWith("vmia $Version "))) -or
+            (-not $Version -and $line.StartsWith('vmia '))) {
+            return $candidate
+        }
+    }
+    return $null
 }
 
 # Downloads, checks and installs the archive; returns the path of vmia.exe.
@@ -153,8 +187,17 @@ function Install-Vmia {
     return $vmia
 }
 
-$vmia = Install-Vmia
-if (-not $DryRun -and -not $NoPath) {
+$vmia = $null
+if ($Restore) { $vmia = Find-Vmia }
+$installed = $false
+if ($vmia) {
+    Write-Output "vmia install: using $vmia ($(& $vmia --version))"
+} else {
+    $vmia = Install-Vmia
+    $installed = -not $DryRun
+}
+
+if ($installed -and -not $NoPath) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $entries = @()
     if ($userPath) { $entries = $userPath -split ';' | Where-Object { $_ } }
@@ -165,6 +208,26 @@ if (-not $DryRun -and -not $NoPath) {
     if (($env:Path -split ';') -notcontains $InstallDir) { $env:Path = "$env:Path;$InstallDir" }
 }
 
+if ($Restore) {
+    Write-Output "vmia install: running: & '$vmia' restore $Restore"
+    if ($DryRun) {
+        # The snapshot answers: its first byte.
+        try {
+            $request = [Net.HttpWebRequest]::Create($Restore)
+            $request.AddRange(0, 0)
+            $request.UserAgent = 'vmia-install'
+            $request.GetResponse().Close()
+        } catch {
+            Fail "cannot reach ${Restore}: $($_.Exception.Message)"
+        }
+        Write-Output 'vmia install: -DryRun: the snapshot answers; nothing was run'
+        return
+    }
+    # Called directly, not through a pipeline: vmia.exe gets this console for its input and output.
+    # Its status is the caller's $LASTEXITCODE; no exit, which would close the caller's PowerShell.
+    & $vmia restore $Restore
+    return
+}
 if ($DryRun) { return }
 
 Write-Output ''

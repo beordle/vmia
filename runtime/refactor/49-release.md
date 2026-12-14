@@ -115,6 +115,21 @@ worker 上运行过（第 6 节）。
   没有的归档被拒绝且不留文件。检查 L 用 L 自己的 vmia 做一个发布目录跑 `installer.sh`；release 工作流在
   Linux runner 和 Windows runner 上对真正的归档各跑一次。
 
+### 3.1 `--restore URL`（暂缓：所有者在重新考虑分享链接）
+
+浏览器页面的保存会给出 `https://play.wisp.me/s/ID`，并显示一行命令：
+`curl -fsSL https://play.wisp.me/install.sh | sh -s -- --restore URL`，Windows 上
+`& ([scriptblock]::Create((irm https://play.wisp.me/install.ps1))) -Restore URL`。
+
+- 只收 https 地址，和测试用的 `http://127.0.0.1[:PORT]/`；字符限于 URL 的安全子集（没有引号、`;`、`$`、空白）。
+- PATH 上或安装位置已有 vmia 时直接用：给了 `--version` 时它必须是那个版本，没给时任何版本都行；否则先按第 3 节安装。
+- 运行前打印要运行的命令，然后在前台运行 `vmia restore URL`。`curl | sh` 时 shell 的标准输入是管道，所以
+  恢复的程序从 `/dev/tty` 读；Windows 上直接调用 `vmia.exe`（不经管道），控制台就是它的，用 `return` 而不是
+  `exit`，不关掉调用者的 PowerShell。
+- `--dry-run` 只取 URL 的第一个字节，确认它应答，不运行。在本机对 127.0.0.1 上的 http 服务器手工试过；
+  没有写进 `tests/release/installer.sh`，`install.ps1` 的这部分没有运行过；`vmia restore` 本身取 http(s)
+  快照的能力不在本文。
+
 ## 4. 发布工作流与 runner 的权衡
 
 `release.yml` 在 `v*` 标签（和 main 上的手动 dry run）上运行：

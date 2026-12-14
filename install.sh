@@ -3,6 +3,7 @@
 #
 #   curl -fsSL https://play.wisp.me/install.sh | sh
 #   curl -fsSL https://play.wisp.me/install.sh | sh -s -- --version v0.1.0 --prefix "$HOME/opt"
+#   curl -fsSL https://play.wisp.me/install.sh | sh -s -- --restore https://play.wisp.me/s/ID
 #
 # Options:
 #   --version TAG    a release tag (default: the newest release, prereleases included)
@@ -13,7 +14,12 @@
 #                    own test of this script)
 #   --target TARGET  the archive to install (default: this machine's: linux-x86_64,
 #                    linux-aarch64 or macos-arm64)
-#   --dry-run        download and check the archive, say where it would go, install nothing
+#   --restore URL    then run `vmia restore URL` on this terminal (a snapshot saved by the browser
+#                    page). A vmia already on PATH or in PREFIX/bin is used as it is, when it is
+#                    TAG's (--version) or no TAG was given; otherwise one is installed first.
+#                    URL is https, or http://127.0.0.1 (tests)
+#   --dry-run        download and check the archive, say where it would go and what it would run,
+#                    install and run nothing; with --restore, check that URL answers
 #
 # The archive must match its line in the release's SHA256SUMS.txt, or nothing is installed. Nothing
 # is sent anywhere but the downloads themselves. Design: runtime/refactor/49-release.md.
@@ -24,7 +30,7 @@ REPO=beordle/vmia
 
 usage() {
     printf '%s\n' 'usage: install.sh [--version TAG] [--prefix DIR] [--repo OWNER/NAME] [--from DIR|URL] [--target TARGET]' \
-        '                  [--dry-run]' \
+        '                  [--restore URL] [--dry-run]' \
         'Installs vmia from a GitHub Release into PREFIX/lib/vmia (default ~/.local), linked as PREFIX/bin/vmia.'
 }
 fail() {
@@ -36,10 +42,11 @@ version=
 prefix=${HOME:?HOME is not set}/.local
 from=
 target=
+restore=
 dry_run=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --version|--prefix|--repo|--from|--target)
+        --version|--prefix|--repo|--from|--target|--restore)
             [ "$#" -ge 2 ] || fail "$1 needs a value"
             case "$1" in
                 --version) version=$2 ;;
@@ -47,6 +54,7 @@ while [ "$#" -gt 0 ]; do
                 --repo) REPO=$2 ;;
                 --from) from=$2 ;;
                 --target) target=$2 ;;
+                --restore) restore=$2 ;;
             esac
             shift 2
             ;;
@@ -65,6 +73,15 @@ case "$version" in
     *) fail "not a release tag: $version (one looks like v0.1.0 or v0.1.0-alpha.1)" ;;
 esac
 case "$version" in *[!A-Za-z0-9._-]*) fail "not a release tag: $version" ;; esac
+# The snapshot's URL: https, or the loopback address over http for a test. No characters a shell or
+# a terminal would read as anything but the URL.
+case "$restore" in
+    '') ;;
+    *[!A-Za-z0-9._~:/?#@\&+,=%-]*) fail "not a URL this script restores: $restore" ;;
+    https://?*|http://127.0.0.1/*|http://127.0.0.1:[0-9]*/*) ;;
+    *) fail "--restore takes an https URL: $restore" ;;
+esac
+
 # This machine's archive.
 host=
 case "$(uname -s):$(uname -m)" in
@@ -102,6 +119,20 @@ fetch() {
 work=$(mktemp -d 2>/dev/null || mktemp -d -t vmia-install)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
+
+# A vmia that is already there, for --restore: on PATH or in PREFIX/bin, and TAG's when --version
+# names one. Its path, or nothing.
+present() {
+    for candidate in "$(command -v vmia 2>/dev/null || true)" "$prefix/bin/vmia"; do
+        [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+        line=$("$candidate" --version 2>/dev/null) || continue
+        case "$line" in
+            "vmia $version "*|"vmia $version") printf '%s\n' "$candidate"; return 0 ;;
+            "vmia "*) [ -z "$version" ] && { printf '%s\n' "$candidate"; return 0; } ;;
+        esac
+    done
+    return 0
+}
 
 # Downloads, checks and installs the archive; sets vmia to the command it installed.
 install_vmia() {
@@ -197,7 +228,35 @@ install_vmia() {
     fi
 }
 
-install_vmia
+vmia=
+if [ -n "$restore" ]; then vmia=$(present); fi
+if [ -n "$vmia" ]; then
+    printf 'vmia install: using %s (%s)\n' "$vmia" "$("$vmia" --version)"
+else
+    install_vmia
+fi
+
+if [ -n "$restore" ]; then
+    printf 'vmia install: running: %s restore %s\n' "$vmia" "$restore"
+    if [ "$dry_run" = 1 ]; then
+        # The snapshot answers: its first byte, through the same rules as the downloads above but
+        # the loopback test address.
+        case "$restore" in
+            http://*) curl -fsS -r 0-0 -o /dev/null "$restore" ;;
+            *) curl --proto '=https' --tlsv1.2 -fsS -r 0-0 -o /dev/null "$restore" ;;
+        esac || fail "cannot reach $restore"
+        printf '%s\n' 'vmia install: --dry-run: the snapshot answers; nothing was run'
+        exit 0
+    fi
+    # With `curl ... | sh` this shell's input is the pipe: the restored program gets the terminal.
+    status=0
+    if [ ! -t 0 ] && { : </dev/tty; } 2>/dev/null; then
+        "$vmia" restore "$restore" </dev/tty || status=$?
+    else
+        "$vmia" restore "$restore" || status=$?
+    fi
+    exit "$status"
+fi
 
 [ "$dry_run" = 0 ] || exit 0
 case ":${PATH:-}:" in
