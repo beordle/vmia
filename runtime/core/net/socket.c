@@ -5870,3 +5870,60 @@ int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op,
     guest_file_release(file);
     return result;
 }
+
+int64_t guest_socket_dns_exchange(const GuestSockets *sockets, const uint8_t nameserver_ipv4[4],
+                                  const uint8_t *query, size_t query_len,
+                                  uint8_t *reply, size_t reply_cap) {
+    if (!nameserver_ipv4 || !query || !query_len || !reply || reply_cap < 12) return -LINUX_EINVAL;
+    KernelNetEndpoint dest = {
+        .family = KERNEL_NET_INET,
+        .port = 53,
+    };
+    memcpy(dest.address, nameserver_ipv4, 4);
+    const KernelEgress *handler = egress_handler();
+    if (handler && handler->dns_query) {
+        KernelEgressDns dns = {
+            .server = dest,
+            .transport = KERNEL_EGRESS_DATAGRAM,
+            .answer = reply,
+            .capacity = reply_cap,
+            .now = kernel_clock_monotonic_ns(),
+        };
+        int verdict = handler->dns_query(handler, query, query_len, &dns);
+        if (verdict < 0) return verdict;
+        if (verdict == KERNEL_EGRESS_DNS_ANSWER) return (int64_t)dns.size;
+        if (verdict == KERNEL_EGRESS_DNS_DROP || dns.route.action == KERNEL_EGRESS_REFUSE)
+            return dns.route.error ? dns.route.error : -LINUX_EACCES;
+        if (dns.server.family == KERNEL_NET_INET) dest = dns.server;
+    } else if (handler && handler->route) {
+        KernelEgressRoute route = {0};
+        handler->route(handler, KERNEL_EGRESS_DATAGRAM, &dest, &route);
+        if (route.action == KERNEL_EGRESS_REFUSE) return route.error ? route.error : -LINUX_EACCES;
+    }
+    NativeSocket handle = 0;
+    int err = kernel_host_net.open(LINUX_AF_INET, LINUX_DGRAM, &handle);
+    if (err) return err;
+    KernelSockaddr peer = {0};
+    peer.in.family = LINUX_AF_INET;
+    peer.in.port[0] = (uint8_t)(dest.port >> 8);
+    peer.in.port[1] = (uint8_t)(dest.port & 0xff);
+    memcpy(peer.in.address, dest.address, 4);
+    if (sockets && sockets->unlock) sockets->unlock();
+    int64_t sent = kernel_host_net.send(handle, query, query_len, 0, &peer, 16);
+    int64_t got = sent < 0 ? sent : -LINUX_ETIMEDOUT;
+    if (sent >= 0) {
+        int64_t deadline = kernel_clock_monotonic_ns() + 2500000000LL;
+        for (;;) {
+            int64_t ready = kernel_host_net.poll(handle, GUEST_EVENT_IN | GUEST_EVENT_ERR);
+            if (ready > 0 && (ready & (GUEST_EVENT_IN | GUEST_EVENT_ERR))) {
+                got = kernel_host_net.receive(handle, reply, reply_cap, 0, NULL, NULL, NULL);
+                if (got != -LINUX_EAGAIN) break;
+            }
+            if (kernel_clock_monotonic_ns() >= deadline) { got = -LINUX_ETIMEDOUT; break; }
+            host_sleep(handle, GUEST_EVENT_IN | GUEST_EVENT_ERR, deadline);
+        }
+    }
+    kernel_host_net.close(handle);
+    if (sockets && sockets->lock) sockets->lock();
+    return got;
+}

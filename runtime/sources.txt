@@ -409,6 +409,7 @@ host/win32/dialer_host.c
 [arch-aarch64]
 arch/aarch64/decode.c
 arch/aarch64/shadow_emit.c
+arch/aarch64/amx.c
 arch/aarch64/insn_isa.c
 arch/aarch64/store_decode.c
 arch/aarch64/access_decode.c
@@ -437,6 +438,7 @@ abi/darwin/macho.c
 abi/darwin/cache.c
 core/gpu/gpu.c
 core/task/darwin_devices.c
+core/task/darwin_mdns.c
 core/task/darwin_program.c
 core/task/darwin_surface.c
 core/task/darwin_syscall.c

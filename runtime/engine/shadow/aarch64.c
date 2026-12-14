@@ -9,6 +9,7 @@
 #include "translation.h"
 #include "watch.h"
 #include "../../arch/aarch64/access_decode.h"
+#include "../../arch/aarch64/amx.h"
 #include "../../arch/aarch64/store_decode.h"
 #include "../../arch/aarch64/threaded.h"
 #include "core/util/debug_options.h"
@@ -153,6 +154,8 @@ const DebugOptionInfo aarch64_shadow_debug_options[] = {
      "how guest code runs: translated (the default where the host can generate code), or in the threaded "
      "tier, as on a host that cannot (refactor/32-no-jit.md); threaded-only will also adopt no "
      "translation made ahead of time (none exists yet)"},
+    {"amx-emu", NULL,
+     "emulate Apple Silicon AMX instructions in pure C instead of native hardware passthrough"},
     {NULL, NULL, NULL},
 };
 
@@ -979,6 +982,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
         .fixed_window_tail_bits = engine->host->fixed_window_bits && *engine->host->fixed_window_bits
             ? engine->host->fixed_window_tail_bits : 0,
         .darwin_syscalls = engine->host->darwin_syscalls && *engine->host->darwin_syscalls,
+        .host_amx = engine->host->host_amx && !debug_option("amx-emu"),
         .immutable = immutable, .cpu = engine->host->cpu, .isa = engine->host->isa,
         .fold_literals = engine->threaded && immutable && literal_data,
         // A shared unit's code is followed by what the engine keeps of it (AArch64UnitMeta).
@@ -1286,6 +1290,8 @@ void aarch64_shadow_thread_exit(AArch64ThreadState *state) {
     for (int kind = 0; kind < 2; ++kind) shadow_code_space_give_back(&engine->spaces, &state->spaces[kind], SPACE_MIN_CODE, 0);
     // What the instance handed out stays used: the rest of the thread's shared space is lost.
     state->shared_space = (ShadowCodeSpace){0};
+    free(state->amx);
+    state->amx = NULL;
 }
 
 // The translation of `guest_pc` the table has, found without the host's lock, for a thread that
@@ -1541,6 +1547,36 @@ uintptr_t aarch64_shadow_handle_async_signal(AArch64ThreadState *state, uint64_t
     return shadow;
 }
 
+static int amx_mem_read(void *ctx, uint64_t addr, void *dst, size_t len) {
+    const GuestMemory *mem = ctx;
+    uint64_t a = aarch64_untag_address(addr);
+    uint8_t *out = dst;
+    while (len > 0) {
+        size_t chunk = guest_memory_piece_prefix(mem, (GuestAddress){a}, len, GUEST_READ);
+        if (chunk == 0) return -1;
+        guest_memory_read(mem, a, out, chunk);
+        a += chunk;
+        out += chunk;
+        len -= chunk;
+    }
+    return 0;
+}
+
+static int amx_mem_write(void *ctx, uint64_t addr, const void *src, size_t len) {
+    const GuestMemory *mem = ctx;
+    uint64_t a = aarch64_untag_address(addr);
+    const uint8_t *in = src;
+    while (len > 0) {
+        size_t chunk = guest_memory_piece_prefix(mem, (GuestAddress){a}, len, GUEST_WRITE);
+        if (chunk == 0) return -1;
+        guest_memory_write(mem, a, in, chunk);
+        a += chunk;
+        in += chunk;
+        len -= chunk;
+    }
+    return 0;
+}
+
 uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_pc, uint64_t kind) {
     AArch64ShadowSpace *engine = state->engine;
     uint64_t pc = guest_pc + 4; // FN_TRAP_SYNC: leaving dropped what the thread named: on after the barrier
@@ -1568,6 +1604,41 @@ uintptr_t aarch64_shadow_handle_trap(AArch64ThreadState *state, uint64_t guest_p
         pc = aarch64_shadow_load_context(state, &regs);
         lock_engine(engine);
         resumes = 1;
+    } else if (kind == FN_TRAP_AMX) {
+        const GuestMemory *memory = engine->host->memory;
+        uint32_t insn = 0;
+        if (guest_memory_piece_prefix(memory, (GuestAddress){guest_pc}, sizeof(insn), GUEST_READ) != sizeof(insn)) {
+            unlock_engine(engine);
+            GuestContext regs;
+            aarch64_shadow_save_context(&regs, state, guest_pc);
+            KernelGuestFault fault = {.signal = LINUX_SIGSEGV_, .code = 1, .address = guest_pc, .precise = 1};
+            engine->host->safe_point(state, &regs, &fault);
+            pc = aarch64_shadow_load_context(state, &regs);
+            lock_engine(engine);
+            resumes = 1;
+        } else {
+            guest_memory_read(memory, guest_pc, &insn, sizeof(insn));
+            if (!state->amx) state->amx = calloc(1, sizeof(*state->amx));
+            uint64_t gpr[31];
+            memcpy(gpr, state->saved_x, sizeof(gpr));
+            gpr[18] = state->virt_x[0];
+            gpr[26] = state->virt_x[1];
+            gpr[27] = state->virt_x[2];
+            gpr[28] = state->virt_x[3];
+            int rc = state->amx ? aarch64_amx_exec(state->amx, insn, gpr, amx_mem_read, amx_mem_write, (void *)memory) : -1;
+            if (rc != 0) {
+                unlock_engine(engine);
+                GuestContext regs;
+                aarch64_shadow_save_context(&regs, state, guest_pc);
+                KernelGuestFault fault = {.signal = LINUX_SIGSEGV_, .code = 1, .address = guest_pc, .precise = 1};
+                engine->host->safe_point(state, &regs, &fault);
+                pc = aarch64_shadow_load_context(state, &regs);
+                lock_engine(engine);
+            } else {
+                pc = guest_pc + 4;
+            }
+            resumes = 1;
+        }
     } else if (kind != FN_TRAP_SYNC && gdb_rsp_active()) {
         // What would end the guest stops it for the debugger instead.
         int sig = kind == FN_TRAP_BRK ? LINUX_SIGTRAP_ : LINUX_SIGILL_;

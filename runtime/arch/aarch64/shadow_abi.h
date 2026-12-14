@@ -171,6 +171,7 @@
 #define FN_TRAP_DEBUG_STEP 7  // single-step completion trap for vdebug (GDB/LLDB RSP)
 
 #define FN_TRAP_SP_ALIGNMENT 9 // misaligned SP used as a memory base: SIGBUS, BUS_ADRALN
+#define FN_TRAP_AMX 10         // Apple Silicon AMX instruction (software-emulated when host_amx == 0)
 
 // ESR_EL1 for an AArch64 SP alignment fault: EC 0x26, IL set, ISS zero.
 #define FN_ESR_SP_ALIGNMENT 0x9a000000

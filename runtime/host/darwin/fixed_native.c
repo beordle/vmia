@@ -3515,6 +3515,7 @@ static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     engine.watch_enabled = !debug_option("shadow-unchecked");
     shadow_host.watch = engine.watch_enabled;
     shadow_host.safe_point = safe_point;
+    shadow_host.host_amx = darwin_host_probe_amx();
     // A host that cannot generate code (host_abilities.h; iOS, or macOS without allow-jit) gives
     // the engine no code to allocate, write or patch: the one place the engine learns it
     // (refactor/32-no-jit.md, section 4.1): it selects the threaded tier then.

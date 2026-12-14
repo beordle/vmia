@@ -26,7 +26,7 @@ typedef struct {
 struct Instance;
 // At most one if_msghdr2, one IPv4 and one IPv6 address message per interface.
 enum { DARWIN_IFLIST_PER_INTERFACE = 180 + 60 + 104 };
-size_t darwin_device_iflist(struct Instance *instance, int family, int index, uint8_t *out);
+size_t darwin_device_iflist(struct Instance *instance, int family, int index, int v2, uint8_t *out);
 
 // The model reported by the virtual platform and CTL_HW.HW_TARGET.
 #define DARWIN_PLATFORM_MODEL "VMIA"

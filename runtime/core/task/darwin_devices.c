@@ -861,6 +861,16 @@ typedef struct {
 
 typedef struct {
     DarwinRouteHeader header;
+    uint8_t type, type_len, physical, address_len, header_len, reserved[3];
+    uint32_t mtu, metric, baud, rx_units, rx_errors, tx_units, tx_errors, collisions, rx_bytes, tx_bytes;
+    uint8_t other[48];
+} DarwinInterfaceInfoV1;
+
+_Static_assert(sizeof(DarwinInterfaceInfoV1) == 112 && offsetof(DarwinInterfaceInfoV1, rx_bytes) == 56,
+               "Darwin if_msghdr");
+
+typedef struct {
+    DarwinRouteHeader header;
     uint32_t queue[4];
     uint8_t type, type_len, physical, address_len, header_len, reserved[3];
     uint32_t mtu, metric;
@@ -894,7 +904,7 @@ static size_t interface_address(uint8_t *out, const KernelNetInterface *device, 
     return size;
 }
 
-size_t darwin_device_iflist(struct Instance *instance, int family, int index, uint8_t *out) {
+size_t darwin_device_iflist(struct Instance *instance, int family, int index, int v2, uint8_t *out) {
     KernelNetTraffic traffic[KNET_INTERFACES];
     kernel_net_snapshot(instance, traffic, NULL, NULL);
     size_t used = 0;
@@ -903,19 +913,36 @@ size_t darwin_device_iflist(struct Instance *instance, int family, int index, ui
         if (index && index != device->index) continue;
         int loop = i == KNET_LO;
         KernelNetCount rx = kernel_net_total(traffic + i, KNET_RX), tx = kernel_net_total(traffic + i, KNET_TX);
-        DarwinInterfaceInfo info = {
-            // RTM_IFINFO2, RTA_IFP, IFF_UP | RUNNING | MULTICAST and link-specific flags.
-            .header = {sizeof(info) + 20, 5, 0x12, 0x10, loop ? 0x8049u : 0x8843u, (uint16_t)device->index, 0},
-            .type = loop ? 24 : 6, .address_len = loop ? 0 : 6, .header_len = loop ? 4 : 14,
-            .mtu = device->mtu, .baud = loop ? 0 : net_link_speed, .rx_units = rx.units, .tx_units = tx.units,
-            .rx_bytes = rx.bytes, .tx_bytes = tx.bytes,
-        };
-        memcpy(out + used, &info, sizeof(info));
-        uint8_t link[20] = {20, 18, (uint8_t)device->index, 0, info.type, 3, info.address_len, 0};
+        uint8_t if_type = loop ? 24 : 6, addr_len = loop ? 0 : 6, hdr_len = loop ? 4 : 14;
+        uint32_t if_flags = loop ? 0x8049u : 0x8843u;
+        size_t hdr_size;
+        if (v2) {
+            DarwinInterfaceInfo info = {
+                // RTM_IFINFO2, RTA_IFP, IFF_UP | RUNNING | MULTICAST and link-specific flags.
+                .header = {sizeof(info) + 20, 5, 0x12, 0x10, if_flags, (uint16_t)device->index, 0},
+                .type = if_type, .address_len = addr_len, .header_len = hdr_len,
+                .mtu = device->mtu, .baud = loop ? 0 : net_link_speed, .rx_units = rx.units, .tx_units = tx.units,
+                .rx_bytes = rx.bytes, .tx_bytes = tx.bytes,
+            };
+            memcpy(out + used, &info, sizeof(info));
+            hdr_size = sizeof(info);
+        } else {
+            DarwinInterfaceInfoV1 info = {
+                // RTM_IFINFO, RTA_IFP, IFF_UP | RUNNING | MULTICAST and link-specific flags.
+                .header = {sizeof(info) + 20, 5, 0x0e, 0x10, if_flags, (uint16_t)device->index, 0},
+                .type = if_type, .address_len = addr_len, .header_len = hdr_len,
+                .mtu = device->mtu, .baud = loop ? 0 : (uint32_t)net_link_speed,
+                .rx_units = (uint32_t)rx.units, .tx_units = (uint32_t)tx.units,
+                .rx_bytes = (uint32_t)rx.bytes, .tx_bytes = (uint32_t)tx.bytes,
+            };
+            memcpy(out + used, &info, sizeof(info));
+            hdr_size = sizeof(info);
+        }
+        uint8_t link[20] = {20, 18, (uint8_t)device->index, 0, if_type, 3, addr_len, 0};
         memcpy(link + 8, loop ? "lo0" : "en0", 3);
         if (!loop) memcpy(link + 11, net_mac_address, sizeof(net_mac_address));
-        memcpy(out + used + sizeof(info), link, sizeof(link));
-        used += info.header.size;
+        memcpy(out + used + hdr_size, link, sizeof(link));
+        used += hdr_size + sizeof(link);
         if (!family || family == 2) used += interface_address(out + used, device, 0, loop);
         if ((!family || family == 30) && device->ipv6_prefix) used += interface_address(out + used, device, 1, loop);
     }

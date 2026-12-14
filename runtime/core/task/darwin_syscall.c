@@ -6,6 +6,7 @@
 #include "abi/darwin/sandbox.h"
 #include "core/audio/dsp.h"
 #include "core/task/darwin_devices.h"
+#include "core/task/darwin_mdns.h"
 #include "core/task/darwin_surface.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/linux_errno.h"
@@ -37,18 +38,58 @@
 // VMIA descriptors and task operations as Linux.
 int darwin_abi_errno(int error) {
     switch (error) {
+    case LINUX_EDEADLK: return 11;
     case LINUX_EAGAIN: return 35;
-    case LINUX_ENOSYS: return 78;
-    case LINUX_EOPNOTSUPP: return 45;
-    case LINUX_EOVERFLOW: return 84;
-    case LINUX_ELOOP: return 62;
+    case LINUX_EINPROGRESS: return 36;
     case LINUX_EALREADY: return 37;
     case LINUX_ENOTSOCK: return 38;
-    case LINUX_ENAMETOOLONG: return 63;
-    case LINUX_ESTALE: return 70;
+    case LINUX_EDESTADDRREQ: return 39;
+    case LINUX_EMSGSIZE: return 40;
+    case LINUX_EPROTOTYPE: return 41;
+    case LINUX_ENOPROTOOPT: return 42;
+    case LINUX_EPROTONOSUPPORT: return 43;
+    case LINUX_ESOCKTNOSUPPORT: return 44;
+    case LINUX_EOPNOTSUPP: return 45;
+    case LINUX_EPFNOSUPPORT: return 46;
+    case LINUX_EAFNOSUPPORT: return 47;
+    case LINUX_EADDRINUSE: return 48;
+    case LINUX_EADDRNOTAVAIL: return 49;
+    case LINUX_ENETDOWN: return 50;
+    case LINUX_ENETUNREACH: return 51;
+    case LINUX_ENETRESET: return 52;
+    case LINUX_ECONNABORTED: return 53;
+    case LINUX_ECONNRESET: return 54;
+    case LINUX_ENOBUFS: return 55;
+    case LINUX_EISCONN: return 56;
+    case LINUX_ENOTCONN: return 57;
+    case LINUX_ESHUTDOWN: return 58;
+    case LINUX_ETOOMANYREFS: return 59;
     case LINUX_ETIMEDOUT: return 60;
-    case LINUX_EOWNERDEAD: return 105;
+    case LINUX_ECONNREFUSED: return 61;
+    case LINUX_ELOOP: return 62;
+    case LINUX_ENAMETOOLONG: return 63;
+    case LINUX_EHOSTDOWN: return 64;
+    case LINUX_EHOSTUNREACH: return 65;
+    case LINUX_ENOTEMPTY: return 66;
+    case LINUX_EUSERS: return 68;
+    case LINUX_EDQUOT: return 69;
+    case LINUX_ESTALE: return 70;
+    case LINUX_EREMOTE: return 71;
+    case LINUX_ENOLCK: return 77;
+    case LINUX_ENOSYS: return 78;
+    case LINUX_EOVERFLOW: return 84;
+    case LINUX_ECANCELED: return 89;
+    case LINUX_EIDRM: return 90;
+    case LINUX_ENOMSG: return 91;
+    case LINUX_EILSEQ: return 92;
     case LINUX_ENODATA: return 93; // ENOATTR
+    case LINUX_EBADMSG: return 94;
+    case LINUX_EMULTIHOP: return 95;
+    case LINUX_ENOLINK: return 97;
+    case LINUX_EPROTO: return 100;
+    case LINUX_ETIME: return 101;
+    case LINUX_ENOTRECOVERABLE: return 104;
+    case LINUX_EOWNERDEAD: return 105;
     default: return error > 0 && error <= LINUX_ERANGE ? error : 5;
     }
 }
@@ -12408,14 +12449,25 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     } else {
         if (!count || count > DARWIN_CTL_MAXNAME) return -LINUX_EINVAL;
         if (guest_copy_in(memory, args[0], mib, count * sizeof(*mib))) return -LINUX_EFAULT;
-        // CTL_NET, PF_ROUTE, 0, family, NET_RT_IFLIST2, ifindex
-        if (count == 6 && mib[0] == 4 && mib[1] == 17 && !mib[2] && mib[4] == 6) {
+        // CTL_NET, PF_ROUTE, 0, family, NET_RT_IFLIST(3) | NET_RT_IFLIST2(6), ifindex
+        if (count == 6 && mib[0] == 4 && mib[1] == 17 && !mib[2] && (mib[4] == 3 || mib[4] == 6)) {
             if (args[4]) return -LINUX_EPERM;
-            int access = kernel_ptable_darwin_sandbox_sysctl(table, task->process->pid, "net.route", 0);
-            if (access) return access;
+            char route_name[64] = "net.routetable";
+            size_t pos = 14;
+            for (int k = 2; k < 6 && pos + 13 < sizeof(route_name); ++k) {
+                route_name[pos++] = '.';
+                unsigned v = (unsigned)mib[k];
+                char digits[12];
+                size_t dn = 0;
+                do { digits[dn++] = (char)('0' + (v % 10)); v /= 10; } while (v);
+                while (dn) route_name[pos++] = digits[--dn];
+            }
+            route_name[pos] = '\0';
+            int access = kernel_ptable_darwin_sandbox_sysctl(table, task->process->pid, route_name, 0);
+            if (access) return access > 0 ? -LINUX_EPERM : access;
             if (!args[3]) return -LINUX_EFAULT;
             uint8_t list[KNET_INTERFACES * DARWIN_IFLIST_PER_INTERFACE];
-            size_t length = darwin_device_iflist(task->process->instance, mib[3], mib[5], list);
+            size_t length = darwin_device_iflist(task->process->instance, mib[3], mib[5], mib[4] == 6, list);
             size_t capacity = length;
             if (args[2] && guest_copy_in(memory, args[3], &capacity, sizeof(capacity))) return -LINUX_EFAULT;
             size_t used = capacity < length ? capacity : length;
@@ -13337,6 +13389,18 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             ret = kernel_darwin_linux_syscall(task, &call).value;
         }
         darwin_mach_unmap(task, (uint64_t)scratch, 4096);
+        if ((number == 98 || number == 409) && (ret == -LINUX_ENOENT || ret == -LINUX_ECONNREFUSED) &&
+            addr_len > 2 && buf[0] == 1 && buf[1] == 0) {
+            char upath[128];
+            size_t ulen = addr_len - 2;
+            if (ulen >= sizeof(upath)) ulen = sizeof(upath) - 1;
+            memcpy(upath, buf + 2, ulen);
+            upath[ulen] = '\0';
+            if (!strcmp(upath, "/var/run/mDNSResponder") || !strcmp(upath, "/private/var/run/mDNSResponder")) {
+                int merr = darwin_mdns_connect(task, (int)args[0]);
+                if (!merr) ret = 0;
+            }
+        }
         return (unix_dgram_noblock && ret == -LINUX_EAGAIN) ? -LINUX_ENOBUFS : ret;
     }
     case 30: case 404: case 31: case 32: case 29: case 403: { // accept[_nocancel], getpeername, getsockname, recvfrom[_nocancel]
@@ -13393,6 +13457,7 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             .flags = (uint32_t)darwin_sock_flags(dm.flags),
         };
         int64_t ret = 0;
+        uint32_t orig_dcontrollen = dm.controllen;
         if (is_send && dm.name && dm.namelen >= 2 && dm.namelen <= 256) {
             uint8_t sbuf[256];
             if (guest_copy_in(memory, dm.name, sbuf, dm.namelen)) ret = -LINUX_EFAULT;
@@ -13400,6 +13465,48 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             if (!ret) {
                 lm.name = (uint64_t)scratch + 64;
                 if (guest_copy_out(memory, lm.name, sbuf, dm.namelen)) ret = -LINUX_EFAULT;
+            }
+        }
+        // Translate Darwin 12-byte cmsghdr (4-byte aligned, SOL_SOCKET=0xffff) <-> Linux 16-byte cmsghdr (8-byte aligned, SOL_SOCKET=1).
+        if (!ret && dm.control && dm.controllen) {
+            if (is_send) {
+                if (dm.controllen > 1024) ret = -LINUX_EINVAL;
+                else {
+                    uint8_t dctrl[1024], lctrl[1536];
+                    if (guest_copy_in(memory, dm.control, dctrl, dm.controllen)) ret = -LINUX_EFAULT;
+                    else {
+                        size_t doff = 0, loff = 0;
+                        while (doff + 12 <= dm.controllen) {
+                            uint32_t dlen = 0; int32_t dlevel = 0, dtype = 0;
+                            memcpy(&dlen, dctrl + doff, 4);
+                            memcpy(&dlevel, dctrl + doff + 4, 4);
+                            memcpy(&dtype, dctrl + doff + 8, 4);
+                            if (dlen < 12 || doff + dlen > dm.controllen) { ret = -LINUX_EINVAL; break; }
+                            size_t payload = dlen - 12;
+                            size_t lrec = (16 + payload + 7) & ~(size_t)7;
+                            if (loff + lrec > sizeof(lctrl)) { ret = -LINUX_EINVAL; break; }
+                            memset(lctrl + loff, 0, lrec);
+                            uint64_t llen = 16 + payload;
+                            int32_t llevel = dlevel == 0xffff ? 1 : dlevel;
+                            memcpy(lctrl + loff, &llen, 8);
+                            memcpy(lctrl + loff + 8, &llevel, 4);
+                            memcpy(lctrl + loff + 12, &dtype, 4);
+                            if (payload) memcpy(lctrl + loff + 16, dctrl + doff + 12, payload);
+                            loff += lrec;
+                            doff += (dlen + 3) & ~(size_t)3;
+                        }
+                        if (!ret) {
+                            lm.control = (uint64_t)scratch + 512;
+                            lm.controllen = loff;
+                            if (loff && guest_copy_out(memory, lm.control, lctrl, loff)) ret = -LINUX_EFAULT;
+                        }
+                    }
+                }
+            } else {
+                lm.control = (uint64_t)scratch + 512;
+                size_t lcap = (size_t)dm.controllen + 256;
+                if (lcap > 1536) lcap = 1536;
+                lm.controllen = lcap;
             }
         }
         if (!ret && guest_copy_out(memory, (uint64_t)scratch, &lm, sizeof(lm))) ret = -LINUX_EFAULT;
@@ -13410,10 +13517,42 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             ret = kernel_darwin_linux_syscall(task, &call).value;
             if (!is_send && ret >= 0 && !guest_copy_in(memory, (uint64_t)scratch, &lm, sizeof(lm))) {
                 dm.namelen = lm.namelen;
-                dm.controllen = (uint32_t)lm.controllen;
                 dm.flags = 0;
                 if (lm.flags & 0x0020) dm.flags |= 0x0010; // MSG_TRUNC
                 if (lm.flags & 0x0008) dm.flags |= 0x0020; // MSG_CTRUNC
+                if (dm.control && orig_dcontrollen && lm.controllen) {
+                    size_t lgot = lm.controllen > 1536 ? 1536 : (size_t)lm.controllen;
+                    uint8_t lctrl[1536], dctrl[1536];
+                    size_t loff = 0, doff = 0;
+                    if (!guest_copy_in(memory, lm.control, lctrl, lgot)) {
+                        while (loff + 16 <= lgot) {
+                            uint64_t llen = 0; int32_t llevel = 0, ltype = 0;
+                            memcpy(&llen, lctrl + loff, 8);
+                            memcpy(&llevel, lctrl + loff + 8, 4);
+                            memcpy(&ltype, lctrl + loff + 12, 4);
+                            if (llen < 16 || loff + llen > lgot) break;
+                            size_t payload = (size_t)llen - 16;
+                            size_t drec = (12 + payload + 3) & ~(size_t)3;
+                            if (doff + drec > orig_dcontrollen || doff + drec > sizeof(dctrl)) {
+                                dm.flags |= 0x0020; // MSG_CTRUNC
+                                break;
+                            }
+                            memset(dctrl + doff, 0, drec);
+                            uint32_t dlen = (uint32_t)(12 + payload);
+                            int32_t dlevel = llevel == 1 ? 0xffff : llevel;
+                            memcpy(dctrl + doff, &dlen, 4);
+                            memcpy(dctrl + doff + 4, &dlevel, 4);
+                            memcpy(dctrl + doff + 8, &ltype, 4);
+                            if (payload) memcpy(dctrl + doff + 12, lctrl + loff + 16, payload);
+                            doff += drec;
+                            loff += ((size_t)llen + 7) & ~(size_t)7;
+                        }
+                        if (doff) (void)guest_copy_out(memory, dm.control, dctrl, doff);
+                    }
+                    dm.controllen = (uint32_t)doff;
+                } else {
+                    dm.controllen = 0;
+                }
                 if (dm.name && dm.namelen >= 2 && dm.namelen <= 256) {
                     uint8_t sbuf[256];
                     if (!guest_copy_in(memory, dm.name, sbuf, dm.namelen)) {
@@ -13938,12 +14077,53 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         if (!result.value) result.value = guest_fd_close_user((task->process->files ? task->process->files->table : NULL), (int)args[0], &guard);
         break;
     }
-    case 443: // guarded_kqueue_np
-        call = (GuestSyscall){.number = 20, .args = {0x80000 /* O_CLOEXEC */}};
+    case 443: { // guarded_kqueue_np
+        uint64_t guard = 0;
+        unsigned guard_flags = (unsigned)args[1];
+        if (!args[0] || !guard_flags || (guard_flags & ~GUEST_FD_GUARD_ALL)) {
+            result.value = -LINUX_EINVAL;
+            break;
+        }
+        result.value = guest_copy_in(memory, args[0], &guard, sizeof(guard));
+        if (result.value) break;
+        if (!guard) { result.value = -LINUX_EINVAL; break; }
+        GuestSyscall kq = {.number = 20, .args = {0x80000 /* O_CLOEXEC */}};
+        result = kernel_darwin_linux_syscall(task, &kq);
+        if (result.value >= 0) {
+            GuestFdTable *table = task->process->files ? task->process->files->table : NULL;
+            int gerr = guest_fd_change_guard(table, (int)result.value, 0, 0, 0, 1, guard, guard_flags, 0, NULL);
+            if (gerr) {
+                guest_fd_close(table, (int)result.value);
+                result.value = gerr;
+            }
+        }
         break;
-    case 444: // change_fdguard_np
-        result.value = guest_fd_file((task->process->files ? task->process->files->table : NULL), (int)args[0]) ? 0 : -LINUX_EBADF;
+    }
+    case 444: { // change_fdguard_np(fd, guard, guardflags, nguard, nguardflags, fdflagsp)
+        GuestFdTable *table = task->process->files ? task->process->files->table : NULL;
+        uint64_t old_guard = 0, new_guard = 0;
+        int fdflags = 0;
+        int has_old = args[1] != 0, has_new = args[3] != 0, has_fdflags = args[5] != 0;
+        if (has_old && guest_copy_in(memory, args[1], &old_guard, sizeof(old_guard))) {
+            result.value = -LINUX_EFAULT;
+            break;
+        }
+        if (has_new && guest_copy_in(memory, args[3], &new_guard, sizeof(new_guard))) {
+            result.value = -LINUX_EFAULT;
+            break;
+        }
+        if (has_fdflags && guest_copy_in(memory, args[5], &fdflags, sizeof(fdflags))) {
+            result.value = -LINUX_EFAULT;
+            break;
+        }
+        result.value = guest_fd_change_guard(table, (int)args[0],
+                                             has_old, old_guard, (unsigned)args[2],
+                                             has_new, new_guard, (unsigned)args[4],
+                                             has_fdflags, has_fdflags ? &fdflags : NULL);
+        if (!result.value && has_fdflags && guest_copy_out(memory, args[5], &fdflags, sizeof(fdflags)))
+            result.value = -LINUX_EFAULT;
         break;
+    }
     case 485: case 486: case 487: { // guarded_write_np, guarded_pwrite_np, guarded_writev_np
         uint64_t guard;
         result.value = guest_copy_in(memory, args[1], &guard, sizeof(guard));

@@ -532,9 +532,14 @@ enum {
 unsigned guest_file_guard_flags(const GuestFileDescription *file);
 uint64_t guest_file_guard(const GuestFileDescription *file);
 void guest_file_set_guard(GuestFileDescription *file, uint64_t guard, unsigned flags);
+int guest_fd_change_guard(GuestFdTable *table, int fd,
+                          int has_old, uint64_t old_guard, unsigned old_flags,
+                          int has_new, uint64_t new_guard, unsigned new_flags,
+                          int has_fdflags, int *fdflags);
 int guest_file_nosigpipe(const GuestFileDescription *file);
 void guest_file_set_nosigpipe(GuestFileDescription *file, int enabled);
 int guest_fd_add_guarded(GuestFdTable *table, GuestFdResource resource, uint64_t guard, unsigned guard_flags);
+int guest_fd_replace(GuestFdTable *table, int fd, GuestFdResource resource);
 int guest_fd_dup(GuestFdTable *table, int fd, int first, unsigned flags);
 int guest_fd_dup_exact(GuestFdTable *table, int fd, int target, unsigned flags);
 

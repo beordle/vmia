@@ -123,4 +123,11 @@ typedef enum {
 
 int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op, const uint64_t args[6]);
 
+// Exchange one DNS UDP query with an IPv4 nameserver through the active egress policy and host
+// network primitives (works identically on macOS, Linux, Windows, and WebAssembly).
+// Returns reply length >= 0, or a negative Linux errno.
+int64_t guest_socket_dns_exchange(const GuestSockets *sockets, const uint8_t nameserver_ipv4[4],
+                                  const uint8_t *query, size_t query_len,
+                                  uint8_t *reply, size_t reply_cap);
+
 #endif

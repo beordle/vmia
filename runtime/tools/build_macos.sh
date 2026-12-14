@@ -31,6 +31,7 @@ cocoa_obj="$build_dir/display_cocoa.o"
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c $cocoa_src -o "$cocoa_obj"
 gpu_metal_obj="$build_dir/gpu_metal.o"
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c "$(runtime_sources "$source_dir" darwin-metal)" -o "$gpu_metal_obj"
+rm -f "$build_dir/vmia" "$bundle/Contents/MacOS/ELFRuntimeWorker"
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
 xcrun clang -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" "$gpu_metal_obj" \
     -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security \
