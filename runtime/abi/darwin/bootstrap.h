@@ -6,9 +6,12 @@
 #include <stddef.h>
 
 enum {
+    DARWIN_BOOTSTRAP_REGISTER = 0x400000cc,
+    DARWIN_BOOTSTRAP_REGISTER2 = 0x400000cd,
     DARWIN_BOOTSTRAP_CHECK_IN = 0x400000ce,
     DARWIN_BOOTSTRAP_LOOKUP = 0x400000cf,
     DARWIN_BOOTSTRAP_XPC_LOOKUP = 0x40000324,
+    DARWIN_BOOTSTRAP_XPC_CHECK_IN = 0x40000325,
     DARWIN_BOOTSTRAP_MESSAGE_MAX = 512,
     DARWIN_BOOTSTRAP_NOT_PRIVILEGED = 1100,
     DARWIN_BOOTSTRAP_UNKNOWN_SERVICE = 1102,
@@ -18,6 +21,9 @@ enum {
 size_t darwin_bootstrap_check_in_reply(void *message, uint32_t local, uint32_t sequence, uint32_t port);
 int darwin_bootstrap_request(const void *message, size_t size, uint32_t bootstrap,
                              const char **name, uint32_t *user);
+int darwin_bootstrap_register_request(const void *message, size_t size, uint32_t bootstrap,
+                                      const char **name, uint32_t *service_port);
+size_t darwin_bootstrap_register_reply(void *message, uint32_t local, uint32_t sequence, int status);
 size_t darwin_bootstrap_lookup_reply(void *message, uint32_t local, uint32_t sequence,
                                      uint32_t pid, uint32_t version, uint32_t service, int status);
 

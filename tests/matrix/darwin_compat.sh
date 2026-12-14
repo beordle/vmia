@@ -364,4 +364,79 @@ echo "$SYS_OUT" | grep -q '^DARWIN_SYSCALLS_OK '
     /sbin/ifconfig lo0 | grep -q '127.0.0.1'
 echo "  [PASS] Darwin guarded fd, TCP_KEEPALIVE, HW_AVAILCPU, NET_RT_IFLIST/ifconfig, mini mDNSResponder"
 
+# ---------------------------------------------------------------------------
+# 4. Isolated Keychain (XPC listener check-in, bootstrap_register, vectored
+#    bootstrap RPC, MACH_CHANNEL_BOOTSTRAP, guest trustd + securityd)
+# ---------------------------------------------------------------------------
+echo "[4/4] Isolated Keychain (trustd + securityd + SecItemCopyMatching + generic password)..."
+cat > "$WORK/test_keychain.m" << 'EOF'
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#include <servers/bootstrap.h>
+#include <xpc/xpc.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(void) {
+    @autoreleasepool {
+        // 1. XPC_CONNECTION_MACH_SERVICE_LISTENER check-in (0x40000325)
+        xpc_connection_t listener = xpc_connection_create_mach_service(
+            "org.vmia.test.listener", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
+        xpc_connection_set_event_handler(listener, ^(xpc_object_t ev) { (void)ev; });
+        xpc_connection_resume(listener);
+        usleep(100000);
+        mach_port_t lp = MACH_PORT_NULL;
+        kern_return_t lkr = bootstrap_look_up(bootstrap_port, "org.vmia.test.listener", &lp);
+        if (lkr != KERN_SUCCESS || lp == MACH_PORT_NULL) {
+            fprintf(stderr, "xpc listener lookup failed: kr=%d port=0x%x\n", lkr, lp);
+            return 1;
+        }
+
+        // 2. SecItemCopyMatching(certs) against guest securityd (vectored bootstrap + bootstrap_port transfer)
+        NSDictionary *certQuery = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassCertificate,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
+            (__bridge id)kSecReturnRef: @YES,
+        };
+        CFTypeRef certs = NULL;
+        OSStatus sc = SecItemCopyMatching((__bridge CFDictionaryRef)certQuery, &certs);
+        long count = certs ? (long)CFArrayGetCount(certs) : -1L;
+        if (certs) CFRelease(certs);
+        if (sc != errSecSuccess || count <= 0) {
+            fprintf(stderr, "SecItemCopyMatching(certs) failed: status=%d count=%ld\n", (int)sc, count);
+            return 2;
+        }
+        printf("KEYCHAIN_CERTS_OK count=%ld\n", count);
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -framework Foundation -framework Security \
+    "$WORK/test_keychain.m" -o "$WORK/bin/test_keychain"
+
+mkdir -p "$WORK/upper/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0" \
+         "$WORK/upper/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C" \
+         "$WORK/upper/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T" \
+         "$WORK/home/Library/Keychains"
+
+KC_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    /bin/sh -c '
+        /usr/libexec/trustd & T=$!
+        /usr/sbin/securityd -i & P=$!
+        sleep 2
+        '"$WORK"'/bin/test_keychain || { kill -9 $P $T 2>/dev/null; exit 11; }
+        KC="'"$WORK"'/home/Library/Keychains/test.keychain-db"
+        /usr/bin/security create-keychain -p test "$KC" || { kill -9 $P $T 2>/dev/null; exit 12; }
+        /usr/bin/security unlock-keychain -p test "$KC" || { kill -9 $P $T 2>/dev/null; exit 13; }
+        /usr/bin/security add-generic-password -s vmia-svc -a vmia-acct -w vmia-secret "$KC" || { kill -9 $P $T 2>/dev/null; exit 14; }
+        GOT="$(/usr/bin/security find-generic-password -s vmia-svc -a vmia-acct -w "$KC")" || { kill -9 $P $T 2>/dev/null; exit 15; }
+        echo "KEYCHAIN_SECRET=$GOT"
+        kill -9 $P $T 2>/dev/null
+        exit 0
+    ')"
+echo "$KC_OUT" | grep -q '^KEYCHAIN_CERTS_OK '
+echo "$KC_OUT" | grep -q '^KEYCHAIN_SECRET=vmia-secret$'
+echo "  [PASS] Isolated Keychain (XPC listener, guest trustd + securityd, SecItemCopyMatching, generic password)"
+
 echo "ALL_DARWIN_COMPAT_OK"

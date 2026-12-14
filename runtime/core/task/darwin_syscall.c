@@ -1982,8 +1982,9 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
     KernelDarwinEntitlements entitlements;
     int names = operation == CS_OPS_IDENTITY || operation == CS_OPS_TEAMID;
     result = kernel_ptable_darwin_signature(table, observer, pid, version, NULL, &entitlements,
-                                            names || operation == CS_OPS_CDHASH ? KERNEL_DARWIN_SIGNING_METADATA
-                                                                                : KERNEL_DARWIN_SIGNING_BLOBS);
+                                            names || operation == CS_OPS_CDHASH || operation == CS_OPS_PIDOFFSET
+                                                ? KERNEL_DARWIN_SIGNING_METADATA
+                                                : KERNEL_DARWIN_SIGNING_BLOBS);
     if (operation == CS_OPS_CDHASH) {
         if (result) return result;
         if (!entitlements.has_cdhash) return -LINUX_ENOEXEC;
@@ -2159,6 +2160,7 @@ enum {
     MACH_MOVE_RECEIVE = 16, MACH_MOVE_SEND = 17, MACH_MOVE_SEND_ONCE = 18,
     MACH_COPY_SEND = 19, MACH_MAKE_SEND = 20, MACH_MAKE_SEND_ONCE = 21,
     MACH_MESSAGE_MAX = 64 * 1024, MACH_CHANNEL_DESCRIPTORS = KERNEL_CHANNEL_OBJECTS,
+    MACH_CHANNEL_BOOTSTRAP = 249, // private descriptor type for a sent bootstrap port right
     MACH_CHANNEL_TASK_SELF = 250, // distinguish direct self transfers from name-only rights
     MACH_CHANNEL_TASK_ID_TOKEN = 251, // private descriptor type for a task identity token
     MACH_CHANNEL_IOKIT = 252, // private descriptor type for a sent IOKit service/accelerator port (payload = iokit_object)
@@ -3461,6 +3463,14 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
             memcpy(at, &descriptor, sizeof(descriptor));
             continue;
         }
+        if (descriptor.type == MACH_CHANNEL_BOOTSTRAP && descriptor.disposition == MACH_MOVE_SEND) {
+            ++state->bootstrap_refs;
+            imported[imports++] = DARWIN_BOOTSTRAP;
+            descriptor.name = DARWIN_BOOTSTRAP;
+            descriptor.type = 0;
+            memcpy(at, &descriptor, sizeof(descriptor));
+            continue;
+        }
         if ((descriptor.type == MACH_CHANNEL_TASK_SELF || descriptor.type == MACH_CHANNEL_TASK_NAME ||
              descriptor.type == MACH_CHANNEL_TASK_ID_TOKEN ||
              descriptor.type == MACH_CHANNEL_AUDIT_SESSION) &&
@@ -3979,6 +3989,16 @@ static int darwin_mach_copyin_channel(KernelTask *task, DarwinPort *destination,
                                 descriptor.disposition != MACH_MOVE_SEND && descriptor.disposition != MACH_MAKE_SEND))
             return MACH_SEND_INVALID_RIGHT;
         descriptor.pad = 0;
+        if (!moving_receive && !send_once && descriptor.name == DARWIN_BOOTSTRAP && state->bootstrap_refs) {
+            if (descriptor.disposition == MACH_MAKE_SEND) return MACH_SEND_INVALID_RIGHT;
+            descriptor.type = MACH_CHANNEL_BOOTSTRAP;
+            descriptor.name = 0;
+            descriptor.disposition = MACH_MOVE_SEND;
+            descriptor.reserved = 0;
+            descriptor.pad = 0;
+            memcpy(at, &descriptor, sizeof(descriptor));
+            continue;
+        }
         if (!moving_receive && !send_once && ((descriptor.name == DARWIN_AUDIT_SESSION && state->audit_refs) ||
             (descriptor.name && descriptor.name != UINT32_MAX &&
              darwin_port(state, descriptor.name) &&
@@ -6029,30 +6049,66 @@ static int darwin_bootstrap_error(KernelTask *task, const DarwinHost *darwin, ui
     return kernel_darwin_receive_message(task, darwin, reply, address, capacity, options, &size);
 }
 
-static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint64_t address,
+static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
+                               uint64_t send_address, uint64_t receive_address,
                                DarwinPort *reply, uint32_t sent, uint32_t capacity, uint32_t options) {
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
     unsigned char message[DARWIN_BOOTSTRAP_MESSAGE_MAX];
     if (sent > sizeof(message)) return DARWIN_KERN_INVALID_ARGUMENT;
-    if (guest_copy_in(memory, address, message, sent)) return DARWIN_KERN_INVALID_ADDRESS;
+    if (guest_copy_in(memory, send_address, message, sent)) return DARWIN_KERN_INVALID_ADDRESS;
+    DarwinMachHeader request;
+    memcpy(&request, message, sizeof(request));
+    if (request.id == DARWIN_BOOTSTRAP_REGISTER || request.id == DARWIN_BOOTSTRAP_REGISTER2) {
+        const char *rname = NULL;
+        uint32_t reg_port = 0;
+        if (!darwin_bootstrap_register_request(message, sent, DARWIN_BOOTSTRAP, &rname, &reg_port))
+            return darwin_bootstrap_error(task, darwin, receive_address, reply, capacity, options,
+                                          DARWIN_BOOTSTRAP_UNKNOWN_SERVICE);
+        KernelProcessTable *rtable = kernel_cred_table(task->process);
+        uint32_t rpid = (uint32_t)kernel_getpid(task);
+        int rdec = kernel_ptable_check_darwin_sandbox(rtable, task->process->pid, (int32_t)rpid, -1,
+                                                      DARWIN_SANDBOX_MACH_REGISTER,
+                                                      DARWIN_SANDBOX_NAME_GLOBAL, rname, NULL);
+        if (rdec && rdec != -LINUX_ENOSYS)
+            return darwin_bootstrap_error(task, darwin, receive_address, reply, capacity, options,
+                                          DARWIN_BOOTSTRAP_NOT_PRIVILEGED);
+        Instance *rinst = task->process->instance;
+        KernelChannels *rchan = rinst ? rinst->channels : NULL;
+        DarwinPort *rport = darwin_port(state, reg_port);
+        if (!rchan || !rname[0] || !rport || rport->kind != DARWIN_PORT_RECEIVE || !rport->send_refs)
+            return darwin_bootstrap_error(task, darwin, receive_address, reply, capacity, options,
+                                          DARWIN_BOOTSTRAP_UNKNOWN_SERVICE);
+        int rerr = darwin_mach_export(task, rport);
+        if (!rerr) rerr = kernel_channel_bind(rchan, rport->channel, rname);
+        int bstatus = 0;
+        if (rerr == -LINUX_EEXIST) bstatus = DARWIN_BOOTSTRAP_SERVICE_ACTIVE;
+        else if (rerr < 0) bstatus = DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
+        size_t rsize = darwin_bootstrap_register_reply(message, reply->name, reply->sequence, bstatus);
+        if (capacity < rsize) return MACH_RECEIVE_TOO_LARGE;
+        if (guest_copy_out(memory, receive_address, message, rsize)) return MACH_RECEIVE_INVALID_DATA;
+        ++reply->sequence;
+        return 0;
+    }
     const char *name;
     uint32_t user;
     if (!darwin_bootstrap_request(message, sent, DARWIN_BOOTSTRAP, &name, &user))
-        return darwin_bootstrap_error(task, darwin, address, reply, capacity, options,
+        return darwin_bootstrap_error(task, darwin, receive_address, reply, capacity, options,
                                       DARWIN_BOOTSTRAP_UNKNOWN_SERVICE);
 
     KernelProcessTable *table = kernel_cred_table(task->process);
     uint32_t pid = (uint32_t)kernel_getpid(task);
-    DarwinMachHeader request;
-    memcpy(&request, message, sizeof(request));
-    int check_in = request.id == DARWIN_BOOTSTRAP_CHECK_IN;
-    int decision = kernel_ptable_check_darwin_sandbox(table, task->process->pid, (int32_t)pid, -1,
-                                                     check_in ? DARWIN_SANDBOX_MACH_REGISTER : DARWIN_SANDBOX_MACH_LOOKUP,
-                                                     DARWIN_SANDBOX_NAME_GLOBAL, name, NULL);
-    if (decision && decision != -LINUX_ENOSYS)
-        return darwin_bootstrap_error(task, darwin, address, reply, capacity, options,
-                                      DARWIN_BOOTSTRAP_NOT_PRIVILEGED);
+    int check_in = request.id == DARWIN_BOOTSTRAP_CHECK_IN || request.id == DARWIN_BOOTSTRAP_XPC_CHECK_IN;
+    // On macOS, launchd allows bootstrap_check_in for a daemon's own service without
+    // requiring mach-register in its sandbox profile (e.g. com.apple.securityd.sb).
+    if (!check_in) {
+        int decision = kernel_ptable_check_darwin_sandbox(table, task->process->pid, (int32_t)pid, -1,
+                                                          DARWIN_SANDBOX_MACH_LOOKUP,
+                                                          DARWIN_SANDBOX_NAME_GLOBAL, name, NULL);
+        if (decision && decision != -LINUX_ENOSYS)
+            return darwin_bootstrap_error(task, darwin, receive_address, reply, capacity, options,
+                                          DARWIN_BOOTSTRAP_NOT_PRIVILEGED);
+    }
     Instance *instance = task->process->instance;
     KernelChannels *channels = instance ? instance->channels : NULL;
     if (check_in) {
@@ -6065,7 +6121,7 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
         if (!error) {
             size_t size = darwin_bootstrap_check_in_reply(message, reply->name, reply->sequence, right);
             if (capacity < size) error = MACH_RECEIVE_TOO_LARGE;
-            else if (guest_copy_out(memory, address, message, size)) error = MACH_RECEIVE_INVALID_DATA;
+            else if (guest_copy_out(memory, receive_address, message, size)) error = MACH_RECEIVE_INVALID_DATA;
         }
         if (!error) {
             ++reply->sequence;
@@ -6074,11 +6130,13 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
         darwin_mach_clear(state, darwin, port);
         *port = (DarwinPort){0};
         if (error == -LINUX_EEXIST)
-            return darwin_bootstrap_error(task, darwin, address, reply, capacity, options,
+            return darwin_bootstrap_error(task, darwin, receive_address, reply, capacity, options,
                                           DARWIN_BOOTSTRAP_SERVICE_ACTIVE);
         return error < 0 ? DARWIN_KERN_NO_SPACE : error;
     }
-    uint32_t channel = channels && request.id == DARWIN_BOOTSTRAP_LOOKUP ? kernel_channel_lookup(channels, name) : 0;
+    uint32_t channel = channels && (request.id == DARWIN_BOOTSTRAP_LOOKUP ||
+                                    request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP)
+                           ? kernel_channel_lookup(channels, name) : 0;
     if (channel) {
         state->channels = channels;
         state->memory_instance = instance;
@@ -6086,7 +6144,7 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
         if (!right) return DARWIN_KERN_NO_SPACE;
         uint32_t version = darwin_process_version(table, task->process->pid);
         size_t size = darwin_bootstrap_lookup_reply(message, reply->name, reply->sequence, pid, version, right, 0);
-        if (capacity < size || guest_copy_out(memory, address, message, size)) {
+        if (capacity < size || guest_copy_out(memory, receive_address, message, size)) {
             DarwinPort *port = darwin_port(state, right);
             --port->send_refs;
             darwin_mach_forget_unreferenced(state, port);
@@ -6107,14 +6165,14 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
         endpoint = 0;
         status = DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
     }
-    if (status) return darwin_bootstrap_error(task, darwin, address, reply, capacity, options, status);
+    if (status) return darwin_bootstrap_error(task, darwin, receive_address, reply, capacity, options, status);
     DarwinPort *port = darwin_import_service(state, darwin, service_flags, endpoint);
     if (!port) return DARWIN_KERN_NO_SPACE;
     uint32_t version = darwin_process_version(table, task->process->pid);
     size_t size = darwin_bootstrap_lookup_reply(message, reply->name, reply->sequence, pid, version,
                                                port->name, 0);
     int result = capacity < size ? 0x10004004 : // MACH_RCV_TOO_LARGE
-                 guest_copy_out(memory, address, message, size) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
+                 guest_copy_out(memory, receive_address, message, size) ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_SUCCESS;
     if (!result) ++reply->sequence;
     darwin_finish_import(port, darwin, result);
     return result;
@@ -10772,10 +10830,11 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
     }
     if ((args[1] & 3) != 3 || !reply || reply->kind != DARWIN_PORT_RECEIVE || local != receive)
         return DARWIN_KERN_NOT_SUPPORTED;
-    if (destination == DARWIN_BOOTSTRAP && state->bootstrap_refs && !vector) {
+    if (destination == DARWIN_BOOTSTRAP && state->bootstrap_refs) {
         if (((id == DARWIN_BOOTSTRAP_LOOKUP || id == DARWIN_BOOTSTRAP_CHECK_IN) && (uint32_t)args[5] == 1) ||
-            (id == DARWIN_BOOTSTRAP_XPC_LOOKUP && !(uint32_t)args[5]))
-            return darwin_bootstrap_rpc(task, darwin, args[0], reply, sent, capacity, options);
+            ((id == DARWIN_BOOTSTRAP_REGISTER || id == DARWIN_BOOTSTRAP_REGISTER2) && (uint32_t)args[5] == 2) ||
+            ((id == DARWIN_BOOTSTRAP_XPC_LOOKUP || id == DARWIN_BOOTSTRAP_XPC_CHECK_IN) && !(uint32_t)args[5]))
+            return darwin_bootstrap_rpc(task, darwin, send_address, receive_address, reply, sent, capacity, options);
         if (id == 708 && sent == sizeof(DarwinMachHeader) && capacity >= sizeof(DarwinMachPortReply)) {
             // iOS Simulator launchd_sim bootstrap check-in (MIG 708 -> 808):
             // return a fresh receive right so launchd_sim can register it as its simulator bootstrap port.
@@ -10789,7 +10848,7 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
                 .port = sim_port, .disposition = MACH_MOVE_RECEIVE,
                 .trailer_size = 8,
             };
-            if (guest_copy_out(memory, args[0], &response, sizeof(response))) {
+            if (guest_copy_out(memory, receive_address, &response, sizeof(response))) {
                 DarwinPort *p = darwin_port(state, sim_port);
                 if (p) *p = (DarwinPort){0};
                 return DARWIN_KERN_INVALID_ADDRESS;
@@ -10797,7 +10856,7 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
             return DARWIN_KERN_SUCCESS;
         }
         if ((id & 0xf0000000u) == 0x40000000u)
-            return darwin_bootstrap_error(task, darwin, args[0], reply, capacity, options,
+            return darwin_bootstrap_error(task, darwin, receive_address, reply, capacity, options,
                                           DARWIN_BOOTSTRAP_UNKNOWN_SERVICE);
     }
     if (server && server->kind == DARWIN_PORT_SERVICE && server->send_refs && send_address == receive_address)
