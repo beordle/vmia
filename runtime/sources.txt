@@ -56,7 +56,7 @@ target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
 target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 softfloat3 abi shadow-common test-support
 # tests/arch/aarch64/test_*.c: the translator, and the IR with its AArch64 front end, which
 # test_ir_diff.c runs against the CPU on an AArch64 host.
-target arch-aarch64-tests: arch-aarch64 ir ir-aarch64 ir-emit-aarch64 abi shadow-common shadow-aarch64-aot test-support
+target arch-aarch64-tests: arch-aarch64 ir ir-aarch64 ir-emit-aarch64 wasm-jit-aarch64 abi shadow-common shadow-aarch64-aot test-support
 # tests/arch/aarch64/guest_*.c: the translator and the threaded tier, on an aarch64 CPU.
 target arch-aarch64-guest-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-aarch64-aot test-support
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
@@ -471,6 +471,10 @@ arch/ir/wasm.c
 
 [ir-emit-aarch64]
 arch/ir/emit_aarch64.c
+
+[wasm-jit-aarch64]
+engine/wasm_jit/module.c
+engine/wasm_jit/emit_aarch64.c
 
 # The x86-64 front end of the IR: the guest's state, the lifter and what SSE and the x87 compute.
 [ir-x86_64]

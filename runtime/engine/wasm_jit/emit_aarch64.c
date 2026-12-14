@@ -1,0 +1,1382 @@
+#include "wasm_jit.h"
+
+#include "arch/emit/aarch64_asm.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Fixed callee-saved registers inside every JIT-compiled WASM function:
+//   x19 : WasmJitInstance *inst
+//   x20 : uint8_t *mem           (cached inst->mem)
+//   x21 : uint64_t mem_size      (cached inst->mem_size)
+//   x22 : uint64_t *locals       (base of this function's locals on inst->stack)
+//   x23 : uint64_t *vsp          (virtual operand stack pointer, grows upward by 8)
+//   x24 : uint64_t *args_res     (caller's args_and_results buffer)
+enum {
+    R_INST = 19,
+    R_MEM = 20,
+    R_MSZ = 21,
+    R_LOC = 22,
+    R_VSP = 23,
+    R_ARGS = 24,
+};
+
+// ---- C runtime helpers (invoked via BLR for rare/complex ops) -------------------------------
+
+static int helper_call_func(WasmJitInstance *inst, uint32_t func_idx, uint64_t *args_res) {
+    return wasm_jit_call(inst, func_idx, args_res);
+}
+
+static int helper_call_indirect(WasmJitInstance *inst, uint32_t type_idx, uint32_t elem_idx, uint64_t *args_res) {
+    if (elem_idx >= inst->table_len) {
+        inst->last_trap = WASM_TRAP_CALL_INDIRECT_OOB;
+        return WASM_TRAP_CALL_INDIRECT_OOB;
+    }
+    uint32_t fidx = inst->table[elem_idx];
+    if (fidx == UINT32_MAX || fidx >= inst->total_funcs) {
+        inst->last_trap = WASM_TRAP_CALL_INDIRECT_NULL;
+        return WASM_TRAP_CALL_INDIRECT_NULL;
+    }
+    // Check type equality (structural comparison of param/result signatures)
+    const WasmFuncType *want = &inst->module->types[type_idx];
+    const WasmFuncType *got = &inst->module->types[inst->fn_type_indices[fidx]];
+    if (want->param_count != got->param_count || want->result_count != got->result_count ||
+        (want->param_count && memcmp(want->params, got->params, want->param_count) != 0) ||
+        (want->result_count && memcmp(want->results, got->results, want->result_count) != 0)) {
+        inst->last_trap = WASM_TRAP_CALL_INDIRECT_TYPE;
+        return WASM_TRAP_CALL_INDIRECT_TYPE;
+    }
+    return wasm_jit_call(inst, fidx, args_res);
+}
+
+static uint64_t helper_popcnt32(uint64_t v) { return (uint64_t)__builtin_popcount((uint32_t)v); }
+static uint64_t helper_popcnt64(uint64_t v) { return (uint64_t)__builtin_popcountll(v); }
+
+static uint64_t helper_mem_grow(WasmJitInstance *inst, uint32_t delta) {
+    return (uint64_t)wasm_jit_memory_grow(inst, delta);
+}
+
+static int helper_mem_copy(WasmJitInstance *inst, uint32_t dst, uint32_t src, uint32_t len) {
+    if ((uint64_t)dst + (uint64_t)len > inst->mem_size || (uint64_t)src + (uint64_t)len > inst->mem_size) {
+        inst->last_trap = WASM_TRAP_MEM_OOB;
+        return WASM_TRAP_MEM_OOB;
+    }
+    if (len > 0) memmove(inst->mem + dst, inst->mem + src, len);
+    return 0;
+}
+
+static int helper_mem_fill(WasmJitInstance *inst, uint32_t dst, uint32_t val, uint32_t len) {
+    if ((uint64_t)dst + (uint64_t)len > inst->mem_size) {
+        inst->last_trap = WASM_TRAP_MEM_OOB;
+        return WASM_TRAP_MEM_OOB;
+    }
+    if (len > 0) memset(inst->mem + dst, (int)(val & 0xffu), len);
+    return 0;
+}
+
+static uint64_t helper_fp_unop(uint32_t op, uint64_t a) {
+    if (op >= 0x8d && op <= 0x90) { // f32 ceil/floor/trunc/nearest
+        float f;
+        uint32_t w = (uint32_t)a;
+        memcpy(&f, &w, 4);
+        if (op == 0x8d) f = ceilf(f);
+        else if (op == 0x8e) f = floorf(f);
+        else if (op == 0x8f) f = truncf(f);
+        else f = nearbyintf(f);
+        memcpy(&w, &f, 4);
+        return w;
+    }
+    double d;
+    memcpy(&d, &a, 8);
+    if (op == 0x9b) d = ceil(d);
+    else if (op == 0x9c) d = floor(d);
+    else if (op == 0x9d) d = trunc(d);
+    else d = nearbyint(d);
+    uint64_t r;
+    memcpy(&r, &d, 8);
+    return r;
+}
+
+static uint64_t helper_fp_binop(uint32_t op, uint64_t a, uint64_t b) {
+    if (op == 0x96 || op == 0x97 || op == 0x98) { // f32 min/max/copysign
+        uint32_t wa = (uint32_t)a, wb = (uint32_t)b, wr;
+        float fa, fb, fr;
+        memcpy(&fa, &wa, 4);
+        memcpy(&fb, &wb, 4);
+        if (op == 0x98) fr = copysignf(fa, fb);
+        else if (isnan(fa) || isnan(fb)) fr = NAN;
+        else if (op == 0x96) fr = (fa == 0.0f && fb == 0.0f) ? (signbit(fa) ? fa : fb) : (fa < fb ? fa : fb);
+        else fr = (fa == 0.0f && fb == 0.0f) ? (signbit(fa) ? fb : fa) : (fa > fb ? fa : fb);
+        memcpy(&wr, &fr, 4);
+        return wr;
+    }
+    double da, db, dr;
+    memcpy(&da, &a, 8);
+    memcpy(&db, &b, 8);
+    if (op == 0xa6) dr = copysign(da, db);
+    else if (isnan(da) || isnan(db)) dr = (double)NAN;
+    else if (op == 0xa4) dr = (da == 0.0 && db == 0.0) ? (signbit(da) ? da : db) : (da < db ? da : db);
+    else dr = (da == 0.0 && db == 0.0) ? (signbit(da) ? db : da) : (da > db ? da : db);
+    uint64_t r;
+    memcpy(&r, &dr, 8);
+    return r;
+}
+
+static uint64_t helper_trunc_sat(uint32_t subop, uint64_t bits) {
+    double d;
+    if (subop == 0 || subop == 1 || subop == 4 || subop == 5) {
+        uint32_t w = (uint32_t)bits;
+        float f;
+        memcpy(&f, &w, 4);
+        d = (double)f;
+    } else {
+        memcpy(&d, &bits, 8);
+    }
+    if (isnan(d)) return 0;
+    switch (subop) {
+    case 0: case 2: // i32.trunc_sat_f32/f64_s
+        if (d >= 2147483648.0) return 0x7fffffffu;
+        if (d <= -2147483648.0) return 0x80000000u;
+        return (uint32_t)(int32_t)d;
+    case 1: case 3: // i32.trunc_sat_f32/f64_u
+        if (d >= 4294967296.0) return 0xffffffffu;
+        if (d <= 0.0) return 0;
+        return (uint32_t)d;
+    case 4: case 6: // i64.trunc_sat_f32/f64_s
+        if (d >= 9223372036854775808.0) return (uint64_t)INT64_MAX;
+        if (d <= -9223372036854775808.0) return UINT64_C(1) << 63;
+        return (uint64_t)(int64_t)d;
+    default: // i64.trunc_sat_f32/f64_u
+        if (d >= 18446744073709551616.0) return UINT64_MAX;
+        if (d <= 0.0) return 0;
+        return (uint64_t)d;
+    }
+}
+
+// ---- Bytecode reader ------------------------------------------------------------------------
+
+typedef struct {
+    const uint8_t *p;
+    const uint8_t *end;
+} Bc;
+
+static int bc_u8(Bc *r, uint8_t *out) {
+    if (r->p >= r->end) return -1;
+    *out = *r->p++;
+    return 0;
+}
+
+static int bc_u32(Bc *r, uint32_t *out) {
+    uint32_t v = 0;
+    unsigned shift = 0;
+    for (int i = 0; i < 5; ++i) {
+        uint8_t b;
+        if (bc_u8(r, &b) != 0) return -1;
+        v |= (uint32_t)(b & 0x7fu) << shift;
+        if (!(b & 0x80u)) {
+            *out = v;
+            return 0;
+        }
+        shift += 7;
+    }
+    return -1;
+}
+
+static int bc_i32(Bc *r, int32_t *out) {
+    uint32_t v = 0;
+    unsigned shift = 0;
+    uint8_t b = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (bc_u8(r, &b) != 0) return -1;
+        v |= (uint32_t)(b & 0x7fu) << shift;
+        shift += 7;
+        if (!(b & 0x80u)) {
+            if (shift < 32 && (b & 0x40u)) v |= (~0u << shift);
+            *out = (int32_t)v;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int bc_i64(Bc *r, int64_t *out) {
+    uint64_t v = 0;
+    unsigned shift = 0;
+    uint8_t b = 0;
+    for (int i = 0; i < 10; ++i) {
+        if (bc_u8(r, &b) != 0) return -1;
+        v |= (uint64_t)(b & 0x7fu) << shift;
+        shift += 7;
+        if (!(b & 0x80u)) {
+            if (shift < 64 && (b & 0x40u)) v |= (~UINT64_C(0) << shift);
+            *out = (int64_t)v;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+// ---- Control stack & compiler state ---------------------------------------------------------
+
+typedef enum { CTRL_FUNC = 0, CTRL_BLOCK, CTRL_LOOP, CTRL_IF } CtrlKind;
+
+typedef struct {
+    CtrlKind kind;
+    uint32_t param_arity;
+    uint32_t result_arity;
+    uint32_t base_depth; // operand stack depth at block entry (excluding params)
+    size_t start_pos;
+    A64Fixup else_fx;
+    int has_else;
+    int unreachable;
+    A64Fixup *end_fxs;
+    size_t end_len;
+    size_t end_cap;
+} CtrlFrame;
+
+typedef struct {
+    const WasmJitModule *mod;
+    A64Buf *b;
+    uint32_t nlocals;
+    uint32_t result_count;
+    uint32_t depth; // current operand stack depth above locals
+
+    CtrlFrame *ctrl;
+    size_t ctrl_len;
+    size_t ctrl_cap;
+
+    A64Fixup *ret_fxs;
+    size_t ret_len;
+    size_t ret_cap;
+
+    A64Fixup *trap_fxs;
+    size_t trap_len;
+    size_t trap_cap;
+
+    int err;
+} FnComp;
+
+static void fx_push(A64Fixup **arr, size_t *len, size_t *cap, A64Fixup fx, int *err) {
+    if (*err) return;
+    if (*len == *cap) {
+        size_t nc = *cap ? *cap * 2 : 16;
+        A64Fixup *p = (A64Fixup *)realloc(*arr, nc * sizeof(*p));
+        if (!p) {
+            *err = 1;
+            return;
+        }
+        *arr = p;
+        *cap = nc;
+    }
+    (*arr)[(*len)++] = fx;
+}
+
+static CtrlFrame *ctrl_push(FnComp *fc, CtrlKind kind, uint32_t pa, uint32_t ra) {
+    if (fc->ctrl_len == fc->ctrl_cap) {
+        size_t nc = fc->ctrl_cap ? fc->ctrl_cap * 2 : 32;
+        CtrlFrame *p = (CtrlFrame *)realloc(fc->ctrl, nc * sizeof(*p));
+        if (!p) {
+            fc->err = 1;
+            return NULL;
+        }
+        fc->ctrl = p;
+        fc->ctrl_cap = nc;
+    }
+    CtrlFrame *f = &fc->ctrl[fc->ctrl_len++];
+    memset(f, 0, sizeof(*f));
+    f->kind = kind;
+    f->param_arity = pa;
+    f->result_arity = ra;
+    f->base_depth = fc->depth >= pa ? fc->depth - pa : 0;
+    f->start_pos = a64_pos(fc->b);
+    return f;
+}
+
+// ---- Low-level emitter macros ---------------------------------------------------------------
+
+static void emit_push(FnComp *fc, unsigned reg) {
+    a64_str_uimm(fc->b, 3, reg, R_VSP, 0);
+    a64_add_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
+    fc->depth++;
+}
+
+static void emit_pop(FnComp *fc, unsigned reg) {
+    a64_sub_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
+    a64_ldr_uimm(fc->b, 3, reg, R_VSP, 0);
+    if (fc->depth > 0) fc->depth--;
+}
+
+static void emit_set_vsp_depth(FnComp *fc, uint32_t target_depth) {
+    uint64_t byte_off = (uint64_t)(fc->nlocals + target_depth) * 8u;
+    if (byte_off <= 0xfffu) {
+        a64_add_imm(fc->b, 1, R_VSP, R_LOC, (uint32_t)byte_off, 0);
+    } else {
+        a64_mov_imm64(fc->b, 16, byte_off);
+        a64_add_reg(fc->b, 1, R_VSP, R_LOC, 16);
+    }
+}
+
+static void emit_reload_mem(FnComp *fc) {
+    a64_ldr_uimm(fc->b, 3, R_MEM, R_INST, (uint32_t)offsetof(WasmJitInstance, mem));
+    a64_ldr_uimm(fc->b, 3, R_MSZ, R_INST, (uint32_t)offsetof(WasmJitInstance, mem_size));
+}
+
+static void emit_trap(FnComp *fc, WasmTrap trap) {
+    a64_mov_imm32(fc->b, 0, (uint32_t)trap);
+    a64_str_uimm(fc->b, 2, 0, R_INST, (uint32_t)offsetof(WasmJitInstance, last_trap));
+    fx_push(&fc->trap_fxs, &fc->trap_len, &fc->trap_cap, a64_b_placeholder(fc->b), &fc->err);
+}
+
+static void emit_branch_to(FnComp *fc, uint32_t rel_depth) {
+    if (rel_depth >= fc->ctrl_len) {
+        fc->err = 1;
+        return;
+    }
+    CtrlFrame *t = &fc->ctrl[fc->ctrl_len - 1 - rel_depth];
+    uint32_t arity = (t->kind == CTRL_LOOP) ? t->param_arity : t->result_arity;
+    if (arity == 1) {
+        // Pop top value into x9 without mutating compile-time depth (caller resets depth if unconditional)
+        a64_sub_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
+        a64_ldr_uimm(fc->b, 3, 9, R_VSP, 0);
+        emit_set_vsp_depth(fc, t->base_depth);
+        a64_str_uimm(fc->b, 3, 9, R_VSP, 0);
+        a64_add_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
+    } else if (arity == 0) {
+        emit_set_vsp_depth(fc, t->base_depth);
+    } else {
+        // Multi-value unwind: copy `arity` slots down to base_depth
+        uint64_t bytes = (uint64_t)arity * 8u;
+        a64_mov_imm64(fc->b, 15, bytes);
+        a64_sub_reg(fc->b, 1, 14, R_VSP, 15); // src = R_VSP - arity*8
+        emit_set_vsp_depth(fc, t->base_depth);
+        for (uint32_t k = 0; k < arity; ++k) {
+            a64_ldr_uimm(fc->b, 3, 9, 14, k * 8u);
+            a64_str_uimm(fc->b, 3, 9, R_VSP, 0);
+            a64_add_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
+        }
+    }
+
+    if (t->kind == CTRL_LOOP) {
+        a64_b_to(fc->b, t->start_pos);
+    } else if (t->kind == CTRL_FUNC) {
+        fx_push(&fc->ret_fxs, &fc->ret_len, &fc->ret_cap, a64_b_placeholder(fc->b), &fc->err);
+    } else {
+        fx_push(&t->end_fxs, &t->end_len, &t->end_cap, a64_b_placeholder(fc->b), &fc->err);
+    }
+}
+
+static void emit_mem_ea_check(FnComp *fc, uint32_t offset, uint32_t width) {
+    // Pops i32 base addr -> computes 64-bit ea in x9; traps WASM_TRAP_MEM_OOB if ea + width > R_MSZ.
+    emit_pop(fc, 9);
+    a64_uxtw(fc->b, 9, 9);
+    if (offset > 0) {
+        if (offset <= 0xfffu) {
+            a64_add_imm(fc->b, 1, 9, 9, offset, 0);
+        } else {
+            a64_mov_imm64(fc->b, 10, offset);
+            a64_add_reg(fc->b, 1, 9, 9, 10);
+        }
+    }
+    a64_add_imm(fc->b, 1, 10, 9, width, 0); // x9 <= 2^33 so no 64-bit overflow possible
+    a64_cmp_reg(fc->b, 1, 10, R_MSZ);
+    A64Fixup ok_fx = a64_b_cond_placeholder(fc->b, A64_LS);
+    emit_trap(fc, WASM_TRAP_MEM_OOB);
+    a64_patch_fixup(fc->b, ok_fx, a64_pos(fc->b));
+}
+
+static int parse_block_type(const WasmJitModule *mod, Bc *r, uint32_t *pa, uint32_t *ra) {
+    if (r->p >= r->end) return -1;
+    uint8_t b = *r->p;
+    if (b == 0x40) {
+        r->p++;
+        *pa = 0;
+        *ra = 0;
+        return 0;
+    }
+    if (b == 0x7f || b == 0x7e || b == 0x7d || b == 0x7c) {
+        r->p++;
+        *pa = 0;
+        *ra = 1;
+        return 0;
+    }
+    int32_t tidx;
+    if (bc_i32(r, &tidx) != 0 || tidx < 0 || (uint32_t)tidx >= mod->type_count) return -1;
+    *pa = mod->types[tidx].param_count;
+    *ra = mod->types[tidx].result_count;
+    return 0;
+}
+
+static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *b) {
+    const WasmFuncDef *fdef = &mod->funcs[def_idx];
+    const WasmFuncType *ftype = &mod->types[fdef->type_idx];
+    Bc r = {fdef->body, fdef->body + fdef->body_len};
+
+    // Parse local declarations
+    uint32_t decl_groups;
+    if (bc_u32(&r, &decl_groups) != 0) return -1;
+    uint32_t extra_locals = 0;
+    for (uint32_t g = 0; g < decl_groups; ++g) {
+        uint32_t cnt;
+        uint8_t vt;
+        if (bc_u32(&r, &cnt) != 0 || bc_u8(&r, &vt) != 0) return -1;
+        if (cnt > 65536 || extra_locals > 65536 - cnt) return -1;
+        extra_locals += cnt;
+    }
+    uint32_t nlocals = ftype->param_count + extra_locals;
+
+    FnComp fc;
+    memset(&fc, 0, sizeof(fc));
+    fc.mod = mod;
+    fc.b = b;
+    fc.nlocals = nlocals;
+    fc.result_count = ftype->result_count;
+
+    // Prologue: save FP, LR, x19..x24
+    a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -64);
+    a64_mov_sp(b, A64_FP, A64_SP);
+    a64_stp(b, R_INST, R_MEM, A64_SP, 16);
+    a64_stp(b, R_MSZ, R_LOC, A64_SP, 32);
+    a64_stp(b, R_VSP, R_ARGS, A64_SP, 48);
+
+    a64_mov_reg(b, 1, R_INST, 0);
+    a64_mov_reg(b, 1, R_ARGS, 1);
+    emit_reload_mem(&fc);
+
+    // Allocate frame on inst->stack: R_LOC = inst->sp; R_VSP = R_LOC + nlocals * 8
+    a64_ldr_uimm(b, 3, R_LOC, R_INST, (uint32_t)offsetof(WasmJitInstance, sp));
+    emit_set_vsp_depth(&fc, 0);
+    // Guard against stack overflow (reserve 512 slots headroom)
+    a64_ldr_uimm(b, 3, 9, R_INST, (uint32_t)offsetof(WasmJitInstance, stack_end));
+    a64_mov_imm64(b, 10, 512u * 8u);
+    a64_add_reg(b, 1, 10, R_VSP, 10);
+    a64_cmp_reg(b, 1, 10, 9);
+    A64Fixup stk_ok = a64_b_cond_placeholder(b, A64_LS);
+    emit_trap(&fc, WASM_TRAP_STACK_OVERFLOW);
+    a64_patch_fixup(b, stk_ok, a64_pos(b));
+
+    // Copy parameters from R_ARGS into locals[0..param_count)
+    for (uint32_t p = 0; p < ftype->param_count; ++p) {
+        a64_ldr_uimm(b, 3, 9, R_ARGS, p * 8u);
+        uint32_t off = p * 8u;
+        if (off <= 0xfffu * 8u) {
+            a64_str_uimm(b, 3, 9, R_LOC, off);
+        } else {
+            a64_mov_imm64(b, 16, off);
+            a64_str_reg(b, 3, 9, R_LOC, 16);
+        }
+    }
+    // Zero-initialize extra locals
+    for (uint32_t l = ftype->param_count; l < nlocals; ++l) {
+        uint32_t off = l * 8u;
+        if (off <= 0xfffu * 8u) {
+            a64_str_uimm(b, 3, A64_ZR, R_LOC, off);
+        } else {
+            a64_mov_imm64(b, 16, off);
+            a64_str_reg(b, 3, A64_ZR, R_LOC, 16);
+        }
+    }
+
+    if (!ctrl_push(&fc, CTRL_FUNC, 0, ftype->result_count)) goto fail;
+
+    while (r.p < r.end && !fc.err && a64_ok(b)) {
+        uint8_t op;
+        if (bc_u8(&r, &op) != 0) {
+            fc.err = 1;
+            break;
+        }
+        CtrlFrame *top = &fc.ctrl[fc.ctrl_len - 1];
+
+        // While in unreachable code, skip instructions while maintaining block nesting depth.
+        if (top->unreachable) {
+            if (op == 0x02 || op == 0x03 || op == 0x04) { // block / loop / if
+                uint32_t pa, ra;
+                if (parse_block_type(mod, &r, &pa, &ra) != 0) {
+                    fc.err = 1;
+                    break;
+                }
+                CtrlFrame *nf = ctrl_push(&fc, op == 0x03 ? CTRL_LOOP : op == 0x04 ? CTRL_IF : CTRL_BLOCK, pa, ra);
+                if (!nf) break;
+                nf->unreachable = 1;
+                continue;
+            }
+            if (op == 0x05) { // else
+                if (top->kind != CTRL_IF) {
+                    fc.err = 1;
+                    break;
+                }
+                if (fc.ctrl_len >= 2 && !fc.ctrl[fc.ctrl_len - 2].unreachable) {
+                    // Reachable parent: else branch starts reachable!
+                    top->unreachable = 0;
+                    top->has_else = 1;
+                    fx_push(&top->end_fxs, &top->end_len, &top->end_cap, a64_b_placeholder(b), &fc.err);
+                    a64_patch_fixup(b, top->else_fx, a64_pos(b));
+                    fc.depth = top->base_depth + top->param_arity;
+                    emit_set_vsp_depth(&fc, fc.depth);
+                } else {
+                    top->has_else = 1;
+                }
+                continue;
+            }
+            if (op == 0x0b) { // end
+                int parent_unreach = (fc.ctrl_len >= 2 && fc.ctrl[fc.ctrl_len - 2].unreachable);
+                if (!parent_unreach) {
+                    if (top->kind == CTRL_IF && !top->has_else) {
+                        a64_patch_fixup(b, top->else_fx, a64_pos(b));
+                    }
+                    size_t end_pos = a64_pos(b);
+                    for (size_t k = 0; k < top->end_len; ++k) a64_patch_fixup(b, top->end_fxs[k], end_pos);
+                    fc.depth = top->base_depth + top->result_arity;
+                    emit_set_vsp_depth(&fc, fc.depth);
+                }
+                free(top->end_fxs);
+                fc.ctrl_len--;
+                if (fc.ctrl_len == 0) break;
+                continue;
+            }
+            // Skip immediate payloads of dead instructions
+            uint32_t u32;
+            int32_t i32;
+            int64_t i64;
+            uint8_t u8;
+            if (op == 0x0c || op == 0x0d || op == 0x10 || (op >= 0x20 && op <= 0x24)) {
+                if (bc_u32(&r, &u32) != 0) fc.err = 1;
+            } else if (op == 0x0e) {
+                uint32_t n;
+                if (bc_u32(&r, &n) != 0) {
+                    fc.err = 1;
+                } else {
+                    for (uint32_t k = 0; k <= n; ++k)
+                        if (bc_u32(&r, &u32) != 0) fc.err = 1;
+                }
+            } else if (op == 0x11) {
+                if (bc_u32(&r, &u32) != 0 || bc_u32(&r, &u32) != 0) fc.err = 1;
+            } else if (op >= 0x28 && op <= 0x3e) {
+                if (bc_u32(&r, &u32) != 0 || bc_u32(&r, &u32) != 0) fc.err = 1;
+            } else if (op == 0x3f || op == 0x40) {
+                if (bc_u8(&r, &u8) != 0) fc.err = 1;
+            } else if (op == 0x41) {
+                if (bc_i32(&r, &i32) != 0) fc.err = 1;
+            } else if (op == 0x42) {
+                if (bc_i64(&r, &i64) != 0) fc.err = 1;
+            } else if (op == 0x43) {
+                if ((size_t)(r.end - r.p) < 4) fc.err = 1;
+                else r.p += 4;
+            } else if (op == 0x44) {
+                if ((size_t)(r.end - r.p) < 8) fc.err = 1;
+                else r.p += 8;
+            } else if (op == 0xfc) {
+                uint32_t sub;
+                if (bc_u32(&r, &sub) != 0) {
+                    fc.err = 1;
+                } else if (sub == 10) {
+                    if (bc_u8(&r, &u8) != 0 || bc_u8(&r, &u8) != 0) fc.err = 1;
+                } else if (sub == 11) {
+                    if (bc_u8(&r, &u8) != 0) fc.err = 1;
+                }
+            }
+            continue;
+        }
+
+        switch (op) {
+        case 0x00: // unreachable
+            emit_trap(&fc, WASM_TRAP_UNREACHABLE);
+            top->unreachable = 1;
+            break;
+
+        case 0x01: // nop
+            break;
+
+        case 0x02: // block
+        case 0x03: // loop
+        case 0x04: { // if
+            uint32_t pa, ra;
+            if (parse_block_type(mod, &r, &pa, &ra) != 0) {
+                fc.err = 1;
+                break;
+            }
+            A64Fixup else_fx = {0, A64_FIXUP_B_COND};
+            if (op == 0x04) {
+                emit_pop(&fc, 9);
+                else_fx = a64_cbz_placeholder(b, 0, 9);
+            }
+            CtrlFrame *nf = ctrl_push(&fc, op == 0x03 ? CTRL_LOOP : op == 0x04 ? CTRL_IF : CTRL_BLOCK, pa, ra);
+            if (!nf) break;
+            nf->else_fx = else_fx;
+            break;
+        }
+
+        case 0x05: { // else
+            if (top->kind != CTRL_IF) {
+                fc.err = 1;
+                break;
+            }
+            top->has_else = 1;
+            fx_push(&top->end_fxs, &top->end_len, &top->end_cap, a64_b_placeholder(b), &fc.err);
+            a64_patch_fixup(b, top->else_fx, a64_pos(b));
+            fc.depth = top->base_depth + top->param_arity;
+            emit_set_vsp_depth(&fc, fc.depth);
+            break;
+        }
+
+        case 0x0b: { // end
+            if (top->kind == CTRL_IF && !top->has_else) {
+                a64_patch_fixup(b, top->else_fx, a64_pos(b));
+            }
+            size_t end_pos = a64_pos(b);
+            for (size_t k = 0; k < top->end_len; ++k) a64_patch_fixup(b, top->end_fxs[k], end_pos);
+            fc.depth = top->base_depth + top->result_arity;
+            free(top->end_fxs);
+            fc.ctrl_len--;
+            if (fc.ctrl_len == 0) goto done_body;
+            break;
+        }
+
+        case 0x0c: { // br
+            uint32_t rel;
+            if (bc_u32(&r, &rel) != 0) {
+                fc.err = 1;
+                break;
+            }
+            emit_branch_to(&fc, rel);
+            top->unreachable = 1;
+            break;
+        }
+
+        case 0x0d: { // br_if
+            uint32_t rel;
+            if (bc_u32(&r, &rel) != 0) {
+                fc.err = 1;
+                break;
+            }
+            emit_pop(&fc, 9);
+            A64Fixup skip = a64_cbz_placeholder(b, 0, 9);
+            emit_branch_to(&fc, rel);
+            a64_patch_fixup(b, skip, a64_pos(b));
+            break;
+        }
+
+        case 0x0e: { // br_table
+            uint32_t n;
+            if (bc_u32(&r, &n) != 0 || n > 65536) {
+                fc.err = 1;
+                break;
+            }
+            uint32_t *targets = (uint32_t *)malloc((size_t)(n + 1) * sizeof(uint32_t));
+            if (!targets) {
+                fc.err = 1;
+                break;
+            }
+            for (uint32_t k = 0; k <= n; ++k) {
+                if (bc_u32(&r, &targets[k]) != 0) {
+                    free(targets);
+                    fc.err = 1;
+                    goto fail;
+                }
+            }
+            emit_pop(&fc, 11); // index in w11
+            for (uint32_t k = 0; k < n; ++k) {
+                a64_mov_imm32(b, 12, k);
+                a64_cmp_reg(b, 0, 11, 12);
+                A64Fixup next = a64_b_cond_placeholder(b, A64_NE);
+                emit_branch_to(&fc, targets[k]);
+                a64_patch_fixup(b, next, a64_pos(b));
+            }
+            emit_branch_to(&fc, targets[n]); // default
+            free(targets);
+            top->unreachable = 1;
+            break;
+        }
+
+        case 0x0f: // return
+            emit_branch_to(&fc, (uint32_t)(fc.ctrl_len - 1));
+            top->unreachable = 1;
+            break;
+
+        case 0x10: { // call
+            uint32_t fidx;
+            if (bc_u32(&r, &fidx) != 0) {
+                fc.err = 1;
+                break;
+            }
+            uint32_t tidx;
+            if (fidx < mod->import_func_count) {
+                uint32_t seen = 0;
+                tidx = UINT32_MAX;
+                for (uint32_t k = 0; k < mod->import_count; ++k) {
+                    if (mod->imports[k].kind == 0) {
+                        if (seen == fidx) {
+                            tidx = mod->imports[k].type_idx;
+                            break;
+                        }
+                        ++seen;
+                    }
+                }
+                if (tidx == UINT32_MAX) {
+                    fc.err = 1;
+                    break;
+                }
+            } else {
+                uint32_t di = fidx - mod->import_func_count;
+                if (di >= mod->func_count) {
+                    fc.err = 1;
+                    break;
+                }
+                tidx = mod->func_type_indices[di];
+            }
+            const WasmFuncType *ct = &mod->types[tidx];
+            // Callee reads args directly from [R_VSP - np*8] and writes results there!
+            uint32_t np = ct->param_count, nr = ct->result_count;
+            uint32_t slots = np > nr ? np : nr;
+            // Save inst->sp = R_VSP + (slots - np)*8 so callee's frame sits above our args/results
+            if (slots > np) {
+                a64_mov_imm64(b, 9, (uint64_t)(slots - np) * 8u);
+                a64_add_reg(b, 1, 9, R_VSP, 9);
+            } else {
+                a64_mov_reg(b, 1, 9, R_VSP);
+            }
+            a64_str_uimm(b, 3, 9, R_INST, (uint32_t)offsetof(WasmJitInstance, sp));
+            // x2 = args_res = R_VSP - np*8
+            if (np > 0) {
+                a64_mov_imm64(b, 10, (uint64_t)np * 8u);
+                a64_sub_reg(b, 1, 2, R_VSP, 10);
+            } else {
+                a64_mov_reg(b, 1, 2, R_VSP);
+            }
+            a64_mov_reg(b, 1, 0, R_INST);
+            a64_mov_imm32(b, 1, fidx);
+            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_call_func);
+            a64_blr(b, 16);
+            // Propagate trap if return != 0
+            fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
+            // Adjust R_VSP by (nr - np)*8 and reload cached mem/mem_size
+            int64_t delta_slots = (int64_t)nr - (int64_t)np;
+            if (delta_slots > 0) {
+                a64_mov_imm64(b, 9, (uint64_t)delta_slots * 8u);
+                a64_add_reg(b, 1, R_VSP, R_VSP, 9);
+            } else if (delta_slots < 0) {
+                a64_mov_imm64(b, 9, (uint64_t)(-delta_slots) * 8u);
+                a64_sub_reg(b, 1, R_VSP, R_VSP, 9);
+            }
+            fc.depth = (uint32_t)((int64_t)fc.depth + delta_slots);
+            emit_reload_mem(&fc);
+            break;
+        }
+
+        case 0x11: { // call_indirect
+            uint32_t tidx, tbl_idx;
+            if (bc_u32(&r, &tidx) != 0 || bc_u32(&r, &tbl_idx) != 0 || tidx >= mod->type_count) {
+                fc.err = 1;
+                break;
+            }
+            const WasmFuncType *ct = &mod->types[tidx];
+            uint32_t np = ct->param_count, nr = ct->result_count;
+            uint32_t slots = np > nr ? np : nr;
+            emit_pop(&fc, 2); // elem_idx in w2
+            if (slots > np) {
+                a64_mov_imm64(b, 9, (uint64_t)(slots - np) * 8u);
+                a64_add_reg(b, 1, 9, R_VSP, 9);
+            } else {
+                a64_mov_reg(b, 1, 9, R_VSP);
+            }
+            a64_str_uimm(b, 3, 9, R_INST, (uint32_t)offsetof(WasmJitInstance, sp));
+            if (np > 0) {
+                a64_mov_imm64(b, 10, (uint64_t)np * 8u);
+                a64_sub_reg(b, 1, 3, R_VSP, 10);
+            } else {
+                a64_mov_reg(b, 1, 3, R_VSP);
+            }
+            a64_mov_reg(b, 1, 0, R_INST);
+            a64_mov_imm32(b, 1, tidx);
+            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_call_indirect);
+            a64_blr(b, 16);
+            fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
+            int64_t delta_slots = (int64_t)nr - (int64_t)np;
+            if (delta_slots > 0) {
+                a64_mov_imm64(b, 9, (uint64_t)delta_slots * 8u);
+                a64_add_reg(b, 1, R_VSP, R_VSP, 9);
+            } else if (delta_slots < 0) {
+                a64_mov_imm64(b, 9, (uint64_t)(-delta_slots) * 8u);
+                a64_sub_reg(b, 1, R_VSP, R_VSP, 9);
+            }
+            fc.depth = (uint32_t)((int64_t)fc.depth + delta_slots);
+            emit_reload_mem(&fc);
+            break;
+        }
+
+        case 0x1a: // drop
+            emit_pop(&fc, 9);
+            break;
+
+        case 0x1b: // select
+            emit_pop(&fc, 11); // cond (i32)
+            emit_pop(&fc, 10); // val2 (false)
+            emit_pop(&fc, 9);  // val1 (true)
+            a64_cmp_imm(b, 0, 11, 0);
+            a64_csel(b, 1, 9, 9, 10, A64_NE);
+            emit_push(&fc, 9);
+            break;
+
+        case 0x20: // local.get
+        case 0x21: // local.set
+        case 0x22: { // local.tee
+            uint32_t idx;
+            if (bc_u32(&r, &idx) != 0 || idx >= nlocals) {
+                fc.err = 1;
+                break;
+            }
+            uint64_t off = (uint64_t)idx * 8u;
+            if (op == 0x20) {
+                if (off <= 0xfffu * 8u) a64_ldr_uimm(b, 3, 9, R_LOC, (uint32_t)off);
+                else {
+                    a64_mov_imm64(b, 16, off);
+                    a64_ldr_reg(b, 3, 9, R_LOC, 16);
+                }
+                emit_push(&fc, 9);
+            } else {
+                emit_pop(&fc, 9);
+                if (off <= 0xfffu * 8u) a64_str_uimm(b, 3, 9, R_LOC, (uint32_t)off);
+                else {
+                    a64_mov_imm64(b, 16, off);
+                    a64_str_reg(b, 3, 9, R_LOC, 16);
+                }
+                if (op == 0x22) emit_push(&fc, 9);
+            }
+            break;
+        }
+
+        case 0x23: // global.get
+        case 0x24: { // global.set
+            uint32_t idx;
+            if (bc_u32(&r, &idx) != 0 || idx >= mod->global_count) {
+                fc.err = 1;
+                break;
+            }
+            a64_ldr_uimm(b, 3, 10, R_INST, (uint32_t)offsetof(WasmJitInstance, globals));
+            uint64_t off = (uint64_t)idx * 8u;
+            if (op == 0x23) {
+                if (off <= 0xfffu * 8u) a64_ldr_uimm(b, 3, 9, 10, (uint32_t)off);
+                else {
+                    a64_mov_imm64(b, 16, off);
+                    a64_ldr_reg(b, 3, 9, 10, 16);
+                }
+                emit_push(&fc, 9);
+            } else {
+                emit_pop(&fc, 9);
+                if (off <= 0xfffu * 8u) a64_str_uimm(b, 3, 9, 10, (uint32_t)off);
+                else {
+                    a64_mov_imm64(b, 16, off);
+                    a64_str_reg(b, 3, 9, 10, 16);
+                }
+            }
+            break;
+        }
+
+        // ---- Memory loads (0x28..0x35) ------------------------------------------------------
+        case 0x28: case 0x29: case 0x2a: case 0x2b:
+        case 0x2c: case 0x2d: case 0x2e: case 0x2f:
+        case 0x30: case 0x31: case 0x32: case 0x33:
+        case 0x34: case 0x35: {
+            uint32_t align, offset;
+            if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) {
+                fc.err = 1;
+                break;
+            }
+            unsigned sz = 2;
+            int sext = 0, sext64 = 0;
+            if (op == 0x28 || op == 0x2a) sz = 2;      // i32/f32.load
+            else if (op == 0x29 || op == 0x2b) sz = 3; // i64/f64.load
+            else if (op == 0x2c) sz = 0, sext = 1;     // i32.load8_s
+            else if (op == 0x2d) sz = 0;               // i32.load8_u
+            else if (op == 0x2e) sz = 1, sext = 1;     // i32.load16_s
+            else if (op == 0x2f) sz = 1;               // i32.load16_u
+            else if (op == 0x30) sz = 0, sext = 1, sext64 = 1; // i64.load8_s
+            else if (op == 0x31) sz = 0;                       // i64.load8_u
+            else if (op == 0x32) sz = 1, sext = 1, sext64 = 1; // i64.load16_s
+            else if (op == 0x33) sz = 1;                       // i64.load16_u
+            else if (op == 0x34) sz = 2, sext = 1, sext64 = 1; // i64.load32_s
+            else if (op == 0x35) sz = 2;                       // i64.load32_u
+            emit_mem_ea_check(&fc, offset, 1u << sz);
+            a64_ldr_reg(b, sz, 9, R_MEM, 9);
+            if (sext) {
+                if (sz == 0) a64_sxtb(b, sext64, 9, 9);
+                else if (sz == 1) a64_sxth(b, sext64, 9, 9);
+                else a64_sxtw(b, 9, 9);
+            }
+            emit_push(&fc, 9);
+            break;
+        }
+
+        // ---- Memory stores (0x36..0x3e) -----------------------------------------------------
+        case 0x36: case 0x37: case 0x38: case 0x39:
+        case 0x3a: case 0x3b: case 0x3c: case 0x3d:
+        case 0x3e: {
+            uint32_t align, offset;
+            if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) {
+                fc.err = 1;
+                break;
+            }
+            unsigned sz = 2;
+            if (op == 0x36 || op == 0x38 || op == 0x3e) sz = 2;
+            else if (op == 0x37 || op == 0x39) sz = 3;
+            else if (op == 0x3a || op == 0x3c) sz = 0;
+            else sz = 1;
+            emit_pop(&fc, 11); // value
+            emit_mem_ea_check(&fc, offset, 1u << sz);
+            a64_str_reg(b, sz, 11, R_MEM, 9);
+            break;
+        }
+
+        case 0x3f: { // memory.size
+            uint8_t m;
+            if (bc_u8(&r, &m) != 0) {
+                fc.err = 1;
+                break;
+            }
+            a64_lsr_imm(b, 1, 9, R_MSZ, 16);
+            emit_push(&fc, 9);
+            break;
+        }
+
+        case 0x40: { // memory.grow
+            uint8_t m;
+            if (bc_u8(&r, &m) != 0) {
+                fc.err = 1;
+                break;
+            }
+            emit_pop(&fc, 1);
+            a64_mov_reg(b, 1, 0, R_INST);
+            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_mem_grow);
+            a64_blr(b, 16);
+            emit_reload_mem(&fc);
+            emit_push(&fc, 0);
+            break;
+        }
+
+        // ---- Constants ----------------------------------------------------------------------
+        case 0x41: { // i32.const
+            int32_t v;
+            if (bc_i32(&r, &v) != 0) {
+                fc.err = 1;
+                break;
+            }
+            a64_mov_imm32(b, 9, (uint32_t)v);
+            emit_push(&fc, 9);
+            break;
+        }
+        case 0x42: { // i64.const
+            int64_t v;
+            if (bc_i64(&r, &v) != 0) {
+                fc.err = 1;
+                break;
+            }
+            a64_mov_imm64(b, 9, (uint64_t)v);
+            emit_push(&fc, 9);
+            break;
+        }
+        case 0x43: { // f32.const
+            if ((size_t)(r.end - r.p) < 4) {
+                fc.err = 1;
+                break;
+            }
+            uint32_t w;
+            memcpy(&w, r.p, 4);
+            r.p += 4;
+            a64_mov_imm32(b, 9, w);
+            emit_push(&fc, 9);
+            break;
+        }
+        case 0x44: { // f64.const
+            if ((size_t)(r.end - r.p) < 8) {
+                fc.err = 1;
+                break;
+            }
+            uint64_t w;
+            memcpy(&w, r.p, 8);
+            r.p += 8;
+            a64_mov_imm64(b, 9, w);
+            emit_push(&fc, 9);
+            break;
+        }
+
+        // ---- Integer comparisons (i32: 0x45..0x4f, i64: 0x50..0x5a) -------------------------
+        case 0x45: // i32.eqz
+        case 0x50: { // i64.eqz
+            int is64 = (op == 0x50);
+            emit_pop(&fc, 9);
+            a64_cmp_imm(b, is64, 9, 0);
+            a64_cset(b, 0, 9, A64_EQ);
+            emit_push(&fc, 9);
+            break;
+        }
+        case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a:
+        case 0x4b: case 0x4c: case 0x4d: case 0x4e: case 0x4f:
+        case 0x51: case 0x52: case 0x53: case 0x54: case 0x55:
+        case 0x56: case 0x57: case 0x58: case 0x59: case 0x5a: {
+            int is64 = (op >= 0x51);
+            unsigned idx = is64 ? (op - 0x51u) : (op - 0x46u);
+            static const A64Cond tbl[10] = {A64_EQ, A64_NE, A64_LT, A64_LO, A64_GT,
+                                            A64_HI, A64_LE, A64_LS, A64_GE, A64_HS};
+            emit_pop(&fc, 10);
+            emit_pop(&fc, 9);
+            a64_cmp_reg(b, is64, 9, 10);
+            a64_cset(b, 0, 9, tbl[idx]);
+            emit_push(&fc, 9);
+            break;
+        }
+
+        // ---- Floating-point comparisons (f32: 0x5b..0x60, f64: 0x61..0x66) ------------------
+        case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0x60:
+        case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: {
+            int is64 = (op >= 0x61);
+            unsigned idx = is64 ? (op - 0x61u) : (op - 0x5bu);
+            // ARMv8 FCMP sets NZCV: EQ(Z=1), LT(N=1->MI), GT(GT), LE(LS), GE(GE), NE(NE, true on NaN!)
+            static const A64Cond ftbl[6] = {A64_EQ, A64_NE, A64_MI, A64_GT, A64_LS, A64_GE};
+            emit_pop(&fc, 10);
+            emit_pop(&fc, 9);
+            a64_fmov_to_fp(b, is64, 0, 9);
+            a64_fmov_to_fp(b, is64, 1, 10);
+            a64_fcmp(b, is64, 0, 1);
+            a64_cset(b, 0, 9, ftbl[idx]);
+            emit_push(&fc, 9);
+            break;
+        }
+
+        // ---- Integer unary ops (clz, ctz, popcnt) -------------------------------------------
+        case 0x67: case 0x79: // clz
+            emit_pop(&fc, 9);
+            a64_clz(b, op == 0x79, 9, 9);
+            emit_push(&fc, 9);
+            break;
+        case 0x68: case 0x7a: // ctz
+            emit_pop(&fc, 9);
+            a64_rbit(b, op == 0x7a, 9, 9);
+            a64_clz(b, op == 0x7a, 9, 9);
+            emit_push(&fc, 9);
+            break;
+        case 0x69: case 0x7b: // popcnt
+            emit_pop(&fc, 0);
+            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)(op == 0x7b ? &helper_popcnt64 : &helper_popcnt32));
+            a64_blr(b, 16);
+            emit_push(&fc, 0);
+            break;
+
+        // ---- Integer binary ops (i32: 0x6a..0x78, i64: 0x7c..0x8a) --------------------------
+        case 0x6a: case 0x6b: case 0x6c: case 0x71: case 0x72: case 0x73:
+        case 0x74: case 0x75: case 0x76: case 0x77: case 0x78:
+        case 0x7c: case 0x7d: case 0x7e: case 0x83: case 0x84: case 0x85:
+        case 0x86: case 0x87: case 0x88: case 0x89: case 0x8a: {
+            int is64 = (op >= 0x7c);
+            uint8_t base = is64 ? (uint8_t)(op - 0x7c + 0x6a) : op;
+            emit_pop(&fc, 10);
+            emit_pop(&fc, 9);
+            switch (base) {
+            case 0x6a: a64_add_reg(b, is64, 9, 9, 10); break;
+            case 0x6b: a64_sub_reg(b, is64, 9, 9, 10); break;
+            case 0x6c: a64_mul(b, is64, 9, 9, 10); break;
+            case 0x71: a64_and_reg(b, is64, 9, 9, 10); break;
+            case 0x72: a64_orr_reg(b, is64, 9, 9, 10); break;
+            case 0x73: a64_eor_reg(b, is64, 9, 9, 10); break;
+            case 0x74: a64_lslv(b, is64, 9, 9, 10); break;
+            case 0x75: a64_asrv(b, is64, 9, 9, 10); break;
+            case 0x76: a64_lsrv(b, is64, 9, 9, 10); break;
+            case 0x77:
+                a64_neg(b, is64, 10, 10);
+                a64_rorv(b, is64, 9, 9, 10);
+                break;
+            case 0x78: a64_rorv(b, is64, 9, 9, 10); break;
+            default: break;
+            }
+            emit_push(&fc, 9);
+            break;
+        }
+
+        // ---- Integer division & remainder (with exact WASM traps) ---------------------------
+        case 0x6d: case 0x6e: case 0x6f: case 0x70:
+        case 0x7f: case 0x80: case 0x81: case 0x82: {
+            int is64 = (op >= 0x7f);
+            uint8_t base = is64 ? (uint8_t)(op - 0x7f + 0x6d) : op;
+            emit_pop(&fc, 10); // divisor
+            emit_pop(&fc, 9);  // dividend
+            // Trap on divide by zero
+            A64Fixup nz = a64_cbnz_placeholder(b, is64, 10);
+            emit_trap(&fc, WASM_TRAP_DIV_BY_ZERO);
+            a64_patch_fixup(b, nz, a64_pos(b));
+            if (base == 0x6d) { // div_s: trap on INT_MIN / -1
+                if (is64) a64_mov_imm64(b, 11, UINT64_C(0x8000000000000000));
+                else a64_mov_imm32(b, 11, 0x80000000u);
+                a64_cmp_reg(b, is64, 9, 11);
+                A64Fixup ok1 = a64_b_cond_placeholder(b, A64_NE);
+                if (is64) a64_mov_imm64(b, 12, UINT64_MAX);
+                else a64_mov_imm32(b, 12, 0xffffffffu);
+                a64_cmp_reg(b, is64, 10, 12);
+                A64Fixup ok2 = a64_b_cond_placeholder(b, A64_NE);
+                emit_trap(&fc, WASM_TRAP_INT_OVERFLOW);
+                size_t ok_pos = a64_pos(b);
+                a64_patch_fixup(b, ok1, ok_pos);
+                a64_patch_fixup(b, ok2, ok_pos);
+                a64_sdiv(b, is64, 9, 9, 10);
+            } else if (base == 0x6e) { // div_u
+                a64_udiv(b, is64, 9, 9, 10);
+            } else if (base == 0x6f) { // rem_s (INT_MIN % -1 == 0 on AArch64 sdiv+msub!)
+                a64_sdiv(b, is64, 11, 9, 10);
+                a64_msub(b, is64, 9, 11, 10, 9);
+            } else { // rem_u
+                a64_udiv(b, is64, 11, 9, 10);
+                a64_msub(b, is64, 9, 11, 10, 9);
+            }
+            emit_push(&fc, 9);
+            break;
+        }
+
+        // ---- Floating-point unary/binary ops (f32: 0x8b..0x98, f64: 0x99..0xa6) -------------
+        case 0x8b: case 0x8c: case 0x91:
+        case 0x99: case 0x9a: case 0x9f: { // abs, neg, sqrt
+            int is64 = (op >= 0x99);
+            emit_pop(&fc, 9);
+            a64_fmov_to_fp(b, is64, 0, 9);
+            if (op == 0x8b || op == 0x99) a64_fabs(b, is64, 0, 0);
+            else if (op == 0x8c || op == 0x9a) a64_fneg(b, is64, 0, 0);
+            else a64_fsqrt(b, is64, 0, 0);
+            a64_fmov_to_gpr(b, is64, 9, 0);
+            emit_push(&fc, 9);
+            break;
+        }
+        case 0x8d: case 0x8e: case 0x8f: case 0x90:
+        case 0x9b: case 0x9c: case 0x9d: case 0x9e: { // ceil, floor, trunc, nearest
+            emit_pop(&fc, 1);
+            a64_mov_imm32(b, 0, op);
+            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_fp_unop);
+            a64_blr(b, 16);
+            emit_push(&fc, 0);
+            break;
+        }
+        case 0x92: case 0x93: case 0x94: case 0x95:
+        case 0xa0: case 0xa1: case 0xa2: case 0xa3: { // add, sub, mul, div
+            int is64 = (op >= 0xa0);
+            uint8_t base = is64 ? (uint8_t)(op - 0xa0 + 0x92) : op;
+            emit_pop(&fc, 10);
+            emit_pop(&fc, 9);
+            a64_fmov_to_fp(b, is64, 0, 9);
+            a64_fmov_to_fp(b, is64, 1, 10);
+            if (base == 0x92) a64_fadd(b, is64, 0, 0, 1);
+            else if (base == 0x93) a64_fsub(b, is64, 0, 0, 1);
+            else if (base == 0x94) a64_fmul(b, is64, 0, 0, 1);
+            else a64_fdiv(b, is64, 0, 0, 1);
+            a64_fmov_to_gpr(b, is64, 9, 0);
+            emit_push(&fc, 9);
+            break;
+        }
+        case 0x96: case 0x97: case 0x98:
+        case 0xa4: case 0xa5: case 0xa6: { // min, max, copysign
+            emit_pop(&fc, 2);
+            emit_pop(&fc, 1);
+            a64_mov_imm32(b, 0, op);
+            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_fp_binop);
+            a64_blr(b, 16);
+            emit_push(&fc, 0);
+            break;
+        }
+
+        // ---- Conversions (0xa7..0xc4) -------------------------------------------------------
+        case 0xa7: // i32.wrap_i64
+            emit_pop(&fc, 9);
+            a64_uxtw(b, 9, 9);
+            emit_push(&fc, 9);
+            break;
+        case 0xac: // i64.extend_i32_s
+            emit_pop(&fc, 9);
+            a64_sxtw(b, 9, 9);
+            emit_push(&fc, 9);
+            break;
+        case 0xad: // i64.extend_i32_u
+            emit_pop(&fc, 9);
+            a64_uxtw(b, 9, 9);
+            emit_push(&fc, 9);
+            break;
+        case 0xa8: case 0xa9: case 0xaa: case 0xab:
+        case 0xae: case 0xaf: case 0xb0: case 0xb1: { // trunc float -> int
+            int int64 = (op >= 0xae);
+            int fp64 = (op == 0xaa || op == 0xab || op == 0xb0 || op == 0xb1);
+            int is_u = (op == 0xa9 || op == 0xab || op == 0xaf || op == 0xb1);
+            emit_pop(&fc, 9);
+            a64_fmov_to_fp(b, fp64, 0, 9);
+            if (is_u) a64_fcvtzu(b, int64, fp64, 9, 0);
+            else a64_fcvtzs(b, int64, fp64, 9, 0);
+            emit_push(&fc, 9);
+            break;
+        }
+        case 0xb2: case 0xb3: case 0xb4: case 0xb5:
+        case 0xb7: case 0xb8: case 0xb9: case 0xba: { // convert int -> float
+            int fp64 = (op >= 0xb7);
+            int int64 = (op == 0xb4 || op == 0xb5 || op == 0xb9 || op == 0xba);
+            int is_u = (op == 0xb3 || op == 0xb5 || op == 0xb8 || op == 0xba);
+            emit_pop(&fc, 9);
+            if (is_u) a64_ucvtf(b, int64, fp64, 0, 9);
+            else a64_scvtf(b, int64, fp64, 0, 9);
+            a64_fmov_to_gpr(b, fp64, 9, 0);
+            emit_push(&fc, 9);
+            break;
+        }
+        case 0xb6: // f32.demote_f64
+            emit_pop(&fc, 9);
+            a64_fmov_to_fp(b, 1, 0, 9);
+            a64_fcvt_d_to_s(b, 0, 0);
+            a64_fmov_to_gpr(b, 0, 9, 0);
+            emit_push(&fc, 9);
+            break;
+        case 0xbb: // f64.promote_f32
+            emit_pop(&fc, 9);
+            a64_fmov_to_fp(b, 0, 0, 9);
+            a64_fcvt_s_to_d(b, 0, 0);
+            a64_fmov_to_gpr(b, 1, 9, 0);
+            emit_push(&fc, 9);
+            break;
+        case 0xbc: case 0xbd: case 0xbe: case 0xbf: // reinterpret (no-op on 64-bit bit slots!)
+            break;
+        case 0xc0: // i32.extend8_s
+            emit_pop(&fc, 9);
+            a64_sxtb(b, 0, 9, 9);
+            emit_push(&fc, 9);
+            break;
+        case 0xc1: // i32.extend16_s
+            emit_pop(&fc, 9);
+            a64_sxth(b, 0, 9, 9);
+            emit_push(&fc, 9);
+            break;
+        case 0xc2: // i64.extend8_s
+            emit_pop(&fc, 9);
+            a64_sxtb(b, 1, 9, 9);
+            emit_push(&fc, 9);
+            break;
+        case 0xc3: // i64.extend16_s
+            emit_pop(&fc, 9);
+            a64_sxth(b, 1, 9, 9);
+            emit_push(&fc, 9);
+            break;
+        case 0xc4: // i64.extend32_s
+            emit_pop(&fc, 9);
+            a64_sxtw(b, 9, 9);
+            emit_push(&fc, 9);
+            break;
+
+        // ---- 0xfc prefix: saturating trunc + bulk memory (memory.copy / memory.fill) --------
+        case 0xfc: {
+            uint32_t sub;
+            if (bc_u32(&r, &sub) != 0) {
+                fc.err = 1;
+                break;
+            }
+            if (sub <= 7) { // trunc_sat_*
+                emit_pop(&fc, 1);
+                a64_mov_imm32(b, 0, sub);
+                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_trunc_sat);
+                a64_blr(b, 16);
+                emit_push(&fc, 0);
+            } else if (sub == 10) { // memory.copy
+                uint8_t m1, m2;
+                if (bc_u8(&r, &m1) != 0 || bc_u8(&r, &m2) != 0) {
+                    fc.err = 1;
+                    break;
+                }
+                emit_pop(&fc, 3); // len
+                emit_pop(&fc, 2); // src
+                emit_pop(&fc, 1); // dst
+                a64_mov_reg(b, 1, 0, R_INST);
+                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_mem_copy);
+                a64_blr(b, 16);
+                fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
+            } else if (sub == 11) { // memory.fill
+                uint8_t m1;
+                if (bc_u8(&r, &m1) != 0) {
+                    fc.err = 1;
+                    break;
+                }
+                emit_pop(&fc, 3); // len
+                emit_pop(&fc, 2); // val
+                emit_pop(&fc, 1); // dst
+                a64_mov_reg(b, 1, 0, R_INST);
+                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_mem_fill);
+                a64_blr(b, 16);
+                fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
+            } else {
+                fc.err = 1;
+            }
+            break;
+        }
+
+        default:
+            fc.err = 1;
+            break;
+        }
+    }
+
+done_body:
+    if (fc.err || fc.ctrl_len != 0) goto fail;
+
+    // Normal return epilogue: pop results into R_ARGS[0..result_count)
+    {
+        size_t ret_pos = a64_pos(b);
+        for (size_t k = 0; k < fc.ret_len; ++k) a64_patch_fixup(b, fc.ret_fxs[k], ret_pos);
+        for (uint32_t k = ftype->result_count; k > 0; --k) {
+            a64_sub_imm(b, 1, R_VSP, R_VSP, 8, 0);
+            a64_ldr_uimm(b, 3, 9, R_VSP, 0);
+            a64_str_uimm(b, 3, 9, R_ARGS, (k - 1u) * 8u);
+        }
+        a64_mov_imm32(b, 0, 0); // return WASM_TRAP_NONE
+    }
+
+    // Shared exit epilogue (trap path jumps here with trap code in w0)
+    {
+        size_t exit_pos = a64_pos(b);
+        for (size_t k = 0; k < fc.trap_len; ++k) a64_patch_fixup(b, fc.trap_fxs[k], exit_pos);
+        // Restore inst->sp = R_LOC
+        a64_str_uimm(b, 3, R_LOC, R_INST, (uint32_t)offsetof(WasmJitInstance, sp));
+        a64_ldp(b, R_VSP, R_ARGS, A64_SP, 48);
+        a64_ldp(b, R_MSZ, R_LOC, A64_SP, 32);
+        a64_ldp(b, R_INST, R_MEM, A64_SP, 16);
+        a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 64);
+        a64_ret(b);
+    }
+
+    free(fc.ctrl);
+    free(fc.ret_fxs);
+    free(fc.trap_fxs);
+    return a64_ok(b) ? 0 : -1;
+
+fail:
+    for (size_t k = 0; k < fc.ctrl_len; ++k) free(fc.ctrl[k].end_fxs);
+    free(fc.ctrl);
+    free(fc.ret_fxs);
+    free(fc.trap_fxs);
+    return -1;
+}
+
+int wasm_jit_compile_a64(const WasmJitModule *mod, uint32_t *code_buf, size_t cap_words, WasmJitCompiled *out) {
+    memset(out, 0, sizeof(*out));
+    if (!mod || !code_buf || cap_words == 0) return -1;
+
+    out->module = mod;
+    out->code_base = (uintptr_t)code_buf;
+    out->func_count = mod->func_count;
+    if (mod->func_count > 0) {
+        out->func_offsets = (size_t *)calloc(mod->func_count, sizeof(size_t));
+        if (!out->func_offsets) return -1;
+    }
+
+    A64Buf b;
+    a64_buf_init(&b, code_buf, cap_words);
+
+    for (uint32_t i = 0; i < mod->func_count; ++i) {
+        out->func_offsets[i] = a64_bytes(&b);
+        if (compile_function(mod, i, &b) != 0) {
+            wasm_jit_compiled_destroy(out);
+            return -1;
+        }
+    }
+
+    out->code_bytes = a64_bytes(&b);
+    return 0;
+}
