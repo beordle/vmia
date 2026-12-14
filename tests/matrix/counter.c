@@ -1,11 +1,14 @@
 /* Monotonic counter guest for live snapshot/restore migration checks (hv <-> shadow).
  *
- * x86-64: it also says what it is shown of its CPU before its first tick and after its last
- * ("cpu ..."): CPUID leaf 0's vendor, leaf 1's signature (family, model, stepping), the feature
- * bits of leaves 1, 7 and 0x80000001, and /proc/cpuinfo's vendor_id, which must name the same
- * vendor (and, where it lists them, the same family, model and stepping). A guest carried to
- * another host must see the CPU it started on (refactor/11-snapshot.md, "跨主机迁移"): when the
- * two differ it says so on stderr and exits 23. */
+ * Its output is a contract its harnesses rely on, line by line: stdout holds only "tick N" lines
+ * and, at the end, DONE. Anything else goes to stderr.
+ *
+ * x86-64: on stderr it says what it is shown of its CPU before its first tick and after its last,
+ * one "cpu ..." line each: CPUID leaf 0's vendor, leaf 1's signature (family, model, stepping),
+ * the feature bits of leaves 1, 7 and 0x80000001, and /proc/cpuinfo's vendor_id, which must name
+ * the same vendor (and, where it lists them, the same family, model and stepping), else it exits
+ * 24. A guest carried to another host must see the CPU it started on (refactor/11-snapshot.md,
+ * "跨主机迁移"): when the two lines differ it says so on stderr and exits 23. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -126,7 +129,7 @@ int main(int argc, char **argv) {
 #if defined(__x86_64__)
     char cpu_before[512], cpu_after[512];
     if (cpu_view(cpu_before, sizeof(cpu_before))) return 24;
-    printf("%s\n", cpu_before);
+    fprintf(stderr, "%s\n", cpu_before);
 #endif
     if (soak) {
         int fd = open("/ticks", O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -155,7 +158,7 @@ int main(int argc, char **argv) {
 #if defined(__x86_64__)
     // After the last tick: on the host it was carried to, if it was.
     if (cpu_view(cpu_after, sizeof(cpu_after))) return 24;
-    printf("%s\n", cpu_after);
+    fprintf(stderr, "%s\n", cpu_after);
     if (strcmp(cpu_before, cpu_after)) {
         fprintf(stderr, "the CPU changed under the guest:\n  before: %s\n  after:  %s\n", cpu_before, cpu_after);
         return 23;

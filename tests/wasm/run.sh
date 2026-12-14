@@ -290,10 +290,13 @@ check_tty 'terminal' run -t --tty-size 100x30 alpine /bin/busybox sh -c \
 # and vmia.wasm with --cpu x86-64-v3-crypto (tests/migrate/across.py's wasm-v3): the counter of
 # tests/matrix/counter.c, and tests/migrate/vector_counter.c, whose state is in YMM registers
 # (XMM ones under x86-64-v2) while the snapshot is taken (refactor/34-wasm.md section 5.4).
+# vector_counter reports no CPU (counter.c does, on stderr: across.py checks it).
 across_step() { # program across.py-argument...
     step_program=$1
     shift
-    if python3 "$repo/tests/migrate/across.py" "$@" >"$across/step.log" 2>&1; then
+    report=
+    [ "$step_program" = vector ] && report=--no-cpu-report
+    if python3 "$repo/tests/migrate/across.py" "$@" $report >"$across/step.log" 2>&1; then
         sed "s/^/wasm: $step_program: /" "$across/step.log"
     else
         sed "s/^/wasm: $step_program: FAILED: /" "$across/step.log"

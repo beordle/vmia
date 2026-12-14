@@ -7,8 +7,9 @@ next. A host is a native vmia (Linux, Windows: the same commands) or vmia.wasm i
 (tests/migrate/wasm_host.mjs). Each host runs this on its own machine: the snapshots go between
 them as files.
 
-    across.py freeze  HOST RUNNER PACK DIR       writes DIR/HOST.snap and DIR/HOST.before
-    across.py restore HOST RUNNER PACK DIR FROM  restores DIR/FROM.snap; checks it went on from FROM.before
+    across.py freeze  HOST RUNNER PACK DIR [--no-cpu-report]       writes DIR/HOST.snap and DIR/HOST.before
+    across.py restore HOST RUNNER PACK DIR FROM [--no-cpu-report]  restores DIR/FROM.snap; checks it went on
+                                                                  from FROM.before
 
 HOST is linux, windows, wasm or wasm-v3; RUNNER the vmia executable, or vmia.wasm for wasm and wasm-v3
 (with node on PATH or NODE). Every guest is shown its host's default CPU baseline, no --cpu: the
@@ -17,10 +18,12 @@ x86-64-v2, and wasm-v3 is vmia.wasm with --cpu x86-64-v3-crypto; vmia.wasm execu
 x86-64-v3-crypto, so it restores the native defaults' snapshots (refactor/34-wasm.md section 5.4).
 The guest goes on when its first tick after the restore is the one after its last before,
 it reaches tick 12 and DONE, and the restore exits 0. It must also see the CPU it started on: the
-counter prints what it is shown (a "cpu" line: CPUID's vendor, family, model and stepping, the
-feature bits of leaves 1, 7 and 0x80000001, /proc/cpuinfo's vendor_id) before its first tick and
-after its last, and the two must be the same line, whichever vendor's machine each host is (the
-Linux runner's is an AMD EPYC, vmia.wasm shows GenuineIntel). Prints one line per migration; exits
+counter writes what it is shown on stderr (a "cpu" line: CPUID's vendor, family, model and
+stepping, the feature bits of leaves 1, 7 and 0x80000001, /proc/cpuinfo's vendor_id) before its
+first tick and after its last, and the two must be the same line, whichever vendor's machine each
+host is (the Linux runner's is an AMD EPYC, vmia.wasm shows GenuineIntel). Its stdout is ticks and
+DONE alone. HOST.before keeps the stdout up to the freeze, then the first "cpu" line. A program that
+reports no CPU (tests/migrate/vector_counter.c) is moved with --no-cpu-report, on both steps. Prints one line per migration; exits
 1 when one fails, with what each side printed.
 """
 
@@ -85,10 +88,11 @@ def freeze_native(runner, pack, home, snap):
             if guest.poll() is None:
                 guest.kill()
     before = out_path.read_text(errors="replace")
+    errors = err_path.read_text(errors="replace")
     if snapshot.returncode or status or not snap.exists():
         fail(f"no snapshot (vmia snapshot {snapshot.returncode}, the guest {status})", stdout=before,
-             stderr=err_path.read_text(errors="replace"), snapshot=snapshot.stdout + snapshot.stderr)
-    return before
+             stderr=errors, snapshot=snapshot.stdout + snapshot.stderr)
+    return before + "".join(line + "\n" for line in cpu_lines(errors)[:1])
 
 
 def restore_native(runner, pack, home, snap):
@@ -107,6 +111,8 @@ def cpu_lines(text):
 
 
 def main(argv):
+    cpu_report = "--no-cpu-report" not in argv
+    argv = [a for a in argv if a != "--no-cpu-report"]
     if len(argv) < 5 or argv[0] not in ("freeze", "restore") or argv[1] not in ("linux", "windows", "wasm", "wasm-v3") or \
             (argv[0] == "restore") != (len(argv) == 6):
         print(__doc__.strip(), file=sys.stderr)
@@ -129,9 +135,10 @@ def main(argv):
                 before_path.write_text(freeze_native(runner, pack, home, snap))
             before = before_path.read_text(errors="replace")
             shown = cpu_lines(before)
-            if len(shown) != 1:
+            if cpu_report and len(shown) != 1:
                 fail(f"{host}: the guest did not say what CPU it is shown", before=before)
-            print(f"{host}: frozen at tick {ticks(before)[-1]} ({snap.stat().st_size} bytes), shown {shown[0]}")
+            print(f"{host}: frozen at tick {ticks(before)[-1]} ({snap.stat().st_size} bytes)" +
+                  (f", shown {shown[0]}" if cpu_report else ""))
             return 0
         origin = argv[5]
         snap = directory / f"{origin}.snap"
@@ -151,8 +158,12 @@ def main(argv):
              before=before, after=after, stderr=errors)
     if resumed[-1] != LAST_TICK or not re.search(r"^DONE$", after, re.M):
         fail(f"{label}: the guest did not finish", before=before, after=after, stderr=errors)
-    # The CPU it was shown when it started (on the freezing host), and after its last tick here.
-    started, ended = cpu_lines(before), cpu_lines(after)
+    if not cpu_report:
+        print(f"{label}: ok (frozen at tick {last[-1]}, went on from tick {resumed[0]} to DONE)")
+        return 0
+    # The CPU it was shown when it started (on the freezing host), and after its last tick here (on
+    # stderr, with what vmia itself says there).
+    started, ended = cpu_lines(before), cpu_lines(errors)
     if len(started) != 1 or len(ended) != 1 or started != ended:
         fail(f"{label}: the guest did not see the CPU it started on", before=before, after=after, stderr=errors)
     print(f"{label}: ok (frozen at tick {last[-1]}, went on from tick {resumed[0]} to DONE; "
