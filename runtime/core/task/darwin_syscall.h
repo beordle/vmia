@@ -39,7 +39,7 @@ enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
     DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION, DARWIN_PORT_FILEPORT,
-    DARWIN_PORT_TASK_ID_TOKEN, DARWIN_PORT_CONFIGD,
+    DARWIN_PORT_TASK_ID_TOKEN, DARWIN_PORT_CONFIGD, DARWIN_PORT_DNSSD,
 };
 
 typedef struct {
@@ -304,6 +304,7 @@ typedef struct {
     uint32_t send_possible_notify; // MACH_NOTIFY_SEND_POSSIBLE target port name in this task
     uint8_t send_possible_armed;
     uint8_t counted_sender; // 1 if this remote port incremented channel->send_count
+    uint32_t dnssd_reply_port; // client receive port for built-in com.apple.dnssd.service XPC events
 } DarwinPort;
 
 typedef struct {

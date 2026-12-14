@@ -587,12 +587,12 @@ int main(void) {
             return 9;
         }
 
-        // 2. NSURLSession end-to-end HTTP GET
+        // 2. NSURLSession end-to-end HTTP GET via hostname ("localhost" -> com.apple.dnssd.service + Happy Eyeballs)
         dispatch_semaphore_t usem = dispatch_semaphore_create(0);
         __block long http_status = -1;
         __block NSString *http_body = nil;
         NSURLSession *sess = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
-        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/", port]];
+        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"http://localhost:%u/", port]];
         [[sess dataTaskWithURL:url completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
             if (!e && [r isKindOfClass:[NSHTTPURLResponse class]]) {
                 http_status = ((NSHTTPURLResponse *)r).statusCode;
@@ -622,6 +622,6 @@ SC_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
     -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
     "$WORK/bin/test_sc")"
 echo "$SC_OUT" | grep -q '^SCDYNAMICSTORE_AND_NECP_OK$'
-echo "  [PASS] Built-in SCDynamicStore, NECP (IPv4+DNS), NWConnection & NSURLSession"
+echo "  [PASS] Built-in SCDynamicStore, NECP (IPv4+DNS), dnssd.service, NWConnection & NSURLSession"
 
 echo "ALL_DARWIN_COMPAT_OK"

@@ -2791,6 +2791,33 @@ uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events) {
     return guest_poll_with_normal(ready);
 }
 
+int guest_socket_is_connected(GuestFdResource resource) {
+    if (!guest_socket_resource(resource)) return 0;
+    SocketObject *object = resource.metadata;
+    if (!object || object->type != LINUX_STREAM) return 0;
+    if (socket_is_local(object)) {
+        KernelInetLocalFile *file = socket_local_file(object, 0);
+        if (!file) return 0;
+        uint32_t m = kernel_inet_local_file_poll(file);
+        return (m & GUEST_EVENT_OUT) && !(m & (GUEST_EVENT_HUP | GUEST_EVENT_ERR));
+    }
+    socket_state_lock(object);
+    int connected = object->state->connected_stream;
+    int connecting = object->state->connecting;
+    if (!connected && connecting) {
+        if (object->egress)
+            connected = object->egress->state == EGRESS_READY;
+        else
+            connected = native_stream_connected(object);
+        if (connected) {
+            object->state->connected_stream = 1;
+            object->state->connecting = 0;
+        }
+    }
+    socket_state_unlock(object);
+    return connected;
+}
+
 typedef struct {
     const GuestSockets *sockets;
     unsigned flags;

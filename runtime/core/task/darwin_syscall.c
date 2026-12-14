@@ -7,6 +7,7 @@
 #include "core/audio/dsp.h"
 #include "core/task/darwin_configd.h"
 #include "core/task/darwin_devices.h"
+#include "core/task/darwin_dnssd.h"
 #include "core/task/darwin_mdns.h"
 #include "core/task/darwin_necp.h"
 #include "core/task/darwin_surface.h"
@@ -25,6 +26,7 @@
 #include "core/instance/process_table.h"
 #include "core/mm/mm.h"
 #include "core/net/identity.h"
+#include "core/net/socket.h"
 #include "core/net/unix_socket.h"
 #include "core/task/clock.h"
 #include "core/task/sys_cred.h"
@@ -6123,6 +6125,124 @@ static int64_t darwin_necp_client_action(KernelTask *task, const GuestMemory *me
     }
 }
 
+static uint32_t darwin_dnssd_port(DarwinAbiState *state) {
+    uint32_t name = darwin_receive_port(state, 0, 0, 0);
+    DarwinPort *port = darwin_port(state, name);
+    if (!port) return 0;
+    port->kind = DARWIN_PORT_DNSSD;
+    port->send_refs = 1;
+    return name;
+}
+
+static int darwin_dnssd_send(KernelTask *task, const DarwinHost *darwin, DarwinPort *server,
+                             uint64_t send_address, uint32_t sent, uint32_t bits,
+                             uint32_t id, uint32_t local) {
+    const GuestMemory *memory = task->process->memory;
+    DarwinAbiState *state = &task->process->darwin;
+    if (sent < sizeof(DarwinMachHeader) || sent > 8192) return MACH_SEND_INVALID_DATA;
+    unsigned char buf[8192];
+    if (guest_copy_in(memory, send_address, buf, sent)) return MACH_SEND_INVALID_DATA;
+
+    int is_complex = (bits & 0x80000000u) != 0;
+    size_t pos = sizeof(DarwinMachHeader);
+    uint32_t desc_ports[4] = {0, 0, 0, 0};
+    uint32_t desc_port_count = 0;
+
+    if (is_complex) {
+        if (pos + 4 > sent) return MACH_SEND_INVALID_DATA;
+        uint32_t dcount = 0;
+        memcpy(&dcount, buf + pos, 4);
+        pos += 4;
+        for (uint32_t i = 0; i < dcount; ++i) {
+            if (pos + 12 > sent) return MACH_SEND_INVALID_DATA;
+            uint8_t dtype = buf[pos + 11];
+            if (dtype == 0) { // MACH_MSG_PORT_DESCRIPTOR (12 bytes)
+                uint32_t pname = 0;
+                memcpy(&pname, buf + pos, 4);
+                if (desc_port_count < 4) desc_ports[desc_port_count++] = pname;
+                pos += 12;
+            } else if (dtype == 4) { // MACH_MSG_GUARDED_PORT_DESCRIPTOR (16 bytes)
+                if (pos + 16 > sent) return MACH_SEND_INVALID_DATA;
+                uint32_t pname = 0;
+                memcpy(&pname, buf + pos + 12, 4);
+                if (desc_port_count < 4) desc_ports[desc_port_count++] = pname;
+                pos += 16;
+            } else { // OOL / OOL_PORTS (16 bytes)
+                if (pos + 16 > sent) return MACH_SEND_INVALID_DATA;
+                pos += 16;
+            }
+        }
+    }
+
+    // XPC connection handshake ("w00t", 0x77303074):
+    // Descriptor 0 = server's receive port (client keeps send right, moves receive right here).
+    // Descriptor 1 = client's receive port for async XPC events.
+    if (id == 0x77303074u) {
+        if (desc_port_count >= 2) {
+            DarwinPort *conn_port = darwin_port(state, desc_ports[0]);
+            if (conn_port) {
+                conn_port->kind = DARWIN_PORT_DNSSD;
+                if (!conn_port->send_refs) conn_port->send_refs = 1;
+                conn_port->dnssd_reply_port = desc_ports[1];
+            }
+        }
+        return DARWIN_KERN_SUCCESS;
+    }
+
+    // Standard XPC data message carrying an @XPC v5 binary dictionary.
+    if (pos >= sent) return DARWIN_KERN_SUCCESS;
+    DarwinDnssdRequest req;
+    if (!darwin_dnssd_parse_request(buf + pos, sent - pos, &req))
+        return DARWIN_KERN_SUCCESS;
+    if (req.command != DARWIN_DNSSD_CMD_GETADDRINFO || !req.hostname[0])
+        return DARWIN_KERN_SUCCESS;
+
+    uint32_t reply_name = server->dnssd_reply_port ? server->dnssd_reply_port : local;
+    if (!reply_name) return DARWIN_KERN_SUCCESS;
+
+    // Resolve A and/or AAAA records via portable core/ DNS (unlocking ABI lock around UDP I/O).
+    DarwinDnsRecord recs[16];
+    size_t rec_count = 0;
+    int unlocked = 0;
+    if (darwin && darwin->unlock_before_wait && darwin->lock_after_wait) {
+        kernel_darwin_wait_unlock(task, darwin);
+        unlocked = 1;
+    }
+    if (req.protocols == 0 || req.protocols == 2) {
+        size_t n6 = darwin_mdns_resolve(task->process, req.hostname, 28 /* AAAA */,
+                                        recs + rec_count, 8);
+        rec_count += n6;
+    }
+    if (req.protocols == 0 || req.protocols == 1) {
+        size_t n4 = darwin_mdns_resolve(task->process, req.hostname, 1 /* A */,
+                                        recs + rec_count, 16 - rec_count);
+        rec_count += n4;
+    }
+    if (unlocked) kernel_darwin_wait_lock(task, darwin);
+
+    DarwinPort *reply_port = kernel_darwin_receive_port(state, reply_name);
+    if (!reply_port) return DARWIN_KERN_SUCCESS;
+
+    unsigned char xpc_out[4096];
+    size_t xpc_len = darwin_dnssd_build_response(&req, recs, rec_count, xpc_out, sizeof(xpc_out));
+    if (!xpc_len) return DARWIN_KERN_SUCCESS;
+
+    size_t padded = (xpc_len + 3u) & ~(size_t)3u;
+    DarwinMachPacket *packet = calloc(1, sizeof(*packet) + padded);
+    if (!packet) return DARWIN_KERN_NO_SPACE;
+    packet->header = (DarwinMachHeader){
+        .bits = MACH_MOVE_SEND << 8,
+        .size = (uint32_t)(sizeof(DarwinMachHeader) + xpc_len),
+        .remote_port = 0,
+        .local_port = reply_port->name,
+        .id = 0x10000000,
+    };
+    memcpy(packet->body, xpc_out, xpc_len);
+    darwin_audit_token(task, packet->audit);
+    darwin_mach_enqueue(task, darwin, reply_port, packet);
+    return DARWIN_KERN_SUCCESS;
+}
+
 static uint32_t darwin_configd_port(DarwinAbiState *state) {
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
     DarwinPort *port = darwin_port(state, name);
@@ -6359,6 +6479,20 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
     }
     if (request.id == DARWIN_BOOTSTRAP_LOOKUP && !strcmp(name, "com.apple.SystemConfiguration.configd")) {
         uint32_t right = darwin_configd_port(state);
+        if (!right) return DARWIN_KERN_NO_SPACE;
+        uint32_t version = darwin_process_version(table, task->process->pid);
+        size_t size = darwin_bootstrap_lookup_reply(message, reply->name, reply->sequence, pid, version, right, 0);
+        if (capacity < size || guest_copy_out(memory, receive_address, message, size)) {
+            DarwinPort *port = darwin_port(state, right);
+            if (port) *port = (DarwinPort){0};
+            return capacity < size ? MACH_RECEIVE_TOO_LARGE : MACH_RECEIVE_INVALID_DATA;
+        }
+        ++reply->sequence;
+        return 0;
+    }
+    if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
+        !strcmp(name, "com.apple.dnssd.service")) {
+        uint32_t right = darwin_dnssd_port(state);
         if (!right) return DARWIN_KERN_NO_SPACE;
         uint32_t version = darwin_process_version(table, task->process->pid);
         size_t size = darwin_bootstrap_lookup_reply(message, reply->name, reply->sequence, pid, version, right, 0);
@@ -11045,6 +11179,8 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         if (local && (!reply || reply->kind != DARWIN_PORT_RECEIVE)) return MACH_SEND_INVALID_RIGHT;
         return darwin_service_rpc(task, darwin, server, reply, send_address, sent, 0, bits, options, id);
     }
+    if ((options & 3) == MACH_SEND && server && server->kind == DARWIN_PORT_DNSSD && server->send_refs)
+        return darwin_dnssd_send(task, darwin, server, send_address, sent, bits, id, local);
     if ((args[1] & 3) != 3 || !reply || reply->kind != DARWIN_PORT_RECEIVE || local != receive)
         return DARWIN_KERN_NOT_SUPPORTED;
     if (destination == DARWIN_BOOTSTRAP && state->bootstrap_refs) {
@@ -13758,7 +13894,7 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
                 uint32_t mask = (res->ops && res->ops->poll_mask) ? res->ops->poll_mask(res->metadata)
                                                                   : (GUEST_EVENT_IN | GUEST_EVENT_OUT);
                 uint8_t tcp_state = 2; // TCPS_SYN_SENT
-                if ((mask & GUEST_EVENT_OUT) && !(mask & (GUEST_EVENT_HUP | GUEST_EVENT_ERR)))
+                if (guest_socket_is_connected(*res))
                     tcp_state = 4; // TCPS_ESTABLISHED
                 else if (mask & (GUEST_EVENT_HUP | GUEST_EVENT_ERR))
                     tcp_state = (mask & GUEST_EVENT_IN) ? 7 : 0; // TCPS_CLOSE_WAIT / TCPS_CLOSED
@@ -13805,7 +13941,17 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
         call.number = number == 105 ? 208 : 209;
         call.args[1] = (uint64_t)(int64_t)level;
         call.args[2] = (uint64_t)(int64_t)opt;
-        return kernel_darwin_linux_syscall(task, &call).value;
+        int64_t sockopt_ret = kernel_darwin_linux_syscall(task, &call).value;
+        if (sockopt_ret == 0 && number == 118 && level == 1 && opt == 4 && args[3] && args[4]) { // getsockopt(SOL_SOCKET, SO_ERROR)
+            uint32_t olen = 0;
+            int32_t lerr = 0;
+            if (!guest_copy_in(memory, args[4], &olen, sizeof(olen)) && olen >= sizeof(lerr) &&
+                !guest_copy_in(memory, args[3], &lerr, sizeof(lerr)) && lerr > 0) {
+                int32_t derr = darwin_abi_errno(lerr);
+                (void)guest_copy_out(memory, args[3], &derr, sizeof(derr));
+            }
+        }
+        return sockopt_ret;
     }
     case 104: case 98: case 409: case 133: case 413: { // bind, connect[_nocancel], sendto[_nocancel]
         int is_sendto = number == 133 || number == 413;
@@ -13897,9 +14043,10 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
         } LinuxMsghdr;
         _Static_assert(sizeof(DarwinMsghdr) == 48 && sizeof(LinuxMsghdr) == 56, "msghdr ABI");
         int is_send = number == 28 || number == 402;
+        int nosigpipe = 0;
         if (is_send && task->process->files && task->process->files->table) {
             GuestFileDescription *fd_desc = guest_fd_file(task->process->files->table, (int)args[0]);
-            if (fd_desc && guest_file_nosigpipe(fd_desc)) call.args[2] |= 0x4000u; // LINUX_MSG_NOSIGNAL
+            if (fd_desc && guest_file_nosigpipe(fd_desc)) nosigpipe = 1;
         }
         DarwinMsghdr dm;
         if (guest_copy_in(memory, args[1], &dm, sizeof(dm))) return -LINUX_EFAULT;
@@ -13971,6 +14118,7 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             call.number = is_send ? 211 : 212;
             call.args[1] = (uint64_t)scratch;
             call.args[2] = (uint64_t)(int64_t)darwin_sock_flags((int)args[2]);
+            if (nosigpipe) call.args[2] |= 0x4000u; // LINUX_MSG_NOSIGNAL
             ret = kernel_darwin_linux_syscall(task, &call).value;
             if (!is_send && ret >= 0 && !guest_copy_in(memory, (uint64_t)scratch, &lm, sizeof(lm))) {
                 dm.namelen = lm.namelen;

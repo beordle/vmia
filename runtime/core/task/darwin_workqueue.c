@@ -5,6 +5,7 @@
 #include "core/fd/fd_table.h"
 #include "core/fd/files.h"
 #include "core/mm/mm.h"
+#include "core/net/socket.h"
 #include "core/task/task.h"
 #include "core/task/sys_cred.h"
 
@@ -494,10 +495,9 @@ static void refresh_fd_watch(KernelProcess *process, DarwinWorkqueueEvent *slot)
     uint32_t mask = (res->ops && res->ops->poll_mask) ? res->ops->poll_mask(res->metadata) : GUEST_EVENT_IN | GUEST_EVENT_OUT;
     if (slot->event.filter == EVFILT_SOCK) {
         uint32_t fired = 0;
-        // An unconnected TCP socket reports POLLOUT|POLLHUP; only fire NOTE_CONNECTED
-        // once it is cleanly writable without HUP/ERR, and only report HUP/disconnect
-        // notes after NOTE_CONNECTED has been delivered (or if it wasn't requested).
-        if ((mask & GUEST_EVENT_OUT) && !(mask & (GUEST_EVENT_HUP | GUEST_EVENT_ERR)))
+        // Only fire NOTE_CONNECTED when the stream socket has actually completed connect()
+        // (brand-new unconnected IPv6 sockets report POLLOUT without HUP/ERR on Darwin hosts).
+        if (guest_socket_is_connected(*res))
             fired |= slot->subscribed_notes & NOTE_SOCK_CONNECTED;
         if (mask & GUEST_EVENT_ERR)
             fired |= slot->subscribed_notes & NOTE_SOCK_CONNRESET;

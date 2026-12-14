@@ -11,6 +11,7 @@
 #include "abi/darwin/wire.h"
 #include "core/task/darwin_configd.h"
 #include "core/task/darwin_devices.h"
+#include "core/task/darwin_dnssd.h"
 #include "core/task/darwin_mdns.h"
 #include "core/task/darwin_necp.h"
 
@@ -340,11 +341,102 @@ static void test_darwin_necp(void) {
     guest_fd_table_close_all(&table);
 }
 
+static void put_le32(unsigned char *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put_le64(unsigned char *p, uint64_t v) { memcpy(p, &v, 8); }
+
+static size_t append_xpc_key(unsigned char *buf, size_t pos, const char *key) {
+    size_t len = strlen(key) + 1;
+    size_t pad = (len + 3u) & ~(size_t)3u;
+    memset(buf + pos, 0, pad);
+    memcpy(buf + pos, key, len);
+    return pos + pad;
+}
+
+static size_t append_xpc_str(unsigned char *buf, size_t pos, const char *s) {
+    size_t len = strlen(s) + 1;
+    size_t pad = (len + 3u) & ~(size_t)3u;
+    put_le32(buf + pos, 0x9000u);
+    put_le32(buf + pos + 4, (uint32_t)len);
+    memset(buf + pos + 8, 0, pad);
+    memcpy(buf + pos + 8, s, len);
+    return pos + 8 + pad;
+}
+
+static void test_darwin_dnssd(void) {
+    // Build a synthetic @XPC v5 getaddrinfo request matching libdns_services.dylib.
+    unsigned char req_buf[512];
+    size_t p = 0;
+    put_le32(req_buf + p, 0x40585043u); p += 4; // "@XPC"
+    put_le32(req_buf + p, 5u); p += 4;          // version 5
+    put_le32(req_buf + p, 0xf000u); p += 4;     // dictionary
+    size_t root_sz_off = p; p += 4;
+    put_le32(req_buf + p, 3u); p += 4;          // 3 entries: command, id, params
+
+    p = append_xpc_key(req_buf, p, "command");
+    p = append_xpc_str(req_buf, p, "getaddrinfo");
+
+    p = append_xpc_key(req_buf, p, "id");
+    put_le32(req_buf + p, 0x4000u); p += 4;
+    put_le64(req_buf + p, 7u); p += 8;
+
+    p = append_xpc_key(req_buf, p, "params");
+    put_le32(req_buf + p, 0xf000u); p += 4;
+    size_t params_sz_off = p; p += 4;
+    put_le32(req_buf + p, 4u); p += 4;          // use_failover, hostname, protocols, service_scheme
+    p = append_xpc_key(req_buf, p, "use_failover");
+    put_le32(req_buf + p, 0x2000u); p += 4;     // bool
+    put_le32(req_buf + p, 1u); p += 4;
+    p = append_xpc_key(req_buf, p, "hostname");
+    p = append_xpc_str(req_buf, p, "localhost");
+    p = append_xpc_key(req_buf, p, "protocols");
+    put_le32(req_buf + p, 0x4000u); p += 4;
+    put_le64(req_buf + p, 0u); p += 8;
+    p = append_xpc_key(req_buf, p, "service_scheme");
+    p = append_xpc_str(req_buf, p, "_443._https");
+
+    put_le32(req_buf + params_sz_off, (uint32_t)(p - (params_sz_off + 4)));
+    put_le32(req_buf + root_sz_off, (uint32_t)(p - (root_sz_off + 4)));
+
+    DarwinDnssdRequest req;
+    CHECK(darwin_dnssd_parse_request(req_buf, p, &req));
+    CHECK_EQ(req.command, DARWIN_DNSSD_CMD_GETADDRINFO);
+    CHECK_EQ(req.id, 7u);
+    CHECK(!strcmp(req.hostname, "localhost"));
+    CHECK_EQ(req.protocols, 0u);
+    CHECK_EQ(req.has_service_scheme, 1);
+
+    // Build positive A + AAAA response (with negative HTTPS record for service_scheme).
+    DarwinDnsRecord recs[2] = {
+        {.type = 28, .rdlen = 16, .ttl = 300, .rdata = {[15] = 1}},
+        {.type = 1, .rdlen = 4, .ttl = 300, .rdata = {127, 0, 0, 1}},
+    };
+    unsigned char rsp_buf[2048];
+    size_t rn = darwin_dnssd_build_response(&req, recs, 2, rsp_buf, sizeof(rsp_buf));
+    CHECK(rn > 64 && (rn & 3u) == 0);
+    uint32_t magic = 0, ver = 0, rtype = 0, rbody = 0;
+    memcpy(&magic, rsp_buf, 4);
+    memcpy(&ver, rsp_buf + 4, 4);
+    memcpy(&rtype, rsp_buf + 8, 4);
+    memcpy(&rbody, rsp_buf + 12, 4);
+    CHECK_EQ(magic, 0x40585043u);
+    CHECK_EQ(ver, 5u);
+    CHECK_EQ(rtype, 0xf000u);
+    CHECK_EQ(rbody, rn - 16);
+
+    // Negative response (count == 0) must also serialize cleanly.
+    size_t neg_n = darwin_dnssd_build_response(&req, NULL, 0, rsp_buf, sizeof(rsp_buf));
+    CHECK(neg_n > 64 && (neg_n & 3u) == 0);
+
+    // Reject truncated input.
+    CHECK(!darwin_dnssd_parse_request(req_buf, 12, &req));
+}
+
 int main(void) {
     test_guarded_fd_and_replace();
     test_darwin_iflist();
     test_darwin_mdns_ipc();
     test_darwin_configd();
     test_darwin_necp();
+    test_darwin_dnssd();
     return check_result();
 }

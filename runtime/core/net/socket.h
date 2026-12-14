@@ -103,6 +103,8 @@ int guest_socket_fcntl(GuestFdResource resource, unsigned command, uint64_t valu
 // sends through a proxy (core/net/egress.h) moves its handshake along here, and is not ready
 // until the proxy has answered.
 uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events);
+// Returns 1 if `resource` is a connected stream socket, 0 if unconnected/connecting/refused.
+int guest_socket_is_connected(GuestFdResource resource);
 // The host events (GUEST_EVENT_*) a wait for `requested` sleeps on with the socket's host handle:
 // `requested`, or while a proxy handshake goes on, what the handshake waits for.
 // With a recheck flag, guest-only thresholds can defer native read interest to a timed resample.

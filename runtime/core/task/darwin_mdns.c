@@ -166,15 +166,10 @@ static size_t build_dns_query(uint16_t id, const char *name, uint16_t qtype, uin
     return pos;
 }
 
-typedef struct {
-    uint16_t type;
-    uint16_t rdlen;
-    uint32_t ttl;
-    uint8_t rdata[16];
-} MdnsRecord;
+typedef DarwinDnsRecord MdnsRecord;
 
-static size_t resolve_dns(DarwinMdnsConn *conn, const char *name, uint16_t qtype,
-                          MdnsRecord *records, size_t max_records) {
+static size_t resolve_dns_with_id(KernelProcess *process, uint16_t id, const char *name,
+                                  uint16_t qtype, MdnsRecord *records, size_t max_records) {
     if (!name || !*name) return 0;
     // Strip trailing dot for comparisons.
     char clean[256];
@@ -205,15 +200,14 @@ static size_t resolve_dns(DarwinMdnsConn *conn, const char *name, uint16_t qtype
     }
 
     uint8_t servers[3][4];
-    size_t scount = read_nameservers(conn->process, servers, 3);
+    size_t scount = read_nameservers(process, servers, 3);
     uint8_t qbuf[512], rbuf[1024];
-    uint16_t id = ++conn->dns_id;
     size_t qlen = build_dns_query(id, clean, qtype, qbuf, sizeof(qbuf));
     if (!qlen) return 0;
 
     int64_t rlen = -1;
     for (size_t s = 0; s < scount; ++s) {
-        rlen = guest_socket_dns_exchange(conn->process ? conn->process->sockets : NULL,
+        rlen = guest_socket_dns_exchange(process ? process->sockets : NULL,
                                          servers[s], qbuf, qlen, rbuf, sizeof(rbuf));
         if (rlen >= 12) break;
     }
@@ -247,6 +241,24 @@ static size_t resolve_dns(DarwinMdnsConn *conn, const char *name, uint16_t qtype
         off += rdlen;
     }
     return count;
+}
+
+static size_t resolve_dns(DarwinMdnsConn *conn, const char *name, uint16_t qtype,
+                          MdnsRecord *records, size_t max_records) {
+    return resolve_dns_with_id(conn->process, ++conn->dns_id, name, qtype, records, max_records);
+}
+
+size_t darwin_mdns_resolve(KernelProcess *process, const char *name, uint16_t qtype,
+                           DarwinDnsRecord *records, size_t max_records) {
+    uint32_t h = 2166136261u ^ qtype;
+    if (name) {
+        for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+            h ^= *p;
+            h *= 16777619u;
+        }
+    }
+    uint16_t id = (uint16_t)((h ^ (h >> 16)) | 1u);
+    return resolve_dns_with_id(process, id, name, qtype, records, max_records);
 }
 
 static void emit_query_reply(DarwinMdnsConn *conn, const uint8_t ctx_reg[12], const char *fullname,
