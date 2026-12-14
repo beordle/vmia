@@ -1902,6 +1902,7 @@ static void show_cpu(KernelProcess *process) {
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
     worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
+    worker.mounts.vfs.proc.cpu = &worker.cpu;
 }
 
 // ---- Snapshots (core/snapshot/snapshot.h, refactor/11-snapshot.md) ----------------------------------------

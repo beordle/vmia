@@ -58,6 +58,20 @@ class RunnerPolicy(unittest.TestCase):
         self.check(False, ref=merge, kind="pull_request", workflow="runtime", head_repo=1494010421,
                    GITHUB_TRIGGERING_ACTOR="someone")
 
+    def test_perf(self):
+        # The performance matrix on main: its schedule and a dispatch (guard.sh only: the Windows
+        # runner does not run it, and guard.ps1 does not admit it).
+        linux = os.name != "nt"
+        self.check(linux, kind="schedule", workflow="perf")
+        self.check(linux, kind="workflow_dispatch", workflow="perf")
+        self.check(False, kind="push", workflow="perf")
+        self.check(False, kind="schedule", workflow="runtime")
+        self.check(False, kind="schedule", workflow="release")
+        self.check(False, ref="refs/heads/topic", kind="schedule", workflow="perf")
+        self.check(False, ref=TAG, kind="push", workflow="perf", created=True)
+        self.check(False, kind="pull_request", workflow="perf")
+        self.check(False, kind="schedule", workflow="perf", GITHUB_TRIGGERING_ACTOR="someone")
+
     def test_merge_group(self):
         queue = "refs/heads/gh-readonly-queue/main/pr-12-" + "0123456789abcdef" * 2 + "01234567"
         self.check(True, ref=queue, kind="merge_group", workflow="runtime")

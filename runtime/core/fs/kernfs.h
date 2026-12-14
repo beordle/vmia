@@ -14,6 +14,7 @@
 #include "../guest.h"
 #include "core/event/waiter.h"
 #include "core/fd/serial.h"
+#include "abi/cpu_model.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -131,6 +132,9 @@ typedef struct KernelProcFs {
     // The guest CPU's features as /proc/cpuinfo lists them (abi/cpu_model.h,
     // guest_cpu_features_text); NULL for a fixed list. Lives as long as the process.
     const char *cpu_features;
+    // The model those features are of, for its vendor_id, family, model and stepping (x86-64);
+    // NULL: GenuineIntel and no signature. Lives as long as the process.
+    const GuestCpuModel *cpu;
     char exe_path[KERNEL_PATH_MAX];
     // The executable, open: what opening the magic link exe yields; optional.
     GuestFileDescription *exe_file;

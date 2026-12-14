@@ -45,7 +45,8 @@ GitHub 的合并队列只给组织拥有的公开仓库（或 Enterprise Cloud �
   搬到本仓库的分支再开 pull request。
 - `merge_group`：ref 是 `gh-readonly-queue/main/pr-N-<40 位 sha>`（有队列以后）。
 
-`tests/release/runner_policy.py` 覆盖这些情况。
+`tests/release/runner_policy.py` 覆盖这些情况。另外，main 上的 `schedule` 和 dispatch 放行
+`perf.yml`（夜间性能矩阵，`55-perf-matrix.md`），它不在队列里，也不写任何东西。
 
 ## 5. 没做的、没验证的
 

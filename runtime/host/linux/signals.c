@@ -219,9 +219,15 @@ static void route_signal(int signal, HostSignalRoute route) {
 // The host's default action, which is Linux's: the signal is raised on this thread with it. Never
 // a stop: the kernel parks a stopped process itself (job_stopped). The guest's core dump is the
 // kernel's to report (core/instance/process_table.h, kernel_ptable_exit): the host dumps none of the worker.
+// A limit of 0 is not enough: a core_pattern that pipes to a program (systemd-coredump, apport) is
+// started whatever RLIMIT_CORE says, and the worker does not end until that program lets go of it,
+// which a busy host may take seconds to do (GitHub's ubuntu-24.04 runners pipe to systemd-coredump).
+// A process that is not dumpable dumps to no core_pattern (do_coredump); it is not while it ends.
 static void default_action(int signal) {
     static const struct rlimit no_core = {0, 0};
     syscall(SYS_prlimit64, 0, RLIMIT_CORE, &no_core, NULL);
+    int dumpable = (int)syscall(SYS_prctl, PR_GET_DUMPABLE, 0, 0, 0, 0);
+    syscall(SYS_prctl, PR_SET_DUMPABLE, 0, 0, 0, 0);
     HostSigaction action = {.handler = SIG_DFL}, previous;
     host_sigaction(signal, &action, &previous);
     uint64_t unblock = UINT64_C(1) << (signal - 1), mask;
@@ -231,6 +237,7 @@ static void default_action(int signal) {
     if (linux_signal_self(signal)) syscall(SYS_exit_group, 128 + signal);
     syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, sizeof(mask));
     host_sigaction(signal, &previous, NULL);
+    if (dumpable == 1) syscall(SYS_prctl, PR_SET_DUMPABLE, 1, 0, 0, 0);
 }
 
 // Ends the process as Linux does when execve fails after the old program is gone.

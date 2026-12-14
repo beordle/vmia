@@ -5,14 +5,22 @@
 # xterm.js (runtime/third_party/xterm/), vmia.wasm (tools/build_wasm.sh) and rootfs.pack, an
 # ELFROOT image of ROOTFS (tools/pack_rootfs.py; an Alpine minirootfs, as AGENTS.md fetches it), and
 # beside it rootfs.aot and rootfs.aot.d/, the code made ahead of time of it for this vmia.wasm
-# (tools/aot_wasm_image.sh; refactor/39-aot.md, sections 7 and 10).
+# (tools/aot_wasm_image.sh; refactor/39-aot.md, sections 7 and 10). The pack is also
+# rootfs-SHA256.pack, its name its content's digest (site.json's pack): the page loads that one and
+# names it as the root source of its snapshots, so that a snapshot finds the very pack it was taken
+# on after the site is built again (refactor/39-terminals.md, section 6.3).
 #
-#   sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/] [--single-file OUT.html] ROOTFS OUT_DIR
+#   sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/ [--wisp-ticket PATH]]
+#       [--repo https://URL] [--single-file OUT.html] ROOTFS OUT_DIR
 #
 # --sdk DIR takes a prebuilt @vmia/runtime installation, skipping Zig and offline AOT.
 # Single-file HTML needs the source build.
 # --wisp names the site's default relay (site.json): the page's guest has a network without
-# ?wisp=, and ?wisp=off turns it off. Without --wisp there is no site.json and no default.
+# ?wisp=, and ?wisp=off turns it off. Without --wisp there is no default. --wisp-ticket names where
+# the site mints the relay's tickets (the page's Worker: /ticket; refactor/40-wisp.md, section 7.2):
+# the page then fetches one for each WebSocket to the default relay. site.json holds what the page
+# takes from the site (refactor/39-terminals.md, section 6). --repo is the project's repository, which
+# the page's banner links to; without it the banner has no link.
 #
 # Needs zig (ZIG) and python3; for the code made ahead of time Node (NODE, default: node on PATH)
 # and a C compiler (CC), without which it says so and the page interprets everything (about a
@@ -23,6 +31,8 @@ set -eu
 
 sdk=
 relay=
+ticket=
+repo=
 single_file=
 while [ "$#" -gt 0 ]; do
     case "${1:-}" in
@@ -34,6 +44,18 @@ while [ "$#" -gt 0 ]; do
                 ws://*|wss://*) ;;
                 *) printf 'build_web: --wisp takes a ws:// or wss:// URL, not %s\n' "$relay" >&2; exit 2 ;;
             esac
+            ;;
+        --wisp-ticket)
+            [ "$#" -ge 2 ] || { printf '%s\n' 'build_web: --wisp-ticket requires a path' >&2; exit 2; }
+            ticket=$2
+            shift 2
+            ;;
+        --repo)
+            case ${2:-} in
+                https://*) repo=$2 ;;
+                *) printf '%s\n' 'build_web: --repo takes an https:// URL' >&2; exit 2 ;;
+            esac
+            shift 2
             ;;
         --sdk)
             [ -n "${2:-}" ] || { echo 'build_web: --sdk requires an installed SDK directory' >&2; exit 2; }
@@ -49,7 +71,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 if [ "$#" -ne 2 ]; then
-    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/] [--single-file OUT.html] ROOTFS OUT_DIR' >&2
+    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/ [--wisp-ticket PATH]] [--repo https://URL] [--single-file OUT.html] ROOTFS OUT_DIR' >&2
+    exit 2
+fi
+if [ -n "$ticket" ] && [ -z "$relay" ]; then
+    printf '%s\n' 'build_web: --wisp-ticket needs --wisp' >&2
     exit 2
 fi
 rootfs=$1
@@ -72,6 +98,9 @@ else
 fi
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$rootfs" "$out/rootfs.pack"
+rm -f "$out"/rootfs-*.pack
+pack=rootfs-$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$out/rootfs.pack").pack
+ln -f "$out/rootfs.pack" "$out/$pack" 2>/dev/null || cp "$out/rootfs.pack" "$out/$pack"
 rm -rf "$out/rootfs.aot" "$out/rootfs.aot.d" "$out/rootfs.aot.json"
 if [ -n "$sdk" ]; then
     echo 'build_web: using packaged runtime without ahead-of-time images'
@@ -98,11 +127,11 @@ cp "$runtime/embed/web/index.html" "$runtime/embed/web/mini_desktop.html" "$runt
 # The one-line installers of the native vmia (refactor/51-release.md): the page's site serves them
 # (curl -fsSL https://play.wisp.me/install.sh | sh); they download from GitHub Releases.
 cp "$runtime/../install.sh" "$runtime/../install.ps1" "$out/"
-if [ -n "$relay" ]; then
-    python3 -c 'import json, sys; print(json.dumps({"wisp": sys.argv[1]}))' "$relay" >"$out/site.json"
-else
-    rm -f "$out/site.json"
-fi
+# What the page takes from the site (page.mjs): each key only when it has a value.
+python3 -c 'import json, sys
+pairs = zip(sys.argv[1::2], sys.argv[2::2])
+print(json.dumps({key: value for key, value in pairs if value}, indent=1))' \
+    pack "$pack" wisp "$relay" ticket "$ticket" repo "$repo" >"$out/site.json"
 mkdir -p "$out/probe"
 cp "$runtime/embed/web/probe/index.html" "$runtime/embed/web/probe/probe.mjs" "$runtime/embed/web/probe/worker.mjs" \
     "$out/probe/"

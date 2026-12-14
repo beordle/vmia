@@ -2573,6 +2573,11 @@ static uint64_t read_tsc(void *ctx) {
     return (uint64_t)kernel_clock_monotonic_ns();
 }
 
+// CPUID leaf 1's EAX of the CPU the interpreter answers for, as GenuineIntel: a Haswell's (family
+// 6, model 0x3c, stepping 3). A fresh guest's model records it (GuestCpuModel.signature), so it
+// keeps it on another host; a restored one is shown its own.
+enum { WASM_CPU_SIGNATURE = 0x000306c3 };
+
 static void wasm_host_cpuid(void *ctx, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]) {
     (void)ctx;
     switch (leaf) {
@@ -2583,7 +2588,7 @@ static void wasm_host_cpuid(void *ctx, uint32_t leaf, uint32_t subleaf, uint32_t
         regs[2] = 0x6c65746eu; // "ntel"
         break;
     case 1:
-        regs[0] = 0x000306c3u;
+        regs[0] = WASM_CPU_SIGNATURE;
         regs[1] = 0x00010800u;
         regs[2] = 0xffffffffu;
         regs[3] = 0xffffffffu;
@@ -3592,6 +3597,7 @@ static const char *mount_file_systems(WasmProcess *self) {
         kernel_mount_table_build(&worker.mounts, &plan, &self->kernel_files, &process, &worker.instance.instance);
     if (failed) return failed;
     worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
+    worker.mounts.vfs.proc.cpu = &worker.cpu;
     return NULL;
 }
 
@@ -4291,6 +4297,7 @@ int instance_start(const RunSpec *spec) {
     }
     message = guest_cpu_model_init(&worker.cpu, GUEST_X86_64, baseline, NULL, NULL);
     if (message) return fail(message);
+    worker.cpu.signature = WASM_CPU_SIGNATURE; // the vendor, GenuineIntel, is the model's without a host
     if (guest_cpu_model_check(&worker.cpu, &worker.executes, NULL, NULL))
         return fail("the interpreter runs x86-64-v3-crypto at most: --cpu x86-64-v3-crypto");
     guest_isa_policy_init(&worker.isa, &worker.cpu, &worker.executes, &x86_isa_translator);

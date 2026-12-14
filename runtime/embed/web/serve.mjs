@@ -6,10 +6,17 @@
 // works without them too (--no-isolation shows it).
 //
 //   node runtime/embed/web/serve.mjs DIR [--port PORT] [--host HOST] [--no-isolation] [--shared DIR]
+//       [--ticket-secret-file FILE] [--site-json FILE]
 //
 // Listens on 127.0.0.1:8080 by default. Only for development: it serves every file below DIR.
 // /s is the shared sessions of the page's Share link (cloudflare/snapshots.mjs, the Worker's own
 // code), kept in --shared DIR (default: a new directory under the system's temporary one).
+// Every response has the site's security headers (cloudflare/headers.mjs: the content security
+// policy as the Worker sends it, with http: and ws: connections besides, to this machine's relay).
+// /ticket mints the Wisp relay's tickets as the Worker does (cloudflare/site.mjs handleTicket) with
+// the secret in --ticket-secret-file FILE, for a Node relay given the same file
+// (refactor/40-wisp.md, section 7.2); without it /ticket is 503. --site-json FILE is served as
+// /site.json in place of DIR's (check H: one directory, pages with and without the site's relay).
 import {createServer} from 'node:http';
 import {createConnection} from 'node:net';
 import {createHash} from 'node:crypto';
@@ -20,6 +27,8 @@ import {basename, extname, join, resolve, sep} from 'node:path';
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {handleSnapshots} from './cloudflare/snapshots.mjs';
+import {handleTicket} from './cloudflare/site.mjs';
+import {securityHeaders} from './cloudflare/headers.mjs';
 
 const types = {
   '.html': 'text/html; charset=utf-8',
@@ -36,9 +45,11 @@ const types = {
   '.ico': 'image/x-icon',
 };
 
-const usage = 'usage: node serve.mjs DIR [--port PORT] [--host HOST] [--cos DIR] [--shared DIR] [--no-isolation]';
+const usage = 'usage: node serve.mjs DIR [--port PORT] [--host HOST] [--cos DIR] [--shared DIR] [--no-isolation] ' +
+  '[--ticket-secret-file FILE] [--site-json FILE]';
 const args = process.argv.slice(2);
 let root = null, cosDir = null, sharedDir = null, port = 8080, host = '127.0.0.1', isolation = true;
+let ticketSecret = null, siteJson = null;
 while (args.length) {
   const word = args.shift();
   if (word === '--port') port = Number(args.shift());
@@ -46,6 +57,8 @@ while (args.length) {
   else if (word === '--host') host = args.shift();
   else if (word === '--cos') cosDir = resolve(args.shift());
   else if (word === '--no-isolation') isolation = false;
+  else if (word === '--ticket-secret-file') ticketSecret = readFileSync(args.shift(), 'utf8').trim();
+  else if (word === '--site-json') siteJson = resolve(args.shift());
   else if (!word.startsWith('-') && root === null) root = resolve(word);
   else root = undefined;
 }
@@ -175,7 +188,7 @@ function getOrCreateWs(id) {
 }
 
 const server = createServer((request, response) => {
-  const headers = {'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff'};
+  const headers = {'Cache-Control': 'no-cache'};
   if (isolation) {
     headers['Cross-Origin-Opener-Policy'] = 'same-origin';
     headers['Cross-Origin-Embedder-Policy'] = 'require-corp';
@@ -190,6 +203,21 @@ const server = createServer((request, response) => {
     path = decodeURIComponent(new URL(request.url, 'http://host').pathname);
   } catch {
     return fail(400, 'bad path');
+  }
+  Object.assign(headers, securityHeaders(path.replace(/^\/+/, '').replace(/(^|\/)$/, '$1index.html'), {local: true}));
+
+  if (path === '/ticket') {
+    const ip = request.socket.remoteAddress?.replace(/^::ffff:/, '');
+    handleTicket(new Request(new URL(request.url, 'http://host'), {method: request.method}), {secret: ticketSecret, ip})
+      .then(async answer => {
+        response.writeHead(answer.status, {...headers, ...Object.fromEntries(answer.headers)});
+        response.end(Buffer.from(await answer.arrayBuffer()));
+      }, error => fail(500, error.message));
+    return;
+  }
+  if (path === '/site.json' && siteJson) {
+    const stat = statSync(siteJson);
+    return serveFileWithRange(request, response, headers, siteJson, stat, types['.json']);
   }
 
   if (path === '/s' || path.startsWith('/s/')) {

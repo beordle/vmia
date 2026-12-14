@@ -2,7 +2,7 @@
 """The performance benchmark suite of vmia (tests/perf/README.md).
 
     bench.py list
-    bench.py run [--matrix full|main] [--cases PATTERN...] --out DIR [comparator options]
+    bench.py run [--matrix full|main|ci] [--cases PATTERN...] --out DIR [comparator options]
     bench.py report DIR/results.json [--out REPORT.md]
     bench.py gate --out DIR [--update]
 
@@ -14,6 +14,9 @@ fixed subset, native and vmia only, compared by ratio to native with baseline/li
 Needs an x86-64 Linux host, root (the native comparator runs rootfs cases in a chroot), zig for the
 static musl guest programs (ZIG) and a host C compiler (CC, default cc);
 WORKER_CC builds the worker with another compiler (runtime/tools/build_linux.sh).
+`run --matrix ci` is the performance matrix's set (README.md, "The performance matrix"): native
+and vmia only, on an x86-64 or AArch64 Linux host; with --rootless it needs no root (native runs
+the run's own programs in place); with --wasm-node NODE vmia.wasm in Node as well (x86-64 hosts).
 """
 
 import argparse
@@ -39,6 +42,8 @@ import uuid
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parent.parent
 sys.path.insert(0, str(HERE))
+
+ARCH = platform.machine()
 
 import memory  # noqa: E402
 import runners  # noqa: E402
@@ -96,6 +101,12 @@ def describe_host():
             model = line.split(':', 1)[1].strip()
         elif line.startswith('flags') and not flags:
             flags = set(line.split(':', 1)[1].split())
+    if not model:
+        # AArch64's /proc/cpuinfo names no model; lscpu names the core (Neoverse-N2).
+        for line in run_text(['lscpu']).splitlines():
+            if line.strip().startswith('Model name:'):
+                model = line.split(':', 1)[1].strip()
+                break
     level = 'v1'
     for name, needed in X86_64_LEVELS:
         if not needed <= flags:
@@ -138,7 +149,7 @@ def load():
 # Building the worker and the guest programs
 
 
-def build(out, zig, cc, rootfs, wine):
+def build(out, zig, cc, rootfs, wine, wasm=False):
     """Builds into OUT and returns the paths the runners need. OUT/root is the bench root (static
     programs at /bench/run); OUT/host the programs linked against the host's C library."""
     out.mkdir(parents=True, exist_ok=True)
@@ -148,8 +159,8 @@ def build(out, zig, cc, rootfs, wine):
     worker_env['ZIG'] = zig
     if os.environ.get('WORKER_CC'):
         worker_env['CC'] = os.environ['WORKER_CC']
-    subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_linux.sh'), str(out / 'build')], check=True,
-                   env=worker_env)
+    subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_linux.sh'), str(out / 'build'),
+                    *(['--arch', 'aarch64'] if ARCH == 'aarch64' else [])], check=True, env=worker_env)
     root = out / 'root'
     run_dir = root / 'bench/run'
     for directory in (run_dir, root / 'bench/work', root / 'proc', root / 'dev', root / 'tmp'):
@@ -158,7 +169,7 @@ def build(out, zig, cc, rootfs, wine):
               ('calls', 'calls.c', []), ('forks', 'forks.c', []), ('jit', 'jit.c', []),
               ('mt', 'mt.c', []), ('mtio', 'mtio.c', [])]
     for name, source, flags in static:
-        subprocess.run([zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', *flags, str(HERE / source),
+        subprocess.run([zig, 'cc', '-target', f'{ARCH}-linux-musl', '-O2', '-static', *flags, str(HERE / source),
                         '-o', str(run_dir / name)], check=True)
     # The tree io.walk-image walks, made once (micro -m).
     tree = root / 'bench/tree'
@@ -182,6 +193,19 @@ def build(out, zig, cc, rootfs, wine):
         for script in ('app.sh', 'pyloop.py', 'node_loop.js', 'node_jit.js', 'node_wasm.js', 'node_mt.js'):
             shutil.copy(HERE / script, rootfs / 'bench' / script)
     built = {'worker': out / 'build/vmia', 'root': root, 'host': host}
+    if wasm:
+        # vmia.wasm, and the bench root packed as its image (runners.VmiaWasm), before any run
+        # writes into the root.
+        wasm_env = {**worker_env}
+        wasm_env.pop('CC', None)
+        subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_wasm.sh'), str(out / 'wasm')], check=True,
+                       env=wasm_env, stdout=subprocess.DEVNULL)
+        sys.path.insert(0, str(REPOSITORY / 'runtime/tools'))
+        from pack_rootfs import pack_rootfs
+        pack = out / 'wasm/bench.pack'
+        pack_rootfs(root, pack.resolve(), ('.',))
+        built['wasm'] = out / 'wasm/vmia.wasm'
+        built['wasm_pack'] = pack
     if wine:
         subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_windows.sh'), str(out / 'win'),
                         '--zig', zig, '--engine-test'], check=True, stdout=subprocess.DEVNULL)
@@ -439,9 +463,19 @@ def make_runners(args, built, roots, state):
     """(main configurations, extra configurations): the extra ones (CPU baselines, wine) only run
     the cases README.md's matrix crosses them with."""
     worker = built['worker']
-    main = [runners.Native(roots), runners.Vmia(worker, roots, 'host')]
+    main = [runners.Native(roots, chroot=not getattr(args, 'rootless', False)),
+            runners.Vmia(worker, roots, 'host', cpu_option=ARCH == 'x86_64')]
     extra = []
     if args.matrix == 'gate':
+        return main, extra
+    if 'wasm' in built:
+        main.append(runners.VmiaWasm(args.wasm_node, REPOSITORY / 'runtime/embed/js/node.mjs', built['wasm'],
+                                     built['wasm_pack']))
+    if args.matrix == 'ci':
+        # The performance matrix: native and vmia only (README.md, "The performance matrix").
+        if getattr(args, 'configs', None):
+            keep = set(args.configs) | {'native'}
+            main = [runner for runner in main if runner.label in keep]
         return main, extra
     # Other builds of the workers, for A/B comparisons interleaved within one run (README,
     # "Comparing builds").
@@ -710,8 +744,11 @@ class Session:
         self.rootfs = None
         if not gate and args.rootfs and (Path(args.rootfs) / 'bench/manifest.json').exists():
             self.rootfs = Path(args.rootfs).resolve()
+        if getattr(args, 'rootless', False):
+            # Without root the benchmark rootfs's programs cannot run natively (runners.Native).
+            self.rootfs = None
         want_wine = args.matrix == 'full' and bool(shutil.which(args.wine or 'wine'))
-        self.built = build(out, self.zig, self.cc, self.rootfs, want_wine)
+        self.built = build(out, self.zig, self.cc, self.rootfs, want_wine, wasm=bool(getattr(args, 'wasm_node', None)))
         # The tree as it was built, whatever changes while the cases run.
         self.build_info = describe_build(self.built['worker'], self.zig, self.cc)
         self.roots = {'bench': str(self.built['root']), 'host': '/', 'overlay': str(self.built['root']),
@@ -738,7 +775,8 @@ class Session:
         after every PROBE_EVERY cases; a drift between two probes marks the results measured
         between them noisy."""
         results, pending = [], []
-        with RootDevices([self.roots[name] for name in ('bench', 'alpine') if name in self.roots]):
+        devices = [] if getattr(self.args, 'rootless', False) else [self.roots[n] for n in ('bench', 'alpine') if n in self.roots]
+        with RootDevices(devices):
             previous = self.probe.take('before')
             for index, case in enumerate(cases):
                 records = run_case(case, configs_for(case, self.main, self.extra), self.ctx, self.args, self.log)
@@ -766,7 +804,8 @@ class Session:
             'schema': SCHEMA, 'backend': 'linux', 'host': describe_host(),
             'build': self.build_info, 'comparators': {},
             'tools': tools_metadata(args),
-            'options': {'matrix': args.matrix, 'repeat': args.repeat, 'warmup': args.warmup,
+            'options': {'matrix': args.matrix, 'rootless': bool(getattr(args, 'rootless', False)),
+                        'repeat': args.repeat, 'warmup': args.warmup,
                         'budget_ms': args.budget_ms, 'lock': args.lock,
                         'pin': {k: sorted(v) for k, v in self.ctx.pins.items()}},
             'started': started, 'finished': now(),
@@ -1097,9 +1136,15 @@ def main():
     commands.add_parser('list')
     run = commands.add_parser('run')
     comparator_options(run)
-    run.add_argument('--matrix', choices=('full', 'main'), default='full',
-                     help='full: README.md\'s matrix; main: native, vmia, runsc, qemu only')
-    run.add_argument('--cases', nargs='*', default=['all'])
+    run.add_argument('--matrix', choices=('full', 'main', 'ci'), default='full',
+                     help='full: README.md\'s matrix; main: native, vmia, runsc, qemu only; ci: native and '
+                          'vmia, and the cases of workloads.CI unless --cases names others')
+    run.add_argument('--cases', nargs='*')
+    run.add_argument('--rootless', action='store_true',
+                     help='without root: native runs the run\'s own programs in place (no chroot); the '
+                          'benchmark rootfs\'s cases are skipped')
+    run.add_argument('--wasm-node', metavar='NODE',
+                     help='also run vmia.wasm in this Node (configuration vmia-wasm; x86-64 hosts)')
     run.add_argument('--rootfs', default=str(DEFAULT_CACHE / 'rootfs'))
     run.add_argument('--runsc', default=str(DEFAULT_CACHE / 'tools/runsc'))
     run.add_argument('--qemu', default='qemu-x86_64')
@@ -1136,10 +1181,14 @@ def main():
         else:
             print(text)
         return 0
-    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
-        raise SystemExit('bench: needs an x86-64 Linux host')
-    if os.geteuid() != 0:
-        raise SystemExit('bench: needs root (the native comparator chroots into the roots)')
+    if platform.system() != 'Linux' or ARCH not in ('x86_64', 'aarch64'):
+        raise SystemExit('bench: needs an x86-64 or AArch64 Linux host')
+    if ARCH != 'x86_64' and (args.command == 'gate' or args.matrix != 'ci'):
+        raise SystemExit('bench: on AArch64 only `run --matrix ci` (native and the Linux AArch64 worker)')
+    if getattr(args, 'wasm_node', None) and ARCH != 'x86_64':
+        raise SystemExit('bench: --wasm-node needs an x86-64 host (vmia.wasm runs x86-64 guests)')
+    if os.geteuid() != 0 and not getattr(args, 'rootless', False):
+        raise SystemExit('bench: needs root (the native comparator chroots into the roots), or run --rootless')
     if args.command == 'gate':
         args.repeat = args.repeat or 5
         args.budget_ms = args.budget_ms or 100
@@ -1150,7 +1199,8 @@ def main():
     started = now()
     session = Session(args, out)
     try:
-        results = session.run(workloads.select(args.cases))
+        cases = args.cases or (list(workloads.CI) if args.matrix == 'ci' else ['all'])
+        results = session.run(workloads.select(cases))
     finally:
         session.close()
     document = session.document(results, started)

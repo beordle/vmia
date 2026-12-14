@@ -1642,7 +1642,11 @@ export class Vmia {
       if (root >= 0 && args[root + 1]) await this.#prepareImageDigest(args[root + 1].replace(/:(ro|rw)$/, ''));
     }
     const argv = this.#alloc(4 * words.length + 4);
-    words.forEach((word, i) => this.#view().setUint32(argv + 4 * i, this.#string(word), true));
+    // Each string first: its allocation may grow the memory, which detaches a view taken before it.
+    words.forEach((word, i) => {
+      const at = this.#string(word);
+      this.#view().setUint32(argv + 4 * i, at, true);
+    });
     this.#view().setUint32(argv + 4 * words.length, 0, true);
     const started = this.#exports.vmia_main(words.length, argv);
     if (started) return started;

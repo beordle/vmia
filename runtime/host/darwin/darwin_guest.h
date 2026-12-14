@@ -105,6 +105,9 @@ typedef struct {
 // memory is `memory`, in `space` when window_memory.h keeps it (NULL: the engine keeps it itself, in
 // the host's own memory).
 KernelProcess *darwin_guest_process(void);
+// The CPU the guest is shown (abi/cpu_model.h), for /proc/cpuinfo's vendor_id, family, model and
+// stepping; it must live as long as the guest.
+void darwin_guest_show_cpu(const GuestCpuModel *model);
 
 // Several guest processes in this host process (refactor/22-single-process.md, section 15). From
 // darwin_guest_set_inprocess on (once, before the root's first program runs, with `inprocess` set up

@@ -28,7 +28,10 @@ if ref == "refs/heads/main":
     if push:
         allowed = ("release-preflight", "runtime")
     elif kind == "workflow_dispatch":
-        allowed = ("release-preflight", "runtime", "release", "wasm-sdk")
+        allowed = ("release-preflight", "runtime", "release", "wasm-sdk", "perf")
+    elif kind == "schedule":
+        # The nightly performance matrix (runtime/refactor/55-perf-matrix.md): main's own perf.yml.
+        allowed = ("perf",)
 elif (kind == "pull_request" and re.fullmatch(r"refs/pull/[0-9]+/merge", ref)
       and event.get("pull_request", {}).get("head", {}).get("repo", {}).get("id") == 1494010421
       and event.get("pull_request", {}).get("base", {}).get("ref") == "main"):

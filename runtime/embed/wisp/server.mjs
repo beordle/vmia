@@ -6,14 +6,20 @@
 // port 25. For tests, and for running a relay of one's own.
 //
 //   node runtime/embed/wisp/server.mjs [--host HOST] [--port PORT] [--path PATH] [--token TOKEN]
-//       [--origin ORIGIN]... [--allow RANGE]... [--deny RANGE]... [--allow-port25]
-//       [--map NAME=ADDRESS]... [--max-streams N] [--quiet]
+//       [--ticket-secret-file FILE] [--origin ORIGIN]... [--allow RANGE]... [--deny RANGE]...
+//       [--allow-port25] [--ports LIST] [--map NAME=ADDRESS]... [--max-streams N]
+//       [--max-session-bytes N] [--max-session-seconds N] [--quiet]
 //
 // Listens on 127.0.0.1:8090 by default, at the path "/" (any path below --path is taken, as Wisp
-// lets a URL carry a prefix). With --token the client must name it in the URL's query
-// (ws://HOST:PORT/?token=TOKEN): a page's WebSocket cannot send a header of its own. With --origin
-// a browser's upgrade must come from one of those origins (https://example.com); a client that is
-// no browser sends no Origin, and is let in (it could send any: only the token authenticates).
+// lets a URL carry a prefix). With --token or --ticket-secret-file the client must give the token
+// (ws://HOST:PORT/?token=TOKEN) or a ticket (?ticket=, ticket.mjs) minted with the secret in FILE
+// for its address, as the Cloudflare relay takes them (refactor/40-wisp.md, section 7.2): a page's
+// WebSocket cannot send a header of its own. With neither it lets everyone in, as a relay of one's
+// own on 127.0.0.1 may. With --origin a browser's upgrade must come from one of those origins
+// (https://example.com); a client that is no browser sends no Origin, and is let in (it could send
+// any: only the credential authenticates). --ports 53,80,443 allows those ports alone (default: any
+// but 25; the Cloudflare relay's default is policy.mjs RELAY_PORTS). --max-session-bytes and
+// --max-session-seconds cap a session as the Cloudflare relay's vars do (default: none).
 // --allow lets
 // a range (10.0.0.0/8, 127.0.0.1) through the default policy, --deny refuses one; a name is
 // resolved here (Node's resolver), and every address it has is judged, so that a name cannot
@@ -29,7 +35,9 @@ import {lookup} from 'node:dns/promises';
 import {connect as connectTcp, isIP} from 'node:net';
 import {createSocket} from 'node:dgram';
 import {fileURLToPath} from 'node:url';
-import {Policy} from './policy.mjs';
+import {readFileSync} from 'node:fs';
+import {Policy, parsePorts} from './policy.mjs';
+import {clientKey, ticketProblem} from './ticket.mjs';
 import {REASON, TCP} from './protocol.mjs';
 import {WispSession} from './session.mjs';
 
@@ -265,10 +273,12 @@ function tokenMatches(given, token) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export function startServer({host = '127.0.0.1', port = 8090, path = '/', token = null, origins = [], allow = [], deny = [],
-                             allowPort25 = false, map = {}, redirect = {}, maxStreams = Infinity, log = () => {}} = {}) {
+export function startServer({host = '127.0.0.1', port = 8090, path = '/', token = null, ticketSecret = null, origins = [],
+                             allow = [], deny = [], allowPort25 = false, ports = null, map = {}, redirect = {},
+                             maxStreams = Infinity, maxSessionBytes = Infinity, maxSessionSeconds = Infinity,
+                             log = () => {}} = {}) {
   const options = {
-    policy: new Policy({allow, deny, denyPorts: allowPort25 ? [] : [25]}),
+    policy: new Policy({allow, deny, denyPorts: allowPort25 ? [] : [25], ports}),
     map: new Map(Object.entries(map).map(([name, address]) => [name.toLowerCase(), address])),
     redirect: new Map(Object.entries(redirect)),
   };
@@ -280,7 +290,15 @@ export function startServer({host = '127.0.0.1', port = 8090, path = '/', token 
   const refuse = (socket, status, text) => {
     socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
   };
-  server.on('upgrade', (request, socket, head) => {
+  // Why the upgrade's credential does not admit it, or '' (the token, else a ticket, else none needed).
+  const credentialProblem = async (url, address) => {
+    if (!token && !ticketSecret) return '';
+    if (url.searchParams.has('token')) return token && tokenMatches(url.searchParams.get('token'), token) ? '' : 'wrong token';
+    if (ticketSecret && url.searchParams.has('ticket'))
+      return ticketProblem(ticketSecret, url.searchParams.get('ticket'), clientKey(address?.replace(/^::ffff:/, '')));
+    return 'a ticket or a token is needed';
+  };
+  server.on('upgrade', async (request, socket, head) => {
     const url = new URL(request.url, 'http://relay');
     const key = request.headers['sec-websocket-key'];
     if (request.method !== 'GET' || !/websocket/i.test(request.headers.upgrade ?? '') || !key ||
@@ -289,7 +307,11 @@ export function startServer({host = '127.0.0.1', port = 8090, path = '/', token 
     if (!url.pathname.startsWith(prefix) && url.pathname !== prefix.slice(0, -1)) return refuse(socket, 404, 'Not Found');
     const origin = request.headers.origin;
     if (origin && origins.length && !origins.includes(origin)) return refuse(socket, 403, 'Forbidden');
-    if (token && !tokenMatches(url.searchParams.get('token'), token)) return refuse(socket, 401, 'Unauthorized');
+    const problem = await credentialProblem(url, socket.remoteAddress).catch(error => error.message);
+    if (problem) {
+      log(`${socket.remoteAddress}: refused: ${problem}`);
+      return refuse(socket, 401, 'Unauthorized');
+    }
     const accept = createHash('sha1').update(key + GUID).digest('base64');
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
                  `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
@@ -300,9 +322,11 @@ export function startServer({host = '127.0.0.1', port = 8090, path = '/', token 
         ws.send(bytes);
         if (ws.buffered > SEND_HIGH && !session.paused) session.pause();
       },
-      close: () => ws.close(1002),
+      close: code => ws.close(code),
       connect: (type, name, destinationPort) => connect(type, name, destinationPort, options),
       maxStreams,
+      maxBytes: maxSessionBytes,
+      maxMs: maxSessionSeconds * 1000,
       log: text => log(`${peer}: ${text}`),
     });
     ws.onmessage = bytes => session.message(bytes);
@@ -329,8 +353,9 @@ export function startServer({host = '127.0.0.1', port = 8090, path = '/', token 
 
 // ---- The command --------------------------------------------------------------------------------
 
-const usage = 'usage: node server.mjs [--host HOST] [--port PORT] [--path PATH] [--token TOKEN] [--origin ORIGIN]... [--allow RANGE]... ' +
-  '[--deny RANGE]... [--allow-port25] [--map NAME=ADDRESS]... [--max-streams N] [--quiet]';
+const usage = 'usage: node server.mjs [--host HOST] [--port PORT] [--path PATH] [--token TOKEN] [--ticket-secret-file FILE] ' +
+  '[--origin ORIGIN]... [--allow RANGE]... [--deny RANGE]... [--allow-port25] [--ports LIST] [--map NAME=ADDRESS]... ' +
+  '[--max-streams N] [--max-session-bytes N] [--max-session-seconds N] [--quiet]';
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const options = {allow: [], deny: [], origins: [], map: {}, log: text => process.stderr.write(`wisp: ${text}\n`)};
@@ -354,6 +379,16 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     case '--allow': options.allow.push(value); break;
     case '--deny': options.deny.push(value); break;
     case '--max-streams': options.maxStreams = Number(value); break;
+    case '--max-session-bytes': options.maxSessionBytes = Number(value); break;
+    case '--max-session-seconds': options.maxSessionSeconds = Number(value); break;
+    case '--ticket-secret-file': options.ticketSecret = readFileSync(value, 'utf8').trim(); break;
+    case '--ports':
+      try {
+        options.ports = parsePorts(value, null);
+      } catch (error) {
+        fail(`--ports ${value}: ${error.message}`);
+      }
+      break;
     case '--map': {
       const [name, address] = value.split('=');
       if (!name || !isIP(address ?? '')) fail(`--map ${value}: NAME=ADDRESS`);

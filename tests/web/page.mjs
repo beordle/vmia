@@ -7,6 +7,10 @@
 // `?aot=off`. Playwright drives the page; it is the machine's, not a dependency of vmia's
 // (PLAYWRIGHT names its package directory). VMIA_TEST_ROOTFS gives the workload's native answer.
 //
+// The guest's network through a Wisp relay (refactor/40-wisp.md): a relay named with ?wisp= and its
+// token; the site's own relay by default (site.json), admitted by a ticket from the site's /ticket
+// (section 7.2); and that relay named with ?wisp=, without a ticket, refused (chromium only).
+//
 //   node tests/web/page.mjs PLAYWRIGHT_DIR SITE_DIR OUT_DIR [VMIA]
 //
 // Push Back (refactor/11-snapshot.md, "浏览器页面推回"): the page's shell, on its terminal and with
@@ -25,7 +29,7 @@
 // Save and Load (refactor/39-terminals.md section 6.5, 11-snapshot.md "根从哪里来"): Save downloads
 // the page's shell as session.vmia-snap (a file of the GPU's drivers held open: refused with core's
 // reason, the shell goes on), the shell goes on in the page, and VMIA restores the file with no
-// --root and a VMIA_HOME of its own: it fetches the page's rootfs.pack once, from where the
+// --root and a VMIA_HOME of its own: it fetches the page's pack (rootfs-SHA256.pack) once, from where the
 // snapshot says it is published, and the shell goes on there. Load takes the file back into the
 // page, a file that is no snapshot (its reason on the terminal), and a snapshot VMIA took of the
 // counter (tests/matrix/counter.c, /usr/local/bin/counter) at its second tick, which goes on in the
@@ -119,12 +123,26 @@ async function expectOutput(page, name, command, want) {
   }
 }
 
+// What the page's content security policy refused (runtime/embed/web/cloudflare/headers.mjs, which
+// serve.mjs sends as the Worker does): the browser's own report on the console, and the document's
+// securitypolicyviolation events. Each engine's cases end with none (or say which).
+const violations = [];
+function watchPolicy(page) {
+  page.on('console', message => {
+    if (/Content.Security.Policy|Refused to (load|execute|compile|connect|create|frame|apply)/i.test(message.text()))
+      violations.push(message.text());
+  });
+  return page.addInitScript(() => document.addEventListener('securitypolicyviolation',
+    event => console.error(`Content Security Policy: ${event.violatedDirective} refused ${event.blockedURI}`)));
+}
+
 // A page of `url` with the shell's prompt on it, in `context` (default: a new one, which is its
 // alone): {context, page, ms}, ms how long the prompt took from the page's start.
 async function openShell(browser, url, name, context = null) {
   const own = !context;
   context ??= await browser.newContext({viewport: {width: 1000, height: 620}, deviceScaleFactor: 1});
   const page = await context.newPage();
+  await watchPolicy(page);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   // Load asks before it replaces a running session: yes.
@@ -256,6 +274,7 @@ const WINDOW = {x: 48, y: 48, width: 240, height: 160};
 async function desktop(browser, url, kind) {
   const context = await browser.newContext({viewport: {width: 900, height: 640}, deviceScaleFactor: 1});
   const page = await context.newPage();
+  await watchPolicy(page);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const name = `desktop ${kind}`;
@@ -301,6 +320,7 @@ const NEXT = {webgpu: 'webgl2', webgl2: '2d'};
 async function screenLost(browser, url, kind) {
   const context = await browser.newContext({viewport: {width: 900, height: 640}, deviceScaleFactor: 1});
   const page = await context.newPage();
+  await watchPolicy(page);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const name = `desktop ${kind} lost`;
@@ -467,8 +487,8 @@ async function saveAndLoad(page, name, home) {
       const restored = nativeRestore(shell, [], 'echo "restored: $V $PWD $(umask) $(tty)"\nexit 3\n', home);
       const line = restored.stdout?.split(/\r?\n/).find(l => l.startsWith('restored: '));
       if (restored.status === 3 && line === 'restored: saved-42 /root 0027 /dev/pts/0' &&
-          /fetching the snapshot's root file system from http:\/\/127\.0\.0\.1:\d+\/rootfs\.pack/.test(restored.stderr))
-        ok(`${name}: vmia restore without --root fetched the page's rootfs.pack and goes on (${Date.now() - began} ms)`);
+          /fetching the snapshot's root file system from http:\/\/127\.0\.0\.1:\d+\/rootfs-[0-9a-f]{64}\.pack/.test(restored.stderr))
+        ok(`${name}: vmia restore without --root fetched the page's content-addressed pack and goes on (${Date.now() - began} ms)`);
       else failed(`${name}: vmia restore without --root`, `status ${restored.status}, stdout ` +
                   `${JSON.stringify(restored.stdout)}, stderr ${JSON.stringify(restored.stderr)}`);
     } else {
@@ -681,6 +701,13 @@ async function elfCases(page) {
 const WEBGPU = ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan',
                 '--use-vulkan=swiftshader', '--use-webgpu-adapter=swiftshader'];
 
+// The banner as the page shows it.
+const bannerOf = page => page.evaluate(() => {
+  const intro = document.getElementById('intro');
+  return {shown: Boolean(intro && !intro.hidden && intro.offsetHeight), text: intro?.textContent ?? '',
+          link: intro?.querySelector('a')?.href ?? ''};
+});
+
 // The shell's cases, in a page of `url` (isolated or not: `mode`).
 async function shellCases(browser, url, mode) {
   const shell = await openShell(browser, url, mode);
@@ -690,16 +717,20 @@ async function shellCases(browser, url, mode) {
   if (isolated === (mode === 'isolated')) ok(`${mode}: crossOriginIsolated ${isolated}`);
   else failed(`${mode}: crossOriginIsolated`, `${isolated}`);
   await expectOutput(page, `${mode}: ls / | wc -l`, 'ls / | wc -l', '17');
+  // Push Back is there with ?push= alone.
+  const pushHidden = await page.evaluate(() => document.getElementById('pushBackBtn')?.hidden);
+  if (pushHidden === !url.includes('push=')) ok(`${mode}: Push Back ${pushHidden ? 'hidden without' : 'shown with'} ?push=`);
+  else failed(`${mode}: Push Back`, `hidden: ${pushHidden}`);
   if (mode === 'isolated') {
-    // The banner: one sentence, what to try, the repository.
-    const banner = await page.evaluate(() => {
-      const intro = document.getElementById('intro');
-      return {shown: Boolean(intro && !intro.hidden && intro.offsetHeight), text: intro?.textContent ?? '',
-              link: intro?.querySelector('a')?.href ?? ''};
-    });
-    if (banner.shown && /Run something, then save/.test(banner.text) && /^https:\/\/github\.com\//.test(banner.link))
-      ok(`banner (${banner.link})`);
+    // The banner: one sentence, what to try; no repository, as this site's site.json names none
+    // (the ticketed page's names one: below).
+    const banner = await bannerOf(page);
+    if (banner.shown && /Run something, then save it/.test(banner.text) && !banner.link) ok('banner, no repository named: no link');
     else failed('banner', JSON.stringify(banner));
+    // The hint names both installers.
+    const hint = await page.evaluate(() => document.getElementById('hint')?.textContent ?? '');
+    if (/curl -fsSL \S+install\.sh \| sh/.test(hint) && /irm \S+install\.ps1 \| iex/.test(hint)) ok('hint: curl and PowerShell');
+    else failed('hint', JSON.stringify(hint));
     await expectOutput(page, 'printf %.3f', "printf '%.3f\\n' 3.14159", '3.142');
     await expectOutput(page, 'tty', 'tty', '/dev/pts/0');
     // ^C interrupts the foreground job and the prompt comes back at once.
@@ -759,6 +790,7 @@ async function shellCases(browser, url, mode) {
 }
 
 const servers = [];
+let ticketRelay;
 const engines = (process.env.ENGINES || 'chromium,firefox,webkit').split(',').filter(Boolean);
 try {
   // Cross-origin isolated, as serve.mjs serves it by default; and without COOP and COEP.
@@ -766,6 +798,21 @@ try {
   servers.push(isolated.child);
   const plain = await startServer(['--no-isolation']);
   servers.push(plain.child);
+  // The site's own relay, admitted by tickets (refactor/40-wisp.md, section 7.2): a Node relay that
+  // takes nothing but a ticket minted with its secret, and the page served with a site.json naming
+  // it and /ticket (serve.mjs mints them as the Worker does).
+  const secretFile = join(out, 'ticket-secret'), siteFile = join(out, 'site-ticketed.json');
+  writeFileSync(secretFile, createHash('sha256').update(`check H ${Date.now()}`).digest('base64'));
+  const relayLog = [];
+  ticketRelay = await startRelay({port: 0, ticketSecret: readFileSync(secretFile, 'utf8'), allow: ['127.0.0.1'],
+                                        map: {'web.test': '127.0.0.1'}, log: text => relayLog.push(text)});
+  const repo = 'https://github.com/example/vmia';
+  writeFileSync(siteFile, JSON.stringify({wisp: ticketRelay.url, ticket: '/ticket', repo}));
+  const ticketed = await startServer(['--no-isolation', '--ticket-secret-file', secretFile, '--site-json', siteFile]);
+  servers.push(ticketed.child);
+  const served = (await fetch(plain.url)).headers.get('content-security-policy') ?? '';
+  if (/'wasm-unsafe-eval'/.test(served) && /frame-ancestors/.test(served)) ok('the page comes with its content security policy');
+  else failed('the page comes with its content security policy', JSON.stringify(served));
   for (engine of engines) {
     const type = playwright[engine];
     if (!type || !existsSync(type.executablePath())) {
@@ -797,6 +844,30 @@ try {
         await third.context.close();
       }
       await relay.close();
+
+      // The site's relay by default, with a ticket from /ticket; and the same relay named with
+      // ?wisp= (no ticket, no token): refused, the guest has no network.
+      const fakeIp = `?dns=${encodeURIComponent('localhost answer:127.0.0.1,::1; fake-ip')}`;
+      const fourth = await openShell(browser, ticketed.url + fakeIp, 'wisp ticket');
+      if (fourth) {
+        await expectOutput(fourth.page, 'wisp: the site\'s relay with a ticket', `wget -q -O- http://web.test:${web.address().port}/ticketed`,
+                           'hello from /ticketed');
+        const banner = await bannerOf(fourth.page);
+        if (banner.shown && banner.link === repo) ok(`banner: the site's repository (${banner.link})`);
+        else failed('banner: the site\'s repository', JSON.stringify(banner));
+        await fourth.context.close();
+      }
+      if (engine === 'chromium') {
+        const refusedBefore = relayLog.filter(line => /refused/.test(line)).length;
+        const fifth = await openShell(browser, `${plain.url}${fakeIp}&wisp=${encodeURIComponent(ticketRelay.url)}`, 'wisp no ticket');
+        if (fifth) {
+          const said = await run(fifth.page, `wget -q -O- http://web.test:${web.address().port}/nope 2>&1; echo "status $?"`);
+          if (/status 1/.test(said) && relayLog.filter(line => /refused/.test(line)).length > refusedBefore)
+            ok('wisp: the relay refuses a page without a ticket');
+          else failed('wisp: the relay refuses a page without a ticket', JSON.stringify(said));
+          await fifth.context.close();
+        }
+      }
       web.close();
 
       // The code made ahead of time, not isolated: nothing of it needs SharedArrayBuffer.
@@ -814,10 +885,13 @@ try {
     } finally {
       await gpu.close();
     }
+    if (violations.length) failed('content security policy', violations.splice(0).slice(0, 5).join('\n'));
+    else ok('content security policy: nothing refused');
   }
 } catch (error) {
   failed('page', error.stack);
 } finally {
   for (const child of servers) child.kill();
+  await ticketRelay?.close();
 }
 process.exit(failures ? 1 : 0);
