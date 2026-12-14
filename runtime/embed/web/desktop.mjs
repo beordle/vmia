@@ -6,6 +6,15 @@
 //
 //   const desktop = new Desktop(screen, vmia)   then vmia.screen(...) and run with --gui
 //   desktop.input(message)   a message of the page: screen, pointer, button, wheel, key, leave
+//   desktop.replaceScreen(screen)   null when the screen was lost (screen.mjs, `lost`): the desktop
+//     draws nothing until it gets the next one, which it gives every window's last frame and draws
+//
+// A window's last frame (its pixels, a copy: the guest's are only valid during `present`, and it
+// sends a frame only when the window changed) is the desktop's, kept while the screen can be lost
+// (WebGPU, WebGL2): the screen's textures are made from it, again on a new screen. On a screen that
+// cannot be lost (2D) none is kept. A frame of the GPU's (presentGpu) is a texture on the guest's
+// GPU device, not copied: on a new screen such a window is blank until its client presents again
+// (refactor/40-display.md, section 4).
 
 import {evdevKey} from './keys.mjs';
 
@@ -16,7 +25,7 @@ export class Desktop {
   #screen;
   #vmia;
   #gl;
-  #windows = new Map(); // id -> {id, x, y, width, height, scale, parent, title, shown, state}
+  #windows = new Map(); // id -> {id, x, y, width, height, scale, parent, title, shown, state, frame}
   #order = []; // ids, bottom to top
   #width = 800;
   #height = 600;
@@ -39,7 +48,35 @@ export class Desktop {
     this.#onWindowChange = onWindowChange;
   }
 
-  get kind() { return this.#screen.kind; }
+  get kind() { return this.#screen?.kind ?? null; }
+
+  replaceScreen(screen) {
+    this.#screen = screen;
+    if (!screen) return;
+    for (const window of this.#windows.values()) {
+      const frame = window.frame;
+      if (!frame) continue;
+      screen.upload(window.id, frame.pixels, frame.width, frame.height, frame.width * 4, frame.alpha);
+      if (!screen.lost) window.frame = null;
+    }
+    this.#redraw();
+  }
+
+  // The window's frame, kept while the screen can be lost or there is none: one buffer a window,
+  // made again only when its size changes.
+  #keep(window, pixels, width, height, stride, alpha) {
+    if (this.#screen && !this.#screen.lost) {
+      window.frame = null;
+      return;
+    }
+    const row = width * 4;
+    let frame = window.frame;
+    if (!frame || frame.width !== width || frame.height !== height)
+      frame = window.frame = {pixels: new Uint8Array(row * height), width, height, alpha};
+    frame.alpha = alpha;
+    if (stride === row) frame.pixels.set(pixels.subarray(0, row * height));
+    else for (let y = 0; y < height; ++y) frame.pixels.set(pixels.subarray(y * stride, y * stride + row), y * row);
+  }
 
   // ---- What the guest's compositor shows (vmia.mjs's `display`) -----------------------------------
 
@@ -63,7 +100,7 @@ export class Desktop {
   destroy(id) {
     this.#windows.delete(id);
     this.#order = this.#order.filter(other => other !== id);
-    this.#screen.remove(id);
+    this.#screen?.remove(id);
     if (this.#hover === id) this.#hover = 0;
     if (this.#grab === id) this.#grab = 0, this.#pressed = 0;
     if (this.#drag?.id === id) this.#drag = null;
@@ -126,7 +163,8 @@ export class Desktop {
   present(id, pixels, {width, height, stride, scale, alpha}) {
     const window = this.#windows.get(id);
     if (!window) return;
-    this.#screen.upload(id, pixels, width, height, stride, alpha);
+    this.#keep(window, pixels, width, height, stride, alpha);
+    this.#screen?.upload(id, pixels, width, height, stride, alpha);
     window.scale = scale || 1;
     window.width = width / window.scale, window.height = height / window.scale;
     window.shown = true;
@@ -137,12 +175,14 @@ export class Desktop {
     const window = this.#windows.get(id);
     if (!window) return;
     const texture = this.#gl?.getExportedTexture?.(resource);
-    if (texture && this.#screen.presentGpuTexture) {
+    if (texture && this.#screen?.presentGpuTexture) {
+      window.frame = null; // the texture is the frame
       this.#screen.presentGpuTexture(id, texture, width, height, alpha);
     } else if (this.#gl?.readExportedPixels) {
       const pixels = this.#gl.readExportedPixels(resource, width, height);
       if (!pixels) return;
-      this.#screen.upload(id, pixels, width, height, width * 4, alpha);
+      this.#keep(window, pixels, width, height, width * 4, alpha);
+      this.#screen?.upload(id, pixels, width, height, width * 4, alpha);
     } else {
       return;
     }
@@ -280,6 +320,7 @@ export class Desktop {
     this.#due = true;
     const draw = () => {
       this.#due = false;
+      if (!this.#screen) return; // replaceScreen draws again
       const ratio = this.#ratio;
       const windows = [];
       for (const id of this.#order) {

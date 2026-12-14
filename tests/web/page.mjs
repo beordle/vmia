@@ -17,10 +17,13 @@
 //
 // The desktop (?gui, refactor/40-display.md section 5) with each of the page's renderers: the
 // guest's Wayland client tests/web/wl_window (at /usr/local/bin in SITE_DIR's root file system)
-// shows its window, a click on it reaches it and changes its colour, keys reach it.
+// shows its window, a click on it reaches it and changes its colour, keys reach it. And a screen that
+// is lost (a WebGPU device, a WebGL2 context; page.mjs's test-only vmiaLoseScreen loses it as the
+// browser would): the desktop goes on with the next way of drawing on a new canvas, the window drawn
+// again from the frame it kept (the guest sends none), and clicks and keys still reach it.
 //
 // Exits 0 when every step passed, 1 when one failed; writes OUT_DIR/page.png and
-// OUT_DIR/desktop-RENDERER.png.
+// OUT_DIR/desktop-RENDERER.png and OUT_DIR/desktop-RENDERER-lost.png.
 import {spawn, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
@@ -273,6 +276,58 @@ async function desktop(browser, url, kind) {
   }
 }
 
+// The screen lost while the window shows: drawn again the next way, input still reaching the window.
+const NEXT = {webgpu: 'webgl2', webgl2: '2d'};
+async function screenLost(browser, url, kind) {
+  const context = await browser.newContext({viewport: {width: 900, height: 640}, deviceScaleFactor: 1});
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const name = `desktop ${kind} lost`;
+  try {
+    await page.goto(`${url}?gui=/usr/local/bin/wl_window&screen=${kind}`);
+    await page.waitForFunction(() => globalThis.vmiaDrawnWith, null, {timeout: 120000});
+    if (await page.evaluate(() => globalThis.vmiaDrawnWith) !== kind) {
+      console.log(`web: ${name}: skipped, this browser has no ${kind}`);
+      return;
+    }
+    await waitFor(page, text => text.includes('wl_window: shown'), 120000, 'wl_window: shown');
+    const box = await page.locator('#screen').boundingBox();
+    const x = box.x + WINDOW.x + WINDOW.width / 2, y = box.y + WINDOW.y + WINDOW.height / 2;
+    const colour = async (want, what) => {
+      let got;
+      for (const until = Date.now() + 10000; Date.now() < until; await page.waitForTimeout(100)) {
+        got = await pixel(page, x, y);
+        if (near(got, want)) return ok(`${name}: ${what}`);
+      }
+      failed(`${name}: ${what}`, `the window's middle is ${got}, want ${want}`);
+    };
+    await colour(BLUE, 'window drawn');
+    // What draws now: the browser may have lost the first one by itself.
+    const before = await page.evaluate(() => globalThis.vmiaDrawnWith);
+    const want = NEXT[before];
+    if (!want) return failed(name, `drawn with ${before} before the loss, which cannot be lost`);
+    await page.evaluate(() => globalThis.vmiaLoseScreen());
+    await page.waitForFunction(want => globalThis.vmiaDrawnWith === want, want, {timeout: 30000});
+    ok(`${name}: now drawn with ${want} (${await page.textContent('#status')})`);
+    await colour(BLUE, `window drawn again with ${want}`);
+    await page.mouse.click(x, y);
+    await waitFor(page, text => text.includes('wl_window: button 272'), 30000, 'wl_window: button 272');
+    await colour(GREEN, 'click');
+    await page.keyboard.press('a');
+    await waitFor(page, text => text.includes('wl_window: key 30'), 30000, 'wl_window: key 30');
+    ok(`${name}: key`);
+    await page.screenshot({path: join(out, `desktop-${kind}-lost.png`)});
+    await page.keyboard.press('Escape');
+    await waitFor(page, text => text.includes('wl_window: done'), 30000, 'wl_window: done');
+    ok(`${name}: Escape ends it`);
+  } catch (error) {
+    failed(name, `${error.message}\n${errors.join('\n')}`);
+  } finally {
+    await context.close();
+  }
+}
+
 // ---- Push Back (refactor/11-snapshot.md) ----------------------------------------------------------
 
 // Clicks Push Back and waits for what the page says: {pushed} (globalThis.vmiaLastPushed) or {error}.
@@ -423,6 +478,7 @@ try {
   const gpu = await chromium.launch({args: WEBGPU});
   try {
     for (const kind of ['webgpu', 'webgl2', '2d']) await desktop(gpu, isolated.url, kind);
+    for (const kind of ['webgpu', 'webgl2']) await screenLost(gpu, isolated.url, kind);
   } finally {
     await gpu.close();
   }

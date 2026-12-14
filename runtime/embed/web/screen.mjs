@@ -10,10 +10,18 @@
 //   screen.remove(id)
 //   screen.draw(windows, width, height)  the canvas `width` x `height` device pixels, the windows
 //     bottom to top, each {id, x, y, width, height} in device pixels
+//   screen.lost  a WebGPU or WebGL2 screen: a promise of {message} once what it draws with is gone
+//     (WebGPU's device.lost, WebGL2's webglcontextlost: a GPU process that crashed, a driver reset,
+//     a canvas the browser cannot composite). It draws nothing more, and its canvas keeps the
+//     context it gave: the next screen needs a new canvas (worker.mjs). A 2D screen has none.
+//   screen.lose()  for the test only (tests/web/page.mjs, through page.mjs's vmiaLoseScreen): loses
+//     it as the browser would, device.destroy() or WEBGL_lose_context
 
 const BACKGROUND = [0.11, 0.12, 0.14];
 
-export async function createScreen(canvas, prefer = ['webgpu', 'webgl2', '2d']) {
+export const SCREENS = ['webgpu', 'webgl2', '2d'];
+
+export async function createScreen(canvas, prefer = SCREENS) {
   for (const kind of prefer) {
     try {
       const screen = kind === 'webgpu' ? await webgpuScreen(canvas) : kind === 'webgl2' ? webgl2Screen(canvas) : canvas2dScreen(canvas);
@@ -52,7 +60,6 @@ async function webgpuScreen(canvas) {
   if (!adapter) return null;
   const device = await adapter.requestDevice();
   device.addEventListener('uncapturederror', event => console.error(`screen (WebGPU): ${event.error.message}`));
-  device.lost.then(info => console.error(`screen (WebGPU): device lost: ${info.message}`));
   const context = canvas.getContext('webgpu');
   if (!context) return null;
   const format = navigator.gpu.getPreferredCanvasFormat();
@@ -81,6 +88,8 @@ async function webgpuScreen(canvas) {
     adapter, // held: Chromium loses the device once nothing holds its adapter
     device,
     adapterInfo,
+    lost: device.lost.then(info => ({message: `WebGPU device lost (${info.reason}): ${info.message}`})),
+    lose() { device.destroy(); },
     upload(id, pixels, width, height, stride, alpha) {
       let entry = textures.get(id);
       if (!entry || !entry.owned || entry.width !== width || entry.height !== height) {
@@ -193,9 +202,14 @@ function webgl2Screen(canvas) {
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
   const textures = new Map(); // id -> {texture, width, height}
+  const lost = new Promise(resolve => canvas.addEventListener('webglcontextlost', event => {
+    resolve({message: `WebGL2 context lost${event.statusMessage ? `: ${event.statusMessage}` : ''}`});
+  }, {once: true}));
 
   return {
     kind: 'webgl2',
+    lost,
+    lose() { gl.getExtension('WEBGL_lose_context')?.loseContext(); },
     upload(id, pixels, width, height, stride, alpha) {
       let entry = textures.get(id);
       if (!entry) {

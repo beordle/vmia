@@ -366,7 +366,7 @@ const filePicker = document.getElementById('file-picker');
 const toastEl = document.getElementById('toast');
 const guiOverlay = document.getElementById('gui-overlay');
 const guiTitle = document.getElementById('gui-title');
-const guiCanvas = document.getElementById('gui-canvas');
+let guiCanvas = document.getElementById('gui-canvas');
 const guiTitlebar = document.getElementById('gui-titlebar');
 
 const enc = new TextEncoder();
@@ -455,6 +455,17 @@ worker.onmessage = ({data}) => {
       guiOverlay.classList.remove('open');
       term.focus();
     }
+  } else if (data.type === 'need-canvas') {
+    // The worker's screen was lost (worker.mjs, follow): a new canvas in the old one's place, which
+    // keeps its context, wired as the first was.
+    const fresh = guiCanvas.cloneNode(false);
+    guiCanvas.replaceWith(fresh);
+    guiCanvas = fresh;
+    wireCanvas(fresh);
+    const next = fresh.transferControlToOffscreen();
+    next.width = Math.round(initW * ratio);
+    next.height = Math.round(initH * ratio);
+    worker.postMessage({type: 'canvas', canvas: next}, [next]);
   } else if (data.type === 'dropped') {
     showToast(`Floppy: ${data.kind} -> ${data.path} (${data.size} B)`);
   } else if (data.type === 'error') {
@@ -506,20 +517,6 @@ const at = ev => {
     y: (ev.clientY - r.top) * (initH / Math.max(1, r.height)),
   };
 };
-guiCanvas.onpointermove = ev => worker.postMessage({type: 'pointer', ...at(ev)});
-guiCanvas.onpointerleave = () => worker.postMessage({type: 'leave'});
-guiCanvas.onpointerdown = ev => {
-  guiCanvas.focus();
-  guiCanvas.setPointerCapture(ev.pointerId);
-  worker.postMessage({type: 'pointer', ...at(ev)});
-  worker.postMessage({type: 'button', button: ev.button, pressed: true});
-};
-guiCanvas.onpointerup = ev => worker.postMessage({type: 'button', button: ev.button, pressed: false});
-guiCanvas.oncontextmenu = ev => ev.preventDefault();
-guiCanvas.addEventListener('wheel', ev => {
-  ev.preventDefault();
-  worker.postMessage({type: 'wheel', dx: ev.deltaX, dy: ev.deltaY});
-}, {passive: false});
 const sendGuiKey = pressed => ev => {
   ev.preventDefault();
   worker.postMessage({
@@ -528,8 +525,25 @@ const sendGuiKey = pressed => ev => {
     capsLock: ev.getModifierState('CapsLock'),
   });
 };
-guiCanvas.onkeydown = sendGuiKey(true);
-guiCanvas.onkeyup = sendGuiKey(false);
+function wireCanvas(canvas) {
+  canvas.onpointermove = ev => worker.postMessage({type: 'pointer', ...at(ev)});
+  canvas.onpointerleave = () => worker.postMessage({type: 'leave'});
+  canvas.onpointerdown = ev => {
+    canvas.focus();
+    canvas.setPointerCapture(ev.pointerId);
+    worker.postMessage({type: 'pointer', ...at(ev)});
+    worker.postMessage({type: 'button', button: ev.button, pressed: true});
+  };
+  canvas.onpointerup = ev => worker.postMessage({type: 'button', button: ev.button, pressed: false});
+  canvas.oncontextmenu = ev => ev.preventDefault();
+  canvas.addEventListener('wheel', ev => {
+    ev.preventDefault();
+    worker.postMessage({type: 'wheel', dx: ev.deltaX, dy: ev.deltaY});
+  }, {passive: false});
+  canvas.onkeydown = sendGuiKey(true);
+  canvas.onkeyup = sendGuiKey(false);
+}
+wireCanvas(guiCanvas);
 
 // Draggable Classic Mac titlebar + close box
 let drag = null;
