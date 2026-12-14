@@ -1,5 +1,5 @@
 # What the source export leaves out (runtime/tools/release/export_public.sh).
-# The findings behind each line are in docs/launch/release-audit.md. The repository itself is public
+# The findings behind each line are in runtime/refactor/launch/release-audit.md. The repository itself is public
 # now, history included, so nothing here keeps anything private: it trims a history-less source tree
 # of internal notes and of the Mach-O guest, and scans it for text that should not be in any tree.
 #
@@ -21,7 +21,7 @@
 # least one tracked file, so a stale line shows up instead of passing in silence.
 
 # --- 0. The release tooling and the audit itself (internal review material) -----------------------
-docs/launch/
+runtime/refactor/launch/
 runtime/tools/release/
 
 # --- 1. Session and handoff notes, not product documentation --------------------------------------

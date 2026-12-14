@@ -204,8 +204,10 @@ What is checked, and where:
   without `--root` (`tests/web/run.sh`).
 - **By hand, on an M1 Max:** the [migration tests](../tests/matrix/cross_os_migrate.sh) move the
   same AArch64 process between Apple Silicon macOS and Linux running in QEMU, and x86-64 ones
-  between Linux, Rosetta and WebAssembly, with development builds. The macOS release archive is
-  compiled only: cross-built, not yet run on a Mac.
+  between Linux, Rosetta and WebAssembly, with development builds.
+- **GitHub's macOS runners (VMs):** the release's universal `vmia` restores x86-64 snapshots taken
+  by the browser page and by Linux's default CPU (`tests/release/macos_cross.sh`); on `macos-15`
+  these have passed. It has not run on a user's own Mac.
 
 Keep the guest architecture, CPU features, filesystem contents, and mounts compatible.
 For large snapshots, [lazy restore](cookbook.md#3-live-snapshot--http-206-range-lazy-restore)
@@ -262,10 +264,10 @@ execution from build and archive checks.
 | --- | --- | --- |
 | Linux x86-64 | x86-64 | Shadow execution, local checkpoint and restore, core unit tests |
 | Windows x64 | x86-64 | The release check runs a trusted counter with Shadow and `--sandbox none` in a service session (Session 0), and the installer. CI runs the guest smoke test and migration with Linux and WebAssembly there on every push to `main`, also without the AppContainer. The default sandbox is not exercised; the Blender check requires an interactive session with it. |
-| Apple Silicon macOS | AArch64 | Compiled only: cross-built, not yet run on a Mac (`tests/release/macos_cross.sh` is the first run, by hand). The development suites run on an M1 Max with Xcode builds. |
+| Apple Silicon macOS | AArch64; x86-64 under Rosetta | Early. The release's universal `vmia`, cross-built on Linux, runs `tests/release/macos_cross.sh` on GitHub's `macos-15` and `macos-26` runners (VMs): AArch64 guests and the restores of the browser page's and Linux's default x86-64 snapshots have passed on `macos-15`; some steps are still being fixed. Not yet run on a user's own Mac. The development suites run on an M1 Max with Xcode builds. |
+| Intel macOS | x86-64 | The same universal `vmia`, its x86-64 part run natively, on GitHub's `macos-15-intel` and `macos-26-intel` runners (VMs), where it is still being fixed. |
 | Node.js / browser | x86-64, AArch64 | Preview. CI installs the SDK offline and runs an x86-64 ELF in Node.js in both threading modes. Browser checks run separately. |
 | Linux ARM64 and Windows ARM64 | AArch64 | Preview. Archive contents and build metadata. |
-| macOS under Rosetta | x86-64 | Not released (zig cannot link it). Development builds: an optional Blender render on Apple Silicon with Rosetta. |
 
 **Experimental work** includes the iOS and ESP32-S3 ports, graphics and audio support, and
 migration between pairs of hosts that CI does not run (above). Check the
