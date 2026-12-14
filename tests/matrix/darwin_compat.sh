@@ -1,0 +1,367 @@
+#!/bin/sh
+# macOS host live integration tests for Darwin standalone guest compatibility:
+#   1. AMX Tier 1 (Apple Silicon passthrough) & Tier 2 (--debug amx-emu) bit-exact vDSP FFT (lg=4..14)
+#   2. VMIAMetal auto-install on fresh --upper + IOSurface-backed GPU clear & readback
+#   3. Post-fork() IOSurface creation/rendering/release in child process (regression for fork() + leak)
+#   4. Darwin syscalls & networking: guarded_kqueue_np/change_fdguard_np, TCP_KEEPALIVE options,
+#      sysctl({CTL_HW, HW_AVAILCPU}), NET_RT_IFLIST + ifconfig, and built-in /var/run/mDNSResponder
+#
+# Offline, zero external DMG required. Usage:
+#   sh tests/matrix/darwin_compat.sh [PATH_TO_VMIA]
+
+set -eu
+
+VMIA="${1:-.moon/cache/out/macos-arm64/vmia}"
+if [ ! -x "$VMIA" ]; then
+    echo "darwin_compat: vmia binary not found at $VMIA" >&2
+    exit 1
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/vmia-darwin-compat.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/bin" "$WORK/upper" "$WORK/home"
+
+# ---- 1. AMX Tier 1 & Tier 2 bit-exact vDSP FFT test (lg=4..14) ----
+cat >"$WORK/test_amx_fft.c" <<'EOF'
+#include <Accelerate/Accelerate.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static uint64_t fnv1a_floats(const float *p, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        float v = (p[i] == 0.0f) ? 0.0f : p[i];
+        uint8_t b[4];
+        __builtin_memcpy(b, &v, 4);
+        for (int k = 0; k < 4; ++k) {
+            h ^= b[k];
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
+int main(void) {
+    for (vDSP_Length lg = 4; lg <= 14; ++lg) {
+        size_t half = (size_t)1u << (lg - 1);
+        FFTSetup setup = vDSP_create_fftsetup(lg, kFFTRadix2);
+        if (!setup) return 2;
+        size_t bytes = ((half * sizeof(float) + 63u) & ~(size_t)63u);
+        float *in_r = aligned_alloc(64, bytes);
+        float *in_i = aligned_alloc(64, bytes);
+        float *out_r = aligned_alloc(64, bytes);
+        float *out_i = aligned_alloc(64, bytes);
+        if (!in_r || !in_i || !out_r || !out_i) return 3;
+        __builtin_memset(out_r, 0, bytes);
+        __builtin_memset(out_i, 0, bytes);
+        for (size_t i = 0; i < half; ++i) {
+            in_r[i] = (float)((int)(i * 17 % 251) - 125) * 0.03125f;
+            in_i[i] = (float)((int)(i * 31 % 239) - 119) * 0.03125f;
+        }
+        DSPSplitComplex in = {in_r, in_i};
+        DSPSplitComplex out = {out_r, out_i};
+        vDSP_fft_zrop(setup, &in, 1, &out, 1, lg, kFFTDirection_Forward);
+        printf("lg=%lu r=%016llx i=%016llx\n",
+               (unsigned long)lg,
+               (unsigned long long)fnv1a_floats(out_r, half),
+               (unsigned long long)fnv1a_floats(out_i, half));
+        vDSP_destroy_fftsetup(setup);
+        free(in_r); free(in_i); free(out_r); free(out_i);
+    }
+    return 0;
+}
+EOF
+cc -O2 -Wall -Wextra -Werror "$WORK/test_amx_fft.c" -framework Accelerate -o "$WORK/bin/test_amx_fft"
+
+"$WORK/bin/test_amx_fft" >"$WORK/fft_native.out"
+"$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    "$WORK/bin/test_amx_fft" >"$WORK/fft_tier1.out"
+"$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny --debug amx-emu \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    "$WORK/bin/test_amx_fft" >"$WORK/fft_tier2.out"
+
+cmp "$WORK/fft_native.out" "$WORK/fft_tier1.out"
+cmp "$WORK/fft_native.out" "$WORK/fft_tier2.out"
+echo "  [PASS] AMX Tier 1 & Tier 2 vDSP_fft_zrop (lg=4..14) bit-exact"
+
+# ---- 2. VMIAMetal auto-install + IOSurface GPU render + post-fork() child render ----
+cat >"$WORK/test_metal_fork.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int render_and_check(id<MTLDevice> dev, id<MTLCommandQueue> q, int iters) {
+    for (int i = 0; i < iters; ++i) {
+        @autoreleasepool {
+            NSDictionary *props = @{
+                (id)kIOSurfaceWidth: @64,
+                (id)kIOSurfaceHeight: @64,
+                (id)kIOSurfaceBytesPerElement: @4,
+                (id)kIOSurfacePixelFormat: @(0x42475241), // 'BGRA'
+            };
+            IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+            if (!surf) {
+                fprintf(stderr, "IOSurfaceCreate failed on iter %d\n", i);
+                return 1;
+            }
+            MTLTextureDescriptor *desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                   width:64
+                                                                  height:64
+                                                               mipmapped:NO];
+            desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            id<MTLTexture> tex = [dev newTextureWithDescriptor:desc iosurface:surf plane:0];
+            if (!tex) {
+                fprintf(stderr, "newTextureWithDescriptor:iosurface failed\n");
+                CFRelease(surf);
+                return 2;
+            }
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = tex;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            // Clear to R=1.0, G=0.2, B=0.1, A=1.0 -> BGRA8 approx 0xffff331a
+            rpd.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 0.2, 0.1, 1.0);
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
+            const uint32_t *px = (const uint32_t *)IOSurfaceGetBaseAddress(surf);
+            uint32_t p0 = px ? px[0] : 0;
+            IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+            CFRelease(surf);
+
+            uint8_t b = (uint8_t)(p0 & 0xff);
+            uint8_t g = (uint8_t)((p0 >> 8) & 0xff);
+            uint8_t r = (uint8_t)((p0 >> 16) & 0xff);
+            uint8_t a = (uint8_t)((p0 >> 24) & 0xff);
+            if (r < 250 || g < 45 || g > 58 || b < 20 || b > 32 || a < 250) {
+                fprintf(stderr, "unexpected pixel 0x%08x (r=%u g=%u b=%u a=%u)\n", p0, r, g, b, a);
+                return 3;
+            }
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        if (argc >= 2 && strcmp(argv[1], "--child") == 0) {
+            id<MTLDevice> cdev = MTLCreateSystemDefaultDevice();
+            if (!cdev) return 20;
+            id<MTLCommandQueue> cq = [cdev newCommandQueue];
+            if (!cq) return 21;
+            return render_and_check(cdev, cq, 10);
+        }
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            fprintf(stderr, "MTLCreateSystemDefaultDevice returned nil\n");
+            return 10;
+        }
+        NSString *name = dev.name;
+        printf("METAL_DEVICE=%s\n", name.UTF8String);
+        fflush(stdout);
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (!q) return 11;
+        int rc = render_and_check(dev, q, 3);
+        if (rc) return rc;
+
+        pid_t pid = fork();
+        if (pid < 0) return 12;
+        if (pid == 0) {
+            char *cargv[] = {argv[0], "--child", NULL};
+            execv(argv[0], cargv);
+            _exit(22);
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "child failed: status=0x%x\n", status);
+            return 13;
+        }
+        printf("METAL_AND_FORK_OK\n");
+        return 0;
+    }
+}
+EOF
+cc -O2 -Wall -Wextra -Werror -fobjc-arc "$WORK/test_metal_fork.m" \
+    -framework Foundation -framework IOSurface -framework Metal -o "$WORK/bin/test_metal_fork"
+
+# Fresh empty upper dir to verify VMIAMetal.bundle auto-installation in `vmia run`.
+rm -rf "$WORK/upper_metal" && mkdir -p "$WORK/upper_metal"
+METAL_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper_metal" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    "$WORK/bin/test_metal_fork")"
+echo "$METAL_OUT" | grep -q 'METAL_DEVICE=.*VMIA'
+echo "$METAL_OUT" | grep -q '^METAL_AND_FORK_OK$'
+echo "  [PASS] VMIAMetal auto-install + IOSurface render + post-fork() child render"
+
+# ---- 3. Darwin syscalls, TCP options, sysctl HW_AVAILCPU / NET_RT_IFLIST, and mini mDNS ----
+cat >"$WORK/test_darwin_syscalls.c" <<'EOF'
+#include <arpa/inet.h>
+#include <errno.h>
+#include <net/route.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/sysctl.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+extern int guarded_kqueue_np(const uint64_t *guard, unsigned int guardflags);
+extern int change_fdguard_np(int fd, const uint64_t *guard, unsigned int guardflags,
+                             const uint64_t *nguard, unsigned int nguardflags, int *fdflagsp);
+extern int guarded_close_np(int fd, const uint64_t *guard);
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static uint32_t get_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+int main(void) {
+    // 1. guarded_kqueue_np(443) + change_fdguard_np(444)
+    uint64_t g1 = 0xfeedfacecafebeefULL;
+    uint64_t g2 = 0x0123456789abcdefULL;
+    int kq = guarded_kqueue_np(&g1, 1 /* GUARD_CLOSE */);
+    if (kq < 0) { perror("guarded_kqueue_np"); return 1; }
+    uint64_t wrong = g1 + 1;
+    if (change_fdguard_np(kq, &wrong, 1, &g2, 1, NULL) == 0 || errno != EPERM) {
+        fprintf(stderr, "expected EPERM on wrong guard, got errno=%d\n", errno);
+        return 2;
+    }
+    if (change_fdguard_np(kq, &g1, 1, &g2, 1, NULL) != 0) {
+        perror("change_fdguard_np update");
+        return 3;
+    }
+    if (guarded_close_np(kq, &g2) != 0) {
+        perror("guarded_close_np");
+        return 4;
+    }
+
+    // 2. TCP_KEEPALIVE + other Darwin IPPROTO_TCP options
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) { perror("socket"); return 5; }
+    int val = 30;
+    if (setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, &val, sizeof(val)) != 0) {
+        perror("setsockopt TCP_KEEPALIVE");
+        return 6;
+    }
+    val = 10;
+    if (setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &val, sizeof(val)) != 0) {
+        perror("setsockopt TCP_KEEPINTVL");
+        return 7;
+    }
+    val = 5;
+    if (setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &val, sizeof(val)) != 0) {
+        perror("setsockopt TCP_KEEPCNT");
+        return 8;
+    }
+    val = 1;
+    if (setsockopt(s, IPPROTO_TCP, TCP_NOPUSH, &val, sizeof(val)) != 0) {
+        perror("setsockopt TCP_NOPUSH");
+        return 9;
+    }
+    close(s);
+
+    // 3. sysctl({CTL_HW, HW_AVAILCPU}) -> >= 1
+    int mib_cpu[2] = {CTL_HW, HW_AVAILCPU};
+    int ncpu = 0;
+    size_t ncpu_len = sizeof(ncpu);
+    if (sysctl(mib_cpu, 2, &ncpu, &ncpu_len, NULL, 0) != 0 || ncpu < 1) {
+        fprintf(stderr, "sysctl HW_AVAILCPU failed: ncpu=%d errno=%d\n", ncpu, errno);
+        return 10;
+    }
+
+    // 4. sysctl({CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST, 0})
+    int mib_if[6] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST, 0};
+    size_t iflen = 0;
+    if (sysctl(mib_if, 6, NULL, &iflen, NULL, 0) != 0 || iflen < 112) {
+        fprintf(stderr, "sysctl NET_RT_IFLIST size failed: len=%zu errno=%d\n", iflen, errno);
+        return 11;
+    }
+    uint8_t *ifbuf = malloc(iflen);
+    if (!ifbuf || sysctl(mib_if, 6, ifbuf, &iflen, NULL, 0) != 0) {
+        fprintf(stderr, "sysctl NET_RT_IFLIST read failed: errno=%d\n", errno);
+        return 12;
+    }
+    if (ifbuf[2] != 5 || ifbuf[3] != RTM_IFINFO) {
+        fprintf(stderr, "unexpected RTM header: ver=%u type=0x%x\n", ifbuf[2], ifbuf[3]);
+        return 13;
+    }
+    free(ifbuf);
+
+    // 5. Built-in /var/run/mDNSResponder IPC (offline literal IPv4 query)
+    int mdns = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (mdns < 0) { perror("mdns socket"); return 14; }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strcpy(addr.sun_path, "/var/run/mDNSResponder");
+    if (connect(mdns, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("connect /var/run/mDNSResponder");
+        return 15;
+    }
+    uint8_t req[64];
+    memset(req, 0, sizeof(req));
+    put_be32(req + 0, 1);  // version
+    put_be32(req + 4, 0);  // datalen
+    put_be32(req + 12, 1); // connection_request
+    if (write(mdns, req, 28) != 28) { perror("mdns write conn"); return 16; }
+    uint8_t st[4] = {0xff, 0xff, 0xff, 0xff};
+    if (read(mdns, st, 4) != 4 || get_be32(st) != 0) {
+        fprintf(stderr, "mdns connection_request status failed: 0x%08x\n", get_be32(st));
+        return 17;
+    }
+    const char *host = "127.0.0.1";
+    uint32_t dlen = (uint32_t)(12 + strlen(host) + 1);
+    memset(req, 0, sizeof(req));
+    put_be32(req + 0, 1);
+    put_be32(req + 4, dlen);
+    put_be32(req + 12, 16); // addrinfo_request
+    put_be32(req + 36, 1);  // IPv4
+    memcpy(req + 40, host, strlen(host) + 1);
+    if (write(mdns, req, 28 + dlen) != (ssize_t)(28 + dlen)) { perror("mdns write addrinfo"); return 18; }
+    uint8_t rsp[256];
+    ssize_t rn = read(mdns, rsp, sizeof(rsp));
+    if (rn <= 28 || get_be32(rsp + 12) != 72) {
+        fprintf(stderr, "mdns addrinfo reply invalid: rn=%zd op=%u\n", rn, rn >= 16 ? get_be32(rsp + 12) : 0);
+        return 19;
+    }
+    close(mdns);
+
+    printf("DARWIN_SYSCALLS_OK ncpu=%d iflen=%zu\n", ncpu, iflen);
+    return 0;
+}
+EOF
+cc -O2 -Wall -Wextra -Werror "$WORK/test_darwin_syscalls.c" -o "$WORK/bin/test_darwin_syscalls"
+
+SYS_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    "$WORK/bin/test_darwin_syscalls")"
+echo "$SYS_OUT" | grep -q '^DARWIN_SYSCALLS_OK '
+"$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    /sbin/ifconfig lo0 | grep -q '127.0.0.1'
+echo "  [PASS] Darwin guarded fd, TCP_KEEPALIVE, HW_AVAILCPU, NET_RT_IFLIST/ifconfig, mini mDNSResponder"
+
+echo "ALL_DARWIN_COMPAT_OK"

@@ -1,0 +1,248 @@
+// Unit tests for portable Darwin compatibility semantics in runtime/core/:
+//   - Guarded file descriptors (guest_fd_change_guard, guest_fd_replace)
+//   - NET_RT_IFLIST / NET_RT_IFLIST2 routing table serialization (darwin_device_iflist)
+//   - Built-in portable mini mDNSResponder IPC (darwin_mdns_connect)
+
+#include "check.h"
+#include "instance.h"
+#include "core/fd/fd_table.h"
+#include "core/fd/files.h"
+#include "core/linux_errno.h"
+#include "core/task/darwin_devices.h"
+#include "core/task/darwin_mdns.h"
+
+#include <stdint.h>
+#include <string.h>
+
+static int dummy_closes;
+
+static void dummy_close(GuestFdResource resource) {
+    (void)resource;
+    ++dummy_closes;
+}
+
+static GuestFdResource dummy_resource(uintptr_t tag) {
+    return (GuestFdResource){.kind = GUEST_FILE_KERNEL, .handle = tag, .close = dummy_close};
+}
+
+static uint16_t read_u16_le(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static uint16_t read_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static void write_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static void write_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static void test_guarded_fd_and_replace(void) {
+    GuestFdTable table;
+    guest_fd_table_init(&table);
+    dummy_closes = 0;
+
+    int fd = guest_fd_add(&table, dummy_resource(10), 0);
+    CHECK(fd >= 0);
+
+    // Apply initial guard (change_fdguard_np with old=NULL, new!=NULL).
+    const uint64_t g1 = 0x1122334455667788ULL;
+    const uint64_t g2 = 0x8877665544332211ULL;
+    unsigned f1 = GUEST_FD_GUARD_CLOSE | GUEST_FD_GUARD_DUP;
+    CHECK_EQ(guest_fd_change_guard(&table, fd, 0, 0, 0, 1, g1, f1, 0, NULL), 0);
+
+    GuestFileDescription *file = guest_fd_file(&table, fd);
+    CHECK(file != NULL);
+    CHECK_EQ(guest_file_guard(file), g1);
+    CHECK_EQ(guest_file_guard_flags(file), f1);
+
+    // Mismatched old guard or missing old guard must fail with -EPERM.
+    CHECK_EQ(guest_fd_change_guard(&table, fd, 0, 0, 0, 1, g2, f1, 0, NULL), -LINUX_EPERM);
+    CHECK_EQ(guest_fd_change_guard(&table, fd, 1, g1 + 1, f1, 1, g2, f1, 0, NULL), -LINUX_EPERM);
+    CHECK_EQ(guest_fd_change_guard(&table, fd, 1, g1, GUEST_FD_GUARD_CLOSE, 1, g2, f1, 0, NULL), -LINUX_EPERM);
+
+    // Matching old guard updates guard and optionally fdflags.
+    int fdflags = GUEST_FD_CLOEXEC;
+    CHECK_EQ(guest_fd_change_guard(&table, fd, 1, g1, f1, 1, g2, GUEST_FD_GUARD_CLOSE, 1, &fdflags), 0);
+    CHECK_EQ(guest_file_guard(file), g2);
+    CHECK_EQ(guest_file_guard_flags(file), GUEST_FD_GUARD_CLOSE);
+    CHECK_EQ(guest_fd_get_flags(&table, fd), GUEST_FD_CLOEXEC);
+
+    // Unguarding with matching old guard clears guard state.
+    CHECK_EQ(guest_fd_change_guard(&table, fd, 1, g2, GUEST_FD_GUARD_CLOSE, 0, 0, 0, 0, NULL), 0);
+    CHECK_EQ(guest_file_guard(file), 0);
+    CHECK_EQ(guest_file_guard_flags(file), 0);
+
+    // Replace descriptor in place: old resource is closed, new resource occupies same fd.
+    CHECK_EQ(guest_fd_replace(&table, fd, dummy_resource(20)), 0);
+    CHECK_EQ(dummy_closes, 1);
+    const GuestFdResource *cur = guest_fd_get(&table, fd);
+    CHECK(cur != NULL && cur->handle == 20);
+
+    // Replacing a closed/invalid fd returns -EBADF and closes the passed resource.
+    CHECK_EQ(guest_fd_replace(&table, fd + 5, dummy_resource(30)), -LINUX_EBADF);
+    CHECK_EQ(dummy_closes, 2);
+
+    guest_fd_table_close_all(&table);
+    CHECK_EQ(dummy_closes, 3);
+}
+
+static void check_iflist_walk(const uint8_t *buf, size_t len, uint8_t expected_iftype, size_t min_ifhdr) {
+    size_t off = 0;
+    int if_count = 0;
+    int addr_count = 0;
+    while (off < len) {
+        CHECK(off + 4 <= len);
+        uint16_t msglen = read_u16_le(buf + off);
+        uint8_t version = buf[off + 2];
+        uint8_t type = buf[off + 3];
+        CHECK(msglen >= 4);
+        CHECK(off + msglen <= len);
+        CHECK_EQ(version, 5); // RTM_VERSION
+        if (type == expected_iftype) {
+            CHECK(msglen >= min_ifhdr);
+            ++if_count;
+        } else {
+            CHECK_EQ(type, 0x0c); // RTM_NEWADDR
+            ++addr_count;
+        }
+        off += msglen;
+    }
+    CHECK_EQ(off, len);
+    CHECK(if_count >= 2);   // lo0 + en0
+    CHECK(addr_count >= 2); // at least IPv4 addresses
+}
+
+static void test_darwin_iflist(void) {
+    uint8_t buf[DARWIN_IFLIST_PER_INTERFACE * 4];
+
+    // NET_RT_IFLIST (v2 = 0): if_msghdr is 112 bytes + sockaddr_dl.
+    memset(buf, 0xaa, sizeof(buf));
+    size_t written_v1 = darwin_device_iflist(NULL, 0, 0, 0, buf);
+    CHECK(written_v1 > 0 && written_v1 <= sizeof(buf));
+    check_iflist_walk(buf, written_v1, 0x0e /* RTM_IFINFO */, 112);
+
+    // NET_RT_IFLIST2 (v2 = 1): if_msghdr2 is 160 bytes + sockaddr_dl.
+    memset(buf, 0xbb, sizeof(buf));
+    size_t written_v2 = darwin_device_iflist(NULL, 0, 0, 1, buf);
+    CHECK(written_v2 > written_v1 && written_v2 <= sizeof(buf));
+    check_iflist_walk(buf, written_v2, 0x12 /* RTM_IFINFO2 */, 160);
+
+    // Single-interface filter (index = 1 -> lo0 only).
+    size_t lo_only = darwin_device_iflist(NULL, 0, 1, 0, buf);
+    CHECK(lo_only > 0 && lo_only < written_v1);
+}
+
+static void test_darwin_mdns_ipc(void) {
+    TestInstance inst;
+    test_instance_start(&inst, 100);
+
+    GuestFdTable table;
+    guest_fd_table_init(&table);
+    KernelFiles files = {.table = &table};
+    inst.process.files = &files;
+
+    // Invalid fd must fail cleanly without leaking DarwinMdnsConn.
+    CHECK_EQ(darwin_mdns_connect(&inst.task, 42), -LINUX_EBADF);
+
+    int fd = guest_fd_add(&table, dummy_resource(99), 0);
+    CHECK(fd >= 0);
+    CHECK_EQ(darwin_mdns_connect(&inst.task, fd), 0);
+
+    const GuestFdResource *res = guest_fd_get(&table, fd);
+    CHECK(res != NULL && res->ops != NULL && res->ops->write != NULL && res->ops->read != NULL);
+
+    // 1. connection_request (op = 1) -> 4-byte status 0.
+    uint8_t req[128];
+    memset(req, 0, sizeof(req));
+    write_be32(req + 0, 1);  // version
+    write_be32(req + 4, 0);  // datalen
+    write_be32(req + 12, 1); // MDNS_OP_CONNECTION
+    CHECK_EQ(res->ops->write(res->metadata, req, 28, 0), 28);
+
+    uint8_t rsp[512];
+    CHECK_EQ(res->ops->read(res->metadata, rsp, 4, 0), 4);
+    CHECK_EQ(read_be32(rsp), 0);
+
+    // 2. addrinfo_request (op = 16) for literal IPv4 "127.0.0.1" (fully offline).
+    // Payload: flags(4) + interfaceIndex(4) + protocol(4) + hostname\0
+    const char *host = "127.0.0.1";
+    size_t hlen = strlen(host) + 1;
+    uint32_t datalen = (uint32_t)(12 + hlen);
+    memset(req, 0, sizeof(req));
+    write_be32(req + 0, 1);
+    write_be32(req + 4, datalen);
+    write_be32(req + 12, 16); // MDNS_OP_ADDRINFO
+    write_be32(req + 16, 0x12345678u);
+    write_be32(req + 28, 0); // flags
+    write_be32(req + 32, 0); // interfaceIndex
+    write_be32(req + 36, 1); // kDNSServiceProtocol_IPv4
+    memcpy(req + 40, host, hlen);
+    CHECK_EQ(res->ops->write(res->metadata, req, 28 + datalen, 0), (int64_t)(28 + datalen));
+
+    // Read reply message directly (status 0 is sent on the error-socket in dnssd_ipc).
+    int64_t n = res->ops->read(res->metadata, rsp, sizeof(rsp), 0);
+    CHECK(n > 28);
+    CHECK_EQ(read_be32(rsp + 0), 1);  // version
+    CHECK_EQ(read_be32(rsp + 12), 72); // MDNS_REPLY_ADDRINFO
+    CHECK_EQ(read_be32(rsp + 16), 0x12345678u);
+    // Body: flags(4), iface(4), err(4), "127.0.0.1.\0"(11), rrtype(2), rrclass(2), rdlen(2), ip(4), ttl(4)
+    CHECK_EQ(read_be32(rsp + 28), 2u); // MDNS_FLAG_ADD
+    CHECK_EQ(read_be32(rsp + 36), 0u); // kDNSServiceErr_NoError
+    size_t name_off = 40;
+    CHECK(strcmp((const char *)(rsp + name_off), "127.0.0.1.") == 0);
+    size_t rr_off = name_off + strlen("127.0.0.1.") + 1;
+    CHECK_EQ(read_be16(rsp + rr_off), 1);     // A
+    CHECK_EQ(read_be16(rsp + rr_off + 2), 1); // IN
+    CHECK_EQ(read_be16(rsp + rr_off + 4), 4); // rdlen
+    CHECK_EQ(rsp[rr_off + 6], 127);
+    CHECK_EQ(rsp[rr_off + 7], 0);
+    CHECK_EQ(rsp[rr_off + 8], 0);
+    CHECK_EQ(rsp[rr_off + 9], 1);
+
+    // 3. query_request (op = 8) for literal IPv4 "10.0.0.1" (offline A query).
+    const char *qhost = "10.0.0.1";
+    size_t qhlen = strlen(qhost) + 1;
+    uint32_t qdatalen = (uint32_t)(8 + qhlen + 4);
+    memset(req, 0, sizeof(req));
+    write_be32(req + 0, 1);
+    write_be32(req + 4, qdatalen);
+    write_be32(req + 12, 8); // MDNS_OP_QUERY
+    write_be32(req + 28, 0); // flags
+    write_be32(req + 32, 0); // iface
+    memcpy(req + 36, qhost, qhlen);
+    write_be16(req + 36 + qhlen, 1);     // A
+    write_be16(req + 36 + qhlen + 2, 1); // IN
+    CHECK_EQ(res->ops->write(res->metadata, req, 28 + qdatalen, 0), (int64_t)(28 + qdatalen));
+    n = res->ops->read(res->metadata, rsp, sizeof(rsp), 0);
+    CHECK(n > 28);
+    CHECK_EQ(read_be32(rsp + 12), 68); // MDNS_REPLY_QUERY
+
+    // 4. cancel_request (op = 63) + clean close (zero ASan leaks).
+    memset(req, 0, sizeof(req));
+    write_be32(req + 0, 1);
+    write_be32(req + 4, 0);
+    write_be32(req + 12, 63); // MDNS_OP_CANCEL
+    CHECK_EQ(res->ops->write(res->metadata, req, 28, 0), 28);
+
+    guest_fd_table_close_all(&table);
+}
+
+int main(void) {
+    test_guarded_fd_and_replace();
+    test_darwin_iflist();
+    test_darwin_mdns_ipc();
+    return check_result();
+}

@@ -575,7 +575,6 @@ int darwin_mdns_connect(KernelTask *task, int fd) {
         .ops = &darwin_mdns_ops,
         .close = mdns_close,
     };
-    int err = guest_fd_replace(table, fd, res);
-    if (err < 0) free(conn);
-    return err;
+    // guest_fd_replace takes ownership of `res` (and invokes mdns_close on error).
+    return guest_fd_replace(table, fd, res);
 }
