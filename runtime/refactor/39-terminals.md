@@ -170,6 +170,22 @@ WebKit 上找到并修了的（都是我们的）：WebKit 在 IndexedDB 里存�
   wss://proxy.wisp.me/ --wisp-ticket /ticket` 把两者写进 `site.json`。检查 H：Node 中继只收票据，
   `serve.mjs --site-json` 让页面默认用它，shell 里 `wget` 经它取到本机 HTTP 服务器的回答；同一个中继
   用 `?wisp=` 给（没有票据）时 `wget` 失败、中继记下拒绝（只在 Chromium 里）。
+- **按内容命名的根**：`build_web.sh` 把 `rootfs.pack` 再放一份 `rootfs-SHA256.pack`（硬链接，名字是
+  内容的 SHA-256），写进 `site.json` 的 `pack`。页面把它的绝对 URL 作为快照的 `--root-source`（6.5 节）；
+  worker 仍旧取 `rootfs.pack`（同一次构建里是同一个文件，部署一起上传）。让 worker 也按这个 URL 取包时，
+  WebKit 里跨源隔离（`vmia-mt.wasm`）打开分享链接的恢复偶尔停在 "Loading…"（`tests/web` 的复现：
+  8 次里 2 次；取 `rootfs.pack` 时 10 次里 0 次，基线也是 0 次）：所有请求都已完成，卡在多线程的恢复里，
+  原因没有查明（`TODO.md`）。页面开着时站点重新部署，之后的快照可能记旧包的 URL 而用的是新包，
+  `vmia restore` 取到的包 SHA 对不上就拒绝并说明，不会恢复错。以前记的是不带版本的 `https://play.wisp.me/rootfs.pack`，而 `vmia restore`
+  只接受 SHA-256 和快照里记的一样的包（`cli/restore_root.c`），所以每次重新部署 `rootfs.pack`，
+  之前保存或分享的会话在本机都恢复不了。`rootfs.pack` 仍在（测试、单文件 HTML、旧的链接用它）。
+  `sync_r2.py` 不删构建不再产生的 `rootfs-*.pack`，从第一次发现它不再构建起留 8 天（分享 7 天，加
+  一天余量），记在桶里的 `.sync/retired.json`（以点开头的键 Worker 不服务、同步不删）；过了才删。
+  `tests/web/sync_r2_unit.py`（检查 H 先跑）查发什么、删什么、留什么。浏览器里打开分享链接时页面用
+  的是当前的包，SHA 不同时照旧 `--remap /`（6.5 节），没有改成取快照记的那个包。
+  **AOT 文件**：快照不依赖它们（`core/snapshot` 里没有 AOT 的东西；恢复的页面不取发布的映像，
+  模块按 guest 代码的摘要找，找不到就解释执行），所以不需要保留旧的；`rootfs.aot.d/` 下的模块名本来
+  就是内容的 SHA-256。
 - **同步，不是追加**：第一版逐个文件 `wrangler r2 object put`，每个文件 3 秒多，而且旧文件留在桶里；
   一次把构建目录下一个子目录的 `.build`（编译产物）也传了上去，公开可读。现在桶里只有这次构建的文件，
   没变的不传（AOT 模块的名字是内容哈希，换翻译器才会重传）。

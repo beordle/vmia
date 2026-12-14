@@ -29,7 +29,7 @@
 // Save and Load (refactor/39-terminals.md section 6.5, 11-snapshot.md "根从哪里来"): Save downloads
 // the page's shell as session.vmia-snap (a file of the GPU's drivers held open: refused with core's
 // reason, the shell goes on), the shell goes on in the page, and VMIA restores the file with no
-// --root and a VMIA_HOME of its own: it fetches the page's rootfs.pack once, from where the
+// --root and a VMIA_HOME of its own: it fetches the page's pack (rootfs-SHA256.pack) once, from where the
 // snapshot says it is published, and the shell goes on there. Load takes the file back into the
 // page, a file that is no snapshot (its reason on the terminal), and a snapshot VMIA took of the
 // counter (tests/matrix/counter.c, /usr/local/bin/counter) at its second tick, which goes on in the
@@ -471,8 +471,8 @@ async function saveAndLoad(page, name, home) {
       const restored = nativeRestore(shell, [], 'echo "restored: $V $PWD $(umask) $(tty)"\nexit 3\n', home);
       const line = restored.stdout?.split(/\r?\n/).find(l => l.startsWith('restored: '));
       if (restored.status === 3 && line === 'restored: saved-42 /root 0027 /dev/pts/0' &&
-          /fetching the snapshot's root file system from http:\/\/127\.0\.0\.1:\d+\/rootfs\.pack/.test(restored.stderr))
-        ok(`${name}: vmia restore without --root fetched the page's rootfs.pack and goes on (${Date.now() - began} ms)`);
+          /fetching the snapshot's root file system from http:\/\/127\.0\.0\.1:\d+\/rootfs-[0-9a-f]{64}\.pack/.test(restored.stderr))
+        ok(`${name}: vmia restore without --root fetched the page's content-addressed pack and goes on (${Date.now() - began} ms)`);
       else failed(`${name}: vmia restore without --root`, `status ${restored.status}, stdout ` +
                   `${JSON.stringify(restored.stdout)}, stderr ${JSON.stringify(restored.stderr)}`);
     } else {

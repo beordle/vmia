@@ -182,9 +182,6 @@ const controls = () => {
   if (shareBtn) shareBtn.disabled = !can;
   if (loadBtn) loadBtn.disabled = saving || Boolean(gui);
 };
-// The page's root file system, where it is published: a snapshot records it (worker.mjs, --root-source)
-// so that a native `vmia restore` finds the root by itself.
-const packUrl = new URL('rootfs.pack', location.href).href;
 const SAVED_NAME = 'session.vmia-snap';
 const mib = bytes => `${(bytes / 1048576).toFixed(bytes < 10485760 ? 1 : 0)} MiB`;
 // How to go on natively with what was saved here, beside the controls.
@@ -483,6 +480,12 @@ function fromWorker({data}) {
 const site = await fetch('site.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() : {})).catch(() => ({}));
 const wisp = query.has('wisp') ? query.get('wisp') : site.wisp;
 const relay = typeof wisp === 'string' && /^wss?:\/\/[^\s]+$/i.test(wisp) ? wisp : undefined;
+// The page's root file system, where it is published: its content-addressed name (site.json's pack,
+// tools/build_web.sh) where the site has one. A snapshot records it (worker.mjs, --root-source) so
+// that a native `vmia restore` finds the very pack it was taken on, also after the site was built
+// again (refactor/39-terminals.md, section 6.3). The worker loads rootfs.pack, the same file in a
+// build (a hard link), as before: given this URL instead, WebKit's threaded restores hung at times.
+const packUrl = new URL(typeof site.pack === 'string' ? site.pack : 'rootfs.pack', location.href).href;
 const ticket = relay && relay === site.wisp && typeof site.ticket === 'string' ? new URL(site.ticket, location.href).href : undefined;
 const dns = query.get('dns') || undefined;
 say('Loading vmia.wasm and the root file system…');

@@ -29,6 +29,7 @@
 - **宿主进程持着进程表锁结束**（Linux 容器）：worker 的一个线程（例如信号中继正在取信号）还在进程表的临界区里，另一个线程就让整个宿主进程退出了，锁只能等别人接管（07-instance.md "Lock"）。2026-12-13 在 `vfork` 加 `execve` 的压力复现里遇到过（zygote 因此死锁，已修接管那一侧）。还没查：哪条退出路径会这样，以及接管之后表是否处于一致状态。退出前应当让本进程的线程都离开临界区（Linux 的 exit_group 等其他线程走到安全点），而不是依赖接管。
 - **检查 L 的三个既有失败**（Linux 容器）：`part-shared`、`shell-import-run`、`shell-import-run-stdout`。
 - **检查 U 的 `vendored-trees` 在不是 git 检出的源码树里第二次起必然失败**（CI 的 Linux 机器，2026-12-14，`84320e23`，扩 guard 子集时）：`import.py --check` 不在 git 里时把 `upstream/` 下每个文件都算进摘要，而 LTP 的构建在 `tests/external/ltp/upstream/include/lapi/syscalls.h` 生成文件，所以同一棵解包的树跑完一次 U 后，之后每次都报 `ltp: upstream/ differs from UPSTREAM.txt`；git 检出里这个文件被 LTP 自己的 `.gitignore` 排除，CI 不受影响。要么构建不写进 `upstream/`，要么不在 git 里时也按 LTP 的 `.gitignore` 排除。扩 guard 时加进去的 73 个用例在 5 次 U（在 git 里的树）和 3 路并行 `--repeat 5` 里都没有失败或与原生不一致，没有因此剔除的用例。
+- **WebKit 里多线程的恢复偶尔停住**（Linux 容器，Playwright 的 WebKit 26.6；2026-12-14）：跨源隔离的页面（`vmia-mt.wasm`）打开分享链接，worker 按绝对 URL 取 `rootfs-SHA256.pack`（而不是相对的 `rootfs.pack`）时，8 次里 2 次停在 "Loading…"：取快照、取包、`vmia-mt.wasm` 的请求都已完成，卡在恢复里，检查 H 的 WebKit 因此在 save 的几步超时。包是同一个文件（硬链接），换回 `rootfs.pack` 后 10 次里 0 次，`84320e23` 上也是 0 次，所以页面现在仍让 worker 取 `rootfs.pack`（39-terminals.md 6.3 节）。没查：只改了 URL 为什么会影响多线程恢复的时序；复现时先抓卡住时各线程停在哪里。
 
 ### 间歇失败
 

@@ -5,7 +5,10 @@
 # xterm.js (runtime/third_party/xterm/), vmia.wasm (tools/build_wasm.sh) and rootfs.pack, an
 # ELFROOT image of ROOTFS (tools/pack_rootfs.py; an Alpine minirootfs, as AGENTS.md fetches it), and
 # beside it rootfs.aot and rootfs.aot.d/, the code made ahead of time of it for this vmia.wasm
-# (tools/aot_wasm_image.sh; refactor/39-aot.md, sections 7 and 10).
+# (tools/aot_wasm_image.sh; refactor/39-aot.md, sections 7 and 10). The pack is also
+# rootfs-SHA256.pack, its name its content's digest (site.json's pack): the page loads that one and
+# names it as the root source of its snapshots, so that a snapshot finds the very pack it was taken
+# on after the site is built again (refactor/39-terminals.md, section 6.3).
 #
 #   sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/ [--wisp-ticket PATH]]
 #       [--single-file OUT.html] ROOTFS OUT_DIR
@@ -86,6 +89,9 @@ else
 fi
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$rootfs" "$out/rootfs.pack"
+rm -f "$out"/rootfs-*.pack
+pack=rootfs-$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$out/rootfs.pack").pack
+ln -f "$out/rootfs.pack" "$out/$pack" 2>/dev/null || cp "$out/rootfs.pack" "$out/$pack"
 rm -rf "$out/rootfs.aot" "$out/rootfs.aot.d" "$out/rootfs.aot.json"
 if [ -n "$sdk" ]; then
     echo 'build_web: using packaged runtime without ahead-of-time images'
@@ -116,7 +122,7 @@ cp "$runtime/../install.sh" "$runtime/../install.ps1" "$out/"
 python3 -c 'import json, sys
 pairs = zip(sys.argv[1::2], sys.argv[2::2])
 print(json.dumps({key: value for key, value in pairs if value}, indent=1))' \
-    wisp "$relay" ticket "$ticket" >"$out/site.json"
+    pack "$pack" wisp "$relay" ticket "$ticket" >"$out/site.json"
 mkdir -p "$out/probe"
 cp "$runtime/embed/web/probe/index.html" "$runtime/embed/web/probe/probe.mjs" "$runtime/embed/web/probe/worker.mjs" \
     "$out/probe/"
