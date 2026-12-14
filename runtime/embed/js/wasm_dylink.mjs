@@ -65,7 +65,7 @@ function alignUp(val, alignPow2) {
   return ((val + a - 1) & ~(a - 1)) >>> 0;
 }
 
-const DEFAULT_SEARCH_PATHS = ['/lib', '/usr/lib', '/usr/local/lib', '.'];
+const DEFAULT_SEARCH_PATHS = ['/usr/lib/wasm32', '/lib/wasm32', '/lib', '/usr/lib', '/usr/local/lib', '.'];
 
 export class WasmDylinkContext {
   constructor({memory, table, stackPointer, asyncGlobal, syscallFn, readFileFn, fpEmulateFn}) {
