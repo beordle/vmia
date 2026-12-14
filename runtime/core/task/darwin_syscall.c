@@ -1973,10 +1973,15 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
     if (result) return result < 0 ? result : -LINUX_EPERM;
     if (operation == CS_OPS_STATUS || operation == CS_OPS_VALIDATION_CATEGORY) {
         uint32_t status = 0;
-        result = kernel_ptable_darwin_signature(table, observer, pid, version, &status, NULL, KERNEL_DARWIN_SIGNING_METADATA);
+        KernelDarwinEntitlements ent = {0};
+        result = kernel_ptable_darwin_signature(table, observer, pid, version, &status,
+                                                operation == CS_OPS_VALIDATION_CATEGORY ? &ent : NULL,
+                                                KERNEL_DARWIN_SIGNING_METADATA);
         if (result || !args[2]) return result;
         if (operation == CS_OPS_VALIDATION_CATEGORY) {
-            uint32_t cat = (status & 0x04000000u) ? 1u : 0u; // CS_VALIDATION_CATEGORY_PLATFORM
+            uint32_t cat = 10u; // CS_VALIDATION_CATEGORY_NONE (ad-hoc / unsigned)
+            if (status & 0x04000000u) cat = 1u; // CS_VALIDATION_CATEGORY_PLATFORM
+            else if (ent.team_id[0]) cat = 6u;  // CS_VALIDATION_CATEGORY_DEVELOPER_ID
             if (args[3] < sizeof(cat)) return -LINUX_ERANGE;
             return guest_copy_out(memory, args[2], &cat, sizeof(cat));
         }

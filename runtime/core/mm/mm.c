@@ -801,7 +801,8 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
         if (flags & LINUX_MAP_FIXED_NOREPLACE) {
             if (!mm_range_free(memory, start, size)) return -LINUX_EEXIST;
         } else if (stack_overlap(memory, start, size)) {
-            return -LINUX_ENOMEM;
+            int error = split_stack(memory);
+            if (error) return error;
         }
     }
     // A shared mapping is of an object of the instance (core/instance/object.h), which this process holds

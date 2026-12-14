@@ -1940,6 +1940,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         if (change != MEMORY_PROTECT) return -22;
     }
     int is_replace = (change == MEMORY_REPLACE || change == MEMORY_REPLACE_SHARED);
+    int split_main_stack = 0;
     GuestMemory without_stack = *current()->memory;
     without_stack.stack.size = 0;
     if (is_replace) {
@@ -1947,14 +1948,14 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         if (current()->memory->stack.size &&
             start < current()->memory->stack.start.value + current()->memory->stack.size &&
             end > current()->memory->stack.start.value)
-            return -LINUX_ENOMEM;
+            split_main_stack = 1;
     } else {
         if (guest_memory_piece_prefix(&without_stack, (GuestAddress){start}, size, 0) != size)
             return -12;
     }
     size_t count = current()->memory->region_count;
-    if (count >= SIZE_MAX / sizeof(GuestRegion) - 3) return -12;
-    GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
+    if (count >= SIZE_MAX / sizeof(GuestRegion) - 5) return -12;
+    GuestRegion *updated = malloc((count + 5) * sizeof(*updated));
     if (!updated) return -12;
     size_t used = 0;
     int changed_code = 0;
@@ -1988,6 +1989,15 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         }
         if (high > to) updated[used++] = region_slice(region, to, high - to);
     }
+    if (split_main_stack) {
+        GuestRegion stack = current()->memory->stack;
+        stack.permissions |= GUEST_ANONYMOUS;
+        uint64_t low = stack.start.value, high = low + stack.size;
+        uint64_t from = low > start ? low : start;
+        uint64_t to = high < end ? high : end;
+        if (low < from) updated[used++] = region_slice(stack, low, from - low);
+        if (high > to) updated[used++] = region_slice(stack, to, high - to);
+    }
     unsigned permissions = 0;
     if (is_replace) {
         permissions = guest_permissions(protection) | mapping->restrictions |
@@ -2020,6 +2030,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
     current()->memory->regions_indexed = 0;
     current()->memory->regions = updated;
     current()->memory->region_count = used;
+    if (split_main_stack) current()->memory->stack = (GuestRegion){0};
     if (is_replace) kernel_object_mapping_added(current()->memory, mapping->object, permissions);
     for (size_t i = 0; change != MEMORY_PROTECT && i < count; ++i)
         if (guest_region_at(&old, i)->start.value < end &&
