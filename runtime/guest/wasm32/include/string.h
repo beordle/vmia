@@ -26,6 +26,8 @@ char *strstr(const char *h, const char *n);
 char *strpbrk(const char *s, const char *accept);
 size_t strspn(const char *s, const char *accept);
 size_t strcspn(const char *s, const char *reject);
+char *strdup(const char *s);
+char *strndup(const char *s, size_t n);
 char *strerror(int errnum);
 
 #ifdef __cplusplus

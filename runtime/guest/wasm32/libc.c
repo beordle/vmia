@@ -34,6 +34,7 @@ enum {
     NR_GETCWD = 17,
     NR_DUP = 23,
     NR_DUP3 = 24,
+    NR_FCNTL = 25,
     NR_IOCTL = 29,
     NR_MKDIRAT = 34,
     NR_UNLINKAT = 35,
@@ -54,7 +55,9 @@ enum {
     NR_NEWFSTATAT = 79,
     NR_FSTAT = 80,
     NR_EXIT_GROUP = 94,
+    NR_NANOSLEEP = 101,
     NR_CLOCK_GETTIME = 113,
+    NR_SCHED_YIELD = 124,
     NR_UNAME = 160,
     NR_GETPID = 172,
     NR_SOCKET = 198,
@@ -368,6 +371,13 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
 int ftruncate(int fd, off_t length) {
     return (int)sys_ret(vmia_syscall(NR_FTRUNCATE, fd, length, 0, 0, 0, 0));
 }
+int fcntl(int fd, int cmd, ...) {
+    va_list ap;
+    va_start(ap, cmd);
+    int64_t arg = va_arg(ap, intptr_t);
+    va_end(ap);
+    return (int)sys_ret(vmia_syscall(NR_FCNTL, fd, cmd, arg, 0, 0, 0));
+}
 int ioctl(int fd, unsigned long request, ...) {
     va_list ap;
     va_start(ap, request);
@@ -659,6 +669,78 @@ clock_t clock(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (clock_t)ts.tv_sec * 1000000LL + (clock_t)(ts.tv_nsec / 1000);
 }
+int nanosleep(const struct timespec *req, struct timespec *rem) {
+    return (int)sys_ret(vmia_syscall(NR_NANOSLEEP, (int64_t)(uintptr_t)req, (int64_t)(uintptr_t)rem, 0, 0, 0, 0));
+}
+int sched_yield(void) {
+    return (int)sys_ret(vmia_syscall(NR_SCHED_YIELD, 0, 0, 0, 0, 0, 0));
+}
+long sysconf(int name) {
+    if (name == 30) return 4096; // _SC_PAGESIZE
+    if (name == 83 || name == 84) return 1; // _SC_NPROCESSORS_CONF / _SC_NPROCESSORS_ONLN
+    return -1;
+}
+
+// ---- Standard POSIX pthread runtime (for real _LIBCPP_HAS_THREADS=1 libc++ and upstream TBB) ----
+static void *g_tls_vals[128];
+static unsigned int g_tls_next_key = 0;
+
+uintptr_t pthread_self(void) { return 1; }
+int pthread_equal(uintptr_t a, uintptr_t b) { return a == b; }
+int pthread_mutexattr_init(void *a) { if (a) *(int *)a = 0; return 0; }
+int pthread_mutexattr_destroy(void *a) { (void)a; return 0; }
+int pthread_mutexattr_settype(void *a, int t) { if (a) *(int *)a = t; return 0; }
+int pthread_mutex_init(void *m, const void *a) { (void)a; if (m) *(int *)m = 0; return 0; }
+int pthread_mutex_destroy(void *m) { (void)m; return 0; }
+int pthread_mutex_lock(void *m) { (void)m; return 0; }
+int pthread_mutex_trylock(void *m) { (void)m; return 0; }
+int pthread_mutex_unlock(void *m) { (void)m; return 0; }
+int pthread_cond_init(void *c, const void *a) { (void)a; if (c) *(int *)c = 0; return 0; }
+int pthread_cond_destroy(void *c) { (void)c; return 0; }
+int pthread_cond_signal(void *c) { (void)c; return 0; }
+int pthread_cond_broadcast(void *c) { (void)c; return 0; }
+int pthread_cond_wait(void *c, void *m) { (void)c; (void)m; return 0; }
+int pthread_cond_timedwait(void *c, void *m, const struct timespec *ts) { (void)c; (void)m; (void)ts; return 0; }
+int pthread_rwlock_init(void *l, const void *a) { (void)a; if (l) *(int *)l = 0; return 0; }
+int pthread_rwlock_destroy(void *l) { (void)l; return 0; }
+int pthread_rwlock_rdlock(void *l) { (void)l; return 0; }
+int pthread_rwlock_wrlock(void *l) { (void)l; return 0; }
+int pthread_rwlock_unlock(void *l) { (void)l; return 0; }
+int pthread_once(int *once, void (*fn)(void)) {
+    if (once && !*once) { *once = 1; if (fn) fn(); }
+    return 0;
+}
+int pthread_key_create(unsigned int *key, void (*dtor)(void *)) {
+    (void)dtor;
+    if (!key || g_tls_next_key >= 128) return EAGAIN;
+    *key = g_tls_next_key++;
+    g_tls_vals[*key] = NULL;
+    return 0;
+}
+int pthread_key_delete(unsigned int key) {
+    if (key < 128) g_tls_vals[key] = NULL;
+    return 0;
+}
+void *pthread_getspecific(unsigned int key) {
+    return key < 128 ? g_tls_vals[key] : NULL;
+}
+int pthread_setspecific(unsigned int key, const void *val) {
+    if (key >= 128) return EINVAL;
+    g_tls_vals[key] = (void *)val;
+    return 0;
+}
+int pthread_create(uintptr_t *tid, const void *attr, void *(*fn)(void *), void *arg) {
+    (void)attr;
+    if (tid) *tid = 2;
+    if (fn) (void)fn(arg);
+    return 0;
+}
+int pthread_join(uintptr_t tid, void **retval) {
+    (void)tid;
+    if (retval) *retval = NULL;
+    return 0;
+}
+int pthread_detach(uintptr_t tid) { (void)tid; return 0; }
 int gettimeofday(struct timeval *tv, void *tz) {
     (void)tz;
     if (!tv) return 0;

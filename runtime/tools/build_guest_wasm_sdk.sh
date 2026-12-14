@@ -13,7 +13,6 @@
 #   lib/libc++abi_eh.a       LLVM libc++abi + libunwind with native Wasm EH enabled
 #   lib/libcompiler_rt.a     LLVM compiler-rt builtins
 #   include/                 VMIA POSIX/C headers
-#   tbb_shim/                Lightweight single-threaded oneTBB header shim
 #   vmia-wasm32.cmake        CMake toolchain file
 set -eu
 
@@ -35,7 +34,7 @@ if [ -z "$ZIG_LIB" ] || [ ! -d "$ZIG_LIB/libcxx" ]; then
     exit 1
 fi
 
-mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib" "$OUT_DIR/include" "$OUT_DIR/tbb_shim"
+mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib" "$OUT_DIR/include"
 OUT_DIR=$(CDPATH= cd -- "$OUT_DIR" && pwd)
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/vmia-sdk-build.XXXXXX")
@@ -119,9 +118,22 @@ template class basic_fstream<char>;
 }
 FEOF
 "$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -std=c++20 -O2 -fwasm-exceptions \
+    -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 \
     -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 \
     -c "$WORK/fstream_inst.cpp" -o "$WORK/fstream_inst.o"
 "$ZIG_BIN" ar rcs "$OUT_DIR/lib/libc++.a" "$WORK/fstream_inst.o"
+
+# Build real upstream LLVM libc++ threading units (_LIBCPP_HAS_THREADS=1 over POSIX pthread).
+for tsrc in mutex.cpp mutex_destructor.cpp condition_variable.cpp condition_variable_destructor.cpp shared_mutex.cpp thread.cpp future.cpp; do
+    tobj="$WORK/libcxx_${tsrc%.cpp}.o"
+    "$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -std=c++20 -O2 -fwasm-exceptions \
+        -D_LIBCPP_BUILDING_LIBRARY \
+        -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 \
+        -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 \
+        -I "$ZIG_LIB/libcxx/src" \
+        -c "$ZIG_LIB/libcxx/src/$tsrc" -o "$tobj"
+    "$ZIG_BIN" ar rcs "$OUT_DIR/lib/libc++.a" "$tobj"
+done
 
 echo "[4/5] Filtering pure-C upstream musl objects into libvmia_musl_pure.a..."
 mkdir -p "$WORK/musl_objs"
@@ -170,13 +182,12 @@ done
 xargs "$ZIG_BIN" ar rcs "$OUT_DIR/lib/libvmia_musl_pure.a" < "$PURE_LIST"
 echo "    kept $KEPT pure-C musl objects (filtered $SKIPPED WASI/overlapping objects)"
 
-echo "[5/5] Installing headers, TBB shim, compiler wrappers, and CMake toolchain..."
+echo "[5/5] Installing headers, compiler wrappers, and CMake toolchain..."
 cp -R "$GUEST_DIR/include/." "$OUT_DIR/include/"
 mkdir -p "$OUT_DIR/include_cxx_override/sys"
 cp "$GUEST_DIR/include/sys/wait.h" "$OUT_DIR/include_cxx_override/sys/wait.h"
 cp "$GUEST_DIR/include/sys/utsname.h" "$OUT_DIR/include_cxx_override/sys/utsname.h"
 cp "$GUEST_DIR/include/sys/resource.h" "$OUT_DIR/include_cxx_override/sys/resource.h"
-cp -R "$GUEST_DIR/tbb_shim/." "$OUT_DIR/tbb_shim/"
 sed "s|@SDK_DIR@|$OUT_DIR|g" "$GUEST_DIR/vmia-wasm32.cmake.in" > "$OUT_DIR/vmia-wasm32.cmake"
 
 cat > "$OUT_DIR/bin/vmia-ar" << EOF
@@ -235,7 +246,7 @@ for arg in "\$@"; do
     esac
 done
 
-CXX_COMMON="-target wasm32-wasi -mcpu=generic+exception_handling -fwasm-exceptions -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 -I \$SDK/include_cxx_override -idirafter \$SDK/include -I \$SDK/tbb_shim"
+CXX_COMMON="-target wasm32-wasi -mcpu=generic+exception_handling -fwasm-exceptions -D__unix__=1 -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 -I \$SDK/include_cxx_override -idirafter \$SDK/include"
 if [ "\$COMPILE_ONLY" = 1 ]; then
     # shellcheck disable=SC2086
     exec "\$ZIG" c++ \$CXX_COMMON "\$@"
