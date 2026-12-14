@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Capability results: one record per (commit, cell, capability), their history, regressions and
+the tables generated from them (runtime/refactor/49-results.md).
+
+    results.py collect --reports DIR --commit SHA [--date ISO] [--accept-unrecorded] -o RUN.tsv
+    results.py diff OLD NEW [--expect CELL,...] [--summary FILE]
+    results.py publish --store DIR RUN.tsv
+    results.py render --store DIR [--baseline FILE] [--matrix FILE]
+
+collect turns the JSON reports of the probes (baseline_probe.py run, suite.py --json) into the
+records of one commit. diff compares two sets of records (a run file, a store's latest.tsv or a
+directory of reports) and exits 1 when a capability that passed before fails now. publish adds a
+run to a store, the checkout of the `results` branch, and regenerates its tables; render writes the
+tables of a store again, also into the repository's BASELINE.md and CAPABILITY_MATRIX.md.
+
+A record is a line of tab-separated fields: cell, capability, verdict (pass, fail, skip or n/a),
+reason (one line; empty for a pass) and seconds (or -). A cell's lines follow its header,
+`# cell CELL COMMIT DATE`. One format serves a run (every cell of one commit) and latest.tsv (each
+cell's newest run).
+"""
+
+import argparse
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPOSITORY / 'tests/elf-runtime'))
+from baseline import ALIASES, CAPABILITIES, report_platform  # noqa: E402  (the one list of capabilities)
+
+SCHEMA = 'vmia-results/1'
+VERDICTS = {'PASS': 'pass', 'FAIL': 'fail', 'SKIP': 'skip', 'NA': 'n/a'}
+# When one cell reports a capability more than once (aliases, two reports), the worst one stands.
+SEVERITY = {'n/a': 0, 'skip': 1, 'pass': 2, 'fail': 3}
+SYMBOLS = {'pass': '✅', 'fail': '❌', 'skip': 'skip', 'n/a': 'n/a'}
+
+# The columns. `ci`: a CI runner reports it on every push to main, so its absence is reported as
+# missing; `manual`: reported when a machine runs the probes (macOS has no runner yet);
+# `historical`: no longer run anywhere, kept for its history (Wine/CrossOver: CI has a real
+# Windows machine now).
+CELLS = {
+    'linux-native-x86_64': ('Linux x86-64 native (the oracle)', 'ci'),
+    'linux-worker-x86_64': ('Linux x86-64', 'ci'),
+    'windows-x64': ('Windows x64 (native)', 'ci'),
+    'wasm-node-x86_64': ('WebAssembly (vmia.wasm in Node)', 'ci'),
+    'macos-arm64': ('macOS arm64', 'manual'),
+    'macos-rosetta': ('macOS x86-64 (Rosetta)', 'manual'),
+    'linux-native-aarch64': ('Linux arm64 native (the oracle)', 'historical'),
+    'linux-worker-aarch64': ('Linux arm64', 'historical'),
+    'windows-arm64': ('Windows arm64 (native)', 'historical'),
+    'windows-crossover': ('Windows x64 under CrossOver (Wine)', 'historical'),
+}
+# The oracles run the probes without vmia: a change there is the machine's (a kernel setting, a
+# flaky probe), reported but not a regression of vmia's.
+ORACLES = {'linux-native-x86_64', 'linux-native-aarch64'}
+# A cell whose newest result is older than this many published commits has no recent result.
+RECENT = 50
+REASON_LIMIT = 240
+
+# CAPABILITY_MATRIX.md: its columns (label, cell or None when nothing reports for it) and its rows
+# (label, capabilities or a prefix of their ids; None: no test produces results for the row).
+MATRIX_COLUMNS = [
+    ('Linux amd64', 'linux-worker-x86_64'), ('Linux arm64', 'linux-worker-aarch64'),
+    ('macOS arm64 (`shadow`)', 'macos-arm64'), ('macOS arm64 (`hv`)', None),
+    ('macOS Rosetta (`amd64`)', 'macos-rosetta'), ('iOS arm64', None),
+    ('Windows x64', 'windows-x64'), ('Windows arm64', 'windows-arm64'),
+    ('WASM (`amd64`)', 'wasm-node-x86_64'), ('WASM (`arm64`)', None),
+]
+MATRIX_ROWS = [
+    ('1. Build & link', None),
+    ('2. Smoke: static ELF, vDSO', ('loader.static-pie', 'loader.vdso')),
+    ('3. `fork` + pipe + `execve`', ('process.fork-exec', 'fd.pipe-wake')),
+    ('4. Threads (`pthread`, TLS, generated code)', ('thread.pthread-tls-join', 'rewrite.generated-code')),
+    ('5. Rootfs pack (`--root *.pack`)', None),
+    ('6. Empty root', None),
+    ('7. Local snapshot / restore', None),
+    ('8. Cross-OS migration', None),
+    ('9. GPU (`--gpu`)', None),
+    ('10. Audio (`--audio`)', None),
+    ('11. Display / Wayland (`--gui`)', None),
+    ('12. Network egress (`--egress`, `-p`)', None),
+    ('13. GDB/LLDB (`--debug gdb=`)', None),
+    ('14. `run -t` / `run -d` / `exec`', None),
+    ('15. Images (`import`, `pull`, `run IMAGE`)', None),
+    ('16. Lazy and post-copy snapshots', None),
+    ('17. File descriptors: epoll, timerfd, pipes, record locks', 'fd.'),
+    ('18. Sockets on the loopback: TCP, UDP, AF_UNIX', 'net.'),
+    ('19. Processes: wait, clone, vfork', 'process.'),
+    ('20. Signals and clocks', ('signal.', 'clock.')),
+    ('21. Go runtime (preemption, GC, stress)', 'app.go-'),
+]
+GENERATED_BEGIN = '<!-- generated by tests/results/results.py render: do not edit by hand -->'
+GENERATED_END = '<!-- end of generated -->'
+
+
+@dataclass
+class Record:
+    verdict: str
+    reason: str = ''
+    seconds: float | None = None
+
+
+@dataclass
+class CellRun:
+    commit: str
+    date: str
+    records: dict = field(default_factory=dict)  # capability -> Record
+
+
+def one_line(text, repository=str(REPOSITORY)):
+    """A reason as the table and a diff want it: one line, without the checkout's own path (a
+    fixture's assertion names its source), at most REASON_LIMIT characters."""
+    text = text.replace(repository + '/', '')
+    text = re.sub(r'(?:/[^\s/()\'"]+)+?/(tests|runtime)/', r'\1/', text)
+    text = re.sub(r'\s+', ' ', text.replace('\\n', ' ').replace('\\r', ' ')).strip()
+    return text if len(text) <= REASON_LIMIT else text[:REASON_LIMIT - 1] + '…'
+
+
+def utc(stamp):
+    parsed = datetime.fromisoformat(stamp)
+    if parsed.utcoffset() is None:
+        raise ValueError(f'{stamp}: a time needs its time zone')
+    return parsed.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def merge(records, capability, record):
+    previous = records.get(capability)
+    if previous is None or SEVERITY[record.verdict] > SEVERITY[previous.verdict]:
+        records[capability] = record
+
+
+# ---- reading and writing records
+
+def parse(text, origin='records'):
+    """A run file or latest.tsv: {cell: CellRun}."""
+    cells = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        if line.startswith('#'):
+            words = line[1:].split()
+            if words[:1] == ['cell']:
+                if len(words) != 4:
+                    raise ValueError(f'{origin}:{number}: a cell header is "# cell CELL COMMIT DATE"')
+                cells[words[1]] = CellRun(words[2], words[3])
+            elif words[:1] == ['schema'] and words[1:] != [SCHEMA]:
+                raise ValueError(f'{origin}:{number}: schema {" ".join(words[1:])}, not {SCHEMA}')
+            continue
+        fields = line.split('\t')
+        if len(fields) != 5:
+            raise ValueError(f'{origin}:{number}: a record has 5 tab-separated fields')
+        cell, capability, verdict, reason, seconds = fields
+        if cell not in cells:
+            raise ValueError(f'{origin}:{number}: record of {cell} before its header')
+        if verdict not in SEVERITY:
+            raise ValueError(f'{origin}:{number}: verdict {verdict!r}')
+        cells[cell].records[capability] = Record(verdict, reason, None if seconds == '-' else float(seconds))
+    return cells
+
+
+def format_records(cells):
+    lines = [f'# schema {SCHEMA}']
+    for cell in sorted(cells, key=cell_order):
+        run = cells[cell]
+        lines.append(f'# cell {cell} {run.commit} {run.date}')
+        for capability in sorted(run.records):
+            record = run.records[capability]
+            seconds = '-' if record.seconds is None else f'{record.seconds:.1f}'
+            lines.append('\t'.join((cell, capability, record.verdict, record.reason, seconds)))
+    return '\n'.join(lines) + '\n'
+
+
+def cell_order(cell):
+    return (list(CELLS).index(cell) if cell in CELLS else len(CELLS), cell)
+
+
+def collect(directory, commit=None, date=None, accept_unrecorded=False, warn=print):
+    """The records of `commit` in the JSON reports under `directory`. A report of another commit is
+    left out (an artifact of an earlier run); one without a commit (a checkout with changes) too,
+    unless `accept_unrecorded`. Without `commit`, every report is taken, each cell under the commit
+    its reports name."""
+    cells = {}
+    for path in sorted(Path(directory).rglob('*.json')):
+        try:
+            report = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            warn(f'{path}: not a report ({error})')
+            continue
+        if not isinstance(report, dict) or not isinstance(report.get('results'), list):
+            warn(f'{path}: not a report (no results)')
+            continue
+        cell = report_platform(report)
+        if not cell:
+            warn(f'{path}: no platform; left out')
+            continue
+        recorded = report.get('commit', '-')
+        if commit and recorded != commit and not (recorded == '-' and accept_unrecorded):
+            warn(f'{path}: results of commit {recorded}, not {commit}; left out')
+            continue
+        finished = utc(report['finished_at']) if report.get('finished_at') else date
+        run = cells.setdefault(cell, CellRun(commit or recorded, finished or date))
+        if finished and (run.date is None or finished > run.date):
+            run.date = finished
+        for row in report['results']:
+            verdict = VERDICTS.get(row.get('result'))
+            if verdict is None:
+                raise ValueError(f'{path}: {row.get("case")}: result {row.get("result")!r}')
+            capability = ALIASES.get(row['case'], row['case'])
+            reason = '' if verdict == 'pass' else one_line(str(row.get('detail', '')))
+            seconds = row.get('seconds')
+            merge(run.records, capability, Record(verdict, reason, None if seconds is None else float(seconds)))
+    for run in cells.values():
+        run.date = run.date or date or datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return cells
+
+
+def load(path):
+    """Records from a run file, a latest.tsv, a store (its latest.tsv) or a directory of reports
+    (all of them, whatever their commit)."""
+    path = Path(path)
+    if path.is_dir():
+        if (path / 'latest.tsv').is_file():
+            return parse((path / 'latest.tsv').read_text(encoding='utf-8'), str(path / 'latest.tsv'))
+        return collect(path, warn=lambda text: print(text, file=sys.stderr))
+    if not path.exists():
+        return {}
+    return parse(path.read_text(encoding='utf-8'), str(path))
+
+
+# ---- comparing
+
+@dataclass
+class Comparison:
+    regressions: list = field(default_factory=list)   # (cell, capability, before, now)
+    oracle: list = field(default_factory=list)        # pass -> fail of an oracle: the machine's
+    improvements: list = field(default_factory=list)
+    changes: list = field(default_factory=list)       # other verdict changes, not regressions
+    new: list = field(default_factory=list)           # (cell, capability, now)
+    dropped: list = field(default_factory=list)       # (cell, capability, before)
+    missing: list = field(default_factory=list)       # (cell, CellRun before)
+    absent: list = field(default_factory=list)        # cells not expected this time
+    first: list = field(default_factory=list)         # cells without an earlier result
+
+
+def compare(old, new, expect=None):
+    """Each cell of `new` against its newest earlier result in `old` (a run or latest.tsv)."""
+    expect = set(expect) if expect is not None else {cell for cell, (_, kind) in CELLS.items() if kind == 'ci'}
+    result = Comparison()
+    for cell in sorted(new, key=cell_order):
+        now = new[cell]
+        before = old.get(cell)
+        if before is None:
+            result.first.append(cell)
+            continue
+        for capability in sorted(set(before.records) | set(now.records)):
+            was, is_ = before.records.get(capability), now.records.get(capability)
+            if is_ is None:
+                result.dropped.append((cell, capability, was))
+            elif was is None:
+                result.new.append((cell, capability, is_))
+            elif was.verdict == 'pass' and is_.verdict == 'fail':
+                (result.oracle if cell in ORACLES else result.regressions).append((cell, capability, was, is_))
+            elif was.verdict == 'fail' and is_.verdict == 'pass':
+                result.improvements.append((cell, capability, was, is_))
+            elif was.verdict != is_.verdict:
+                result.changes.append((cell, capability, was, is_))
+    for cell in sorted(set(old) - set(new), key=cell_order):
+        (result.missing if cell in expect else result.absent).append((cell, old[cell]))
+    return result
+
+
+def label(cell):
+    return CELLS.get(cell, (cell, ''))[0]
+
+
+def summary(comparison, old, new):
+    """The comparison in Markdown, for GITHUB_STEP_SUMMARY and the terminal."""
+    lines = ['## Capability results', '']
+    commits = sorted({run.commit for run in new.values()})
+    lines.append(f'Commit {", ".join(f"`{c}`" for c in commits) or "-"}: '
+                 + ', '.join(f'{label(cell)} ({count(run)})' for cell, run in sorted(new.items(), key=lambda i: cell_order(i[0])))
+                 + '.')
+    lines.append('')
+
+    def section(title, rows, describe):
+        if rows:
+            lines.extend([f'### {title} ({len(rows)})', ''])
+            lines.extend(f'- {describe(row)}' for row in rows)
+            lines.append('')
+
+    def since(cell):
+        return f'`{old[cell].commit[:12]}`' if cell in old else 'before'
+
+    section('Regressions: passed before, fail now', comparison.regressions,
+            lambda r: f'**{label(r[0])}** `{r[1]}` (passed at {since(r[0])}): {r[3].reason or "no reason given"}')
+    section('The oracle passed before and fails now: the machine\'s, not a regression of vmia', comparison.oracle,
+            lambda r: f'{label(r[0])} `{r[1]}` (passed at {since(r[0])}): {r[3].reason or "no reason given"}')
+    section('Improvements: failed before, pass now', comparison.improvements,
+            lambda r: f'{label(r[0])} `{r[1]}` (failed at {since(r[0])})')
+    section('Missing: a CI cell without results this time (not counted as regressions)', comparison.missing,
+            lambda r: f'{label(r[0])}: last results from `{r[1].commit[:12]}` ({r[1].date})')
+    section('Other changes', comparison.changes,
+            lambda r: f'{label(r[0])} `{r[1]}`: {r[2].verdict} → {r[3].verdict}'
+                      + (f' ({r[3].reason})' if r[3].reason else ''))
+    section('New capabilities that fail', [r for r in comparison.new if r[2].verdict == 'fail'],
+            lambda r: f'{label(r[0])} `{r[1]}`: {r[2].reason}')
+    section('No longer reported', comparison.dropped,
+            lambda r: f'{label(r[0])} `{r[1]}` (was {r[2].verdict})')
+    new_pass = sum(1 for r in comparison.new if r[2].verdict != 'fail')
+    notes = []
+    if new_pass:
+        notes.append(f'{new_pass} capabilities reported for the first time without failing.')
+    if comparison.first:
+        notes.append('First results of ' + ', '.join(label(c) for c in comparison.first) + '.')
+    if comparison.absent:
+        notes.append('Not reported this time (no runner): '
+                     + ', '.join(f'{label(c)} (last `{r.commit[:12]}`)' for c, r in comparison.absent) + '.')
+    if not (comparison.regressions or comparison.oracle or comparison.improvements or comparison.changes
+            or comparison.missing):
+        notes.append('No verdict changed.')
+    lines.extend(notes)
+    return '\n'.join(lines).rstrip() + '\n'
+
+
+def count(run):
+    verdicts = [record.verdict for record in run.records.values()]
+    return ', '.join(f'{verdicts.count(v)} {v}' for v in SEVERITY if verdicts.count(v)) or 'nothing'
+
+
+# ---- the store: the `results` branch
+
+def publish(store, run):
+    """Adds a run (all cells of one commit) to the store: runs/AB/COMMIT.tsv (merged with what that
+    commit already has: a rerun replaces its cells), latest.tsv, index.tsv; then the tables."""
+    store = Path(store)
+    commits = {r.commit for r in run.values()}
+    if len(commits) != 1 or '-' in commits:
+        raise ValueError('a run is the results of one recorded commit')
+    commit = commits.pop()
+    path = store / 'runs' / commit[:2] / f'{commit}.tsv'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = parse(path.read_text(encoding='utf-8'), str(path)) if path.exists() else {}
+    write(path, format_records(existing | run))
+    latest = load(store / 'latest.tsv')
+    index = read_index(store)
+    position = {entry[0]: number for number, entry in enumerate(index)}
+    for cell, cell_run in run.items():
+        # A late rerun of an older commit does not hide a newer commit's results.
+        held = latest.get(cell)
+        if held is None or position.get(held.commit, -1) <= position.get(commit, len(index)):
+            latest[cell] = cell_run
+    write(store / 'latest.tsv', format_records(latest))
+    date = max(r.date for r in run.values())
+    cells = sorted(set(existing) | set(run), key=cell_order)
+    entry = (commit, date, ','.join(cells))
+    if commit in position:
+        index[position[commit]] = entry
+    else:
+        index.append(entry)
+    write(store / 'index.tsv', '# commit\tdate\tcells\n' + ''.join('\t'.join(e) + '\n' for e in index))
+    render_store(store)
+
+
+def read_index(store):
+    path = Path(store) / 'index.tsv'
+    if not path.exists():
+        return []
+    return [tuple(line.split('\t')) for line in path.read_text(encoding='utf-8').splitlines()
+            if line and not line.startswith('#')]
+
+
+def write(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as stream:
+        stream.write(text)
+    Path(stream.name).chmod(0o644)
+    Path(stream.name).replace(path)
+
+
+def recent(store, latest):
+    """{cell: True when its newest result is among the last RECENT published commits}."""
+    commits = [entry[0] for entry in read_index(store)][-RECENT:]
+    return {cell: run.commit in commits for cell, run in latest.items()}
+
+
+# ---- the tables
+
+def render_store(store, baseline=None, matrix=None):
+    store = Path(store)
+    latest = load(store / 'latest.tsv')
+    fresh = recent(store, latest)
+    index = read_index(store)
+    newest = index[-1][0] if index else '-'
+    write(store / 'BASELINE.md', render_baseline(latest, fresh, newest))
+    write(store / 'MATRIX.md', render_matrix(latest, fresh, newest) + '\n')
+    if baseline:
+        write(baseline, render_baseline(latest, fresh, newest))
+    if matrix:
+        path = Path(matrix)
+        text = path.read_text(encoding='utf-8')
+        begin, end = text.find(GENERATED_BEGIN), text.find(GENERATED_END)
+        if begin < 0 or end < begin:
+            raise ValueError(f'{matrix}: no generated section ({GENERATED_BEGIN} … {GENERATED_END})')
+        write(path, text[:begin + len(GENERATED_BEGIN)] + '\n\n' + render_matrix(latest, fresh, newest)
+              + '\n\n' + text[end:])
+
+
+def shown(latest, fresh):
+    """The columns: every CI and manual cell, and a historical one only with a recent result."""
+    return [cell for cell, (_, kind) in CELLS.items() if kind != 'historical' or fresh.get(cell)]
+
+
+def render_baseline(latest, fresh, newest):
+    cells = shown(latest, fresh)
+    lines = [
+        '# Platform capability baseline', '',
+        f'Generated by `tests/results/results.py render` from the `results` branch, whose newest commit '
+        f'with results is `{newest}`. Do not edit it by hand: `runtime/refactor/49-results.md` says how '
+        'it is made and how to refresh it.', '',
+        '| Cell | Results of commit | Finished (UTC) | pass | fail | skip | n/a |',
+        '| --- | --- | --- | ---: | ---: | ---: | ---: |',
+    ]
+    for cell in cells:
+        run = latest.get(cell)
+        if run is None or not fresh.get(cell):
+            last = f' (last: `{run.commit[:12]}`, {run.date})' if run else ''
+            lines.append(f'| {label(cell)} | no recent result{last} | | | | | |')
+            continue
+        verdicts = [r.verdict for r in run.records.values() if r.verdict]
+        lines.append(f'| {label(cell)} | `{run.commit[:12]}` | {run.date} | '
+                     + ' | '.join(str(verdicts.count(v)) for v in ('pass', 'fail', 'skip', 'n/a')) + ' |')
+    lines += ['', '✅ passed, ❌ failed (the reasons are below the table), `skip`: the probe could not run '
+              'here this time and said why, `n/a`: the cell cannot run it at all, `-`: no result. '
+              'Linux x86-64 native runs the same probes without vmia: it is the oracle, and what fails '
+              'there is the machine\'s, not vmia\'s.', '',
+              '| Capability | ' + ' | '.join(label(c) for c in cells) + ' |',
+              '| --- | ' + ' | '.join(':---:' for _ in cells) + ' |']
+    capabilities = list(CAPABILITIES) + sorted({cap for cell in cells if cell in latest and fresh.get(cell)
+                                                for cap in latest[cell].records} - set(CAPABILITIES))
+    for capability in capabilities:
+        values = []
+        for cell in cells:
+            record = latest[cell].records.get(capability) if cell in latest and fresh.get(cell) else None
+            values.append(SYMBOLS[record.verdict] if record else '-')
+        if all(value == '-' for value in values):
+            continue
+        name = CAPABILITIES.get(capability, '')
+        lines.append(f'| `{capability}` {name} | ' + ' | '.join(values) + ' |')
+    reasons = [(cell, capability, record) for cell in cells if cell in latest and fresh.get(cell)
+               for capability, record in sorted(latest[cell].records.items())
+               if record.verdict in ('fail', 'skip', 'n/a')]
+    if reasons:
+        lines += ['', '## Why not ✅', '', '| Cell | Capability | Verdict | Reason |', '| --- | --- | --- | --- |']
+        lines += [f'| {label(cell)} | `{capability}` | {record.verdict} | {escape(record.reason)} |'
+                  for cell, capability, record in reasons]
+    return '\n'.join(lines) + '\n'
+
+
+def escape(text):
+    return text.replace('|', '\\|').replace('`', "'")
+
+
+def row_capabilities(spec):
+    if spec is None:
+        return None
+    prefixes = (spec,) if isinstance(spec, str) else spec
+    return [c for c in CAPABILITIES if any(c == p or (p.endswith(('.', '-')) and c.startswith(p)) for p in prefixes)]
+
+
+def render_matrix(latest, fresh, newest):
+    lines = [f'Generated from the newest results (`results` branch, newest commit `{newest}`). '
+             'A cell is ✅ when every capability of the row that the cell reports passed, ❌ with how '
+             'many failed; `n/m` counts the capabilities with a result. "unverified (no test)": no test '
+             'produces results for it (section 2 has the hand-written evidence); "no recent result": '
+             'the probes have not run there lately.', '',
+             '| Capability | ' + ' | '.join(name for name, _ in MATRIX_COLUMNS) + ' |',
+             '| --- | ' + ' | '.join(':---:' for _ in MATRIX_COLUMNS) + ' |']
+    for title, spec in MATRIX_ROWS:
+        capabilities = row_capabilities(spec)
+        values = []
+        for _, cell in MATRIX_COLUMNS:
+            if capabilities is None or cell is None:
+                values.append('unverified (no test)')
+                continue
+            run = latest.get(cell)
+            if run is None or not fresh.get(cell):
+                values.append('no recent result')
+                continue
+            results = [run.records[c].verdict for c in capabilities if c in run.records]
+            ran = [v for v in results if v in ('pass', 'fail')]
+            failed = ran.count('fail')
+            if not ran:
+                values.append('n/a' if results and set(results) == {'n/a'} else 'unverified (no test)')
+            elif failed:
+                values.append(f'❌ {failed}/{len(ran)} fail')
+            else:
+                values.append(f'✅ {len(ran)}/{len(ran)}')
+        lines.append(f'| {title} | ' + ' | '.join(values) + ' |')
+    return '\n'.join(lines)
+
+
+# ---- the command line
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    actions = parser.add_subparsers(dest='action', required=True)
+    c = actions.add_parser('collect', help='records of one commit from probe reports')
+    c.add_argument('--reports', type=Path, required=True)
+    c.add_argument('--commit', required=True)
+    c.add_argument('--date', help='ISO 8601 time for cells whose reports give none')
+    c.add_argument('--accept-unrecorded', action='store_true',
+                   help='also take reports made in a checkout with changes (commit -)')
+    c.add_argument('-o', '--output', type=Path, required=True)
+    d = actions.add_parser('diff', help='compare two sets of records; exit 1 on a regression')
+    d.add_argument('old', type=Path, help='run file, latest.tsv, a store or a directory of reports')
+    d.add_argument('new', type=Path)
+    d.add_argument('--expect', help='cells that must report (default: the CI cells)')
+    d.add_argument('--summary', type=Path, help='also append the Markdown to this file')
+    p = actions.add_parser('publish', help='add a run to a store (a checkout of the results branch)')
+    p.add_argument('--store', type=Path, required=True)
+    p.add_argument('run', type=Path)
+    r = actions.add_parser('render', help='write the tables of a store')
+    r.add_argument('--store', type=Path, required=True)
+    r.add_argument('--baseline', type=Path, help='also write this BASELINE.md')
+    r.add_argument('--matrix', type=Path, help="rewrite this CAPABILITY_MATRIX.md's generated section")
+    args = parser.parse_args(argv)
+    try:
+        if args.action == 'collect':
+            if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', args.commit):
+                parser.error('--commit is a full commit ID')
+            cells = collect(args.reports, args.commit, utc(args.date) if args.date else None,
+                            args.accept_unrecorded, warn=lambda text: print(text, file=sys.stderr))
+            for cell in cells:
+                if cell not in CELLS:
+                    print(f'{cell}: a cell the tables do not know; kept in the records', file=sys.stderr)
+            write(args.output, format_records(cells))
+            print(f'{args.output}: ' + '; '.join(f'{cell} ({count(run)})' for cell, run in cells.items()))
+            return 0 if cells else 1
+        if args.action == 'diff':
+            old, new = load(args.old), load(args.new)
+            expect = args.expect.split(',') if args.expect else None
+            comparison = compare(old, new, expect)
+            text = summary(comparison, old, new)
+            print(text, end='')
+            if args.summary:
+                with open(args.summary, 'a', encoding='utf-8') as stream:
+                    stream.write(text)
+            return 1 if comparison.regressions else 0
+        if args.action == 'publish':
+            publish(args.store, load(args.run))
+            return 0
+        render_store(args.store, args.baseline, args.matrix)
+        return 0
+    except ValueError as error:
+        print(f'results.py: {error}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

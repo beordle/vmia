@@ -1,0 +1,16 @@
+{
+ "platform": "wasm-node-x86_64",
+ "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "finished_at": "2026-12-01T10:02:00+00:00",
+ "results": [
+  {
+   "case": "loader.static-pie",
+   "result": "PASS"
+  },
+  {
+   "case": "devices.serial-pty",
+   "result": "NA",
+   "detail": "the Node embedder has no host serial ports"
+  }
+ ]
+}
