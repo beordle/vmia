@@ -25,12 +25,32 @@ typedef uint16_t sa_family_t;
 
 #define SOCK_STREAM    1
 #define SOCK_DGRAM     2
+#define SOCK_RAW       3
+#define SOCK_SEQPACKET 5
 #define SOCK_NONBLOCK  04000
 #define SOCK_CLOEXEC   02000000
 
+#define SOMAXCONN      128
+
 #define SOL_SOCKET     1
 #define SCM_RIGHTS     1
+#define SO_REUSEADDR   2
+#define SO_TYPE        3
+#define SO_ERROR       4
+#define SO_BROADCAST   6
+#define SO_SNDBUF      7
+#define SO_RCVBUF      8
+#define SO_KEEPALIVE   9
+#define SO_LINGER      13
+#define SO_REUSEPORT   15
 #define SO_PEERCRED    17
+#define SO_RCVTIMEO    20
+#define SO_SNDTIMEO    21
+
+struct linger {
+    int l_onoff;
+    int l_linger;
+};
 
 struct ucred {
     pid_t pid;
@@ -38,13 +58,26 @@ struct ucred {
     gid_t gid;
 };
 
+#define MSG_OOB          0x01
+#define MSG_PEEK         0x02
+#define MSG_DONTROUTE    0x04
 #define MSG_DONTWAIT     0x40
 #define MSG_NOSIGNAL     0x4000
 #define MSG_CMSG_CLOEXEC 0x40000000
 
+#define SHUT_RD   0
+#define SHUT_WR   1
+#define SHUT_RDWR 2
+
 struct sockaddr {
     sa_family_t sa_family;
     char sa_data[14];
+};
+
+struct sockaddr_storage {
+    sa_family_t ss_family;
+    char __ss_padding[128 - sizeof(sa_family_t) - sizeof(unsigned long long)];
+    unsigned long long __ss_align;
 };
 
 struct iovec {
@@ -87,11 +120,22 @@ static inline struct cmsghdr *__vmia_cmsg_nxthdr(struct msghdr *mhdr, struct cms
 #define CMSG_NXTHDR(mhdr, cmsg) __vmia_cmsg_nxthdr((mhdr), (cmsg))
 
 int socket(int domain, int type, int protocol);
+int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+int listen(int sockfd, int backlog);
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+int shutdown(int sockfd, int how);
+int getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+int getpeername(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen);
+int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen);
+ssize_t send(int sockfd, const void *buf, size_t len, int flags);
+ssize_t recv(int sockfd, void *buf, size_t len, int flags);
+ssize_t sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen);
+ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags, struct sockaddr *src_addr, socklen_t *addrlen);
 ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags);
 ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags);
+int socketpair(int domain, int type, int protocol, int sv[2]);
 
 #ifdef __cplusplus
 }

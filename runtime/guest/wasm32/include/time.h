@@ -33,10 +33,20 @@ struct tm {
 };
 
 int clock_gettime(clockid_t clk_id, struct timespec *tp);
+int nanosleep(const struct timespec *req, struct timespec *rem);
 time_t time(time_t *tloc);
 clock_t clock(void);
+double difftime(time_t time1, time_t time0);
+time_t mktime(struct tm *tm);
+time_t timegm(struct tm *tm);
 struct tm *localtime(const time_t *timep);
+struct tm *localtime_r(const time_t *timep, struct tm *result);
 struct tm *gmtime(const time_t *timep);
+struct tm *gmtime_r(const time_t *timep, struct tm *result);
+char *ctime(const time_t *timep);
+char *ctime_r(const time_t *timep, char *buf);
+char *asctime(const struct tm *tm);
+char *asctime_r(const struct tm *tm, char *buf);
 size_t strftime(char *s, size_t max, const char *format, const struct tm *tm);
 
 #ifdef __cplusplus

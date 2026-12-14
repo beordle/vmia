@@ -212,9 +212,11 @@ SDK="$OUT_DIR"
 ZIG="\${ZIG:-$ZIG_BIN}"
 
 COMPILE_ONLY=0
+HAS_C_SRC=0
 for arg in "\$@"; do
     case "\$arg" in
         -c|-E|-S|-M|-MM|-fsyntax-only|--version|-v|-dM) COMPILE_ONLY=1 ;;
+        *.c|*.S|*.s) HAS_C_SRC=1 ;;
     esac
 done
 
@@ -222,6 +224,55 @@ COMMON="-target wasm32-freestanding -mcpu=generic+exception_handling -I \$SDK/in
 if [ "\$COMPILE_ONLY" = 1 ]; then
     # shellcheck disable=SC2086
     exec "\$ZIG" cc \$COMMON "\$@"
+fi
+
+if [ "\$HAS_C_SRC" = 1 ]; then
+    # Zig 0.15.2 can SIGABRT when compiling .c and linking .a in a single wasm32 invocation.
+    TMPDIR_CC="\$(mktemp -d "\${TMPDIR:-/tmp}/vmia-cc.XXXXXX")"
+    trap 'rm -rf "\$TMPDIR_CC"' EXIT
+    CFLAGS_LIST=""
+    idx=0
+    skip_next=0
+    for arg in "\$@"; do
+        if [ "\$skip_next" = 1 ]; then
+            skip_next=0
+            continue
+        fi
+        case "\$arg" in
+            -o|-L|-l|-Wl,*|*.o|*.a|*.wasm)
+                if [ "\$arg" = "-o" ] || [ "\$arg" = "-L" ] || [ "\$arg" = "-l" ]; then
+                    skip_next=1
+                fi
+                ;;
+            *.c|*.S|*.s) ;;
+            *)
+                CFLAGS_LIST="\$CFLAGS_LIST \$arg"
+                ;;
+        esac
+    done
+    NEW_ARGS=""
+    for arg in "\$@"; do
+        case "\$arg" in
+            *.c|*.S|*.s)
+                idx=\$((idx + 1))
+                obj="\$TMPDIR_CC/u_\${idx}.o"
+                # shellcheck disable=SC2086
+                "\$ZIG" cc \$COMMON \$CFLAGS_LIST -c "\$arg" -o "\$obj"
+                NEW_ARGS="\$NEW_ARGS \$obj"
+                ;;
+            *)
+                NEW_ARGS="\$NEW_ARGS \$arg"
+                ;;
+        esac
+    done
+    # shellcheck disable=SC2086
+    "\$ZIG" cc \$COMMON -nostdlib \\
+        -Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=262144 \\
+        \$NEW_ARGS \\
+        "\$SDK/lib/libvmia_libc.a" \\
+        "\$SDK/lib/libvmia_musl_pure.a" \\
+        "\$SDK/lib/libcompiler_rt.a"
+    exit \$?
 fi
 
 # shellcheck disable=SC2086

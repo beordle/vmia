@@ -27,6 +27,22 @@
 #include "include/sys/ioctl.h"
 #include "include/sys/epoll.h"
 #include "include/poll.h"
+#include "include/netinet/in.h"
+#include "include/arpa/inet.h"
+#include "include/arpa/nameser.h"
+#include "include/resolv.h"
+#include "include/netdb.h"
+#include "include/fnmatch.h"
+#include "include/pwd.h"
+#include "include/grp.h"
+#include "include/iconv.h"
+#include "include/sys/select.h"
+#include "include/sys/uio.h"
+#include "include/net/if.h"
+#include "include/sys/statvfs.h"
+#include "include/sys/vfs.h"
+#include "include/sched.h"
+#include "include/mntent.h"
 
 __attribute__((import_module("vmia"), import_name("syscall")))
 extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
@@ -47,6 +63,11 @@ enum {
     NR_FTRUNCATE = 46,
     NR_FACCESSAT = 48,
     NR_CHDIR = 49,
+    NR_SYMLINKAT = 36,
+    NR_LINKAT = 37,
+    NR_FCHMODAT = 53,
+    NR_FCHOWNAT = 54,
+    NR_FCHOWN = 55,
     NR_OPENAT = 56,
     NR_CLOSE = 57,
     NR_PIPE2 = 59,
@@ -57,19 +78,41 @@ enum {
     NR_PREAD64 = 67,
     NR_PWRITE64 = 68,
     NR_PPOLL = 73,
+    NR_READLINKAT = 78,
     NR_NEWFSTATAT = 79,
     NR_FSTAT = 80,
+    NR_SYNC = 81,
+    NR_FSYNC = 82,
+    NR_FDATASYNC = 83,
     NR_EXIT_GROUP = 94,
     NR_NANOSLEEP = 101,
     NR_CLOCK_GETTIME = 113,
     NR_SCHED_YIELD = 124,
+    NR_KILL = 129,
     NR_UNAME = 160,
     NR_GETPID = 172,
+    NR_GETPPID = 173,
+    NR_GETUID = 174,
+    NR_GETEUID = 175,
+    NR_GETGID = 176,
+    NR_GETEGID = 177,
     NR_SOCKET = 198,
+    NR_SOCKETPAIR = 199,
+    NR_BIND = 200,
+    NR_LISTEN = 201,
+    NR_ACCEPT = 202,
     NR_CONNECT = 203,
+    NR_GETSOCKNAME = 204,
+    NR_GETPEERNAME = 205,
+    NR_SENDTO = 206,
+    NR_RECVFROM = 207,
+    NR_SETSOCKOPT = 208,
+    NR_GETSOCKOPT = 209,
+    NR_SHUTDOWN = 210,
     NR_SENDMSG = 211,
     NR_RECVMSG = 212,
     NR_CLONE = 220,
+    NR_EXECVE = 221,
     NR_WAIT4 = 260,
     NR_MEMFD_CREATE = 279,
 };
@@ -465,6 +508,10 @@ int msync(void *addr, size_t length, int flags) {
     vmia_flush_shm_maps();
     return 0;
 }
+int mprotect(void *addr, size_t len, int prot) {
+    (void)addr; (void)len; (void)prot;
+    return 0;
+}
 
 // ---- Sockets (AF_UNIX / Wayland SCM_RIGHTS) & poll ----------------------------------------------
 typedef struct {
@@ -716,6 +763,9 @@ int fstat(int fd, struct stat *st) {
 int mkdir(const char *path, mode_t mode) {
     return (int)sys_ret(vmia_syscall(NR_MKDIRAT, AT_FDCWD, (int64_t)(uintptr_t)path, mode, 0, 0, 0));
 }
+int chmod(const char *path, mode_t mode) {
+    return (int)sys_ret(vmia_syscall(NR_FCHMODAT, AT_FDCWD, (int64_t)(uintptr_t)path, mode, 0, 0, 0));
+}
 mode_t umask(mode_t mask) {
     static mode_t g_umask = 022;
     mode_t prev = g_umask;
@@ -916,6 +966,10 @@ int utime(const char *path, const struct utimbuf *times) {
     (void)path; (void)times;
     return 0;
 }
+int utimes(const char *filename, const struct timeval times[2]) {
+    (void)filename; (void)times;
+    return 0;
+}
 
 // ---- Directory streams (opendir / readdir / closedir over getdents64) ---------------------------
 struct _VMIA_DIR {
@@ -989,7 +1043,20 @@ int dirfd(DIR *dirp) {
     return dirp ? dirp->fd : -1;
 }
 void _exit(int status) { vmia_syscall(NR_EXIT_GROUP, status, 0, 0, 0, 0, 0); __builtin_unreachable(); }
-void exit(int status) { _exit(status); }
+static void (*g_atexit_fns[32])(void);
+static size_t g_atexit_count = 0;
+int atexit(void (*func)(void)) {
+    if (!func || g_atexit_count >= 32) return -1;
+    g_atexit_fns[g_atexit_count++] = func;
+    return 0;
+}
+void exit(int status) {
+    while (g_atexit_count > 0) {
+        void (*fn)(void) = g_atexit_fns[--g_atexit_count];
+        if (fn) fn();
+    }
+    _exit(status);
+}
 void abort(void) { write(2, "vmia-libc: abort()\n", 19); _exit(134); }
 int raise(int sig) { _exit(128 + (sig & 0x7f)); }
 void longjmp(jmp_buf env, int val) { (void)env; (void)val; abort(); }
@@ -1025,6 +1092,15 @@ FILE *fopen(const char *path, const char *mode) {
     if (fd < 0) return NULL;
     FILE *fp = (FILE *)malloc(sizeof(FILE));
     if (!fp) { close(fd); return NULL; }
+    fp->fd = fd; fp->eof = 0; fp->err = 0; fp->unget_c = -1;
+    return fp;
+}
+
+FILE *fdopen(int fd, const char *mode) {
+    (void)mode;
+    if (fd < 0) { errno = EBADF; return NULL; }
+    FILE *fp = (FILE *)malloc(sizeof(FILE));
+    if (!fp) { errno = ENOMEM; return NULL; }
     fp->fd = fd; fp->eof = 0; fp->err = 0; fp->unget_c = -1;
     return fp;
 }
@@ -1123,6 +1199,11 @@ int putc(int c, FILE *fp) { return fputc(c, fp); }
 int fputs(const char *s, FILE *fp) { size_t n = strlen(s); return fwrite(s, 1, n, fp) == n ? 0 : EOF; }
 int putchar(int c) { return fputc(c, stdout); }
 int puts(const char *s) { return (fputs(s, stdout) != EOF && fputc('\n', stdout) != EOF) ? 0 : EOF; }
+void perror(const char *s) {
+    if (s && *s) { fputs(s, stderr); fputs(": ", stderr); }
+    fputs(strerror(errno), stderr);
+    fputc('\n', stderr);
+}
 
 static void fmt_emit(char *buf, size_t size, size_t *pos, char c) {
     if (buf && *pos + 1 < size) buf[*pos] = c;
@@ -1226,6 +1307,975 @@ int fprintf(FILE *fp, const char *fmt, ...) {
 }
 int printf(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt); int r = vfprintf(stdout, fmt, ap); va_end(ap); return r;
+}
+int vprintf(const char *fmt, va_list ap) {
+    return vfprintf(stdout, fmt, ap);
+}
+
+double strtod_l(const char *s, char **endptr, locale_t loc) {
+    (void)loc;
+    return strtod(s, endptr);
+}
+
+static uint32_t g_default_rand_state[2] = {1u, 0u};
+static uint32_t *g_rand_state_ptr = g_default_rand_state;
+
+void srandom(unsigned int seed) {
+    g_rand_state_ptr[0] = seed ? (uint32_t)seed : 1u;
+}
+long random(void) {
+    uint32_t x = g_rand_state_ptr[0];
+    x = x * 1103515245u + 12345u;
+    g_rand_state_ptr[0] = x;
+    return (long)(x & 0x7fffffffu);
+}
+char *initstate(unsigned int seed, char *state, size_t n) {
+    if (!state || n < 8) {
+        errno = EINVAL;
+        return NULL;
+    }
+    char *old = (char *)g_rand_state_ptr;
+    g_rand_state_ptr = (uint32_t *)(void *)state;
+    g_rand_state_ptr[0] = seed ? (uint32_t)seed : 1u;
+    return old;
+}
+char *setstate(char *state) {
+    if (!state) {
+        errno = EINVAL;
+        return NULL;
+    }
+    char *old = (char *)g_rand_state_ptr;
+    g_rand_state_ptr = (uint32_t *)(void *)state;
+    return old;
+}
+
+int mkstemp(char *tmpl) {
+    if (!tmpl) { errno = EINVAL; return -1; }
+    size_t len = strlen(tmpl);
+    if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX") != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    static uint32_t seq = 1;
+    static const char alnum[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        uint32_t v = (seq++ * 2654435761u) ^ (uint32_t)getpid() ^ (uint32_t)attempt;
+        for (int i = 0; i < 6; ++i) {
+            tmpl[len - 6 + i] = alnum[v % 62];
+            v /= 62;
+        }
+        int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) return fd;
+        if (errno != EEXIST) return -1;
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+FILE *tmpfile(void) {
+    char tmpl[] = "/tmp/vmia_tmp_XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return NULL;
+    (void)unlink(tmpl);
+    FILE *fp = fdopen(fd, "w+");
+    if (!fp) close(fd);
+    return fp;
+}
+
+int link(const char *oldpath, const char *newpath) {
+    return (int)sys_ret(vmia_syscall(NR_LINKAT, AT_FDCWD, (int64_t)(uintptr_t)oldpath, AT_FDCWD, (int64_t)(uintptr_t)newpath, 0, 0));
+}
+
+int symlink(const char *target, const char *linkpath) {
+    return (int)sys_ret(vmia_syscall(NR_SYMLINKAT, (int64_t)(uintptr_t)target, AT_FDCWD, (int64_t)(uintptr_t)linkpath, 0, 0, 0));
+}
+
+ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
+    return (ssize_t)sys_ret(vmia_syscall(NR_READLINKAT, AT_FDCWD, (int64_t)(uintptr_t)pathname, (int64_t)(uintptr_t)buf, (int64_t)bufsiz, 0, 0));
+}
+
+char *realpath(const char *path, char *resolved_path) {
+    if (!path || path[0] == '\0') {
+        errno = path ? ENOENT : EINVAL;
+        return NULL;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) return NULL;
+    char tmp[4096];
+    size_t pos = 0;
+    if (path[0] != '/') {
+        if (!getcwd(tmp, sizeof(tmp))) return NULL;
+        pos = strlen(tmp);
+        if (pos == 1 && tmp[0] == '/') pos = 0;
+    }
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') ++p;
+        if (!*p) break;
+        const char *seg = p;
+        while (*p && *p != '/') ++p;
+        size_t slen = (size_t)(p - seg);
+        if (slen == 1 && seg[0] == '.') continue;
+        if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+            while (pos > 0 && tmp[pos - 1] != '/') --pos;
+            if (pos > 0) --pos;
+            continue;
+        }
+        if (pos + 1 + slen >= sizeof(tmp)) { errno = ENAMETOOLONG; return NULL; }
+        tmp[pos++] = '/';
+        memcpy(tmp + pos, seg, slen);
+        pos += slen;
+    }
+    if (pos == 0) tmp[pos++] = '/';
+    tmp[pos] = '\0';
+    if (!resolved_path) {
+        resolved_path = (char *)malloc(pos + 1);
+        if (!resolved_path) return NULL;
+    }
+    memcpy(resolved_path, tmp, pos + 1);
+    return resolved_path;
+}
+
+void *bsearch(const void *key, const void *base, size_t nmemb, size_t size,
+              int (*compar)(const void *, const void *)) {
+    const unsigned char *b = (const unsigned char *)base;
+    size_t lo = 0, hi = nmemb;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const void *elem = b + mid * size;
+        int c = compar(key, elem);
+        if (c == 0) return (void *)elem;
+        if (c < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return NULL;
+}
+
+const struct in6_addr in6addr_any = {{{0}}};
+const struct in6_addr in6addr_loopback = {{{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}}};
+int h_errno = 0;
+
+int inet_pton(int af, const char *src, void *dst) {
+    if (!src || !dst) return 0;
+    if (af == AF_INET) {
+        unsigned char out[4];
+        const char *p = src;
+        for (int i = 0; i < 4; ++i) {
+            if (!isdigit((unsigned char)*p)) return 0;
+            unsigned v = 0;
+            while (isdigit((unsigned char)*p)) {
+                v = v * 10u + (unsigned)(*p - '0');
+                if (v > 255u) return 0;
+                ++p;
+            }
+            out[i] = (unsigned char)v;
+            if (i < 3) {
+                if (*p != '.') return 0;
+                ++p;
+            }
+        }
+        if (*p != '\0') return 0;
+        memcpy(dst, out, 4);
+        return 1;
+    }
+    errno = EAFNOSUPPORT;
+    return -1;
+}
+
+const char *inet_ntop(int af, const void *src, char *dst, socklen_t size) {
+    if (!src || !dst) { errno = EINVAL; return NULL; }
+    if (af == AF_INET) {
+        const unsigned char *b = (const unsigned char *)src;
+        int n = snprintf(dst, (size_t)size, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+        if (n < 0 || (socklen_t)n >= size) { errno = ENOSPC; return NULL; }
+        return dst;
+    }
+    errno = EAFNOSUPPORT;
+    return NULL;
+}
+
+in_addr_t inet_addr(const char *cp) {
+    struct in_addr a;
+    if (inet_pton(AF_INET, cp, &a) == 1) return a.s_addr;
+    return INADDR_NONE;
+}
+
+char *inet_ntoa(struct in_addr in) {
+    static char buf[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &in, buf, sizeof(buf));
+    return buf;
+}
+
+int res_init(void) { return 0; }
+int res_ninit(res_state statp) { if (statp) memset(statp, 0, sizeof(*statp)); return 0; }
+void res_nclose(res_state statp) { (void)statp; }
+int res_query(const char *dname, int class_id, int type, unsigned char *answer, int anslen) {
+    (void)dname; (void)class_id; (void)type; (void)answer; (void)anslen;
+    h_errno = HOST_NOT_FOUND;
+    return -1;
+}
+int res_search(const char *dname, int class_id, int type, unsigned char *answer, int anslen) {
+    return res_query(dname, class_id, type, answer, anslen);
+}
+int res_nquery(res_state statp, const char *dname, int class_id, int type, unsigned char *answer, int anslen) {
+    (void)statp;
+    return res_query(dname, class_id, type, answer, anslen);
+}
+
+int dn_expand(const unsigned char *msg, const unsigned char *eomorig,
+              const unsigned char *comp_dn, char *exp_dn, int length) {
+    if (!msg || !eomorig || !comp_dn || !exp_dn || length <= 0) return -1;
+    const unsigned char *p = comp_dn;
+    char *dst = exp_dn;
+    char *end = exp_dn + length - 1;
+    int len_consumed = -1;
+    int jumps = 0;
+    while (p < eomorig) {
+        unsigned char c = *p;
+        if (c == 0) {
+            if (len_consumed < 0) len_consumed = (int)(p - comp_dn + 1);
+            break;
+        }
+        if ((c & 0xc0u) == 0xc0u) {
+            if (p + 1 >= eomorig || ++jumps > 64) return -1;
+            if (len_consumed < 0) len_consumed = (int)(p - comp_dn + 2);
+            unsigned off = ((unsigned)(c & 0x3fu) << 8) | p[1];
+            if (msg + off >= eomorig) return -1;
+            p = msg + off;
+            continue;
+        }
+        if (p + 1 + c > eomorig) return -1;
+        if (dst != exp_dn) {
+            if (dst >= end) return -1;
+            *dst++ = '.';
+        }
+        if (dst + c > end) return -1;
+        memcpy(dst, p + 1, c);
+        dst += c;
+        p += 1 + c;
+    }
+    *dst = '\0';
+    return len_consumed < 0 ? -1 : len_consumed;
+}
+
+const char *gai_strerror(int errcode) {
+    switch (errcode) {
+        case EAI_NONAME: return "Name or service not known";
+        case EAI_AGAIN:  return "Temporary failure in name resolution";
+        case EAI_FAMILY: return "Address family not supported";
+        case EAI_MEMORY: return "Memory allocation failure";
+        default:         return "Unknown error";
+    }
+}
+
+int getaddrinfo(const char *node, const char *service,
+                const struct addrinfo *hints, struct addrinfo **res) {
+    (void)hints;
+    if (!res) return EAI_FAIL;
+    *res = NULL;
+    struct in_addr a;
+    if (!node || strcmp(node, "localhost") == 0) {
+        a.s_addr = htonl(INADDR_LOOPBACK);
+    } else if (inet_pton(AF_INET, node, &a) != 1) {
+        return EAI_NONAME;
+    }
+    unsigned port = 0;
+    if (service && *service) port = (unsigned)atoi(service);
+    struct addrinfo *ai = (struct addrinfo *)calloc(1, sizeof(*ai));
+    struct sockaddr_in *sa = (struct sockaddr_in *)calloc(1, sizeof(*sa));
+    if (!ai || !sa) { free(ai); free(sa); return EAI_MEMORY; }
+    sa->sin_family = AF_INET;
+    sa->sin_port = htons((uint16_t)port);
+    sa->sin_addr = a;
+    ai->ai_family = AF_INET;
+    ai->ai_socktype = SOCK_STREAM;
+    ai->ai_addrlen = sizeof(*sa);
+    ai->ai_addr = (struct sockaddr *)sa;
+    *res = ai;
+    return 0;
+}
+
+void freeaddrinfo(struct addrinfo *res) {
+    while (res) {
+        struct addrinfo *next = res->ai_next;
+        free(res->ai_addr);
+        free(res->ai_canonname);
+        free(res);
+        res = next;
+    }
+}
+
+int getnameinfo(const struct sockaddr *addr, socklen_t addrlen,
+                char *host, socklen_t hostlen,
+                char *serv, socklen_t servlen, int flags) {
+    (void)flags;
+    if (!addr || addrlen < (socklen_t)sizeof(struct sockaddr_in) || addr->sa_family != AF_INET)
+        return EAI_FAMILY;
+    const struct sockaddr_in *sa = (const struct sockaddr_in *)addr;
+    if (host && hostlen > 0) {
+        if (!inet_ntop(AF_INET, &sa->sin_addr, host, hostlen)) return EAI_FAIL;
+    }
+    if (serv && servlen > 0) {
+        snprintf(serv, (size_t)servlen, "%u", (unsigned)ntohs(sa->sin_port));
+    }
+    return 0;
+}
+
+// ---- POSIX fnmatch, pwd, grp, iconv, select, signal, uio, string, stdio, pthread TLS -----------
+static int fnmatch_impl(const char *p, const char *s, int flags) {
+    int nocase = (flags & FNM_CASEFOLD) != 0;
+    int path = (flags & FNM_PATHNAME) != 0;
+    int noesc = (flags & FNM_NOESCAPE) != 0;
+    while (*p) {
+        char c = *p++;
+        if (c == '?') {
+            if (!*s || (path && *s == '/')) return FNM_NOMATCH;
+            ++s;
+        } else if (c == '*') {
+            while (*p == '*') ++p;
+            if (!*p) return (path && strchr(s, '/')) ? FNM_NOMATCH : 0;
+            for (; *s; ++s) {
+                if (fnmatch_impl(p, s, flags) == 0) return 0;
+                if (path && *s == '/') break;
+            }
+            return fnmatch_impl(p, s, flags);
+        } else if (c == '[') {
+            if (!*s || (path && *s == '/')) return FNM_NOMATCH;
+            int neg = (*p == '!' || *p == '^');
+            if (neg) ++p;
+            int matched = 0;
+            unsigned char sc = (unsigned char)(nocase ? tolower((unsigned char)*s) : *s);
+            while (*p && *p != ']') {
+                unsigned char c1 = (unsigned char)(nocase ? tolower((unsigned char)*p) : *p);
+                ++p;
+                if (*p == '-' && p[1] && p[1] != ']') {
+                    ++p;
+                    unsigned char c2 = (unsigned char)(nocase ? tolower((unsigned char)*p) : *p);
+                    ++p;
+                    if (sc >= c1 && sc <= c2) matched = 1;
+                } else if (sc == c1) {
+                    matched = 1;
+                }
+            }
+            if (*p == ']') ++p;
+            if (matched == neg) return FNM_NOMATCH;
+            ++s;
+        } else {
+            if (c == '\\' && !noesc && *p) c = *p++;
+            unsigned char pc = (unsigned char)(nocase ? tolower((unsigned char)c) : c);
+            unsigned char sc = (unsigned char)(nocase ? tolower((unsigned char)*s) : *s);
+            if (!*s || pc != sc) return FNM_NOMATCH;
+            ++s;
+        }
+    }
+    return *s == '\0' ? 0 : FNM_NOMATCH;
+}
+
+int fnmatch(const char *pattern, const char *string, int flags) {
+    if (!pattern || !string) return FNM_NOMATCH;
+    return fnmatch_impl(pattern, string, flags);
+}
+
+static struct passwd g_root_pw = {
+    "root", "x", 0, 0, "root", "/root", "/bin/sh"
+};
+struct passwd *getpwuid(uid_t uid) { return uid == 0 ? &g_root_pw : NULL; }
+struct passwd *getpwnam(const char *name) { return (name && strcmp(name, "root") == 0) ? &g_root_pw : NULL; }
+int getpwuid_r(uid_t uid, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result) {
+    (void)buf; (void)buflen;
+    if (!pwd || !result) return EINVAL;
+    if (uid != 0) { *result = NULL; return 0; }
+    *pwd = g_root_pw;
+    *result = pwd;
+    return 0;
+}
+int getpwnam_r(const char *name, struct passwd *pwd, char *buf, size_t buflen, struct passwd **result) {
+    (void)buf; (void)buflen;
+    if (!pwd || !result) return EINVAL;
+    if (!name || strcmp(name, "root") != 0) { *result = NULL; return 0; }
+    *pwd = g_root_pw;
+    *result = pwd;
+    return 0;
+}
+
+static char *g_root_gr_mem[] = { "root", NULL };
+static struct group g_root_gr = { "root", "x", 0, g_root_gr_mem };
+struct group *getgrgid(gid_t gid) { return gid == 0 ? &g_root_gr : NULL; }
+struct group *getgrnam(const char *name) { return (name && strcmp(name, "root") == 0) ? &g_root_gr : NULL; }
+int getgrgid_r(gid_t gid, struct group *grp, char *buf, size_t buflen, struct group **result) {
+    (void)buf; (void)buflen;
+    if (!grp || !result) return EINVAL;
+    if (gid != 0) { *result = NULL; return 0; }
+    *grp = g_root_gr;
+    *result = grp;
+    return 0;
+}
+int getgrnam_r(const char *name, struct group *grp, char *buf, size_t buflen, struct group **result) {
+    (void)buf; (void)buflen;
+    if (!grp || !result) return EINVAL;
+    if (!name || strcmp(name, "root") != 0) { *result = NULL; return 0; }
+    *grp = g_root_gr;
+    *result = grp;
+    return 0;
+}
+
+// Pure-C iconv supporting UTF-8, ASCII, ISO-8859-1 / LATIN1
+enum { VMIA_ENC_UTF8 = 1, VMIA_ENC_ASCII = 2, VMIA_ENC_LATIN1 = 3 };
+static int vmia_parse_enc(const char *name) {
+    if (!name) return 0;
+    if (strcasecmp(name, "UTF-8") == 0 || strcasecmp(name, "UTF8") == 0 ||
+        strncasecmp(name, "UTF-8//", 7) == 0 || strncasecmp(name, "UTF8//", 6) == 0)
+        return VMIA_ENC_UTF8;
+    if (strcasecmp(name, "ASCII") == 0 || strcasecmp(name, "US-ASCII") == 0 ||
+        strcasecmp(name, "ANSI_X3.4-1968") == 0 || strcasecmp(name, "C") == 0 ||
+        strcasecmp(name, "POSIX") == 0)
+        return VMIA_ENC_ASCII;
+    if (strcasecmp(name, "ISO-8859-1") == 0 || strcasecmp(name, "ISO8859-1") == 0 ||
+        strcasecmp(name, "LATIN1") == 0)
+        return VMIA_ENC_LATIN1;
+    return 0;
+}
+iconv_t iconv_open(const char *tocode, const char *fromcode) {
+    int to = vmia_parse_enc(tocode);
+    int fr = vmia_parse_enc(fromcode);
+    if (!to || !fr) { errno = EINVAL; return (iconv_t)-1; }
+    return (iconv_t)(uintptr_t)((fr << 8) | to);
+}
+size_t iconv(iconv_t cd, char **inbuf, size_t *inbytesleft,
+             char **outbuf, size_t *outbytesleft) {
+    if (cd == (iconv_t)-1) { errno = EBADF; return (size_t)-1; }
+    if (!inbuf || !*inbuf) return 0;
+    int fr = (int)(((uintptr_t)cd >> 8) & 0xff);
+    int to = (int)((uintptr_t)cd & 0xff);
+    size_t n = 0;
+    while (*inbytesleft > 0) {
+        unsigned char c = (unsigned char)**inbuf;
+        if (fr == to || (c < 0x80)) {
+            if (*outbytesleft == 0) { errno = E2BIG; return (size_t)-1; }
+            **outbuf = (char)c;
+            (*inbuf)++; (*inbytesleft)--;
+            (*outbuf)++; (*outbytesleft)--;
+            continue;
+        }
+        if (fr == VMIA_ENC_LATIN1 && to == VMIA_ENC_UTF8) {
+            if (*outbytesleft < 2) { errno = E2BIG; return (size_t)-1; }
+            (*outbuf)[0] = (char)(0xc0 | (c >> 6));
+            (*outbuf)[1] = (char)(0x80 | (c & 0x3f));
+            (*inbuf)++; (*inbytesleft)--;
+            (*outbuf) += 2; (*outbytesleft) -= 2;
+            continue;
+        }
+        if (fr == VMIA_ENC_UTF8 && to == VMIA_ENC_LATIN1 && (c & 0xe0) == 0xc0 && *inbytesleft >= 2) {
+            unsigned cp = ((unsigned)(c & 0x1f) << 6) | ((unsigned)(unsigned char)(*inbuf)[1] & 0x3f);
+            if (cp <= 0xff) {
+                if (*outbytesleft < 1) { errno = E2BIG; return (size_t)-1; }
+                **outbuf = (char)cp;
+                (*inbuf) += 2; (*inbytesleft) -= 2;
+                (*outbuf)++; (*outbytesleft)--;
+                continue;
+            }
+        }
+        errno = EILSEQ;
+        return (size_t)-1;
+    }
+    return n;
+}
+int iconv_close(iconv_t cd) {
+    if (cd == (iconv_t)-1) { errno = EBADF; return -1; }
+    return 0;
+}
+
+int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout) {
+    if (nfds < 0 || nfds > FD_SETSIZE) { errno = EINVAL; return -1; }
+    struct pollfd pfds[64];
+    nfds_t count = 0;
+    for (int fd = 0; fd < nfds && count < 64; ++fd) {
+        short ev = 0;
+        if (readfds && FD_ISSET(fd, readfds)) ev |= POLLIN;
+        if (writefds && FD_ISSET(fd, writefds)) ev |= POLLOUT;
+        if (exceptfds && FD_ISSET(fd, exceptfds)) ev |= POLLPRI;
+        if (ev) {
+            pfds[count].fd = fd;
+            pfds[count].events = ev;
+            pfds[count].revents = 0;
+            ++count;
+        }
+    }
+    int ms = -1;
+    if (timeout) {
+        long long total = (long long)timeout->tv_sec * 1000LL + (long long)(timeout->tv_usec / 1000);
+        ms = total > 0x7fffffffLL ? 0x7fffffff : (int)total;
+    }
+    int r = poll(pfds, count, ms);
+    if (r < 0) return -1;
+    if (readfds) FD_ZERO(readfds);
+    if (writefds) FD_ZERO(writefds);
+    if (exceptfds) FD_ZERO(exceptfds);
+    int ready = 0;
+    for (nfds_t i = 0; i < count; ++i) {
+        if (readfds && (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) { FD_SET(pfds[i].fd, readfds); ++ready; }
+        if (writefds && (pfds[i].revents & (POLLOUT | POLLERR))) { FD_SET(pfds[i].fd, writefds); ++ready; }
+        if (exceptfds && (pfds[i].revents & POLLPRI)) { FD_SET(pfds[i].fd, exceptfds); ++ready; }
+    }
+    return ready;
+}
+
+static sigset_t g_sigmask = 0;
+int sigemptyset(sigset_t *set) { if (!set) { errno = EINVAL; return -1; } *set = 0; return 0; }
+int sigfillset(sigset_t *set) { if (!set) { errno = EINVAL; return -1; } *set = ~0ULL; return 0; }
+int sigaddset(sigset_t *set, int signum) {
+    if (!set || signum <= 0 || signum >= NSIG) { errno = EINVAL; return -1; }
+    *set |= (1ULL << (signum - 1));
+    return 0;
+}
+int sigdelset(sigset_t *set, int signum) {
+    if (!set || signum <= 0 || signum >= NSIG) { errno = EINVAL; return -1; }
+    *set &= ~(1ULL << (signum - 1));
+    return 0;
+}
+int sigismember(const sigset_t *set, int signum) {
+    if (!set || signum <= 0 || signum >= NSIG) { errno = EINVAL; return -1; }
+    return ((*set & (1ULL << (signum - 1))) != 0) ? 1 : 0;
+}
+int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
+    if (oldset) *oldset = g_sigmask;
+    if (set) {
+        if (how == SIG_BLOCK) g_sigmask |= *set;
+        else if (how == SIG_UNBLOCK) g_sigmask &= ~(*set);
+        else if (how == SIG_SETMASK) g_sigmask = *set;
+        else { errno = EINVAL; return -1; }
+    }
+    return 0;
+}
+int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset) {
+    return sigprocmask(how, set, oldset) == 0 ? 0 : errno;
+}
+static struct sigaction g_sigactions[NSIG];
+int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
+    if (signum <= 0 || signum >= NSIG) { errno = EINVAL; return -1; }
+    if (oldact) *oldact = g_sigactions[signum];
+    if (act) g_sigactions[signum] = *act;
+    return 0;
+}
+int kill(pid_t pid, int sig) {
+    return (int)sys_ret(vmia_syscall(NR_KILL, pid, sig, 0, 0, 0, 0));
+}
+
+int fstatat(int dirfd, const char *path, struct stat *st, int flags) {
+    uint8_t kst[128];
+    int64_t r = sys_ret(vmia_syscall(NR_NEWFSTATAT, dirfd, (int64_t)(uintptr_t)path, (int64_t)(uintptr_t)kst, flags, 0, 0));
+    if (r < 0) return -1;
+    if (st) {
+        memset(st, 0, sizeof(*st));
+        uint64_t v64; uint32_t v32; int64_t s64;
+        memcpy(&v64, kst + 0, 8); st->st_dev = v64;
+        memcpy(&v64, kst + 8, 8); st->st_ino = v64;
+        memcpy(&v32, kst + 16, 4); st->st_mode = v32;
+        memcpy(&v32, kst + 20, 4); st->st_nlink = v32;
+        memcpy(&v32, kst + 24, 4); st->st_uid = v32;
+        memcpy(&v32, kst + 28, 4); st->st_gid = v32;
+        memcpy(&v64, kst + 32, 8); st->st_rdev = v64;
+        memcpy(&s64, kst + 48, 8); st->st_size = s64;
+        memcpy(&v32, kst + 56, 4); st->st_blksize = (blksize_t)v32;
+        memcpy(&s64, kst + 64, 8); st->st_blocks = s64;
+        memcpy(&s64, kst + 72, 8); st->st_atim.tv_sec = s64;
+        memcpy(&s64, kst + 80, 8); st->st_atim.tv_nsec = (long)s64;
+        memcpy(&s64, kst + 88, 8); st->st_mtim.tv_sec = s64;
+        memcpy(&s64, kst + 96, 8); st->st_mtim.tv_nsec = (long)s64;
+        memcpy(&s64, kst + 104, 8); st->st_ctim.tv_sec = s64;
+        memcpy(&s64, kst + 112, 8); st->st_ctim.tv_nsec = (long)s64;
+    }
+    return 0;
+}
+
+pid_t getppid(void) { return (pid_t)sys_ret(vmia_syscall(NR_GETPPID, 0, 0, 0, 0, 0, 0)); }
+uid_t getuid(void)  { return (uid_t)sys_ret(vmia_syscall(NR_GETUID, 0, 0, 0, 0, 0, 0)); }
+uid_t geteuid(void) { return (uid_t)sys_ret(vmia_syscall(NR_GETEUID, 0, 0, 0, 0, 0, 0)); }
+gid_t getgid(void)  { return (gid_t)sys_ret(vmia_syscall(NR_GETGID, 0, 0, 0, 0, 0, 0)); }
+gid_t getegid(void) { return (gid_t)sys_ret(vmia_syscall(NR_GETEGID, 0, 0, 0, 0, 0, 0)); }
+int isatty(int fd) {
+    if (fd < 0) { errno = EBADF; return 0; }
+    unsigned char termios_buf[64];
+    int r = ioctl(fd, 0x5401UL /* TCGETS */, termios_buf);
+    return r == 0 ? 1 : 0;
+}
+int execve(const char *path, char *const argv[], char *const envp[]) {
+    return (int)sys_ret(vmia_syscall(NR_EXECVE, (int64_t)(uintptr_t)path, (int64_t)(uintptr_t)argv, (int64_t)(uintptr_t)envp, 0, 0, 0));
+}
+int execv(const char *path, char *const argv[]) { return execve(path, argv, __environ); }
+int execvp(const char *file, char *const argv[]) { return execve(file, argv, __environ); }
+
+ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
+    ssize_t total = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len == 0) continue;
+        ssize_t n = read(fd, iov[i].iov_base, iov[i].iov_len);
+        if (n < 0) return total > 0 ? total : -1;
+        total += n;
+        if ((size_t)n < iov[i].iov_len) break;
+    }
+    return total;
+}
+ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
+    ssize_t total = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len == 0) continue;
+        ssize_t n = write(fd, iov[i].iov_base, iov[i].iov_len);
+        if (n < 0) return total > 0 ? total : -1;
+        total += n;
+        if ((size_t)n < iov[i].iov_len) break;
+    }
+    return total;
+}
+
+int getc_unlocked(FILE *fp) { return fgetc(fp); }
+void flockfile(FILE *fp) { (void)fp; }
+void funlockfile(FILE *fp) { (void)fp; }
+int setvbuf(FILE *fp, char *buf, int mode, size_t size) {
+    (void)fp; (void)buf; (void)mode; (void)size;
+    return 0;
+}
+int vasprintf(char **strp, const char *fmt, va_list ap) {
+    if (!strp) return -1;
+    va_list ap2;
+    va_copy(ap2, ap);
+    int len = vsnprintf(NULL, 0, fmt, ap2);
+    va_end(ap2);
+    if (len < 0) { *strp = NULL; return -1; }
+    char *buf = (char *)malloc((size_t)len + 1);
+    if (!buf) { *strp = NULL; return -1; }
+    vsnprintf(buf, (size_t)len + 1, fmt, ap);
+    *strp = buf;
+    return len;
+}
+int asprintf(char **strp, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vasprintf(strp, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int strerror_r(int errnum, char *buf, size_t buflen) {
+    if (!buf || buflen == 0) return EINVAL;
+    const char *s = strerror(errnum);
+    size_t len = strlen(s);
+    if (len >= buflen) {
+        memcpy(buf, s, buflen - 1);
+        buf[buflen - 1] = '\0';
+        return ERANGE;
+    }
+    memcpy(buf, s, len + 1);
+    return 0;
+}
+char *strsignal(int sig) {
+    static char buf[32];
+    snprintf(buf, sizeof(buf), "Signal %d", sig);
+    return buf;
+}
+int strcoll(const char *s1, const char *s2) { return strcmp(s1, s2); }
+size_t strxfrm(char *dst, const char *src, size_t n) {
+    size_t len = strlen(src);
+    if (dst && n > 0) {
+        size_t cp = len < n ? len : n - 1;
+        memcpy(dst, src, cp);
+        dst[cp] = '\0';
+    }
+    return len;
+}
+size_t strlcpy(char *dst, const char *src, size_t size) {
+    size_t len = strlen(src);
+    if (size > 0) {
+        size_t cp = len < size ? len : size - 1;
+        memcpy(dst, src, cp);
+        dst[cp] = '\0';
+    }
+    return len;
+}
+size_t strlcat(char *dst, const char *src, size_t size) {
+    size_t dlen = strnlen(dst, size);
+    size_t slen = strlen(src);
+    if (dlen == size) return size + slen;
+    size_t rem = size - dlen - 1;
+    size_t cp = slen < rem ? slen : rem;
+    memcpy(dst + dlen, src, cp);
+    dst[dlen + cp] = '\0';
+    return dlen + slen;
+}
+int strcasecmp(const char *s1, const char *s2) {
+    while (*s1 && *s2) {
+        int c1 = tolower((unsigned char)*s1++);
+        int c2 = tolower((unsigned char)*s2++);
+        if (c1 != c2) return c1 - c2;
+    }
+    return tolower((unsigned char)*s1) - tolower((unsigned char)*s2);
+}
+int strncasecmp(const char *s1, const char *s2, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        int c1 = tolower((unsigned char)s1[i]);
+        int c2 = tolower((unsigned char)s2[i]);
+        if (c1 != c2 || c1 == 0) return c1 - c2;
+    }
+    return 0;
+}
+
+time_t timegm(struct tm *tm) {
+    if (!tm) return (time_t)-1;
+    int y = tm->tm_year + 1900;
+    int m = tm->tm_mon + 1;
+    if (m <= 2) { y -= 1; m += 12; }
+    long long days = 365LL * y + y / 4 - y / 100 + y / 400
+                   + (153 * (m - 3) + 2) / 5 + tm->tm_mday - 719469LL;
+    return (time_t)(days * 86400LL + tm->tm_hour * 3600LL + tm->tm_min * 60LL + tm->tm_sec);
+}
+
+int getrlimit(int resource, struct rlimit *rlim) {
+    (void)resource;
+    if (!rlim) { errno = EINVAL; return -1; }
+    rlim->rlim_cur = 1024;
+    rlim->rlim_max = 4096;
+    return 0;
+}
+int setrlimit(int resource, const struct rlimit *rlim) {
+    (void)resource; (void)rlim;
+    return 0;
+}
+
+int pthread_condattr_setclock(void *a, clockid_t clk) {
+    if (a) *(int *)a = clk;
+    return 0;
+}
+void pthread_exit(void *retval) {
+    (void)retval;
+    _exit(0);
+}
+
+unsigned int if_nametoindex(const char *ifname) {
+    if (ifname && strcmp(ifname, "lo") == 0) return 1;
+    errno = ENODEV;
+    return 0;
+}
+char *if_indextoname(unsigned int ifindex, char *ifname) {
+    if (ifindex == 1 && ifname) {
+        strcpy(ifname, "lo");
+        return ifname;
+    }
+    errno = ENODEV;
+    return NULL;
+}
+struct if_nameindex *if_nameindex(void) {
+    struct if_nameindex *list = (struct if_nameindex *)calloc(2, sizeof(*list));
+    if (!list) return NULL;
+    list[0].if_index = 1;
+    list[0].if_name = strdup("lo");
+    list[1].if_index = 0;
+    list[1].if_name = NULL;
+    return list;
+}
+void if_freenameindex(struct if_nameindex *ptr) {
+    if (!ptr) return;
+    for (size_t i = 0; ptr[i].if_name; ++i) free(ptr[i].if_name);
+    free(ptr);
+}
+
+int statvfs(const char *path, struct statvfs *buf) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    if (buf) {
+        memset(buf, 0, sizeof(*buf));
+        buf->f_bsize = 4096;
+        buf->f_frsize = 4096;
+        buf->f_blocks = 1024 * 256;
+        buf->f_bfree = 1024 * 128;
+        buf->f_bavail = 1024 * 128;
+        buf->f_files = 65536;
+        buf->f_ffree = 32768;
+        buf->f_favail = 32768;
+        buf->f_namemax = 255;
+    }
+    return 0;
+}
+int fstatvfs(int fd, struct statvfs *buf) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    if (buf) {
+        memset(buf, 0, sizeof(*buf));
+        buf->f_bsize = 4096;
+        buf->f_frsize = 4096;
+        buf->f_blocks = 1024 * 256;
+        buf->f_bfree = 1024 * 128;
+        buf->f_bavail = 1024 * 128;
+        buf->f_files = 65536;
+        buf->f_ffree = 32768;
+        buf->f_favail = 32768;
+        buf->f_namemax = 255;
+    }
+    return 0;
+}
+int statfs(const char *path, struct statfs *buf) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    if (buf) {
+        memset(buf, 0, sizeof(*buf));
+        buf->f_type = 0x01021994UL; /* TMPFS_MAGIC */
+        buf->f_bsize = 4096;
+        buf->f_frsize = 4096;
+        buf->f_blocks = 1024 * 256;
+        buf->f_bfree = 1024 * 128;
+        buf->f_bavail = 1024 * 128;
+        buf->f_files = 65536;
+        buf->f_ffree = 32768;
+        buf->f_namelen = 255;
+    }
+    return 0;
+}
+int fstatfs(int fd, struct statfs *buf) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    if (buf) {
+        memset(buf, 0, sizeof(*buf));
+        buf->f_type = 0x01021994UL;
+        buf->f_bsize = 4096;
+        buf->f_frsize = 4096;
+        buf->f_blocks = 1024 * 256;
+        buf->f_bfree = 1024 * 128;
+        buf->f_bavail = 1024 * 128;
+        buf->f_files = 65536;
+        buf->f_ffree = 32768;
+        buf->f_namelen = 255;
+    }
+    return 0;
+}
+
+long atol(const char *s) { return strtol(s, NULL, 10); }
+long long atoll(const char *s) { return strtoll(s, NULL, 10); }
+
+void *memmem(const void *haystack, size_t haystacklen, const void *needle, size_t needlelen) {
+    if (needlelen == 0) return (void *)haystack;
+    if (!haystack || !needle || needlelen > haystacklen) return NULL;
+    const unsigned char *h = (const unsigned char *)haystack;
+    const unsigned char *n = (const unsigned char *)needle;
+    size_t limit = haystacklen - needlelen;
+    for (size_t i = 0; i <= limit; ++i) {
+        if (h[i] == n[0] && memcmp(h + i, n, needlelen) == 0) return (void *)(h + i);
+    }
+    return NULL;
+}
+
+int creat(const char *path, mode_t mode) {
+    return open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+}
+
+int gethostname(char *name, size_t len) {
+    if (!name || len == 0) { errno = EINVAL; return -1; }
+    struct utsname u;
+    if (uname(&u) == 0 && u.nodename[0]) {
+        strlcpy(name, u.nodename, len);
+        return 0;
+    }
+    strlcpy(name, "vmia", len);
+    return 0;
+}
+
+int chown(const char *pathname, uid_t owner, gid_t group) {
+    return (int)sys_ret(vmia_syscall(NR_FCHOWNAT, AT_FDCWD, (int64_t)(uintptr_t)pathname, owner, group, 0, 0));
+}
+int lchown(const char *pathname, uid_t owner, gid_t group) {
+    return (int)sys_ret(vmia_syscall(NR_FCHOWNAT, AT_FDCWD, (int64_t)(uintptr_t)pathname, owner, group, AT_SYMLINK_NOFOLLOW, 0));
+}
+int fchown(int fd, uid_t owner, gid_t group) {
+    return (int)sys_ret(vmia_syscall(NR_FCHOWN, fd, owner, group, 0, 0, 0));
+}
+int fsync(int fd) { return (int)sys_ret(vmia_syscall(NR_FSYNC, fd, 0, 0, 0, 0, 0)); }
+int fdatasync(int fd) { return (int)sys_ret(vmia_syscall(NR_FDATASYNC, fd, 0, 0, 0, 0, 0)); }
+void sync(void) { (void)vmia_syscall(NR_SYNC, 0, 0, 0, 0, 0, 0); }
+
+int inet_aton(const char *cp, struct in_addr *inp) {
+    struct in_addr a;
+    if (inet_pton(AF_INET, cp, &a) != 1) return 0;
+    if (inp) *inp = a;
+    return 1;
+}
+
+struct servent *getservbyname(const char *name, const char *proto) {
+    (void)name; (void)proto;
+    return NULL;
+}
+
+int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    return (int)sys_ret(vmia_syscall(NR_BIND, sockfd, (int64_t)(uintptr_t)addr, addrlen, 0, 0, 0));
+}
+int listen(int sockfd, int backlog) {
+    return (int)sys_ret(vmia_syscall(NR_LISTEN, sockfd, backlog, 0, 0, 0, 0));
+}
+int shutdown(int sockfd, int how) {
+    return (int)sys_ret(vmia_syscall(NR_SHUTDOWN, sockfd, how, 0, 0, 0, 0));
+}
+int getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
+    return (int)sys_ret(vmia_syscall(NR_GETSOCKNAME, sockfd, (int64_t)(uintptr_t)addr, (int64_t)(uintptr_t)addrlen, 0, 0, 0));
+}
+int getpeername(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
+    return (int)sys_ret(vmia_syscall(NR_GETPEERNAME, sockfd, (int64_t)(uintptr_t)addr, (int64_t)(uintptr_t)addrlen, 0, 0, 0));
+}
+int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen) {
+    return (int)sys_ret(vmia_syscall(NR_SETSOCKOPT, sockfd, level, optname, (int64_t)(uintptr_t)optval, optlen, 0));
+}
+ssize_t sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen) {
+    return (ssize_t)sys_ret(vmia_syscall(NR_SENDTO, sockfd, (int64_t)(uintptr_t)buf, (int64_t)len, flags, (int64_t)(uintptr_t)dest_addr, addrlen));
+}
+ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags, struct sockaddr *src_addr, socklen_t *addrlen) {
+    return (ssize_t)sys_ret(vmia_syscall(NR_RECVFROM, sockfd, (int64_t)(uintptr_t)buf, (int64_t)len, flags, (int64_t)(uintptr_t)src_addr, (int64_t)(uintptr_t)addrlen));
+}
+ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
+    return sendto(sockfd, buf, len, flags, NULL, 0);
+}
+ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
+    return recvfrom(sockfd, buf, len, flags, NULL, NULL);
+}
+int socketpair(int domain, int type, int protocol, int sv[2]) {
+    return (int)sys_ret(vmia_syscall(NR_SOCKETPAIR, domain, type, protocol, (int64_t)(uintptr_t)sv, 0, 0));
+}
+
+FILE *setmntent(const char *filename, const char *type) {
+    return fopen(filename, type);
+}
+int endmntent(FILE *stream) {
+    if (stream) fclose(stream);
+    return 1;
+}
+struct mntent *getmntent_r(FILE *stream, struct mntent *mntbuf, char *buf, int buflen) {
+    if (!stream || !mntbuf || !buf || buflen <= 0) return NULL;
+    while (fgets(buf, buflen, stream)) {
+        char *p = buf;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '\0' || *p == '#' || *p == '\n') continue;
+        char *fields[6] = {0};
+        int nf = 0;
+        while (*p && nf < 6) {
+            fields[nf++] = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') ++p;
+            if (*p) *p++ = '\0';
+            while (*p == ' ' || *p == '\t') ++p;
+        }
+        if (nf < 4) continue;
+        mntbuf->mnt_fsname = fields[0];
+        mntbuf->mnt_dir = fields[1];
+        mntbuf->mnt_type = fields[2];
+        mntbuf->mnt_opts = fields[3];
+        mntbuf->mnt_freq = nf > 4 ? atoi(fields[4]) : 0;
+        mntbuf->mnt_passno = nf > 5 ? atoi(fields[5]) : 0;
+        return mntbuf;
+    }
+    return NULL;
+}
+struct mntent *getmntent(FILE *stream) {
+    static struct mntent m;
+    static char buf[1024];
+    return getmntent_r(stream, &m, buf, (int)sizeof(buf));
+}
+char *hasmntopt(const struct mntent *mnt, const char *opt) {
+    if (!mnt || !mnt->mnt_opts || !opt) return NULL;
+    return strstr(mnt->mnt_opts, opt);
 }
 
 // ---- Entry point (_start -> load /proc/self/environ -> main) ------------------------------------
