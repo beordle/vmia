@@ -226,8 +226,8 @@ static IrValue effective_address(Lift *l, int lea) {
 }
 
 // Whether ModRM's memory operand is in SS (its base is RSP or RBP, and no FS or GS): a
-// non-canonical address there is #SS (SIGBUS), elsewhere #GP (SIGSEGV).
-static unsigned stack_segment(const Lift *l) {
+// non-canonical address there is #SS (SIGBUS), elsewhere #GP (SIGSEGV). VSIB's too (gathers).
+unsigned lift_stack_segment(const Lift *l) {
     const X86Decoded *d = &l->d;
     if (d->has_fs || d->has_gs) return IR_MEM_TLS;
     if (d->is_rip_rel) return 0;
@@ -248,7 +248,7 @@ LiftOperand lift_rm(Lift *l, unsigned size) {
     } else {
         o.mem = 1;
         o.addr = effective_address(l, 0);
-        o.flags = stack_segment(l);
+        o.flags = lift_stack_segment(l);
     }
     return o;
 }
@@ -1404,13 +1404,13 @@ static void lift_map1(Lift *l) {
         }
         IrValue addr = effective_address(l, 0);
         if (d->ext & 8u) {
-            IrValue m = lift_load(l, IR_V128, addr, IR_MEM_ALIGNED | stack_segment(l));
+            IrValue m = lift_load(l, IR_V128, addr, IR_MEM_ALIGNED | lift_stack_segment(l));
             IrValue lo = lift_zext(l, m, IR_I64), hi = lift_zext(l, ir_vec_imm(l->b, IR_VBSHR, m, 8), IR_I64);
             IrValue rax = lift_get(l, IR_I64, gpr(X86_RAX)), rdx = lift_get(l, IR_I64, gpr(X86_RDX));
             IrValue eq = bin(l, IR_AND, cmp(l, IR_EQ, lo, rax), cmp(l, IR_EQ, hi, rdx));
             IrValue repl = bin(l, IR_OR, ir_conv(l->b, IR_ZEXT, IR_V128, lift_get(l, IR_I64, gpr(X86_RBX))),
                                ir_vec_imm(l->b, IR_VBSHL, ir_conv(l->b, IR_ZEXT, IR_V128, lift_get(l, IR_I64, gpr(X86_RCX))), 8));
-            ir_store(l->b, addr, sel(l, eq, repl, m), stack_segment(l));
+            ir_store(l->b, addr, sel(l, eq, repl, m), lift_stack_segment(l));
             lift_put(l, gpr(X86_RAX), sel(l, eq, rax, lo));
             lift_put(l, gpr(X86_RDX), sel(l, eq, rdx, hi));
             set_flag(l, X86_SLOT_ZF, eq);
@@ -1420,7 +1420,7 @@ static void lift_map1(Lift *l) {
         IrValue expected = bin(l, IR_OR, bin(l, IR_SHL, rdx, C64(l, 32)), lift_zext(l, lift_zext(l, rax, IR_I32), IR_I64));
         IrValue repl = bin(l, IR_OR, bin(l, IR_SHL, lift_get(l, IR_I64, gpr(X86_RCX)), C64(l, 32)),
                            lift_zext(l, lift_zext(l, lift_get(l, IR_I64, gpr(X86_RBX)), IR_I32), IR_I64));
-        IrValue old = ir_cmpxchg(l->b, addr, expected, repl, stack_segment(l));
+        IrValue old = ir_cmpxchg(l->b, addr, expected, repl, lift_stack_segment(l));
         IrValue eq = cmp(l, IR_EQ, old, expected);
         lift_put(l, gpr(X86_RAX), sel(l, eq, rax, lift_zext(l, lift_zext(l, old, IR_I32), IR_I64)));
         lift_put(l, gpr(X86_RDX), sel(l, eq, rdx, bin(l, IR_SHR, old, C64(l, 32))));

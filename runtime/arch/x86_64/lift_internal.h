@@ -66,6 +66,9 @@ IrValue lift_sext(Lift *l, IrValue v, IrType to); // sign-extends or truncates
 
 unsigned lift_modrm_reg(const Lift *l);
 LiftOperand lift_rm(Lift *l, unsigned size);
+// The memory flags of ModRM's (or VSIB's) memory operand: IR_MEM_STACK when its segment is SS (the
+// base is RSP or RBP; a non-canonical address there is #SS, SIGBUS), IR_MEM_TLS with FS or GS.
+unsigned lift_stack_segment(const Lift *l);
 IrValue lift_read(Lift *l, const LiftOperand *o);
 void lift_write(Lift *l, const LiftOperand *o, IrValue v);
 IrValue lift_read_reg(Lift *l, unsigned reg, unsigned size);
