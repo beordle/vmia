@@ -675,7 +675,14 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 在遇到相应进程状态或重定位区间时返回 ENOTSUP。流格式保持不变。
 
 POSIX 多进程采集由每个 peer 创建可寻址的私有流，再将描述符交给 broker。
-Linux worker 用匿名 memfd，避免依赖宿主临时目录的写权限。Darwin 仍用 tmpfile。
+这个流是宿主内存对象（`core/host_memory.h`，和 guest 的 tmpfs 文件同一个原语，
+`host/posix/snapshot_session.c` 的 `peer_stream`）：Linux 上是匿名 memfd，macOS 上是
+去掉名字的 `/tmp/vmia-tmpfs.*`，那是 worker 的 Seatbelt 配置（`host/darwin/sandbox.c`）
+唯一放行创建文件的地方。以前 Darwin 用 `tmpfile()`，它建 `/tmp/tmp.*`，被 Seatbelt 拒绝
+（`EPERM`）：Intel Mac 上 x86-64 实例带 peer 的快照因此失败（`cannot open peer snapshot
+stream: Operation not permitted`，`tests/release/macos_cross.sh` 的
+"x86-64 snapshot and restore on this Mac"）。修正只在 Linux 上运行过、在 macOS 上编译过；
+Mac 上由 `macos-cross` 的 Intel runner 确认。
 Linux 验证入口为 `tests/snapshot-lazy/run_linux_qemu.sh`。
 
 ## 编程 Agent 的执行连续性
