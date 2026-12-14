@@ -37,6 +37,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -602,6 +603,7 @@ static void begin_section(SnapshotWriter *out, uint32_t type) {
 }
 
 static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
+    assert(save->memory && save->memory->memory); // a process to save has its memory
     begin_section(out, SNAPSHOT_HEADER);
     snapshot_put_u16(out, (uint16_t)save->process->machine);
     snapshot_put_u32(out, (uint32_t)save->memory->memory->page_size);
@@ -2028,6 +2030,7 @@ int kernel_snapshot_capture(KernelTask *control, KernelSnapshotSave *save, Snaps
     size_t parked = 0;
     for (KernelTask *task = process->tasks; task; task = task->next_task) {
         if (!task->regs) continue; // ending: it never parked
+        assert(parked < count); // the process is frozen: its tasks are those counted above
         KernelSnapshotThread *thread = &threads[parked++];
         *thread = (KernelSnapshotThread){.task = task, .regs = task->regs};
         if (save->thread_state) save->thread_state(save->host, task, thread);
@@ -3772,6 +3775,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     free(state.files);
     free(state.regions);
     free(state.gaps);
+    assert(!state.camera_held || restore->process); // held for the process's instance (restore_camera)
     if (state.camera_held) kernel_camera_checkpoint_end(restore->process->instance);
     return error;
 }
@@ -4091,6 +4095,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     free(state.files);
     free(state.regions);
     free(state.gaps);
+    assert(!state.camera_held || restore->process); // held for the process's instance (restore_camera)
     if (state.camera_held) kernel_camera_checkpoint_end(restore->process->instance);
     return error;
 }
