@@ -277,22 +277,26 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 
 **`?restore=URL`**：页面取整个快照（`fetch`，任何 http 或 https 的 URL，跨源的要有 CORS，`/s` 给 `access-control-allow-origin: *`），然后和 Load 一样恢复（6.5 节：eager，按段读，根按 SHA-256 配，不配时 `--remap /`）。取不到（404：过期、删了、写错）或者恢复不了时，原因写在终端上和状态栏里，不会是空白的终端。原来按区间懒读的恢复还在，`?restore=URL&lazy=1`。
 
+**分享通知里的随机数**：通知还说，打开链接的每个人都从同一个状态接着跑，程序的随机数生成器也一样，接下来给每个人同样的数（90-known-defects.md：恢复时不清零 `MADV_WIPEONFORK` 的内存，用户态的生成器不会重新播种）。没有在 core 里修。
+
 **端点**（`runtime/embed/web/cloudflare/snapshots.mjs`，Worker `site.mjs` 和开发服务器 `serve.mjs` 用的是同一份代码，后面是一个有 R2 方法的存储：Worker 里是 R2 桶 `vmia-snapshots`，`serve.mjs` 里是一个目录，`--shared DIR`）：
 
-- `POST /s`，正文是快照，要有 `Content-Length`：`201 {id, url, link, token, size, expires}`。正文边流边查：开头必须是快照头（`VMIASNAP`、今天的恢复认的格式 2、0），长度和说的一样，否则不存（400）；没有长度 411，超过上限 413。
+- `POST /s`，正文是快照，要有 `Content-Length`：`201 {id, url, link, token, size, expires}`。正文边流边查：开头必须是快照头（`VMIASNAP`、今天的恢复认的格式 2、0），之后是一节一节（u32 类型、u32 标志、u64 长度、内容）正好铺满正文：第一节是快照的头一节（`SNAPSHOT_HEADER`），最后一节是空的结束节（`SNAPSHOT_END`），正好在末尾（`sectionWalker`，按任意分块查；`core/snapshot/snapshot.h` 的格式，原生和页面拍的都是这样）；长度和说的一样，否则不存（400）；没有长度 411，超过上限 413。各节的内容不查：快照可以装任何内存，所以这挡不住把任意字节包成一个合法的框架上传，只让上传的东西不能直接当别的文件用（还有 `content-disposition: attachment`、`nosniff`）。别的网站的页面（`Origin` 不是网站自己的或 `PAGE_ORIGIN`）上传：403。
 - `GET`/`HEAD /s/ID`：`Range: bytes=A-B` 或 `A-` 给 206 和 `Content-Range`（原生的 `vmia restore URL` 就这样按需读），区间不对 416，`If-Match` 不符 412，没有或过期 404。`cache-control: private, no-store`，`x-vmia-expires` 是过期时间。
 - `DELETE /s/ID`，`Authorization: Bearer TOKEN`：204；令牌不对 403。令牌只在上传的回答里给一次，存的是它的 SHA-256。
 - 没有列表：`GET /s` 是 404。ID 是 128 位随机数（base64url 的 22 个字符）。
 
 **限制**：
 
-- 大小上限 64 MiB。一个 shell 的快照 1.1 MiB（检查 H 量的），一个堆很大的程序是它的堆那么大；64 MiB 比前者大得多，又在 Workers 请求正文 100 MB 的限制（Free、Pro）以下。
+- 大小上限 16 MiB（以前 64 MiB）。量的：页面里一个 shell 的快照 1.14 到 1.18 MiB（检查 H），原生 busybox sh 的 1.13 MiB；横幅上的示例程序（`examples/hello-*`，各 20 KiB）跑过以后只多它的大小；guest 写的文件按压缩后的大小进快照（1 MiB 随机字节多 1 MiB，4 MiB 的零几乎不多）。16 MiB 是这些，加上 `apk update` 的两个索引（约 3 MiB）和几个小包；装了大东西（python3 连依赖约 50 MiB）的会话用 Download file，不用链接。
 - 7 天过期：每次读都看上传时存下的时间，过期就删掉并回答 404；没人读的由桶的生命周期规则删（`deploy.sh` 加一条 `s/` 前缀 7 天的规则）。
-- 每个地址每分钟 10 次上传：有 Workers 的限流绑定（`wrangler.jsonc` 的 `ratelimits`，`UPLOADS`）时用它，没有时（`serve.mjs`）用 isolate 内存里的计数，只是尽力而为（一个 isolate 只是许多个里的一个，活几分钟）。限流绑定本身也是按位置近似计数的。
+- 每个客户端每分钟 10 次上传：客户端是 IPv4 地址或 IPv6 的 /64（`ticket.mjs` 的 `clientKey`：一个用户的 IPv6 地址在 /64 里随便换，按整个地址计数等于不限）。有 Workers 的限流绑定（`wrangler.jsonc` 的 `ratelimits`，`UPLOADS`）时用它，没有时（`serve.mjs`）用 isolate 内存里的计数，只是尽力而为（一个 isolate 只是许多个里的一个，活几分钟）。限流绑定本身也是按位置近似计数的。
+- 每天的字节预算：全站 4 GiB（`SHARE_DAILY_BYTES`），一个客户端 128 MiB（`SHARE_CLIENT_DAILY_BYTES`），按 UTC 日计。上传先按 `Content-Length` 预留，不存（格式不对、断了）就还回去；超了是 503，说明今天不收了或这个地址今天到了上限。计数在一个 Durable Object（`ShareBudget`，按名字 `global` 只有一个实例；它的调用一个接一个地跑，存储是强一致的，两个上传不会同时拿到最后的字节），SQLite 后端（免费计划只有这种）。为什么不用 KV：KV 是最终一致的，同一个键每秒最多写一次，计数会丢。4 GiB 一天约 3500 个 shell 会话，7 天最多存 28 GiB（R2 每月约 0.4 美元）；一个地址 128 MiB 让一个人用不完一天的预算，`serve.mjs` 和测试用内存里的同一份逻辑（`MemoryBudget`）。
+- **分享自己的主机**：`SHARE_ORIGIN`（例如 `https://snap.wisp.me`，同一个 Worker 的第二个自定义域名，`deploy.sh WEB_DIR play.wisp.me snap.wisp.me`）设了时，快照的 URL 在那个主机上，那个主机只回答 `/s`（别的都是 404：不是页面，不签票据）；页面主机上的 `GET`/`HEAD /s/ID` 308 到那里（旧链接还能用，`fetch` 和原生的 `core/fetch` 都跟重定向）。页面照旧 `POST` 到自己的 `/s`（同源，不用 CORS），回答里的 `url` 在分享的主机上、`link` 在 `PAGE_ORIGIN` 上；Delete now 是到分享主机的跨源 `DELETE`（`OPTIONS` 允许 `DELETE` 和 `authorization`）。为什么：谁都能上传的东西不在页面的源上，页面的源（cookie、存储、被安全浏览之类列入黑名单的风险）和它们分开。
 
 **检查 H**（`tests/web/page.mjs` 的 `shareCase`，每个引擎、隔离和不隔离各一次，在 6.5 的 Save 之后，shell 里有 `V=saved-42`）：点 Share link（对话框自动答是），得到链接，栏下有原生命令，页面里的 shell 接着跑；在另一个浏览器上下文（另一个访客）里打开链接，shell 在那里接着跑（变量、目录、umask、`/dev/pts/0`）；原生 vmia 在空的 `VMIA_HOME` 里 `vmia restore URL`，不给 `--root`，按区间读快照、取 `rootfs.pack`，接着跑；Delete now 以后 URL 是 404，再打开链接终端上写着 404。2026-12-14，Chromium 158、Firefox 155、WebKit 26.6，隔离和不隔离都过：快照 1.14 到 1.18 MiB，上传 11 到 45 ms，从点击到出现链接 96 到 251 ms；另一个上下文打开链接到 shell 接着跑 0.5 到 1.1 秒（其中恢复 105 到 221 ms）。端点自己的单元测试 `tests/web/snapshots_unit.mjs`（`tests/web/run.sh` 先跑它）查上传、区间、条件请求、过期、删除、令牌、大小、格式、限流。
 
-**没做的、没跑过的**：没有部署（桶、生命周期规则、限流绑定的 `namespace_id` 都没在 Cloudflare 上建过，`deploy.sh` 的那几行没跑过）；Workers 的 `FixedLengthStream` 和 R2 的流式写入只在 Node 里用替身测过；限流绑定的真实行为没测；没有防滥用的内容检查（快照可以装任何内存），只靠大小、过期和限流；安装脚本的 `--restore`/`-Restore` 不在这里，没有测。
+**没做的、没跑过的**：没有部署（桶、生命周期规则、限流绑定的 `namespace_id`、Durable Object 的迁移、第二个自定义域名都没在 Cloudflare 上建过，`deploy.sh` 的那几行没跑过）；Workers 的 `FixedLengthStream`、R2 的流式写入、Durable Object 只在 Node 里用替身测过；限流绑定的真实行为没测；没有防滥用的内容检查（快照可以装任何内存），只靠大小、框架、预算、过期和限流；安装脚本的 `--restore`/`-Restore` 不在这里，没有测。
 
 
 ## 5. 没做的

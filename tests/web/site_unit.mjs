@@ -1,11 +1,12 @@
 // The page's Worker (runtime/embed/web/cloudflare/site.mjs) in Node, without Cloudflare: R2, the
 // Cache API and the rate limiting binding are stand-ins with their methods (refactor/39-terminals.md,
 // section 6.3; refactor/40-wisp.md, section 7.2): /ticket; the files' types and caching, cached hits
-// answered without R2, a version per deploy; malformed and hidden paths; the security headers.
+// answered without R2, a version per deploy; malformed and hidden paths; the security headers; the
+// shared sessions on a host of their own, with the budget's Durable Object.
 // Prints one line a check; exits 1 when one fails.
 //
 //   node tests/web/site_unit.mjs
-import site, {handleTicket} from '../../runtime/embed/web/cloudflare/site.mjs';
+import site, {ShareBudget, handleTicket, shareLimits} from '../../runtime/embed/web/cloudflare/site.mjs';
 import {contentSecurityPolicy} from '../../runtime/embed/web/cloudflare/headers.mjs';
 import {clientKey, ticketProblem} from '../../runtime/embed/wisp/ticket.mjs';
 
@@ -141,6 +142,47 @@ class Cache {
         /ws:/.test(contentSecurityPolicy('', {local: true})) && !/ws:/.test(contentSecurityPolicy('').replace('wss:', '')));
   const missing = await site.fetch(new Request('https://play.example/nothing'), {SITE: bucket}, {});
   check('headers: also on an error', missing.status === 404 && missing.headers.has('content-security-policy'));
+}
+
+// ---- Shared sessions on a host of their own, the budget's Durable Object --------------------------
+{
+  const objects = new Map();
+  const store = {
+    put: async (key, body, options) => void objects.set(key, {bytes: new Uint8Array(await new Response(body).arrayBuffer()), ...options}),
+    head: async key => (objects.has(key) ? {size: objects.get(key).bytes.length, customMetadata: objects.get(key).customMetadata, httpEtag: '"e"'} : null),
+    get: async key => ({body: objects.get(key).bytes}),
+    delete: async key => void objects.delete(key),
+  };
+  const map = new Map();
+  const budget = new ShareBudget({storage: {get: async k => map.get(k), put: async (k, v) => void map.set(k, v),
+                                            deleteAll: async () => map.clear()}}, {});
+  const namespace = {idFromName: name => name, get: () => ({fetch: (url, init) => budget.fetch(new Request(url, init))})};
+  const env = {SITE: new Bucket(), SNAPSHOTS: store, SHARE_BUDGET: namespace, PAGE_ORIGIN: 'https://play.example',
+               SHARE_ORIGIN: 'https://snap.example'};
+  const body = new Uint8Array(16 + 16 + 8 + 16);
+  body.set(new TextEncoder().encode('VMIASNAP'));
+  const view = new DataView(body.buffer);
+  view.setUint32(8, 2, true);
+  view.setUint32(16, 1, true);
+  view.setUint32(24, 8, true);
+  const upload = await site.fetch(new Request('https://play.example/s', {method: 'POST', body, duplex: 'half',
+    headers: {'content-length': String(body.length), origin: 'https://play.example', 'cf-connecting-ip': '192.0.2.7'}}), env, {});
+  const made = upload.status === 201 ? await upload.json() : {};
+  check('shares: uploaded on the page, served from their host', made.url?.startsWith('https://snap.example/s/') &&
+        made.link?.startsWith('https://play.example/?restore=') && map.get('total') === body.length, `${upload.status} ${JSON.stringify(made)}`);
+  const id = made.url?.split('/').pop();
+  const moved = await site.fetch(new Request(`https://play.example/s/${id}`), env, {});
+  const there = await site.fetch(new Request(`https://snap.example/s/${id}`), env, {});
+  check('shares: the page\'s host redirects to theirs', moved.status === 308 && moved.headers.get('location') === `https://snap.example/s/${id}` &&
+        there.status === 200);
+  check('shares: their host serves nothing else', (await site.fetch(new Request('https://snap.example/'), env, {})).status === 404 &&
+        (await site.fetch(new Request('https://snap.example/index.html'), env, {})).status === 404 &&
+        (await site.fetch(new Request('https://snap.example/ticket'), env, {})).status === 404);
+  const cors = await site.fetch(new Request(`https://snap.example/s/${id}`, {method: 'OPTIONS'}), env, {});
+  check('shares: Delete now from the page (CORS)', cors.status === 204 && /DELETE/.test(cors.headers.get('access-control-allow-methods')) &&
+        /authorization/.test(cors.headers.get('access-control-allow-headers')));
+  check('shares: the limits from the vars', shareLimits({SHARE_DAILY_BYTES: '5', SHARE_CLIENT_DAILY_BYTES: '3'}).dailyBytes === 5 &&
+        shareLimits({}).dailyBytes === 4 * 1073741824 && shareLimits({}).bytes === 16 * 1048576);
 }
 
 process.exit(failures ? 1 : 0);

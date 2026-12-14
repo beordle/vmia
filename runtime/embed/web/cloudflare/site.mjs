@@ -16,11 +16,16 @@
 //     for every request: on a custom domain it is in front of the cache.
 //
 // Paths: /s is the shared sessions (snapshots.mjs), in a bucket of their own (SNAPSHOTS): deploy.sh's
-// sync deletes from SITE what the build did not make. /ticket mints the tickets of the site's Wisp
-// relay (handleTicket).
-import {handleSnapshots} from './snapshots.mjs';
+// sync deletes from SITE what the build did not make. With SHARE_ORIGIN (a var: the shares' own
+// host, e.g. https://snap.wisp.me, a custom domain of this same Worker) the shares are served there
+// alone: that host answers /s and nothing else, and /s/ID on the page's host redirects there, so
+// that what anyone uploads is never on the page's origin. PAGE_ORIGIN is where the links point.
+// /ticket mints the tickets of the site's Wisp relay (handleTicket).
+import {LIMITS, ShareBudget, durableBudget, handleSnapshots, limitsOf} from './snapshots.mjs';
 import {securityHeaders} from './headers.mjs';
 import {clientKey, mintTicket} from '../../wisp/ticket.mjs';
+
+export {ShareBudget};
 
 const TYPES = {
     html: 'text/html; charset=utf-8',
@@ -136,14 +141,27 @@ export async function serveFile(request, env, key, {cache = globalThis.caches?.d
 
 export default {
     async fetch(request, env, ctx) {
-        const path = new URL(request.url).pathname;
+        const url = new URL(request.url);
+        const path = url.pathname;
+        const shareOrigin = env.SHARE_ORIGIN || '';
+        const onShareHost = shareOrigin && url.origin === shareOrigin;
         if (path === '/s' || path.startsWith('/s/')) {
             if (!env.SNAPSHOTS) return plain(404, 'sharing sessions is not set up here');
+            // A share on the page's host goes to the shares' own (GET and HEAD; the page uploads
+            // and deletes there itself).
+            if (shareOrigin && !onShareHost && path !== '/s' && (request.method === 'GET' || request.method === 'HEAD'))
+                return new Response(null, {status: 308, headers: {location: `${shareOrigin}${path}`, 'cache-control': 'no-store',
+                                                                  'access-control-allow-origin': '*'}});
             return handleSnapshots(request, env.SNAPSHOTS, {
                 ip: request.headers.get('cf-connecting-ip') ?? undefined,
                 limiter: env.UPLOADS, // Workers' rate limiting binding (wrangler.jsonc); else in memory
+                budget: env.SHARE_BUDGET ? durableBudget(env.SHARE_BUDGET) : undefined, // else in memory
+                origin: shareOrigin || undefined,
+                pageOrigin: env.PAGE_ORIGIN || undefined,
             });
         }
+        if (onShareHost)
+            return plain(404, `the shared sessions of ${env.PAGE_ORIGIN || 'the page'}: nothing else is here`);
         if (path === '/ticket')
             return handleTicket(request, {secret: env.WISP_TICKET_SECRET, ip: request.headers.get('cf-connecting-ip'),
                                           limiter: env.TICKETS});
@@ -154,3 +172,6 @@ export default {
         return serveFile(request, env, key, {waitUntil: (promise) => ctx?.waitUntil(promise)});
     },
 };
+
+// For tests/web/site_unit.mjs: what the shares' budget is with these vars.
+export const shareLimits = (env) => ({...LIMITS, ...limitsOf(env)});
