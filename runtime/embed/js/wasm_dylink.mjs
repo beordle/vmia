@@ -338,6 +338,7 @@ export class WasmDylinkContext {
     }
 
     let res, mod, dylinkInfo, memBase, tableBase, instance;
+    const depHandles = [];
     try {
       const fpBytes = this.fpEmulateFn(found.bytes);
       res = instrumentNativeWasm(fpBytes);
@@ -347,7 +348,11 @@ export class WasmDylinkContext {
       // Recursively load transitive NEEDED dependencies first
       for (const dep of dylinkInfo.needed) {
         const depRes = this.loadLibrary(dep, flags | 0x100, runCtors);
-        if (!depRes.handle) return depRes;
+        if (!depRes.handle) {
+          for (const dh of depHandles) this.closeLibrary(dh);
+          return depRes;
+        }
+        depHandles.push(depRes.handle);
       }
 
       memBase = this.allocPages(dylinkInfo.memSize, dylinkInfo.memAlign);
@@ -355,6 +360,7 @@ export class WasmDylinkContext {
       const imports = this.buildImports(mod, memBase, tableBase, res.dynamicAsyncBase);
       instance = new WebAssembly.Instance(mod, imports);
     } catch (e) {
+      for (const dh of depHandles) this.closeLibrary(dh);
       return {handle: 0, error: `dlopen: '${name}': ${e?.message || e}`};
     }
 
@@ -383,6 +389,7 @@ export class WasmDylinkContext {
       exports: expMap,
       refCount: 1,
       dylinkInfo,
+      depHandles,
       dynamicAsyncBase: res.dynamicAsyncBase,
       isGlobal,
     };
@@ -433,6 +440,9 @@ export class WasmDylinkContext {
         if (h === handle) this.libsByName.delete(k);
       }
       this.libsByPath.delete(lib.path);
+      if (lib.depHandles) {
+        for (const dh of lib.depHandles) this.closeLibrary(dh);
+      }
     }
     return 0;
   }

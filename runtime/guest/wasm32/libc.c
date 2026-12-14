@@ -241,19 +241,39 @@ char *strstr(const char *h, const char *n) {
 }
 char *strerror(int errnum) { (void)errnum; return "error"; }
 
-// ---- Allocator (free-list over WASM memory.grow) ------------------------------------------------
+// ---- Allocator (O(1) segregated free-lists over WASM memory.grow) -------------------------------
+#define VMIA_ALLOC_BUCKETS     26
+#define VMIA_BLOCK_LIVE_MAGIC  0x564d414cu /* "VMAL" */
+#define VMIA_BLOCK_FREE_MAGIC  0x564d4652u /* "VMFR" */
+#define VMIA_BLOCK_ALIGN_MAGIC 0x564d4147u /* "VMAG" */
+
 typedef struct Block {
-    size_t size;
-    int free;
-    struct Block *next;
-    size_t _pad;
+    size_t size;          // usable payload size (power-of-two bucket size for regular blocks)
+    uint32_t magic;       // LIVE / FREE / ALIGN
+    struct Block *next;   // next free block in bucket (or real Block* for ALIGN wrapper)
+    size_t _pad;          // keeps sizeof(Block) == 16 on wasm32
 } Block;
 
-static Block *g_heap_head = NULL;
+static Block *g_free_buckets[VMIA_ALLOC_BUCKETS];
 static uintptr_t g_brk = 0;
 static uintptr_t g_brk_end = 0;
 
+static unsigned vmia_size_to_bucket(size_t size, size_t *out_cap) {
+    size_t cap = 16;
+    unsigned idx = 0;
+    while (cap < size && idx + 1 < VMIA_ALLOC_BUCKETS) {
+        cap <<= 1;
+        ++idx;
+    }
+    if (cap < size) {
+        cap = (size + 15u) & ~(size_t)15u;
+    }
+    *out_cap = cap;
+    return idx;
+}
+
 static void *sbrk_wasm(size_t need) {
+    if (need > ((size_t)-1) - 16u) return NULL;
     need = (need + 15u) & ~(size_t)15u;
     if (!g_brk) {
         size_t pages = (need + 65535u) >> 16;
@@ -263,8 +283,8 @@ static void *sbrk_wasm(size_t need) {
         g_brk = (uintptr_t)prev << 16;
         g_brk_end = g_brk + (pages << 16);
     }
-    if (g_brk + need > g_brk_end) {
-        size_t extra = ((g_brk + need - g_brk_end) + 65535u) >> 16;
+    if (need > g_brk_end - g_brk) {
+        size_t extra = ((need - (g_brk_end - g_brk)) + 65535u) >> 16;
         if (extra < 4) extra = 4;
         long prev = __builtin_wasm_memory_grow(0, extra);
         if (prev < 0) return NULL;
@@ -283,57 +303,107 @@ static void *sbrk_wasm(size_t need) {
 
 void *malloc(size_t size) {
     if (!size) size = 16;
-    size = (size + 15u) & ~(size_t)15u;
-    for (Block *b = g_heap_head; b; b = b->next) {
-        if (b->free && b->size >= size) {
-            b->free = 0;
+    if (size > ((size_t)-1) - sizeof(Block) - 16u) { errno = ENOMEM; return NULL; }
+    size_t cap = 0;
+    unsigned bidx = vmia_size_to_bucket(size, &cap);
+    if (bidx + 1 < VMIA_ALLOC_BUCKETS) {
+        Block *b = g_free_buckets[bidx];
+        if (b) {
+            g_free_buckets[bidx] = b->next;
+            b->next = NULL;
+            b->magic = VMIA_BLOCK_LIVE_MAGIC;
             return (void *)(b + 1);
         }
+    } else {
+        // Large allocations (> largest power-of-two bucket): first-fit in overflow bucket
+        Block **pp = &g_free_buckets[VMIA_ALLOC_BUCKETS - 1];
+        while (*pp) {
+            if ((*pp)->size >= cap) {
+                Block *b = *pp;
+                *pp = b->next;
+                b->next = NULL;
+                b->magic = VMIA_BLOCK_LIVE_MAGIC;
+                return (void *)(b + 1);
+            }
+            pp = &(*pp)->next;
+        }
     }
-    Block *b = (Block *)sbrk_wasm(sizeof(Block) + size);
-    if (!b) return NULL;
-    b->size = size;
-    b->free = 0;
-    b->next = g_heap_head;
-    g_heap_head = b;
+    Block *b = (Block *)sbrk_wasm(sizeof(Block) + cap);
+    if (!b) { errno = ENOMEM; return NULL; }
+    b->size = cap;
+    b->magic = VMIA_BLOCK_LIVE_MAGIC;
+    b->next = NULL;
+    b->_pad = bidx;
     return (void *)(b + 1);
 }
 
 void *calloc(size_t nmemb, size_t size) {
+    if (nmemb && size > ((size_t)-1) / nmemb) {
+        errno = ENOMEM;
+        return NULL;
+    }
     size_t total = nmemb * size;
     void *p = malloc(total);
     if (p) memset(p, 0, total);
     return p;
 }
 
+static Block *vmia_unwrap_block(void *ptr, size_t *usable_size) {
+    Block *b = ((Block *)ptr) - 1;
+    if (b->magic == VMIA_BLOCK_ALIGN_MAGIC) {
+        if (usable_size) *usable_size = b->size;
+        return b->next;
+    }
+    if (usable_size) *usable_size = b->size;
+    return b;
+}
+
 void free(void *ptr) {
     if (!ptr) return;
-    Block *b = ((Block *)ptr) - 1;
-    b->free = 1;
+    Block *b = vmia_unwrap_block(ptr, NULL);
+    if (!b || b->magic != VMIA_BLOCK_LIVE_MAGIC) return;
+    b->magic = VMIA_BLOCK_FREE_MAGIC;
+    unsigned bidx = (unsigned)b->_pad;
+    if (bidx >= VMIA_ALLOC_BUCKETS) bidx = VMIA_ALLOC_BUCKETS - 1;
+    b->next = g_free_buckets[bidx];
+    g_free_buckets[bidx] = b;
 }
 
 void *realloc(void *ptr, size_t size) {
     if (!ptr) return malloc(size);
     if (!size) { free(ptr); return NULL; }
-    Block *b = ((Block *)ptr) - 1;
-    if (b->size >= size) return ptr;
+    size_t old_size = 0;
+    Block *real = vmia_unwrap_block(ptr, &old_size);
+    if (!real) return NULL;
+    if (old_size >= size) return ptr;
     void *n = malloc(size);
     if (!n) return NULL;
-    memcpy(n, ptr, b->size);
-    b->free = 1;
+    memcpy(n, ptr, old_size);
+    free(ptr);
     return n;
 }
 
 void *aligned_alloc(size_t alignment, size_t size) {
     if (alignment <= 16) return malloc(size);
-    // Allocate extra space; note free() on over-aligned pointers is rarely needed in libc++abi fallback.
-    void *raw = malloc(size + alignment);
+    if ((alignment & (alignment - 1)) != 0) { errno = EINVAL; return NULL; }
+    if (size > ((size_t)-1) - alignment - sizeof(Block)) { errno = ENOMEM; return NULL; }
+    void *raw = malloc(size + alignment + sizeof(Block));
     if (!raw) return NULL;
-    uintptr_t p = ((uintptr_t)raw + (alignment - 1)) & ~(uintptr_t)(alignment - 1);
-    return (void *)p;
+    Block *real = ((Block *)raw) - 1;
+    uintptr_t start = (uintptr_t)raw + sizeof(Block);
+    uintptr_t aligned = (start + (alignment - 1)) & ~(uintptr_t)(alignment - 1);
+    Block *hdr = ((Block *)aligned) - 1;
+    hdr->size = size;
+    hdr->magic = VMIA_BLOCK_ALIGN_MAGIC;
+    hdr->next = real;
+    hdr->_pad = 0;
+    return (void *)aligned;
 }
 
 int posix_memalign(void **memptr, size_t alignment, size_t size) {
+    if (!memptr || alignment < sizeof(void *) || (alignment & (alignment - 1)) != 0) {
+        return EINVAL;
+    }
     void *p = aligned_alloc(alignment, size);
     if (!p) return ENOMEM;
     *memptr = p;
@@ -382,15 +452,29 @@ __attribute__((weak)) unsigned long strtoul(const char *s, char **endptr, int ba
 static void swap_bytes(unsigned char *a, unsigned char *b, size_t sz) {
     for (size_t i = 0; i < sz; ++i) { unsigned char t = a[i]; a[i] = b[i]; b[i] = t; }
 }
+// In-place non-recursive heapsort: guaranteed O(n log n) worst-case, O(1) stack.
+static void sift_down(unsigned char *arr, size_t start, size_t end, size_t size,
+                      int (*compar)(const void *, const void *)) {
+    size_t root = start;
+    while (2 * root + 1 <= end) {
+        size_t child = 2 * root + 1;
+        size_t sw = root;
+        if (compar(arr + sw * size, arr + child * size) < 0) sw = child;
+        if (child + 1 <= end && compar(arr + sw * size, arr + (child + 1) * size) < 0) sw = child + 1;
+        if (sw == root) return;
+        swap_bytes(arr + root * size, arr + sw * size, size);
+        root = sw;
+    }
+}
 void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *)) {
+    if (nmemb < 2 || size == 0) return;
     unsigned char *arr = (unsigned char *)base;
-    if (nmemb < 2) return;
-    for (size_t gap = nmemb / 2; gap > 0; gap /= 2) {
-        for (size_t i = gap; i < nmemb; ++i) {
-            for (size_t j = i; j >= gap && compar(arr + (j - gap) * size, arr + j * size) > 0; j -= gap) {
-                swap_bytes(arr + (j - gap) * size, arr + j * size, size);
-            }
-        }
+    for (size_t start = nmemb / 2; start > 0; --start) {
+        sift_down(arr, start - 1, nmemb - 1, size, compar);
+    }
+    for (size_t end = nmemb - 1; end > 0; --end) {
+        swap_bytes(arr, arr + end * size, size);
+        sift_down(arr, 0, end - 1, size, compar);
     }
 }
 
@@ -1627,53 +1711,63 @@ int getnameinfo(const struct sockaddr *addr, socklen_t addrlen,
 }
 
 // ---- POSIX fnmatch, pwd, grp, iconv, select, signal, uio, string, stdio, pthread TLS -----------
+// Iterative two-pointer glob matcher: worst-case O(n*m), zero recursion stack risk.
 static int fnmatch_impl(const char *p, const char *s, int flags) {
     int nocase = (flags & FNM_CASEFOLD) != 0;
     int path = (flags & FNM_PATHNAME) != 0;
     int noesc = (flags & FNM_NOESCAPE) != 0;
-    while (*p) {
-        char c = *p++;
-        if (c == '?') {
-            if (!*s || (path && *s == '/')) return FNM_NOMATCH;
-            ++s;
-        } else if (c == '*') {
+    const char *star_p = NULL;
+    const char *star_s = NULL;
+    while (*s) {
+        if (*p == '*') {
             while (*p == '*') ++p;
-            if (!*p) return (path && strchr(s, '/')) ? FNM_NOMATCH : 0;
-            for (; *s; ++s) {
-                if (fnmatch_impl(p, s, flags) == 0) return 0;
-                if (path && *s == '/') break;
-            }
-            return fnmatch_impl(p, s, flags);
-        } else if (c == '[') {
-            if (!*s || (path && *s == '/')) return FNM_NOMATCH;
-            int neg = (*p == '!' || *p == '^');
-            if (neg) ++p;
-            int matched = 0;
-            unsigned char sc = (unsigned char)(nocase ? tolower((unsigned char)*s) : *s);
-            while (*p && *p != ']') {
-                unsigned char c1 = (unsigned char)(nocase ? tolower((unsigned char)*p) : *p);
-                ++p;
-                if (*p == '-' && p[1] && p[1] != ']') {
-                    ++p;
-                    unsigned char c2 = (unsigned char)(nocase ? tolower((unsigned char)*p) : *p);
-                    ++p;
-                    if (sc >= c1 && sc <= c2) matched = 1;
-                } else if (sc == c1) {
-                    matched = 1;
+            star_p = p;
+            star_s = s;
+            continue;
+        }
+        if (*p == '?') {
+            if (!path || *s != '/') { ++p; ++s; continue; }
+        } else if (*p == '[') {
+            if (!path || *s != '/') {
+                const char *q = p + 1;
+                int neg = (*q == '!' || *q == '^');
+                if (neg) ++q;
+                int matched = 0;
+                unsigned char sc = (unsigned char)(nocase ? tolower((unsigned char)*s) : *s);
+                while (*q && *q != ']') {
+                    unsigned char c1 = (unsigned char)(nocase ? tolower((unsigned char)*q) : *q);
+                    ++q;
+                    if (*q == '-' && q[1] && q[1] != ']') {
+                        ++q;
+                        unsigned char c2 = (unsigned char)(nocase ? tolower((unsigned char)*q) : *q);
+                        ++q;
+                        if (sc >= c1 && sc <= c2) matched = 1;
+                    } else if (sc == c1) {
+                        matched = 1;
+                    }
+                }
+                if (*q == ']') {
+                    ++q;
+                    if (matched != neg) { p = q; ++s; continue; }
                 }
             }
-            if (*p == ']') ++p;
-            if (matched == neg) return FNM_NOMATCH;
-            ++s;
-        } else {
-            if (c == '\\' && !noesc && *p) c = *p++;
+        } else if (*p) {
+            const char *next_p = p;
+            char c = *next_p++;
+            if (c == '\\' && !noesc && *next_p) c = *next_p++;
             unsigned char pc = (unsigned char)(nocase ? tolower((unsigned char)c) : c);
             unsigned char sc = (unsigned char)(nocase ? tolower((unsigned char)*s) : *s);
-            if (!*s || pc != sc) return FNM_NOMATCH;
-            ++s;
+            if (pc == sc) { p = next_p; ++s; continue; }
         }
+        if (star_p && (!path || *star_s != '/')) {
+            p = star_p;
+            s = ++star_s;
+            continue;
+        }
+        return FNM_NOMATCH;
     }
-    return *s == '\0' ? 0 : FNM_NOMATCH;
+    while (*p == '*') ++p;
+    return *p == '\0' ? 0 : FNM_NOMATCH;
 }
 
 int fnmatch(const char *pattern, const char *string, int flags) {

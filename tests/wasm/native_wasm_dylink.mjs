@@ -325,6 +325,78 @@ int main() {
 }
 `);
 
+// 9. libc algorithmic & memory-safety stress test (O(1) malloc, aligned_alloc/free, calloc overflow, heapsort qsort, non-exponential fnmatch)
+fs.writeFileSync(path.join(srcDir, 'main_libc_stress.c'), `
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <errno.h>
+#include <fnmatch.h>
+
+static int cmp_int(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+int main(void) {
+    // 1. 20,000 live allocations + frees (would be O(n^2) with linear scan)
+    enum { N = 20000 };
+    void **ptrs = (void **)malloc(N * sizeof(void *));
+    if (!ptrs) return 1;
+    for (int i = 0; i < N; ++i) {
+        size_t sz = (size_t)(16 + (i % 7) * 24);
+        ptrs[i] = malloc(sz);
+        if (!ptrs[i]) return 2;
+        ((unsigned char *)ptrs[i])[0] = (unsigned char)(i & 0xff);
+    }
+    for (int i = 0; i < N; i += 2) free(ptrs[i]);
+    for (int i = 0; i < N; i += 2) {
+        ptrs[i] = malloc(32);
+        if (!ptrs[i]) return 3;
+    }
+    for (int i = 0; i < N; ++i) free(ptrs[i]);
+    free(ptrs);
+
+    // 2. posix_memalign(64) + realloc + free without heap corruption
+    for (int i = 0; i < 500; ++i) {
+        void *p = NULL;
+        if (posix_memalign(&p, 64, 128) != 0 || !p) return 4;
+        if (((uintptr_t)p & 63u) != 0) return 5;
+        memset(p, 0x5a, 128);
+        unsigned char *q = (unsigned char *)realloc(p, 512);
+        if (!q) return 6;
+        if (q[0] != 0x5a || q[127] != 0x5a) return 7;
+        free(q);
+    }
+
+    // 3. calloc integer overflow protection
+    errno = 0;
+    void *ov = calloc(0x10001u, 0x10000u);
+    if (ov != NULL || errno != ENOMEM) return 8;
+
+    // 4. Heapsort qsort correctness on 4096 descending elements
+    enum { QN = 4096 };
+    int *arr = (int *)malloc(QN * sizeof(int));
+    if (!arr) return 9;
+    for (int i = 0; i < QN; ++i) arr[i] = QN - i;
+    qsort(arr, QN, sizeof(int), cmp_int);
+    for (int i = 0; i < QN; ++i) {
+        if (arr[i] != i + 1) return 10;
+    }
+    free(arr);
+
+    // 5. Iterative fnmatch pathological multi-star pattern (O(n*m), no exponential blowup)
+    int fm1 = fnmatch("*a*a*a*a*a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0);
+    int fm2 = fnmatch("/lib/*.so", "/lib/libfoo.so", FNM_PATHNAME);
+    int fm3 = fnmatch("/lib/*.so", "/lib/sub/libfoo.so", FNM_PATHNAME);
+    if (fm1 != FNM_NOMATCH || fm2 != 0 || fm3 != FNM_NOMATCH) return 11;
+
+    printf("LIBC_STRESS_OK\\n");
+    return 0;
+}
+`);
+
 const libBasePath = path.join(rootDir, 'lib', 'libbase_dyn.so');
 const libMathPath = path.join(rootDir, 'lib', 'libmath_dyn.so');
 const libPluginPath = path.join(rootDir, 'lib', 'libplugin.so');
@@ -334,6 +406,7 @@ const mainDynPath = path.join(rootDir, 'bin', 'main_dyn.wasm');
 const mainStaticPath = path.join(rootDir, 'bin', 'main_static_dlopen.wasm');
 const mainRdynPath = path.join(rootDir, 'bin', 'main_rdynamic_dlopen.wasm');
 const mainCppPath = path.join(rootDir, 'bin', 'main_cpp_dyn.wasm');
+const mainStressPath = path.join(rootDir, 'bin', 'main_libc_stress.wasm');
 
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libbase_dyn.c'), '-o', libBasePath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libmath_dyn.c'), libBasePath, '-o', libMathPath], {stdio: 'inherit'});
@@ -344,6 +417,7 @@ execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'main_dyn.c'), libMathPath, '-o',
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'main_static_dlopen.c'), '-ldl', '-o', mainStaticPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'main_rdynamic_dlopen.c'), '-o', mainRdynPath], {stdio: 'inherit'});
 execFileSync(vmiaCxx, ['-O2', '-std=c++17', path.join(srcDir, 'main_cpp_dyn.cpp'), libCppPath, '-o', mainCppPath], {stdio: 'inherit'});
+execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'main_libc_stress.c'), '-o', mainStressPath], {stdio: 'inherit'});
 
 // Verify dylink.0 metadata & zero WASI imports
 for (const p of [libBasePath, libMathPath, libPluginPath, libCustomPath, libCppPath, mainDynPath, mainStaticPath, mainRdynPath, mainCppPath]) {
@@ -438,4 +512,19 @@ async function runProg(prog, extraArgs = []) {
   }
 }
 
-console.log('wasm: native wasm32 dynamic linking (transitive NEEDED, callbacks, dlopen(NULL)/LOCAL->GLOBAL/cleanup/LD_LIBRARY_PATH, static+rdynamic, C++17+EH .so, fork) ok');
+// Run 5: libc O(1) malloc, aligned_alloc/realloc/free, calloc overflow, heapsort qsort, iterative fnmatch
+{
+  const t0 = performance.now();
+  const r = await runProg('/bin/main_libc_stress.wasm');
+  const ms = performance.now() - t0;
+  if (r.status !== 0 || r.out.trim() !== 'LIBC_STRESS_OK') {
+    console.error('FAIL main_libc_stress status=', r.status, 'stdout=', r.out, 'stderr=', r.err);
+    process.exit(1);
+  }
+  if (ms > 3000) {
+    console.error(`FAIL main_libc_stress too slow (${ms.toFixed(1)} ms > 3000 ms — possible O(n^2) regression)`);
+    process.exit(1);
+  }
+}
+
+console.log('wasm: native wasm32 dynamic linking (transitive NEEDED, callbacks, dlopen(NULL)/LOCAL->GLOBAL/cleanup/LD_LIBRARY_PATH, static+rdynamic, C++17+EH .so, fork, libc O(1) stress) ok');
