@@ -75,7 +75,7 @@ int (*start)(void (*run)(void *argument), void *argument);
 
 - `ITIMER_REAL`：`SIGALRM`，`si_code` 为 `SI_KERNEL`；标准信号，已挂起时再发会合并，不必另记。
 - POSIX 定时器：`si_code` `SI_TIMER`，`si_timerid`、`si_overrun`、`si_value`。已投递未取走时再到期不再投递，只加 `overrun`（实时信号否则会排队多个，Linux 不这样）。
-- 取走信号的两处（`sys_signal.c` 的出队，`signalfd.c` 的读取）对 `SI_TIMER` 的信号调用 `kernel_timer_taken`：按 `si_timerid` 找到定时器，把当时的 `overrun` 填进 `si_overrun` 和 `last_overrun`，清零 `overrun` 和 `queued`。定时器已删或已重设（`timer_settime` 会清 `queued`），按 Linux 照样交出信号。
+- 取走信号的两处（`sys_signal.c` 的出队，`signalfd.c` 的读取）对 `SI_TIMER` 的信号调用 `kernel_timer_taken`：按 `si_timerid` 找到定时器，先把定时器线程还没看到的到期按时钟补进 `overrun`（周期定时器前进到现在之后的第一次到期，和 Linux 取走信号时 `common_hrtimer_rearm` 的 `hrtimer_forward` 一样），再把 `overrun` 填进 `si_overrun` 和 `last_overrun`，清零 `overrun` 和 `queued`。所以 `si_overrun` 只看时钟，不看定时器线程什么时候被调度到：以前全靠定时器线程每个周期醒一次去数，负载高时它醒得晚，取走时数少了（`smoke.c` 的 `posix-timer-overrun`，1 ms 的定时器等 60 ms，要求多于 10 次，在 CI 的 K 里失败过）。定时器已删或已重设（`timer_settime` 会清 `queued`），按 Linux 照样交出信号。
 
 ### 2.4 进程的生命周期
 

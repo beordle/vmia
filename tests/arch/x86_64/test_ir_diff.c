@@ -18,6 +18,8 @@
 // are not the hardware's bit for bit); F2XM1 and FYL2XP1 only in their domains (outside it the
 // result is undefined). Known difference allowed: this CPU stores an m80 as 8 bytes and then 2, so
 // across into the guard page it stores the first 8 before it faults; the IR stores all or nothing.
+// On a host with five levels of page tables, an address canonical in 57 bits but not in 48 is a
+// page fault natively and the interpreter's #GP or #SS ("Five levels of page tables" below).
 //
 // The interpreter's x87 is Intel's; on another CPU the fields the architecture leaves to the
 // vendor are not compared (FOP and FDP, FCS and FDS, reserved bytes, MXCSR_MASK; "What the x87
@@ -146,7 +148,7 @@ _Static_assert(offsetof(Regs, rflags) == 128 && offsetof(Regs, mxcsr) == 136 && 
 
 static sigjmp_buf fault_jump;
 static volatile int fault_signal, fault_code;
-static volatile uint64_t fault_rip;
+static volatile uint64_t fault_rip, fault_addr;
 
 static Regs fault_regs;
 
@@ -170,6 +172,7 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
                                   REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
     fault_signal = sig;
     fault_code = info->si_code;
+    fault_addr = (uint64_t)(uintptr_t)info->si_addr;
     fault_rip = (uint64_t)g[REG_RIP];
     for (int i = 0; i < 16; ++i) fault_regs.gpr[i] = (uint64_t)g[order[i]];
     fault_regs.rflags = (uint64_t)g[REG_EFL];
@@ -734,6 +737,7 @@ static void write_exit(unsigned char *at, void (*target)(void)) {
 typedef struct {
     Regs regs;
     int signal, code; // 0: no signal
+    uint64_t addr;    // the signal's si_addr
     uint64_t rip;
     unsigned char memory[DATA_BYTES];
 } Outcome;
@@ -758,6 +762,7 @@ static void run_native(const Regs *start, Outcome *out) {
         out->regs = fault_regs;
         out->signal = fault_signal;
         out->code = fault_code;
+        out->addr = fault_addr;
         out->rip = fault_rip;
     }
     memcpy(out->memory, data, DATA_BYTES);
@@ -893,7 +898,37 @@ static void run_ir(const Regs *start, Outcome *out, IrBlock *b, IrInterp *interp
     out->rip = s.rip;
     out->signal = kind == X86_EXIT_TRAP ? (int)s.exit_info[0] : 0;
     out->code = kind == X86_EXIT_TRAP ? (int)s.exit_info[1] : 0;
+    out->addr = kind == X86_EXIT_TRAP ? s.exit_info[2] : 0;
     memcpy(out->memory, data, DATA_BYTES);
+}
+
+// ---- Five levels of page tables -----------------------------------------------------------------
+//
+// The interpreter's addresses are canonical in 48 bits (x86_cpu_exit: outside them #GP, or #SS in
+// the stack's segment, SIGSEGV or SIGBUS with SI_KERNEL), the guest's four levels of page tables
+// (GuestAbi.task_size). Where Linux runs this CPU with five (LA57, Intel's since Ice Lake server;
+// /proc/cpuinfo says la57 then), an address is canonical in 57 bits: one that is in 57 but not in
+// 48 is a page fault of an unmapped page natively (SIGSEGV, SEGV_MAPERR, at the address), and the
+// interpreter's #GP or #SS on a host of four. Such a run is compared as the interpreter's fault,
+// everything else bit for bit, and counted. Linux maps a page below 2^56 less a page (its
+// TASK_SIZE_MAX there) only with five levels.
+static int five_levels;
+
+static int host_has_five_levels(void) {
+    void *last = (void *)(uintptr_t)((UINT64_C(1) << 56) - 2 * 4096);
+    void *at = mmap(last, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (at != MAP_FAILED) munmap(at, 4096); // a kernel without MAP_FIXED_NOREPLACE takes it as a hint
+    return at == last;
+}
+
+static int canonical_in(uint64_t addr, unsigned bits) {
+    return (uint64_t)((int64_t)(addr << (64 - bits)) >> (64 - bits)) == addr;
+}
+
+// Whether native's page fault is the interpreter's #GP or #SS of a four-level address.
+static int fault_of_five_levels(const Outcome *n, const Outcome *v) {
+    return five_levels && n->signal == SIGSEGV && n->code == SEGV_MAPERR && !canonical_in(n->addr, 48) &&
+           canonical_in(n->addr, 57) && (v->signal == SIGSEGV || v->signal == SIGBUS) && v->code == SI_KERNEL;
 }
 
 static void print_program(void) {
@@ -1141,7 +1176,9 @@ static int compare(const Insn *in, const Regs *start, const Outcome *n, const Ou
     what[0] = 0;
     size_t at = 0;
 #define DIFF(...) (bad = 1, at += (size_t)snprintf(what + at, at < sizeof what ? sizeof what - at : 0, __VA_ARGS__))
-    if (n->signal != v->signal || (n->signal && n->code != v->code)) DIFF(" signal %d/%d vs %d/%d", n->signal, n->code, v->signal, v->code);
+    if (n->signal != v->signal || (n->signal && n->code != v->code))
+        DIFF(" signal %d/%d at %#lx vs %d/%d at %#lx", n->signal, n->code, (unsigned long)n->addr, v->signal, v->code,
+             (unsigned long)v->addr);
     if (n->signal == v->signal) {
         uint32_t undefined = n->signal ? 0 : x86_lift_undefined_flags(in->bytes, &in->d);
         // A fault in the middle of REPE or REPNE CMPS or SCAS: this CPU reports the flags of
@@ -1217,6 +1254,7 @@ int main(void) {
     sigaction(SIGTRAP, &sa, NULL);
 
     host_x87_init();
+    five_levels = host_has_five_levels();
 
     // The guest's CPU is x86-64-v2, which the interpreter implements: what the policy forbids is
     // what this host may run but the guest's CPU lacks.
@@ -1252,7 +1290,7 @@ int main(void) {
     IrInterp interp;
     ir_interp_init(&interp);
     static Outcome native, ir;
-    unsigned run = 0, mismatches = 0, faults = 0;
+    unsigned run = 0, mismatches = 0, faults = 0, wider_faults = 0;
     unsigned per_spec_runs[SPEC_COUNT] = {0}, per_spec_bad[SPEC_COUNT] = {0};
     for (unsigned i = 0; i < count; ++i) {
         unsigned k = rn(SPEC_COUNT);
@@ -1332,6 +1370,15 @@ int main(void) {
         ++run;
         ++per_spec_runs[k];
         if (native.signal) ++faults;
+        if (fault_of_five_levels(&native, &ir)) {
+            if (verbose) {
+                print_program();
+                fprintf(stderr, "page fault at %#lx natively, the interpreter's signal %d/%d (four levels)\n",
+                        (unsigned long)native.addr, ir.signal, ir.code);
+            }
+            native.signal = ir.signal, native.code = ir.code, native.addr = ir.addr;
+            ++wider_faults;
+        }
         if (compare(&in, &start, &native, &ir, verbose)) {
             if (getenv("IR_DIFF_PRINT")) {
                 fprintf(stderr, "  rflags %#lx mxcsr %#x; native rip %#lx, interpreter's %#lx\n", (unsigned long)start.rflags,
@@ -1375,6 +1422,10 @@ int main(void) {
                     specs[k].reg, per_spec_bad[k], per_spec_runs[k]);
     printf("%u instructions (%u kinds) against this CPU, %u faulted natively (%u of the interpreter's on the host), %u differ\n",
            run, SPEC_COUNT, faults, abandoned, mismatches);
+    if (five_levels)
+        printf("five levels of page tables (LA57) on this host: %u page faults at addresses canonical in 57 bits but not "
+               "48 compared as the interpreter's #GP or #SS\n",
+               wider_faults);
     printf("%u transcendental x87 instructions, %u of their results within 2^-60 but not equal\n", transcendental_runs,
            transcendental_inexact);
     if (vendor_skipped)
