@@ -8,6 +8,8 @@
 #include "core/fd/fd_table.h"
 #include "core/fd/files.h"
 #include "core/linux_errno.h"
+#include "abi/darwin/wire.h"
+#include "core/task/darwin_configd.h"
 #include "core/task/darwin_devices.h"
 #include "core/task/darwin_mdns.h"
 
@@ -240,9 +242,56 @@ static void test_darwin_mdns_ipc(void) {
     guest_fd_table_close_all(&table);
 }
 
+static void test_darwin_configd(void) {
+    size_t len = 0;
+    const char *ipv4 = darwin_configd_lookup_key("State:/Network/Global/IPv4", 26, &len);
+    CHECK(ipv4 && len > 0 && strstr(ipv4, "PrimaryInterface") && strstr(ipv4, "en0"));
+    const char *dns = darwin_configd_lookup_key("State:/Network/Global/DNS\0", 26, &len);
+    CHECK(dns && len > 0 && strstr(dns, "ServerAddresses"));
+    const char *proxies = darwin_configd_lookup_key("State:/Network/Global/Proxies", 29, &len);
+    CHECK(proxies && len > 0 && strstr(proxies, "HTTPEnable"));
+    CHECK(!darwin_configd_lookup_key("State:/Network/Unknown", 22, &len));
+    CHECK_EQ(len, 0);
+
+    unsigned char buf[72];
+    size_t n = darwin_configd_open_reply(buf, 0x111, 0x222, DARWIN_SC_STATUS_OK);
+    CHECK_EQ(n, 60);
+    DarwinMachHeader hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    CHECK_EQ(hdr.id, DARWIN_CONFIGD_OPEN + 100);
+    CHECK_EQ(hdr.size, 52);
+    CHECK_EQ(hdr.local_port, 0x111);
+    CHECK(hdr.bits & 0x80000000u);
+    DarwinMachPortDescriptor pd;
+    memcpy(&pd, buf + 28, sizeof(pd));
+    CHECK_EQ(pd.name, 0x222);
+    CHECK_EQ(pd.disposition, 17);
+
+    n = darwin_configd_simple_reply(buf, 0x111, DARWIN_CONFIGD_NOTIFY_SET, 0, DARWIN_SC_STATUS_OK);
+    CHECK_EQ(n, 48);
+    memcpy(&hdr, buf, sizeof(hdr));
+    CHECK_EQ(hdr.id, DARWIN_CONFIGD_NOTIFY_SET + 100);
+    CHECK_EQ(hdr.size, 40);
+
+    n = darwin_configd_ool_reply(buf, 0x111, DARWIN_CONFIGD_GET, 1, 0x70001000ULL, 128, DARWIN_SC_STATUS_OK);
+    CHECK_EQ(n, 72);
+    memcpy(&hdr, buf, sizeof(hdr));
+    CHECK_EQ(hdr.id, DARWIN_CONFIGD_GET + 100);
+    CHECK_EQ(hdr.size, 64);
+    DarwinMachOolDescriptor ool;
+    memcpy(&ool, buf + 28, sizeof(ool));
+    CHECK_EQ(ool.address, 0x70001000ULL);
+    CHECK_EQ(ool.size, 128);
+    CHECK_EQ(ool.type, 1);
+    uint32_t data_cnt = 0;
+    memcpy(&data_cnt, buf + 52, sizeof(data_cnt));
+    CHECK_EQ(data_cnt, 128);
+}
+
 int main(void) {
     test_guarded_fd_and_replace();
     test_darwin_iflist();
     test_darwin_mdns_ipc();
+    test_darwin_configd();
     return check_result();
 }

@@ -439,4 +439,67 @@ echo "$KC_OUT" | grep -q '^KEYCHAIN_CERTS_OK '
 echo "$KC_OUT" | grep -q '^KEYCHAIN_SECRET=vmia-secret$'
 echo "  [PASS] Isolated Keychain (XPC listener, guest trustd + securityd, SecItemCopyMatching, generic password)"
 
+# ---------------------------------------------------------------------------
+# 5. Built-in SCDynamicStore (com.apple.SystemConfiguration.configd)
+# ---------------------------------------------------------------------------
+echo "[5/5] Built-in SCDynamicStore (com.apple.SystemConfiguration.configd)..."
+cat > "$WORK/test_sc.m" << 'EOF'
+#import <Foundation/Foundation.h>
+#import <SystemConfiguration/SystemConfiguration.h>
+#include <stdio.h>
+
+static void sc_cb(SCDynamicStoreRef store, CFArrayRef keys, void *info) {
+    (void)store; (void)keys; (void)info;
+}
+
+int main(void) {
+    @autoreleasepool {
+        SCDynamicStoreContext ctx = {0};
+        SCDynamicStoreRef s = SCDynamicStoreCreate(NULL, CFSTR("vmia-compat"), sc_cb, &ctx);
+        if (!s || SCError() != 0) {
+            fprintf(stderr, "SCDynamicStoreCreate failed: s=%p err=%d\n", s, SCError());
+            return 1;
+        }
+        NSDictionary *ipv4 = (__bridge_transfer NSDictionary *)SCDynamicStoreCopyValue(s, CFSTR("State:/Network/Global/IPv4"));
+        if (!ipv4 || ![ipv4[@"PrimaryInterface"] isEqualToString:@"en0"]) {
+            fprintf(stderr, "IPv4 missing or invalid: %s\n", ipv4 ? ipv4.description.UTF8String : "(null)");
+            return 2;
+        }
+        NSDictionary *dns = (__bridge_transfer NSDictionary *)SCDynamicStoreCopyValue(s, CFSTR("State:/Network/Global/DNS"));
+        if (!dns || ![dns[@"ServerAddresses"] isKindOfClass:[NSArray class]]) {
+            fprintf(stderr, "DNS missing or invalid\n");
+            return 3;
+        }
+        CFDictionaryRef proxies = SCDynamicStoreCopyProxies(s);
+        if (!proxies) {
+            fprintf(stderr, "SCDynamicStoreCopyProxies failed\n");
+            return 4;
+        }
+        CFRelease(proxies);
+        NSArray *keys = @[@"State:/Network/Global/IPv4", @"State:/Network/Global/DNS"];
+        if (!SCDynamicStoreSetNotificationKeys(s, (__bridge CFArrayRef)keys, NULL)) {
+            fprintf(stderr, "SCDynamicStoreSetNotificationKeys failed: %d\n", SCError());
+            return 5;
+        }
+        dispatch_queue_t q = dispatch_queue_create("vmia.sc", DISPATCH_QUEUE_SERIAL);
+        if (!SCDynamicStoreSetDispatchQueue(s, q)) {
+            fprintf(stderr, "SCDynamicStoreSetDispatchQueue failed: %d\n", SCError());
+            return 6;
+        }
+        SCDynamicStoreSetDispatchQueue(s, NULL);
+        CFRelease(s);
+        printf("SCDYNAMICSTORE_OK\n");
+    }
+    return 0;
+}
+EOF
+clang -O2 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework SystemConfiguration \
+    "$WORK/test_sc.m" -o "$WORK/bin/test_sc"
+
+SC_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    "$WORK/bin/test_sc")"
+echo "$SC_OUT" | grep -q '^SCDYNAMICSTORE_OK$'
+echo "  [PASS] Built-in SCDynamicStore (Create, CopyValue IPv4/DNS, CopyProxies, SetNotificationKeys/DispatchQueue)"
+
 echo "ALL_DARWIN_COMPAT_OK"

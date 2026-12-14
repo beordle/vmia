@@ -437,6 +437,7 @@ abi/darwin/iokit.c
 abi/darwin/macho.c
 abi/darwin/cache.c
 core/gpu/gpu.c
+core/task/darwin_configd.c
 core/task/darwin_devices.c
 core/task/darwin_mdns.c
 core/task/darwin_program.c

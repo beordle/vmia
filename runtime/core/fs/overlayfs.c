@@ -1814,6 +1814,93 @@ static int overlay_utimens(void *instance, KernelFsNode node, const char *path, 
     return change_path(instance, node, path, &(Change){.kind = 2, .times = times});
 }
 
+static int layer_entry(KernelOverlayFs *fs, Where *at, const Found *found, KernelFsNode *dir, const char **name) {
+    if (!found->self) {
+        *dir = at->dir.layers[found->layer];
+        *name = at->name;
+        return 0;
+    }
+    View self;
+    int error = view_load(fs, found->self, &self);
+    *dir = self.layers[found->layer];
+    *name = "";
+    return error;
+}
+
+static int64_t overlay_getxattr(void *instance, KernelFsNode node, const char *path, int nofollow,
+                                const char *attr, void *out, size_t cap) {
+    (void)nofollow;
+    KernelOverlayFs *fs = instance;
+    Where at;
+    Found found;
+    int error = resolve_existing(fs, node, path, 0, &at, &found);
+    if (error) return error;
+    const KernelFsLayer *layer = layer_of(fs, (unsigned)found.layer);
+    KernelFsNode dir;
+    const char *name;
+    int64_t result = !layer->ops->getxattr ? -LINUX_EOPNOTSUPP
+                     : (error = layer_entry(fs, &at, &found, &dir, &name)) ? error
+                     : layer->ops->getxattr(layer->fs, dir, name, 1, attr, out, cap);
+    done(fs, &at, &found);
+    return result;
+}
+
+static int64_t overlay_listxattr(void *instance, KernelFsNode node, const char *path, int nofollow,
+                                 char *out, size_t cap) {
+    (void)nofollow;
+    KernelOverlayFs *fs = instance;
+    Where at;
+    Found found;
+    int error = resolve_existing(fs, node, path, 0, &at, &found);
+    if (error) return error;
+    const KernelFsLayer *layer = layer_of(fs, (unsigned)found.layer);
+    KernelFsNode dir;
+    const char *name;
+    int64_t result = !layer->ops->listxattr ? -LINUX_EOPNOTSUPP
+                     : (error = layer_entry(fs, &at, &found, &dir, &name)) ? error
+                     : layer->ops->listxattr(layer->fs, dir, name, 1, out, cap);
+    done(fs, &at, &found);
+    return result;
+}
+
+static int overlay_setxattr(void *instance, KernelFsNode node, const char *path, int nofollow,
+                            const char *attr, const void *value, size_t size, int flags) {
+    (void)nofollow;
+    KernelOverlayFs *fs = instance;
+    const KernelFsLayer *layer = upper(fs);
+    if (!layer->ops->setxattr) return -LINUX_EOPNOTSUPP;
+    Where at;
+    Found found;
+    int error = resolve_existing(fs, node, path, 0, &at, &found);
+    if (error) return error;
+    KernelFsNode dir;
+    const char *name;
+    error = copy_up(fs, &at, &found, 0);
+    if (!error) error = upper_entry(fs, &at, &found, &dir, &name);
+    if (!error) error = layer->ops->setxattr(layer->fs, dir, name, 1, attr, value, size, flags);
+    done(fs, &at, &found);
+    return error;
+}
+
+static int overlay_removexattr(void *instance, KernelFsNode node, const char *path, int nofollow,
+                               const char *attr) {
+    (void)nofollow;
+    KernelOverlayFs *fs = instance;
+    const KernelFsLayer *layer = upper(fs);
+    if (!layer->ops->removexattr) return -LINUX_EOPNOTSUPP;
+    Where at;
+    Found found;
+    int error = resolve_existing(fs, node, path, 0, &at, &found);
+    if (error) return error;
+    KernelFsNode dir;
+    const char *name;
+    error = copy_up(fs, &at, &found, 0);
+    if (!error) error = upper_entry(fs, &at, &found, &dir, &name);
+    if (!error) error = layer->ops->removexattr(layer->fs, dir, name, 1, attr);
+    done(fs, &at, &found);
+    return error;
+}
+
 static int overlay_set_dir_attribute(void *instance, KernelFsNode node, unsigned attribute, uint32_t value) {
     KernelOverlayFs *fs = instance;
     const KernelFsLayer *layer = upper(fs);
@@ -1928,6 +2015,10 @@ const KernelFsOps kernel_overlayfs_ops = {
     .chmod = overlay_chmod,
     .chown = overlay_chown,
     .utimens = overlay_utimens,
+    .getxattr = overlay_getxattr,
+    .setxattr = overlay_setxattr,
+    .listxattr = overlay_listxattr,
+    .removexattr = overlay_removexattr,
     .set_dir_attribute = overlay_set_dir_attribute,
     .describe = overlay_describe,
     .node_of = overlay_node_of,

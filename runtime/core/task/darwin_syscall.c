@@ -5,6 +5,7 @@
 #include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
 #include "core/audio/dsp.h"
+#include "core/task/darwin_configd.h"
 #include "core/task/darwin_devices.h"
 #include "core/task/darwin_mdns.h"
 #include "core/task/darwin_surface.h"
@@ -6026,6 +6027,115 @@ static void darwin_finish_import(DarwinPort *port, const DarwinHost *darwin, int
     }
 }
 
+static int64_t darwin_mach_unmap(KernelTask *task, uint64_t start, uint64_t size);
+
+static uint32_t darwin_configd_port(DarwinAbiState *state) {
+    uint32_t name = darwin_receive_port(state, 0, 0, 0);
+    DarwinPort *port = darwin_port(state, name);
+    if (!port) return 0;
+    port->kind = DARWIN_PORT_CONFIGD;
+    port->send_refs = 1;
+    return name;
+}
+
+static int darwin_configd_map_ool(KernelTask *task, const char *data, size_t len, uint64_t *out_addr) {
+    *out_addr = 0;
+    if (!data || !len) return 0;
+    const GuestMemory *memory = task->process->memory;
+    uint64_t size = ((uint64_t)len + memory->page_size - 1) & ~(uint64_t)(memory->page_size - 1);
+    GuestSyscall map = {.number = 222, .args = {0, size, DARWIN_PROT_DEFAULT,
+                                               2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+    int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
+    if (mapped < 0) return DARWIN_KERN_NO_SPACE;
+    if (guest_copy_out(memory, (uint64_t)mapped, data, len)) {
+        darwin_mach_unmap(task, (uint64_t)mapped, size);
+        return DARWIN_KERN_INVALID_ADDRESS;
+    }
+    *out_addr = (uint64_t)mapped;
+    return 0;
+}
+
+static int darwin_configd_rpc(KernelTask *task, uint64_t send_address, uint64_t receive_address,
+                              uint32_t local, uint32_t id, uint32_t sent, uint32_t capacity) {
+    const GuestMemory *memory = task->process->memory;
+    DarwinAbiState *state = &task->process->darwin;
+    unsigned char reply_buf[72];
+    size_t reply_size = 0;
+
+    if (id == DARWIN_CONFIGD_OPEN) {
+        uint32_t session = darwin_configd_port(state);
+        if (!session) return DARWIN_KERN_NO_SPACE;
+        reply_size = darwin_configd_open_reply(reply_buf, local, session, DARWIN_SC_STATUS_OK);
+        if (capacity < reply_size || guest_copy_out(memory, receive_address, reply_buf, reply_size)) {
+            DarwinPort *sp = darwin_port(state, session);
+            if (sp) *sp = (DarwinPort){0};
+            return capacity < reply_size ? MACH_RECEIVE_TOO_LARGE : MACH_RECEIVE_INVALID_DATA;
+        }
+        return DARWIN_KERN_SUCCESS;
+    }
+
+    if (id == DARWIN_CONFIGD_GET || id == DARWIN_CONFIGD_LIST ||
+        id == DARWIN_CONFIGD_GET_M || id == DARWIN_CONFIGD_NOTIFY_CHANGES) {
+        const char *val = NULL;
+        size_t val_len = 0;
+        int32_t sc_status = DARWIN_SC_STATUS_OK;
+        int with_instance = (id == DARWIN_CONFIGD_GET);
+
+        if (id == DARWIN_CONFIGD_GET) {
+            sc_status = DARWIN_SC_STATUS_NO_KEY;
+            if (sent >= sizeof(DarwinMachHeader) + 4 + sizeof(DarwinMachOolDescriptor)) {
+                unsigned char req_head[sizeof(DarwinMachHeader) + 4 + sizeof(DarwinMachOolDescriptor)];
+                if (!guest_copy_in(memory, send_address, req_head, sizeof(req_head))) {
+                    uint32_t dcount = 0;
+                    memcpy(&dcount, req_head + sizeof(DarwinMachHeader), sizeof(dcount));
+                    DarwinMachOolDescriptor ool;
+                    memcpy(&ool, req_head + sizeof(DarwinMachHeader) + 4, sizeof(ool));
+                    if (dcount >= 1 && ool.type == 1 && ool.size > 0 && ool.size <= 512) {
+                        char key[512];
+                        if (!guest_copy_in(memory, ool.address, key, ool.size)) {
+                            val = darwin_configd_lookup_key(key, ool.size, &val_len);
+                            if (val) sc_status = DARWIN_SC_STATUS_OK;
+                        }
+                    }
+                }
+            }
+        } else if (id == DARWIN_CONFIGD_GET_M) {
+            val = darwin_configd_empty_dict_plist(&val_len);
+        } else {
+            val = darwin_configd_empty_array_plist(&val_len);
+        }
+
+        uint64_t mapped = 0;
+        if (val && val_len) {
+            int merr = darwin_configd_map_ool(task, val, val_len, &mapped);
+            if (merr) return merr;
+        }
+        reply_size = darwin_configd_ool_reply(reply_buf, local, (int32_t)id, with_instance,
+                                              mapped, (uint32_t)val_len, sc_status);
+        if (capacity < reply_size || guest_copy_out(memory, receive_address, reply_buf, reply_size)) {
+            if (mapped) {
+                uint64_t msize = ((uint64_t)val_len + memory->page_size - 1) &
+                                 ~(uint64_t)(memory->page_size - 1);
+                darwin_mach_unmap(task, mapped, msize);
+            }
+            return capacity < reply_size ? MACH_RECEIVE_TOO_LARGE : MACH_RECEIVE_INVALID_DATA;
+        }
+        return DARWIN_KERN_SUCCESS;
+    }
+
+    int with_instance = (id == DARWIN_CONFIGD_ADD || id == DARWIN_CONFIGD_SET || id == DARWIN_CONFIGD_ADD_S);
+    if (with_instance || id == DARWIN_CONFIGD_REMOVE || id == DARWIN_CONFIGD_SET_M ||
+        id == DARWIN_CONFIGD_NOTIFY_ADD || id == DARWIN_CONFIGD_NOTIFY_REMOVE ||
+        id == DARWIN_CONFIGD_NOTIFY_VIA_PORT || id == DARWIN_CONFIGD_NOTIFY_CANCEL ||
+        id == DARWIN_CONFIGD_NOTIFY_SET || id == DARWIN_CONFIGD_NOTIFY_VIA_FD) {
+        reply_size = darwin_configd_simple_reply(reply_buf, local, (int32_t)id, with_instance, DARWIN_SC_STATUS_OK);
+        if (capacity < reply_size) return MACH_RECEIVE_TOO_LARGE;
+        if (guest_copy_out(memory, receive_address, reply_buf, reply_size)) return MACH_RECEIVE_INVALID_DATA;
+        return DARWIN_KERN_SUCCESS;
+    }
+    return DARWIN_KERN_NOT_SUPPORTED;
+}
+
 // libxpc retries a short MACH_RCV_LARGE buffer with a receive-only call. Keep
 // the inline error on the reply port so the retry can consume it exactly once.
 static int darwin_bootstrap_error(KernelTask *task, const DarwinHost *darwin, uint64_t address,
@@ -6148,6 +6258,19 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
             DarwinPort *port = darwin_port(state, right);
             --port->send_refs;
             darwin_mach_forget_unreferenced(state, port);
+            return capacity < size ? MACH_RECEIVE_TOO_LARGE : MACH_RECEIVE_INVALID_DATA;
+        }
+        ++reply->sequence;
+        return 0;
+    }
+    if (request.id == DARWIN_BOOTSTRAP_LOOKUP && !strcmp(name, "com.apple.SystemConfiguration.configd")) {
+        uint32_t right = darwin_configd_port(state);
+        if (!right) return DARWIN_KERN_NO_SPACE;
+        uint32_t version = darwin_process_version(table, task->process->pid);
+        size_t size = darwin_bootstrap_lookup_reply(message, reply->name, reply->sequence, pid, version, right, 0);
+        if (capacity < size || guest_copy_out(memory, receive_address, message, size)) {
+            DarwinPort *port = darwin_port(state, right);
+            if (port) *port = (DarwinPort){0};
             return capacity < size ? MACH_RECEIVE_TOO_LARGE : MACH_RECEIVE_INVALID_DATA;
         }
         ++reply->sequence;
@@ -10861,6 +10984,8 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
     }
     if (server && server->kind == DARWIN_PORT_SERVICE && server->send_refs && send_address == receive_address)
         return darwin_service_rpc(task, darwin, server, reply, send_address, sent, capacity, bits, options, id);
+    if (server && server->kind == DARWIN_PORT_CONFIGD && server->send_refs)
+        return darwin_configd_rpc(task, send_address, receive_address, local, id, sent, capacity);
     if (vector) return DARWIN_KERN_NOT_SUPPORTED;
     if (server && server->kind == DARWIN_PORT_IOKIT && server->send_refs)
         return darwin_iokit_rpc(task, darwin, server, args[0], local, id, sent, capacity);
