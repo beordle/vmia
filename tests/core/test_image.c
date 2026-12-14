@@ -87,6 +87,13 @@ static int drop(Instance *self, int64_t id) {
 }
 
 static KernelLocalInstance local;
+// The machine of a host program the test loads (/usr/bin/true): x86-64 or AArch64, as the host is;
+// a GuestMachine is the ELF header's e_machine.
+static GuestMachine machine_of(const KernelFileBytes *bytes) {
+    const unsigned char *data = bytes->data;
+    return bytes->size > 19 ? (GuestMachine)(data[18] | data[19] << 8) : GUEST_ANY;
+}
+
 static const char *scratch_directory;
 static Instance *instance;
 static Instance copying; // the instance as a host without a broker that holds images sees it
@@ -161,7 +168,7 @@ static Loaded load_as(const char *path, Instance *with, int change_after_read, i
         close_fd(fd);
     }
     ElfImage plan = {0};
-    const char *elf_error = elf_plan_executable(bytes.data, bytes.size, GUEST_X86_64, &plan);
+    const char *elf_error = elf_plan_executable(bytes.data, bytes.size, machine_of(&bytes), &plan);
     CHECK(elf_error == NULL);
     if (elf_error) goto release;
     uint64_t low, high;
@@ -376,7 +383,7 @@ int main(void) {
         GuestFileDescription *file = NULL;
         CHECK_EQ(kernel_files_load(&files, "/true", &bytes, &file), 0);
         ElfImage plan = {0};
-        CHECK(elf_plan_executable(bytes.data, bytes.size, GUEST_X86_64, &plan) == NULL);
+        CHECK(elf_plan_executable(bytes.data, bytes.size, machine_of(&bytes), &plan) == NULL);
         KernelImageFile image = {.bytes = &bytes, .file = file};
         KernelImageDirect found;
         CHECK_EQ(kernel_image_direct(&guest, NULL, &image, &plan, guest.page_size, &found), 0);

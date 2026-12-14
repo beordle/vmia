@@ -646,7 +646,9 @@ static void x86_xsave_leaf(const GuestCpuModel *model, uint32_t subleaf, uint32_
             if (regs[i] < X86_XSAVE_PORTABLE_BYTES) regs[i] = X86_XSAVE_PORTABLE_BYTES;
         }
     } else if (subleaf == 1) {
-        regs[0] &= (uint32_t)model->words[GUEST_CPU_X86_XSAVE];
+        // The model's, whatever the host says: a named model's host has all of it, and an engine
+        // with no host behind it (the IR's on WebAssembly) shows the same.
+        regs[0] = (uint32_t)model->words[GUEST_CPU_X86_XSAVE];
         regs[1] = regs[2] = regs[3] = 0; // no XSAVES, so no supervisor components
     } else if (subleaf >= GUEST_X86_XSTATE_COMPONENTS || !(xcr0 >> subleaf & 1)) {
         memset(regs, 0, 4 * sizeof(regs[0]));

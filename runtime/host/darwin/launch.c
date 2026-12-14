@@ -484,11 +484,25 @@ static int role_inspect_darwin(int argc, char **argv) {
     return 0;
 }
 
-// This command line's words, which hand_over gives the x86-64 vmia.
+// This command line's words as they were given, which hand_over gives the x86-64 vmia. A copy:
+// the parser cuts some words in place (cli/command.c, take_mount: "-v HOST:GUEST" becomes "HOST"),
+// so argv after parsing is no longer the command line.
 static char **command_words;
 
+static void keep_command_words(int argc, char **argv) {
+    char **words = calloc((size_t)argc + 1, sizeof(*words));
+    if (!words) return;
+    for (int i = 0; i < argc; ++i)
+        if (!(words[i] = strdup(argv[i]))) {
+            while (i--) free(words[i]);
+            free(words);
+            return;
+        }
+    command_words = words;
+}
+
 int instance_role(int argc, char **argv) {
-    command_words = argv;
+    keep_command_words(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "boot-darwin")) return role_boot_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "boot-ios")) return role_boot_ios(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "snapshot-darwin")) return role_snapshot_darwin(argc, argv);

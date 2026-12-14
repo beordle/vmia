@@ -2644,6 +2644,14 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     return 0;
 }
 
+// Whether [start, start + length) lies in the region. The offset into it is checked before the
+// length is set against what is left: a start past the region's end would make that wrap and pass.
+static int region_holds(GuestRegion region, uint64_t start, uint64_t length) {
+    if (start < region.start.value) return 0;
+    uint64_t offset = start - region.start.value;
+    return offset <= region.size && length <= region.size - offset;
+}
+
 // A later record can overlap previously installed pack bytes. Lazy fills
 // are excluded separately before the pager is armed.
 static void forget_origin(KernelSnapshotRestore *restore, uint64_t start, uint64_t size) {
@@ -2686,7 +2694,7 @@ static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, ui
     // The run lies in a mapping that the snapshot restored before it.
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
-        if (start >= region.start.value && bytes <= region.size - (start - region.start.value)) {
+        if (region_holds(region, start, bytes)) {
             if (restore->lazy) {
                 uint64_t payload_offset = restore->source_base +
                     (uint64_t)((in->data + in->position) - state->stream->data);
@@ -2721,7 +2729,7 @@ static int restore_pages_compressed(KernelSnapshotRestore *restore, RestoreState
         return FAIL(restore, -LINUX_EINVAL, "the snapshot's compressed memory is damaged");
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
-        if (start >= region.start.value && raw_len <= region.size - (start - region.start.value)) {
+        if (region_holds(region, start, raw_len)) {
             if (restore->lazy) {
                 uint64_t payload_offset = restore->source_base +
                     (uint64_t)((in->data + in->position) - state->stream->data);
@@ -3462,7 +3470,7 @@ static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state,
     int found = 0;
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
-        if (start >= region.start.value && length <= region.size - (start - region.start.value)) {
+        if (region_holds(region, start, length)) {
             found = 1;
             break;
         }
@@ -3976,7 +3984,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
             int found = 0;
             for (size_t i = 0; i < state.region_count; ++i) {
                 GuestRegion region = state.regions[i];
-                if (start >= region.start.value && raw_len <= region.size - (start - region.start.value)) {
+                if (region_holds(region, start, raw_len)) {
                     int shared = (region.permissions & GUEST_SHARED) != 0;
                     uint64_t payload_off = restore->source_base + pos + 16;
                     if (!saw_hot_boundary) {
@@ -4014,7 +4022,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
             int found = 0;
             for (size_t i = 0; i < state.region_count; ++i) {
                 GuestRegion region = state.regions[i];
-                if (start >= region.start.value && bytes <= region.size - (start - region.start.value)) {
+                if (region_holds(region, start, bytes)) {
                     int shared = (region.permissions & GUEST_SHARED) != 0;
                     uint64_t payload_off = restore->source_base + pos + 8;
                     if (!saw_hot_boundary) {

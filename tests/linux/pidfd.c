@@ -488,6 +488,31 @@ static pid_t gated_thread_clone(unsigned long flags, char *stack_top, int *pidfd
                      : "rcx", "r11", "memory");
     if (result < 0) errno = (int)-result;
     return result < 0 ? -1 : (pid_t)result;
+#elif defined(__aarch64__)
+    register long x0 __asm__("x0") = (long)flags;
+    register long x1 __asm__("x1") = (long)stack_top;
+    register long x2 __asm__("x2") = (long)pidfd; // parent_tid
+    register long x3 __asm__("x3") = 0;           // tls (aarch64's clone takes it before child_tid)
+    register long x4 __asm__("x4") = 0;           // child_tid
+    register long x8 __asm__("x8") = SYS_clone;
+    register long x9 __asm__("x9") = gate;
+    __asm__ volatile("svc #0\n\t"
+                     "cbnz x0, 1f\n\t"
+                     "mov x0, x9\n\t" // read(gate, stack, 1)
+                     "sub x1, sp, #16\n\t"
+                     "mov x2, #1\n\t"
+                     "mov x8, #63\n\t"
+                     "svc #0\n\t"
+                     "mov x0, #0\n\t" // exit(0): this thread alone
+                     "mov x8, #93\n\t"
+                     "svc #0\n\t"
+                     "1:"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8), "r"(x9)
+                     : "memory");
+    long result = x0;
+    if (result < 0) errno = (int)-result;
+    return result < 0 ? -1 : (pid_t)result;
 #else
     (void)flags, (void)stack_top, (void)pidfd, (void)gate;
     errno = ENOSYS;

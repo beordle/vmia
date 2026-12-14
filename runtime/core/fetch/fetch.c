@@ -500,32 +500,6 @@ static int range_sink_write(void *context, const void *data, size_t size) {
     return 0;
 }
 
-// Parses "bytes START-END/TOTAL" from Content-Range. Returns 1 on match.
-static int parse_content_range(const char *value, uint64_t *start_out, uint64_t *end_out, uint64_t *total_out) {
-    if (!value) return 0;
-    const char *p = value;
-    while (*p == ' ' || *p == '\t') ++p;
-    if (strncmp(p, "bytes ", 6) != 0) return 0;
-    p += 6;
-    while (*p == ' ' || *p == '\t') ++p;
-    char *after = NULL;
-    unsigned long long s = strtoull(p, &after, 10);
-    if (!after || after == p || *after != '-') return 0;
-    p = after + 1;
-    unsigned long long e = strtoull(p, &after, 10);
-    if (!after || after == p || *after != '/') return 0;
-    p = after + 1;
-    unsigned long long t = 0;
-    if (*p != '*') {
-        t = strtoull(p, &after, 10);
-        if (!after || after == p) return 0;
-    }
-    *start_out = (uint64_t)s;
-    *end_out = (uint64_t)e;
-    *total_out = (uint64_t)t;
-    return 1;
-}
-
 static int send_all_plain(FetchSocket *sock, const void *data, size_t size, char *why, size_t why_cap) {
     const unsigned char *p = (const unsigned char *)data;
     size_t sent = 0;
@@ -641,7 +615,7 @@ static int range_once(TlsClient *client, const FetchSettings *settings, const Ur
     if (status == 206) {
         const char *cr = http_reader_field(exchange.reader, "Content-Range");
         uint64_t r_start = 0, r_end = 0, r_total = 0;
-        if (!parse_content_range(cr, &r_start, &r_end, &r_total) ||
+        if (!http_parse_content_range(cr, &r_start, &r_end, &r_total) ||
             r_start != req->offset || r_end != end_byte || body->written != req->length) {
             fail(message, capacity, "%s: unexpected Content-Range (%s) or body length (%zu)",
                  url->host, cr ? cr : "missing", body->written);
@@ -970,7 +944,7 @@ int fetch_range_session_read(FetchRangeSession *s, const FetchRangeRequest *req,
             if (status == 206) {
                 const char *cr = http_reader_field(reader, "Content-Range");
                 uint64_t r_start = 0, r_end = 0, r_total = 0;
-                if (!parse_content_range(cr, &r_start, &r_end, &r_total) ||
+                if (!http_parse_content_range(cr, &r_start, &r_end, &r_total) ||
                     r_start != req->offset || r_end != end_byte || body.written != req->length) {
                     fail(message, capacity, "%s: unexpected Content-Range (%s) or body length (%zu)",
                          s->url.host, cr ? cr : "missing", body.written);
