@@ -14,6 +14,11 @@
 # runs them there (the AArch64 translator's guests natively, the Linux AArch64 worker's guests) and
 # V (vmia.wasm in an AArch64 Node). Those jobs do not gate yet (the arm64 job, below).
 #
+# GitHub's free plan runs at most 20 hosted jobs at once for the whole repository, so the short
+# letters share a job (one setup, one build of the tools, their checks at once in one
+# check_build.sh), and a newer push to a pull request cancels its older run: 11 jobs a pull request,
+# none of them slower than the slowest shard of L (53-merge-queue.md, section 6.1).
+#
 # Once a day (schedule) the same on a wider spread: ubuntu-22.04 and ubuntu-24.04 as well as
 # ubuntu-24.04-arm. A failure there makes that run red; it gates nothing. In a private copy of the
 # repository this workflow does nothing.
@@ -31,16 +36,24 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the run of its older head. Pushes to main share one group
+# that is never cancelled in progress: one runs, and of those waiting only the newest stays pending
+# (GitHub drops an older pending run of a group). Every commit reached main through a pull request
+# whose checks passed, so a burst of merges is checked once at its newest commit, not once per merge.
+# Every other run (a queue candidate, the daily run) has a group of its own, its run's id.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # One job per check letter, and check L in shards (LINUX_TEST_SHARD, tests/linux/shard.sh), all at
-  # once: each builds what its check needs and runs its part (.github/actions/hosted-check). E, X and
+  # The letters in four jobs and check L in four shards (LINUX_TEST_SHARD, tests/linux/shard.sh), all
+  # at once: each builds what its checks need and runs them (.github/actions/hosted-check). E, X and
   # L depend on the machine; A (layout, workflows, environment variables), the builds for every host
   # (B, C, D, G, W) and R do not, but they are quick, and a pull request from a fork gets no other
-  # run of them before the queue. The daily run has two Ubuntu releases.
+  # run of them before the queue. The short letters share a job, so that each job amortises its
+  # setup: A B C D E R (about a minute each alone) in one, the macOS links and the Windows host
+  # layer's tests (G, W: about three minutes each) in another. X and the shards of L, the long ones,
+  # have a job each. The daily run has two Ubuntu releases.
   hosted:
     name: ${{ matrix.check }} (${{ matrix.runner }})
     if: ${{ !github.event.repository.private }}
@@ -48,7 +61,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-22.04","ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
-        check: ['A', 'B', 'C', 'D', 'G', 'W', 'R', 'E', 'X', 'L 1/4', 'L 2/4', 'L 3/4', 'L 4/4']
+        check: ['A,B,C,D,E,R', 'G,W', 'X', 'L 1/4', 'L 2/4', 'L 3/4', 'L 4/4']
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -64,16 +77,17 @@ jobs:
 
   # Linux ARM64, a machine the project has no other: E, X and L as check_build.sh runs them on an
   # AArch64 host (X: the AArch64 translator's tests, its guests natively, and its IR against the CPU;
-  # L: the Linux AArch64 worker's guests, tests/linux/aarch64.sh) and V (vmia.wasm in Node on
-  # AArch64). Not in `linux` until these jobs have been green (runtime/refactor/53-merge-queue.md,
-  # section 6.3): a failure is this job's, red, and gates nothing yet.
+  # L: the Linux AArch64 worker's guests, tests/linux/aarch64.sh), in one job (about two minutes
+  # each alone), and V (vmia.wasm in Node on AArch64, six minutes) in another. Not in `linux` until
+  # these jobs have been green (runtime/refactor/53-merge-queue.md, section 6.3): a failure is this
+  # job's, red, and gates nothing yet.
   arm64:
     name: ${{ matrix.check }} (ubuntu-24.04-arm)
     if: ${{ !github.event.repository.private }}
     strategy:
       fail-fast: false
       matrix:
-        check: ['E', 'X', 'L', 'V']
+        check: ['E,X,L', 'V']
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
