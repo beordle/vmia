@@ -30,6 +30,13 @@ typedef uint16_t sa_family_t;
 
 #define SOL_SOCKET     1
 #define SCM_RIGHTS     1
+#define SO_PEERCRED    17
+
+struct ucred {
+    pid_t pid;
+    uid_t uid;
+    gid_t gid;
+};
 
 #define MSG_DONTWAIT     0x40
 #define MSG_NOSIGNAL     0x4000
@@ -81,6 +88,8 @@ static inline struct cmsghdr *__vmia_cmsg_nxthdr(struct msghdr *mhdr, struct cms
 
 int socket(int domain, int type, int protocol);
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen);
 ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags);
 ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags);
 

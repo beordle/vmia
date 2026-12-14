@@ -25,6 +25,7 @@
 #include "include/sys/un.h"
 #include "include/sys/mman.h"
 #include "include/sys/ioctl.h"
+#include "include/sys/epoll.h"
 #include "include/poll.h"
 
 __attribute__((import_module("vmia"), import_name("syscall")))
@@ -33,6 +34,9 @@ extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int6
 // Linux asm-generic / aarch64 syscall numbers (shared with VMIA core/ via GUEST_AARCH64).
 enum {
     NR_GETCWD = 17,
+    NR_EPOLL_CREATE1 = 20,
+    NR_EPOLL_CTL = 21,
+    NR_EPOLL_PWAIT = 22,
     NR_DUP = 23,
     NR_DUP3 = 24,
     NR_FCNTL = 25,
@@ -456,6 +460,11 @@ void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...
     void *p = realloc(old_address, new_size);
     return p ? p : MAP_FAILED;
 }
+int msync(void *addr, size_t length, int flags) {
+    (void)addr; (void)length; (void)flags;
+    vmia_flush_shm_maps();
+    return 0;
+}
 
 // ---- Sockets (AF_UNIX / Wayland SCM_RIGHTS) & poll ----------------------------------------------
 typedef struct {
@@ -481,6 +490,12 @@ int socket(int domain, int type, int protocol) {
 
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     return (int)sys_ret(vmia_syscall(NR_CONNECT, sockfd, (int64_t)(uintptr_t)addr, addrlen, 0, 0, 0));
+}
+int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
+    return (int)sys_ret(vmia_syscall(202, sockfd, (int64_t)(uintptr_t)addr, (int64_t)(uintptr_t)addrlen, 0, 0, 0));
+}
+int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen) {
+    return (int)sys_ret(vmia_syscall(209, sockfd, level, optname, (int64_t)(uintptr_t)optval, (int64_t)(uintptr_t)optlen, 0));
 }
 
 ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
@@ -547,6 +562,41 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
     }
     return (int)sys_ret(vmia_syscall(NR_PPOLL, (int64_t)(uintptr_t)fds, (int64_t)nfds,
                                      (int64_t)(uintptr_t)tsp, 0, 0, 0));
+}
+int epoll_create(int size) {
+    (void)size;
+    return epoll_create1(0);
+}
+int epoll_create1(int flags) {
+    return (int)sys_ret(vmia_syscall(NR_EPOLL_CREATE1, flags, 0, 0, 0, 0, 0));
+}
+int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
+    return (int)sys_ret(vmia_syscall(NR_EPOLL_CTL, epfd, op, fd, (int64_t)(uintptr_t)event, 0, 0));
+}
+int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout) {
+    return (int)sys_ret(vmia_syscall(NR_EPOLL_PWAIT, epfd, (int64_t)(uintptr_t)events, maxevents, timeout, 0, 0));
+}
+FILE *open_memstream(char **ptr, size_t *sizeloc) {
+    if (ptr) *ptr = NULL;
+    if (sizeloc) *sizeloc = 0;
+    errno = ENOSYS;
+    return NULL;
+}
+int setenv(const char *name, const char *value, int overwrite) {
+    (void)name; (void)value; (void)overwrite;
+    return 0;
+}
+extern char **__environ;
+int unsetenv(const char *name) {
+    if (!name || !__environ) return 0;
+    size_t len = strlen(name);
+    for (size_t i = 0; __environ[i]; ++i) {
+        if (strncmp(__environ[i], name, len) == 0 && __environ[i][len] == '=') {
+            while (__environ[i]) { __environ[i] = __environ[i + 1]; ++i; }
+            break;
+        }
+    }
+    return 0;
 }
 int close(int fd) { return (int)sys_ret(vmia_syscall(NR_CLOSE, fd, 0, 0, 0, 0, 0)); }
 off_t lseek(int fd, off_t offset, int whence) {
