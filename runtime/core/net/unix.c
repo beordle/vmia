@@ -9,6 +9,7 @@
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <string.h>
 
 // The transport's records and operations (core/net/transport.h), by the names this file uses.
@@ -96,9 +97,10 @@ static KernelUnixUser *user_of(KernelUnixArea *area, uint32_t uid, int add) {
 static uint32_t name_hash(const KernelUnixName *name) {
     uint32_t hash = 2166136261u;
     if (name->kind == KERNEL_UNIX_NAME_PATH) {
-        uint64_t keys[2] = {name->device, name->inode};
-        const unsigned char *bytes = (const unsigned char *)keys;
-        for (size_t index = 0; index < sizeof(keys); ++index) hash = (hash ^ bytes[index]) * 16777619u;
+        // The keys' bytes from the lowest: what reading them in memory gives on a little-endian host.
+        const uint64_t keys[2] = {name->device, name->inode};
+        for (size_t index = 0; index < 16; ++index)
+            hash = (hash ^ (uint8_t)(keys[index / 8] >> (8 * (index % 8)))) * 16777619u;
     } else {
         for (unsigned index = 0; index < name->length; ++index) hash = (hash ^ (unsigned char)name->bytes[index]) * 16777619u;
     }
@@ -911,6 +913,7 @@ static void take_rights(Op *op, KernelUnixMessage *message, int peek, KernelUnix
                 // The hold just taken replaces the right's count.
                 KernelUnixUser *user = user_of(area, record->uid, 0);
                 if (user && user->inflight) --user->inflight;
+                assert(target); // it fits: add_hold took the hold on it
                 --target->inflight;
                 --area->endpoint_rights;
                 record->next = area->free_right;

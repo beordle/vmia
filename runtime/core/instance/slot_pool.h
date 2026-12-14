@@ -97,9 +97,12 @@ static inline uint32_t kernel_slot_pool_next_active(const KernelSlotPool *pool,
 #define KERNEL_SLOT_POOL_IS_ACTIVE(owner, field, id) \
     kernel_slot_pool_is_active(&(owner)->field, (owner)->field##_active_bits, (id))
 
+// var is the name the loop declares, which cannot be parenthesized.
+// NOLINTBEGIN(bugprone-macro-parentheses)
 #define KERNEL_SLOT_POOL_FOR_EACH(owner, field, var)                                       \
     for (uint32_t var = kernel_slot_pool_next_active(&(owner)->field, (owner)->field##_active_bits, 0); \
          var;                                                                              \
          var = kernel_slot_pool_next_active(&(owner)->field, (owner)->field##_active_bits, var))
+// NOLINTEND(bugprone-macro-parentheses)
 
 #endif

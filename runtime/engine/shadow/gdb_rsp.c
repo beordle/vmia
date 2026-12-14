@@ -443,7 +443,7 @@ static void stop_locked(void *ctx, uint64_t *pc, int signal_num, int is_swbreak,
         g_rsp.no_ack = 0;
     }
 
-    char pkt[VDEBUG_PACKET_CAP];
+    char pkt[VDEBUG_PACKET_CAP] = ""; // zeros past a packet: the analyzer does not see strncmp stop at its end
     char reply[VDEBUG_PACKET_CAP];
 
     if (was_connected) {

@@ -49,9 +49,10 @@ What is checked, and what is not:
 - The browser check (headless Chromium, Firefox and WebKit) saves a session in the page and
   restores it natively on Linux without `--root`. Restoring a page session on Windows has not
   been run yet.
-- macOS is compiled only: the release is cross-built on Linux and has not been run on a Mac yet;
-  the development suites run on an M1 Max. The macOS build runs AArch64 guests only, so it cannot
-  load the page's x86-64 sessions. It is the next host.
+- macOS is early: the release is one universal `vmia`, cross-built on Linux and tested on GitHub's
+  macOS runners (VMs), not yet on a user's own Mac. On Apple Silicon its x86-64 part runs under
+  Rosetta and restores the page's sessions; on GitHub's `macos-15` runner that has passed. Intel
+  Macs and some steps are still being fixed.
 - Windows ARM64 is compiled only. iOS has run in the Simulator, not on a device.
 
 What it is not:
