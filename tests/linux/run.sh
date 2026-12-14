@@ -1281,6 +1281,10 @@ if selected "shadow-immutable-changed"; then
         'vmia: /etc/issue changed in a layer declared immutable; refusing it (ESTALE)'
     wait "$changer" || true
 fi
+# etc/lib names /usr/lib inside the guest's root, but the host's /usr/lib outside it: what walks OUT
+# afterwards (an upload of the checks' output, a cp -r) would go down the host's tree, into
+# directories it may not read (Ubuntu's /usr/lib/ssl/private).
+rm -f "$immutable/lower/etc/lib"
 
 # Credentials (runtime/refactor/15-credentials.md). The expectations are Linux's: as root, the host
 # kernel checks them first.

@@ -49,10 +49,24 @@ jobs:
           echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/vmia-home/images/default/rootfs" >>"$GITHUB_ENV"
       - name: check_build --all-quick
         run: sh runtime/tools/check_build.sh --all-quick "$RUNNER_TEMP/checks"
+      # The checks' output holds guests' roots, whose symbolic links name paths inside the guest
+      # (absolute ones lead into the host's tree, to directories the runner cannot read), and
+      # directories a check closed. upload-artifact follows every link and fails on the first it
+      # cannot list, so the output goes into one archive first: find never follows a link, takes
+      # what it can read, and leaves out the large files (programs, images). The upload cannot
+      # change the job's result: that is the checks' step.
+      - name: Archive the checks' output
+        if: failure()
+        continue-on-error: true
+        run: |
+          cd "$RUNNER_TEMP/checks"
+          find . \( -type l -o -type f -readable -size -8M \) -print0 |
+              tar --null --no-recursion --ignore-failed-read -czf "$RUNNER_TEMP/checks.tar.gz" -T -
       - name: Logs of a failed check
         if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checks
-          path: ${{ runner.temp }}/checks
+          path: ${{ runner.temp }}/checks.tar.gz
           retention-days: 14
