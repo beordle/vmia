@@ -41,15 +41,15 @@ separate from running Linux programs. It is not part of the release, and its des
 `refactor/48-personality.md`.
 
 ```sh
-vmia boot-darwin --rootfs /path/to/macos-rootfs
+vmia boot-darwin /path/to/macos-rootfs
 ```
 
 Pass a mounted macOS root with its matching dyld cache and system files. On the validation Mac, `/` selects its installed macOS root. The launcher mounts the root read-only, creates a temporary upper layer, and loads the supplied root's original `/sbin/launchd` as PID 1 in the VMIA core. Ctrl+C stops the instance and removes its temporary layer.
 
-To reuse warm guest state (such as `securityd` MDS databases, `opendirectoryd` local nodes, and `authd` state) across boots, point `ELFRUN_ROOT_UPPER` at a persistent host directory. The launcher keeps existing files in place and leaves the directory on exit.
+To reuse warm guest state (such as `securityd` MDS databases, `opendirectoryd` local nodes, and `authd` state) across boots, pass a persistent host directory with `--upper DIR`. The launcher keeps existing files in place and leaves the directory on exit.
 
 ```sh
-ELFRUN_ROOT_UPPER=/path/to/upper vmia boot-darwin --rootfs /path/to/macos-rootfs
+vmia boot-darwin /path/to/macos-rootfs --upper /path/to/upper
 ```
 
 ### Apple Silicon translation cache trade-offs
@@ -61,23 +61,23 @@ The shadow engine's cross-process cache index ([engine/shadow/share.c](engine/sh
 | **On-disk cache persistence** | **Supported.** `share_cache` reads cached machine code as plain data into the RW alias; it does not `mmap(PROT_EXEC)` unsigned files. | **Supported.** `share_cache` reads cached machine code into each process's `MAP_JIT` pool under `pthread_jit_write_protect_np`. |
 | **Live cross-process sharing** | **Supported.** All workers in an instance share one set of physical code pages with zero copy. | **Not supported.** `MAP_JIT` pages are private to each worker process; reuse across processes happens via disk cache on launch. |
 | **Memory footprint** | **Low** (1 physical copy shared across all guest daemons). | **Higher** (1 private copy per worker process). |
-| **W^X security** | **Weaker.** Keeps a live host RW alias to executable pages (isolated from the guest by `ELFRUN_WINDOW`, but a broader host attack surface). | **Stronger.** Hardware APRR enforces W^X per thread with no persistent RW alias. |
+| **W^X security** | **Weaker.** Keeps a live host RW alias to executable pages (isolated from the guest, but a broader host attack surface). | **Stronger.** Hardware APRR enforces W^X per thread with no persistent RW alias. |
 | **Distribution & signing** | Works with local ad-hoc signing. Hardened Runtime / Developer ID notarization requires `com.apple.security.cs.allow-unsigned-executable-memory`; disallowed on the Mac App Store and iOS. | Requires only `com.apple.security.cs.allow-jit`, which is standard for Hardened Runtime and Developer ID notarization. |
 
 In short, Route A optimizes multi-daemon memory footprint and live cross-process reuse at the expense of hardware W^X and stricter distribution entitlements, whereas Route B keeps Apple's standard `allow-jit` security model at the expense of per-process code duplication. Both routes support on-disk translation caching without external compilers or shell hooks.
 
-Select the mode at runtime with `ELFRUN_SHADOW_SHARE` (`auto` / `1` default: try Route A, automatically fall back to Route B via `csops` if Hardened Runtime lacks `allow-unsigned-executable-memory`; `dual` to force Route A; `jit` to force Route B; `0` to disable) and enable on-disk persistence with `ELFRUN_CACHE_DIR=/path/to/cache`. To sign the local worker bundle with `allow-unsigned-executable-memory` for Route A, build with `ELFRUN_BUILD_SHARED_CODE=1 sh runtime/build.sh BUILD_DIR`.
+Select the mode at runtime with `--debug shadow-share=auto|dual|jit|off` (`auto`, the default: try Route A, automatically fall back to Route B via `csops` if Hardened Runtime lacks `allow-unsigned-executable-memory`; `dual` forces Route A; `jit` forces Route B; `off` disables sharing) and enable on-disk persistence with `ELFRUN_CACHE_DIR=/path/to/cache`. To sign the local worker bundle with `allow-unsigned-executable-memory` for Route A, build with `ELFRUN_BUILD_SHARED_CODE=1 sh runtime/build.sh BUILD_DIR`.
 
 To view the virtual display, start the instance with a control socket. Run the viewer in another terminal.
 
 ```sh
-vmia boot-darwin --rootfs /path/to/macos-rootfs --instance /path/to/control.sock
+vmia boot-darwin /path/to/macos-rootfs --control /path/to/control.sock
 vmia display /path/to/control.sock
 ```
 
 The host window appears after the first guest frame. Closing it disconnects the viewer. Use `vmia stop-darwin /path/to/control.sock` to shut down the instance.
 
-Use `ELFRUN_TRACE=1` to trace guest system calls and child program loads. On the installed macOS root, `com.apple.nfsconf` ran the original `/sbin/mount_nfs configupdate` and exited successfully. The original `syslogd` activated `com.apple.system.logger`. The original `dirhelper` daemon registers with guest `launchd` after setting up activity tracking in the VMIA process table.
+`ELFRUN_TRACE=1` traces the Darwin guest's system calls and child program loads (a Linux guest uses `vmia run --trace`). On the installed macOS root, `com.apple.nfsconf` ran the original `/sbin/mount_nfs configupdate` and exited successfully. The original `syslogd` activated `com.apple.system.logger`. The original `dirhelper` daemon registers with guest `launchd` after setting up activity tracking in the VMIA process table.
 
 On macOS build `25A362` the boot smoke test checks that the original Mach-O `launchd` starts as guest PID 1 and launches `com.apple.xpc.smd` from the same root.
 
