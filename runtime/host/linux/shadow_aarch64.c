@@ -3,6 +3,7 @@
 
 #include "engine.h"
 #include "snapshot_lazy.h"
+#include "syscall_filter.h"
 
 #include "abi/aarch64/context.h"
 #include "arch/aarch64/insn_isa.h"
@@ -240,7 +241,7 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     struct sigaction def = {.sa_handler = SIG_DFL};
     sigemptyset(&def.sa_mask);
     sigaction(signal, &def, NULL);
-    raise(signal);
+    linux_signal_self(signal); // not raise(): tkill is on neither filter (syscall_filter.h)
 }
 
 // ---- Syscall entry from translated AArch64 code -------------------------------------------------

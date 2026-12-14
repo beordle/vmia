@@ -537,8 +537,10 @@ static void ppolled(void) {
 
 // A FIFO's blocking open waits for the other end; one that opens and closes at once still ends it.
 // In /dev/shm the FIFO is the instance's (the guest's tmpfs); in /tmp under --root / it is a host
-// directory's, opened by its whole path (core/fd/sys_file.c, resolve_again).
-static char fifo_path[64];
+// directory's, opened by its whole path (core/fd/sys_file.c, resolve_again). The FIFO is in a
+// directory of its own: every instance's first process is pid 1, so a name made from the pid would
+// be the same FIFO in /tmp for every run of the test at once on the host.
+static char fifo_path[96];
 
 static void *open_writer(void *arg) {
     (void)arg;
@@ -548,11 +550,33 @@ static void *open_writer(void *arg) {
     return NULL;
 }
 
+// Sends SIGALRM to `target` every 100 us until `stop`.
+typedef struct {
+    pthread_t target;
+    _Atomic int stop;
+} Storm;
+
+static void *storm_signals(void *arg) {
+    Storm *storm = arg;
+    while (!storm->stop) {
+        pthread_kill(storm->target, SIGALRM);
+        struct timespec t = {0, 100000};
+        nanosleep(&t, NULL);
+    }
+    return NULL;
+}
+
 static void fifo(const char *directory) {
-    snprintf(fifo_path, sizeof(fifo_path), "%s/park-fifo-%d", directory, (int)getpid());
-    unlink(fifo_path);
+    char own[64];
+    snprintf(own, sizeof(own), "%s/park-fifo-XXXXXX", directory);
+    if (!mkdtemp(own)) {
+        perror("mkdtemp");
+        return;
+    }
+    snprintf(fifo_path, sizeof(fifo_path), "%s/fifo", own);
     if (mkfifo(fifo_path, 0600)) {
         perror("mkfifo");
+        rmdir(own);
         return;
     }
     pthread_t thread;
@@ -571,7 +595,24 @@ static void fifo(const char *directory) {
     pthread_join(thread, NULL);
     printf("fifo %s open cut: %d %s\n", directory, fd, error ? strerror(error) : "");
     if (fd >= 0) close(fd);
+    // Again and again, with a signal every 100 us until the open returns: some come while the open
+    // is on its way to its wait, before it parks, which then ends at once with EINTR. That end of
+    // the FIFO was freed twice once (core/event/shared_pipe.c, park_partner).
+    enum { CUTS = 200 };
+    int cut = 0;
+    for (int i = 0; i < CUTS; ++i) {
+        Storm storm = {.target = pthread_self()};
+        pthread_create(&thread, NULL, storm_signals, &storm);
+        fd = open(fifo_path, i & 1 ? O_RDONLY : O_WRONLY);
+        error = fd < 0 ? errno : 0;
+        storm.stop = 1;
+        pthread_join(thread, NULL);
+        if (fd < 0 && error == EINTR) ++cut;
+        if (fd >= 0) close(fd);
+    }
+    printf("fifo %s opens cut by a stream of signals: %d of %d\n", directory, cut, CUTS);
     unlink(fifo_path);
+    rmdir(own);
 }
 
 static void epolled(void) {

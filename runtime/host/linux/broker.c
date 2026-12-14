@@ -1883,7 +1883,7 @@ static void reap_children(void) {
 static void follow_first(void) {
     if (!kernel_broker_follow(&role)) return;
     signal(SIGTSTP, SIG_DFL);
-    raise(SIGTSTP);
+    linux_signal_self(SIGTSTP); // not raise(): its tkill is not on the broker's filter
     signal(SIGTSTP, SIG_IGN);
 }
 

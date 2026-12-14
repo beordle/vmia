@@ -377,3 +377,60 @@ macOS 的 worker 由 `host/darwin/process.c` 以固定的环境启动，所以 w
   描述符交接；按第 3 节放到 `$VMIA_HOME` 之下，交接要进启动记录（worker 不能只看描述符在不在，
   见 `DARWIN_HANDOFF.md` 的 `833599b8`）。
 - `VMIA_GPU_TRACE`：虚拟 Metal 服务（`gpu_metal.m`，在 supervisor 里）的跟踪。
+
+## 9. 一套命令行，四层（2026-12）
+
+第 0 至 7 节把 Linux 和 Windows 的命令行收成了一份（`cli/command.c`，`RunSpec`，`RunHost` 加 `run_spec_check`）。本节把还在这份之外的入口也收进来，并写下以后不再分叉的规则。
+
+### 9.1 四层
+
+| 层 | 是什么 | 只有一个来源 |
+| --- | --- | --- |
+| 1. 公开语法 | 动词（`run`、`shell`、`exec`、`snapshot`、`restore`、`ps`、`stop`、`import`……）、选项、帮助文本；解析成 `RunSpec` | `cli/command.c` 的选项表和 `vmia_usage` |
+| 2. 宿主能力 | 一个宿主接受哪些设置。每个选项在每个宿主上都**认得**；不接受时只有一种报错：`vmia: SETTING is not available on this host (HOST): WHY`，退出码 125 | `RunHost`（`core/instance/run_spec.h`），检查在 `run_spec_check` |
+| 3. 嵌入层 | Node、浏览器页面这类把 `vmia.wasm` 嵌进去的程序。它们提供宿主原语（读文件、网络、终端），**不发明 vmia 的设置** | `vmia` 的命令行本身；页面的 JS API 是同一个 `RunSpec` 的 JSON 形 |
+| 4. 内部角色 | worker、fork 出的子进程、探针这些"被启动成某个角色"的入口 | 一个保留的入口（9.4），不出现在帮助里 |
+
+规则：
+
+- 一个设置要么是公开语法（第 1 层），要么是调试开关（`--debug KEY[=VALUE]`，`core/util/debug_options.h`）。宿主和嵌入层都不加自己的 vmia 设置。
+- 宿主之间的差异只出现在 `RunHost` 里。宿主代码不写"这个选项这里不行"的报错；构建期才知道的缺项（例如 Linux 交叉编译的 macOS 版没有 Cocoa、没有 Metal）也是 `RunHost` 的字段在那个构建里为假，报错仍由 `run_spec_check` 给出。
+- `vmia info`（`--json` 给机器读）打印本宿主的 `RunHost`：平台、沙箱、哪些能力有。它是能力表（49-results.md）和一致性检查（9.5）的数据来源。
+
+### 9.2 今天的偏离
+
+| 位置 | 偏离 | 去向 |
+| --- | --- | --- |
+| `embed/js/node.mjs` | 自己的一套前置选项：`--image NAME=PACK`、`--image-file`、`--snapshot`、`--snapshot-out`、`--snapshot-on-output`；还抄了一份"哪些选项带参数"的清单（`withValue`），已经漏了 `--record`、`--record-tid`、`--standby` | 9.3 |
+| `host/darwin/launch.c` 的 `unsupported()` | 构建期缺项自己报错（"not in this build"） | 成为 `RunHost` 字段，由 `run_spec_check` 报 |
+| `host/win32/launcher.c` | `--worker`、`--fork`、`--probe`、`--check-isolation`、`--detached` 和公开选项在同一层 | 9.4 |
+| Linux 的 `instance_role`（`worker/linux_x86_64.c`） | 同上，形状各异 | 9.4 |
+| Darwin 人格：`boot-darwin`、`snapshot-darwin`、`exec-darwin`、`inspect-darwin`、`trace-darwin`、`boot-ios` | 公开动词的第二套，各自手写解析 | 并进 `run`、`snapshot`、`exec`、`stop`：人格由程序格式定（或 `--personality`），见 48-personality.md；等那篇定稿再做 |
+
+### 9.3 嵌入层
+
+- `node.mjs` 接受的就是 `vmia` 的命令行：`--root FILE.pack` 时由嵌入层读这个文件（今天的 `--image`、`--image-file` 的事），`restore FILE` 时由嵌入层读快照（今天的 `--snapshot`）。
+- 只有嵌入层才有的事（用哪个模块 `--wasm`、`--sdk`；提前翻译的代码 `--aot*`；什么时候存一份快照、存到哪里），是嵌入层自己的选项：写在 `vmia` 命令之前，名字不与 `vmia` 的任何选项相同，帮助里单列一节。
+- "哪些选项带参数"不在 JavaScript 里再写一份：由 `vmia.wasm` 导出选项表（与 `cli/command.c` 同一份数据），嵌入层从它读。
+- 页面（`embed/web/`）同样经由 `vmia.mjs`，不另有一套。
+
+### 9.4 内部角色
+
+- 一个可执行文件被启动成内部角色时，第一个参数是保留字 `__vmia-internal`，后面是角色名和它的参数，例如 `vmia __vmia-internal worker HANDLE`。能用启动记录（`core/instance/worker_start.h`）的就用启动记录，不用参数。
+- 保留字不出现在帮助里；`cli/command.c` 见到它以外的未知动词照常报错。
+- 角色名在一张表里（每个宿主的入口各一张），新增角色不会和公开选项撞名。
+
+### 9.5 用检查守住
+
+- **一致性检查**：一份命令行用例表（每个选项、常见组合、错误写法），在 Linux、Windows（CI 的 Windows 真机）、Node 上逐条解析，比较三样：解析出的 `RunSpec`（`vmia --debug print-spec`，只解析不启动）、帮助文本、不接受时的报错格式。三者在三个宿主上必须相同；宿主之间唯一允许的差别是 `RunHost` 推出来的"不接受"。
+- **静态检查（A）**：`cli/` 之外出现解析选项的代码（`strcmp(argv[...], "--...")`、`process.argv` 上的选项名）就失败，内部角色的入口表除外；嵌入层的选项名与 `cli/command.c` 的选项表重名就失败。
+
+### 9.6 顺序
+
+1. 本节（设计）。
+2. `RunHost` 收下 macOS 交叉构建的缺项；`vmia info`；一致性检查和静态检查。
+3. 嵌入层：`node.mjs` 改用 `--root FILE.pack`、`restore FILE`，选项表由 `vmia.wasm` 导出；页面跟着改。
+4. 内部角色收到 `__vmia-internal` 下。
+5. Darwin 人格并进公开动词（48-personality.md 定稿之后）。
+
+首发前做 1 至 4：公开出去的命令行一开始就是一份。没有用户，不留别名。

@@ -23,6 +23,7 @@
 // sharing translations between processes; the guest's single-step (TF).
 
 #include "engine.h"
+#include "syscall_filter.h"
 #include "../../arch/x86_64/cpu_state.h"
 #include "../../arch/x86_64/lift.h"
 #include "../../arch/ir/ir_cache.h"
@@ -196,7 +197,7 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     struct sigaction action = {.sa_handler = SIG_DFL};
     sigemptyset(&action.sa_mask);
     sigaction(signal, &action, NULL);
-    raise(signal);
+    linux_signal_self(signal); // not raise(): tkill is on neither filter (syscall_filter.h)
 }
 
 // ---- Safe points and system calls ----------------------------------------------------------------

@@ -60,10 +60,3 @@ flaky  arch-aarch64:engine_threads(cortex-a57)  -- a fault in translated code wh
     signature  ^engine_threads: fault at 0x
     reproduce  ZIG=zig sh tests/arch/run.sh aarch64 /tmp/a; for i in $(seq 200); do qemu-aarch64 -cpu cortex-a57 /tmp/a/engine_threads >/dev/null || break; done
     todo       runtime/refactor/TODO.md **aarch64 `engine_threads` 偶发 fault 一次**
-
-flaky  linux:park  -- fifo("/tmp"): the interrupted O_WRONLY open of a host-backed FIFO; the worker was killed by SIGSYS (a seccomp kill), or hung there under load
-    cells      linux-x86_64
-    first      2026-12-14 dee12f1c
-    signature  Bad system call
-    reproduce  LINUX_TEST_ONLY=park VMIA_TEST_ROOTFS=/tmp/vmia-home/images/default/rootfs sh tests/linux/run.sh /tmp/l; for i in $(seq 300); do /tmp/l/vmia run --root / /tmp/l/park >/dev/null || break; done  # several in parallel, CPUs busy
-    todo       runtime/refactor/TODO.md **`park` 在主机 FIFO 上被 SIGSYS 杀掉**
