@@ -40,14 +40,14 @@ const loadBtn = document.getElementById('loadBtn');
 const loadFile = document.getElementById('loadFile');
 const hint = document.getElementById('hint');
 
-// The project's public repository, which the banner links to. Not decided yet: the one place to set.
-const REPO_URL = 'https://github.com/OWNER/vmia';
+// The project's public repository, which the banner links to: the one place to set.
+const REPO_URL = 'https://github.com/beordle/vmia';
 // The banner at the top (not on the desktop): what this is, what to try, and where the code is.
 const intro = document.getElementById('intro');
 if (intro && !new URLSearchParams(location.search).has('gui')) {
   const link = Object.assign(document.createElement('a'), {href: REPO_URL, textContent: 'GitHub', target: '_blank', rel: 'noopener'});
   intro.append('Unmodified Linux programs running in this tab: no virtual machine, nothing to install. ',
-    Object.assign(document.createElement('span'), {className: 'tip', textContent: 'Run something, then Save it: Share link or Download file. '}), link);
+    Object.assign(document.createElement('span'), {className: 'tip', textContent: 'Run something, then save it: Share link or Download file. '}), link);
   intro.hidden = false;
 }
 const say = (text, failed = false) => {

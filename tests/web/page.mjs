@@ -697,7 +697,7 @@ async function shellCases(browser, url, mode) {
       return {shown: Boolean(intro && !intro.hidden && intro.offsetHeight), text: intro?.textContent ?? '',
               link: intro?.querySelector('a')?.href ?? ''};
     });
-    if (banner.shown && /Run something, then Save/.test(banner.text) && /^https:\/\/github\.com\//.test(banner.link))
+    if (banner.shown && /Run something, then save/.test(banner.text) && /^https:\/\/github\.com\//.test(banner.link))
       ok(`banner (${banner.link})`);
     else failed('banner', JSON.stringify(banner));
     await expectOutput(page, 'printf %.3f', "printf '%.3f\\n' 3.14159", '3.142');
