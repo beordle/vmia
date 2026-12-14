@@ -29,15 +29,14 @@ static char *read_source(void) {
     snprintf(path, sizeof(path), "%.*sruntime/core/syscall.c", (int)root, self);
     FILE *file = fopen(path, "rb");
     if (!file) return NULL;
-    char *text = NULL;
-    size_t size = 0, used = 0;
-    for (;;) {
-        if (used + 4096 + 1 > size) text = realloc(text, size = 2 * size + 8192);
-        size_t got = fread(text + used, 1, 4096, file);
-        used += got;
-        if (!got) break;
+    long length = fseek(file, 0, SEEK_END) ? -1 : ftell(file);
+    char *text = length < 0 || fseek(file, 0, SEEK_SET) ? NULL : malloc((size_t)length + 1);
+    if (!text) {
+        (void)fclose(file);
+        return NULL;
     }
-    fclose(file);
+    size_t used = fread(text, 1, (size_t)length, file);
+    (void)fclose(file);
     text[used] = 0;
     return text;
 }

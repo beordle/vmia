@@ -30,6 +30,7 @@
 #include "core/snapshot/snapshot.h"
 #include "core/task/sys_cred.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -701,6 +702,7 @@ static void unlink_entry(KernelTmpFs *fs, uint32_t index) {
 
 // Moves a linked entry to `dir` as `name`.
 static void move_entry(KernelTmpFs *fs, uint32_t index, uint32_t dir, const char *name) {
+    assert(index && dir); // a linked entry, to a directory: records count from 1
     entry_remove(fs, index);
     Entry *entry = entry_at(fs, index);
     strcpy(entry->name, name);
@@ -2839,6 +2841,7 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
     lock(&view);
     int mount = find_mount(&view, "/dev/shm", 1, 0, NULL), error = mount < 0 ? mount : 0;
     KernelTmpFs *fs = error ? NULL : &instance->tmpfs_rights_views[mount];
+    assert(error || fs); // an element of the instance's views
     if (fs && !fs->store) {
         *fs = view;
         fs->mount = (uint32_t)mount;
@@ -2855,6 +2858,7 @@ int kernel_tmpfs_text_create(Instance *instance, const void *text, size_t size, 
         KernelOpened opened;
         error = node->entry ? file_new(fs, index, 0, KOPEN_RDWR, &opened) : -LINUX_ENOSPC;
         if (!error) file = opened.resource.metadata;
+        assert(error || file); // an open file is its resource's metadata
         node_unref(fs, index); // the open file owns its own reference
     }
     int64_t written = file && size ? file_pwrite_locked(file, text, size, 0) : 0;
@@ -2883,6 +2887,7 @@ int kernel_tmpfs_unlinked_create(Instance *instance, const void *bytes, size_t s
     lock(&view);
     int mount = find_mount(&view, "/dev/shm", 1, 0, NULL), error = mount < 0 ? mount : 0;
     KernelTmpFs *fs = error ? NULL : &instance->tmpfs_rights_views[mount];
+    assert(error || fs); // an element of the instance's views
     if (fs && !fs->store) {
         *fs = view;
         fs->mount = (uint32_t)mount;
@@ -2898,6 +2903,7 @@ int kernel_tmpfs_unlinked_create(Instance *instance, const void *bytes, size_t s
         KernelOpened opened;
         error = node->entry ? file_new(fs, index, 0, KOPEN_RDWR, &opened) : -LINUX_ENOSPC;
         if (!error) file = opened.resource.metadata;
+        assert(error || file); // an open file is its resource's metadata
         node_unref(fs, index);
     }
     int64_t written = file && size ? file_pwrite_locked(file, bytes, size, 0) : 0;

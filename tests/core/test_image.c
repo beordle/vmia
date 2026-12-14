@@ -234,7 +234,7 @@ static int file_pages_at(uint64_t address) {
         if (sscanf(line, "%lx-%lx %*s %*x %*s %lu", &start, &end, &inode) == 3 && address >= start && address < end)
             found = inode != 0 && !strstr(line, "/memfd:");
     }
-    if (maps) fclose(maps);
+    if (maps) (void)fclose(maps);
     return found;
 }
 
@@ -331,7 +331,7 @@ int main(void) {
     CHECK_EQ(kernel_files_load(&files, "/true", &original, NULL), 0);
     FILE *copy = fopen(host_path, "wb");
     CHECK(copy && fwrite(original.data, 1, original.size, copy) == original.size);
-    if (copy) fclose(copy);
+    CHECK(!copy || fclose(copy) == 0);
     chmod(host_path, 0755);
     kernel_file_bytes_release(&original);
     int held = holds;
@@ -372,6 +372,7 @@ int main(void) {
     Loaded copied = load_as("/tmp/true", instance, 0, 0);
     CHECK(!file_pages_at(copied.base));
     CHECK_EQ(kind_of(copied.object), KERNEL_OBJECT_IMAGE);
+    CHECK_EQ(holds, held + 1); // the broker holds the copy
     space.host = &mappings;
 
     // What a loader that maps memory itself asks (kernel_image_direct): a host file's own bytes from
@@ -465,6 +466,7 @@ int main(void) {
     before = views;
     Loaded unmapped = load_as("/pack/program", instance, 0, 0);
     CHECK(!file_pages_at(unmapped.base));
+    CHECK_EQ(views, before + 1); // the copy, mapped
     CHECK_EQ(mm_unmap(&space, unmapped.base, unmapped.span), 0);
     space.host = &mappings;
 

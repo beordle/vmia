@@ -355,7 +355,9 @@ static void put(Text *text, const void *data, size_t size) {
     if (text->size + size > text->capacity) {
         size_t capacity = text->capacity ? text->capacity : 256;
         while (capacity < text->size + size) capacity *= 2;
-        text->data = realloc(text->data, capacity);
+        char *grown = realloc(text->data, capacity);
+        if (!grown) abort();
+        text->data = grown;
         text->capacity = capacity;
     }
     memcpy(text->data + text->size, data, size);

@@ -6,6 +6,7 @@
 #include "core/host_sync.h" // the clocks
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -471,6 +472,8 @@ void kernel_wake_notify(KernelWake *wake, KernelWakePoint *point, uint32_t event
     for (int word = 0; word < KERNEL_WAKE_DOORBELLS / 64; ++word) {
         uint64_t bits = atomic_load(&point->watchers[word]);
         while (bits) {
+            // A watcher's doorbell is a process's of the instance's wake: a point has none without one.
+            assert(wake);
             int bit = __builtin_ctzll(bits);
             bits &= bits - 1;
             int index = word * 64 + bit;
