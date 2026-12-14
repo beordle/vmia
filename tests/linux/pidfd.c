@@ -105,6 +105,21 @@ static short revents(int fd, int timeout_ms) {
     return ready < 0 ? -1 : ready ? entry.revents : 0;
 }
 
+// The revents of the pidfd of a thread that is ending, once it has hung up or after about 5 seconds.
+// Linux's pidfd_poll has it readable alone (POLLIN) from exit_notify, while the thread is ending
+// (exit_state) but not yet released, and readable and hung up once release_task has unhashed it;
+// pthread_join returns earlier still, at CLONE_CHILD_CLEARTID (mm_release). So a first poll can see
+// POLLIN alone, natively, on any host: it is waited out here, not taken for the answer.
+static short revents_thread_gone(int fd) {
+    short events = revents(fd, 5000);
+    for (int i = 0; i < 5000 && events == POLLIN; ++i) {
+        usleep(1000);
+        events = revents(fd, 0);
+    }
+    errno = 0; // a stale one would read as the poll's
+    return events;
+}
+
 // The "Pid:" line of the pidfd's /proc/self/fdinfo, or -2 when it has none.
 static int fdinfo_pid(int fd) {
     char path[64], text[512];
@@ -446,7 +461,7 @@ static void test_thread(void) {
     close(task_directory);
     close(thread_gate[1]);
     pthread_join(thread, NULL);
-    check(revents(fd, 5000) == (POLLIN | POLLHUP), "thread-poll-ended", "readable and hung up once the thread ended");
+    check(revents_thread_gone(fd) == (POLLIN | POLLHUP), "thread-poll-ended", "readable and hung up once the thread ended");
     errno = 0;
     check(pidfd_send_signal(fd, 0, NULL, 0) < 0 && errno == ESRCH, "thread-signal-gone", "ESRCH once it ended");
     errno = 0;
@@ -533,7 +548,7 @@ static void test_clone_thread(void) {
     check(fdinfo_pid(pidfd) == tid, "clone-thread-fdinfo", "fdinfo's Pid: is the thread's id");
     check(revents(pidfd, 0) == 0, "clone-thread-running", "not readable while the thread runs");
     if (write(gate[1], "x", 1) != 1) return;
-    check(revents(pidfd, 5000) == (POLLIN | POLLHUP), "clone-thread-ended", "readable and hung up once it ended");
+    check(revents_thread_gone(pidfd) == (POLLIN | POLLHUP), "clone-thread-ended", "readable and hung up once it ended");
     close(gate[0]);
     close(gate[1]);
     close(pidfd);
