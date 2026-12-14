@@ -202,8 +202,16 @@ moon run vmia:ci-wine            # the Windows worker under wine (S, N, M), loca
 moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress suite (U)
 ```
 
-`.github/workflows/ci.yml` runs what `check_build.sh --all-quick` runs on GitHub's hosted runners,
-for every push to main and every pull request, forks' included.
+CI is split by whether a check's result depends on the machine (`runtime/refactor/53-merge-queue.md`,
+section 6). `.github/workflows/ci.yml` runs, on GitHub's hosted runners, for every push to main,
+every pull request (forks' included) and every queue candidate, what depends on the CPU and the
+kernel: E, X and L, one job per letter and L in four shards (`LINUX_TEST_SHARD=I/N`,
+`tests/linux/shard.sh`), all at once; `linux` passes when they all did. On `ubuntu-24.04-arm` it
+runs E, X, L and V as `check_build.sh` does on an AArch64 Linux host (L there is the Linux AArch64
+worker's guests, `tests/linux/aarch64.sh`); those jobs do not gate yet. Once a day it runs the same
+on ubuntu-22.04, ubuntu-24.04 and ubuntu-24.04-arm, gating nothing. Everything else (every host's
+build, sanitizers and leaks, the external suites, the Windows runner, migration) runs on the
+project's own runners only.
 
 main changes only through GitHub's merge queue (`runtime/refactor/53-merge-queue.md`): push a
 branch, open a pull request into main and enable auto-merge; the queue runs `runtime.yml`'s suites
