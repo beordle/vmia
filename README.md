@@ -199,6 +199,13 @@ build with uncommitted changes, with most results marked noisy:
 [`tests/perf/results/f457797-linux-x86_64.md`](tests/perf/results/f457797-linux-x86_64.md) says
 which to trust. WebAssembly runs are slower again. See [docs/benchmarks.md](docs/benchmarks.md).
 
+A smaller set of the same benchmarks runs every night on several machines (GitHub's x86-64 and
+ARM64 runners, vmia.wasm in Node, the project's AMD EPYC runner), each as vmia/native on the same
+machine; the [live matrix](https://github.com/beordle/vmia/blob/perf-data/BENCHMARKS.md) keeps the
+last 10 rounds of each:
+
+![vmia/native, median of the last rounds](https://raw.githubusercontent.com/beordle/vmia/perf-data/summary.svg)
+
 ## More
 
 - [Guide](docs/guide.md): the Blender render, the checkpoint demo, the coding agent, the JavaScript SDK

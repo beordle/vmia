@@ -36,7 +36,8 @@ main 只经 GitHub 的合并队列（merge queue）变化。本文是它的设�
 本仓库、维护者本人（`GITHUB_ACTOR_ID` 2276098、`GITHUB_TRIGGERING_ACTOR` beordle）触发、事件是
 `merge_group`、ref 是 `gh-readonly-queue/main/pr-N-<40 位 sha>`、工作流是 `runtime.yml`。
 也就是：外人的 pull request 只有维护者看过并亲手放进队列，才会在 runner 上跑。`pull_request`
-事件一律拒绝。`tests/release/runner_policy.py` 覆盖这些情况。
+事件一律拒绝。`tests/release/runner_policy.py` 覆盖这些情况。另外，main 上的 `schedule` 和 dispatch 放行
+`perf.yml`（夜间性能矩阵，`55-perf-matrix.md`），它不在队列里，也不写任何东西。
 
 ## 5. 没做的、没验证的
 
