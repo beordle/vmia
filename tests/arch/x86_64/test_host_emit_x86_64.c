@@ -8,6 +8,8 @@
 #include "arch/ir/emit_x86_64.h"
 #include "arch/ir/ir.h"
 #include "arch/ir/ir_interp.h"
+#include "arch/x86_64/cpu_state.h"
+#include "arch/x86_64/lift.h"
 #include "check.h"
 #include "engine/wasm_jit/wasm_jit.h"
 
@@ -608,6 +610,110 @@ static void test_redteam_wasm_jit_x64(void) {
     wasm_jit_module_destroy(&mod);
     munmap(jit, jsz);
 }
+
+typedef struct {
+    uint64_t base;
+    const unsigned char *bytes;
+    size_t len;
+} X86ProgBuf;
+
+static size_t x86_prog_fetch(void *ctx, uint64_t pc, unsigned char *buf, size_t max) {
+    const X86ProgBuf *p = (const X86ProgBuf *)ctx;
+    if (pc < p->base || pc >= p->base + p->len) return 0;
+    size_t off = (size_t)(pc - p->base);
+    size_t avail = p->len - off;
+    size_t n = avail < max ? avail : max;
+    memcpy(buf, p->bytes + off, n);
+    return n;
+}
+
+static void test_live_lifted_x86_64_loop(void) {
+    // Emit a real x86-64 guest loop (sum_{i=1..20} (i*i ^ i), storing each acc into [rsi]),
+    // lift it with x86_lift_block + ir_optimize, and step block-by-block comparing ir_x64_emit
+    // vs ir_interp_run byte-for-byte on X86CpuState and RAM!
+    uint8_t guest_code[128];
+    X64Buf gb;
+    x64_buf_init(&gb, guest_code, sizeof(guest_code));
+    // rdi = n (20), rsi = ram_ptr (0), rax = acc (0), rcx = i (1)
+    x64_mov_ri32(&gb, X64_RAX, 0);
+    x64_mov_ri32(&gb, X64_RCX, 1);
+    size_t loop_top = x64_pos(&gb);
+    x64_cmp_rr(&gb, 1, X64_RCX, X64_RDI);
+    X64Fixup done_fx = x64_jcc_placeholder(&gb, X64_G);
+    x64_mov_rr(&gb, 1, X64_RDX, X64_RCX);
+    x64_imul_rr(&gb, 1, X64_RDX, X64_RCX);
+    x64_xor_rr(&gb, 1, X64_RDX, X64_RCX);
+    x64_add_rr(&gb, 1, X64_RAX, X64_RDX);
+    x64_store_disp(&gb, 3, X64_RSI, 0, X64_RAX);
+    x64_add_ri(&gb, 1, X64_RSI, 8);
+    x64_add_ri(&gb, 1, X64_RCX, 1);
+    x64_jmp_to(&gb, loop_top);
+    x64_patch_fixup(&gb, done_fx, x64_pos(&gb));
+    x64_ret(&gb);
+    CHECK(x64_ok(&gb));
+
+    X86ProgBuf pb = {0x400000, guest_code, x64_pos(&gb)};
+    X86LiftSource src = {&pb, x86_prog_fetch};
+    X86LiftOptions opt;
+    memset(&opt, 0, sizeof(opt));
+
+    XTestRam ram_ref, ram_jit;
+    memset(&ram_ref, 0, sizeof(ram_ref));
+    // Push return sentinel 0xdeadbeef0000 at guest stack [240]
+    uint64_t ret_sentinel = UINT64_C(0xdeadbeef0000);
+    memcpy(ram_ref.data + 240, &ret_sentinel, 8);
+    ram_jit = ram_ref;
+    IrMemory m_ref = {.ctx = &ram_ref, .delta = (uintptr_t)ram_ref.data, .limit = sizeof(ram_ref.data),
+                      .read = xram_read, .write = xram_write};
+    IrMemory m_jit = {.ctx = &ram_jit, .delta = (uintptr_t)ram_jit.data, .limit = sizeof(ram_jit.data),
+                      .read = xram_read, .write = xram_write};
+
+    X86CpuState st_ref, st_jit;
+    memset(&st_ref, 0, sizeof(st_ref));
+    st_ref.gpr[X86_RDI] = 20;
+    st_ref.gpr[X86_RSI] = 0;
+    st_ref.gpr[X86_RSP] = 240;
+    st_ref.rip = 0x400000;
+    st_jit = st_ref;
+
+    size_t jsz = 65536;
+    uint8_t *jit = (uint8_t *)x64_jit_alloc(jsz);
+    CHECK(jit != NULL);
+
+    IrInterp interp;
+    ir_interp_init(&interp);
+    int steps = 0;
+    while (st_ref.rip != ret_sentinel && steps < 200) {
+        IrBlock b;
+        ir_block_init(&b, &x86_ir_guest);
+        CHECK_EQ(x86_lift_block(&b, st_ref.rip, &src, &opt), 0);
+
+        IrExit ex_ref, ex_jit;
+        CHECK_EQ(ir_interp_run(&interp, &b, &st_ref, &m_ref, &ex_ref), 0);
+
+        size_t nb = 0;
+        CHECK_EQ(ir_x64_emit(&b, jit, jsz, &nb), 0);
+        uint64_t *vals = (uint64_t *)calloc(b.nops ? 2u * b.nops : 2u, sizeof(uint64_t));
+        CHECK(vals != NULL);
+        IrX64Fn fn = (IrX64Fn)(uintptr_t)jit;
+        fn(&st_jit, &m_jit, &ex_jit, vals);
+        free(vals);
+
+        CHECK_EQ(ex_jit.kind, ex_ref.kind);
+        CHECK_EQ(ex_jit.pc, ex_ref.pc);
+        CHECK_EQ(memcmp(&st_jit, &st_ref, sizeof(st_ref)), 0);
+        CHECK_EQ(memcmp(ram_jit.data, ram_ref.data, sizeof(ram_ref.data)), 0);
+        ir_block_destroy(&b);
+        ++steps;
+    }
+    ir_interp_destroy(&interp);
+    munmap(jit, jsz);
+
+    CHECK_EQ(st_jit.rip, ret_sentinel);
+    uint64_t expected = 0;
+    for (uint64_t i = 1; i <= 20; ++i) expected += (i * i) ^ i;
+    CHECK_EQ(st_jit.gpr[X86_RAX], expected);
+}
 #endif
 
 int main(void) {
@@ -616,6 +722,7 @@ int main(void) {
     test_live_ir_x64();
     test_live_wasm_jit_x64();
     test_redteam_wasm_jit_x64();
+    test_live_lifted_x86_64_loop();
 #endif
     return check_result();
 }
