@@ -7,6 +7,7 @@
 #include "include/sys/wait.h"
 #include "include/sys/utsname.h"
 #include "include/sys/time.h"
+#include "include/sys/times.h"
 #include "include/sys/resource.h"
 #include "include/errno.h"
 #include "include/fcntl.h"
@@ -613,6 +614,27 @@ int fstat(int fd, struct stat *st) {
 int mkdir(const char *path, mode_t mode) {
     return (int)sys_ret(vmia_syscall(NR_MKDIRAT, AT_FDCWD, (int64_t)(uintptr_t)path, mode, 0, 0, 0));
 }
+mode_t umask(mode_t mask) {
+    static mode_t g_umask = 022;
+    mode_t prev = g_umask;
+    g_umask = mask & 0777;
+    return prev;
+}
+char *mkdtemp(char *tmpl) {
+    if (!tmpl) { errno = EINVAL; return NULL; }
+    size_t len = strlen(tmpl);
+    if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX") != 0) { errno = EINVAL; return NULL; }
+    static unsigned int seq = 1;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        unsigned int n = seq++;
+        for (int i = 0; i < 6; ++i) {
+            tmpl[len - 6 + (size_t)i] = (char)('a' + (n % 26));
+            n /= 26;
+        }
+        if (mkdir(tmpl, 0700) == 0) return tmpl;
+    }
+    return NULL;
+}
 int rmdir(const char *path) {
     return (int)sys_ret(vmia_syscall(NR_UNLINKAT, AT_FDCWD, (int64_t)(uintptr_t)path, AT_REMOVEDIR, 0, 0, 0));
 }
@@ -668,6 +690,16 @@ clock_t clock(void) {
     struct timespec ts = {0, 0};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (clock_t)ts.tv_sec * 1000000LL + (clock_t)(ts.tv_nsec / 1000);
+}
+clock_t times(struct tms *buf) {
+    clock_t c = clock();
+    if (buf) {
+        buf->tms_utime = c;
+        buf->tms_stime = 0;
+        buf->tms_cutime = 0;
+        buf->tms_cstime = 0;
+    }
+    return c;
 }
 int nanosleep(const struct timespec *req, struct timespec *rem) {
     return (int)sys_ret(vmia_syscall(NR_NANOSLEEP, (int64_t)(uintptr_t)req, (int64_t)(uintptr_t)rem, 0, 0, 0, 0));

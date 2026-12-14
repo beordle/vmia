@@ -45,6 +45,18 @@ double hypot(double x, double y);
 double ldexp(double x, int exp);
 double frexp(double x, int *exp);
 double modf(double x, double *iptr);
+double copysign(double x, double y);
+double fmax(double x, double y);
+double fmin(double x, double y);
+double sinh(double x);
+double cosh(double x);
+double tanh(double x);
+double asinh(double x);
+double acosh(double x);
+double atanh(double x);
+double expm1(double x);
+double log1p(double x);
+double cbrt(double x);
 
 #ifdef __cplusplus
 }

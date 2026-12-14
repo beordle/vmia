@@ -188,6 +188,8 @@ mkdir -p "$OUT_DIR/include_cxx_override/sys"
 cp "$GUEST_DIR/include/sys/wait.h" "$OUT_DIR/include_cxx_override/sys/wait.h"
 cp "$GUEST_DIR/include/sys/utsname.h" "$OUT_DIR/include_cxx_override/sys/utsname.h"
 cp "$GUEST_DIR/include/sys/resource.h" "$OUT_DIR/include_cxx_override/sys/resource.h"
+cp "$GUEST_DIR/include/sys/times.h" "$OUT_DIR/include_cxx_override/sys/times.h"
+cp "$GUEST_DIR/include/signal.h" "$OUT_DIR/include_cxx_override/signal.h"
 sed "s|@SDK_DIR@|$OUT_DIR|g" "$GUEST_DIR/vmia-wasm32.cmake.in" > "$OUT_DIR/vmia-wasm32.cmake"
 
 cat > "$OUT_DIR/bin/vmia-ar" << EOF
@@ -246,7 +248,7 @@ for arg in "\$@"; do
     esac
 done
 
-CXX_COMMON="-target wasm32-wasi -mcpu=generic+exception_handling -fwasm-exceptions -D__unix__=1 -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 -I \$SDK/include_cxx_override -idirafter \$SDK/include"
+CXX_COMMON="-target wasm32-wasi -mcpu=generic+exception_handling -fwasm-exceptions -D__linux__=1 -D__unix__=1 -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 -I \$SDK/include_cxx_override -idirafter \$SDK/include"
 if [ "\$COMPILE_ONLY" = 1 ]; then
     # shellcheck disable=SC2086
     exec "\$ZIG" c++ \$CXX_COMMON "\$@"
