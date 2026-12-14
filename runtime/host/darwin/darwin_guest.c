@@ -285,6 +285,8 @@ int darwin_linux_errno(int error) {
 
 KernelProcess *darwin_guest_process(void) { return &root.process; }
 
+void darwin_guest_show_cpu(const GuestCpuModel *model) { mounts.vfs.proc.cpu = model; }
+
 // ---- Signals (core/host.h) ----------------------------------------------------------------------
 //
 // The host catches every signal the guest does not ignore (route_signal), and its handler posts

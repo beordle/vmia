@@ -518,7 +518,10 @@ static int64_t win_vfs_ppid(void) { return windows_instance_parent(&worker.insta
 static const char *mount_file_systems(WorkerProcess *self, GuestMachine machine) {
     const char *failure = windows_mounts_mount(&worker.mounts, &self->kernel_files, &self->files, machine,
                                                &self->image.memory, win_vfs_pid, win_vfs_ppid, &kernel_block_hooks);
-    if (!failure) worker.mounts.table.vfs.proc.cpu_features = worker.cpu_features;
+    if (!failure) {
+        worker.mounts.table.vfs.proc.cpu_features = worker.cpu_features;
+        worker.mounts.table.vfs.proc.cpu = &worker.cpu;
+    }
     return failure;
 }
 

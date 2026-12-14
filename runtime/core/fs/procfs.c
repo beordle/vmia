@@ -214,12 +214,25 @@ static char *cpuinfo(const KernelProcFs *fs, size_t *length) {
     const char *features = (fs->cpu_features && machine == fs->machine) ? fs->cpu_features
                            : aarch64                                    ? "fp asimd aes pmull sha1 sha2 crc32"
                                                                         : "fpu sse sse2 ssse3 sse4_1 sse4_2 popcnt";
+    // x86-64: the vendor CPUID leaf 0 shows the guest, and leaf 1's family, model and stepping
+    // when the model has them (abi/cpu_model.h), decoded as Linux does.
+    const GuestCpuModel *model = fs->cpu && fs->cpu->machine == (uint16_t)machine ? fs->cpu : NULL;
+    const char *vendor = guest_cpu_vendor_name(guest_cpu_vendor(model));
+    uint32_t signature = model ? model->signature : 0;
+    unsigned family = signature >> 8 & 0xf, number = signature >> 4 & 0xf;
+    if (family == 0xf) family += signature >> 20 & 0xff;
+    if (family >= 6) number += (signature >> 16 & 0xf) << 4;
+    char identity[96] = "";
+    if (signature)
+        snprintf(identity, sizeof(identity), "cpu family\t: %u\nmodel\t\t: %u\n", family, number);
+    char stepping[32] = "";
+    if (signature) snprintf(stepping, sizeof(stepping), "stepping\t: %u\n", signature & 0xf);
     for (int cpu = 0; cpu < kernel_online_cpus() && !failed; ++cpu)
         failed = aarch64
             ? text_append(&text, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t: %s\n"
                                  "CPU implementer\t: 0x41\nCPU architecture: 8\n\n", cpu, features)
-            : text_append(&text, "processor\t: %d\nvendor_id\t: GenuineIntel\nmodel name\t: VMIA Virtual x86_64 CPU\n"
-                                 "cpu MHz\t\t: 3000.000\nflags\t\t: %s\n\n", cpu, features);
+            : text_append(&text, "processor\t: %d\nvendor_id\t: %s\n%smodel name\t: VMIA Virtual x86_64 CPU\n%s"
+                                 "cpu MHz\t\t: 3000.000\nflags\t\t: %s\n\n", cpu, vendor, identity, stepping, features);
     return text_finish(&text, failed, length);
 }
 

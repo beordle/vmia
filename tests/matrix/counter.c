@@ -1,11 +1,71 @@
-/* Monotonic counter guest for live snapshot/restore migration checks (hv <-> shadow). */
+/* Monotonic counter guest for live snapshot/restore migration checks (hv <-> shadow).
+ *
+ * x86-64: it also says what it is shown of its CPU before its first tick and after its last
+ * ("cpu ..."): CPUID leaf 0's vendor, leaf 1's signature (family, model, stepping), the feature
+ * bits of leaves 1, 7 and 0x80000001, and /proc/cpuinfo's vendor_id, which must name the same
+ * vendor (and, where it lists them, the same family, model and stepping). A guest carried to
+ * another host must see the CPU it started on (refactor/11-snapshot.md, "跨主机迁移"): when the
+ * two differ it says so on stderr and exits 23. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <errno.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+
+#if defined(__x86_64__)
+// What the guest is shown of its CPU, as one line of text; 0, or -1 when /proc/cpuinfo disagrees
+// with CPUID (said on stderr).
+static int cpu_view(char *out, size_t size) {
+    unsigned a, b, c, d, regs[3];
+    __cpuid(0, a, b, c, d);
+    char vendor[13];
+    regs[0] = b, regs[1] = d, regs[2] = c;
+    memcpy(vendor, regs, 12);
+    vendor[12] = 0;
+    unsigned max = a, signature = 0, l1c = 0, l1d = 0, l7b = 0, l7c = 0, l7d = 0, e1c = 0, e1d = 0;
+    if (max >= 1) __cpuid(1, signature, b, l1c, l1d);
+    if (max >= 7) __cpuid_count(7, 0, a, l7b, l7c, l7d);
+    __cpuid(0x80000000u, a, b, c, d);
+    if (a >= 0x80000001u) __cpuid(0x80000001u, a, b, e1c, e1d);
+    unsigned family = signature >> 8 & 0xf, model = signature >> 4 & 0xf;
+    if (family == 0xf) family += signature >> 20 & 0xff;
+    if (family >= 6) model += (signature >> 16 & 0xf) << 4;
+    // /proc/cpuinfo's first processor: its vendor_id, and cpu family, model and stepping if listed.
+    char text[8192], proc_vendor[32] = "none";
+    int fd = open("/proc/cpuinfo", O_RDONLY), n = fd < 0 ? -1 : (int)read(fd, text, sizeof(text) - 1);
+    if (fd >= 0) close(fd);
+    long proc_family = -1, proc_model = -1, proc_stepping = -1;
+    for (char *line = n > 0 ? (text[n] = 0, text) : NULL; line && *line && *line != '\n';) {
+        char *end = strchr(line, '\n');
+        if (end) *end = 0;
+        char *value = strchr(line, ':');
+        if (value) {
+            value += value[1] == ' ' ? 2 : 1;
+            if (!strncmp(line, "vendor_id", 9)) snprintf(proc_vendor, sizeof(proc_vendor), "%s", value);
+            else if (!strncmp(line, "cpu family", 10)) proc_family = strtol(value, NULL, 10);
+            else if (!strncmp(line, "model\t", 6)) proc_model = strtol(value, NULL, 10);
+            else if (!strncmp(line, "stepping", 8)) proc_stepping = strtol(value, NULL, 10);
+        }
+        line = end ? end + 1 : NULL;
+    }
+    snprintf(out, size, "cpu %s %08x (family %u model %u stepping %u) leaf1 %08x:%08x leaf7 %08x:%08x:%08x "
+             "ext1 %08x:%08x proc %s", vendor, signature, family, model, signature & 0xf, l1c, l1d, l7b, l7c, l7d,
+             e1c, e1d, proc_vendor);
+    if (strcmp(proc_vendor, vendor) || (proc_family >= 0 && proc_family != family) ||
+        (proc_model >= 0 && proc_model != model) || (proc_stepping >= 0 && proc_stepping != (signature & 0xf))) {
+        fprintf(stderr, "/proc/cpuinfo is not the CPU CPUID shows (family %ld model %ld stepping %ld): %s\n",
+                proc_family, proc_model, proc_stepping, out);
+        return -1;
+    }
+    return 0;
+}
+#endif
 
 int main(int argc, char **argv) {
     // The controller requests a clean finish only after the last return.
@@ -63,6 +123,11 @@ int main(int argc, char **argv) {
         if (independent < 0) return 8;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
+#if defined(__x86_64__)
+    char cpu_before[512], cpu_after[512];
+    if (cpu_view(cpu_before, sizeof(cpu_before))) return 24;
+    printf("%s\n", cpu_before);
+#endif
     if (soak) {
         int fd = open("/ticks", O_RDWR | O_CREAT | O_EXCL, 0600);
         if (fd < 0 || !child) return 17;
@@ -87,6 +152,15 @@ int main(int argc, char **argv) {
             usleep(250000);
         }
     }
+#if defined(__x86_64__)
+    // After the last tick: on the host it was carried to, if it was.
+    if (cpu_view(cpu_after, sizeof(cpu_after))) return 24;
+    printf("%s\n", cpu_after);
+    if (strcmp(cpu_before, cpu_after)) {
+        fprintf(stderr, "the CPU changed under the guest:\n  before: %s\n  after:  %s\n", cpu_before, cpu_after);
+        return 23;
+    }
+#endif
     int status;
     if (child && (waitpid(child, &status, 0) != child || status)) return 6;
     if (child) {

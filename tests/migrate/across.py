@@ -16,8 +16,12 @@ native workers' is the best named one the machine has (x86-64-v3-crypto on most)
 x86-64-v2, and wasm-v3 is vmia.wasm with --cpu x86-64-v3-crypto; vmia.wasm executes all of
 x86-64-v3-crypto, so it restores the native defaults' snapshots (refactor/34-wasm.md section 5.4).
 The guest goes on when its first tick after the restore is the one after its last before,
-it reaches tick 12 and DONE, and the restore exits 0. Prints one line per migration; exits 1 when one
-fails, with what each side printed.
+it reaches tick 12 and DONE, and the restore exits 0. It must also see the CPU it started on: the
+counter prints what it is shown (a "cpu" line: CPUID's vendor, family, model and stepping, the
+feature bits of leaves 1, 7 and 0x80000001, /proc/cpuinfo's vendor_id) before its first tick and
+after its last, and the two must be the same line, whichever vendor's machine each host is (the
+Linux runner's is an AMD EPYC, vmia.wasm shows GenuineIntel). Prints one line per migration; exits
+1 when one fails, with what each side printed.
 """
 
 import os
@@ -98,6 +102,10 @@ def ticks(text):
     return [int(n) for n in re.findall(r"^tick (\d+)$", text, re.M)]
 
 
+def cpu_lines(text):
+    return re.findall(r"^cpu .*$", text, re.M)
+
+
 def main(argv):
     if len(argv) < 5 or argv[0] not in ("freeze", "restore") or argv[1] not in ("linux", "windows", "wasm", "wasm-v3") or \
             (argv[0] == "restore") != (len(argv) == 6):
@@ -119,7 +127,11 @@ def main(argv):
                     fail("the wasm host did not freeze the guest", stdout=done.stdout, stderr=done.stderr)
             else:
                 before_path.write_text(freeze_native(runner, pack, home, snap))
-            print(f"{host}: frozen at tick {ticks(before_path.read_text())[-1]} ({snap.stat().st_size} bytes)")
+            before = before_path.read_text(errors="replace")
+            shown = cpu_lines(before)
+            if len(shown) != 1:
+                fail(f"{host}: the guest did not say what CPU it is shown", before=before)
+            print(f"{host}: frozen at tick {ticks(before)[-1]} ({snap.stat().st_size} bytes), shown {shown[0]}")
             return 0
         origin = argv[5]
         snap = directory / f"{origin}.snap"
@@ -139,7 +151,12 @@ def main(argv):
              before=before, after=after, stderr=errors)
     if resumed[-1] != LAST_TICK or not re.search(r"^DONE$", after, re.M):
         fail(f"{label}: the guest did not finish", before=before, after=after, stderr=errors)
-    print(f"{label}: ok (frozen at tick {last[-1]}, went on from tick {resumed[0]} to DONE)")
+    # The CPU it was shown when it started (on the freezing host), and after its last tick here.
+    started, ended = cpu_lines(before), cpu_lines(after)
+    if len(started) != 1 or len(ended) != 1 or started != ended:
+        fail(f"{label}: the guest did not see the CPU it started on", before=before, after=after, stderr=errors)
+    print(f"{label}: ok (frozen at tick {last[-1]}, went on from tick {resumed[0]} to DONE; "
+          f"{' '.join(started[0].split()[1:3])} kept)")
     return 0
 
 
