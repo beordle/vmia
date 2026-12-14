@@ -110,7 +110,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 
 | 文件 | 是什么 |
 | --- | --- |
-| `runtime/embed/web/index.html`、`page.mjs` | 主线程：顶上一条横幅（一句话、"Run something, then save it"、仓库的链接：`site.json` 的 `repo`，`build_web.sh --repo https://...` 写的；没有给时横幅上没有链接，不再是占位的 `https://github.com/OWNER/vmia`；横幅一开始就显示，例子的按钮接在它后面，链接等读到 `site.json` 再插到提示之后，不让横幅等 `site.json`，否则例子先到时横幅还藏着，按钮就丢了，check H 的 examples 会报），终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
+| `runtime/embed/web/index.html`、`page.mjs` | 主线程：顶上一条横幅，给第一次来的人（一行："Linux in your browser tab. Save it, share a link, or open it again on your laptop."，然后 GitHub 和 How it works 两个链接：`site.json` 的 `repo` 和它的 `#readme`，`build_web.sh --repo` 写的，默认 `https://github.com/beordle/vmia`，即安装脚本下载的仓库，`--repo ''` 不要链接；细节不放在屏幕上：按钮的 title、Run locally 后面的 #hint、README；状态栏用平常的话，"Ready: an Alpine Linux shell, running in this tab, …"，隔离与否、`?aot=off` 只写到控制台；手机宽度（640 px 以下）状态单占一行可以折行，按钮折行，不显示 Download & stop；横幅一开始就显示，例子的按钮接在它后面，链接等读到 `site.json` 再插到提示之后，不让横幅等 `site.json`，否则例子先到时横幅还藏着，按钮就丢了，check H 的 examples 会报），终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
 | `runtime/embed/web/worker.mjs` | 专用 Web Worker：取 `vmia.wasm` 和 `rootfs.pack`（显示进度），经 `vmia.mjs` 运行 `vmia run -t -w /root rootfs /bin/sh -l`。vmia 不在主线程上跑，guest 再忙页面也不卡。开始前装上预先翻译的代码（发布的映像和页面以前做的），运行中把解释器跑过的块交给翻译器（[39-aot.md](39-aot.md) 第 10 节）；`?aot=off` 全部解释 |
 | `runtime/embed/web/translator.mjs` | 嵌套的 Web Worker，自己一个 `vmia.wasm` 实例，用里面的翻译器把解释器跑过的块翻译成模块，存下、发回（39-aot 第 10.2 节） |
 | `runtime/embed/web/store.mjs` | IndexedDB 里的存放：模块和页面做的映像，按翻译器的摘要和内容的摘要（39-aot 第 10.3 节） |
@@ -230,8 +230,10 @@ WebKit 上找到并修了的（都是我们的）：WebKit 在 IndexedDB 里存�
   没变的不传（AOT 模块的名字是内容哈希，换翻译器才会重传）。
 
 现在的构建：`build_web.sh --wisp wss://proxy.wisp.me/ --wisp-ticket /ticket --repo https://github.com/OWNER/REPO ROOTFS OUT`
-（仓库名由运营者定），部署：`deploy.sh OUT play.wisp.me snap.wisp.me`。检查 H：横幅在没有 `repo` 的站点上没有链接，在
-`site.json` 有 `repo` 的页面上链接到它；栏下一行有 curl 和 PowerShell 两行；没有 `?push=` 时 Push Back 藏着。
+（仓库是 `https://github.com/beordle/vmia`；`site.yml` 给的是工作流所在的仓库），部署：`deploy.sh OUT play.wisp.me snap.wisp.me`。这两步现在由
+`.github/workflows/site.yml` 对每个版本标签做（51-release.md 第 4.3 节）：公开站点和它给出的安装脚本跟着
+Release 走，不从 main、也不从某个人的检出部署；手动部署只用于别的 Cloudflare 账户或本地试验。检查 H：横幅是一行，默认构建的站点链接到 `https://github.com/beordle/vmia`，
+`site.json` 有别的 `repo` 的页面上链接到它；#hint 一开始藏着，点 Run locally 才出来，里面有 curl 和 PowerShell 两行；没有 `?push=` 时 Push Back 藏着。
 
 2026-12-08 部署在 `https://wisp.me/`：headless Chromium（经本容器的代理）3.1 秒出提示符
 （含下载约 17 MiB），`cat /etc/alpine-release` 是 3.21.3，`ls / | wc -l` 是 17，`crossOriginIsolated`
@@ -266,7 +268,7 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 
 ### 6.5 保存和载入
 
-页面的栏上：**Share link**（6.7 节）、**Download file**（下面说的 Save：拍下正在跑的会话，下载成 `session.vmia-snap`，会话接着跑）、**Download & stop**（下面的 Save & stop：拍完不再跑，同 `vmia snapshot --exit`）、**Load…**（选一个文件，或把文件拖到页面上）。栏下一行写着怎样在本机接着跑：Linux 和 macOS `curl -fsSL https://HOST/install.sh | sh`，Windows（PowerShell）`irm https://HOST/install.ps1 | iex`，然后 `vmia restore session.vmia-snap`。
+页面的栏上：**Share link**（6.7 节）、**Download**（下面说的 Save：拍下正在跑的会话，下载成 `session.vmia-snap`，会话接着跑）、**Download & stop**（下面的 Save & stop：拍完不再跑，同 `vmia snapshot --exit`）、**Open file…**（下面说的 Load：选一个文件，或把文件拖到页面上）、**Run locally**（展开栏下的 #hint，一开始藏着）。#hint 写着怎样在本机接着跑：Linux 和 macOS `curl -fsSL https://HOST/install.sh | sh`，Windows（PowerShell）`irm https://HOST/install.ps1 | iex`，然后 `vmia restore session.vmia-snap`。
 
 - **Save** 和原生的 `vmia snapshot` 写同一种快照（`snapshotAsync`，`vmia.wasm` 的 `vmia_snapshot_take`）。拍不了时状态栏写 core 的原因（"vmia: no snapshot: …"），会话接着跑，按键回到终端。快照在模块的内存里做成，再一段一段（4 MiB）交给一个 `Blob`（`Vmia.snapshotBlob`；线程版的共享内存先逐段复制），JavaScript 里没有整份的副本；页面用 `blob:` 链接下载它。页面给 vmia `--root-source` 自己的 `rootfs.pack` 的绝对 URL，所以原生的 `vmia restore` 不给 `--root` 也找得到根（11-snapshot.md "根从哪里来"）。
 - **Load** 先问一句（有会话在跑时），然后起一个新的 worker：`vmia restore --root rootfs`，快照从文件里按恢复要读的地方读（worker 里的 `FileReaderSync`，不先把整个文件读进 JavaScript），恢复是 eager 的，之后不再读它。快照是页面的，或者原生 vmia 拍的，只要 CPU 基线允许：页面的翻译器没有 AVX 和 PCLMULQDQ，所以 `--cpu x86-64-v2` 的能载入，默认基线（`x86-64-v3-crypto`）的不能，页面写 core 的原因（"the guest cannot run on this CPU: … pclmulqdq"）。根是另一种（宿主目录）时再试一次 `--remap /`，用页面的 `rootfs.pack` 按路径找文件，状态栏说明。载入失败时原因写在终端上（红字）和状态栏里，不会留下空白的终端；不是快照的文件说 "… is not a vmia snapshot"。用管道而不是终端拍下的程序载入后，页面自己回显、换行（和 `?restore=` 一样）。
@@ -291,6 +293,10 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 **信任模型**：打开分享链接默认在浏览器里恢复，页面就是沙箱：别人的快照在访客的标签页里跑，碰不到访客的文件，网络只有页面的 Wisp 中继给的那些。原生的 `vmia restore URL` 以本人的身份、带着本人的文件跑程序（Linux worker 不是安全边界，AGENTS.md），所以页面把那几行命令标成给自己的会话的，旁边写着只打开自己做的链接。
 
 **`?restore=URL`**：页面取整个快照（`fetch`，任何 http 或 https 的 URL，跨源的要有 CORS，`/s` 给 `access-control-allow-origin: *`），然后和 Load 一样恢复（6.5 节：eager，按段读，根按 SHA-256 配，不配时 `--remap /`）。取不到（404：过期、删了、写错）或者恢复不了时，原因写在终端上和状态栏里，不会是空白的终端。原来按区间懒读的恢复还在，`?restore=URL&lazy=1`。
+
+**恢复后的屏幕**（2026-12-14 修）：以前打开分享链接（或 Open file… 载入会话）后终端一片空白，按一个键才出提示符。页面的终端是新的（`terminal.reset()`），快照里没有屏幕的内容（屏幕是 xterm.js 的，不是 guest 的），shell 停在读键上，什么也不写。真的终端接上一个跑着的会话时（dtach、abduco 接上时发 SIGWINCH；Linux 上终端仿真器可以对 master 用 `TIOCSIG`）告诉前台进程组窗口变了，shell 重画提示符和正在编辑的行，全屏程序重画屏幕。原来缺两样：(1) `TIOCSWINSZ` 只在大小变了时发 SIGWINCH（同 Linux），同样大小的窗口打开链接就没有信号；现在恢复出的控制台接上页面的终端时调 `kernel_pty_console_attached`（`core/tty/pty.h`）：设大小，不管变没变都给前台组发 SIGWINCH，`wasm_x86_64.c`、`wasm_aarch64.c` 经 `wasm_stdio_attached` 调它；(2) 就算发了也到不了 shell：恢复的进程表里每个进程的宿主都清成 0（`snapshot_process_table.c` 的 `take_record`），WebAssembly 的 worker（还有 `esp32_x86_64.c`）只给非首进程重新 `kernel_ptable_set_host`，首进程（shell，pid 1）的宿主一直是 0，`signal_group` 跳过宿主为 0 的进程，所以恢复后发给 shell 所在进程组的信号（SIGWINCH、终端的 SIGINT、`kill(0, …)`）都丢了；改法是首进程也 set_host。检查 H 的 `shareCase`：另一个访客打开链接后，不按键，屏幕上就有提示符。原生 `vmia restore` 接到调用者的终端上时同样空白、要按键（大小变了的话 pty_bridge 发的 SIGWINCH 能让它重画）：在 `linux_x86_64.c` 接上终端时调同一个函数试过，提示符没有出来，原因没查（信号在那一刻排进去后没有送到恢复出来的线程？），没改，记在 TODO.md。
+
+**有程序在跑的会话也能分享**：shell 前台有程序（`top`、`vi`、一个循环里的 `sleep`）时快照是多进程的会话，第一节是 `SNAPSHOT_SESSION`（14），不是 `SNAPSHOT_HEADER`；`/s` 的检查（`snapshots.mjs` 的 `sectionWalker`）以前只认后者，上传得到 400 "its first section is not its header"。现在两者都认，后面照样要正好铺满到结束节；`snapshots_unit.mjs` 加了一例，原生 `vmia snapshot` 拍的一个两进程会话（`tests/web/snapshots_unit.mjs FILE`）也过。
 
 **分享通知里的随机数**：通知还说，打开链接的每个人都从同一个状态接着跑，程序的随机数生成器也一样，接下来给每个人同样的数（90-known-defects.md：恢复时不清零 `MADV_WIPEONFORK` 的内存，用户态的生成器不会重新播种）。没有在 core 里修。
 

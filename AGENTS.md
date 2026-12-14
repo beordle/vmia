@@ -205,11 +205,13 @@ moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress s
 CI is split by whether a check's result depends on the machine (`runtime/refactor/53-merge-queue.md`,
 section 6). `.github/workflows/ci.yml` runs, on GitHub's hosted runners, for every push to main,
 every pull request (forks' included) and every queue candidate, what depends on the CPU and the
-kernel: E, X and L, one job per letter and L in four shards (`LINUX_TEST_SHARD=I/N`,
-`tests/linux/shard.sh`), all at once, and beside them the quick machine-independent checks a fork's
-pull request must not skip (A, B, C, D, G, W, R); `linux` passes when they all did. On `ubuntu-24.04-arm` it
-runs E, X, L and V as `check_build.sh` does on an AArch64 Linux host (L there is the Linux AArch64
-worker's guests, `tests/linux/aarch64.sh`); those jobs do not gate yet. Once a day it runs the same
+kernel: E, X and L, and beside them the quick machine-independent checks a fork's pull request must
+not skip (A, B, C, D, G, W, R), in seven jobs at once: `A,B,C,D,E,R`, `G,W`, `X`, and L in four
+shards (`LINUX_TEST_SHARD=I/N`, `tests/linux/shard.sh`); `linux` passes when they all did. On
+`ubuntu-24.04-arm` it runs E, X, L (one job) and V (another) as `check_build.sh` does on an AArch64
+Linux host (L there is the Linux AArch64 worker's guests, `tests/linux/aarch64.sh`); those jobs do
+not gate yet. GitHub runs at most 20 hosted jobs at once for the whole repository, so a pull request
+gets 11 jobs, and a newer push to it cancels its older run (never a run of main or of the queue). Once a day it runs the same
 on ubuntu-22.04, ubuntu-24.04 and ubuntu-24.04-arm, gating nothing. Everything else (V on
 x86-64, sanitizers and leaks, the external suites, the Windows runner, migration) runs on the
 project's own runners only.
@@ -221,8 +223,12 @@ main and `ci.yml` runs on GitHub's runners; main moves only when the required ch
 `linux`) pass. Locally, check A and the letters of what you changed are enough before the pull
 request. The project's runners are shared with other projects, and their job-start hook
 (`.github/runner/guard.sh`, installed by the host's administrator) runs only reviewed code: the
-maintainer's pull requests from this repository's branches, pushes to main, a manual run on main
-and release tags. The macOS jobs run after the commit is on main.
+maintainer's pull requests from this repository's branches, pushes to main, a manual run on main,
+the nightly schedules on main and release tags. The macOS jobs run after the commit is on main.
+What users install follows release tags, not main: a `v*` tag publishes the GitHub Release and
+deploys play.wisp.me from the same tag, each night's prerelease `nightly` is main's newest commit
+whose suites passed, and a user-visible change adds a line to `CHANGELOG.md`'s `[Unreleased]`
+(`runtime/refactor/51-release.md`, sections 4 and 5.1).
 `.github/workflows/regression.yml` (the suites on any branch, tag or commit) is refused by that hook.
 
 Underlying scripts (still usable directly when running a single letter or sanitizer):

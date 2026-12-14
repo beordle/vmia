@@ -40,6 +40,9 @@ int wasm_stdio_open_console(WasmStdio *stdio, struct KernelTask *task, GuestFdTa
 // The terminal's new size (SIGWINCH to its foreground group when it changed): 0, -ENOTTY without
 // one, -EINVAL for a size of 0.
 int wasm_stdio_resize(WasmStdio *stdio, unsigned cols, unsigned rows);
+// The terminal attached to a restored console: its size (0: as saved) and SIGWINCH to its foreground
+// group, changed or not (kernel_pty_console_attached): 0, or -ENOTTY without one.
+int wasm_stdio_attached(WasmStdio *stdio, unsigned cols, unsigned rows);
 // Writes out what the guest wrote. Returns whether there was any.
 int wasm_stdio_flush(WasmStdio *stdio);
 // Puts up to `size` bytes into standard input: how many it took (0 when its pipe is full), or a
