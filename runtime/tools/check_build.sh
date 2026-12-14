@@ -97,11 +97,21 @@
 #    (embed/web/cloudflare/snapshots.mjs, its unit test first), the link restores the shell in another
 #    context and natively (section 6.7). Skipped without Node, VMIA_TEST_ROOTFS, Playwright
 #    (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
-# K  leak checks (tests/leak/run.sh): the Linux x86-64 worker built with LeakSanitizer runs L's guest
-#    programs, and every process it is checks its heap as it ends; fails on a leak. Needs an x86-64
-#    Linux host, zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of
-#    a process with threads (LLVM 18's compiler-rt; Ubuntu: libclang-rt-18-dev); skipped without
-#    one. In --full, not the development level: it runs L's programs a second time.
+# K  the worker's sanitizers. Leak checks (tests/leak/run.sh): the Linux x86-64 worker built with
+#    LeakSanitizer runs L's guest programs, and every process it is checks its heap as it ends;
+#    fails on a leak. Then undefined behaviour checks (tests/ubsan/run.sh): the worker built with
+#    UndefinedBehaviorSanitizer runs them again; fails on any report. Needs an x86-64 Linux host,
+#    zig as L, and LEAK_CC (default: clang) with a LeakSanitizer that survives a fork of a process
+#    with threads and with UBSan's runtime (LLVM 18's compiler-rt; Ubuntu: libclang-rt-18-dev);
+#    skipped without one. In --full, not the development level: it runs L's programs twice more.
+# F  fuzzing of the parsers that read what others send (tests/fuzz/run.sh; refactor/54-fuzzing.md):
+#    libFuzzer harnesses of the snapshot reader, the rootfs pack, the archive unpacker, the ELF
+#    loader and the HTTP/1.1 response reader, built with clang's AddressSanitizer and
+#    UndefinedBehaviorSanitizer, replay their seeds (made by the project's own tools) and the
+#    regression inputs, then each fuzzes FUZZ_SECONDS (default 30); fails on any finding, naming
+#    the input under OUT_DIR/F/findings. Needs FUZZ_CC (default: clang) with libFuzzer (Ubuntu:
+#    libclang-rt-18-dev) and python3; skipped without them. In --full and chosen by the parsers'
+#    paths, not the development level.
 # S  Windows x64 worker runs the guest smoke test under wine (tools/wine_smoke.sh), with
 #    the failures tests/windows/smoke_expected_failures.txt lists, the shared translation tests
 #    (tools/wine_share.sh), and the Windows host layer tests (tests/windows) run under wine.
@@ -156,6 +166,8 @@
 #                pip install --target "$tmp/zigpkg" "$tmp"/whl/*.whl
 #   CC         host C compiler for checks A, E, X and L (default: cc)
 #   LEAK_CC    C compiler with LeakSanitizer for check K (default: clang)
+#   FUZZ_CC    clang with libFuzzer for check F (default: clang); FUZZ_SECONDS how long F fuzzes
+#              each harness (default 30; 0 builds and replays only)
 #   MACOS_SDK  path to a macOS SDK; when unset, checks B and G use the declaration stubs in
 #              tools/macos-sdk-stubs for the few SDK headers zig does not ship
 #   IOS_SDK    path to an iOS SDK (iPhoneOS.sdk) for G's iOS worker; when unset, zig's macOS headers
@@ -179,7 +191,7 @@ set -eu
 
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 quick=ABCDEGHIVWXLR
-full=ABCDEGHIVWXLKSNMRU
+full=ABCDEGHIVWXLKFSNMRU
 
 # What a changed path makes the default level check: the first pattern that matches it decides,
 # "*" being the development level (--all-quick) and "-" none. Patterns are the shell's, on paths
@@ -303,7 +315,12 @@ runtime/tools/wine_smoke.sh         S
 runtime/tools/wine_share.sh         S
 runtime/tools/check_layout.sh       A
 runtime/tools/layout_*              A
-runtime/core/snapshot/*             *M
+runtime/core/snapshot/*             *MF
+runtime/core/fetch/*                *F
+runtime/core/fs/imagefs*            *F
+runtime/core/util/archive*          *F
+runtime/core/util/inflate*          *F
+runtime/core/task/elf*              *F
 runtime/core/*                      *
 runtime/abi/*                       *
 runtime/arch/*.h                    *
@@ -362,10 +379,10 @@ tests/web/*                         H
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              LR
-runtime/tools/build_linux.sh        LR
+runtime/tools/build_linux.sh        LRK
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
-runtime/tools/pack_rootfs.py        SMVH
+runtime/tools/pack_rootfs.py        SMVHF
 runtime/tools/trace_report.py       I
 runtime/tools/build_windows.sh      CDNSRM
 runtime/worker/darwin_*             BG
@@ -412,6 +429,8 @@ tests/linux/share.c                 LS
 tests/linux/known_failures.sh       LS
 tests/linux/*                       LK
 tests/leak/*                        K
+tests/ubsan/*                       K
+tests/fuzz/*                        F
 tests/net/*                         LN
 examples/coding-agent/*             L
 tests/matrix/managed_handoff.py     L
@@ -1018,13 +1037,30 @@ check_K() {
     elif ! "$leak_cc" -fsanitize=leak "$probe.c" -o "$probe" >/dev/null 2>&1; then
         skip K "$leak_cc has no LeakSanitizer; set LEAK_CC (clang needs its compiler-rt)"
     elif need_zig K; then
-        if ZIG="$zig" CC="$leak_cc" sh "$runtime/../tests/leak/run.sh" "$out/K" >"$out/K.log" 2>&1; then
-            pass K
-        else
+        if ! ZIG="$zig" CC="$leak_cc" sh "$runtime/../tests/leak/run.sh" "$out/K" >"$out/K.log" 2>&1; then
             sed 's/^/    /' "$out/K.log" | tail -n 40
             fail K "leaks in the Linux worker"
+        elif ! ZIG="$zig" CC="$leak_cc" sh "$runtime/../tests/ubsan/run.sh" "$out/K-ubsan" >"$out/K-ubsan.log" 2>&1; then
+            sed 's/^/    /' "$out/K-ubsan.log" | tail -n 40
+            fail K "undefined behaviour in the Linux worker"
+        else
+            pass K
         fi
     fi
+}
+
+check_F() {
+    mkdir -p "$out/F"
+    status=0
+    FUZZ_SECONDS="${FUZZ_SECONDS:-30}" sh "$runtime/../tests/fuzz/run.sh" "$out/F" >"$out/F.log" 2>&1 || status=$?
+    case $status in
+    0) pass F ;;
+    77) skip F "$(sed -n 's/^fuzz: skipped: //p' "$out/F.log" | head -n 1)" ;;
+    *)
+        sed 's/^/    /' "$out/F.log" | tail -n 40
+        fail F "the fuzzers found something, or did not build; see $out/F.log"
+        ;;
+    esac
 }
 
 check_S() {
@@ -1854,7 +1890,8 @@ check_Q() {
 
 # The checks run in stages, each check of a stage in parallel: first those that only build or
 # run unit tests, then those that run guest programs (L, K, S, N, M, U), so that the guests' timeouts do
-# not compete with the builds for the CPU, then R, which restores with M's workers, then the
+# not compete with the builds for the CPU, then R, which restores with M's workers, and the
+# fuzzers (F), which take every CPU they are given, then the
 # performance gate (P) on its own, since it measures, and last the application matrix (T). JOBS
 # bounds how many run at once (default: the CPU count; JOBS=1 runs them one after another). Each
 # check writes its report to $out/<check>.report; the
@@ -1906,8 +1943,8 @@ run_stage A B G C D V E W X
 report_stage A B G C D V E W X
 run_stage L K S N M H
 report_stage L K S N M H
-run_stage R I Z Q
-report_stage R I Z Q
+run_stage R F I Z Q
+report_stage R F I Z Q
 run_stage P
 report_stage P
 run_stage T

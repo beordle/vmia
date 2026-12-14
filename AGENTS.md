@@ -196,7 +196,7 @@ moon run vmia:build-all          # parallel cross-compile of all host targets (i
 moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + threads + self-migrate)
 moon run vmia:live-wasm-mt-node  # vmia-mt.wasm in Node worker_threads (nproc>1 + fork+exec + 4-thread M:N)
 moon run vmia:live-macos         # full local macOS suite (shadow + hv + Rosetta + GPU/Audio/GUI/pack/migrate)
-moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + wasm/wasm-mt)
+moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + fuzzing + wasm/wasm-mt)
 moon run vmia:ci-macos           # exact GitHub Actions macOS CI suite (headless shadow/rosetta + wasm/wasm-mt)
 moon run vmia:ci-wine            # the Windows worker under wine (S, N, M), locally
 moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress suite (U)
@@ -237,8 +237,13 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   overflows) and its leak checker; every `*_init` there needs its `*_destroy` before the test ends.
   The worker cannot run under AddressSanitizer (its shadow memory lies in the guest's arena), so
   check K builds it with LeakSanitizer alone (`SANITIZE=leak`, clang with `libclang-rt-18-dev`:
-  GCC 13's deadlocks in a forked child) and fails when any guest process leaks.
-  `tests/leak/run.sh` says what it covers and what it cannot.
+  GCC 13's deadlocks in a forked child) and fails when any guest process leaks, then with
+  UndefinedBehaviorSanitizer (`SANITIZE=undefined`, which has no shadow memory) and fails on any
+  report. `tests/leak/run.sh` and `tests/ubsan/run.sh` say what they cover and what they cannot.
+- Untrusted input. The parsers of what others send (snapshots, which the browser page shares by
+  link, rootfs packs, tar/gzip/zstd archives, ELF files, HTTP responses) are fuzzed with libFuzzer
+  under AddressSanitizer and UBSan: check F (`tests/fuzz/run.sh`, `runtime/refactor/54-fuzzing.md`).
+  A parser fix comes with its input in `tests/fuzz/regressions.py`.
 
 - Most checks beyond the unit tests need zig 0.15.2 (`pip install ziglang==0.15.2`, then
   `ZIG=.../ziglang/zig`), which builds the Linux worker against musl, cross-compiles the macOS and
