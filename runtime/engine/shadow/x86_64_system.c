@@ -817,14 +817,15 @@ static void decimal_adjust(Insn *insn, uint8_t op, uint8_t imm) {
     state->saved_rip = insn->next;
 }
 
-// PUSH of a segment register with a 32-bit operand: ESP moves by 4, and the selector is written
-// with a 16-bit store, which leaves the slot's upper half as it was (as current Intel CPUs do; the
-// SDM allows that or a zero extension).
+// PUSH of a segment register with a 32-bit operand: ESP moves by 4, and the selector goes into the
+// slot as the guest's vendor's CPU puts it there (the SDM allows either): Intel's with a 16-bit
+// store, which leaves the slot's upper half as it was, AMD's zero-extended to 32 bits. Measured:
+// compat_fuzz's stack hash on an AMD EPYC 7763, of the cases that push one (refactor/37-ir.md, 11.6).
 static void push_selector32(Insn *insn, uint16_t selector) {
     X86ThreadState *state = insn->state;
     uint64_t rsp = stack_address(state, x86_guest_rsp(state) - 4);
-    uint32_t slot;
-    if (read_guest(insn, rsp, &slot, 4)) return;
+    uint32_t slot = 0;
+    if (!guest_amd(state) && read_guest(insn, rsp, &slot, 4)) return;
     slot = (slot & 0xffff0000u) | selector;
     if (access_guest(insn, rsp, &slot, 4, 1)) return;
     x86_set_guest_rsp(state, rsp);
