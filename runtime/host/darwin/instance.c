@@ -812,7 +812,7 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
     int has_upper = service.root.count >= 2 && (service.root.mounts[1].flags & ROOTFS_UPPER);
     if (external_darwin_root && !has_upper) {
         instance_service_destroy(&service);
-        return failure("external Darwin root requires the ELFRUN_ROOT_UPPER overlay", EINVAL);
+        return failure("external Darwin root requires an upper directory (--upper)", EINVAL);
     }
     unsigned sandbox_schema = rootfs_darwin_sandbox_schema(&service.root);
     if (boot_darwin || external_darwin_root || sandbox_schema) {
@@ -962,23 +962,31 @@ int instance_serve(const char *worker, const RootfsConfig *rootfs, const Instanc
     return instance_serve_ex(worker, rootfs, settings, path, NULL, 0, -1);
 }
 
-int instance_boot_darwin(const char *worker, const char *rootfs, const char *control) {
+// The root of `vmia boot-darwin`: `rootfs` read-only, with `upper` over it, or one rootfs_init
+// makes for the boot.
+static RootfsConfig boot_darwin_root(const char *rootfs, const char *upper) {
     RootfsConfig config = {
         .mounts = {{.host = rootfs, .guest = "/", .flags = 0}},
         .count = 1,
         .boot_darwin = 1,
         .external_darwin_root = 1,
     };
+    if (upper && *upper) {
+        config.mounts[1].host = upper;
+        config.mounts[1].guest = "/";
+        config.mounts[1].flags = ROOTFS_WRITABLE | ROOTFS_UPPER;
+        config.count = 2;
+    }
+    return config;
+}
+
+int instance_boot_darwin(const char *worker, const char *rootfs, const char *upper, const char *control) {
+    RootfsConfig config = boot_darwin_root(rootfs, upper);
     return instance_serve_ex(worker, &config, NULL, control, NULL, 0, -1);
 }
 
-int instance_boot_darwin_restore(const char *worker, const char *rootfs, const char *control,
+int instance_boot_darwin_restore(const char *worker, const char *rootfs, const char *upper, const char *control,
                                  const char *restore_path, int restore_lazy, const InstanceSettings *settings) {
-    RootfsConfig config = {
-        .mounts = {{.host = rootfs, .guest = "/", .flags = 0}},
-        .count = 1,
-        .boot_darwin = 1,
-        .external_darwin_root = 1,
-    };
+    RootfsConfig config = boot_darwin_root(rootfs, upper);
     return instance_serve_ex(worker, &config, settings, control, restore_path, restore_lazy, -1);
 }

@@ -17,7 +17,13 @@
 #include "core/linux_errno.h"
 #include "core/task/clock.h"
 #include "core/task/task.h"
+#include "core/util/debug_options.h"
 #include "host/posix/snapshot_lazy.h"
+
+const DebugOptionInfo snapshot_session_debug_options[] = {
+    {"snapshot-profile", NULL, "report the size and time of the first peers' images of a multi-process snapshot"},
+    {NULL, NULL, NULL},
+};
 
 static void coord_wait_step(Instance *inst, KernelWakeWatch *watch, KernelThreadBlocker *blocker, int64_t deadline_ns) {
     int64_t now = kernel_clock_monotonic_ns();
@@ -401,7 +407,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
                 int64_t t0 = kernel_clock_monotonic_ns();
                 err = kernel_snapshot_capture(&control, &save, &writer);
                 int64_t dt_ms = (kernel_clock_monotonic_ns() - t0) / 1000000LL;
-                if (slot <= 4 && getenv("VMIA_SNAP_PROF")) {
+                if (slot <= 4 && debug_option("snapshot-profile")) {
                     fprintf(stderr, "vmia-snap-prof: slot=%u pid=%d err=%d bytes=%llu ms=%lld regions=%zu cache_backings=%u\n",
                             slot, (int)proc->pid, err, (unsigned long long)stream.bytes, (long long)dt_ms,
                             save.memory && save.memory->memory ? save.memory->memory->region_count : 0,

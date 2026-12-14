@@ -153,7 +153,7 @@ worker 的装配：`ELFRUN_ROOT`（默认 `/`）挂在 `/`，`/proc`、`/dev`、
 | `mmap(MAP_JIT)` | `fixed_native.c` `allocate_code` | 仅 macOS | `generate_code` 挡住；iOS 要线程化层（32 号文档 M1） |
 | `pthread_jit_write_protect_np` | `host_abilities.c`（原来 `fixed_native.c` 五处和 `jit_publish.h`） | 编译期 | iOS SDK 标为不可用；唯一的 `#if TARGET_OS_OSX` |
 | `sys_icache_invalidate` | `fixed_native.c`、`shadow_share.c`、`jit_publish.h` | 共用 | iOS 有；只在写代码时调用 |
-| `mach_make_memory_entry_64` 加可执行、可写两个别名 | `shadow_share.c`（`ELFRUN_SHADOW_SHARE`） | 仅 macOS | 共享的是代码银行，要 `generate_code`；iOS 上该共享的是线程化数组（数据），32 号文档第 4.3 节 |
+| `mach_make_memory_entry_64` 加可执行、可写两个别名 | `shadow_share.c`（`--debug shadow-share=auto|dual|jit|off`） | 仅 macOS | 共享的是代码银行，要 `generate_code`；iOS 上该共享的是线程化数组（数据），32 号文档第 4.3 节 |
 | `mach_vm_map`、`mach_vm_remap`、`mach_vm_deallocate`、`mach_vm_read_overwrite`、`mach_vm_copy`（都是 `mach_task_self()`） | `window_memory.c`、`fixed_native.c` | 共用 | 只对自己的任务，没有 `task_for_pid` 或别的任务端口。zig 的头里没有 `<mach/mach_vm.h>`，用的是 `tools/macos-sdk-stubs` 的声明；iOS SDK 是否声明没有验证（`vm_*` 的同名函数在 arm64 上等价） |
 | 分块窗口的保留（`darwin_space_init_chunked`；iOS worker 的 arena 8 GiB） | `window_memory.c`、`worker/ios_aarch64.c` | 共用；iOS 要权限 | app 的虚拟地址空间比 Mac 进程小得多：要 `com.apple.developer.kernel.extended-virtual-addressing`；arena 的合适大小要在设备上量 |
 | `__ulock_wait2`、`__ulock_wake`（私有接口） | `darwin_guest.c`（进程的信号事件） | iOS 要替代 | App Store 不收私有符号；换成 `os_sync_wait_on_address`（iOS 17.4、macOS 14.4；`instance_shared.c` 已经在用）。没有做 |

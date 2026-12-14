@@ -646,7 +646,6 @@ int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_dire
         return -1;
     }
     int boot_darwin = config->boot_darwin;
-    const char *env_upper = getenv("ELFRUN_ROOT_UPPER");
     int has_config_upper = config->count >= 2 && (config->mounts[1].flags & ROOTFS_UPPER);
     const char *upper_host = has_config_upper ? config->mounts[1].host : NULL;
     char guest_tmp[sizeof(fs->scratch) + sizeof("/tmp")];
@@ -663,19 +662,16 @@ int rootfs_init(Rootfs *fs, const RootfsConfig *config, const char *scratch_dire
         snprintf(guest_var_run, sizeof(guest_var_run), "%s/var_run", fs->scratch);
         if (mkdir(guest_var_run, 0755)) goto failed;
         var_run_dir = guest_var_run;
+        // Without --upper, the boot writes in an upper directory of its own.
         if (!has_config_upper) {
-            if (env_upper && *env_upper) {
-                auto_upper = env_upper;
-            } else {
-                if (!scratch_directory || !*scratch_directory) {
-                    snprintf(guest_tmp, sizeof(guest_tmp), "%s/tmp", fs->scratch);
-                    if (mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777)) goto failed;
-                    scratch_directory = guest_tmp;
-                }
-                snprintf(guest_upper, sizeof(guest_upper), "%s/upper", fs->scratch);
-                if (mkdir(guest_upper, 0755)) goto failed;
-                auto_upper = guest_upper;
+            if (!scratch_directory || !*scratch_directory) {
+                snprintf(guest_tmp, sizeof(guest_tmp), "%s/tmp", fs->scratch);
+                if (mkdir(guest_tmp, 0700) || chmod(guest_tmp, 01777)) goto failed;
+                scratch_directory = guest_tmp;
             }
+            snprintf(guest_upper, sizeof(guest_upper), "%s/upper", fs->scratch);
+            if (mkdir(guest_upper, 0755)) goto failed;
+            auto_upper = guest_upper;
             upper_host = auto_upper;
         }
     }

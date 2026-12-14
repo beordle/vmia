@@ -4,6 +4,7 @@
 #include "core/fd/sys_file.h"
 #include "core/instance/run_spec.h"
 #include "core/linux_errno.h"
+#include "core/util/debug_options.h"
 #include "display_headless.h"
 #include "wayland_kernel.h"
 #ifdef VMIA_HAS_COCOA
@@ -109,6 +110,12 @@ DarwinGui *darwin_gui_start_hal(const HostDisplayHal *hal, struct Instance *inst
     return start_with_hal(g, hal, instance, files, debug, out_callbacks, why, why_size);
 }
 
+const DebugOptionInfo darwin_gui_debug_options[] = {
+    {"wayland", NULL, "with --gui: trace the display's Wayland requests on stderr"},
+    {"gui-dump-png", "FILE", "with --gui or --gui=framebuffer on a Mac: write each frame the window shows to FILE as PNG"},
+    {NULL, NULL, NULL},
+};
+
 DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct KernelFiles *files,
                             int debug, char *why, size_t why_size) {
     DarwinGui *g = calloc(1, sizeof(*g));
@@ -131,7 +138,7 @@ DarwinGui *darwin_gui_start(const char *mode, struct Instance *instance, struct 
         hal = headless_display_hal(g->headless);
     } else {
 #ifdef VMIA_HAS_COCOA
-        g->cocoa = cocoa_display_create();
+        g->cocoa = cocoa_display_create(debug_option("gui-dump-png"));
         if (!g->cocoa) {
             snprintf(why, why_size, "cannot create Cocoa display");
             free(g);
