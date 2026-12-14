@@ -1,7 +1,7 @@
 <h1 align="center">VMIA</h1>
 
 <p align="center"><b>浏览器里存档，笔记本上读档：给正在运行的 Linux 程序加上存档和读档。</b><br>
-今天是 Linux 和 Windows，macOS 随后就到。不用虚拟机，不用 root，不用改程序。</p>
+支持 Linux、Windows 和 macOS（早期版本）。不用虚拟机，不用 root，不用改程序。</p>
 
 <p align="center">
   <a href="https://play.wisp.me"><b>▶ 在浏览器里试一试</b></a> ·

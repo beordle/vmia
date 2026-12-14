@@ -1,7 +1,7 @@
 <h1 align="center">VMIA</h1>
 
 <p align="center"><b>Save a running Linux process in your browser. Load it on your laptop.</b><br>
-Linux and Windows today; macOS is next. No VM. No root. No code changes.</p>
+Runs on Linux, Windows and macOS (early). No VM. No root. No code changes.</p>
 
 <p align="center">
   <a href="https://play.wisp.me"><b>▶ Try it in your browser</b></a> ·
