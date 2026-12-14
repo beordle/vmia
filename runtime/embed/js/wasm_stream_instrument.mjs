@@ -108,13 +108,35 @@ function stepInstr(buf, pos) {
     case 0x00: case 0x01: case 0x05: case 0x0b: case 0x0f:
     case 0x1a: case 0x1b:
       break;
-    case 0x02: case 0x03: case 0x04: { // block, loop, if: blocktype
+    case 0x02: case 0x03: case 0x04: case 0x06: { // block, loop, if, try: blocktype
       const bt = buf[pos];
       if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) {
         blockType = bt;
         pos++;
       } else {
         [blockType, pos] = readSleb(buf, pos);
+      }
+      break;
+    }
+    case 0x07: case 0x08: case 0x09: case 0x18: { // catch, throw, rethrow, delegate
+      [imm0, pos] = readUleb(buf, pos);
+      break;
+    }
+    case 0x0a: case 0x19: // throw_ref, catch_all
+      break;
+    case 0x1f: { // try_table: blocktype + vec(catch)
+      const bt = buf[pos];
+      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) {
+        blockType = bt;
+        pos++;
+      } else {
+        [blockType, pos] = readSleb(buf, pos);
+      }
+      let n; [n, pos] = readUleb(buf, pos);
+      for (let i = 0; i < n; ++i) {
+        const kind = buf[pos++];
+        if (kind === 0 || kind === 1) { [, pos] = readUleb(buf, pos); [, pos] = readUleb(buf, pos); }
+        else { [, pos] = readUleb(buf, pos); }
       }
       break;
     }
@@ -282,10 +304,12 @@ function rewriteFunctionBody(
   // contents BEFORE each suspendable call so we can spill/restore them cleanly.
   const instrs = [];
   let siteCount = 0;
+  let hasEh = false;
   let p = codeStart;
   while (p < codeEnd) {
     const start = p;
     const st = stepInstr(buf, p);
+    if (st.op === 0x06 || st.op === 0x08 || st.op === 0x0a || st.op === 0x1f) hasEh = true;
     let siteId = 0;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
@@ -293,7 +317,7 @@ function rewriteFunctionBody(
     instrs.push({op: st.op, start, end: st.next, imm0: st.imm0, blockType: st.blockType, siteId, spillTypes: null});
     p = st.next;
   }
-  if (siteCount === 0) return buf.subarray(bodyStart, bodyEnd);
+  if (siteCount === 0 || hasEh) return buf.subarray(bodyStart, bodyEnd);
 
   // Track block nesting & which sites lie inside each block + lightweight operand type stack.
   const blockStack = [];
@@ -312,13 +336,14 @@ function rewriteFunctionBody(
   let maxSpillI32 = 0, maxSpillI64 = 0, maxSpillF32 = 0, maxSpillF64 = 0;
   let maxArgI32 = 0, maxArgI64 = 0, maxArgF32 = 0, maxArgF64 = 0;
 
+  let unsafeBlockStack = false;
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
     if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) {
       if (ins.op === 0x04 && !unreachable) valStack.pop(); // if condition
       const s = new Set();
       blockSites.set(i, s);
-      blockStack.push({idx: i, op: ins.op, inElse: false, sites: s, elseSet: null});
+      blockStack.push({idx: i, op: ins.op, inElse: false, sites: s, elseSet: null, entryDepth: unreachable ? 0 : valStack.length});
       stackFrames.push({baseDepth: valStack.length, results: blockResults(ins.blockType), outerUnreachable: unreachable});
     } else if (ins.op === 0x05) {
       const top = blockStack[blockStack.length - 1];
@@ -329,7 +354,10 @@ function rewriteFunctionBody(
       valStack.length = sf.baseDepth;
       unreachable = sf.outerUnreachable;
     } else if (ins.op === 0x0b) {
-      blockStack.pop();
+      const closed = blockStack.pop();
+      if (closed.entryDepth > 0 && ((closed.sites?.size ?? 0) > 0 || (closed.elseSet?.size ?? 0) > 0)) {
+        unsafeBlockStack = true;
+      }
       const sf = stackFrames.pop();
       valStack.length = sf.baseDepth;
       for (const r of sf.results) valStack.push(r);
@@ -483,6 +511,15 @@ function rewriteFunctionBody(
     emitLoad(out, VALTYPE_I32, off);
     emitLocalSet(out, siteLocal);
     out.push(0x0b);
+  }
+
+  if (unsafeBlockStack) return buf.subarray(bodyStart, bodyEnd);
+  for (let i = 0; i < instrs.length; ++i) {
+    const ins = instrs[i];
+    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) && ins.blockType !== 0x40 &&
+        ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0)) {
+      return buf.subarray(bodyStart, bodyEnd);
+    }
   }
 
   function emitSiteInSet(siteSet) {
@@ -798,6 +835,9 @@ export function instrumentNativeWasm(bytes) {
           importedGlobalTypes.push(buf[p++]);
           p++; // mutability
           numImportedGlobals++;
+        } else if (kind === 4) { // WebAssembly Exception Handling Tag import (attribute + typeidx)
+          p++; // attribute (0x00)
+          [, p] = readUleb(buf, p);
         }
       }
     } else if (sec.id === 3) {
@@ -867,26 +907,33 @@ export function instrumentNativeWasm(bytes) {
       if ((meta.bitset[i >> 3] >> (i & 7)) & 1) tainted.add(numImportedFuncs + i);
     }
   } else {
-    const directCalls = Array.from({length: numDefined}, () => []);
+    // Reverse-adjacency BFS worklist: strict O(V + E) instead of O(V * E) fixed-point scan.
+    const callersOf = new Map();
     for (let i = 0; i < numDefined; ++i) {
+      const fidx = numImportedFuncs + i;
       let p = funcBodies[i].bodyStart;
       let lc; [lc, p] = readUleb(buf, p);
       for (let k = 0; k < lc; ++k) { [, p] = readUleb(buf, p); p++; }
       const end = funcBodies[i].bodyEnd - 1;
       while (p < end) {
         const st = stepInstr(buf, p);
-        if (st.op === 0x10) directCalls[i].push(st.imm0);
+        if (st.op === 0x10) {
+          let list = callersOf.get(st.imm0);
+          if (!list) { list = []; callersOf.set(st.imm0, list); }
+          list.push(fidx);
+        }
         p = st.next;
       }
     }
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (let i = 0; i < numDefined; ++i) {
-        const fidx = numImportedFuncs + i;
-        if (tainted.has(fidx)) continue;
-        for (const cal of directCalls[i]) {
-          if (tainted.has(cal)) { tainted.add(fidx); changed = true; break; }
+    const queue = [syscallFuncIdx];
+    for (let head = 0; head < queue.length; ++head) {
+      const cal = queue[head];
+      const callers = callersOf.get(cal);
+      if (!callers) continue;
+      for (const caller of callers) {
+        if (!tainted.has(caller)) {
+          tainted.add(caller);
+          queue.push(caller);
         }
       }
     }
