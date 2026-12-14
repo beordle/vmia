@@ -441,6 +441,10 @@ static void gather(Lift *l, unsigned op, int wide) {
     IrValue at = K64(l, (uint64_t)disp);
     if (!((d->sib & 7) == 5 && (d->modrm >> 6) == 0)) at = bin(l, IR_ADD, at, lift_read_reg(l, base, 8));
     if (d->has_fs || d->has_gs) at = bin(l, IR_ADD, at, lift_get(l, IR_I64, d->has_fs ? X86_SLOT_FS_BASE : X86_SLOT_GS_BASE));
+    // The elements' segment is the base's, as for any SIB operand: SS with RSP or RBP, where a
+    // non-canonical address is #SS, not #GP (Intel SDM vol. 2, exceptions of type 12; measured
+    // on Intel and AMD).
+    unsigned stack = lift_stack_segment(l) & IR_MEM_STACK;
     IrValue ilo = xmm(l, index), ihi = ymmh(l, index), mlo = xmm(l, mask), mhi = ymmh(l, mask);
     IrValue dlo = xmm(l, dst), dhi = ymmh(l, dst), e[8];
     for (unsigned j = 0; j < count; ++j) {
@@ -448,7 +452,7 @@ static void gather(Lift *l, unsigned op, int wide) {
         IrValue a = bin(l, IR_ADD, at, bin(l, IR_SHL, i, K64(l, scale)));
         if (l->asz == 4) a = lift_zext(l, lift_zext(l, a, IR_I32), IR_I64);
         IrValue on = top(l, element(l, mlo, mhi, j, n), n);
-        IrValue x = lift_load(l, lift_type(n), sel(l, on, a, safe_address(l)), 0);
+        IrValue x = lift_load(l, lift_type(n), sel(l, on, a, safe_address(l)), stack);
         e[j] = sel(l, on, x, element(l, dlo, dhi, j, n));
     }
     IrValue lo, hi;
