@@ -184,7 +184,8 @@ macOS 的"宿主原生地址"特例（`native_loopback_instance`、`kernel_udp_n
     部分写、`EPIPE` 的 `SIGPIPE`（`MSG_NOSIGNAL` 不发）、`recvmsg` 的 `TCP_CM_INQ`、`connect`/`accept`
     的等待。等待的循环（试、挂 watch、arm、再试、park 或睡）从 `unix_socket.c` 抽成
     `core/net/transport_wait.{h,c}`，AF_UNIX 和 TCP 共用；读了一部分的接收不 park（重跑不知道读过什么），
-    只窥视的可以。
+    只窥视的可以；它的等待以超时或信号结束时，已读的部分就是结果（`tcp_recvmsg` 返回 `copied`，
+    测试 `waitall-kept`）。
   - `core/net/socket.c` 只按 `state->lo` 分派：读、写、`recv*`/`send*`（含批量）、`poll`、`epoll`、
     `FIONREAD`/`SIOCINQ`/`SIOCOUTQ`/`SIOCATMARK`、`SO_ERROR`、`SO_ACCEPTCONN`、缓冲、`TCP_MAXSEG`、
     `TCP_INFO`、`shutdown`、`getpeername`，其余选项照旧存在描述的状态里并同步给端点（`SO_OOBINLINE`、
