@@ -1,47 +1,115 @@
-# VMIA
+<h1 align="center">VMIA</h1>
 
-**Pause a running Linux program, move it to another OS, and resume it. No VM, no root.**
+<p align="center"><b>Save a running Linux process in your browser. Load it on your laptop.</b><br>
+Linux and Windows today; macOS is next. No VM. No root. No code changes.</p>
 
-VMIA runs unmodified Linux ELF programs as ordinary user processes on Linux, macOS, Windows
-and WebAssembly (Node.js, browsers). It translates the guest's machine code and implements
-Linux system calls itself, in user space. It does not boot a kernel, and it does not need a
-container runtime or administrator rights. All hosts share the implementation of processes,
-files, sockets and snapshots. As a result, a snapshot taken on one host can be restored on another.
+<p align="center">
+  <a href="https://play.wisp.me"><b>▶ Try it in your browser</b></a> ·
+  <a href="#install">Install</a> ·
+  <a href="docs/guide.md">Guide</a> ·
+  <a href="README.zh-CN.md">中文</a>
+</p>
 
-<!-- HERO VIDEO (30 s): browser -> snapshot -> resume natively on a Mac -> back.
-     Shot list and commands: docs/launch/demo-script.md. Replace this comment with the video or GIF. -->
+<!-- HERO (30 s): a Python session in the browser -> Download file -> `vmia restore` in a Linux
+     terminal -> the variables are still there -> back to the browser. -->
 
-```text
-$ vmia run --name counter --cpu x86-64-v2 --root alpine.pack /bin/sh -c '...count...' &
-tick 900000
-$ vmia snapshot --exit counter counter.snap           # Linux process saved, then exits
-$ node runtime/embed/js/node.mjs ... restore ...      # same process, now inside WebAssembly
-tick 1000000
-tick 1100000
-```
+## Save here, load there
 
-The shell kept its counter in memory across the move. Every push to `main` carries a running
-guest between Linux x86-64, native Windows x64 and WebAssembly (Node.js), in all six directions,
-and checks that the count continues without missing or repeating a tick
-([`tests/migrate/across.py`](tests/migrate/across.py)). Linux ↔ macOS (Apple Silicon and Rosetta),
-WebAssembly ↔ macOS Rosetta and iOS Simulator ↔ macOS have been run by hand on a Mac and are not
-checked continuously ([capability matrix](tests/matrix/CAPABILITY_MATRIX.md)). Migration is alpha
-like the rest of VMIA: it is not yet part of the release archive checks.
+1. Open [play.wisp.me](https://play.wisp.me). A real Alpine Linux shell starts in a few seconds.
+2. Run something, then click **Download file** (or **Download & stop**). Your browser saves
+   `session.vmia-snap`, usually in `~/Downloads`.
+3. On your own Linux x86-64 machine:
 
-**Use case: AI agents that wait for a human.** An agent proposes a patch and asks for approval.
-VMIA saves the agent process, so the worker can be released. After approval, the agent resumes
-with the patch still in memory. The [coding-agent example](examples/coding-agent/README.md)
-runs offline without a model API key.
+   ```sh
+   curl -fsSL https://play.wisp.me/install.sh | sh
+   ~/.local/bin/vmia restore ~/Downloads/session.vmia-snap   # it continues where it stopped
+   ```
+
+   The first restore fetches the page's root file system (about 8 MiB) once and checks its
+   SHA-256. On Windows x64, in PowerShell:
+
+   ```powershell
+   irm https://play.wisp.me/install.ps1 | iex
+   & "$env:LOCALAPPDATA\Programs\vmia\vmia.exe" restore "$HOME\Downloads\session.vmia-snap"
+   ```
+
+**Share link** uploads the session instead and gives you a link that opens it in another browser
+for 7 days. **Load…** (or dropping a file on the page) takes a saved session back, or runs an
+x86-64 or AArch64 Linux program you drop in. macOS is compiled only: cross-built, not yet run on a
+Mac (the development suites run on an M1 Max), and the macOS build cannot restore the page's
+x86-64 sessions yet.
+
+## Install
+
+| Where | Command |
+| --- | --- |
+| Linux x86-64, Linux AArch64 | `curl -fsSL https://play.wisp.me/install.sh \| sh` |
+| Windows x64 (PowerShell) | `irm https://play.wisp.me/install.ps1 \| iex` |
+| macOS, Apple Silicon | `curl -fsSL https://play.wisp.me/install.sh \| sh` (compiled only: not yet run on a Mac) |
+| JavaScript: Node.js, browsers | `npm install @vmia/runtime` |
+
+The installers download a release archive from the wisp.me download mirror, or from GitHub
+Releases, check its SHA-256 and install `vmia` into your user directory without administrator
+rights: `~/.local/bin/vmia`, or `%LOCALAPPDATA%\Programs\vmia\vmia.exe` (added to your user PATH).
+`~/.local/bin` is not on every PATH; the installer then prints the full path to type and the line
+that adds it. To build from source, see [Build from source](#build-from-source).
+
+## Why it is different
+
+- **Any program, unmodified.** The whole process is saved: memory, threads, open files, pipes,
+  the terminal. It resumes at the instruction where it stopped.
+- **No kernel to boot.** The browser page shows a shell prompt in a few seconds
+  ([measurements](runtime/refactor/39-terminals.md)). It needs no COOP/COEP headers, so any static
+  host can serve it, and one `vmia.wasm` runs both x86-64 and AArch64 programs.
+- **Moves between operating systems.** Every push to `main` carries a running process between
+  Linux x86-64, Windows x64 on a real Windows machine and WebAssembly, in all six directions, and
+  checks that it continues without losing or repeating a step
+  ([`tests/migrate/across.py`](tests/migrate/across.py)). The Windows runner is a service: it runs
+  the worker without the default AppContainer sandbox (as `--sandbox none` does), so that sandbox
+  is not exercised there.
+
+## What it is not
+
+- **Not a security sandbox.** The guest runs with your account's permissions. For untrusted code,
+  including agent-generated code, run VMIA inside a separate OS sandbox or VM. Snapshots contain
+  guest memory and can hold credentials. See [SECURITY.md](SECURITY.md).
+- **Checkpoints, not a durable-execution engine.** A process resumes from its last save. Work
+  done after it is lost if the machine dies, and effects on the outside world (a request sent, a
+  file written outside the guest) are not undone or replayed. Connections to other machines do
+  not survive a restore: the program sees them reset and must reconnect.
+- **Not a full Linux kernel.** VMIA implements the interfaces programs use; some are missing or
+  wrong ([known defects](runtime/refactor/90-known-defects.md)). Some processes cannot be saved,
+  for example while a FUSE file system is mounted or an AF_UNIX socket has descriptors in
+  flight; `vmia snapshot` then says why and the process keeps running. A guest started with
+  `--cpu host` resumes only on the same kind of CPU (`vmia snapshot --same-cpu`).
+- **In a browser, the network goes through a relay** (TCP and DNS over a WebSocket, no UDP).
+- **Alpha.**
+
+## How it works
+
+VMIA runs unmodified Linux ELF programs as ordinary user processes on Linux, Windows and
+WebAssembly (Node.js, browsers), and on macOS in development builds. It translates the guest's
+machine code and implements Linux system calls itself, in user space. It does not boot a kernel,
+and it does not need a container runtime or administrator rights. All hosts share the
+implementation of processes, files, sockets and snapshots. As a result, a snapshot taken on one
+host can be restored on another.
+
+**Use case: programs that wait.** An AI agent proposes a patch and asks for approval. VMIA saves
+the agent process to a file, so the machine can be released; after approval, the agent resumes
+with the patch still in memory, wherever you load it. The
+[coding-agent example](examples/coding-agent/README.md) runs offline without a model API key.
 
 <p align="center">
   <a href="docs/blender/README.md"><img src="docs/blender/stack.gif" width="384" height="256" alt="Three rounded tiles separate, twist and stack again beneath a white V. Linux Blender rendered the animation in VMIA on Apple Silicon."></a>
 </p>
 
-Linux Blender 4.3 rendered this animation on the CPU inside VMIA on Apple Silicon. A test frame
-gave [identical pixels](docs/blender/README.md#compare-the-renders) on Linux x86-64, macOS Rosetta
-and Node.js WebAssembly.
+Linux Blender 4.3 rendered this animation on the CPU inside a development build of VMIA on Apple
+Silicon. A test frame gave [identical pixels](docs/blender/README.md#compare-the-renders) on
+Linux x86-64, macOS Rosetta and Node.js WebAssembly.
 
-## Try it in 60 seconds (Linux x86-64)
+## Build from source
+
+On Linux x86-64:
 
 Install [Zig 0.15.2](https://ziglang.org/download/) (`pip install ziglang==0.15.2` works) and
 put it on `PATH`, or set `ZIG=/path/to/zig`. Then run these commands from a clone of this repository:
@@ -59,22 +127,23 @@ dist/native/vmia shell -- sh -c 'uname -a; ls / | wc -l'  # Linux vmia 6.6.0 ...
 dist/native/vmia                                          # an interactive Alpine login shell
 ```
 
-The build took about 45 seconds on a 4-core x86-64 machine. Without `import`, `vmia shell` downloads
-the same image and verifies it on first use.
+Without `import`, `vmia shell` downloads the same image and verifies it on first use.
 
-### Snapshot and resume, in three commands
+### Snapshot and resume
 
 ```sh
 root=${VMIA_HOME:-$HOME/.vmia}/images/default/rootfs
 dist/native/vmia run --name counter --root "$root" /bin/sh -c \
   'i=0; while :; do i=$((i+1)); [ $((i % 100000)) = 0 ] && echo tick $i; done' &
-dist/native/vmia snapshot --exit counter counter.snap     # after a few ticks
+sleep 3                                                   # let it print a few ticks
+dist/native/vmia snapshot --exit counter counter.snap     # saves it; the source exits
+wait
 dist/native/vmia restore --root "$root" counter.snap      # counts on from the next tick; ^C to stop
 ```
 
-In our run, the source stopped at `tick 800000` and the restored process printed `tick 900000`
-next. `snapshot` without `--exit` leaves the process running. If VMIA cannot take a snapshot,
-`vmia snapshot` says why (`no snapshot: ...`) and exits 1. The process keeps running.
+The restored process prints the tick after the last one the source printed. `snapshot` without
+`--exit` leaves the process running. If VMIA cannot take a snapshot, `vmia snapshot` says why
+(`no snapshot: ...`) and exits 1. The process keeps running.
 
 ### Move it into WebAssembly
 
@@ -83,7 +152,9 @@ python3 runtime/tools/pack_rootfs.py alpine.tar.gz alpine.pack
 sh runtime/tools/build_wasm.sh dist/wasm                  # needs Zig; Node.js 22+ to run
 dist/native/vmia run --name counter --cpu x86-64-v2 --root alpine.pack /bin/sh -c \
   'i=0; while :; do i=$((i+1)); [ $((i % 100000)) = 0 ] && echo tick $i; done' &
+sleep 3
 dist/native/vmia snapshot --exit counter counter.snap
+wait
 node runtime/embed/js/node.mjs --wasm dist/wasm/vmia.wasm --image alpine=alpine.pack \
   --snapshot counter.snap restore --lazy --root alpine mem://snap
 ```
@@ -99,10 +170,10 @@ succeeds but nobody has run it on that host yet.
 
 | Host | Linux guest | Status |
 | --- | --- | --- |
-| Linux x86-64 | x86-64 | Runs; the reference host. Release-checked: run, snapshot, restore |
+| Linux x86-64 | x86-64 | Runs; the reference host. Release-checked: run, snapshot, restore. Restores the browser page's sessions (check H) |
 | Linux ARM64 | AArch64 | Runs (tested in QEMU) |
-| macOS, Apple Silicon | AArch64; x86-64 through Rosetta | Runs. Release-checked: AArch64 run, snapshot, restore. Engines: `shadow` and Apple Hypervisor (`hv`) |
-| Windows x64 | x86-64 | Runs. Every push to `main` runs the guest smoke test (about 300 checks) and migration on a native Windows machine |
+| Windows x64 | x86-64 | Runs. Every push to `main` runs the guest smoke test ([`tests/linux/smoke.c`](tests/linux/smoke.c), about 360 checks) and migration to and from Linux and WebAssembly on a real Windows machine, as a service without the default AppContainer sandbox. Restoring a session saved by the browser page has not been run on Windows yet |
+| macOS, Apple Silicon | AArch64; x86-64 through Rosetta | The release is compiled only: cross-built, not yet run on a Mac, AArch64 guests only. Development builds (Xcode) run the development suites on an M1 Max, with the `shadow` and Apple Hypervisor (`hv`) engines |
 | Windows ARM64 | AArch64 | Compiled only |
 | WebAssembly: Node.js, Chromium | x86-64, AArch64 | Runs; one `vmia.wasm` for both ISAs. Networking only through a Wisp relay (TCP and DNS, no raw UDP) |
 | iOS (in an app) | AArch64 | iOS Simulator only; physical devices are compiled only |
@@ -110,28 +181,16 @@ succeeds but nobody has run it on that host yet.
 See the [guide](docs/guide.md#platform-support) and [RELEASE_SUPPORT.md](RELEASE_SUPPORT.md) for
 what each release checks.
 
-## What VMIA is not
-
-- **Not a security sandbox.** The guest runs with your account's permissions. Use the native CLI
-  with trusted programs, root filesystems and snapshots only. For untrusted code, including
-  agent-generated code, run all of VMIA inside a separate OS sandbox or VM. Snapshots
-  contain guest memory and can hold credentials. See [SECURITY.md](SECURITY.md).
-- **Not a VM or a full Linux kernel.** VMIA implements the Linux interfaces that programs use.
-  Some interfaces are missing or wrong. See the
-  [known defects](runtime/refactor/90-known-defects.md).
-- **Not every process can be saved.** For example, VMIA refuses a snapshot while the instance has a FUSE
-  mount or an AF_UNIX socket with descriptors in flight. A guest started with `--cpu host` needs
-  `vmia snapshot --same-cpu` and can then resume only on the same kind of CPU.
-- **Not finished.** VMIA is alpha.
-
 ## Performance
 
-On Linux x86-64, compute-bound code takes 1.1 to 1.7 times as long as native code. SQLite, Python and
-`git` workloads take 2.2 to 2.8 times as long, and compiling a C project 4.6 times as long.
-Process creation is the slowest operation: `fork` takes about 10 times as long as native, and
-`fork`+`exec` about 20 times as long, which slows shell-heavy workloads.
-WebAssembly runs are slower again. See [docs/benchmarks.md](docs/benchmarks.md) for methods,
-machines and raw reports.
+On Linux x86-64, compute-bound code takes 1.1 to 2.0 times as long as native code, and SQLite,
+Python and `git` workloads 2.2 to 2.8 times as long; compiling a C project takes 4.6 times as
+long. Process creation is the slowest operation: `fork` takes about 10 times as long as native,
+and `fork`+`exec` about 20 times as long, which slows shell-heavy workloads. These are the
+`vmia-shadow` medians of one interleaved run (10 repetitions) on a shared 4-CPU x86-64 VM, from a
+build with uncommitted changes, with most results marked noisy:
+[`tests/perf/results/f457797-linux-x86_64.md`](tests/perf/results/f457797-linux-x86_64.md) says
+which to trust. WebAssembly runs are slower again. See [docs/benchmarks.md](docs/benchmarks.md).
 
 ## More
 
