@@ -975,6 +975,25 @@ static void store_fpu_environment(Insn *insn) {
     else STORE_AS("fnstenv");
 #undef STORE_AS
     if (guest_amd(state)) {
+        // FOP, FIP and FDP the image's, which XRSTOR loaded, but not from the CPU: an AMD CPU
+        // loses them while FSW.ES is clear whenever the host kernel saves its registers
+        // (shadow_entry.S, x86_save_vector).
+        const unsigned char *held = x86_xsave_area(state);
+        uint64_t held_bv;
+        memcpy(&held_bv, held + 512, 8);
+        if (held_bv & 1 && !(held[2] & 0x80)) {
+            uint16_t fop;
+            memcpy(&fop, held + 6, 2);
+            fop &= 0x7ff;
+            if (o16) {
+                memcpy(image + 6, held + 8, 2);
+                memcpy(image + 10, held + 16, 2);
+            } else {
+                memcpy(image + 12, held + 8, 4);
+                memcpy(image + 18, &fop, 2);
+                memcpy(image + 20, held + 16, 4);
+            }
+        }
         uint16_t fcs, fds;
         amd_x87_selectors(state, &fcs, &fds);
         memcpy(image + (o16 ? 8 : 16), &fcs, 2);

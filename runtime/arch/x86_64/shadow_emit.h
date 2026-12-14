@@ -137,18 +137,20 @@ typedef struct X86ThreadState {
     uint32_t has_fsgsbase;
     uint64_t hybrid_save[3];
     // Set when the guest's CPU is AMD's (GuestCpuModel.vendor), whose FOP, FIP and FDP change with
-    // every non-control x87 instruction and which XSAVE does not store while FSW.ES is clear (an
-    // AMD host's does not): the exit stub (shadow_entry.S, x86_save_vector) then stores them with
-    // FNSTENV into x87_env and puts them into the image, so that they outlive the engine
-    // (refactor/37-ir.md, 11.6).
+    // every non-control x87 instruction and which an AMD CPU's XSAVE does not store while FSW.ES is
+    // clear, nor keeps across the host kernel's saves of its registers (a context switch, a signal):
+    // the exit stub (shadow_entry.S, x86_save_vector) puts into the image those the image held when
+    // the thread entered translated code (stashed in x87_env, which translated code's FNSTENV after
+    // FLDENV, FRSTOR and FXRSTOR also uses) or those it noted since (x87_note), never the CPU's,
+    // so that they outlive the engine (refactor/37-ir.md, 11.6).
     uint32_t x87_capture;
     unsigned char x87_env[28];
     // The same thread's translated code, after each x87 instruction (X86TranslateRequest.vendor_amd):
     // the guest's FDP, FIP and FOP it left, each with whether it is newer than the thread state's
-    // image (the exit stub clears those, having put the CPU's into the image), and the segment of
-    // FDP's operand (FDS, which the image does not hold); shadow_abi.h,
-    // X86_X87_NOTE_*. A host signal's frame, which an AMD host's kernel saves without them, takes
-    // them from here (x86_resume_x87_pointers).
+    // image (the exit stub puts them into the image and clears those), and the segment of FDP's
+    // operand (FDS, which the image does not hold); shadow_abi.h, X86_X87_NOTE_*. A host signal's
+    // frame, which an AMD host's kernel saves without them, takes them from here
+    // (x86_resume_x87_pointers).
     unsigned char x87_note[24];
     // The engine's own (engine/shadow/x86_64.c, "Translating outside the lock"): the part of a
     // code bank the thread translates into.
@@ -244,7 +246,9 @@ static inline unsigned char *x86_xsave_area(X86ThreadState *state) {
 // guest of AMD's (X86ThreadState.x87_capture), FOP, FIP and FDP, which an AMD host's XSAVE does
 // not store while FSW.ES is clear (and the kernel's return loads from `fx`), are put back when
 // `fx` has none: those translated code noted since the thread last entered it (x87_note, the
-// guest's), else the thread state's image's, which the CPU had since (refactor/37-ir.md, 11.6).
+// guest's), else the thread state's image's, which the CPU had since (refactor/37-ir.md, 11.6). Since the
+// exit stub no longer reads the CPU's back (x86_save_vector), nothing the engine keeps depends on
+// this: it keeps the CPU's the guest's where the kernel would have dropped them.
 // Async-signal-safe.
 static inline void x86_resume_x87_pointers(const X86ThreadState *state, void *fx) {
     if (!state || !fx || !state->x87_capture) return;

@@ -6,9 +6,34 @@
 // Saves the guest's vector registers into the state, whose buffer then holds them (clears
 // X86_VECTOR_LIVE). Uses rax, rdx, r8 and RFLAGS: the guest's RFLAGS are already saved in every
 // path that uses this macro.
+//
+// A guest of AMD's (X86_X87_CAPTURE): an AMD CPU's XSAVE stores no FOP, FIP and FDP while FSW.ES is
+// clear, and the CPU itself does not keep them either: the host kernel saves a thread's registers
+// with XSAVES when another runs on its CPU and loads them back with XRSTORS, and a signal frame with
+// XSAVE, so a context switch or a signal while the guest runs zeroes them (refactor/37-ir.md, 11.6).
+// The engine keeps them instead: those the image held when the thread entered (x87_env, FOP at +6,
+// FIP at +8, FDP at +16 as in the image, stashed before XSAVE overwrites them; 0 while x87 was
+// initial) and those translated code noted since (x87_note), which go into the image; the CPU's are
+// never read back. With ES set, or the x87 state initial (XSTATE_BV bit 0 clear), the image is the
+// CPU's already.
 .macro x86_save_vector state
     lea r8, [\state + X86_XSAVE_BUFFER + 63]
     and r8, -64
+    cmp dword ptr [\state + X86_X87_CAPTURE], 0
+    je .Lstashed\@
+    xor eax, eax
+    xor edx, edx
+    mov word ptr [\state + X86_X87_ENV + 6], ax
+    test byte ptr [r8 + 512], 1
+    jz .Lstash\@
+    movzx eax, word ptr [r8 + 6]
+    mov word ptr [\state + X86_X87_ENV + 6], ax
+    mov rax, qword ptr [r8 + 8]
+    mov rdx, qword ptr [r8 + 16]
+.Lstash\@:
+    mov qword ptr [\state + X86_X87_ENV + 8], rax
+    mov qword ptr [\state + X86_X87_ENV + 16], rdx
+.Lstashed\@:
     mov eax, [\state + X86_XSAVE_MASK]
     mov edx, [\state + X86_XSAVE_MASK + 4]
     cmp dword ptr [\state + X86_USE_XSAVEOPT], 0
@@ -18,28 +43,33 @@
 .Lxsaveopt\@:
     xsaveopt64 [r8]
 .Lxsave_done\@:
-    // A guest of AMD's (X86_X87_CAPTURE): FOP, FIP and FDP, which an AMD host's XSAVE stores only
-    // while FSW.ES is set, go into the image from FNSTENV (FIP and FDP their low 32 bits, which
-    // x86_shadow_guest_fip makes whole), and FLDCW undoes FNSTENV's masking (with ES clear no
-    // exception it unmasks is pending). XRSTOR loads them back (AMD's whatever ES is). With ES
-    // set, or the x87 state initial (XSTATE_BV bit 0 clear), the image is the CPU's already.
     cmp dword ptr [\state + X86_X87_CAPTURE], 0
     je .Lcapture_done\@
-    mov byte ptr [\state + X86_X87_NOTE + X86_X87_NOTE_FDP_SET], 0 // the image is newer than the note
-    mov byte ptr [\state + X86_X87_NOTE + X86_X87_NOTE_FIP_SET], 0
     test byte ptr [r8 + 512], 1
-    jz .Lcapture_done\@
+    jz .Lnoted\@
     test byte ptr [r8 + 2], 0x80
-    jnz .Lcapture_done\@
-    fnstenv [\state + X86_X87_ENV]
-    fldcw [\state + X86_X87_ENV]
-    movzx eax, word ptr [\state + X86_X87_ENV + 18]
-    and eax, 0x7ff
+    jnz .Lnoted\@
+    cmp byte ptr [\state + X86_X87_NOTE + X86_X87_NOTE_FIP_SET], 0
+    je .Lfip_stashed\@
+    movzx eax, word ptr [\state + X86_X87_NOTE + X86_X87_NOTE_FOP]
+    mov rdx, qword ptr [\state + X86_X87_NOTE + X86_X87_NOTE_FIP]
+    jmp .Lfip\@
+.Lfip_stashed\@:
+    movzx eax, word ptr [\state + X86_X87_ENV + 6]
+    mov rdx, qword ptr [\state + X86_X87_ENV + 8]
+.Lfip\@:
     mov word ptr [r8 + 6], ax
-    mov eax, dword ptr [\state + X86_X87_ENV + 12]
-    mov qword ptr [r8 + 8], rax
-    mov eax, dword ptr [\state + X86_X87_ENV + 20]
+    mov qword ptr [r8 + 8], rdx
+    mov rax, qword ptr [\state + X86_X87_ENV + 16]
+    cmp byte ptr [\state + X86_X87_NOTE + X86_X87_NOTE_FDP_SET], 0
+    je .Lfdp\@
+    mov rax, qword ptr [\state + X86_X87_NOTE + X86_X87_NOTE_FDP]
+.Lfdp\@:
     mov qword ptr [r8 + 16], rax
+.Lnoted\@:
+    // The image is newer than the note now.
+    mov byte ptr [\state + X86_X87_NOTE + X86_X87_NOTE_FDP_SET], 0
+    mov byte ptr [\state + X86_X87_NOTE + X86_X87_NOTE_FIP_SET], 0
 .Lcapture_done\@:
     mov dword ptr [\state + X86_VECTOR_LIVE], 0
 .endm

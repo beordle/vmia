@@ -3352,33 +3352,20 @@ static uint64_t guest_insn_holding_locked(X86ShadowSpace *engine, uintptr_t fip,
 // translated code's address, becomes the guest instruction's whose translation that is (the last
 // that starts at or before it), as the guest's images and signal frames show it, and a FOP of it
 // (which the translation may encode with another ModRM) the guest instruction's. An FIP that is
-// not translated code's (the guest's own, loaded with FLDENV or FXRSTOR, or none) stays.
-//
-// A guest of AMD's (X86ThreadState.x87_capture) has only the low 32 bits of a translated FIP
-// (shadow_entry.S, x86_save_vector: FNSTENV's): the code bank whose address with those low bits
-// lies in it, at an x87 instruction's translation, is where it ran (refactor/37-ir.md, 11.6).
+// not translated code's (the guest's own, loaded with FLDENV or FXRSTOR, or none) stays. A guest of
+// AMD's (X86ThreadState.x87_capture) has the guest's own in the image while FSW.ES is clear (the exit
+// stub puts in what translated code noted, shadow_entry.S, x86_save_vector), and the CPU's, a
+// translated FIP, only with ES set.
 void x86_shadow_guest_fip(X86ThreadState *state) {
     X86ShadowSpace *engine = state->engine;
     unsigned char *image = x86_xsave_area(state);
     uint64_t xstate_bv, fip;
     memcpy(&xstate_bv, image + 512, 8);
     memcpy(&fip, image + 8, 8); // FXSAVE64's layout: a 64-bit FIP
-    if (!(xstate_bv & 1) || !fip) return;
-    int whole = in_bank(engine, (uintptr_t)fip);
-    if (!whole && !(state->x87_capture && fip <= UINT32_MAX)) return;
+    if (!(xstate_bv & 1) || !fip || !in_bank(engine, (uintptr_t)fip)) return;
     x86_shadow_lock(engine);
-    uint64_t guest = 0;
     int fop = -1;
-    if (whole) guest = guest_insn_holding_locked(engine, (uintptr_t)fip, &fop);
-    for (size_t i = 0; !whole && !guest && i < engine->bank_count; ++i) {
-        uintptr_t bank = (uintptr_t)engine->banks[i];
-        uint64_t low = (bank & ~(uint64_t)UINT32_MAX) | fip, candidates[2] = {low, low + (UINT64_C(1) << 32)};
-        for (unsigned c = 0; c < 2 && !guest; ++c) {
-            if (candidates[c] - bank >= X86_BANK_BYTES) continue;
-            guest = guest_insn_holding_locked(engine, (uintptr_t)candidates[c], &fop);
-            if (fop < 0) guest = 0; // not an x87 instruction's: not where it ran
-        }
-    }
+    uint64_t guest = guest_insn_holding_locked(engine, (uintptr_t)fip, &fop);
     x86_shadow_unlock(engine);
     if (!guest) return;
     memcpy(image + 8, &guest, 8);

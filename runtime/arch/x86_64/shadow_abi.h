@@ -105,15 +105,16 @@ extern uint32_t x86_darwin_state_offset;
 #define X86_IN_NATIVE_FS 3496
 #define X86_HAS_FSGSBASE 3500
 #define X86_HYBRID_SAVE 3504
-// Whether the thread's guest has AMD's x87 pointers (X86ThreadState.x87_capture), and the
-// environment the exit stub stores them with (x87_env, FNSTENV's 28 bytes).
+// Whether the thread's guest has AMD's x87 pointers (X86ThreadState.x87_capture), and 28 bytes
+// for them (x87_env): the exit stub's stash of the image's FOP (+6), FIP (+8) and FDP (+16), and
+// FNSTENV's environment after FLDENV, FRSTOR and FXRSTOR in translated code.
 #define X86_X87_CAPTURE 3528
 #define X86_X87_ENV 3532
 // A guest of AMD's: the x87 pointers its translated code's last x87 instruction left
 // (X86ThreadState.x87_note, emit_x87_note): FDP (8 bytes) at +0, FIP at +8, whether FDP is set at
 // +16 (a byte), the segment register of FDP's operand at +17 (a byte: its number, ES 0 to GS 5,
 // plus 1; 0 unknown, as after FLDENV: the guest's DS), FOP (2 bytes) at +20, whether FIP and FOP
-// are set at +22 (a byte). The exit stub clears both "set" bytes; the segment stays for the
+// are set at +22 (a byte). The exit stub puts what is set into the image and clears both "set" bytes; the segment stays for the
 // engine's FNSTENV, FNSAVE and FXSAVE, which store it as FDS (amd_x87_selectors).
 #define X86_X87_NOTE 3560
 #define X86_X87_NOTE_FDP 0
