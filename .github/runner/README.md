@@ -63,9 +63,9 @@ untrusted workflows or undo changes to a runner account. Follow
   (`runtime/refactor/53-merge-queue.md`).
 - Everyone else's pull requests and pushes are checked on GitHub's hosted runners
   (`.github/workflows/ci.yml`), which hold no secret and only `contents: read`: the checks
-  whose result depends on the machine (E, X and L in shards, and an ARM64 set), while the
-  machine-independent ones (builds for every host, sanitizers, external suites, Windows,
-  migration) run here only (`runtime/refactor/53-merge-queue.md`, section 6). Their caches
+  whose result depends on the machine (E, X and L in shards, and an ARM64 set) and the quick
+  ones a fork must not skip (A and the builds for every host), while the rest (V, sanitizers,
+  external suites, Windows, migration) run here only (`runtime/refactor/53-merge-queue.md`, section 6). Their caches
   are saved by the daily run on `main` alone; a pull request's run only reads them. The
   macOS archive runs on GitHub's hosted Apple Silicon runner the same way (`suites.yml`'s
   `macos-cross`, `release.yml`'s `verify-macos`), after a job of these runners built it:

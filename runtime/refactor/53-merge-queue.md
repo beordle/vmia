@@ -64,6 +64,14 @@ The work is split by **whether its result depends on the machine**, not by how h
   runner always shows the same CPU; three bugs in one day came out on hosted ones only. Pull
   requests from forks run this set alone: they never reach the project's runners (section 4,
   `.github/runner/README.md`).
+- **Also hosted, though machine-independent**: the quick checks that a pull request from a fork
+  must not go without until the queue, since it has no other run of them: A (layout, workflows with
+  actionlint, environment variables, core with the host compiler), the builds for every host (B:
+  macOS objects; C, D: the Windows x64 and ARM64 workers; G: macOS and iOS links; W: the Windows
+  host layer tests) and R (retired snapshot formats). Each was 1.5 to 12 minutes inside the old
+  single job, under the others' load. Of `--all-quick` (A B C D E G H I V W X L R) only V (vmia.wasm
+  built and run in Node, 17 minutes there) is left to the project's runners on x86-64; H (the browser
+  page) and I (Apple Silicon) skipped on hosted runners before and still would.
 
 ### 6.1 The hosted jobs
 
@@ -76,6 +84,7 @@ into an artifact.
 
 | Job | Runs | Runner |
 | --- | --- | --- |
+| `A`, `B`, `C`, `D`, `G`, `W`, `R (ubuntu-24.04)` | those letters of `check_build.sh` (A with actionlint 1.7.9, pinned by SHA-256) | ubuntu-24.04 |
 | `E (ubuntu-24.04)` | `tests/core`, `tests/cli`, the flaky self-test | ubuntu-24.04 |
 | `X (ubuntu-24.04)` | `tests/arch/run.sh x86_64` and `aarch64` (guests on three CPUs of qemu-aarch64) | ubuntu-24.04 |
 | `L I/4 (ubuntu-24.04)` | the I-th shard of `tests/linux/run.sh` and of L's other steps | ubuntu-24.04 |
@@ -93,7 +102,7 @@ caches (15 s of build, three minutes of guests, 15 s of L's other steps); `check
 with `LINUX_TEST_SHARD=I/4` took 57, 71, 99 and 76 s; X alone 235 s, E 70 s. On a hosted runner the
 build is cold unless the daily cache is there (the old single job's log does not separate it), and
 the runners are slower than that container: the expected wall time of `ci.yml` is that of its
-slowest job, X or a shard of L, guessed at 10 to 15 minutes against about 40 before; only a real
+slowest job, G, W, X or a shard of L, guessed at 10 to 15 minutes against about 40 before; only a real
 run says.
 
 ### 6.2 Shards of check L

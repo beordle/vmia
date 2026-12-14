@@ -6,7 +6,7 @@ description: >-
   runtime/refactor/53-merge-queue.md, section 6). The caller checks out the repository first.
 inputs:
   check:
-    description: "A letter of check_build.sh, or 'L I/N': shard I of N of check L's tests (tests/linux/shard.sh)"
+    description: "A letter of check_build.sh (A B C D E G R V W X L), or 'L I/N': shard I of N of check L (tests/linux/shard.sh)"
     required: true
   runner:
     description: The runner's label, for the cache's key and the summary
@@ -33,9 +33,27 @@ runs:
       run: |
         set -eu
         case $CHECK in
-        E|X|V|L|L\ [1-9]/[1-9]|L\ [1-9]/[1-9][0-9]|L\ [1-9][0-9]/[1-9][0-9]) ;;
-        *) echo "check: a letter of E, X, V, L, or 'L I/N', not '$CHECK'" >&2; exit 2 ;;
+        A|B|C|D|E|G|R|V|W|X|L|L\ [1-9]/[1-9]|L\ [1-9]/[1-9][0-9]|L\ [1-9][0-9]/[1-9][0-9]) ;;
+        *) echo "check: one of the letters A B C D E G R V W X L, or 'L I/N', not '$CHECK'" >&2; exit 2 ;;
         esac
+        # Check A lints the workflows with actionlint (runtime/tools/check_workflows.sh), which says
+        # it skipped without it, and parses them with PyYAML: both here, actionlint pinned by its
+        # release's SHA-256.
+        if [ "$CHECK" = A ]; then
+            python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
+            version=1.7.9
+            case $(uname -m) in
+            x86_64) arch=amd64 sum=233b280d05e100837f4af1433c7b40a5dcb306e3aa68fb4f17f8a7f45a7df7b4 ;;
+            aarch64) arch=arm64 sum=6b82a3b8c808bf1bcd39a95aced22fc1a026eef08ede410f81e274af8deadbbc ;;
+            esac
+            archive=$RUNNER_TEMP/actionlint.tar.gz
+            curl -fsSL -o "$archive" \
+                "https://github.com/rhysd/actionlint/releases/download/v$version/actionlint_${version}_linux_$arch.tar.gz"
+            echo "$sum  $archive" | sha256sum -c -
+            mkdir -p "$RUNNER_TEMP/actionlint"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/actionlint" actionlint
+            echo "ACTIONLINT=$RUNNER_TEMP/actionlint/actionlint" >>"$GITHUB_ENV"
+        fi
         # qemu for the aarch64 translator's guests on an x86-64 host (X); on ARM64 they run natively.
         if [ "$CHECK" = X ] && [ "$(uname -m)" = x86_64 ]; then
             sudo apt-get update
