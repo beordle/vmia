@@ -131,6 +131,6 @@
 | P2，受控交接 | 先支持可证明一致的只读版本，再支持具备独占写入权的受管存储 | 普通、懒恢复和多进程结果一致。注入版本变化、自动分叉冲突、源端断网、目标崩溃和提交应答丢失，验证不会双写或误绑定 |
 | P3，热插拔 | 明确允许脱离的目录、离线占位、重新接入 | 覆盖 cwd、关闭 fd 后仍有效的映射、dup/fork、锁、在途写入、过期回复与新旧设备同名 |
 
-沿用[快照单测](../../tests/core/test_snapshot.c)、[工作区测试](../../tests/core/test_cloudfs.c)、[跨宿主脚本](../../tests/migrate/hosts.sh)和 [Windows 预检](../../tests/release/windows_environment.ps1)。[文件名测试](../../tests/release/guest_names.sh) 需分开验证 Linux 私有语义和共享目录实际行为。使用兼容 Guest 架构的自托管节点，未覆盖的目标明确标为未测。
+沿用[快照单测](../../tests/core/test_snapshot.c)、[工作区测试](../../tests/core/test_cloudfs.c)、[跨宿主脚本](../../tests/migrate/hosts.sh)和 Windows 预检（`tests/release/windows_environment.ps1`，不在本分支上）。文件名测试（`tests/release/guest_names.sh`，同样不在本分支上）需分开验证 Linux 私有语义和共享目录实际行为。使用兼容 Guest 架构的自托管节点，未覆盖的目标明确标为未测。
 
 **第一项工程任务只做 P0。** 不改快照格式、挂载默认值、宿主 ACL 或用户文件。不据此宣称已实现跨机热迁移。

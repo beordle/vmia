@@ -320,10 +320,10 @@ event loss, guest-specific probes and full syscall recording.
 
 Run `moon run vmia:check-quick` for a local check. On Linux x86-64 or Apple Silicon
 macOS, `sh tests/release/check_host.sh` builds and tests a native archive.
-Pushes to `main` run [preflight](../.github/workflows/release-preflight.yml) on
+Pushes to `main` run the release preflight on the maintainers'
 [self-hosted runners](../CONTRIBUTING.md#self-hosted-runners). Publishing requires a
-[platform release tag](../.github/workflows/release.yml) (`v*`) or an
-[SDK alpha tag](../.github/workflows/npm-publish.yml) (`npm/vX.Y.Z-alpha.N`).
+platform release tag (`v*`) or an SDK alpha tag (`npm/vX.Y.Z-alpha.N`); [RELEASE_SUPPORT.md](../RELEASE_SUPPORT.md)
+says what each checks.
 
 ## License
 

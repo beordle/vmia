@@ -338,6 +338,14 @@ gVisor（Apache-2.0）、LTP（GPL-2.0-or-later / GPL-2.0-only / LGPL-2.1+）、
 - `runtime/tools/release/public.manifest`：排除清单。普通行在每次导出中排除；`pending:` 行只在 `--with-pending`
   时排除（第 4 节的 Mach-O guest，现在排除会破坏构建）；`deny-text:` 行是导出后对文本的禁止模式扫描
   （跳过 `third_party/` 和 `external/`）。每个模式必须至少匹配一个受跟踪文件，否则导出失败——过时的行不会悄悄失效。
+  `strip: NAME` 行把保留下来的文本文件里 `<!-- strip:NAME` 开头的行到 `<!-- /strip:NAME -->` 之间（含两行）去掉：
+  `private-ci`（AGENTS.md、CONTRIBUTING.md、RELEASE_SUPPORT.md 讲私有 runner 和工作流的段落），`darwin-guest`
+  （`runtime/README.md` 的 Mach-O guest 一节；它发不发布还没定，删掉这一行就发布这一节）。名字不标记任何块、
+  块没有闭合，导出都失败。
+- `--strict` 还检查导出树里 Markdown 文件的相对链接（`](PATH)`、`href=`、`src=`）：指向树里没有的路径就失败。
+  2026-12-14 起导出树里没有这样的链接（AGENTS、CONTRIBUTING、RELEASE_SUPPORT、guide 指向私有工作流的链接改为
+  上面的块或不带链接的文字；`03-files.md` 指向 `DARWIN_HANDOFF.md`、`47-hostfs-handoff.md` 指向本分支没有的两个
+  脚本的链接改为文字）。
 - `runtime/tools/release/export_public.sh`（POSIX sh，dash 下语法检查通过）：
   `sh runtime/tools/release/export_public.sh [--ref REF] [--with-pending] [--strict] [--list] OUT_DIR`。
   导出的是**提交**（`git ls-tree` + `git archive`），不是工作区，所以同一 REF 和清单总得到同一棵树（两次导出 `diff -r`

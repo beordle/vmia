@@ -483,7 +483,7 @@ Darwin 的 `getfsstat` 先列出显式挂载，再通过来宾 VFS 枚举 `/Syst
 检查 I 覆盖短缓冲区、计数和取表、白化的辅助卷、路径与描述符 UUID。
 `darwin_volume_attrs.c --measure-mounts` 在挂载表固定的叠加层上重复 100 次
 `MNT_NOWAIT` 计数加取表，核对条数并打印中位数和 p95，不设置耗时门槛。
-[完整系统检查](../DARWIN_HANDOFF.md) 另行使用 DesktopServices 转换路径，
+完整系统检查（`runtime/DARWIN_HANDOFF.md`，不在公开导出里）另行使用 DesktopServices 转换路径，
 可加测 Disk Arbitration 的磁盘描述。这两项依赖系统服务，检查 I 仅做编译检查。
 这些用例未覆盖外部磁盘热插拔或任意目录下的嵌套挂载。
 

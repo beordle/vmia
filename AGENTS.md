@@ -200,12 +200,17 @@ moon run vmia:ci-wine            # the Windows worker under wine (S, N, M), loca
 moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress suite (U)
 ```
 
+`.github/workflows/ci.yml` runs what `check_build.sh --all-quick` runs on GitHub's hosted runners,
+for a public repository's pushes and pull requests.
+
+<!-- strip:private-ci: the private repository's own CI; the public export leaves this out -->
 `runtime.yml` runs these suites on the project's own runners on each push to main (it calls
 `suites.yml`). Those machines are shared with other projects, and their job-start hook
 (`.github/runner/guard.sh`, installed by the host's administrator) runs only reviewed code: pushes
 to main, a manual run on main and release tags. `.github/workflows/regression.yml` (the suites on
 any branch, tag or commit, or some letters of `check_build.sh`) is refused by that hook until its
 policy allows it; until then, run the suites locally before pushing to main.
+<!-- /strip:private-ci -->
 
 Underlying scripts (still usable directly when running a single letter or sanitizer):
 
