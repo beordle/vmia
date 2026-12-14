@@ -69,6 +69,34 @@ Worker 的 `OffscreenCanvas`，在同一个 Worker 里画：帧从模块内存�
 - 无头 Chromium 的 WebGPU 要 `--enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan
   --use-vulkan=swiftshader --use-webgpu-adapter=swiftshader`：不加时拿得到适配器，但画布不呈现，或者
   设备丢失（"A valid external Instance reference no longer exists"）。检查 H 这样启动它。
+- 屏幕会丢：WebGPU 的设备（`device.lost`）和 WebGL2 的上下文（`webglcontextlost`）在 GPU 进程崩溃、
+  驱动重置、画布合成不了时都会丢，规范要应用自己处理。我们的一台 CI 机器（AMD EPYC 9754，无头 Chromium
+  153 和 160，SwiftShader 参数同上）上，worker 里的设备建得出来，但转交来的 OffscreenCanvas 一配置、
+  一呈现，设备就丢了（reason "destroyed"），之前页面从此一片空白。现在：
+  - `screen.mjs` 的 WebGPU 和 WebGL2 屏幕有 `lost`（丢了时 resolve 的 promise，带一句原因），2D 屏幕
+    没有。随时丢都算，不只在启动时；靠事件，不靠超时。
+  - `worker.mjs` 的 `follow` 跟着当前屏幕：丢了就让桌面先不画（`desktop.replaceScreen(null)`），向页面要
+    一张新画布（`need-canvas`，页面回 `canvas`）——画布一旦给出某种上下文就不能换，旧画布只能扔——
+    在新画布上按偏好列表里排在丢了的那种之后的再 `createScreen`（只往下走：WebGPU 丢了是 WebGL2，WebGL2 丢了是 2D，`?screen=` 排到前面的不会再回来），
+    交给桌面，告诉页面现在用哪种画（`drawn-with`，页面据此改 `globalThis.vmiaDrawnWith` 和状态栏），
+    再跟着新屏幕。`?gui` 桌面和 `mini_desktop.html` 的浮窗（`overlayScreen`）走同一条路。
+  - 页面（`page.mjs`、`index.html`）：`#screen` 成了装画布的 `div`，输入、焦点、指针捕获都挂在它上面，
+    换画布不用重挂；`mini_desktop.html` 换画布时把同样的处理函数挂到新画布上。
+  - 窗口的最后一帧归桌面（`desktop.mjs`）一家：guest 只在有损伤时才发帧，帧的字节只在 `present` 期间
+    有效，所以屏幕可能丢（WebGPU、WebGL2）或者正丢着时，桌面在 `present` 里复制一份（每窗口一块缓冲，
+    尺寸不变就复用；代价是每帧多一次 memcpy 和每窗口一份帧大小的内存）；屏幕不会丢（2D）时不留，
+    换到 2D 后也扔掉。屏幕只有由它做出来的纹理；新屏幕来了，桌面把每个窗口的这份帧上传一遍再画，
+    不等 guest。
+  - GPU 转发（`41-gpu.md`）：零拷贝时 `output.gl`、`output.vk` 是 `fromDevice(screen.device)`，和屏幕
+    共用设备，设备丢了它们也就死了：GL/Vulkan 客户端在丢了的设备上的调用按 WebGPU 规范应是空操作（`webgpu_gl.mjs`、`webgpu_vk.mjs` 的每条路没查过，比如读回用的 `mapAsync` 会 reject；没跑过有 GPU 客户端时的丢失），
+    `presentGpu` 交来的纹理是死设备上的，新屏幕（WebGL2/2D）没有 `presentGpuTexture`、`WebGPUGl` 也
+    没有 `readExportedPixels`，于是这些窗口在新屏幕上是空的，不影响其他窗口的绘制和输入。没做：在新
+    设备（或 WebGL2）上为 GL/Vulkan 客户端重建上下文，要重放它们的全部对象，不小。`output.gl` 是
+    另建的 WebGPU 设备或 WebGL2（不零拷贝）时不受屏幕丢失影响，它读回的帧照常留一份。
+  - `tools/build_html.py` 的单文件页面有自己的 worker，不跟屏幕丢失，丢了仍然空白（未做）。
+  - 测试钩子：`page.mjs` 的 `globalThis.vmiaLoseScreen()`（只给测试用）让 worker 调当前屏幕的
+    `lose()`：WebGPU `device.destroy()`，WebGL2 `WEBGL_lose_context.loseContext()`，和浏览器丢的走
+    同一条路。
 
 ## 5. 做到哪里了
 
@@ -78,6 +106,7 @@ Worker 的 `OffscreenCanvas`，在同一个 Worker 里画：帧从模块内存�
 | 实例内的 runner、wasm HAL、`vmia.mjs` 的显示接口 | Node 里 `vmia run --gui ROOT /usr/bin/weston-simple-shm`：0.6 秒出第一帧，画面与原生一致 |
 | 嵌套 weston 14 桌面（`--backend=wayland --renderer=pixman --fullscreen`，desktop-shell） | Node 里约 30 秒（解释器）出完整桌面：面板、时钟、壁纸 |
 | 页面的 WebGPU/WebGL2/Canvas2D 渲染和输入 | 无头 Chromium（SwiftShader）里检查 H：`tests/web/wl_window.c`（只用线协议的客户端）在三种渲染下都画对、点击改色、键码到达。嵌套 weston 14 桌面在 WebGPU 下约 90 秒出完整桌面，点面板的终端按钮约 2 分钟后开出 weston-terminal 和它的 shell。真 GPU、Safari、Firefox、触屏没试过 |
+| 屏幕丢失后换下一种画法 | 检查 H（无头 Chromium，SwiftShader）：`?screen=webgpu` 窗口画出后 `vmiaLoseScreen()`，换成 WebGL2，窗口从桌面留的帧重画、点击改色、键码到达；`?screen=webgl2` 同样换成 2D。浏览器自己丢设备的那台 CI 机器上没在这里重现过；真 GPU、GPU 进程崩溃、Safari、Firefox 没试过；GL/Vulkan 客户端不随屏幕迁移（见第 4 节） |
 | 桌面程序的 AOT 映像 | 未做；解释器下起 weston 约 20 秒（Node）到 90 秒（页面），开 weston-terminal 约 2 分钟 |
 
 ## 6. Apple Silicon 上的原生显示服务（实验）

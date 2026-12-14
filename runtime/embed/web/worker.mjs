@@ -24,7 +24,7 @@ import {WebGL2Gl} from './gl.mjs';
 import {WebGPUGl} from './webgpu_gl.mjs';
 import {WebGPUVk} from './webgpu_vk.mjs';
 import {Desktop} from './desktop.mjs';
-import {createScreen} from './screen.mjs';
+import {createScreen, SCREENS} from './screen.mjs';
 
 const TRANSLATE_EVERY_MS = 1000; // how often the interpreter's new blocks go to the translator
 // How long the translator worker stays without a request before it ends. A wasm memory never
@@ -154,7 +154,38 @@ function moduleLoader(store, url) {
 
 let vmia = null;
 let desktop = null;
+let screen = null; // the desktop's screen (screen.mjs), whichever kind draws now
 const early = []; // input and sizes that came before the instance started
+
+// A screen that can be lost (screen.mjs, `lost`: WebGPU's device, WebGL2's context) is followed:
+// once it is, at whatever time, the desktop draws on the next kind of `prefer` below the lost one
+// (WebGPU, then WebGL2, then 2D), on a new canvas the page gives (its context stays with the old one): `need-canvas` to the
+// page, `canvas` back. The page is told the kind that draws now (`drawn-with`). A guest's GPU
+// (output.gl, output.vk) made on the lost device is not made again (refactor/40-display.md, section 4).
+let canvasWanted = null;
+function follow(lost, prefer) {
+  lost.lost?.then(async ({message}) => {
+    if (screen !== lost) return;
+    console.warn(`vmia: screen: ${message}`);
+    trail(`screen: ${message}`);
+    screen = null;
+    desktop.replaceScreen(null);
+    // Down the list only (WebGPU, WebGL2, 2D): what ?screen= put first is not taken up again.
+    const rest = prefer.filter(kind => SCREENS.indexOf(kind) > SCREENS.indexOf(lost.kind));
+    try {
+      const canvas = await new Promise(resolve => {
+        canvasWanted = resolve;
+        postMessage({type: 'need-canvas'});
+      });
+      screen = await createScreen(canvas, rest);
+      desktop.replaceScreen(screen);
+      postMessage({type: 'drawn-with', kind: screen.kind, text: `${message}: now drawn with ${screen.kind}`});
+      follow(screen, rest);
+    } catch (error) {
+      postMessage({type: 'error', text: `vmia: ${message}, and then: ${error.message}`});
+    }
+  });
+}
 const rangeReaders = [];
 
 // Creates a synchronous HTTP 206 Range reader inside the Web Worker using synchronous
@@ -228,6 +259,11 @@ async function pushBackSnapshot(targetUrl) {
 }
 
 onmessage = async ({data}) => {
+  if (data.type === 'canvas') { // the page's new canvas, for follow
+    canvasWanted?.(data.canvas);
+    canvasWanted = null;
+    return;
+  }
   if (data.type !== 'start') {
     if (vmia) apply(data);
     else early.push(data);
@@ -280,7 +316,7 @@ onmessage = async ({data}) => {
     if (data.gui) return await startDesktop(wasm, pack, output, data, [...gpu, ...audio]);
     let gpuBackend = '';
     let overlayScreen = null;
-    if (data.canvas) overlayScreen = await createScreen(data.canvas, data.prefer);
+    if (data.canvas) overlayScreen = screen = await createScreen(data.canvas, data.prefer);
     if (data.gpu) {
       if (data.gpu !== 'webgl2' && overlayScreen && overlayScreen.kind === 'webgpu' && overlayScreen.device) {
         output.gl = WebGPUGl.fromDevice(overlayScreen.device, overlayScreen.adapterInfo);
@@ -308,6 +344,7 @@ onmessage = async ({data}) => {
       const proxy = new Proxy({}, {get: (_, name) => (...args) => vmia[name](...args)});
       desktop = new Desktop(overlayScreen, proxy, output.gl ?? null, info => postMessage({type: 'gui_window', ...info}));
       output.display = desktop;
+      follow(overlayScreen, data.prefer ?? SCREENS);
       guiOverlayArgs = ['--gui'];
     }
     vmia = await Vmia.load(wasm, output);
@@ -472,7 +509,7 @@ const networkOf = data => (data.wisp ? `, network through ${new URL(data.wisp).h
 
 // The desktop: the guest's windows on the page's canvas, the page's input to them.
 async function startDesktop(wasm, pack, output, data, gpu) {
-  const screen = await createScreen(data.canvas, data.prefer);
+  screen = await createScreen(data.canvas, data.prefer);
   let gpuBackend = '';
   if (data.gpu) {
     if (data.gpu !== 'webgl2' && screen.kind === 'webgpu' && screen.device) {
@@ -497,14 +534,17 @@ async function startDesktop(wasm, pack, output, data, gpu) {
   // the instance through `instance` once Vmia.load gave it.
   const proxy = new Proxy({}, {get: (_, name) => (...args) => instance[name](...args)});
   desktop = new Desktop(screen, proxy, output.gl);
+  follow(screen, data.prefer ?? SCREENS);
   vmia = instance = await Vmia.load(wasm, {...output, display: desktop});
   await takeRoot(pack);
   for (const message of early.splice(0)) desktop.input(message);
   desktop.input({type: 'screen', width: data.width, height: data.height, ratio: data.ratio});
   vmia.screen(data.width, data.height);
   const running = vmia.run(['run', '--gui', ...gpu, ...egressOf(data), '-w', '/root', 'rootfs', ...data.gui]);
-  postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm: ${data.gui.join(' ')} (drawn with ${screen.kind}${gpuBackend})${networkOf(data)}`,
-               screen: screen.kind});
+  // The kind that draws now: a screen lost before this was followed by `drawn-with`, in order.
+  const kind = screen?.kind ?? 'nothing yet';
+  postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm: ${data.gui.join(' ')} (drawn with ${kind}${gpuBackend})${networkOf(data)}`,
+               screen: screen?.kind});
   postMessage({type: 'exit', status: await running});
 }
 
@@ -673,6 +713,10 @@ function apply(message) {
   }
   if (message.type === 'push_back') {
     pushBackSnapshot(message.url);
+    return;
+  }
+  if (message.type === 'lose-screen') { // for the test only: page.mjs's vmiaLoseScreen
+    screen?.lose?.();
     return;
   }
   if (message.type === 'input') vmia.input(message.bytes);

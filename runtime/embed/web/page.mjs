@@ -7,7 +7,9 @@
 // (refactor/40-display.md): the guest runs COMMAND (by default a weston desktop) with a Wayland
 // compositor, and its windows are drawn on a canvas that the worker draws on itself. Pointer, wheel
 // and keys go to the worker; the terminal shows what the guest writes. ?screen=webgl2 or 2d asks
-// for that way of drawing first (else WebGPU, then WebGL2, then a 2D canvas).
+// for that way of drawing first (else WebGPU, then WebGL2, then a 2D canvas). When the way it draws
+// is lost (a WebGPU device, a WebGL2 context), the worker asks for a new canvas (`need-canvas`) and
+// draws on it the next way: the input is taken on #screen, the canvas's container, which stays.
 //
 // With ?gpu the guest has a GPU (vmia run --gpu; refactor/41-gpu.md): /dev/dri/renderD128, its
 // rendering on the worker's WebGL2.
@@ -132,7 +134,7 @@ worker.onmessage = ({data}) => {
   case 'status': say(data.text); break;
   case 'ready':
     say(data.text);
-    globalThis.vmiaDrawnWith = data.screen;
+    if (data.screen) globalThis.vmiaDrawnWith = data.screen;
     if (pushBackBtn) pushBackBtn.disabled = false;
     if (!gui) terminal.focus();
     break;
@@ -150,6 +152,11 @@ worker.onmessage = ({data}) => {
     // A push that was refused (vmia: no snapshot: core's reason) can be tried again.
     if (pushing) pushed();
     say(data.text, true);
+    break;
+  case 'need-canvas': newCanvas(); break;
+  case 'drawn-with':
+    say(data.text);
+    globalThis.vmiaDrawnWith = data.kind;
     break;
   case 'aot': globalThis.vmiaAot = data.aot; break;
   case 'audio-open': audioPlayer?.open(data.id, data.rate, data.channels, data.bits); break;
@@ -204,14 +211,11 @@ function startDesktop() {
   fit.fit();
   const element = document.getElementById('screen');
   element.tabIndex = 0;
-  const size = () => ({width: Math.max(1, Math.round(element.clientWidth)), height: Math.max(1, Math.round(element.clientHeight)),
-                       ratio: devicePixelRatio || 1});
-  const canvas = element.transferControlToOffscreen();
-  const {width, height, ratio} = size();
-  canvas.width = Math.round(width * ratio), canvas.height = Math.round(height * ratio);
+  const {width, height, ratio} = screenSize();
+  const canvas = offscreen(element.querySelector('canvas'));
   const prefer = query.get('screen') ? [query.get('screen'), 'webgpu', 'webgl2', '2d'] : undefined;
   worker.postMessage({type: 'start', gui, gpu, audio, canvas, width, height, ratio, prefer, ...settings}, [canvas]);
-  new ResizeObserver(() => worker.postMessage({type: 'screen', ...size()})).observe(element);
+  new ResizeObserver(() => worker.postMessage({type: 'screen', ...screenSize()})).observe(element);
   const at = event => {
     const rect = element.getBoundingClientRect();
     return {x: event.clientX - rect.left, y: event.clientY - rect.top};
@@ -240,6 +244,32 @@ function startDesktop() {
   element.addEventListener('keyup', key(false));
   element.focus();
 }
+function screenSize() {
+  const element = document.getElementById('screen');
+  return {width: Math.max(1, Math.round(element.clientWidth)), height: Math.max(1, Math.round(element.clientHeight)),
+          ratio: devicePixelRatio || 1};
+}
+
+// A canvas of the screen's, handed to the worker, its size the screen's in device pixels.
+function offscreen(element) {
+  const canvas = element.transferControlToOffscreen();
+  const {width, height, ratio} = screenSize();
+  canvas.width = Math.round(width * ratio), canvas.height = Math.round(height * ratio);
+  return canvas;
+}
+
+// The worker's screen was lost: a new canvas in the old one's place (the old one keeps its context).
+function newCanvas() {
+  const element = document.createElement('canvas');
+  document.querySelector('#screen > canvas').replaceWith(element);
+  const canvas = offscreen(element);
+  worker.postMessage({type: 'canvas', canvas}, [canvas]);
+}
+
+// For the test only (tests/web/page.mjs): loses the desktop's screen as a browser would (screen.mjs,
+// `lose`), to see it go on with the next way of drawing.
+globalThis.vmiaLoseScreen = () => worker.postMessage({type: 'lose-screen'});
+
 // For the test (tests/web): the terminal's text, as a person reads it; and vmiaAot, what became of
 // the code made ahead of time (worker.mjs).
 globalThis.vmiaScreen = () => {
