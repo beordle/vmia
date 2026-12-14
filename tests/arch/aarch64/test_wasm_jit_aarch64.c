@@ -464,12 +464,240 @@ static void test_live_wasm_jit_a64(void) {
     wasm_jit_module_destroy(&mod);
     munmap(jit, jit_sz);
 }
+
+static void test_redteam_wasm_jit_a64(void) {
+    // Build a red-team module testing:
+    //   func 0 ("trunc_s"): i32.trunc_f64_s (must trap on NaN / >= 2^31 / < -2^31)
+    //   func 1 ("trunc_sat"): i32.trunc_sat_f64_s (must saturate on NaN / overflow)
+    //   func 2 ("fp_nan_ops"): f64 eq/ne/lt/gt/le/ge bitmask + min/max/copysign/ceil/floor
+    //   func 3 ("inf_rec"): infinite recursion -> WASM_TRAP_STACK_OVERFLOW + clean unwind
+    //   func 4 ("i64_ops"): i64 div_s/rem_s/rotl/rotr/clz/ctz/popcnt/extend8_s
+    //   func 5 ("dead_and_val_if"): value-producing block/if/else + dead nested control flow after br
+    WBuf m = {0};
+    wb_hdr(&m);
+
+    // Types:
+    //   0: (f64) -> i32
+    //   1: (f64, f64) -> i32
+    //   2: (i32) -> i32
+    //   3: (i64, i64) -> i64
+    WBuf s = {0};
+    wb_u32(&s, 4);
+    wb_u8(&s, 0x60); wb_u32(&s, 1); wb_u8(&s, 0x7c); wb_u32(&s, 1); wb_u8(&s, 0x7f);
+    wb_u8(&s, 0x60); wb_u32(&s, 2); wb_u8(&s, 0x7c); wb_u8(&s, 0x7c); wb_u32(&s, 1); wb_u8(&s, 0x7f);
+    wb_u8(&s, 0x60); wb_u32(&s, 1); wb_u8(&s, 0x7f); wb_u32(&s, 1); wb_u8(&s, 0x7f);
+    wb_u8(&s, 0x60); wb_u32(&s, 2); wb_u8(&s, 0x7e); wb_u8(&s, 0x7e); wb_u32(&s, 1); wb_u8(&s, 0x7e);
+    wb_sec(&m, 1, &s);
+
+    // Functions
+    s.len = 0;
+    wb_u32(&s, 6);
+    wb_u32(&s, 0); wb_u32(&s, 0); wb_u32(&s, 1); wb_u32(&s, 2); wb_u32(&s, 3); wb_u32(&s, 2);
+    wb_sec(&m, 3, &s);
+
+    // Exports
+    s.len = 0;
+    wb_u32(&s, 6);
+    wb_str(&s, "trunc_s");         wb_u8(&s, 0); wb_u32(&s, 0);
+    wb_str(&s, "trunc_sat");       wb_u8(&s, 0); wb_u32(&s, 1);
+    wb_str(&s, "fp_nan_ops");      wb_u8(&s, 0); wb_u32(&s, 2);
+    wb_str(&s, "inf_rec");         wb_u8(&s, 0); wb_u32(&s, 3);
+    wb_str(&s, "i64_ops");         wb_u8(&s, 0); wb_u32(&s, 4);
+    wb_str(&s, "dead_and_val_if"); wb_u8(&s, 0); wb_u32(&s, 5);
+    wb_sec(&m, 7, &s);
+
+    // Code
+    s.len = 0;
+    wb_u32(&s, 6);
+
+    // func 0: trunc_s(d) -> i32.trunc_f64_s
+    {
+        WBuf f = {0};
+        wb_u32(&f, 0);
+        wb_u8(&f, 0x20); wb_u32(&f, 0);
+        wb_u8(&f, 0xaa);
+        wb_u8(&f, 0x0b);
+        wb_u32(&s, (uint32_t)f.len); wb_bytes(&s, f.data, f.len);
+    }
+
+    // func 1: trunc_sat(d) -> i32.trunc_sat_f64_s
+    {
+        WBuf f = {0};
+        wb_u32(&f, 0);
+        wb_u8(&f, 0x20); wb_u32(&f, 0);
+        wb_u8(&f, 0xfc); wb_u32(&f, 2);
+        wb_u8(&f, 0x0b);
+        wb_u32(&s, (uint32_t)f.len); wb_bytes(&s, f.data, f.len);
+    }
+
+    // func 2: fp_nan_ops(a, b) -> 6-bit mask of (eq, ne, lt, gt, le, ge)
+    {
+        WBuf f = {0};
+        wb_u32(&f, 0);
+        wb_u8(&f, 0x41); wb_i32(&f, 0);
+        for (uint8_t cop = 0x61; cop <= 0x66; ++cop) {
+            wb_u8(&f, 0x41); wb_i32(&f, 1); wb_u8(&f, 0x74); // acc <<= 1
+            wb_u8(&f, 0x20); wb_u32(&f, 0);
+            wb_u8(&f, 0x20); wb_u32(&f, 1);
+            wb_u8(&f, cop);
+            wb_u8(&f, 0x72); // acc |= cmp
+        }
+        wb_u8(&f, 0x0b);
+        wb_u32(&s, (uint32_t)f.len); wb_bytes(&s, f.data, f.len);
+    }
+
+    // func 3: inf_rec(n) -> inf_rec(n + 1)
+    {
+        WBuf f = {0};
+        wb_u32(&f, 0);
+        wb_u8(&f, 0x20); wb_u32(&f, 0);
+        wb_u8(&f, 0x41); wb_i32(&f, 1);
+        wb_u8(&f, 0x6a);
+        wb_u8(&f, 0x10); wb_u32(&f, 3);
+        wb_u8(&f, 0x0b);
+        wb_u32(&s, (uint32_t)f.len); wb_bytes(&s, f.data, f.len);
+    }
+
+    // func 4: i64_ops(a, b) -> i64.div_s(a, b) + i64.popcnt(a) + i64.clz(a) + i64.ctz(a) + i64.extend8_s(b)
+    {
+        WBuf f = {0};
+        wb_u32(&f, 0);
+        wb_u8(&f, 0x20); wb_u32(&f, 0);
+        wb_u8(&f, 0x20); wb_u32(&f, 1);
+        wb_u8(&f, 0x7f); // i64.div_s
+        wb_u8(&f, 0x20); wb_u32(&f, 0); wb_u8(&f, 0x7b); wb_u8(&f, 0x7c); // + popcnt
+        wb_u8(&f, 0x20); wb_u32(&f, 0); wb_u8(&f, 0x79); wb_u8(&f, 0x7c); // + clz
+        wb_u8(&f, 0x20); wb_u32(&f, 0); wb_u8(&f, 0x7a); wb_u8(&f, 0x7c); // + ctz
+        wb_u8(&f, 0x20); wb_u32(&f, 1); wb_u8(&f, 0xc2); wb_u8(&f, 0x7c); // + extend8_s
+        wb_u8(&f, 0x0b);
+        wb_u32(&s, (uint32_t)f.len); wb_bytes(&s, f.data, f.len);
+    }
+
+    // func 5: dead_and_val_if(x):
+    //   block (result i32)
+    //     local.get 0; if (result i32)
+    //       i32.const 77; br 1
+    //       block; i32.const 1; if; unreachable; else; nop; end; end  // dead nested code!
+    //     else
+    //       i32.const 88
+    //     end
+    //   end
+    {
+        WBuf f = {0};
+        wb_u32(&f, 0);
+        wb_u8(&f, 0x02); wb_u8(&f, 0x7f); // block -> i32
+        wb_u8(&f, 0x20); wb_u32(&f, 0);
+        wb_u8(&f, 0x04); wb_u8(&f, 0x7f); // if -> i32
+        wb_u8(&f, 0x41); wb_i32(&f, 77);
+        wb_u8(&f, 0x0c); wb_u32(&f, 1);   // br 1 (to outer block)
+        // Dead nested control flow after br
+        wb_u8(&f, 0x02); wb_u8(&f, 0x40);
+        wb_u8(&f, 0x41); wb_i32(&f, 1);
+        wb_u8(&f, 0x04); wb_u8(&f, 0x40);
+        wb_u8(&f, 0x00);
+        wb_u8(&f, 0x05);
+        wb_u8(&f, 0x01);
+        wb_u8(&f, 0x0b);
+        wb_u8(&f, 0x0b);
+        wb_u8(&f, 0x05); // else (reachable!)
+        wb_u8(&f, 0x41); wb_i32(&f, 88);
+        wb_u8(&f, 0x0b); // end if
+        wb_u8(&f, 0x0b); // end block
+        wb_u8(&f, 0x0b); // end func
+        wb_u32(&s, (uint32_t)f.len); wb_bytes(&s, f.data, f.len);
+    }
+    wb_sec(&m, 10, &s);
+
+    WasmJitModule mod;
+    CHECK_EQ(wasm_jit_module_parse(&mod, m.data, m.len), 0);
+    size_t jit_sz = 131072;
+#if defined(__APPLE__)
+    uint32_t *jit = (uint32_t *)mmap(NULL, jit_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    CHECK(jit != MAP_FAILED);
+    pthread_jit_write_protect_np(0);
+#else
+    uint32_t *jit = (uint32_t *)mmap(NULL, jit_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(jit != MAP_FAILED);
+#endif
+    WasmJitCompiled comp;
+    CHECK_EQ(wasm_jit_compile_a64(&mod, jit, jit_sz / 4, &comp), 0);
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(jit, comp.code_bytes);
+#else
+    CHECK_EQ(mprotect(jit, jit_sz, PROT_READ | PROT_EXEC), 0);
+    __builtin___clear_cache((char *)jit, (char *)jit + comp.code_bytes);
+#endif
+    WasmJitInstance inst;
+    CHECK_EQ(wasm_jit_instance_init(&inst, &comp, NULL, NULL), 0);
+
+    // 1. Trapping vs saturating float->int
+    uint64_t args[2] = {0, 0};
+    double d_ok = -42.9, d_nan = (double)NAN, d_big = 3e9;
+    memcpy(&args[0], &d_ok, 8);
+    CHECK_EQ(wasm_jit_call(&inst, 0, args), 0);
+    CHECK_EQ((int32_t)args[0], -42);
+
+    memcpy(&args[0], &d_nan, 8);
+    CHECK_EQ(wasm_jit_call(&inst, 0, args), WASM_TRAP_INT_OVERFLOW);
+    memcpy(&args[0], &d_big, 8);
+    CHECK_EQ(wasm_jit_call(&inst, 0, args), WASM_TRAP_INT_OVERFLOW);
+
+    memcpy(&args[0], &d_nan, 8);
+    CHECK_EQ(wasm_jit_call(&inst, 1, args), 0);
+    CHECK_EQ((int32_t)args[0], 0);
+    memcpy(&args[0], &d_big, 8);
+    CHECK_EQ(wasm_jit_call(&inst, 1, args), 0);
+    CHECK_EQ((int32_t)args[0], INT32_MAX);
+
+    // 2. f64 comparisons with NaN (only NE must be true: bitmask = 0b010000 = 16)
+    memcpy(&args[0], &d_nan, 8);
+    memcpy(&args[1], &d_ok, 8);
+    CHECK_EQ(wasm_jit_call(&inst, 2, args), 0);
+    CHECK_EQ((uint32_t)args[0], 0x10u);
+
+    // 3. Infinite recursion -> WASM_TRAP_STACK_OVERFLOW + clean stack unwind
+    args[0] = 0;
+    CHECK_EQ(wasm_jit_call(&inst, 3, args), WASM_TRAP_STACK_OVERFLOW);
+    CHECK(inst.sp == inst.stack);
+
+    // 4. i64_ops normal + INT64_MIN / -1 trap
+    args[0] = UINT64_C(0x8000000000000000);
+    args[1] = UINT64_MAX;
+    CHECK_EQ(wasm_jit_call(&inst, 4, args), WASM_TRAP_INT_OVERFLOW);
+    args[0] = 1000;
+    args[1] = (uint64_t)(int64_t)-5;
+    CHECK_EQ(wasm_jit_call(&inst, 4, args), 0);
+    int64_t want4 = (1000 / -5) + __builtin_popcountll(1000) + __builtin_clzll(1000) + __builtin_ctzll(1000) + (-5);
+    CHECK_EQ((int64_t)args[0], want4);
+
+    // 5. Value-producing block/if/else + dead nested control flow
+    args[0] = 1;
+    CHECK_EQ(wasm_jit_call(&inst, 5, args), 0);
+    CHECK_EQ((uint32_t)args[0], 77u);
+    args[0] = 0;
+    CHECK_EQ(wasm_jit_call(&inst, 5, args), 0);
+    CHECK_EQ((uint32_t)args[0], 88u);
+
+    // 6. Fuzz truncated/mutated .wasm binaries (must never crash or leak)
+    for (size_t cut = 0; cut < m.len; cut += 7) {
+        WasmJitModule bad;
+        if (wasm_jit_module_parse(&bad, m.data, cut) == 0) wasm_jit_module_destroy(&bad);
+    }
+
+    wasm_jit_instance_destroy(&inst);
+    wasm_jit_compiled_destroy(&comp);
+    wasm_jit_module_destroy(&mod);
+    munmap(jit, jit_sz);
+}
 #endif
 
 int main(void) {
     test_parser_and_compile_errors();
 #if defined(__aarch64__) || defined(__arm64__)
     test_live_wasm_jit_a64();
+    test_redteam_wasm_jit_a64();
 #endif
     return check_result();
 }

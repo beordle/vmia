@@ -125,6 +125,39 @@ static uint64_t helper_fp_binop(uint32_t op, uint64_t a, uint64_t b) {
     return r;
 }
 
+static int helper_trunc_trap(uint32_t op, uint64_t bits, uint64_t *out) {
+    int fp64 = (op == 0xaa || op == 0xab || op == 0xb0 || op == 0xb1);
+    double d;
+    if (!fp64) {
+        uint32_t w = (uint32_t)bits;
+        float f;
+        memcpy(&f, &w, 4);
+        d = (double)f;
+    } else {
+        memcpy(&d, &bits, 8);
+    }
+    if (isnan(d) || isinf(d)) return WASM_TRAP_INT_OVERFLOW;
+    double td = trunc(d);
+    switch (op) {
+    case 0xa8: case 0xaa: // i32.trunc_f32/f64_s: [-2147483648.0, 2147483647.0]
+        if (td < -2147483648.0 || td >= 2147483648.0) return WASM_TRAP_INT_OVERFLOW;
+        *out = (uint32_t)(int32_t)td;
+        return 0;
+    case 0xa9: case 0xab: // i32.trunc_f32/f64_u: [0.0, 4294967295.0]
+        if (td < 0.0 || td >= 4294967296.0) return WASM_TRAP_INT_OVERFLOW;
+        *out = (uint32_t)td;
+        return 0;
+    case 0xae: case 0xb0: // i64.trunc_f32/f64_s: [-2^63, 2^63)
+        if (td < -9223372036854775808.0 || td >= 9223372036854775808.0) return WASM_TRAP_INT_OVERFLOW;
+        *out = (uint64_t)(int64_t)td;
+        return 0;
+    default: // 0xaf, 0xb1: i64.trunc_f32/f64_u: [0, 2^64)
+        if (td < 0.0 || td >= 18446744073709551616.0) return WASM_TRAP_INT_OVERFLOW;
+        *out = (uint64_t)td;
+        return 0;
+    }
+}
+
 static uint64_t helper_trunc_sat(uint32_t subop, uint64_t bits) {
     double d;
     if (subop == 0 || subop == 1 || subop == 4 || subop == 5) {
@@ -1197,15 +1230,18 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             emit_push(&fc, 9);
             break;
         case 0xa8: case 0xa9: case 0xaa: case 0xab:
-        case 0xae: case 0xaf: case 0xb0: case 0xb1: { // trunc float -> int
-            int int64 = (op >= 0xae);
-            int fp64 = (op == 0xaa || op == 0xab || op == 0xb0 || op == 0xb1);
-            int is_u = (op == 0xa9 || op == 0xab || op == 0xaf || op == 0xb1);
-            emit_pop(&fc, 9);
-            a64_fmov_to_fp(b, fp64, 0, 9);
-            if (is_u) a64_fcvtzu(b, int64, fp64, 9, 0);
-            else a64_fcvtzs(b, int64, fp64, 9, 0);
-            emit_push(&fc, 9);
+        case 0xae: case 0xaf: case 0xb0: case 0xb1: { // trapping trunc float -> int
+            emit_pop(&fc, 1);
+            a64_mov_imm32(b, 0, op);
+            a64_mov_reg(b, 1, 2, R_VSP); // write result directly to [R_VSP]
+            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_trunc_trap);
+            a64_blr(b, 16);
+            A64Fixup ok_fx = a64_cbz_placeholder(b, 0, 0);
+            a64_str_uimm(b, 2, 0, R_INST, (uint32_t)offsetof(WasmJitInstance, last_trap));
+            fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_b_placeholder(b), &fc.err);
+            a64_patch_fixup(b, ok_fx, a64_pos(b));
+            a64_add_imm(b, 1, R_VSP, R_VSP, 8, 0);
+            fc.depth++;
             break;
         }
         case 0xb2: case 0xb3: case 0xb4: case 0xb5:
