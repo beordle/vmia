@@ -391,13 +391,17 @@ const KernelDarwinIdentity *darwin_device_identity(const KernelDarwinDevices *de
     return dev && dev->identity.platform_string[0] ? &dev->identity : &default_identity;
 }
 
+static const char platform_compatible[] = "J314cAP\0MacBookPro18,4\0AppleARM";
+
 static const DarwinIOProperty darwin_dev_platform_props[] = {
     {"model", DARWIN_PLATFORM_MODEL, DARWIN_IO_PROPERTY_DATA, sizeof(DARWIN_PLATFORM_MODEL)},
-    {"board-id", "Mac-VMIA", DARWIN_IO_PROPERTY_DATA, sizeof("Mac-VMIA")},
-    {"product-name", "VMIA Virtual Mac", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA Virtual Mac") - 1},
+    {"target-type", DARWIN_PLATFORM_TARGET_TYPE, DARWIN_IO_PROPERTY_DATA, sizeof(DARWIN_PLATFORM_TARGET_TYPE)},
+    {"compatible", platform_compatible, DARWIN_IO_PROPERTY_DATA, sizeof(platform_compatible)},
+    {"manufacturer", "Apple Inc.", DARWIN_IO_PROPERTY_DATA, sizeof("Apple Inc.")},
+    {"product-name", "MacBook Pro", DARWIN_IO_PROPERTY_STRING, sizeof("MacBook Pro") - 1},
     {"IOPlatformUUID", default_identity.platform_string, DARWIN_IO_PROPERTY_STRING,
      sizeof(default_identity.platform_string) - 1},
-    {"IOPlatformSerialNumber", "VMIA00000001", DARWIN_IO_PROPERTY_STRING, sizeof("VMIA00000001") - 1},
+    {"IOPlatformSerialNumber", "C02VM0000001", DARWIN_IO_PROPERTY_STRING, sizeof("C02VM0000001") - 1},
 };
 
 DarwinDevicePropertyTable darwin_device_platform_properties(void) {

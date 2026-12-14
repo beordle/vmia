@@ -29,7 +29,9 @@ enum { DARWIN_IFLIST_PER_INTERFACE = 180 + 60 + 104 };
 size_t darwin_device_iflist(struct Instance *instance, int family, int index, uint8_t *out);
 
 // The model reported by the virtual platform and CTL_HW.HW_TARGET.
-#define DARWIN_PLATFORM_MODEL "VMIA"
+#define DARWIN_PLATFORM_MODEL "MacBookPro18,4"
+#define DARWIN_PLATFORM_TARGET "J314cAP"
+#define DARWIN_PLATFORM_TARGET_TYPE "J314c"
 
 // Static property tables for each modeled device.
 DarwinDevicePropertyTable darwin_device_platform_properties(void);

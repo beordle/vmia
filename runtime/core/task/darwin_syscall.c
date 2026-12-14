@@ -7815,7 +7815,7 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
     [IO_REGISTRY_ROOT] = {.name = "Root", .class = "IORegistryEntry",
                           .planes = {{.children = IO_ENTRY_BIT(IO_PLATFORM)}, {.children = IO_ENTRY_BIT(IO_PLATFORM)}}},
     [IO_PLATFORM] = {
-        .name = "VMIA", .class = "IOPlatformExpertDevice",
+        .name = DARWIN_PLATFORM_TARGET, .class = "IOPlatformExpertDevice",
         .planes = {{"IOService:/",
                     IO_ENTRY_BIT(IO_RESOURCES) | IO_ENTRY_BIT(IO_ARM_IO) | IO_ENTRY_BIT(IO_POINTER) | IO_ENTRY_BIT(IO_KEYBOARD) |
                     IO_ENTRY_BIT(IO_ACCELERATOR) | IO_ENTRY_BIT(IO_PM_ROOT_DOMAIN) | IO_ENTRY_BIT(IO_NVRAM) |
@@ -12363,7 +12363,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     enum { BOOTARGS, OSTYPE, OSRELEASE, VERSION, OSVERSION, OSPRODUCTVERSION,
            OSRELEASETYPE, IOSSUPPORTVERSION,
            PAGE_SIZE, PAGE_SIZE_COMPAT, PAGE_SIZE_32, MAXPROC, HOSTNAME, HOSTID, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
-           MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, HW_TARGET, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
+           MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, HW_PRODUCT, HW_TARGET, HW_TARGETTYPE, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
            PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT };
     static const int guest_mibs[][2] = {
         [OSTYPE] = {1, 1},   // CTL_KERN, KERN_OSTYPE
@@ -12387,7 +12387,9 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [HW_NCPU] = {6, 3},   // CTL_HW, HW_NCPU
         [HW_MODEL] = {6, 2},  // CTL_HW, HW_MODEL
         [HW_MACHINE] = {6, 1}, // CTL_HW, HW_MACHINE
+        [HW_PRODUCT] = {6, 25}, // CTL_HW, HW_PRODUCT
         [HW_TARGET] = {6, 26}, // CTL_HW, HW_TARGET
+        [HW_TARGETTYPE] = {6, 0x10008}, // hw.targettype
     };
     static const char *const supported[] = {
         [BOOTARGS] = "kern.bootargs", [OSTYPE] = "kern.ostype", [OSRELEASE] = "kern.osrelease",
@@ -12404,7 +12406,9 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [HW_NCPU] = "hw.ncpu",
         [HW_MODEL] = "hw.model",
         [HW_MACHINE] = "hw.machine",
+        [HW_PRODUCT] = "hw.product",
         [HW_TARGET] = "hw.target",
+        [HW_TARGETTYPE] = "hw.targettype",
         [SANDBOX_SENTINEL] = "security.mac.sandbox.sentinel",
         [PRNG_RESEED] = "kern.prng.user_reseed_count",
         [PRNG_SCHED_RESEED] = "kern.prng.scheduled_reseed_count",
@@ -12507,9 +12511,15 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
             };
             length = sizeof(boottime);
             memcpy(output, &boottime, length);
-        } else if (i == HW_TARGET) {
+        } else if (i == HW_MODEL || i == HW_PRODUCT) {
             length = sizeof(DARWIN_PLATFORM_MODEL);
             memcpy(output, DARWIN_PLATFORM_MODEL, length);
+        } else if (i == HW_TARGET) {
+            length = sizeof(DARWIN_PLATFORM_TARGET);
+            memcpy(output, DARWIN_PLATFORM_TARGET, length);
+        } else if (i == HW_TARGETTYPE) {
+            length = sizeof(DARWIN_PLATFORM_TARGET_TYPE);
+            memcpy(output, DARWIN_PLATFORM_TARGET_TYPE, length);
         } else if (i == BOOTSESSIONUUID) {
             const KernelDarwinDevices *dev = task->process->instance ? task->process->instance->darwin_devices : NULL;
             const KernelDarwinIdentity *id = darwin_device_identity(dev);
