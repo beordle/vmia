@@ -51,8 +51,6 @@ typedef struct PosixSnapshotPeerOps {
     // Populates `save` and `memory` for `kernel_snapshot_capture` (required).
     // Returns NULL on success, or a human-readable refusal reason on failure.
     const char *(*prepare)(void *opaque, KernelSnapshotSave *save, MmSpace *memory);
-    // A seekable, private stream for the broker. Defaults to tmpfile().
-    FILE *(*open_stream)(void);
     // Called when the leader commits the snapshot and the peer must terminate (optional; defaults to _exit(0)).
     void (*on_commit)(void *opaque);
 } PosixSnapshotPeerOps;

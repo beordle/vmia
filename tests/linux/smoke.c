@@ -85,13 +85,38 @@
 #include <unistd.h>
 
 static int failures;
+// The names of the checks that failed, for the end of the output: what a log that keeps only its
+// last lines shows (the flaky runner's summary, tests/flaky).
+static char failed_names[512];
 
 static void report(const char *name, int ok, const char *detail) {
     if (ok) printf("ok %s\n", name);
     else {
         printf("FAIL %s: %s (errno %d)\n", name, detail, errno);
         ++failures;
+        size_t at = strlen(failed_names);
+        if (at < sizeof failed_names - 1) snprintf(failed_names + at, sizeof failed_names - at, " %s", name);
     }
+}
+
+// The end line of a run: PASSED, or FAILED after a line that names the checks that failed.
+static void print_verdict(void) {
+    if (failures) printf("failed checks:%s\n", failed_names);
+    printf("%s\n", failures ? "FAILED" : "PASSED");
+}
+
+// Where Linux's user address space ends on this machine (TASK_SIZE_MAX): 2^47 less a page with
+// four levels of page tables, 2^56 less a page with five (LA57, Intel's since Ice Lake server: Linux
+// lets a mapping there be named, by MAP_FIXED or a hint, and takes an FS or GS base there). Learned
+// from the kernel that runs the program rather than assumed: under vmia it is the guest's (four
+// levels: GuestAbi.task_size, runtime/abi/x86_64/signal_frame.c) whatever the host has; natively
+// the host's. The page below 2^56 less a page can be mapped only with five levels.
+static uint64_t user_space_end(void) {
+    const uint64_t five_levels = (UINT64_C(1) << 56) - 4096;
+    void *last = (void *)(uintptr_t)(five_levels - 4096);
+    void *at = mmap(last, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (at != MAP_FAILED) munmap(at, 4096); // a kernel without MAP_FIXED_NOREPLACE takes it as a hint
+    return at == last ? five_levels : (UINT64_C(1) << 47) - 4096;
 }
 
 static __thread int thread_local_value = 7;
@@ -107,8 +132,9 @@ static void check_startup(int argc, char **argv) {
 }
 
 // Addresses the program names high in the address space, below the end of Linux's x86-64 user
-// space (2^47 less a page): a hint is taken where nothing is mapped, and MAP_FIXED_NOREPLACE maps
-// there. 64-bit Wine puts its DLLs just below 0x700000000000 and reserves the top of the space.
+// space (2^47 less a page with four levels of page tables): a hint is taken where nothing is
+// mapped, and MAP_FIXED_NOREPLACE maps there. 64-bit Wine puts its DLLs just below 0x700000000000
+// and reserves the top of the space.
 static void check_memory_high(void) {
     size_t size = 1 << 16;
     void *want = (void *)(uintptr_t)0x6ffff0000000;
@@ -131,9 +157,11 @@ static void check_memory_high(void) {
         report("munmap-high", munmap(fixed_at, size) == 0 && mincore(fixed_at, size, (unsigned char[16]){0}) == -1 &&
                                   errno == ENOMEM, "the high mapping is gone");
     }
+    // At the end of the user address space (user_space_end): 2^56 less a page natively on a host
+    // with five levels of page tables, where the end of four levels can be mapped.
     errno = 0;
     report("mmap-past-user-space",
-           mmap((void *)(uintptr_t)0x7ffffffff000, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) ==
+           mmap((void *)(uintptr_t)user_space_end(), size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) ==
                    MAP_FAILED && errno == ENOMEM,
            "MAP_FIXED past the end of the user address space");
 }
@@ -742,7 +770,7 @@ static void check_overlay(void) {
     errno = 0;
     report("overlay-identity", !strcmp(contents("/etc/hostname"), "vmia\n") &&
                                open("/etc/hostname", O_WRONLY) == -1 && errno == EROFS, "/etc/hostname");
-    printf("%s\n", failures ? "FAILED" : "PASSED");
+    print_verdict();
 }
 
 static void check_proc_filesystems(void) {
@@ -2141,7 +2169,7 @@ static int record_lock_seen(const char *path) {
            (errno == EAGAIN || errno == EACCES);
 }
 
-static int lock_taken_fd; // where hold_lock_briefly says it has the lock
+static int lock_taken_fd; // where hold_lock_briefly says it has the lock, and that it lets go
 
 // Takes a write lock on the whole file, says so, and holds it a while before the child exits,
 // which releases it.
@@ -2151,7 +2179,9 @@ static int hold_lock_briefly(const char *path) {
     if (fd < 0 || fcntl(fd, F_SETLK, &lock) || write(lock_taken_fd, "l", 1) != 1) return 0;
     struct timespec time = {0, 50 * 1000000L};
     nanosleep(&time, NULL);
-    return 1;
+    // Said before the lock goes, with the process: a lock granted before this byte was granted
+    // while this process held it.
+    return write(lock_taken_fd, "u", 1) == 1;
 }
 
 // Locks hold between processes, so the file they are on is one that every process of the test
@@ -2223,14 +2253,14 @@ static void check_locks(void) {
     int signalled = read(ends[0], &byte, 1) == 1;
     int rw = open(path, O_RDWR);
     struct flock wanted = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
     int waited = fcntl(rw, F_SETLKW, &wanted) == 0;
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    long elapsed_ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+    // Granted only once the child let go of it: its last byte is in the pipe already. Whether the
+    // call had to wait for that is the scheduler's; that it was not granted before is the lock's.
+    struct pollfd after = {.fd = ends[0], .events = POLLIN};
+    waited = waited && poll(&after, 1, 0) == 1 && read(ends[0], &byte, 1) == 1 && byte == 'u';
     // The child is waited for whatever the rest says: one left unreaped is a later check's child.
     int child_ok = exit_status(pid) == 0;
-    report("fcntl-setlkw", signalled && waited && elapsed_ms >= 20 && child_ok, "F_SETLKW did not wait");
+    report("fcntl-setlkw", signalled && waited && child_ok, "F_SETLKW took the lock before its holder let go");
     close(rw);
     close(ends[0]);
     close(other);
@@ -4889,7 +4919,7 @@ int main(int argc, char **argv) {
     // a root the host refuses the worker's user).
     if (argc == 2 && !strcmp(argv[1], "special-files")) {
         check_special_files();
-        printf("%s\n", failures ? "FAILED" : "PASSED");
+        print_verdict();
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "stdio")) return run_stdio();
@@ -4911,22 +4941,22 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "statwalk")) return statwalk(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "immutable")) {
         check_immutable();
-        printf("%s\n", failures ? "FAILED" : "PASSED");
+        print_verdict();
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "immutable-changed")) {
         check_immutable_changed();
-        printf("%s\n", failures ? "FAILED" : "PASSED");
+        print_verdict();
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "paths")) {
         check_paths();
-        printf("%s\n", failures ? "FAILED" : "PASSED");
+        print_verdict();
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "external")) {
         check_external();
-        printf("%s\n", failures ? "FAILED" : "PASSED");
+        print_verdict();
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "fault")) {
@@ -4973,6 +5003,6 @@ int main(int argc, char **argv) {
     check_exec_threads();
     check_broker();
     check_faults();
-    printf("%s\n", failures ? "FAILED" : "PASSED");
+    print_verdict();
     return failures != 0;
 }
