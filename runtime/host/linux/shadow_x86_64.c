@@ -1002,11 +1002,16 @@ __asm__(
     ".popsection\n"
 );
 
+// The kernel's XSAVE of a signal frame drops an AMD CPU's x87 pointers, and sigreturn loads the
+// frame's: a guest of AMD's gets them back where it goes on, whatever the signal (a write watch, a
+// page made, a system call caught, a kick or a guest's signal: LinuxEngine.signal_frame).
+static void shadow_signal_frame(LinuxGuestThread *thread, void *context) {
+    x86_resume_x87_pointers(thread_state(thread), ((ucontext_t *)context)->uc_mcontext.fpregs);
+}
+
 void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
     enum { RFLAGS_TF = 0x100, RFLAGS_AC = 0x40000 };
-    // The kernel's XSAVE of the frame drops an AMD CPU's x87 pointers, and sigreturn loads the
-    // frame's: a guest of AMD's gets them back where it goes on (a write watch, a page made).
-    x86_resume_x87_pointers(thread_state(linux_thread_current()), ((ucontext_t *)context)->uc_mcontext.fpregs);
+    shadow_signal_frame(linux_thread_current(), context);
     // A page of a chunked window's tables that translated code reads first: made, and the read goes
     // again (arch/window.h).
     // Translated code reads its own window's tables: the faulting thread's space's. (Another
@@ -1116,6 +1121,7 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
 
 void linux_hybrid_on_sigsys_c(int signal, siginfo_t *info, void *context) {
     (void)signal;
+    shadow_signal_frame(linux_thread_current(), context);
     X86ThreadState *state = thread_state(linux_thread_current());
     if (state && info && info->si_code == SYS_SECCOMP) {
         GuestContext regs;
@@ -1595,6 +1601,7 @@ const LinuxEngine linux_shadow_engine = {
     .forget = shadow_forget,
     .kick = shadow_kick,
     .interrupted = shadow_interrupted,
+    .signal_frame = shadow_signal_frame,
     .arch_prctl = shadow_arch_prctl,
     .thread_bases = shadow_thread_bases,
     .mapped_file = linux_shadow_mapped_file,

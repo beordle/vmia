@@ -54,6 +54,16 @@ static void test_forbidden(void) {
     CHECK_EQ(stop_pc, guest_pc(0));
 }
 
+// PACIA of the host's own: what the guest's PACIASP on the host's baseline signs with, the same key
+// (this process's) and SP as the modifier. Written as its encoding, PACIA x17, x16, so that no
+// assembler flag for pointer authentication is needed.
+static uint64_t host_pacia(uint64_t pointer, uint64_t modifier) {
+    register uint64_t x17 __asm__("x17") = pointer;
+    register uint64_t x16 __asm__("x16") = modifier;
+    __asm__ volatile(".inst 0xdac10211" : "+r"(x17) : "r"(x16));
+    return x17;
+}
+
 // PACIASP where the model has no PAC: x30 stays as it is, as on a CPU without it.
 static void test_hint(void) {
     static const uint32_t code[] = {0xd503233fu}; // paciasp
@@ -64,7 +74,9 @@ static void test_hint(void) {
         reset_registers();
         state.saved_x[30] = (uint64_t)(uintptr_t)guest;
         CHECK_EQ(run(code, 1, NULL, NULL), STOPPED_SVC);
-        CHECK(state.saved_x[30] != (uint64_t)(uintptr_t)guest);
+        // As the host signs it: a pointer authentication code can come out 0 and leave x30 as it
+        // was (rarely, with the process's random key), so "it changed" is no test of signing.
+        CHECK_EQ(state.saved_x[30], host_pacia((uint64_t)(uintptr_t)guest, state.saved_sp));
     }
 }
 

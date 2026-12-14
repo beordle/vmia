@@ -184,6 +184,11 @@ typedef struct {
     // In the handler of LINUX_KICK_SIGNAL on the kicked thread, with the handler's ucontext_t:
     // sends the thread on toward its safe point from where the signal interrupted it.
     void (*interrupted)(LinuxGuestThread *thread, void *context);
+    // Optional. First in every host signal handler that may return into `thread`'s code through the
+    // kernel's frame (`context`, the handler's ucontext_t), before anything reads or changes it: puts
+    // back in the frame what the host kernel's frame does not keep of the guest's state (an AMD
+    // CPU's x87 pointers while FSW.ES is clear: x86_resume_x87_pointers). Async-signal-safe.
+    void (*signal_frame)(LinuxGuestThread *thread, void *context);
     // arch_prctl(2) of `thread`, in its system call: the FS base it sets is the thread's guest_fs
     // afterwards. Returns what the call returns.
     int64_t (*arch_prctl)(LinuxGuestThread *thread, uint64_t code, uint64_t argument);

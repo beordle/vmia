@@ -96,11 +96,14 @@ static void interrupt_task(KernelTask *task);
 // it was sent to (tkill, tgkill) or the process. Also the handler of kicks, which share the
 // guest's signal 64 (LINUX_KICK_SIGNAL): it sends the kicked thread on toward its safe point.
 void linux_signals_catch(int signal, siginfo_t *info, void *context) {
+    LinuxGuestThread *thread = linux_thread_current();
+    // Whatever the signal, the kernel's frame returns into the guest's code: the engine puts back
+    // what the frame did not keep (LinuxEngine.signal_frame).
+    if (thread && (*host->engine)->signal_frame) (*host->engine)->signal_frame(thread, context);
     // The reaper supplies the canonical status and guest identity. The host's
     // raw child signal can arrive after the guest PID has been reaped.
     if (signal == SIGCHLD && info->si_code > 0) return;
     int saved_errno = errno;
-    LinuxGuestThread *thread = linux_thread_current();
     if (signal == LINUX_KICK_SIGNAL && linux_thread_is_kick(thread, info)) {
         if (thread) {
             linux_thread_steer_host_call(context);
