@@ -28,7 +28,8 @@
 typedef struct {
     uint64_t r[8];
     uint64_t pc;
-    unsigned char v[32]; // two 128-bit slots
+    unsigned char v[32];      // two 128-bit slots
+    unsigned char scratch[32]; // scratch span for LOAD_STATE / STORE_STATE
 } TestState;
 
 static uint64_t test_helper_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
@@ -51,6 +52,8 @@ static const IrGuest test_guest = {
     .name = "test",
     .state_size = sizeof(TestState),
     .pc_offset = (uint32_t)offsetof(TestState, pc),
+    .scratch_offset = (uint32_t)offsetof(TestState, scratch),
+    .scratch_size = sizeof(((TestState *)0)->scratch),
     .helpers = test_helpers,
     .helper_count = 1,
 };
@@ -558,6 +561,192 @@ static void test_diff_random_ir_blocks(void) {
         ir_block_destroy(&b);
     }
 }
+
+static void test_diff_redteam_cold_state_v128_fp(void) {
+    TestRam ram;
+    for (size_t i = 0; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)(i * 29u + 7u);
+
+    // 1. IR_OP_COLD + early fault vs normal completion
+    {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0xb000);
+        IrValue a = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+        IrValue addr = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[1]));
+        // This PUT becomes IR_OP_COLD after ir_optimize because the next insn overwrites r[2]
+        // after a potentially faulting LOAD.
+        ir_put(&b, (uint32_t)offsetof(TestState, r[2]), ir_bin(&b, IR_ADD, a, ir_const(&b, IR_I64, 111)));
+        ir_begin_insn(&b, 0xb004);
+        IrValue loaded = ir_load(&b, IR_I64, addr, 0);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[2]), ir_bin(&b, IR_ADD, loaded, ir_const(&b, IR_I64, 222)));
+        ir_term_jump(&b, 0xb008);
+        ir_optimize(&b);
+
+        TestState st;
+        memset(&st, 0, sizeof(st));
+        st.r[0] = 50;
+        st.r[1] = 16; // valid load
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        st.r[1] = 252; // faulting load -> cold PUT r[2]=161 must be visible!
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        diff_block(&b, &st, sizeof(st), &ram, 0);
+        ir_block_destroy(&b);
+    }
+
+    // 2. LOAD_STATE / STORE_STATE (cond=IR_NONE, cond=0, cond=1, and fault)
+    {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0xb100);
+        IrValue src = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+        IrValue dst = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[1]));
+        IrValue cond = ir_get(&b, IR_I32, (uint32_t)offsetof(TestState, r[2]));
+        ir_load_state(&b, src, (uint32_t)offsetof(TestState, scratch), 24, 0);
+        ir_store_state(&b, dst, (uint32_t)offsetof(TestState, scratch), 24, cond, 0);
+        ir_term_jump(&b, 0xb104);
+
+        TestState st;
+        memset(&st, 0, sizeof(st));
+        st.r[0] = 8;
+        st.r[1] = 64;
+        st.r[2] = 0; // store skipped
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        st.r[2] = 1; // store executed
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        st.r[1] = 240; // store faults when cond=1, succeeds when cond=0
+        st.r[2] = 0;
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        st.r[2] = 1;
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        ir_block_destroy(&b);
+    }
+
+    // 3. Full V128 vector suite + V128 LOAD/STORE/ZEXT/TRUNC/SELECT/bitwise
+    {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0xb200);
+        IrValue va = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 16), 0);
+        IrValue vb = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 32), 0);
+        IrValue sc = ir_get(&b, IR_I32, (uint32_t)offsetof(TestState, r[0]));
+        IrValue vc = ir_vec(&b, IR_VADD, 0, va, vb);
+        vc = ir_vec(&b, IR_VSUB, 1, vc, vb);
+        vc = ir_vec(&b, IR_VMUL, 2, vc, va);
+        vc = ir_vec(&b, IR_VCMPEQ, 0, vc, va);
+        vc = ir_vec(&b, IR_VMINU, 0, vc, vb);
+        vc = ir_vec(&b, IR_VMAXU, 1, vc, va);
+        vc = ir_vec(&b, IR_VEXTMUL, 1, vc, vb);
+        IrValue sp = ir_vec(&b, IR_VSPLAT, 2, sc, IR_NONE);
+        vc = ir_bin(&b, IR_XOR, vc, sp);
+        vc = ir_bin(&b, IR_ANDN, vc, va);
+        vc = ir_un(&b, IR_NOT, vc);
+        vc = ir_vec(&b, IR_VSHLI, 2, vc, ir_const(&b, IR_I64, 5));
+        vc = ir_vec(&b, IR_VSHRI, 2, vc, ir_const(&b, IR_I64, 3));
+        vc = ir_vec(&b, IR_VSARI, 2, vc, ir_const(&b, IR_I64, 4));
+        vc = ir_vec_imm(&b, IR_VBSHL, vc, 3);
+        vc = ir_vec_imm(&b, IR_VBSHR, vc, 2);
+        vc = ir_vec_imm(&b, IR_VSHUF32, vc, 0x1b);
+        vc = ir_vec(&b, IR_VUNPCKL, 1, vc, vb);
+        vc = ir_vec(&b, IR_VUNPCKH, 2, vc, va);
+        vc = ir_vec(&b, IR_VSWIZZLE, 0, vc, vb);
+        IrValue zv = ir_conv(&b, IR_ZEXT, IR_V128, sc);
+        IrValue sel = ir_select(&b, sc, vc, zv);
+        ir_store(&b, ir_const(&b, IR_I64, 96), sel, 0);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[1]), ir_conv(&b, IR_TRUNC, IR_I64, sel));
+        ir_term_jump(&b, 0xb204);
+
+        TestState st;
+        memset(&st, 0, sizeof(st));
+        st.r[0] = 0x12345678u;
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        st.r[0] = 0;
+        diff_block(&b, &st, sizeof(st), &ram, 1);
+        ir_block_destroy(&b);
+    }
+
+    // 4. Full scalar f32 & f64 suite (including +-0, +-inf, NaN, saturation bounds)
+    {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0xb300);
+        IrValue a64 = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+        IrValue b64 = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[1]));
+        IrValue f1 = ir_bin(&b, IR_FADD, a64, b64);
+        IrValue f2 = ir_bin(&b, IR_FSUB, f1, b64);
+        IrValue f3 = ir_bin(&b, IR_FMUL, f2, b64);
+        IrValue f4 = ir_bin(&b, IR_FDIV, f3, b64);
+        IrValue f32 = ir_conv(&b, IR_FCVT, IR_I32, f4);
+        IrValue f32s = ir_un(&b, IR_FSQRT, f32);
+        IrValue back64 = ir_conv(&b, IR_FCVT, IR_I64, f32s);
+        IrValue cmp = ir_bin(&b, IR_OR,
+                             ir_bin(&b, IR_OR, ir_cmp(&b, IR_FEQ, a64, b64), ir_cmp(&b, IR_FLT, a64, b64)),
+                             ir_cmp(&b, IR_FLE, a64, b64));
+        IrValue si = ir_conv(&b, IR_FTOSI, IR_I64, a64);
+        IrValue sf = ir_conv(&b, IR_SITOF, IR_I64, si);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[2]), back64);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[3]), ir_conv(&b, IR_ZEXT, IR_I64, cmp));
+        ir_put(&b, (uint32_t)offsetof(TestState, r[4]), si);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[5]), sf);
+        ir_term_jump(&b, 0xb304);
+
+        static const uint64_t fbits[] = {
+            UINT64_C(0x0000000000000000), // +0.0
+            UINT64_C(0x8000000000000000), // -0.0
+            UINT64_C(0x4024000000000000), // 10.0
+            UINT64_C(0xc024000000000000), // -10.0
+            UINT64_C(0x7ff0000000000000), // +inf
+            UINT64_C(0xfff0000000000000), // -inf
+            UINT64_C(0x7ff8000000001234), // qNaN with payload
+            UINT64_C(0x43f0000000000000), // > INT64_MAX
+        };
+        for (size_t i = 0; i < sizeof(fbits) / sizeof(fbits[0]); ++i) {
+            TestState st;
+            memset(&st, 0, sizeof(st));
+            st.r[0] = fbits[i];
+            st.r[1] = fbits[(i + 3) % (sizeof(fbits) / sizeof(fbits[0]))];
+            diff_block(&b, &st, sizeof(st), &ram, 1);
+        }
+        ir_block_destroy(&b);
+    }
+
+    // 5. Real lifted AArch64 superblock with branches, loads/stores, bitops, div, and FP
+    {
+        const uint32_t prog[] = {
+            0xf9400022u, // ldr x2, [x1]
+            0x9ac30844u, // udiv x4, x2, x3
+            0x9ac30c45u, // sdiv x5, x2, x3
+            0xdac01086u, // clz x6, x4
+            0xdac000a7u, // rbit x7, x5
+            0x8b0600e8u, // add x8, x7, x6
+            0xf9000428u, // str x8, [x1, #8]
+            0xb4000040u, // cbz x0, +2 insns
+            0x91000400u, // add x0, x0, #1
+            0xd65f03c0u, // ret
+        };
+        ProgBuf pb = {0x500000, (const unsigned char *)prog, sizeof(prog)};
+        AArch64LiftSource src = {&pb, prog_fetch};
+        IrBlock b;
+        ir_block_init(&b, &aarch64_ir_guest);
+        AArch64LiftOptions opt;
+        memset(&opt, 0, sizeof(opt));
+        opt.superblock = 1;
+        CHECK_EQ(aarch64_lift_block(&b, 0x500000, &src, &opt), 0);
+        ir_optimize(&b);
+
+        uint64_t seed = UINT64_C(0x13579bdf2468ace0);
+        for (int iter = 0; iter < 300; ++iter) {
+            AArch64CpuState st;
+            memset(&st, 0, sizeof(st));
+            for (int r = 0; r < 31; ++r) st.x[r] = xorshift64(&seed);
+            st.x[0] = (iter % 3 == 0) ? 0 : xorshift64(&seed);
+            st.x[1] = (iter % 10 == 0) ? 250 : ((xorshift64(&seed) % 200u) & ~7u); // mix valid + faulting
+            st.x[3] = (iter % 7 == 0) ? 0 : xorshift64(&seed);                    // mix div-by-0
+            st.pc = 0x500000;
+            diff_block(&b, &st, sizeof(st), &ram, iter & 1);
+        }
+        ir_block_destroy(&b);
+    }
+}
 #endif
 
 static void test_emit_compile_only(void) {
@@ -589,6 +778,7 @@ int main(void) {
     test_diff_real_lifted_aarch64();
     test_diff_edge_cases();
     test_diff_random_ir_blocks();
+    test_diff_redteam_cold_state_v128_fp();
     jit_fini();
 #endif
     return check_result();
