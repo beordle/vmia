@@ -404,10 +404,14 @@ export class WasmDylinkContext {
     this.libsByPath.set(found.path, handle);
 
     if (isTopLevel && runCtors) {
+      // Pass 1: apply ALL data relocations before ANY constructor runs (handles cyclic .so refs).
       for (const inst of pendingCtors) {
         if (typeof inst.exports.__wasm_apply_data_relocs === 'function') {
           inst.exports.__wasm_apply_data_relocs();
         }
+      }
+      // Pass 2: run constructors in dependency-first order.
+      for (const inst of pendingCtors) {
         if (typeof inst.exports.__wasm_call_ctors === 'function') {
           inst.exports.__wasm_call_ctors();
         }

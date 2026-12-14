@@ -309,7 +309,7 @@ function rewriteFunctionBody(
   while (p < codeEnd) {
     const start = p;
     const st = stepInstr(buf, p);
-    if (st.op === 0x06 || st.op === 0x1f) hasEh = true;
+    if (st.op === 0x06 || st.op === 0x08 || st.op === 0x0a || st.op === 0x1f) hasEh = true;
     let siteId = 0;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
@@ -830,6 +830,9 @@ export function instrumentNativeWasm(bytes) {
           importedGlobalTypes.push(buf[p++]);
           p++; // mutability
           numImportedGlobals++;
+        } else if (kind === 4) { // WebAssembly Exception Handling Tag import (attribute + typeidx)
+          p++; // attribute (0x00)
+          [, p] = readUleb(buf, p);
         }
       }
     } else if (sec.id === 3) {
@@ -899,26 +902,33 @@ export function instrumentNativeWasm(bytes) {
       if ((meta.bitset[i >> 3] >> (i & 7)) & 1) tainted.add(numImportedFuncs + i);
     }
   } else {
-    const directCalls = Array.from({length: numDefined}, () => []);
+    // Reverse-adjacency BFS worklist: strict O(V + E) instead of O(V * E) fixed-point scan.
+    const callersOf = new Map();
     for (let i = 0; i < numDefined; ++i) {
+      const fidx = numImportedFuncs + i;
       let p = funcBodies[i].bodyStart;
       let lc; [lc, p] = readUleb(buf, p);
       for (let k = 0; k < lc; ++k) { [, p] = readUleb(buf, p); p++; }
       const end = funcBodies[i].bodyEnd - 1;
       while (p < end) {
         const st = stepInstr(buf, p);
-        if (st.op === 0x10) directCalls[i].push(st.imm0);
+        if (st.op === 0x10) {
+          let list = callersOf.get(st.imm0);
+          if (!list) { list = []; callersOf.set(st.imm0, list); }
+          list.push(fidx);
+        }
         p = st.next;
       }
     }
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (let i = 0; i < numDefined; ++i) {
-        const fidx = numImportedFuncs + i;
-        if (tainted.has(fidx)) continue;
-        for (const cal of directCalls[i]) {
-          if (tainted.has(cal)) { tainted.add(fidx); changed = true; break; }
+    const queue = [syscallFuncIdx];
+    for (let head = 0; head < queue.length; ++head) {
+      const cal = queue[head];
+      const callers = callersOf.get(cal);
+      if (!callers) continue;
+      for (const caller of callers) {
+        if (!tainted.has(caller)) {
+          tainted.add(caller);
+          queue.push(caller);
         }
       }
     }

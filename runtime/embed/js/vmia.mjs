@@ -417,13 +417,16 @@ export class Vmia {
     const chunkCap = 61440;
     const chunks = [];
     let total = 0;
+    let readErr = false;
     try {
       while (true) {
         // NR_READ = 63
         const n = this.#exports.vmia_native_wasm_syscall(
           proc, 63n, fd, BigInt(readBuf), BigInt(chunkCap), 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
         );
-        if (n <= 0n) break;
+        if (n === -4n) continue; // -EINTR
+        if (n < 0n) { readErr = true; break; }
+        if (n === 0n) break;
         const len = Number(n);
         this.#nativeWasmSyncRange(proc, entry.memory, readBuf, len, false);
         const cur = new Uint8Array(entry.memory.buffer);
@@ -436,6 +439,7 @@ export class Vmia {
         proc, 57n, fd, 0n, 0n, 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
       );
     }
+    if (readErr) return null;
     const out = new Uint8Array(total);
     let off = 0;
     for (const c of chunks) { out.set(c, off); off += c.length; }
@@ -467,17 +471,20 @@ export class Vmia {
     ctx.mainDynamicAsyncBase = entry.dynamicAsyncBase;
     ctx.registerExports(inst, mainMemBase, true);
 
-    // Run relocations & constructors for all NEEDED libraries, then main
+    // Pass 1: apply ALL data relocations across all NEEDED libraries and main BEFORE any ctors run.
     for (const lib of ctx.libs.values()) {
       if (typeof lib.instance.exports.__wasm_apply_data_relocs === 'function') {
         lib.instance.exports.__wasm_apply_data_relocs();
       }
-      if (typeof lib.instance.exports.__wasm_call_ctors === 'function') {
-        lib.instance.exports.__wasm_call_ctors();
-      }
     }
     if (typeof inst.exports.__wasm_apply_data_relocs === 'function') {
       inst.exports.__wasm_apply_data_relocs();
+    }
+    // Pass 2: run constructors for all NEEDED libraries, then main.
+    for (const lib of ctx.libs.values()) {
+      if (typeof lib.instance.exports.__wasm_call_ctors === 'function') {
+        lib.instance.exports.__wasm_call_ctors();
+      }
     }
     if (typeof inst.exports.__wasm_call_ctors === 'function') {
       inst.exports.__wasm_call_ctors();
@@ -487,14 +494,16 @@ export class Vmia {
   }
 
   #nativeWasmLoad(proc, ptr, size) {
+    let actionPtr = 0;
+    let childPtr = 0;
     try {
       const rawBytes = this.#bytes().slice(ptr, ptr + size);
       const res = instrumentNativeWasm(rawBytes);
       this.#output.nativeWasmStats?.(res.stats, rawBytes.length, res.bytes.length);
       const mod = new WebAssembly.Module(res.bytes);
       const dylinkInfo = parseDylinkSection(mod);
-      const actionPtr = this.#exports.vmia_alloc(4);
-      const childPtr = this.#exports.vmia_alloc(4);
+      actionPtr = this.#exports.vmia_alloc(4);
+      childPtr = this.#exports.vmia_alloc(4);
       let inst = null;
       let asyncGlobal = null;
       let mem = null;
@@ -602,6 +611,8 @@ export class Vmia {
       });
       return mem.buffer.byteLength >>> 0;
     } catch {
+      if (actionPtr) this.#exports.vmia_free(actionPtr);
+      if (childPtr) this.#exports.vmia_free(childPtr);
       return 0;
     }
   }
@@ -2228,6 +2239,8 @@ export class Vmia {
       if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
       return base;
     } catch {
+      if (actionPtr) this.#exports.vmia_free(actionPtr);
+      if (childPtr) this.#exports.vmia_free(childPtr);
       return 0;
     }
   }

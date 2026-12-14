@@ -253,9 +253,10 @@ if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ] || [ "\$HAS_DL" = 1 ]; then
             expect=""
             continue
         elif [ "\$expect" = "l" ]; then
-            if [ "\$arg" != "dl" ]; then
-                LD_ARGS="\$LD_ARGS -l \$arg"
-            fi
+            case "\$arg" in
+                dl|m|pthread|rt) ;;
+                *) LD_ARGS="\$LD_ARGS -l \$arg" ;;
+            esac
             expect=""
             continue
         fi
@@ -263,17 +264,26 @@ if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ] || [ "\$HAS_DL" = 1 ]; then
             -o) expect="o" ;;
             -L) expect="L" ;;
             -l) expect="l" ;;
-            -ldl) ;;
+            -ldl|-lm|-lpthread|-lrt) ;;
             -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS="\$LD_ARGS \$arg" ;;
             -Wl,*)
                 wl="\${arg#-Wl,}"
                 OLD_IFS="\$IFS"; IFS=","
                 wl_skip=0
+                wl_z=0
                 for tok in \$wl; do
                     if [ "\$wl_skip" = 1 ]; then wl_skip=0; continue; fi
+                    if [ "\$wl_z" = 1 ]; then
+                        wl_z=0
+                        case "\$tok" in
+                            stack-size=*) LD_ARGS="\$LD_ARGS -z \$tok" ;;
+                        esac
+                        continue
+                    fi
                     case "\$tok" in
                         -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
-                        -rpath=*|--rpath=*|-rpath-link=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]|-z|relro|now) ;;
+                        -z) wl_z=1 ;;
+                        -rpath=*|--rpath=*|-rpath-link=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
                         *) LD_ARGS="\$LD_ARGS \$tok" ;;
                     esac
                 done
@@ -436,19 +446,31 @@ if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ] || [ "\$HAS_DL" = 1 ]; then
                 I=\$((I + 1)); eval "next=\\\${\$I}"; LD_ARGS="\$LD_ARGS -L \$next" ;;
             -l)
                 I=\$((I + 1)); eval "next=\\\${\$I}"
-                [ "\$next" = "dl" ] || LD_ARGS="\$LD_ARGS -l \$next" ;;
-            -ldl|-shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
+                case "\$next" in
+                    dl|m|pthread|rt) ;;
+                    *) LD_ARGS="\$LD_ARGS -l \$next" ;;
+                esac ;;
+            -ldl|-lm|-lpthread|-lrt|-shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
             -L*|-l*|*.o|*.a|*.so|*.so.*)
                 LD_ARGS="\$LD_ARGS \$arg" ;;
             -Wl,*)
                 wl="\${arg#-Wl,}"
                 OLD_IFS="\$IFS"; IFS=","
                 wl_skip=0
+                wl_z=0
                 for tok in \$wl; do
                     if [ "\$wl_skip" = 1 ]; then wl_skip=0; continue; fi
+                    if [ "\$wl_z" = 1 ]; then
+                        wl_z=0
+                        case "\$tok" in
+                            stack-size=*) LD_ARGS="\$LD_ARGS -z \$tok" ;;
+                        esac
+                        continue
+                    fi
                     case "\$tok" in
                         -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
-                        -rpath=*|--rpath=*|-rpath-link=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]|-z|relro|now) ;;
+                        -z) wl_z=1 ;;
+                        -rpath=*|--rpath=*|-rpath-link=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
                         *) LD_ARGS="\$LD_ARGS \$tok" ;;
                     esac
                 done

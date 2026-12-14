@@ -243,6 +243,7 @@ int main(void) {
     int st = 0;
     waitpid(pid, &st, 0);
     printf("STATIC_DLOPEN:%d,%d,%s\\n", r0, *bias, pbuf);
+    if (dlopen("/lib", RTLD_NOW) != NULL || !dlerror()) return 3; // directory must fail cleanly
     dlclose(h);
     return 0;
 }
@@ -542,7 +543,8 @@ int main(void) {
 // 10. Mutually NEEDED cyclic shared libraries (libcyc_a.so <-> libcyc_b.so)
 fs.writeFileSync(path.join(srcDir, 'libcyc_a.c'), `
 extern int cyc_b_fn(int x);
-int cyc_a_leaf(int x) { return x + 10; }
+static const char *g_cyc_a_tag = "CYCA"; // requires __wasm_apply_data_relocs in libcyc_a!
+int cyc_a_leaf(int x) { return x + (int)g_cyc_a_tag[0] - 'A' + 8; } // x + 10
 int cyc_a_entry(int x) { return cyc_b_fn(x) + 1; }
 `);
 fs.writeFileSync(path.join(srcDir, 'libcyc_b.c'), `
@@ -565,6 +567,7 @@ int main(void) {
     fn_t f = (fn_t)dlsym(h, "cyc_a_entry");
     if (!f) return 2;
     printf("CYCLIC:%d\\n", f(5)); // ((5 + 10) * 2) + 1 = 31
+    if (dlopen("/lib", RTLD_NOW) != NULL || !dlerror()) return 3; // directory must fail cleanly
     dlclose(h);
     return 0;
 }
@@ -584,7 +587,7 @@ const mainCppPath = path.join(rootDir, 'bin', 'main_cpp_dyn.wasm');
 const mainStressPath = path.join(rootDir, 'bin', 'main_libc_stress.wasm');
 const mainCyclicPath = path.join(rootDir, 'bin', 'main_cyclic.wasm');
 
-execFileSync(vmiaCc, ['-O2', '-shared', '-Wl,-soname,libbase_dyn.so,-rpath,/usr/lib,--as-needed', path.join(srcDir, 'libbase_dyn.c'), '-o', libBasePath], {stdio: 'inherit'});
+execFileSync(vmiaCc, ['-O2', '-shared', '-Wl,-soname,libbase_dyn.so,-rpath,/usr/lib,--as-needed,-z,noexecstack,-z,relro', '-lm', '-lpthread', path.join(srcDir, 'libbase_dyn.c'), '-o', libBasePath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libmath_dyn.c'), libBasePath, '-o', libMathPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libplugin.c'), '-o', libPluginPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libcustom.c'), '-o', libCustomPath], {stdio: 'inherit'});
