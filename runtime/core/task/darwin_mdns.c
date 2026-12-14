@@ -488,12 +488,17 @@ static int64_t mdns_socket_call(void *obj, const GuestSockets *sockets, unsigned
             GuestIOVec iov;
             if (guest_copy_in(sockets->memory, msg.vectors + i * sizeof(iov), &iov, sizeof(iov)))
                 return -LINUX_EFAULT;
-            if (!iov.length) continue;
-            size_t chunk = iov.length > MDNS_BUF_CAP ? MDNS_BUF_CAP : iov.length;
-            uint8_t tmp[MDNS_BUF_CAP];
-            if (guest_copy_in(sockets->memory, iov.base.value, tmp, chunk)) return -LINUX_EFAULT;
-            process_incoming(conn, tmp, chunk);
-            total += chunk;
+            size_t rem = iov.length;
+            uint64_t off = 0;
+            while (rem > 0) {
+                uint8_t tmp[1024];
+                size_t chunk = rem > sizeof(tmp) ? sizeof(tmp) : rem;
+                if (guest_copy_in(sockets->memory, iov.base.value + off, tmp, chunk)) return -LINUX_EFAULT;
+                process_incoming(conn, tmp, chunk);
+                off += chunk;
+                rem -= chunk;
+                total += chunk;
+            }
         }
         return (int64_t)total;
     }
@@ -570,5 +575,7 @@ int darwin_mdns_connect(KernelTask *task, int fd) {
         .ops = &darwin_mdns_ops,
         .close = mdns_close,
     };
-    return guest_fd_replace(table, fd, res);
+    int err = guest_fd_replace(table, fd, res);
+    if (err < 0) free(conn);
+    return err;
 }

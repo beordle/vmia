@@ -8,17 +8,27 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum { VMIA_PENDING_SURFACE_CMDS_MAX = 8 };
 static pthread_mutex_t g_surface_cmd_lock = PTHREAD_MUTEX_INITIALIZER;
-static id<MTLCommandBuffer> g_pending_surface_cmd = nil;
+static id<MTLCommandBuffer> g_pending_surface_cmds[VMIA_PENDING_SURFACE_CMDS_MAX];
+static unsigned g_pending_surface_count = 0;
 
 void vmia_gpu_metal_flush_surfaces(void) {
     @autoreleasepool {
+        id<MTLCommandBuffer> local[VMIA_PENDING_SURFACE_CMDS_MAX];
+        unsigned count = 0;
         pthread_mutex_lock(&g_surface_cmd_lock);
-        id<MTLCommandBuffer> cb = g_pending_surface_cmd;
-        g_pending_surface_cmd = nil;
+        count = g_pending_surface_count;
+        for (unsigned i = 0; i < count; ++i) {
+            local[i] = g_pending_surface_cmds[i];
+            g_pending_surface_cmds[i] = nil;
+        }
+        g_pending_surface_count = 0;
         pthread_mutex_unlock(&g_surface_cmd_lock);
-        if (cb && cb.status < MTLCommandBufferStatusCompleted)
-            [cb waitUntilCompleted];
+        for (unsigned i = 0; i < count; ++i) {
+            if (local[i] && local[i].status < MTLCommandBufferStatusCompleted)
+                [local[i] waitUntilCompleted];
+        }
     }
 }
 #include <unistd.h>
@@ -149,6 +159,7 @@ static void metal_context_destroy(void *vctx) {
             [ctx->last_cmd waitUntilCompleted];
             ctx->last_cmd = nil;
         }
+        vmia_gpu_metal_flush_surfaces();
         ctx->queue = nil;
         ctx->device = nil;
         free(ctx);
@@ -2121,9 +2132,28 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
 
         [cb commit];
         if (written_count > 0) {
+            id<MTLCommandBuffer> overflow = nil;
             pthread_mutex_lock(&g_surface_cmd_lock);
-            g_pending_surface_cmd = cb;
+            // Drop already-completed buffers first to keep the queue compact.
+            unsigned dst = 0;
+            for (unsigned i = 0; i < g_pending_surface_count; ++i) {
+                id<MTLCommandBuffer> prev = g_pending_surface_cmds[i];
+                if (prev && prev.status < MTLCommandBufferStatusCompleted)
+                    g_pending_surface_cmds[dst++] = prev;
+            }
+            for (unsigned i = dst; i < g_pending_surface_count; ++i)
+                g_pending_surface_cmds[i] = nil;
+            g_pending_surface_count = dst;
+            if (g_pending_surface_count >= VMIA_PENDING_SURFACE_CMDS_MAX) {
+                overflow = g_pending_surface_cmds[0];
+                for (unsigned i = 1; i < VMIA_PENDING_SURFACE_CMDS_MAX; ++i)
+                    g_pending_surface_cmds[i - 1] = g_pending_surface_cmds[i];
+                g_pending_surface_count = VMIA_PENDING_SURFACE_CMDS_MAX - 1;
+            }
+            g_pending_surface_cmds[g_pending_surface_count++] = cb;
             pthread_mutex_unlock(&g_surface_cmd_lock);
+            if (overflow && overflow.status < MTLCommandBufferStatusCompleted)
+                [overflow waitUntilCompleted];
         }
         ctx->last_cmd = cb;
         ctx->last_fence = fence_out ? *fence_out : ctx->last_fence + 1;
@@ -2250,6 +2280,7 @@ static int metal_wait_fence(void *vctx, uint64_t fence) {
             [ctx->last_cmd waitUntilCompleted];
             ctx->last_cmd = nil;
         }
+        vmia_gpu_metal_flush_surfaces();
     }
     return 0;
 }
