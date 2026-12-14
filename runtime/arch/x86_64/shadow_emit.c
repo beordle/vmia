@@ -1051,15 +1051,29 @@ static int uses_rsp(const X86Decoded *d) {
 // (frames_on_stack; a write watch faults in the instruction), they must not wait below RSP: an
 // instruction that does not use RSP runs with RSP below them (the red zone and 8 bytes per
 // register), and for one that does they wait in the thread state, which costs more loads.
+// 32-bit code (e->compat) has no red zone, and natively nothing but the program writes below its
+// ESP: nothing waits on its stack. r8 to r15 are not its registers (the 64-bit code's wait in
+// X86ThreadState.compat_high), so a scratch register among them needs no saving, and one below r8
+// waits in r14 (tmp) or r15 (tmp2), which pick_free_tmp never gives.
 typedef struct {
     unsigned tmp;
     int tmp2;
     int in_state;
     int32_t lowered; // how far RSP is below the guest's while the instruction runs
     int32_t below;   // how far below that RSP the values are
+    int compat;      // 32-bit code: low registers wait in r14 and r15, nothing on the stack
 } Scratch;
 
+enum { SCRATCH_COMPAT_TMP = 14, SCRATCH_COMPAT_TMP2 = 15 };
+
 static Scratch emit_scratch_save(X86Emit *e, const X86Decoded *d, unsigned tmp, int tmp2, int want_state) {
+    if (e->compat) {
+        Scratch s = {.tmp = tmp, .tmp2 = tmp2, .compat = 1};
+        if (tmp < 8) emit_mov_rr(e, SCRATCH_COMPAT_TMP, tmp);
+        if (tmp2 >= 0 && tmp2 < 8) emit_mov_rr(e, SCRATCH_COMPAT_TMP2, (unsigned)tmp2);
+        if (want_state) emit_load_thread_state(e, tmp);
+        return s;
+    }
     int32_t bytes = 128 + 8 * (tmp2 >= 0 ? 2 : 1);
     Scratch s = {.tmp = tmp, .tmp2 = tmp2, .in_state = e->frames_on_stack && uses_rsp(d)};
     if (e->frames_on_stack && !s.in_state) s.lowered = bytes;
@@ -1083,7 +1097,9 @@ static Scratch emit_scratch_save(X86Emit *e, const X86Decoded *d, unsigned tmp, 
 
 static void emit_scratch_restore2(X86Emit *e, const Scratch *s) {
     unsigned tmp2 = (unsigned)s->tmp2;
-    if (s->in_state) {
+    if (s->compat) {
+        if (tmp2 < 8) emit_mov_rr(e, tmp2, SCRATCH_COMPAT_TMP2);
+    } else if (s->in_state) {
         emit_load_thread_state(e, tmp2);
         emit_mem_disp32(e, 0x8bu, tmp2, tmp2, X86_STAGE + 8);
     } else {
@@ -1093,7 +1109,9 @@ static void emit_scratch_restore2(X86Emit *e, const Scratch *s) {
 
 // After the instruction, which moved RSP by `rsp_moved` (a push or pop).
 static void emit_scratch_restore(X86Emit *e, const Scratch *s, int32_t rsp_moved) {
-    if (s->in_state) {
+    if (s->compat) {
+        if (s->tmp < 8) emit_mov_rr(e, s->tmp, SCRATCH_COMPAT_TMP);
+    } else if (s->in_state) {
         emit_load_thread_state(e, s->tmp);
         emit_mem_disp32(e, 0x8bu, s->tmp, s->tmp, X86_STAGE);
     } else {
@@ -1106,6 +1124,11 @@ static void emit_scratch_restore(X86Emit *e, const Scratch *s, int32_t rsp_moved
 // tmp2 is back (emit_scratch_restore2) or was never taken: only tmp is set aside.
 static void emit_scratch_fixup(X86Emit *e, const Scratch *s, int with_tmp2) {
     X86FaultFixup *f = emit_fixup(e, s->lowered);
+    if (s->compat) {
+        if (s->tmp < 8) fixup_restore(f, s->tmp, X86_RESTORE_COPY, SCRATCH_COMPAT_TMP);
+        if (with_tmp2 && s->tmp2 >= 0 && s->tmp2 < 8) fixup_restore(f, (unsigned)s->tmp2, X86_RESTORE_COPY, SCRATCH_COMPAT_TMP2);
+        return;
+    }
     fixup_restore(f, s->tmp, s->in_state ? X86_RESTORE_STAGE : X86_RESTORE_STACK, s->in_state ? 0 : -s->below);
     if (with_tmp2)
         fixup_restore(f, (unsigned)s->tmp2, s->in_state ? X86_RESTORE_STAGE : X86_RESTORE_STACK, s->in_state ? 1 : 8 - s->below);

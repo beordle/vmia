@@ -12,6 +12,7 @@
 #endif
 
 #include "core/event/waiter.h"
+#include "core/host_memory.h"
 #include "core/event/wake.h"
 #include "core/instance/process_table.h"
 #include "core/linux_errno.h"
@@ -330,6 +331,24 @@ static int peer_tmp_emit(void *opaque, const void *data, size_t size) {
     return 0;
 }
 
+// The stream a peer's image is written to, for the broker: a host memory object (core/host_memory.h),
+// as the guest's tmpfs files are. That is a memfd on Linux, and on macOS an unlinked
+// /tmp/vmia-tmpfs.* file, the one place the worker's Seatbelt profile lets it make a file
+// (host/darwin/sandbox.c). Not tmpfile(): on macOS it makes /tmp/tmp.*, which that profile denies
+// (EPERM). NULL, with errno set, when there is none.
+static FILE *peer_stream(void) {
+    int64_t handle;
+    // A failure leaves the host's errno (memfd_create's or mkstemp's) as it was.
+    if (host_memory_create(0, &handle)) return NULL;
+    FILE *stream = fdopen((int)handle, "w+b");
+    if (!stream) {
+        int error = errno;
+        close((int)handle);
+        errno = error;
+    }
+    return stream;
+}
+
 static void peer_capture_acquire(KernelSnapshotCoord *coord) {
     const uint32_t max_parallel = 8;
     for (;;) {
@@ -387,7 +406,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
         coord_ring(inst);
     } else {
         save.session_member = SNAPSHOT_SESSION_PEER;
-        // Stream peer snapshot directly into an unlinked tmpfile (bounded concurrency to avoid
+        // Stream peer snapshot directly into an unnamed file (bounded concurrency to avoid
         // 70-process RAM/SSD thrashing) and hand its fd to the broker.
         peer_capture_acquire(coord);
         int err = 0;
@@ -396,7 +415,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
         if (atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_CAPTURING) {
             err = -LINUX_EINTR;
         } else {
-            FILE *tmp = ops->open_stream ? ops->open_stream() : tmpfile();
+            FILE *tmp = peer_stream();
             if (!tmp) {
                 snprintf(save.message, sizeof(save.message), "cannot open peer snapshot stream: %s", strerror(errno));
                 err = -LINUX_EIO;

@@ -220,6 +220,9 @@ typedef struct KernelFsOps {
     // Whether this mount decides every permission itself (FUSE without default_permissions):
     // core/ then checks none of open, create, remove, chmod, chown and utimes for it. NULL: no.
     int (*decides_permissions)(void *fs);
+    // Whether this file system's ENOENT for `path`, relative to the prefix of the mount's lower
+    // layer (KernelMount.fallback), is final: the lower layer is not asked for it. NULL: never.
+    int (*hides)(void *fs, const char *path);
     // Snapshots: what this file system is (KernelFsSnapshot). Returns 0, or a negative Linux errno
     // when its state cannot be recorded (-LINUX_ENOTSUP), with the reason in out->identity when it
     // has one to give. NULL: no snapshot of a process that mounts it.

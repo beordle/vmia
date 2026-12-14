@@ -342,9 +342,22 @@ static void test_fork_code(const char *name) {
     close(to_child[1]);
 }
 
+// Where Linux's user address space ends on this machine (TASK_SIZE_MAX): 2^47 less a page with
+// four levels of page tables, 2^56 less a page with five (LA57), where Linux takes an FS or GS base
+// up to there. Learned from the kernel that runs the program: under vmia the guest's (four levels,
+// GuestAbi.task_size) whatever the host has, natively the host's. The page below 2^56 less a page
+// can be mapped only with five levels (tests/linux/smoke.c, user_space_end).
+static uint64_t user_space_end(void) {
+    const uint64_t five_levels = (UINT64_C(1) << 56) - 4096;
+    void *last = (void *)(uintptr_t)(five_levels - 4096);
+    void *at = mmap(last, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (at != MAP_FAILED) munmap(at, 4096); // a kernel without MAP_FIXED_NOREPLACE takes it as a hint
+    return at == last ? five_levels : (UINT64_C(1) << 47) - 4096;
+}
+
 // arch_prctl(ARCH_SET_GS) gives gs: operands the base it sets (64-bit Wine keeps its TEB there),
-// ARCH_GET_GS reads it back, a fork child keeps it, a base past TASK_SIZE_MAX is EPERM, and MOV to
-// GS (mov_gs) loads base 0 again.
+// ARCH_GET_GS reads it back, a fork child keeps it, a base at TASK_SIZE_MAX is EPERM and one a page
+// below is taken, and MOV to GS (mov_gs) loads base 0 again.
 static long read_gs_8(void) {
     long value;
     __asm__ volatile("mov %%gs:8, %0" : "=r"(value));
@@ -368,7 +381,9 @@ static void test_arch_gs(const char *name) {
     int status = 0;
     waitpid(child, &status, 0);
     if (!WIFEXITED(status) || WEXITSTATUS(status)) fail(name, "the fork child lost the GS base (status %#x)", status);
-    if (syscall(158, SET_GS, 1UL << 47) != -1) fail(name, "a base past TASK_SIZE_MAX was taken");
+    uint64_t end = user_space_end();
+    if (syscall(158, SET_GS, end) != -1) fail(name, "a base at TASK_SIZE_MAX (%#lx) was taken", (unsigned long)end);
+    if (syscall(158, SET_GS, end - 4096)) fail(name, "a base a page below TASK_SIZE_MAX (%#lx) was refused", (unsigned long)end);
     if (case_mov_gs() != getpid()) fail(name, "mov to gs did not answer as mov_gs");
     base = 1;
     if (syscall(158, GET_GS, &base) || base) fail(name, "mov to gs left base %#lx, expected 0", base);
