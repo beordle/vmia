@@ -105,19 +105,18 @@ static short revents(int fd, int timeout_ms) {
     return ready < 0 ? -1 : ready ? entry.revents : 0;
 }
 
-// The revents of the pidfd of a thread that is ending, once it has hung up or after about 5 seconds.
-// Linux's pidfd_poll has it readable alone (POLLIN) from exit_notify, while the thread is ending
-// (exit_state) but not yet released, and readable and hung up once release_task has unhashed it;
-// pthread_join returns earlier still, at CLONE_CHILD_CLEARTID (mm_release). So a first poll can see
-// POLLIN alone, natively, on any host: it is waited out here, not taken for the answer.
+// The revents of the pidfd of a thread that is ending, once it has hung up. Linux's pidfd_poll has
+// it readable alone (POLLIN) from exit_notify, while the thread is ending (exit_state) but not yet
+// released, and readable and hung up once release_task has detached its pid, which wakes the pid's
+// pollers (kernel/pid.c __change_pid from 6.9, kernel/exit.c __unhash_process from 6.16);
+// pthread_join returns earlier still, at CLONE_CHILD_CLEARTID (mm_release). So a first poll for
+// POLLIN can see it alone. A poll that asks for no event waits for that wakeup: POLLHUP is always
+// reported. Every kernel with PIDFD_THREAD (6.9) has it; a missing one is the harness watchdog's.
 static short revents_thread_gone(int fd) {
-    short events = revents(fd, 5000);
-    for (int i = 0; i < 5000 && events == POLLIN; ++i) {
-        usleep(1000);
-        events = revents(fd, 0);
-    }
+    struct pollfd entry = {.fd = fd, .events = 0};
+    if (fd < 0 || poll(&entry, 1, -1) < 0) return -1; // poll would wait on a negative one for ever
     errno = 0; // a stale one would read as the poll's
-    return events;
+    return revents(fd, 0);
 }
 
 // The "Pid:" line of the pidfd's /proc/self/fdinfo, or -2 when it has none.
