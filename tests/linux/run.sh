@@ -1299,6 +1299,7 @@ while [ "$path" != / ]; do
     esac
     path=$(dirname "$path")
 done
+[ "$(id -u)" = 0 ] || ! selected cred-host-root || printf 'cred-host-root: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected cred-host-root; then
     rm -rf "$cred_base/cred-host"
     mkdir -m 755 "$cred_base/cred-host"
@@ -1309,6 +1310,7 @@ fi
 # not own it, as on a CI runner): another guest user's FIFOs and sockets are theirs all the same,
 # marker files that every open in the mount looks for (core/fs/hostfs.h, KernelHostfsLower.may_record).
 # Run as root, the worker drops to an ordinary host user, nobody, whose root is root's.
+[ "$(id -u)" = 0 ] || ! selected shadow-special-refused-root || printf 'shadow-special-refused-root: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected shadow-special-refused-root; then
     if command -v setpriv >/dev/null 2>&1; then
         refused=$(mktemp -d /tmp/vmia-refused.XXXXXX)
@@ -1328,6 +1330,7 @@ if [ "$(id -u)" = 0 ] && selected shadow-special-refused-root; then
 fi
 # The same where the root is the user's but on a read-only host mount with a writable /tmp below
 # it, as systemd's ProtectSystem=strict and PrivateTmp make a CI runner's "/".
+[ "$(id -u)" = 0 ] || ! selected shadow-special-readonly-root || printf 'shadow-special-readonly-root: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected shadow-special-readonly-root; then
     if command -v setpriv >/dev/null 2>&1 && command -v unshare >/dev/null 2>&1; then
         readonly_root=$(mktemp -d /tmp/vmia-readonly.XXXXXX)
@@ -1419,6 +1422,7 @@ fi
 # The CI runner's service runs with systemd's RestrictSUIDSGID=yes, as an ordinary user: a host call
 # that would give a file a set-ID bit is EPERM. As root, the worker drops to nobody and runs under
 # the same filter (restrict_suid.c), and the checks above must pass all the same.
+[ "$(id -u)" = 0 ] || ! selected shadow-cred-restricted || printf 'shadow-cred-restricted: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected shadow-cred-restricted; then
     if ! command -v setpriv >/dev/null 2>&1; then
         printf 'shadow-cred-restricted: skipped (no setpriv to drop to an ordinary host user)\n'
