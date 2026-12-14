@@ -36,5 +36,8 @@ int darwin_codesign_verify(const uint8_t *image, size_t size,
 // Validate the ARM64 slice at the file offset used by Darwin's library-validation request.
 int darwin_codesign_verify_arm64_at(const uint8_t *image, size_t size, uint64_t offset,
                                     DarwinCodesignResult *out);
+int darwin_codesign_verify_arm64_at_policy(const uint8_t *image, size_t size, uint64_t offset,
+                                           const DarwinCodesignPolicy *policy,
+                                           DarwinCodesignResult *out);
 
 #endif

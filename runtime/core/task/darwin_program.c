@@ -25,13 +25,15 @@ void kernel_program_verify_darwin_signer(KernelProgram *program) {
     if (!program->darwin_macho || (!exec->team_id[0] && !(exec->has_cdhash && exec->identity[0]))) return;
     DarwinCodesignResult verified;
     const KernelFileBytes *bytes = &program->exec.contents;
-    if (darwin_codesign_verify_arm64_at(bytes->data, bytes->size, program->darwin_executable.slice_offset, &verified)) {
+    const DarwinCodesignPolicy policy = {.require_apple_anchor = 0};
+    if (darwin_codesign_verify_arm64_at_policy(bytes->data, bytes->size,
+                                               program->darwin_executable.slice_offset, &policy, &verified)) {
         // A signed executable can have an identifier without a team. Bind it
         // to the exact CodeDirectory selected by the loader, even in a fat file.
         program->darwin_identity_verified = exec->has_cdhash && exec->identity[0] &&
             !memcmp(exec->cdhash, verified.cdhash, sizeof(exec->cdhash)) &&
             !strcmp(exec->identity, verified.identifier);
-        if (!exec->team_id[0]) return;
+        if (!verified.apple_platform || !exec->team_id[0]) return;
         memcpy(program->darwin_signer, verified.signer, sizeof(program->darwin_signer));
         program->darwin_signer_verified = 1;
     }

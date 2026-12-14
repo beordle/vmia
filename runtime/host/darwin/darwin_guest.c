@@ -785,8 +785,12 @@ static int prepare_program(KernelFiles *files, KernelProgram *program) {
     if (!mach) return kernel_program_prepare(files, root.process.machine, program);
     int error = kernel_program_prepare_darwin(files, program);
 #if defined(__aarch64__)
-    if (!error && program->exec.file && mach->immutable_code && mach->immutable_code(guest_file_resource(program->exec.file)))
+    if (!error) {
         kernel_program_verify_darwin_signer(program);
+        if (!program->exec.file || !mach->immutable_code ||
+            !mach->immutable_code(guest_file_resource(program->exec.file)))
+            program->darwin_signer_verified = 0;
+    }
 #endif
     if (!error && task.boot_code.verified && system_root_file(program->exec.file) &&
         system_root_file(program->interpreter_file))

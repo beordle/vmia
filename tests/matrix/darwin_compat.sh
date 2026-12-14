@@ -861,4 +861,166 @@ CFR_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
 echo "$CFR_OUT" | grep -q '^CFPREFS_READ_OK$'
 echo "  [PASS] Built-in cfprefsd CFPreferences persistence across runs"
 
+# ---------------------------------------------------------------------------
+# 6. Extended FS syscalls (copyfile/ditto), fts_read/getattrlistbulk, non-platform
+#    csops/Keychain add, and SIOCGIFAFLAG_IN6
+# ---------------------------------------------------------------------------
+echo "[6/6] Extended FS syscalls, fts_read/getattrlistbulk, non-platform Keychain, SIOCGIFAFLAG_IN6..."
+cat > "$WORK/test_extended_and_net6.m" << 'EOF'
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#include <copyfile.h>
+#include <fcntl.h>
+#include <fts.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netinet6/in6_var.h>
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/acl.h>
+#include <sys/attr.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        if (argc < 2) return 2;
+        const char *dir = argv[1];
+        char src[512], dst1[512], dst2[512], mkd[512];
+        snprintf(src, sizeof(src), "%s/src.txt", dir);
+        snprintf(dst1, sizeof(dst1), "%s/dst1.txt", dir);
+        snprintf(dst2, sizeof(dst2), "%s/dst2.txt", dir);
+        snprintf(mkd, sizeof(mkd), "%s/subd", dir);
+
+        filesec_t fs = filesec_init();
+        filesec_set_property(fs, FILESEC_MODE, &(mode_t){0640});
+        int fd1 = openx_np(src, O_CREAT | O_RDWR | O_TRUNC, fs);
+        if (fd1 < 0) return 3;
+        if (write(fd1, "hello-ext", 9) != 9) return 4;
+        struct stat sb;
+        if (fstatx_np(fd1, &sb, fs) != 0) return 5;
+        filesec_set_property(fs, FILESEC_MODE, &(mode_t){0600});
+        if (fchmodx_np(fd1, fs) != 0) return 6;
+        lseek(fd1, 0, SEEK_SET);
+        int fd2 = open(dst1, O_CREAT | O_RDWR | O_TRUNC, 0600);
+        if (fd2 < 0 || fcopyfile(fd1, fd2, NULL, COPYFILE_ALL) != 0) return 7;
+        close(fd1);
+        close(fd2);
+        if (chmodx_np(dst1, fs) != 0) return 8;
+        if (copyfile(src, dst2, NULL, COPYFILE_ALL) != 0) return 9;
+        filesec_set_property(fs, FILESEC_MODE, &(mode_t){0750});
+        if (mkdirx_np(mkd, fs) != 0) return 10;
+        filesec_free(fs);
+
+        // Verify fts_read WITHOUT FTS_NOSTAT sees non-empty names in --upper dir
+        char *paths[] = {(char *)dir, NULL};
+        FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+        if (!fts) return 11;
+        int seen_src = 0, seen_dst2 = 0, seen_subd = 0;
+        FTSENT *ent;
+        while ((ent = fts_read(fts)) != NULL) {
+            if (ent->fts_level == 1) {
+                if (!strcmp(ent->fts_name, "src.txt")) seen_src = 1;
+                if (!strcmp(ent->fts_name, "dst2.txt")) seen_dst2 = 1;
+                if (!strcmp(ent->fts_name, "subd")) seen_subd = 1;
+            }
+        }
+        fts_close(fts);
+        if (!seen_src || !seen_dst2 || !seen_subd) {
+            fprintf(stderr, "fts_read missing entries: src=%d dst2=%d subd=%d\n",
+                    seen_src, seen_dst2, seen_subd);
+            return 12;
+        }
+
+        // Verify SIOCGIFAFLAG_IN6 on lo0 ::1
+        int sock = socket(AF_INET6, SOCK_DGRAM, 0);
+        struct in6_ifreq ifr = {0};
+        strlcpy(ifr.ifr_name, "lo0", sizeof(ifr.ifr_name));
+        ifr.ifr_ifru.ifru_addr.sin6_family = AF_INET6;
+        ifr.ifr_ifru.ifru_addr.sin6_len = sizeof(struct sockaddr_in6);
+        inet_pton(AF_INET6, "::1", &ifr.ifr_ifru.ifru_addr.sin6_addr);
+        ifr.ifr_ifru.ifru_flags6 = 0x1234;
+        if (ioctl(sock, SIOCGIFAFLAG_IN6, &ifr) != 0 || ifr.ifr_ifru.ifru_flags6 != 0) {
+            fprintf(stderr, "SIOCGIFAFLAG_IN6 failed flags6=%d\n", ifr.ifr_ifru.ifru_flags6);
+            close(sock);
+            return 13;
+        }
+        close(sock);
+
+        // Verify non-platform csops + SecKeychainAddGenericPassword / SecItemAdd
+        unsigned cs_status = 0;
+        char cs_buf[256] = {0};
+        if (csops(0, 0, &cs_status, sizeof(cs_status)) != 0 || !(cs_status & 0x1u)) {
+            fprintf(stderr, "csops status invalid: 0x%x\n", cs_status);
+            return 14;
+        }
+        if (csops(0, 11, cs_buf, sizeof(cs_buf)) != 0 || !cs_buf[8]) {
+            fprintf(stderr, "csops identity failed\n");
+            return 15;
+        }
+        if (csops(0, 16, cs_buf, 8) != 0) {
+            fprintf(stderr, "csops der entitlements failed\n");
+            return 16;
+        }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        OSStatus st_add = SecKeychainAddGenericPassword(NULL, 19, "Chrome Safe Storage", 6, "Chrome",
+                                                        12, "vmiaoscrypt!", NULL);
+        UInt32 pwLen = 0;
+        void *pwData = NULL;
+        OSStatus st_find = SecKeychainFindGenericPassword(NULL, 19, "Chrome Safe Storage", 6, "Chrome",
+                                                          &pwLen, &pwData, NULL);
+        if (st_add != errSecSuccess || st_find != errSecSuccess || pwLen != 12 ||
+            memcmp(pwData, "vmiaoscrypt!", 12) != 0) {
+            fprintf(stderr, "SecKeychainAdd/Find failed: add=%d find=%d len=%u\n",
+                    (int)st_add, (int)st_find, (unsigned)pwLen);
+            if (pwData) SecKeychainItemFreeContent(NULL, pwData);
+            return 17;
+        }
+        SecKeychainItemFreeContent(NULL, pwData);
+#pragma clang diagnostic pop
+        NSDictionary *item = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: @"Codex Safe Storage",
+            (__bridge id)kSecAttrAccount: @"Codex",
+            (__bridge id)kSecValueData: [@"codexsecret" dataUsingEncoding:NSUTF8StringEncoding],
+        };
+        if (SecItemAdd((__bridge CFDictionaryRef)item, NULL) != errSecSuccess) {
+            fprintf(stderr, "SecItemAdd failed\n");
+            return 18;
+        }
+
+        printf("EXT_FTS_KEYCHAIN_NET6_OK\n");
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -framework Foundation -framework Security \
+    "$WORK/test_extended_and_net6.m" -o "$WORK/bin/test_extended_and_net6"
+EXT_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    /bin/sh -c '
+        /usr/libexec/trustd & T=$!
+        /usr/sbin/securityd -i & P=$!
+        sleep 1
+        KC="$HOME/Library/Keychains/login.keychain-db"
+        /usr/bin/security create-keychain -p "" "$KC" || { kill -9 $P $T 2>/dev/null; exit 21; }
+        /usr/bin/security default-keychain -s "$KC" || { kill -9 $P $T 2>/dev/null; exit 22; }
+        /usr/bin/security unlock-keychain -p "" "$KC" || { kill -9 $P $T 2>/dev/null; exit 23; }
+        mkdir -p /tmp/vmia_ext_work/sub || { kill -9 $P $T 2>/dev/null; exit 24; }
+        "'"$WORK"'/bin/test_extended_and_net6" /tmp/vmia_ext_work || { kill -9 $P $T 2>/dev/null; exit 25; }
+        mkdir -p /tmp/vmia_ditto_dst
+        /usr/bin/ditto --noqtn /tmp/vmia_ext_work /tmp/vmia_ditto_dst || { kill -9 $P $T 2>/dev/null; exit 26; }
+        cmp /tmp/vmia_ext_work/src.txt /tmp/vmia_ditto_dst/dst2.txt || { kill -9 $P $T 2>/dev/null; exit 27; }
+        rm -rf /tmp/vmia_ext_work /tmp/vmia_ditto_dst || { kill -9 $P $T 2>/dev/null; exit 28; }
+        kill -9 $P $T 2>/dev/null || true
+    ')"
+echo "$EXT_OUT" | grep -q '^EXT_FTS_KEYCHAIN_NET6_OK$'
+echo "  [PASS] *_extended (copyfile/ditto), fts_read/getattrlistbulk, non-platform csops/Keychain, SIOCGIFAFLAG_IN6"
+
 echo "ALL_DARWIN_COMPAT_OK"

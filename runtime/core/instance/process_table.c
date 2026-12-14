@@ -2810,7 +2810,7 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
                                   uint32_t *status, KernelDarwinEntitlements *entitlements,
                                   enum KernelDarwinSignatureQuery query) {
     enum {
-        CS_VALID = 1, CS_DYLD_PLATFORM = 0x200, CS_ENTITLEMENTS_VALIDATED = 0x4000,
+        CS_VALID = 1, CS_ADHOC = 2, CS_DYLD_PLATFORM = 0x200, CS_ENTITLEMENTS_VALIDATED = 0x4000,
         CS_PLATFORM_BINARY = 0x04000000, CS_SIGNED = 0x20000000,
     };
     if (!table) return -LINUX_ENOSYS;
@@ -2823,7 +2823,9 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
         if (status) {
             *status = process->darwin_platform_binary
                           ? CS_VALID | CS_DYLD_PLATFORM | CS_SIGNED | CS_PLATFORM_BINARY
-                          : (source->identity_verified ? CS_SIGNED : 0);
+                          : (source->identity_verified
+                                 ? (CS_VALID | CS_SIGNED | (source->team_id[0] ? 0u : CS_ADHOC))
+                                 : 0);
             if (process->darwin_platform_binary &&
                 ((source->size && source->size <= sizeof(source->bytes)) ||
                  (source->xml_size && source->xml_size <= sizeof(source->xml_bytes))))
