@@ -277,9 +277,24 @@ static void interrupt_task(KernelTask *task) { (*host->engine)->kick(host->threa
 // HostThread.host_call: through linux_thread_host_call, which a kick ends before the call sleeps
 // as well as during it. A thread that runs no guest thread (the watch thread, the control thread)
 // makes the call as it is.
+//
+// Only a kick (thread->interrupted, set before it is sent) ends the call for the kernel. Another host
+// signal the thread happens to take is not the guest thread's: chiefly the host's own SIGCHLD when
+// a guest child (a host child of this process) ends, which Linux gives the main thread before any
+// other, and whose handler does nothing (linux_signals_catch). Such an EINTR is no reason to end a
+// guest wait, which would then run again from the start and lose what it had done (a MSG_WAITALL
+// receive that took some). The call goes on as with SA_RESTART; a futex wait, which is how the
+// kernel's waits sleep (kernel_cond_wait_guest), reports a wakeup instead, so that its caller
+// looks again and counts its time from its deadline.
 static long host_call(KernelTask *task, long number, const uint64_t args[6]) {
     LinuxGuestThread *thread = linux_thread_current();
-    if (thread && host->task(thread) == task) return linux_thread_host_call(thread, number, args);
+    if (thread && host->task(thread) == task) {
+        for (;;) {
+            long result = linux_thread_host_call(thread, number, args);
+            if (result != -EINTR || atomic_load(&thread->interrupted)) return result;
+            if (number == SYS_futex) return 0;
+        }
+    }
     long result = syscall(number, args[0], args[1], args[2], args[3], args[4], args[5]);
     return result < 0 ? -(long)errno : result;
 }

@@ -3,7 +3,8 @@
 // between threads and between processes:
 //
 //   inet_local all         connect and refuse, accept, names, data both ways under backpressure,
-//                          half-close, close and reset, MSG_PEEK and MSG_WAITALL, FIONREAD,
+//                          half-close, close and reset, MSG_PEEK and MSG_WAITALL (what a waiting
+//                          one took kept when its time runs out or a signal ends it), FIONREAD,
 //                          nonblocking with epoll, a connection closed before its accept, bind
 //                          conflicts and SO_REUSEADDR, IPV6_V6ONLY, a signal during accept, a
 //                          socket forked before it listens; shutdown both ways with POLLRDHUP,
@@ -395,6 +396,80 @@ static void test_peek_waitall_fionread(void) {
     CHECK(recv(accepted, buffer, 11, MSG_WAITALL) == 11 && !memcmp(buffer, "hello world", 11));
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(client);
+    close(accepted);
+    close(server);
+}
+
+static volatile sig_atomic_t usr1s;
+static void on_usr1(int signal_number) { (void)signal_number, usr1s++; }
+
+// A MSG_WAITALL receive that took some and waits for the rest keeps what it took (tcp_recvmsg
+// returns `copied`): when its SO_RCVTIMEO runs out, and when a caught signal ends it. Another
+// process's end (a SIGCHLD the process ignores) does not end it: the rest arrives after it.
+static void test_waitall_kept(void) {
+    int client, accepted, server;
+    {
+        int port;
+        server = listener(4, &port);
+        client = connect_to(port);
+        accepted = accept(server, NULL, NULL);
+    }
+    char buffer[16] = {0};
+    struct timeval timeout = {.tv_usec = 20000};
+    CHECK(setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    CHECK(write(client, "hello", 5) == 5);
+    wait_for(accepted, POLLIN);
+    CHECK(recv(accepted, buffer, 11, MSG_WAITALL) == 5 && !memcmp(buffer, "hello", 5));
+    timeout = (struct timeval){0};
+    CHECK(setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+
+    // A caught signal, without SA_RESTART.
+    struct sigaction action = {.sa_handler = on_usr1}, previous;
+    sigaction(SIGUSR1, &action, &previous);
+    CHECK(write(client, "hello", 5) == 5);
+    wait_for(accepted, POLLIN);
+    int seen = usr1s;
+    pid_t child = fork_child();
+    if (!child) {
+        wait_asleep(getppid()); // in its MSG_WAITALL, with "hello" read
+        CHECK(kill(getppid(), SIGUSR1) == 0);
+        _exit(failures ? 1 : 0);
+    }
+    memset(buffer, 0, sizeof(buffer));
+    CHECK(recv(accepted, buffer, 11, MSG_WAITALL) == 5 && !memcmp(buffer, "hello", 5));
+    CHECK(usr1s == seen + 1);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    sigaction(SIGUSR1, &previous, NULL);
+
+    // A child's end while it waits: the first child ends once the parent sleeps in its receive;
+    // the second sees it gone (the end of the pipe the first held) and then sends the rest.
+    CHECK(write(client, "hello", 5) == 5);
+    wait_for(accepted, POLLIN);
+    int gone[2];
+    CHECK(pipe(gone) == 0);
+    pid_t sender = fork_child();
+    if (!sender) {
+        close(gone[1]);
+        char byte;
+        while (read(gone[0], &byte, 1) > 0) {}
+        wait_asleep(getppid()); // in its MSG_WAITALL still
+        CHECK(write(client, " world", 6) == 6);
+        _exit(failures ? 1 : 0);
+    }
+    pid_t ender = fork_child();
+    if (!ender) {
+        close(gone[0]);
+        wait_asleep(getppid()); // in its MSG_WAITALL, with "hello" read
+        _exit(0);
+    }
+    close(gone[0]);
+    close(gone[1]);
+    memset(buffer, 0, sizeof(buffer));
+    CHECK(recv(accepted, buffer, 11, MSG_WAITALL) == 11 && !memcmp(buffer, "hello world", 11));
+    CHECK(waitpid(ender, &status, 0) == ender && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(waitpid(sender, &status, 0) == sender && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     close(client);
     close(accepted);
     close(server);
@@ -1359,6 +1434,7 @@ static const Test tests[] = {
     {"data-threads", test_data_threads},
     {"data-processes", test_data_processes},
     {"peek-waitall-fionread", test_peek_waitall_fionread},
+    {"waitall-kept", test_waitall_kept},
     {"reset", test_reset},
     {"closed-before-accept", test_closed_before_accept},
     {"epoll", test_epoll},
