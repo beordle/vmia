@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -78,11 +79,6 @@ struct sockaddr_storage {
     sa_family_t ss_family;
     char __ss_padding[128 - sizeof(sa_family_t) - sizeof(unsigned long long)];
     unsigned long long __ss_align;
-};
-
-struct iovec {
-    void *iov_base;
-    size_t iov_len;
 };
 
 struct msghdr {

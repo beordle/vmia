@@ -184,13 +184,153 @@ echo "    kept $KEPT pure-C musl objects (filtered $SKIPPED WASI/overlapping obj
 
 echo "[5/5] Installing headers, compiler wrappers, and CMake toolchain..."
 cp -R "$GUEST_DIR/include/." "$OUT_DIR/include/"
-mkdir -p "$OUT_DIR/include_cxx_override/sys"
+mkdir -p "$OUT_DIR/include_cxx_override/sys" "$OUT_DIR/include_cxx_override/netinet" "$OUT_DIR/include_cxx_override/arpa"
 cp "$GUEST_DIR/include/sys/wait.h" "$OUT_DIR/include_cxx_override/sys/wait.h"
 cp "$GUEST_DIR/include/sys/utsname.h" "$OUT_DIR/include_cxx_override/sys/utsname.h"
 cp "$GUEST_DIR/include/sys/resource.h" "$OUT_DIR/include_cxx_override/sys/resource.h"
 cp "$GUEST_DIR/include/sys/times.h" "$OUT_DIR/include_cxx_override/sys/times.h"
 cp "$GUEST_DIR/include/sys/mman.h" "$OUT_DIR/include_cxx_override/sys/mman.h"
+cp "$GUEST_DIR/include/sys/socket.h" "$OUT_DIR/include_cxx_override/sys/socket.h"
+cp "$GUEST_DIR/include/sys/un.h" "$OUT_DIR/include_cxx_override/sys/un.h"
+cp "$GUEST_DIR/include/netinet/in.h" "$OUT_DIR/include_cxx_override/netinet/in.h"
+cp "$GUEST_DIR/include/arpa/inet.h" "$OUT_DIR/include_cxx_override/arpa/inet.h"
+cp "$GUEST_DIR/include/netdb.h" "$OUT_DIR/include_cxx_override/netdb.h"
+cp "$GUEST_DIR/include/dlfcn.h" "$OUT_DIR/include_cxx_override/dlfcn.h"
 cp "$GUEST_DIR/include/signal.h" "$OUT_DIR/include_cxx_override/signal.h"
+cat > "$OUT_DIR/include_cxx_override/__typedef_sigset_t.h" << 'EOF'
+#ifndef __wasilibc___typedef_sigset_t_h
+#define __wasilibc___typedef_sigset_t_h
+#ifndef __DEFINED_sigset_t
+#define __DEFINED_sigset_t
+typedef unsigned long long sigset_t;
+#endif
+#endif
+EOF
+cat > "$OUT_DIR/include_cxx_override/sys/stat.h" << 'EOF'
+#ifndef _VMIA_CXX_SYS_STAT_H
+#define _VMIA_CXX_SYS_STAT_H
+#include_next <sys/stat.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+mode_t umask(mode_t mask);
+int chmod(const char *path, mode_t mode);
+int fchmod(int fd, mode_t mode);
+#ifdef __cplusplus
+}
+#endif
+#endif
+EOF
+cat > "$OUT_DIR/include_cxx_override/unistd.h" << 'EOF'
+#ifndef _VMIA_CXX_UNISTD_H
+#define _VMIA_CXX_UNISTD_H
+#include_next <unistd.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+int pipe(int pipefd[2]);
+int pipe2(int pipefd[2], int flags);
+int dup(int oldfd);
+int dup2(int oldfd, int newfd);
+pid_t fork(void);
+pid_t getpid(void);
+pid_t getppid(void);
+pid_t setsid(void);
+uid_t getuid(void);
+uid_t geteuid(void);
+gid_t getgid(void);
+gid_t getegid(void);
+int setuid(uid_t uid);
+int setgid(gid_t gid);
+int chown(const char *path, uid_t owner, gid_t group);
+int fchown(int fd, uid_t owner, gid_t group);
+int execv(const char *path, char *const argv[]);
+int execve(const char *path, char *const argv[], char *const envp[]);
+int execvp(const char *file, char *const argv[]);
+int gethostname(char *name, size_t len);
+#ifdef __cplusplus
+}
+#endif
+#endif
+EOF
+cat > "$OUT_DIR/include_cxx_override/stdlib.h" << 'EOF'
+#ifndef _VMIA_CXX_STDLIB_H
+#define _VMIA_CXX_STDLIB_H
+#include_next <stdlib.h>
+#include <locale.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+int mkstemp(char *tmpl);
+int mkostemp(char *tmpl, int flags);
+char *mkdtemp(char *tmpl);
+long strtol_l(const char *nptr, char **endptr, int base, locale_t loc);
+unsigned long strtoul_l(const char *nptr, char **endptr, int base, locale_t loc);
+#ifdef __cplusplus
+}
+#endif
+#endif
+EOF
+cat > "$OUT_DIR/include_cxx_override/time.h" << 'EOF'
+#ifndef _VMIA_CXX_TIME_H
+#define _VMIA_CXX_TIME_H
+#include_next <time.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern long timezone;
+extern int daylight;
+extern char *tzname[2];
+void tzset(void);
+#ifdef __cplusplus
+}
+#endif
+#endif
+EOF
+cat > "$OUT_DIR/include_cxx_override/stdio.h" << 'EOF'
+#ifndef _VMIA_CXX_STDIO_H
+#define _VMIA_CXX_STDIO_H
+#include_next <stdio.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+FILE *popen(const char *command, const char *type);
+int pclose(FILE *stream);
+#ifdef __cplusplus
+}
+#endif
+#endif
+EOF
+cat > "$OUT_DIR/include_cxx_override/fcntl.h" << 'EOF'
+#ifndef _VMIA_CXX_FCNTL_H
+#define _VMIA_CXX_FCNTL_H
+#include_next <fcntl.h>
+#ifndef F_GETLK
+#define F_GETLK  5
+#define F_SETLK  6
+#define F_SETLKW 7
+#define F_RDLCK  0
+#define F_WRLCK  1
+#define F_UNLCK  2
+#endif
+#endif
+EOF
+cat > "$OUT_DIR/include_cxx_override/wchar.h" << 'EOF'
+#ifndef _VMIA_CXX_WCHAR_H
+#define _VMIA_CXX_WCHAR_H
+#include_next <wchar.h>
+#include <locale.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+long wcstol_l(const wchar_t *nptr, wchar_t **endptr, int base, locale_t loc);
+unsigned long wcstoul_l(const wchar_t *nptr, wchar_t **endptr, int base, locale_t loc);
+double wcstod_l(const wchar_t *nptr, wchar_t **endptr, locale_t loc);
+#ifdef __cplusplus
+}
+#endif
+#endif
+EOF
 sed "s|@SDK_DIR@|$OUT_DIR|g" "$GUEST_DIR/vmia-wasm32.cmake.in" > "$OUT_DIR/vmia-wasm32.cmake"
 
 cat > "$OUT_DIR/bin/vmia-ar" << EOF
@@ -267,7 +407,7 @@ if [ "\$HAS_C_SRC" = 1 ]; then
     done
     # shellcheck disable=SC2086
     "\$ZIG" cc \$COMMON -nostdlib \\
-        -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=262144 \\
+        -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=1048576 \\
         \$NEW_ARGS \\
         "\$SDK/lib/libvmia_libc.a" \\
         "\$SDK/lib/libvmia_musl_pure.a" \\
@@ -277,7 +417,7 @@ fi
 
 # shellcheck disable=SC2086
 exec "\$ZIG" cc \$COMMON -nostdlib \\
-    -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=262144 \\
+    -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=1048576 \\
     "\$@" \\
     "\$SDK/lib/libvmia_libc.a" \\
     "\$SDK/lib/libvmia_musl_pure.a" \\
@@ -309,7 +449,7 @@ fi
 if [ "\$HAS_SRCS" = 0 ]; then
     # Link-only invocation (e.g. CMake): link objects against zero-WASI C++17+EH archives.
     exec "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -nostdlib \\
-        -Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=262144 \\
+        -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=1048576 \\
         "\$@" \\
         "\$SDK/lib/libc++.a" \\
         "\$SDK/lib/libc++abi_eh.a" \\
@@ -382,7 +522,7 @@ done
 
 # shellcheck disable=SC2086
 exec "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -nostdlib \\
-    -Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=262144 \\
+    -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=1048576 \\
     \$OBJ_LIST \$LFLAGS_LIST -o "\$OUT_FILE" \\
     "\$SDK/lib/libc++.a" \\
     "\$SDK/lib/libc++abi_eh.a" \\

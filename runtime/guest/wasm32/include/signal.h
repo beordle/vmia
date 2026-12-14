@@ -9,7 +9,10 @@ extern "C" {
 
 typedef int sig_atomic_t;
 typedef void (*sighandler_t)(int);
+#ifndef __DEFINED_sigset_t
+#define __DEFINED_sigset_t
 typedef unsigned long long sigset_t;
+#endif
 
 #define NSIG 65
 

@@ -69,14 +69,14 @@ function skipMemArg(r) {
 
 function skipInstrOperands(op, r) {
   switch (op) {
-    case 0x02: case 0x03: case 0x04: // block, loop, if
+    case 0x02: case 0x03: case 0x04: case 0x06: // block, loop, if, try
       r.skipLeb();
       return;
+    case 0x07: case 0x08: case 0x09: case 0x18: // catch, throw, rethrow, delegate
     case 0x0c: case 0x0d: case 0x10: // br, br_if, call
     case 0x20: case 0x21: case 0x22: // local.get/set/tee
     case 0x23: case 0x24: // global.get/set
     case 0x25: case 0x26: // table.get/set
-    case 0x08: // throw
     case 0x3f: case 0x40: // memory.size, memory.grow
     case 0xd2: // ref.func
       r.skipLeb();

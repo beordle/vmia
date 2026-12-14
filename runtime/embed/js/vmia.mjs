@@ -920,7 +920,15 @@ export class Vmia {
       return -2; // KERNEL_SLICE_YIELD
     } catch (e) {
       if (e instanceof Exit) return e.code & 0xff;
-      this.#output?.stderr?.(new TextEncoder().encode(`vmia: native wasm trap: ${e?.stack || e}\n`));
+      let diag = '';
+      try {
+        const dv = new DataView(entry.memory.buffer);
+        const ab = entry.asyncBase >>> 0;
+        const st = ab + 8 <= dv.byteLength ? dv.getInt32(ab, true) : -1;
+        const sp = ab + 8 <= dv.byteLength ? (dv.getUint32(ab + 4, true)) : -1;
+        diag = ` [tid=${entry.curTid} asyncBase=0x${ab.toString(16)} state=${st} asyncSp=0x${sp.toString(16)} mem=0x${dv.byteLength.toString(16)}]`;
+      } catch {}
+      this.#output?.stderr?.(new TextEncoder().encode(`vmia: native wasm trap:${diag} ${e?.stack || e}\n`));
       return 125;
     }
   }

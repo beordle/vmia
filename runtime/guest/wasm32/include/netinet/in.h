@@ -113,6 +113,9 @@ static inline uint32_t htonl(uint32_t x) {
 }
 static inline uint32_t ntohl(uint32_t x) { return htonl(x); }
 
+#define IN6ADDR_ANY_INIT      {{{0}}}
+#define IN6ADDR_LOOPBACK_INIT {{{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}}}
+
 extern const struct in6_addr in6addr_any;
 extern const struct in6_addr in6addr_loopback;
 

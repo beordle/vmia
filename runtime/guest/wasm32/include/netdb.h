@@ -31,6 +31,15 @@ struct addrinfo {
 #define NI_MAXHOST     1025
 #define NI_MAXSERV     32
 
+struct hostent {
+    char  *h_name;
+    char **h_aliases;
+    int    h_addrtype;
+    int    h_length;
+    char **h_addr_list;
+};
+#define h_addr h_addr_list[0]
+
 struct servent {
     char  *s_name;
     char **s_aliases;
@@ -38,7 +47,10 @@ struct servent {
     char  *s_proto;
 };
 
+struct hostent *gethostbyname(const char *name);
+struct hostent *gethostbyaddr(const void *addr, socklen_t len, int type);
 struct servent *getservbyname(const char *name, const char *proto);
+struct servent *getservbyport(int port, const char *proto);
 
 #define EAI_NONAME     -2
 #define EAI_AGAIN      -3
