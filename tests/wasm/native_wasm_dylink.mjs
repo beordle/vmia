@@ -417,7 +417,49 @@ int main(void) {
     if (strcmp(getenv("VMIA_STRESS_ENV"), "alpha") != 0) return 21;
     if (unsetenv("VMIA_STRESS_ENV") != 0 || getenv("VMIA_STRESS_ENV") != NULL) return 22;
 
+    // 8. vsnprintf("%.4s") on non-NUL-terminated buffer + KMP strstr/memmem worst-case O(n+m)
+    char non_nul[4] = {'A', 'B', 'C', 'D'};
+    char sbuf[16] = {0};
+    if (snprintf(sbuf, sizeof(sbuf), "%.4s", non_nul) != 4 || strcmp(sbuf, "ABCD") != 0) return 23;
+
+    enum { HLEN = 65536, NLEN = 4096 };
+    char *hay = (char *)malloc(HLEN + 1);
+    char *ndl = (char *)malloc(NLEN + 1);
+    if (!hay || !ndl) return 24;
+    memset(hay, 'a', HLEN); hay[HLEN - 1] = 'b'; hay[HLEN] = '\\0';
+    memset(ndl, 'a', NLEN); ndl[NLEN - 1] = 'b'; ndl[NLEN] = '\\0';
+    char *hit1 = strstr(hay, ndl);
+    char *hit2 = (char *)memmem(hay, HLEN, ndl, NLEN);
+    if (hit1 != hay + HLEN - NLEN || hit2 != hay + HLEN - NLEN) return 25;
+    free(hay);
+    free(ndl);
+
     printf("LIBC_STRESS_OK\\n");
+    return 0;
+}
+`);
+
+// 10. Mutually NEEDED cyclic shared libraries (libcyc_a.so <-> libcyc_b.so)
+fs.writeFileSync(path.join(srcDir, 'libcyc_a.c'), `
+extern int cyc_b_fn(int x);
+int cyc_a_leaf(int x) { return x + 10; }
+int cyc_a_entry(int x) { return cyc_b_fn(x) + 1; }
+`);
+fs.writeFileSync(path.join(srcDir, 'libcyc_b.c'), `
+extern int cyc_a_leaf(int x);
+int cyc_b_fn(int x) { return cyc_a_leaf(x) * 2; }
+`);
+fs.writeFileSync(path.join(srcDir, 'main_cyclic.c'), `
+#include <stdio.h>
+#include <dlfcn.h>
+typedef int (*fn_t)(int);
+int main(void) {
+    void *h = dlopen("libcyc_a.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!h) { fprintf(stderr, "cyclic dlopen failed: %s\\n", dlerror()); return 1; }
+    fn_t f = (fn_t)dlsym(h, "cyc_a_entry");
+    if (!f) return 2;
+    printf("CYCLIC:%d\\n", f(5)); // ((5 + 10) * 2) + 1 = 31
+    dlclose(h);
     return 0;
 }
 `);
@@ -427,22 +469,30 @@ const libMathPath = path.join(rootDir, 'lib', 'libmath_dyn.so');
 const libPluginPath = path.join(rootDir, 'lib', 'libplugin.so');
 const libCustomPath = path.join(rootDir, 'opt', 'custom_libs', 'libcustom.so');
 const libCppPath = path.join(rootDir, 'lib', 'libcpp_dyn.so');
+const libCycAPath = path.join(rootDir, 'lib', 'libcyc_a.so');
+const libCycBPath = path.join(rootDir, 'lib', 'libcyc_b.so');
 const mainDynPath = path.join(rootDir, 'bin', 'main_dyn.wasm');
 const mainStaticPath = path.join(rootDir, 'bin', 'main_static_dlopen.wasm');
 const mainRdynPath = path.join(rootDir, 'bin', 'main_rdynamic_dlopen.wasm');
 const mainCppPath = path.join(rootDir, 'bin', 'main_cpp_dyn.wasm');
 const mainStressPath = path.join(rootDir, 'bin', 'main_libc_stress.wasm');
+const mainCyclicPath = path.join(rootDir, 'bin', 'main_cyclic.wasm');
 
-execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libbase_dyn.c'), '-o', libBasePath], {stdio: 'inherit'});
+execFileSync(vmiaCc, ['-O2', '-shared', '-Wl,-soname,libbase_dyn.so,-rpath,/usr/lib,--as-needed', path.join(srcDir, 'libbase_dyn.c'), '-o', libBasePath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libmath_dyn.c'), libBasePath, '-o', libMathPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libplugin.c'), '-o', libPluginPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libcustom.c'), '-o', libCustomPath], {stdio: 'inherit'});
 execFileSync(vmiaCxx, ['-O2', '-std=c++17', '-shared', path.join(srcDir, 'libcpp_dyn.cpp'), '-o', libCppPath], {stdio: 'inherit'});
+// Build mutual NEEDED cycle: libcyc_a.so <-> libcyc_b.so
+execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libcyc_a.c'), '-o', libCycAPath], {stdio: 'inherit'});
+execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libcyc_b.c'), libCycAPath, '-o', libCycBPath], {stdio: 'inherit'});
+execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libcyc_a.c'), libCycBPath, '-o', libCycAPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'main_dyn.c'), libMathPath, '-o', mainDynPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'main_static_dlopen.c'), '-ldl', '-o', mainStaticPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'main_rdynamic_dlopen.c'), '-o', mainRdynPath], {stdio: 'inherit'});
 execFileSync(vmiaCxx, ['-O2', '-std=c++17', path.join(srcDir, 'main_cpp_dyn.cpp'), libCppPath, '-o', mainCppPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'main_libc_stress.c'), '-o', mainStressPath], {stdio: 'inherit'});
+execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'main_cyclic.c'), '-o', mainCyclicPath], {stdio: 'inherit'});
 
 // Verify dylink.0 metadata & zero WASI imports
 for (const p of [libBasePath, libMathPath, libPluginPath, libCustomPath, libCppPath, mainDynPath, mainStaticPath, mainRdynPath, mainCppPath]) {
@@ -552,4 +602,13 @@ async function runProg(prog, extraArgs = []) {
   }
 }
 
-console.log('wasm: native wasm32 dynamic linking (transitive NEEDED, callbacks, dlopen(NULL)/LOCAL->GLOBAL/cleanup/LD_LIBRARY_PATH, static+rdynamic, C++17+EH .so, fork, libc O(1) stress) ok');
+// Run 6: Mutually NEEDED cyclic shared libraries (libcyc_a.so <-> libcyc_b.so)
+{
+  const r = await runProg('/bin/main_cyclic.wasm');
+  if (r.status !== 0 || r.out.trim() !== 'CYCLIC:31') {
+    console.error('FAIL main_cyclic status=', r.status, 'stdout=', r.out, 'stderr=', r.err);
+    process.exit(1);
+  }
+}
+
+console.log('wasm: native wasm32 dynamic linking (transitive+cyclic NEEDED, callbacks, dlopen(NULL)/LOCAL->GLOBAL/cleanup/LD_LIBRARY_PATH, static+rdynamic, C++17+EH .so, fork, libc O(1)/KMP stress) ok');

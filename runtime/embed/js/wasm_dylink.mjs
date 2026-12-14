@@ -34,26 +34,29 @@ export function parseDylinkSection(mod) {
   let off = 0;
   while (off < bytes.length) {
     const subType = bytes[off++];
+    if (off >= bytes.length) break;
     let subSize;
     [subSize, off] = readULEB(bytes, off);
-    const end = off + subSize;
+    const end = Math.min(off + subSize, bytes.length);
     if (subType === 1) { // WASM_DYLINK_MEM_INFO
-      [info.memSize, off] = readULEB(bytes, off);
-      [info.memAlign, off] = readULEB(bytes, off);
-      [info.tableSize, off] = readULEB(bytes, off);
-      [info.tableAlign, off] = readULEB(bytes, off);
+      if (off < end) [info.memSize, off] = readULEB(bytes, off);
+      if (off < end) [info.memAlign, off] = readULEB(bytes, off);
+      if (off < end) [info.tableSize, off] = readULEB(bytes, off);
+      if (off < end) [info.tableAlign, off] = readULEB(bytes, off);
     } else if (subType === 2) { // WASM_DYLINK_NEEDED
-      let count;
-      [count, off] = readULEB(bytes, off);
+      let count = 0;
+      if (off < end) [count, off] = readULEB(bytes, off);
       const dec = new TextDecoder();
       for (let i = 0; i < count && off < end; i++) {
         let len;
         [len, off] = readULEB(bytes, off);
+        if (off + len > end) break;
         info.needed.push(dec.decode(bytes.subarray(off, off + len)));
         off += len;
       }
     }
-    off = end;
+    if (end <= off) off = end;
+    else off = end;
   }
   return info;
 }
@@ -86,6 +89,7 @@ export class WasmDylinkContext {
     this.libs = new Map();
     this.libsByName = new Map();
     this.libsByPath = new Map();
+    this.loadingPaths = new Set(); // cycle guard for mutually NEEDED shared libraries
     this.nextHandle = 2;
     this.mainInstance = null;
     this.mainModule = null;
@@ -337,8 +341,14 @@ export class WasmDylinkContext {
       if (r) return r;
     }
 
+    // Break mutual NEEDED cycles (e.g. libA -> libB -> libA); deferredCalls resolves cross-calls.
+    if (this.loadingPaths.has(found.path)) {
+      return {handle: 1, error: null, cyclic: true};
+    }
+
     let res, mod, dylinkInfo, memBase, tableBase, instance;
     const depHandles = [];
+    this.loadingPaths.add(found.path);
     try {
       const fpBytes = this.fpEmulateFn(found.bytes);
       res = instrumentNativeWasm(fpBytes);
@@ -352,7 +362,7 @@ export class WasmDylinkContext {
           for (const dh of depHandles) this.closeLibrary(dh);
           return depRes;
         }
-        depHandles.push(depRes.handle);
+        if (!depRes.cyclic) depHandles.push(depRes.handle);
       }
 
       memBase = this.allocPages(dylinkInfo.memSize, dylinkInfo.memAlign);
@@ -362,6 +372,8 @@ export class WasmDylinkContext {
     } catch (e) {
       for (const dh of depHandles) this.closeLibrary(dh);
       return {handle: 0, error: `dlopen: '${name}': ${e?.message || e}`};
+    } finally {
+      this.loadingPaths.delete(found.path);
     }
 
     const expMap = this.registerExports(instance, memBase, isGlobal);

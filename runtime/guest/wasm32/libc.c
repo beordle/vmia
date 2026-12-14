@@ -233,11 +233,46 @@ char *strrchr(const char *s, int c) {
     const char *last = NULL;
     for (;; ++s) { if (*s == (char)c) last = s; if (!*s) return (char *)last; }
 }
+// Strict O(n + m) KMP substring search (zero worst-case O(n*m) blowup).
+static void *vmia_kmp_search(const unsigned char *h, size_t hlen,
+                             const unsigned char *n, size_t nlen) {
+    if (nlen == 0) return (void *)h;
+    if (nlen > hlen) return NULL;
+    if (nlen == 1) return memchr(h, n[0], hlen);
+    size_t stack_pi[64];
+    size_t *pi = stack_pi;
+    if (nlen > 64) {
+        pi = (size_t *)malloc(nlen * sizeof(size_t));
+        if (!pi) {
+            for (size_t i = 0; i <= hlen - nlen; ++i) {
+                if (h[i] == n[0] && memcmp(h + i, n, nlen) == 0) return (void *)(h + i);
+            }
+            return NULL;
+        }
+    }
+    pi[0] = 0;
+    for (size_t i = 1, k = 0; i < nlen; ++i) {
+        while (k > 0 && n[k] != n[i]) k = pi[k - 1];
+        if (n[k] == n[i]) ++k;
+        pi[i] = k;
+    }
+    void *found = NULL;
+    for (size_t i = 0, k = 0; i < hlen; ++i) {
+        while (k > 0 && n[k] != h[i]) k = pi[k - 1];
+        if (n[k] == h[i]) ++k;
+        if (k == nlen) {
+            found = (void *)(h + i + 1 - nlen);
+            break;
+        }
+    }
+    if (pi != stack_pi) free(pi);
+    return found;
+}
+
 char *strstr(const char *h, const char *n) {
     if (!*n) return (char *)h;
-    size_t nl = strlen(n);
-    for (; *h; ++h) if (*h == *n && strncmp(h, n, nl) == 0) return (char *)h;
-    return NULL;
+    return (char *)vmia_kmp_search((const unsigned char *)h, strlen(h),
+                                   (const unsigned char *)n, strlen(n));
 }
 char *strerror(int errnum) { (void)errnum; return "error"; }
 
@@ -1360,8 +1395,7 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         if (spec == 's') {
             const char *s = va_arg(ap, const char *);
             if (!s) s = "(null)";
-            size_t len = strlen(s);
-            if (prec >= 0 && (size_t)prec < len) len = (size_t)prec;
+            size_t len = (prec >= 0) ? strnlen(s, (size_t)prec) : strlen(s);
             for (int pad = width - (int)len; pad > 0; --pad) fmt_emit(buf, size, &pos, ' ');
             for (size_t i = 0; i < len; ++i) fmt_emit(buf, size, &pos, s[i]);
             continue;
@@ -2317,13 +2351,8 @@ long long atoll(const char *s) { return strtoll(s, NULL, 10); }
 void *memmem(const void *haystack, size_t haystacklen, const void *needle, size_t needlelen) {
     if (needlelen == 0) return (void *)haystack;
     if (!haystack || !needle || needlelen > haystacklen) return NULL;
-    const unsigned char *h = (const unsigned char *)haystack;
-    const unsigned char *n = (const unsigned char *)needle;
-    size_t limit = haystacklen - needlelen;
-    for (size_t i = 0; i <= limit; ++i) {
-        if (h[i] == n[0] && memcmp(h + i, n, needlelen) == 0) return (void *)(h + i);
-    }
-    return NULL;
+    return vmia_kmp_search((const unsigned char *)haystack, haystacklen,
+                           (const unsigned char *)needle, needlelen);
 }
 
 int creat(const char *path, mode_t mode) {

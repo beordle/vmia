@@ -268,7 +268,15 @@ if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ] || [ "\$HAS_DL" = 1 ]; then
             -Wl,*)
                 wl="\${arg#-Wl,}"
                 OLD_IFS="\$IFS"; IFS=","
-                for tok in \$wl; do LD_ARGS="\$LD_ARGS \$tok"; done
+                wl_skip=0
+                for tok in \$wl; do
+                    if [ "\$wl_skip" = 1 ]; then wl_skip=0; continue; fi
+                    case "\$tok" in
+                        -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
+                        -rpath=*|--rpath=*|-rpath-link=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]|-z|relro|now) ;;
+                        *) LD_ARGS="\$LD_ARGS \$tok" ;;
+                    esac
+                done
                 IFS="\$OLD_IFS"
                 ;;
             -shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
@@ -435,7 +443,15 @@ if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ] || [ "\$HAS_DL" = 1 ]; then
             -Wl,*)
                 wl="\${arg#-Wl,}"
                 OLD_IFS="\$IFS"; IFS=","
-                for tok in \$wl; do LD_ARGS="\$LD_ARGS \$tok"; done
+                wl_skip=0
+                for tok in \$wl; do
+                    if [ "\$wl_skip" = 1 ]; then wl_skip=0; continue; fi
+                    case "\$tok" in
+                        -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
+                        -rpath=*|--rpath=*|-rpath-link=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]|-z|relro|now) ;;
+                        *) LD_ARGS="\$LD_ARGS \$tok" ;;
+                    esac
+                done
                 IFS="\$OLD_IFS" ;;
             -I|-D|-U|-isystem|-idirafter|-include)
                 I=\$((I + 1)); eval "next=\\\${\$I}"
