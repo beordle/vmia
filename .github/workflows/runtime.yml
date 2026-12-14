@@ -20,9 +20,14 @@ on:
         type: boolean
         default: false
 
-# A newer push to a pull request replaces its run; main's and the queue's runs all finish.
+# A newer push to a pull request replaces its run (its `merge queue` then reports on the newest head).
+# Pushes to main share one group that is never cancelled in progress: one runs and only the newest
+# waiting one stays pending, so a burst of merges is checked once at its newest commit instead of
+# holding the project's two Linux runners for every merge (each commit passed its pull request's
+# checks first). The queue's and a dispatch's runs have a group of their own, their run's id, and
+# all finish.
 concurrency:
-  group: runtime-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  group: runtime-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -224,7 +229,7 @@ jobs:
           git remote add origin "https://github.com/$GITHUB_REPOSITORY"
           # Only the files publish rewrites; runs/ grows and is never read here.
           git sparse-checkout set --no-cone /latest.tsv /index.tsv /BASELINE.md /MATRIX.md
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if git fetch -q --depth 1 --filter=blob:none origin results; then
               git checkout -q -B results FETCH_HEAD
             else

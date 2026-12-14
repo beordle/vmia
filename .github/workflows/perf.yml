@@ -1,0 +1,203 @@
+# The performance matrix (runtime/refactor/55-perf-matrix.md; tests/perf/README.md, "The performance
+# matrix"): every night, on dispatch and on each release tag, each series runs bench.py's CI set
+# (`bench.py run --matrix ci`: native and vmia interleaved on the same machine) and records a round of
+# vmia/native ratios. One job, `publish`, adds the rounds to the `perf-data` branch (an orphan branch
+# of data only, never merged into main, which main's ruleset does not cover), keeps the newest ten of
+# each series, regenerates BENCHMARKS.md, summary.svg and summary.json there, and pushes. Nothing is
+# written to main, so no pull request and no merge conflict.
+#
+# Series: GitHub's hosted Linux x86-64 and ARM64 runners (the CPU model is recorded and is part of the
+# series: another model is another series), vmia.wasm in Node on the hosted x86-64 runner, and the
+# project's AMD EPYC Linux runner (schedule and dispatch on main only: its job-start hook admits this
+# workflow for those, .github/runner/guard.sh). Not yet: macOS, Windows (the design says why).
+name: perf
+
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # GitHub's hosted runners: no root needed (--rootless), nothing of theirs is trusted, and they write
+  # nothing but an artifact.
+  hosted:
+    name: ${{ matrix.name }}
+    if: github.repository_id == '1494010421'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux x86-64 (hosted)
+            runner: ubuntu-24.04
+            configs: vmia-shadow
+            wasm: false
+          - name: linux arm64 (hosted)
+            runner: ubuntu-24.04-arm
+            configs: vmia-shadow
+            wasm: false
+          - name: wasm-node x86-64 (hosted)
+            runner: ubuntu-24.04
+            configs: vmia-wasm
+            wasm: true
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.wasm
+        with:
+          node-version: '22'
+      - name: Machine and zig
+        run: |
+          set -eu
+          grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 'Model name' || :
+          echo "$(nproc) CPUs, $(uname -srm)"
+          python3 -m pip install --user ziglang==0.15.2 ||
+              python3 -m pip install --user --break-system-packages ziglang==0.15.2
+          echo "ZIG=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" >>"$GITHUB_ENV"
+      - name: bench.py run --matrix ci
+        env:
+          CONFIGS: ${{ matrix.configs }}
+          WASM: ${{ matrix.wasm }}
+        run: |
+          set -eu
+          set -- --matrix ci --rootless --repeat 5 --configs "$CONFIGS" --out "$RUNNER_TEMP/perf"
+          if [ "$WASM" = true ]; then set -- "$@" --wasm-node "$(command -v node)"; fi
+          python3 tests/perf/bench.py run "$@"
+          python3 tests/perf/bench.py report "$RUNNER_TEMP/perf/results.json" >>"$GITHUB_STEP_SUMMARY"
+      - name: Record the round
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tests/perf/matrix.py record "$RUNNER_TEMP/perf/results.json" --kind hosted \
+              --runner "$RUNNER_LABEL" --run-url "$RUN_URL" --out "$RUNNER_TEMP/round"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-round-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/round
+          retention-days: 14
+
+  # The project's AMD EPYC runner: the same set, without root (its service has no privileges, so
+  # --rootless). Shared with other jobs, so the numbers are noisier there than the machine allows;
+  # the harness marks what it sees. Only the maintainer's schedule or dispatch on main.
+  self-hosted:
+    name: linux x86-64 (self-hosted)
+    if: >-
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-moon-zig
+        with:
+          node: 'false'
+      - name: bench.py run --matrix ci
+        run: |
+          set -eu
+          export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+          grep -m1 'model name' /proc/cpuinfo || :
+          echo "$(nproc) CPUs, $(uname -srm), load $(cat /proc/loadavg)"
+          python3 tests/perf/bench.py run --matrix ci --rootless --repeat 5 --configs vmia-shadow \
+              --out "$RUNNER_TEMP/perf"
+          python3 tests/perf/bench.py report "$RUNNER_TEMP/perf/results.json" >>"$GITHUB_STEP_SUMMARY"
+      - name: Record the round
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tests/perf/matrix.py record "$RUNNER_TEMP/perf/results.json" --kind self-hosted \
+              --runner vmia --run-url "$RUN_URL" --out "$RUNNER_TEMP/round"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-round-self-hosted
+          path: ${{ runner.temp }}/round
+          retention-days: 14
+
+  # The one job that writes: on GitHub's runner (never the project's shared machines, which hold no
+  # write credential), main's or the tag's matrix.py on the rounds the jobs above recorded, one at a
+  # time (concurrency perf-data), refetching and redoing the update when a push loses a race. Whatever
+  # series failed, the others are published. The owner turns it off by setting the repository
+  # variable VMIA_PERF_PUBLISH to 'false'.
+  publish:
+    if: >-
+      !cancelled() && vars.VMIA_PERF_PUBLISH != 'false' && github.repository_id == '1494010421' &&
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [hosted, self-hosted]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: perf-data
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: main
+          sparse-checkout: |
+            /tests/perf/matrix.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: perf-round-*
+          path: ${{ runner.temp }}/rounds
+      - name: Add the rounds to the perf-data branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ -z "$(find "$RUNNER_TEMP/rounds" -name '*.json' 2>/dev/null)" ]; then
+            echo 'perf: no series recorded a round; nothing to publish' >&2
+            exit 1
+          fi
+          # The token only in this repository's configuration, for this job's fetches and pushes.
+          git init -q perf-data
+          cd perf-data
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git config "http.https://github.com/.extraheader" \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+          for attempt in 1 2 3 4 5; do
+            # The branch as it is now; before its first round it does not exist, and this makes it.
+            if git fetch -q --depth 1 origin perf-data; then
+              git checkout -q -B perf-data FETCH_HEAD
+            else
+              git checkout -q --orphan perf-data
+            fi
+            python3 ../main/tests/perf/matrix.py update --store . "$RUNNER_TEMP/rounds"
+            git add -A
+            if git diff --cached --quiet; then
+              echo 'perf: nothing changed'
+              exit 0
+            fi
+            git commit -q -m "perf: rounds of ${GITHUB_SHA}" -m "Run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            if git push -q origin HEAD:refs/heads/perf-data; then
+              { echo "### perf-data"; echo; cat BENCHMARKS.md; } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            # Another run pushed first: start again from its commit (the update is regenerated, so
+            # there is nothing to merge).
+            git reset -q --hard
+            git clean -qfdx
+            sleep $((attempt * 5))
+          done
+          echo 'perf: could not push to the perf-data branch' >&2
+          exit 1

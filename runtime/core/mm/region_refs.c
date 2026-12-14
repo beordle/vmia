@@ -1,6 +1,7 @@
 #include "core/mm/gap_tree.h"
 #include "core/instance/record_mm.h"
 
+#include <assert.h>
 #include <stdlib.h>
 
 // A private file and an instance object can both back the same region.
@@ -88,6 +89,7 @@ static void account(GuestObjectRefs *refs, unsigned perms, int delta) {
 static int change(GuestMemory *memory, Entry key, unsigned perms, int delta) {
     MmRegionRefs *table = memory->region_refs;
     Entry *entry = table ? slot(table, &key, NULL) : NULL;
+    assert(!table || entry); // a table is at most half full: slot finds the key or a free entry
     if (!entry || !entry->refs.count) {
         if (delta < 0) return 0;
         if (!table || table->used >= table->capacity / 2) {

@@ -8,6 +8,10 @@
 //   tty foreground    on the controlling terminal it was started with (tests/linux/pty_expect.py
 //                     makes one): a foreground job gets the ^C and ^Z typed at it, not this
 //                     process, and so does a vfork child in it (a second ^C). Prints "ready" before each character it waits for, then "done".
+//
+// What a check waits for (a job's end or stop, a byte from another process) it waits for without
+// a limit: a slow host must not fail a check, nor skip the ones after it by giving up on a byte
+// still to come. A wait that never ends is the harness's to stop (tests/linux/run.sh, EXPECT_HUNG).
 //   tty shell SHELL   runs SHELL -i on a pseudo-terminal, as a terminal emulator does: a foreground
 //                     "sleep 100" ends with ^C, and the shell goes on to its next command.
 #define _GNU_SOURCE
@@ -53,14 +57,16 @@ static int open_pty(char *name, size_t size) {
     return master;
 }
 
-// Reads `fd` until `text` has come, for at most `ms`: whether it came. What came is kept in
-// `seen` (at most `size` - 1 bytes, the latest).
+enum { FOREVER = -1 };
+
+// Reads `fd` until `text` has come, for at most `ms` (FOREVER: until the end of the file): whether
+// it came. What came is kept in `seen` (at most `size` - 1 bytes, the latest).
 static int read_until(int fd, const char *text, int ms, char *seen, size_t size) {
     size_t length = 0;
     seen[0] = 0;
-    for (int waited = 0; waited < ms; waited += 10) {
+    for (int waited = 0; ms == FOREVER || waited < ms; waited += 10) {
         struct pollfd poller = {.fd = fd, .events = POLLIN};
-        if (poll(&poller, 1, 10) <= 0) continue;
+        if (poll(&poller, 1, ms == FOREVER ? -1 : 10) <= 0) continue;
         char chunk[256];
         ssize_t count = read(fd, chunk, sizeof(chunk));
         if (count <= 0) return 0;
@@ -74,10 +80,15 @@ static int read_until(int fd, const char *text, int ms, char *seen, size_t size)
     return 0;
 }
 
-// One byte from `fd` within `ms`, or -1.
+// One byte from `fd` within `ms` (FOREVER: whenever it comes), or -1 (and at the end of the file).
 static int read_byte(int fd, int ms) {
-    struct pollfd poller = {.fd = fd, .events = POLLIN};
     unsigned char byte;
+    if (ms == FOREVER) {
+        ssize_t count;
+        while ((count = read(fd, &byte, 1)) < 0 && errno == EINTR) {}
+        return count == 1 ? byte : -1;
+    }
+    struct pollfd poller = {.fd = fd, .events = POLLIN};
     return poll(&poller, 1, ms) == 1 && read(fd, &byte, 1) == 1 ? byte : -1;
 }
 
@@ -97,9 +108,13 @@ static void catch(int signal) {
     sigaction(signal, &action, NULL);
 }
 
-// waitpid(pid, status, options) that gives up after `ms` (a typed character that does not reach
-// the job must not hold the test forever): whether `pid` came.
+// waitpid(pid, status, options) that gives up after `ms` (FOREVER: never): whether `pid` came.
 static int wait_within(pid_t pid, int *status, int options, int ms) {
+    if (ms == FOREVER) {
+        pid_t got;
+        while ((got = waitpid(pid, status, options)) < 0 && errno == EINTR) {}
+        return got == pid;
+    }
     for (int waited = 0; waited < ms; waited += 10) {
         pid_t got = waitpid(pid, status, options | WNOHANG);
         if (got == pid) return 1;
@@ -133,15 +148,16 @@ static pid_t start_job(int terminal, const int ready[2]) {
     if (job > 0) {
         setpgid(job, job);
         tcsetpgrp(terminal, job);
-        if (read_byte(ready[0], 5000) != 'j') job = -1;
+        if (read_byte(ready[0], FOREVER) != 'j') job = -1;
     }
     return job;
 }
 
 // A job like start_job's whose process catches SIGINT and vforks: its child, which is in the job's
-// group with the default action, tells `ready` it waits, and waits at most 10 s (exit 99). A ^C
-// typed then ends the child, and the job's handler runs once vfork returns. The job exits with 0
-// when both held: 1 when the child did not die of SIGINT, 2 when the handler did not run.
+// group with the default action, tells `ready` it waits, and waits. A ^C typed then ends the child,
+// and the job's handler runs as vfork returns (the SIGINT was pending in the job since the ^C).
+// The job exits with 0 when both held: 1 when the child did not die of SIGINT, 2 when the handler
+// had not run by the time the child was waited for.
 static pid_t start_vfork_job(int terminal, const int ready[2]) {
     pid_t job = fork();
     if (job == 0) {
@@ -151,20 +167,18 @@ static pid_t start_vfork_job(int terminal, const int ready[2]) {
         if (child == 0) {
             signal(SIGINT, SIG_DFL);
             if (write(ready[1], "j", 1) != 1) _exit(3);
-            for (int waited = 0; waited < 10000; waited += 10) sleep_ms(10);
-            _exit(99);
+            for (;;) pause();
         }
         int status = 0;
         pid_t got;
         while ((got = waitpid(child, &status, 0)) < 0 && errno == EINTR) {}
         int bad = got != child || !WIFSIGNALED(status) || WTERMSIG(status) != SIGINT ? 1 : 0;
-        for (int waited = 0; !caught[SIGINT] && waited < 1000; waited += 10) sleep_ms(10);
         _exit(bad | (caught[SIGINT] ? 0 : 2));
     }
     if (job > 0) {
         setpgid(job, job);
         tcsetpgrp(terminal, job);
-        if (read_byte(ready[0], 5000) != 'j') job = -1;
+        if (read_byte(ready[0], FOREVER) != 'j') job = -1;
     }
     return job;
 }
@@ -172,7 +186,7 @@ static pid_t start_vfork_job(int terminal, const int ready[2]) {
 // Types ^C (through `type`) at a job of start_vfork_job: whether it held.
 static int vfork_job_interrupted(int terminal, const int ready[2], int (*type)(void *), void *context) {
     pid_t job = start_vfork_job(terminal, ready);
-    int status = 0, ended = job > 0 && type(context) && wait_within(job, &status, 0, 15000);
+    int status = 0, ended = job > 0 && type(context) && wait_within(job, &status, 0, FOREVER);
     if (job > 0 && !ended) {
         kill(job, SIGKILL);
         waitpid(job, NULL, 0);
@@ -212,12 +226,12 @@ static _Noreturn void shell(const char *name, int ask, int answer) {
     for (size_t index = 0; index < sizeof(jobs) / sizeof(jobs[0]); ++index) {
         pid_t job = start_job(terminal, ready);
         int status = 0;
-        if (job < 0 || write(ask, &jobs[index].typed, 1) != 1 || !wait_within(job, &status, WUNTRACED, 10000)) {
+        if (job < 0 || write(ask, &jobs[index].typed, 1) != 1 || !wait_within(job, &status, WUNTRACED, FOREVER)) {
             bad |= jobs[index].bit;
         } else if (jobs[index].signal == SIGTSTP) {
             if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTSTP) bad |= BAD_STOP;
             kill(job, SIGCONT);
-            if (!wait_within(job, &status, WCONTINUED, 10000) || !WIFCONTINUED(status)) bad |= BAD_CONT;
+            if (!wait_within(job, &status, WCONTINUED, FOREVER) || !WIFCONTINUED(status)) bad |= BAD_CONT;
         } else if (!WIFSIGNALED(status) || WTERMSIG(status) != jobs[index].signal) {
             bad |= jobs[index].bit;
         }
@@ -234,7 +248,7 @@ static _Noreturn void shell(const char *name, int ask, int answer) {
     // /dev/tty is the controlling terminal: what goes to it comes out of the master.
     int tty = open("/dev/tty", O_RDWR);
     if (tty < 0 || tcgetsid(tty) != getpid() || write(tty, "<tty>", 5) != 5 || write(ask, "T", 1) != 1) bad |= BAD_TTY;
-    read_byte(answer, 5000);
+    read_byte(answer, FOREVER);
     _exit(bad);
 }
 
@@ -254,9 +268,10 @@ static void check_foreground_job(void) {
     }
     close(ask[1]);
     int tty_seen = 0;
-    for (int byte; (byte = read_byte(ask[0], 10000)) >= 0;) {
+    // Until the shell ends, which closes its end of `ask`.
+    for (int byte; (byte = read_byte(ask[0], FOREVER)) >= 0;) {
         if (byte == 'T') {
-            tty_seen = read_until(master, "<tty>", 5000, seen, sizeof(seen));
+            tty_seen = read_until(master, "<tty>", FOREVER, seen, sizeof(seen));
             if (write(answer[1], "k", 1) != 1) tty_seen = 0;
             break;
         }
@@ -489,7 +504,7 @@ static int foreground(void) {
     pid_t job = start_job(0, ready);
     printf("ready\n");
     fflush(stdout);
-    int status = 0, ended = job > 0 && wait_within(job, &status, 0, 10000);
+    int status = 0, ended = job > 0 && wait_within(job, &status, 0, FOREVER);
     report("terminal-sigint", ended && WIFSIGNALED(status) && WTERMSIG(status) == SIGINT,
            "^C did not end the foreground job");
     if (job > 0 && !ended) {
@@ -500,11 +515,11 @@ static int foreground(void) {
     job = start_job(0, ready);
     printf("ready\n");
     fflush(stdout);
-    int stopped = job > 0 && wait_within(job, &status, WUNTRACED, 10000) && WIFSTOPPED(status) &&
+    int stopped = job > 0 && wait_within(job, &status, WUNTRACED, FOREVER) && WIFSTOPPED(status) &&
                   WSTOPSIG(status) == SIGTSTP;
     if (job > 0) {
         kill(job, SIGCONT);
-        stopped = stopped && wait_within(job, &status, WCONTINUED, 10000) && WIFCONTINUED(status);
+        stopped = stopped && wait_within(job, &status, WCONTINUED, FOREVER) && WIFCONTINUED(status);
         kill(job, SIGKILL);
         waitpid(job, NULL, 0);
     }

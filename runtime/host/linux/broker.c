@@ -13,6 +13,7 @@
 #include "core/net/dialer.h"
 #include "core/net/socket_state.h"
 
+#include <assert.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1202,7 +1203,7 @@ static int cache_serve(LinuxBrokerCache step, const char *name, size_t length, i
     if (!cache.directory[0]) return -ENOENT;
     if (step == LINUX_BROKER_CACHE_OPEN) {
         if (cache.name[0]) return -EPERM; // named once, before the guest ran
-        if (!cache_name_valid(name, length)) return -EINVAL;
+        if (!name || !cache_name_valid(name, length)) return -EINVAL;
         memcpy(cache.name, name, length);
         cache.name[length] = 0;
     } else if (!cache.name[0]) {
@@ -1773,6 +1774,7 @@ static void serve_request(void) {
     int64_t sender;
     ssize_t size = ipc_receive_from(channel, message, sizeof(message), fds, 3, &count, MSG_DONTWAIT, &sender);
     if (size < 0 || !count) return;
+    assert(count <= 3); // ipc_receive_from fills no more than its capacity
     if ((size_t)size >= sizeof(KernelBrokerRequest)) {
         KernelBrokerRequest peek;
         memcpy(&peek, message, sizeof(peek));
@@ -1846,6 +1848,9 @@ static _Noreturn void end_instance(int status) {
         int signal = WTERMSIG(status);
         struct rlimit none = {0, 0};
         setrlimit(RLIMIT_CORE, &none); // pid 1 has dumped its core already if it did
+        // Nor to a core_pattern that pipes to a program, which RLIMIT_CORE does not stop (as the
+        // worker's default_action, host/linux/signals.c).
+        prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
         sigset_t one;
         sigemptyset(&one);
         sigaddset(&one, signal);
@@ -1882,9 +1887,9 @@ static void reap_children(void) {
 // broker's group is orphaned, as it would the job's own. Once for each stop of pid 1.
 static void follow_first(void) {
     if (!kernel_broker_follow(&role)) return;
-    signal(SIGTSTP, SIG_DFL);
+    (void)signal(SIGTSTP, SIG_DFL);
     linux_signal_self(SIGTSTP); // not raise(): its tkill is not on the broker's filter
-    signal(SIGTSTP, SIG_IGN);
+    (void)signal(SIGTSTP, SIG_IGN);
 }
 
 // The clients of the control channel (core/instance/control.h) that have not said what they want
@@ -1931,7 +1936,7 @@ static _Noreturn void serve(int realtime) {
     // The terminal's signals reach the whole foreground group, pid 1 included, which decides;
     // SIGTERM and SIGHUP sent to the broker are sent to the instance's first process.
     const int ignored[] = {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH, SIGPIPE};
-    for (size_t index = 0; index < sizeof(ignored) / sizeof(ignored[0]); ++index) signal(ignored[index], SIG_IGN);
+    for (size_t index = 0; index < sizeof(ignored) / sizeof(ignored[0]); ++index) (void)signal(ignored[index], SIG_IGN);
     sigset_t handled;
     sigemptyset(&handled);
     sigaddset(&handled, SIGCHLD);

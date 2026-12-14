@@ -236,7 +236,7 @@ static uint64_t read_tsc(void *ctx) {
 
 // ---- Registers & thread lifecycle ---------------------------------------------------------------
 
-static void save_regs(Esp32Thread *t) { nommu_x86_save_regs(&t->s, t->xsave, &t->regs); }
+static void save_regs(Esp32Thread *t) { nommu_x86_save_regs(&t->s, t->xsave, sizeof t->xsave, &t->regs); }
 static void load_regs(Esp32Thread *t) { nommu_x86_load_regs(&t->s, &t->regs); }
 
 static KernelInprocessChild child_of(Esp32Process *self) {
@@ -1117,7 +1117,7 @@ static int esp32_finish_member_cb(void *host, unsigned index, uint32_t pid, int 
 
     for (size_t i = 0; i < ctx->threads.count; ++i) {
         Esp32Thread *t = ctx->threads.threads[i].thread;
-        int dec_err = x86_cpu_state_restore(&t->s, &t->regs, t->xsave, &worker.env, &guest_abi_x86_64,
+        int dec_err = x86_cpu_state_restore(&t->s, &t->regs, t->xsave, sizeof t->xsave, &worker.env, &guest_abi_x86_64,
                                             ctx->threads.threads[i].regs, ctx->threads.threads[i].regs_size,
                                             t->s.fs_base, ctx->threads.threads[i].gs_base);
         if (dec_err) {
@@ -1130,10 +1130,11 @@ static int esp32_finish_member_cb(void *host, unsigned index, uint32_t pid, int 
         kernel_sched_add(&worker.sched, &t->sched, &t->task);
     }
     kernel_snapshot_threads_release(&ctx->threads);
-    if (!is_leader) {
-        kernel_process_set_add(&worker.inprocess.set, &proc->process);
-        (void)kernel_ptable_set_host(worker.instance.instance.processes, proc->process.pid, HOST_PROCESS, 0);
-    }
+    // The restored process table knows no host of any process (snapshot_process_table.c,
+    // take_record): each says it runs here, the leader too, or no signal of a process group (the
+    // terminal's SIGINT, SIGWINCH; kill(0, ...)) reaches it (process_table.c, signal_group).
+    if (!is_leader) kernel_process_set_add(&worker.inprocess.set, &proc->process);
+    (void)kernel_ptable_set_host(worker.instance.instance.processes, proc->process.pid, HOST_PROCESS, 0);
     return 0;
 }
 
@@ -1196,6 +1197,7 @@ int vmia_esp32_restore_url(const void *rootfs_pack, size_t rootfs_size, const ch
     const char *merr = kernel_mount_table_build(&worker.mounts, &plan, &self->kernel_files, &mproc, &worker.instance.instance);
     if (merr) { fprintf(stderr, "vmia-esp32: mount: %s\n", merr); return 125; }
     worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
+    worker.mounts.vfs.proc.cpu = &worker.cpu;
     if (wasm_stdio_open(&worker.stdio, &self->files)) return 125;
 
     Esp32SessionRestoreHost *sh = calloc(1, sizeof(*sh));
@@ -1341,6 +1343,7 @@ static int vmia_esp32_run_internal(const void *rootfs_pack, size_t rootfs_size, 
     const char *merr = kernel_mount_table_build(&worker.mounts, &plan, &self->kernel_files, &mproc, &worker.instance.instance);
     if (merr) { fprintf(stderr, "vmia-esp32: mount: %s\n", merr); return 125; }
     worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
+    worker.mounts.vfs.proc.cpu = &worker.cpu;
 
     if (tty ? wasm_stdio_open_console(&worker.stdio, &self->main_thread.task, &self->files, cols, rows)
             : wasm_stdio_open(&worker.stdio, &self->files)) {

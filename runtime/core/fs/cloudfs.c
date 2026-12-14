@@ -4,6 +4,7 @@
 #include "../linux_errno.h"
 #include "../util/sha256.h"
 
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -419,6 +420,7 @@ int64_t kernel_cloudfs_write(KernelCloudFs *fs, const char *path, uint64_t offse
         }
         size_t old_len = c->dirty ? c->len : 0;
         if (!c->dirty && c->has_data && fs->clean_mem_bytes >= c->len) fs->clean_mem_bytes -= c->len;
+        assert(c->data); // a writable chunk has its bytes (chunk_clone_writable, or made above)
         memcpy(c->data + coff, src + written, take);
         if (need_len > c->len) c->len = need_len;
         if (!c->dirty) fs->dirty_bytes += c->len;
@@ -580,7 +582,9 @@ struct CloudCommitJob {
 };
 
 static void free_cut(CutFile *cut, size_t ncut) {
+    if (!cut) return; // a job whose cut was never allocated
     for (size_t i = 0; i < ncut; ++i) {
+        assert(cut[i].chunks || !cut[i].chunk_count);
         for (size_t j = 0; j < cut[i].chunk_count; ++j) chunk_put(cut[i].chunks[j]);
         free(cut[i].chunks);
     }

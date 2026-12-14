@@ -292,7 +292,11 @@ export class Vmia {
     const getMemory = () => vmia.#memory ?? vmia.#exports.memory;
     // The blocks' table: slot 0 is no block (arch/ir/wasm.h, IrWasmJump).
     vmia.#table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
-    const trampoline = await WebAssembly.instantiate(AOT_TRAMPOLINE, {vmia: {table: vmia.#table}});
+    // Made synchronously: WebKit sometimes never settles the promise of an asynchronous
+    // WebAssembly.instantiate of bytes made right after a worker starts (refactor/39-terminals.md
+    // section 6.5), and the page then waits for ever. The module is 71 bytes: no browser limits a
+    // synchronous compile of it, on the main thread or off it.
+    const trampoline = {instance: new WebAssembly.Instance(new WebAssembly.Module(AOT_TRAMPOLINE), {vmia: {table: vmia.#table}})};
     const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
       aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
       aot_call: trampoline.instance.exports.call,
@@ -1072,11 +1076,10 @@ export class Vmia {
   }
 
   // Restore a portable VMIAWASM snapshot in a fresh Vmia instance and resume execution!
-  async restoreNativeWasm(snapBytes, rootName, options = {}) {
+  async restoreNativeWasm(snapBytes, rootName, progPath, options = {}) {
     const snap = Vmia.decodeNativeWasmSnapshot(snapBytes);
     this.#nativeSnapRestore = snap;
-    this.writeTmpFile('.vmia-restore.wasm', snap.rawBytes, 0o755);
-    return this.run(['run', '--root', rootName, '/tmp/.vmia-restore.wasm'], options);
+    return this.run(['run', '--root', rootName, progPath], options);
   }
 
   constructor(output) {
@@ -2359,7 +2362,11 @@ export class Vmia {
       if (root >= 0 && args[root + 1]) await this.#prepareImageDigest(args[root + 1].replace(/:(ro|rw)$/, ''));
     }
     const argv = this.#alloc(4 * words.length + 4);
-    words.forEach((word, i) => this.#view().setUint32(argv + 4 * i, this.#string(word), true));
+    // Each string first: its allocation may grow the memory, which detaches a view taken before it.
+    words.forEach((word, i) => {
+      const at = this.#string(word);
+      this.#view().setUint32(argv + 4 * i, at, true);
+    });
     this.#view().setUint32(argv + 4 * words.length, 0, true);
     const started = this.#exports.vmia_main(words.length, argv);
     if (started) return started;

@@ -92,20 +92,35 @@ def guest_to_host(path, root_dir):
     return str(Path(root_dir) / str(path).lstrip('/'))
 
 
+def bench_to_host(argv, root_dir):
+    """ARGV with its guest paths under /bench made host paths in ROOT_DIR."""
+    return [guest_to_host(arg, root_dir) if arg == '/bench' or str(arg).startswith('/bench/') else arg
+            for arg in argv]
+
+
 class Native(Runner):
     family = 'native'
 
-    def __init__(self, roots):
+    def __init__(self, roots, chroot=True):
+        # chroot False (bench.py --rootless): the run's own roots' programs run where they are,
+        # their /bench paths given as host paths (as QEMU gets them), without root; the benchmark
+        # rootfs, whose programs need its C library at /, cannot run so.
         super().__init__('native', {'comparator': 'native'})
         self.root_dirs = roots
+        self.chroot = chroot
 
     def roots(self):
+        if not self.chroot:
+            return ('bench', 'host', 'overlay', 'image')
         return ('bench', 'alpine', 'host', 'overlay', 'image')
 
     def launch(self, argv, root, cwd, env=None, debug=()):
         environment = {**ENVIRONMENT, **(env or {})}
         if root == 'host':
             return Launch(list(argv), environment, cwd)
+        if not self.chroot:
+            directory = self.root_dirs[root]
+            return Launch(bench_to_host(argv, directory), environment, guest_to_host(cwd, directory))
         # chroot in the child, as the worker confines the guest to the root.
         directory = self.root_dirs[root]
         launch = Launch(list(argv), environment, '/', chroot=directory)
@@ -117,13 +132,16 @@ class Vmia(Runner):
     """The Linux x86-64 worker (runtime/tools/build_linux.sh)."""
     family = 'vmia'
 
-    def __init__(self, worker, roots, cpu, name=None):
+    def __init__(self, worker, roots, cpu, name=None, cpu_option=True):
         # `name`: another build of the worker, compared with the run's own (bench.py --worker).
+        # `cpu_option` False: the worker shows the guest its own CPU and takes no --cpu (the Linux
+        # AArch64 worker).
         super().__init__(f'vmia-{name}' if name else 'vmia-shadow' + ('' if cpu == 'host' else f'-{cpu}'),
                          {'comparator': 'vmia', 'backend': 'linux', 'engine': 'shadow', 'cpu': cpu,
                           **({'build': name} if name else {})})
         self.worker = worker
         self.root_dirs = roots
+        self.cpu_option = cpu_option
         # The state directory, where vmia keeps translations between runs
         # (runtime/refactor/30-persistent-translations.md), is this run's own: a case's warmup fills
         # it, and its measured repetitions start as a user's second run does. Nothing of another run
@@ -141,7 +159,7 @@ class Vmia(Runner):
         return ('shadow-perfmap',)
 
     def launch(self, argv, root, cwd, env=None, debug=()):
-        command = [str(self.worker), 'run', '--cpu', self.config['cpu']]
+        command = [str(self.worker), 'run', *(['--cpu', self.config['cpu']] if self.cpu_option else [])]
         for switch in debug:
             command += ['--debug', switch]
         for name, value in {**ENVIRONMENT, **(env or {})}.items():
@@ -160,6 +178,46 @@ class Vmia(Runner):
             # The guest starts at its root; cases pass absolute paths.
             cwd_host = guest_to_host(cwd, self.root_dirs[root])
         return Launch([*command, *argv], {**ENVIRONMENT, 'VMIA_HOME': self.state_dir}, cwd_host, cleanup=cleanup)
+
+
+class VmiaWasm(Runner):
+    """vmia.wasm (runtime/tools/build_wasm.sh) in Node through runtime/embed/js/node.mjs, the guest's
+    root the bench root packed into an image (bench.py packs it once; what the guest writes stays in
+    the instance's memory). Each run starts Node and compiles the module: that is in the startup
+    numbers; in-guest timings exclude it."""
+    family = 'vmia-wasm'
+    startup_note = 'includes starting Node and compiling vmia.wasm'
+
+    def __init__(self, node, embedder, module, pack):
+        super().__init__('vmia-wasm', {'comparator': 'vmia', 'backend': 'wasm-node', 'engine': 'wasm', 'cpu': 'default'})
+        self.node = node
+        self.embedder = embedder
+        self.module = module
+        self.pack = pack
+
+    def unavailable(self):
+        if not shutil.which(self.node):
+            return f'{self.node} not found'
+        return None
+
+    def roots(self):
+        return ('bench',)
+
+    def launch(self, argv, root, cwd, env=None, debug=()):
+        command = [self.node, str(self.embedder), '--wasm', str(self.module), '--image', f'bench={self.pack}', 'run']
+        for switch in debug:
+            command += ['--debug', switch]
+        for name, value in {**ENVIRONMENT, **(env or {})}.items():
+            command += ['-e', f'{name}={value}']
+        if cwd != '/':
+            command += ['-w', cwd]
+        return Launch([*command, 'bench', *argv], dict(ENVIRONMENT), str(Path(self.pack).parent))
+
+    def versions(self):
+        try:
+            return {'node': subprocess.run([self.node, '--version'], capture_output=True, text=True).stdout.strip()}
+        except OSError:
+            return {}
 
 
 class VmiaWine(Runner):

@@ -35,6 +35,7 @@ New files (phase 2):
 | `node_loop.js` | the steady-state part of `app.node` |
 | `baseline/linux-x86_64.json` | the gate's committed baseline |
 | `results/` | committed full runs: the JSON and the generated report |
+| `matrix.py`, `test_matrix.py` | the performance matrix's rounds, retention and tables (below, "The performance matrix") |
 
 ## Cases
 
@@ -437,6 +438,44 @@ row per case and columns for native (absolute), then each comparator as ratio (m
 small print), noisy results marked, `n/a` with its reason; the engine statistics next to each vmia
 row; then the CPU-baseline sweep and the indicative wine table separately. Committed runs go to
 `results/` (JSON and report), with the commit they measured in the file name.
+
+### The performance matrix
+
+A continuously updated table of vmia/native ratios across machines: `.github/workflows/perf.yml`
+runs a small set every night (and on dispatch and each `v*` tag), and its `publish` job keeps the
+last 10 rounds of each series on the `perf-data` branch with a generated `BENCHMARKS.md`,
+`summary.svg` (embedded in the top-level README) and `summary.json`. The design, and what it does
+not cover, is `runtime/refactor/55-perf-matrix.md`.
+
+- **What runs**: `bench.py run --matrix ci --rootless --repeat 5 --configs LABEL`: native and one
+  vmia configuration, interleaved, on the cases of `workloads.CI` (`start.static`, `sys.getpid`,
+  `sys.pipe-rw`, `proc.fork-exit-wait`, `proc.fork-exec`, `mem.page-fault`, `cpu.fib`,
+  `cpu.dispatch`, `cpu.interp`, `cpu.jcc`, `io.small-files`, `net.tcp-latency`), none of which needs
+  the benchmark rootfs. `--cases` replaces the set.
+- **`--rootless`**: native runs the run's own programs where they are, their `/bench` paths given as
+  host paths (as QEMU gets them), without `chroot`, device nodes or a mounted `/proc`, so the run
+  needs no root: the project's runner is an unprivileged service (`NoNewPrivileges`), and GitHub's
+  runners need no `sudo` either. The benchmark rootfs's cases (`app.*`, the rootfs-based `start.*`)
+  are skipped so, saying why.
+- **`--wasm-node NODE`**: also `vmia-wasm`, vmia.wasm (`runtime/tools/build_wasm.sh`) in that Node
+  through `runtime/embed/js/node.mjs`, the bench root packed into its image once after the build
+  (what a run writes stays in the instance's memory). Each run starts Node and compiles the module;
+  that is in `start.static`'s number (the result's `startup_note` says so), not in the self-timed
+  cases. x86-64 hosts only.
+- **AArch64**: on a Linux AArch64 host `run --matrix ci` builds the Linux AArch64 worker
+  (`build_linux.sh --arch aarch64`) and the guest programs for AArch64, and runs vmia without
+  `--cpu`. Nothing else of `bench.py` runs there. **Not run yet**: it was written in an x86-64
+  container, where the guest programs were built for AArch64 and run under qemu-aarch64 (micro.c's
+  `sys.getpid`, calls.c); the worker cannot run under qemu-user, so the first run of the series is
+  the first run of the AArch64 worker under the harness.
+- **`matrix.py`**: `record` splits a results file into one round per series (a vmia configuration
+  on one machine: platform, architecture, normalized CPU model, hosted or self-hosted) with the
+  run's metadata; `update` adds rounds to a checkout of `perf-data`, keeps the newest 10 of each
+  series and regenerates the tables; `render` only regenerates. Its unit test,
+  `test_matrix.py`, runs in check A on synthetic results.
+
+Measured here (4-CPU x86-64 container, shared, load average 2 to 3): the set with `--repeat 5`,
+native, `vmia-shadow` and `vmia-wasm` in one run, took 2 min 35 s, and 1 min 21 s again on the committed tree (builds cached).
 
 ## Relation to the compatibility matrix runner
 

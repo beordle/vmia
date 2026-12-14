@@ -10,7 +10,9 @@
 // one and the chunked one (tables made here, its two regions at host slots of their own) with the
 // guest's memory below 4 GiB and above, the 4 GiB one below. Then what only a window does: the
 // 4 GiB mode keeps an address beyond 4 GiB in the window, a chunked one faults at an address no
-// chunk holds, a 32-bit write of WSP traps; and that an exclusive pair in a window succeeds.
+// chunk holds, a 32-bit write of WSP traps; and that an exclusive pair in a window succeeds. A case
+// with a store-exclusive that differs runs again (compare_case_again): a real CPU may lose the
+// exclusive monitor now and then, which qemu never does.
 
 #include "arch/aarch64/insn_isa.h"
 #include "arch/aarch64/shadow_emit.h"
@@ -430,10 +432,10 @@ static void make_chunked(void) {
     }
 }
 
-static int printed, last_stopped;
+static int printed, last_stopped, quiet;
 
 static void report(const char *mode, const char *what, const Outcome *a, const Outcome *b) {
-    if (++printed > 20) return;
+    if (quiet || ++printed > 20) return;
     fprintf(stderr, "%s:", mode);
     for (size_t i = 0; i < code_count; ++i) fprintf(stderr, " %08x", code[i]);
     fprintf(stderr, ": %s (stopped %d/%d, signal %d/%d)\n", what, a->stopped, b->stopped, a->signal, b->signal);
@@ -457,7 +459,7 @@ static int compare_case(const char *name, int mode, int high) {
         report(name, "memory differs", &ordinary, &windowed);
         size_t at = 0;
         while (ordinary_memory[high][at] == memory[at]) ++at;
-        if (printed <= 20)
+        if (!quiet && printed <= 20)
             fprintf(stderr, "    first at %#zx: %02x / %02x\n", at, ordinary_memory[high][at], memory[at]);
         return 0;
     }
@@ -465,19 +467,41 @@ static int compare_case(const char *name, int mode, int high) {
     if (ordinary.kind != windowed.kind || ordinary.pc != windowed.pc || ordinary.sp != windowed.sp ||
         ordinary.nzcv != windowed.nzcv || memcmp(ordinary.v, windowed.v, sizeof(ordinary.v))) {
         report(name, "pc, sp, nzcv or v differ", &ordinary, &windowed);
-        if (printed <= 20)
+        if (!quiet && printed <= 20)
             fprintf(stderr, "    sp %#llx / %#llx\n", (unsigned long long)ordinary.sp, (unsigned long long)windowed.sp);
         return 0;
     }
     for (int n = 0; n < 31; ++n) {
         if (ordinary.x[n] == windowed.x[n]) continue;
         report(name, "registers differ", &ordinary, &windowed);
-        if (printed <= 20)
+        if (!quiet && printed <= 20)
             fprintf(stderr, "    x%d %#llx / %#llx\n", n, (unsigned long long)ordinary.x[n],
                     (unsigned long long)windowed.x[n]);
         return 0;
     }
     return 1;
+}
+
+// Whether the case has a store-exclusive (STXR, STLXR, STXP, STLXP and their byte and halfword
+// forms). One may fail on a real CPU without a cause in the code: the architecture lets the
+// exclusive monitor be lost at any time (an interrupt, the hypervisor of a cloud machine), and code
+// that uses one retries. qemu never loses it, a real CPU sometimes does.
+static int has_store_exclusive(void) {
+    for (size_t i = 0; i < code_count; ++i)
+        if ((code[i] & 0x3fc00000u) == 0x08000000u) return 1;
+    return 0;
+}
+
+// One case, compared again when it has a store-exclusive and differs: quietly up to 7 times, then
+// once more to report it if every run differed. A translation that loses the monitor every time
+// still fails; one that a real CPU loses now and then passes.
+static int compare_case_again(const char *name, int mode, int high) {
+    if (!has_store_exclusive()) return compare_case(name, mode, high);
+    quiet = 1;
+    int same = 0;
+    for (int attempt = 0; attempt < 8 && !same; ++attempt) same = compare_case(name, mode, high);
+    quiet = 0;
+    return same || compare_case(name, mode, high);
 }
 
 static void differential(const char *name, int mode, int high) {
@@ -487,7 +511,7 @@ static void differential(const char *name, int mode, int high) {
         random_case(kind);
         random_registers(high ? HIGH : LOW);
         ++ran[kind];
-        if (!compare_case(name, mode, high)) ++failed;
+        if (!compare_case_again(name, mode, high)) ++failed;
         else if (last_stopped != STOPPED_SVC) ++faulted;
     }
     printf("%s: %u cases (%u faulted or trapped alike), %u failed;", name, CASES, faulted, failed);

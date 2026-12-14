@@ -86,7 +86,7 @@ static void freeze_and_check(void) {
     CHECK_EQ(held, KERNEL_HELD_MM_READ | KERNEL_HELD_SIGNALS);
     kernel_signal_freeze(&control);
     CHECK_EQ(control.locks_held, held); // held again once every thread parked
-    int before[THREADS];
+    int before[THREADS] = {0}; // read below even when a thread failed its check
     for (int i = 0; i < THREADS; ++i) {
         KernelTask *task = &tasks[i];
         CHECK(task->parked);

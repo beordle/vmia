@@ -34,6 +34,7 @@
 
 #include <stdatomic.h>
 #include <stdio.h>
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -491,7 +492,7 @@ static int64_t file_vectors(KernelTask *task, GuestFileDescription *file,
     GuestAddress address = {args[1]};
     size_t bytes = (size_t)args[2] * sizeof(GuestIOVec);
     GuestIOVec vectors[MAX_VECTORS];
-    if (bytes) {
+    if (args[2]) { // bytes, which args[2] <= MAX_VECTORS keeps from wrapping to 0
         if (guest_memory_prefix(memory, address, bytes, GUEST_READ) != bytes) return -LINUX_EFAULT;
         guest_memory_read(memory, address.value, vectors, bytes);
     }
