@@ -13,6 +13,8 @@
 #include "core/task/darwin_configd.h"
 #include "core/task/darwin_devices.h"
 #include "core/task/darwin_dnssd.h"
+#include "core/task/darwin_libinfo.h"
+#include "core/task/darwin_lsd.h"
 #include "core/task/darwin_mdns.h"
 #include "core/task/darwin_necp.h"
 #include "core/task/darwin_xpc.h"
@@ -548,7 +550,129 @@ static void test_darwin_xpc_and_cfprefsd(void) {
     CHECK_EQ(acnt, 2u);
     CHECK_EQ(darwin_xpc_rd_u32(rsp + pos), DARWIN_XPC_NULL);
 
+    // Built-in com.apple.dock default exposes persistent-apps array so NSUserDefaults is non-nil.
+    rlen = build_cfprefsd_domain_req(req, sizeof(req), "com.apple.dock", NULL, NULL, 0);
+    rn = darwin_cfprefsd_handle_xpc(cf, NULL, NULL, 0, req, rlen, rsp, sizeof(rsp));
+    CHECK(rn > 16 && memmem(rsp, rn, "<key>persistent-apps</key>", 24) != NULL);
+
     darwin_cfprefsd_destroy(cf);
+}
+
+static int xpc_find_str(const unsigned char *xpc, size_t xpc_len, const char *key,
+                        char *out, size_t cap) {
+    uint32_t cnt = 0;
+    size_t pos = 0, end = 0;
+    if (!darwin_xpc_begin_read_root(xpc, xpc_len, &cnt, &pos, &end)) return 0;
+    for (uint32_t i = 0; i < cnt && pos < end; ++i) {
+        const char *k = darwin_xpc_read_key(xpc, end, &pos);
+        if (!k) return 0;
+        if (!strcmp(k, key)) return darwin_xpc_read_string(xpc, end, &pos, out, cap);
+        if (!darwin_xpc_skip_value(xpc, end, &pos, 0)) return 0;
+    }
+    return 0;
+}
+
+static int xpc_find_u64(const unsigned char *xpc, size_t xpc_len, const char *key, uint64_t *val) {
+    uint32_t cnt = 0;
+    size_t pos = 0, end = 0;
+    if (!darwin_xpc_begin_read_root(xpc, xpc_len, &cnt, &pos, &end)) return 0;
+    for (uint32_t i = 0; i < cnt && pos < end; ++i) {
+        const char *k = darwin_xpc_read_key(xpc, end, &pos);
+        if (!k) return 0;
+        if (!strcmp(k, key)) return darwin_xpc_read_u64(xpc, end, &pos, val);
+        if (!darwin_xpc_skip_value(xpc, end, &pos, 0)) return 0;
+    }
+    return 0;
+}
+
+static void test_darwin_libinfo_and_lsd(void) {
+    unsigned char req[1024], rsp[4096];
+    char str[128];
+    uint64_t uval = 0;
+
+    // 1. libinfo: getpwuid(0) -> root, getpwuid(99999) -> error=2, getgrgid(20) -> staff, getgrouplist.
+    DarwinXpcWriter w = {.buf = req, .cap = sizeof(req)};
+    darwin_xpc_write_header(&w);
+    size_t root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 3u);
+    darwin_xpc_write_kv_i64(&w, "rpc_version", 2);
+    darwin_xpc_write_kv_str(&w, "rpc_name", "getpwuid");
+    darwin_xpc_write_kv_i64(&w, "uid", 0);
+    darwin_xpc_end_container(&w, root, 3u);
+    CHECK(!w.overflow);
+    size_t rn = darwin_libinfo_handle_xpc(NULL, "/var/root", req, w.pos, rsp, sizeof(rsp));
+    CHECK(rn > 16);
+    CHECK(xpc_find_str(rsp, rn, "pw_name", str, sizeof(str)) && !strcmp(str, "root"));
+    CHECK(xpc_find_str(rsp, rn, "pw_shell", str, sizeof(str)) && !strcmp(str, "/bin/sh"));
+
+    w = (DarwinXpcWriter){.buf = req, .cap = sizeof(req)};
+    darwin_xpc_write_header(&w);
+    root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 3u);
+    darwin_xpc_write_kv_i64(&w, "rpc_version", 2);
+    darwin_xpc_write_kv_str(&w, "rpc_name", "getpwuid");
+    darwin_xpc_write_kv_i64(&w, "uid", 99999);
+    darwin_xpc_end_container(&w, root, 3u);
+    rn = darwin_libinfo_handle_xpc(NULL, NULL, req, w.pos, rsp, sizeof(rsp));
+    CHECK(rn > 16 && xpc_find_u64(rsp, rn, "error", &uval) && uval == 2u);
+
+    w = (DarwinXpcWriter){.buf = req, .cap = sizeof(req)};
+    darwin_xpc_write_header(&w);
+    root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 3u);
+    darwin_xpc_write_kv_i64(&w, "rpc_version", 2);
+    darwin_xpc_write_kv_str(&w, "rpc_name", "getgrgid");
+    darwin_xpc_write_kv_i64(&w, "gid", 20);
+    darwin_xpc_end_container(&w, root, 3u);
+    rn = darwin_libinfo_handle_xpc(NULL, NULL, req, w.pos, rsp, sizeof(rsp));
+    CHECK(rn > 16 && xpc_find_str(rsp, rn, "gr_name", str, sizeof(str)) && !strcmp(str, "staff"));
+
+    w = (DarwinXpcWriter){.buf = req, .cap = sizeof(req)};
+    darwin_xpc_write_header(&w);
+    root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 4u);
+    darwin_xpc_write_kv_i64(&w, "rpc_version", 2);
+    darwin_xpc_write_kv_str(&w, "rpc_name", "getgrouplist");
+    darwin_xpc_write_kv_str(&w, "name", "root");
+    darwin_xpc_write_kv_i64(&w, "ngroups", 16);
+    darwin_xpc_end_container(&w, root, 4u);
+    rn = darwin_libinfo_handle_xpc(NULL, NULL, req, w.pos, rsp, sizeof(rsp));
+    CHECK(rn > 16 && xpc_find_u64(rsp, rn, "count", &uval) && uval >= 1u);
+
+    // 2. LaunchServices / quarantine-resolver: cmd=98 -> status=0; setHandler bplist17 -> YES/nil;
+    // cmd=3 rejects unknown/malformed URL cleanly without crashing.
+    w = (DarwinXpcWriter){.buf = req, .cap = sizeof(req)};
+    darwin_xpc_write_header(&w);
+    root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 1u);
+    darwin_xpc_write_kv_i64(&w, "cmd", 98);
+    darwin_xpc_end_container(&w, root, 1u);
+    rn = darwin_lsd_handle_xpc(NULL, DARWIN_LSD_QRES, req, w.pos, rsp, sizeof(rsp), NULL);
+    CHECK(rn > 16 && xpc_find_u64(rsp, rn, "com.apple.coreservices.uiagent.status", &uval) && uval == 0);
+
+    static const unsigned char set_handler_bp17[] = {
+        0x62,0x70,0x6c,0x69,0x73,0x74,0x31,0x37,0xa0,0x64,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x7f,0x11,0x33,'s','e','t','H','a','n','d','l','e','r',':','v','e','r','s','i','o','n',':',
+        'f','o','r','U','R','L','S','c','h','e','m','e',':','c','o','m','p','l','e','t','i','o','n',
+        'H','a','n','d','l','e','r',':','\0',0x72,'v','\0',0xa0,0x64,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x79,'c','o','m','.','t','e','s','t','\0',0x76,'c','o','d','e','x','\0',0xe0,
+    };
+    w = (DarwinXpcWriter){.buf = req, .cap = sizeof(req)};
+    darwin_xpc_write_header(&w);
+    root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 2u);
+    darwin_xpc_write_kv_str(&w, "replysig", "v20@?0B8@\"NSError\"12");
+    darwin_xpc_write_kv_data(&w, "root", set_handler_bp17, sizeof(set_handler_bp17));
+    darwin_xpc_end_container(&w, root, 2u);
+    rn = darwin_lsd_handle_xpc(NULL, DARWIN_LSD_MODIFYDB, req, w.pos, rsp, sizeof(rsp), NULL);
+    CHECK(rn > 16);
+    CHECK(memmem(rsp, rn, "bplist17", 8) != NULL);
+    CHECK(memmem(rsp, rn, "v@?B@\"NSError\"", 14) != NULL);
+    CHECK_EQ((unsigned char)rsp[rn - 3], 0xb0u);
+    CHECK_EQ((unsigned char)rsp[rn - 2], 0xe0u);
+
+    w = (DarwinXpcWriter){.buf = req, .cap = sizeof(req)};
+    darwin_xpc_write_header(&w);
+    root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 2u);
+    darwin_xpc_write_kv_i64(&w, "cmd", 3);
+    darwin_xpc_write_kv_data(&w, "call", "invalid", 7);
+    darwin_xpc_end_container(&w, root, 2u);
+    rn = darwin_lsd_handle_xpc(NULL, DARWIN_LSD_QRES, req, w.pos, rsp, sizeof(rsp), NULL);
+    CHECK(rn > 16 && memmem(rsp, rn, "NSOSStatusErrorDomain", 21) != NULL);
 }
 
 int main(void) {
@@ -559,5 +683,6 @@ int main(void) {
     test_darwin_necp();
     test_darwin_dnssd();
     test_darwin_xpc_and_cfprefsd();
+    test_darwin_libinfo_and_lsd();
     return check_result();
 }

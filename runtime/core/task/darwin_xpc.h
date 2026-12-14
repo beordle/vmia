@@ -77,6 +77,9 @@ int darwin_xpc_read_bool(const unsigned char *data, size_t len, size_t *pos, int
 // Read an XPC_INT64 or XPC_UINT64 value into `*val`.
 int darwin_xpc_read_u64(const unsigned char *data, size_t len, size_t *pos, uint64_t *val);
 
+// Read a 16-byte XPC_UUID value into `uuid_out`.
+int darwin_xpc_read_uuid(const unsigned char *data, size_t len, size_t *pos, uint8_t uuid_out[16]);
+
 void darwin_xpc_write_bytes(DarwinXpcWriter *w, const void *src, size_t n);
 void darwin_xpc_write_zero(DarwinXpcWriter *w, size_t n);
 void darwin_xpc_write_u32(DarwinXpcWriter *w, uint32_t v);
@@ -85,11 +88,13 @@ void darwin_xpc_write_i64(DarwinXpcWriter *w, int64_t v);
 void darwin_xpc_write_header(DarwinXpcWriter *w);
 void darwin_xpc_write_key(DarwinXpcWriter *w, const char *key);
 void darwin_xpc_write_null(DarwinXpcWriter *w);
+void darwin_xpc_write_str(DarwinXpcWriter *w, const char *str);
 void darwin_xpc_write_kv_u64(DarwinXpcWriter *w, const char *key, uint64_t val);
 void darwin_xpc_write_kv_i64(DarwinXpcWriter *w, const char *key, int64_t val);
 void darwin_xpc_write_kv_bool(DarwinXpcWriter *w, const char *key, int val);
 void darwin_xpc_write_kv_str(DarwinXpcWriter *w, const char *key, const char *str);
 void darwin_xpc_write_kv_data(DarwinXpcWriter *w, const char *key, const void *data, size_t len);
+void darwin_xpc_write_kv_uuid(DarwinXpcWriter *w, const char *key, const uint8_t uuid[16]);
 void darwin_xpc_write_kv_empty_array(DarwinXpcWriter *w, const char *key);
 size_t darwin_xpc_begin_container(DarwinXpcWriter *w, uint32_t type, uint32_t count);
 void darwin_xpc_end_container(DarwinXpcWriter *w, size_t size_off, uint32_t final_count);

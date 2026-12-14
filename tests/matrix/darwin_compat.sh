@@ -1023,4 +1023,68 @@ EXT_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
 echo "$EXT_OUT" | grep -q '^EXT_FTS_KEYCHAIN_NET6_OK$'
 echo "  [PASS] *_extended (copyfile/ditto), fts_read/getattrlistbulk, non-platform csops/Keychain, SIOCGIFAFLAG_IN6"
 
+echo "[7/7] Built-in opendirectoryd.libinfo, LaunchServices/openURL & com.apple.dock defaults..."
+cat > "$WORK/test_libinfo_lsd_dock.m" << 'EOF'
+#import <AppKit/AppKit.h>
+#import <CoreServices/CoreServices.h>
+#import <Foundation/Foundation.h>
+#include <grp.h>
+#include <pwd.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(void) {
+    @autoreleasepool {
+        struct passwd *pw = getpwuid(getuid());
+        if (!pw || !pw->pw_name || strcmp(pw->pw_name, "vmiauser") != 0 ||
+            !pw->pw_dir || !strstr(pw->pw_dir, "/vmiauser") || !pw->pw_shell || !pw->pw_shell[0]) {
+            fprintf(stderr, "getpwuid(%u) unexpected: name=%s dir=%s shell=%s\n",
+                    (unsigned)getuid(), pw ? pw->pw_name : "(null)",
+                    pw ? pw->pw_dir : "(null)", pw ? pw->pw_shell : "(null)");
+            return 1;
+        }
+        struct passwd *pw_byname = getpwnam("vmiauser");
+        if (!pw_byname || pw_byname->pw_uid != getuid()) {
+            fprintf(stderr, "getpwnam(vmiauser) failed\n");
+            return 2;
+        }
+        struct group *gr = getgrgid(20);
+        if (!gr || !gr->gr_name || strcmp(gr->gr_name, "staff") != 0) {
+            fprintf(stderr, "getgrgid(20) failed\n");
+            return 3;
+        }
+        NSDictionary *dock = [[NSUserDefaults standardUserDefaults] persistentDomainForName:@"com.apple.dock"];
+        if (![dock isKindOfClass:[NSDictionary class]] || ![dock[@"persistent-apps"] isKindOfClass:[NSArray class]]) {
+            fprintf(stderr, "com.apple.dock persistentDomainForName invalid: %p\n", dock);
+            return 4;
+        }
+        OSStatus lst = LSSetDefaultHandlerForURLScheme(CFSTR("codex"), CFSTR("com.openai.codex"));
+        if (lst != noErr) {
+            fprintf(stderr, "LSSetDefaultHandlerForURLScheme failed: %d\n", (int)lst);
+            return 5;
+        }
+        if (![[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://example.com/oauth"]]) {
+            fprintf(stderr, "openURL(https) returned NO\n");
+            return 6;
+        }
+        if ([[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"vmia-unknown-scheme://test"]]) {
+            fprintf(stderr, "openURL(unknown) unexpectedly returned YES\n");
+            return 7;
+        }
+        printf("LIBINFO_LSD_DOCK_OK\n");
+    }
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation -framework AppKit -framework CoreServices \
+    "$WORK/test_libinfo_lsd_dock.m" -o "$WORK/upper/test_libinfo_lsd_dock"
+chmod 0755 "$WORK/upper/test_libinfo_lsd_dock"
+mkdir -p "$WORK/upper/vmiauser"
+chmod 0755 "$WORK/upper/vmiauser"
+LSD_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    --user 501:20 -e HOME=/vmiauser /test_libinfo_lsd_dock)"
+echo "$LSD_OUT" | grep -q '^LIBINFO_LSD_DOCK_OK$'
+echo "  [PASS] Built-in libinfo (getpwuid/getpwnam/getgrgid), LaunchServices/openURL, com.apple.dock defaults"
+
 echo "ALL_DARWIN_COMPAT_OK"

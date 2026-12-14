@@ -40,6 +40,7 @@ enum {
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
     DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION, DARWIN_PORT_FILEPORT,
     DARWIN_PORT_TASK_ID_TOKEN, DARWIN_PORT_CONFIGD, DARWIN_PORT_DNSSD, DARWIN_PORT_CFPREFSD,
+    DARWIN_PORT_LIBINFO, DARWIN_PORT_LSD,
 };
 
 typedef struct {
@@ -218,6 +219,7 @@ typedef struct {
     int (*service_activity_ids)(int count, uint64_t *first);
     int (*service_lookup)(const char *name, uint32_t user, uint32_t *endpoint, uint32_t *flags);
     int (*service_has_graphics)(void);
+    int (*service_trace_enabled)(void);
     void (*trace_stderr)(const char *data, size_t size);
     int (*service_exchange)(uint32_t endpoint, uint32_t service_flags, void *message, uint32_t sent,
                             uint32_t capacity, uint32_t options);

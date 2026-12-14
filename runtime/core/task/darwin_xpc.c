@@ -125,6 +125,14 @@ int darwin_xpc_read_u64(const unsigned char *data, size_t len, size_t *pos, uint
     return 1;
 }
 
+int darwin_xpc_read_uuid(const unsigned char *data, size_t len, size_t *pos, uint8_t uuid_out[16]) {
+    if (!data || !pos || !uuid_out || *pos + 20 > len) return 0;
+    if (darwin_xpc_rd_u32(data + *pos) != DARWIN_XPC_UUID) return 0;
+    memcpy(uuid_out, data + *pos + 4, 16);
+    *pos += 20;
+    return 1;
+}
+
 void darwin_xpc_write_bytes(DarwinXpcWriter *w, const void *src, size_t n) {
     if (w->overflow || n > w->cap - w->pos) {
         w->overflow = 1;
@@ -181,14 +189,18 @@ void darwin_xpc_write_kv_bool(DarwinXpcWriter *w, const char *key, int val) {
     darwin_xpc_write_u32(w, val ? 1u : 0u);
 }
 
-void darwin_xpc_write_kv_str(DarwinXpcWriter *w, const char *key, const char *str) {
+void darwin_xpc_write_str(DarwinXpcWriter *w, const char *str) {
     size_t len = strlen(str) + 1;
     size_t padded = darwin_xpc_align4(len);
-    darwin_xpc_write_key(w, key);
     darwin_xpc_write_u32(w, DARWIN_XPC_STRING);
     darwin_xpc_write_u32(w, (uint32_t)len);
     darwin_xpc_write_bytes(w, str, len);
     darwin_xpc_write_zero(w, padded - len);
+}
+
+void darwin_xpc_write_kv_str(DarwinXpcWriter *w, const char *key, const char *str) {
+    darwin_xpc_write_key(w, key);
+    darwin_xpc_write_str(w, str);
 }
 
 void darwin_xpc_write_kv_data(DarwinXpcWriter *w, const char *key, const void *data, size_t len) {
@@ -198,6 +210,12 @@ void darwin_xpc_write_kv_data(DarwinXpcWriter *w, const char *key, const void *d
     darwin_xpc_write_u32(w, (uint32_t)len);
     if (len) darwin_xpc_write_bytes(w, data, len);
     darwin_xpc_write_zero(w, padded - len);
+}
+
+void darwin_xpc_write_kv_uuid(DarwinXpcWriter *w, const char *key, const uint8_t uuid[16]) {
+    darwin_xpc_write_key(w, key);
+    darwin_xpc_write_u32(w, DARWIN_XPC_UUID);
+    darwin_xpc_write_bytes(w, uuid, 16);
 }
 
 void darwin_xpc_write_kv_empty_array(DarwinXpcWriter *w, const char *key) {

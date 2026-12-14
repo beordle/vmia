@@ -420,6 +420,31 @@ int instance_jobs_clipboard_get(InstanceJobs *jobs, uint64_t previous, DarwinIns
     return reply->error;
 }
 
+int instance_jobs_open_url_get(InstanceJobs *jobs, uint64_t previous, DarwinInstanceOpenUrlReply *reply,
+                               char *buf, size_t cap) {
+    *reply = (DarwinInstanceOpenUrlReply){0};
+    KernelInstanceShared *shared = shared_view(jobs);
+    if (!shared) { reply->error = ENOMEM; return ENOMEM; }
+    KernelProcessTable table;
+    attach_shared_table(jobs, shared, &table);
+    KernelDarwinLaunchServices *lsd = &shared->darwin_lsd;
+    kernel_ptable_lock_word(&table, &lsd->lock);
+    uint64_t serial = atomic_load(&lsd->serial);
+    if (!serial || serial == previous) {
+        reply->error = EAGAIN;
+    } else {
+        uint32_t len = lsd->length;
+        if (len >= KERNEL_DARWIN_OPEN_URL_MAX) len = KERNEL_DARWIN_OPEN_URL_MAX - 1;
+        if (len > cap) len = (uint32_t)cap;
+        if (len && buf) memcpy(buf, lsd->url, len);
+        reply->serial = serial;
+        reply->length = len;
+    }
+    kernel_ptable_unlock_word(&lsd->lock);
+    release_view(jobs, shared);
+    return reply->error;
+}
+
 void instance_jobs_display_resize(InstanceJobs *jobs, uint32_t width, uint32_t height, uint32_t scale) {
     if (width < 320 || width > 7680 || height < 240 || height > 4320) return;
     if (scale < 1 || scale > 4) scale = 1;

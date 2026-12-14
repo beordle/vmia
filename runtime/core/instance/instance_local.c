@@ -141,6 +141,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .darwin_keyboard = &shared->darwin_keyboard,
                      .darwin_display_mode = &shared->darwin_display_mode,
                      .darwin_clipboard = &shared->darwin_clipboard,
+                     .darwin_lsd = &shared->darwin_lsd,
                      .darwin_host_ports = &shared->darwin_host_ports,
                      .darwin_devices = &shared->darwin_devices,
                      .darwin_fileports = &shared->darwin_fileports,

@@ -92,6 +92,23 @@ typedef struct {
     char text[KERNEL_DARWIN_CLIPBOARD_MAX];
 } KernelDarwinClipboard;
 
+enum {
+    KERNEL_DARWIN_OPEN_URL_MAX = 2048,
+    KERNEL_DARWIN_URL_SCHEMES_MAX = 16,
+};
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t length;
+    uint32_t scheme_count;
+    uint32_t reserved;
+    _Atomic uint64_t serial;
+    char url[KERNEL_DARWIN_OPEN_URL_MAX];
+    struct {
+        char scheme[32];
+        char bundle_id[96];
+    } schemes[KERNEL_DARWIN_URL_SCHEMES_MAX];
+} KernelDarwinLaunchServices;
+
 enum { KERNEL_DARWIN_HOST_PORTS = 36, KERNEL_DARWIN_CALENDAR_WATCHES = 256 };
 typedef struct {
     _Atomic uint32_t channels[KERNEL_DARWIN_HOST_PORTS];
@@ -185,6 +202,7 @@ struct Instance {
     _Atomic uint64_t *darwin_keyboard; // 8-byte standard USB HID Boot Keyboard report
     _Atomic uint64_t *darwin_display_mode; // width | (height << 16) | (scale << 32)
     KernelDarwinClipboard *darwin_clipboard;
+    KernelDarwinLaunchServices *darwin_lsd;
     KernelDarwinHostPorts *darwin_host_ports;
     KernelDarwinDevices *darwin_devices;
     KernelDarwinFileports *darwin_fileports;
@@ -399,6 +417,7 @@ typedef struct {
     _Atomic uint64_t darwin_keyboard;  // transient virtual USB HID keyboard report
     _Atomic uint64_t darwin_display_mode; // transient requested display mode (w, h, scale)
     KernelDarwinClipboard darwin_clipboard; // transient bidirectional host<->guest clipboard
+    KernelDarwinLaunchServices darwin_lsd; // transient URL scheme registry and openURL requests
     KernelDarwinHostPorts darwin_host_ports; // transient Mach names resolved via instance channels
     KernelDarwinDevices darwin_devices; // virtual IOKit device mutable state (backlight, audio, NVRAM, SMC)
     KernelDarwinFileports darwin_fileports; // transient path-describable Darwin fileports

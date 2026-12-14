@@ -881,6 +881,10 @@ static void host_diag_log(const char *tag, int64_t a, int64_t b, int64_t c) {
     close(fd);
 }
 
+static int host_service_trace_enabled(void) {
+    return debug_option("darwin-service-trace") != NULL;
+}
+
 const DarwinHost darwin_guest_primitives = {
     .spawn = darwin_guest_spawn,
     .coalition_write_limit_exceeded = coalition_write_notice,
@@ -906,6 +910,7 @@ const DarwinHost darwin_guest_primitives = {
     .service_activity_ids = host_service_activity_ids,
     .service_lookup = host_service_lookup,
     .service_has_graphics = host_service_has_graphics,
+    .service_trace_enabled = host_service_trace_enabled,
     .trace_stderr = aarch64_guest_trace_stderr,
     .service_exchange = host_service_exchange,
     .service_discard = host_service_discard,

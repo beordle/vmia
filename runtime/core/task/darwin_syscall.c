@@ -9,6 +9,8 @@
 #include "core/task/darwin_configd.h"
 #include "core/task/darwin_devices.h"
 #include "core/task/darwin_dnssd.h"
+#include "core/task/darwin_libinfo.h"
+#include "core/task/darwin_lsd.h"
 #include "core/task/darwin_mdns.h"
 #include "core/task/darwin_necp.h"
 #include "core/task/darwin_surface.h"
@@ -37,6 +39,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -6407,13 +6410,13 @@ static uint32_t darwin_dnssd_port(DarwinAbiState *state) {
     return name;
 }
 
-static uint32_t darwin_cfprefsd_port(DarwinAbiState *state, int is_daemon) {
+static uint32_t darwin_xpc_service_port(DarwinAbiState *state, uint32_t kind, uint8_t variant) {
     uint32_t name = darwin_receive_port(state, 0, 0, 0);
     DarwinPort *port = darwin_port(state, name);
     if (!port) return 0;
-    port->kind = DARWIN_PORT_CFPREFSD;
+    port->kind = kind;
     port->send_refs = 1;
-    port->cfprefsd_daemon = is_daemon ? 1 : 0;
+    port->cfprefsd_daemon = variant;
     return name;
 }
 
@@ -6501,11 +6504,17 @@ static int darwin_dnssd_send(KernelTask *task, const DarwinHost *darwin, DarwinP
     return DARWIN_KERN_SUCCESS;
 }
 
-static int darwin_cfprefsd_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server,
-                               uint64_t send_address, uint64_t receive_address,
-                               uint32_t sent, uint32_t capacity, uint32_t bits,
-                               uint32_t options, uint32_t id, uint32_t local,
-                               uint32_t timeout_arg) {
+typedef size_t (*DarwinBuiltinXpcHandler)(KernelTask *task, void *handler_ctx,
+                                          uint8_t variant, const char *home,
+                                          const void *xpc_in, size_t xpc_len,
+                                          void *out_buf, size_t out_cap);
+
+static int darwin_builtin_xpc_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server,
+                                  uint64_t send_address, uint64_t receive_address,
+                                  uint32_t sent, uint32_t capacity, uint32_t bits,
+                                  uint32_t options, uint32_t id, uint32_t local,
+                                  uint32_t timeout_arg, DarwinBuiltinXpcHandler handler,
+                                  void *handler_ctx) {
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
     if (sent < sizeof(DarwinMachHeader) || sent > MACH_MESSAGE_MAX) return MACH_SEND_INVALID_DATA;
@@ -6529,7 +6538,7 @@ static int darwin_cfprefsd_rpc(KernelTask *task, const DarwinHost *darwin, Darwi
         if (desc_port_count >= 2) {
             DarwinPort *conn_port = darwin_port(state, desc_ports[0]);
             if (conn_port) {
-                conn_port->kind = DARWIN_PORT_CFPREFSD;
+                conn_port->kind = server->kind;
                 if (!conn_port->send_refs) conn_port->send_refs = 1;
                 conn_port->dnssd_reply_port = desc_ports[1];
                 conn_port->cfprefsd_daemon = server->cfprefsd_daemon;
@@ -6544,21 +6553,13 @@ static int darwin_cfprefsd_rpc(KernelTask *task, const DarwinHost *darwin, Darwi
         return DARWIN_KERN_SUCCESS;
     }
 
-    int is_daemon = server->cfprefsd_daemon;
+    uint8_t variant = server->cfprefsd_daemon;
     uint32_t reply_name = local ? local : server->dnssd_reply_port;
     if (!reply_name) {
         free(buf);
         return DARWIN_KERN_SUCCESS;
     }
 
-    if (!state->cfprefsd) {
-        state->cfprefsd = darwin_cfprefsd_create();
-        if (!state->cfprefsd) {
-            free(buf);
-            return DARWIN_KERN_NO_SPACE;
-        }
-    }
-    DarwinCfprefsdState *cfp = state->cfprefsd;
     char home[256];
     memcpy(home, state->home, sizeof(home));
 
@@ -6572,11 +6573,20 @@ static int darwin_cfprefsd_rpc(KernelTask *task, const DarwinHost *darwin, Darwi
     if (relock) kernel_darwin_abi_unlock(task->process);
     unsigned held = task->locks_held;
     kernel_lock_acquire(task, KSYS_LOCK_FD);
-    size_t xpc_len = darwin_cfprefsd_handle_xpc(cfp, task, home, is_daemon, buf + pos, sent - pos,
-                                                xpc_out, MACH_MESSAGE_MAX - sizeof(DarwinMachHeader));
+    size_t xpc_len = handler(task, handler_ctx, variant, home, buf + pos, sent - pos,
+                             xpc_out, MACH_MESSAGE_MAX - sizeof(DarwinMachHeader));
     kernel_lock_narrow(task, held);
     if (relock) kernel_darwin_abi_lock(task->process);
     free(buf);
+
+    if (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
+        darwin->service_trace_enabled()) {
+        char trace[160];
+        int tn = snprintf(trace, sizeof(trace),
+                          "vmia darwin-builtin-xpc kind=%u variant=%u id=0x%x opt=0x%x sent=%u out=%zu\n",
+                          server->kind, variant, id, options, sent, xpc_len);
+        if (tn > 0) darwin->trace_stderr(trace, (size_t)tn);
+    }
 
     if (!xpc_len) {
         free(xpc_out);
@@ -6606,11 +6616,80 @@ static int darwin_cfprefsd_rpc(KernelTask *task, const DarwinHost *darwin, Darwi
     };
     memcpy(packet->body, xpc_out, xpc_len);
     free(xpc_out);
-    darwin_audit_token(task, packet->audit);
+    if (server->kind == DARWIN_PORT_LIBINFO || server->kind == DARWIN_PORT_LSD ||
+        (server->kind == DARWIN_PORT_CFPREFSD && variant)) {
+        // System daemons run as root (uid=0, euid=0, pid=1), checked by privileged XPC pipes.
+        uint32_t root_audit[8] = {UINT32_MAX, 0, 0, 0, 0, 1, 0, 1};
+        memcpy(packet->audit, root_audit, sizeof(packet->audit));
+    } else {
+        darwin_audit_token(task, packet->audit);
+    }
     darwin_mach_enqueue(task, darwin, reply_port, packet);
     if (options & MACH_RECEIVE)
         return darwin_mach_receive_wait(task, darwin, reply_name, receive_address, capacity, options, timeout_arg);
     return DARWIN_KERN_SUCCESS;
+}
+
+static size_t darwin_cfprefsd_xpc_adapter(KernelTask *task, void *handler_ctx, uint8_t variant,
+                                          const char *home, const void *xpc_in, size_t xpc_len,
+                                          void *out_buf, size_t out_cap) {
+    return darwin_cfprefsd_handle_xpc(handler_ctx, task, home, variant, xpc_in, xpc_len, out_buf, out_cap);
+}
+
+static size_t darwin_libinfo_xpc_adapter(KernelTask *task, void *handler_ctx, uint8_t variant,
+                                         const char *home, const void *xpc_in, size_t xpc_len,
+                                         void *out_buf, size_t out_cap) {
+    (void)handler_ctx;
+    (void)variant;
+    return darwin_libinfo_handle_xpc(task, home, xpc_in, xpc_len, out_buf, out_cap);
+}
+
+static int darwin_cfprefsd_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server,
+                               uint64_t send_address, uint64_t receive_address,
+                               uint32_t sent, uint32_t capacity, uint32_t bits,
+                               uint32_t options, uint32_t id, uint32_t local,
+                               uint32_t timeout_arg) {
+    DarwinAbiState *state = &task->process->darwin;
+    if (id != 0x77303074u && !state->cfprefsd) {
+        state->cfprefsd = darwin_cfprefsd_create();
+        if (!state->cfprefsd) return DARWIN_KERN_NO_SPACE;
+    }
+    return darwin_builtin_xpc_rpc(task, darwin, server, send_address, receive_address, sent,
+                                  capacity, bits, options, id, local, timeout_arg,
+                                  darwin_cfprefsd_xpc_adapter, state->cfprefsd);
+}
+
+static int darwin_libinfo_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server,
+                              uint64_t send_address, uint64_t receive_address,
+                              uint32_t sent, uint32_t capacity, uint32_t bits,
+                              uint32_t options, uint32_t id, uint32_t local,
+                              uint32_t timeout_arg) {
+    return darwin_builtin_xpc_rpc(task, darwin, server, send_address, receive_address, sent,
+                                  capacity, bits, options, id, local, timeout_arg,
+                                  darwin_libinfo_xpc_adapter, NULL);
+}
+
+static size_t darwin_lsd_xpc_adapter(KernelTask *task, void *handler_ctx, uint8_t variant,
+                                     const char *home, const void *xpc_in, size_t xpc_len,
+                                     void *out_buf, size_t out_cap) {
+    (void)home;
+    const DarwinHost *darwin = handler_ctx;
+    void (*trace_cb)(const char *, size_t) =
+        (darwin && darwin->trace_stderr && darwin->service_trace_enabled &&
+         darwin->service_trace_enabled())
+            ? darwin->trace_stderr
+            : NULL;
+    return darwin_lsd_handle_xpc(task, variant, xpc_in, xpc_len, out_buf, out_cap, trace_cb);
+}
+
+static int darwin_lsd_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPort *server,
+                          uint64_t send_address, uint64_t receive_address,
+                          uint32_t sent, uint32_t capacity, uint32_t bits,
+                          uint32_t options, uint32_t id, uint32_t local,
+                          uint32_t timeout_arg) {
+    return darwin_builtin_xpc_rpc(task, darwin, server, send_address, receive_address, sent,
+                                  capacity, bits, options, id, local, timeout_arg,
+                                  darwin_lsd_xpc_adapter, (void *)(uintptr_t)darwin);
 }
 
 static uint32_t darwin_configd_port(DarwinAbiState *state) {
@@ -6857,7 +6936,28 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
         if (!builtin_right) return DARWIN_KERN_NO_SPACE;
     } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
                (!strcmp(name, "com.apple.cfprefsd.daemon") || !strcmp(name, "com.apple.cfprefsd.agent"))) {
-        builtin_right = darwin_cfprefsd_port(state, !strcmp(name, "com.apple.cfprefsd.daemon"));
+        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_CFPREFSD,
+                                                !strcmp(name, "com.apple.cfprefsd.daemon") ? 1u : 0u);
+        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
+    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
+               !strcmp(name, "com.apple.system.opendirectoryd.libinfo")) {
+        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_LIBINFO, 0u);
+        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
+    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
+               !strcmp(name, "com.apple.lsd.modifydb")) {
+        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_LSD, DARWIN_LSD_MODIFYDB);
+        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
+    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
+               !strcmp(name, "com.apple.lsd.open")) {
+        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_LSD, DARWIN_LSD_OPEN);
+        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
+    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
+               !strcmp(name, "com.apple.lsd.mapdb")) {
+        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_LSD, DARWIN_LSD_MAPDB);
+        if (!builtin_right) return DARWIN_KERN_NO_SPACE;
+    } else if ((request.id == DARWIN_BOOTSTRAP_LOOKUP || request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP) &&
+               !strcmp(name, "com.apple.coreservices.quarantine-resolver")) {
+        builtin_right = darwin_xpc_service_port(state, DARWIN_PORT_LSD, DARWIN_LSD_QRES);
         if (!builtin_right) return DARWIN_KERN_NO_SPACE;
     }
     if (builtin_right) {
@@ -11577,6 +11677,16 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
          ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
         return darwin_cfprefsd_rpc(task, darwin, server, send_address, receive_address, sent,
                                    capacity, bits, options, id, local, (uint32_t)args[7]);
+    if (server && server->kind == DARWIN_PORT_LIBINFO && server->send_refs &&
+        ((options & 3) == MACH_SEND ||
+         ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
+        return darwin_libinfo_rpc(task, darwin, server, send_address, receive_address, sent,
+                                  capacity, bits, options, id, local, (uint32_t)args[7]);
+    if (server && server->kind == DARWIN_PORT_LSD && server->send_refs &&
+        ((options & 3) == MACH_SEND ||
+         ((options & 3) == 3 && reply && reply->kind == DARWIN_PORT_RECEIVE && local == receive)))
+        return darwin_lsd_rpc(task, darwin, server, send_address, receive_address, sent,
+                              capacity, bits, options, id, local, (uint32_t)args[7]);
     if ((args[1] & 3) != 3 || !reply || reply->kind != DARWIN_PORT_RECEIVE || local != receive)
         return DARWIN_KERN_NOT_SUPPORTED;
     if (destination == DARWIN_BOOTSTRAP && state->bootstrap_refs) {

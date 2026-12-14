@@ -441,6 +441,8 @@ core/task/darwin_cfprefsd.c
 core/task/darwin_configd.c
 core/task/darwin_dnssd.c
 core/task/darwin_devices.c
+core/task/darwin_libinfo.c
+core/task/darwin_lsd.c
 core/task/darwin_mdns.c
 core/task/darwin_necp.c
 core/task/darwin_program.c

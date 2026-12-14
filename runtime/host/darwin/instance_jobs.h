@@ -109,6 +109,8 @@ void instance_jobs_keyboard(InstanceJobs *instance, uint64_t report);
 void instance_jobs_clipboard_set(InstanceJobs *instance, const char *utf8, uint32_t length);
 int instance_jobs_clipboard_get(InstanceJobs *instance, uint64_t previous, DarwinInstanceClipboardReply *reply,
                                 char *buf, size_t cap);
+int instance_jobs_open_url_get(InstanceJobs *instance, uint64_t previous, DarwinInstanceOpenUrlReply *reply,
+                               char *buf, size_t cap);
 void instance_jobs_display_resize(InstanceJobs *instance, uint32_t width, uint32_t height, uint32_t scale);
 int instance_jobs_display_frame(InstanceJobs *instance, uint64_t previous, DarwinInstanceFrame *frame, int *file);
 void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int reply, int argument);

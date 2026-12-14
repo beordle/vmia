@@ -1133,6 +1133,22 @@ static char *hal_clipboard_get_text(void *ctx, size_t *out_len) {
     return res;
 }
 
+static void hal_open_url(void *ctx, const char *url) {
+    (void)ctx;
+    if (!url) return;
+    if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0) return;
+    char *copy = strdup(url);
+    if (!copy) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSString *str = [NSString stringWithUTF8String:copy];
+            NSURL *nsurl = str ? [NSURL URLWithString:str] : nil;
+            if (nsurl) [[NSWorkspace sharedWorkspace] openURL:nsurl];
+        }
+        free(copy);
+    });
+}
+
 static int32_t hal_get_scale(void *ctx) {
     CocoaDisplay *d = ctx;
     return (d && d->scale > 0) ? d->scale : 1;
@@ -1202,6 +1218,7 @@ HostDisplayHal cocoa_display_hal(CocoaDisplay *d) {
         .get_screen_size         = hal_get_screen_size,
         .clipboard_set_text      = hal_clipboard_set_text,
         .clipboard_get_text      = hal_clipboard_get_text,
+        .open_url                = hal_open_url,
     };
 }
 

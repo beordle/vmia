@@ -759,12 +759,28 @@ static void vfs_write_plist(KernelTask *task, const char *home, int is_system, i
 }
 
 static void domain_sync_from_vfs(CfDomain *d, KernelTask *task, const char *home) {
-    if (d->generation > 0 || !task || !task->process || !task->process->files) return;
-    char path[640];
-    build_plist_vfs_path(home, d->is_daemon, d->is_byhost, d->is_managed, d->domain, path, sizeof(path));
-    if (!path[0]) return;
+    if (d->generation > 0) return;
     size_t len = 0;
-    unsigned char *raw = vfs_read_plist(task->process->files, path, &len);
+    unsigned char *raw = NULL;
+    if (task && task->process && task->process->files) {
+        char path[640];
+        build_plist_vfs_path(home, d->is_daemon, d->is_byhost, d->is_managed, d->domain, path, sizeof(path));
+        if (path[0]) raw = vfs_read_plist(task->process->files, path, &len);
+    }
+    if (!raw && !d->is_daemon && !d->is_byhost && !d->is_managed &&
+        !strcmp(d->domain, "com.apple.dock")) {
+        static const char default_dock_plist[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<plist version=\"1.0\">\n"
+            "<dict>\n"
+            "\t<key>persistent-apps</key>\n"
+            "\t<array/>\n"
+            "</dict>\n"
+            "</plist>\n";
+        len = sizeof(default_dock_plist) - 1;
+        raw = malloc(len);
+        if (raw) memcpy(raw, default_dock_plist, len);
+    }
     if (raw) {
         d->plist_bytes = raw;
         d->plist_len = len;
