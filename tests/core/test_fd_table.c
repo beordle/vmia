@@ -176,7 +176,7 @@ int main(void) {
 
     GuestFileDescription *lease = guest_fd_acquire(&files, 5);
     assert(lease && guest_file_resource(lease)->metadata == &marker);
-    assert(guest_fd_close(&files, 5) == 0 && guest_fd_close(&files, 5) == -9);
+    assert(guest_fd_close(&files, 5) == 0 && guest_fd_close(&files, 5) == -9); // NOLINT(misc-redundant-expression): two calls
     assert(finalizers == 1 && closes == 1);
     assert(guest_fd_install(&files, 5, resource(2, NULL), 0) == 5);
     assert(guest_fd_file(&files, 5) != lease && guest_file_resource(lease)->handle == 0);

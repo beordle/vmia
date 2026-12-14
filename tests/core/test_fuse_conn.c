@@ -342,7 +342,7 @@ static int release_stub(Instance *self, int64_t id) {
 static void check_passthrough(void) {
     FuseInitIn offered;
     FuseInitOut out = agreed;
-    out.flags |= FUSE_PASSTHROUGH & 0xffffffffu;
+    out.flags |= FUSE_PASSTHROUGH & 0xffffffffu; // NOLINT(misc-redundant-expression): the low half, zero today
     out.flags2 = (uint32_t)(FUSE_PASSTHROUGH >> 32);
     KernelFuseConn conn = mounted(&out, sizeof(out), &offered);
     CHECK_EQ(kernel_fuse_backing_open(&conn, 5), -LINUX_EOPNOTSUPP);
