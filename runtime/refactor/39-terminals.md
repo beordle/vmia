@@ -110,7 +110,7 @@ Linux 伪终端给的一样（`\r\n` 结尾，键入的回显）。
 
 | 文件 | 是什么 |
 | --- | --- |
-| `runtime/embed/web/index.html`、`page.mjs` | 主线程：顶上一条横幅（一句话、"Run something, then Save."、仓库的链接：`site.json` 的 `repo`，`build_web.sh --repo https://...` 写的；没有给时横幅上没有链接，不再是占位的 `https://github.com/OWNER/vmia`；横幅一开始就显示，例子的按钮接在它后面，链接等读到 `site.json` 再插到提示之后，不让横幅等 `site.json`，否则例子先到时横幅还藏着，按钮就丢了，check H 的 examples 会报），终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
+| `runtime/embed/web/index.html`、`page.mjs` | 主线程：顶上一条横幅（一句话、"Run something, then save it"、仓库的链接：`site.json` 的 `repo`，`build_web.sh --repo https://...` 写的；没有给时横幅上没有链接，不再是占位的 `https://github.com/OWNER/vmia`；横幅一开始就显示，例子的按钮接在它后面，链接等读到 `site.json` 再插到提示之后，不让横幅等 `site.json`，否则例子先到时横幅还藏着，按钮就丢了，check H 的 examples 会报），终端（xterm.js）、一行状态；把按键、粘贴（xterm.js 的 `onData`，guest 要了就加括号粘贴）、窗口大小（`FitAddon` 加 `ResizeObserver`）发给 worker，把 guest 的字节写进终端 |
 | `runtime/embed/web/worker.mjs` | 专用 Web Worker：取 `vmia.wasm` 和 `rootfs.pack`（显示进度），经 `vmia.mjs` 运行 `vmia run -t -w /root rootfs /bin/sh -l`。vmia 不在主线程上跑，guest 再忙页面也不卡。开始前装上预先翻译的代码（发布的映像和页面以前做的），运行中把解释器跑过的块交给翻译器（[39-aot.md](39-aot.md) 第 10 节）；`?aot=off` 全部解释 |
 | `runtime/embed/web/translator.mjs` | 嵌套的 Web Worker，自己一个 `vmia.wasm` 实例，用里面的翻译器把解释器跑过的块翻译成模块，存下、发回（39-aot 第 10.2 节） |
 | `runtime/embed/web/store.mjs` | IndexedDB 里的存放：模块和页面做的映像，按翻译器的摘要和内容的摘要（39-aot 第 10.3 节） |

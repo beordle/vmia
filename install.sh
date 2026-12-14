@@ -220,7 +220,7 @@ install_vmia() {
     fi
     case "$target" in
         macos-*)
-            printf '%s\n' 'vmia install: the macOS build is compiled only: cross-built on Linux, run by the project only' \
+            printf '%s\n' 'vmia install: the macOS build is early: cross-built on Linux, tested by the project only' \
                 'on GitHub'"'"'s hosted macOS runners (virtual machines), not yet on a Mac of a user'"'"'s own. Its one' \
                 'vmia runs AArch64 Linux programs on Apple Silicon, and x86-64 ones (and the browser page'"'"'s' \
                 'snapshots) with its x86-64 part: under Rosetta on Apple Silicon' \

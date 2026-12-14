@@ -35,7 +35,7 @@ Build runners use the default GitHub labels plus `vmia`. Register each runner se
 | --- | --- | --- |
 | `self-hosted, Linux, X64, vmia` | Always required | Preflight, Blender, both Wasm modules, cross-builds and packaging |
 | `self-hosted, Windows, X64, vmia` | `VMIA_WINDOWS_RUNNER=true` | Native smoke test with Windows PowerShell and the Linux job's artifacts |
-| `self-hosted, macOS, ARM64, vmia` | `VMIA_MACOS_RUNNER=true` | Apple Silicon and Rosetta preflight, required for full releases |
+| `self-hosted, macOS, ARM64, vmia` | `VMIA_MACOS_RUNNER=true` | Optional Apple Silicon and Rosetta preflight (releases check the macOS archive on GitHub's hosted macOS runners) |
 | `self-hosted, Linux, ARM64, vmia` | `VMIA_LINUX_ARM64_RUNNER=true` | Build and render with the Linux ARM64 archive |
 | `self-hosted, Windows, ARM64, vmia` | `VMIA_WINDOWS_ARM64_RUNNER=true` | Render with the staged ARM64 ZIP in Windows PowerShell |
 
@@ -66,7 +66,7 @@ In the staged Windows directory, extract the matching ZIP and run `./windows_ble
 
 The separate runtime workflow needs additional tools including Clang, Wine and Bash. Its platform probes default to Linux x64 and Windows x64. Set `VMIA_PROBE_LANES` to a JSON array of provisioned lanes when changing that matrix.
 
-Only the maintainer's pushes to `main`, dispatches on `main`, the nightly schedule on `main` and release tags run on the project's own runners. Pull requests, forks' included, are checked by `.github/workflows/ci.yml` on GitHub's hosted runners and never reach the project's runners. See the [runner policy](.github/runner/README.md) for setup and tests.
+Only the maintainer's merge-queue candidates, pushes to `main`, dispatches on `main`, the nightly schedule on `main` and release tags run on the project's own runners. Pull requests, forks' included, are checked by `.github/workflows/ci.yml` on GitHub's hosted runners and never reach the project's runners. See the [runner policy](.github/runner/README.md) for setup and tests.
 
 ## Releases
 

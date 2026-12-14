@@ -109,7 +109,8 @@ static void remove_dot_segments(char *path) {
 // The request target of the path and query `text` (`length` bytes, no fragment): encoded, the
 // path's dot segments removed, "/" for an empty path.
 static int make_target(const char *text, size_t length, char *out, size_t capacity) {
-    char raw[URL_TARGET_MAX];
+    // Zeros past the end: the analyzer does not see that strncmp in remove_dot_segments stops there.
+    char raw[URL_TARGET_MAX] = "";
     if (encode(text, length, raw, sizeof(raw))) return -1;
     char *query = strchr(raw, '?');
     char saved[URL_TARGET_MAX] = "";

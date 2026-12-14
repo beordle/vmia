@@ -165,7 +165,7 @@ static void check_tmpfs(KernelBuiltinMounts *vfs, GuestFdTable *table) {
     CHECK_EQ(try_open("/tmp/a/file", 0, KOPEN_RDWR | KOPEN_CREAT | KOPEN_EXCL, 0600), -LINUX_EEXIST);
     CHECK_EQ(try_open("/tmp/a/file", 1, KOPEN_RDONLY, 0), -LINUX_ENOTDIR);
 
-    KernelStat status;
+    KernelStat status = {0}; // read below even when the call failed
     CHECK_EQ(try_stat("/tmp/a/file", 0, &status), 0);
     CHECK_EQ(status.mode, 0100600u);
     CHECK_EQ(status.size, 5);
@@ -209,7 +209,7 @@ static void check_tmpfs(KernelBuiltinMounts *vfs, GuestFdTable *table) {
     CHECK_EQ(kernel_tmpfs_ops.mkdir(&vfs->tmp, (KernelFsNode){0, 0}, "b/c", 0755, NULL), -LINUX_ENOENT);
     guest_fd_close(table, dir);
 
-    KernelStatfs statfs;
+    KernelStatfs statfs = {0}; // read below even when the call failed
     CHECK_EQ(try_statfs("/dev/shm", &statfs), 0);
     CHECK_EQ(statfs.f_type, LINUX_TMPFS_MAGIC);
 }
@@ -240,7 +240,7 @@ static void check_procfs(GuestFdTable *table) {
     CHECK(guest_fd_file(table, again) == guest_fd_file(table, fd));
     CHECK_EQ(try_open("/proc/self/fd/99", 0, KOPEN_RDONLY, 0), -LINUX_ENOENT);
     // stat follows it to that file; lstat sees the link.
-    KernelStat status;
+    KernelStat status = {0}; // read below even when the call failed
     CHECK_EQ(try_stat("/proc/self/fd/3", 0, &status), 0);
     CHECK_EQ(status.mode, 0100444u);
     CHECK_EQ(try_stat("/proc/self/fd/3", 1, &status), 0);
@@ -356,7 +356,7 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK_EQ(try_open("/proc/43/fd", 1, KOPEN_RDONLY, 0), -LINUX_EACCES);
     CHECK_EQ(try_readlink("/proc/43/cwd", buffer, sizeof(buffer)), -LINUX_EACCES);
     CHECK_EQ(try_readlink("/proc/43/fd/0", buffer, sizeof(buffer)), -LINUX_EACCES);
-    KernelStat status;
+    KernelStat status = {0}; // read below even when the call failed
     CHECK_EQ(try_stat("/proc/43/cwd", 1, &status), 0); // the link is there to see
     CHECK_EQ(status.mode, 0120777u);
     CHECK_EQ(try_stat("/proc/43", 0, &status), 0);
@@ -444,7 +444,7 @@ static void check_devfs(GuestFdTable *table) {
     CHECK(memcmp(buffer, zero, 16) != 0);
     int full = (int)try_open("/dev/full", 0, KOPEN_WRONLY, 0);
     CHECK_EQ(write_fd(table, full, "x"), -LINUX_ENOSPC);
-    KernelStat status;
+    KernelStat status = {0}; // read below even when the call failed
     CHECK_EQ(try_stat("/dev/zero", 0, &status), 0);
     CHECK_EQ(status.mode, 0020666u);
     CHECK_EQ(status.rdev_minor, 5);
@@ -470,7 +470,7 @@ static void check_sysfs_and_etc(KernelBuiltinMounts *vfs, GuestFdTable *table) {
     CHECK(online >= 0);
     CHECK(read_fd(table, online, buffer, sizeof(buffer)) >= 2 && buffer[0] == '0');
     guest_fd_close(table, online);
-    KernelStat status;
+    KernelStat status = {0}; // read below even when the call failed
     CHECK_EQ(try_stat("/sys/devices/system", 0, &status), 0);
     CHECK_EQ(status.mode, 0040555u);
 

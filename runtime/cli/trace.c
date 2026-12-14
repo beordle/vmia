@@ -132,7 +132,8 @@ static const char *reason(unsigned value) {
 // A file may still be written. Accept only slots equal across two complete,
 // ordered reads, committed at both ends and belonging to this reservation.
 static int stable(const RecordSlot *a, const RecordSlot *b) {
-    return a->version && !(a->version & 1) && !memcmp(a, b, sizeof(*a)) &&
+    // a and b are byte copies of one slot of the file, padding included: the bytes are what must agree.
+    return a->version && !(a->version & 1) && !memcmp(a, b, sizeof(*a)) && // NOLINT(bugprone-suspicious-memory-comparison)
            a->event.identity && a->event.kind && a->event.kind < REC_COUNT;
 }
 
@@ -490,7 +491,7 @@ int vmia_trace(int argc, char **argv) {
     free(a);
     free(b);
     free(rows);
-    fclose(file);
+    (void)fclose(file);
     return result;
 
 usage:

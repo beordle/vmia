@@ -4,6 +4,7 @@
 #include "ir_interp.h"
 #include "ir_ops.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -264,6 +265,7 @@ static void get(Fn *f, uint32_t local) {
     // An adjacent local.set x; local.get x is exactly local.tee x. Track the
     // instruction boundary, never pattern-match bytes inside an immediate.
     if (f->set_end && f->set_end == f->b->size && f->set_local == local && !f->b->failed) {
+        assert(f->set_at < f->set_end); // set() wrote the local.set from set_at to set_end
         f->b->bytes[f->set_at] = OP_LOCAL_TEE;
         f->set_end = 0;
         return;

@@ -46,7 +46,7 @@ const hint = document.getElementById('hint');
 const intro = document.getElementById('intro');
 if (intro && !new URLSearchParams(location.search).has('gui')) {
   intro.append('Unmodified Linux programs running in this tab: no virtual machine, nothing to install. ',
-    Object.assign(document.createElement('span'), {className: 'tip', textContent: 'Run something, then Save it: Share link or Download file. '}));
+    Object.assign(document.createElement('span'), {className: 'tip', textContent: 'Run something, then save it: Share link or Download file. '}));
   intro.hidden = false;
 }
 const linkRepo = repo => {

@@ -5,6 +5,7 @@
 #include "share.h"
 #include "share_aot.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -96,6 +97,7 @@ static void add_record(ShadowShare *share, const ShadowShareRegionKey *key) {
         share->record_capacity = capacity;
     }
     size_t at = record_after(share, key->start);
+    assert(share->records); // room for one more was made above
     memmove(&share->records[at + 1], &share->records[at], (share->record_count - at) * sizeof(ShadowShareRecord));
     share->records[at] = (ShadowShareRecord){.key = *key};
     ++share->record_count;

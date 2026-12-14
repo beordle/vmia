@@ -12,7 +12,7 @@ VMIA's own cells come from the [capability matrix](../tests/matrix/CAPABILITY_MA
 
 | Project | How it runs Linux programs | Guest kernel or VM? | Runs in a browser | Hosts | Guest ISA | Save a running process and resume it elsewhere | Security boundary |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **VMIA** | Binary translation and Linux system calls implemented in user space | No | Yes (Chromium, in Node.js too) | Linux, Windows, WebAssembly; macOS compiled only (cross-built, not yet run on a Mac) | x86-64, AArch64 | Yes, between Linux x86-64, Windows x64 and WebAssembly, checked on every push to `main`; **alpha** | **No**; trusted code only ([SECURITY.md](../SECURITY.md)) |
+| **VMIA** | Binary translation and Linux system calls implemented in user space | No | Yes (Chromium, in Node.js too) | Linux, Windows, WebAssembly; macOS early (tested on GitHub's macOS runners, not yet on a user's own Mac) | x86-64, AArch64 | Yes, between Linux x86-64, Windows x64 and WebAssembly, checked on every push to `main`; **alpha** | **No**; trusted code only ([SECURITY.md](../SECURITY.md)) |
 | WebVM / CheerpX [1][2] | x86-to-WebAssembly JIT and a Linux syscall emulator | No | Yes | Browser | 32-bit x86 [2] | — | "Safe, sandboxed client-side execution" [1] |
 | v86 [3] | Emulates an x86 PC: CPU and hardware, x86-to-wasm JIT | Yes, the guest boots its own OS | Yes | Browser | x86 | Saves and restores emulator state [3] | — |
 | container2wasm [4] | Runs a Linux kernel on an emulated CPU (Bochs, TinyEMU, QEMU), then runc | Yes | Yes | Browser, WASI runtimes | x86_64, riscv64, AArch64 | — | — |
@@ -39,8 +39,8 @@ user, on every host.
   Windows machine, as a service in Session 0, with the engine-test build of the worker, which
   runs without the AppContainer sandbox (as `--sandbox none` does); the default sandbox that users
   get is not exercised there. The browser check (check H, `tests/web/run.sh`) restores a session
-  saved by the page natively on Linux, without `--root`. macOS is compiled only: cross-built, not
-  yet run on a Mac. The development suites run on an M1 Max, where
+  saved by the page natively on Linux, without `--root`. macOS is early: its universal `vmia` is
+  tested on GitHub's macOS runners (VMs), not yet on a user's own Mac. The development suites run on an M1 Max, where
   [`moon run vmia:live-cross-migrate`](../tests/matrix/cross_os_migrate.sh) moves processes between
   Linux and macOS (Apple Silicon and Rosetta) and between WebAssembly and Rosetta by hand; those
   runs are not release checks ([RELEASE_SUPPORT.md](../RELEASE_SUPPORT.md)).

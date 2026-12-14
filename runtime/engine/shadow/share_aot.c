@@ -4,6 +4,7 @@
 
 #include "share_aot.h"
 
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -239,6 +240,7 @@ int shadow_aot_writer_add(ShadowAotWriter *writer, uint32_t fingerprint, uint32_
         writer->code_capacity = capacity;
     }
     if (entry_room(writer)) goto fail;
+    assert(writer->entries); // entry_room made room
     memcpy(writer->code + at, bytes, size);
     writer->entries[writer->entry_count++] = (ShadowShareEntry){
         .offset = (uint32_t)offset, .region = region & 0xffffff, .fingerprint = fingerprint & 0xff,

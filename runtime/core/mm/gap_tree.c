@@ -1,6 +1,7 @@
 #include "core/mm/region_index.h"
 #include "core/instance/record_mm.h"
 
+#include <assert.h>
 #include <stdlib.h>
 
 // A fit needs an aligned start, even if the caller asks for an odd size.
@@ -57,10 +58,12 @@ static MmGapNode *balance(GapEdit edit, MmGapNode *l, MmGapNode *root, MmGapNode
 
 static MmGapNode *join(GapEdit edit, MmGapNode *l, MmGapNode *pivot, MmGapNode *r) {
     if (height(l) > height(r) + 1) {
+        assert(l); // taller than another tree: not empty
         MmGapNode *inner = join(edit, l->right, pivot, r);
         return balance(edit, l->left, l, inner);
     }
     if (height(r) > height(l) + 1) {
+        assert(r);
         MmGapNode *inner = join(edit, l, pivot, r->left);
         return balance(edit, inner, r, r->right);
     }
@@ -74,6 +77,7 @@ typedef struct { MmGapNode *before, *after; } Split;
 static Split split(GapEdit edit, MmGapNode *root, size_t rank) {
     if (!rank) return (Split){NULL, root};
     if (rank == gap_count(root)) return (Split){root, NULL};
+    assert(root); // 0 < rank < gap_count(root)
     size_t left = gap_count(root->left);
     if (rank <= left) {
         Split cut = split(edit, root->left, rank);

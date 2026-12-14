@@ -5,6 +5,7 @@
 #include "decode.h"
 #include "insn_policy.h"
 
+#include <assert.h>
 #include <cpuid.h>
 #include <limits.h>
 #include <stdint.h>
@@ -2216,6 +2217,7 @@ static int emit_rep_iteration(X86Emit *e, const unsigned char *raw, const X86Dec
     if (!rep) return 0;
     X86Decoded once;
     if ((e->compat ? x86_decode_compat : x86_decode)(bytes, n, &once)) return 0;
+    assert(once.prefix_end <= once.len && once.len <= n); // the decoder reads no more than it is given
     const unsigned char *code = bytes;
     if (e->compat) {
         X86Decoded lowered_d;
