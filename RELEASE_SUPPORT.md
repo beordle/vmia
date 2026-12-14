@@ -1,6 +1,5 @@
 # VMIA Alpha release support
 
-<!-- strip:private-ci: the private repository's own CI; the public export leaves this out -->
 ## Before tagging a release
 
 1. Check the [release preflight workflow](.github/workflows/release-preflight.yml) on the candidate commit. It runs on pushes to `main` and maintainer dispatches on `main`. Linux checks layout, the CLI, the download index, the native archive and the full core suite. The [Wasm SDK workflow](.github/workflows/wasm-sdk.yml) installs the SDK offline and runs an x86-64 ELF in Node.js in both threading modes. It can also run independently on the Linux host. When enabled, the Windows x64 runner executes a Linux ELF using the cross-built preflight ZIP. The service-session smoke test uses `--sandbox none` for the trusted counter. In Session 0 the Windows job skips Blender. Use an interactive Windows host for AppContainer validation.
@@ -8,7 +7,6 @@
 3. Run the [release workflow](.github/workflows/release.yml) manually on `main`. Use the intended version label in the `tag` input. Verify that all required jobs pass and that the combined workflow artifact contains the six archives, the SDK package, `install.sh`, `install.ps1` and `SHA256SUMS.txt`. A manual run stops at the workflow artifact.
 4. Push the version tag. The GitHub Release is created by a job on a GitHub-hosted runner that checks out nothing and holds only `GITHUB_TOKEN` with `contents: write`; no publisher machine is needed. Under the repository's Actions settings, allow GitHub-hosted runners for this repository and keep the default token read-only: the job asks for write access itself.
 5. Until the macOS archive has been run on a Mac, it is compiled only. On an Apple Silicon Mac, run `sh tests/release/macos_cross.sh vmia-macos-arm64.tar.gz vmia-macos-check.tar.gz` with the archive of the candidate and the `macos-check` artifact of its release run (or `sh tests/release/macos_fixtures.sh OUT` on Linux), a few minutes, no checkout or Xcode needed, and record the summary it prints here.
-<!-- /strip:private-ci -->
 
 Run the same host checks locally with `sh tests/release/check_host.sh` on either release-tested host. It needs Moon 2.6.8, Zig 0.15.2, Python 3.12 or later, Node.js 22 or later and the host C toolchain. The SDK check also needs npm on PATH. The native archive test uses a compiled ELF fixture and a temporary state directory.
 

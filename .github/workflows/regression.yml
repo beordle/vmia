@@ -2,7 +2,7 @@ name: regression
 
 # Run the project's check suites (suites.yml) on any branch, tag or commit, on demand:
 #
-#   gh workflow run regression.yml -f ref=claude/some-branch                  # Linux: vmia:ci-linux
+#   gh workflow run regression.yml -f ref=fix/some-branch                     # Linux: vmia:ci-linux
 #   gh workflow run regression.yml -f ref=main -f letters=X,L                 # Linux: two letters only
 #   gh workflow run regression.yml -f ref=8d6a1e42 -f windows=true -f go=true    # and the Windows and Go suites
 #   gh workflow run regression.yml -f ref=main -f linux=false -f apps=true      # the application matrix
@@ -55,7 +55,7 @@ concurrency:
 
 jobs:
   suites:
-    # The project's runners run the checked-out code: only the maintainer, in the private repository.
+    # The project's runners run the checked-out code: only the maintainer, in this repository.
     if: >-
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle'
     uses: ./.github/workflows/suites.yml

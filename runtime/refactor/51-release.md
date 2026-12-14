@@ -190,12 +190,14 @@ publish-wisp (vmia-publish, 可选镜像) ← publish-github
 - **权衡。** 以前写权限令牌在一台单独的、只带 `vmia-publish` 标签的自托管干净虚拟机上，好处是令牌不碰
   共享主机、也不消耗 GitHub 托管的分钟数；代价是要有人供应、维护、销毁这台机器，没有它就发不了版。现在
   发布作业在 GitHub 托管的一次性虚拟机上：同样不碰共享主机（令牌只在那台用完即毁的机器上），不需要额外
-  机器；代价是私有仓库会用掉少量托管分钟（一次几分钟），以及信任 GitHub 托管镜像里的 `gh` 和
+  机器；代价是信任 GitHub 托管镜像里的 `gh` 和
   `sha256sum`。验证过的字节由 artifact 传过去，发布前再按 `SHA256SUMS.txt` 校验一次。npm 发布本来就这样做
   （`npm-publish.yml`，OIDC 也只能在托管 runner 上）。可选的 wisp.me 镜像仍在 `vmia-publish` 上，因为它需要
   R2 的密钥；不开它就不需要那台机器。
-- **仓库公开以后**：所有自托管作业的条件都要求仓库是私有的，公开后它们一个也不跑（`.github/runner/README.md`
-  "Before changing visibility"）。那时发布要换成一次性的 runner，本节的结构不变。
+- **仓库已公开**（`beordle/vmia`，2026-12）：自托管作业的条件和守卫不再要求仓库是私有的，仍只收维护者在
+  main 上的 push、main 上的手动运行和新建的版本标签；fork 来的 pull request 到不了项目的 runner
+  （`.github/runner/README.md` "In a public repository"）。所有人的 pull request 由 GitHub 托管 runner 上的
+  `ci.yml` 检查，公开仓库的托管分钟不收费。本节的结构不变。
 
 ## 5. npm 与版本
 

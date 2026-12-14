@@ -119,7 +119,7 @@ is gated by the same repository, maintainer and ref conditions as every job, and
 What the repository's owner must allow, once: the workflow's token may write contents (the job asks
 for `contents: write`; an organization or enterprise policy can cap it to read), no ruleset or
 branch protection refuses pushes to `results` by `github-actions[bot]`, and GitHub-hosted runners
-(minutes) for this private repository; then the owner sets the repository variable
+are allowed (in a public repository their minutes are free); then the owner sets the repository variable
 `VMIA_RESULTS_PUBLISH` to `true`, without which the job is skipped (2026-12: it was failing with no
 runner, which made every run on main red). If any is refused, `results-publish` fails, nothing is
 lost: `results-update` holds the run, and `results.py publish --store CHECKOUT run.tsv` in a

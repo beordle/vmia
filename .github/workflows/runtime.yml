@@ -161,8 +161,9 @@ jobs:
   # and regenerates its tables. On GitHub's runner, as npm-publish's publication: the one job with
   # write access, which never runs on the project's shared machines; it runs main's results.py,
   # and git, on the records the job above made. One at a time, so that index.tsv stays in order.
-  # Only where vars.VMIA_RESULTS_PUBLISH is 'true': the owner sets it once this private repository
-  # may use GitHub's runners (until then the job would fail with no runner, and main with it).
+  # Only where vars.VMIA_RESULTS_PUBLISH is 'true': the owner sets it once the token may write the
+  # results branch (runtime/refactor/49-results.md, section 5; without it the job would fail, and
+  # main with it).
   results-publish:
     if: >-
       ${{ !cancelled() && vars.VMIA_RESULTS_PUBLISH == 'true' &&

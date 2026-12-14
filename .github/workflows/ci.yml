@@ -1,7 +1,8 @@
-# The public repository's checks, on GitHub's hosted runners: what check_build.sh --all-quick
-# runs, with the Linux guests on Alpine's minirootfs. The private repository runs the same suites
-# on its own runners (runtime.yml, regression.yml, suites.yml), which a public repository must not
-# offer to pull requests; this workflow does nothing there.
+# The checks of every push to main and every pull request, forks' included, on GitHub's hosted
+# runners: what check_build.sh --all-quick runs, with the Linux guests on Alpine's minirootfs. The
+# project's own runners run the fuller suites (runtime.yml, regression.yml, suites.yml) for the
+# maintainer's pushes to main alone, never for a pull request from a fork
+# (.github/runner/README.md). In a private copy of the repository this workflow does nothing.
 name: ci
 
 on:

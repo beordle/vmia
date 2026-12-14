@@ -1,7 +1,8 @@
-# Private CI runner policy
+# CI runner policy
 
 These services share machines with other projects. Only reviewed code may run here.
-Workflow conditions and the service hooks check the private repository ID, original
+The repository (beordle/vmia) is public; its self-hosted runners still take only the
+maintainer's jobs. Workflow conditions and the service hooks check the repository ID, original
 maintainer ID, rerun operator, event, ref and calling workflow. Changing the owner or
 repository requires reviewing both layers. A skipped job is no evidence of a passing test.
 
@@ -46,19 +47,22 @@ include the current safeguards. Never rerun a historical workflow to bypass thes
   restrict it to reviewed release tags, destroy it after the job, and install
   GNU coreutils, AWS CLI and curl. Never give a build host that label.
 
-## Before changing visibility
+## In a public repository
 
 Hooks limit accidental assignments. They cannot isolate a persistent host from
 untrusted workflows or undo changes to a runner account. Follow
 [GitHub's security guidance](https://docs.github.com/en/actions/reference/security/secure-use).
 
-1. Disable Actions, drain jobs and deregister all persistent runners from this
-   repository while it is still private. Keep shared builders in a separate private
-   repository if needed. Review old runs, logs, artifacts, caches and credentials.
-2. Protect `main`, release tags and CI configuration with repository rules. Require
-   review for workflow changes and approval for all outside collaborators when
-   available. CODEOWNERS alone does not enforce review.
-3. Provision isolated single-job VMs without shared disks, private network access,
-   cloud metadata access or publishing credentials. Destroy the VM after every job.
-   Test the new workflow routing before enabling public CI. The current private
-   checks deliberately stop scheduling jobs when the repository becomes public.
+- The runners stay persistent and shared; what keeps others' code off them is the
+  two layers above: every self-hosted job's condition names this repository and the
+  maintainer, and the hook admits only pushes to `main`, dispatches on `main` and new
+  release tags (`guard.sh`, `guard.ps1`; `tests/release/runner_policy.py`). A pull
+  request from a fork never reaches them: `runtime.yml`'s gate requires the head to be
+  a branch of this repository, pushed by the maintainer, and the hook refuses every
+  `pull_request` event anyway.
+- Everyone else's pull requests and pushes are checked on GitHub's hosted runners
+  (`.github/workflows/ci.yml`), which hold no secret and only `contents: read`.
+- Protect `main`, release tags and CI configuration with repository rules. Require
+  review for workflow changes and approval for all outside collaborators when
+  available. CODEOWNERS alone does not enforce review.
+- Review old runs, logs, artifacts and caches: they became public with the repository.
