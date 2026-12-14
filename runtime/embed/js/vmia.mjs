@@ -773,6 +773,28 @@ export class Vmia {
   // callback or timer). Returns a Uint8Array of VMIASNAP bytes, or null on failure, with the reason
   // core gave in snapshotError (as `vmia snapshot` says it natively after "no snapshot: ").
   snapshot() {
+    return this.#take(bytes => bytes.slice());
+  }
+
+  // The same as a Blob (where there is one: a browser, Node 18 and later), made from the module's
+  // memory a part at a time (`part` bytes): no copy of the whole snapshot is made in JavaScript, so
+  // a large one needs its size once more in the Blob's store, not twice on the collector's heap.
+  // Parts of a shared memory (vmia-mt.wasm) are copied one by one first: a Blob takes no view of
+  // a SharedArrayBuffer.
+  snapshotBlob(part = 4 << 20) {
+    return this.#take(bytes => {
+      const shared = typeof SharedArrayBuffer !== 'undefined' && bytes.buffer instanceof SharedArrayBuffer;
+      const parts = [];
+      for (let at = 0; at < bytes.length; at += part) {
+        const view = bytes.subarray(at, Math.min(bytes.length, at + part));
+        parts.push(shared ? view.slice() : view);
+      }
+      return new Blob(parts, {type: 'application/octet-stream'});
+    });
+  }
+
+  // vmia_snapshot_take, its bytes handed to `keep` (which copies what it keeps) and then freed.
+  #take(keep) {
     this.#snapshotError = '';
     const sizePtr = this.#alloc(4);
     if (!sizePtr) {
@@ -786,9 +808,11 @@ export class Vmia {
       this.#snapshotError = this.#takeSnapshotError() || 'no snapshot was made';
       return null;
     }
-    const copy = this.#bytes().slice(ptr >>> 0, (ptr >>> 0) + size);
-    this.#exports.vmia_free(ptr);
-    return copy;
+    try {
+      return keep(this.#bytes().subarray(ptr >>> 0, (ptr >>> 0) + size));
+    } finally {
+      this.#exports.vmia_free(ptr);
+    }
   }
 
   // Why the last snapshot() returned null: core's reason, or '' after one that was taken.
@@ -842,12 +866,13 @@ export class Vmia {
 
   // Node can hash the mounted pack synchronously without copying it. Web Crypto is asynchronous:
   // prepare only for a snapshot/restore, never during ordinary startup or for a range-backed root.
-  async snapshotAsync(name) {
+  // `options.blob`: the snapshot as snapshotBlob gives it.
+  async snapshotAsync(name, options = {}) {
     while (this.#capture) await this.#capture;
     this.#capture = this.#prepareImageDigest(name);
     try {
       await this.#capture;
-      return this.snapshot();
+      return options.blob ? this.snapshotBlob() : this.snapshot();
     } finally {
       this.#capture = null;
     }
@@ -1536,15 +1561,17 @@ export class Vmia {
     this.stdin(bytes);
   }
 
-  // The terminal's new size, in character cells.
+  // The terminal's new size, in character cells. Once the instance runs: 0, or a negative Linux
+  // errno (-ENOTTY when its console is no terminal, as after restoring a program that had pipes).
   resize(cols, rows) {
     if (!(cols > 0 && rows > 0)) return;
     if (!this.#started) {
       this.#size = {cols, rows};
       return;
     }
-    this.#exports.vmia_resize(cols, rows);
+    const result = this.#exports.vmia_resize(cols, rows);
     this.#poke();
+    return result;
   }
 
   stdinEnd() {

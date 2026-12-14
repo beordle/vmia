@@ -1,6 +1,7 @@
 #!/bin/sh
 # Puts the browser page on Cloudflare: the files of WEB_DIR (tools/build_web.sh) into the R2 bucket
-# vmia-web, then the Worker site.mjs that serves them, on DOMAIN (a custom domain of a zone of the
+# vmia-web, the bucket vmia-snapshots of the shared sessions with its 7-day lifecycle rule, then the
+# Worker site.mjs that serves them, on DOMAIN (a custom domain of a zone of the
 # account) when one is given, else on workers.dev.
 #
 #   sh runtime/embed/web/cloudflare/deploy.sh WEB_DIR [DOMAIN]
@@ -29,6 +30,12 @@ wrangler() { npx -y wrangler@4 "$@"; }
 cd "$here"
 wrangler r2 bucket info "$bucket" >/dev/null 2>&1 || wrangler r2 bucket create "$bucket"
 python3 "$here/sync_r2.py" "$web" "$bucket"
+# The shared sessions' bucket (snapshots.mjs): what nobody read within 7 days goes. A rule that is
+# already there is left as it is.
+snapshots=vmia-snapshots
+wrangler r2 bucket info "$snapshots" >/dev/null 2>&1 || wrangler r2 bucket create "$snapshots"
+wrangler r2 bucket lifecycle list "$snapshots" 2>/dev/null | grep -q expire-shared-sessions ||
+    wrangler r2 bucket lifecycle add "$snapshots" expire-shared-sessions s/ --expire-days 7 --force
 if [ "$#" -eq 2 ]; then
     wrangler deploy --domain "$2"
 else

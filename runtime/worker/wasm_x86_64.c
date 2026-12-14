@@ -3568,6 +3568,7 @@ static const char *mount_file_systems(WasmProcess *self) {
         worker.image_lazy = 1;
         if (kernel_imagefs_open(&worker.image, &src)) return "the lazy image is not an ELFROOT pack";
     }
+    worker.image.source_url = worker.spec->root_source;
     if (kernel_files_init(&self->kernel_files, &self->files, GUEST_X86_64, NULL)) return "no memory for the files";
     musl_init(&worker.musl, &worker.image);
     const KernelGpuDriverBlobs gpu_blobs = {

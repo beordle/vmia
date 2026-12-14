@@ -11,6 +11,19 @@
 // is lost (a WebGPU device, a WebGL2 context), the worker asks for a new canvas (`need-canvas`) and
 // draws on it the next way: the input is taken on #screen, the canvas's container, which stays.
 //
+// Save and Load (section 6.5 of the same): Save takes a live snapshot of the instance, the same one
+// `vmia snapshot` writes natively, and downloads it as a file (session.vmia-snap);
+// Save & stop then ends the guest, as `vmia snapshot --exit` does. Load (a file picked, or dropped
+// on the page) restores a snapshot, the page's or one a native vmia took, in place of the session,
+// with its terminal. The line under the bar (#hint) says how to go on natively: `vmia restore FILE`,
+// which fetches the root file system from where the snapshot says it is published (--root-source).
+// Share link (section 6.7) uploads the snapshot to the site's /s (cloudflare/snapshots.mjs) after a
+// one-line notice, and gives a link to this page with ?restore=URL: opening it restores the session
+// in the visitor's browser, the page being the sandbox; the native one-liners beside it are for one's
+// own sessions. ?restore=URL loads as Load does (the whole snapshot fetched, an eager restore);
+// ?restore=URL&lazy=1 is the older restore that reads it lazily with range requests.
+// Push Back (?push=URL) uploads the snapshot to a server instead (refactor/11-snapshot.md).
+//
 // With ?gpu the guest has a GPU (vmia run --gpu; refactor/41-gpu.md): /dev/dri/renderD128, its
 // rendering on the worker's WebGL2.
 import {Terminal} from './vendor/xterm/xterm.mjs';
@@ -19,6 +32,24 @@ import {WebAudioPlayer} from './audio.mjs';
 
 const status = document.getElementById('status');
 const pushBackBtn = document.getElementById('pushBackBtn');
+const saveBtn = document.getElementById('saveBtn');
+const shareBtn = document.getElementById('shareBtn');
+const sharePanel = document.getElementById('share');
+const saveStopBtn = document.getElementById('saveStopBtn');
+const loadBtn = document.getElementById('loadBtn');
+const loadFile = document.getElementById('loadFile');
+const hint = document.getElementById('hint');
+
+// The project's public repository, which the banner links to. Not decided yet: the one place to set.
+const REPO_URL = 'https://github.com/OWNER/vmia';
+// The banner at the top (not on the desktop): what this is, what to try, and where the code is.
+const intro = document.getElementById('intro');
+if (intro && !new URLSearchParams(location.search).has('gui')) {
+  const link = Object.assign(document.createElement('a'), {href: REPO_URL, textContent: 'GitHub', target: '_blank', rel: 'noopener'});
+  intro.append('Unmodified Linux programs running in this tab: no virtual machine, nothing to install. ',
+    Object.assign(document.createElement('span'), {className: 'tip', textContent: 'Run something, then Save it: Share link or Download file. '}), link);
+  intro.hidden = false;
+}
 const say = (text, failed = false) => {
   status.textContent = text;
   status.classList.toggle('failed', failed);
@@ -42,7 +73,12 @@ const gpu = (gpuParam === '0' || gpuParam === 'off' || gpuParam === 'false') ? n
 const audio = query.has('audio');
 const audioPlayer = audio ? new WebAudioPlayer() : null;
 globalThis.vmiaAudio = audioPlayer;
-const restoreUrl = query.get('restore') || undefined;
+// ?restore=URL: a shared session (or any snapshot an http(s) URL serves), loaded as Load loads a
+// file; with &lazy=1 restored lazily over range requests instead (worker.mjs).
+const restoreParam = query.get('restore') || undefined;
+const restoreLazily = Boolean(restoreParam) && query.get('lazy') === '1';
+const restoreUrl = restoreLazily ? restoreParam : undefined;
+const restoreLink = restoreLazily ? undefined : restoreParam;
 const postcopyUrl = query.get('postcopy') || undefined;
 const liveMigrated = Boolean(restoreUrl || postcopyUrl);
 const fit = new FitAddon();
@@ -51,7 +87,16 @@ terminal.open(document.getElementById('terminal'));
 if (liveMigrated) terminal.options.convertEol = true;
 fit.fit();
 
-const worker = new Worker(new URL('worker.mjs', import.meta.url), {type: 'module'});
+// The worker of the session: a new one for each Load (an instance runs once, vmia.mjs).
+let worker = null;
+function newWorker() {
+  worker?.terminate();
+  worker = new Worker(new URL('worker.mjs', import.meta.url), {type: 'module'});
+  worker.onmessage = fromWorker;
+  worker.onerror = event => say(`vmia: ${event.message || 'the worker failed to start'}`, true);
+  return worker;
+}
+newWorker();
 const encoder = new TextEncoder();
 
 // Keys and pastes (xterm.js gives both as onData, a paste bracketed when the guest asked for it).
@@ -59,8 +104,9 @@ const encoder = new TextEncoder();
 // snapshot does keep a pseudo-terminal, refactor/11-snapshot.md), so in ?restore= mode translate
 // CR to LF and locally echo lines to the terminal.
 let pipeLine = '';
+let pipeMode = liveMigrated; // also a loaded program that was saved with pipes, not a terminal
 terminal.onData(text => {
-  if (!liveMigrated) {
+  if (!pipeMode) {
     worker.postMessage({type: 'input', bytes: encoder.encode(text)});
     return;
   }
@@ -127,7 +173,246 @@ const pushed = () => {
   if (!gui) terminal.focus();
 };
 
-worker.onmessage = ({data}) => {
+// Save and Load (see the top): whether a session runs that Save can take and Load would replace,
+// and whether a save is out.
+let live = false, saving = false;
+const controls = () => {
+  const can = live && !saving && !gui;
+  if (saveBtn) saveBtn.disabled = saveStopBtn.disabled = !can;
+  if (shareBtn) shareBtn.disabled = !can;
+  if (loadBtn) loadBtn.disabled = saving || Boolean(gui);
+};
+// The page's root file system, where it is published: a snapshot records it (worker.mjs, --root-source)
+// so that a native `vmia restore` finds the root by itself.
+const packUrl = new URL('rootfs.pack', location.href).href;
+const SAVED_NAME = 'session.vmia-snap';
+const mib = bytes => `${(bytes / 1048576).toFixed(bytes < 10485760 ? 1 : 0)} MiB`;
+// How to go on natively with what was saved here, beside the controls.
+const code = text => Object.assign(document.createElement('code'), {textContent: text});
+const showHint = () => {
+  if (!hint || gui) return;
+  hint.replaceChildren('Download file saves ', code(SAVED_NAME), '; to go on with your own session on Linux, macOS or Windows: ',
+    code(`curl -fsSL ${new URL('install.sh', location.href).href} | sh`), ' then ', code(`vmia restore ${SAVED_NAME}`),
+    '. Load (or drop a file here) takes it back, or a native ', code('vmia snapshot'),
+    ' of a guest run with ', code('--cpu x86-64-v2'), ' (this page has no AVX or PCLMULQDQ); a Linux program ',
+    '(an x86-64 or AArch64 ELF file, static or musl) dropped here runs in the shell.');
+  hint.hidden = false;
+};
+showHint();
+function saved(data) {
+  saving = false;
+  if (sharing) return upload(data);
+  const name = SAVED_NAME;
+  const url = URL.createObjectURL(data.blob);
+  const link = Object.assign(document.createElement('a'), {href: url, download: name});
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  globalThis.vmiaLastSaved = {name, size: data.size, ms: data.ms, stop: data.stop};
+  if (data.stop) {
+    worker.terminate();
+    live = false;
+    terminal.write(`\r\n\x1b[2m[saved to ${name} and stopped]\x1b[0m\r\n`);
+    say(`Saved ${name} (${mib(data.size)}) and stopped. Load it here or natively, or reload for a new shell.`);
+  } else {
+    say(`Saved ${name} (${mib(data.size)}, ${data.ms.toFixed(0)} ms); the session goes on.`);
+    if (!gui) terminal.focus();
+  }
+  controls();
+}
+function save(stop) {
+  saving = true;
+  sharing = false;
+  controls();
+  say(stop ? 'Saving the session, then stopping it…' : 'Saving the session…');
+  worker.postMessage({type: 'save', stop});
+}
+
+// Share link (section 6.7): the notice first, then a live snapshot (the session goes on), uploaded to
+// the site's /s; the link opens this page with ?restore=URL, the session restored in that browser.
+const SHARED = new URL('s', location.href).href;
+let sharing = false;
+function share() {
+  const notice = 'The snapshot holds the whole memory of the programs in this session (what you typed and ' +
+    'any secrets in it), and anyone with the link can open it until it expires in 7 days. Upload it?';
+  if (!confirm(notice)) return;
+  saving = sharing = true;
+  controls();
+  say('Saving the session to share it…');
+  worker.postMessage({type: 'save', stop: false});
+}
+async function upload(data) {
+  say(`Uploading the session (${mib(data.size)})…`);
+  let answer;
+  const began = performance.now();
+  try {
+    const response = await fetch(SHARED, {method: 'POST', body: data.blob, headers: {'content-type': 'application/octet-stream'}});
+    const text = await response.text();
+    if (response.status !== 201) throw new Error(`${response.status} ${text.trim() || response.statusText}`);
+    answer = JSON.parse(text);
+  } catch (error) {
+    sharing = false;
+    controls();
+    globalThis.vmiaLastShared = {error: error.message};
+    say(`vmia: the session was not shared: ${error.message}. Download file still works.`, true);
+    if (!gui) terminal.focus();
+    return;
+  }
+  sharing = false;
+  controls();
+  globalThis.vmiaLastShared = {...answer, ms: data.ms, uploadMs: performance.now() - began};
+  showShared(answer);
+  say(`Shared (${mib(data.size)}): the link opens this session in a browser until ${new Date(answer.expires).toLocaleString()}; ` +
+      'the session goes on here.');
+  if (!gui) terminal.focus();
+}
+// The link, Copy, Delete now, and the native one-liners for one's own sessions.
+function showShared({link, url, token, expires}) {
+  if (!sharePanel) return;
+  const input = Object.assign(document.createElement('input'), {value: link, readOnly: true, id: 'shareLink'});
+  input.addEventListener('focus', () => input.select());
+  const copy = Object.assign(document.createElement('button'), {className: 'btn', textContent: 'Copy'});
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(link);
+      copy.textContent = 'Copied';
+    } catch {
+      input.select();
+      copy.textContent = 'Press Ctrl+C';
+    }
+  });
+  const remove = Object.assign(document.createElement('button'), {className: 'btn', textContent: 'Delete now', id: 'shareDelete'});
+  remove.addEventListener('click', async () => {
+    remove.disabled = true;
+    const response = await fetch(url, {method: 'DELETE', headers: {authorization: `Bearer ${token}`}}).catch(error => ({status: 0, statusText: error.message}));
+    if (response.status === 204 || response.status === 404) {
+      sharePanel.replaceChildren(`Deleted: ${url} no longer opens.`);
+      globalThis.vmiaLastShared = {...globalThis.vmiaLastShared, deleted: true};
+    } else {
+      remove.disabled = false;
+      say(`vmia: not deleted: ${response.status} ${response.statusText}`, true);
+    }
+  });
+  const origin = new URL('.', location.href).href;
+  sharePanel.replaceChildren('Link: ', input, ' ', copy, ' ', remove,
+    Object.assign(document.createElement('span'), {className: 'note',
+      textContent: ` Anyone with it can open this session in their browser until ${new Date(expires).toLocaleString()}.`}),
+    document.createElement('br'),
+    'For your own sessions, natively: Linux, macOS ', code(`curl -fsSL ${origin}install.sh | sh -s -- --restore ${url}`),
+    ' Windows (PowerShell) ', code(`& ([scriptblock]::Create((irm ${origin}install.ps1))) -Restore ${url}`),
+    ' or, with vmia there, ', code(`vmia restore ${url}`),
+    Object.assign(document.createElement('span'), {className: 'note',
+      textContent: ': a native restore runs the program as you, with your files; open only links you made.'}));
+  sharePanel.hidden = false;
+}
+// An ELF file (dropped, picked, or an example): what it is, from its header. {machine} for one this
+// page runs (x86-64, AArch64), else {problem}: a 32-bit or big-endian file, another machine, or a
+// program linked against glibc (PT_INTERP names ld-linux), which Alpine's musl root cannot run.
+function elfInfo(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.length < 64) return {problem: 'is too short for an ELF file'};
+  if (bytes[4] !== 2 || bytes[5] !== 1) return {problem: 'is a 32-bit or big-endian ELF file: this page runs 64-bit x86-64 and AArch64 programs'};
+  const machines = {62: 'x86-64', 183: 'AArch64'};
+  const machine = machines[view.getUint16(18, true)];
+  if (!machine) return {problem: `is an ELF file for machine ${view.getUint16(18, true)}: this page runs x86-64 and AArch64 programs`};
+  const phoff = Number(view.getBigUint64(32, true)), size = view.getUint16(54, true), count = view.getUint16(56, true);
+  let interp = '';
+  for (let i = 0; i < count; ++i) {
+    const at = phoff + i * size;
+    if (at + 56 > bytes.length || view.getUint32(at, true) !== 3) continue; // PT_INTERP
+    const offset = Number(view.getBigUint64(at + 8, true)), length = Number(view.getBigUint64(at + 32, true));
+    if (offset + length <= bytes.length) interp = new TextDecoder().decode(bytes.subarray(offset, offset + length)).replace(/\0+$/, '');
+  }
+  if (/ld-linux/.test(interp))
+    return {problem: `is linked against glibc (it asks for ${interp}), and this page's root file system is Alpine, ` +
+      'which has musl, not glibc: build it static (-static) or against musl to run it here', machine, interp};
+  return {machine, interp};
+}
+
+// Runs an ELF file in the session's shell: written to /tmp/NAME (mode 0755) and typed at the prompt
+// (worker.mjs, drop_file). A file this page cannot run says why, on the terminal too.
+async function runElf(name, bytes) {
+  const info = elfInfo(bytes);
+  const refuse = text => {
+    terminal.write(`\r\n\x1b[31mvmia: ${text}\x1b[0m\r\n`);
+    say(`vmia: ${text}`, true);
+    globalThis.vmiaRan = {name, error: text};
+  };
+  if (info.problem) return refuse(`${name} ${info.problem}`);
+  if (!live || pipeMode || gui) return refuse(`${name}: there is no shell to run it in: reload the page for one`);
+  const kind = `${info.machine}, ${info.interp ? `dynamic (${info.interp})` : 'static'}`;
+  globalThis.vmiaRan = {name, machine: info.machine, interp: info.interp};
+  say(`Running /tmp/${name} (${kind})`);
+  worker.postMessage({type: 'drop_file', name, bytes: bytes.buffer, autoRun: true}, [bytes.buffer]);
+  terminal.focus();
+}
+
+// The examples the page was built with (tools/build_web.sh): buttons in the banner.
+fetch('examples/examples.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() : [])).catch(() => []).then(list => {
+  if (!intro || intro.hidden || !list.length) return;
+  const labels = {x86_64: 'x86-64', aarch64: 'AArch64'};
+  intro.append(' Try one: ');
+  for (const example of list) {
+    const button = Object.assign(document.createElement('button'), {className: 'btn example',
+      textContent: `${example.name} (${labels[example.arch] ?? example.arch})`});
+    button.dataset.file = example.file;
+    button.addEventListener('click', async () => {
+      const response = await fetch(new URL(`examples/${example.file}`, location.href));
+      if (!response.ok) return say(`vmia: examples/${example.file}: ${response.status}`, true);
+      await runElf(example.file, new Uint8Array(await response.arrayBuffer()));
+    });
+    intro.append(button, ' ');
+  }
+});
+
+// Load: a snapshot in place of the session (asked first while one runs), with a new worker; an ELF
+// file runs in the session instead.
+async function load(file, {ask = true} = {}) {
+  if (!file) return;
+  const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+  if (head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
+    const name = file.name.replace(/[^A-Za-z0-9._-]/g, '_') || 'program';
+    return runElf(name, new Uint8Array(await file.arrayBuffer()));
+  }
+  if (ask && live && !confirm(`Replace the running session with ${file.name}?`)) return;
+  saving = false;
+  live = false;
+  controls();
+  newWorker();
+  terminal.reset();
+  pipeMode = false;
+  pipeLine = '';
+  terminal.options.convertEol = false;
+  globalThis.vmiaLoaded = undefined;
+  say(`Loading ${file.name}…`);
+  worker.postMessage({type: 'start', load: file, loadName: file.name, size: {cols: terminal.cols, rows: terminal.rows},
+                      ...settings, restore: undefined, postcopy: undefined});
+}
+saveBtn?.addEventListener('click', () => save(false));
+shareBtn?.addEventListener('click', share);
+saveStopBtn?.addEventListener('click', () => save(true));
+loadBtn?.addEventListener('click', () => loadFile.click());
+loadFile?.addEventListener('change', () => {
+  const file = loadFile.files?.[0];
+  loadFile.value = '';
+  load(file);
+});
+// A file dropped anywhere on the page is loaded (the desktop takes no drops).
+addEventListener('dragover', event => {
+  if (gui || !event.dataTransfer?.types?.includes('Files')) return;
+  event.preventDefault();
+  document.body.classList.add('dragover');
+});
+addEventListener('dragleave', () => document.body.classList.remove('dragover'));
+addEventListener('drop', event => {
+  document.body.classList.remove('dragover');
+  if (gui || !event.dataTransfer?.files?.length) return;
+  event.preventDefault();
+  load(event.dataTransfer.files[0]);
+});
+
+function fromWorker({data}) {
   switch (data.type) {
   case 'trail': step(data.text, data.replace); break;
   case 'output': terminal.write(data.bytes); break;
@@ -136,8 +421,18 @@ worker.onmessage = ({data}) => {
     say(data.text);
     if (data.screen) globalThis.vmiaDrawnWith = data.screen;
     if (pushBackBtn) pushBackBtn.disabled = false;
+    live = true;
+    if (data.restored) {
+      // A program saved with pipes: the page ends its lines and echoes what is typed.
+      pipeMode = !data.terminal;
+      terminal.options.convertEol = pipeMode;
+      globalThis.vmiaLoaded = {text: data.text, terminal: data.terminal};
+    }
+    controls();
     if (!gui) terminal.focus();
     break;
+  case 'saved': saved(data); break;
+  case 'dropped': globalThis.vmiaRan = {...globalThis.vmiaRan, path: data.path}; break;
   case 'pushed':
     pushed();
     say(`Pushed snapshot (${(data.size / 1024).toFixed(0)} KiB) -> ${data.url}${data.path ? ` (${data.path})` : ''}`);
@@ -146,11 +441,25 @@ worker.onmessage = ({data}) => {
   case 'exit':
     pushing = false;
     if (pushBackBtn) pushBackBtn.disabled = true;
-    say(`The shell ended with status ${data.status}. Reload the page for a new one.`);
+    live = false;
+    controls();
+    say(`The ${globalThis.vmiaLoaded ? 'loaded program' : 'shell'} ended with status ${data.status}. ` +
+        'Load a snapshot, or reload the page for a new shell.');
     break;
   case 'error':
-    // A push that was refused (vmia: no snapshot: core's reason) can be tried again.
+    // A push or a save that was refused (vmia: no snapshot: core's reason) can be tried again; the
+    // session runs on. A load that failed says why on the terminal too: never a blank one.
     if (pushing) pushed();
+    if (data.save) {
+      saving = sharing = false;
+      if (!gui) terminal.focus(); // the keys go back to the shell, which runs on
+    }
+    if (data.load) {
+      live = false;
+      terminal.write(`\x1b[31m${data.text}\x1b[0m\r\n`);
+      globalThis.vmiaLoaded = {error: data.text};
+    }
+    controls();
     say(data.text, true);
     break;
   case 'need-canvas': newCanvas(); break;
@@ -163,8 +472,7 @@ worker.onmessage = ({data}) => {
   case 'audio-write': audioPlayer?.write(data.id, data.pcm); break;
   case 'audio-close': audioPlayer?.close(data.id); break;
   }
-};
-worker.onerror = event => say(`vmia: ${event.message || 'the worker failed to start'}`, true);
+}
 
 // The guest's network (refactor/40-wisp.md) goes through a Wisp relay: the site's default, which
 // site.json names when the page was built with one (tools/build_web.sh --wisp), or ?wisp=wss://RELAY/
@@ -187,6 +495,7 @@ globalThis.vmiaLastVisit = lastVisit;
 // ?aot=off: every block in the interpreter (worker.mjs), to compare; ?preload=off, ?translate=off: the
 // code made ahead of time compiled only as it is needed, no translator (worker.mjs). The guest's
 // network and the code made ahead of time are the same with a desktop.
+if (pushBackBtn && !query.has('push')) pushBackBtn.hidden = true;
 if (pushBackBtn) {
   pushBackBtn.addEventListener('click', () => {
     pushBackBtn.disabled = true;
@@ -196,11 +505,43 @@ if (pushBackBtn) {
   });
 }
 
-const settings = {isolated: self.crossOriginIsolated, wisp: relay, dns, aot: query.get('aot'),
+const settings = {isolated: self.crossOriginIsolated, wisp: relay, dns, aot: query.get('aot'), rootSource: packUrl,
                   preload: query.get('preload'), translate: query.get('translate'),
                   restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root')};
 if (gui) startDesktop();
+else if (restoreLink) openShared(restoreLink);
 else worker.postMessage({type: 'start', gpu, audio, cols: terminal.cols, rows: terminal.rows, ...settings});
+
+// ?restore=URL (a Share link): the snapshot fetched whole, then loaded as a file is. What fails says
+// why on the terminal: never a blank one.
+async function openShared(link) {
+  const fail = text => {
+    terminal.write(`\x1b[31mvmia: ${text}\x1b[0m\r\n`);
+    say(`vmia: ${text}`, true);
+    globalThis.vmiaLoaded = {error: text};
+  };
+  let url;
+  try {
+    url = new URL(link, location.href);
+  } catch {
+    return fail(`${link} is not a URL`);
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return fail(`${link}: only http and https links restore`);
+  say(`Fetching the shared session ${url.href}…`);
+  let blob;
+  try {
+    const response = await fetch(url, {cache: 'no-store'});
+    if (!response.ok) {
+      const why = (await response.text().catch(() => '')).trim();
+      return fail(`${url.href}: ${response.status}${why ? ` (${why})` : ''}: the link has expired, was deleted, or is wrong`);
+    }
+    blob = await response.blob();
+  } catch (error) {
+    return fail(`${url.href}: ${error.message}`);
+  }
+  const name = url.pathname.split('/').pop() || 'shared session';
+  await load(new File([blob], name), {ask: false});
+}
 
 // The desktop's canvas, handed to the worker, and the input on it.
 function startDesktop() {

@@ -1353,6 +1353,7 @@ static const char *mount_file_systems(WasmA64Process *self) {
         worker.image_lazy = 1;
         if (kernel_imagefs_open(&worker.image, &src)) return "the lazy image is not an ELFROOT pack";
     }
+    worker.image.source_url = worker.spec->root_source;
     if (kernel_files_init(&self->kernel_files, &self->files, GUEST_AARCH64, NULL)) return "no memory for the files";
     const KernelMountPlan plan = {
         .root = {kernel_indexfs_ops_of(&worker.image.index), &worker.image.index, kernel_imagefs_root(&worker.image)},

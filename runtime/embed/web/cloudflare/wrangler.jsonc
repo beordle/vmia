@@ -3,5 +3,11 @@
   "name": "vmia-web",
   "main": "site.mjs",
   "compatibility_date": "2026-12-01",
-  "r2_buckets": [ { "binding": "SITE", "bucket_name": "vmia-web" } ]
+  "r2_buckets": [
+    { "binding": "SITE", "bucket_name": "vmia-web" },
+    // Shared sessions (snapshots.mjs): 7 days, then the bucket's lifecycle rule deletes them (deploy.sh).
+    { "binding": "SNAPSHOTS", "bucket_name": "vmia-snapshots" }
+  ],
+  // At most 10 uploads a minute from one address (snapshots.mjs LIMITS.perMinute).
+  "ratelimits": [ { "name": "UPLOADS", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } } ]
 }
