@@ -149,6 +149,19 @@ typedef struct KernelDarwinDevices {
     _Atomic uint64_t pointer_reports[KERNEL_DARWIN_POINTER_HISTORY];
 } KernelDarwinDevices;
 
+enum { KERNEL_DARWIN_FILEPORTS = 256, KERNEL_DARWIN_FILEPORT_PATH = 1024 };
+// Path-describable kernel files (e.g. merged overlayfs directories) serialized into fileports.
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t next_seq;
+    struct {
+        uint32_t seq;
+        uint32_t open_flags;
+        KernelObjectId object;
+        char path[KERNEL_DARWIN_FILEPORT_PATH];
+    } slots[KERNEL_DARWIN_FILEPORTS];
+} KernelDarwinFileports;
+
 // What a process sees of its instance. Every process of every worker has one
 // (kernel_local_instance_init): the members that are the instance's shared state are always set;
 // the host's functions are NULL where no broker serves them, and the loopback network and egress
@@ -174,6 +187,7 @@ struct Instance {
     KernelDarwinClipboard *darwin_clipboard;
     KernelDarwinHostPorts *darwin_host_ports;
     KernelDarwinDevices *darwin_devices;
+    KernelDarwinFileports *darwin_fileports;
     // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
     // instance has none, and then there is no /dev/dri.
     struct KernelGpu *gpu;
@@ -387,6 +401,7 @@ typedef struct {
     KernelDarwinClipboard darwin_clipboard; // transient bidirectional host<->guest clipboard
     KernelDarwinHostPorts darwin_host_ports; // transient Mach names resolved via instance channels
     KernelDarwinDevices darwin_devices; // virtual IOKit device mutable state (backlight, audio, NVRAM, SMC)
+    KernelDarwinFileports darwin_fileports; // transient path-describable Darwin fileports
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event

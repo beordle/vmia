@@ -437,6 +437,7 @@ abi/darwin/iokit.c
 abi/darwin/macho.c
 abi/darwin/cache.c
 core/gpu/gpu.c
+core/task/darwin_cfprefsd.c
 core/task/darwin_configd.c
 core/task/darwin_dnssd.c
 core/task/darwin_devices.c
@@ -446,6 +447,7 @@ core/task/darwin_program.c
 core/task/darwin_surface.c
 core/task/darwin_syscall.c
 core/task/darwin_workqueue.c
+core/task/darwin_xpc.c
 
 [macos-x86_64-compat]
 host/darwin/compat_x86.c

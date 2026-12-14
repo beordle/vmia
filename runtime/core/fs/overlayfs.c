@@ -1360,6 +1360,32 @@ int kernel_overlayfs_open_lower(KernelOverlayFs *fs, const char *path, uint64_t 
     return error;
 }
 
+// When a read-only lower directory (e.g. root-owned 0700 or macOS SIP-protected) can stat
+// cleanly while denying host open(), materialize an opaque directory in the writable upper layer
+// preserving guest ownership while ensuring host-side accessibility.
+static int materialize_locked_dir(KernelOverlayFs *fs, KernelFsNode dir, const char *path) {
+    if (fs->count <= 1 || !upper(fs)->ops->mkdir) return 0;
+    Where at;
+    Found found;
+    if (resolve(fs, dir, path, 0, &at, &found)) return 0;
+    int materialized = 0;
+    if (found.layer > 0 && is_directory(&found.status) && at.name[0]) {
+        int covered = 0;
+        const KernelFsLayer *top = upper(fs);
+        const KernelNewOwner dir_owner = owner_of(&found.status);
+        int mk_err = prepare_new(fs, &at, &covered);
+        if (!mk_err)
+            mk_err = top->ops->mkdir(top->fs, at.dir.layers[0], at.name,
+                                     (found.status.mode & 07777u) | 0700u, &dir_owner);
+        if (!mk_err || mk_err == -LINUX_EEXIST) {
+            (void)make_opaque(fs, at.dir.layers[0], at.name);
+            materialized = 1;
+        }
+    }
+    done(fs, &at, &found);
+    return materialized;
+}
+
 static int open_entry(void *instance, KernelFsNode node, const char *path, uint64_t kflags, uint32_t mode,
                       const KernelNewOwner *owner, KernelOpened *out, int exclusive_create) {
     KernelOverlayFs *fs = instance;
@@ -1367,28 +1393,8 @@ static int open_entry(void *instance, KernelFsNode node, const char *path, uint6
     Found found;
     *out = (KernelOpened){0};
     int error = resolve(fs, node, path, WANT_NODES, &at, &found);
-    if ((error == -LINUX_EPERM || error == -LINUX_EACCES) && fs->count > 1 && upper(fs)->ops->mkdir) {
-        // A read-only lower host directory (e.g. macOS SIP-protected /private/var/db/com.apple.security.cryptexd)
-        // can stat cleanly while denying host open(). Materialize an opaque directory in the writable upper layer.
-        if (!resolve(fs, node, path, 0, &at, &found)) {
-            int materialized = 0;
-            if (found.layer > 0 && is_directory(&found.status) && at.name[0]) {
-                int covered = 0;
-                const KernelFsLayer *top = upper(fs);
-                const KernelNewOwner dir_owner = owner_of(&found.status);
-                int mk_err = prepare_new(fs, &at, &covered);
-                if (!mk_err)
-                    mk_err = top->ops->mkdir(top->fs, at.dir.layers[0], at.name,
-                                             (found.status.mode & 07777u) | 0700u, &dir_owner);
-                if (!mk_err || mk_err == -LINUX_EEXIST) {
-                    (void)make_opaque(fs, at.dir.layers[0], at.name);
-                    materialized = 1;
-                }
-            }
-            done(fs, &at, &found);
-            if (materialized) error = resolve(fs, node, path, WANT_NODES, &at, &found);
-        }
-    }
+    if ((error == -LINUX_EPERM || error == -LINUX_EACCES) && materialize_locked_dir(fs, node, path))
+        error = resolve(fs, node, path, WANT_NODES, &at, &found);
     if (error) return error;
     int create = (kflags & KOPEN_CREAT) != 0;
     const KernelStat *status = &found.status;
@@ -1476,6 +1482,9 @@ static int overlay_lookup(void *instance, KernelFsNode dir, const char *name, Ke
     Where at;
     Found found;
     int error = resolve_existing(fs, dir, name, child ? WANT_NODES : 0, &at, &found);
+    if (child && (error == -LINUX_EPERM || error == -LINUX_EACCES) &&
+        materialize_locked_dir(fs, dir, name))
+        error = resolve_existing(fs, dir, name, WANT_NODES, &at, &found);
     if (error) return error;
     fill_stat(fs, &found, out);
     if (child && is_directory(out)) {

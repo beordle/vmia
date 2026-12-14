@@ -39,7 +39,7 @@ enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
     DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION, DARWIN_PORT_FILEPORT,
-    DARWIN_PORT_TASK_ID_TOKEN, DARWIN_PORT_CONFIGD, DARWIN_PORT_DNSSD,
+    DARWIN_PORT_TASK_ID_TOKEN, DARWIN_PORT_CONFIGD, DARWIN_PORT_DNSSD, DARWIN_PORT_CFPREFSD,
 };
 
 typedef struct {
@@ -305,6 +305,7 @@ typedef struct {
     uint8_t send_possible_armed;
     uint8_t counted_sender; // 1 if this remote port incremented channel->send_count
     uint32_t dnssd_reply_port; // client receive port for built-in com.apple.dnssd.service XPC events
+    uint8_t cfprefsd_daemon;   // 1 for com.apple.cfprefsd.daemon, 0 for com.apple.cfprefsd.agent
 } DarwinPort;
 
 typedef struct {
@@ -497,6 +498,8 @@ typedef struct {
     DarwinWorkqueue workqueue;
     KernelMutex abi_lock;
     int abi_lock_ready;
+    struct DarwinCfprefsdState *cfprefsd;
+    char home[256];
 } DarwinAbiState;
 
 void kernel_darwin_abi_init(struct KernelProcess *process);

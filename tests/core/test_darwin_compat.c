@@ -9,11 +9,13 @@
 #include "core/fd/files.h"
 #include "core/linux_errno.h"
 #include "abi/darwin/wire.h"
+#include "core/task/darwin_cfprefsd.h"
 #include "core/task/darwin_configd.h"
 #include "core/task/darwin_devices.h"
 #include "core/task/darwin_dnssd.h"
 #include "core/task/darwin_mdns.h"
 #include "core/task/darwin_necp.h"
+#include "core/task/darwin_xpc.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -431,6 +433,124 @@ static void test_darwin_dnssd(void) {
     CHECK(!darwin_dnssd_parse_request(req_buf, 12, &req));
 }
 
+static size_t build_cfprefsd_domain_req(unsigned char *buf, size_t cap,
+                                        const char *domain, const char *key,
+                                        const char *val, int delete_key) {
+    DarwinXpcWriter w = {.buf = buf, .cap = cap};
+    darwin_xpc_write_header(&w);
+    uint32_t cnt = key ? 4u : 2u;
+    size_t root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, cnt);
+    darwin_xpc_write_kv_u64(&w, "CFPreferencesOperation", 1u);
+    darwin_xpc_write_kv_str(&w, "CFPreferencesDomain", domain);
+    if (key) {
+        darwin_xpc_write_kv_str(&w, "Key", key);
+        if (delete_key) {
+            darwin_xpc_write_key(&w, "Value");
+            darwin_xpc_write_null(&w);
+        } else {
+            darwin_xpc_write_kv_str(&w, "Value", val ? val : "");
+        }
+    }
+    darwin_xpc_end_container(&w, root, cnt);
+    return w.overflow ? 0 : w.pos;
+}
+
+static void test_darwin_xpc_and_cfprefsd(void) {
+    // Verify DarwinXpcWriter + reader round-trip and malformed truncation checks.
+    unsigned char xpc[1024];
+    DarwinXpcWriter w = {.buf = xpc, .cap = sizeof(xpc)};
+    darwin_xpc_write_header(&w);
+    size_t root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 4u);
+    darwin_xpc_write_kv_str(&w, "str", "hello");
+    darwin_xpc_write_kv_bool(&w, "flag", 1);
+    darwin_xpc_write_kv_u64(&w, "num", 42u);
+    darwin_xpc_write_key(&w, "arr");
+    size_t arr = darwin_xpc_begin_container(&w, DARWIN_XPC_ARRAY, 1u);
+    darwin_xpc_write_u32(&w, DARWIN_XPC_NULL);
+    darwin_xpc_end_container(&w, arr, 1u);
+    darwin_xpc_end_container(&w, root, 4u);
+    CHECK(!w.overflow && w.pos > 16);
+
+    uint32_t cnt = 0;
+    size_t pos = 0, end = 0;
+    CHECK(darwin_xpc_begin_read_root(xpc, w.pos, &cnt, &pos, &end));
+    CHECK_EQ(cnt, 4u);
+    char sbuf[32] = {0};
+    int bval = 0;
+    uint64_t uval = 0;
+    CHECK(!strcmp(darwin_xpc_read_key(xpc, end, &pos), "str"));
+    CHECK(darwin_xpc_read_string(xpc, end, &pos, sbuf, sizeof(sbuf)));
+    CHECK(!strcmp(sbuf, "hello"));
+    CHECK(!strcmp(darwin_xpc_read_key(xpc, end, &pos), "flag"));
+    CHECK(darwin_xpc_read_bool(xpc, end, &pos, &bval) && bval == 1);
+    CHECK(!strcmp(darwin_xpc_read_key(xpc, end, &pos), "num"));
+    CHECK(darwin_xpc_read_u64(xpc, end, &pos, &uval) && uval == 42u);
+    CHECK(!strcmp(darwin_xpc_read_key(xpc, end, &pos), "arr"));
+    CHECK(darwin_xpc_skip_value(xpc, end, &pos, 0) && pos == end);
+    CHECK(!darwin_xpc_begin_read_root(xpc, 12, &cnt, &pos, &end));
+
+    // Built-in cfprefsd: write -> read XML plist -> delete -> batch op=5.
+    DarwinCfprefsdState *cf = darwin_cfprefsd_create();
+    CHECK(cf != NULL);
+
+    unsigned char req[1024], rsp[4096];
+    size_t rlen = build_cfprefsd_domain_req(req, sizeof(req), "com.example.test", "theme", "dark&<1>", 0);
+    CHECK(rlen > 0);
+    size_t rn = darwin_cfprefsd_handle_xpc(cf, NULL, NULL, 0, req, rlen, rsp, sizeof(rsp));
+    CHECK(rn > 16);
+
+    rlen = build_cfprefsd_domain_req(req, sizeof(req), "com.example.test", NULL, NULL, 0);
+    rn = darwin_cfprefsd_handle_xpc(cf, NULL, NULL, 0, req, rlen, rsp, sizeof(rsp));
+    CHECK(rn > 16);
+    CHECK(darwin_xpc_begin_read_root(rsp, rn, &cnt, &pos, &end));
+    int saw_xml = 0;
+    for (uint32_t i = 0; i < cnt && pos < end; ++i) {
+        const char *k = darwin_xpc_read_key(rsp, end, &pos);
+        CHECK(k != NULL);
+        if (!strcmp(k, "CFPreferencesPropertyList") && pos + 8 <= end &&
+            darwin_xpc_rd_u32(rsp + pos) == DARWIN_XPC_DATA) {
+            uint32_t dlen = darwin_xpc_rd_u32(rsp + pos + 4);
+            const char *xml = (const char *)(rsp + pos + 8);
+            CHECK(pos + 8 + dlen <= end);
+            CHECK(memmem(xml, dlen, "<key>theme</key>", 16) != NULL);
+            CHECK(memmem(xml, dlen, "dark&amp;&lt;1&gt;", 18) != NULL);
+            saw_xml = 1;
+        }
+        CHECK(darwin_xpc_skip_value(rsp, end, &pos, 0));
+    }
+    CHECK(saw_xml);
+
+    // Delete key and verify via batch op=5 (CFPreferencesMessages with NULL + domain read).
+    rlen = build_cfprefsd_domain_req(req, sizeof(req), "com.example.test", "theme", NULL, 1);
+    CHECK(darwin_cfprefsd_handle_xpc(cf, NULL, NULL, 0, req, rlen, rsp, sizeof(rsp)) > 16);
+
+    w = (DarwinXpcWriter){.buf = req, .cap = sizeof(req)};
+    darwin_xpc_write_header(&w);
+    root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 2u);
+    darwin_xpc_write_kv_u64(&w, "CFPreferencesOperation", 5u);
+    darwin_xpc_write_key(&w, "CFPreferencesMessages");
+    arr = darwin_xpc_begin_container(&w, DARWIN_XPC_ARRAY, 2u);
+    darwin_xpc_write_u32(&w, DARWIN_XPC_NULL);
+    size_t sub = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 2u);
+    darwin_xpc_write_kv_u64(&w, "CFPreferencesOperation", 1u);
+    darwin_xpc_write_kv_str(&w, "CFPreferencesDomain", "com.example.test");
+    darwin_xpc_end_container(&w, sub, 2u);
+    darwin_xpc_end_container(&w, arr, 2u);
+    darwin_xpc_end_container(&w, root, 2u);
+    CHECK(!w.overflow);
+    rn = darwin_cfprefsd_handle_xpc(cf, NULL, NULL, 0, req, w.pos, rsp, sizeof(rsp));
+    CHECK(rn > 16 && darwin_xpc_begin_read_root(rsp, rn, &cnt, &pos, &end));
+    CHECK_EQ(cnt, 1u);
+    CHECK(!strcmp(darwin_xpc_read_key(rsp, end, &pos), "CFPreferencesMessages"));
+    uint32_t acnt = 0;
+    size_t aend = 0;
+    CHECK(darwin_xpc_begin_read_container(rsp, end, &pos, DARWIN_XPC_ARRAY, &acnt, &aend));
+    CHECK_EQ(acnt, 2u);
+    CHECK_EQ(darwin_xpc_rd_u32(rsp + pos), DARWIN_XPC_NULL);
+
+    darwin_cfprefsd_destroy(cf);
+}
+
 int main(void) {
     test_guarded_fd_and_replace();
     test_darwin_iflist();
@@ -438,5 +558,6 @@ int main(void) {
     test_darwin_configd();
     test_darwin_necp();
     test_darwin_dnssd();
+    test_darwin_xpc_and_cfprefsd();
     return check_result();
 }

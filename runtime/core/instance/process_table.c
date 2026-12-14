@@ -3053,7 +3053,9 @@ static int process_sandbox_access_context(KernelProcessTable *table, int32_t pid
             result = darwin_sandbox_profile_decode(policy->bytes, policy->size, &profile);
             if (!result) {
                 if (client)
-                    result = darwin_sandbox_iokit_open_decision(&profile, client);
+                    result = darwin_sandbox_iokit_open_decision(
+                        &profile, client,
+                        process->darwin_platform_binary ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_NONPLATFORM);
                 else if (operation == DARWIN_SANDBOX_NETWORK_BIND || operation == DARWIN_SANDBOX_NETWORK_INBOUND ||
                          operation == DARWIN_SANDBOX_NETWORK_OUTBOUND)
                     result = darwin_sandbox_socket_decision(&profile, operation, argument, selector);

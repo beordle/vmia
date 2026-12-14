@@ -850,3 +850,18 @@ find /tmp/vmia-diag -name 'crash-*.txt' -delete 2>/dev/null || true
   --upper /tmp/vmia-ui5-fresh --control /tmp/vmia-ui-live.sock --unsandboxed &
 sleep 4 && /tmp/vmia-darwin-build-fast/vmia display /tmp/vmia-ui-live.sock
 ```
+
+## 2026-12-15 Electron / Codex Desktop 宿主兼容性沉淀
+
+在 SIP 开启下直接通过 `vmia run --root /:ro --upper ... --gui=host` 运行 Apple 原生 Electron/Chromium 桌面应用（`ChatGPT.app` / Codex Desktop）时，在 `core/` 与 `abi/` 中补齐了以下可移植内核建模（不透传宿主服务）：
+
+1. **内置 `com.apple.cfprefsd.{daemon,agent}`**（`core/task/darwin_cfprefsd.{h,c}`、`core/task/darwin_xpc.{h,c}`）：在 `core/` 内解析并序列化 `@XPC` v5 读写/批处理字典，按客体 VFS `plist` 持久化用户与系统域配置，不再依赖宿主 `cfprefsd`；由 `test_darwin_compat.c` 与 `darwin_compat.sh` 覆盖。
+2. **Darwin 沙箱 `system-attribute` 与签名查询**（`abi/darwin/sandbox.c`、`core/instance/process_table.c`）：补齐 `internal-build=3`、`developer-mode=6`、`platform-binary=7` 谓词求值与非平台签名元数据查询；由 `test_darwin_sandbox.c` 覆盖。
+3. **`fileport_makeport` / `fileport_makefd` 内核文件支持**（`core/instance/instance.{h,c}`、`core/task/darwin_syscall.c`）：打通 `OverlayDir`（`/`)、`pipe`、`eventfd/timerfd`、`tmpfs` 与路径可描述虚拟描述符的 `fileport` 装箱与解箱（修复 Chromium helper 启动因 `OverlayDir` 返回 `ENOTSUP` 触发的 `SIGSEGV`）；由 `darwin_compat.sh` 覆盖。
+4. **ARM64 BSD 系统调用 `x1 == 0` 返回约定**（`core/task/darwin_syscall.c`）：`kernel_darwin_syscall` 在派发非负 BSD syscall 前按 XNU `uu_rval[1]` 语义将 `second_result`（`x1`）清零，Mach trap（负号）与 TSD 仍保留 `x1`；修复 macOS 15+ `sendto` wrapper 因误判非零 `x1` 导致 Chromium NetworkService 所有出站流量报 `ERR_NETWORK_CHANGED (-21)` 的问题；由 `darwin_compat.sh` 内联 `svc #0x80` 用例覆盖。
+5. **代码页 `vm_remap` 别名与 Mach 通知/右值语义**（`core/task/darwin_syscall.c`、`abi/darwin/wire.h`）：
+   - `darwin_fixed_remap` 允许单段不可写 `GUEST_READ | GUEST_EXEC` `__TEXT` 页以 `copy=0` + `VM_INHERIT_SHARE` 映射到 `vm_allocate` 目标页并保持 `r-x / r-x`，解决 `objc-js`（`libffi`）`"Failed to allocate FFI closure for block"`；
+   - `darwin_port_request_notification` 替换/取消已有通知时返回一个独立 send-once 端口名作为 `previous`（匹配 XNU `prev != notify` 与后续 `mach_port_deallocate` 返回 `0`）；
+   - `mach_port_deallocate` / `mach_port_mod_refs`（含 MIG `3206` 与 `task_name` 端口返回 `KERN_INVALID_TASK`）区分 `DARWIN_PORT_SET`、`DARWIN_TASK_SELF` 与无对应权能时返回 `KERN_INVALID_RIGHT (17)` 而非 `KERN_NOT_SUPPORTED (46)`；由 `darwin_compat.sh` 覆盖。
+
+**本轮验证与未覆盖项**：macOS Apple Silicon 本机通过 `sh runtime/tools/check_layout.sh`、`moon run vmia:unit-core`（含新增 XPC/cfprefsd 与 sandbox 单测）及 `sh tests/matrix/darwin_compat.sh` 离线集成套件；`ChatGPT.app` 在 `--gui=host` 下可点亮应用窗口与 OpenAI 启动画面，且 `net_error -21`、`fileport_makeport` `SIGSEGV`、`FFI closure` 与 `ScopedMachSendRight mach_port_deallocate` 报错全部清零。完整 Linux CI、Windows 宿主及登录后的交互全流程未在本轮全部执行。

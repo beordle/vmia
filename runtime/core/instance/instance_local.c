@@ -143,6 +143,7 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .darwin_clipboard = &shared->darwin_clipboard,
                      .darwin_host_ports = &shared->darwin_host_ports,
                      .darwin_devices = &shared->darwin_devices,
+                     .darwin_fileports = &shared->darwin_fileports,
                      .netlink = &shared->netlink},
         .shared = shared,
         .dns_map = {.apply = local_dns_map},

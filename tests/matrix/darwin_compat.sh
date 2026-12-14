@@ -673,4 +673,192 @@ SC_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
 echo "$SC_OUT" | grep -q '^SCDYNAMICSTORE_AND_NECP_OK$'
 echo "  [PASS] Built-in SCDynamicStore, NECP (IPv4+DNS), dnssd.service, NWConnection & NSURLSession"
 
+# ---- 6. BSD syscall x1=0, fileport_makeport/makefd (OverlayDir+pipe), vm_remap(TEXT, copy=0), Mach port rights, CFPreferences ----
+cat >"$WORK/test_abi_fixes.c" <<'EOF'
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern int fileport_makeport(int fd, mach_port_t *port);
+extern int fileport_makefd(mach_port_t port);
+
+__attribute__((aligned(16384)))
+static int remapped_code_fn(void) { return 4242; }
+
+static void raw_svc(int64_t num, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                    uint64_t *out_x0, uint64_t *out_x1) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register int64_t x16 __asm__("x16") = num;
+    __asm__ volatile("svc #0x80" : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3), "r"(x16) : "memory", "cc");
+    *out_x0 = x0;
+    *out_x1 = x1;
+}
+
+int main(void) {
+    // (a) BSD syscalls zero x1; Mach traps preserve x1.
+    const uint64_t sentinel = 0x1122334455667788ULL;
+    uint64_t r0 = 0, r1 = 0;
+    raw_svc(20 /* getpid */, 0, sentinel, 0, 0, &r0, &r1);
+    if ((int64_t)r0 <= 0 || r1 != 0) {
+        fprintf(stderr, "getpid x0=%llu x1=%#llx\n", (unsigned long long)r0, (unsigned long long)r1);
+        return 1;
+    }
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 2;
+    raw_svc(133 /* sendto */, (uint64_t)sv[0], sentinel, 0, 0, &r0, &r1); // 0-len / null buf ok? test valid buf:
+    char buf[4] = "abc";
+    {
+        register uint64_t x0 __asm__("x0") = (uint64_t)sv[0];
+        register uint64_t x1 __asm__("x1") = (uint64_t)(uintptr_t)buf;
+        register uint64_t x2 __asm__("x2") = 3;
+        register uint64_t x3 __asm__("x3") = 0;
+        register uint64_t x4 __asm__("x4") = 0;
+        register uint64_t x5 __asm__("x5") = 0;
+        register int64_t x16 __asm__("x16") = 133;
+        __asm__ volatile("svc #0x80" : "+r"(x0), "+r"(x1)
+                         : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x16) : "memory", "cc");
+        if ((int64_t)x0 != 3 || x1 != 0) {
+            fprintf(stderr, "sendto x0=%lld x1=%#llx\n", (long long)x0, (unsigned long long)x1);
+            return 3;
+        }
+    }
+    close(sv[0]);
+    close(sv[1]);
+    raw_svc(-28 /* mach_task_self_trap */, 0, sentinel, 0, 0, &r0, &r1);
+    if ((uint32_t)r0 != mach_task_self() || r1 != sentinel) {
+        fprintf(stderr, "mach_task_self x0=%#llx x1=%#llx\n", (unsigned long long)r0, (unsigned long long)r1);
+        return 4;
+    }
+
+    // (b) fileport_makeport / fileport_makefd for OverlayDir (/) and pipe.
+    int dirfd = open("/", O_RDONLY | O_DIRECTORY);
+    if (dirfd < 0) return 5;
+    mach_port_t dfp = MACH_PORT_NULL;
+    if (fileport_makeport(dirfd, &dfp) != 0 || !MACH_PORT_VALID(dfp)) return 6;
+    int dirfd2 = fileport_makefd(dfp);
+    if (dirfd2 < 0) return 7;
+    struct stat st1, st2;
+    if (fstat(dirfd, &st1) != 0 || fstat(dirfd2, &st2) != 0 || !S_ISDIR(st2.st_mode)) return 8;
+    mach_port_deallocate(mach_task_self(), dfp);
+    close(dirfd2);
+    close(dirfd);
+
+    int pfds[2];
+    if (pipe(pfds) != 0) return 9;
+    mach_port_t pfp = MACH_PORT_NULL;
+    if (fileport_makeport(pfds[0], &pfp) != 0 || !MACH_PORT_VALID(pfp)) return 10;
+    int rfd = fileport_makefd(pfp);
+    if (rfd < 0) return 11;
+    if (write(pfds[1], "OK", 2) != 2) return 12;
+    char pbuf[2] = {0};
+    if (read(rfd, pbuf, 2) != 2 || pbuf[0] != 'O' || pbuf[1] != 'K') return 13;
+    mach_port_deallocate(mach_task_self(), pfp);
+    close(rfd);
+    close(pfds[0]);
+    close(pfds[1]);
+
+    // (c) libffi-style vm_remap(__TEXT, copy=FALSE, VM_INHERIT_SHARE).
+    mach_vm_address_t arena = 0;
+    if (mach_vm_allocate(mach_task_self(), &arena, 0x8000, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return 14;
+    mach_vm_address_t dst = arena + 0x4000;
+    uintptr_t fn_addr = (uintptr_t)&remapped_code_fn;
+    uintptr_t src_page = fn_addr & ~0x3fffULL;
+    uintptr_t fn_off = fn_addr & 0x3fffULL;
+    vm_prot_t cur = 0, maxp = 0;
+    kern_return_t kr = mach_vm_remap(mach_task_self(), &dst, 0x4000, 0,
+                                     VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                     mach_task_self(), src_page,
+                                     FALSE, &cur, &maxp, VM_INHERIT_SHARE);
+    if (kr != KERN_SUCCESS || cur != (VM_PROT_READ | VM_PROT_EXECUTE) || maxp != (VM_PROT_READ | VM_PROT_EXECUTE)) {
+        fprintf(stderr, "vm_remap(TEXT) kr=%d cur=0x%x max=0x%x\n", kr, cur, maxp);
+        return 15;
+    }
+    int (*alias_fn)(void) = (int (*)(void))(uintptr_t)(dst + fn_off);
+    if (alias_fn() != 4242) return 16;
+    mach_vm_deallocate(mach_task_self(), arena, 0x8000);
+
+    // (d) Mach port rights: deallocate(recv)=17, deallocate(portset)=0, deallocate(task_self)=0,
+    // mod_refs(recv, DEAD, -1)=17, and request_notification previous send-once deallocates cleanly.
+    mach_port_t rp = MACH_PORT_NULL, pset = MACH_PORT_NULL, prev = MACH_PORT_NULL;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &rp) != KERN_SUCCESS) return 17;
+    if (mach_port_deallocate(mach_task_self(), rp) != KERN_INVALID_RIGHT) return 18;
+    if (mach_port_mod_refs(mach_task_self(), rp, MACH_PORT_RIGHT_DEAD_NAME, -1) != KERN_INVALID_RIGHT) return 19;
+    if (mach_port_deallocate(mach_task_self(), mach_task_self()) != KERN_SUCCESS) return 20;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_PORT_SET, &pset) != KERN_SUCCESS) return 21;
+    if (mach_port_deallocate(mach_task_self(), pset) != KERN_SUCCESS) return 22;
+    if (mach_port_request_notification(mach_task_self(), rp, MACH_NOTIFY_NO_SENDERS, 1,
+                                       rp, MACH_MSG_TYPE_MAKE_SEND_ONCE, &prev) != KERN_SUCCESS || prev != MACH_PORT_NULL)
+        return 23;
+    if (mach_port_request_notification(mach_task_self(), rp, MACH_NOTIFY_NO_SENDERS, 1,
+                                       MACH_PORT_NULL, MACH_MSG_TYPE_MAKE_SEND_ONCE, &prev) != KERN_SUCCESS ||
+        !MACH_PORT_VALID(prev) || prev == rp)
+        return 24;
+    if (mach_port_deallocate(mach_task_self(), prev) != KERN_SUCCESS) return 25;
+    if (mach_port_destruct(mach_task_self(), rp, 0, 0) != KERN_SUCCESS) return 26;
+
+    printf("ABI_FIXES_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror "$WORK/test_abi_fixes.c" -o "$WORK/bin/test_abi_fixes"
+ABI_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    "$WORK/bin/test_abi_fixes")"
+echo "$ABI_OUT" | grep -q '^ABI_FIXES_OK$'
+echo "  [PASS] BSD x1=0, OverlayDir+pipe fileport, vm_remap(TEXT, copy=0), Mach dealloc & request_notification"
+
+cat >"$WORK/test_cfprefs.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        CFStringRef domain = CFSTR("com.vmia.compat.test");
+        CFStringRef key = CFSTR("persistedKey");
+        if (argc == 2 && !strcmp(argv[1], "write")) {
+            CFPreferencesSetValue(key, CFSTR("persistedVal"), domain,
+                                  kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+            if (!CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)) {
+                fprintf(stderr, "CFPreferencesSynchronize failed\n");
+                return 1;
+            }
+            printf("CFPREFS_WRITE_OK\n");
+        } else {
+            CFPropertyListRef v = CFPreferencesCopyValue(key, domain,
+                                                         kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+            if (!v || CFGetTypeID(v) != CFStringGetTypeID() ||
+                !CFEqual(v, CFSTR("persistedVal"))) {
+                fprintf(stderr, "CFPreferencesCopyValue mismatch: %p\n", v);
+                if (v) CFRelease(v);
+                return 2;
+            }
+            CFRelease(v);
+            printf("CFPREFS_READ_OK\n");
+        }
+    }
+    return 0;
+}
+EOF
+clang -O2 -fobjc-arc -Wall -Wextra -Werror -framework Foundation \
+    "$WORK/test_cfprefs.m" -o "$WORK/bin/test_cfprefs"
+CFW_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    "$WORK/bin/test_cfprefs" write)"
+echo "$CFW_OUT" | grep -q '^CFPREFS_WRITE_OK$'
+CFR_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    "$WORK/bin/test_cfprefs" read)"
+echo "$CFR_OUT" | grep -q '^CFPREFS_READ_OK$'
+echo "  [PASS] Built-in cfprefsd CFPreferences persistence across runs"
+
 echo "ALL_DARWIN_COMPAT_OK"

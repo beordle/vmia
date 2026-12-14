@@ -939,6 +939,16 @@ int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, cha
 // guest process shows what the process table has of it (core/fs/procfs.c).
 void darwin_guest_show_program(const KernelProgram *program) {
     DarwinGuestProcess *self = current();
+    self->process.darwin.home[0] = '\0';
+    for (size_t i = 0; i < program->exec.envc; ++i) {
+        if (!strncmp(program->exec.envp[i], "HOME=", 5)) {
+            size_t len = strlen(program->exec.envp[i] + 5);
+            if (len >= sizeof(self->process.darwin.home)) len = sizeof(self->process.darwin.home) - 1;
+            memcpy(self->process.darwin.home, program->exec.envp[i] + 5, len);
+            self->process.darwin.home[len] = '\0';
+            break;
+        }
+    }
     if (self == &root) kernel_program_show(&mounts.vfs, program);
     if (program->darwin_macho) {
         KernelProcessTable *table = kernel_process_table(&self->process);
