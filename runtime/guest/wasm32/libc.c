@@ -1136,7 +1136,7 @@ DIR *fdopendir(int fd) {
 }
 
 DIR *opendir(const char *path) {
-    int fd = open(path, O_RDONLY, 0);
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (fd < 0) return NULL;
     DIR *d = fdopendir(fd);
     if (!d) close(fd);
@@ -1378,32 +1378,88 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
     for (const char *p = fmt; *p; ++p) {
         if (*p != '%') { fmt_emit(buf, size, &pos, *p); continue; }
         ++p;
-        int zero_pad = 0, width = 0, prec = -1;
-        if (*p == '0') { zero_pad = 1; ++p; }
-        while (isdigit((unsigned char)*p)) { width = width * 10 + (*p - '0'); ++p; }
+        int left_align = 0, zero_pad = 0, plus_sign = 0, space_sign = 0, alt_form = 0;
+        for (;;) {
+            if (*p == '-') { left_align = 1; ++p; }
+            else if (*p == '0') { zero_pad = 1; ++p; }
+            else if (*p == '+') { plus_sign = 1; ++p; }
+            else if (*p == ' ') { space_sign = 1; ++p; }
+            else if (*p == '#') { alt_form = 1; ++p; }
+            else break;
+        }
+        if (left_align) zero_pad = 0;
+        int width = 0, prec = -1;
+        if (*p == '*') {
+            width = va_arg(ap, int);
+            if (width < 0) { left_align = 1; zero_pad = 0; width = -width; }
+            ++p;
+        } else {
+            while (isdigit((unsigned char)*p)) { width = width * 10 + (*p - '0'); ++p; }
+        }
         if (*p == '.') {
-            ++p; prec = 0;
-            while (isdigit((unsigned char)*p)) { prec = prec * 10 + (*p - '0'); ++p; }
+            ++p;
+            if (*p == '*') {
+                prec = va_arg(ap, int);
+                if (prec < 0) prec = -1;
+                ++p;
+            } else {
+                prec = 0;
+                while (isdigit((unsigned char)*p)) { prec = prec * 10 + (*p - '0'); ++p; }
+            }
         }
         int lmod = 0;
         if (*p == 'l') { ++p; lmod = 1; if (*p == 'l') { ++p; lmod = 2; } }
-        else if (*p == 'z') { ++p; lmod = 0; }
+        else if (*p == 'h') { ++p; if (*p == 'h') ++p; }
+        else if (*p == 'z' || *p == 't') { ++p; lmod = 0; }
+        else if (*p == 'j') { ++p; lmod = 2; }
         char spec = *p;
         if (!spec) break;
         if (spec == '%') { fmt_emit(buf, size, &pos, '%'); continue; }
-        if (spec == 'c') { fmt_emit(buf, size, &pos, (char)va_arg(ap, int)); continue; }
+        if (spec == 'c') {
+            char ch = (char)va_arg(ap, int);
+            if (!left_align) for (int pad = width - 1; pad > 0; --pad) fmt_emit(buf, size, &pos, ' ');
+            fmt_emit(buf, size, &pos, ch);
+            if (left_align) for (int pad = width - 1; pad > 0; --pad) fmt_emit(buf, size, &pos, ' ');
+            continue;
+        }
         if (spec == 's') {
             const char *s = va_arg(ap, const char *);
             if (!s) s = "(null)";
             size_t len = (prec >= 0) ? strnlen(s, (size_t)prec) : strlen(s);
-            for (int pad = width - (int)len; pad > 0; --pad) fmt_emit(buf, size, &pos, ' ');
+            if (!left_align) for (int pad = width - (int)len; pad > 0; --pad) fmt_emit(buf, size, &pos, ' ');
             for (size_t i = 0; i < len; ++i) fmt_emit(buf, size, &pos, s[i]);
+            if (left_align) for (int pad = width - (int)len; pad > 0; --pad) fmt_emit(buf, size, &pos, ' ');
             continue;
         }
-        if (spec == 'f') {
+        if (spec == 'f' || spec == 'F' || spec == 'g' || spec == 'G' || spec == 'e' || spec == 'E') {
             double dv = va_arg(ap, double);
-            if (dv < 0) { fmt_emit(buf, size, &pos, '-'); dv = -dv; }
-            int p_digits = prec >= 0 ? prec : 2;
+            if (__builtin_isnan(dv)) {
+                const char *ns = (spec == 'F' || spec == 'G' || spec == 'E') ? "NAN" : "nan";
+                for (int i = 0; ns[i]; ++i) fmt_emit(buf, size, &pos, ns[i]);
+                continue;
+            }
+            int neg_f = __builtin_signbit(dv) ? 1 : 0;
+            if (neg_f) dv = -dv;
+            if (__builtin_isinf(dv)) {
+                if (neg_f) fmt_emit(buf, size, &pos, '-');
+                else if (plus_sign) fmt_emit(buf, size, &pos, '+');
+                const char *is = (spec == 'F' || spec == 'G' || spec == 'E') ? "INF" : "inf";
+                for (int i = 0; is[i]; ++i) fmt_emit(buf, size, &pos, is[i]);
+                continue;
+            }
+            if (neg_f) fmt_emit(buf, size, &pos, '-');
+            else if (plus_sign) fmt_emit(buf, size, &pos, '+');
+            else if (space_sign) fmt_emit(buf, size, &pos, ' ');
+            int p_digits = prec >= 0 ? prec : 6;
+            if (p_digits > 18) p_digits = 18;
+            // Guard against i64.trunc_f64_u trap for very large magnitudes (>= 1e18)
+            int exp10 = 0;
+            int use_sci = (spec == 'e' || spec == 'E') || (dv >= 1e18) ||
+                          ((spec == 'g' || spec == 'G') && dv > 0.0 && (dv < 1e-4 || dv >= 1e6));
+            if (use_sci && dv > 0.0) {
+                while (dv >= 10.0) { dv /= 10.0; ++exp10; }
+                while (dv < 1.0) { dv *= 10.0; --exp10; }
+            }
             uint64_t ip = (uint64_t)dv;
             double frac = dv - (double)ip;
             char tmp[32]; int ti = 0;
@@ -1411,17 +1467,37 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
             else while (ip) { tmp[ti++] = (char)('0' + ip % 10); ip /= 10; }
             for (int i = ti - 1; i >= 0; --i) fmt_emit(buf, size, &pos, tmp[i]);
             if (p_digits > 0) {
-                fmt_emit(buf, size, &pos, '.');
+                char fbuf[24];
+                int flen = p_digits;
                 for (int i = 0; i < p_digits; ++i) {
                     frac *= 10.0;
                     int d = (int)frac;
-                    fmt_emit(buf, size, &pos, (char)('0' + (d % 10)));
-                    frac -= d;
+                    if (d < 0) d = 0;
+                    if (d > 9) d = 9;
+                    fbuf[i] = (char)('0' + d);
+                    frac -= (double)d;
                 }
+                if ((spec == 'g' || spec == 'G') && !alt_form) {
+                    while (flen > 0 && fbuf[flen - 1] == '0') --flen;
+                }
+                if (flen > 0) {
+                    fmt_emit(buf, size, &pos, '.');
+                    for (int i = 0; i < flen; ++i) fmt_emit(buf, size, &pos, fbuf[i]);
+                }
+            }
+            if (use_sci) {
+                fmt_emit(buf, size, &pos, (spec == 'E' || spec == 'G') ? 'E' : 'e');
+                fmt_emit(buf, size, &pos, exp10 < 0 ? '-' : '+');
+                int ae = exp10 < 0 ? -exp10 : exp10;
+                if (ae < 10) fmt_emit(buf, size, &pos, '0');
+                char ebuf[16]; int ei = 0;
+                if (!ae) ebuf[ei++] = '0';
+                else while (ae) { ebuf[ei++] = (char)('0' + ae % 10); ae /= 10; }
+                for (int i = ei - 1; i >= 0; --i) fmt_emit(buf, size, &pos, ebuf[i]);
             }
             continue;
         }
-        int base = (spec == 'x' || spec == 'X' || spec == 'p') ? 16 : 10;
+        int base = (spec == 'x' || spec == 'X' || spec == 'p') ? 16 : (spec == 'o' ? 8 : 10);
         int is_signed = (spec == 'd' || spec == 'i');
         uint64_t uv = 0;
         int neg = 0;
@@ -1438,12 +1514,15 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         char tmp[32]; int ti = 0;
         if (!uv) tmp[ti++] = '0';
         else while (uv) { tmp[ti++] = digits[uv % (unsigned)base]; uv /= (unsigned)base; }
-        int total = ti + (neg ? 1 : 0) + (spec == 'p' ? 2 : 0);
-        if (neg && zero_pad) fmt_emit(buf, size, &pos, '-');
-        if (spec == 'p') { fmt_emit(buf, size, &pos, '0'); fmt_emit(buf, size, &pos, 'x'); }
-        for (int pad = width - total; pad > 0; --pad) fmt_emit(buf, size, &pos, zero_pad ? '0' : ' ');
-        if (neg && !zero_pad) fmt_emit(buf, size, &pos, '-');
+        int sign_ch = neg ? '-' : (is_signed && plus_sign ? '+' : (is_signed && space_sign ? ' ' : 0));
+        int prefix_len = (spec == 'p') ? 2 : (alt_form && uv && (spec == 'x' || spec == 'X') ? 2 : 0);
+        int total = ti + (sign_ch ? 1 : 0) + prefix_len;
+        if (sign_ch && zero_pad) fmt_emit(buf, size, &pos, (char)sign_ch);
+        if (prefix_len == 2) { fmt_emit(buf, size, &pos, '0'); fmt_emit(buf, size, &pos, spec == 'X' ? 'X' : 'x'); }
+        if (!left_align) for (int pad = width - total; pad > 0; --pad) fmt_emit(buf, size, &pos, zero_pad ? '0' : ' ');
+        if (sign_ch && !zero_pad) fmt_emit(buf, size, &pos, (char)sign_ch);
         for (int i = ti - 1; i >= 0; --i) fmt_emit(buf, size, &pos, tmp[i]);
+        if (left_align) for (int pad = width - total; pad > 0; --pad) fmt_emit(buf, size, &pos, ' ');
     }
     if (buf && size > 0) buf[pos < size ? pos : size - 1] = '\0';
     return (int)pos;

@@ -334,6 +334,7 @@ fs.writeFileSync(path.join(srcDir, 'main_libc_stress.c'), `
 #include <string.h>
 #include <errno.h>
 #include <fnmatch.h>
+#include <dirent.h>
 
 static int cmp_int(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
@@ -417,20 +418,28 @@ int main(void) {
     if (strcmp(getenv("VMIA_STRESS_ENV"), "alpha") != 0) return 21;
     if (unsetenv("VMIA_STRESS_ENV") != 0 || getenv("VMIA_STRESS_ENV") != NULL) return 22;
 
-    // 8. vsnprintf("%.4s") on non-NUL-terminated buffer + KMP strstr/memmem worst-case O(n+m)
+    // 8. vsnprintf("%.4s") on non-NUL-terminated buffer + NaN/Inf/1e30/%.*s/%-5s + opendir on file + KMP strstr/memmem
     char non_nul[4] = {'A', 'B', 'C', 'D'};
-    char sbuf[16] = {0};
+    char sbuf[64] = {0};
     if (snprintf(sbuf, sizeof(sbuf), "%.4s", non_nul) != 4 || strcmp(sbuf, "ABCD") != 0) return 23;
+    if (snprintf(sbuf, sizeof(sbuf), "%.*s|%-4s|%f|%f|%g", 2, non_nul, "hi", 0.0 / 0.0, 1.0 / 0.0, 1e30) <= 0) return 24;
+    if (strncmp(sbuf, "AB|hi  |nan|inf|1e+30", 21) != 0) {
+        fprintf(stderr, "vsnprintf mismatch: %s\\n", sbuf);
+        return 25;
+    }
+    errno = 0;
+    DIR *not_dir = opendir("/etc/greeting.txt");
+    if (not_dir != NULL || errno != ENOTDIR) return 26;
 
     enum { HLEN = 65536, NLEN = 4096 };
     char *hay = (char *)malloc(HLEN + 1);
     char *ndl = (char *)malloc(NLEN + 1);
-    if (!hay || !ndl) return 24;
+    if (!hay || !ndl) return 27;
     memset(hay, 'a', HLEN); hay[HLEN - 1] = 'b'; hay[HLEN] = '\\0';
     memset(ndl, 'a', NLEN); ndl[NLEN - 1] = 'b'; ndl[NLEN] = '\\0';
     char *hit1 = strstr(hay, ndl);
     char *hit2 = (char *)memmem(hay, HLEN, ndl, NLEN);
-    if (hit1 != hay + HLEN - NLEN || hit2 != hay + HLEN - NLEN) return 25;
+    if (hit1 != hay + HLEN - NLEN || hit2 != hay + HLEN - NLEN) return 28;
     free(hay);
     free(ndl);
 
@@ -447,7 +456,13 @@ int cyc_a_entry(int x) { return cyc_b_fn(x) + 1; }
 `);
 fs.writeFileSync(path.join(srcDir, 'libcyc_b.c'), `
 extern int cyc_a_leaf(int x);
-int cyc_b_fn(int x) { return cyc_a_leaf(x) * 2; }
+static int g_cyc_b_ctor_val = 0;
+__attribute__((constructor))
+static void cyc_b_ctor(void) {
+    // Calls into libcyc_a during cyclic construction (requires deferred batch ctors!)
+    g_cyc_b_ctor_val = cyc_a_leaf(0); // 10
+}
+int cyc_b_fn(int x) { return cyc_a_leaf(x) * 2 + g_cyc_b_ctor_val; }
 `);
 fs.writeFileSync(path.join(srcDir, 'main_cyclic.c'), `
 #include <stdio.h>
@@ -602,10 +617,10 @@ async function runProg(prog, extraArgs = []) {
   }
 }
 
-// Run 6: Mutually NEEDED cyclic shared libraries (libcyc_a.so <-> libcyc_b.so)
+// Run 6: Mutually NEEDED cyclic shared libraries (libcyc_a.so <-> libcyc_b.so, with cyclic ctor)
 {
   const r = await runProg('/bin/main_cyclic.wasm');
-  if (r.status !== 0 || r.out.trim() !== 'CYCLIC:31') {
+  if (r.status !== 0 || r.out.trim() !== 'CYCLIC:41') {
     console.error('FAIL main_cyclic status=', r.status, 'stdout=', r.out, 'stderr=', r.err);
     process.exit(1);
   }

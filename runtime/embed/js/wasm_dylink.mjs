@@ -309,7 +309,9 @@ export class WasmDylinkContext {
     return null;
   }
 
-  loadLibrary(name, flags = 0x102 /* RTLD_NOW | RTLD_GLOBAL */, runCtors = true) {
+  loadLibrary(name, flags = 0x102 /* RTLD_NOW | RTLD_GLOBAL */, runCtors = true, _pendingCtors = null) {
+    const isTopLevel = _pendingCtors === null;
+    const pendingCtors = isTopLevel ? [] : _pendingCtors;
     const isGlobal = (flags & 0x100) !== 0;
     const reuseHandle = h => {
       const lib = this.libs.get(h);
@@ -355,9 +357,10 @@ export class WasmDylinkContext {
       mod = new WebAssembly.Module(res.bytes);
       dylinkInfo = parseDylinkSection(mod) || {memSize: 0, memAlign: 0, tableSize: 0, tableAlign: 0, needed: []};
 
-      // Recursively load transitive NEEDED dependencies first
+      // Recursively instantiate transitive NEEDED dependencies BEFORE running any constructors
+      // so cyclic dependencies have all exports registered before ctors execute.
       for (const dep of dylinkInfo.needed) {
-        const depRes = this.loadLibrary(dep, flags | 0x100, runCtors);
+        const depRes = this.loadLibrary(dep, flags | 0x100, false, pendingCtors);
         if (!depRes.handle) {
           for (const dh of depHandles) this.closeLibrary(dh);
           return depRes;
@@ -377,15 +380,7 @@ export class WasmDylinkContext {
     }
 
     const expMap = this.registerExports(instance, memBase, isGlobal);
-
-    if (runCtors) {
-      if (typeof instance.exports.__wasm_apply_data_relocs === 'function') {
-        instance.exports.__wasm_apply_data_relocs();
-      }
-      if (typeof instance.exports.__wasm_call_ctors === 'function') {
-        instance.exports.__wasm_call_ctors();
-      }
-    }
+    pendingCtors.push(instance);
 
     const handle = this.nextHandle++;
     const record = {
@@ -408,6 +403,17 @@ export class WasmDylinkContext {
     this.libs.set(handle, record);
     this.libsByName.set(name, handle);
     this.libsByPath.set(found.path, handle);
+
+    if (isTopLevel && runCtors) {
+      for (const inst of pendingCtors) {
+        if (typeof inst.exports.__wasm_apply_data_relocs === 'function') {
+          inst.exports.__wasm_apply_data_relocs();
+        }
+        if (typeof inst.exports.__wasm_call_ctors === 'function') {
+          inst.exports.__wasm_call_ctors();
+        }
+      }
+    }
     return {handle, error: null};
   }
 
@@ -436,22 +442,40 @@ export class WasmDylinkContext {
     if (!lib) return -1;
     lib.refCount--;
     if (lib.refCount <= 0) {
-      for (const [symName, sym] of lib.exports.entries()) {
-        if (this.symbols.get(symName) === sym) {
-          this.symbols.delete(symName);
-          const def = this.deferredCalls.get(symName);
-          if (def && def.target === sym.fn) def.target = null;
-          const gm = this.gotMem.get(symName);
-          if (gm && sym.kind === 'memory' && (gm.value >>> 0) === sym.addr) gm.value = 0;
-          const gf = this.gotFunc.get(symName);
-          if (gf && sym.kind === 'function' && (gf.value >>> 0) === sym.tableIdx) gf.value = 0;
-        }
-      }
       this.libs.delete(handle);
       for (const [k, h] of this.libsByName.entries()) {
         if (h === handle) this.libsByName.delete(k);
       }
       this.libsByPath.delete(lib.path);
+      for (const [symName, sym] of lib.exports.entries()) {
+        if (this.symbols.get(symName) === sym) {
+          this.symbols.delete(symName);
+          // Fallback to another surviving RTLD_GLOBAL library exporting the same symbol, if any.
+          let fallback = null;
+          for (const other of this.libs.values()) {
+            if (other.isGlobal && other.exports.has(symName)) {
+              fallback = other.exports.get(symName);
+              break;
+            }
+          }
+          if (fallback) {
+            this.symbols.set(symName, fallback);
+            const def = this.deferredCalls.get(symName);
+            if (def && fallback.kind === 'function') def.target = fallback.fn;
+            const gm = this.gotMem.get(symName);
+            if (gm && fallback.kind === 'memory') gm.value = fallback.addr;
+            const gf = this.gotFunc.get(symName);
+            if (gf && fallback.kind === 'function') gf.value = this.#ensureTableSlot(symName, fallback);
+          } else {
+            const def = this.deferredCalls.get(symName);
+            if (def && def.target === sym.fn) def.target = null;
+            const gm = this.gotMem.get(symName);
+            if (gm && sym.kind === 'memory' && (gm.value >>> 0) === sym.addr) gm.value = 0;
+            const gf = this.gotFunc.get(symName);
+            if (gf && sym.kind === 'function' && (gf.value >>> 0) === sym.tableIdx) gf.value = 0;
+          }
+        }
+      }
       if (lib.depHandles) {
         for (const dh of lib.depHandles) this.closeLibrary(dh);
       }
