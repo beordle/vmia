@@ -17,8 +17,7 @@ const char vmia_usage[] =
     "       vmia rm [-f] NAME...\n"
     "       vmia snapshot [--exit | --hold [--defer-sync]] [--same-cpu] NAME FILE\n"
     "       vmia preflight [--root DIR_OR_PACK[:MODE]] [-v HOST:GUEST[:MODE]]... FILE\n"
-    "       vmia restore [OPTIONS] [--remap /GUEST]... [--yes] FILE|URL   (without --root: the pack it names)
-"
+    "       vmia restore [OPTIONS] [--remap /GUEST]... [--yes] FILE|URL   (without --root: the pack it names)\n"
     "       vmia compile [--template FILE] (--rootfs PAYLOAD | --snapshot FILE) -o NEW_FILE\n"
     "       vmia import ARCHIVE [default]\n"
     "       vmia pull [default|alpine|OCI_REF [NAME]] [--mirror HOST]\n"
