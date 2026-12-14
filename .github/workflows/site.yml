@@ -82,7 +82,7 @@ jobs:
           export EXTRA_CFLAGS="-DVMIA_BUILD_VERSION=\"$TAG\" -DVMIA_BUILD_COMMIT=\"$commit\""
           rm -rf "$RUNNER_TEMP/web"
           sh runtime/tools/build_web.sh --wisp wss://proxy.wisp.me/ --wisp-ticket /ticket \
-            --repo https://github.com/beordle/vmia "$RUNNER_TEMP/alpine" "$RUNNER_TEMP/web"
+            --repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$RUNNER_TEMP/alpine" "$RUNNER_TEMP/web"
           cmp install.sh "$RUNNER_TEMP/web/install.sh"
           cmp install.ps1 "$RUNNER_TEMP/web/install.ps1"
       # Hidden paths (.build, the compiler's objects) stay behind: the deploy never sends them.
