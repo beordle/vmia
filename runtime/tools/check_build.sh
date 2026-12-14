@@ -10,8 +10,9 @@
 # every host (A B C D G W), vmia.wasm builds and runs its guests in Node (V) and in the browser
 # page (H), the unit tests pass (E X), the Linux worker runs its guests (L), and
 # the retired snapshot format is rejected (R). --full adds the slow checks that run guests under wine (S N M)
-# and the external conformance suites (U), and it is the level for merging into the main branch;
-# CI runs one job --all-quick and one job S N M with wine.
+# and the external conformance suites (U), and it is the level for merging into the main branch.
+# CI runs single letters at once on GitHub's hosted runners (E, X, V, and L in shards: .github/
+# workflows/ci.yml) and the suites on the project's own (refactor/53-merge-queue.md, section 6).
 # --only picks letters.
 #
 # Every C compilation goes through a cache of objects that all runs share (tools/objects.sh:
@@ -45,8 +46,10 @@
 #    self-test of the reruns and the registry of known intermittent failures (tests/flaky/selftest.sh)
 # W  Windows host layer tests (tests/windows) build (zig); tests/windows/run.sh also runs them under Wine
 # X  read-only IR reuse (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
-#    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
-#    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
+#    Linux host); with qemu-aarch64, aarch64 guest code translated by arch/aarch64/ also runs on
+#    several emulated CPUs (zig builds it). On an AArch64 Linux host the aarch64 ones alone, its
+#    guests on this CPU and its IR against the CPU (tests/arch/aarch64/test_ir_diff.c); skipped on
+#    other machines
 # L  Linux x86-64 worker builds and runs guest programs (x86-64 Linux host; zig builds the guest
 #    programs), tools/globals.txt says whose each of its writable globals is
 #    (tools/check_globals.sh), and gdb and lldb debug guests through --debug gdb=PORT
@@ -55,7 +58,10 @@
 #    this worker on both sides, as a Mac carries them to and from the Rosetta worker.
 #    examples/coding-agent runs checkpoint and TCP post-copy against native Python. install.sh
 #    installs that vmia from a release directory and refuses a tampered one
-#    (tests/release/installer.sh). Skipped on other machines.
+#    (tests/release/installer.sh). LINUX_TEST_SHARD=I/N runs the I-th of N shards of all that
+#    (tests/linux/shard.sh), each building the worker and the guests. On an AArch64 Linux host,
+#    the Linux AArch64 worker's guests against the native run instead (tests/linux/aarch64.sh;
+#    VMIA_TEST_ROOTFS_AARCH64 an Alpine aarch64 root). Skipped on other machines.
 # V  Test the external kernel CPU boundary (offline, no Linux image needed).
 #    vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
@@ -876,14 +882,27 @@ check_W() {
 }
 
 check_X() {
-    if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
-        skip X "needs an x86-64 Linux host"
-    elif CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
-        ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
-        pass X
-    else
-        fail X "translator unit tests"
-    fi
+    case $(uname -s)-$(uname -m) in
+    Linux-x86_64)
+        if CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
+            pass X
+        else
+            fail X "translator unit tests"
+        fi
+        ;;
+    Linux-aarch64)
+        # The aarch64 translator's tests, its guests on this CPU, and its IR against the CPU
+        # (tests/arch/aarch64/test_ir_diff.c); the x86-64 ones need an x86-64 host.
+        echo "    x86_64 translator tests: skipped (need an x86-64 Linux host)"
+        if ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
+            pass X
+        else
+            fail X "translator unit tests"
+        fi
+        ;;
+    *) skip X "needs an x86-64 or AArch64 Linux host" ;;
+    esac
 }
 
 # install.sh against a release directory made of L's vmia (refactor/51-release.md): the release
@@ -904,25 +923,44 @@ check_installer() {
     sh "$runtime/../tests/release/installer.sh" "$release" "$version" "${commit%)}"
 }
 
+# Check L's steps beside the guests of tests/linux/run.sh, each in one shard of LINUX_TEST_SHARD
+# (tests/linux/shard.sh) by its own key, as the guests are by their names.
+l_step() { linux_shard_has "$1"; }
+
 check_L() {
+    if [ "$(uname -s)-$(uname -m)" = Linux-aarch64 ]; then
+        check_L_aarch64
+        return
+    fi
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
-        skip L "needs an x86-64 Linux host"
-    elif need_zig L; then
+        skip L "needs an x86-64 or AArch64 Linux host"
+        return
+    fi
+    . "$runtime/../tests/linux/shard.sh"
+    if ! linux_shard_init 2>"$out/L.shard.log"; then
+        sed 's/^/    /' "$out/L.shard.log"
+        fail L "LINUX_TEST_SHARD"
+        return
+    fi
+    [ "$linux_shard_count" = 1 ] || echo "    shard $linux_shard_index of $linux_shard_count (LINUX_TEST_SHARD)"
+    if need_zig L; then
         if ! ZIG="$zig" CC="$cc" sh "$runtime/../tests/linux/run.sh" "$out/L" >"$out/L.log" 2>&1; then
             sed 's/^/    /' "$out/L.log" | tail -n 40
             fail L "Linux worker guests"
-        elif ! sh "$runtime/tools/check_globals.sh" "$out/L/obj" >>"$out/L.log" 2>&1; then
+        elif l_step globals && ! sh "$runtime/tools/check_globals.sh" "$out/L/obj" >>"$out/L.log" 2>&1; then
             grep '^check_globals' "$out/L.log" | sed 's/^/    /'
             fail L "the scope of the worker's globals (tools/globals.txt)"
-        elif ! { rm -rf "$out/L/hosts" && ZIG="$zig" sh "$runtime/../tests/migrate/hosts.sh" prepare "$out/L/hosts" &&
+        elif l_step migrate-hosts &&
+             ! { rm -rf "$out/L/hosts" && ZIG="$zig" sh "$runtime/../tests/migrate/hosts.sh" prepare "$out/L/hosts" &&
                  sh "$runtime/../tests/migrate/hosts.sh" freeze "$out/L/vmia" "$out/L/hosts" &&
                  sh "$runtime/../tests/migrate/hosts.sh" restore "$out/L/vmia" "$out/L/hosts"; } >"$out/L.hosts.log" 2>&1; then
             sed 's/^/    /' "$out/L.hosts.log" | tail -n 40
             fail L "migration between hosts, by hand (tests/migrate/hosts.sh)"
-        elif ! python3 "$runtime/../examples/coding-agent/run.py" all --vmia "$out/L/vmia" >"$out/L.agent.log" 2>&1; then
+        elif l_step coding-agent &&
+             ! python3 "$runtime/../examples/coding-agent/run.py" all --vmia "$out/L/vmia" >"$out/L.agent.log" 2>&1; then
             sed 's/^/    /' "$out/L.agent.log" | tail -n 40
             fail L "coding agent checkpoint and TCP post-copy"
-        elif ! { mkdir -p "$out/L/managed/usr/bin" &&
+        elif l_step managed-handoff && ! { mkdir -p "$out/L/managed/usr/bin" &&
                  "$zig" cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wl,-z,max-page-size=4096 \
                      "$runtime/../tests/matrix/counter.c" -o "$out/L/managed/usr/bin/counter" &&
                  python3 "$runtime/tools/pack_rootfs.py" "$out/L/managed" "$out/L/managed.pack" &&
@@ -931,9 +969,11 @@ check_L() {
                  >"$out/L.managed.log" 2>&1; then
             tail -n 40 "$out/L.managed.log"
             fail L "managed snapshot handoff"
-        elif ! check_installer >"$out/L.installer.log" 2>&1; then
+        elif l_step installer && ! check_installer >"$out/L.installer.log" 2>&1; then
             tail -n 20 "$out/L.installer.log"
             fail L "the one-line installer, install.sh (tests/release/installer.sh)"
+        elif ! l_step vdebug; then
+            pass L
         elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
             echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L
@@ -951,6 +991,20 @@ check_L() {
                 fail L "the debugger's server (tests/vdebug/run.sh)"
             fi
         fi
+    fi
+}
+
+# Check L on a Linux AArch64 host: the Linux AArch64 worker's guests (tests/linux/aarch64.sh).
+check_L_aarch64() {
+    need_zig L || return 0
+    l_status=0
+    ZIG="$zig" sh "$runtime/../tests/linux/aarch64.sh" "$out/L" >"$out/L.log" 2>&1 || l_status=$?
+    if [ "$l_status" = 0 ]; then
+        grep -E '^(alpine|linux-aarch64)' "$out/L.log" | sed 's/^/    /' || :
+        pass L
+    else
+        sed 's/^/    /' "$out/L.log" | tail -n 40
+        fail L "Linux AArch64 worker guests"
     fi
 }
 

@@ -17,6 +17,14 @@
 # process. LINUX_TEST_RUN_OPTIONS adds options to every guest's `vmia run` (below, where $run is set).
 # LINUX_TEST_ONLY="NAME ..." runs only the tests named (and builds everything): how a failure's
 # reproduction command runs one test alone (a test that reads what another wrote needs both named).
+# LINUX_TEST_SHARD=I/N runs only the I-th of N shards of the tests (and builds everything), so that
+# N machines share them (tests/linux/shard.sh). A test's shard follows from its family, the first
+# word of its name after the engine's prefix (shadow-compat-fuzz-smc, compat; park-native, park):
+# the tests of one family are in one shard, so a test may read what another of its family wrote
+# (the native run it is compared with, the snapshot it restores, the layers it reuses). A test that
+# reads what another family wrote names a group for both: `shard_group NAME` before the first of
+# them, `shard_group` after the last. OUT_DIR/selected.list names every test the run had, once: the
+# lists of the N shards together name each test of a run without LINUX_TEST_SHARD exactly once.
 #
 # A test that fails runs again alone, at once, and one that then passes is a flake: it fails the
 # run unless tests/flaky/known.txt registers it, and is labelled either way (tests/flaky/flaky.sh,
@@ -37,6 +45,8 @@ else
     trap 'status=$?; if [ "$status" = 0 ]; then rm -rf "$out"; else printf "logs and outputs of the tests kept in %s\n" "$out"; fi' EXIT
 fi
 out=$(CDPATH= cd -- "$out" && pwd)
+. "$here/shard.sh"
+linux_shard_init || exit 2
 
 part=${LINUX_TEST_PART:-}
 built=$out
@@ -235,6 +245,7 @@ if [ -z "$part" ] && [ "${LINUX_TEST_PARTS:-}" != all ]; then
         total=$((total + ${count:-0}))
         sed -n 's/^linux engine tests failed://p' "$out/part-$name.log" | tr ' ' '\n' | sed '/^$/d' >>"$out/failed.list"
     done
+    for name in $parts; do cat "$out/part-$name/selected.list" 2>/dev/null || :; done >"$out/selected.list"
     if [ -n "$failed" ]; then
         # A part that stopped before its verdict names no test, so the parts that failed are named too.
         printf 'linux engine tests failed:%s%s\n' "$failed" "$(tr '\n' ' ' <"$out/failed.list" | sed 's/^/ /;s/ $//')"
@@ -244,15 +255,36 @@ if [ -z "$part" ] && [ "${LINUX_TEST_PARTS:-}" != all ]; then
     exit 0
 fi
 [ -n "$part" ] || part=all
-# Whether this run's part has the test NAME.
+# The group the tests that follow are in, for their shard (LINUX_TEST_SHARD; see above).
+shard_group() { # [name]
+    group=${1:-}
+}
+group=
+: >"$out/selected.list"
+listed=' '
+# Whether this run's part and shard have the test NAME; the first time it has, NAME goes into
+# selected.list.
 selected() { # name
     if [ -n "${LINUX_TEST_ONLY:-}" ]; then
         case " $LINUX_TEST_ONLY " in *" $1 "*) ;; *) return 1 ;; esac
     fi
-    case $part in all) return 0 ;; esac
-    case $1 in
-        shadow-*) test "$part" = shadow ;;
-        *) test "$part" = shared ;;
+    if [ "$linux_shard_count" -gt 1 ]; then
+        # The family: the name's first word, after the engine's prefix.
+        family=${1#shadow-}
+        linux_shard_has "${group:-${family%%-*}}" || return 1
+    fi
+    case $part in
+        all) ;;
+        *)
+            case $1 in
+                shadow-*) test "$part" = shadow || return 1 ;;
+                *) test "$part" = shared || return 1 ;;
+            esac
+            ;;
+    esac
+    case $listed in
+        *" $1 "*) ;;
+        *) listed="$listed$1 " && printf '%s\n' "$1" >>"$out/selected.list" ;;
     esac
 }
 
@@ -1987,6 +2019,8 @@ expect_line "$test_name" stdout 'count 59'
 expect_line "$test_name" stdout done
 # The guest machine of a program in a root, and of a snapshot, as macOS's AArch64 vmia reads them
 # to hand an x86-64 guest to its x86-64 vmia (refactor/06-hosts.md section 6.4.7): x86-64 here.
+# It reads the snapshot of shadow-snapshot-confined: in that family's shard.
+shard_group snapshot
 test_name=shadow-program-machine
 if selected "$test_name"; then
     if command -v python3 >/dev/null 2>&1; then
@@ -1997,6 +2031,7 @@ if selected "$test_name"; then
         expect "$test_name" 0 "$out/program_machine" "$confined" /counter "$out/shadow-snapshot-confined.snap"
     fi
 fi
+shard_group
 test_name=shadow-snapshot-confined-lazy
 expect "$test_name" 0 $restore --lazy --root "$confined" "$out/shadow-snapshot-confined.snap"
 expect_line "$test_name" stdout 'count 59'
