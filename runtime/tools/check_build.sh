@@ -116,12 +116,16 @@
 #    warns above 1.25x. Skipped where L is, and when not root (native cases run in a chroot).
 #    Not in the default set: run it with --only P (tests/perf/README.md says why).
 # T  application matrix (tests/apps/apps.py run): real applications from Alpine packages (Go,
-#    Java, sqlite, redis, nginx, pip, apk, PostgreSQL, npm, gcc) each run a workload natively in a
-#    chroot and under the Linux worker; fails when one that passes natively fails under the worker
-#    or answers differently. Needs an x86-64 Linux host, root and the network (Alpine's mirror,
-#    PyPI, npm), and takes about half an hour: in no level, not even --full, and never chosen by
-#    the changes; run it with --only T. APPS_CACHE keeps its rootfs (default ~/.cache/vmia-apps).
-#    tests/apps/README.md says what each workload does.
+#    Java, sqlite, redis, nginx, pip, apk, PostgreSQL, npm, gcc) each run a workload under the
+#    Linux worker, whose RESULT lines are compared with the references made natively
+#    (tests/apps/reference/, for the rootfs of tests/apps/packages.lock); fails, naming them, when
+#    one that has a reference fails under the worker or answers differently. Needs an x86-64 Linux
+#    host and the network (Alpine's mirror for a rootfs not yet built, PyPI and npm for their
+#    workloads), not root: the rootfs is built by apk under the worker. Minutes with the rootfs
+#    cached, about 20 more to build it, up to a workload's time limit when one hangs: in no
+#    level, not even --full, and never chosen by the changes; run it with --only T. APPS_CACHE
+#    keeps its rootfs (default ~/.cache/vmia-apps). tests/apps/README.md says what each workload
+#    does.
 # U  shared Go preemption and stress ELFs (tests/elf-runtime): Linux native reference or the
 #    macOS worker, plus the Windows engine-test build when a CrossOver bottle is configured.
 #    Run with --only U. Needs Go, Zig and Python on supported hosts.
@@ -1591,15 +1595,20 @@ check_P() {
 check_T() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip T "needs an x86-64 Linux host"
-    elif [ "$(id -u)" != 0 ]; then
-        skip T "needs root"
     elif ! command -v python3 >/dev/null 2>&1; then
         skip T "python3 not found"
-    elif ZIG="$zig" python3 "$runtime/../tests/apps/apps.py" run --out "$out/T" \
+    elif ZIG="$zig" python3 -u "$runtime/../tests/apps/apps.py" run --out "$out/T" \
             --cache "${APPS_CACHE:-$HOME/.cache/vmia-apps}" >"$out/T.log" 2>&1; then
+        # Passed: every workload with a reference passed; those not compared are named.
+        grep '^apps: \(pass\|n/a\|not compared\)' "$out/T.log" | sed 's/^/  /' || true
         pass T
     else
-        grep '^apps: ' "$out/T.log" | grep -v ' ok$' | sed 's/^/    /' | tail -n 40
+        # The verdicts, the workloads that failed and why, or why the matrix did not run.
+        if grep -q '^apps: \(pass\|fail\|mismatch\|n/a\):' "$out/T.log"; then
+            grep '^apps: \(pass\|fail\|mismatch\|n/a\|failed\|not compared\)' "$out/T.log" | sed 's/^/    /'
+        else
+            tail -n 20 "$out/T.log" | sed 's/^/    /'
+        fi
         fail T "application matrix ($out/T/matrix.md)"
     fi
 }

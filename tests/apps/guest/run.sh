@@ -7,8 +7,9 @@
 # Each workload works in /tmp/apps/WORKLOAD, made empty first, and exits 0 when it passed. Lines
 # that start with "RESULT " are the workload's answer: apps.py compares them between the native
 # run and the vmia run, so they hold only what must not depend on the comparator (counts,
-# checksums, versions), never timings. Daemons a workload starts are stopped by it; apps.py also
-# kills whatever is left in the run's process group when the run ends.
+# checksums, versions), never timings: apps.py compares them with the references made natively
+# (reference/). Daemons a workload starts are stopped by it; apps.py also kills whatever is left of
+# the run's process tree when the run ends.
 set -eu
 # A pipeline fails when any part of it does (the RESULT lines are piped through sed).
 set -o pipefail
@@ -17,9 +18,15 @@ work=/tmp/apps/$workload
 rm -rf "$work"
 mkdir -p "$work"
 cd "$work"
-export HOME=/root LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+# HOME in the workload's directory: caches the programs keep there (go's build cache, which
+# go.test-nethttp's go vet fills, npm's, pip's) start empty on every run instead of carrying over
+# in the rootfs from the run before, so that each run does the same work.
+mkdir "$work/home"
+export HOME="$work/home" LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 say() { printf 'RESULT %s\n' "$*"; }
+# A workload computes its answer first (answer=$(...)), then says it: under set -e a command that
+# fails in an assignment ends the workload, where inside say's arguments it would not.
 fail() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 
 # wait_for SECONDS COMMAND...: polls COMMAND every 0.1 s until it succeeds.
@@ -76,7 +83,8 @@ go.build)
     export GOCACHE="$work/cache" GOPATH="$work/gopath" GOTOOLCHAIN=local
     cp /apps/src/hello.go .
     go build -o hello hello.go
-    say "$(./hello)"
+    answer="$(./hello)"
+    say "$answer"
     ;;
 
 java.version)
@@ -113,8 +121,9 @@ sqlite.wal)
     torn=$(cat reads.* | awk '$1 % 50 != 0' | wc -l)
     [ "$torn" -eq 0 ] || fail "$torn reads saw a partial transaction"
     echo "reads: $(cat reads.* | wc -l)"
-    say "$(sqlite3 "$db" 'PRAGMA wal_checkpoint(TRUNCATE);' 'PRAGMA integrity_check;' \
+    answer="$(sqlite3 "$db" 'PRAGMA wal_checkpoint(TRUNCATE);' 'PRAGMA integrity_check;' \
            'SELECT count(*), sum(length(v)), max(v) FROM t;' 'PRAGMA journal_mode=DELETE;' | tr '\n' ' ')"
+    say "$answer"
     ;;
 sqlite.tx)
     # Rollback journal: a rolled back transaction, a savepoint, a constraint error inside a
@@ -223,24 +232,28 @@ EOF
     ;;
 
 pip.pure)
-    # A venv, and pip installing requests and its dependencies from PyPI (pure Python wheels).
+    # A venv, and pip installing requests and its dependencies from PyPI (pure Python wheels), at
+    # the versions of /apps/src/pip-constraints.txt.
     python3 -m venv venv
-    venv/bin/pip install -q --no-cache-dir --disable-pip-version-check requests==2.32.3
-    say "$(venv/bin/python -c 'import requests, urllib3; print(requests.__version__, urllib3.__version__)')"
+    venv/bin/pip install -q --no-cache-dir --disable-pip-version-check -c /apps/src/pip-constraints.txt requests==2.32.3
+    answer="$(venv/bin/python -c 'import requests, urllib3; print(requests.__version__, urllib3.__version__)')"
+    say "$answer"
     ;;
 pip.cext)
     # pip building a C extension from its source distribution (gcc, musl-dev; setuptools fetched
     # into an isolated build environment).
     python3 -m venv venv
     venv/bin/pip install -q --no-cache-dir --disable-pip-version-check --no-binary markupsafe markupsafe==3.0.2
-    say "$(venv/bin/python -c 'from markupsafe import _speedups, escape; print(_speedups.__file__.rsplit("/", 1)[1], escape("<a>"))')"
+    answer="$(venv/bin/python -c 'from markupsafe import _speedups, escape; print(_speedups.__file__.rsplit("/", 1)[1], escape("<a>"))')"
+    say "$answer"
     ;;
 apk.add)
     # apk as a guest: a fresh root, the signed indexes and packages fetched from the mirror and
     # verified, installed with their dependencies.
     apk add -q --root "$work/root" --initdb --no-cache --keys-dir /etc/apk/keys \
         --repositories-file /etc/apk/repositories --no-scripts jq
-    say "$(apk --root "$work/root" info 2>/dev/null | sort | tr '\n' ' ')"
+    answer="$(apk --root "$work/root" info 2>/dev/null | sort | tr '\n' ' ')"
+    say "$answer"
     [ -x "$work/root/usr/bin/jq" ] || fail "no jq"
     ;;
 
@@ -264,20 +277,23 @@ postgres.pgbench)
     ;;
 
 node.npm)
-    # npm installing a package and its dependencies from the registry, then using it.
+    # npm installing a package and its dependencies from the registry, as its lock file
+    # (/apps/src/npm) has them, then using it.
     mkdir proj
     cd proj
-    npm init -y >/dev/null
-    npm install --no-audit --no-fund --no-update-notifier --loglevel=error express@4.21.2 >/dev/null
-    say "$(node -e 'require("express"); console.log(require("express/package.json").version,
+    cp /apps/src/npm/package.json /apps/src/npm/package-lock.json .
+    npm ci --no-audit --no-fund --no-update-notifier --loglevel=error >/dev/null
+    answer="$(node -e 'require("express"); console.log(require("express/package.json").version,
                     Object.keys(require("./package-lock.json").packages).length)')"
+    say "$answer $(ls node_modules | wc -l)"
     ;;
 
 gcc.make-j4)
     # Lua 5.4 built by make -j4 (about 35 gcc, cc1 and as runs, ar, two links), then run.
     cp -r /apps/src/lua-5.4.7 lua
     make -s -C lua/src -j4 CC=gcc MYCFLAGS= linux-noreadline >/dev/null
-    say "$(./lua/src/lua -e 'local t = {} for i = 1, 100000 do t[i] = i * i end print(#t, t[777])')"
+    answer="$(./lua/src/lua -e 'local t = {} for i = 1, 100000 do t[i] = i * i end print(#t, t[777])')"
+    say "$answer"
     ;;
 
 *)
