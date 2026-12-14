@@ -11,6 +11,8 @@
 // Listens on 127.0.0.1:8080 by default. Only for development: it serves every file below DIR.
 // /s is the shared sessions of the page's Share link (cloudflare/snapshots.mjs, the Worker's own
 // code), kept in --shared DIR (default: a new directory under the system's temporary one).
+// Every response has the site's security headers (cloudflare/headers.mjs: the content security
+// policy as the Worker sends it, with http: and ws: connections besides, to this machine's relay).
 // /ticket mints the Wisp relay's tickets as the Worker does (cloudflare/site.mjs handleTicket) with
 // the secret in --ticket-secret-file FILE, for a Node relay given the same file
 // (refactor/40-wisp.md, section 7.2); without it /ticket is 503. --site-json FILE is served as
@@ -26,6 +28,7 @@ import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {handleSnapshots} from './cloudflare/snapshots.mjs';
 import {handleTicket} from './cloudflare/site.mjs';
+import {securityHeaders} from './cloudflare/headers.mjs';
 
 const types = {
   '.html': 'text/html; charset=utf-8',
@@ -185,7 +188,7 @@ function getOrCreateWs(id) {
 }
 
 const server = createServer((request, response) => {
-  const headers = {'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff'};
+  const headers = {'Cache-Control': 'no-cache'};
   if (isolation) {
     headers['Cross-Origin-Opener-Policy'] = 'same-origin';
     headers['Cross-Origin-Embedder-Policy'] = 'require-corp';
@@ -201,6 +204,7 @@ const server = createServer((request, response) => {
   } catch {
     return fail(400, 'bad path');
   }
+  Object.assign(headers, securityHeaders(path.replace(/^\/+/, '').replace(/(^|\/)$/, '$1index.html'), {local: true}));
 
   if (path === '/ticket') {
     const ip = request.socket.remoteAddress?.replace(/^::ffff:/, '');

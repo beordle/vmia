@@ -160,9 +160,38 @@ WebKit 上找到并修了的（都是我们的）：WebKit 在 IndexedDB 里存�
 - **为什么是 R2 而不是 Workers 静态资源**：静态资源一个文件最大 25 MiB，`vmia.wasm` 加上以后的 AOT
   映像会超过；静态资源的上传要用一次上传会话发的 JWT，而 R2 的对象接口只用账户的 API token，
   在凭据由代理注入的环境里（云端会话）也能用。
-- **Worker 只做静态服务**，`/s` 除外（分享的会话，6.7 节，另一个桶）：按扩展名给类型（`application/wasm` 是 `compileStreaming` 要的），
-  ETag 和条件请求交给 R2（`onlyIf`），`cache-control: no-cache`（文件名不带内容哈希，每次重新验证，
-  没变就是 304），拒绝 `..` 和以点开头的路径。不加 COOP/COEP：页面不需要（6 节开头）。
+- **Worker 只做静态服务**，`/s`（分享的会话，6.7 节，另一个桶）和 `/ticket`（下面）除外：按扩展名给
+  类型（`application/wasm` 是 `compileStreaming` 要的），ETag 和条件请求交给 R2（`onlyIf`），区间请求
+  也交给 R2（206），拒绝 `..` 和以点开头的路径（404），百分号编码不对的路径（`/%E0%A4%A`）是 400，
+  以前 `decodeURIComponent` 抛出成了 500。不加 COOP/COEP：页面不需要（6 节开头）。
+- **缓存**（`site.mjs`，`tests/web/site_unit.mjs` 用 R2、Cache API 的替身查）：
+  - 名字就是内容摘要的文件（`rootfs-SHA256.pack`、`rootfs.aot.d/SHA256.wasm`）给
+    `public, max-age=31536000, immutable`：浏览器一年不再问。
+  - 别的文件（`index.html`、`page.mjs`、`worker.mjs`、`vmia.wasm`、`vendor/xterm/*`、`rootfs.pack`、
+    `rootfs.aot`、`*.json`……）仍是 `no-cache`：它们的名字不随内容变，长缓存会让一个页面拿到新的
+    `page.mjs` 和旧的 `worker.mjs`。没有把它们改成带版本的路径：那要改页面按什么相对路径找文件
+    （`page.mjs`、`worker.mjs`、测试），而另一项工作正在改这两个文件怎样启动 vmia。
+  - 两类都经 Cloudflare 数据中心的缓存（Workers 的 Cache API，`caches.default`）：键带站点的版本
+    `SITE_VERSION`（`deploy.sh` 用 `sync_r2.py` 打印的整站摘要部署 Worker；不可变的文件的键不带版本），
+    命中、`If-None-Match` 的 304、区间都由缓存回答，不读 R2；部署改变了站点就改变了所有的键，不会
+    有旧的内容从缓存出来。整份的 200 回答时 `tee` 一份放进缓存（`waitUntil`）。没有 `SITE_VERSION`
+    （或在 workers.dev 上，那里没有缓存）时只缓存不可变的文件。
+  - Worker 本身每个请求都运行：在自定义域名上 Worker 在缓存前面，Cloudflare 不允许缓存规则绕过它。
+    想让不可变的包连 Worker 都不经过，可以把它们放到一个开了公开访问的 R2 桶的自定义域名上（Cloudflare
+    的缓存在前面，要给那个桶配 CORS），`site.json` 的 `pack` 写成那个 URL；没有做。Workers 免费计划
+    一天 10 万个请求，一次访问页面大约 25 个请求（页面、模块、wasm、包、AOT 模块），上线前应在付费计划上。
+- **安全头**（`headers.mjs`，Worker 和 `serve.mjs` 都发，所以检查 H 在同一个策略下跑页面）：
+  `content-security-policy`：`default-src 'self'`，`script-src 'self' 'wasm-unsafe-eval'`（vmia.wasm 和
+  AOT 模块从字节编译），`worker-src 'self' blob:`，`connect-src 'self' https: wss: blob: data:`（`?restore=`
+  可以取任何 https 的快照，`?wisp=` 任何 wss 中继；`serve.mjs` 再加 `http: ws:`，本机的中继和服务器），
+  `img-src`/`media-src` 加 `blob: data:`，`style-src 'self' 'unsafe-inline'`（`index.html` 和 xterm.js
+  的内联样式），`object-src 'none'`，`base-uri 'none'`，`form-action 'none'`，`frame-ancestors 'self'`；
+  另有 `x-frame-options: SAMEORIGIN`、`x-content-type-options: nosniff`、
+  `referrer-policy: strict-origin-when-cross-origin`。有内联模块的两页（`mini_desktop.html`、
+  `probe/index.html`）的 `script-src` 加 `'unsafe-inline'`。检查 H：页面带着这个策略；每个引擎的所有
+  页面（shell、Wisp、AOT、保存载入、分享、桌面的三种画法）结束时控制台上没有策略拒绝的报告，文档上
+  没有 `securitypolicyviolation`。`'wasm-unsafe-eval'` 要 Chrome 97、Firefox 102、Safari 16 以后的浏览器；
+  更老的 Safari 上页面编译不了 wasm。
 - **中继的票据**（40-wisp.md 7.2 节）：`GET /ticket` 给站点默认的 Wisp 中继签一张 120 秒的票据
   （`handleTicket`，`serve.mjs` 用同一个函数，`--ticket-secret-file`），密钥是 Worker 的 secret
   `WISP_TICKET_SECRET`，和中继的同值（`runtime/embed/wisp/cloudflare/set_ticket_secret.sh` 一次放进两个

@@ -123,12 +123,26 @@ async function expectOutput(page, name, command, want) {
   }
 }
 
+// What the page's content security policy refused (runtime/embed/web/cloudflare/headers.mjs, which
+// serve.mjs sends as the Worker does): the browser's own report on the console, and the document's
+// securitypolicyviolation events. Each engine's cases end with none (or say which).
+const violations = [];
+function watchPolicy(page) {
+  page.on('console', message => {
+    if (/Content.Security.Policy|Refused to (load|execute|compile|connect|create|frame|apply)/i.test(message.text()))
+      violations.push(message.text());
+  });
+  return page.addInitScript(() => document.addEventListener('securitypolicyviolation',
+    event => console.error(`Content Security Policy: ${event.violatedDirective} refused ${event.blockedURI}`)));
+}
+
 // A page of `url` with the shell's prompt on it, in `context` (default: a new one, which is its
 // alone): {context, page, ms}, ms how long the prompt took from the page's start.
 async function openShell(browser, url, name, context = null) {
   const own = !context;
   context ??= await browser.newContext({viewport: {width: 1000, height: 620}, deviceScaleFactor: 1});
   const page = await context.newPage();
+  await watchPolicy(page);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   // Load asks before it replaces a running session: yes.
@@ -260,6 +274,7 @@ const WINDOW = {x: 48, y: 48, width: 240, height: 160};
 async function desktop(browser, url, kind) {
   const context = await browser.newContext({viewport: {width: 900, height: 640}, deviceScaleFactor: 1});
   const page = await context.newPage();
+  await watchPolicy(page);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const name = `desktop ${kind}`;
@@ -305,6 +320,7 @@ const NEXT = {webgpu: 'webgl2', webgl2: '2d'};
 async function screenLost(browser, url, kind) {
   const context = await browser.newContext({viewport: {width: 900, height: 640}, deviceScaleFactor: 1});
   const page = await context.newPage();
+  await watchPolicy(page);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const name = `desktop ${kind} lost`;
@@ -782,6 +798,9 @@ try {
   writeFileSync(siteFile, JSON.stringify({wisp: ticketRelay.url, ticket: '/ticket'}));
   const ticketed = await startServer(['--no-isolation', '--ticket-secret-file', secretFile, '--site-json', siteFile]);
   servers.push(ticketed.child);
+  const served = (await fetch(plain.url)).headers.get('content-security-policy') ?? '';
+  if (/'wasm-unsafe-eval'/.test(served) && /frame-ancestors/.test(served)) ok('the page comes with its content security policy');
+  else failed('the page comes with its content security policy', JSON.stringify(served));
   for (engine of engines) {
     const type = playwright[engine];
     if (!type || !existsSync(type.executablePath())) {
@@ -851,6 +870,8 @@ try {
     } finally {
       await gpu.close();
     }
+    if (violations.length) failed('content security policy', violations.splice(0).slice(0, 5).join('\n'));
+    else ok('content security policy: nothing refused');
   }
 } catch (error) {
   failed('page', error.stack);

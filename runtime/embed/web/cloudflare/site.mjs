@@ -1,11 +1,42 @@
-// The browser page on Cloudflare Workers (refactor/39-terminals.md, section 6): every file of the
+// The browser page on Cloudflare Workers (refactor/39-terminals.md, section 6.3): every file of the
 // page's directory (tools/build_web.sh) is an object of an R2 bucket, served as it is. R2 and not
 // Workers static assets: a static asset may not exceed 25 MiB, and deploy.sh uploads with the plain
-// R2 object API. The page needs no special header (no COOP/COEP). /s is the shared sessions
-// (snapshots.mjs), in a bucket of their own (SNAPSHOTS): deploy.sh's sync deletes from SITE what the
-// build did not make. /ticket mints the tickets of the site's Wisp relay (handleTicket).
+// R2 object API. The page needs no special header (no COOP/COEP); every response has the site's
+// security headers (headers.mjs: the content security policy, framing by this site alone).
+//
+// Caching (section 6.3, "缓存"):
+//   - a file whose name is its content's digest (rootfs-SHA256.pack, rootfs.aot.d/SHA256.wasm) is
+//     immutable: browsers keep it a year without asking again;
+//   - every other file (index.html, page.mjs, vmia.wasm, ...; their names do not change when they
+//     do) is revalidated on each load (no-cache, its R2 ETag: an unchanged file is a 304);
+//   - both are kept in the Cloudflare data centre's cache (the Cache API) under a key that carries
+//     the site's version (SITE_VERSION, the digest of the whole site that deploy.sh gives the Worker;
+//     none for an immutable file): a hit, a 304 or a range of it are answered from there without
+//     reading R2, and a deploy that changes the site changes every key. The Worker itself still runs
+//     for every request: on a custom domain it is in front of the cache.
+//
+// Paths: /s is the shared sessions (snapshots.mjs), in a bucket of their own (SNAPSHOTS): deploy.sh's
+// sync deletes from SITE what the build did not make. /ticket mints the tickets of the site's Wisp
+// relay (handleTicket).
 import {handleSnapshots} from './snapshots.mjs';
+import {securityHeaders} from './headers.mjs';
 import {clientKey, mintTicket} from '../../wisp/ticket.mjs';
+
+const TYPES = {
+    html: 'text/html; charset=utf-8',
+    mjs: 'text/javascript; charset=utf-8',
+    js: 'text/javascript; charset=utf-8',
+    css: 'text/css; charset=utf-8',
+    wasm: 'application/wasm',
+    json: 'application/json',
+    txt: 'text/plain; charset=utf-8',
+    // install.sh and install.ps1 (tools/build_web.sh): shown as text in a browser, run through a pipe.
+    sh: 'text/plain; charset=utf-8',
+    ps1: 'text/plain; charset=utf-8',
+};
+// Names that are their content's digest.
+export const IMMUTABLE = /^(rootfs-[0-9a-f]{64}\.pack|rootfs\.aot\.d\/[0-9a-f]{64}\.wasm)$/;
+const YEAR = 'public, max-age=31536000, immutable';
 
 // GET /ticket (refactor/40-wisp.md, section 7.2): {ticket, expires}, a ticket of the Wisp relay for
 // the client that asks (an IPv4 address, an IPv6 /64), signed with the secret this Worker and the
@@ -29,48 +60,97 @@ export async function handleTicket(request, {secret, ip, limiter, now} = {}) {
     return new Response(JSON.stringify(minted), {headers: {...headers, 'content-type': 'application/json'}});
 }
 
-const TYPES = {
-    html: 'text/html; charset=utf-8',
-    mjs: 'text/javascript; charset=utf-8',
-    js: 'text/javascript; charset=utf-8',
-    css: 'text/css; charset=utf-8',
-    wasm: 'application/wasm',
-    json: 'application/json',
-    txt: 'text/plain; charset=utf-8',
-    // install.sh and install.ps1 (tools/build_web.sh): shown as text in a browser, run through a pipe.
-    sh: 'text/plain; charset=utf-8',
-    ps1: 'text/plain; charset=utf-8',
-};
+const plain = (status, body, headers = {}) =>
+    new Response(`${body}\n`, {status, headers: {...securityHeaders(), 'content-type': 'text/plain; charset=utf-8',
+                                                 'cache-control': 'no-store', ...headers}});
+
+// The object's key for a path, or a Response that refuses it.
+function keyOf(pathname) {
+    let key;
+    try {
+        key = decodeURIComponent(pathname);
+    } catch {
+        return plain(400, 'bad path: not a URL\'s percent-encoding');
+    }
+    key = key.replace(/^\/+/, '');
+    if (key === '' || key.endsWith('/')) key += 'index.html';
+    if (key.split('/').some((part) => part === '..' || part.startsWith('.')) || key.includes('\0'))
+        return plain(404, 'not found');
+    return key;
+}
+
+// A response of the file at `key` as the browser gets it: its type, its caching, the site's headers.
+function dressed(response, key, status = response.status) {
+    const headers = new Headers(response.headers);
+    for (const [name, value] of Object.entries(securityHeaders(key))) headers.set(name, value);
+    headers.set('content-type', TYPES[key.slice(key.lastIndexOf('.') + 1)] ?? 'application/octet-stream');
+    headers.set('cache-control', IMMUTABLE.test(key) ? YEAR : 'no-cache');
+    headers.set('accept-ranges', 'bytes');
+    return new Response(status === 304 ? null : response.body, {status, headers});
+}
+
+// The file at `key` from R2 (env.SITE), through the data centre's cache where there is one
+// (`cache`: caches.default; none on workers.dev and in tests that do not give one).
+export async function serveFile(request, env, key, {cache = globalThis.caches?.default, waitUntil = () => {}} = {}) {
+    const immutable = IMMUTABLE.test(key);
+    const version = env.SITE_VERSION || '';
+    const cacheKey = cache && (immutable || version)
+        ? new URL(`/${key.split('/').map(encodeURIComponent).join('/')}${immutable ? '' : `?site=${version}`}`, request.url).href
+        : null;
+    if (cacheKey) {
+        // Range, If-None-Match and If-Modified-Since are the cache's to answer (206, 304).
+        const hit = await cache.match(new Request(cacheKey, {headers: request.headers}));
+        if (hit) {
+            const answer = dressed(hit, key);
+            return request.method === 'HEAD' ? new Response(null, answer) : answer;
+        }
+    }
+    const range = request.headers.get('range');
+    const object = await env.SITE.get(key, {onlyIf: request.headers, ...(range ? {range: request.headers} : {})});
+    if (object === null) return plain(404, 'not found');
+    const headers = new Headers();
+    object.writeHttpMetadata(headers);
+    headers.set('etag', object.httpEtag);
+    if (!('body' in object)) return dressed(new Response(null, {headers}), key, 304);
+    if (range && object.range) {
+        const asked = object.range;
+        const offset = 'suffix' in asked ? object.size - asked.suffix : asked.offset ?? 0;
+        const length = 'suffix' in asked ? asked.suffix : asked.length ?? object.size - offset;
+        headers.set('content-range', `bytes ${offset}-${offset + length - 1}/${object.size}`);
+        headers.set('content-length', String(length));
+        return dressed(new Response(request.method === 'HEAD' ? null : object.body, {status: 206, headers}), key);
+    }
+    headers.set('content-length', String(object.size));
+    if (request.method === 'HEAD') return dressed(new Response(null, {headers}), key);
+    if (!cacheKey || request.headers.has('if-none-match') || request.headers.has('if-match') ||
+        request.headers.has('if-modified-since') || request.headers.has('if-unmodified-since'))
+        return dressed(new Response(object.body, {headers}), key);
+    // The whole file: to the browser, and into the cache for the next one. The cached copy's own
+    // caching is the cache's (versioned or immutable keys may live long); dressed() gives the browser its.
+    const [mine, kept] = object.body.tee();
+    const stored = new Headers(headers);
+    stored.set('cache-control', immutable ? 'public, max-age=31536000' : 'public, max-age=604800');
+    waitUntil(cache.put(cacheKey, new Response(kept, {headers: stored})).catch(() => {}));
+    return dressed(new Response(mine, {headers}), key);
+}
 
 export default {
-    async fetch(request, env) {
+    async fetch(request, env, ctx) {
         const path = new URL(request.url).pathname;
-        if (path === '/ticket')
-            return handleTicket(request, {secret: env.WISP_TICKET_SECRET, ip: request.headers.get('cf-connecting-ip'),
-                                          limiter: env.TICKETS});
         if (path === '/s' || path.startsWith('/s/')) {
-            if (!env.SNAPSHOTS) return new Response('sharing sessions is not set up here\n', { status: 404 });
+            if (!env.SNAPSHOTS) return plain(404, 'sharing sessions is not set up here');
             return handleSnapshots(request, env.SNAPSHOTS, {
                 ip: request.headers.get('cf-connecting-ip') ?? undefined,
                 limiter: env.UPLOADS, // Workers' rate limiting binding (wrangler.jsonc); else in memory
             });
         }
+        if (path === '/ticket')
+            return handleTicket(request, {secret: env.WISP_TICKET_SECRET, ip: request.headers.get('cf-connecting-ip'),
+                                          limiter: env.TICKETS});
         if (request.method !== 'GET' && request.method !== 'HEAD')
-            return new Response('method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
-        let key = decodeURIComponent(new URL(request.url).pathname).replace(/^\/+/, '');
-        if (key === '' || key.endsWith('/')) key += 'index.html';
-        if (key.split('/').some((part) => part === '..' || part.startsWith('.')))
-            return new Response('not found', { status: 404 });
-        const object = await env.SITE.get(key, { onlyIf: request.headers });
-        if (object === null) return new Response('not found', { status: 404 });
-        const headers = new Headers();
-        object.writeHttpMetadata(headers);
-        headers.set('etag', object.httpEtag);
-        headers.set('content-type', TYPES[key.slice(key.lastIndexOf('.') + 1)] ?? 'application/octet-stream');
-        // The names do not carry a content hash, so every load asks again; an unchanged file is a 304.
-        headers.set('cache-control', 'no-cache');
-        headers.set('x-content-type-options', 'nosniff');
-        if (!('body' in object)) return new Response(null, { status: 304, headers });
-        return new Response(request.method === 'HEAD' ? null : object.body, { headers });
+            return plain(405, 'method not allowed', {allow: 'GET, HEAD'});
+        const key = keyOf(path);
+        if (key instanceof Response) return key;
+        return serveFile(request, env, key, {waitUntil: (promise) => ctx?.waitUntil(promise)});
     },
 };

@@ -7,7 +7,10 @@
 #   sh runtime/embed/web/cloudflare/deploy.sh WEB_DIR [DOMAIN]
 #
 # The bucket ends up holding exactly WEB_DIR's files (sync_r2.py: unchanged ones are not sent again,
-# ones the build no longer makes are deleted; hidden paths such as .build are never sent).
+# ones the build no longer makes are deleted, but for the content-addressed root packs shared
+# sessions may still name, kept 8 days; hidden paths such as .build are never sent). The Worker is
+# deployed with SITE_VERSION, the digest of the files sync_r2.py printed: the key of what the data
+# centres cache (site.mjs), so that nothing of an earlier deploy is served from the cache.
 #
 # Needs Node (npx fetches wrangler 4), python3, and the account's credentials in
 # CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
@@ -29,7 +32,12 @@ wrangler() { npx -y wrangler@4 "$@"; }
 
 cd "$here"
 wrangler r2 bucket info "$bucket" >/dev/null 2>&1 || wrangler r2 bucket create "$bucket"
-python3 "$here/sync_r2.py" "$web" "$bucket"
+mkdir -p "$web/.build"
+log=$web/.build/sync_r2.log
+python3 "$here/sync_r2.py" "$web" "$bucket" >"$log" || { cat "$log" >&2; exit 1; }
+cat "$log"
+version=$(sed -n 's/^site \([0-9a-f]\{64\}\)$/\1/p' "$log")
+[ -n "$version" ] || { printf '%s\n' 'deploy: sync_r2.py gave no site digest' >&2; exit 1; }
 # The shared sessions' bucket (snapshots.mjs): what nobody read within 7 days goes. A rule that is
 # already there is left as it is.
 snapshots=vmia-snapshots
@@ -37,7 +45,7 @@ wrangler r2 bucket info "$snapshots" >/dev/null 2>&1 || wrangler r2 bucket creat
 wrangler r2 bucket lifecycle list "$snapshots" 2>/dev/null | grep -q expire-shared-sessions ||
     wrangler r2 bucket lifecycle add "$snapshots" expire-shared-sessions s/ --expire-days 7 --force
 if [ "$#" -eq 2 ]; then
-    wrangler deploy --domain "$2"
+    wrangler deploy --domain "$2" --var "SITE_VERSION:$version"
 else
-    wrangler deploy
+    wrangler deploy --var "SITE_VERSION:$version"
 fi
