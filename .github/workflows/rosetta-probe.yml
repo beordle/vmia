@@ -1,0 +1,92 @@
+name: rosetta-probe
+# One-off: which x86-64 instructions Rosetta 2 really executes (no SIGILL), against what CPUID says.
+# GitHub-hosted runners only; runs on pushes to this development branch.
+on:
+  push:
+    branches: [claude/blissful-carson-o42kjn]
+    paths: [.github/workflows/rosetta-probe.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Host
+        run: |
+          sw_vers; uname -m; sysctl -n machdep.cpu.brand_string
+          softwareupdate --install-rosetta --agree-to-license >/dev/null 2>&1 || true
+      - name: Probe
+        run: |
+          cat > probe.c <<'SRC'
+          /* Executes one x86-64 instruction per probe and reports whether it ran (no SIGILL). */
+          #include <setjmp.h>
+          #include <signal.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <stdint.h>
+          #include <cpuid.h>
+          
+          static sigjmp_buf env;
+          static void on_sig(int s) { siglongjmp(env, s); }
+          
+          #define PROBE(name, ...) do { \
+              int s = sigsetjmp(env, 1); \
+              if (s == 0) { __VA_ARGS__; printf("%-14s ran\n", name); } \
+              else printf("%-14s SIG%s\n", name, s == SIGILL ? "ILL" : "OTHER"); \
+              fflush(stdout); } while (0)
+          
+          int main(void) {
+              struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_sig;
+              sigaction(SIGILL, &sa, 0); sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGFPE, &sa, 0);
+              unsigned a, b, c, d;
+              __cpuid(1, a, b, c, d);
+              printf("cpuid.1 ecx: fma=%u avx=%u f16c=%u movbe=%u popcnt=%u aes=%u pclmul=%u osxsave=%u sse4.2=%u\n",
+                  (c>>12)&1, (c>>28)&1, (c>>29)&1, (c>>22)&1, (c>>23)&1, (c>>25)&1, (c>>1)&1, (c>>27)&1, (c>>20)&1);
+              __cpuid_count(7, 0, a, b, c, d);
+              printf("cpuid.7 ebx: avx2=%u bmi1=%u bmi2=%u adx=%u sha=%u avx512f=%u\n",
+                  (b>>5)&1, (b>>3)&1, (b>>8)&1, (b>>19)&1, (b>>29)&1, (b>>16)&1);
+              __cpuid(0x80000001, a, b, c, d);
+              printf("cpuid.80000001 ecx: lzcnt=%u\n", (c>>5)&1);
+          
+              PROBE("xgetbv", { unsigned lo, hi; __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0)); printf("  xcr0=%#x ", lo); });
+              PROBE("sse4.2 crc32", { unsigned x = 1; __asm__ volatile("crc32l %1, %0" : "+r"(x) : "r"(2u)); });
+              PROBE("popcnt", { unsigned long x; __asm__ volatile("popcnt %1, %0" : "=r"(x) : "r"(7ul)); });
+              PROBE("avx vaddps ymm", __asm__ volatile("vaddps %%ymm1, %%ymm2, %%ymm0" ::: "xmm0"));
+              PROBE("avx2 vpaddd ymm", __asm__ volatile("vpaddd %%ymm1, %%ymm2, %%ymm0" ::: "xmm0"));
+              PROBE("fma xmm", __asm__ volatile("vfmadd231ps %%xmm1, %%xmm2, %%xmm0" ::: "xmm0"));
+              PROBE("fma ymm", __asm__ volatile("vfmadd231pd %%ymm1, %%ymm2, %%ymm0" ::: "xmm0"));
+              {   /* Is it a real fused multiply-add (one rounding)? a*b = 1 - 2^-60 exactly. */
+                  volatile double x = 1.0 + 0x1p-30, y = 1.0 - 0x1p-30, z = -1.0, r = 0;
+                  int s = sigsetjmp(env, 1);
+                  if (s == 0) {
+                      __asm__ volatile("vmovsd %1, %%xmm0\n vmovsd %2, %%xmm1\n vmovsd %3, %%xmm2\n"
+                                       "vfmadd213sd %%xmm2, %%xmm1, %%xmm0\n vmovsd %%xmm0, %0"
+                                       : "=m"(r) : "m"(x), "m"(y), "m"(z) : "xmm0", "xmm1", "xmm2");
+                      printf("%-14s %s (result %a, fused gives -0x1p-60)\n", "fma fused?", r == -0x1p-60 ? "yes" : "NO", r);
+                  } else printf("%-14s SIGILL\n", "fma fused?");
+              }
+              PROBE("f16c", __asm__ volatile("vcvtph2ps %%xmm1, %%xmm0" ::: "xmm0"));
+              PROBE("bmi1 andn", { unsigned long r; __asm__ volatile("andn %2, %1, %0" : "=r"(r) : "r"(1ul), "r"(3ul)); });
+              PROBE("bmi2 pdep", { unsigned long r; __asm__ volatile("pdep %2, %1, %0" : "=r"(r) : "r"(5ul), "r"(0xfful)); });
+              PROBE("lzcnt", { unsigned long r; __asm__ volatile("lzcnt %1, %0" : "=r"(r) : "r"(1ul)); });
+              PROBE("movbe", { unsigned v = 0x11223344, r; __asm__ volatile("movbe %1, %0" : "=r"(r) : "m"(v)); });
+              PROBE("adx adcx", { unsigned long r = 1; __asm__ volatile("adcx %1, %0" : "+r"(r) : "r"(2ul)); });
+              PROBE("aesni aesenc", __asm__ volatile("aesenc %%xmm1, %%xmm0" ::: "xmm0"));
+              PROBE("vaes ymm", __asm__ volatile("vaesenc %%ymm1, %%ymm2, %%ymm0" ::: "xmm0"));
+              PROBE("pclmulqdq", __asm__ volatile("pclmulqdq $0, %%xmm1, %%xmm0" ::: "xmm0"));
+              PROBE("sha256rnds2", __asm__ volatile("sha256rnds2 %%xmm0, %%xmm1, %%xmm2" ::: "xmm2"));
+              PROBE("rdrand", { unsigned long r; __asm__ volatile("rdrand %0" : "=r"(r)); });
+              PROBE("avx512f zmm", __asm__ volatile("vaddps %%zmm1, %%zmm2, %%zmm0" ::: "xmm0"));
+              return 0;
+          }
+          SRC
+          clang -arch x86_64 -O1 -o probe probe.c
+          file probe
+          arch -x86_64 sysctl -n sysctl.proc_translated kern.osrelease
+          arch -x86_64 sysctl machdep.cpu.features machdep.cpu.leaf7_features 2>&1 || true
+          arch -x86_64 ./probe
