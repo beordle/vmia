@@ -47,8 +47,9 @@
 #    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped); and the
 #    by-hand migration between hosts (tests/migrate/hosts.sh) freezes and restores its guests with
 #    this worker on both sides, as a Mac carries them to and from the Rosetta worker.
-#    examples/coding-agent runs checkpoint and TCP post-copy against native Python.
-#    Skipped on other machines.
+#    examples/coding-agent runs checkpoint and TCP post-copy against native Python. install.sh
+#    installs that vmia from a release directory and refuses a tampered one
+#    (tests/release/installer.sh). Skipped on other machines.
 # V  Test the external kernel CPU boundary (offline, no Linux image needed).
 #    vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
@@ -304,6 +305,13 @@ tests/release/*wasm_sdk*            V
 tests/release/*distribution.py      V
 tests/release/check_snapshot_refs.py V
 tests/release/verify_archive.py     L
+tests/release/installer.sh          L
+install.sh                          L
+install.ps1                         -
+tests/release/installer.ps1         -
+tests/release/macos_cross.sh        -
+runtime/tools/build_macos_cross.sh  G
+runtime/tools/rcodesign.sh          G
 runtime/tools/collect_notices.py    VH
 runtime/tools/release_notices.txt   VH
 LICENSES/*                          VH
@@ -836,6 +844,24 @@ check_X() {
     fi
 }
 
+# install.sh against a release directory made of L's vmia (refactor/49-release.md): the release
+# workflow runs the same test on its own archives.
+check_installer() {
+    release=$out/L/release
+    rm -rf "$release"
+    mkdir -p "$release/vmia-linux-x86_64"
+    cp "$out/L/vmia" "$release/vmia-linux-x86_64/"
+    "$out/L/vmia" --version >"$release/vmia-linux-x86_64/BUILD-INFO"
+    line=$(cat "$release/vmia-linux-x86_64/BUILD-INFO")
+    tar -C "$release" -czf "$release/vmia-linux-x86_64.tar.gz" vmia-linux-x86_64
+    rm -r "$release/vmia-linux-x86_64"
+    (cd "$release" && sha256sum vmia-linux-x86_64.tar.gz >SHA256SUMS.txt)
+    version=${line#vmia }
+    version=${version%% *}
+    commit=${line##*(}
+    sh "$runtime/../tests/release/installer.sh" "$release" "$version" "${commit%)}"
+}
+
 check_L() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip L "needs an x86-64 Linux host"
@@ -863,6 +889,9 @@ check_L() {
                  >"$out/L.managed.log" 2>&1; then
             tail -n 40 "$out/L.managed.log"
             fail L "managed snapshot handoff"
+        elif ! check_installer >"$out/L.installer.log" 2>&1; then
+            tail -n 20 "$out/L.installer.log"
+            fail L "the one-line installer, install.sh (tests/release/installer.sh)"
         elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
             echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L
