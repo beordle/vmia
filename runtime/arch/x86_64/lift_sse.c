@@ -28,6 +28,7 @@ enum {
     E_HIGH = 16,   // K_STORE: the high 8 bytes
     E_W_SIZE = 32, // K_GPR_IN, K_GPR_OUT: 4 or 8 bytes by REX.W
     E_MMX = 64,    // 64-bit MMX register (MM0..MM7 in X86_FX_ST)
+    E_VEX = 128,   // only in VEX encoding (AVX, AVX2, F16C)
 };
 
 typedef struct {
@@ -132,6 +133,14 @@ static const Entry entries[] = {
     RM(3, 0x40, P, DPPS, 16, A | E_IMM), RM(3, 0x41, P, DPPD, 16, A | E_IMM), RM(3, 0x42, P, MPSADBW, 16, A | E_IMM),
     {3, 0x60, P, K_FLAGS, 16, A | E_IMM, O(PCMPESTRM), 0}, {3, 0x61, P, K_FLAGS, 16, A | E_IMM, O(PCMPESTRI), 0},
     {3, 0x62, P, K_FLAGS, 16, A | E_IMM, O(PCMPISTRM), 0}, {3, 0x63, P, K_FLAGS, 16, A | E_IMM, O(PCMPISTRI), 0},
+    // AES-NI, PCLMULQDQ
+    I2(0xdb, AESIMC), I2(0xdc, AESENC), I2(0xdd, AESENCLAST), I2(0xde, AESDEC), I2(0xdf, AESDECLAST),
+    RM(3, 0x44, P, PCLMULQDQ, 16, A | E_IMM), RM(3, 0xdf, P, AESKEYGENASSIST, 16, A | E_IMM),
+    // VEX only: VPERMILPS/PD, the variable shifts (W1: of quadwords), VCVTPH2PS, VPBLENDD
+    RM(2, 0x0c, P, PERMILPS, 16, E_VEX), RM(2, 0x0d, P, PERMILPD, 16, E_VEX), RM(2, 0x13, P, CVTPH2PS, 8, E_VEX),
+    RM(2, 0x45, P, PSRLVD, 16, E_VEX), RM(2, 0x46, P, PSRAVD, 16, E_VEX), RM(2, 0x47, P, PSLLVD, 16, E_VEX),
+    RM(3, 0x02, P, PBLENDD, 16, E_VEX | E_IMM), RM(3, 0x04, P, PERMILPSI, 16, E_VEX | E_IMM),
+    RM(3, 0x05, P, PERMILPDI, 16, E_VEX | E_IMM),
     // MMX (without 66 prefix, 64-bit MM0..MM7)
     RM(1, 0x60, N, PUNPCKLBW, 4, E_MMX), RM(1, 0x61, N, PUNPCKLWD, 4, E_MMX), RM(1, 0x62, N, PUNPCKLDQ, 4, E_MMX),
     M1(0x63, PACKSSWB), M1(0x64, PCMPGTB), M1(0x65, PCMPGTW), M1(0x66, PCMPGTD), M1(0x67, PACKUSWB),
@@ -164,8 +173,10 @@ static const Entry entries[] = {
 };
 
 static const Entry *find(const X86Decoded *d) {
+    unsigned not = d->has_vex ? E_MMX : E_VEX;
     for (size_t i = 0; i < sizeof entries / sizeof entries[0]; ++i)
-        if (entries[i].map == d->map && entries[i].opcode == d->opcode && entries[i].pp == d->pp) return &entries[i];
+        if (entries[i].map == d->map && entries[i].opcode == d->opcode && entries[i].pp == d->pp && !(entries[i].flags & not))
+            return &entries[i];
     return NULL;
 }
 
@@ -177,15 +188,18 @@ static int is_reg(const Lift *l) { return (l->d.modrm >> 6) == 3; }
 static unsigned imm8(const Lift *l) { return l->code[l->d.imm_pos]; }
 static int rex_w(const Lift *l) { return (l->d.ext & 8u) != 0; }
 
-// The value v (an integer of up to 8 bytes, or v128) into xtmp.
-static void put_tmp(Lift *l, IrValue v) {
+// The value v (an integer of up to 8 bytes, or v128) as a v128.
+static IrValue as_v128(Lift *l, IrValue v) {
     IrType t = ir_value_type(l->b, v);
     if (t != IR_V128) {
         if (t == IR_I8 || t == IR_I16) v = lift_zext(l, v, IR_I32);
         v = ir_conv(l->b, IR_ZEXT, IR_V128, v);
     }
-    lift_put(l, X86_SLOT_XTMP, v);
+    return v;
 }
+// ... into a 16-byte slot of the state: xtmp, or one of the scratch's.
+static void put_slot(Lift *l, uint32_t slot, IrValue v) { lift_put(l, slot, as_v128(l, v)); }
+static void put_tmp(Lift *l, IrValue v) { put_slot(l, X86_SLOT_XTMP, v); }
 
 static IrValue xmm_value(Lift *l, unsigned reg);
 
@@ -201,7 +215,7 @@ static IrValue operand(Lift *l, unsigned msize, unsigned flags, uint32_t *src) {
     return lift_load(l, lift_type(msize), m.addr, msize == 16 && (flags & E_ALIGNED) ? IR_MEM_ALIGNED | m.flags : m.flags);
 }
 static void stage(Lift *l, IrValue v, uint32_t src) {
-    if (src == X86_SLOT_XTMP) put_tmp(l, v);
+    if (src >= X86_SLOT_XTMP && src < X86_SLOT_XMM(X86_SSE_REG_SCRATCH + 4)) put_slot(l, src, v);
 }
 
 static IrValue call(Lift *l, unsigned op, unsigned dst, unsigned extra, uint32_t src, unsigned imm) {
@@ -281,6 +295,26 @@ static int lanes(Lift *l, unsigned op, unsigned dst, IrValue s, unsigned imm) {
     case O(PMINUB): d = ir_vec(b, IR_VMINU, 0, xmm_value(l, dst), s); break;
     case O(PMAXUB): d = ir_vec(b, IR_VMAXU, 0, xmm_value(l, dst), s); break;
     case O(PSHUFD): d = ir_vec_imm(b, IR_VSHUF32, s, imm); break;
+    case O(PSHUFB): // an index with its top bit set gives 0, else its low four bits choose
+        d = ir_vec(b, IR_VSWIZZLE, 0, xmm_value(l, dst),
+                   bin(l, IR_AND, s, ir_vec(b, IR_VSPLAT, 0, lift_const(l, IR_I32, 0x8f), IR_NONE)));
+        break;
+    case O(PSLLWI): case O(PSLLDI): case O(PSLLQI):
+        d = ir_vec(b, IR_VSHLI, op - O(PSLLWI) + 1, s, lift_const(l, IR_I64, imm));
+        break;
+    case O(PSRLWI): case O(PSRLDI): case O(PSRLQI):
+        d = ir_vec(b, IR_VSHRI, op - O(PSRLWI) + 1, s, lift_const(l, IR_I64, imm));
+        break;
+    case O(PSRAWI): case O(PSRADI): d = ir_vec(b, IR_VSARI, op - O(PSRAWI) + 1, s, lift_const(l, IR_I64, imm)); break;
+    case O(PSLLDQ): d = ir_vec_imm(b, IR_VBSHL, s, imm); break;
+    case O(PSRLDQ): d = ir_vec_imm(b, IR_VBSHR, s, imm); break;
+    case O(PSLLW): case O(PSLLD): case O(PSLLQ): // by the count in the source's low quadword
+        d = ir_vec(b, IR_VSHLI, op - O(PSLLW) + 1, xmm_value(l, dst), low_part(l, s, 8));
+        break;
+    case O(PSRLW): case O(PSRLD): case O(PSRLQ):
+        d = ir_vec(b, IR_VSHRI, op - O(PSRLW) + 1, xmm_value(l, dst), low_part(l, s, 8));
+        break;
+    case O(PSRAW): case O(PSRAD): d = ir_vec(b, IR_VSARI, op - O(PSRAW) + 1, xmm_value(l, dst), low_part(l, s, 8)); break;
     default: return -1;
     }
     lift_put(l, X86_SLOT_XMM(dst), d);
@@ -506,6 +540,19 @@ static int convert(Lift *l, unsigned op, unsigned desc, unsigned dst, IrValue s,
     return 0;
 }
 
+// XMM register dst (or a 16-byte slot counted as one, X86_SLOT_XMM) op= s, which the helper finds at
+// `src` in the state once stage has put it there: IR operations where they do it, else the helper.
+static void rm_op(Lift *l, unsigned op, unsigned dst, unsigned extra, IrValue s, uint32_t src, unsigned imm) {
+    unsigned desc = op | dst << X86_SSE_DST_SHIFT | extra;
+    int mmx = (extra & X86_SSE_MMX) != 0;
+    if (!mmx && !lanes(l, op, dst, s, imm)) return;
+    stage(l, s, src);
+    // VEX's comparison predicates 8..31 have no fast path
+    int predicate = (extra & X86_SSE_VEX) && imm > 7 && (op == O(CMPSS) || op == O(CMPSD));
+    if (!mmx && ((!predicate && !scalar_float(l, op, desc, dst, s, src, imm)) || !convert(l, op, desc, dst, s, src))) return;
+    call(l, op, dst, extra, src, imm);
+}
+
 // MOVD and MOVQ to a general register or memory (66 0F 7E), PEXTRx and EXTRACTPS (66 0F 3A 14..17),
 // MOVNTI (0F C3), LDMXCSR and STMXCSR (0F AE /2, /3), CRC32 (F2 0F 38 F0, F1). -1: not one of them.
 static int special(Lift *l) {
@@ -598,13 +645,9 @@ int lift_sse(Lift *l) {
         unsigned op = is_reg(l) && e->regop ? e->regop : e->op,
                  extra = w | mmx | (is_reg(l) ? 0 : X86_SSE_MEMORY);
         unsigned reg = mmx ? mmx_reg(l) : xmm_reg(l);
-        unsigned desc = op | reg << X86_SSE_DST_SHIFT | extra;
         uint32_t src;
         IrValue s = operand(l, e->msize, e->flags, &src);
-        if (!mmx && !lanes(l, op, reg, s, imm)) return 0;
-        stage(l, s, src);
-        if (!mmx && (!scalar_float(l, op, desc, reg, s, src, imm) || !convert(l, op, desc, reg, s, src))) return 0;
-        call(l, op, reg, extra, src, imm);
+        rm_op(l, op, reg, extra, s, src, imm);
         return 0;
     }
     case K_STORE: {
@@ -674,7 +717,362 @@ int lift_sse(Lift *l) {
             return 0;
         }
         unsigned rm = mmx ? mmx_rm(l) : xmm_rm(l);
-        call(l, op, rm, mmx, mmx ? X86_SLOT_MM(rm) : X86_SLOT_XMM(rm), imm);
+        if (mmx || lanes(l, op, rm, xmm_value(l, rm), imm)) call(l, op, rm, mmx, mmx ? X86_SLOT_MM(rm) : X86_SLOT_XMM(rm), imm);
+        return 0;
+    }
+    }
+}
+
+// ---- VEX ------------------------------------------------------------------------------------------
+// The VEX forms of the instructions above (AVX, AVX2's 256-bit integer ones, refactor/37-ir.md
+// "AVX"). The destination is ModRM.reg, the first source VEX.vvvv and the second ModRM.rm: a
+// non-destructive form is the legacy one on a copy, the destination first set to vvvv's value (and
+// the second source moved aside to the scratch where it is the destination). A 256-bit form is
+// the 128-bit operation on each lane: the upper ones are the state's slots X86_SLOT_YMMH, which
+// the helper and the IR's fast paths count as XMM registers 22 + r (X86_SSE_REG_YMMH). A VEX form
+// of 128 bits zeroes the destination's upper half; a legacy SSE one keeps it.
+
+enum { VF_PACKED, VF_LIG, VF_L0 }; // both lengths; the length ignored; 128 bits only
+
+static int vex_shape(const Entry *e, unsigned op, int *nds) {
+    *nds = 1;
+    if (e->kind == K_STORE) {
+        if (op == O(MOVSS_REG) || op == O(MOVSD_REG)) return VF_LIG;
+        return e->msize == 16 ? VF_PACKED : VF_L0; // VMOVAPS and the like; VMOVLPS, VMOVHPS, VMOVQ
+    }
+    switch (op) {
+    case O(ADDSS): case O(ADDSD): case O(SUBSS): case O(SUBSD): case O(MULSS): case O(MULSD): case O(DIVSS):
+    case O(DIVSD): case O(MINSS): case O(MINSD): case O(MAXSS): case O(MAXSD): case O(SQRTSS): case O(SQRTSD):
+    case O(RSQRTSS): case O(RCPSS): case O(CMPSS): case O(CMPSD): case O(ROUNDSS): case O(ROUNDSD): case O(CVTSS2SD):
+    case O(CVTSD2SS): case O(CVTSI2SS): case O(CVTSI2SD): case O(MOVSS_REG): case O(MOVSD_REG):
+        return VF_LIG;
+    case O(MOVSS_LOAD): case O(MOVSD_LOAD): case O(CVTSS2SI): case O(CVTTSS2SI): case O(CVTSD2SI): case O(CVTTSD2SI):
+    case O(UCOMISS): case O(COMISS): case O(UCOMISD): case O(COMISD):
+        *nds = 0;
+        return VF_LIG;
+    case O(MOVLO64): case O(MOVHI64): case O(MOVHLPS): case O(INSERTPS): case O(PINSRB): case O(PINSRW): case O(PINSRD):
+    case O(PINSRQ): case O(DPPD): case O(AESENC): case O(AESENCLAST): case O(AESDEC): case O(AESDECLAST): case O(PCLMULQDQ):
+        return VF_L0;
+    case O(MOVD_ZX): case O(MOVQ_ZX): case O(PHMINPOSUW): case O(PCMPESTRM): case O(PCMPESTRI): case O(PCMPISTRM):
+    case O(PCMPISTRI): case O(PEXTRW): case O(AESIMC): case O(AESKEYGENASSIST):
+        *nds = 0;
+        return VF_L0;
+    case O(MOV128): case O(MOVDDUP): case O(MOVSHDUP): case O(MOVSLDUP): case O(SQRTPS): case O(SQRTPD): case O(RSQRTPS):
+    case O(RCPPS): case O(ROUNDPS): case O(ROUNDPD): case O(CVTDQ2PS): case O(CVTPS2DQ): case O(CVTTPS2DQ): case O(CVTPS2PD):
+    case O(CVTDQ2PD): case O(CVTPD2PS): case O(CVTPD2DQ): case O(CVTTPD2DQ): case O(PSHUFD): case O(PSHUFLW): case O(PSHUFHW):
+    case O(PABSB): case O(PABSW): case O(PABSD): case O(PMOVSXBW): case O(PMOVSXBD): case O(PMOVSXBQ): case O(PMOVSXWD):
+    case O(PMOVSXWQ): case O(PMOVSXDQ): case O(PMOVZXBW): case O(PMOVZXBD): case O(PMOVZXBQ): case O(PMOVZXWD):
+    case O(PMOVZXWQ): case O(PMOVZXDQ): case O(PTEST): case O(MOVMSKPS): case O(MOVMSKPD): case O(PMOVMSKB): case O(CVTPH2PS):
+    case O(PERMILPSI): case O(PERMILPDI):
+        *nds = 0;
+        return VF_PACKED;
+    default: return VF_PACKED;
+    }
+}
+
+// The 256-bit forms whose upper lane reads the source's second 8 (or 4, 2) bytes: the source is
+// half as wide as the destination.
+static unsigned half_source(unsigned op) {
+    switch (op) {
+    case O(PMOVSXBW): case O(PMOVSXWD): case O(PMOVSXDQ): case O(PMOVZXBW): case O(PMOVZXWD): case O(PMOVZXDQ):
+    case O(CVTPS2PD): case O(CVTDQ2PD): case O(CVTPH2PS):
+        return 8;
+    case O(PMOVSXBD): case O(PMOVSXWQ): case O(PMOVZXBD): case O(PMOVZXWQ): return 4;
+    case O(PMOVSXBQ): case O(PMOVZXBQ): return 2;
+    default: return 0;
+    }
+}
+static int narrow(unsigned op) { return op == O(CVTPD2PS) || op == O(CVTPD2DQ) || op == O(CVTTPD2DQ); }
+static int by_count(unsigned op) { return op >= O(PSLLW) && op <= O(PSRAD); }
+// The upper lane's imm8 where each lane has its own bits.
+static unsigned high_imm(unsigned op, unsigned imm) {
+    switch (op) {
+    case O(SHUFPD): case O(BLENDPD): case O(PERMILPDI): return imm >> 2;
+    case O(BLENDPS): case O(PBLENDD): return imm >> 4;
+    case O(MPSADBW): return imm >> 3;
+    default: return imm;
+    }
+}
+
+static IrValue zero128(Lift *l) { return ir_conv(l->b, IR_ZEXT, IR_V128, lift_const(l, IR_I64, 0)); }
+static IrValue ymmh_value(Lift *l, unsigned reg) { return lift_get(l, IR_V128, X86_SLOT_YMMH(reg)); }
+static void clear_upper(Lift *l, unsigned reg) { lift_put(l, X86_SLOT_YMMH(reg), zero128(l)); }
+
+// One lane of a VEX operation: dst op= (first source v's value) and s, s at src in the state (a
+// register's slot) or none yet (memory: IR_NONE), `tmp` where to move it.
+void lift_vex_lane(Lift *l, unsigned op, unsigned dst, unsigned v, int nds, IrValue s, uint32_t src, uint32_t tmp,
+                     unsigned extra, unsigned imm) {
+    if (src == IR_NONE || (nds && dst != v && src == X86_SLOT_XMM(dst))) {
+        put_slot(l, tmp, s);
+        src = tmp;
+    }
+    if (nds && dst != v) lift_put(l, X86_SLOT_XMM(dst), xmm_value(l, v));
+    rm_op(l, op, dst, extra | X86_SSE_VEX, s, src, imm);
+}
+
+// A memory operand of 32 bytes, as two v128: the aligned moves fault (#GP) unless it is aligned.
+void lift_load256(Lift *l, const LiftOperand *m, int aligned, IrValue *lo, IrValue *hi) {
+    if (aligned)
+        ir_exit_if(l->b, cmp(l, IR_NE, bin(l, IR_AND, m->addr, K(l, IR_I64, 31)), K(l, IR_I64, 0)), IR_TRAP_GENERAL, 0);
+    *lo = lift_load(l, IR_V128, m->addr, m->flags);
+    *hi = lift_load(l, IR_V128, bin(l, IR_ADD, m->addr, K(l, IR_I64, 16)), m->flags);
+}
+
+// The aligned moves (VMOVAPS, VMOVDQA, VMOVNTPS, VMOVNTDQA, ...): of the VEX forms only they fault
+// on an unaligned operand.
+static int vex_aligned(const Entry *e, unsigned op) { return (e->flags & E_ALIGNED) && (op == O(MOV128) || e->kind == K_STORE); }
+
+static int vex_rm(Lift *l, const Entry *e, unsigned op, int wide, int nds, unsigned imm) {
+    unsigned dst = xmm_reg(l), v = l->d.vvvv & 15, extra = (rex_w(l) ? X86_SSE_W : 0) | (is_reg(l) ? 0 : X86_SSE_MEMORY);
+    int aligned = vex_aligned(e, op);
+    if (!wide) {
+        IrValue s;
+        uint32_t src = IR_NONE;
+        if (is_reg(l)) {
+            src = X86_SLOT_XMM(xmm_rm(l));
+            s = xmm_value(l, xmm_rm(l));
+        } else {
+            LiftOperand m = lift_rm(l, e->msize);
+            s = lift_load(l, lift_type(e->msize), m.addr, e->msize == 16 && aligned ? IR_MEM_ALIGNED | m.flags : m.flags);
+        }
+        lift_vex_lane(l, op, dst, v, nds, s, src, X86_SLOT_XTMP, extra, imm);
+        clear_upper(l, dst);
+        return 0;
+    }
+    unsigned half = half_source(op);
+    IrValue lo, hi;
+    uint32_t src_lo = IR_NONE, src_hi = IR_NONE;
+    if (is_reg(l)) {
+        unsigned rm = xmm_rm(l);
+        lo = xmm_value(l, rm);
+        src_lo = X86_SLOT_XMM(rm);
+        if (half) hi = ir_vec_imm(l->b, IR_VBSHR, lo, half);
+        else if (by_count(op)) hi = lo, src_hi = src_lo;
+        else hi = ymmh_value(l, rm), src_hi = X86_SLOT_YMMH(rm);
+    } else if (half || by_count(op)) {
+        unsigned bytes = by_count(op) ? 16 : 2 * half;
+        LiftOperand m = lift_rm(l, bytes);
+        lo = as_v128(l, lift_load(l, lift_type(bytes), m.addr, m.flags));
+        hi = half ? ir_vec_imm(l->b, IR_VBSHR, lo, half) : lo;
+    } else {
+        LiftOperand m = lift_rm(l, 32);
+        lift_load256(l, &m, aligned, &lo, &hi);
+    }
+    if (narrow(op)) { // 256 bits to the low 128: the upper lane's result through xtmp
+        lift_vex_lane(l, op, dst, v, 0, lo, src_lo, X86_SLOT_XTMP, extra, imm);
+        lift_vex_lane(l, op, X86_SSE_REG_XTMP, v, 0, hi, src_hi, X86_SLOT_SCRATCH, extra | X86_SSE_HIGH, imm);
+        IrValue low = xmm_value(l, dst), up = lift_get(l, IR_V128, X86_SLOT_XTMP);
+        lift_put(l, X86_SLOT_XMM(dst), ir_vec(l->b, IR_VUNPCKL, 3, low, up));
+        clear_upper(l, dst);
+        return 0;
+    }
+    lift_vex_lane(l, op, dst, v, nds, lo, src_lo, X86_SLOT_XTMP, extra, imm);
+    lift_vex_lane(l, op, X86_SSE_REG_YMMH + dst, X86_SSE_REG_YMMH + v, nds, hi, src_hi, X86_SLOT_SCRATCH, extra | X86_SSE_HIGH,
+             high_imm(op, imm));
+    return 0;
+}
+
+// VPTEST, VTESTPS, VTESTPD (map 2, 0E, 0F, 17) of 128 or 256 bits: ZF when the sign bits (all bits
+// for VPTEST) of reg AND r/m are zero, CF when those of r/m AND NOT reg are; AF, OF, PF, SF zero.
+static void vex_test(Lift *l, unsigned opcode, int wide) {
+    unsigned reg = xmm_reg(l);
+    IrValue a[2], s[2];
+    a[0] = xmm_value(l, reg);
+    a[1] = wide ? ymmh_value(l, reg) : IR_NONE;
+    if (is_reg(l)) {
+        s[0] = xmm_value(l, xmm_rm(l));
+        s[1] = wide ? ymmh_value(l, xmm_rm(l)) : IR_NONE;
+    } else if (wide) {
+        LiftOperand m = lift_rm(l, 32);
+        lift_load256(l, &m, 0, &s[0], &s[1]);
+    } else {
+        LiftOperand m = lift_rm(l, 16);
+        s[0] = lift_load(l, IR_V128, m.addr, m.flags);
+    }
+    IrValue signs = opcode == 0x17 ? IR_NONE
+                    : ir_vec(l->b, IR_VSPLAT, opcode == 0x0e ? 2 : 3,
+                             K(l, opcode == 0x0e ? IR_I32 : IR_I64, opcode == 0x0e ? 0x80000000u : UINT64_C(1) << 63), IR_NONE);
+    IrValue and_ = IR_NONE, andn = IR_NONE;
+    for (int i = 0; i < (wide ? 2 : 1); ++i) {
+        IrValue x = bin(l, IR_AND, a[i], s[i]), y = bin(l, IR_ANDN, a[i], s[i]);
+        if (signs != IR_NONE) x = bin(l, IR_AND, x, signs), y = bin(l, IR_AND, y, signs);
+        and_ = and_ == IR_NONE ? x : bin(l, IR_OR, and_, x);
+        andn = andn == IR_NONE ? y : bin(l, IR_OR, andn, y);
+    }
+    // a v128 is zero when its two quadwords are
+    IrValue zf = cmp(l, IR_EQ, bin(l, IR_OR, low_part(l, and_, 8), low_part(l, ir_vec_imm(l->b, IR_VBSHR, and_, 8), 8)), K(l, IR_I64, 0));
+    IrValue cf = cmp(l, IR_EQ, bin(l, IR_OR, low_part(l, andn, 8), low_part(l, ir_vec_imm(l->b, IR_VBSHR, andn, 8), 8)), K(l, IR_I64, 0));
+    IrValue bits = bin(l, IR_OR, sel(l, zf, K(l, IR_I64, 0x40), K(l, IR_I64, 0)), sel(l, cf, K(l, IR_I64, 1), K(l, IR_I64, 0)));
+    lift_set_flags_bits(l, bits);
+}
+
+int lift_sse_vex_test(Lift *l, int wide) {
+    vex_test(l, l->d.opcode, wide);
+    return 0;
+}
+
+// The VEX forms of the instructions of the table, and of special()'s that have one: 0, or -1 when
+// the instruction is not one of them.
+int lift_sse_vex(Lift *l) {
+    const X86Decoded *d = &l->d;
+    int wide = d->vl != 0;
+    unsigned v = d->vvvv & 15;
+    // VMOVD and VMOVQ to r/m, VPEXTRx and VEXTRACTPS, VLDMXCSR and VSTMXCSR: 128 bits, no vvvv
+    if ((d->map == 1 && d->opcode == 0x7e && d->pp == P) || (d->map == 3 && d->opcode >= 0x14 && d->opcode <= 0x17 && d->pp == P) ||
+        (d->map == 1 && d->opcode == 0xae && d->pp == N && !is_reg(l) && ((d->modrm >> 3) & 7) - 2u <= 1)) {
+        if (wide || v) lift_illegal(l);
+        else special(l);
+        return 0;
+    }
+    const Entry *e = find(d);
+    if (!e || (e->flags & E_MMX) || e->op == O(PBLENDVB) || e->op == O(BLENDVPS) || e->op == O(BLENDVPD)) return -1;
+    if (((e->flags & E_MEM_ONLY) && is_reg(l)) || ((e->flags & E_REG_ONLY) && !is_reg(l))) {
+        lift_illegal(l);
+        return 0;
+    }
+    unsigned op = is_reg(l) && e->regop ? e->regop : e->op;
+    if (op == O(PSRLVD) && rex_w(l)) op = O(PSRLVQ);
+    if (op == O(PSLLVD) && rex_w(l)) op = O(PSLLVQ);
+    int nds, shape = vex_shape(e, op, &nds);
+    if (e->kind == K_SHIFT_IMM) nds = 0;
+    // W0 only: VPERMILPS/PD, VCVTPH2PS, VPBLENDD, VPSRAVD
+    int w0 = (e->flags & E_VEX) && op != O(PSRLVD) && op != O(PSRLVQ) && op != O(PSLLVD) && op != O(PSLLVQ);
+    if ((shape == VF_L0 && wide) || (!nds && e->kind != K_SHIFT_IMM && e->kind != K_STORE && v) || (w0 && rex_w(l))) {
+        lift_illegal(l);
+        return 0;
+    }
+    if (shape != VF_PACKED) wide = 0;
+    unsigned imm = e->flags & E_IMM ? imm8(l) : 0;
+    unsigned w = rex_w(l) ? X86_SSE_W : 0;
+    switch (e->kind) {
+    case K_RM:
+        if (e->op == O(MOVDDUP) && wide && !is_reg(l)) { // VMOVDDUP ymm, m256
+            LiftOperand m = lift_rm(l, 32);
+            IrValue lo, hi;
+            lift_load256(l, &m, 0, &lo, &hi);
+            lift_vex_lane(l, op, xmm_reg(l), 0, 0, lo, IR_NONE, X86_SLOT_XTMP, X86_SSE_MEMORY, 0);
+            lift_vex_lane(l, op, X86_SSE_REG_YMMH + xmm_reg(l), 0, 0, hi, IR_NONE, X86_SLOT_SCRATCH, X86_SSE_MEMORY | X86_SSE_HIGH, 0);
+            return 0;
+        }
+        return vex_rm(l, e, op, wide, nds, imm);
+    case K_STORE: {
+        unsigned reg = xmm_reg(l);
+        if (is_reg(l)) { // a move between registers, the other way round
+            unsigned rm = xmm_rm(l);
+            if (op == O(MOVSS_REG) || op == O(MOVSD_REG)) { // VMOVSS xmm1(rm), xmm2(vvvv), xmm3(reg)
+                IrValue s = xmm_value(l, reg);
+                if (rm != v) lift_put(l, X86_SLOT_XMM(rm), xmm_value(l, v));
+                lanes(l, op, rm, s, 0);
+            } else if (op == O(MOVQ_ZX)) {
+                if (v) {
+                    lift_illegal(l);
+                    return 0;
+                }
+                lanes(l, op, rm, xmm_value(l, reg), 0);
+            } else {
+                if (v) {
+                    lift_illegal(l);
+                    return 0;
+                }
+                IrValue hi = wide ? ymmh_value(l, reg) : zero128(l);
+                lift_put(l, X86_SLOT_XMM(rm), xmm_value(l, reg));
+                lift_put(l, X86_SLOT_YMMH(rm), hi);
+                return 0;
+            }
+            clear_upper(l, rm);
+            return 0;
+        }
+        if (v) {
+            lift_illegal(l);
+            return 0;
+        }
+        int aligned = vex_aligned(e, op);
+        if (wide) { // 32 bytes as one store, from the scratch
+            LiftOperand m = lift_rm(l, 32);
+            if (aligned)
+                ir_exit_if(l->b, cmp(l, IR_NE, bin(l, IR_AND, m.addr, K(l, IR_I64, 31)), K(l, IR_I64, 0)), IR_TRAP_GENERAL, 0);
+            ir_put(l->b, X86_SLOT_XTMP, xmm_value(l, reg));
+            ir_put(l->b, X86_SLOT_SCRATCH, ymmh_value(l, reg));
+            lift_forget(l, X86_SLOT_XTMP);
+            lift_forget(l, X86_SLOT_SCRATCH);
+            ir_store_state(l->b, m.addr, X86_SLOT_XTMP, 32, IR_NONE, m.flags);
+            return 0;
+        }
+        LiftOperand m = lift_rm(l, e->msize);
+        IrValue val = e->msize == 16 ? xmm_value(l, reg) : xmm_part(l, reg, e->flags & E_HIGH ? 8 : 0, e->msize);
+        ir_store(l->b, m.addr, val, e->msize == 16 && aligned ? IR_MEM_ALIGNED | m.flags : m.flags);
+        return 0;
+    }
+    case K_GPR_OUT: {
+        unsigned size = (e->flags & E_W_SIZE) && w ? 8 : 4;
+        uint32_t src;
+        IrValue s = operand(l, e->msize, 0, &src), r;
+        stage(l, s, src);
+        if (e->op == O(PMOVMSKB)) {
+            r = ir_vec_imm(l->b, IR_VMOVMSK8, s, 0);
+            if (wide) r = bin(l, IR_OR, r, bin(l, IR_SHL, ir_vec_imm(l->b, IR_VMOVMSK8, ymmh_value(l, xmm_rm(l)), 0), K(l, IR_I32, 16)));
+            r = lift_zext(l, r, IR_I64);
+        } else if (wide) { // VMOVMSKPS, VMOVMSKPD ymm: each lane's, the upper one's above
+            IrValue rl = call(l, e->op, 0, X86_SSE_VEX, src, 0), rh = call(l, e->op, 0, X86_SSE_VEX, X86_SLOT_YMMH(xmm_rm(l)), 0);
+            r = bin(l, IR_OR, rl, bin(l, IR_SHL, rh, K(l, IR_I64, e->op == O(MOVMSKPS) ? 4 : 2)));
+        } else if ((r = to_integer(l, e->op, e->op | w | X86_SSE_VEX, s, src, size)) == IR_NONE) {
+            r = call(l, e->op, 0, w | X86_SSE_VEX, src, imm);
+        }
+        lift_write_reg(l, lift_modrm_reg(l), size, lift_zext(l, r, lift_type(size)));
+        return 0;
+    }
+    case K_GPR_IN: {
+        unsigned size = (e->flags & E_W_SIZE) && w ? 8 : e->msize;
+        if (op == X86_SSE_MOVD_ZX && size == 8) op = X86_SSE_MOVQ_ZX;
+        if (op == X86_SSE_PINSRD && size == 8) op = X86_SSE_PINSRQ;
+        IrValue x;
+        if (is_reg(l)) x = lift_zext(l, lift_read_reg(l, xmm_rm(l), size < 4 ? 4 : size), lift_type(size));
+        else {
+            LiftOperand m = lift_rm(l, size);
+            x = lift_read(l, &m);
+        }
+        unsigned reg = xmm_reg(l);
+        if (nds && reg != v) lift_put(l, X86_SLOT_XMM(reg), xmm_value(l, v));
+        if (lanes(l, op, reg, x, 0)) {
+            put_tmp(l, x);
+            if (from_integer(l, op, op | reg << X86_SSE_DST_SHIFT | w | X86_SSE_VEX, reg, x))
+                call(l, op, reg, w | X86_SSE_VEX, X86_SLOT_XTMP, imm);
+        }
+        clear_upper(l, reg);
+        return 0;
+    }
+    case K_FLAGS: {
+        if (e->op == O(PTEST)) {
+            vex_test(l, 0x17, wide);
+            return 0;
+        }
+        uint32_t src;
+        IrValue s = operand(l, e->msize, 0, &src);
+        stage(l, s, src);
+        if (!scalar_float(l, e->op, e->op | xmm_reg(l) << X86_SSE_DST_SHIFT | X86_SSE_VEX, xmm_reg(l), s, src, 0)) return 0;
+        IrValue r = call(l, e->op, xmm_reg(l), w | X86_SSE_VEX, src, imm);
+        lift_set_flags_bits(l, r);
+        if (e->op == O(PCMPESTRI) || e->op == O(PCMPISTRI))
+            lift_write_reg(l, X86_RCX, 4, ir_conv(l->b, IR_TRUNC, IR_I32, ir_bin(l->b, IR_SHR, r, lift_const(l, IR_I64, 32))));
+        if (e->op == O(PCMPESTRM) || e->op == O(PCMPISTRM)) clear_upper(l, 0);
+        return 0;
+    }
+    default: { // K_SHIFT_IMM: the destination is vvvv
+        static const uint16_t ops[3][8] = {
+            {0, 0, O(PSRLWI), 0, O(PSRAWI), 0, O(PSLLWI), 0},
+            {0, 0, O(PSRLDI), 0, O(PSRADI), 0, O(PSLLDI), 0},
+            {0, 0, O(PSRLQI), O(PSRLDQ), 0, 0, O(PSLLQI), O(PSLLDQ)},
+        };
+        op = ops[l->d.opcode - 0x71][(l->d.modrm >> 3) & 7];
+        if (!op) {
+            lift_illegal(l);
+            return 0;
+        }
+        unsigned rm = xmm_rm(l);
+        if (lanes(l, op, v, xmm_value(l, rm), imm)) call(l, op, v, X86_SSE_VEX, X86_SLOT_XMM(rm), imm);
+        if (!wide) clear_upper(l, v);
+        else if (lanes(l, op, X86_SSE_REG_YMMH + v, ymmh_value(l, rm), imm))
+            call(l, op, X86_SSE_REG_YMMH + v, X86_SSE_VEX | X86_SSE_HIGH, X86_SLOT_YMMH(rm), imm);
         return 0;
     }
     }

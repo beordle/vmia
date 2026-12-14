@@ -40,6 +40,16 @@ typedef struct {
 // host protection `protection`. 0 or a negative Linux errno.
 int linux_memory_copy_in(void *host, uint64_t size, int protection, const MmSource *source, uint64_t offset);
 
+// After a mapping of host file `fd` from its byte `offset` at [host, host + size), with the host
+// protection `protection`: where the guest's pages are larger than the host's (an AArch64 guest's 16
+// KiB on a 4 KiB host), the host pages of the guest page that holds the file's end that lie wholly
+// past it become anonymous zeros. Linux with the guest's pages shows zeros on the rest of that page;
+// the host's mapping would fault there (SIGBUS), in the guest or in the loader that zeroes a bss.
+// Pages wholly past the guest page stay the file's and fault as Linux's do. In a shared mapping
+// those zeros are the process's own, as what Linux shows past a file's end never reaches the file.
+// 0 or a negative errno.
+int linux_memory_zero_tail(void *host, uint64_t size, int protection, int fd, uint64_t offset, uint64_t guest_page);
+
 // An empty space with the guest's pages of `page_size` bytes (GuestAbi.page_size) and the window
 // [low, high), the guest's alone below shared_low, all page aligned, with `lock` (the process's
 // KernelLocks.mm) guarding it.

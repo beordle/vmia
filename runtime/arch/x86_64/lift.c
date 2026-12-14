@@ -10,6 +10,7 @@
 #include "lift_internal.h"
 #include "compat.h"
 #include "insn_isa.h"
+#include "avx.h"
 #include "sse.h"
 #include "x87.h"
 
@@ -775,6 +776,7 @@ const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT] = {
     [X86_HELPER_CPUID] = &cpuid_helper,     [X86_HELPER_RDTSC] = &rdtsc_helper,
     [X86_HELPER_SSE] = &x86_sse_helper,     [X86_HELPER_X87] = &x86_x87_helper,
     [X86_HELPER_X87_STORE] = &x86_x87_store_helper, [X86_HELPER_SSE_EXACT] = &x86_sse_exact_helper,
+    [X86_HELPER_AVX] = &x86_avx_helper,     [X86_HELPER_AVX_SCRATCH] = &x86_avx_scratch_helper,
 };
 
 // ---- One instruction -------------------------------------------------------------------------
@@ -831,7 +833,8 @@ static void lift_insn(Lift *l) {
         return;
     }
     if (d->map != 0) {
-        if (lift_sse(l)) lift_unimplemented(l);
+        if (d->map == 2 && (op == 0xf0 || op == 0xf1) && l->rep != 0xf2) lift_movbe(l);
+        else if (lift_sse(l)) lift_unimplemented(l);
         return;
     }
     if (op < 0x40) {
@@ -1436,12 +1439,29 @@ static void lift_map1(Lift *l) {
             lift_fxsave(l, modrm_op(l));
             return;
         }
-        if (lift_sse(l)) lift_unimplemented(l); // LDMXCSR, STMXCSR; XSAVE and the rest are not lifted
+        if (modrm_op(l) >= 4 && modrm_op(l) <= 6 && !d->has_66 && !l->rep) { // XSAVE, XRSTOR, XSAVEOPT
+            lift_xsave(l, modrm_op(l));
+            return;
+        }
+        if (lift_sse(l)) lift_unimplemented(l); // LDMXCSR, STMXCSR; CLWB and the rest are not lifted
         return;
-    case 0x00: case 0x01: case 0x02: case 0x03: case 0x06: case 0x07: case 0x08: case 0x09: case 0x20: case 0x21:
+    case 0x01:
+        if (d->modrm == 0xd0 && !d->has_66 && !l->rep) { // XGETBV
+            lift_xgetbv(l);
+            return;
+        }
+        lift_general(l); // system instructions; RDTSCP is not lifted
+        return;
+    case 0x00: case 0x02: case 0x03: case 0x06: case 0x07: case 0x08: case 0x09: case 0x20: case 0x21:
     case 0x22: case 0x23: case 0x30: case 0x32: case 0x33: case 0x34: case 0x35:
-        lift_general(l); // system instructions; XGETBV and RDTSCP are not lifted
+        lift_general(l); // system instructions
         return;
+    case 0xf7:
+        if (d->has_66 && !l->rep) { // MASKMOVDQU
+            lift_maskmovdqu(l);
+            return;
+        }
+        break;
     default:
         break;
     }
@@ -1774,7 +1794,7 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
                 GuestIsaAction action = guest_isa_action(l.policy, &req);
                 if (action == GUEST_ISA_FORBID) lift_illegal(&l);
                 else if (l.lock && !lockable(&l)) lift_illegal(&l);
-                else if (ld.has_vex) lift_unimplemented(&l);
+                else if (ld.has_vex) lift_vex(&l);
                 else {
                     l.legacy = action == GUEST_ISA_LEGACY;
                     lift_insn(&l);
@@ -1792,7 +1812,7 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
             GuestIsaAction action = guest_isa_action(l.policy, &req);
             if (action == GUEST_ISA_FORBID) lift_illegal(&l);
             else if (l.lock && !lockable(&l)) lift_illegal(&l);
-            else if (d.has_vex) lift_unimplemented(&l); // AVX and later: not in x86-64-v2
+            else if (d.has_vex) lift_vex(&l); // AVX, AVX2, FMA, F16C, BMI1, BMI2 (lift_avx.c)
             else {
                 l.legacy = action == GUEST_ISA_LEGACY;
                 lift_insn(&l);
@@ -1825,7 +1845,12 @@ enum { CF = X86_FLAG_CF, PF = X86_FLAG_PF, AF = X86_FLAG_AF, ZF = X86_FLAG_ZF, S
 uint32_t x86_lift_undefined_flags(const unsigned char *bytes, const X86Decoded *d) {
     unsigned op = d->opcode, reg = (d->modrm >> 3) & 7u;
     unsigned osz = (d->ext & 8u) ? 8 : d->has_66 ? 2 : 4;
-    if (d->has_vex) return 0;
+    if (d->has_vex) { // BMI1, BMI2
+        if (d->map != 2 || d->pp != X86_PP_NONE) return 0;
+        if (op == 0xf2 || op == 0xf3 || op == 0xf5) return AF | PF; // ANDN; BLSR, BLSMSK, BLSI; BZHI
+        if (op == 0xf7) return AF | SF | PF;                        // BEXTR
+        return 0;
+    }
     if (d->map == 0) {
         if (op < 0x40 && (op & 7) < 6) {
             unsigned a = op >> 3;
@@ -1857,7 +1882,7 @@ uint32_t x86_lift_undefined_flags(const unsigned char *bytes, const X86Decoded *
     if (d->map == 1) {
         if (op == 0xaf) return SF | ZF | AF | PF;
         if (op == 0xa3 || op == 0xab || op == 0xb3 || op == 0xbb || op == 0xba) return OF | SF | AF | PF;
-        if (op == 0xbc || op == 0xbd) return CF | OF | SF | AF | PF; // as BSF and BSR
+        if (op == 0xbc || op == 0xbd) return (d->pp == X86_PP_F3 ? 0 : CF) | OF | SF | AF | PF; // TZCNT, LZCNT; BSF, BSR
         if (op == 0xa4 || op == 0xa5 || op == 0xac || op == 0xad) {
             int known = op == 0xa4 || op == 0xac;
             unsigned count = known ? bytes[d->imm_pos] & (osz == 8 ? 63 : 31) : 2;

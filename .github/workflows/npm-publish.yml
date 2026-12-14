@@ -71,6 +71,8 @@ jobs:
           name: release-wasm
       - name: Require npm with trusted publishing (11.5.1 or later)
         run: |
+          # The single quotes hold JavaScript, whose template literal is its own.
+          # shellcheck disable=SC2016
           node -e '
             const [major, minor, patch] = process.argv[1].split(".").map(Number);
             if (major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)))) {
