@@ -582,13 +582,59 @@ FILE *open_memstream(char **ptr, size_t *sizeloc) {
     errno = ENOSYS;
     return NULL;
 }
+extern char **__environ;
+static char *g_env_ptrs[256];
+
 int setenv(const char *name, const char *value, int overwrite) {
-    (void)name; (void)value; (void)overwrite;
+    if (!name || !*name || strchr(name, '=')) { errno = EINVAL; return -1; }
+    if (!value) value = "";
+    if (!__environ) __environ = g_env_ptrs;
+    size_t nlen = strlen(name);
+    size_t vlen = strlen(value);
+    size_t i = 0;
+    for (; __environ[i]; ++i) {
+        if (strncmp(__environ[i], name, nlen) == 0 && __environ[i][nlen] == '=') {
+            if (!overwrite) return 0;
+            char *entry = (char *)malloc(nlen + 1 + vlen + 1);
+            if (!entry) { errno = ENOMEM; return -1; }
+            memcpy(entry, name, nlen);
+            entry[nlen] = '=';
+            memcpy(entry + nlen + 1, value, vlen + 1);
+            __environ[i] = entry;
+            return 0;
+        }
+    }
+    if (i + 1 >= 256) { errno = ENOMEM; return -1; }
+    char *entry = (char *)malloc(nlen + 1 + vlen + 1);
+    if (!entry) { errno = ENOMEM; return -1; }
+    memcpy(entry, name, nlen);
+    entry[nlen] = '=';
+    memcpy(entry + nlen + 1, value, vlen + 1);
+    __environ[i] = entry;
+    __environ[i + 1] = NULL;
     return 0;
 }
-extern char **__environ;
+int putenv(char *string) {
+    if (!string) { errno = EINVAL; return -1; }
+    char *eq = strchr(string, '=');
+    if (!eq) return unsetenv(string);
+    if (!__environ) __environ = g_env_ptrs;
+    size_t nlen = (size_t)(eq - string);
+    size_t i = 0;
+    for (; __environ[i]; ++i) {
+        if (strncmp(__environ[i], string, nlen) == 0 && __environ[i][nlen] == '=') {
+            __environ[i] = string;
+            return 0;
+        }
+    }
+    if (i + 1 >= 256) { errno = ENOMEM; return -1; }
+    __environ[i] = string;
+    __environ[i + 1] = NULL;
+    return 0;
+}
 int unsetenv(const char *name) {
-    if (!name || !__environ) return 0;
+    if (!name || !*name || strchr(name, '=')) { errno = EINVAL; return -1; }
+    if (!__environ) return 0;
     size_t len = strlen(name);
     for (size_t i = 0; __environ[i]; ++i) {
         if (strncmp(__environ[i], name, len) == 0 && __environ[i][len] == '=') {
@@ -1186,7 +1232,6 @@ int printf(const char *fmt, ...) {
 char **__environ = NULL;
 extern char **environ __attribute__((alias("__environ")));
 static char g_env_buf[4096];
-static char *g_env_ptrs[128];
 
 static void vmia_init_environ(void) {
     size_t count = 0;
@@ -1196,7 +1241,7 @@ static void vmia_init_environ(void) {
         close(fd);
         if (n > 0) {
             g_env_buf[n] = '\0';
-            for (ssize_t i = 0; i < n && count + 1 < 128; ) {
+            for (ssize_t i = 0; i < n && count + 1 < 256; ) {
                 if (g_env_buf[i] != '\0') {
                     g_env_ptrs[count++] = &g_env_buf[i];
                     while (i < n && g_env_buf[i] != '\0') ++i;

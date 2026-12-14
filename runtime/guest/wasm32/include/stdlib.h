@@ -21,6 +21,7 @@ void exit(int status) __attribute__((noreturn));
 char *(getenv)(const char *name);
 int setenv(const char *name, const char *value, int overwrite);
 int unsetenv(const char *name);
+int putenv(char *string);
 int abs(int x);
 int atoi(const char *s);
 double atof(const char *s);
