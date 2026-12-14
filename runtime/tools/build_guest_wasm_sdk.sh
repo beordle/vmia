@@ -189,6 +189,7 @@ cp "$GUEST_DIR/include/sys/wait.h" "$OUT_DIR/include_cxx_override/sys/wait.h"
 cp "$GUEST_DIR/include/sys/utsname.h" "$OUT_DIR/include_cxx_override/sys/utsname.h"
 cp "$GUEST_DIR/include/sys/resource.h" "$OUT_DIR/include_cxx_override/sys/resource.h"
 cp "$GUEST_DIR/include/sys/times.h" "$OUT_DIR/include_cxx_override/sys/times.h"
+cp "$GUEST_DIR/include/sys/mman.h" "$OUT_DIR/include_cxx_override/sys/mman.h"
 cp "$GUEST_DIR/include/signal.h" "$OUT_DIR/include_cxx_override/signal.h"
 sed "s|@SDK_DIR@|$OUT_DIR|g" "$GUEST_DIR/vmia-wasm32.cmake.in" > "$OUT_DIR/vmia-wasm32.cmake"
 

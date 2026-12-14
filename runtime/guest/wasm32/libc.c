@@ -451,6 +451,12 @@ int munmap(void *addr, size_t length) {
     return 0;
 }
 
+void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...) {
+    (void)old_size; (void)flags;
+    void *p = realloc(old_address, new_size);
+    return p ? p : MAP_FAILED;
+}
+
 // ---- Sockets (AF_UNIX / Wayland SCM_RIGHTS) & poll ----------------------------------------------
 typedef struct {
     uint64_t iov_base;
@@ -773,6 +779,23 @@ int pthread_join(uintptr_t tid, void **retval) {
     return 0;
 }
 int pthread_detach(uintptr_t tid) { (void)tid; return 0; }
+int pthread_attr_init(void *a) { if (a) *(int *)a = 0; return 0; }
+int pthread_attr_destroy(void *a) { (void)a; return 0; }
+int pthread_attr_setstacksize(void *a, size_t sz) { (void)a; (void)sz; return 0; }
+int sem_init(void *sem, int pshared, unsigned int value) {
+    (void)pshared;
+    if (sem) *(unsigned int *)sem = value;
+    return 0;
+}
+int sem_destroy(void *sem) { (void)sem; return 0; }
+int sem_wait(void *sem) {
+    if (sem && *(unsigned int *)sem > 0) --(*(unsigned int *)sem);
+    return 0;
+}
+int sem_post(void *sem) {
+    if (sem) ++(*(unsigned int *)sem);
+    return 0;
+}
 int gettimeofday(struct timeval *tv, void *tz) {
     (void)tz;
     if (!tv) return 0;
