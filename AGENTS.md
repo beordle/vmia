@@ -205,14 +205,15 @@ moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress s
 `.github/workflows/ci.yml` runs what `check_build.sh --all-quick` runs on GitHub's hosted runners,
 for every push to main and every pull request, forks' included.
 
-main changes only through GitHub's merge queue (`runtime/refactor/53-merge-queue.md`): push a
-branch, open a pull request into main and enable auto-merge; the queue runs `runtime.yml`'s suites
-(Linux, Go, the Windows runner, migration; it calls `suites.yml`) and `ci.yml` on the candidate
-commit, and main moves only when the required checks (`merge queue`, `linux`) pass. Locally, check A
-and the letters of what you changed are enough before the pull request. The project's runners are
-shared with other projects, and their job-start hook (`.github/runner/guard.sh`, installed by the
-host's administrator) runs only reviewed code: the maintainer's queue candidates, pushes to main, a
-manual run on main and release tags. The macOS jobs run after the commit is on main.
+main changes only through pull requests (`runtime/refactor/53-merge-queue.md`): push a branch of
+this repository, open a pull request into main and enable auto-merge. `runtime.yml` runs its suites
+(Linux, Go, the Windows runner, migration; it calls `suites.yml`) on the pull request's merge with
+main and `ci.yml` runs on GitHub's runners; main moves only when the required checks (`merge queue`,
+`linux`) pass. Locally, check A and the letters of what you changed are enough before the pull
+request. The project's runners are shared with other projects, and their job-start hook
+(`.github/runner/guard.sh`, installed by the host's administrator) runs only reviewed code: the
+maintainer's pull requests from this repository's branches, pushes to main, a manual run on main
+and release tags. The macOS jobs run after the commit is on main.
 `.github/workflows/regression.yml` (the suites on any branch, tag or commit) is refused by that hook.
 
 Underlying scripts (still usable directly when running a single letter or sanitizer):

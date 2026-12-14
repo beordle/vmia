@@ -14,9 +14,12 @@ NPM = "refs/tags/npm/v1.2.3-alpha.1"
 
 class RunnerPolicy(unittest.TestCase):
     def check(self, accept, *, ref=MAIN, kind="push", workflow="release-preflight",
-              repo_id=1494010421, private=False, created=False, deleted=False, **overrides):
+              repo_id=1494010421, private=False, created=False, deleted=False, head_repo=None,
+              base="main", **overrides):
         payload = {"repository": {"id": repo_id, "private": private},
                    "created": created, "deleted": deleted}
+        if head_repo is not None:
+            payload["pull_request"] = {"head": {"repo": {"id": head_repo}}, "base": {"ref": base}}
         with tempfile.TemporaryDirectory() as tmp:
             event = Path(tmp) / "event.json"
             event.write_text(json.dumps(payload), encoding="utf-8-sig")
@@ -43,6 +46,17 @@ class RunnerPolicy(unittest.TestCase):
         self.check(False, deleted=True)
         self.check(False, workflow="unreviewed")
         self.check(False, workflow="npm-publish")
+
+    def test_pull_request(self):
+        merge = "refs/pull/7/merge"
+        self.check(True, ref=merge, kind="pull_request", workflow="runtime", head_repo=1494010421)
+        self.check(False, ref=merge, kind="pull_request", workflow="runtime", head_repo=99)  # a fork
+        self.check(False, ref=merge, kind="pull_request", workflow="runtime")  # no pull request
+        self.check(False, ref=merge, kind="pull_request", workflow="runtime", head_repo=1494010421, base="dev")
+        self.check(False, ref=merge, kind="pull_request", workflow="release", head_repo=1494010421)
+        self.check(False, ref=merge, kind="pull_request_target", workflow="runtime", head_repo=1494010421)
+        self.check(False, ref=merge, kind="pull_request", workflow="runtime", head_repo=1494010421,
+                   GITHUB_TRIGGERING_ACTOR="someone")
 
     def test_merge_group(self):
         queue = "refs/heads/gh-readonly-queue/main/pr-12-" + "0123456789abcdef" * 2 + "01234567"
