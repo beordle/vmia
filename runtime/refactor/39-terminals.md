@@ -163,6 +163,13 @@ WebKit 上找到并修了的（都是我们的）：WebKit 在 IndexedDB 里存�
 - **Worker 只做静态服务**，`/s` 除外（分享的会话，6.7 节，另一个桶）：按扩展名给类型（`application/wasm` 是 `compileStreaming` 要的），
   ETag 和条件请求交给 R2（`onlyIf`），`cache-control: no-cache`（文件名不带内容哈希，每次重新验证，
   没变就是 304），拒绝 `..` 和以点开头的路径。不加 COOP/COEP：页面不需要（6 节开头）。
+- **中继的票据**（40-wisp.md 7.2 节）：`GET /ticket` 给站点默认的 Wisp 中继签一张 120 秒的票据
+  （`handleTicket`，`serve.mjs` 用同一个函数，`--ticket-secret-file`），密钥是 Worker 的 secret
+  `WISP_TICKET_SECRET`，和中继的同值（`runtime/embed/wisp/cloudflare/set_ticket_secret.sh` 一次放进两个
+  Worker），每个客户端每分钟 30 张（限流绑定 `TICKETS`）。页面构建时 `build_web.sh --wisp
+  wss://proxy.wisp.me/ --wisp-ticket /ticket` 把两者写进 `site.json`。检查 H：Node 中继只收票据，
+  `serve.mjs --site-json` 让页面默认用它，shell 里 `wget` 经它取到本机 HTTP 服务器的回答；同一个中继
+  用 `?wisp=` 给（没有票据）时 `wget` 失败、中继记下拒绝（只在 Chromium 里）。
 - **同步，不是追加**：第一版逐个文件 `wrangler r2 object put`，每个文件 3 秒多，而且旧文件留在桶里；
   一次把构建目录下一个子目录的 `.build`（编译产物）也传了上去，公开可读。现在桶里只有这次构建的文件，
   没变的不传（AOT 模块的名字是内容哈希，换翻译器才会重传）。
@@ -266,5 +273,5 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 | `footer` | `EOF - 256` | 固定 256 B | `<!-- VMIAHTML1 {"v":1,...} -->` JSON 偏移与 SHA-256 目录 |
 
 - 槽位之间用合法 HTML 注释（`<!-- ... -->`）占位填充；`--patch-rootfs FILE.html NEW.pack` 在 `0x00200000` 原地替换 `rootfs`，前 2 MiB（`shell` + `wasm`）字节级不变。
-- `file://` 下浏览器发出的 WebSocket `Origin` 为 `null`；`runtime/embed/wisp/cloudflare/wrangler.jsonc` 默认 `ALLOWED_ORIGINS` 为 `https://wisp.me,null`，离线双击的 HTML 可直连 `wss://proxy.wisp.me/` 出网。
+- `file://` 下浏览器发出的 WebSocket `Origin` 为 `null`，也没有网站可以签发中继的票据（40-wisp.md 7.2 节）。2026-12-14 起公开的中继 `wss://proxy.wisp.me/` 只收票据和运营者的 token，`ALLOWED_ORIGINS` 里也不再有 `null`：离线双击的 HTML **没有默认的中继**，guest 没有网络，除非 `--wisp` 给它一个自己的中继（例如带 `?token=` 的 Node 中继）。
 - 回归测试：`tests/web/test_single_html.sh`（H1 固定偏移与 `--patch-rootfs`、H2 离线厚包 Chrome `file://` 启动、H3 2.0 MiB 轻壳 `file://` + 远程 CORS `--rootfs-url`、H4 页面内 Snapshot → Load `.snap` 闭环）。未验项：iOS 文件 App 无法以 Safari 打开本地 `.html`（需走 HTTPS 链接或 iOS App `WKWebView`）；桌面 Safari 实机已手动确认可打开，自动化测试目前跑在 headless Chrome。

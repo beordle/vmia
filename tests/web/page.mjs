@@ -7,6 +7,10 @@
 // `?aot=off`. Playwright drives the page; it is the machine's, not a dependency of vmia's
 // (PLAYWRIGHT names its package directory). VMIA_TEST_ROOTFS gives the workload's native answer.
 //
+// The guest's network through a Wisp relay (refactor/40-wisp.md): a relay named with ?wisp= and its
+// token; the site's own relay by default (site.json), admitted by a ticket from the site's /ticket
+// (section 7.2); and that relay named with ?wisp=, without a ticket, refused (chromium only).
+//
 //   node tests/web/page.mjs PLAYWRIGHT_DIR SITE_DIR OUT_DIR [VMIA]
 //
 // Push Back (refactor/11-snapshot.md, "浏览器页面推回"): the page's shell, on its terminal and with
@@ -759,6 +763,7 @@ async function shellCases(browser, url, mode) {
 }
 
 const servers = [];
+let ticketRelay;
 const engines = (process.env.ENGINES || 'chromium,firefox,webkit').split(',').filter(Boolean);
 try {
   // Cross-origin isolated, as serve.mjs serves it by default; and without COOP and COEP.
@@ -766,6 +771,17 @@ try {
   servers.push(isolated.child);
   const plain = await startServer(['--no-isolation']);
   servers.push(plain.child);
+  // The site's own relay, admitted by tickets (refactor/40-wisp.md, section 7.2): a Node relay that
+  // takes nothing but a ticket minted with its secret, and the page served with a site.json naming
+  // it and /ticket (serve.mjs mints them as the Worker does).
+  const secretFile = join(out, 'ticket-secret'), siteFile = join(out, 'site-ticketed.json');
+  writeFileSync(secretFile, createHash('sha256').update(`check H ${Date.now()}`).digest('base64'));
+  const relayLog = [];
+  ticketRelay = await startRelay({port: 0, ticketSecret: readFileSync(secretFile, 'utf8'), allow: ['127.0.0.1'],
+                                        map: {'web.test': '127.0.0.1'}, log: text => relayLog.push(text)});
+  writeFileSync(siteFile, JSON.stringify({wisp: ticketRelay.url, ticket: '/ticket'}));
+  const ticketed = await startServer(['--no-isolation', '--ticket-secret-file', secretFile, '--site-json', siteFile]);
+  servers.push(ticketed.child);
   for (engine of engines) {
     const type = playwright[engine];
     if (!type || !existsSync(type.executablePath())) {
@@ -797,6 +813,27 @@ try {
         await third.context.close();
       }
       await relay.close();
+
+      // The site's relay by default, with a ticket from /ticket; and the same relay named with
+      // ?wisp= (no ticket, no token): refused, the guest has no network.
+      const fakeIp = `?dns=${encodeURIComponent('localhost answer:127.0.0.1,::1; fake-ip')}`;
+      const fourth = await openShell(browser, ticketed.url + fakeIp, 'wisp ticket');
+      if (fourth) {
+        await expectOutput(fourth.page, 'wisp: the site\'s relay with a ticket', `wget -q -O- http://web.test:${web.address().port}/ticketed`,
+                           'hello from /ticketed');
+        await fourth.context.close();
+      }
+      if (engine === 'chromium') {
+        const refusedBefore = relayLog.filter(line => /refused/.test(line)).length;
+        const fifth = await openShell(browser, `${plain.url}${fakeIp}&wisp=${encodeURIComponent(ticketRelay.url)}`, 'wisp no ticket');
+        if (fifth) {
+          const said = await run(fifth.page, `wget -q -O- http://web.test:${web.address().port}/nope 2>&1; echo "status $?"`);
+          if (/status 1/.test(said) && relayLog.filter(line => /refused/.test(line)).length > refusedBefore)
+            ok('wisp: the relay refuses a page without a ticket');
+          else failed('wisp: the relay refuses a page without a ticket', JSON.stringify(said));
+          await fifth.context.close();
+        }
+      }
       web.close();
 
       // The code made ahead of time, not isolated: nothing of it needs SharedArrayBuffer.
@@ -819,5 +856,6 @@ try {
   failed('page', error.stack);
 } finally {
   for (const child of servers) child.kill();
+  await ticketRelay?.close();
 }
 process.exit(failures ? 1 : 0);

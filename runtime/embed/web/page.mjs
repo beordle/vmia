@@ -478,9 +478,12 @@ function fromWorker({data}) {
 // site.json names when the page was built with one (tools/build_web.sh --wisp), or ?wisp=wss://RELAY/
 // in its place; ?wisp=off: none. Without either the guest has no network. Only ws: and wss: URLs
 // are taken. ?dns=RULES is the shell's --dns (core/net/dns.h), in place of the relay's default.
+// The site's own relay takes a ticket the site mints (site.json's ticket, /ticket; 40-wisp.md 7.2):
+// the worker's Wisp client fetches one for each WebSocket. Another relay (?wisp=) gets none.
 const site = await fetch('site.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() : {})).catch(() => ({}));
 const wisp = query.has('wisp') ? query.get('wisp') : site.wisp;
 const relay = typeof wisp === 'string' && /^wss?:\/\/[^\s]+$/i.test(wisp) ? wisp : undefined;
+const ticket = relay && relay === site.wisp && typeof site.ticket === 'string' ? new URL(site.ticket, location.href).href : undefined;
 const dns = query.get('dns') || undefined;
 say('Loading vmia.wasm and the root file system…');
 if (lastVisit && !lastVisit.ended && lastVisit.steps?.length > 1) {
@@ -505,7 +508,7 @@ if (pushBackBtn) {
   });
 }
 
-const settings = {isolated: self.crossOriginIsolated, wisp: relay, dns, aot: query.get('aot'), rootSource: packUrl,
+const settings = {isolated: self.crossOriginIsolated, wisp: relay, ticket, dns, aot: query.get('aot'), rootSource: packUrl,
                   preload: query.get('preload'), translate: query.get('translate'),
                   restore: restoreUrl, postcopy: postcopyUrl, lazyRoot: query.get('lazy-root')};
 if (gui) startDesktop();

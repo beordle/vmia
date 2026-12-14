@@ -1,4 +1,6 @@
 // The page's Worker (site.mjs). deploy.sh uploads the files into the bucket and names the domain.
+// A secret, not in this file: WISP_TICKET_SECRET, the key of the Wisp relay's tickets (/ticket), the
+// same value as the relay's (runtime/embed/wisp/cloudflare/set_ticket_secret.sh puts one in both).
 {
   "name": "vmia-web",
   "main": "site.mjs",
@@ -9,5 +11,9 @@
     { "binding": "SNAPSHOTS", "bucket_name": "vmia-snapshots" }
   ],
   // At most 10 uploads a minute from one address (snapshots.mjs LIMITS.perMinute).
-  "ratelimits": [ { "name": "UPLOADS", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } } ]
+  "ratelimits": [
+    { "name": "UPLOADS", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } },
+    // At most 30 relay tickets a minute for one client (/ticket; refactor/40-wisp.md, section 7.3).
+    { "name": "TICKETS", "namespace_id": "1003", "simple": { "limit": 30, "period": 60 } }
+  ]
 }

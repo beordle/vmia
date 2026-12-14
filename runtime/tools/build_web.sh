@@ -7,12 +7,16 @@
 # beside it rootfs.aot and rootfs.aot.d/, the code made ahead of time of it for this vmia.wasm
 # (tools/aot_wasm_image.sh; refactor/39-aot.md, sections 7 and 10).
 #
-#   sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/] [--single-file OUT.html] ROOTFS OUT_DIR
+#   sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/ [--wisp-ticket PATH]]
+#       [--single-file OUT.html] ROOTFS OUT_DIR
 #
 # --sdk DIR takes a prebuilt @vmia/runtime installation, skipping Zig and offline AOT.
 # Single-file HTML needs the source build.
 # --wisp names the site's default relay (site.json): the page's guest has a network without
-# ?wisp=, and ?wisp=off turns it off. Without --wisp there is no site.json and no default.
+# ?wisp=, and ?wisp=off turns it off. Without --wisp there is no default. --wisp-ticket names where
+# the site mints the relay's tickets (the page's Worker: /ticket; refactor/40-wisp.md, section 7.2):
+# the page then fetches one for each WebSocket to the default relay. site.json holds what the page
+# takes from the site (refactor/39-terminals.md, section 6).
 #
 # Needs zig (ZIG) and python3; for the code made ahead of time Node (NODE, default: node on PATH)
 # and a C compiler (CC), without which it says so and the page interprets everything (about a
@@ -23,6 +27,7 @@ set -eu
 
 sdk=
 relay=
+ticket=
 single_file=
 while [ "$#" -gt 0 ]; do
     case "${1:-}" in
@@ -34,6 +39,11 @@ while [ "$#" -gt 0 ]; do
                 ws://*|wss://*) ;;
                 *) printf 'build_web: --wisp takes a ws:// or wss:// URL, not %s\n' "$relay" >&2; exit 2 ;;
             esac
+            ;;
+        --wisp-ticket)
+            [ "$#" -ge 2 ] || { printf '%s\n' 'build_web: --wisp-ticket requires a path' >&2; exit 2; }
+            ticket=$2
+            shift 2
             ;;
         --sdk)
             [ -n "${2:-}" ] || { echo 'build_web: --sdk requires an installed SDK directory' >&2; exit 2; }
@@ -49,7 +59,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 if [ "$#" -ne 2 ]; then
-    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/] [--single-file OUT.html] ROOTFS OUT_DIR' >&2
+    printf '%s\n' 'usage: sh runtime/tools/build_web.sh [--sdk DIR] [--wisp wss://RELAY/ [--wisp-ticket PATH]] [--single-file OUT.html] ROOTFS OUT_DIR' >&2
+    exit 2
+fi
+if [ -n "$ticket" ] && [ -z "$relay" ]; then
+    printf '%s\n' 'build_web: --wisp-ticket needs --wisp' >&2
     exit 2
 fi
 rootfs=$1
@@ -98,11 +112,11 @@ cp "$runtime/embed/web/index.html" "$runtime/embed/web/mini_desktop.html" "$runt
 # The one-line installers of the native vmia (refactor/51-release.md): the page's site serves them
 # (curl -fsSL https://play.wisp.me/install.sh | sh); they download from GitHub Releases.
 cp "$runtime/../install.sh" "$runtime/../install.ps1" "$out/"
-if [ -n "$relay" ]; then
-    python3 -c 'import json, sys; print(json.dumps({"wisp": sys.argv[1]}))' "$relay" >"$out/site.json"
-else
-    rm -f "$out/site.json"
-fi
+# What the page takes from the site (page.mjs): each key only when it has a value.
+python3 -c 'import json, sys
+pairs = zip(sys.argv[1::2], sys.argv[2::2])
+print(json.dumps({key: value for key, value in pairs if value}, indent=1))' \
+    wisp "$relay" ticket "$ticket" >"$out/site.json"
 mkdir -p "$out/probe"
 cp "$runtime/embed/web/probe/index.html" "$runtime/embed/web/probe/probe.mjs" "$runtime/embed/web/probe/worker.mjs" \
     "$out/probe/"
