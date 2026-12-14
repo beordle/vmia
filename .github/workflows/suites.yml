@@ -2,8 +2,9 @@ name: suites
 
 # The check suites of the project's own runners, one definition for every caller: runtime.yml runs
 # them all on each push to main; regression.yml runs the ones a maintainer picks, on any branch,
-# tag or commit. The caller decides who may run them (both admit the repository's maintainer
-# only): the runners are the project's machines and run the checked-out code as it is.
+# tag or commit. The application matrix (apps) runs only when asked for. The caller decides who
+# may run them (both admit the repository's maintainer only): the runners are the project's
+# machines and run the checked-out code as it is.
 on:
   workflow_call:
     inputs:
@@ -29,6 +30,10 @@ on:
         default: false
       go:
         description: Go preemption and stress (moon vmia:ci-go), on Linux and on macOS where there is one
+        type: boolean
+        default: false
+      apps:
+        description: The application matrix (check T, tests/apps), against the committed references
         type: boolean
         default: false
 
@@ -302,6 +307,52 @@ jobs:
           chmod +x "$a/linux/vmia"
           python3 tests/migrate/across.py restore linux "$a/linux/vmia" "$a/counter.pack" "$a/snaps" windows
           python3 tests/migrate/across.py restore wasm "$a/wasm/vmia.wasm" "$a/counter.pack" "$a/snaps" windows
+
+  apps:
+    if: inputs.apps
+    # The application matrix (tests/apps/README.md): real Alpine applications under the Linux worker,
+    # their answers compared with the references made natively (tests/apps/reference/). Minutes
+    # warm, but a hung workload holds it up to its time limit and it needs the network: on demand only. Unprivileged: the rootfs is built by apk under the worker, from
+    # tests/apps/packages.lock, and kept in the runner's tool cache between runs.
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-moon-zig
+        with:
+          node: 'false'
+      - name: Run check_build.sh --only T
+        run: |
+          set -o pipefail  # check_build.sh's status, not tee's
+          export APPS_CACHE="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/vmia/apps"
+          status=0
+          sh runtime/tools/check_build.sh --only T "$RUNNER_TEMP/check" 2>&1 | tee "$RUNNER_TEMP/check.log" ||
+              status=$?
+          { if [ -f "$RUNNER_TEMP/check/T/matrix.md" ]; then cat "$RUNNER_TEMP/check/T/matrix.md"; fi
+            echo '```'; grep -E '^(check T:|    |  apps: )' "$RUNNER_TEMP/check.log" || :; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      # The results, the matrix and every run's log (each workload's own output), past what cannot
+      # be read.
+      - name: Gather results
+        if: ${{ !cancelled() }}
+        run: |
+          dest="$RUNNER_TEMP/apps-results"
+          mkdir -p "$dest/logs"
+          cp "$RUNNER_TEMP/check.log" "$RUNNER_TEMP/check/T.log" "$RUNNER_TEMP/check/T/results.json" \
+              "$RUNNER_TEMP/check/T/matrix.md" "$dest/" 2>/dev/null || :
+          find "$RUNNER_TEMP/check/T/logs" -type f -name '*.log' -size -8M -exec cp {} "$dest/logs/" \; 2>/dev/null || :
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: apps-matrix
+          path: ${{ runner.temp }}/apps-results
+          if-no-files-found: ignore
+          retention-days: 30
+          overwrite: true
 
   go:
     if: inputs.go
