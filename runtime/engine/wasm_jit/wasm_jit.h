@@ -179,6 +179,10 @@ int32_t wasm_jit_module_find_export_func(const WasmJitModule *mod, const char *n
 // Compiles all defined functions in `mod` into AArch64 machine code at `code_buf[0..cap_words)`.
 // Caller is responsible for W^X / icache flush before executing. Returns 0 or -1 on error/overflow.
 int wasm_jit_compile_a64(const WasmJitModule *mod, uint32_t *code_buf, size_t cap_words, WasmJitCompiled *out);
+
+// Compiles all defined functions in `mod` into x86-64 (System V AMD64 ABI) machine code at
+// `code_buf[0..cap_bytes)`. Returns 0 or -1 on error/overflow.
+int wasm_jit_compile_x64(const WasmJitModule *mod, uint8_t *code_buf, size_t cap_bytes, WasmJitCompiled *out);
 void wasm_jit_compiled_destroy(WasmJitCompiled *comp);
 
 // Initializes a runnable instance (allocates linear memory, globals, table, operand stack,
