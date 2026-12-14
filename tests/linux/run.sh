@@ -863,6 +863,16 @@ expect_line "shadow-jit-dual" stdout 'ok dual 5000'
 expect "shadow-jit-grow" 0 timeout 120 $run --debug shadow-stats --root / "$out/jit" grow
 expect_line "shadow-jit-grow" stdout 'ok grow 200000'
 expect_line "shadow-jit-grow" stderr '.* bucket_bytes=2097152 .*'
+# Code rewritten in many pages while other threads split and merge the guest's memory regions:
+# what a write fault drops reads the memory map only with the memory's lock, never while a change
+# rebuilds it (each run of 100000 rewrites killed the host process with SIGSEGV before). By default
+# each write makes its page writable again (the worker cannot replay stores in its cage); without
+# the system call filter the engine replays them instead (host/linux/shadow_x86_64.c, write_guest).
+expect "shadow-jit-remap" 0 timeout 120 $run --root / "$out/jit" remap
+expect_line "shadow-jit-remap" stdout 'ok remap 100000'
+expect "shadow-jit-remap-replay" 0 timeout 120 $run --debug no-seccomp --debug shadow-stats --root / "$out/jit" remap
+expect_line "shadow-jit-remap-replay" stdout 'ok remap 100000'
+expect_line "shadow-jit-remap-replay" stderr '.* watch_replays=[1-9][0-9]* .*'
 
 # Direct calls whose callee returns elsewhere, leaves by longjmp, faults, is interrupted by
 # signals, is rewritten, unmapped or made non-executable, and calls itself 100000 deep

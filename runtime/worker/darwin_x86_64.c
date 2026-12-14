@@ -144,6 +144,11 @@ static void unlock_memory(void *context) {
     if (!holds_memory()) kernel_rwlock_read_unlock(&darwin_guest_process()->locks.mm);
 }
 
+static int try_lock_memory(void *context) {
+    (void)context;
+    return holds_memory() || kernel_rwlock_try_read_lock(&darwin_guest_process()->locks.mm);
+}
+
 // Ends the process as killed by Linux signal `signal`.
 static _Noreturn void terminate_by_signal(int signal) {
     darwin_guest_process()->host->proc->default_action(signal);
@@ -186,7 +191,8 @@ static void deliver_signal(X86ThreadState *state, const X86ShadowSignal *event) 
 }
 
 static const DarwinX86ShadowHost shadow_host = {
-    .safe_point = deliver_signal, .lock_memory = lock_memory, .unlock_memory = unlock_memory};
+    .safe_point = deliver_signal, .lock_memory = lock_memory, .unlock_memory = unlock_memory,
+    .try_lock_memory = try_lock_memory};
 
 // DarwinSignalEngine.interrupt: the thread stops at its next safe point for the signals it can
 // take now, and a snapshot's freeze (kernel_signal_freeze), even in a loop that makes no system

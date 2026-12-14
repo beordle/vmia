@@ -230,6 +230,9 @@ struct X86ShadowSpace {
     uint64_t reset_epoch; // the last epoch whose code all went with its banks (reset_all_locked)
     // The guest region exec_region found last, where it looks first (guest_memory_region_near).
     size_t last_region;
+    // Set while a write fault holds the engine's lock without the memory's (memory_now): the
+    // guest's memory map, which another thread may be changing, is not read (forget_block).
+    int map_unlocked;
     int recycling;
     // Threads diverted toward a safe point that have not got there (X86ThreadState.diverted):
     // while there are any, the engine links nothing, so that a thread's way out stays unlinked.

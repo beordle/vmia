@@ -8,6 +8,8 @@ Linux worker 是 `KERNEL_LOCKS_FINE`（`core/event/kernel_lock.h`）：`mm`、`f
 
 引擎也用 `mm`：`x86_shadow_lock` 先拿 `mm` 读侧（宿主钩子 `lock_memory`），再拿引擎自己的互斥锁，每次查找落空进引擎都这样。
 
+**写故障与内存映射。** 写监视页的故障（`x86_shadow_write_fault`）在宿主信号处理函数里作废代码，作废时 `forget_block` 要读 guest 的内存映射（`exec_region`）留下块的原字节。它原先只拿引擎锁、不拿 `mm`。映射是数组时，与同时改映射的线程赛跑多半无害；映射改成节点会被释放的 AVL 树之后（`core/mm/gap_tree.c`，34a41102），这次读取会走进正被改写的树，宿主进程死于 `SIGSEGV`（`node.npm`：V8 一边写代码页一边有线程 `mmap`/`mprotect`；`tests/linux/jit.c` 的 `remap`，修前每次运行都死）。故障里不能等 `mm`：退出共享的线程持写锁等"在跑"的线程（`wait_for_threads_locked`），而故障的线程正算在跑（`27-shared-translations.md`，转向的约定）。现在写故障先用 `X86ShadowHost.try_lock_memory` 试取读侧（Linux：`linux_memory_try_read_lock`；线程已持有地址空间时不取），再拿引擎锁；取不到时置 `X86ShadowSpace.map_unlocked`，`forget_block` 就不读映射、不留原字节。代价只在那一刻有线程改映射时才有：之后在该块里出故障的线程按 guest 当时的字节重新翻译定位指令（`block_holding_locked`），与没有原字节的忘掉的块一样。没有 `try_lock_memory` 的宿主（只有 `lock_memory`）同样不读。AArch64 引擎的写故障本来就在宿主锁（`mm` 读侧加引擎锁）下，不变。
+
 ## 怎么量的
 
 只在本容器（4 核、共享、负载 3 到 4，没有硬件计数器）上量。工具：`perf stat`（上下文切换、`syscalls:sys_enter_futex`）；`perf record -e syscalls:sys_enter_futex --call-graph dwarf` 把每次宿主 futex 归到调用者；`perf probe` 在 `linux_x86_64_syscall` 上数 guest 系统调用；`sched:sched_switch` 加调用栈算各处的离开 CPU 时间；`cpu-clock` 采样。另做了一个只用于测量、不提交的插桩构建：`kernel_lock_acquire`、`kernel_block_end` 和引擎的 `linux_memory_read_lock` 记录每次拿锁的等待时间（超过 2 µs 算一次等待），MM_WRITE 记录持有时间，按 guest 系统调用号汇总。墙钟时间在这台机器上单次波动 ±15% 到 ±40%，所以结论以计数为准。

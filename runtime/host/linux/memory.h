@@ -67,6 +67,8 @@ extern const MmHost linux_window_host;
 // called while holding it.
 void linux_memory_read_lock(LinuxAddressSpace *space);
 void linux_memory_read_unlock(LinuxAddressSpace *space);
+// The read side if it can be had at once: nonzero when taken.
+int linux_memory_try_read_lock(LinuxAddressSpace *space);
 
 // mmap(2) with the Linux x86-64 argument layout. `source` is the file behind args[4] for a file
 // mapping (its host descriptor and the guest's open file), or NULL.

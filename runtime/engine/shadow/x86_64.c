@@ -1064,9 +1064,13 @@ static void forget_block(X86ShadowSpace *engine, X86Block *b) {
     }
     // A thread may still run it, and fault there (find_instruction): its bytes as they are now,
     // which the change that forgets it has yet to change.
+    // Not in a write fault that could not have the memory's lock at once (memory_now): the memory
+    // map is not to be read then, and the block is translated again from the bytes the guest has
+    // when a thread faults in it (block_holding_locked).
     size_t avail;
     unsigned permissions;
-    if (!b->source && exec_region(engine, b->guest_rip, &avail, &permissions) && avail >= b->guest_bytes) {
+    if (!b->source && !engine->map_unlocked && exec_region(engine, b->guest_rip, &avail, &permissions) &&
+        avail >= b->guest_bytes) {
         b->source = malloc(b->guest_bytes);
         if (b->source) guest_memory_read(engine->host.memory, block_start(b), b->source, b->guest_bytes);
     }
@@ -3909,6 +3913,28 @@ static int writes_running_block_locked(X86ShadowSpace *engine, uintptr_t pc, uin
     return b && address - block_start(b) < b->guest_bytes;
 }
 
+// A write fault comes in a host signal handler, on a thread that may run translated code of an
+// epoch another thread waits out with the memory locked for writing (share_changed_locked,
+// wait_for_threads_locked): it must not wait for the memory's lock, yet what a write drops reads
+// the memory map (forget_block), which a change of the address space edits meanwhile (a tree of
+// regions whose nodes it frees: core/mm/gap_tree.h). So the fault takes the memory's read side if
+// it can at once, or the thread holds the address space already (the host's try_lock_memory), and
+// otherwise drops the code without reading the map (X86ShadowSpace.map_unlocked). 1: taken, to be
+// let go with memory_done. With the engine's lock taken after it.
+static int memory_now(X86ShadowSpace *engine) {
+    int taken = engine->host.try_lock_memory ? engine->host.try_lock_memory(engine->host.context) != 0
+                                             : !engine->host.lock_memory;
+    lock_engine(engine);
+    engine->map_unlocked = !taken;
+    return taken;
+}
+
+static void memory_done(X86ShadowSpace *engine, int taken) {
+    engine->map_unlocked = 0;
+    kernel_mutex_unlock(&engine->lock);
+    if (taken && engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
+}
+
 // The store at regs->rip wrote the code of its own block (writes_running_block_locked): its page is
 // released, and with it its code, and the thread starts the store's instruction again from its
 // first byte, as a fault there would (find_instruction), in a block of that instruction alone
@@ -3920,7 +3946,7 @@ static int restart_after_write(X86ShadowSpace *engine, X86ThreadState *state, ui
     load_host_registers(state, regs);
     uint64_t rip;
     if (!find_instruction(engine, state, pc, 0, &rip)) return 0;
-    lock_engine(engine);
+    int memory = memory_now(engine);
     ShadowWatchResult result = shadow_watch_fault(&engine->watch, address, NULL);
     // A guest whose code writes the rest of the block it runs in: on a checked page the write would
     // be seen only on the block's next entry, so none is checked from now on.
@@ -3930,7 +3956,7 @@ static int restart_after_write(X86ShadowSpace *engine, X86ThreadState *state, ui
             fprintf(stderr, "vmia-x86-shadow: code writes the block it runs in (guest RIP %#llx): pages are "
                             "watched, not checked, from now on\n", (unsigned long long)rip);
     }
-    kernel_mutex_unlock(&engine->lock);
+    memory_done(engine, memory);
     if (result != SHADOW_WATCH_RETRY) return 0;
     regs->rflags &= ~(uint64_t)RFLAGS_TF;
     state->stepping = 0;
@@ -3944,18 +3970,18 @@ static int restart_after_write(X86ShadowSpace *engine, X86ThreadState *state, ui
 
 int x86_shadow_write_fault(X86ShadowSpace *engine, X86ThreadState *state, uint64_t address, GuestContext *regs,
                            const unsigned char (*xmm)[16]) {
-    lock_engine(engine);
+    int memory = memory_now(engine);
     if (state && regs && engine->host.safe_point && in_bank(engine, regs->rip) &&
         writes_running_block_locked(engine, regs->rip, address)) {
-        kernel_mutex_unlock(&engine->lock);
+        memory_done(engine, memory);
         if (restart_after_write(engine, state, address, regs)) return X86_WRITE_REPLAYED;
-        lock_engine(engine);
+        memory = memory_now(engine);
     }
     ArchStore store;
     int decoded = regs && engine->host.write_guest && !decode_store(engine, regs, xmm, &store);
     ShadowWatchResult result = shadow_watch_fault(&engine->watch, address, decoded ? &store : NULL);
     if (result == SHADOW_WATCH_REPLAYED) regs->rip += store.length;
-    kernel_mutex_unlock(&engine->lock);
+    memory_done(engine, memory);
     return result == SHADOW_WATCH_REPLAYED ? X86_WRITE_REPLAYED : result == SHADOW_WATCH_RETRY ? X86_WRITE_RETRY : 0;
 }
 

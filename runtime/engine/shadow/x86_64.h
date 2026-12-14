@@ -240,9 +240,10 @@ typedef struct {
     void (*lock_memory)(void *context);
     void (*unlock_memory)(void *context);
     // lock_memory if it can be had at once: nonzero when taken (unlock_memory lets go of it), 0
-    // when it is not. Optional, with pause_thread: the diverter (x86_shadow_divert_threads) never
+    // when it is not. Optional: the diverter (x86_shadow_divert_threads, with pause_thread) never
     // waits for the memory's lock, which the thread it works for may hold, or wait for behind a
-    // thread that does.
+    // thread that does; nor does a write fault (x86_shadow_write_fault), which without it drops
+    // code without reading the guest's memory map.
     int (*try_lock_memory)(void *context);
     // A fault the guest has no handler for: the process dies of it. Does not return.
     void (*fault)(void *context, uint64_t guest_rip, X86ShadowFault fault);
@@ -362,7 +363,8 @@ void x86_shadow_reset_with_polling(X86ShadowSpace *engine, int enabled);
 // it in the block it runs is started again by itself in the thread `state` (NULL: the host cannot
 // say), and the code after it translated anew (X86_WRITE_REPLAYED, with regs leading there), as the
 // CPU runs the bytes the store leaves. 0: the fault is not the engine's.
-// Takes the engine's lock: a host signal handler, not async-signal-safe beyond that.
+// Takes the engine's lock, and the memory's (lock_memory) only if it can at once (try_lock_memory):
+// a host signal handler, not async-signal-safe beyond that.
 enum { X86_WRITE_RETRY = 1, X86_WRITE_REPLAYED = 2 };
 int x86_shadow_write_fault(X86ShadowSpace *engine, X86ThreadState *state, uint64_t address, GuestContext *regs,
                            const unsigned char (*xmm)[16]);

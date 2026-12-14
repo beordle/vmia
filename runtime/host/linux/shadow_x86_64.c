@@ -853,6 +853,12 @@ static void unlock_memory(void *context) {
     if (!holds_memory()) linux_memory_read_unlock(((LinuxEngineSpace *)context)->space);
 }
 
+// X86ShadowHost.try_lock_memory, for a write fault and the diverter: the read side, if no thread
+// holds or awaits the write side; nothing to take where the thread holds the address space.
+static int try_lock_memory(void *context) {
+    return holds_memory() || linux_memory_try_read_lock(((LinuxEngineSpace *)context)->space);
+}
+
 // A host signal handler's interrupted registers, which struct sigcontext lists in GuestContext's
 // order, and back.
 _Static_assert(REG_R8 == 0 && REG_EFL == 17 && offsetof(GuestContext, rflags) == 17 * sizeof(uint64_t),
@@ -1322,6 +1328,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .context = own,
         .lock_memory = lock_memory,
         .unlock_memory = unlock_memory,
+        .try_lock_memory = try_lock_memory,
         .allocate_code = allocate_code,
         .release_code = release_code,
         .allocate_tables = allocate_tables,

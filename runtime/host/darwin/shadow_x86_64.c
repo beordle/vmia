@@ -317,6 +317,7 @@ const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *pol
         .safe_point = host_of->safe_point,
         .lock_memory = host_of->lock_memory,
         .unlock_memory = host_of->unlock_memory,
+        .try_lock_memory = host_of->try_lock_memory,
         .plain_xsave = plain_xsave,
         .policy = *policy,
         .insn = {.random = host_random_bytes},
