@@ -41,6 +41,10 @@ on:
         description: The application matrix (check T, tests/apps), against the committed references
         type: boolean
         default: false
+      fuzz_seconds:
+        description: How long check F fuzzes each harness, in seconds (empty for its default, 30)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -49,7 +53,8 @@ jobs:
   linux:
     if: inputs.linux
     # Layout, core/gles unit tests (gcc/clang/ASan/TSan), cross-host builds, Linux guest checks with
-    # LeakSanitizer (K), and Node live wasm and wasm-mt (worker_threads); or the letters asked for.
+    # LeakSanitizer and UndefinedBehaviorSanitizer (K), the parsers' fuzzers (F), and Node live wasm
+    # and wasm-mt (worker_threads); or the letters asked for.
     runs-on: [self-hosted, Linux, X64, vmia]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,6 +83,14 @@ jobs:
           mkdir -m 755 "$RUNNER_TEMP/alpine"
           tar -xzpf "$archive" -C "$RUNNER_TEMP/alpine"
           echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
+      # A longer fuzzing campaign than check F's default (runtime/refactor/53-fuzzing.md, section 6).
+      - name: Fuzzing time
+        if: inputs.fuzz_seconds != ''
+        env:
+          SECONDS_EACH: ${{ inputs.fuzz_seconds }}
+        run: |
+          case $SECONDS_EACH in ''|*[!0-9]*) echo "fuzz_seconds: a number of seconds, not '$SECONDS_EACH'" >&2; exit 2 ;; esac
+          echo "FUZZ_SECONDS=$SECONDS_EACH" >> "$GITHUB_ENV"
       # One budget of compilations for the machine: moon runs MOON_CONCURRENCY tasks at once and
       # each build BUILD_JOBS compilations (runtime/tools/objects.sh), so that their product is the
       # CPU count. Unsplit, every one of a dozen tasks took the CPU count, and zig failed a unit
