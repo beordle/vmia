@@ -841,6 +841,211 @@ static void test_diff_atomics_narrow_calls_and_unaligned_mem(void) {
         ir_block_destroy(&b);
     }
 }
+
+typedef struct {
+    unsigned char pages_mem[3 * 4096];
+    uint8_t perms[3];
+} PagedRam;
+
+static int paged_ram_read(void *ctx, uint64_t addr, void *out, size_t size) {
+    PagedRam *pr = (PagedRam *)ctx;
+    if (size > sizeof(pr->pages_mem) || addr > sizeof(pr->pages_mem) - size) return IR_FAULT_MAPERR;
+    for (size_t i = 0; i < size; ++i) {
+        size_t pg = (size_t)((addr + i) >> 12);
+        if (!(pr->perms[pg] & GUEST_WINDOW_PAGE_MAPPED)) return IR_FAULT_MAPERR;
+        if (!(pr->perms[pg] & GUEST_WINDOW_PAGE_READ)) return IR_FAULT_ACCERR;
+    }
+    memcpy(out, pr->pages_mem + addr, size);
+    return 0;
+}
+
+static int paged_ram_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    PagedRam *pr = (PagedRam *)ctx;
+    if (size > sizeof(pr->pages_mem) || addr > sizeof(pr->pages_mem) - size) return IR_FAULT_MAPERR;
+    for (size_t i = 0; i < size; ++i) {
+        size_t pg = (size_t)((addr + i) >> 12);
+        if (!(pr->perms[pg] & GUEST_WINDOW_PAGE_MAPPED)) return IR_FAULT_MAPERR;
+        if (!(pr->perms[pg] & GUEST_WINDOW_PAGE_WRITE)) return IR_FAULT_ACCERR;
+    }
+    memcpy(pr->pages_mem + addr, in, size);
+    return 0;
+}
+
+static void test_diff_paged_window_and_multiblock_loop(void) {
+    // 1. Real GuestWindow (paged != NULL, AND limit != 0 simultaneously to verify prologue clears R_LIMIT)
+    {
+        PagedRam pr_ref;
+        memset(&pr_ref, 0, sizeof(pr_ref));
+        for (size_t i = 0; i < sizeof(pr_ref.pages_mem); ++i) pr_ref.pages_mem[i] = (unsigned char)(i * 31u + 9u);
+        pr_ref.perms[0] = GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE;
+        pr_ref.perms[1] = GUEST_WINDOW_PAGE_MAPPED | GUEST_WINDOW_PAGE_READ; // read-only
+        pr_ref.perms[2] = 0;                                                 // unmapped
+
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0xd000);
+        IrValue raddr = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+        IrValue waddr = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[1]));
+        IrValue v = ir_load(&b, IR_I64, raddr, 0);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[2]), v);
+        ir_begin_insn(&b, 0xd004);
+        ir_store(&b, waddr, ir_bin(&b, IR_XOR, v, ir_const(&b, IR_I64, UINT64_C(0x55aa55aa55aa55aa))), 0);
+        ir_term_jump(&b, 0xd008);
+
+        // Compile once
+#if defined(__APPLE__)
+        pthread_jit_write_protect_np(0);
+#else
+        CHECK_EQ(mprotect(jit_page, jit_page_size, PROT_READ | PROT_WRITE), 0);
+#endif
+        size_t words = 0;
+        CHECK_EQ(ir_a64_emit(&b, (uint32_t *)jit_page, jit_page_size / 4, &words), 0);
+#if defined(__APPLE__)
+        pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(jit_page, words * 4);
+#else
+        CHECK_EQ(mprotect(jit_page, jit_page_size, PROT_READ | PROT_EXEC), 0);
+        __builtin___clear_cache((char *)jit_page, (char *)jit_page + words * 4);
+#endif
+        IrA64Fn fn = (IrA64Fn)(uintptr_t)jit_page;
+
+        static const uint64_t cases[][2] = {
+            {0x0010, 0x0020}, // RW -> RW (in-page fast paged access)
+            {0x1010, 0x0040}, // RO -> RW (read succeeds, write succeeds)
+            {0x0010, 0x1020}, // RW -> RO (write must fault IR_FAULT_ACCERR!)
+            {0x2000, 0x0020}, // unmapped read (IR_FAULT_MAPERR)
+            {0x0ffc, 0x0060}, // cross-page RW->RO 8-byte read (succeeds via callback)
+            {0x0010, 0x0ffc}, // cross-page RW->RO 8-byte write (must fault without modifying page 0!)
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            PagedRam r_ref = pr_ref, r_jit = pr_ref;
+            uintptr_t slot_ref[1] = {(uintptr_t)r_ref.pages_mem};
+            uintptr_t slot_jit[1] = {(uintptr_t)r_jit.pages_mem};
+            uintptr_t zero_tbl[1] = {0};
+            GuestWindow gw_ref = {.size = sizeof(r_ref.pages_mem), .shift = 14,
+                                  .slot = slot_ref, .load = zero_tbl, .store = zero_tbl, .pages = r_ref.perms};
+            GuestWindow gw_jit = {.size = sizeof(r_jit.pages_mem), .shift = 14,
+                                  .slot = slot_jit, .load = zero_tbl, .store = zero_tbl, .pages = r_jit.perms};
+            // Deliberately set non-zero delta & limit alongside paged != NULL!
+            IrMemory m_ref = {.ctx = &r_ref, .delta = (uintptr_t)r_ref.pages_mem, .limit = sizeof(r_ref.pages_mem),
+                              .read = paged_ram_read, .write = paged_ram_write, .paged = &gw_ref};
+            IrMemory m_jit = {.ctx = &r_jit, .delta = (uintptr_t)r_jit.pages_mem, .limit = sizeof(r_jit.pages_mem),
+                              .read = paged_ram_read, .write = paged_ram_write, .paged = &gw_jit};
+
+            TestState st_ref, st_jit;
+            memset(&st_ref, 0, sizeof(st_ref));
+            st_ref.r[0] = cases[ci][0];
+            st_ref.r[1] = cases[ci][1];
+            st_jit = st_ref;
+
+            IrInterp interp;
+            ir_interp_init(&interp);
+            IrExit ex_ref, ex_jit;
+            memset(&ex_ref, 0xaa, sizeof(ex_ref));
+            memset(&ex_jit, 0x55, sizeof(ex_jit));
+            CHECK_EQ(ir_interp_run(&interp, &b, &st_ref, &m_ref, &ex_ref), 0);
+            ir_interp_destroy(&interp);
+
+            uint64_t values[64] = {0};
+            fn(&st_jit, &m_jit, &ex_jit, values);
+
+            CHECK_EQ(ex_jit.kind, ex_ref.kind);
+            CHECK_EQ(ex_jit.fault, ex_ref.fault);
+            CHECK_EQ(ex_jit.write, ex_ref.write);
+            CHECK_EQ(ex_jit.pc, ex_ref.pc);
+            CHECK_EQ(ex_jit.info, ex_ref.info);
+            CHECK_EQ(memcmp(&st_jit, &st_ref, sizeof(st_ref)), 0);
+            CHECK_EQ(memcmp(r_jit.pages_mem, r_ref.pages_mem, sizeof(r_ref.pages_mem)), 0);
+        }
+        ir_block_destroy(&b);
+    }
+
+    // 2. Multi-block real AArch64 loop: compute sum_{i=1..20} (i^2 ^ i) storing each step into RAM
+    {
+        const uint32_t prog[] = {
+            // 0x600000: x0 = n (20), x1 = ram_ptr (0), x2 = acc (0), x3 = i (1)
+            0xd2800002u, // mov x2, #0
+            0xd2800023u, // mov x3, #1
+            // loop @ 0x600008:
+            0xeb00007fu, // cmp x3, x0
+            0x540000ecu, // b.gt +7 insns (done @ 0x600024)
+            0x9b037c64u, // mul x4, x3, x3
+            0xca030084u, // eor x4, x4, x3
+            0x8b040042u, // add x2, x2, x4
+            0xf8008422u, // str x2, [x1], #8
+            0x91000463u, // add x3, x3, #1
+            0x17fffff9u, // b -7 insns (loop @ 0x600008)
+            // done @ 0x600024:
+            0xaa0203e0u, // mov x0, x2
+            0xd65f03c0u, // ret
+        };
+        ProgBuf pb = {0x600000, (const unsigned char *)prog, sizeof(prog)};
+        AArch64LiftSource src = {&pb, prog_fetch};
+        AArch64LiftOptions opt;
+        memset(&opt, 0, sizeof(opt));
+
+        TestRam ram_ref, ram_jit;
+        memset(&ram_ref, 0, sizeof(ram_ref));
+        ram_jit = ram_ref;
+        IrMemory m_ref = {.ctx = &ram_ref, .delta = (uintptr_t)ram_ref.data, .limit = sizeof(ram_ref.data),
+                          .read = ram_read, .write = ram_write};
+        IrMemory m_jit = {.ctx = &ram_jit, .delta = (uintptr_t)ram_jit.data, .limit = sizeof(ram_jit.data),
+                          .read = ram_read, .write = ram_write};
+
+        AArch64CpuState st_ref, st_jit;
+        memset(&st_ref, 0, sizeof(st_ref));
+        st_ref.x[0] = 20;
+        st_ref.x[1] = 0;
+        st_ref.x[30] = 0xdeadbeef0000ULL; // return sentinel PC
+        st_ref.pc = 0x600000;
+        st_jit = st_ref;
+
+        IrInterp interp;
+        ir_interp_init(&interp);
+        int steps = 0;
+        while (st_ref.pc != 0xdeadbeef0000ULL && steps < 200) {
+            IrBlock b;
+            ir_block_init(&b, &aarch64_ir_guest);
+            CHECK_EQ(aarch64_lift_block(&b, st_ref.pc, &src, &opt), 0);
+            ir_optimize(&b);
+
+            IrExit ex_ref, ex_jit;
+            CHECK_EQ(ir_interp_run(&interp, &b, &st_ref, &m_ref, &ex_ref), 0);
+
+#if defined(__APPLE__)
+            pthread_jit_write_protect_np(0);
+#else
+            CHECK_EQ(mprotect(jit_page, jit_page_size, PROT_READ | PROT_WRITE), 0);
+#endif
+            size_t words = 0;
+            CHECK_EQ(ir_a64_emit(&b, (uint32_t *)jit_page, jit_page_size / 4, &words), 0);
+#if defined(__APPLE__)
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(jit_page, words * 4);
+#else
+            CHECK_EQ(mprotect(jit_page, jit_page_size, PROT_READ | PROT_EXEC), 0);
+            __builtin___clear_cache((char *)jit_page, (char *)jit_page + words * 4);
+#endif
+            uint64_t *values = (uint64_t *)calloc(b.nops ? 2u * b.nops : 2u, sizeof(uint64_t));
+            CHECK(values != NULL);
+            IrA64Fn fn = (IrA64Fn)(uintptr_t)jit_page;
+            fn(&st_jit, &m_jit, &ex_jit, values);
+            free(values);
+
+            CHECK_EQ(ex_jit.kind, ex_ref.kind);
+            CHECK_EQ(ex_jit.pc, ex_ref.pc);
+            CHECK_EQ(memcmp(&st_jit, &st_ref, sizeof(st_ref)), 0);
+            CHECK_EQ(memcmp(ram_jit.data, ram_ref.data, sizeof(ram_ref.data)), 0);
+            ir_block_destroy(&b);
+            ++steps;
+        }
+        ir_interp_destroy(&interp);
+        CHECK_EQ(st_jit.pc, 0xdeadbeef0000ULL);
+        uint64_t expected = 0;
+        for (uint64_t i = 1; i <= 20; ++i) expected += (i * i) ^ i;
+        CHECK_EQ(st_jit.x[0], expected);
+    }
+}
 #endif
 
 static void test_emit_compile_only(void) {
@@ -874,6 +1079,7 @@ int main(void) {
     test_diff_random_ir_blocks();
     test_diff_redteam_cold_state_v128_fp();
     test_diff_atomics_narrow_calls_and_unaligned_mem();
+    test_diff_paged_window_and_multiblock_loop();
     jit_fini();
 #endif
     return check_result();
