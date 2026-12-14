@@ -246,7 +246,7 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   guest between Linux, Windows and WebAssembly in six directions. That runner is a service in
   Session 0: it runs `vmia-engine-test.exe`, without the AppContainer (as `--sandbox none`), so the
   default sandbox is not exercised. N and M have no native run yet.
-- Static analysis: check J (`tools/static_analysis.sh`, `runtime/refactor/53-static-analysis.md`)
+- Static analysis: check J (`tools/static_analysis.sh`, `runtime/refactor/55-static-analysis.md`)
   runs the Clang Static Analyzer and clang-tidy (the checks of `.clang-tidy`) over the Linux
   worker and the core unit tests, and fails on any finding. A false positive gets the narrowest
   honest suppression: an `assert` of the invariant the analyzer cannot see, or

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Static analysis of the C code of the Linux x86-64 worker and of the core unit tests (check J of
-# tools/check_build.sh; refactor/53-static-analysis.md says what is analysed, which checkers, what
+# tools/check_build.sh; refactor/55-static-analysis.md says what is analysed, which checkers, what
 # is suppressed and what is not covered).
 #
 #   sh runtime/tools/static_analysis.sh OUT_DIR
@@ -25,7 +25,7 @@
 set -eu
 
 # The analyzer's checkers beyond its defaults (core, unix, deadcode, security.insecureAPI's default
-# few, nullability). Why each, and why the ones left out or turned off: refactor/53-static-analysis.md,
+# few, nullability). Why each, and why the ones left out or turned off: refactor/55-static-analysis.md,
 # section 2.
 analyzer_checkers='
 unix.Malloc

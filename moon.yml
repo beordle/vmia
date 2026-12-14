@@ -179,7 +179,7 @@ tasks:
       cache: false
 
   # Check J: the Clang Static Analyzer and clang-tidy over the Linux worker and the core unit tests
-  # (runtime/refactor/53-static-analysis.md); it says it skipped when clang-18 or clang-tidy is missing.
+  # (runtime/refactor/55-static-analysis.md); it says it skipped when clang-18 or clang-tidy is missing.
   check-linux-static:
     script: |
       set -eu

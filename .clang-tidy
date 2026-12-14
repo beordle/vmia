@@ -1,5 +1,5 @@
 # clang-tidy's checks for the C code (check J, runtime/tools/static_analysis.sh): those that find
-# bugs, not style. runtime/refactor/53-static-analysis.md, section 3, says why each check below is
+# bugs, not style. runtime/refactor/55-static-analysis.md, section 3, says why each check below is
 # off. The analyzer's checkers (clang-analyzer-*) are here for a run by hand; check J runs them in
 # its analyzer pass instead, with its alpha checkers, and turns them off here.
 Checks: >

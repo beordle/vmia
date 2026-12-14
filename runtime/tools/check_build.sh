@@ -47,7 +47,7 @@
 # X  read-only IR reuse (tests/arch/x86_64/test_ir_cache.c), x86-64 and aarch64 translator (arch/*/) unit tests build and pass (host C compiler; x86-64
 #    Linux host, skipped on other machines); with qemu-aarch64, aarch64 guest code translated by
 #    arch/aarch64/ also runs on several emulated CPUs (zig builds it)
-# J  static analysis (tools/static_analysis.sh; refactor/53-static-analysis.md): the Clang Static
+# J  static analysis (tools/static_analysis.sh; refactor/55-static-analysis.md): the Clang Static
 #    Analyzer (clang --analyze, with unix.Malloc, security.insecureAPI and alpha checkers) and
 #    clang-tidy (the checks of .clang-tidy) over every unit of the Linux x86-64 worker and of the
 #    core and command line unit tests, through the shared cache of objects; fails on any finding,
@@ -1002,7 +1002,7 @@ check_J() {
         77) skip J "$(sed -n 's/^static analysis: skipped, //p' "$out/J.log" | head -n 1)" ;;
         1)
             sed 's/^/    /' "$out/J.log" | head -n 80
-            fail J "static analysis findings (tools/static_analysis.sh; refactor/53-static-analysis.md)"
+            fail J "static analysis findings (tools/static_analysis.sh; refactor/55-static-analysis.md)"
             ;;
         *)
             sed 's/^/    /' "$out/J.log" | tail -n 40
