@@ -17,6 +17,7 @@
 #include "core/task/signalfd.h"
 #include "core/task/vfork.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -425,10 +426,12 @@ struct KernelExecStart {
 
 static const char start_tag;
 
-static void start_put(KernelExecStart *start) {
-    if (atomic_fetch_sub_explicit(&start->holders, 1u, memory_order_acq_rel) != 1) return;
+// Lets go of one hold; whether that was the last, and the start is gone.
+static int start_put(KernelExecStart *start) {
+    if (atomic_fetch_sub_explicit(&start->holders, 1u, memory_order_acq_rel) != 1) return 0;
     kernel_handoff_release(&start->record);
     free(start);
+    return 1;
 }
 
 // The park lets go of the call's hold: the thread ends with the start going on.
@@ -549,7 +552,9 @@ int64_t kernel_exec_record_start(KernelTask *task, const KernelProgram *program,
     if (start && started == -LINUX_EINPROGRESS) return wait_started(task, start);
     if (start) {
         kernel_park_reclaim(task, &start_tag);
-        start_put(start); // the host's: it answered
+        int gone = start_put(start); // the host's: it answered, and the call's hold is still there
+        assert(!gone);
+        (void)gone;
     }
     started = exec_started(task, 1, started);
     if (start) start_let_go(start);

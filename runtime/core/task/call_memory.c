@@ -62,10 +62,12 @@ void kernel_call_free(void *block) {
 }
 
 void kernel_call_memory_release(KernelTask *task) {
-    while (task->call_memory) {
-        KernelCallBlock *head = task->call_memory;
-        unlink_block(head);
+    KernelCallBlock *head = task->call_memory;
+    task->call_memory = NULL;
+    while (head) {
+        KernelCallBlock *next = head->next;
         free(head);
+        head = next;
     }
     free(task->transfer_buffer);
     task->transfer_buffer = NULL;

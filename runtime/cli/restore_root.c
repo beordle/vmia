@@ -184,7 +184,7 @@ int restore_find_root(const char *state_dir, RunSpec *spec) {
     int kept = instance_path_kind(pack) == INSTANCE_PATH_FILE;
     if (kept && (preflight_read_file(pack, pack_digest, digest) || strcmp(digest, wanted.sha256))) {
         fprintf(stderr, "vmia: %s is not the pack its name says: fetching it again\n", pack);
-        remove(pack);
+        (void)remove(pack);
         kept = 0;
     }
     if (!kept) {

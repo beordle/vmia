@@ -10,7 +10,12 @@ int main(void) {
     Instance a = {.processes = &processes, .inet_sockets = calloc(1, sizeof(KernelSharedSockets))};
     Instance b = {.processes = &processes, .inet_sockets = calloc(1, sizeof(KernelSharedSockets))};
     KernelNetRow *rows = calloc(KNET_ACCOUNTS, sizeof(*rows));
-    if (!rows || !a.inet_sockets || !b.inet_sockets) return 1;
+    if (!rows || !a.inet_sockets || !b.inet_sockets) {
+        free(rows);
+        free(a.inet_sockets);
+        free(b.inet_sockets);
+        return 1;
+    }
     KernelSocketAccount account = {.owner = 8};
     KernelNetTraffic totals[KNET_INTERFACES];
     uint64_t lost;

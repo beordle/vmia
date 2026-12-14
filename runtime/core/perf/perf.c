@@ -15,6 +15,7 @@
 #include "core/task/task.h"
 
 #include <ctype.h>
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -616,6 +617,7 @@ void kernel_perf_exec(KernelTask *task) {
         if (event && atomic_load(&event->exec_pending)) set_enabled(event, 1);
     }
     // Those that count nothing of the task (no list has them) start with its new program too.
+    assert(perf->shared); // a process's perf has its instance's table from its start
     uint32_t used = atomic_load_explicit(&perf->shared->used, memory_order_acquire);
     for (unsigned i = 0; i < used && i < KERNEL_PERF_EVENTS; ++i) {
         KernelPerfEvent *event = &perf->shared->events[i];

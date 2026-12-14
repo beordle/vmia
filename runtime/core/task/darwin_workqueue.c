@@ -404,6 +404,8 @@ static void arm_timer(DarwinWorkqueueEvent *slot, const DarwinHost *darwin, cons
     uint32_t fflags = event->fflags;
     uint32_t timebase[2] = {1, 1};
     int has_timebase = (darwin->timebase && darwin->absolute_ticks && !darwin->timebase(timebase) && timebase[1]);
+    // Without one (a failed call may have written a zero denominator), ticks are nanoseconds.
+    if (!has_timebase) timebase[0] = timebase[1] = 1;
     slot->timer_deadline_ns = 0;
     slot->timer_interval_ns = 0;
     slot->pending = 0;

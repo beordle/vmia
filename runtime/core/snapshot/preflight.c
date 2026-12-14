@@ -60,7 +60,8 @@ static int process(Member *m, SnapshotReader in) {
     char path[KERNEL_PATH_MAX];
     if (!string(&in, path, sizeof(path)) || !use(m, "cwd", path, -1, NULL)) return 0;
     snapshot_get_view(&in, 16); // brk bounds
-    if (!string(&in, path, sizeof(path)) || !string(&in, path, sizeof(path))) return 0; // comm, exe
+    // Two reads of the stream, comm then exe, not one expression twice.
+    if (!string(&in, path, sizeof(path)) || !string(&in, path, sizeof(path))) return 0; // NOLINT(misc-redundant-expression)
     if (*path && !use(m, "exe", path, -1, NULL)) return 0;
     uint32_t length = snapshot_get_u32(&in);
     snapshot_get_view(&in, length);

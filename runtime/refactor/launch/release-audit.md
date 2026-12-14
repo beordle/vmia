@@ -280,7 +280,7 @@ downloads” 写明了项目自己的域名 `wisp.me`、R2 桶名和部署步骤
 | `runtime/refactor/19-layout.md` 第 7 节起 | 一次重构的执行日志（“基于 `fc2b6fe`（`origin/claude/…`）”） | 保留结论，删执行日志或分支名 |
 | `runtime/refactor/43-lazy-snapshot-cos.md` | 引用不存在的 `handoff/` 目录 | 修链接 |
 | `SKILL.md` | 代理技能卡 | 见 5.3 |
-| `docs/launch/`、`runtime/tools/release/` | 本审计与导出工具 | 不进公开树（已排除） |
+| `runtime/refactor/launch/`、`runtime/tools/release/` | 本审计与导出工具 | 不进公开树（已排除） |
 
 没有发现 `notes.txt`、`scratch*`、`*.orig`、`*.rej`、`*.bak` 一类文件。
 

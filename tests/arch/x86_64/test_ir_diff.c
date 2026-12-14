@@ -17,7 +17,13 @@
 // invalid headers. Not compared there: XSTATE_BV's bits of x87, SSE and AVX that XSAVE stores (the
 // implementation's XINUSE), what XSAVEOPT does not store, and a faulting gather's destination and
 // mask (this CPU gathers some elements before the fault; the IR none). Not generated: XGETBV (it
-// says this CPU's XCR0, not the guest's).
+// says this CPU's XCR0, not the guest's). What the architecture leaves to the CPU and another CPU
+// does otherwise than the interpreter (Intel's, measured), each said in the summary: MXCSR_MASK
+// in XSAVE's image (as in FXSAVE's, below), MXCSR's bits this CPU's MXCSR_MASK has beyond the
+// guest's (not generated: the guest refuses them), VPERMQ and VPERMPD with VEX.W0 where this
+// CPU runs them (not generated), and which of XRSTOR's #GP and #PF comes first ("XRSTOR's two
+// faults" below). An SSE or AVX exception that a (V)LDMXCSR in the block unmasked (#XM; the IR
+// does not model it) is not compared, and counted.
 //
 // The x87 (refactor/37-ir.md, "x87"): every opcode D8..DF with every ModRM.reg, memory and register
 // forms, FWAIT, FXSAVE and FXRSTOR, from a random x87 state: every class of value (denormals,
@@ -46,7 +52,9 @@
 // IR_DIFF_SEED and IR_DIFF_COUNT set the seed and the number of instructions; IR_DIFF_VERBOSE=1
 // prints each; IR_DIFF_ONLY=MAP:OPCODE[,...] only those; IR_DIFF_SINGLE no blocks of several;
 // IR_DIFF_PRINT=1 the start of a mismatch (=2 also its IR); IR_DIFF_VENDOR=scramble counts every
-// field of the vendor out and scrambles them in the native run (the masks' own check).
+// field of the vendor out and scrambles them in the native run (the masks' own check);
+// IR_DIFF_NOT_INTEL=1 generates as on a host that is not GenuineIntel (the instructions of a run on
+// an AMD CPU, to replay its seed on an Intel one; the comparison is this CPU's).
 
 #include "../../core/check.h"
 #include "arch/ir/ir_interp.h"
@@ -690,6 +698,20 @@ typedef struct {
 static int host_intel = 1; // set by host_x87_init before anything is generated
 static unsigned vendor_skipped;
 
+// This CPU's MXCSR_MASK (host_x87_init). The guest's is 0xffff (the CPU model has no misaligned
+// SSE mode); AMD's with it has bit 17 (MM) too, which this CPU loads and the interpreter refuses
+// (#GP). A value that ought to be refused keeps no bit only this CPU takes.
+static uint32_t host_mxcsr_mask = 0xffff;
+static uint32_t refused_alike(uint32_t mxcsr) {
+    return mxcsr & ~(host_mxcsr_mask & 0xffff0000u);
+}
+
+// VPERMQ and VPERMPD are VEX.256.66.0F3A.W1 00 and 01 (Intel SDM vol. 2): with W0, Intel's CPUs and
+// the interpreter #UD; an AMD EPYC 9V74 (Zen 4, GitHub's runner) runs them. Where this CPU runs
+// them (host_vperm_w0, probed), W0 is not generated for them.
+static int host_vperm_w0;
+static unsigned vperm_w0_skipped;
+
 static int vendor_only(const Spec *spec) {
     return !host_intel && ((spec->flags & G_X87) || (spec->map == 3 && (spec->opcode == 0x40 || spec->opcode == 0x41)));
 }
@@ -711,7 +733,10 @@ static size_t make_vex(const Spec *spec, unsigned char *p) {
         case 0: // not where this CPU may have another instruction: VAES, VPCLMULQDQ of 256 bits
             if (!((spec->map == 2 && spec->opcode >= 0xdc && spec->opcode <= 0xdf) || (spec->map == 3 && spec->opcode == 0x44))) l ^= 1;
             break;
-        case 1: w ^= 1; break;
+        case 1:
+            if (host_vperm_w0 && spec->map == 3 && spec->opcode <= 1) ++vperm_w0_skipped;
+            else w ^= 1;
+            break;
         default: v = rn(16); break;
         }
     }
@@ -846,6 +871,8 @@ static void aim_gather(const Insn *in, Regs *r, uint64_t want) {
     }
     memcpy(r->xmm[vindex], x, 16);
     memcpy(r->ymmh[vindex], x + 16, 16);
+    // Now and then a base far from canonical: #SS in SS (a base of RSP or RBP), else #GP
+    if (!((d->sib & 7) == 5 && (d->modrm >> 6) == 0) && rn(32) == 0) r->gpr[(d->sib & 7) | ((d->ext & 1u) << 3)] ^= UINT64_C(1) << 62;
     unsigned mask = d->vvvv & 15;
     for (unsigned i = 0; i < 32; ++i)
         if (rn(2)) {
@@ -863,7 +890,7 @@ static void xsave_image(const Insn *in, uint64_t addr) {
     memset(&image, 0, sizeof image);
     random_x87(&image);
     memcpy(p, image.fx, 512);
-    uint32_t mxcsr = rn(16) ? (uint32_t)(0x1f80 | (rnd() & 0xe07f)) & 0xffff : (uint32_t)rnd();
+    uint32_t mxcsr = rn(16) ? (uint32_t)(0x1f80 | (rnd() & 0xe07f)) & 0xffff : refused_alike((uint32_t)rnd());
     memcpy(p + 24, &mxcsr, 4);
     for (unsigned i = 0; i < 16; ++i) random_xmm(p + 160 + 16 * i);
     uint64_t header[8] = {rnd() & 7};
@@ -932,6 +959,7 @@ static uint64_t aim(const Insn *in, Regs *r) {
         uint64_t ea = ea_of(in, r);
         uint32_t mx = (uint32_t)(rnd() & 0xffff) | 0x1f80;
         if (rn(16) == 0) mx |= 1u << (16 + rn(16));
+        if (mx >> 16 && !(refused_alike(mx) >> 16)) mx = (mx & 0xffff) | 1u << 31;
         if (ea >= DATA && ea + 4 <= DATA + DATA_BYTES) memcpy(data + (ea - DATA), &mx, 4);
     }
     if (vex & V_XSAVE) {
@@ -1241,6 +1269,55 @@ static int fault_of_five_levels(const Outcome *n, const Outcome *v) {
            canonical_in(n->addr, 57) && (v->signal == SIGSEGV || v->signal == SIGBUS) && v->code == SI_KERNEL;
 }
 
+// ---- XRSTOR's two faults ---------------------------------------------------------------------------
+//
+// An XRSTOR whose area runs into the guard page (the interpreter's page fault is in the area) and
+// whose MXCSR (in the part before it, RFBM asking for SSE or AVX) has a reserved bit has two
+// faults, #PF and #GP. The architecture orders classes
+// of exceptions, not those within one, which is the implementation's (Intel SDM vol. 3, 6.9 and
+// its table of priorities: both are "faults on executing an instruction"). Intel's CPUs read the
+// header first, #PF, and so does the interpreter (refactor/37-ir.md, "AVX"); an AMD EPYC 9V74
+// (Zen 4) gives the #GP. Such a run is compared as the interpreter's fault, and counted.
+static unsigned xrstor_order_runs;
+
+static int xrstor_fault_order(const Insn *in, const Regs *start, const Outcome *n, const Outcome *v) {
+    if (!(in->spec->vex & V_XSAVE) || ((in->bytes[in->d.modrm_pos] >> 3) & 7) != 5 || program_count != 1) return 0;
+    if (n->signal != SIGSEGV || n->code != SI_KERNEL || v->signal != SIGSEGV || (v->code != SEGV_MAPERR && v->code != SEGV_ACCERR))
+        return 0;
+    uint64_t ea = ea_of(in, start);
+    if (ea < DATA || ea > GUARD - 28 || v->addr < ea || v->addr - ea >= 832 || !(start->gpr[0] & 6)) return 0;
+    uint32_t mxcsr;
+    memcpy(&mxcsr, data_start + (ea - DATA) + 24, 4);
+    return refused_alike(mxcsr) >> 16 != 0;
+}
+
+// ---- Unmasked SSE and AVX exceptions ---------------------------------------------------------------
+//
+// The start's MXCSR masks every exception, and a (V)LDMXCSR's operand keeps them masked (aim,
+// mask_ldmxcsr); but an instruction before it in the block may have moved or overwritten its
+// operand. If it then unmasked one that the CPU raises (#XM, SIGFPE), the run is not compared: the
+// IR does not model #XM (refactor/37-ir.md section 5, 90-known-defects.md). Counted.
+static unsigned unmasked_runs;
+
+static int is_ldmxcsr(const Insn *in) {
+    return in->d.map == 1 && in->d.opcode == 0xae && in->d.has_modrm && in->d.modrm < 0xc0 && ((in->d.modrm >> 3) & 7) == 2;
+}
+
+// (V)LDMXCSR after the first of the block: the aim of one before it may have moved its operand (RSP,
+// RSI, RDI, its base register): where it now reads, exceptions masked too.
+static void mask_ldmxcsr(const Insn *seq, unsigned n, const Regs *start) {
+    for (unsigned j = 1; j < n; ++j) {
+        if (!is_ldmxcsr(&seq[j])) continue;
+        uint64_t ea = ea_of(&seq[j], start);
+        if (ea < DATA || ea > DATA + DATA_BYTES - 4) continue; // (not ea + 4: it may wrap)
+        uint32_t mx;
+        memcpy(&mx, data + (ea - DATA), 4);
+        mx |= 0x1f80;
+        if (mx >> 16 && !(refused_alike(mx) >> 16)) mx = (mx & 0xffff) | 1u << 31;
+        memcpy(data + (ea - DATA), &mx, 4);
+    }
+}
+
 static void print_program(void) {
     for (size_t i = 0; i < program_len; ++i) fprintf(stderr, "%02x ", program[i]);
 }
@@ -1268,8 +1345,9 @@ static void print_program(void) {
 //   high byte of the tag word, FOP's bits 11..15, the reserved halves of the 32-bit FXSAVE image's
 //   pointers and its bytes 416..463 (Intel SDM vol. 1, table 10-2; AMD APM vol. 2, "FXSAVE and
 //   FXRSTOR" image), and the reserved bits of FNSTENV's 28-byte image (SDM vol. 1, figure 8-9).
-// - MXCSR_MASK in FXSAVE's image, unless this CPU's is 0xffff, the interpreter's (SDM vol. 1,
-//   11.6.6: the mask is the implementation's; AMD's with misaligned SSE mode has bit 17).
+// - MXCSR_MASK in FXSAVE's image and in the legacy region of XSAVE's and XSAVEOPT's (the same
+//   field), unless this CPU's is 0xffff, the interpreter's (SDM vol. 1, 11.6.6: the mask is the
+//   implementation's; AMD's with misaligned SSE mode has bit 17: 0x2ffff on an EPYC 9V74, Zen 4).
 typedef struct {
     int intel;      // GenuineIntel
     int fop_fdp;    // FOP and FDP as the interpreter's
@@ -1285,7 +1363,7 @@ static void host_x87_init(void) {
     unsigned a, b, c, d, max;
     __cpuid(0, max, b, c, d);
     host_x87.intel = b == 0x756e6547u && d == 0x49656e69u && c == 0x6c65746eu; // "GenuineIntel"
-    host_intel = host_x87.intel;
+    host_intel = host_x87.intel && !getenv("IR_DIFF_NOT_INTEL");
     unsigned leaf7_ebx = 0;
     if (max >= 7) __cpuid_count(7, 0, a, leaf7_ebx, c, d);
     host_x87.fop_fdp = host_x87.intel && (leaf7_ebx >> 6 & 1);
@@ -1298,6 +1376,7 @@ static void host_x87_init(void) {
     uint32_t mask;
     memcpy(&mask, fx + 28, 4);
     host_x87.mxcsr_mask = mask == 0xffff;
+    host_mxcsr_mask = mask ? mask : 0xffbf; // 0: the default (Intel SDM vol. 1, 11.6.6)
     // IR_DIFF_VENDOR=scramble: every field above counts as the vendor's, and the native run's are
     // scrambled (scramble_vendor_fields), which the comparison must not see.
     if (getenv("IR_DIFF_VENDOR") && !strcmp(getenv("IR_DIFF_VENDOR"), "scramble")) {
@@ -1311,12 +1390,15 @@ static void host_x87_init(void) {
 }
 
 // The images an x87 instruction stores: FXSAVE's (64-bit pointers with REX.W, else 32-bit),
-// FNSTENV's and FNSAVE's environment (28 bytes, or 14 with 66 and no REX.W).
-enum { IMAGE_NONE, IMAGE_FX64, IMAGE_FX32, IMAGE_ENV28, IMAGE_ENV14 };
+// FNSTENV's and FNSAVE's environment (28 bytes, or 14 with 66 and no REX.W); and XSAVE's and
+// XSAVEOPT's area, of which only MXCSR_MASK is the vendor's here (the x87 state XSAVE stores is
+// FNINIT's on a host that is not GenuineIntel: no x87 instruction is generated there).
+enum { IMAGE_NONE, IMAGE_FX64, IMAGE_FX32, IMAGE_ENV28, IMAGE_ENV14, IMAGE_XSAVE };
 static int stored_image(const Insn *in) {
     const X86Decoded *d = &in->d;
     if (!d->has_modrm || d->modrm >= 0xc0) return IMAGE_NONE;
     unsigned reg = d->modrm >> 3 & 7;
+    if ((in->spec->vex & V_XSAVE) && reg != 5) return IMAGE_XSAVE;
     if (d->map == 1 && d->opcode == 0xae && reg == 0) return d->ext & 8 ? IMAGE_FX64 : IMAGE_FX32;
     if (d->map == 0 && (d->opcode == 0xd9 || d->opcode == 0xdd) && reg == 6)
         return d->has_66 && !(d->ext & 8) ? IMAGE_ENV14 : IMAGE_ENV28;
@@ -1362,6 +1444,9 @@ static void ignore_vendor_fields(unsigned char *ignore, size_t room, int kind) {
             ignore_bytes(ignore, room, 19, 1, 0x07);
             ignore_bytes(ignore, room, 20, 4, 0xff);
         }
+        break;
+    case IMAGE_XSAVE:
+        if (!h->mxcsr_mask) ignore_bytes(ignore, room, 28, 4, 0xff);
         break;
     case IMAGE_ENV14:
         if (!h->fip) ignore_bytes(ignore, room, 6, 2, 0xff);
@@ -1521,6 +1606,16 @@ static const Insn *insn_at(uint64_t rip) {
     return NULL;
 }
 
+// Whether native's signal is #XM of an SSE or AVX instruction after a (V)LDMXCSR of the block
+// unmasked it ("Unmasked SSE and AVX exceptions" above).
+static int unmasked_simd(const Outcome *n) {
+    const Insn *at = n->signal == SIGFPE ? insn_at(n->rip) : NULL;
+    if (!at || (at->spec->flags & G_X87) || (n->regs.mxcsr & 0x1f80) == 0x1f80) return 0;
+    for (const Insn *p = program_insns; p < at; ++p)
+        if (is_ldmxcsr(p)) return 1;
+    return 0;
+}
+
 static int compare(const Insn *in, const Regs *start, const Outcome *n, const Outcome *v, int verbose) {
     int bad = 0;
     char what[400];
@@ -1596,6 +1691,29 @@ static int compare(const Insn *in, const Regs *start, const Outcome *n, const Ou
     return bad;
 }
 
+// Whether this CPU runs the instruction in bytes rather than #UD (it may write YMM0 and nothing else).
+static sigjmp_buf probe_jump;
+static void on_probe(int sig) {
+    (void)sig;
+    siglongjmp(probe_jump, 1);
+}
+static int host_runs(const unsigned char *bytes, size_t len) {
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_probe;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGILL, &sa, &old);
+    memcpy(code, bytes, len);
+    code[len] = 0xc3; // RET
+    volatile int ran = 0;
+    if (!sigsetjmp(probe_jump, 1)) {
+        ((void (*)(void))(uintptr_t)code)();
+        ran = 1;
+    }
+    sigaction(SIGILL, &old, NULL);
+    return ran;
+}
+
 int main(void) {
     const char *seed = getenv("IR_DIFF_SEED"), *count_text = getenv("IR_DIFF_COUNT");
     int verbose = getenv("IR_DIFF_VERBOSE") ? atoi(getenv("IR_DIFF_VERBOSE")) : 0; // 2: each before it runs
@@ -1649,6 +1767,10 @@ int main(void) {
         host_v3 = (c1 & want1) == want1 && (b7 & want7) == want7 && (ext_c & 1u << 5) && os_avx && !getenv("IR_DIFF_V2");
         ir_diff_avx = (unsigned char)host_v3;
         (void)c7;
+    }
+    if (host_v3) {
+        static const unsigned char vpermq_w0[] = {0xc4, 0xe3, 0x7d, 0x00, 0xc0, 0x1b}, vpermpd_w0[] = {0xc4, 0xe3, 0x7d, 0x01, 0xc0, 0x1b};
+        host_vperm_w0 = host_runs(vpermq_w0, sizeof vpermq_w0) || host_runs(vpermpd_w0, sizeof vpermpd_w0);
     }
     GuestCpuModel host;
     if (guest_cpu_model_init(&model, GUEST_X86_64, host_v3 ? GUEST_CPU_X86_64_V3_CRYPTO : GUEST_CPU_X86_64_V2, NULL, NULL)) {
@@ -1757,6 +1879,7 @@ int main(void) {
             ea = aim(&seq[j], &start);
             if (ea && (seq[j].spec->flags & G_X87)) x87_operand(&seq[j], ea);
         }
+        mask_ldmxcsr(seq, n, &start);
         memcpy(data_start, data, DATA_BYTES); // POPF's flags, written by aim
         ignore_stored_images(seq, n, &start);
         if (verbose > 1) {
@@ -1778,6 +1901,18 @@ int main(void) {
             }
             native.signal = ir.signal, native.code = ir.code, native.addr = ir.addr;
             ++wider_faults;
+        }
+        if (xrstor_fault_order(&in, &start, &native, &ir)) {
+            native.signal = ir.signal, native.code = ir.code, native.addr = ir.addr;
+            ++xrstor_order_runs;
+        }
+        if (unmasked_simd(&native)) {
+            if (verbose) {
+                print_program();
+                fprintf(stderr, "#XM natively (MXCSR %#x): not compared\n", native.regs.mxcsr);
+            }
+            ++unmasked_runs;
+            continue;
         }
         if (compare(&in, &start, &native, &ir, verbose)) {
             if (getenv("IR_DIFF_PRINT")) {
@@ -1844,6 +1979,18 @@ int main(void) {
                "(the interpreter's are Intel's; refactor/37-ir.md, 11.6)\n", vendor_skipped);
     if (unlocated_runs)
         printf("%u runs stored an x87 image the test could not find: their memory not compared\n", unlocated_runs);
+    if (host_mxcsr_mask != 0xffff)
+        printf("this CPU's MXCSR_MASK is %#x, the guest's 0xffff: MXCSR_MASK in XSAVE's image not compared, MXCSR's bits "
+               "beyond 0xffff that this CPU takes not generated\n",
+               host_mxcsr_mask);
+    if (host_vperm_w0)
+        printf("this CPU runs VPERMQ and VPERMPD with VEX.W0 (the interpreter's #UD, Intel's): %u not generated\n",
+               vperm_w0_skipped);
+    if (xrstor_order_runs)
+        printf("%u XRSTOR with both #PF and #GP: this CPU's #GP compared as the interpreter's #PF (the order is the "
+               "implementation's)\n",
+               xrstor_order_runs);
+    if (unmasked_runs) printf("%u runs with #XM natively that a (V)LDMXCSR unmasked: not compared\n", unmasked_runs);
     if (mismatches) ++check_failures;
     ir_interp_destroy(&interp);
     ir_block_destroy(&b);
