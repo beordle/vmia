@@ -2766,7 +2766,9 @@ static uintptr_t continue_unlocked(X86ShadowSpace *engine, X86ThreadState *state
     if (!__atomic_load_n(&engine->recycling, __ATOMIC_RELAXED)) {
         for (unsigned way = 0; way < X86_TABLE_WAYS && !pc; ++way) {
             uintptr_t entry = __atomic_load_n(&engine->table_entries[x86_table_slot(rip, way)], __ATOMIC_ACQUIRE);
-            const uint64_t *header = (const uint64_t *)(engine->table + entry);
+            // An entry is the header's distance from the table modulo 2^64 (table_entry): a block
+            // below the table (a shared translation) wraps, so the sum is an integer's, not a pointer's.
+            const uint64_t *header = (const uint64_t *)((uintptr_t)engine->table + entry);
             if (entry && __atomic_load_n(header, __ATOMIC_ACQUIRE) == key) pc = (uintptr_t)header + X86_BLOCK_HEADER_BYTES;
         }
         if (!pc) {
