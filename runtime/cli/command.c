@@ -1,5 +1,6 @@
 #include "command.h"
 
+#include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -320,6 +321,7 @@ static int take_options(const Report *report, const char *what, unsigned command
             if (option->values != 1) return wrong(report, "%s takes %s", option->name, option->values ? "two words" : "no value");
             values[0] = equals + 1;
         } else if (!option->optional) {
+            assert(option->values <= 2); // the table's options take no more than two words
             for (unsigned i = 0; i < option->values; ++i) {
                 if (*at >= argc) return wrong(report, "%s needs %s", option->name, option->values == 1 ? "a value" : "two values");
                 values[i] = argv[(*at)++];
