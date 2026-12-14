@@ -254,7 +254,7 @@ static bool gpu_present(void) {
 static bool char_device_present(void) { return camera_present() || gpu_present(); }
 
 // The tables of fixed nodes, each there while its device is (always, for NULL).
-#define TABLE(nodes, present) {nodes, sizeof(nodes) / sizeof(nodes[0]), present}
+#define TABLE(nodes, present) {nodes, sizeof(nodes) / sizeof((nodes)[0]), present}
 static const struct {
     const SysNode *nodes;
     size_t count;

@@ -1075,9 +1075,11 @@ static char *copy_bytes(const void *bytes, size_t size, size_t *length) {
 
 static int mountinfo_path(Text *text, const char *path) {
     int failed = 0;
-    for (const unsigned char *p = (const unsigned char *)path; !failed && *p; ++p)
-        failed = (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\\')
-                     ? text_append(text, "\\%03o", *p) : text_append(text, "%c", *p);
+    for (const char *p = path; !failed && *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        failed = (c == ' ' || c == '\t' || c == '\n' || c == '\\')
+                     ? text_append(text, "\\%03o", c) : text_append(text, "%c", c);
+    }
     return failed;
 }
 
@@ -1611,7 +1613,9 @@ static int descriptor_entries(const KernelProcFs *fs, const Target *target, Proc
     (*entries)[0] = (KernelDirEntry){".", process_ino(id, kind), KERNEL_DT_DIR};
     (*entries)[1] = (KernelDirEntry){"..", process_ino(id, INO_DIRECTORY), KERNEL_DT_DIR};
     *count = 2;
-    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
+    // Another thread sharing the table may open descriptors after they were counted: those are
+    // left out, as they would be had they been opened after the listing.
+    for (int fd = guest_fd_next(table, 0); fd >= 0 && *count < available; fd = guest_fd_next(table, fd + 1)) {
         KernelDirEntry *entry = &(*entries)[(*count)++];
         *entry = (KernelDirEntry){.ino = process_ino(id, base + (unsigned)fd), .type = type};
         snprintf(entry->name, sizeof(entry->name), "%d", fd);
