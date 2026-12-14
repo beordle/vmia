@@ -9,7 +9,10 @@
 
 #include <stddef.h>
 
-CocoaDisplay *cocoa_display_create(void) { return NULL; }
+CocoaDisplay *cocoa_display_create(const char *dump_png) {
+    (void)dump_png;
+    return NULL;
+}
 
 void cocoa_display_set_callbacks(CocoaDisplay *d, const HostDisplayCallbacks *cb) { (void)d, (void)cb; }
 
