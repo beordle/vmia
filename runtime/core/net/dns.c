@@ -475,8 +475,8 @@ static int name_matches(const char *pattern, const char *name) {
     if (!pattern[0]) return 1;
     if (pattern[0] == '.') {
         size_t suffix = strlen(pattern + 1), length = strlen(name);
-        return (length == suffix && !strcmp(name, pattern + 1)) ||
-               (length > suffix + 1 && name[length - suffix - 1] == '.' && !strcmp(name + length - suffix, pattern + 1));
+        if (length == suffix) return !strcmp(name, pattern + 1);
+        return length > suffix + 1 && name[length - suffix - 1] == '.' && !strcmp(name + length - suffix, pattern + 1);
     }
     if (strpbrk(pattern, "*?")) return glob(pattern, name);
     return !strcmp(pattern, name);

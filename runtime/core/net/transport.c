@@ -90,6 +90,14 @@ void kernel_transport_end(KernelTransportOp *op) {
 
 // ---- Records ------------------------------------------------------------------------------------
 
+// Whether two fasync settings are the same, member by member: GuestFileAsync has padding before
+// owner_identity, which a copy need not keep, so its bytes may differ where its members do not.
+static int same_async(const GuestFileAsync *a, const GuestFileAsync *b) {
+    return a->owner_type == b->owner_type && a->owner == b->owner && a->signal == b->signal && a->fd == b->fd &&
+           a->async == b->async && a->owner_uid == b->owner_uid && a->owner_euid == b->owner_euid &&
+           a->owner_identity == b->owner_identity;
+}
+
 void kernel_transport_signal(KernelTransportOp *op, const KernelTransportEndpoint *endpoint, int32_t code, int urgent) {
     enum { LINUX_POLL_IN = 1, LINUX_POLL_OUT = 2, LINUX_POLL_ERR = 4, LINUX_POLL_HUP = 6 };
     if (endpoint->domain != KERNEL_TRANSPORT_INET || !endpoint->inet.async.owner) return;
@@ -97,8 +105,7 @@ void kernel_transport_signal(KernelTransportOp *op, const KernelTransportEndpoin
     // One signal of a kind for an endpoint in one operation.
     for (unsigned index = 0; index < op->signal_count; ++index) {
         const KernelTransportSignal *signal = &op->signals[index];
-        if (signal->urgent == urgent && signal->code == code && !memcmp(&signal->async, &endpoint->inet.async,
-                                                                        sizeof(signal->async)))
+        if (signal->urgent == urgent && signal->code == code && same_async(&signal->async, &endpoint->inet.async))
             return;
     }
     if (op->signal_count == KERNEL_TRANSPORT_SIGNALS) return;

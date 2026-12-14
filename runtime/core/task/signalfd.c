@@ -118,8 +118,8 @@ static void unlink_locked(KernelSignalfdWatch *watch) {
 void kernel_signalfd_process_end(KernelProcess *process) {
     if (!process->signalfds) return;
     lock_watches();
-    while (process->signalfds) {
-        KernelSignalfdWatch *watch = process->signalfds;
+    for (KernelSignalfdWatch *watch = process->signalfds, *next; watch; watch = next) {
+        next = watch->next_of_process; // unlink_locked takes off `watch` alone
         unlink_locked(watch);
         free(watch);
     }
@@ -258,8 +258,8 @@ static void signalfd_close(GuestFdResource resource) {
     KernelSignalfd *signalfd = resource.metadata;
     if (!signalfd) return;
     lock_watches();
-    while (signalfd->watches) {
-        KernelSignalfdWatch *watch = signalfd->watches;
+    for (KernelSignalfdWatch *watch = signalfd->watches, *next; watch; watch = next) {
+        next = watch->next_of_file; // unlink_locked takes off `watch` alone
         unlink_locked(watch);
         free(watch);
     }
