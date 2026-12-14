@@ -154,6 +154,7 @@ enum {
     X86_HELPER_SSE_EXACT = 8,
     X86_HELPER_AVX = 9,          // avx.h: permutations across lanes, XRSTOR
     X86_HELPER_AVX_SCRATCH = 10, // avx.h: XSAVE's image, XGETBV, masked stores (writes only the scratch)
+    X86_HELPER_VENDOR_AMD = 11,  // whether the guest's CPU is AMD's (x86_cpu_vendor), when the code runs
     X86_HELPER_COUNT
 };
 extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
