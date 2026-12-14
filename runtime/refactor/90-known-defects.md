@@ -577,3 +577,16 @@ Windows x64 的异步抢占由翻译块入口轮询，信号在调度栈交付�
 ## 调试器接口（40-vdebug.md）
 
 不能只让一个线程走（`scheduler-locking on` 时其余线程也继续）、没有 non-stop 模式、不能跟随 fork 的子进程：见 `40-vdebug.md` 第 4 节。~~GDB 不接受 x86-64 的 target 描述、客机退出时不发 `W` 包、x86-64 的停止回答总说线程 1、`fork` 的子进程继承会话、不是 all-stop、线程列表只有停下的那个、单步状态属于会话、`--debug window` 的进程内 fork 共用会话~~：已修复，检查 L 用 gdb 测。
+
+## GLES 转发（42-gles.md）
+
+2026-12-14 为评估生成器读代码时发现，**都没有运行验证**，修之前先写出能复现的用例。处理办法统一见 `42-gles.md` 第 8 节（步骤 G1、G2）。
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| `eglGetProcAddress` 只认 34 个名字。guest 导出了、却查不到的有 36 个：`glActiveTexture`、`glBindTexture`、`glBlendFunc`、`glBufferSubData`、`glClearDepthf`、`glClearStencil`、`glCullFace`、`glDelete*`（7 个）、`glDepthFunc`、`glDetachShader`、`glDisable`、`glDisableVertexAttribArray`、`glDrawElements`、`glEnable`、`glFramebufferTexture2D`、`glGenTextures`、`glGetAttribLocation`、`glGetProgramInfoLog`、`glGetUniformLocation`、`glScissor`、`glTexImage2D`、`glTexParameteri`、`glTexSubImage2D`、`glUniform*`（6 个）。经 libepoxy、SDL 这类按名字取入口的程序会拿到 NULL | `guest/gles/gles2.c` 的 `vmia_gles_lookup_proc`；`egl.c` 的 `eglGetProcAddress` | G1：编码器和这张表出自同一份列表 |
+| `glGetIntegerv` 向宿主要 4 个值，却只拷回第一个：`GL_VIEWPORT`、`GL_SCISSOR_BOX` 这类多值的 pname，后三个值不写 | `guest/gles/gles2.c` 的 `glGetIntegerv` | G2：pname 表 |
+| 像素数据的长度算错：没算 `GL_UNPACK_ALIGNMENT`（默认是 4，RGB 宽度不是 4 的倍数时每行有填充）；打包类型（`GL_UNSIGNED_SHORT_5_6_5` 等）按每个分量 1 字节算；`GL_RG`、`GL_LUMINANCE_ALPHA` 按 1 个分量算。结果是 guest 少拷数据，宿主的 `glTexImage2D` 按自己的规则读，会读出命令缓冲中这条命令之外的字节 | `guest/gles/gles2.c` 的 `pixel_bytes`；`host/gles/host_gles.c` 的 `GLES_OP_TEX_IMAGE_2D`、`GLES_OP_TEX_SUB_IMAGE_2D`（只检查流里够不够 `dlen` 字节，不检查 `dlen` 是否等于这个格式需要的长度） | G2：guest 和宿主共用一份长度函数，宿主自己重算、比对 |
+| `glReadPixels`：宿主按 guest 给的宽、高写回复 blob，只检查了 guest 自报的 `max_bytes`。guest 报一个小的 `max_bytes`、却给大的宽高，宿主 GL 就会写出回复 blob 的后备内存之外 | `host/gles/host_gles.c` 的 `GLES_OP_READ_PIXELS` | G2：宿主按宽、高、格式和 `GL_PACK_*` 自己算长度 |
+| 客户内存里的顶点数组和索引（规则 5）没有实现：guest 的指针值被当成偏移发给宿主。WebGL 会报错；原生 GLES 宿主在默认 VAO、没绑缓冲时，会把这个 guest 指针当成宿主地址去读 | `guest/gles/gles2.c` 的 `glVertexAttribPointer`、`glDrawElements`；`host/gles/gles_loader.c` 的 `cb_draw_elements` | G2：guest 跟踪绑定，没绑缓冲时内联数据 |
+| `glBufferData`、`glBufferSubData` 把 `GLsizeiptr`、`GLintptr` 截成 32 位，不报错 | `guest/gles/gles2.c` | G1：按 `gl.xml` 的类型编码 |

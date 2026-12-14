@@ -160,6 +160,8 @@ Khronos 的 `gl.xml` 里有每个函数的签名和部分 `len` 属性。它没�
 宽高和 `GL_UNPACK_*` 状态算）、`glGet*` 每个 `pname` 返回几个值、哪些调用必须往返、哪些参数是 guest 的名字
 要映射。只生成 GLES 3.0 的入口加 WebGL2 有的扩展。
 
+> 2026-12-14：这一节还没做成，现状、量过的数字和细化后的设计见第 8 节。
+
 ### 4.5 guest 驱动
 
 - **目录**：`runtime/guest/gles/`（新的一层：给 guest 架构编译的代码）。`tools/layout_rules.txt` 加一条：它
@@ -228,3 +230,126 @@ Khronos 的 `gl.xml` 里有每个函数的签名和部分 `len` 属性。它没�
   Venus 是 Vulkan 序列化，WebGPU 吃不了，Venus 只对原生宿主有意义。
 - **桌面 GL**：在 guest 驱动里加一层 GL → GLES 的翻译（gl4es 的思路），或者在原生宿主上用 virgl/Venus + Zink。
 - **Vulkan**：Venus，原生宿主（Linux 的 Vulkan、macOS 的 MoltenVK）。
+
+## 8. 生成器：评估（2026-12-14）
+
+只读代码、量 `gl.xml` 得出的结论，**没有运行**：下面列的缺陷都是读代码推出来的，修之前要先写出能复现的用例。
+
+### 8.1 现状
+
+4.4 节写的生成器还没有做。`tools/gen_gles.py` 只是把一份手写的 opcode 列表（73 项）写成 `host/gles/gles_proto.h`。
+现在加一个 GL 入口，要手工改七个地方，彼此没有任何东西保证一致：
+
+| # | 位置 | 内容 |
+| --- | --- | --- |
+| 1 | `tools/gen_gles.py` 的 `OPCODES` | opcode 编号，载荷布局只写在注释里 |
+| 2 | `guest/gles/gles2.c` 的 `glXxx` | guest 编码：偏移和长度都是手写的数字 |
+| 3 | `guest/gles/gles2.c` 的 `vmia_gles_lookup_proc` | `eglGetProcAddress` 查的表 |
+| 4 | `host/gles/host_gles.c` 的 `exec_one` | 解码器，71 个 `case` |
+| 5 | `host/gles/host_gles.h` 的 `HostGlesApi` | 宿主原语表，74 个手写字段，签名是改写过的 |
+| 6 | `host/gles/gles_loader.c` 的 `cb_*` | 原生宿主（CGL、EGL、WGL）把第 5 项转接到真 GL |
+| 7 | `host/wasm/gl.c` 的 `gles_*` | wasm 宿主把第 5 项转接到 `gl.mjs` |
+
+guest 导出了 69 个 GL 入口；GLES 3.0 一共 246 个命令（8.2 节）。
+
+### 8.2 `gl.xml` 能给多少
+
+用的是 `third_party/virglrenderer/UPSTREAM.txt` 记下的那份 `gl.xml`（sha256 `b9ca2cfa…`，下载后核对一致）。
+统计范围是 `<feature api="gles2">` 里版本号不超过 3.0 的全部 `<require>`：
+
+| 项 | 数量 | 生成时怎么处理 |
+| --- | --- | --- |
+| GLES 2.0 + 3.0 命令 | 246 | |
+| 没有指针参数的命令 | 126 | 全部机械生成 |
+| 指针参数 | 142 | 输入指针（带 `const`）和输出指针（51 个命令有输出指针）分开处理 |
+| `len` 是常数（`1`、`4`…） | 31 | 机械生成 |
+| `len` 是参数或参数表达式（`n`、`count*4`…） | 64 | 机械生成 |
+| `len` 是 `COMPSIZE(...)` | 42（41 个命令） | 由注解里的共享函数算，见 8.5 |
+| 指针没有 `len` | 5 | `glGetAttribLocation`、`glGetUniformLocation` 的 `name`（以 NUL 结尾的字符串）；`glVertexAttribPointer`、`glVertexAttribIPointer` 的 `pointer`（偏移或客户指针）。都写进注解 |
+| 带 `class=` 的参数（对象种类） | 90 | 解码时按种类查名字表；11 种：buffer、framebuffer、program、query、renderbuffer、sampler、shader、sync、texture、transform feedback、vertex array |
+| 有返回值的命令 | 26 | 往返（规则 3），能缓存的按规则 4 缓存 |
+
+结论：大约 220 个命令可以只靠 `gl.xml` 加少量共享规则生成；整个函数要手写的大约 15 个（8.5 节）。
+
+### 8.3 为什么用 `gl.xml`，不用 libclang
+
+Lorelei（`rover2024/lorelei`）的 TLC 用 Clang LibTooling 读库的头文件，生成 guest 和宿主两侧的 thunk。对一个没有
+机器可读注册表的任意库，这是对的做法。但用在 GL 上，头文件里只有 C 类型；`gl.xml` 在类型之外还有 `len`（缓冲多长）、
+`class`（参数是哪种对象的名字）和 `group`（枚举分组），这些恰好是序列化需要的信息。libclang 是一个新依赖（AGENTS.md
+要求先写设计说明），却给不出比 `gl.xml` 更多的信息。所以继续走 `gen_gl.py` 那条路：Python 标准库的 XML 解析，
+`gl.xml` 按 sha256 固定，生成的结果提交进仓库，构建和检查都不联网。
+
+从 Lorelei 借鉴的是结构，不是工具：
+
+- **分 pass 生成，每层有固定的插入槽位。** 一个命令先由"类型"pass 铺好骨架，再由名字映射、长度、往返几个 pass 往
+  固定位置添代码；手写的覆盖只替换某一个 pass 的产物，不用把整个函数抄一遍。
+- **形状处理不了就明说。** Lorelei 的 `CallbackSubstituter` 把处理不了的参数形状标成 `Unsupported`。我们的生成器
+  遇到没有 `len`、也没有注解的指针，**直接失败**，不能猜一个长度往下生成。
+
+gfxstream 的 emugen 和 ANGLE 的捕获/回放生成器思路相同，但都和各自项目的运行时绑在一起，只作参考，不引入。
+
+### 8.4 生成什么
+
+一份输入（`gl.xml` + 注解）生成 8.1 表里除 EGL 以外的全部七处：
+
+1. **协议头。** opcode 编号不能随 `gl.xml` 的排序变化：编号记在一个只许追加的文件里（`host/gles/gles_opcodes.txt`，
+   一行是"名字 编号"）。生成器发现新命令就分配下一个编号；发现文件里的命令被删了，就报错。另外按全部签名和注解算一个
+   协议摘要，建上下文时由 guest 交给宿主；两边不一致时上下文直接作废（等于 `lost`），不会去解码一段布局不同的命令流。
+2. **guest 编码器。** 每个命令一个函数。参数分下面几类：
+   - 标量：照写；返回 `void` 的命令只写进命令缓冲，不往返（规则 1）。
+   - 输入指针：按 `len` 算长度后内联；超过阈值的放进 blob（规则 6）。
+   - 输出指针、有返回值：往返一次，结果从回复 blob 里读。期望的长度由 guest 自己算，不看宿主回了多少。
+   - 带 `class` 的参数：编码时照写 guest 的号。`glGen*`、`glCreate*` 由 `class` 加参数方向认出来，号由 guest 分配（规则 2）。
+3. **`eglGetProcAddress` 的表**：和编码器出自同一份列表，不会再漏项。
+4. **解码器**：每个 opcode 一个 `case`。凡是带长度的参数，解码器都用**同一个**长度函数重新算一遍，和命令流里带的长度
+   比较，不一致就返回 `-EINVAL`。guest 给的长度只用来做这个比较，宿主从不按它来读写内存。8.6 节列的越界都属于
+   "按 guest 给的长度读写"这一类。
+5. **宿主分发表**：一张按 GL 原名、原签名排列的函数指针表（`GlesDispatch`），取代 `HostGlesApi` 里手写的 74 个字段。
+   原生宿主用一个循环按名字 `get_proc` 填满它，`gles_loader.c` 的 `cb_*` 转接就不需要了。wasm 宿主的 GL 导入本来就由
+   `gen_gl.py` 生成，`gl.mjs` 也已经按 GL 原名提供函数，所以 `host/wasm/gl.c` 的 `gles_*` 转接也一并删掉。
+   名字映射放在解码器里做（按 `class`），不放进分发表。`context_create`、`make_current`、`export_renderbuffer`、
+   `async_pending` 这些不是 GL 命令的原语，留在一个小的、手写的后端结构里。
+6. **编解码测试**：生成器同时生成一个往返测试：每个命令用一组确定的参数编码，送进记录调用的假分发表，再逐个比对
+   参数和名字映射。它放进 `tests/core/test_host_gles.c`，在 ASan 下跑（`check-quick`）。
+
+### 8.5 手写的部分
+
+注解文件（`host/gles/gles_annotations.py`，生成器读它）里写下面这些：
+
+- **pname 表**：`glGet*`、`glGetTexParameter*`、`glGetProgramiv`、`glGetActiveUniformsiv`……每个 pname 返回几个值，
+  取自 GLES 3.0 规范的状态表。同一张表生成 guest 的期望长度，也生成宿主的校验。
+- **像素数据的大小**：由 format、type、宽、高、深，再加 `GL_UNPACK_*`、`GL_PACK_*` 状态算出来（guest 跟踪
+  `glPixelStorei`）。这个函数是一份 C 代码，guest 和宿主编译同一份。
+- **"偏移还是指针"的参数**：`glVertexAttribPointer`、`glVertexAttribIPointer`、`glDrawElements*`、
+  `glTex*Image*`、`glReadPixels`。guest 跟踪当前绑定（`ARRAY_BUFFER`、`ELEMENT_ARRAY_BUFFER`、`PIXEL_*_BUFFER`）：
+  绑了缓冲时参数是偏移，照写；没绑时参数是客户内存，按规则 5 把用到的范围内联。不管哪种情况，guest 的指针值都不会
+  被宿主当成指针用。
+- **整个函数手写**：`glShaderSource`（把字符串数组拼起来）、`glGetUniformIndices` 和 `glTransformFeedbackVaryings`
+  （字符串数组）、`glMapBufferRange`/`glFlushMappedBufferRange`/`glUnmapBuffer`（guest 的影子内存）、
+  `glFenceSync`/`glClientWaitSync`/`glWaitSync`/`glDeleteSync`/`glIsSync`/`glGetSynciv`（`GLsync` 换成 guest 号）、
+  `glGetString`/`glGetStringi`（规则 4 的缓存）、`glGetError`（合并 guest 侧判出的错误，规则 8），大约 15 个。
+- **EGL**（`guest/gles/egl.c`）不生成。
+
+### 8.6 读代码发现的缺陷（都还没跑过）
+
+每一条都属于两类之一：同一件事在几处手写、彼此对不上；或者宿主信任了 guest 给的长度或指针。生成器和 8.4 第 4 条的
+校验能整类消除它们。登记在 `90-known-defects.md` 的"GLES 转发"一节。
+
+### 8.7 步骤（替换，不并存）
+
+| 步 | 内容 | 验收 |
+| --- | --- | --- |
+| G1 | 生成器骨架、`gles_opcodes.txt`、协议摘要；对现有 69 个入口生成编码器、解码器、`eglGetProcAddress` 表，**删掉**手写的那几份 | 现有 `test_host_gles.c` 通过；生成的往返测试通过；重新生成的结果和提交的一致（check A） |
+| G2 | 共享的长度函数和 pname 表；8.6 的缺陷每条先写一个失败的用例（core 单元测试，加一个和原生 Mesa 结果对比的 guest 程序），再修 | 新用例在 ASan 下通过 |
+| G3 | `GlesDispatch` 取代 `HostGlesApi`、`gles_loader.c` 的 `cb_*` 和 `host/wasm/gl.c` 的 `gles_*` | 检查 H 的 `gl_triangle` 像素不变；macOS、Windows 写明"只编译" |
+| G4 | 扩到 GLES 3.0 全部 246 个命令，加 8.5 的手写部分 | 第 6 节第 6 步选定的一致性测试子集 |
+
+规模估计（还没写，只是估算）：生成器 1000 行上下的 Python，注解 300–500 行，手写的 C 600 行上下；删掉的手写代码
+大约 2000 行（`gles2.c` 的编码部分、`exec_one`、`gles_loader.c` 的转接、`host/wasm/gl.c` 的转接）。
+
+### 8.8 没核实的
+
+- 8.2 的数字是用 `gl.xml` 的 `feature`/`require` 算的。GLES 没有 `remove`，所以没有减去任何命令；没有和 Khronos
+  的 GLES 3.0 头文件逐个对过。
+- 8.6 的越界是读代码推出来的：原生宿主上没有跑过，wasm 上 WebGL 会先报参数错误，可能根本到不了越界那一步。
+- 协议摘要放在哪个命令里交换（`SET_REPLY_BLOB` 还是 `VIRTGPU_CONTEXT_INIT` 的参数），G1 时决定。
