@@ -2141,7 +2141,7 @@ static int record_lock_seen(const char *path) {
            (errno == EAGAIN || errno == EACCES);
 }
 
-static int lock_taken_fd; // where hold_lock_briefly says it has the lock
+static int lock_taken_fd; // where hold_lock_briefly says it has the lock, and that it lets go
 
 // Takes a write lock on the whole file, says so, and holds it a while before the child exits,
 // which releases it.
@@ -2151,7 +2151,9 @@ static int hold_lock_briefly(const char *path) {
     if (fd < 0 || fcntl(fd, F_SETLK, &lock) || write(lock_taken_fd, "l", 1) != 1) return 0;
     struct timespec time = {0, 50 * 1000000L};
     nanosleep(&time, NULL);
-    return 1;
+    // Said before the lock goes, with the process: a lock granted before this byte was granted
+    // while this process held it.
+    return write(lock_taken_fd, "u", 1) == 1;
 }
 
 // Locks hold between processes, so the file they are on is one that every process of the test
@@ -2223,14 +2225,14 @@ static void check_locks(void) {
     int signalled = read(ends[0], &byte, 1) == 1;
     int rw = open(path, O_RDWR);
     struct flock wanted = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
     int waited = fcntl(rw, F_SETLKW, &wanted) == 0;
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    long elapsed_ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+    // Granted only once the child let go of it: its last byte is in the pipe already. Whether the
+    // call had to wait for that is the scheduler's; that it was not granted before is the lock's.
+    struct pollfd after = {.fd = ends[0], .events = POLLIN};
+    waited = waited && poll(&after, 1, 0) == 1 && read(ends[0], &byte, 1) == 1 && byte == 'u';
     // The child is waited for whatever the rest says: one left unreaped is a later check's child.
     int child_ok = exit_status(pid) == 0;
-    report("fcntl-setlkw", signalled && waited && elapsed_ms >= 20 && child_ok, "F_SETLKW did not wait");
+    report("fcntl-setlkw", signalled && waited && child_ok, "F_SETLKW took the lock before its holder let go");
     close(rw);
     close(ends[0]);
     close(other);
