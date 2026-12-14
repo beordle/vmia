@@ -7,7 +7,9 @@
 #
 # Options:
 #   --version TAG    a release tag (default: the newest release, from the redirect of GitHub's
-#                    https://github.com/REPO/releases/latest; no GitHub API call)
+#                    https://github.com/REPO/releases/latest; no GitHub API call), or nightly: the
+#                    prerelease built from main each night whose suites passed, from GitHub alone
+#                    (never the default)
 #   --prefix DIR     install into DIR/lib/vmia, with DIR/bin/vmia a link to it (default: ~/.local)
 #   --repo OWNER/REPO  another GitHub repository whose releases to use (default: REPO below,
 #                    beordle/vmia)
@@ -29,7 +31,8 @@
 #
 # Where the files come from: the release's archives and SHA256SUMS.txt from the wisp.me download
 # mirror (MIRROR below, which the release workflow fills after it publishes on GitHub), else from
-# the GitHub Release itself. The archive must match its line in that SHA256SUMS.txt, or nothing is
+# the GitHub Release itself: a mirror without the version, or with only part of it, is passed over.
+# The nightly is not mirrored (the mirror's files never change; the nightly's do every night). The archive must match its line in that SHA256SUMS.txt, or nothing is
 # installed. Nothing is sent anywhere but the downloads themselves. Design:
 # runtime/refactor/51-release.md, section 3.
 #
@@ -140,7 +143,10 @@ install_vmia() {
             if [ -z "$version" ]; then
                 version=$(latest_tag)
             fi
-            bases="$MIRROR/$version https://github.com/$REPO/releases/download/$version"
+            case "$version" in
+                nightly) bases="https://github.com/$REPO/releases/download/nightly" ;;
+                *) bases="$MIRROR/$version https://github.com/$REPO/releases/download/$version" ;;
+            esac
             ;;
         https://*) bases=${from%/} ;;
         *://*) fail "--from takes a directory or an https URL: $from" ;;
@@ -205,6 +211,10 @@ install_vmia() {
     vmia=$prefix/bin/vmia
 
     printf 'vmia install: %s installed in %s, run as %s\n' "$(cat "$dest/BUILD-INFO")" "$dest" "$vmia"
+    if [ "$version" = nightly ]; then
+        printf '%s\n' 'vmia install: this is the nightly prerelease, built from main; run the installer again without' \
+            '--version for the newest release.'
+    fi
     if [ "$target" = "$host" ]; then
         "$vmia" --version >/dev/null || fail "the installed vmia does not run on this machine"
     fi
@@ -306,8 +316,8 @@ main() {
         *) fail "not a GitHub repository: $REPO" ;;
     esac
     case "$version" in
-        ''|v[0-9]*.*[0-9]*) ;;
-        *) fail "not a release tag: $version (one looks like v0.1.0 or v0.1.0-alpha.1)" ;;
+        ''|nightly|v[0-9]*.*[0-9]*) ;;
+        *) fail "not a release tag: $version (one looks like v0.1.0 or v0.1.0-alpha.1, or is nightly)" ;;
     esac
     case "$version" in *[!A-Za-z0-9._-]*) fail "not a release tag: $version" ;; esac
     # The snapshot's URL: https only, and no characters a shell or a terminal would read as anything

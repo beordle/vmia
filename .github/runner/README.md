@@ -9,8 +9,9 @@ repository requires reviewing both layers. A skipped job is no evidence of a pas
 | Event | Allowed work |
 | --- | --- |
 | Push to `main` | Release preflight and runtime checks if enabled |
-| Manual dispatch on `main` | Preflight, SDK, runtime or a release dry run |
-| New `vX.Y.Z` or prerelease tag | Full build and native release |
+| Manual dispatch on `main` | Preflight, SDK, runtime, a release dry run or nightly, or the site of a release tag (`site.yml`, Linux only) |
+| Schedule on `main` | The nightly prerelease (`release.yml` only) |
+| New `vX.Y.Z` or prerelease tag | Full build and native release, then the site from the same tag |
 | New `npm/vX.Y.Z-alpha.N` tag | SDK build and npm alpha publication |
 
 Tag workflows check ancestry against `main` before running the build. GitHub takes
@@ -42,10 +43,14 @@ include the current safeguards. Never rerun a historical workflow to bypass thes
 - No project runner holds a write credential. The GitHub release job runs on a
   GitHub-hosted runner without a checkout, with `contents: write` as its only
   permission; the npm publish job uses its GitHub-hosted OIDC flow the same way
-  (runtime/refactor/51-release.md, section 4). Only the optional wisp.me mirror
-  needs a separate clean VM with the `vmia-publish` label and R2 credentials:
-  restrict it to reviewed release tags, destroy it after the job, and install
-  GNU coreutils, AWS CLI and curl. Never give a build host that label.
+  (runtime/refactor/51-release.md, section 4). The nightly prerelease, the optional
+  wisp.me mirror (R2 keys) and the site's deploy (the Cloudflare token) run the same
+  way, each on a GitHub-hosted VM of its own; the `vmia-publish` label is no longer
+  used. The site's page is built on the Linux runner, without the token.
+- After a change to `guard.sh` or `guard.ps1` (as for the nightly's `schedule` and
+  `site.yml`), reinstall the reviewed copies on every host as above and rerun
+  `tests/release/runner_policy.py`: until then the hosts run the old hook, which
+  refuses the new jobs.
 
 ## In a public repository
 
@@ -56,7 +61,8 @@ untrusted workflows or undo changes to a runner account. Follow
 - The runners stay persistent and shared; what keeps others' code off them is the
   two layers above: every self-hosted job's condition names this repository and the
   maintainer, and the hook admits only pushes to `main`, dispatches on `main`, the merge
-  queue's candidates for `main` (`merge_group`, `runtime.yml` only) and new release tags
+  queue's candidates for `main` (`merge_group`, `runtime.yml` only), the nightly schedule
+  on `main` (`release.yml` only) and new release tags
   (`guard.sh`, `guard.ps1`; `tests/release/runner_policy.py`). A pull request never
   reaches them: the hook refuses every `pull_request` event, and a pull request's code
   runs here only once the maintainer has put it in the merge queue
@@ -65,7 +71,7 @@ untrusted workflows or undo changes to a runner account. Follow
   (`.github/workflows/ci.yml`), which hold no secret and only `contents: read`. The
   macOS archive runs on GitHub's hosted Apple Silicon runner the same way (`suites.yml`'s
   `macos-cross`, `release.yml`'s `verify-macos`), after a job of these runners built it:
-  pushes to `main`, dispatches and release tags only.
+  pushes to `main`, dispatches, the nightly and release tags only.
 - Protect `main`, release tags and CI configuration with repository rules. Require
   review for workflow changes and approval for all outside collaborators when
   available. CODEOWNERS alone does not enforce review.

@@ -49,6 +49,8 @@ Silicon 上经 Rosetta。
 不需要管理员权限：`~/.local/bin/vmia`，或 `%LOCALAPPDATA%\Programs\vmia\vmia.exe`（加进用户 PATH）。
 `~/.local/bin` 不一定在 PATH 上；这时安装脚本会打印要输入的完整路径，以及把它加进 PATH 的那一行。
 想从源码构建，见英文 README 的 [Build from source](README.md#build-from-source)。
+它们装最新的正式版本；`--version nightly`（Windows 上 `-Version nightly`）改装 `main` 每晚的预发布版。
+每个版本改了什么见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 和别的方案有什么不同
 

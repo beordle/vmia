@@ -55,6 +55,8 @@ The installers download a release archive from the wisp.me download mirror, or f
 into your user directory without administrator rights: `~/.local/bin/vmia`, or
 `%LOCALAPPDATA%\Programs\vmia\vmia.exe` (added to your user PATH). `~/.local/bin` is not on every
 PATH; the installer then prints the full path to type and the line that adds it. To build from source, see [Build from source](#build-from-source).
+They install the newest release; `--version nightly` (`-Version nightly` on Windows) installs the
+nightly prerelease of `main` instead. What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Why it is different
 

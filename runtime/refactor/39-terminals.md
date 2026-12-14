@@ -220,7 +220,9 @@ WebKit 上找到并修了的（都是我们的）：WebKit 在 IndexedDB 里存�
   没变的不传（AOT 模块的名字是内容哈希，换翻译器才会重传）。
 
 现在的构建：`build_web.sh --wisp wss://proxy.wisp.me/ --wisp-ticket /ticket --repo https://github.com/OWNER/REPO ROOTFS OUT`
-（仓库名由运营者定），部署：`deploy.sh OUT play.wisp.me snap.wisp.me`。检查 H：横幅在没有 `repo` 的站点上没有链接，在
+（仓库是 `https://github.com/beordle/vmia`），部署：`deploy.sh OUT play.wisp.me snap.wisp.me`。这两步现在由
+`.github/workflows/site.yml` 对每个版本标签做（51-release.md 第 4.3 节）：公开站点和它给出的安装脚本跟着
+Release 走，不从 main、也不从某个人的检出部署；手动部署只用于别的 Cloudflare 账户或本地试验。检查 H：横幅在没有 `repo` 的站点上没有链接，在
 `site.json` 有 `repo` 的页面上链接到它；栏下一行有 curl 和 PowerShell 两行；没有 `?push=` 时 Push Back 藏着。
 
 2026-12-08 部署在 `https://wisp.me/`：headless Chromium（经本容器的代理）3.1 秒出提示符

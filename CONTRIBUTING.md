@@ -38,7 +38,6 @@ Build runners use the default GitHub labels plus `vmia`. Register each runner se
 | `self-hosted, macOS, ARM64, vmia` | `VMIA_MACOS_RUNNER=true` | Apple Silicon and Rosetta preflight, required for full releases |
 | `self-hosted, Linux, ARM64, vmia` | `VMIA_LINUX_ARM64_RUNNER=true` | Build and render with the Linux ARM64 archive |
 | `self-hosted, Windows, ARM64, vmia` | `VMIA_WINDOWS_ARM64_RUNNER=true` | Render with the staged ARM64 ZIP in Windows PowerShell |
-| `self-hosted, Linux, X64, vmia-publish` | `VMIA_RELEASE_RUNNER=true` | Dedicated GitHub Release and optional mirror publisher |
 
 The Windows x64 job extracts the verified ZIP and runs the checked-in counter with `--sandbox none`. Only the fixed counter may run unsandboxed. In Session 0 the job skips Blender because AppContainer requires an interactive desktop. Use an isolated interactive Windows runner for the Blender check. The Linux staging host needs zip and Python 3.12 or later.
 
@@ -67,7 +66,15 @@ In the staged Windows directory, extract the matching ZIP and run `./windows_ble
 
 The separate runtime workflow needs additional tools including Clang, Wine and Bash. Its platform probes default to Linux x64 and Windows x64. Set `VMIA_PROBE_LANES` to a JSON array of provisioned lanes when changing that matrix.
 
-Only the maintainer's pushes to `main`, dispatches on `main` and release tags run on the project's own runners. Pull requests, forks' included, are checked by `.github/workflows/ci.yml` on GitHub's hosted runners and never reach the project's runners. See the [runner policy](.github/runner/README.md) for setup and tests.
+Only the maintainer's pushes to `main`, dispatches on `main`, the nightly schedule on `main` and release tags run on the project's own runners. Pull requests, forks' included, are checked by `.github/workflows/ci.yml` on GitHub's hosted runners and never reach the project's runners. See the [runner policy](.github/runner/README.md) for setup and tests.
+
+## Releases
+
+Only the maintainer cuts releases, from `main` once its suites are green; the steps are in [RELEASE_SUPPORT.md](RELEASE_SUPPORT.md) and the design in [runtime/refactor/51-release.md](runtime/refactor/51-release.md) (sections 4 and 5.1). In short:
+
+- **Changelog.** A pull request with a user-visible change adds a line to the `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md). Before a tag, that section becomes the version's (`## [X.Y.Z-PRE] - DATE`); the release workflow publishes it as the notes and refuses a tag without one.
+- **Tag.** Pushing `vX.Y.Z-PRE` on a commit of `main` builds, verifies and publishes the GitHub Release (latest), mirrors it to wisp.me/downloads, and deploys play.wisp.me and its installers from the same tag. What users install follows tags, not `main`.
+- **Nightly.** Each night `main`'s newest commit whose suites passed is published as the prerelease `nightly` (`install.sh --version nightly`); default installs never get it.
 
 ## Architecture & Coding Rules
 

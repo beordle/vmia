@@ -212,7 +212,11 @@ commit, and main moves only when the required checks (`merge queue`, `linux`) pa
 and the letters of what you changed are enough before the pull request. The project's runners are
 shared with other projects, and their job-start hook (`.github/runner/guard.sh`, installed by the
 host's administrator) runs only reviewed code: the maintainer's queue candidates, pushes to main, a
-manual run on main and release tags. The macOS jobs run after the commit is on main.
+manual run on main, the nightly schedule on main and release tags. The macOS jobs run after the
+commit is on main. What users install follows release tags, not main: a `v*` tag publishes the
+GitHub Release and deploys play.wisp.me from the same tag, each night's prerelease `nightly` is
+main's newest commit whose suites passed, and a user-visible change adds a line to `CHANGELOG.md`'s
+`[Unreleased]` (`runtime/refactor/51-release.md`, sections 4 and 5.1).
 `.github/workflows/regression.yml` (the suites on any branch, tag or commit) is refused by that hook.
 
 Underlying scripts (still usable directly when running a single letter or sanitizer):
