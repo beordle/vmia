@@ -75,35 +75,63 @@ The work is split by **whether its result depends on the machine**, not by how h
 
 ### 6.1 The hosted jobs
 
-`ci.yml`'s `hosted` job is a matrix of one job per letter, and L in four shards, all at once; each
-calls `.github/actions/hosted-check`, which prints the CPU (`model name` and its flags), installs
-zig (and qemu-user for X on x86-64), unpacks Alpine's minirootfs (checked against its SHA-256) for
-L, and runs `check_build.sh --only LETTER` with `LINUX_TEST_SHARD=I/4` for a shard. The failures
-and flakes go into the job's summary (`tests/flaky/flaky.py report`), the output of a failed check
-into an artifact.
+`ci.yml`'s `hosted` job is a matrix of seven jobs, all at once: the short letters several to a job,
+X alone, and L in four shards. Each calls `.github/actions/hosted-check`, which takes one letter, a
+list of letters separated by commas (`A,B,C,D,E,R`), or a shard (`L I/4`); it prints the CPU
+(`model name` and its flags), installs what the letters need (actionlint and PyYAML for A, zig,
+qemu-user for X on x86-64), unpacks Alpine's minirootfs (checked against its SHA-256) for L and V,
+and runs one `check_build.sh --only LETTERS`, with `LINUX_TEST_SHARD=I/4` for a shard.
+`check_build.sh` runs the letters of a stage at once and prints a line of result for each
+(`check E: ok [70s]`), which goes into the job's summary; the failures and flakes go there too
+(`tests/flaky/flaky.py report`), and the output of a failed check into an artifact.
 
 | Job | Runs | Runner |
 | --- | --- | --- |
-| `A`, `B`, `C`, `D`, `G`, `W`, `R (ubuntu-24.04)` | those letters of `check_build.sh` (A with actionlint 1.7.9, pinned by SHA-256) | ubuntu-24.04 |
-| `E (ubuntu-24.04)` | `tests/core`, `tests/cli`, the flaky self-test | ubuntu-24.04 |
+| `A,B,C,D,E,R (ubuntu-24.04)` | A (with actionlint 1.7.9, pinned by SHA-256), the macOS objects (B), the Windows x64 and ARM64 workers (C, D), `tests/core`, `tests/cli` and the flaky self-test (E), the retired snapshot formats (R) | ubuntu-24.04 |
+| `G,W (ubuntu-24.04)` | the macOS and iOS links (G), the Windows host layer's tests (W) | ubuntu-24.04 |
 | `X (ubuntu-24.04)` | `tests/arch/run.sh x86_64` and `aarch64` (guests on three CPUs of qemu-aarch64) | ubuntu-24.04 |
 | `L I/4 (ubuntu-24.04)` | the I-th shard of `tests/linux/run.sh` and of L's other steps | ubuntu-24.04 |
 | `linux` | passes when every job of `hosted` did: the check the ruleset requires | ubuntu-24.04 |
-| `E`, `X`, `L`, `V (ubuntu-24.04-arm)` | section 6.3 | ubuntu-24.04-arm |
+| `E,X,L (ubuntu-24.04-arm)`, `V (ubuntu-24.04-arm)` | section 6.3 | ubuntu-24.04-arm |
 | `macos-xcode` | the Xcode build, compile only | macos-15 |
+
+A pull request gets 11 jobs: seven of `hosted`, two of `arm64`, `macos-xcode` and `linux`.
+
+Why not one job per letter. GitHub's free plan runs at most 20 hosted jobs at once for the whole
+repository. One job per letter gave a pull request 19 (13 of `hosted`, four of `arm64`,
+`macos-xcode`, `linux`): with five pull requests open, every run waited in the queue for runners,
+main's pushes included. Most of those jobs were short: in the run of pull request
+`claude/ci-split` (run 49305906212) A took 0.6 minutes, B 0.8, D 1.0, E 1.4, C 1.5, R 1.5, W 3.0, G
+3.6, and of each about half a minute was the job's setup (checkout, zig, the cache); the long ones
+were X (5.4) and the shards of L (3.3, 6.0, 8.8, 4.9). So the short letters share a job, balanced
+so that none is longer than the slowest shard: `A,B,C,D,E,R` (about 6 minutes of work alone) and
+`G,W` (about 6). X and the shards of L keep a job each: they are the long ones and the ones whose
+result depends on the machine, so a failure there names its job. On ARM64, E, X and L (1.1, 2.5
+and 2.1 minutes) share a job and V (6.0) keeps its own. The slowest job is still a shard of L;
+these sums are estimates from one run, and only a real run says what sharing four CPUs among the
+letters of a stage costs.
+
+Superseded runs. `ci.yml`'s and `runtime.yml`'s `concurrency` puts the runs of one pull request in
+one group, `cancel-in-progress` only for the event `pull_request`: a newer push cancels the run of
+the older head, and `runtime.yml`'s `merge queue` then reports on the newest head. Every other run
+(a push to main, a queue candidate, the daily run, a dispatch) is in a group of its own, keyed by its
+run's id: it is never cancelled, and never held back as the pending run of a group (GitHub keeps
+one pending run a group and cancels the older pending one even without `cancel-in-progress`), so
+each commit of main keeps its run as a record. `suites.yml` is called by those two (and by
+`regression.yml`, whose own group is by ref) and has no group of its own.
 
 `linux` keeps its name so that the ruleset (section 3) stays as it is: it `needs` the matrix and
 fails unless the matrix's result is `success`.
 
 Time. Before the split one job ran `--all-quick` (A B C D E G V W X L R on four CPUs at once):
-about 40 minutes, L alone 15 of them under the others' load. Now each job has its four CPUs to
-itself. Measured on a 4-CPU container (not a hosted runner): check L whole takes 217 s with warm
+about 40 minutes, L alone 15 of them under the others' load. Now X and each shard of L have their
+four CPUs to themselves. Measured on a 4-CPU container (not a hosted runner): check L whole takes 217 s with warm
 caches (15 s of build, three minutes of guests, 15 s of L's other steps); `check_build.sh --only L`
 with `LINUX_TEST_SHARD=I/4` took 57, 71, 99 and 76 s; X alone 235 s, E 70 s. On a hosted runner the
 build is cold unless the daily cache is there (the old single job's log does not separate it), and
 the runners are slower than that container: the expected wall time of `ci.yml` is that of its
-slowest job, G, W, X or a shard of L, guessed at 10 to 15 minutes against about 40 before; only a real
-run says.
+slowest job, X or a shard of L, guessed at 10 to 15 minutes against about 40 before. The first
+hosted runs with one job per letter had a shard of L as their slowest job, at 9 to 10 minutes.
 
 ### 6.2 Shards of check L
 
@@ -193,15 +221,17 @@ red, on main's page of runs.
 ### 6.5 Caches
 
 Each hosted job keeps the cache of objects (`tools/objects.sh`) and zig's global cache in
-`actions/cache`, keyed by runner, letter and zig's version. Only the daily run on main saves one,
+`actions/cache`, keyed by runner, the job's letters (`ABCDER`, `GW`, `X`, `L`) and zig's version;
+the shards of L share one. Only the daily run on main saves one,
 built from nothing (it restores none): a pull request's run, a fork's included, only reads, so it
 cannot put objects into a cache that main's runs use, and a cache is one build, never an
 accumulation of every commit's. A job that finds no cache builds from nothing, as before.
 
 ### 6.6 Not done, not verified
 
-- No hosted run of this layout yet: the times above are a container's, the jobs' `if`s and the
-  matrix are checked by actionlint alone.
+- No hosted run of the jobs that share letters yet (section 6.1): their times are sums of one run's
+  jobs, their `if`s and the matrix are checked by actionlint alone, and the first runs build
+  without a cache until the daily run on main saves one under the new keys.
 - The ARM64 jobs ran once, before the fixes of section 6.3; the fixes have not run there.
 - `ubuntu-22.04`'s qemu-user (6.2) may lack a CPU model X names (`neoverse-n1`); the daily run will
   say.

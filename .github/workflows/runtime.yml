@@ -20,9 +20,12 @@ on:
         type: boolean
         default: false
 
-# A newer push to a pull request replaces its run; main's and the queue's runs all finish.
+# A newer push to a pull request replaces its run (its `merge queue` then reports on the newest head);
+# main's, the queue's and a dispatch's runs all finish. Those have a group of their own, their run's
+# id, so that none waits for another run of the same commit (a push and a dispatch) or, pending, is
+# cancelled by a third.
 concurrency:
-  group: runtime-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  group: runtime-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
