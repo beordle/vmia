@@ -153,7 +153,7 @@ static uint64_t field(const Lift *l, size_t pos, unsigned size) {
 }
 
 static uint64_t sext_bytes(uint64_t v, unsigned size) {
-    if (size >= 8) return v;
+    if (!size || size >= 8) return v; // no bytes to extend, or all of them
     uint64_t sign = UINT64_C(1) << (8 * size - 1);
     v &= (sign << 1) - 1;
     return (v ^ sign) - sign;
