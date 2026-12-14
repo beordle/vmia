@@ -1046,6 +1046,154 @@ static void test_diff_paged_window_and_multiblock_loop(void) {
         CHECK_EQ(st_jit.x[0], expected);
     }
 }
+
+typedef struct {
+    unsigned char raw[16384];
+    uint64_t pc;
+} BigState;
+
+static const IrGuest big_guest = {
+    .name = "big",
+    .state_size = sizeof(BigState),
+    .pc_offset = (uint32_t)offsetof(BigState, pc),
+};
+
+static void test_diff_round4_canaries_bigstate_and_isa_families(void) {
+    // 1. Exact-fit and overflow canary fuzzing: cap_words = 0 .. exact_words
+    {
+        IrBlock b;
+        ir_block_init(&b, &test_guest);
+        ir_begin_insn(&b, 0xe000);
+        IrValue a = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[0]));
+        IrValue bv = ir_get(&b, IR_I64, (uint32_t)offsetof(TestState, r[1]));
+        IrValue c = ir_bin(&b, IR_ADD, a, bv);
+        ir_exit_if(&b, ir_cmp(&b, IR_EQ, c, ir_const(&b, IR_I64, 0)), IR_TRAP_DIVIDE, 1);
+        ir_put(&b, (uint32_t)offsetof(TestState, r[2]), c);
+        ir_term_jump(&b, 0xe004);
+
+        uint32_t full[512];
+        size_t exact = 0;
+        CHECK_EQ(ir_a64_emit(&b, full, 512, &exact), 0);
+        CHECK(exact > 8 && exact < 500);
+
+        for (size_t cap = 0; cap <= exact; ++cap) {
+            uint32_t guarded[516];
+            for (size_t i = 0; i < 516; ++i) guarded[i] = 0xa5a5a5a5u;
+            size_t got = 0;
+            int rc = ir_a64_emit(&b, guarded + 2, cap, &got);
+            // Leading and trailing canaries must never be touched!
+            CHECK_EQ(guarded[0], 0xa5a5a5a5u);
+            CHECK_EQ(guarded[1], 0xa5a5a5a5u);
+            CHECK_EQ(guarded[2 + cap], 0xa5a5a5a5u);
+            CHECK_EQ(guarded[3 + cap], 0xa5a5a5a5u);
+            if (cap < exact) {
+                CHECK_EQ(rc, -1);
+            } else {
+                CHECK_EQ(rc, 0);
+                CHECK_EQ(got, exact);
+            }
+        }
+        ir_block_destroy(&b);
+    }
+
+    // 2. Large state offsets (> 4095 for I8, > 8190 for I16, > 16380 for I32)
+    {
+        IrBlock b;
+        ir_block_init(&b, &big_guest);
+        ir_begin_insn(&b, 0xe100);
+        IrValue v8 = ir_get(&b, IR_I8, 5001);
+        IrValue v16 = ir_get(&b, IR_I16, 9002);
+        IrValue v32 = ir_get(&b, IR_I32, 16372);
+        IrValue v64 = ir_get(&b, IR_I64, 16360);
+        IrValue vv = ir_get(&b, IR_V128, 12000);
+        ir_put(&b, 5003, ir_bin(&b, IR_XOR, v8, ir_const(&b, IR_I8, 0x5a)));
+        ir_put(&b, 9006, ir_bin(&b, IR_ADD, v16, ir_const(&b, IR_I16, 0x1234)));
+        ir_put(&b, 16376, ir_bin(&b, IR_SUB, v32, ir_const(&b, IR_I32, 77)));
+        ir_put(&b, 16352, ir_bin(&b, IR_ADD, v64, ir_const(&b, IR_I64, 999)));
+        ir_put(&b, 12016, ir_un(&b, IR_NOT, vv));
+        ir_term_jump(&b, 0xe104);
+
+        BigState *st = (BigState *)calloc(1, sizeof(BigState));
+        CHECK(st != NULL);
+        for (size_t i = 0; i < sizeof(st->raw); ++i) st->raw[i] = (unsigned char)(i * 23u + 1u);
+        TestRam ram;
+        memset(&ram, 0, sizeof(ram));
+        diff_block(&b, st, sizeof(*st), &ram, 1);
+        free(st);
+        ir_block_destroy(&b);
+    }
+
+    // 3. Broad real AArch64 ISA families lifted & diffed against ir_interp_run:
+    //    adds/adcs/subs/sbcs/ccmp/csinc/csinv/csneg/extr/ubfm/sbfm/smaddl/umaddl/
+    //    ldp/stp/ldrsb/ldrsh/ldrsw/fadd/fdiv/fsqrt/fcmp/scvtf/fcvtzs + NEON add/mul/eor.
+    {
+        const uint32_t prog[] = {
+            0xab010002u, // adds x2, x0, x1
+            0xba030044u, // adcs x4, x2, x3
+            0xeb040025u, // subs x5, x1, x4
+            0xfa050086u, // sbcs x6, x4, x5
+            0xfa4600a0u, // ccmp x5, x6, #0, eq
+            0x9a8614a7u, // csinc x7, x5, x6, ne
+            0xda87b0c8u, // csinv x8, x6, x7, lt
+            0xda88c4e9u, // csneg x9, x7, x8, gt
+            0x93c8290au, // extr x10, x8, x8, #10
+            0xd3453d2bu, // ubfm x11, x9, #5, #15
+            0x93433d4cu, // sbfm x12, x10, #3, #15
+            0x9b2c2d6du, // smaddl x13, w11, w12, x11
+            0x9ba9318eu, // umaddl x14, w12, w9, x12
+            0xa9003bfdu, // stp x29, x14, [x31, #0]  (sp = x31 = 64)
+            0xa94043ffu, // ldp x31? no, use x15/x16 below:
+            0xa94043efu, // ldp x15, x16, [x31, #0]
+            0x398003f1u, // ldrsb x17, [sp, #0]
+            0x798003f2u, // ldrsh x18, [sp, #0]
+            0xb98003f3u, // ldrsw x19, [sp, #0]
+            0x9e620000u, // scvtf d0, x0
+            0x9e620021u, // scvtf d1, x1
+            0x1e612802u, // fadd d2, d0, d1
+            0x1e611843u, // fdiv d3, d2, d1
+            0x1e61c064u, // fsqrt d4, d3
+            0x1e612080u, // fcmp d4, d1
+            0x9e780094u, // fcvtzs x20, d4
+            0x4e218402u, // add v2.16b, v0.16b, v1.16b
+            0x4e211c43u, // eor v3.16b, v2.16b, v1.16b
+            0x4ea19c64u, // mul v4.4s, v3.4s, v1.4s
+            0xd65f03c0u, // ret
+        };
+        // Drop the accidental placeholder at index 14 by copying cleanly without it:
+        uint32_t clean[32];
+        size_t nclean = 0;
+        for (size_t i = 0; i < sizeof(prog) / sizeof(prog[0]); ++i) {
+            if (i == 14) continue;
+            clean[nclean++] = prog[i];
+        }
+
+        ProgBuf pb = {0x700000, (const unsigned char *)clean, nclean * 4};
+        AArch64LiftSource src = {&pb, prog_fetch};
+        AArch64LiftOptions opt;
+        memset(&opt, 0, sizeof(opt));
+        IrBlock b;
+        ir_block_init(&b, &aarch64_ir_guest);
+        CHECK_EQ(aarch64_lift_block(&b, 0x700000, &src, &opt), 0);
+        ir_optimize(&b);
+
+        TestRam ram;
+        uint64_t seed = UINT64_C(0xfeedface12345678);
+        for (size_t i = 0; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)xorshift64(&seed);
+
+        for (int iter = 0; iter < 150; ++iter) {
+            AArch64CpuState st;
+            memset(&st, 0, sizeof(st));
+            for (int r = 0; r < 31; ++r) st.x[r] = xorshift64(&seed);
+            for (int v = 0; v < 4; ++v) {
+                for (int k = 0; k < 16; ++k) st.vreg[v][k] = (unsigned char)xorshift64(&seed);
+            }
+            st.sp = 64;
+            st.pc = 0x700000;
+            diff_block(&b, &st, sizeof(st), &ram, iter & 1);
+        }
+        ir_block_destroy(&b);
+    }
+}
 #endif
 
 static void test_emit_compile_only(void) {
@@ -1080,6 +1228,7 @@ int main(void) {
     test_diff_redteam_cold_state_v128_fp();
     test_diff_atomics_narrow_calls_and_unaligned_mem();
     test_diff_paged_window_and_multiblock_loop();
+    test_diff_round4_canaries_bigstate_and_isa_families();
     jit_fini();
 #endif
     return check_result();
