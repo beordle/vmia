@@ -14,6 +14,10 @@ if ($ref -ceq 'refs/heads/main') {
     } elseif ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch') {
         $allowed = 'release-preflight', 'runtime', 'release'
     }
+} elseif ($env:GITHUB_EVENT_NAME -ceq 'merge_group' -and
+          $ref -cmatch '\Arefs/heads/gh-readonly-queue/main/pr-[0-9]+-[0-9a-f]{40}\z') {
+    # The merge queue's candidate for main: the maintainer put the pull request in the queue.
+    $allowed = @('runtime')
 } elseif ($push -and $payload.created -is [bool] -and $payload.created -and
           $ref -cmatch '\Arefs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z') {
     $allowed = @('release')

@@ -55,11 +55,12 @@ untrusted workflows or undo changes to a runner account. Follow
 
 - The runners stay persistent and shared; what keeps others' code off them is the
   two layers above: every self-hosted job's condition names this repository and the
-  maintainer, and the hook admits only pushes to `main`, dispatches on `main` and new
-  release tags (`guard.sh`, `guard.ps1`; `tests/release/runner_policy.py`). A pull
-  request from a fork never reaches them: `runtime.yml`'s gate requires the head to be
-  a branch of this repository, pushed by the maintainer, and the hook refuses every
-  `pull_request` event anyway.
+  maintainer, and the hook admits only pushes to `main`, dispatches on `main`, the merge
+  queue's candidates for `main` (`merge_group`, `runtime.yml` only) and new release tags
+  (`guard.sh`, `guard.ps1`; `tests/release/runner_policy.py`). A pull request never
+  reaches them: the hook refuses every `pull_request` event, and a pull request's code
+  runs here only once the maintainer has put it in the merge queue
+  (`runtime/refactor/53-merge-queue.md`).
 - Everyone else's pull requests and pushes are checked on GitHub's hosted runners
   (`.github/workflows/ci.yml`), which hold no secret and only `contents: read`. The
   macOS archive runs on GitHub's hosted Apple Silicon runner the same way (`suites.yml`'s

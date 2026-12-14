@@ -44,6 +44,16 @@ class RunnerPolicy(unittest.TestCase):
         self.check(False, workflow="unreviewed")
         self.check(False, workflow="npm-publish")
 
+    def test_merge_group(self):
+        queue = "refs/heads/gh-readonly-queue/main/pr-12-" + "0123456789abcdef" * 2 + "01234567"
+        self.check(True, ref=queue, kind="merge_group", workflow="runtime")
+        self.check(False, ref=queue, kind="merge_group", workflow="release")
+        self.check(False, ref=queue, kind="merge_group", workflow="release-preflight")
+        self.check(False, ref=queue, kind="push", workflow="runtime")
+        self.check(False, ref="refs/heads/gh-readonly-queue/topic/pr-1-" + "0" * 40,
+                   kind="merge_group", workflow="runtime")
+        self.check(False, ref=queue, kind="merge_group", workflow="runtime", GITHUB_TRIGGERING_ACTOR="someone")
+
     def test_identity(self):
         # The repository is public: whether it is private decides nothing, who and what does.
         self.check(True, private=True)
