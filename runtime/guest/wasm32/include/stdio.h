@@ -53,6 +53,8 @@ void funlockfile(FILE *fp);
 int ungetc(int c, FILE *fp);
 int setvbuf(FILE *fp, char *buf, int mode, size_t size);
 char *fgets(char *s, int size, FILE *fp);
+ssize_t getdelim(char **lineptr, size_t *n, int delim, FILE *stream);
+ssize_t getline(char **lineptr, size_t *n, FILE *stream);
 int fputc(int c, FILE *fp);
 int putc(int c, FILE *fp);
 int fputs(const char *s, FILE *fp);

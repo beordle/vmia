@@ -267,7 +267,7 @@ if [ "\$HAS_C_SRC" = 1 ]; then
     done
     # shellcheck disable=SC2086
     "\$ZIG" cc \$COMMON -nostdlib \\
-        -Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=262144 \\
+        -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=262144 \\
         \$NEW_ARGS \\
         "\$SDK/lib/libvmia_libc.a" \\
         "\$SDK/lib/libvmia_musl_pure.a" \\
@@ -277,7 +277,7 @@ fi
 
 # shellcheck disable=SC2086
 exec "\$ZIG" cc \$COMMON -nostdlib \\
-    -Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=262144 \\
+    -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=262144 \\
     "\$@" \\
     "\$SDK/lib/libvmia_libc.a" \\
     "\$SDK/lib/libvmia_musl_pure.a" \\

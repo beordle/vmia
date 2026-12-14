@@ -45,6 +45,7 @@ unsigned long strtoul(const char *s, char **endptr, int base);
 long long strtoll(const char *s, char **endptr, int base);
 unsigned long long strtoull(const char *s, char **endptr, int base);
 int mkstemp(char *tmpl);
+int mkostemp(char *tmpl, int flags);
 char *mkdtemp(char *tmpl);
 char *realpath(const char *path, char *resolved_path);
 void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *));

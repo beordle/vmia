@@ -20,6 +20,15 @@ extern "C" {
 #define W_OK 2
 #define R_OK 4
 
+#define _SC_CLK_TCK           2
+#define _SC_OPEN_MAX          4
+#define _SC_PAGESIZE         30
+#define _SC_PAGE_SIZE        _SC_PAGESIZE
+#define _SC_NPROCESSORS_CONF 83
+#define _SC_NPROCESSORS_ONLN 84
+
+long sysconf(int name);
+
 ssize_t read(int fd, void *buf, size_t count);
 ssize_t write(int fd, const void *buf, size_t count);
 ssize_t pread(int fd, void *buf, size_t count, off_t offset);

@@ -305,6 +305,7 @@ function rewriteFunctionBody(
   const instrs = [];
   let siteCount = 0;
   let hasEh = false;
+  let hasIndirectSite = false;
   let p = codeStart;
   while (p < codeEnd) {
     const start = p;
@@ -313,6 +314,9 @@ function rewriteFunctionBody(
     let siteId = 0;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
+    } else if (st.op === 0x11) {
+      siteId = ++siteCount;
+      hasIndirectSite = true;
     }
     instrs.push({op: st.op, start, end: st.next, imm0: st.imm0, blockType: st.blockType, siteId, spillTypes: null});
     p = st.next;
@@ -364,8 +368,10 @@ function rewriteFunctionBody(
           if (b.inElse) b.elseSet.add(ins.siteId);
           else b.sites.add(ins.siteId);
         }
-        const ft = allFuncTypes[ins.imm0];
-        const spillCount = unreachable ? 0 : Math.max(0, valStack.length - ft.params.length);
+        const isIndirect = ins.op === 0x11;
+        const ft = isIndirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
+        const popArgs = ft.params.length + (isIndirect ? 1 : 0);
+        const spillCount = unreachable ? 0 : Math.max(0, valStack.length - popArgs);
         ins.spillTypes = unreachable ? [] : valStack.slice(0, spillCount);
         // Count max spill & arg locals needed per type
         let si32 = 0, si64 = 0, sf32 = 0, sf64 = 0;
@@ -411,6 +417,11 @@ function rewriteFunctionBody(
   addSpills(VALTYPE_I64, maxSpillI64);
   addSpills(VALTYPE_F32, maxSpillF32);
   addSpills(VALTYPE_F64, maxSpillF64);
+  let indirectIdxLocal = -1;
+  if (hasIndirectSite) {
+    indirectIdxLocal = savedLocalTypes.length;
+    savedLocalTypes.push(VALTYPE_I32);
+  }
 
   let nextExtra = savedLocalTypes.length;
   const siteLocal = nextExtra++;
@@ -432,6 +443,7 @@ function rewriteFunctionBody(
   if (maxSpillI64) extraDecls.push({count: maxSpillI64, type: VALTYPE_I64});
   if (maxSpillF32) extraDecls.push({count: maxSpillF32, type: VALTYPE_F32});
   if (maxSpillF64) extraDecls.push({count: maxSpillF64, type: VALTYPE_F64});
+  if (hasIndirectSite) extraDecls.push({count: 1, type: VALTYPE_I32}); // indirectIdxLocal
   extraDecls.push({count: 3, type: VALTYPE_I32}); // siteLocal, spLocal, retI32
   extraDecls.push({count: 1, type: VALTYPE_I64}); // retI64
   extraDecls.push({count: 1, type: VALTYPE_F32}); // retF32
@@ -624,10 +636,16 @@ function rewriteFunctionBody(
 
     if (ins.siteId) {
       openGuard(); // ensure 0-arg calls (like fork() / getpid()) are STILL guarded on rewind!
-      const calleeType = allFuncTypes[ins.imm0];
+      const isIndirect = ins.op === 0x11;
+      const calleeType = isIndirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
       const hasRet = calleeType.results.length === 1;
       const retType = hasRet ? calleeType.results[0] : 0;
       const spills = ins.spillTypes || [];
+
+      if (isIndirect) {
+        // Save table index on top of stack into indirectIdxLocal so rewind can call the exact same callee!
+        emitLocalSet(out, indirectIdxLocal);
+      }
 
       // Assign specific local indices for each spilled value (in bottom-to-top stack order)
       const spillAssign = [];
@@ -644,6 +662,10 @@ function rewriteFunctionBody(
         for (let k = 0; k < argAssign.length; ++k) emitLocalGet(out, argAssign[k]);
       }
 
+      if (isIndirect) {
+        emitLocalGet(out, indirectIdxLocal);
+      }
+
       // Normal call inside open guard:
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
       if (hasRet) emitLocalSet(out, retHolder(retType));
@@ -654,7 +676,7 @@ function rewriteFunctionBody(
       emitI32Const(out, ins.siteId);
       out.push(0x46);
       out.push(0x04, 0x40);
-      if (ins.imm0 === syscallFuncIdx) {
+      if (!isIndirect && ins.imm0 === syscallFuncIdx) {
         emitAsyncBase();
         emitI32Const(out, 0);
         emitStore(out, VALTYPE_I32, 0);
@@ -669,6 +691,7 @@ function rewriteFunctionBody(
         emitI32Const(out, 0);
         emitLocalSet(out, siteLocal);
         for (const pt of calleeType.params) emitConstZero(out, pt);
+        if (isIndirect) emitLocalGet(out, indirectIdxLocal);
         for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
         if (hasRet) emitLocalSet(out, retHolder(retType));
       }
@@ -908,6 +931,7 @@ export function instrumentNativeWasm(bytes) {
       while (p < end) {
         const st = stepInstr(buf, p);
         if (st.op === 0x10) directCalls[i].push(st.imm0);
+        else if (st.op === 0x11) directCalls[i].push(syscallFuncIdx);
         p = st.next;
       }
     }

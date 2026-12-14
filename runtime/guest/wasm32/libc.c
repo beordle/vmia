@@ -43,6 +43,10 @@
 #include "include/sys/vfs.h"
 #include "include/sched.h"
 #include "include/mntent.h"
+#include "include/dlfcn.h"
+#include "include/dlfcn.h"
+#include "include/err.h"
+#include "include/sys/syscall.h"
 
 __attribute__((import_module("vmia"), import_name("syscall")))
 extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
@@ -65,6 +69,7 @@ enum {
     NR_CHDIR = 49,
     NR_SYMLINKAT = 36,
     NR_LINKAT = 37,
+    NR_FCHMOD = 52,
     NR_FCHMODAT = 53,
     NR_FCHOWNAT = 54,
     NR_FCHOWN = 55,
@@ -84,7 +89,9 @@ enum {
     NR_SYNC = 81,
     NR_FSYNC = 82,
     NR_FDATASYNC = 83,
+    NR_EXIT = 93,
     NR_EXIT_GROUP = 94,
+    NR_FUTEX = 98,
     NR_NANOSLEEP = 101,
     NR_CLOCK_GETTIME = 113,
     NR_SCHED_YIELD = 124,
@@ -96,6 +103,7 @@ enum {
     NR_GETEUID = 175,
     NR_GETGID = 176,
     NR_GETEGID = 177,
+    NR_GETTID = 178,
     NR_SOCKET = 198,
     NR_SOCKETPAIR = 199,
     NR_BIND = 200,
@@ -115,6 +123,10 @@ enum {
     NR_EXECVE = 221,
     NR_WAIT4 = 260,
     NR_MEMFD_CREATE = 279,
+    // VMIA native wasm32 dynamic linker private syscalls (handled by host wasm_dylink loader).
+    NR_VMIA_DLOPEN  = 0x564d0001,
+    NR_VMIA_DLSYM   = 0x564d0002,
+    NR_VMIA_DLCLOSE = 0x564d0003,
 };
 
 #undef errno
@@ -865,26 +877,135 @@ long sysconf(int name) {
     return -1;
 }
 
-// ---- Standard POSIX pthread runtime (for real _LIBCPP_HAS_THREADS=1 libc++ and upstream TBB) ----
-static void *g_tls_vals[128];
+// ---- Standard POSIX pthread runtime (real M:1 cooperative threads over NR_CLONE + NR_FUTEX) ----
+#define VMIA_MAX_THREADS 64
+#define VMIA_THREAD_STACK_SZ (64 * 1024)
+#define VMIA_THREAD_ASYNC_SZ (32 * 1024)
+
+struct vmia_thread_slot {
+    int used;
+    int done;
+    void *retval;
+    void *stack_buf;
+    void *async_buf;
+    void *tls[128];
+};
+
+static struct vmia_thread_slot g_threads[VMIA_MAX_THREADS];
 static unsigned int g_tls_next_key = 0;
 
-uintptr_t pthread_self(void) { return 1; }
+static unsigned int vmia_cur_slot(void) {
+    int64_t tid = vmia_syscall(NR_GETTID, 0, 0, 0, 0, 0, 0);
+    if (tid > 0 && tid <= VMIA_MAX_THREADS) return (unsigned int)(tid - 1);
+    return 0;
+}
+
+uintptr_t pthread_self(void) {
+    int64_t tid = vmia_syscall(NR_GETTID, 0, 0, 0, 0, 0, 0);
+    return tid > 0 ? (uintptr_t)tid : 1;
+}
 int pthread_equal(uintptr_t a, uintptr_t b) { return a == b; }
 int pthread_mutexattr_init(void *a) { if (a) *(int *)a = 0; return 0; }
 int pthread_mutexattr_destroy(void *a) { (void)a; return 0; }
 int pthread_mutexattr_settype(void *a, int t) { if (a) *(int *)a = t; return 0; }
-int pthread_mutex_init(void *m, const void *a) { (void)a; if (m) *(int *)m = 0; return 0; }
+// pthread_mutex_t bit layout (32-bit int, ABI-compatible with PTHREAD_MUTEX_INITIALIZER = 0):
+//   bit 30:    recursive flag (PTHREAD_MUTEX_RECURSIVE)
+//   bits 16-23: owner tid (0 = unlocked, 1..64 = owner)
+//   bits 0-15:  lock count
+#define VMIA_MUTEX_REC_BIT   0x40000000u
+#define VMIA_MUTEX_OWNER_SH  16
+#define VMIA_MUTEX_OWNER_MSK 0x00ff0000u
+#define VMIA_MUTEX_CNT_MSK   0x0000ffffu
+
+int pthread_mutex_init(void *m, const void *a) {
+    if (m) {
+        int rec = (a && *(const int *)a == 1 /* PTHREAD_MUTEX_RECURSIVE */) ? 1 : 0;
+        *(uint32_t *)m = rec ? VMIA_MUTEX_REC_BIT : 0u;
+    }
+    return 0;
+}
 int pthread_mutex_destroy(void *m) { (void)m; return 0; }
-int pthread_mutex_lock(void *m) { (void)m; return 0; }
-int pthread_mutex_trylock(void *m) { (void)m; return 0; }
-int pthread_mutex_unlock(void *m) { (void)m; return 0; }
+int pthread_mutex_lock(void *m) {
+    if (!m) return EINVAL;
+    volatile uint32_t *lock = (volatile uint32_t *)m;
+    uint32_t me = (uint32_t)pthread_self() & 0xffu;
+    for (;;) {
+        uint32_t v = *lock;
+        uint32_t owner = (v & VMIA_MUTEX_OWNER_MSK) >> VMIA_MUTEX_OWNER_SH;
+        uint32_t cnt = v & VMIA_MUTEX_CNT_MSK;
+        if (cnt == 0) {
+            *lock = (v & VMIA_MUTEX_REC_BIT) | (me << VMIA_MUTEX_OWNER_SH) | 1u;
+            return 0;
+        }
+        if (owner == me && (v & VMIA_MUTEX_REC_BIT)) {
+            *lock = (v & ~VMIA_MUTEX_CNT_MSK) | ((cnt + 1u) & VMIA_MUTEX_CNT_MSK);
+            return 0;
+        }
+        vmia_syscall(NR_FUTEX, (int64_t)(uintptr_t)m, 0 /* FUTEX_WAIT */, (int64_t)(int32_t)v, 0, 0, 0);
+    }
+}
+int pthread_mutex_trylock(void *m) {
+    if (!m) return EINVAL;
+    volatile uint32_t *lock = (volatile uint32_t *)m;
+    uint32_t me = (uint32_t)pthread_self() & 0xffu;
+    uint32_t v = *lock;
+    uint32_t owner = (v & VMIA_MUTEX_OWNER_MSK) >> VMIA_MUTEX_OWNER_SH;
+    uint32_t cnt = v & VMIA_MUTEX_CNT_MSK;
+    if (cnt == 0) {
+        *lock = (v & VMIA_MUTEX_REC_BIT) | (me << VMIA_MUTEX_OWNER_SH) | 1u;
+        return 0;
+    }
+    if (owner == me && (v & VMIA_MUTEX_REC_BIT)) {
+        *lock = (v & ~VMIA_MUTEX_CNT_MSK) | ((cnt + 1u) & VMIA_MUTEX_CNT_MSK);
+        return 0;
+    }
+    return EBUSY;
+}
+int pthread_mutex_unlock(void *m) {
+    if (!m) return EINVAL;
+    volatile uint32_t *lock = (volatile uint32_t *)m;
+    uint32_t v = *lock;
+    uint32_t cnt = v & VMIA_MUTEX_CNT_MSK;
+    if (cnt > 1) {
+        *lock = (v & ~VMIA_MUTEX_CNT_MSK) | ((cnt - 1u) & VMIA_MUTEX_CNT_MSK);
+        return 0;
+    }
+    *lock = (v & VMIA_MUTEX_REC_BIT);
+    vmia_syscall(NR_FUTEX, (int64_t)(uintptr_t)m, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+    return 0;
+}
 int pthread_cond_init(void *c, const void *a) { (void)a; if (c) *(int *)c = 0; return 0; }
 int pthread_cond_destroy(void *c) { (void)c; return 0; }
-int pthread_cond_signal(void *c) { (void)c; return 0; }
-int pthread_cond_broadcast(void *c) { (void)c; return 0; }
-int pthread_cond_wait(void *c, void *m) { (void)c; (void)m; return 0; }
-int pthread_cond_timedwait(void *c, void *m, const struct timespec *ts) { (void)c; (void)m; (void)ts; return 0; }
+int pthread_cond_signal(void *c) {
+    if (!c) return EINVAL;
+    volatile int *seq = (volatile int *)c;
+    (*seq)++;
+    vmia_syscall(NR_FUTEX, (int64_t)(uintptr_t)c, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+    return 0;
+}
+int pthread_cond_broadcast(void *c) {
+    if (!c) return EINVAL;
+    volatile int *seq = (volatile int *)c;
+    (*seq)++;
+    vmia_syscall(NR_FUTEX, (int64_t)(uintptr_t)c, 1 /* FUTEX_WAKE */, 0x7fffffff, 0, 0, 0);
+    return 0;
+}
+int pthread_cond_wait(void *c, void *m) {
+    if (!c || !m) return EINVAL;
+    int v = *(volatile int *)c;
+    pthread_mutex_unlock(m);
+    vmia_syscall(NR_FUTEX, (int64_t)(uintptr_t)c, 0 /* FUTEX_WAIT */, v, 0, 0, 0);
+    pthread_mutex_lock(m);
+    return 0;
+}
+int pthread_cond_timedwait(void *c, void *m, const struct timespec *ts) {
+    if (!c || !m) return EINVAL;
+    int v = *(volatile int *)c;
+    pthread_mutex_unlock(m);
+    int64_t r = vmia_syscall(NR_FUTEX, (int64_t)(uintptr_t)c, 0 /* FUTEX_WAIT */, v, (int64_t)(uintptr_t)ts, 0, 0);
+    pthread_mutex_lock(m);
+    return r == -110 /* -ETIMEDOUT */ ? ETIMEDOUT : 0;
+}
 int pthread_rwlock_init(void *l, const void *a) { (void)a; if (l) *(int *)l = 0; return 0; }
 int pthread_rwlock_destroy(void *l) { (void)l; return 0; }
 int pthread_rwlock_rdlock(void *l) { (void)l; return 0; }
@@ -898,30 +1019,83 @@ int pthread_key_create(unsigned int *key, void (*dtor)(void *)) {
     (void)dtor;
     if (!key || g_tls_next_key >= 128) return EAGAIN;
     *key = g_tls_next_key++;
-    g_tls_vals[*key] = NULL;
+    for (int i = 0; i < VMIA_MAX_THREADS; ++i) g_threads[i].tls[*key] = NULL;
     return 0;
 }
 int pthread_key_delete(unsigned int key) {
-    if (key < 128) g_tls_vals[key] = NULL;
+    if (key < 128) {
+        for (int i = 0; i < VMIA_MAX_THREADS; ++i) g_threads[i].tls[key] = NULL;
+    }
     return 0;
 }
 void *pthread_getspecific(unsigned int key) {
-    return key < 128 ? g_tls_vals[key] : NULL;
+    if (key >= 128) return NULL;
+    return g_threads[vmia_cur_slot()].tls[key];
 }
 int pthread_setspecific(unsigned int key, const void *val) {
     if (key >= 128) return EINVAL;
-    g_tls_vals[key] = (void *)val;
+    g_threads[vmia_cur_slot()].tls[key] = (void *)val;
     return 0;
 }
+
+__attribute__((export_name("__vmia_thread_entry")))
+void __vmia_thread_entry(int slot_idx, void *(*fn)(void *), void *arg) {
+    void *rv = fn ? fn(arg) : NULL;
+    if (slot_idx > 0 && slot_idx < VMIA_MAX_THREADS) {
+        g_threads[slot_idx].retval = rv;
+        g_threads[slot_idx].done = 1;
+        vmia_syscall(NR_FUTEX, (int64_t)(uintptr_t)&g_threads[slot_idx].done, 1 /* FUTEX_WAKE */, 0x7fffffff, 0, 0, 0);
+    }
+    vmia_syscall(NR_EXIT, 0, 0, 0, 0, 0, 0);
+}
+
 int pthread_create(uintptr_t *tid, const void *attr, void *(*fn)(void *), void *arg) {
     (void)attr;
-    if (tid) *tid = 2;
-    if (fn) (void)fn(arg);
+    if (!fn) return EINVAL;
+    g_threads[0].used = 1;
+    int slot = -1;
+    for (int i = 1; i < VMIA_MAX_THREADS; ++i) {
+        if (!g_threads[i].used) { slot = i; break; }
+    }
+    if (slot < 0) return EAGAIN;
+    void *stack_buf = malloc(VMIA_THREAD_STACK_SZ);
+    void *async_buf = malloc(VMIA_THREAD_ASYNC_SZ);
+    if (!stack_buf || !async_buf) {
+        free(stack_buf);
+        free(async_buf);
+        return EAGAIN;
+    }
+    memset(async_buf, 0, 64);
+    memset(&g_threads[slot], 0, sizeof(g_threads[slot]));
+    g_threads[slot].used = 1;
+    g_threads[slot].done = 0;
+    g_threads[slot].stack_buf = stack_buf;
+    g_threads[slot].async_buf = async_buf;
+    uintptr_t stack_top = ((uintptr_t)stack_buf + VMIA_THREAD_STACK_SZ) & ~(uintptr_t)15;
+    int64_t r = vmia_syscall(NR_CLONE, 0x00010100 /* CLONE_VM | CLONE_THREAD */,
+                             (int64_t)stack_top, (int64_t)(uintptr_t)fn,
+                             (int64_t)(uintptr_t)arg, (int64_t)(uintptr_t)async_buf,
+                             (int64_t)slot);
+    if (r < 0) {
+        g_threads[slot].used = 0;
+        free(stack_buf);
+        free(async_buf);
+        return EAGAIN;
+    }
+    if (tid) *tid = (uintptr_t)(slot + 1);
     return 0;
 }
 int pthread_join(uintptr_t tid, void **retval) {
-    (void)tid;
-    if (retval) *retval = NULL;
+    if (tid < 2 || tid > VMIA_MAX_THREADS) return EINVAL;
+    int slot = (int)(tid - 1);
+    if (!g_threads[slot].used) return ESRCH;
+    while (!g_threads[slot].done) {
+        vmia_syscall(NR_FUTEX, (int64_t)(uintptr_t)&g_threads[slot].done, 0 /* FUTEX_WAIT */, 0, 0, 0, 0);
+    }
+    if (retval) *retval = g_threads[slot].retval;
+    free(g_threads[slot].stack_buf);
+    free(g_threads[slot].async_buf);
+    g_threads[slot].used = 0;
     return 0;
 }
 int pthread_detach(uintptr_t tid) { (void)tid; return 0; }
@@ -1043,17 +1217,29 @@ int dirfd(DIR *dirp) {
     return dirp ? dirp->fd : -1;
 }
 void _exit(int status) { vmia_syscall(NR_EXIT_GROUP, status, 0, 0, 0, 0, 0); __builtin_unreachable(); }
-static void (*g_atexit_fns[32])(void);
+static struct { void (*fn)(void *); void *arg; } g_atexit_fns[64];
 static size_t g_atexit_count = 0;
-int atexit(void (*func)(void)) {
-    if (!func || g_atexit_count >= 32) return -1;
-    g_atexit_fns[g_atexit_count++] = func;
+int __cxa_atexit(void (*func)(void *), void *arg, void *dso_handle) {
+    (void)dso_handle;
+    if (!func || g_atexit_count >= 64) return -1;
+    g_atexit_fns[g_atexit_count].fn = func;
+    g_atexit_fns[g_atexit_count].arg = arg;
+    ++g_atexit_count;
     return 0;
+}
+static void vmia_atexit_thunk(void *arg) {
+    void (*fn)(void) = (void (*)(void))(uintptr_t)arg;
+    if (fn) fn();
+}
+int atexit(void (*func)(void)) {
+    return __cxa_atexit(vmia_atexit_thunk, (void *)(uintptr_t)func, NULL);
 }
 void exit(int status) {
     while (g_atexit_count > 0) {
-        void (*fn)(void) = g_atexit_fns[--g_atexit_count];
-        if (fn) fn();
+        --g_atexit_count;
+        if (g_atexit_fns[g_atexit_count].fn) {
+            g_atexit_fns[g_atexit_count].fn(g_atexit_fns[g_atexit_count].arg);
+        }
     }
     _exit(status);
 }
@@ -1350,6 +1536,10 @@ char *setstate(char *state) {
 }
 
 int mkstemp(char *tmpl) {
+    return mkostemp(tmpl, 0);
+}
+
+int mkostemp(char *tmpl, int flags) {
     if (!tmpl) { errno = EINVAL; return -1; }
     size_t len = strlen(tmpl);
     if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX") != 0) {
@@ -1364,12 +1554,23 @@ int mkstemp(char *tmpl) {
             tmpl[len - 6 + i] = alnum[v % 62];
             v /= 62;
         }
-        int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
+        int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL | (flags & (O_CLOEXEC | O_APPEND)), 0600);
         if (fd >= 0) return fd;
         if (errno != EEXIST) return -1;
     }
     errno = EEXIST;
     return -1;
+}
+
+int posix_fallocate(int fd, off_t offset, off_t len) {
+    if (offset < 0 || len < 0) return EINVAL;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return errno;
+    off_t end = offset + len;
+    if (end > st.st_size) {
+        if (ftruncate(fd, end) != 0) return errno;
+    }
+    return 0;
 }
 
 FILE *tmpfile(void) {
@@ -1931,10 +2132,42 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
 int getc_unlocked(FILE *fp) { return fgetc(fp); }
 void flockfile(FILE *fp) { (void)fp; }
 void funlockfile(FILE *fp) { (void)fp; }
+
+ssize_t getdelim(char **lineptr, size_t *n, int delim, FILE *stream) {
+    if (!lineptr || !n || !stream) { errno = EINVAL; return -1; }
+    if (!*lineptr || *n == 0) {
+        *n = 128;
+        *lineptr = (char *)malloc(*n);
+        if (!*lineptr) return -1;
+    }
+    size_t len = 0;
+    for (;;) {
+        int c = fgetc(stream);
+        if (c == EOF) {
+            if (len == 0) return -1;
+            break;
+        }
+        if (len + 2 > *n) {
+            size_t nn = (*n) * 2;
+            char *p = (char *)realloc(*lineptr, nn);
+            if (!p) return -1;
+            *lineptr = p;
+            *n = nn;
+        }
+        (*lineptr)[len++] = (char)c;
+        if (c == delim) break;
+    }
+    (*lineptr)[len] = '\0';
+    return (ssize_t)len;
+}
+ssize_t getline(char **lineptr, size_t *n, FILE *stream) {
+    return getdelim(lineptr, n, '\n', stream);
+}
 int setvbuf(FILE *fp, char *buf, int mode, size_t size) {
     (void)fp; (void)buf; (void)mode; (void)size;
     return 0;
 }
+__attribute__((weak))
 int vasprintf(char **strp, const char *fmt, va_list ap) {
     if (!strp) return -1;
     va_list ap2;
@@ -1948,6 +2181,7 @@ int vasprintf(char **strp, const char *fmt, va_list ap) {
     *strp = buf;
     return len;
 }
+__attribute__((weak))
 int asprintf(char **strp, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -2278,6 +2512,128 @@ char *hasmntopt(const struct mntent *mnt, const char *opt) {
     return strstr(mnt->mnt_opts, opt);
 }
 
+// ---- Dynamic linking (dlopen / dlsym / dlclose / dlerror) --------------------------------------
+static char g_dlerror_buf[256];
+static int g_dlerror_pending = 0;
+
+void *dlopen(const char *filename, int flags) {
+    g_dlerror_buf[0] = '\0';
+    g_dlerror_pending = 0;
+    int64_t r = vmia_syscall(NR_VMIA_DLOPEN, (int64_t)(uintptr_t)filename, flags,
+                             (int64_t)(uintptr_t)g_dlerror_buf, (int64_t)sizeof(g_dlerror_buf), 0, 0);
+    if (r <= 0) {
+        if (g_dlerror_buf[0] == '\0') strcpy(g_dlerror_buf, "dlopen failed");
+        g_dlerror_pending = 1;
+        return NULL;
+    }
+    return (void *)(uintptr_t)r;
+}
+
+void *dlsym(void *handle, const char *symbol) {
+    g_dlerror_buf[0] = '\0';
+    g_dlerror_pending = 0;
+    int64_t r = vmia_syscall(NR_VMIA_DLSYM, (int64_t)(uintptr_t)handle, (int64_t)(uintptr_t)symbol,
+                             (int64_t)(uintptr_t)g_dlerror_buf, (int64_t)sizeof(g_dlerror_buf), 0, 0);
+    if (r == 0) {
+        if (g_dlerror_buf[0] != '\0') g_dlerror_pending = 1;
+        return NULL;
+    }
+    return (void *)(uintptr_t)r;
+}
+
+int dlclose(void *handle) {
+    g_dlerror_buf[0] = '\0';
+    g_dlerror_pending = 0;
+    int64_t r = vmia_syscall(NR_VMIA_DLCLOSE, (int64_t)(uintptr_t)handle, 0, 0, 0, 0, 0);
+    if (r < 0) {
+        strcpy(g_dlerror_buf, "dlclose: invalid handle");
+        g_dlerror_pending = 1;
+        return -1;
+    }
+    return 0;
+}
+
+char *dlerror(void) {
+    if (!g_dlerror_pending) return NULL;
+    g_dlerror_pending = 0;
+    return g_dlerror_buf;
+}
+
+int dladdr(const void *addr, Dl_info *info) {
+    (void)addr; (void)info;
+    return 0;
+}
+
+void warnx(const char *fmt, ...) {
+    if (fmt) { va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); }
+    fputc('\n', stderr);
+}
+void warn(const char *fmt, ...) {
+    int e = errno;
+    if (fmt) { va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); fprintf(stderr, ": "); }
+    fprintf(stderr, "%s\n", strerror(e));
+}
+void errx(int eval, const char *fmt, ...) {
+    if (fmt) { va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); }
+    fputc('\n', stderr);
+    exit(eval);
+}
+void err(int eval, const char *fmt, ...) {
+    int e = errno;
+    if (fmt) { va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap); fprintf(stderr, ": "); }
+    fprintf(stderr, "%s\n", strerror(e));
+    exit(eval);
+}
+
+int fchmod(int fd, mode_t mode) {
+    return (int)sys_ret(vmia_syscall(NR_FCHMOD, fd, mode, 0, 0, 0, 0));
+}
+
+char *strsep(char **stringp, const char *delim) {
+    if (!stringp || !*stringp) return NULL;
+    char *s = *stringp;
+    char *p = s;
+    while (*p) {
+        if (strchr(delim, *p)) {
+            *p = '\0';
+            *stringp = p + 1;
+            return s;
+        }
+        ++p;
+    }
+    *stringp = NULL;
+    return s;
+}
+
+long syscall(long number, ...) {
+    va_list ap;
+    va_start(ap, number);
+    int64_t a0 = va_arg(ap, long);
+    int64_t a1 = va_arg(ap, long);
+    int64_t a2 = va_arg(ap, long);
+    int64_t a3 = va_arg(ap, long);
+    int64_t a4 = va_arg(ap, long);
+    int64_t a5 = va_arg(ap, long);
+    va_end(ap);
+    return (long)sys_ret(vmia_syscall(number, a0, a1, a2, a3, a4, a5));
+}
+
+int shm_open(const char *name, int oflag, mode_t mode) {
+    if (!name) { errno = EINVAL; return -1; }
+    while (*name == '/') ++name;
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/vmia_shm_%s", name);
+    return open(path, oflag | O_CLOEXEC, mode);
+}
+
+int shm_unlink(const char *name) {
+    if (!name) { errno = EINVAL; return -1; }
+    while (*name == '/') ++name;
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/vmia_shm_%s", name);
+    return unlink(path);
+}
+
 // ---- Entry point (_start -> load /proc/self/environ -> main) ------------------------------------
 char **__environ = NULL;
 extern char **environ __attribute__((alias("__environ")));
@@ -2319,9 +2675,15 @@ char *(getenv)(const char *name) {
     return NULL;
 }
 
+extern void __wasm_call_ctors(void) __attribute__((weak));
 extern int main(int argc, char **argv);
+static int g_vmia_ctors_done = 0;
 void _start(void) {
-    vmia_init_environ();
+    if (!g_vmia_ctors_done) {
+        g_vmia_ctors_done = 1;
+        vmia_init_environ();
+        if (__wasm_call_ctors) __wasm_call_ctors();
+    }
     char *argv[] = {"guest.wasm", NULL};
     int rc = main(1, argv);
     _exit(rc);

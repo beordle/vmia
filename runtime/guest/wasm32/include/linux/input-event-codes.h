@@ -1,0 +1,43 @@
+#ifndef _VMIA_LINUX_INPUT_EVENT_CODES_H
+#define _VMIA_LINUX_INPUT_EVENT_CODES_H
+
+#define BTN_MISC        0x100
+#define BTN_0           0x100
+#define BTN_1           0x101
+#define BTN_2           0x102
+#define BTN_3           0x103
+#define BTN_4           0x104
+#define BTN_5           0x105
+#define BTN_6           0x106
+#define BTN_7           0x107
+#define BTN_8           0x108
+#define BTN_9           0x109
+
+#define BTN_MOUSE       0x110
+#define BTN_LEFT        0x110
+#define BTN_RIGHT       0x111
+#define BTN_MIDDLE      0x112
+#define BTN_SIDE        0x113
+#define BTN_EXTRA       0x114
+#define BTN_FORWARD     0x115
+#define BTN_BACK        0x116
+#define BTN_TASK        0x117
+
+#define BTN_DIGI        0x140
+#define BTN_TOOL_PEN    0x140
+#define BTN_TOOL_RUBBER 0x141
+#define BTN_TOOL_BRUSH  0x142
+#define BTN_TOOL_PENCIL 0x143
+#define BTN_TOOL_AIRBRUSH 0x144
+#define BTN_TOOL_FINGER 0x145
+#define BTN_TOOL_MOUSE  0x146
+#define BTN_TOOL_LENS   0x147
+#define BTN_TOUCH       0x14a
+#define BTN_STYLUS      0x14b
+#define BTN_STYLUS2     0x14c
+#define BTN_TOOL_DOUBLETAP 0x14d
+#define BTN_TOOL_TRIPLETAP 0x14e
+#define BTN_TOOL_QUADTAP 0x14f
+#define BTN_STYLUS3     0x149
+
+#endif
