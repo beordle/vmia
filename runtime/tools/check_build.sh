@@ -11,8 +11,8 @@
 # page (H), the unit tests pass (E X), the Linux worker runs its guests (L), and
 # the retired snapshot format is rejected (R). --full adds the slow checks that run guests under wine (S N M)
 # and the external conformance suites (U), and it is the level for merging into the main branch.
-# CI runs single letters at once on GitHub's hosted runners (E, X, V, and L in shards: .github/
-# workflows/ci.yml) and the suites on the project's own (refactor/53-merge-queue.md, section 6).
+# CI runs letters at once on GitHub's hosted runners (the short ones several to a job, X alone, L in
+# shards: .github/workflows/ci.yml) and the suites on the project's own (refactor/53-merge-queue.md, section 6).
 # --only picks letters.
 #
 # Every C compilation goes through a cache of objects that all runs share (tools/objects.sh:

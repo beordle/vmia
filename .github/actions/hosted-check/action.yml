@@ -1,12 +1,13 @@
-name: One check on a hosted runner
+name: Checks on a hosted runner
 description: >-
-  Runs one letter of runtime/tools/check_build.sh (or one shard of check L) on a GitHub-hosted
-  Linux runner, x86-64 or ARM64: its tools, its root file systems, the shared caches, the check,
-  the report of failures and flakes, and the output of a failed check (ci.yml;
-  runtime/refactor/53-merge-queue.md, section 6). The caller checks out the repository first.
+  Runs some letters of runtime/tools/check_build.sh in one check_build.sh (or one shard of check L)
+  on a GitHub-hosted Linux runner, x86-64 or ARM64: their tools, their root file systems, the shared
+  caches, the checks with a line of result each, the report of failures and flakes, and the output
+  of a failed check (ci.yml; runtime/refactor/53-merge-queue.md, section 6). The caller checks out
+  the repository first.
 inputs:
   check:
-    description: "A letter of check_build.sh (A B C D E G R V W X L), or 'L I/N': shard I of N of check L (tests/linux/shard.sh)"
+    description: "Letters of check_build.sh (A B C D E G R V W X L), one or several separated by commas ('A,B,C'), or 'L I/N': shard I of N of check L (tests/linux/shard.sh)"
     required: true
   runner:
     description: The runner's label, for the cache's key and the summary
@@ -38,14 +39,19 @@ runs:
         CHECK: ${{ inputs.check }}
       run: |
         set -eu
+        # letters: the letters, without commas, for check_build.sh --only, the cache's key and the
+        # tests below.
         case $CHECK in
-        A|B|C|D|E|G|R|V|W|X|L|L\ [1-9]/[1-9]|L\ [1-9]/[1-9][0-9]|L\ [1-9][0-9]/[1-9][0-9]) ;;
-        *) echo "check: one of the letters A B C D E G R V W X L, or 'L I/N', not '$CHECK'" >&2; exit 2 ;;
+        L\ [1-9]/[1-9]|L\ [1-9]/[1-9][0-9]|L\ [1-9][0-9]/[1-9][0-9]) letters=L ;;
+        *[!ABCDEGRVWXL,]*|''|,*|*,|*,,*)
+            echo "check: letters among A B C D E G R V W X L separated by commas, or 'L I/N', not '$CHECK'" >&2; exit 2 ;;
+        *) letters=$(printf '%s' "$CHECK" | tr -d ,) ;;
         esac
+        has() { case $letters in *"$1"*) return 0 ;; esac; return 1; }
         # Check A lints the workflows with actionlint (runtime/tools/check_workflows.sh), which says
         # it skipped without it, and parses them with PyYAML: both here, actionlint pinned by its
         # release's SHA-256.
-        if [ "$CHECK" = A ]; then
+        if has A; then
             python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
             version=1.7.9
             case $(uname -m) in
@@ -61,17 +67,17 @@ runs:
             echo "ACTIONLINT=$RUNNER_TEMP/actionlint/actionlint" >>"$GITHUB_ENV"
         fi
         # qemu for the aarch64 translator's guests on an x86-64 host (X); on ARM64 they run natively.
-        if [ "$CHECK" = X ] && [ "$(uname -m)" = x86_64 ]; then
+        if has X && [ "$(uname -m)" = x86_64 ]; then
             sudo apt-get update
             sudo apt-get install -y qemu-user
         fi
         python3 -m pip install --user ziglang==0.15.2 ||
             python3 -m pip install --user --break-system-packages ziglang==0.15.2
         echo "ZIG=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" >>"$GITHUB_ENV"
-        echo "CHECK_LETTER=${CHECK%% *}" >>"$GITHUB_ENV"
+        echo "CHECK_LETTERS=$letters" >>"$GITHUB_ENV"
         case $CHECK in L\ *) echo "LINUX_TEST_SHARD=${CHECK#L }" >>"$GITHUB_ENV" ;; esac
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-      if: inputs.check == 'V'
+      if: contains(inputs.check, 'V')
       with:
         node-version: '22'
     # Alpine 3.21.3's minirootfs, checked against its SHA-256: x86-64 for L and V on an x86-64 host
@@ -79,7 +85,7 @@ runs:
     # tests/linux/aarch64.sh). The archive's own modes; GNU tar keeps Alpine's absolute symbolic
     # links as links.
     - name: Alpine root file systems
-      if: startsWith(inputs.check, 'L') || inputs.check == 'V'
+      if: contains(inputs.check, 'L') || contains(inputs.check, 'V')
       shell: bash
       run: |
         set -eu
@@ -92,10 +98,11 @@ runs:
             rm "$RUNNER_TEMP/$name"
             echo "$3=$RUNNER_TEMP/alpine-$1" >>"$GITHUB_ENV"
         }
-        if [ "$(uname -m)" = x86_64 ] || [ "$CHECK_LETTER" = V ]; then
+        has() { case $CHECK_LETTERS in *"$1"*) return 0 ;; esac; return 1; }
+        if { [ "$(uname -m)" = x86_64 ] && has L; } || has V; then
             fetch x86_64 1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239 VMIA_TEST_ROOTFS
         fi
-        if [ "$(uname -m)" = aarch64 ] && [ "$CHECK_LETTER" = L ]; then
+        if [ "$(uname -m)" = aarch64 ] && has L; then
             fetch aarch64 ead8a4b37867bd19e7417dd078748e2312c0aea364403d96758d63ea8ff261ea VMIA_TEST_ROOTFS_AARCH64
         fi
     # The cache of objects (runtime/tools/objects.sh) and zig's, so that a job compiles only what
@@ -108,7 +115,7 @@ runs:
       env:
         RUNNER_LABEL: ${{ inputs.runner }}
       run: |
-        echo "key=ci-objects-v1-$RUNNER_LABEL-$CHECK_LETTER-zig0.15.2" >>"$GITHUB_OUTPUT"
+        echo "key=ci-objects-v1-$RUNNER_LABEL-$CHECK_LETTERS-zig0.15.2" >>"$GITHUB_OUTPUT"
         echo "VMIA_OBJECT_CACHE=$RUNNER_TEMP/cache/objects" >>"$GITHUB_ENV"
         echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/cache/zig" >>"$GITHUB_ENV"
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -125,7 +132,7 @@ runs:
       run: |
         set -o pipefail
         status=0
-        sh runtime/tools/check_build.sh --only "$CHECK_LETTER" "$RUNNER_TEMP/checks" 2>&1 | tee "$RUNNER_TEMP/check.log" ||
+        sh runtime/tools/check_build.sh --only "$CHECK_LETTERS" "$RUNNER_TEMP/checks" 2>&1 | tee "$RUNNER_TEMP/check.log" ||
             status=$?
         { echo "### check_build.sh --only $CHECK on $RUNNER_LABEL"; echo '```'
           grep -m1 'model name' /proc/cpuinfo || :
@@ -155,7 +162,7 @@ runs:
       continue-on-error: true
       shell: bash
       run: |
-        cd "$RUNNER_TEMP/checks"
+        cd "$RUNNER_TEMP/checks" || exit 1
         find . \( -type l -o -type f -readable -size -8M \) -print0 |
             tar --null --no-recursion --ignore-failed-read -czf "$RUNNER_TEMP/checks.tar.gz" -T -
     - name: Artifact name
@@ -165,7 +172,7 @@ runs:
       env:
         CHECK: ${{ inputs.check }}
         RUNNER_LABEL: ${{ inputs.runner }}
-      run: echo "name=checks-$RUNNER_LABEL-$(printf '%s' "$CHECK" | tr ' /' '--')" >>"$GITHUB_OUTPUT"
+      run: echo "name=checks-$RUNNER_LABEL-$(printf '%s' "$CHECK" | tr ' /,' '---')" >>"$GITHUB_OUTPUT"
     - name: Logs of a failed check
       if: failure()
       continue-on-error: true

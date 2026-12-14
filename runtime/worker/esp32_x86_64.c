@@ -1130,10 +1130,11 @@ static int esp32_finish_member_cb(void *host, unsigned index, uint32_t pid, int 
         kernel_sched_add(&worker.sched, &t->sched, &t->task);
     }
     kernel_snapshot_threads_release(&ctx->threads);
-    if (!is_leader) {
-        kernel_process_set_add(&worker.inprocess.set, &proc->process);
-        (void)kernel_ptable_set_host(worker.instance.instance.processes, proc->process.pid, HOST_PROCESS, 0);
-    }
+    // The restored process table knows no host of any process (snapshot_process_table.c,
+    // take_record): each says it runs here, the leader too, or no signal of a process group (the
+    // terminal's SIGINT, SIGWINCH; kill(0, ...)) reaches it (process_table.c, signal_group).
+    if (!is_leader) kernel_process_set_add(&worker.inprocess.set, &proc->process);
+    (void)kernel_ptable_set_host(worker.instance.instance.processes, proc->process.pid, HOST_PROCESS, 0);
     return 0;
 }
 

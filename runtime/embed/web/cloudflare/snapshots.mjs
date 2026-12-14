@@ -17,8 +17,8 @@
 //   - an ID is 128 random bits (22 characters of base64url) and nothing lists them (GET /s is 404);
 //   - a body says its length, at most LIMITS.bytes (16 MiB), and is a snapshot's frame: the header
 //     ("VMIASNAP", a format a restore of today takes, 0), then sections (u32 type, u32 flags, u64
-//     length, payload) that tile the body exactly, the first the snapshot's header section and the
-//     last the end section, empty, at the end. Checked as it streams, so nothing else is kept. What
+//     length, payload) that tile the body exactly, the first the snapshot's header section (or a
+//     session's, for more than one process) and the last the end section, empty, at the end. Checked as it streams, so nothing else is kept. What
 //     the payloads hold is not checked: a snapshot can hold any memory;
 //   - an upload from a browser page of another origin than the site's (Origin) is refused;
 //   - an upload expires LIMITS.ttlMs after it was made: every read checks the time kept with it
@@ -49,7 +49,9 @@ export const LIMITS = {
 const MAGIC = 'VMIASNAP';
 const HEADER = 16; // MAGIC, u32 format, u32 0 (core/snapshot/snapshot.h)
 const SECTION = 16; // u32 type, u32 flags, u64 length
-const SECTION_END = 0, SECTION_HEADER = 1; // SNAPSHOT_END, SNAPSHOT_HEADER
+// SNAPSHOT_END, SNAPSHOT_HEADER, and SNAPSHOT_SESSION: the first section of a snapshot of more than one
+// process (a shell with a program running in it: core/snapshot/session_format.c).
+const SECTION_END = 0, SECTION_HEADER = 1, SECTION_SESSION = 14;
 const FORMATS = [2]; // SNAPSHOT_FORMAT: what a restore of today takes
 const ID = /^[A-Za-z0-9_-]{22}$/;
 
@@ -95,7 +97,8 @@ export function sectionWalker(length) {
         pending = [];
         const type = view.getUint32(0, true), low = view.getUint32(8, true), high = view.getUint32(12, true);
         const start = at + i;
-        if (count++ === 0 && type !== SECTION_HEADER) throw new Error('not a vmia snapshot (its first section is not its header)');
+        if (count++ === 0 && type !== SECTION_HEADER && type !== SECTION_SESSION)
+          throw new Error('not a vmia snapshot (its first section is not its header)');
         if (high >= 0x200000) throw new Error('a section longer than the snapshot');
         const size = high * 2 ** 32 + low;
         if (type === SECTION_END) {

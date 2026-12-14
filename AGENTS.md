@@ -205,11 +205,13 @@ moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress s
 CI is split by whether a check's result depends on the machine (`runtime/refactor/53-merge-queue.md`,
 section 6). `.github/workflows/ci.yml` runs, on GitHub's hosted runners, for every push to main,
 every pull request (forks' included) and every queue candidate, what depends on the CPU and the
-kernel: E, X and L, one job per letter and L in four shards (`LINUX_TEST_SHARD=I/N`,
-`tests/linux/shard.sh`), all at once, and beside them the quick machine-independent checks a fork's
-pull request must not skip (A, B, C, D, G, W, R); `linux` passes when they all did. On `ubuntu-24.04-arm` it
-runs E, X, L and V as `check_build.sh` does on an AArch64 Linux host (L there is the Linux AArch64
-worker's guests, `tests/linux/aarch64.sh`); those jobs do not gate yet. Once a day it runs the same
+kernel: E, X and L, and beside them the quick machine-independent checks a fork's pull request must
+not skip (A, B, C, D, G, W, R), in seven jobs at once: `A,B,C,D,E,R`, `G,W`, `X`, and L in four
+shards (`LINUX_TEST_SHARD=I/N`, `tests/linux/shard.sh`); `linux` passes when they all did. On
+`ubuntu-24.04-arm` it runs E, X, L (one job) and V (another) as `check_build.sh` does on an AArch64
+Linux host (L there is the Linux AArch64 worker's guests, `tests/linux/aarch64.sh`); those jobs do
+not gate yet. GitHub runs at most 20 hosted jobs at once for the whole repository, so a pull request
+gets 11 jobs, and a newer push to it cancels its older run (never a run of main or of the queue). Once a day it runs the same
 on ubuntu-22.04, ubuntu-24.04 and ubuntu-24.04-arm, gating nothing. Everything else (V on
 x86-64, sanitizers and leaks, the external suites, the Windows runner, migration) runs on the
 project's own runners only.
