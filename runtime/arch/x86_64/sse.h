@@ -63,6 +63,7 @@ enum {
     X86_SSE_W = 1u << 24,      // REX.W: a 64-bit integer operand (CVTSI2SD, CVTSD2SI, PEXTRQ, ...)
     X86_SSE_MEMORY = 1u << 25, // the source came from memory (INSERTPS ignores its source lane then)
     X86_SSE_MMX = 1u << 26,    // 64-bit MMX register (MM0..MM7 in X86_FX_ST)
+    X86_SSE_VEX = 1u << 27,    // a VEX form (x86_sse_lane from avx.c): CMPPS and the like take predicates 0..31
 };
 
 // x86_sse_helper(state, op | dst << X86_SSE_DST_SHIFT | flags, source's offset in the state, imm8):

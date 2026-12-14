@@ -220,7 +220,13 @@ void x86_cpu_state_set_rflags(X86CpuState *s, uint64_t rflags) {
     X(0, rax) X(1, rcx) X(2, rdx) X(3, rbx) X(4, rsp) X(5, rbp) X(6, rsi) X(7, rdi) X(8, r8) X(9, r9) \
     X(10, r10) X(11, r11) X(12, r12) X(13, r13) X(14, r14) X(15, r15)
 
-enum { XSAVE_HEADER = 512, XSAVE_LEGACY_COMPONENTS = 3 }; // x87 and SSE: XSTATE_BV bits 0 and 1
+// x87 and SSE: XSTATE_BV bits 0 and 1; AVX (bit 2): the upper halves of the YMM registers at 576
+// in the standard layout.
+enum { XSAVE_HEADER = 512, XSAVE_LEGACY_COMPONENTS = 3, XSAVE_AVX = 4, XSAVE_AVX_OFFSET = 576 };
+
+static int has_avx_area(const GuestContext *ctx) {
+    return ctx->xsave_size >= XSAVE_AVX_OFFSET + 256 && (ctx->xsave_features & XSAVE_AVX);
+}
 
 void x86_cpu_state_save(const X86CpuState *s, GuestContext *ctx) {
 #define SAVE_GPR(n, name) ctx->name = s->gpr[n];
@@ -234,6 +240,13 @@ void x86_cpu_state_save(const X86CpuState *s, GuestContext *ctx) {
             uint64_t bv;
             memcpy(&bv, ctx->xsave + XSAVE_HEADER, sizeof bv);
             bv |= XSAVE_LEGACY_COMPONENTS;
+            if (has_avx_area(ctx)) {
+                // XSAVE's XINUSE: the component is in its initial state when every upper half is zero
+                static const unsigned char zero[sizeof s->ymmh] = {0};
+                memcpy(ctx->xsave + XSAVE_AVX_OFFSET, s->ymmh, sizeof s->ymmh);
+                if (memcmp(s->ymmh, zero, sizeof zero)) bv |= XSAVE_AVX;
+                else bv &= ~(uint64_t)XSAVE_AVX;
+            }
             memcpy(ctx->xsave + XSAVE_HEADER, &bv, sizeof bv);
         }
     }
@@ -252,6 +265,8 @@ void x86_cpu_state_load(X86CpuState *s, const GuestContext *ctx) {
             memcpy(&bv, ctx->xsave + XSAVE_HEADER, sizeof bv);
             if (!(bv & 1)) x86_x87_init(s->fx);
             if (!(bv & 2)) memset(s->fx + X86_FX_XMM, 0, 256);
+            if (has_avx_area(ctx) && (bv & XSAVE_AVX)) memcpy(s->ymmh, ctx->xsave + XSAVE_AVX_OFFSET, sizeof s->ymmh);
+            else memset(s->ymmh, 0, sizeof s->ymmh);
         }
         x86_x87_normalize(s->fx);
     }

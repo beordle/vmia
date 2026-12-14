@@ -486,6 +486,18 @@ arch/aarch64/lift.c
 # extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and
 # their conversions. Every target of the x86-64 IR front end has it.
 [softfloat3]
+third_party/softfloat3/f32_mulAdd.c
+third_party/softfloat3/f64_mulAdd.c
+third_party/softfloat3/s_mulAddF32.c
+third_party/softfloat3/s_mulAddF64.c
+third_party/softfloat3/f32_to_f16.c
+third_party/softfloat3/f16_to_f32.c
+third_party/softfloat3/s_roundPackToF16.c
+third_party/softfloat3/s_normSubnormalF16Sig.c
+third_party/softfloat3/s_countLeadingZeros16.c
+third_party/softfloat3/s_shortShiftRightJam128.c
+third_party/softfloat3/s_commonNaNToF16UI.c
+third_party/softfloat3/s_f16UIToCommonNaN.c
 third_party/softfloat3/extF80_add.c
 third_party/softfloat3/extF80_div.c
 third_party/softfloat3/extF80_mul.c

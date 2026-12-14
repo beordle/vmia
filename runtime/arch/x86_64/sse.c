@@ -3,6 +3,7 @@
 // are the same on every host and no build needs libm.
 
 #include "sse.h"
+#include "sse_internal.h"
 #include "cpu_state.h"
 #include "x87_internal.h"
 
@@ -54,12 +55,7 @@ enum {
     MX_DAZ = 1u << 6, MX_UM = 1u << 11, MX_RC_SHIFT = 13, MX_FTZ = 1u << 15,
 };
 
-// One instruction's floating point: MXCSR as it was, and the flags its operations raise.
-typedef struct {
-    uint32_t mx;
-    uint32_t flags;
-    uint32_t outer; // the flags of the instruction's earlier operations, while one is running
-} Fp;
+typedef X86SseFp Fp;
 
 static uint64_t sign_bit(unsigned n) { return UINT64_C(1) << (8 * n - 1); }
 static uint64_t exp_bits(unsigned n) { return n == 4 ? UINT64_C(0x7f800000) : UINT64_C(0x7ff0000000000000); }
@@ -161,14 +157,17 @@ static uint64_t fsqrt(Fp *e, uint64_t a, unsigned n) {
     return sf_end(e, r, n, 1);
 }
 
-// CMPPS and the like, predicate 0..7: true or false. The ordered relations (LT, LE, NLT, NLE)
-// signal on any NaN, the others on a signaling one.
+// CMPPS and the like, predicate 0..31 (SSE's 0..7, VEX's all): true or false. Of the first 16,
+// the ordered relations and their negations (LT, LE, NLT, NLE, NGE, NGT, GE, GT) signal on any NaN,
+// the others on a signaling one; predicates 16..31 are 0..15 with that the other way round.
 static int fcompare(Fp *e, unsigned pred, uint64_t a, uint64_t b, unsigned n) {
     sources(e, &a, &b, n);
-    int unordered = is_nan(a, n) || is_nan(b, n), relation = (pred & 3) == 1 || (pred & 3) == 2;
+    unsigned base = pred & 15;
+    int unordered = is_nan(a, n) || is_nan(b, n), relation = (base & 3) == 1 || (base & 3) == 2;
+    if (pred & 16) relation = !relation;
     if (is_snan(a, n) || is_snan(b, n) || (unordered && relation)) e->flags |= MX_IE;
     double x = unordered ? 0 : value(a, n), y = unordered ? 0 : value(b, n);
-    switch (pred & 7) {
+    switch (base) {
     case 0: return !unordered && x == y;
     case 1: return !unordered && x < y;
     case 2: return !unordered && x <= y;
@@ -176,8 +175,20 @@ static int fcompare(Fp *e, unsigned pred, uint64_t a, uint64_t b, unsigned n) {
     case 4: return unordered || x != y;
     case 5: return unordered || !(x < y);
     case 6: return unordered || !(x <= y);
-    default: return !unordered;
+    case 7: return !unordered;
+    case 8: return unordered || x == y;
+    case 9: return unordered || x < y;   // NGE
+    case 10: return unordered || x <= y; // NGT
+    case 11: return 0;
+    case 12: return !unordered && x != y;
+    case 13: return !unordered && x >= y;
+    case 14: return !unordered && x > y;
+    default: return 1;
     }
+}
+
+int x86_sse_compare(X86SseFp *fp, unsigned predicate, uint64_t a, uint64_t b, unsigned n) {
+    return fcompare(fp, predicate, a, b, n);
 }
 
 // COMISS and the like (`signaling`: on any NaN, else on a signaling one): ZF, PF, CF as RFLAGS bits.
@@ -232,6 +243,50 @@ static uint64_t fround(Fp *e, uint64_t a, unsigned n, unsigned imm) {
     uint64_t r = n == 4 ? f32_roundToInt((float32_t){(uint32_t)a}, mode, !(imm & 8)).v
                         : f64_roundToInt((float64_t){a}, mode, !(imm & 8)).v;
     return sf_end(e, r, n, 0);
+}
+
+// FMA (VFMADD132PS and the rest): a * b + c rounded once by MXCSR.RC (SoftFloat's mulAdd). A NaN
+// among them comes first, quieted, the first of a, b, c (the forms' operands in that order:
+// measured), whatever the signs the form changes, and an invalid operation only for a signaling one:
+// infinity times zero plus a quiet NaN is that NaN without IE. Else DAZ, DE and FTZ as for the
+// other arithmetic; tininess after rounding.
+uint64_t x86_sse_fma(X86SseFp *e, uint64_t a, uint64_t b, uint64_t c, unsigned n, int negate_product, int negate_addend) {
+    if (is_nan(a, n) || is_nan(b, n) || is_nan(c, n)) {
+        if (is_snan(a, n) || is_snan(b, n) || is_snan(c, n)) e->flags |= MX_IE;
+        uint64_t first = is_nan(a, n) ? a : is_nan(b, n) ? b : c;
+        return first | quiet_bit(n);
+    }
+    sf_begin(e, rc_of(e));
+    a = source(e, a, n, 1, 0);
+    b = source(e, b, n, 1, 0);
+    c = source(e, c, n, 1, 0);
+    if (negate_product) a ^= sign_bit(n);
+    if (negate_addend) c ^= sign_bit(n);
+    uint64_t r = n == 4 ? f32_mulAdd((float32_t){(uint32_t)a}, (float32_t){(uint32_t)b}, (float32_t){(uint32_t)c}).v
+                        : f64_mulAdd((float64_t){a}, (float64_t){b}, (float64_t){c}).v;
+    return sf_end(e, r, n, 1);
+}
+
+// F16C. VCVTPH2PS is exact: a subnormal half is a normal single (DAZ does not apply to halves), a
+// signaling NaN is quieted with IE. VCVTPS2PH rounds by `rc`; DAZ applies to its single operand,
+// FTZ not to its result (measured).
+uint32_t x86_sse_half_to_single(X86SseFp *e, uint16_t h) {
+    sf_begin(e, 0);
+    uint32_t r = f16_to_f32((float16_t){h}).v;
+    return (uint32_t)sf_end(e, r, 4, 0);
+}
+
+uint16_t x86_sse_single_to_half(X86SseFp *e, uint32_t f, unsigned rc) {
+    uint64_t x = source(e, f, 4, 1, 0);
+    sf_begin(e, rc);
+    uint16_t r = f32_to_f16((float32_t){(uint32_t)x}).v;
+    uint32_t outer = e->outer;
+    uint_fast8_t raised = softfloat_exceptionFlags;
+    e->flags |= (raised & softfloat_flag_invalid ? MX_IE : 0) | (raised & softfloat_flag_overflow ? MX_OE : 0) |
+                (raised & softfloat_flag_underflow ? MX_UE : 0) | (raised & softfloat_flag_inexact ? MX_PE : 0);
+    if (e->flags & MX_IE) e->flags &= ~(uint32_t)MX_DE;
+    e->flags |= outer;
+    return r;
 }
 
 // RCPPS and the like: not the CPU's approximation but the exact value rounded (37-ir.md, "SSE"),
@@ -369,19 +424,13 @@ static void float_lanes(Fp *e, uint8_t *r, const uint8_t *a, const uint8_t *b, u
     for (unsigned i = 0; i < (scalar ? n : 16u); i += n) st(r + i, arith(e, fop, ld(a + i, n), ld(b + i, n), n, 1), n);
 }
 
-static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t imm_arg) {
-    X86CpuState *s = state;
+int x86_sse_lane(X86CpuState *s, uint32_t desc, unsigned imm, uint8_t a[16], uint8_t b[16], uint8_t r[16],
+                 const uint8_t *blend_mask, X86SseFp *fp, uint64_t *ret_out) {
     X86SseOp op = (X86SseOp)(desc & 0xffff);
     int mmx = (desc & X86_SSE_MMX) != 0;
-    unsigned dst = (unsigned)(desc >> X86_SSE_DST_SHIFT) & (mmx ? 7u : 15u), imm = (unsigned)imm_arg & 0xff;
     int w = (desc & X86_SSE_W) != 0;
-    uint8_t *d = s->fx + (mmx ? X86_FX_ST : X86_FX_XMM) + 16 * dst;
-    uint8_t a[16] = {0}, b[16] = {0}, r[16] = {0};
-    memcpy(a, d, mmx ? 8 : 16);
-    memcpy(b, (uint8_t *)state + src_offset, mmx ? 8 : 16);
-    memcpy(r, a, mmx ? 8 : 16);
-    uint32_t mx = (uint32_t)ld(s->fx + X86_FX_MXCSR, 4);
-    Fp fe = {mx, 0, 0};
+    uint32_t mx = fp->mx;
+    Fp fe = *fp;
     uint64_t ret = 0;
     int write = 1;
     switch (op) {
@@ -542,7 +591,7 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
             if ((imm >> i) & 1) memcpy(r + 8 * i, b + 8 * i, 8);
         break;
     case X86_SSE_PBLENDVB: case X86_SSE_BLENDVPS: case X86_SSE_BLENDVPD: {
-        const uint8_t *m = s->fx + X86_FX_XMM; // XMM0
+        const uint8_t *m = blend_mask; // XMM0, or VEX's fourth register
         unsigned n = op == X86_SSE_PBLENDVB ? 1 : op == X86_SSE_BLENDVPS ? 4 : 8;
         for (unsigned i = 0; i < 16; i += n)
             if (m[i + n - 1] & 0x80) memcpy(r + i, b + i, n);
@@ -644,11 +693,11 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
     }
     case X86_SSE_CMPPS: case X86_SSE_CMPSS:
         for (unsigned i = 0; i < (op == X86_SSE_CMPSS ? 4u : 16u); i += 4)
-            st(r + i, fcompare(&fe, imm, ld(a + i, 4), ld(b + i, 4), 4) ? 0xffffffffu : 0, 4);
+            st(r + i, fcompare(&fe, desc & X86_SSE_VEX ? imm & 31 : imm & 7, ld(a + i, 4), ld(b + i, 4), 4) ? 0xffffffffu : 0, 4);
         break;
     case X86_SSE_CMPPD: case X86_SSE_CMPSD:
         for (unsigned i = 0; i < (op == X86_SSE_CMPSD ? 8u : 16u); i += 8)
-            st(r + i, fcompare(&fe, imm, ld(a + i, 8), ld(b + i, 8), 8) ? UINT64_MAX : 0, 8);
+            st(r + i, fcompare(&fe, desc & X86_SSE_VEX ? imm & 31 : imm & 7, ld(a + i, 8), ld(b + i, 8), 8) ? UINT64_MAX : 0, 8);
         break;
     case X86_SSE_ADDSUBPS:
         for (unsigned i = 0; i < 16; i += 4) st(r + i, arith(&fe, i & 4 ? F_ADD : F_SUB, ld(a + i, 4), ld(b + i, 4), 4, 1), 4);
@@ -852,7 +901,24 @@ static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t
         write = 0;
         break;
     }
-    if (write) {
+    *fp = fe;
+    *ret_out = ret;
+    return write;
+}
+
+static uint64_t helper(void *state, uint64_t desc, uint64_t src_offset, uint64_t imm_arg) {
+    X86CpuState *s = state;
+    int mmx = (desc & X86_SSE_MMX) != 0;
+    unsigned dst = (unsigned)(desc >> X86_SSE_DST_SHIFT) & (mmx ? 7u : 15u), imm = (unsigned)imm_arg & 0xff;
+    uint8_t *d = s->fx + (mmx ? X86_FX_ST : X86_FX_XMM) + 16 * dst;
+    uint8_t a[16] = {0}, b[16] = {0}, r[16] = {0};
+    memcpy(a, d, mmx ? 8 : 16);
+    memcpy(b, (uint8_t *)state + src_offset, mmx ? 8 : 16);
+    memcpy(r, a, mmx ? 8 : 16);
+    uint32_t mx = (uint32_t)ld(s->fx + X86_FX_MXCSR, 4);
+    Fp fe = {mx, 0, 0};
+    uint64_t ret = 0;
+    if (x86_sse_lane(s, (uint32_t)desc, imm, a, b, r, s->fx + X86_FX_XMM, &fe, &ret)) {
         if (mmx) {
             memcpy(d, r, 8);
             d[8] = 0xff;

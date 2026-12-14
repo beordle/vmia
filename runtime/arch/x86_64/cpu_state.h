@@ -75,6 +75,9 @@ typedef struct X86CpuState {
     uint64_t rflags_rest; // RFLAGS without the slots' bits: X86_FLAGS_FIXED and what of X86_FLAGS_KEPT is set
     uint64_t fs_base, gs_base;
     _Alignas(16) unsigned char fx[512]; // FXSAVE's layout: FCW at 0, MXCSR at 24, ST at 32, XMM at 160
+    // The upper halves of YMM0..YMM15 (XSAVE's AVX component, bits 128..255 of each register): zero
+    // for a guest without AVX. Legacy SSE instructions leave them; VEX.128 ones zero them.
+    _Alignas(16) unsigned char ymmh[16][16];
     // Not the guest's: the IR's scratch (IrGuest), xtmp and scratch, which nothing outlives the
     // instruction that writes it. xtmp: where an instruction puts a memory or general-register
     // operand for the SSE helper (x86_sse_helper) to read it from; scratch: an x87 instruction's
@@ -121,6 +124,7 @@ enum {
 #define X86_SLOT_FTW ((uint32_t)(offsetof(X86CpuState, fx) + 4u))
 #define X86_SLOT_MM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_ST + 16u * ((unsigned)(r) & 7u)))
 #define X86_SLOT_XMM(r) ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_XMM + 16u * (unsigned)(r)))
+#define X86_SLOT_YMMH(r) ((uint32_t)(offsetof(X86CpuState, ymmh) + 16u * (unsigned)(r)))
 #define X86_SLOT_XTMP ((uint32_t)offsetof(X86CpuState, xtmp))
 #define X86_SLOT_SCRATCH ((uint32_t)offsetof(X86CpuState, scratch))
 #define X86_SLOT_FCW ((uint32_t)(offsetof(X86CpuState, fx) + X86_FX_FCW))
@@ -141,6 +145,9 @@ enum {
     X86_HELPER_X87 = 6,
     X86_HELPER_X87_STORE = 7,
     X86_HELPER_SSE_EXACT = 8,
+    X86_HELPER_AVX = 9,     // avx.h: the VEX-encoded vector instructions
+    X86_HELPER_XSAVE = 10,  // avx.h: XSAVE's image, XRSTOR's load
+    X86_HELPER_SYSTEM = 11, // avx.h: XGETBV, AES-NI, PCLMULQDQ and the rest that take a few operands
     X86_HELPER_COUNT
 };
 extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
