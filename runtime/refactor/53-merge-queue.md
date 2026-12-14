@@ -113,11 +113,17 @@ letters of a stage costs.
 
 Superseded runs. `ci.yml`'s and `runtime.yml`'s `concurrency` puts the runs of one pull request in
 one group, `cancel-in-progress` only for the event `pull_request`: a newer push cancels the run of
-the older head, and `runtime.yml`'s `merge queue` then reports on the newest head. Every other run
-(a push to main, a queue candidate, the daily run, a dispatch) is in a group of its own, keyed by its
-run's id: it is never cancelled, and never held back as the pending run of a group (GitHub keeps
-one pending run a group and cancels the older pending one even without `cancel-in-progress`), so
-each commit of main keeps its run as a record. `suites.yml` is called by those two (and by
+the older head, and `runtime.yml`'s `merge queue` then reports on the newest head. Pushes to main
+share one group per workflow (`ci-push-main`, `runtime-push-main`), without `cancel-in-progress`:
+one run goes on, and since GitHub keeps one pending run a group and cancels the older pending one,
+a burst of merges is checked once more at its newest commit, not once per merge. That is the
+trade: not every commit of main keeps a run of its own as a record, but each reached main through
+a pull request whose checks passed, and the newest is checked whole. Before this, nine merges in an
+afternoon queued nine full `runtime` runs on the project's two Linux runners (about an hour each)
+ahead of the pull requests' gate runs, and nine `ci` runs of twenty jobs against GitHub's twenty
+concurrent hosted jobs. Every other run (a queue candidate, the daily run, a dispatch) is in a
+group of its own, keyed by its run's id: it is never cancelled, and never held back as a pending
+run. `suites.yml` is called by those two (and by
 `regression.yml`, whose own group is by ref) and has no group of its own.
 
 `linux` keeps its name so that the ruleset (section 3) stays as it is: it `needs` the matrix and

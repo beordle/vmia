@@ -36,11 +36,13 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request cancels the run of its older head. Every other run (a push to main,
-# a queue candidate, the daily run) has a group of its own, its run's id: it is neither cancelled
-# nor held back as a pending run of a group another run is in.
+# A newer push to a pull request cancels the run of its older head. Pushes to main share one group
+# that is never cancelled in progress: one runs, and of those waiting only the newest stays pending
+# (GitHub drops an older pending run of a group). Every commit reached main through a pull request
+# whose checks passed, so a burst of merges is checked once at its newest commit, not once per merge.
+# Every other run (a queue candidate, the daily run) has a group of its own, its run's id.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
