@@ -28,6 +28,12 @@ concurrency:
 permissions:
   contents: read
 
+# Every suite runs every task, on every event. On a pull request moon would otherwise compare the
+# changes against its base branch (GITHUB_BASE_REF), which the shallow checkout does not have, and
+# fail before running anything; --force also skips the affected filter and the cache (off anyway).
+env:
+  MOON_FORCE: "true"
+
 jobs:
   # Every suite of suites.yml on the pushed commit: Linux (vmia:ci-linux), macOS where
   # vars.VMIA_MACOS_RUNNER is 'true', the Windows x64 worker on the Windows runner, Go on each host,

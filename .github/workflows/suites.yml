@@ -45,6 +45,12 @@ on:
 permissions:
   contents: read
 
+# Every suite runs every task, on every event. On a pull request moon would otherwise compare the
+# changes against its base branch (GITHUB_BASE_REF), which the shallow checkout does not have, and
+# fail before running anything; --force also skips the affected filter and the cache (off anyway).
+env:
+  MOON_FORCE: "true"
+
 jobs:
   linux:
     if: inputs.linux
