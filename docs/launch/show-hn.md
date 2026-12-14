@@ -75,7 +75,8 @@ docs/comparison.md compares VMIA with WebVM/CheerpX, v86, container2wasm, Blink,
 mode, gVisor, CRIU, box64/FEX and the VM-based desktop tools, with citations. Corrections are
 welcome.
 
-MIT licensed. I would especially like to hear about programs that fail. A failing system call is
+MIT licensed; the code is at https://github.com/beordle/vmia. I would especially like to hear
+about programs that fail. A failing system call is
 what we fix next. `--trace` shows the system calls.
 
 ---
@@ -83,9 +84,9 @@ what we fix next. `--trace` shows the system calls.
 Notes for whoever posts this:
 
 - Post the text as written. Leave out claims that are not in the README or the capability matrix.
-- Before posting: the installers name their GitHub repository as a placeholder (`REPO=OWNER/NAME`)
-  until the public repository is named, and stop until then; the release on the mirror must be
-  one whose `vmia restore` finds the page's root by itself.
+- Before posting: the installers take their releases from https://github.com/beordle/vmia (the
+  wisp.me mirror first); the newest release there must be one whose `vmia restore` finds the page's
+  root by itself.
 - Answer questions on security first, and link SECURITY.md.
 - If someone asks "why not CRIU?": CRIU checkpoints programs that run natively on Linux, and it needs
   CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE to run without root. VMIA trades speed for portability

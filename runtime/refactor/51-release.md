@@ -136,9 +136,10 @@ PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发
 - **截断的下载什么也不做。** `install.sh` 整个是函数 `main`，最后一行才调用；`install.ps1` 整个是
   `& { param(...) ... } @args`：`irm | iex` 在调用者的会话里运行，参数、变量、`StrictMode` 和
   `ErrorActionPreference` 都留在块里，不漏到用户的会话。
-- **仓库名只在一处，还是占位。** 两个脚本开头各有一行（`REPO=OWNER/NAME`、`$Repo = 'OWNER/NAME'`），
-  `--repo`/`-Repo` 可覆盖。公开仓库的名字还没定：占位时要用 GitHub（没给版本，或镜像取不到）就退出 1，说
-  给 `--repo`、`--from` 或只走镜像的 `--version`。定下来时改这两行，以及 `runtime/embed/package.json` 的
+- **仓库名在每个脚本里只有一处。** 仓库是公开的 `beordle/vmia`（https://github.com/beordle/vmia）：两个脚本
+  开头各有一行（`REPO=beordle/vmia`、`$Repo = 'beordle/vmia'`），`--repo`/`-Repo` 可覆盖，只收
+  `OWNER/REPO`（字母、数字、`.`、`_`、`-`），别的在下载之前就被拒绝。以前名字没定时的占位（`OWNER/NAME`，
+  用到 GitHub 就退出 1）和它的测试已去掉。仓库改名时改这两行，以及 `runtime/embed/package.json` 的
   `repository.url`（`npm-publish.yml` 检查它）、`runtime/tools/release_artifact.sh` 的 `source_docs`、
   `tests/release/verify_archive.py`、`RELEASE_SUPPORT.md` 里 npm 的可信发布者、`.github/CODEOWNERS`。
 - **不发任何统计。** 除下载本身不访问别处；没给版本时向 github.com 问一次重定向。
@@ -213,7 +214,8 @@ publish-wisp (vmia-publish, 可选镜像) ← publish-github
   `verify_archive.py linux-x86_64` 全部通过，`macos-arm64 --inspect-only` 通过；rcodesign 读回的签名带
   正确的标志和权限。
 - `install.sh` 对本地发布目录：dry run、安装、再装、篡改的归档被拒、没有清单行被拒
-  （`tests/release/installer.sh`）；截断的脚本什么也不做；占位的仓库被拒且不访问网络；不在 PATH 上时
+  （`tests/release/installer.sh`）；截断的脚本什么也不做；没给 `--repo` 时问的是 `beordle/vmia` 的
+  重定向；不是 `OWNER/REPO` 的 `--repo` 被拒且不访问网络；不在 PATH 上时
   下一步用完整路径；没给版本时经重定向取版本、镜像没有时从 GitHub 取（PATH 上的假 curl 代替网络）。
   `--version v0.1.0-alpha.4 --dry-run` 对真的 wisp.me 镜像跑过（2026-12-14）；github.com 在这里不可达，
   重定向只对假 curl 跑过。

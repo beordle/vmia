@@ -9,7 +9,8 @@
 #   --version TAG    a release tag (default: the newest release, from the redirect of GitHub's
 #                    https://github.com/REPO/releases/latest; no GitHub API call)
 #   --prefix DIR     install into DIR/lib/vmia, with DIR/bin/vmia a link to it (default: ~/.local)
-#   --repo OWNER/NAME  the GitHub repository whose releases to use (default: REPO below)
+#   --repo OWNER/REPO  another GitHub repository whose releases to use (default: REPO below,
+#                    beordle/vmia)
 #   --from DIR|URL   take the archives and SHA256SUMS.txt from this directory or https URL
 #                    instead of a release (a local directory is the release workflow's own test of
 #                    this script)
@@ -34,18 +35,17 @@
 # The whole script is the function main, called on its last line: a download cut short runs
 # nothing.
 
-# The GitHub repository the releases come from: the one place it is named. The public repository's
-# name is not decided yet, so this is a placeholder, and the script says so rather than guess (give
-# --repo, --from, or --version for the mirror alone). When it is decided, change it here and in
-# install.ps1, runtime/embed/package.json (repository.url, which npm-publish.yml checks),
+# The GitHub repository the releases come from (https://github.com/beordle/vmia): the one place
+# this script names it; --repo overrides it. It is also named in install.ps1,
+# runtime/embed/package.json (repository.url, which npm-publish.yml checks),
 # runtime/tools/release_artifact.sh (source_docs), tests/release/verify_archive.py, the npm trusted
-# publisher in RELEASE_SUPPORT.md, and .github/CODEOWNERS.
-REPO=OWNER/NAME
+# publisher in RELEASE_SUPPORT.md, and .github/CODEOWNERS: a rename changes them all.
+REPO=beordle/vmia
 # The download mirror: MIRROR/TAG/FILE (runtime/embed/web/cloudflare/downloads/).
 MIRROR=https://wisp.me/downloads
 
 usage() {
-    printf '%s\n' 'usage: install.sh [--version TAG] [--prefix DIR] [--repo OWNER/NAME] [--from DIR|URL] [--target TARGET]' \
+    printf '%s\n' 'usage: install.sh [--version TAG] [--prefix DIR] [--repo OWNER/REPO] [--from DIR|URL] [--target TARGET]' \
         '                  [--restore URL [--yes]] [--dry-run]' \
         'Installs vmia into PREFIX/lib/vmia (default ~/.local), linked as PREFIX/bin/vmia.'
 }
@@ -53,14 +53,6 @@ usage() {
 fail() {
     printf 'vmia install: %s\n' "$*" >&2
     exit 1
-}
-
-# The repository, when the script needs GitHub: a placeholder is a refusal that says what to do.
-need_repo() {
-    if [ "$REPO" = OWNER/NAME ]; then
-        fail "this installer does not name its GitHub repository yet (REPO=OWNER/NAME at its top: the public" \
-            "repository is not decided). Give --repo OWNER/NAME, or --version TAG to install from $MIRROR alone."
-    fi
 }
 
 need() { command -v "$1" >/dev/null 2>&1 || fail "$1 is needed"; }
@@ -145,11 +137,9 @@ install_vmia() {
     case "$from" in
         '')
             if [ -z "$version" ]; then
-                need_repo
                 version=$(latest_tag)
             fi
-            bases="$MIRROR/$version"
-            [ "$REPO" = OWNER/NAME ] || bases="$bases https://github.com/$REPO/releases/download/$version"
+            bases="$MIRROR/$version https://github.com/$REPO/releases/download/$version"
             ;;
         https://*) bases=${from%/} ;;
         *://*) fail "--from takes a directory or an https URL: $from" ;;
@@ -171,10 +161,7 @@ install_vmia() {
         fi
         printf 'vmia install: %s has no %s or SHA256SUMS.txt\n' "$candidate" "$archive" >&2
     done
-    [ -n "$base" ] || {
-        [ "$REPO" != OWNER/NAME ] || [ -n "$from" ] || need_repo
-        fail "cannot download $archive"
-    }
+    [ -n "$base" ] || fail "cannot download $archive"
     printf 'vmia install: %s from %s\n' "$archive" "$base"
 
     expected=$(awk -v name="$archive" '$2 == name || $2 == "*" name { print $1 }' "$work/SHA256SUMS.txt")
@@ -306,7 +293,6 @@ main() {
         esac
     done
     case "$REPO" in
-        OWNER/NAME) ;;
         */*/*|/*|*/|*[!A-Za-z0-9._/-]*|'') fail "not a GitHub repository: $REPO" ;;
         */*) ;;
         *) fail "not a GitHub repository: $REPO" ;;

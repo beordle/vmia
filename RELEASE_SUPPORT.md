@@ -36,9 +36,9 @@ curl -fsSL https://play.wisp.me/install.sh | sh        # Linux and macOS
 irm https://play.wisp.me/install.ps1 | iex              # Windows
 ```
 
-The installers are the repository's `install.sh` and `install.ps1`, served by the browser page's site and attached to each Release. They find the newest release from the redirect of `https://github.com/REPO/releases/latest` (not the GitHub API, which allows 60 unauthenticated requests an hour per address), or take `--version TAG` (`-Version TAG`). They download this machine's archive and `SHA256SUMS.txt` from the wisp.me mirror (below), falling back to the GitHub Release, refuse an archive that does not match its line in `SHA256SUMS.txt`, and install without root or administrator rights: `install.sh` into `~/.local/lib/vmia` with `~/.local/bin/vmia` linked to it (`--prefix DIR`), `install.ps1` into `%LOCALAPPDATA%\Programs\vmia`, added to the user's PATH (`-InstallDir`, `-NoPath`). They end by printing the next command with the full path; `install.sh` also prints the line that puts the directory on PATH when it is not there. They send nothing anywhere but the downloads. `--from DIR` and `--dry-run` (`-From`, `-DryRun`) test them against a local release directory. Each script is one function (`main`) or script block called on its last line, so a download cut short runs nothing, and `irm | iex` leaves no variables or preferences in the caller's session.
+The installers are the repository's `install.sh` and `install.ps1`, served by the browser page's site and attached to each Release. They find the newest release from the redirect of [`https://github.com/beordle/vmia/releases/latest`](https://github.com/beordle/vmia/releases/latest) (not the GitHub API, which allows 60 unauthenticated requests an hour per address), or take `--version TAG` (`-Version TAG`). They download this machine's archive and `SHA256SUMS.txt` from the wisp.me mirror (below), falling back to the GitHub Release, refuse an archive that does not match its line in `SHA256SUMS.txt`, and install without root or administrator rights: `install.sh` into `~/.local/lib/vmia` with `~/.local/bin/vmia` linked to it (`--prefix DIR`), `install.ps1` into `%LOCALAPPDATA%\Programs\vmia`, added to the user's PATH (`-InstallDir`, `-NoPath`). They end by printing the next command with the full path; `install.sh` also prints the line that puts the directory on PATH when it is not there. They send nothing anywhere but the downloads. `--from DIR` and `--dry-run` (`-From`, `-DryRun`) test them against a local release directory. Each script is one function (`main`) or script block called on its last line, so a download cut short runs nothing, and `irm | iex` leaves no variables or preferences in the caller's session.
 
-The GitHub repository is named once at the top of each script and can be overridden with `--repo OWNER/NAME` (`-Repo`). The public repository's name is not decided, so it is the placeholder `OWNER/NAME`: until it is replaced, an install that needs GitHub stops and says to give `--repo`, `--from`, or `--version TAG` for the mirror alone. When the name is decided, change it in `install.sh`, `install.ps1`, `runtime/embed/package.json` (`repository.url`), `runtime/tools/release_artifact.sh` (`source_docs`), `tests/release/verify_archive.py`, the npm trusted publisher below, and `.github/CODEOWNERS`.
+The releases come from the GitHub repository [beordle/vmia](https://github.com/beordle/vmia), named once at the top of each script; `--repo OWNER/REPO` (`-Repo`) takes another repository's releases, and anything that is not `OWNER/REPO` is refused before any download. A rename of the repository changes `install.sh`, `install.ps1`, `runtime/embed/package.json` (`repository.url`), `runtime/tools/release_artifact.sh` (`source_docs`), `tests/release/verify_archive.py`, the npm trusted publisher below, and `.github/CODEOWNERS`.
 
 ## Archives and checksums
 
@@ -65,9 +65,8 @@ On npmjs.com, once:
    (`npm publish ./vmia-runtime.tar.gz --access public --tag alpha` from a Release), since a
    trusted publisher is configured on an existing package.
 3. In the package's settings, add a trusted publisher: GitHub Actions, organization or user
-   `beordle`, repository `vmia`, workflow filename `npm-publish.yml`, no environment. Change these
-   when the public repository is named; `package.json`'s `repository.url` must name the same
-   repository, and `npm-publish.yml` checks it.
+   `beordle`, repository `vmia`, workflow filename `npm-publish.yml`, no environment.
+   `package.json`'s `repository.url` must name the same repository, and `npm-publish.yml` checks it.
 4. Under publishing access, choose "Require two-factor authentication and disallow tokens".
 
 ### Optional wisp.me downloads

@@ -8,7 +8,8 @@
 #   -Version TAG     a release tag (default: the newest release, from the redirect of GitHub's
 #                    https://github.com/REPO/releases/latest; no GitHub API call)
 #   -InstallDir DIR  where vmia.exe goes (default: %LOCALAPPDATA%\Programs\vmia)
-#   -Repo OWNER/NAME the GitHub repository whose releases to use (default: $Repo below)
+#   -Repo OWNER/REPO another GitHub repository whose releases to use (default: $Repo below,
+#                    beordle/vmia)
 #   -From DIR|URL    take the archives and SHA256SUMS.txt from this directory or https URL instead
 #                    of a release (a local directory is the release workflow's own test)
 #   -Target TARGET   windows-x86_64 or windows-aarch64 (default: this machine's)
@@ -36,14 +37,12 @@
     param(
         [string]$Version = '',
         [string]$InstallDir = '',
-        # The GitHub repository the releases come from: the one place it is named. The public
-        # repository's name is not decided yet, so this is a placeholder, and the script says so
-        # rather than guess (give -Repo, -From, or -Version for the mirror alone). When it is decided,
-        # change it here and in install.sh, runtime/embed/package.json (repository.url, which
-        # npm-publish.yml checks), runtime/tools/release_artifact.sh (source_docs),
-        # tests/release/verify_archive.py, the npm trusted publisher in RELEASE_SUPPORT.md, and
-        # .github/CODEOWNERS.
-        [string]$Repo = 'OWNER/NAME',
+        # The GitHub repository the releases come from (https://github.com/beordle/vmia): the one
+        # place this script names it; -Repo overrides it. It is also named in install.sh,
+        # runtime/embed/package.json (repository.url, which npm-publish.yml checks),
+        # runtime/tools/release_artifact.sh (source_docs), tests/release/verify_archive.py, the npm
+        # trusted publisher in RELEASE_SUPPORT.md, and .github/CODEOWNERS: a rename changes them all.
+        [string]$Repo = 'beordle/vmia',
         [string]$From = '',
         [string]$Target = '',
         [string]$Restore = '',
@@ -56,20 +55,12 @@
     $ProgressPreference = 'SilentlyContinue'
     # The download mirror: $Mirror/TAG/FILE (runtime/embed/web/cloudflare/downloads/).
     $Mirror = 'https://wisp.me/downloads'
-    $placeholder = 'OWNER/NAME'
 
     function Fail([string]$message) {
         throw "vmia install: $message"
     }
 
-    # The repository, when the script needs GitHub: a placeholder is a refusal that says what to do.
-    function Assert-Repo {
-        if ($Repo -ceq $placeholder) {
-            Fail ("this installer does not name its GitHub repository yet (`$Repo = '$placeholder' at its top: the public " +
-                  "repository is not decided). Give -Repo OWNER/NAME, or -Version TAG to install from $Mirror alone.")
-        }
-    }
-    if ($Repo -cne $placeholder -and $Repo -notmatch '\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\z') { Fail "not a GitHub repository: $Repo" }
+    if ($Repo -notmatch '\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\z') { Fail "not a GitHub repository: $Repo" }
     if ($Version -and $Version -notmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') {
         Fail "not a release tag: $Version (one looks like v0.1.0 or v0.1.0-alpha.1)"
     }
@@ -175,13 +166,9 @@
         New-Item -ItemType Directory -Path $work | Out-Null
         try {
             if (-not $From) {
-                if (-not $Version) {
-                    Assert-Repo
-                    $Version = Get-LatestTag
-                }
+                if (-not $Version) { $Version = Get-LatestTag }
                 # The mirror first, then the GitHub Release.
-                $bases = @("$Mirror/$Version")
-                if ($Repo -cne $placeholder) { $bases += "https://github.com/$Repo/releases/download/$Version" }
+                $bases = @("$Mirror/$Version", "https://github.com/$Repo/releases/download/$Version")
                 $get = { param($base, $name) Fetch "$base/$name" (Join-Path $work $name) }
             } elseif ($From -match '\Ahttps://') {
                 $bases = @($From.TrimEnd('/'))
@@ -212,10 +199,7 @@
                     Write-Host "vmia install: $candidate has no $archive or SHA256SUMS.txt ($($_.Exception.Message))"
                 }
             }
-            if (-not $base) {
-                if (-not $From) { Assert-Repo }
-                Fail "cannot download $archive"
-            }
+            if (-not $base) { Fail "cannot download $archive" }
             Write-Host "vmia install: $archive from $base"
             $expected = @(Get-Content -LiteralPath (Join-Path $work 'SHA256SUMS.txt') | ForEach-Object {
                 $fields = -split $_

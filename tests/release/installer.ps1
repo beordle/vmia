@@ -74,15 +74,27 @@ try {
     $expected = "running: & '" + (Join-Path $into 'vmia.exe') + "' restore --yes $url"
     if ($run.Status -ne 0 -or -not $run.Output.Contains($expected)) { throw "restore dry run: $($run.Output)" }
 
-    # `irm ... | iex` runs the script in the caller's session: without -Repo it refuses with the
-    # placeholder before any download, and leaves none of its variables or preferences there.
-    $probe = "try { Invoke-Expression (Get-Content -Raw -LiteralPath '$installer') } catch { Write-Output `$_.Exception.Message }; " +
+    # -Repo takes OWNER/REPO and nothing else, refused before any download.
+    foreach ($repo in 'vmia', 'beordle/vmia/x', '/vmia', 'beordle/', 'beordle/v mia') {
+        $run = Install $Dir $refused -DryRun -More @('-Repo', $repo)
+        if ($run.Status -eq 0 -or $run.Output -notmatch 'not a GitHub repository') { throw "-Repo ${repo}: $($run.Output)" }
+    }
+    if (Test-Path -LiteralPath $refused) { throw 'a refused -Repo installed vmia' }
+
+    # `irm ... | iex` runs the script in the caller's session, and leaves none of its variables or
+    # preferences there. The script's default repository is made one it refuses, so that the probe
+    # stops before any download.
+    $text = (Get-Content -Raw -LiteralPath $installer).Replace("[string]`$Repo = 'beordle/vmia'", "[string]`$Repo = 'not a repository'")
+    if ($text -notmatch "Repo = 'not a repository'") { throw "install.ps1 no longer defaults -Repo to beordle/vmia" }
+    $probeScript = Join-Path $work 'probe.ps1'
+    Set-Content -LiteralPath $probeScript -Value $text
+    $probe = "try { Invoke-Expression (Get-Content -Raw -LiteralPath '$probeScript') } catch { Write-Output `$_.Exception.Message }; " +
              "if (`$ErrorActionPreference -ne 'Continue') { Write-Output 'leaked: ErrorActionPreference'; exit 3 }; " +
              "foreach (`$name in 'Repo', 'Version', 'Mirror', 'vmia') { if (Get-Variable -Name `$name -ErrorAction SilentlyContinue) { Write-Output `"leaked: `$name`"; exit 3 } }"
     $output = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $probe 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -or $output -notmatch 'does not name its GitHub repository yet') { throw "iex: $output" }
+    if ($LASTEXITCODE -ne 0 -or $output -notmatch 'not a GitHub repository: not a repository') { throw "iex: $output" }
     Write-Output ("installer: $archive installed, reinstalled, a tampered and an unlisted archive refused; -Restore, " +
-                  'the placeholder repository and a run under iex checked')
+                  "-Repo's validation and a run under iex checked")
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }

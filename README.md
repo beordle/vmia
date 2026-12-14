@@ -7,6 +7,7 @@ Linux and Windows today; macOS is next. No VM. No root. No code changes.</p>
   <a href="https://play.wisp.me"><b>▶ Try it in your browser</b></a> ·
   <a href="#install">Install</a> ·
   <a href="docs/guide.md">Guide</a> ·
+  <a href="https://github.com/beordle/vmia">GitHub</a> ·
   <a href="README.zh-CN.md">中文</a>
 </p>
 
@@ -48,11 +49,11 @@ x86-64 sessions yet.
 | macOS, Apple Silicon | `curl -fsSL https://play.wisp.me/install.sh \| sh` (compiled only: not yet run on a Mac) |
 | JavaScript: Node.js, browsers | `npm install @vmia/runtime` |
 
-The installers download a release archive from the wisp.me download mirror, or from GitHub
-Releases, check its SHA-256 and install `vmia` into your user directory without administrator
-rights: `~/.local/bin/vmia`, or `%LOCALAPPDATA%\Programs\vmia\vmia.exe` (added to your user PATH).
-`~/.local/bin` is not on every PATH; the installer then prints the full path to type and the line
-that adds it. To build from source, see [Build from source](#build-from-source).
+The installers download a release archive from the wisp.me download mirror, or from
+[GitHub Releases](https://github.com/beordle/vmia/releases), check its SHA-256 and install `vmia`
+into your user directory without administrator rights: `~/.local/bin/vmia`, or
+`%LOCALAPPDATA%\Programs\vmia\vmia.exe` (added to your user PATH). `~/.local/bin` is not on every
+PATH; the installer then prints the full path to type and the line that adds it. To build from source, see [Build from source](#build-from-source).
 
 ## Why it is different
 
@@ -112,7 +113,8 @@ Linux x86-64, macOS Rosetta and Node.js WebAssembly.
 On Linux x86-64:
 
 Install [Zig 0.15.2](https://ziglang.org/download/) (`pip install ziglang==0.15.2` works) and
-put it on `PATH`, or set `ZIG=/path/to/zig`. Then run these commands from a clone of this repository:
+put it on `PATH`, or set `ZIG=/path/to/zig`. Then run these commands from a clone of this repository
+(`git clone https://github.com/beordle/vmia`):
 
 ```sh
 sh runtime/tools/build_linux.sh dist/native               # writes dist/native/vmia (static, musl)
