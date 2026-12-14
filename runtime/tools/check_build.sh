@@ -20,7 +20,10 @@
 #
 # A  the source layout holds (tools/check_layout.sh: include directions, no host system headers in
 #    core/, abi/, arch/ and engine/, every compilation unit in sources.txt, no committed
-#    executables), and core/ compiles with the host C compiler (Linux)
+#    executables), and core/ compiles with the host C compiler (Linux); and the capability results'
+#    tools pass their unit tests on synthetic reports (tests/results/test_results.py: collection,
+#    the regression diff, the results branch's store and tables; tests/elf-runtime/test_baseline.py;
+#    refactor/49-results.md), with python3, else A says it skipped them
 # B  core/, display/ (but its Windows display, C's), arch/aarch64/, the aarch64 engine and host/darwin/
 #    compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
@@ -162,6 +165,9 @@ scenarios='
 *.md                                -
 runtime/refactor/*                  -
 .github/*                           -
+tests/results/*                     A
+tests/elf-runtime/baseline*.py      A
+tests/elf-runtime/test_baseline.py  A
 tests/elf-runtime/backends.py       U
 tests/elf-runtime/suite.py          U
 tests/elf-runtime/hv_fixed_elf.sh    I
@@ -519,12 +525,20 @@ check_A() {
     files="$(find "$runtime/core" -type f -name '*.c' | LC_ALL=C sort) $(runtime_sources "$runtime" host-linux)"
     # core/fetch includes Mbed TLS through the [fetch] section's include path.
     # shellcheck disable=SC2046 # "-I DIR" pairs; paths contain no spaces
-    if compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
+    if ! compile_each A "$out/A" "$cc" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
             $(runtime_cflags "$runtime" host-linux fetch); then
-        pass A
-    else
         fail A "core/ does not compile on Linux"
+        return
     fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf '  %s\n' 'tests/results, test_baseline.py: skipped (no python3)'
+    elif ! { python3 "$runtime/../tests/results/test_results.py" &&
+             python3 "$runtime/../tests/elf-runtime/test_baseline.py"; } >"$out/A.results.log" 2>&1; then
+        sed 's/^/  /' "$out/A.results.log" | tail -n 40
+        fail A "capability results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py)"
+        return
+    fi
+    pass A
 }
 
 check_B() {

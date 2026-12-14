@@ -1,0 +1,29 @@
+{
+ "platform": "linux-worker-x86_64",
+ "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+ "finished_at": "2026-12-02T10:00:00+00:00",
+ "results": [
+  {
+   "case": "loader.static-pie",
+   "result": "PASS"
+  },
+  {
+   "case": "net.tcp-http",
+   "result": "FAIL",
+   "detail": "exit=134, stderr=b'Assertion failed: x (/opt/runner/_work/vmia/vmia/tests/elf-runtime/fixtures/tcp_http.c: 40)'"
+  },
+  {
+   "case": "fd.pipe-wake",
+   "result": "PASS"
+  },
+  {
+   "case": "clock.sleep",
+   "result": "PASS"
+  },
+  {
+   "case": "thread.pthread-tls-join",
+   "result": "FAIL",
+   "detail": "exit=-11"
+  }
+ ]
+}

@@ -20,6 +20,7 @@ PLATFORMS = {
     'windows-crossover': 'Windows x64 · CrossOver',
     'windows-x64': 'Windows x64 · AppContainer',
     'windows-arm64': 'Windows ARM64 · AppContainer',
+    'wasm-node-x86_64': 'WebAssembly x86-64 · Node',
 }
 
 CAPABILITIES = {
@@ -191,8 +192,9 @@ ALIASES = {
     'isolation.inherited-fd': 'isolation.host-boundary',
     'net.udp-arm64': 'net.udp',
 }
-OUTCOMES = {'PASS': '✅', 'FAIL': '失败', 'SKIP': '跳过'}
-OUTCOME_ORDER = {'SKIP': 0, 'PASS': 1, 'FAIL': 2}
+# NA: the platform cannot run the case at all (the report says why); it counts as a skip here.
+OUTCOMES = {'PASS': '✅', 'FAIL': '失败', 'SKIP': '跳过', 'NA': '不适用'}
+OUTCOME_ORDER = {'NA': 0, 'SKIP': 0, 'PASS': 1, 'FAIL': 2}
 
 
 def atomic_write(path, content):
@@ -220,7 +222,7 @@ def write_lane(directory, platform, lane):
 def check_order(check):
     # A skip supplies an initial status but cannot replace an observed outcome.
     time = check.get('time')
-    return (check['result'] != 'SKIP', float('-inf') if time is None else time, OUTCOME_ORDER[check['result']])
+    return (check['result'] not in ('SKIP', 'NA'), float('-inf') if time is None else time, OUTCOME_ORDER[check['result']])
 
 
 def pass_order(batch):
@@ -308,7 +310,8 @@ def render(directory):
     ]
     for platform, label in PLATFORMS.items():
         lane = lanes[platform]
-        counts = Counter(row['result'] for case, row in lane['checks'].items() if case in CAPABILITIES)
+        counts = Counter({'NA': 'SKIP'}.get(row['result'], row['result'])
+                         for case, row in lane['checks'].items() if case in CAPABILITIES)
         last = lane['last_pass'] or {}
         revision = last.get('commit', '-')
         if revision != '-':

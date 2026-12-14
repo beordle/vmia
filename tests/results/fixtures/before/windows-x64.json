@@ -1,0 +1,11 @@
+{
+ "platform": "windows-x64",
+ "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "finished_at": "2026-12-01T10:05:00+00:00",
+ "results": [
+  {
+   "case": "loader.static-pie",
+   "result": "PASS"
+  }
+ ]
+}

@@ -4,26 +4,21 @@
 
 ## 平台基线统计
 
-[平台基线表](BASELINE.md)由实际运行结果生成。首两列是最近一次全部通过的采集批次时间和提交号，批次大小单独列出。统计列使用各用例最近一次结果。有失败时仍保留上次通过记录，工作区不干净时提交号为 `-`。能力表中的 ✅ 表示通过，`-` 表示尚无结果，`跳过` 表示运行时记录了缺少的前提。
+[平台基线表](BASELINE.md)由 `tests/results/results.py render` 从 `results` 分支上的测试结果生成，文件开头写明来自哪个提交，不要手改。设计、记录格式、回归判定和刷新命令见 `runtime/refactor/49-results.md`。
 
-`runtime` 回归结束后自动汇总结构化报告，把基线表写到运行摘要和 `platform-baseline-markdown` 制品。推送到 `main` 或手动触发时也运行完整的平台探针。测试失败会写入对应平台，缺少报告、未选中或跳过的用例保留上次实测结果。CI 优先继承历史缓存，并用版本库里的基线快照补齐缺失记录。原生 Windows x64、原生 Windows ARM64 和 CrossOver 分别记录。配置了 `VMIA_CROSSOVER_BOTTLE` 的自托管 Mac 会在手动运行时补 CrossOver 报告。
+每次推送到 `main`，`runtime` 工作流的平台探针在 Linux runner（原生对照、Linux worker、Node 中的 `vmia.wasm`）和真实的 Windows runner（engine-test 构建）上运行，`platform-baseline` 任务把各平台报告整理为该提交的结果记录，与各平台上一次结果比较：之前通过、现在失败的能力列入运行摘要并使任务失败。`results-publish` 任务把记录追加到 `results` 分支并重新生成表格。WebAssembly 无法运行的用例记为 `n/a` 并写明原因。macOS 没有 runner 时，表中对应列显示“no recent result”。
 
 ```sh
 python3 tests/elf-runtime/baseline_probe.py build work/platform-fixtures --arch aarch64 --arch x86_64
 sh runtime/tools/build_macos.sh work/macos-worker
 python3 tests/elf-runtime/baseline_probe.py run --platform macos-arm64 \
-  --worker work/macos-worker/vmia --fixtures work/platform-fixtures --out work/platform-results \
-  --markdown tests/elf-runtime/BASELINE.md
+  --worker work/macos-worker/vmia --fixtures work/platform-fixtures --out work/platform-results
 ```
 
-用 `baseline_probe.py run --help` 查看其它路径和可选的 `--go-fixtures`。本地也可以用与 CI 相同的入口批量导入 `suite.py --json` 报告并更新仓库里的 Markdown。
+用 `baseline_probe.py run --help` 查看其它路径和可选的 `--go-fixtures`。`--out` 下的 `BASELINE.md` 是这次运行的本地统计（`baseline.py`），不是仓库里的表。比较两次运行用 `python3 tests/results/results.py diff 旧目录 新目录`，有回归时退出码为 1。
 共享 C 夹具使用断言执行并验证系统调用，手工用 Zig 编译时需保留 `-UNDEBUG`。
 
-```sh
-python3 tests/elf-runtime/baseline.py work/platform-results \
-  --seed tests/elf-runtime/baseline-history.json --reports work/regression-reports \
-  --markdown tests/elf-runtime/BASELINE.md
-```
+`baseline.py` 仍可把旧的 `suite.py --json` 报告和 `baseline-history.json` 快照合并成本地统计，CI 不再使用它的缓存。
 
 旧报告可以用 `--record 平台 结果.json` 显式导入。动态链接使用 Alpine `loader.musl` 报告。`baseline_probe.py linux-snapshots` 把旧格式快照拒绝测试结果收进 Linux worker 的同一张表。
 
