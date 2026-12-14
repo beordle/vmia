@@ -567,6 +567,43 @@ async function freezeCounter(file, cpu, home) {
   return {ticks: ticks(stdout)};
 }
 
+// ---- Linux programs dropped on the page (refactor/39-terminals.md section 6.6) --------------------
+
+// The example buttons (x86-64), the Load picker with the AArch64 example, and a program linked against
+// glibc (the host's own /bin/true, when it is one), which the page refuses and says why.
+async function elfCases(page) {
+  const ran = async (what, start, want) => {
+    try {
+      const before = prompts(await screen(page));
+      await start();
+      const text = await waitFor(page, text => prompts(text) > before && want.test(text), 60000, `${what}'s output`);
+      ok(`${what}: ${text.split('\n').find(line => want.test(line))}`);
+    } catch (error) {
+      failed(what, error.message);
+    }
+  };
+  await page.waitForSelector('#intro button.example', {timeout: 10000}).catch(() => {});
+  const buttons = await page.$$eval('#intro button.example', list => list.map(b => b.dataset.file));
+  if (!buttons.includes('hello-x86_64') || !buttons.includes('hello-aarch64'))
+    return failed('examples', `the banner offers ${JSON.stringify(buttons)}`);
+  await ran('example hello (x86-64)', () => page.click('#intro button.example[data-file="hello-x86_64"]'),
+            /^Hello from a static x86_64 Linux program/m);
+  await ran('dropped AArch64 ELF', () => page.setInputFiles('#loadFile', join(site, 'examples', 'hello-aarch64')),
+            /^Hello from a static aarch64 Linux program/m);
+  const glibc = '/bin/true';
+  const interp = spawnSync('readelf', ['-l', glibc], {encoding: 'utf8'}).stdout ?? '';
+  if (!/ld-linux/.test(interp)) return note('glibc ELF: the host has no glibc /bin/true: not tried');
+  await page.evaluate(() => { globalThis.vmiaRan = undefined; });
+  await page.setInputFiles('#loadFile', glibc);
+  await page.waitForFunction(() => globalThis.vmiaRan, null, {timeout: 10000}).catch(() => {});
+  const refused = await page.evaluate(() => globalThis.vmiaRan);
+  if (refused?.error && /linked against glibc .*musl/.test(refused.error) && (await screen(page)).includes('which has musl'))
+    ok(`glibc ELF refused: ${refused.error}`);
+  else failed('glibc ELF', JSON.stringify(refused));
+  await page.keyboard.press('Enter'); // a fresh prompt below the message
+  await page.waitForTimeout(300);
+}
+
 // WebGPU in headless Chromium: SwiftShader's Vulkan under ANGLE and Dawn. Without these Chromium
 // may give an adapter whose canvas never presents (refactor/40-display.md, section 5).
 const WEBGPU = ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan',
@@ -641,6 +678,7 @@ async function shellCases(browser, url, mode) {
     await run(page, 'uname -sm; cat /etc/alpine-release; ls /');
     await page.screenshot({path: join(out, `${prefix()}page.png`)});
     note(`screenshot ${join(out, `${prefix()}page.png`)}`);
+    await elfCases(page);
     // Push Back, which a page has with ?push=URL only.
     if (url.includes('push=')) await pushBackAndRestore(page, 'push back');
   }

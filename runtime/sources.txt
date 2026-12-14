@@ -781,6 +781,7 @@ target gles-unit-tests: host-gles-core
 target vulkan-unit-tests: host-vulkan-core
 target guest-vulkan: guest-vulkan
 target guest-vmia: guest-vmia
+target guest-examples: guest-examples
 target win32-media-tests: gpu-gles-native gpu-win32
 
 [host-gles-core]
@@ -794,6 +795,11 @@ guest/vulkan/vk_icd.c
 
 [guest-vmia]
 guest/ctl/vmia.c
+
+# The browser page's example programs (refactor/39-terminals.md, section 6.6): guest programs that
+# tools/build_web.sh builds static for x86-64 and AArch64, one program a unit.
+[guest-examples]
+guest/examples/hello.c
 
 [gpu-gles-native]
 host/gles/host_gles.c

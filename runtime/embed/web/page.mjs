@@ -181,7 +181,8 @@ const showHint = () => {
   hint.replaceChildren('Save downloads ', code(SAVED_NAME), '; to go on with it on Linux, macOS or Windows: ',
     code(`curl -fsSL ${new URL('install.sh', location.href).href} | sh`), ' then ', code(`vmia restore ${SAVED_NAME}`),
     '. Load (or drop a file here) takes it back, or a native ', code('vmia snapshot'),
-    ' of a guest run with ', code('--cpu x86-64-v2'), ' (this page has no AVX or PCLMULQDQ).');
+    ' of a guest run with ', code('--cpu x86-64-v2'), ' (this page has no AVX or PCLMULQDQ); a Linux program ',
+    '(an x86-64 or AArch64 ELF file, static or musl) dropped here runs in the shell.');
   hint.hidden = false;
 };
 showHint();
@@ -212,9 +213,75 @@ function save(stop) {
   say(stop ? 'Saving the session, then stopping it…' : 'Saving the session…');
   worker.postMessage({type: 'save', stop});
 }
-// Load: a snapshot in place of the session (asked first while one runs), with a new worker.
+// An ELF file (dropped, picked, or an example): what it is, from its header. {machine} for one this
+// page runs (x86-64, AArch64), else {problem}: a 32-bit or big-endian file, another machine, or a
+// program linked against glibc (PT_INTERP names ld-linux), which Alpine's musl root cannot run.
+function elfInfo(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.length < 64) return {problem: 'is too short for an ELF file'};
+  if (bytes[4] !== 2 || bytes[5] !== 1) return {problem: 'is a 32-bit or big-endian ELF file: this page runs 64-bit x86-64 and AArch64 programs'};
+  const machines = {62: 'x86-64', 183: 'AArch64'};
+  const machine = machines[view.getUint16(18, true)];
+  if (!machine) return {problem: `is an ELF file for machine ${view.getUint16(18, true)}: this page runs x86-64 and AArch64 programs`};
+  const phoff = Number(view.getBigUint64(32, true)), size = view.getUint16(54, true), count = view.getUint16(56, true);
+  let interp = '';
+  for (let i = 0; i < count; ++i) {
+    const at = phoff + i * size;
+    if (at + 56 > bytes.length || view.getUint32(at, true) !== 3) continue; // PT_INTERP
+    const offset = Number(view.getBigUint64(at + 8, true)), length = Number(view.getBigUint64(at + 32, true));
+    if (offset + length <= bytes.length) interp = new TextDecoder().decode(bytes.subarray(offset, offset + length)).replace(/\0+$/, '');
+  }
+  if (/ld-linux/.test(interp))
+    return {problem: `is linked against glibc (it asks for ${interp}), and this page's root file system is Alpine, ` +
+      'which has musl, not glibc: build it static (-static) or against musl to run it here', machine, interp};
+  return {machine, interp};
+}
+
+// Runs an ELF file in the session's shell: written to /tmp/NAME (mode 0755) and typed at the prompt
+// (worker.mjs, drop_file). A file this page cannot run says why, on the terminal too.
+async function runElf(name, bytes) {
+  const info = elfInfo(bytes);
+  const refuse = text => {
+    terminal.write(`\r\n\x1b[31mvmia: ${text}\x1b[0m\r\n`);
+    say(`vmia: ${text}`, true);
+    globalThis.vmiaRan = {name, error: text};
+  };
+  if (info.problem) return refuse(`${name} ${info.problem}`);
+  if (!live || pipeMode || gui) return refuse(`${name}: there is no shell to run it in: reload the page for one`);
+  const kind = `${info.machine}, ${info.interp ? `dynamic (${info.interp})` : 'static'}`;
+  globalThis.vmiaRan = {name, machine: info.machine, interp: info.interp};
+  say(`Running /tmp/${name} (${kind})`);
+  worker.postMessage({type: 'drop_file', name, bytes: bytes.buffer, autoRun: true}, [bytes.buffer]);
+  terminal.focus();
+}
+
+// The examples the page was built with (tools/build_web.sh): buttons in the banner.
+fetch('examples/examples.json', {cache: 'no-cache'}).then(r => (r.ok ? r.json() : [])).catch(() => []).then(list => {
+  if (!intro || intro.hidden || !list.length) return;
+  const labels = {x86_64: 'x86-64', aarch64: 'AArch64'};
+  intro.append(' Try one: ');
+  for (const example of list) {
+    const button = Object.assign(document.createElement('button'), {className: 'btn example',
+      textContent: `${example.name} (${labels[example.arch] ?? example.arch})`});
+    button.dataset.file = example.file;
+    button.addEventListener('click', async () => {
+      const response = await fetch(new URL(`examples/${example.file}`, location.href));
+      if (!response.ok) return say(`vmia: examples/${example.file}: ${response.status}`, true);
+      await runElf(example.file, new Uint8Array(await response.arrayBuffer()));
+    });
+    intro.append(button, ' ');
+  }
+});
+
+// Load: a snapshot in place of the session (asked first while one runs), with a new worker; an ELF
+// file runs in the session instead.
 async function load(file) {
   if (!file) return;
+  const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+  if (head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
+    const name = file.name.replace(/[^A-Za-z0-9._-]/g, '_') || 'program';
+    return runElf(name, new Uint8Array(await file.arrayBuffer()));
+  }
   if (live && !confirm(`Replace the running session with ${file.name}?`)) return;
   saving = false;
   live = false;
@@ -271,6 +338,7 @@ function fromWorker({data}) {
     if (!gui) terminal.focus();
     break;
   case 'saved': saved(data); break;
+  case 'dropped': globalThis.vmiaRan = {...globalThis.vmiaRan, path: data.path}; break;
   case 'pushed':
     pushed();
     say(`Pushed snapshot (${(data.size / 1024).toFixed(0)} KiB) -> ${data.url}${data.path ? ` (${data.path})` : ''}`);

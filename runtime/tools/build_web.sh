@@ -107,6 +107,25 @@ mkdir -p "$out/vendor/xterm"
 cp "$runtime/third_party/xterm/xterm.mjs" "$runtime/third_party/xterm/xterm.css" \
     "$runtime/third_party/xterm/addon-fit.mjs" "$runtime/third_party/xterm/LICENSE" \
     "$runtime/third_party/xterm/LICENSE-addon-fit" "$out/vendor/xterm/"
+# The example programs the page offers (refactor/39-terminals.md, section 6.6): each unit of the
+# guest-examples target built static against musl for x86-64 and AArch64, and the list the page reads.
+rm -rf "$out/examples"
+if "${ZIG:-zig}" version >/dev/null 2>&1; then
+    . "$runtime/tools/sources.sh"
+    mkdir -p "$out/examples"
+    listed=
+    for source in $(runtime_target_sources "$runtime" guest-examples); do
+        name=$(basename "$source" .c)
+        for arch in x86_64 aarch64; do
+            "${ZIG:-zig}" cc -target "$arch-linux-musl" -Os -static -s -Wall -Wextra -Werror "$source" \
+                -o "$out/examples/$name-$arch"
+            listed="$listed${listed:+,}{\"name\": \"$name\", \"arch\": \"$arch\", \"file\": \"$name-$arch\"}"
+        done
+    done
+    printf '[%s]\n' "$listed" >"$out/examples/examples.json"
+else
+    printf '%s\n' 'build_web: no zig (ZIG): the page offers no example programs'
+fi
 printf 'build_web: %s (vmia.wasm %s KiB, rootfs.pack %s KiB)\n' "$out" \
     "$(($(wc -c <"$out/vmia.wasm") / 1024))" "$(($(wc -c <"$out/rootfs.pack") / 1024))"
 if [ -n "$single_file" ]; then

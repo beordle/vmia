@@ -209,6 +209,14 @@ IndexedDB 来、编译完，shell 启动，翻译器启动和每次构建，运�
 - **跨源隔离**：两种都行，都测：隔离时用线程版的 `vmia-mt.wasm`，不隔离时用 `vmia.wasm`。
 - **检查 H**（`tests/web/page.mjs` 的 `saveAndLoad`，每个引擎、隔离和不隔离各一次）：打开着驱动文件时拒绝并给出 core 的原因（有 GPU 时）；Save，页面里的 shell 接着跑；原生 vmia 在空的 `VMIA_HOME` 里不给 `--root` 恢复它（从页面的服务器取 `rootfs.pack`），shell 的变量、目录、umask、`/dev/pts/0` 都在；载入一个不是快照的文件；把 `session.vmia-snap` 载回页面，shell 接着跑；计数程序（`tests/matrix/counter.c`，和 `tests/migrate/across.py` 的一样）在页面里第 2 拍时 Save & stop，原生恢复从第 3 拍数到 DONE，没有缺也没有重复；原生 vmia（`--cpu x86-64-v2`）第 2 拍时拍下的计数程序在页面里从第 3 拍数到 DONE；默认基线的那个被拒绝，页面给出原因。只有 x86-64：页面的 `vmia.wasm` 有 AArch64 的 worker（`wasm_aarch64.c` 也记 `--root-source`），但页面还没有 AArch64 的根，这里也没有 AArch64 的原生 vmia 可以对照，没有测。
 
+### 6.6 拖进来的 Linux 程序和示例
+
+拖到页面上（或用 Load… 选）的文件以 `\x7fELF` 开头时不当快照载入，而是在页面的 shell 里运行：`page.mjs` 先读 ELF 头，只收 64 位小端的 x86-64（`e_machine` 62）和 AArch64（183）；`PT_INTERP` 指向 glibc 的加载器（`ld-linux…`）时不运行，在终端和状态栏里说明：它要 glibc，页面的根是 Alpine，只有 musl，请静态链接或用 musl 构建。别的机器、32 位、大端的文件同样说明原因。能运行的写进 guest 的 `/tmp/NAME`（权限 0755，`worker.mjs` 的 `drop_file`，`Vmia.writeTmpFile`），然后在提示符处输入 `/tmp/NAME` 回车，和人敲的一样：输出在终端里，^C 照常。同一个 `vmia.wasm` 按 ELF 头选 x86-64 或 AArch64 的翻译（`wasm_x86_64.c` 的 `GUEST_AARCH64`），所以 AArch64 的静态程序在 x86-64 的 Alpine 根上也能跑。没有 shell 时（载入的是用管道拍下的程序、Save & stop 之后、桌面）不运行，说明原因。
+
+示例：`runtime/guest/examples/`（`sources.txt` 的 `guest-examples`，现在一个 `hello.c`：打印 `uname` 的机器名和 pid）由 `tools/build_web.sh` 用 zig 静态编译成 x86-64 和 AArch64 两份（`examples/hello-x86_64`、`hello-aarch64`，各 20 KiB 左右）和清单 `examples/examples.json`；横幅上的按钮取来运行它们，同上面的路径。仓库里不放二进制文件。没有 zig 时 build_web 说没有示例，页面不显示按钮。
+
+检查 H（`tests/web/page.mjs` 的 `elfCases`，每个引擎，隔离的那页）：横幅的 x86-64 按钮，Load 选上 AArch64 的示例，各自输出 `Hello from a static x86_64/aarch64 Linux program` 并回到提示符；宿主自己的 glibc `/bin/true` 被拒绝并说明 glibc 和 musl。
+
 ## 5. 没做的
 
 - 包模式（`TIOCPKT`）、`TIOCSTI`、`TIOCCONS`、`TIOCMGET` 这类 modem 线、`VDISCARD`、`VREPRINT`、

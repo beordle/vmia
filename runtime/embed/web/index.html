@@ -19,6 +19,7 @@
   #intro { flex: none; padding: 5px 10px; border-bottom: 1px solid #2a2a2a; background: #0f1a28; color: #d6e4f5; }
   #intro a { color: #8cc4ff; }
   #intro .tip { color: #8aa2bd; }
+  #intro .btn { padding: 0 7px; }
   body.desktop #intro { display: none; }
   #hint { flex: none; padding: 3px 10px; border-bottom: 1px solid #2a2a2a; background: #131313; color: #8a8a8a; font-size: 12px; overflow-wrap: anywhere; }
   #hint code { color: #b8d4f0; user-select: all; }
@@ -37,8 +38,8 @@
   <div id="status" role="status">Loading…</div>
   <button id="saveBtn" class="btn primary" disabled title="Snapshot the running session and download it; it goes on here">Save</button>
   <button id="saveStopBtn" class="btn" disabled title="Snapshot the running session, download it, and stop it here">Save &amp; stop</button>
-  <button id="loadBtn" class="btn" title="Restore a saved session (.vmia-snap, from this page or a native vmia snapshot) in place of this one; or drop the file on the page">Load…</button>
-  <input id="loadFile" type="file" accept=".vmia-snap,.snap,application/octet-stream" hidden>
+  <button id="loadBtn" class="btn" title="Restore a saved session (.vmia-snap, from this page or a native vmia snapshot) in place of this one, or run a Linux program (an x86-64 or AArch64 ELF file) in it; or drop the file on the page">Load…</button>
+  <input id="loadFile" type="file" hidden>
   <button id="pushBackBtn" class="btn" disabled title="Snapshot this live process and upload it to the server (?push=URL)">Push Back</button>
 </div>
 <div id="hint" hidden></div>
