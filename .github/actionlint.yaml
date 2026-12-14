@@ -1,2 +1,5 @@
 self-hosted-runner:
-  labels: [vmia, vmia-crossover, vmia-publish]
+  # The project's own runners (vmia, vmia-crossover, vmia-publish), and macos-26-intel: a GitHub-hosted
+  # Intel image (listed in GitHub's runner documentation on 2026-12-14) that actionlint 1.7.9 does not
+  # know yet. Not a self-hosted runner.
+  labels: [vmia, vmia-crossover, vmia-publish, macos-26-intel]

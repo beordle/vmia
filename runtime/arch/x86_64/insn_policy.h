@@ -98,6 +98,10 @@ typedef enum {
     X86_SYSTEM_FAR_JMP_PTR,    // JMP ptr16:32 (EA)
     X86_SYSTEM_COMPAT,         // what 64-bit mode lacks (X86_COMPAT_EMULATED), and ENTER with nesting
     X86_SYSTEM_FORBIDDEN,      // user-mode interrupt / MSR instructions (UINTR CLUI/STUI/UIRET/TESTUI, SENDUIPI, USER_MSR)
+    // XSAVE, XSAVEOPT (0F AE /4, /6), XSAVEC, XSAVES, XRSTORS (0F C7 /4, /5, /3) on a host that runs
+    // no XSAVE family: the translator's (X86TranslateRequest.emulate_xsave, x86_insn_xsave_family),
+    // not x86_insn_system's.
+    X86_SYSTEM_XSAVE,
 } X86SystemOp;
 
 // Byte-offset sweep across `page_bytes` (with `max_scan >= page_bytes` bytes readable, extending up
@@ -138,6 +142,10 @@ static inline int x86_hybrid_has_forbidden_bytes(const unsigned char *bytes, siz
 
 // The system instruction the translator decoded, or X86_SYSTEM_NONE.
 X86SystemOp x86_insn_system(const X86Decoded *d);
+// Whether the instruction stores XSAVE state or loads it in the compacted form: XSAVE, XSAVEOPT,
+// XSAVEC, XSAVES, XRSTORS (XRSTOR is X86_SYSTEM_XRSTOR already), which a host without the XSAVE
+// family leaves to the engine (X86_SYSTEM_XSAVE).
+int x86_insn_xsave_family(const X86Decoded *d);
 
 // Parses a comma-separated policy such as
 //   cpuid=emulate,rdtsc=emulate,rdrand=forbid,cpuid-clear=1:0:ecx:0x80000000

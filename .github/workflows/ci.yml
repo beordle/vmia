@@ -1,13 +1,17 @@
-# The public repository's checks, on GitHub's hosted runners: what check_build.sh --all-quick
-# runs, with the Linux guests on Alpine's minirootfs. The private repository runs the same suites
-# on its own runners (runtime.yml, regression.yml, suites.yml), which a public repository must not
-# offer to pull requests; this workflow does nothing there.
+# The checks of every push to main and every pull request, forks' included, on GitHub's hosted
+# runners: what check_build.sh --all-quick runs, with the Linux guests on Alpine's minirootfs, and
+# the macOS vmia compiled with Xcode (macos-xcode, compile only). The
+# project's own runners run the fuller suites (runtime.yml, regression.yml, suites.yml) for the
+# maintainer's pushes to main alone, never for a pull request from a fork
+# (.github/runner/README.md). In a private copy of the repository this workflow does nothing.
 name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -48,10 +52,44 @@ jobs:
           echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/vmia-home/images/default/rootfs" >>"$GITHUB_ENV"
       - name: check_build --all-quick
         run: sh runtime/tools/check_build.sh --all-quick "$RUNNER_TEMP/checks"
+      # The checks' output holds guests' roots, whose symbolic links name paths inside the guest
+      # (absolute ones lead into the host's tree, to directories the runner cannot read), and
+      # directories a check closed. upload-artifact follows every link and fails on the first it
+      # cannot list, so the output goes into one archive first: find never follows a link, takes
+      # what it can read, and leaves out the large files (programs, images). The upload cannot
+      # change the job's result: that is the checks' step.
+      - name: Archive the checks' output
+        if: failure()
+        continue-on-error: true
+        run: |
+          cd "$RUNNER_TEMP/checks"
+          find . \( -type l -o -type f -readable -size -8M \) -print0 |
+              tar --null --no-recursion --ignore-failed-read -czf "$RUNNER_TEMP/checks.tar.gz" -T -
       - name: Logs of a failed check
         if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checks
-          path: ${{ runner.temp }}/checks
+          path: ${{ runner.temp }}/checks.tar.gz
           retention-days: 14
+
+  # The macOS vmia compiled with Xcode's clang (-Wall -Wextra -Werror), with Cocoa and Metal, as a
+  # Mac builds it: runtime/tools/build_macos.sh (the arm64 vmia, its worker and the guest
+  # plug-ins) and build_macos_rosetta.sh (the x86-64 one). It catches what only Xcode's compiler and
+  # SDK reject, which the release's zig cross-build (check G) does not see. Compile only: nothing it
+  # builds is run here (tests/release/macos_cross.sh runs the release's archive).
+  macos-xcode:
+    if: ${{ !github.event.repository.private }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile with Xcode (compile only)
+        run: |
+          set -eu
+          xcrun clang --version
+          sh runtime/tools/build_macos.sh "$RUNNER_TEMP/macos"
+          sh runtime/tools/build_macos_rosetta.sh "$RUNNER_TEMP/macos/vmia-x86_64"

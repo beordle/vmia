@@ -4,7 +4,8 @@ name: suites
 # them all on each push to main; regression.yml runs the ones a maintainer picks, on any branch,
 # tag or commit. The application matrix (apps) runs only when asked for. The caller decides who
 # may run them (both admit the repository's maintainer only): the runners are the project's
-# machines and run the checked-out code as it is.
+# machines and run the checked-out code as it is. One suite (macos_cross) ends on a runner of
+# GitHub's, which a job of the project's runners feeds: a pull request never gets it.
 on:
   workflow_call:
     inputs:
@@ -22,6 +23,10 @@ on:
         default: ''
       macos:
         description: macOS arm64 (moon vmia:ci-macos), where vars.VMIA_MACOS_RUNNER is 'true'
+        type: boolean
+        default: false
+      macos_cross:
+        description: The macOS arm64 release archive, cross-built on Linux, run on GitHub's hosted Apple Silicon runner
         type: boolean
         default: false
       windows:
@@ -188,6 +193,89 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
           overwrite: true
+
+  # The macOS arm64 archive as the release builds it (zig on Linux, signed with rcodesign) and the
+  # x86-64 snapshots taken elsewhere that it restores under Rosetta: what tests/release/macos_cross.sh
+  # takes (runtime/refactor/51-release.md, section 2.3). The macos-cross job runs it.
+  macos-cross-stage:
+    if: inputs.macos_cross
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      # Node and the Linux vmia take the snapshots (vmia.wasm in Node is the browser page's path).
+      - uses: ./.github/actions/setup-moon-zig
+        with:
+          node: 'true'
+      - name: Build the macOS archive and the snapshots
+        run: |
+          set -eu
+          export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+          out="$RUNNER_TEMP/macos-cross"
+          sh runtime/tools/release_artifact.sh macos-arm64 dev "$out"
+          sh tests/release/macos_fixtures.sh "$out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-cross
+          path: |
+            ${{ runner.temp }}/macos-cross/vmia-macos-arm64.tar.gz
+            ${{ runner.temp }}/macos-cross/vmia-macos-check.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  # The archive's universal vmia on GitHub's hosted runners, a fresh VM for each job, free for a
+  # public repository: macos-15 and macos-26 (Apple Silicon: the arm64 slice, and the x86_64 slice
+  # under Rosetta, installed so that the x86-64 steps run too; Rosetta runs XGETBV and XSAVE on 26
+  # only, hence both) and macos-15-intel and macos-26-intel (an Intel Mac: the x86_64 slice,
+  # natively). No secret and a read-only token; each checks out only the script and runs the bytes
+  # macos-cross-stage built. The script asserts which slice ran (tests/release/macos_cross.sh); a
+  # step that is skipped fails the job, as one that fails does. VMs on GitHub's runners, not Macs
+  # with a user's own setup (Gatekeeper's quarantine of a browser download, another macOS version).
+  macos-cross:
+    if: inputs.macos_cross
+    needs: macos-cross-stage
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26, macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          sparse-checkout: tests/release/macos_cross.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-cross
+          path: ${{ runner.temp }}/macos-cross
+      - name: Rosetta
+        if: runner.arch == 'ARM64'
+        run: /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+      - name: Run the archive (tests/release/macos_cross.sh)
+        shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          in="$RUNNER_TEMP/macos-cross"
+          status=0
+          sh tests/release/macos_cross.sh "$in/vmia-macos-arm64.tar.gz" "$in/vmia-macos-check.tar.gz" 2>&1 |
+            tee "$RUNNER_TEMP/macos-cross.log" || status=$?
+          { echo "### macOS archive on GitHub's $RUNNER_LABEL runner"; echo '```'
+            sed -n '/^==== SUMMARY/,$p' "$RUNNER_TEMP/macos-cross.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" = 0 ] && grep -q '^SKIP' "$RUNNER_TEMP/macos-cross.log"; then
+            echo 'macos_cross.sh skipped a step: here every step is to run' >&2
+            status=1
+          fi
+          exit "$status"
 
   windows-stage:
     if: inputs.windows

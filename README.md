@@ -7,6 +7,7 @@ Linux and Windows today; macOS is next. No VM. No root. No code changes.</p>
   <a href="https://play.wisp.me"><b>▶ Try it in your browser</b></a> ·
   <a href="#install">Install</a> ·
   <a href="docs/guide.md">Guide</a> ·
+  <a href="https://github.com/beordle/vmia">GitHub</a> ·
   <a href="README.zh-CN.md">中文</a>
 </p>
 
@@ -35,9 +36,10 @@ Linux and Windows today; macOS is next. No VM. No root. No code changes.</p>
 
 **Share link** uploads the session instead and gives you a link that opens it in another browser
 for 7 days. **Load…** (or dropping a file on the page) takes a saved session back, or runs an
-x86-64 or AArch64 Linux program you drop in. macOS is compiled only: cross-built, not yet run on a
-Mac (the development suites run on an M1 Max), and the macOS build cannot restore the page's
-x86-64 sessions yet.
+x86-64 or AArch64 Linux program you drop in. The macOS release is compiled only: cross-built, checked
+by CI only on GitHub's hosted macOS runners (virtual machines), not yet on a Mac of a user's own
+(the development suites run on an M1 Max). Its one universal `vmia` restores the page's
+x86-64 sessions with its x86-64 part, under Rosetta on Apple Silicon.
 
 ## Install
 
@@ -45,14 +47,14 @@ x86-64 sessions yet.
 | --- | --- |
 | Linux x86-64, Linux AArch64 | `curl -fsSL https://play.wisp.me/install.sh \| sh` |
 | Windows x64 (PowerShell) | `irm https://play.wisp.me/install.ps1 \| iex` |
-| macOS, Apple Silicon | `curl -fsSL https://play.wisp.me/install.sh \| sh` (compiled only: not yet run on a Mac) |
+| macOS, Apple Silicon or Intel | `curl -fsSL https://play.wisp.me/install.sh \| sh` (compiled only: checked by CI on GitHub's hosted runners alone, not yet on a user's Mac) |
 | JavaScript: Node.js, browsers | `npm install @vmia/runtime` |
 
-The installers download a release archive from the wisp.me download mirror, or from GitHub
-Releases, check its SHA-256 and install `vmia` into your user directory without administrator
-rights: `~/.local/bin/vmia`, or `%LOCALAPPDATA%\Programs\vmia\vmia.exe` (added to your user PATH).
-`~/.local/bin` is not on every PATH; the installer then prints the full path to type and the line
-that adds it. To build from source, see [Build from source](#build-from-source).
+The installers download a release archive from the wisp.me download mirror, or from
+[GitHub Releases](https://github.com/beordle/vmia/releases), check its SHA-256 and install `vmia`
+into your user directory without administrator rights: `~/.local/bin/vmia`, or
+`%LOCALAPPDATA%\Programs\vmia\vmia.exe` (added to your user PATH). `~/.local/bin` is not on every
+PATH; the installer then prints the full path to type and the line that adds it. To build from source, see [Build from source](#build-from-source).
 
 ## Why it is different
 
@@ -112,7 +114,8 @@ Linux x86-64, macOS Rosetta and Node.js WebAssembly.
 On Linux x86-64:
 
 Install [Zig 0.15.2](https://ziglang.org/download/) (`pip install ziglang==0.15.2` works) and
-put it on `PATH`, or set `ZIG=/path/to/zig`. Then run these commands from a clone of this repository:
+put it on `PATH`, or set `ZIG=/path/to/zig`. Then run these commands from a clone of this repository
+(`git clone https://github.com/beordle/vmia`):
 
 ```sh
 sh runtime/tools/build_linux.sh dist/native               # writes dist/native/vmia (static, musl)
@@ -173,7 +176,8 @@ succeeds but nobody has run it on that host yet.
 | Linux x86-64 | x86-64 | Runs; the reference host. Release-checked: run, snapshot, restore. Restores the browser page's sessions (check H) |
 | Linux ARM64 | AArch64 | Runs (tested in QEMU) |
 | Windows x64 | x86-64 | Runs. Every push to `main` runs the guest smoke test ([`tests/linux/smoke.c`](tests/linux/smoke.c), about 360 checks) and migration to and from Linux and WebAssembly on a real Windows machine, as a service without the default AppContainer sandbox. Restoring a session saved by the browser page has not been run on Windows yet |
-| macOS, Apple Silicon | AArch64; x86-64 through Rosetta | The release is compiled only: cross-built, not yet run on a Mac, AArch64 guests only. Development builds (Xcode) run the development suites on an M1 Max, with the `shadow` and Apple Hypervisor (`hv`) engines |
+| macOS, Apple Silicon | AArch64; x86-64 through Rosetta | The release's `vmia` is one universal executable: its arm64 part runs AArch64 guests and starts its own x86-64 part, under Rosetta, for an x86-64 program or snapshot. Compiled only: cross-built, checked by CI only on GitHub's hosted Apple Silicon runners (macOS 15 and 26, VMs), not on a user's Mac; macOS 15 or later. Rosetta hides AVX and more from CPUID and runs no XSAVE family on macOS 15: the x86-64 part records what Rosetta runs and emulates the guest's XSAVE itself, so snapshots of the Linux default CPU (`x86-64-v3-crypto`) are meant to restore there (so far run on Linux only, with that emulation forced). Development builds (Xcode) run the development suites on an M1 Max, with the `shadow` and Apple Hypervisor (`hv`) engines |
+| macOS, Intel | x86-64 | The same universal `vmia`, its x86-64 part run natively. Checked by CI only on GitHub's hosted Intel runners (`macos-15-intel`, `macos-26-intel`, VMs); macOS 15 or later; no result from a physical Intel Mac |
 | Windows ARM64 | AArch64 | Compiled only |
 | WebAssembly: Node.js, Chromium | x86-64, AArch64 | Runs; one `vmia.wasm` for both ISAs. Networking only through a Wisp relay (TCP and DNS, no raw UDP) |
 | iOS (in an app) | AArch64 | iOS Simulator only; physical devices are compiled only |

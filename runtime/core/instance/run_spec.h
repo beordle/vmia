@@ -149,6 +149,10 @@ int run_spec_add_serial(RunSpec *spec, const RunSerial *serial);
 // alike, so that a host holds no rule of the command line.
 typedef struct {
     const char *platform;         // the guest platform its workers run, as --platform names it
+    // The platform of the other part of this vmia that this one hands such a guest to (macOS's
+    // universal vmia, arm64 slice: linux/amd64, its x86_64 slice; refactor/06-hosts.md section 6.4.7),
+    // or NULL.
+    const char *handoff_platform;
     const char *const *sandboxes; // the values of --sandbox, the default first, ended by NULL
     // An empty root in memory: the image `scratch`, and a restore that names no root.
     bool empty_root;

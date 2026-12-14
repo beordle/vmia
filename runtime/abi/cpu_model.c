@@ -502,6 +502,10 @@ int guest_cpu_x86_host_xstate(GuestX86Xstate *out) {
 
 // ---- The host's CPU, read once (cpu_model.h) ----------------------------------------------------
 
+static GuestHostCpuRefine *refine_probe;
+
+void guest_host_cpu_set_refine(GuestHostCpuRefine *refine) { refine_probe = refine; }
+
 void guest_host_cpu_probe(GuestHostCpu *out) {
     *out = (GuestHostCpu){.format = GUEST_HOST_CPU_FORMAT};
     GuestCpuModel *model = &out->model;
@@ -555,6 +559,42 @@ void guest_host_cpu_probe(GuestHostCpu *out) {
 #else
     (void)model;
 #endif
+    if (refine_probe) refine_probe(out);
+}
+
+void guest_host_cpu_x86_cpuid(const GuestHostCpu *cpu, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]) {
+    if (!cpu->model_known || cpu->model.machine != GUEST_X86_64) return;
+    const uint64_t *w = cpu->model.words;
+    switch (leaf) {
+    case 1: regs[2] = (uint32_t)(w[GUEST_CPU_X86_LEAF1] >> 32), regs[3] = (uint32_t)w[GUEST_CPU_X86_LEAF1]; break;
+    case 7:
+        if (subleaf == 0) {
+            regs[1] = (uint32_t)w[GUEST_CPU_X86_LEAF7], regs[2] = (uint32_t)(w[GUEST_CPU_X86_LEAF7] >> 32);
+            regs[3] = (uint32_t)w[GUEST_CPU_X86_LEAF7_EDX];
+        } else if (subleaf == 1) {
+            regs[0] = (uint32_t)(w[GUEST_CPU_X86_LEAF7_EDX] >> 32);
+        }
+        break;
+    case 0xd:
+        if (subleaf == 1) regs[0] = (uint32_t)w[GUEST_CPU_X86_XSAVE];
+        if (cpu->xsave_emulated && subleaf == 1) regs[1] = regs[2] = regs[3] = 0;
+        if (cpu->xsave_emulated && subleaf == 0) { // the record's area, not the host's
+            uint64_t xcr0 = w[GUEST_CPU_X86_XCR0];
+            regs[0] = (uint32_t)xcr0, regs[3] = (uint32_t)(xcr0 >> 32);
+            regs[1] = regs[2] = cpu->xstate.size;
+        }
+        if (cpu->xsave_emulated && subleaf >= 2) {
+            int known = subleaf < GUEST_X86_XSTATE_COMPONENTS && cpu->xstate.bytes[subleaf];
+            regs[0] = known ? cpu->xstate.bytes[subleaf] : 0;
+            regs[1] = known ? cpu->xstate.offset[subleaf] : 0;
+            regs[2] = regs[3] = 0;
+        }
+        break;
+    case 0x80000001u:
+        regs[2] = (uint32_t)(w[GUEST_CPU_X86_EXT1] >> 32), regs[3] = (uint32_t)w[GUEST_CPU_X86_EXT1];
+        break;
+    default: break;
+    }
 }
 
 // The host's CPU of this process: the one adopted, or `probed` once a first caller read it.

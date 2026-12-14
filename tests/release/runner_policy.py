@@ -14,7 +14,7 @@ NPM = "refs/tags/npm/v1.2.3-alpha.1"
 
 class RunnerPolicy(unittest.TestCase):
     def check(self, accept, *, ref=MAIN, kind="push", workflow="release-preflight",
-              repo_id=1494010421, private=True, created=False, deleted=False, **overrides):
+              repo_id=1494010421, private=False, created=False, deleted=False, **overrides):
         payload = {"repository": {"id": repo_id, "private": private},
                    "created": created, "deleted": deleted}
         with tempfile.TemporaryDirectory() as tmp:
@@ -44,9 +44,19 @@ class RunnerPolicy(unittest.TestCase):
         self.check(False, workflow="unreviewed")
         self.check(False, workflow="npm-publish")
 
+    def test_merge_group(self):
+        queue = "refs/heads/gh-readonly-queue/main/pr-12-" + "0123456789abcdef" * 2 + "01234567"
+        self.check(True, ref=queue, kind="merge_group", workflow="runtime")
+        self.check(False, ref=queue, kind="merge_group", workflow="release")
+        self.check(False, ref=queue, kind="merge_group", workflow="release-preflight")
+        self.check(False, ref=queue, kind="push", workflow="runtime")
+        self.check(False, ref="refs/heads/gh-readonly-queue/topic/pr-1-" + "0" * 40,
+                   kind="merge_group", workflow="runtime")
+        self.check(False, ref=queue, kind="merge_group", workflow="runtime", GITHUB_TRIGGERING_ACTOR="someone")
+
     def test_identity(self):
-        self.check(False, private=False)
-        self.check(False, private="true")
+        # The repository is public: whether it is private decides nothing, who and what does.
+        self.check(True, private=True)
         self.check(False, repo_id=1)
         self.check(False, GITHUB_REPOSITORY="someone/vmia")
         self.check(False, GITHUB_ACTOR_ID="1")

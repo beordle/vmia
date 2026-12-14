@@ -206,6 +206,7 @@ Everything here is compiled only: nothing of the shared `vmia` has run on a Mac 
 | ~~macOS x86-64 的环是具名共享内存，worker 崩溃时名字会留下~~ | 已消除：Rosetta worker 是实例的进程，用实例的 perf | |
 | ~~`__ulock` 唤醒在 `host/darwin/host_wake.c` 和 `host/darwin/instance_shared.c` 各有一份~~ | 已消除：`host_wake.c` 随 Rosetta worker 的家族信箱一起删除 | |
 | macOS x86-64 worker（Rosetta）只用 zig 编译、链接过（check G），没有在 Mac 上运行 | `worker/darwin_x86_64.c`、`host/darwin/shadow_x86_64.c` | 在 Mac 上跑 `macos-rosetta` 的基线 |
+| 通用 vmia 的 arm64 slice 把 x86-64 guest 交给自己的 x86_64 slice（Rosetta）只编译过：交接（`posix_spawn` 的 `POSIX_SPAWN_SETEXEC` 加 `setbinpref`）、拼接后各 slice 的签名能否被 macOS 接受、zig 链接的 x86-64 Mach-O 能否被 dyld 装载、没装 Rosetta 时的提示，都没在 Mac 上运行；Intel Mac 上原生运行 x86_64 slice 是新的宿主声明，只由 GitHub 托管的 `macos-15-intel`、`macos-26-intel` runner 检查；Rosetta 上模拟的 XSAVE 家族和 FXSAVE 保存路径只在 Linux 上强制跑过（06-hosts.md 第 6.4.7 节） | `host/darwin/launch.c` 的 `hand_over`、`host/darwin/slice.h`、`host/darwin/rosetta_cpu.c`、`engine/shadow/x86_64_system.c` | 看 `suites.yml` 的 `macos-cross`（`macos-15`、`macos-26`、`macos-15-intel`、`macos-26-intel`）第一次的结果 |
 
 ## macOS x86-64 worker（Rosetta）并入实例后
 
@@ -530,13 +531,13 @@ The Linux x86-64, Windows x64 and macOS x86-64 workers run `KERNEL_LOCKS_FINE` (
 
 ### CI 运行器上的未修失败（AMD EPYC 9754，非特权用户，2026-12-14）
 
-矩阵改为与提交的参考答案比较、rootfs 由 vmia 里的 apk 构建之后（52-app-matrix.md），在项目的 Linux 运行器上以 CI 用户、在 CI 的 systemd 沙箱里跑完整矩阵（`check_build.sh --only T`）。三个工作负载时有时无地失败（最后一次完整运行 15 通过、3 失败：`go.test-nethttp`、`java.stress`、`node.npm`），都在共用的 x86-64 shadow 引擎或 Linux worker 一侧，未修，未在 Intel 机器上对照：
+矩阵改为与提交的参考答案比较、rootfs 由 vmia 里的 apk 构建之后（52-app-matrix.md），在项目的 Linux 运行器上以 CI 用户、在 CI 的 systemd 沙箱里跑完整矩阵（`check_build.sh --only T`）。三个工作负载时有时无地失败（最后一次完整运行 15 通过、3 失败：`go.test-nethttp`、`java.stress`、`node.npm`），都在共用的 x86-64 shadow 引擎或 Linux worker 一侧。`node.npm` 已修，`java.stress` 随之在本机不再出现（下表）；`go.test-nethttp` 未修，未在 Intel 机器上对照：
 
 | 应用 | 现象（失败签名） | 频率 | 已知的 | 处理 |
 | --- | --- | --- | --- | --- |
-| node（`node.npm`） | `npm ci` 的 node 进程以 `Segmentation fault`（退出 139）结束，约 2–4 秒处 | 单独重跑 4 次 3 次失败；完整矩阵三次都失败 | `--debug shadow-faults` 下仍然失败，且引擎没有报告任何故障：不是交给 guest 的 SIGSEGV，而是 worker 宿主进程自己死于 SIGSEGV。`--trace=sig,mem` 的最后几行是各线程的 `mmap`/`munmap`（64 KiB 的线程区），没有 `kill`；峰值 RSS 约 3 GB（原生约 1.4 秒完成） | 待查：在宿主上抓 core，看宿主 PC 落在翻译代码、引擎还是 worker |
+| ~~node（`node.npm`）~~ | ~~`npm ci` 的 node 进程以 `Segmentation fault`（退出 139）结束，约 2–4 秒处~~ | ~~单独重跑 4 次 3 次失败；完整矩阵三次都失败~~ | 根因：x86-64 引擎的写故障（`x86_shadow_write_fault`）在宿主信号处理函数里作废被写页的代码，`forget_block` 读 guest 内存映射（`exec_region`）而不持 `mm`；映射自 34a41102 起是会释放节点的 AVL 树，另一个线程同时 `mmap`/`mprotect` 时读到释放的节点，处理函数里再次 `SIGSEGV`（处理期间该信号被屏蔽，内核直接杀掉进程，所以 `--debug shadow-faults` 什么也没报）。回归：7d286ad3 上 20 次 0 次失败，34a41102 上 20 次 7 次 | 已修（`engine/shadow/x86_64.c` 的 `memory_now`，`perf-locks.md` "写故障与内存映射"）：写故障只在能立刻拿到 `mm` 读侧时读映射，拿不到就不读。`tests/linux/jit.c` 的 `remap`（检查 L 的 `shadow-jit-remap`、`shadow-jit-remap-replay`）修前每次失败。本机（Intel Xeon，4 核，经 HTTP 代理 `--egress`）：`npm ci` 修前 12 次 3 次失败，修后 20 次全过；`apps.py run --only node.npm` 交替跑，修前 5 次 1 次 `exit 139`，修后 5 次全过。AMD 运行器上未重跑 |
 | Go 的 `go vet`（`go.test-nethttp` 的 `TestOmitHTTP2Vet`） | `--- FAIL: TestOmitHTTP2Vet (539.27s)`；先前在 rootfs 构建里 `go test -c` 自带的 vet 在 `crypto/internal/nistec/fiat` 上一直转着不结束 | 完整矩阵三次两次失败，单独重跑三次一次失败（原生整个 net/http 测试 6.4 秒）；通过的几次里有两次 build cache 是前一次运行留在 rootfs 的 `/root` 里的热缓存（5.8 秒），`run.sh` 改为每次运行一个空 `HOME` 之后的那次失败 | 原生通过；vmia 下其余 net/http 测试都通过，测试的 9 分钟内 vet 没有结束 | 待查。rootfs 构建用 `go test -c -vet=off` 避开（测试二进制与是否 vet 无关）；`run.sh` 现在让每次运行的 `HOME`（Go 的 build cache）都从空开始，这项失败因此每次都有机会出现，不会被前一次运行的缓存遮住 |
-| Java：`javac`（rootfs 构建）、`java.stress` | JVM 以 `Segmentation fault`（退出 139）结束，没有 `hs_err` 文件 | javac 五次三次，`java.stress` 完整矩阵三次一次；`-J-Xint`（只用解释器）六次全过；带 `--debug shadow-faults` 四次全过（只看到 HotSpot 正常的隐式空指针检查） | 与 JIT 有关；与上文已修的 `shadow-jit-relink`、`shadow-jit-neighbour` 同类的可能最大，但修了那两处的构建上仍出现 | 待查。rootfs 构建用 `javac -J-Xint`（类文件相同）；`java.stress` 照常用 JIT，失败就是矩阵的失败 |
+| ~~Java：`javac`（rootfs 构建）、`java.stress`~~ | JVM 以 `Segmentation fault`（退出 139）结束，没有 `hs_err` 文件 | javac 五次三次，`java.stress` 完整矩阵三次一次；`-J-Xint`（只用解释器）六次全过；带 `--debug shadow-faults` 四次全过（只看到 HotSpot 正常的隐式空指针检查） | 与 JIT 有关；与上文已修的 `shadow-jit-relink`、`shadow-jit-neighbour` 同类的可能最大，但修了那两处的构建上仍出现。与 `node.npm` 同一个根因的可能最大：HotSpot 的编译线程写代码页（写故障作废翻译），别的线程同时 `mmap`/`mprotect`；JIT 越多越常见，`-Xint` 不写代码页，`--debug shadow-faults` 改了时机 | 修 `node.npm` 的提交之后在本机（Intel Xeon，4 核）对照：`java.stress`（`apps.py run --only java.stress`）修前 20 次 3 次 `Segmentation fault`，修后 20 次全过；`javac`（带 JIT）修前 10 次 2 次，修后 10 次全过。没有在崩溃现场证实是同一处（没有像 node 那样取宿主 PC），AMD 运行器上未重跑。rootfs 构建的 `javac -J-Xint` 仍留着：去掉它改变 rootfs 摘要，参考答案要以 root 重做 |
 
 ### Wine 下的 32 位 Windows 应用（Linux worker，QQ 音乐）
 

@@ -96,11 +96,22 @@ case "\$url" in
 esac
 EOF
 chmod +x "$work/net/curl"
+# Without --repo the releases are beordle/vmia's (here GitHub has none: the network refuses).
 if PATH="$work/net:$PATH" sh "$installer" --prefix "$work/r" --dry-run >"$work/log" 2>&1; then
-    fail 'installed with the placeholder repository'
+    fail 'installed without a release'
 fi
-grep -q 'does not name its GitHub repository yet' "$work/log" || fail "placeholder: $(cat "$work/log")"
-[ ! -e "$work/net/log" ] || fail "the placeholder repository asked the network: $(cat "$work/net/log")"
+grep -q '^https://github.com/beordle/vmia/releases/latest$' "$work/net/log" ||
+    fail "default repository: $(cat "$work/log" "$work/net/log")"
+rm -f "$work/net/log"
+# --repo takes OWNER/REPO and nothing else, refused before any download.
+for repo in vmia beordle/vmia/x /vmia beordle/ 'beordle/v mia' 'beordle/vmia;x'; do
+    if PATH="$work/net:$PATH" sh "$installer" --repo "$repo" --prefix "$work/r" --dry-run >"$work/log" 2>&1; then
+        fail "--repo $repo was taken"
+    fi
+    grep -q 'not a GitHub repository' "$work/log" || fail "--repo $repo: $(cat "$work/log")"
+done
+[ ! -e "$work/net/log" ] || fail "a refused --repo asked the network: $(cat "$work/net/log")"
+[ ! -e "$work/r" ] || fail 'a refused install left files behind'
 PATH="$work/net:$PATH" sh "$installer" --repo test/vmia --prefix "$work/r" >"$work/log" 2>&1 ||
     fail "latest: $(cat "$work/log")"
 [ "$("$work/r/bin/vmia" --version)" = "vmia $version ($commit)" ] || fail "latest installed: $("$work/r/bin/vmia" --version)"
@@ -109,4 +120,4 @@ grep -q "^https://wisp.me/downloads/$tag/SHA256SUMS.txt\$" "$work/net/log" &&
     ! grep -q 'api.github.com' "$work/net/log" || fail "latest: $(cat "$work/log" "$work/net/log")"
 
 echo "installer: $archive installed, reinstalled, a tampered and an unlisted archive refused; --restore," \
-    "a cut download, the placeholder repository and the newest release (mirror, then GitHub) checked"
+    "a cut download, the default repository, --repo's validation and the newest release (mirror, then GitHub) checked"

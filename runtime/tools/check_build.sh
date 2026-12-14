@@ -35,8 +35,9 @@
 #    worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios). Build the
 #    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64. The release's
-#    macOS vmia, without Objective-C, links whole against the framework stubs
-#    (tools/build_macos_cross.sh --no-sign; refactor/51-release.md).
+#    macOS vmia, without Objective-C, links whole against the framework stubs, its arm64 and x86_64
+#    slices joined into one universal executable (tools/build_macos_cross.sh --no-sign,
+#    tools/macho_fat.py; refactor/51-release.md).
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
@@ -118,7 +119,7 @@
 #    and the smoke subsets of LTP and gVisor, built with zig, run on x86-64 linux-native (the
 #    oracle), the Linux worker and, where wine is present, the Windows x64 worker
 #    under wine, against the expectation files; the smoke subsets also build for aarch64. gVisor's
-#    guard subset (about 350 cases across the syscall families) runs on linux-native and the Linux
+#    guard subset (about 425 cases across the syscall families) runs on linux-native and the Linux
 #    worker only. Needs an x86-64 Linux host and python3; skipped on other machines. Builds and the
 #    native results are kept in OUT_DIR/U, so a rerun with the same OUT_DIR is faster. In --full,
 #    not the development level: a cold run builds both suites (minutes). The full matrix (every
@@ -334,6 +335,7 @@ install.ps1                         -
 tests/release/installer.ps1         -
 tests/release/macos_cross.sh        -
 runtime/tools/build_macos_cross.sh  G
+runtime/tools/macho_fat.py          G
 runtime/tools/rcodesign.sh          G
 runtime/tools/collect_notices.py    VH
 runtime/tools/release_notices.txt   VH
@@ -639,40 +641,41 @@ check_G() {
         printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
         g_failed="$g_failed vmia"
     fi
-    # The x86-64 vmia that Rosetta runs. zig's Mach-O linker takes no x86-64 assembly (its
-    # branch relocations), so the assembly is only assembled, and the rest links with nothing
-    # undefined but what the assembly, the Objective-C units and the frameworks define.
+    # The x86-64 vmia that Rosetta runs, its assembly with it, the same way.
     files=$(runtime_target_sources "$runtime" darwin-x86_64-vmia)
     cflags=$(runtime_target_cflags "$runtime" darwin-x86_64-vmia)
     log="$out/G/x86_64-vmia.log"
-    assembly=$(printf '%s\n' $files | grep '\.S$' || true)
     # shellcheck disable=SC2086
-    sed -n 's/^\.globl X86_SYM(\([A-Za-z0-9_]*\)).*/\1/p' $assembly | cat - "$out/G/objc-defined" |
-        LC_ALL=C sort -u >"$out/G/defined"
-    # shellcheck disable=SC2086
-    "$zig" cc -target x86_64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags \
-        $(printf '%s\n' $files | grep -v '\.S$') -o "$out/G/x86_64-vmia" >"$log" 2>&1 || true
+    "$zig" cc -target x86_64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags $files \
+        -Wl,-pagezero_size,0x1000 -o "$out/G/x86_64-vmia" >"$log" 2>&1 || true
     sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$log" | grep -v "$frameworks" |
         LC_ALL=C sort -u >"$out/G/undefined"
-    missing=$(LC_ALL=C comm -23 "$out/G/undefined" "$out/G/defined")
+    missing=$(LC_ALL=C comm -23 "$out/G/undefined" "$out/G/objc-defined")
     other=$(grep 'error:' "$log" | grep -v 'undefined symbol' || true)
-    # shellcheck disable=SC2086
-    if ! "$zig" cc -target x86_64-macos -I "$runtime" $cflags -c $assembly -o "$out/G/x86_64-assembly.o" \
-            >>"$log" 2>&1; then
-        other="$other
-cannot assemble $assembly"
-    fi
     if [ -n "$missing$other" ]; then
         printf '%s\n' $missing "$other" | sed 's/^/    /' | tail -n 30
         g_failed="$g_failed x86_64-vmia"
     fi
     check_ios "$frameworks" "$@" || g_failed="$g_failed ios-worker"
-    # The release archive's vmia (tools/build_macos_cross.sh): no Objective-C, and the frameworks
-    # linked through the .tbd stubs, so a symbol missing from one fails here. Unsigned: rcodesign
-    # is the release's (refactor/51-release.md).
+    # The release archive's universal vmia (tools/build_macos_cross.sh): its two slices, each with
+    # no Objective-C and the frameworks linked through the .tbd stubs, so a symbol missing from one
+    # fails here, joined by tools/macho_fat.py; llvm-lipo, where there is one, reads the result
+    # back. Unsigned: rcodesign is the release's (refactor/51-release.md).
     if ! ZIG="$zig" sh "$runtime/tools/build_macos_cross.sh" "$out/G/cross" --no-sign >"$out/G/cross.log" 2>&1; then
         sed 's/^/    /' "$out/G/cross.log" | tail -n 30
         g_failed="$g_failed cross-vmia"
+    elif [ "$(python3 "$runtime/tools/macho_fat.py" --archs "$out/G/cross/vmia" 2>&1)" != 'x86_64 arm64' ] ||
+            [ "$(python3 "$runtime/tools/macho_fat.py" --archs \
+                "$out/G/cross/ELFRuntimeWorker.app/Contents/MacOS/ELFRuntimeWorker" 2>&1)" != arm64 ]; then
+        printf '    %s\n' "the universal vmia is not x86_64 and arm64, or its worker not arm64 alone"
+        g_failed="$g_failed cross-vmia-universal"
+    else
+        lipo=$(command -v llvm-lipo || command -v llvm-lipo-18 || true)
+        if [ -z "$lipo" ]; then
+            printf '  %s\n' 'G: universal vmia not read back by llvm-lipo (not installed)'
+        elif ! "$lipo" "$out/G/cross/vmia" -verify_arch x86_64 arm64; then
+            g_failed="$g_failed cross-vmia-lipo"
+        fi
     fi
     if [ -z "$g_failed" ]; then pass G; else fail G "Darwin link:$g_failed"; fi
 }
@@ -1044,7 +1047,7 @@ check_external_suites() {
             python3 "$suite" --suite "$name" --subset smoke "$@" --work "$out/U" --zig "$zig" --jobs "$u_jobs" \
                 >"$out/U-$name.log" 2>&1 || echo "$name" >>"$out/U-$name.failed"
             if [ "$name" = gvisor ]; then
-                # The guard (gvisor/subsets/guard.txt): about 350 cases across the syscall families that
+                # The guard (gvisor/subsets/guard.txt): about 425 cases across the syscall families that
                 # pass under the Linux worker, against the native run; x86-64 Linux only, no wine.
                 python3 "$suite" --suite gvisor --subset guard --cell x86_64-linux-native \
                     --cell x86_64-linux-worker-shadow --work "$out/U" --results "$out/U/results-guard" \

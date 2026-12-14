@@ -562,6 +562,10 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const struct 
 // The guest machine of the snapshot `data` (one process's image), from its header: what picks the
 // engine a worker restores it with. 0, or a negative errno for data that is not a snapshot.
 int kernel_snapshot_machine(const void *data, size_t size, GuestMachine *machine);
+// The same of the snapshot `source` holds, a single process's or a session's (whose members are of
+// one machine), reading only its header: what a launcher reads before it chooses the worker that
+// restores it (host/darwin/launch.c, refactor/06-hosts.md section 6.4.7). 0, or a negative errno.
+int kernel_snapshot_source_machine(const struct SnapshotSource *source, GuestMachine *machine);
 // The threads a restore made (KernelSnapshotRestore.thread), in the snapshot's order (the
 // process's first thread first), each with a copy of its register record: what a worker keeps
 // until its engine takes the registers (x86_shadow_thread_restore, aarch64_shadow_thread_restore)

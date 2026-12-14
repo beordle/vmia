@@ -1,5 +1,7 @@
-# What the public export leaves out (runtime/tools/release/export_public.sh).
-# The findings behind each line are in docs/launch/release-audit.md.
+# What the source export leaves out (runtime/tools/release/export_public.sh).
+# The findings behind each line are in docs/launch/release-audit.md. The repository itself is public
+# now, history included, so nothing here keeps anything private: it trims a history-less source tree
+# of internal notes and of the Mach-O guest, and scans it for text that should not be in any tree.
 #
 # Syntax, one entry a line; '#' starts a comment, blank lines are ignored:
 #
@@ -30,26 +32,9 @@ runtime/DARWIN_HANDOFF.md
 # WebRTC post-copy, CloudFs); AGENTS.md is the agents' guide of the public tree.
 SKILL.md
 
-# --- 2. Private CI infrastructure ------------------------------------------------------------------
-# Self-hosted runner policy pinned to the private repository's numeric ID, the maintainer's
-# account ID and `repository.private == true`; every workflow runs on [self-hosted, ..., vmia]
-# runners shared with other projects. A public repository must not offer them to pull requests.
-# Its own checks are .github/workflows/ci.yml, on GitHub's hosted runners, which stays.
-.github/runner/
-.github/workflows/live-handoff.yml
-.github/workflows/npm-publish.yml
-.github/workflows/platform-baseline.yml
-.github/workflows/regression.yml
-.github/workflows/release-preflight.yml
-.github/workflows/release.yml
-.github/workflows/runtime.yml
-.github/workflows/suites.yml
-.github/workflows/wasm-sdk.yml
-.github/actionlint.yaml
-.github/actions/setup-moon-zig/
-tests/release/runner_policy.py
-# What AGENTS.md, CONTRIBUTING.md and RELEASE_SUPPORT.md say of those runners and workflows.
-strip: private-ci
+# --- 2. CI ----------------------------------------------------------------------------------------
+# Nothing: the repository itself is public (beordle/vmia), its workflows and runner policy with it,
+# and an export that left them out would describe CI the tree does not have.
 
 # --- 3. The Mach-O guest (Darwin userland as a guest: launchd, WindowServer, iOS Simulator UI) -----
 # Whether the Mach-O guest ships is not decided. Its documentation is one switch: this line leaves
@@ -120,7 +105,5 @@ deny-text: com\.tencent\.iOA
 # the scan itself: it skips runtime/third_party/ and tests/external/).
 deny-text: -----BEGIN [A-Z ]*PRIVATE KEY-----
 deny-text: (ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|sk-ant-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}
-# The private CI's guard values.
-deny-text: 1494010421|actor_id == '2276098'
-# Branch names of the private repository.
+# Working branch names.
 deny-text: (origin/)?(claude|codex)/[a-z0-9][a-z0-9-]*-[a-z0-9]{6}\b|codex/darwin-abi-experiment

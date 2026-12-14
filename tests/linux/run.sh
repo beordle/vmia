@@ -144,6 +144,9 @@ fi
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=2 "$here/share.c" -o "$out/libshare_b.so"
 # A program built for x86-64-v3.
 "${CC:-cc}" -O3 -march=x86-64-v3 "$here/march.c" -o "$out/march_v3"
+# The guest's XSAVE family, the CPU's and emulated (xsave.c), static and with glibc's lazy binding.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/xsave.c" -o "$out/xsave"
+"${CC:-cc}" -O1 -Wl,-z,lazy "$here/xsave.c" -o "$out/xsave_dynamic"
 # Snapshots, FUSE and AF_UNIX sockets in the guest.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
@@ -174,20 +177,22 @@ fi
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/follow.c" -o "$out/follow"
 # The instance broker and the worker's system call filter (host/linux/syscall_filter.h) in real host
-# processes, against core/ and the Linux host layer (sources.txt, linux-host-tests).
+# processes, against core/ and the Linux host layer (sources.txt, linux-host-tests); and the guest
+# machine macOS's launcher reads before it starts an instance (host/posix/program_machine.h).
 . "$runtime/tools/sources.sh"
 . "$runtime/tools/objects.sh"
 objects_init "$runtime"
 host_sources=$(runtime_target_sources "$runtime" linux-host-tests)
 # shellcheck disable=SC2046,SC2086 # one path or flag per word; paths contain no spaces
 if ! objects_compile "$out/broker-obj" "${CC:-cc}" -std=c11 -D_GNU_SOURCE -O1 -Wall -Wextra -Werror -I "$runtime" \
-        $(runtime_target_cflags "$runtime" linux-host-tests) -- $host_sources "$here/broker.c" "$here/syscall_filter.c" >/dev/null; then
+        $(runtime_target_cflags "$runtime" linux-host-tests) -- $host_sources "$here/broker.c" "$here/syscall_filter.c" \
+        "$here/program_machine.c" >/dev/null; then
     # shellcheck disable=SC2086
-    objects_failed "$out/broker-obj" $host_sources "$here/broker.c" "$here/syscall_filter.c"
+    objects_failed "$out/broker-obj" $host_sources "$here/broker.c" "$here/syscall_filter.c" "$here/program_machine.c"
     exit 1
 fi
 objects=$(for source in $host_sources; do objects_name "$out/broker-obj" "$source"; done)
-for test in broker syscall_filter; do
+for test in broker syscall_filter program_machine; do
     # shellcheck disable=SC2086
     "${CC:-cc}" "$(objects_name "$out/broker-obj" "$here/$test.c")" $objects -lpthread -o "$out/$test"
 done
@@ -459,6 +464,16 @@ expect shadow-sse-float 0 $run --root / "$out/sse_float"
 expect_same shadow-sse-float "$out/sse_float.want"
 expect shadow-interp-sse-float 0 timeout 300 $run --debug interp --cpu x86-64-v2 --root / "$out/sse_float"
 expect_same shadow-interp-sse-float "$out/sse_float.want"
+# The guest's XSAVE family as a v3 CPU has it: the host's XSAVE, and the engine's emulation of it for
+# a host without one (Rosetta 2; --debug shadow-emulate-xsave), which must print the same; glibc's
+# lazy binding saves the vector registers with XSAVE then (runtime/refactor/06-hosts.md 6.4.7).
+expect shadow-xsave 0 $run --cpu x86-64-v3-crypto --root / "$out/xsave"
+expect_line shadow-xsave stdout PASSED
+selected shadow-xsave && cp "$out/shadow-xsave.out" "$out/xsave.want"
+expect shadow-xsave-emulated 0 $run --cpu x86-64-v3-crypto --debug shadow-emulate-xsave --root / "$out/xsave"
+expect_same shadow-xsave-emulated "$out/xsave.want"
+expect shadow-xsave-emulated-dynamic 0 $run --cpu x86-64-v3-crypto --debug shadow-emulate-xsave --root / "$out/xsave_dynamic"
+expect_line shadow-xsave-emulated-dynamic stdout PASSED
 expect "shadow-spawn" 0 $run --root / "$out/spawn"
 expect_line "shadow-spawn" stdout PASSED
 
@@ -861,6 +876,18 @@ expect_line "shadow-jit-dual" stdout 'ok dual 5000'
 expect "shadow-jit-grow" 0 timeout 120 $run --debug shadow-stats --root / "$out/jit" grow
 expect_line "shadow-jit-grow" stdout 'ok grow 200000'
 expect_line "shadow-jit-grow" stderr '.* bucket_bytes=2097152 .*'
+# Code rewritten in many pages while other threads split and merge the guest's memory regions:
+# what a write fault drops reads the memory map only with the memory's lock, never while a change
+# rebuilds it (each run of 100000 rewrites killed the host process with SIGSEGV before). By default
+# each write makes its page writable again (the worker cannot replay stores in its cage); without
+# the system call filter the engine replays them instead (host/linux/shadow_x86_64.c, write_guest).
+# The changers go two changes per call and wait for the next: when they ran free they took the CPU
+# from the calls on a loaded machine, and the run passed the 120 seconds with no fault of the worker.
+expect "shadow-jit-remap" 0 timeout 120 $run --root / "$out/jit" remap
+expect_line "shadow-jit-remap" stdout 'ok remap 100000'
+expect "shadow-jit-remap-replay" 0 timeout 120 $run --debug no-seccomp --debug shadow-stats --root / "$out/jit" remap
+expect_line "shadow-jit-remap-replay" stdout 'ok remap 100000'
+expect_line "shadow-jit-remap-replay" stderr '.* watch_replays=[1-9][0-9]* .*'
 
 # Direct calls whose callee returns elsewhere, leaves by longjmp, faults, is interrupted by
 # signals, is rewritten, unmapped or made non-executable, and calls itself 100000 deep
@@ -1279,6 +1306,10 @@ if selected "shadow-immutable-changed"; then
         'vmia: /etc/issue changed in a layer declared immutable; refusing it (ESTALE)'
     wait "$changer" || true
 fi
+# etc/lib names /usr/lib inside the guest's root, but the host's /usr/lib outside it: what walks OUT
+# afterwards (an upload of the checks' output, a cp -r) would go down the host's tree, into
+# directories it may not read (Ubuntu's /usr/lib/ssl/private).
+rm -f "$immutable/lower/etc/lib"
 
 # Credentials (runtime/refactor/15-credentials.md). The expectations are Linux's: as root, the host
 # kernel checks them first.
@@ -1293,6 +1324,7 @@ while [ "$path" != / ]; do
     esac
     path=$(dirname "$path")
 done
+[ "$(id -u)" = 0 ] || ! selected cred-host-root || printf 'cred-host-root: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected cred-host-root; then
     rm -rf "$cred_base/cred-host"
     mkdir -m 755 "$cred_base/cred-host"
@@ -1303,6 +1335,7 @@ fi
 # not own it, as on a CI runner): another guest user's FIFOs and sockets are theirs all the same,
 # marker files that every open in the mount looks for (core/fs/hostfs.h, KernelHostfsLower.may_record).
 # Run as root, the worker drops to an ordinary host user, nobody, whose root is root's.
+[ "$(id -u)" = 0 ] || ! selected shadow-special-refused-root || printf 'shadow-special-refused-root: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected shadow-special-refused-root; then
     if command -v setpriv >/dev/null 2>&1; then
         refused=$(mktemp -d /tmp/vmia-refused.XXXXXX)
@@ -1322,6 +1355,7 @@ if [ "$(id -u)" = 0 ] && selected shadow-special-refused-root; then
 fi
 # The same where the root is the user's but on a read-only host mount with a writable /tmp below
 # it, as systemd's ProtectSystem=strict and PrivateTmp make a CI runner's "/".
+[ "$(id -u)" = 0 ] || ! selected shadow-special-readonly-root || printf 'shadow-special-readonly-root: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected shadow-special-readonly-root; then
     if command -v setpriv >/dev/null 2>&1 && command -v unshare >/dev/null 2>&1; then
         readonly_root=$(mktemp -d /tmp/vmia-readonly.XXXXXX)
@@ -1413,6 +1447,7 @@ fi
 # The CI runner's service runs with systemd's RestrictSUIDSGID=yes, as an ordinary user: a host call
 # that would give a file a set-ID bit is EPERM. As root, the worker drops to nobody and runs under
 # the same filter (restrict_suid.c), and the checks above must pass all the same.
+[ "$(id -u)" = 0 ] || ! selected shadow-cred-restricted || printf 'shadow-cred-restricted: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected shadow-cred-restricted; then
     if ! command -v setpriv >/dev/null 2>&1; then
         printf 'shadow-cred-restricted: skipped (no setpriv to drop to an ordinary host user)\n'
@@ -1946,6 +1981,18 @@ snapshot_run "$test_name" 'count 10' --cpu x86-64-v2 --root "$confined" /counter
 expect "$test_name" 0 $restore --root "$confined" "$out/$test_name.snap"
 expect_line "$test_name" stdout 'count 59'
 expect_line "$test_name" stdout done
+# The guest machine of a program in a root, and of a snapshot, as macOS's AArch64 vmia reads them
+# to hand an x86-64 guest to its x86-64 vmia (refactor/06-hosts.md section 6.4.7): x86-64 here.
+test_name=shadow-program-machine
+if selected "$test_name"; then
+    if command -v python3 >/dev/null 2>&1; then
+        python3 "$runtime/tools/pack_rootfs.py" "$confined" "$out/machine.pack" >/dev/null
+        expect "$test_name" 0 "$out/program_machine" "$confined" /counter "$out/shadow-snapshot-confined.snap" \
+            "$out/machine.pack"
+    else
+        expect "$test_name" 0 "$out/program_machine" "$confined" /counter "$out/shadow-snapshot-confined.snap"
+    fi
+fi
 test_name=shadow-snapshot-confined-lazy
 expect "$test_name" 0 $restore --lazy --root "$confined" "$out/shadow-snapshot-confined.snap"
 expect_line "$test_name" stdout 'count 59'

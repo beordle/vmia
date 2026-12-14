@@ -5,8 +5,12 @@ name: runtime
 on:
   push:
     branches: [main]
-  # The merge gate: a pull request into main from this repository runs the Linux suite (gate
-  # below), which branch protection can require before the merge.
+  # The merge queue (runtime/refactor/53-merge-queue.md): main changes only through it. Its
+  # candidate commit runs the suites below; `merge queue` is the one check the ruleset requires.
+  merge_group:
+    types: [checks_requested]
+  # Only so that `merge queue` reports on a pull request, which the queue needs before it takes
+  # one; nothing of the pull request runs.
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -16,7 +20,7 @@ on:
         type: boolean
         default: false
 
-# A newer push to a pull request replaces its running gate; main's runs all finish.
+# A newer push to a pull request replaces its run; main's and the queue's runs all finish.
 concurrency:
   group: runtime-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -26,41 +30,51 @@ permissions:
 
 jobs:
   # Every suite of suites.yml on the pushed commit: Linux (vmia:ci-linux), macOS where
-  # vars.VMIA_MACOS_RUNNER is 'true', the Windows x64 worker on the Windows runner, and Go on each host.
-  # regression.yml runs the same suites on any ref.
+  # vars.VMIA_MACOS_RUNNER is 'true', the Windows x64 worker on the Windows runner, Go on each host,
+  # and the macOS release archive, built on the Linux runner and run on GitHub's hosted Apple Silicon
+  # runner (macos_cross: a push to main or a dispatch, never a pull request, since the hosted job
+  # needs what a job of the project's runners built). regression.yml runs the same suites on any ref.
   suites:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      ((github.ref == 'refs/heads/main' &&
+        (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
+       (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
     uses: ./.github/workflows/suites.yml
     with:
       ref: ${{ github.sha }}
       linux: true
-      macos: true
+      # The macOS jobs run once a commit is on main, not in the queue, until they have been green.
+      macos: ${{ github.event_name != 'merge_group' }}
+      macos_cross: ${{ github.event_name != 'merge_group' }}
       windows: true
       go: true
       apps: ${{ github.event_name == 'workflow_dispatch' && inputs.apps }}
 
-  # The Linux suite (vmia:ci-linux) on the merge of a pull request into main, from a branch of this
-  # repository (a fork's code never reaches the project's runners) that the maintainer pushed.
-  # The other suites run once it is merged (suites, above).
-  gate:
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.event.pull_request.head.repo.id == github.repository_id &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle'
-    uses: ./.github/workflows/suites.yml
-    with:
-      ref: ${{ github.sha }}
-      linux: true
+  # The check the ruleset requires of main (runtime/refactor/53-merge-queue.md). On a pull request it
+  # passes at once, so that the pull request can enter the queue; on the queue's candidate it passes
+  # only if every suite above did. It runs on GitHub's hosted runner and checks out nothing.
+  merge-queue:
+    name: merge queue
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    needs: [suites]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: The suites' result
+        env:
+          EVENT: ${{ github.event_name }}
+          RESULT: ${{ needs.suites.result }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+              echo "a pull request: the suites run on the queue's candidate"; exit 0
+          fi
+          echo "suites: $RESULT"
+          [ "$RESULT" = success ]
 
   go-crossover:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
       vars.VMIA_CROSSOVER_BOTTLE != ''
     runs-on: [self-hosted, macOS, ARM64, vmia-crossover]
@@ -90,8 +104,7 @@ jobs:
 
   platform-probes:
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))
     uses: ./.github/workflows/platform-baseline.yml
@@ -103,8 +116,7 @@ jobs:
   platform-baseline:
     if: >-
       ${{ !cancelled() &&
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) }}
     needs: [suites, platform-probes, go-crossover]
@@ -166,14 +178,14 @@ jobs:
   # and regenerates its tables. On GitHub's runner, as npm-publish's publication: the one job with
   # write access, which never runs on the project's shared machines; it runs main's results.py,
   # and git, on the records the job above made. One at a time, so that index.tsv stays in order.
-  # Only where vars.VMIA_RESULTS_PUBLISH is 'true': the owner sets it once this private repository
-  # may use GitHub's runners (until then the job would fail with no runner, and main with it).
+  # Only where vars.VMIA_RESULTS_PUBLISH is 'true': the owner sets it once the token may write the
+  # results branch (runtime/refactor/49-results.md, section 5; without it the job would fail, and
+  # main with it).
   results-publish:
     if: >-
       ${{ !cancelled() && vars.VMIA_RESULTS_PUBLISH == 'true' &&
       needs.platform-baseline.outputs.collected == 'true' &&
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)) }}
     needs: platform-baseline

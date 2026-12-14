@@ -2,10 +2,11 @@ name: regression
 
 # Run the project's check suites (suites.yml) on any branch, tag or commit, on demand:
 #
-#   gh workflow run regression.yml -f ref=claude/some-branch                  # Linux: vmia:ci-linux
+#   gh workflow run regression.yml -f ref=fix/some-branch                     # Linux: vmia:ci-linux
 #   gh workflow run regression.yml -f ref=main -f letters=X,L                 # Linux: two letters only
 #   gh workflow run regression.yml -f ref=8d6a1e42 -f windows=true -f go=true    # and the Windows and Go suites
 #   gh workflow run regression.yml -f ref=main -f linux=false -f apps=true      # the application matrix
+#   gh workflow run regression.yml -f ref=main -f linux=false -f macos_cross=true  # the macOS archive on GitHub's Mac
 #
 # or from the Actions tab (Run workflow). The runners' job-start hook (.github/runner/guard.sh)
 # refuses it as installed today: it runs only main's pushes and dispatches of the workflows it names,
@@ -32,6 +33,10 @@ on:
         description: macOS arm64 suite (needs vars.VMIA_MACOS_RUNNER)
         type: boolean
         default: false
+      macos_cross:
+        description: macOS arm64 release archive, built on Linux, run on GitHub's hosted Apple Silicon runner
+        type: boolean
+        default: false
       windows:
         description: Windows x64 worker on the Windows runner
         type: boolean
@@ -55,16 +60,16 @@ concurrency:
 
 jobs:
   suites:
-    # The project's runners run the checked-out code: only the maintainer, in the private repository.
+    # The project's runners run the checked-out code: only the maintainer, in this repository.
     if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle'
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle'
     uses: ./.github/workflows/suites.yml
     with:
       ref: ${{ inputs.ref }}
       linux: ${{ inputs.linux }}
       letters: ${{ inputs.letters }}
       macos: ${{ inputs.macos }}
+      macos_cross: ${{ inputs.macos_cross }}
       windows: ${{ inputs.windows }}
       go: ${{ inputs.go }}
       apps: ${{ inputs.apps }}

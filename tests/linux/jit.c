@@ -48,8 +48,19 @@
 //                   engine's block buckets without its lock while they double (engine/shadow/
 //                   x86_64.c, grow_buckets_locked), and each call must return its own function's
 //                   value.
+//   jit remap [N]   rewrites functions in read-write-execute pages and calls them, N times (default
+//                   100000), a few times in each page, while two threads change the protection of
+//                   pages of another mapping, two changes each for every call, each change
+//                   splitting or merging the guest's memory regions (the changers wait for the
+//                   calls rather than run free, so the work of a run is the same on a busy machine
+//                   as on an idle one): the engine drops a function's translation at each
+//                   write, in the write's fault, and must not read the memory map meanwhile
+//                   without the lock the changes hold (it read the tree of regions while another
+//                   thread rebuilt it, and the host process died of SIGSEGV: npm under vmia).
 
 #define _GNU_SOURCE
+#include <limits.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -676,6 +687,76 @@ static int run_grow(long count) {
     return 0;
 }
 
+// ---- remap ------------------------------------------------------------------------------------
+
+enum { REMAP_CHANGERS = 2, REMAP_PAGES = 64, REMAP_WRITES_PER_PAGE = 4, REMAP_CHANGES_PER_CALL = 2 };
+
+static unsigned char *remap_pages;
+static atomic_long remap_changes, remap_failed;
+static atomic_int remap_calls, remap_sleepers; // the calls made; the changers waiting for one
+
+// Each changer flips the protection of its pages, one after another: every second page read-only
+// splits the mapping into REMAP_PAGES regions, and read-write again merges them. It runs at most
+// REMAP_CHANGES_PER_CALL changes ahead of the calls, and waits on a futex for the next call when it
+// is: changers that ran free took the CPU from the calls on a loaded machine and, the slower the
+// calls went, the more of it (16 runs at once took 25 times as long as one).
+static void *remap_changer(void *argument) {
+    long first = (long)(intptr_t)argument, changes = 0;
+    for (unsigned round = 0; !atomic_load_explicit(&stop, memory_order_relaxed); ++round)
+        for (long i = 2 * first; i < REMAP_PAGES; i += 2 * REMAP_CHANGERS, ++changes) {
+            int calls = atomic_load(&remap_calls);
+            if (changes >= ((long)calls + 1) * REMAP_CHANGES_PER_CALL) {
+                atomic_fetch_add(&remap_sleepers, 1);
+                syscall(SYS_futex, &remap_calls, FUTEX_WAIT_PRIVATE, calls, NULL, NULL, 0);
+                atomic_fetch_sub(&remap_sleepers, 1);
+                if (atomic_load(&stop)) break;
+            }
+            int protection = (round & 1) ? PROT_READ | PROT_WRITE : PROT_READ;
+            if (mprotect(remap_pages + i * PAGE, PAGE, protection)) atomic_fetch_add(&remap_failed, 1);
+        }
+    atomic_fetch_add(&remap_changes, changes);
+    return NULL;
+}
+
+// One call more: wakes the changers that wait for it.
+static void remap_called(void) {
+    atomic_fetch_add(&remap_calls, 1);
+    if (atomic_load(&remap_sleepers)) syscall(SYS_futex, &remap_calls, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+
+static int run_remap(long rounds) {
+    // A function in each of many pages, each rewritten a few times only: an engine that stops
+    // watching a page written often (and checks its code instead) still takes the first writes of
+    // every page as faults.
+    long count = rounds / REMAP_WRITES_PER_PAGE + 1;
+    unsigned char *code = map_code((size_t)count * PAGE);
+    if (!code) return failed("remap", "mmap", 0);
+    void *pages = mmap(NULL, REMAP_PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return failed("remap", "mmap", 1);
+    remap_pages = pages;
+    for (long i = 0; i < count; ++i) emit_return(code + i * PAGE, 0);
+    pthread_t changers[REMAP_CHANGERS];
+    for (long i = 0; i < REMAP_CHANGERS; ++i)
+        if (pthread_create(&changers[i], NULL, remap_changer, (void *)(intptr_t)i)) return failed("remap", "pthread_create", i);
+    long wrong = 0;
+    for (long v = 1; v <= rounds; ++v) {
+        // The write faults on the page the engine watches for the function it translated at the
+        // last call there, and the translation goes; this call translates it again.
+        unsigned char *function = code + v % count * PAGE;
+        __atomic_store_n((int *)(void *)(function + 1), (int)v, __ATOMIC_RELAXED);
+        if (call_site((Generated)function) != v && !wrong++) printf("remap: version %ld ran something else\n", v);
+        remap_called();
+    }
+    atomic_store(&stop, 1);
+    remap_called();
+    for (int i = 0; i < REMAP_CHANGERS; ++i) pthread_join(changers[i], NULL);
+    if (wrong) return failed("remap", "a function ran an older version", wrong);
+    if (atomic_load(&remap_failed)) return failed("remap", "mprotect", atomic_load(&remap_failed));
+    if (!atomic_load(&remap_changes)) return failed("remap", "no protection changed", 0);
+    printf("ok remap %ld\n", rounds);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     long count = argc > 2 ? atol(argv[2]) : 20000;
@@ -688,6 +769,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "burst")) return run_burst(argc > 2 ? count : 2000);
     if (argc >= 2 && !strcmp(argv[1], "dual")) return run_dual(count);
     if (argc >= 2 && !strcmp(argv[1], "grow")) return run_grow(argc > 2 ? count : 200000);
-    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour|forms|burst|dual|grow [N]\n");
+    if (argc >= 2 && !strcmp(argv[1], "remap")) return run_remap(argc > 2 ? count : 100000);
+    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour|forms|burst|dual|grow|remap [N]\n");
     return 2;
 }

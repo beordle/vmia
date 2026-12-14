@@ -7,6 +7,7 @@
   <a href="https://play.wisp.me"><b>▶ 在浏览器里试一试</b></a> ·
   <a href="#安装">安装</a> ·
   <a href="docs/guide.md">指南（英文）</a> ·
+  <a href="https://github.com/beordle/vmia">GitHub</a> ·
   <a href="README.md">English</a>
 </p>
 
@@ -30,8 +31,10 @@
    ```
 
 **Share link** 则把会话上传，给你一个链接，7 天内能在另一个浏览器里打开它。**Load…**（或者把文件拖到页面上）
-把存下的会话读回来，拖进来的 x86-64 或 AArch64 Linux 程序也能直接跑。macOS 只编译过：交叉构建，还没在
-Mac 上运行过（开发用的测试套件在 M1 Max 上跑），而且 macOS 版暂时读不了页面存的 x86-64 会话。
+把存下的会话读回来，拖进来的 x86-64 或 AArch64 Linux 程序也能直接跑。macOS 的发布版只编译过：交叉构建，
+只由 CI 在 GitHub 托管的 macOS runner（虚拟机）上检查，还没在用户自己的 Mac 上运行过（开发用的测试套件在
+M1 Max 上跑）。它只有一个通用（universal）`vmia`，用自己的 x86-64 部分读回页面存的 x86-64 会话，在 Apple
+Silicon 上经 Rosetta。
 
 ## 安装
 
@@ -39,10 +42,10 @@ Mac 上运行过（开发用的测试套件在 M1 Max 上跑），而且 macOS �
 | --- | --- |
 | Linux x86-64、Linux AArch64 | `curl -fsSL https://play.wisp.me/install.sh \| sh` |
 | Windows x64（PowerShell） | `irm https://play.wisp.me/install.ps1 \| iex` |
-| macOS（Apple Silicon） | `curl -fsSL https://play.wisp.me/install.sh \| sh`（只编译过，还没在 Mac 上运行过） |
+| macOS（Apple Silicon 或 Intel，macOS 15 起） | `curl -fsSL https://play.wisp.me/install.sh \| sh`（只编译过：只由 CI 在 GitHub 托管的 macOS 15 和 26 runner 上检查，还没在用户的 Mac 上运行过） |
 | JavaScript：Node.js、浏览器 | `npm install @vmia/runtime` |
 
-安装脚本从 wisp.me 的下载镜像（或 GitHub Releases）下载对应系统的发布包，校验 SHA-256，装进你自己的用户目录，
+安装脚本从 wisp.me 的下载镜像（或 [GitHub Releases](https://github.com/beordle/vmia/releases)）下载对应系统的发布包，校验 SHA-256，装进你自己的用户目录，
 不需要管理员权限：`~/.local/bin/vmia`，或 `%LOCALAPPDATA%\Programs\vmia\vmia.exe`（加进用户 PATH）。
 `~/.local/bin` 不一定在 PATH 上；这时安装脚本会打印要输入的完整路径，以及把它加进 PATH 的那一行。
 想从源码构建，见英文 README 的 [Build from source](README.md#build-from-source)。

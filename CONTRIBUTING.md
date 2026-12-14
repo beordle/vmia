@@ -67,9 +67,7 @@ In the staged Windows directory, extract the matching ZIP and run `./windows_ble
 
 The separate runtime workflow needs additional tools including Clang, Wine and Bash. Its platform probes default to Linux x64 and Windows x64. Set `VMIA_PROBE_LANES` to a JSON array of provisioned lanes when changing that matrix.
 
-<!-- strip:private-ci: the private repository's own CI; the public export leaves this out -->
-Only the maintainer can run private CI on `main` or create a new release tag on its history. Forks and pull requests have no access through these workflows. See the [runner policy](.github/runner/README.md) for setup, tests and the required migration before opening the repository.
-<!-- /strip:private-ci -->
+Only the maintainer's pushes to `main`, dispatches on `main` and release tags run on the project's own runners. Pull requests, forks' included, are checked by `.github/workflows/ci.yml` on GitHub's hosted runners and never reach the project's runners. See the [runner policy](.github/runner/README.md) for setup and tests.
 
 ## Architecture & Coding Rules
 

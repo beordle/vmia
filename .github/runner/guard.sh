@@ -15,7 +15,7 @@ kind = env["GITHUB_EVENT_NAME"]
 ref = env["GITHUB_REF"]
 workflow = env["GITHUB_WORKFLOW_REF"]
 prefix = "beordle/vmia/.github/workflows/"
-if not (repo["id"] == 1494010421 and repo["private"] is True
+if not (repo["id"] == 1494010421
         and env["GITHUB_REPOSITORY"] == "beordle/vmia"
         and env["GITHUB_ACTOR_ID"] == "2276098"
         and env["GITHUB_TRIGGERING_ACTOR"] == "beordle"):
@@ -29,6 +29,9 @@ if ref == "refs/heads/main":
         allowed = ("release-preflight", "runtime")
     elif kind == "workflow_dispatch":
         allowed = ("release-preflight", "runtime", "release", "wasm-sdk")
+elif kind == "merge_group" and re.fullmatch(r"refs/heads/gh-readonly-queue/main/pr-[0-9]+-[0-9a-f]{40}", ref):
+    # The merge queue's candidate for main: the maintainer put the pull request in the queue.
+    allowed = ("runtime",)
 elif push and event.get("created") is True:
     if re.fullmatch(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", ref):
         allowed = ("release",)

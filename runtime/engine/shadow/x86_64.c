@@ -605,20 +605,54 @@ static void x86_gdb_before_continue(X86ShadowSpace *engine, X86ThreadState *stat
     }
 }
 
-X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
+X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) { return x86_shadow_init_why(host, NULL); }
+
+X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why) {
     enum { XSAVEOPT = 1 }; // CPUID leaf 0xd, subleaf 1, EAX bit 0
+    const char *unused;
+    if (!why) why = &unused;
     X86ShadowHost with = *host;
     if (!with.insn.read_tsc) with.insn.read_tsc = guest_clock_counter;
-    if (!x86_insn_policy_supported(&with.policy, &with.insn)) return NULL;
+    if (!x86_insn_policy_supported(&with.policy, &with.insn)) {
+        *why = "the instruction policy emulates RDRAND or RDSEED and the host gives no random bytes";
+        return NULL;
+    }
     const GuestHostCpu *cpu = guest_host_cpu();
     uint64_t xsave_mask = guest_vector_state(&cpu->xstate);
-    if (!xsave_mask) return NULL;
+    if (!xsave_mask) {
+        *why = (cpu->xstate.features & 3) != 3 ? "the host CPU record has no XSAVE state of x87 and SSE (XCR0)"
+                                                : "the host's XSAVE layout does not fit the engine's save area";
+        return NULL;
+    }
+    // --debug shadow-host-xsave, for measurements: the host's XSAVE all the same (Rosetta 2 on macOS
+    // 26 runs XSAVE and XRSTOR, not XSAVEOPT; on macOS 15 the engine then faults).
+    int host_xsave = debug_option("shadow-host-xsave") != NULL;
+    int emulate_xsave = !host_xsave && (cpu->xsave_emulated || debug_option("shadow-emulate-xsave") != NULL);
+    if (emulate_xsave) {
+        // The guest's XSAVE family is the engine's, of x87, SSE and AVX: a guest whose XCR0 has
+        // more (AVX-512's) cannot run so. Its XGETBV is the engine's whatever the baseline.
+        uint64_t guest_xcr0 = 0;
+        if (guest_cpu_x86_xgetbv(&with.policy.cpu, 0, cpu->model.words[GUEST_CPU_X86_XCR0], &guest_xcr0)) guest_xcr0 = 0;
+        if (guest_xcr0 & ~(uint64_t)7) {
+            *why = "the guest's CPU has XSAVE state beyond x87, SSE and AVX, which the emulated XSAVE family "
+                   "does not keep (choose --cpu x86-64-v3-crypto or lower)";
+            return NULL;
+        }
+        xsave_mask &= 7;
+        if (with.policy.actions[X86_INSN_XGETBV] == X86_INSN_RUN) with.policy.actions[X86_INSN_XGETBV] = X86_INSN_EMULATE;
+    }
     // The engine's records are zero as the host hands them out: what is not set here stays so,
     // untouched until used.
     X86ShadowSpace *engine = with.allocate_tables(sizeof(X86ShadowSpace));
-    if (!engine) return NULL;
+    if (!engine) {
+        *why = "the host cannot allocate the engine's record";
+        return NULL;
+    }
     engine->xsave_mask = xsave_mask;
-    engine->use_xsaveopt = !with.plain_xsave && (cpu->model.words[GUEST_CPU_X86_XSAVE] & XSAVEOPT) != 0;
+    engine->use_xsaveopt = emulate_xsave ? X86_SAVE_FXSAVE
+                                         : !(host_xsave && cpu->xsave_emulated) &&
+                                               (cpu->model.words[GUEST_CPU_X86_XSAVE] & XSAVEOPT) != 0;
+    engine->emulate_xsave = emulate_xsave;
     engine->bank_limit = X86_MAX_BANKS;
     engine->bank_code_limit = X86_BANK_BYTES;
     engine->epoch = 1;
@@ -648,7 +682,10 @@ X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
     engine->trace_faults = debug_option("shadow-faults") != NULL;
     // Before anything is translated (x86_table_index).
     x86_64_table_hash_select(1);
-    if (allocate_tables(engine)) return NULL;
+    if (allocate_tables(engine)) {
+        *why = "the host cannot allocate the engine's lookup tables";
+        return NULL;
+    }
     if (engine->host.shared) share_start(engine);
     engine->watch_ops = watch_ops;
     if (engine->host.write_guest) engine->watch_ops.write_through = watch_write_through;
@@ -668,7 +705,10 @@ X86ShadowSpace *x86_shadow_init(const X86ShadowHost *host) {
     // A debugger (--debug gdb=PORT): one session for the host process, which a forked child keeps.
     int gdb_port = gdb_rsp_port();
     if (gdb_port < 0) fprintf(stderr, "vmia: --debug gdb=%s: not a port\n", debug_option("gdb"));
-    if (gdb_port < 0 || (gdb_port > 0 && !gdb_rsp_active() && x86_gdb_init(engine, gdb_port) != 0)) return NULL;
+    if (gdb_port < 0 || (gdb_port > 0 && !gdb_rsp_active() && x86_gdb_init(engine, gdb_port) != 0)) {
+        *why = "--debug gdb: cannot start the debugger's server";
+        return NULL;
+    }
     return engine;
 }
 
@@ -1064,9 +1104,13 @@ static void forget_block(X86ShadowSpace *engine, X86Block *b) {
     }
     // A thread may still run it, and fault there (find_instruction): its bytes as they are now,
     // which the change that forgets it has yet to change.
+    // Not in a write fault that could not have the memory's lock at once (memory_now): the memory
+    // map is not to be read then, and the block is translated again from the bytes the guest has
+    // when a thread faults in it (block_holding_locked).
     size_t avail;
     unsigned permissions;
-    if (!b->source && exec_region(engine, b->guest_rip, &avail, &permissions) && avail >= b->guest_bytes) {
+    if (!b->source && !engine->map_unlocked && exec_region(engine, b->guest_rip, &avail, &permissions) &&
+        avail >= b->guest_bytes) {
         b->source = malloc(b->guest_bytes);
         if (b->source) guest_memory_read(engine->host.memory, block_start(b), b->source, b->guest_bytes);
     }
@@ -1203,6 +1247,7 @@ static int hybrid_decode_page_from(X86ShadowSpace *engine, const unsigned char *
             return 0;
         }
         int sys = x86_insn_system(&d);
+        if (engine->emulate_xsave && x86_insn_xsave_family(&d)) sys = X86_SYSTEM_XSAVE;
         if (sys != X86_SYSTEM_NONE &&
             !(sys == X86_SYSTEM_SEGMENT_BRANCH && !d.has_gs && engine->host.hybrid_enter_tramp)) {
             ++engine->stats.hybrid_sys_rejects;
@@ -1432,6 +1477,7 @@ static X86TranslateRequest block_request(X86ShadowSpace *engine, size_t bank_idx
         .cell_top = (uintptr_t)bank + X86_BANK_BYTES - engine->spaces.banks[bank_idx].cells,
         .insn_actions = engine->host.policy.actions,
         .isa = &engine->host.policy.isa,
+        .emulate_xsave = engine->emulate_xsave,
         .immutable = !engine->host.refresh_code && !gdb_rsp_active(),
         .frames_on_stack = engine->host.frames_on_stack,
         .vendor_amd = guest_cpu_vendor(&engine->host.policy.cpu) == GUEST_CPU_VENDOR_AMD,
@@ -2015,6 +2061,7 @@ static void share_fingerprint_set(X86ShadowSpace *engine) {
     own.immutable = !engine->host.refresh_code;
     own.frames_on_stack = engine->host.frames_on_stack != 0;
     own.vendor_amd = guest_cpu_vendor(&engine->host.policy.cpu) == GUEST_CPU_VENDOR_AMD;
+    own.emulate_xsave = engine->emulate_xsave != 0;
     own.divert = !engine->host.refresh_code && engine->host.pause_thread;
     own.poll_safe_points = engine->host.poll_safe_points && !own.divert;
     own.table_hash = (uint8_t)x86_table_hash;
@@ -3909,6 +3956,28 @@ static int writes_running_block_locked(X86ShadowSpace *engine, uintptr_t pc, uin
     return b && address - block_start(b) < b->guest_bytes;
 }
 
+// A write fault comes in a host signal handler, on a thread that may run translated code of an
+// epoch another thread waits out with the memory locked for writing (share_changed_locked,
+// wait_for_threads_locked): it must not wait for the memory's lock, yet what a write drops reads
+// the memory map (forget_block), which a change of the address space edits meanwhile (a tree of
+// regions whose nodes it frees: core/mm/gap_tree.h). So the fault takes the memory's read side if
+// it can at once, or the thread holds the address space already (the host's try_lock_memory), and
+// otherwise drops the code without reading the map (X86ShadowSpace.map_unlocked). 1: taken, to be
+// let go with memory_done. With the engine's lock taken after it.
+static int memory_now(X86ShadowSpace *engine) {
+    int taken = engine->host.try_lock_memory ? engine->host.try_lock_memory(engine->host.context) != 0
+                                             : !engine->host.lock_memory;
+    lock_engine(engine);
+    engine->map_unlocked = !taken;
+    return taken;
+}
+
+static void memory_done(X86ShadowSpace *engine, int taken) {
+    engine->map_unlocked = 0;
+    kernel_mutex_unlock(&engine->lock);
+    if (taken && engine->host.unlock_memory) engine->host.unlock_memory(engine->host.context);
+}
+
 // The store at regs->rip wrote the code of its own block (writes_running_block_locked): its page is
 // released, and with it its code, and the thread starts the store's instruction again from its
 // first byte, as a fault there would (find_instruction), in a block of that instruction alone
@@ -3920,7 +3989,7 @@ static int restart_after_write(X86ShadowSpace *engine, X86ThreadState *state, ui
     load_host_registers(state, regs);
     uint64_t rip;
     if (!find_instruction(engine, state, pc, 0, &rip)) return 0;
-    lock_engine(engine);
+    int memory = memory_now(engine);
     ShadowWatchResult result = shadow_watch_fault(&engine->watch, address, NULL);
     // A guest whose code writes the rest of the block it runs in: on a checked page the write would
     // be seen only on the block's next entry, so none is checked from now on.
@@ -3930,7 +3999,7 @@ static int restart_after_write(X86ShadowSpace *engine, X86ThreadState *state, ui
             fprintf(stderr, "vmia-x86-shadow: code writes the block it runs in (guest RIP %#llx): pages are "
                             "watched, not checked, from now on\n", (unsigned long long)rip);
     }
-    kernel_mutex_unlock(&engine->lock);
+    memory_done(engine, memory);
     if (result != SHADOW_WATCH_RETRY) return 0;
     regs->rflags &= ~(uint64_t)RFLAGS_TF;
     state->stepping = 0;
@@ -3944,18 +4013,18 @@ static int restart_after_write(X86ShadowSpace *engine, X86ThreadState *state, ui
 
 int x86_shadow_write_fault(X86ShadowSpace *engine, X86ThreadState *state, uint64_t address, GuestContext *regs,
                            const unsigned char (*xmm)[16]) {
-    lock_engine(engine);
+    int memory = memory_now(engine);
     if (state && regs && engine->host.safe_point && in_bank(engine, regs->rip) &&
         writes_running_block_locked(engine, regs->rip, address)) {
-        kernel_mutex_unlock(&engine->lock);
+        memory_done(engine, memory);
         if (restart_after_write(engine, state, address, regs)) return X86_WRITE_REPLAYED;
-        lock_engine(engine);
+        memory = memory_now(engine);
     }
     ArchStore store;
     int decoded = regs && engine->host.write_guest && !decode_store(engine, regs, xmm, &store);
     ShadowWatchResult result = shadow_watch_fault(&engine->watch, address, decoded ? &store : NULL);
     if (result == SHADOW_WATCH_REPLAYED) regs->rip += store.length;
-    kernel_mutex_unlock(&engine->lock);
+    memory_done(engine, memory);
     return result == SHADOW_WATCH_REPLAYED ? X86_WRITE_REPLAYED : result == SHADOW_WATCH_RETRY ? X86_WRITE_RETRY : 0;
 }
 

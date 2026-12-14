@@ -2402,6 +2402,14 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
             }
         }
 
+        // 1c'. XSAVE's family on a host that runs none (Rosetta 2): the engine stores the image the
+        //      guest's CPU would (once 1c let the guest's CPU have the instruction).
+        if (req->emulate_xsave && x86_insn_xsave_family(&d)) {
+            emit_trap_exit(&e, g_rip, x86_trap_info_system((unsigned)(g_next - g_rip), X86_SYSTEM_XSAVE));
+            terminated = 1;
+            break;
+        }
+
         // 1d. POPF of a value with TF or AC goes to the engine (X86_SYSTEM_POPF): translated code
         //     never runs with the guest's TF or AC (X86ThreadState.guest_ac). TEST changes only
         //     flags the POPF replaces; a 16-bit POPF's AC is the next word's, a needless exit only.

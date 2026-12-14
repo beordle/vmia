@@ -1,4 +1,5 @@
 #include "process.h"
+#include "slice.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -67,6 +68,8 @@ int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int s
         error = posix_spawnattr_setsigdefault(&attributes, &defaults);
     if (!error) error = posix_spawnattr_setpgroup(&attributes, 0);
     if (!error) error = posix_spawnattr_setflags(&attributes, flags);
+    // The worker is this slice of the universal vmia, under Rosetta too (slice.h).
+    if (!error) error = darwin_spawn_slice(&attributes, DARWIN_SLICE_SELF);
     int cache_read_fd = -1, cache_write_fd = -1;
     const char *cache_dir = getenv("ELFRUN_CACHE_DIR");
     if (cache_dir && *cache_dir && strcmp(cache_dir, "0")) {

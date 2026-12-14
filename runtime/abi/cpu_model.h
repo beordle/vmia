@@ -377,7 +377,7 @@ int guest_cpu_x86_host_xstate(GuestX86Xstate *out);
 // still reach the host's (arch/x86_64/insn_policy.h): they ask for leaves this does not keep.
 //
 // Fixed-size and without pointers, in the host's byte order: it lives in shared memory.
-enum { GUEST_HOST_CPU_FORMAT = 2 }; // 2: GuestCpuModel.vendor
+enum { GUEST_HOST_CPU_FORMAT = 3 }; // 2: GuestCpuModel.vendor; 3: xsave_emulated
 typedef struct {
     uint32_t format;        // GUEST_HOST_CPU_FORMAT once read
     int32_t model_known;    // 1 when the host could be asked (an x86-64 or aarch64 host)
@@ -389,10 +389,26 @@ typedef struct {
     GuestX86Xstate xstate;
     uint32_t xstate_aligned;
     uint32_t tsc_invariant; // x86-64 hosts: CPUID 0x80000007 EDX bit 8
+    // x86-64 hosts that run no XSAVE family (Rosetta 2: macOS 15 faults on XGETBV and XSAVE, macOS 26
+    // on XSAVEOPT and XSAVEC): the record then has XSAVE, OSXSAVE, XSAVEOPT and XCR0 x87, SSE and
+    // AVX in the standard layout all the same, as what the engine gives the guest: it saves the
+    // guest's registers with FXSAVE and vector moves, and emulates the guest's XSAVE family
+    // (engine/shadow/x86_64.h, X86ShadowSpace.emulate_xsave; refactor/06-hosts.md section 6.4.7).
+    uint32_t xsave_emulated;
 } GuestHostCpu;
 
 // Reads the host's CPU into `out`.
 void guest_host_cpu_probe(GuestHostCpu *out);
+// A host whose CPUID does not say what its CPU runs refines each probe's result, at its end: under
+// Rosetta 2 (macOS's x86-64 vmia on Apple Silicon) CPUID hides features Rosetta executes, and the
+// record is what the host found executing (host/darwin/rosetta_cpu.c). Set once, before the first
+// probe; NULL leaves CPUID's answer.
+typedef void GuestHostCpuRefine(GuestHostCpu *cpu);
+void guest_host_cpu_set_refine(GuestHostCpuRefine *refine);
+// The host's CPUID answer `regs` for (leaf, subleaf) with the feature words `cpu` records in place
+// of the CPU's (leaves 1, 7, 0xd subleaf 1, 0x80000001): what a guest's emulated CPUID starts from.
+// The same answer where the record is CPUID's own; under Rosetta, what Rosetta runs.
+void guest_host_cpu_x86_cpuid(const GuestHostCpu *cpu, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]);
 // Takes `cpu` (read by guest_host_cpu_probe, in this process or another of the instance) as this
 // process's, before any thread asks: it must stay mapped for as long as the process runs.
 void guest_host_cpu_adopt(const GuestHostCpu *cpu);

@@ -36,12 +36,40 @@
 .Lstashed\@:
     mov eax, [\state + X86_XSAVE_MASK]
     mov edx, [\state + X86_XSAVE_MASK + 4]
+    cmp dword ptr [\state + X86_USE_XSAVEOPT], X86_SAVE_FXSAVE
+    je .Lfxsave\@
     cmp dword ptr [\state + X86_USE_XSAVEOPT], 0
     jne .Lxsaveopt\@
     xsave64 [r8]
     jmp .Lxsave_done\@
 .Lxsaveopt\@:
     xsaveopt64 [r8]
+    jmp .Lxsave_done\@
+// A host without XSAVE (Rosetta 2): FXSAVE for x87 and SSE, the upper halves of ymm0-15 where the
+// standard format has them (offset 576) when the mask has AVX, and XSTATE_BV saying all of the
+// mask's are there, as XSAVE may leave them (the mask is x87, SSE and AVX at most here).
+.Lfxsave\@:
+    fxsave64 [r8]
+    and eax, 7
+    mov qword ptr [r8 + 512], rax
+    test al, 4
+    jz .Lxsave_done\@
+    vextractf128 xmmword ptr [r8 + 576], ymm0, 1
+    vextractf128 xmmword ptr [r8 + 592], ymm1, 1
+    vextractf128 xmmword ptr [r8 + 608], ymm2, 1
+    vextractf128 xmmword ptr [r8 + 624], ymm3, 1
+    vextractf128 xmmword ptr [r8 + 640], ymm4, 1
+    vextractf128 xmmword ptr [r8 + 656], ymm5, 1
+    vextractf128 xmmword ptr [r8 + 672], ymm6, 1
+    vextractf128 xmmword ptr [r8 + 688], ymm7, 1
+    vextractf128 xmmword ptr [r8 + 704], ymm8, 1
+    vextractf128 xmmword ptr [r8 + 720], ymm9, 1
+    vextractf128 xmmword ptr [r8 + 736], ymm10, 1
+    vextractf128 xmmword ptr [r8 + 752], ymm11, 1
+    vextractf128 xmmword ptr [r8 + 768], ymm12, 1
+    vextractf128 xmmword ptr [r8 + 784], ymm13, 1
+    vextractf128 xmmword ptr [r8 + 800], ymm14, 1
+    vextractf128 xmmword ptr [r8 + 816], ymm15, 1
 .Lxsave_done\@:
     cmp dword ptr [\state + X86_X87_CAPTURE], 0
     je .Lcapture_done\@
@@ -148,7 +176,62 @@ X86_SYM(x86_64_shadow_restore_check):
     and rcx, -64
     mov eax, [rbx + X86_XSAVE_MASK]
     mov edx, [rbx + X86_XSAVE_MASK + 4]
+    cmp dword ptr [rbx + X86_USE_XSAVEOPT], X86_SAVE_FXSAVE
+    je L_x86_restore_fxrstor
     xrstor64 [rcx]
+    jmp L_x86_vector_live
+// A host without XRSTOR (Rosetta 2): what XRSTOR does with the standard format, by hand. FXRSTOR
+// loads x87, MXCSR and SSE; a component the header's XSTATE_BV has clear is put in its initial
+// state (x87: FNINIT; SSE: the XMM registers zero); the upper halves of ymm0-15 come from offset
+// 576, or are zeroed (VZEROUPPER), when the mask has AVX.
+L_x86_restore_fxrstor:
+    fxrstor64 [rcx]
+    test byte ptr [rcx + 512], 1
+    jnz L_x86_restore_fx_sse
+    fninit
+L_x86_restore_fx_sse:
+    test byte ptr [rcx + 512], 2
+    jnz L_x86_restore_fx_avx
+    pxor xmm0, xmm0
+    pxor xmm1, xmm1
+    pxor xmm2, xmm2
+    pxor xmm3, xmm3
+    pxor xmm4, xmm4
+    pxor xmm5, xmm5
+    pxor xmm6, xmm6
+    pxor xmm7, xmm7
+    pxor xmm8, xmm8
+    pxor xmm9, xmm9
+    pxor xmm10, xmm10
+    pxor xmm11, xmm11
+    pxor xmm12, xmm12
+    pxor xmm13, xmm13
+    pxor xmm14, xmm14
+    pxor xmm15, xmm15
+L_x86_restore_fx_avx:
+    test al, 4
+    jz L_x86_vector_live
+    test byte ptr [rcx + 512], 4
+    jnz L_x86_restore_fx_ymm
+    vzeroupper
+    jmp L_x86_vector_live
+L_x86_restore_fx_ymm:
+    vinsertf128 ymm0, ymm0, xmmword ptr [rcx + 576], 1
+    vinsertf128 ymm1, ymm1, xmmword ptr [rcx + 592], 1
+    vinsertf128 ymm2, ymm2, xmmword ptr [rcx + 608], 1
+    vinsertf128 ymm3, ymm3, xmmword ptr [rcx + 624], 1
+    vinsertf128 ymm4, ymm4, xmmword ptr [rcx + 640], 1
+    vinsertf128 ymm5, ymm5, xmmword ptr [rcx + 656], 1
+    vinsertf128 ymm6, ymm6, xmmword ptr [rcx + 672], 1
+    vinsertf128 ymm7, ymm7, xmmword ptr [rcx + 688], 1
+    vinsertf128 ymm8, ymm8, xmmword ptr [rcx + 704], 1
+    vinsertf128 ymm9, ymm9, xmmword ptr [rcx + 720], 1
+    vinsertf128 ymm10, ymm10, xmmword ptr [rcx + 736], 1
+    vinsertf128 ymm11, ymm11, xmmword ptr [rcx + 752], 1
+    vinsertf128 ymm12, ymm12, xmmword ptr [rcx + 768], 1
+    vinsertf128 ymm13, ymm13, xmmword ptr [rcx + 784], 1
+    vinsertf128 ymm14, ymm14, xmmword ptr [rcx + 800], 1
+    vinsertf128 ymm15, ymm15, xmmword ptr [rcx + 816], 1
 L_x86_vector_live:
     mov r15, [rbx + X86_SAVED_R15]       // (32-bit code's is the translation's: any value does)
 #ifndef __APPLE__

@@ -39,10 +39,17 @@ case "$target" in
         cp -p "$build/vmia" "$stage/"
         ;;
     macos-arm64)
-        # On a Mac, with Xcode; elsewhere cross-built with zig, without Cocoa and Metal, and signed
-        # with rcodesign (refactor/51-release.md): compiled only until it is run on a Mac.
+        # One universal vmia, its arm64 and x86_64 slices each signed and then joined
+        # (tools/macho_fat.py), and the arm64 worker beside it. The arm64 slice runs AArch64 guests
+        # and starts its own x86_64 slice for an x86-64 guest, which Rosetta runs; an Intel Mac runs
+        # the x86_64 slice alone (refactor/06-hosts.md section 6.4.7). On a Mac, with Xcode;
+        # elsewhere cross-built with zig, without Cocoa and Metal, and signed with rcodesign
+        # (refactor/51-release.md).
         if [ "$(uname -s)" = Darwin ]; then
             sh "$tools/build_macos.sh" "$build"
+            sh "$tools/build_macos_rosetta.sh" "$build/vmia-x86_64"
+            python3 "$tools/macho_fat.py" "$build/vmia.universal" "$build/vmia" "$build/vmia-x86_64"
+            mv -f "$build/vmia.universal" "$build/vmia"
         else
             cross=1
             sh "$tools/build_macos_cross.sh" "$build"
@@ -88,12 +95,12 @@ sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.gi
     case "$target" in
         linux-x86_64|macos-arm64)
             if [ "$cross" = 1 ]; then
-                printf '%s\n\n' 'This build was cross-compiled on Linux and signed ad hoc there. The project has not run it on a Mac yet: it is compiled only. It has no window (`--gui` takes only `--gui=headless`) and no GPU (`--gpu`). If macOS refuses to open it, run `xattr -dr com.apple.quarantine .` once in this directory.'
+                printf '%s\n\n' 'This build was cross-compiled on Linux and signed ad hoc there. The release workflow runs it on GitHub'"'"'s hosted macOS runners, Apple Silicon and Intel, which are virtual machines: not on a Mac with a user'"'"'s own setup. It has no window (`--gui` takes only `--gui=headless`) and no GPU (`--gpu`). If macOS refuses to open it, run `xattr -dr com.apple.quarantine .` once in this directory.'
             else
                 printf '%s\n\n' 'The Alpha release checks ELF execution, checkpoint and restore on this host.'
             fi
             if [ "$target" = macos-arm64 ]; then
-                printf '%s\n\n' 'Keep `ELFRuntimeWorker.app` beside `vmia`.'
+                printf '%s\n\n' 'Keep `ELFRuntimeWorker.app` beside `vmia`. `vmia` is one universal executable for Apple Silicon and Intel Macs. On Apple Silicon it runs AArch64 guests itself and runs an x86-64 guest (an x86-64 program, or a snapshot of one, such as the browser page saves) with its x86-64 part, which needs Rosetta: `softwareupdate --install-rosetta --agree-to-license`. On an Intel Mac it runs x86-64 guests only.'
             fi
             printf '%s\n' 'From the extracted directory, run the following commands. The shell downloads Alpine on first use.' \
                 '' '```sh' './vmia --version' './vmia shell' '```'

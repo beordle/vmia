@@ -2209,8 +2209,14 @@ static int restore_header(KernelSnapshotRestore *restore, RestoreState *state, u
     const char *message =
         guest_isa_restore(&restore->cpu, enforced, restore->host_cpu, restore->translator, &restore->isa, &shortfall);
     if (message)
-        return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s", message,
-                    shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "");
+        return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s%s", message,
+                    shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "",
+                    // What a snapshot more hosts restore is taken from: a lower named baseline.
+                    // x86-64-v2 is what the browser page runs (it has no AVX).
+                    restore->cpu.machine == GUEST_X86_64 && restore->cpu.baseline != GUEST_CPU_HOST
+                        ? " (a snapshot of a guest run with a lower baseline, such as --cpu x86-64-v2, restores on more "
+                          "hosts)"
+                        : "");
     // Its signal frames, the ones on its stacks now among them, are laid out as on the CPU it was
     // shown, which a named baseline fixes whatever the host (abi/signal_layout.h).
     if (kernel_signal_set_cpu(restore->process, &restore->cpu))
@@ -3697,6 +3703,23 @@ int kernel_snapshot_machine(const void *data, size_t size, GuestMachine *machine
     if (value != GUEST_X86_64 && value != GUEST_AARCH64) return -LINUX_ENOEXEC;
     *machine = (GuestMachine)value;
     return 0;
+}
+
+int kernel_snapshot_source_machine(const SnapshotSource *source, GuestMachine *machine) {
+    SnapshotSessionSource *session = calloc(1, sizeof(*session));
+    if (!session) return -LINUX_ENOMEM;
+    // A session's members are one instance's processes, of one machine: its first member says.
+    int grouped = snapshot_session_read_source(source, session);
+    uint64_t offset = grouped == 1 && session->session.members ? session->member_span[0].offset : 0;
+    uint64_t size = grouped == 1 && session->session.members ? session->member_span[0].size : source->size;
+    snapshot_session_source_release(session);
+    free(session);
+    if (grouped < 0) return grouped;
+    // The header is the stream's first section, a few dozen bytes into it.
+    unsigned char head[512];
+    size_t probe = size < sizeof(head) ? (size_t)size : sizeof(head);
+    int error = probe < 32 ? -LINUX_EINVAL : source->read(source->context, offset, probe, head);
+    return error ? error : kernel_snapshot_machine(head, probe, machine);
 }
 
 int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, size_t size) {
