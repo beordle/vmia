@@ -41,7 +41,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/vmia-sdk-build.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
 echo "[1/5] Compiling libvmia_libc.a..."
-"$ZIG_BIN" cc -target wasm32-freestanding -mcpu=generic+exception_handling -O2 \
+"$ZIG_BIN" cc -target wasm32-freestanding -mcpu=generic+exception_handling -mno-tail-call -fPIC -O2 \
     -Wall -Wextra -Werror \
     -I "$GUEST_DIR/include" \
     -c "$GUEST_DIR/libc.c" -o "$WORK/vmia_libc.o"
@@ -55,7 +55,7 @@ cat > "$WORK/probe.cpp" << 'EOF'
 int main() { std::vector<std::string> v = {"ok"}; std::cout << v[0] << "\n"; return 0; }
 EOF
 
-"$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -std=c++17 -O2 -fno-exceptions \
+"$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fPIC -std=c++17 -O2 -fno-exceptions \
     -v "$WORK/probe.cpp" -o "$WORK/probe.wasm" > "$WORK/probe.log" 2>&1
 
 find_archive() {
@@ -82,7 +82,7 @@ cp "$LIBCXX" "$OUT_DIR/lib/libc++.a"
 cp "$LIBCRT" "$OUT_DIR/lib/libcompiler_rt.a"
 
 echo "[3/5] Building Wasm-EH libc++abi_eh.a (cxa_exception + cxa_personality + Unwind-wasm)..."
-CXXABI_FLAGS="-target wasm32-wasi -mcpu=generic+exception_handling -std=c++20 -O2 -fwasm-exceptions"
+CXXABI_FLAGS="-target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fPIC -std=c++20 -O2 -fwasm-exceptions"
 CXXABI_DEFS="-D_LIBCXXABI_BUILDING_LIBRARY -D_LIBCPP_HAS_NO_THREADS -D__USING_WASM_EXCEPTIONS__"
 CXXABI_INCS="-I $ZIG_LIB/libcxxabi/include -I $ZIG_LIB/libcxxabi/src -I $ZIG_LIB/libcxx/src"
 
@@ -117,7 +117,7 @@ template class basic_fstream<char>;
 }
 }
 FEOF
-"$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -std=c++20 -O2 -fwasm-exceptions \
+"$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fPIC -std=c++20 -O2 -fwasm-exceptions \
     -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 \
     -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 \
     -c "$WORK/fstream_inst.cpp" -o "$WORK/fstream_inst.o"
@@ -126,7 +126,7 @@ FEOF
 # Build real upstream LLVM libc++ threading units (_LIBCPP_HAS_THREADS=1 over POSIX pthread).
 for tsrc in mutex.cpp mutex_destructor.cpp condition_variable.cpp condition_variable_destructor.cpp shared_mutex.cpp thread.cpp future.cpp; do
     tobj="$WORK/libcxx_${tsrc%.cpp}.o"
-    "$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -std=c++20 -O2 -fwasm-exceptions \
+    "$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fPIC -std=c++20 -O2 -fwasm-exceptions \
         -D_LIBCPP_BUILDING_LIBRARY \
         -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 \
         -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 \
@@ -213,17 +213,89 @@ ZIG="\${ZIG:-$ZIG_BIN}"
 
 COMPILE_ONLY=0
 HAS_C_SRC=0
+IS_SHARED=0
+IS_DYNAMIC=0
 for arg in "\$@"; do
     case "\$arg" in
         -c|-E|-S|-M|-MM|-fsyntax-only|--version|-v|-dM) COMPILE_ONLY=1 ;;
         *.c|*.S|*.s) HAS_C_SRC=1 ;;
+        -shared) IS_SHARED=1 ;;
+        -pie|-rdynamic|-Wl,--export-dynamic|*.so|*.so.*) IS_DYNAMIC=1 ;;
     esac
 done
 
-COMMON="-target wasm32-freestanding -mcpu=generic+exception_handling -I \$SDK/include"
+COMMON="-target wasm32-freestanding -mcpu=generic+exception_handling -mno-tail-call -I \$SDK/include"
 if [ "\$COMPILE_ONLY" = 1 ]; then
     # shellcheck disable=SC2086
     exec "\$ZIG" cc \$COMMON "\$@"
+fi
+
+if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ]; then
+    TMPDIR_CC="\$(mktemp -d "\${TMPDIR:-/tmp}/vmia-cc-dyn.XXXXXX")"
+    trap 'rm -rf "\$TMPDIR_CC"' EXIT
+    CFLAGS_LIST="-fPIC"
+    LD_ARGS=""
+    OUT_FILE=""
+    idx=0
+    expect=""
+    for arg in "\$@"; do
+        if [ "\$expect" = "o" ]; then
+            OUT_FILE="\$arg"
+            expect=""
+            continue
+        elif [ "\$expect" = "L" ]; then
+            LD_ARGS="\$LD_ARGS -L \$arg"
+            expect=""
+            continue
+        elif [ "\$expect" = "l" ]; then
+            LD_ARGS="\$LD_ARGS -l \$arg"
+            expect=""
+            continue
+        fi
+        case "\$arg" in
+            -o) expect="o" ;;
+            -L) expect="L" ;;
+            -l) expect="l" ;;
+            -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS="\$LD_ARGS \$arg" ;;
+            -Wl,*)
+                wl="\${arg#-Wl,}"
+                OLD_IFS="\$IFS"; IFS=","
+                for tok in \$wl; do LD_ARGS="\$LD_ARGS \$tok"; done
+                IFS="\$OLD_IFS"
+                ;;
+            -shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
+            *.c|*.S|*.s) ;;
+            *) CFLAGS_LIST="\$CFLAGS_LIST \$arg" ;;
+        esac
+    done
+    for arg in "\$@"; do
+        case "\$arg" in
+            *.c|*.S|*.s)
+                idx=\$((idx + 1))
+                obj="\$TMPDIR_CC/u_\${idx}.o"
+                # shellcheck disable=SC2086
+                "\$ZIG" cc \$COMMON \$CFLAGS_LIST -c "\$arg" -o "\$obj"
+                LD_ARGS="\$obj \$LD_ARGS"
+                ;;
+        esac
+    done
+    [ -n "\$OUT_FILE" ] || OUT_FILE="a.out"
+    if [ "\$IS_SHARED" = 1 ]; then
+        # shellcheck disable=SC2086
+        "\$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic \\
+            \$LD_ARGS -o "\$OUT_FILE"
+        exit \$?
+    fi
+    # Dynamically-linked PIE executable (dylink.0 + NEEDED)
+    # shellcheck disable=SC2086
+    "\$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
+        --import-memory --import-table --unresolved-symbols=import-dynamic \\
+        \$LD_ARGS \\
+        "\$SDK/lib/libvmia_libc.a" \\
+        "\$SDK/lib/libvmia_musl_pure.a" \\
+        "\$SDK/lib/libcompiler_rt.a" \\
+        -o "\$OUT_FILE"
+    exit \$?
 fi
 
 if [ "\$HAS_C_SRC" = 1 ]; then
@@ -267,7 +339,7 @@ if [ "\$HAS_C_SRC" = 1 ]; then
     done
     # shellcheck disable=SC2086
     "\$ZIG" cc \$COMMON -nostdlib \\
-        -Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=262144 \\
+        -Wl,--no-entry,--export=_start,--export-table,--global-base=65536,-z,stack-size=262144 \\
         \$NEW_ARGS \\
         "\$SDK/lib/libvmia_libc.a" \\
         "\$SDK/lib/libvmia_musl_pure.a" \\
@@ -277,7 +349,7 @@ fi
 
 # shellcheck disable=SC2086
 exec "\$ZIG" cc \$COMMON -nostdlib \\
-    -Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=262144 \\
+    -Wl,--no-entry,--export=_start,--export-table,--global-base=65536,-z,stack-size=262144 \\
     "\$@" \\
     "\$SDK/lib/libvmia_libc.a" \\
     "\$SDK/lib/libvmia_musl_pure.a" \\

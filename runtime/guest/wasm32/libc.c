@@ -43,6 +43,7 @@
 #include "include/sys/vfs.h"
 #include "include/sched.h"
 #include "include/mntent.h"
+#include "include/dlfcn.h"
 
 __attribute__((import_module("vmia"), import_name("syscall")))
 extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
@@ -115,6 +116,10 @@ enum {
     NR_EXECVE = 221,
     NR_WAIT4 = 260,
     NR_MEMFD_CREATE = 279,
+    // VMIA native wasm32 dynamic linker private syscalls (handled by host wasm_dylink loader).
+    NR_VMIA_DLOPEN  = 0x564d0001,
+    NR_VMIA_DLSYM   = 0x564d0002,
+    NR_VMIA_DLCLOSE = 0x564d0003,
 };
 
 #undef errno
@@ -2276,6 +2281,58 @@ struct mntent *getmntent(FILE *stream) {
 char *hasmntopt(const struct mntent *mnt, const char *opt) {
     if (!mnt || !mnt->mnt_opts || !opt) return NULL;
     return strstr(mnt->mnt_opts, opt);
+}
+
+// ---- Dynamic linking (dlopen / dlsym / dlclose / dlerror) --------------------------------------
+static char g_dlerror_buf[256];
+static int g_dlerror_pending = 0;
+
+void *dlopen(const char *filename, int flags) {
+    g_dlerror_buf[0] = '\0';
+    g_dlerror_pending = 0;
+    int64_t r = vmia_syscall(NR_VMIA_DLOPEN, (int64_t)(uintptr_t)filename, flags,
+                             (int64_t)(uintptr_t)g_dlerror_buf, (int64_t)sizeof(g_dlerror_buf), 0, 0);
+    if (r <= 0) {
+        if (g_dlerror_buf[0] == '\0') strcpy(g_dlerror_buf, "dlopen failed");
+        g_dlerror_pending = 1;
+        return NULL;
+    }
+    return (void *)(uintptr_t)r;
+}
+
+void *dlsym(void *handle, const char *symbol) {
+    g_dlerror_buf[0] = '\0';
+    g_dlerror_pending = 0;
+    int64_t r = vmia_syscall(NR_VMIA_DLSYM, (int64_t)(uintptr_t)handle, (int64_t)(uintptr_t)symbol,
+                             (int64_t)(uintptr_t)g_dlerror_buf, (int64_t)sizeof(g_dlerror_buf), 0, 0);
+    if (r == 0) {
+        if (g_dlerror_buf[0] != '\0') g_dlerror_pending = 1;
+        return NULL;
+    }
+    return (void *)(uintptr_t)r;
+}
+
+int dlclose(void *handle) {
+    g_dlerror_buf[0] = '\0';
+    g_dlerror_pending = 0;
+    int64_t r = vmia_syscall(NR_VMIA_DLCLOSE, (int64_t)(uintptr_t)handle, 0, 0, 0, 0, 0);
+    if (r < 0) {
+        strcpy(g_dlerror_buf, "dlclose: invalid handle");
+        g_dlerror_pending = 1;
+        return -1;
+    }
+    return 0;
+}
+
+char *dlerror(void) {
+    if (!g_dlerror_pending) return NULL;
+    g_dlerror_pending = 0;
+    return g_dlerror_buf;
+}
+
+int dladdr(const void *addr, Dl_info *info) {
+    (void)addr; (void)info;
+    return 0;
 }
 
 // ---- Entry point (_start -> load /proc/self/environ -> main) ------------------------------------

@@ -289,4 +289,9 @@ check_tty 'terminal' run -t --tty-size 100x30 alpine /bin/busybox sh -c \
 # The network through a Wisp relay (refactor/40-wisp.md): tests/wisp/run.sh, on this vmia.wasm.
 NODE=$node sh "$repo/tests/wisp/run.sh" "$out" || failures=$((failures + 1))
 
+# Native wasm32 guest (zero-WASI syscalls, fork+pipe+wait4, and dylink.0 + dlopen/dlsym/dlclose).
+"$node" "$repo/tests/wasm/native_wasm_guest.mjs" "$out/vmia.wasm" "$zig" "$out/native-guest" || failures=$((failures + 1))
+ZIG=$zig sh "$runtime/tools/build_guest_wasm_sdk.sh" "$out/wasm-sdk" >/dev/null && \
+    "$node" "$repo/tests/wasm/native_wasm_dylink.mjs" "$out/vmia.wasm" "$out/wasm-sdk" "$out/native-dylink" || failures=$((failures + 1))
+
 [ "$failures" -eq 0 ]
