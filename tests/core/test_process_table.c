@@ -875,7 +875,7 @@ static void check_serialization(void) {
     int32_t child = fork_of(&table, 1);
     job(&table, child, JOB_SET_GROUP, 0, 0);
     kernel_ptable_exit(&table, child, EXITED_3);
-    unsigned char *snapshot = malloc(sizeof(*records));
+    KernelPidTable *snapshot = malloc(sizeof(*snapshot));
     memcpy(snapshot, records, sizeof(*records));
     memset(records, 0xa5, sizeof(*records)); // the original is gone
     KernelPidTable *restored = malloc(sizeof(*restored));

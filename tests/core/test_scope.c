@@ -90,16 +90,15 @@ static const char *queue_forgotten(const char *key) {
 static char *read_file(const char *path) {
     FILE *file = fopen(path, "rb");
     if (!file) return NULL;
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    fseek(file, 0, SEEK_SET);
+    long size = fseek(file, 0, SEEK_END) ? -1 : ftell(file);
+    if (size >= 0 && fseek(file, 0, SEEK_SET)) size = -1;
     char *text = size >= 0 ? malloc((size_t)size + 1) : NULL;
     if (text && fread(text, 1, (size_t)size, file) != (size_t)size) {
         free(text);
         text = NULL;
     }
     if (text) text[size] = 0;
-    fclose(file);
+    (void)fclose(file);
     return text;
 }
 

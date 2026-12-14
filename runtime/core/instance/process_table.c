@@ -8,6 +8,7 @@
 #include "core/event/park.h"
 #include "core/host_sync.h"
 
+#include <assert.h>
 #include <string.h>
 
 enum {
@@ -204,11 +205,14 @@ static KernelPidRecord *live_process(KernelPidTable *records, int32_t pid) {
     return record && record->state != KERNEL_PID_ZOMBIE ? record : NULL;
 }
 
+// record is the name the loop declares, which cannot be parenthesized.
+// NOLINTBEGIN(bugprone-macro-parentheses)
 #define FOR_EACH_PROCESS(table_records, record)                                                     \
     for (KernelPidRecord *record = (table_records)->records,                                        \
                          *record##_after_used = record + used_slots(table_records);                 \
          record < record##_after_used; ++record)                                                    \
         if (record->state != KERNEL_PID_FREE && record->kind == KERNEL_PID_PROCESS)
+// NOLINTEND(bugprone-macro-parentheses)
 
 static KernelDarwinCoalition *find_coalition(KernelPidTable *records, uint64_t id) {
     if (id)
@@ -1758,7 +1762,7 @@ int kernel_ptable_ptrace_attach(KernelProcessTable *table, int32_t tracer, int32
     }
     KernelPtraceRecord *trace = result ? NULL : trace_at(records, tracee);
     if (trace && trace->tracer) result = -LINUX_EPERM;
-    if (!result) {
+    if (trace && !result) {
         uint32_t wake = atomic_load_explicit(&trace->wake, memory_order_relaxed);
         memset(trace, 0, sizeof(*trace));
         atomic_store_explicit(&trace->wake, wake, memory_order_relaxed);
@@ -2990,6 +2994,7 @@ int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observ
     if (process && !process->exiting && (version < 0 || (uint32_t)version == kernel_darwin_process_version(process))) {
         size_t slot = (size_t)(process - records->records);
         const KernelDarwinContainer *entry = mount_path && argument ? container_for_path(records, argument) : NULL;
+        assert(records); // a table always has its records
         if (entry && !container_allowed(records, process, entry, process->cred.euid)) {
             unlock(table);
             return 1;

@@ -106,7 +106,7 @@ static void test_default_environment(void) {
 
     const DefaultArchive *archive = default_environment_archive("linux/amd64");
     CHECK(archive && strstr(archive->url, archive->name) && strlen(archive->sha256) == 64);
-    CHECK(!strncmp(archive->url, "https://", 8));
+    CHECK(archive && !strncmp(archive->url, "https://", 8)); // CHECK goes on after a failure
     CHECK(default_environment_archive("linux/arm64"));
     CHECK(!default_environment_archive("linux/riscv64"));
 

@@ -262,7 +262,7 @@ static void test_external(int policy) {
     host_path(from, sizeof(from), "/x/later/f");
     FILE *file = fopen(from, "w");
     CHECK(file != NULL);
-    if (file) fclose(file);
+    CHECK(!file || fclose(file) == 0);
     CHECK_EQ(stat_path("/x/later", &status), 0);
     CHECK_EQ(stat_path("/x/later/f", &status), policy == KERNEL_FS_CACHE_REVALIDATE ? 0 : -LINUX_ENOENT);
 }

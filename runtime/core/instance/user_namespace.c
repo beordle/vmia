@@ -1,6 +1,7 @@
 #include "core/instance/user_namespace.h"
 #include "core/linux_errno.h"
 
+#include <assert.h>
 #include <string.h>
 
 static unsigned find_slot(const KernelUserNamespaces *store, KernelUserNamespaceId id) {
@@ -103,6 +104,7 @@ void kernel_userns_release(KernelUserNamespaces *store, KernelUserNamespaceId id
 }
 
 int kernel_userns_create(KernelUserNamespaces *store, const KernelCredentials *creator, KernelCredentials *out) {
+    assert(store); // the instance's; kernel_userns_find's NULL is "none", not a null store
     KernelUserNamespaceId parent_id = creator->user_namespace;
     const KernelUserNamespace *parent = kernel_userns_find(store, parent_id);
     if (kernel_userns_from_canonical(store, parent_id, KERNEL_UID_MAP, creator->euid) == UINT32_MAX ||
@@ -219,6 +221,7 @@ int kernel_userns_may_setgroups(const KernelUserNamespaces *store, KernelUserNam
 }
 
 int kernel_userns_import(KernelUserNamespaces *store, const KernelUserNamespace *entry) {
+    assert(store); // the instance's; kernel_userns_find's NULL is "none", not a null store
     if (!entry->id || entry->parent >= entry->id || !entry->references ||
         (unsigned)entry->parent_could_setfcap > 1 || (unsigned)entry->setgroups_allowed > 1 ||
         !valid_map(&entry->uid_map) || !valid_map(&entry->gid_map) || kernel_userns_find(store, entry->id))

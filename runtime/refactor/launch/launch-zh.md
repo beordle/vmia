@@ -17,7 +17,7 @@ V2EX 选「分享创造」节点；知乎可以发文章或回答「有哪些在
 `~/.local/bin/vmia restore ~/Downloads/session.vmia-snap`，同一个 shell 原生地接着跑。把一个 x86-64 或 AArch64
 的 Linux 程序拖到页面上，它就在 shell 里运行：同一个 `vmia.wasm` 两种都能跑，页面也不需要 COOP/COEP 响应头。
 
-**一句话：** VMIA 把没改过的 Linux ELF 程序当成普通的用户进程来跑。宿主可以是 Linux、Windows 或 WebAssembly（Node.js、Chromium）；macOS 只编译过（交叉构建，还没在 Mac 上运行过；开发用的测试套件在 M1 Max 上跑）。它不启动内核，不需要 Docker 之类的容器运行时，也不需要管理员权限。
+**一句话：** VMIA 把没改过的 Linux ELF 程序当成普通的用户进程来跑。宿主可以是 Linux、Windows 或 WebAssembly（Node.js、Chromium）；macOS 是早期版本（在 Linux 上交叉构建，只在 GitHub 的 macOS runner 上测试过，还没在用户自己的 Mac 上运行过）。它不启动内核，不需要 Docker 之类的容器运行时，也不需要管理员权限。
 
 **它是怎么做的：** VMIA 翻译 guest 的 x86-64 或 AArch64 机器码，Linux 系统调用由它自己在用户态实现。进程、文件、socket、终端这些 Linux 语义只有一份代码，每个宿主编译同一份，所以快照格式在各个宿主上都一样。这就带来了一个别的项目很少同时具备的能力：在一个系统上给运行中的进程拍快照，再到另一个系统上恢复，接着跑。
 
@@ -39,7 +39,7 @@ node runtime/embed/js/node.mjs --wasm vmia.wasm --image alpine=alpine.pack \
 
 - **它不是安全沙箱。** guest 以你的用户权限运行。不可信的代码，包括 agent 生成的代码，请把整个 VMIA 放进另一层沙箱或虚拟机里跑。快照里是进程内存，可能有密钥，请按机密数据对待。详见 SECURITY.md。
 - **它不是完整的 Linux 内核。** VMIA 只实现程序用到的接口，有缺的，也有做错的。已知问题列在 runtime/refactor/90-known-defects.md。
-- **它还是 alpha。** 发布检查覆盖 Linux x86-64 上的运行、同机快照和恢复，以及 Windows x64 上（服务会话，`--sandbox none`）跑一个计数程序和安装脚本。macOS 只编译过，还没在 Mac 上运行过，而且只能跑 AArch64 程序，读不了浏览器页面存的 x86-64 会话：它是下一个宿主。浏览器页面存的会话在 Windows 上恢复还没跑过。Windows ARM64 只编译通过。iOS 只在模拟器里跑过，没上真机。
+- **它还是 alpha。** 发布检查覆盖 Linux x86-64 上的运行、同机快照和恢复，以及 Windows x64 上（服务会话，`--sandbox none`）跑一个计数程序和安装脚本。macOS 是早期版本：一个通用 `vmia`，只在 GitHub 的 macOS runner（虚拟机）上测试过；在 Apple Silicon 上它的 x86-64 部分经 Rosetta 读回页面存的会话，这一步在 `macos-15` 上已经通过，Intel Mac 和其中几步还在修。浏览器页面存的会话在 Windows 上恢复还没跑过。Windows ARM64 只编译通过。iOS 只在模拟器里跑过，没上真机。
 - **它比原生慢。** 在 Linux x86-64 上，计算密集的代码耗时约为原生的 1.1 到 2.0 倍，SQLite、Python、git 一类负载约为 2.2 到 2.8 倍。最慢的是创建进程：fork 约为原生的 10 倍，fork+exec 约 20 倍，大量调用 shell 的任务会明显变慢。这是在一台与别的任务共用的 4 核虚拟机上的一次测量，原始报告是 tests/perf/results/f457797-linux-x86_64.md，里面说了哪些数可信。
 
 **和其他项目的关系：** WebVM/CheerpX、v86、container2wasm 能在浏览器里跑 Linux；Blink、QEMU user mode、box64、FEX 也是在用户态翻译 Linux 程序；gVisor 在用户态实现 Linux 内核，但它的目标是隔离；CRIU 做 Linux 上原生进程的检查点和恢复。各家的对比和出处都写在 docs/comparison.md 里，每一条都附了来源链接，欢迎指正。
@@ -53,7 +53,7 @@ dist/native/vmia shell cat /etc/alpine-release   # 第一次运行会下载并�
 
 最欢迎的反馈是「某某程序跑不起来」。程序失败往往是因为某个系统调用没实现好，那就是我们下一步要修的地方。加上 `--trace` 参数就能看到系统调用记录。
 
-仓库地址：（发布时填写）
+仓库地址：https://github.com/beordle/vmia
 
 ---
 

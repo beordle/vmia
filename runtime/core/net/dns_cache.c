@@ -2,6 +2,7 @@
 
 #include "dns_cache.h"
 
+#include <assert.h>
 #include <ctype.h>
 #include <string.h>
 
@@ -248,6 +249,7 @@ static int keep_reply(KernelDnsCache *cache, KernelDnsCacheEntry *entry, const u
     uint32_t *link = &entry->first;
     for (size_t done = 0; done < size; done += KERNEL_DNS_CACHE_BLOCK) {
         uint32_t block = take_block(cache);
+        assert(block); // `needed` blocks were made free above
         size_t part = size - done < KERNEL_DNS_CACHE_BLOCK ? size - done : KERNEL_DNS_CACHE_BLOCK;
         memcpy(cache->blocks[block - 1], reply + done, part);
         *link = block;

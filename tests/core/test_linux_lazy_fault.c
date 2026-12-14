@@ -14,7 +14,11 @@ int main(void) {
     size_t size = 3 * page;
     unsigned char *data = malloc(size);
     unsigned char *mapping = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (!data || mapping == MAP_FAILED) return 1;
+    if (!data || mapping == MAP_FAILED) {
+        free(data);
+        if (mapping != MAP_FAILED) munmap(mapping, size);
+        return 1;
+    }
     memset(data, 1, page);
     memset(data + page, 2, page);
     memset(data + 2 * page, 3, page);
