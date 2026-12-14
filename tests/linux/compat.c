@@ -204,12 +204,24 @@ __asm__(
     " mov $0x1000, %ebp\n mov $3, %eax\n"
     " movl $c64_double, compat_table\n movw $0x33, compat_table+4\n lcall *compat_table\n"
     " movl $compat_back, compat_table+8\n movw $0x33, compat_table+12\n ljmp *compat_table+8\n"
+    // PUSH of each segment register with a 32-bit operand, into slots that held 0xa5a5a5a5: the
+    // selector goes in as the CPU's vendor puts it (Intel's CPUs with a 16-bit store, leaving the
+    // upper half; AMD's zero-extended). Bit i of the result is set when the upper half of the i-th
+    // slot from the top (GS first) is 0, bits 8 up are the sum of the selectors.
+    "c32_push_selector:\n"
+    " sub $24, %esp\n mov $0xa5a5a5a5, %eax\n mov %eax, (%esp)\n mov %eax, 4(%esp)\n mov %eax, 8(%esp)\n"
+    " mov %eax, 12(%esp)\n mov %eax, 16(%esp)\n mov %eax, 20(%esp)\n add $24, %esp\n"
+    " push %ds\n push %cs\n push %es\n push %ss\n push %fs\n push %gs\n"
+    " xor %eax, %eax\n xor %ebx, %ebx\n mov $6, %ecx\n"
+    "1: pop %edx\n movzwl %dx, %esi\n add %esi, %ebx\n shr $16, %edx\n cmp $1, %edx\n rcl $1, %eax\n loop 1b\n"
+    " shl $8, %ebx\n or %ebx, %eax\n"
+    " ljmp $0x33, $compat_back\n"
     ".code64\n");
 
 extern char c32_arith[], c32_stack[], c32_indirect[], c32_string[], c32_legacy[], c32_float[], c32_loop[],
     c32_fs[], c32_fault[], c32_fault_at[], c32_fault_resume[], c32_smc[], c32_call64[], c32_far_mem[],
     c32_x87_selectors[], c32_bcd[], c32_daa[], c32_das[], c32_aaa[], c32_aas[], c32_aam[], c32_aad[],
-    c32_aam_c8[], c32_aad_12[];
+    c32_aam_c8[], c32_aad_12[], c32_push_selector[];
 
 static uint32_t stack_top;
 
@@ -327,6 +339,7 @@ static const struct {
     {"loop", c32_loop, NULL},       {"fs", NULL, case_fs},        {"fault", NULL, case_fault},
     {"smc", NULL, case_smc},        {"call64", c32_call64, NULL}, {"far_mem", c32_far_mem, NULL},
     {"x87_selectors", NULL, case_x87_selectors}, {"bcd", NULL, case_bcd},
+    {"push_selector", c32_push_selector, NULL},
 };
 
 static void run_case(size_t i) {
