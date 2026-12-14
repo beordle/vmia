@@ -618,6 +618,8 @@ typedef struct {
     uint8_t result_type; // 0 for void, or WASM_VAL_* for single-result block/loop/if
     int has_sites;
     int guard_open;
+    uint32_t *spill_assign;
+    uint32_t spill_count;
 } CtrlEntry;
 
 static uint8_t block_single_result(int32_t bt) {
@@ -758,62 +760,122 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
     sf_stack = (StackFrame *)calloc(instr_count + 1, sizeof(StackFrame));
     if (!block_sites || !else_sites || !ab_stack || !sf_stack) goto cleanup;
 
+    // Pass 2a: track block nesting & which sites lie inside each block
     size_t ab_len = 0, sf_len = 0;
+    for (size_t i = 0; i < instr_count; ++i) {
+        Instr *ins = &instrs[i];
+        if (ins->op == 0x02 || ins->op == 0x03 || ins->op == 0x04) {
+            ab_stack[ab_len].instr_idx = i;
+            ab_stack[ab_len].op = ins->op;
+            ab_stack[ab_len].in_else = 0;
+            ++ab_len;
+        } else if (ins->op == 0x05) {
+            if (ab_len == 0 || ab_stack[ab_len - 1].op != 0x04) goto cleanup;
+            ab_stack[ab_len - 1].in_else = 1;
+        } else if (ins->op == 0x0b) {
+            if (ab_len == 0) goto cleanup;
+            --ab_len;
+        } else if (ins->site_id) {
+            for (size_t b = 0; b < ab_len; ++b) {
+                SiteSet *dst = ab_stack[b].in_else ? &else_sites[ab_stack[b].instr_idx]
+                                                   : &block_sites[ab_stack[b].instr_idx];
+                if (siteset_add(dst, ins->site_id) != 0) goto cleanup;
+            }
+        }
+    }
+    if (ab_len != 0) goto cleanup;
+
+    // Pass 2b: simulate operand type stack and compute non-aliasing spill pools for both
+    // block/loop/if entries with sites and suspendable call sites.
     int unreachable = 0;
+    uint32_t active_spill[4] = {0, 0, 0, 0};
     uint32_t max_spill[4] = {0, 0, 0, 0};
     uint32_t max_arg[4] = {0, 0, 0, 0};
+    size_t *spill_base_stack = (size_t *)calloc(instr_count + 1, sizeof(size_t));
+    size_t *block_spill_idx = (size_t *)calloc(instr_count + 1, sizeof(size_t));
+    if (!spill_base_stack || !block_spill_idx) {
+        free(spill_base_stack);
+        free(block_spill_idx);
+        goto cleanup;
+    }
+    size_t cur_spill_base = 0;
 
     for (size_t i = 0; i < instr_count; ++i) {
         Instr *ins = &instrs[i];
         if (ins->op == 0x02 || ins->op == 0x03 || ins->op == 0x04) {
             if (ins->op == 0x04 && !unreachable) ts_pop(&vs, 1);
-            ab_stack[ab_len].instr_idx = i;
-            ab_stack[ab_len].op = ins->op;
-            ab_stack[ab_len].in_else = 0;
-            ++ab_len;
+            int hs = (block_sites[i].len > 0 || else_sites[i].len > 0);
+            spill_base_stack[sf_len] = cur_spill_base;
+            block_spill_idx[sf_len] = i;
+            if (hs && !unreachable && vs.len > cur_spill_base) {
+                uint32_t sc = (uint32_t)(vs.len - cur_spill_base);
+                ins->spill_count = sc;
+                ins->spill_types = (uint8_t *)malloc(sc);
+                if (!ins->spill_types) {
+                    free(spill_base_stack);
+                    free(block_spill_idx);
+                    goto cleanup;
+                }
+                memcpy(ins->spill_types, vs.data + cur_spill_base, sc);
+                for (uint32_t k = 0; k < sc; ++k) {
+                    int s = val_type_slot(ins->spill_types[k]);
+                    active_spill[s]++;
+                    if (active_spill[s] > max_spill[s]) max_spill[s] = active_spill[s];
+                }
+            }
+            if (hs) cur_spill_base = vs.len;
             sf_stack[sf_len].base_depth = vs.len;
             sf_stack[sf_len].block_type = ins->block_type;
             sf_stack[sf_len].outer_unreachable = unreachable;
             ++sf_len;
         } else if (ins->op == 0x05) {
-            if (ab_len == 0 || sf_len == 0 || ab_stack[ab_len - 1].op != 0x04) goto cleanup;
-            ab_stack[ab_len - 1].in_else = 1;
             vs.len = sf_stack[sf_len - 1].base_depth;
             unreachable = sf_stack[sf_len - 1].outer_unreachable;
         } else if (ins->op == 0x0b) {
-            if (ab_len == 0 || sf_len == 0) goto cleanup;
-            --ab_len;
-            StackFrame sf = sf_stack[--sf_len];
+            --sf_len;
+            StackFrame sf = sf_stack[sf_len];
+            size_t bi = block_spill_idx[sf_len];
+            for (uint32_t k = 0; k < instrs[bi].spill_count; ++k) {
+                active_spill[val_type_slot(instrs[bi].spill_types[k])]--;
+            }
+            cur_spill_base = spill_base_stack[sf_len];
             vs.len = sf.base_depth;
             if (sf.block_type == 0x7f || sf.block_type == 0x7e || sf.block_type == 0x7d || sf.block_type == 0x7c) {
-                if (ts_push(&vs, (uint8_t)sf.block_type) != 0) goto cleanup;
+                if (ts_push(&vs, (uint8_t)sf.block_type) != 0) {
+                    free(spill_base_stack);
+                    free(block_spill_idx);
+                    goto cleanup;
+                }
             } else if (sf.block_type != 0x40 && sf.block_type >= 0 && (uint32_t)sf.block_type < type_count) {
                 const InstType *bt = &types[sf.block_type];
                 for (uint32_t k = 0; k < bt->result_count; ++k) {
-                    if (ts_push(&vs, bt->results[k]) != 0) goto cleanup;
+                    if (ts_push(&vs, bt->results[k]) != 0) {
+                        free(spill_base_stack);
+                        free(block_spill_idx);
+                        goto cleanup;
+                    }
                 }
             }
             unreachable = sf.outer_unreachable;
         } else {
             if (ins->site_id) {
-                for (size_t b = 0; b < ab_len; ++b) {
-                    SiteSet *dst = ab_stack[b].in_else ? &else_sites[ab_stack[b].instr_idx]
-                                                       : &block_sites[ab_stack[b].instr_idx];
-                    if (siteset_add(dst, ins->site_id) != 0) goto cleanup;
-                }
                 const InstType *callee = &types[all_func_type_idxs[ins->imm0]];
-                uint32_t spill_cnt = (!unreachable && vs.len > callee->param_count)
-                                         ? (uint32_t)(vs.len - callee->param_count)
+                uint32_t spill_cnt = (!unreachable && vs.len > cur_spill_base + callee->param_count)
+                                         ? (uint32_t)(vs.len - cur_spill_base - callee->param_count)
                                          : 0u;
                 ins->spill_count = spill_cnt;
                 if (spill_cnt > 0) {
                     ins->spill_types = (uint8_t *)malloc(spill_cnt);
-                    if (!ins->spill_types) goto cleanup;
-                    memcpy(ins->spill_types, vs.data, spill_cnt);
+                    if (!ins->spill_types) {
+                        free(spill_base_stack);
+                        free(block_spill_idx);
+                        goto cleanup;
+                    }
+                    memcpy(ins->spill_types, vs.data + cur_spill_base, spill_cnt);
                     uint32_t sc[4] = {0, 0, 0, 0};
                     for (uint32_t k = 0; k < spill_cnt; ++k) sc[val_type_slot(ins->spill_types[k])]++;
                     for (int t = 0; t < 4; ++t) {
-                        if (sc[t] > max_spill[t]) max_spill[t] = sc[t];
+                        if (active_spill[t] + sc[t] > max_spill[t]) max_spill[t] = active_spill[t] + sc[t];
                     }
                     uint32_t ac[4] = {0, 0, 0, 0};
                     for (uint32_t k = 0; k < callee->param_count; ++k) ac[val_type_slot(callee->params[k])]++;
@@ -826,12 +888,15 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
                 if (apply_stack_effect(ins->op, ins->imm0, &vs, all_local_types, orig_local_total, global_types,
                                        global_count, types, type_count, all_func_type_idxs, total_funcs,
                                        &unreachable) != 0) {
+                    free(spill_base_stack);
+                    free(block_spill_idx);
                     goto cleanup;
                 }
             }
         }
     }
-    if (ab_len != 0 || sf_len != 0) goto cleanup;
+    free(spill_base_stack);
+    free(block_spill_idx);
 
     static const uint8_t k_vtypes[4] = {WASM_VAL_I32, WASM_VAL_I64, WASM_VAL_F32, WASM_VAL_F64};
     uint32_t saved_local_count = orig_local_total + max_spill[0] + max_spill[1] + max_spill[2] + max_spill[3];
@@ -941,6 +1006,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
     }
 
     int top_guard_open = 0;
+    uint32_t emit_spill_used[4] = {0, 0, 0, 0};
     ctrl_cap = instr_count + 1;
     ctrl = (CtrlEntry *)calloc(ctrl_cap, sizeof(CtrlEntry));
     if (!ctrl) goto cleanup;
@@ -951,7 +1017,33 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
                         (block_sites[i].len > 0 || else_sites[i].len > 0);
 
         if (ins->op == 0x04 && has_sites) {
+            int was_open = ctrl_len ? ctrl[ctrl_len - 1].guard_open : top_guard_open;
             emit_local_set(out, ret_locals[0]);
+            uint32_t *bsp = NULL;
+            if (ins->spill_count > 0) {
+                bsp = (uint32_t *)malloc(ins->spill_count * sizeof(uint32_t));
+                if (!bsp) goto cleanup;
+                for (uint32_t k = 0; k < ins->spill_count; ++k) {
+                    int s = val_type_slot(ins->spill_types[k]);
+                    bsp[k] = spill_pools[s][emit_spill_used[s]++];
+                }
+                if (was_open) {
+                    for (uint32_t k = ins->spill_count; k > 0; --k) emit_local_set(out, bsp[k - 1]);
+                } else {
+                    for (uint32_t k = ins->spill_count; k > 0; --k) {
+                        uint8_t t = ins->spill_types[k - 1];
+                        uint32_t tmp = (t == WASM_VAL_I32) ? sp_local : ret_locals[val_type_slot(t)];
+                        emit_local_set(out, tmp);
+                        emit_local_get(out, site_local);
+                        buf_push(out, 0x45);
+                        buf_push(out, 0x04);
+                        buf_push(out, 0x40);
+                        emit_local_get(out, tmp);
+                        emit_local_set(out, bsp[k - 1]);
+                        buf_push(out, 0x0b);
+                    }
+                }
+            }
             emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
             emit_local_get(out, site_local);
             buf_push(out, 0x45);
@@ -966,17 +1058,47 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             ctrl[ctrl_len].result_type = block_single_result(ins->block_type);
             ctrl[ctrl_len].has_sites = 1;
             ctrl[ctrl_len].guard_open = 0;
+            ctrl[ctrl_len].spill_assign = bsp;
+            ctrl[ctrl_len].spill_count = ins->spill_count;
             ++ctrl_len;
             continue;
         }
 
         if ((ins->op == 0x02 || ins->op == 0x03) && has_sites) {
+            int was_open = ctrl_len ? ctrl[ctrl_len - 1].guard_open : top_guard_open;
+            uint32_t *bsp = NULL;
+            if (ins->spill_count > 0) {
+                bsp = (uint32_t *)malloc(ins->spill_count * sizeof(uint32_t));
+                if (!bsp) goto cleanup;
+                for (uint32_t k = 0; k < ins->spill_count; ++k) {
+                    int s = val_type_slot(ins->spill_types[k]);
+                    bsp[k] = spill_pools[s][emit_spill_used[s]++];
+                }
+                if (was_open) {
+                    for (uint32_t k = ins->spill_count; k > 0; --k) emit_local_set(out, bsp[k - 1]);
+                } else {
+                    for (uint32_t k = ins->spill_count; k > 0; --k) {
+                        uint8_t t = ins->spill_types[k - 1];
+                        uint32_t tmp = (t == WASM_VAL_I32) ? sp_local : ret_locals[val_type_slot(t)];
+                        emit_local_set(out, tmp);
+                        emit_local_get(out, site_local);
+                        buf_push(out, 0x45);
+                        buf_push(out, 0x04);
+                        buf_push(out, 0x40);
+                        emit_local_get(out, tmp);
+                        emit_local_set(out, bsp[k - 1]);
+                        buf_push(out, 0x0b);
+                    }
+                }
+            }
             emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
             buf_append(out, buf + ins->start, ins->end - ins->start);
             ctrl[ctrl_len].op = ins->op;
             ctrl[ctrl_len].result_type = block_single_result(ins->block_type);
             ctrl[ctrl_len].has_sites = 1;
             ctrl[ctrl_len].guard_open = 0;
+            ctrl[ctrl_len].spill_assign = bsp;
+            ctrl[ctrl_len].spill_count = ins->spill_count;
             ++ctrl_len;
             continue;
         }
@@ -988,6 +1110,8 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             ctrl[ctrl_len].result_type = 0;
             ctrl[ctrl_len].has_sites = 0;
             ctrl[ctrl_len].guard_open = 0;
+            ctrl[ctrl_len].spill_assign = NULL;
+            ctrl[ctrl_len].spill_count = 0;
             ++ctrl_len;
             continue;
         }
@@ -1012,20 +1136,31 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
 
         if (ins->op == 0x0b) {
             if (ctrl_len == 0) goto cleanup;
-            CtrlEntry *top = &ctrl[ctrl_len - 1];
-            if (top->has_sites) {
-                if (top->result_type && top->guard_open) {
-                    uint32_t rh = ret_locals[val_type_slot(top->result_type)];
+            CtrlEntry top = ctrl[ctrl_len - 1];
+            if (top.has_sites) {
+                if (top.result_type && top.guard_open) {
+                    uint32_t rh = ret_locals[val_type_slot(top.result_type)];
                     emit_local_set(out, rh);
                     emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
                     emit_local_get(out, rh);
                 } else {
                     emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
-                    if (top->result_type) emit_const_zero(out, top->result_type);
+                    if (top.result_type) emit_const_zero(out, top.result_type);
                 }
             }
             buf_push(out, 0x0b);
             --ctrl_len;
+            if (top.spill_count > 0) {
+                if (top.result_type) emit_local_set(out, ret_locals[val_type_slot(top.result_type)]);
+                emit_open_guard(out, ctrl, ctrl_len, &top_guard_open, site_local);
+                for (uint32_t k = 0; k < top.spill_count; ++k) {
+                    emit_local_get(out, top.spill_assign[k]);
+                    int s = val_type_slot(saved_local_types[top.spill_assign[k]]);
+                    emit_spill_used[s]--;
+                }
+                if (top.result_type) emit_local_get(out, ret_locals[val_type_slot(top.result_type)]);
+                free(top.spill_assign);
+            }
             continue;
         }
 
@@ -1046,7 +1181,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
                     free(arg_assign);
                     goto cleanup;
                 }
-                uint32_t used[4] = {0, 0, 0, 0};
+                uint32_t used[4] = {emit_spill_used[0], emit_spill_used[1], emit_spill_used[2], emit_spill_used[3]};
                 for (uint32_t k = 0; k < ins->spill_count; ++k) {
                     int s = val_type_slot(ins->spill_types[k]);
                     spill_assign[k] = spill_pools[s][used[s]++];
@@ -1169,7 +1304,10 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
     rc = out->oom ? -1 : 0;
 
 cleanup:
-    free(ctrl);
+    if (ctrl) {
+        for (size_t i = 0; i < ctrl_len; ++i) free(ctrl[i].spill_assign);
+        free(ctrl);
+    }
     for (int t = 0; t < 4; ++t) {
         free(spill_pools[t]);
         free(arg_pools[t]);

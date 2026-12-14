@@ -517,48 +517,79 @@ EOF
         "$ref_hash" "$relay_hash"
     test "$ref_hash" = "$relay_hash"
 
-    # 3. Non-void if (result i32) containing a suspendable call: V8 validation + JS/C byte parity + unwind/rewind
+    # 3. Non-void if (result i32) + nested spill (100 + if { 200 + syscall + 2 }) + consecutive block spill outside guard
     VMIA_REPO="$repo" "$node" -e '
       import fs from "node:fs";
       import {pathToFileURL} from "node:url";
       const {instrumentNativeWasm} = await import(pathToFileURL(`${process.env.VMIA_REPO}/runtime/embed/js/wasm_stream_instrument.mjs`).href);
       const uleb = n => { const a=[]; do { let b=n&127; n>>>=7; if(n)b|=128; a.push(b); } while(n); return a; };
+      const sleb = v => { const a=[]; let m=true; while(m){let b=v&127;v>>=7;if((v===0&&(b&64)===0)||(v===-1&&(b&64)!==0))m=false;else b|=128;a.push(b);} return a; };
       const sec = (id, b) => [id, ...uleb(b.length), ...b];
-      const body = [0, 0x41, 1, 0x04, 0x7f, 0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10, 0, 0xa7, 0x41, 2, 0x6a, 0x05, 0x41, 99, 0x0b, 0x0b];
-      const raw = new Uint8Array([
+      const hdr = [
         0,0x61,0x73,0x6d,1,0,0,0,
         ...sec(1, [2, 0x60, 7, 0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e, 1, 0x7e, 0x60, 0, 1, 0x7f]),
         ...sec(2, [1, 4,..."vmia".split("").map(c=>c.charCodeAt(0)), 7,..."syscall".split("").map(c=>c.charCodeAt(0)), 0, 0]),
         ...sec(3, [1, 1]), ...sec(5, [1, 0, 1]),
         ...sec(7, [2, 6,..."_start".split("").map(c=>c.charCodeAt(0)), 0, 1, 6,..."memory".split("").map(c=>c.charCodeAt(0)), 2, 0]),
-        ...sec(10, [1, ...uleb(body.length), ...body]),
-      ]);
-      fs.writeFileSync(process.argv[1], raw);
-      const inst = instrumentNativeWasm(raw);
-      fs.writeFileSync(process.argv[2], inst.bytes);
-      const mod = new WebAssembly.Module(inst.bytes);
-      const ag = new WebAssembly.Global({value:"i32", mutable:true}, 0);
-      let mem, paused = false;
-      const {exports} = new WebAssembly.Instance(mod, {vmia:{__async_base:ag, syscall(){
-        const dv = new DataView(mem.buffer);
-        dv.setInt32(0, 1, true); dv.setInt32(4, 16, true); dv.setBigInt64(8, 40n, true);
-        paused = true; return 0n;
-      }}});
-      mem = exports.memory;
-      exports._start();
-      if (!paused) throw new Error("expected pause");
-      new DataView(mem.buffer).setInt32(0, 2, true);
-      const r = exports._start();
-      if (r !== 42) throw new Error(`expected 42, got ${r}`);
-    ' "$out/nv_if.wasm" "$out/nv_if.js.wasm"
+      ];
+      // Case A: 100 + (if (result i32) (1) (then (200 + syscall(1) + 2)) (else 99)) -> 342
+      const bodyA = [0, 0x41,...sleb(100), 0x41,1, 0x04,0x7f, 0x41,...sleb(200), 0x42,1,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10,0, 0xa7, 0x6a, 0x41,2, 0x6a, 0x05, 0x41,...sleb(99), 0x0b, 0x6a, 0x0b];
+      const rawA = new Uint8Array([...hdr, ...sec(10, [1, ...uleb(bodyA.length), ...bodyA])]);
+      fs.writeFileSync(process.argv[1], rawA);
+      const instA = instrumentNativeWasm(rawA);
+      fs.writeFileSync(process.argv[2], instA.bytes);
+      {
+        const mod = new WebAssembly.Module(instA.bytes);
+        const ag = new WebAssembly.Global({value:"i32", mutable:true}, 0);
+        let mem, paused = false;
+        const {exports} = new WebAssembly.Instance(mod, {vmia:{__async_base:ag, syscall(){
+          const dv = new DataView(mem.buffer);
+          dv.setInt32(0, 1, true); dv.setInt32(4, 16, true); dv.setBigInt64(8, 40n, true);
+          paused = true; return 0n;
+        }}});
+        mem = exports.memory;
+        exports._start();
+        if (!paused) throw new Error("A: expected pause");
+        new DataView(mem.buffer).setInt32(0, 2, true);
+        const r = exports._start();
+        if (r !== 342) throw new Error(`A: expected 342, got ${r}`);
+      }
+      // Case B: (block (result i32) syscall(1)+100) + (block (result i32) syscall(2)+200) -> 330
+      const bodyB = [0, 0x02,0x7f, 0x42,1,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10,0, 0xa7, 0x41,...sleb(100), 0x6a, 0x0b, 0x02,0x7f, 0x42,2,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10,0, 0xa7, 0x41,...sleb(200), 0x6a, 0x0b, 0x6a, 0x0b];
+      const rawB = new Uint8Array([...hdr, ...sec(10, [1, ...uleb(bodyB.length), ...bodyB])]);
+      fs.writeFileSync(process.argv[3], rawB);
+      const instB = instrumentNativeWasm(rawB);
+      fs.writeFileSync(process.argv[4], instB.bytes);
+      {
+        const mod = new WebAssembly.Module(instB.bytes);
+        const ag = new WebAssembly.Global({value:"i32", mutable:true}, 0);
+        let mem, paused = false;
+        const {exports} = new WebAssembly.Instance(mod, {vmia:{__async_base:ag, syscall(nr){
+          if (nr === 1n) return 10n;
+          const dv = new DataView(mem.buffer);
+          dv.setInt32(0, 1, true); dv.setInt32(4, 16, true); dv.setBigInt64(8, 20n, true);
+          paused = true; return 0n;
+        }}});
+        mem = exports.memory;
+        exports._start();
+        if (!paused) throw new Error("B: expected pause");
+        new DataView(mem.buffer).setInt32(0, 2, true);
+        const r = exports._start();
+        if (r !== 330) throw new Error(`B: expected 330, got ${r}`);
+      }
+    ' "$out/nv_a.wasm" "$out/nv_a.js.wasm" "$out/nv_b.wasm" "$out/nv_b.js.wasm"
     if [ "$run_a64" = 1 ]; then
-        "$out/relay_a64" --instrument "$out/nv_if.wasm" "$out/nv_if.c.wasm"
+        "$out/relay_a64" --instrument "$out/nv_a.wasm" "$out/nv_a.c.wasm"
+        "$out/relay_a64" --instrument "$out/nv_b.wasm" "$out/nv_b.c.wasm"
     else
         # shellcheck disable=SC2086
-        $x64_runner "$out/relay_x64" --instrument "$out/nv_if.wasm" "$out/nv_if.c.wasm"
+        $x64_runner "$out/relay_x64" --instrument "$out/nv_a.wasm" "$out/nv_a.c.wasm"
+        # shellcheck disable=SC2086
+        $x64_runner "$out/relay_x64" --instrument "$out/nv_b.wasm" "$out/nv_b.c.wasm"
     fi
-    cmp "$out/nv_if.js.wasm" "$out/nv_if.c.wasm"
-    printf '  Non-void if (result i32) suspendable call parity & unwind/rewind: ok\n'
+    cmp "$out/nv_a.js.wasm" "$out/nv_a.c.wasm"
+    cmp "$out/nv_b.js.wasm" "$out/nv_b.c.wasm"
+    printf '  Nested non-void if/block spill & outside-guard spill parity: ok\n'
 else
     printf '  A1 Node/zig relay skipped (zig or node missing)\n'
 fi
