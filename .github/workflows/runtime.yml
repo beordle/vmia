@@ -28,10 +28,12 @@ concurrency:
 permissions:
   contents: read
 
-# Every suite runs every task, on every event. On a pull request moon would otherwise compare the
-# changes against its base branch (GITHUB_BASE_REF), which the shallow checkout does not have, and
-# fail before running anything; --force also skips the affected filter and the cache (off anyway).
+# Every suite runs every task, on every event. On a pull request moon takes the base branch
+# (GITHUB_BASE_REF) as the base to compare changes against, which the depth-1 checkout does not
+# have, and stops before running anything ("fatal: ambiguous argument 'main'"). MOON_BASE=HEAD gives
+# it a base the checkout has; MOON_FORCE skips the affected filter (and the cache, off anyway).
 env:
+  MOON_BASE: HEAD
   MOON_FORCE: "true"
 
 jobs:
