@@ -25,7 +25,8 @@
 #    where it is installed), and core/ compiles with the host C compiler (Linux); and the capability results'
 #    tools pass their unit tests on synthetic reports (tests/results/test_results.py: collection,
 #    the regression diff, the results branch's store and tables; tests/elf-runtime/test_baseline.py;
-#    refactor/49-results.md), with python3, else A says it skipped them
+#    refactor/49-results.md), and the performance matrix's records, retention and tables
+#    (tests/perf/test_matrix.py; refactor/55-perf-matrix.md), with python3, else A says it skipped them
 # B  core/, display/ (but its Windows display, C's), arch/aarch64/, the aarch64 engine and host/darwin/
 #    compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
@@ -305,6 +306,8 @@ tests/elf-runtime/fixtures/tcp_queued_bytes.c I
 tests/elf-runtime/fixtures/tcp_recvmmsg.c I
 tests/elf-runtime/fixtures/tcp_timestamp.c I
 tests/elf-runtime/*                 -
+tests/perf/matrix.py                A
+tests/perf/test_matrix.py           A
 tests/perf/*                        -
 tests/apps/*                        -
 runtime/cli/command.*               E
@@ -592,11 +595,12 @@ check_A() {
         return
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '  %s\n' 'tests/results, test_baseline.py: skipped (no python3)'
+        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py: skipped (no python3)'
     elif ! { python3 "$runtime/../tests/results/test_results.py" &&
-             python3 "$runtime/../tests/elf-runtime/test_baseline.py"; } >"$out/A.results.log" 2>&1; then
+             python3 "$runtime/../tests/elf-runtime/test_baseline.py" &&
+             python3 "$runtime/../tests/perf/test_matrix.py"; } >"$out/A.results.log" 2>&1; then
         sed 's/^/  /' "$out/A.results.log" | tail -n 40
-        fail A "capability results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py)"
+        fail A "results' unit tests (tests/results/test_results.py, tests/elf-runtime/test_baseline.py, tests/perf/test_matrix.py)"
         return
     fi
     pass A

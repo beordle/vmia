@@ -9,7 +9,8 @@ repository requires reviewing both layers. A skipped job is no evidence of a pas
 | Event | Allowed work |
 | --- | --- |
 | Push to `main` | Release preflight and runtime checks if enabled |
-| Manual dispatch on `main` | Preflight, SDK, runtime or a release dry run |
+| Manual dispatch on `main` | Preflight, SDK, runtime, a release dry run or the performance matrix (`perf.yml`) |
+| Schedule on `main` | The nightly performance matrix (`perf.yml`, runtime/refactor/55-perf-matrix.md) |
 | New `vX.Y.Z` or prerelease tag | Full build and native release |
 | New `npm/vX.Y.Z-alpha.N` tag | SDK build and npm alpha publication |
 
@@ -55,7 +56,8 @@ untrusted workflows or undo changes to a runner account. Follow
 
 - The runners stay persistent and shared; what keeps others' code off them is the
   two layers above: every self-hosted job's condition names this repository and the
-  maintainer, and the hook admits only pushes to `main`, dispatches on `main`, the merge
+  maintainer, and the hook admits only pushes to `main`, dispatches on `main`, `perf.yml`'s
+  schedule on `main`, the merge
   queue's candidates for `main` (`merge_group`, `runtime.yml` only) and new release tags
   (`guard.sh`, `guard.ps1`; `tests/release/runner_policy.py`). A pull request never
   reaches them: the hook refuses every `pull_request` event, and a pull request's code
