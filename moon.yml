@@ -849,6 +849,14 @@ tasks:
       - 'tests/matrix/threads_test.c'
       - 'tests/wasm/nommu_mmap_test.c'
 
+  live-wasm-js-runtimes:
+    script: |
+      set -eu
+      sh tests/wasm/js_runtimes_bench.sh "$VMIA_MOON_OUT/wasm/vmia.wasm" "$VMIA_MOON_OUT/js-runtimes-cache"
+    deps: ['build-wasm']
+    options:
+      cache: false
+
   live-wasm-mt-node:
     script: |
       set -eu
