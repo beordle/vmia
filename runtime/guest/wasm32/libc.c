@@ -131,34 +131,62 @@ void __wasilibc_ensure_environ(void) {}
 
 static int linux_errno_to_guest(int e) {
     switch (e) {
-        case 1:  return EPERM;
-        case 2:  return ENOENT;
-        case 3:  return ESRCH;
-        case 4:  return EINTR;
-        case 5:  return EIO;
-        case 9:  return EBADF;
-        case 10: return ECHILD;
-        case 11: return EAGAIN;
-        case 12: return ENOMEM;
-        case 13: return EACCES;
-        case 14: return EFAULT;
-        case 17: return EEXIST;
-        case 18: return EXDEV;
-        case 20: return ENOTDIR;
-        case 21: return EISDIR;
-        case 22: return EINVAL;
-        case 24: return EMFILE;
-        case 28: return ENOSPC;
-        case 30: return EROFS;
-        case 32: return EPIPE;
-        case 34: return ERANGE;
-        case 36: return ENAMETOOLONG;
-        case 38: return ENOSYS;
-        case 39: return ENOTEMPTY;
-        case 40: return ELOOP;
-        case 71: return EPROTO;
+        case 1:   return EPERM;
+        case 2:   return ENOENT;
+        case 3:   return ESRCH;
+        case 4:   return EINTR;
+        case 5:   return EIO;
+        case 7:   return E2BIG;
+        case 8:   return ENOEXEC;
+        case 9:   return EBADF;
+        case 10:  return ECHILD;
+        case 11:  return EAGAIN;
+        case 12:  return ENOMEM;
+        case 13:  return EACCES;
+        case 14:  return EFAULT;
+        case 16:  return EBUSY;
+        case 17:  return EEXIST;
+        case 18:  return EXDEV;
+        case 19:  return ENODEV;
+        case 20:  return ENOTDIR;
+        case 21:  return EISDIR;
+        case 22:  return EINVAL;
+        case 24:  return EMFILE;
+        case 28:  return ENOSPC;
+        case 29:  return ESPIPE;
+        case 30:  return EROFS;
+        case 32:  return EPIPE;
+        case 34:  return ERANGE;
+        case 36:  return ENAMETOOLONG;
+        case 38:  return ENOSYS;
+        case 39:  return ENOTEMPTY;
+        case 40:  return ELOOP;
+        case 71:  return EPROTO;
+        case 75:  return EOVERFLOW;
+        case 84:  return EILSEQ;
+        case 88:  return ENOTSOCK;
+        case 90:  return EMSGSIZE;
+        case 91:  return EPROTOTYPE;
+        case 92:  return ENOPROTOOPT;
+        case 93:  return EPROTONOSUPPORT;
+        case 95:  return EOPNOTSUPP;
+        case 97:  return EAFNOSUPPORT;
+        case 98:  return EADDRINUSE;
+        case 99:  return EADDRNOTAVAIL;
+        case 100: return ENETDOWN;
+        case 101: return ENETUNREACH;
+        case 102: return ENETRESET;
+        case 103: return ECONNABORTED;
         case 104: return ECONNRESET;
-        default: return e;
+        case 105: return ENOBUFS;
+        case 106: return EISCONN;
+        case 107: return ENOTCONN;
+        case 110: return ETIMEDOUT;
+        case 111: return ECONNREFUSED;
+        case 113: return EHOSTUNREACH;
+        case 114: return EALREADY;
+        case 115: return EINPROGRESS;
+        default:  return e;
     }
 }
 
@@ -929,7 +957,9 @@ char *mkdtemp(char *tmpl) {
             n /= 26;
         }
         if (mkdir(tmpl, 0700) == 0) return tmpl;
+        if (errno != EEXIST) return NULL;
     }
+    errno = EEXIST;
     return NULL;
 }
 int rmdir(const char *path) {
@@ -1511,16 +1541,20 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
             uv = (lmod == 2) ? va_arg(ap, unsigned long long) : (lmod == 1) ? (uint64_t)va_arg(ap, unsigned long) : (uint64_t)va_arg(ap, unsigned);
         }
         const char *digits = (spec == 'X') ? "0123456789ABCDEF" : "0123456789abcdef";
+        int is_nonzero = (uv != 0);
         char tmp[32]; int ti = 0;
         if (!uv) tmp[ti++] = '0';
         else while (uv) { tmp[ti++] = digits[uv % (unsigned)base]; uv /= (unsigned)base; }
         int sign_ch = neg ? '-' : (is_signed && plus_sign ? '+' : (is_signed && space_sign ? ' ' : 0));
-        int prefix_len = (spec == 'p') ? 2 : (alt_form && uv && (spec == 'x' || spec == 'X') ? 2 : 0);
+        int prefix_len = (spec == 'p') ? 2
+                       : (alt_form && is_nonzero && (spec == 'x' || spec == 'X') ? 2
+                       : (alt_form && is_nonzero && spec == 'o' ? 1 : 0));
         int total = ti + (sign_ch ? 1 : 0) + prefix_len;
-        if (sign_ch && zero_pad) fmt_emit(buf, size, &pos, (char)sign_ch);
+        if (!left_align && !zero_pad) for (int pad = width - total; pad > 0; --pad) fmt_emit(buf, size, &pos, ' ');
+        if (sign_ch) fmt_emit(buf, size, &pos, (char)sign_ch);
         if (prefix_len == 2) { fmt_emit(buf, size, &pos, '0'); fmt_emit(buf, size, &pos, spec == 'X' ? 'X' : 'x'); }
-        if (!left_align) for (int pad = width - total; pad > 0; --pad) fmt_emit(buf, size, &pos, zero_pad ? '0' : ' ');
-        if (sign_ch && !zero_pad) fmt_emit(buf, size, &pos, (char)sign_ch);
+        else if (prefix_len == 1) fmt_emit(buf, size, &pos, '0');
+        if (!left_align && zero_pad) for (int pad = width - total; pad > 0; --pad) fmt_emit(buf, size, &pos, '0');
         for (int i = ti - 1; i >= 0; --i) fmt_emit(buf, size, &pos, tmp[i]);
         if (left_align) for (int pad = width - total; pad > 0; --pad) fmt_emit(buf, size, &pos, ' ');
     }
@@ -1655,41 +1689,91 @@ char *realpath(const char *path, char *resolved_path) {
         errno = path ? ENOENT : EINVAL;
         return NULL;
     }
-    struct stat st;
-    if (stat(path, &st) != 0) return NULL;
+    char work[4096];
     char tmp[4096];
-    size_t pos = 0;
-    if (path[0] != '/') {
-        if (!getcwd(tmp, sizeof(tmp))) return NULL;
-        pos = strlen(tmp);
-        if (pos == 1 && tmp[0] == '/') pos = 0;
-    }
-    const char *p = path;
-    while (*p) {
-        while (*p == '/') ++p;
-        if (!*p) break;
-        const char *seg = p;
-        while (*p && *p != '/') ++p;
-        size_t slen = (size_t)(p - seg);
-        if (slen == 1 && seg[0] == '.') continue;
-        if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
-            while (pos > 0 && tmp[pos - 1] != '/') --pos;
-            if (pos > 0) --pos;
-            continue;
+    char linkbuf[4096];
+    size_t wlen = strlen(path);
+    if (wlen >= sizeof(work)) { errno = ENAMETOOLONG; return NULL; }
+    memcpy(work, path, wlen + 1);
+    int symlinks = 0;
+
+    for (;;) {
+        size_t pos = 0;
+        if (work[0] != '/') {
+            if (!getcwd(tmp, sizeof(tmp))) return NULL;
+            pos = strlen(tmp);
+            if (pos == 1 && tmp[0] == '/') pos = 0;
         }
-        if (pos + 1 + slen >= sizeof(tmp)) { errno = ENAMETOOLONG; return NULL; }
-        tmp[pos++] = '/';
-        memcpy(tmp + pos, seg, slen);
-        pos += slen;
+        const char *p = work;
+        int restarted = 0;
+        while (*p) {
+            while (*p == '/') ++p;
+            if (!*p) break;
+            const char *seg = p;
+            while (*p && *p != '/') ++p;
+            size_t slen = (size_t)(p - seg);
+            if (slen == 1 && seg[0] == '.') continue;
+            if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+                while (pos > 0 && tmp[pos - 1] != '/') --pos;
+                if (pos > 0) --pos;
+                continue;
+            }
+            if (pos + 1 + slen >= sizeof(tmp)) { errno = ENAMETOOLONG; return NULL; }
+            size_t parent_pos = pos;
+            tmp[pos++] = '/';
+            memcpy(tmp + pos, seg, slen);
+            pos += slen;
+            tmp[pos] = '\0';
+
+            struct stat lst;
+            if (lstat(tmp, &lst) != 0) return NULL;
+            if (S_ISLNK(lst.st_mode)) {
+                if (++symlinks > 40) { errno = ELOOP; return NULL; }
+                ssize_t rl = readlink(tmp, linkbuf, sizeof(linkbuf) - 1);
+                if (rl < 0) return NULL;
+                linkbuf[rl] = '\0';
+                size_t rem_len = strlen(p);
+                char next[4096];
+                size_t npos = 0;
+                if (linkbuf[0] == '/') {
+                    if ((size_t)rl + rem_len >= sizeof(next)) { errno = ENAMETOOLONG; return NULL; }
+                    memcpy(next, linkbuf, (size_t)rl);
+                    npos = (size_t)rl;
+                } else {
+                    if (parent_pos + 1 + (size_t)rl + rem_len >= sizeof(next)) {
+                        errno = ENAMETOOLONG;
+                        return NULL;
+                    }
+                    if (parent_pos > 0) {
+                        memcpy(next, tmp, parent_pos);
+                        npos = parent_pos;
+                    }
+                    next[npos++] = '/';
+                    memcpy(next + npos, linkbuf, (size_t)rl);
+                    npos += (size_t)rl;
+                }
+                if (rem_len > 0) {
+                    memcpy(next + npos, p, rem_len);
+                    npos += rem_len;
+                }
+                next[npos] = '\0';
+                memcpy(work, next, npos + 1);
+                restarted = 1;
+                break;
+            }
+        }
+        if (restarted) continue;
+        if (pos == 0) tmp[pos++] = '/';
+        tmp[pos] = '\0';
+        struct stat st;
+        if (stat(tmp, &st) != 0) return NULL;
+        if (!resolved_path) {
+            resolved_path = (char *)malloc(pos + 1);
+            if (!resolved_path) return NULL;
+        }
+        memcpy(resolved_path, tmp, pos + 1);
+        return resolved_path;
     }
-    if (pos == 0) tmp[pos++] = '/';
-    tmp[pos] = '\0';
-    if (!resolved_path) {
-        resolved_path = (char *)malloc(pos + 1);
-        if (!resolved_path) return NULL;
-    }
-    memcpy(resolved_path, tmp, pos + 1);
-    return resolved_path;
 }
 
 void *bsearch(const void *key, const void *base, size_t nmemb, size_t size,

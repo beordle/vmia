@@ -335,6 +335,9 @@ fs.writeFileSync(path.join(srcDir, 'main_libc_stress.c'), `
 #include <errno.h>
 #include <fnmatch.h>
 #include <dirent.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/epoll.h>
 
 static int cmp_int(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
@@ -442,6 +445,59 @@ int main(void) {
     if (hit1 != hay + HLEN - NLEN || hit2 != hay + HLEN - NLEN) return 28;
     free(hay);
     free(ndl);
+
+    // 9. Round 6 regressions: errno mapping (ESPIPE, ENOTSOCK), %#x/%#X/%#o/%8p, mkdtemp ENOENT, realpath symlink + ELOOP, socketpair + epoll
+    int pfd[2];
+    if (pipe(pfd) != 0) return 29;
+    errno = 0;
+    if (lseek(pfd[0], 0, SEEK_CUR) != -1 || errno != ESPIPE) {
+        fprintf(stderr, "lseek pipe errno=%d expected=%d\\n", errno, ESPIPE);
+        return 30;
+    }
+    int optv = 0; socklen_t optl = sizeof(optv);
+    errno = 0;
+    if (getsockopt(pfd[0], SOL_SOCKET, SO_ERROR, &optv, &optl) != -1 || errno != ENOTSOCK) {
+        fprintf(stderr, "getsockopt pipe errno=%d expected=%d\\n", errno, ENOTSOCK);
+        return 31;
+    }
+    close(pfd[0]); close(pfd[1]);
+
+    if (snprintf(sbuf, sizeof(sbuf), "%#x|%#X|%#o|%#x|%8p", 0x2a, 0x2a, 10, 0, (void *)0x10) <= 0) return 32;
+    if (strcmp(sbuf, "0x2a|0X2A|012|0|    0x10") != 0) {
+        fprintf(stderr, "alt-form fmt mismatch: %s\\n", sbuf);
+        return 33;
+    }
+
+    char bad_tmpl[] = "/no_such_parent_dir/vmia_XXXXXX";
+    errno = 0;
+    if (mkdtemp(bad_tmpl) != NULL || errno != ENOENT) return 34;
+
+    if (symlink("/etc/greeting.txt", "/tmp/rl_target_link") != 0) return 35;
+    char rp[256] = {0};
+    if (!realpath("/tmp/rl_target_link", rp) || strcmp(rp, "/etc/greeting.txt") != 0) {
+        fprintf(stderr, "realpath symlink mismatch: %s\\n", rp);
+        return 36;
+    }
+    if (symlink("/tmp/rl_loop_b", "/tmp/rl_loop_a") != 0) return 37;
+    if (symlink("/tmp/rl_loop_a", "/tmp/rl_loop_b") != 0) return 38;
+    errno = 0;
+    if (realpath("/tmp/rl_loop_a", rp) != NULL || errno != ELOOP) return 39;
+
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 40;
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) return 41;
+    struct epoll_event ev;
+    ev.events = EPOLLIN;
+    ev.data.u64 = 0x123456789abcdef0ULL;
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, sv[1], &ev) != 0) return 42;
+    if (sendto(sv[0], "ping", 4, 0, NULL, 0) != 4) return 43;
+    struct epoll_event out_ev[2];
+    int ne = epoll_wait(ep, out_ev, 2, 100);
+    if (ne != 1 || !(out_ev[0].events & EPOLLIN) || out_ev[0].data.u64 != 0x123456789abcdef0ULL) return 44;
+    char srx[8] = {0};
+    if (recvfrom(sv[1], srx, sizeof(srx), 0, NULL, NULL) != 4 || strcmp(srx, "ping") != 0) return 45;
+    close(ep); close(sv[0]); close(sv[1]);
 
     printf("LIBC_STRESS_OK\\n");
     return 0;

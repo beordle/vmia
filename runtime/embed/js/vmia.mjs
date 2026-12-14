@@ -660,8 +660,18 @@ export class Vmia {
     const n = Number(nr);
     switch (n) {
       // Pure scalar syscalls: 0 bytes synced even if guest heap is 500 MB!
-      case 23: case 24: case 25: case 46: case 57: case 62: case 93: case 94: case 124:
-      case 166: case 172: case 173: case 174: case 175: case 176: case 177: case 178: case 198:
+      case 20: case 23: case 24: case 25: case 46: case 55: case 57: case 62:
+      case 81: case 82: case 83: case 93: case 94: case 124: case 129:
+      case 166: case 172: case 173: case 174: case 175: case 176: case 177: case 178:
+      case 198: case 201: case 210:
+        return true;
+      case 21: // epoll_ctl (struct epoll_event = 16 bytes on aarch64/wasm32)
+        if (toKernel && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 16, true);
+        return true;
+      case 22: // epoll_pwait
+        if (!toKernel && retVal > 0n && a1) {
+          this.#nativeWasmSyncRange(proc, guestMem, a1, Number(retVal) * 16, false);
+        }
         return true;
       case 29: { // ioctl (sync Linux _IOC_SIZE(req) bytes when pointer arg is non-zero)
         const req = Number(a1) >>> 0;
@@ -675,9 +685,68 @@ export class Vmia {
         if (toKernel && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
         return true;
       }
+      case 199: // socketpair
+        if (!toKernel && retVal === 0n && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 8, false);
+        return true;
+      case 200: // bind
       case 203: // connect
         if (toKernel && a1 && a2 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, a2, true);
         return true;
+      case 202: case 204: case 205: { // accept / getsockname / getpeername
+        if (toKernel) {
+          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 4, true);
+        } else if (retVal >= 0n) {
+          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 4, false);
+          if (a1 && a2) {
+            const lenAddr = Number(a2) >>> 0;
+            if (lenAddr + 4 <= guestMem.buffer.byteLength) {
+              const outLen = new DataView(guestMem.buffer).getUint32(lenAddr, true);
+              if (outLen > 0) this.#nativeWasmSyncRange(proc, guestMem, a1, outLen, false);
+            }
+          }
+        }
+        return true;
+      }
+      case 206: // sendto
+        if (toKernel) {
+          if (a1 && a2 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, a2, true);
+          if (a4 && a5 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a4, a5, true);
+        }
+        return true;
+      case 207: { // recvfrom
+        if (toKernel) {
+          if (a5) this.#nativeWasmSyncRange(proc, guestMem, a5, 4, true);
+        } else if (retVal >= 0n) {
+          if (a1 && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, retVal, false);
+          if (a5) this.#nativeWasmSyncRange(proc, guestMem, a5, 4, false);
+          if (a4 && a5) {
+            const lenAddr = Number(a5) >>> 0;
+            if (lenAddr + 4 <= guestMem.buffer.byteLength) {
+              const outLen = new DataView(guestMem.buffer).getUint32(lenAddr, true);
+              if (outLen > 0) this.#nativeWasmSyncRange(proc, guestMem, a4, outLen, false);
+            }
+          }
+        }
+        return true;
+      }
+      case 208: // setsockopt
+        if (toKernel && a3 && a4 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a3, a4, true);
+        return true;
+      case 209: { // getsockopt
+        if (toKernel) {
+          if (a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 4, true);
+        } else if (retVal === 0n) {
+          if (a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 4, false);
+          if (a3 && a4) {
+            const lenAddr = Number(a4) >>> 0;
+            if (lenAddr + 4 <= guestMem.buffer.byteLength) {
+              const outLen = new DataView(guestMem.buffer).getUint32(lenAddr, true);
+              if (outLen > 0) this.#nativeWasmSyncRange(proc, guestMem, a3, outLen, false);
+            }
+          }
+        }
+        return true;
+      }
       case 211: case 212: { // sendmsg / recvmsg (Linux 64-bit msghdr = 56 bytes, iovec = 16 bytes)
         const mhAddr = Number(a1) >>> 0;
         if (!mhAddr) return true;
@@ -729,14 +798,25 @@ export class Vmia {
       case 63: case 67: // read / pread64
         if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, retVal, false);
         return true;
-      case 34: case 35: case 48: // mkdirat / unlinkat / faccessat
+      case 34: case 35: case 48: case 53: case 54: // mkdirat / unlinkat / faccessat / fchmodat / fchownat
         if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
         return true;
+      case 36: // symlinkat(target, newdirfd, linkpath)
+        if (toKernel) {
+          this.#nativeWasmSyncCstr(proc, guestMem, a0);
+          this.#nativeWasmSyncCstr(proc, guestMem, a2);
+        }
+        return true;
+      case 37: // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
       case 38: // renameat
         if (toKernel) {
           this.#nativeWasmSyncCstr(proc, guestMem, a1);
           this.#nativeWasmSyncCstr(proc, guestMem, a3);
         }
+        return true;
+      case 78: // readlinkat(dirfd, pathname, buf, bufsiz)
+        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
+        else if (retVal > 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, retVal, false);
         return true;
       case 49: // chdir
         if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a0);

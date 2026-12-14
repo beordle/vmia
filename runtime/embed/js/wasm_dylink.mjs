@@ -55,8 +55,7 @@ export function parseDylinkSection(mod) {
         off += len;
       }
     }
-    if (end <= off) off = end;
-    else off = end;
+    off = end;
   }
   return info;
 }
@@ -544,6 +543,9 @@ export class WasmDylinkContext {
       childSp = childMainInst.exports.__stack_pointer instanceof WebAssembly.Global
         ? childMainInst.exports.__stack_pointer
         : new WebAssembly.Global({value: 'i32', mutable: true}, this.stackPointer ? this.stackPointer.value : 0);
+      if (this.stackPointer && childSp === childMainInst.exports.__stack_pointer) {
+        try { childSp.value = this.stackPointer.value; } catch {}
+      }
       child.memory = childMem;
       child.table = childTable;
       child.stackPointer = childSp;
