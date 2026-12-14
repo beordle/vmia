@@ -33,6 +33,11 @@ GitHub Releases 加一行安装脚本（主渠道）；npm 只发 WebAssembly SD
   （`verify_archive.py --inspect-only`）。两个安装脚本在各自的 runner 上对发布目录装一次。
 - **发布在 GitHub 托管的 runner 上。** `publish-github` 不检出仓库，不运行仓库的代码，唯一的凭据是
   `contents: write` 的 `GITHUB_TOKEN`。原先单独的 `vmia-publish` 自托管机器不再需要（第 4 节说权衡）。
+- **用户装到的东西跟着版本标签走，不跟 main。** 一个 `vX.Y.Z` 标签发 GitHub Release（latest），镜像到
+  wisp.me/downloads（开了 `VMIA_WISP_MIRROR` 时），再从同一个标签构建、部署 play.wisp.me 的页面和它给出的
+  两个安装脚本（`site.yml`，第 4.3 节）。main 的 push 不部署公开站点。每晚另有一个 prerelease `nightly`
+  （第 4.2 节）：main 上 suites 通过了的那个提交，永远不是 latest，默认安装拿不到，`--version nightly` 才装它。
+  Release 的说明取自 `CHANGELOG.md` 里这个标签的一节，没有就不发（第 5.1 节）。
 - **安装脚本由浏览器页面的站点提供，从 wisp.me 下载镜像取，GitHub Releases 兜底。** `build_web.sh` 把仓库根的 `install.sh`、
   `install.ps1` 复制进页面目录；`embed/web/cloudflare/site.mjs` 和 `serve.mjs` 把 `.sh`、`.ps1` 当
   `text/plain` 给出。它们也作为 Release 的附件上传。
@@ -147,7 +152,7 @@ PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发
   `build_macos_rosetta.sh`，只编译不运行，抓 zig 交叉构建看不到的、只有 Xcode 的编译器和 SDK 才报的错。它在
   GitHub 托管的 runner 上，所以 pull request（包括 fork 的）也跑；它不碰自托管 runner。
 - **谁能触发**：构建作业在自托管 runner 上，条件与其他自托管作业相同（维护者在 main 上的 push、main 上的手动
-  运行、新建的版本标签；守卫 `guard.sh` 也只放这些）。托管作业依赖它，所以也只在这些事件上跑；pull request
+  运行、新建的版本标签，`release.yml` 另有 main 上的定时 nightly；守卫 `guard.sh` 也只放这些）。托管作业依赖它，所以也只在这些事件上跑；pull request
   （包括 fork 来的）既不会到自托管 runner，也不会得到这个作业。
 - **它不是什么**：GitHub 的 runner 是一台虚拟机，镜像是 GitHub 配好的，不是用户自己的 Mac：浏览器下载的隔离
   属性和 Gatekeeper、别的 macOS 版本、没装 Rosetta 的机器，它都不检查（装了 Rosetta 以后，没装时的提示
@@ -160,7 +165,7 @@ PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发
 1. 认出机器：`uname -s`/`uname -m`（macOS 不论 Apple Silicon 还是 Intel 都装 `macos-arm64`，里面的 vmia 是通用的；
    下一步提示里的 guest 架构按机器选，Rosetta 里的 shell 由 `sysctl.proc_translated` 认出是 Apple Silicon），
    `PROCESSOR_ARCHITEW6432`/`PROCESSOR_ARCHITECTURE`。`--target`/`-Target` 可以指定。
-2. 选版本：`--version TAG`，否则读 `https://github.com/REPO/releases/latest` 的重定向
+2. 选版本：`--version TAG`（或 `nightly`，第 4.2 节），否则读 `https://github.com/REPO/releases/latest` 的重定向
    （`.../releases/tag/TAG`；curl 的 `%{redirect_url}`，wget 的 `Location` 头，PowerShell 的
    `HttpWebRequest` 不跟随重定向）。不用 GitHub API：未认证时每个地址每小时 60 次，共用出口的用户会撞上；
    也不解析 JSON。`/releases/latest` 跳过 prerelease，所以 `publish-github` 把每个 Release 发成 latest
@@ -168,7 +173,11 @@ PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发
 3. 下载 `SHA256SUMS.txt` 和归档，只走 https（curl `--proto =https`，wget `--https-only`）：先从 wisp.me 的
    下载镜像（`https://wisp.me/downloads/TAG/`，`publish-wisp` 在 GitHub Release 之后填它），取不到再从
    GitHub Release。两个文件取自同一处。归档必须与清单里唯一的那一行相符，否则什么也不装，退出 1；不相符
-   不会去试下一处。
+   不会去试下一处。镜像没有这个版本，或只有一部分（上传中断：`publish.sh` 先传归档、最后传
+   `SHA256SUMS.txt`，所以有清单就有全部归档；清单在而归档不在也照样跳过），就从 GitHub 取，同样按那里的
+   `SHA256SUMS.txt` 校验（`tests/release/installer.sh` 用假的 curl 查：镜像只有清单时从 GitHub 装上）。
+   `nightly` 不走镜像：镜像的对象写一次就不再变（`--if-none-match`、`immutable`），而 nightly 每晚都变，
+   所以只从 `https://github.com/REPO/releases/download/nightly/` 取。
 4. 装：`install.sh` 解到 `PREFIX/lib/vmia`（默认 `~/.local`），`PREFIX/bin/vmia` 是指向它的链接；
    `install.ps1` 解到 `%LOCALAPPDATA%\Programs\vmia`（`-InstallDir`），ARM64 的 `vmia-arm64.exe` 改名为
    `vmia.exe`，加进用户的 PATH（`-NoPath` 不加）。都不用 root 或管理员。先放到旁边再改名，替换旧的安装。
@@ -214,24 +223,33 @@ PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发
 
 ## 4. 发布工作流与 runner 的权衡
 
-`release.yml` 在 `v*` 标签（和 main 上的手动 dry run）上运行：
+`release.yml` 有三个渠道：`v*` 标签（发布）、每晚的定时（nightly，也可以在 main 上手动运行并勾 `nightly`）、
+main 上的手动 dry run（停在工作流工件）：
 
 ```
-check-hosts ─┬─ preflight (release-preflight.yml, full)
+plan (ubuntu-latest, actions: read)：渠道、说明（CHANGELOG.md）、nightly 时 main 的 suites 是否通过
+check-hosts ─┬─ preflight (release-preflight.yml, full；nightly 不跑)
              ├─ build-wasm (wasm-sdk.yml)
              ├─ build ─┬─ verify-linux
              │         ├─ verify-windows
              │         └─ verify-macos (macos-15/26, -intel, contents: read) ← 也要 stage-macos-check
              └─ stage-macos-check
-bundle (Linux, 生成 SHA256SUMS.txt) ← preflight、build-wasm 和三个 verify
-publish-github (ubuntu-latest, contents: write) ← bundle，只在标签上
-publish-wisp (vmia-publish, 可选镜像) ← publish-github
+bundle (Linux, 生成 SHA256SUMS.txt) ← preflight（nightly 时允许跳过）、build-wasm 和三个 verify
+标签：  publish-github (ubuntu-latest, contents: write, --latest)
+          ├─ publish-wisp (ubuntu-latest, R2 密钥, VMIA_WISP_MIRROR=true 时)
+          └─ site (site.yml：Linux runner 构建页面 → ubuntu-latest 部署 play.wisp.me)
+nightly：publish-nightly (ubuntu-latest, contents: write, --prerelease --latest=false)
 ```
 
-- **runner 守卫不用改。** `guard.sh` 和 `guard.ps1` 已允许 `release` 工作流在新建的版本标签和 main 的手动
-  运行上使用项目 runner；被调用的 `release-preflight.yml`、`wasm-sdk.yml` 以调用者的工作流身份运行。
-  `publish-github` 在 GitHub 托管的 runner 上，守卫管不到它，也不需要管：它不检出，不运行仓库里的代码，
-  只下载 bundle 工件、`sha256sum --check`、`gh release create`。
+- **runner 守卫。** `guard.sh` 和 `guard.ps1` 允许 `release` 工作流在新建的版本标签、main 的手动运行和 main
+  上的定时运行（`schedule`，nightly）上使用项目 runner，`guard.sh` 另允许 main 上手动运行的 `site`；被调用的
+  `release-preflight.yml`、`wasm-sdk.yml`、`site.yml` 以调用者的工作流身份运行（标签上的 `site.yml` 是
+  `release.yml@refs/tags/vX.Y.Z`，单独的 `site` 在标签上被拒）。定时运行的事件里可能没有 `repository`，这时
+  守卫用 runner 的 `GITHUB_REPOSITORY_ID`；别的事件仍必须带。`tests/release/runner_policy.py`（检查 A）用
+  合成的事件查这些。改了守卫，runner 上装的那份要由管理员重新装（`.github/runner/README.md`）。
+  `publish-github`、`publish-nightly`、`publish-wisp` 和 `site.yml` 的 `deploy` 在 GitHub 托管的 runner 上，
+  守卫管不到它们，也不需要管：每个都是一台只为它开的虚拟机，`publish-github`、`publish-nightly` 不检出、
+  不运行仓库里的代码，只下载 bundle 工件、`sha256sum --check`、`gh release create`。
 - **Windows runner 成了发布的必要条件**：`check-hosts` 在 `VMIA_WINDOWS_RUNNER` 不为 true 时失败，与以前
   对 Mac runner 的要求同类。macOS 的 preflight 只在 `VMIA_MACOS_RUNNER=true` 时跑（以前 `full` 时强制）。
 - **权衡。** 以前写权限令牌在一台单独的、只带 `vmia-publish` 标签的自托管干净虚拟机上，好处是令牌不碰
@@ -239,12 +257,82 @@ publish-wisp (vmia-publish, 可选镜像) ← publish-github
   发布作业在 GitHub 托管的一次性虚拟机上：同样不碰共享主机（令牌只在那台用完即毁的机器上），不需要额外
   机器；代价是信任 GitHub 托管镜像里的 `gh` 和
   `sha256sum`。验证过的字节由 artifact 传过去，发布前再按 `SHA256SUMS.txt` 校验一次。npm 发布本来就这样做
-  （`npm-publish.yml`，OIDC 也只能在托管 runner 上）。可选的 wisp.me 镜像仍在 `vmia-publish` 上，因为它需要
-  R2 的密钥；不开它就不需要那台机器。
+  （`npm-publish.yml`，OIDC 也只能在托管 runner 上）。wisp.me 镜像以前仍在 `vmia-publish` 上（第 4.1 节），
+  现在也搬到托管 runner，`vmia-publish` 这个标签不再有任何作业用。
 - **仓库已公开**（`beordle/vmia`，2026-12）：自托管作业的条件和守卫不再要求仓库是私有的，仍只收维护者在
   main 上的 push、main 上的手动运行和新建的版本标签；fork 来的 pull request 到不了项目的 runner
   （`.github/runner/README.md` "In a public repository"）。所有人的 pull request 由 GitHub 托管 runner 上的
   `ci.yml` 检查，公开仓库的托管分钟不收费。本节的结构不变。
+
+### 4.1 wisp.me 下载镜像
+
+查过（2026-12-14）：上传镜像的只有 `release.yml` 的 `publish-wisp`，它调
+`runtime/embed/web/cloudflare/downloads/publish.sh`：用 R2 的 S3 接口（`aws s3api put-object
+--if-none-match '*'`，桶 `vmia-downloads`）逐个上传归档，每个从 `https://wisp.me/downloads/TAG/FILE` 读回
+逐字节比较，最后才传 `SHA256SUMS.txt`；`deploy.sh`、`sync_r2.py` 只管页面的桶 `vmia-web`，不碰镜像。它只在
+仓库变量 `VMIA_RELEASE_RUNNER` 和 `VMIA_WISP_MIRROR` 都为 true 时运行，而且要一台带 `vmia-publish` 标签的
+自托管机器，而第 0 节已说那台机器不再需要。那天镜像上有 `v0.1.0-alpha.2` 到 `alpha.4`，GitHub 上这个仓库
+没有任何 Release、也没有 `v*` 标签（只有 `npm/v*`）。两边对不上：这时不加 `--version` 的安装读
+`/releases/latest` 找不到版本而失败，`--version v0.1.0-alpha.4` 从镜像装上。镜像上那几个版本是怎样传上去的，
+这里查不到（仓库的 Actions 变量和运行记录在本机不可读）。
+
+现在：`publish-wisp` 在 GitHub 托管的 `ubuntu-latest` 上运行（自带 AWS CLI 2，作业先打印它的版本；
+`--if-none-match` 要 2.22 以后），只检出 `publish.sh`，R2 密钥只给这个作业；条件只剩 `VMIA_WISP_MIRROR ==
+'true'` 和版本标签。密钥和变量的名字不变：变量 `WISP_R2_ACCOUNT_ID`，secret `WISP_R2_ACCESS_KEY_ID`、
+`WISP_R2_SECRET_ACCESS_KEY`（`RELEASE_SUPPORT.md`）。镜像只收版本标签（`publish.sh` 拒绝不以 `v` 和数字
+开头的），nightly 不上镜像。
+
+镜像可靠不可靠，安装脚本都对：镜像没有、只有一部分、或不可达，都从 GitHub Release 取，按那里的清单校验
+（第 3 节）。镜像和 GitHub 的清单出自同一个 bundle；脚本只核对取自同一处的清单，所以镜像本身被换掉时
+校验挡不住，这一点和以前一样（信任落在 wisp.me 和 github.com 上）。
+
+### 4.2 nightly prerelease
+
+`release.yml` 的 `schedule`（每天 02:41 UTC），或 main 上手动运行并勾上 `nightly`：
+
+- **只发 suites 通过了的提交。** `plan` 用只读令牌（`actions: read`）查 `runtime.yml` 在这个提交
+  （`GITHUB_SHA`，定时运行时是 main 的最新提交）上、由 push 到 main 或在 main 上手动运行的那次是否
+  `success`。还在跑、失败、没跑过，都不发，作业摘要里说原因，运行本身是绿的。合并队列上的运行（只跑
+  Linux 和 Windows）不算。`nightly` 标签已经在这个提交上时，定时运行也不发（手动运行照发）。
+- **和发布同样构建、同样验证**：版本标签是 `nightly`（`vmia --version` 是 `vmia nightly (COMMIT)`，Quick
+  Start 的链接指向提交），`build`、三个 `verify`、`build-wasm` 照跑；`preflight` 不跑：同一个提交 push 到
+  main 时 `release-preflight.yml` 已跑过（非 full），`bundle` 只在这一种情况下接受它被跳过。
+- **发布**（`publish-nightly`，托管 runner，`contents: write`）：再校验一次 `SHA256SUMS.txt` 和归档里的
+  `BUILD-INFO`，删掉旧的 `nightly` Release（不删标签），用 API 把标签 `nightly` 移到这个提交（没有就建），
+  再 `gh release create nightly --prerelease --latest=false`，附件同正式发布。说明是这个提交的
+  `CHANGELOG.md` 的 `[Unreleased]` 一节，前面一句说它是哪个提交、怎样装。删和建之间几秒内
+  `--version nightly` 取不到，脚本说取不到并退出 1。
+- **默认安装拿不到它。** GitHub 的 `/releases/latest` 是"最新的、不是 prerelease 也不是 draft 的 Release"
+  （GitHub REST 文档 "Get the latest release"），nightly 是 prerelease 且 `--latest=false`，所以不加
+  `--version` 的安装只会拿到正式版本。`install.sh --version nightly`、`install.ps1 -Version nightly` 只从
+  GitHub 取（第 3 节）；`tests/release/installer.sh` 查它不问镜像、不问 `/releases/latest`。
+- **谁触发**：定时运行的 `github.actor`、`triggering_actor` 是最后改了这个 cron 的人；工作流和守卫都要求是
+  维护者，所以 cron 那一行由维护者的提交改。仓库规则若保护所有标签，要让 GitHub Actions 能更新 `nightly`
+  （或只保护 `v*`），否则 `publish-nightly` 移不动标签而失败。
+
+### 4.3 页面与安装脚本跟着标签部署
+
+play.wisp.me 的页面和它给出的 `install.sh`、`install.ps1`（`build_web.sh` 从仓库根复制）以前由运营者从某个
+检出手动部署（39-terminals.md 第 6.3 节），所以站点上的安装脚本可能比 Release 新或旧。现在由
+`.github/workflows/site.yml` 部署，只从版本标签：
+
+- `release.yml` 的 `site` 作业在 `publish-github` 之后调用它（`with: tag`，`secrets: inherit`）；main 上的
+  手动运行（`workflow_dispatch`，输入 `tag`）把一个已发布的标签再部署一次（重新部署，或退回旧版本；不是
+  GitHub latest 时给一条警告）。main 的 push、nightly、dry run 都不部署。
+- `build`（项目的 Linux runner，没有凭据）：查标签的形式，检出这个标签，确认它在 main 的历史上，取
+  Alpine 3.21.3（核对 SHA-256），`EXTRA_CFLAGS` 给 `vmia.wasm` 打上标签和提交（同 `release_artifact.sh`），
+  `build_web.sh --wisp wss://proxy.wisp.me/ --wisp-ticket /ticket --repo https://github.com/beordle/vmia`，
+  确认目录里的两个安装脚本就是标签里的，上传工件 `site-TAG`（以点开头的 `.build` 不上传）。
+- `deploy`（`ubuntu-latest`，环境 `play.wisp.me`，同一时间只有一个）：确认这个标签有已发布的、不是 draft
+  也不是 prerelease 的 Release；没有凭据时说缺什么并失败；只检出标签的 `runtime/embed/web/cloudflare` 和
+  `runtime/embed/wisp`，`deploy.sh WEB play.wisp.me snap.wisp.me`；最后从 `https://play.wisp.me/` 读回两个
+  安装脚本，与构建的逐字节比较（等新 Worker 生效，最多约两分钟）。
+- 凭据：新的 Actions secret `WISP_CLOUDFLARE_API_TOKEN`（Cloudflare API token：Workers 脚本、R2、wisp.me
+  的 Workers 路由和自定义域名，即 wrangler 部署 `wrangler.jsonc` 要的权限），放在仓库或环境 `play.wisp.me`
+  里；账户 ID 用已有的变量 `WISP_R2_ACCOUNT_ID`（镜像和页面在同一个 Cloudflare 账户上）。以前没有任何工作流
+  用 Cloudflare 的 API token，这个名字是新的，要所有者建。
+- Wisp 中继（`runtime/embed/wisp/cloudflare/deploy.sh`）和下载镜像的 Worker
+  （`downloads/wrangler.jsonc`）不在其中，仍由所有者手动部署：它们不随版本变。
 
 ## 5. npm 与版本
 
@@ -254,6 +342,25 @@ publish-wisp (vmia-publish, 可选镜像) ← publish-github
   `npm-publish.yml` 要求同一提交上已有原生的 `vX.Y.Z-alpha.N` 标签：npm 上的 SDK 总是某个 GitHub Release
   的 WebAssembly 构建。发到 `alpha` dist-tag，经 OIDC 可信发布，要求 npm 11.5.1 以上。
 - 所有者要在 npmjs.com 上做的事列在 `RELEASE_SUPPORT.md`。
+
+### 5.1 CHANGELOG.md 与怎样发一个版本
+
+仓库根的 `CHANGELOG.md` 照 Keep a Changelog 写，只写用户看得到的变化。`[Unreleased]` 一节随改动更新；
+`runtime/tools/changelog.py VERSION` 打印一个版本的一节（`v0.1.0-alpha.5` 找 `## [0.1.0-alpha.5]`，带 `v`
+的标题也认；`Unreleased` 找 `## [Unreleased]`），没有这一节或它是空的就退出 1。`release.yml` 的 `plan` 对
+标签运行它，失败则整个发布不开始；nightly 用 `[Unreleased]`，空的时说 "Nothing listed under Unreleased."。
+`tests/release/test_changelog.py`（检查 A）用合成的文件查它，并查仓库的文件有 `[Unreleased]`。
+
+发一个版本（维护者 beordle，在 main 的 suites 绿了以后，Alpha 期间不定期）：
+
+1. 照 `RELEASE_SUPPORT.md` "Before tagging a release" 查 runner 和 preflight；可以先在 main 上手动跑一次
+   `release.yml`（dry run，`tag` 填要发的版本）。
+2. 经合并队列合进一个提交：把 `## [Unreleased]` 改成 `## [X.Y.Z-PRE] - YYYY-MM-DD`，上面再放一个空的
+   `## [Unreleased]`，文件末尾的链接相应加一行。
+3. 在 main 上这个提交打标签并推送：`git tag vX.Y.Z-PRE <commit> && git push origin vX.Y.Z-PRE`。
+4. `release.yml` 跑完：Release（latest）、镜像（开了时）、play.wisp.me。某一步失败时：`publish-github`
+   之前失败，修了以后用新的标签；`publish-wisp` 可以单独重跑（已传的对象核对相同即过）；`site` 可以重跑，
+   或在 main 上手动运行 `site.yml` 并填这个标签。
 
 ## 6. 运行过什么，没运行过什么
 
@@ -287,6 +394,14 @@ publish-wisp (vmia-publish, 可选镜像) ← publish-github
   PowerShell）；第一次运行是 release 工作流的 `verify-windows`。`& { param(...) } @args` 靠 `@args`
   把具名参数（`-From`、`-Yes`）传进块里，这一点也要在那里第一次被看到。
 - `release.yml` 的新结构、`npm-publish.yml` 的版本检查没有在 GitHub Actions 上运行过。
+- 渠道（第 4.1–4.3 节，2026-12-14）也只写了：`release.yml` 的 `plan`、`publish-nightly`、托管 runner 上的
+  `publish-wisp`、`site.yml` 都没有在 GitHub Actions 上运行过，只过了 YAML 解析和 actionlint 1.7.12。没有验证
+  的：定时运行的事件里有没有 `repository`、它的 `actor` 是不是维护者（守卫两种都接）；`runtime.yml` 运行的
+  查询（`head_sha`、`branch=main`）在真实的数据上是否给出预期；`GITHUB_TOKEN` 能否移动 `nightly` 标签（取决于
+  仓库规则）；`ubuntu-latest` 上 AWS CLI 的版本；新 token 的权限是否够 `deploy.sh`；读回安装脚本时 Worker
+  多久生效。`changelog.py`、守卫（`runner_policy.py`）和 `install.sh` 的 nightly、镜像不全时的退路
+  （`installer.sh`，对一个桩的发布目录）在本机跑过；`install.ps1` 的 `-Version nightly` 没有在 PowerShell 里
+  运行过。
 - `macos-cross`、`verify-macos`（第 2.4 节）只写了：工作流过了 `check_workflows.sh` 的解析，两个构建命令
   （`release_artifact.sh macos-arm64`、`macos_fixtures.sh`）在本机跑过，托管的 macOS 作业要在 GitHub 上第一次
   运行才算数。
