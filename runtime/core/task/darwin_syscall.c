@@ -4372,10 +4372,14 @@ out:
 int kernel_darwin_ingest_mach(KernelTask *task, const DarwinHost *darwin,
                               uint32_t name, uintptr_t receiver, const void *raw, uint32_t capacity) {
     DarwinPort *port = kernel_darwin_receive_port(&task->process->darwin, name);
-    if (!port || port->receiver != receiver || port->message_count >= port->queue_limit) return 0;
+    if (!port || port->receiver != receiver) return 0;
     DarwinMachHeader header;
     if (capacity < sizeof(header)) return 0;
     memcpy(&header, raw, sizeof(header));
+    // XNU ipc_mqueue_send semantics: send-once replies (e.g. libxpc async replies to
+    // MPO_QLIMIT=0 reply ports) always bypass queue_limit.
+    int bypass_qlimit = (((header.bits >> 8) & 255u) == MACH_MOVE_SEND_ONCE);
+    if (!bypass_qlimit && port->message_count >= port->queue_limit) return 0;
     unsigned rdisp = header.bits & 255u;
     if (header.size < sizeof(header) || header.size > capacity || header.size > MACH_MESSAGE_MAX) return 0;
     if (header.remote_port && rdisp != MACH_MOVE_SEND && rdisp != MACH_MOVE_SEND_ONCE) return 0;
