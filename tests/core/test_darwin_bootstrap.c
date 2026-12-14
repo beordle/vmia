@@ -51,6 +51,12 @@ int main(void) {
     req.handle[1] = req.handle[2] = 0;
     CHECK(!darwin_bootstrap_request(&req, sizeof(req), BOOTSTRAP, &name, &user));
     req.type[1] = 7;
+    CHECK(darwin_bootstrap_request(&req, sizeof(req), BOOTSTRAP, &name, &user));
+    CHECK_EQ(user, 0);
+    req.handle[1] = 501;
+    CHECK(!darwin_bootstrap_request(&req, sizeof(req), BOOTSTRAP, &name, &user));
+    req.handle[1] = 0;
+    req.type[1] = 9;
     CHECK(!darwin_bootstrap_request(&req, sizeof(req), BOOTSTRAP, &name, &user));
     req.type[1] = 1;
     req.header.bits |= 0x80000000u;

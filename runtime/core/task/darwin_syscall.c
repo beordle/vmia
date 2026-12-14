@@ -6094,6 +6094,14 @@ static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin, uint
     int status = DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
     if (darwin_external_service_allowed(task) && darwin->service_lookup && darwin->service_release)
         status = darwin->service_lookup(name, user, &endpoint, &service_flags);
+    // An XPC-domain lookup (0x40000324) expects an XPC connection-capable service;
+    // returning a legacy non-connection Mach port (e.g. com.apple.fonts) hangs libxpc.
+    if (!status && request.id == DARWIN_BOOTSTRAP_XPC_LOOKUP &&
+        !(service_flags & DARWIN_SERVICE_FLAG_CONNECTIONS)) {
+        darwin->service_release(endpoint);
+        endpoint = 0;
+        status = DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
+    }
     if (status) return darwin_bootstrap_error(task, darwin, address, reply, capacity, options, status);
     DarwinPort *port = darwin_import_service(state, darwin, service_flags, endpoint);
     if (!port) return DARWIN_KERN_NO_SPACE;

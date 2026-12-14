@@ -97,7 +97,13 @@ int darwin_bootstrap_request(const void *message, size_t size, uint32_t bootstra
     if (pos != xpc_size || !have_name || !have_type) return 0;
     if (xpc_lookup) {
         if (!have_handle || !have_lookup) return 0;
-        if (domain != (handle ? 2u : 1u)) return 0;
+        // System domain (type=1, handle=0), per-user domain (type=2, handle=uid),
+        // and current session domain (type=7, handle=0) used by NSXPCConnection / libxpc.
+        if (handle) {
+            if (domain != 2u) return 0;
+        } else if (domain != 1u && domain != 7u) {
+            return 0;
+        }
     } else if (!have_domain || domain != 7 || handle) {
         return 0;
     }

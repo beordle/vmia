@@ -497,7 +497,8 @@ static int host_service_flags_for(const char *name, uint32_t *flags) {
         return 1;
     }
     // CarbonCore must resolve volume IDs in the guest filesystem namespace.
-    if (!strcmp(name, "com.apple.coreservices.launchservicesd")) {
+    if (!strcmp(name, "com.apple.coreservices.launchservicesd") ||
+        !strcmp(name, "com.apple.SafariLaunchAgent")) {
         *flags = DARWIN_SERVICE_FLAG_CONNECTIONS;
         return 1;
     }
