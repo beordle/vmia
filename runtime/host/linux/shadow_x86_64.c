@@ -16,6 +16,7 @@
 #include "engine.h"
 #include "broker.h"
 #include "snapshot_lazy.h"
+#include "syscall_filter.h"
 #include "../../abi/guest_abi.h"
 #include "../../abi/x86_64/context.h"
 #include "../../arch/x86_64/shadow_abi.h"
@@ -829,7 +830,7 @@ static _Noreturn void fault(void *context, uint64_t guest_rip, X86ShadowFault ki
     // There is no guest handler to run: the process ends with the signal, as on Linux.
     int signal_number = kind == X86_SHADOW_FAULT_ILLEGAL ? SIGILL : SIGSEGV;
     signal(signal_number, SIG_DFL);
-    raise(signal_number);
+    linux_signal_self(signal_number);
     _exit(128 + signal_number);
 }
 
@@ -1112,7 +1113,9 @@ void linux_hybrid_on_fault_c(int signal, siginfo_t *info, void *context) {
     sigemptyset(&unblock);
     sigaddset(&unblock, signal);
     sigprocmask(SIG_UNBLOCK, &unblock, NULL);
-    raise(signal);
+    // Not raise(): its tkill is on neither filter, which would end the process with SIGSYS instead
+    // (host/linux/syscall_filter.h, linux_signal_self).
+    linux_signal_self(signal);
 }
 
 #ifndef SYS_SECCOMP
@@ -1138,7 +1141,7 @@ void linux_hybrid_on_sigsys_c(int signal, siginfo_t *info, void *context) {
     sigemptyset(&unblock);
     sigaddset(&unblock, SIGSYS);
     sigprocmask(SIG_UNBLOCK, &unblock, NULL);
-    raise(SIGSYS);
+    linux_signal_self(SIGSYS);
 }
 
 // The thread's guest registers as a GuestContext for the worker, and back from it.
