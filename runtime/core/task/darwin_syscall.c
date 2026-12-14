@@ -12392,7 +12392,8 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     enum { BOOTARGS, OSTYPE, OSRELEASE, VERSION, OSVERSION, OSPRODUCTVERSION,
            OSRELEASETYPE, IOSSUPPORTVERSION,
            PAGE_SIZE, PAGE_SIZE_COMPAT, PAGE_SIZE_32, MAXPROC, HOSTNAME, HOSTID, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
-           MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, HW_TARGET, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
+           MEMSIZE, HW_NCPU, HW_AVAILCPU, HW_ACTIVECPU, HW_LOGICALCPU, HW_PHYSICALCPU,
+           HW_MODEL, HW_MACHINE, HW_TARGET, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
            PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT };
     static const int guest_mibs[][2] = {
         [OSTYPE] = {1, 1},   // CTL_KERN, KERN_OSTYPE
@@ -12414,6 +12415,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [MEMPATH] = {6, 0x10000}, // VMIA's number for the dynamically assigned hw.mempath
         [MEMSIZE] = {6, 24},  // CTL_HW, HW_MEMSIZE
         [HW_NCPU] = {6, 3},   // CTL_HW, HW_NCPU
+        [HW_AVAILCPU] = {6, 25}, // CTL_HW, HW_AVAILCPU
         [HW_MODEL] = {6, 2},  // CTL_HW, HW_MODEL
         [HW_MACHINE] = {6, 1}, // CTL_HW, HW_MACHINE
         [HW_TARGET] = {6, 26}, // CTL_HW, HW_TARGET
@@ -12431,6 +12433,10 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [MEMPATH] = "hw.mempath",
         [MEMSIZE] = "hw.memsize",
         [HW_NCPU] = "hw.ncpu",
+        [HW_AVAILCPU] = "hw.availcpu",
+        [HW_ACTIVECPU] = "hw.activecpu",
+        [HW_LOGICALCPU] = "hw.logicalcpu",
+        [HW_PHYSICALCPU] = "hw.physicalcpu",
         [HW_MODEL] = "hw.model",
         [HW_MACHINE] = "hw.machine",
         [HW_TARGET] = "hw.target",
@@ -13343,6 +13349,17 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
                 }
             }
             default: return -LINUX_ENOPROTOOPT;
+            }
+        } else if (level == 6) { // IPPROTO_TCP: Darwin -> Linux option numbers
+            switch (opt) {
+            case 0x01: opt = 1; break;  // TCP_NODELAY
+            case 0x02: opt = 2; break;  // TCP_MAXSEG
+            case 0x04: opt = 3; break;  // TCP_NOPUSH -> TCP_CORK
+            case 0x10: opt = 4; break;  // TCP_KEEPALIVE -> TCP_KEEPIDLE
+            case 0x20: opt = 18; break; // TCP_CONNECTIONTIMEOUT -> TCP_USER_TIMEOUT
+            case 0x101: opt = 5; break; // TCP_KEEPINTVL
+            case 0x102: opt = 6; break; // TCP_KEEPCNT
+            default: break;
             }
         }
         call.number = number == 105 ? 208 : 209;

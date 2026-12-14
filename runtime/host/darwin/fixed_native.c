@@ -96,7 +96,7 @@ enum {
     FN_DARWIN_WINDOW_TAIL_BITS = 30, // ARM64 commpage nesting region
     FN_TRANSLATED_STACK_SIZE = 8 << 20,
     FN_DISPATCH_STACK_SIZE = 1 << 18,
-    FN_SIGNAL_STACK_SIZE = 1 << 16,
+    FN_SIGNAL_STACK_SIZE = 1 << 18,
 };
 
 
