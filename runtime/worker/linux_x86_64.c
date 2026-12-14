@@ -1557,6 +1557,8 @@ static void install_standard_streams(WorkerProcess *self) {
         GuestFdResource stream;
         if (host_file_open(copy, NULL, &kernel_block_hooks, &stream) || guest_fd_install(&self->files, fd, stream, 0) < 0)
             fail("cannot install the standard streams");
+        // Its name below /dev/pts, when it is one of the host's pseudo-terminals.
+        kernel_devfs_give_terminal(&worker.mounts.vfs.dev, &stream);
         // The host's controlling terminal is the guest's first session's too (core/task/sys_process.h,
         // "Terminals"); the host's session and groups stay as they are.
         if (isatty(fd) && tcgetsid(fd) == getsid(0) && !worker.host_terminal)
@@ -2051,26 +2053,11 @@ static const char *linux_peer_prepare(void *opaque, KernelSnapshotSave *save, Mm
     return NULL;
 }
 
-// The Linux worker has no writable host temporary directory. A private
-// anonymous file can be streamed to the broker without opening a pathname.
-static FILE *linux_peer_stream(void) {
-    int fd = memfd_create("vmia-peer-snapshot", MFD_CLOEXEC);
-    if (fd < 0) return NULL;
-    FILE *stream = fdopen(fd, "w+b");
-    if (!stream) {
-        int error = errno;
-        close(fd);
-        errno = error;
-    }
-    return stream;
-}
-
 static void *linux_peer_checkpoint_main(void *arg) {
     WorkerProcess *self = arg;
     const PosixSnapshotPeerOps ops = {
         .after_freeze = linux_peer_after_freeze,
         .prepare = linux_peer_prepare,
-        .open_stream = linux_peer_stream,
     };
     posix_snapshot_peer_serve(&self->process, &ops, self);
     return NULL;
