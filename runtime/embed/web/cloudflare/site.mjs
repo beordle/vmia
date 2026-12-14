@@ -10,6 +10,9 @@ const TYPES = {
     wasm: 'application/wasm',
     json: 'application/json',
     txt: 'text/plain; charset=utf-8',
+    // install.sh and install.ps1 (tools/build_web.sh): shown as text in a browser, run through a pipe.
+    sh: 'text/plain; charset=utf-8',
+    ps1: 'text/plain; charset=utf-8',
 };
 
 export default {

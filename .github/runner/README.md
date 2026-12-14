@@ -38,11 +38,13 @@ include the current safeguards. Never rerun a historical workflow to bypass thes
   on Windows. Compare installed file hashes to the reviewed copies. Dispatch
   preflight on `main` and verify the hook ran on each host before project steps.
   Recheck after a runner upgrade. Install equivalent protections before enabling macOS.
-- Use a separate clean VM for publishing, with only the `vmia-publish` project label.
-  Restrict it to reviewed release tags and destroy it after the job. Install `gh`,
-  GNU coreutils and, for optional mirroring, AWS CLI and curl. Only the GitHub
-  release job needs repository write access. Only the mirror job uses R2 credentials.
-  The npm publish job keeps its separate GitHub-hosted OIDC flow.
+- No project runner holds a write credential. The GitHub release job runs on a
+  GitHub-hosted runner without a checkout, with `contents: write` as its only
+  permission; the npm publish job uses its GitHub-hosted OIDC flow the same way
+  (runtime/refactor/49-release.md, section 4). Only the optional wisp.me mirror
+  needs a separate clean VM with the `vmia-publish` label and R2 credentials:
+  restrict it to reviewed release tags, destroy it after the job, and install
+  GNU coreutils, AWS CLI and curl. Never give a build host that label.
 
 ## Before changing visibility
 

@@ -1,0 +1,12 @@
+--- !tapi-tbd
+# Link stub written for VMIA, not taken from Apple's SDK: the install name of the framework and
+# only the symbols VMIA calls (tools/macos-sdk-stubs/README.md). Check G fails when one is missing.
+tbd-version:     4
+targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+install-name:    '/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO'
+exports:
+  - targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+    symbols:         [ _CGImageDestinationAddImage,
+                       _CGImageDestinationCreateWithURL,
+                       _CGImageDestinationFinalize ]
+...

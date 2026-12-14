@@ -38,6 +38,9 @@ typedef struct {
     bool shell;
     // run, restore: `--debug help` asks for the list of debugging switches instead.
     bool debug_help;
+    // restore --yes: a snapshot from another machine's URL is restored without asking
+    // (vmia_restore_remote_host).
+    bool yes;
 
     // exec, snapshot: the one instance. stop, rm: one or more.
     RunStrings names;
@@ -71,5 +74,11 @@ extern const char vmia_usage[];
 int vmia_command_parse(int argc, char **argv, VmiaCommand *command, char *error, size_t error_size);
 
 void vmia_command_free(VmiaCommand *command);
+
+// Whether restoring `snapshot` runs a program that another machine gave (refactor/31-cli.md,
+// section 5.3): true when it is a URL (SCHEME://HOST...) whose host is not this machine's loopback
+// (localhost, 127.0.0.0/8, ::1), and then its host, cut to `size`, is in `host`. A restored program
+// runs with the caller's permissions, so vmia asks before it restores one, unless --yes.
+bool vmia_restore_remote_host(const char *snapshot, char *host, size_t size);
 
 #endif

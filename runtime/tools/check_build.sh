@@ -33,7 +33,9 @@
 #    and those the Objective-C units it cannot compile define); the iOS
 #    worker (target ios-aarch64-worker) compiles for aarch64-ios into a static
 #    library, and its files link for aarch64-macos with a caller of its interface (check_ios). Build the
-#    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64.
+#    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64. The release's
+#    macOS vmia, without Objective-C, links whole against the framework stubs
+#    (tools/build_macos_cross.sh --no-sign; refactor/49-release.md).
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
@@ -49,8 +51,9 @@
 #    (tests/vdebug/run.sh; with VMIA_TEST_ROOTFS and either, else it says it skipped); and the
 #    by-hand migration between hosts (tests/migrate/hosts.sh) freezes and restores its guests with
 #    this worker on both sides, as a Mac carries them to and from the Rosetta worker.
-#    examples/coding-agent runs checkpoint and TCP post-copy against native Python.
-#    Skipped on other machines.
+#    examples/coding-agent runs checkpoint and TCP post-copy against native Python. install.sh
+#    installs that vmia from a release directory and refuses a tampered one
+#    (tests/release/installer.sh). Skipped on other machines.
 # V  Test the external kernel CPU boundary (offline, no Linux image needed).
 #    vmia.wasm builds (tools/build_wasm.sh, zig; refactor/34-wasm.md, M2), with -Werror, and runs guest
 #    commands of VMIA_TEST_ROOTFS in Node through runtime/embed/js/ with the native answers
@@ -314,6 +317,13 @@ tests/release/*wasm_sdk*            V
 tests/release/*distribution.py      V
 tests/release/check_snapshot_refs.py V
 tests/release/verify_archive.py     L
+tests/release/installer.sh          L
+install.sh                          L
+install.ps1                         -
+tests/release/installer.ps1         -
+tests/release/macos_cross.sh        -
+runtime/tools/build_macos_cross.sh  G
+runtime/tools/rcodesign.sh          G
 runtime/tools/collect_notices.py    VH
 runtime/tools/release_notices.txt   VH
 LICENSES/*                          VH
@@ -640,6 +650,13 @@ cannot assemble $assembly"
         g_failed="$g_failed x86_64-vmia"
     fi
     check_ios "$frameworks" "$@" || g_failed="$g_failed ios-worker"
+    # The release archive's vmia (tools/build_macos_cross.sh): no Objective-C, and the frameworks
+    # linked through the .tbd stubs, so a symbol missing from one fails here. Unsigned: rcodesign
+    # is the release's (refactor/49-release.md).
+    if ! ZIG="$zig" sh "$runtime/tools/build_macos_cross.sh" "$out/G/cross" --no-sign >"$out/G/cross.log" 2>&1; then
+        sed 's/^/    /' "$out/G/cross.log" | tail -n 30
+        g_failed="$g_failed cross-vmia"
+    fi
     if [ -z "$g_failed" ]; then pass G; else fail G "Darwin link:$g_failed"; fi
 }
 
@@ -849,6 +866,24 @@ check_X() {
     fi
 }
 
+# install.sh against a release directory made of L's vmia (refactor/49-release.md): the release
+# workflow runs the same test on its own archives.
+check_installer() {
+    release=$out/L/release
+    rm -rf "$release"
+    mkdir -p "$release/vmia-linux-x86_64"
+    cp "$out/L/vmia" "$release/vmia-linux-x86_64/"
+    "$out/L/vmia" --version >"$release/vmia-linux-x86_64/BUILD-INFO"
+    line=$(cat "$release/vmia-linux-x86_64/BUILD-INFO")
+    tar -C "$release" -czf "$release/vmia-linux-x86_64.tar.gz" vmia-linux-x86_64
+    rm -r "$release/vmia-linux-x86_64"
+    (cd "$release" && sha256sum vmia-linux-x86_64.tar.gz >SHA256SUMS.txt)
+    version=${line#vmia }
+    version=${version%% *}
+    commit=${line##*(}
+    sh "$runtime/../tests/release/installer.sh" "$release" "$version" "${commit%)}"
+}
+
 check_L() {
     if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
         skip L "needs an x86-64 Linux host"
@@ -876,6 +911,9 @@ check_L() {
                  >"$out/L.managed.log" 2>&1; then
             tail -n 40 "$out/L.managed.log"
             fail L "managed snapshot handoff"
+        elif ! check_installer >"$out/L.installer.log" 2>&1; then
+            tail -n 20 "$out/L.installer.log"
+            fail L "the one-line installer, install.sh (tests/release/installer.sh)"
         elif [ -z "${VMIA_TEST_ROOTFS:-}" ]; then
             echo "    vdebug: skipped (no VMIA_TEST_ROOTFS)"
             pass L

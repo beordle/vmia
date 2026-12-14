@@ -173,7 +173,9 @@ jobs:
       (github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && inputs.full)) &&
       !inputs.live_handoff && !inputs.handoff_soak && !inputs.node_return_soak &&
-      (inputs.full || vars.VMIA_MACOS_RUNNER == 'true')
+      vars.VMIA_MACOS_RUNNER == 'true'
+    # The release no longer waits for a Mac: its macOS archive is cross-built on Linux and
+    # compiled only (runtime/refactor/49-release.md). With the runner registered, this still runs.
     name: Release baseline (macOS ARM64)
     runs-on: [self-hosted, macOS, ARM64, vmia]
     timeout-minutes: 65

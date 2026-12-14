@@ -1,5 +1,8 @@
 name: release
 
+# Every archive is built on the Linux project runner; Linux x86-64 is verified there and Windows x64
+# on the Windows project runner; the GitHub Release is published from a GitHub-hosted runner that
+# checks out nothing and holds no credential but GITHUB_TOKEN (runtime/refactor/49-release.md).
 on:
   push:
     tags:
@@ -46,15 +49,10 @@ jobs:
             echo "::error::Invalid dry-run label"
             exit 1
           fi
-      - name: Require an isolated publisher for a real release
-        if: github.event_name == 'push' && vars.VMIA_RELEASE_RUNNER != 'true'
+      - name: Require the Windows x64 runner
+        if: vars.VMIA_WINDOWS_RUNNER != 'true'
         run: |
-          echo "::error::Provision a dedicated vmia-publish runner before releasing."
-          exit 1
-      - name: Require the Apple Silicon release host
-        if: vars.VMIA_MACOS_RUNNER != 'true'
-        run: |
-          echo "::error::Register the vmia macOS ARM64 runner and set VMIA_MACOS_RUNNER=true before a full release."
+          echo "::error::Register the vmia Windows x64 runner and set VMIA_WINDOWS_RUNNER=true: the release verifies the Windows archive there."
           exit 1
 
   preflight:
@@ -69,9 +67,12 @@ jobs:
     with:
       version: ${{ github.event_name == 'push' && github.ref_name || inputs.tag || 'dev' }}
 
-  build-linux-cross:
+  # Linux x86-64 and AArch64, Windows x64 and ARM64, and macOS arm64 cross-built with zig and
+  # signed with rcodesign. macOS x86-64 (Rosetta) is not built: zig cannot link its assembly.
+  build:
     needs: check-hosts
     runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,55 +80,37 @@ jobs:
       - uses: ./.github/actions/setup-moon-zig
         with:
           node: 'false'
-      - name: Build Linux and Windows archives
+      - name: Build the native archives
         run: |
-          for target in linux-x86_64 linux-aarch64 windows-x86_64 windows-aarch64; do
+          for target in linux-x86_64 linux-aarch64 windows-x86_64 windows-aarch64 macos-arm64; do
             sh runtime/tools/release_artifact.sh "$target" "$VMIA_RELEASE_VERSION" dist/out
           done
+      - name: Stage the Windows check
+        run: |
+          kit=dist/windows-check
+          mkdir -p "$kit/tests/release" "$kit/root/usr/bin"
+          cp install.ps1 "$kit/"
+          cp tests/release/installer.ps1 "$kit/tests/release/"
+          "${ZIG:-zig}" cc -target x86_64-linux-musl -O2 -fPIE -static -pie -Wl,-z,max-page-size=4096 \
+            tests/matrix/counter.c -o "$kit/root/usr/bin/counter"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-linux-cross
+          name: release-native
           retention-days: 7
           path: dist/out/*
           if-no-files-found: error
-
-  build-macos:
-    needs: check-hosts
-    runs-on: [self-hosted, macOS, ARM64, vmia]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-moon-zig
-        with:
-          node: 'false'
-      - name: Build macOS archives
-        run: |
-          for target in macos-arm64 macos-rosetta-x86_64; do
-            sh runtime/tools/release_artifact.sh "$target" "$VMIA_RELEASE_VERSION" dist/out
-          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-macos
-          retention-days: 7
-          path: dist/out/*
+          name: windows-check
+          retention-days: 2
+          path: dist/windows-check/
           if-no-files-found: error
 
-  verify:
-    needs: [build-linux-cross, build-macos]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: Linux
-            arch: X64
-            artifact: release-linux-cross
-            targets: linux-x86_64 linux-aarch64 windows-x86_64 windows-aarch64
-          - os: macOS
-            arch: ARM64
-            artifact: release-macos
-            targets: macos-arm64 macos-rosetta-x86_64
-    runs-on: [self-hosted, '${{ matrix.os }}', '${{ matrix.arch }}', vmia]
+  # The uploaded bytes, as a user downloads them.
+  verify-linux:
+    needs: build
+    runs-on: [self-hosted, Linux, X64, vmia]
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -137,43 +120,137 @@ jobs:
           node: 'false'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ matrix.artifact }}
+          name: release-native
           path: dist/test
-      - name: Verify downloaded release archives
-        env:
-          TARGETS: ${{ matrix.targets }}
+      - name: Run Linux x86-64; check the contents of the others
         run: |
           commit=$(git rev-parse --verify HEAD)
-          for target in $TARGETS; do
+          python3 tests/release/verify_archive.py linux-x86_64 dist/test/vmia-linux-x86_64.tar.gz \
+            "$VMIA_RELEASE_VERSION" "$commit"
+          for target in linux-aarch64 windows-x86_64 windows-aarch64 macos-arm64; do
             case "$target" in windows-*) extension=zip ;; *) extension=tar.gz ;; esac
-            python3 tests/release/verify_archive.py "$target" "dist/test/vmia-$target.$extension" \
-              "$VMIA_RELEASE_VERSION" "$commit"
+            python3 tests/release/verify_archive.py --inspect-only "$target" \
+              "dist/test/vmia-$target.$extension" "$VMIA_RELEASE_VERSION" "$commit"
           done
+      - name: Install with install.sh from the release directory
+        run: |
+          (cd dist/test && sha256sum -- *.tar.gz *.zip > SHA256SUMS.txt)
+          sh tests/release/installer.sh dist/test "$VMIA_RELEASE_VERSION" "$(git rev-parse --verify HEAD)"
 
-  publish:
-    needs: [preflight, verify, build-wasm]
+  verify-windows:
+    needs: build
+    runs-on: [self-hosted, Windows, X64, vmia]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-native
+          path: ${{ runner.temp }}/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-check
+          path: ${{ runner.temp }}/check
+      - name: Run the Windows x64 archive and install it with install.ps1
+        shell: powershell
+        env:
+          COMMIT: ${{ github.sha }}
+        run: |
+          $release = Join-Path $env:RUNNER_TEMP 'release'
+          $check = Join-Path $env:RUNNER_TEMP 'check'
+          $env:VMIA_HOME = Join-Path $check 'state'
+          $unpacked = Join-Path $check 'x'
+          Expand-Archive -LiteralPath (Join-Path $release 'vmia-windows-x86_64.zip') -DestinationPath $unpacked
+          $vmia = Join-Path $unpacked 'vmia-windows-x86_64/vmia.exe'
+          $line = (& $vmia --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $line -cne "vmia $env:VMIA_RELEASE_VERSION ($env:COMMIT)") { throw "vmia --version: $line" }
+          # Session 0 cannot initialize the AppContainer desktop. Run only the
+          # fixed counter built by this workflow, never a user-supplied image or ELF.
+          $actual = & $vmia run --engine shadow --sandbox none --root (Join-Path $check 'root') /usr/bin/counter
+          if ($LASTEXITCODE -ne 0) { throw "vmia run failed ($LASTEXITCODE)" }
+          $expected = @(1..12 | ForEach-Object { "tick $_" }) + 'DONE'
+          if (($actual -join "`n") -cne ($expected -join "`n")) { throw "Unexpected counter output: $actual" }
+          Push-Location $release
+          try {
+            Get-ChildItem -File | Where-Object { $_.Name -like '*.tar.gz' -or $_.Name -like '*.zip' } | Sort-Object Name | ForEach-Object {
+              "$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
+            } | Set-Content -Encoding ascii SHA256SUMS.txt
+          } finally { Pop-Location }
+          & (Join-Path $check 'tests/release/installer.ps1') $release $env:VMIA_RELEASE_VERSION $env:COMMIT
+
+  # SHA256SUMS.txt over every verified archive, and the bundle the release publishes.
+  bundle:
+    needs: [preflight, build-wasm, verify-linux, verify-windows]
     runs-on: [self-hosted, Linux, X64, vmia]
     steps:
-      - name: Download verified archives
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: ${{ runner.temp }}/verified
           merge-multiple: true
-
-      - name: Generate SHA256SUMS.txt
+      # The installers ride along as release assets, not in SHA256SUMS.txt: the archives are what
+      # they check, and the wisp.me mirror publishes what that file lists.
+      - name: Add the installers and generate SHA256SUMS.txt
         run: |
+          cp install.sh install.ps1 "$RUNNER_TEMP/verified/"
           cd "$RUNNER_TEMP/verified"
-          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          sha256sum -- *.tar.gz *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
-
-      - name: Upload combined release artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vmia-release-${{ env.VMIA_RELEASE_VERSION }}
           retention-days: 7
           path: ${{ runner.temp }}/verified/*
           if-no-files-found: error
+
+  # A GitHub-hosted runner: a fresh VM for this job alone, no checkout, no code of the repository,
+  # and GITHUB_TOKEN with contents: write as its only credential. The token never reaches the
+  # shared project runners.
+  publish-github:
+    if: >-
+      github.repository_id == '1494010421' && github.event.repository.private == true &&
+      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      startsWith(github.ref, 'refs/tags/v')
+    needs: bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vmia-release-${{ env.VMIA_RELEASE_VERSION }}
+          path: ${{ runner.temp }}/verified
+      - name: Publish GitHub Alpha prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NOTES: |
+            VMIA Alpha.
+
+            Install: `curl -fsSL https://play.wisp.me/install.sh | sh` (Linux, macOS) or
+            `irm https://play.wisp.me/install.ps1 | iex` (Windows). The installers check each
+            archive against the attached SHA256SUMS.txt.
+
+            - Linux x86-64: run by the release workflow (ELF execution, checkpoint and restore).
+            - Windows x64: run by the release workflow on a Windows runner (a Linux ELF counter,
+              and the installer).
+            - macOS Apple Silicon: cross-compiled on Linux with zig and signed ad hoc with
+              rcodesign; compiled only, not yet run on a Mac by the project. It has no window
+              (`--gui`) and no GPU (`--gpu`).
+            - Linux AArch64 and Windows ARM64: contents and build metadata checked; not run.
+            - The WebAssembly modules and the `@vmia/runtime` package: tested in Node.js.
+            - No macOS x86-64 (Rosetta) archive in this release.
+        run: |
+          cd "$RUNNER_TEMP/verified"
+          sha256sum --check --strict SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --generate-notes \
+            --notes "$NOTES" \
+            ./*.tar.gz ./*.zip ./install.sh ./install.ps1 ./SHA256SUMS.txt
 
   publish-wisp:
     needs: publish-github
@@ -200,39 +277,3 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.WISP_R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.WISP_R2_SECRET_ACCESS_KEY }}
         run: sh runtime/embed/web/cloudflare/downloads/publish.sh "$VMIA_RELEASE_VERSION" "$RUNNER_TEMP/verified"
-
-  publish-github:
-    if: >-
-      github.repository_id == '1494010421' && github.event.repository.private == true &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
-      github.event_name == 'push' && github.event.created && !github.event.deleted &&
-      startsWith(github.ref, 'refs/tags/v') && vars.VMIA_RELEASE_RUNNER == 'true'
-    needs: publish
-    runs-on: [self-hosted, Linux, X64, vmia-publish]
-    timeout-minutes: 20
-    permissions:
-      contents: write
-    steps:
-      - name: Download verified release bundle
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: vmia-release-${{ env.VMIA_RELEASE_VERSION }}
-          path: ${{ runner.temp }}/verified
-      - name: Publish GitHub Alpha prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          NOTES: |
-            VMIA Alpha. Release archives were executed on Linux x86-64 and Apple Silicon macOS
-            with their matching Linux guests and the Shadow engine. Linux AArch64, macOS Rosetta,
-            and Windows archives are previews with contents verified. The WebAssembly preview
-            includes an npm package tested on Node.js with both runtime variants.
-
-            Verify downloads with the attached SHA256SUMS.txt. Install the downloaded SDK
-            with `npm install ./vmia-runtime.tar.gz`.
-        run: |
-          cd "$RUNNER_TEMP/verified"
-          sha256sum --check --strict SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --generate-notes \
-            --notes "$NOTES" \
-            ./*.tar.gz ./*.zip ./SHA256SUMS.txt

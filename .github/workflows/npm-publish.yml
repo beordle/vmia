@@ -25,7 +25,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: tag
-        name: Require a new SDK alpha tag on main history
+        name: Require a new SDK alpha tag on main history, on the commit of the same native release
         shell: bash
         run: |
           number='(0|[1-9][0-9]*)'
@@ -34,7 +34,15 @@ jobs:
             exit 1
           fi
           git merge-base --is-ancestor "$GITHUB_SHA" HEAD
-          echo "label=${GITHUB_REF_NAME#npm/}" >> "$GITHUB_OUTPUT"
+          label=${GITHUB_REF_NAME#npm/}
+          # One version scheme: @vmia/runtime X.Y.Z-alpha.N is the WebAssembly build of the native
+          # release vX.Y.Z-alpha.N (the GitHub Release, runtime/refactor/49-release.md), so its tag
+          # must already exist and name this commit (the checkout above fetched every tag).
+          if [[ "$(git rev-parse --verify "refs/tags/$label^{commit}")" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag the native release $label on this commit first"
+            exit 1
+          fi
+          echo "label=$label" >> "$GITHUB_OUTPUT"
 
   sdk:
     needs: version
@@ -59,6 +67,15 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-wasm
+      - name: Require npm with trusted publishing (11.5.1 or later)
+        run: |
+          node -e '
+            const [major, minor, patch] = process.argv[1].split(".").map(Number);
+            if (major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)))) {
+              console.error(`npm ${process.argv[1]} cannot publish with OIDC`);
+              process.exit(1);
+            }
+          ' "$(npm --version)"
       - name: Verify package identity and publish to the alpha channel
         env:
           LABEL: ${{ needs.version.outputs.label }}
