@@ -599,6 +599,16 @@ async function shareCase(page, name, home) {
     if (loaded.error) failed(`${name}: the link opened`, loaded.error);
     else {
       ok(`${name}: the link opened in another context (${Date.now() - opened} ms: ${loaded.text})`);
+      // The restored shell draws its prompt again with no key pressed: the page's terminal starts
+      // empty, and the terminal attached to the restored console tells the shell of its window
+      // (SIGWINCH; core/tty/pty.h, kernel_pty_console_attached).
+      try {
+        await other.waitForFunction(source => new RegExp(source, 'm').test(globalThis.vmiaScreen()), PROMPT.source,
+                                    {timeout: 30000});
+        ok(`${name}: the shared shell shows its prompt with no key pressed`);
+      } catch (error) {
+        failed(`${name}: the shared shell's prompt with no key pressed`, `${error.message}: ${JSON.stringify(await screen(other))}`);
+      }
       await expectOutput(other, `${name}: the shared shell goes on in the visitor's page`, 'echo "$V $PWD $(umask) $(tty)"',
                          'saved-42 /root 0027 /dev/pts/0');
     }
@@ -722,14 +732,24 @@ async function shellCases(browser, url, mode) {
   if (pushHidden === !url.includes('push=')) ok(`${mode}: Push Back ${pushHidden ? 'hidden without' : 'shown with'} ?push=`);
   else failed(`${mode}: Push Back`, `hidden: ${pushHidden}`);
   if (mode === 'isolated') {
-    // The banner: one sentence, what to try; no repository, as this site's site.json names none
-    // (the ticketed page's names one: below).
+    // The banner: one line of what this is, and the project's repository, build_web.sh's default
+    // (the ticketed page's site.json names another: below).
     const banner = await bannerOf(page);
-    if (banner.shown && /Run something, then Save/.test(banner.text) && !banner.link) ok('banner, no repository named: no link');
+    if (banner.shown && /^Linux in your browser tab\./.test(banner.text) && banner.link === 'https://github.com/beordle/vmia')
+      ok('banner: one line, and the repository by default');
     else failed('banner', JSON.stringify(banner));
-    // The hint names both installers.
-    const hint = await page.evaluate(() => document.getElementById('hint')?.textContent ?? '');
-    if (/curl -fsSL \S+install\.sh \| sh/.test(hint) && /irm \S+install\.ps1 \| iex/.test(hint)) ok('hint: curl and PowerShell');
+    // The hint names both installers, behind Run locally.
+    const hint = await page.evaluate(() => {
+      const element = document.getElementById('hint');
+      const before = element.hidden;
+      document.getElementById('localBtn').click();
+      const shown = !element.hidden && element.offsetHeight > 0;
+      document.getElementById('localBtn').click();
+      return {before, shown, after: element.hidden, text: element.textContent};
+    });
+    if (hint.before && hint.shown && hint.after && /curl -fsSL \S+install\.sh \| sh/.test(hint.text) &&
+        /irm \S+install\.ps1 \| iex/.test(hint.text))
+      ok('hint: curl and PowerShell, behind Run locally');
     else failed('hint', JSON.stringify(hint));
     await expectOutput(page, 'printf %.3f', "printf '%.3f\\n' 3.14159", '3.142');
     await expectOutput(page, 'tty', 'tty', '/dev/pts/0');
