@@ -25,7 +25,6 @@
 enum {
     NOMMU_X86_USER_CS = 0x33,
     NOMMU_X86_USER_SS = 0x2b,
-    NOMMU_X86_XSAVE_X87_SSE = 3,
 };
 
 static inline size_t nommu_x86_read_code(const GuestMemory *memory, uint64_t pc, unsigned char *out, size_t max) {
@@ -68,8 +67,11 @@ static inline int nommu_x86_memory_write(const GuestMemory *memory, uint64_t add
     return fault;
 }
 
-static inline void nommu_x86_save_regs(const X86CpuState *s, unsigned char xsave[576], GuestContext *regs) {
-    *regs = (GuestContext){.xsave = xsave, .xsave_size = 576, .xsave_features = NOMMU_X86_XSAVE_X87_SSE,
+// The thread's registers into `regs`, its vector registers into `xsave` (`size` bytes: 576 keeps x87
+// and SSE, X86_CPU_XSAVE_BYTES AVX too where the guest's model has it).
+static inline void nommu_x86_save_regs(const X86CpuState *s, unsigned char *xsave, size_t size, GuestContext *regs) {
+    *regs = (GuestContext){.xsave = xsave, .xsave_size = size,
+                           .xsave_features = x86_cpu_xsave_features(s->env ? s->env->cpu : NULL, size),
                            .cs = NOMMU_X86_USER_CS, .ss = NOMMU_X86_USER_SS};
     memset(xsave + 512, 0, 64);
     x86_cpu_state_save(s, regs);

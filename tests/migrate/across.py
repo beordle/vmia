@@ -10,8 +10,12 @@ them as files.
     across.py freeze  HOST RUNNER PACK DIR       writes DIR/HOST.snap and DIR/HOST.before
     across.py restore HOST RUNNER PACK DIR FROM  restores DIR/FROM.snap; checks it went on from FROM.before
 
-HOST is linux, windows or wasm; RUNNER the vmia executable, or vmia.wasm for wasm (with node on PATH
-or NODE). The guest goes on when its first tick after the restore is the one after its last before,
+HOST is linux, windows, wasm or wasm-v3; RUNNER the vmia executable, or vmia.wasm for wasm and wasm-v3
+(with node on PATH or NODE). Every guest is shown its host's default CPU baseline, no --cpu: the
+native workers' is the best named one the machine has (x86-64-v3-crypto on most), vmia.wasm's
+x86-64-v2, and wasm-v3 is vmia.wasm with --cpu x86-64-v3-crypto; vmia.wasm executes all of
+x86-64-v3-crypto, so it restores the native defaults' snapshots (refactor/34-wasm.md section 5.4).
+The guest goes on when its first tick after the restore is the one after its last before,
 it reaches tick 12 and DONE, and the restore exits 0. Prints one line per migration; exits 1 when one
 fails, with what each side printed.
 """
@@ -63,7 +67,7 @@ def freeze_native(runner, pack, home, snap):
     name = "across"
     out_path, err_path = home / "run.out", home / "run.err"
     with open(out_path, "wb") as out, open(err_path, "wb") as err:
-        guest = subprocess.Popen([runner, "run", "--name", name, "--cpu", "x86-64-v2", "--root", str(pack),
+        guest = subprocess.Popen([runner, "run", "--name", name, "--root", str(pack),
                                   "/usr/bin/counter"], stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env)
         try:
             if not wait_for(out_path, rf"^tick {FREEZE_TICK}$", guest, 60):
@@ -95,7 +99,7 @@ def ticks(text):
 
 
 def main(argv):
-    if len(argv) < 5 or argv[0] not in ("freeze", "restore") or argv[1] not in ("linux", "windows", "wasm") or \
+    if len(argv) < 5 or argv[0] not in ("freeze", "restore") or argv[1] not in ("linux", "windows", "wasm", "wasm-v3") or \
             (argv[0] == "restore") != (len(argv) == 6):
         print(__doc__.strip(), file=sys.stderr)
         return 2
@@ -107,9 +111,10 @@ def main(argv):
         home = Path(scratch)
         if command == "freeze":
             snap, before_path = directory / f"{host}.snap", directory / f"{host}.before"
-            if host == "wasm":
+            if host.startswith("wasm"):
+                cpu = ["x86-64-v3-crypto"] if host == "wasm-v3" else []
                 done = subprocess.run([node(), str(HERE / "wasm_host.mjs"), "freeze", runner, str(pack), str(snap),
-                                       str(before_path)], capture_output=True, text=True, timeout=600)
+                                       str(before_path), *cpu], capture_output=True, text=True, timeout=600)
                 if done.returncode:
                     fail("the wasm host did not freeze the guest", stdout=done.stdout, stderr=done.stderr)
             else:
@@ -119,7 +124,7 @@ def main(argv):
         origin = argv[5]
         snap = directory / f"{origin}.snap"
         before = (directory / f"{origin}.before").read_text(errors="replace")
-        if host == "wasm":
+        if host.startswith("wasm"):
             done = subprocess.run([node(), str(HERE / "wasm_host.mjs"), "restore", runner, str(pack), str(snap)],
                                   capture_output=True, text=True, timeout=600)
             status, after, errors = done.returncode, done.stdout, done.stderr

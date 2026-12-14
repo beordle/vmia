@@ -301,7 +301,8 @@ jobs:
           retention-days: 3
           overwrite: true
       # A running guest carried between hosts (tests/migrate/across.py): frozen here by the Linux
-      # vmia and by vmia.wasm, restored by each, then by the Windows vmia (windows), whose own
+      # vmia and by vmia.wasm (its default x86-64-v2, and x86-64-v3-crypto), each host with its
+      # default baseline, restored by each, then by the Windows vmia (windows), whose own
       # snapshot goes back to both (migrate-return).
       - name: Migration between Linux and WebAssembly; freeze for Windows
         run: |
@@ -309,11 +310,11 @@ jobs:
           export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
           a="$RUNNER_TEMP/across"
           sh tests/migrate/across_stage.sh "$a" --no-windows
-          for host in linux wasm; do
-            runner="$a/linux/vmia"; [ "$host" = wasm ] && runner="$a/wasm/vmia.wasm"
+          for host in linux wasm wasm-v3; do
+            runner="$a/linux/vmia"; [ "$host" = linux ] || runner="$a/wasm/vmia.wasm"
             python3 tests/migrate/across.py freeze "$host" "$runner" "$a/counter.pack" "$a/snaps"
           done
-          for from in linux wasm; do
+          for from in linux wasm wasm-v3; do
             python3 tests/migrate/across.py restore linux "$a/linux/vmia" "$a/counter.pack" "$a/snaps" "$from"
             python3 tests/migrate/across.py restore wasm "$a/wasm/vmia.wasm" "$a/counter.pack" "$a/snaps" "$from"
           done
@@ -368,7 +369,7 @@ jobs:
           $vmia = Join-Path $env:RUNNER_TEMP 'windows-stage\vmia-engine-test.exe'
           $pack = Join-Path $a 'counter.pack'
           $snaps = Join-Path $a 'snaps'
-          foreach ($from in 'linux', 'wasm') {
+          foreach ($from in 'linux', 'wasm', 'wasm-v3') {
             python tests/migrate/across.py restore windows $vmia $pack $snaps $from
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

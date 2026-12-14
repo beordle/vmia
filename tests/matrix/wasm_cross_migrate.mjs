@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Bidirectional WASM snapshot/restore verification:
-//   - wasm-self:    WASM -> WASM (monotonic /usr/bin/counter across snapshot/restore)
-//   - wasm-rosetta: WASM (--debug core-layout --cpu x86-64-v2) <-> macOS Rosetta 2
+//   - wasm-self:    WASM -> WASM (monotonic /usr/bin/counter across snapshot/restore), with vmia.wasm's
+//                   default baseline (x86-64-v2) and with --cpu x86-64-v3-crypto (the native default)
+//   - wasm-rosetta: WASM (--debug core-layout, its default baseline) <-> macOS Rosetta 2 (its default)
 //
 // Usage:
 //   node tests/matrix/wasm_cross_migrate.mjs wasm-self VMIA_WASM ALPINE_PACK
@@ -36,8 +37,8 @@ function checkTicks(label, preOut, postOut) {
 }
 
 // The counter frozen and restored in vmia.wasm, as tests/migrate/across.py's wasm host does it.
-async function freezeWasmCounter() {
-  const { snap, before } = await freezeCounter(wasmModule, packBytes);
+async function freezeWasmCounter(cpu) {
+  const { snap, before } = await freezeCounter(wasmModule, packBytes, cpu);
   return { snap, preOut: before };
 }
 
@@ -46,9 +47,11 @@ function restoreInWasm(snapBytes) {
 }
 
 if (mode === "wasm-self") {
-  const { snap, preOut } = await freezeWasmCounter();
-  const postOut = await restoreInWasm(snap);
-  checkTicks("WASM -> WASM", preOut, postOut);
+  for (const cpu of [undefined, "x86-64-v3-crypto"]) {
+    const { snap, preOut } = await freezeWasmCounter(cpu);
+    const postOut = await restoreInWasm(snap);
+    checkTicks(`WASM -> WASM (${cpu ?? "default baseline"})`, preOut, postOut);
+  }
   console.log("WASM_SELF_MIGRATE_OK");
   process.exit(0);
 }
@@ -75,7 +78,7 @@ if (mode === "wasm-rosetta") {
     const rosSnapPath = path.join(tmpDir, "rosetta.snap");
     let rosPre = "";
     let rosErr = "";
-    const child = spawn(rosettaVmia, ["run", "--name", "rw1", "--cpu", "x86-64-v2", "--root", packPath, "/usr/bin/counter"], {
+    const child = spawn(rosettaVmia, ["run", "--name", "rw1", "--root", packPath, "/usr/bin/counter"], {
       env: { ...process.env, VMIA_HOME: vmiaHome },
     });
     child.stdout.on("data", (d) => { rosPre += d.toString("utf8"); });

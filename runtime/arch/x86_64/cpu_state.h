@@ -163,12 +163,22 @@ extern const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT];
 void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env);
 // Binds the execution environment without resetting architectural registers.
 void x86_cpu_state_set_env(X86CpuState *s, const X86CpuEnv *env);
+// The XSAVE area an engine of the IR keeps a thread's vector registers in (GuestContext.xsave):
+// the legacy area, the header and AVX's upper halves at 576, the standard format's place.
+enum { X86_CPU_XSAVE_BYTES = 832 };
+
+// The XSAVE components the IR's state keeps for a guest of `cpu` in an area of `size` bytes
+// (GuestContext.xsave_features): x87 and SSE, and AVX where the model's XCR0 has it and the area
+// takes it.
+uint64_t x86_cpu_xsave_features(const GuestCpuModel *cpu, size_t size);
+
 // Atomically restores a snapshot thread's full architectural state (GPR/RIP/RFLAGS/XSAVE +
-// fs_base/gs_base) and binds `env`, trimming host-only XSTATE_BV bits for x86-64-v2 baselines.
+// fs_base/gs_base) into `xsave` (`xsave_size` bytes: X86_CPU_XSAVE_BYTES, or 576 for an engine
+// without AVX) and binds `env`, trimming host-only XSTATE_BV bits the model lacks.
 // Returns 0 on success or a negative Linux errno.
-int x86_cpu_state_restore(X86CpuState *s, GuestContext *ctx, unsigned char xsave[576], const X86CpuEnv *env,
-                          const GuestAbi *abi, const unsigned char *encoded, size_t encoded_size,
-                          uint64_t fs_base, uint64_t gs_base);
+int x86_cpu_state_restore(X86CpuState *s, GuestContext *ctx, unsigned char *xsave, size_t xsave_size,
+                          const X86CpuEnv *env, const GuestAbi *abi, const unsigned char *encoded,
+                          size_t encoded_size, uint64_t fs_base, uint64_t gs_base);
 
 uint64_t x86_cpu_state_rflags(const X86CpuState *s);
 void x86_cpu_state_set_rflags(X86CpuState *s, uint64_t rflags);
