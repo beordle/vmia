@@ -150,7 +150,7 @@ vmia run [选项] --root $VMIA_HOME/images/default/rootfs:ro --upper $VMIA_HOME/
 | `ELFRUN_WAYLAND_SOCK`、`ELFRUN_VIRGL_SOCK`、`ELFRUN_TRAY_SOCK` | 不再是用户可见的配置：`--gui` 时由 `cli/` 放进 `RunSpec` |
 | `ELFRUN_SHADOW_STATS`、`_TRACE`、`_SHARE`、`_BANKS`、`_CHECKED`、`_FAULTS`、`_PERFMAP`，`ELFRUN_SYSCALL_STATS`、`ELFRUN_SECCOMP_TRACE`、`ELFRUN_COMPAT_TRACE`、`ELFRUN_CODE_WRITE_WATCH`、`ELFRUN_TRANSLATION_CACHE_LIMIT`、`ELFRUN_TEST_HOOKS`、`ELFRUN_UNSAFE_NO_SECCOMP` | `--debug shadow-stats`、`--debug translation-cache-limit=N` 等 |
 
-**调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表；未知的键是错误。`check_layout.sh` 的第 7 条规则：`runtime/` 里每一处读环境变量（`getenv`、`secure_getenv`、`_wgetenv`、`GetEnvironmentVariable`）都要在 `tools/environment_known.txt` 里有一行，那里也不能有没有对应调用的行。表里有两类：宿主的事实（`VMIA_HOME`、`HOME`、`TMPDIR`、`LOCALAPPDATA`、代理和证书的变量），可以加，要写理由；macOS 的启动器、显示和 worker 在第 4 步之前读的设置，只删不加。第 4 步的前一半做完后，第二类只剩 `display/` 的四行（`--gui` 到来时删）。
+**调试开关的所有权。** 今天每个开关由用它的那个文件自己 `getenv`，没有一处能列出全部。改为：`RunSpec` 带一张 `KEY=VALUE` 的表，读开关的代码向一个注册表声明自己的键、类型和一行说明（`core/util/` 里一个小接口，引擎和宿主的开关在各自的层里注册）。`vmia run --debug help` 打印这张表；未知的键是错误。`check_layout.sh` 的第 7 条规则：`runtime/` 里每一处读环境变量（`getenv`、`secure_getenv`、`_wgetenv`、`GetEnvironmentVariable`）都要在 `tools/environment_known.txt` 里有一行，那里也不能有没有对应调用的行。表里有两类：宿主的事实（`VMIA_HOME`、`HOME`、`TMPDIR`、`LOCALAPPDATA`、代理和证书的变量），可以加，要写理由；macOS 的启动器、显示和 worker 在第 4 步之前读的设置，只删不加。第 4 步的前一半做完后，第二类只剩 `display/` 的四行（`--gui` 到来时删）；今天 `display/` 只剩 `VMIA_SCALE`（等 `--gui=scale=N`），另有 Darwin personality 的一组（见第 8 节）。客户代码（`guest/darwin/`，模拟 iOS 程序加载的库）读的是 guest 自己的环境，不是 vmia 的设置，也列在表里，单独一节。
 
 `RunSpec` 怎样到达 worker：Linux 上 launcher、broker 和第一个 worker 是同一个进程 fork 出来的，直接在内存里；另两个宿主的 worker 是另一个宿主进程，交给它的是同一种记录，**启动记录**（`core/instance/worker_start.h` 的 `WorkerStart`：`argv`、`env`、`--debug`、`-p`、`-w`、`--user`、`--trace`、`--cpu`、`--insn-policy`、`--egress`、`--dns`、`--remap`、`--allow-setuid`、是否恢复、是否报告已运行），编码和解码只在 core 里有一份（`worker_start_encode`、`worker_start_decode`，实例共有的设置由 `worker_start_of_instance` 从 `RunSpec` 取）。宿主只管送字节：macOS 写成文件作为 worker 的描述符 7，Windows 放在只读 section 里句柄和挂载路径之后（`host/win32/worker_options.c`；`WindowsWorkerOptions` 只剩宿主的东西：句柄、挂载、broker 的管道名、沙箱、快照序号）。fork 和 `execve` 出来的进程从实例继承，不重新解析。
 
@@ -327,3 +327,35 @@ $VMIA_HOME/
 environment_known.txt 逐文件记录原有读取点及模拟器提供的环境信息。
 这些兼容项还需迁移到 RunSpec、启动记录和调试选项。不得新增环境变量设置，
 移除读取时同时删除清单项。布局检查会拒绝未登记的读取和过期条目。
+
+已迁移的（macOS 只编译过）：
+
+| 变量 | 今天 |
+| --- | --- |
+| `VMIA_SNAP_PROF` | `--debug snapshot-profile`（`host/posix/snapshot_session.c`） |
+| `VMIA_GUI_DUMP_PNG` | `--debug gui-dump-png=FILE`（`display/gui_darwin.c`；`--gui=framebuffer` 时启动器交给查看器 `vmia display CONTROL --dump-png FILE`） |
+| `ELFRUN_SHADOW_SHARE` | `--debug shadow-share=auto\|dual\|jit\|off` |
+| `ELFRUN_SHADOW_TRACE` | `--debug shadow-trace` |
+| `VMIA_DIAG_DIR` | worker 的 `--debug darwin-diag-dir=DIR`，`vmia inspect-darwin --dir DIR` |
+| `VMIA_DARWIN_HOST_GPU` | `--debug darwin-host-gpu`（`host/darwin/guest_primitives.c`） |
+| `ELFRUN_TRACE`（`guest_primitives.c`） | `--debug darwin-service-trace`，它本是其别名 |
+| `ELFRUN_SYSCALL_STATS` | 删除：已没有代码打印这些统计 |
+| `ELFRUN_ROOT_UPPER` | `vmia boot-darwin --upper DIR` 放进 `RootfsConfig`，不再经环境传给 `rootfs_init` |
+
+macOS 的 worker 由 `host/darwin/process.c` 以固定的环境启动，所以 worker 里读的变量
+（上表前几行）原本就到不了 worker；`--debug` 经启动记录到达每个 worker。
+
+留下的都属于 Darwin personality（`48-personality.md`，待评审），随它的设计迁移：
+`vmia boot-darwin` 没有 `--debug`，它的 worker 只从 supervisor 的环境
+（`process.c` 转交的几个变量）得到这些设置，改成开关要先定 `boot-darwin` 的启动记录带什么。
+
+- `ELFRUN_GRAPHICS`、`ELFRUN_UNSANDBOXED`：`boot-darwin` 自己设置，经 `process.c`
+  交给 worker；后者与 `--unsafe` 的关系要定。
+- `ELFRUN_LAUNCHD_PLIST`、`ELFRUN_LAUNCHD_ALLOW`、`ELFRUN_DARWIN_INIT`：Mach-O 引导的设置；
+  `ELFRUN_DARWIN_INIT` 在 macOS 上到不了 worker，只有 iOS 应用的环境能给。
+- `ELFRUN_OSLOG_STDERR`、`ELFRUN_TRACE_PROC`：`boot-darwin` 的 worker 的诊断，经 `process.c` 转交。
+- `ELFRUN_TRACE`（`rootfs.c`、`instance.c`）：`boot-darwin` 的 supervisor 的跟踪。
+- `ELFRUN_CACHE_DIR`、`ELFRUN_SHADOW_CACHE_READ`、`ELFRUN_SHADOW_CACHE_WRITE`：翻译缓存的目录和
+  描述符交接；按第 3 节放到 `$VMIA_HOME` 之下，交接要进启动记录（worker 不能只看描述符在不在，
+  见 `DARWIN_HANDOFF.md` 的 `833599b8`）。
+- `VMIA_GPU_TRACE`：虚拟 Metal 服务（`gpu_metal.m`，在 supervisor 里）的跟踪。

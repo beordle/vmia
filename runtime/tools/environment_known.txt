@@ -4,9 +4,9 @@
 # a getenv (secure_getenv, _wgetenv, GetEnvironmentVariable) without a line here, and on a line
 # that no longer has its call.
 #
-# Facts supplied by the host may be added with a reason. The existing display and
-# experimental boot reads below are migration debt. Remove entries as the callers
-# move to RunSpec / worker start records, never add new settings here.
+# Facts supplied by the host may be added with a reason. The display and Darwin personality reads
+# below are migration debt: remove entries as the callers move to RunSpec, worker start records or
+# --debug switches, never add new settings here.
 
 # Facts of the host.
 cli/install.c *                  # HTTPS_PROXY, NO_PROXY, SSL_CERT_FILE, SSL_CERT_DIR (refactor/34-fetch.md)
@@ -20,19 +20,26 @@ host/win32/launcher.c LOCALAPPDATA
 # remove lines, never add them.
 display/display_cocoa.m VMIA_SCALE
 
-# Simulator-provided screen geometry/log path and launcher home/user identity.
+# Facts of the host on macOS: the state directory and home `vmia boot-ios` builds its simulator's
+# data in, and the host user's name that `vmia boot-darwin /` hides from the guest's directory.
+host/darwin/boot_ios.c HOME
+host/darwin/boot_ios.c VMIA_HOME
+host/darwin/launch.c USER
+
+# Not vmia's: code that runs inside the guest (guest/darwin/, libraries a simulated iOS program
+# loads) reads the guest's own environment, which `vmia boot-ios` gives it with -e.
 guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m SIMULATOR_LOG_ROOT
 guest/darwin/VMIASimFramebuffer/VMIASimFramebuffer.m SIMULATOR_MAINSCREEN_SCALE
 guest/darwin/VMIASimHID/VMIASimHID.m SIMULATOR_LOG_ROOT
 guest/darwin/sim_screen.h SIMULATOR_MAINSCREEN_HEIGHT
 guest/darwin/sim_screen.h SIMULATOR_MAINSCREEN_PITCH
 guest/darwin/sim_screen.h SIMULATOR_MAINSCREEN_WIDTH
-host/darwin/boot_ios.c HOME
-host/darwin/boot_ios.c VMIA_HOME
-host/darwin/launch.c USER
 
-# Pre-existing Darwin boot, worker IPC, and diagnostic settings at 58c7fa0c.
-# A file/variable pair is removed as soon as the corresponding read goes away.
+# The Darwin personality's (refactor/48-personality.md, pending review): settings of a Mach-O
+# guest's boot (`vmia boot-darwin`, which has no --debug and whose workers get these from its
+# supervisor's environment, host/darwin/process.c), its translation cache's descriptors and the
+# virtual Metal device's trace. They move with that design (refactor/31-cli.md, section 8):
+# remove lines, never add them.
 core/task/darwin_syscall.c ELFRUN_GRAPHICS
 core/task/darwin_syscall.c ELFRUN_LAUNCHD_PLIST
 core/task/darwin_syscall.c ELFRUN_OSLOG_STDERR
