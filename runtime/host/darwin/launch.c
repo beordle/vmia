@@ -227,7 +227,6 @@ static int role_boot_darwin(int argc, char **argv) {
         return 2;
     }
     if (upper) {
-        setenv("ELFRUN_ROOT_UPPER", upper, 1);
         if (!strcmp(rootfs, "/")) {
             char path[PATH_MAX];
             // Isolate host-installed third-party LaunchDaemons/LaunchAgents/helpers, host /Users,
@@ -298,13 +297,14 @@ static int role_boot_darwin(int argc, char **argv) {
         if (used != DARWIN_VP_KEY_SIZE) status = fail("read VP key: expected 32 bytes");
         else {
             settings.vp_key = key;
-            status = instance_boot_darwin_restore(worker, rootfs, control, restore_path, restore_lazy, &settings);
+            status = instance_boot_darwin_restore(worker, rootfs, upper, control, restore_path, restore_lazy, &settings);
         }
         mbedtls_platform_zeroize(key, sizeof(key));
         return status;
     }
-    if (restore_path || settings.record) return instance_boot_darwin_restore(worker, rootfs, control, restore_path, restore_lazy, &settings);
-    return instance_boot_darwin(worker, rootfs, control);
+    if (restore_path || settings.record)
+        return instance_boot_darwin_restore(worker, rootfs, upper, control, restore_path, restore_lazy, &settings);
+    return instance_boot_darwin(worker, rootfs, upper, control);
 }
 
 static int role_snapshot_darwin(int argc, char **argv) {

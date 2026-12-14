@@ -29,8 +29,9 @@ typedef struct {
 // Returns the status to exit with.
 int instance_serve(const char *worker, const RootfsConfig *rootfs, const InstanceSettings *settings,
                    const char *control);
-int instance_boot_darwin(const char *worker, const char *rootfs, const char *control);
-int instance_boot_darwin_restore(const char *worker, const char *rootfs, const char *control,
+// `vmia boot-darwin ROOTFS [--upper DIR]`: `upper` is NULL without --upper.
+int instance_boot_darwin(const char *worker, const char *rootfs, const char *upper, const char *control);
+int instance_boot_darwin_restore(const char *worker, const char *rootfs, const char *upper, const char *control,
                                  const char *restore_path, int restore_lazy, const InstanceSettings *settings);
 
 // A member that restores a snapshot, or can be snapshotted (the first process of an instance with a

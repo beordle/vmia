@@ -55,7 +55,6 @@ host/darwin/process.c ELFRUN_UNSANDBOXED
 host/darwin/proxy_fs.c ELFRUN_UNSANDBOXED
 host/darwin/rootfs.c ELFRUN_LAUNCHD_ALLOW
 host/darwin/rootfs.c ELFRUN_LAUNCHD_PLIST
-host/darwin/rootfs.c ELFRUN_ROOT_UPPER
 host/darwin/rootfs.c ELFRUN_TRACE
 worker/darwin_aarch64.c ELFRUN_DARWIN_INIT
 worker/darwin_aarch64.c ELFRUN_OSLOG_STDERR
