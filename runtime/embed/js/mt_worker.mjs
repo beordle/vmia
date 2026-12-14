@@ -121,7 +121,9 @@ function makeStubs(compiled, memory, aotCall, getImageRead) {
 async function runHelper({module, memory, workerId, stackTop, tlsBase}, postMsg, onMsg) {
   let imageRead = null;
   const table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
-  const trampoline = await WebAssembly.instantiate(AOT_TRAMPOLINE, {vmia: {table}});
+  // Synchronously, as Vmia.load makes it (vmia.mjs): WebKit may never settle an asynchronous
+  // instantiate of bytes made as a worker starts.
+  const trampoline = {instance: new WebAssembly.Instance(new WebAssembly.Module(AOT_TRAMPOLINE), {vmia: {table}})};
   const instance = await WebAssembly.instantiate(module, makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead));
   const exports = instance.exports;
   if (exports.__stack_pointer) exports.__stack_pointer.value = stackTop;
