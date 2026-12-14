@@ -108,13 +108,35 @@ function stepInstr(buf, pos) {
     case 0x00: case 0x01: case 0x05: case 0x0b: case 0x0f:
     case 0x1a: case 0x1b:
       break;
-    case 0x02: case 0x03: case 0x04: { // block, loop, if: blocktype
+    case 0x02: case 0x03: case 0x04: case 0x06: { // block, loop, if, try: blocktype
       const bt = buf[pos];
       if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) {
         blockType = bt;
         pos++;
       } else {
         [blockType, pos] = readSleb(buf, pos);
+      }
+      break;
+    }
+    case 0x07: case 0x08: case 0x09: case 0x18: { // catch, throw, rethrow, delegate
+      [imm0, pos] = readUleb(buf, pos);
+      break;
+    }
+    case 0x0a: case 0x19: // throw_ref, catch_all
+      break;
+    case 0x1f: { // try_table: blocktype + vec(catch)
+      const bt = buf[pos];
+      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) {
+        blockType = bt;
+        pos++;
+      } else {
+        [blockType, pos] = readSleb(buf, pos);
+      }
+      let n; [n, pos] = readUleb(buf, pos);
+      for (let i = 0; i < n; ++i) {
+        const kind = buf[pos++];
+        if (kind === 0 || kind === 1) { [, pos] = readUleb(buf, pos); [, pos] = readUleb(buf, pos); }
+        else { [, pos] = readUleb(buf, pos); }
       }
       break;
     }
@@ -282,10 +304,12 @@ function rewriteFunctionBody(
   // contents BEFORE each suspendable call so we can spill/restore them cleanly.
   const instrs = [];
   let siteCount = 0;
+  let hasEh = false;
   let p = codeStart;
   while (p < codeEnd) {
     const start = p;
     const st = stepInstr(buf, p);
+    if (st.op === 0x06 || st.op === 0x1f) hasEh = true;
     let siteId = 0;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
@@ -293,7 +317,7 @@ function rewriteFunctionBody(
     instrs.push({op: st.op, start, end: st.next, imm0: st.imm0, blockType: st.blockType, siteId, spillTypes: null});
     p = st.next;
   }
-  if (siteCount === 0) return buf.subarray(bodyStart, bodyEnd);
+  if (siteCount === 0 || hasEh) return buf.subarray(bodyStart, bodyEnd);
 
   // Track block nesting & which sites lie inside each block + lightweight operand type stack.
   const blockStack = [];
@@ -483,6 +507,14 @@ function rewriteFunctionBody(
     emitLoad(out, VALTYPE_I32, off);
     emitLocalSet(out, siteLocal);
     out.push(0x0b);
+  }
+
+  for (let i = 0; i < instrs.length; ++i) {
+    const ins = instrs[i];
+    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) && ins.blockType !== 0x40 &&
+        ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0)) {
+      return buf.subarray(bodyStart, bodyEnd);
+    }
   }
 
   function emitSiteInSet(siteSet) {

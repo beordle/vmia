@@ -1,0 +1,34 @@
+#ifndef _VMIA_STDLIB_H
+#define _VMIA_STDLIB_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void *malloc(size_t size);
+void *calloc(size_t nmemb, size_t size);
+void *realloc(void *ptr, size_t size);
+void *aligned_alloc(size_t alignment, size_t size);
+int posix_memalign(void **memptr, size_t alignment, size_t size);
+void free(void *ptr);
+void abort(void) __attribute__((noreturn));
+void exit(int status) __attribute__((noreturn));
+char *(getenv)(const char *name);
+int abs(int x);
+int atoi(const char *s);
+double atof(const char *s);
+double strtod(const char *s, char **endptr);
+float strtof(const char *s, char **endptr);
+long strtol(const char *s, char **endptr, int base);
+unsigned long strtoul(const char *s, char **endptr, int base);
+long long strtoll(const char *s, char **endptr, int base);
+unsigned long long strtoull(const char *s, char **endptr, int base);
+void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *));
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
