@@ -65,3 +65,6 @@ int darwin_host_metal_write_buffer(void *buf_obj, const void *data, size_t len) 
     (void)buf_obj, (void)data, (void)len;
     return -1;
 }
+
+void vmia_gpu_metal_flush_surfaces(void);
+void vmia_gpu_metal_flush_surfaces(void) {}

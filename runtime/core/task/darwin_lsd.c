@@ -943,12 +943,12 @@ static size_t cs_build_minimal_store(unsigned char *out, size_t cap, const Darwi
 
             char osver_buf[16];
             memset(osver_buf, 0, sizeof(osver_buf));
-            snprintf(osver_buf, sizeof(osver_buf), "%s", osver);
+            snprintf(osver_buf, sizeof(osver_buf), "%.*s", (int)(sizeof(osver_buf) - 1), osver);
             memcpy(&db_words[14], osver_buf, sizeof(osver_buf)); // DB+0x30 build version
 
             char model_buf[32];
             memset(model_buf, 0, sizeof(model_buf));
-            snprintf(model_buf, sizeof(model_buf), "VMIA/%s", model);
+            snprintf(model_buf, sizeof(model_buf), "VMIA/%.*s", (int)(sizeof(model_buf) - 6), model);
             memcpy(&db_words[18], model_buf, sizeof(model_buf)); // DB+0x40 target/model
             cs_write_bytes(&c, db_words, sizeof(db_words));
         } else if (tid == 8u || tid == 12u || tid == 28u) {
