@@ -18,7 +18,9 @@ in `runtime/sources.txt`, and `runtime/tools/check_layout.sh` does not look here
 Rules the pages keep: no framework, no external font, script, style or image, no tracker or
 cookie; system fonts; mobile first (it must read at 390 px); `prefers-reduced-motion` honoured;
 every claim backed by `README.md`, `AGENTS.md` or the design notes (state what is early or not
-verified). The two languages carry the same links and sections.
+verified). The two languages carry the same links and sections. The positioning is in one place
+per language, the block marked `HERO` in each page; the numbers are `build.py`'s fields
+(`perf_fields`), the words around them the block marked `STATS`.
 
 ## Look at it locally
 
