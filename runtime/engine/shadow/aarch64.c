@@ -385,7 +385,7 @@ static void consider_retiring(AArch64ShadowSpace *engine, CodeBank *bank) {
 
 static void request_reentry(AArch64ShadowSpace *engine, uint64_t oldest) {
     if (!engine->host->request_reentry || oldest == engine->epoch) return;
-    int64_t now = kernel_clock_monotonic_ns();
+    int64_t now = host_clock_monotonic_ns(); // the engine's own pace, not the guest's clock
     if (now < engine->next_kick_ns) return;
     engine->next_kick_ns = now + REENTRY_INTERVAL_NS;
     for (AArch64ThreadState *thread = engine->active; thread; thread = thread->shadow_next) {
@@ -591,7 +591,7 @@ static int verify_code(void *context, uint64_t start, uint64_t size) {
     return changed;
 }
 
-static int64_t watch_now(void) { return kernel_clock_monotonic_ns(); }
+static int64_t watch_now(void) { return host_clock_monotonic_ns(); }
 
 static const ShadowWatchOps watch_ops = {
     .protect = watch_protect,

@@ -31,6 +31,7 @@
 #include "../../core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/mm/mm.h"
+#include "core/task/clock.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/task.h"
 
@@ -108,9 +109,8 @@ static uint64_t read_tsc(void *ctx) {
         _mm_lfence();
         return __rdtsc();
     }
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+    // The guest's clock, with the instance's offset (core/task/clock.h), as the shadow engine's.
+    return (uint64_t)kernel_clock_monotonic_ns();
 }
 
 // ---- Code ----------------------------------------------------------------------------------------

@@ -111,7 +111,8 @@ typedef struct {
     // code it keeps (that can still run) of [start, start + size), a trusted page, against the
     // guest's bytes, and drops what differs: nonzero when something did.
     int (*verify)(void *engine, uint64_t start, uint64_t size);
-    // The guest's monotonic clock, in nanoseconds.
+    // The host's monotonic clock, in nanoseconds: the times of the watch's own holds and audits,
+    // the engine's, which a restore's change of the guest's clock must not move (core/task/clock.h).
     int64_t (*now_ns)(void);
     // Nonzero when the engine's translations can check their own bytes (above, "Checked pages").
     int check;

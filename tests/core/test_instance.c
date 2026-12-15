@@ -5,6 +5,7 @@
 #include "check.h"
 #include "linux_errno.h"
 #include "core/instance/instance.h"
+#include "core/task/clock.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -300,7 +301,52 @@ static void check_instance_ending(void) {
     kernel_local_instance_destroy(&local);
 }
 
+// One instance, one monotonic clock (core/task/clock.h): a restore publishes the offset it sets; a
+// process that joins the instance afterwards, or a fork of one that did not have it, takes it; a
+// session's later member makes it the larger of its own and the published one.
+static void check_clock(void) {
+    const int64_t second = INT64_C(1000000000);
+    int64_t before = kernel_clock_offset_ns();
+    KernelLocalInstance first, joined;
+    CHECK_EQ(new_instance(&first), 0);
+    CHECK(!kernel_clock_published(first.instance.clock));
+    // Nothing published: a joining process keeps its own offset.
+    kernel_clock_set_offset_ns(7);
+    CHECK_EQ(kernel_local_instance_init(&joined, &shared, 0, NULL, NULL, NULL), 0);
+    CHECK_EQ(kernel_clock_offset_ns(), 7);
+    kernel_local_instance_destroy(&joined);
+    // A restore whose snapshot's guest time is an hour behind this host's clock.
+    int64_t guest = host_clock_monotonic_ns() - 3600 * second;
+    kernel_clock_restore(first.instance.clock, guest);
+    CHECK(kernel_clock_published(first.instance.clock));
+    int64_t offset = kernel_clock_offset_ns();
+    CHECK(offset <= -3600 * second && offset > -3601 * second);
+    CHECK(kernel_clock_monotonic_ns() >= guest);
+    // `vmia exec`: a process that starts with the host's clock and joins.
+    kernel_clock_set_offset_ns(0);
+    CHECK_EQ(kernel_local_instance_init(&joined, &shared, 0, NULL, NULL, NULL), 0);
+    CHECK_EQ(kernel_clock_offset_ns(), offset);
+    // A fork of a process forked before the restore (Linux's zygote).
+    kernel_clock_set_offset_ns(0);
+    kernel_local_instance_forked(&joined);
+    CHECK_EQ(kernel_clock_offset_ns(), offset);
+    kernel_local_instance_destroy(&joined);
+    // A session's later member with an earlier time keeps the published offset; one with a later time
+    // moves it forward, and a join then gives every member that one.
+    kernel_clock_restore(first.instance.clock, guest - second);
+    CHECK_EQ(kernel_clock_offset_ns(), offset);
+    kernel_clock_restore(first.instance.clock, guest + 2 * second);
+    int64_t later = kernel_clock_offset_ns();
+    CHECK(later > offset + second);
+    kernel_clock_set_offset_ns(offset);
+    kernel_clock_join(first.instance.clock);
+    CHECK_EQ(kernel_clock_offset_ns(), later);
+    kernel_local_instance_destroy(&first);
+    kernel_clock_set_offset_ns(before);
+}
+
 int main(void) {
+    check_clock();
     check_table();
     check_locks_released_before_exit_notice();
     check_objects_released_before_exit_notice();

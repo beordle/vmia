@@ -255,6 +255,15 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 - `arch/x86_64/shadow_entry.S:92-94` 有一段像草稿的注释（"Wait: … No, gs:[0x28] is state!"），整理成对最终结论的说明。
 - ~~native rebase 在代码里不依赖 Unicorn，但 `README.md` 和 `suite.py` 说它依赖~~：native rebase 已随原地执行一起删除（01-engines.md"退役的进度"）。
 
+## 恢复后的时钟（11-snapshot.md"宿主一侧的期限用哪个时钟"）
+
+| 问题 | 位置 | 处理 |
+| --- | --- | --- |
+| ~~实例里不是由已有正确偏移的进程 fork 出来的进程（`vmia exec`，Linux 上 zygote 的 worker 跑的 `posix_spawn` 新程序，Darwin 的 exec worker，Windows 的 `vmia exec`）读宿主的单调时钟，不是恢复设下的 guest 时钟~~ | 已修：偏移在实例的共享内存里发布（`KernelInstanceShared.clock`），加入和 fork 的进程取它（11-snapshot.md"一个实例一个时钟"）。Linux 上由 `shadow-snapshot-peer-clock` 验证；Darwin、Windows 只编译过 | |
+| Windows 的会话恢复不经过 posix 的恢复屏障：先恢复的成员保留自己的偏移，后恢复的取较大的，成员之间可能差几毫秒（拍摄和恢复各成员的时刻之差） | `host/win32/snapshot.c` 的成员恢复 | 在 Windows 的会话恢复里所有成员恢复完之后各自 `kernel_clock_join`；只编译过，需要在 Windows 上跑会话快照验证 |
+| Darwin relay 的子进程扫描限频（`child_rescan_ns`）在 guest 时钟上，恢复把 guest 时钟往回拨时扫描要等几分钟 | `host/darwin/darwin_guest.c` 的 `darwin_guest_service_children` | PR #37 改成宿主时钟（还没合并到 main） |
+| M:1 和 M:N 调度器的时间队列只有一个时钟（guest 的），其中 wake relay 的一次轮询（`relay_timer`）是宿主一侧的事；今天的恢复都在调度器第一次运行之前，队列里还没有它 | `core/sched/sched.c`、`core/event/wake.c` 的 `relay_sched` | 将来在已经运行的调度器里恢复时，恢复之后先重排 `relay_timer`（或让队列分出宿主时钟的条目） |
+
 ## 快照的随机数（待办，未验证）
 
 同一个快照恢复成多个副本（或恢复两次）时，guest 用户态缓存的随机数状态会在各副本里相同。以下是读代码和设计得出的，没有运行验证；修之前先写 guest 测试（原生上用 `MADV_WIPEONFORK` 的语义作对照）确认。

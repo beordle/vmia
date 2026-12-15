@@ -48,6 +48,12 @@ The first public development line. Everything below is new to users of this repo
 - The macOS archive's `vmia` is universal: AArch64 guests natively on Apple Silicon, x86-64 guests
   (and the browser page's snapshots) under Rosetta, and natively on an Intel Mac.
 
+### Fixed
+
+- After `vmia restore`, every process of the instance reads the restored monotonic clock: a
+  `vmia exec` process and a program the restored guest started with `posix_spawn` read the host's
+  before, which could be seconds to days apart from (and behind) the rest of the instance.
+
 ### Known limitations
 
 - macOS is compiled only: run by CI on GitHub's hosted macOS runners (virtual machines), not yet on

@@ -398,7 +398,7 @@ static int watch_write_through(void *context, uint64_t address, const void *byte
 
 static void drop_code_locked(void *context, uint64_t start, uint64_t size);
 
-static int64_t watch_now(void) { return kernel_clock_monotonic_ns(); }
+static int64_t watch_now(void) { return host_clock_monotonic_ns(); }
 
 static const ShadowWatchOps watch_ops = {
     .protect = watch_protect,

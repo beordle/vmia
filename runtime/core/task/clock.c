@@ -5,6 +5,7 @@
 #include "core/event/park.h"
 #include "core/event/waiter.h"
 #include "core/host.h"
+#include "core/host_sync.h"
 #include "core/sched/sched.h"
 #include "core/task/task.h"
 
@@ -39,6 +40,31 @@ int64_t kernel_clock_realtime_ns(void) { return host_clock_realtime_ns(); }
 int64_t kernel_clock_offset_ns(void) { return atomic_load_explicit(&offset, memory_order_relaxed); }
 
 void kernel_clock_set_offset_ns(int64_t value) { atomic_store_explicit(&offset, value, memory_order_relaxed); }
+
+void kernel_clock_join(KernelClockShare *share) {
+    if (kernel_clock_published(share)) kernel_clock_set_offset_ns(atomic_load(&share->offset));
+}
+
+int kernel_clock_published(KernelClockShare *share) { return share && atomic_load(&share->state) == 2; }
+
+void kernel_clock_restore(KernelClockShare *share, int64_t guest_ns) {
+    int64_t offset = guest_ns - host_clock_monotonic_ns();
+    if (share) {
+        uint32_t none = 0;
+        if (atomic_compare_exchange_strong(&share->state, &none, 1)) {
+            atomic_store(&share->offset, offset);
+            atomic_store(&share->state, 2);
+        } else {
+            // Another member is publishing: a store and a store, nothing that may block.
+            while (atomic_load(&share->state) != 2) host_thread_yield();
+            int64_t seen = atomic_load(&share->offset);
+            while (seen < offset && !atomic_compare_exchange_weak(&share->offset, &seen, offset)) {
+            }
+            if (seen > offset) offset = seen;
+        }
+    }
+    kernel_clock_set_offset_ns(offset);
+}
 
 int kernel_clock_is_monotonic(uint32_t clock) {
     return clock == KERNEL_CLOCK_MONOTONIC || clock == KERNEL_CLOCK_MONOTONIC_RAW ||

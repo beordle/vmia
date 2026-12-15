@@ -386,6 +386,64 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 凡是 guest 能看到的时间都走 `kernel_clock_monotonic_ns`：`clock_gettime`、vDSO 的数据页（`core/task/vdso.c` 把偏移计入 vvar 的单调时间基准；x86-64 的页由时钟维护者按 guest 时钟刷新，见下）、模拟的 RDTSC（`linux/shadow.c` 的 `read_tsc`）、`/proc/uptime`、timerfd、futex 和带 `TIMER_ABSTIME` 的 `clock_nanosleep`。只有在调用以宿主时钟为准的宿主接口时才用 `kernel_clock_to_host` 换算（Linux worker 的 futex 和绝对睡眠）。
 
+### 一个实例一个时钟
+
+偏移是每个宿主进程的全局量（`core/task/clock.c`），fork 随内存复制。可是并非实例的每个进程都由
+已有正确偏移的进程 fork 而来：`vmia exec` 的进程和 Linux 上 vfork 加 execve（`posix_spawn`）的
+新程序由 zygote 的 worker 运行（`host/linux/zygote.h`），zygote 在恢复设偏移之前就 fork 好了；
+Darwin 的 exec worker 由监管进程新启动；Windows 的 `vmia exec` 进程也是新启动的。原来它们的偏移
+是 0，读的是宿主的单调时钟：同一个实例里两个进程的 `CLOCK_MONOTONIC` 差着"快照的 guest 时间
+减恢复时宿主的单调时间"，跨主机恢复后可以是几天，方向也可以是往回（`tests/linux/snapshot.c`
+的 `peer-clock` 在修之前测到快照后 1 秒恢复时 exec 的进程和 `posix_spawn` 的子进程都超前约 1 秒）。
+共享内存里由一个进程写、另一个进程比较的时间（lease 的期限、loopback 的 TIME_WAIT、DNS 应答
+缓存、`/proc/PID/stat` 的启动时间、电源和 coalition 的时间）也就跟着错。
+
+现在实例的偏移也在它的共享内存里（`KernelInstanceShared.clock`，`KernelClockShare`）：恢复
+（`restore_clock` → `kernel_clock_restore`）设本进程的偏移并发布；自己加入实例的进程
+（`kernel_local_instance_init` 不格式化时）和 fork 出来的进程（`kernel_local_instance_forked`，
+zygote 的 worker 就是）取已发布的值（`kernel_clock_join`）。会话快照的成员各自恢复自己快照里的
+guest 时间，彼此差几毫秒：第一个发布的设定偏移，后来的取两者中较大的（谁的时钟都不往回走），
+恢复屏障（`posix_snapshot_restore_member_barrier`）之后每个成员再取一次，于是全都相同。在一个
+进程里恢复整个会话的宿主（WebAssembly、ESP32）只有一个偏移，取到的就是最大的那个。Darwin 的
+调试开关 `boot-clock` 在已恢复的实例里不再改写偏移。测试：`tests/core/test_instance.c` 的
+`check_clock`，check L 的 `shadow-snapshot-peer-clock`（和它在原生上的 `peer-clock-host`）。
+Windows 的会话恢复没有走 posix 的屏障，成员之间可能留下毫秒级的差（90-known-defects.md）。
+
+### 宿主一侧的期限用哪个时钟
+
+规则：guest 能看到的时间（它的超时、定时器、睡眠、文件和进程表里的时间）用 guest 的时钟
+（`kernel_clock_monotonic_ns`），快照里存的也是 guest 时间，恢复后 guest 时钟接着走，不用换算；
+宿主自己安排的事（限频、轮询的间隔、看门狗、引擎的节奏、录制）用宿主的时钟
+（`host_clock_monotonic_ns`、`host_clock_coarse_ns`），它们不进快照，也不随恢复改的偏移移动。
+把宿主的期限记在 guest 时钟上、跨过一次恢复再比较，就是 Darwin relay 的那个错误（PR #37，它的
+"Darwin 上恢复的子进程的结束"一节）：恢复把 guest 时钟往回拨多少，下一次扫描就晚多少。反过来，
+把 guest 的定时器存成宿主的绝对时间再进快照，会在另一台开机时长不同的机器上提前或推迟。
+
+审计（2026-12，读代码）的结论：
+
+- core 的 guest 定时器都在 guest 时钟上：timerfd（快照存 guest 的到期时间）、`ITIMER_REAL` 和
+  POSIX 定时器（`core/task/timer.c`；快照还不存它们，31-timers.md 第 4 节）、停车的超时
+  （`KernelPark.timeout_ns`，快照第 2 版存 guest 时间）、futex、epoll、poll、select、socket 的
+  超时、`clock_nanosleep`、SysV IPC、tty、lease、Darwin guest 的 kevent 定时器。只在一次调用里
+  算出又用掉的相对时间（`host/win32/signals.c`、`host/darwin/darwin_guest.c` 的 `wait_signal`、
+  `host/posix/poll_wait.c`）不跨恢复。
+- 交给宿主的绝对时间经 `kernel_clock_to_host` 换算：Linux worker 的 futex（`blocking_until`、
+  `host_word_wait`），录制的期限（`core/instance/record.c`）。
+- WebAssembly 和 ESP32 的 worker 把 guest 的期限换成"现在起还有多久"再交给 JavaScript
+  的 `setTimeout` 或宿主的等待（`instance_step`、`sched_idle`）；JavaScript 一侧（`embed/js`、
+  `embed/web`、`embed/wisp`）只用 `performance.now`、`Date.now` 和相对的定时器，不碰 guest 时钟。
+- 改成宿主时钟的：影子引擎的写监视（`engine/shadow/watch.c` 的保持和审计时间，`ShadowWatchOps.now_ns`）
+  和 aarch64 引擎催线程重进的节奏（`next_kick_ns`）。今天它们没有跨过恢复的值（恢复在新 worker 里、
+  引擎开始之前），但它们是引擎自己的节奏，不该随偏移移动。
+- 改成 guest 时钟的：Linux 解释器引擎模拟的 RDTSC（`host/linux/interp_x86_64.c` 的 `read_tsc`）
+  原来读宿主的单调时钟，和影子引擎（`guest_clock_counter`）不一样；加入已恢复实例的进程有了
+  偏移之后两者会不同。
+- 仍在 guest 时钟上、但不跨恢复的宿主一侧期限：会话快照的协调期限（`host/posix/snapshot_session.c`，
+  只在拍摄时）；M:1 和 M:N 调度器的时间队列（`core/sched/sched.c`）里 wake relay 的一次轮询
+  （`core/event/wake.c` 的 `relay_timer`，最多 250 ms，每次轮询重排），WebAssembly、ESP32
+  在第一次 step 之前就恢复完，队列里还没有它。将来在已经运行的调度器里恢复，要先重排它。
+- Darwin relay 的 `child_rescan_ns` 由 PR #37 改成宿主时钟（不在本分支）。
+
 ## 冻结：所有线程停在安全点
 
 控制线程（`linux/worker.c` 的 `take_snapshot`）：
