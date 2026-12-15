@@ -696,8 +696,10 @@ memfd 什么也不提交。guest 第一次访问这样的页时出访问违例�
   起点之前的页、fork 的子进程和 `host_share` 里区域之外的页）就地提交它。以 `O_RDONLY` 打开的文件，视图本身就是
   只读的，`mprotect(PROT_WRITE)` 是 `EACCES`（同 Linux）。宿主这样提交的页 tmpfs 读得到（对象的 `reach` 盖过整个
   映射），但不记入挂载的 `charged`（和 POSIX 上映射写进空洞一样）。
-- 系统调用的拷贝碰到文件末尾之后：`core/mm/guest_memory.c` 的 `accessible` 不把映射文件的区域在文件末尾（向上取整
-  到页）之后的部分算作可访问，`guest_memory_prefix` 等在那里停下，系统调用得到 `EFAULT`（同 Linux），不去碰宿主的
+- 系统调用的拷贝碰到文件末尾之后：`core/mm/guest_memory.c` 的 `accessible` 不把**共享**映射文件的区域在文件末尾（向上
+  取整到页）之后的部分算作可访问（文件的大小由做映射的文件层给的 `GuestMapping.end` 回答，mm 不认识文件；只问共享
+  映射，因为只有它映射的是文件自己的对象，宿主在末尾之后会出错或替文件持有页；私有映射不问，系统调用从映射的库
+  里拷贝不多一次 `stat`），`guest_memory_prefix` 等在那里停下，系统调用得到 `EFAULT`（同 Linux），不去碰宿主的
   内存。这是 core 的，各宿主都一样：以前 Linux worker 上 `write()` 从这样的页读会让 worker 收到宿主的 `SIGBUS` 而
   结束。`smoke.c` 的 `memfd-sparse-map-efault` 验证（原生、Linux worker 上通过）。拷贝跨过末尾的，Linux 的管道写
   整个返回 `EFAULT`，这里写出末尾之前的部分。只看映射记着的打开文件（`GuestRegion.mapping.file`）：System V 段和

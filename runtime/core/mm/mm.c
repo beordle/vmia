@@ -143,8 +143,9 @@ GuestMapping mm_file_mapping(GuestFileDescription *file, uint64_t offset) {
         return (GuestMapping){0};
     // Device mappings may install an unrelated backing object. Never prolong
     // the lifetime of a driver endpoint just to describe that view.
-    return (GuestMapping){.file = (st.mode & 0170000) == 0100000 ? file : NULL,
-                          .offset = offset, .dev = st.dev, .ino = st.ino};
+    int regular = (st.mode & 0170000) == 0100000;
+    return (GuestMapping){.file = regular ? file : NULL, .offset = offset, .dev = st.dev, .ino = st.ino,
+                          .end = regular ? guest_file_end : NULL};
 }
 
 int64_t mm_map_backing(void *context, const uint64_t args[6], const MmSource *source) {

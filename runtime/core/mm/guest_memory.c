@@ -27,19 +27,20 @@ size_t guest_memory_piece(const GuestMemory *memory, uint64_t address, size_t re
     return requested;
 }
 
-// No more of `bytes` from `address` of `region` than lies below the end of the file it maps, its
-// last page whole: past it, Linux's page fault finds no page of the file, which is SIGBUS to the
-// guest's instructions and EFAULT to a system call's copy (tests/linux/smoke.c, memfd-sparse-map-efault).
-// The host's mapping may hold memory there all the same (a Windows section's capacity, a host
-// file's last granule), or fault where a copy cannot take the fault: the copy stops here instead.
+// No more of `bytes` from `address` of `region`, a shared mapping of a file, than lies below the end
+// of the file, its last page whole: past it, Linux's page fault finds no page of the file, which is
+// SIGBUS to the guest's instructions and EFAULT to a system call's copy (tests/linux/smoke.c,
+// memfd-sparse-map-efault). There the host's mapping is the file's own object, which faults past its
+// end (a POSIX host's mmap of a memfd or file) or would hold a page the file does not (a Windows
+// section's capacity), where a copy cannot take the fault: the copy stops here instead. Only shared
+// mappings ask the file (GuestMapping.end, a stat): a private one is the process's own memory on the
+// hosts that copy it (Windows) and is left as it was, so that a system call's copy from a mapped
+// library's pages asks nothing.
 static uint64_t within_file(const GuestMemory *memory, const GuestRegion *region, uint64_t address, uint64_t bytes) {
-    if (!bytes || !region->mapping.file) return bytes;
-    const GuestFdResource *resource = guest_file_resource(region->mapping.file);
-    KernelStat status;
-    if (!resource || !resource->ops || !resource->ops->stat || resource->ops->stat(resource->metadata, &status) ||
-        status.size < 0)
-        return bytes;
-    uint64_t page = memory->page_size ? memory->page_size : 4096, size = (uint64_t)status.size;
+    if (!bytes || !(region->permissions & GUEST_SHARED) || !region->mapping.file || !region->mapping.end) return bytes;
+    uint64_t size = region->mapping.end(region->mapping.file);
+    if (size == UINT64_MAX) return bytes;
+    uint64_t page = memory->page_size ? memory->page_size : 4096;
     uint64_t end = size > UINT64_MAX - (page - 1) ? UINT64_MAX : (size + page - 1) & ~(page - 1);
     uint64_t at = region->mapping.offset + (address - region->start.value);
     if (at >= end) return 0;
