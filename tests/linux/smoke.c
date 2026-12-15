@@ -377,6 +377,26 @@ static void check_files(void) {
     errno = 0;
     report("open-missing", open("/definitely/missing", O_RDONLY) == -1 && errno == ENOENT, "expected ENOENT");
     report("write-stderr", write(2, "smoke stderr\n", 13) == 13, "write to standard error");
+
+    // A sparse memfd: a byte a MiB before the end of a GiB holds one page, which SEEK_DATA,
+    // SEEK_HOLE and st_blocks say, and the rest reads as zero. On Windows the object's section commits
+    // that page alone (st_blocks is what the host says it holds; core/host_memory.h).
+    int sparse = (int)syscall(SYS_memfd_create, "smoke-sparse", 0);
+    off_t at = (1 << 30) - (1 << 20) + 100, page = at & ~(off_t)4095;
+    char byte = 0, hole[4096];
+    memset(hole, 0xEE, sizeof(hole));
+    int written = sparse >= 0 && ftruncate(sparse, 1 << 30) == 0 && pwrite(sparse, "h", 1, at) == 1;
+    report("memfd-sparse-seek", written && lseek(sparse, 0, SEEK_DATA) == page && lseek(sparse, 0, SEEK_HOLE) == 0 &&
+                                lseek(sparse, at, SEEK_HOLE) == page + 4096 &&
+                                lseek(sparse, page + 4096, SEEK_DATA) == -1 && errno == ENXIO,
+           "SEEK_DATA and SEEK_HOLE do not find the one page");
+    report("memfd-sparse-blocks", written && fstat(sparse, &status) == 0 && status.st_blocks == 8,
+           "st_blocks is not one page's");
+    int zero = pread(sparse, hole, sizeof(hole), page - 4096) == (ssize_t)sizeof(hole);
+    for (size_t i = 0; i < sizeof(hole); ++i) zero = zero && !hole[i];
+    report("memfd-sparse-read", written && zero && pread(sparse, &byte, 1, at) == 1 && byte == 'h',
+           "the byte or the zeros before it do not read back");
+    if (sparse >= 0) close(sparse);
 }
 
 static int count_entries(const char *path) {

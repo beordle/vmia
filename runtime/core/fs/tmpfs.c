@@ -263,13 +263,87 @@ static void publish(KernelTmpFs *fs, uint32_t index, uint64_t offset, uint64_t l
         host_memory_publish(slot->handle, offset, length);
 }
 
-// A new object for node `index` that holds `size` bytes, with the bytes of the one it has (if any)
-// copied over, which goes.
+// ---- What an object holds ------------------------------------------------------------------------
+//
+// What a file's object holds is a set of pages, which the host keeps and tmpfs asks it for
+// (host_memory_extent): Linux's and macOS's memfd or file has holes, a Windows section commits page
+// by page, the WebAssembly host marks the pages it grew. A file's bytes its object does not hold read
+// as zero and are not touched through a view (on Windows that faults), so a sparse file costs, to
+// keep, to read and to save, the pages written to it (refactor/03-files.md, "稀疏文件"). tmpfs keeps
+// no list of them: node->reach bounds them (the host is not asked past it), node->charged counts them
+// for the mount, and node->holes says whether to ask at all.
+
+static uint64_t page_down(uint64_t at) { return at & ~(uint64_t)(PAGE - 1); }
+static uint64_t page_up(uint64_t at) {
+    return at > UINT64_MAX - (PAGE - 1) ? UINT64_MAX & ~(uint64_t)(PAGE - 1) : (at + PAGE - 1) & ~(uint64_t)(PAGE - 1);
+}
+
+// 1 where an object grows for nothing (POSIX hosts: ftruncate of a memfd or an unlinked file, whose
+// pages cost nothing until written). There a file's object reaches its whole size: a guest's
+// MAP_SHARED mapping maps the object itself, and must reach every byte below the size, also when
+// the file grows under it or the mapping grows (mremap) without asking tmpfs again. Where growing
+// holds pages (a Windows section commits them, WebAssembly marks them), so does a file that has been
+// mapped (node->mapped, memory_object_locked) as it grows; one never mapped holds what was written.
+static int grows_free(void) {
+    return host_memory_capacity(1) == UINT64_MAX;
+}
+
+// Past this node `index`'s object holds nothing: the page `reach` ends in, within its capacity.
+static uint64_t held_bound(const Node *node) {
+    if (!node->object) return 0;
+    uint64_t bound = page_up(node->reach);
+    return bound < node->capacity ? bound : node->capacity;
+}
+
+// The run of node `index`'s file from `at` that its object holds all of (*held 1) or none of, to
+// *next (more than `at`, at most `end`). A held run takes in the whole of its last page. A file with
+// no holes below its size (node->holes 0) holds it all, and the host is not asked; nor past
+// held_bound. Under the lock.
+static int run_at(KernelTmpFs *fs, uint32_t index, uint64_t at, uint64_t end, uint64_t *next, int *held) {
+    const Node *node = node_at(fs, index);
+    uint64_t dense = node->holes || !node->object ? 0 : page_up(node->size), bound = held_bound(node);
+    *next = end, *held = 0;
+    if (at >= end) return 0;
+    if (at < dense) {
+        *held = 1;
+        if (dense < end) *next = dense;
+        return 0;
+    }
+    if (at >= bound) return 0;
+    uint64_t stop = end < bound ? end : bound;
+    unsigned char *view;
+    TmpCached *slot;
+    int error = view_of(fs, index, stop, &view);
+    if (!error) error = handle_of(fs, index, &slot);
+    if (!error) error = host_memory_extent(slot->handle, view, at, stop, next, held);
+    if (error) return error;
+    if (*next <= at || *next > stop) *next = stop;
+    if (*held) *next = page_up(*next) < end ? page_up(*next) : end;
+    else if (page_down(*next) > at) *next = page_down(*next);
+    return 0;
+}
+
+// How many bytes of [from, to) node `index`'s object holds, or (`held` 0) does not. Under the lock.
+static int count_held(KernelTmpFs *fs, uint32_t index, uint64_t from, uint64_t to, int held, uint64_t *count) {
+    *count = 0;
+    for (uint64_t at = from; at < to;) {
+        uint64_t next;
+        int kind, error = run_at(fs, index, at, to, &next, &kind);
+        if (error) return error;
+        if (kind == held) *count += next - at;
+        at = next;
+    }
+    return 0;
+}
+
+// A new object for node `index` that can hold `size` bytes, holding the pages below the file's size
+// the one it has (if any) holds, copied over: the rest reads as zero in the new one too. The old
+// one goes.
 static int new_object(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     Node *node = node_at(fs, index);
     // Twice what it needs, where the host fixes the capacity but only reserves it: a file that keeps
     // growing moves seldom. Where the capacity is memory taken at once (WebAssembly), what it needs:
-    // a small file costs its own size, not 2 MiB (reserve() grows by half again, so appends move
+    // a small file costs its own size, not 2 MiB (hold() grows by half again, so appends move
     // seldom all the same).
     uint64_t want = size;
     if (!host_memory_capacity_committed()) {
@@ -288,17 +362,25 @@ static int new_object(KernelTmpFs *fs, uint32_t index, uint64_t size) {
         return error == -LINUX_ENOBUFS ? -LINUX_ENOSPC : error;
     }
     TmpCached fresh = {.object = key, .handle = handle};
-    if (size) {
-        fresh.length = view_length(capacity, size);
+    uint64_t end = page_up(node->size) < held_bound(node) ? page_up(node->size) : held_bound(node), kept = 0, reach = 0;
+    if (end > capacity) end = capacity;
+    if (end) {
+        fresh.length = view_length(capacity, end);
         if (!(fresh.view = host_memory_map(handle, fresh.length))) error = -LINUX_ENOSPC;
-        if (!error) error = host_memory_grow(handle, fresh.view, 0, size);
-        // What the file has that the old object holds: the rest reads as zero in the new one too.
-        uint64_t keep = node->object ? (node->size < node->allocated ? node->size : node->allocated) : 0;
+    }
+    for (uint64_t at = 0; !error && at < end;) {
+        uint64_t next;
+        int held;
         unsigned char *old;
-        if (!error && keep && !(error = view_of(fs, index, keep, &old))) {
-            fetch(fs, index, 0, keep);
-            memcpy(fresh.view, old, keep);
+        error = run_at(fs, index, at, end, &next, &held);
+        if (!error && held && !(error = host_memory_grow(handle, fresh.view, at, next)) &&
+            !(error = view_of(fs, index, next, &old))) {
+            fetch(fs, index, at, next - at);
+            memcpy(fresh.view + at, old + at, (size_t)(next - at));
+            kept += next - at;
+            reach = next;
         }
+        at = next;
     }
     TmpCached *slot = error ? NULL : cached(fs, index);
     if (!slot) {
@@ -310,124 +392,141 @@ static int new_object(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     release_slot(slot);
     *slot = (TmpCached){.object = key, .handle = fresh.handle, .view = fresh.view, .length = fresh.length,
                         .fifo = slot->fifo, .fifo_generation = slot->fifo_generation};
-    node_mount(fs, node)->bytes += size - node->allocated;
+    node_mount(fs, node)->bytes += kept - node->charged;
     node->object = key;
     node->capacity = capacity;
-    node->allocated = size;
+    node->reach = reach;
+    node->charged = kept;
     return 0;
 }
 
-// Makes node `index`'s object hold at least `size` bytes, making the object when it has none.
-static int reserve(KernelTmpFs *fs, uint32_t index, uint64_t size) {
+// Makes node `index`'s object hold [from, to) for a write there (`writing`), and reach `to`, making
+// it, or a bigger one, when it has none that can. Where growing holds pages (!grows_free), they are
+// held for a mapping too (memory_object_locked, resize); on a POSIX host the object then only grows
+// to reach `to`, and a page is held once it is written. Only those pages are asked of the host: a
+// write a TiB past the end commits on Windows the page written. The mount is charged for the pages
+// held that were not. Under the lock.
+static int hold(KernelTmpFs *fs, uint32_t index, uint64_t from, uint64_t to, int writing) {
     Node *node = node_at(fs, index);
-    if (node->object && size <= node->allocated) return 0;
-    // Growing by half again keeps appends from asking the host each time.
-    uint64_t target = node->allocated + node->allocated / 2;
-    if (target < size) target = size;
-    if (target > UINT64_MAX - (PAGE - 1)) return -LINUX_EFBIG;
-    target = (target + PAGE - 1) & ~(uint64_t)(PAGE - 1);
-    if (target > node->capacity && size <= node->capacity) target = node->capacity;
+    if (to > (uint64_t)INT64_MAX) return -LINUX_EFBIG;
+    uint64_t lo = page_down(from), hi = from < to ? page_up(to) : lo, fresh = 0;
+    int error = writing || !grows_free() ? count_held(fs, index, lo, hi, 0, &fresh) : 0;
+    if (error) return error;
     const KernelTmpMount *super = node_mount(fs, node);
-    if (super->max_bytes && target - node->allocated > super->max_bytes - super->bytes) {
-        target = (size + PAGE - 1) & ~(uint64_t)(PAGE - 1);
-        if (target - node->allocated > super->max_bytes - super->bytes) return -LINUX_ENOSPC;
-    }
-    if (!node->object || target > node->capacity) {
+    if (super->max_bytes && fresh > super->max_bytes - super->bytes) return -LINUX_ENOSPC;
+    if (!node->object || hi > node->capacity) {
         // A fixed-size host section cannot be replaced while shared views still use it.
-        if (node->memfd && node_mapped(fs, node)) return -LINUX_EBUSY;
-        return new_object(fs, index, target);
+        if (node->object && node->memfd && node_mapped(fs, node)) return -LINUX_EBUSY;
+        // Half again what it could hold, so that appends move it seldom.
+        uint64_t want = node->object ? node->capacity + node->capacity / 2 : 0;
+        if (want < hi) want = hi;
+        if ((error = new_object(fs, index, want))) return error;
+        // The new one holds what the file has below its size: what the old held past it is gone.
+        if ((writing || !grows_free()) && (error = count_held(fs, index, lo, hi, 0, &fresh))) return error;
     }
-    unsigned char *view;
-    TmpCached *slot;
-    int error = view_of(fs, index, target, &view);
-    if (!error) error = handle_of(fs, index, &slot);
-    if (!error) error = host_memory_grow(slot->handle, view, node->allocated, target);
-    if (error) return error == -LINUX_ENOMEM ? -LINUX_ENOSPC : error;
-    node_mount(fs, node)->bytes += target - node->allocated;
-    node->allocated = target;
+    // Where growing is free the object reaches half again as far, so appends seldom ask the host.
+    uint64_t target = hi;
+    if (grows_free() && hi > node->reach) {
+        uint64_t further = node->reach + node->reach / 2;
+        if (further <= (uint64_t)INT64_MAX && page_up(further) > target) target = page_up(further);
+    }
+    if (grows_free() ? target > node->reach : fresh != 0) {
+        unsigned char *view;
+        TmpCached *slot;
+        error = view_of(fs, index, target, &view);
+        if (!error) error = handle_of(fs, index, &slot);
+        if (!error) error = host_memory_grow(slot->handle, view, lo, target);
+        if (error) return error == -LINUX_ENOMEM ? -LINUX_ENOSPC : error;
+    }
+    if (target > node->reach) node->reach = target;
+    node_mount(fs, node)->bytes += fresh;
+    node->charged += fresh;
     return 0;
 }
 
-// What node `index`'s object holds now: what was there before a reserve() that follows. A file's
-// size is not what its object holds: the file's bytes past it read as zero, and are not touched
-// through a view (core/host_memory.h), and they read as zero when the object grows.
-static uint64_t held_by(const KernelTmpFs *fs, uint32_t index) {
-    const Node *node = node_at(fs, index);
-    return node->object ? node->allocated : 0;
-}
-
-// 1 where an object grows for nothing (POSIX hosts: ftruncate of a memfd or an unlinked file, whose
-// pages cost nothing until written). There a file's object holds its whole size, as reserve() is
-// asked for it: a guest's MAP_SHARED mapping maps the object itself, and must reach every byte
-// below the size, also when the file grows under it or the mapping grows (mremap) without asking
-// tmpfs again. Where growing commits memory (a Windows section, a WebAssembly block), so does a
-// file that has been mapped (node->mapped, memory_object_locked); one never mapped holds only what
-// was written.
-static int grows_free(void) {
-    return host_memory_capacity(1) == UINT64_MAX;
-}
-
-// Makes node `index`'s object hold [0, end) and returns a view of it there, for a write below
-// `end`. Under the lock.
-static int hold_view(KernelTmpFs *fs, uint32_t index, uint64_t end, unsigned char **view) {
-    int error = reserve(fs, index, end);
-    return error ? error : view_of(fs, index, end, view);
+// Makes node `index`'s object hold [from, to) and returns a view of it there, for a write. Under
+// the lock.
+static int hold_view(KernelTmpFs *fs, uint32_t index, uint64_t from, uint64_t to, unsigned char **view) {
+    int error = hold(fs, index, from, to, 1);
+    return error ? error : view_of(fs, index, to, view);
 }
 
 // Copies [offset, offset + length) of node `index` to `buffer`: what its object does not hold reads
-// as zero. Under the lock.
+// as zero, and is not looked at. Under the lock.
 static int read_bytes(KernelTmpFs *fs, uint32_t index, uint64_t offset, void *buffer, uint64_t length) {
-    uint64_t held = held_by(fs, index), have = offset < held ? held - offset : 0;
-    if (have > length) have = length;
-    if (have) {
+    unsigned char *out = buffer;
+    for (uint64_t at = offset, end = offset + length; at < end;) {
+        uint64_t next;
+        int held, error = run_at(fs, index, at, end, &next, &held);
         unsigned char *view;
-        int error = view_of(fs, index, offset + have, &view);
+        if (!error && held && !(error = view_of(fs, index, next, &view))) {
+            fetch(fs, index, at, next - at);
+            memcpy(out + (at - offset), view + at, (size_t)(next - at));
+        } else if (!error) {
+            memset(out + (at - offset), 0, (size_t)(next - at));
+        }
         if (error) return error;
-        fetch(fs, index, offset, have);
-        memcpy(buffer, view + offset, (size_t)have);
+        at = next;
     }
-    memset((unsigned char *)buffer + have, 0, (size_t)(length - have));
     return 0;
 }
 
-// Zeroes what node `index` will read between its size and `end` (its new size), `held` being what
-// its object held before it grew (held_by). Only those bytes can be anything but zero: what the
-// file no longer held after a shrink the host did not take back (host_memory_trim), or what a
-// shared mapping wrote past the end. The rest the object grew by already reads as zero, so a
-// sparse file (ftruncate, a write far past the end, a snapshot's file) costs no more than the
-// memory it holds, whatever its size. Under the lock, `view` covering `end` or `held`.
-static void zero_tail(KernelTmpFs *fs, uint32_t index, uint64_t held, uint64_t end, unsigned char *view) {
-    uint64_t from = node_at(fs, index)->size;
-    if (end > held) end = held;
-    if (end <= from) return;
-    memset(view + from, 0, (size_t)(end - from));
-    publish(fs, index, from, end - from);
+// Zeroes what node `index`'s object holds of [from, to); the rest reads as zero already. Under the
+// lock.
+static int zero_held(KernelTmpFs *fs, uint32_t index, uint64_t from, uint64_t to) {
+    for (uint64_t at = from; at < to;) {
+        uint64_t next;
+        int held, error = run_at(fs, index, at, to, &next, &held);
+        unsigned char *view;
+        if (!error && held && !(error = view_of(fs, index, next, &view))) {
+            memset(view + at, 0, (size_t)(next - at));
+            publish(fs, index, at, next - at);
+        }
+        if (error) return error;
+        at = next;
+    }
+    return 0;
 }
 
-// Sets a node's size, keeping its contents up to it and zeroing what it grows by. Growing does not
-// grow the object, but where that is free or the file is mapped (grows_free): what the object does
-// not hold reads as zero, so a file of a TiB costs on every host what was written to it.
+// Zeroes what node `index` will read between its size and `end` (its new size), before it grows
+// there. Only what its object holds there can be anything but zero: what the file no longer held
+// after a shrink the host did not take back (host_memory_trim), or what a shared mapping wrote past
+// the end. The rest is not held and reads as zero, so a sparse file (ftruncate, a write far past
+// the end, a snapshot's file) costs no more than the pages it holds, whatever its size. The pages
+// from `gap` to `end` are not held after it grows (gap is where the caller holds them from), and
+// the file may have holes from then on (node->holes). Under the lock.
+static int zero_tail(KernelTmpFs *fs, uint32_t index, uint64_t end, uint64_t gap) {
+    Node *node = node_at(fs, index);
+    int error = zero_held(fs, index, node->size, end);
+    if (!error && page_up(node->size) < gap) node->holes = 1;
+    return error;
+}
+
+// Sets a node's size, keeping its contents up to it and zeroing what it grows by. Growing holds
+// nothing but where the file is mapped and growing holds pages (grows_free): a file of a TiB costs
+// on every host what was written to it.
 static int resize(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     Node *node = node_at(fs, index);
     if (size > (uint64_t)INT64_MAX) return -LINUX_EFBIG;
     if (size > node->size) {
-        uint64_t held = held_by(fs, index), end = size < held ? size : held;
-        unsigned char *view;
-        int error = grows_free() || node->mapped ? reserve(fs, index, size) : 0;
-        if (!error && end > node->size) {
-            error = view_of(fs, index, end, &view);
-            if (!error) zero_tail(fs, index, held, size, view);
-        }
+        int error = zero_tail(fs, index, size, page_up(size));
+        if (!error && (grows_free() || node->mapped)) error = hold(fs, index, node->size, size, 0);
         if (error) return error;
-    } else if (size < node->size && size < node->allocated && node->object) {
-        // Where the host can, what the file no longer holds goes back to it.
+    } else if (size < node->size && node->object && size < node->reach) {
+        // Where the host can, what the file no longer holds goes back to it, and its mount no longer
+        // counts it.
         TmpCached *slot;
-        if (!handle_of(fs, index, &slot) && !host_memory_trim(slot->handle, size)) {
-            node_mount(fs, node)->bytes -= node->allocated - size;
-            node->allocated = size;
+        uint64_t freed;
+        if (!count_held(fs, index, page_up(size), held_bound(node), 1, &freed) && !handle_of(fs, index, &slot) &&
+            !host_memory_trim(slot->handle, size)) {
+            if (freed > node->charged) freed = node->charged; // a guest's mapping wrote what was not charged
+            node_mount(fs, node)->bytes -= freed;
+            node->charged -= freed;
+            node->reach = size;
         }
     }
     node->size = size;
+    if (!size) node->holes = 0;
     return 0;
 }
 
@@ -626,7 +725,7 @@ static void node_unref(KernelTmpFs *fs, uint32_t index) {
         if (fs->store->xattrs[i].node == index) xattr_erase(fs->store, &fs->store->xattrs[i]);
     uint32_t own = node->entry;
     KernelTmpMount *mount = node_mount(fs, node);
-    mount->bytes -= node->allocated;
+    mount->bytes -= node->charged;
     --mount->inodes;
     if (node->object) drop_object(fs, index, node->object);
     TmpCached *slot = fs->cache && index <= fs->cache->high ? &fs->cache->slots[index - 1] : NULL;
@@ -907,7 +1006,7 @@ static int entry_path(const KernelTmpFs *fs, uint32_t entry, const char *suffix,
 
 // ---- Attributes -------------------------------------------------------------------------------
 
-static void fill_stat(const KernelTmpFs *fs, uint32_t index, KernelStat *out) {
+static void fill_stat(KernelTmpFs *fs, uint32_t index, KernelStat *out) {
     const Node *node = node_at(fs, index);
     memset(out, 0, sizeof(*out));
     out->dev = out->dev_minor = node_mount(fs, node)->device;
@@ -926,8 +1025,10 @@ static void fill_stat(const KernelTmpFs *fs, uint32_t index, KernelStat *out) {
         out->size = (int64_t)node->size;
     }
     out->blksize = 4096;
-    // The pages its object holds, as Linux counts a sparse file's.
-    uint64_t held = !node->object ? 0 : node->allocated < node->size ? node->allocated : node->size;
+    // The pages its object holds below its size, as Linux counts a sparse file's: the host's
+    // answer, a guest's shared mapping's writes included.
+    uint64_t held = 0;
+    if (is_type(node, MODE_REGULAR) && count_held(fs, index, 0, page_up(node->size), 1, &held)) held = node->charged;
     if (is_type(node, MODE_REGULAR)) out->blocks = (int64_t)((held + 4095) / 4096) * 8;
     out->atime = node->atime;
     out->mtime = node->mtime;
@@ -1054,12 +1155,12 @@ static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t leng
     uint64_t end = (uint64_t)offset + length;
     if ((node->seals & (SEAL_WRITE | SEAL_FUTURE_WRITE)) ||
         ((node->seals & SEAL_GROW) && end > node->size)) return -LINUX_EPERM;
+    // What the write leaves between the old end and itself reads as zero; it holds only the pages
+    // it writes.
     unsigned char *view;
-    uint64_t held = held_by(fs, file->node);
-    int error = hold_view(fs, file->node, end, &view);
+    int error = (uint64_t)offset > node->size ? zero_tail(fs, file->node, (uint64_t)offset, page_down((uint64_t)offset)) : 0;
+    if (!error) error = hold_view(fs, file->node, (uint64_t)offset, end, &view);
     if (error) return error;
-    // What the write leaves between the old end and itself reads as zero.
-    if ((uint64_t)offset > node->size) zero_tail(fs, file->node, held, (uint64_t)offset, view);
     memcpy(view + offset, buffer, length);
     publish(fs, file->node, (uint64_t)offset, length);
     if (end > node->size) node->size = end;
@@ -1121,6 +1222,22 @@ static int64_t file_write(void *object, const void *buffer, size_t length, unsig
     return count;
 }
 
+// lseek's SEEK_DATA and SEEK_HOLE: the pages the object holds are data, the rest holes, as Linux's
+// tmpfs answers them, by page. Under the lock.
+static int64_t seek_data_hole(KernelTmpFs *fs, uint32_t index, int64_t offset, int whence) {
+    uint64_t size = node_at(fs, index)->size;
+    int64_t generic = kernel_seek_data_hole((int64_t)size, offset, whence);
+    if (generic < 0 || !is_type(node_at(fs, index), MODE_REGULAR)) return generic;
+    for (uint64_t at = (uint64_t)offset; at < size;) {
+        uint64_t next;
+        int held, error = run_at(fs, index, at, size, &next, &held);
+        if (error) return error;
+        if (held == (whence == KERNEL_SEEK_DATA)) return (int64_t)at;
+        at = next;
+    }
+    return whence == KERNEL_SEEK_DATA ? -LINUX_ENXIO : (int64_t)size;
+}
+
 static int64_t file_lseek(void *object, int64_t offset, int whence) {
     enum { SET, CURRENT, END, DATA, HOLE };
     TmpFile *file = object;
@@ -1136,7 +1253,7 @@ static int64_t file_lseek(void *object, int64_t offset, int whence) {
     } else if (is_directory(node) && whence != SET && whence != CURRENT) {
         result = -LINUX_EINVAL;
     } else if (whence == DATA || whence == HOLE) {
-        result = next = kernel_seek_data_hole(size, offset, whence);
+        result = next = seek_data_hole(file->fs, file->node, offset, whence);
     } else if (whence >= SET && whence <= END) {
         int64_t base = whence == SET ? 0 : whence == CURRENT ? state->offset : size;
         if (!__builtin_add_overflow(base, offset, &next) && next >= 0) result = next;
@@ -1298,18 +1415,19 @@ static uint64_t identity_of(const KernelTmpFs *fs, const Node *node) {
     return (uint64_t)node_mount(fs, node)->device << IDENTITY_SHIFT | node->ino;
 }
 
-// The object to map. Its object holds the file's size, and from now on whatever size it grows to
+// The object to map. It reaches the file's size, and from now on whatever size it grows to
 // (node->mapped, resize): a mapping may reach any byte below it, and grow (mremap) or see the file
-// grow without asking again. Where the host commits an object's memory as it grows (a fixed
-// capacity), it also holds what the mapping reaches past the end, the file's size unchanged: a
-// sparse file that is mapped there costs its size (refactor/03-files.md, "稀疏文件").
+// grow without asking again. Where growing holds pages (a Windows section commits them), every
+// page the mapping reaches is held now, past the end too, the file's size unchanged: the Windows
+// worker does not commit a page when the guest touches it, so a sparse file that is mapped there
+// costs its size (refactor/03-files.md, "稀疏文件").
 static int memory_object_locked(KernelTmpFs *fs, uint32_t index, uint64_t end, int64_t *handle, uint64_t *capacity,
                                 uint64_t *inode) {
     Node *node = node_at(fs, index);
     if (!is_type(node, MODE_REGULAR)) return -LINUX_ENODEV;
-    uint64_t hold = grows_free() || end < node->size ? node->size : end;
+    uint64_t reach = grows_free() || end < node->size ? node->size : end;
     TmpCached *slot;
-    int error = reserve(fs, index, hold);
+    int error = hold(fs, index, 0, reach, 0);
     if (!error) error = handle_of(fs, index, &slot);
     if (error) return error;
     node->mapped = 1;
@@ -1654,15 +1772,9 @@ static int64_t ashmem_purge(KernelTmpFs *fs, uint64_t page) {
         KernelAshmemRange *range = &fs->store->ashmem_ranges[i];
         if (!range->node || range->purged) continue;
         Node *node = node_at(fs, range->node);
-        uint64_t end = range->end < node->size ? range->end : node->size, held = held_by(fs, range->node);
-        if (end > held) end = held; // what the object does not hold reads as zero already
-        if (end > range->start) {
-            unsigned char *view;
-            int error = view_of(fs, range->node, end, &view);
-            if (error) return error;
-            memset(view + range->start, 0, (size_t)(end - range->start));
-            publish(fs, range->node, range->start, end - range->start);
-        }
+        uint64_t end = range->end < node->size ? range->end : node->size;
+        int error = node->object ? zero_held(fs, range->node, range->start, end) : 0;
+        if (error) return error;
         range->purged = 1;
         count += (range->end - range->start) / page;
     }
@@ -1706,7 +1818,7 @@ int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const GuestMemory *
     }
     case ASHMEM_SET_SIZE:
         if (node->object || argument > INT64_MAX) result = -LINUX_EINVAL;
-        else node->size = argument;
+        else node->size = argument, node->holes = argument != 0; // nothing is held until it is mapped
         break;
     case ASHMEM_GET_SIZE:
         result = (int64_t)node->size;
@@ -2150,7 +2262,7 @@ static int make(KernelTmpFs *fs, KernelFsNode dir, const char *path, uint32_t mo
         size_t length = strlen(target);
         unsigned char *view;
         error = resize(fs, index, length);
-        if (!error) error = hold_view(fs, index, length, &view);
+        if (!error) error = hold_view(fs, index, 0, length, &view);
         if (!error) memcpy(view, target, length);
     }
     if (!error && !link_node(fs, found.dir, found.walk.name, index)) error = -LINUX_ENOSPC;
@@ -3144,7 +3256,7 @@ int kernel_tmpfs_segment_write(Instance *instance, uint32_t mount, uint64_t ino,
     uint32_t index = node_of_ino(fs, ino);
     unsigned char *target = NULL;
     error = !index ? -LINUX_ENOENT : offset > UINT64_MAX - size || offset + size > node_at(fs, index)->size
-                                         ? -LINUX_EINVAL : hold_view(fs, index, offset + size, &target);
+                                         ? -LINUX_EINVAL : hold_view(fs, index, offset, offset + size, &target);
     if (!error) {
         memcpy(target + offset, bytes, (size_t)size);
         publish(fs, index, offset, size);
@@ -3227,35 +3339,42 @@ static int put_node(KernelTmpFs *fs, SnapshotWriter *out, uint32_t index) {
         }
     }
     if (!is_type(node, MODE_REGULAR) && !is_type(node, MODE_LINK)) return 0;
-    // A link's object holds its target (make, restore_contents); a file's, what was written or mapped.
-    uint64_t held = held_by(fs, index), size = node->size < held ? node->size : held;
-    if (is_type(node, MODE_LINK) && size < node->size) return -LINUX_EIO;
+    // A link's object holds its target (make, restore_contents).
+    uint64_t size = node->size;
     unsigned char *view = NULL;
-    int error = size ? view_of(fs, index, size, &view) : 0;
-    if (error) return error;
-    fetch(fs, index, 0, size);
+    int error = 0;
     if (is_type(node, MODE_LINK)) {
+        if (size && !node->object) return -LINUX_EIO;
+        if (size && (error = view_of(fs, index, size, &view))) return error;
         snapshot_put_bytes(out, view, (size_t)size);
         return 0;
     }
-    // Runs of pages that hold something; the rest reads as zero, and so does all the object does not
-    // hold, which is not looked at.
-    for (uint64_t at = 0; at < size;) {
-        uint64_t page = size - at < PAGE ? size - at : PAGE;
-        if (all_zero(view + at, (size_t)page)) {
-            at += page;
-            continue;
+    // Runs of pages that hold something, among those the object holds: the rest reads as zero, and
+    // what the object does not hold is not looked at, so a sparse file costs what it holds.
+    for (uint64_t from = 0; from < size;) {
+        uint64_t stop;
+        int held;
+        if ((error = run_at(fs, index, from, size, &stop, &held))) return error;
+        if (held && (error = view_of(fs, index, stop, &view))) return error;
+        if (held) fetch(fs, index, from, stop - from);
+        for (uint64_t at = from; held && at < stop;) {
+            uint64_t page = stop - at < PAGE ? stop - at : PAGE;
+            if (all_zero(view + at, (size_t)page)) {
+                at += page;
+                continue;
+            }
+            uint64_t end = at + page;
+            while (end < stop) {
+                uint64_t next = stop - end < PAGE ? stop - end : PAGE;
+                if (all_zero(view + end, (size_t)next)) break;
+                end += next;
+            }
+            snapshot_put_u64(out, at);
+            snapshot_put_u64(out, end - at);
+            snapshot_put_bytes(out, view + at, (size_t)(end - at));
+            at = end;
         }
-        uint64_t end = at + page;
-        while (end < size) {
-            uint64_t next = size - end < PAGE ? size - end : PAGE;
-            if (all_zero(view + end, (size_t)next)) break;
-            end += next;
-        }
-        snapshot_put_u64(out, at);
-        snapshot_put_u64(out, end - at);
-        snapshot_put_bytes(out, view + at, (size_t)(end - at));
-        at = end;
+        from = stop;
     }
     snapshot_put_u64(out, 0);
     snapshot_put_u64(out, 0);
@@ -3340,7 +3459,7 @@ static int restore_contents(KernelTmpFs *fs, uint32_t index, uint64_t size, Snap
     if (error) return error;
     if (is_type(node, MODE_LINK)) {
         const void *target = restore_bytes(in, size);
-        if (target && size && !(error = hold_view(fs, index, size, &view))) memcpy(view, target, (size_t)size);
+        if (target && size && !(error = hold_view(fs, index, 0, size, &view))) memcpy(view, target, (size_t)size);
         return error ? error : in->error;
     }
     for (;;) {
@@ -3350,7 +3469,7 @@ static int restore_contents(KernelTmpFs *fs, uint32_t index, uint64_t size, Snap
         if (at > size || length > size - at) return -LINUX_EINVAL;
         const void *bytes = restore_bytes(in, length);
         if (!bytes) return in->error;
-        if ((error = hold_view(fs, index, at + length, &view))) return error;
+        if ((error = hold_view(fs, index, at, at + length, &view))) return error;
         memcpy(view + at, bytes, (size_t)length);
     }
 }

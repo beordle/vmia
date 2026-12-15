@@ -599,31 +599,65 @@ Windows 提交页），缩小时 Linux 把多出的部分还给宿主。Windows 
 靠 1.5 倍增长让追加很少搬家；否则每个小文件占 2 MiB，`apk add vim`（约 1900 个文件）在 4 GiB
 的模块内存里写到一半就 `ENOSPC`。
 
-**稀疏文件。** 文件的大小不是对象持有的字节数：`node->allocated` 可以小于 `node->size`，`[allocated, size)`
-读为零，也不经视图去碰（`core/host_memory.h`：对象没持有的字节不能经视图访问）。`resize` 变大时不再让对象
-跟着长，只清零对象**原先已持有**、落在旧末尾和新末尾之间的那一段（`zero_tail`：缩小时宿主没收回的部分，或
-`MAP_SHARED` 写到文件末尾之后的字节）；读（`pread`，以及走它的 `sendfile`、`splice`、`copy_file_range`）
-经 `read_bytes` 只拷对象持有的部分，其余填零；写（`pwrite`、符号链接的目标、快照恢复的每段数据、
-`kernel_tmpfs_segment_write`）经 `hold_view` 只让对象持有到所写的末尾；快照保存（`put_node`）只扫描对象持有的
-部分找非零页，格式不变（大小照旧单独记录，其余是空洞）；`ashmem` 的 purge 只清零持有的部分；`st_blocks`
-按持有的部分算（不超过大小）。以前 `resize` 先把对象预留到新大小，再把增长的每个字节都 `memset` 一遍：guest
-的 `truncate -s 1T` 要写 1 TiB 宿主内存，快照里一个自称 6 TiB 的文件也一样（检查 F 的超时，54-fuzzing.md 第 4 节）。
+**稀疏文件。** 文件的大小不是对象持有的字节数，对象持有的也不是一段前缀，而是**一组页**，由宿主记着、tmpfs
+去问（`core/host_memory.h` 的 `host_memory_extent`：从某个偏移起、全持有或全不持有的一段，到哪里结束）：
 
-例外是宿主让对象白白变长的地方和被映射过的文件。Linux 和 macOS（`grows_free`：memfd 或删掉的临时文件，
-`ftruncate` 不花内存）上 `resize` 仍让对象持有整个大小：guest 的 `MAP_SHARED` 映射的就是对象本身，文件在映射
-之下变大、或映射被 `mremap` 拉长而不再问 tmpfs 时，映射必须够得着大小以内的每个字节。Windows 的 section
-（提交页）和 WebAssembly 的块（整块占内存）上，文件一旦被映射（`node->mapped`，`memory_object_locked` 设上），
-对象就持有它的整个大小，以后变大也跟着预留，和以前一样；从没映射过的文件只持有写过的部分。
+- Linux 和 macOS：memfd 或删掉的临时文件本身有空洞，`lseek(SEEK_DATA/SEEK_HOLE)` 说哪里是数据，不碰任何页；
+  文件系统不支持时整段都算持有（退回旧的行为）。
+- Windows：`SEC_RESERVE` section 的页逐页提交，`VirtualQuery` 在本进程的视图上说哪些是 `MEM_COMMIT`（提交是
+  section 的，各视图、各进程看到的一样）。
+- WebAssembly（`host/nommu`）：对象整块占内存（wasm 的内存没有只预留不提交的页），但也按页记一张位图，
+  `host_memory_grow` 标上；所以读、存快照、`SEEK_HOLE` 也按写过的页算，内存仍是对象的容量。
 
-所以 1 TiB 只写了几个字节的文件在每个宿主上都只花写过的部分：Linux 上由 `tests/linux/sparse.c`（检查 L 的
-`shadow-sparse`，与宿主内核的输出比对）验证；WebAssembly 上由 `tests/wasm/shared_memory.c` 的稀疏 memfd 部分
-（检查 V，在 Node 里真正运行 `vmia.wasm`，与原生输出比对；改之前 `ftruncate` 到 1 TiB 就失败）验证。
+`host_memory_grow(from, to)` 只让 `[from, to)` 可用：Windows 只提交这些页，WebAssembly 只标这些页，POSIX 让文件
+至少这么长（页写了才算持有）。tmpfs 不另记哪些页被持有（不让两份记录对不上），节点上只有三样：`reach` 是
+tmpfs 让对象长到的地方，过了它所在的页对象什么也不持有，不必问宿主（追加写不额外问宿主）；`charged` 是挂载
+（`statfs`、`size=` 限额）为它记的字节，即 tmpfs 让对象持有的页；`holes` 为 0 时文件大小以内的页全被持有，
+读写不问宿主（普通文件的读写没有额外的系统调用），文件变大而中间有页没写（`ftruncate`、写到末尾之后、快照
+恢复）时置 1。宿主不知道的那一面：guest 经 `MAP_SHARED` 映射写进 POSIX 对象的空洞，宿主知道（`st_blocks`、
+`SEEK_DATA` 看得到），但挂载的计数不知道，`size=` 限额不拦它（Linux 会在缺页时计入并 `SIGBUS`）；缩小时
+还给宿主的字节从 `charged` 里减，不超过它。
 
-没做的、没跑的：Windows 只编译过，没有运行；macOS 只编译过（规则和 Linux 相同）。Windows 和 WebAssembly 的
-对象没有按页稀疏的形式，所以写到远在已持有部分之后的地方（如 1 TiB 文件中间写一个字节），对象要持有到那个
-偏移，提交或占下这么多内存，`ENOSPC`；被映射的稀疏文件在那里同样花它的整个大小。`SEEK_DATA`/`SEEK_HOLE`
-仍把整个文件当作数据。Linux 和 macOS 上对象持有整个大小，`st_blocks` 仍按大小算，快照保存仍逐页扫描整个
-文件（2 GiB 的空文件这里约 1.8 s），1 TiB 的稀疏文件实际上存不了快照；挂载的 `size=` 限额在那里也按大小计。
+用到它的地方（`core/fs/tmpfs.c`，`run_at` 一段一段地走）：
+
+- 写（`pwrite`、符号链接的目标、快照恢复的每段数据、`kernel_tmpfs_segment_write`）经 `hold` 只持有所写的页：
+  Windows 上在 1 TiB 文件末尾前写一个字节只提交那一页，挂载只记那一页。没持有的页按需要换一个更大的对象
+  （Windows 的 section 和 WebAssembly 的块容量固定）时只拷旧对象持有的页（`new_object`）。
+- 读（`pread`，以及走它的 `sendfile`、`splice`、`copy_file_range`）经 `read_bytes` 只经视图拷持有的页，其余填
+  零，不碰没持有的页（Windows 上碰了会出错）。
+- 变大（`resize`、写到末尾之后）只清零旧末尾和新末尾之间**持有的**页（`zero_tail`：缩小时宿主没收回的部分，
+  或 `MAP_SHARED` 写到文件末尾之后的字节）；对象不跟着长，除了宿主让对象白白变长的地方（`grows_free`，POSIX：
+  `ftruncate` 不花内存，guest 的 `MAP_SHARED` 映射的就是对象本身，文件在映射之下变大、或映射被 `mremap` 拉长而
+  不再问 tmpfs 时，映射必须够得着大小以内的每个字节）和被映射过的文件（`node->mapped`：Windows 和 WebAssembly
+  上新长出的页随即持有）。
+- 快照保存（`put_node`）只扫描持有的页找非零页，格式不变（大小照旧单独记录，其余是空洞）：1 TiB 只写了一页的
+  文件，保存的是那一页，花的时间也是那一页的（Linux 也是：以前对象持有整个大小，要逐页扫描整个文件，
+  2 GiB 的空文件约 1.8 s）。
+- `lseek` 的 `SEEK_DATA`/`SEEK_HOLE` 按页报告空洞，和 Linux 的 tmpfs 一样；`st_blocks` 是大小以内持有的页
+  （宿主的回答，映射写进去的也算）；`ashmem` 的 purge 只清零持有的页。
+
+以前 `resize` 先把对象预留到新大小，再把增长的每个字节都 `memset` 一遍：guest 的 `truncate -s 1T` 要写 1 TiB
+宿主内存，快照里一个自称 6 TiB 的文件也一样（检查 F 的超时，54-fuzzing.md 第 4 节）；后来对象持有一段前缀，
+Windows 上写到 1 TiB 处要提交前面的整个 TiB。
+
+验证：`tests/linux/sparse.c`（检查 L 的 `shadow-sparse`，与宿主内核的输出逐行比对）在 1 TiB 的 memfd 和 `/dev/shm`
+文件末尾前 1 MiB 写一个字节，比对从 0、在那一页里、在它之后的 `SEEK_DATA`/`SEEK_HOLE`，`st_blocks`，以及
+前后的零；`tests/core/test_tmpfs_memory.c`（检查 E）的 `test_sparse` 断言同样的空洞，快照只有那一页那么大
+（按写出的字节断言，不按时间），恢复后空洞还在，缩小把页还回去；WebAssembly 上 `tests/wasm/shared_memory.c`
+的稀疏 memfd 部分（检查 V，在 Node 里真正运行 `vmia.wasm`，与原生输出比对）。
+
+Windows：`tests/linux/smoke.c` 的 `memfd-sparse-seek`、`memfd-sparse-blocks`、`memfd-sparse-read`（1 GiB 的
+memfd，末尾前 1 MiB 写一个字节；`st_blocks` 是宿主说的提交页数，所以它为 8 就是只提交了那一页）在 Linux 上与
+原生一样通过，CI 的 Windows 机器（`tests/windows/native_smoke.py`）会跑它们。用 1 GiB 而不是 1 TiB：section 的
+容量要盖过写的偏移，分页文件 section 很可能按容量预先分配原型页表项（1 TiB 的约 2 GiB 换页池），没有验证。
+
+没做的、没跑的：Windows 只编译过，这里没有运行（没有 wine）；`VirtualQuery` 看得到别的视图、别的进程提交的页，
+是按文档说的，没在 Windows 上验证。
+macOS 只编译过（规则和 Linux 相同，`SEEK_DATA` 在 APFS 上有，粒度可能不是页）。Windows 和 WebAssembly 上被
+映射的文件，映射够得着的页在 `mmap` 时就全部提交或标上（`memory_object_locked`）：Windows worker 的异常处理
+不在 guest 碰到没提交的页时提交它，所以被映射的稀疏文件在那里仍花它的整个大小（1 TiB 的会 `ENOSPC`）。
+WebAssembly 的对象容量就是内存，写到 1 TiB 处要 1 TiB 的容量，仍是 `ENOSPC`（可以接受：wasm 的内存不能只预留）。
+POSIX 上映射写进空洞的页不计入挂载的 `size=`（见上）。
 
 **`mmap(MAP_SHARED)`。** `KernelFileOps.memory_object` 给出对象在本进程的句柄：Linux worker 直接 `mmap` 这个 memfd，
 Windows 把 section 的句柄复制一份做视图（`MmSource.object`，`windows/memory.c` 的 `open_section`），macOS 映射那个临时文件。
