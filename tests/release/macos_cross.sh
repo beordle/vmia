@@ -478,7 +478,12 @@ if [ "$x86" = 0 ]; then skip 'no x86-64 root or no Rosetta'; else snapshot_here 
 # Each line it prints is also kept with the seconds since the restore started (NAME.stamped); if
 # it still runs after 100 seconds, the state of vmia's processes (ps, and sample(1)'s stacks) is
 # printed before the limit ends it; when it ran 20 seconds or more, the gaps of a second or more
-# between its lines are.
+# between its lines are. It fails when its first line, or any line after another, took 30 seconds
+# or more: the shell's lines are 0.1 s apart and the restore takes seconds, so only a wait woken by
+# a timeout instead of the event it waits for takes that long. A relay that measured its scans
+# for children on the guest's clock, which the restore set back by as long as this Mac had been up
+# beyond the snapshot's guest time, waited minutes for the end of the restored sleep
+# (refactor/11-snapshot.md, "Darwin 上恢复的子进程的结束").
 restore_from() {
     rm -f "$work/$1.status"
     { limit 120 "$vmia" restore --root "$2" "$fixtures/$1.snap" 2>&1; echo "$?" >"$work/$1.status"; } |
@@ -501,7 +506,12 @@ restore_from() {
             "$((waited / 10))"
         awk '{ if (NR == 1 || $1 - last >= 1) print "      " $0; last = $1 }' "$work/$1.stamped" | head -n 40
     fi
-    if [ "$(cat "$work/$1.status" 2>/dev/null)" = 0 ] && counts_on "$fixtures/$1.before" "$work/$1.after"; then
+    # The longest wait for a line: the first one's from the start, each other's from the one before.
+    pause=$(awk '{ gap = $1 - last; if (gap > most) most = gap; last = $1 } END { printf "%d", most }' \
+        "$work/$1.stamped" 2>/dev/null)
+    if [ "${pause:-0}" -ge 30 ]; then
+        fail "a line came $pause s after the one before it (or the start): a wait woke on a timeout, not on its event"
+    elif [ "$(cat "$work/$1.status" 2>/dev/null)" = 0 ] && counts_on "$fixtures/$1.before" "$work/$1.after"; then
         pass
     elif grep -q 'cannot run on this CPU' "$work/$1.after"; then
         fail "this CPU (Rosetta's, or an Intel Mac's) lacks a feature of the snapshot's CPU baseline (MANIFEST): $(grep -v '^tick ' "$work/$1.after" | tail -n 3)"
