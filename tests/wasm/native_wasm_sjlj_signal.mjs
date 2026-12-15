@@ -444,16 +444,199 @@ int main() {
 }
 `);
 
+// 6. Round-3: dlopen'd .so signal handler (with siglongjmp back to main) + setitimer/SIGALRM +
+//    SIGCHLD waitpid reaper + fork pending-signal clearing + nested depth-2 siglongjmp + spill across read().
+fs.writeFileSync(path.join(srcDir, 'libtest_rt3.c'), `
+#define _GNU_SOURCE
+#include <signal.h>
+#include <setjmp.h>
+
+static volatile sig_atomic_t g_so_sig_cnt = 0;
+static sigjmp_buf *g_so_jb = 0;
+
+void so_sig_handler(int sig) {
+    if (sig == SIGINT) g_so_sig_cnt++;
+    if (g_so_jb) {
+        sigjmp_buf *jb = g_so_jb;
+        g_so_jb = 0;
+        siglongjmp(*jb, 66);
+    }
+}
+
+int so_get_cnt(void) { return (int)g_so_sig_cnt; }
+void so_set_jb(sigjmp_buf *jb) { g_so_jb = jb; }
+`);
+
+fs.writeFileSync(path.join(srcDir, 'test_rt3.c'), `
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <unistd.h>
+#include <errno.h>
+#include <time.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <dlfcn.h>
+
+static volatile sig_atomic_t g_alrm = 0;
+static volatile sig_atomic_t g_chld_reaped = 0, g_chld_code = -1;
+static volatile sig_atomic_t g_usr1 = 0, g_usr2 = 0;
+static sigjmp_buf g_nest_jb;
+
+static void on_sigalrm(int sig) { if (sig == SIGALRM) g_alrm++; }
+
+static void on_sigchld(int sig) {
+    (void)sig;
+    int st = 0;
+    pid_t p;
+    while ((p = waitpid(-1, &st, WNOHANG)) > 0) {
+        g_chld_reaped++;
+        if (WIFEXITED(st)) g_chld_code = WEXITSTATUS(st);
+    }
+}
+
+static void on_usr1(int sig) { if (sig == SIGUSR1) g_usr1++; }
+
+static void on_nest_u1(int sig) { (void)sig; g_usr1++; raise(SIGUSR2); }
+static void on_nest_u2(int sig) { (void)sig; g_usr2++; siglongjmp(g_nest_jb, 99); }
+
+__attribute__((noinline))
+static int add_read_spill(int fd, int a, int b) {
+    char c = 0;
+    return a + (int)read(fd, &c, 1) + b + (int)c;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 99;
+    if (strcmp(argv[1], "alarm") == 0) {
+        struct sigaction sa = {0};
+        sa.sa_handler = on_sigalrm;
+        sa.sa_flags = SA_RESTART;
+        if (sigaction(SIGALRM, &sa, NULL) != 0) return 1;
+        struct itimerval it;
+        memset(&it, 0xaa, sizeof(it));
+        it.it_interval.tv_sec = 0; it.it_interval.tv_usec = 0;
+        it.it_value.tv_sec = 0; it.it_value.tv_usec = 30000;
+        if (setitimer(ITIMER_REAL, &it, NULL) != 0) return 2;
+        int pr = pause();
+        int perr = errno;
+        printf("ALARM_OK:%d,%d,%d\\n", pr, perr, (int)g_alrm);
+        return (pr == -1 && perr == EINTR && g_alrm == 1) ? 0 : 3;
+    }
+    if (strcmp(argv[1], "sigchld") == 0) {
+        struct sigaction sa = {0};
+        sa.sa_handler = on_sigchld;
+        if (sigaction(SIGCHLD, &sa, NULL) != 0) return 1;
+        pid_t pid = fork();
+        if (pid < 0) return 2;
+        if (pid == 0) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000 };
+            nanosleep(&ts, NULL);
+            _exit(42);
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000000 };
+        nanosleep(&ts, NULL);
+        printf("SIGCHLD_OK:%d,%d\\n", (int)g_chld_reaped, (int)g_chld_code);
+        return (g_chld_reaped == 1 && g_chld_code == 42) ? 0 : 3;
+    }
+    if (strcmp(argv[1], "fork_pending") == 0) {
+        struct sigaction sa = {0};
+        sa.sa_handler = on_usr1;
+        if (sigaction(SIGUSR1, &sa, NULL) != 0) return 1;
+        sigset_t blk;
+        sigemptyset(&blk); sigaddset(&blk, SIGUSR1);
+        if (sigprocmask(SIG_BLOCK, &blk, NULL) != 0) return 2;
+        raise(SIGUSR1);
+        pid_t pid = fork();
+        if (pid < 0) return 3;
+        if (pid == 0) {
+            sigprocmask(SIG_UNBLOCK, &blk, NULL);
+            if (g_usr1 != 0) _exit(10);
+            raise(SIGUSR1);
+            _exit(g_usr1 == 1 ? 0 : 11);
+        }
+        int st = 0;
+        if (waitpid(pid, &st, 0) != pid) return 4;
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 5;
+        sigprocmask(SIG_UNBLOCK, &blk, NULL);
+        printf("FORK_PENDING_OK:%d\\n", (int)g_usr1);
+        return (g_usr1 == 1) ? 0 : 6;
+    }
+    if (strcmp(argv[1], "nested_longjmp") == 0) {
+        struct sigaction s1 = {0}, s2 = {0};
+        s1.sa_handler = on_nest_u1;
+        s2.sa_handler = on_nest_u2;
+        if (sigaction(SIGUSR1, &s1, NULL) != 0) return 1;
+        if (sigaction(SIGUSR2, &s2, NULL) != 0) return 2;
+        int r = sigsetjmp(g_nest_jb, 1);
+        if (r == 0) { raise(SIGUSR1); return 3; }
+        s1.sa_handler = on_usr1;
+        sigaction(SIGUSR1, &s1, NULL);
+        raise(SIGUSR1);
+        printf("NESTED_LJ_OK:%d,%d,%d\\n", r, (int)g_usr1, (int)g_usr2);
+        return (r == 99 && g_usr1 == 2 && g_usr2 == 1) ? 0 : 4;
+    }
+    if (strcmp(argv[1], "so_handler") == 0) {
+        void *h = dlopen("libtest_rt3.so", RTLD_NOW);
+        if (!h) return 1;
+        void (*sh)(int) = (void (*)(int))dlsym(h, "so_sig_handler");
+        int (*get_cnt)(void) = (int (*)(void))dlsym(h, "so_get_cnt");
+        void (*set_jb)(sigjmp_buf *) = (void (*)(sigjmp_buf *))dlsym(h, "so_set_jb");
+        if (!sh || !get_cnt || !set_jb) return 2;
+        struct sigaction sa = {0};
+        sa.sa_handler = sh;
+        if (sigaction(SIGINT, &sa, NULL) != 0) return 3;
+        int r = sigsetjmp(g_nest_jb, 1);
+        if (r != 0) {
+            printf("SO_HANDLER_OK:%d,%d\\n", r, get_cnt());
+            dlclose(h);
+            return (r == 66 && get_cnt() == 1) ? 0 : 4;
+        }
+        set_jb(&g_nest_jb);
+        write(1, "READY\\n", 6);
+        char c;
+        read(0, &c, 1);
+        return 5;
+    }
+    if (strcmp(argv[1], "spill_sjlj") == 0) {
+        int pfd[2];
+        if (pipe(pfd) != 0) return 1;
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(pfd[0]);
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 15000000 };
+            nanosleep(&ts, NULL);
+            write(pfd[1], "A", 1);
+            _exit(0);
+        }
+        close(pfd[1]);
+        int val = add_read_spill(pfd[0], 10, 20);
+        close(pfd[0]);
+        waitpid(pid, NULL, 0);
+        printf("SPILL_SJLJ_OK:%d\\n", val);
+        return (val == 96) ? 0 : 2;
+    }
+    return 98;
+}
+`);
+
 const libJmpPath = path.join(rootDir, 'lib', 'wasm32', 'libjmp.so');
+const libRt3Path = path.join(rootDir, 'lib', 'wasm32', 'libtest_rt3.so');
 const binSjljPath = path.join(rootDir, 'bin', 'test_sjlj_sig');
 const binTtyPath = path.join(rootDir, 'bin', 'test_tty_sigint');
 const binRt2Path = path.join(rootDir, 'bin', 'test_rt2');
 const binRt2CppPath = path.join(rootDir, 'bin', 'test_rt2_cpp');
+const binRt3Path = path.join(rootDir, 'bin', 'test_rt3');
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libjmp.c'), '-o', libJmpPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libtest_rt3.c'), '-o', libRt3Path], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_sjlj_sig.c'), libJmpPath, '-o', binSjljPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_tty_sigint.c'), '-o', binTtyPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt2.c'), '-o', binRt2Path], { stdio: 'inherit' });
 execFileSync(vmiaCxx, ['-O2', '-std=c++17', path.join(srcDir, 'test_rt2_cpp.cpp'), '-o', binRt2CppPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'test_rt3.c'), '-o', binRt3Path], { stdio: 'inherit' });
 
 const packPath = path.join(outDir, 'root.pack');
 execFileSync('python3', [path.join(repoRoot, 'runtime', 'tools', 'pack_rootfs.py'), rootDir, packPath], { stdio: 'inherit' });
@@ -622,4 +805,17 @@ await runCheck('ppoll_mask', '/bin/test_rt2', ['ppoll_mask'], 0, 'PPOLL_MASK:-1,
 await runCheck('sigsuspend', '/bin/test_rt2', ['sigsuspend'], 0, 'SIGSUSPEND:-1,4,1');
 await runCheck('fork_sjlj', '/bin/test_rt2', ['fork_sjlj'], 0, 'FORK_SJLJ:22,11');
 
-console.log('wasm: native wasm32 Wasm-EH SJLJ + signals (14 cases: cross-.so, C++ interop, nested SA_SIGINFO, 3x Ctrl+C REPL, SA_RESTART, ppoll/sigsuspend, execve, fork, SIG_DFL 130) ok');
+// Runs 15..20: Round-3 torture regressions
+await runCheck('alarm_setitimer', '/bin/test_rt3', ['alarm'], 0, 'ALARM_OK:-1,4,1');
+await runCheck('sigchld_reaper', '/bin/test_rt3', ['sigchld'], 0, 'SIGCHLD_OK:1,42');
+await runCheck('fork_pending', '/bin/test_rt3', ['fork_pending'], 0, 'FORK_PENDING_OK:1');
+await runCheck('nested_longjmp', '/bin/test_rt3', ['nested_longjmp'], 0, 'NESTED_LJ_OK:99,2,1');
+{
+  let sent = false;
+  await runCheck('so_handler_ctrlc', '/bin/test_rt3', ['so_handler'], 0, 'SO_HANDLER_OK:66,1', (out, vm) => {
+    if (!sent && out.includes('READY')) { sent = true; setTimeout(() => vm.input(new Uint8Array([0x03])), 20); }
+  });
+}
+await runCheck('spill_sjlj', '/bin/test_rt3', ['spill_sjlj'], 0, 'SPILL_SJLJ_OK:96');
+
+console.log('wasm: native wasm32 Wasm-EH SJLJ + signals (20 cases: cross-.so, C++ interop, nested SA_SIGINFO, 3x Ctrl+C REPL, SA_RESTART, ppoll/sigsuspend, setitimer/SIGALRM, SIGCHLD reaper, .so Ctrl+C handler, execve, fork, SIG_DFL 130) ok');

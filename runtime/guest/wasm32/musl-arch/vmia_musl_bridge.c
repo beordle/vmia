@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/time.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -67,12 +68,17 @@ enum {
     VNR_PWRITE64 = 68,
     VNR_PSELECT6 = 72,
     VNR_PPOLL = 73,
+    VNR_UTIMENSAT = 88,
     VNR_SET_TID_ADDRESS = 96,
     VNR_NANOSLEEP = 101,
+    VNR_GETITIMER = 102,
+    VNR_SETITIMER = 103,
     VNR_CLOCK_GETTIME = 113,
     VNR_CLOCK_GETRES = 114,
+    VNR_CLOCK_NANOSLEEP = 115,
     VNR_RT_SIGACTION = 134,
     VNR_RT_SIGPROCMASK = 135,
+    VNR_RT_SIGTIMEDWAIT = 137,
     VNR_GETPID = 172,
     VNR_SENDMSG = 211,
     VNR_RECVMSG = 212,
@@ -391,6 +397,54 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
             int64_t r = vmia_syscall(n, a0, tp ? (int64_t)(uintptr_t)&kts : 0, 0, 0, 0, 0);
             if (r == 0 && tp) { tp->tv_sec = kts.tv_sec; tp->tv_nsec = (long)kts.tv_nsec; }
             return (long)r;
+        }
+        case VNR_CLOCK_NANOSLEEP: {
+            const struct timespec *req = (const struct timespec *)(uintptr_t)a2;
+            struct timespec *rem = (struct timespec *)(uintptr_t)a3;
+            if (!req) return -EFAULT;
+            vmia_ts64_t kreq = { req->tv_sec, (int64_t)req->tv_nsec };
+            vmia_ts64_t krem = { 0, 0 };
+            int64_t r = vmia_syscall(VNR_CLOCK_NANOSLEEP, a0, a1, (int64_t)(uintptr_t)&kreq,
+                                     rem ? (int64_t)(uintptr_t)&krem : 0, 0, 0);
+            if (r < 0 && rem) { rem->tv_sec = krem.tv_sec; rem->tv_nsec = (long)krem.tv_nsec; }
+            return (long)r;
+        }
+        case VNR_UTIMENSAT: {
+            const struct timespec *ts = (const struct timespec *)(uintptr_t)a2;
+            vmia_ts64_t kts[2];
+            if (ts) {
+                kts[0].tv_sec = ts[0].tv_sec; kts[0].tv_nsec = (int64_t)ts[0].tv_nsec;
+                kts[1].tv_sec = ts[1].tv_sec; kts[1].tv_nsec = (int64_t)ts[1].tv_nsec;
+            }
+            return (long)vmia_syscall(VNR_UTIMENSAT, vmia_arg(a0), vmia_arg(a1),
+                                      ts ? (int64_t)(uintptr_t)kts : 0, vmia_arg(a3), 0, 0);
+        }
+        case VNR_GETITIMER:
+        case VNR_SETITIMER: {
+            /* On 32-bit musl (sizeof(time_t) > sizeof(long)), setitimer/getitimer pass long[4]. */
+            const long *nv32 = (n == VNR_SETITIMER) ? (const long *)(uintptr_t)a1 : NULL;
+            long *ov32 = (n == VNR_SETITIMER) ? (long *)(uintptr_t)a2 : (long *)(uintptr_t)a1;
+            int64_t knv[4], kov[4] = {0, 0, 0, 0};
+            if (nv32) {
+                knv[0] = (int64_t)nv32[0]; knv[1] = (int64_t)nv32[1];
+                knv[2] = (int64_t)nv32[2]; knv[3] = (int64_t)nv32[3];
+            }
+            int64_t r = (n == VNR_SETITIMER)
+                ? vmia_syscall(VNR_SETITIMER, a0, nv32 ? (int64_t)(uintptr_t)knv : 0,
+                               ov32 ? (int64_t)(uintptr_t)kov : 0, 0, 0, 0)
+                : vmia_syscall(VNR_GETITIMER, a0, ov32 ? (int64_t)(uintptr_t)kov : 0, 0, 0, 0, 0);
+            if (r == 0 && ov32) {
+                ov32[0] = (long)kov[0]; ov32[1] = (long)kov[1];
+                ov32[2] = (long)kov[2]; ov32[3] = (long)kov[3];
+            }
+            return (long)r;
+        }
+        case VNR_RT_SIGTIMEDWAIT: {
+            const struct timespec *ts = (const struct timespec *)(uintptr_t)a2;
+            vmia_ts64_t kts;
+            if (ts) { kts.tv_sec = ts->tv_sec; kts.tv_nsec = (int64_t)ts->tv_nsec; }
+            return (long)vmia_syscall(VNR_RT_SIGTIMEDWAIT, vmia_arg(a0), vmia_arg(a1),
+                                      ts ? (int64_t)(uintptr_t)&kts : 0, (int64_t)(uint32_t)a3, 0, 0);
         }
         default:
             return (long)vmia_syscall(n, vmia_arg(a0), vmia_arg(a1), vmia_arg(a2),
