@@ -28,10 +28,16 @@ if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then
 fi
 python3 "$repo/tests/wasm/image_tool.py" "$out/vmia.wasm" "${ZIG:-zig}" "$node"
 "$node" "$repo/tests/wasm/native_wasm_guest.mjs" "$out/vmia.wasm" "${ZIG:-zig}" "$out/native-wasm-guest"
+python3 "$runtime/tools/build_guest_musl_sdk.py" "$out/musl-sdk"
+"$node" "$repo/tests/wasm/native_wasm_dylink_advanced.mjs" "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-adv"
+"$node" "$repo/tests/wasm/native_wasm_sjlj_signal.mjs" "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-sjlj"
 root=${VMIA_TEST_ROOTFS:-}
 if [ -z "$root" ] || [ ! -x "$root/bin/busybox" ]; then
     printf '%s\n' 'wasm: no VMIA_TEST_ROOTFS with /bin/busybox: built vmia.wasm, ran nothing'
     exit 0
+fi
+if [ -x "$root/sbin/apk" ]; then
+    "$node" "$repo/tests/wasm/native_wasm_apk_overlay.mjs" "$out/vmia.wasm" "$out/musl-sdk" "$root" "$out/native-wasm-apk"
 fi
 python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from pack_rootfs import pack_rootfs
 pack_rootfs(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), (".",))' "$runtime/tools" "$root" "$out/rootfs.pack"

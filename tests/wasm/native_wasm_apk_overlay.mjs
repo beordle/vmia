@@ -119,7 +119,11 @@ fs.writeFileSync(tamperedApk, origBytes);
 // 4. Prepare Alpine minirootfs with our public key + local overlay repo
 const alpineDir = path.join(workDir, 'alpine');
 fs.mkdirSync(alpineDir, { recursive: true });
-execFileSync('tar', ['-xzf', alpineTarGz, '-C', alpineDir], { stdio: 'inherit' });
+if (fs.statSync(alpineTarGz).isDirectory()) {
+  fs.cpSync(alpineTarGz, alpineDir, { recursive: true, verbatimSymlinks: true });
+} else {
+  execFileSync('tar', ['-xzf', alpineTarGz, '-C', alpineDir], { stdio: 'inherit' });
+}
 fs.copyFileSync(pubKey, path.join(alpineDir, 'etc', 'apk', 'keys', 'vmia.rsa.pub'));
 fs.writeFileSync(path.join(alpineDir, 'etc', 'apk', 'repositories'), '/var/cache/vmia-repo\n');
 fs.cpSync(repoDir, path.join(alpineDir, 'var', 'cache', 'vmia-repo'), { recursive: true });
