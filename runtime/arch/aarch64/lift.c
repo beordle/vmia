@@ -1254,6 +1254,40 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
                 return 0;
             }
         }
+
+        // 3g. AdvSIMD load single structure and replicate to all lanes (LD1R..LD4R, no-offset & post-index)
+        if ((insn & 0xbfdfe000u) == 0x0d40c000u || (insn & 0xbfe0e000u) == 0x0dc0c000u) {
+            unsigned q = (insn >> 30) & 1u;
+            unsigned post = (insn >> 23) & 1u;
+            unsigned R = (insn >> 21) & 1u;
+            unsigned S = (insn >> 12) & 1u;
+            unsigned size = (insn >> 10) & 3u;
+            if (!(size == 3 && !q)) {
+                unsigned nregs = (S << 1) + R + 1u; // 1..4
+                unsigned eb = 1u << size;
+                unsigned reg_bytes = q ? 16u : 8u;
+                unsigned lanes = reg_bytes / eb;
+                IrType ety = eb == 1 ? IR_I8 : (eb == 2 ? IR_I16 : (eb == 4 ? IR_I32 : IR_I64));
+                IrValue base = get_reg(b, rn, 1, 1);
+                unsigned fl = mem_flags(rn);
+                IrValue vals[4];
+                for (unsigned r = 0; r < nregs; ++r) {
+                    IrValue addr = r ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, (uint64_t)r * eb)) : base;
+                    vals[r] = ir_load(b, ety, addr, fl);
+                }
+                if (post) {
+                    IrValue inc = (rm == 31) ? ir_const(b, IR_I64, (uint64_t)nregs * eb) : get_reg(b, rm, 1, 0);
+                    put_reg(b, rn, 1, 1, ir_bin(b, IR_ADD, base, inc));
+                }
+                for (unsigned r = 0; r < nregs; ++r) {
+                    unsigned vreg = (rd + r) & 31u;
+                    if (!q) ir_put(b, AARCH64_SLOT_VREG(vreg) + 8u, ir_const(b, IR_I64, 0));
+                    for (unsigned lane = 0; lane < lanes; ++lane)
+                        ir_put(b, AARCH64_SLOT_VREG(vreg) + lane * eb, vals[r]);
+                }
+                return 0;
+            }
+        }
     }
 
     // 4. Data Processing -- Register (bits [27:25] == 101)
@@ -1515,6 +1549,27 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
             ir_put(b, AARCH64_SLOT_Z, eq);
             ir_put(b, AARCH64_SLOT_C, ir_bin(b, IR_XOR, lt, ir_const(b, IR_I32, 1)));
             ir_put(b, AARCH64_SLOT_V, unord);
+            if (fh) fh->kind = FH_NONE;
+            return 0;
+        }
+        // 5c2. Scalar FP conditional compare: FCCMP / FCCMPE
+        if ((insn & 0x5f200c00u) == 0x1e200400u && ftype <= 1) {
+            unsigned cond = (insn >> 12) & 0xfu;
+            unsigned nzcv = insn & 0xfu;
+            IrValue take = eval_cond(b, cond, fh);
+            IrType ty = ftype == 0 ? IR_I32 : IR_I64;
+            IrValue vn = ir_get(b, ty, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, ty, AARCH64_SLOT_VREG(rm));
+            IrValue eq = ir_cmp(b, IR_FEQ, vn, vm);
+            IrValue lt = ir_cmp(b, IR_FLT, vn, vm);
+            IrValue gt = ir_cmp(b, IR_FLT, vm, vn);
+            IrValue ord = ir_bin(b, IR_OR, eq, ir_bin(b, IR_OR, lt, gt));
+            IrValue unord = ir_bin(b, IR_XOR, ord, ir_const(b, IR_I32, 1));
+            IrValue cflag = ir_bin(b, IR_XOR, lt, ir_const(b, IR_I32, 1));
+            ir_put(b, AARCH64_SLOT_N, ir_select(b, take, lt, ir_const(b, IR_I32, (nzcv >> 3) & 1u)));
+            ir_put(b, AARCH64_SLOT_Z, ir_select(b, take, eq, ir_const(b, IR_I32, (nzcv >> 2) & 1u)));
+            ir_put(b, AARCH64_SLOT_C, ir_select(b, take, cflag, ir_const(b, IR_I32, (nzcv >> 1) & 1u)));
+            ir_put(b, AARCH64_SLOT_V, ir_select(b, take, unord, ir_const(b, IR_I32, nzcv & 1u)));
             if (fh) fh->kind = FH_NONE;
             return 0;
         }

@@ -29,9 +29,11 @@ fi
 cat >"$out/musl_app.c" <<'EOF'
 #include "core/util/sha256.h"
 #include "zstd.h"
+#include <complex.h>
 #include <math.h>
 #include <regex.h>
 #include <setjmp.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -135,6 +137,71 @@ static __attribute__((noinline)) int32_t vec_i32_red(const int32_t *a, const int
         s += (d < 0 ? -d : d);
     }
     return s;
+}
+static __attribute__((noinline)) void cmplx_mul(double _Complex *dst, const double _Complex *a, const double _Complex *b, int n) {
+    for (int i = 0; i < n; ++i) dst[i] = a[i] * b[i] + (1.0 - 0.5 * I);
+}
+static __attribute__((noinline)) void rgba_blend(uint8_t *dst, const uint8_t *src, int npix) {
+    for (int i = 0; i < npix; ++i) {
+        int r = src[4*i+0], g = src[4*i+1], b = src[4*i+2], a = src[4*i+3];
+        int lum = (r * 77 + g * 150 + b * 29 + 128) >> 8;
+        int nr = r + ((lum - r) >> 1), ng = g + ((lum - g) >> 1), nb = b + ((lum - b) >> 1);
+        dst[4*i+0] = (uint8_t)(nr < 0 ? 0 : nr > 255 ? 255 : nr);
+        dst[4*i+1] = (uint8_t)(ng < 0 ? 0 : ng > 255 ? 255 : ng);
+        dst[4*i+2] = (uint8_t)(nb < 0 ? 0 : nb > 255 ? 255 : nb);
+        dst[4*i+3] = (uint8_t)(a > 200 ? 255 : a + 55);
+    }
+}
+static __attribute__((noinline)) uint64_t powmod64(uint64_t base, uint64_t exp, uint64_t mod) {
+    uint64_t r = 1 % mod;
+    base %= mod;
+    while (exp) {
+        if (exp & 1) r = (uint64_t)(((__uint128_t)r * base) % mod);
+        base = (uint64_t)(((__uint128_t)base * base) % mod);
+        exp >>= 1;
+    }
+    return r;
+}
+static __attribute__((noinline)) int fp_cmp_cases(double a, double b) {
+    int r = 0;
+    if (a < b && b < 10.0) r |= 1;
+    if (a == b || a > 5.0) r |= 2;
+    if (!(a <= b)) r |= 4;
+    if (isnan(a) || isnan(b)) r |= 8;
+    if (((a < b) ? (a + 1.0) : (b - 1.0)) > 0.0) r |= 16;
+    return r;
+}
+static __attribute__((noinline)) int16_t i16_max(const int16_t *a, int n) {
+    int16_t m = a[0];
+    for (int i = 1; i < n; ++i) if (a[i] > m) m = a[i];
+    return m;
+}
+static __attribute__((noinline)) uint8_t u8_min(const uint8_t *a, int n) {
+    uint8_t m = a[0];
+    for (int i = 1; i < n; ++i) if (a[i] < m) m = a[i];
+    return m;
+}
+static __attribute__((noinline)) uint32_t bit_ops(const uint32_t *a, int n) {
+    uint32_t s = 0;
+    for (int i = 0; i < n; ++i) {
+        uint32_t v = a[i] ? a[i] : 1u;
+        s ^= (uint32_t)__builtin_popcount(v) * 31u + (uint32_t)__builtin_clz(v) * 17u +
+             (uint32_t)__builtin_ctz(v) * 13u + __builtin_bswap32(v);
+    }
+    return s;
+}
+static __attribute__((noinline)) uint64_t atomic_torture(void) {
+    _Atomic uint8_t a8 = 10; _Atomic uint16_t a16 = 1000;
+    _Atomic uint32_t a32 = 0x12345678u; _Atomic uint64_t a64 = UINT64_C(0x1122334455667788);
+    atomic_fetch_add(&a8, 5);
+    uint8_t e8 = 15; atomic_compare_exchange_strong(&a8, &e8, 42);
+    atomic_fetch_xor(&a16, 0x0f0f);
+    uint16_t e16 = 1000 ^ 0x0f0f; atomic_compare_exchange_strong(&a16, &e16, 0x4321);
+    atomic_fetch_or(&a32, 0xf000000fu); atomic_fetch_and(&a32, 0x0fffffffu);
+    uint64_t old64 = atomic_exchange(&a64, UINT64_C(0xdeadbeefcafebabe));
+    atomic_fetch_sub(&a64, 0x1000u);
+    return (uint64_t)atomic_load(&a8) ^ ((uint64_t)atomic_load(&a16) << 8) ^
+           ((uint64_t)atomic_load(&a32) << 16) ^ atomic_load(&a64) ^ old64;
 }
 
 static int cmp_int(const void *a, const void *b) {
@@ -245,6 +312,43 @@ int main(void) {
     double vsum = ddot + fdot + (double)ired;
     for (int i = 0; i < 64; ++i) vsum += dd[i] + fd[i] + (double)id[i];
     if (fabs(vsum - 18142.173763) > 1e-3) return 30;
+
+    // Complex (FCCMP + SHRN), RGBA (LD4 + TBL + SSRA + UQADD), 128-bit powmod, LD1R, CLZ+UADDLP, C11 atomics
+    double _Complex ca[32], cb[32], cd[32];
+    for (int i = 0; i < 32; ++i) {
+        ca[i] = (i - 16) * 0.5 + (i % 5 - 2) * I;
+        cb[i] = (i % 7 - 3) * 0.25 + (i * 0.125) * I;
+    }
+    cmplx_mul(cd, ca, cb, 32);
+    double csum = 0.0;
+    for (int i = 0; i < 32; ++i) csum += creal(cd[i]) * 1.1 + cimag(cd[i]) * 0.9;
+    if (fabs(csum - 167.712500) > 1e-6) return 31;
+
+    uint8_t rsrc[256], rdst[256];
+    for (int i = 0; i < 256; ++i) rsrc[i] = (uint8_t)((i * 73 + 19) & 0xff);
+    rgba_blend(rdst, rsrc, 64);
+    uint32_t rhash = 2166136261u;
+    for (int i = 0; i < 256; ++i) rhash = (rhash ^ rdst[i]) * 16777619u;
+    if (rhash != 0x2d6064edu) return 32;
+
+    if (powmod64(UINT64_C(0x123456789abcdef1), UINT64_C(0x9876543210fedcba), UINT64_C(0xffffffffffffffc5))
+        != UINT64_C(0xb68b4ada36fbb35e)) return 33;
+
+    volatile double nanv = NAN, zpos = 0.0, zneg = -0.0;
+    int fc = fp_cmp_cases(1.0, 2.0) ^ (fp_cmp_cases(nanv, 2.0) << 5) ^
+             (fp_cmp_cases(2.0, nanv) << 10) ^ (fp_cmp_cases(zpos, zneg) << 15) ^
+             (fp_cmp_cases(6.0, 2.0) << 20);
+    if (fc != 0x01613391) return 34;
+
+    int16_t i16a[64]; uint8_t u8a[64]; uint32_t u32a[64];
+    for (int i = 0; i < 64; ++i) {
+        i16a[i] = (int16_t)(((i * 53) % 64) * 100 - 3000);
+        u8a[i] = (uint8_t)(((i * 29 + 7) % 200) + 12);
+        u32a[i] = (uint32_t)(i * 0x01010101u + 0x1234567u);
+    }
+    if (i16_max(i16a, 64) + u8_min(u8a, 64) != 3314) return 35;
+    if (bit_ops(u32a, 64) != 0xc0c000ecu) return 36;
+    if (atomic_torture() != UINT64_C(0xcf8f8f9fc9a4fc1c)) return 37;
 
     char *buf = (char *)malloc(256);
     if (!buf) return 17;
