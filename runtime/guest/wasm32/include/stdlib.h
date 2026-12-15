@@ -40,6 +40,8 @@ int setenv(const char *name, const char *value, int overwrite);
 int unsetenv(const char *name);
 int putenv(char *string);
 int abs(int x);
+long labs(long x);
+long long llabs(long long x);
 int atoi(const char *s);
 long atol(const char *s);
 long long atoll(const char *s);

@@ -57,6 +57,7 @@ int sethostname(const char *name, size_t len);
 pid_t setsid(void);
 pid_t getsid(pid_t pid);
 pid_t getpgrp(void);
+pid_t getpgid(pid_t pid);
 int setpgid(pid_t pid, pid_t pgid);
 int setreuid(uid_t ruid, uid_t euid);
 int setregid(gid_t rgid, gid_t egid);

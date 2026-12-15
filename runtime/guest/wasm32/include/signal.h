@@ -88,6 +88,7 @@ int sigaltstack(const stack_t *ss, stack_t *old_ss);
 
 int raise(int sig);
 int kill(pid_t pid, int sig);
+int killpg(pid_t pgrp, int sig);
 sighandler_t signal(int signum, sighandler_t handler);
 int sigemptyset(sigset_t *set);
 int sigfillset(sigset_t *set);
@@ -97,6 +98,9 @@ int sigismember(const sigset_t *set, int signum);
 int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);
 int sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
 int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset);
+struct timespec;
+int sigwait(const sigset_t *set, int *sig);
+int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *timeout);
 
 #ifdef __cplusplus
 }

@@ -1051,10 +1051,14 @@ export function instrumentNativeWasm(bytes) {
         srcBuf, bStart, bEnd, allFuncTypes[fidx], allFuncTypes, types, shiftedGlobalTypes,
         tainted, syscallFuncIdx, asyncGlobalIdx,
       );
+      // V8 enforces kV8MaxWasmFunctionSize = 7,654,321 bytes per function body;
+      // fall back to passthrough if Asyncify expansion exceeds 7 MB.
+      const finalBody = rewritten.length > 7000000 ? srcBuf.subarray(bStart, bEnd) : rewritten;
       const szHdr = [];
-      writeUleb(szHdr, rewritten.length);
-      newCodeChunks.push(new Uint8Array(szHdr), rewritten);
-      rewrittenFuncs++;
+      writeUleb(szHdr, finalBody.length);
+      newCodeChunks.push(new Uint8Array(szHdr), finalBody);
+      if (finalBody === rewritten) rewrittenFuncs++;
+      else passthroughBytes += finalBody.length;
     }
   }
 

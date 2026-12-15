@@ -43,8 +43,8 @@ int pthread_mutex_destroy(pthread_mutex_t *m);
 int pthread_mutex_lock(pthread_mutex_t *m);
 int pthread_mutex_trylock(pthread_mutex_t *m);
 int pthread_mutex_unlock(pthread_mutex_t *m);
-static inline int pthread_condattr_init(pthread_condattr_t *a) { if (a) *a = 0; return 0; }
-static inline int pthread_condattr_destroy(pthread_condattr_t *a) { (void)a; return 0; }
+int pthread_condattr_init(pthread_condattr_t *a);
+int pthread_condattr_destroy(pthread_condattr_t *a);
 static inline int pthread_condattr_setclock(pthread_condattr_t *a, clockid_t c) { if (a) *a = c; return 0; }
 int pthread_cond_init(pthread_cond_t *c, const pthread_condattr_t *a);
 int pthread_cond_destroy(pthread_cond_t *c);

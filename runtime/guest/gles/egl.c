@@ -153,6 +153,51 @@ EGL_EXPORT EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config, 
     return &default_pbuffer_sentinel;
 }
 
+EGL_EXPORT EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, void *win, const EGLint *attribs) {
+    (void)win;
+    return eglCreatePbufferSurface(dpy, config, attribs);
+}
+
+EGL_EXPORT EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLint attribute, EGLint *value) {
+    (void)config;
+    if (!dpy || !display_initialized) {
+        last_error = EGL_NOT_INITIALIZED;
+        return EGL_FALSE;
+    }
+    if (!value) {
+        last_error = EGL_BAD_PARAMETER;
+        return EGL_FALSE;
+    }
+    switch (attribute) {
+    case 0x3024 /* EGL_RED_SIZE */:
+    case 0x3023 /* EGL_GREEN_SIZE */:
+    case 0x3022 /* EGL_BLUE_SIZE */:
+    case 0x3021 /* EGL_ALPHA_SIZE */: *value = 8; break;
+    case 0x3020 /* EGL_BUFFER_SIZE */: *value = 32; break;
+    case 0x3025 /* EGL_DEPTH_SIZE */: *value = 24; break;
+    case 0x3026 /* EGL_STENCIL_SIZE */: *value = 8; break;
+    case 0x3027 /* EGL_CONFIG_CAVEAT */: *value = 0x3038 /* EGL_NONE */; break;
+    case 0x3028 /* EGL_CONFIG_ID */: *value = 1; break;
+    case 0x3033 /* EGL_SURFACE_TYPE */: *value = 0x0001 | 0x0004 /* PBUFFER|WINDOW */; break;
+    case 0x3040 /* EGL_RENDERABLE_TYPE */: *value = 0x0004 | 0x0040 /* ES2|ES3 */; break;
+    default: *value = 0; break;
+    }
+    last_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+static EGLContext current_egl_context = NULL;
+
+EGL_EXPORT EGLContext eglGetCurrentContext(void) {
+    return current_egl_context;
+}
+
+EGL_EXPORT EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint interval) {
+    (void)dpy, (void)interval;
+    last_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
 EGL_EXPORT EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
     (void)dpy, (void)surface;
     last_error = EGL_SUCCESS;
@@ -191,6 +236,7 @@ EGL_EXPORT EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface
         last_error = EGL_BAD_CONTEXT;
         return EGL_FALSE;
     }
+    current_egl_context = ctx;
     last_error = EGL_SUCCESS;
     return EGL_TRUE;
 }
