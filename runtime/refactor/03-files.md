@@ -599,6 +599,16 @@ Windows 提交页），缩小时 Linux 把多出的部分还给宿主。Windows 
 靠 1.5 倍增长让追加很少搬家；否则每个小文件占 2 MiB，`apk add vim`（约 1900 个文件）在 4 GiB
 的模块内存里写到一半就 `ENOSPC`。
 
+**稀疏文件。** 文件变大（`ftruncate`、写到末尾之后、快照里恢复的文件）时，只清零对象**原先已持有**的那一段
+（`zero_tail`：缩小时宿主没收回的部分，或 `MAP_SHARED` 写到文件末尾之后的字节）；对象新长出来的部分按
+`core/host_memory.h` 的约定本来读为零，不再逐字节写。所以 1 TiB 只写了几个字节的文件在 Linux 上只花写过的页
+（`tests/linux/sparse.c`，检查 L 的 `shadow-sparse`，与宿主内核的输出比对）。以前 `resize` 把增长的每个字节都
+`memset` 一遍：guest 的 `truncate -s 1T` 要写 1 TiB 宿主内存，快照里一个自称 6 TiB 的文件也一样（检查 F 的
+超时，54-fuzzing.md 第 4 节）。没做的、没跑的：macOS 的临时文件和 memfd 一样靠 `ftruncate` 增长，应当同样稀疏，
+但只编译过；Windows 的 section 和 WebAssembly 的对象按大小提交或整块占下内存，按代码看那里这样的文件仍是
+`ENOSPC`，没有运行；`stat` 的 `st_blocks` 按文件大小算，不按持有的页；快照保存（`put_node`）逐页扫描整个文件
+找非零的页，耗时随文件大小线性增长（2 GiB 的空文件这里约 1.8 s），1 TiB 的稀疏文件实际上存不了快照。
+
 **`mmap(MAP_SHARED)`。** `KernelFileOps.memory_object` 给出对象在本进程的句柄：Linux worker 直接 `mmap` 这个 memfd，
 Windows 把 section 的句柄复制一份做视图（`MmSource.object`，`windows/memory.c` 的 `open_section`），macOS 映射那个临时文件。
 映射和 `read`/`write` 看到同一份字节，跨 `fork`（Linux 的宿主 fork 本来就共享；Windows 的 fork 快照让子进程按继承的 section

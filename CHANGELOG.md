@@ -54,6 +54,9 @@ The first public development line. Everything below is new to users of this repo
   version as the archives, no longer from `main`.
 - The macOS archive's `vmia` is universal: AArch64 guests natively on Apple Silicon, x86-64 guests
   (and the browser page's snapshots) under Rosetta, and natively on an Intel Mac.
+- A sparse file in tmpfs (`truncate -s 1T /dev/shm/f`, or a write far past the end) costs the
+  pages written on Linux, no longer its whole size in host memory; a damaged snapshot
+  that names such a file, or a run of bytes it does not hold, is restored or refused at once.
 
 ### Known limitations
 

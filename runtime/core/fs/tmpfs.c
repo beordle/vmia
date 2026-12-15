@@ -346,17 +346,38 @@ static int reserve(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     return 0;
 }
 
+// What node `index`'s object holds now: what was there before a reserve() that follows. Bytes past
+// it read as zero when the object grows (core/host_memory.h).
+static uint64_t held_by(const KernelTmpFs *fs, uint32_t index) {
+    const Node *node = node_at(fs, index);
+    return node->object ? node->allocated : 0;
+}
+
+// Zeroes what node `index` will read between its size and `end` (its new size), `held` being what
+// its object held before it grew (held_by). Only those bytes can be anything but zero: what the
+// file no longer held after a shrink the host did not take back (host_memory_trim), or what a
+// shared mapping wrote past the end. The rest the object grew by already reads as zero, so a
+// sparse file (ftruncate, a write far past the end, a snapshot's file) costs no more than the
+// memory it holds, whatever its size. Under the lock, `view` covering `end`.
+static void zero_tail(KernelTmpFs *fs, uint32_t index, uint64_t held, uint64_t end, unsigned char *view) {
+    uint64_t from = node_at(fs, index)->size;
+    if (end > held) end = held;
+    if (end <= from) return;
+    memset(view + from, 0, (size_t)(end - from));
+    publish(fs, index, from, end - from);
+}
+
 // Sets a node's size, keeping its contents up to it and zeroing what it grows by.
 static int resize(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     Node *node = node_at(fs, index);
     if (size > (uint64_t)INT64_MAX) return -LINUX_EFBIG;
     if (size > node->size) {
         unsigned char *view;
+        uint64_t held = held_by(fs, index);
         int error = reserve(fs, index, size);
         if (!error) error = view_of(fs, index, size, &view);
         if (error) return error;
-        memset(view + node->size, 0, size - node->size);
-        publish(fs, index, node->size, size - node->size);
+        zero_tail(fs, index, held, size, view);
     } else if (size < node->size && node->object) {
         // Where the host can, what the file no longer holds goes back to it.
         TmpCached *slot;
@@ -995,14 +1016,14 @@ static int64_t file_pwrite_locked(TmpFile *file, const void *buffer, size_t leng
     if ((node->seals & (SEAL_WRITE | SEAL_FUTURE_WRITE)) ||
         ((node->seals & SEAL_GROW) && end > node->size)) return -LINUX_EPERM;
     unsigned char *view;
+    uint64_t held = held_by(fs, file->node);
     int error = end > node->size ? reserve(fs, file->node, end) : 0;
     if (!error) error = view_of(fs, file->node, end, &view);
     if (error) return error;
     // What the write leaves between the old end and itself reads as zero.
-    uint64_t from = (uint64_t)offset < node->size ? (uint64_t)offset : node->size;
-    if ((uint64_t)offset > node->size) memset(view + node->size, 0, (size_t)((uint64_t)offset - node->size));
+    if ((uint64_t)offset > node->size) zero_tail(fs, file->node, held, (uint64_t)offset, view);
     memcpy(view + offset, buffer, length);
-    publish(fs, file->node, from, end - from);
+    publish(fs, file->node, (uint64_t)offset, length);
     if (end > node->size) node->size = end;
     changed(node);
     return (int64_t)length;
@@ -3253,14 +3274,27 @@ static uint32_t node_of_ino(const KernelTmpFs *fs, uint64_t ino) {
     return 0;
 }
 
+// The bytes of the file's next `length` the snapshot holds, or NULL (in->error set) where it holds
+// fewer: a damaged snapshot fails here, before anything is written for it.
+static const void *restore_bytes(SnapshotReader *in, uint64_t length) {
+    if (length > SIZE_MAX) in->error = -LINUX_EINVAL;
+    return in->error ? NULL : snapshot_get_view(in, (size_t)length);
+}
+
+// A file's size and the runs of its bytes the snapshot holds (put_node): the rest is a hole. The
+// work is what the runs hold, whatever the size says, so a size no input holds the bytes of costs
+// nothing but the object's length (zero_tail).
 static int restore_contents(KernelTmpFs *fs, uint32_t index, uint64_t size, SnapshotReader *in) {
     Node *node = node_at(fs, index);
+    // A link's target is a path, as symlink() takes it.
+    if (is_type(node, MODE_LINK) && size >= KERNEL_PATH_MAX) return -LINUX_EINVAL;
     int error = size ? resize(fs, index, size) : 0;
     unsigned char *view = NULL;
     if (!error && size) error = view_of(fs, index, size, &view);
     if (error) return error;
     if (is_type(node, MODE_LINK)) {
-        snapshot_get_bytes(in, view, (size_t)size);
+        const void *target = restore_bytes(in, size);
+        if (target && size) memcpy(view, target, (size_t)size);
         return in->error;
     }
     for (;;) {
@@ -3268,7 +3302,9 @@ static int restore_contents(KernelTmpFs *fs, uint32_t index, uint64_t size, Snap
         if (in->error) return in->error;
         if (!length) return 0;
         if (at > size || length > size - at) return -LINUX_EINVAL;
-        snapshot_get_bytes(in, view + at, (size_t)length);
+        const void *bytes = restore_bytes(in, length);
+        if (!bytes) return in->error;
+        memcpy(view + at, bytes, (size_t)length);
     }
 }
 
