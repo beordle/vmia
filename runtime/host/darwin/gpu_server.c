@@ -281,6 +281,19 @@ static void *gpu_server_thread(void *arg) {
             }
             break;
         }
+        case GPU_IPC_CREATE_STITCHED_LIBRARY: {
+            if (payload && req.payload_len >= sizeof(VmiaGpuStitchedHeader) && be && be->stitched_library_create && bctx) {
+                void *bobj = be->stitched_library_create(bctx, &gctx, payload, req.payload_len);
+                uint32_t h = bobj ? server_alloc_handle(&gctx, VMIA_GPU_OBJ_LIBRARY, req.payload_len, bobj) : 0;
+                if (h) {
+                    resp.status = 0;
+                    resp.res0 = h;
+                } else if (bobj && be->object_destroy) {
+                    be->object_destroy(bctx, VMIA_GPU_OBJ_LIBRARY, bobj);
+                }
+            }
+            break;
+        }
         case GPU_IPC_GET_FUNCTION_TYPE: {
             void *lib = kernel_gpu_lookup(&gctx, (uint32_t)req.arg0, VMIA_GPU_OBJ_LIBRARY);
             if (lib && payload && req.payload_len > 0 && be && be->get_function_type && bctx) {

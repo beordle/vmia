@@ -314,8 +314,32 @@ static uint32_t darwin_directory_flags(uint32_t flags) {
            (flags & KERNEL_FILE_DATAVAULT ? DARWIN_UF_DATAVAULT : 0);
 }
 
+static int darwin_is_system_volume_path(const char *path) {
+    return path && !strncmp(path, "/System/Volumes/", 16) && path[16] != '\0';
+}
+
+static int darwin_is_data_volume_path(const char *path) {
+    return path && (!strcmp(path, "/System/Volumes/Data") || !strncmp(path, "/System/Volumes/Data/", 21));
+}
+
+static const char *darwin_apfs_device_name(const char *mounted_on, char out[32]) {
+    if (!mounted_on || !strcmp(mounted_on, "/")) return "/dev/disk1s1";
+    uint32_t h = 2166136261u;
+    for (const char *s = mounted_on; *s; ++s) h = (h ^ (uint8_t)*s) * 16777619u;
+    uint32_t slice = 2u + (h % 240u);
+    static const char prefix[] = "/dev/disk1s";
+    memcpy(out, prefix, sizeof(prefix) - 1);
+    char *p = out + sizeof(prefix) - 1;
+    if (slice >= 100u) *p++ = (char)('0' + slice / 100u);
+    if (slice >= 10u) *p++ = (char)('0' + (slice / 10u) % 10u);
+    *p++ = (char)('0' + slice % 10u);
+    *p = '\0';
+    return out;
+}
+
 static int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_on, const KernelStatfs *status,
                                   uint64_t dev) {
+    if (mounted_on && !strcmp(mounted_on, "/System/Volumes/Data") && dev) return (int32_t)(dev ^ 1u);
     // Overlay statfs describes space on the writable layer. Its fsid need
     // not be the volume of the object (or even of the guest root).
     if (mount && mount->ops == &kernel_overlayfs_ops && dev) return (int32_t)dev;
@@ -515,6 +539,7 @@ static int darwin_volume_parents(KernelFiles *files, const KernelMount *mount, c
 static const char *darwin_volume_root(KernelFiles *files, const KernelMount *mount, const char *path,
                                       uint64_t dev, char storage[DARWIN_PATH_MAX]) {
     if (!mount) return "/";
+    if (!strcmp(mount->prefix, "/") && darwin_is_data_volume_path(path)) return "/System/Volumes/Data";
     if (!path || path[0] != '/' || !path[1] || !darwin_may_be_nested(mount, dev)) return mount->prefix;
     size_t length = strnlen(path, DARWIN_PATH_MAX);
     if (length == DARWIN_PATH_MAX) return mount->prefix;
@@ -582,10 +607,12 @@ static int darwin_put_statfs(const GuestMemory *memory, uint64_t output, const K
     };
     if (mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) result.flags |= MNT_RDONLY;
     if (is_root) result.flags |= MNT_ROOTFS;
+    if (darwin_is_system_volume_path(mounted_on)) result.flags |= MNT_DONTBROWSE;
     const char *tname = is_apfs ? "apfs" : (is_devfs ? "devfs" : "vmia");
     strcpy(result.type_name, tname);
     if (mounted_on) strcpy(result.mounted_on, mounted_on);
-    if (mount) strcpy(result.mounted_from, is_apfs ? "/dev/disk1s1" : tname);
+    char dev_buf[32];
+    if (mount) strcpy(result.mounted_from, is_apfs ? darwin_apfs_device_name(mounted_on, dev_buf) : tname);
     return guest_copy_out(memory, output, &result, sizeof(result));
 }
 
@@ -613,7 +640,8 @@ static int darwin_statfs(KernelTask *task, const GuestMemory *memory, uint64_t n
     if (!error) {
         char storage[DARWIN_PATH_MAX];
         const char *on = mount->prefix;
-        if (darwin_may_be_nested(mount, st.dev) && !kernel_path_guest_name(&path, pathname, sizeof(pathname)))
+        if ((darwin_may_be_nested(mount, st.dev) || (!strcmp(mount->prefix, "/") && darwin_is_data_volume_path(pathname))) &&
+            !kernel_path_guest_name(&path, pathname, sizeof(pathname)))
             on = darwin_volume_root(task->process->files, mount, pathname, st.dev, storage);
         error = darwin_put_statfs(memory, output, mount, on, &status, st.dev);
     }
@@ -664,8 +692,9 @@ static int darwin_append_mount(DarwinMountList *list, const KernelMount *mount, 
     if (!mount->ops->stat || mount->ops->stat(mount->fs, node, rest, 1, &st) ||
         (st.mode & KERNEL_S_IFMT) != KERNEL_S_IFDIR) return 0;
     darwin_volume_identity(&st, mount);
+    uint64_t dev_key = (name && !strcmp(name, "/System/Volumes/Data")) ? (st.dev ^ 1u) : st.dev;
     for (size_t i = 0; i < list->count; ++i)
-        if (list->devices[i] == st.dev) return 0;
+        if (list->devices[i] == dev_key) return 0;
     if (list->output) {
         KernelStatfs status = {0};
         // NOWAIT must still enumerate a mount when its server cannot supply statistics.
@@ -682,7 +711,7 @@ static int darwin_append_mount(DarwinMountList *list, const KernelMount *mount, 
                                       mount, name, &status, st.dev);
         if (error) return error;
     }
-    list->devices[list->count++] = st.dev;
+    list->devices[list->count++] = dev_key;
     DarwinVolumeCache *cache = list->collect;
     if (cache) {
         if (cache->count == sizeof(cache->entries) / sizeof(cache->entries[0]) ||
@@ -1161,6 +1190,7 @@ static int darwin_pack_attrlist(const KernelTask *task, KernelFiles *files, cons
     char volume_root[DARWIN_PATH_MAX];
     const char *mounted_on = "/";
     const char *vol_name = "Macintosh HD";
+    char mdev_buf[32];
     const char *mounted_from = "/dev/disk1s1";
     const char *fstype_name = "apfs";
 
@@ -1211,7 +1241,7 @@ static int darwin_pack_attrlist(const KernelTask *task, KernelFiles *files, cons
         const GuestFdResource *resource = file ? guest_file_resource(file) : NULL;
         const int is_apfs = darwin_mount_type(mount, mounted_on) == 22u;
         fstype_name = is_apfs ? "apfs" : "vmia";
-        mounted_from = is_apfs ? "/dev/disk1s1" : fstype_name;
+        mounted_from = is_apfs ? darwin_apfs_device_name(mounted_on, mdev_buf) : fstype_name;
         if (strcmp(mounted_on, "/") != 0) {
             const char *s = strrchr(mounted_on, '/');
             vol_name = (s && s[1]) ? s + 1 : mounted_on;
@@ -1240,15 +1270,19 @@ static int darwin_pack_attrlist(const KernelTask *task, KernelFiles *files, cons
                             ? darwin->file_volume(resource, &volume)
                             : -LINUX_EOPNOTSUPP;
             if (error == -LINUX_EOPNOTSUPP) {
-                volume.mount_flags = 0x1000u | (is_apfs ? 0x8000u : 0x100000u); // MNT_LOCAL | MNT_DOVOLFS / MNT_DONTBROWSE
-                if (!strcmp(mounted_on, "/")) volume.mount_flags |= DARWIN_MNT_ROOTFS;
                 if (mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) volume.mount_flags |= DARWIN_MNT_RDONLY;
-                if (lookup_path && !strncmp(lookup_path, "/System/", 8)) {
+                if (lookup_path && !strncmp(lookup_path, "/System/", 8) && !darwin_is_system_volume_path(lookup_path)) {
                     volume.mount_flags |= DARWIN_MNT_RDONLY | DARWIN_MNT_ROOTFS;
                     volume.volume_format = volume.volume_format_valid = DARWIN_VOL_CAP_FMT_SEALED;
                 }
             } else if (error) {
                 return error;
+            }
+            volume.mount_flags |= DARWIN_MNT_LOCAL | (is_apfs ? DARWIN_MNT_DOVOLFS : DARWIN_MNT_DONTBROWSE);
+            if (!strcmp(mounted_on, "/")) volume.mount_flags |= DARWIN_MNT_ROOTFS;
+            if (darwin_is_system_volume_path(mounted_on)) {
+                volume.mount_flags |= DARWIN_MNT_DONTBROWSE;
+                volume.mount_flags &= ~DARWIN_MNT_ROOTFS;
             }
         }
 
@@ -8681,9 +8715,9 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
         },
     },
     [IO_MEDIA] = {
-        .name = "disk1s1", .class = "AppleAPFSVolume", .superclass = "IOMedia",
+        .name = "Macintosh HD", .class = "AppleAPFSVolume", .superclass = "IOMedia",
         .planes = {
-            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock/AppleAPFSContainer/disk1s1", 0, IO_ENTRY_BIT(IO_APFS_CONTAINER)},
+            [IO_SERVICE_PLANE] = {"IOService:/VMIAVirtIOBlock/AppleAPFSContainer/Macintosh HD", 0, IO_ENTRY_BIT(IO_APFS_CONTAINER)},
         },
         .properties_fn = darwin_device_media_properties,
         .conforms_fn = darwin_device_media_conforms,

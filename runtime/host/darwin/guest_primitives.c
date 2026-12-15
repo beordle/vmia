@@ -450,6 +450,7 @@ static int host_file_volume(const GuestFdResource *file, DarwinFileVolume *volum
     if (fgetattrlist(fd, &list, &native, sizeof(native), 0)) return -darwin_linux_errno(errno);
     if (native.size != sizeof(native)) return -LINUX_EIO;
     if (native.mount_flags & MNT_RDONLY) volume->mount_flags |= DARWIN_MNT_RDONLY;
+    if (native.mount_flags & MNT_DONTBROWSE) volume->mount_flags |= DARWIN_MNT_DONTBROWSE;
     if (owner->has_root_device) {
         struct stat status;
         if (fstat(fd, &status)) return -darwin_linux_errno(errno);

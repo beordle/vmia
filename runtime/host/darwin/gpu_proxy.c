@@ -348,6 +348,35 @@ static void *proxy_library_create(void *vctx, const void *data, size_t size, int
     return proxy_library_create_opts(vctx, data, size, is_source, 0, 0);
 }
 
+static void *proxy_stitched_library_create(void *vctx, const KernelGpuContext *gctx, const void *data, size_t size) {
+    GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
+    if (!pctx || !data || size < sizeof(VmiaGpuStitchedHeader)) return NULL;
+    if (pctx->sock < 0)
+        return darwin_host_metal_backend.stitched_library_create(pctx->direct_ctx, gctx, data, size);
+    VmiaGpuStitchedHeader hdr;
+    memcpy(&hdr, data, sizeof(hdr));
+    if (hdr.magic != VMIA_GPU_STITCH_MAGIC) return NULL;
+    size_t fn_bytes = (size_t)hdr.function_count * sizeof(uint32_t);
+    if (hdr.function_count > 65536u || sizeof(hdr) + fn_bytes > size) return NULL;
+    uint8_t *copy = malloc(size);
+    if (!copy) return NULL;
+    memcpy(copy, data, size);
+    uint32_t *handles = (uint32_t *)(copy + sizeof(hdr));
+    for (uint32_t i = 0; i < hdr.function_count; ++i) {
+        handles[i] = srv_handle(gctx, handles[i], VMIA_GPU_OBJ_FUNCTION);
+    }
+    GpuIpcReq req = {
+        .magic = GPU_IPC_MAGIC,
+        .op = GPU_IPC_CREATE_STITCHED_LIBRARY,
+        .payload_len = (uint32_t)size,
+    };
+    GpuIpcResp resp = {0};
+    int rc = proxy_rpc(pctx, &req, copy, -1, &resp, NULL, 0, NULL);
+    free(copy);
+    if (rc != 0 || !resp.res0) return NULL;
+    return (void *)(uintptr_t)resp.res0;
+}
+
 static int proxy_library_get_functions(void *vctx, void *lib_obj, char *out_buf, size_t out_cap, size_t *out_len) {
     GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
     if (!pctx || !lib_obj || !out_buf || !out_cap || !out_len) return -1;
@@ -1073,6 +1102,7 @@ const KernelGpuBackend darwin_host_gpu_proxy_backend = {
     .texture_create_shared = proxy_texture_create_shared,
     .library_create = proxy_library_create,
     .library_create_opts = proxy_library_create_opts,
+    .stitched_library_create = proxy_stitched_library_create,
     .library_get_functions = proxy_library_get_functions,
     .get_function_type = proxy_get_function_type,
     .function_create = proxy_function_create,

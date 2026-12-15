@@ -40,6 +40,7 @@ enum GpuIpcOp {
     GPU_IPC_SET_VFT_FUNC = 27,
     GPU_IPC_CREATE_ICB = 28,
     GPU_IPC_READ_BUFFER = 29,
+    GPU_IPC_CREATE_STITCHED_LIBRARY = 30,
 };
 
 typedef struct {

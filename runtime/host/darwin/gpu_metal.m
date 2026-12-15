@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -471,6 +473,200 @@ static void *metal_library_create_opts(void *vctx, const void *data, size_t size
 
 static void *metal_library_create(void *vctx, const void *data, size_t size, int is_source) {
     return metal_library_create_opts(vctx, data, size, is_source, 0, 0);
+}
+
+static int stitch_read_bytes(const uint8_t *buf, size_t size, size_t *pos, void *dst, size_t n) {
+    if (*pos > size || n > size - *pos) return -1;
+    if (n) memcpy(dst, buf + *pos, n);
+    *pos += n;
+    return 0;
+}
+
+static void *metal_stitched_library_create(void *vctx, const KernelGpuContext *gctx, const void *data, size_t size) {
+    HostMetalContext *ctx = (HostMetalContext *)vctx;
+    if (!ctx || !ctx->device || !gctx || !data || size < sizeof(VmiaGpuStitchedHeader)) return NULL;
+    @autoreleasepool {
+        const uint8_t *buf = (const uint8_t *)data;
+        size_t pos = 0;
+        VmiaGpuStitchedHeader hdr;
+        if (stitch_read_bytes(buf, size, &pos, &hdr, sizeof(hdr)) != 0) return NULL;
+        if (hdr.magic != VMIA_GPU_STITCH_MAGIC || hdr.function_count > 65536u || hdr.graph_count > 4096u) return NULL;
+
+        NSMutableArray<id<MTLFunction>> *funcs = [NSMutableArray arrayWithCapacity:hdr.function_count];
+        for (uint32_t i = 0; i < hdr.function_count; ++i) {
+            uint32_t fh = 0;
+            if (stitch_read_bytes(buf, size, &pos, &fh, sizeof(fh)) != 0) return NULL;
+            HostMetalFunction *hf = (HostMetalFunction *)kernel_gpu_lookup(gctx, fh, VMIA_GPU_OBJ_FUNCTION);
+            if (!hf || !hf->function) return NULL;
+            [funcs addObject:hf->function];
+        }
+
+        Class clsEarlyRet = NSClassFromString(@"MTLFunctionStitchingEarlyReturnNode");
+        Class clsFuncSPI = NSClassFromString(@"MTLFunctionStitchingFunctionNodeSPI");
+        Class clsTPIG = NSClassFromString(@"MTLFunctionStitchingBuiltinThreadPositionInGrid");
+        Class clsTPITG = NSClassFromString(@"MTLFunctionStitchingBuiltinThreadPositionInThreadgroup");
+        Class clsInBuf = NSClassFromString(@"MTLFunctionStitchingInputBuffer");
+        Class clsInBufAddr = NSClassFromString(@"MTLFunctionStitchingInputBufferAddress");
+        Class clsInTex = NSClassFromString(@"MTLFunctionStitchingInputTexture");
+        Class clsInSamp = NSClassFromString(@"MTLFunctionStitchingInputSampler");
+        Class clsInTG = NSClassFromString(@"MTLFunctionStitchingInputThreadgroup");
+        Class clsInIB = NSClassFromString(@"MTLFunctionStitchingInputImageblock");
+        Class clsGraphSPI = NSClassFromString(@"MTLFunctionStitchingGraphSPI");
+        Class clsAttrKernel = NSClassFromString(@"MTLFunctionStitchingAttributeKernel");
+        Class clsDescSPI = NSClassFromString(@"MTLStitchedLibraryDescriptorSPI");
+
+        NSMutableArray<MTLFunctionStitchingGraph *> *graphs = [NSMutableArray arrayWithCapacity:hdr.graph_count];
+        for (uint32_t gi = 0; gi < hdr.graph_count; ++gi) {
+            VmiaGpuStitchedGraphHeader gh;
+            if (stitch_read_bytes(buf, size, &pos, &gh, sizeof(gh)) != 0) return NULL;
+            if (gh.name_len > 4096u || gh.total_node_count > 65536u || gh.graph_node_count > 65536u) return NULL;
+            if (pos + gh.name_len > size) return NULL;
+            NSString *gname = [[NSString alloc] initWithBytes:buf + pos length:gh.name_len encoding:NSUTF8StringEncoding];
+            pos += gh.name_len;
+            if (!gname) gname = @"";
+
+            NSMutableArray *allNodes = [NSMutableArray arrayWithCapacity:gh.total_node_count];
+            for (uint32_t ni = 0; ni < gh.total_node_count; ++ni) {
+                VmiaGpuStitchedNodeHeader nh;
+                if (stitch_read_bytes(buf, size, &pos, &nh, sizeof(nh)) != 0) return NULL;
+                if (nh.name_len > 4096u || nh.arg_count > 1024u || nh.ctrl_dep_count > 1024u) return NULL;
+                if (pos + nh.name_len > size) return NULL;
+                NSString *nname = nh.name_len
+                    ? [[NSString alloc] initWithBytes:buf + pos length:nh.name_len encoding:NSUTF8StringEncoding]
+                    : @"";
+                pos += nh.name_len;
+
+                NSMutableArray *args = [NSMutableArray arrayWithCapacity:nh.arg_count];
+                for (uint32_t ai = 0; ai < nh.arg_count; ++ai) {
+                    uint32_t idx = 0;
+                    if (stitch_read_bytes(buf, size, &pos, &idx, sizeof(idx)) != 0 || idx >= ni) return NULL;
+                    [args addObject:allNodes[idx]];
+                }
+                NSMutableArray *ctrlDeps = [NSMutableArray arrayWithCapacity:nh.ctrl_dep_count];
+                for (uint32_t ci = 0; ci < nh.ctrl_dep_count; ++ci) {
+                    uint32_t idx = 0;
+                    if (stitch_read_bytes(buf, size, &pos, &idx, sizeof(idx)) != 0 || idx >= ni) return NULL;
+                    [ctrlDeps addObject:allNodes[idx]];
+                }
+
+                id node = nil;
+                switch (nh.kind) {
+                case VMIA_GPU_STITCH_NODE_FUNCTION:
+                    node = [[MTLFunctionStitchingFunctionNode alloc] initWithName:nname arguments:args controlDependencies:ctrlDeps];
+                    break;
+                case VMIA_GPU_STITCH_NODE_EARLY_RETURN:
+                    if (clsEarlyRet) {
+                        id cond = args.count ? args[0] : nil;
+                        node = ((id (*)(id, SEL, id, id))objc_msgSend)([clsEarlyRet alloc],
+                            sel_registerName("initWithCondition:controlDependencies:"), cond, ctrlDeps);
+                    }
+                    break;
+                case VMIA_GPU_STITCH_NODE_FUNCTION_SPI:
+                    if (clsFuncSPI) {
+                        BOOL er = (nh.flags & VMIA_GPU_STITCH_NODE_IS_EARLY_RETURN) != 0;
+                        node = ((id (*)(id, SEL, id, id, id, BOOL))objc_msgSend)([clsFuncSPI alloc],
+                            sel_registerName("initWithName:arguments:controlDependencies:isEarlyReturn:"),
+                            nname, args, ctrlDeps, er);
+                    }
+                    break;
+                case VMIA_GPU_STITCH_NODE_INPUT:
+                    node = [[MTLFunctionStitchingInputNode alloc] initWithArgumentIndex:(NSUInteger)nh.value0];
+                    break;
+                case VMIA_GPU_STITCH_NODE_BUILTIN_TPIG:
+                    if (clsTPIG) node = [clsTPIG new];
+                    break;
+                case VMIA_GPU_STITCH_NODE_BUILTIN_TPITG:
+                    if (clsTPITG) node = [clsTPITG new];
+                    break;
+                case VMIA_GPU_STITCH_NODE_INPUT_BUFFER:
+                    if (clsInBuf)
+                        node = ((id (*)(id, SEL, NSUInteger))objc_msgSend)([clsInBuf alloc],
+                            sel_registerName("initWithBindIndex:"), (NSUInteger)nh.value0);
+                    break;
+                case VMIA_GPU_STITCH_NODE_INPUT_BUFFER_ADDR:
+                    if (clsInBufAddr)
+                        node = ((id (*)(id, SEL, NSUInteger, NSUInteger, BOOL))objc_msgSend)([clsInBufAddr alloc],
+                            sel_registerName("initWithBindIndex:byteOffset:dereference:"),
+                            (NSUInteger)nh.value0, (NSUInteger)nh.value1,
+                            (nh.flags & VMIA_GPU_STITCH_NODE_DEREF) != 0);
+                    break;
+                case VMIA_GPU_STITCH_NODE_INPUT_TEXTURE:
+                    if (clsInTex)
+                        node = ((id (*)(id, SEL, NSUInteger))objc_msgSend)([clsInTex alloc],
+                            sel_registerName("initWithBindIndex:"), (NSUInteger)nh.value0);
+                    break;
+                case VMIA_GPU_STITCH_NODE_INPUT_SAMPLER:
+                    if (clsInSamp)
+                        node = ((id (*)(id, SEL, NSUInteger))objc_msgSend)([clsInSamp alloc],
+                            sel_registerName("initWithBindIndex:"), (NSUInteger)nh.value0);
+                    break;
+                case VMIA_GPU_STITCH_NODE_INPUT_THREADGROUP:
+                    if (clsInTG)
+                        node = ((id (*)(id, SEL, NSUInteger))objc_msgSend)([clsInTG alloc],
+                            sel_registerName("initWithBindIndex:"), (NSUInteger)nh.value0);
+                    break;
+                case VMIA_GPU_STITCH_NODE_INPUT_IMAGEBLOCK:
+                    if (clsInIB)
+                        node = ((id (*)(id, SEL, NSUInteger))objc_msgSend)([clsInIB alloc],
+                            sel_registerName("initWithBindIndex:"), (NSUInteger)nh.value0);
+                    break;
+                default:
+                    return NULL;
+                }
+                if (!node) return NULL;
+                [allNodes addObject:node];
+            }
+
+            NSMutableArray<MTLFunctionStitchingFunctionNode *> *graphNodes = [NSMutableArray arrayWithCapacity:gh.graph_node_count];
+            for (uint32_t k = 0; k < gh.graph_node_count; ++k) {
+                uint32_t idx = 0;
+                if (stitch_read_bytes(buf, size, &pos, &idx, sizeof(idx)) != 0 || idx >= gh.total_node_count) return NULL;
+                [graphNodes addObject:allNodes[idx]];
+            }
+
+            MTLFunctionStitchingFunctionNode *outNode = nil;
+            if (gh.output_node_index >= 0) {
+                if ((uint32_t)gh.output_node_index >= gh.total_node_count) return NULL;
+                outNode = allNodes[(uint32_t)gh.output_node_index];
+            }
+
+            NSMutableArray *attrs = [NSMutableArray array];
+            if (gh.attr_mask & VMIA_GPU_STITCH_ATTR_ALWAYS_INLINE) {
+                [attrs addObject:[MTLFunctionStitchingAttributeAlwaysInline new]];
+            }
+            if ((gh.attr_mask & VMIA_GPU_STITCH_ATTR_KERNEL) && clsAttrKernel) {
+                [attrs addObject:[clsAttrKernel new]];
+            }
+
+            MTLFunctionStitchingGraph *graph = ((gh.flags & VMIA_GPU_STITCH_GRAPH_SPI) && clsGraphSPI)
+                ? [clsGraphSPI new]
+                : [MTLFunctionStitchingGraph new];
+            graph.functionName = gname;
+            graph.nodes = graphNodes;
+            graph.outputNode = outNode;
+            graph.attributes = attrs;
+            [graphs addObject:graph];
+        }
+
+        MTLStitchedLibraryDescriptor *desc = ((hdr.flags & VMIA_GPU_STITCH_DESC_SPI) && clsDescSPI)
+            ? [clsDescSPI new]
+            : [MTLStitchedLibraryDescriptor new];
+        desc.options = (MTLStitchedLibraryOptions)hdr.options;
+        desc.functions = funcs;
+        desc.functionGraphs = graphs;
+
+        NSError *err = nil;
+        id<MTLLibrary> lib = [ctx->device newLibraryWithStitchedDescriptor:desc error:&err];
+        if (!lib) {
+            gpu_diag_log("vmia-metal: newLibraryWithStitchedDescriptor failed: %s\n",
+                         err ? err.localizedDescription.UTF8String : "(nil)");
+            return NULL;
+        }
+        HostMetalLibrary *hl = calloc(1, sizeof(*hl));
+        if (!hl) return NULL;
+        hl->library = lib;
+        return hl;
+    }
 }
 
 static int metal_library_get_functions(void *vctx, void *lib_obj, char *out_buf, size_t out_cap, size_t *out_len) {
@@ -2486,6 +2682,7 @@ const KernelGpuBackend darwin_host_metal_backend = {
     .texture_create = metal_texture_create,
     .library_create = metal_library_create,
     .library_create_opts = metal_library_create_opts,
+    .stitched_library_create = metal_stitched_library_create,
     .library_get_functions = metal_library_get_functions,
     .get_function_type = metal_get_function_type,
     .function_create = metal_function_create,
