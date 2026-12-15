@@ -31,15 +31,40 @@ cat >"$out/musl_app.c" <<'EOF'
 #include <stdlib.h>
 #include <string.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
+
+static int cmp_int(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
 
 int main(void) {
     struct utsname u;
     memset(&u, 0, sizeof(u));
     if (uname(&u) != 0) return 10;
+
+    // Exercise musl qsort (function pointer callbacks), malloc/realloc/free, sscanf, snprintf, clock_gettime
+    int *nums = (int *)malloc(16 * sizeof(int));
+    if (!nums) return 11;
+    nums = (int *)realloc(nums, 64 * sizeof(int));
+    if (!nums) return 12;
+    for (int i = 0; i < 64; ++i) nums[i] = (i * 37 + 13) % 64;
+    qsort(nums, 64, sizeof(int), cmp_int);
+    for (int i = 0; i < 64; ++i) if (nums[i] != i) return 13;
+    free(nums);
+
+    int parsed_a = 0, parsed_b = 0;
+    if (sscanf("k=1234,v=-5678", "k=%d,v=%d", &parsed_a, &parsed_b) != 2) return 14;
+    if (parsed_a != 1234 || parsed_b != -5678) return 15;
+
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 16;
+
     char *buf = (char *)malloc(256);
-    if (!buf) return 11;
-    snprintf(buf, 256, "MUSL_AARCH64_OK machine=%s pid=%d\n", u.machine, (int)getpid());
+    if (!buf) return 17;
+    snprintf(buf, 256, "MUSL_AARCH64_OK machine=%s pid=%d sum=%d ts=%lld\n",
+             u.machine, (int)getpid(), parsed_a + parsed_b, (long long)ts.tv_sec);
     fputs(buf, stdout);
     fflush(stdout);
     free(buf);
@@ -222,6 +247,10 @@ int main(int argc, char **argv) {
             uint64_t res = img.mmap_cur;
             img.mmap_cur += len;
             st.x[0] = res;
+        } else if (nr == 113) { // clock_gettime
+            uint64_t ts[2] = {12345, 67890};
+            if (a1 + 16 <= img.size) memcpy(img.mem + a1, ts, 16);
+            st.x[0] = 0;
         } else if (nr == 29) { st.x[0] = (uint64_t)-25LL; } // ioctl -> -ENOTTY
         else if (nr == 160) { // uname
             memset(img.mem + a0, 0, 390);
@@ -259,7 +288,7 @@ int main(int argc, char **argv) {
     printf("  x86-64 IR JIT -> full musl AArch64 ELF: rc=%d out=\"%s\" (jit_blocks=%llu exec=%llu fallback=%llu)\n",
            img.exit_code, img.out_buf, (unsigned long long)jit.stats.jit_compiled,
            (unsigned long long)jit.stats.jit_executed, (unsigned long long)jit.stats.interp_fallbacks);
-    int ok = (img.exit_code == 42 && strstr(img.out_buf, "MUSL_AARCH64_OK machine=aarch64 pid=1000") != NULL);
+    int ok = (img.exit_code == 42 && strstr(img.out_buf, "MUSL_AARCH64_OK machine=aarch64 pid=1000 sum=-4444 ts=12345") != NULL);
     ir_jit_destroy(&jit);
     munmap(jbuf, 4u * 1024u * 1024u);
     free(img.mem);

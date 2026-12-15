@@ -44,6 +44,7 @@ static size_t guest_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t
 
 static int guest_code_writable(void *ctx, uint64_t pc, size_t len) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
+    if (len > UINT64_MAX - pc) return 1;
     size_t page = mem->page_size ? mem->page_size : 4096u;
     size_t off = 0;
     while (off < len) {
@@ -63,8 +64,9 @@ static int guest_lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
 }
 
 static int is_mm_syscall(uint64_t nr) {
-    // AArch64 asm-generic: brk(214), munmap(215), mremap(216), mmap(222), mprotect(226)
-    return nr == 214 || nr == 215 || nr == 216 || nr == 222 || nr == 226;
+    // AArch64 asm-generic: shmat(196), shmdt(197), brk(214), munmap(215), mremap(216),
+    // mmap(222), mprotect(226), madvise(233).
+    return nr == 196 || nr == 197 || nr == 214 || nr == 215 || nr == 216 || nr == 222 || nr == 226 || nr == 233;
 }
 
 int cross_aarch64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t entry, uint64_t sp,
@@ -122,7 +124,9 @@ int cross_aarch64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t e
     };
 
     GuestMachine saved_machine = task->process->machine;
+    KernelTask *saved_current = kernel_current;
     task->process->machine = GUEST_AARCH64;
+    kernel_current = task;
 
     int exit_code = 125;
     for (;;) {
@@ -175,6 +179,7 @@ int cross_aarch64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t e
         break;
     }
 
+    kernel_current = saved_current;
     task->process->machine = saved_machine;
     ir_jit_destroy(&jit);
     return exit_code;
