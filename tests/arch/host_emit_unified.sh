@@ -215,4 +215,7 @@ else
     printf '==> [4/4] C -> WASM 3-way parity skipped (zig not found)\n'
 fi
 
+printf '==> [5/5] A1 JS/C instrumentor parity & 3-engine VMIAWASM relay\n'
+sh tests/arch/wasm_jit_a1_interop.sh
+
 printf 'HOST_EMIT_UNIFIED_OK\n'

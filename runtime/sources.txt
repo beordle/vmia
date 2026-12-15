@@ -474,6 +474,8 @@ arch/ir/emit_aarch64.c
 
 [wasm-jit-aarch64]
 engine/wasm_jit/module.c
+engine/wasm_jit/instrument.c
+engine/wasm_jit/snapshot.c
 engine/wasm_jit/emit_aarch64.c
 
 [ir-emit-x86_64]
@@ -481,6 +483,8 @@ arch/ir/emit_x86_64.c
 
 [wasm-jit-x86_64]
 engine/wasm_jit/module.c
+engine/wasm_jit/instrument.c
+engine/wasm_jit/snapshot.c
 engine/wasm_jit/emit_x86_64.c
 
 # The x86-64 front end of the IR: the guest's state, the lifter and what SSE and the x87 compute.
