@@ -352,19 +352,10 @@ static IrValue ordinary(Lift *l, Format f, IrValue x) {
     return all(l, cmp(l, IR_LEU, m, K(l, f.t, f.inf)),
                any(l, cmp(l, IR_EQ, m, K(l, f.t, 0)), cmp(l, IR_LEU, K(l, f.t, f.least), m)));
 }
-// That the product of x's and y's significands has at most `digits` digits, so that it is exact
-// (for normal x and y whose product is normal): their trailing zeros, the implicit bit set.
-static IrValue short_product(Lift *l, Format f, IrValue x, IrValue y) {
-    IrValue implicit = K(l, f.t, f.least), fraction = K(l, f.t, f.least - 1);
-    IrValue tx = ir_un(l->b, IR_CTZ, bin(l, IR_OR, bin(l, IR_AND, x, fraction), implicit));
-    IrValue ty = ir_un(l->b, IR_CTZ, bin(l, IR_OR, bin(l, IR_AND, y, fraction), implicit));
-    return cmp(l, IR_LEU, K(l, f.t, f.digits), bin(l, IR_ADD, tx, ty));
-}
-
-// MXCSR as it is by default for what rounds: to nearest, no DAZ or FTZ, every exception masked
-// (the flags may be anything); and whether PE is set.
-static IrValue default_control(Lift *l, IrValue mx) {
-    return cmp(l, IR_EQ, bin(l, IR_AND, mx, K(l, IR_I32, 0xffc0)), K(l, IR_I32, 0x1f80));
+// MXCSR as it is by default for what rounds, with sticky PE already set: to nearest, no DAZ or
+// FTZ, every exception masked, PE=1 (the other flags may be anything).
+static IrValue default_inexact_control(Lift *l, IrValue mx) {
+    return cmp(l, IR_EQ, bin(l, IR_AND, mx, K(l, IR_I32, 0xffe0)), K(l, IR_I32, 0x1fa0));
 }
 static IrValue inexact_set(Lift *l, IrValue mx) { return cmp(l, IR_NE, bin(l, IR_AND, mx, K(l, IR_I32, 0x20)), K(l, IR_I32, 0)); }
 
@@ -394,10 +385,10 @@ static void scalar_result(Lift *l, unsigned dst, IrValue value, IrValue fast, un
 // source s (n bytes, a register's v128 or the memory operand) at `src` in the state: 0, else -1.
 // The fast path holds where the IR's result, rounded to nearest, is the instruction's and no flag
 // would be raised that MXCSR does not have already: no operand is a NaN or subnormal, no result
-// overflows or is tiny, MXCSR is the default but for its flags, and where the result is inexact, PE
-// is set already (once set it stays: a program that clears it pays the exact path until its next
-// inexact operation). An exact result needs no PE: sums are checked exactly (Knuth's TwoSum),
-// products and quotients by their significands' digits.
+// overflows or is tiny, and for operations that round MXCSR is the default with sticky PE already
+// set ((MXCSR & 0xffe0) == 0x1fa0: once the first inexact operation sets PE via the exact path,
+// every subsequent operation runs without per-instruction exactness checks; a program that clears
+// PE pays the exact path only until its next inexact operation).
 static int scalar_float(Lift *l, unsigned op, unsigned desc, unsigned dst, IrValue s, uint32_t src, unsigned imm) {
     unsigned n;
     if (!l->inline_float) return -1;
@@ -409,43 +400,37 @@ static int scalar_float(Lift *l, unsigned op, unsigned desc, unsigned dst, IrVal
     default: return -1;
     }
     Format f = format(n);
-    IrValue a = low_part(l, xmm_value(l, dst), n), b = low_part(l, s, n), mx = lift_get(l, IR_I32, X86_SLOT_MXCSR);
-    IrValue r, fast, exact = IR_NONE;
+    IrValue a = low_part(l, xmm_value(l, dst), n), b = low_part(l, s, n);
+    IrValue r, fast;
+    int rounds = 1;
     switch (op) {
     case O(ADDSD): case O(ADDSS): case O(SUBSD): case O(SUBSS): {
         int sub = op == O(SUBSD) || op == O(SUBSS);
-        IrValue y = sub ? bin(l, IR_XOR, b, K(l, f.t, f.sign)) : b; // a - b is a + -b, exactly
         r = bin(l, sub ? IR_FSUB : IR_FADD, a, b);
-        IrValue bv = bin(l, IR_FSUB, r, a), av = bin(l, IR_FSUB, r, bv); // TwoSum: r + error = a + y
-        IrValue error = bin(l, IR_FADD, bin(l, IR_FSUB, a, av), bin(l, IR_FSUB, y, bv));
-        exact = cmp(l, IR_FEQ, error, K(l, f.t, 0));
         fast = all(l, all(l, normal_or_zero(l, f, a), normal_or_zero(l, f, b)), any(l, big_normal(l, f, r), is_zero(l, f, r)));
         break;
     }
     case O(MULSD): case O(MULSS): {
         r = bin(l, IR_FMUL, a, b);
         IrValue zero = any(l, is_zero(l, f, a), is_zero(l, f, b));
-        exact = any(l, zero, short_product(l, f, a, b));
         fast = all(l, all(l, normal_or_zero(l, f, a), normal_or_zero(l, f, b)), any(l, big_normal(l, f, r), zero));
         break;
     }
     case O(DIVSD): case O(DIVSS): {
         r = bin(l, IR_FDIV, a, b);
         IrValue zero = is_zero(l, f, a);
-        // r b == a with a product that is exact says r is the quotient
-        exact = any(l, zero, all(l, cmp(l, IR_FEQ, bin(l, IR_FMUL, r, b), a), short_product(l, f, r, b)));
         fast = all(l, all(l, normal_or_zero(l, f, a), normal_or_zero(l, f, b)),
                    all(l, cmp(l, IR_EQ, is_zero(l, f, b), K(l, IR_I32, 0)), any(l, big_normal(l, f, r), zero)));
         break;
     }
     case O(SQRTSD): case O(SQRTSS): {
         r = ir_un(l->b, IR_FSQRT, b);
-        exact = all(l, cmp(l, IR_FEQ, bin(l, IR_FMUL, r, r), b), short_product(l, f, r, r));
         IrValue positive = cmp(l, IR_EQ, bin(l, IR_AND, b, K(l, f.t, f.sign)), K(l, f.t, 0));
         fast = all(l, normal_or_zero(l, f, b), any(l, positive, is_zero(l, f, b)));
         break;
     }
     default: { // no rounding, and no flag for operands that are neither NaNs nor subnormal
+        rounds = 0;
         fast = all(l, ordinary(l, f, a), ordinary(l, f, b));
         IrValue lt = cmp(l, IR_FLT, a, b), eq = cmp(l, IR_FEQ, a, b);
         switch (op) {
@@ -477,7 +462,10 @@ static int scalar_float(Lift *l, unsigned op, unsigned desc, unsigned dst, IrVal
         break;
     }
     }
-    if (exact != IR_NONE) fast = all(l, all(l, fast, default_control(l, mx)), any(l, exact, inexact_set(l, mx)));
+    if (rounds) {
+        IrValue mx = lift_get(l, IR_I32, X86_SLOT_MXCSR);
+        fast = all(l, fast, default_inexact_control(l, mx));
+    }
     scalar_result(l, dst, r, fast, desc, src, imm);
     return 0;
 }
@@ -488,17 +476,21 @@ static int from_integer(Lift *l, unsigned op, unsigned desc, unsigned dst, IrVal
     if (!l->inline_float || (op != O(CVTSI2SD) && op != O(CVTSI2SS))) return -1;
     Format f = format(op == O(CVTSI2SD) ? 8 : 4);
     IrType it = ir_value_type(l->b, v);
-    IrValue mx = lift_get(l, IR_I32, X86_SLOT_MXCSR), r = ir_conv(l->b, IR_SITOF, f.t, v);
-    IrValue exact = it == IR_I32 && f.t == IR_I64 ? K(l, IR_I32, 1)
-                    : cmp(l, IR_LEU, bin(l, IR_ADD, v, K(l, it, UINT64_C(1) << f.digits)), K(l, it, UINT64_C(2) << f.digits));
-    IrValue fast = any(l, exact, all(l, default_control(l, mx), inexact_set(l, mx)));
+    IrValue r = ir_conv(l->b, IR_SITOF, f.t, v);
+    if (it == IR_I32 && f.t == IR_I64) {
+        lift_put(l, X86_SLOT_XMM(dst), merge_low(l, xmm_value(l, dst), r));
+        return 0;
+    }
+    IrValue mx = lift_get(l, IR_I32, X86_SLOT_MXCSR);
+    IrValue exact = cmp(l, IR_LEU, bin(l, IR_ADD, v, K(l, it, UINT64_C(1) << f.digits)), K(l, it, UINT64_C(2) << f.digits));
+    IrValue fast = any(l, exact, default_inexact_control(l, mx));
     scalar_result(l, dst, r, fast, desc, X86_SLOT_XTMP, 0);
     return 0;
 }
 
 // CVTTSD2SI and CVTTSS2SI of s (a register's v128 or the memory operand) into an integer of
 // `bytes`, the exact path's source at `src`: the result, else IR_NONE. Toward zero no rounding
-// mode matters; in range, of a normal operand or zero, PE is the one flag.
+// mode matters; in range, of a normal operand or zero, sticky PE is the one flag.
 static IrValue to_integer(Lift *l, unsigned op, unsigned desc, IrValue s, uint32_t src, unsigned bytes) {
     if (!l->inline_float || (op != O(CVTTSD2SI) && op != O(CVTTSS2SI))) return IR_NONE;
     Format f = format(op == O(CVTTSD2SI) ? 8 : 4);
@@ -511,8 +503,7 @@ static IrValue to_integer(Lift *l, unsigned op, unsigned desc, IrValue s, uint32
     else low = bytes == 8 ? 0xdf000000u : 0xcf000000u;
     high = low & (f.sign - 1);
     IrValue in_range = all(l, cmp(l, IR_FLE, K(l, f.t, low), x), cmp(l, IR_FLT, x, K(l, f.t, high)));
-    IrValue exact = cmp(l, IR_FEQ, ir_conv(l->b, IR_SITOF, f.t, r), x);
-    IrValue fast = all(l, all(l, normal_or_zero(l, f, x), in_range), any(l, exact, inexact_set(l, mx)));
+    IrValue fast = all(l, all(l, normal_or_zero(l, f, x), in_range), inexact_set(l, mx));
     IrValue slow, exact_r = exact_path(l, fast, desc, src, 0, -1, &slow);
     return sel(l, slow, exact_r, lift_zext(l, r, IR_I64));
 }
@@ -530,9 +521,8 @@ static int convert(Lift *l, unsigned op, unsigned desc, unsigned dst, IrValue s,
         Format from = format(8), to = format(4);
         IrValue x = low_part(l, s, 8), mx = lift_get(l, IR_I32, X86_SLOT_MXCSR);
         r = ir_conv(l->b, IR_FCVT, IR_I32, x);
-        IrValue exact = cmp(l, IR_FEQ, ir_conv(l->b, IR_FCVT, IR_I64, r), x), zero = is_zero(l, from, x);
-        fast = all(l, all(l, normal_or_zero(l, from, x), default_control(l, mx)),
-                   all(l, any(l, big_normal(l, to, r), zero), any(l, exact, inexact_set(l, mx))));
+        fast = all(l, all(l, normal_or_zero(l, from, x), default_inexact_control(l, mx)),
+                   any(l, big_normal(l, to, r), is_zero(l, from, x)));
     } else {
         return -1;
     }

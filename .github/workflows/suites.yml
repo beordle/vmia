@@ -63,7 +63,19 @@ jobs:
     # Layout, core/gles unit tests (gcc/clang/ASan/TSan), cross-host builds, Linux guest checks with
     # LeakSanitizer and UndefinedBehaviorSanitizer (K), the parsers' fuzzers (F), and Node live wasm
     # and wasm-mt (worker_threads); or the letters asked for.
+    # In three shards, one to a runner (moon's ci-linux-1..3, together vmia:ci-linux): on one runner
+    # the suite took 23 minutes, its tasks sharing the runner's six CPUs (refactor/53-merge-queue.md,
+    # section 6.7). Letters asked for run in the first alone.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.letters == '' && '[1, 2, 3]' || '[1]') }}
+    name: linux (${{ matrix.shard }})
     runs-on: [self-hosted, Linux, X64, vmia]
+    env:
+      # The project's runners have every tool these letters need (clang-18, Playwright and its
+      # Chromium, Node 22): one that would skip fails instead (check_build.sh --require).
+      CHECK_REQUIRE: A,B,C,D,E,F,G,H,J,K,L,R,V,W,X
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,8 +115,10 @@ jobs:
       # each build BUILD_JOBS compilations (runtime/tools/objects.sh), so that their product is the
       # CPU count. Unsplit, every one of a dozen tasks took the CPU count, and zig failed a unit
       # with SystemResources (run 49125081024).
-      - name: Run moon vmia:ci-linux
+      - name: Run moon vmia:ci-linux-${{ matrix.shard }}
         if: inputs.letters == ''
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           # As many compilations at once as there are CPUs, within the job's share of the runner's
           # tasks: zig runs a thread per CPU in each compilation, and the runner's service has a
@@ -122,7 +136,7 @@ jobs:
           [ "$compilations" -ge "$tasks" ] || tasks=$compilations
           export MOON_CONCURRENCY=$tasks BUILD_JOBS=$(( compilations / tasks ))
           echo "$cpus CPUs, task limit $limit: $MOON_CONCURRENCY tasks at once, $BUILD_JOBS compilations each"
-          moon run vmia:ci-linux
+          moon run "vmia:ci-linux-$SHARD"
       - name: Run check_build.sh --only ${{ inputs.letters }}
         if: inputs.letters != ''
         env:
@@ -130,7 +144,7 @@ jobs:
         run: |
           case $LETTERS in *[!A-Za-z,]*) echo "letters: only letters and commas, not '$LETTERS'" >&2; exit 2 ;; esac
           status=0
-          sh runtime/tools/check_build.sh --only "$LETTERS" "$RUNNER_TEMP/check" 2>&1 | tee "$RUNNER_TEMP/check.log" ||
+          sh runtime/tools/check_build.sh --only "$LETTERS" --require "$CHECK_REQUIRE" "$RUNNER_TEMP/check" 2>&1 | tee "$RUNNER_TEMP/check.log" ||
               status=$?
           { echo '### check_build.sh --only '"$LETTERS"; echo '```'; grep -E '^check [A-Z]:' "$RUNNER_TEMP/check.log" || :
             echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -144,8 +158,8 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           path: ${{ runner.temp }}/flaky-history
-          key: flaky-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: flaky-history-v1-
+          key: flaky-history-v1-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: flaky-history-v1-${{ matrix.shard }}-
       - name: Report failures and flakes
         if: ${{ !cancelled() }}
         run: |
@@ -157,11 +171,11 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('tests/flaky/flaky.py') != '' }}
         with:
           path: ${{ runner.temp }}/flaky-history
-          key: flaky-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: flaky-history-v1-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: flaky-linux
+          name: flaky-linux-${{ matrix.shard }}
           path: ${{ runner.temp }}/flaky-evidence
           if-no-files-found: ignore
           retention-days: 30
@@ -187,7 +201,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: logs-linux
+          name: logs-linux-${{ matrix.shard }}
           path: ${{ runner.temp }}/logs-linux
           if-no-files-found: ignore
           retention-days: 14

@@ -7,7 +7,7 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 ir-emit-x86_64 ir-aarch64 cross-aarch64-elf softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 abi-aarch64 arch-x86_64 ir ir-x86_64 ir-emit-x86_64 ir-aarch64 cross-aarch64-elf softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
 target linux-aarch64-worker: core abi host-linux host-linux-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot linux-aarch64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
@@ -16,7 +16,7 @@ target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64
 # on Apple Silicon, is its own worker (build_macos_rosetta.sh, build_macos_cross.sh --arch x86_64);
 # the release joins the two into one universal vmia (tools/macho_fat.py), whose AArch64 slice hands
 # its x86_64 slice an x86-64 guest (program-machine; refactor/06-hosts.md section 6.4.7).
-target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix program-machine
+target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 abi-x86_64 arch-aarch64 arch-aarch64-threaded ir ir-x86_64 ir-emit-aarch64 cross-x86_64-elf softfloat3 x86_64-decode shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix program-machine
 target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
@@ -466,6 +466,7 @@ arch/ir/ir_cache.c
 arch/ir/ir_check.c
 arch/ir/ir_interp.c
 arch/ir/ir_jit.c
+arch/ir/ir_jit_share.c
 arch/ir/ir_print.c
 arch/ir/opt.c
 arch/ir/wasm.c
@@ -1226,9 +1227,6 @@ arch/x86_64/compat.c
 # arch-x86_64 and shadow-x86_64: the worker and the host parts only it uses.
 [linux-x86_64]
 worker/linux_x86_64.c
-
-[cross-aarch64-elf]
-worker/cross_aarch64_elf.c
 host/linux/memory.c
 host/linux/window_memory.c
 host/linux/process_table.c
@@ -1237,6 +1235,12 @@ host/linux/thread.c
 host/linux/signals.c
 host/linux/shadow_x86_64.c
 host/linux/interp_x86_64.c
+
+[cross-aarch64-elf]
+worker/cross_aarch64_elf.c
+
+[cross-x86_64-elf]
+worker/cross_x86_64_elf.c
 
 [linux-aarch64]
 worker/linux_aarch64.c

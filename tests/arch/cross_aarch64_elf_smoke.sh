@@ -430,14 +430,14 @@ int main(void) {
 }
 EOF
 
-mkdir -p "$out/root"
+mkdir -p "$out/root/lib"
 # shellcheck disable=SC2046
 "$zig" cc -target aarch64-linux-musl -O2 -fno-sanitize=undefined -static \
     -Iruntime -Iruntime/third_party/zstd/lib \
     "$out/musl_app.c" $(runtime_sources runtime archive util-sha256) \
     -lm -o "$out/root/musl_a64.elf"
 
-# ---- 2. If given a Linux x86-64 vmia binary, run it directly through `vmia run` ----
+# ---- 2. If given a Linux x86-64 vmia binary, run both musl_a64.elf AND full multi-process/thread/signal closure ----
 if [ -n "$vmia_bin" ] && [ "$os" = "Linux" ] && [ "$arch" = "x86_64" ]; then
     set +e
     got=$("$vmia_bin" run --root "$out/root" /musl_a64.elf)
@@ -446,6 +446,311 @@ if [ -n "$vmia_bin" ] && [ "$os" = "Linux" ] && [ "$arch" = "x86_64" ]; then
     printf '  vmia run (Linux x86-64 -> AArch64 musl ELF): rc=%d out=%s\n' "$rc" "$got"
     test "$rc" = 42
     printf '%s\n' "$got" | grep -q 'MUSL_AARCH64_OK machine=aarch64 '
+
+    cat >"$out/a64_mini_ld.c" <<'EOF'
+#include <stdint.h>
+
+__attribute__((visibility("hidden"))) uint64_t _dl_check_stack(const uint64_t *sp) {
+    uint64_t argc = *sp++;
+    sp += argc + 1;
+    while (*sp++) {}
+
+    uint64_t entry = 0, base = 0, pagesz = 0, vdso = 0;
+    const char *plat = 0;
+    for (; sp[0] != 0; sp += 2) {
+        switch (sp[0]) {
+        case 6:  pagesz = sp[1]; break;
+        case 7:  base = sp[1]; break;
+        case 9:  entry = sp[1]; break;
+        case 15: plat = (const char *)(uintptr_t)sp[1]; break;
+        case 33: vdso = sp[1]; break;
+        }
+    }
+    if (!entry || !base || pagesz != 4096 || !vdso || !plat ||
+        plat[0] != 'a' || plat[1] != 'a' || plat[2] != 'r' || plat[3] != 'c' ||
+        plat[4] != 'h' || plat[5] != '6' || plat[6] != '4' || plat[7] != '\0') {
+        register long x0 __asm__("x0") = 71;
+        register long x8 __asm__("x8") = 94;
+        __asm__ volatile("svc #0" : : "r"(x0), "r"(x8) : "memory");
+    }
+    const unsigned char *eh = (const unsigned char *)(uintptr_t)vdso;
+    if (eh[0] != 0x7f || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F' || eh[18] != 183) {
+        register long x0 __asm__("x0") = 72;
+        register long x8 __asm__("x8") = 94;
+        __asm__ volatile("svc #0" : : "r"(x0), "r"(x8) : "memory");
+    }
+    char msg[10] = {'A','6','4','_','L','D','_','O','K',':'};
+    register long x0 __asm__("x0") = 1;
+    register const void *x1 __asm__("x1") = msg;
+    register unsigned long x2 __asm__("x2") = 10;
+    register long x8 __asm__("x8") = 64;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return entry;
+}
+
+__asm__(
+    ".global _dl_start\n"
+    "_dl_start:\n"
+    "  mov x0, sp\n"
+    "  bl _dl_check_stack\n"
+    "  br x0\n"
+);
+EOF
+
+    cat >"$out/a64_dyn_app.c" <<'EOF'
+void _app_start(void) {
+    char msg[11] = {'A','6','4','_','D','Y','N','_','O','K','\n'};
+    register long x0 __asm__("x0") = 1;
+    register const void *x1 __asm__("x1") = msg;
+    register unsigned long x2 __asm__("x2") = 11;
+    register long x8 __asm__("x8") = 64;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    x0 = 0;
+    x8 = 94;
+    __asm__ volatile("svc #0" : : "r"(x0), "r"(x8) : "memory");
+    __builtin_unreachable();
+}
+EOF
+
+    cat >"$out/a64_closure.c" <<'EOF'
+#define _GNU_SOURCE
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/ucontext.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static __thread uint64_t tls_magic = 0x1122334455667788ULL;
+static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_sum = 0;
+static _Atomic int g_stop_churn = 0;
+static _Atomic int g_detached_done = 0;
+static _Atomic int g_usr2_tid = 0;
+
+static uint8_t *g_fault_page = NULL;
+static uint8_t g_altstack[65536];
+static volatile int g_segv_count = 0;
+static volatile int g_on_altstack = 0;
+static volatile uintptr_t g_segv_addr = 0;
+static volatile uint64_t g_segv_pc = 0;
+
+static void segv_handler(int sig, siginfo_t *si, void *uctx) {
+    ucontext_t *uc = (ucontext_t *)uctx;
+    uintptr_t sp_now = (uintptr_t)&sig;
+    if (sp_now >= (uintptr_t)g_altstack && sp_now < (uintptr_t)(g_altstack + sizeof(g_altstack))) {
+        g_on_altstack = 1;
+    }
+    g_segv_addr = (uintptr_t)si->si_addr;
+    g_segv_pc = (uint64_t)uc->uc_mcontext.pc;
+    g_segv_count++;
+    volatile double scratch = sin(0.5) * cos(0.5) + 123.456;
+    (void)scratch;
+    if (mprotect(g_fault_page, 4096, PROT_READ | PROT_WRITE) != 0) _exit(91);
+}
+
+static void usr2_handler(int sig) {
+    (void)sig;
+    atomic_store(&g_usr2_tid, (int)syscall(SYS_gettid));
+}
+
+static void *churn_mmap_thread(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_stop_churn)) {
+        void *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) _exit(81);
+        ((volatile uint64_t *)p)[0] = 0xdeadbeefULL;
+        ((volatile uint64_t *)p)[512] = 0xcafebabeULL;
+        if (mprotect(p, 4096, PROT_READ) != 0) _exit(82);
+        if (((volatile uint64_t *)p)[0] != 0xdeadbeefULL) _exit(83);
+        if (munmap(p, 8192) != 0) _exit(84);
+    }
+    return NULL;
+}
+
+static void *detached_worker(void *arg) {
+    (void)arg;
+    tls_magic = 0x9988776655443322ULL;
+    if (tls_magic != 0x9988776655443322ULL) _exit(85);
+    atomic_store(&g_detached_done, 1);
+    return NULL;
+}
+
+static void *compute_worker(void *arg) {
+    uint64_t id = (uint64_t)(uintptr_t)arg;
+    tls_magic ^= (id * 0x0101010101010101ULL);
+    uint64_t expected_tls = 0x1122334455667788ULL ^ (id * 0x0101010101010101ULL);
+
+    if (id == 2) {
+        int my_tid = (int)syscall(SYS_gettid);
+        syscall(SYS_tgkill, getpid(), my_tid, SIGUSR2);
+    }
+
+    uint64_t local = 0;
+    for (uint64_t i = 1; i <= 40000; ++i) {
+        local += (i * (id + 1)) ^ (i >> 3);
+        if ((i & 4095) == 0) {
+            pthread_mutex_lock(&g_mtx);
+            atomic_fetch_add(&g_sum, 1);
+            pthread_mutex_unlock(&g_mtx);
+        }
+    }
+    if (tls_magic != expected_tls) _exit(86);
+    return (void *)(uintptr_t)local;
+}
+
+int main(void) {
+    stack_t ss = {.ss_sp = g_altstack, .ss_size = sizeof(g_altstack), .ss_flags = 0};
+    if (sigaltstack(&ss, NULL) != 0) return 10;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = segv_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    if (sigaction(SIGSEGV, &sa, NULL) != 0) return 11;
+
+    struct sigaction sa2;
+    memset(&sa2, 0, sizeof(sa2));
+    sa2.sa_handler = usr2_handler;
+    if (sigaction(SIGUSR2, &sa2, NULL) != 0) return 12;
+
+    g_fault_page = (uint8_t *)mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_fault_page == MAP_FAILED) return 13;
+
+    double before_a = 3.141592653589793, before_b = 2.718281828459045;
+    volatile double prod_before = before_a * before_b;
+    g_fault_page[123] = 0x5a;
+    double after_check = before_a * before_b;
+    if (g_segv_count != 1 || !g_on_altstack || g_segv_addr != (uintptr_t)&g_fault_page[123] ||
+        g_segv_pc == 0 || g_fault_page[123] != 0x5a || fabs(after_check - prod_before) > 1e-15) {
+        return 14;
+    }
+    munmap(g_fault_page, 4096);
+
+    pthread_t det;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&det, &attr, detached_worker, NULL) != 0) return 20;
+    pthread_attr_destroy(&attr);
+
+    pthread_t churn;
+    if (pthread_create(&churn, NULL, churn_mmap_thread, NULL) != 0) return 21;
+
+    pthread_t th[4];
+    for (int i = 0; i < 4; ++i) {
+        if (pthread_create(&th[i], NULL, compute_worker, (void *)(uintptr_t)(i + 1)) != 0) return 22;
+    }
+    uint64_t total = 0;
+    for (int i = 0; i < 4; ++i) {
+        void *ret = NULL;
+        if (pthread_join(th[i], &ret) != 0) return 23;
+        total += (uint64_t)(uintptr_t)ret;
+    }
+    atomic_store(&g_stop_churn, 1);
+    pthread_join(churn, NULL);
+    while (!atomic_load(&g_detached_done)) usleep(1000);
+
+    if (tls_magic != 0x1122334455667788ULL) return 24;
+    if (atomic_load(&g_usr2_tid) <= getpid()) return 25;
+
+    int pfd[2];
+    if (pipe(pfd) != 0) return 30;
+    pid_t pid = vfork();
+    if (pid < 0) return 31;
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        char *argv[] = {"/a64_dyn.elf", NULL};
+        char *envp[] = {"PATH=/", NULL};
+        execve("/a64_dyn.elf", argv, envp);
+        _exit(99);
+    }
+    close(pfd[1]);
+    char out_buf[128] = {0};
+    size_t used = 0;
+    while (used + 1 < sizeof(out_buf)) {
+        ssize_t n = read(pfd[0], out_buf + used, sizeof(out_buf) - 1 - used);
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    close(pfd[0]);
+    out_buf[used] = '\0';
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 32;
+    if (used == 0 || strncmp(out_buf, "A64_LD_OK:A64_DYN_OK", 20) != 0) return 33;
+
+    // Red-team 1: LDXR across SVC/signal delivery MUST clear exclusive monitor (CLREX -> STXR returns 1)!
+    uint64_t excl_word = 0x1111222233334444ULL;
+    uint32_t stxr_status = 0;
+    __asm__ volatile(
+        "ldxr x9, [%1]\n\t"
+        "mov x8, #172\n\t" // SYS_getpid exception boundary -> must CLREX!
+        "svc #0\n\t"
+        "mov x10, #0x55\n\t"
+        "stxr %w0, x10, [%1]\n\t"
+        : "=&r"(stxr_status)
+        : "r"(&excl_word)
+        : "x0", "x8", "x9", "x10", "memory");
+    if (stxr_status == 0 || excl_word != 0x1111222233334444ULL) return 34;
+
+    // Red-team 2: True CLONE_VM | CLONE_VFORK shared-memory errno propagation (glibc posix_spawn pattern)
+    volatile int shared_vfork_err = 0;
+    pid_t vpid = vfork();
+    if (vpid < 0) return 35;
+    if (vpid == 0) {
+        char *bargv[] = {"/no_such_a64_bin", NULL};
+        char *benv[] = {NULL};
+        execve("/no_such_a64_bin", bargv, benv);
+        shared_vfork_err = 2; // ENOENT
+        _exit(127);
+    }
+    if (shared_vfork_err != 2) return 36;
+    if (waitpid(vpid, &st, 0) != vpid || !WIFEXITED(st) || WEXITSTATUS(st) != 127) return 37;
+
+    // Red-team 3: Dual-mapped MAP_SHARED (RW + RX) W^X JIT self-modification without mprotect
+    int mfd = (int)syscall(SYS_memfd_create, "a64_wx", 0);
+    if (mfd >= 0 && ftruncate(mfd, 4096) == 0) {
+        uint32_t *rw = (uint32_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        uint32_t *rx = (uint32_t *)mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_SHARED, mfd, 0);
+        close(mfd);
+        if (rw == MAP_FAILED || rx == MAP_FAILED) return 38;
+        rw[0] = 0x52800de0u; // mov w0, #111
+        rw[1] = 0xd65f03c0u; // ret
+        int (*jfn)(void) = (int (*)(void))(uintptr_t)rx;
+        if (jfn() != 111 || jfn() != 111) return 39;
+        rw[0] = 0x52801bc0u; // mov w0, #222 (no syscall before calling rx!)
+        if (jfn() != 222) return 40;
+        munmap(rw, 4096);
+        munmap(rx, 4096);
+    }
+
+    printf("CLOSURE_A64_OK segv=%d alt=%d ticks=%llu total=%llu dyn=A64_LD_OK\n",
+           g_segv_count, g_on_altstack, (unsigned long long)atomic_load(&g_sum),
+           (unsigned long long)total);
+    return 0;
+}
+EOF
+
+    "$zig" cc -target aarch64-linux-musl -O2 -nostdlib -shared -fPIC -Wl,-Bsymbolic -Wl,-e,_dl_start \
+        "$out/a64_mini_ld.c" -o "$out/root/lib/a64_mini_ld.so"
+    "$zig" cc -target aarch64-linux-musl -O2 -nostdlib -fPIE -pie \
+        -Wl,-e,_app_start -Wl,--dynamic-linker=/lib/a64_mini_ld.so \
+        "$out/a64_dyn_app.c" "$out/root/lib/a64_mini_ld.so" -o "$out/root/a64_dyn.elf"
+    "$zig" cc -target aarch64-linux-musl -O2 -pthread -static \
+        "$out/a64_closure.c" -lm -o "$out/root/a64_closure.elf"
+
+    got_c=$("$vmia_bin" run --root "$out/root" /a64_closure.elf)
+    printf '  vmia run (Linux x86-64 -> AArch64 closure): out=%s\n' "$got_c"
+    printf '%s\n' "$got_c" | grep -q 'CLOSURE_A64_OK segv=1 alt=1 ticks=36 total=11215130464 dyn=A64_LD_OK'
     printf 'CROSS_AARCH64_ELF_SMOKE_OK\n'
     exit 0
 fi
@@ -583,7 +888,8 @@ int main(int argc, char **argv) {
     uint8_t *jbuf = (uint8_t *)mmap(NULL, 4u * 1024u * 1024u, PROT_READ | PROT_WRITE | PROT_EXEC,
                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     IrJit jit;
-    if (ir_jit_init(&jit, ir_x64_emit, jbuf, 4u * 1024u * 1024u, NULL, 12) != 0) return 6;
+    if (ir_jit_init(&jit, ir_x64_emit_jit, jbuf, 4u * 1024u * 1024u, NULL, 12) != 0) return 6;
+    ir_jit_enable_fast(&jit, NULL, NULL);
     _Atomic uint64_t gen = 1;
     IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = rd, .write = wr};
     IrCacheHost host = {.ctx = &img, .guest = &aarch64_ir_guest, .read_code = rcode, .lift = lift_a64, .generation = &gen, .owner = 1};
@@ -670,6 +976,162 @@ int main(int argc, char **argv) {
             tex.kind != IR_EXIT_TRAP || tex.trap != IR_TRAP_UNIMPLEMENTED || tex.info != bad_simd) {
             fprintf(stderr, "FAIL: unimplemented SIMD did not trap: kind=%u trap=%u info=0x%llx\n",
                     tex.kind, tex.trap, (unsigned long long)tex.info);
+            ok = 0;
+        }
+    }
+
+    // Verify AArch64 IR_EXIT_FAULT -> aarch64_cpu_exit (SIGSEGV=11, SEGV_MAPERR=1, addr) + GuestContext save/load roundtrip!
+    if (ok) {
+        uint64_t fault_pc = 0x200100u;
+        uint32_t ldr_x2_from_x1 = 0xf9400022u; // ldr x2, [x1]
+        memcpy(img.mem + fault_pc, &ldr_x2_from_x1, 4);
+        aarch64_cpu_state_init(&st, NULL);
+        st.pc = fault_pc;
+        st.sp = 0x1ff000u;
+        st.x[1] = ARENA_SZ + 0x1234u; // out-of-bounds -> IR_EXIT_FAULT (IR_FAULT_MAPERR)
+        for (int i = 0; i < 32; ++i) st.vreg[i][0] = (unsigned char)(0xa0u + (unsigned)i);
+        IrExit fex; uint64_t fran = 0;
+        if (ir_jit_run(&jit, &host, &st, &mem, 10, &fran, &fex) != 0 ||
+            fex.kind != IR_EXIT_FAULT || aarch64_cpu_exit(&st, &fex) != AARCH64_EXIT_TRAP ||
+            st.exit_info[0] != 11 || st.exit_info[1] != 1 || st.exit_info[2] != ARENA_SZ + 0x1234u) {
+            fprintf(stderr, "FAIL: AArch64 fault classification mismatch: kind=%u sig=%llu code=%llu addr=%#llx\n",
+                    fex.kind, (unsigned long long)st.exit_info[0], (unsigned long long)st.exit_info[1],
+                    (unsigned long long)st.exit_info[2]);
+            ok = 0;
+        } else {
+            unsigned char vbuf[32][16];
+            GuestContext saved = {.v = vbuf};
+            aarch64_cpu_state_save(&st, &saved);
+            // Simulate signal handler fixing X1 to a valid mapped address and returning via rt_sigreturn:
+            uint64_t valid_slot = 0x200200u, magic = UINT64_C(0xfeedfacecafebabe);
+            memcpy(img.mem + valid_slot, &magic, 8);
+            saved.x[1] = valid_slot;
+            memset(&st, 0, sizeof(st));
+            aarch64_cpu_state_load(&st, &saved);
+            uint32_t ret_insn = 0xd65f03c0u; // ret
+            memcpy(img.mem + fault_pc + 4, &ret_insn, 4);
+            st.x[30] = 0x200300u;
+            uint32_t svc_exit = 0xd4000001u; // svc #0
+            memcpy(img.mem + 0x200300u, &svc_exit, 4);
+            ir_jit_flush(&jit);
+            if (ir_jit_run(&jit, &host, &st, &mem, 10, &fran, &fex) != 0 ||
+                fex.kind != IR_EXIT_SYSCALL || st.x[2] != magic ||
+                st.vreg[17][0] != (unsigned char)(0xa0u + 17u)) {
+                fprintf(stderr, "FAIL: AArch64 fault resume after context load failed: kind=%u x2=%#llx v17=%#x\n",
+                        fex.kind, (unsigned long long)st.x[2], (unsigned)st.vreg[17][0]);
+                ok = 0;
+            }
+        }
+    }
+
+    // Verify AArch64 LDXR -> exception/context reload (aarch64_cpu_state_load) -> STXR MUST FAIL (CLREX)!
+    if (ok) {
+        uint64_t excl_pc = 0x200400u, excl_slot = 0x200500u;
+        uint64_t init_v = UINT64_C(0x1122334455667788);
+        memcpy(img.mem + excl_slot, &init_v, 8);
+        uint32_t code_clrex[4] = {
+            0xc85f7c22u, // ldxr x2, [x1]
+            0xd4000001u, // svc #0  (exception exit between LDXR and STXR!)
+            0xc8047c23u, // stxr w4, x3, [x1]
+            0xd4000001u, // svc #0
+        };
+        memcpy(img.mem + excl_pc, code_clrex, sizeof(code_clrex));
+        aarch64_cpu_state_init(&st, NULL);
+        st.pc = excl_pc;
+        st.x[1] = excl_slot;
+        st.x[3] = UINT64_C(0xdeadbeefcafebabe);
+        st.x[4] = 0x77u;
+        ir_jit_flush(&jit);
+        IrExit cex; uint64_t cran = 0;
+        if (ir_jit_run(&jit, &host, &st, &mem, 10, &cran, &cex) != 0 ||
+            cex.kind != IR_EXIT_SYSCALL || st.x[2] != init_v) {
+            fprintf(stderr, "FAIL: LDXR pre-SVC failed\n");
+            ok = 0;
+        } else {
+            // Simulate signal/syscall context save & reload across exception return:
+            unsigned char vbuf[32][16];
+            GuestContext saved = {.v = vbuf};
+            aarch64_cpu_state_save(&st, &saved);
+            aarch64_cpu_state_load(&st, &saved);
+            if (st.excl_size != 0) {
+                fprintf(stderr, "FAIL: aarch64_cpu_state_load did not clear excl_size (%u)\n", st.excl_size);
+                ok = 0;
+            }
+            if (ir_jit_run(&jit, &host, &st, &mem, 10, &cran, &cex) != 0 ||
+                cex.kind != IR_EXIT_SYSCALL || st.x[4] != 1u) {
+                fprintf(stderr, "FAIL: STXR after exception/context reload spuriously succeeded (w4=%llu)\n",
+                        (unsigned long long)st.x[4]);
+                ok = 0;
+            }
+            uint64_t after_v = 0;
+            memcpy(&after_v, img.mem + excl_slot, 8);
+            if (after_v != init_v) {
+                fprintf(stderr, "FAIL: STXR modified memory after CLREX (%#llx)\n", (unsigned long long)after_v);
+                ok = 0;
+            }
+        }
+        // Also verify explicit CLREX instruction + 128-bit LDXP/STXP reservation enforcement & ir_check!
+        if (ok) {
+            uint64_t p_pc = 0x200440u, p_slot = 0x200520u;
+            uint64_t p_init[2] = {UINT64_C(0x1111222233334444), UINT64_C(0x5555666677778888)};
+            memcpy(img.mem + p_slot, p_init, 16);
+            uint32_t code_pair[9] = {
+                0xc87f2822u, // ldxp x2, x10, [x1]
+                0xd5033f5fu, // clrex
+                0xc8242c23u, // stxp w4, x3, x11, [x1]   (MUST FAIL: w4=1, memory untouched)
+                0xc87f2822u, // ldxp x2, x10, [x1]
+                0xc8252c23u, // stxp w5, x3, x11, [x1]   (MUST SUCCEED: w5=0, memory updated)
+                0x885f7c26u, // ldxr w6, [x1]
+                0xd5033f5fu, // clrex
+                0x88077c28u, // stxr w7, w8, [x1]        (MUST FAIL: w7=1, memory untouched)
+                0xd4000001u, // svc #0
+            };
+            memcpy(img.mem + p_pc, code_pair, sizeof(code_pair));
+            IrBlock chk_b;
+            ir_block_init(&chk_b, &aarch64_ir_guest);
+            lift_a64(&img, &chk_b, p_pc);
+            char why[128] = {0};
+            if (ir_check(&chk_b, why, sizeof(why)) != 0) {
+                fprintf(stderr, "FAIL: CLREX/LDXP/STXP block failed ir_check: %s\n", why);
+                ok = 0;
+            }
+            ir_block_destroy(&chk_b);
+            aarch64_cpu_state_init(&st, NULL);
+            st.pc = p_pc;
+            st.x[1] = p_slot;
+            st.x[3] = UINT64_C(0xaaaabbbbccccdddd);
+            st.x[11] = UINT64_C(0xeeeeffff00001111);
+            st.x[8] = 0xdeadbeefu;
+            ir_jit_flush(&jit);
+            if (ok && (ir_jit_run(&jit, &host, &st, &mem, 10, &cran, &cex) != 0 ||
+                       cex.kind != IR_EXIT_SYSCALL || st.x[4] != 1u || st.x[5] != 0u || st.x[7] != 1u)) {
+                fprintf(stderr, "FAIL: CLREX/STXP/STXR status mismatch: w4=%llu w5=%llu w7=%llu\n",
+                        (unsigned long long)st.x[4], (unsigned long long)st.x[5], (unsigned long long)st.x[7]);
+                ok = 0;
+            }
+            uint64_t p_after[2] = {0, 0};
+            memcpy(p_after, img.mem + p_slot, 16);
+            if (ok && (p_after[0] != UINT64_C(0xaaaabbbbccccdddd) || p_after[1] != UINT64_C(0xeeeeffff00001111))) {
+                fprintf(stderr, "FAIL: STXP/CLREX memory mismatch: %#llx %#llx\n",
+                        (unsigned long long)p_after[0], (unsigned long long)p_after[1]);
+                ok = 0;
+            }
+        }
+    }
+
+    // Verify AArch64 instruction fetch fault (unmapped PC) -> IR_TRAP_FETCH -> SIGSEGV (11, SEGV_MAPERR=1)!
+    if (ok) {
+        uint64_t bad_pc = ARENA_SZ + 0x4000u;
+        aarch64_cpu_state_init(&st, NULL);
+        st.pc = bad_pc;
+        ir_jit_flush(&jit);
+        IrExit ifex; uint64_t ifran = 0;
+        if (ir_jit_run(&jit, &host, &st, &mem, 10, &ifran, &ifex) != 0 ||
+            ifex.kind != IR_EXIT_TRAP || ifex.trap != IR_TRAP_FETCH ||
+            aarch64_cpu_exit(&st, &ifex) != AARCH64_EXIT_TRAP ||
+            st.exit_info[0] != 11 || st.exit_info[1] != 1 || st.exit_info[2] != bad_pc) {
+            fprintf(stderr, "FAIL: AArch64 unmapped PC fetch did not raise SIGSEGV/SEGV_MAPERR (kind=%u trap=%u sig=%llu code=%llu)\n",
+                    ifex.kind, ifex.trap, (unsigned long long)st.exit_info[0], (unsigned long long)st.exit_info[1]);
             ok = 0;
         }
     }

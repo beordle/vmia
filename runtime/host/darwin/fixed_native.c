@@ -662,6 +662,7 @@ static int darwin_sigreturn(KernelTask *task, AArch64ThreadState *arch, uint64_t
 }
 
 static void select_signal_abi(FixedProcess *self, KernelProcess *process) {
+    if (!process || process->machine != GUEST_AARCH64) return;
     if (engine.darwin_image) {
         self->macho_abi = guest_abi_aarch64;
         self->macho_abi.signal_frame_push = darwin_signal_frame;
@@ -810,11 +811,13 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
             memory->fixed_backing = NULL;
         }
         uint64_t prog_bias = 0;
-        uint64_t prog_hint = !program->fixed &&
-                                     (darwin_space_identity(space) ||
-                                      (space->kind == DARWIN_SPACE_CHUNKED && space->snapshots))
-                                 ? MM_ARENA_PROGRAMS
-                                 : 0;
+        uint64_t prog_hint = 0;
+        if (!program->fixed) {
+            if (space->kind == DARWIN_SPACE_SUBPAGES && process && process->machine == GUEST_X86_64)
+                prog_hint = space->arena;
+            else if (darwin_space_identity(space) || (space->kind == DARWIN_SPACE_CHUNKED && space->snapshots))
+                prog_hint = MM_ARENA_PROGRAMS;
+        }
         const char *err = load_interpreter_segments(self, program, program_file, page, regions, &prog_bias,
                                                     program->fixed, prog_hint);
         if (err) { free(regions); return err; }
@@ -838,23 +841,29 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
 
     GuestAddress vdso_addr = {0};
     process->vdso_sigreturn = 0;
-    unsigned char *vdso_guest = engine.darwin_image ? MAP_FAILED :
-        map_guest_pages(self, NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    unsigned char *vdso_guest = (engine.darwin_image ||
+                                 (process->machine != GUEST_AARCH64 && process->machine != GUEST_X86_64))
+                                    ? MAP_FAILED
+                                    : map_guest_pages(self, NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (vdso_guest != MAP_FAILED) {
         unsigned char *vdso_page = darwin_space_at(space, (uintptr_t)vdso_guest);
-        if (guest_vdso_build(vdso_page, page, GUEST_AARCH64, 0xd4000001u) == 0) {
-            uint64_t freq = 0, cnt = 0;
-            __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-            struct timespec mono_ts = {0}, rt_ts = {0};
-            clock_gettime(CLOCK_UPTIME_RAW, &mono_ts);
-            __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(cnt));
-            clock_gettime(CLOCK_REALTIME, &rt_ts);
-            uint64_t mono_ns = (uint64_t)mono_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)mono_ts.tv_nsec;
-            uint64_t rt_ns = (uint64_t)rt_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)rt_ts.tv_nsec;
-            guest_vdso_set_clock(vdso_page, freq, cnt, mono_ns, rt_ns);
+        uint32_t vdso_trap = process->machine == GUEST_AARCH64 ? 0xd4000001u : (uint32_t)GUEST_VDSO_X86_SYSCALL;
+        if (guest_vdso_build(vdso_page, page, process->machine, vdso_trap) == 0) {
+            if (process->machine == GUEST_AARCH64) {
+                uint64_t freq = 0, cnt = 0;
+                __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+                struct timespec mono_ts = {0}, rt_ts = {0};
+                clock_gettime(CLOCK_UPTIME_RAW, &mono_ts);
+                __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(cnt));
+                clock_gettime(CLOCK_REALTIME, &rt_ts);
+                uint64_t mono_ns = (uint64_t)mono_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)mono_ts.tv_nsec;
+                uint64_t rt_ns = (uint64_t)rt_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)rt_ts.tv_nsec;
+                guest_vdso_set_clock(vdso_page, freq, cnt, mono_ns, rt_ns);
+            }
             darwin_space_protect(space, (uintptr_t)vdso_guest, page, PROT_READ);
             vdso_addr.value = (uintptr_t)vdso_guest;
-            process->vdso_sigreturn = guest_vdso_arm64_sigreturn(vdso_addr).value;
+            if (process->machine == GUEST_AARCH64)
+                process->vdso_sigreturn = guest_vdso_arm64_sigreturn(vdso_addr).value;
             regions[count] = (GuestRegion){.start = vdso_addr, .size = page, .permissions = GUEST_READ | GUEST_EXEC};
             memory->region_count = count + 1;
         } else {
@@ -900,7 +909,20 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
         engine.cpu.baseline = GUEST_CPU_HOST;
     }
     GuestCpuAux cpu_aux;
-    guest_cpu_auxv(&engine.cpu, &cpu_aux);
+    if (process->machine == GUEST_AARCH64) {
+        guest_cpu_auxv(&engine.cpu, &cpu_aux);
+    } else if (process->machine == GUEST_X86_64) {
+        const GuestCpuModel *shown = darwin_guest_cpu();
+        GuestCpuModel x86_cpu;
+        if (shown && shown->machine == GUEST_X86_64)
+            guest_cpu_auxv(shown, &cpu_aux);
+        else if (!guest_cpu_model_init(&x86_cpu, GUEST_X86_64, (int)guest_cpu_default_baseline(GUEST_X86_64), NULL, NULL))
+            guest_cpu_auxv(&x86_cpu, &cpu_aux);
+        else
+            memset(&cpu_aux, 0, sizeof(cpu_aux));
+    } else {
+        memset(&cpu_aux, 0, sizeof(cpu_aux));
+    }
     unsigned char *stack_host = darwin_space_at(space, (uintptr_t)stack);
     int stack_error = (image && engine.darwin_image)
         ? darwin_macho_stack(memory->stack, stack_host, prog_view.phdr.value, has_interpreter,
@@ -942,7 +964,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
                     path, getpid(), (unsigned long long)prog_view.phdr.value, (unsigned long long)loader_bias,
                     (unsigned long long)entry->value);
     }
-    darwin_guest_image(img_start, img_end - img_start, img_end);
+    darwin_guest_process_image(process, img_start, img_end - img_start, img_end);
     return NULL;
 }
 

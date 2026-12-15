@@ -18,4 +18,9 @@ typedef void (*IrX64Fn)(void *state, const IrMemory *mem, IrExit *exit, uint64_t
 // `*out_bytes` and returns 0. Returns -1 on buffer overflow, encoding error, or OOM.
 int ir_x64_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes);
 
+// Fast 5-argument IrJit backend entry (compatible with IrJitEmitFn):
+// activates the inline 256-entry 4 KiB page TLB and 1024-entry direct block-chaining jump table
+// via the 5th argument `IrJitFastCtx *fast` (with inner chaining entry at offset IR_JIT_BODY_OFFSET).
+int ir_x64_emit_jit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes);
+
 #endif

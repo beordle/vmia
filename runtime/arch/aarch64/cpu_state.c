@@ -183,7 +183,7 @@ static uint64_t helper_fp_op(void *state, uint64_t insn64, uint64_t b, uint64_t 
         if (ftype == 0) {
             uint32_t un;
             memcpy(&un, s->vreg[rn], 4);
-            float x = u32_to_f32(un), r = x;
+            float x = u32_to_f32(un), r;
             switch (opcode) {
             case 8: r = rintf(x); break;       // FRINTN
             case 9: r = ceilf(x); break;       // FRINTP
@@ -200,7 +200,7 @@ static uint64_t helper_fp_op(void *state, uint64_t insn64, uint64_t b, uint64_t 
         } else if (ftype == 1) {
             uint64_t un;
             memcpy(&un, s->vreg[rn], 8);
-            double x = u64_to_f64(un), r = x;
+            double x = u64_to_f64(un), r;
             switch (opcode) {
             case 8: r = rint(x); break;
             case 9: r = ceil(x); break;
@@ -1015,7 +1015,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                 for (unsigned i = 0; i < flanes; ++i) {
                     uint32_t ua;
                     memcpy(&ua, s->vreg[rn] + i * 4u, 4);
-                    float x = u32_to_f32(ua), r = x;
+                    float x = u32_to_f32(ua), r;
                     if (!u && !sz1 && opcode == 24) r = rintf(x);
                     else if (!u && sz1 && opcode == 24) r = floorf(x);
                     else if (!u && !sz1 && opcode == 25) r = ceilf(x);
@@ -1030,7 +1030,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                 for (unsigned i = 0; i < flanes; ++i) {
                     uint64_t ua;
                     memcpy(&ua, s->vreg[rn] + i * 8u, 8);
-                    double x = u64_to_f64(ua), r = x;
+                    double x = u64_to_f64(ua), r;
                     if (!u && !sz1 && opcode == 24) r = rint(x);
                     else if (!u && sz1 && opcode == 24) r = floor(x);
                     else if (!u && !sz1 && opcode == 25) r = ceil(x);
@@ -1376,6 +1376,8 @@ const IrGuest aarch64_ir_guest = {
     .flags_size = 4u * sizeof(uint32_t),
     .helpers = aarch64_ir_helpers,
     .helper_count = AARCH64_HELPER_COUNT,
+    .pinned_offsets = {AARCH64_SLOT_X(0), AARCH64_SLOT_X(1), AARCH64_SLOT_X(30), AARCH64_SLOT_SP},
+    .pinned_count = 4,
 };
 _Static_assert(AARCH64_SLOT_V + sizeof(uint32_t) == AARCH64_SLOT_N + 4u * sizeof(uint32_t),
                "NZCV flag slots are one contiguous span");
@@ -1417,6 +1419,11 @@ void aarch64_cpu_state_load(AArch64CpuState *s, const GuestContext *ctx) {
     s->fpcr = ctx->fpcr;
     s->fpsr = ctx->fpsr;
     if (ctx->v) memcpy(s->vreg, ctx->v, GUEST_AARCH64_VECTOR_BYTES);
+    // ARMv8 architectural CLREX on exception entry/return (syscall, fault, signal delivery, sigreturn).
+    s->excl_addr = 0;
+    s->excl_val[0] = 0;
+    s->excl_val[1] = 0;
+    s->excl_size = 0;
 }
 
 enum {
@@ -1452,6 +1459,7 @@ int aarch64_cpu_exit(AArch64CpuState *s, const IrExit *e) {
     case IR_EXIT_TRAP:
         switch ((IrTrapKind)exit.trap) {
         case IR_TRAP_BREAKPOINT: trap(s, SIGTRAP_, TRAP_BRKPT_, s->pc); break;
+        case IR_TRAP_FETCH: trap(s, SIGSEGV_, SEGV_MAPERR_, exit.info); break;
         case IR_TRAP_ILLEGAL:
         case IR_TRAP_UNIMPLEMENTED:
         default:

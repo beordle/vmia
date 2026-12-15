@@ -101,11 +101,25 @@ fit.fit();
 
 // The worker of the session: a new one for each Load (an instance runs once, vmia.mjs).
 let worker = null;
+// The worker did not start: its own word when a module of it failed to load ('fatal', worker.mjs),
+// or an error event before it said it started ('started'). An error event after that is one
+// exception of a session that goes on, and is only said. For tests/web/page.mjs too: its waits fail
+// at once on vmiaWorkerFailed.
+let workerStarted = false;
+function workerFailed(text) {
+  say(`vmia: ${text}`, true);
+  globalThis.vmiaWorkerFailed = text;
+}
+
 function newWorker() {
   worker?.terminate();
   worker = new Worker(new URL('worker.mjs', import.meta.url), {type: 'module'});
   worker.onmessage = fromWorker;
-  worker.onerror = event => say(`vmia: ${event.message || 'the worker failed to start'}`, true);
+  workerStarted = false;
+  worker.onerror = event => {
+    if (workerStarted) say(`vmia: ${event.message || 'an error in the worker'}`, true);
+    else workerFailed(event.message || 'the worker failed to start');
+  };
   return worker;
 }
 newWorker();
@@ -436,6 +450,8 @@ function fromWorker({data}) {
   case 'trail': step(data.text, data.replace); break;
   case 'output': terminal.write(data.bytes); break;
   case 'status': say(data.text); break;
+  case 'started': workerStarted = true; break;
+  case 'fatal': workerFailed(data.text); break;
   case 'ready':
     say(data.text);
     if (data.screen) globalThis.vmiaDrawnWith = data.screen;
