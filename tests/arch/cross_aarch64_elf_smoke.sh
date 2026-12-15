@@ -1143,7 +1143,7 @@ int main(int argc, char **argv) {
 }
 EOF
     # shellcheck disable=SC2046,SC2086
-    cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
+    ${CC:-cc} -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
         $x64_flags -Iruntime -Iruntime/host/posix \
         "$out/musl_harness.c" \
         $(runtime_sources runtime ir ir-emit-x86_64 ir-aarch64) \

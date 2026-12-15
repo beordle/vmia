@@ -247,11 +247,20 @@ static void put_vreg_scalar(IrBlock *b, unsigned rd, unsigned bytes, IrValue v) 
     ir_put(b, off + 8u, ir_const(b, IR_I64, 0));
 }
 
-// Call an FP/SIMD helper and trap with IR_TRAP_UNIMPLEMENTED if it returns non-zero
-// (prevents any unimplemented opcode from silently becoming a no-op or writing zeros).
-static void emit_checked_helper(IrBlock *b, unsigned helper_id, uint32_t insn) {
-    IrValue err = ir_call(b, aarch64_ir_helpers[helper_id], IR_I64, ir_const(b, IR_I64, insn), IR_NONE, IR_NONE);
-    ir_exit_if(b, ir_conv(b, IR_TRUNC, IR_I32, err), IR_TRAP_UNIMPLEMENTED, insn);
+// Probe an FP/SIMD helper at lift time (its opcode dispatch depends solely on `insn`).
+// Supported encodings emit a plain VOID IR_CALL; unsupported encodings terminate the block
+// cleanly with IR_TERM_TRAP(IR_TRAP_UNIMPLEMENTED, pc, insn), satisfying ir_check's
+// "no exit point after a state-writing op" invariant with zero runtime branch overhead.
+static int emit_checked_helper(IrBlock *b, uint64_t pc, unsigned helper_id, uint32_t insn) {
+    AArch64CpuState probe;
+    memset(&probe, 0, sizeof probe);
+    memset(probe.vreg, 0x3f, sizeof probe.vreg);
+    if (aarch64_ir_helpers[helper_id]->fn(&probe, insn, 0, 0) != 0) {
+        ir_term_trap(b, IR_TRAP_UNIMPLEMENTED, pc, insn);
+        return 1;
+    }
+    ir_call(b, aarch64_ir_helpers[helper_id], IR_VOID, ir_const(b, IR_I64, insn), IR_NONE, IR_NONE);
+    return 0;
 }
 
 // ---- Lift one instruction -------------------------------------------------------------------------
@@ -1594,8 +1603,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
                 return 0;
             }
             if (opcode >= 4 && opcode <= 8) { // FMAX, FMIN, FMAXNM, FMINNM, FNMUL
-                emit_checked_helper(b, AARCH64_HELPER_FP_OP, insn);
-                return 0;
+                return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
             }
         }
         // 5b. Scalar FP 1-source: FMOV, FABS, FNEG, FSQRT, FCVT (S<->D), FRINT*
@@ -1631,8 +1639,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
                 return 0;
             }
             if (opcode >= 8 && opcode <= 15) { // FRINT*
-                emit_checked_helper(b, AARCH64_HELPER_FP_OP, insn);
-                return 0;
+                return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
             }
         }
         // 5c. Scalar FP compare: FCMP / FCMPE (reg or #0.0)
@@ -1739,18 +1746,15 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
                 put_reg(b, rd, sf, 0, ir_conv(b, IR_FTOSI, gpr_ty(sf), ir_get(b, fty, AARCH64_SLOT_VREG(rn))));
                 return 0;
             }
-            emit_checked_helper(b, AARCH64_HELPER_FP_OP, insn);
-            return 0;
+            return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
         }
         // 5g. Scalar FP 3-source: FMADD/FMSUB/FNMADD/FNMSUB
         if ((insn & 0x5f000000u) == 0x1f000000u && ftype <= 1) {
-            emit_checked_helper(b, AARCH64_HELPER_FP_OP, insn);
-            return 0;
+            return emit_checked_helper(b, pc, AARCH64_HELPER_FP_OP, insn);
         }
         // 5h. AdvSIMD vector operations -> native IR_V128/lane fast path, else AARCH64_HELPER_SIMD_OP
         if (lift_simd_fast(b, insn)) return 0;
-        emit_checked_helper(b, AARCH64_HELPER_SIMD_OP, insn);
-        return 0;
+        return emit_checked_helper(b, pc, AARCH64_HELPER_SIMD_OP, insn);
     }
 
     ir_term_trap(b, IR_TRAP_UNIMPLEMENTED, pc, insn);

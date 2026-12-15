@@ -1515,7 +1515,7 @@ if [ "$arch" = "x86_64" ] || { [ "$os" = "Darwin" ] && arch -x86_64 /usr/bin/tru
         x64_run="arch -x86_64"
     fi
     # shellcheck disable=SC2046,SC2086
-    cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
+    ${CC:-cc} -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
         $x64_flags -DIRJIT_GUEST_AARCH64 -Iruntime -Iruntime/host/posix \
         "$out/runner.c" \
         $(runtime_sources runtime ir ir-emit-x86_64 ir-aarch64) \
@@ -1526,8 +1526,12 @@ fi
 
 # ---- 4. Build & run AArch64 host -> x86-64 ELF (-O0 & -O2 lockstep + SMC + fault) ----
 if [ "$arch" = "arm64" ] || [ "$arch" = "aarch64" ]; then
-    # shellcheck disable=SC2046
-    cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    a64_san="-fsanitize=undefined"
+    if printf 'int main(void){return 0;}\n' | ${CC:-cc} -x c - -fsanitize=address,undefined -o "$out/san_probe" >/dev/null 2>&1; then
+        a64_san="-fsanitize=address,undefined"
+    fi
+    # shellcheck disable=SC2046,SC2086
+    ${CC:-cc} -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror $a64_san -fno-sanitize-recover=all \
         -DIRJIT_GUEST_X86_64 -Iruntime -Iruntime/host/posix \
         $(runtime_cflags runtime softfloat3) \
         "$out/runner.c" \

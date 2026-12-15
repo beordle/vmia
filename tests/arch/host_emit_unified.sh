@@ -155,8 +155,11 @@ EOF
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     FILE *f = fopen(argv[1], "rb");
+    if (!f) return 2;
     fseek(f, 0, SEEK_END); size_t sz = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
-    uint8_t *buf = malloc(sz); fread(buf, 1, sz, f); fclose(f);
+    uint8_t *buf = malloc(sz);
+    if (!buf || fread(buf, 1, sz, f) != sz) { fclose(f); free(buf); return 2; }
+    fclose(f);
     WasmJitModule mod;
     if (wasm_jit_module_parse(&mod, buf, sz) != 0) return 3;
     size_t jsz = 262144;
