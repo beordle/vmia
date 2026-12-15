@@ -263,7 +263,7 @@ export class WasmDylinkContext {
     for (const imp of WebAssembly.Module.imports(mod)) {
       if (imp.module === 'vmia') continue;
       if (imp.module === 'GOT.mem') {
-        if (selfExports && selfExports.has(imp.name)) {
+        if (selfExports && selfExports.has(imp.name) && !this.symbols.has(imp.name)) {
           let g = localGot.mem.get(imp.name);
           if (!g) {
             g = new WebAssembly.Global({value: 'i32', mutable: true}, 0);
@@ -274,7 +274,7 @@ export class WasmDylinkContext {
           gotMemImports[imp.name] = this.#getGotMem(imp.name);
         }
       } else if (imp.module === 'GOT.func') {
-        if (selfExports && selfExports.has(imp.name)) {
+        if (selfExports && selfExports.has(imp.name) && !this.symbols.has(imp.name)) {
           let g = localGot.func.get(imp.name);
           if (!g) {
             g = new WebAssembly.Global({value: 'i32', mutable: true}, 0);
@@ -294,7 +294,7 @@ export class WasmDylinkContext {
             envImports[imp.name] = this.#getDeferredFn(imp.name);
           }
         } else if (imp.kind === 'global') {
-          if (selfExports && selfExports.has(imp.name)) {
+          if (selfExports && selfExports.has(imp.name) && !this.symbols.has(imp.name)) {
             let g = localGot.mem.get(imp.name);
             if (!g) {
               g = new WebAssembly.Global({value: 'i32', mutable: true}, 0);
@@ -481,6 +481,7 @@ export class WasmDylinkContext {
       depHandles,
       dynamicAsyncBase: res.dynamicAsyncBase,
       isGlobal,
+      usedLocalGot: !isGlobal,
     };
     this.libs.set(handle, record);
     this.libsByName.set(name, handle);
@@ -501,6 +502,7 @@ export class WasmDylinkContext {
           }
         }
       } catch (e) {
+        if (e?.vmiaControlFlow) throw e;
         const isWasmExc = typeof WebAssembly.Exception === 'function' && e instanceof WebAssembly.Exception;
         this.closeLibrary(handle, isWasmExc);
         if (isWasmExc) throw e;
@@ -587,6 +589,11 @@ export class WasmDylinkContext {
             if (gm && fallback.kind === 'memory') gm.value = fallback.addr;
             const gf = this.gotFunc.get(symName);
             if (gf && fallback.kind === 'function') gf.value = this.#ensureTableSlot(symName, fallback);
+          } else if (preserveTable) {
+            // Detach from maps without mutating the dying globals so a throwing ctor's C++ catch/dtor still runs!
+            this.deferredCalls.delete(symName);
+            this.gotMem.delete(symName);
+            this.gotFunc.delete(symName);
           } else {
             const def = this.deferredCalls.get(symName);
             if (def && def.target === sym.fn) def.target = null;
@@ -695,15 +702,18 @@ export class WasmDylinkContext {
       if (cSym) symMap.set(pSym, cSym);
     }
 
-    // 2. Re-instantiate every loaded .so in original load order at identical memBase/tableBase
+    // 2. Re-instantiate every loaded .so in original load order at identical memBase/tableBase.
+    // Pass isGlobal = false to registerExports so step 2 never grows child.table or mis-binds
+    // direct env imports when an RTLD_LOCAL lib was later promoted to RTLD_GLOBAL.
     const childLocalGots = [];
     for (const [handle, lib] of this.libs.entries()) {
-      const cLocalGot = lib.isGlobal ? null : {mem: new Map(), func: new Map()};
+      const useLocal = lib.usedLocalGot !== undefined ? lib.usedLocalGot : !lib.isGlobal;
+      const cLocalGot = useLocal ? {mem: new Map(), func: new Map()} : null;
       const imports = child.buildImports(
-        lib.mod, lib.memBase, lib.tableBase, lib.dynamicAsyncBase, lib.isGlobal, cLocalGot,
+        lib.mod, lib.memBase, lib.tableBase, lib.dynamicAsyncBase, !useLocal, cLocalGot,
       );
       const inst = new WebAssembly.Instance(lib.mod, imports);
-      const expMap = child.registerExports(inst, lib.memBase, lib.isGlobal);
+      const expMap = child.registerExports(inst, lib.memBase, false);
       if (cLocalGot) childLocalGots.push({localGot: cLocalGot, expMap});
       for (const [name, pSym] of lib.exports.entries()) {
         const cSym = expMap.get(name);

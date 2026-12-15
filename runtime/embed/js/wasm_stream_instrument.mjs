@@ -103,19 +103,13 @@ function emitI32Const(out, v) { out.push(0x41); writeSleb(out, v); }
 // linear type-stack tracking and call/branch rewriting.
 function stepInstr(buf, pos) {
   const op = buf[pos++];
-  let imm0 = -1, imm1 = -1, blockType = 0x40;
+  let imm0 = -1, imm1 = -1, blockType = -64;
   switch (op) {
     case 0x00: case 0x01: case 0x05: case 0x0b: case 0x0f:
     case 0x1a: case 0x1b:
       break;
-    case 0x02: case 0x03: case 0x04: case 0x06: { // block, loop, if, try: blocktype
-      const bt = buf[pos];
-      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) {
-        blockType = bt;
-        pos++;
-      } else {
-        [blockType, pos] = readSleb(buf, pos);
-      }
+    case 0x02: case 0x03: case 0x04: case 0x06: { // block, loop, if, try: s33 blocktype
+      [blockType, pos] = readSleb(buf, pos);
       break;
     }
     case 0x07: case 0x08: case 0x09: case 0x18: { // catch, throw, rethrow, delegate
@@ -124,14 +118,8 @@ function stepInstr(buf, pos) {
     }
     case 0x0a: case 0x19: // throw_ref, catch_all
       break;
-    case 0x1f: { // try_table: blocktype + vec(catch)
-      const bt = buf[pos];
-      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) {
-        blockType = bt;
-        pos++;
-      } else {
-        [blockType, pos] = readSleb(buf, pos);
-      }
+    case 0x1f: { // try_table: s33 blocktype + vec(catch)
+      [blockType, pos] = readSleb(buf, pos);
       let n; [n, pos] = readUleb(buf, pos);
       for (let i = 0; i < n; ++i) {
         const kind = buf[pos++];
@@ -313,7 +301,7 @@ function typeSig(ft) {
 
 // Rewrite a single tainted function body with operand stack spill support for -O2/-O3 code.
 function rewriteFunctionBody(
-  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, taintedSet, taintedSigs, syscallFuncIdx, asyncGlobalIdx,
+  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, allTagTypes, taintedSet, taintedSigs, syscallFuncIdx, asyncGlobalIdx,
 ) {
   let pos = bodyStart;
   let localDeclCount;
@@ -360,12 +348,6 @@ function rewriteFunctionBody(
   const stackFrames = []; // [{baseDepth, results, unreachable}]
   let unreachable = false;
 
-  const blockResults = bt => {
-    if (bt === 0x40) return [];
-    if (bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) return [bt];
-    return types[bt]?.results ?? [];
-  };
-
   let maxSpillI32 = 0, maxSpillI64 = 0, maxSpillF32 = 0, maxSpillF64 = 0;
   let maxArgI32 = 0, maxArgI64 = 0, maxArgF32 = 0, maxArgF64 = 0;
 
@@ -378,10 +360,16 @@ function rewriteFunctionBody(
       if (ins.op === 0x04 && !unreachable) valStack.pop(); // if condition
       let bParams = [];
       let bResults = [];
-      if (ins.blockType === 0x40) {
+      if (ins.blockType === -64) {
         bResults = [];
-      } else if (isNumType(ins.blockType)) {
-        bResults = [ins.blockType];
+      } else if (ins.blockType === -1) {
+        bResults = [VALTYPE_I32];
+      } else if (ins.blockType === -2) {
+        bResults = [VALTYPE_I64];
+      } else if (ins.blockType === -3) {
+        bResults = [VALTYPE_F32];
+      } else if (ins.blockType === -4) {
+        bResults = [VALTYPE_F64];
       } else if (ins.blockType >= 0 && types[ins.blockType]) {
         bParams = types[ins.blockType].params;
         bResults = types[ins.blockType].results;
@@ -417,7 +405,16 @@ function rewriteFunctionBody(
       const sf = stackFrames[stackFrames.length - 1];
       valStack.length = sf.baseDepth;
       unreachable = sf.outerUnreachable;
-      if (ins.op === 0x07 && !unreachable) valStack.push(VALTYPE_I32);
+      if (ins.op === 0x07 && !unreachable) {
+        const tagType = allTagTypes[ins.imm0];
+        if (!tagType) unsafeBlockStack = true;
+        else {
+          for (const pt of tagType.params) {
+            if (!isNumType(pt)) unsafeBlockStack = true;
+            valStack.push(pt);
+          }
+        }
+      }
     } else if (ins.op === 0x0b || ins.op === 0x18) { // end or delegate (closes try)
       const closed = blockStack.pop();
       if (closed.entryDepth > 0 && ((closed.sites?.size ?? 0) > 0 || (closed.elseSet?.size ?? 0) > 0)) {
@@ -601,7 +598,7 @@ function rewriteFunctionBody(
   if (unsafeBlockStack) return buf.subarray(bodyStart, bodyEnd);
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
-    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) && ins.blockType !== 0x40 &&
+    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) && ins.blockType !== -64 &&
         ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0)) {
       return buf.subarray(bodyStart, bodyEnd);
     }
@@ -1015,6 +1012,7 @@ export function instrumentNativeWasm(bytes) {
   const importedGlobalTypes = [];
   const definedGlobalTypes = [];
   const definedFuncTypeIdxs = [];
+  const allTagTypes = [];
   let meta = null;
 
   for (const sec of sections) {
@@ -1056,7 +1054,8 @@ export function instrumentNativeWasm(bytes) {
           numImportedGlobals++;
         } else if (kind === 4) { // WebAssembly Exception Handling Tag import (attribute + typeidx)
           p++; // attribute (0x00)
-          [, p] = readUleb(buf, p);
+          let tidx; [tidx, p] = readUleb(buf, p);
+          allTagTypes.push(types[tidx] ?? null);
         }
       }
     } else if (sec.id === 3) {
@@ -1064,6 +1063,13 @@ export function instrumentNativeWasm(bytes) {
       for (let i = 0; i < n; ++i) {
         let tidx; [tidx, p] = readUleb(buf, p);
         definedFuncTypeIdxs.push(tidx);
+      }
+    } else if (sec.id === 13) { // WebAssembly Exception Handling Tag section
+      let n; [n, p] = readUleb(buf, p);
+      for (let i = 0; i < n; ++i) {
+        p++; // attribute (0x00)
+        let tidx; [tidx, p] = readUleb(buf, p);
+        allTagTypes.push(types[tidx] ?? null);
       }
     } else if (sec.id === 6) { // Global section
       let n; [n, p] = readUleb(buf, p);
@@ -1121,7 +1127,7 @@ export function instrumentNativeWasm(bytes) {
 
   // Taint analysis: bitset from vmia.meta or fast call + call_indirect opcode scan
   const tainted = new Set([syscallFuncIdx]);
-  const taintedSigs = new Set();
+  const taintedSigs = new Set([typeSig(allFuncTypes[syscallFuncIdx])]);
   if (meta && (meta.flags & 2) && meta.bitset.length > 0) {
     for (let i = 0; i < numDefined; ++i) {
       if ((meta.bitset[i >> 3] >> (i & 7)) & 1) {
@@ -1233,7 +1239,7 @@ export function instrumentNativeWasm(bytes) {
         bEnd = srcBuf.length;
       }
       const rewritten = rewriteFunctionBody(
-        srcBuf, bStart, bEnd, allFuncTypes[fidx], allFuncTypes, types, shiftedGlobalTypes,
+        srcBuf, bStart, bEnd, allFuncTypes[fidx], allFuncTypes, types, shiftedGlobalTypes, allTagTypes,
         tainted, taintedSigs, syscallFuncIdx, asyncGlobalIdx,
       );
       const szHdr = [];

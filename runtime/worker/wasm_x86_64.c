@@ -3124,10 +3124,11 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 save_regs(t);
                 call_from_regs(t);
                 uint64_t nr = t->call.number;
-                if (tls_worker_id != 0 && worker.instance.instance.gpu &&
-                    (nr == 16 || nr == 3 || nr == 60 || nr == 231)) {
-                    // Worker 0 owns the browser's WebGPU/WebGL2 handles; migrate this thread to
-                    // Worker 0 and re-execute the syscall there so GPU ioctl/close/exit hit real GL/VK.
+                if (tls_worker_id != 0 &&
+                    ((worker.instance.instance.gpu && (nr == 16 || nr == 3 || nr == 60 || nr == 231)) ||
+                     nr == 59 || nr == 322)) {
+                    // Worker 0 owns WebGPU/WebGL2 handles and native_wasm_load; migrate to Worker 0
+                    // and re-execute the syscall there so GPU or execve(native_wasm) hits real JS imports.
                     t->s.rip -= 2;
                     t->sched.pin_worker0 = 1;
                     end = KERNEL_SLICE_YIELD;
@@ -3372,6 +3373,25 @@ static const GuestAbi *native_wasm_abi_get(void) {
     return &native_wasm_abi_storage;
 }
 
+WASM_EXPORT("vmia_native_wasm_arg_pack")
+int32_t vmia_native_wasm_arg_pack(uint32_t proc, uint32_t which, uint8_t *buf, uint32_t cap) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    if (!self || !self->native_wasm || !buf || cap == 0) return -1;
+    char *const *vec = (which == 0) ? self->program.exec.argv : self->program.exec.envp;
+    size_t count = (which == 0) ? self->program.exec.argc : self->program.exec.envc;
+    if (!vec || count == 0) return 0;
+    uint32_t pos = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const char *s = vec[i];
+        if (!s) continue;
+        size_t len = strlen(s) + 1;
+        if (pos + len > cap) break;
+        memcpy(buf + pos, s, len);
+        pos += (uint32_t)len;
+    }
+    return (int32_t)pos;
+}
+
 WASM_EXPORT("vmia_native_wasm_pop_signal")
 int32_t vmia_native_wasm_pop_signal(uint32_t proc, NativeWasmSignal *out) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
@@ -3439,10 +3459,11 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
     if (result.exited || task->exiting || worker.finished) {
         if (fork_child && result.value > 0 && !worker.finished) {
             /* Parent died on fork() return before JS could clone the child instance; terminate orphan cleanly. */
-            kernel_lock_acquire(&fork_child->main_thread.task, KSYS_LOCK_SIGNAL);
+            KernelTask holder = {.process = &fork_child->process};
+            kernel_lock_acquire(&holder, KSYS_LOCK_SIGNAL);
             kernel_process_end_request(&fork_child->process, 9 /* SIGKILL */);
             kernel_process_end_apply(&fork_child->process);
-            kernel_lock_release(&fork_child->main_thread.task);
+            kernel_lock_release(&holder);
         }
         if (action_out) *action_out = 1; // exited
         if (!result.exited) return worker.finished ? (worker.status & 0xff) : 128;
@@ -3716,6 +3737,9 @@ static int64_t thread_start(void *context, KernelInprocessChild *child, int at_p
     self->live_threads = 1;
     kernel_task_link(&self->main_thread.task);
     kernel_sched_add(&worker.sched, &self->main_thread.sched, &self->main_thread.task);
+#ifdef __wasm_atomics__
+    if (self->native_wasm) self->main_thread.sched.pin_worker0 = 1;
+#endif
     return HOST_PROCESS;
 }
 
@@ -4813,7 +4837,7 @@ int instance_start(const RunSpec *spec) {
     // Only worker 0 can compile and run live translations. Keep the initial
     // thread there before publishing the runnable queue to helpers. Forked
     // processes and additional guest threads remain eligible for any worker.
-    if (!aot.off && !aot.profiling && !aot.image_count && !self->main_thread.s.compat)
+    if (self->native_wasm || (!aot.off && !aot.profiling && !aot.image_count && !self->main_thread.s.compat))
         self->main_thread.sched.pin_worker0 = 1;
 #endif
     kernel_mutex_lock(&worker.mt_lock);

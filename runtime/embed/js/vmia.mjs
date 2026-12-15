@@ -109,10 +109,15 @@ class Exit extends Error {
   constructor(code) {
     super(`exit ${code}`);
     this.code = code;
+    this.vmiaControlFlow = true;
   }
 }
 
-class ExecveReplaced {}
+class ExecveReplaced {
+  constructor() {
+    this.vmiaControlFlow = true;
+  }
+}
 
 // The event loop's next turn, as soon as it can be had: setImmediate where there is one (Node), a
 // message to ourselves elsewhere (a page clamps setTimeout(0) to 4 ms after a few nestings).
@@ -410,11 +415,13 @@ export class Vmia {
     gBuf.set(pathBytes, base);
     gBuf[base + pathBytes.length] = 0;
     this.#nativeWasmSyncRange(proc, entry.memory, base, pathBytes.length + 1, true);
-    // NR_OPENAT = 56, AT_FDCWD = -100, O_RDONLY = 0
+    // NR_OPENAT = 56, AT_FDCWD = -100, O_RDONLY | O_NONBLOCK = 0x800
     const fd = this.#exports.vmia_native_wasm_syscall(
-      proc, 56n, -100n, BigInt(base), 0n, 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
+      proc, 56n, -100n, BigInt(base), 0x800n, 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
     );
-    if (fd < 0n) return null;
+    const openAct = this.#view().getInt32(entry.actionPtr, true);
+    if (openAct === 1) throw new Exit(Number(fd & 0xffn));
+    if (openAct !== 0 || fd < 0n) return null;
     const readBuf = base + 4096;
     const chunkCap = 61440;
     const chunks = [];
@@ -426,6 +433,9 @@ export class Vmia {
         const n = this.#exports.vmia_native_wasm_syscall(
           proc, 63n, fd, BigInt(readBuf), BigInt(chunkCap), 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
         );
+        const readAct = this.#view().getInt32(entry.actionPtr, true);
+        if (readAct === 1) throw new Exit(Number(n & 0xffn));
+        if (readAct !== 0) { readErr = true; break; }
         if (n === -4n || n === -512n) continue; // -EINTR / -ERESTARTSYS
         if (n < 0n) { readErr = true; break; }
         if (n === 0n) break;
@@ -481,6 +491,10 @@ export class Vmia {
     }
     if (typeof inst.exports.__wasm_apply_data_relocs === 'function') {
       inst.exports.__wasm_apply_data_relocs();
+    }
+    // Initialize musl libc (TLS / page_size / argv / envp) BEFORE any .so or main constructor runs!
+    if (typeof inst.exports.__vmia_init_libc_once === 'function') {
+      inst.exports.__vmia_init_libc_once();
     }
     // Pass 2: run constructors for all NEEDED libraries, then main.
     for (const lib of ctx.libs.values()) {
@@ -674,10 +688,11 @@ export class Vmia {
     const entry = this.#nativeWasm.get(proc);
     const skipChunk = (!toKernel && entry?.dynamicAsyncBase) ? (entry.asyncBase >>> 16) : -1;
     const guestBuf = new Uint8Array(guestMem.buffer);
-    if (!entry.dynamicAsyncBase && entry.instrumented && entry.asyncBase) {
+    let savedAsync = null;
+    if (!toKernel && entry && !entry.dynamicAsyncBase && entry.asyncBase && entry.asyncBase + 24 <= guestBuf.byteLength) {
       const sp = new DataView(guestMem.buffer).getInt32(entry.asyncBase + 4, true) >>> 0;
       const saveEnd = Math.min(guestBuf.byteLength, Math.max(entry.asyncBase + 24, sp));
-      var savedAsync = !toKernel && saveEnd > entry.asyncBase ? guestBuf.slice(entry.asyncBase, saveEnd) : null;
+      if (saveEnd > entry.asyncBase) savedAsync = guestBuf.slice(entry.asyncBase, saveEnd);
     }
     const chunks = guestBuf.byteLength >>> 16;
     for (let c = 1; c < chunks; ++c) {
@@ -1003,6 +1018,27 @@ export class Vmia {
       return b0;
     }
 
+    // VMIA native wasm32 argv/envp pack syscall: 0x564d0005(which: 0=argv|1=envp, dstBuf, dstCap) -> bytes
+    if (nrPriv === 0x564d0005) {
+      if (typeof this.#exports.vmia_native_wasm_arg_pack !== 'function') return -38n;
+      const which = Number(b0) >>> 0;
+      const dst = Number(b1) >>> 0;
+      const cap = Number(b2) >>> 0;
+      const gbuf = new Uint8Array(entry.memory.buffer);
+      if (!dst || cap === 0 || dst >= gbuf.byteLength) return -14n;
+      const take = Math.min(cap, gbuf.byteLength - dst);
+      const tmp = this.#exports.vmia_alloc(take);
+      if (!tmp) return -12n;
+      try {
+        const n = this.#exports.vmia_native_wasm_arg_pack(proc, which, tmp, take);
+        if (n < 0) return -22n;
+        if (n > 0) gbuf.set(this.#bytes().subarray(tmp, tmp + n), dst);
+        return BigInt(n);
+      } finally {
+        this.#exports.vmia_free(tmp);
+      }
+    }
+
     // VMIA native wasm32 dynamic linking private syscalls (dlopen / dlsym / dlclose)
     if (nrPriv === 0x564d0001 || nrPriv === 0x564d0002 || nrPriv === 0x564d0003) {
       const readCstr = addr => {
@@ -1016,16 +1052,20 @@ export class Vmia {
       const writeErr = (errPtr, errCap, msg) => {
         const ptr = Number(errPtr) >>> 0;
         const cap = Number(errCap) >>> 0;
-        if (!ptr || cap < 2 || !msg) return;
-        const enc = new TextEncoder().encode(msg);
-        const n = Math.min(enc.length, cap - 1);
         const buf = new Uint8Array(entry.memory.buffer);
+        if (!ptr || cap < 2 || !msg || ptr >= buf.length) return;
+        const enc = new TextEncoder().encode(msg);
+        const n = Math.min(enc.length, cap - 1, buf.length - ptr - 1);
         buf.set(enc.subarray(0, n), ptr);
         buf[ptr + n] = 0;
       };
       if (nrPriv === 0x564d0001) { // NR_VMIA_DLOPEN(path, flags, errBuf, errCap)
+        if (b0 === 0n) return 1n; // dlopen(NULL, flags) -> valid main-program handle (1)
         const name = readCstr(b0);
-        if (!name) return 1n; // dlopen(NULL, flags) -> valid main-program handle (1)
+        if (!name) {
+          writeErr(b2, b3, 'dlopen: empty library name');
+          return -1n;
+        }
         let r;
         try {
           r = entry.dylink.loadLibrary(name, Number(b1) | 0, true);
@@ -1097,13 +1137,19 @@ export class Vmia {
     }
     this.#nativeWasmDeliverSignals(proc, entry);
     if (this.#nativeSnapReq && entry.instrumented && !entry.sigDepth && !entry.parked && !entry.pendingFork) {
-      // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
-      entry.snapCaptured = true;
-      const dv = new DataView(entry.memory.buffer);
-      dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
-      dv.setBigInt64(entry.asyncBase + 8, ret, true); // resume_ret
-      return 0n;
+      if (entry.isPicMain || (entry.dylink && entry.dylink.libs.size > 0)) {
+        const req = this.#nativeSnapReq;
+        this.#nativeSnapReq = null;
+        req?.reject?.(new Error('native wasm snapshot not supported for PIC/dylink processes'));
+      } else {
+        // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
+        entry.snapCaptured = true;
+        const dv = new DataView(entry.memory.buffer);
+        dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
+        dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
+        dv.setBigInt64(entry.asyncBase + 8, ret, true); // resume_ret
+        return 0n;
+      }
     }
     return ret;
   }
@@ -1221,10 +1267,14 @@ export class Vmia {
         entry.snapCaptured = false;
         const req = this.#nativeSnapReq;
         this.#nativeSnapReq = null;
-        const snapBytes = this.#encodeNativeWasmSnapshot(entry);
-        req?.resolve(snapBytes);
-        if (req?.exit) return 0;
-        // Live snapshot without --exit: rewind and continue running!
+        try {
+          const snapBytes = this.#encodeNativeWasmSnapshot(entry);
+          req?.resolve(snapBytes);
+          if (req?.exit) return 0;
+        } catch (err) {
+          req?.reject?.(err);
+        }
+        // Live snapshot without --exit (or failed snapshot): rewind and continue running!
         new DataView(entry.memory.buffer).setInt32(entry.asyncBase, 2, true);
         return -2; // KERNEL_SLICE_YIELD
       }
@@ -1310,6 +1360,7 @@ export class Vmia {
           dylink: childDylink, dylinkInfo: entry.dylinkInfo,
           isPicMain: entry.isPicMain, pendingDylinkInit: false,
           dlScratchBase: entry.dlScratchBase,
+          sigScratchBase: entry.sigScratchBase || 0,
         });
         return -2; // KERNEL_SLICE_YIELD
       }
@@ -1422,8 +1473,8 @@ export class Vmia {
 
   // Request a snapshot of the running native WASM guest at its next syscall boundary.
   snapshotNativeWasm({exit = false} = {}) {
-    return new Promise(resolve => {
-      this.#nativeSnapReq = {exit, resolve};
+    return new Promise((resolve, reject) => {
+      this.#nativeSnapReq = {exit, resolve, reject};
     });
   }
 

@@ -155,11 +155,27 @@ def main():
                 shutil.copy2(os.path.join(src_dir, fn), os.path.join(bits_dir, fn))
     shutil.copy2(os.path.join(a64_bits, "fcntl.h"), os.path.join(bits_dir, "fcntl.h"))
     shutil.copy2(os.path.join(a64_bits, "syscall.h"), os.path.join(bits_dir, "syscall.h"))
+    # Use generic fenv.h (wasm has fixed round-to-nearest-even and no FP exception flags).
+    shutil.copy2(os.path.join(gen_bits, "fenv.h"), os.path.join(bits_dir, "fenv.h"))
     alltypes_path = os.path.join(bits_dir, "alltypes.h")
     with open(alltypes_path, "r", encoding="utf-8") as f:
         txt = f.read().replace("#define _Addr int", "#define _Addr long", 1)
     with open(alltypes_path, "w", encoding="utf-8") as f:
         f.write(txt)
+    stdint_bits_path = os.path.join(bits_dir, "stdint.h")
+    with open(stdint_bits_path, "r", encoding="utf-8") as f:
+        stxt = f.read()
+    for old_l, new_l in (
+        ("#define INTPTR_MIN      INT32_MIN", "#define INTPTR_MIN      (-1L-0x7fffffffL)"),
+        ("#define INTPTR_MAX      INT32_MAX", "#define INTPTR_MAX      (0x7fffffffL)"),
+        ("#define UINTPTR_MAX     UINT32_MAX", "#define UINTPTR_MAX     (0xffffffffUL)"),
+        ("#define PTRDIFF_MIN     INT32_MIN", "#define PTRDIFF_MIN     (-1L-0x7fffffffL)"),
+        ("#define PTRDIFF_MAX     INT32_MAX", "#define PTRDIFF_MAX     (0x7fffffffL)"),
+        ("#define SIZE_MAX        UINT32_MAX", "#define SIZE_MAX        (0xffffffffUL)"),
+    ):
+        stxt = stxt.replace(old_l, new_l, 1)
+    with open(stdint_bits_path, "w", encoding="utf-8") as f:
+        f.write(stxt)
     inttypes_path = os.path.join(inc_dir, "inttypes.h")
     with open(inttypes_path, "r", encoding="utf-8") as f:
         itxt = f.read().replace('#define __PRIPTR ""', '#define __PRIPTR "l"', 1)
@@ -409,47 +425,47 @@ export PKG_CONFIG_PATH=""
 exec pkg-config "$@"
 """)
 
-        cc_wrapper = f"""#!/bin/sh
-set -eu
+        cc_wrapper = f"""#!/usr/bin/env bash
+set -e
 SDK="{out_dir}"
 SYSROOT="$SDK/sysroot"
 ZIG="${{ZIG:-{zig_bin}}}"
-COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem $SYSROOT/usr/include"
+COMMON=(-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem "$SYSROOT/usr/include")
 
 COMPILE_ONLY=0
 IS_SHARED=0
 IS_DYNAMIC=0
-HAS_DL=0
 for arg in "$@"; do
     case "$arg" in
         -c|-E|-S|-M|-MM|-fsyntax-only|--version|-v|-dM) COMPILE_ONLY=1 ;;
         -shared) IS_SHARED=1 ;;
-        -Wl,--export-dynamic) IS_DYNAMIC=1 ;;
+        -Wl,-E|-Wl,*,-E|-Wl,*,-E,*|-Wl,*--export-dynamic*) IS_DYNAMIC=1 ;;
         -Wl,*) ;;
         -pie|-rdynamic|*.so|*.so.*) IS_DYNAMIC=1 ;;
-        -ldl) HAS_DL=1 ;;
     esac
 done
 if [ "$COMPILE_ONLY" = 1 ]; then
-    # shellcheck disable=SC2086
-    exec "$ZIG" cc $COMMON "$@"
+    exec "$ZIG" cc "${{COMMON[@]}}" "$@"
 fi
 
 TMPDIR_CC="$(mktemp -d "${{TMPDIR:-/tmp}}/vmia-musl-cc.XXXXXX")"
 trap 'rm -rf "$TMPDIR_CC"' EXIT
-CFLAGS_LIST=""
-if [ "$IS_SHARED" = 1 ] || [ "$IS_DYNAMIC" = 1 ]; then CFLAGS_LIST="-fPIC"; fi
-OBJ_LIST=""
-LD_ARGS=""
+CFLAGS_LIST=()
+if [ "$IS_SHARED" = 1 ] || [ "$IS_DYNAMIC" = 1 ]; then CFLAGS_LIST+=(-fPIC); fi
+SRC_LIST=()
+OBJ_LIST=()
+LD_ARGS=()
 OUT_FILE="a.out"
 idx=0
 expect=""
+wl_skip=0
+wl_z=0
 for arg in "$@"; do
     if [ "$expect" = "o" ]; then OUT_FILE="$arg"; expect=""; continue
-    elif [ "$expect" = "L" ]; then LD_ARGS="$LD_ARGS -L $arg"; expect=""; continue
-    elif [ "$expect" = "cf" ]; then CFLAGS_LIST="$CFLAGS_LIST $arg"; expect=""; continue
+    elif [ "$expect" = "L" ]; then LD_ARGS+=(-L "$arg"); expect=""; continue
+    elif [ "$expect" = "cf" ]; then CFLAGS_LIST+=("$arg"); expect=""; continue
     elif [ "$expect" = "l" ]; then
-        case "$arg" in dl|m|pthread|rt) ;; *) LD_ARGS="$LD_ARGS -l $arg" ;; esac
+        case "$arg" in dl|m|pthread|rt) ;; *) LD_ARGS+=(-l "$arg") ;; esac
         expect=""; continue
     fi
     case "$arg" in
@@ -457,180 +473,168 @@ for arg in "$@"; do
         -o*) OUT_FILE="${{arg#-o}}" ;;
         -L) expect="L" ;;
         -l) expect="l" ;;
-        -I|-D|-U|-isystem|-idirafter|-include|-MF|-MT|-MQ) CFLAGS_LIST="$CFLAGS_LIST $arg"; expect="cf" ;;
+        -I|-D|-U|-isystem|-idirafter|-iquote|-imacros|-include|-MF|-MT|-MQ|-x|-mllvm|-Xclang) CFLAGS_LIST+=("$arg"); expect="cf" ;;
         -ldl|-lm|-lpthread|-lrt|-pthread|-pipe|-static|--sysroot=*|-shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
         -Wl,*)
             wl="${{arg#-Wl,}}"
             OLD_IFS="$IFS"; IFS=","
-            wl_skip=0; wl_z=0
             for tok in $wl; do
                 if [ "$wl_skip" = 1 ]; then wl_skip=0; continue; fi
                 if [ "$wl_z" = 1 ]; then
                     wl_z=0
-                    case "$tok" in stack-size=*) LD_ARGS="$LD_ARGS -z $tok" ;; esac
+                    case "$tok" in stack-size=*) LD_ARGS+=(-z "$tok") ;; esac
                     continue
                 fi
                 case "$tok" in
                     -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
                     -z) wl_z=1 ;;
-                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
-                    *) LD_ARGS="$LD_ARGS $tok" ;;
+                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]|-E|--export-dynamic) ;;
+                    *) LD_ARGS+=("$tok") ;;
                 esac
             done
             IFS="$OLD_IFS" ;;
-        -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS="$LD_ARGS $arg" ;;
-        *.c|*.S|*.s) ;;
-        *) CFLAGS_LIST="$CFLAGS_LIST $arg" ;;
+        -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS+=("$arg") ;;
+        *.c|*.S|*.s) SRC_LIST+=("$arg") ;;
+        *) CFLAGS_LIST+=("$arg") ;;
     esac
 done
-for arg in "$@"; do
-    case "$arg" in
-        *.c|*.S|*.s)
-            idx=$((idx + 1))
-            obj="$TMPDIR_CC/u_${{idx}}.o"
-            # shellcheck disable=SC2086
-            "$ZIG" cc $COMMON $CFLAGS_LIST -c "$arg" -o "$obj"
-            OBJ_LIST="$OBJ_LIST $obj" ;;
-    esac
+for src in "${{SRC_LIST[@]}}"; do
+    idx=$((idx + 1))
+    obj="$TMPDIR_CC/u_${{idx}}.o"
+    "$ZIG" cc "${{COMMON[@]}}" "${{CFLAGS_LIST[@]}}" -c "$src" -o "$obj"
+    OBJ_LIST+=("$obj")
 done
 if [ "$IS_SHARED" = 1 ]; then
-    # shellcheck disable=SC2086
-    "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic $OBJ_LIST $LD_ARGS -o "$OUT_FILE"
+    "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" -o "$OUT_FILE"
     exit $?
 fi
 if [ "$IS_DYNAMIC" = 1 ]; then
-    # shellcheck disable=SC2086
     "$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
         --import-memory --import-table --unresolved-symbols=import-dynamic \\
-        $OBJ_LIST $LD_ARGS --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
     exit $?
 fi
-# shellcheck disable=SC2086
 "$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
     --global-base=65536 --table-base=16 -z stack-size=262144 \\
-    $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+    "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
 """
         write_exec(os.path.join(bin_dir, "wasm32-vmia-musl-cc"), cc_wrapper)
 
-        cxx_wrapper = f"""#!/bin/sh
-set -eu
+        cxx_wrapper = f"""#!/usr/bin/env bash
+set -e
 SDK="{out_dir}"
 SYSROOT="$SDK/sysroot"
 ZIG="${{ZIG:-{zig_bin}}}"
-CXX_COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -nostdinc -nostdinc++ {cxx_defs_str} -I $SYSROOT/usr/include/c++/v1 -isystem $SYSROOT/usr/include"
-C_COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem $SYSROOT/usr/include"
+CXX_COMMON=(-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -nostdinc -nostdinc++ {cxx_defs_str} -I "$SYSROOT/usr/include/c++/v1" -isystem "$SYSROOT/usr/include")
+C_COMMON=(-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem "$SYSROOT/usr/include")
 
 COMPILE_ONLY=0
 IS_SHARED=0
 IS_DYNAMIC=0
-HAS_DL=0
 for arg in "$@"; do
     case "$arg" in
         -c|-E|-S|-M|-MM|-fsyntax-only|--version|-v|-dM) COMPILE_ONLY=1 ;;
         -shared) IS_SHARED=1 ;;
-        -Wl,--export-dynamic) IS_DYNAMIC=1 ;;
+        -Wl,-E|-Wl,*,-E|-Wl,*,-E,*|-Wl,*--export-dynamic*) IS_DYNAMIC=1 ;;
         -Wl,*) ;;
         -pie|-rdynamic|*.so|*.so.*) IS_DYNAMIC=1 ;;
-        -ldl) HAS_DL=1 ;;
     esac
 done
 if [ "$COMPILE_ONLY" = 1 ]; then
-    # shellcheck disable=SC2086
-    exec "$ZIG" c++ $CXX_COMMON "$@"
+    exec "$ZIG" c++ "${{CXX_COMMON[@]}}" "$@"
 fi
 
 TMP="$(mktemp -d "${{TMPDIR:-/tmp}}/vmia-musl-cxx.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 OUT_FILE="a.out"
 IDX=0
-OBJ_LIST=""
-CFLAGS_LIST=""
-CCFLAGS_LIST=""
-LD_ARGS=""
+SRC_LIST=()
+OBJ_LIST=()
+CFLAGS_LIST=()
+CCFLAGS_LIST=()
+LD_ARGS=()
 if [ "$IS_SHARED" = 1 ] || [ "$IS_DYNAMIC" = 1 ]; then
-    CFLAGS_LIST="-fPIC"
-    CCFLAGS_LIST="-fPIC"
+    CFLAGS_LIST+=(-fPIC)
+    CCFLAGS_LIST+=(-fPIC)
 fi
-N=$#
-I=1
-while [ "$I" -le "$N" ]; do
-    eval "arg=\\${{$I}}"
+expect=""
+wl_skip=0
+wl_z=0
+for arg in "$@"; do
+    if [ "$expect" = "o" ]; then OUT_FILE="$arg"; expect=""; continue
+    elif [ "$expect" = "L" ]; then LD_ARGS+=(-L "$arg"); expect=""; continue
+    elif [ "$expect" = "cf" ]; then CFLAGS_LIST+=("$arg"); CCFLAGS_LIST+=("$arg"); expect=""; continue
+    elif [ "$expect" = "l" ]; then
+        case "$arg" in dl|m|pthread|rt) ;; *) LD_ARGS+=(-l "$arg") ;; esac
+        expect=""; continue
+    fi
     case "$arg" in
-        -o) I=$((I + 1)); eval "OUT_FILE=\\${{$I}}" ;;
+        -o) expect="o" ;;
         -o*) OUT_FILE="${{arg#-o}}" ;;
-        -L) I=$((I + 1)); eval "next=\\${{$I}}"; LD_ARGS="$LD_ARGS -L $next" ;;
-        -l)
-            I=$((I + 1)); eval "next=\\${{$I}}"
-            case "$next" in dl|m|pthread|rt) ;; *) LD_ARGS="$LD_ARGS -l $next" ;; esac ;;
+        -L) expect="L" ;;
+        -l) expect="l" ;;
         -ldl|-lm|-lpthread|-lrt|-pthread|-pipe|-static|--sysroot=*|-shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
         -Wl,*)
             wl="${{arg#-Wl,}}"
             OLD_IFS="$IFS"; IFS=","
-            wl_skip=0; wl_z=0
             for tok in $wl; do
                 if [ "$wl_skip" = 1 ]; then wl_skip=0; continue; fi
                 if [ "$wl_z" = 1 ]; then
                     wl_z=0
-                    case "$tok" in stack-size=*) LD_ARGS="$LD_ARGS -z $tok" ;; esac
+                    case "$tok" in stack-size=*) LD_ARGS+=(-z "$tok") ;; esac
                     continue
                 fi
                 case "$tok" in
                     -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
                     -z) wl_z=1 ;;
-                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
-                    *) LD_ARGS="$LD_ARGS $tok" ;;
+                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]|-E|--export-dynamic) ;;
+                    *) LD_ARGS+=("$tok") ;;
                 esac
             done
             IFS="$OLD_IFS" ;;
-        -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS="$LD_ARGS $arg" ;;
-        -I|-D|-U|-isystem|-idirafter|-include|-MF|-MT|-MQ)
-            I=$((I + 1)); eval "next=\\${{$I}}"
-            CFLAGS_LIST="$CFLAGS_LIST $arg $next"
-            CCFLAGS_LIST="$CCFLAGS_LIST $arg $next" ;;
-        -std=*++*) CFLAGS_LIST="$CFLAGS_LIST $arg" ;;
-        -I*|-D*|-U*|-std=*|-O*|-g*|-W*|-f*|-m*|-isystem*|-idirafter*|-MD|-MMD|-MP|-MF*|-MT*|-MQ*)
-            CFLAGS_LIST="$CFLAGS_LIST $arg"
-            CCFLAGS_LIST="$CCFLAGS_LIST $arg" ;;
-        *.cpp|*.cc|*.cxx|*.C|*.c|*.S|*.s) ;;
-        *) LD_ARGS="$LD_ARGS $arg" ;;
+        -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS+=("$arg") ;;
+        -I|-D|-U|-isystem|-idirafter|-iquote|-imacros|-include|-MF|-MT|-MQ|-x|-mllvm|-Xclang)
+            CFLAGS_LIST+=("$arg")
+            CCFLAGS_LIST+=("$arg")
+            expect="cf" ;;
+        -std=*++*) CFLAGS_LIST+=("$arg") ;;
+        -I*|-D*|-U*|-std=*|-O*|-g*|-W*|-f*|-m*|-isystem*|-idirafter*|-iquote*|-MD|-MMD|-MP|-MF*|-MT*|-MQ*|-pedantic*|-ansi|-undef|-nostdinc*)
+            CFLAGS_LIST+=("$arg")
+            CCFLAGS_LIST+=("$arg") ;;
+        *.cpp|*.cc|*.cxx|*.C|*.c|*.S|*.s) SRC_LIST+=("$arg") ;;
+        *) LD_ARGS+=("$arg") ;;
     esac
-    I=$((I + 1))
 done
-for arg in "$@"; do
-    case "$arg" in
+for src in "${{SRC_LIST[@]}}"; do
+    case "$src" in
         *.cpp|*.cc|*.cxx|*.C)
             IDX=$((IDX + 1))
             obj="$TMP/obj_$IDX.o"
-            # shellcheck disable=SC2086
-            "$ZIG" c++ $CXX_COMMON $CFLAGS_LIST -c "$arg" -o "$obj"
-            OBJ_LIST="$OBJ_LIST $obj" ;;
+            "$ZIG" c++ "${{CXX_COMMON[@]}}" "${{CFLAGS_LIST[@]}}" -c "$src" -o "$obj"
+            OBJ_LIST+=("$obj") ;;
         *.c|*.S|*.s)
             IDX=$((IDX + 1))
             obj="$TMP/obj_$IDX.o"
-            # shellcheck disable=SC2086
-            "$ZIG" cc $C_COMMON $CCFLAGS_LIST -c "$arg" -o "$obj"
-            OBJ_LIST="$OBJ_LIST $obj" ;;
+            "$ZIG" cc "${{C_COMMON[@]}}" "${{CCFLAGS_LIST[@]}}" -c "$src" -o "$obj"
+            OBJ_LIST+=("$obj") ;;
     esac
 done
 if [ "$IS_SHARED" = 1 ]; then
-    # shellcheck disable=SC2086
     "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic \\
-        $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" -o "$OUT_FILE"
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" -o "$OUT_FILE"
     exit $?
 fi
 if [ "$IS_DYNAMIC" = 1 ]; then
-    # shellcheck disable=SC2086
     "$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
         --import-memory --import-table --unresolved-symbols=import-dynamic \\
-        $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
         --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
     exit $?
 fi
-# shellcheck disable=SC2086
 "$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
     --global-base=65536 --table-base=16 -z stack-size=262144 \\
-    $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
+    "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
     "$SYSROOT/usr/lib/eh_tags_static.o" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
 """

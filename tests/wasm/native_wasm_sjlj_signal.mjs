@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Vmia } from '../../runtime/embed/js/vmia.mjs';
+import { instrumentNativeWasm } from '../../runtime/embed/js/wasm_stream_instrument.mjs';
 
 const [, , vmiaWasmPath, sdkDir, outDir] = process.argv;
 if (!vmiaWasmPath || !sdkDir || !outDir) {
@@ -1119,9 +1120,128 @@ int main() {
 }
 `);
 
+// Shared library whose constructor calls exit_group(73) (verifies loadLibrary does not swallow Exit)
+fs.writeFileSync(path.join(srcDir, 'libctor_exit.c'), `
+#include <stdint.h>
+__attribute__((import_module("vmia"), import_name("syscall")))
+extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+__attribute__((constructor)) static void exit_in_ctor(void) {
+    (void)vmia_syscall(94 /* NR_EXIT_GROUP */, 73, 0, 0, 0, 0, 0);
+}
+int dummy_ctor_exit(void) { return 0; }
+`);
+
+// Round-5 (Our-Glue 5-agent audit) C torture tests
+fs.writeFileSync(path.join(srcDir, 'test_rt6.c'), `
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <net/if.h>
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+
+    if (strcmp(mode, "envp_and_long_execve") == 0) {
+        if (argc >= 3 && strcmp(argv[2], "child") == 0) {
+            const char *ev = getenv("BIG_ENV");
+            size_t elen = ev ? strlen(ev) : 0;
+            size_t alen = argc >= 4 ? strlen(argv[3]) : 0;
+            int ok = (elen == 6000 && ev[0] == 'X' && ev[5999] == 'Z' &&
+                      alen == 6000 && argv[3][0] == 'Y' && argv[3][5999] == 'W');
+            printf("ENV_LONG_OK:%zu,%zu,%d\\n", elen, alen, ok);
+            return ok ? 0 : 10;
+        }
+        const char *init_e = getenv("FOOBAR");
+        if (!init_e || strcmp(init_e, "hello_env") != 0) return 9;
+        char *bige = (char *)malloc(8 + 6001);
+        memcpy(bige, "BIG_ENV=", 8);
+        memset(bige + 8, 'X', 6000);
+        bige[8 + 5999] = 'Z';
+        bige[8 + 6000] = '\\0';
+        char *biga = (char *)malloc(6001);
+        memset(biga, 'Y', 6000);
+        biga[5999] = 'W';
+        biga[6000] = '\\0';
+        char *nargv[] = { "/bin/test_rt6", "envp_and_long_execve", "child", biga, NULL };
+        char *nenvp[] = { bige, NULL };
+        execve("/bin/test_rt6", nargv, nenvp);
+        return 11;
+    }
+
+    if (strcmp(mode, "dlopen_empty_and_ctor_exit") == 0) {
+        if (dlopen("", RTLD_NOW) != NULL) return 1;
+        // Loading libctor_exit.so must terminate with status 73, NOT return NULL!
+        (void)dlopen("/lib/wasm32/libctor_exit.so", RTLD_NOW | RTLD_GLOBAL);
+        return 2;
+    }
+
+    if (strcmp(mode, "ioctl_ifreq_no_overflow") == 0) {
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        if (s < 0) return 1;
+        struct { struct ifreq ifr; uint64_t canary; } box;
+        memset(&box.ifr, 0, sizeof(box.ifr));
+        strcpy(box.ifr.ifr_name, "lo");
+        box.canary = 0x1122334455667788ULL;
+        (void)ioctl(s, SIOCGIFFLAGS, &box.ifr);
+        close(s);
+        if (box.canary != 0x1122334455667788ULL) return 2;
+        printf("IOCTL_IFREQ_OK:%zu\\n", sizeof(struct ifreq));
+        return 0;
+    }
+
+    if (strcmp(mode, "shm_ftruncate_and_no_lowfd") == 0) {
+        int fd = open("/tmp/shm_r5.bin", O_CREAT | O_TRUNC | O_RDWR, 0600);
+        if (fd < 0) return 1;
+        // File is initially 0 bytes (got == 0 at mmap time); grow via ftruncate!
+        char *p = (char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) return 2;
+        int next_fd = open("/tmp/shm_r5.bin", O_RDONLY);
+        if (next_fd != fd + 1) return 3; // mmap's internal dup must NOT steal fd + 1!
+        close(next_fd);
+        if (ftruncate(fd, 16) != 0) return 4;
+        memcpy(p, "FTRUNC_SHM_OK123", 16);
+        if (msync(p, 4096, MS_SYNC) != 0) return 5;
+        char chk[17] = {0};
+        if (pread(fd, chk, 16, 0) != 16) return 6;
+        munmap(p, 4096);
+        close(fd);
+        printf("SHM_FTRUNC_OK:%s\\n", chk);
+        return 0;
+    }
+
+    return 96;
+}
+`);
+
+// Round-5 C++ test: SIZE_MAX type matches size_t (std::min), quoted space macro, split -Wl,-soname, -pedantic
+fs.writeFileSync(path.join(srcDir, 'test_rt6_cpp.cpp'), `
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+int main() {
+    std::size_t n = 123;
+    std::size_t m = std::min(n, SIZE_MAX);
+    const char *s = QUOTED_STR;
+    std::printf("CXX_R5_OK:%zu,%s\\n", m, s);
+    return (m == 123 && std::strcmp(s, "hello world") == 0) ? 0 : 1;
+}
+`);
+
 const libJmpPath = path.join(rootDir, 'lib', 'wasm32', 'libjmp.so');
 const libRt3Path = path.join(rootDir, 'lib', 'wasm32', 'libtest_rt3.so');
 const libLocalGotPath = path.join(rootDir, 'lib', 'wasm32', 'liblocal_got.so');
+const libCtorExitPath = path.join(rootDir, 'lib', 'wasm32', 'libctor_exit.so');
 const binSjljPath = path.join(rootDir, 'bin', 'test_sjlj_sig');
 const binTtyPath = path.join(rootDir, 'bin', 'test_tty_sigint');
 const binRt2Path = path.join(rootDir, 'bin', 'test_rt2');
@@ -1130,9 +1250,12 @@ const binRt3Path = path.join(rootDir, 'bin', 'test_rt3');
 const binRt4Path = path.join(rootDir, 'bin', 'test_rt4');
 const binRt5Path = path.join(rootDir, 'bin', 'test_rt5');
 const binRt5CppPath = path.join(rootDir, 'bin', 'test_rt5_cpp');
+const binRt6Path = path.join(rootDir, 'bin', 'test_rt6');
+const binRt6CppPath = path.join(rootDir, 'bin', 'test_rt6_cpp');
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libjmp.c'), '-o', libJmpPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libtest_rt3.c'), '-o', libRt3Path], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-shared', '-Wl,-soname=liblocal_got.so', path.join(srcDir, 'liblocal_got.c'), '-o', libLocalGotPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', '-shared', '-Wl,-soname', '-Wl,libctor_exit.so', path.join(srcDir, 'libctor_exit.c'), '-o', libCtorExitPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_sjlj_sig.c'), libJmpPath, '-o', binSjljPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_tty_sigint.c'), '-o', binTtyPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt2.c'), '-o', binRt2Path], { stdio: 'inherit' });
@@ -1142,6 +1265,9 @@ execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt4.c'), '-o', binRt4Path],
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt5.c'), '-o', binRt5Path], { stdio: 'inherit' });
 // Intentionally pass source BEFORE flags + --sysroot=... + -pthread to lock cxx_wrapper two-pass parsing!
 execFileSync(vmiaCxx, [path.join(srcDir, 'test_rt5_cpp.cpp'), '-DMY_TRAIL_VAL=77', '--sysroot=/tmp', '-pthread', '-O2', '-std=c++17', '-o', binRt5CppPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt6.c'), '-o', binRt6Path], { stdio: 'inherit' });
+// Lock quoted space macro, split -Wl,-soname -Wl,..., -pedantic, and SIZE_MAX == unsigned long!
+execFileSync(vmiaCxx, ['-O2', '-std=c++17', '-pedantic', '-DQUOTED_STR="hello world"', '-Wl,-soname', '-Wl,libdummy.so', path.join(srcDir, 'test_rt6_cpp.cpp'), '-o', binRt6CppPath], { stdio: 'inherit' });
 
 const packPath = path.join(outDir, 'root.pack');
 execFileSync('python3', [path.join(repoRoot, 'runtime', 'tools', 'pack_rootfs.py'), rootDir, packPath], { stdio: 'inherit' });
@@ -1347,4 +1473,56 @@ await runCheck('execve_long_arg', '/bin/test_rt5', ['execve_long_arg'], 0, 'EXEC
 await runCheck('rtld_local_got', '/bin/test_rt5', ['rtld_local_got'], 0, 'RTLD_LOCAL_OK:2478');
 await runCheck('cxx_static_ctor_and_flags', '/bin/test_rt5_cpp', [], 0, 'STATIC_CTOR_OK:77');
 
-console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (40 cases locked) ok');
+// Runs 41..46: Round-5 (Our-Glue 5-agent audit) regressions
+{
+  let out = '', err = '';
+  const vm = await Vmia.load(wasmBytes, {
+    stdout: b => { out += dec.decode(b, { stream: true }); },
+    stderr: b => { err += dec.decode(b, { stream: true }); },
+  });
+  vm.image('root', packBytes);
+  const st = await vm.run(['run', '-e', 'FOOBAR=hello_env', '--root', 'root', '/bin/test_rt6', 'envp_and_long_execve']);
+  if (st !== 0 || !out.includes('ENV_LONG_OK:6000,6000,1')) {
+    console.error('FAIL envp_and_long_execve status=', st, 'stdout=', out, 'stderr=', err);
+    process.exit(1);
+  }
+}
+await runCheck('dlopen_empty_and_ctor_exit', '/bin/test_rt6', ['dlopen_empty_and_ctor_exit'], 73, null);
+await runCheck('ioctl_ifreq_no_overflow', '/bin/test_rt6', ['ioctl_ifreq_no_overflow'], 0, 'IOCTL_IFREQ_OK:32');
+await runCheck('shm_ftruncate_and_no_lowfd', '/bin/test_rt6', ['shm_ftruncate_and_no_lowfd'], 0, 'SHM_FTRUNC_OK:FTRUNC_SHM_OK123');
+await runCheck('cxx_stdint_and_quoted_flags', '/bin/test_rt6_cpp', [], 0, 'CXX_R5_OK:123,hello world');
+// Run 46: V8 validation of Asyncify on blocktype index 64 (0x40 collision) + multi-param catch tag (sec 13)
+{
+  const uleb = v => { const o = []; do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; o.push(b); } while (v); return o; };
+  const sec = (id, body) => [id, ...uleb(body.length), ...body];
+  const types = [
+    [0x60, 7, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 1, 0x7e], // 0: syscall
+    [0x60, 0, 0],                                                  // 1: () -> ()
+    [0x60, 2, 0x7f, 0x7e, 0],                                      // 2: tag (i32, i64) -> ()
+  ];
+  while (types.length < 64) types.push([0x60, 0, 0]);
+  types.push([0x60, 0, 1, 0x7f]);                                  // 64: () -> i32 (encoded 0xc0 0x00)
+  const typeSec = sec(1, [...uleb(types.length), ...types.flat()]);
+  const impSec = sec(2, [1, 4, 0x76, 0x6d, 0x69, 0x61, 7, 0x73, 0x79, 0x73, 0x63, 0x61, 0x6c, 0x6c, 0, 0]);
+  const funcSec = sec(3, [1, 1]);
+  const memSec = sec(5, [1, 0, 1]);
+  const tagSec = sec(13, [1, 0, 2]); // tag 0 = type 2 (i32, i64)
+  const body = [
+    0, // 0 locals
+    // (block (type 64) (i32.const 42)) (drop)
+    0x02, 0xc0, 0x00, 0x41, 42, 0x0b, 0x1a,
+    // (i32.const 99) (try (result i64) (do (i64.const 1)) (catch 0 (drop) (drop) (i64.const 2))) (call $syscall) (drop) (drop) (drop)
+    0x41, 99,
+    0x06, 0x7e, 0x42, 1, 0x07, 0, 0x1a, 0x1a, 0x42, 2, 0x0b,
+    0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x10, 0,
+    0x1a, 0x1a, 0x1a,
+    0x0b,
+  ];
+  const codeSec = sec(10, [1, ...uleb(body.length), ...body]);
+  const modBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...typeSec, ...impSec, ...funcSec, ...memSec, ...tagSec, ...codeSec]);
+  const inst = instrumentNativeWasm(modBytes);
+  if (!inst.instrumented) { console.error('FAIL asyncify_blocktype64: not instrumented'); process.exit(1); }
+  new WebAssembly.Module(inst.bytes); // throws CompileError if broken
+}
+
+console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (46 cases locked) ok');
