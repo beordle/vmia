@@ -301,9 +301,13 @@ static void xemit_push(XFnComp *fc, unsigned reg) {
 }
 
 static void xemit_pop(XFnComp *fc, unsigned reg) {
+    if (fc->depth == 0) {
+        fc->err = 1;
+        return;
+    }
     x64_sub_ri(fc->b, 1, WX_VSP, 8);
     x64_load_disp(fc->b, 3, reg, WX_VSP, 0);
-    if (fc->depth > 0) fc->depth--;
+    fc->depth--;
 }
 
 static void xemit_set_vsp(XFnComp *fc, uint32_t depth) {
@@ -595,10 +599,11 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
         }
         case 0x11: { // call_indirect
             uint32_t tidx, tbl;
-            if (xbc_u32(&r, &tidx) != 0 || xbc_u32(&r, &tbl) != 0 || tidx >= mod->type_count) { fc.err = 1; break; }
+            if (xbc_u32(&r, &tidx) != 0 || xbc_u32(&r, &tbl) != 0 || tidx >= mod->type_count || tbl != 0) { fc.err = 1; break; }
             const WasmFuncType *ct = &mod->types[tidx];
             uint32_t np = ct->param_count, nr = ct->result_count, slots = np > nr ? np : nr;
             xemit_pop(&fc, X64_RDX); // elem_idx
+            if (fc.err || fc.depth < np || (int64_t)fc.depth + (int64_t)nr - (int64_t)np > 512) { fc.err = 1; break; }
             x64_lea_disp(b, X64_RAX, WX_VSP, (int32_t)((slots - np) * 8u));
             x64_store_disp(b, 3, WX_INST, (int32_t)offsetof(WasmJitInstance, sp), X64_RAX);
             x64_lea_disp(b, X64_RCX, WX_VSP, -(int32_t)(np * 8u));

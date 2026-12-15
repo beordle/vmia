@@ -341,9 +341,13 @@ static void emit_push(FnComp *fc, unsigned reg) {
 }
 
 static void emit_pop(FnComp *fc, unsigned reg) {
+    if (fc->depth == 0) {
+        fc->err = 1;
+        return;
+    }
     a64_sub_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
     a64_ldr_uimm(fc->b, 3, reg, R_VSP, 0);
-    if (fc->depth > 0) fc->depth--;
+    fc->depth--;
 }
 
 static void emit_set_vsp_depth(FnComp *fc, uint32_t target_depth) {
@@ -567,6 +571,10 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                     size_t end_pos = a64_pos(b);
                     for (size_t k = 0; k < top->end_len; ++k) a64_patch_fixup(b, top->end_fxs[k], end_pos);
                     fc.depth = top->base_depth + top->result_arity;
+            if (fc.depth > 512u) {
+                fc.err = 1;
+                break;
+            }
                     emit_set_vsp_depth(&fc, fc.depth);
                 }
                 free(top->end_fxs);
@@ -647,7 +655,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         }
 
         case 0x05: { // else
-            if (top->kind != CTRL_IF) {
+            if (top->kind != CTRL_IF || top->has_else) {
                 fc.err = 1;
                 break;
             }
@@ -666,6 +674,10 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             size_t end_pos = a64_pos(b);
             for (size_t k = 0; k < top->end_len; ++k) a64_patch_fixup(b, top->end_fxs[k], end_pos);
             fc.depth = top->base_depth + top->result_arity;
+            if (fc.depth > 512u) {
+                fc.err = 1;
+                break;
+            }
             free(top->end_fxs);
             fc.ctrl_len--;
             if (fc.ctrl_len == 0) goto done_body;
@@ -810,7 +822,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
 
         case 0x11: { // call_indirect
             uint32_t tidx, tbl_idx;
-            if (bc_u32(&r, &tidx) != 0 || bc_u32(&r, &tbl_idx) != 0 || tidx >= mod->type_count) {
+            if (bc_u32(&r, &tidx) != 0 || bc_u32(&r, &tbl_idx) != 0 || tidx >= mod->type_count || tbl_idx != 0) {
                 fc.err = 1;
                 break;
             }
@@ -818,6 +830,10 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             uint32_t np = ct->param_count, nr = ct->result_count;
             uint32_t slots = np > nr ? np : nr;
             emit_pop(&fc, 2); // elem_idx in w2
+            if (fc.err || fc.depth < np || (int64_t)fc.depth + (int64_t)nr - (int64_t)np > 512) {
+                fc.err = 1;
+                break;
+            }
             if (slots > np) {
                 a64_mov_imm64(b, 9, (uint64_t)(slots - np) * 8u);
                 a64_add_reg(b, 1, 9, R_VSP, 9);
