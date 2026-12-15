@@ -844,6 +844,25 @@ EOF
         cmp "$out/$tag.js.wasm" "$out/$tag.c.wasm"
     done
     printf '  vmia.meta (flags=0/3) & imported/exported global shift parity: ok\n'
+
+    # 5. JS instrumentor adversarial DoS/bounds regressions
+    VMIA_REPO="$repo" "$node" -e '
+      import {pathToFileURL} from "node:url";
+      const {instrumentNativeWasm} = await import(pathToFileURL(`${process.env.VMIA_REPO}/runtime/embed/js/wasm_stream_instrument.mjs`).href);
+      const cases = [
+        ["br 0xffffffff DoS", new Uint8Array([0,97,115,109,1,0,0,0, 1,15,2, 0x60,7,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,1,0x7e, 0x60,0,0, 2,16,1, 4,118,109,105,97, 7,115,121,115,99,97,108,108, 0,0, 3,2,1,1, 10,27,1, 25,0, 0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10,0, 0x1a, 0x0c,0xff,0xff,0xff,0xff,0x0f, 0x0b])],
+        ["duplicate else", new Uint8Array([0,97,115,109,1,0,0,0, 1,15,2, 0x60,7,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,1,0x7e, 0x60,0,0, 2,16,1, 4,118,109,105,97, 7,115,121,115,99,97,108,108, 0,0, 3,2,1,1, 10,28,1, 26,0, 0x41,1,0x04,0x40, 0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10,0, 0x1a, 0x05,0x05,0x0b, 0x0b])],
+        ["global.get 0xffffffff", new Uint8Array([0,97,115,109,1,0,0,0, 1,15,2, 0x60,7,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,1,0x7e, 0x60,0,0, 2,16,1, 4,118,109,105,97, 7,115,121,115,99,97,108,108, 0,0, 3,2,1,1, 6,6,1, 0x7f,1, 0x41,0,0x0b, 10,11,1, 9,0, 0x23,0xff,0xff,0xff,0xff,0x0f, 0x1a, 0x0b])],
+        ["unterminated global init", new Uint8Array([0,97,115,109,1,0,0,0, 6,4,1, 0x7f,1, 0x41])],
+        ["br_table 0xffffffff DoS", new Uint8Array([0,97,115,109,1,0,0,0, 1,15,2, 0x60,7,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,1,0x7e, 0x60,0,0, 2,16,1, 4,118,109,105,97, 7,115,121,115,99,97,108,108, 0,0, 3,2,1,1, 10,10,1, 8,0, 0x0e,0xff,0xff,0xff,0xff,0x0f, 0x0b])],
+      ];
+      for (const [name, buf] of cases) {
+        let threw = false;
+        try { instrumentNativeWasm(buf); } catch (e) { threw = (e instanceof RangeError); }
+        if (!threw) throw new Error(`JS instrumentor failed to reject: ${name}`);
+      }
+    '
+    printf '  JS instrumentor DoS/bounds regressions (5 cases): ok\n'
 else
     printf '  A1 Node/zig relay skipped (zig or node missing)\n'
 fi

@@ -17,30 +17,44 @@ const VALTYPE_I64 = 0x7e;
 const VALTYPE_F32 = 0x7d;
 const VALTYPE_F64 = 0x7c;
 
-function readUleb(buf, pos) {
+function readUleb(buf, pos, end = buf.length) {
   let val = 0, shift = 0;
-  while (true) {
+  for (let i = 0; i < 5; ++i) {
+    if (pos >= end) throw new RangeError('wasm: truncated u32 LEB128');
     const b = buf[pos++];
+    if (i === 4 && (b & 0xf0) !== 0) throw new RangeError('wasm: invalid u32 LEB128');
     val |= (b & 0x7f) << shift;
     if ((b & 0x80) === 0) return [val >>> 0, pos];
     shift += 7;
   }
+  throw new RangeError('wasm: overlong u32 LEB128');
 }
 
-function readSleb(buf, pos) {
-  let val = 0, shift = 0, b;
-  do {
+function readSleb(buf, pos, end = buf.length) {
+  let val = 0, shift = 0, b = 0;
+  for (let i = 0; i < 5; ++i) {
+    if (pos >= end) throw new RangeError('wasm: truncated i32 LEB128');
     b = buf[pos++];
+    if (i === 4 && ((b & 0x80) !== 0 || ((b & 0x78) !== 0x00 && (b & 0x78) !== 0x78))) {
+      throw new RangeError('wasm: invalid i32 LEB128');
+    }
     val |= (b & 0x7f) << shift;
     shift += 7;
-  } while (b & 0x80);
-  if (shift < 32 && (b & 0x40)) val |= (~0 << shift);
-  return [val, pos];
+    if ((b & 0x80) === 0) {
+      if (shift < 32 && (b & 0x40)) val |= (~0 << shift);
+      return [val, pos];
+    }
+  }
+  throw new RangeError('wasm: overlong i32 LEB128');
 }
 
-function readSleb64Skip(buf, pos) {
-  while (buf[pos++] & 0x80) {}
-  return pos;
+function readSleb64Skip(buf, pos, end = buf.length) {
+  for (let i = 0; i < 10; ++i) {
+    if (pos >= end) throw new RangeError('wasm: truncated i64 LEB128');
+    const b = buf[pos++];
+    if ((b & 0x80) === 0) return pos;
+  }
+  throw new RangeError('wasm: overlong i64 LEB128');
 }
 
 function writeUleb(out, val) {
@@ -101,7 +115,8 @@ function emitI32Const(out, v) { out.push(0x41); writeSleb(out, v); }
 
 // Step past one WASM instruction starting at `pos`, returning decoded metadata needed for
 // linear type-stack tracking and call/branch rewriting.
-function stepInstr(buf, pos) {
+function stepInstr(buf, pos, end = buf.length) {
+  if (pos >= end) throw new RangeError('wasm: truncated instruction');
   const op = buf[pos++];
   let imm0 = -1, imm1 = -1, blockType = 0x40;
   switch (op) {
@@ -109,54 +124,60 @@ function stepInstr(buf, pos) {
     case 0x1a: case 0x1b:
       break;
     case 0x02: case 0x03: case 0x04: { // block, loop, if: blocktype
+      if (pos >= end) throw new RangeError('wasm: truncated blocktype');
       const bt = buf[pos];
       if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) {
         blockType = bt;
         pos++;
       } else {
-        [blockType, pos] = readSleb(buf, pos);
+        [blockType, pos] = readSleb(buf, pos, end);
       }
       break;
     }
-    case 0x0c: case 0x0d: { [imm0, pos] = readUleb(buf, pos); break; }
+    case 0x0c: case 0x0d: { [imm0, pos] = readUleb(buf, pos, end); break; }
     case 0x0e: { // br_table
       let n;
-      [n, pos] = readUleb(buf, pos);
-      for (let i = 0; i <= n; ++i) [, pos] = readUleb(buf, pos);
+      [n, pos] = readUleb(buf, pos, end);
+      if (n > 65536) throw new RangeError('wasm: br_table too large');
+      for (let i = 0; i <= n; ++i) [, pos] = readUleb(buf, pos, end);
       break;
     }
-    case 0x10: { [imm0, pos] = readUleb(buf, pos); break; }
-    case 0x11: { [imm0, pos] = readUleb(buf, pos); [imm1, pos] = readUleb(buf, pos); break; }
-    case 0x1c: { let n; [n, pos] = readUleb(buf, pos); imm0 = n ? buf[pos] : VALTYPE_I32; pos += n; break; }
+    case 0x10: { [imm0, pos] = readUleb(buf, pos, end); break; }
+    case 0x11: { [imm0, pos] = readUleb(buf, pos, end); [imm1, pos] = readUleb(buf, pos, end); break; }
+    case 0x1c: {
+      let n; [n, pos] = readUleb(buf, pos, end);
+      if (n > end - pos) throw new RangeError('wasm: truncated select');
+      imm0 = n ? buf[pos] : VALTYPE_I32; pos += n; break;
+    }
     case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:
-    case 0x25: case 0x26: { [imm0, pos] = readUleb(buf, pos); break; }
-    case 0x3f: case 0x40: { [imm0, pos] = readUleb(buf, pos); break; }
-    case 0x41: { [, pos] = readSleb(buf, pos); break; }
-    case 0x42: { pos = readSleb64Skip(buf, pos); break; }
-    case 0x43: { pos += 4; break; }
-    case 0x44: { pos += 8; break; }
+    case 0x25: case 0x26: { [imm0, pos] = readUleb(buf, pos, end); break; }
+    case 0x3f: case 0x40: { [imm0, pos] = readUleb(buf, pos, end); break; }
+    case 0x41: { [, pos] = readSleb(buf, pos, end); break; }
+    case 0x42: { pos = readSleb64Skip(buf, pos, end); break; }
+    case 0x43: { if (end - pos < 4) throw new RangeError('wasm: truncated f32'); pos += 4; break; }
+    case 0x44: { if (end - pos < 8) throw new RangeError('wasm: truncated f64'); pos += 8; break; }
     case 0xfc: {
-      [imm0, pos] = readUleb(buf, pos);
+      [imm0, pos] = readUleb(buf, pos, end);
       if (imm0 === 8 || imm0 === 10 || imm0 === 12 || imm0 === 14) {
-        [, pos] = readUleb(buf, pos); [, pos] = readUleb(buf, pos);
+        [, pos] = readUleb(buf, pos, end); [, pos] = readUleb(buf, pos, end);
       } else if (imm0 >= 9 && imm0 <= 17) {
-        [, pos] = readUleb(buf, pos);
+        [, pos] = readUleb(buf, pos, end);
       }
       break;
     }
     case 0xfd: {
-      [imm0, pos] = readUleb(buf, pos);
+      [imm0, pos] = readUleb(buf, pos, end);
       if (imm0 <= 11 || (imm0 >= 84 && imm0 <= 91)) {
-        [, pos] = readUleb(buf, pos); [, pos] = readUleb(buf, pos);
-        if (imm0 >= 84 && imm0 <= 91) pos++;
-      } else if (imm0 === 12 || imm0 === 13) pos += 16;
-      else if (imm0 >= 21 && imm0 <= 34) pos++;
+        [, pos] = readUleb(buf, pos, end); [, pos] = readUleb(buf, pos, end);
+        if (imm0 >= 84 && imm0 <= 91) { if (pos >= end) throw new RangeError('wasm: truncated simd'); pos++; }
+      } else if (imm0 === 12 || imm0 === 13) { if (end - pos < 16) throw new RangeError('wasm: truncated v128'); pos += 16; }
+      else if (imm0 >= 21 && imm0 <= 34) { if (pos >= end) throw new RangeError('wasm: truncated lane'); pos++; }
       break;
     }
     default: {
       if (op >= 0x28 && op <= 0x3e) {
-        [, pos] = readUleb(buf, pos);
-        [, pos] = readUleb(buf, pos);
+        [, pos] = readUleb(buf, pos, end);
+        [, pos] = readUleb(buf, pos, end);
       }
       break;
     }
@@ -247,13 +268,26 @@ function applyStackEffect(op, imm0, valStack, localTypes, globalTypes, allFuncTy
 }
 
 function parseSections(buf) {
+  if (buf.length < 8 || buf[0] !== 0x00 || buf[1] !== 0x61 || buf[2] !== 0x73 || buf[3] !== 0x6d ||
+      buf[4] !== 0x01 || buf[5] !== 0x00 || buf[6] !== 0x00 || buf[7] !== 0x00) {
+    throw new RangeError('wasm: invalid header');
+  }
   const sections = [];
   let pos = 8;
+  let lastSecId = 0;
   while (pos < buf.length) {
     const start = pos;
     const id = buf[pos++];
     let size;
-    [size, pos] = readUleb(buf, pos);
+    [size, pos] = readUleb(buf, pos, buf.length);
+    if (id !== 0) {
+      if (id > 12) throw new RangeError('wasm: invalid section id');
+      if (id !== 12) {
+        if (id <= lastSecId) throw new RangeError('wasm: out-of-order or duplicate section');
+        lastSecId = id;
+      }
+    }
+    if (size > buf.length - pos) throw new RangeError('wasm: truncated section');
     sections.push({id, start, dataStart: pos, dataEnd: pos + size, end: pos + size});
     pos += size;
   }
@@ -266,16 +300,23 @@ function rewriteFunctionBody(
 ) {
   let pos = bodyStart;
   let localDeclCount;
-  [localDeclCount, pos] = readUleb(buf, pos);
+  [localDeclCount, pos] = readUleb(buf, pos, bodyEnd);
+  if (localDeclCount > 65536) throw new RangeError('wasm: too many local declarations');
   const origLocals = [];
   const allLocalTypes = [...funcType.params];
   for (let i = 0; i < localDeclCount; ++i) {
-    let cnt; [cnt, pos] = readUleb(buf, pos);
+    let cnt; [cnt, pos] = readUleb(buf, pos, bodyEnd);
+    if (pos >= bodyEnd) throw new RangeError('wasm: truncated local decl');
     const t = buf[pos++];
+    if (t !== VALTYPE_I32 && t !== VALTYPE_I64 && t !== VALTYPE_F32 && t !== VALTYPE_F64) {
+      throw new RangeError('wasm: invalid local value type');
+    }
+    if (cnt > 65536 || allLocalTypes.length + cnt > 65536) throw new RangeError('wasm: too many locals');
     origLocals.push({count: cnt, type: t});
     for (let k = 0; k < cnt; ++k) allLocalTypes.push(t);
   }
   const codeStart = pos;
+  if (codeStart >= bodyEnd || buf[bodyEnd - 1] !== 0x0b) throw new RangeError('wasm: invalid function body');
   const codeEnd = bodyEnd - 1;
 
   // Linear scan: identify suspendable calls, structured control blocks, and exact operand stack
@@ -285,7 +326,7 @@ function rewriteFunctionBody(
   let p = codeStart;
   while (p < codeEnd) {
     const start = p;
-    const st = stepInstr(buf, p);
+    const st = stepInstr(buf, p, codeEnd);
     let siteId = 0;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
@@ -307,10 +348,12 @@ function rewriteFunctionBody(
       blockStack.push({idx: i, op: ins.op, inElse: false, sites: s, elseSet: null});
     } else if (ins.op === 0x05) {
       const top = blockStack[blockStack.length - 1];
+      if (!top || top.op !== 0x04 || top.inElse) throw new RangeError('wasm: invalid else');
       top.inElse = true;
       top.elseSet = new Set();
       elseSites.set(top.idx, top.elseSet);
     } else if (ins.op === 0x0b) {
+      if (blockStack.length === 0) throw new RangeError('wasm: unmatched end');
       blockStack.pop();
     } else if (ins.siteId) {
       for (const b of blockStack) {
@@ -319,6 +362,7 @@ function rewriteFunctionBody(
       }
     }
   }
+  if (blockStack.length !== 0) throw new RangeError('wasm: unclosed block');
 
   // Pass 2b: lightweight operand type stack + non-aliasing spill pools for both
   // block/loop/if entries with sites and suspendable call sites.
@@ -584,6 +628,7 @@ function rewriteFunctionBody(
   }
 
   function adjustBranchDepth(depth) {
+    if (depth > ctrlStack.length) throw new RangeError('wasm: invalid branch depth');
     let extra = 0;
     for (let d = 0; d <= depth; ++d) {
       const idx = ctrlStack.length - 1 - d;
@@ -804,16 +849,18 @@ function addGlobalImport(buf, sections, importSec) {
 // Shift all existing global indices >= insertedGlobalIdx by +1 in Global/Export/Code sections.
 function shiftGlobalRefsInCode(buf, bodyStart, bodyEnd, minIdx) {
   let pos = bodyStart;
-  let lc; [lc, pos] = readUleb(buf, pos);
-  for (let i = 0; i < lc; ++i) { [, pos] = readUleb(buf, pos); pos++; }
+  let lc; [lc, pos] = readUleb(buf, pos, bodyEnd);
+  for (let i = 0; i < lc; ++i) { [, pos] = readUleb(buf, pos, bodyEnd); if (pos >= bodyEnd) throw new RangeError('wasm: truncated locals'); pos++; }
+  if (pos >= bodyEnd || buf[bodyEnd - 1] !== 0x0b) throw new RangeError('wasm: invalid body');
   const out = [];
   for (let k = bodyStart; k < pos; ++k) out.push(buf[k]);
   let p = pos;
   const end = bodyEnd - 1;
   while (p < end) {
     const start = p;
-    const st = stepInstr(buf, p);
+    const st = stepInstr(buf, p, end);
     if ((st.op === 0x23 || st.op === 0x24) && st.imm0 >= minIdx) {
+      if (st.imm0 === 0xffffffff) throw new RangeError('wasm: global index overflow');
       out.push(st.op);
       writeUleb(out, st.imm0 + 1);
     } else {
@@ -827,15 +874,19 @@ function shiftGlobalRefsInCode(buf, bodyStart, bodyEnd, minIdx) {
 
 function shiftGlobalRefsInExport(buf, exportSec, minIdx) {
   let p = exportSec.dataStart;
-  let n; [n, p] = readUleb(buf, p);
+  let n; [n, p] = readUleb(buf, p, exportSec.dataEnd);
+  if (n > 65536) throw new RangeError('wasm: too many exports');
   const out = [];
   writeUleb(out, n);
   for (let i = 0; i < n; ++i) {
-    let len; [len, p] = readUleb(buf, p);
+    let len; [len, p] = readUleb(buf, p, exportSec.dataEnd);
+    if (len > exportSec.dataEnd - p) throw new RangeError('wasm: truncated export');
     writeUleb(out, len);
     for (let k = 0; k < len; ++k) out.push(buf[p++]);
+    if (p >= exportSec.dataEnd) throw new RangeError('wasm: truncated export kind');
     const kind = buf[p++];
-    let idx; [idx, p] = readUleb(buf, p);
+    let idx; [idx, p] = readUleb(buf, p, exportSec.dataEnd);
+    if (kind === 3 && idx === 0xffffffff) throw new RangeError('wasm: export global index overflow');
     out.push(kind);
     writeUleb(out, (kind === 3 && idx >= minIdx) ? idx + 1 : idx);
   }
@@ -903,11 +954,14 @@ export function instrumentNativeWasm(bytes) {
         definedFuncTypeIdxs.push(tidx);
       }
     } else if (sec.id === 6) { // Global section
-      let n; [n, p] = readUleb(buf, p);
+      let n; [n, p] = readUleb(buf, p, sec.dataEnd);
+      if (n > 65536) throw new RangeError('wasm: too many globals');
       for (let i = 0; i < n; ++i) {
+        if (p + 2 > sec.dataEnd) throw new RangeError('wasm: truncated global');
         definedGlobalTypes.push(buf[p++]);
         p++; // mutability
-        while (buf[p] !== 0x0b) p = stepInstr(buf, p).next;
+        while (p < sec.dataEnd && buf[p] !== 0x0b) p = stepInstr(buf, p, sec.dataEnd).next;
+        if (p >= sec.dataEnd || buf[p] !== 0x0b) throw new RangeError('wasm: unterminated global init');
         p++; // 0x0b
       }
     } else if (sec.id === 0) {
