@@ -100,6 +100,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/sparse.c" -o "$out/sparse"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Clocks, sleeps, getrandom, pipe2, timerfd and sched_yield, which core answers on every host.
@@ -1178,6 +1179,15 @@ if selected shadow-rw-whole && ! cmp -s "$out/shadow-rw-whole-native.out" "$out/
     printf 'shadow-rw-whole: FAILED (output differs from the host kernel'"'"'s)\n'
     diff "$out/shadow-rw-whole-native.out" "$out/shadow-rw-whole.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-rw-whole-output"
+fi
+# Files of terabytes that hold a few bytes, in tmpfs (tests/linux/sparse.c): they cost what they
+# hold, and what a shrink took reads as zero again, against the host kernel's answer.
+expect shadow-sparse-native 0 "$out/sparse"
+expect shadow-sparse 0 $run --root / "$out/sparse"
+if selected shadow-sparse && ! cmp -s "$out/shadow-sparse-native.out" "$out/shadow-sparse.out"; then
+    printf 'shadow-sparse: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-sparse-native.out" "$out/shadow-sparse.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-sparse-output"
 fi
 # copy_file_range, sendfile and posix_fadvise (tests/linux/copy.c) as the host kernel answers them,
 # on a host directory (whose files the host copies between) and on the instance's /tmp (tmpfs).
