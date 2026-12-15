@@ -199,6 +199,15 @@ static int64_t sys_ret(int64_t r) {
 }
 
 // ---- Memory & String ----------------------------------------------------------------------------
+// With bulk memory (the SDK's -mcpu=generic has it), LLVM lowers these builtins to one memory.copy
+// or memory.fill instruction, which the engine runs at its own memcpy's speed (memory.copy has
+// memmove's semantics); never to a call of these functions. A byte loop here cost the Zstandard
+// decoder 1.6 times plain WASI's time in the same V8 (tests/perf, "Same source, five ways").
+#if defined(__wasm_bulk_memory__)
+void *memcpy(void *dst, const void *src, size_t n) { return __builtin_memmove(dst, src, n); }
+void *memmove(void *dst, const void *src, size_t n) { return __builtin_memmove(dst, src, n); }
+void *memset(void *dst, int c, size_t n) { return __builtin_memset(dst, c, n); }
+#else
 void *memcpy(void *dst, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
@@ -222,6 +231,7 @@ void *memset(void *dst, int c, size_t n) {
     for (size_t i = 0; i < n; ++i) d[i] = (unsigned char)c;
     return dst;
 }
+#endif
 
 int memcmp(const void *a, const void *b, size_t n) {
     const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
