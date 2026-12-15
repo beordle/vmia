@@ -168,6 +168,113 @@ static int test_snapshot_malformed(void) {
     return 0;
 }
 
+static int compile_must_fail(const uint8_t *wasm, size_t len) {
+    WasmJitModule m;
+    if (wasm_jit_module_parse(&m, wasm, len) != 0) return 0; // rejected at parse is also fine
+    WasmJitCompiled c;
+    static uint8_t scratch[65536];
+    int rc;
+#if defined(__aarch64__) || defined(__arm64__)
+    rc = wasm_jit_compile_a64(&m, (uint32_t *)scratch, sizeof(scratch) / 4, &c);
+#else
+    rc = wasm_jit_compile_x64(&m, scratch, sizeof(scratch), &c);
+#endif
+    if (rc == 0) {
+        wasm_jit_compiled_destroy(&c);
+        wasm_jit_module_destroy(&m);
+        return -1; // BUG: malicious module compiled!
+    }
+    wasm_jit_module_destroy(&m);
+    return 0;
+}
+
+static int test_jit_audit_regressions(void) {
+    // 1. Stack underflow: (func drop)
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 1,4,1,0x60,0,0, 3,2,1,0, 10,5,1,3,0,0x1a,0x0b};
+        if (compile_must_fail(w, sizeof(w)) != 0) return 101;
+    }
+    // 2. call param underflow with np == nr == 2 at depth 0 (delta == 0 bypass)
+    {
+        const uint8_t w[] = {
+            0,97,115,109,1,0,0,0,
+            1,12,2, 0x60,2,0x7f,0x7f,2,0x7f,0x7f, 0x60,0,0,
+            3,3,2,0,1,
+            10,12,2, 5,0,0x20,0,0x20,1,0x0b, 4,0,0x10,0,0x0b
+        };
+        if (compile_must_fail(w, sizeof(w)) != 0) return 102;
+    }
+    // 3. br 0 arity underflow: (block (result i32) (br 0))
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 1,4,1,0x60,0,0, 3,2,1,0, 10,10,1,8,0,0x02,0x7f,0x0c,0,0x0b,0x1a,0x0b};
+        if (compile_must_fail(w, sizeof(w)) != 0) return 103;
+    }
+    // 4. Empty body for non-void function: (func (result i32) end)
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 1,5,1,0x60,0,1,0x7f, 3,2,1,0, 10,4,1,2,0,0x0b};
+        if (compile_must_fail(w, sizeof(w)) != 0) return 104;
+    }
+    // 5. Duplicate else inside if
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 1,4,1,0x60,0,0, 3,2,1,0, 10,11,1,9,0,0x41,1,0x04,0x40,0x05,0x05,0x0b,0x0b};
+        if (compile_must_fail(w, sizeof(w)) != 0) return 105;
+    }
+    // 6. if (result i32) without else
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 1,5,1,0x60,0,1,0x7f, 3,2,1,0, 10,11,1,9,0,0x41,1,0x04,0x7f,0x41,7,0x0b,0x0b};
+        if (compile_must_fail(w, sizeof(w)) != 0) return 106;
+    }
+    // 7. call_indirect with non-zero table index (tbl = 1)
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 1,4,1,0x60,0,0, 3,2,1,0, 4,4,1,0x70,0,1, 10,9,1,7,0,0x41,0,0x11,0,1,0x0b};
+        if (compile_must_fail(w, sizeof(w)) != 0) return 107;
+    }
+    // 8. Immutable global.set
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 1,4,1,0x60,0,0, 3,2,1,0, 6,6,1,0x7f,0,0x41,0,0x0b, 10,8,1,6,0,0x41,1,0x24,0,0x0b};
+        if (compile_must_fail(w, sizeof(w)) != 0) return 108;
+    }
+    // 9. memory.grow in module with NO memory section
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 1,5,1,0x60,0,1,0x7f, 3,2,1,0, 10,8,1,6,0,0x41,1,0x40,0,0x0b};
+        if (compile_must_fail(w, sizeof(w)) != 0) return 109;
+    }
+    // 10. Trailing garbage byte after function end (0x0b 0x01)
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 1,4,1,0x60,0,0, 3,2,1,0, 10,5,1,3,0,0x0b,0x01};
+        if (compile_must_fail(w, sizeof(w)) != 0) return 110;
+    }
+    // 11. start_func = 0xffffffff (signed int32_t cast bypass)
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 8,5,0xff,0xff,0xff,0xff,0x0f};
+        WasmJitModule m;
+        if (wasm_jit_module_parse(&m, w, sizeof(w)) == 0) { wasm_jit_module_destroy(&m); return 111; }
+    }
+    // 12. Section trailing garbage bytes
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 1,5,1,0x60,0,0,0x99};
+        WasmJitModule m;
+        if (wasm_jit_module_parse(&m, w, sizeof(w)) == 0) { wasm_jit_module_destroy(&m); return 112; }
+    }
+    // 13. Invalid limits (flags=2, min>max, multiple memories)
+    {
+        const uint8_t w1[] = {0,97,115,109,1,0,0,0, 5,3,1,2,1};
+        const uint8_t w2[] = {0,97,115,109,1,0,0,0, 5,4,1,1,5,2};
+        const uint8_t w3[] = {0,97,115,109,1,0,0,0, 5,5,2,0,1,0,1};
+        WasmJitModule m;
+        if (wasm_jit_module_parse(&m, w1, sizeof(w1)) == 0) { wasm_jit_module_destroy(&m); return 113; }
+        if (wasm_jit_module_parse(&m, w2, sizeof(w2)) == 0) { wasm_jit_module_destroy(&m); return 114; }
+        if (wasm_jit_module_parse(&m, w3, sizeof(w3)) == 0) { wasm_jit_module_destroy(&m); return 115; }
+    }
+    // 14. Overlong/garbage-high-bit 5th-byte u32 LEB128
+    {
+        const uint8_t w[] = {0,97,115,109,1,0,0,0, 1,5,0x80,0x80,0x80,0x80,0x7f};
+        WasmJitModule m;
+        if (wasm_jit_module_parse(&m, w, sizeof(w)) == 0) { wasm_jit_module_destroy(&m); return 116; }
+    }
+    return 0;
+}
+
 typedef struct {
     uint32_t async_base;
     int pause_at_tick;
@@ -216,6 +323,8 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
         int rc = test_snapshot_malformed();
         if (rc != 0) { fprintf(stderr, "malformed snapshot test failed: %d\n", rc); return 1; }
+        rc = test_jit_audit_regressions();
+        if (rc != 0) { fprintf(stderr, "jit audit regression test failed: %d\n", rc); return 1; }
         printf("SELFTEST_OK\n");
         return 0;
     }

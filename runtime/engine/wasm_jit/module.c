@@ -560,7 +560,7 @@ int wasm_jit_instance_init(WasmJitInstance *inst, const WasmJitCompiled *comp, W
 
     // Linear memory
     uint32_t pages = m->has_memory ? m->mem_min_pages : 0;
-    inst->mem_max_pages = (m->has_memory && m->has_mem_max) ? m->mem_max_pages : 65536u;
+    inst->mem_max_pages = m->has_memory ? (m->has_mem_max ? m->mem_max_pages : 65536u) : 0;
     if (pages > 16384u) goto fail; // 1 GiB cap
     if (pages > 0) {
         inst->mem_size = (uint64_t)pages * WASM_PAGE_BYTES;

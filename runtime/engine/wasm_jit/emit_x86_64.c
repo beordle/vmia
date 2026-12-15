@@ -215,6 +215,7 @@ static int xbc_u32(XBc *r, uint32_t *out) {
     uint32_t v = 0; unsigned s = 0;
     for (int i = 0; i < 5; ++i) {
         uint8_t b; if (xbc_u8(r, &b) != 0) return -1;
+        if (i == 4 && (b & 0xf0u) != 0) return -1;
         v |= (uint32_t)(b & 0x7fu) << s;
         if (!(b & 0x80u)) { *out = v; return 0; }
         s += 7;
@@ -225,6 +226,7 @@ static int xbc_i32(XBc *r, int32_t *out) {
     uint32_t v = 0; unsigned s = 0; uint8_t b = 0;
     for (int i = 0; i < 5; ++i) {
         if (xbc_u8(r, &b) != 0) return -1;
+        if (i == 4 && ((b & 0x80u) != 0 || ((b & 0x78u) != 0x00u && (b & 0x78u) != 0x78u))) return -1;
         v |= (uint32_t)(b & 0x7fu) << s; s += 7;
         if (!(b & 0x80u)) { if (s < 32 && (b & 0x40u)) v |= (~0u << s); *out = (int32_t)v; return 0; }
     }
@@ -234,6 +236,7 @@ static int xbc_i64(XBc *r, int64_t *out) {
     uint64_t v = 0; unsigned s = 0; uint8_t b = 0;
     for (int i = 0; i < 10; ++i) {
         if (xbc_u8(r, &b) != 0) return -1;
+        if (i == 9 && ((b & 0x80u) != 0 || (b != 0x00u && b != 0x7fu))) return -1;
         v |= (uint64_t)(b & 0x7fu) << s; s += 7;
         if (!(b & 0x80u)) { if (s < 64 && (b & 0x40u)) v |= (~UINT64_C(0) << s); *out = (int64_t)v; return 0; }
     }
@@ -676,7 +679,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
         case 0x30: case 0x31: case 0x32: case 0x33:
         case 0x34: case 0x35: {
             uint32_t align, offset;
-            if (xbc_u32(&r, &align) != 0 || xbc_u32(&r, &offset) != 0) { fc.err = 1; break; }
+            if (!mod->has_memory || xbc_u32(&r, &align) != 0 || xbc_u32(&r, &offset) != 0) { fc.err = 1; break; }
             unsigned sz = 2; int sx = 0, sx64 = 0;
             if (op == 0x28 || op == 0x2a) sz = 2;
             else if (op == 0x29 || op == 0x2b) sz = 3;
@@ -703,7 +706,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
         case 0x36: case 0x37: case 0x38: case 0x39:
         case 0x3a: case 0x3b: case 0x3c: case 0x3d: case 0x3e: {
             uint32_t align, offset;
-            if (xbc_u32(&r, &align) != 0 || xbc_u32(&r, &offset) != 0) { fc.err = 1; break; }
+            if (!mod->has_memory || xbc_u32(&r, &align) != 0 || xbc_u32(&r, &offset) != 0) { fc.err = 1; break; }
             unsigned sz = (op == 0x37 || op == 0x39) ? 3u : (op == 0x36 || op == 0x38 || op == 0x3e) ? 2u : (op == 0x3a || op == 0x3c) ? 0u : 1u;
             xemit_pop(&fc, X64_RDX);
             xemit_mem_ea(&fc, offset, 1u << sz);
@@ -711,14 +714,14 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             break;
         }
         case 0x3f: {
-            uint8_t m; if (xbc_u8(&r, &m) != 0) { fc.err = 1; break; }
+            uint8_t m; if (!mod->has_memory || xbc_u8(&r, &m) != 0 || m != 0) { fc.err = 1; break; }
             x64_mov_rr(b, 1, X64_RAX, WX_MSZ);
             x64_shr_imm(b, 1, X64_RAX, 16);
             xemit_push(&fc, X64_RAX);
             break;
         }
         case 0x40: {
-            uint8_t m; if (xbc_u8(&r, &m) != 0) { fc.err = 1; break; }
+            uint8_t m; if (!mod->has_memory || xbc_u8(&r, &m) != 0 || m != 0) { fc.err = 1; break; }
             xemit_pop(&fc, X64_RSI);
             x64_mov_rr(b, 1, X64_RDI, WX_INST);
             x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&x64_helper_mem_grow);
@@ -975,8 +978,9 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
                 x64_call_reg(b, X64_RAX);
                 xemit_push(&fc, X64_RAX);
             } else if (sub == 10 || sub == 11) {
-                uint8_t m1, m2;
-                if (xbc_u8(&r, &m1) != 0 || (sub == 10 && xbc_u8(&r, &m2) != 0)) { fc.err = 1; break; }
+                uint8_t m1, m2 = 0;
+                if (!mod->has_memory || xbc_u8(&r, &m1) != 0 || m1 != 0 ||
+                    (sub == 10 && (xbc_u8(&r, &m2) != 0 || m2 != 0))) { fc.err = 1; break; }
                 xemit_pop(&fc, X64_RCX);
                 xemit_pop(&fc, X64_RDX);
                 xemit_pop(&fc, X64_RSI);

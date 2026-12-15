@@ -208,6 +208,7 @@ static int bc_u32(Bc *r, uint32_t *out) {
     for (int i = 0; i < 5; ++i) {
         uint8_t b;
         if (bc_u8(r, &b) != 0) return -1;
+        if (i == 4 && (b & 0xf0u) != 0) return -1;
         v |= (uint32_t)(b & 0x7fu) << shift;
         if (!(b & 0x80u)) {
             *out = v;
@@ -224,6 +225,7 @@ static int bc_i32(Bc *r, int32_t *out) {
     uint8_t b = 0;
     for (int i = 0; i < 5; ++i) {
         if (bc_u8(r, &b) != 0) return -1;
+        if (i == 4 && ((b & 0x80u) != 0 || ((b & 0x78u) != 0x00u && (b & 0x78u) != 0x78u))) return -1;
         v |= (uint32_t)(b & 0x7fu) << shift;
         shift += 7;
         if (!(b & 0x80u)) {
@@ -241,6 +243,7 @@ static int bc_i64(Bc *r, int64_t *out) {
     uint8_t b = 0;
     for (int i = 0; i < 10; ++i) {
         if (bc_u8(r, &b) != 0) return -1;
+        if (i == 9 && ((b & 0x80u) != 0 || (b != 0x00u && b != 0x7fu))) return -1;
         v |= (uint64_t)(b & 0x7fu) << shift;
         shift += 7;
         if (!(b & 0x80u)) {
@@ -974,7 +977,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         case 0x30: case 0x31: case 0x32: case 0x33:
         case 0x34: case 0x35: {
             uint32_t align, offset;
-            if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) {
+            if (!mod->has_memory || bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) {
                 fc.err = 1;
                 break;
             }
@@ -1008,7 +1011,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         case 0x3a: case 0x3b: case 0x3c: case 0x3d:
         case 0x3e: {
             uint32_t align, offset;
-            if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) {
+            if (!mod->has_memory || bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) {
                 fc.err = 1;
                 break;
             }
@@ -1025,7 +1028,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
 
         case 0x3f: { // memory.size
             uint8_t m;
-            if (bc_u8(&r, &m) != 0) {
+            if (!mod->has_memory || bc_u8(&r, &m) != 0 || m != 0) {
                 fc.err = 1;
                 break;
             }
@@ -1036,7 +1039,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
 
         case 0x40: { // memory.grow
             uint8_t m;
-            if (bc_u8(&r, &m) != 0) {
+            if (!mod->has_memory || bc_u8(&r, &m) != 0 || m != 0) {
                 fc.err = 1;
                 break;
             }
@@ -1374,7 +1377,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 emit_push(&fc, 0);
             } else if (sub == 10) { // memory.copy
                 uint8_t m1, m2;
-                if (bc_u8(&r, &m1) != 0 || bc_u8(&r, &m2) != 0) {
+                if (!mod->has_memory || bc_u8(&r, &m1) != 0 || bc_u8(&r, &m2) != 0 || m1 != 0 || m2 != 0) {
                     fc.err = 1;
                     break;
                 }
@@ -1387,7 +1390,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
             } else if (sub == 11) { // memory.fill
                 uint8_t m1;
-                if (bc_u8(&r, &m1) != 0) {
+                if (!mod->has_memory || bc_u8(&r, &m1) != 0 || m1 != 0) {
                     fc.err = 1;
                     break;
                 }
