@@ -355,7 +355,7 @@ play.wisp.me 的页面和它给出的 `install.sh`、`install.ps1`（`build_web.
   `vmia-xp-desktop`（已下线）；第一次部署时把它改指 `vmia-home`（Workers 自定义域的 API，DNS 记录不变）。
 - **部署**：`.github/workflows/website.yml`，只在 GitHub 托管的 `ubuntu-latest` 上，同一时间一个
   （`concurrency: wisp-home`，不取消进行中的）：main 上改了 `website/**` 的每次 push（改字不等发版）；
-  `release.yml` 的 `website` 作业在 `publish-github` 之后调用它（徽章跟上新版本）；main 上的手动运行。
+  `release.yml` 的 `website` 作业在 `publish-github` 之后调用它（徽章跟上新版本）；main 上的手动运行；每晚的性能矩阵（`perf.yml`）在 main 上成功跑完之后（`workflow_run`，数字跟上 perf-data 分支，不用提交）。
   三种都检出 main 的 `website/`（稀疏检出，不持久化凭据），读最新版本和 `summary.json`，构建，
   `npx wrangler@4 deploy`，再从 `https://wisp.me/` 和 `/zh/` 读回，与构建的逐字节（SHA-256）比较，最多约
   两分钟。凭据和 `site.yml` 相同：secret `CLOUDFLARE_API_TOKEN`（仓库或环境 `wisp.me`）、变量
