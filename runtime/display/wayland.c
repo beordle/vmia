@@ -228,6 +228,7 @@ typedef struct {
     int32_t sub_pending_y;
     uint32_t xdg_surface_id;
     uint32_t xdg_toplevel_id;
+    uint32_t toplevel_parent_id;
     uint32_t resize_serial;
     uint32_t pending_ack;
     uint32_t xdg_popup_id;
@@ -949,13 +950,22 @@ static void surface_commit(WlClient *c, WlSurface *s) {
                 }
                 int mapped = 0;
                 if (!target->has_window) {
+                    int is_toplevel_child = 0;
+                    if (target == s && !popup.parent_id && s->toplevel_parent_id) {
+                        WlObject *tpo = obj_find(c, s->toplevel_parent_id);
+                        WlSurface *tp = (tpo && tpo->kind == OBJ_SURFACE) ? tpo->data : NULL;
+                        if (tp && tp->has_window) {
+                            popup = (HostPopupPlacement){ .parent_id = tp->win_id, .x = 0, .y = 0 };
+                            is_toplevel_child = 1;
+                        }
+                    }
                     if (target == s && !popup.parent_id)
                         popup = legacy_wine_popup(c, s, logical_w, logical_h);
                     target->win_id = ++c->comp->next_win_id;
                     target->width = logical_w;
                     target->height = logical_h;
                     const char *title = target->title[0] ? target->title : "VMIA";
-                    int borderless = popup.parent_id || target->is_csd;
+                    int borderless = (popup.parent_id && !is_toplevel_child) || target->is_csd;
                     target->host_policy = window_policy(target);
                     if (c->comp->hal.win_create &&
                         c->comp->hal.win_create(c->comp->hal.ctx, target->win_id, logical_w, logical_h,
@@ -1471,9 +1481,16 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
         if (opcode == 0) { // destroy
             if (s) {
                 s->xdg_toplevel_id = 0;
+                s->toplevel_parent_id = 0;
                 surface_hide_window(c, s);
             }
             obj_remove(c, obj_id, 1);
+        } else if (opcode == 1) { // set_parent(object parent)
+            uint32_t parent_tl = 0;
+            if (rd_u32(&r, &parent_tl) == 0 && s) {
+                WlObject *po = parent_tl ? obj_find(c, parent_tl) : NULL;
+                s->toplevel_parent_id = (po && po->kind == OBJ_XDG_TOPLEVEL) ? po->aux_id : 0;
+            }
         } else if (opcode == 2) { // set_title(string)
             char title[256];
             if (rd_str(&r, title, sizeof(title)) == 0 && s) {
