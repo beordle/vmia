@@ -291,6 +291,10 @@ static XCtrlFrame *xctrl_push(XFnComp *fc, XCtrlKind kind, uint32_t pa, uint32_t
 }
 
 static void xemit_push(XFnComp *fc, unsigned reg) {
+    if (fc->depth >= 512u) {
+        fc->err = 1;
+        return;
+    }
     x64_store_disp(fc->b, 3, WX_VSP, 0, reg);
     x64_add_ri(fc->b, 1, WX_VSP, 8);
     fc->depth++;
@@ -385,6 +389,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
         extra += cnt;
     }
     uint32_t nlocals = ftype->param_count + extra;
+    if (nlocals > 4096u) return -1;
 
     XFnComp fc;
     memset(&fc, 0, sizeof(fc));
@@ -632,7 +637,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
         }
         case 0x23: case 0x24: {
             uint32_t idx;
-            if (xbc_u32(&r, &idx) != 0 || idx >= mod->global_count) { fc.err = 1; break; }
+            if (xbc_u32(&r, &idx) != 0 || idx >= mod->global_count || (op == 0x24 && !mod->globals[idx].mut)) { fc.err = 1; break; }
             x64_load_disp(b, 3, X64_RCX, WX_INST, (int32_t)offsetof(WasmJitInstance, globals));
             if (op == 0x23) {
                 x64_load_disp(b, 3, X64_RAX, X64_RCX, (int32_t)(idx * 8u));

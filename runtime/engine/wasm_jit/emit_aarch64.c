@@ -331,6 +331,10 @@ static CtrlFrame *ctrl_push(FnComp *fc, CtrlKind kind, uint32_t pa, uint32_t ra)
 // ---- Low-level emitter macros ---------------------------------------------------------------
 
 static void emit_push(FnComp *fc, unsigned reg) {
+    if (fc->depth >= 512u) {
+        fc->err = 1;
+        return;
+    }
     a64_str_uimm(fc->b, 3, reg, R_VSP, 0);
     a64_add_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
     fc->depth++;
@@ -459,6 +463,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         extra_locals += cnt;
     }
     uint32_t nlocals = ftype->param_count + extra_locals;
+    if (nlocals > 4096u) return -1;
 
     FnComp fc;
     memset(&fc, 0, sizeof(fc));
@@ -883,7 +888,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         case 0x23: // global.get
         case 0x24: { // global.set
             uint32_t idx;
-            if (bc_u32(&r, &idx) != 0 || idx >= mod->global_count) {
+            if (bc_u32(&r, &idx) != 0 || idx >= mod->global_count || (op == 0x24 && !mod->globals[idx].mut)) {
                 fc.err = 1;
                 break;
             }
