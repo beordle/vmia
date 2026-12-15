@@ -370,7 +370,8 @@ def main():
         # 5. Extract libcompiler_rt.a via zig probe + build static __cpp_exception tag object
         eh_tag_c = os.path.join(work, "eh_tags_static.c")
         with open(eh_tag_c, "w", encoding="utf-8") as f:
-            f.write("void __vmia_cpp_eh_tag_anchor(void *p) { __builtin_wasm_throw(0, p); }\n")
+            f.write("void __vmia_cpp_eh_tag_anchor(void *p) { __builtin_wasm_throw(0, p); }\n"
+                    "void __vmia_c_lj_tag_anchor(void *p) { __builtin_wasm_throw(1, p); }\n")
         subprocess.run(
             [zig_bin, "cc", "-target", "wasm32-freestanding", "-mcpu=generic+exception_handling",
              "-mno-tail-call", "-fwasm-exceptions", "-O2", "-c", eh_tag_c,
@@ -414,8 +415,10 @@ set -eu
 SDK="{out_dir}"
 SYSROOT="$SDK/sysroot"
 ZIG="${{ZIG:-{zig_bin}}}"
-COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem $SYSROOT/usr/include"
+COMMON="-target wasm32-freestanding -fhosted -fno-sanitize=undefined -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem $SYSROOT/usr/include"
 
+if [ "$#" = 1 ] && [ "$1" = "--version" ]; then exec "$ZIG" cc --version; fi
+if [ "$#" = 1 ] && [ "$1" = "-v" ]; then exec "$ZIG" cc --version >&2; fi
 COMPILE_ONLY=0
 IS_SHARED=0
 IS_DYNAMIC=0
@@ -432,7 +435,8 @@ for arg in "$@"; do
 done
 if [ "$COMPILE_ONLY" = 1 ]; then
     # shellcheck disable=SC2086
-    exec "$ZIG" cc $COMMON "$@"
+    # Filter -fstack-protector* (unsupported on wasm32-freestanding) without touching -v/--version
+    exec "$ZIG" cc $COMMON -fno-stack-protector "$@"
 fi
 
 TMPDIR_CC="$(mktemp -d "${{TMPDIR:-/tmp}}/vmia-musl-cc.XXXXXX")"
@@ -473,7 +477,7 @@ for arg in "$@"; do
                 case "$tok" in
                     -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
                     -z) wl_z=1 ;;
-                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
+                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--start-group|--end-group|-Bsymbolic|-Bsymbolic-functions|--no-undefined|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
                     *) LD_ARGS="$LD_ARGS $tok" ;;
                 esac
             done
@@ -508,7 +512,7 @@ fi
 # shellcheck disable=SC2086
 "$ZIG" wasm-ld --no-entry --export=_start --export=__stack_pointer --export=__vmia_thread_entry --export=__vmia_get_tp --export=__vmia_set_tp --export-table --growable-table \\
     --global-base=65536 --table-base=16 -z stack-size=262144 \\
-    $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+    $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/eh_tags_static.o" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
 """
         write_exec(os.path.join(bin_dir, "wasm32-vmia-musl-cc"), cc_wrapper)
@@ -518,9 +522,11 @@ set -eu
 SDK="{out_dir}"
 SYSROOT="$SDK/sysroot"
 ZIG="${{ZIG:-{zig_bin}}}"
-CXX_COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -nostdinc -nostdinc++ {cxx_defs_str} -I $SYSROOT/usr/include/c++/v1 -isystem $SYSROOT/usr/include"
-C_COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem $SYSROOT/usr/include"
+CXX_COMMON="-target wasm32-freestanding -fhosted -fno-sanitize=undefined -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -nostdinc -nostdinc++ {cxx_defs_str} -I $SYSROOT/usr/include/c++/v1 -isystem $SYSROOT/usr/include"
+C_COMMON="-target wasm32-freestanding -fhosted -fno-sanitize=undefined -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem $SYSROOT/usr/include"
 
+if [ "$#" = 1 ] && [ "$1" = "--version" ]; then exec "$ZIG" cc --version; fi
+if [ "$#" = 1 ] && [ "$1" = "-v" ]; then exec "$ZIG" cc --version >&2; fi
 COMPILE_ONLY=0
 IS_SHARED=0
 IS_DYNAMIC=0
@@ -537,7 +543,7 @@ for arg in "$@"; do
 done
 if [ "$COMPILE_ONLY" = 1 ]; then
     # shellcheck disable=SC2086
-    exec "$ZIG" c++ $CXX_COMMON "$@"
+    exec "$ZIG" c++ $CXX_COMMON -fno-stack-protector "$@"
 fi
 
 TMP="$(mktemp -d "${{TMPDIR:-/tmp}}/vmia-musl-cxx.XXXXXX")"
@@ -578,7 +584,7 @@ while [ "$I" -le "$N" ]; do
                 case "$tok" in
                     -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
                     -z) wl_z=1 ;;
-                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
+                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--start-group|--end-group|-Bsymbolic|-Bsymbolic-functions|--no-undefined|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
                     *) LD_ARGS="$LD_ARGS $tok" ;;
                 esac
             done
@@ -661,6 +667,7 @@ set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 """)
 
         with open(os.path.join(meson_dir, "vmia-wasm32.ini"), "w", encoding="utf-8") as f:

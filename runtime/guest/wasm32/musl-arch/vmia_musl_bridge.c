@@ -507,7 +507,7 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
             vmia_flush_shm();
             return 0;
         case VNR_MREMAP:
-            return -ENOMEM;
+            return -ENOSYS;
         case VNR_MPROTECT:
         case VNR_MADVISE:
             return 0;
@@ -1168,14 +1168,27 @@ static void __vmia_init_libc_once(void) {
     g_start_stack[sp++] = 0; /* argv[argc] = NULL */
 
     size_t elen = vmia_read_proc_file("/proc/self/environ", g_start_env_buf, sizeof(g_start_env_buf));
+    size_t env_count = 0;
     if (elen > 0) {
         size_t i = 0;
         while (i < elen && sp < 980) {
             if (g_start_env_buf[i] != '\0') {
                 g_start_stack[sp++] = (uintptr_t)&g_start_env_buf[i];
+                ++env_count;
                 while (i < elen && g_start_env_buf[i] != '\0') ++i;
             }
             ++i;
+        }
+    }
+    if (env_count == 0) {
+        g_start_stack[sp++] = (uintptr_t)"HOME=/root";
+        g_start_stack[sp++] = (uintptr_t)"PATH=/usr/local/bin:/usr/bin:/bin";
+        g_start_stack[sp++] = (uintptr_t)"TERM=xterm-256color";
+        if (vmia_syscall(48 /* SYS_faccessat */, -100 /* AT_FDCWD */, (int64_t)(uintptr_t)"/run/vmia/wayland-0", 0, 0, 0, 0) == 0) {
+            g_start_stack[sp++] = (uintptr_t)"XDG_RUNTIME_DIR=/run/vmia";
+            g_start_stack[sp++] = (uintptr_t)"WAYLAND_DISPLAY=wayland-0";
+            if (vmia_syscall(48 /* SYS_faccessat */, -100, (int64_t)(uintptr_t)"/etc/fonts/fonts.conf", 0, 0, 0, 0) == 0)
+                g_start_stack[sp++] = (uintptr_t)"FONTCONFIG_FILE=/etc/fonts/fonts.conf";
         }
     }
     g_start_stack[sp++] = 0; /* envp[envc] = NULL */
@@ -1203,3 +1216,45 @@ void _start(void) {
            : main ? main((int)g_start_argc, g_start_argv) : 0;
     exit(rc);
 }
+
+/* ---- Standard C/POSIX functions moved out of Zig's musl/src into Zig lib/c ---- */
+int abs(int a) { return a > 0 ? a : -a; }
+long labs(long a) { return a > 0 ? a : -a; }
+long long llabs(long long a) { return a > 0 ? a : -a; }
+intmax_t imaxabs(intmax_t a) { return a > 0 ? a : -a; }
+
+void bzero(void *s, size_t n) {
+    memset(s, 0, n);
+}
+
+static inline int vmia_tolower_ascii(int c) {
+    return (c >= 'A' && c <= 'Z') ? (c | 32) : c;
+}
+
+int strcasecmp(const char *_l, const char *_r) {
+    const unsigned char *l = (const unsigned char *)_l;
+    const unsigned char *r = (const unsigned char *)_r;
+    for (; *l && *r && (*l == *r || vmia_tolower_ascii(*l) == vmia_tolower_ascii(*r)); l++, r++) {}
+    return vmia_tolower_ascii(*l) - vmia_tolower_ascii(*r);
+}
+
+int strncasecmp(const char *_l, const char *_r, size_t n) {
+    const unsigned char *l = (const unsigned char *)_l;
+    const unsigned char *r = (const unsigned char *)_r;
+    if (!n--) return 0;
+    for (; *l && *r && n && (*l == *r || vmia_tolower_ascii(*l) == vmia_tolower_ascii(*r)); l++, r++, n--) {}
+    return vmia_tolower_ascii(*l) - vmia_tolower_ascii(*r);
+}
+
+int __strcasecmp_l(const char *l, const char *r, locale_t loc) {
+    (void)loc;
+    return strcasecmp(l, r);
+}
+
+int __strncasecmp_l(const char *l, const char *r, size_t n, locale_t loc) {
+    (void)loc;
+    return strncasecmp(l, r, n);
+}
+
+weak_alias(__strcasecmp_l, strcasecmp_l);
+weak_alias(__strncasecmp_l, strncasecmp_l);

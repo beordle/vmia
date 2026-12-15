@@ -55,7 +55,7 @@ EGL_EXPORT EGLDisplay eglGetDisplay(void *native_display) {
 
 EGL_EXPORT EGLDisplay eglGetPlatformDisplay(EGLenum platform, void *native_display, const intptr_t *attribs) {
     (void)native_display, (void)attribs;
-    if (platform != EGL_PLATFORM_SURFACELESS_MESA) {
+    if (platform != EGL_PLATFORM_SURFACELESS_MESA && platform != 0x31D8 /* EGL_PLATFORM_WAYLAND_KHR */) {
         last_error = EGL_BAD_PARAMETER;
         return NULL;
     }
@@ -65,7 +65,7 @@ EGL_EXPORT EGLDisplay eglGetPlatformDisplay(EGLenum platform, void *native_displ
 
 EGL_EXPORT EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void *native_display, const EGLint *attribs) {
     (void)native_display, (void)attribs;
-    if (platform != EGL_PLATFORM_SURFACELESS_MESA) {
+    if (platform != EGL_PLATFORM_SURFACELESS_MESA && platform != 0x31D8 /* EGL_PLATFORM_WAYLAND_KHR */) {
         last_error = EGL_BAD_PARAMETER;
         return NULL;
     }
@@ -108,9 +108,9 @@ EGL_EXPORT const char *eglQueryString(EGLDisplay dpy, EGLint name) {
     switch (name) {
     case EGL_VENDOR: return "vmia";
     case EGL_VERSION: return "1.5 vmia-gles";
-    case EGL_CLIENT_APIS: return "OpenGL_ES";
+    case EGL_CLIENT_APIS: return "OpenGL OpenGL_ES";
     case EGL_EXTENSIONS:
-        return "EGL_KHR_no_config_context EGL_KHR_surfaceless_context EGL_MESA_platform_surfaceless";
+        return "EGL_KHR_no_config_context EGL_KHR_surfaceless_context EGL_MESA_platform_surfaceless EGL_KHR_platform_wayland EGL_EXT_platform_wayland EGL_EXT_platform_base";
     default:
         last_error = EGL_BAD_PARAMETER;
         return NULL;
@@ -179,7 +179,7 @@ EGL_EXPORT EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLin
     case 0x3027 /* EGL_CONFIG_CAVEAT */: *value = 0x3038 /* EGL_NONE */; break;
     case 0x3028 /* EGL_CONFIG_ID */: *value = 1; break;
     case 0x3033 /* EGL_SURFACE_TYPE */: *value = 0x0001 | 0x0004 /* PBUFFER|WINDOW */; break;
-    case 0x3040 /* EGL_RENDERABLE_TYPE */: *value = 0x0004 | 0x0040 /* ES2|ES3 */; break;
+    case 0x3040 /* EGL_RENDERABLE_TYPE */: *value = 0x0004 | 0x0008 | 0x0040 /* ES2|OPENGL|ES3 */; break;
     default: *value = 0; break;
     }
     last_error = EGL_SUCCESS;

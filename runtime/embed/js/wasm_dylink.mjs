@@ -415,6 +415,21 @@ export class WasmDylinkContext {
       return {handle: 0, error: `dlopen: cannot open shared object '${name}': No such file`};
     }
 
+    // dlopen() of the already-loaded main executable (e.g. oneTBB pinning itself via dladdr/dlopen):
+    // return handle 1 immediately instead of re-instrumenting the main binary as a shared object.
+    if (this.mainRawBytes && found.bytes.byteLength === this.mainRawBytes.byteLength) {
+      let same = true;
+      const checkLen = Math.min(64, found.bytes.byteLength);
+      for (let i = 0; i < checkLen; i++) {
+        if (found.bytes[i] !== this.mainRawBytes[i]) { same = false; break; }
+      }
+      if (same) return {handle: 1, error: null};
+    }
+    if (found.bytes.byteLength < 8 || found.bytes[0] !== 0x00 || found.bytes[1] !== 0x61 ||
+        found.bytes[2] !== 0x73 || found.bytes[3] !== 0x6d) {
+      return {handle: 0, error: `dlopen: '${name}': not a WebAssembly shared object`};
+    }
+
     // Deduplicate by resolved canonical VFS path (e.g. "libfoo.so" vs "/lib/libfoo.so")
     const existingByPath = this.libsByPath.get(found.path);
     if (existingByPath !== undefined) {

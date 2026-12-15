@@ -575,6 +575,7 @@ export class Vmia {
           },
         });
         dylink.mainModule = mod;
+        dylink.mainRawBytes = rawBytes;
         dylink.mainInstance = inst;
         dylink.mainMemBase = 0;
         dylink.mainTableBase = 0;
@@ -707,10 +708,10 @@ export class Vmia {
     const n = Number(nr);
     switch (n) {
       // Pure scalar syscalls: 0 bytes synced even if guest heap is 500 MB!
-      case 20: case 23: case 24: case 46: case 55: case 57: case 62:
-      case 81: case 82: case 83: case 93: case 94: case 124: case 129:
+      case 19: case 20: case 23: case 24: case 32: case 46: case 47: case 55: case 57: case 62:
+      case 81: case 82: case 83: case 93: case 94: case 124: case 129: case 131:
       case 166: case 172: case 173: case 174: case 175: case 176: case 177: case 178:
-      case 198: case 201: case 210:
+      case 198: case 201: case 210: case 215: case 222: case 226: case 233:
         return true;
       case 25: { // fcntl (pointer args for F_GETLK/F_SETLK/F_SETLKW/F_OFD_* and F_GETOWN_EX/F_SETOWN_EX)
         const cmd = Number(a1) | 0;
@@ -878,6 +879,101 @@ export class Vmia {
       case 63: case 67: // read / pread64
         if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, retVal, false);
         return true;
+      case 65: case 66: case 69: case 70: { // readv / writev / preadv / pwritev (16-byte iovec64)
+        const iovPtr = Number(a1) >>> 0;
+        const iovCnt = Number(a2) | 0;
+        if (!iovPtr || iovCnt <= 0) return true;
+        if (iovCnt > 64 || iovPtr + iovCnt * 16 > guestMem.buffer.byteLength) return false;
+        const dv = new DataView(guestMem.buffer);
+        const isWrite = (n === 66 || n === 70);
+        if (toKernel) {
+          this.#nativeWasmSyncRange(proc, guestMem, iovPtr, iovCnt * 16, true);
+          if (isWrite) {
+            for (let i = 0; i < iovCnt; ++i) {
+              const base = Number(dv.getBigUint64(iovPtr + i * 16, true)) >>> 0;
+              const len = Number(dv.getBigUint64(iovPtr + i * 16 + 8, true)) >>> 0;
+              if (base && len) this.#nativeWasmSyncRange(proc, guestMem, base, len, true);
+            }
+          }
+        } else if (!isWrite && retVal > 0n) {
+          let rem = Number(retVal) >>> 0;
+          for (let i = 0; i < iovCnt && rem > 0; ++i) {
+            const base = Number(dv.getBigUint64(iovPtr + i * 16, true)) >>> 0;
+            const len = Number(dv.getBigUint64(iovPtr + i * 16 + 8, true)) >>> 0;
+            const take = Math.min(rem, len);
+            if (base && take) this.#nativeWasmSyncRange(proc, guestMem, base, take, false);
+            rem -= take;
+          }
+        }
+        return true;
+      }
+      case 71: // sendfile(out_fd, in_fd, offset_ptr, count)
+        if (a2) {
+          if (toKernel || retVal >= 0n) this.#nativeWasmSyncRange(proc, guestMem, a2, 8, toKernel);
+        }
+        return true;
+      case 291: // statx(dirfd, pathname, flags, mask, statxbuf)
+        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
+        else if (retVal === 0n && a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 256, false);
+        return true;
+      case 278: // getrandom(buf, buflen, flags)
+        if (!toKernel && retVal > 0n && a0) this.#nativeWasmSyncRange(proc, guestMem, a0, retVal, false);
+        return true;
+      case 88: // utimensat(dirfd, pathname, times, flags)
+        if (toKernel) {
+          if (a1) this.#nativeWasmSyncCstr(proc, guestMem, a1);
+          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 32, true);
+        }
+        return true;
+      case 43: // statfs(path, buf)
+        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a0);
+        else if (retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 120, false);
+        return true;
+      case 44: // fstatfs(fd, buf)
+        if (!toKernel && retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 120, false);
+        return true;
+      case 96: // set_tid_address
+        if (toKernel && a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 4, true);
+        return true;
+      case 98: // futex (single-thread fallback to kernel)
+        if (toKernel) {
+          if (a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 4, true);
+          const fop = Number(a1) & 0x7f;
+          if ((fop === 0 || fop === 9) && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 16, true);
+        }
+        return true;
+      case 165: // getrusage
+        if (!toKernel && retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 144, false);
+        return true;
+      case 169: // gettimeofday
+        if (!toKernel && retVal === 0n) {
+          if (a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 16, false);
+          if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 8, false);
+        }
+        return true;
+      case 179: // sysinfo
+        if (!toKernel && retVal === 0n && a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 112, false);
+        return true;
+      case 123: // sched_getaffinity(pid, cpusetsize, mask)
+        if (!toKernel && retVal > 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, retVal, false);
+        return true;
+      case 148: case 150: // getresuid / getresgid
+        if (!toKernel && retVal === 0n) {
+          if (a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 4, false);
+          if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 4, false);
+          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 4, false);
+        }
+        return true;
+      case 167: { // prctl
+        const opt = Number(a0) | 0;
+        if (opt === 15 && toKernel && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, true); // PR_SET_NAME
+        else if (opt === 16 && !toKernel && retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, false); // PR_GET_NAME
+        return true;
+      }
+      case 261: // prlimit64
+        if (toKernel && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
+        if (!toKernel && retVal === 0n && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 16, false);
+        return true;
       case 34: case 35: case 48: case 53: case 54: // mkdirat / unlinkat / faccessat / fchmodat / fchownat
         if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
         return true;
@@ -889,6 +985,7 @@ export class Vmia {
         return true;
       case 37: // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
       case 38: // renameat
+      case 276: // renameat2
         if (toKernel) {
           this.#nativeWasmSyncCstr(proc, guestMem, a1);
           this.#nativeWasmSyncCstr(proc, guestMem, a3);
@@ -1070,6 +1167,13 @@ export class Vmia {
               woken++;
             }
           }
+          if (woken > 0) {
+            cur.retVal = BigInt(woken);
+            entry.threadSwitch = true;
+            dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
+            dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
+            return 0n;
+          }
           return BigInt(woken);
         }
         return 0n;
@@ -1128,7 +1232,7 @@ export class Vmia {
       };
       if (nrPriv === 0x564d0001) { // NR_VMIA_DLOPEN(path, flags, errBuf, errCap)
         const name = readCstr(b0);
-        if (!name) return 1n; // dlopen(NULL, flags) -> valid main-program handle (1)
+        if (!name || name === '/proc/self/exe') return 1n; // dlopen(NULL / /proc/self/exe) -> main handle (1)
         let r;
         try {
           r = entry.dylink.loadLibrary(name, Number(b1) | 0, true);
