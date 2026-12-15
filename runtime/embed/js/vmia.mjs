@@ -875,6 +875,14 @@ export class Vmia {
         if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 4, toKernel);
         if (a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 4, toKernel);
         return true;
+      case 134: // rt_sigaction(sig, act64, oldact64, sigsetsize)
+        if (toKernel && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 32, true);
+        if (!toKernel && retVal === 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 32, false);
+        return true;
+      case 135: // rt_sigprocmask(how, set, oldset, sigsetsize)
+        if (toKernel && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 8, true);
+        if (!toKernel && retVal === 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 8, false);
+        return true;
       case 221: { // execve(path, argv64, envp64)
         if (toKernel) {
           this.#nativeWasmSyncCstr(proc, guestMem, a0);
@@ -973,6 +981,7 @@ export class Vmia {
       // execve() replaced this process (either with a new native wasm32 image or an ELF image).
       if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
       if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
+      if (entry.sigBufPtr) { this.#exports.vmia_free(entry.sigBufPtr); entry.sigBufPtr = 0; }
       throw new ExecveReplaced();
     }
     const action = this.#view().getInt32(entry.actionPtr, true);
@@ -996,6 +1005,7 @@ export class Vmia {
     if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
       this.#nativeWasmSyncAll(proc, entry.memory, false);
     }
+    this.#nativeWasmDeliverSignals(proc, entry);
     if (this.#nativeSnapReq && entry.instrumented) {
       // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
       entry.snapCaptured = true;
@@ -1008,6 +1018,35 @@ export class Vmia {
     return ret;
   }
 
+  #nativeWasmDeliverSignals(proc, entry) {
+    if (!entry || !this.#exports.vmia_native_wasm_pop_signal) return;
+    if (!entry.sigBufPtr) {
+      entry.sigBufPtr = this.#exports.vmia_alloc(24);
+      if (!entry.sigBufPtr) return;
+    }
+    const table = entry.dylink?.table || entry.instance?.exports?.__indirect_function_table;
+    while (this.#exports.vmia_native_wasm_pop_signal(proc, entry.sigBufPtr)) {
+      const dv = this.#view();
+      const sig = dv.getInt32(entry.sigBufPtr, true);
+      const handler = dv.getUint32(entry.sigBufPtr + 4, true);
+      const savedMask = dv.getBigUint64(entry.sigBufPtr + 16, true);
+      const fn = table && handler > 1 && handler < table.length ? table.get(handler) : null;
+      if (typeof fn === 'function') {
+        let normalReturn = false;
+        try {
+          fn(sig);
+          normalReturn = true;
+        } finally {
+          if (normalReturn) {
+            this.#exports.vmia_native_wasm_sigreturn(proc, savedMask);
+          }
+        }
+      } else {
+        this.#exports.vmia_native_wasm_sigreturn(proc, savedMask);
+      }
+    }
+  }
+
   #nativeWasmResume(proc, retVal) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return;
@@ -1016,6 +1055,7 @@ export class Vmia {
     if (!c || !this.#nativeWasmSyncSyscall(proc, entry.memory, c.nr, c.a0, c.a1, c.a2, c.a3, c.a4, c.a5, false, BigInt(retVal))) {
       this.#nativeWasmSyncAll(proc, entry.memory, false);
     }
+    this.#nativeWasmDeliverSignals(proc, entry);
     const dv = new DataView(entry.memory.buffer);
     dv.setInt32(entry.asyncBase, 2, true); // REWINDING
     dv.setBigInt64(entry.asyncBase + 8, BigInt(retVal), true);
@@ -1132,6 +1172,7 @@ export class Vmia {
     if (!entry) return;
     if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
     if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
+    if (entry.sigBufPtr) { this.#exports.vmia_free(entry.sigBufPtr); entry.sigBufPtr = 0; }
     this.#nativeWasm.delete(proc);
   }
 

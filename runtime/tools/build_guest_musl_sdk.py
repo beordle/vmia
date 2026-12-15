@@ -160,6 +160,18 @@ def main():
         txt = f.read().replace("#define _Addr int", "#define _Addr long", 1)
     with open(alltypes_path, "w", encoding="utf-8") as f:
         f.write(txt)
+    setjmp_h_path = os.path.join(inc_dir, "setjmp.h")
+    with open(setjmp_h_path, "r", encoding="utf-8") as f:
+        sj_txt = f.read()
+    sj_patch = (
+        "int __vmia_sigsetjmp_save(void *, int);\n"
+        "#define sigsetjmp(env, savesigs) (__vmia_sigsetjmp_save((env), (savesigs)), setjmp(env))\n"
+        "#define setjmp setjmp"
+    )
+    if "#define setjmp setjmp" in sj_txt:
+        sj_txt = sj_txt.replace("#define setjmp setjmp", sj_patch, 1)
+        with open(setjmp_h_path, "w", encoding="utf-8") as f:
+            f.write(sj_txt)
 
     shutil.copytree(os.path.join(libcxx_dir, "include"), cxx_inc_dir)
     for h in ("cxxabi.h", "__cxxabi_config.h"):
@@ -188,7 +200,7 @@ def main():
             "ldso/dladdr.c", "ldso/dlinfo.c", "ldso/dl_iterate_phdr.c", "ldso/tlsdesc.c",
             "ldso/dlsym_time64.c",
             "thread/__set_thread_area.c", "thread/clone.c",
-            "signal/restore.c",
+            "signal/restore.c", "signal/siglongjmp.c",
             "setjmp/setjmp.c", "setjmp/longjmp.c",
         }
         c_files = []
@@ -231,10 +243,11 @@ def main():
             "-Wno-shift-op-parentheses", "-Wno-dangling-else",
             "-Wno-pointer-sign", "-Wno-int-conversion",
         ]
-        musl_jobs = [
-            (src, os.path.join(musl_obj_dir, f"m_{i:04d}.o"), musl_flags + ["-c", src, "-o", os.path.join(musl_obj_dir, f"m_{i:04d}.o")])
-            for i, src in enumerate(c_files)
-        ]
+        musl_jobs = []
+        for i, src in enumerate(c_files):
+            extra = ["-fwasm-exceptions"] if os.path.basename(src) == "vmia_musl_bridge.c" else []
+            obj = os.path.join(musl_obj_dir, f"m_{i:04d}.o")
+            musl_jobs.append((src, obj, musl_flags + extra + ["-c", src, "-o", obj]))
         musl_objs = compile_parallel(musl_jobs, "[1/4] Compiling upstream musl libc.a")
         archive(zig_bin, os.path.join(lib_dir, "libc.a"), musl_objs)
 
@@ -382,7 +395,7 @@ set -eu
 SDK="{out_dir}"
 SYSROOT="$SDK/sysroot"
 ZIG="${{ZIG:-{zig_bin}}}"
-COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -nostdinc -isystem $SYSROOT/usr/include"
+COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -nostdinc -isystem $SYSROOT/usr/include"
 
 COMPILE_ONLY=0
 IS_SHARED=0
@@ -469,7 +482,7 @@ if [ "$IS_DYNAMIC" = 1 ]; then
 fi
 # shellcheck disable=SC2086
 "$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
-    --global-base=65536 -z stack-size=262144 \\
+    --global-base=65536 --table-base=16 -z stack-size=262144 \\
     $LD_ARGS "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
 """
@@ -480,8 +493,8 @@ set -eu
 SDK="{out_dir}"
 SYSROOT="$SDK/sysroot"
 ZIG="${{ZIG:-{zig_bin}}}"
-CXX_COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -nostdinc -nostdinc++ {cxx_defs_str} -I $SYSROOT/usr/include/c++/v1 -isystem $SYSROOT/usr/include"
-C_COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -nostdinc -isystem $SYSROOT/usr/include"
+CXX_COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -nostdinc -nostdinc++ {cxx_defs_str} -I $SYSROOT/usr/include/c++/v1 -isystem $SYSROOT/usr/include"
+C_COMMON="-target wasm32-freestanding -fhosted -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -nostdinc -isystem $SYSROOT/usr/include"
 
 COMPILE_ONLY=0
 IS_SHARED=0
@@ -583,7 +596,7 @@ if [ "$IS_DYNAMIC" = 1 ]; then
 fi
 # shellcheck disable=SC2086
 "$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
-    --global-base=65536 -z stack-size=262144 \\
+    --global-base=65536 --table-base=16 -z stack-size=262144 \\
     $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
     "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?

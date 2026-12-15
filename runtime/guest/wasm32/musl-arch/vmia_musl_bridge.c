@@ -10,6 +10,9 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <dlfcn.h>
+#include <signal.h>
+#include <setjmp.h>
+#include "ksigaction.h"
 
 __attribute__((import_module("vmia"), import_name("syscall")))
 extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
@@ -265,6 +268,41 @@ static long vmia_sys_msghdr(long nr, int fd, struct msghdr *msg, int flags) {
     return (long)r;
 }
 
+typedef struct {
+    uint64_t handler;
+    uint64_t flags;
+    uint64_t restorer;
+    uint64_t mask;
+} vmia_ksigaction64_t;
+
+static long vmia_sys_rt_sigaction(int sig, const struct k_sigaction *act, struct k_sigaction *oldact, size_t sigsetsize) {
+    vmia_ksigaction64_t kact64, kold64;
+    if (act) {
+        kact64.handler = (uint64_t)(uintptr_t)act->handler;
+        kact64.flags = (uint64_t)act->flags;
+#ifdef SA_RESTORER
+        kact64.restorer = (uint64_t)(uintptr_t)act->restorer;
+#else
+        kact64.restorer = 0;
+#endif
+        kact64.mask = ((uint64_t)act->mask[1] << 32) | (uint64_t)act->mask[0];
+    }
+    int64_t r = vmia_syscall(VNR_RT_SIGACTION, sig,
+                             act ? (int64_t)(uintptr_t)&kact64 : 0,
+                             oldact ? (int64_t)(uintptr_t)&kold64 : 0,
+                             (int64_t)sigsetsize, 0, 0);
+    if (r == 0 && oldact) {
+        oldact->handler = (void (*)(int))(uintptr_t)kold64.handler;
+        oldact->flags = (unsigned long)kold64.flags;
+#ifdef SA_RESTORER
+        oldact->restorer = (void (*)(void))(uintptr_t)kold64.restorer;
+#endif
+        oldact->mask[0] = (unsigned)(kold64.mask & 0xffffffffULL);
+        oldact->mask[1] = (unsigned)(kold64.mask >> 32);
+    }
+    return (long)r;
+}
+
 static long vmia_sys_execve(const char *path, char *const argv[], char *const envp[]) {
     if (!path) return -EFAULT;
     uint64_t argv64[256];
@@ -294,8 +332,10 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
         case VNR_SET_TID_ADDRESS:
             return (long)vmia_syscall(VNR_GETPID, 0, 0, 0, 0, 0, 0);
         case VNR_RT_SIGACTION:
+            return vmia_sys_rt_sigaction((int)a0, (const struct k_sigaction *)(uintptr_t)a1,
+                                         (struct k_sigaction *)(uintptr_t)a2, (size_t)(uint32_t)a3);
         case VNR_RT_SIGPROCMASK:
-            return 0;
+            return (long)vmia_syscall(VNR_RT_SIGPROCMASK, a0, vmia_arg(a1), vmia_arg(a2), (int64_t)(uint32_t)a3, 0, 0);
         case VNR_FTRUNCATE:
             return (long)vmia_syscall(VNR_FTRUNCATE, a0, vmia_ll(a1, a2), 0, 0, 0, 0);
         case VNR_PREAD64:
@@ -431,10 +471,60 @@ long __syscall_cp_asm(volatile int *cancel, long nr, long a0, long a1, long a2, 
     return __vmia_musl_syscall(nr, a0, a1, a2, a3, a4, a5);
 }
 
-int setjmp(void *env) { (void)env; return 0; }
-int _setjmp(void *env) { (void)env; return 0; }
-void longjmp(void *env, int val) { (void)env; (void)val; __builtin_trap(); }
-void _longjmp(void *env, int val) { (void)env; (void)val; __builtin_trap(); }
+/* ---- Wasm EH setjmp / longjmp / sigsetjmp / siglongjmp ---- */
+typedef struct {
+    void *func_invocation_id;
+    uint32_t label;
+} vmia_wasm_jmp_buf_t;
+
+typedef struct {
+    void *env;
+    int val;
+} vmia_wasm_longjmp_args_t;
+
+static vmia_wasm_longjmp_args_t g_vmia_lj_args;
+
+void __wasm_setjmp(void *env, uint32_t label, void *func_invocation_id) {
+    vmia_wasm_jmp_buf_t *b = (vmia_wasm_jmp_buf_t *)env;
+    b->func_invocation_id = func_invocation_id;
+    b->label = label;
+}
+
+uint32_t __wasm_setjmp_test(void *env, void *func_invocation_id) {
+    vmia_wasm_jmp_buf_t *b = (vmia_wasm_jmp_buf_t *)env;
+    return (b->func_invocation_id == func_invocation_id) ? b->label : 0;
+}
+
+void __wasm_longjmp(void *env, int val) {
+    g_vmia_lj_args.env = env;
+    g_vmia_lj_args.val = (val == 0) ? 1 : val;
+    __builtin_wasm_throw(1, &g_vmia_lj_args);
+}
+
+int __vmia_sigsetjmp_save(void *env_raw, int savesigs) {
+    struct __jmp_buf_tag *jb = (struct __jmp_buf_tag *)env_raw;
+    if (savesigs) {
+        jb->__fl = 1;
+        (void)vmia_syscall(VNR_RT_SIGPROCMASK, SIG_SETMASK, 0, (int64_t)(uintptr_t)jb->__ss, 8, 0, 0);
+    } else {
+        jb->__fl = 0;
+    }
+    return 0;
+}
+
+void siglongjmp(sigjmp_buf env, int val) {
+    if (env[0].__fl) {
+        (void)vmia_syscall(VNR_RT_SIGPROCMASK, SIG_SETMASK, (int64_t)(uintptr_t)env[0].__ss, 0, 8, 0, 0);
+    }
+    __wasm_longjmp(env, val);
+    __builtin_unreachable();
+}
+
+/* Fallback symbols for indirect/non-lowered references (direct calls are lowered by LLVM -wasm-enable-sjlj) */
+int setjmp(jmp_buf env) { (void)env; return 0; }
+int _setjmp(jmp_buf env) { (void)env; return 0; }
+void longjmp(jmp_buf env, int val) { __wasm_longjmp(env, val); __builtin_unreachable(); }
+void _longjmp(jmp_buf env, int val) { __wasm_longjmp(env, val); __builtin_unreachable(); }
 
 __attribute__((__weak__)) extern int __main_argc_argv(int argc, char **argv);
 __attribute__((__weak__)) extern int main(int argc, char **argv);

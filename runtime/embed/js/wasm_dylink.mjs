@@ -101,6 +101,9 @@ export class WasmDylinkContext {
     this.cppExceptionTag = typeof WebAssembly.Tag === 'function'
       ? new WebAssembly.Tag({parameters: ['i32']})
       : null;
+    this.cLongjmpTag = typeof WebAssembly.Tag === 'function'
+      ? new WebAssembly.Tag({parameters: ['i32']})
+      : null;
   }
 
   #getGotMem(name) {
@@ -199,6 +202,8 @@ export class WasmDylinkContext {
   }
 
   allocTable(tableSize) {
+    // Reserve table slots 0..15 so real function pointers never collide with SIG_DFL(0)/SIG_IGN(1)/SIG_HOLD(2).
+    if (this.table.length < 16) this.table.grow(16 - this.table.length);
     const base = this.table.length;
     if (tableSize > 0) this.table.grow(tableSize);
     return base;
@@ -243,6 +248,8 @@ export class WasmDylinkContext {
         } else if (imp.kind === 'tag') {
           if (imp.name === '__cpp_exception' && this.cppExceptionTag) {
             envImports[imp.name] = this.cppExceptionTag;
+          } else if (imp.name === '__c_longjmp' && this.cLongjmpTag) {
+            envImports[imp.name] = this.cLongjmpTag;
           } else if (typeof WebAssembly.Tag === 'function') {
             envImports[imp.name] = new WebAssembly.Tag({parameters: ['i32']});
           }
