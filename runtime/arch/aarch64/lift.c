@@ -313,7 +313,7 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
     }
 
     // 1b. Single-register TBL: Vd.{8B,16B}, {Vn.16B}, Vm.{8B,16B} -> native Wasm i8x16.swizzle
-    if ((insn & 0xbf20fc00u) == 0x0e000000u) {
+    if ((insn & 0xbfe0fc00u) == 0x0e000000u) {
         IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
         IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
         IrValue res = ir_vec(b, IR_VSWIZZLE, 0, vn, vm);
@@ -467,8 +467,8 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         }
     }
 
-    // 4. DUP Vd, Rn (general) -> native Wasm SIMD128 splat when q==1
-    if ((insn & 0x9fe0fc00u) == 0x0e000c00u) {
+    // 4. DUP Vd, Rn (general) -> native Wasm SIMD128 splat when q==1 (bit 29 must be 0; bit 29=1 is INS element)
+    if ((insn & 0xbfe0fc00u) == 0x0e000c00u) {
         unsigned imm5 = (insn >> 16) & 0x1fu;
         if (imm5 && (imm5 & 0xfu) != 0) {
             unsigned tz = (unsigned)__builtin_ctz(imm5);
@@ -486,8 +486,8 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         }
     }
 
-    // 5. DUP Vd, Vn[idx] (element) -> native Wasm SIMD128 splat
-    if ((insn & 0x9fe0fc00u) == 0x0e000400u) {
+    // 5. DUP Vd, Vn[idx] (element) -> native Wasm SIMD128 splat (bit 29 must be 0; bit 29=1 is INS element)
+    if ((insn & 0xbfe0fc00u) == 0x0e000400u) {
         unsigned imm5 = (insn >> 16) & 0x1fu;
         if (imm5 && (imm5 & 0xfu) != 0) {
             unsigned tz = (unsigned)__builtin_ctz(imm5);

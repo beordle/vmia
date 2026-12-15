@@ -950,6 +950,9 @@ core/util/tar.c
 core/util/archive.c
 third_party/zstd/zstd_decoder.c
 
+[util-sha256]
+core/util/sha256.c
+
 # Fetching over HTTPS (core/fetch/fetch.h, refactor/34-fetch.md): HTTP/1.1 and TLS, the same on
 # every host, with Mbed TLS vendored unchanged (third_party/mbedtls/UPSTREAM.txt). Its headers find
 # vmia's settings, third_party/mbedtls/vmia/mbedtls/mbedtls_config.h, through the include path.

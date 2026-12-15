@@ -529,17 +529,26 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
             }
             memcpy(dst + i * esize, &r, esize);
         }
-        // AdvSIMD three-same FP: FADD(u=0,sz0=0,op=26), FSUB(u=0,sz1=1,op=26), FMUL(u=1,sz0=0,op=27), FDIV(u=1,sz0=0,op=31)
-        if ((opcode == 26 && u == 0) || (opcode == 27 && u == 1 && (size & 2u) == 0) ||
+        // AdvSIMD three-same FP: FADD(u=0,sz1=0,op=26), FSUB(u=0,sz1=1,op=26), FADDP(u=1,sz1=0,op=26),
+        // FMUL(u=1,sz1=0,op=27), FDIV(u=1,sz1=0,op=31)
+        if ((opcode == 26 && (u == 0 || (size & 2u) == 0)) || (opcode == 27 && u == 1 && (size & 2u) == 0) ||
             (opcode == 31 && u == 1 && (size & 2u) == 0)) {
             unsigned dbl = size & 1u;
-            unsigned fsub = (opcode == 26) && ((size & 2u) != 0);
+            unsigned fsub = (opcode == 26 && u == 0) && ((size & 2u) != 0);
+            unsigned faddp = (opcode == 26 && u == 1);
             if (!dbl) {
                 unsigned flanes = nbytes / 4u;
                 for (unsigned i = 0; i < flanes; ++i) {
                     uint32_t ua, ub;
-                    memcpy(&ua, s->vreg[rn] + i * 4u, 4);
-                    memcpy(&ub, s->vreg[rm] + i * 4u, 4);
+                    if (faddp) {
+                        const unsigned char *src = (i < flanes / 2u) ? s->vreg[rn] : s->vreg[rm];
+                        unsigned pi = (i < flanes / 2u) ? i : (i - flanes / 2u);
+                        memcpy(&ua, src + (2u * pi) * 4u, 4);
+                        memcpy(&ub, src + (2u * pi + 1u) * 4u, 4);
+                    } else {
+                        memcpy(&ua, s->vreg[rn] + i * 4u, 4);
+                        memcpy(&ub, s->vreg[rm] + i * 4u, 4);
+                    }
                     float fa = u32_to_f32(ua), fb = u32_to_f32(ub), fr = 0.0f;
                     if (opcode == 26) fr = fsub ? (fa - fb) : (fa + fb);
                     else if (opcode == 27) fr = fa * fb;
@@ -551,8 +560,15 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                 unsigned flanes = nbytes / 8u;
                 for (unsigned i = 0; i < flanes; ++i) {
                     uint64_t ua, ub;
-                    memcpy(&ua, s->vreg[rn] + i * 8u, 8);
-                    memcpy(&ub, s->vreg[rm] + i * 8u, 8);
+                    if (faddp) {
+                        const unsigned char *src = (i < flanes / 2u) ? s->vreg[rn] : s->vreg[rm];
+                        unsigned pi = (i < flanes / 2u) ? i : (i - flanes / 2u);
+                        memcpy(&ua, src + (2u * pi) * 8u, 8);
+                        memcpy(&ub, src + (2u * pi + 1u) * 8u, 8);
+                    } else {
+                        memcpy(&ua, s->vreg[rn] + i * 8u, 8);
+                        memcpy(&ub, s->vreg[rm] + i * 8u, 8);
+                    }
                     double fa = u64_to_f64(ua), fb = u64_to_f64(ub), fr = 0.0;
                     if (opcode == 26) fr = fsub ? (fa - fb) : (fa + fb);
                     else if (opcode == 27) fr = fa * fb;
@@ -870,6 +886,37 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
             memcpy(s->vreg[rd], dst, 16);
             return 0;
         }
+    }
+
+    // AdvSIMD scalar pairwise: FADDP Sd, Vn.2S (0x7e30d800) / FADDP Dd, Vn.2D (0x7e70d800)
+    if ((insn & 0xffbffc00u) == 0x7e30d800u) {
+        unsigned sz = (insn >> 22) & 1u;
+        if (sz) {
+            uint64_t u0, u1;
+            memcpy(&u0, s->vreg[rn], 8);
+            memcpy(&u1, s->vreg[rn] + 8, 8);
+            uint64_t ur = f64_to_u64(u64_to_f64(u0) + u64_to_f64(u1));
+            memcpy(dst, &ur, 8);
+        } else {
+            uint32_t u0, u1;
+            memcpy(&u0, s->vreg[rn], 4);
+            memcpy(&u1, s->vreg[rn] + 4, 4);
+            uint32_t ur = f32_to_u32(u32_to_f32(u0) + u32_to_f32(u1));
+            memcpy(dst, &ur, 4);
+        }
+        memcpy(s->vreg[rd], dst, 16);
+        return 0;
+    }
+
+    // AdvSIMD scalar pairwise: ADDP Dd, Vn.2D (0x5ef1b800)
+    if ((insn & 0xfffffc00u) == 0x5ef1b800u) {
+        uint64_t u0, u1;
+        memcpy(&u0, s->vreg[rn], 8);
+        memcpy(&u1, s->vreg[rn] + 8, 8);
+        uint64_t ur = u0 + u1;
+        memcpy(dst, &ur, 8);
+        memcpy(s->vreg[rd], dst, 16);
+        return 0;
     }
 
     return 0;
