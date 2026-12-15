@@ -1264,6 +1264,80 @@ EOF
 "$zig" cc -target x86_64-linux-musl -O2 -fPIE -static-pie \
     "$out/dlopen_order.c" -o "$out/root/dlopen_order.elf"
 
+# ---- 6. AVX2 256-bit SIMD + Deep-Call RAS Throughput & Rosetta 2 Parity Benchmark ----
+cat >"$out/avx2_ras.c" <<'EOF'
+#include <immintrin.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef uint64_t (*VmOpFn)(uint64_t, uint64_t);
+
+__attribute__((noinline)) static uint64_t op_a(uint64_t x, uint64_t y) { return (x + y * 5u) ^ (x >> 11); }
+__attribute__((noinline)) static uint64_t op_b(uint64_t x, uint64_t y) { return (x ^ (y + 0x9e3779b9u)) * 3u; }
+__attribute__((noinline)) static uint64_t op_c(uint64_t x, uint64_t y) { return (x - y) + ((x << 7) | (x >> 57)); }
+__attribute__((noinline)) static uint64_t op_d(uint64_t x, uint64_t y) { return (x * 6364136223846793005ULL) ^ y; }
+
+__attribute__((noinline)) static uint64_t eval_tree(uint32_t depth, uint64_t x, const VmOpFn *vtbl) {
+    uint64_t v = vtbl[depth & 3u](x, depth + 17u);
+    if (depth == 0) return v;
+    return eval_tree(depth - 1u, v, vtbl) + vtbl[(depth + 1u) & 3u](v, depth);
+}
+
+__attribute__((noinline)) static uint64_t avx2_kernel(uint32_t rounds) {
+    _Alignas(32) static const uint8_t init_a[32] = {
+        1, 129, 42, 250, 127, 128, 3, 200, 19, 88, 170, 255, 0, 64, 99, 140,
+        201, 15, 77, 130, 254, 12, 81, 127, 128, 5, 60, 190, 33, 111, 222, 9,
+    };
+    _Alignas(32) static const uint8_t init_b[32] = {
+        7, 120, 99, 14, 127, 128, 250, 60, 31, 45, 85, 19, 255, 32, 101, 210,
+        44, 180, 23, 129, 6, 240, 73, 128, 127, 90, 11, 67, 205, 52, 13, 155,
+    };
+    _Alignas(32) static const uint8_t perm[32] = {
+        3, 14, 1, 15, 9, 2, 6, 5, 0x80, 11, 8, 4, 13, 7, 10, 12,
+        15, 0, 12, 7, 0x80, 3, 9, 1, 14, 6, 2, 11, 5, 8, 13, 4,
+    };
+    __m256i a = _mm256_load_si256((const __m256i *)init_a);
+    __m256i b = _mm256_load_si256((const __m256i *)init_b);
+    __m256i p = _mm256_load_si256((const __m256i *)perm);
+    __m256 fa = _mm256_set_ps(1.25f, -2.5f, 3.75f, -4.0f, 0.5f, 6.25f, -7.5f, 8.125f);
+    __m256 fb = _mm256_set_ps(2.0f,  1.5f, -1.25f, 0.5f, -3.0f, 2.25f,  4.5f, -0.75f);
+
+    for (uint32_t i = 0; i < rounds; ++i) {
+        __m256i s1 = _mm256_adds_epu8(a, b);
+        __m256i s2 = _mm256_subs_epi8(a, b);
+        __m256i mn = _mm256_min_epi16(s1, s2);
+        __m256i mx = _mm256_max_epu16(s1, b);
+        __m256i av = _mm256_avg_epu8(_mm256_abs_epi8(s2), p);
+        __m256i sh = _mm256_shuffle_epi8(mx, p);
+        __m256i gt = _mm256_cmpgt_epi32(mn, sh);
+        __m256i bl = _mm256_blendv_epi8(av, sh, gt);
+        a = _mm256_permute4x64_epi64(_mm256_add_epi32(a, bl), 0x39);
+        b = _mm256_xor_si256(b, _mm256_mullo_epi32(a, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(av))));
+
+        __m256 fm = _mm256_cmp_ps(fa, fb, 1);
+        __m256 fn = _mm256_blendv_ps(_mm256_max_ps(fa, fb), _mm256_min_ps(fa, fb), fm);
+        fa = _mm256_add_ps(_mm256_mul_ps(fn, _mm256_set1_ps(0.5f)), _mm256_cvtepi32_ps(_mm256_and_si256(a, _mm256_set1_epi32(7))));
+    }
+    _Alignas(32) uint64_t q[4], fq[4];
+    _mm256_store_si256((__m256i *)q, _mm256_xor_si256(a, b));
+    _mm256_store_si256((__m256i *)fq, _mm256_castps_si256(fa));
+    return q[0] ^ q[1] ^ q[2] ^ q[3] ^ fq[0] ^ fq[1] ^ fq[2] ^ fq[3];
+}
+
+int main(void) {
+    static const VmOpFn vtbl[4] = {op_a, op_b, op_c, op_d};
+    uint64_t r = UINT64_C(0x9e3779b97f4a7c15);
+    for (uint32_t i = 0; i < 40000; ++i) {
+        r ^= eval_tree(12u, r + i, vtbl);
+    }
+    uint64_t v = avx2_kernel(150000);
+    printf("AVX2_RAS_OK ras=%016llx vec=%016llx\n", (unsigned long long)r, (unsigned long long)v);
+    return 0;
+}
+EOF
+"$zig" cc -target x86_64-linux-musl -O2 -mavx2 -fno-sanitize=undefined -fPIE -static-pie \
+    "$out/avx2_ras.c" -o "$out/root/avx2_ras.elf"
+
 python3 - "$vmia_arm64" "$vmia_rosetta" "$out/root" "$out" <<'PY'
 import glob, os, re, subprocess, sys, time
 
@@ -1352,11 +1426,19 @@ m_dl2 = re.search(r"\[ir-jit-share\] enabled=(\d+) published=(\d+) hits=(\d+).*?
 assert p_dl2.returncode == 0 and p_dl2.stdout == p_dl.stdout and m_dl2 is not None, f"warm dlopen failed: {p_dl2.stderr!r}"
 assert int(m_dl2.group(4)) == dl_pub and int(m_dl2.group(2)) == dl_pub, f"warm dlopen .so cache miss: {p_dl2.stderr!r}"
 
+rc_avc, out_avc, t_avc = run("VMIA arm64 AVX2+RAS (cold)", [vmia_arm64, "run", "--root", root, "/avx2_ras.elf"])
+assert rc_avc == 0 and "AVX2_RAS_OK " in out_avc, f"avx2_ras cold rc={rc_avc} out={out_avc!r}"
+rc_avw, out_avw, t_avw = run("VMIA arm64 AVX2+RAS (warm)", [vmia_arm64, "run", "--root", root, "/avx2_ras.elf"])
+assert rc_avw == 0 and out_avw == out_avc, f"avx2_ras warm rc={rc_avw} out={out_avw!r}"
+
 if vmia_rosetta:
     rc_r, out_r, t_r = run("VMIA Rosetta 2 (x86_64)", [vmia_rosetta, "run", "--root", root, "/bench.elf"])
     assert rc_r == 42, f"rosetta rc={rc_r}"
     assert out_j == out_r, f"parity mismatch: {out_j!r} != {out_r!r}"
-    print(f"  Parity: EXACT MATCH | Ratio (IR-JIT / Rosetta2): {t_j / t_r:.2f}x")
+    print(f"  Parity (bench): EXACT MATCH | Ratio (IR-JIT / Rosetta2): {t_j / t_r:.2f}x")
+    rc_avr, out_avr, t_avr = run("VMIA Rosetta 2 AVX2+RAS", [vmia_rosetta, "run", "--root", root, "/avx2_ras.elf"])
+    assert rc_avr == 0 and out_avr == out_avc, f"avx2_ras rosetta mismatch: {out_avc!r} != {out_avr!r}"
+    print(f"  Parity (AVX2+RAS): EXACT MATCH | Cold {t_avc:.1f}ms / Warm {t_avw:.1f}ms vs Rosetta2 {t_avr:.1f}ms ({t_avw / t_avr:.2f}x)")
 PY
 
 printf 'MACOS_X86_64_IR_JIT_OK\n'

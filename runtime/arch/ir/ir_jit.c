@@ -40,6 +40,12 @@ static void slot_unlink_chain(IrJit *jit, const IrJitSlot *s) {
         jit->fast.chain[cidx].pc = ~UINT64_C(0);
         jit->fast.chain[cidx].body = 0;
     }
+    for (uint32_t k = 0; k < IR_JIT_RAS_SIZE; ++k) {
+        if (jit->fast.ras[k].pc == s->pc) {
+            jit->fast.ras[k].pc = ~UINT64_C(0);
+            jit->fast.ras[k].body = 0;
+        }
+    }
 }
 
 static void slot_clear_code(IrJit *jit, IrJitSlot *s) {

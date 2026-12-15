@@ -54,8 +54,9 @@ The first public development line. Everything below is new to users of this repo
   when Rosetta 2 is absent or `vmia` is a thin `arm64` build), including dynamic linking
   (`PT_INTERP`, `dlopen`), `fork`/`vfork`/`execve`, `pthreads`, Linux signal frames
   (`rt_sigaction`/`sigaltstack`), and a lock-free cross-process shared machine-code cache
-  (`IrJitShare`) with deterministic `.so` base-address hinting and ASLR-safe `$VMIA_HOME` disk
-  persistence across invocations.
+  (`IrJitShare`) with deterministic `.so` base-address hinting, ASLR-safe `$VMIA_HOME` disk
+  persistence across invocations, a 16-entry inline Return Address Stack (RAS), and native host
+  vector lowering for packed integer SIMD and 256-bit AVX/AVX2 instructions.
 
 ### Changed
 

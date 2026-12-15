@@ -34,6 +34,16 @@ static void set_state_pc(const IrBlock *b, void *state, uint64_t pc) {
     memcpy((unsigned char *)state + b->guest->pc_offset, &pc, sizeof(pc));
 }
 
+static inline int x64_host_has_ssse3(void) {
+#if defined(__x86_64__)
+    uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    return (ecx & (1u << 9)) != 0;
+#else
+    return 0;
+#endif
+}
+
 static uint32_t g_x64_unaligned_atomic_lock;
 
 static inline void x64_unaligned_atomic_lock(void) {
@@ -428,7 +438,9 @@ static int ir_x64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
     case IR_SELECT:
         val_set_v128(values, op_idx, a ? val_get_v128(values, op->b) : val_get_v128(values, op->c));
         return 0;
-    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU:
+    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VCMPGT:
+    case IR_VMINU: case IR_VMAXU: case IR_VMINS: case IR_VMAXS:
+    case IR_VADDS: case IR_VSUBS: case IR_VADDUS: case IR_VSUBUS:
         val_set_v128(values, op_idx,
                      ir_op_vlanes((IrOpcode)op->op, 1u << op->aux, val_get_v128(values, op->a),
                                   val_get_v128(values, op->b)));
@@ -513,7 +525,7 @@ static int x64_op_uses_val_helper(const IrOp *op, int with_fast) {
     case IR_FEQ: case IR_FLT: case IR_FLE:
     case IR_FTOSI: case IR_SITOF: case IR_FCVT:
     case IR_VBSHL: case IR_VBSHR: case IR_VSPLAT: case IR_VSHUF32: case IR_VMOVMSK8:
-    case IR_VADD: case IR_VSUB: case IR_VUNPCKL: case IR_VUNPCKH:
+    case IR_VADD: case IR_VSUB: case IR_VCMPEQ: case IR_VUNPCKL: case IR_VUNPCKH:
     case IR_CALL: case IR_CALL_IF: case IR_EXIT_IF:
         return 0;
     case IR_ADD: case IR_SUB: case IR_MUL:
@@ -522,12 +534,17 @@ static int x64_op_uses_val_helper(const IrOp *op, int with_fast) {
         return op->aux == 0 || op->aux > 3;
     case IR_VSARI:
         return op->aux < 1 || op->aux > 2;
-    case IR_VCMPEQ:
+    case IR_VCMPGT:
+    case IR_VMINU: case IR_VMAXU: case IR_VMINS: case IR_VMAXS:
         return op->aux > 2;
+    case IR_VADDS: case IR_VSUBS: case IR_VADDUS: case IR_VSUBUS:
+        return op->aux > 1;
     case IR_VMUL:
-        return op->aux != 1;
-    case IR_VMINU: case IR_VMAXU:
-        return op->aux != 0;
+        return op->aux != 1 && op->aux != 2;
+    case IR_VEXTMUL:
+        return (op->aux & 3u) != 1 && ((op->aux & 3u) != 2 || ((op->aux >> 2) & 1u) == 0);
+    case IR_VSWIZZLE:
+        return !x64_host_has_ssse3();
     case IR_LTU: case IR_LEU: case IR_LTS: case IR_LES:
         return sty == IR_V128;
     case IR_LOAD:
@@ -794,10 +811,11 @@ static void emit_call_op_helper(X64EmitState *e, const IrBlock *block, uint32_t 
     }
 }
 
-// Inline jump exit + optional 1024-entry direct block-chaining dispatch (uses ONLY RAX, RCX, RDX).
+// Inline jump exit + 16-entry Return Address Stack (RAS) + 1024-entry direct block-chaining dispatch
+// (uses ONLY RAX, RCX, RDX so superblock IR_EXIT_IF side exits preserve SSA pool registers).
 static void emit_x64_jump_or_chain(X64EmitState *st, const IrBlock *block, int with_fast,
                                    int const_target, uint64_t target_pc, unsigned target_reg,
-                                   uint8_t hint, uint32_t insn) {
+                                   uint8_t hint, uint64_t ret_pc, uint32_t insn) {
     X64Buf *b = &st->buf;
     unsigned pc_reg = target_reg;
     if (const_target) {
@@ -810,9 +828,57 @@ static void emit_x64_jump_or_chain(X64EmitState *st, const IrBlock *block, int w
     x64_store_disp(b, 3, RX_STATE, (int32_t)block->guest->pc_offset, pc_reg);
 
     if (with_fast) {
+        if (hint == IR_HINT_CALL && ret_pc != 0) {
+            uint32_t ret_idx = ir_jit_chain_index(ret_pc);
+            int32_t ret_off = (int32_t)offsetof(IrJitFastCtx, chain) + (int32_t)(ret_idx * 16u);
+            x64_load_disp(b, 3, X64_RDX, RX_FAST, ret_off);
+            x64_mov_ri64(b, X64_RCX, ret_pc);
+            x64_cmp_rr(b, 1, X64_RDX, X64_RCX);
+            X64Fixup f_match_ret = x64_jcc_placeholder(b, X64_E);
+            x64_mov_ri32(b, X64_RDX, 0);
+            X64Fixup f_got_ret = x64_jmp_placeholder(b);
+            x64_patch_fixup(b, f_match_ret, x64_pos(b));
+            x64_load_disp(b, 3, X64_RDX, RX_FAST, ret_off + 8);
+            x64_patch_fixup(b, f_got_ret, x64_pos(b));
+
+            x64_load_disp(b, 2, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top));
+            x64_add_ri(b, 0, X64_RCX, 1);
+            x64_and_ri(b, 0, X64_RCX, IR_JIT_RAS_SIZE - 1);
+            x64_store_disp(b, 2, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top), X64_RCX);
+            x64_shl_imm(b, 1, X64_RCX, 4);
+            x64_add_rr(b, 1, X64_RCX, RX_FAST);
+            x64_store_disp(b, 3, X64_RCX, (int32_t)offsetof(IrJitFastCtx, ras) + 8, X64_RDX);
+            x64_mov_ri64(b, X64_RDX, ret_pc);
+            x64_store_disp(b, 3, X64_RCX, (int32_t)offsetof(IrJitFastCtx, ras), X64_RDX);
+        }
+
         x64_load_disp(b, 3, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget));
         x64_test_rr(b, 1, X64_RCX, X64_RCX);
         X64Fixup f_no_budget = x64_jcc_placeholder(b, X64_E);
+        if (!const_target && hint == IR_HINT_RETURN) {
+            x64_load_disp(b, 2, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top));
+            x64_and_ri(b, 0, X64_RCX, IR_JIT_RAS_SIZE - 1);
+            x64_mov_rr(b, 0, X64_RDX, X64_RCX);
+            x64_shl_imm(b, 1, X64_RDX, 4);
+            x64_add_rr(b, 1, X64_RDX, RX_FAST);
+            x64_load_disp(b, 3, X64_RCX, X64_RDX, (int32_t)offsetof(IrJitFastCtx, ras));
+            x64_cmp_rr(b, 1, X64_RCX, pc_reg);
+            X64Fixup f_ras_pc_miss = x64_jcc_placeholder(b, X64_NE);
+            x64_load_disp(b, 2, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top));
+            x64_sub_ri(b, 0, X64_RCX, 1);
+            x64_and_ri(b, 0, X64_RCX, IR_JIT_RAS_SIZE - 1);
+            x64_store_disp(b, 2, RX_FAST, (int32_t)offsetof(IrJitFastCtx, ras_top), X64_RCX);
+            x64_load_disp(b, 3, X64_RDX, X64_RDX, (int32_t)offsetof(IrJitFastCtx, ras) + 8);
+            x64_test_rr(b, 1, X64_RDX, X64_RDX);
+            X64Fixup f_ras_no_body = x64_jcc_placeholder(b, X64_E);
+            x64_load_disp(b, 3, X64_RCX, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget));
+            x64_sub_ri(b, 1, X64_RCX, 1);
+            x64_store_disp(b, 3, RX_FAST, (int32_t)offsetof(IrJitFastCtx, budget), X64_RCX);
+            x64_jmp_reg(b, X64_RDX);
+            size_t ras_fallback = x64_pos(b);
+            x64_patch_fixup(b, f_ras_pc_miss, ras_fallback);
+            x64_patch_fixup(b, f_ras_no_body, ras_fallback);
+        }
         if (const_target) {
             uint32_t idx = ir_jit_chain_index(target_pc);
             int32_t off = (int32_t)offsetof(IrJitFastCtx, chain) + (int32_t)(idx * 16u);
@@ -1499,38 +1565,149 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             x64_movdqu_store_disp(b, RX_VALS, (int32_t)(i * 16u), 0);
             break;
 
+        case IR_VSWIZZLE:
+            if (!x64_host_has_ssse3()) {
+                emit_call_op_helper(&st, block, i, 0);
+                break;
+            }
+            x64_movdqu_load_disp(b, 0, RX_VALS, (int32_t)(op->a * 16u));
+            x64_movdqu_load_disp(b, 1, RX_VALS, (int32_t)(op->b * 16u));
+            x64_mov_ri64(b, X64_RAX, UINT64_C(0x7070707070707070));
+            x64_mov_to_xmm(b, 1, 2, X64_RAX);
+            x64_pshufd(b, 2, 2, 0x44u);
+            x64_sse_pbin(b, 0xdcu, 1, 2); // paddusb: sets bit 7 iff index >= 16, keeping low 4 bits for 0..15
+            x64_pshufb(b, 0, 1);
+            x64_movdqu_store_disp(b, RX_VALS, (int32_t)(i * 16u), 0);
+            break;
+
+        case IR_VEXTMUL: {
+            unsigned sl = op->aux & 3u;
+            unsigned is_u = (op->aux >> 2) & 1u;
+            unsigned is_hi = (op->aux >> 3) & 1u;
+            if (sl != 1u && !(sl == 2u && is_u)) {
+                emit_call_op_helper(&st, block, i, 0);
+                break;
+            }
+            x64_movdqu_load_disp(b, 0, RX_VALS, (int32_t)(op->a * 16u));
+            x64_movdqu_load_disp(b, 1, RX_VALS, (int32_t)(op->b * 16u));
+            if (sl == 1u) {
+                if (is_hi) {
+                    x64_pshufd(b, 0, 0, 0xeeu);
+                    x64_pshufd(b, 1, 1, 0xeeu);
+                }
+                x64_movdqa_rr(b, 2, 0);
+                x64_sse_pbin(b, 0xd5u, 0, 1);                  // pmullw
+                x64_sse_pbin(b, is_u ? 0xe4u : 0xe5u, 2, 1);   // pmulhuw / pmulhw
+                x64_sse_pbin(b, 0x61u, 0, 2);                  // punpcklwd
+            } else {
+                uint8_t sh = is_hi ? 0xfau : 0x50u;
+                x64_pshufd(b, 0, 0, sh);
+                x64_pshufd(b, 1, 1, sh);
+                x64_sse_pbin(b, 0xf4u, 0, 1);                  // pmuludq
+            }
+            x64_movdqu_store_disp(b, RX_VALS, (int32_t)(i * 16u), 0);
+            break;
+        }
+
         case IR_VADD:
         case IR_VSUB:
         case IR_VUNPCKL:
         case IR_VUNPCKH:
         case IR_VCMPEQ:
+        case IR_VCMPGT:
+        case IR_VADDS:
+        case IR_VSUBS:
+        case IR_VADDUS:
+        case IR_VSUBUS:
         case IR_VMUL:
         case IR_VMINU:
-        case IR_VMAXU: {
-            if ((op->op == IR_VCMPEQ && op->aux > 2) ||
-                (op->op == IR_VMUL && op->aux != 1) ||
-                ((op->op == IR_VMINU || op->op == IR_VMAXU) && op->aux != 0)) {
+        case IR_VMAXU:
+        case IR_VMINS:
+        case IR_VMAXS: {
+            unsigned l = op->aux & 3u;
+            if ((op->op == IR_VCMPGT && l > 2) ||
+                ((op->op == IR_VADDS || op->op == IR_VSUBS || op->op == IR_VADDUS || op->op == IR_VSUBUS) && l > 1) ||
+                (op->op == IR_VMUL && l != 1 && l != 2) ||
+                ((op->op == IR_VMINU || op->op == IR_VMAXU || op->op == IR_VMINS || op->op == IR_VMAXS) && l > 2)) {
                 emit_call_op_helper(&st, block, i, 0);
                 break;
             }
-            static const uint8_t add_ops[4] = {0xfcu, 0xfdu, 0xfeu, 0xd4u};
-            static const uint8_t sub_ops[4] = {0xf8u, 0xf9u, 0xfau, 0xfbu};
-            static const uint8_t unl_ops[4] = {0x60u, 0x61u, 0x62u, 0x6cu};
-            static const uint8_t unh_ops[4] = {0x68u, 0x69u, 0x6au, 0x6du};
-            static const uint8_t eq_ops[4]  = {0x74u, 0x75u, 0x76u, 0x76u};
-            uint8_t sop = 0;
-            unsigned l = op->aux & 3u;
-            if (op->op == IR_VADD) sop = add_ops[l];
-            else if (op->op == IR_VSUB) sop = sub_ops[l];
-            else if (op->op == IR_VUNPCKL) sop = unl_ops[l];
-            else if (op->op == IR_VUNPCKH) sop = unh_ops[l];
-            else if (op->op == IR_VCMPEQ) sop = eq_ops[l];
-            else if (op->op == IR_VMUL) sop = 0xd5u; // pmullw
-            else if (op->op == IR_VMINU) sop = 0xdau; // pminub
-            else sop = 0xdeu; // pmaxub
             x64_movdqu_load_disp(b, 0, RX_VALS, (int32_t)(op->a * 16u));
             x64_movdqu_load_disp(b, 1, RX_VALS, (int32_t)(op->b * 16u));
-            x64_sse_pbin(b, sop, 0, 1);
+            if (op->op == IR_VCMPEQ && l == 3) {
+                x64_sse_pbin(b, 0x76u, 0, 1); // pcmpeqd
+                x64_pshufd(b, 1, 0, 0xb1u);
+                x64_sse_pbin(b, 0xdbu, 0, 1); // pand
+            } else if (op->op == IR_VMUL && l == 2) {
+                x64_pshufd(b, 2, 0, 0xf5u);
+                x64_pshufd(b, 3, 1, 0xf5u);
+                x64_sse_pbin(b, 0xf4u, 0, 1); // pmuludq even lanes
+                x64_sse_pbin(b, 0xf4u, 2, 3); // pmuludq odd lanes
+                x64_pshufd(b, 0, 0, 0x08u);
+                x64_pshufd(b, 2, 2, 0x08u);
+                x64_sse_pbin(b, 0x62u, 0, 2); // punpckldq
+            } else if ((op->op == IR_VMINS || op->op == IR_VMAXS) && l != 1) {
+                x64_movdqa_rr(b, 2, 0);
+                x64_sse_pbin(b, l == 0 ? 0x64u : 0x66u, 2, 1); // pcmpgtb / pcmpgtd: mask = (a >_s b)
+                if (op->op == IR_VMAXS) {
+                    x64_sse_pbin(b, 0xdbu, 0, 2);
+                    x64_sse_pbin(b, 0xdfu, 2, 1);
+                    x64_sse_pbin(b, 0xebu, 0, 2);
+                } else {
+                    x64_sse_pbin(b, 0xdbu, 1, 2);
+                    x64_sse_pbin(b, 0xdfu, 2, 0);
+                    x64_movdqa_rr(b, 0, 1);
+                    x64_sse_pbin(b, 0xebu, 0, 2);
+                }
+            } else if ((op->op == IR_VMINU || op->op == IR_VMAXU) && l != 0) {
+                uint64_t sb = l == 1 ? UINT64_C(0x8000800080008000) : UINT64_C(0x8000000080000000);
+                x64_mov_ri64(b, X64_RAX, sb);
+                x64_mov_to_xmm(b, 1, 3, X64_RAX);
+                x64_pshufd(b, 3, 3, 0x44u);
+                x64_sse_pbin(b, 0xefu, 0, 3);
+                x64_sse_pbin(b, 0xefu, 1, 3);
+                if (l == 1) {
+                    x64_sse_pbin(b, op->op == IR_VMINU ? 0xeau : 0xeeu, 0, 1); // pminsw / pmaxsw
+                } else {
+                    x64_movdqa_rr(b, 2, 0);
+                    x64_sse_pbin(b, 0x66u, 2, 1); // pcmpgtd
+                    if (op->op == IR_VMAXU) {
+                        x64_sse_pbin(b, 0xdbu, 0, 2);
+                        x64_sse_pbin(b, 0xdfu, 2, 1);
+                        x64_sse_pbin(b, 0xebu, 0, 2);
+                    } else {
+                        x64_sse_pbin(b, 0xdbu, 1, 2);
+                        x64_sse_pbin(b, 0xdfu, 2, 0);
+                        x64_movdqa_rr(b, 0, 1);
+                        x64_sse_pbin(b, 0xebu, 0, 2);
+                    }
+                }
+                x64_sse_pbin(b, 0xefu, 0, 3);
+            } else {
+                static const uint8_t add_ops[4] = {0xfcu, 0xfdu, 0xfeu, 0xd4u};
+                static const uint8_t sub_ops[4] = {0xf8u, 0xf9u, 0xfau, 0xfbu};
+                static const uint8_t unl_ops[4] = {0x60u, 0x61u, 0x62u, 0x6cu};
+                static const uint8_t unh_ops[4] = {0x68u, 0x69u, 0x6au, 0x6du};
+                static const uint8_t eq_ops[4]  = {0x74u, 0x75u, 0x76u, 0x76u};
+                static const uint8_t gt_ops[4]  = {0x64u, 0x65u, 0x66u, 0x66u};
+                uint8_t sop = 0;
+                if (op->op == IR_VADD) sop = add_ops[l];
+                else if (op->op == IR_VSUB) sop = sub_ops[l];
+                else if (op->op == IR_VUNPCKL) sop = unl_ops[l];
+                else if (op->op == IR_VUNPCKH) sop = unh_ops[l];
+                else if (op->op == IR_VCMPEQ) sop = eq_ops[l];
+                else if (op->op == IR_VCMPGT) sop = gt_ops[l];
+                else if (op->op == IR_VADDS) sop = (uint8_t)(0xecu + l);
+                else if (op->op == IR_VSUBS) sop = (uint8_t)(0xe8u + l);
+                else if (op->op == IR_VADDUS) sop = (uint8_t)(0xdcu + l);
+                else if (op->op == IR_VSUBUS) sop = (uint8_t)(0xd8u + l);
+                else if (op->op == IR_VMUL) sop = 0xd5u; // pmullw
+                else if (op->op == IR_VMINU) sop = 0xdau; // pminub
+                else if (op->op == IR_VMAXU) sop = 0xdeu; // pmaxub
+                else if (op->op == IR_VMINS) sop = 0xeau; // pminsw
+                else sop = 0xeeu; // pmaxsw
+                x64_sse_pbin(b, sop, 0, 1);
+            }
             x64_movdqu_store_disp(b, RX_VALS, (int32_t)(i * 16u), 0);
             break;
         }
@@ -1806,7 +1983,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             x64_test_rr(b, 1, X64_RAX, X64_RAX);
             X64Fixup f_skip = x64_jcc_placeholder(b, X64_E);
             if (op->aux == IR_TRAP_NONE) {
-                emit_x64_jump_or_chain(&st, block, with_fast, 1, op->imm, X64_RAX, IR_HINT_NONE, op->insn);
+                emit_x64_jump_or_chain(&st, block, with_fast, 1, op->imm, X64_RAX, IR_HINT_NONE, 0, op->insn);
             } else {
                 emit_x64_ptr(&st, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
                 x64_mov_ri32(b, X64_RSI, i);
@@ -1829,23 +2006,26 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
 
     // Terminator (inlined for JUMP, BRANCH, JUMP_IND, SYSCALL; helper for cold TRAP).
     const IrTerm *t = &block->term;
+    int can_chain = with_fast && !t->no_chain;
     switch (t->kind) {
     case IR_TERM_JUMP:
-        emit_x64_jump_or_chain(&st, block, with_fast, 1, t->pc, X64_RAX, t->hint, t->insn);
+        emit_x64_jump_or_chain(&st, block, can_chain, 1, t->pc, X64_RAX, t->hint,
+                               t->hint == IR_HINT_CALL ? t->pc_false : 0, t->insn);
         break;
     case IR_TERM_BRANCH: {
         emit_load_val(b, X64_RAX, t->cond);
         x64_test_rr(b, 1, X64_RAX, X64_RAX);
         X64Fixup f_false = x64_jcc_placeholder(b, X64_E);
-        emit_x64_jump_or_chain(&st, block, with_fast, 1, t->pc, X64_RAX, IR_HINT_NONE, t->insn);
+        emit_x64_jump_or_chain(&st, block, can_chain, 1, t->pc, X64_RAX, IR_HINT_NONE, 0, t->insn);
         push_exit(&st, x64_jmp_placeholder(b));
         x64_patch_fixup(b, f_false, x64_pos(b));
-        emit_x64_jump_or_chain(&st, block, with_fast, 1, t->pc_false, X64_RAX, IR_HINT_NONE, t->insn);
+        emit_x64_jump_or_chain(&st, block, can_chain, 1, t->pc_false, X64_RAX, IR_HINT_NONE, 0, t->insn);
         break;
     }
     case IR_TERM_JUMP_IND:
         emit_load_val(b, X64_RAX, t->target);
-        emit_x64_jump_or_chain(&st, block, with_fast, 0, 0, X64_RAX, t->hint, t->insn);
+        emit_x64_jump_or_chain(&st, block, can_chain, 0, 0, X64_RAX, t->hint,
+                               t->hint == IR_HINT_CALL ? t->pc_false : 0, t->insn);
         break;
     case IR_TERM_SYSCALL:
         x64_mov_ri64(b, X64_RAX, t->pc);

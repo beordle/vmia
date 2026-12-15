@@ -123,7 +123,7 @@ static int guest_code_writable(void *ctx, uint64_t pc, size_t len) {
 
 static int guest_lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
     AArch64LiftSource src = {.ctx = ctx, .fetch = guest_read_code};
-    AArch64LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1};
+    AArch64LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1, .stop_at_call = 1};
     return aarch64_lift_block(b, pc, &src, &opt);
 }
 

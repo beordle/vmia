@@ -74,6 +74,8 @@ typedef uint32_t IrValue;
     X(LOAD_STATE)   /* the bytes at address a into the state's scratch (IrGuest); imm IR_STATE_SPAN */ \
     X(STORE_STATE)  /* the state's bytes at address a, when b (i32, optional) is not 0; imm a span */ \
     X(VADD) X(VSUB) X(VMUL) X(VCMPEQ) X(VMINU) X(VMAXU) /* v128 by lanes of 2^aux bytes           */ \
+    X(VCMPGT) X(VMINS) X(VMAXS) /* v128 signed > and signed min/max by lanes of 2^aux bytes        */ \
+    X(VADDS) X(VSUBS) X(VADDUS) X(VSUBUS) /* v128 saturating signed/unsigned add/sub (aux 0..1)    */ \
     X(VEXTMUL)      /* v128: widening mul; aux = src_log2(0..2) | (unsigned<<2) | (high<<3)      */ \
     X(VSPLAT)       /* v128: splat scalar a (i32 for aux 0..2, i64 for aux 3) to 2^aux lanes     */ \
     X(VSHLI) X(VSHRI) X(VSARI) /* v128 lanes of 2^aux bytes by count b (i64); past the lane: 0 or sign */ \
