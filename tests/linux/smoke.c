@@ -4096,6 +4096,67 @@ static void check_faults(void) {
     signal_reset(SIGSEGV);
 }
 
+// A sparse memfd mapped shared, whole: nothing is held until the program touches a page through
+// the mapping, as Linux's shmem allocates a page on its first fault. On Windows the object's section
+// commits the page touched (core/fs/tmpfs.c, kernel_tmpfs_touch), and st_blocks is what the host says
+// it holds, so 8 means that one page and no other: mmap committed nothing. Past the end of the file
+// a touch is SIGBUS; once the file grows there, a touch holds the page.
+static volatile char *sparse_touched;
+static void touch_sparse(void) { *sparse_touched = 1; }
+
+static void check_sparse_mappings(void) {
+    const off_t size = (off_t)1 << 30, at = size - (1 << 20) + 100, page = at & ~(off_t)4095;
+    int sparse = (int)syscall(SYS_memfd_create, "smoke-sparse-map", 0);
+    char *map = sparse >= 0 && ftruncate(sparse, size) == 0
+              ? mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, sparse, 0) : MAP_FAILED;
+    int mapped = map != MAP_FAILED;
+    if (mapped) map[at] = 'm';
+    struct stat status;
+    // Before any page is read through the mapping: Linux maps its zero page for a read, which
+    // st_blocks does not count, where Windows commits the page read.
+    report("memfd-sparse-map-blocks", mapped && fstat(sparse, &status) == 0 && status.st_blocks == 8 &&
+                                      lseek(sparse, 0, SEEK_DATA) == page && lseek(sparse, page, SEEK_HOLE) == page + 4096,
+           "a write through the mapping did not hold that one page alone");
+    char byte = 0;
+    int zero = mapped && map[0] == 0 && map[page - 4096] == 0 && map[at - 1] == 0 && map[size - 1] == 0;
+    report("memfd-sparse-map-read", zero && pread(sparse, &byte, 1, at) == 1 && byte == 'm',
+           "the pages not written do not read as zero through the mapping, or the byte does not read back");
+    if (mapped) munmap(map, (size_t)size);
+    if (sparse >= 0) close(sparse);
+
+    // A page of the mapping past the end of the file (its last page whole) is SIGBUS, BUS_ADRERR at
+    // the address; once the file grows over it, a touch holds it and reads zero.
+    int small = (int)syscall(SYS_memfd_create, "smoke-sparse-grow", 0);
+    char *grown = small >= 0 && ftruncate(small, 4096 + 100) == 0
+                ? mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, small, 0) : MAP_FAILED;
+    int ok = grown != MAP_FAILED;
+    if (ok) grown[4096 + 99] = 'e';
+    sparse_touched = ok ? grown + 2 * 4096 + 8 : NULL;
+    report("memfd-sparse-map-sigbus", ok && escaped_from(SIGBUS, touch_sparse) && fault_code == BUS_ADRERR &&
+                                      fault_address == (uintptr_t)sparse_touched,
+           "a touch past the end of the file was not SIGBUS at its address");
+    // A system call's copy from or to such a page is EFAULT, as Linux's copy that finds no page of
+    // the file there, and the program goes on.
+    int pipes[2] = {-1, -1};
+    int piped = ok && pipe(pipes) == 0;
+    errno = 0;
+    int from_past = piped && write(pipes[1], grown + 2 * 4096, 16) == -1 && errno == EFAULT;
+    int filled = piped && write(pipes[1], "efault!!", 8) == 8;
+    errno = 0;
+    int into_past = filled && read(pipes[0], grown + 3 * 4096, 8) == -1 && errno == EFAULT;
+    report("memfd-sparse-map-efault", from_past && into_past,
+           "a system call's copy from or to a page past the end of the file was not EFAULT");
+    if (piped) close(pipes[0]), close(pipes[1]);
+    int bigger = ok && ftruncate(small, 4 * 4096) == 0;
+    if (bigger) grown[3 * 4096 + 5] = 'g';
+    byte = 0;
+    report("memfd-sparse-map-grow", bigger && grown[2 * 4096] == 0 && grown[3 * 4096 + 4] == 0 &&
+                                    pread(small, &byte, 1, 3 * 4096 + 5) == 1 && byte == 'g' && grown[4096 + 99] == 'e',
+           "the pages the file grew by under the mapping do not read zero and keep what is written");
+    if (ok) munmap(grown, 4 * 4096);
+    if (small >= 0) close(small);
+}
+
 static int run_policed_instructions(void) {
     unsigned eax = 1, ebx, ecx = 0, edx;
     __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
@@ -5032,6 +5093,7 @@ int main(int argc, char **argv) {
     check_exec_threads();
     check_broker();
     check_faults();
+    check_sparse_mappings();
     print_verdict();
     return failures != 0;
 }

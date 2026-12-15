@@ -570,18 +570,31 @@ static int shadow_holds_memory(void) {
     return task && (task->locks_held & KERNEL_HELD_MEMORY);
 }
 
+// How many times the calling thread holds the read side of `mm` through the engine, which its
+// KernelTask does not record: a fault while it does (the engine reading guest code it translates)
+// takes it no more (touch_page), as a second read lock may wait for a writer that waits for the
+// first.
+static _Thread_local unsigned engine_holds_memory;
+
 static void shadow_lock_memory(void *context) {
-    if (!shadow_holds_memory()) kernel_rwlock_read_lock(&engine_process(context)->locks.mm);
+    if (shadow_holds_memory()) return;
+    kernel_rwlock_read_lock(&engine_process(context)->locks.mm);
+    ++engine_holds_memory;
 }
 
 static void shadow_unlock_memory(void *context) {
-    if (!shadow_holds_memory()) kernel_rwlock_read_unlock(&engine_process(context)->locks.mm);
+    if (shadow_holds_memory()) return;
+    --engine_holds_memory;
+    kernel_rwlock_read_unlock(&engine_process(context)->locks.mm);
 }
 
 // X86ShadowHost.try_lock_memory, for the diverter: the read side, if no thread holds or awaits the
 // write side.
 static int shadow_try_lock_memory(void *context) {
-    return shadow_holds_memory() || TryAcquireSRWLockShared(&engine_process(context)->locks.mm);
+    if (shadow_holds_memory()) return 1;
+    if (!TryAcquireSRWLockShared(&engine_process(context)->locks.mm)) return 0;
+    ++engine_holds_memory;
+    return 1;
 }
 
 // The engine cannot go on: the host process ends, whichever of its guest processes it was in, as on
@@ -736,6 +749,22 @@ static int lazy_access(const GuestMemory *memory, uintptr_t address, ULONG_PTR o
     return !operation && (access == PAGE_READONLY || access == PAGE_EXECUTE_READ);
 }
 
+// An access violation of guest thread `thread` on a page of a mapping of a tmpfs file that the
+// file's section only reserves: core holds it (1, the access goes again) or the access is SIGBUS
+// (-1); 0 for any other (windows_memory_touch). Guest code faults so, and a system call's copy to
+// or from guest memory, and the engine reading code to translate.
+static int touch_page(const WindowsThread *thread, const EXCEPTION_RECORD *record) {
+    KernelProcess *process = thread->guest.task.process;
+    ULONG_PTR operation = record->ExceptionInformation[0];
+    unsigned access = operation == 1 ? GUEST_WRITE : operation == 8 ? GUEST_EXEC : GUEST_READ;
+    int take = !shadow_holds_memory() && !engine_holds_memory;
+    if (take) kernel_rwlock_read_lock(&process->locks.mm);
+    int touched = windows_memory_touch(process->instance, process->memory,
+                                       (uintptr_t)record->ExceptionInformation[1], access);
+    if (take) kernel_rwlock_read_unlock(&process->locks.mm);
+    return touched;
+}
+
 static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     const EXCEPTION_RECORD *record = pointers->ExceptionRecord;
     CONTEXT *context = pointers->ContextRecord;
@@ -754,6 +783,11 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
         record->ExceptionInformation[0] == 1 && watched_write(thread, (uintptr_t)record->ExceptionInformation[1]))
         return EXCEPTION_CONTINUE_EXECUTION;
     if (!thread) return EXCEPTION_CONTINUE_SEARCH;
+    int touched = record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
+                  thread->guest.task.process && thread->guest.task.process->memory &&
+                  windows_view_reserved((uintptr_t)record->ExceptionInformation[1])
+                ? touch_page(thread, record) : 0;
+    if (touched > 0) return EXCEPTION_CONTINUE_EXECUTION;
     X86ThreadState *state = &thread->engine->shadow;
     host_registers(&regs, context);
     if (record->ExceptionCode == EXCEPTION_SINGLE_STEP) {
@@ -764,6 +798,9 @@ static LONG WINAPI shadow_exception(EXCEPTION_POINTERS *pointers) {
     X86Exception exception;
     uint64_t pc;
     if (!exception_of(record, context, &exception, &pc)) return EXCEPTION_CONTINUE_SEARCH;
+    // A page of the file that it cannot hold: SIGBUS, as Linux's (a system call's copy there is not
+    // translated code, and ends the worker below, where Linux's returns EFAULT).
+    if (touched < 0) exception.unbacked = 1;
     regs.rip = pc;
     if (!x86_shadow_catch_exception(state, &regs, &exception)) return EXCEPTION_CONTINUE_SEARCH;
     set_host_registers(context, &regs);
