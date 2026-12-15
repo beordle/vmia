@@ -41,6 +41,8 @@
 #include "core/task/signal.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
+#include "core/task/sys_exec.h"
+#include "wasm32_guest.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
 #include "core/task/seccomp.h"
@@ -952,8 +954,15 @@ int darwin_worker_main(const WorkerStart *start) {
     darwin_guest_thread_enter(&main_thread.thread);
     kernel_current = &main_thread.thread.task;
     worker.threads = 1;
-    if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, restoring))
+    int restoring_wasm = 0;
+    if (restoring && fcntl(WORKER_RESTORE_FD, F_GETFD) >= 0) {
+        uint8_t whead[8] = {0};
+        if (pread(WORKER_RESTORE_FD, whead, sizeof(whead), 0) == 8 && wasm32_is_snapshot_magic(whead, 8))
+            restoring_wasm = 1;
+    }
+    if (darwin_guest_init(&worker.memory, NULL, WORKER_BROKER_FD, &engine, restoring && !restoring_wasm))
         return report("cannot initialize the guest process");
+    darwin_guest_set_wasm32_runner(wasm32_guest_run);
     if (start->tty && !restoring) {
         int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
         int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
@@ -988,11 +997,51 @@ int darwin_worker_main(const WorkerStart *start) {
                                       debug_option("wayland") != NULL, why, sizeof(why));
         if (!worker.gui) return report(why);
     }
-    if (restoring) return restore_main(start, snapshots);
+    if (restoring) {
+        if (restoring_wasm) {
+            off_t sz = lseek(WORKER_RESTORE_FD, 0, SEEK_END);
+            if (sz > 0 && lseek(WORKER_RESTORE_FD, 0, SEEK_SET) == 0) {
+                uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+                if (!buf) return report("out of memory reading VMIAWASM snapshot");
+                size_t rd = 0;
+                while (rd < (size_t)sz) {
+                    ssize_t n = read(WORKER_RESTORE_FD, buf + rd, (size_t)sz - rd);
+                    if (n <= 0) break;
+                    rd += (size_t)n;
+                }
+                worker_start_ready(start);
+                char werr[256] = {0};
+                int rc = wasm32_guest_restore(&main_thread.thread.task, buf, rd, werr, sizeof(werr));
+                free(buf);
+                if (rc == 125 && werr[0]) return report(werr);
+                return rc;
+            }
+        }
+        return restore_main(start, snapshots);
+    }
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
     darwin_guest_show_cpu(&worker.model);
 
     if (start->cwd && darwin_guest_chdir(start->cwd)) return report("-w is not a directory of the guest");
+    if (start->argv.count > 0) {
+        KernelExec wexec = {0};
+        if (kernel_exec_search(process->files, start->argv.items[0],
+                               start->argv.count, (char *const *)start->argv.items,
+                               start->env.count, (char *const *)start->env.items, &wexec) == 0) {
+            if (wasm32_is_magic(wexec.contents.data, wexec.contents.size)) {
+                worker_start_ready(start);
+                char werr[256] = {0};
+                int rc = wasm32_guest_run(&main_thread.thread.task, wexec.contents.data, wexec.contents.size,
+                                          wexec.program[0] ? wexec.program : start->argv.items[0],
+                                          wexec.argc, wexec.argv, wexec.envc, wexec.envp,
+                                          0, NULL, 0, werr, sizeof(werr));
+                kernel_exec_release(&wexec);
+                if (rc == 125 && werr[0]) return report(werr);
+                return rc;
+            }
+            kernel_exec_release(&wexec);
+        }
+    }
     KernelProgram program;
     int error = darwin_guest_first_program(start->argv.count, (char *const *)start->argv.items, start->env.count,
                                            (char *const *)start->env.items, &program);

@@ -91,6 +91,7 @@
 #include "core/host_sandbox.h"
 #include "core/instance/run_spec.h"
 #include "core/util/debug_options.h"
+#include "wasm32_guest.h"
 #include "core/instance/window_setting.h"
 #include "../host/linux/engine.h"
 #include "../host/linux/snapshot_lazy.h"
@@ -1342,8 +1343,29 @@ static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *progra
 
 // KernelExecHost.replace: the engine forgets the old program's code, the address space its
 // mappings, and the new program is installed in it.
+static int exec_prepare(void *context, KernelFiles *files, KernelProgram *program) {
+    (void)context;
+    if (wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        program->machine = GUEST_AARCH64;
+        return 0;
+    }
+    return kernel_program_prepare(files, LINUX_GUEST_MACHINE, program);
+}
+
 static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
     (void)context;
+    if (wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        WorkerProcess *self = worker_process(task->process);
+        kernel_process_show(&self->process, &program->exec);
+        kernel_task_name_after(task, &program->exec);
+        char werr[256] = {0};
+        int rc = wasm32_guest_run(task, program->exec.contents.data, program->exec.contents.size,
+                                  program->exec.program[0] ? program->exec.program : program->exec.path,
+                                  program->exec.argc, program->exec.argv, program->exec.envc, program->exec.envp,
+                                  0, NULL, 0, werr, sizeof(werr));
+        if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+        _exit(rc & 0xff);
+    }
     LinuxGuestThread *thread = &task_thread(task)->guest;
     WorkerProcess *self = worker_process(task->process);
     if (self->space.memory.lazy) {
@@ -1366,7 +1388,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     return 0;
 }
 
-static const KernelExecHost exec_host = {.start_elsewhere = exec_elsewhere, .replace = exec_replace};
+static const KernelExecHost exec_host = {.prepare = exec_prepare, .start_elsewhere = exec_elsewhere, .replace = exec_replace};
 
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     int gate_err = posix_snapshot_freeze_gate(task);
@@ -2387,6 +2409,15 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             fprintf(stderr, "vmia: cannot read the snapshot %s: %s\n", path, why);
             _exit(EXIT_WORKER_FAILURE);
         }
+        if ((size_t)status.st_size >= 8 && wasm32_is_snapshot_magic((const uint8_t *)data, (size_t)status.st_size)) {
+            char werr[256] = {0};
+            int rc = wasm32_guest_restore(&self->main_thread.task, (const uint8_t *)data, (size_t)status.st_size,
+                                          werr, sizeof(werr));
+            munmap(data, (size_t)status.st_size);
+            close(fd);
+            if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+            _exit(rc & 0xff);
+        }
     }
     char *remap;
     if (run_spec_remap(worker.spec, &remap)) fail("cannot allocate the remapped mounts");
@@ -2749,6 +2780,8 @@ const DebugOptionInfo linux_worker_debug_options[] = {
     {"aarch64-4k", NULL, "use 4 KiB guest pages for AArch64 Linux binaries"},
 #endif
     {"test-hooks", NULL, "for tests: the guest may ask for a descriptor's host handle"},
+    {"wasm-snap-out", "PATH", "write a VMIAWASM v3 snapshot of a native wasm32 guest to PATH"},
+    {"wasm-snap-after", "N", "capture native wasm32 snapshot after N stdout writes"},
     {NULL, NULL, NULL},
 };
 
@@ -3104,6 +3137,22 @@ int instance_run(const RunSpec *spec) {
         int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
                                      environment.count, (char *const *)environment.items, &prepared->program.exec);
         free(environment.items);
+        if (!error && wasm32_is_magic(prepared->program.exec.contents.data, prepared->program.exec.contents.size)) {
+            kernel_process_show(&self->process, &prepared->program.exec);
+            kernel_task_name_after(&self->main_thread.task, &prepared->program.exec);
+            const char *snap_out = debug_option("wasm-snap-out");
+            const char *snap_after_s = debug_option("wasm-snap-after");
+            uint64_t snap_after = snap_after_s ? (uint64_t)strtoull(snap_after_s, NULL, 10) : 0;
+            char werr[256] = {0};
+            int rc = wasm32_guest_run(&self->main_thread.task, prepared->program.exec.contents.data,
+                                      prepared->program.exec.contents.size,
+                                      prepared->program.exec.program[0] ? prepared->program.exec.program : path,
+                                      prepared->program.exec.argc, prepared->program.exec.argv,
+                                      prepared->program.exec.envc, prepared->program.exec.envp,
+                                      snap_out != NULL, snap_out, snap_after, werr, sizeof(werr));
+            if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+            _exit(rc & 0xff);
+        }
         if (!error) error = kernel_program_prepare(&self->kernel_files, LINUX_GUEST_MACHINE, &prepared->program);
         if (error) {
             fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));

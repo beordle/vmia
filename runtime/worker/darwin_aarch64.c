@@ -212,6 +212,7 @@ int darwin_worker_main(const WorkerStart *start) {
     if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, guest_engine,
                           restoring && !restoring_wasm))
         return report("cannot initialize guest descriptors");
+    darwin_guest_set_wasm32_runner(wasm32_guest_run);
     if (execution.space.kind == DARWIN_SPACE_SUBPAGES) {
         snapshots = 0;
         darwin_space_randomize(&execution.space, darwin_guest_process()->instance);

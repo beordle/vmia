@@ -14,7 +14,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Vmia } from '../../runtime/embed/js/vmia.mjs';
 
-const [, , nativeVmia, vmiaWasmPath, advDir, realPkgsRoot] = process.argv;
+const [, , nativeVmia, vmiaWasmPath, advDir, realPkgsRoot, alpineAarch64Root] = process.argv;
 if (!nativeVmia || !vmiaWasmPath || !advDir) {
   console.error('usage: node tests/wasm/native_wasm_desktop_interop.mjs NATIVE_VMIA VMIA_WASM ADV_TEST_DIR [REAL_PKGS_ROOT]');
   process.exit(2);
@@ -124,5 +124,17 @@ await testBrowserToDesktop('browser_to_mac_static_dlopen', '/bin/test_snap_dlope
 await testBrowserToDesktop('browser_to_mac_pic_needed', '/bin/test_snap_pic');
 await testDesktopToBrowser('mac_to_browser_static_dlopen', '/bin/test_snap_dlopen');
 await testDesktopToBrowser('mac_to_browser_pic_needed', '/bin/test_snap_pic');
+
+// 4. ELF /bin/sh -> execve("\0asm") + pipe hybrid test on native desktop
+if (alpineAarch64Root && fs.existsSync(path.join(alpineAarch64Root, 'bin', 'busybox'))) {
+  const shOut = runNative([
+    'run', '--sandbox', 'none', '--root', alpineAarch64Root, '/bin/sh', '-c',
+    'set -e; LUA_CPATH=/usr/lib/lua/5.4/?.so lua -e \'local e=require("myext"); print("SH_TO_LUA:" .. e.mul(6,7))\'; sqlite3 :memory: \'SELECT "SH_TO_SQLITE:" || sqlite_version() || ":" || (6*7);\'; test_rtld_next; echo "PIPE_CHECK:" $(lua -e \'print("hello wasm pipe")\' | wc -w)',
+  ]);
+  for (const needle of ['SH_TO_LUA:42', 'SH_TO_SQLITE:3.47.2:42', 'RTLD_NEXT_OK:6,120', 'PIPE_CHECK: 3']) {
+    if (!shOut.includes(needle)) throw new Error(`FAIL elf_sh_execve_wasm missing "${needle}": ${shOut}`);
+  }
+  console.log('PASS native_desktop_elf_sh_execve_wasm_and_pipe');
+}
 
 console.log('ALL DESKTOP <-> BROWSER INTEROP & LIVE MIGRATION TESTS PASSED');
