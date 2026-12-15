@@ -29,6 +29,7 @@ static int rd_u32(Rd *r, uint32_t *out) {
     for (int i = 0; i < 5; ++i) {
         uint8_t b;
         if (rd_u8(r, &b) != 0) return -1;
+        if (i == 4 && (b & 0xf0u) != 0) return -1;
         v |= (uint32_t)(b & 0x7fu) << shift;
         if (!(b & 0x80u)) {
             *out = v;
@@ -45,6 +46,7 @@ static int rd_i32(Rd *r, int32_t *out) {
     uint8_t b = 0;
     for (int i = 0; i < 5; ++i) {
         if (rd_u8(r, &b) != 0) return -1;
+        if (i == 4 && ((b & 0x80u) != 0 || ((b & 0x78u) != 0x00u && (b & 0x78u) != 0x78u))) return -1;
         v |= (uint32_t)(b & 0x7fu) << shift;
         shift += 7;
         if (!(b & 0x80u)) {
@@ -62,6 +64,7 @@ static int rd_i64(Rd *r, int64_t *out) {
     uint8_t b = 0;
     for (int i = 0; i < 10; ++i) {
         if (rd_u8(r, &b) != 0) return -1;
+        if (i == 9 && ((b & 0x80u) != 0 || (b != 0x00u && b != 0x7fu))) return -1;
         v |= (uint64_t)(b & 0x7fu) << shift;
         shift += 7;
         if (!(b & 0x80u)) {
@@ -87,11 +90,11 @@ static int rd_str(Rd *r, char **out) {
 
 static int rd_limits(Rd *r, uint32_t *min_out, uint32_t *max_out, int *has_max) {
     uint8_t flags;
-    if (rd_u8(r, &flags) != 0) return -1;
+    if (rd_u8(r, &flags) != 0 || flags > 1u) return -1;
     if (rd_u32(r, min_out) != 0) return -1;
     *has_max = (flags & 1u) != 0;
     if (*has_max) {
-        if (rd_u32(r, max_out) != 0) return -1;
+        if (rd_u32(r, max_out) != 0 || *min_out > *max_out) return -1;
     } else {
         *max_out = 0;
     }
@@ -214,7 +217,8 @@ int wasm_jit_module_parse(WasmJitModule *mod, const uint8_t *bytes, size_t len) 
                     uint8_t et;
                     uint32_t mn, mx;
                     int hm;
-                    if (rd_u8(&s, &et) != 0 || rd_limits(&s, &mn, &mx, &hm) != 0) goto fail;
+                    if (mod->has_table || rd_u8(&s, &et) != 0 || et != 0x70 || rd_limits(&s, &mn, &mx, &hm) != 0)
+                        goto fail;
                     mod->has_table = 1;
                     mod->table_min = mn;
                     mod->table_max = mx;
@@ -223,7 +227,7 @@ int wasm_jit_module_parse(WasmJitModule *mod, const uint8_t *bytes, size_t len) 
                 case 2: { // memory
                     uint32_t mn, mx;
                     int hm;
-                    if (rd_limits(&s, &mn, &mx, &hm) != 0) goto fail;
+                    if (mod->has_memory || rd_limits(&s, &mn, &mx, &hm) != 0) goto fail;
                     mod->has_memory = 1;
                     mod->mem_min_pages = mn;
                     mod->mem_max_pages = mx;
@@ -274,34 +278,30 @@ int wasm_jit_module_parse(WasmJitModule *mod, const uint8_t *bytes, size_t len) 
 
         case 4: { // table
             uint32_t count;
-            if (rd_u32(&s, &count) != 0) goto fail;
+            if (rd_u32(&s, &count) != 0 || count > 1u || (count == 1u && mod->has_table)) goto fail;
             for (uint32_t i = 0; i < count; ++i) {
                 uint8_t et;
                 uint32_t mn, mx;
                 int hm;
-                if (rd_u8(&s, &et) != 0 || rd_limits(&s, &mn, &mx, &hm) != 0) goto fail;
-                if (i == 0) {
-                    mod->has_table = 1;
-                    mod->table_min = mn;
-                    mod->table_max = mx;
-                }
+                if (rd_u8(&s, &et) != 0 || et != 0x70 || rd_limits(&s, &mn, &mx, &hm) != 0) goto fail;
+                mod->has_table = 1;
+                mod->table_min = mn;
+                mod->table_max = mx;
             }
             break;
         }
 
         case 5: { // memory
             uint32_t count;
-            if (rd_u32(&s, &count) != 0) goto fail;
+            if (rd_u32(&s, &count) != 0 || count > 1u || (count == 1u && mod->has_memory)) goto fail;
             for (uint32_t i = 0; i < count; ++i) {
                 uint32_t mn, mx;
                 int hm;
                 if (rd_limits(&s, &mn, &mx, &hm) != 0) goto fail;
-                if (i == 0) {
-                    mod->has_memory = 1;
-                    mod->mem_min_pages = mn;
-                    mod->mem_max_pages = mx;
-                    mod->has_mem_max = hm;
-                }
+                mod->has_memory = 1;
+                mod->mem_min_pages = mn;
+                mod->mem_max_pages = mx;
+                mod->has_mem_max = hm;
             }
             break;
         }
@@ -342,7 +342,7 @@ int wasm_jit_module_parse(WasmJitModule *mod, const uint8_t *bytes, size_t len) 
 
         case 8: { // start
             uint32_t idx;
-            if (rd_u32(&s, &idx) != 0) goto fail;
+            if (rd_u32(&s, &idx) != 0 || idx > (uint32_t)INT32_MAX) goto fail;
             mod->start_func = (int32_t)idx;
             break;
         }
@@ -428,6 +428,7 @@ int wasm_jit_module_parse(WasmJitModule *mod, const uint8_t *bytes, size_t len) 
         default:
             goto fail;
         }
+        if (sec_id >= 1 && sec_id <= 11 && s.p != s.end) goto fail;
     }
 
     if (mod->func_count > 0 && !mod->funcs) goto fail;

@@ -1394,6 +1394,7 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
     memset(out, 0, sizeof(*out));
     if (!raw_bytes || raw_len < 8) return -1;
     if (raw_bytes[0] != 0x00 || raw_bytes[1] != 0x61 || raw_bytes[2] != 0x73 || raw_bytes[3] != 0x6d) return -1;
+    if (raw_bytes[4] != 0x01 || raw_bytes[5] != 0x00 || raw_bytes[6] != 0x00 || raw_bytes[7] != 0x00) return -1;
 
     int rc = -1;
     Section *sections = NULL;
@@ -1641,6 +1642,7 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
             }
             size_t p = (size_t)(r.p - raw_bytes);
             size_t end = func_bodies[i].body_end - 1;
+            if (p > end || raw_bytes[end] != 0x0b) goto cleanup;
             while (p < end) {
                 Instr st;
                 if (step_instr(raw_bytes, end, p, &st) != 0) goto cleanup;
@@ -1736,6 +1738,11 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
                 buf_free(&code_body);
                 goto cleanup;
             }
+            if (rewritten.len > UINT32_MAX) {
+                buf_free(&rewritten);
+                buf_free(&code_body);
+                goto cleanup;
+            }
             buf_uleb(&code_body, (uint32_t)rewritten.len);
             buf_append(&code_body, rewritten.data, rewritten.len);
             buf_free(&rewritten);
@@ -1743,7 +1750,7 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
         }
     }
 
-    if (code_body.oom) {
+    if (code_body.oom || code_body.len > UINT32_MAX) {
         buf_free(&code_body);
         goto cleanup;
     }

@@ -70,8 +70,9 @@ static int native_wasm_import_dispatch(WasmJitInstance *inst, uint32_t import_id
     uint64_t a4 = ar[5];
     uint64_t a5 = ar[6];
 
-    // Native WASM single-process runner does not yet support OS-level clone/vfork.
-    if (nr == 220) {
+    // Native WASM single-process runner does not support OS-level clone/clone3/execve/ptrace
+    // (task->regs is NULL here, and core/'s vfork/execve expect a native GuestContext).
+    if (nr == 220 || nr == 435 || nr == 221 || nr == 281 || nr == 117) {
         ar[0] = (uint64_t)(int64_t)(-LINUX_ENOSYS);
         return 0;
     }
@@ -223,8 +224,8 @@ int native_wasm_run_task(KernelTask *task, const uint8_t *raw_wasm, size_t raw_l
         }
         ops->free_exec(jit_buf, jit_cap, ops_ctx);
         jit_buf = NULL;
-        if (jit_cap >= (size_t)64u * 1024u * 1024u) break;
-        jit_cap *= 2u;
+        if (jit_cap >= max_jit_cap) break;
+        jit_cap = (jit_cap > max_jit_cap / 2u) ? max_jit_cap : (jit_cap * 2u);
     }
     if (!compiled_ok) {
         set_err(err_buf, err_cap, "native wasm: JIT compilation failed");
