@@ -7517,8 +7517,64 @@ static int darwin_shared_remap(KernelTask *task, const DarwinHost *darwin,
     if (!found) return DARWIN_KERN_INVALID_ADDRESS;
     uint64_t offset = source - from.start.value;
     if (size > from.size - offset || from.offset > UINT64_MAX - offset) return DARWIN_KERN_INVALID_ADDRESS;
-    if (!(from.permissions & GUEST_SHARED) || !(from.permissions & GUEST_READ) || (from.permissions & GUEST_EXEC))
+    if (!(from.permissions & GUEST_READ) || (from.permissions & GUEST_EXEC))
         return DARWIN_KERN_PROTECTION_FAILURE;
+    if (!(from.permissions & GUEST_SHARED)) {
+        Instance *instance = task->process->instance;
+        if (!instance || !darwin->map_shared_object) return DARWIN_KERN_PROTECTION_FAILURE;
+        int64_t handle = -1;
+        if (host_memory_create(size, &handle)) return DARWIN_KERN_NO_SPACE;
+        void *view = host_memory_map(handle, size);
+        int err = view ? host_memory_grow(handle, view, 0, size) : -LINUX_ENOMEM;
+        if (!err && guest_copy_in(memory, source, view, size)) err = -LINUX_EFAULT;
+        if (view) host_memory_unmap(view, size);
+        KernelObjectKey source_obj;
+        KernelObjectId entry_object = {0};
+        if (!err)
+            err = kernel_instance_register_darwin_backing(instance, KERNEL_OBJECT_DARWIN_MEMORY, handle, size,
+                                                          &source_obj, &entry_object);
+        uint64_t tmp_va = 0;
+        int promoted = 0;
+        if (!err) {
+            const MmSource src = {.host_file = handle, .writable = 1, .object = source_obj};
+            int64_t tmp = darwin->map_shared_object(&src, 0, size, mm_linux_prot_from_perms(from.permissions));
+            if (tmp >= 0) {
+                tmp_va = (uint64_t)tmp;
+                held = kernel_lock_widen(task, KSYS_LOCK_MM_WRITE);
+                if (mm_find_region(memory, source, &index)) {
+                    const GuestRegion *cur = guest_region_at(memory, index);
+                    uint64_t cur_off = source - cur->start.value;
+                    if (!(cur->permissions & GUEST_SHARED) && (cur->permissions & GUEST_READ) &&
+                        !(cur->permissions & GUEST_EXEC) && size <= cur->size - cur_off) {
+                        DarwinSharedEntryMapping mapping = {darwin, memory, source, tmp_va, size};
+                        err = mm_replace_shared_object(memory, source, size, cur->permissions, entry_object,
+                                                       darwin_remap_entry_backing, &mapping);
+                        if (!err) promoted = 1;
+                    } else {
+                        err = -LINUX_EAGAIN;
+                    }
+                } else {
+                    err = -LINUX_EFAULT;
+                }
+                kernel_lock_narrow(task, held);
+            } else {
+                err = (int)tmp;
+            }
+        }
+        host_memory_close(handle);
+        if (tmp_va) darwin_mach_unmap(task, tmp_va, size);
+        if (err || !promoted) {
+            if (kernel_object_valid(entry_object)) kernel_object_put(instance->objects, entry_object);
+            return err == -LINUX_EFAULT ? DARWIN_KERN_INVALID_ADDRESS : DARWIN_KERN_NO_SPACE;
+        }
+        held = kernel_lock_widen(task, KSYS_LOCK_MM_READ);
+        found = mm_find_region(memory, source, &index);
+        from = found ? *guest_region_at(memory, index) : (GuestRegion){0};
+        kernel_lock_narrow(task, held);
+        if (!found || !(from.permissions & GUEST_SHARED)) return DARWIN_KERN_INVALID_ADDRESS;
+        offset = source - from.start.value;
+        if (size > from.size - offset || from.offset > UINT64_MAX - offset) return DARWIN_KERN_INVALID_ADDRESS;
+    }
     uint32_t protection = 1u | (from.permissions & GUEST_WRITE ? 2u : 0u);
 
     // Reserve an address through the VMIA allocator, then record the alias with the same object and offset.
@@ -10825,15 +10881,56 @@ static int darwin_vp_client_rpc(KernelTask *task, DarwinPort *port, uint64_t add
     }
     if (port->iokit_object == IO_APPLE_KEYSTORE_CLIENT && method.selector == 7 &&
         method.scalar_count == 1 && !method.input_size && method.output_scalars == 1 && !method.output_size) {
-        if ((int32_t)call->first_scalar < -3) {
-            call->status = DARWIN_IO_RETURN_NOT_FOUND;
+        int32_t handle = (int32_t)call->first_scalar;
+        if (handle != -6 && handle != -3 && handle != 0) {
+            call->status = handle < -3 ? DARWIN_IO_RETURN_NOT_FOUND : DARWIN_IO_RETURN_UNSUPPORTED;
             return darwin_iokit_reply(memory, address, capacity, header, call->status, NULL, 0);
         }
-        if (call->first_scalar != (uint64_t)-3 && call->first_scalar != 0)
-            return darwin_iokit_reply(memory, address, capacity, header, call->status, NULL, 0);
         const struct { uint32_t bytes, scalars; uint64_t state, ool_bytes; } reply = {0, 1, 4, 0};
         call->status = 0;
         return darwin_iokit_reply(memory, address, capacity, header, 0, &reply, sizeof(reply));
+    }
+    if (port->iokit_object == IO_APPLE_KEYSTORE_CLIENT && (method.selector == 17 || method.selector == 35) &&
+        method.scalar_count <= 1 && !method.input_size && !method.output_scalars && method.output_size >= 117) {
+        int32_t handle = method.scalar_count ? (int32_t)call->first_scalar : -3;
+        if (handle != -6 && handle != -3 && handle != 0) {
+            call->status = DARWIN_IO_RETURN_NOT_FOUND;
+            return darwin_iokit_reply(memory, address, capacity, header, call->status, NULL, 0);
+        }
+        // ASN.1 DER SET returned by AppleKeyStore::get_device_state (lock_state=4 unlocked since boot).
+        uint8_t der[117] = {
+            0x31, 0x73,
+            0x30, 0x07, 0x0c, 0x02, 'b', 'h',           0x02, 0x01, (uint8_t)(int8_t)handle,
+            0x30, 0x08, 0x0c, 0x03, 'm', 'u', 'a',      0x02, 0x01, 0x0a,
+            0x30, 0x07, 0x0c, 0x02, 's', 'b',           0x02, 0x01, 0x00,
+            0x30, 0x08, 0x0c, 0x03, 's', 'f', 'a',      0x02, 0x01, 0x00,
+            0x30, 0x08, 0x0c, 0x03, 's', 'g', 's',      0x02, 0x01, 0x00,
+            0x30, 0x08, 0x0c, 0x03, 's', 'l', 's',      0x02, 0x01, 0x00,
+            0x30, 0x08, 0x0c, 0x03, 's', 'm', 's',      0x02, 0x01, 0x00,
+            0x30, 0x09, 0x0c, 0x04, 's', 'r', 'c', 'd', 0x02, 0x01, 0x00,
+            0x30, 0x07, 0x0c, 0x02, 's', 's',           0x02, 0x01, 0x04,
+            0x30, 0x19, 0x0c, 0x05, 'u', 'u', 'u', 'i', 'd',
+            0x04, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        };
+        uint8_t reply[4 + 120 + 4 + 8] = {0};
+        uint32_t out_sz = sizeof(der);
+        memcpy(reply, &out_sz, sizeof(out_sz));
+        memcpy(reply + 4, der, sizeof(der));
+        call->status = 0;
+        return darwin_iokit_reply(memory, address, capacity, header, 0, reply, sizeof(reply));
+    }
+    if (port->iokit_object == IO_APPLE_KEYSTORE_CLIENT && method.selector == 30 &&
+        method.scalar_count == 3 && !method.input_size && !method.output_scalars && !method.output_size) {
+        uint64_t s[3] = {0};
+        memcpy(s, method.scalars, sizeof(s));
+        int32_t handle = (int32_t)s[0];
+        if ((handle != -3 && handle != 0) || !s[1] || !s[2]) {
+            call->status = DARWIN_IO_RETURN_BAD_ARGUMENT;
+            return darwin_iokit_reply(memory, address, capacity, header, call->status, NULL, 0);
+        }
+        const uint32_t empty[4] = {0};
+        call->status = 0;
+        return darwin_iokit_reply(memory, address, capacity, header, 0, empty, sizeof(empty));
     }
     if (port->iokit_object == IO_APPLE_CREDENTIAL_MANAGER_CLIENT && method.selector == 0 &&
         !method.scalar_count && method.input_size == 9 && !method.output_scalars && method.output_size >= 1 &&
@@ -13584,7 +13681,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
            MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, HW_PRODUCT, HW_TARGET, HW_TARGETTYPE,
            HW_CPUTYPE, HW_CPUSUBTYPE, HW_CPUFAMILY, HW_OPTIONAL_ARM64, HW_CPU64BIT_CAPABLE,
            SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
-           PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT };
+           PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT, WILLSHUTDOWN };
     static const int guest_mibs[][2] = {
         [OSTYPE] = {1, 1},   // CTL_KERN, KERN_OSTYPE
         [VERSION] = {1, 4},  // CTL_KERN, KERN_VERSION
@@ -13601,6 +13698,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [PRNG_SCHED_RESEED] = {1, 0x10005}, // VMIA's number for kern.prng.scheduled_reseed_count
         [PRNG_SCHED_MAX_SAMPLES] = {1, 0x10006}, // VMIA's number for kern.prng.scheduled_reseed_max_sample_count
         [HV_VMM_PRESENT] = {1, 0x10007}, // VMIA's number for kern.hv_vmm_present
+        [WILLSHUTDOWN] = {1, 0x10008},   // VMIA's number for kern.willshutdown
         [NETBOOT] = {1, 40},  // CTL_KERN, KERN_NETBOOT
         [MEMPATH] = {6, 0x10000}, // VMIA's number for the dynamically assigned hw.mempath
         [MEMSIZE] = {6, 24},  // CTL_HW, HW_MEMSIZE
@@ -13644,6 +13742,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [PRNG_SCHED_RESEED] = "kern.prng.scheduled_reseed_count",
         [PRNG_SCHED_MAX_SAMPLES] = "kern.prng.scheduled_reseed_max_sample_count",
         [HV_VMM_PRESENT] = "kern.hv_vmm_present",
+        [WILLSHUTDOWN] = "kern.willshutdown",
     };
     int mib[DARWIN_CTL_MAXNAME];
     size_t count = (size_t)args[1];
@@ -13771,13 +13870,13 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
             memcpy(output, &page_size, length);
         } else if (i == PAGE_SIZE_COMPAT || i == MAXPROC || i == HOSTID || i == WQ_MAX_THREADS || i == NETBOOT ||
                    i == PRNG_RESEED || i == PRNG_SCHED_RESEED || i == PRNG_SCHED_MAX_SAMPLES ||
-                   i == HV_VMM_PRESENT || i == HW_CPUTYPE || i == HW_CPUSUBTYPE || i == HW_CPUFAMILY ||
+                   i == HV_VMM_PRESENT || i == WILLSHUTDOWN || i == HW_CPUTYPE || i == HW_CPUSUBTYPE || i == HW_CPUFAMILY ||
                    i == HW_OPTIONAL_ARM64 || i == HW_CPU64BIT_CAPABLE) {
             int value = i == PAGE_SIZE_COMPAT ? (int)memory->page_size :
                 i == MAXPROC ? KERNEL_PID_SLOTS :
                 i == WQ_MAX_THREADS ? 512 :
                 (i == PRNG_RESEED || i == PRNG_SCHED_RESEED || i == HW_OPTIONAL_ARM64 || i == HW_CPU64BIT_CAPABLE) ? 1 :
-                (i == HV_VMM_PRESENT || i == HOSTID) ? 0 :
+                (i == HV_VMM_PRESENT || i == WILLSHUTDOWN || i == HOSTID) ? 0 :
                 i == HW_CPUTYPE ? 0x0100000c :
                 i == HW_CPUSUBTYPE ? 2 :
                 i == HW_CPUFAMILY ? 0x1b588bb3 :
