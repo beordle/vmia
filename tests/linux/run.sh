@@ -100,6 +100,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/sparse.c" -o "$out/sparse"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Clocks, sleeps, getrandom, pipe2, timerfd and sched_yield, which core answers on every host.
@@ -182,6 +183,12 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_fdset_words.c" -o "$out/select_fdset_words"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_timeval.c" -o "$out/select_timeval"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/madvise_discard.c" -o "$out/madvise_discard"
+# Cross-architecture AArch64 guest + multi-segment PIC .so fixtures for Path B2 IR-JIT on x86-64 Linux.
+"$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie -pthread "$here/cross_aarch64.c" -o "$out/cross_aarch64"
+"$zig" cc -target aarch64-linux-musl -O2 -shared -fPIC -nostdlib -DDSO_SEED=0x1111222233334444ULL -DDSO_PAD=16384 \
+    -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_alpha.so"
+"$zig" cc -target aarch64-linux-musl -O2 -shared -fPIC -nostdlib -DDSO_SEED=0x5555666677778888ULL -DDSO_PAD=32768 \
+    -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_beta.so"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
@@ -1188,6 +1195,15 @@ if selected shadow-rw-whole && ! cmp -s "$out/shadow-rw-whole-native.out" "$out/
     printf 'shadow-rw-whole: FAILED (output differs from the host kernel'"'"'s)\n'
     diff "$out/shadow-rw-whole-native.out" "$out/shadow-rw-whole.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-rw-whole-output"
+fi
+# Files of terabytes that hold a few bytes, in tmpfs (tests/linux/sparse.c): they cost what they
+# hold, and what a shrink took reads as zero again, against the host kernel's answer.
+expect shadow-sparse-native 0 "$out/sparse"
+expect shadow-sparse 0 $run --root / "$out/sparse"
+if selected shadow-sparse && ! cmp -s "$out/shadow-sparse-native.out" "$out/shadow-sparse.out"; then
+    printf 'shadow-sparse: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-sparse-native.out" "$out/shadow-sparse.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-sparse-output"
 fi
 # copy_file_range, sendfile and posix_fadvise (tests/linux/copy.c) as the host kernel answers them,
 # on a host directory (whose files the host copies between) and on the instance's /tmp (tmpfs).
@@ -2541,6 +2557,8 @@ expect serial-guest-name 125 $run --root / --serial /dev/null /dev/ttyS0 /bin/tr
 expect_line serial-guest-name stderr 'vmia: --serial /dev/null /dev/ttyS0: the guest.s port is /dev/ttyUSBn or /dev/ttyACMn'
 expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
+expect irjit-aarch64-closure 0 $run --root / "$out/cross_aarch64" "$out"
+expect_line irjit-aarch64-closure stdout 'AARCH64_ON_X86_64_LINUX_OK'
 
 flaky_done
 if [ -n "$failed" ]; then

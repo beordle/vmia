@@ -3608,8 +3608,10 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, RestoreState 
             }
             if (codec == SNAPSHOT_LAZY_CODEC_RAW) {
                 if (stored_len != raw_len) { error = -LINUX_EINVAL; break; }
-                snapshot_get_bytes(in, view + offset, raw_len);
-                if (in->error) error = in->error;
+                // What the section holds, or nothing: a short run writes no zeros for what is not there.
+                const void *raw = snapshot_get_view(in, raw_len);
+                if (in->error) { error = in->error; break; }
+                memcpy(view + offset, raw, raw_len);
             } else if (codec == SNAPSHOT_LAZY_CODEC_LZ4) {
                 const void *comp = snapshot_get_view(in, stored_len);
                 if (in->error) { error = in->error; break; }

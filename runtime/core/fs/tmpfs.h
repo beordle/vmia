@@ -97,6 +97,8 @@ typedef struct {
     uint8_t ashmem;          // ashmem protection mask, plus bit 3 when this node is ashmem
     uint8_t shm_allocated;   // a Darwin shared memory object has been sized, even if its size is zero
     uint8_t sysv;            // a System V shared memory segment's (a memfd too; its label "SYSV%08x")
+    uint8_t mapped;          // it has been mapped: its object holds what it grows by (tmpfs.c, resize)
+    uint8_t holes;           // its object may not hold some page below its size: ask the host (tmpfs.c, run_at)
     KernelObjectId mapping;  // a memfd's shared memory object
     uint64_t ino;            // unique in the store, never reused
     int64_t next_cookie;     // a directory's next getdents position
@@ -104,7 +106,10 @@ typedef struct {
     uint64_t size;           // a regular file's length, a symbolic link's target's
     uint64_t object;         // the key of its memory object, 0 while it has none
     uint64_t capacity;       // what the object can hold (host_memory_capacity)
-    uint64_t allocated;      // what the object holds, at least `size`
+    // What its object holds is a set of pages the host keeps (host_memory_extent), not a number
+    // here: these two only bound it and count it.
+    uint64_t reach;          // what tmpfs grew the object over: it holds nothing past its last page
+    uint64_t charged;        // the bytes its mount counts for it (statfs, size=): the pages tmpfs held
 } KernelTmpNodeRecord;
 
 // A name in a directory (Linux's dentry). Free when `dir` is 0.
@@ -300,6 +305,17 @@ typedef int64_t (*KernelTmpfsMap)(void *context, const uint64_t args[6], const s
 int64_t kernel_tmpfs_object_map(const GuestFdResource *resource, const uint64_t args[6],
                                KernelTmpfsMap map, void *context);
 void kernel_tmpfs_note_mapping(KernelTmpFs *fs, uint64_t ino, KernelObjectId mapping);
+// A guest's access `access` (GUEST_READ, GUEST_WRITE or GUEST_EXEC) at `address` of `memory`
+// faulted on a page that the host only reserves, where the host holds a page of a tmpfs file's
+// object once a shared mapping of it is touched (Windows; core/host_memory.h, host_memory_capacity_committed):
+// the page is held from now on, the mount charged for it, as Linux's shmem_fault allocates it. 1
+// when it is held and the host gives the guest's page the region's access; 0 when `address` is in no
+// mapping of a tmpfs file that allows `access` (the fault is the guest's own: SIGSEGV); a negative
+// Linux errno when the access is SIGBUS: at or past the end of the file rounded up to a page
+// (-LINUX_EFAULT), the mount full (-LINUX_ENOSPC), the host out of memory. The caller holds the
+// address space (its read side), and no tmpfs lock: tmpfs touches no guest memory under it.
+int kernel_tmpfs_touch(struct Instance *instance, const struct GuestMemory *memory, uint64_t address,
+                       unsigned access);
 
 // ---- Snapshots ------------------------------------------------------------------------------------
 //
