@@ -643,6 +643,8 @@ fs.writeFileSync(path.join(srcDir, 'test_rt4.c'), `
 #include <sys/resource.h>
 #include <sys/times.h>
 #include <sys/sysinfo.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 
 static volatile sig_atomic_t g_ticks = 0;
@@ -797,6 +799,94 @@ int main(int argc, char **argv) {
         }
         printf("SIGSETJMP_ONCE_OK:%d,%d\\n", r, idx);
         return (r == 33 && idx == 1) ? 0 : 3;
+    }
+
+    if (strcmp(argv[1], "scm_rights") == 0) {
+        int sv[2], pfd[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 1;
+        if (pipe(pfd) != 0) return 2;
+        if (write(pfd[1], "FD_PASS_OK", 10) != 10) return 3;
+        close(pfd[1]);
+        char byte = 'X';
+        struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+        union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } cu;
+        memset(&cu, 0, sizeof(cu));
+        struct msghdr smsg = {0};
+        smsg.msg_iov = &iov; smsg.msg_iovlen = 1;
+        smsg.msg_control = cu.buf; smsg.msg_controllen = sizeof(cu.buf);
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&smsg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cmsg), &pfd[0], sizeof(int));
+        if (sendmsg(sv[0], &smsg, 0) != 1) return 4;
+        close(pfd[0]);
+        char rbyte = 0;
+        struct iovec riov = { .iov_base = &rbyte, .iov_len = 1 };
+        union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } rcu;
+        memset(&rcu, 0, sizeof(rcu));
+        struct msghdr rmsg = {0};
+        rmsg.msg_iov = &riov; rmsg.msg_iovlen = 1;
+        rmsg.msg_control = rcu.buf; rmsg.msg_controllen = sizeof(rcu.buf);
+        if (recvmsg(sv[1], &rmsg, 0) != 1 || rbyte != 'X') return 5;
+        struct cmsghdr *rc = CMSG_FIRSTHDR(&rmsg);
+        if (!rc || rc->cmsg_level != SOL_SOCKET || rc->cmsg_type != SCM_RIGHTS) return 6;
+        int got_fd = -1;
+        memcpy(&got_fd, CMSG_DATA(rc), sizeof(int));
+        if (got_fd < 0) return 7;
+        char msg[16] = {0};
+        if (read(got_fd, msg, 10) != 10) return 8;
+        close(got_fd); close(sv[0]); close(sv[1]);
+        printf("SCM_RIGHTS_OK:%s\\n", msg);
+        return (strcmp(msg, "FD_PASS_OK") == 0) ? 0 : 9;
+    }
+
+    if (strcmp(argv[1], "waitid_siginfo") == 0) {
+        pid_t pid = fork();
+        if (pid < 0) return 1;
+        if (pid == 0) _exit(53);
+        siginfo_t si = {0};
+        if (waitid(P_PID, (id_t)pid, &si, WEXITED) != 0) return 2;
+        printf("WAITID_OK:%d,%d,%d\\n", si.si_signo, (int)si.si_pid, si.si_status);
+        return (si.si_signo == SIGCHLD && si.si_pid == pid && si.si_status == 53) ? 0 : 3;
+    }
+
+    if (strcmp(argv[1], "preadv_lseek") == 0) {
+        int fd = open("/tmp/rt4_pv.bin", O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) return 1;
+        struct iovec wv[2] = { { "HELLO_", 6 }, { "WORLD!", 6 } };
+        if (pwritev(fd, wv, 2, 16) != 12) return 2;
+        char a[7] = {0}, b[7] = {0};
+        struct iovec rv[2] = { { a, 6 }, { b, 6 } };
+        if (preadv(fd, rv, 2, 16) != 12) return 3;
+        off_t pos = lseek(fd, 16, SEEK_SET);
+        close(fd);
+        unlink("/tmp/rt4_pv.bin");
+        printf("PREADV_OK:%s%s,%lld\\n", a, b, (long long)pos);
+        return (strcmp(a, "HELLO_") == 0 && strcmp(b, "WORLD!") == 0 && pos == 16) ? 0 : 4;
+    }
+
+    if (strcmp(argv[1], "sock_trunc") == 0) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) return 1;
+        struct timeval tv_in;
+        memset(&tv_in, 0xaa, sizeof(tv_in)); // poison padding
+        tv_in.tv_sec = 0; tv_in.tv_usec = 50000;
+        if (setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv_in, sizeof(tv_in)) != 0) return 2;
+        struct { struct timeval tv; unsigned long canary; } tbox;
+        tbox.canary = 0xfeedfaceUL;
+        socklen_t tlen = sizeof(tbox.tv);
+        if (getsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tbox.tv, &tlen) != 0) return 3;
+        if (tbox.canary != 0xfeedfaceUL || tbox.tv.tv_usec != 50000) return 4;
+        // Truncated getsockname must NOT overwrite canary past caller buffer!
+        struct { char small[2]; unsigned long canary; } sbox;
+        sbox.canary = 0xdeadc0deUL;
+        socklen_t slen = sizeof(sbox.small);
+        if (getsockname(sv[0], (struct sockaddr *)sbox.small, &slen) != 0) return 5;
+        if (sbox.canary != 0xdeadc0deUL) return 6;
+        close(sv[0]); close(sv[1]);
+        printf("SOCK_TRUNC_OK:%ld\\n", (long)tbox.tv.tv_usec);
+        return 0;
     }
 
     return 98;
@@ -1000,7 +1090,7 @@ await runCheck('nested_longjmp', '/bin/test_rt3', ['nested_longjmp'], 0, 'NESTED
 }
 await runCheck('spill_sjlj', '/bin/test_rt3', ['spill_sjlj'], 0, 'SPILL_SJLJ_OK:96');
 
-// Runs 21..27: Round-4 (5-agent audit) regressions
+// Runs 21..31: Round-4 & Round-5 (10-agent audit) regressions
 await runCheck('abi_canaries', '/bin/test_rt4', ['abi_canaries'], 0, 'ABI_CANARIES_OK:');
 await runCheck('multi_sig_lifo', '/bin/test_rt4', ['multi_sig_lifo'], 0, 'MULTI_SIG_LIFO_OK:2,2');
 await runCheck('sigtimedwait', '/bin/test_rt4', ['sigtimedwait'], 0, 'SIGTIMEDWAIT_OK:10,1,-1,11');
@@ -1008,5 +1098,9 @@ await runCheck('periodic_alrm', '/bin/test_rt4', ['periodic_alrm'], 0, 'PERIODIC
 await runCheck('dfl_sigpipe', '/bin/test_rt4', ['dfl_sigpipe'], 0, 'DFL_SIGPIPE:1,13');
 await runCheck('pgrp_kill', '/bin/test_rt4', ['pgrp_kill'], 0, 'PGRP_KILL:1,0');
 await runCheck('sigsetjmp_once', '/bin/test_rt4', ['sigsetjmp_once'], 0, 'SIGSETJMP_ONCE_OK:33,1');
+await runCheck('scm_rights', '/bin/test_rt4', ['scm_rights'], 0, 'SCM_RIGHTS_OK:FD_PASS_OK');
+await runCheck('waitid_siginfo', '/bin/test_rt4', ['waitid_siginfo'], 0, 'WAITID_OK:17,');
+await runCheck('preadv_lseek', '/bin/test_rt4', ['preadv_lseek'], 0, 'PREADV_OK:HELLO_WORLD!,16');
+await runCheck('sock_trunc', '/bin/test_rt4', ['sock_trunc'], 0, 'SOCK_TRUNC_OK:50000');
 
-console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (27 cases locked) ok');
+console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (31 cases locked) ok');

@@ -166,9 +166,18 @@ function stepInstr(buf, pos) {
       }
       break;
     }
+    case 0xd0: { [, pos] = readSleb(buf, pos); break; } // ref.null heaptype
+    case 0xd1: break; // ref.is_null
+    case 0xd2: { [, pos] = readUleb(buf, pos); break; } // ref.func funcidx
+    case 0xfe: { // atomics prefix
+      [imm0, pos] = readUleb(buf, pos);
+      if (imm0 === 0x03) pos++; // atomic.fence 0x00
+      else { [, pos] = readUleb(buf, pos); [, pos] = readUleb(buf, pos); }
+      break;
+    }
     case 0xfd: {
       [imm0, pos] = readUleb(buf, pos);
-      if (imm0 <= 11 || (imm0 >= 84 && imm0 <= 91)) {
+      if (imm0 <= 11 || (imm0 >= 84 && imm0 <= 93)) {
         [, pos] = readUleb(buf, pos); [, pos] = readUleb(buf, pos);
         if (imm0 >= 84 && imm0 <= 91) pos++;
       } else if (imm0 === 12 || imm0 === 13) pos += 16;
@@ -215,6 +224,20 @@ function applyStackEffect(op, imm0, valStack, localTypes, globalTypes, allFuncTy
     case 0x22: break; // local.tee
     case 0x23: push(globalTypes[imm0]); break; // global.get
     case 0x24: pop(1); break; // global.set
+    case 0x25: pop(1); push(0x70); break; // table.get
+    case 0x26: pop(2); break; // table.set
+    case 0xd0: case 0xd2: push(0x70); break; // ref.null / ref.func
+    case 0xd1: pop(1); push(VALTYPE_I32); break; // ref.is_null
+    case 0xfe: { // atomics
+      if (imm0 === 0x00) { pop(2); push(VALTYPE_I32); } // memory.atomic.notify
+      else if (imm0 === 0x01 || imm0 === 0x02) { pop(3); push(VALTYPE_I32); } // memory.atomic.wait32/64
+      else if (imm0 === 0x03) { /* atomic.fence */ }
+      else if (imm0 >= 0x10 && imm0 <= 0x16) { pop(1); push((imm0 === 0x11 || imm0 >= 0x14) ? VALTYPE_I64 : VALTYPE_I32); }
+      else if (imm0 >= 0x17 && imm0 <= 0x1d) { pop(2); }
+      else if (imm0 >= 0x1e && imm0 <= 0x47) { pop(2); push(((imm0 - 0x1e) % 7 === 1 || (imm0 - 0x1e) % 7 >= 4) ? VALTYPE_I64 : VALTYPE_I32); }
+      else if (imm0 >= 0x48 && imm0 <= 0x4e) { pop(3); push((imm0 === 0x49 || imm0 >= 0x4c) ? VALTYPE_I64 : VALTYPE_I32); }
+      break;
+    }
     case 0x28: case 0x2c: case 0x2d: case 0x2e: case 0x2f: pop(1); push(VALTYPE_I32); break;
     case 0x29: case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: pop(1); push(VALTYPE_I64); break;
     case 0x2a: pop(1); push(VALTYPE_F32); break;
@@ -262,7 +285,9 @@ function applyStackEffect(op, imm0, valStack, localTypes, globalTypes, allFuncTy
     case 0xfc:
       if (imm0 <= 3) { pop(1); push(VALTYPE_I32); }
       else if (imm0 <= 7) { pop(1); push(VALTYPE_I64); }
-      else if (imm0 === 8 || imm0 === 10 || imm0 === 11) { pop(3); }
+      else if (imm0 === 8 || imm0 === 10 || imm0 === 11 || imm0 === 12 || imm0 === 14 || imm0 === 17) { pop(3); }
+      else if (imm0 === 15) { pop(2); push(VALTYPE_I32); }
+      else if (imm0 === 16) { push(VALTYPE_I32); }
       break;
   }
   return 'ok';
@@ -379,6 +404,11 @@ function rewriteFunctionBody(
       unreachable = sf.outerUnreachable;
     } else {
       if (ins.siteId) {
+        if (unreachable) {
+          // Unreachable calls can never execute or suspend; do not instrument them or break polymorphic stack!
+          ins.siteId = 0;
+          ins.unreachable = true;
+        } else {
         for (const b of blockStack) {
           if (b.inCatch) unsafeBlockStack = true;
           else if (b.inElse) b.elseSet.add(ins.siteId);
@@ -387,8 +417,8 @@ function rewriteFunctionBody(
         const isIndirect = ins.op === 0x11;
         const ft = isIndirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
         const callArgTypes = isIndirect ? [...ft.params, VALTYPE_I32] : ft.params;
-        const spillCount = unreachable ? 0 : Math.max(0, valStack.length - callArgTypes.length);
-        ins.spillTypes = unreachable ? [] : valStack.slice(0, spillCount);
+        const spillCount = Math.max(0, valStack.length - callArgTypes.length);
+        ins.spillTypes = valStack.slice(0, spillCount);
         // Count max spill & arg locals needed per type
         let si32 = 0, si64 = 0, sf32 = 0, sf64 = 0;
         for (const t of ins.spillTypes) {
@@ -410,6 +440,7 @@ function rewriteFunctionBody(
           if (ai64 > maxArgI64) maxArgI64 = ai64;
           if (af32 > maxArgF32) maxArgF32 = af32;
           if (af64 > maxArgF64) maxArgF64 = af64;
+        }
         }
       }
       if (!unreachable) {

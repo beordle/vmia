@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/time.h>
+#include <stdlib.h>
 #include <sys/statfs.h>
 #include <sys/times.h>
 #include <sys/sysinfo.h>
@@ -73,14 +74,23 @@ enum {
     VNR_WRITEV = 66,
     VNR_PREAD64 = 67,
     VNR_PWRITE64 = 68,
+    VNR_PREADV = 69,
+    VNR_PWRITEV = 70,
     VNR_PSELECT6 = 72,
     VNR_PPOLL = 73,
+    VNR_TIMERFD_SETTIME = 86,
+    VNR_TIMERFD_GETTIME = 87,
     VNR_UTIMENSAT = 88,
+    VNR_WAITID = 95,
     VNR_SET_TID_ADDRESS = 96,
     VNR_FUTEX = 98,
     VNR_NANOSLEEP = 101,
     VNR_GETITIMER = 102,
     VNR_SETITIMER = 103,
+    VNR_TIMER_CREATE = 107,
+    VNR_TIMER_GETTIME = 108,
+    VNR_TIMER_SETTIME = 110,
+    VNR_CLOCK_SETTIME = 112,
     VNR_CLOCK_GETTIME = 113,
     VNR_CLOCK_GETRES = 114,
     VNR_CLOCK_NANOSLEEP = 115,
@@ -88,10 +98,13 @@ enum {
     VNR_RT_SIGACTION = 134,
     VNR_RT_SIGPROCMASK = 135,
     VNR_RT_SIGTIMEDWAIT = 137,
+    VNR_RT_SIGQUEUEINFO = 138,
     VNR_TIMES = 153,
     VNR_GETRUSAGE = 165,
     VNR_GETPID = 172,
     VNR_SYSINFO = 179,
+    VNR_SETSOCKOPT = 208,
+    VNR_GETSOCKOPT = 209,
     VNR_SENDMSG = 211,
     VNR_RECVMSG = 212,
     VNR_BRK = 214,
@@ -102,14 +115,22 @@ enum {
     VNR_FADVISE64 = 223,
     VNR_MPROTECT = 226,
     VNR_MADVISE = 233,
+    VNR_RT_TGSIGQUEUEINFO = 240,
     VNR_WAIT4 = 260,
+    VNR_PREADV2 = 286,
+    VNR_PWRITEV2 = 287,
+    VNR_EPOLL_PWAIT2 = 441,
     VNR_VMIA_DLOPEN = 0x564d0001,
     VNR_VMIA_DLSYM = 0x564d0002,
     VNR_VMIA_DLCLOSE = 0x564d0003,
 };
 
 static inline int64_t vmia_arg(long x) {
-    return (x < 0 && x > -4096) ? (int64_t)x : (int64_t)(uint32_t)x;
+    if (x < 0) {
+        uint64_t mem_bytes = (uint64_t)__builtin_wasm_memory_size(0) << 16;
+        if ((uint64_t)(uint32_t)x >= mem_bytes) return (int64_t)x;
+    }
+    return (int64_t)(uint32_t)x;
 }
 
 static inline int64_t vmia_ll(long lo, long hi) {
@@ -125,6 +146,7 @@ typedef struct {
 } vmia_shm_t;
 
 static vmia_shm_t g_shm[32];
+static uintptr_t g_brk_start = 0;
 static uintptr_t g_brk_cur = 0;
 static uintptr_t g_brk_end = 0;
 
@@ -141,10 +163,11 @@ static long vmia_sys_brk(uintptr_t req) {
     if (!g_brk_cur) {
         long prev = __builtin_wasm_memory_grow(0, 4);
         if (prev < 0) return -ENOMEM;
-        g_brk_cur = (uintptr_t)prev << 16;
+        g_brk_start = (uintptr_t)prev << 16;
+        g_brk_cur = g_brk_start;
         g_brk_end = g_brk_cur + (4u << 16);
     }
-    if (req == 0 || req <= g_brk_cur) return (long)g_brk_cur;
+    if (req == 0 || req < g_brk_start) return (long)g_brk_cur;
     if (req <= g_brk_end) {
         g_brk_cur = req;
         return (long)g_brk_cur;
@@ -154,7 +177,9 @@ static long vmia_sys_brk(uintptr_t req) {
         /* External memory.grow() happened (e.g. dlopen/mmap); cannot extend brk contiguously. */
         return (long)g_brk_cur;
     }
-    size_t extra = ((req - g_brk_end) + 65535u) >> 16;
+    uint64_t delta = (uint64_t)req - (uint64_t)g_brk_end;
+    if (delta > 0x7fff0000ULL) return (long)g_brk_cur;
+    size_t extra = (size_t)((delta + 65535ULL) >> 16);
     if (extra < 4) extra = 4;
     long prev = __builtin_wasm_memory_grow(0, extra);
     if (prev < 0) return (long)g_brk_cur;
@@ -167,6 +192,7 @@ static long vmia_sys_brk(uintptr_t req) {
 
 static long vmia_sys_mmap(size_t length, int flags, int fd, int64_t offset) {
     if (length == 0) return -EINVAL;
+    if (length > 0x7fff0000u) return -ENOMEM;
     size_t pages = (length + 65535u) >> 16;
     long prev = __builtin_wasm_memory_grow(0, pages);
     if (prev < 0) return -ENOMEM;
@@ -188,7 +214,7 @@ static long vmia_sys_mmap(size_t length, int flags, int fd, int64_t offset) {
             if (!g_shm[i].addr) {
                 g_shm[i].addr = buf;
                 g_shm[i].len = length;
-                g_shm[i].fd = (int)vmia_syscall(23 /* NR_DUP */, fd, 0, 0, 0, 0, 0);
+                g_shm[i].fd = (int)vmia_syscall(25 /* NR_FCNTL */, fd, 1030 /* F_DUPFD_CLOEXEC */, 0, 0, 0, 0);
                 g_shm[i].offset = offset;
                 break;
             }
@@ -197,7 +223,8 @@ static long vmia_sys_mmap(size_t length, int flags, int fd, int64_t offset) {
     return (long)(uintptr_t)buf;
 }
 
-static long vmia_sys_munmap(void *addr) {
+static long vmia_sys_munmap(void *addr, size_t length) {
+    if (length == 0 || ((uintptr_t)addr & 4095u) != 0) return -EINVAL;
     if (!addr) return 0;
     for (size_t i = 0; i < 32; ++i) {
         if (g_shm[i].addr == addr) {
@@ -270,29 +297,103 @@ static long vmia_sys_msghdr(long nr, int fd, struct msghdr *msg, int flags) {
     if (!msg) return -EFAULT;
     if (nr == VNR_SENDMSG) vmia_flush_shm();
     int n = (int)msg->msg_iovlen;
-    if (n < 0 || n > 16) return -EINVAL;
-    vmia_iov64_t iov64[16];
+    if (n < 0 || n > 1024) return -EINVAL;
+    if (n > 0 && !msg->msg_iov) return -EFAULT;
+    vmia_iov64_t iov64_stk[64];
+    vmia_iov64_t *iov64 = (n <= 64) ? iov64_stk : (vmia_iov64_t *)malloc((size_t)n * sizeof(vmia_iov64_t));
+    if (!iov64) return -ENOMEM;
     for (int i = 0; i < n; ++i) {
         iov64[i].iov_base = (uint64_t)(uintptr_t)msg->msg_iov[i].iov_base;
         iov64[i].iov_len = (uint64_t)msg->msg_iov[i].iov_len;
     }
+
+    /* Translate 32-bit cmsghdr (12B header, 4B align) <-> 64-bit cmsghdr (16B header, 8B align). */
+    unsigned char kctrl_stk[512];
+    unsigned char *kctrl = NULL;
+    size_t kctrl_len = 0;
+    if (msg->msg_control && msg->msg_controllen > 0) {
+        if (nr == VNR_SENDMSG) {
+            size_t cap = msg->msg_controllen * 2 + 64;
+            kctrl = (cap <= sizeof(kctrl_stk)) ? kctrl_stk : (unsigned char *)malloc(cap);
+            if (!kctrl) { if (iov64 != iov64_stk) free(iov64); return -ENOMEM; }
+            const unsigned char *src = (const unsigned char *)msg->msg_control;
+            size_t src_len = msg->msg_controllen, soff = 0, doff = 0;
+            while (soff + 12 <= src_len) {
+                uint32_t clen32; int32_t lvl, typ;
+                memcpy(&clen32, src + soff, 4);
+                memcpy(&lvl, src + soff + 4, 4);
+                memcpy(&typ, src + soff + 8, 4);
+                if (clen32 < 12 || clen32 > src_len - soff) break;
+                size_t data_len = clen32 - 12;
+                uint64_t clen64 = 16ULL + (uint64_t)data_len;
+                size_t step64 = (size_t)((clen64 + 7ULL) & ~7ULL);
+                if (doff + step64 > cap) break;
+                memset(kctrl + doff, 0, step64);
+                memcpy(kctrl + doff, &clen64, 8);
+                memcpy(kctrl + doff + 8, &lvl, 4);
+                memcpy(kctrl + doff + 12, &typ, 4);
+                if (data_len) memcpy(kctrl + doff + 16, src + soff + 12, data_len);
+                doff += step64;
+                soff += (clen32 + 3u) & ~3u;
+            }
+            kctrl_len = doff;
+        } else {
+            kctrl_len = msg->msg_controllen * 2 + 64;
+            kctrl = (kctrl_len <= sizeof(kctrl_stk)) ? kctrl_stk : (unsigned char *)malloc(kctrl_len);
+            if (!kctrl) { if (iov64 != iov64_stk) free(iov64); return -ENOMEM; }
+            memset(kctrl, 0, kctrl_len);
+        }
+    }
+
     vmia_msghdr64_t mh64 = {
         .msg_name = (uint64_t)(uintptr_t)msg->msg_name,
         .msg_namelen = msg->msg_namelen,
         ._pad0 = 0,
         .msg_iov = (uint64_t)(uintptr_t)iov64,
         .msg_iovlen = (uint64_t)n,
-        .msg_control = (uint64_t)(uintptr_t)msg->msg_control,
-        .msg_controllen = (uint64_t)msg->msg_controllen,
+        .msg_control = (uint64_t)(uintptr_t)kctrl,
+        .msg_controllen = (uint64_t)kctrl_len,
         .msg_flags = (nr == VNR_SENDMSG) ? msg->msg_flags : 0,
         ._pad1 = 0,
     };
     int64_t r = vmia_syscall(nr, fd, (int64_t)(uintptr_t)&mh64, flags, 0, 0, 0);
     if (r >= 0 && nr == VNR_RECVMSG) {
         msg->msg_namelen = mh64.msg_namelen;
-        msg->msg_controllen = (socklen_t)mh64.msg_controllen;
         msg->msg_flags = mh64.msg_flags;
+        if (kctrl && msg->msg_control) {
+            unsigned char *dst = (unsigned char *)msg->msg_control;
+            size_t dst_cap = msg->msg_controllen, doff = 0, soff = 0;
+            size_t got_ctrl = (size_t)mh64.msg_controllen;
+            if (got_ctrl > kctrl_len) got_ctrl = kctrl_len;
+            while (soff + 16 <= got_ctrl) {
+                uint64_t clen64; int32_t lvl, typ;
+                memcpy(&clen64, kctrl + soff, 8);
+                memcpy(&lvl, kctrl + soff + 8, 4);
+                memcpy(&typ, kctrl + soff + 12, 4);
+                if (clen64 < 16 || clen64 > got_ctrl - soff) break;
+                size_t data_len = (size_t)(clen64 - 16);
+                uint32_t clen32 = 12u + (uint32_t)data_len;
+                size_t step32 = (clen32 + 3u) & ~3u;
+                if (doff + clen32 > dst_cap) {
+                    msg->msg_flags |= MSG_CTRUNC;
+                    break;
+                }
+                size_t clear_len = (doff + step32 <= dst_cap) ? step32 : (dst_cap - doff);
+                memset(dst + doff, 0, clear_len);
+                memcpy(dst + doff, &clen32, 4);
+                memcpy(dst + doff + 4, &lvl, 4);
+                memcpy(dst + doff + 8, &typ, 4);
+                if (data_len) memcpy(dst + doff + 12, kctrl + soff + 16, data_len);
+                doff += (doff + step32 <= dst_cap) ? step32 : clen32;
+                soff += (size_t)((clen64 + 7ULL) & ~7ULL);
+            }
+            msg->msg_controllen = (socklen_t)doff;
+        } else {
+            msg->msg_controllen = 0;
+        }
     }
+    if (kctrl && kctrl != kctrl_stk) free(kctrl);
+    if (iov64 != iov64_stk) free(iov64);
     return (long)r;
 }
 
@@ -333,25 +434,47 @@ static long vmia_sys_rt_sigaction(int sig, const struct k_sigaction *act, struct
 
 static long vmia_sys_execve(const char *path, char *const argv[], char *const envp[]) {
     if (!path) return -EFAULT;
-    uint64_t argv64[256];
-    uint64_t envp64[256];
     size_t ac = 0, ec = 0;
-    if (argv) while (ac < 255 && argv[ac]) { argv64[ac] = (uint64_t)(uintptr_t)argv[ac]; ++ac; }
+    if (argv) while (argv[ac]) ++ac;
+    if (envp) while (envp[ec]) ++ec;
+    uint64_t argv_stk[256], envp_stk[256];
+    uint64_t *argv64 = (ac < 256) ? argv_stk : (uint64_t *)malloc((ac + 1) * sizeof(uint64_t));
+    uint64_t *envp64 = (ec < 256) ? envp_stk : (uint64_t *)malloc((ec + 1) * sizeof(uint64_t));
+    if (!argv64 || !envp64) {
+        if (argv64 && argv64 != argv_stk) free(argv64);
+        if (envp64 && envp64 != envp_stk) free(envp64);
+        return -ENOMEM;
+    }
+    for (size_t i = 0; i < ac; ++i) argv64[i] = (uint64_t)(uintptr_t)argv[i];
     argv64[ac] = 0;
-    if (envp) while (ec < 255 && envp[ec]) { envp64[ec] = (uint64_t)(uintptr_t)envp[ec]; ++ec; }
+    for (size_t i = 0; i < ec; ++i) envp64[i] = (uint64_t)(uintptr_t)envp[i];
     envp64[ec] = 0;
-    return (long)vmia_syscall(VNR_EXECVE, (int64_t)(uintptr_t)path,
-                              (int64_t)(uintptr_t)argv64, (int64_t)(uintptr_t)envp64, 0, 0, 0);
+    int64_t r = vmia_syscall(VNR_EXECVE, (int64_t)(uintptr_t)path,
+                             (int64_t)(uintptr_t)argv64, (int64_t)(uintptr_t)envp64, 0, 0, 0);
+    if (argv64 != argv_stk) free(argv64);
+    if (envp64 != envp_stk) free(envp64);
+    return (long)r;
 }
+
+/* Full 64-bit off_t lseek (avoids 32-bit long truncation of offset & return value). */
+off_t __lseek(int fd, off_t offset, int whence) {
+    int64_t r = vmia_syscall(VNR_LSEEK, fd, (int64_t)offset, whence, 0, 0, 0);
+    if (r < 0 && r >= -4095) {
+        errno = (int)(-r);
+        return (off_t)-1;
+    }
+    return (off_t)r;
+}
+__attribute__((__weak__, __alias__("__lseek"))) off_t lseek(int fd, off_t offset, int whence);
 
 long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
     switch (n) {
         case VNR_BRK:
             return vmia_sys_brk((uintptr_t)a0);
         case VNR_MMAP:
-            return vmia_sys_mmap((size_t)(uint32_t)a1, (int)a3, (int)a4, (int64_t)a5);
+            return vmia_sys_mmap((size_t)(uint32_t)a1, (int)a3, (int)a4, (int64_t)(uint32_t)a5);
         case VNR_MUNMAP:
-            return vmia_sys_munmap((void *)(uintptr_t)a0);
+            return vmia_sys_munmap((void *)(uintptr_t)a0, (size_t)(uint32_t)a1);
         case VNR_MREMAP:
             return -ENOMEM;
         case VNR_MPROTECT:
@@ -381,6 +504,132 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
         case VNR_READV:
         case VNR_WRITEV:
             return vmia_sys_rwv(n, (int)a0, (const struct iovec *)(uintptr_t)a1, (int)a2);
+        case VNR_PREADV:
+        case VNR_PWRITEV:
+        case VNR_PREADV2:
+        case VNR_PWRITEV2: {
+            const struct iovec *iov = (const struct iovec *)(uintptr_t)a1;
+            int cnt = (int)a2;
+            if (cnt < 0 || cnt > 64) return -EINVAL;
+            if (cnt > 0 && !iov) return -EFAULT;
+            vmia_iov64_t iov64[64];
+            for (int i = 0; i < cnt; ++i) {
+                iov64[i].iov_base = (uint64_t)(uintptr_t)iov[i].iov_base;
+                iov64[i].iov_len = (uint64_t)iov[i].iov_len;
+            }
+            int64_t off64 = vmia_ll(a3, a4);
+            int64_t fl = (n == VNR_PREADV2 || n == VNR_PWRITEV2) ? (int64_t)(uint32_t)a5 : 0;
+            return (long)vmia_syscall(n, a0, (int64_t)(uintptr_t)iov64, cnt, off64, 0, fl);
+        }
+        case VNR_TIMERFD_SETTIME:
+        case VNR_TIMERFD_GETTIME:
+        case VNR_TIMER_SETTIME:
+        case VNR_TIMER_GETTIME: {
+            int is_set = (n == VNR_TIMERFD_SETTIME || n == VNR_TIMER_SETTIME);
+            const struct itimerspec *nv = is_set ? (const struct itimerspec *)(uintptr_t)a2 : NULL;
+            struct itimerspec *ov = is_set ? (struct itimerspec *)(uintptr_t)a3 : (struct itimerspec *)(uintptr_t)a1;
+            vmia_ts64_t knv[2], kov[2] = {{0, 0}, {0, 0}};
+            if (nv) {
+                knv[0].tv_sec = nv->it_interval.tv_sec; knv[0].tv_nsec = (int64_t)nv->it_interval.tv_nsec;
+                knv[1].tv_sec = nv->it_value.tv_sec; knv[1].tv_nsec = (int64_t)nv->it_value.tv_nsec;
+            }
+            int64_t r = is_set
+                ? vmia_syscall(n, a0, a1, nv ? (int64_t)(uintptr_t)knv : 0, ov ? (int64_t)(uintptr_t)kov : 0, 0, 0)
+                : vmia_syscall(n, a0, ov ? (int64_t)(uintptr_t)kov : 0, 0, 0, 0, 0);
+            if (r == 0 && ov) {
+                ov->it_interval.tv_sec = kov[0].tv_sec; ov->it_interval.tv_nsec = (long)kov[0].tv_nsec;
+                ov->it_value.tv_sec = kov[1].tv_sec; ov->it_value.tv_nsec = (long)kov[1].tv_nsec;
+            }
+            return (long)r;
+        }
+        case VNR_TIMER_CREATE: {
+            const uint32_t *ev32 = (const uint32_t *)(uintptr_t)a1;
+            struct { uint64_t val; int32_t signo; int32_t notify; int32_t tid; int32_t _pad; } kev64 = {0};
+            if (ev32) {
+                kev64.val = (uint64_t)ev32[0];
+                kev64.signo = (int32_t)ev32[1];
+                kev64.notify = (int32_t)ev32[2];
+                kev64.tid = (int32_t)ev32[3];
+            }
+            return (long)vmia_syscall(VNR_TIMER_CREATE, a0, ev32 ? (int64_t)(uintptr_t)&kev64 : 0,
+                                      vmia_arg(a2), 0, 0, 0);
+        }
+        case VNR_CLOCK_SETTIME: {
+            const struct timespec *tp = (const struct timespec *)(uintptr_t)a1;
+            if (!tp) return -EFAULT;
+            vmia_ts64_t kts = { tp->tv_sec, (int64_t)tp->tv_nsec };
+            return (long)vmia_syscall(VNR_CLOCK_SETTIME, a0, (int64_t)(uintptr_t)&kts, 0, 0, 0, 0);
+        }
+        case VNR_WAITID: {
+            siginfo_t *si32 = (siginfo_t *)(uintptr_t)a2;
+            long *ru32 = (long *)(uintptr_t)a4;
+            uint32_t ksi64[32] = {0};
+            int64_t kru64[18] = {0};
+            int64_t r = vmia_syscall(VNR_WAITID, a0, a1,
+                                     si32 ? (int64_t)(uintptr_t)ksi64 : 0, a3,
+                                     ru32 ? (int64_t)(uintptr_t)kru64 : 0, 0);
+            if (r == 0 && si32) {
+                memset(si32, 0, sizeof(*si32));
+                si32->si_signo = (int)ksi64[0];
+                si32->si_errno = (int)ksi64[1];
+                si32->si_code = (int)ksi64[2];
+                si32->si_pid = (pid_t)ksi64[4];
+                si32->si_uid = (uid_t)ksi64[5];
+                si32->si_status = (int)ksi64[6];
+            }
+            if (r == 0 && ru32) {
+                for (int i = 0; i < 18; ++i) ru32[i] = (long)kru64[i];
+            }
+            return (long)r;
+        }
+        case VNR_RT_SIGQUEUEINFO:
+        case VNR_RT_TGSIGQUEUEINFO: {
+            const siginfo_t *si32 = (const siginfo_t *)(uintptr_t)(n == VNR_RT_SIGQUEUEINFO ? a2 : a3);
+            uint32_t ksi64[32] = {0};
+            if (si32) {
+                ksi64[0] = (uint32_t)si32->si_signo;
+                ksi64[1] = (uint32_t)si32->si_errno;
+                ksi64[2] = (uint32_t)si32->si_code;
+                ksi64[4] = (uint32_t)si32->si_pid;
+                ksi64[5] = (uint32_t)si32->si_uid;
+                uint64_t sv = (uint64_t)(uintptr_t)si32->si_value.sival_ptr;
+                memcpy(&ksi64[6], &sv, 8);
+            }
+            return (n == VNR_RT_SIGQUEUEINFO)
+                ? (long)vmia_syscall(n, a0, a1, si32 ? (int64_t)(uintptr_t)ksi64 : 0, 0, 0, 0)
+                : (long)vmia_syscall(n, a0, a1, a2, si32 ? (int64_t)(uintptr_t)ksi64 : 0, 0, 0);
+        }
+        case VNR_SETSOCKOPT:
+        case VNR_GETSOCKOPT: {
+            if (a1 == SOL_SOCKET && (a2 == 66 || a2 == 67)) { /* SO_RCVTIMEO_NEW / SO_SNDTIMEO_NEW */
+                if (n == VNR_SETSOCKOPT && a3 && (uint32_t)a4 >= sizeof(struct timeval)) {
+                    const struct timeval *tv = (const struct timeval *)(uintptr_t)a3;
+                    int64_t ktv[2] = { tv->tv_sec, (int64_t)tv->tv_usec };
+                    return (long)vmia_syscall(n, a0, a1, a2, (int64_t)(uintptr_t)ktv, 16, 0);
+                }
+                if (n == VNR_GETSOCKOPT && a3 && a4) {
+                    int64_t ktv[2] = {0, 0};
+                    socklen_t klen = 16;
+                    int64_t r = vmia_syscall(n, a0, a1, a2, (int64_t)(uintptr_t)ktv, (int64_t)(uintptr_t)&klen, 0);
+                    if (r == 0) {
+                        struct timeval *tv = (struct timeval *)(uintptr_t)a3;
+                        tv->tv_sec = ktv[0];
+                        tv->tv_usec = (suseconds_t)ktv[1];
+                        *(socklen_t *)(uintptr_t)a4 = (socklen_t)sizeof(struct timeval);
+                    }
+                    return (long)r;
+                }
+            }
+            return (long)vmia_syscall(n, vmia_arg(a0), vmia_arg(a1), vmia_arg(a2),
+                                      vmia_arg(a3), vmia_arg(a4), vmia_arg(a5));
+        }
+        case VNR_EPOLL_PWAIT2: {
+            const struct timespec *ts = (const struct timespec *)(uintptr_t)a3;
+            vmia_ts64_t kts;
+            if (ts) { kts.tv_sec = ts->tv_sec; kts.tv_nsec = (int64_t)ts->tv_nsec; }
+            return (long)vmia_syscall(VNR_EPOLL_PWAIT2, a0, vmia_arg(a1), a2,
+                                      ts ? (int64_t)(uintptr_t)&kts : 0, vmia_arg(a4), (int64_t)(uint32_t)a5);
+        }
         case VNR_SENDMSG:
         case VNR_RECVMSG:
             return vmia_sys_msghdr(n, (int)a0, (struct msghdr *)(uintptr_t)a1, (int)a2);

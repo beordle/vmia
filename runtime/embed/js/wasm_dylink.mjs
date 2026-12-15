@@ -190,6 +190,9 @@ export class WasmDylinkContext {
           const gm = this.gotMem.get(name);
           if (gm) gm.value = addr;
         }
+      } else if (typeof WebAssembly.Tag === 'function' && val instanceof WebAssembly.Tag) {
+        if (name === '__cpp_exception') this.cppExceptionTag = val;
+        else if (name === '__c_longjmp') this.cLongjmpTag = val;
       }
     }
     return expMap;
@@ -413,17 +416,23 @@ export class WasmDylinkContext {
     this.libsByPath.set(found.path, handle);
 
     if (isTopLevel && runCtors) {
-      // Pass 1: apply ALL data relocations before ANY constructor runs (handles cyclic .so refs).
-      for (const inst of pendingCtors) {
-        if (typeof inst.exports.__wasm_apply_data_relocs === 'function') {
-          inst.exports.__wasm_apply_data_relocs();
+      try {
+        // Pass 1: apply ALL data relocations before ANY constructor runs (handles cyclic .so refs).
+        for (const inst of pendingCtors) {
+          if (typeof inst.exports.__wasm_apply_data_relocs === 'function') {
+            inst.exports.__wasm_apply_data_relocs();
+          }
         }
-      }
-      // Pass 2: run constructors in dependency-first order.
-      for (const inst of pendingCtors) {
-        if (typeof inst.exports.__wasm_call_ctors === 'function') {
-          inst.exports.__wasm_call_ctors();
+        // Pass 2: run constructors in dependency-first order.
+        for (const inst of pendingCtors) {
+          if (typeof inst.exports.__wasm_call_ctors === 'function') {
+            inst.exports.__wasm_call_ctors();
+          }
         }
+      } catch (e) {
+        this.closeLibrary(handle);
+        if (typeof WebAssembly.Exception === 'function' && e instanceof WebAssembly.Exception) throw e;
+        return {handle: 0, error: `dlopen: '${name}' init failed: ${e?.message || e}`};
       }
     }
     return {handle, error: null};
@@ -431,12 +440,33 @@ export class WasmDylinkContext {
 
   resolveSymbol(handle, name) {
     let sym = null;
-    if (handle === 0 || handle === 1 || handle === 0xffffffff) { // RTLD_DEFAULT / dlopen(NULL) / RTLD_NEXT
+    if (handle === 0 || handle === 1) { // RTLD_DEFAULT / dlopen(NULL)
       sym = this.symbols.get(name) || null;
+    } else if (handle === 0xffffffff) { // RTLD_NEXT: next global definition after the primary one
+      const first = this.symbols.get(name) || null;
+      for (const lib of this.libs.values()) {
+        if (!lib.isGlobal) continue;
+        const cand = lib.exports.get(name);
+        if (cand && cand !== first) { sym = cand; break; }
+      }
     } else {
-      const lib = this.libs.get(handle);
-      if (!lib) return {addr: 0, error: `dlsym: invalid handle ${handle}`};
-      sym = lib.exports.get(name) || null;
+      const root = this.libs.get(handle);
+      if (!root) return {addr: 0, error: `dlsym: invalid handle ${handle}`};
+      const queue = [root];
+      const visited = new Set([handle]);
+      while (queue.length > 0 && !sym) {
+        const cur = queue.shift();
+        sym = cur.exports.get(name) || null;
+        if (!sym && cur.depHandles) {
+          for (const dh of cur.depHandles) {
+            if (!visited.has(dh)) {
+              visited.add(dh);
+              const dep = this.libs.get(dh);
+              if (dep) queue.push(dep);
+            }
+          }
+        }
+      }
     }
     if (!sym) {
       return {addr: 0, error: `dlsym: undefined symbol '${name}'`};

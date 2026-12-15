@@ -226,7 +226,7 @@ struct WasmProcess {
     WasmSnapshotLazyHost fork_lazy_host;
     SnapshotLazyOps fork_lazy_ops;
     int native_wasm;
-    uint32_t native_wasm_mem_bytes;
+    uint64_t native_wasm_mem_bytes;
     struct WasmProcess *native_wasm_fork_child;
     NativeWasmSignal native_wasm_sigs[32];
     uint8_t native_wasm_sig_top;
@@ -2903,6 +2903,12 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
     WasmProcess *self = t->process;
     kernel_current = &t->task;
     if (self->native_wasm) {
+        if (t->task.exiting || atomic_load_explicit(&worker.finished, memory_order_acquire)) {
+            int code = atomic_load_explicit(&worker.finished, memory_order_acquire) ? (worker.status & 0xff) : 128;
+            KernelSliceEnd slice = end_thread(t, code);
+            kernel_current = NULL;
+            return slice;
+        }
         if (t->parked) {
             t->task.regs = &t->regs;
             GuestSyscallResult r = linux_aarch64_syscall(&t->task, &t->call);
@@ -3243,12 +3249,14 @@ static int wasm_prepare_program(void *context, KernelFiles *files, KernelProgram
     return kernel_program_prepare(files, GUEST_ANY, program);
 }
 
-static int native_wasm_ensure_mapped(WasmProcess *self, uint32_t need_bytes) {
+static int native_wasm_ensure_mapped(WasmProcess *self, uint64_t need_bytes) {
     if (need_bytes <= WASM_SPACE_LOW) return 0;
-    uint32_t aligned = (need_bytes + (WASM_CHUNK_BYTES - 1u)) & ~(uint32_t)(WASM_CHUNK_BYTES - 1u);
+    if (need_bytes > WASM_SPACE_BYTES) return -LINUX_ENOMEM;
+    uint64_t aligned = (need_bytes + (WASM_CHUNK_BYTES - 1u)) & ~(uint64_t)(WASM_CHUNK_BYTES - 1u);
+    if (aligned > WASM_SPACE_BYTES) return -LINUX_ENOMEM;
     if (aligned <= self->native_wasm_mem_bytes) return 0;
     uint64_t start = self->native_wasm_mem_bytes ? self->native_wasm_mem_bytes : WASM_SPACE_LOW;
-    uint64_t len = (uint64_t)aligned - start;
+    uint64_t len = aligned - start;
     const uint64_t map_args[6] = {start, len, 3 /* PROT_READ|PROT_WRITE */, 0x32 /* PRIVATE|FIXED|ANON */,
                                   (uint64_t)-1, 0};
     MmSpace view = wasm_space_view(&self->space);
@@ -3261,8 +3269,9 @@ static int native_wasm_ensure_mapped(WasmProcess *self, uint32_t need_bytes) {
 WASM_EXPORT("vmia_native_wasm_chunk")
 uint32_t vmia_native_wasm_chunk(uint32_t proc, uint32_t chunk) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
-    if (!self || !self->native_wasm || chunk == 0) return 0;
-    uint32_t need = (chunk + 1u) * WASM_CHUNK_BYTES;
+    if (!self || !self->native_wasm || chunk == 0 || chunk >= (uint32_t)(WASM_SPACE_BYTES >> WASM_CHUNK_SHIFT))
+        return 0;
+    uint64_t need = ((uint64_t)chunk + 1u) << WASM_CHUNK_SHIFT;
     if (need > self->native_wasm_mem_bytes) {
         if (native_wasm_ensure_mapped(self, need) < 0) return 0;
     }
@@ -3462,6 +3471,13 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
         native_wasm_drop_import((uint32_t)(uintptr_t)self);
         self->native_wasm = 0;
         self->native_wasm_mem_bytes = 0;
+        self->native_wasm_sig_top = 0;
+        self->native_wasm_restart = 0;
+        self->native_wasm_ret = 0;
+        self->native_wasm_fork_child = NULL;
+#ifdef __wasm_atomics__
+        t->sched.pin_worker0 = 0;
+#endif
     }
     if (self == worker.first && worker.deferred) vmia_jit_plan(0, 0);
     wasm_aot_jumps_clear(&self->live_jumps);

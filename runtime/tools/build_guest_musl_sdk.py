@@ -203,6 +203,7 @@ def main():
             "thread/__set_thread_area.c", "thread/clone.c",
             "signal/restore.c", "signal/siglongjmp.c", "signal/sigsetjmp_tail.c",
             "setjmp/setjmp.c", "setjmp/longjmp.c",
+            "unistd/lseek.c",
         }
         c_files = []
         for sub in sorted(os.listdir(src_root)):
@@ -419,6 +420,7 @@ TMPDIR_CC="$(mktemp -d "${{TMPDIR:-/tmp}}/vmia-musl-cc.XXXXXX")"
 trap 'rm -rf "$TMPDIR_CC"' EXIT
 CFLAGS_LIST=""
 if [ "$IS_SHARED" = 1 ] || [ "$IS_DYNAMIC" = 1 ]; then CFLAGS_LIST="-fPIC"; fi
+OBJ_LIST=""
 LD_ARGS=""
 OUT_FILE="a.out"
 idx=0
@@ -426,14 +428,17 @@ expect=""
 for arg in "$@"; do
     if [ "$expect" = "o" ]; then OUT_FILE="$arg"; expect=""; continue
     elif [ "$expect" = "L" ]; then LD_ARGS="$LD_ARGS -L $arg"; expect=""; continue
+    elif [ "$expect" = "cf" ]; then CFLAGS_LIST="$CFLAGS_LIST $arg"; expect=""; continue
     elif [ "$expect" = "l" ]; then
         case "$arg" in dl|m|pthread|rt) ;; *) LD_ARGS="$LD_ARGS -l $arg" ;; esac
         expect=""; continue
     fi
     case "$arg" in
         -o) expect="o" ;;
+        -o*) OUT_FILE="${{arg#-o}}" ;;
         -L) expect="L" ;;
         -l) expect="l" ;;
+        -I|-D|-U|-isystem|-idirafter|-include|-MF|-MT|-MQ) CFLAGS_LIST="$CFLAGS_LIST $arg"; expect="cf" ;;
         -ldl|-lm|-lpthread|-lrt|-shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
         -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS="$LD_ARGS $arg" ;;
         -Wl,*)
@@ -466,25 +471,25 @@ for arg in "$@"; do
             obj="$TMPDIR_CC/u_${{idx}}.o"
             # shellcheck disable=SC2086
             "$ZIG" cc $COMMON $CFLAGS_LIST -c "$arg" -o "$obj"
-            LD_ARGS="$obj $LD_ARGS" ;;
+            OBJ_LIST="$OBJ_LIST $obj" ;;
     esac
 done
 if [ "$IS_SHARED" = 1 ]; then
     # shellcheck disable=SC2086
-    "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic $LD_ARGS -o "$OUT_FILE"
+    "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic $OBJ_LIST $LD_ARGS -o "$OUT_FILE"
     exit $?
 fi
 if [ "$IS_DYNAMIC" = 1 ]; then
     # shellcheck disable=SC2086
     "$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
         --import-memory --import-table --unresolved-symbols=import-dynamic \\
-        $LD_ARGS --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+        $OBJ_LIST $LD_ARGS --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
     exit $?
 fi
 # shellcheck disable=SC2086
 "$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
     --global-base=65536 --table-base=16 -z stack-size=262144 \\
-    $LD_ARGS "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+    $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
 """
         write_exec(os.path.join(bin_dir, "wasm32-vmia-musl-cc"), cc_wrapper)
@@ -532,6 +537,7 @@ while [ "$I" -le "$N" ]; do
     eval "arg=\\${{$I}}"
     case "$arg" in
         -o) I=$((I + 1)); eval "OUT_FILE=\\${{$I}}" ;;
+        -o*) OUT_FILE="${{arg#-o}}" ;;
         -L) I=$((I + 1)); eval "next=\\${{$I}}"; LD_ARGS="$LD_ARGS -L $next" ;;
         -l)
             I=$((I + 1)); eval "next=\\${{$I}}"
@@ -557,12 +563,12 @@ while [ "$I" -le "$N" ]; do
                 esac
             done
             IFS="$OLD_IFS" ;;
-        -I|-D|-U|-isystem|-idirafter|-include)
+        -I|-D|-U|-isystem|-idirafter|-include|-MF|-MT|-MQ)
             I=$((I + 1)); eval "next=\\${{$I}}"
             CFLAGS_LIST="$CFLAGS_LIST $arg $next"
             CCFLAGS_LIST="$CCFLAGS_LIST $arg $next" ;;
         -std=*++*) CFLAGS_LIST="$CFLAGS_LIST $arg" ;;
-        -I*|-D*|-U*|-std=*|-O*|-g*|-W*|-f*|-m*|-isystem*|-idirafter*)
+        -I*|-D*|-U*|-std=*|-O*|-g*|-W*|-f*|-m*|-isystem*|-idirafter*|-MD|-MMD|-MP|-MF*|-MT*|-MQ*)
             CFLAGS_LIST="$CFLAGS_LIST $arg"
             CCFLAGS_LIST="$CCFLAGS_LIST $arg" ;;
         *.cpp|*.cc|*.cxx|*.C)
