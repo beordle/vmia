@@ -40,26 +40,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <unistd.h>
-
-static void darwin_ir_jit_begin_write(void *ptr, size_t len, void *ctx) {
-    (void)ptr;
-    (void)len;
-    (void)ctx;
-    pthread_jit_write_protect_np(0);
-}
-
-static void darwin_ir_jit_end_write(void *ptr, size_t used, void *ctx) {
-    (void)ctx;
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(ptr, used);
-}
 
 static DarwinGuestThread main_thread;
 
@@ -214,8 +199,7 @@ int darwin_worker_main(const WorkerStart *start) {
         execution.subpage_abi = guest_abi_x86_64;
         if (execution.space.kind == DARWIN_SPACE_SUBPAGES)
             execution.subpage_abi.page_size = execution.space.memory.page_size;
-        execution.subpage_engine = aarch64_guest_engine;
-        execution.subpage_engine.machine = GUEST_X86_64;
+        execution.subpage_engine = cross_x86_64_darwin_guest_engine;
         execution.subpage_engine.abi = &execution.subpage_abi;
         guest_engine = &execution.subpage_engine;
     } else if (execution.space.kind == DARWIN_SPACE_SUBPAGES) {
@@ -283,7 +267,9 @@ int darwin_worker_main(const WorkerStart *start) {
                               debug_option("wayland") != NULL, why, sizeof(why)))
             return report(why);
     }
-    if (hv_aarch64_selected())
+    if (ir_jit_x86_64)
+        cross_x86_64_darwin_start_inprocess(&execution.inprocess);
+    else if (hv_aarch64_selected())
         hv_aarch64_start_inprocess(&execution.inprocess);
     else if (!restoring && inprocess_wanted(&execution.space, &window))
         aarch64_guest_start_inprocess(&execution.inprocess);
@@ -302,24 +288,9 @@ int darwin_worker_main(const WorkerStart *start) {
                                                     &sp, &entry, message, sizeof(message));
     if (error) return report(error);
     worker_start_ready(start);
-    if (ir_jit_x86_64) {
-        size_t jit_cap = 16u * 1024u * 1024u;
-        void *jit_arena = mmap(NULL, jit_cap, PROT_READ | PROT_WRITE | PROT_EXEC,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-        if (jit_arena == MAP_FAILED) return report("cannot allocate MAP_JIT arena for x86-64 IR JIT");
-        IrJitExecOps exec_ops = {
-            .ctx = NULL,
-            .begin_write = darwin_ir_jit_begin_write,
-            .end_write = darwin_ir_jit_end_write,
-        };
-        char err[256] = "";
-        int rc = cross_x86_64_elf_run_task(&main_thread.task, &execution.space.memory,
-                                           entry.value, sp.value, &exec_ops, ir_a64_emit_jit,
-                                           jit_arena, jit_cap, err, sizeof(err));
-        munmap(jit_arena, jit_cap);
-        if (err[0]) return report(err);
-        return rc;
-    }
+    if (ir_jit_x86_64)
+        return cross_x86_64_darwin_run(&execution.space, sp, entry, start->cpu,
+                                       execution.diagnostic_fd, execution.trace);
     if (hv_aarch64_selected())
         return hv_aarch64_run(&execution.space, sp, entry, start->cpu, execution.diagnostic_fd, execution.trace,
                               snapshots);

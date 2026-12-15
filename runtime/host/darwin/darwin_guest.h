@@ -211,6 +211,7 @@ DarwinGuestThread *darwin_guest_thread_find(int32_t tid);
 void darwin_guest_kick(DarwinGuestThread *thread);
 
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk);
+void darwin_guest_process_image(KernelProcess *process, uint64_t base, size_t size, uint64_t brk);
 void darwin_guest_on_exit(int status);
 // A signal's number on the other system, or 0 where it has none.
 int darwin_linux_to_darwin_sig(int lsig);

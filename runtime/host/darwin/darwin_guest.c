@@ -699,10 +699,15 @@ static void signals_after_fork(int32_t guest, int exec_handoff, uint64_t flags) 
     if (start_relay(&root)) _exit(125);
 }
 
+void darwin_guest_process_image(KernelProcess *process, uint64_t base, size_t size, uint64_t brk) {
+    DarwinGuestProcess *self = process ? owner_of(process) : current();
+    self->brk = brk;
+    self->image_base = base;
+    self->image_size = size;
+}
+
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk) {
-    current()->brk = brk;
-    current()->image_base = base;
-    current()->image_size = size;
+    darwin_guest_process_image(NULL, base, size, brk);
 }
 
 static int64_t job_call(JobRequest request, int argument, int *output) {
