@@ -42,6 +42,8 @@ typedef struct {
     char *module;
     char *name;
     uint8_t kind; // 0=func, 1=table, 2=mem, 3=global
+    uint8_t global_val_type;
+    uint8_t global_mut;
     uint32_t type_idx;
 } WasmImport;
 
@@ -86,6 +88,7 @@ typedef struct WasmJitModule {
     WasmImport *imports;
     uint32_t import_count;
     uint32_t import_func_count;
+    uint32_t import_global_count;
 
     uint32_t *func_type_indices; // defined functions only
     uint32_t func_count;         // defined functions only
@@ -175,10 +178,18 @@ void wasm_jit_module_destroy(WasmJitModule *mod);
 
 // Finds an exported function index (0..total_funcs-1) by name, or -1 if not found.
 int32_t wasm_jit_module_find_export_func(const WasmJitModule *mod, const char *name);
+// Finds an imported function index (0..import_func_count-1) by (module, name), or -1.
+int32_t wasm_jit_module_find_import_func(const WasmJitModule *mod, const char *module_name, const char *name);
+// Finds an imported global index (0..import_global_count-1) by (module, name), or -1.
+int32_t wasm_jit_module_find_import_global(const WasmJitModule *mod, const char *module_name, const char *name);
 
 // Compiles all defined functions in `mod` into AArch64 machine code at `code_buf[0..cap_words)`.
 // Caller is responsible for W^X / icache flush before executing. Returns 0 or -1 on error/overflow.
 int wasm_jit_compile_a64(const WasmJitModule *mod, uint32_t *code_buf, size_t cap_words, WasmJitCompiled *out);
+
+// Compiles all defined functions in `mod` into x86-64 (System V AMD64 ABI) machine code at
+// `code_buf[0..cap_bytes)`. Returns 0 or -1 on error/overflow.
+int wasm_jit_compile_x64(const WasmJitModule *mod, uint8_t *code_buf, size_t cap_bytes, WasmJitCompiled *out);
 void wasm_jit_compiled_destroy(WasmJitCompiled *comp);
 
 // Initializes a runnable instance (allocates linear memory, globals, table, operand stack,

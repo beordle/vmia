@@ -959,6 +959,28 @@ tasks:
       - 'runtime/arch/ir/**/*'
       - 'tests/arch/aarch64/test_ir_diff.c'
 
+  unit-host-emit:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh tests/arch/host_emit_unified.sh
+    inputs:
+      - 'runtime/arch/emit/**/*'
+      - 'runtime/arch/ir/**/*'
+      - 'runtime/engine/wasm_jit/**/*'
+      - 'runtime/sources.txt'
+      - 'runtime/tools/sources.sh'
+      - 'runtime/tools/check_layout.sh'
+      - 'tests/arch/host_emit_unified.sh'
+      - 'tests/arch/wasm_jit_a1_interop.sh'
+      - 'runtime/embed/js/wasm_stream_instrument.mjs'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'tests/arch/aarch64/test_aarch64_asm.c'
+      - 'tests/arch/aarch64/test_ir_emit_aarch64.c'
+      - 'tests/arch/aarch64/test_wasm_jit_aarch64.c'
+      - 'tests/arch/x86_64/test_host_emit_x86_64.c'
+      - 'tests/core/check.h'
+
   # ---- 4c. Live Linux x86-64 via QEMU Alpine 3.21 snapshot (runs on any host with qemu) ------
   live-linux-x86_64-qemu:
     script: |
@@ -1398,12 +1420,12 @@ tasks:
   ci-linux:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'check-linux-quick', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan', 'check-linux-leak', 'check-linux-static', 'check-linux-fuzz', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
+    deps: ['check-quick', 'unit-host-emit', 'check-linux-quick', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan', 'check-linux-leak', 'check-linux-static', 'check-linux-fuzz', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
 
   ci-macos:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'unit-aarch64-ir-diff', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
+    deps: ['check-quick', 'unit-aarch64-ir-diff', 'unit-host-emit', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
 
   ci-wine:
     command: 'true'

@@ -346,11 +346,13 @@ runtime/core/*                      *J
 runtime/abi/*                       *J
 runtime/arch/*.h                    *J
 runtime/arch/x86_64/*               CJLRVX
+runtime/arch/emit/*                 AX
 runtime/arch/ir/*                   *J
 runtime/arch/aarch64/*              BDGIX
 runtime/engine/*.h                  *J
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
+runtime/engine/wasm_jit/*           AX
 runtime/host/nommu/paged_space.*    V
 runtime/engine/*                    CJLR
 runtime/host/linux/leak_check.*     AJLK

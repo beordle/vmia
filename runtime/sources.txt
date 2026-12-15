@@ -53,7 +53,7 @@ target wasm32-external-aarch64: external-aarch64 ir ir-aarch64 wasm-test-support
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64 program-machine
 target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
-target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 softfloat3 abi shadow-common test-support
+target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 ir-emit-x86_64 wasm-jit-x86_64 softfloat3 abi shadow-common test-support
 # tests/arch/aarch64/test_*.c: the translator, and the IR with its AArch64 front end, which
 # test_ir_diff.c runs against the CPU on an AArch64 host.
 target arch-aarch64-tests: arch-aarch64 ir ir-aarch64 ir-emit-aarch64 wasm-jit-aarch64 abi shadow-common shadow-aarch64-aot test-support
@@ -474,7 +474,18 @@ arch/ir/emit_aarch64.c
 
 [wasm-jit-aarch64]
 engine/wasm_jit/module.c
+engine/wasm_jit/instrument.c
+engine/wasm_jit/snapshot.c
 engine/wasm_jit/emit_aarch64.c
+
+[ir-emit-x86_64]
+arch/ir/emit_x86_64.c
+
+[wasm-jit-x86_64]
+engine/wasm_jit/module.c
+engine/wasm_jit/instrument.c
+engine/wasm_jit/snapshot.c
+engine/wasm_jit/emit_x86_64.c
 
 # The x86-64 front end of the IR: the guest's state, the lifter and what SSE and the x87 compute.
 [ir-x86_64]

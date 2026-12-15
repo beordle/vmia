@@ -35,12 +35,26 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
   - `module.c`：边界安全的 `.wasm` 二进制解析器（全段解析 + 畸形输入防御）与运行实例生命周期管理（64 KiB 线性内存、`memory.grow`、globals、indirect table、宿主 import 回调）。
   - `emit_aarch64.c`：基于 `arch/emit/aarch64_asm.h` 的纯 C 单遍基线 JIT，固定 `x19..x24` 分别缓存 `inst`/`mem`/`mem_size`/`locals`/`vsp`/`args_res`；原生发射全部结构化控制流（`block`/`loop`/`if`/`else`/`br`/`br_if`/`br_table`/`return`/`call`/`call_indirect`）、23 种线性内存读写（内联越界检查）、全量 `i32`/`i64` 算术/位运算/移位/旋转/除余（含精确除零与 `INT_MIN / -1` 陷阱）、核心 `f32`/`f64` 运算与比较；冷门指令（`popcnt`、`memory.copy/fill`、`trunc_sat_*`、`ceil/floor/trunc/nearest/min/max/copysign`）走 C helper。
 
-## 5. 验证与尚未完成项
+## 5. M4 已实现内容（x86-64 编码器与双后端）
+
+- `runtime/arch/emit/x86_64_asm.h`：Layer 0 纯 C x86-64 指令编码器与 `rel32` 标签回填器（REX/ModRM/SIB、ALU、移位/旋转、乘除、条件移动/置位、标量 SSE2 浮点）。
+- `runtime/arch/ir/emit_x86_64.{h,c}`（`[ir-emit-x86_64]`）：`IrBlock → x86-64`（System V AMD64 ABI）原生 JIT 后端，与 `ir_interp_run` 逐位等价。
+- `runtime/engine/wasm_jit/emit_x86_64.c`（`[wasm-jit-x86_64]`）：单遍 WASM → x86-64 基线 JIT，覆盖结构化控制流、全量标量/浮点（含 `UCOMI` 精确 `NaN` 比较与陷阱版浮点转整数）、线性内存越界检查与 `call`/`call_indirect`/`memory.grow/copy/fill`。
+
+## 6. A1 已实现内容（纯 C 流式插桩 + Imported Global + `VMIAWASM` v1 跨端编解码）
+
+- `runtime/engine/wasm_jit/module.c`：补齐导入可变全局变量（`kind == 3`，如 `vmia.__async_base`）解析与 `wasm_jit_module_find_import_func` / `wasm_jit_module_find_import_global`，全局索引空间与规范一致（导入全局在前、定义全局在后）。
+- `runtime/engine/wasm_jit/instrument.{h,c}`：纯 C 零 AST 流式插桩器，与 `runtime/embed/js/wasm_stream_instrument.mjs` 1:1 逐字节等价（支持 `vmia.meta` 零毫秒旁路、未染色函数零解码透传、`-O2` 跨调用操作数栈 spill、`br`/`br_if`/`br_table` 深度修正及动态 `vmia.__async_base` 注入）。
+- `runtime/engine/wasm_jit/snapshot.{h,c}`：平台无关 `VMIAWASM` v1 快照编解码与严格边界校验（与 `vmia.mjs` 字节兼容），支持 `wasm_jit_snapshot_apply_mem` 直接恢复非零 64 KiB 线性内存页。
+
+## 7. 验证与后续方向
 
 - **已验证**：
-  - `tests/arch/aarch64/test_aarch64_asm.c`（M1）：任意宿主逐位校验编码字与越界检测 + AArch64 宿主实机 JIT 执行；
-  - `tests/arch/aarch64/test_ir_emit_aarch64.c`（M2）：4 轮对抗 + 随机块 + 分页 `GuestWindow` + 多块循环 + ASan/UBSan 全量差分对拍；
-  - `tests/arch/aarch64/test_wasm_jit_aarch64.c`（M3）：任意宿主解析/编译/畸形输入校验 + AArch64 宿主实机 `MAP_JIT` 执行（递归斐波那契、循环求和、内存读写/越界陷阱、除零与 `INT_MIN/-1` 陷阱、`br_table`、`call_indirect` 类型校验、宿主 import 回调、`f64` 浮点、`memory.grow/copy/fill`）。
-- **尚未完成**：
-  - M3 后续：接入 `core/` 完整 Linux syscall 与 `VMIAWASM` 跨端快照恢复；
-  - M4：`arch/emit/x86_64_asm.h` 及对应的 x86-64 后端。
+  - M1/M2/M3（AArch64）：`test_aarch64_asm.c`、`test_ir_emit_aarch64.c`、`test_wasm_jit_aarch64.c` 在 Apple Silicon `MAP_JIT` 与严格 ASan+UBSan 下全部通过，且实机跑通 387 KB 上游 Zstandard 解压。
+  - M4（x86-64）：`tests/arch/x86_64/test_host_emit_x86_64.c` 在本机 x86-64（macOS Rosetta `arch -x86_64`）实机执行并通过 `zig cc -target x86_64-linux-gnu -Werror` 编译校验。
+  - A1（跨端互操作）：`tests/arch/wasm_jit_a1_interop.sh` 实测 JS vs C 流式插桩器 3,246 字节 100% 逐字节一致，并跑通 **Node V8 → AArch64 JIT → x86-64 JIT → Node V8** 四棒三引擎 `VMIAWASM` v1 热迁移接力（输出摘要逐位一致）。
+- **后续方向**：
+  - A2：把 `engine/wasm_jit/` 经零拷贝 `MemorySpace` 接入 `core/` 完整 Linux syscall 与 `vmia run` `\0asm` 识别；
+  - A3：把 `VMIAWASM` 接入 `vmia snapshot` / `vmia restore` 控制面完成浏览器 ↔ 桌面全平台命令级热迁移；
+  - 路径 B：把 `ir/emit_*` 接入 `engine/ir_jit/` 块缓存循环以直接运行跨架构 ELF；
+  - 按需为 `wasm_jit` 补栈顶寄存器缓存、Win64 ABI 入口包装与 libFuzzer harness。
