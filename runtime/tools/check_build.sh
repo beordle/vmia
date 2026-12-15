@@ -31,7 +31,9 @@
 #    out of CHANGELOG.md (tests/release/test_changelog.py: tools/changelog.py; refactor/51-release.md),
 #    and the wisp.me homepage builds, both its languages well formed, with README.md's install
 #    commands and its links, and its routes apart from the mirror's (tests/website/test_home.py:
-#    website/build.py; refactor/51-release.md, section 4.3), with python3, else A says it skipped them
+#    website/build.py; refactor/51-release.md, section 4.3), and the migration matrix the homepage
+#    draws names tests that exist (tests/migrate/test_migration_matrix.py: tests/migrate/MATRIX.json),
+#    with python3, else A says it skipped them
 # B  core/, display/ (but its Windows display, C's), arch/aarch64/, the aarch64 engine and host/darwin/
 #    compile for aarch64-macos (zig)
 # C  Windows x64 worker links (zig)
@@ -387,7 +389,7 @@ tests/release/installer.sh          L
 install.sh                          L
 install.ps1                         -
 tests/release/installer.ps1         -
-tests/release/macos_cross.sh        -
+tests/release/macos_cross.sh        A
 runtime/tools/build_macos_cross.sh  G
 runtime/tools/macho_fat.py          G
 runtime/tools/rcodesign.sh          G
@@ -474,6 +476,8 @@ tests/matrix/crash_after_commit.py  L
 tests/matrix/live_*                L
 tests/matrix/counter*               L
 runtime/tools/handoff.py            L
+tests/migrate/MATRIX.json           AH
+tests/migrate/test_migration_matrix.py A
 tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
@@ -626,7 +630,7 @@ check_A() {
         return
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, runner_policy.py, test_changelog.py, test_home.py: skipped (no python3)'
+        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
     elif ! { python3 "$runtime/../tests/results/test_results.py" &&
              python3 "$runtime/../tests/elf-runtime/test_baseline.py" &&
              python3 "$runtime/../tests/perf/test_matrix.py"; } >"$out/A.results.log" 2>&1; then
@@ -643,6 +647,12 @@ check_A() {
             ! python3 "$runtime/../tests/website/test_home.py" >"$out/A.website.log" 2>&1; then
         sed 's/^/  /' "$out/A.website.log" | tail -n 40
         fail A "the wisp.me homepage (tests/website/test_home.py)"
+        return
+    fi
+    if command -v python3 >/dev/null 2>&1 &&
+            ! python3 "$runtime/../tests/migrate/test_migration_matrix.py" >"$out/A.migration.log" 2>&1; then
+        sed 's/^/  /' "$out/A.migration.log" | tail -n 40
+        fail A "the migration matrix against its tests (tests/migrate/test_migration_matrix.py)"
         return
     fi
     pass A
