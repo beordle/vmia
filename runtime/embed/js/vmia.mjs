@@ -584,6 +584,10 @@ export class Vmia {
 
       let asyncBase = res.asyncBase;
       if (this.#nativeSnapRestore) {
+        if (isPicMain) {
+          this.#nativeSnapRestore = null;
+          throw new Error('native wasm snapshot restore not supported for PIC/dylink modules');
+        }
         const snap = this.#nativeSnapRestore;
         this.#nativeSnapRestore = null;
         const needPages = snap.memBytes > mem.buffer.byteLength
@@ -656,11 +660,11 @@ export class Vmia {
     }
   }
 
-  #nativeWasmSyncCstr(proc, guestMem, addr) {
+  #nativeWasmSyncCstr(proc, guestMem, addr, limit = 4096) {
     const a = Number(addr) >>> 0;
     const guestBuf = new Uint8Array(guestMem.buffer);
     if (a === 0 || a >= guestBuf.byteLength) return;
-    const max = Math.min(4096, guestBuf.byteLength - a);
+    const max = Math.min(limit, guestBuf.byteLength - a);
     let len = 0;
     while (len < max && guestBuf[a + len] !== 0) ++len;
     this.#nativeWasmSyncRange(proc, guestMem, a, Math.min(len + 1, max), true);
@@ -770,7 +774,7 @@ export class Vmia {
         if (toKernel) {
           if (a5) this.#nativeWasmSyncRange(proc, guestMem, a5, 4, true);
         } else if (retVal >= 0n) {
-          const payTake = a2 > 0n && retVal > a2 ? a2 : retVal;
+          const payTake = a2 <= 0n ? 0n : (retVal > a2 ? a2 : retVal);
           if (a1 && payTake > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, payTake, false);
           if (a5) {
             const lenAddr = Number(a5) >>> 0;
@@ -898,7 +902,7 @@ export class Vmia {
         if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, retVal, false);
         return true;
       case 17: // getcwd
-        if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a0, a1, false);
+        if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a0, retVal, false);
         return true;
       case 79: // newfstatat
         if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
@@ -957,7 +961,7 @@ export class Vmia {
               const ptr = Number(dv.getBigUint64(base + count * 8, true)) >>> 0;
               count++;
               if (ptr === 0) break;
-              this.#nativeWasmSyncCstr(proc, guestMem, ptr);
+              this.#nativeWasmSyncCstr(proc, guestMem, ptr, 131072);
             }
             if (count > 0) this.#nativeWasmSyncRange(proc, guestMem, base, count * 8, true);
           };
@@ -1073,6 +1077,9 @@ export class Vmia {
       return 0n;
     }
     if (action === 3) {
+      if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
+        this.#nativeWasmSyncAll(proc, entry.memory, false);
+      }
       const childProc = this.#view().getUint32(entry.childPtr, true);
       entry.pendingFork = {childProc, childPid: ret};
       const dv = new DataView(entry.memory.buffer);
@@ -1346,6 +1353,9 @@ export class Vmia {
       let nonZero = false;
       for (let k = 0; k < 65536; ++k) { if (slice[k] !== 0) { nonZero = true; break; } }
       if (nonZero) pages.push({idx: i, slice});
+    }
+    if (entry.isPicMain || (entry.dylink && entry.dylink.libs.size > 0)) {
+      throw new Error('native wasm snapshot not supported for PIC/dylink processes');
     }
     const spGlobal = entry.instance?.exports?.__stack_pointer instanceof WebAssembly.Global
       ? entry.instance.exports.__stack_pointer : entry.dylink?.stackPointer;

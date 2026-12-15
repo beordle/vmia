@@ -13,4 +13,9 @@ static inline int a_cas(volatile int *p, int t, int s) {
     return old;
 }
 
+#define a_crash a_crash
+static inline void a_crash(void) {
+    __builtin_trap();
+}
+
 #endif

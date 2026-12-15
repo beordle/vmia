@@ -232,6 +232,7 @@ struct WasmProcess {
     uint8_t native_wasm_sig_top;
     int native_wasm_restart;
     int64_t native_wasm_ret;
+    uint32_t native_wasm_exec_gen;
 };
 
 static inline int is_aarch64(const WasmProcess *p) { return p && p->process.machine == GUEST_AARCH64; }
@@ -3385,11 +3386,13 @@ WASM_EXPORT("vmia_native_wasm_sigreturn")
 int32_t vmia_native_wasm_sigreturn(uint32_t proc, uint64_t saved_mask) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
     if (!self || !self->native_wasm) return -1;
-    KernelTask *task = &self->main_thread.task;
+    WasmThread *t = (kernel_current && kernel_current->process == &self->process)
+                        ? thread_of(kernel_current) : &self->main_thread;
+    KernelTask *task = &t->task;
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     (void)kernel_signal_swap_mask(task, saved_mask);
     /* Immediately deliver any pending signal unblocked by restoring saved_mask. */
-    task->regs = &self->main_thread.regs;
+    task->regs = &t->regs;
     kernel_signal_deliver(task);
     task->regs = NULL;
     kernel_lock_release(task);
@@ -3406,8 +3409,10 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
     if (action_out) *action_out = 0;
     if (child_out) *child_out = 0;
     if (!self || !self->native_wasm) return -LINUX_ENOSYS;
-    WasmThread *t = &self->main_thread;
+    WasmThread *t = (kernel_current && kernel_current->process == &self->process)
+                        ? thread_of(kernel_current) : &self->main_thread;
     KernelTask *task = &t->task;
+    uint32_t exec_gen = self->native_wasm_exec_gen;
     self->native_wasm_fork_child = NULL;
     self->native_wasm_restart = 0;
     task->regs = &t->regs;
@@ -3416,18 +3421,29 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
     if (result.value == KERNEL_PARK && !result.exited) {
         task->regs = NULL;
         t->parked = 1;
-        if (action_out) *action_out = 2; // parked
+        if (self->native_wasm_exec_gen == exec_gen && action_out) *action_out = 2; // parked
         return 0;
     }
     self->native_wasm_ret = result.value;
     if (!result.exited && self->native_wasm) (void)kernel_syscall_exit(task, nr, result.value);
     task->regs = NULL;
     kernel_lock_release(task);
+    if (self->native_wasm_exec_gen != exec_gen) {
+        /* exec_replace dropped the old JS entry and freed action_out / child_out. */
+        return 0;
+    }
     int64_t out_val = self->native_wasm_restart ? -512LL /* ERESTARTSYS */ : self->native_wasm_ret;
     self->native_wasm_restart = 0;
     WasmProcess *fork_child = self->native_wasm_fork_child;
     self->native_wasm_fork_child = NULL;
     if (result.exited || task->exiting || worker.finished) {
+        if (fork_child && result.value > 0 && !worker.finished) {
+            /* Parent died on fork() return before JS could clone the child instance; terminate orphan cleanly. */
+            kernel_lock_acquire(&fork_child->main_thread.task, KSYS_LOCK_SIGNAL);
+            kernel_process_end_request(&fork_child->process, 9 /* SIGKILL */);
+            kernel_process_end_apply(&fork_child->process);
+            kernel_lock_release(&fork_child->main_thread.task);
+        }
         if (action_out) *action_out = 1; // exited
         if (!result.exited) return worker.finished ? (worker.status & 0xff) : 128;
     } else if (fork_child && result.value > 0) {
@@ -3501,6 +3517,7 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
     WasmProcess *self = t->process;
     self->musl_text = 0;
     if (self->native_wasm) {
+        self->native_wasm_exec_gen++;
         native_wasm_drop_import((uint32_t)(uintptr_t)self);
         self->native_wasm = 0;
         self->native_wasm_mem_bytes = 0;
@@ -3588,6 +3605,7 @@ static WasmProcess *make_process(void) {
 
 static void free_process(WasmProcess *self) {
     if (self->native_wasm) {
+        self->native_wasm_exec_gen++;
         native_wasm_drop_import((uint32_t)(uintptr_t)self);
         self->native_wasm = 0;
     }

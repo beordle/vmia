@@ -70,6 +70,7 @@ enum {
     VNR_CLOSE = 57,
     VNR_LSEEK = 62,
     VNR_READ = 63,
+    VNR_WRITE = 64,
     VNR_READV = 65,
     VNR_WRITEV = 66,
     VNR_PREAD64 = 67,
@@ -81,6 +82,8 @@ enum {
     VNR_TIMERFD_SETTIME = 86,
     VNR_TIMERFD_GETTIME = 87,
     VNR_UTIMENSAT = 88,
+    VNR_EXIT = 93,
+    VNR_EXIT_GROUP = 94,
     VNR_WAITID = 95,
     VNR_SET_TID_ADDRESS = 96,
     VNR_FUTEX = 98,
@@ -114,9 +117,12 @@ enum {
     VNR_MMAP = 222,
     VNR_FADVISE64 = 223,
     VNR_MPROTECT = 226,
+    VNR_MSYNC = 227,
     VNR_MADVISE = 233,
     VNR_RT_TGSIGQUEUEINFO = 240,
+    VNR_RECVMMSG = 243,
     VNR_WAIT4 = 260,
+    VNR_SENDMMSG = 269,
     VNR_PREADV2 = 286,
     VNR_PWRITEV2 = 287,
     VNR_EPOLL_PWAIT2 = 441,
@@ -190,7 +196,7 @@ static long vmia_sys_brk(uintptr_t req) {
     return (long)g_brk_cur;
 }
 
-static long vmia_sys_mmap(size_t length, int flags, int fd, int64_t offset) {
+static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t offset) {
     if (length == 0) return -EINVAL;
     if (!(flags & MAP_ANONYMOUS) && fd < 0) return -EBADF;
     if (flags & MAP_FIXED) return -ENOMEM;
@@ -211,7 +217,7 @@ static long vmia_sys_mmap(size_t length, int flags, int fd, int64_t offset) {
         if (n == 0) break;
         got += (size_t)n;
     }
-    if (flags & MAP_SHARED) {
+    if ((flags & MAP_SHARED) && (prot & PROT_WRITE)) {
         for (size_t i = 0; i < 32; ++i) {
             if (!g_shm[i].addr) {
                 g_shm[i].addr = buf;
@@ -493,14 +499,27 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
         case VNR_BRK:
             return vmia_sys_brk((uintptr_t)a0);
         case VNR_MMAP:
-            return vmia_sys_mmap((size_t)(uint32_t)a1, (int)a3, (int)a4, (int64_t)(uint32_t)a5);
+            return vmia_sys_mmap((size_t)(uint32_t)a1, (int)a2, (int)a3, (int)a4, (int64_t)(uint32_t)a5);
         case VNR_MUNMAP:
             return vmia_sys_munmap((void *)(uintptr_t)a0, (size_t)(uint32_t)a1);
+        case VNR_MSYNC:
+            vmia_flush_shm();
+            return 0;
         case VNR_MREMAP:
             return -ENOMEM;
         case VNR_MPROTECT:
         case VNR_MADVISE:
             return 0;
+        case VNR_EXIT:
+        case VNR_EXIT_GROUP:
+            vmia_flush_shm();
+            return (long)vmia_syscall(n, a0, 0, 0, 0, 0, 0);
+        case VNR_WRITE:
+            vmia_flush_shm();
+            return (long)vmia_syscall(VNR_WRITE, a0, vmia_arg(a1), vmia_arg(a2), 0, 0, 0);
+        case VNR_RECVMMSG:
+        case VNR_SENDMMSG:
+            return -ENOSYS;
         case VNR_SET_TID_ADDRESS:
             return (long)vmia_syscall(VNR_GETPID, 0, 0, 0, 0, 0, 0);
         case VNR_RT_SIGACTION:
@@ -519,6 +538,7 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
         case VNR_PREAD64:
             return (long)vmia_syscall(VNR_PREAD64, a0, vmia_arg(a1), vmia_arg(a2), vmia_ll(a3, a4), 0, 0);
         case VNR_PWRITE64:
+            vmia_flush_shm();
             return (long)vmia_syscall(VNR_PWRITE64, a0, vmia_arg(a1), vmia_arg(a2), vmia_ll(a3, a4), 0, 0);
         case VNR_LSEEK:
             return (long)vmia_syscall(VNR_LSEEK, a0, (int64_t)a1, a2, 0, 0, 0);
@@ -529,6 +549,7 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
         case VNR_PWRITEV:
         case VNR_PREADV2:
         case VNR_PWRITEV2: {
+            if (n == VNR_PWRITEV || n == VNR_PWRITEV2) vmia_flush_shm();
             const struct iovec *iov = (const struct iovec *)(uintptr_t)a1;
             int cnt = (int)a2;
             if (cnt < 0 || cnt > 1024) return -EINVAL;
@@ -977,8 +998,14 @@ int __set_thread_area(void *p) {
 }
 
 int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...) {
-    (void)stack; (void)flags;
-    long pid = __vmia_musl_syscall(220 /* NR_CLONE */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+    (void)stack;
+    /* Reject thread-sharing clone flags (CLONE_THREAD, or CLONE_VM without CLONE_VFORK)
+     * so pthread_create() fails cleanly with -ENOSYS instead of deadlocking in pthread_join(). */
+    if ((flags & 0x00010000 /* CLONE_THREAD */) ||
+        ((flags & 0x00000100 /* CLONE_VM */) && !(flags & 0x00004000 /* CLONE_VFORK */))) {
+        return -ENOSYS;
+    }
+    long pid = __vmia_musl_syscall(220 /* NR_CLONE */, flags & 0xff, 0, 0, 0, 0, 0);
     if (pid == 0) {
         int rc = func(arg);
         __vmia_musl_syscall(94 /* NR_EXIT_GROUP */, rc, 0, 0, 0, 0, 0);
@@ -1053,11 +1080,17 @@ void _longjmp(jmp_buf env, int val) { __wasm_longjmp(env, val); __builtin_unreac
 
 __attribute__((__weak__)) extern int __main_argc_argv(int argc, char **argv);
 __attribute__((__weak__)) extern int main(int argc, char **argv);
+__attribute__((__weak__)) extern void __wasm_call_ctors(void);
 extern void __init_libc(char **envp, char *pn);
 extern void exit(int status) __attribute__((noreturn));
 
-static char g_start_argv_buf[4096];
-static char g_start_env_buf[8192];
+static int g_vmia_ctors_ran = 0;
+static int g_vmia_libc_inited = 0;
+static size_t g_start_argc = 0;
+static char **g_start_argv = NULL;
+
+static char g_start_argv_buf[32768];
+static char g_start_env_buf[32768];
 static uintptr_t g_start_stack[1024];
 
 static size_t vmia_read_proc_file(const char *path, char *buf, size_t cap) {
@@ -1075,7 +1108,9 @@ static size_t vmia_read_proc_file(const char *path, char *buf, size_t cap) {
     return total;
 }
 
-void _start(void) {
+static void __vmia_init_libc_once(void) {
+    if (g_vmia_libc_inited) return;
+    g_vmia_libc_inited = 1;
     size_t sp = 1; /* g_start_stack[0] = argc */
     size_t alen = vmia_read_proc_file("/proc/self/cmdline", g_start_argv_buf, sizeof(g_start_argv_buf));
     size_t argc = 0;
@@ -1112,10 +1147,21 @@ void _start(void) {
     g_start_stack[sp++] = 0;
     g_start_stack[sp++] = 0;
 
-    char **argv = (char **)&g_start_stack[1];
+    g_start_argc = argc;
+    g_start_argv = (char **)&g_start_stack[1];
     char **envp = (char **)&g_start_stack[1 + argc + 1];
-    __init_libc(envp, argv[0]);
-    int rc = __main_argc_argv ? __main_argc_argv((int)argc, argv)
-           : main ? main((int)argc, argv) : 0;
+    __init_libc(envp, g_start_argv[0]);
+}
+
+__attribute__((__constructor__(101))) static void __vmia_ctor_sentinel(void) {
+    g_vmia_ctors_ran = 1;
+    __vmia_init_libc_once();
+}
+
+void _start(void) {
+    __vmia_init_libc_once();
+    if (!g_vmia_ctors_ran && __wasm_call_ctors) __wasm_call_ctors();
+    int rc = __main_argc_argv ? __main_argc_argv((int)g_start_argc, g_start_argv)
+           : main ? main((int)g_start_argc, g_start_argv) : 0;
     exit(rc);
 }

@@ -963,22 +963,185 @@ int main(int argc, char **argv) {
 }
 `);
 
+// Shared library loaded with RTLD_LOCAL to verify self-GOT (GOT.func + GOT.mem) and path normalization
+fs.writeFileSync(path.join(srcDir, 'liblocal_got.c'), `
+int local_var = 1234;
+int local_helper(int x) { return x + local_var; }
+int local_call_via_got(int x) {
+    int (*volatile fp)(int) = local_helper;
+    int *volatile vp = &local_var;
+    if (!fp || !vp) return -1;
+    return fp(x) + *vp;
+}
+`);
+
+// Round-4 (Our-Glue 5-agent audit) C torture tests (static binary)
+fs.writeFileSync(path.join(srcDir, 'test_rt5.c'), `
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <asm/bitsperlong.h>
+
+static int g_ctor_ran = 0;
+__attribute__((constructor)) static void my_static_ctor(void) {
+    g_ctor_ran = 42;
+}
+
+static void *dummy_thr(void *p) { return p; }
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+
+    if (strcmp(mode, "static_ctors_and_headers") == 0) {
+        if (g_ctor_ran != 42) return 1;
+        if (__BITS_PER_LONG != 32) return 2;
+#if !defined(__linux__) || !defined(__unix__)
+        return 3;
+#endif
+        intptr_t v = (intptr_t)123456;
+        char fbuf[32];
+        snprintf(fbuf, sizeof(fbuf), "%" PRIdPTR, v);
+        if (strcmp(fbuf, "123456") != 0) return 4;
+        pthread_t th;
+        int rc = pthread_create(&th, NULL, dummy_thr, NULL);
+        if (rc != ENOSYS && rc != EAGAIN) return 5;
+        printf("CTORS_HDR_OK:%d,%d,%s,%d\\n", g_ctor_ran, __BITS_PER_LONG, fbuf, rc != 0 ? 1 : 0);
+        return 0;
+    }
+
+    if (strcmp(mode, "getcwd_no_clobber") == 0) {
+        char buf[128];
+        memset(buf, 0x5a, sizeof(buf));
+        if (!getcwd(buf, sizeof(buf))) return 1;
+        size_t len = strlen(buf);
+        for (size_t i = len + 1; i < sizeof(buf); ++i) {
+            if ((unsigned char)buf[i] != 0x5a) return 2;
+        }
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) return 3;
+        const char *msg = "hello_trunc";
+        if (send(sv[0], msg, strlen(msg), 0) != (ssize_t)strlen(msg)) return 4;
+        char rbuf[32];
+        memset(rbuf, 0x6b, sizeof(rbuf));
+        ssize_t n = recvfrom(sv[1], rbuf, 0, MSG_PEEK | MSG_TRUNC, NULL, NULL);
+        if (n != (ssize_t)strlen(msg)) return 5;
+        for (size_t i = 0; i < sizeof(rbuf); ++i) {
+            if ((unsigned char)rbuf[i] != 0x6b) return 6;
+        }
+        close(sv[0]); close(sv[1]);
+        printf("GETCWD_RECV0_OK:%zu,%zd\\n", len, n);
+        return 0;
+    }
+
+    if (strcmp(mode, "map_shared_msync_ro") == 0) {
+        int fd = open("/tmp/shm_r4.bin", O_CREAT | O_TRUNC | O_RDWR, 0600);
+        if (fd < 0) return 1;
+        if (write(fd, "AAAAAAAA", 8) != 8) return 2;
+        char *rw = (char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (rw == MAP_FAILED) return 3;
+        char *ro = (char *)mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        if (ro == MAP_FAILED) return 4;
+        memcpy(rw, "BBBBBBBB", 8);
+        if (msync(rw, 4096, MS_SYNC) != 0) return 5;
+        // Unmapping PROT_READ MAP_SHARED must NOT overwrite "BBBBBBBB" with stale "AAAAAAAA"!
+        if (munmap(ro, 4096) != 0) return 6;
+        char check[9] = {0};
+        if (pread(fd, check, 8, 0) != 8) return 7;
+        munmap(rw, 4096);
+        close(fd);
+        printf("SHM_RO_OK:%s\\n", check);
+        return 0;
+    }
+
+    if (strcmp(mode, "execve_long_arg") == 0) {
+        if (argc >= 3 && strcmp(argv[2], "child") == 0) {
+            size_t alen = argc >= 4 ? strlen(argv[3]) : 0;
+            int ok = (alen == 3500 && argv[3][0] == 'Y' && argv[3][3499] == 'Z');
+            printf("EXEC_LONG_OK:%zu,%d\\n", alen, ok);
+            return ok ? 0 : 10;
+        }
+        char *bige = (char *)malloc(8 + 6001);
+        memcpy(bige, "BIG_ENV=", 8);
+        memset(bige + 8, 'X', 6000);
+        bige[8 + 5999] = 'Z';
+        bige[8 + 6000] = '\\0';
+        char *biga = (char *)malloc(3501);
+        memset(biga, 'Y', 3500);
+        biga[3499] = 'Z';
+        biga[3500] = '\\0';
+        char *nargv[] = { "/bin/test_rt5", "execve_long_arg", "child", biga, NULL };
+        char *nenvp[] = { bige, NULL };
+        execve("/bin/test_rt5", nargv, nenvp);
+        return 11;
+    }
+
+    if (strcmp(mode, "rtld_local_got") == 0) {
+        void *h1 = dlopen("/lib/wasm32//./liblocal_got.so", RTLD_NOW | RTLD_LOCAL);
+        if (!h1) return 1;
+        void *h2 = dlopen("/lib/wasm32/liblocal_got.so", RTLD_NOW | RTLD_LOCAL);
+        if (!h2 || h1 != h2) return 2;
+        int (*fn)(int) = (int (*)(int))dlsym(h1, "local_call_via_got");
+        if (!fn) return 3;
+        int r = fn(10);
+        dlclose(h2);
+        dlclose(h1);
+        printf("RTLD_LOCAL_OK:%d\\n", r);
+        return 0;
+    }
+
+    return 97;
+}
+`);
+
+// Round-4 C++ static constructor + cxx_wrapper trailing flags / --sysroot / -pthread test
+fs.writeFileSync(path.join(srcDir, 'test_rt5_cpp.cpp'), `
+#include <cstdio>
+#include <string>
+struct GlobalInit {
+    int v;
+    std::string s;
+    GlobalInit() : v(MY_TRAIL_VAL), s("STATIC_CTOR_OK") {}
+};
+static GlobalInit g_init;
+int main() {
+    std::printf("%s:%d\\n", g_init.s.c_str(), g_init.v);
+    return (g_init.v == 77 && g_init.s == "STATIC_CTOR_OK") ? 0 : 1;
+}
+`);
+
 const libJmpPath = path.join(rootDir, 'lib', 'wasm32', 'libjmp.so');
 const libRt3Path = path.join(rootDir, 'lib', 'wasm32', 'libtest_rt3.so');
+const libLocalGotPath = path.join(rootDir, 'lib', 'wasm32', 'liblocal_got.so');
 const binSjljPath = path.join(rootDir, 'bin', 'test_sjlj_sig');
 const binTtyPath = path.join(rootDir, 'bin', 'test_tty_sigint');
 const binRt2Path = path.join(rootDir, 'bin', 'test_rt2');
 const binRt2CppPath = path.join(rootDir, 'bin', 'test_rt2_cpp');
 const binRt3Path = path.join(rootDir, 'bin', 'test_rt3');
 const binRt4Path = path.join(rootDir, 'bin', 'test_rt4');
+const binRt5Path = path.join(rootDir, 'bin', 'test_rt5');
+const binRt5CppPath = path.join(rootDir, 'bin', 'test_rt5_cpp');
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libjmp.c'), '-o', libJmpPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libtest_rt3.c'), '-o', libRt3Path], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', '-shared', '-Wl,-soname=liblocal_got.so', path.join(srcDir, 'liblocal_got.c'), '-o', libLocalGotPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_sjlj_sig.c'), libJmpPath, '-o', binSjljPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_tty_sigint.c'), '-o', binTtyPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt2.c'), '-o', binRt2Path], { stdio: 'inherit' });
 execFileSync(vmiaCxx, ['-O2', '-std=c++17', path.join(srcDir, 'test_rt2_cpp.cpp'), '-o', binRt2CppPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'test_rt3.c'), '-o', binRt3Path], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt4.c'), '-o', binRt4Path], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt5.c'), '-o', binRt5Path], { stdio: 'inherit' });
+// Intentionally pass source BEFORE flags + --sysroot=... + -pthread to lock cxx_wrapper two-pass parsing!
+execFileSync(vmiaCxx, [path.join(srcDir, 'test_rt5_cpp.cpp'), '-DMY_TRAIL_VAL=77', '--sysroot=/tmp', '-pthread', '-O2', '-std=c++17', '-o', binRt5CppPath], { stdio: 'inherit' });
 
 const packPath = path.join(outDir, 'root.pack');
 execFileSync('python3', [path.join(repoRoot, 'runtime', 'tools', 'pack_rootfs.py'), rootDir, packPath], { stdio: 'inherit' });
@@ -1176,4 +1339,12 @@ await runCheck('multi_sig_syscall', '/bin/test_rt4', ['multi_sig_syscall'], 0, '
 await runCheck('sigreturn_pending', '/bin/test_rt4', ['sigreturn_pending'], 0, 'SIGRET_PEND_OK:2');
 await runCheck('cmsg_err_and_opt', '/bin/test_rt4', ['cmsg_err_and_opt'], 0, 'CMSG_ERR_OPT_OK');
 
-console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (34 cases locked) ok');
+// Runs 35..40: Round-4 (Our-Glue 5-agent audit) regressions
+await runCheck('static_ctors_and_headers', '/bin/test_rt5', ['static_ctors_and_headers'], 0, 'CTORS_HDR_OK:42,32,123456,1');
+await runCheck('getcwd_no_clobber', '/bin/test_rt5', ['getcwd_no_clobber'], 0, 'GETCWD_RECV0_OK:1,11');
+await runCheck('map_shared_msync_ro', '/bin/test_rt5', ['map_shared_msync_ro'], 0, 'SHM_RO_OK:BBBBBBBB');
+await runCheck('execve_long_arg', '/bin/test_rt5', ['execve_long_arg'], 0, 'EXEC_LONG_OK:3500,1');
+await runCheck('rtld_local_got', '/bin/test_rt5', ['rtld_local_got'], 0, 'RTLD_LOCAL_OK:2478');
+await runCheck('cxx_static_ctor_and_flags', '/bin/test_rt5_cpp', [], 0, 'STATIC_CTOR_OK:77');
+
+console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (40 cases locked) ok');

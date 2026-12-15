@@ -370,16 +370,36 @@ function rewriteFunctionBody(
   let maxArgI32 = 0, maxArgI64 = 0, maxArgF32 = 0, maxArgF64 = 0;
 
   const isNumType = t => t === VALTYPE_I32 || t === VALTYPE_I64 || t === VALTYPE_F32 || t === VALTYPE_F64;
-  let unsafeBlockStack = !allLocalTypes.every(isNumType);
+  let unsafeBlockStack = !allLocalTypes.every(isNumType) || !funcType.results.every(isNumType);
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
     if (ins.op === 0xfd) unsafeBlockStack = true;
     if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) {
       if (ins.op === 0x04 && !unreachable) valStack.pop(); // if condition
+      let bParams = [];
+      let bResults = [];
+      if (ins.blockType === 0x40) {
+        bResults = [];
+      } else if (isNumType(ins.blockType)) {
+        bResults = [ins.blockType];
+      } else if (ins.blockType >= 0 && types[ins.blockType]) {
+        bParams = types[ins.blockType].params;
+        bResults = types[ins.blockType].results;
+        if (!bParams.every(isNumType) || !bResults.every(isNumType)) unsafeBlockStack = true;
+      } else {
+        unsafeBlockStack = true;
+      }
+      if (!unreachable && bParams.length > 0) {
+        valStack.length = Math.max(0, valStack.length - bParams.length);
+      }
+      const baseDepth = valStack.length;
       const s = new Set();
       blockSites.set(i, s);
-      blockStack.push({idx: i, op: ins.op, inElse: false, inCatch: false, sites: s, elseSet: null, entryDepth: unreachable ? 0 : valStack.length});
-      stackFrames.push({baseDepth: valStack.length, results: blockResults(ins.blockType), outerUnreachable: unreachable});
+      blockStack.push({idx: i, op: ins.op, inElse: false, inCatch: false, sites: s, elseSet: null, entryDepth: unreachable ? 0 : baseDepth});
+      stackFrames.push({baseDepth, params: bParams, results: bResults, outerUnreachable: unreachable});
+      if (!unreachable && bParams.length > 0) {
+        for (const pt of bParams) valStack.push(pt);
+      }
     } else if (ins.op === 0x05) {
       const top = blockStack[blockStack.length - 1];
       top.inElse = true;
@@ -388,6 +408,9 @@ function rewriteFunctionBody(
       const sf = stackFrames[stackFrames.length - 1];
       valStack.length = sf.baseDepth;
       unreachable = sf.outerUnreachable;
+      if (!unreachable && sf.params.length > 0) {
+        for (const pt of sf.params) valStack.push(pt);
+      }
     } else if (ins.op === 0x07 || ins.op === 0x19) { // catch / catch_all
       const top = blockStack[blockStack.length - 1];
       top.inCatch = true;
@@ -418,7 +441,10 @@ function rewriteFunctionBody(
         }
         const isIndirect = ins.op === 0x11;
         const ft = isIndirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
-        const callArgTypes = isIndirect ? [...ft.params, VALTYPE_I32] : ft.params;
+        if (!ft || ft.results.length > 1 || !ft.params.every(isNumType) || !ft.results.every(isNumType)) {
+          unsafeBlockStack = true;
+        }
+        const callArgTypes = ft ? (isIndirect ? [...ft.params, VALTYPE_I32] : ft.params) : [];
         const spillCount = Math.max(0, valStack.length - callArgTypes.length);
         ins.spillTypes = valStack.slice(0, spillCount);
         // Count max spill & arg locals needed per type
@@ -436,7 +462,8 @@ function rewriteFunctionBody(
         if (spillCount > 0) {
           let ai32 = 0, ai64 = 0, af32 = 0, af64 = 0;
           for (const t of callArgTypes) {
-            if (t === VALTYPE_I32) ai32++; else if (t === VALTYPE_I64) ai64++;
+            if (!isNumType(t)) unsafeBlockStack = true;
+            else if (t === VALTYPE_I32) ai32++; else if (t === VALTYPE_I64) ai64++;
             else if (t === VALTYPE_F32) af32++; else af64++;
           }
           if (ai32 > maxArgI32) maxArgI32 = ai32;
@@ -860,6 +887,104 @@ function shiftGlobalRefsInCode(buf, bodyStart, bodyEnd, minIdx) {
   return new Uint8Array(out);
 }
 
+function shiftGlobalRefsInConstExpr(buf, p, out, minIdx) {
+  while (buf[p] !== 0x0b) {
+    const st = stepInstr(buf, p);
+    if (st.op === 0x23 && st.imm0 >= minIdx) {
+      out.push(0x23);
+      writeUleb(out, st.imm0 + 1);
+    } else {
+      for (let k = p; k < st.next; ++k) out.push(buf[k]);
+    }
+    p = st.next;
+  }
+  out.push(0x0b);
+  return p + 1;
+}
+
+function shiftGlobalRefsInGlobal(buf, globalSec, minIdx) {
+  let p = globalSec.dataStart;
+  let n; [n, p] = readUleb(buf, p);
+  const out = [];
+  writeUleb(out, n);
+  for (let i = 0; i < n; ++i) {
+    out.push(buf[p++], buf[p++]); // valtype, mut
+    p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+  }
+  const hdr = [6];
+  writeUleb(hdr, out.length);
+  return new Uint8Array([...hdr, ...out]);
+}
+
+function shiftGlobalRefsInElement(buf, elemSec, minIdx) {
+  let p = elemSec.dataStart;
+  let n; [n, p] = readUleb(buf, p);
+  const out = [];
+  writeUleb(out, n);
+  const copyUleb = () => { let v; [v, p] = readUleb(buf, p); writeUleb(out, v); return v; };
+  for (let i = 0; i < n; ++i) {
+    const flags = copyUleb();
+    if (flags === 0) {
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) copyUleb();
+    } else if (flags === 1 || flags === 3) {
+      out.push(buf[p++]); // elemkind
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) copyUleb();
+    } else if (flags === 2) {
+      copyUleb(); // tableidx
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+      out.push(buf[p++]); // elemkind
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) copyUleb();
+    } else if (flags === 4) {
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+    } else if (flags === 5 || flags === 7) {
+      out.push(buf[p++]); // reftype
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+    } else if (flags === 6) {
+      copyUleb(); // tableidx
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+      out.push(buf[p++]); // reftype
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+    } else {
+      return buf.subarray(elemSec.start, elemSec.end);
+    }
+  }
+  const hdr = [9];
+  writeUleb(hdr, out.length);
+  return new Uint8Array([...hdr, ...out]);
+}
+
+function shiftGlobalRefsInData(buf, dataSec, minIdx) {
+  let p = dataSec.dataStart;
+  let n; [n, p] = readUleb(buf, p);
+  const out = [];
+  writeUleb(out, n);
+  for (let i = 0; i < n; ++i) {
+    let flags; [flags, p] = readUleb(buf, p);
+    writeUleb(out, flags);
+    if (flags === 0) {
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+    } else if (flags === 2) {
+      let memidx; [memidx, p] = readUleb(buf, p);
+      writeUleb(out, memidx);
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+    }
+    let len; [len, p] = readUleb(buf, p);
+    writeUleb(out, len);
+    for (let k = 0; k < len; ++k) out.push(buf[p++]);
+  }
+  const hdr = [11];
+  writeUleb(hdr, out.length);
+  return new Uint8Array([...hdr, ...out]);
+}
+
 function shiftGlobalRefsInExport(buf, exportSec, minIdx) {
   let p = exportSec.dataStart;
   let n; [n, p] = readUleb(buf, p);
@@ -1133,8 +1258,11 @@ export function instrumentNativeWasm(bytes) {
   const parts = [buf.subarray(0, 8)];
   for (const sec of sections) {
     if (sec.id === 2) parts.push(newImportSec);
+    else if (sec.id === 6 && needGlobalShift) parts.push(shiftGlobalRefsInGlobal(buf, sec, asyncGlobalIdx));
     else if (sec.id === 7 && needGlobalShift) parts.push(shiftGlobalRefsInExport(buf, sec, asyncGlobalIdx));
+    else if (sec.id === 9 && needGlobalShift) parts.push(shiftGlobalRefsInElement(buf, sec, asyncGlobalIdx));
     else if (sec.id === 10) parts.push(newCodeSec);
+    else if (sec.id === 11 && needGlobalShift) parts.push(shiftGlobalRefsInData(buf, sec, asyncGlobalIdx));
     else parts.push(buf.subarray(sec.start, sec.end));
   }
   let totalLen = 0;
