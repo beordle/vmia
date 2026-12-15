@@ -1,7 +1,11 @@
 #!/bin/sh
 # Build checks that run on any Linux machine. Every refactoring step must pass them.
 #
-#   sh runtime/tools/check_build.sh [--full | --all-quick | --only A,B,...] [OUT_DIR]
+#   sh runtime/tools/check_build.sh [--full | --all-quick | --only A,B,...] [--require A,B,...] [OUT_DIR]
+#
+# --require names letters that must run here: one that would say it skipped (a tool or a browser
+# missing on the machine) fails instead. The project's runners require what they are set up for,
+# so that a gate cannot pass on a check that did not run (runtime/refactor/53-merge-queue.md, 6.7).
 #
 # Levels. The default checks what the changes call for: the letters that the table "scenarios"
 # below gives the paths changed since the merge base with CHECK_BASE (committed or not, and new
@@ -522,8 +526,10 @@ choose_by_changes() {
 }
 
 only=
+required=
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --require) required=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
         --full) only=$full; shift ;;
         --all-quick) only=$quick; shift ;;
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
@@ -552,7 +558,12 @@ objects_init "$runtime"
 
 want() { case "$only" in *"$1"*) return 0 ;; esac; return 1; }
 pass() { printf 'check %s: ok\n' "$1"; }
-skip() { printf 'check %s: skipped (%s)\n' "$1" "$2"; }
+skip() {
+    case "$required" in
+    *"$1"*) fail "$1" "required here, but it would skip: $2" ;;
+    *) printf 'check %s: skipped (%s)\n' "$1" "$2" ;;
+    esac
+}
 fail() { printf 'check %s: FAILED (%s)\n' "$1" "$2"; failed="$failed $1"; }
 need_zig() {
     if ! command -v "$zig" >/dev/null 2>&1; then
