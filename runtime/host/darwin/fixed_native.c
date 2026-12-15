@@ -811,11 +811,13 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
             memory->fixed_backing = NULL;
         }
         uint64_t prog_bias = 0;
-        uint64_t prog_hint = !program->fixed &&
-                                     (darwin_space_identity(space) ||
-                                      (space->kind == DARWIN_SPACE_CHUNKED && space->snapshots))
-                                 ? MM_ARENA_PROGRAMS
-                                 : 0;
+        uint64_t prog_hint = 0;
+        if (!program->fixed) {
+            if (space->kind == DARWIN_SPACE_SUBPAGES && process && process->machine == GUEST_X86_64)
+                prog_hint = space->arena;
+            else if (darwin_space_identity(space) || (space->kind == DARWIN_SPACE_CHUNKED && space->snapshots))
+                prog_hint = MM_ARENA_PROGRAMS;
+        }
         const char *err = load_interpreter_segments(self, program, program_file, page, regions, &prog_bias,
                                                     program->fixed, prog_hint);
         if (err) { free(regions); return err; }

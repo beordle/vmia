@@ -466,6 +466,7 @@ arch/ir/ir_cache.c
 arch/ir/ir_check.c
 arch/ir/ir_interp.c
 arch/ir/ir_jit.c
+arch/ir/ir_jit_share.c
 arch/ir/ir_print.c
 arch/ir/opt.c
 arch/ir/wasm.c

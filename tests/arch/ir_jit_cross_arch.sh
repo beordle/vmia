@@ -1082,6 +1082,179 @@ static int run_arena_flush_stress(const char *elf_path, const char *want_msg, ui
     return rc;
 }
 
+typedef struct {
+    uint64_t code_lo, code_hi;
+    uint64_t ino;
+} TestShareRegion;
+
+static int test_share_key_cb(void *ctx, uint64_t pc, size_t len, IrJitShareKey *out) {
+    const TestShareRegion *r = (const TestShareRegion *)ctx;
+    size_t span = len ? len : 1u;
+    if (pc < r->code_lo || span > r->code_hi - pc) return 0;
+    *out = (IrJitShareKey){
+        .dev = 0x1234u,
+        .ino = r->ino,
+        .file_size = r->code_hi - r->code_lo,
+        .mtime_ns = UINT64_C(1700000000123456789),
+        .ctime_ns = UINT64_C(1700000000123456789),
+        .file_offset = pc - r->code_lo,
+        .pc = pc,
+        .flavor = 0x77u,
+    };
+    return 1;
+}
+
+// Cross-process shared code cache test (under ASan/UBSan):
+//  1) Process 1 compiles & publishes all read-only ELF blocks, then is completely destroyed & freed.
+//  2) Process 2 runs in a separate GuestImage + tiny 8 KiB private arena -> 100% shared_hits, 0 compiles!
+//  3) Process 3 maps mutated bytes under the exact same file key (DT_TEXTREL / racily-dirty simulation)
+//     -> byte verification rejects stale shared entry (shared_hits == 0) and runs mutated code!
+static int test_ir_jit_share(const char *elf_path, const char *want_msg) {
+    size_t meta_cap = 2u * 1024u * 1024u;
+    size_t code_cap = 512u * 1024u;
+    void *meta_buf = NULL;
+    if (posix_memalign(&meta_buf, 16, meta_cap) != 0 || !meta_buf) return -1;
+    uint8_t *code_buf = alloc_exec(code_cap);
+    if (!code_buf) { free(meta_buf); return -2; }
+
+    IrJitShareExecOps sops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    IrJitShare share;
+    if (ir_jit_share_init(&share, (uint8_t *)meta_buf, meta_cap, code_buf, code_cap, &sops) != 0) {
+        munmap(code_buf, code_cap); free(meta_buf); return -3;
+    }
+    IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+
+    uint64_t p1_shared_compiled = 0;
+    uint64_t entry_pc = 0;
+    TestShareRegion reg = {.code_lo = 0, .code_hi = 0x800000u, .ino = 0x998877u};
+
+    // Process 1: cold compile & publish, then completely destroy jit1 & img1 (ASan UAF check on &entry->block!)
+    {
+        GuestImage img1;
+        if (load_elf(elf_path, &img1) != 0) { munmap(code_buf, code_cap); free(meta_buf); return -4; }
+        entry_pc = img1.entry;
+#if defined(IRJIT_GUEST_AARCH64)
+        AArch64CpuState st1; aarch64_cpu_state_init(&st1, NULL);
+        st1.pc = img1.entry; st1.sp = GUEST_ARENA_SIZE - 4096u;
+        const IrGuest *guest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+        X86CpuState st1; x86_cpu_state_init(&st1, NULL);
+        st1.rip = img1.entry; st1.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+        const IrGuest *guest = &x86_ir_guest;
+#endif
+        _Atomic uint64_t gen1 = 1;
+        IrMemory mem1 = {.ctx = &img1, .delta = (uintptr_t)img1.mem, .limit = img1.size, .read = mem_read, .write = mem_write};
+        IrCacheHost host1 = {.ctx = &img1, .guest = guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen1, .owner = 101};
+        uint8_t *priv1 = alloc_exec(65536u);
+        IrJit jit1;
+        if (!priv1 || ir_jit_init(&jit1, host_ir_emit, priv1, 65536u, &eops, 10) != 0) {
+            if (priv1) munmap(priv1, 65536u);
+            free(img1.mem); munmap(code_buf, code_cap); free(meta_buf); return -5;
+        }
+        ir_jit_enable_fast(&jit1, NULL, NULL);
+        ir_jit_attach_share(&jit1, &share, test_share_key_cb, &reg);
+        int rc = 0;
+        while (!img1.exited) {
+            IrExit ex; uint64_t ran = 0;
+            if (ir_jit_run(&jit1, &host1, &st1, &mem1, 100000, &ran, &ex) != 0) { rc = -6; break; }
+            if (ex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img1, &st1)) break; }
+            else if (ex.kind != IR_EXIT_JUMP) { rc = -7; break; }
+        }
+        p1_shared_compiled = jit1.stats.shared_compiled;
+        if (rc == 0 && (img1.exit_code != 42 || strcmp(img1.out_buf, want_msg) != 0 || p1_shared_compiled == 0 ||
+                        p1_shared_compiled != jit1.stats.jit_compiled)) rc = -8;
+        ir_jit_destroy(&jit1);
+        munmap(priv1, 65536u);
+        free(img1.mem);
+        if (rc != 0) { munmap(code_buf, code_cap); free(meta_buf); return rc; }
+    }
+
+    // Process 2: warm adopt in separate GuestImage + tiny 8 KiB private arena -> 0 compiles, 100% shared hits!
+    {
+        GuestImage img2;
+        if (load_elf(elf_path, &img2) != 0) { munmap(code_buf, code_cap); free(meta_buf); return -9; }
+#if defined(IRJIT_GUEST_AARCH64)
+        AArch64CpuState st2; aarch64_cpu_state_init(&st2, NULL);
+        st2.pc = img2.entry; st2.sp = GUEST_ARENA_SIZE - 4096u;
+        const IrGuest *guest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+        X86CpuState st2; x86_cpu_state_init(&st2, NULL);
+        st2.rip = img2.entry; st2.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+        const IrGuest *guest = &x86_ir_guest;
+#endif
+        _Atomic uint64_t gen2 = 1;
+        IrMemory mem2 = {.ctx = &img2, .delta = (uintptr_t)img2.mem, .limit = img2.size, .read = mem_read, .write = mem_write};
+        IrCacheHost host2 = {.ctx = &img2, .guest = guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen2, .owner = 202};
+        uint8_t *priv2 = alloc_exec(8192u);
+        IrJit jit2;
+        if (!priv2 || ir_jit_init(&jit2, host_ir_emit, priv2, 8192u, &eops, 10) != 0) {
+            if (priv2) munmap(priv2, 8192u);
+            free(img2.mem); munmap(code_buf, code_cap); free(meta_buf); return -10;
+        }
+        ir_jit_enable_fast(&jit2, NULL, NULL);
+        ir_jit_attach_share(&jit2, &share, test_share_key_cb, &reg);
+        int rc = 0;
+        while (!img2.exited) {
+            IrExit ex; uint64_t ran = 0;
+            if (ir_jit_run(&jit2, &host2, &st2, &mem2, 100000, &ran, &ex) != 0) { rc = -11; break; }
+            if (ex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img2, &st2)) break; }
+            else if (ex.kind != IR_EXIT_JUMP) { rc = -12; break; }
+        }
+        if (rc == 0 && (img2.exit_code != 42 || strcmp(img2.out_buf, want_msg) != 0 ||
+                        jit2.stats.jit_compiled != 0 || jit2.stats.shared_hits != p1_shared_compiled)) {
+            rc = -13;
+        }
+        ir_jit_destroy(&jit2);
+        munmap(priv2, 8192u);
+        free(img2.mem);
+        if (rc != 0) { munmap(code_buf, code_cap); free(meta_buf); return rc; }
+    }
+
+    // Process 3: adversarial DT_TEXTREL / mutated bytes at identical file key MUST NOT hit stale shared code!
+    {
+        GuestImage img3 = {0};
+        img3.size = GUEST_ARENA_SIZE;
+        img3.mem = (uint8_t *)calloc(1, img3.size);
+        uint8_t *priv3 = alloc_exec(8192u);
+        IrJit jit3;
+        if (!img3.mem || !priv3 || ir_jit_init(&jit3, host_ir_emit, priv3, 8192u, &eops, 6) != 0) {
+            if (priv3) munmap(priv3, 8192u);
+            free(img3.mem); munmap(code_buf, code_cap); free(meta_buf); return -14;
+        }
+        ir_jit_enable_fast(&jit3, NULL, NULL);
+        ir_jit_attach_share(&jit3, &share, test_share_key_cb, &reg);
+        _Atomic uint64_t gen3 = 1;
+        IrMemory mem3 = {.ctx = &img3, .delta = (uintptr_t)img3.mem, .limit = img3.size, .read = mem_read, .write = mem_write};
+        IrExit ex3 = {0};
+        int rc = 0;
+#if defined(IRJIT_GUEST_AARCH64)
+        uint32_t mut[2] = {0xd2866660u, 0xd4000001u}; // movz x0, #0x3333; svc #0
+        memcpy(img3.mem + entry_pc, mut, sizeof(mut));
+        AArch64CpuState st3; aarch64_cpu_state_init(&st3, NULL);
+        st3.pc = entry_pc;
+        IrCacheHost host3 = {.ctx = &img3, .guest = &aarch64_ir_guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen3, .owner = 303};
+        if (ir_jit_step(&jit3, &host3, &st3, &mem3, &ex3) != 0 || ex3.kind != IR_EXIT_SYSCALL ||
+            st3.x[0] != 0x3333u || jit3.stats.shared_hits != 0) rc = -15;
+#elif defined(IRJIT_GUEST_X86_64)
+        uint8_t mut[7] = {0xb8, 0x33, 0x33, 0x00, 0x00, 0x0f, 0x05}; // mov eax, 0x3333; syscall
+        memcpy(img3.mem + entry_pc, mut, sizeof(mut));
+        X86CpuState st3; x86_cpu_state_init(&st3, NULL);
+        st3.rip = entry_pc;
+        IrCacheHost host3 = {.ctx = &img3, .guest = &x86_ir_guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen3, .owner = 303};
+        if (ir_jit_step(&jit3, &host3, &st3, &mem3, &ex3) != 0 || ex3.kind != IR_EXIT_SYSCALL ||
+            st3.gpr[X86_RAX] != 0x3333u || jit3.stats.shared_hits != 0) rc = -15;
+#endif
+        ir_jit_destroy(&jit3);
+        munmap(priv3, 8192u);
+        free(img3.mem);
+        if (rc != 0) { munmap(code_buf, code_cap); free(meta_buf); return rc; }
+    }
+
+    munmap(code_buf, code_cap);
+    free(meta_buf);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) return 2;
     const char *elf_o0 = argv[1];
@@ -1106,11 +1279,16 @@ int main(int argc, char **argv) {
         return 4;
     }
 
-    // 3. Tiny 8 KiB arena flush stress test
+    // 3. Tiny 8 KiB arena flush stress test + cross-process IrJitShare adoption & DT_TEXTREL rejection
     uint64_t flushes = 0;
     if (run_arena_flush_stress(elf_o2, msg2, &flushes) != 0) {
         fprintf(stderr, "%s: 8 KiB arena flush stress failed\n", label);
         return 5;
+    }
+    int share_rc = test_ir_jit_share(elf_o2, msg2);
+    if (share_rc != 0) {
+        fprintf(stderr, "%s: IrJitShare cross-process cache test failed (%d)\n", label, share_rc);
+        return 6;
     }
 
     // 4. 500-block randomized IR differential fuzzer (all i8/i16/i32/i64 ops + boundary operands)

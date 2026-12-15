@@ -220,7 +220,8 @@ int darwin_worker_main(const WorkerStart *start) {
     }
     if (execution.space.kind == DARWIN_SPACE_SUBPAGES) {
         snapshots = 0;
-        darwin_space_randomize(&execution.space, darwin_guest_process()->instance);
+        if (!ir_jit_x86_64)
+            darwin_space_randomize(&execution.space, darwin_guest_process()->instance);
     }
     int boot_darwin = getenv("ELFRUN_DARWIN_INIT") != NULL;
     if (!restoring) {

@@ -1926,10 +1926,21 @@ typedef struct {
     A64JitSpace *space;
 } A64JitThread;
 
+enum {
+    A64_SHARED_META_BYTES = 32u * 1024u * 1024u,
+    A64_SHARED_CODE_BYTES = 32u * 1024u * 1024u,
+    A64_PRIVATE_JIT_BYTES = 2u * 1024u * 1024u,
+};
+
 static struct {
     LinuxSyscallHandler handler;
     LinuxSafePoint safe_point;
     void (*sent_signal)(int signal, siginfo_t *info, void *context);
+    IrJitShare share;
+    void *share_meta_buf;
+    void *share_code_buf;
+    int share_enabled;
+    int root_pid;
 } a64_jit;
 
 static inline A64JitThread *a64_jit_of(LinuxGuestThread *thread) {
@@ -1961,16 +1972,46 @@ static const ExecHooks a64_jit_exec_hooks = {
     .host_unblock = a64_jit_noop,
 };
 
+static void a64_jit_dump_stats_atexit(void) {
+    if (getpid() != a64_jit.root_pid) return;
+    uint64_t pub = 0, hits = 0;
+    size_t mused = 0, cused = 0;
+    if (a64_jit.share_enabled) ir_jit_share_stats(&a64_jit.share, &pub, &hits, &mused, &cused);
+    fprintf(stderr, "[ir-jit-share] enabled=%d published=%llu hits=%llu meta_used=%zu code_used=%zu\n",
+            a64_jit.share_enabled, (unsigned long long)pub, (unsigned long long)hits, mused, cused);
+}
+
 static const char *a64_jit_init(const LinuxEngineConfig *config) {
     a64_jit.handler = config->handler;
     a64_jit.safe_point = config->safe_point;
     a64_jit.sent_signal = config->sent_signal;
+    a64_jit.root_pid = getpid();
     struct sigaction action = {.sa_sigaction = a64_jit_on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigemptyset(&action.sa_mask);
     sigaddset(&action.sa_mask, LINUX_KICK_SIGNAL);
     const int caught[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
     for (size_t i = 0; i < sizeof(caught) / sizeof(caught[0]); ++i)
         if (sigaction(caught[i], &action, NULL)) return "cannot install AArch64 IR JIT signal handlers";
+
+    const char *share_opt = debug_option("shadow-share");
+    int want_share = !(share_opt && strcmp(share_opt, "off") == 0);
+    if (want_share && !a64_jit.share_enabled) {
+        void *mbuf = mmap(NULL, A64_SHARED_META_BYTES, PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        void *cbuf = mmap(NULL, A64_SHARED_CODE_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
+                          MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (mbuf != MAP_FAILED && cbuf != MAP_FAILED &&
+            ir_jit_share_init(&a64_jit.share, (uint8_t *)mbuf, A64_SHARED_META_BYTES,
+                              (uint8_t *)cbuf, A64_SHARED_CODE_BYTES, NULL) == 0) {
+            a64_jit.share_meta_buf = mbuf;
+            a64_jit.share_code_buf = cbuf;
+            a64_jit.share_enabled = 1;
+        } else {
+            if (mbuf != MAP_FAILED) munmap(mbuf, A64_SHARED_META_BYTES);
+            if (cbuf != MAP_FAILED) munmap(cbuf, A64_SHARED_CODE_BYTES);
+        }
+    }
+    if (debug_option("shadow-stats") != NULL) atexit(a64_jit_dump_stats_atexit);
     return NULL;
 }
 
@@ -1994,7 +2035,8 @@ static void a64_jit_free_thread(A64JitThread *jt) {
 static A64JitThread *a64_jit_alloc_thread(A64JitSpace *esp, const A64JitThread *parent,
                                           const void *parent_regs,
                                           uint64_t stack, uint64_t tls) {
-    size_t cap = parent ? (4u * 1024u * 1024u) : (16u * 1024u * 1024u);
+    size_t cap = a64_jit.share_enabled ? A64_PRIVATE_JIT_BYTES
+                                       : (parent ? (4u * 1024u * 1024u) : (16u * 1024u * 1024u));
     void *arena = mmap(NULL, cap, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (arena == MAP_FAILED) return NULL;
@@ -2016,6 +2058,7 @@ static A64JitThread *a64_jit_alloc_thread(A64JitSpace *esp, const A64JitThread *
         free(jt);
         return NULL;
     }
+    if (a64_jit.share_enabled) cross_aarch64_thread_attach_share(jt->core, &a64_jit.share);
     return jt;
 }
 

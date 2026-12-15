@@ -9,6 +9,7 @@
 #include "arch/x86_64/lift.h"
 #include "core/event/futex.h"
 #include "core/event/kernel_lock.h"
+#include "core/fd/sys_file.h"
 #include "core/instance/object.h"
 #include "core/linux_errno.h"
 #include "core/mm/gap_tree.h"
@@ -20,6 +21,7 @@
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
 #include "core/task/vfork.h"
+#include "core/util/debug_options.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
 #include "arch/ir/emit_aarch64.h"
@@ -351,11 +353,20 @@ int cross_x86_64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t en
 // `ExecHooks.invalidate` (`map_gen`) and `KSYS_LOCK_MM_READ`.
 
 enum {
+    CROSS_X64_SHARED_META_BYTES = 32u * 1024u * 1024u,
+    CROSS_X64_SHARED_CODE_BYTES = 32u * 1024u * 1024u,
+    CROSS_X64_PRIVATE_JIT_BYTES = 2u * 1024u * 1024u,
     CROSS_X64_ROOT_JIT_BYTES = 16u * 1024u * 1024u,
     CROSS_X64_THREAD_JIT_BYTES = 4u * 1024u * 1024u,
     CROSS_X64_SLICE_SINGLE = 1024u,
     CROSS_X64_SLICE_MULTI = 256u,
 };
+
+typedef struct {
+    const GuestFileDescription *file;
+    uint64_t map_gen;
+    uint64_t dev, ino, file_size, mtime_ns, ctime_ns;
+} CrossX64FileMemo;
 
 struct CrossX64Thread;
 
@@ -389,6 +400,8 @@ typedef struct CrossX64Thread {
     size_t jit_arena_cap;
     IrJit jit;
     int jit_inited;
+    CrossX64FileMemo share_memo[4];
+    unsigned share_memo_hand;
     uint64_t clear_tid;
     GuestAddress pending_sp;
     GuestAddress pending_entry;
@@ -412,6 +425,14 @@ static struct {
     CrossX64Thread root_thread;
     CrossX64Process *processes;
     CrossX64Thread *buried;
+    IrJitShare share;
+    void *share_meta_buf;
+    size_t share_meta_cap;
+    void *share_code_buf;
+    size_t share_code_cap;
+    int share_enabled;
+    int print_stats;
+    _Atomic int stats_dumped;
     pthread_mutex_t lock;
     int diagnostic_fd;
     int trace;
@@ -523,8 +544,75 @@ static void cross_x64_bury(CrossX64Thread *t) {
     pthread_mutex_unlock(&g_x64.lock);
 }
 
+static int cross_x64_share_key(void *ctx, uint64_t pc, size_t len, IrJitShareKey *out_key) {
+    CrossX64Thread *t = (CrossX64Thread *)ctx;
+    if (!t || !t->proc || !t->proc->space || !out_key) return 0;
+    const GuestMemory *mem = &t->proc->space->memory;
+    size_t span = len ? len : 1u;
+    if (span > UINT64_MAX - pc) return 0;
+    size_t idx = 0;
+    if (!mm_find_region(mem, pc, &idx)) return 0;
+    const GuestRegion *r = guest_region_at(mem, idx);
+    if (pc < r->start.value || span > r->size - (pc - r->start.value)) return 0;
+    if ((r->permissions & (GUEST_EXEC | GUEST_WRITE | GUEST_SHARED | GUEST_ANONYMOUS)) != GUEST_EXEC)
+        return 0;
+    if (!r->mapping.file) return 0;
+
+    uint64_t cur_gen = atomic_load_explicit(&t->proc->map_gen, memory_order_acquire);
+    const CrossX64FileMemo *hit = NULL;
+    for (unsigned i = 0; i < 4u; ++i) {
+        if (t->share_memo[i].file == r->mapping.file && t->share_memo[i].map_gen == cur_gen) {
+            hit = &t->share_memo[i];
+            break;
+        }
+    }
+    CrossX64FileMemo fresh;
+    if (!hit) {
+        const GuestFdResource *res = guest_file_resource(r->mapping.file);
+        KernelStat st = {0};
+        if (!res || !res->ops || !res->ops->stat || res->ops->stat(res->metadata, &st) != 0) return 0;
+        fresh = (CrossX64FileMemo){
+            .file = r->mapping.file,
+            .map_gen = cur_gen,
+            .dev = st.dev ? st.dev : r->mapping.dev,
+            .ino = st.ino ? st.ino : r->mapping.ino,
+            .file_size = (uint64_t)st.size,
+            .mtime_ns = (uint64_t)st.mtime.sec * UINT64_C(1000000000) + (uint64_t)st.mtime.nsec,
+            .ctime_ns = (uint64_t)st.ctime.sec * UINT64_C(1000000000) + (uint64_t)st.ctime.nsec,
+        };
+        unsigned slot = (t->share_memo_hand++) & 3u;
+        t->share_memo[slot] = fresh;
+        hit = &t->share_memo[slot];
+    }
+
+    *out_key = (IrJitShareKey){
+        .dev = hit->dev,
+        .ino = hit->ino,
+        .file_size = hit->file_size,
+        .mtime_ns = hit->mtime_ns,
+        .ctime_ns = hit->ctime_ns,
+        .file_offset = r->mapping.offset + (pc - r->start.value),
+        .pc = pc,
+        .flavor = ((uint64_t)GUEST_X86_64 << 32) | (uint64_t)(uint32_t)g_x64.cpu.baseline,
+    };
+    return 1;
+}
+
+static void cross_x64_dump_stats(void) {
+    if (!g_x64.print_stats) return;
+    if (atomic_exchange_explicit(&g_x64.stats_dumped, 1, memory_order_acq_rel) != 0) return;
+    uint64_t pub = 0, hits = 0;
+    size_t mused = 0, cused = 0;
+    if (g_x64.share_enabled) ir_jit_share_stats(&g_x64.share, &pub, &hits, &mused, &cused);
+    dprintf(g_x64.diagnostic_fd,
+            "[ir-jit-share] enabled=%d published=%llu hits=%llu meta_used=%zu code_used=%zu\n",
+            g_x64.share_enabled, (unsigned long long)pub, (unsigned long long)hits, mused, cused);
+}
+
 static int cross_x64_ensure_jit(CrossX64Thread *t, size_t arena_bytes) {
     if (t->jit_inited) return 0;
+    if (g_x64.share_enabled && arena_bytes > CROSS_X64_PRIVATE_JIT_BYTES)
+        arena_bytes = CROSS_X64_PRIVATE_JIT_BYTES;
     void *arena = mmap(NULL, arena_bytes, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
     if (arena == MAP_FAILED) return -1;
@@ -541,6 +629,8 @@ static int cross_x64_ensure_jit(CrossX64Thread *t, size_t arena_bytes) {
     t->jit_arena_cap = arena_bytes;
     t->jit_inited = 1;
     ir_jit_enable_fast(&t->jit, &t->proc->space->memory, guest_page_host);
+    if (g_x64.share_enabled)
+        ir_jit_attach_share(&t->jit, &g_x64.share, cross_x64_share_key, t);
     return 0;
 }
 
@@ -567,6 +657,7 @@ static void __attribute__((noreturn)) cross_x64_thread_exit(KernelTask *task, in
 static void __attribute__((noreturn)) cross_x64_process_exit(KernelTask *task, int status) {
     (void)task;
     int code = status & 0xff;
+    cross_x64_dump_stats();
     darwin_guest_on_exit(code);
     _exit(code);
 }
@@ -574,6 +665,7 @@ static void __attribute__((noreturn)) cross_x64_process_exit(KernelTask *task, i
 static void __attribute__((noreturn)) cross_x64_process_dies(KernelTask *task, int signal) {
     (void)task;
     int code = 128 + (signal & 0x7f);
+    cross_x64_dump_stats();
     darwin_guest_on_exit(code);
     _exit(code);
 }
@@ -978,7 +1070,6 @@ static int cross_x64_replace_program(KernelProgram *program) {
     guest_regions_dispose(mem);
     darwin_space_reset(space);
     space->next = space->top;
-    darwin_space_randomize(space, proc->process->instance);
 
     GuestAddress sp = {0}, entry = {0};
     KernelImageFile program_file = kernel_program_image(program);
@@ -997,6 +1088,7 @@ static int cross_x64_replace_program(KernelProgram *program) {
     CrossX64Thread *t = cross_x64_thread_of(kernel_current);
     // Non-leader thread calling execve becomes the new thread-group leader (`task->tid == pid`).
     t->dthread.tid = proc->process->pid;
+    memset(t->share_memo, 0, sizeof(t->share_memo));
     if (t->jit_inited) ir_jit_flush(&t->jit);
     x86_cpu_state_init(&t->st, &g_x64.env);
     t->st.rip = entry.value;
@@ -1106,7 +1198,6 @@ static int cross_x64_inprocess_thread_fork(void *ctx, KernelTask *parent_task, K
 static int cross_x64_inprocess_load(void *ctx, KernelInprocessChild *child, void *program_ptr) {
     (void)ctx;
     CrossX64Process *self = child->host;
-    darwin_space_randomize(self->space, self->process->instance);
     KernelProgram *program = program_ptr;
     GuestAddress sp = {0}, entry = {0};
     KernelImageFile program_file = kernel_program_image(program);
@@ -1205,6 +1296,35 @@ int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddre
                             const char *cpu_name, int diagnostic_fd, int trace) {
     g_x64.diagnostic_fd = diagnostic_fd >= 0 ? diagnostic_fd : STDERR_FILENO;
     g_x64.trace = trace;
+    g_x64.print_stats = debug_option("shadow-stats") != NULL;
+
+    const char *share_opt = debug_option("shadow-share");
+    int want_share = !(share_opt && strcmp(share_opt, "off") == 0);
+    if (want_share && !g_x64.share_enabled) {
+        void *mbuf = mmap(NULL, CROSS_X64_SHARED_META_BYTES, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *cbuf = mmap(NULL, CROSS_X64_SHARED_CODE_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+        if (mbuf != MAP_FAILED && cbuf != MAP_FAILED) {
+            IrJitShareExecOps sops = {
+                .ctx = NULL,
+                .begin_write = cross_x64_jit_begin_write,
+                .end_write = cross_x64_jit_end_write,
+            };
+            if (ir_jit_share_init(&g_x64.share, (uint8_t *)mbuf, CROSS_X64_SHARED_META_BYTES,
+                                  (uint8_t *)cbuf, CROSS_X64_SHARED_CODE_BYTES, &sops) == 0) {
+                g_x64.share_meta_buf = mbuf;
+                g_x64.share_meta_cap = CROSS_X64_SHARED_META_BYTES;
+                g_x64.share_code_buf = cbuf;
+                g_x64.share_code_cap = CROSS_X64_SHARED_CODE_BYTES;
+                g_x64.share_enabled = 1;
+            }
+        }
+        if (!g_x64.share_enabled) {
+            if (mbuf != MAP_FAILED) munmap(mbuf, CROSS_X64_SHARED_META_BYTES);
+            if (cbuf != MAP_FAILED) munmap(cbuf, CROSS_X64_SHARED_CODE_BYTES);
+        }
+    }
 
     if (!g_x64.cpu_chosen) {
         const char *cpu_err = cross_x86_64_darwin_choose_cpu(cpu_name);
@@ -1263,6 +1383,7 @@ int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddre
     }
 
     cross_x64_run_loop(main_t);
+    cross_x64_dump_stats();
     return g_x64.root.exit_code;
 }
 

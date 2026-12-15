@@ -59,6 +59,8 @@ CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
 
 void cross_aarch64_thread_free(CrossAArch64Thread *t);
 
+void cross_aarch64_thread_attach_share(CrossAArch64Thread *t, IrJitShare *share);
+
 void cross_aarch64_thread_start(CrossAArch64Thread *t, uint64_t entry, uint64_t sp,
                                 uint64_t tls, void *opaque_regs);
 

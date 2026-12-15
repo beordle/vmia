@@ -24,6 +24,7 @@ struct IrJitSlot {
     size_t code_bytes;
     uint8_t *orig_code;
     size_t orig_len;
+    const IrJitSharedEntry *shared;
 };
 
 static inline uint32_t pc_bucket(uint64_t pc, uint32_t set_mask) {
@@ -52,6 +53,7 @@ static void slot_clear_code(IrJit *jit, IrJitSlot *s) {
     free(s->orig_code);
     s->orig_code = NULL;
     s->orig_len = 0;
+    s->shared = NULL;
 }
 
 static void slot_destroy(IrJit *jit, IrJitSlot *s) {
@@ -95,6 +97,13 @@ void ir_jit_enable_fast(IrJit *jit, void *page_ctx, IrJitPageHostFn page_host) {
     jit->fast_enabled = 1;
     ir_jit_tlb_flush(&jit->fast);
     ir_jit_chain_flush(&jit->fast);
+}
+
+void ir_jit_attach_share(IrJit *jit, IrJitShare *share, IrJitShareKeyFn key_fn, void *key_ctx) {
+    if (!jit) return;
+    jit->share = share;
+    jit->share_key_fn = key_fn;
+    jit->share_key_ctx = key_ctx;
 }
 
 void ir_jit_destroy(IrJit *jit) {
@@ -175,9 +184,12 @@ static int snapshot_guest_code(const IrCacheHost *host, IrJitSlot *s) {
 }
 
 static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
+    const IrBlock *blk = s->shared ? &s->shared->block : &s->block;
+    const uint8_t *orig_code = s->shared ? s->shared->orig_code : s->orig_code;
+    size_t orig_len = s->shared ? s->shared->orig_len : s->orig_len;
     // Never treat a 0-byte (unmapped fetch-fault) block or foreign guest layout as a cache hit.
-    if (s->block.guest != host->guest || s->orig_len == 0 || s->block.nranges == 0 ||
-        s->block.nranges > IR_BLOCK_RANGES) {
+    if (blk->guest != host->guest || orig_len == 0 || blk->nranges == 0 ||
+        blk->nranges > IR_BLOCK_RANGES) {
         return 0;
     }
     uint64_t cur_gen = host->generation ? atomic_load_explicit(host->generation, memory_order_acquire) : 0;
@@ -186,19 +198,19 @@ static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
     }
     size_t at = 0;
     uint8_t stack_buf[256];
-    for (uint32_t i = 0; i < s->block.nranges; ++i) {
-        uint64_t rpc = s->block.ranges[i].pc;
-        size_t rlen = s->block.ranges[i].len;
-        if (at + rlen > s->orig_len) return 0;
+    for (uint32_t i = 0; i < blk->nranges; ++i) {
+        uint64_t rpc = blk->ranges[i].pc;
+        size_t rlen = blk->ranges[i].len;
+        if (at + rlen > orig_len) return 0;
         if (host->same_code) {
-            if (!host->same_code(host->ctx, rpc, s->orig_code + at, rlen)) return 0;
+            if (!host->same_code(host->ctx, rpc, orig_code + at, rlen)) return 0;
         } else {
             size_t off = 0;
             while (off < rlen) {
                 size_t chunk = rlen - off;
                 if (chunk > sizeof(stack_buf)) chunk = sizeof(stack_buf);
                 if (host->read_code(host->ctx, rpc + off, stack_buf, chunk) != chunk) return 0;
-                if (memcmp(stack_buf, s->orig_code + at + off, chunk) != 0) return 0;
+                if (memcmp(stack_buf, orig_code + at + off, chunk) != 0) return 0;
                 off += chunk;
             }
         }
@@ -207,13 +219,14 @@ static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
     if (host->generation) {
         int wr = 0;
         if (host->writable) {
-            for (uint32_t i = 0; i < s->block.nranges; ++i) {
-                if (host->writable(host->ctx, s->block.ranges[i].pc, s->block.ranges[i].len)) {
+            for (uint32_t i = 0; i < blk->nranges; ++i) {
+                if (host->writable(host->ctx, blk->ranges[i].pc, blk->ranges[i].len)) {
                     wr = 1;
                     break;
                 }
             }
         }
+        if (s->shared && wr) return 0;
         s->writable = (uint8_t)wr;
         s->gen = cur_gen;
         s->owner = host->owner;
@@ -221,15 +234,46 @@ static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
     return 1;
 }
 
+static int adopt_shared_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s,
+                             uint64_t pc, uint64_t start_gen, const IrJitSharedEntry *e) {
+    if (ensure_values(jit, e->block.nops) != 0) return -1;
+    slot_clear_code(jit, s);
+#if defined(__aarch64__)
+    __asm__ volatile("isb" ::: "memory");
+#endif
+    s->pc = pc;
+    s->gen = start_gen;
+    s->owner = host->owner;
+    s->writable = 0;
+    s->shared = e;
+    s->fn = (IrJitBlockFn)e->fn;
+    s->code_bytes = e->code_bytes;
+    s->valid = IR_JIT_SLOT_COMPILED;
+    return 0;
+}
+
 static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint64_t pc) {
     // Sample mapping generation BEFORE lifting so any concurrent mmap/munmap invalidates this slot.
     uint64_t start_gen = host->generation ? atomic_load_explicit(host->generation, memory_order_acquire) : 0;
+
+    IrJitShareKey key0;
+    int have_key0 = 0;
+    if (jit->share && jit->share_key_fn && jit->share_key_fn(jit->share_key_ctx, pc, 0, &key0)) {
+        have_key0 = 1;
+        const IrJitSharedEntry *hit = ir_jit_share_lookup(jit->share, host, &key0);
+        if (hit && adopt_shared_slot(jit, host, s, pc, start_gen, hit) == 0) {
+            jit->stats.shared_hits++;
+            return 0;
+        }
+    }
+
     if (!s->block.guest) {
         ir_block_init(&s->block, host->guest);
     } else {
         s->block.guest = host->guest;
     }
     slot_unlink_chain(jit, s);
+    s->shared = NULL;
     ir_block_reset(&s->block, pc);
     if (host->lift(host->ctx, &s->block, pc) != 0 || s->block.oom) {
         slot_clear_code(jit, s);
@@ -243,6 +287,18 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
         slot_clear_code(jit, s);
         return -1;
     }
+
+    if (have_key0 && !s->writable && s->orig_len > 0) {
+        const IrJitSharedEntry *pub = ir_jit_share_publish(
+            jit->share, host, jit->share_key_fn, jit->share_key_ctx,
+            &key0, &s->block, s->orig_code, s->orig_len, (IrJitShareEmitFn)jit->emit);
+        if (pub && adopt_shared_slot(jit, host, s, pc, start_gen, pub) == 0) {
+            jit->stats.jit_compiled++;
+            jit->stats.shared_compiled++;
+            return 0;
+        }
+    }
+
     s->pc = pc;
     s->gen = start_gen;
     s->owner = host->owner;
@@ -253,9 +309,10 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
         size_t rem = (aligned < jit->code_cap) ? (jit->code_cap - aligned) : 0;
         if (rem < IR_JIT_MIN_EMIT_ROOM) {
             if (attempt == 0 && jit->code_used > 0) {
-                // Flush only compiled JIT pointers (preserve s's lifted block & orig_code).
+                // Flush only private compiled JIT pointers (preserve shared entries & s).
                 for (uint32_t i = 0; i < jit->slot_count; ++i) {
-                    if (&jit->slots[i] != s && jit->slots[i].valid == IR_JIT_SLOT_COMPILED) {
+                    if (&jit->slots[i] != s && jit->slots[i].valid == IR_JIT_SLOT_COMPILED &&
+                        !jit->slots[i].shared) {
                         slot_clear_code(jit, &jit->slots[i]);
                     }
                 }
@@ -284,7 +341,8 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
         // If we had a small remaining tail and failed, flush once and retry with full arena.
         if (attempt == 0 && jit->code_used > 0 && rem < jit->code_cap / 2u) {
             for (uint32_t i = 0; i < jit->slot_count; ++i) {
-                if (&jit->slots[i] != s && jit->slots[i].valid == IR_JIT_SLOT_COMPILED) {
+                if (&jit->slots[i] != s && jit->slots[i].valid == IR_JIT_SLOT_COMPILED &&
+                    !jit->slots[i].shared) {
                     slot_clear_code(jit, &jit->slots[i]);
                 }
             }
@@ -362,8 +420,9 @@ static void sync_fast_ctx(IrJit *jit, const IrCacheHost *host, const IrMemory *m
 }
 
 static void maybe_publish_chain(IrJit *jit, const IrCacheHost *host, const IrJitSlot *s) {
+    size_t orig_len = s->shared ? s->shared->orig_len : s->orig_len;
     if (jit->fast_enabled && host->generation != NULL && s->valid == IR_JIT_SLOT_COMPILED &&
-        !s->writable && s->orig_len > 0 && s->code_bytes > IR_JIT_BODY_OFFSET) {
+        !s->writable && orig_len > 0 && s->code_bytes > IR_JIT_BODY_OFFSET) {
         uint32_t cidx = ir_jit_chain_index(s->pc);
         jit->fast.chain[cidx].pc = s->pc;
         jit->fast.chain[cidx].body = (uintptr_t)s->fn + IR_JIT_BODY_OFFSET;
@@ -385,7 +444,8 @@ int ir_jit_step(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory
     if (!s) return -1;
 
     if (s->valid == IR_JIT_SLOT_COMPILED) {
-        if (ensure_values(jit, s->block.nops) != 0) return -1;
+        uint32_t nops = s->shared ? s->shared->block.nops : s->block.nops;
+        if (ensure_values(jit, nops) != 0) return -1;
         exit->kind = 0;
         jit->fast.budget = 0;
         jit->fast.exit = exit;

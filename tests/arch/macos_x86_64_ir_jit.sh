@@ -921,6 +921,99 @@ EOF
 "$zig" cc -target x86_64-linux-musl -O2 -pthread -fPIE -static-pie \
     "$out/redteam.c" -lm -o "$out/root/redteam.elf"
 
+# Build a dynamically mmap'd read-only code module (/lib/plug_code.bin) + two different-sized
+# PT_INTERP (/lib/mini_ld.so) binaries + a 30x vfork+execve subprocess storm driver:
+python3 - "$out/root/lib/plug_code.bin" <<'PYPLUG'
+import sys
+# x86-64 PIC function: uint64_t plug_fn(uint64_t rdi) { for (int ecx=32; ecx; --ecx) rdi = rdi * 13 + 7; return rdi; }
+# 48 89 f8             mov rax, rdi
+# b9 20 00 00 00       mov ecx, 32
+# 48 6b c0 0d          imul rax, rax, 13
+# 48 83 c0 07          add rax, 7
+# ff c9                dec ecx
+# 75 f4                jnz -12
+# c3                   ret
+code = bytes.fromhex("4889f8b920000000486bc00d4883c007ffc975f4c3")
+with open(sys.argv[1], "wb") as f:
+    f.write(code.ljust(4096, b"\x90"))
+PYPLUG
+
+cat >"$out/dyn_plug.c" <<'EOF'
+#include <stdint.h>
+#ifndef EXTRA_PAD_BYTES
+#define EXTRA_PAD_BYTES 16
+#endif
+__attribute__((used)) static const unsigned char g_pad[EXTRA_PAD_BYTES] = {1, 2, 3, 4};
+
+static long sys3(long n, long a, long b, long c) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return r;
+}
+static long sys6(long n, long a, long b, long c, long d, long e, long f) {
+    long r;
+    register long r10 __asm__("r10") = d;
+    register long r8  __asm__("r8")  = e;
+    register long r9  __asm__("r9")  = f;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return r;
+}
+
+void _app_start(void) {
+    // openat(AT_FDCWD=-100, "/lib/plug_code.bin", O_RDONLY=0, 0)
+    long fd = sys6(257, -100, (long)"/lib/plug_code.bin", 0, 0, 0, 0);
+    if (fd < 0) sys3(231, 91, 0, 0);
+    // mmap(NULL, 4096, PROT_READ|PROT_EXEC = 5, MAP_PRIVATE = 2, fd, 0)
+    long addr = sys6(9, 0, 4096, 5, 2, fd, 0);
+    sys3(3, fd, 0, 0); // close(fd)
+    if (addr < 0 && addr > -4096) sys3(231, 92, 0, 0);
+    uint64_t (*fn)(uint64_t) = (uint64_t (*)(uint64_t))(uintptr_t)addr;
+    uint64_t v = fn(0x1234ULL + g_pad[0]);
+    sys3(11, addr, 4096, 0); // munmap
+    sys3(231, (v != 0) ? 0 : 93, 0, 0);
+    __builtin_unreachable();
+}
+EOF
+
+"$zig" cc -target x86_64-linux-musl -O2 -nostdlib -fPIE -pie -DEXTRA_PAD_BYTES=16 \
+    -Wl,-e,_app_start -Wl,--dynamic-linker=/lib/mini_ld.so \
+    "$out/dyn_plug.c" "$out/root/lib/mini_ld.so" -o "$out/root/dyn_plug_a.elf"
+"$zig" cc -target x86_64-linux-musl -O2 -nostdlib -fPIE -pie -DEXTRA_PAD_BYTES=81920 \
+    -Wl,-e,_app_start -Wl,--dynamic-linker=/lib/mini_ld.so \
+    "$out/dyn_plug.c" "$out/root/lib/mini_ld.so" -o "$out/root/dyn_plug_b.elf"
+
+cat >"$out/storm.c" <<'EOF'
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull < 0) return 10;
+    static const char *progs[3] = {"/dyn_plug_a.elf", "/dyn_plug_b.elf", "/child_helper.elf"};
+    for (int i = 0; i < 30; ++i) {
+        const char *p = progs[i % 3];
+        pid_t pid = vfork();
+        if (pid < 0) return 11;
+        if (pid == 0) {
+            dup2(devnull, STDOUT_FILENO);
+            char *argv[] = {(char *)p, "ok", NULL};
+            char *envp[] = {"PATH=/", NULL};
+            execve(p, argv, envp);
+            _exit(99);
+        }
+        int st = 0;
+        if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 12;
+    }
+    close(devnull);
+    puts("STORM_30X_OK");
+    return 0;
+}
+EOF
+"$zig" cc -target x86_64-linux-musl -O2 -fPIE -static-pie \
+    "$out/storm.c" -o "$out/root/storm.elf"
+
 python3 - "$vmia_arm64" "$vmia_rosetta" "$out/root" <<'PY'
 import subprocess, sys, time
 
@@ -949,6 +1042,18 @@ assert "REDTEAM_X64_OK df=1 nested_alt=1 xom_wx=1 vfork_err=1 nonleader_exec=1 r
 
 rc_v2, out_v2, _ = run("VMIA arm64 (--cpu x86-64-v2)", [vmia_arm64, "run", "--engine", "ir-jit", "--cpu", "x86-64-v2", "--root", root, "/redteam.elf", "--check-v2-sigill"])
 assert rc_v2 == 0 and "V2_SIGILL_OK" in out_v2, f"v2 sigill rc={rc_v2} out={out_v2!r}"
+
+import re
+t0_st = time.perf_counter()
+p_st = subprocess.run([vmia_arm64, "run", "--engine", "ir-jit", "--debug", "shadow-stats", "--root", root, "/storm.elf"],
+                      capture_output=True, text=True)
+dt_st = (time.perf_counter() - t0_st) * 1000.0
+m_st = re.search(r"\[ir-jit-share\] enabled=(\d+) published=(\d+) hits=(\d+)", p_st.stderr)
+assert p_st.returncode == 0 and "STORM_30X_OK" in p_st.stdout, f"storm rc={p_st.returncode} out={p_st.stdout!r} err={p_st.stderr!r}"
+assert m_st is not None, f"missing [ir-jit-share] stats in stderr: {p_st.stderr!r}"
+en_v, pub_v, hits_v = int(m_st.group(1)), int(m_st.group(2)), int(m_st.group(3))
+print(f"  {'VMIA arm64 30x dyn exec storm':32s} | rc={p_st.returncode:2d} | {dt_st:7.1f} ms | STORM_30X_OK (published={pub_v} shared_hits={hits_v})")
+assert en_v == 1 and pub_v > 50 and hits_v >= pub_v * 5, f"unexpected share stats: enabled={en_v} published={pub_v} hits={hits_v}"
 
 if vmia_rosetta:
     rc_r, out_r, t_r = run("VMIA Rosetta 2 (x86_64)", [vmia_rosetta, "run", "--root", root, "/bench.elf"])

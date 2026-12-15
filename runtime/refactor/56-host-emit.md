@@ -49,8 +49,9 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
 
 ## 7. 路径 B 已实现内容（跨架构原生 IR JIT：`ir_jit` + 三大基本功 + B2/B4 双向接入）
 
-- `runtime/arch/ir/ir_jit.{h,c}` 与 `runtime/arch/ir/ir_jit_fast.h`：
+- `runtime/arch/ir/ir_jit.{h,c}`、`runtime/arch/ir/ir_jit_fast.h` 与 `runtime/arch/ir/ir_jit_share.{h,c}`：
   - 统一跨架构块级 JIT 缓存（2-way set-associative，自动 Arena 满冲刷、`map_gen` + 代码字节比对 SMC 自修改代码失效、未映射/NX 页 `IR_TRAP_FETCH` 单次执行不驻留缓存或直连链、未支持块透明回退 `ir_interp`）。
+  - **跨进程 / 跨线程只读映像机器码共享池（`IrJitShare`）**：基于 `(dev, ino, file_size, mtime_ns, ctime_ns, file_offset, guest_pc, flavor)` 联合指纹（每线程 4 项 `map_gen` 绑定 `stat` 记忆表免重复系统调用）与 `16K × 4-way` 无锁读 / 有界自旋写只增池，将自包含 `IrBlock` 元数据（`insn_pc[]`/`ops[]`）、原始客体字节快照（拦截 `DT_TEXTREL` 与同 tick 文件改写）与原生机器码统一收敛至扁平 `meta_buf` + `code_buf`（macOS B4 进程内全局 `MAP_JIT` 共享池；Linux B2 `fork` 前预映射 `MAP_SHARED` 跨 OS 子进程共享池；`--debug shadow-share=off` 可关闭对比，`--debug shadow-stats` 输出命中统计），同时将每线程私有可执行 Arena 从 `16 MiB` 降至 `2 MiB`。
   - **三大对称 JIT 基本功 + 算力与信息论下沉**（在 `emit_aarch64.c` 的 `ir_a64_emit_jit` 与 `emit_x86_64.c` 的 `ir_x64_emit_jit` 中双端对称落地）：
     1. **块内线性扫描 SSA 寄存器分配**：`IR_CONST` 零内存开销按需重物化、活跃区间无 C 调用的值优先分配 caller-saved 寄存器池、跨 C 调用的值分配 callee-saved 寄存器池、`IR_V128` `IR_GET`/`IR_PUT` 与 `IR_TERM_*`/`IR_EXIT_IF` 全内联发射（消除每块末尾 C 终结符回调）。
     2. **256 项 4 KiB 页内联软件 TLB**（`IrJitFastCtx.tlb`，覆盖标量 `1/2/4/8B`、向量 `16B` `IR_V128` 含 `IR_MEM_ALIGNED` 对齐校验，以及 `ir_jit_direct_ptr` 驱动的宿主硬件级 `IR_ATOMIC_RMW`/`IR_CMPXCHG` 与跨页非对齐自旋串行化）：读写分离 tag/delta 直接寻址；跨页、权限检查与 CoW 分裂（含 `IR_STORE_STATE` 多字节写触发的 CoW 分裂）统一走慢路径并在 `paged` / `*cow_split` 或 `map_gen` 变更时自动冲刷，与 `core/mm` 完全同步。
@@ -72,9 +73,9 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
   - M1/M2/M3（AArch64）与 M4（x86-64）：`test_aarch64_asm.c`、`test_ir_emit_aarch64.c`、`test_wasm_jit_aarch64.c`、`test_host_emit_x86_64.c` 在严格 ASan/UBSan 下全部通过。
   - A1/A2（原生 WASM）：`tests/arch/wasm_jit_a1_interop.sh` 与 `\0asm` Linux WASI/syscall 接入验证通过。
   - 路径 B（双向跨架构 ELF JIT）：
-    - `tests/arch/ir_jit_cross_arch.sh`：x86-64→AArch64 与 AArch64→x86-64 双向 `-O0`/`-O2` 共 **136,159** 个基本块逐块 Lockstep 全寄存器对比 `ir_interp_exec` 100% 吻合（`fallback=0`），外加 500 块随机 IR 差分模糊、SMC 失效重编译、精确异常 PC 与 8 KiB 微型 Arena 冲刷测试全部通过。
+    - `tests/arch/ir_jit_cross_arch.sh`：x86-64→AArch64 与 AArch64→x86-64 双向 `-O0`/`-O2` 共 **136,159** 个基本块逐块 Lockstep 全寄存器对比 `ir_interp_exec` 100% 吻合（`fallback=0`），外加 500 块随机 IR 差分模糊、SMC 失效重编译、精确异常 PC、8 KiB 微型 Arena 冲刷与 ASan/UBSan 下 `IrJitShare` 跨进程零重编译复用 + `DT_TEXTREL` 脏字节拒绝测试全部通过。
     - `tests/arch/cross_aarch64_elf_smoke.sh`：x86-64 IR JIT 运行完整静态 musl AArch64 ELF（Zstd 7040B 解压 + SHA-256 + 全套 `libm` + 6 组 NEON 向量循环 + `<arm_neon.h>` + POSIX regex + `setjmp` + C11 原子操作，1,499 JIT 块，`fallback=0`）及红队对抗检查（`IR_EXIT_FAULT` + `GuestContext` 恢复、跨异常与显式 `CLREX` 后 `STXR`/`STXP` 失约零写入保护、未映射 PC `IR_TRAP_FETCH` → `SIGSEGV/SEGV_MAPERR`、`vfork` 共享内存 `errno` 与双映射 `MAP_SHARED` W^X JIT）通过。
-    - `tests/arch/macos_x86_64_ir_jit.sh`：Apple Silicon 实机免 Rosetta 2 运行 x86-64 Linux ELF 与 Rosetta 2 输出逐字一致（端到端热态 `169.5–187.9 ms` = 热态 Rosetta 2 的 `0.43x–0.67x`，空进程启动 `62.1 ms` vs Rosetta 2 `183.0 ms` = `0.34x`），覆盖 `PT_INTERP` 动态加载 + vDSO、`fork`/`vfork`/`execve`/`#!` 脚本、多线程 `pthreads` + TLS + `__unmapself` + 并发 `mmap`/`mprotect`/`munmap` `map_gen` 失效压力、`sigaltstack` + `SIGSEGV` `mprotect` 页故障恢复与 `XSAVE` 浮点还原，以及 7 组红队对抗套件（`DF=1` 跨信号清零与还原、嵌套 `sigaltstack` + `SA_RESETHAND` + 栈溢出 `force_sigsegv`、NX 页 `PF_INSTR` 取指异常与双映射 `MAP_SHARED` W^X JIT、`vfork` 共享内存 `ENOENT` 回传、非主线程 `execve` 组长晋升、主线程 `SYS_exit` 存活与 `PTHREAD_MUTEX_ROBUST` `EOWNERDEAD`、多线程并发 `fork` 与 `--cpu x86-64-v2` AVX2 `SIGILL`）；实机完整跑通 Alpine 3.21.3 x86-64 动态 `/bin/sh` 6 级管道与 `apk add tree && tree`。
+    - `tests/arch/macos_x86_64_ir_jit.sh`：Apple Silicon 实机免 Rosetta 2 运行 x86-64 Linux ELF 与 Rosetta 2 输出逐字一致（端到端热态 `146.9–187.9 ms` = 热态 Rosetta 2 的 `0.43x–0.67x`，空进程启动 `51.7–62.1 ms` vs Rosetta 2 `183.0 ms` = `0.28x–0.34x`），覆盖 `PT_INTERP` 动态加载 + vDSO、`fork`/`vfork`/`execve`/`#!` 脚本、多线程 `pthreads` + TLS + `__unmapself` + 并发 `mmap`/`mprotect`/`munmap` `map_gen` 失效压力、`sigaltstack` + `SIGSEGV` `mprotect` 页故障恢复与 `XSAVE` 浮点还原、8 组红队对抗套件，以及 30x 异构 `PT_INTERP` + 动态 `mmap(PROT_EXEC)` 模块子进程风暴共享缓存校验（`80.4 ms`）；Alpine 3.21.3 x86-64 实测 100 次动态 `.so` 子进程风暴（50 次 `/sbin/apk --version` 加载 `ld-musl` + `libapk.so` + `libcrypto.so.3` + `libssl.so.3` + `libz.so.1` + 50 次 `/bin/busybox`）端到端耗时从 `2,625 ms` 降至 **`917.5 ms`（`2.86x` 加速，`published=3,445`，`hits=163,977`，命中率 `97.94%`）**。
 - **后续方向**：
   - 将更多高频打包 SIMD / 整数向量算子按需从 C helper 下沉为宿主原生向量指令；
-  - 探索跨架构 IR JIT 热块跨进程共享缓存或快照（Snapshot/Restore）衔接。
+  - 探索跨实例磁盘级持久化 IR JIT 缓存或快照（Snapshot/Restore）衔接。

@@ -3,6 +3,7 @@
 #include "arch/aarch64/cpu_state.h"
 #include "arch/aarch64/lift.h"
 #include "core/event/kernel_lock.h"
+#include "core/fd/sys_file.h"
 #include "core/linux_errno.h"
 #include "core/mm/mm.h"
 #include "core/task/sys_process.h"
@@ -16,6 +17,12 @@
 _Static_assert(sizeof(struct GuestContext) <= CROSS_AARCH64_CONTEXT_WORDS * sizeof(uint64_t),
                "CROSS_AARCH64_CONTEXT_WORDS fits AArch64 GuestContext");
 
+typedef struct {
+    const GuestFileDescription *file;
+    uint64_t map_gen;
+    uint64_t dev, ino, file_size, mtime_ns, ctime_ns;
+} CrossAArch64FileMemo;
+
 struct CrossAArch64Thread {
     AArch64CpuEnv env;
     AArch64CpuState st;
@@ -24,6 +31,8 @@ struct CrossAArch64Thread {
     int jit_inited;
     GuestMemory *memory;
     _Atomic uint64_t *map_gen;
+    CrossAArch64FileMemo share_memo[4];
+    unsigned share_memo_hand;
 };
 
 static GuestAbi g_aarch64_abi_4k;
@@ -208,6 +217,67 @@ CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
     return t;
 }
 
+static int cross_aarch64_share_key(void *ctx, uint64_t pc, size_t len, IrJitShareKey *out_key) {
+    CrossAArch64Thread *t = (CrossAArch64Thread *)ctx;
+    if (!t || !t->memory || !t->map_gen || !out_key) return 0;
+    const GuestMemory *mem = t->memory;
+    size_t span = len ? len : 1u;
+    if (span > UINT64_MAX - pc) return 0;
+    size_t idx = 0;
+    if (!mm_find_region(mem, pc, &idx)) return 0;
+    const GuestRegion *r = guest_region_at(mem, idx);
+    if (pc < r->start.value || span > r->size - (pc - r->start.value)) return 0;
+    if ((r->permissions & (GUEST_EXEC | GUEST_WRITE | GUEST_SHARED | GUEST_ANONYMOUS)) != GUEST_EXEC)
+        return 0;
+    if (!r->mapping.file) return 0;
+
+    uint64_t cur_gen = atomic_load_explicit(t->map_gen, memory_order_acquire);
+    const CrossAArch64FileMemo *hit = NULL;
+    for (unsigned i = 0; i < 4u; ++i) {
+        if (t->share_memo[i].file == r->mapping.file && t->share_memo[i].map_gen == cur_gen) {
+            hit = &t->share_memo[i];
+            break;
+        }
+    }
+    CrossAArch64FileMemo fresh;
+    if (!hit) {
+        const GuestFdResource *res = guest_file_resource(r->mapping.file);
+        KernelStat st = {0};
+        if (!res || !res->ops || !res->ops->stat || res->ops->stat(res->metadata, &st) != 0) return 0;
+        fresh = (CrossAArch64FileMemo){
+            .file = r->mapping.file,
+            .map_gen = cur_gen,
+            .dev = st.dev ? st.dev : r->mapping.dev,
+            .ino = st.ino ? st.ino : r->mapping.ino,
+            .file_size = (uint64_t)st.size,
+            .mtime_ns = (uint64_t)st.mtime.sec * UINT64_C(1000000000) + (uint64_t)st.mtime.nsec,
+            .ctime_ns = (uint64_t)st.ctime.sec * UINT64_C(1000000000) + (uint64_t)st.ctime.nsec,
+        };
+        unsigned slot = (t->share_memo_hand++) & 3u;
+        t->share_memo[slot] = fresh;
+        hit = &t->share_memo[slot];
+    }
+
+    uint32_t baseline = t->env.cpu ? (uint32_t)t->env.cpu->baseline : 0u;
+    *out_key = (IrJitShareKey){
+        .dev = hit->dev,
+        .ino = hit->ino,
+        .file_size = hit->file_size,
+        .mtime_ns = hit->mtime_ns,
+        .ctime_ns = hit->ctime_ns,
+        .file_offset = r->mapping.offset + (pc - r->start.value),
+        .pc = pc,
+        .flavor = ((uint64_t)GUEST_AARCH64 << 32) | (uint64_t)baseline,
+    };
+    return 1;
+}
+
+void cross_aarch64_thread_attach_share(CrossAArch64Thread *t, IrJitShare *share) {
+    if (!t || !t->jit_inited) return;
+    if (share) ir_jit_attach_share(&t->jit, share, cross_aarch64_share_key, t);
+    else ir_jit_attach_share(&t->jit, NULL, NULL, NULL);
+}
+
 void cross_aarch64_thread_free(CrossAArch64Thread *t) {
     if (!t) return;
     if (t->jit_inited) {
@@ -220,6 +290,7 @@ void cross_aarch64_thread_free(CrossAArch64Thread *t) {
 void cross_aarch64_thread_start(CrossAArch64Thread *t, uint64_t entry, uint64_t sp,
                                 uint64_t tls, void *opaque_regs) {
     if (!t) return;
+    memset(t->share_memo, 0, sizeof(t->share_memo));
     if (t->jit_inited) ir_jit_flush(&t->jit);
     aarch64_cpu_state_init(&t->st, &t->env);
     t->st.pc = entry;

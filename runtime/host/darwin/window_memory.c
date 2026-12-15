@@ -525,14 +525,20 @@ void *darwin_space_map(DarwinGuestSpace *space, void *hint, size_t size, int pro
         errno = ENOMEM;
         return MAP_FAILED;
     }
+    int took_top = 0;
     if (!(flags & MAP_FIXED)) {
         uint64_t aligned = (size + mask) & ~mask;
         uint64_t base = space->kind == DARWIN_SPACE_SUBPAGES ? space->arena : space->low;
-        if (aligned > space->next - base) {
-            errno = ENOMEM;
-            return MAP_FAILED;
+        if (start >= base && start <= space->next && aligned <= space->next - start && !(start & mask)) {
+            // Honor caller's non-fixed placement hint (e.g. main PIE at space->arena) without lowering top cursor.
+        } else {
+            if (aligned > space->next - base) {
+                errno = ENOMEM;
+                return MAP_FAILED;
+            }
+            start = space->next - aligned;
+            took_top = 1;
         }
-        start = space->next - aligned;
     }
     if (start < space->low || start > space->high - size || (start & mask)) {
         errno = ENOMEM;
@@ -544,7 +550,7 @@ void *darwin_space_map(DarwinGuestSpace *space, void *hint, size_t size, int pro
         if (!errno) errno = error == -LINUX_ENOMEM ? ENOMEM : EINVAL; // else the host's call's own
         return MAP_FAILED;
     }
-    if (!(flags & MAP_FIXED)) space->next = start; // a fixed program's segments lie where they are
+    if (took_top) space->next = start; // a fixed or bottom-hinted program leaves the top-down cursor intact
     return (void *)(uintptr_t)start;
 }
 
