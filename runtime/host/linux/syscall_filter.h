@@ -29,6 +29,15 @@ int linux_syscall_filter_install(void);
 // and all fatal/stop signals to another thread are absent/denied.
 int linux_syscall_filter_install_worker(int landlock_fs);
 
+// Makes the host C library open no file of its own accord once the worker is caged, where its
+// filter (landlock_fs == 0) kills the process at the first openat. Called first thing in a worker,
+// before it starts a thread: every process of the instance is forked from it and keeps the
+// setting. musl's allocator opens nothing; glibc's (a worker built with CC=cc or clang, as check K
+// builds it) opens /sys/devices/system/cpu/online when a thread would make an arena past its eighth and
+// /proc/sys/vm/overcommit_memory when one of its non-main arenas first shrinks, so it is held to
+// its main arena, as musl's allocator is to its one lock.
+void linux_syscall_filter_prepare_libc(void);
+
 // Sends `signal` to the calling thread, as tgkill(getpid(), gettid(), signal) does: the one way the
 // worker's filter lets a fatal or stop signal through (pidfd_send_signal to PIDFD_SELF_THREAD,
 // host/linux/syscall_policy.h), with tgkill where the kernel has no such sentinel or no filter is

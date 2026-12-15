@@ -105,7 +105,7 @@ int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *
     KernelWakeWatch watch = {0};
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
-    kernel_wake_watch(inst->wake, &watch, &coord->wake);
+    kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
 
     coord->same_cpu = (uint32_t)same_cpu;
     coord->member_count = count;
@@ -292,7 +292,7 @@ void posix_snapshot_leader_abort(Instance *inst, unsigned count) {
     KernelWakeWatch watch = {0};
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
-    kernel_wake_watch(inst->wake, &watch, &coord->wake);
+    kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
 
     atomic_store_explicit(&coord->state, SNAPSHOT_COORD_ABORT, memory_order_release);
     coord_ring(inst);
@@ -485,7 +485,7 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
     KernelWakeWatch watch = {0};
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
-    kernel_wake_watch(inst->wake, &watch, &coord->wake);
+    kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
 
     uint32_t seen_epoch = atomic_load_explicit(&coord->epoch, memory_order_acquire);
     for (;;) {

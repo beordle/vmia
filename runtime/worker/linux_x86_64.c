@@ -2875,6 +2875,8 @@ static void open_handoff(const RunSpec *spec) {
 }
 
 int instance_run(const RunSpec *spec) {
+    // Before any thread: what the host C library may open of its own once caged (syscall_filter.h).
+    linux_syscall_filter_prepare_libc();
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
         fail("--engine hv is only supported on macOS Apple Silicon");
 #if !defined(__aarch64__)
