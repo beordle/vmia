@@ -237,7 +237,7 @@ h2 span { display: block; }
 .stat .cap + p { margin: 6px 0 0; color: var(--muted); font-size: 14.5px; }
 .grid3 { display: grid; gap: 12px; margin-top: 12px; }
 .mini { border: 1px solid var(--line); border-radius: 12px; padding: 16px; background: var(--card); }
-.mini .n { font-family: var(--mono); font-size: 26px; font-weight: 700; letter-spacing: -0.03em; }
+.mini .n { font-family: var(--mono); font-size: clamp(20px, 2vw, 26px); white-space: nowrap; font-weight: 700; letter-spacing: -0.03em; }
 .mini .n.warn { color: #fbbf24; }
 .mini p { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
 .fine { color: var(--dim); font-size: 13px; margin: 14px 0 0; }
@@ -272,8 +272,6 @@ footer p { margin: 0; }
   .btn { padding: 12px 24px; }
   .grid3 { grid-template-columns: repeat(3, 1fr); }
   .facts { grid-template-columns: 1fr 1fr; }
-  .cmds { grid-template-columns: 1fr 1fr; }
-  .cmds .cmd:first-child { grid-column: 1 / -1; }
   .float { margin-left: auto; margin-right: -10px; }
 }
 
@@ -291,6 +289,7 @@ footer p { margin: 0; }
   section.part { padding-top: 110px; }
   .split { display: grid; grid-template-columns: 0.9fr 1.1fr; gap: 64px; align-items: start; }
   .split .timeline, .split .cmds, .split .facts { margin-top: 0; }
+  .split .facts { grid-template-columns: 1fr; }
   .split > .side { position: sticky; top: 96px; }
   .stat { padding: 36px 32px; }
   .term-body { font-size: 13.5px; }
