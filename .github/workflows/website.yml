@@ -1,0 +1,125 @@
+name: website
+
+# The wisp.me homepage (website/; runtime/refactor/51-release.md, section 4.3): built by
+# website/build.py and deployed to Cloudflare as the Worker vmia-home on the apex's routes
+# (website/wrangler.jsonc).
+#
+# - A push to main that changes website/ deploys it at once: a fix to the page's words does not
+#   wait for a release.
+# - release.yml calls it for each new vX.Y.Z tag once its GitHub Release is published, so that the
+#   version badge follows the release.
+# - A dispatch on main deploys main's website again.
+# Each builds main's website/ with the newest published release's tag (none yet: "alpha") and the
+# nightly performance matrix's summary.json from the perf-data branch (unreachable or unusable:
+# the copy in website/perf.json, with a warning).
+#
+# Everything runs on GitHub's hosted runner, with only website/ checked out; the project's runners
+# take no part. The token: the Actions secret WISP_CLOUDFLARE_API_TOKEN (repository or the
+# environment wisp.me); the account: the Actions variable WISP_R2_ACCOUNT_ID, the account that holds
+# wisp.me (the same as site.yml's).
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'website/**'
+      - '.github/workflows/website.yml'
+  workflow_call:
+    inputs:
+      tag:
+        description: 'The release tag that was just published'
+        type: string
+        required: false
+        default: ''
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: >-
+      github.repository_id == '1494010421' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.tag == github.ref_name))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: wisp.me
+      url: https://wisp.me/
+    # One deploy at a time; a second waits rather than cancels one half done.
+    concurrency:
+      group: wisp-home
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: The Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WISP_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WISP_R2_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Set the Actions secret WISP_CLOUDFLARE_API_TOKEN and the variable WISP_R2_ACCOUNT_ID (runtime/refactor/51-release.md, section 4.3)"
+            exit 1
+          fi
+      # main's website, whichever event: a release deploys the newest words with its version.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          sparse-checkout: website
+          persist-credentials: false
+      - name: The newest published release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          # gh release view without a tag: GitHub's latest (never a draft or a prerelease).
+          if latest=$(gh release view --json tagName --jq .tagName 2>/dev/null); then
+            echo "version=$latest" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice::No published release yet: the badge says alpha"
+            latest=
+            echo "version=" >>"$GITHUB_OUTPUT"
+          fi
+          if [ -n "$TAG" ] && [ "$latest" != "$TAG" ]; then
+            echo "::warning::Called for $TAG, while GitHub's latest release is ${latest:-none}: the badge shows the latter"
+          fi
+      - name: Build the page
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          summary=$RUNNER_TEMP/summary.json
+          if ! curl -fsSL --max-time 60 -o "$summary" \
+              https://raw.githubusercontent.com/beordle/vmia/perf-data/summary.json ||
+              ! python3 website/build.py "$RUNNER_TEMP/check" --summary "$summary" >/dev/null; then
+            echo "::warning::The perf-data branch's summary.json is unreachable or unusable: website/perf.json's numbers"
+            summary=website/perf.json
+          fi
+          python3 website/build.py website/dist --version "$VERSION" --summary "$summary"
+      - name: Deploy to wisp.me
+        working-directory: website
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.WISP_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WISP_R2_ACCOUNT_ID }}
+        run: npx -y wrangler@4 deploy
+      # What a visitor gets is what was built; the new Worker can take a minute to reach every data
+      # centre.
+      - name: Read the pages back
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          for page in / /zh/; do
+            built=website/dist${page}index.html
+            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+              if curl -fsS --max-time 30 -o "$RUNNER_TEMP/served" "https://wisp.me$page" &&
+                  [ "$(sha256sum <"$RUNNER_TEMP/served")" = "$(sha256sum <"$built")" ]; then
+                break
+              fi
+              [ "$attempt" -lt 12 ] || { echo "::error::https://wisp.me$page is not the page just built"; exit 1; }
+              sleep 10
+            done
+          done
+          echo "### wisp.me: ${VERSION:-alpha}, website/ of $(git rev-parse --short HEAD)" >>"$GITHUB_STEP_SUMMARY"

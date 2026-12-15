@@ -40,6 +40,9 @@ The first public development line. Everything below is new to users of this repo
 - A nightly prerelease of `main` under the tag `nightly`, built only from a commit whose suites
   passed: `install.sh --version nightly`, `install.ps1 -Version nightly`. Default installs never
   get it.
+- A homepage at <https://wisp.me/> (and <https://wisp.me/zh/> in Chinese): what vmia is, the
+  install commands, performance numbers from the nightly matrix and what it is not; it replaces
+  the unrelated demo that was there. Deployed on each change to `website/` and each release.
 
 ### Changed
 

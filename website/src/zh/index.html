@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>vmia：标签页里的 Linux。存档，然后在任何地方读档。</title>
+<meta name="description" content="vmia 把未修改的 Linux 程序当作普通用户进程，运行在 Linux、macOS、Windows 和浏览器里；不用虚拟机，不用容器，不用管理员权限。在浏览器标签页里存下正在运行的进程，在自己的电脑上接着跑。">
+<meta name="theme-color" content="#0a0a0a">
+<meta property="og:title" content="vmia：标签页里的 Linux。">
+<meta property="og:description" content="未修改的 Linux 程序，跑在 Linux、macOS、Windows 和浏览器里。标签页里存档，自己的电脑上读档。">
+<meta property="og:url" content="https://wisp.me/zh/">
+<meta property="og:type" content="website">
+<link rel="canonical" href="https://wisp.me/zh/">
+<link rel="alternate" hreflang="en" href="https://wisp.me/">
+<link rel="alternate" hreflang="zh-Hans" href="https://wisp.me/zh/">
+<link rel="icon" href="/site/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/site/home.css">
+<script src="/site/home.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/zh/" aria-label="vmia 首页">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#ededed"/><path d="M8.5 9.5h3.6L16 19.4l3.9-9.9h3.6L17.8 23h-3.6z" fill="#0a0a0a"/><circle cx="24.6" cy="22.4" r="2.1" fill="#22c55e"/></svg>
+      vmia
+    </a>
+    <nav aria-label="站点">
+      <a class="wide" href="#how">原理</a>
+      <a class="wide" href="#install">安装</a>
+      <a href="/" hreflang="en" lang="en">English</a>
+      <a class="gh" href="https://github.com/beordle/vmia"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.34c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.87.87 2.33.66.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.66 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<div class="wrap">
+  <div class="hero">
+    <div class="intro">
+      <a class="badge" href="@@BADGE_HREF@@"><span class="dot" aria-hidden="true"></span><b>@@BADGE_LABEL@@</b> · 更新了什么 →</a>
+      <h1><span>标签页里的 Linux。</span><span class="two">存档，随处读档<span class="period" aria-hidden="true"></span></span></h1>
+      <p class="sub">未修改的 Linux ELF 程序（x86-64 和 AArch64）作为普通用户进程，运行在 Linux、macOS、Windows 和浏览器里。<strong>不用虚拟机，不用容器，不用管理员权限。</strong></p>
+      <div class="actions">
+        <a class="btn primary" href="https://play.wisp.me/">在浏览器里试一试</a>
+        <a class="btn secondary" href="#install">安装 <span class="sep">·</span> Linux <span class="sep">·</span> macOS <span class="sep">·</span> Windows</a>
+      </div>
+    </div>
+
+    <figure class="demo" aria-label="示意：浏览器标签页里运行的 shell，以及是否存档的提问">
+      <div class="term">
+        <div class="term-head">
+          <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="state"><span class="dot" aria-hidden="true"></span>browser tab · running</span>
+          <span class="url">play.wisp.me</span>
+        </div>
+        <div class="term-body">
+<p><span class="prompt">~ #</span> cat /etc/alpine-release</p>
+<p>3.21.3</p>
+<p><span class="prompt">~ #</span> i=0; while :; do i=$((i+1)); echo tick $i; sleep 1; done</p>
+<p class="faint">…</p>
+<p>tick <span data-tick>42</span></p>
+<p><span class="ok">✓</span> 内存、线程、打开的文件、管道 <span class="add">+已保存</span></p>
+<p><span class="ok">✓</span> 终端和它的行状态 <span class="add">+已保存</span></p>
+<p><span class="ok">✓</span> 读档后丢掉的 tick <span class="add">+0</span> <span class="del">-0</span></p>
+        </div>
+      </div>
+      <div class="float" role="group" aria-label="存下这个正在运行的进程？">
+        <p class="q"><span class="dot" aria-hidden="true"></span>存下这个正在运行的进程？</p>
+        <p class="what">给一个可以分享的链接，或者一个文件，自己的电脑从停下的地方接着跑。</p>
+        <div class="row">
+          <a class="go" href="https://play.wisp.me/">分享链接</a>
+          <a class="alt" href="#how">在我的电脑上继续</a>
+        </div>
+        <code>vmia restore https://play.wisp.me/s/…</code>
+      </div>
+    </figure>
+  </div>
+</div>
+
+<div class="platforms">
+  <div class="wrap">
+    <ul aria-label="能在哪里运行">
+      <li>Linux</li><li>macOS</li><li>Windows</li><li>浏览器 <small>(WebAssembly)</small></li><li>iOS</li><li>x86-64</li><li>AArch64</li>
+    </ul>
+  </div>
+</div>
+
+<section class="part" id="how" aria-labelledby="how-h">
+  <div class="wrap split">
+    <div class="side">
+      <p class="kicker">01 — 这里存档，那里读档</p>
+      <h2 id="how-h"><span>一个进程。</span><span class="two">三个地方。</span></h2>
+      <p class="lead">保存的是整个进程：内存、线程、打开的文件、管道、终端。读档后从停下的那条指令接着执行。</p>
+    </div>
+    <ol class="timeline">
+      <li>
+        <span class="when">第 1 步 · 浏览器标签页</span>
+        <h3>在浏览器里开始</h3>
+        <p>打开 <a href="https://play.wisp.me/">play.wisp.me</a>，几秒钟后出现一个真正的 Alpine Linux shell：不用启动内核，什么也不用装。</p>
+      </li>
+      <li>
+        <span class="when">第 2 步 · 存档</span>
+        <h3>存下来，或者分享一个链接</h3>
+        <p><b>Download file</b> 存下 <code>session.vmia-snap</code>；<b>Share link</b> 把它上传，给你一个链接，7 天内能在另一个浏览器里打开。</p>
+      </li>
+      <li>
+        <span class="when">第 3 步 · 你的电脑</span>
+        <h3>在本机接着跑</h3>
+        <p>在自己的电脑上、浏览器之外，从存下的文件，或者直接从分享的链接（需要时先装好 vmia）：</p>
+        <pre class="snip"><code>vmia restore ~/Downloads/session.vmia-snap</code><code>curl -fsSL https://play.wisp.me/install.sh | sh -s -- --restore https://play.wisp.me/s/ID</code></pre>
+        <p>它会先问你：读出来的程序以你的账户权限运行。发布前在 Linux x86-64 上检查过；macOS 上在 GitHub 的 runner 上通过了；Windows 上还没有运行过。</p>
+      </li>
+      <li>
+        <span class="when">每次推送到 main</span>
+        <h3>还能再搬回去</h3>
+        <p>CI 把一个正在运行的进程在 Linux x86-64、Windows x64 真机和 WebAssembly 之间按全部 6 个方向搬一遍，并检查它不丢一步、不重复一步地接着跑。</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section class="part" id="install" aria-labelledby="install-h">
+  <div class="wrap split">
+    <div class="side">
+      <p class="kicker">02 — 安装</p>
+      <h2 id="install-h"><span>一行命令。</span><span class="two">不要管理员权限。</span></h2>
+      <p class="lead">安装脚本下载发布包，校验 SHA-256，把 <code>vmia</code> 装进你自己的用户目录：<code>~/.local/bin/vmia</code>，或 <code>%LOCALAPPDATA%\Programs\vmia\vmia.exe</code>。</p>
+    </div>
+    <div>
+      <div class="cmds">
+        <div class="cmd">
+          <div class="cmd-head"><span>Linux x86-64、AArch64 · macOS 15 起 <small>（早期）</small></span><button class="copy" type="button" data-copy="curl -fsSL https://play.wisp.me/install.sh | sh" data-copied="已复制">复制</button></div>
+          <pre><span class="p">$ </span><code>curl -fsSL https://play.wisp.me/install.sh | sh</code></pre>
+        </div>
+        <div class="cmd">
+          <div class="cmd-head"><span>Windows x64 · PowerShell</span><button class="copy" type="button" data-copy="irm https://play.wisp.me/install.ps1 | iex" data-copied="已复制">复制</button></div>
+          <pre><span class="p">&gt; </span><code>irm https://play.wisp.me/install.ps1 | iex</code></pre>
+        </div>
+        <div class="cmd">
+          <div class="cmd-head"><span>JavaScript · Node.js、浏览器</span><button class="copy" type="button" data-copy="npm install @vmia/runtime" data-copied="已复制">复制</button></div>
+          <pre><span class="p">$ </span><code>npm install @vmia/runtime</code></pre>
+        </div>
+      </div>
+      <div class="quick">
+        <h3>然后</h3>
+        <div class="cmd">
+          <div class="cmd-head"><span>一个 Alpine Linux shell，第一次用时下载并校验</span><button class="copy" type="button" data-copy="vmia shell" data-copied="已复制">复制</button></div>
+          <pre><span class="p">$ </span><code>vmia shell</code>
+<span class="p">$ </span><code>vmia shell -- apk add tree</code>
+<span class="p">$ </span><code>vmia restore ~/Downloads/session.vmia-snap</code></pre>
+        </div>
+      </div>
+      <p class="note"><code>~/.local/bin</code> 不一定在 PATH 上；这时安装脚本会打印完整路径，以及把它加进 PATH 的那一行。<code>--version nightly</code> 改装 main 每晚的预发布版。</p>
+      <div class="links">
+        <a href="https://wisp.me/downloads/">全部下载</a>
+        <a href="https://github.com/beordle/vmia/releases">GitHub Releases</a>
+        <a href="https://github.com/beordle/vmia#build-from-source">从源码构建</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="part" id="speed" aria-labelledby="speed-h">
+  <div class="wrap split">
+    <div class="side">
+      <p class="kicker">03 — 性能</p>
+      <h2 id="speed-h"><span>接近原生。</span><span class="two">fork 除外。</span></h2>
+      <p class="lead">vmia 翻译程序的机器码，自己回答它的系统调用。做计算的代码接近原生速度；创建进程是它最慢的操作，大量调用 shell 的工作会明显感到。</p>
+    </div>
+    <div>
+      <div class="stat">
+        <p class="big">@@CPU_X86@@<small>×</small></p>
+        <p class="cap">Linux x86-64 上计算密集的代码，耗时与原生之比</p>
+        <p>四个 CPU 基准（递归调用、间接调用、解释器循环、条件分支），在 Linux x86-64 机器（@@X86_CPUS@@）上；1.0× 即原生。</p>
+      </div>
+      <div class="grid3">
+        <div class="mini"><div class="n">@@PAGE_FAULT@@×</div><p>第一次访问一页内存，x86-64</p></div>
+        <div class="mini"><div class="n warn">@@FORK_EXEC@@×</div><p>fork 加 exec，x86-64：慢的部分</p></div>
+        <div class="mini"><div class="n">@@WASM_CPU@@×</div><p>同样的 CPU 基准，在 WebAssembly（Node）里</p></div>
+      </div>
+      <p class="fine">同一台机器上 vmia 的耗时除以原生耗时，交替运行；取每晚性能矩阵最近几轮的中位数（每台机器 @@ROUNDS@@ 轮，最新一轮 @@PERF_DATE@@）。实时数据：<a href="https://github.com/beordle/vmia/blob/perf-data/BENCHMARKS.md">性能矩阵</a>；整理过的测量：<a href="https://github.com/beordle/vmia/blob/main/docs/benchmarks.md">benchmarks</a>（英文）。</p>
+    </div>
+  </div>
+</section>
+
+<section class="part" id="what" aria-labelledby="what-h">
+  <div class="wrap split">
+    <div class="side">
+      <p class="kicker">04 — 它是什么</p>
+      <h2 id="what-h"><span>用户态里的</span><span class="two">Linux 内核。</span></h2>
+      <p class="lead">它不启动内核。所有宿主共用同一份进程、文件、socket 和快照的实现，所以在一个宿主上存的档，能在另一个宿主上读出来。</p>
+    </div>
+    <div class="facts">
+      <div class="yes">
+        <h3>它是什么</h3>
+        <ul>
+          <li><strong>任何程序都行，不用改。</strong>x86-64 和 AArch64 的 Linux ELF 程序，作为普通用户进程运行。</li>
+          <li><strong>快照能跨宿主。</strong>在 Linux、Windows 或浏览器里存下正在运行的进程，在另一个宿主上接着跑。</li>
+          <li><strong>同一个 <code>vmia.wasm</code></strong> 既跑 x86-64 程序也跑 AArch64 程序，任何静态网站都能放：不需要 COOP/COEP 响应头。</li>
+          <li><strong>开源</strong>，MIT 许可证。</li>
+        </ul>
+      </div>
+      <div class="no">
+        <h3>它不是什么</h3>
+        <ul>
+          <li><strong>不是安全边界。</strong>程序以你的账户权限运行。不受信任的代码请把 vmia 放进系统沙箱或虚拟机里跑。</li>
+          <li><strong>不是完整的 Linux 内核。</strong>有的接口还缺、有的不对（<a href="https://github.com/beordle/vmia/blob/main/runtime/refactor/90-known-defects.md">已知缺陷</a>），有些进程存不下来，例如挂着 FUSE 文件系统时。</li>
+          <li><strong>不是“可持久执行”。</strong>进程从最近一次存档恢复；到其他机器的连接会被重置。</li>
+          <li><strong>macOS 还在早期：</strong>只在 GitHub 的 macOS runner（虚拟机）上测试过，还没在用户自己的 Mac 上运行过。iOS 只在模拟器里运行过；Windows ARM64 只编译过。</li>
+          <li><strong>浏览器里</strong>联网要经过中继：TCP 和 DNS，不支持 UDP。</li>
+          <li><strong>还是 alpha 版。</strong>任何一个版本都可能改变命令行和快照格式。</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="cta" aria-labelledby="cta-h">
+  <div class="wrap">
+    <h2 id="cta-h"><span>现在就</span><span class="two">在标签页里试试<span class="period" aria-hidden="true"></span></span></h2>
+    <div class="actions">
+      <a class="btn primary" href="https://play.wisp.me/">在浏览器里试一试</a>
+      <a class="btn secondary" href="https://github.com/beordle/vmia">读源码</a>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <nav aria-label="页脚">
+      <a href="https://github.com/beordle/vmia">GitHub</a>
+      <a href="https://github.com/beordle/vmia/blob/main/docs/guide.md">文档（英文）</a>
+      <a href="https://wisp.me/downloads/">下载</a>
+      <a href="https://github.com/beordle/vmia/blob/main/CHANGELOG.md">更新记录</a>
+      <a href="https://github.com/beordle/vmia/blob/main/SECURITY.md">安全</a>
+      <a href="https://github.com/beordle/vmia/blob/main/LICENSE">许可证（MIT）</a>
+      <a href="/" hreflang="en" lang="en">English</a>
+    </nav>
+    <p>vmia 还是 alpha 版。本页没有跟踪器，也不用 cookie。</p>
+  </div>
+</footer>
+</body>
+</html>

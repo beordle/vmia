@@ -1,0 +1,25 @@
+// The wisp.me homepage's Worker (worker.mjs; runtime/refactor/51-release.md, section 4.3), deployed
+// by .github/workflows/website.yml after website/build.py has written ./dist. It takes the apex's
+// page paths alone: /downloads is the mirror's Worker (runtime/embed/web/cloudflare/downloads/),
+// play.wisp.me the browser page's, and any other path of wisp.me goes to the zone's origin as before.
+{
+  "name": "vmia-home",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "wisp.me/", "zone_name": "wisp.me" },
+    { "pattern": "wisp.me/zh", "zone_name": "wisp.me" },
+    { "pattern": "wisp.me/zh/*", "zone_name": "wisp.me" },
+    { "pattern": "wisp.me/site/*", "zone_name": "wisp.me" }
+  ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    // The Worker answers every request (its headers), reading the files through ASSETS.
+    "run_worker_first": true,
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none"
+  }
+}

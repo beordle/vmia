@@ -334,6 +334,47 @@ play.wisp.me 的页面和它给出的 `install.sh`、`install.ps1`（`build_web.
 - Wisp 中继（`runtime/embed/wisp/cloudflare/deploy.sh`）和下载镜像的 Worker
   （`downloads/wrangler.jsonc`）不在其中，仍由所有者手动部署：它们不随版本变。
 
+#### wisp.me 首页（`website/`）
+
+2026-12-15 以前，wisp.me 的根 `/` 由下载镜像的 Worker（`vmia-downloads`）接管：它把请求转给 zone 的源站，
+源站上是一个与本仓库无关的旧演示（"Windows XP + Alpine Linux"，不在仓库里），Worker 只用 `HTMLRewriter`
+往它的工具栏里插一个 Downloads 按钮。现在根是项目的首页：顶层目录 `website/`（不在 `runtime/` 下：它不含
+运行时代码，`check_layout.sh` 不看它），英文 `/`、中文 `/zh/`，纯 HTML、CSS 和一个小脚本，不引用任何外部
+资源（`website/README.md`）。
+
+- **构建**：`website/build.py OUT --version TAG --summary FILE` 复制 `website/src/` 并填字段：徽章是 GitHub 上
+  最新的已发布版本（没有时写 "alpha"，链到 CHANGELOG.md）；性能一节的数字全部取自 perf-data 分支的
+  `summary.json`（Linux x86-64 的 CPU 用例的中位数范围、fork+exec、页的首次访问、WebAssembly 的 CPU 用例），
+  取不到时用仓库里的副本 `website/perf.json`（2026-12-14 那一轮，每台机器 1 轮）。
+- **服务**：Worker `vmia-home`（`website/worker.mjs`、`website/wrangler.jsonc`），文件是它的静态资源
+  （`ASSETS`，`html_handling: auto-trailing-slash`），Worker 先运行，给每个响应加内容安全策略
+  （`default-src 'none'`，只许本站的脚本、样式和图片）、`X-Frame-Options: DENY` 和 `no-cache`。路由只有
+  `wisp.me/`、`wisp.me/zh`、`wisp.me/zh/*`、`wisp.me/site/*`；`wisp.me/downloads*` 仍是镜像的 Worker，
+  它的 `wrangler.jsonc` 去掉了 `wisp.me/` 这条路由和转发源站的代码。其他路径照旧到 zone 的源站。
+- **部署**：`.github/workflows/website.yml`，只在 GitHub 托管的 `ubuntu-latest` 上，同一时间一个
+  （`concurrency: wisp-home`，不取消进行中的）：main 上改了 `website/**` 的每次 push（改字不等发版）；
+  `release.yml` 的 `website` 作业在 `publish-github` 之后调用它（徽章跟上新版本）；main 上的手动运行。
+  三种都检出 main 的 `website/`（稀疏检出，不持久化凭据），读最新版本和 `summary.json`，构建，
+  `npx wrangler@4 deploy`，再从 `https://wisp.me/` 和 `/zh/` 读回，与构建的逐字节（SHA-256）比较，最多约
+  两分钟。凭据和 `site.yml` 相同：secret `WISP_CLOUDFLARE_API_TOKEN`（仓库或环境 `wisp.me`）、变量
+  `WISP_R2_ACCOUNT_ID`。token 要有 wisp.me zone 的 Workers 路由权限和 Workers 脚本（含静态资源）的权限。
+- **所有者要先做一次的事**（仓库这边做不了，未运行过）：
+  1. 从含这次改动的 main 手动部署一次镜像的 Worker（`cd runtime/embed/web/cloudflare/downloads && npx
+     wrangler@4 deploy`），让它放开 `wisp.me/` 这条路由；否则 `vmia-home` 的部署会因为路由已属于另一个
+     Worker 而失败。
+  2. 决定旧的 XP 演示去哪里。部署之后它在 `/` 上看不到了（它的其他路径仍会到源站）。要保留它，就把它放到
+     别的主机名（例如一个子域）上；仓库里没有它，这里不替它决定，也不删它。
+  3. 确认 `WISP_CLOUDFLARE_API_TOKEN` 的权限够上面的部署；需要时建 GitHub 环境 `wisp.me`（第一次运行会
+     自动建一个没有保护规则的）。
+  4. 在 main 上手动运行一次 `website.yml`（或等下一次改 `website/` 的合并），看读回一步通过。
+- **检查**：A 的 `tests/website/test_home.py`（构建、两种语言的结构和链接、安装命令与 README 一致、路由与
+  镜像的不重叠），H 先跑 `tests/website/home.mjs`（Chromium，390 和 1280 像素，两种语言，没有控制台错误，
+  不向别的源请求任何东西）。
+- **没运行过**：`website.yml` 没有在 GitHub Actions 上运行过，只过了 YAML 解析和 actionlint 1.7.12（带
+  shellcheck）；`wrangler deploy` 对 `website/wrangler.jsonc` 没有运行过（静态资源加 `run_worker_first` 加
+  zone 路由这种组合、`auto-trailing-slash` 对 `/zh` 的重定向，都只照文档写，测试里是一个仿照的
+  `ASSETS`）；页面只在 headless Chromium 里看过，没有在真手机、Safari 或 Firefox 上看过。
+
 ## 5. npm 与版本
 
 - 版本标签 `vX.Y.Z` 或 `vX.Y.Z-PRE`（Alpha 期间的 Release 发成 latest，不标 prerelease，见第 3 节）。`BUILD-INFO` 和 `vmia --version` 是

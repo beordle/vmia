@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>vmia: Linux, in any tab. Save it. Resume it anywhere.</title>
+<meta name="description" content="vmia runs unmodified Linux programs as ordinary user processes on Linux, macOS, Windows and in the browser, with no VM, no container and no admin rights. Save a running process in a browser tab and resume it on your machine.">
+<meta name="theme-color" content="#0a0a0a">
+<meta property="og:title" content="vmia: Linux, in any tab.">
+<meta property="og:description" content="Unmodified Linux programs on Linux, macOS, Windows and in the browser. Save a running process in a tab, resume it on your machine.">
+<meta property="og:url" content="https://wisp.me/">
+<meta property="og:type" content="website">
+<link rel="canonical" href="https://wisp.me/">
+<link rel="alternate" hreflang="en" href="https://wisp.me/">
+<link rel="alternate" hreflang="zh-Hans" href="https://wisp.me/zh/">
+<link rel="icon" href="/site/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/site/home.css">
+<script src="/site/home.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="vmia home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#ededed"/><path d="M8.5 9.5h3.6L16 19.4l3.9-9.9h3.6L17.8 23h-3.6z" fill="#0a0a0a"/><circle cx="24.6" cy="22.4" r="2.1" fill="#22c55e"/></svg>
+      vmia
+    </a>
+    <nav aria-label="Site">
+      <a class="wide" href="#how">How it works</a>
+      <a class="wide" href="#install">Install</a>
+      <a href="/zh/" hreflang="zh-Hans" lang="zh-Hans">中文</a>
+      <a class="gh" href="https://github.com/beordle/vmia"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.34c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.87.87 2.33.66.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.66 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<div class="wrap">
+  <div class="hero">
+    <div class="intro">
+      <a class="badge" href="@@BADGE_HREF@@"><span class="dot" aria-hidden="true"></span><b>@@BADGE_LABEL@@</b> · what's new →</a>
+      <h1><span>Linux, in any tab.</span><span class="two">Save it. Resume it anywhere<span class="period" aria-hidden="true"></span></span></h1>
+      <p class="sub">Unmodified Linux ELF programs, x86-64 and AArch64, run as ordinary user processes on Linux, macOS, Windows and in the browser. <strong>No VM, no container, no admin rights.</strong></p>
+      <div class="actions">
+        <a class="btn primary" href="https://play.wisp.me/">Try it in your browser</a>
+        <a class="btn secondary" href="#install">Install <span class="sep">·</span> Linux <span class="sep">·</span> macOS <span class="sep">·</span> Windows</a>
+      </div>
+    </div>
+
+    <figure class="demo" aria-label="Illustration: a shell running in a browser tab, and the question to save it">
+      <div class="term">
+        <div class="term-head">
+          <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="state"><span class="dot" aria-hidden="true"></span>browser tab · running</span>
+          <span class="url">play.wisp.me</span>
+        </div>
+        <div class="term-body">
+<p><span class="prompt">~ #</span> cat /etc/alpine-release</p>
+<p>3.21.3</p>
+<p><span class="prompt">~ #</span> i=0; while :; do i=$((i+1)); echo tick $i; sleep 1; done</p>
+<p class="faint">…</p>
+<p>tick <span data-tick>42</span></p>
+<p><span class="ok">✓</span> memory, threads, open files, pipes <span class="add">+saved</span></p>
+<p><span class="ok">✓</span> the terminal and its line state <span class="add">+saved</span></p>
+<p><span class="ok">✓</span> ticks lost on restore <span class="add">+0</span> <span class="del">-0</span></p>
+        </div>
+      </div>
+      <div class="float" role="group" aria-label="Save this running process?">
+        <p class="q"><span class="dot" aria-hidden="true"></span>Save this running process?</p>
+        <p class="what">A link to share, or a file your own machine resumes where it stopped.</p>
+        <div class="row">
+          <a class="go" href="https://play.wisp.me/">Share link</a>
+          <a class="alt" href="#how">Resume on my machine</a>
+        </div>
+        <code>vmia restore https://play.wisp.me/s/…</code>
+      </div>
+    </figure>
+  </div>
+</div>
+
+<div class="platforms">
+  <div class="wrap">
+    <ul aria-label="Where it runs">
+      <li>Linux</li><li>macOS</li><li>Windows</li><li>Browser <small>(WebAssembly)</small></li><li>iOS</li><li>x86-64</li><li>AArch64</li>
+    </ul>
+  </div>
+</div>
+
+<section class="part" id="how" aria-labelledby="how-h">
+  <div class="wrap split">
+    <div class="side">
+      <p class="kicker">01 — save here, load there</p>
+      <h2 id="how-h"><span>One process.</span><span class="two">Three places.</span></h2>
+      <p class="lead">The whole process is saved: memory, threads, open files, pipes, the terminal. It resumes at the instruction where it stopped.</p>
+    </div>
+    <ol class="timeline">
+      <li>
+        <span class="when">step 1 · a browser tab</span>
+        <h3>Start it in the browser</h3>
+        <p>Open <a href="https://play.wisp.me/">play.wisp.me</a>. A real Alpine Linux shell starts in a few seconds, with no kernel to boot and nothing to install.</p>
+      </li>
+      <li>
+        <span class="when">step 2 · save</span>
+        <h3>Save it, or share a link</h3>
+        <p><b>Download file</b> saves <code>session.vmia-snap</code>. <b>Share link</b> uploads it and gives you a link that opens it in another browser for 7 days.</p>
+      </li>
+      <li>
+        <span class="when">step 3 · your machine</span>
+        <h3>Resume it natively</h3>
+        <p>On your own machine, outside the browser, from the saved file or straight from a shared link (it installs vmia first if needed):</p>
+        <pre class="snip"><code>vmia restore ~/Downloads/session.vmia-snap</code><code>curl -fsSL https://play.wisp.me/install.sh | sh -s -- --restore https://play.wisp.me/s/ID</code></pre>
+        <p>It asks first: a restored program runs with your account's permissions. Release-checked on Linux x86-64; on macOS it has passed on GitHub's runner; on Windows it has not been run yet.</p>
+      </li>
+      <li>
+        <span class="when">every push to main</span>
+        <h3>And back again</h3>
+        <p>CI carries a running process between Linux x86-64, Windows x64 on a real Windows machine and WebAssembly, in all six directions, and checks that it continues without losing or repeating a step.</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<section class="part" id="install" aria-labelledby="install-h">
+  <div class="wrap split">
+    <div class="side">
+      <p class="kicker">02 — install</p>
+      <h2 id="install-h"><span>One line.</span><span class="two">No admin rights.</span></h2>
+      <p class="lead">The installers download a release archive, check its SHA-256 and put <code>vmia</code> in your user directory: <code>~/.local/bin/vmia</code>, or <code>%LOCALAPPDATA%\Programs\vmia\vmia.exe</code>.</p>
+    </div>
+    <div>
+      <div class="cmds">
+        <div class="cmd">
+          <div class="cmd-head"><span>Linux x86-64, AArch64 · macOS 15+ <small>(early)</small></span><button class="copy" type="button" data-copy="curl -fsSL https://play.wisp.me/install.sh | sh">Copy</button></div>
+          <pre><span class="p">$ </span><code>curl -fsSL https://play.wisp.me/install.sh | sh</code></pre>
+        </div>
+        <div class="cmd">
+          <div class="cmd-head"><span>Windows x64 · PowerShell</span><button class="copy" type="button" data-copy="irm https://play.wisp.me/install.ps1 | iex">Copy</button></div>
+          <pre><span class="p">&gt; </span><code>irm https://play.wisp.me/install.ps1 | iex</code></pre>
+        </div>
+        <div class="cmd">
+          <div class="cmd-head"><span>JavaScript · Node.js, browsers</span><button class="copy" type="button" data-copy="npm install @vmia/runtime">Copy</button></div>
+          <pre><span class="p">$ </span><code>npm install @vmia/runtime</code></pre>
+        </div>
+      </div>
+      <div class="quick">
+        <h3>Then</h3>
+        <div class="cmd">
+          <div class="cmd-head"><span>An Alpine Linux shell, fetched and checked on first use</span><button class="copy" type="button" data-copy="vmia shell">Copy</button></div>
+          <pre><span class="p">$ </span><code>vmia shell</code>
+<span class="p">$ </span><code>vmia shell -- apk add tree</code>
+<span class="p">$ </span><code>vmia restore ~/Downloads/session.vmia-snap</code></pre>
+        </div>
+      </div>
+      <p class="note"><code>~/.local/bin</code> is not on every PATH; the installer then prints the full path and the line that adds it. <code>--version nightly</code> installs the nightly prerelease of main.</p>
+      <div class="links">
+        <a href="https://wisp.me/downloads/">All downloads</a>
+        <a href="https://github.com/beordle/vmia/releases">GitHub releases</a>
+        <a href="https://github.com/beordle/vmia#build-from-source">Build from source</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="part" id="speed" aria-labelledby="speed-h">
+  <div class="wrap split">
+    <div class="side">
+      <p class="kicker">03 — performance</p>
+      <h2 id="speed-h"><span>Close to native.</span><span class="two">Except at fork.</span></h2>
+      <p class="lead">vmia translates the guest's machine code and answers its system calls itself. Code that computes runs close to native; creating processes is the slowest thing it does, and shell-heavy work shows it.</p>
+    </div>
+    <div>
+      <div class="stat">
+        <p class="big">@@CPU_X86@@<small>×</small></p>
+        <p class="cap">CPU-bound code on Linux x86-64, as time against native</p>
+        <p>Four CPU benchmarks (recursive calls, indirect calls, an interpreter loop, branches) on Linux x86-64 machines (@@X86_CPUS@@); 1.0× is native.</p>
+      </div>
+      <div class="grid3">
+        <div class="mini"><div class="n">@@PAGE_FAULT@@×</div><p>First touch of a page, x86-64</p></div>
+        <div class="mini"><div class="n warn">@@FORK_EXEC@@×</div><p>fork and exec, x86-64: the slow part</p></div>
+        <div class="mini"><div class="n">@@WASM_CPU@@×</div><p>The same CPU benchmarks in WebAssembly (Node)</p></div>
+      </div>
+      <p class="fine">vmia time over native time on the same machine, interleaved; the median of the nightly matrix's last rounds (rounds per machine: @@ROUNDS@@; newest @@PERF_DATE@@). Live numbers: <a href="https://github.com/beordle/vmia/blob/perf-data/BENCHMARKS.md">the performance matrix</a>; curated runs: <a href="https://github.com/beordle/vmia/blob/main/docs/benchmarks.md">benchmarks</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="part" id="what" aria-labelledby="what-h">
+  <div class="wrap split">
+    <div class="side">
+      <p class="kicker">04 — what it is</p>
+      <h2 id="what-h"><span>A Linux kernel</span><span class="two">in user mode.</span></h2>
+      <p class="lead">It does not boot a kernel. All hosts share one implementation of processes, files, sockets and snapshots, so a snapshot taken on one host restores on another.</p>
+    </div>
+    <div class="facts">
+      <div class="yes">
+        <h3>What it is</h3>
+        <ul>
+          <li><strong>Any program, unmodified.</strong> x86-64 and AArch64 Linux ELF programs, run as ordinary user processes.</li>
+          <li><strong>Snapshots across hosts.</strong> Save a running process on Linux, Windows or in a browser; resume it on another.</li>
+          <li><strong>One <code>vmia.wasm</code></strong> runs both x86-64 and AArch64 programs, on any static host: no COOP/COEP headers needed.</li>
+          <li><strong>Open source</strong> under the MIT license.</li>
+        </ul>
+      </div>
+      <div class="no">
+        <h3>What it is not</h3>
+        <ul>
+          <li><strong>Not a security boundary.</strong> The guest runs with your account's permissions. For untrusted code, run vmia inside an OS sandbox or a VM.</li>
+          <li><strong>Not a full Linux kernel.</strong> Some interfaces are missing or wrong (<a href="https://github.com/beordle/vmia/blob/main/runtime/refactor/90-known-defects.md">known defects</a>), and some processes cannot be saved, for example with a FUSE mount.</li>
+          <li><strong>Not durable execution.</strong> A process resumes from its last save; connections to other machines are reset.</li>
+          <li><strong>macOS is early:</strong> tested on GitHub's macOS runners (VMs), not yet on a user's own Mac. iOS runs in the Simulator only; Windows ARM64 is compiled only.</li>
+          <li><strong>In a browser</strong> the network goes through a relay: TCP and DNS, no UDP.</li>
+          <li><strong>Alpha.</strong> Any release can change the command line and the snapshot format.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="cta" aria-labelledby="cta-h">
+  <div class="wrap">
+    <h2 id="cta-h"><span>Try it now</span><span class="two"> in a tab<span class="period" aria-hidden="true"></span></span></h2>
+    <div class="actions">
+      <a class="btn primary" href="https://play.wisp.me/">Try it in your browser</a>
+      <a class="btn secondary" href="https://github.com/beordle/vmia">Read the source</a>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <nav aria-label="Footer">
+      <a href="https://github.com/beordle/vmia">GitHub</a>
+      <a href="https://github.com/beordle/vmia/blob/main/docs/guide.md">Docs</a>
+      <a href="https://wisp.me/downloads/">Downloads</a>
+      <a href="https://github.com/beordle/vmia/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/beordle/vmia/blob/main/SECURITY.md">Security</a>
+      <a href="https://github.com/beordle/vmia/blob/main/LICENSE">License (MIT)</a>
+      <a href="/zh/" hreflang="zh-Hans" lang="zh-Hans">中文</a>
+    </nav>
+    <p>vmia is alpha software. No trackers, no cookies on this page.</p>
+  </div>
+</footer>
+</body>
+</html>

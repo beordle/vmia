@@ -21,3 +21,4 @@ runtime/embed/esp32/sdkconfig
 *.snap
 *.snap.gz
 snapshot.gz
+/website/dist/
