@@ -1753,11 +1753,14 @@ static int overlay_link_file(void *instance, const GuestFdResource *file, Kernel
     return error;
 }
 
-// What chmod, chown and utimens share: the file is copied up, and the call made on the copy.
+// What chmod, chown, utimens, file_flags and xattrs share: the file is copied up, and the call made on the copy.
 typedef struct {
-    int kind; // 0 chmod, 1 chown, 2 utimens
+    int kind; // 0 chmod, 1 chown, 2 utimens, 3 file_flags, 4 setxattr, 5 removexattr
     uint32_t mode, uid, gid;
     const KernelTimespec *times;
+    const char *xattr_name;
+    const void *xattr_value;
+    size_t xattr_size;
 } Change;
 
 static int change(KernelOverlayFs *fs, Where *at, Found *found, const Change *what) {
@@ -1765,6 +1768,9 @@ static int change(KernelOverlayFs *fs, Where *at, Found *found, const Change *wh
     if (what->kind == 0 && !layer->ops->chmod) return -LINUX_EPERM;
     if (what->kind == 1 && !layer->ops->chown) return -LINUX_EPERM;
     if (what->kind == 2 && !layer->ops->utimens) return -LINUX_EPERM;
+    if (what->kind == 3 && !layer->ops->set_file_flags) return -LINUX_EOPNOTSUPP;
+    if (what->kind == 4 && !layer->ops->setxattr) return -LINUX_EOPNOTSUPP;
+    if (what->kind == 5 && !layer->ops->removexattr) return -LINUX_EOPNOTSUPP;
     KernelFsNode dir;
     const char *name;
     int error = copy_up(fs, at, found, 0);
@@ -1775,6 +1781,13 @@ static int change(KernelOverlayFs *fs, Where *at, Found *found, const Change *wh
         return layer->ops->chmod(layer->fs, dir, name, what->mode, 1);
     case 1:
         return layer->ops->chown(layer->fs, dir, name, what->uid, what->gid, what->mode, 1);
+    case 3:
+        return layer->ops->set_file_flags(layer->fs, dir, name, what->mode, 1);
+    case 4:
+        return layer->ops->setxattr(layer->fs, dir, name, 1, what->xattr_name, what->xattr_value, what->xattr_size,
+                                    (int)what->mode);
+    case 5:
+        return layer->ops->removexattr(layer->fs, dir, name, 1, what->xattr_name);
     default:
         return layer->ops->utimens(layer->fs, dir, name, what->times, 1);
     }
@@ -1814,7 +1827,55 @@ static int overlay_utimens(void *instance, KernelFsNode node, const char *path, 
     return change_path(instance, node, path, &(Change){.kind = 2, .times = times});
 }
 
-static int overlay_set_dir_attribute(void *instance, KernelFsNode node, unsigned attribute, uint32_t value) {
+static int overlay_set_file_flags(void *instance, KernelFsNode node, const char *path, uint32_t value, int nofollow) {
+    (void)nofollow;
+    return change_path(instance, node, path, &(Change){.kind = 3, .mode = value});
+}
+
+static int64_t overlay_read_xattr(void *instance, KernelFsNode node, const char *path, const char *name,
+                                  void *out, size_t cap, int list) {
+    KernelOverlayFs *fs = instance;
+    Where at;
+    Found found;
+    int error = resolve_existing(fs, node, path, 0, &at, &found);
+    if (error) return error;
+    const KernelFsLayer *layer = layer_of(fs, (unsigned)found.layer);
+    int64_t result = -LINUX_EOPNOTSUPP;
+    if (list && layer->ops->listxattr)
+        result = layer->ops->listxattr(layer->fs, at.dir.layers[found.layer], at.name, 1, out, cap);
+    else if (!list && layer->ops->getxattr)
+        result = layer->ops->getxattr(layer->fs, at.dir.layers[found.layer], at.name, 1, name, out, cap);
+    done(fs, &at, &found);
+    return result;
+}
+
+static int64_t overlay_getxattr(void *instance, KernelFsNode node, const char *path, int nofollow, const char *name,
+                                void *out, size_t cap) {
+    (void)nofollow;
+    return overlay_read_xattr(instance, node, path, name, out, cap, 0);
+}
+
+static int64_t overlay_listxattr(void *instance, KernelFsNode node, const char *path, int nofollow, char *out,
+                                 size_t cap) {
+    (void)nofollow;
+    return overlay_read_xattr(instance, node, path, NULL, out, cap, 1);
+}
+
+static int overlay_setxattr(void *instance, KernelFsNode node, const char *path, int nofollow, const char *name,
+                          const void *value, size_t size, int flags) {
+    (void)nofollow;
+    return change_path(instance, node, path,
+                       &(Change){.kind = 4, .mode = (uint32_t)flags, .xattr_name = name,
+                                 .xattr_value = value, .xattr_size = size});
+}
+
+static int overlay_removexattr(void *instance, KernelFsNode node, const char *path, int nofollow, const char *name) {
+    (void)nofollow;
+    return change_path(instance, node, path, &(Change){.kind = 5, .xattr_name = name});
+}
+
+static int overlay_set_dir_attribute(void *instance, KernelFsNode node, unsigned attribute, uint32_t value,
+                                     const char *label) {
     KernelOverlayFs *fs = instance;
     const KernelFsLayer *layer = upper(fs);
     if (!layer->ops->set_dir_attribute) return -LINUX_EOPNOTSUPP;
@@ -1822,7 +1883,7 @@ static int overlay_set_dir_attribute(void *instance, KernelFsNode node, unsigned
     int error = view_load(fs, node_at(fs, node), &view);
     if (error) return error;
     if (!(view.merge & bit(0))) return -LINUX_EROFS;
-    return layer->ops->set_dir_attribute(layer->fs, view.layers[0], attribute, value);
+    return layer->ops->set_dir_attribute(layer->fs, view.layers[0], attribute, value, label);
 }
 
 static int directory_statfs(void *object, KernelStatfs *out) { return statfs_upper(((OverlayDir *)object)->fs, out); }
@@ -1928,7 +1989,12 @@ const KernelFsOps kernel_overlayfs_ops = {
     .chmod = overlay_chmod,
     .chown = overlay_chown,
     .utimens = overlay_utimens,
+    .getxattr = overlay_getxattr,
+    .setxattr = overlay_setxattr,
+    .listxattr = overlay_listxattr,
+    .removexattr = overlay_removexattr,
     .set_dir_attribute = overlay_set_dir_attribute,
+    .set_file_flags = overlay_set_file_flags,
     .describe = overlay_describe,
     .node_of = overlay_node_of,
     .node_release = overlay_node_release,

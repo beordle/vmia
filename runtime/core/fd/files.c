@@ -230,7 +230,7 @@ int kernel_path_guest_name(const KernelPath *path, char *out, size_t size) {
     return 0;
 }
 
-int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value,
+int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value, const char *label,
                                   KernelDirectoryAttributeCheck check, void *context) {
     const KernelMount *mount;
     KernelFsNode node;
@@ -245,9 +245,43 @@ int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribut
         error = absolute_path(mount, node, name, sizeof(name));
         if (!error) error = check(context, name, kernel_mount_relative_path(mount, name), &status);
     }
-    if (!error) error = mount->ops->set_dir_attribute(mount->fs, node, attribute, value);
+    if (!error) error = mount->ops->set_dir_attribute(mount->fs, node, attribute, value, label);
     if (!error) kernel_files_file_changed(&status);
     release_node(mount, node);
+    return error;
+}
+
+int kernel_files_set_file_flags(KernelFiles *files, int fd, const char *path, uint32_t value, int nofollow,
+                                KernelDirectoryAttributeCheck check, void *context) {
+    char described[KERNEL_PATH_MAX];
+    if (!path) {
+        int error = kernel_files_set_dir_attribute(files, fd, KERNEL_DIR_FILE_FLAGS, value, NULL, check, context);
+        if (error != -LINUX_ENOTDIR) return error;
+        GuestFileDescription *file = guest_fd_acquire(files->table, fd);
+        if (!file) return -LINUX_EBADF;
+        error = kernel_files_describe_file(files, guest_file_resource(file), described, sizeof(described));
+        guest_file_release(file);
+        if (error) return error;
+        path = described;
+        fd = KERNEL_AT_FDCWD;
+        nofollow = 1;
+    }
+    KernelPath resolved;
+    int error = kernel_path_resolve(files, fd, path, nofollow ? 0 : KERNEL_PATH_FOLLOW, &resolved);
+    if (error) return error;
+    const KernelMount *mount = resolved.mount;
+    KernelStat status;
+    if (mount->flags & KERNEL_MOUNT_READ_ONLY) error = -LINUX_EROFS;
+    else if (!mount->ops->set_file_flags) error = -LINUX_EOPNOTSUPP;
+    if (!error) error = mount->ops->stat(mount->fs, resolved.node, resolved.rest, nofollow, &status);
+    if (!error && check) {
+        char name[KERNEL_PATH_MAX];
+        error = kernel_path_guest_name(&resolved, name, sizeof(name));
+        if (!error) error = check(context, name, kernel_mount_relative_path(mount, name), &status);
+    }
+    if (!error) error = mount->ops->set_file_flags(mount->fs, resolved.node, resolved.rest, value, nofollow);
+    if (!error) kernel_files_file_changed(&status);
+    kernel_path_release(&resolved);
     return error;
 }
 

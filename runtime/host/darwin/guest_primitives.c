@@ -845,6 +845,7 @@ static void coalition_write_notice(uint64_t id, uint64_t threshold_bytes) {
 
 static void host_diag_log(const char *tag, int64_t a, int64_t b, int64_t c) {
     const char *dir = debug_option("darwin-diag-dir");
+    if (!dir || !*dir) dir = getenv("ELFRUN_DARWIN_CRASH_DIR");
     if (!dir || !*dir) return;
     char path[512];
     int n = snprintf(path, sizeof(path), "%s/rpc-errors.log", dir);

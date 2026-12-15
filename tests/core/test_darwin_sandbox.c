@@ -598,6 +598,22 @@ static void check_any_uuid(void) {
     // An unknown variable name must be rejected during validation.
     bytes[NODE_OFFSET + 24 + 24 + 2] = 'x';
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+
+    // When both regexes (bytes[12..13]) and variables (bytes[5]) are present, the regex table
+    // precedes the variable table in macOS 25A362 bytecode.
+    enum { R_NODE_OFFSET = 416 };
+    uint8_t both[R_NODE_OFFSET + 64] = {[2] = 3, [4] = 195, [5] = 1, [12] = 1};
+    both[16] = 0; // regex[0] at data + 0
+    both[18] = 3; // var[0] at data + 24 ("any_uuid")
+    for (unsigned op = 0; op < 195; ++op)
+        both[20 + 2 * op] = 1;
+    both[20 + 2 * OP] = 0;
+    memcpy(both + R_NODE_OFFSET, nodes_and_data, sizeof(nodes_and_data));
+    both[R_NODE_OFFSET + 24 + 24 + 2] = 'a';
+    CHECK_EQ(darwin_sandbox_profile_decode(both, sizeof(both), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    file.path = "/u/01234567-89ab-cdef-0123-456789abcdef";
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 0);
 }
 
 static void check_app_container(void) {

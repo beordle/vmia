@@ -84,6 +84,7 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
     BOOL _ownsBytes;
     BOOL _isMmap;
     size_t _mappedSize;
+    void (^_deallocator)(void *, NSUInteger);
 }
 @end
 
@@ -335,8 +336,14 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 @implementation VMIAMetalBuffer
 - (void)dealloc {
     if (_handle) [_device destroyHandle:_handle];
-    if (_isMmap && _bytes && _mappedSize) munmap(_bytes, _mappedSize);
-    else if (_ownsBytes && _bytes) free(_bytes);
+    if (_deallocator) {
+        _deallocator(_bytes, _length);
+        _deallocator = nil;
+    } else if (_isMmap && _bytes && _mappedSize) {
+        munmap(_bytes, _mappedSize);
+    } else if (_ownsBytes && _bytes) {
+        free(_bytes);
+    }
 }
 - (void *)contents { return _bytes; }
 - (NSUInteger)length { return _length; }
@@ -1091,7 +1098,12 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 }
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
     if (!block) return;
-    dispatch_queue_t q = listener.dispatchQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    // QuartzCore (CA::CASharedEvent::force_complete) can pass an IOSurfaceSharedEventListener
+    // here, which does not implement -[MTLSharedEventListener dispatchQueue].
+    dispatch_queue_t q = (listener && [listener respondsToSelector:@selector(dispatchQueue)])
+                             ? listener.dispatchQueue
+                             : NULL;
+    if (!q) q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_async(q, ^{
         block((id<MTLSharedEvent>)self, value);
     });
@@ -1252,6 +1264,10 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
     VmiaGpuCmdBindSlot cmd = {{VMIA_GPU_CMD_SET_FRAGMENT_TEXTURE, sizeof(cmd)}, h, (uint32_t)i};
     [_cb appendCmd:&cmd length:sizeof(cmd)];
 }
+- (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
+    [self setFragmentTexture:t atIndex:ti];
+    [self setFragmentSamplerState:s atIndex:si];
+}
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     uint32_t h = 0;
     if (t) {
@@ -1349,6 +1365,10 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
                                 ((VMIAMetalSamplerState *)s)->_handle, (uint32_t)idx, lo, hi, 1u, 0u};
     [_cb appendCmd:&cmd length:sizeof(cmd)];
 }
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi lodBias:(float)bias atIndex:(NSUInteger)idx {
+    (void)bias;
+    [self setFragmentSamplerState:s lodMinClamp:lo lodMaxClamp:hi atIndex:idx];
+}
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])s lodMinClamps:(const float [__nonnull])lo lodMaxClamps:(const float [__nonnull])hi withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; ++i)
         if (s[i]) [self setFragmentSamplerState:s[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:r.location + i];
@@ -1359,6 +1379,10 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
     VmiaGpuCmdSamplerLod cmd = {{VMIA_GPU_CMD_SET_VERTEX_SAMPLER, sizeof(cmd)},
                                 ((VMIAMetalSamplerState *)s)->_handle, (uint32_t)idx, lo, hi, 1u, 0u};
     [_cb appendCmd:&cmd length:sizeof(cmd)];
+}
+- (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi lodBias:(float)bias atIndex:(NSUInteger)idx {
+    (void)bias;
+    [self setVertexSamplerState:s lodMinClamp:lo lodMaxClamp:hi atIndex:idx];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])s lodMinClamps:(const float [__nonnull])lo lodMaxClamps:(const float [__nonnull])hi withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; ++i)
@@ -2521,7 +2545,6 @@ static void vmia_adopt_metal_protocols(void) {
 }
 
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *, NSUInteger))deallocator {
-    (void)deallocator;
     uint64_t inS[3] = {length, options, (uint64_t)(uintptr_t)pointer};
     uint64_t handle = 0;
     uint32_t outC = 1;
@@ -2534,6 +2557,7 @@ static void vmia_adopt_metal_protocols(void) {
     buf->_length = length;
     buf->_options = options;
     buf->_ownsBytes = NO;
+    buf->_deallocator = [deallocator copy];
     return (id<MTLBuffer>)buf;
 }
 
@@ -2579,16 +2603,20 @@ static void vmia_adopt_metal_protocols(void) {
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {
     if (!desc || !iosurface) return nil;
+    size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
+    void *surfBase = IOSurfaceGetBaseAddress(iosurface);
     void *base = IOSurfaceGetBaseAddressOfPlane(iosurface, plane);
     size_t bpr = IOSurfaceGetBytesPerRowOfPlane(iosurface, plane);
     size_t psize = IOSurfaceGetAllocSize(iosurface);
+    size_t page = (size_t)getpagesize();
+    uint32_t fmt = (uint32_t)desc.pixelFormat;
+    BOOL isPlanarFmt = (fmt >= 500u && fmt < 550u) || fmt == 560u;
 #if TARGET_OS_SIMULATOR
     // Simulator's local IOSurface implementation allocates anonymous pages.
     // Turn the entire plane into a live shared mapping before the broker
     // imports it. The mapping keeps the object alive after the port is gone.
-    size_t page = (size_t)getpagesize();
-    if (!plane && !IOSurfaceGetPlaneCount(iosurface) &&
-        base && base == IOSurfaceGetBaseAddress(iosurface) && !((uintptr_t)base % page) &&
+    if (!plane && !planeCount &&
+        base && base == surfBase && !((uintptr_t)base % page) &&
         psize && !(psize % page) && psize <= 64u * 1024 * 1024 && bpr && desc.height <= psize / bpr &&
         desc.textureType == MTLTextureType2D && desc.width <= IOSurfaceGetWidth(iosurface) &&
         desc.height <= IOSurfaceGetHeight(iosurface)) {
@@ -2600,9 +2628,21 @@ static void vmia_adopt_metal_protocols(void) {
         mach_port_deallocate(mach_task_self(), entry);
     }
 #endif
+    uint32_t copyPlanes = (isPlanarFmt && planeCount <= 4) ? (uint32_t)planeCount : 0u;
+    void *guestAddr = (copyPlanes >= 2 && plane == 0 && surfBase) ? surfBase : base;
+    size_t spanSize = psize;
+    if (!isPlanarFmt && planeCount >= 2 && surfBase && base) {
+        uintptr_t sbase = (uintptr_t)surfBase;
+        uintptr_t pbase = (uintptr_t)base;
+        size_t poff = (pbase >= sbase) ? (size_t)(pbase - sbase) : 0;
+        size_t rem = (poff < psize) ? (psize - poff) : psize;
+        size_t planeBytes = bpr * desc.height;
+        size_t aligned = (planeBytes + page - 1) & ~(page - 1);
+        spanSize = (aligned && aligned <= rem) ? aligned : rem;
+    }
     VmiaGpuTextureDesc td = {
         .texture_type = (uint32_t)desc.textureType,
-        .pixel_format = (uint32_t)desc.pixelFormat,
+        .pixel_format = fmt,
         .width = (uint32_t)desc.width,
         .height = (uint32_t)desc.height,
         .depth = (uint32_t)desc.depth,
@@ -2613,9 +2653,31 @@ static void vmia_adopt_metal_protocols(void) {
         .storage_mode = (uint32_t)desc.storageMode,
         .bytes_per_row = (uint32_t)bpr,
         .has_surface = 1,
-        .guest_pixels_addr = (uint64_t)(uintptr_t)base,
-        .pixels_size = psize,
+        .guest_pixels_addr = (uint64_t)(uintptr_t)guestAddr,
+        .pixels_size = spanSize,
+        .surface_pixel_format = (uint32_t)IOSurfaceGetPixelFormat(iosurface),
+        .surface_plane = (uint32_t)plane,
+        .plane_count = copyPlanes,
     };
+    if (copyPlanes && surfBase) {
+        for (uint32_t p = 0; p < copyPlanes; ++p) {
+            uintptr_t pbase = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(iosurface, p);
+            uintptr_t sbase = (uintptr_t)surfBase;
+            uint32_t pbpr = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(iosurface, p);
+            uint32_t ph = (uint32_t)IOSurfaceGetHeightOfPlane(iosurface, p);
+            uint64_t poff = pbase >= sbase ? (uint64_t)(pbase - sbase) : 0;
+            uint64_t psz = (uint64_t)pbpr * ph;
+            if (poff + psz > psize) psz = poff < psize ? (psize - poff) : 0;
+            td.planes[p] = (VmiaGpuSurfacePlane){
+                .width = (uint32_t)IOSurfaceGetWidthOfPlane(iosurface, p),
+                .height = ph,
+                .bytes_per_element = (uint32_t)IOSurfaceGetBytesPerElementOfPlane(iosurface, p),
+                .bytes_per_row = pbpr,
+                .offset = poff,
+                .size = psz,
+            };
+        }
+    }
     vmia_fill_swizzle(&td, desc);
     uint64_t handle = 0;
     uint32_t outC = 1;

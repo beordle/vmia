@@ -11,6 +11,7 @@
 enum { KERNEL_PATH_MAX = 4096 };
 enum { KERNEL_DIR_FILE_FLAGS, KERNEL_DIR_STORAGE_LABEL };
 enum { KERNEL_STORAGE_LABEL_FOLDERS = 1, KERNEL_STORAGE_LABEL_DATAVAULT = 2 };
+enum { KERNEL_STORAGE_LABEL_MAX = 64 };
 
 // A directory inside one file system. The file system decides what the fields mean (a host
 // directory descriptor, an in-memory node). Nodes the mount table holds are borrowed; a node a
@@ -171,7 +172,9 @@ typedef struct KernelFsOps {
     // the current time; a time whose nsec is KERNEL_UTIME_OMIT stays as it is.
     int (*utimens)(void *fs, KernelFsNode dir, const char *path, const KernelTimespec times[2], int nofollow);
     // Set metadata on the directory node itself. The syscall has checked credentials.
-    int (*set_dir_attribute)(void *fs, KernelFsNode dir, unsigned attribute, uint32_t value);
+    int (*set_dir_attribute)(void *fs, KernelFsNode dir, unsigned attribute, uint32_t value, const char *label);
+    // Set BSD/Darwin file flags (KERNEL_FILE_*) on a path (directory, regular file, or symlink).
+    int (*set_file_flags)(void *fs, KernelFsNode dir, const char *path, uint32_t value, int nofollow);
     // The path of `node` inside this file system: "/" for its root, else "/a/b".
     int (*describe)(void *fs, KernelFsNode node, char *out, size_t cap);
     // The directory that `file`, an open file of this file system, is; for openat(dirfd) and

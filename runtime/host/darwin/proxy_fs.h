@@ -59,7 +59,8 @@ int proxy_fs_file_chmod(const ProxyFs *fs, int fd, uint32_t mode);
 int proxy_fs_file_owner(const void *fs, int fd, KernelOwner *owner);
 int proxy_fs_file_chown(const ProxyFs *fs, int fd, uint32_t uid, uint32_t gid, uint32_t mode);
 int proxy_fs_file_utimens(const ProxyFs *fs, int fd, const KernelTimespec times[2]);
-int64_t proxy_fs_file_getxattr(const ProxyFs *fs, int fd, const char *name, void *out, size_t capacity);
+int64_t proxy_fs_file_xattr(const ProxyFs *fs, int fd, KernelXattrOperation op, const char *name, void *out,
+                            size_t size, unsigned flags);
 int proxy_fs_measure_platform_code(const ProxyFs *fs, const GuestFdResource *file,
                                    uint8_t digest[SHA256_DIGEST_BYTES]);
 int proxy_fs_verify_platform_text(const ProxyFs *fs, const GuestFdResource *file, uint64_t offset, uint64_t length);

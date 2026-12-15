@@ -108,7 +108,10 @@ static int64_t register_pthread(KernelTask *task, const DarwinHost *darwin, cons
         registration.dispatch_queue_offset > tsd_limit || registration.quantum_offset > tsd_limit)
         return -LINUX_EINVAL;
     registration.version = sizeof(registration);
-    registration.main_qos = 0; // default guest policy, with no explicit override for the main thread
+    enum { PTHREAD_PRIORITY_USER_INTERACTIVE_DEFAULT = 0x20ffu, PTHREAD_PRIORITY_QOS_CLASS_MASK = 0x3f00u };
+    if (!(task->darwin.priority & PTHREAD_PRIORITY_QOS_CLASS_MASK))
+        task->darwin.priority = PTHREAD_PRIORITY_USER_INTERACTIVE_DEFAULT;
+    registration.main_qos = task->darwin.priority;
     for (size_t i = 0; i < sizeof(registration.stack_hint); ++i) registration.stack_hint[i] = 0;
     registration.mutex_policy = 0;
     if (guest_copy_out(memory, args[3], &registration, sizeof(registration))) return -LINUX_EFAULT;
@@ -582,6 +585,7 @@ static int workloop_is_busy(KernelProcess *process, uint64_t id) {
 static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
     KernelProcess *process = task->process;
     DarwinWorkqueue *queue = &process->darwin.workqueue;
+    kernel_darwin_workqueue_flush_signals(process);
     int64_t now_mono = kernel_clock_monotonic_ns();
     size_t max_w = (queue->event_high_water + 63) >> 6;
     if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
@@ -619,6 +623,13 @@ static DarwinWorkqueueEvent *pending_event(KernelTask *task) {
             bits &= bits - 1;
             DarwinWorkqueueEvent *ev = &queue->events[(w << 6) | bit];
             if (!ev->enabled || !ev->pending || ev->dispatching) continue;
+            if (ev->event.filter == EVFILT_MACHPORT) {
+                const DarwinPort *port = kernel_darwin_receive_port(&process->darwin, (uint32_t)ev->event.ident);
+                if (!port || !port->messages) {
+                    wq_set_pending(queue, ev, 0);
+                    continue;
+                }
+            }
             uint64_t workloop = ev->workloop;
             if (mgr_busy && is_event_manager_event(&ev->event, workloop)) continue;
             if (workloop_is_busy(process, workloop)) continue;
@@ -779,6 +790,10 @@ static int spawn_worker(KernelTask *parent, const DarwinHost *darwin, uint32_t j
     if (!result && event && (!event->dispatching || event->event.filter != saved_filter ||
                              event->event.ident != saved_ident || event->workloop != saved_workloop))
         result = -LINUX_ENOENT;
+    if (!result && event && saved_filter == EVFILT_MACHPORT) {
+        const DarwinPort *port = kernel_darwin_receive_port(state, (uint32_t)saved_ident);
+        if (!port || !port->messages) result = -LINUX_ENOENT;
+    }
     DarwinAbiThread thread = {
         .stack_bottom = (uint64_t)base + page, .pthread = (uint64_t)base + page + WORKQ_STACK + PTHREAD_OFFSET,
     };
@@ -1093,7 +1108,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
                                       ? event_free_slot(queue) : NULL;
     if (sync) return change_sync_waiter(task, darwin, workloop, &event, found, empty);
     if (event.flags & EV_DELETE) {
-        if (!found) return workloop && (event.flags & EV_ADD) ? 0 : -LINUX_ENOENT;
+        if (!found) return (workloop && ((event.flags & EV_ADD) || event.filter == EVFILT_MACHPORT)) ? 0 : -LINUX_ENOENT;
         if (found->process_watch)
             kernel_ptable_unwatch(kernel_cred_table(task->process), task->process->pid, found->process_watch);
         event_clear_slot(queue, found);
@@ -1296,6 +1311,11 @@ static int dispatch_pending_event(KernelTask *task, const DarwinHost *darwin) {
             event->dispatching = 0;
             if (error) {
                 wq_set_pending(queue, event, event->pending | saved_pending);
+                if (saved_filter == EVFILT_MACHPORT && error == -LINUX_ENOENT) {
+                    const DarwinPort *port = kernel_darwin_receive_port(&task->process->darwin, (uint32_t)saved_ident);
+                    wq_set_pending(queue, event, port && port->messages);
+                    continue;
+                }
                 // Do not leak -EAGAIN (e.g. process->freezing during concurrent fork/posix_spawn)
                 // back to libdispatch's kevent_qos(), which aborts on EAGAIN. The event remains
                 // pending and will be picked up once an existing worker returns or after unfreeze.
@@ -1405,7 +1425,8 @@ static int64_t workqueue_kevent(KernelTask *task, const DarwinHost *darwin,
     uint64_t allowed = KEVENT_IMMEDIATE | KEVENT_ERROR_EVENTS | KEVENT_STACK_DATA;
     allowed |= workloop ? KEVENT_WORKLOOP | KEVENT_MUST_EXIST | KEVENT_MUST_NOT_EXIST : KEVENT_WORKQ;
     if (!queue->opened || !darwin->thread_start || (number == 375 && (!workloop || workloop == UINT64_MAX)) ||
-        !(options & (workloop ? KEVENT_WORKLOOP : KEVENT_WORKQ)) || (options & ~allowed)) return -LINUX_EOPNOTSUPP;
+        !(options & (workloop ? KEVENT_WORKLOOP : KEVENT_WORKQ)) || (options & ~allowed))
+        return -LINUX_EOPNOTSUPP;
     if (workloop && (options & (KEVENT_MUST_EXIST | KEVENT_MUST_NOT_EXIST))) {
         int exists = 0;
         for (KernelTask *thread = task->process->tasks; thread; thread = thread->next_task)
@@ -1567,34 +1588,60 @@ int64_t kernel_darwin_workqueue(KernelTask *task, const DarwinHost *darwin,
     }
 }
 
-void kernel_darwin_workqueue_signal(KernelProcess *process, int linux_signal) {
-    if (!process || linux_signal < 1 || linux_signal > 64) return;
+void kernel_darwin_workqueue_flush_signals(KernelProcess *process) {
+    if (!process) return;
     DarwinWorkqueue *queue = &process->darwin.workqueue;
     if (!queue->opened) return;
-    uint64_t bit = kernel_darwin_signal_mask(UINT64_C(1) << (linux_signal - 1), 1);
-    if (!bit) return;
-    uint64_t dsig = (uint64_t)(__builtin_ctzll(bit) + 1);
-    kernel_darwin_abi_lock(process);
     int woke = 0;
-    size_t hw = queue->event_high_water;
-    if (hw > DARWIN_WORKQ_EVENTS_MAX) hw = DARWIN_WORKQ_EVENTS_MAX;
-    for (size_t i = 0; i < hw; ++i) {
-        DarwinWorkqueueEvent *slot = &queue->events[i];
-        if (slot->event.filter != EVFILT_SIGNAL || slot->event.ident != dsig || !slot->enabled)
-            continue;
-        slot->event.data++;
-        wq_set_pending(queue, slot, 1);
-        woke = 1;
-    }
-    if (woke && queue->idle) {
-        for (DarwinWorkqueueWait *w = queue->idle; w; w = w->next) {
-            if (!w->woken) {
-                kernel_blocker_signal(&w->blocker, 0);
-                break;
+    for (;;) {
+        uint64_t pending_bits = atomic_exchange_explicit(&queue->signal_pending_bits, 0, memory_order_acq_rel);
+        if (!pending_bits) break;
+        size_t hw = queue->event_high_water;
+        if (hw > DARWIN_WORKQ_EVENTS_MAX) hw = DARWIN_WORKQ_EVENTS_MAX;
+        while (pending_bits) {
+            unsigned idx = (unsigned)__builtin_ctzll(pending_bits);
+            pending_bits &= pending_bits - 1;
+            uint32_t count = atomic_exchange_explicit(&queue->signal_pending_counts[idx], 0, memory_order_acq_rel);
+            if (!count) continue;
+            uint64_t dsig = (uint64_t)idx + 1;
+            for (size_t i = 0; i < hw; ++i) {
+                DarwinWorkqueueEvent *slot = &queue->events[i];
+                if (slot->event.filter != EVFILT_SIGNAL || slot->event.ident != dsig || !slot->enabled)
+                    continue;
+                slot->event.data += count;
+                wq_set_pending(queue, slot, 1);
+                woke = 1;
             }
         }
     }
-    kernel_darwin_abi_unlock(process);
+    if (woke) (void)wake_idle_worker(queue);
+}
+
+void kernel_darwin_workqueue_signal(KernelProcess *process, int linux_signal) {
+    if (!process || linux_signal < 1 || linux_signal > 64) return;
+    DarwinAbiState *state = &process->darwin;
+    DarwinWorkqueue *queue = &state->workqueue;
+    if (!queue->opened) return;
+    uint64_t bit = kernel_darwin_signal_mask(UINT64_C(1) << (linux_signal - 1), 1);
+    if (!bit) return;
+    unsigned idx = (unsigned)__builtin_ctzll(bit);
+    if (idx >= 64) return;
+    // Never block on abi_lock here: signal callers can hold locks->signals or locks->mm,
+    // while abi_lock holders acquire locks->mm. Stage lock-free and flush when uncontended;
+    // any current abi_lock holder flushes staged signals before releasing abi_lock.
+    atomic_fetch_add_explicit(&queue->signal_pending_counts[idx], 1, memory_order_relaxed);
+    atomic_fetch_or_explicit(&queue->signal_pending_bits, UINT64_C(1) << idx, memory_order_seq_cst);
+    if (!state->abi_lock_ready) return;
+    if (kernel_current && kernel_current->process == process && kernel_current->darwin.abi_lock_held) return;
+    if (!kernel_mutex_trylock(&state->abi_lock)) return;
+    for (;;) {
+        kernel_darwin_workqueue_flush_signals(process);
+        kernel_mutex_unlock(&state->abi_lock);
+        atomic_thread_fence(memory_order_seq_cst);
+        if (!atomic_load_explicit(&queue->signal_pending_bits, memory_order_acquire) ||
+            !kernel_mutex_trylock(&state->abi_lock))
+            break;
+    }
 }
 
 void kernel_darwin_workqueue_rebuild_index(DarwinWorkqueue *queue) {

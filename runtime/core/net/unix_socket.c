@@ -361,12 +361,8 @@ static int receive_parkable(void *context) {
 }
 
 static int64_t receive_transfer(UnixFile *file, Transfer *transfer, int nonblock, int socket_call) {
+    (void)socket_call;
     if (transfer->flags & LINUX_MSG_ERRQUEUE) return -LINUX_EAGAIN; // AF_UNIX has no error queue
-    if (socket_call && file->type == KERNEL_UNIX_DGRAM) {
-        int error = guest_socket_sandbox_inbound();
-        KernelUnixName peer;
-        if (error && kernel_unix_name(file->view, file->ref, 1, &peer)) return error;
-    }
     if (file->type == KERNEL_UNIX_STREAM) {
         int64_t target = 1;
         if (!nonblock) {

@@ -45,21 +45,22 @@ int darwin_sandbox_profile_decode(const uint8_t *bytes, size_t size, DarwinSandb
     if (!bytes || size < HEADER_SIZE || size > DARWIN_SANDBOX_PROFILE_MAX) return -LINUX_EINVAL;
     // VMIA policy decisions have no callouts. The compiler's disable-callouts bit is
     // therefore already satisfied. Other headers can change the operation-table offset.
-    // bytes[12..13] holds the optional telemetry/instructions table count (2 bytes per entry)
-    // placed between the var table and the operation table.
+    // bytes[12..13] holds the regex table count (2 bytes per entry) placed before the
+    // variable table; the operation table follows the variable table.
     static const uint8_t no_tables[6] = {0};
     if ((read16(bytes) & ~DISABLE_CALLOUTS) || memcmp(bytes + 6, no_tables, sizeof(no_tables)) || read16(bytes + 14))
         return -LINUX_EOPNOTSUPP;
     unsigned operations = bytes[4], vars = bytes[5], count = read16(bytes + 2), instructions = read16(bytes + 12);
-    size_t regex_offset = HEADER_SIZE + (size_t)vars * 2;
-    size_t operations_offset = regex_offset + (size_t)instructions * 2;
+    size_t regex_offset = HEADER_SIZE;
+    size_t vars_offset = regex_offset + (size_t)instructions * 2;
+    size_t operations_offset = vars_offset + (size_t)vars * 2;
     size_t nodes = (operations_offset + (size_t)operations * 2 + 7) & ~(size_t)7;
     size_t data = nodes + (size_t)count * NODE_SIZE;
     if (!operations || !count || data > size) return -LINUX_EINVAL;
     for (unsigned i = 0; i < vars; ++i) {
         const char *name;
         size_t length;
-        int error = read_data_string(bytes, size, data, read16(bytes + HEADER_SIZE + 2 * i), &name, &length);
+        int error = read_data_string(bytes, size, data, read16(bytes + vars_offset + 2 * i), &name, &length);
         if (error) return error;
     }
     for (unsigned i = 0; i < operations; ++i)
@@ -141,10 +142,11 @@ static int is_ascii_hex(unsigned byte) {
 
 static int profile_var_is_any_uuid(const DarwinSandboxProfile *profile, unsigned var) {
     if (!profile || var >= profile->vars) return 0;
+    size_t vars_offset = profile->regex_offset + (size_t)profile->regex_count * 2;
     const char *name;
     size_t length;
     if (read_data_string(profile->bytes, profile->size, profile->data,
-                         read16(profile->bytes + HEADER_SIZE + 2 * var), &name, &length))
+                         read16(profile->bytes + vars_offset + 2 * var), &name, &length))
         return 0;
     return length == sizeof("any_uuid") - 1 && !memcmp(name, "any_uuid", length);
 }
@@ -574,14 +576,21 @@ static int container_component(const char *name, size_t length) {
 }
 
 int darwin_sandbox_container_id(const char *path, char *identity, size_t capacity) {
-    static const char users[] = "/Users/", root[] = "/private/var/root", containers[] = "/Library/Containers/";
+    static const char users[] = "/Users/", var_db[] = "/private/var/db/", var_dir[] = "/private/var/",
+                      containers[] = "/Library/Containers/";
     const char *home;
     if (!strncmp(path, users, sizeof(users) - 1)) {
         const char *user = path + sizeof(users) - 1;
         home = strchr(user, '/');
         if (!home || !container_component(user, (size_t)(home - user))) return 0;
-    } else if (!strncmp(path, root, sizeof(root) - 1)) {
-        home = path + sizeof(root) - 1;
+    } else if (!strncmp(path, var_db, sizeof(var_db) - 1)) {
+        const char *acct = path + sizeof(var_db) - 1;
+        home = strchr(acct, '/');
+        if (!home || !container_component(acct, (size_t)(home - acct))) return 0;
+    } else if (!strncmp(path, var_dir, sizeof(var_dir) - 1)) {
+        const char *acct = path + sizeof(var_dir) - 1;
+        home = strchr(acct, '/');
+        if (!home || !container_component(acct, (size_t)(home - acct))) return 0;
     } else return 0;
     if (strncmp(home, containers, sizeof(containers) - 1)) return 0;
     const char *name = home + sizeof(containers) - 1, *end = strchr(name, '/');
@@ -610,10 +619,29 @@ int darwin_sandbox_vault_key(const char *path, const char *label, char key[DARWI
     const char *end = strchr(bucket, '/');
     if (!end || end - bucket != 2) return 0;
     const char *user = strchr(end + 1, '/');
-    if (!user || user == end + 1 || strncmp(user, "/0/", 3)) return 0;
+    if (!user || user == end + 1 || user[0] != '/' ||
+        (user[1] != '0' && user[1] != 'C') || user[2] != '/')
+        return 0;
     const char *leaf = user + 3;
-    if (!*leaf || strchr(leaf, '/') || !strcmp(leaf, "folders") || !strcmp(leaf, ".") || !strcmp(leaf, "..")) return 0;
-    if (!label) label = leaf;
+    if (!*leaf) return 0;
+    const char *slash = strchr(leaf, '/');
+    if (slash && user[1] != 'C') return 0;
+    size_t first_len = slash ? (size_t)(slash - leaf) : strlen(leaf);
+    if (!first_len || (first_len == 1 && leaf[0] == '.') || (first_len == 2 && leaf[0] == '.' && leaf[1] == '.') ||
+        (first_len == 7 && !memcmp(leaf, "folders", 7)))
+        return 0;
+    if (slash) {
+        const char *sub = slash + 1;
+        if (!*sub || strchr(sub, '/') || !strcmp(sub, "folders") || !strcmp(sub, ".") || !strcmp(sub, ".."))
+            return 0;
+    }
+    char default_label[DARWIN_SANDBOX_STORAGE_LABEL_SIZE];
+    if (!label) {
+        if (first_len >= sizeof(default_label)) return 0;
+        memcpy(default_label, leaf, first_len);
+        default_label[first_len] = 0;
+        label = default_label;
+    }
     size_t length = strlen(label);
     if (length >= DARWIN_SANDBOX_STORAGE_LABEL_SIZE || !container_component(label, length) ||
         !strcmp(label, "folders")) return 0;

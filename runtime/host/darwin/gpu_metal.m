@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -43,12 +44,120 @@ typedef struct {
 typedef struct {
     id<MTLTexture> texture;
     id<MTLBuffer> backing_buffer; // zero-copy MTLBuffer over guest IOSurface/backing pages when page-aligned
+    IOSurfaceRef iosurface;
+    uint32_t plane_count;
+    VmiaGpuSurfacePlane planes[4];
     void *guest_pixels_va;
     uint64_t pixels_size;
     uint32_t width;
     uint32_t height;
     uint32_t bytes_per_row;
 } HostMetalTexture;
+
+static int is_planar_pixel_format(uint32_t pixel_format) {
+    return (pixel_format >= 500u && pixel_format < 550u) || pixel_format == 560u;
+}
+
+static IOSurfaceRef create_host_iosurface_for_desc(const VmiaGpuTextureDesc *desc) {
+    if (!desc || !desc->width || !desc->height || !desc->pixels_size) return NULL;
+    NSMutableArray *planeInfos = nil;
+    uint32_t pcount = desc->plane_count <= 4 ? desc->plane_count : 4u;
+    if (pcount >= 2) {
+        planeInfos = [NSMutableArray arrayWithCapacity:pcount];
+        for (uint32_t p = 0; p < pcount; ++p) {
+            const VmiaGpuSurfacePlane *pl = &desc->planes[p];
+            if (!pl->width || !pl->height || !pl->bytes_per_row || pl->offset >= desc->pixels_size) return NULL;
+            uint64_t psz = pl->size ? pl->size : (uint64_t)pl->bytes_per_row * pl->height;
+            if (pl->offset + psz > desc->pixels_size) psz = desc->pixels_size - pl->offset;
+            [planeInfos addObject:@{
+                (id)kIOSurfacePlaneWidth: @(pl->width),
+                (id)kIOSurfacePlaneHeight: @(pl->height),
+                (id)kIOSurfacePlaneBytesPerElement: @(pl->bytes_per_element ? pl->bytes_per_element : 1u),
+                (id)kIOSurfacePlaneBytesPerRow: @(pl->bytes_per_row),
+                (id)kIOSurfacePlaneOffset: @(pl->offset),
+                (id)kIOSurfacePlaneSize: @(psz),
+            }];
+        }
+    }
+    uint32_t candidates[4] = {
+        desc->surface_pixel_format,
+        0x34343466u, /* '444f' */
+        0x34323076u, /* '420v' */
+        0u,
+    };
+    for (int i = 0; i < 4; ++i) {
+        uint32_t fcc = candidates[i];
+        if (!fcc) continue;
+        if (i > 0 && fcc == candidates[0]) continue;
+        NSMutableDictionary *props = [@{
+            (id)kIOSurfaceWidth: @(desc->width),
+            (id)kIOSurfaceHeight: @(desc->height),
+            (id)kIOSurfaceAllocSize: @(desc->pixels_size),
+            (id)kIOSurfacePixelFormat: @(fcc),
+        } mutableCopy];
+        if (planeInfos) {
+            props[(id)kIOSurfacePlaneInfo] = planeInfos;
+        } else if (desc->bytes_per_row) {
+            uint32_t bpe = desc->bytes_per_row / desc->width;
+            if (!bpe) bpe = 4;
+            props[(id)kIOSurfaceBytesPerElement] = @(bpe);
+            props[(id)kIOSurfaceBytesPerRow] = @(desc->bytes_per_row);
+        }
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (surf) return surf;
+    }
+    return NULL;
+}
+
+static void sync_iosurface_from_guest(const HostMetalTexture *ht) {
+    if (!ht || !ht->iosurface || !ht->guest_pixels_va || !ht->pixels_size) return;
+    if (IOSurfaceLock(ht->iosurface, 0, NULL) != kIOReturnSuccess) return;
+    const uint8_t *srcBase = (const uint8_t *)ht->guest_pixels_va;
+    size_t surfAlloc = IOSurfaceGetAllocSize(ht->iosurface);
+    size_t dstPlanes = IOSurfaceGetPlaneCount(ht->iosurface);
+    if (ht->plane_count >= 2 && dstPlanes >= ht->plane_count) {
+        for (uint32_t p = 0; p < ht->plane_count && p < 4u; ++p) {
+            const VmiaGpuSurfacePlane *pl = &ht->planes[p];
+            if (pl->offset >= ht->pixels_size) continue;
+            uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(ht->iosurface, p);
+            size_t dstBpr = IOSurfaceGetBytesPerRowOfPlane(ht->iosurface, p);
+            size_t dstH = IOSurfaceGetHeightOfPlane(ht->iosurface, p);
+            size_t rows = pl->height < dstH ? pl->height : dstH;
+            size_t rowCopy = pl->bytes_per_row < dstBpr ? pl->bytes_per_row : dstBpr;
+            const uint8_t *src = srcBase + pl->offset;
+            uint64_t avail = ht->pixels_size - pl->offset;
+            if (pl->bytes_per_row == dstBpr && (uint64_t)dstBpr * rows <= avail && dstBpr * rows <= surfAlloc) {
+                memcpy(dst, src, dstBpr * rows);
+            } else {
+                for (size_t r = 0; r < rows; ++r) {
+                    uint64_t soff = (uint64_t)r * pl->bytes_per_row;
+                    if (soff >= avail) break;
+                    size_t n = rowCopy;
+                    if (n > avail - soff) n = (size_t)(avail - soff);
+                    memcpy(dst + r * dstBpr, src + soff, n);
+                }
+            }
+        }
+    } else {
+        uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddress(ht->iosurface);
+        size_t dstBpr = IOSurfaceGetBytesPerRow(ht->iosurface);
+        size_t dstH = IOSurfaceGetHeight(ht->iosurface);
+        size_t rows = ht->height < dstH ? ht->height : dstH;
+        size_t rowCopy = ht->bytes_per_row < dstBpr ? ht->bytes_per_row : dstBpr;
+        if (ht->bytes_per_row == dstBpr && (uint64_t)dstBpr * rows <= ht->pixels_size && dstBpr * rows <= surfAlloc) {
+            memcpy(dst, srcBase, dstBpr * rows);
+        } else if (dst && dstBpr && rowCopy) {
+            for (size_t r = 0; r < rows; ++r) {
+                uint64_t soff = (uint64_t)r * ht->bytes_per_row;
+                if (soff >= ht->pixels_size) break;
+                size_t n = rowCopy;
+                if (n > ht->pixels_size - soff) n = (size_t)(ht->pixels_size - soff);
+                memcpy(dst + r * dstBpr, srcBase + soff, n);
+            }
+        }
+    }
+    IOSurfaceUnlock(ht->iosurface, 0, NULL);
+}
 
 typedef struct {
     id<MTLLibrary> library;
@@ -230,11 +339,12 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
         td.mipmapLevelCount = desc->mipmap_level_count ? desc->mipmap_level_count : 1;
         td.sampleCount = desc->sample_count ? desc->sample_count : 1;
         td.arrayLength = desc->array_length ? desc->array_length : 1;
-        MTLTextureUsage defaultUsage = (td.pixelFormat == MTLPixelFormatA8Unorm || desc->backing_buffer)
+        int planar = is_planar_pixel_format(desc->pixel_format);
+        MTLTextureUsage defaultUsage = (td.pixelFormat == MTLPixelFormatA8Unorm || desc->backing_buffer || planar)
             ? MTLTextureUsageShaderRead
             : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
         td.usage = (MTLTextureUsage)(desc->usage ? desc->usage : defaultUsage);
-        if (!desc->backing_buffer && td.sampleCount <= 1 &&
+        if (!desc->backing_buffer && !planar && td.sampleCount <= 1 &&
             td.pixelFormat != MTLPixelFormatA8Unorm &&
             td.pixelFormat != MTLPixelFormatStencil8 &&
             td.pixelFormat != MTLPixelFormatDepth32Float &&
@@ -247,6 +357,8 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
         }
         td.storageMode = MTLStorageModeShared;
         id<MTLTexture> tex = nil;
+        IOSurfaceRef host_surf = NULL;
+        id<MTLBuffer> linear_fallback_backing = nil;
         if (desc->backing_buffer && gctx) {
             HostMetalBuffer *hb = kernel_gpu_lookup(gctx, desc->backing_buffer, VMIA_GPU_OBJ_BUFFER);
             if (hb && hb->buffer) {
@@ -261,6 +373,25 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
                                  ex.name.UTF8String, ex.reason.UTF8String);
                     tex = nil;
                 }
+                if (!tex) linear_fallback_backing = hb->buffer;
+            }
+        }
+        if (!tex && desc->has_surface && planar) {
+            host_surf = create_host_iosurface_for_desc(desc);
+            if (host_surf) {
+                td.usage = (MTLTextureUsage)(desc->usage ? desc->usage : MTLTextureUsageShaderRead);
+                @try {
+                    tex = [ctx->device newTextureWithDescriptor:td iosurface:host_surf plane:desc->surface_plane];
+                } @catch (NSException *ex) {
+                    gpu_diag_log("[vmia-gpu] iosurfaceTex exception (fmt=%u %ux%u plane=%u): %s: %s\n",
+                                 desc->pixel_format, desc->width, desc->height, desc->surface_plane,
+                                 ex.name.UTF8String, ex.reason.UTF8String);
+                    tex = nil;
+                }
+                if (!tex) {
+                    CFRelease(host_surf);
+                    host_surf = NULL;
+                }
             }
         }
         if (!tex) tex = [ctx->device newTextureWithDescriptor:td];
@@ -268,10 +399,16 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
             td.storageMode = MTLStorageModePrivate;
             tex = [ctx->device newTextureWithDescriptor:td];
         }
-        if (!tex) return NULL;
+        if (!tex) {
+            gpu_diag_log("[vmia-gpu] createTex failed: type=%u fmt=%u %ux%u usage=%#x backing=%u bpr=%u psize=%llu guest=%#llx\n",
+                         desc->texture_type, desc->pixel_format, desc->width, desc->height,
+                         desc->usage, desc->backing_buffer, desc->bytes_per_row,
+                         (unsigned long long)desc->pixels_size, (unsigned long long)desc->guest_pixels_addr);
+            return NULL;
+        }
         size_t page = (size_t)getpagesize();
-        id<MTLBuffer> backing = nil;
-        if (shared_pixels_host_va && desc->pixels_size &&
+        id<MTLBuffer> backing = linear_fallback_backing;
+        if (!backing && !host_surf && shared_pixels_host_va && desc->pixels_size &&
             ((uintptr_t)shared_pixels_host_va & (page - 1)) == 0 && (desc->pixels_size & (page - 1)) == 0) {
             backing = [ctx->device newBufferWithBytesNoCopy:shared_pixels_host_va
                                                      length:(NSUInteger)desc->pixels_size
@@ -279,14 +416,21 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
                                                 deallocator:nil];
         }
         HostMetalTexture *ht = calloc(1, sizeof(*ht));
-        if (!ht) return NULL;
+        if (!ht) {
+            if (host_surf) CFRelease(host_surf);
+            return NULL;
+        }
         ht->texture = tex;
         ht->backing_buffer = backing;
+        ht->iosurface = host_surf;
+        ht->plane_count = desc->plane_count <= 4 ? desc->plane_count : 4u;
+        for (uint32_t p = 0; p < ht->plane_count; ++p) ht->planes[p] = desc->planes[p];
         ht->guest_pixels_va = shared_pixels_host_va;
         ht->pixels_size = desc->pixels_size;
         ht->width = desc->width;
         ht->height = desc->height;
         ht->bytes_per_row = desc->bytes_per_row ? desc->bytes_per_row : desc->width * 4;
+        if (ht->iosurface && ht->guest_pixels_va) sync_iosurface_from_guest(ht);
         return ht;
     }
 }
@@ -940,6 +1084,10 @@ static void metal_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
             HostMetalTexture *ht = (HostMetalTexture *)backend_obj;
             ht->texture = nil;
             ht->backing_buffer = nil;
+            if (ht->iosurface) {
+                CFRelease(ht->iosurface);
+                ht->iosurface = NULL;
+            }
             free(ht);
             break;
         }
@@ -1021,7 +1169,8 @@ typedef struct {
 } MetalSurfaceReads;
 
 static void metal_read_surface(MetalSurfaceReads *reads, HostMetalTexture *texture) {
-    if (!texture || !texture->texture || !texture->backing_buffer || !texture->bytes_per_row) return;
+    if (!texture || !texture->texture || !texture->bytes_per_row) return;
+    if (!texture->backing_buffer && !(texture->iosurface && texture->guest_pixels_va)) return;
     for (uint32_t i = 0; i < reads->count; ++i)
         if (reads->items[i] == texture) return;
     if (reads->count < sizeof(reads->items) / sizeof(reads->items[0]))
@@ -1103,9 +1252,15 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 soff += sh.size;
             }
             if (reads.count > 0) {
-                id<MTLBlitCommandEncoder> blitIn = [cb blitCommandEncoder];
+                id<MTLBlitCommandEncoder> blitIn = nil;
                 for (uint32_t k = 0; k < reads.count; ++k) {
                     HostMetalTexture *ht = reads.items[k];
+                    if (ht->iosurface && ht->guest_pixels_va) {
+                        sync_iosurface_from_guest(ht);
+                        continue;
+                    }
+                    if (!ht->backing_buffer) continue;
+                    if (!blitIn) blitIn = [cb blitCommandEncoder];
                     [blitIn copyFromBuffer:ht->backing_buffer
                               sourceOffset:0
                          sourceBytesPerRow:ht->bytes_per_row
@@ -1116,7 +1271,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                           destinationLevel:0
                          destinationOrigin:MTLOriginMake(0, 0, 0)];
                 }
-                [blitIn endEncoding];
+                if (blitIn) [blitIn endEncoding];
             }
         }
 
@@ -2307,6 +2462,18 @@ int darwin_host_metal_write_buffer(void *buf_obj, const void *data, size_t len) 
     void *dst = [hb->buffer contents];
     if (!dst) return -1;
     memcpy(dst, data, len);
+    return 0;
+}
+
+int darwin_host_metal_read_buffer(void *buf_obj, void *data, size_t len, size_t *out_len) {
+    HostMetalBuffer *hb = (HostMetalBuffer *)buf_obj;
+    if (!hb || !hb->buffer || !data || !len) return -1;
+    size_t max_len = hb->buffer.length;
+    if (len > max_len) len = max_len;
+    const void *src = [hb->buffer contents];
+    if (!src) return -1;
+    memcpy(data, src, len);
+    if (out_len) *out_len = len;
     return 0;
 }
 

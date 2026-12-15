@@ -416,6 +416,25 @@ static void *gpu_server_thread(void *arg) {
                 resp.status = darwin_host_metal_write_buffer(bobj, payload, req.payload_len);
             break;
         }
+        case GPU_IPC_READ_BUFFER: {
+            void *bobj = kernel_gpu_lookup(&gctx, (uint32_t)req.arg0, VMIA_GPU_OBJ_BUFFER);
+            size_t want = (size_t)req.arg1;
+            if (bobj && want > 0 && want <= UINT64_C(64) * 1024 * 1024) {
+                dyn_out = malloc(want);
+                if (dyn_out) {
+                    size_t got = 0;
+                    if (darwin_host_metal_read_buffer(bobj, dyn_out, want, &got) == 0 && got > 0) {
+                        resp.status = 0;
+                        resp.payload_len = (uint32_t)got;
+                        out_len = got;
+                    } else {
+                        free(dyn_out);
+                        dyn_out = NULL;
+                    }
+                }
+            }
+            break;
+        }
         case GPU_IPC_UPLOAD_TEXTURE: {
             if (payload && req.payload_len > sizeof(VmiaGpuTexUploadDesc) &&
                 be && be->texture_upload && bctx) {

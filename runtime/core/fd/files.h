@@ -253,8 +253,11 @@ int kernel_files_fchdir(KernelFiles *files, int fd);
 typedef int (*KernelDirectoryAttributeCheck)(void *context, const char *path, const char *mount_path,
                                              const KernelStat *status);
 // The check receives the path and status of the same retained directory that will be modified.
-int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value,
+int kernel_files_set_dir_attribute(KernelFiles *files, int fd, unsigned attribute, uint32_t value, const char *label,
                                   KernelDirectoryAttributeCheck check, void *context);
+// Sets BSD/Darwin file flags on a path (`path != NULL`) or open descriptor (`path == NULL`).
+int kernel_files_set_file_flags(KernelFiles *files, int fd, const char *path, uint32_t value, int nofollow,
+                                KernelDirectoryAttributeCheck check, void *context);
 // A file that travels between processes of the instance (KernelFsOps.owns): the key of the mount
 // whose file system opened `file`, which the receiving process finds its own copy of the mount by
 // (0: none), and the receiver's side, which makes that mount's open file again: of `handle`, the

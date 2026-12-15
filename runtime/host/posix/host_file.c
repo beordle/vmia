@@ -508,8 +508,13 @@ void host_stat_to_kernel(const struct stat *host, KernelStat *out) {
         .ino = (uint64_t)host->st_ino,
         .nlink = (uint64_t)host->st_nlink,
         .mode = (uint32_t)host->st_mode,
+#ifdef __APPLE__
+        .uid = host->st_uid == host_uid() ? kernel_identity()->uid : (host->st_uid < 500 ? (uint32_t)host->st_uid : 0),
+        .gid = host->st_gid == host_gid() ? kernel_identity()->gid : (host->st_gid < 500 ? (uint32_t)host->st_gid : 0),
+#else
         .uid = host->st_uid == host_uid() ? kernel_identity()->uid : 0,
         .gid = host->st_gid == host_gid() ? kernel_identity()->gid : 0,
+#endif
         .rdev = (uint64_t)host->st_rdev,
         .size = (int64_t)host->st_size,
         .blksize = (int64_t)host->st_blksize,
@@ -1560,17 +1565,127 @@ static int file_backing(void *obj, int64_t *host_file, uint64_t *offset, uint64_
     return 0;
 }
 
-static int64_t file_getxattr(void *obj, const char *name, void *out, size_t size) {
-    const HostFile *file = obj;
-    if (file->fd < 0) return -LINUX_EBADF;
-    if (!name || !*name) return -LINUX_EINVAL;
-    if (!strncmp(name, "user.vmia.", sizeof("user.vmia.") - 1)) return -LINUX_ENODATA;
+static const char ROOTLESS_XATTR[] = "com.apple.rootless";
+static const char INTERNAL_ROOTLESS_XATTR[] = "user.vmia.rootless";
+
+static int xattr_is_internal(const char *name) {
+    return !strncmp(name, "user.vmia.", sizeof("user.vmia.") - 1);
+}
+
+static int64_t list_fd_xattrs(int fd, char *out, size_t size) {
 #ifdef __APPLE__
-    ssize_t got = fgetxattr(file->fd, name, size ? out : NULL, size, 0, 0);
+    ssize_t total = flistxattr(fd, NULL, 0, 0);
 #else
-    ssize_t got = fgetxattr(file->fd, name, size ? out : NULL, size);
+    ssize_t total = flistxattr(fd, NULL, 0);
 #endif
-    return got < 0 ? -linux_errno_from_posix(errno) : (int64_t)got;
+    if (total < 0) return -linux_errno_from_posix(errno);
+    if (!total) return 0;
+    char *raw = malloc((size_t)total);
+    if (!raw) return -LINUX_ENOMEM;
+#ifdef __APPLE__
+    ssize_t got = flistxattr(fd, raw, (size_t)total, 0);
+#else
+    ssize_t got = flistxattr(fd, raw, (size_t)total);
+#endif
+    if (got < 0) {
+        int error = -linux_errno_from_posix(errno);
+        free(raw);
+        return error;
+    }
+    int has_rootless = 0;
+    for (ssize_t at = 0; at < got;) {
+        size_t len = strnlen(raw + at, (size_t)(got - at));
+        if (at + (ssize_t)len >= got) break;
+        if (!strcmp(raw + at, ROOTLESS_XATTR)) has_rootless = 1;
+        at += (ssize_t)(len + 1);
+    }
+    size_t kept = 0;
+    for (ssize_t at = 0; at < got;) {
+        size_t len = strnlen(raw + at, (size_t)(got - at));
+        if (at + (ssize_t)len >= got) break;
+        size_t entry = len + 1;
+        const char *emit = NULL;
+        size_t emit_len = 0;
+        if (!strcmp(raw + at, INTERNAL_ROOTLESS_XATTR)) {
+            if (!has_rootless) {
+                emit = ROOTLESS_XATTR;
+                emit_len = sizeof(ROOTLESS_XATTR);
+            }
+        } else if (!xattr_is_internal(raw + at)) {
+            emit = raw + at;
+            emit_len = entry;
+        }
+        if (emit) {
+            if (out && size) {
+                if (kept + emit_len > size) {
+                    free(raw);
+                    return -LINUX_ERANGE;
+                }
+                memcpy(out + kept, emit, emit_len);
+            }
+            kept += emit_len;
+        }
+        at += (ssize_t)entry;
+    }
+    free(raw);
+    return (int64_t)kept;
+}
+
+int64_t host_file_fd_xattr(int fd, KernelXattrOperation op, const char *name, void *value, size_t size, unsigned flags) {
+    if (fd < 0) return -LINUX_EBADF;
+    if (op == KXATTR_LIST) return list_fd_xattrs(fd, value, size);
+    if (!name || !*name) return -LINUX_EINVAL;
+    if (xattr_is_internal(name)) return op == KXATTR_SET ? -LINUX_EPERM : -LINUX_ENODATA;
+    if (!strcmp(name, ROOTLESS_XATTR)) {
+        if (op == KXATTR_SET || op == KXATTR_REMOVE) return -LINUX_EPERM;
+        if (op == KXATTR_GET) {
+#ifdef __APPLE__
+            ssize_t got = fgetxattr(fd, INTERNAL_ROOTLESS_XATTR, size ? value : NULL, size, 0, 0);
+#else
+            ssize_t got = fgetxattr(fd, INTERNAL_ROOTLESS_XATTR, size ? value : NULL, size);
+#endif
+            if (got >= 0) return (int64_t)got;
+            int error = -linux_errno_from_posix(errno);
+            if (error != -LINUX_ENODATA) return error;
+        }
+    }
+    if (op == KXATTR_GET) {
+#ifdef __APPLE__
+        ssize_t got = fgetxattr(fd, name, size ? value : NULL, size, 0, 0);
+#else
+        ssize_t got = fgetxattr(fd, name, size ? value : NULL, size);
+#endif
+        return got < 0 ? -linux_errno_from_posix(errno) : (int64_t)got;
+    }
+    if (op == KXATTR_SET) {
+        if (flags & ~(unsigned)(KXATTR_CREATE | KXATTR_REPLACE)) return -LINUX_EINVAL;
+        int host_flags = ((flags & KXATTR_CREATE) ? XATTR_CREATE : 0) |
+                         ((flags & KXATTR_REPLACE) ? XATTR_REPLACE : 0);
+#ifdef __APPLE__
+        int rc = fsetxattr(fd, name, size ? value : "", size, 0, host_flags);
+#else
+        int rc = fsetxattr(fd, name, size ? value : "", size, host_flags);
+#endif
+        return rc ? -linux_errno_from_posix(errno) : 0;
+    }
+    if (op == KXATTR_REMOVE) {
+#ifdef __APPLE__
+        int rc = fremovexattr(fd, name, 0);
+#else
+        int rc = fremovexattr(fd, name);
+#endif
+        return rc ? -linux_errno_from_posix(errno) : 0;
+    }
+    return -LINUX_EINVAL;
+}
+
+static int64_t file_getxattr(void *obj, const char *name, void *out, size_t size) {
+    return host_file_fd_xattr(((const HostFile *)obj)->fd, KXATTR_GET, name, out, size, 0);
+}
+
+static int64_t file_xattr(void *obj, KernelXattrOperation op, const char *name, void *value, size_t size,
+                          unsigned flags) {
+    return host_file_fd_xattr(((const HostFile *)obj)->fd, op, name, value, size, flags);
 }
 
 const KernelFileOps host_file_ops = {
@@ -1603,6 +1718,7 @@ const KernelFileOps host_file_ops = {
     .time_granularity = file_time_granularity,
     .pipe_capacity = file_pipe_capacity,
     .statfs = file_statfs,
+    .xattr = file_xattr,
     .getxattr = file_getxattr,
     .fsync = file_fsync,
     .chmod = file_chmod,

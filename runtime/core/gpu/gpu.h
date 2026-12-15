@@ -174,6 +174,15 @@ typedef struct {
 } VmiaGpuCaps;
 
 typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes_per_element;
+    uint32_t bytes_per_row;
+    uint64_t offset;
+    uint64_t size;
+} VmiaGpuSurfacePlane;
+
+typedef struct {
     uint32_t texture_type;
     uint32_t pixel_format;
     uint32_t width;
@@ -197,6 +206,10 @@ typedef struct {
     uint32_t slice_count;
     uint8_t swizzle[4]; // MTLTextureSwizzle (r, g, b, a)
     uint32_t has_swizzle;
+    uint32_t surface_pixel_format;
+    uint32_t surface_plane;
+    uint32_t plane_count;
+    VmiaGpuSurfacePlane planes[4];
 } VmiaGpuTextureDesc;
 
 typedef struct {

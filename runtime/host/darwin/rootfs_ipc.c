@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -31,6 +32,7 @@ typedef struct {
     KernelTimespec times[2];
     KernelOwner owner;
     int32_t stage;
+    uint32_t xattr_size;
 } RootfsPacket;
 
 typedef struct {
@@ -94,6 +96,20 @@ int rootfs_read_payload(int fd, void *buffer, size_t size) {
         offset += (size_t)count;
     }
     return 0;
+}
+
+int rootfs_payload_file(const void *buffer, size_t size) {
+    FILE *output = tmpfile();
+    if (!output) return -1;
+    int fd = -1, err = errno;
+    if (size && fwrite(buffer, 1, size, output) != size) {
+        err = EIO;
+    } else if (fflush(output) || (fd = fcntl(fileno(output), F_DUPFD_CLOEXEC, 0)) < 0) {
+        err = errno;
+    }
+    fclose(output);
+    if (fd < 0) errno = err;
+    return fd;
 }
 
 // ---- The worker's side --------------------------------------------------------------------------
@@ -198,6 +214,7 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
     const char *other = request->paths[1] ? request->paths[1] : "";
     size_t first_length = strlen(path) + 1, next_length = strlen(other) + 1;
     if (first_length > ROOTFS_PATH_MAX || next_length > ROOTFS_PATH_MAX) return linux_errno_from_posix(ENAMETOOLONG);
+    if (request->xattr_size > KXATTR_VALUE_MAX) return linux_errno_from_posix(E2BIG);
     RootfsFrame frame = {.message.header = {
         .magic = ROOTFS_REQUEST_MAGIC, .query = query,
         .mounts = {request->nodes[0].mount, request->nodes[1].mount},
@@ -205,6 +222,7 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
         .flags = request->flags, .mode = request->mode, .uid = request->uid, .gid = request->gid,
         .times = {request->times[0], request->times[1]},
         .owner = request->owner, .stage = request->stage,
+        .xattr_size = (uint32_t)request->xattr_size,
     }};
     int fds[4];
     size_t count = 0;
@@ -213,17 +231,33 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
             frame.message.header.node_fds |= 1u << i;
             fds[count++] = request->nodes[i].fd;
         }
-    int pipe_fd = -1;
+    int pipe_fd = -1, xattr_fd = -1;
     size_t length = first_length + next_length;
     size_t bytes = sizeof(frame.message.header);
     if (length <= sizeof(frame.message.paths)) {
         memcpy(frame.message.paths, path, first_length);
         memcpy(frame.message.paths + first_length, other, next_length);
         bytes += length;
+        if (request->xattr_size && length + request->xattr_size <= sizeof(frame.message.paths)) {
+            memcpy(frame.message.paths + length, request->xattr_value, request->xattr_size);
+            bytes += request->xattr_size;
+        } else if (request->xattr_size) {
+            xattr_fd = rootfs_payload_file(request->xattr_value, request->xattr_size);
+            if (xattr_fd < 0) return linux_errno_from_posix(errno);
+            fds[count++] = xattr_fd;
+        }
     } else {
         pipe_fd = rootfs_payload_pipe(path, first_length, other, next_length);
         if (pipe_fd < 0) return linux_errno_from_posix(errno);
         fds[count++] = pipe_fd;
+        if (request->xattr_size) {
+            xattr_fd = rootfs_payload_file(request->xattr_value, request->xattr_size);
+            if (xattr_fd < 0) {
+                close(pipe_fd);
+                return linux_errno_from_posix(errno);
+            }
+            fds[count++] = xattr_fd;
+        }
     }
     int direct = rootfs_ensure_direct(channel);
     int result = -1;
@@ -250,6 +284,7 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
         error = errno;
     }
     if (pipe_fd >= 0) close(pipe_fd);
+    if (xattr_fd >= 0) close(xattr_fd);
     if (result) return linux_errno_from_posix(error);
     if (reply->error && *file >= 0) {
         close(*file);
@@ -263,54 +298,104 @@ int rootfs_call(int channel, const RootfsRequest *request, RootfsReply *reply, i
 // The request in `message`, with its paths in `storage` when they came through a pipe. `fds`
 // starts with the reply channel. Returns 0 or a host errno.
 static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, const int *fds, size_t count,
-                  char storage[2 * ROOTFS_PATH_MAX], RootfsRequest *request) {
+                  char storage[2 * ROOTFS_PATH_MAX], RootfsRequest *request, void **xattr_alloc) {
+    *xattr_alloc = NULL;
     const RootfsPacket *packet = &message->header;
     unsigned query = packet->query;
-    if (query >= ROOTFS_QUERY_COUNT || (packet->node_fds & ~3u)) return EINVAL;
+    if (query >= ROOTFS_QUERY_COUNT || (packet->node_fds & ~3u) || packet->xattr_size > KXATTR_VALUE_MAX) return EINVAL;
     size_t first = packet->lengths[0], second = packet->lengths[1];
     if (!first || first > ROOTFS_PATH_MAX || !second || second > ROOTFS_PATH_MAX) return EINVAL;
     size_t total = first + second;
     const char *payload = message->paths;
+    const void *xattr_val = NULL;
+    if (packet->xattr_size && (total > sizeof(message->paths) || total + packet->xattr_size > sizeof(message->paths))) {
+        if (count < 2) return EINVAL;
+        int xfd = fds[--count];
+        void *buf = malloc(packet->xattr_size);
+        if (!buf) return ENOMEM;
+        size_t got = 0;
+        while (got < packet->xattr_size) {
+            ssize_t n = pread(xfd, (char *)buf + got, packet->xattr_size - got, (off_t)got);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                int err = n < 0 ? errno : EIO;
+                free(buf);
+                return err;
+            }
+            got += (size_t)n;
+        }
+        *xattr_alloc = buf;
+        xattr_val = buf;
+    }
     if (total <= sizeof(message->paths)) {
-        if (bytes != sizeof(*packet) + total) return EINVAL;
+        size_t inline_x = (!xattr_val && packet->xattr_size) ? packet->xattr_size : 0;
+        if (bytes != sizeof(*packet) + total + inline_x) {
+            free(*xattr_alloc);
+            *xattr_alloc = NULL;
+            return EINVAL;
+        }
+        if (inline_x) xattr_val = message->paths + total;
     } else {
-        if (bytes != sizeof(*packet) || count < 2) return EINVAL;
+        if (bytes != sizeof(*packet) || count < 2) {
+            free(*xattr_alloc);
+            *xattr_alloc = NULL;
+            return EINVAL;
+        }
         int error = rootfs_read_payload(fds[--count], storage, total);
-        if (error) return error;
+        if (error) {
+            free(*xattr_alloc);
+            *xattr_alloc = NULL;
+            return error;
+        }
         payload = storage;
     }
     if (payload[first - 1] || payload[total - 1] || memchr(payload, 0, first - 1) ||
-        memchr(payload + first, 0, second - 1))
+        memchr(payload + first, 0, second - 1)) {
+        free(*xattr_alloc);
+        *xattr_alloc = NULL;
         return EINVAL;
+    }
     *request = (RootfsRequest){.query = query, .paths = {payload, payload + first}, .flags = packet->flags,
                                .mode = packet->mode, .uid = packet->uid, .gid = packet->gid,
                                .times = {packet->times[0], packet->times[1]},
-                               .owner = packet->owner, .stage = packet->stage};
+                               .owner = packet->owner, .stage = packet->stage,
+                               .xattr_value = xattr_val, .xattr_size = packet->xattr_size};
     size_t used = 1;
     // Only the queries of two paths take a second node.
     int nodes = query == ROOTFS_RENAME || query == ROOTFS_LINK ? 2 : query == ROOTFS_MOUNTS ? 0 : 1;
     for (int i = 0; i < 2; ++i) {
         request->nodes[i] = (RootfsNode){.fd = -1, .mount = packet->mounts[i]};
         if (i >= nodes) {
-            if (packet->node_fds & (1u << i)) return EINVAL;
+            if (packet->node_fds & (1u << i)) goto eacces_einval;
             continue;
         }
         if (packet->node_fds & (1u << i)) {
-            if (used == count) return EINVAL;
+            if (used == count) goto eacces_einval;
             request->nodes[i].fd = fds[used++];
         }
-        if (rootfs_check_node(fs, request->nodes[i])) return EACCES;
+        if (rootfs_check_node(fs, request->nodes[i])) {
+            free(*xattr_alloc);
+            *xattr_alloc = NULL;
+            return EACCES;
+        }
     }
-    return used == count ? 0 : EINVAL;
+    if (used != count) goto eacces_einval;
+    return 0;
+eacces_einval:
+    free(*xattr_alloc);
+    *xattr_alloc = NULL;
+    return EINVAL;
 }
 
 static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes, const int *fds, size_t count,
                     RootfsReply *reply, int *file) {
     char storage[2 * ROOTFS_PATH_MAX];
     RootfsRequest request;
-    int error = unpack(fs, message, bytes, fds, count, storage, &request);
+    void *xattr_alloc = NULL;
+    int error = unpack(fs, message, bytes, fds, count, storage, &request, &xattr_alloc);
     if (error) return linux_errno_from_posix(error);
     if (request.query == ROOTFS_MOUNTS) {
+        free(xattr_alloc);
         reply->mounts.count = fs->count;
         if (request.flags < fs->count) {
             reply->mounts.flags = fs->mounts[request.flags].flags;
@@ -326,7 +411,9 @@ static int received(const Rootfs *fs, const RootfsMessage *message, size_t bytes
         reply->mounts.boot_code = fs->boot_code;
         return 0;
     }
-    return -rootfs_answer(fs, &request, reply, file);
+    int rc = -rootfs_answer(fs, &request, reply, file);
+    free(xattr_alloc);
+    return rc;
 }
 
 int rootfs_serve_direct(const Rootfs *fs, int channel) {

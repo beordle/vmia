@@ -52,7 +52,7 @@ static int write_dir_flags(int fd, uint32_t value) {
     return fremovexattr(fd, DIRECTORY_FLAGS_ATTRIBUTE, 0) && errno != ENOATTR ? failure() : 0;
 }
 
-enum { MAXIMUM_BOOT_CODE = 16 * 1024 * 1024, CODE_CACHE_SLOTS = 256 };
+enum { MAXIMUM_BOOT_CODE = 256 * 1024 * 1024, CODE_CACHE_SLOTS = 256 };
 static const DarwinCodesignPolicy APPLE_PLATFORM_POLICY = {
     .require_apple_anchor = 1,
     .require_platform = 1,
@@ -563,6 +563,14 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
         ensure_upper_marker(upper, "private/var/db/diagnostics/.wh..wh..opq") ||
         ensure_upper_marker(upper, "private/var/db/uuidtext/.wh..wh..opq"))
         return -1;
+    // Isolate host physical /System/Volumes/Hardware/MobileActivation so guest mobileactivationd
+    // does not attempt to validate the host Mac's physical SEP UCRT against virtualized hardware.
+    if (ensure_upper_dir(upper, "System", 0755) ||
+        ensure_upper_dir(upper, "System/Volumes", 0755) ||
+        ensure_upper_dir(upper, "System/Volumes/Hardware", 0755) ||
+        ensure_upper_dir(upper, "System/Volumes/Hardware/MobileActivation", 0755) ||
+        ensure_upper_marker(upper, "System/Volumes/Hardware/MobileActivation/.wh..wh..opq"))
+        return -1;
     return 0;
 }
 
@@ -790,23 +798,40 @@ static KernelFsNode fs_node(const Rootfs *fs, RootfsNode node) {
 
 static int write_dir_attribute(const Rootfs *fs, RootfsNode node, const RootfsRequest *request) {
     if (!(fs->mounts[node.mount].flags & ROOTFS_UPPER)) return -LINUX_EOPNOTSUPP;
-    if (node.fd < 0 || *request->paths[0] || request->flags > UINT32_MAX) return -LINUX_EINVAL;
+    if (request->flags > UINT32_MAX) return -LINUX_EINVAL;
+    if (*request->paths[0]) {
+        if (request->mode != KERNEL_DIR_FILE_FLAGS) return -LINUX_EOPNOTSUPP;
+        return dir_fs_ops.set_file_flags(mount_fs(fs, node), fs_node(fs, node), request->paths[0],
+                                         (uint32_t)request->flags, request->uid != 0);
+    }
+    if (node.fd < 0) return -LINUX_EINVAL;
     struct stat status;
     if (fstat(node.fd, &status)) return failure();
-    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
     if (!status.st_nlink) return -LINUX_ENOENT;
-    if (request->mode == KERNEL_DIR_FILE_FLAGS) return write_dir_flags(node.fd, (uint32_t)request->flags);
+    if (request->mode == KERNEL_DIR_FILE_FLAGS) {
+        if (!S_ISDIR(status.st_mode) && !S_ISREG(status.st_mode) && !S_ISLNK(status.st_mode))
+            return -LINUX_ENOTDIR;
+        return write_dir_flags(node.fd, (uint32_t)request->flags);
+    }
+    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
     if (request->mode != KERNEL_DIR_STORAGE_LABEL ||
         (request->flags != KERNEL_STORAGE_LABEL_FOLDERS && request->flags != KERNEL_STORAGE_LABEL_DATAVAULT))
         return -LINUX_EOPNOTSUPP;
     if (!fs->boot_code.verified) return -LINUX_EPERM;
+    const char *label = request->flags == KERNEL_STORAGE_LABEL_FOLDERS
+                            ? "folders"
+                            : (request->paths[1] && *request->paths[1] ? request->paths[1] : "datavault");
+    if (request->flags == KERNEL_STORAGE_LABEL_FOLDERS && request->paths[1] && *request->paths[1] &&
+        strcmp(request->paths[1], "folders"))
+        return -LINUX_EINVAL;
+    size_t label_len = strlen(label);
+    if (!label_len || label_len >= KERNEL_STORAGE_LABEL_MAX || strchr(label, '/')) return -LINUX_EINVAL;
     char inside[ROOTFS_PATH_MAX];
     int error = dir_fs_ops.describe(mount_fs(fs, node), fs_node(fs, node), inside, sizeof(inside));
     if (error) return error;
     const char *directory = kernel_path_below(inside, "/private/var/folders");
     if (!directory || !*directory) return -LINUX_EPERM;
-    const char *label = request->flags == KERNEL_STORAGE_LABEL_FOLDERS ? "folders" : "datavault";
-    return fsetxattr(node.fd, STORAGE_LABEL_ATTRIBUTE, label, strlen(label), 0, 0) ? failure() : 0;
+    return fsetxattr(node.fd, STORAGE_LABEL_ATTRIBUTE, label, label_len, 0, 0) ? failure() : 0;
 }
 
 static int dir_flags_at(const Rootfs *fs, RootfsNode node, const char *path, int nofollow, uint32_t *flags) {
@@ -815,7 +840,7 @@ static int dir_flags_at(const Rootfs *fs, RootfsNode node, const char *path, int
     KernelFsNode at = fs_node(fs, node);
     if (!*path) return read_dir_flags((int)at.handle, flags);
     KernelOpened opened;
-    unsigned open_flags = KOPEN_PATH | KOPEN_DIRECTORY | (nofollow ? KOPEN_NOFOLLOW : 0);
+    unsigned open_flags = KOPEN_PATH | (nofollow ? KOPEN_NOFOLLOW : 0);
     int error = dir_fs_ops.open(mount_fs(fs, node), at, path, open_flags, 0, NULL, &opened);
     if (error) return error;
     error = read_dir_flags(host_file_fd(&opened.resource), flags);
@@ -1000,14 +1025,16 @@ static int lookup_entry(const Rootfs *fs, RootfsNode node, const char *path, int
     KernelFsNode child = {.handle = (uintptr_t)(intptr_t)-1};
     // read_dir_flags below validates the upper's attribute. Do not fetch it twice.
     int error = dir_fs_ops.lookup_identity(dir, at, path, out, want_node ? &child : NULL);
-    if (!error && S_ISDIR(out->mode)) {
-        if (want_node && (intptr_t)child.handle >= 0) {
+    if (!error && (S_ISDIR(out->mode) || S_ISREG(out->mode))) {
+        if (S_ISDIR(out->mode) && want_node && (intptr_t)child.handle >= 0) {
             int fd = (int)(intptr_t)child.handle;
             if (fs->mounts[node.mount].flags & ROOTFS_UPPER) error = read_dir_flags(fd, &out->file_flags);
             if (error) close(fd);
             else *file = fd;
         } else {
             error = dir_flags_at(fs, node, path, 1, &out->file_flags);
+            if (error && (intptr_t)child.handle >= 0) close((int)(intptr_t)child.handle);
+            else if (!error && (intptr_t)child.handle >= 0) *file = (int)(intptr_t)child.handle;
         }
     } else if (!error && (intptr_t)child.handle >= 0) {
         *file = (int)(intptr_t)child.handle;
@@ -1061,6 +1088,68 @@ static const KernelFsOps probe_ops = {
     .lookup = probe_lookup, .readlink = probe_readlink, .node_release = probe_release, .descend = probe_descend,
 };
 
+static int answer_xattr(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
+    RootfsNode node = request->nodes[0];
+    int by_fd = request->query == ROOTFS_XATTR_FD;
+    if (by_fd && node.fd < 0) return -LINUX_EBADF;
+    KernelXattrOperation op = (KernelXattrOperation)request->mode;
+    if ((op == KXATTR_SET || op == KXATTR_REMOVE) && !(fs->mounts[node.mount].flags & ROOTFS_WRITABLE))
+        return -LINUX_EROFS;
+    const char *name = by_fd ? request->paths[0] : request->paths[1];
+    if (op != KXATTR_LIST && (!*name || strlen(name) > XATTR_MAXNAMELEN)) return -LINUX_EINVAL;
+    size_t cap = (op == KXATTR_GET || op == KXATTR_LIST) ? (size_t)request->flags : 0;
+    if (cap > KXATTR_VALUE_MAX) cap = KXATTR_VALUE_MAX;
+    void *buffer = NULL;
+    if (op == KXATTR_GET || op == KXATTR_LIST) {
+        if (cap && !(buffer = malloc(cap))) return -LINUX_ENOMEM;
+    } else if (op == KXATTR_SET) {
+        if (request->xattr_size > KXATTR_VALUE_MAX) return -LINUX_E2BIG;
+        buffer = (void *)request->xattr_value;
+    }
+    int64_t res;
+    if (by_fd) {
+        res = host_file_fd_xattr(node.fd, op, name, buffer,
+                                 op == KXATTR_SET ? request->xattr_size : cap, (unsigned)request->flags);
+    } else {
+        void *dir = mount_fs(fs, node);
+        KernelFsNode at = fs_node(fs, node);
+        int nofollow = request->uid != 0;
+        switch (op) {
+        case KXATTR_GET:
+            res = dir_fs_ops.getxattr(dir, at, request->paths[0], nofollow, name, buffer, cap);
+            break;
+        case KXATTR_LIST:
+            res = dir_fs_ops.listxattr(dir, at, request->paths[0], nofollow, buffer, cap);
+            break;
+        case KXATTR_SET:
+            res = dir_fs_ops.setxattr(dir, at, request->paths[0], nofollow, name, buffer,
+                                      request->xattr_size, (int)request->flags);
+            break;
+        case KXATTR_REMOVE:
+            res = dir_fs_ops.removexattr(dir, at, request->paths[0], nofollow, name);
+            break;
+        default:
+            res = -LINUX_EINVAL;
+            break;
+        }
+    }
+    int error = res < 0 ? (int)res : 0;
+    if (!error && (op == KXATTR_GET || op == KXATTR_LIST)) {
+        reply->xattr.size = (uint64_t)res;
+        if (cap && res > 0) {
+            if ((size_t)res > cap) {
+                error = -LINUX_ERANGE;
+            } else if ((size_t)res <= sizeof(reply->xattr.data)) {
+                memcpy(reply->xattr.data, buffer, (size_t)res);
+            } else if ((*file = rootfs_payload_file(buffer, (size_t)res)) < 0) {
+                error = failure();
+            }
+        }
+    }
+    if (op == KXATTR_GET || op == KXATTR_LIST) free(buffer);
+    return error;
+}
+
 static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
     RootfsNode node = request->nodes[0];
     void *dir = mount_fs(fs, node);
@@ -1079,30 +1168,9 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
             : verify_library_text(fs, node.fd, request->flags, request->mode);
         return verified ? 0 : -LINUX_EACCES;
     }
-    case ROOTFS_GETXATTR_FD: {
-        if (node.fd < 0) return -LINUX_EBADF;
-        if (!*path || strlen(path) > XATTR_MAXNAMELEN || request->flags > 65536) return -LINUX_EINVAL;
-        if (!strncmp(path, "user.vmia.", sizeof("user.vmia.") - 1)) return -LINUX_ENODATA;
-        size_t capacity = (size_t)request->flags;
-        void *buffer = capacity ? malloc(capacity) : NULL;
-        if (capacity && !buffer) return -LINUX_ENOMEM;
-        ssize_t size = fgetxattr(node.fd, path, buffer, capacity, 0, 0);
-        int error = size < 0 ? failure() : 0;
-        if (!error && capacity && (size_t)size > capacity) error = -LINUX_ERANGE;
-        if (!error && capacity && size > 0) {
-            FILE *output = tmpfile();
-            if (!output) error = failure();
-            else {
-                if (fwrite(buffer, 1, (size_t)size, output) != (size_t)size) error = -LINUX_EIO;
-                else if (fflush(output) || (*file = fcntl(fileno(output), F_DUPFD_CLOEXEC, 0)) < 0)
-                    error = failure();
-                fclose(output);
-            }
-        }
-        free(buffer);
-        if (!error) reply->xattr_size = (uint64_t)size;
-        return error;
-    }
+    case ROOTFS_XATTR:
+    case ROOTFS_XATTR_FD:
+        return answer_xattr(fs, request, reply, file);
     case ROOTFS_STAT: {
         if (path && !strcmp(path, "launchd.plist")) {
             const char *override = getenv("ELFRUN_LAUNCHD_PLIST");
@@ -1118,7 +1186,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
             }
         }
         int error = dir_fs_ops.stat(dir, at, path, nonzero, &reply->stat);
-        if (!error && S_ISDIR(reply->stat.mode))
+        if (!error && (S_ISDIR(reply->stat.mode) || S_ISREG(reply->stat.mode)))
             error = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
         return error;
     }
@@ -1143,7 +1211,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         KernelFsLink link;
         int result = !dir_fs_ops.stat_whole ? KERNEL_FS_WALK
                                             : dir_fs_ops.stat_whole(dir, at, path, nonzero, &reply->stat, &link);
-        if (!result && S_ISDIR(reply->stat.mode))
+        if (!result && (S_ISDIR(reply->stat.mode) || S_ISREG(reply->stat.mode)))
             result = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
         if (crossing && result == -LINUX_ENOENT) {
             reply->outcome = result;

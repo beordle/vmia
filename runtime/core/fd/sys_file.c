@@ -2381,9 +2381,14 @@ static int64_t sys_xattr(KernelFiles *files, const GuestMemory *memory, KernelFi
         return -LINUX_EFAULT;
     }
     // The attribute that records a host file's owner is the kernel's, not the guest's (core/fd/owner.h).
+    // Rootless storage labels can only be applied via the sandbox MAC syscall, not set/removed directly.
     if (!strcmp(name, KERNEL_OWNER_XATTR)) {
         free(buffer);
         return op == KFILE_GETXATTR ? -LINUX_ENODATA : -LINUX_EPERM;
+    }
+    if (!strcmp(name, "com.apple.rootless") && (op == KFILE_SETXATTR || op == KFILE_REMOVEXATTR)) {
+        free(buffer);
+        return -LINUX_EPERM;
     }
     int64_t result;
     const int writing = op == KFILE_SETXATTR || op == KFILE_REMOVEXATTR;
