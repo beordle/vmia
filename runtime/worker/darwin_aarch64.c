@@ -33,16 +33,52 @@
 #include "core/task/cred.h"
 #include "core/task/inprocess.h"
 #include "core/task/sys_cred.h"
+#include "core/task/sys_exec.h"
 #include "core/task/sys_process.h"
 #include "host/posix/errno_map.h"
+#include "worker/native_wasm.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
+
+static void *darwin_wasm_alloc_exec(size_t bytes, void *ctx) {
+    (void)ctx;
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+static void darwin_wasm_begin_write(void *buf, size_t bytes, void *ctx) {
+    (void)buf;
+    (void)bytes;
+    (void)ctx;
+    pthread_jit_write_protect_np(0);
+}
+static void darwin_wasm_end_write(void *buf, size_t code_bytes, size_t alloc_bytes, void *ctx) {
+    (void)alloc_bytes;
+    (void)ctx;
+    pthread_jit_write_protect_np(1);
+    if (code_bytes > 0) sys_icache_invalidate(buf, code_bytes);
+}
+static void darwin_wasm_free_exec(void *buf, size_t bytes, void *ctx) {
+    (void)ctx;
+    munmap(buf, bytes);
+}
+static int darwin_wasm_compile_a64(const WasmJitModule *mod, void *buf, size_t cap_bytes, WasmJitCompiled *out) {
+    return wasm_jit_compile_a64(mod, (uint32_t *)buf, cap_bytes / 4u, out);
+}
+static const NativeWasmExecOps darwin_a64_wasm_ops = {
+    .alloc_exec = darwin_wasm_alloc_exec,
+    .begin_write = darwin_wasm_begin_write,
+    .end_write = darwin_wasm_end_write,
+    .free_exec = darwin_wasm_free_exec,
+    .compile = darwin_wasm_compile_a64,
+};
 
 static DarwinGuestThread main_thread;
 
@@ -264,6 +300,27 @@ int darwin_worker_main(const WorkerStart *start) {
                                     snapshots, say_ready, start);
     }
     if (start->cwd && darwin_guest_chdir(start->cwd)) return report("-w is not a directory of the guest");
+    // Native WebAssembly guest path (\0asm magic -> engine/wasm_jit AArch64 baseline JIT + core/ syscalls).
+    if (start->argv.count > 0) {
+        KernelExec wasm_probe;
+        if (kernel_exec_search(darwin_guest_process()->files, start->argv.items[0], start->argv.count,
+                               (char *const *)start->argv.items, boot_darwin ? 0 : start->env.count,
+                               (char *const *)start->env.items, &wasm_probe) == 0) {
+            int is_wasm = native_wasm_is_magic(wasm_probe.contents.data, wasm_probe.contents.size);
+            if (is_wasm) {
+                kernel_process_show(darwin_guest_process(), &wasm_probe);
+                worker_start_ready(start);
+                char wasm_err[256] = {0};
+                int status = native_wasm_run_task(&main_thread.task, wasm_probe.contents.data,
+                                                  wasm_probe.contents.size, &darwin_a64_wasm_ops, NULL, NULL,
+                                                  wasm_err, sizeof(wasm_err));
+                kernel_exec_release(&wasm_probe);
+                if (status == 125 && wasm_err[0]) return report(wasm_err);
+                return status;
+            }
+            kernel_exec_release(&wasm_probe);
+        }
+    }
     GuestAddress sp, entry;
     char message[256];
     const char *error = aarch64_guest_first_program(&execution.space, start->argv.count, (char *const *)start->argv.items,
