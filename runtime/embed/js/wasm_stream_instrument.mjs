@@ -191,7 +191,7 @@ function applyStackEffect(op, imm0, valStack, localTypes, globalTypes, allFuncTy
   const pop = (n = 1) => { for (let i = 0; i < n; ++i) valStack.pop(); };
   const push = t => valStack.push(t);
   switch (op) {
-    case 0x00: case 0x0c: case 0x0e: case 0x0f: // unreachable, br, br_table, return
+    case 0x00: case 0x08: case 0x09: case 0x0c: case 0x0e: case 0x0f: // unreachable, throw, rethrow, br, br_table, return
       return 'unreachable';
     case 0x01: break; // nop
     case 0x0d: pop(1); break; // br_if
@@ -314,7 +314,7 @@ function rewriteFunctionBody(
   while (p < codeEnd) {
     const start = p;
     const st = stepInstr(buf, p);
-    if (st.op === 0x06 || st.op === 0x08 || st.op === 0x0a || st.op === 0x1f) hasEh = true;
+    if (st.op === 0x0a || st.op === 0x1f) hasEh = true;
     let siteId = 0;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
@@ -347,11 +347,11 @@ function rewriteFunctionBody(
   let unsafeBlockStack = false;
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
-    if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) {
+    if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) {
       if (ins.op === 0x04 && !unreachable) valStack.pop(); // if condition
       const s = new Set();
       blockSites.set(i, s);
-      blockStack.push({idx: i, op: ins.op, inElse: false, sites: s, elseSet: null, entryDepth: unreachable ? 0 : valStack.length});
+      blockStack.push({idx: i, op: ins.op, inElse: false, inCatch: false, sites: s, elseSet: null, entryDepth: unreachable ? 0 : valStack.length});
       stackFrames.push({baseDepth: valStack.length, results: blockResults(ins.blockType), outerUnreachable: unreachable});
     } else if (ins.op === 0x05) {
       const top = blockStack[blockStack.length - 1];
@@ -361,7 +361,14 @@ function rewriteFunctionBody(
       const sf = stackFrames[stackFrames.length - 1];
       valStack.length = sf.baseDepth;
       unreachable = sf.outerUnreachable;
-    } else if (ins.op === 0x0b) {
+    } else if (ins.op === 0x07 || ins.op === 0x19) { // catch / catch_all
+      const top = blockStack[blockStack.length - 1];
+      top.inCatch = true;
+      const sf = stackFrames[stackFrames.length - 1];
+      valStack.length = sf.baseDepth;
+      unreachable = sf.outerUnreachable;
+      if (ins.op === 0x07 && !unreachable) valStack.push(VALTYPE_I32);
+    } else if (ins.op === 0x0b || ins.op === 0x18) { // end or delegate (closes try)
       const closed = blockStack.pop();
       if (closed.entryDepth > 0 && ((closed.sites?.size ?? 0) > 0 || (closed.elseSet?.size ?? 0) > 0)) {
         unsafeBlockStack = true;
@@ -373,7 +380,8 @@ function rewriteFunctionBody(
     } else {
       if (ins.siteId) {
         for (const b of blockStack) {
-          if (b.inElse) b.elseSet.add(ins.siteId);
+          if (b.inCatch) unsafeBlockStack = true;
+          else if (b.inElse) b.elseSet.add(ins.siteId);
           else b.sites.add(ins.siteId);
         }
         const isIndirect = ins.op === 0x11;
@@ -532,7 +540,7 @@ function rewriteFunctionBody(
   if (unsafeBlockStack) return buf.subarray(bodyStart, bodyEnd);
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
-    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) && ins.blockType !== 0x40 &&
+    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) && ins.blockType !== 0x40 &&
         ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0)) {
       return buf.subarray(bodyStart, bodyEnd);
     }
@@ -595,7 +603,7 @@ function rewriteFunctionBody(
 
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
-    const hasSitesHere = (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) &&
+    const hasSitesHere = (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) &&
       ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0);
 
     if (ins.op === 0x04 && hasSitesHere) {
@@ -609,22 +617,22 @@ function rewriteFunctionBody(
       emitSiteInSet(blockSites.get(i));
       out.push(0x0b);
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: 0x04, hasSites: true, guardOpen: false});
+      ctrlStack.push({op: 0x04, hasSites: true, guardOpen: false, inCatch: false});
       continue;
     }
 
-    if ((ins.op === 0x02 || ins.op === 0x03) && hasSitesHere) {
+    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x06) && hasSitesHere) {
       closeGuard();
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: ins.op, hasSites: true, guardOpen: false});
+      ctrlStack.push({op: ins.op, hasSites: true, guardOpen: false, inCatch: false});
       continue;
     }
 
-    if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) {
-      const inPureBlock = ctrlStack.some(b => !b.hasSites);
+    if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) {
+      const inPureBlock = ctrlStack.some(b => !b.hasSites || b.inCatch);
       if (!inPureBlock) openGuard();
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: ins.op, hasSites: false, guardOpen: false});
+      ctrlStack.push({op: ins.op, hasSites: false, guardOpen: false, inCatch: false});
       continue;
     }
 
@@ -635,11 +643,29 @@ function rewriteFunctionBody(
       continue;
     }
 
+    if (ins.op === 0x07 || ins.op === 0x19) { // catch / catch_all
+      const top = ctrlStack[ctrlStack.length - 1];
+      if (top.hasSites) closeGuard();
+      top.inCatch = true;
+      for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
+      continue;
+    }
+
     if (ins.op === 0x0b) {
       const top = ctrlStack[ctrlStack.length - 1];
       if (top.hasSites) closeGuard();
       out.push(0x0b);
       ctrlStack.pop();
+      continue;
+    }
+
+    if (ins.op === 0x18) { // delegate <depth>: closes the try block and targets enclosing depth
+      const top = ctrlStack[ctrlStack.length - 1];
+      if (top.hasSites) closeGuard();
+      ctrlStack.pop();
+      let [depth] = readUleb(buf, ins.start + 1);
+      out.push(0x18);
+      writeUleb(out, adjustBranchDepth(depth));
       continue;
     }
 
@@ -689,6 +715,21 @@ function rewriteFunctionBody(
           emitLoad(out, retType, 8);
           emitLocalSet(out, retHolder(retType));
         }
+        // Post-rewind signal delivery / SA_RESTART hook on the live rewound Wasm stack!
+        emitAsyncBase();
+        emitLoad(out, VALTYPE_I32, 16);
+        out.push(0x04, 0x40); // if (asyncBase[16] != 0)
+        emitAsyncBase();
+        emitI32Const(out, 0);
+        emitStore(out, VALTYPE_I32, 16);
+        out.push(0x42); writeSleb(out, 0x564d0004); // NR_VMIA_POST_REWIND
+        if (hasRet && retType === VALTYPE_I64) emitLocalGet(out, retHolder(retType));
+        else emitConstZero(out, VALTYPE_I64);
+        for (let z = 0; z < 5; ++z) emitConstZero(out, VALTYPE_I64);
+        for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
+        if (hasRet) emitLocalSet(out, retHolder(retType));
+        else out.push(0x1a);
+        out.push(0x0b);
       } else {
         emitI32Const(out, 0);
         emitLocalSet(out, siteLocal);
@@ -709,9 +750,9 @@ function rewriteFunctionBody(
       continue;
     }
 
-    const inPureBlock = ctrlStack.some(b => !b.hasSites);
+    const inPureBlock = ctrlStack.some(b => !b.hasSites || b.inCatch);
     if (!inPureBlock) openGuard();
-    if (ins.op === 0x0c || ins.op === 0x0d) {
+    if (ins.op === 0x09 || ins.op === 0x0c || ins.op === 0x0d) {
       let [depth] = readUleb(buf, ins.start + 1);
       out.push(ins.op);
       writeUleb(out, adjustBranchDepth(depth));

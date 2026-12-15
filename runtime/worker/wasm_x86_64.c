@@ -186,6 +186,10 @@ typedef struct {
     int32_t signal;
     uint32_t handler;
     uint32_t flags;
+    int32_t si_errno;
+    int32_t si_code;
+    uint32_t si_pid;
+    uint32_t si_uid;
     uint32_t _pad;
     uint64_t saved_mask;
 } NativeWasmSignal;
@@ -227,6 +231,7 @@ struct WasmProcess {
     NativeWasmSignal native_wasm_sigs[8];
     uint8_t native_wasm_sig_head;
     uint8_t native_wasm_sig_tail;
+    int native_wasm_restart;
 };
 
 static inline int is_aarch64(const WasmProcess *p) { return p && p->process.machine == GUEST_AARCH64; }
@@ -2907,6 +2912,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 return KERNEL_SLICE_PARKED;
             }
             t->parked = 0;
+            self->native_wasm_restart = 0;
             if (!r.exited) (void)kernel_syscall_exit(&t->task, t->call.number, r.value);
             t->task.regs = NULL;
             kernel_lock_release(&t->task);
@@ -2922,7 +2928,8 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 kernel_current = NULL;
                 return slice;
             }
-            native_wasm_resume_import((uint32_t)(uintptr_t)self, r.value);
+            native_wasm_resume_import((uint32_t)(uintptr_t)self, self->native_wasm_restart ? -512LL /* ERESTARTSYS */ : r.value);
+            self->native_wasm_restart = 0;
         }
         int32_t code = native_wasm_run_import((uint32_t)(uintptr_t)self);
         if (code == -1) {
@@ -3267,6 +3274,14 @@ uint32_t vmia_native_wasm_chunk(uint32_t proc, uint32_t chunk) {
 static GuestAbi native_wasm_abi_storage;
 static int native_wasm_abi_ready = 0;
 
+static void native_wasm_syscall_restart(GuestContext *regs, uint64_t number) {
+    (void)regs;
+    (void)number;
+    if (kernel_current && kernel_current->process) {
+        process_of(kernel_current->process)->native_wasm_restart = 1;
+    }
+}
+
 static int native_wasm_signal_frame_push(const GuestMemory *memory, GuestContext *regs,
                                          const KernelSignalDelivery *delivery) {
     (void)memory;
@@ -3279,6 +3294,10 @@ static int native_wasm_signal_frame_push(const GuestMemory *memory, GuestContext
         .signal = delivery->signal,
         .handler = (uint32_t)delivery->action.handler,
         .flags = (uint32_t)delivery->action.flags,
+        .si_errno = delivery->info.ssi_errno,
+        .si_code = delivery->info.ssi_code,
+        .si_pid = delivery->info.ssi_pid,
+        .si_uid = delivery->info.ssi_uid,
         ._pad = 0,
         .saved_mask = delivery->saved_mask,
     };
@@ -3290,6 +3309,7 @@ static const GuestAbi *native_wasm_abi_get(void) {
     if (!native_wasm_abi_ready) {
         native_wasm_abi_storage = *wasm_dual_a64_abi();
         native_wasm_abi_storage.signal_frame_push = native_wasm_signal_frame_push;
+        native_wasm_abi_storage.syscall_restart = native_wasm_syscall_restart;
         native_wasm_abi_ready = 1;
     }
     return &native_wasm_abi_storage;

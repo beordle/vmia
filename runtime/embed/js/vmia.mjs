@@ -924,8 +924,21 @@ export class Vmia {
     const bNr = BigInt(nr), b0 = BigInt(a0), b1 = BigInt(a1), b2 = BigInt(a2),
       b3 = BigInt(a3), b4 = BigInt(a4), b5 = BigInt(a5);
 
-    // VMIA native wasm32 dynamic linking private syscalls (dlopen / dlsym / dlclose)
     const nrPriv = Number(bNr);
+    // VMIA native wasm32 post-rewind signal delivery + SA_RESTART hook (runs on the live rewound Wasm stack!)
+    if (nrPriv === 0x564d0004) {
+      const savedCall = entry.postRewindRestartCall;
+      entry.postRewindRestartCall = null;
+      this.#nativeWasmDeliverSignals(proc, entry);
+      if (savedCall) {
+        return this.#nativeWasmSyscall(
+          proc, savedCall.nr, savedCall.a0, savedCall.a1, savedCall.a2, savedCall.a3, savedCall.a4, savedCall.a5,
+        );
+      }
+      return b0;
+    }
+
+    // VMIA native wasm32 dynamic linking private syscalls (dlopen / dlsym / dlclose)
     if (nrPriv === 0x564d0001 || nrPriv === 0x564d0002 || nrPriv === 0x564d0003) {
       const readCstr = addr => {
         const a = Number(addr) >>> 0;
@@ -991,7 +1004,7 @@ export class Vmia {
       entry.parkedCall = {nr: bNr, a0: b0, a1: b1, a2: b2, a3: b3, a4: b4, a5: b5};
       const dv = new DataView(entry.memory.buffer);
       dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 16, true); // sp
+      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
       return 0n;
     }
     if (action === 3) {
@@ -999,7 +1012,7 @@ export class Vmia {
       entry.pendingFork = {childProc, childPid: ret};
       const dv = new DataView(entry.memory.buffer);
       dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 16, true); // sp
+      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
       return 0n;
     }
     if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
@@ -1011,7 +1024,7 @@ export class Vmia {
       entry.snapCaptured = true;
       const dv = new DataView(entry.memory.buffer);
       dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 16, true); // sp
+      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
       dv.setBigInt64(entry.asyncBase + 8, ret, true); // resume_ret
       return 0n;
     }
@@ -1021,7 +1034,7 @@ export class Vmia {
   #nativeWasmDeliverSignals(proc, entry) {
     if (!entry || !this.#exports.vmia_native_wasm_pop_signal) return;
     if (!entry.sigBufPtr) {
-      entry.sigBufPtr = this.#exports.vmia_alloc(24);
+      entry.sigBufPtr = this.#exports.vmia_alloc(40);
       if (!entry.sigBufPtr) return;
     }
     const table = entry.dylink?.table || entry.instance?.exports?.__indirect_function_table;
@@ -1029,12 +1042,34 @@ export class Vmia {
       const dv = this.#view();
       const sig = dv.getInt32(entry.sigBufPtr, true);
       const handler = dv.getUint32(entry.sigBufPtr + 4, true);
-      const savedMask = dv.getBigUint64(entry.sigBufPtr + 16, true);
+      const flags = dv.getUint32(entry.sigBufPtr + 8, true);
+      const siErrno = dv.getInt32(entry.sigBufPtr + 12, true);
+      const siCode = dv.getInt32(entry.sigBufPtr + 16, true);
+      const siPid = dv.getUint32(entry.sigBufPtr + 20, true);
+      const siUid = dv.getUint32(entry.sigBufPtr + 24, true);
+      const savedMask = dv.getBigUint64(entry.sigBufPtr + 32, true);
       const fn = table && handler > 1 && handler < table.length ? table.get(handler) : null;
       if (typeof fn === 'function') {
         let normalReturn = false;
         try {
-          fn(sig);
+          if (flags & 4) { // SA_SIGINFO: populate 128-byte siginfo_t at tail of async page
+            const siAddr = (entry.asyncBase + 65536 - 256) >>> 0;
+            const gbuf = new Uint8Array(entry.memory.buffer);
+            if (siAddr + 128 <= gbuf.length) {
+              gbuf.fill(0, siAddr, siAddr + 128);
+              const gdv = new DataView(entry.memory.buffer);
+              gdv.setInt32(siAddr, sig, true);       // si_signo
+              gdv.setInt32(siAddr + 4, siErrno, true); // si_errno
+              gdv.setInt32(siAddr + 8, siCode, true);  // si_code
+              gdv.setUint32(siAddr + 12, siPid, true); // si_pid (32-bit musl siginfo_t offset 12)
+              gdv.setUint32(siAddr + 16, siUid, true); // si_uid (offset 16)
+              fn(sig, siAddr, 0);
+            } else {
+              fn(sig, 0, 0);
+            }
+          } else {
+            fn(sig);
+          }
           normalReturn = true;
         } finally {
           if (normalReturn) {
@@ -1052,13 +1087,18 @@ export class Vmia {
     if (!entry) return;
     const c = entry.parkedCall;
     entry.parkedCall = null;
-    if (!c || !this.#nativeWasmSyncSyscall(proc, entry.memory, c.nr, c.a0, c.a1, c.a2, c.a3, c.a4, c.a5, false, BigInt(retVal))) {
-      this.#nativeWasmSyncAll(proc, entry.memory, false);
+    const isRestart = BigInt(retVal) === -512n; // ERESTARTSYS from SA_RESTART
+    if (!isRestart) {
+      if (!c || !this.#nativeWasmSyncSyscall(proc, entry.memory, c.nr, c.a0, c.a1, c.a2, c.a3, c.a4, c.a5, false, BigInt(retVal))) {
+        this.#nativeWasmSyncAll(proc, entry.memory, false);
+      }
     }
-    this.#nativeWasmDeliverSignals(proc, entry);
     const dv = new DataView(entry.memory.buffer);
     dv.setInt32(entry.asyncBase, 2, true); // REWINDING
-    dv.setBigInt64(entry.asyncBase + 8, BigInt(retVal), true);
+    dv.setBigInt64(entry.asyncBase + 8, isRestart ? -4n : BigInt(retVal), true);
+    // Defer signal delivery (and SA_RESTART) until AFTER Asyncify rewinds onto the live Wasm stack!
+    entry.postRewindRestartCall = isRestart ? c : null;
+    dv.setInt32(entry.asyncBase + 16, 1, true);
   }
 
   #nativeWasmRun(proc) {
