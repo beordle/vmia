@@ -40,6 +40,13 @@ The first public development line. Everything below is new to users of this repo
 - A nightly prerelease of `main` under the tag `nightly`, built only from a commit whose suites
   passed: `install.sh --version nightly`, `install.ps1 -Version nightly`. Default installs never
   get it.
+- A homepage at <https://wisp.me/> (and <https://wisp.me/zh/> in Chinese): what vmia is, the
+  install commands, performance numbers from the nightly matrix and what it is not; it replaces
+  the unrelated demo that was there. Deployed on each change to `website/` and each release.
+  It also draws how vmia is built, where a snapshot has been resumed (from
+  `tests/migrate/MATRIX.json`, the tests' own record, so each cell names the test that shows it),
+  a five-way performance comparison (bars say "measuring" until the nightly matrix has the
+  numbers) and what other ways of running Linux programs ask of you, with a source for each claim.
 
 ### Changed
 

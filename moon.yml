@@ -103,7 +103,7 @@ tasks:
   js-syntax:
     script: |
       set -eu
-      for module in runtime/embed/sdk.mjs runtime/embed/js/*.mjs runtime/embed/web/*.mjs runtime/embed/web/cloudflare/downloads/*.mjs; do
+      for module in runtime/embed/sdk.mjs runtime/embed/js/*.mjs runtime/embed/web/*.mjs runtime/embed/web/cloudflare/downloads/*.mjs website/*.mjs website/src/site/*.js tests/website/*.mjs; do
         node --check "$module"
       done
     inputs:
@@ -111,6 +111,9 @@ tasks:
       - 'runtime/embed/js/*.mjs'
       - 'runtime/embed/web/*.mjs'
       - 'runtime/embed/web/cloudflare/downloads/*.mjs'
+      - 'website/*.mjs'
+      - 'website/src/site/*.js'
+      - 'tests/website/*.mjs'
 
   # The second compiler of the unit tests is clang: zig's (the pinned toolchain the build already
   # needs), so that no runner needs one of its own.

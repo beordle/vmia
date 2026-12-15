@@ -33,6 +33,10 @@
 #    (tests/perf/test_matrix.py; refactor/55-perf-matrix.md), the runners' job-start hook admits what it
 #    should on synthetic events (tests/release/runner_policy.py: guard.sh), and the release notes come
 #    out of CHANGELOG.md (tests/release/test_changelog.py: tools/changelog.py; refactor/51-release.md),
+#    and the wisp.me homepage builds, both its languages well formed, with README.md's install
+#    commands and its links, and its routes apart from the mirror's (tests/website/test_home.py:
+#    website/build.py; refactor/51-release.md, section 4.3), and the migration matrix the homepage
+#    draws names tests that exist (tests/migrate/test_migration_matrix.py: tests/migrate/MATRIX.json),
 #    with python3, else A says it skipped them
 # B  core/, display/ (but its Windows display, C's), arch/aarch64/, the aarch64 engine and host/darwin/
 #    compile for aarch64-macos (zig)
@@ -111,8 +115,10 @@
 #    (refactor/39-aot.md, section 10); Save and Load carry the page's shell and a counter to the
 #    native vmia and back (section 6.5); Share link uploads to the shared sessions' endpoint
 #    (embed/web/cloudflare/snapshots.mjs, its unit test first), the link restores the shell in another
-#    context and natively (section 6.7). Skipped without Node, VMIA_TEST_ROOTFS, Playwright
-#    (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
+#    context and natively (section 6.7). First, the wisp.me homepage (website/, through its Worker)
+#    in Chromium at 390 and 1280 px, both languages, with no console error and nothing off its own
+#    origin (tests/website/home.mjs; it needs no VMIA_TEST_ROOTFS). Skipped without Node,
+#    VMIA_TEST_ROOTFS, Playwright (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
 # K  the worker's sanitizers. Leak checks (tests/leak/run.sh): the Linux x86-64 worker built with
 #    LeakSanitizer runs L's guest programs, and every process it is checks its heap as it ends;
 #    fails on a leak. Then undefined behaviour checks (tests/ubsan/run.sh): the worker built with
@@ -217,6 +223,8 @@ full=ABCDEGHIVWXLKJFSNMRU
 # build has core/, so those headers check everything.
 scenarios='
 CHANGELOG.md                        A
+website/*                           AH
+tests/website/*                     AH
 *.md                                -
 runtime/refactor/*                  -
 .github/*                           A
@@ -387,7 +395,7 @@ tests/release/installer.sh          L
 install.sh                          L
 install.ps1                         -
 tests/release/installer.ps1         -
-tests/release/macos_cross.sh        -
+tests/release/macos_cross.sh        A
 runtime/tools/build_macos_cross.sh  G
 runtime/tools/macho_fat.py          G
 runtime/tools/rcodesign.sh          G
@@ -474,6 +482,8 @@ tests/matrix/crash_after_commit.py  L
 tests/matrix/live_*                L
 tests/matrix/counter*               L
 runtime/tools/handoff.py            L
+tests/migrate/MATRIX.json           AH
+tests/migrate/test_migration_matrix.py A
 tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
@@ -633,7 +643,7 @@ check_A() {
         return
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, runner_policy.py, test_changelog.py: skipped (no python3)'
+        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
     elif ! { python3 "$runtime/../tests/results/test_results.py" &&
              python3 "$runtime/../tests/elf-runtime/test_baseline.py" &&
              python3 "$runtime/../tests/perf/test_matrix.py"; } >"$out/A.results.log" 2>&1; then
@@ -644,6 +654,18 @@ check_A() {
              python3 "$runtime/../tests/release/test_changelog.py"; } >"$out/A.release.log" 2>&1; then
         sed 's/^/  /' "$out/A.release.log" | tail -n 40
         fail A "the runners' hook or the release notes (tests/release/runner_policy.py, tests/release/test_changelog.py)"
+        return
+    fi
+    if command -v python3 >/dev/null 2>&1 &&
+            ! python3 "$runtime/../tests/website/test_home.py" >"$out/A.website.log" 2>&1; then
+        sed 's/^/  /' "$out/A.website.log" | tail -n 40
+        fail A "the wisp.me homepage (tests/website/test_home.py)"
+        return
+    fi
+    if command -v python3 >/dev/null 2>&1 &&
+            ! python3 "$runtime/../tests/migrate/test_migration_matrix.py" >"$out/A.migration.log" 2>&1; then
+        sed 's/^/  /' "$out/A.migration.log" | tail -n 40
+        fail A "the migration matrix against its tests (tests/migrate/test_migration_matrix.py)"
         return
     fi
     pass A
@@ -916,7 +938,7 @@ check_H() {
             skip H "$reason"
             return 0
         fi
-        grep -E '^web: [a-z]+: ([0-9]|skipped:)|^web: .*(screenshot|aot: workload)' "$out/H.log" | sed 's/^/    /' || :
+        grep -E '^web: [a-z]+: ([0-9]|skipped:)|^web: .*(screenshot|aot: workload)|^home: [a-z].*px: ' "$out/H.log" | sed 's/^/    /' || :
         pass H
     else
         sed 's/^/    /' "$out/H.log" | tail -n 30
