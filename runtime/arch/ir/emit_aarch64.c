@@ -728,7 +728,28 @@ typedef struct {
     uint8_t pin_reg[4];
     unsigned npinned;
     int with_fast;
+    int track_relocs;
+    IrJitReloc *relocs;
+    size_t nrelocs;
+    size_t max_relocs;
 } EmitState;
+
+static void emit_a64_ptr(EmitState *e, unsigned rd, uint64_t val, uint32_t reloc_kind) {
+    if (!e->track_relocs) {
+        a64_mov_imm64(&e->buf, rd, val);
+        return;
+    }
+    if (e->nrelocs >= e->max_relocs) {
+        e->oom = 1;
+        return;
+    }
+    uint32_t byte_off = (uint32_t)(a64_pos(&e->buf) * 4u);
+    e->relocs[e->nrelocs++] = (IrJitReloc){.code_off = byte_off, .kind = reloc_kind};
+    a64_movz(&e->buf, 1, rd, (uint16_t)(val >> 0), 0);
+    a64_movk(&e->buf, 1, rd, (uint16_t)(val >> 16), 16);
+    a64_movk(&e->buf, 1, rd, (uint16_t)(val >> 32), 32);
+    a64_movk(&e->buf, 1, rd, (uint16_t)(val >> 48), 48);
+}
 
 static void push_exit(EmitState *e, A64Fixup fx) {
     if (e->oom) return;
@@ -864,7 +885,7 @@ static void emit_call_op_helper(EmitState *e, const IrBlock *block, uint32_t op_
     A64Buf *b = &e->buf;
     const IrOp *op = &block->ops[op_idx];
     emit_pins_spill(e);
-    a64_mov_imm64(b, 0, (uint64_t)(uintptr_t)block);
+    emit_a64_ptr(e, 0, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_A64);
     a64_mov_imm32(b, 1, op_idx);
     a64_mov_reg(b, 1, 2, R_STATE);
     a64_mov_reg(b, 1, 3, R_MEM);
@@ -872,7 +893,7 @@ static void emit_call_op_helper(EmitState *e, const IrBlock *block, uint32_t op_
     a64_mov_reg(b, 1, 5, R_VALS);
     if (e->with_fast) a64_mov_reg(b, 1, 6, R_FAST);
     else a64_mov_imm64(b, 6, 0);
-    a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&ir_a64_helper_op);
+    emit_a64_ptr(e, 16, (uint64_t)(uintptr_t)&ir_a64_helper_op, IR_JIT_RELOC_EXE_A64);
     a64_blr(b, 16);
     if (can_fault) push_exit_no_spill(e, a64_cbnz_placeholder(b, 0, 0));
     if (op->op == IR_LOAD_STATE || op->op == IR_PUT) emit_pins_load(e);
@@ -1164,7 +1185,7 @@ static int emit_a64_try_simd_call(EmitState *st, const IrBlock *block, uint32_t 
     a64_mov_imm64(b, 1, block->ops[op->a].imm);
     a64_mov_imm64(b, 2, block->ops[op->b].imm);
     a64_mov_imm64(b, 3, block->ops[op->c].imm);
-    a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)h->fn);
+    emit_a64_ptr(st, 16, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_A64);
     a64_blr(b, 16);
     emit_pins_load(st);
     a64_ldp_post(b, 14, 15, A64_SP, 16);
@@ -1175,13 +1196,19 @@ static int emit_a64_try_simd_call(EmitState *st, const IrBlock *block, uint32_t 
     return 1;
 }
 
-static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_words, size_t *out_words, int with_fast) {
+static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_words, size_t *out_words,
+                            int with_fast, int track_relocs, IrJitReloc *relocs, size_t max_relocs,
+                            size_t *out_nrelocs) {
     if (!block || !out || !out_words) return -1;
+    if (track_relocs && ((!relocs && max_relocs != 0) || !out_nrelocs)) return -1;
 
     EmitState st;
     memset(&st, 0, sizeof(st));
     st.block = block;
     st.with_fast = with_fast;
+    st.track_relocs = track_relocs;
+    st.relocs = relocs;
+    st.max_relocs = max_relocs;
     if (with_fast && block->guest && block->guest->pinned_count > 0 && block->guest->pinned_count <= 4) {
         unsigned n = block->guest->pinned_count;
         int valid = 1;
@@ -1915,12 +1942,12 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
                 a64_stp_pre(b, 14, 15, A64_SP, -16);
                 emit_pins_spill(&st);
                 a64_mov_reg(b, 1, 4, 9);
-                a64_mov_imm64(b, 0, (uint64_t)(uintptr_t)block);
+                emit_a64_ptr(&st, 0, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_A64);
                 a64_mov_reg(b, 1, 1, R_STATE);
                 a64_mov_reg(b, 1, 2, R_MEM);
                 a64_mov_reg(b, 1, 3, R_FAST);
                 a64_mov_imm32(b, 5, i);
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&ir_a64_tlb_v128_load_miss);
+                emit_a64_ptr(&st, 16, (uint64_t)(uintptr_t)&ir_a64_tlb_v128_load_miss, IR_JIT_RELOC_EXE_A64);
                 a64_blr(b, 16);
                 a64_ldp_post(b, 14, 15, A64_SP, 16);
                 push_exit_no_spill(&st, a64_cbnz_placeholder(b, 0, 0));
@@ -1955,12 +1982,12 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
                 a64_stp_pre(b, 14, 15, A64_SP, -16);
                 emit_pins_spill(&st);
                 a64_mov_reg(b, 1, 4, 9); // arg4 = addr
-                a64_mov_imm64(b, 0, (uint64_t)(uintptr_t)block);
+                emit_a64_ptr(&st, 0, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_A64);
                 a64_mov_reg(b, 1, 1, R_STATE);
                 a64_mov_reg(b, 1, 2, R_MEM);
                 a64_mov_reg(b, 1, 3, R_FAST);
                 a64_mov_imm32(b, 5, (i & 0xffffffu) | (bytes << 24));
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&ir_a64_tlb_load_miss);
+                emit_a64_ptr(&st, 16, (uint64_t)(uintptr_t)&ir_a64_tlb_load_miss, IR_JIT_RELOC_EXE_A64);
                 a64_blr(b, 16);
                 a64_ldp_post(b, 14, 15, A64_SP, 16);
                 a64_ldr_uimm(b, 0, 10, R_EXIT, (uint32_t)offsetof(IrExit, kind));
@@ -2018,12 +2045,12 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
                 a64_stp_pre(b, 14, 15, A64_SP, -16);
                 emit_pins_spill(&st);
                 a64_mov_reg(b, 1, 4, 9);
-                a64_mov_imm64(b, 0, (uint64_t)(uintptr_t)block);
+                emit_a64_ptr(&st, 0, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_A64);
                 a64_mov_reg(b, 1, 1, R_STATE);
                 a64_mov_reg(b, 1, 2, R_MEM);
                 a64_mov_reg(b, 1, 3, R_FAST);
                 a64_mov_imm32(b, 5, i);
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&ir_a64_tlb_v128_store_miss);
+                emit_a64_ptr(&st, 16, (uint64_t)(uintptr_t)&ir_a64_tlb_v128_store_miss, IR_JIT_RELOC_EXE_A64);
                 a64_blr(b, 16);
                 a64_ldp_post(b, 14, 15, A64_SP, 16);
                 push_exit_no_spill(&st, a64_cbnz_placeholder(b, 0, 0));
@@ -2060,11 +2087,11 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
                 a64_str_uimm(b, 2, 10, R_FAST, (uint32_t)offsetof(IrJitFastCtx, cur_op_info));
                 a64_mov_reg(b, 1, 4, 9);  // arg4 = addr
                 a64_mov_reg(b, 1, 5, 13); // arg5 = val
-                a64_mov_imm64(b, 0, (uint64_t)(uintptr_t)block);
+                emit_a64_ptr(&st, 0, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_A64);
                 a64_mov_reg(b, 1, 1, R_STATE);
                 a64_mov_reg(b, 1, 2, R_MEM);
                 a64_mov_reg(b, 1, 3, R_FAST);
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&ir_a64_tlb_store_miss);
+                emit_a64_ptr(&st, 16, (uint64_t)(uintptr_t)&ir_a64_tlb_store_miss, IR_JIT_RELOC_EXE_A64);
                 a64_blr(b, 16);
                 a64_ldp_post(b, 14, 15, A64_SP, 16);
                 push_exit_no_spill(&st, a64_cbnz_placeholder(b, 0, 0));
@@ -2100,7 +2127,7 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
             a64_mov_reg(b, 1, 1, 9);
             a64_mov_reg(b, 1, 2, 10);
             a64_mov_reg(b, 1, 3, 11);
-            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)h->fn);
+            emit_a64_ptr(&st, 16, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_A64);
             a64_blr(b, 16);
             emit_pins_load(&st);
             a64_ldp_post(b, 14, 15, A64_SP, 16);
@@ -2123,7 +2150,7 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
             a64_mov_reg(b, 1, 1, 10);
             a64_mov_reg(b, 1, 2, 11);
             a64_mov_imm64(b, 3, 0);
-            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)h->fn);
+            emit_a64_ptr(&st, 16, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_A64);
             a64_blr(b, 16);
             emit_pins_load(&st);
             a64_ldp_post(b, 14, 15, A64_SP, 16);
@@ -2144,12 +2171,12 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
                 push_exit(&st, a64_b_placeholder(b));
             } else {
                 emit_pins_spill(&st);
-                a64_mov_imm64(b, 0, (uint64_t)(uintptr_t)block);
+                emit_a64_ptr(&st, 0, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_A64);
                 a64_mov_imm32(b, 1, i);
                 a64_mov_reg(b, 1, 2, R_STATE);
                 a64_mov_reg(b, 1, 3, R_EXIT);
                 a64_mov_reg(b, 1, 4, R_VALS);
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&ir_a64_helper_exit_trap);
+                emit_a64_ptr(&st, 16, (uint64_t)(uintptr_t)&ir_a64_helper_exit_trap, IR_JIT_RELOC_EXE_A64);
                 a64_blr(b, 16);
                 push_exit_no_spill(&st, a64_b_placeholder(b));
             }
@@ -2196,11 +2223,11 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
         break;
     case IR_TERM_TRAP:
     default:
-        a64_mov_imm64(b, 0, (uint64_t)(uintptr_t)block);
+        emit_a64_ptr(&st, 0, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_A64);
         a64_mov_reg(b, 1, 1, R_STATE);
         a64_mov_reg(b, 1, 2, R_EXIT);
         a64_mov_imm64(b, 3, 0);
-        a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&ir_a64_helper_term);
+        emit_a64_ptr(&st, 16, (uint64_t)(uintptr_t)&ir_a64_helper_term, IR_JIT_RELOC_EXE_A64);
         a64_blr(b, 16);
         break;
     }
@@ -2227,17 +2254,30 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
 
     if (st.oom || !a64_ok(b)) return -1;
     *out_words = a64_pos(b);
+    if (out_nrelocs) *out_nrelocs = st.nrelocs;
     return 0;
 }
 
 int ir_a64_emit(const IrBlock *block, uint32_t *out, size_t cap_words, size_t *out_words) {
-    return ir_a64_emit_impl(block, out, cap_words, out_words, 0);
+    return ir_a64_emit_impl(block, out, cap_words, out_words, 0, 0, NULL, 0, NULL);
 }
 
 int ir_a64_emit_jit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes) {
     if (!out_bytes) return -1;
     size_t words = 0;
-    if (ir_a64_emit_impl(block, (uint32_t *)(void *)out, cap_bytes / 4u, &words, 1) != 0) return -1;
+    if (ir_a64_emit_impl(block, (uint32_t *)(void *)out, cap_bytes / 4u, &words, 1, 0, NULL, 0, NULL) != 0)
+        return -1;
+    *out_bytes = words * 4u;
+    return 0;
+}
+
+int ir_a64_emit_jit_reloc(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,
+                          IrJitReloc *relocs, size_t max_relocs, size_t *out_nrelocs) {
+    if (!out_bytes) return -1;
+    size_t words = 0;
+    if (ir_a64_emit_impl(block, (uint32_t *)(void *)out, cap_bytes / 4u, &words,
+                         1, 1, relocs, max_relocs, out_nrelocs) != 0)
+        return -1;
     *out_bytes = words * 4u;
     return 0;
 }

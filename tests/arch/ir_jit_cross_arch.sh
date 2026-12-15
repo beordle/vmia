@@ -434,6 +434,15 @@ static int host_ir_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, si
 #endif
 }
 
+static int host_ir_emit_reloc(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,
+                              IrJitReloc *relocs, size_t max_relocs, size_t *out_nrelocs) {
+#if defined(__aarch64__) || defined(__arm64__)
+    return ir_a64_emit_jit_reloc(block, out, cap_bytes, out_bytes, relocs, max_relocs, out_nrelocs);
+#elif defined(__x86_64__)
+    return ir_x64_emit_jit_reloc(block, out, cap_bytes, out_bytes, relocs, max_relocs, out_nrelocs);
+#endif
+}
+
 static void host_begin_write(void *ptr, size_t len, void *ctx) {
     (void)ptr; (void)len; (void)ctx;
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
@@ -1255,6 +1264,51 @@ static int test_ir_jit_share(const char *elf_path, const char *want_msg) {
     return 0;
 }
 
+typedef struct {
+    uint8_t *buf;
+    size_t len, cap, pos;
+} MemStream;
+
+static int share_ro_writable(void *c, uint64_t pc, size_t l) {
+    (void)c;
+    return !(pc >= 0x10000u && pc + l <= 0x80000u);
+}
+
+static int share_ro_key(void *c, uint64_t pc, size_t l, IrJitShareKey *ok) {
+    (void)c;
+    size_t sp = l ? l : 1u;
+    if (pc < 0x10000u || pc + sp > 0x80000u) return 0;
+    *ok = (IrJitShareKey){
+        .dev = 0x11u, .ino = 0x2233u, .file_size = 0x70000u,
+        .mtime_ns = 123456789u, .ctime_ns = 123456789u,
+        .file_offset = pc - 0x10000u, .pc = pc, .flavor = 0x99u,
+    };
+    return 1;
+}
+
+static int ms_write(void *ctx, const void *src, size_t len) {
+    MemStream *ms = (MemStream *)ctx;
+    if (ms->len + len > ms->cap) {
+        size_t nc = ms->cap ? ms->cap * 2u : 262144u;
+        while (nc < ms->len + len) nc *= 2u;
+        uint8_t *nb = (uint8_t *)realloc(ms->buf, nc);
+        if (!nb) return -1;
+        ms->buf = nb;
+        ms->cap = nc;
+    }
+    memcpy(ms->buf + ms->len, src, len);
+    ms->len += len;
+    return 0;
+}
+
+static int ms_read(void *ctx, void *dst, size_t len) {
+    MemStream *ms = (MemStream *)ctx;
+    if (len > ms->len - ms->pos) return -1;
+    memcpy(dst, ms->buf + ms->pos, len);
+    ms->pos += len;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) return 2;
     const char *elf_o0 = argv[1];
@@ -1495,6 +1549,132 @@ int main(int argc, char **argv) {
 #endif
 
     double elapsed = now_ms() - t0;
+
+    // ---- ASLR-safe IrJitShare disk persistence & relocation torture (PROT_NONE old-slab trap) ----
+    {
+        size_t mcap = 2u * 1024u * 1024u, ccap = 2u * 1024u * 1024u;
+        uint8_t *mb1 = (uint8_t *)mmap(NULL, mcap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint8_t *cb1 = alloc_exec(ccap);
+        uint8_t *mb2 = (uint8_t *)mmap(NULL, mcap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        uint8_t *cb2 = alloc_exec(ccap);
+        uint8_t *pa1 = alloc_exec(262144);
+        uint8_t *pa2 = alloc_exec(262144);
+        if (mb1 == MAP_FAILED || !cb1 || mb2 == MAP_FAILED || !cb2 || !pa1 || !pa2 || mb1 == mb2 || cb1 == cb2)
+            return 20;
+
+        IrJitShareExecOps sops = {.begin_write = host_begin_write, .end_write = host_end_write};
+        IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+        IrJitShare sh1, sh2;
+        if (ir_jit_share_init(&sh1, mb1, mcap, cb1, ccap, &sops) != 0) return 21;
+        ir_jit_share_set_reloc_emitter(&sh1, host_ir_emit_reloc);
+
+        // Cold run into sh1:
+        GuestImage img1;
+        if (load_elf(argv[2], &img1) != 0) return 22;
+#if defined(IRJIT_GUEST_AARCH64)
+        AArch64CpuState st_cold;
+        aarch64_cpu_state_init(&st_cold, NULL);
+        st_cold.pc = img1.entry; st_cold.sp = GUEST_ARENA_SIZE - 4096u;
+        const IrGuest *pguest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+        X86CpuState st_cold;
+        x86_cpu_state_init(&st_cold, NULL);
+        st_cold.rip = img1.entry; st_cold.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+        const IrGuest *pguest = &x86_ir_guest;
+#endif
+        _Atomic uint64_t pgen1 = 1;
+        IrMemory pmem1 = {.ctx = &img1, .delta = (uintptr_t)img1.mem, .limit = img1.size, .read = mem_read, .write = mem_write};
+        IrCacheHost phost1 = {.ctx = &img1, .guest = pguest, .read_code = guest_read_code, .lift = guest_lift,
+                              .generation = &pgen1, .writable = share_ro_writable, .owner = 10};
+        IrJit pjit1;
+        if (ir_jit_init(&pjit1, host_ir_emit, pa1, 262144, &eops, 10) != 0) return 23;
+        ir_jit_enable_fast(&pjit1, NULL, NULL);
+        ir_jit_attach_share(&pjit1, &sh1, share_ro_key, NULL);
+        while (!img1.exited) {
+            IrExit pex = {0}; uint64_t pran = 0;
+            if (ir_jit_run(&pjit1, &phost1, &st_cold, &pmem1, 512, &pran, &pex) != 0) return 24;
+            if (pex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img1, &st_cold)) break; }
+            else if (pex.kind != IR_EXIT_JUMP) return 25;
+        }
+        uint64_t pub1 = 0;
+        ir_jit_share_stats(&sh1, &pub1, NULL, NULL, NULL);
+        if (img1.exit_code != 42 || pub1 < 20) return 26;
+
+        IrJitShareBuildId bid = {.words = {0x101, 0x202, 0x303, 0x404, 0x505}};
+        MemStream stream = {0};
+        if (ir_jit_share_save(&sh1, &bid, ms_write, &stream) != 0 || stream.len <= 128) return 27;
+
+        // Poison & PROT_NONE the cold slabs so ANY unrelocated pointer into mb1/cb1 crashes immediately!
+        ir_jit_destroy(&pjit1);
+        mprotect(mb1, mcap, PROT_NONE);
+        mprotect(cb1, ccap, PROT_NONE);
+
+        if (ir_jit_share_init(&sh2, mb2, mcap, cb2, ccap, &sops) != 0) return 28;
+        ir_jit_share_set_reloc_emitter(&sh2, host_ir_emit_reloc);
+
+        // 1) Wrong build_id must fail cleanly:
+        IrJitShareBuildId bad_bid = bid;
+        bad_bid.words[3] ^= 1u;
+        stream.pos = 0;
+        if (ir_jit_share_load(&sh2, pguest, &bad_bid, ms_read, &stream) == 0) return 29;
+
+        // 2) Truncated stream must fail cleanly:
+        MemStream trunc_s = {.buf = stream.buf, .len = stream.len - 17u, .cap = stream.cap, .pos = 0};
+        if (ir_jit_share_load(&sh2, pguest, &bid, ms_read, &trunc_s) == 0) return 30;
+
+        // 3) 1-bit tampered payload byte must fail FNV-1a verification cleanly:
+        stream.buf[stream.len - 8u] ^= 0x40u;
+        stream.pos = 0;
+        if (ir_jit_share_load(&sh2, pguest, &bid, ms_read, &stream) == 0) return 31;
+        stream.buf[stream.len - 8u] ^= 0x40u;
+
+        // 4) Valid load into distinct ASLR addresses (mb2, cb2):
+        stream.pos = 0;
+        if (ir_jit_share_load(&sh2, pguest, &bid, ms_read, &stream) != 0) return 32;
+        if (ir_jit_share_loaded_count(&sh2) != pub1) return 33;
+
+        // Execute warm run with delta=0, limit=0 so EVERY memory op exercises relocated META+EXE slow-path helpers!
+        GuestImage img2;
+        if (load_elf(argv[2], &img2) != 0) return 34;
+#if defined(IRJIT_GUEST_AARCH64)
+        AArch64CpuState st_warm;
+        aarch64_cpu_state_init(&st_warm, NULL);
+        st_warm.pc = img2.entry; st_warm.sp = GUEST_ARENA_SIZE - 4096u;
+#elif defined(IRJIT_GUEST_X86_64)
+        X86CpuState st_warm;
+        x86_cpu_state_init(&st_warm, NULL);
+        st_warm.rip = img2.entry; st_warm.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+#endif
+        _Atomic uint64_t pgen2 = 1;
+        IrMemory pmem2 = {.ctx = &img2, .delta = 0, .limit = 0, .read = mem_read, .write = mem_write};
+        IrCacheHost phost2 = {.ctx = &img2, .guest = pguest, .read_code = guest_read_code, .lift = guest_lift,
+                              .generation = &pgen2, .writable = share_ro_writable, .owner = 20};
+        IrJit pjit2;
+        if (ir_jit_init(&pjit2, host_ir_emit, pa2, 262144, &eops, 10) != 0) return 35;
+        ir_jit_enable_fast(&pjit2, NULL, NULL);
+        ir_jit_attach_share(&pjit2, &sh2, share_ro_key, NULL);
+        while (!img2.exited) {
+            IrExit pex = {0}; uint64_t pran = 0;
+            if (ir_jit_run(&pjit2, &phost2, &st_warm, &pmem2, 512, &pran, &pex) != 0) return 36;
+            if (pex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img2, &st_warm)) break; }
+            else if (pex.kind != IR_EXIT_JUMP) return 37;
+        }
+        uint64_t pub2 = 0, hits2 = 0;
+        ir_jit_share_stats(&sh2, &pub2, &hits2, NULL, NULL);
+        if (img2.exit_code != 42 || strcmp(img1.out_buf, img2.out_buf) != 0 ||
+            pjit2.stats.jit_compiled != 0 || pub2 != pub1 || hits2 != pub1) {
+            fprintf(stderr, "ASLR persistence warm run failed: rc=%d compiled=%llu pub=%llu/%llu hits=%llu\n",
+                    img2.exit_code, (unsigned long long)pjit2.stats.jit_compiled,
+                    (unsigned long long)pub2, (unsigned long long)pub1, (unsigned long long)hits2);
+            return 38;
+        }
+
+        ir_jit_destroy(&pjit2);
+        free(img1.mem); free(img2.mem); free(stream.buf);
+        munmap(mb1, mcap); munmap(cb1, ccap);
+        munmap(mb2, mcap); munmap(cb2, ccap);
+        munmap(pa1, 262144); munmap(pa2, 262144);
+    }
     size_t n = strlen(msg2);
     while (n > 0 && (msg2[n - 1] == '\n' || msg2[n - 1] == '\r')) msg2[--n] = '\0';
     printf("  %s | %s | lockstep(-O0=%llu blk, -O2=%llu blk) + 500-blk IR fuzz 100%% MATCH | jit=%llu/%llu fallback=%llu/%llu | SMC+fault=ok | flushes=%llu | %.1fms\n",

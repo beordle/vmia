@@ -10,6 +10,7 @@
 
 #include "ir.h"
 #include "ir_interp.h"
+#include "ir_jit_fast.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -32,5 +33,11 @@ int ir_a64_emit(const IrBlock *block, uint32_t *out, size_t cap_words, size_t *o
 // activates the inline 256-entry 4 KiB page TLB and 1024-entry direct block-chaining jump table
 // via the 5th argument `IrJitFastCtx *fast` (with inner chaining entry at offset IR_JIT_BODY_OFFSET).
 int ir_a64_emit_jit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes);
+
+// Same as `ir_a64_emit_jit`, additionally recording fixed-width `MOVZ+3xMOVK` relocations for all
+// embedded host pointers (`block` metadata and C helper functions) so the emitted machine code can
+// be persisted to disk and relocated across ASLR processes (`ir_jit_share_save` / `ir_jit_share_load`).
+int ir_a64_emit_jit_reloc(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,
+                          IrJitReloc *relocs, size_t max_relocs, size_t *out_nrelocs);
 
 #endif

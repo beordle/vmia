@@ -748,9 +748,26 @@ EOF
     "$zig" cc -target aarch64-linux-musl -O2 -pthread -static \
         "$out/a64_closure.c" -lm -o "$out/root/a64_closure.elf"
 
-    got_c=$("$vmia_bin" run --root "$out/root" /a64_closure.elf)
-    printf '  vmia run (Linux x86-64 -> AArch64 closure): out=%s\n' "$got_c"
+    export VMIA_HOME="$out/vmia-home"
+    got_c=$("$vmia_bin" run --debug shadow-stats --root "$out/root" /a64_closure.elf 2>"$out/cold.err")
+    printf '  vmia run cold (Linux x86-64 -> AArch64 closure): out=%s\n' "$got_c"
     printf '%s\n' "$got_c" | grep -q 'CLOSURE_A64_OK segv=1 alt=1 ticks=36 total=11215130464 dyn=A64_LD_OK'
+    grep -q 'loaded=0' "$out/cold.err"
+
+    got_w=$("$vmia_bin" run --debug shadow-stats --root "$out/root" /a64_closure.elf 2>"$out/warm.err")
+    printf '  vmia run warm (Linux x86-64 -> AArch64 closure): out=%s\n' "$got_w"
+    printf '%s\n' "$got_w" | grep -q 'CLOSURE_A64_OK segv=1 alt=1 ticks=36 total=11215130464 dyn=A64_LD_OK'
+    python3 - "$out/cold.err" "$out/warm.err" <<'PYWARM'
+import re, sys
+c = open(sys.argv[1]).read()
+w = open(sys.argv[2]).read()
+mc = re.search(r"\[ir-jit-share\] enabled=1 published=(\d+) hits=(\d+).*?loaded=(\d+)", c)
+mw = re.search(r"\[ir-jit-share\] enabled=1 published=(\d+) hits=(\d+).*?loaded=(\d+)", w)
+assert mc and mw, f"missing stats: cold={c!r} warm={w!r}"
+cpub, cld = int(mc.group(1)), int(mc.group(3))
+wpub, wld = int(mw.group(1)), int(mw.group(3))
+assert cld == 0 and cpub > 20 and wld == cpub and wpub == wld, f"Linux persistent cache mismatch: cold=({cld},{cpub}) warm=({wld},{wpub})"
+PYWARM
     printf 'CROSS_AARCH64_ELF_SMOKE_OK\n'
     exit 0
 fi

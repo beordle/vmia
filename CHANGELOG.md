@@ -50,10 +50,12 @@ The first public development line. Everything below is new to users of this repo
 
 - Cross-architecture Linux ELF execution via the native IR JIT (`ir-jit`): AArch64 Linux programs
   run directly on x86-64 Linux (`vmia run`), and x86-64 Linux programs run natively on Apple Silicon
-  macOS without Rosetta 2 (`vmia run --engine ir-jit`), including dynamic linking (`PT_INTERP`,
-  `dlopen`), `fork`/`vfork`/`execve`, `pthreads`, Linux signal frames (`rt_sigaction`/`sigaltstack`),
-  and a lock-free cross-process shared machine-code cache (`IrJitShare`) with deterministic `.so`
-  base-address hinting.
+  macOS without Rosetta 2 (`vmia run --engine ir-jit`, or automatically under default `--engine auto`
+  when Rosetta 2 is absent or `vmia` is a thin `arm64` build), including dynamic linking
+  (`PT_INTERP`, `dlopen`), `fork`/`vfork`/`execve`, `pthreads`, Linux signal frames
+  (`rt_sigaction`/`sigaltstack`), and a lock-free cross-process shared machine-code cache
+  (`IrJitShare`) with deterministic `.so` base-address hinting and ASLR-safe `$VMIA_HOME` disk
+  persistence across invocations.
 
 ### Changed
 

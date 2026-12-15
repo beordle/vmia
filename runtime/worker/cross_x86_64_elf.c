@@ -28,6 +28,7 @@
 #include "host/darwin/fixed_native.h"
 #include "host/posix/errno_map.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -431,12 +432,19 @@ static struct {
     void *share_code_buf;
     size_t share_code_cap;
     int share_enabled;
+    int cache_read_fd;
+    int cache_write_fd;
+    int have_build_id;
+    IrJitShareBuildId build_id;
+    _Atomic int cache_saved;
     int print_stats;
     _Atomic int stats_dumped;
     pthread_mutex_t lock;
     int diagnostic_fd;
     int trace;
 } g_x64 = {
+    .cache_read_fd = -1,
+    .cache_write_fd = -1,
     .lock = PTHREAD_MUTEX_INITIALIZER,
     .diagnostic_fd = STDERR_FILENO,
 };
@@ -598,15 +606,84 @@ static int cross_x64_share_key(void *ctx, uint64_t pc, size_t len, IrJitShareKey
     return 1;
 }
 
+static int cross_x64_fd_read(void *ctx, void *dst, size_t len) {
+    int fd = *(const int *)ctx;
+    uint8_t *p = (uint8_t *)dst;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = read(fd, p + done, len - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static int cross_x64_fd_write(void *ctx, const void *src, size_t len) {
+    int fd = *(const int *)ctx;
+    const uint8_t *p = (const uint8_t *)src;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, p + done, len - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+void cross_x86_64_darwin_take_cache_fds(int read_fd, int write_fd) {
+    if (read_fd >= 0 && fcntl(read_fd, F_GETFD) >= 0) {
+        g_x64.cache_read_fd = fcntl(read_fd, F_DUPFD_CLOEXEC, 64);
+        (void)close(read_fd);
+    }
+    if (write_fd >= 0 && fcntl(write_fd, F_GETFD) >= 0) {
+        if (pread(write_fd, &g_x64.build_id, sizeof(g_x64.build_id), 0) == (ssize_t)sizeof(g_x64.build_id)) {
+            g_x64.have_build_id = 1;
+        }
+        g_x64.cache_write_fd = fcntl(write_fd, F_DUPFD_CLOEXEC, 64);
+        (void)close(write_fd);
+    }
+}
+
+static void cross_x64_save_cache(void) {
+    if (atomic_exchange_explicit(&g_x64.cache_saved, 1, memory_order_acq_rel) != 0) return;
+    int wfd = g_x64.cache_write_fd;
+    g_x64.cache_write_fd = -1;
+    if (wfd < 0) return;
+    int saved_ok = 0;
+    if (g_x64.share_enabled && g_x64.have_build_id && !debug_option("no-translation-cache")) {
+        uint64_t pub = 0, loaded = ir_jit_share_loaded_count(&g_x64.share);
+        size_t mused = 0, cused = 0;
+        ir_jit_share_stats(&g_x64.share, &pub, NULL, &mused, &cused);
+        const char *lim_opt = debug_option("translation-cache-limit");
+        uint64_t limit = lim_opt ? strtoull(lim_opt, NULL, 0) : (UINT64_C(32) * 1024u * 1024u);
+        int grown = (loaded == 0 && pub > 0) || (pub > loaded && (pub - loaded) >= 8u);
+        if (grown && (uint64_t)mused + (uint64_t)cused <= limit) {
+            if (ftruncate(wfd, 0) == 0 && lseek(wfd, 0, SEEK_SET) == 0 &&
+                ir_jit_share_save(&g_x64.share, &g_x64.build_id, cross_x64_fd_write, &wfd) == 0) {
+                saved_ok = 1;
+            }
+        }
+    }
+    if (!saved_ok) (void)ftruncate(wfd, 0);
+    (void)close(wfd);
+}
+
 static void cross_x64_dump_stats(void) {
+    cross_x64_save_cache();
     if (!g_x64.print_stats) return;
     if (atomic_exchange_explicit(&g_x64.stats_dumped, 1, memory_order_acq_rel) != 0) return;
-    uint64_t pub = 0, hits = 0;
+    uint64_t pub = 0, hits = 0, loaded = 0;
     size_t mused = 0, cused = 0;
-    if (g_x64.share_enabled) ir_jit_share_stats(&g_x64.share, &pub, &hits, &mused, &cused);
+    if (g_x64.share_enabled) {
+        ir_jit_share_stats(&g_x64.share, &pub, &hits, &mused, &cused);
+        loaded = ir_jit_share_loaded_count(&g_x64.share);
+    }
     dprintf(g_x64.diagnostic_fd,
-            "[ir-jit-share] enabled=%d published=%llu hits=%llu meta_used=%zu code_used=%zu\n",
-            g_x64.share_enabled, (unsigned long long)pub, (unsigned long long)hits, mused, cused);
+            "[ir-jit-share] enabled=%d published=%llu hits=%llu meta_used=%zu code_used=%zu loaded=%llu\n",
+            g_x64.share_enabled, (unsigned long long)pub, (unsigned long long)hits,
+            mused, cused, (unsigned long long)loaded);
 }
 
 static int cross_x64_ensure_jit(CrossX64Thread *t, size_t arena_bytes) {
@@ -1313,6 +1390,7 @@ int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddre
             };
             if (ir_jit_share_init(&g_x64.share, (uint8_t *)mbuf, CROSS_X64_SHARED_META_BYTES,
                                   (uint8_t *)cbuf, CROSS_X64_SHARED_CODE_BYTES, &sops) == 0) {
+                ir_jit_share_set_reloc_emitter(&g_x64.share, ir_a64_emit_jit_reloc);
                 g_x64.share_meta_buf = mbuf;
                 g_x64.share_meta_cap = CROSS_X64_SHARED_META_BYTES;
                 g_x64.share_code_buf = cbuf;
@@ -1324,6 +1402,14 @@ int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddre
             if (mbuf != MAP_FAILED) munmap(mbuf, CROSS_X64_SHARED_META_BYTES);
             if (cbuf != MAP_FAILED) munmap(cbuf, CROSS_X64_SHARED_CODE_BYTES);
         }
+    }
+    if (g_x64.cache_read_fd >= 0) {
+        int rfd = g_x64.cache_read_fd;
+        g_x64.cache_read_fd = -1;
+        if (g_x64.share_enabled && g_x64.have_build_id && !debug_option("no-translation-cache")) {
+            (void)ir_jit_share_load(&g_x64.share, &x86_ir_guest, &g_x64.build_id, cross_x64_fd_read, &rfd);
+        }
+        (void)close(rfd);
     }
 
     if (!g_x64.cpu_chosen) {

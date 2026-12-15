@@ -43,6 +43,22 @@ typedef struct IrJitChainEntry {
 
 _Static_assert(sizeof(IrJitChainEntry) == 16, "IrJitChainEntry must be 16 bytes (index << 4)");
 
+// Relocation records for host pointers embedded inside emitted native machine code, enabling
+// ASLR-safe persistence and restoration of `IrJitShare` code caches across OS processes.
+typedef enum {
+    IR_JIT_RELOC_META_A64 = 1, // 4-word AArch64 MOVZ+3xMOVK at `code_off` pointing into `meta_buf`
+    IR_JIT_RELOC_EXE_A64 = 2,  // 4-word AArch64 MOVZ+3xMOVK at `code_off` pointing into worker executable
+    IR_JIT_RELOC_META_X64 = 3, // 8-byte x86-64 imm64 at `code_off` pointing into `meta_buf`
+    IR_JIT_RELOC_EXE_X64 = 4,  // 8-byte x86-64 imm64 at `code_off` pointing into worker executable
+} IrJitRelocKind;
+
+typedef struct IrJitReloc {
+    uint32_t code_off; // byte offset from the start of the block's emitted machine code
+    uint32_t kind;     // IrJitRelocKind
+} IrJitReloc;
+
+_Static_assert(sizeof(IrJitReloc) == 8, "IrJitReloc must be 8 bytes");
+
 // Callback supplied by GuestMemory-backed runners (cross_aarch64_elf / cross_x86_64_elf):
 // resolves a 4 KiB-aligned guest `page_addr` to a contiguous host pointer if all 4096 bytes
 // have READ (and WRITE + exclusive ownership if `write != 0`), else NULL.

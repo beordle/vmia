@@ -37,6 +37,9 @@ int cross_aarch64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t e
 // 4 KiB-page Linux AArch64 GuestAbi for 4 KiB-page non-AArch64 hosts (e.g. Linux x86-64).
 const GuestAbi *cross_aarch64_guest_abi_4k(void);
 
+// Returns `&aarch64_ir_guest` without exposing `AArch64CpuState` / `abi/aarch64/context.h` to x86-64 workers.
+const IrGuest *cross_aarch64_ir_guest(void);
+
 // Configures `process` (`machine = GUEST_AARCH64`, `abi`, `signal_layout`) and writes AArch64
 // auxiliary vector CPU info (`AT_PLATFORM = "aarch64"`, `AT_HWCAP`, `AT_MINSIGSTKSZ`) to `out_aux`.
 int cross_aarch64_configure_process(KernelProcess *process, const char *cpu_name,

@@ -8,6 +8,7 @@
 
 #include "ir.h"
 #include "ir_interp.h"
+#include "ir_jit_fast.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -22,5 +23,11 @@ int ir_x64_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *ou
 // activates the inline 256-entry 4 KiB page TLB and 1024-entry direct block-chaining jump table
 // via the 5th argument `IrJitFastCtx *fast` (with inner chaining entry at offset IR_JIT_BODY_OFFSET).
 int ir_x64_emit_jit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes);
+
+// Same as `ir_x64_emit_jit`, additionally emitting unconditional 10-byte `movabs reg, imm64` for
+// all embedded host pointers (`block` metadata and C helper functions) and recording their byte
+// offsets for ASLR-safe cross-process cache persistence (`ir_jit_share_save` / `ir_jit_share_load`).
+int ir_x64_emit_jit_reloc(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,
+                          IrJitReloc *relocs, size_t max_relocs, size_t *out_nrelocs);
 
 #endif

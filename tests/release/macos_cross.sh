@@ -376,11 +376,12 @@ PROBE
 [ "$rosetta" = 0 ] || x86_diagnostics
 begin 'x86-64 busybox (the x86_64 slice runs it)'
 if [ -z "$x86_root" ]; then skip 'no x86-64 root'; elif [ "$rosetta" = 0 ]; then
+    auto_machine=$(limit 60 "$vmia" run --root "$x86_root" /bin/busybox uname -m 2>&1)
     status=0
-    limit 60 "$vmia" run --root "$x86_root" /bin/busybox uname -m >"$work/no-rosetta" 2>&1 || status=$?
+    limit 60 "$vmia" run --engine shadow --root "$x86_root" /bin/busybox uname -m >"$work/no-rosetta" 2>&1 || status=$?
     cat "$work/no-rosetta"
-    if [ "$status" = 125 ] && grep -q 'softwareupdate --install-rosetta' "$work/no-rosetta"; then pass; else
-        fail "without Rosetta: status $status, no word of how to install it"
+    if [ "$auto_machine" = x86_64 ] && [ "$status" = 125 ] && grep -q 'softwareupdate --install-rosetta' "$work/no-rosetta"; then pass; else
+        fail "without Rosetta: auto uname -m=$auto_machine, --engine shadow status $status"
     fi
 else
     release=$(limit 120 "$vmia" run --root "$x86_root" /bin/busybox cat /etc/alpine-release 2>&1)

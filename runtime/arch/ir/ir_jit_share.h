@@ -25,6 +25,21 @@
 typedef void (*IrJitShareBlockFn)(void *state, const IrMemory *mem, IrExit *exit,
                                   uint64_t *values, IrJitFastCtx *fast);
 typedef int (*IrJitShareEmitFn)(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes);
+typedef int (*IrJitShareEmitRelocFn)(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,
+                                     IrJitReloc *relocs, size_t max_relocs, size_t *out_nrelocs);
+
+// Sequential stream callbacks used by `ir_jit_share_load` / `ir_jit_share_save` (0 = ok, -1 = error).
+typedef int (*IrJitShareReadFn)(void *io_ctx, void *dst, size_t len);
+typedef int (*IrJitShareWriteFn)(void *io_ctx, const void *src, size_t len);
+
+#define IR_JIT_SHARE_DISK_MAGIC UINT64_C(0x31434a4961696d76) // "vmiaIJC1"
+#define IR_JIT_SHARE_DISK_VERSION 1u
+
+// Exact identity of the worker binary that produced a persistent cache file (e.g. dev, ino,
+// size, mtime_ns, ctime_ns). Any rebuild or binary change automatically invalidates stale caches.
+typedef struct IrJitShareBuildId {
+    uint64_t words[5];
+} IrJitShareBuildId;
 
 typedef struct IrJitShareExecOps {
     void *ctx;
@@ -51,8 +66,12 @@ typedef int (*IrJitShareKeyFn)(void *ctx, uint64_t pc, size_t len, IrJitShareKey
 typedef struct IrJitSharedEntry {
     IrJitShareKey key;
     IrJitShareBlockFn fn;
+    uint32_t code_off;
     uint32_t code_bytes;
     uint32_t orig_len;
+    uint32_t nrelocs;
+    uint32_t relocs_off;
+    uint32_t record_bytes;
     const uint8_t *orig_code;
     IrBlock block;
 } IrJitSharedEntry;
@@ -63,6 +82,7 @@ typedef struct IrJitShare {
     uint8_t *code_buf;
     size_t code_cap;
     IrJitShareExecOps exec_ops;
+    IrJitShareEmitRelocFn emit_reloc;
 } IrJitShare;
 
 // Initializes a fresh shared cache over `meta_buf[0..meta_cap)` and `code_buf[0..code_cap)`
@@ -72,6 +92,10 @@ int ir_jit_share_init(IrJitShare *share,
                       uint8_t *meta_buf, size_t meta_cap,
                       uint8_t *code_buf, size_t code_cap,
                       const IrJitShareExecOps *exec_ops);
+
+// Attaches a relocation-recording emitter (`ir_a64_emit_jit_reloc` or `ir_x64_emit_jit_reloc`)
+// so published entries record host-pointer relocations for disk persistence across ASLR runs.
+void ir_jit_share_set_reloc_emitter(IrJitShare *share, IrJitShareEmitRelocFn emit_reloc);
 
 // Wait-free lookup of `probe_key` (with guest byte verification against `host` across
 // all ranges of the cached block). Returns the immutable shared entry on hit, else NULL.
@@ -90,6 +114,24 @@ const IrJitSharedEntry *ir_jit_share_publish(IrJitShare *share,
                                              const IrBlock *src_block,
                                              const uint8_t *orig_code, size_t orig_len,
                                              IrJitShareEmitFn emit_fn);
+
+// Serializes all entries in `share` (must have been emitted with a relocation emitter) with
+// `build` identity and FNV-1a integrity checksum. Returns 0 on success, -1 if empty/ineligible/I/O error.
+int ir_jit_share_save(IrJitShare *share,
+                      const IrJitShareBuildId *build,
+                      IrJitShareWriteFn write_fn, void *io_ctx);
+
+// Restores a persisted cache into an initialized `share`, validating `expected_build`, structural
+// bounds, FNV-1a checksum, and `expected_guest` helper table, relocating all ASLR pointers in
+// `meta_buf` and `code_buf`, and performing a single batch icache flush. On any failure resets
+// `share` to an empty valid cache and returns -1.
+int ir_jit_share_load(IrJitShare *share,
+                      const IrGuest *expected_guest,
+                      const IrJitShareBuildId *expected_build,
+                      IrJitShareReadFn read_fn, void *io_ctx);
+
+// Number of blocks pre-loaded from disk by `ir_jit_share_load` (0 on a cold cache).
+uint64_t ir_jit_share_loaded_count(const IrJitShare *share);
 
 // Snapshot counters from the shared header for diagnostics and tests.
 void ir_jit_share_stats(const IrJitShare *share,

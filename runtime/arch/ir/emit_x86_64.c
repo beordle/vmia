@@ -671,7 +671,27 @@ typedef struct {
     const IrBlock *block;
     X64RegAlloc ra;
     int with_fast;
+    int track_relocs;
+    IrJitReloc *relocs;
+    size_t nrelocs;
+    size_t max_relocs;
 } X64EmitState;
+
+static void emit_x64_ptr(X64EmitState *e, unsigned dst, uint64_t val, uint32_t reloc_kind) {
+    if (!e->track_relocs) {
+        x64_mov_ri64(&e->buf, dst, val);
+        return;
+    }
+    if (e->nrelocs >= e->max_relocs) {
+        e->oom = 1;
+        return;
+    }
+    x64_rex(&e->buf, 1, 0, 0, dst, 0);
+    x64_u8(&e->buf, (uint8_t)(0xb8u | (dst & 7u)));
+    uint32_t byte_off = (uint32_t)x64_pos(&e->buf);
+    e->relocs[e->nrelocs++] = (IrJitReloc){.code_off = byte_off, .kind = reloc_kind};
+    x64_u64(&e->buf, val);
+}
 
 static void push_exit(X64EmitState *e, X64Fixup fx) {
     if (e->oom) return;
@@ -755,17 +775,17 @@ static int ir_x64_helper_op_fast(const IrBlock *b, uint32_t op_idx, void *state,
 
 static void emit_call_op_helper(X64EmitState *e, const IrBlock *block, uint32_t op_idx, int can_fault) {
     X64Buf *b = &e->buf;
-    x64_mov_ri64(b, X64_RDI, (uint64_t)(uintptr_t)block);
+    emit_x64_ptr(e, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
     x64_mov_ri32(b, X64_RSI, op_idx);
     x64_mov_rr(b, 1, X64_RDX, RX_STATE);
     x64_mov_rr(b, 1, X64_RCX, RX_MEM);
     if (e->with_fast) {
         x64_mov_rr(b, 1, X64_R8, RX_FAST);
-        x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_op_fast);
+        emit_x64_ptr(e, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_op_fast, IR_JIT_RELOC_EXE_X64);
     } else {
         x64_mov_rr(b, 1, X64_R8, RX_EXIT);
         x64_mov_rr(b, 1, X64_R9, RX_VALS);
-        x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_op_nofast);
+        emit_x64_ptr(e, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_op_nofast, IR_JIT_RELOC_EXE_X64);
     }
     x64_call_reg(b, X64_RAX);
     if (can_fault) {
@@ -845,13 +865,19 @@ static void emit_x64_fp_nan_canon(X64Buf *b, int is64, unsigned dst_gpr, unsigne
     x64_cmovcc(b, X64_P, is64, dst_gpr, X64_RCX);
 }
 
-static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes, int with_fast) {
+static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,
+                            int with_fast, int track_relocs, IrJitReloc *relocs, size_t max_relocs,
+                            size_t *out_nrelocs) {
     if (!block || !out || !out_bytes) return -1;
+    if (track_relocs && ((!relocs && max_relocs != 0) || !out_nrelocs)) return -1;
 
     X64EmitState st;
     memset(&st, 0, sizeof(st));
     st.block = block;
     st.with_fast = with_fast;
+    st.track_relocs = track_relocs;
+    st.relocs = relocs;
+    st.max_relocs = max_relocs;
     if (x64_ra_init(&st.ra, block, with_fast) != 0) return -1;
     x64_buf_init(&st.buf, out, cap_bytes);
     X64Buf *b = &st.buf;
@@ -1548,11 +1574,11 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
                 x64_patch_fixup(b, f_miss, slow);
                 x64_mov_rr(b, 1, X64_R8, X64_RAX);
                 x64_mov_ri32(b, X64_R9, i);
-                x64_mov_ri64(b, X64_RDI, (uint64_t)(uintptr_t)block);
+                emit_x64_ptr(&st, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
                 x64_mov_rr(b, 1, X64_RSI, RX_STATE);
                 x64_mov_rr(b, 1, X64_RDX, RX_MEM);
                 x64_mov_rr(b, 1, X64_RCX, RX_FAST);
-                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_tlb_v128_load_miss);
+                emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_tlb_v128_load_miss, IR_JIT_RELOC_EXE_X64);
                 x64_call_reg(b, X64_RAX);
                 x64_test_rr(b, 0, X64_RAX, X64_RAX);
                 push_exit(&st, x64_jcc_placeholder(b, X64_NE));
@@ -1592,11 +1618,11 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
                 x64_patch_fixup(b, f_miss, slow);
                 x64_mov_rr(b, 1, X64_R8, X64_RAX); // arg4 = addr
                 x64_mov_ri32(b, X64_R9, (i & 0xffffffu) | ((uint32_t)bytes << 24));
-                x64_mov_ri64(b, X64_RDI, (uint64_t)(uintptr_t)block);
+                emit_x64_ptr(&st, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
                 x64_mov_rr(b, 1, X64_RSI, RX_STATE);
                 x64_mov_rr(b, 1, X64_RDX, RX_MEM);
                 x64_mov_rr(b, 1, X64_RCX, RX_FAST);
-                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_tlb_load_miss);
+                emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_tlb_load_miss, IR_JIT_RELOC_EXE_X64);
                 x64_call_reg(b, X64_RAX);
                 x64_load_disp(b, 0, X64_RCX, RX_EXIT, (int32_t)offsetof(IrExit, kind));
                 x64_test_rr(b, 0, X64_RCX, X64_RCX);
@@ -1662,11 +1688,11 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
                 x64_patch_fixup(b, f_miss, slow);
                 x64_mov_rr(b, 1, X64_R8, X64_RAX);
                 x64_mov_ri32(b, X64_R9, i);
-                x64_mov_ri64(b, X64_RDI, (uint64_t)(uintptr_t)block);
+                emit_x64_ptr(&st, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
                 x64_mov_rr(b, 1, X64_RSI, RX_STATE);
                 x64_mov_rr(b, 1, X64_RDX, RX_MEM);
                 x64_mov_rr(b, 1, X64_RCX, RX_FAST);
-                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_tlb_v128_store_miss);
+                emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_tlb_v128_store_miss, IR_JIT_RELOC_EXE_X64);
                 x64_call_reg(b, X64_RAX);
                 x64_test_rr(b, 0, X64_RAX, X64_RAX);
                 push_exit(&st, x64_jcc_placeholder(b, X64_NE));
@@ -1708,11 +1734,11 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
                 x64_store_disp(b, 2, RX_FAST, (int32_t)offsetof(IrJitFastCtx, cur_op_info), X64_RCX);
                 x64_mov_rr(b, 1, X64_R8, X64_RAX); // arg4 = addr
                 x64_mov_rr(b, 1, X64_R9, X64_RDX); // arg5 = val
-                x64_mov_ri64(b, X64_RDI, (uint64_t)(uintptr_t)block);
+                emit_x64_ptr(&st, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
                 x64_mov_rr(b, 1, X64_RSI, RX_STATE);
                 x64_mov_rr(b, 1, X64_RDX, RX_MEM);
                 x64_mov_rr(b, 1, X64_RCX, RX_FAST);
-                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_tlb_store_miss);
+                emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_tlb_store_miss, IR_JIT_RELOC_EXE_X64);
                 x64_call_reg(b, X64_RAX);
                 x64_test_rr(b, 0, X64_RAX, X64_RAX);
                 push_exit(&st, x64_jcc_placeholder(b, X64_NE));
@@ -1745,7 +1771,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             emit_load_val(b, X64_RCX, op->c);
             x64_mov_rr(b, 1, X64_RSI, X64_RAX);
             x64_mov_rr(b, 1, X64_RDI, RX_STATE);
-            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)h->fn);
+            emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_X64);
             x64_call_reg(b, X64_RAX);
             if (ty != IR_VOID) {
                 emit_mask_int(b, ty, X64_RAX);
@@ -1764,7 +1790,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             x64_mov_rr(b, 1, X64_RSI, X64_RAX);
             x64_mov_rr(b, 1, X64_RDI, RX_STATE);
             x64_mov_ri32(b, X64_RCX, 0);
-            x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)h->fn);
+            emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)h->fn, IR_JIT_RELOC_EXE_X64);
             x64_call_reg(b, X64_RAX);
             if (ty != IR_VOID) emit_mask_int(b, ty, X64_RAX);
             X64Fixup f_done = x64_jmp_placeholder(b);
@@ -1782,12 +1808,12 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
             if (op->aux == IR_TRAP_NONE) {
                 emit_x64_jump_or_chain(&st, block, with_fast, 1, op->imm, X64_RAX, IR_HINT_NONE, op->insn);
             } else {
-                x64_mov_ri64(b, X64_RDI, (uint64_t)(uintptr_t)block);
+                emit_x64_ptr(&st, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
                 x64_mov_ri32(b, X64_RSI, i);
                 x64_mov_rr(b, 1, X64_RDX, RX_STATE);
                 x64_mov_rr(b, 1, X64_RCX, RX_EXIT);
                 x64_mov_rr(b, 1, X64_R8, RX_VALS);
-                x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_exit_trap);
+                emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_exit_trap, IR_JIT_RELOC_EXE_X64);
                 x64_call_reg(b, X64_RAX);
             }
             push_exit(&st, x64_jmp_placeholder(b));
@@ -1834,11 +1860,11 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
         break;
     case IR_TERM_TRAP:
     default:
-        x64_mov_ri64(b, X64_RDI, (uint64_t)(uintptr_t)block);
+        emit_x64_ptr(&st, X64_RDI, (uint64_t)(uintptr_t)block, IR_JIT_RELOC_META_X64);
         x64_mov_rr(b, 1, X64_RSI, RX_STATE);
         x64_mov_rr(b, 1, X64_RDX, RX_EXIT);
         x64_mov_ri32(b, X64_RCX, 0);
-        x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_term);
+        emit_x64_ptr(&st, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_term, IR_JIT_RELOC_EXE_X64);
         x64_call_reg(b, X64_RAX);
         break;
     }
@@ -1860,13 +1886,19 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
 
     if (st.oom || !x64_ok(b)) return -1;
     *out_bytes = x64_pos(b);
+    if (out_nrelocs) *out_nrelocs = st.nrelocs;
     return 0;
 }
 
 int ir_x64_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes) {
-    return ir_x64_emit_impl(block, out, cap_bytes, out_bytes, 0);
+    return ir_x64_emit_impl(block, out, cap_bytes, out_bytes, 0, 0, NULL, 0, NULL);
 }
 
 int ir_x64_emit_jit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes) {
-    return ir_x64_emit_impl(block, out, cap_bytes, out_bytes, 1);
+    return ir_x64_emit_impl(block, out, cap_bytes, out_bytes, 1, 0, NULL, 0, NULL);
+}
+
+int ir_x64_emit_jit_reloc(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes,
+                          IrJitReloc *relocs, size_t max_relocs, size_t *out_nrelocs) {
+    return ir_x64_emit_impl(block, out, cap_bytes, out_bytes, 1, 1, relocs, max_relocs, out_nrelocs);
 }
