@@ -139,49 +139,128 @@ echo "[4/5] Filtering pure-C upstream musl objects into libvmia_musl_pure.a..."
 mkdir -p "$WORK/musl_objs"
 (cd "$WORK/musl_objs" && "$ZIG_BIN" ar x "$LIBC_WASI")
 
-# Use llvm-nm via zig? Zig doesn't expose llvm-nm directly, so prefer host nm / llvm-nm.
-NM_BIN=""
-for cand in nm llvm-nm; do
-    if command -v "$cand" >/dev/null 2>&1; then
-        NM_BIN=$(command -v "$cand")
-        break
-    fi
-done
-if [ -z "$NM_BIN" ]; then
-    echo "error: nm or llvm-nm is required to filter musl objects" >&2
-    exit 1
-fi
-
-"$NM_BIN" -g --defined-only "$WORK/vmia_libc.o" 2>/dev/null \
-    | awk '{print $NF}' | sort -u > "$WORK/vmia_syms.txt"
-
-KEPT=0
-SKIPPED=0
-rm -f "$OUT_DIR/lib/libvmia_musl_pure.a"
 PURE_LIST="$WORK/pure_objs.txt"
-: > "$PURE_LIST"
+python3 - "$WORK/vmia_libc.o" "$WORK/musl_objs" "$PURE_LIST" << 'PYEOF'
+import glob, os, sys
 
-for obj in "$WORK/musl_objs"/*.o; do
-    [ -f "$obj" ] || continue
-    # Skip any object that references WASI imports or WASI-specific crt/environ hooks.
-    if "$NM_BIN" "$obj" 2>/dev/null | grep -qE '__imported_wasi_|__wasi_'; then
-        SKIPPED=$((SKIPPED + 1))
+def read_uleb(buf, pos):
+    val, shift = 0, 0
+    while pos < len(buf):
+        b = buf[pos]; pos += 1
+        val |= (b & 0x7f) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+    return val, pos
+
+def read_str(buf, pos):
+    n, pos = read_uleb(buf, pos)
+    return buf[pos:pos + n].decode('utf-8', 'replace'), pos + n
+
+def parse_wasm_obj(path):
+    with open(path, 'rb') as f:
+        buf = f.read()
+    if len(buf) < 8 or buf[:4] != b'\x00asm':
+        return set(), False
+    pos = 8
+    defined_globals = set()
+    has_wasi = False
+    while pos < len(buf):
+        sec_id = buf[pos]; pos += 1
+        sec_size, pos = read_uleb(buf, pos)
+        sec_end = min(pos + sec_size, len(buf))
+        p = pos
+        if sec_id == 2:  # Import section
+            cnt, p = read_uleb(buf, p)
+            for _ in range(cnt):
+                if p >= sec_end:
+                    break
+                mod, p = read_str(buf, p)
+                name, p = read_str(buf, p)
+                if mod.startswith('wasi_') or '__imported_wasi_' in name or '__wasi_' in name:
+                    has_wasi = True
+                kind = buf[p]; p += 1
+                if kind == 0:
+                    _, p = read_uleb(buf, p)
+                elif kind == 1:
+                    p += 1; flags = buf[p]; p += 1
+                    _, p = read_uleb(buf, p)
+                    if flags & 1:
+                        _, p = read_uleb(buf, p)
+                elif kind == 2:
+                    flags = buf[p]; p += 1
+                    _, p = read_uleb(buf, p)
+                    if flags & 1:
+                        _, p = read_uleb(buf, p)
+                elif kind == 3:
+                    p += 2
+                elif kind == 4:
+                    p += 1; _, p = read_uleb(buf, p)
+        elif sec_id == 0:  # Custom section
+            cname, p = read_str(buf, p)
+            if cname == 'linking' and p < sec_end:
+                ver, p = read_uleb(buf, p)
+                if ver == 2:
+                    while p < sec_end:
+                        sub_type = buf[p]; p += 1
+                        sub_size, p = read_uleb(buf, p)
+                        sub_end = min(p + sub_size, sec_end)
+                        if sub_type == 8:  # WASM_SYMBOL_TABLE
+                            scnt, sp = read_uleb(buf, p)
+                            for _ in range(scnt):
+                                if sp >= sub_end:
+                                    break
+                                kind = buf[sp]; sp += 1
+                                flags, sp = read_uleb(buf, sp)
+                                is_local = (flags & 0x02) != 0
+                                is_undef = (flags & 0x10) != 0
+                                has_explicit = (flags & 0x40) != 0
+                                sym_name = ''
+                                if kind in (0, 2, 4, 5):  # FUNC/GLOBAL/EVENT/TABLE
+                                    _, sp = read_uleb(buf, sp)
+                                    if (not is_undef) or has_explicit:
+                                        sym_name, sp = read_str(buf, sp)
+                                elif kind == 1:  # DATA
+                                    sym_name, sp = read_str(buf, sp)
+                                    if not is_undef:
+                                        _, sp = read_uleb(buf, sp)
+                                        _, sp = read_uleb(buf, sp)
+                                        _, sp = read_uleb(buf, sp)
+                                elif kind == 3:  # SECTION
+                                    _, sp = read_uleb(buf, sp)
+                                if sym_name:
+                                    if '__imported_wasi_' in sym_name or '__wasi_' in sym_name:
+                                        has_wasi = True
+                                    if not is_undef and not is_local:
+                                        defined_globals.add(sym_name)
+                        p = sub_end
+        pos = sec_end
+    return defined_globals, has_wasi
+
+vmia_obj, musl_dir, out_list = sys.argv[1], sys.argv[2], sys.argv[3]
+vmia_syms, _ = parse_wasm_obj(vmia_obj)
+if not vmia_syms:
+    sys.stderr.write('error: failed to parse defined symbols from vmia_libc.o\n')
+    sys.exit(1)
+
+kept, skipped = 0, 0
+pure = []
+for obj in sorted(glob.glob(os.path.join(musl_dir, '*.o'))):
+    syms, has_wasi = parse_wasm_obj(obj)
+    if has_wasi or (syms & vmia_syms):
+        skipped += 1
         continue
-    fi
-    # Skip any object whose defined global symbols overlap with libvmia_libc.a.
-    "$NM_BIN" -g --defined-only "$obj" 2>/dev/null \
-        | awk '{print $NF}' | sort -u > "$WORK/obj_syms.txt"
-    if [ -s "$WORK/obj_syms.txt" ] && comm -12 "$WORK/vmia_syms.txt" "$WORK/obj_syms.txt" | grep -q .; then
-        SKIPPED=$((SKIPPED + 1))
-        continue
-    fi
-    printf '%s\n' "$obj" >> "$PURE_LIST"
-    KEPT=$((KEPT + 1))
-done
+    pure.append(obj)
+    kept += 1
+
+with open(out_list, 'w', encoding='utf-8') as f:
+    for obj in pure:
+        f.write(obj + '\n')
+print(f'    kept {kept} pure-C musl objects (filtered {skipped} WASI/overlapping objects)')
+PYEOF
 
 rm -f "$OUT_DIR/lib/libvmia_musl_pure.a"
 xargs "$ZIG_BIN" ar rcs "$OUT_DIR/lib/libvmia_musl_pure.a" < "$PURE_LIST"
-echo "    kept $KEPT pure-C musl objects (filtered $SKIPPED WASI/overlapping objects)"
 
 echo "[5/5] Installing headers, compiler wrappers, and CMake toolchain..."
 cp -R "$GUEST_DIR/include/." "$OUT_DIR/include/"
