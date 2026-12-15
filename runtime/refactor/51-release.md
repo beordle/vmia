@@ -358,8 +358,9 @@ play.wisp.me 的页面和它给出的 `install.sh`、`install.ps1`（`build_web.
   `release.yml` 的 `website` 作业在 `publish-github` 之后调用它（徽章跟上新版本）；main 上的手动运行；每晚的性能矩阵（`perf.yml`）在 main 上成功跑完之后（`workflow_run`，数字跟上 perf-data 分支，不用提交）。
   三种都检出 main 的 `website/`（稀疏检出，不持久化凭据），读最新版本和 `summary.json`，构建，
   `npx wrangler@4 deploy`，再从 `https://wisp.me/` 和 `/zh/` 读回，与构建的逐字节（SHA-256）比较，最多约
-  两分钟。凭据和 `site.yml` 相同：secret `CLOUDFLARE_API_TOKEN`（仓库或环境 `wisp.me`）、变量
-  `R2_ACCOUNT_ID`。token 要有 wisp.me zone 的 Workers 路由权限和 Workers 脚本（含静态资源）的权限。
+  两分钟。凭据：secret `CLOUDFLARE_API_TOKEN`（仓库或环境 `wisp.me`）；账户 ID 取 `R2_ACCOUNT_ID`
+  （变量或 secret 均可），都没有时由 wrangler 按 token 所属的唯一账户自行确定（2026-12-15 首次部署时
+  仓库只有 token，没有这个变量，部署在凭据检查一步就停了）。token 要有 wisp.me zone 的 Workers 路由权限和 Workers 脚本（含静态资源）的权限。
 - **所有者要先做一次的事**（仓库这边做不了，未运行过）：
   1. 从含这次改动的 main 手动部署一次镜像的 Worker（`cd runtime/embed/web/cloudflare/downloads && npx
      wrangler@4 deploy`），让它放开 `wisp.me/` 这条路由；否则 `vmia-home` 的部署会因为路由已属于另一个
