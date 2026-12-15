@@ -110,6 +110,21 @@ double atanh(double x);
 double expm1(double x);
 double log1p(double x);
 double cbrt(double x);
+double fma(double x, double y, double z);
+float fmaf(float x, float y, float z);
+double erf(double x);
+double erfc(double x);
+double lgamma(double x);
+double tgamma(double x);
+double nextafter(double x, double y);
+float nextafterf(float x, float y);
+double remainder(double x, double y);
+double remquo(double x, double y, int *quo);
+double scalbn(double x, int n);
+int ilogb(double x);
+double logb(double x);
+double nan(const char *tagp);
+float nanf(const char *tagp);
 
 #ifdef __cplusplus
 }

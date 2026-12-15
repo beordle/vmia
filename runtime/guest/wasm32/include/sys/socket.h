@@ -67,6 +67,8 @@ struct ucred {
 #define MSG_OOB          0x01
 #define MSG_PEEK         0x02
 #define MSG_DONTROUTE    0x04
+#define MSG_CTRUNC       0x08
+#define MSG_TRUNC        0x20
 #define MSG_DONTWAIT     0x40
 #define MSG_EOR          0x80
 #define MSG_NOSIGNAL     0x4000
@@ -126,6 +128,7 @@ int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 int listen(int sockfd, int backlog);
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags);
 int shutdown(int sockfd, int how);
 int sockatmark(int sockfd);
 int getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen);

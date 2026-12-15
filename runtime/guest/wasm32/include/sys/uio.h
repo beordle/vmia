@@ -8,6 +8,8 @@
 extern "C" {
 #endif
 
+#define UIO_MAXIOV 1024
+
 struct iovec {
     void *iov_base;
     size_t iov_len;

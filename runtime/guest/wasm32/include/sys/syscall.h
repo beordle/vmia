@@ -9,6 +9,8 @@ extern "C" {
 
 #define SYS_futex 98
 #define __NR_futex 98
+#define SYS_gettid 178
+#define __NR_gettid 178
 #define SYS_memfd_create 279
 #define __NR_memfd_create 279
 

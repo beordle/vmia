@@ -52,6 +52,8 @@ int pthread_cond_signal(pthread_cond_t *c);
 int pthread_cond_broadcast(pthread_cond_t *c);
 int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m);
 int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abstime);
+static inline int pthread_rwlockattr_init(pthread_rwlockattr_t *a) { if (a) *a = 0; return 0; }
+static inline int pthread_rwlockattr_destroy(pthread_rwlockattr_t *a) { (void)a; return 0; }
 static inline int pthread_rwlock_init(pthread_rwlock_t *l, const pthread_rwlockattr_t *a) { (void)a; if (l) *l = 0; return 0; }
 static inline int pthread_rwlock_destroy(pthread_rwlock_t *l) { (void)l; return 0; }
 static inline int pthread_rwlock_rdlock(pthread_rwlock_t *l) { (void)l; return 0; }

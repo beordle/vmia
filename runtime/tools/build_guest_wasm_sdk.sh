@@ -191,6 +191,7 @@ cp "$GUEST_DIR/include/sys/resource.h" "$OUT_DIR/include_cxx_override/sys/resour
 cp "$GUEST_DIR/include/sys/times.h" "$OUT_DIR/include_cxx_override/sys/times.h"
 cp "$GUEST_DIR/include/sys/mman.h" "$OUT_DIR/include_cxx_override/sys/mman.h"
 cp "$GUEST_DIR/include/sys/socket.h" "$OUT_DIR/include_cxx_override/sys/socket.h"
+cp "$GUEST_DIR/include/sys/random.h" "$OUT_DIR/include_cxx_override/sys/random.h"
 cp "$GUEST_DIR/include/sys/syscall.h" "$OUT_DIR/include_cxx_override/sys/syscall.h"
 cp "$GUEST_DIR/include/sys/un.h" "$OUT_DIR/include_cxx_override/sys/un.h"
 cp "$GUEST_DIR/include/netinet/in.h" "$OUT_DIR/include_cxx_override/netinet/in.h"
@@ -223,6 +224,7 @@ int fchmod(int fd, mode_t mode);
 #endif
 EOF
 cat > "$OUT_DIR/include_cxx_override/unistd.h" << 'EOF'
+#pragma clang system_header
 #ifndef _VMIA_CXX_UNISTD_H
 #define _VMIA_CXX_UNISTD_H
 #include_next <unistd.h>
@@ -236,6 +238,8 @@ int dup2(int oldfd, int newfd);
 pid_t fork(void);
 pid_t getpid(void);
 pid_t getppid(void);
+pid_t getpgrp(void);
+pid_t getsid(pid_t pid);
 pid_t setsid(void);
 uid_t getuid(void);
 uid_t geteuid(void);
@@ -274,9 +278,16 @@ unsigned long strtoul_l(const char *nptr, char **endptr, int base, locale_t loc)
 #endif
 EOF
 cat > "$OUT_DIR/include_cxx_override/time.h" << 'EOF'
+#pragma clang system_header
 #ifndef _VMIA_CXX_TIME_H
 #define _VMIA_CXX_TIME_H
 #include_next <time.h>
+#ifndef CLOCK_PROCESS_CPUTIME_ID
+#define CLOCK_PROCESS_CPUTIME_ID CLOCK_MONOTONIC
+#endif
+#ifndef CLOCK_THREAD_CPUTIME_ID
+#define CLOCK_THREAD_CPUTIME_ID CLOCK_MONOTONIC
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -39,6 +39,7 @@
 #include "include/sys/select.h"
 #include "include/sys/uio.h"
 #include "include/net/if.h"
+#include "include/ifaddrs.h"
 #include "include/sys/statvfs.h"
 #include "include/sys/vfs.h"
 #include "include/sched.h"
@@ -47,6 +48,7 @@
 #include "include/err.h"
 #include "include/sys/syscall.h"
 #include "include/sys/inotify.h"
+#include "include/sys/timerfd.h"
 
 __attribute__((import_module("vmia"), import_name("syscall")))
 extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
@@ -92,6 +94,9 @@ enum {
     NR_SYNC = 81,
     NR_FSYNC = 82,
     NR_FDATASYNC = 83,
+    NR_TIMERFD_CREATE = 85,
+    NR_TIMERFD_SETTIME = 86,
+    NR_TIMERFD_GETTIME = 87,
     NR_EXIT = 93,
     NR_EXIT_GROUP = 94,
     NR_FUTEX = 98,
@@ -101,6 +106,8 @@ enum {
     NR_KILL = 129,
     NR_SETPRIORITY = 140,
     NR_GETPRIORITY = 141,
+    NR_GETPGID = 155,
+    NR_GETSID = 156,
     NR_SETSID = 157,
     NR_UNAME = 160,
     NR_UMASK = 166,
@@ -831,6 +838,40 @@ int inotify_add_watch(int fd, const char *pathname, uint32_t mask) {
 int inotify_rm_watch(int fd, int wd) {
     return (int)sys_ret(vmia_syscall(NR_INOTIFY_RM_WATCH, fd, wd, 0, 0, 0, 0));
 }
+int timerfd_create(int clockid, int flags) {
+    return (int)sys_ret(vmia_syscall(NR_TIMERFD_CREATE, clockid, flags, 0, 0, 0, 0));
+}
+int timerfd_settime(int fd, int flags, const struct itimerspec *new_value, struct itimerspec *old_value) {
+    struct { int64_t isec, insec, vsec, vnsec; } kn = {0, 0, 0, 0}, ko = {0, 0, 0, 0};
+    if (new_value) {
+        kn.isec = new_value->it_interval.tv_sec;
+        kn.insec = new_value->it_interval.tv_nsec;
+        kn.vsec = new_value->it_value.tv_sec;
+        kn.vnsec = new_value->it_value.tv_nsec;
+    }
+    int r = (int)sys_ret(vmia_syscall(NR_TIMERFD_SETTIME, fd, flags,
+                                      new_value ? (int64_t)(uintptr_t)&kn : 0,
+                                      old_value ? (int64_t)(uintptr_t)&ko : 0, 0, 0));
+    if (r == 0 && old_value) {
+        old_value->it_interval.tv_sec = ko.isec;
+        old_value->it_interval.tv_nsec = (long)ko.insec;
+        old_value->it_value.tv_sec = ko.vsec;
+        old_value->it_value.tv_nsec = (long)ko.vnsec;
+    }
+    return r;
+}
+int timerfd_gettime(int fd, struct itimerspec *curr_value) {
+    struct { int64_t isec, insec, vsec, vnsec; } kc = {0, 0, 0, 0};
+    int r = (int)sys_ret(vmia_syscall(NR_TIMERFD_GETTIME, fd,
+                                      curr_value ? (int64_t)(uintptr_t)&kc : 0, 0, 0, 0, 0));
+    if (r == 0 && curr_value) {
+        curr_value->it_interval.tv_sec = kc.isec;
+        curr_value->it_interval.tv_nsec = (long)kc.insec;
+        curr_value->it_value.tv_sec = kc.vsec;
+        curr_value->it_value.tv_nsec = (long)kc.vnsec;
+    }
+    return r;
+}
 char *mkdtemp(char *tmpl) {
     if (!tmpl) { errno = EINVAL; return NULL; }
     size_t len = strlen(tmpl);
@@ -890,6 +931,14 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
     else if ((uintptr_t)clk_id == (uintptr_t)&_CLOCK_PROCESS_CPUTIME_ID) linux_clk = 2;
     else if ((uintptr_t)clk_id == (uintptr_t)&_CLOCK_THREAD_CPUTIME_ID) linux_clk = 3;
     return (int)sys_ret(vmia_syscall(NR_CLOCK_GETTIME, linux_clk, (int64_t)(uintptr_t)tp, 0, 0, 0, 0));
+}
+int clock_getres(clockid_t clk_id, struct timespec *res) {
+    int64_t linux_clk = (int64_t)clk_id;
+    if ((uintptr_t)clk_id == (uintptr_t)&_CLOCK_REALTIME) linux_clk = 0;
+    else if ((uintptr_t)clk_id == (uintptr_t)&_CLOCK_MONOTONIC) linux_clk = 1;
+    else if ((uintptr_t)clk_id == (uintptr_t)&_CLOCK_PROCESS_CPUTIME_ID) linux_clk = 2;
+    else if ((uintptr_t)clk_id == (uintptr_t)&_CLOCK_THREAD_CPUTIME_ID) linux_clk = 3;
+    return (int)sys_ret(vmia_syscall(114 /* NR_CLOCK_GETRES */, linux_clk, (int64_t)(uintptr_t)res, 0, 0, 0, 0));
 }
 time_t time(time_t *tloc) {
     struct timespec ts = {0, 0};
@@ -2527,6 +2576,97 @@ int sockatmark(int sockfd) {
     (void)sockfd;
     return 0;
 }
+int timingsafe_bcmp(const void *b1, const void *b2, size_t n) {
+    const unsigned char *p1 = (const unsigned char *)b1;
+    const unsigned char *p2 = (const unsigned char *)b2;
+    unsigned int diff = 0;
+    for (size_t i = 0; i < n; ++i) diff |= (unsigned int)(p1[i] ^ p2[i]);
+    return diff != 0;
+}
+void explicit_bzero(void *s, size_t n) {
+    volatile unsigned char *p = (volatile unsigned char *)s;
+    while (n--) *p++ = 0;
+}
+int getifaddrs(struct ifaddrs **ifap) {
+    if (!ifap) { errno = EINVAL; return -1; }
+    struct ifaddrs *ifa = (struct ifaddrs *)calloc(1, sizeof(struct ifaddrs));
+    struct sockaddr_in *addr = (struct sockaddr_in *)calloc(1, sizeof(struct sockaddr_in));
+    struct sockaddr_in *mask = (struct sockaddr_in *)calloc(1, sizeof(struct sockaddr_in));
+    char *name = strdup("lo");
+    if (!ifa || !addr || !mask || !name) {
+        free(ifa); free(addr); free(mask); free(name);
+        errno = ENOMEM;
+        return -1;
+    }
+    addr->sin_family = AF_INET;
+    addr->sin_addr.s_addr = htonl(0x7f000001u);
+    mask->sin_family = AF_INET;
+    mask->sin_addr.s_addr = htonl(0xff000000u);
+    ifa->ifa_next = NULL;
+    ifa->ifa_name = name;
+    ifa->ifa_flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
+    ifa->ifa_addr = (struct sockaddr *)addr;
+    ifa->ifa_netmask = (struct sockaddr *)mask;
+    ifa->ifa_ifu.ifu_broadaddr = NULL;
+    ifa->ifa_data = NULL;
+    *ifap = ifa;
+    return 0;
+}
+void freeifaddrs(struct ifaddrs *ifa) {
+    while (ifa) {
+        struct ifaddrs *next = ifa->ifa_next;
+        free(ifa->ifa_name);
+        free(ifa->ifa_addr);
+        free(ifa->ifa_netmask);
+        free(ifa->ifa_ifu.ifu_broadaddr);
+        free(ifa);
+        ifa = next;
+    }
+}
+int backtrace(void **buffer, int size) { (void)buffer; (void)size; return 0; }
+int sethostname(const char *name, size_t len) {
+    return (int)sys_ret(vmia_syscall(161 /* NR_SETHOSTNAME */, (int64_t)(uintptr_t)name, (int64_t)len, 0, 0, 0, 0));
+}
+int setpgid(pid_t pid, pid_t pgid) {
+    return (int)sys_ret(vmia_syscall(154 /* NR_SETPGID */, pid, pgid, 0, 0, 0, 0));
+}
+int setregid(gid_t rgid, gid_t egid) {
+    return (int)sys_ret(vmia_syscall(143 /* NR_SETREGID */, rgid, egid, 0, 0, 0, 0));
+}
+int setreuid(uid_t ruid, uid_t euid) {
+    return (int)sys_ret(vmia_syscall(145 /* NR_SETREUID */, ruid, euid, 0, 0, 0, 0));
+}
+int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags) {
+    return (int)sys_ret(vmia_syscall(242 /* NR_ACCEPT4 */, sockfd, (int64_t)(uintptr_t)addr, (int64_t)(uintptr_t)addrlen, flags, 0, 0));
+}
+int madvise(void *addr, size_t length, int advice) {
+    return (int)sys_ret(vmia_syscall(233 /* NR_MADVISE */, (int64_t)(uintptr_t)addr, (int64_t)length, advice, 0, 0, 0));
+}
+static int g_grent_pos = 0;
+void setgrent(void) { g_grent_pos = 0; }
+struct group *getgrent(void) {
+    if (g_grent_pos > 0) return NULL;
+    g_grent_pos = 1;
+    return getgrgid(getgid());
+}
+void endgrent(void) { g_grent_pos = 0; }
+int prctl(int option, ...) {
+    va_list ap;
+    va_start(ap, option);
+    unsigned long a2 = va_arg(ap, unsigned long);
+    unsigned long a3 = va_arg(ap, unsigned long);
+    unsigned long a4 = va_arg(ap, unsigned long);
+    unsigned long a5 = va_arg(ap, unsigned long);
+    va_end(ap);
+    return (int)sys_ret(vmia_syscall(167 /* NR_PRCTL */, option, (int64_t)a2, (int64_t)a3, (int64_t)a4, (int64_t)a5, 0));
+}
+int sigaltstack(const stack_t *ss, stack_t *old_ss) {
+    (void)ss;
+    if (old_ss) { old_ss->ss_sp = NULL; old_ss->ss_flags = SS_DISABLE; old_ss->ss_size = 0; }
+    return 0;
+}
+char **backtrace_symbols(void *const *buffer, int size) { (void)buffer; (void)size; return NULL; }
+void backtrace_symbols_fd(void *const *buffer, int size, int fd) { (void)buffer; (void)size; (void)fd; }
 int getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
     return (int)sys_ret(vmia_syscall(NR_GETSOCKNAME, sockfd, (int64_t)(uintptr_t)addr, (int64_t)(uintptr_t)addrlen, 0, 0, 0));
 }
@@ -2730,6 +2870,12 @@ int setpriority(int which, unsigned int who, int prio) {
 }
 pid_t setsid(void) {
     return (pid_t)sys_ret(vmia_syscall(NR_SETSID, 0, 0, 0, 0, 0, 0));
+}
+pid_t getpgrp(void) {
+    return (pid_t)sys_ret(vmia_syscall(NR_GETPGID, 0, 0, 0, 0, 0, 0));
+}
+pid_t getsid(pid_t pid) {
+    return (pid_t)sys_ret(vmia_syscall(NR_GETSID, pid, 0, 0, 0, 0, 0));
 }
 
 long timezone = 0;
