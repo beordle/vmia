@@ -72,6 +72,10 @@ The first public development line. Everything below is new to users of this repo
   as its object reaches; reading it, saving it in a snapshot and
   `SEEK_DATA`/`SEEK_HOLE` find its holes; a damaged snapshot that names such a file, or a run of
   bytes it does not hold, is restored or refused at once.
+- macOS, x86-64 guests: a program linked at a fixed address below 4 GiB (0x400000, 0x1000000) can
+  run, where the x86_64 `vmia` used to refuse it ("Darwin cannot map this ELF at its linked
+  address"); a snapshot of an instance with a child process restores on the Mac it was taken on;
+  and a snapshot no longer times out waiting for a child forked just before it.
 
 ### Known limitations
 

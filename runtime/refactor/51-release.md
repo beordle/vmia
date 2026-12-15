@@ -61,7 +61,7 @@ GitHub Releases 加一行安装脚本（主渠道）；npm 只发 WebAssembly SD
 ### 2.1 编译和链接
 
 与检查 G 的链接相同：`zig cc -target aarch64-macos.15.0`（`--arch x86_64`：`x86_64-macos.15.0`；最低 macOS 15，以前是 13.0，加
-`-Wl,-pagezero_size,0x1000`，同 `build_macos_rosetta.sh`），`tools/macos-sdk-stubs` 补 zig 没有的几个 SDK
+链接后由 `tools/macho_low.py` 把 page zero 缩成一页、加保留段 `__VMIALOW`、去掉 PIE，同 `build_macos_rosetta.sh`，06-hosts.md 6.4.7），`tools/macos-sdk-stubs` 补 zig 没有的几个 SDK
 头文件。不同在于它要链接成能运行的程序：
 
 - **框架的链接桩** `tools/macos-sdk-stubs/Frameworks/*.framework/*.tbd`：TAPI 文本文件，由我们写，不取自
