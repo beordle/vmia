@@ -201,7 +201,7 @@ h2 span { display: block; }
 
 /* Install */
 .cmds { display: grid; gap: 12px; margin-top: 30px; }
-.cmds > *, .split > *, .hero > *, .facts > * { min-width: 0; }
+.cmds > *, .split > *, .hero > *, .facts > *, .diagram { min-width: 0; }
 .cmd { border: 1px solid var(--line); border-radius: 12px; background: var(--card); overflow: hidden; }
 .cmd-head { display: flex; justify-content: space-between; align-items: center; padding: 9px 12px 0 14px;
             font-size: 13px; color: var(--muted); }
@@ -252,6 +252,96 @@ h2 span { display: block; }
 .facts .yes li::before { content: "✓"; position: absolute; left: 0; color: var(--green-text); font-family: var(--mono); }
 .facts .no li::before { content: "–"; position: absolute; left: 2px; color: #f87171; font-family: var(--mono); }
 
+/* Diagrams: inline SVG drawn in the page's lines and colours (website/build.py draws the generated
+   ones). Presentation lives here, not in style attributes: the content security policy refuses those. */
+.diagram { margin: 30px 0 0; }
+.diagram svg { display: block; width: 100%; max-width: 560px; height: auto; }
+.diagram svg.graph { max-width: 480px; }
+.diagram figcaption { color: var(--dim); font-size: 13px; margin-top: 12px; }
+.diagram figcaption a { color: var(--text); text-decoration-color: #555; text-underline-offset: 3px; }
+.diagram figcaption code { font-size: 12px; }
+svg .box { fill: var(--card); stroke: var(--line-2); stroke-width: 1; }
+svg .box.core { fill: #0f1712; stroke: rgba(34, 197, 94, 0.55); }
+svg .chip { fill: var(--card-2); stroke: var(--line-2); }
+svg .chip.hot { stroke: var(--green); }
+svg text { font-family: var(--sans); fill: var(--text); }
+svg .k { font-family: var(--mono); font-size: 11.5px; fill: var(--green-text); }
+svg .t { font-size: 12px; fill: #d4d4d4; }
+svg .t.n { font-size: 11px; }
+svg .m { font-family: var(--mono); font-size: 10.5px; fill: var(--dim); }
+svg .m.s { font-size: 9.5px; }
+svg .c { font-family: var(--mono); font-size: 11px; fill: #d4d4d4; }
+svg .flow { stroke: var(--green); stroke-width: 1.5; }
+svg .flow.dim { stroke: var(--line-2); stroke-dasharray: 3 3; }
+/* The five ways' bars */
+svg .grid { stroke: var(--line); stroke-width: 1; }
+svg .tick { font-family: var(--mono); font-size: 11px; fill: var(--dim); }
+svg .label { font-size: 13px; fill: #d4d4d4; }
+svg .bar { fill: var(--green); }
+svg .bar.ref { fill: #6e6e6e; }
+svg .bar.measuring { fill: none; stroke: var(--line-2); stroke-dasharray: 4 3; }
+svg .value { font-family: var(--mono); font-size: 11.5px; fill: var(--text); }
+svg .value.dim { fill: var(--dim); }
+/* The migration graph */
+svg .group { font-family: var(--mono); font-size: 11px; fill: var(--green-text); }
+svg .node { fill: var(--card-2); stroke: var(--line-2); }
+svg .node-t { font-family: var(--mono); font-size: 11px; fill: var(--text); }
+svg .e { stroke-width: 1.5; fill: none; }
+svg .e-ci { stroke: var(--green); }
+svg .e-hand { stroke: var(--muted); }
+svg .e-issue { stroke: #fbbf24; stroke-dasharray: 4 3; }
+svg .ring { fill: var(--bg); stroke-width: 2; }
+svg .legend { font-family: var(--mono); font-size: 10.5px; fill: var(--muted); }
+.five { margin-top: 30px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); padding: 20px 14px; }
+.five h3 { margin: 0; font-size: 17px; }
+.five > p { color: var(--muted); font-size: 14.5px; margin: 6px 0 0; }
+.five .diagram { margin-top: 18px; }
+
+/* Tables: a box that scrolls sideways on a phone, its first column held in place. */
+.scroll { position: relative; overflow-x: auto; margin-top: 30px; border: 1px solid var(--line); border-radius: 12px; background: var(--card);
+          -webkit-overflow-scrolling: touch; }
+.scroll + .scroll { margin-top: 14px; }
+.scroll:focus-visible { outline-offset: 2px; }
+.scroll table { border-collapse: separate; border-spacing: 0; font-size: 13.5px; width: 100%; }
+.scroll caption { text-align: left; padding: 12px 14px 4px; font-family: var(--mono); font-size: 12.5px; color: var(--green-text); }
+.scroll th, .scroll td { padding: 9px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.scroll tbody tr:last-child > * { border-bottom: 0; }
+.scroll thead th { color: var(--muted); font-weight: 600; font-size: 12.5px; min-width: 104px; }
+.scroll thead abbr { text-decoration: none; }
+.matrix thead th { min-width: 0; font-family: var(--mono); font-weight: 500; white-space: nowrap; }
+.scroll th[scope="row"] { position: sticky; left: 0; z-index: 1; background: var(--card); font-weight: 650;
+                          border-right: 1px solid var(--line); min-width: 112px; }
+.scroll th[scope="row"] small { color: var(--dim); font-weight: 500; display: block; }
+.scroll .corner { position: sticky; left: 0; z-index: 2; background: var(--card); border-right: 1px solid var(--line);
+                  font-family: var(--mono); font-weight: 500; font-size: 11px; color: var(--dim); }
+.scroll sup { font-size: 10px; margin-left: 2px; }
+.scroll sup a, .scroll td a { color: inherit; text-decoration: none; }
+.scroll td a:hover, .scroll sup a:hover { text-decoration: underline; }
+.scroll td { color: var(--muted); }
+.cmp td { min-width: 120px; }
+.cmp .good { color: var(--green-text); }
+.cmp .bad { color: #d4d4d4; }
+.cmp .mid { color: #fbbf24; }
+.cmp tr.us th, .cmp tr.us td { background: #0f1712; }
+.cmp tr.caveat td { color: var(--muted); font-size: 13px; background: #0f1712; }
+/* The caveat spans the table but reads at the screen's width, held in view while the table scrolls. */
+.cmp tr.caveat td > p { margin: 0; position: sticky; left: 12px; max-width: min(620px, calc(100vw - 92px)); }
+.cmp tr.caveat td b { color: var(--text); }
+.matrix td { white-space: nowrap; font-family: var(--mono); font-size: 12.5px; }
+.matrix .st-ci, .mig-notes .st-ci { color: var(--green-text); }
+.matrix .st-hand, .mig-notes .st-hand { color: #d4d4d4; }
+.matrix .st-issue, .mig-notes .st-issue { color: #fbbf24; }
+.matrix .st-none { color: #555; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.mig-more { margin-top: 14px; }
+.mig-more summary { cursor: pointer; color: var(--muted); font-size: 14px; }
+.mig-more summary:hover { color: var(--text); }
+.mig-notes, .cmp-notes { margin: 14px 0 0; padding-left: 22px; color: var(--dim); font-size: 13px; display: grid; gap: 6px; }
+.mig-notes b { color: var(--muted); font-weight: 600; }
+.mig-notes a, .cmp-notes a { color: var(--text); text-decoration-color: #555; text-underline-offset: 3px; overflow-wrap: anywhere; }
+.mig-notes li, .cmp-notes li { overflow-wrap: anywhere; scroll-margin-top: 72px; }
+.mig-notes li:target, .cmp-notes li:target { color: var(--text); }
+
 /* Closing call and footer */
 .cta { text-align: center; padding: 80px 0 72px; }
 .cta h2 span { display: inline; }
@@ -288,9 +378,14 @@ footer p { margin: 0; }
   .sub { font-size: 19px; }
   section.part { padding-top: 110px; }
   .split { display: grid; grid-template-columns: 0.9fr 1.1fr; gap: 64px; align-items: start; }
-  .split .timeline, .split .cmds, .split .facts { margin-top: 0; }
+  .split .timeline, .split .cmds, .split .facts, .split > .diagram, .split > div > .diagram:first-child { margin-top: 0; }
   .split .facts { grid-template-columns: 1fr; }
   .split > .side { position: sticky; top: 96px; }
+  /* A section whose table needs the page's whole width: the words above it. */
+  .split.stack { grid-template-columns: 1fr; gap: 0; }
+  .split.stack > .side { position: static; max-width: 48em; }
+  .split.stack .cmp-notes { columns: 2; column-gap: 40px; display: block; }
+  .split.stack .cmp-notes li { break-inside: avoid; margin-bottom: 6px; }
   .stat { padding: 36px 32px; }
   .term-body { font-size: 13.5px; }
 }

@@ -370,6 +370,39 @@ play.wisp.me 的页面和它给出的 `install.sh`、`install.ps1`（`build_web.
 - **检查**：A 的 `tests/website/test_home.py`（构建、两种语言的结构和链接、安装命令与 README 一致、路由与
   镜像的不重叠），H 先跑 `tests/website/home.mjs`（Chromium，390 和 1280 像素，两种语言，没有控制台错误，
   不向别的源请求任何东西）。
+- **三块对比**（2026-12-15）：
+  - **结构图**（`#inside`）：手写的内联 SVG，两种语言各一份；标签取自 AGENTS.md 的目录表和
+    54-native-wasm-guest.md（快速通道只在 `vmia.wasm` 里、只在 Node 里跑过、快照还不能在原生宿主恢复）。
+  - **迁移矩阵和迁移图**（`#migrate`）：`build.py` 从 `tests/migrate/MATRIX.json` 生成表（按 guest 架构分三张：
+    x86-64、AArch64、wasm32；快照保留 guest 的架构，跨组的格子不存在）和 SVG 图（CI：绿色实线；手动：灰色实线；
+    已知问题：琥珀色虚线；未做：不画）。`MATRIX.json` 属于测试，不属于网站：每个不是"未做"的格子列出证据
+    （文件、要包含的原文、工作流里的作业），check A 的 `tests/migrate/test_migration_matrix.py` 核对文件存在、
+    原文还在、作业存在且原文在那个作业的块里，"CI"格子必须点名一个工作流或 `check_build.sh`。所以测试改名、
+    移走或删掉时 A 失败，页面不会比测试说得多。`website.yml` 因此也检出 `tests/migrate/`，`MATRIX.json` 改了也部署。
+    "已知问题"的两个格子（macOS 上自己拍、自己恢复）指向 90-known-defects.md 里 GitHub 托管 macOS runner 上
+    `vmia snapshot` 偶尔冻结超时的记录。
+  - **五种方式的性能**（`#speed`）：同一份源码的原生构建、vmia 跑未改的 Linux 程序、vmia 的 wasm32 通道
+    （浏览器）、普通 WebAssembly（WASI，Wasmtime）、vmia 在浏览器里模拟 x86-64，按相对原生的耗时画对数横条。
+    数字只来自 `summary.json` 的 `five_ways`：`{"workload", "machine", "date", "ways": {"native",
+    "vmia-elf", "vmia-wasm32", "wasmtime", "vmia-x86-wasm"}}`，每个值是比值或 null；没有这个对象时用仓库里的
+    `website/five-ways.json`（除原生的 1.0 外全是 null），null 画成"测量中"。产生这些数的是另一个分支
+    （`claude/bench-five-ways`）的工作，进夜间矩阵之前页面上没有任何一个数。
+  - **用它的代价**（`#compare`）：vmia 与 Docker Desktop、WSL 2、VirtualBox、v86、WebVM（CheerpX）、
+    Emscripten/WASI、CRIU 比较六件事，每个不显而易见的格子有脚注，链接到该项目自己的文档（2026-12-15 读过）；
+    文档说不清的写"部分"或"文档未说明"，vmia 自己的代价（不是安全边界、macOS 早期、进程创建慢、浏览器网络
+    经中继）写在同一张表里。外链只许出现在这些脚注里，域名在 `test_home.py` 和 `home.mjs` 的 `SOURCES`。
+  - **以后 CI 能自动填的格子**：现在格子的状态是人按 CI 记录写进 `MATRIX.json` 的，测试只保证证据存在，
+    不保证最近一次通过。能自动化的是 CI 上已经在跑的那些：`across.py` 的六个方向（`windows-stage`、`windows`、
+    `migrate-return` 各打一行结果）、`macos_cross.sh` 的三步（`linux.snap`、`page.snap` 的恢复和 Mac 上自己拍
+    自己恢复，作业摘要里已有 PASS/FAIL）、`ci.yml` `arm64` 的 `tests/linux/aarch64.sh`、检查 V 的
+    `native_wasm_guest.mjs` 和 `run_aarch64.sh`。做法：每个作业把 `{from, to, result, run_id}` 写成工件，
+    main 和 nightly 上的一个作业把它们合进 perf-data 那样的数据分支，`build.py` 像读 `summary.json` 一样读它，
+    给格子加上"最近一次：通过/失败，日期，运行"；失败的格子不自动降级，而是让 A 之外的一个检查报出来，由人改
+    `MATRIX.json`。不能自动的：手动的格子（`tests/matrix/cross_os_migrate.sh`、`wasm_cross_migrate.mjs`，
+    要 Mac 加 QEMU；`suites.yml` 的 `macos` 作业要 `vars.VMIA_MACOS_RUNNER`，现在跳过）。
+  - **没做的方向**（矩阵里的"未做"）：Windows ↔ macOS；macOS Intel → 其他宿主；Linux AArch64、macOS
+    arm64 ↔ WebAssembly 上的 AArch64；iOS（只在模拟器里跑过，没有快照测试）；wasm32 通道 → 原生宿主（要原生
+    `vmia` 里有 WebAssembly 运行时，54-native-wasm-guest.md 第 4 节），以及它在浏览器里的恢复。
 - **没运行过**：`website.yml` 没有在 GitHub Actions 上运行过，只过了 YAML 解析和 actionlint 1.7.12（带
   shellcheck）；`wrangler deploy` 对 `website/wrangler.jsonc` 没有运行过（静态资源加 `run_worker_first` 加
   zone 路由这种组合、`auto-trailing-slash` 对 `/zh` 的重定向，都只照文档写，测试里是一个仿照的

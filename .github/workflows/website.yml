@@ -4,8 +4,8 @@ name: website
 # website/build.py and deployed to Cloudflare as the Worker vmia-home on the apex's routes
 # (website/wrangler.jsonc).
 #
-# - A push to main that changes website/ deploys it at once: a fix to the page's words does not
-#   wait for a release.
+# - A push to main that changes website/ or tests/migrate/MATRIX.json deploys it at once: a fix to
+#   the page's words, or a cell of the migration table, does not wait for a release.
 # - release.yml calls it for each new vX.Y.Z tag once its GitHub Release is published, so that the
 #   version badge follows the release.
 # - A dispatch on main deploys main's website again.
@@ -13,8 +13,8 @@ name: website
 # nightly performance matrix's summary.json from the perf-data branch (unreachable or unusable:
 # the copy in website/perf.json, with a warning).
 #
-# Everything runs on GitHub's hosted runner, with only website/ checked out; the project's runners
-# take no part. The token: the Actions secret WISP_CLOUDFLARE_API_TOKEN (repository or the
+# Everything runs on GitHub's hosted runner, with only website/ and tests/migrate/ (MATRIX.json,
+# the migration table the page draws) checked out; the project's runners take no part. The token: the Actions secret WISP_CLOUDFLARE_API_TOKEN (repository or the
 # environment wisp.me); the account: the Actions variable WISP_R2_ACCOUNT_ID, the account that holds
 # wisp.me (the same as site.yml's).
 on:
@@ -22,6 +22,7 @@ on:
     branches: [main]
     paths:
       - 'website/**'
+      - 'tests/migrate/MATRIX.json'
       - '.github/workflows/website.yml'
   workflow_call:
     inputs:
@@ -67,7 +68,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
-          sparse-checkout: website
+          sparse-checkout: |
+            website
+            tests/migrate
           persist-credentials: false
       - name: The newest published release
         id: release

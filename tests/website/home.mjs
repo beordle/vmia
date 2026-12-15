@@ -4,7 +4,8 @@
 // the page's origin (the content security policy is the Worker's), fit the width with no sideways
 // scrolling, carry the install commands README.md gives, the links the launch depends on, a working
 // language switch, Copy buttons that copy, and a counter that stands still under
-// prefers-reduced-motion. With SHOTS_DIR it also saves full-page screenshots (390x844 at device
+// prefers-reduced-motion; its tables scroll in their own boxes with the first column held, and its
+// three diagrams fit the screen with text no smaller than 9 px. With SHOTS_DIR it also saves full-page screenshots (390x844 at device
 // scale factor 2, and 1440x900) of both languages there.
 //
 //   node tests/website/home.mjs PLAYWRIGHT_DIR SITE_DIR [SHOTS_DIR]
@@ -61,6 +62,8 @@ const origin = `http://127.0.0.1:${server.address().port}`;
 
 // The commands as README.md gives them: the page must say the same.
 const readme = await readFile(path.join(repo, 'README.md'), 'utf8');
+// The comparison's sources (tests/website/test_home.py's SOURCES): each project's own documentation.
+const SOURCES = /^https:\/\/(docs\.docker\.com|learn\.microsoft\.com|www\.virtualbox\.org|cheerpx\.io|emscripten\.org|docs\.wasmtime\.dev|man\.archlinux\.org|github\.com)\//;
 const COMMANDS = ['curl -fsSL https://play.wisp.me/install.sh | sh', 'irm https://play.wisp.me/install.ps1 | iex',
                   'npm install @vmia/runtime'];
 for (const command of COMMANDS) {
@@ -125,6 +128,20 @@ for (const {name, ...options} of VIEWPORTS) {
             secondary: document.querySelector('.hero .btn.secondary')?.getAttribute('href'),
             code: [...document.querySelectorAll('pre code')].map((code) => code.textContent),
             hrefs: [...document.querySelectorAll('a[href]')].map((a) => a.getAttribute('href')),
+            // Links made from the comparison's notes, the only place a link may leave the project's sites.
+            sourced: [...document.querySelectorAll('[id^="cmp-"] a[href]')].map((a) => a.getAttribute('href')),
+            // The tables scroll inside their own box; the page around them must not.
+            scrollers: [...document.querySelectorAll('.scroll')].map((box) => ({
+                overflow: getComputedStyle(box).overflowX, right: box.getBoundingClientRect().right,
+                sticky: getComputedStyle(box.querySelector('tbody th') ?? box).position})),
+            // Each diagram fits the screen and keeps its text readable: at least 9 px on the screen.
+            diagrams: [...document.querySelectorAll('svg.arch, svg.chart, svg.graph')].map((svg) => {
+                const box = svg.getBoundingClientRect();
+                const scale = box.width / svg.viewBox.baseVal.width;
+                const smallest = Math.min(...[...svg.querySelectorAll('text')].map((t) => parseFloat(getComputedStyle(t).fontSize)));
+                return {cls: svg.getAttribute('class'), right: box.right, width: box.width, text: smallest * scale,
+                        titled: !!svg.querySelector('title') && !!svg.querySelector('desc')};
+            }),
             ids: [...document.querySelectorAll('[id]')].map((element) => element.id),
             tick: document.querySelector('[data-tick]')?.textContent,
             badge: document.querySelector('.badge')?.getAttribute('href'),
@@ -147,8 +164,21 @@ for (const {name, ...options} of VIEWPORTS) {
             if (!facts.hrefs.includes(href)) fail(`${label}: no link to ${href}`);
         for (const href of facts.hrefs) {
             if (href.startsWith('#') && !facts.ids.includes(href.slice(1))) fail(`${label}: ${href} names nothing`);
-            else if (!href.startsWith('#') && !href.startsWith('/') && !/^https:\/\/((play\.)?wisp\.me|github\.com)\//.test(href))
-                fail(`${label}: a link off the project's sites: ${href}`);
+            else if (!href.startsWith('#') && !href.startsWith('/') && !/^https:\/\/((play\.)?wisp\.me|github\.com)\//.test(href) &&
+                     !(SOURCES.test(href) && facts.sourced.includes(href)))
+                fail(`${label}: a link off the project's sites, not a comparison's source: ${href}`);
+        }
+        if (facts.scrollers.length < 4) fail(`${label}: ${facts.scrollers.length} scrolling tables, not 4 (three migration groups, the comparison)`);
+        for (const box of facts.scrollers) {
+            if (box.overflow !== 'auto') fail(`${label}: a table's box does not scroll (${box.overflow})`);
+            if (box.right > options.viewport.width + 0.5) fail(`${label}: a table's box ends at ${Math.round(box.right)} px`);
+            if (box.sticky !== 'sticky') fail(`${label}: a table's first column is not held (${box.sticky})`);
+        }
+        if (facts.diagrams.length !== 3) fail(`${label}: ${facts.diagrams.length} diagrams, not 3`);
+        for (const d of facts.diagrams) {
+            if (d.right > options.viewport.width + 0.5) fail(`${label}: diagram ${d.cls} ends at ${Math.round(d.right)} px`);
+            if (d.text < 9) fail(`${label}: diagram ${d.cls}: its smallest text is ${d.text.toFixed(1)} px on the screen`);
+            if (!d.titled) fail(`${label}: diagram ${d.cls} has no title and description`);
         }
         if (!/^https:\/\/github\.com\/beordle\/vmia\/(releases\/tag\/v|blob\/main\/CHANGELOG\.md$)/.test(facts.badge ?? ''))
             fail(`${label}: the badge goes to ${facts.badge}`);

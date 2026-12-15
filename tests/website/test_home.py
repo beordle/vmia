@@ -24,7 +24,11 @@ import build  # noqa: E402
 
 COMMANDS = ['curl -fsSL https://play.wisp.me/install.sh | sh', 'irm https://play.wisp.me/install.ps1 | iex',
             'npm install @vmia/runtime']
-VOID = {'meta', 'link', 'br', 'img', 'input', 'hr', 'source', 'wbr', 'path', 'rect', 'circle'}
+VOID = {'meta', 'link', 'br', 'img', 'input', 'hr', 'source', 'wbr', 'path', 'rect', 'circle', 'line'}
+# The comparison's sources (section "compare"): each project's own documentation. A link off the
+# project's sites goes to one of these, and only from the comparison's notes.
+SOURCES = r'^https://(docs\.docker\.com|learn\.microsoft\.com|www\.virtualbox\.org|cheerpx\.io|emscripten\.org|docs\.wasmtime\.dev|man\.archlinux\.org|github\.com)/'
+OURS = r'^https://((play\.)?wisp\.me|github\.com)/'
 
 
 class Page(html.parser.HTMLParser):
@@ -34,6 +38,8 @@ class Page(html.parser.HTMLParser):
         super().__init__(convert_charrefs=True)
         self.stack, self.errors, self.hrefs, self.ids, self.resources, self.code = [], [], [], [], [], []
         self.lang = None
+        self.sourced = []  # links made inside a comparison note (an element with an id cmp-N)
+        self._ids = []
         self._in_code = 0
         self._text = []
 
@@ -45,6 +51,8 @@ class Page(html.parser.HTMLParser):
             self.ids.append(attrs['id'])
         if tag == 'a' and 'href' in attrs:
             self.hrefs.append(attrs['href'])
+            if any(i and re.match(r'^cmp-\d+$', i) for i in self._ids):
+                self.sourced.append(attrs['href'])
         if tag in ('script', 'img') and 'src' in attrs:
             self.resources.append(attrs['src'])
         if tag == 'link' and attrs.get('rel') in ('stylesheet', 'icon'):
@@ -56,11 +64,13 @@ class Page(html.parser.HTMLParser):
             self._text = []
         if tag not in VOID:
             self.stack.append(tag)
+            self._ids.append(attrs.get('id'))
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
         if tag not in VOID:
             self.stack.pop()
+            self._ids.pop()
 
     def handle_endtag(self, tag):
         if tag in VOID:
@@ -69,6 +79,7 @@ class Page(html.parser.HTMLParser):
             self.errors.append(f'</{tag}> closes <{self.stack[-1] if self.stack else "nothing"}>')
             return
         self.stack.pop()
+        self._ids.pop()
         if tag == 'code':
             self._in_code -= 1
             self.code.append(''.join(self._text))
@@ -150,6 +161,65 @@ class Home(unittest.TestCase):
         self.assertEqual(fields['ROUNDS'], '2–3')
         self.assertEqual(fields['PERF_DATE'], '2027-01-02')
 
+    def test_sections(self):
+        for page in (self.en, self.zh):
+            for section in ('inside', 'how', 'migrate', 'install', 'speed', 'compare', 'what'):
+                self.assertIn(section, page.ids)
+        for name in ('index.html', 'zh/index.html'):
+            text = (self.out / name).read_text(encoding='utf-8')
+            # Every diagram says what it shows to a screen reader.
+            for svg in re.findall(r'<svg class="(?:arch|chart|graph)"[^>]*>.*?</svg>', text, re.S):
+                self.assertRegex(svg, r'<title id="[^"]+">[^<]+</title><desc id="[^"]+">[^<]+</desc>|<title id="[^"]+">[^<]+</title>\s*<desc id="[^"]+">')
+            self.assertEqual(len(re.findall(r'<svg class="(arch|chart|graph)"', text)), 3, name)
+
+    def test_five_ways_stand_in(self):
+        # website/five-ways.json holds no numbers: every way but the native reference is "measuring".
+        stand_in = json.loads((REPO / 'website' / 'five-ways.json').read_text(encoding='utf-8'))
+        self.assertEqual(stand_in['ways']['native'], 1.0)
+        self.assertTrue(all(v is None for k, v in stand_in['ways'].items() if k != 'native'))
+        en = (self.out / 'index.html').read_text(encoding='utf-8')
+        zh = (self.out / 'zh' / 'index.html').read_text(encoding='utf-8')
+        self.assertEqual(en.count('>measuring</text>'), 4)
+        self.assertEqual(zh.count('>测量中</text>'), 4)
+
+    def test_five_ways_from_summary(self):
+        summary = json.loads((REPO / 'website' / 'perf.json').read_text(encoding='utf-8'))
+        summary['five_ways'] = {'workload': 'zstd -d', 'machine': 'AMD EPYC 9754', 'date': '2027-01-02T00:00:00Z',
+                                'ways': {'native': 1.0, 'vmia-elf': 1.3, 'vmia-wasm32': 1.6, 'wasmtime': 1.5,
+                                         'vmia-x86-wasm': 14.0}}
+        fields = build.five_ways_fields(summary)
+        self.assertNotIn('measuring', fields['en']['FIVE_WAYS'])
+        for text in ('1.3×', '1.6×', '1.5×', '14×', '100×'):
+            self.assertIn(text, fields['en']['FIVE_WAYS'])
+        self.assertIn('zstd -d on AMD EPYC 9754, 2027-01-02', fields['en']['FIVE_WAYS_ABOUT'])
+        summary['five_ways']['ways']['wasmtime'] = None
+        self.assertEqual(build.five_ways_fields(summary)['en']['FIVE_WAYS'].count('>measuring<'), 1)
+        for bad in ({'native': 1.0}, {**summary['five_ways']['ways'], 'wasmtime': -2}):
+            summary['five_ways']['ways'] = bad
+            with self.assertRaises(ValueError):
+                build.five_ways_fields(summary)
+
+    def test_migration_from_matrix(self):
+        matrix = json.loads(build.MATRIX.read_text(encoding='utf-8'))
+        drawn = [c for c in matrix['cells'] if c['status'] != 'none']
+        between = [c for c in drawn if c['from'] != c['to']]
+        en = (self.out / 'index.html').read_text(encoding='utf-8')
+        # One arrow per cell between two hosts, one ring per cell of a host with itself, one note each.
+        self.assertEqual(len(re.findall(r'<line class="e e-\w+" [^>]*marker-end=', en)), len(between))
+        self.assertEqual(len(re.findall(r'<circle class="ring e-\w+"', en)), len(drawn) - len(between))
+        self.assertEqual(len(re.findall(r'<li id="mig-\d+">', en)), len(drawn))
+        for status in ('ci', 'hand', 'issue'):
+            self.assertEqual(en.count(f'<td class="st-{status}">'), sum(c['status'] == status for c in drawn))
+        cells = sum(len(g['hosts']) ** 2 for g in matrix['groups'])
+        self.assertEqual(len(re.findall(r'<td class="st-', en)), cells)
+        # A matrix whose cell names a status the page does not draw fails the build.
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = dict(matrix, groups=matrix['groups'] + [{'id': 'riscv', 'en': 'x', 'zh': 'x', 'hosts': ['wasm32']}])
+            path = pathlib.Path(tmp) / 'm.json'
+            path.write_text(json.dumps(broken))
+            with self.assertRaises((ValueError, KeyError)):
+                build.build(pathlib.Path(tmp) / 'site', '', matrix_path=path)
+
     def test_commands_match_readme(self):
         readmes = [(REPO / name).read_text(encoding='utf-8') for name in ('README.md', 'README.zh-CN.md')]
         for command in COMMANDS:
@@ -175,8 +245,9 @@ class Home(unittest.TestCase):
             for href in page.hrefs:
                 if href.startswith('#'):
                     self.assertIn(href[1:], page.ids)
-                elif not href.startswith('/'):
-                    self.assertRegex(href, r'^https://((play\.)?wisp\.me|github\.com)/')
+                elif not href.startswith('/') and not re.match(OURS, href):
+                    self.assertRegex(href, SOURCES)
+                    self.assertIn(href, page.sourced, f'{href}: a source is linked from a comparison note only')
             for resource in page.resources:
                 self.assertTrue(resource.startswith('/site/'), resource)
                 self.assertTrue((self.out / resource.lstrip('/')).is_file(), resource)

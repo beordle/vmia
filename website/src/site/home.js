@@ -1,7 +1,19 @@
-// The wisp.me homepage's only script (website/README.md): the Copy buttons, and the terminal
-// card's counter, which stands still for those who ask for less motion. The page reads the same
-// without it.
+// The wisp.me homepage's only script (website/README.md): the Copy buttons, the terminal card's
+// counter, which stands still for those who ask for less motion, and the migration table's notes,
+// opened when a cell's note is followed. The page reads the same without it.
 'use strict';
+
+// A link to a note in a closed <details> opens it first, so that the browser can scroll to it.
+function openNote() {
+  const note = location.hash.startsWith('#mig-') && document.getElementById(location.hash.slice(1));
+  const details = note && note.closest('details');
+  if (details && !details.open) {
+    details.open = true;
+    note.scrollIntoView();
+  }
+}
+window.addEventListener('hashchange', openNote);
+openNote();
 
 document.addEventListener('click', async (event) => {
   const button = event.target.closest('button[data-copy]');
