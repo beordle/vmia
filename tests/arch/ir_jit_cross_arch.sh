@@ -906,10 +906,106 @@ int main(int argc, char **argv) {
         return 5;
     }
 
+    // 4. 500-block randomized IR differential fuzzer (all i8/i16/i32/i64 ops + boundary operands)
+    {
+        static const uint64_t edges[] = {
+            0, 1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 0x7f, 0x80, 0xff,
+            0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000u, 0xffffffffu,
+            UINT64_C(0x100000000), UINT64_C(0x7fffffffffffffff),
+            UINT64_C(0x8000000000000000), UINT64_C(0xffffffffffffffff),
+        };
+        static const IrType tys[4] = {IR_I8, IR_I16, IR_I32, IR_I64};
+        static const IrOpcode binops[] = {
+            IR_ADD, IR_SUB, IR_MUL, IR_AND, IR_OR, IR_XOR, IR_ANDN,
+            IR_SHL, IR_SHR, IR_SAR, IR_ROL, IR_ROR, IR_UDIV, IR_UREM, IR_SDIV, IR_SREM,
+        };
+        static const IrOpcode unops[] = {IR_NOT, IR_NEG, IR_CLZ, IR_CTZ, IR_POPCNT};
+        static const IrOpcode cmpops[] = {IR_EQ, IR_NE, IR_LTU, IR_LEU, IR_LTS, IR_LES};
+        typedef struct { uint64_t pc; uint64_t r[16]; uint8_t scratch[64]; } FuzzState;
+        static const IrGuest fguest = {
+            .name = "fuzz", .state_size = sizeof(FuzzState),
+            .pc_offset = (uint32_t)offsetof(FuzzState, pc),
+            .scratch_offset = (uint32_t)offsetof(FuzzState, scratch),
+            .scratch_size = 64,
+        };
+        uint64_t rng = UINT64_C(0x123456789abcdef1);
+        uint8_t *fcode = alloc_exec(262144);
+        if (!fcode) return 6;
+        uint8_t rmem[4096], jmem[4096];
+        IrInterp finp; ir_interp_init(&finp);
+        IrBlock fb; ir_block_init(&fb, &fguest);
+        for (int iter = 0; iter < 500; ++iter) {
+            ir_block_reset(&fb, 0x1000);
+            FuzzState rst = {0}, jst = {0};
+            rst.pc = 0x1000;
+            for (int k = 0; k < 16; ++k) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                rst.r[k] = (rng & 3u) ? edges[rng % (sizeof(edges) / sizeof(edges[0]))] : rng;
+            }
+            for (int k = 0; k < 4096; ++k) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                rmem[k] = (uint8_t)rng;
+            }
+            jst = rst; memcpy(jmem, rmem, sizeof(rmem));
+            uint64_t fpc = 0x1000;
+            for (int s = 0; s < 16; ++s) {
+                ir_begin_insn(&fb, fpc); fpc += 4;
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                IrType ty = tys[rng & 3u];
+                uint32_t ra = (uint32_t)(offsetof(FuzzState, r) + 8u * ((rng >> 4) & 15u));
+                uint32_t rb = (uint32_t)(offsetof(FuzzState, r) + 8u * ((rng >> 8) & 15u));
+                uint32_t rc = (uint32_t)(offsetof(FuzzState, r) + 8u * ((rng >> 12) & 15u));
+                IrValue va = ir_get(&fb, ty, ra), vb = ir_get(&fb, ty, rb), vc = ir_get(&fb, ty, rc);
+                IrValue res = IR_NONE;
+                unsigned kind = (unsigned)((rng >> 16) % 8u);
+                if (kind == 0) res = ir_bin(&fb, binops[(rng >> 24) % (sizeof(binops)/sizeof(binops[0]))], va, vb);
+                else if (kind == 1) res = ir_un(&fb, unops[(rng >> 24) % (sizeof(unops)/sizeof(unops[0]))], va);
+                else if (kind == 2) { res = ir_cmp(&fb, cmpops[(rng >> 24) % (sizeof(cmpops)/sizeof(cmpops[0]))], va, vb); ty = IR_I32; }
+                else if (kind == 3) res = ir_select(&fb, ir_get(&fb, IR_I32, rc), va, vb);
+                else if (kind == 4) {
+                    IrType dst = tys[(rng >> 24) & 3u];
+                    if (ir_type_bytes(dst) > ir_type_bytes(ty)) { res = ir_conv(&fb, (rng & (1u << 28)) ? IR_SEXT : IR_ZEXT, dst, va); ty = dst; }
+                    else if (ir_type_bytes(dst) < ir_type_bytes(ty)) { res = ir_conv(&fb, IR_TRUNC, dst, va); ty = dst; }
+                    else res = ir_bin(&fb, IR_XOR, va, vb);
+                } else if (kind == 5) {
+                    if (ty == IR_I8) { res = ir_un(&fb, IR_PARITY8, va); ty = IR_I32; }
+                    else if (ty == IR_I64 && (rng & (1u << 24))) res = ir_bin(&fb, (rng & (1u << 25)) ? IR_UMULH : IR_SMULH, va, vb);
+                    else res = ir_un(&fb, IR_BSWAP, va);
+                } else if (kind == 6) {
+                    IrValue addr = ir_const(&fb, IR_I64, (rng >> 24) % 3900u);
+                    ir_store(&fb, addr, va, 0);
+                    ir_begin_insn(&fb, fpc); fpc += 4;
+                    res = ir_load(&fb, ty, addr, 0);
+                } else res = ir_bin(&fb, IR_ADD, va, vc);
+                ir_put(&fb, (uint32_t)(offsetof(FuzzState, r) + 8u * (unsigned)s),
+                       ty == IR_I64 ? res : ir_conv(&fb, IR_ZEXT, IR_I64, res));
+            }
+            ir_term_jump(&fb, 0x2000);
+            IrMemory rir = {.ctx = rmem, .delta = (uintptr_t)rmem, .limit = 4096, .read = mem_read, .write = mem_write};
+            IrMemory jir = {.ctx = jmem, .delta = (uintptr_t)jmem, .limit = 4096, .read = mem_read, .write = mem_write};
+            IrExit rex = {0}, jex = {0};
+            if (ir_interp_run(&finp, &fb, &rst, &rir, &rex) != 0) return 7;
+            size_t emitted = 0;
+            host_begin_write(fcode, 262144, NULL);
+            int erc = host_ir_emit(&fb, fcode, 262144, &emitted);
+            host_end_write(fcode, erc == 0 ? emitted : 0, NULL);
+            if (erc != 0) return 8;
+            uint64_t *vals = (uint64_t *)calloc((size_t)fb.nops * 2u, sizeof(uint64_t));
+            ((IrJitBlockFn)(uintptr_t)fcode)(&jst, &jir, &jex, vals);
+            free(vals);
+            if (memcmp(&rst, &jst, sizeof(rst)) != 0 || memcmp(rmem, jmem, sizeof(rmem)) != 0 ||
+                rex.kind != jex.kind || rex.pc != jex.pc) {
+                fprintf(stderr, "%s: 500-block IR fuzzer diverged at iter %d\n", label, iter);
+                return 9;
+            }
+        }
+        ir_block_destroy(&fb); ir_interp_destroy(&finp); munmap(fcode, 262144);
+    }
+
     double elapsed = now_ms() - t0;
     size_t n = strlen(msg2);
     while (n > 0 && (msg2[n - 1] == '\n' || msg2[n - 1] == '\r')) msg2[--n] = '\0';
-    printf("  %s | %s | lockstep(-O0=%llu blk, -O2=%llu blk) 100%% MATCH | jit=%llu/%llu fallback=%llu/%llu | SMC+fault=ok | flushes=%llu | %.1fms\n",
+    printf("  %s | %s | lockstep(-O0=%llu blk, -O2=%llu blk) + 500-blk IR fuzz 100%% MATCH | jit=%llu/%llu fallback=%llu/%llu | SMC+fault=ok | flushes=%llu | %.1fms\n",
            label, msg2, (unsigned long long)b0, (unsigned long long)b2,
            (unsigned long long)st0.jit_compiled, (unsigned long long)st2.jit_compiled,
            (unsigned long long)st0.interp_fallbacks, (unsigned long long)st2.interp_fallbacks,
