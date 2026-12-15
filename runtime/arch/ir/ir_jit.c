@@ -54,7 +54,7 @@ int ir_jit_init(IrJit *jit, IrJitEmitFn emit, uint8_t *code_buf, size_t code_cap
                 const IrJitExecOps *exec_ops, unsigned slot_bits) {
     if (!jit) return -1;
     memset(jit, 0, sizeof(*jit));
-    if (!emit || !code_buf || code_cap < IR_JIT_MIN_EMIT_ROOM) return -1;
+    if (!emit || !code_buf || ((uintptr_t)code_buf & 15u) != 0 || code_cap < IR_JIT_MIN_EMIT_ROOM) return -1;
 
     if (slot_bits == 0) slot_bits = 10;
     if (slot_bits < 4) slot_bits = 4;
@@ -117,6 +117,7 @@ static int ensure_values(IrJit *jit, uint32_t nops) {
 }
 
 static int snapshot_guest_code(const IrCacheHost *host, IrJitSlot *s) {
+    if (s->block.nranges > IR_BLOCK_RANGES) return -1;
     size_t total = 0;
     for (uint32_t i = 0; i < s->block.nranges; ++i) {
         if (s->block.ranges[i].len > SIZE_MAX - total) return -1;
@@ -147,6 +148,11 @@ static int snapshot_guest_code(const IrCacheHost *host, IrJitSlot *s) {
 }
 
 static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
+    // Never treat a 0-byte (unmapped fetch-fault) block or foreign guest layout as a cache hit.
+    if (s->block.guest != host->guest || s->orig_len == 0 || s->block.nranges == 0 ||
+        s->block.nranges > IR_BLOCK_RANGES) {
+        return 0;
+    }
     uint64_t cur_gen = host->generation ? atomic_load_explicit(host->generation, memory_order_acquire) : 0;
     if (host->generation && !s->writable && s->owner == host->owner && s->gen == cur_gen) {
         return 1;
@@ -189,6 +195,8 @@ static int slot_code_matches(const IrCacheHost *host, IrJitSlot *s) {
 }
 
 static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint64_t pc) {
+    // Sample mapping generation BEFORE lifting so any concurrent mmap/munmap invalidates this slot.
+    uint64_t start_gen = host->generation ? atomic_load_explicit(host->generation, memory_order_acquire) : 0;
     if (!s->block.guest) {
         ir_block_init(&s->block, host->guest);
     } else {
@@ -204,7 +212,7 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
         return -1;
     }
     s->pc = pc;
-    s->gen = host->generation ? atomic_load_explicit(host->generation, memory_order_acquire) : 0;
+    s->gen = start_gen;
     s->owner = host->owner;
 
     // Try native JIT compilation (with 1 automatic arena flush if the buffer is nearly full).
@@ -307,7 +315,10 @@ static IrJitSlot *lookup_or_compile(IrJit *jit, const IrCacheHost *host, uint64_
 }
 
 int ir_jit_step(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory *mem, IrExit *exit) {
-    if (!jit || !host || !host->guest || !host->lift || !host->read_code || !state || !mem || !exit) return -1;
+    if (!jit || !jit->slots || !jit->emit || !host || !host->guest || !host->lift || !host->read_code || !state ||
+        !mem || !exit) {
+        return -1;
+    }
 
     uint64_t pc = 0;
     memcpy(&pc, (const uint8_t *)state + host->guest->pc_offset, sizeof(pc));
@@ -332,7 +343,7 @@ int ir_jit_step(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory
 
 int ir_jit_run(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory *mem,
                uint64_t max_blocks, uint64_t *blocks_ran, IrExit *exit) {
-    if (!jit || !host || !state || !mem || !exit) return -1;
+    if (!jit || !jit->slots || !jit->emit || !host || !state || !mem || !exit) return -1;
     uint64_t ran = 0;
     memset(exit, 0, sizeof(*exit));
     while (max_blocks == 0 || ran < max_blocks) {

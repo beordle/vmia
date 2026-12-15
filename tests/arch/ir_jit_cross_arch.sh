@@ -718,6 +718,16 @@ static int test_smc_and_fault(void) {
 #endif
 
     ir_jit_destroy(&jit);
+    // Audit regressions: unaligned code_buf must be rejected; destroyed IrJit must safely fail step/run
+    if (rc == 0) {
+        IrJit bad_jit;
+        if (ir_jit_init(&bad_jit, host_ir_emit, arena + 1, 65535, &eops, 6) == 0) {
+            ir_jit_destroy(&bad_jit);
+            rc = -5;
+        }
+        IrExit dummy_ex = {0};
+        if (ir_jit_step(&jit, &host, &st, &mem, &dummy_ex) == 0) rc = -6;
+    }
     munmap(arena, 65536);
     free(img.mem);
     return rc;
