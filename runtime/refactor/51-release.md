@@ -278,8 +278,8 @@ nightly：publish-nightly (ubuntu-latest, contents: write, --prerelease --latest
 
 现在：`publish-wisp` 在 GitHub 托管的 `ubuntu-latest` 上运行（自带 AWS CLI 2，作业先打印它的版本；
 `--if-none-match` 要 2.22 以后），只检出 `publish.sh`，R2 密钥只给这个作业；条件只剩 `VMIA_WISP_MIRROR ==
-'true'` 和版本标签。密钥和变量的名字不变：变量 `WISP_R2_ACCOUNT_ID`，secret `WISP_R2_ACCESS_KEY_ID`、
-`WISP_R2_SECRET_ACCESS_KEY`（`RELEASE_SUPPORT.md`）。镜像只收版本标签（`publish.sh` 拒绝不以 `v` 和数字
+'true'` 和版本标签。密钥和变量的名字不变：变量 `R2_ACCOUNT_ID`，secret `R2_ACCESS_KEY_ID`、
+`R2_SECRET_ACCESS_KEY`（`RELEASE_SUPPORT.md`）。镜像只收版本标签（`publish.sh` 拒绝不以 `v` 和数字
 开头的），nightly 不上镜像。
 
 镜像可靠不可靠，安装脚本都对：镜像没有、只有一部分、或不可达，都从 GitHub Release 取，按那里的清单校验
@@ -327,9 +327,9 @@ play.wisp.me 的页面和它给出的 `install.sh`、`install.ps1`（`build_web.
   也不是 prerelease 的 Release；没有凭据时说缺什么并失败；只检出标签的 `runtime/embed/web/cloudflare` 和
   `runtime/embed/wisp`，`deploy.sh WEB play.wisp.me snap.wisp.me`；最后从 `https://play.wisp.me/` 读回两个
   安装脚本，与构建的逐字节比较（等新 Worker 生效，最多约两分钟）。
-- 凭据：新的 Actions secret `WISP_CLOUDFLARE_API_TOKEN`（Cloudflare API token：Workers 脚本、R2、wisp.me
+- 凭据：新的 Actions secret `CLOUDFLARE_API_TOKEN`（Cloudflare API token：Workers 脚本、R2、wisp.me
   的 Workers 路由和自定义域名，即 wrangler 部署 `wrangler.jsonc` 要的权限），放在仓库或环境 `play.wisp.me`
-  里；账户 ID 用已有的变量 `WISP_R2_ACCOUNT_ID`（镜像和页面在同一个 Cloudflare 账户上）。以前没有任何工作流
+  里；账户 ID 用已有的变量 `R2_ACCOUNT_ID`（镜像和页面在同一个 Cloudflare 账户上）。以前没有任何工作流
   用 Cloudflare 的 API token，这个名字是新的，要所有者建。
 - Wisp 中继（`runtime/embed/wisp/cloudflare/deploy.sh`）和下载镜像的 Worker
   （`downloads/wrangler.jsonc`）不在其中，仍由所有者手动部署：它们不随版本变。
@@ -348,23 +348,25 @@ play.wisp.me 的页面和它给出的 `install.sh`、`install.ps1`（`build_web.
   取不到时用仓库里的副本 `website/perf.json`（2026-12-14 那一轮，每台机器 1 轮）。
 - **服务**：Worker `vmia-home`（`website/worker.mjs`、`website/wrangler.jsonc`），文件是它的静态资源
   （`ASSETS`，`html_handling: auto-trailing-slash`），Worker 先运行，给每个响应加内容安全策略
-  （`default-src 'none'`，只许本站的脚本、样式和图片）、`X-Frame-Options: DENY` 和 `no-cache`。路由只有
-  `wisp.me/`、`wisp.me/zh`、`wisp.me/zh/*`、`wisp.me/site/*`；`wisp.me/downloads*` 仍是镜像的 Worker，
-  它的 `wrangler.jsonc` 去掉了 `wisp.me/` 这条路由和转发源站的代码。其他路径照旧到 zone 的源站。
+  （`default-src 'none'`，只许本站的脚本、样式和图片）、`X-Frame-Options: DENY` 和 `no-cache`。它是 wisp.me 的
+  自定义域（custom domain），答 wisp.me 的每个路径（没有的页是它的 404）；`wisp.me/downloads`、
+  `wisp.me/downloads/*` 是镜像 Worker 的路由，路由先于自定义域匹配，所以仍归镜像。镜像的
+  `wrangler.jsonc` 去掉了 `wisp.me/` 这条路由和转发源站的代码。自定义域原属旧的演示 Worker
+  `vmia-xp-desktop`（已下线）；第一次部署时把它改指 `vmia-home`（Workers 自定义域的 API，DNS 记录不变）。
 - **部署**：`.github/workflows/website.yml`，只在 GitHub 托管的 `ubuntu-latest` 上，同一时间一个
   （`concurrency: wisp-home`，不取消进行中的）：main 上改了 `website/**` 的每次 push（改字不等发版）；
   `release.yml` 的 `website` 作业在 `publish-github` 之后调用它（徽章跟上新版本）；main 上的手动运行。
   三种都检出 main 的 `website/`（稀疏检出，不持久化凭据），读最新版本和 `summary.json`，构建，
   `npx wrangler@4 deploy`，再从 `https://wisp.me/` 和 `/zh/` 读回，与构建的逐字节（SHA-256）比较，最多约
-  两分钟。凭据和 `site.yml` 相同：secret `WISP_CLOUDFLARE_API_TOKEN`（仓库或环境 `wisp.me`）、变量
-  `WISP_R2_ACCOUNT_ID`。token 要有 wisp.me zone 的 Workers 路由权限和 Workers 脚本（含静态资源）的权限。
+  两分钟。凭据和 `site.yml` 相同：secret `CLOUDFLARE_API_TOKEN`（仓库或环境 `wisp.me`）、变量
+  `R2_ACCOUNT_ID`。token 要有 wisp.me zone 的 Workers 路由权限和 Workers 脚本（含静态资源）的权限。
 - **所有者要先做一次的事**（仓库这边做不了，未运行过）：
   1. 从含这次改动的 main 手动部署一次镜像的 Worker（`cd runtime/embed/web/cloudflare/downloads && npx
      wrangler@4 deploy`），让它放开 `wisp.me/` 这条路由；否则 `vmia-home` 的部署会因为路由已属于另一个
      Worker 而失败。
   2. 决定旧的 XP 演示去哪里。部署之后它在 `/` 上看不到了（它的其他路径仍会到源站）。要保留它，就把它放到
      别的主机名（例如一个子域）上；仓库里没有它，这里不替它决定，也不删它。
-  3. 确认 `WISP_CLOUDFLARE_API_TOKEN` 的权限够上面的部署；需要时建 GitHub 环境 `wisp.me`（第一次运行会
+  3. 确认 `CLOUDFLARE_API_TOKEN` 的权限够上面的部署；需要时建 GitHub 环境 `wisp.me`（第一次运行会
      自动建一个没有保护规则的）。
   4. 在 main 上手动运行一次 `website.yml`（或等下一次改 `website/` 的合并），看读回一步通过。
 - **检查**：A 的 `tests/website/test_home.py`（构建、两种语言的结构和链接、安装命令与 README 一致、路由与
