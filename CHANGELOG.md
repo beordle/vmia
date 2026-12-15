@@ -40,6 +40,13 @@ The first public development line. Everything below is new to users of this repo
 - A nightly prerelease of `main` under the tag `nightly`, built only from a commit whose suites
   passed: `install.sh --version nightly`, `install.ps1 -Version nightly`. Default installs never
   get it.
+- A homepage at <https://wisp.me/> (and <https://wisp.me/zh/> in Chinese): what vmia is, the
+  install commands, performance numbers from the nightly matrix and what it is not; it replaces
+  the unrelated demo that was there. Deployed on each change to `website/` and each release.
+  It also draws how vmia is built, where a snapshot has been resumed (from
+  `tests/migrate/MATRIX.json`, the tests' own record, so each cell names the test that shows it),
+  a five-way performance comparison (bars say "measuring" until the nightly matrix has the
+  numbers) and what other ways of running Linux programs ask of you, with a source for each claim.
 
 ### Changed
 
@@ -47,6 +54,12 @@ The first public development line. Everything below is new to users of this repo
   version as the archives, no longer from `main`.
 - The macOS archive's `vmia` is universal: AArch64 guests natively on Apple Silicon, x86-64 guests
   (and the browser page's snapshots) under Rosetta, and natively on an Intel Mac.
+- A sparse file in tmpfs (`truncate -s 1T /dev/shm/f`, or a write far past the end) costs the
+  pages written, no longer its whole size in host memory: on Linux, macOS and Windows (where a
+  write far past the end commits only the pages written; a mapped file still commits its size),
+  and in WebAssembly as far as its object reaches; reading it, saving it in a snapshot and
+  `SEEK_DATA`/`SEEK_HOLE` find its holes; a damaged snapshot that names such a file, or a run of
+  bytes it does not hold, is restored or refused at once.
 
 ### Known limitations
 

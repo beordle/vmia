@@ -243,6 +243,47 @@ built from nothing (it restores none): a pull request's run, a fork's included, 
 cannot put objects into a cache that main's runs use, and a cache is one build, never an
 accumulation of every commit's. A job that finds no cache builds from nothing, as before.
 
+### 6.7 The Linux suite in three shards, and letters that may not skip
+
+`suites.yml`'s `linux` job ran `vmia:ci-linux` on one runner. Each runner's service has six CPUs
+(`CPUQuota=600%`), and the suite's tasks (K, J, F, the quick letters, the unit tests, Node's
+wasm) shared them. A passing run took 23 minutes (#49: K 19 min, check-linux-quick 18.5 min, J
+16 min, all at once), and a pull request waited that long behind it. The AMD machine has three
+runners for this repository since 2026-12-15 (`vmia-main-seoul-linux-x64`,
+`vmia-seoul-linux-x64`, `vmia-seoul-linux-x64-3`): each is its own user and home, behind the same
+job-start hook, the same isolation and the same limits, and none sees another's home.
+
+- The job is a matrix of three shards, one moon task each (`moon.yml`):
+  - `ci-linux-1`: K, F and the core unit tests (clang, ASan, TSan);
+  - `ci-linux-2`: J, and V, X and H (`check-linux-quick-wasm`);
+  - `ci-linux-3`: the other quick letters (`check-linux-quick-rest`: A B G C D E W L R), `check-quick` and Node's wasm.
+
+  Together they are `vmia:ci-linux`, which still runs everything on one machine. A run with
+  `letters` runs them in the first shard alone. Logs and flaky records are per shard
+  (`logs-linux-N`, `flaky-linux-N`, `flaky-history-v1-N-*`).
+- **`check_build.sh --require LETTERS`**: a required letter that would skip fails instead. The
+  suites require every letter they run (`CHECK_REQUIRE`), since the project's runners have the
+  tools. Two of the three runners had no Playwright: H said "skipped (no Playwright)" and the gate
+  passed (#49's run) without a browser page tried. Both now have Playwright 1.66 and its Chromium,
+  the same as the first.
+- **H fails at once when the page's worker does not start.** `worker.mjs` loads its modules by
+  `import()` and says `fatal` when one fails; it says `started` once they are in, and what the
+  page sent meanwhile waits for the handler. `page.mjs` takes `fatal`, or an error event before
+  `started`, as the worker's failure to start: it says so and sets `globalThis.vmiaWorkerFailed`.
+  An error event after `started` is one exception of a session that goes on: WebKit raises one when
+  a saved link opens, and the session recovers. Every wait in `tests/web/page.mjs` fails on that
+  global at once, and the waits' own timeouts are unchanged.
+  - A broken page cost about 28 minutes of waits (five prompts of 180 s, five desktops of 120 s:
+    main after #36).
+  - A worker made to import a missing module now fails H in 46 s in all three browsers. Each case
+    names the missing file. Before, it took 1621 s.
+  - Firefox fires no error at a Worker whose static import fails, so its users were told "Starting
+    Linux in this tab…" for ever. They are now told what failed.
+
+Not measured yet: the shards' times. They are balanced from #49's per-task times taken under
+shared CPUs, and the first run will tell. The two halves of check-linux-quick each build the Linux
+worker; the shared cache of objects (`tools/objects.sh`) is per runner.
+
 ### 6.6 Not done, not verified
 
 - No hosted run of the jobs that share letters yet (section 6.1): their times are sums of one run's

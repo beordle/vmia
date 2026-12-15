@@ -154,6 +154,13 @@ generate code), decided at run time (`host/darwin/host_abilities.h`), not `#if T
 All runtime code lives under `runtime/` (the historical compatibility tree was archived at the
 `legacy-archive` git tag).
 
+The project's homepage, https://wisp.me/ and /zh/, is `website/` at the top of the repository, not
+under `runtime/`: plain HTML and CSS built by `website/build.py`, served by its own Worker and
+deployed by `.github/workflows/website.yml` on each change to `website/` and each release
+(`website/README.md`; `runtime/refactor/51-release.md`, section 4.3). It holds no runtime code, so
+`sources.txt` and `tools/check_layout.sh` do not cover it; checks A (`tests/website/test_home.py`)
+and H (`tests/website/home.mjs`) do.
+
 ## Layout of `runtime/`
 
 | Directory | Owns | May not |

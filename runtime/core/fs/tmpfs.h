@@ -97,6 +97,8 @@ typedef struct {
     uint8_t ashmem;          // ashmem protection mask, plus bit 3 when this node is ashmem
     uint8_t shm_allocated;   // a Darwin shared memory object has been sized, even if its size is zero
     uint8_t sysv;            // a System V shared memory segment's (a memfd too; its label "SYSV%08x")
+    uint8_t mapped;          // it has been mapped: its object holds what it grows by (tmpfs.c, resize)
+    uint8_t holes;           // its object may not hold some page below its size: ask the host (tmpfs.c, run_at)
     KernelObjectId mapping;  // a memfd's shared memory object
     uint64_t ino;            // unique in the store, never reused
     int64_t next_cookie;     // a directory's next getdents position
@@ -104,7 +106,10 @@ typedef struct {
     uint64_t size;           // a regular file's length, a symbolic link's target's
     uint64_t object;         // the key of its memory object, 0 while it has none
     uint64_t capacity;       // what the object can hold (host_memory_capacity)
-    uint64_t allocated;      // what the object holds, at least `size`
+    // What its object holds is a set of pages the host keeps (host_memory_extent), not a number
+    // here: these two only bound it and count it.
+    uint64_t reach;          // what tmpfs grew the object over: it holds nothing past its last page
+    uint64_t charged;        // the bytes its mount counts for it (statfs, size=): the pages tmpfs held
 } KernelTmpNodeRecord;
 
 // A name in a directory (Linux's dentry). Free when `dir` is 0.

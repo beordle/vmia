@@ -1,0 +1,13 @@
+{
+  "about": "Stand-in for the five-way comparison (website/README.md): the same source program run five ways, as time relative to its native build. Every ratio is null until the nightly matrix's summary.json carries a 'five_ways' object of this shape (branch claude/bench-five-ways); website/build.py then reads that instead, and the page shows 'measuring' for every way that is still null. Numbers are never written here by hand.",
+  "workload": null,
+  "machine": null,
+  "date": null,
+  "ways": {
+    "native": 1.0,
+    "vmia-elf": null,
+    "vmia-wasm32": null,
+    "wasmtime": null,
+    "vmia-x86-wasm": null
+  }
+}

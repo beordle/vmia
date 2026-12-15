@@ -18,13 +18,35 @@
 // `?aot=off` runs everything in the interpreter (`--debug aot=off`), to compare; `?preload=off` takes
 // the images but compiles a module only when a block of it is about to run (vmia.mjs, aot), not all
 // of them before the shell starts; `?translate=off` starts no translator.
-import {Vmia, AotTier2Scheduler, compileRuntime, connectPostCopyWs, WispNetwork} from './sdk.mjs';
-import {AotStore} from './store.mjs';
-import {WebGL2Gl} from './gl.mjs';
-import {WebGPUGl} from './webgpu_gl.mjs';
-import {WebGPUVk} from './webgpu_vk.mjs';
-import {Desktop} from './desktop.mjs';
-import {createScreen, SCREENS} from './screen.mjs';
+//
+// The modules come by import(), not by static imports: a module that cannot load (a file the site
+// lacks, a syntax error) is then told to the page ('fatal'), which a static import's failure is not
+// in every browser (Firefox fires no error at the Worker, and the page would say it was starting for
+// ever). What the page sends meanwhile waits in `beforeLoaded` and is handled once the handler is there.
+const beforeLoaded = [];
+onmessage = ({data}) => beforeLoaded.push(data);
+const [
+  {Vmia, AotTier2Scheduler, compileRuntime, connectPostCopyWs, WispNetwork},
+  {AotStore},
+  {WebGL2Gl},
+  {WebGPUGl},
+  {WebGPUVk},
+  {Desktop},
+  {createScreen, SCREENS},
+] = await Promise.all([
+  import('./sdk.mjs'),
+  import('./store.mjs'),
+  import('./gl.mjs'),
+  import('./webgpu_gl.mjs'),
+  import('./webgpu_vk.mjs'),
+  import('./desktop.mjs'),
+  import('./screen.mjs'),
+]).catch(error => {
+  postMessage({type: 'fatal', text: `the worker failed to start: ${error.message}`});
+  throw error;
+});
+// From here an error the worker throws is not its failure to start (page.mjs, workerFailed).
+postMessage({type: 'started'});
 
 const TRANSLATE_EVERY_MS = 1000; // how often the interpreter's new blocks go to the translator
 // How long the translator worker stays without a request before it ends. A wasm memory never
@@ -579,6 +601,7 @@ onmessage = async ({data}) => {
     postMessage({type: 'error', text: `vmia: ${error.message}`, load: Boolean(data.load)});
   }
 };
+for (const data of beforeLoaded.splice(0)) onmessage({data});
 
 // Pure async HTTP 206 Range reader requiring no SharedArrayBuffer / COOP-COEP (fallback for
 // ?restore= and SNAPSHOT_BASE_REF incremental bases in non-isolated browser contexts).

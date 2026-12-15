@@ -139,49 +139,18 @@ echo "[4/5] Filtering pure-C upstream musl objects into libvmia_musl_pure.a..."
 mkdir -p "$WORK/musl_objs"
 (cd "$WORK/musl_objs" && "$ZIG_BIN" ar x "$LIBC_WASI")
 
-# Use llvm-nm via zig? Zig doesn't expose llvm-nm directly, so prefer host nm / llvm-nm.
-NM_BIN=""
-for cand in nm llvm-nm; do
-    if command -v "$cand" >/dev/null 2>&1; then
-        NM_BIN=$(command -v "$cand")
-        break
-    fi
-done
-if [ -z "$NM_BIN" ]; then
-    echo "error: nm or llvm-nm is required to filter musl objects" >&2
-    exit 1
-fi
-
-"$NM_BIN" -g --defined-only "$WORK/vmia_libc.o" 2>/dev/null \
-    | awk '{print $NF}' | sort -u > "$WORK/vmia_syms.txt"
-
-KEPT=0
-SKIPPED=0
-rm -f "$OUT_DIR/lib/libvmia_musl_pure.a"
+# Which objects to keep is read from their symbol tables by tools/wasm_objects.py, not by the host's
+# nm: zig ships no llvm-nm, and GNU nm (the nm of most Linux hosts) lists nothing in a WebAssembly
+# object, so nothing would be filtered and libvmia_musl_pure.a would define exit, _exit and the
+# rest a second time.
 PURE_LIST="$WORK/pure_objs.txt"
-: > "$PURE_LIST"
-
-for obj in "$WORK/musl_objs"/*.o; do
-    [ -f "$obj" ] || continue
-    # Skip any object that references WASI imports or WASI-specific crt/environ hooks.
-    if "$NM_BIN" "$obj" 2>/dev/null | grep -qE '__imported_wasi_|__wasi_'; then
-        SKIPPED=$((SKIPPED + 1))
-        continue
-    fi
-    # Skip any object whose defined global symbols overlap with libvmia_libc.a.
-    "$NM_BIN" -g --defined-only "$obj" 2>/dev/null \
-        | awk '{print $NF}' | sort -u > "$WORK/obj_syms.txt"
-    if [ -s "$WORK/obj_syms.txt" ] && comm -12 "$WORK/vmia_syms.txt" "$WORK/obj_syms.txt" | grep -q .; then
-        SKIPPED=$((SKIPPED + 1))
-        continue
-    fi
-    printf '%s\n' "$obj" >> "$PURE_LIST"
-    KEPT=$((KEPT + 1))
-done
-
+python3 "$REPO_ROOT/runtime/tools/wasm_objects.py" pure "$WORK/vmia_libc.o" "$WORK/musl_objs"/*.o > "$PURE_LIST" 2> "$WORK/pure_objs.log" || {
+    cat "$WORK/pure_objs.log" >&2
+    exit 1
+}
 rm -f "$OUT_DIR/lib/libvmia_musl_pure.a"
 xargs "$ZIG_BIN" ar rcs "$OUT_DIR/lib/libvmia_musl_pure.a" < "$PURE_LIST"
-echo "    kept $KEPT pure-C musl objects (filtered $SKIPPED WASI/overlapping objects)"
+sed 's/^/    /' "$WORK/pure_objs.log"
 
 echo "[5/5] Installing headers, compiler wrappers, and CMake toolchain..."
 cp -R "$GUEST_DIR/include/." "$OUT_DIR/include/"

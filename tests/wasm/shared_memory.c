@@ -1,7 +1,9 @@
 // Shared mappings between processes and the kernel (host/wasm/memory.h, "Shared mappings"): a memfd
 // mapped MAP_SHARED, written through the mapping and through write(2), in one process and across a
-// fork and an SCM_RIGHTS; shared anonymous memory across a fork; mremap of a shared mapping. Prints
-// one line per check; native Linux is the answer (tests/wasm/run.sh compares).
+// fork and an SCM_RIGHTS; shared anonymous memory across a fork; mremap of a shared mapping; a sparse
+// memfd of a TiB, which holds only what was written (core/fs/tmpfs.c, resize: a WebAssembly object
+// takes its whole capacity when it is made). Prints one line per check; native Linux is the answer
+// (tests/wasm/run.sh compares).
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -9,6 +11,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -136,5 +139,25 @@ int main(void) {
     strcpy((char *)moved + SIZE + 10, "grown");
     memset(text, 0, sizeof(text));
     check("the grown part is the file", pread(fd, text, 6, SIZE + 10) == 6 && !strcmp(text, "grown"));
+
+    // A file's size is not what its object holds: a TiB, of which a few bytes are written.
+    int sparse = memfd_create("sparse", MFD_CLOEXEC);
+    struct stat stats;
+    static char zeros[4096], got[4096];
+    check("a sparse file of a TiB", sparse >= 0 && !ftruncate(sparse, 1LL << 40) && !fstat(sparse, &stats) &&
+                                         stats.st_size == 1LL << 40);
+    memset(got, 1, sizeof(got));
+    check("its middle reads as zero", pread(sparse, got, sizeof(got), 1LL << 39) == (ssize_t)sizeof(got) &&
+                                          !memcmp(got, zeros, sizeof(got)));
+    memset(got, 1, sizeof(got));
+    check("its end reads as zero", pread(sparse, got, sizeof(got), (1LL << 40) - 4096) == (ssize_t)sizeof(got) &&
+                                       !memcmp(got, zeros, sizeof(got)));
+    memset(got, 1, sizeof(got));
+    check("a write near its start reads back", pwrite(sparse, "near", 4, 5000) == 4 &&
+                                                   pread(sparse, got, 4104, 1000) == 4104 && !memcmp(got + 4000, "near", 4) &&
+                                                   !memcmp(got, zeros, 4000) && !memcmp(got + 4004, zeros, 100));
+    memset(got, 1, sizeof(got));
+    check("what a shrink took reads as zero", !ftruncate(sparse, 5002) && !ftruncate(sparse, 1LL << 40) &&
+                                                  pread(sparse, got, 8, 5000) == 8 && !memcmp(got, "ne\0\0\0\0\0\0", 8));
     return 0;
 }

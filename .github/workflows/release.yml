@@ -9,8 +9,8 @@ name: release
 # Three channels (section 4):
 # - a new vX.Y.Z tag: the release. Its notes are the tag's section of CHANGELOG.md (no section, no
 #   release); published as GitHub's latest release, then mirrored to wisp.me/downloads (where
-#   VMIA_WISP_MIRROR is true) and the play.wisp.me page with its installers deployed from the same
-#   tag (site.yml);
+#   VMIA_WISP_MIRROR is true), the play.wisp.me page with its installers deployed from the same
+#   tag (site.yml), and the wisp.me homepage's badge moved to it (website.yml);
 # - the schedule (and a dispatch on main with nightly): main's commit, only when its suites
 #   (runtime.yml) passed on it, published as the prerelease under the tag nightly, which moves each
 #   night and is never GitHub's latest; no mirror, no site;
@@ -547,6 +547,21 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/site.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit
+
+  # The wisp.me homepage, its version badge now this release (website.yml: main's website/, built
+  # and deployed from GitHub's hosted runner).
+  website:
+    needs: [plan, publish-github]
+    if: >-
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.channel == 'release'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/website.yml
     with:
       tag: ${{ github.ref_name }}
     secrets: inherit
