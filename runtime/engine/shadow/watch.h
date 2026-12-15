@@ -113,6 +113,7 @@ typedef struct {
     int (*verify)(void *engine, uint64_t start, uint64_t size);
     // The host's monotonic clock, in nanoseconds: the times of the watch's own holds and audits,
     // the engine's, which a restore's change of the guest's clock must not move (core/task/clock.h).
+    // The engine passes its host's (X86ShadowHost.monotonic_ns, AArch64ShadowHost.monotonic_ns).
     int64_t (*now_ns)(void);
     // Nonzero when the engine's translations can check their own bytes (above, "Checked pages").
     int check;

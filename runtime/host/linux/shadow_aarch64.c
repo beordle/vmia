@@ -9,6 +9,7 @@
 #include "arch/aarch64/insn_isa.h"
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
+#include "core/task/clock.h"
 #include "core/linux_errno.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/task.h"
@@ -334,6 +335,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **out)
     unlock_engine_state();
 
     AArch64ShadowHost host = {
+        .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
         .memory = &space->memory,
         .window = space->memory.window,
         .fixed_bias = &engine.fixed_bias,

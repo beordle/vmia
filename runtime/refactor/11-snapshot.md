@@ -415,6 +415,10 @@ Windows 的会话恢复没有走 posix 的屏障，成员之间可能留下毫�
 （`kernel_clock_monotonic_ns`），快照里存的也是 guest 时间，恢复后 guest 时钟接着走，不用换算；
 宿主自己安排的事（限频、轮询的间隔、看门狗、引擎的节奏、录制）用宿主的时钟
 （`host_clock_monotonic_ns`、`host_clock_coarse_ns`），它们不进快照，也不随恢复改的偏移移动。
+引擎（`engine/shadow/`）不属于任何宿主、不链接宿主的段，它的节奏（watch 的保持和复查、
+`request_reentry` 的催促）用宿主经引擎的宿主表给的时钟（`X86ShadowHost.monotonic_ns`、
+`AArch64ShadowHost.monotonic_ns`，宿主填 `host_clock_monotonic_ns`，引擎测试填它们自己的
+`CLOCK_MONOTONIC`）；这一项必填，没有时引擎的 init 拒绝，而不是退回到 guest 的时钟。
 把宿主的期限记在 guest 时钟上、跨过一次恢复再比较，就是 Darwin relay 的那个错误（PR #37，它的
 "Darwin 上恢复的子进程的结束"一节）：恢复把 guest 时钟往回拨多少，下一次扫描就晚多少。反过来，
 把 guest 的定时器存成宿主的绝对时间再进快照，会在另一台开机时长不同的机器上提前或推迟。
