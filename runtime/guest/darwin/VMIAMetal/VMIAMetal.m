@@ -120,6 +120,7 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
     NSString *_fnName;
     uint32_t _handle;
     MTLFunctionType _funcType;
+    uint8_t _bitCodeHash[32];
 }
 @end
 
@@ -906,6 +907,17 @@ VMIA_CATCH_MISSING((_library && _library->_device) ? _library->_device->_connect
     (void)idx; (void)ba; if (refl) *refl = nil; return nil;
 }
 - (NSData *)bitcodeData { return nil; }
+- (const void *)bitCodeHash {
+    uint64_t h1 = 14695981039346656037ULL ^ (uint64_t)_handle ^ ((uint64_t)(_library ? _library->_handle : 0) << 32);
+    const char *s = _fnName ? _fnName.UTF8String : "";
+    for (; *s; ++s) { h1 ^= (uint8_t)*s; h1 *= 1099511628211ULL; }
+    uint64_t h2 = h1 ^ 0x9e3779b97f4a7c15ULL;
+    memcpy(_bitCodeHash, &h1, 8);
+    memcpy(_bitCodeHash + 8, &h2, 8);
+    memcpy(_bitCodeHash + 16, &h1, 8);
+    memcpy(_bitCodeHash + 24, &h2, 8);
+    return _bitCodeHash;
+}
 - (id)returnType { return nil; }
 - (NSString *)filePath { return nil; }
 - (NSString *)unpackedFilePath { return nil; }
@@ -1143,6 +1155,7 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
 - (id)newAccelerationStructureWithSize:(NSUInteger)size resourceIndex:(NSUInteger)idx { (void)size; (void)idx; return nil; }
 - (id)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset resourceIndex:(NSUInteger)idx { (void)size; (void)offset; (void)idx; return nil; }
 - (NSUInteger)memoryPoolId { return 0; }
+- (NSUInteger)protectionOptions { return 0; }
 @end
 
 @implementation VMIAMetalDepthStencilState
@@ -2759,6 +2772,19 @@ static void vmia_adopt_metal_protocols(void) {
 
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
     return [self newLibraryWithURL:[NSURL fileURLWithPath:filepath] error:error];
+}
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor error:(NSError **)error {
+    (void)descriptor;
+    if (error) {
+        *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:nil];
+    }
+    return nil;
+}
+- (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                       completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    NSError *err = nil;
+    id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&err];
+    if (completionHandler) completionHandler(lib, err);
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error {

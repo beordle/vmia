@@ -1997,6 +1997,12 @@ static int64_t darwin_entropy(KernelTask *task, const DarwinHost *darwin, uint64
     return darwin_copy_out_mm_read(task, address, bytes, (size_t)count);
 }
 
+static void darwin_audit_sync_initial_flag(DarwinAuditInfo *info) {
+    enum { INITIAL_SESSION_ID = 100000, INITIAL_SESSION = 1 };
+    if (info->session == INITIAL_SESSION_ID) info->flags |= INITIAL_SESSION;
+    else info->flags &= ~(uint64_t)INITIAL_SESSION;
+}
+
 static DarwinAuditInfo darwin_audit_info(const KernelTask *task) {
     if (task->process->darwin_audit.session) return task->process->darwin_audit;
     enum { INITIAL_SESSION_ID = 100000, INITIAL_SESSION = 1, TERMINAL_IPV4 = 4 };
@@ -2015,6 +2021,7 @@ void kernel_darwin_initial_session(KernelTask *task, int32_t session) {
     if (session <= 0 || task->process->darwin_audit.session) return;
     DarwinAuditInfo info = darwin_audit_info(task);
     info.session = session;
+    darwin_audit_sync_initial_flag(&info);
     task->process->darwin_audit = info;
 }
 
@@ -2041,6 +2048,7 @@ static int darwin_set_audit_info(KernelTask *task, uint64_t address, uint64_t le
             info.session = assigned;
         }
     }
+    darwin_audit_sync_initial_flag(&info);
     task->process->darwin_audit = info;
     return 0;
 }
@@ -2106,6 +2114,7 @@ static DarwinAuditInfo darwin_audit_query(KernelTask *task, const DarwinHost *da
     enum { HEADLESS = 1, GRAPHICS = 2, HAS_GRAPHICS_ACCESS = 0x10 };
     DarwinAbiState *state = &task->process->darwin;
     DarwinAuditInfo info = darwin_audit_info(task);
+    darwin_audit_sync_initial_flag(&info);
     if (!state->audit_graphics) {
         state->audit_graphics = HEADLESS;
         if (kernel_ptable_darwin_external_root(kernel_cred_table(task->process)) &&
@@ -2134,6 +2143,7 @@ static int darwin_auditon(KernelTask *task, const DarwinHost *darwin, const uint
         if (error) return error;
         if (query.session < 100000) return -LINUX_EINVAL;
         info.session = query.session;
+        darwin_audit_sync_initial_flag(&info);
         return guest_copy_out(memory, args[1], &info, sizeof(info));
     }
     case GET_SESSION_FLAGS:
@@ -12306,6 +12316,7 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
     if (request->audit_session >= 100000) {
         DarwinAuditInfo info = darwin_audit_info(task);
         info.session = request->audit_session;
+        darwin_audit_sync_initial_flag(&info);
         task->process->darwin_audit = info;
     }
     if (request->flags & 0x0400 /* POSIX_SPAWN_SETSID */) {
@@ -13298,7 +13309,9 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
     enum { BOOTARGS, OSTYPE, OSRELEASE, VERSION, OSVERSION, OSPRODUCTVERSION,
            OSRELEASETYPE, IOSSUPPORTVERSION,
            PAGE_SIZE, PAGE_SIZE_COMPAT, PAGE_SIZE_32, MAXPROC, HOSTNAME, HOSTID, BOOTTIME, BOOTSESSIONUUID, WQ_MAX_THREADS, NETBOOT, MEMPATH,
-           MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, HW_PRODUCT, HW_TARGET, HW_TARGETTYPE, SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
+           MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, HW_PRODUCT, HW_TARGET, HW_TARGETTYPE,
+           HW_CPUTYPE, HW_CPUSUBTYPE, HW_CPUFAMILY, HW_OPTIONAL_ARM64, HW_CPU64BIT_CAPABLE,
+           SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
            PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT };
     static const int guest_mibs[][2] = {
         [OSTYPE] = {1, 1},   // CTL_KERN, KERN_OSTYPE
@@ -13325,6 +13338,11 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [HW_PRODUCT] = {6, 25}, // CTL_HW, HW_PRODUCT
         [HW_TARGET] = {6, 26}, // CTL_HW, HW_TARGET
         [HW_TARGETTYPE] = {6, 0x10008}, // hw.targettype
+        [HW_CPUTYPE] = {6, 0x10009},
+        [HW_CPUSUBTYPE] = {6, 0x1000a},
+        [HW_CPUFAMILY] = {6, 0x1000b},
+        [HW_OPTIONAL_ARM64] = {6, 0x1000c},
+        [HW_CPU64BIT_CAPABLE] = {6, 0x1000d},
     };
     static const char *const supported[] = {
         [BOOTARGS] = "kern.bootargs", [OSTYPE] = "kern.ostype", [OSRELEASE] = "kern.osrelease",
@@ -13344,6 +13362,11 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [HW_PRODUCT] = "hw.product",
         [HW_TARGET] = "hw.target",
         [HW_TARGETTYPE] = "hw.targettype",
+        [HW_CPUTYPE] = "hw.cputype",
+        [HW_CPUSUBTYPE] = "hw.cpusubtype",
+        [HW_CPUFAMILY] = "hw.cpufamily",
+        [HW_OPTIONAL_ARM64] = "hw.optional.arm64",
+        [HW_CPU64BIT_CAPABLE] = "hw.cpu64bit_capable",
         [SANDBOX_SENTINEL] = "security.mac.sandbox.sentinel",
         [PRNG_RESEED] = "kern.prng.user_reseed_count",
         [PRNG_SCHED_RESEED] = "kern.prng.scheduled_reseed_count",
@@ -13476,12 +13499,16 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
             memcpy(output, &page_size, length);
         } else if (i == PAGE_SIZE_COMPAT || i == MAXPROC || i == HOSTID || i == WQ_MAX_THREADS || i == NETBOOT ||
                    i == PRNG_RESEED || i == PRNG_SCHED_RESEED || i == PRNG_SCHED_MAX_SAMPLES ||
-                   i == HV_VMM_PRESENT) {
+                   i == HV_VMM_PRESENT || i == HW_CPUTYPE || i == HW_CPUSUBTYPE || i == HW_CPUFAMILY ||
+                   i == HW_OPTIONAL_ARM64 || i == HW_CPU64BIT_CAPABLE) {
             int value = i == PAGE_SIZE_COMPAT ? (int)memory->page_size :
                 i == MAXPROC ? KERNEL_PID_SLOTS :
                 i == WQ_MAX_THREADS ? 512 :
-                (i == PRNG_RESEED || i == PRNG_SCHED_RESEED) ? 1 :
+                (i == PRNG_RESEED || i == PRNG_SCHED_RESEED || i == HW_OPTIONAL_ARM64 || i == HW_CPU64BIT_CAPABLE) ? 1 :
                 (i == HV_VMM_PRESENT || i == HOSTID) ? 0 :
+                i == HW_CPUTYPE ? 0x0100000c :
+                i == HW_CPUSUBTYPE ? 2 :
+                i == HW_CPUFAMILY ? 0x1b588bb3 :
                 i == PRNG_SCHED_MAX_SAMPLES ? 1024 : kernel_ptable_darwin_external_root(table);
             length = sizeof(value);
             memcpy(output, &value, length);
@@ -15688,6 +15715,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             } else {
                 DarwinAuditInfo info = darwin_audit_info(task);
                 info.session = ap->watch_pid;
+                darwin_audit_sync_initial_flag(&info);
                 task->process->darwin_audit = info;
                 result.value = info.session;
             }
