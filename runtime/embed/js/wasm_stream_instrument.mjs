@@ -16,6 +16,7 @@ const VALTYPE_I32 = 0x7f;
 const VALTYPE_I64 = 0x7e;
 const VALTYPE_F32 = 0x7d;
 const VALTYPE_F64 = 0x7c;
+const VALTYPE_V128 = 0x7b;
 
 function readUleb(buf, pos) {
   let val = 0, shift = 0;
@@ -68,7 +69,7 @@ function writeSleb(out, val) {
 }
 
 function valSize(t) {
-  return (t === VALTYPE_I64 || t === VALTYPE_F64) ? 8 : 4;
+  return t === VALTYPE_V128 ? 16 : (t === VALTYPE_I64 || t === VALTYPE_F64) ? 8 : 4;
 }
 
 function emitConstZero(out, t) {
@@ -76,9 +77,16 @@ function emitConstZero(out, t) {
   else if (t === VALTYPE_I64) { out.push(0x42, 0x00); }
   else if (t === VALTYPE_F32) { out.push(0x43, 0, 0, 0, 0); }
   else if (t === VALTYPE_F64) { out.push(0x44, 0, 0, 0, 0, 0, 0, 0, 0); }
+  else if (t === VALTYPE_V128) { out.push(0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); }
 }
 
 function emitLoad(out, t, offset) {
+  if (t === VALTYPE_V128) {
+    out.push(0xfd, 0x00);
+    writeUleb(out, 2);
+    writeUleb(out, offset);
+    return;
+  }
   const op = t === VALTYPE_I32 ? 0x28 : t === VALTYPE_I64 ? 0x29 : t === VALTYPE_F32 ? 0x2a : 0x2b;
   const align = (t === VALTYPE_I64 || t === VALTYPE_F64) ? 3 : 2;
   out.push(op);
@@ -87,6 +95,12 @@ function emitLoad(out, t, offset) {
 }
 
 function emitStore(out, t, offset) {
+  if (t === VALTYPE_V128) {
+    out.push(0xfd, 0x0b);
+    writeUleb(out, 2);
+    writeUleb(out, offset);
+    return;
+  }
   const op = t === VALTYPE_I32 ? 0x36 : t === VALTYPE_I64 ? 0x37 : t === VALTYPE_F32 ? 0x38 : 0x39;
   const align = (t === VALTYPE_I64 || t === VALTYPE_F64) ? 3 : 2;
   out.push(op);
@@ -110,7 +124,7 @@ function stepInstr(buf, pos) {
       break;
     case 0x02: case 0x03: case 0x04: case 0x06: { // block, loop, if, try: blocktype
       const bt = buf[pos];
-      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) {
+      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c || bt === 0x7b) {
         blockType = bt;
         pos++;
       } else {
@@ -126,7 +140,7 @@ function stepInstr(buf, pos) {
       break;
     case 0x1f: { // try_table: blocktype + vec(catch)
       const bt = buf[pos];
-      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) {
+      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c || bt === 0x7b) {
         blockType = bt;
         pos++;
       } else {
@@ -200,7 +214,7 @@ function applyStackEffect(op, imm0, valStack, localTypes, globalTypes, allFuncTy
   const pop = (n = 1) => { for (let i = 0; i < n; ++i) valStack.pop(); };
   const push = t => valStack.push(t);
   switch (op) {
-    case 0x00: case 0x08: case 0x09: case 0x0c: case 0x0e: case 0x0f: // unreachable, throw, rethrow, br, br_table, return
+    case 0x00: case 0x08: case 0x09: case 0x0a: case 0x0c: case 0x0e: case 0x0f: // unreachable, throw, rethrow, throw_ref, br, br_table, return
       return 'unreachable';
     case 0x01: break; // nop
     case 0x0d: pop(1); break; // br_if
@@ -228,6 +242,37 @@ function applyStackEffect(op, imm0, valStack, localTypes, globalTypes, allFuncTy
     case 0x26: pop(2); break; // table.set
     case 0xd0: case 0xd2: push(0x70); break; // ref.null / ref.func
     case 0xd1: pop(1); push(VALTYPE_I32); break; // ref.is_null
+    case 0xfd: { // SIMD128
+      if (imm0 <= 10 || (imm0 >= 15 && imm0 <= 20) || (imm0 >= 92 && imm0 <= 98) ||
+          imm0 === 77 || (imm0 >= 103 && imm0 <= 106) || imm0 === 116 || imm0 === 117 ||
+          imm0 === 122 || (imm0 >= 124 && imm0 <= 129) || (imm0 >= 135 && imm0 <= 138) ||
+          imm0 === 148 || imm0 === 160 || imm0 === 161 || (imm0 >= 167 && imm0 <= 170) ||
+          imm0 === 192 || imm0 === 193 || (imm0 >= 199 && imm0 <= 202) ||
+          imm0 === 224 || imm0 === 225 || imm0 === 227 ||
+          imm0 === 236 || imm0 === 237 || imm0 === 239 ||
+          (imm0 >= 248 && imm0 <= 255) || (imm0 >= 257 && imm0 <= 260)) {
+        pop(1); push(VALTYPE_V128);
+      } else if (imm0 === 11 || (imm0 >= 88 && imm0 <= 91)) {
+        pop(2);
+      } else if (imm0 === 12) {
+        push(VALTYPE_V128);
+      } else if (imm0 === 21 || imm0 === 22 || imm0 === 23 || imm0 === 24 || imm0 === 25 || imm0 === 26 ||
+                 imm0 === 83 || imm0 === 99 || imm0 === 100 || imm0 === 131 || imm0 === 132 ||
+                 imm0 === 163 || imm0 === 164 || imm0 === 195 || imm0 === 196) {
+        pop(1); push(VALTYPE_I32);
+      } else if (imm0 === 27) {
+        pop(1); push(VALTYPE_I64);
+      } else if (imm0 === 28) {
+        pop(1); push(VALTYPE_F32);
+      } else if (imm0 === 29) {
+        pop(1); push(VALTYPE_F64);
+      } else if (imm0 === 82 || (imm0 >= 261 && imm0 <= 268) || imm0 === 275) {
+        pop(3); push(VALTYPE_V128);
+      } else {
+        pop(2); push(VALTYPE_V128);
+      }
+      break;
+    }
     case 0xfe: { // atomics
       if (imm0 === 0x00) { pop(2); push(VALTYPE_I32); } // memory.atomic.notify
       else if (imm0 === 0x01 || imm0 === 0x02) { pop(3); push(VALTYPE_I32); } // memory.atomic.wait32/64
@@ -313,7 +358,7 @@ function typeSig(ft) {
 
 // Rewrite a single tainted function body with operand stack spill support for -O2/-O3 code.
 function rewriteFunctionBody(
-  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, taintedSet, taintedSigs, syscallFuncIdx, asyncGlobalIdx,
+  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, taintedSet, taintedSigs, syscallFuncIdx, asyncGlobalIdx, tagParamTypes,
 ) {
   let pos = bodyStart;
   let localDeclCount;
@@ -334,12 +379,10 @@ function rewriteFunctionBody(
   const instrs = [];
   let siteCount = 0;
   let hasIndirectSite = false;
-  let hasEh = false;
   let p = codeStart;
   while (p < codeEnd) {
     const start = p;
     const st = stepInstr(buf, p);
-    if (st.op === 0x0a || st.op === 0x1f) hasEh = true;
     let siteId = 0;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
@@ -350,31 +393,33 @@ function rewriteFunctionBody(
     instrs.push({op: st.op, start, end: st.next, imm0: st.imm0, blockType: st.blockType, siteId, spillTypes: null});
     p = st.next;
   }
-  if (siteCount === 0 || hasEh) return buf.subarray(bodyStart, bodyEnd);
+  if (siteCount === 0) return buf.subarray(bodyStart, bodyEnd);
 
   // Track block nesting & which sites lie inside each block + lightweight operand type stack.
   const blockStack = [];
   const blockSites = new Map();
   const elseSites = new Map();
+  const tryCatches = new Map(); // tryIdx -> [{tag, params, sites: Set}]
   const valStack = [];
   const stackFrames = []; // [{baseDepth, results, unreachable}]
   let unreachable = false;
 
   const blockResults = bt => {
     if (bt === 0x40) return [];
-    if (bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) return [bt];
+    if (bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c || bt === 0x7b) return [bt];
     return types[bt]?.results ?? [];
   };
 
-  let maxSpillI32 = 0, maxSpillI64 = 0, maxSpillF32 = 0, maxSpillF64 = 0;
-  let maxArgI32 = 0, maxArgI64 = 0, maxArgF32 = 0, maxArgF64 = 0;
+  let maxSpillI32 = 0, maxSpillI64 = 0, maxSpillF32 = 0, maxSpillF64 = 0, maxSpillV128 = 0;
+  let maxArgI32 = 0, maxArgI64 = 0, maxArgF32 = 0, maxArgF64 = 0, maxArgV128 = 0;
 
-  const isNumType = t => t === VALTYPE_I32 || t === VALTYPE_I64 || t === VALTYPE_F32 || t === VALTYPE_F64;
+  const isNumType = t => t === VALTYPE_I32 || t === VALTYPE_I64 || t === VALTYPE_F32 || t === VALTYPE_F64 || t === VALTYPE_V128;
+  let hasV128 = allLocalTypes.includes(VALTYPE_V128) || funcType.results.includes(VALTYPE_V128);
   let unsafeBlockStack = !allLocalTypes.every(isNumType) || !funcType.results.every(isNumType);
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
-    if (ins.op === 0xfd) unsafeBlockStack = true;
-    if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) {
+    if (ins.op === 0xfd) hasV128 = true;
+    if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06 || ins.op === 0x1f) {
       if (ins.op === 0x04 && !unreachable) valStack.pop(); // if condition
       let bParams = [];
       let bResults = [];
@@ -395,7 +440,7 @@ function rewriteFunctionBody(
       const baseDepth = valStack.length;
       const s = new Set();
       blockSites.set(i, s);
-      blockStack.push({idx: i, op: ins.op, inElse: false, inCatch: false, sites: s, elseSet: null, entryDepth: unreachable ? 0 : baseDepth});
+      blockStack.push({idx: i, op: ins.op, inElse: false, inCatchAll: false, curCatchSet: null, sites: s, elseSet: null, entryDepth: unreachable ? 0 : baseDepth});
       stackFrames.push({baseDepth, params: bParams, results: bResults, outerUnreachable: unreachable});
       if (!unreachable && bParams.length > 0) {
         for (const pt of bParams) valStack.push(pt);
@@ -413,11 +458,30 @@ function rewriteFunctionBody(
       }
     } else if (ins.op === 0x07 || ins.op === 0x19) { // catch / catch_all
       const top = blockStack[blockStack.length - 1];
-      top.inCatch = true;
       const sf = stackFrames[stackFrames.length - 1];
       valStack.length = sf.baseDepth;
       unreachable = sf.outerUnreachable;
-      if (ins.op === 0x07 && !unreachable) valStack.push(VALTYPE_I32);
+      if (ins.op === 0x07) {
+        const tagParams = tagParamTypes?.[ins.imm0] ?? [VALTYPE_I32];
+        const canInstrumentCatch = tagParams.length <= 1 && tagParams.every(isNumType);
+        if (canInstrumentCatch) {
+          top.inCatchAll = false;
+          const cs = new Set();
+          top.curCatchSet = cs;
+          let arr = tryCatches.get(top.idx);
+          if (!arr) { arr = []; tryCatches.set(top.idx, arr); }
+          arr.push({tag: ins.imm0, params: tagParams, sites: cs});
+        } else {
+          top.inCatchAll = true;
+          top.curCatchSet = null;
+        }
+        if (!unreachable) {
+          for (const pt of tagParams) valStack.push(pt);
+        }
+      } else {
+        top.inCatchAll = true;
+        top.curCatchSet = null;
+      }
     } else if (ins.op === 0x0b || ins.op === 0x18) { // end or delegate (closes try)
       const closed = blockStack.pop();
       if (closed.entryDepth > 0 && ((closed.sites?.size ?? 0) > 0 || (closed.elseSet?.size ?? 0) > 0)) {
@@ -429,8 +493,8 @@ function rewriteFunctionBody(
       unreachable = sf.outerUnreachable;
     } else {
       if (ins.siteId) {
-        if (unreachable || blockStack.some(b => b.inCatch)) {
-          // Calls inside unreachable code or C++ catch/catch_all cleanup handlers are not
+        if (unreachable || blockStack.some(b => b.inCatchAll)) {
+          // Calls inside unreachable code or catch_all cleanup handlers are not
           // rewindable sites; leave them uninstrumented without aborting the enclosing try body!
           ins.siteId = 0;
           if (unreachable) ins.unreachable = true;
@@ -438,6 +502,7 @@ function rewriteFunctionBody(
         for (const b of blockStack) {
           if (b.inElse) b.elseSet.add(ins.siteId);
           else b.sites.add(ins.siteId);
+          if (b.curCatchSet) b.curCatchSet.add(ins.siteId);
         }
         const isIndirect = ins.op === 0x11;
         const ft = isIndirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
@@ -448,28 +513,32 @@ function rewriteFunctionBody(
         const spillCount = Math.max(0, valStack.length - callArgTypes.length);
         ins.spillTypes = valStack.slice(0, spillCount);
         // Count max spill & arg locals needed per type
-        let si32 = 0, si64 = 0, sf32 = 0, sf64 = 0;
+        let si32 = 0, si64 = 0, sf32 = 0, sf64 = 0, sv128 = 0;
         for (const t of ins.spillTypes) {
           if (!isNumType(t)) unsafeBlockStack = true;
           else if (t === VALTYPE_I32) si32++; else if (t === VALTYPE_I64) si64++;
-          else if (t === VALTYPE_F32) sf32++; else sf64++;
+          else if (t === VALTYPE_F32) sf32++; else if (t === VALTYPE_F64) sf64++;
+          else sv128++;
         }
         if (si32 > maxSpillI32) maxSpillI32 = si32;
         if (si64 > maxSpillI64) maxSpillI64 = si64;
         if (sf32 > maxSpillF32) maxSpillF32 = sf32;
         if (sf64 > maxSpillF64) maxSpillF64 = sf64;
+        if (sv128 > maxSpillV128) maxSpillV128 = sv128;
 
         if (spillCount > 0) {
-          let ai32 = 0, ai64 = 0, af32 = 0, af64 = 0;
+          let ai32 = 0, ai64 = 0, af32 = 0, af64 = 0, av128 = 0;
           for (const t of callArgTypes) {
             if (!isNumType(t)) unsafeBlockStack = true;
             else if (t === VALTYPE_I32) ai32++; else if (t === VALTYPE_I64) ai64++;
-            else if (t === VALTYPE_F32) af32++; else af64++;
+            else if (t === VALTYPE_F32) af32++; else if (t === VALTYPE_F64) af64++;
+            else av128++;
           }
           if (ai32 > maxArgI32) maxArgI32 = ai32;
           if (ai64 > maxArgI64) maxArgI64 = ai64;
           if (af32 > maxArgF32) maxArgF32 = af32;
           if (af64 > maxArgF64) maxArgF64 = af64;
+          if (av128 > maxArgV128) maxArgV128 = av128;
         }
         }
       }
@@ -483,7 +552,7 @@ function rewriteFunctionBody(
   // Allocate spill locals FIRST (so they are included in `savedLocalTypes` and automatically
   // saved/restored across UNWIND/REWIND!), then scratch locals (siteLocal, spLocal, retHolders, args).
   const savedLocalTypes = [...allLocalTypes];
-  const spillPools = {[VALTYPE_I32]: [], [VALTYPE_I64]: [], [VALTYPE_F32]: [], [VALTYPE_F64]: []};
+  const spillPools = {[VALTYPE_I32]: [], [VALTYPE_I64]: [], [VALTYPE_F32]: [], [VALTYPE_F64]: [], [VALTYPE_V128]: []};
   const addSpills = (t, count) => {
     for (let k = 0; k < count; ++k) {
       spillPools[t].push(savedLocalTypes.length);
@@ -494,6 +563,7 @@ function rewriteFunctionBody(
   addSpills(VALTYPE_I64, maxSpillI64);
   addSpills(VALTYPE_F32, maxSpillF32);
   addSpills(VALTYPE_F64, maxSpillF64);
+  addSpills(VALTYPE_V128, maxSpillV128);
   let indirectIdxLocal = -1;
   if (hasIndirectSite) {
     indirectIdxLocal = savedLocalTypes.length;
@@ -507,12 +577,14 @@ function rewriteFunctionBody(
   const retI64 = nextExtra++;
   const retF32 = nextExtra++;
   const retF64 = nextExtra++;
-  const argPools = {[VALTYPE_I32]: [], [VALTYPE_I64]: [], [VALTYPE_F32]: [], [VALTYPE_F64]: []};
+  const retV128 = hasV128 ? nextExtra++ : -1;
+  const argPools = {[VALTYPE_I32]: [], [VALTYPE_I64]: [], [VALTYPE_F32]: [], [VALTYPE_F64]: [], [VALTYPE_V128]: []};
   for (let k = 0; k < maxArgI32; ++k) argPools[VALTYPE_I32].push(nextExtra++);
   for (let k = 0; k < maxArgI64; ++k) argPools[VALTYPE_I64].push(nextExtra++);
   for (let k = 0; k < maxArgF32; ++k) argPools[VALTYPE_F32].push(nextExtra++);
   for (let k = 0; k < maxArgF64; ++k) argPools[VALTYPE_F64].push(nextExtra++);
-  const retHolder = t => t === VALTYPE_I32 ? retI32 : t === VALTYPE_I64 ? retI64 : t === VALTYPE_F32 ? retF32 : retF64;
+  for (let k = 0; k < maxArgV128; ++k) argPools[VALTYPE_V128].push(nextExtra++);
+  const retHolder = t => t === VALTYPE_I32 ? retI32 : t === VALTYPE_I64 ? retI64 : t === VALTYPE_F32 ? retF32 : t === VALTYPE_V128 ? retV128 : retF64;
 
   const out = [];
   const extraDecls = [];
@@ -520,15 +592,18 @@ function rewriteFunctionBody(
   if (maxSpillI64) extraDecls.push({count: maxSpillI64, type: VALTYPE_I64});
   if (maxSpillF32) extraDecls.push({count: maxSpillF32, type: VALTYPE_F32});
   if (maxSpillF64) extraDecls.push({count: maxSpillF64, type: VALTYPE_F64});
+  if (maxSpillV128) extraDecls.push({count: maxSpillV128, type: VALTYPE_V128});
   if (hasIndirectSite) extraDecls.push({count: 1, type: VALTYPE_I32}); // indirectIdxLocal
   extraDecls.push({count: 3, type: VALTYPE_I32}); // siteLocal, spLocal, retI32
   extraDecls.push({count: 1, type: VALTYPE_I64}); // retI64
   extraDecls.push({count: 1, type: VALTYPE_F32}); // retF32
   extraDecls.push({count: 1, type: VALTYPE_F64}); // retF64
+  if (hasV128) extraDecls.push({count: 1, type: VALTYPE_V128}); // retV128
   if (maxArgI32) extraDecls.push({count: maxArgI32, type: VALTYPE_I32});
   if (maxArgI64) extraDecls.push({count: maxArgI64, type: VALTYPE_I64});
   if (maxArgF32) extraDecls.push({count: maxArgF32, type: VALTYPE_F32});
   if (maxArgF64) extraDecls.push({count: maxArgF64, type: VALTYPE_F64});
+  if (maxArgV128) extraDecls.push({count: maxArgV128, type: VALTYPE_V128});
 
   writeUleb(out, origLocals.length + extraDecls.length);
   for (const d of origLocals) { writeUleb(out, d.count); out.push(d.type); }
@@ -587,10 +662,10 @@ function rewriteFunctionBody(
   if (unsafeBlockStack) return buf.subarray(bodyStart, bodyEnd);
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
-    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) && ins.blockType !== 0x40 &&
+    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06 || ins.op === 0x1f) && ins.blockType !== 0x40 &&
         ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0)) {
       if (blockResults(ins.blockType).length > 1) return buf.subarray(bodyStart, bodyEnd);
-      const isValType = ins.blockType === 0x7f || ins.blockType === 0x7e || ins.blockType === 0x7d || ins.blockType === 0x7c;
+      const isValType = ins.blockType === 0x7f || ins.blockType === 0x7e || ins.blockType === 0x7d || ins.blockType === 0x7c || ins.blockType === 0x7b;
       if (!isValType && types[ins.blockType] && types[ins.blockType].params.length > 0) {
         return buf.subarray(bodyStart, bodyEnd);
       }
@@ -653,11 +728,41 @@ function rewriteFunctionBody(
     return depth + extra;
   }
 
+  function emitTryTableHeader(ins) {
+    let pos = ins.start;
+    out.push(buf[pos++]); // 0x1f
+    const bt = buf[pos];
+    if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c || bt === 0x7b || bt === 0x69) {
+      out.push(buf[pos++]);
+    } else {
+      const btStart = pos;
+      [, pos] = readSleb(buf, pos);
+      for (let k = btStart; k < pos; ++k) out.push(buf[k]);
+    }
+    let n; [n, pos] = readUleb(buf, pos);
+    writeUleb(out, n);
+    for (let ci = 0; ci < n; ++ci) {
+      const kind = buf[pos++];
+      out.push(kind);
+      if (kind === 0 || kind === 1) {
+        let tag, lbl;
+        [tag, pos] = readUleb(buf, pos);
+        [lbl, pos] = readUleb(buf, pos);
+        writeUleb(out, tag);
+        writeUleb(out, adjustBranchDepth(lbl));
+      } else {
+        let lbl;
+        [lbl, pos] = readUleb(buf, pos);
+        writeUleb(out, adjustBranchDepth(lbl));
+      }
+    }
+  }
+
   out.push(0x02, 0x40); // block $unwind (void)
 
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
-    const hasSitesHere = (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) &&
+    const hasSitesHere = (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06 || ins.op === 0x1f) &&
       ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0);
 
     if (ins.op === 0x04 && hasSitesHere) {
@@ -677,19 +782,35 @@ function rewriteFunctionBody(
       continue;
     }
 
-    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x06) && hasSitesHere) {
+    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x06 || ins.op === 0x1f) && hasSitesHere) {
       const bres = blockResults(ins.blockType);
       const resType = bres.length === 1 ? bres[0] : 0;
       closeGuard();
-      for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
+      if (ins.op === 0x1f) emitTryTableHeader(ins);
+      else for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
       ctrlStack.push({op: ins.op, hasSites: true, guardOpen: false, inCatch: false, resType});
+      if (ins.op === 0x06) {
+        const catches = tryCatches.get(i);
+        if (catches) {
+          for (const c of catches) {
+            if (c.sites.size === 0) continue;
+            emitSiteInSet(c.sites);
+            out.push(0x04, 0x40); // if (siteLocal in catchSites)
+            for (const pt of c.params) emitConstZero(out, pt);
+            out.push(0x08); // throw <tag>
+            writeUleb(out, c.tag);
+            out.push(0x0b); // end if
+          }
+        }
+      }
       continue;
     }
 
-    if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) {
+    if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06 || ins.op === 0x1f) {
       const inPureBlock = ctrlStack.some(b => !b.hasSites || b.inCatch);
       if (!inPureBlock) openGuard();
-      for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
+      if (ins.op === 0x1f) emitTryTableHeader(ins);
+      else for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
       ctrlStack.push({op: ins.op, hasSites: false, guardOpen: false, inCatch: false, resType: 0});
       continue;
     }
@@ -728,8 +849,22 @@ function rewriteFunctionBody(
           closeGuard();
         }
       }
-      top.inCatch = true;
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
+      if (ins.op === 0x07 && top.hasSites) {
+        const tagParams = tagParamTypes?.[ins.imm0] ?? [VALTYPE_I32];
+        if (tagParams.length <= 1 && tagParams.every(isNumType)) {
+          top.inCatch = false;
+          if (tagParams.length === 1) {
+            emitLocalSet(out, retHolder(tagParams[0]));
+            openGuard();
+            emitLocalGet(out, retHolder(tagParams[0]));
+          }
+        } else {
+          top.inCatch = true;
+        }
+      } else {
+        top.inCatch = true;
+      }
       continue;
     }
 
@@ -780,12 +915,12 @@ function rewriteFunctionBody(
       // Assign specific local indices for each spilled value (in bottom-to-top stack order)
       const spillAssign = [];
       if (spills.length > 0) {
-        const used = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
+        const used = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0, [VALTYPE_V128]: 0};
         for (const t of spills) spillAssign.push(spillPools[t][used[t]++]);
         // Pop call args first (top-to-bottom), then pop spilled values (top-to-bottom),
         // then push call args back (bottom-to-top) and execute the call with an empty outer stack!
         const argAssign = [];
-        const argUsed = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
+        const argUsed = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0, [VALTYPE_V128]: 0};
         for (const t of callArgTypes) argAssign.push(argPools[t][argUsed[t]++]);
         for (let k = argAssign.length - 1; k >= 0; --k) emitLocalSet(out, argAssign[k]);
         for (let k = spillAssign.length - 1; k >= 0; --k) emitLocalSet(out, spillAssign[k]);
@@ -1256,6 +1391,17 @@ export function instrumentNativeWasm(bytes) {
   const asyncGlobalIdx = numImportedGlobals;
   const needGlobalShift = definedGlobalTypes.length > 0;
   const shiftedGlobalTypes = [...importedGlobalTypes, VALTYPE_I32, ...definedGlobalTypes];
+  const tagParamTypes = [];
+  const tagSec = sections.find(s => s.id === 13);
+  if (tagSec) {
+    let tp = tagSec.dataStart;
+    let tc; [tc, tp] = readUleb(buf, tp);
+    for (let ti = 0; ti < tc; ++ti) {
+      tp++; // attr (0x00)
+      let tidx; [tidx, tp] = readUleb(buf, tp);
+      tagParamTypes.push(types[tidx]?.params ?? []);
+    }
+  }
 
   const newCodeChunks = [];
   const countHdr = [];
@@ -1300,7 +1446,7 @@ export function instrumentNativeWasm(bytes) {
       }
       const rewritten = rewriteFunctionBody(
         srcBuf, bStart, bEnd, allFuncTypes[fidx], allFuncTypes, types, shiftedGlobalTypes,
-        tainted, taintedSigs, syscallFuncIdx, asyncGlobalIdx,
+        tainted, taintedSigs, syscallFuncIdx, asyncGlobalIdx, tagParamTypes,
       );
       const szHdr = [];
       writeUleb(szHdr, rewritten.length);

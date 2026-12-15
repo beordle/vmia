@@ -313,8 +313,8 @@ export class Vmia {
       image_sha256: (ptr, length, out) => vmia.#imageSha256(ptr >>> 0, length >>> 0, out >>> 0),
       image_read: (offset, length, dstPtr) => vmia.#onImageRead(offset, length, dstPtr),
       native_wasm_load: (proc, ptr, size) => vmia.#nativeWasmLoad(proc >>> 0, ptr >>> 0, size >>> 0),
-      native_wasm_run: proc => vmia.#nativeWasmRun(proc >>> 0),
-      native_wasm_resume: (proc, ret) => vmia.#nativeWasmResume(proc >>> 0, ret),
+      native_wasm_run: (proc, tid) => vmia.#nativeWasmRun(proc >>> 0, tid >>> 0),
+      native_wasm_resume: (proc, tid, ret) => vmia.#nativeWasmResume(proc >>> 0, tid >>> 0, ret),
       native_wasm_drop: proc => vmia.#nativeWasmDrop(proc >>> 0),
       ...vmia.#displayImports(),
       ...netImports(output.network, () => getMemory().buffer, () => vmia.#poke()),
@@ -624,18 +624,19 @@ export class Vmia {
       // detect `this.#nativeWasm.get(proc) !== entry`, free the old entry's actionPtr/childPtr,
       // and yield to run the new image on the next slice.
       const mainThread = {
-        tid: 1, isMain: true, fn: 0, arg: 0, tp: null, ctid: 0,
+        tid: 0, isMain: true, fn: 0, arg: 0, tp: null, ctid: 0,
         asyncBase, sp: null, state: 'RUNNABLE',
-        futexAddr: 0, futexDeadline: 0, retVal: 0n, parkedCall: null,
+        parked: false, parkedCall: null, postRewindRestartCall: null,
+        yielded: false, yieldRet: 0n, exited: null,
       };
       this.#nativeWasm.set(proc, {
         rawBytes, mod, instance: inst, memory: mem, actionPtr, childPtr,
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
         mappedBytes: mem.buffer.byteLength >>> 0,
         instrumented: res.instrumented, fpCastEmu, stats: res.stats,
-        pendingFork: null, parked: false, parkedCall: null, snapCaptured: false,
+        pendingFork: null, snapCaptured: false,
         dylink, dylinkInfo, isPicMain, pendingDylinkInit, dlScratchBase: 0,
-        threads: [mainThread], curTid: 1, nextTid: 2, threadSwitch: false,
+        mainThread, threads: new Map(), curTid: 0,
       });
       return mem.buffer.byteLength >>> 0;
     } catch {
@@ -989,13 +990,26 @@ export class Vmia {
       case 96: // set_tid_address
         if (toKernel && a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 4, true);
         return true;
-      case 98: // futex (single-thread fallback to kernel)
+      case 98: { // futex
+        const fop = Number(a1) & 0x7f;
         if (toKernel) {
           if (a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 4, true);
-          const fop = Number(a1) & 0x7f;
-          if ((fop === 0 || fop === 9) && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 16, true);
+          if ((fop === 0 || fop === 9 || fop === 6 || fop === 11) && a3) {
+            this.#nativeWasmSyncRange(proc, guestMem, a3, 16, true);
+          }
+          if ((fop === 3 || fop === 4 || fop === 5 || fop === 11 || fop === 12) && a4) {
+            this.#nativeWasmSyncRange(proc, guestMem, a4, 4, true);
+          }
+        } else {
+          if ((fop === 6 || fop === 7 || fop === 8 || fop === 11 || fop === 12) && a0) {
+            this.#nativeWasmSyncRange(proc, guestMem, a0, 4, false);
+          }
+          if (fop === 5 && a4) {
+            this.#nativeWasmSyncRange(proc, guestMem, a4, 4, false);
+          }
         }
         return true;
+      }
       case 165: // getrusage
         if (!toKernel && retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 144, false);
         return true;
@@ -1150,12 +1164,13 @@ export class Vmia {
       b3 = BigInt(a3), b4 = BigInt(a4), b5 = BigInt(a5);
 
     const nrPriv = Number(bNr);
+    const cur = entry.threads.get(entry.curTid) || entry.mainThread;
     // VMIA native wasm32 post-rewind signal delivery + SA_RESTART hook (runs on the live rewound Wasm stack!)
     if (nrPriv === 0x564d0004) {
-      const savedCall = entry.postRewindRestartCall;
-      entry.postRewindRestartCall = null;
-      this.#nativeWasmDeliverSignals(proc, entry);
-      if (savedCall && !entry.parked && !entry.pendingFork) {
+      const savedCall = cur.postRewindRestartCall;
+      cur.postRewindRestartCall = null;
+      this.#nativeWasmDeliverSignals(proc, entry, cur);
+      if (savedCall && !cur.parked && !entry.pendingFork) {
         return this.#nativeWasmSyscall(
           proc, savedCall.nr, savedCall.a0, savedCall.a1, savedCall.a2, savedCall.a3, savedCall.a4, savedCall.a5,
         );
@@ -1163,12 +1178,8 @@ export class Vmia {
       return b0;
     }
 
-    // M:1 cooperative POSIX threads over musl __clone(CLONE_THREAD) + futex + sched_yield + exit
-    if (entry.threads && entry.asyncGlobal) {
-      const cur = entry.threads.find(t => t.tid === entry.curTid) || entry.threads[0];
-      if (nrPriv === 178 && entry.threads.length > 1) { // NR_GETTID
-        return BigInt(cur.tid);
-      }
+    // Kernel-scheduled POSIX threads: each CLONE_THREAD spawns a real WasmThread + KernelTask in core/sched/
+    if (entry.asyncGlobal) {
       if (nrPriv === 220 && (Number(b0) & 0x00010000) !== 0) { // NR_CLONE with CLONE_THREAD
         const stackTop = Number(b1) >>> 0;
         const fnPtr = Number(b2) >>> 0;
@@ -1177,97 +1188,25 @@ export class Vmia {
         const newTls = Number(b5) >>> 0;
         const dv = new DataView(entry.memory.buffer);
         const ctid = tAsyncBase + 24 <= dv.byteLength ? dv.getUint32(tAsyncBase + 20, true) : 0;
-        const newTid = entry.nextTid++;
-        entry.threads.push({
-          tid: newTid, isMain: false, fn: fnPtr, arg: argPtr, tp: newTls, ctid,
+        const newTid = this.#exports.vmia_native_wasm_spawn_thread(proc, ctid);
+        if (newTid < 0) return BigInt(newTid);
+        const tidU32 = newTid >>> 0;
+        entry.threads.set(tidU32, {
+          tid: tidU32, isMain: false, fn: fnPtr, arg: argPtr, tp: newTls, ctid,
           asyncBase: tAsyncBase, sp: stackTop, state: 'NEW',
-          futexAddr: 0, futexDeadline: 0, retVal: 0n, parkedCall: null,
+          parked: false, parkedCall: null, postRewindRestartCall: null,
+          yielded: false, yieldRet: 0n, exited: null,
         });
-        return BigInt(newTid);
+        return BigInt(tidU32);
       }
-      if (nrPriv === 98 && entry.threads.length > 1) { // NR_FUTEX
-        const addr = Number(b0) >>> 0;
-        const op = Number(b1) & 0x7f;
-        const val = Number(b2) | 0;
-        const tsPtr = Number(b3) >>> 0;
+      if (nrPriv === 96) { // NR_SET_TID_ADDRESS (used by musl __pthread_exit to release __thread_list_lock)
+        cur.ctid = Number(b0) >>> 0;
+      }
+      if (nrPriv === 124 && entry.threads.size > 1 && entry.instrumented && !entry.sigDepth) { // NR_SCHED_YIELD
+        cur.yielded = true;
+        cur.yieldRet = 0n;
         const dv = new DataView(entry.memory.buffer);
-        if (op === 0 || op === 9) { // FUTEX_WAIT (relative) / FUTEX_WAIT_BITSET (absolute)
-          if (dv.getInt32(addr, true) !== val) return -11n; // -EAGAIN
-          let deadline = 0;
-          if (tsPtr && tsPtr + 16 <= dv.byteLength) {
-            const sec = Number(dv.getBigInt64(tsPtr, true));
-            const nsec = Number(dv.getBigInt64(tsPtr + 8, true));
-            const tsMs = sec * 1000 + nsec / 1e6;
-            const isRealtime = (Number(b1) & 0x100) !== 0 || tsMs > 1e12;
-            if (op === 0) {
-              // FUTEX_WAIT uses a relative duration
-              deadline = performance.now() + Math.max(1, tsMs);
-            } else if (isRealtime) {
-              if (Date.now() >= tsMs) return -110n; // -ETIMEDOUT
-              deadline = tsMs;
-            } else {
-              // FUTEX_WAIT_BITSET with CLOCK_MONOTONIC uses an absolute monotonic timestamp
-              if (performance.now() >= tsMs) return -110n; // -ETIMEDOUT
-              deadline = Math.max(1, tsMs);
-            }
-          }
-          cur.state = 'WAIT_FUTEX';
-          cur.futexAddr = addr;
-          cur.futexDeadline = deadline;
-          entry.threadSwitch = true;
-          dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
-          dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
-          return 0n;
-        }
-        if (op === 1 || op === 10) { // FUTEX_WAKE / FUTEX_WAKE_BITSET
-          let woken = 0;
-          for (const t of entry.threads) {
-            if (t.state === 'WAIT_FUTEX' && t.futexAddr === addr && woken < val) {
-              t.state = 'RUNNABLE';
-              t.futexAddr = 0;
-              t.futexDeadline = 0;
-              t.retVal = 0n;
-              woken++;
-            }
-          }
-          if (woken > 0) {
-            cur.retVal = BigInt(woken);
-            entry.threadSwitch = true;
-            dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
-            dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
-            return 0n;
-          }
-          return BigInt(woken);
-        }
-        return 0n;
-      }
-      if (nrPriv === 124 && entry.threads.length > 1) { // NR_SCHED_YIELD
-        const hasOther = entry.threads.some(t => t.tid !== cur.tid && (t.state === 'NEW' || t.state === 'RUNNABLE'));
-        if (hasOther) {
-          cur.retVal = 0n;
-          entry.threadSwitch = true;
-          const dv = new DataView(entry.memory.buffer);
-          dv.setInt32(cur.asyncBase, 1, true);
-          dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
-        }
-        return 0n;
-      }
-      if (nrPriv === 93 && !cur.isMain) { // NR_EXIT for worker coroutine thread
-        const dv = new DataView(entry.memory.buffer);
-        if (cur.ctid && cur.ctid + 4 <= dv.byteLength) {
-          dv.setInt32(cur.ctid, 0, true);
-          for (const t of entry.threads) {
-            if (t.state === 'WAIT_FUTEX' && t.futexAddr === cur.ctid) {
-              t.state = 'RUNNABLE';
-              t.futexAddr = 0;
-              t.futexDeadline = 0;
-              t.retVal = 0n;
-            }
-          }
-        }
-        cur.state = 'EXITED';
-        entry.threadSwitch = true;
-        dv.setInt32(cur.asyncBase, 1, true);
+        dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
         dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
         return 0n;
       }
@@ -1303,6 +1242,7 @@ export class Vmia {
           this.#nativeWasmSyncMapped(proc, entry);
         }
         if (!r.handle) {
+          if (/^lib(GL|EGL|GLESv2)\.so(\.\d+)?$/.test(name)) return 1n; // statically linked GL/EGL in main image
           writeErr(b2, b3, r.error);
           return -1n;
         }
@@ -1314,7 +1254,10 @@ export class Vmia {
           writeErr(b2, b3, 'dlsym: null symbol');
           return 0n;
         }
-        const r = entry.dylink.resolveSymbol(Number(b0) >>> 0, symName);
+        let r = entry.dylink.resolveSymbol(Number(b0) >>> 0, symName);
+        if (r.error && (symName === 'glXGetProcAddressARB' || symName === 'glXGetProcAddress')) {
+          r = entry.dylink.resolveSymbol(Number(b0) >>> 0, 'eglGetProcAddress');
+        }
         if (r.error) {
           writeErr(b2, b3, r.error);
           return 0n;
@@ -1338,35 +1281,25 @@ export class Vmia {
     }
     const action = this.#view().getInt32(entry.actionPtr, true);
     if (action === 1) {
-      if (entry.instrumented && !entry.sigDepth) {
-        entry.exited = Number(ret & 0xffn);
+      if (!cur.isMain && cur.ctid) {
         const dv = new DataView(entry.memory.buffer);
-        dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-        dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true);
-        return 0n;
+        if (cur.ctid + 4 <= dv.byteLength) dv.setInt32(cur.ctid, 0, true);
       }
-      throw new Exit(Number(ret & 0xffn));
-    }
-    if (action === 2) {
-      const cur = entry.threads
-        ? (entry.threads.find(t => t.tid === entry.curTid) || entry.threads[0])
-        : null;
-      const hasOtherRunnable = entry.threads && cur &&
-        entry.threads.some(t => t.tid !== cur.tid && (t.state === 'NEW' || t.state === 'RUNNABLE'));
-      if (cur && !cur.isMain && hasOtherRunnable) {
-        cur.state = 'PARKED_IO';
-        cur.parkedCall = {nr: bNr, a0: b0, a1: b1, a2: b2, a3: b3, a4: b4, a5: b5};
-        entry.threadSwitch = true;
+      if (entry.instrumented && !entry.sigDepth) {
+        cur.exited = Number(ret & 0xffn);
         const dv = new DataView(entry.memory.buffer);
         dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
         dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
         return 0n;
       }
-      entry.parked = true;
-      entry.parkedCall = {nr: bNr, a0: b0, a1: b1, a2: b2, a3: b3, a4: b4, a5: b5};
+      throw new Exit(Number(ret & 0xffn));
+    }
+    if (action === 2) {
+      cur.parked = true;
+      cur.parkedCall = {nr: bNr, a0: b0, a1: b1, a2: b2, a3: b3, a4: b4, a5: b5};
       const dv = new DataView(entry.memory.buffer);
-      dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
+      dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
+      dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true); // sp
       return 0n;
     }
     if (action === 3) {
@@ -1376,32 +1309,44 @@ export class Vmia {
       const childProc = this.#view().getUint32(entry.childPtr, true);
       entry.pendingFork = {childProc, childPid: ret};
       const dv = new DataView(entry.memory.buffer);
-      dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
+      dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
+      dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true); // sp
       return 0n;
     }
     if (ret === -512n) { // synchronous SA_RESTART (-ERESTARTSYS)
-      this.#nativeWasmDeliverSignals(proc, entry);
-      if (entry.parked || entry.pendingFork) return 0n;
+      this.#nativeWasmDeliverSignals(proc, entry, cur);
+      if (cur.parked || entry.pendingFork) return 0n;
       return this.#nativeWasmSyscall(proc, bNr, b0, b1, b2, b3, b4, b5);
     }
     if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
       this.#nativeWasmSyncAll(proc, entry.memory, false);
     }
-    this.#nativeWasmDeliverSignals(proc, entry);
-    if (this.#nativeSnapReq && entry.instrumented && !entry.sigDepth && !entry.parked && !entry.pendingFork) {
+    this.#nativeWasmDeliverSignals(proc, entry, cur);
+    if (this.#nativeSnapReq && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
       // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
       entry.snapCaptured = true;
       const dv = new DataView(entry.memory.buffer);
-      dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
-      dv.setBigInt64(entry.asyncBase + 8, ret, true); // resume_ret
+      dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
+      dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true); // sp
+      dv.setBigInt64(cur.asyncBase + 8, ret, true); // resume_ret
       return 0n;
+    }
+    if (entry.threads.size > 1 && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
+      cur._sliceSc = (cur._sliceSc || 0) + 1;
+      if ((cur._sliceSc & 63) === 0 && (cur._sliceSc >= 512 || performance.now() - cur._sliceStart >= 10)) {
+        // Preemptively yield after 10ms or 512 syscalls so spin-wait loops (e.g. clock_gettime) never starve other WasmThreads.
+        cur.yielded = true;
+        cur.yieldRet = ret;
+        const dv = new DataView(entry.memory.buffer);
+        dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
+        dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
+        return 0n;
+      }
     }
     return ret;
   }
 
-  #nativeWasmDeliverSignals(proc, entry) {
+  #nativeWasmDeliverSignals(proc, entry, cur) {
     if (!entry || !this.#exports.vmia_native_wasm_pop_signal) return;
     if (!entry.sigBufPtr) {
       entry.sigBufPtr = this.#exports.vmia_alloc(40);
@@ -1474,7 +1419,7 @@ export class Vmia {
             } else {
               callSig(fn, s.sig, 0, 0);
             }
-            if (!entry.parked && !entry.pendingFork) normalReturn = true;
+            if (!cur.parked && !entry.pendingFork) normalReturn = true;
           } finally {
             entry.sigDepth = depth;
             if (normalReturn) {
@@ -1482,7 +1427,7 @@ export class Vmia {
               if (exitCode >= 0) throw new Exit(exitCode & 0xff);
             }
           }
-          if (entry.parked || entry.pendingFork) return;
+          if (cur.parked || entry.pendingFork) return;
         } else {
           const exitCode = this.#exports.vmia_native_wasm_sigreturn(proc, s.savedMask);
           if (exitCode >= 0) throw new Exit(exitCode & 0xff);
@@ -1491,11 +1436,14 @@ export class Vmia {
     }
   }
 
-  #nativeWasmResume(proc, retVal) {
+  #nativeWasmResume(proc, tid, retVal) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return;
-    const c = entry.parkedCall;
-    entry.parkedCall = null;
+    const cur = entry.threads.get(tid) ||
+      (entry.mainThread && (entry.mainThread.tid === tid || entry.mainThread.tid === 0) ? entry.mainThread : null);
+    if (!cur) return;
+    const c = cur.parkedCall;
+    cur.parkedCall = null;
     const isRestart = BigInt(retVal) === -512n; // ERESTARTSYS from SA_RESTART
     if (!c && !isRestart) return;
     if (!isRestart) {
@@ -1504,16 +1452,23 @@ export class Vmia {
       }
     }
     const dv = new DataView(entry.memory.buffer);
-    dv.setInt32(entry.asyncBase, 2, true); // REWINDING
-    dv.setBigInt64(entry.asyncBase + 8, isRestart ? -4n : BigInt(retVal), true);
+    dv.setInt32(cur.asyncBase, 2, true); // REWINDING
+    dv.setBigInt64(cur.asyncBase + 8, isRestart ? -4n : BigInt(retVal), true);
     // Defer signal delivery (and SA_RESTART) until AFTER Asyncify rewinds onto the live Wasm stack!
-    entry.postRewindRestartCall = isRestart ? c : null;
-    dv.setInt32(entry.asyncBase + 16, 1, true);
+    cur.postRewindRestartCall = isRestart ? c : null;
+    dv.setInt32(cur.asyncBase + 16, 1, true);
   }
 
-  #nativeWasmRun(proc) {
+  #nativeWasmRun(proc, tid) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return 125;
+    let cur = entry.threads.get(tid);
+    if (!cur && entry.mainThread && entry.mainThread.tid === 0) {
+      entry.mainThread.tid = tid;
+      entry.threads.set(tid, entry.mainThread);
+      cur = entry.mainThread;
+    }
+    if (!cur) return 0;
     try {
       if (entry.pendingDylinkInit && !this.#nativeWasmInitDylink(proc, entry)) {
         return 125;
@@ -1526,132 +1481,43 @@ export class Vmia {
       const getTp = entry.instance.exports.__vmia_get_tp || null;
       const setTp = entry.instance.exports.__vmia_set_tp || null;
 
-      for (let quantum = 0; quantum < 64; quantum++) {
-        let cur = entry.threads
-          ? (entry.threads.find(t => t.tid === entry.curTid) || entry.threads[0])
-          : null;
-        if (cur && cur.state === 'WAIT_FUTEX' && entry.threads) {
-          // Never re-enter a thread that is still waiting on a futex; check deadlines & pick a runnable thread.
-          const nowDate = Date.now();
-          const nowPerf = performance.now();
-          for (const t of entry.threads) {
-            if (t.state === 'WAIT_FUTEX' && t.futexDeadline > 0) {
-              const expired = t.futexDeadline > 1e12 ? nowDate >= t.futexDeadline : nowPerf >= t.futexDeadline;
-              if (expired) {
-                t.state = 'RUNNABLE';
-                t.futexAddr = 0;
-                t.futexDeadline = 0;
-                t.retVal = -110n;
-                const dv = new DataView(entry.memory.buffer);
-                dv.setInt32(t.asyncBase, 2, true);
-                dv.setBigInt64(t.asyncBase + 8, t.retVal, true);
-              }
-            }
-          }
-          const runnable = entry.threads.find(t => t.state === 'NEW' || t.state === 'RUNNABLE');
-          if (!runnable) return -2; // KERNEL_SLICE_YIELD until a futex deadline expires or I/O wakes a thread
-          entry.curTid = runnable.tid;
-          cur = runnable;
+      entry.curTid = tid;
+      entry.asyncBase = cur.asyncBase;
+      cur._sliceStart = performance.now();
+      cur._sliceSc = 0;
+      if (entry.asyncGlobal) entry.asyncGlobal.value = cur.asyncBase;
+      if (spGlobal && cur.sp !== null) spGlobal.value = cur.sp;
+      if (setTp && cur.tp !== null) setTp(cur.tp);
+
+      let r;
+      if (!cur.isMain && threadEntry) {
+        if (cur.state === 'NEW') {
+          cur.state = 'RUNNABLE';
+          new DataView(entry.memory.buffer).setInt32(cur.asyncBase, 0, true);
         }
-        if (cur && entry.asyncGlobal) {
-          entry.asyncGlobal.value = cur.asyncBase;
-          entry.asyncBase = cur.asyncBase;
-        }
-        if (cur && spGlobal && cur.sp !== null) spGlobal.value = cur.sp;
-        if (cur && setTp && cur.tp !== null) setTp(cur.tp);
-        let r;
-        if (cur && !cur.isMain && threadEntry) {
-          if (cur.state === 'NEW') {
-            cur.state = 'RUNNABLE';
-            new DataView(entry.memory.buffer).setInt32(cur.asyncBase, 0, true);
-          }
-          r = threadEntry(cur.fn, cur.arg, cur.tp || 0);
-        } else {
-          r = start();
-        }
-        if (cur && spGlobal) cur.sp = spGlobal.value;
-        if (cur && getTp) cur.tp = getTp() >>> 0;
-        if (entry.exited !== null && entry.exited !== undefined) {
-          const code = entry.exited;
-          entry.exited = null;
-          return code & 0xff;
-        }
-        if (entry.threadSwitch && entry.threads) {
-          entry.threadSwitch = false;
-          const nowDate = Date.now();
-          const nowPerf = performance.now();
-          for (const t of entry.threads) {
-            if (t.state === 'WAIT_FUTEX' && t.futexDeadline > 0) {
-              const expired = t.futexDeadline > 1e12 ? nowDate >= t.futexDeadline : nowPerf >= t.futexDeadline;
-              if (expired) {
-                t.state = 'RUNNABLE';
-                t.futexAddr = 0;
-                t.futexDeadline = 0;
-                t.retVal = -110n; // -ETIMEDOUT
-              }
-            }
-          }
-          const idx = entry.threads.findIndex(t => t.tid === entry.curTid);
-          let next = null;
-          for (let step = 1; step <= entry.threads.length; step++) {
-            const cand = entry.threads[(idx + step) % entry.threads.length];
-            if (cand.state === 'NEW' || cand.state === 'RUNNABLE') {
-              next = cand;
-              break;
-            }
-          }
-          if (!next) {
-            // Poll PARKED_IO threads in reverse so tid=1 (main GUI/Wayland thread) is polled LAST
-            // and retains the kernel waitqueue registration when returning KERNEL_SLICE_PARKED.
-            let wokeAny = false;
-            let lastParked = null;
-            for (let ti = entry.threads.length - 1; ti >= 0; --ti) {
-              const parkedT = entry.threads[ti];
-              if (parkedT.state !== 'PARKED_IO') continue;
-              lastParked = parkedT;
-              const pc = parkedT.parkedCall;
-              if (!pc) continue;
-              if (!this.#nativeWasmSyncSyscall(proc, entry.memory, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, true)) {
-                this.#nativeWasmSyncAll(proc, entry.memory, true);
-              }
-              const ret = this.#exports.vmia_native_wasm_syscall(
-                proc, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, entry.actionPtr, entry.childPtr,
-              );
-              const act = this.#view().getInt32(entry.actionPtr, true);
-              if (act !== 2) {
-                if (!this.#nativeWasmSyncSyscall(proc, entry.memory, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, false, ret)) {
-                  this.#nativeWasmSyncAll(proc, entry.memory, false);
-                }
-                entry.curTid = parkedT.tid;
-                entry.asyncBase = parkedT.asyncBase;
-                parkedT.state = 'RUNNABLE';
-                parkedT.parkedCall = null;
-                entry.parkedCall = null;
-                const dv = new DataView(entry.memory.buffer);
-                dv.setInt32(parkedT.asyncBase, 2, true);
-                dv.setBigInt64(parkedT.asyncBase + 8, ret, true);
-                wokeAny = true;
-                break;
-              }
-            }
-            if (wokeAny) continue;
-            if (lastParked) {
-              entry.curTid = lastParked.tid;
-              entry.asyncBase = lastParked.asyncBase;
-              entry.parkedCall = lastParked.parkedCall;
-              return -1; // KERNEL_SLICE_PARKED
-            }
-            return -2; // KERNEL_SLICE_YIELD
-          }
-          entry.curTid = next.tid;
-          if (next.state === 'RUNNABLE') {
-            const dv = new DataView(entry.memory.buffer);
-            dv.setInt32(next.asyncBase, 2, true); // REWINDING
-            dv.setBigInt64(next.asyncBase + 8, next.retVal, true);
-          }
-          continue;
-        }
-        if (entry.snapCaptured) {
+        r = threadEntry(cur.fn, cur.arg, cur.tp || 0);
+      } else {
+        r = start();
+      }
+
+      if (spGlobal) cur.sp = spGlobal.value;
+      if (getTp) cur.tp = getTp() >>> 0;
+
+      if (cur.exited !== null && cur.exited !== undefined) {
+        const code = cur.exited;
+        cur.exited = null;
+        if (!cur.isMain) entry.threads.delete(tid);
+        return code & 0xff;
+      }
+      if (cur.yielded) {
+        cur.yielded = false;
+        const dv = new DataView(entry.memory.buffer);
+        dv.setInt32(cur.asyncBase, 2, true); // REWINDING
+        dv.setBigInt64(cur.asyncBase + 8, cur.yieldRet, true);
+        dv.setInt32(cur.asyncBase + 16, 0, true);
+        return -2; // KERNEL_SLICE_YIELD
+      }
+      if (entry.snapCaptured) {
         entry.snapCaptured = false;
         const req = this.#nativeSnapReq;
         this.#nativeSnapReq = null;
@@ -1659,7 +1525,7 @@ export class Vmia {
         req?.resolve(snapBytes);
         if (req?.exit) return 0;
         // Live snapshot without --exit: rewind and continue running!
-        new DataView(entry.memory.buffer).setInt32(entry.asyncBase, 2, true);
+        new DataView(entry.memory.buffer).setInt32(cur.asyncBase, 2, true);
         return -2; // KERNEL_SLICE_YIELD
       }
       if (entry.pendingFork) {
@@ -1669,7 +1535,7 @@ export class Vmia {
         let childInst, childAsyncGlobal, childMem, childDylink;
         if (entry.dylink && (entry.isPicMain || entry.dylink.libs.size > 0)) {
           childAsyncGlobal = entry.dynamicAsyncBase
-            ? new WebAssembly.Global({value: 'i32', mutable: true}, entry.asyncBase)
+            ? new WebAssembly.Global({value: 'i32', mutable: true}, cur.asyncBase)
             : null;
           const cloned = entry.dylink.cloneForFork({
             parentMemBytes: parentBytes.byteLength,
@@ -1687,7 +1553,7 @@ export class Vmia {
           // Overwrite AFTER instantiation so active data segments do not clobber parent state!
           new Uint8Array(childMem.buffer).set(parentBytes);
         } else {
-          const made = this.#nativeWasmMakeInstance(childProc, entry.mod, entry.dynamicAsyncBase, entry.asyncBase);
+          const made = this.#nativeWasmMakeInstance(childProc, entry.mod, entry.dynamicAsyncBase, cur.asyncBase);
           childInst = made.instance;
           childAsyncGlobal = made.asyncGlobal;
           childMem = childInst.exports.memory;
@@ -1724,49 +1590,58 @@ export class Vmia {
           childDylink.registerExports(childInst, 0, true);
         }
         const parentDv = new DataView(entry.memory.buffer);
-        parentDv.setInt32(entry.asyncBase, 2, true); // REWINDING
-        parentDv.setBigInt64(entry.asyncBase + 8, childPid, true);
-        parentDv.setInt32(entry.asyncBase + 16, 1, true); // drain any signal queued at fork() exit
+        parentDv.setInt32(cur.asyncBase, 2, true); // REWINDING
+        parentDv.setBigInt64(cur.asyncBase + 8, childPid, true);
+        parentDv.setInt32(cur.asyncBase + 16, 1, true); // drain any signal queued at fork() exit
         const childDv = new DataView(childMem.buffer);
-        childDv.setInt32(entry.asyncBase, 2, true); // REWINDING
-        childDv.setBigInt64(entry.asyncBase + 8, 0n, true);
-        childDv.setInt32(entry.asyncBase + 16, 0, true);
+        childDv.setInt32(cur.asyncBase, 2, true); // REWINDING
+        childDv.setBigInt64(cur.asyncBase + 8, 0n, true);
+        childDv.setInt32(cur.asyncBase + 16, 0, true);
         const childActionPtr = this.#exports.vmia_alloc(4);
         const childChildPtr = this.#exports.vmia_alloc(4);
         const childMain = {
-          tid: 1, isMain: true, fn: 0, arg: 0, tp: cur ? cur.tp : null, ctid: 0,
-          asyncBase: entry.asyncBase, sp: cur ? cur.sp : null, state: 'RUNNABLE',
-          futexAddr: 0, futexDeadline: 0, retVal: 0n, parkedCall: null,
+          tid: 0, isMain: true, fn: 0, arg: 0, tp: cur.tp, ctid: 0,
+          asyncBase: cur.asyncBase, sp: cur.sp, state: 'RUNNABLE',
+          parked: false, parkedCall: null, postRewindRestartCall: null,
+          yielded: false, yieldRet: 0n, exited: null,
         };
         this.#nativeWasm.set(childProc, {
           rawBytes: entry.rawBytes, mod: entry.mod, instance: childInst, memory: childMem,
           actionPtr: childActionPtr, childPtr: childChildPtr,
-          asyncGlobal: childAsyncGlobal, asyncBase: entry.asyncBase,
+          asyncGlobal: childAsyncGlobal, asyncBase: cur.asyncBase,
           dynamicAsyncBase: entry.dynamicAsyncBase,
           mappedBytes: childMem.buffer.byteLength >>> 0,
           instrumented: entry.instrumented, fpCastEmu: entry.fpCastEmu, stats: entry.stats,
-          pendingFork: null, parked: false, parkedCall: null, snapCaptured: false,
+          pendingFork: null, snapCaptured: false,
           dylink: childDylink, dylinkInfo: entry.dylinkInfo,
           isPicMain: entry.isPicMain, pendingDylinkInit: false,
           dlScratchBase: entry.dlScratchBase,
-          threads: [childMain], curTid: 1, nextTid: 2, threadSwitch: false,
+          mainThread: childMain, threads: new Map(), curTid: 0,
         });
         return -2; // KERNEL_SLICE_YIELD
       }
-      if (entry.parked) {
-        entry.parked = false;
+      if (cur.parked) {
+        cur.parked = false;
         return -1; // KERNEL_SLICE_PARKED
       }
-      if (cur && !cur.isMain) {
-        cur.state = 'EXITED';
-        entry.threadSwitch = true;
-        continue;
+      if (!cur.isMain) {
+        if (cur.ctid) {
+          const dv = new DataView(entry.memory.buffer);
+          if (cur.ctid + 4 <= dv.byteLength) dv.setInt32(cur.ctid, 0, true);
+        }
+        entry.threads.delete(tid);
+        return 0;
       }
       return typeof r === 'number' ? (r & 0xff) : 0;
-      }
-      return -2; // KERNEL_SLICE_YIELD
     } catch (e) {
       if (e instanceof ExecveReplaced) return -2; // KERNEL_SLICE_YIELD: run new execve image
+      if (!cur.isMain) {
+        if (cur.ctid) {
+          const dv = new DataView(entry.memory.buffer);
+          if (cur.ctid + 4 <= dv.byteLength) dv.setInt32(cur.ctid, 0, true);
+        }
+        entry.threads.delete(tid);
+      }
       if (e instanceof Exit) return e.code & 0xff;
       if (globalThis.__vmiaLogTrap) console.error('vmia: native wasm trap:', e);
       return 125;
@@ -3164,6 +3039,7 @@ export class Vmia {
       // Receive HTTP response until EOF or full Content-Length
       const parts = [];
       let total = 0;
+      let idleTicks = 0;
       let headerEnd = -1;
       let contentLength = -1;
       for (;;) {
@@ -3193,6 +3069,12 @@ export class Vmia {
           break;
         } else if (n === -11) {
           this.#poke();
+          // Nudge epoll_pwait on Boost.Asio io_thread if eventfd edge didn't wake a parked wait_native.
+          if (total === 0 && ++idleTicks % 12 === 0) {
+            const wref = Number(this.#exports.vmia_loopback_connect(port >>> 0));
+            if (wref > 0) this.#exports.vmia_loopback_close(wref >>> 0);
+            this.#poke();
+          }
           await new Promise(r => setTimeout(r, 8));
         } else {
           throw new Error(`loopbackHttp recv failed: ${n}`);

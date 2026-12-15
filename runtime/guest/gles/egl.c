@@ -509,3 +509,6 @@ EGL_EXPORT void *eglGetProcAddress(const char *name) {
     if (gles_streq(name, "eglCreatePlatformWindowSurfaceEXT")) return (void *)eglCreatePlatformWindowSurfaceEXT;
     return vmia_gles_lookup_proc(name);
 }
+
+EGL_EXPORT void *glXGetProcAddress(const char *name) { return eglGetProcAddress(name); }
+EGL_EXPORT void *glXGetProcAddressARB(const char *name) { return eglGetProcAddress(name); }

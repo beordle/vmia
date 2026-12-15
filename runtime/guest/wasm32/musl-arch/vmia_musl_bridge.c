@@ -1076,6 +1076,14 @@ int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...) {
     return (int)pid;
 }
 
+void __unmapself(void *base, size_t size) {
+    if (base && size) {
+        __vmia_musl_syscall(VNR_MUNMAP, (long)(uintptr_t)base, (long)size, 0, 0, 0, 0);
+    }
+    __vmia_musl_syscall(93 /* NR_EXIT */, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
 void __restore(void) {}
 void __restore_rt(void) {}
 const char __cp_begin[1] = {0}, __cp_end[1] = {0}, __cp_cancel[1] = {0};
