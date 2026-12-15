@@ -1014,6 +1014,7 @@ export function instrumentNativeWasm(bytes) {
   const definedFuncTypeIdxs = [];
   const allTagTypes = [];
   let meta = null;
+  let hasDylink = false;
 
   for (const sec of sections) {
     let p = sec.dataStart;
@@ -1083,7 +1084,9 @@ export function instrumentNativeWasm(bytes) {
       let nlen; [nlen, p] = readUleb(buf, p);
       const name = new TextDecoder().decode(buf.subarray(p, p + nlen));
       p += nlen;
-      if (name === 'vmia.meta' && sec.dataEnd - p >= 12) {
+      if (name === 'dylink.0') {
+        hasDylink = true;
+      } else if (name === 'vmia.meta' && sec.dataEnd - p >= 12) {
         const dv = new DataView(buf.buffer, buf.byteOffset + p, sec.dataEnd - p);
         if (buf[p] === 0x56 && buf[p + 1] === 0x4d && buf[p + 2] === 0x49 && buf[p + 3] === 0x41) {
           const flags = dv.getUint32(4, true);
@@ -1095,7 +1098,7 @@ export function instrumentNativeWasm(bytes) {
     }
   }
 
-  if (syscallFuncIdx < 0 || (meta && (meta.flags & 1) === 0)) {
+  if ((syscallFuncIdx < 0 && (!hasDylink || numImportedFuncs === 0)) || (meta && (meta.flags & 1) === 0)) {
     return {
       bytes: buf,
       dynamicAsyncBase: false,
@@ -1125,9 +1128,26 @@ export function instrumentNativeWasm(bytes) {
     }
   }
 
-  // Taint analysis: bitset from vmia.meta or fast call + call_indirect opcode scan
-  const tainted = new Set([syscallFuncIdx]);
-  const taintedSigs = new Set([typeSig(allFuncTypes[syscallFuncIdx])]);
+  // Taint analysis: bitset from vmia.meta or fast call + call_indirect opcode scan.
+  // For dylink.0 shared libraries without a direct vmia.syscall import, any imported function
+  // (e.g. env.usleep, env.printf, env.read) can transitively invoke vmia.syscall in main.
+  const tainted = new Set();
+  const taintedSigs = new Set();
+  const seedQueue = [];
+  if (syscallFuncIdx >= 0) {
+    tainted.add(syscallFuncIdx);
+    taintedSigs.add(typeSig(allFuncTypes[syscallFuncIdx]));
+    seedQueue.push(syscallFuncIdx);
+  }
+  if (hasDylink) {
+    for (let i = 0; i < numImportedFuncs; ++i) {
+      if (!tainted.has(i)) {
+        tainted.add(i);
+        taintedSigs.add(typeSig(allFuncTypes[i]));
+        seedQueue.push(i);
+      }
+    }
+  }
   if (meta && (meta.flags & 2) && meta.bitset.length > 0) {
     for (let i = 0; i < numDefined; ++i) {
       if ((meta.bitset[i >> 3] >> (i & 7)) & 1) {
@@ -1161,7 +1181,7 @@ export function instrumentNativeWasm(bytes) {
         p = st.next;
       }
     }
-    const queue = [syscallFuncIdx];
+    const queue = seedQueue;
     for (let head = 0; head < queue.length; ++head) {
       const cal = queue[head];
       const callers = callersOf.get(cal);

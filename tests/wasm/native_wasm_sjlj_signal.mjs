@@ -1793,16 +1793,17 @@ await runCheck('sysv_msg_queue_abi', '/bin/test_rt7', ['sysv_msg'], 0, 'SYSV_MSG
     stdout: b => {
       out += dec.decode(b, { stream: true });
       if (!snapPromise && out.includes('SNAP_READY')) {
-        snapPromise = vm.snapshotNativeWasm().catch(e => { snapErr = e; });
+        snapPromise = vm.snapshotNativeWasm().catch(e => { snapErr = e; return null; });
       }
     },
     stderr: b => { err += dec.decode(b, { stream: true }); },
   });
   vm.image('root', packBytes);
   const st = await vm.run(['run', '--root', 'root', '/bin/test_rt7', 'pic_snap_probe']);
-  if (snapPromise) await snapPromise;
-  if (st !== 0 || !out.includes('SNAP_SURVIVED') || !snapErr || !String(snapErr.message).includes('PIC')) {
-    console.error('FAIL pic_snapshot_rejects_cleanly status=', st, 'snapErr=', snapErr, 'stdout=', out, 'stderr=', err);
+  const snapBytes = snapPromise ? await snapPromise : null;
+  const decodedSnap = snapBytes ? Vmia.decodeNativeWasmSnapshot(snapBytes) : null;
+  if (st !== 0 || !out.includes('SNAP_SURVIVED') || snapErr || !decodedSnap || !(decodedSnap.flags & 1) || !decodedSnap.dylinkMeta) {
+    console.error('FAIL pic_live_snapshot_v3 status=', st, 'snapErr=', snapErr, 'stdout=', out, 'stderr=', err);
     process.exit(1);
   }
 }

@@ -535,6 +535,36 @@ export class Vmia {
     if (!entry.pendingDylinkInit) return true;
     entry.pendingDylinkInit = false;
     const ctx = entry.dylink;
+    if (entry.pendingSnapRestore) {
+      const snap = entry.pendingSnapRestore;
+      entry.pendingSnapRestore = null;
+      const mem = entry.memory;
+      const needPages = snap.memBytes > mem.buffer.byteLength
+        ? (snap.memBytes - mem.buffer.byteLength) >>> 16 : 0;
+      if (needPages > 0) mem.grow(needPages);
+      const restoredMain = ctx.restoreFromSnapshot(
+        snap.dylinkMeta, entry.mod, entry.isPicMain, entry.dynamicAsyncBase,
+      );
+      if (restoredMain) entry.instance = restoredMain;
+      const dst = new Uint8Array(mem.buffer);
+      dst.fill(0, 0, snap.memBytes);
+      for (const {idx, data} of snap.pages) {
+        dst.set(data, idx * 65536);
+      }
+      entry.asyncBase = snap.asyncBase;
+      if (entry.asyncGlobal) entry.asyncGlobal.value = snap.asyncBase;
+      if (snap.stackPointer) {
+        const spGlobal = entry.instance?.exports?.__stack_pointer instanceof WebAssembly.Global
+          ? entry.instance.exports.__stack_pointer : ctx.stackPointer;
+        if (spGlobal) spGlobal.value = snap.stackPointer >>> 0;
+      }
+      if (snap.dylinkMeta?.tlsBase && entry.instance?.exports?.__tls_base instanceof WebAssembly.Global) {
+        try { entry.instance.exports.__tls_base.value = snap.dylinkMeta.tlsBase >>> 0; } catch {}
+      }
+      new DataView(mem.buffer).setInt32(snap.asyncBase, 2, true); // REWINDING
+      this.#nativeWasmSyncMapped(proc, entry);
+      return true;
+    }
     const info = entry.dylinkInfo;
     // Load NEEDED shared libraries from guest VFS before instantiating PIC main module
     for (const dep of info.needed) {
@@ -552,7 +582,9 @@ export class Vmia {
     ctx.mainModule = entry.mod;
     ctx.mainInstance = inst;
     ctx.mainMemBase = mainMemBase;
+    ctx.mainMemSize = info.memSize >>> 0;
     ctx.mainTableBase = mainTableBase;
+    ctx.mainTableSize = info.tableSize >>> 0;
     ctx.mainDynamicAsyncBase = entry.dynamicAsyncBase;
     ctx.registerExports(inst, mainMemBase, true);
 
@@ -678,32 +710,36 @@ export class Vmia {
       }
 
       let asyncBase = res.asyncBase;
+      let pendingSnapRestore = null;
       if (this.#nativeSnapRestore) {
-        if (isPicMain) {
-          this.#nativeSnapRestore = null;
-          throw new Error('native wasm snapshot restore not supported for PIC/dylink modules');
-        }
         const snap = this.#nativeSnapRestore;
         this.#nativeSnapRestore = null;
-        const needPages = snap.memBytes > mem.buffer.byteLength
-          ? (snap.memBytes - mem.buffer.byteLength) >>> 16 : 0;
-        if (needPages > 0) mem.grow(needPages);
-        const dst = new Uint8Array(mem.buffer);
-        dst.fill(0);
-        for (const {idx, data} of snap.pages) {
-          dst.set(data, idx * 65536);
+        if (isPicMain || snap.dylinkMeta) {
+          // Defer restoration to #nativeWasmInitDylink so VFS reads for loaded .so files work cleanly.
+          pendingSnapRestore = snap;
+          pendingDylinkInit = true;
+          asyncBase = snap.asyncBase;
+        } else {
+          const needPages = snap.memBytes > mem.buffer.byteLength
+            ? (snap.memBytes - mem.buffer.byteLength) >>> 16 : 0;
+          if (needPages > 0) mem.grow(needPages);
+          const dst = new Uint8Array(mem.buffer);
+          dst.fill(0);
+          for (const {idx, data} of snap.pages) {
+            dst.set(data, idx * 65536);
+          }
+          if (!res.dynamicAsyncBase && snap.asyncBase !== res.asyncBase) {
+            throw new Error('native wasm snapshot asyncBase mismatch');
+          }
+          asyncBase = snap.asyncBase;
+          if (asyncGlobal) asyncGlobal.value = asyncBase;
+          if (snap.stackPointer) {
+            const spGlobal = inst?.exports?.__stack_pointer instanceof WebAssembly.Global
+              ? inst.exports.__stack_pointer : dylink?.stackPointer;
+            if (spGlobal) spGlobal.value = snap.stackPointer >>> 0;
+          }
+          new DataView(mem.buffer).setInt32(asyncBase, 2, true); // REWINDING
         }
-        if (!res.dynamicAsyncBase && snap.asyncBase !== res.asyncBase) {
-          throw new Error('native wasm snapshot asyncBase mismatch');
-        }
-        asyncBase = snap.asyncBase;
-        if (asyncGlobal) asyncGlobal.value = asyncBase;
-        if (snap.stackPointer) {
-          const spGlobal = inst?.exports?.__stack_pointer instanceof WebAssembly.Global
-            ? inst.exports.__stack_pointer : dylink?.stackPointer;
-          if (spGlobal) spGlobal.value = snap.stackPointer >>> 0;
-        }
-        new DataView(mem.buffer).setInt32(asyncBase, 2, true); // REWINDING
       } else if (res.dynamicAsyncBase) {
         // Dynamically allocate 1 dedicated 64 KiB page at the top of guest memory for async_stack:
         // zero collision with guest data/stack, no --global-base linker flag required!
@@ -720,8 +756,8 @@ export class Vmia {
         mappedBytes: mem.buffer.byteLength >>> 0,
         instrumented: res.instrumented, stats: res.stats,
         pendingFork: null, parked: false, parkedCall: null, snapCaptured: false,
-        dylink, dylinkInfo, isPicMain, isSharedMem, pendingDylinkInit, dlScratchBase: 0,
-        guestWorkers: new Set(),
+        dylink, dylinkInfo, isPicMain, isSharedMem, pendingDylinkInit, pendingSnapRestore,
+        dlScratchBase: 0, guestWorkers: new Set(),
       });
       return mem.buffer.byteLength >>> 0;
     } catch {
@@ -1206,8 +1242,8 @@ export class Vmia {
       }
     }
 
-    // VMIA native wasm32 dynamic linking private syscalls (dlopen / dlsym / dlclose)
-    if (nrPriv === 0x564d0001 || nrPriv === 0x564d0002 || nrPriv === 0x564d0003) {
+    // VMIA native wasm32 dynamic linking private syscalls (dlopen / dlsym / dlclose / dladdr)
+    if (nrPriv === 0x564d0001 || nrPriv === 0x564d0002 || nrPriv === 0x564d0003 || nrPriv === 0x564d0007) {
       const readCstr = addr => {
         const a = Number(addr) >>> 0;
         if (!a) return null;
@@ -1258,6 +1294,24 @@ export class Vmia {
         }
         return BigInt(r.addr >>> 0);
       }
+      if (nrPriv === 0x564d0007) { // NR_VMIA_DLADDR(addr, outPtrs[2], fnameBuf, fnameCap, snameBuf, snameCap)
+        const info = entry.dylink?.dladdr(Number(b0) >>> 0);
+        if (!info) return 0n;
+        const outPtr = Number(b1) >>> 0;
+        const buf = new Uint8Array(entry.memory.buffer);
+        if (outPtr && outPtr + 8 <= buf.length) {
+          const dv = new DataView(entry.memory.buffer);
+          dv.setUint32(outPtr, info.fbase >>> 0, true);
+          dv.setUint32(outPtr + 4, info.saddr >>> 0, true);
+        }
+        if (info.fname) writeErr(b2, b3, info.fname);
+        let mask = 1n;
+        if (info.sname) {
+          writeErr(b4, b5, info.sname);
+          mask |= 2n;
+        }
+        return mask;
+      }
       return BigInt(entry.dylink.closeLibrary(Number(b0) >>> 0));
     }
     if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, true)) {
@@ -1304,19 +1358,13 @@ export class Vmia {
     }
     this.#nativeWasmDeliverSignals(proc, entry);
     if (this.#nativeSnapReq && entry.instrumented && !entry.sigDepth && !entry.parked && !entry.pendingFork) {
-      if (entry.isPicMain || (entry.dylink && entry.dylink.libs.size > 0)) {
-        const req = this.#nativeSnapReq;
-        this.#nativeSnapReq = null;
-        req?.reject?.(new Error('native wasm snapshot not supported for PIC/dylink processes'));
-      } else {
-        // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
-        entry.snapCaptured = true;
-        const dv = new DataView(entry.memory.buffer);
-        dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-        dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
-        dv.setBigInt64(entry.asyncBase + 8, ret, true); // resume_ret
-        return 0n;
-      }
+      // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
+      entry.snapCaptured = true;
+      const dv = new DataView(entry.memory.buffer);
+      dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
+      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
+      dv.setBigInt64(entry.asyncBase + 8, ret, true); // resume_ret
+      return 0n;
     }
     return ret;
   }
@@ -1561,16 +1609,19 @@ export class Vmia {
     }
   }
 
-  // Portable binary snapshot format ("VMIAWASM", v2; v1 still decoded) for native WASM guests:
+  // Portable binary snapshot format ("VMIAWASM", v3; v1 & v2 still decoded) for native WASM guests:
   //   [0..8)   "VMIAWASM"
-  //   [8..12)  u32 version = 2
+  //   [8..12)  u32 version = 3
   //   [12..16) u32 asyncBase
   //   [16..20) u32 memBytes
   //   [20..24) u32 rawWasmLen
   //   [24..28) u32 nonZeroPageCount
-  //   [28..32) u32 stackPointer (v2)
+  //   [28..32) u32 stackPointer (v2+)
+  //   [32..36) u32 flags (v3: bit0 = isPicMain, bit1 = hasDylinkMeta)
+  //   [36..40) u32 dylinkMetaLen (v3: UTF-8 JSON length of loaded .so / GOT / table metadata)
   //   [...]    rawWasmBytes (uninstrumented, so any host/JIT can re-instrument & run it)
   //   [...]    for each non-zero 64 KiB page: u32 pageIdx + 65536 bytes
+  //   [...]    dylinkMeta UTF-8 JSON (v3, when dylinkMetaLen > 0)
   #encodeNativeWasmSnapshot(entry) {
     const mem = new Uint8Array(entry.memory.buffer);
     const numPages = mem.byteLength >>> 16;
@@ -1581,23 +1632,30 @@ export class Vmia {
       for (let k = 0; k < 65536; ++k) { if (slice[k] !== 0) { nonZero = true; break; } }
       if (nonZero) pages.push({idx: i, slice});
     }
-    if (entry.isPicMain || (entry.dylink && entry.dylink.libs.size > 0)) {
-      throw new Error('native wasm snapshot not supported for PIC/dylink processes');
-    }
+    const hasDylink = !!(entry.dylink && (entry.isPicMain || entry.dylink.libs.size > 0));
+    const tlsGlobal = entry.instance?.exports?.__tls_base instanceof WebAssembly.Global
+      ? entry.instance.exports.__tls_base : null;
+    const tlsBase = tlsGlobal ? (tlsGlobal.value >>> 0) : 0;
+    const dylinkMetaBytes = hasDylink
+      ? new TextEncoder().encode(JSON.stringify(entry.dylink.exportSnapshotMeta(tlsBase)))
+      : new Uint8Array(0);
+    const flags = (entry.isPicMain ? 1 : 0) | (dylinkMetaBytes.length > 0 ? 2 : 0);
     const spGlobal = entry.instance?.exports?.__stack_pointer instanceof WebAssembly.Global
       ? entry.instance.exports.__stack_pointer : entry.dylink?.stackPointer;
     const stackPointer = spGlobal ? (spGlobal.value >>> 0) : 0;
-    const total = 32 + entry.rawBytes.length + pages.length * (4 + 65536);
+    const total = 40 + entry.rawBytes.length + pages.length * (4 + 65536) + dylinkMetaBytes.length;
     const out = new Uint8Array(total);
     const dv = new DataView(out.buffer);
     out.set([0x56, 0x4d, 0x49, 0x41, 0x57, 0x41, 0x53, 0x4d], 0); // "VMIAWASM"
-    dv.setUint32(8, 2, true);
+    dv.setUint32(8, 3, true);
     dv.setUint32(12, entry.asyncBase >>> 0, true);
     dv.setUint32(16, mem.byteLength >>> 0, true);
     dv.setUint32(20, entry.rawBytes.length >>> 0, true);
     dv.setUint32(24, pages.length >>> 0, true);
     dv.setUint32(28, stackPointer, true);
-    let at = 32;
+    dv.setUint32(32, flags >>> 0, true);
+    dv.setUint32(36, dylinkMetaBytes.length >>> 0, true);
+    let at = 40;
     out.set(entry.rawBytes, at);
     at += entry.rawBytes.length;
     for (const {idx, slice} of pages) {
@@ -1605,6 +1663,9 @@ export class Vmia {
       at += 4;
       out.set(slice, at);
       at += 65536;
+    }
+    if (dylinkMetaBytes.length > 0) {
+      out.set(dylinkMetaBytes, at);
     }
     return out;
   }
@@ -1616,18 +1677,22 @@ export class Vmia {
     if (magic !== 'VMIAWASM') throw new Error(`bad snapshot magic: ${magic}`);
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     const version = dv.getUint32(8, true);
-    if (version !== 1 && version !== 2) throw new Error(`unsupported snapshot version: ${version}`);
-    const hdrSize = version === 2 ? 32 : 28;
+    if (version !== 1 && version !== 2 && version !== 3) {
+      throw new Error(`unsupported snapshot version: ${version}`);
+    }
+    const hdrSize = version === 3 ? 40 : (version === 2 ? 32 : 28);
     if (buf.length < hdrSize) throw new Error('native wasm snapshot header truncated');
     const asyncBase = dv.getUint32(12, true);
     const memBytes = dv.getUint32(16, true);
     const rawLen = dv.getUint32(20, true);
     const pageCount = dv.getUint32(24, true);
-    const stackPointer = version === 2 ? dv.getUint32(28, true) : 0;
+    const stackPointer = version >= 2 ? dv.getUint32(28, true) : 0;
+    const flags = version >= 3 ? dv.getUint32(32, true) : 0;
+    const dylinkMetaLen = version >= 3 ? dv.getUint32(36, true) : 0;
     if ((memBytes & 0xffff) !== 0 || asyncBase + 24 > memBytes) {
       throw new Error('native wasm snapshot invalid memory bounds');
     }
-    if (hdrSize + rawLen > buf.length || hdrSize + rawLen + pageCount * 65540 > buf.length) {
+    if (hdrSize + rawLen + pageCount * 65540 + dylinkMetaLen > buf.length) {
       throw new Error('native wasm snapshot truncated');
     }
     let at = hdrSize;
@@ -1644,7 +1709,11 @@ export class Vmia {
       at += 65536;
       pages.push({idx, data});
     }
-    return {rawBytes, asyncBase, memBytes, stackPointer, pages};
+    let dylinkMeta = null;
+    if (dylinkMetaLen > 0) {
+      dylinkMeta = JSON.parse(new TextDecoder().decode(buf.subarray(at, at + dylinkMetaLen)));
+    }
+    return {rawBytes, asyncBase, memBytes, stackPointer, flags, pages, dylinkMeta};
   }
 
   // Request a snapshot of the running native WASM guest at its next syscall boundary.

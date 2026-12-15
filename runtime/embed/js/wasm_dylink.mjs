@@ -109,7 +109,11 @@ export class WasmDylinkContext {
     this.mainModule = null;
     this.mainExports = new Map();
     this.mainMemBase = 0;
+    this.mainMemSize = 0;
     this.mainTableBase = 0;
+    this.mainTableSize = 0;
+    this.mainPath = null; // lazily resolved from /proc/self/cmdline
+    this.currentDlsymCaller = 1; // handle of module currently calling dlsym() (1 = main)
     this.mainDynamicAsyncBase = false;
     this.isPicMain = false;
     this.extraSearchPaths = null; // lazily parsed from /proc/self/environ + run -e LD_LIBRARY_PATH
@@ -238,7 +242,7 @@ export class WasmDylinkContext {
     return base;
   }
 
-  buildImports(mod, memBase, tableBase, dynamicAsyncBase, isGlobal = true, localGot = null) {
+  buildImports(mod, memBase, tableBase, dynamicAsyncBase, isGlobal = true, localGot = null, callerHandleBox = null) {
     const vmiaImports = {
       syscall: (nr, a0, a1, a2, a3, a4, a5) =>
         this.syscallFn(nr, a0, a1, a2, a3, a4, a5),
@@ -288,10 +292,17 @@ export class WasmDylinkContext {
         if (Object.prototype.hasOwnProperty.call(envImports, imp.name)) continue;
         if (imp.kind === 'function') {
           const sym = this.symbols.get(imp.name);
-          if (sym && sym.kind === 'function') {
-            envImports[imp.name] = sym.fn;
+          const baseFn = (sym && sym.kind === 'function') ? sym.fn : this.#getDeferredFn(imp.name);
+          if (callerHandleBox && (imp.name === 'dlsym' || imp.name === '__dlsym_time64')) {
+            // Tag caller handle so dlsym(RTLD_NEXT, ...) skips this DSO and searches strictly after it.
+            envImports[imp.name] = (h, s) => {
+              const prev = this.currentDlsymCaller;
+              this.currentDlsymCaller = callerHandleBox.handle || 1;
+              try { return baseFn(h, s); }
+              finally { this.currentDlsymCaller = prev; }
+            };
           } else {
-            envImports[imp.name] = this.#getDeferredFn(imp.name);
+            envImports[imp.name] = baseFn;
           }
         } else if (imp.kind === 'global') {
           if (selfExports && selfExports.has(imp.name) && !this.symbols.has(imp.name)) {
@@ -430,6 +441,7 @@ export class WasmDylinkContext {
 
     let res, mod, dylinkInfo, memBase, tableBase, instance;
     const localGot = isGlobal ? null : {mem: new Map(), func: new Map()};
+    const callerHandleBox = {handle: 0};
     const depHandles = [];
     this.loadingPaths.add(found.path);
     try {
@@ -451,7 +463,7 @@ export class WasmDylinkContext {
 
       memBase = this.allocPages(dylinkInfo.memSize, dylinkInfo.memAlign);
       tableBase = this.allocTable(dylinkInfo.tableSize);
-      const imports = this.buildImports(mod, memBase, tableBase, res.dynamicAsyncBase, isGlobal, localGot);
+      const imports = this.buildImports(mod, memBase, tableBase, res.dynamicAsyncBase, isGlobal, localGot, callerHandleBox);
       instance = new WebAssembly.Instance(mod, imports);
     } catch (e) {
       for (const dh of depHandles) this.closeLibrary(dh);
@@ -465,6 +477,7 @@ export class WasmDylinkContext {
     pendingCtors.push(instance);
 
     const handle = this.nextHandle++;
+    callerHandleBox.handle = handle;
     const record = {
       handle,
       name,
@@ -516,19 +529,24 @@ export class WasmDylinkContext {
     let sym = null;
     if (handle === 0 || handle === 1) { // RTLD_DEFAULT / dlopen(NULL)
       sym = this.symbols.get(name) || null;
-    } else if (handle === 0xffffffff) { // RTLD_NEXT: next global definition strictly after the primary one
-      const first = this.symbols.get(name) || null;
-      let firstInLibs = false;
-      for (const lib of this.libs.values()) {
-        if (lib.isGlobal && lib.exports.get(name) === first) { firstInLibs = true; break; }
-      }
-      let seenFirst = !firstInLibs; // if primary came from main, we are already past it
-      for (const lib of this.libs.values()) {
-        if (!lib.isGlobal) continue;
-        const cand = lib.exports.get(name);
-        if (!cand) continue;
-        if (!seenFirst) { if (cand === first) seenFirst = true; continue; }
-        if (cand !== first) { sym = cand; break; }
+    } else if (handle === 0xffffffff) { // RTLD_NEXT: next global definition strictly after caller object
+      const caller = this.currentDlsymCaller || 1;
+      if (caller === 1) {
+        // Called from main executable: search global loaded libraries in load order, skipping main's own definition.
+        for (const lib of this.libs.values()) {
+          if (!lib.isGlobal) continue;
+          const cand = lib.exports.get(name);
+          if (cand) { sym = cand; break; }
+        }
+      } else {
+        // Called from a shared library: search global libraries loaded strictly AFTER caller.
+        let passedCaller = false;
+        for (const lib of this.libs.values()) {
+          if (lib.handle === caller) { passedCaller = true; continue; }
+          if (!passedCaller || !lib.isGlobal) continue;
+          const cand = lib.exports.get(name);
+          if (cand) { sym = cand; break; }
+        }
       }
     } else {
       const root = this.libs.get(handle);
@@ -694,7 +712,10 @@ export class WasmDylinkContext {
       try { childMainInst.exports.__tls_base.value = this.mainInstance.exports.__tls_base.value; } catch {}
     }
     child.mainMemBase = this.mainMemBase;
+    child.mainMemSize = this.mainMemSize;
     child.mainTableBase = this.mainTableBase;
+    child.mainTableSize = this.mainTableSize;
+    child.mainPath = this.mainPath;
     child.mainDynamicAsyncBase = this.mainDynamicAsyncBase;
     const childMainExports = child.registerExports(childMainInst, this.mainMemBase, true);
 
@@ -714,7 +735,7 @@ export class WasmDylinkContext {
       const useLocal = lib.usedLocalGot !== undefined ? lib.usedLocalGot : !lib.isGlobal;
       const cLocalGot = useLocal ? {mem: new Map(), func: new Map()} : null;
       const imports = child.buildImports(
-        lib.mod, lib.memBase, lib.tableBase, lib.dynamicAsyncBase, !useLocal, cLocalGot,
+        lib.mod, lib.memBase, lib.tableBase, lib.dynamicAsyncBase, !useLocal, cLocalGot, {handle},
       );
       const inst = new WebAssembly.Instance(lib.mod, imports);
       const expMap = child.registerExports(inst, lib.memBase, false);
@@ -766,5 +787,270 @@ export class WasmDylinkContext {
     }
 
     return {child, childMainInst, childMemory: childMem};
+  }
+
+  #getMainPath() {
+    if (this.mainPath) return this.mainPath;
+    const raw = this.readFileFn?.('/proc/self/cmdline');
+    if (raw && raw.length > 0) {
+      let end = 0;
+      while (end < raw.length && raw[end] !== 0) end++;
+      if (end > 0) {
+        this.mainPath = new TextDecoder().decode(raw.subarray(0, end));
+        return this.mainPath;
+      }
+    }
+    return '/proc/self/exe';
+  }
+
+  // Reverse-lookup a function table index or linear-memory data address to owning module & symbol.
+  // Returns { fname, fbase, sname, saddr } or null.
+  dladdr(rawAddr) {
+    const addr = rawAddr >>> 0;
+    if (!addr) return null;
+
+    // 1. Check function pointer (table index) if within __indirect_function_table bounds.
+    if (this.table && addr < this.table.length) {
+      let fn = null;
+      try { fn = this.table.get(addr); } catch {}
+      if (fn) {
+        // 1a. Exact match against loaded shared libraries (by tableIdx or function identity)
+        for (const lib of this.libs.values()) {
+          for (const [name, sym] of lib.exports.entries()) {
+            if (sym.kind === 'function' && (sym.tableIdx === addr || sym.fn === fn)) {
+              return {fname: lib.path, fbase: lib.memBase >>> 0, sname: name, saddr: addr};
+            }
+          }
+          if (lib.tableSize > 0 && addr >= lib.tableBase && addr < lib.tableBase + lib.tableSize) {
+            return {fname: lib.path, fbase: lib.memBase >>> 0, sname: null, saddr: 0};
+          }
+        }
+        // 1b. Match against main executable exports or main table range
+        for (const [name, sym] of this.mainExports.entries()) {
+          if (sym.kind === 'function' && (sym.tableIdx === addr || sym.fn === fn)) {
+            return {fname: this.#getMainPath(), fbase: this.mainMemBase >>> 0, sname: name, saddr: addr};
+          }
+        }
+        return {fname: this.#getMainPath(), fbase: this.mainMemBase >>> 0, sname: null, saddr: 0};
+      }
+    }
+
+    // 2. Linear-memory data address: check loaded shared libraries' [memBase, memBase + memSize)
+    for (const lib of this.libs.values()) {
+      for (const [name, sym] of lib.exports.entries()) {
+        if (sym.kind === 'memory' && sym.addr === addr) {
+          return {fname: lib.path, fbase: lib.memBase >>> 0, sname: name, saddr: sym.addr >>> 0};
+        }
+      }
+      if (lib.memSize > 0 && addr >= lib.memBase && addr < lib.memBase + lib.memSize) {
+        return {fname: lib.path, fbase: lib.memBase >>> 0, sname: null, saddr: 0};
+      }
+    }
+
+    // 3. Linear-memory data address in main executable
+    for (const [name, sym] of this.mainExports.entries()) {
+      if (sym.kind === 'memory' && sym.addr === addr) {
+        return {fname: this.#getMainPath(), fbase: this.mainMemBase >>> 0, sname: name, saddr: sym.addr >>> 0};
+      }
+    }
+    if (this.mainMemSize > 0 && addr >= this.mainMemBase && addr < this.mainMemBase + this.mainMemSize) {
+      return {fname: this.#getMainPath(), fbase: this.mainMemBase >>> 0, sname: null, saddr: 0};
+    }
+    return null;
+  }
+
+  // Serialize dynamic linker metadata for VMIAWASM v3 snapshots (PIC main + loaded .so modules).
+  exportSnapshotMeta(tlsBase = 0) {
+    const symOwner = new Map();
+    const mainSymTableSlots = [];
+    for (const [name, sym] of this.mainExports.entries()) {
+      symOwner.set(sym, 1);
+      if (sym.kind === 'function' && sym.tableIdx >= 16) {
+        mainSymTableSlots.push([name, sym.tableIdx]);
+      }
+    }
+
+    const libs = [];
+    for (const [handle, lib] of this.libs.entries()) {
+      const aliases = [];
+      for (const [alias, h] of this.libsByName.entries()) {
+        if (h === handle) aliases.push(alias);
+      }
+      const symTableSlots = [];
+      for (const [name, sym] of lib.exports.entries()) {
+        symOwner.set(sym, handle);
+        if (sym.kind === 'function' && sym.tableIdx >= 16) {
+          symTableSlots.push([name, sym.tableIdx]);
+        }
+      }
+      libs.push({
+        handle,
+        name: lib.name,
+        path: lib.path,
+        memBase: lib.memBase >>> 0,
+        memSize: lib.memSize >>> 0,
+        tableBase: lib.tableBase >>> 0,
+        tableSize: lib.tableSize >>> 0,
+        refCount: lib.refCount,
+        isGlobal: !!lib.isGlobal,
+        usedLocalGot: lib.usedLocalGot !== undefined ? !!lib.usedLocalGot : !lib.isGlobal,
+        depHandles: Array.isArray(lib.depHandles) ? [...lib.depHandles] : [],
+        aliases,
+        symTableSlots,
+      });
+    }
+
+    const globalSymbols = [];
+    for (const [name, sym] of this.symbols.entries()) {
+      const owner = symOwner.get(sym);
+      if (owner !== undefined) globalSymbols.push([name, owner]);
+    }
+
+    return {
+      mainMemBase: this.mainMemBase >>> 0,
+      mainMemSize: this.mainMemSize >>> 0,
+      mainTableBase: this.mainTableBase >>> 0,
+      mainTableSize: this.mainTableSize >>> 0,
+      mainPath: this.mainPath || null,
+      tableLength: this.table ? this.table.length : 0,
+      nextHandle: this.nextHandle,
+      tlsBase: tlsBase >>> 0,
+      seedSearchPaths: [...this.seedSearchPaths],
+      extraSearchPaths: this.extraSearchPaths !== null ? [...this.extraSearchPaths] : null,
+      libs,
+      mainSymTableSlots,
+      globalSymbols,
+    };
+  }
+
+  // Re-instantiate PIC main (if needed) and all loaded .so modules from VMIAWASM v3 snapshot metadata
+  // at their exact original memBase / tableBase without running relocs or ctors.
+  // Caller MUST restore linear memory pages AFTER this returns so active data segments do not
+  // overwrite mutated snapshot memory!
+  restoreFromSnapshot(meta, mainMod, isPicMain, dynamicAsyncBase) {
+    this.nextHandle = meta.nextHandle || 2;
+    this.isPicMain = !!isPicMain;
+    this.mainMemBase = meta.mainMemBase >>> 0;
+    this.mainMemSize = meta.mainMemSize >>> 0;
+    this.mainTableBase = meta.mainTableBase >>> 0;
+    this.mainTableSize = meta.mainTableSize >>> 0;
+    this.mainPath = meta.mainPath || null;
+    this.mainDynamicAsyncBase = !!dynamicAsyncBase;
+    if (Array.isArray(meta.seedSearchPaths)) this.seedSearchPaths = [...meta.seedSearchPaths];
+    if (Array.isArray(meta.extraSearchPaths)) this.extraSearchPaths = [...meta.extraSearchPaths];
+
+    if (this.table && meta.tableLength > this.table.length) {
+      this.table.grow(meta.tableLength - this.table.length);
+    }
+
+    // 1. Pre-load all .so bytes from VFS before instantiating (so any scratch grow happens cleanly)
+    const libBlobs = [];
+    for (const libMeta of (meta.libs || [])) {
+      let bytes = this.readFileFn(libMeta.path);
+      if (!bytes) {
+        const found = this.resolveLibraryBytes(libMeta.name);
+        if (found) bytes = found.bytes;
+      }
+      if (!bytes) {
+        throw new Error(`native wasm snapshot restore: missing shared library '${libMeta.path}'`);
+      }
+      libBlobs.push({libMeta, bytes});
+    }
+
+    // 2. Instantiate PIC main at original memBase/tableBase if not already instantiated
+    if (isPicMain) {
+      const mainImports = this.buildImports(
+        mainMod, this.mainMemBase, this.mainTableBase, this.mainDynamicAsyncBase, true,
+      );
+      this.mainModule = mainMod;
+      this.mainInstance = new WebAssembly.Instance(mainMod, mainImports);
+      this.registerExports(this.mainInstance, this.mainMemBase, true);
+    }
+
+    // 3. Re-instantiate every loaded .so in original load order at exact memBase/tableBase
+    const localGots = [];
+    for (const {libMeta, bytes} of libBlobs) {
+      const fpBytes = this.fpEmulateFn(bytes);
+      const res = instrumentNativeWasm(fpBytes);
+      const mod = new WebAssembly.Module(res.bytes);
+      const dylinkInfo = parseDylinkSection(mod) || {
+        memSize: libMeta.memSize, memAlign: 0, tableSize: libMeta.tableSize, tableAlign: 0, needed: [],
+      };
+      const useLocal = !!libMeta.usedLocalGot;
+      const localGot = useLocal ? {mem: new Map(), func: new Map()} : null;
+      const imports = this.buildImports(
+        mod, libMeta.memBase, libMeta.tableBase, res.dynamicAsyncBase, !useLocal, localGot, {handle: libMeta.handle},
+      );
+      const inst = new WebAssembly.Instance(mod, imports);
+      const expMap = this.registerExports(inst, libMeta.memBase, false);
+      if (localGot) localGots.push({localGot, expMap});
+
+      for (const [symName, slotIdx] of (libMeta.symTableSlots || [])) {
+        const sym = expMap.get(symName);
+        if (sym && sym.kind === 'function' && slotIdx >= 16) {
+          if (this.table.length <= slotIdx) this.table.grow(slotIdx - this.table.length + 1);
+          this.table.set(slotIdx, sym.fn);
+          sym.tableIdx = slotIdx;
+        }
+      }
+
+      this.libs.set(libMeta.handle, {
+        handle: libMeta.handle,
+        name: libMeta.name,
+        path: libMeta.path,
+        mod,
+        instance: inst,
+        memBase: libMeta.memBase,
+        memSize: libMeta.memSize,
+        tableBase: libMeta.tableBase,
+        tableSize: libMeta.tableSize,
+        exports: expMap,
+        refCount: libMeta.refCount || 1,
+        dylinkInfo,
+        depHandles: libMeta.depHandles || [],
+        dynamicAsyncBase: res.dynamicAsyncBase,
+        isGlobal: !!libMeta.isGlobal,
+        usedLocalGot: useLocal,
+      });
+      this.libsByName.set(libMeta.name, libMeta.handle);
+      for (const alias of (libMeta.aliases || [])) {
+        this.libsByName.set(alias, libMeta.handle);
+      }
+      this.libsByPath.set(libMeta.path, libMeta.handle);
+    }
+
+    // 4. Restore main exported function table slots & patch local GOTs
+    for (const [symName, slotIdx] of (meta.mainSymTableSlots || [])) {
+      const sym = this.mainExports.get(symName);
+      if (sym && sym.kind === 'function' && slotIdx >= 16) {
+        if (this.table.length <= slotIdx) this.table.grow(slotIdx - this.table.length + 1);
+        this.table.set(slotIdx, sym.fn);
+        sym.tableIdx = slotIdx;
+      }
+    }
+    for (const {localGot, expMap} of localGots) {
+      this.#patchLocalGot(localGot, expMap);
+    }
+
+    // 5. Reconstruct exact global symbol table, GOT.mem, GOT.func, and deferredCalls
+    this.symbols.clear();
+    for (const [symName, ownerHandle] of (meta.globalSymbols || [])) {
+      const sym = ownerHandle === 1
+        ? this.mainExports.get(symName)
+        : this.libs.get(ownerHandle)?.exports.get(symName);
+      if (!sym) continue;
+      this.symbols.set(symName, sym);
+      if (sym.kind === 'function') {
+        const def = this.deferredCalls.get(symName);
+        if (def) def.target = sym.fn;
+        const gf = this.gotFunc.get(symName);
+        if (gf && sym.tableIdx >= 16) gf.value = sym.tableIdx;
+      } else if (sym.kind === 'memory') {
+        const gm = this.gotMem.get(symName);
+        if (gm) gm.value = sym.addr;
+      }
+    }
+
+    return this.mainInstance;
   }
 }

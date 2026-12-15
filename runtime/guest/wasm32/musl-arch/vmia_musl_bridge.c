@@ -159,6 +159,7 @@ enum {
     VNR_VMIA_DLCLOSE = 0x564d0003,
     VNR_VMIA_GET_ARGS = 0x564d0005,
     VNR_VMIA_THREAD_SPAWN = 0x564d0006,
+    VNR_VMIA_DLADDR = 0x564d0007,
 };
 
 static inline int64_t vmia_arg(long x) {
@@ -1220,9 +1221,29 @@ char *dlerror(void) {
     return g_dlerror_buf;
 }
 
+static char g_dladdr_fname[4][512];
+static char g_dladdr_sname[4][256];
+static unsigned g_dladdr_slot = 0;
+
 int dladdr(const void *addr, Dl_info *info) {
-    (void)addr; (void)info;
-    return 0;
+    if (!addr || !info) return 0;
+    unsigned slot = __atomic_fetch_add(&g_dladdr_slot, 1, __ATOMIC_RELAXED) & 3u;
+    char *fbuf = g_dladdr_fname[slot];
+    char *sbuf = g_dladdr_sname[slot];
+    fbuf[0] = '\0';
+    sbuf[0] = '\0';
+    uint32_t out_ptrs[2] = {0, 0};
+    int64_t r = vmia_syscall(VNR_VMIA_DLADDR,
+                             (int64_t)(uintptr_t)addr,
+                             (int64_t)(uintptr_t)out_ptrs,
+                             (int64_t)(uintptr_t)fbuf, (int64_t)sizeof(g_dladdr_fname[0]),
+                             (int64_t)(uintptr_t)sbuf, (int64_t)sizeof(g_dladdr_sname[0]));
+    if (r <= 0) return 0;
+    info->dli_fname = fbuf[0] ? fbuf : NULL;
+    info->dli_fbase = (void *)(uintptr_t)out_ptrs[0];
+    info->dli_sname = ((r & 2) && sbuf[0]) ? sbuf : NULL;
+    info->dli_saddr = (r & 2) ? (void *)(uintptr_t)out_ptrs[1] : NULL;
+    return 1;
 }
 
 /* ---- musl thread-area & entry point (_start -> __libc_start_main) ---- */
