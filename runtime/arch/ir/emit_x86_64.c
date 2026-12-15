@@ -34,19 +34,22 @@ static void set_state_pc(const IrBlock *b, void *state, uint64_t pc) {
     memcpy((unsigned char *)state + b->guest->pc_offset, &pc, sizeof(pc));
 }
 
-static void *mem_direct_ptr(const IrMemory *m, uint64_t addr, size_t size, int write) {
-    if (m->paged) {
-        unsigned need = write ? (GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE) : GUEST_WINDOW_PAGE_READ;
-        return (void *)guest_window_paged_access(m->paged, addr, (unsigned)size, need);
+static uint32_t g_x64_unaligned_atomic_lock;
+
+static inline void x64_unaligned_atomic_lock(void) {
+    uint32_t expected = 0;
+    while (!__atomic_compare_exchange_n(&g_x64_unaligned_atomic_lock, &expected, 1u, 1,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        expected = 0;
     }
-    if (m->limit && size <= m->limit && addr <= m->limit - size) {
-        return (void *)(m->delta + (uintptr_t)addr);
-    }
-    return NULL;
 }
 
-static int mem_read_slow(const IrMemory *m, uint64_t addr, void *out, size_t size) {
-    void *p = mem_direct_ptr(m, addr, size, 0);
+static inline void x64_unaligned_atomic_unlock(void) {
+    __atomic_store_n(&g_x64_unaligned_atomic_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static int mem_read_slow(const IrMemory *m, IrJitFastCtx *fast, uint64_t addr, void *out, size_t size) {
+    void *p = ir_jit_direct_ptr(m, fast, addr, size, 0);
     if (p) {
         memcpy(out, p, size);
         return 0;
@@ -54,12 +57,13 @@ static int mem_read_slow(const IrMemory *m, uint64_t addr, void *out, size_t siz
     return m->read(m->ctx, addr, out, size);
 }
 
-static int mem_write_slow(const IrMemory *m, uint64_t addr, const void *in, size_t size) {
-    void *p = mem_direct_ptr(m, addr, size, 1);
+static int mem_write_slow(const IrMemory *m, IrJitFastCtx *fast, uint64_t addr, const void *in, size_t size) {
+    void *p = ir_jit_direct_ptr(m, fast, addr, size, 1);
     if (p) {
         memcpy(p, in, size);
         return 0;
     }
+    if (fast) ir_jit_tlb_flush(fast);
     return m->write(m->ctx, addr, in, size);
 }
 
@@ -219,7 +223,7 @@ static void val_set_v128(uint64_t *values, IrValue v, IrV128 x) {
 }
 
 static int ir_x64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, const IrMemory *mem, IrExit *exit,
-                            uint64_t *values) {
+                            uint64_t *values, IrJitFastCtx *fast) {
     const IrOp *op = &b->ops[op_idx];
     IrType ty = (IrType)op->ty;
     IrType sty = (IrType)op->sty;
@@ -285,7 +289,7 @@ static int ir_x64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
         unsigned char buf[16] = {0};
         int f = ((op->aux & IR_MEM_ALIGNED) && bytes > 1 && (a & (bytes - 1u)) != 0)
                     ? IR_FAULT_GENERAL
-                    : mem_read_slow(mem, a, buf, bytes);
+                    : mem_read_slow(mem, fast, a, buf, bytes);
         if (f) {
             fill_fault(b, op, state, values, f, a, 0, exit);
             return 1;
@@ -304,7 +308,7 @@ static int ir_x64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
         else ir_store_le(buf, bv, bytes);
         int f = ((op->aux & IR_MEM_ALIGNED) && bytes > 1 && (a & (bytes - 1u)) != 0)
                     ? IR_FAULT_GENERAL
-                    : mem_write_slow(mem, a, buf, bytes);
+                    : mem_write_slow(mem, fast, a, buf, bytes);
         if (f) {
             fill_fault(b, op, state, values, f, a, 1, exit);
             return 1;
@@ -314,7 +318,7 @@ static int ir_x64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
     case IR_LOAD_STATE: {
         uint32_t off = ir_state_span_offset(op->imm);
         uint32_t bytes = ir_state_span_bytes(op->imm);
-        int f = mem_read_slow(mem, a, (unsigned char *)state + off, bytes);
+        int f = mem_read_slow(mem, fast, a, (unsigned char *)state + off, bytes);
         if (f) {
             fill_fault(b, op, state, values, f, a, 0, exit);
             return 1;
@@ -325,7 +329,7 @@ static int ir_x64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
         if (op->b != IR_NONE && bv == 0) return 0;
         uint32_t off = ir_state_span_offset(op->imm);
         uint32_t bytes = ir_state_span_bytes(op->imm);
-        int f = mem_write_slow(mem, a, (const unsigned char *)state + off, bytes);
+        int f = mem_write_slow(mem, fast, a, (const unsigned char *)state + off, bytes);
         if (f) {
             fill_fault(b, op, state, values, f, a, 1, exit);
             return 1;
@@ -339,7 +343,7 @@ static int ir_x64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
             fill_fault(b, op, state, values, IR_FAULT_GENERAL, a, 1, exit);
             return 1;
         }
-        void *direct = mem_direct_ptr(mem, a, bytes, 1);
+        void *direct = ir_jit_direct_ptr(mem, fast, a, bytes, 1);
         if (direct) {
             int done = 0;
             uint64_t old = op->op == IR_CMPXCHG
@@ -351,8 +355,10 @@ static int ir_x64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
             }
         }
         unsigned char buf[8] = {0};
-        int f = mem_read_slow(mem, a, buf, bytes);
+        x64_unaligned_atomic_lock();
+        int f = mem_read_slow(mem, fast, a, buf, bytes);
         if (f) {
+            x64_unaligned_atomic_unlock();
             fill_fault(b, op, state, values, f, a, 0, exit);
             return 1;
         }
@@ -370,7 +376,8 @@ static int ir_x64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
             }
         }
         ir_store_le(buf, nw, bytes);
-        f = mem_write_slow(mem, a, buf, bytes);
+        f = mem_write_slow(mem, fast, a, buf, bytes);
+        x64_unaligned_atomic_unlock();
         if (f) {
             fill_fault(b, op, state, values, f, a, 1, exit);
             return 1;
@@ -624,6 +631,7 @@ typedef struct {
     int oom;
     const IrBlock *block;
     X64RegAlloc ra;
+    int with_fast;
 } X64EmitState;
 
 static void push_exit(X64EmitState *e, X64Fixup fx) {
@@ -696,15 +704,30 @@ static void emit_sext64(X64Buf *b, IrType ty, unsigned reg) {
     else if (ty == IR_I32) x64_movsxd(b, reg, reg);
 }
 
+static int ir_x64_helper_op_nofast(const IrBlock *b, uint32_t op_idx, void *state, const IrMemory *mem,
+                                   IrExit *exit, uint64_t *values) {
+    return ir_x64_helper_op(b, op_idx, state, mem, exit, values, NULL);
+}
+
+static int ir_x64_helper_op_fast(const IrBlock *b, uint32_t op_idx, void *state, const IrMemory *mem,
+                                 IrJitFastCtx *fast) {
+    return ir_x64_helper_op(b, op_idx, state, mem, fast->exit, fast->values, fast);
+}
+
 static void emit_call_op_helper(X64EmitState *e, const IrBlock *block, uint32_t op_idx, int can_fault) {
     X64Buf *b = &e->buf;
     x64_mov_ri64(b, X64_RDI, (uint64_t)(uintptr_t)block);
     x64_mov_ri32(b, X64_RSI, op_idx);
     x64_mov_rr(b, 1, X64_RDX, RX_STATE);
     x64_mov_rr(b, 1, X64_RCX, RX_MEM);
-    x64_mov_rr(b, 1, X64_R8, RX_EXIT);
-    x64_mov_rr(b, 1, X64_R9, RX_VALS);
-    x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_op);
+    if (e->with_fast) {
+        x64_mov_rr(b, 1, X64_R8, RX_FAST);
+        x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_op_fast);
+    } else {
+        x64_mov_rr(b, 1, X64_R8, RX_EXIT);
+        x64_mov_rr(b, 1, X64_R9, RX_VALS);
+        x64_mov_ri64(b, X64_RAX, (uint64_t)(uintptr_t)&ir_x64_helper_op_nofast);
+    }
     x64_call_reg(b, X64_RAX);
     if (can_fault) {
         x64_test_rr(b, 0, X64_RAX, X64_RAX);
@@ -789,6 +812,7 @@ static int ir_x64_emit_impl(const IrBlock *block, uint8_t *out, size_t cap_bytes
     X64EmitState st;
     memset(&st, 0, sizeof(st));
     st.block = block;
+    st.with_fast = with_fast;
     if (x64_ra_init(&st.ra, block, with_fast) != 0) return -1;
     x64_buf_init(&st.buf, out, cap_bytes);
     X64Buf *b = &st.buf;

@@ -36,6 +36,7 @@
 #include "core/task/inprocess.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
+#include "core/task/sys_signal.h"
 #include "host/posix/errno_map.h"
 
 #include <errno.h>
@@ -156,8 +157,9 @@ int darwin_worker_main(const WorkerStart *start) {
     if (start->insn_policy) return report("this worker takes no instruction policy yet");
     // A restored process is shown the CPU its snapshot recorded.
     int ir_jit_x86_64 = !restoring && start->engine && strcmp(start->engine, "ir-jit") == 0;
-    if (!restoring && !ir_jit_x86_64) {
-        const char *cpu_error = fixed_native_choose_cpu(start->cpu);
+    if (!restoring) {
+        const char *cpu_error = ir_jit_x86_64 ? cross_x86_64_darwin_choose_cpu(start->cpu)
+                                              : fixed_native_choose_cpu(start->cpu);
         if (cpu_error) return report(cpu_error);
     }
     // The switches are set once, here, before any other thread runs; vmia checked them already.
@@ -212,6 +214,10 @@ int darwin_worker_main(const WorkerStart *start) {
     if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, guest_engine,
                           restoring))
         return report("cannot initialize guest descriptors");
+    if (ir_jit_x86_64 && darwin_guest_cpu()) {
+        darwin_guest_show_cpu(darwin_guest_cpu());
+        (void)kernel_signal_set_cpu(darwin_guest_process(), darwin_guest_cpu());
+    }
     if (execution.space.kind == DARWIN_SPACE_SUBPAGES) {
         snapshots = 0;
         darwin_space_randomize(&execution.space, darwin_guest_process()->instance);

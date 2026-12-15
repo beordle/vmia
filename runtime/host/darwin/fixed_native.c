@@ -910,8 +910,11 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
     if (process->machine == GUEST_AARCH64) {
         guest_cpu_auxv(&engine.cpu, &cpu_aux);
     } else if (process->machine == GUEST_X86_64) {
+        const GuestCpuModel *shown = darwin_guest_cpu();
         GuestCpuModel x86_cpu;
-        if (!guest_cpu_model_init(&x86_cpu, GUEST_X86_64, (int)guest_cpu_default_baseline(GUEST_X86_64), NULL, NULL))
+        if (shown && shown->machine == GUEST_X86_64)
+            guest_cpu_auxv(shown, &cpu_aux);
+        else if (!guest_cpu_model_init(&x86_cpu, GUEST_X86_64, (int)guest_cpu_default_baseline(GUEST_X86_64), NULL, NULL))
             guest_cpu_auxv(&x86_cpu, &cpu_aux);
         else
             memset(&cpu_aux, 0, sizeof(cpu_aux));

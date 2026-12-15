@@ -149,6 +149,7 @@ static int snapshot_guest_code(const IrCacheHost *host, IrJitSlot *s) {
     free(s->orig_code);
     s->orig_code = NULL;
     s->orig_len = 0;
+    s->writable = 1;
     if (total == 0) return 0;
     uint8_t *copy = (uint8_t *)malloc(total);
     if (!copy) return -1;
@@ -158,8 +159,11 @@ static int snapshot_guest_code(const IrCacheHost *host, IrJitSlot *s) {
         uint64_t rpc = s->block.ranges[i].pc;
         size_t rlen = s->block.ranges[i].len;
         if (host->read_code(host->ctx, rpc, copy + at, rlen) != rlen) {
+            // Match ir_cache_block: a block whose bytes cannot be read (e.g. an x86-64
+            // IR_TRAP_FETCH on an unmapped/NX page with range len 1, or a concurrent munmap)
+            // runs once with orig_len == 0 and is never cached or chained.
             free(copy);
-            return -1;
+            return 0;
         }
         if (host->writable && host->writable(host->ctx, rpc, rlen)) wr = 1;
         at += rlen;

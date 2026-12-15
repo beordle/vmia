@@ -1419,6 +1419,11 @@ void aarch64_cpu_state_load(AArch64CpuState *s, const GuestContext *ctx) {
     s->fpcr = ctx->fpcr;
     s->fpsr = ctx->fpsr;
     if (ctx->v) memcpy(s->vreg, ctx->v, GUEST_AARCH64_VECTOR_BYTES);
+    // ARMv8 architectural CLREX on exception entry/return (syscall, fault, signal delivery, sigreturn).
+    s->excl_addr = 0;
+    s->excl_val[0] = 0;
+    s->excl_val[1] = 0;
+    s->excl_size = 0;
 }
 
 enum {
@@ -1454,6 +1459,7 @@ int aarch64_cpu_exit(AArch64CpuState *s, const IrExit *e) {
     case IR_EXIT_TRAP:
         switch ((IrTrapKind)exit.trap) {
         case IR_TRAP_BREAKPOINT: trap(s, SIGTRAP_, TRAP_BRKPT_, s->pc); break;
+        case IR_TRAP_FETCH: trap(s, SIGSEGV_, SEGV_MAPERR_, exit.info); break;
         case IR_TRAP_ILLEGAL:
         case IR_TRAP_UNIMPLEMENTED:
         default:

@@ -35,6 +35,11 @@ int cross_x86_64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t en
 // signal-frame (rt_sigaction/rt_sigreturn/sigaltstack/SIGSEGV) runtime for `vmia run --engine ir-jit`.
 extern const DarwinGuestEngine cross_x86_64_darwin_guest_engine;
 
+// Validates `--cpu` (defaulting to x86-64-v3-crypto on IR JIT) and publishes the model to
+// `darwin_guest_show_cpu` + `kernel_signal_set_cpu` before `aarch64_guest_first_program` builds
+// the initial stack's `AT_HWCAP` / `AT_MINSIGSTKSZ`. Returns NULL on success or an error string.
+const char *cross_x86_64_darwin_choose_cpu(const char *cpu_name);
+
 void cross_x86_64_darwin_start_inprocess(KernelInprocess *inprocess);
 
 int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,

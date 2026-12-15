@@ -1207,6 +1207,10 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
     (void)context;
     WorkerProcess *child = make_process();
     if (!child) return -LINUX_ENOMEM;
+    child->process.machine = creator->process->machine;
+    child->process.abi = creator->process->abi;
+    child->process.signal_layout = creator->process->signal_layout;
+    child->kernel_files.machine = creator->process->machine;
     int error = open_window(child);
     if (error) {
         free(child);
@@ -1253,7 +1257,13 @@ static int load_program(void *context, KernelInprocessChild *child, void *progra
     WorkerThread *first = &self->main_thread;
     int error = linux_program_install(&self->space, &worker.instance.instance, &self->current_program,
                                       &worker.cpu_aux, &first->start_program);
-    if (!error) first->start = &first->start_program;
+    if (!error) {
+        if (self->process.machine == GUEST_AARCH64)
+            self->process.vdso_sigreturn =
+                first->start_program.vdso ? guest_vdso_arm64_sigreturn((GuestAddress){first->start_program.vdso}).value
+                                          : 0;
+        first->start = &first->start_program;
+    }
     return error;
 }
 
@@ -1326,13 +1336,7 @@ static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *progra
         *result = exec_inprocess(task, &prepared);
         return 1;
     }
-    int64_t started = task->process->machine == GUEST_AARCH64
-#if !defined(__aarch64__)
-                          ? -LINUX_ENOSYS
-#else
-                          ? kernel_exec_record_start(task, program, &host_file_handoff, KERNEL_HANDOFF_EVERY)
-#endif
-                          : kernel_exec_record_start(task, program, &host_file_handoff, KERNEL_HANDOFF_EVERY);
+    int64_t started = kernel_exec_record_start(task, program, &host_file_handoff, KERNEL_HANDOFF_EVERY);
     if (started >= 0) {
         *result = finish_vfork(task, started);
         return 1;
@@ -1888,8 +1892,13 @@ static void configure_engine(KernelProcess *process, LinuxEngineConfig *config, 
     if (message) fail(message);
     worker.cpu = config->cpu;
 #else
-    const char *message = x86_shadow_configure(worker.spec->insn_policy,
-                                               restore ? NULL : worker.spec->cpu,
+    const char *x86_cpu = restore ? NULL : worker.spec->cpu;
+    if (x86_cpu && guest_cpu_baseline_parse(GUEST_X86_64, x86_cpu) < 0 &&
+        guest_cpu_baseline_parse(GUEST_AARCH64, x86_cpu) >= 0) {
+        // Deferred until ELF machine inspection when `--cpu armv8-*` targets an AArch64 guest ELF.
+        x86_cpu = NULL;
+    }
+    const char *message = x86_shadow_configure(worker.spec->insn_policy, x86_cpu,
                                                &config->insn_policy, &worker.cpu);
     if (message) fail(message);
 #endif
@@ -1983,6 +1992,7 @@ static void a64_jit_free_thread(A64JitThread *jt) {
 }
 
 static A64JitThread *a64_jit_alloc_thread(A64JitSpace *esp, const A64JitThread *parent,
+                                          const void *parent_regs,
                                           uint64_t stack, uint64_t tls) {
     size_t cap = parent ? (4u * 1024u * 1024u) : (16u * 1024u * 1024u);
     void *arena = mmap(NULL, cap, PROT_READ | PROT_WRITE | PROT_EXEC,
@@ -1997,7 +2007,7 @@ static A64JitThread *a64_jit_alloc_thread(A64JitSpace *esp, const A64JitThread *
     jt->arena_cap = cap;
     jt->space = esp;
     jt->core = parent
-                   ? cross_aarch64_thread_clone(parent->core, &esp->space->memory, &esp->map_gen,
+                   ? cross_aarch64_thread_clone(parent->core, parent_regs, &esp->space->memory, &esp->map_gen,
                                                 &worker.cpu, NULL, ir_x64_emit_jit, arena, cap, stack, tls)
                    : cross_aarch64_thread_new(&esp->space->memory, &esp->map_gen,
                                               &worker.cpu, NULL, ir_x64_emit_jit, arena, cap);
@@ -2014,7 +2024,7 @@ static int a64_jit_attach(LinuxGuestThread *thread, LinuxEngineSpace *engine_spa
     A64JitSpace *esp = (A64JitSpace *)(void *)engine_space;
     A64JitThread *jt = a64_jit_of(thread);
     int created = !jt;
-    if (created && !(jt = a64_jit_alloc_thread(esp, NULL, 0, thread->guest_fs))) return -LINUX_ENOMEM;
+    if (created && !(jt = a64_jit_alloc_thread(esp, NULL, NULL, 0, thread->guest_fs))) return -LINUX_ENOMEM;
     int error = linux_thread_prepare(thread);
     if (error) {
         if (created) a64_jit_free_thread(jt);
@@ -2039,9 +2049,10 @@ static int a64_jit_copy_thread(LinuxGuestThread *parent, LinuxGuestThread *child
                                LinuxEngineSpace *engine_space, uint64_t stack) {
     A64JitSpace *esp = (A64JitSpace *)(void *)engine_space;
     A64JitThread *pjt = a64_jit_of(parent);
+    const void *parent_regs = (parent && parent->task) ? parent->task->regs : NULL;
     // If parent's TLS changed via `MSR TPIDR_EL0` without a syscall, honor `child->guest_fs`
     // (which clone_thread set to `request.tls` on CLONE_SETTLS, or `parent->guest_fs` otherwise).
-    A64JitThread *jt = a64_jit_alloc_thread(esp, pjt, stack, child->guest_fs);
+    A64JitThread *jt = a64_jit_alloc_thread(esp, pjt, parent_regs, stack, child->guest_fs);
     if (!jt) return -LINUX_ENOMEM;
     jt->thread = child;
     child->engine_state = jt;
@@ -2070,7 +2081,9 @@ static _Noreturn void a64_jit_resume(LinuxGuestThread *thread) {
     _Alignas(64) uint64_t regs_buf[CROSS_AARCH64_CONTEXT_WORDS];
 
     for (;;) {
-        if (atomic_load(&thread->interrupted)) {
+        if (atomic_load(&thread->interrupted) || task->exiting ||
+            atomic_load_explicit(&task->process->freezing, memory_order_acquire) ||
+            kernel_signal_deliverable(task)) {
             thread->guest_fs = cross_aarch64_thread_get_tls(jt->core);
             cross_aarch64_thread_save_regs(jt->core, regs_buf, 0);
             a64_jit.safe_point(thread, (GuestContext *)(void *)regs_buf, NULL);
@@ -2934,6 +2947,26 @@ static void start_restored_threads(WorkerProcess *self) {
     self->restoring.threads = NULL;
 }
 
+#if !defined(__aarch64__)
+static GuestMachine detect_and_configure_guest_arch(WorkerProcess *self, const KernelExec *exec) {
+    GuestMachine elf_mach = GUEST_ANY;
+    if (exec && elf_machine(exec->contents.data, exec->contents.size, &elf_mach) == 0 && elf_mach == GUEST_AARCH64) {
+        char cpu_err[256] = {0};
+        if (cross_aarch64_configure_process(&self->process, worker.spec ? worker.spec->cpu : NULL,
+                                            &worker.cpu, &worker.cpu_aux, cpu_err, sizeof(cpu_err)) != 0)
+            fail(cpu_err[0] ? cpu_err : "cannot configure AArch64 guest CPU");
+        self->kernel_files.machine = GUEST_AARCH64;
+        show_cpu(&self->process);
+        return GUEST_AARCH64;
+    }
+    if (worker.spec && worker.spec->cpu && strcmp(worker.spec->cpu, "host") != 0 &&
+        guest_cpu_baseline_parse(GUEST_X86_64, worker.spec->cpu) < 0) {
+        fail("unknown CPU baseline");
+    }
+    return LINUX_GUEST_MACHINE;
+}
+#endif
+
 // A worker the zygote started (host/linux/zygote.h): guest process start->pid, the vfork child of an
 // exec record (core/task/exec_record.h), which runs the record's program as its first, into `program`.
 // Past the point of no return, a failure ends it with SIGSEGV, as Linux's execve.
@@ -2949,10 +2982,16 @@ static void start_record(WorkerProcess *self, const LinuxZygoteStart *start, Lin
     int error = kernel_exec_record_adopt(start->record, start->size, task, &self->kernel_files, &host_file_handoff,
                                          start->handles, start->handle_count, &prepared->program.exec);
     kernel_files_after_fork(&self->kernel_files, 1);
-    if (!error) error = kernel_program_prepare(&self->kernel_files, LINUX_GUEST_MACHINE, &prepared->program);
+    GuestMachine target_machine = LINUX_GUEST_MACHINE;
+#if !defined(__aarch64__)
+    if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);
+#endif
+    if (!error) error = kernel_program_prepare(&self->kernel_files, target_machine, &prepared->program);
     kernel_current = task; // the credentials and AT_SECURE the auxiliary vector shows
     if (!error)
         error = linux_program_install(&self->space, &worker.instance.instance, prepared, &worker.cpu_aux, program);
+    if (!error && self->process.machine == GUEST_AARCH64)
+        self->process.vdso_sigreturn = program->vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program->vdso}).value : 0;
     kernel_current = NULL;
     if (error) linux_signals_die(SIGSEGV);
     free((void *)start->record);
@@ -2992,12 +3031,19 @@ static void start_spawn(WorkerProcess *self, const LinuxZygoteStart *start, Linu
     int error = kernel_process_enter_outside(task, &self->kernel_files, &exec, &prepared->program.exec, what,
                                              sizeof(what));
     if (!error) snprintf(what, sizeof(what), "cannot run %s", exec.argv[0]);
+    GuestMachine target_machine = LINUX_GUEST_MACHINE;
+#if !defined(__aarch64__)
+    if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);
+#endif
     kernel_current = task; // the credentials that prepare and install the program
-    if (!error) error = kernel_program_prepare(&self->kernel_files, LINUX_GUEST_MACHINE, &prepared->program);
+    if (!error) error = kernel_program_prepare(&self->kernel_files, target_machine, &prepared->program);
     if (!error) {
         kernel_process_show(&self->process, &prepared->program.exec);
         kernel_task_name_after(task, &prepared->program.exec);
         error = linux_program_install(&self->space, &worker.instance.instance, prepared, &worker.cpu_aux, program);
+        if (!error && self->process.machine == GUEST_AARCH64)
+            self->process.vdso_sigreturn =
+                program->vdso ? guest_vdso_arm64_sigreturn((GuestAddress){program->vdso}).value : 0;
     }
     kernel_current = NULL;
     if (error) {
@@ -3420,21 +3466,7 @@ int instance_run(const RunSpec *spec) {
         free(environment.items);
         GuestMachine target_machine = LINUX_GUEST_MACHINE;
 #if !defined(__aarch64__)
-        {
-            GuestMachine elf_mach = GUEST_ANY;
-            if (!error &&
-                elf_machine(prepared->program.exec.contents.data, prepared->program.exec.contents.size, &elf_mach) ==
-                    0 &&
-                elf_mach == GUEST_AARCH64) {
-                char cpu_err[256] = {0};
-                if (cross_aarch64_configure_process(&self->process, spec->cpu, &worker.cpu, &worker.cpu_aux,
-                                                    cpu_err, sizeof(cpu_err)) != 0)
-                    fail(cpu_err[0] ? cpu_err : "cannot configure AArch64 guest CPU");
-                self->kernel_files.machine = GUEST_AARCH64;
-                show_cpu(&self->process);
-                target_machine = GUEST_AARCH64;
-            }
-        }
+        if (!error) target_machine = detect_and_configure_guest_arch(self, &prepared->program.exec);
 #endif
         if (!error) error = kernel_program_prepare(&self->kernel_files, target_machine, &prepared->program);
         if (error) {

@@ -688,6 +688,51 @@ int main(void) {
     if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 32;
     if (used == 0 || strncmp(out_buf, "A64_LD_OK:A64_DYN_OK", 20) != 0) return 33;
 
+    // Red-team 1: LDXR across SVC/signal delivery MUST clear exclusive monitor (CLREX -> STXR returns 1)!
+    uint64_t excl_word = 0x1111222233334444ULL;
+    uint32_t stxr_status = 0;
+    __asm__ volatile(
+        "ldxr x9, [%1]\n\t"
+        "mov x8, #172\n\t" // SYS_getpid exception boundary -> must CLREX!
+        "svc #0\n\t"
+        "mov x10, #0x55\n\t"
+        "stxr %w0, x10, [%1]\n\t"
+        : "=&r"(stxr_status)
+        : "r"(&excl_word)
+        : "x0", "x8", "x9", "x10", "memory");
+    if (stxr_status == 0 || excl_word != 0x1111222233334444ULL) return 34;
+
+    // Red-team 2: True CLONE_VM | CLONE_VFORK shared-memory errno propagation (glibc posix_spawn pattern)
+    volatile int shared_vfork_err = 0;
+    pid_t vpid = vfork();
+    if (vpid < 0) return 35;
+    if (vpid == 0) {
+        char *bargv[] = {"/no_such_a64_bin", NULL};
+        char *benv[] = {NULL};
+        execve("/no_such_a64_bin", bargv, benv);
+        shared_vfork_err = 2; // ENOENT
+        _exit(127);
+    }
+    if (shared_vfork_err != 2) return 36;
+    if (waitpid(vpid, &st, 0) != vpid || !WIFEXITED(st) || WEXITSTATUS(st) != 127) return 37;
+
+    // Red-team 3: Dual-mapped MAP_SHARED (RW + RX) W^X JIT self-modification without mprotect
+    int mfd = (int)syscall(SYS_memfd_create, "a64_wx", 0);
+    if (mfd >= 0 && ftruncate(mfd, 4096) == 0) {
+        uint32_t *rw = (uint32_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        uint32_t *rx = (uint32_t *)mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_SHARED, mfd, 0);
+        close(mfd);
+        if (rw == MAP_FAILED || rx == MAP_FAILED) return 38;
+        rw[0] = 0x52800de0u; // mov w0, #111
+        rw[1] = 0xd65f03c0u; // ret
+        int (*jfn)(void) = (int (*)(void))(uintptr_t)rx;
+        if (jfn() != 111 || jfn() != 111) return 39;
+        rw[0] = 0x52801bc0u; // mov w0, #222 (no syscall before calling rx!)
+        if (jfn() != 222) return 40;
+        munmap(rw, 4096);
+        munmap(rx, 4096);
+    }
+
     printf("CLOSURE_A64_OK segv=%d alt=%d ticks=%llu total=%llu dyn=A64_LD_OK\n",
            g_segv_count, g_on_altstack, (unsigned long long)atomic_load(&g_sum),
            (unsigned long long)total);
@@ -976,6 +1021,118 @@ int main(int argc, char **argv) {
                         fex.kind, (unsigned long long)st.x[2], (unsigned)st.vreg[17][0]);
                 ok = 0;
             }
+        }
+    }
+
+    // Verify AArch64 LDXR -> exception/context reload (aarch64_cpu_state_load) -> STXR MUST FAIL (CLREX)!
+    if (ok) {
+        uint64_t excl_pc = 0x200400u, excl_slot = 0x200500u;
+        uint64_t init_v = UINT64_C(0x1122334455667788);
+        memcpy(img.mem + excl_slot, &init_v, 8);
+        uint32_t code_clrex[4] = {
+            0xc85f7c22u, // ldxr x2, [x1]
+            0xd4000001u, // svc #0  (exception exit between LDXR and STXR!)
+            0xc8047c23u, // stxr w4, x3, [x1]
+            0xd4000001u, // svc #0
+        };
+        memcpy(img.mem + excl_pc, code_clrex, sizeof(code_clrex));
+        aarch64_cpu_state_init(&st, NULL);
+        st.pc = excl_pc;
+        st.x[1] = excl_slot;
+        st.x[3] = UINT64_C(0xdeadbeefcafebabe);
+        st.x[4] = 0x77u;
+        ir_jit_flush(&jit);
+        IrExit cex; uint64_t cran = 0;
+        if (ir_jit_run(&jit, &host, &st, &mem, 10, &cran, &cex) != 0 ||
+            cex.kind != IR_EXIT_SYSCALL || st.x[2] != init_v) {
+            fprintf(stderr, "FAIL: LDXR pre-SVC failed\n");
+            ok = 0;
+        } else {
+            // Simulate signal/syscall context save & reload across exception return:
+            unsigned char vbuf[32][16];
+            GuestContext saved = {.v = vbuf};
+            aarch64_cpu_state_save(&st, &saved);
+            aarch64_cpu_state_load(&st, &saved);
+            if (st.excl_size != 0) {
+                fprintf(stderr, "FAIL: aarch64_cpu_state_load did not clear excl_size (%u)\n", st.excl_size);
+                ok = 0;
+            }
+            if (ir_jit_run(&jit, &host, &st, &mem, 10, &cran, &cex) != 0 ||
+                cex.kind != IR_EXIT_SYSCALL || st.x[4] != 1u) {
+                fprintf(stderr, "FAIL: STXR after exception/context reload spuriously succeeded (w4=%llu)\n",
+                        (unsigned long long)st.x[4]);
+                ok = 0;
+            }
+            uint64_t after_v = 0;
+            memcpy(&after_v, img.mem + excl_slot, 8);
+            if (after_v != init_v) {
+                fprintf(stderr, "FAIL: STXR modified memory after CLREX (%#llx)\n", (unsigned long long)after_v);
+                ok = 0;
+            }
+        }
+        // Also verify explicit CLREX instruction + 128-bit LDXP/STXP reservation enforcement & ir_check!
+        if (ok) {
+            uint64_t p_pc = 0x200440u, p_slot = 0x200520u;
+            uint64_t p_init[2] = {UINT64_C(0x1111222233334444), UINT64_C(0x5555666677778888)};
+            memcpy(img.mem + p_slot, p_init, 16);
+            uint32_t code_pair[9] = {
+                0xc87f2822u, // ldxp x2, x10, [x1]
+                0xd5033f5fu, // clrex
+                0xc8242c23u, // stxp w4, x3, x11, [x1]   (MUST FAIL: w4=1, memory untouched)
+                0xc87f2822u, // ldxp x2, x10, [x1]
+                0xc8252c23u, // stxp w5, x3, x11, [x1]   (MUST SUCCEED: w5=0, memory updated)
+                0x885f7c26u, // ldxr w6, [x1]
+                0xd5033f5fu, // clrex
+                0x88077c28u, // stxr w7, w8, [x1]        (MUST FAIL: w7=1, memory untouched)
+                0xd4000001u, // svc #0
+            };
+            memcpy(img.mem + p_pc, code_pair, sizeof(code_pair));
+            IrBlock chk_b;
+            ir_block_init(&chk_b, &aarch64_ir_guest);
+            lift_a64(&img, &chk_b, p_pc);
+            char why[128] = {0};
+            if (ir_check(&chk_b, why, sizeof(why)) != 0) {
+                fprintf(stderr, "FAIL: CLREX/LDXP/STXP block failed ir_check: %s\n", why);
+                ok = 0;
+            }
+            ir_block_destroy(&chk_b);
+            aarch64_cpu_state_init(&st, NULL);
+            st.pc = p_pc;
+            st.x[1] = p_slot;
+            st.x[3] = UINT64_C(0xaaaabbbbccccdddd);
+            st.x[11] = UINT64_C(0xeeeeffff00001111);
+            st.x[8] = 0xdeadbeefu;
+            ir_jit_flush(&jit);
+            if (ok && (ir_jit_run(&jit, &host, &st, &mem, 10, &cran, &cex) != 0 ||
+                       cex.kind != IR_EXIT_SYSCALL || st.x[4] != 1u || st.x[5] != 0u || st.x[7] != 1u)) {
+                fprintf(stderr, "FAIL: CLREX/STXP/STXR status mismatch: w4=%llu w5=%llu w7=%llu\n",
+                        (unsigned long long)st.x[4], (unsigned long long)st.x[5], (unsigned long long)st.x[7]);
+                ok = 0;
+            }
+            uint64_t p_after[2] = {0, 0};
+            memcpy(p_after, img.mem + p_slot, 16);
+            if (ok && (p_after[0] != UINT64_C(0xaaaabbbbccccdddd) || p_after[1] != UINT64_C(0xeeeeffff00001111))) {
+                fprintf(stderr, "FAIL: STXP/CLREX memory mismatch: %#llx %#llx\n",
+                        (unsigned long long)p_after[0], (unsigned long long)p_after[1]);
+                ok = 0;
+            }
+        }
+    }
+
+    // Verify AArch64 instruction fetch fault (unmapped PC) -> IR_TRAP_FETCH -> SIGSEGV (11, SEGV_MAPERR=1)!
+    if (ok) {
+        uint64_t bad_pc = ARENA_SZ + 0x4000u;
+        aarch64_cpu_state_init(&st, NULL);
+        st.pc = bad_pc;
+        ir_jit_flush(&jit);
+        IrExit ifex; uint64_t ifran = 0;
+        if (ir_jit_run(&jit, &host, &st, &mem, 10, &ifran, &ifex) != 0 ||
+            ifex.kind != IR_EXIT_TRAP || ifex.trap != IR_TRAP_FETCH ||
+            aarch64_cpu_exit(&st, &ifex) != AARCH64_EXIT_TRAP ||
+            st.exit_info[0] != 11 || st.exit_info[1] != 1 || st.exit_info[2] != bad_pc) {
+            fprintf(stderr, "FAIL: AArch64 unmapped PC fetch did not raise SIGSEGV/SEGV_MAPERR (kind=%u trap=%u sig=%llu code=%llu)\n",
+                    ifex.kind, ifex.trap, (unsigned long long)st.exit_info[0], (unsigned long long)st.exit_info[1]);
+            ok = 0;
         }
     }
 

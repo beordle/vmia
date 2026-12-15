@@ -286,6 +286,7 @@ int darwin_linux_errno(int error) {
 KernelProcess *darwin_guest_process(void) { return &root.process; }
 
 void darwin_guest_show_cpu(const GuestCpuModel *model) { mounts.vfs.proc.cpu = model; }
+const GuestCpuModel *darwin_guest_cpu(void) { return mounts.vfs.proc.cpu; }
 
 // ---- Signals (core/host.h) ----------------------------------------------------------------------
 //

@@ -4,6 +4,7 @@
 #include "arch/aarch64/lift.h"
 #include "core/event/kernel_lock.h"
 #include "core/linux_errno.h"
+#include "core/mm/mm.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 
@@ -49,14 +50,24 @@ static uint64_t host_cntvct(void *ctx) {
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
+static int guest_fault_kind(const GuestMemory *mem, uint64_t addr, size_t size, unsigned req) {
+    size_t ok = guest_memory_prefix(mem, (GuestAddress){addr}, size, req);
+    uint64_t bad = addr + ok;
+    size_t idx = 0;
+    if (mm_find_region(mem, bad, &idx)) return IR_FAULT_ACCERR;
+    if (mem->stack.size && bad >= mem->stack.start.value && bad - mem->stack.start.value < mem->stack.size)
+        return IR_FAULT_ACCERR;
+    return IR_FAULT_MAPERR;
+}
+
 static int guest_ir_read(void *ctx, uint64_t addr, void *out, size_t size) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
-    return guest_copy_in(mem, addr, out, size) == 0 ? 0 : IR_FAULT_MAPERR;
+    return guest_copy_in(mem, addr, out, size) == 0 ? 0 : guest_fault_kind(mem, addr, size, GUEST_READ);
 }
 
 static int guest_ir_write(void *ctx, uint64_t addr, const void *in, size_t size) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
-    return guest_copy_out(mem, addr, in, size) == 0 ? 0 : IR_FAULT_ACCERR;
+    return guest_copy_out(mem, addr, in, size) == 0 ? 0 : guest_fault_kind(mem, addr, size, GUEST_WRITE);
 }
 
 static void *guest_page_host(void *ctx, uint64_t page_addr, int write, int *cow_split) {
@@ -70,7 +81,7 @@ static void *guest_page_host(void *ctx, uint64_t page_addr, int write, int *cow_
 
 static size_t guest_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
-    size_t avail = guest_memory_prefix(mem, (GuestAddress){pc}, max, GUEST_READ | GUEST_EXEC);
+    size_t avail = guest_memory_prefix(mem, (GuestAddress){pc}, max, GUEST_EXEC);
     if (avail == 0) return 0;
     guest_memory_read(mem, pc, out, avail);
     return avail;
@@ -78,15 +89,21 @@ static size_t guest_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t
 
 static int guest_code_writable(void *ctx, uint64_t pc, size_t len) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
+    if (len == 0) return 0;
     if (len > UINT64_MAX - pc) return 1;
     size_t page = mem->page_size ? mem->page_size : 4096u;
-    size_t off = 0;
-    while (off < len) {
-        uint64_t cur = pc + off;
-        size_t step = page - (size_t)(cur & (page - 1u));
-        if (step > len - off) step = len - off;
-        if (guest_memory_prefix(mem, (GuestAddress){cur}, step, GUEST_WRITE) > 0) return 1;
-        off += step;
+    for (uint64_t at = pc & ~(uint64_t)(page - 1u); at < pc + len; at += page) {
+        uint64_t probe = at < pc ? pc : at;
+        size_t idx = 0;
+        if (!mm_find_region(mem, probe, &idx)) {
+            if (mem->stack.size && probe >= mem->stack.start.value && probe - mem->stack.start.value < mem->stack.size) {
+                if (mem->stack.permissions & (GUEST_WRITE | GUEST_SHARED)) return 1;
+                continue;
+            }
+            return 1;
+        }
+        if (guest_region_at(mem, idx)->permissions & (GUEST_WRITE | GUEST_SHARED)) return 1;
+        if (at > UINT64_MAX - page) break;
     }
     return 0;
 }
@@ -166,6 +183,7 @@ CrossAArch64Thread *cross_aarch64_thread_new(GuestMemory *memory, _Atomic uint64
 }
 
 CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
+                                               const void *parent_opaque_regs,
                                                GuestMemory *memory, _Atomic uint64_t *map_gen,
                                                const GuestCpuModel *cpu,
                                                const IrJitExecOps *exec_ops, IrJitEmitFn emit_fn,
@@ -178,6 +196,12 @@ CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
     t->st = parent->st;
     t->st.env = &t->env;
     memcpy(t->vbuf, parent->vbuf, sizeof(t->vbuf));
+    if (parent_opaque_regs) {
+        aarch64_cpu_state_load(&t->st, (const GuestContext *)parent_opaque_regs);
+        memcpy(t->vbuf, t->st.vreg, sizeof(t->vbuf));
+    }
+    t->st.excl_addr = 0;
+    t->st.excl_size = 0;
     t->st.x[0] = 0; // clone / fork returns 0 in child
     if (stack) t->st.sp = stack;
     t->st.tpidr_el0 = tls;
@@ -248,6 +272,10 @@ int cross_aarch64_thread_run_slice(CrossAArch64Thread *t, uint64_t max_blocks, I
     };
     uint64_t ran = 0;
     if (ir_jit_run(&t->jit, &host, &t->st, &ir_mem, max_blocks, &ran, out_ex) != 0) return -1;
+    if (out_ex->kind != IR_EXIT_JUMP) {
+        t->st.excl_addr = 0;
+        t->st.excl_size = 0;
+    }
     if (out_ex->kind == IR_EXIT_SYSCALL) {
         if (out_nr) *out_nr = t->st.x[8];
         if (out_args) {
@@ -255,6 +283,10 @@ int cross_aarch64_thread_run_slice(CrossAArch64Thread *t, uint64_t max_blocks, I
         }
     } else if (out_ex->kind == IR_EXIT_FAULT || out_ex->kind == IR_EXIT_TRAP) {
         aarch64_cpu_exit(&t->st, out_ex);
+        if (out_ex->kind == IR_EXIT_TRAP && out_ex->trap == IR_TRAP_FETCH &&
+            guest_fault_kind(t->memory, out_ex->info, 1, GUEST_EXEC) == IR_FAULT_ACCERR) {
+            t->st.exit_info[1] = 2; // SEGV_ACCERR
+        }
         if (out_fault) {
             int sig = (int)t->st.exit_info[0];
             *out_fault = (KernelGuestFault){
@@ -346,6 +378,8 @@ int cross_aarch64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t e
             break;
         }
         if (ex.kind == IR_EXIT_JUMP) continue;
+        st.excl_addr = 0;
+        st.excl_size = 0;
 
         if (ex.kind == IR_EXIT_SYSCALL) {
             uint64_t nr = st.x[8];
@@ -386,6 +420,10 @@ int cross_aarch64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t e
 
         if (ex.kind == IR_EXIT_FAULT || ex.kind == IR_EXIT_TRAP) {
             aarch64_cpu_exit(&st, &ex);
+            if (ex.kind == IR_EXIT_TRAP && ex.trap == IR_TRAP_FETCH &&
+                guest_fault_kind(memory, ex.info, 1, GUEST_EXEC) == IR_FAULT_ACCERR) {
+                st.exit_info[1] = 2; // SEGV_ACCERR
+            }
             int sig = (int)st.exit_info[0];
             if (sig > 0 && kernel_signal_delivers(task->process)) {
                 GuestContext regs;

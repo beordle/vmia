@@ -2,24 +2,34 @@
 
 #include "abi/cpu_model.h"
 #include "abi/guest_abi.h"
+#include "abi/isa_policy.h"
 #include "abi/x86_64/unmap_exit.h"
 #include "arch/x86_64/cpu_state.h"
+#include "arch/x86_64/insn_isa.h"
 #include "arch/x86_64/lift.h"
+#include "core/event/futex.h"
 #include "core/event/kernel_lock.h"
+#include "core/instance/object.h"
 #include "core/linux_errno.h"
+#include "core/mm/gap_tree.h"
+#include "core/mm/mm.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/guest_thread.h"
 #include "core/task/seccomp.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_signal.h"
 #include "core/task/sys_task.h"
+#include "core/task/vfork.h"
 
 #if defined(__APPLE__) && defined(__aarch64__)
 #include "arch/ir/emit_aarch64.h"
 #include "host/darwin/fixed_native.h"
+#include "host/posix/errno_map.h"
+#include <errno.h>
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -51,14 +61,24 @@ static uint64_t host_tsc(void *ctx) {
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
+static int guest_fault_kind(const GuestMemory *mem, uint64_t addr, size_t size, unsigned req) {
+    size_t ok = guest_memory_prefix(mem, (GuestAddress){addr}, size, req);
+    uint64_t bad = addr + ok;
+    size_t idx = 0;
+    if (mm_find_region(mem, bad, &idx)) return IR_FAULT_ACCERR;
+    if (mem->stack.size && bad >= mem->stack.start.value && bad - mem->stack.start.value < mem->stack.size)
+        return IR_FAULT_ACCERR;
+    return IR_FAULT_MAPERR;
+}
+
 static int guest_ir_read(void *ctx, uint64_t addr, void *out, size_t size) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
-    return guest_copy_in(mem, addr, out, size) == 0 ? 0 : IR_FAULT_MAPERR;
+    return guest_copy_in(mem, addr, out, size) == 0 ? 0 : guest_fault_kind(mem, addr, size, GUEST_READ);
 }
 
 static int guest_ir_write(void *ctx, uint64_t addr, const void *in, size_t size) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
-    return guest_copy_out(mem, addr, in, size) == 0 ? 0 : IR_FAULT_ACCERR;
+    return guest_copy_out(mem, addr, in, size) == 0 ? 0 : guest_fault_kind(mem, addr, size, GUEST_WRITE);
 }
 
 static void *guest_page_host(void *ctx, uint64_t page_addr, int write, int *cow_split) {
@@ -72,7 +92,7 @@ static void *guest_page_host(void *ctx, uint64_t page_addr, int write, int *cow_
 
 static size_t guest_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
-    size_t avail = guest_memory_prefix(mem, (GuestAddress){pc}, max, GUEST_READ | GUEST_EXEC);
+    size_t avail = guest_memory_prefix(mem, (GuestAddress){pc}, max, GUEST_EXEC);
     if (avail == 0) return 0;
     guest_memory_read(mem, pc, out, avail);
     return avail;
@@ -80,22 +100,40 @@ static size_t guest_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t
 
 static int guest_code_writable(void *ctx, uint64_t pc, size_t len) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
+    if (len == 0) return 0;
     if (len > UINT64_MAX - pc) return 1;
     size_t page = mem->page_size ? mem->page_size : 4096u;
-    size_t off = 0;
-    while (off < len) {
-        uint64_t cur = pc + off;
-        size_t step = page - (size_t)(cur & (page - 1u));
-        if (step > len - off) step = len - off;
-        if (guest_memory_prefix(mem, (GuestAddress){cur}, step, GUEST_WRITE) > 0) return 1;
-        off += step;
+    for (uint64_t at = pc & ~(uint64_t)(page - 1u); at < pc + len; at += page) {
+        uint64_t probe = at < pc ? pc : at;
+        size_t idx = 0;
+        if (!mm_find_region(mem, probe, &idx)) {
+            if (mem->stack.size && probe >= mem->stack.start.value && probe - mem->stack.start.value < mem->stack.size) {
+                if (mem->stack.permissions & (GUEST_WRITE | GUEST_SHARED)) return 1;
+                continue;
+            }
+            return 1;
+        }
+        if (guest_region_at(mem, idx)->permissions & (GUEST_WRITE | GUEST_SHARED)) return 1;
+        if (at > UINT64_MAX - page) break;
     }
     return 0;
 }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+static const GuestIsaPolicy *darwin_x64_isa_policy(void);
+#endif
+
 static int guest_lift_x64(void *ctx, IrBlock *b, uint64_t pc) {
     X86LiftSource src = {.ctx = ctx, .fetch = guest_read_code};
-    X86LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1, .inline_float = 1};
+    X86LiftOptions opt = {
+        .max_insns = 64,
+        .no_optimize = 0,
+        .superblock = 1,
+        .inline_float = 1,
+#if defined(__APPLE__) && defined(__aarch64__)
+        .policy = darwin_x64_isa_policy(),
+#endif
+    };
     return x86_lift_block(b, pc, &src, &opt);
 }
 
@@ -258,6 +296,11 @@ int cross_x86_64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t en
 
         if (ex.kind == IR_EXIT_FAULT || ex.kind == IR_EXIT_TRAP) {
             x86_cpu_exit(&st, &ex);
+            if (ex.kind == IR_EXIT_TRAP && ex.trap == IR_TRAP_FETCH &&
+                guest_fault_kind(memory, ex.info, 1, GUEST_EXEC) == IR_FAULT_ACCERR) {
+                st.exit_info[1] = 2;             // SEGV_ACCERR
+                st.exit_info[3] |= UINT64_C(1) << 32; // PF_PROT
+            }
             int sig = (int)st.exit_info[0];
             if (sig > 0 && kernel_signal_delivers(task->process)) {
                 GuestContext regs;
@@ -322,12 +365,20 @@ typedef struct CrossX64Process {
     KernelProcess *process;
     GuestFdTable *files;
     KernelFiles *kernel_files;
+    KernelFutexWords futex_words;
     struct CrossX64Thread *first;
     _Atomic uint64_t map_gen;
     _Atomic size_t live_threads;
     int exit_code;
     struct CrossX64Process *next;
 } CrossX64Process;
+
+typedef struct {
+    KernelVforkChild child;
+    uint64_t fs_base;
+    uint64_t gs_base;
+    uint64_t clear_tid;
+} CrossX64InlineVfork;
 
 typedef struct CrossX64Thread {
     DarwinGuestThread dthread;
@@ -353,6 +404,8 @@ typedef struct CrossX64Thread {
 
 static struct {
     GuestCpuModel cpu;
+    GuestIsaPolicy isa;
+    int cpu_chosen;
     X86CpuEnv env;
     KernelInprocess *inprocess;
     CrossX64Process root;
@@ -367,11 +420,16 @@ static struct {
     .diagnostic_fd = STDERR_FILENO,
 };
 
+static const GuestIsaPolicy *darwin_x64_isa_policy(void) {
+    return g_x64.cpu_chosen ? &g_x64.isa : NULL;
+}
+
 static inline CrossX64Thread *cross_x64_thread_of(KernelTask *task) {
     return (CrossX64Thread *)((char *)task - offsetof(CrossX64Thread, dthread.task));
 }
 
 static CrossX64Process *cross_x64_process_of(const KernelProcess *process) {
+    for (KernelProcess *parent; process && (parent = kernel_vfork_parent(process)); process = parent) {}
     if (process == g_x64.root.process) return &g_x64.root;
     pthread_mutex_lock(&g_x64.lock);
     CrossX64Process *found = NULL;
@@ -414,7 +472,7 @@ static void cross_x64_jit_begin_write(void *ptr, size_t len, void *ctx) {
 static void cross_x64_jit_end_write(void *ptr, size_t used, void *ctx) {
     (void)ctx;
     pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(ptr, used);
+    if (used > 0) sys_icache_invalidate(ptr, used);
 }
 
 static void cross_x64_exec_invalidate(void *backend, uint64_t start, size_t size) {
@@ -520,11 +578,36 @@ static void __attribute__((noreturn)) cross_x64_process_dies(KernelTask *task, i
     _exit(code);
 }
 
+static int64_t cross_x64_finish_vfork(CrossX64Thread *t, GuestContext *regs, int64_t host, int32_t status) {
+    KernelTask *task = &t->dthread.task;
+    KernelVforkChild *child = kernel_vfork_child(task->process);
+    CrossX64InlineVfork *save = (CrossX64InlineVfork *)child;
+    int64_t result = host;
+    task->regs = regs;
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+    if (!host) kernel_vfork_exit(task, status);
+    kernel_vfork_join(task, &result);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    t->st.fs_base = save->fs_base;
+    t->st.gs_base = save->gs_base;
+    t->clear_tid = save->clear_tid;
+    if (kernel_vfork_release(child)) free(save);
+    atomic_fetch_add_explicit(&t->proc->map_gen, 1, memory_order_release);
+    return kernel_ptable_pid_visible(kernel_process_table(task->process), task->process->pid, (int32_t)result);
+}
+
+static int64_t cross_x64_vfork_end(KernelTask *task, int32_t status) {
+    return cross_x64_finish_vfork(cross_x64_thread_of(task), task->regs, 0, status);
+}
+
 static const KernelThreadHost cross_x64_thread_host = {
     .inprocess = &g_x64.inprocess,
     .thread_exit = cross_x64_thread_exit,
     .process_exit = cross_x64_process_exit,
     .process_dies = cross_x64_process_dies,
+    .vfork_end = cross_x64_vfork_end,
 };
 
 static void cross_x64_finish_thread(CrossX64Thread *t) {
@@ -534,18 +617,21 @@ static void cross_x64_finish_thread(CrossX64Thread *t) {
     if (t->clear_tid) {
         GuestAddress address = {.value = t->clear_tid};
         kernel_rwlock_read_lock(&proc->process->locks.mm);
+        int wrote = 0;
         if (!(t->clear_tid & 3) &&
             guest_memory_piece_prefix(&proc->space->memory, address, sizeof(uint32_t), GUEST_WRITE) == sizeof(uint32_t)) {
             _Atomic uint32_t *word = (_Atomic uint32_t *)guest_memory_data(&proc->space->memory, t->clear_tid);
-            if (word) atomic_store_explicit(word, 0, memory_order_release);
+            if (word) {
+                atomic_store_explicit(word, 0, memory_order_release);
+                wrote = 1;
+            }
         } else {
             uint32_t zero = 0;
-            guest_copy_out(&proc->space->memory, t->clear_tid, &zero, sizeof(zero));
+            wrote = guest_copy_out(&proc->space->memory, t->clear_tid, &zero, sizeof(zero)) == 0;
         }
+        if (wrote)
+            kernel_futex_wake_word(darwin_guest_futex_table(proc->process), &proc->space->memory, t->clear_tid, 1);
         kernel_rwlock_read_unlock(&proc->process->locks.mm);
-        const uint64_t fargs[6] = {t->clear_tid, 1 /* FUTEX_WAKE */, 1, 0, 0, 0};
-        (void)darwin_guest_futex(task, fargs);
-        kernel_lock_release(task);
     }
 
     kernel_lock_acquire(task, KSYS_LOCK_ALL);
@@ -644,6 +730,10 @@ static void cross_x64_run_loop(CrossX64Thread *t) {
             };
             task->regs = &regs;
             GuestSyscallResult result = linux_x86_64_syscall(task, &call);
+            if ((nr == 59 || nr == 322) && result.value > 0 && kernel_vfork_active(task->process)) {
+                kernel_lock_widen(task, KSYS_LOCK_ALL);
+                result.value = cross_x64_finish_vfork(t, &regs, result.value, 0);
+            }
             if (nr == 11 && result.value == 0 && !result.seccomp_blocked && !result.exited &&
                 x86_unmap_exits_thread(task->process->memory, &call)) {
                 result.exited = GUEST_EXIT_THREAD;
@@ -655,6 +745,11 @@ static void cross_x64_run_loop(CrossX64Thread *t) {
 
         if (ex.kind == IR_EXIT_FAULT || ex.kind == IR_EXIT_TRAP) {
             x86_cpu_exit(&t->st, &ex);
+            if (ex.kind == IR_EXIT_TRAP && ex.trap == IR_TRAP_FETCH &&
+                guest_fault_kind(memory, ex.info, 1, GUEST_EXEC) == IR_FAULT_ACCERR) {
+                t->st.exit_info[1] = 2;                  // SEGV_ACCERR
+                t->st.exit_info[3] |= UINT64_C(1) << 32; // PF_PROT
+            }
             int sig = (int)t->st.exit_info[0];
             GuestContext regs;
             save_x64_context(&t->st, &g_x64.cpu, t->xsave, &regs);
@@ -740,6 +835,11 @@ static int64_t cross_x64_clone_thread(KernelTask *parent_task, const uint64_t ar
     child->heap_allocated = 1;
     child->st = parent->st;
     memcpy(child->xsave, parent->xsave, sizeof(child->xsave));
+    if (parent_task->regs) {
+        x86_cpu_state_load(&child->st, parent_task->regs);
+        if (parent_task->regs->xsave && parent_task->regs->xsave_size <= sizeof(child->xsave))
+            memcpy(child->xsave, parent_task->regs->xsave, parent_task->regs->xsave_size);
+    }
     child->st.gpr[X86_RAX] = 0;
     if (stack) child->st.gpr[X86_RSP] = stack;
     if (flags & KERNEL_CLONE_SETTLS) child->st.fs_base = tls;
@@ -806,9 +906,46 @@ static void cross_x64_thread_bases(KernelTask *task, int set, uint64_t bases[2])
     }
 }
 
+static int64_t cross_x64_start_vfork(KernelTask *task, const uint64_t args[6]) {
+    CrossX64Thread *t = cross_x64_thread_of(task);
+    uint64_t flags = args[0];
+    uint64_t stack = args[1];
+    uint64_t child_tid = args[3];
+    uint64_t tls = args[4];
+    if (!task->regs) return -LINUX_ENOSYS;
+    if (stack && ((stack & 7) || stack < 16 ||
+                  guest_memory_prefix(task->process->memory, (GuestAddress){stack - 16}, 16, GUEST_WRITE) != 16))
+        return -LINUX_EFAULT;
+
+    CrossX64InlineVfork *vf = calloc(1, sizeof(*vf));
+    if (!vf) return -LINUX_ENOMEM;
+    vf->fs_base = t->st.fs_base;
+    vf->gs_base = t->st.gs_base;
+    vf->clear_tid = t->clear_tid;
+
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+    int error = kernel_vfork_start(task, &vf->child, flags, vf);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    if (error) {
+        free(vf);
+        return error;
+    }
+    if (flags & KERNEL_CLONE_SETTLS) t->st.fs_base = tls;
+    t->clear_tid = (flags & KERNEL_CLONE_CHILD_CLEARTID) ? child_tid : 0;
+    if (stack) task->process->abi->set_stack_pointer(task->regs, stack);
+    return 0;
+}
+
+static int64_t cross_x64_fork(KernelTask *task, const uint64_t args[6]) {
+    if (args[0] & KERNEL_CLONE_VM) return cross_x64_start_vfork(task, args);
+    return darwin_guest_fork(task, args);
+}
+
 static const HostTask cross_x64_host_task = {
     .clone_thread = cross_x64_clone_thread,
-    .fork = darwin_guest_fork,
+    .fork = cross_x64_fork,
     .execve = darwin_guest_execve,
     .futex = darwin_guest_futex,
     .set_tid_address = cross_x64_set_tid_address,
@@ -816,6 +953,7 @@ static const HostTask cross_x64_host_task = {
     .thread_bases = cross_x64_thread_bases,
     .prlimit = darwin_guest_prlimit,
     .usage = darwin_guest_usage,
+    .clone_fs_vfork = 1,
 };
 
 static const char *cross_x64_check_program(const KernelProgram *program) {
@@ -831,14 +969,14 @@ static int cross_x64_replace_program(KernelProgram *program) {
 
     MmSpace mm = darwin_space_mm(space);
     GuestMemory *mem = &space->memory;
-    while (mem->region_count > 0) {
-        GuestRegion r = *guest_region_at(mem, mem->region_count - 1);
-        mm_unmap(&mm, r.start.value, r.size);
-    }
     if (mem->stack.size) {
-        mm_unmap(&mm, mem->stack.start.value, mem->stack.size);
+        mm.host->unmap(&mm, mem->stack.start.value, mem->stack.size);
         mem->stack = (GuestRegion){0};
     }
+    mm_reset(&mm);
+    kernel_objects_forget(mem);
+    guest_regions_dispose(mem);
+    darwin_space_reset(space);
     space->next = space->top;
     darwin_space_randomize(space, proc->process->instance);
 
@@ -857,6 +995,8 @@ static int cross_x64_replace_program(KernelProgram *program) {
 
     atomic_fetch_add_explicit(&proc->map_gen, 1, memory_order_release);
     CrossX64Thread *t = cross_x64_thread_of(kernel_current);
+    // Non-leader thread calling execve becomes the new thread-group leader (`task->tid == pid`).
+    t->dthread.tid = proc->process->pid;
     if (t->jit_inited) ir_jit_flush(&t->jit);
     x86_cpu_state_init(&t->st, &g_x64.env);
     t->st.rip = entry.value;
@@ -901,6 +1041,8 @@ static int cross_x64_inprocess_process_new(void *ctx, KernelTask *creator, Kerne
         return err;
     }
     exec_hooks_set(&self->space->memory, &cross_x64_exec_hooks, self);
+    kernel_futex_table_words(&self->futex_words, darwin_guest_futex_table(self->process), &kernel_block_hooks, 0);
+    self->process->futex_words = &self->futex_words;
     (void)kernel_signal_set_cpu(self->process, &g_x64.cpu);
 
     CrossX64Thread *first = NULL;
@@ -949,6 +1091,11 @@ static int cross_x64_inprocess_thread_fork(void *ctx, KernelTask *parent_task, K
     CrossX64Thread *first = self->first;
     first->st = from->st;
     memcpy(first->xsave, from->xsave, sizeof(first->xsave));
+    if (parent_task->regs) {
+        x86_cpu_state_load(&first->st, parent_task->regs);
+        if (parent_task->regs->xsave && parent_task->regs->xsave_size <= sizeof(first->xsave))
+            memcpy(first->xsave, parent_task->regs->xsave, parent_task->regs->xsave_size);
+    }
     first->st.gpr[X86_RAX] = 0; // fork returns 0 in child
     if (request->stack) first->st.gpr[X86_RSP] = request->stack;
     if (request->flags & KERNEL_CLONE_SETTLS) first->st.fs_base = request->tls;
@@ -1023,6 +1170,31 @@ static const KernelInprocessOps cross_x64_inprocess_ops = {
     .process_release = cross_x64_inprocess_process_release,
 };
 
+const char *cross_x86_64_darwin_choose_cpu(const char *cpu_name) {
+    int baseline = GUEST_CPU_X86_64_V3_CRYPTO;
+    if (cpu_name && *cpu_name && strcmp(cpu_name, "host") != 0) {
+        baseline = guest_cpu_baseline_parse(GUEST_X86_64, cpu_name);
+        if (baseline < 0) return "--cpu names no x86-64 CPU baseline";
+    }
+    GuestCpuModel executes;
+    if (guest_cpu_model_init(&executes, GUEST_X86_64, GUEST_CPU_X86_64_V3_CRYPTO, NULL, NULL))
+        return "cannot initialize x86-64 IR JIT execution model";
+    const char *cpu_err = guest_cpu_model_init(&g_x64.cpu, GUEST_X86_64, (GuestCpuBaseline)baseline, NULL, NULL);
+    if (cpu_err) return cpu_err;
+    if (guest_cpu_model_check(&g_x64.cpu, &executes, NULL, NULL))
+        return "the x86-64 IR JIT runs a named baseline up to x86-64-v3-crypto";
+    guest_isa_policy_init(&g_x64.isa, &g_x64.cpu, &executes, &x86_isa_translator);
+    g_x64.env = (X86CpuEnv){
+        .cpu = &g_x64.cpu,
+        .host_cpuid = NULL,
+        .tsc = host_tsc,
+        .ctx = NULL,
+    };
+    g_x64.cpu_chosen = 1;
+    darwin_guest_show_cpu(&g_x64.cpu);
+    return NULL;
+}
+
 void cross_x86_64_darwin_start_inprocess(KernelInprocess *inprocess) {
     g_x64.inprocess = inprocess;
     kernel_inprocess_init(inprocess, darwin_guest_process(), &cross_x64_inprocess_ops, NULL, getpid());
@@ -1034,24 +1206,13 @@ int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddre
     g_x64.diagnostic_fd = diagnostic_fd >= 0 ? diagnostic_fd : STDERR_FILENO;
     g_x64.trace = trace;
 
-    int baseline = cpu_name && *cpu_name && strcmp(cpu_name, "host") != 0
-                       ? guest_cpu_baseline_parse(GUEST_X86_64, cpu_name)
-                       : (int)guest_cpu_default_baseline(GUEST_X86_64);
-    if (baseline < 0) {
-        dprintf(g_x64.diagnostic_fd, "vmia: --cpu %s names no x86-64 CPU baseline\n", cpu_name);
-        return 125;
+    if (!g_x64.cpu_chosen) {
+        const char *cpu_err = cross_x86_64_darwin_choose_cpu(cpu_name);
+        if (cpu_err) {
+            dprintf(g_x64.diagnostic_fd, "vmia: %s\n", cpu_err);
+            return 125;
+        }
     }
-    const char *cpu_err = guest_cpu_model_init(&g_x64.cpu, GUEST_X86_64, baseline, NULL, NULL);
-    if (cpu_err) {
-        dprintf(g_x64.diagnostic_fd, "vmia: %s\n", cpu_err);
-        return 125;
-    }
-    g_x64.env = (X86CpuEnv){
-        .cpu = &g_x64.cpu,
-        .host_cpuid = NULL,
-        .tsc = host_tsc,
-        .ctx = NULL,
-    };
 
     KernelProcess *root_proc = darwin_guest_process();
     darwin_guest_show_cpu(&g_x64.cpu);
@@ -1062,6 +1223,8 @@ int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddre
         .process = root_proc,
         .first = &g_x64.root_thread,
     };
+    kernel_futex_table_words(&g_x64.root.futex_words, darwin_guest_futex_table(root_proc), &kernel_block_hooks, 0);
+    root_proc->futex_words = &g_x64.root.futex_words;
     atomic_init(&g_x64.root.map_gen, 1);
     atomic_init(&g_x64.root.live_threads, 1);
     exec_hooks_set(&space->memory, &cross_x64_exec_hooks, &g_x64.root);

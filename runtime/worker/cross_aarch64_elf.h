@@ -50,6 +50,7 @@ CrossAArch64Thread *cross_aarch64_thread_new(GuestMemory *memory, _Atomic uint64
                                              void *jit_arena, size_t jit_arena_cap);
 
 CrossAArch64Thread *cross_aarch64_thread_clone(const CrossAArch64Thread *parent,
+                                               const void *parent_opaque_regs,
                                                GuestMemory *memory, _Atomic uint64_t *map_gen,
                                                const GuestCpuModel *cpu,
                                                const IrJitExecOps *exec_ops, IrJitEmitFn emit_fn,

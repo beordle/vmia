@@ -989,6 +989,48 @@ static int test_smc_and_fault(void) {
         }
         ir_interp_destroy(&inp);
     }
+    // e) Unmapped / NX fetch fault (read_code == 0 -> IR_TRAP_FETCH) must exit cleanly and never stick in cache
+    if (rc == 0) {
+        uint64_t fetch_fault_pc = 0xf000u;
+        size_t saved_sz = img.size;
+        img.size = fetch_fault_pc; // fetch_fault_pc is now unmapped (guest_read_code returns 0)
+        mem.limit = img.size;
+        IrExit fex = {0};
+#if defined(IRJIT_GUEST_AARCH64)
+        AArch64CpuState fst; aarch64_cpu_state_init(&fst, NULL);
+        fst.pc = fetch_fault_pc;
+        if (ir_jit_step(&jit, &host, &fst, &mem, &fex) != 0 ||
+            fex.kind != IR_EXIT_TRAP || fex.trap != IR_TRAP_FETCH || fex.pc != fetch_fault_pc) {
+            rc = -26;
+        }
+        // Simulate SIGSEGV handler mapping executable code at fetch_fault_pc without even needing a flush:
+        img.size = saved_sz;
+        mem.limit = img.size;
+        memcpy(img.mem + fetch_fault_pc, insn_v2, sizeof(insn_v2));
+        fst.pc = fetch_fault_pc; fst.x[0] = 0;
+        memset(&fex, 0, sizeof(fex));
+        if (rc == 0 && (ir_jit_step(&jit, &host, &fst, &mem, &fex) != 0 ||
+                        fex.kind != IR_EXIT_SYSCALL || fst.x[0] != 0x2222u)) {
+            rc = -27;
+        }
+#elif defined(IRJIT_GUEST_X86_64)
+        X86CpuState fst; x86_cpu_state_init(&fst, NULL);
+        fst.rip = fetch_fault_pc;
+        if (ir_jit_step(&jit, &host, &fst, &mem, &fex) != 0 ||
+            fex.kind != IR_EXIT_TRAP || fex.trap != IR_TRAP_FETCH || fex.pc != fetch_fault_pc) {
+            rc = -26;
+        }
+        img.size = saved_sz;
+        mem.limit = img.size;
+        memcpy(img.mem + fetch_fault_pc, insn_v2, sizeof(insn_v2));
+        fst.rip = fetch_fault_pc; fst.gpr[X86_RAX] = 0;
+        memset(&fex, 0, sizeof(fex));
+        if (rc == 0 && (ir_jit_step(&jit, &host, &fst, &mem, &fex) != 0 ||
+                        fex.kind != IR_EXIT_SYSCALL || fst.gpr[X86_RAX] != 0x2222u)) {
+            rc = -27;
+        }
+#endif
+    }
     ir_jit_destroy(&jit);
     // Audit regressions: unaligned code_buf must be rejected; destroyed IrJit must safely fail step/run
     if (rc == 0) {

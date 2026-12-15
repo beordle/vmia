@@ -76,6 +76,47 @@ static inline void ir_jit_chain_flush(IrJitFastCtx *fast) {
     }
 }
 
+// Resolves a contiguous host pointer for [addr, addr + size) across paged, linear, and
+// GuestMemory/subpage (fast->page_host) backends, keeping fast->tlb coherent on CoW splits.
+static inline void *ir_jit_direct_ptr(const IrMemory *m, IrJitFastCtx *fast,
+                                      uint64_t addr, size_t size, int write) {
+    if (m->paged) {
+        if (write && fast) ir_jit_tlb_flush(fast);
+        unsigned need = write ? (GUEST_WINDOW_PAGE_READ | GUEST_WINDOW_PAGE_WRITE) : GUEST_WINDOW_PAGE_READ;
+        return (void *)guest_window_paged_access(m->paged, addr, (unsigned)size, need);
+    }
+    if (m->limit && size <= m->limit && addr <= m->limit - size) {
+        return (void *)(m->delta + (uintptr_t)addr);
+    }
+    if (fast && size <= 4096u && ((addr & 0xfffu) <= 4096u - size)) {
+        uint64_t tag = addr >> 12;
+        IrJitTlbEntry *e = &fast->tlb[tag & (IR_JIT_TLB_SIZE - 1u)];
+        if (write) {
+            if (e->wtag == tag) return (void *)(e->wdelta + (uintptr_t)addr);
+        } else {
+            if (e->rtag == tag) return (void *)(e->rdelta + (uintptr_t)addr);
+            if (e->wtag == tag) return (void *)(e->wdelta + (uintptr_t)addr);
+        }
+        if (fast->page_host) {
+            uint64_t page_addr = addr & ~UINT64_C(0xfff);
+            int cow_split = 0;
+            void *hpage = fast->page_host(fast->page_ctx, page_addr, write, &cow_split);
+            if (write && cow_split) ir_jit_tlb_flush(fast);
+            if (hpage) {
+                uintptr_t delta = (uintptr_t)hpage - (uintptr_t)page_addr;
+                e->rtag = tag;
+                e->rdelta = delta;
+                if (write) {
+                    e->wtag = tag;
+                    e->wdelta = delta;
+                }
+                return (uint8_t *)hpage + (addr & 0xfffu);
+            }
+        }
+    }
+    return NULL;
+}
+
 // Slow-path scalar load (1/2/4/8 bytes) with automatic 4 KiB TLB fill.
 static inline uint64_t ir_jit_tlb_load_slow(const IrMemory *m, IrJitFastCtx *fast,
                                             uint64_t addr, uint32_t size, int *out_fault) {
