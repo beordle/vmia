@@ -2273,6 +2273,32 @@ static int darwin_set_audit_info(KernelTask *task, uint64_t address, uint64_t le
     return 0;
 }
 
+static int darwin_translate_access_mode(KernelTask *task, uint64_t darwin_mode, int eaccess, uint64_t *out_mode) {
+    enum {
+        DARWIN_READ_OK = 1u << 9, DARWIN_WRITE_OK = 1u << 10, DARWIN_EXECUTE_OK = 1u << 11,
+        DARWIN_DELETE_OK = 1u << 12, DARWIN_APPEND_OK = 1u << 13, DARWIN_RMFILE_OK = 1u << 14,
+        DARWIN_RATTR_OK = 1u << 15, DARWIN_WATTR_OK = 1u << 16,
+        DARWIN_REXT_OK = 1u << 17, DARWIN_WEXT_OK = 1u << 18,
+        DARWIN_RPERM_OK = 1u << 19, DARWIN_WPERM_OK = 1u << 20, DARWIN_CHOWN_OK = 1u << 21,
+        DARWIN_EXT_MASK = 0x003ffe00u,
+    };
+    if (darwin_mode & ~(uint64_t)(7u | DARWIN_EXT_MASK)) return -LINUX_EINVAL;
+    if (darwin_mode & DARWIN_CHOWN_OK) {
+        const KernelCredentials *cred = kernel_task_cred(task);
+        uint32_t uid = eaccess ? cred->euid : cred->uid;
+        if (uid != 0) return -LINUX_EACCES;
+    }
+    uint64_t mode = darwin_mode & 7u;
+    if (darwin_mode & DARWIN_READ_OK) mode |= 4u;
+    if (darwin_mode & (DARWIN_WRITE_OK | DARWIN_DELETE_OK | DARWIN_APPEND_OK | DARWIN_RMFILE_OK |
+                       DARWIN_WATTR_OK | DARWIN_WEXT_OK | DARWIN_WPERM_OK))
+        mode |= 2u;
+    if (darwin_mode & DARWIN_EXECUTE_OK) mode |= 1u;
+    // _RATTR_OK / _REXT_OK / _RPERM_OK succeed on any accessible existing path (F_OK).
+    *out_mode = mode;
+    return 0;
+}
+
 static int darwin_access_extended(KernelTask *task, const GuestMemory *memory, const uint64_t args[8]) {
     enum {
         ACCESSX_MAX_DESCRIPTORS = 100,
@@ -15761,12 +15787,19 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
     case 20: call.number = 172; break;         // getpid
     case 24: call.number = 174; break;         // getuid
     case 25: call.number = 175; break;         // geteuid
-    case 33: // access
-        call.args[2] = call.args[1];
-        call.args[1] = call.args[0];
+    case 33: { // access
+        uint64_t mode = 0;
+        int mode_err = darwin_translate_access_mode(task, args[1], 0, &mode);
+        if (mode_err) {
+            result.value = mode_err;
+            break;
+        }
+        call.args[2] = mode;
+        call.args[1] = args[0];
         call.args[0] = (uint64_t)(int64_t)KERNEL_AT_FDCWD;
         call.number = 48;
         break;
+    }
     case 34: result.value = darwin_chflags_at(task, KERNEL_AT_FDCWD, args[0], (uint32_t)args[1], 0); break;
     case 35: result.value = darwin_fchflags(task, (int)args[0], (uint32_t)args[1]); break;
     case 37: { // kill
@@ -15896,7 +15929,13 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         uint64_t lflags = 0;
         if (args[3] & 0x10) lflags |= 0x200; // AT_EACCESS
         if (args[3] & 0x20) lflags |= 0x100; // AT_SYMLINK_NOFOLLOW
-        call = (GuestSyscall){.number = 439, .args = {(uint64_t)(int64_t)fd, args[1], args[2], lflags}};
+        uint64_t mode = 0;
+        int mode_err = darwin_translate_access_mode(task, args[2], (args[3] & 0x10) != 0, &mode);
+        if (mode_err) {
+            result.value = mode_err;
+            break;
+        }
+        call = (GuestSyscall){.number = 439, .args = {(uint64_t)(int64_t)fd, args[1], mode, lflags}};
         break;
     }
     case 473: { // readlinkat

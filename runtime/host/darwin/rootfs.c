@@ -359,8 +359,12 @@ static int seed_darwin_dslocal(DirFs *lower_dir, int upper) {
             "</dict>\n</plist>\n";
         (void)write_upper_file(upper, "private/var/db/dslocal/nodes/Default/users/vmia.plist", user501);
         (void)mkdirat(upper, "Users", 0755);
-        const char *u501_dirs[] = {"Users/vmia", "Users/vmia/Library",
-                                   "Users/vmia/Library/Preferences", "Users/vmia/Library/Caches"};
+        const char *u501_dirs[] = {
+            "Users/vmia", "Users/vmia/Desktop", "Users/vmia/Documents", "Users/vmia/Downloads",
+            "Users/vmia/Movies", "Users/vmia/Music", "Users/vmia/Pictures", "Users/vmia/Public",
+            "Users/vmia/Library", "Users/vmia/Library/Preferences", "Users/vmia/Library/Caches",
+            "Users/vmia/Library/Application Support",
+        };
         const uint32_t u501_owner[4] = {1u, 501u, 20u, 0u};
         for (size_t i = 0; i < sizeof(u501_dirs) / sizeof(u501_dirs[0]); ++i) {
             (void)mkdirat(upper, u501_dirs[i], 0755);
