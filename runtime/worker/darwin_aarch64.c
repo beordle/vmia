@@ -22,6 +22,8 @@
 #include "../host/darwin/window_memory.h"
 #include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
+#include "arch/ir/emit_aarch64.h"
+#include "worker/cross_x86_64_elf.h"
 #include "../engine/shadow/gdb_rsp.h"
 #include "core/audio/dsp.h"
 #include "core/gpu/virtgpu.h"
@@ -38,11 +40,33 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
+
+static void darwin_ir_jit_begin_write(void *ptr, size_t len, void *ctx) {
+    (void)ptr;
+    (void)len;
+    (void)ctx;
+    pthread_jit_write_protect_np(0);
+}
+
+static void darwin_ir_jit_end_write(void *ptr, size_t used, void *ctx) {
+    (void)ctx;
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(ptr, used);
+}
+
+static int darwin_ir_a64_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes) {
+    size_t ninsns = 0;
+    if (ir_a64_emit(block, (uint32_t *)(void *)out, cap_bytes / 4u, &ninsns) != 0) return -1;
+    *out_bytes = ninsns * 4u;
+    return 0;
+}
 
 static DarwinGuestThread main_thread;
 
@@ -84,7 +108,12 @@ const RunHost instance_host = {.platform = "linux/arm64", .handoff_platform = "l
 // process that can be snapshotted (`snapshots`) goes in the checkpoint reservation, any other in the
 // host's own memory. A restore goes in the reservation. A window is snapshotted as the reservation is: a snapshot records
 // guest addresses, and restores in either where its mappings fit. NULL, or why the memory is not.
-static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *window, int restoring, int snapshots) {
+static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *window, int restoring, int snapshots,
+                                int ir_jit_x86_64) {
+    if (ir_jit_x86_64) {
+        if (darwin_space_init_subpages(space)) return "cannot create the 4 KiB guest address space";
+        return NULL;
+    }
     if (debug_option("aarch64-4k")) {
         if (!hv_aarch64_selected()) return "--debug aarch64-4k requires --engine hv";
         if (restoring) return "restoring a 4 KiB HV guest is not supported";
@@ -148,7 +177,8 @@ int darwin_worker_main(const WorkerStart *start) {
         return report("a restore needs its snapshot");
     if (start->insn_policy) return report("this worker takes no instruction policy yet");
     // A restored process is shown the CPU its snapshot recorded.
-    if (!restoring) {
+    int ir_jit_x86_64 = !restoring && start->engine && strcmp(start->engine, "ir-jit") == 0;
+    if (!restoring && !ir_jit_x86_64) {
         const char *cpu_error = fixed_native_choose_cpu(start->cpu);
         if (cpu_error) return report(cpu_error);
     }
@@ -168,7 +198,7 @@ int darwin_worker_main(const WorkerStart *start) {
     darwin_guest_set_settings(&settings);
     WindowSetting window;
     const char *memory_error = window_setting_from_debug(&window);
-    if (!memory_error) memory_error = start_memory(&execution.space, &window, restoring, snapshots);
+    if (!memory_error) memory_error = start_memory(&execution.space, &window, restoring, snapshots, ir_jit_x86_64);
     if (memory_error) return report(memory_error);
     // The instance's identity (refactor/15-credentials.md), which its process table keeps.
     if (kernel_identity_setup(start->user, start->allow_setuid ? "1" : NULL))
@@ -187,7 +217,15 @@ int darwin_worker_main(const WorkerStart *start) {
     darwin_guest_thread_enter(&main_thread);
     aarch64_guest_set_diagnostics(execution.diagnostic_fd, execution.trace);
     const DarwinGuestEngine *guest_engine = hv_aarch64_selected() ? &hv_aarch64_guest_engine : &aarch64_guest_engine;
-    if (execution.space.kind == DARWIN_SPACE_SUBPAGES) {
+    if (ir_jit_x86_64) {
+        execution.subpage_abi = guest_abi_x86_64;
+        if (execution.space.kind == DARWIN_SPACE_SUBPAGES)
+            execution.subpage_abi.page_size = execution.space.memory.page_size;
+        execution.subpage_engine = aarch64_guest_engine;
+        execution.subpage_engine.machine = GUEST_X86_64;
+        execution.subpage_engine.abi = &execution.subpage_abi;
+        guest_engine = &execution.subpage_engine;
+    } else if (execution.space.kind == DARWIN_SPACE_SUBPAGES) {
         execution.subpage_abi = guest_abi_aarch64;
         execution.subpage_abi.page_size = execution.space.memory.page_size;
         execution.subpage_engine = *guest_engine;
@@ -271,6 +309,24 @@ int darwin_worker_main(const WorkerStart *start) {
                                                     &sp, &entry, message, sizeof(message));
     if (error) return report(error);
     worker_start_ready(start);
+    if (ir_jit_x86_64) {
+        size_t jit_cap = 16u * 1024u * 1024u;
+        void *jit_arena = mmap(NULL, jit_cap, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+        if (jit_arena == MAP_FAILED) return report("cannot allocate MAP_JIT arena for x86-64 IR JIT");
+        IrJitExecOps exec_ops = {
+            .ctx = NULL,
+            .begin_write = darwin_ir_jit_begin_write,
+            .end_write = darwin_ir_jit_end_write,
+        };
+        char err[256] = "";
+        int rc = cross_x86_64_elf_run_task(&main_thread.task, &execution.space.memory,
+                                           entry.value, sp.value, &exec_ops, darwin_ir_a64_emit,
+                                           jit_arena, jit_cap, err, sizeof(err));
+        munmap(jit_arena, jit_cap);
+        if (err[0]) return report(err);
+        return rc;
+    }
     if (hv_aarch64_selected())
         return hv_aarch64_run(&execution.space, sp, entry, start->cpu, execution.diagnostic_fd, execution.trace,
                               snapshots);

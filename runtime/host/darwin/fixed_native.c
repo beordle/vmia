@@ -662,6 +662,7 @@ static int darwin_sigreturn(KernelTask *task, AArch64ThreadState *arch, uint64_t
 }
 
 static void select_signal_abi(FixedProcess *self, KernelProcess *process) {
+    if (process->machine != GUEST_AARCH64) return;
     if (engine.darwin_image) {
         self->macho_abi = guest_abi_aarch64;
         self->macho_abi.signal_frame_push = darwin_signal_frame;
@@ -838,7 +839,7 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
 
     GuestAddress vdso_addr = {0};
     process->vdso_sigreturn = 0;
-    unsigned char *vdso_guest = engine.darwin_image ? MAP_FAILED :
+    unsigned char *vdso_guest = (engine.darwin_image || process->machine != GUEST_AARCH64) ? MAP_FAILED :
         map_guest_pages(self, NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (vdso_guest != MAP_FAILED) {
         unsigned char *vdso_page = darwin_space_at(space, (uintptr_t)vdso_guest);
@@ -900,7 +901,10 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
         engine.cpu.baseline = GUEST_CPU_HOST;
     }
     GuestCpuAux cpu_aux;
-    guest_cpu_auxv(&engine.cpu, &cpu_aux);
+    if (process->machine == GUEST_AARCH64)
+        guest_cpu_auxv(&engine.cpu, &cpu_aux);
+    else
+        memset(&cpu_aux, 0, sizeof(cpu_aux));
     unsigned char *stack_host = darwin_space_at(space, (uintptr_t)stack);
     int stack_error = (image && engine.darwin_image)
         ? darwin_macho_stack(memory->stack, stack_host, prog_view.phdr.value, has_interpreter,

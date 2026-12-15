@@ -41,7 +41,7 @@ const char vmia_usage[] =
     "  --user UID[:GID], --allow-setuid\n"
     "  --platform linux/amd64|linux/arm64\n"
     "  --cpu BASELINE|host         the CPU the guest is shown\n"
-    "  --engine auto|hv|shadow     execution engine (default: auto)\n"
+    "  --engine auto|hv|shadow|ir-jit  execution engine (default: auto)\n"
     "  --insn-policy POLICY        what becomes of instructions that reveal the host\n"
     "  --egress direct|deny|socks5://HOST:PORT|http://HOST:PORT|wss://WISP_RELAY/\n"
     "  --dns RULES                 what becomes of the guest's DNS queries\n"
@@ -235,8 +235,8 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         spec->platform = value;
     } else if (!strcmp(name, "--cpu")) spec->cpu = value;
     else if (!strcmp(name, "--engine")) {
-        if (strcmp(value, "auto") && strcmp(value, "hv") && strcmp(value, "shadow"))
-            return wrong(report, "--engine must be auto, hv, or shadow");
+        if (strcmp(value, "auto") && strcmp(value, "hv") && strcmp(value, "shadow") && strcmp(value, "ir-jit"))
+            return wrong(report, "--engine must be auto, hv, shadow, or ir-jit");
         spec->engine = value;
     }
     else if (!strcmp(name, "--insn-policy")) spec->insn_policy = value;
