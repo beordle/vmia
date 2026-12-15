@@ -247,6 +247,13 @@ static void put_vreg_scalar(IrBlock *b, unsigned rd, unsigned bytes, IrValue v) 
     ir_put(b, off + 8u, ir_const(b, IR_I64, 0));
 }
 
+// Call an FP/SIMD helper and trap with IR_TRAP_UNIMPLEMENTED if it returns non-zero
+// (prevents any unimplemented opcode from silently becoming a no-op or writing zeros).
+static void emit_checked_helper(IrBlock *b, unsigned helper_id, uint32_t insn) {
+    IrValue err = ir_call(b, aarch64_ir_helpers[helper_id], IR_I64, ir_const(b, IR_I64, insn), IR_NONE, IR_NONE);
+    ir_exit_if(b, ir_conv(b, IR_TRUNC, IR_I32, err), IR_TRAP_UNIMPLEMENTED, insn);
+}
+
 // ---- Lift one instruction -------------------------------------------------------------------------
 // Returns: 0 = fall through to pc+4; 1 = block terminated (branch/syscall/trap); 2 = superblock jump (next_pc updated).
 // Fast-path AdvSIMD/NEON lifter: emits native IR_V128 (Wasm SIMD128) and lane IR for hot vector ops,
@@ -1546,7 +1553,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
                 return 0;
             }
             if (opcode >= 4 && opcode <= 8) { // FMAX, FMIN, FMAXNM, FMINNM, FNMUL
-                ir_call(b, aarch64_ir_helpers[AARCH64_HELPER_FP_OP], IR_I64, ir_const(b, IR_I64, insn), IR_NONE, IR_NONE);
+                emit_checked_helper(b, AARCH64_HELPER_FP_OP, insn);
                 return 0;
             }
         }
@@ -1583,7 +1590,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
                 return 0;
             }
             if (opcode >= 8 && opcode <= 15) { // FRINT*
-                ir_call(b, aarch64_ir_helpers[AARCH64_HELPER_FP_OP], IR_I64, ir_const(b, IR_I64, insn), IR_NONE, IR_NONE);
+                emit_checked_helper(b, AARCH64_HELPER_FP_OP, insn);
                 return 0;
             }
         }
@@ -1691,17 +1698,17 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
                 put_reg(b, rd, sf, 0, ir_conv(b, IR_FTOSI, gpr_ty(sf), ir_get(b, fty, AARCH64_SLOT_VREG(rn))));
                 return 0;
             }
-            ir_call(b, aarch64_ir_helpers[AARCH64_HELPER_FP_OP], IR_I64, ir_const(b, IR_I64, insn), IR_NONE, IR_NONE);
+            emit_checked_helper(b, AARCH64_HELPER_FP_OP, insn);
             return 0;
         }
         // 5g. Scalar FP 3-source: FMADD/FMSUB/FNMADD/FNMSUB
         if ((insn & 0x5f000000u) == 0x1f000000u && ftype <= 1) {
-            ir_call(b, aarch64_ir_helpers[AARCH64_HELPER_FP_OP], IR_I64, ir_const(b, IR_I64, insn), IR_NONE, IR_NONE);
+            emit_checked_helper(b, AARCH64_HELPER_FP_OP, insn);
             return 0;
         }
         // 5h. AdvSIMD vector operations -> native IR_V128/lane fast path, else AARCH64_HELPER_SIMD_OP
         if (lift_simd_fast(b, insn)) return 0;
-        ir_call(b, aarch64_ir_helpers[AARCH64_HELPER_SIMD_OP], IR_I64, ir_const(b, IR_I64, insn), IR_NONE, IR_NONE);
+        emit_checked_helper(b, AARCH64_HELPER_SIMD_OP, insn);
         return 0;
     }
 

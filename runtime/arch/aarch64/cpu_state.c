@@ -100,6 +100,7 @@ static uint64_t helper_fp_op(void *state, uint64_t insn64, uint64_t b, uint64_t 
     // Floating-point data-processing (2 source): FMAX(4), FMIN(5), FMAXNM(6), FMINNM(7), FNMUL(8)
     if ((insn & 0x5f200c00u) == 0x1e200800u && ftype <= 1) {
         unsigned op = (insn >> 12) & 0xfu;
+        if (op < 4 || op > 8) return 1;
         if (ftype == 0) {
             uint32_t un, um;
             memcpy(&un, s->vreg[rn], 4);
@@ -147,7 +148,7 @@ static uint64_t helper_fp_op(void *state, uint64_t insn64, uint64_t b, uint64_t 
     }
 
     // Floating-point data-processing (3 source): FMADD/FMSUB/FNMADD/FNMSUB
-    if ((insn & 0x1f000000u) == 0x1f000000u) {
+    if ((insn & 0x1f000000u) == 0x1f000000u && ftype <= 1) {
         unsigned o1 = (insn >> 21) & 1u;
         unsigned o0 = (insn >> 15) & 1u;
         if (ftype == 0) {
@@ -191,7 +192,7 @@ static uint64_t helper_fp_op(void *state, uint64_t insn64, uint64_t b, uint64_t 
             case 12: r = roundf(x); break;     // FRINTA
             case 14: r = nearbyintf(x); break; // FRINTX
             case 15: r = nearbyintf(x); break; // FRINTI
-            default: break;
+            default: return 1;
             }
             uint32_t ur = f32_to_u32(r);
             memset(s->vreg[rd], 0, 16);
@@ -208,17 +209,19 @@ static uint64_t helper_fp_op(void *state, uint64_t insn64, uint64_t b, uint64_t 
             case 12: r = round(x); break;
             case 14: r = nearbyint(x); break;
             case 15: r = nearbyint(x); break;
-            default: break;
+            default: return 1;
             }
             uint64_t ur = f64_to_u64(r);
             memset(s->vreg[rd], 0, 16);
             memcpy(s->vreg[rd], &ur, 8);
+        } else {
+            return 1;
         }
         return 0;
     }
 
-    // Conversion between floating-point and integer (UCVTF / FCVTZU / FCVTNS / FCVTNU / FCVTMS / FCVTPS)
-    if ((insn & 0x5f20fc00u) == 0x1e200000u) {
+    // Conversion between floating-point and integer (UCVTF / FCVTZU / FCVTNS / FCVTNU / FCVTMS / FCVTPS / FCVTAS / FCVTAU)
+    if ((insn & 0x5f20fc00u) == 0x1e200000u && ftype <= 1) {
         unsigned sf = (insn >> 31) & 1u;
         unsigned rmode = (insn >> 19) & 3u;
         unsigned opcode = (insn >> 16) & 7u;
@@ -288,7 +291,7 @@ static uint64_t helper_fp_op(void *state, uint64_t insn64, uint64_t b, uint64_t 
             return 0;
         }
     }
-    return 0;
+    return 1;
 }
 
 // AdvSIMD / NEON helper: handles vector ops used by musl, busybox, and clang/gcc auto-vectorization.
@@ -423,6 +426,8 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
     if ((insn & 0x9f200c00u) == 0x0e200000u && size <= 2) {
         unsigned u = (insn >> 29) & 1u;
         unsigned opcode = (insn >> 12) & 0xfu;
+        if (!(opcode == 0 || opcode == 1 || opcode == 2 || opcode == 3 ||
+              opcode == 8 || opcode == 10 || opcode == 12)) return 1;
         unsigned sesize = 1u << size;  // 1, 2, 4
         unsigned desize = sesize * 2u; // 2, 4, 8
         unsigned lanes = 8u / sesize;  // 8, 4, 2
@@ -477,13 +482,16 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
         }
         unsigned esize = 1u << size;
         unsigned lanes = nbytes / esize;
+        int handled = 0;
         for (unsigned i = 0; i < lanes; ++i) {
             uint64_t a = 0, bv = 0, r = 0;
             memcpy(&a, s->vreg[rn] + i * esize, esize);
             memcpy(&bv, s->vreg[rm] + i * esize, esize);
             if (opcode == 16) { // ADD (u=0) / SUB (u=1)
+                handled = 1;
                 r = u ? (a - bv) : (a + bv);
             } else if (opcode == 0 || opcode == 2 || opcode == 4) { // SHADD/UHADD(0), SRHADD/URHADD(2), SHSUB/UHSUB(4)
+                handled = 1;
                 if (u) {
                     if (opcode == 4) r = (a - bv) >> 1;
                     else r = (a >> 1) + (bv >> 1) + ((opcode == 2) ? ((a | bv) & 1u) : ((a & bv) & 1u));
@@ -494,6 +502,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                     else r = (uint64_t)((sa + sb + (opcode == 2 ? 1 : 0)) >> 1);
                 }
             } else if (opcode == 22 && (esize == 2 || esize == 4)) { // SQDMULH (u=0) / SQRDMULH (u=1)
+                handled = 1;
                 int64_t sa = (esize == 2) ? (int16_t)a : (int32_t)a;
                 int64_t sb = (esize == 2) ? (int16_t)bv : (int32_t)bv;
                 int64_t prod = 2 * sa * sb + (u ? (INT64_C(1) << (esize * 8u - 1u)) : 0);
@@ -502,6 +511,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                 if (res > smax) res = smax;
                 r = (uint64_t)res;
             } else if (opcode == 1 || opcode == 5) { // SQADD/UQADD (1), SQSUB/UQSUB (5)
+                handled = 1;
                 uint64_t mask = (esize == 8) ? ~UINT64_C(0) : ((UINT64_C(1) << (esize * 8u)) - 1u);
                 if (u) {
                     if (opcode == 1) {
@@ -530,12 +540,15 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                     }
                 }
             } else if (opcode == 17) { // CMTST (u=0) / CMEQ (u=1)
+                handled = 1;
                 r = u ? ((a == bv) ? ~UINT64_C(0) : 0) : ((a & bv) ? ~UINT64_C(0) : 0);
             } else if (opcode == 18) { // MLA (u=0) / MLS (u=1)
+                handled = 1;
                 uint64_t dv = 0;
                 memcpy(&dv, s->vreg[rd] + i * esize, esize);
                 r = u ? (dv - a * bv) : (dv + a * bv);
             } else if (opcode == 6) { // CMGT (u=0) / CMHI (u=1)
+                handled = 1;
                 if (u) r = (a > bv) ? ~UINT64_C(0) : 0;
                 else {
                     int64_t sa = esize == 1 ? (int8_t)a : esize == 2 ? (int16_t)a : esize == 4 ? (int32_t)a : (int64_t)a;
@@ -543,6 +556,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                     r = (sa > sb) ? ~UINT64_C(0) : 0;
                 }
             } else if (opcode == 7) { // CMGE (u=0) / CMHS (u=1)
+                handled = 1;
                 if (u) r = (a >= bv) ? ~UINT64_C(0) : 0;
                 else {
                     int64_t sa = esize == 1 ? (int8_t)a : esize == 2 ? (int16_t)a : esize == 4 ? (int32_t)a : (int64_t)a;
@@ -550,6 +564,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                     r = (sa >= sb) ? ~UINT64_C(0) : 0;
                 }
             } else if (opcode == 12 || opcode == 13) { // SMAX/UMAX (12), SMIN/UMIN (13)
+                handled = 1;
                 if (u) r = (opcode == 12) ? (a > bv ? a : bv) : (a < bv ? a : bv);
                 else {
                     int64_t sa = esize == 1 ? (int8_t)a : esize == 2 ? (int16_t)a : esize == 4 ? (int32_t)a : (int64_t)a;
@@ -557,6 +572,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                     r = (uint64_t)((opcode == 12) ? (sa > sb ? sa : sb) : (sa < sb ? sa : sb));
                 }
             } else if (opcode == 20 || opcode == 21 || opcode == 23) {
+                handled = 1;
                 // Pairwise: SMAXP/UMAXP (20), SMINP/UMINP (21), ADDP (23)
                 const unsigned char *src = (i < lanes / 2) ? s->vreg[rn] : s->vreg[rm];
                 unsigned pi = (i < lanes / 2) ? i : (i - lanes / 2);
@@ -571,6 +587,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                     r = (uint64_t)((opcode == 20) ? (s0 > s1 ? s0 : s1) : (s0 < s1 ? s0 : s1));
                 }
             } else if (opcode == 8) { // SSHL (u=0) / USHL (u=1)
+                handled = 1;
                 int sh = (int)(int8_t)(bv & 0xffu);
                 int ebits = (int)(esize * 8u);
                 if (sh >= 0) {
@@ -585,6 +602,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                     }
                 }
             } else if (opcode == 14 || opcode == 15) { // SABD/UABD (14), SABA/UABA (15)
+                handled = 1;
                 uint64_t diff;
                 if (u) {
                     diff = (a > bv) ? (a - bv) : (bv - a);
@@ -601,6 +619,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                     r = diff;
                 }
             } else if (opcode == 19) { // MUL
+                handled = 1;
                 r = a * bv;
             }
             memcpy(dst + i * esize, &r, esize);
@@ -621,6 +640,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                           ((opcode == 27 || opcode == 31) && u == 1 && !sz1) ||
                           (opcode == 28 && (u == 1 || !sz1));
         if (is_fp_3same) {
+            handled = 1;
             unsigned dbl = size & 1u;
             unsigned fpair = (u == 1 && (opcode == 24 || opcode == 30 || (opcode == 26 && !sz1)));
             if (!dbl) {
@@ -703,6 +723,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                 }
             }
         }
+        if (!handled) return 1;
         memcpy(s->vreg[rd], dst, 16);
         return 0;
     }
@@ -758,6 +779,8 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
             memcpy(dst, &ur, 4);
             memcpy(s->vreg[rd], dst, 16);
             return 0;
+        } else {
+            return 1;
         }
         memcpy(dst, &acc, esize);
         memcpy(s->vreg[rd], dst, 16);
@@ -1076,22 +1099,27 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                 return 0;
             }
             unsigned lanes = nbytes / esize;
+            int sh_handled = 0;
             for (unsigned i = 0; i < lanes; ++i) {
                 uint64_t v = 0, dv = 0, r = 0;
                 memcpy(&v, s->vreg[rn] + i * esize, esize);
                 memcpy(&dv, s->vreg[rd] + i * esize, esize);
                 if (opcode == 10 && !u) { // SHL
+                    sh_handled = 1;
                     unsigned shift = imm - ebits;
                     r = v << shift;
                 } else if (opcode == 10 && u) { // SLI
+                    sh_handled = 1;
                     unsigned shift = imm - ebits;
                     uint64_t lo_mask = shift ? ((UINT64_C(1) << shift) - 1u) : 0u;
                     r = (v << shift) | (dv & lo_mask);
                 } else if (opcode == 8 && u) { // SRI
+                    sh_handled = 1;
                     unsigned shift = 2u * ebits - imm;
                     uint64_t lo_mask = (ebits - shift >= 64u) ? ~UINT64_C(0) : ((UINT64_C(1) << (ebits - shift)) - 1u);
                     r = (dv & ~lo_mask) | ((shift >= 64u) ? 0u : (v >> shift));
                 } else if (opcode == 0 || opcode == 2 || opcode == 4 || opcode == 6) {
+                    sh_handled = 1;
                     // SSHR/USHR (0), SSRA/USRA (2), SRSHR/URSHR (4), SRSRA/URSRA (6)
                     unsigned shift = 2u * ebits - imm;
                     int round = (opcode == 4 || opcode == 6);
@@ -1109,6 +1137,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                 }
                 memcpy(dst + i * esize, &r, esize);
             }
+            if (!sh_handled) return 1;
             memcpy(s->vreg[rd], dst, 16);
             return 0;
         }
@@ -1166,6 +1195,8 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                 memcpy(dst + i * esize, s->vreg[rn] + (i + odd) * esize, esize);
                 memcpy(dst + (i + 1u) * esize, s->vreg[rm] + (i + odd) * esize, esize);
             }
+        } else {
+            return 1;
         }
         memcpy(s->vreg[rd], dst, 16);
         return 0;
@@ -1319,7 +1350,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
         return 0;
     }
 
-    return 0;
+    return 1;
 }
 
 static const IrHelper helper_mrs_def = {"aarch64_mrs", helper_mrs, IR_HELPER_READS_STATE, AARCH64_HELPER_MRS, 1};

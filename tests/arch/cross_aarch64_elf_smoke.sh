@@ -657,6 +657,23 @@ int main(int argc, char **argv) {
            (unsigned long long)jit.stats.jit_executed, (unsigned long long)jit.stats.interp_fallbacks);
     int ok = (img.exit_code == 42 && jit.stats.interp_fallbacks == 0 &&
               strstr(img.out_buf, "MUSL_AARCH64_OK machine=aarch64 pid=1000 sum=-4444 ts=12345 zstd=7040 libm=39.5 sj=77") != NULL);
+
+    // Verify unimplemented AdvSIMD opcodes trap with IR_TRAP_UNIMPLEMENTED (never silent NO-OP!)
+    if (ok) {
+        uint64_t trap_pc = 0x200000u;
+        uint32_t bad_simd = 0x4e20e800u; // unimplemented AdvSIMD encoding
+        memcpy(img.mem + trap_pc, &bad_simd, 4);
+        aarch64_cpu_state_init(&st, NULL);
+        st.pc = trap_pc;
+        IrExit tex; uint64_t tran = 0;
+        if (ir_jit_run(&jit, &host, &st, &mem, 10, &tran, &tex) != 0 ||
+            tex.kind != IR_EXIT_TRAP || tex.trap != IR_TRAP_UNIMPLEMENTED || tex.info != bad_simd) {
+            fprintf(stderr, "FAIL: unimplemented SIMD did not trap: kind=%u trap=%u info=0x%llx\n",
+                    tex.kind, tex.trap, (unsigned long long)tex.info);
+            ok = 0;
+        }
+    }
+
     ir_jit_destroy(&jit);
     munmap(jbuf, 4u * 1024u * 1024u);
     free(img.mem);
