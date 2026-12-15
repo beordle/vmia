@@ -1,0 +1,1298 @@
+{
+ "schema": "vmia-perf/1",
+ "backend": "linux",
+ "host": {
+  "os": "Ubuntu 24.04.5 LTS",
+  "kernel": "7.0.0-1020-azure",
+  "arch": "aarch64",
+  "virtualization": "microsoft",
+  "hypervisor_bit": false,
+  "cpu": "Neoverse-V3",
+  "x86_64_level": "v1",
+  "cpus": 4,
+  "memory_kib": 16324084,
+  "pmu": false,
+  "cpufreq": false
+ },
+ "build": {
+  "commit": "f471f96d4a36c3f40505d961c798a25bacd218ae",
+  "dirty": false,
+  "worker_sha256": "1354fc45618888919bc0ee119526ce46a892e984813cd6e9ca8478e3548ae60a",
+  "zig": "0.15.2",
+  "cc": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "python": "3.12.3"
+ },
+ "comparators": {
+  "node": "v22.23.5"
+ },
+ "tools": {},
+ "options": {
+  "matrix": "five",
+  "rootless": true,
+  "repeat": 5,
+  "warmup": 1,
+  "budget_ms": 200,
+  "lock": null,
+  "pin": {
+   "single": [
+    2
+   ],
+   "pair": [
+    2,
+    3
+   ],
+   "all": [
+    0,
+    1,
+    2,
+    3
+   ]
+  }
+ },
+ "started": "2026-12-15T21:52:29Z",
+ "finished": "2026-12-15T21:57:01Z",
+ "noise": {
+  "probes": [
+   {
+    "at": "before",
+    "time": 1797371665.5242271,
+    "probe.spin": 0.939,
+    "sys.getpid": 128.615,
+    "loadavg": [
+     2.17,
+     0.91,
+     0.34
+    ],
+    "runnable": 1,
+    "tasks": 246
+   },
+   {
+    "at": "after five.jcc",
+    "time": 1797371766.929832,
+    "probe.spin": 0.939,
+    "sys.getpid": 127.381,
+    "loadavg": [
+     1.32,
+     0.98,
+     0.43
+    ],
+    "runnable": 1,
+    "tasks": 247
+   },
+   {
+    "at": "after five.zstd-fork",
+    "time": 1797371821.7091544,
+    "probe.spin": 0.939,
+    "sys.getpid": 129.274,
+    "loadavg": [
+     1.79,
+     1.15,
+     0.52
+    ],
+    "runnable": 1,
+    "tasks": 247
+   }
+  ],
+  "before": {
+   "at": "before",
+   "time": 1797371665.5242271,
+   "probe.spin": 0.939,
+   "sys.getpid": 128.615,
+   "loadavg": [
+    2.17,
+    0.91,
+    0.34
+   ],
+   "runnable": 1,
+   "tasks": 246
+  },
+  "after": {
+   "at": "after five.zstd-fork",
+   "time": 1797371821.7091544,
+   "probe.spin": 0.939,
+   "sys.getpid": 129.274,
+   "loadavg": [
+    1.79,
+    1.15,
+    0.52
+   ],
+   "runnable": 1,
+   "tasks": 247
+  }
+ },
+ "results": [
+  {
+   "case": "five.fib",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    108.99,
+    109.18,
+    108.9,
+    108.54,
+    108.83
+   ],
+   "check": "000000000f143a88",
+   "median": 108.9,
+   "p95": 109.18,
+   "min": 108.54,
+   "max": 109.18,
+   "cv": 0.0019,
+   "noisy": false,
+   "native_median": 108.9,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0025711662075298,
+   "extra": {
+    "exit_ms": 121.058
+   },
+   "exit_ratio_to_native": 1.0,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.fib",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    454.36,
+    454.4,
+    454.33,
+    454.31,
+    454.3
+   ],
+   "check": "000000000f143a88",
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 454.33,
+   "p95": 454.4,
+   "min": 454.3,
+   "max": 454.4,
+   "cv": 0.0001,
+   "noisy": false,
+   "native_median": 108.9,
+   "ratio_to_native": 4.171992653810835,
+   "ratio_p95": 4.172635445362718,
+   "extra": {
+    "exit_ms": 509.248
+   },
+   "exit_ratio_to_native": 4.206644748798096,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.fib",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "native-wasm32",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm32",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    228.36,
+    233.19,
+    227.21,
+    233.62,
+    239.65
+   ],
+   "check": "000000000f143a88",
+   "median": 233.19,
+   "p95": 239.65,
+   "min": 227.21,
+   "max": 239.65,
+   "cv": 0.019,
+   "noisy": false,
+   "native_median": 108.9,
+   "ratio_to_native": 2.1413223140495865,
+   "ratio_p95": 2.2006427915518825,
+   "extra": {
+    "exit_ms": 393.212
+   },
+   "exit_ratio_to_native": 3.248128996018437,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.fib",
+   "config": {
+    "comparator": "wasi",
+    "engine": "node"
+   },
+   "label": "wasi-node",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    232.88,
+    229.43,
+    234.54,
+    237.58,
+    235.03
+   ],
+   "check": "000000000f143a88",
+   "median": 234.54,
+   "p95": 237.58,
+   "min": 229.43,
+   "max": 237.58,
+   "cv": 0.0115,
+   "noisy": false,
+   "native_median": 108.9,
+   "ratio_to_native": 2.1537190082644626,
+   "ratio_p95": 2.1816345270890727,
+   "extra": {
+    "exit_ms": 278.316
+   },
+   "exit_ratio_to_native": 2.2990302169208143,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.fib",
+   "config": {
+    "comparator": "wasi",
+    "engine": "wasmtime"
+   },
+   "label": "wasmtime",
+   "unit": "ms",
+   "better": "lower",
+   "result": "SKIP",
+   "detail": "the wasmtime package is not installed (pip install --require-hashes -r tests/perf/five-requirements.txt)"
+  },
+  {
+   "case": "five.fib",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    2584.64,
+    2581.05,
+    2607.88,
+    2554.47,
+    2566.96
+   ],
+   "check": "000000000f143a88",
+   "median": 2581.05,
+   "p95": 2607.88,
+   "min": 2554.47,
+   "max": 2607.88,
+   "cv": 0.007,
+   "noisy": false,
+   "native_median": 108.9,
+   "ratio_to_native": 23.701101928374655,
+   "ratio_p95": 23.947474747474747,
+   "extra": {
+    "exit_ms": 3023.682
+   },
+   "exit_ratio_to_native": 24.977134927059755,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.dispatch",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    216.1,
+    216.02,
+    215.81,
+    215.94,
+    216.03
+   ],
+   "check": "7ed837edb32f181e",
+   "median": 216.02,
+   "p95": 216.1,
+   "min": 215.81,
+   "max": 216.1,
+   "cv": 0.0005,
+   "noisy": false,
+   "native_median": 216.02,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0003703360799925,
+   "extra": {
+    "exit_ms": 231.66
+   },
+   "exit_ratio_to_native": 1.0,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.dispatch",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    382.92,
+    382.38,
+    383.02,
+    382.82,
+    382.81
+   ],
+   "check": "7ed837edb32f181e",
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 382.82,
+   "p95": 383.02,
+   "min": 382.38,
+   "max": 383.02,
+   "cv": 0.0006,
+   "noisy": false,
+   "native_median": 216.02,
+   "ratio_to_native": 1.7721507267845569,
+   "ratio_p95": 1.7730765669845383,
+   "extra": {
+    "exit_ms": 421.544
+   },
+   "exit_ratio_to_native": 1.8196667530000863,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.dispatch",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "native-wasm32",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm32",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    494.75,
+    494.17,
+    494.05,
+    494.68,
+    493.71
+   ],
+   "check": "7ed837edb32f181e",
+   "median": 494.17,
+   "p95": 494.75,
+   "min": 493.71,
+   "max": 494.75,
+   "cv": 0.0008,
+   "noisy": false,
+   "native_median": 216.02,
+   "ratio_to_native": 2.2876122581242475,
+   "ratio_p95": 2.290297194704194,
+   "extra": {
+    "exit_ms": 667.095
+   },
+   "exit_ratio_to_native": 2.8796296296296298,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.dispatch",
+   "config": {
+    "comparator": "wasi",
+    "engine": "node"
+   },
+   "label": "wasi-node",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    480.16,
+    479.38,
+    479.55,
+    480.14,
+    480.25
+   ],
+   "check": "7ed837edb32f181e",
+   "median": 480.14,
+   "p95": 480.25,
+   "min": 479.38,
+   "max": 480.25,
+   "cv": 0.0007,
+   "noisy": false,
+   "native_median": 216.02,
+   "ratio_to_native": 2.2226645680955466,
+   "ratio_p95": 2.2231737802055362,
+   "extra": {
+    "exit_ms": 535.218
+   },
+   "exit_ratio_to_native": 2.3103600103600104,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.dispatch",
+   "config": {
+    "comparator": "wasi",
+    "engine": "wasmtime"
+   },
+   "label": "wasmtime",
+   "unit": "ms",
+   "better": "lower",
+   "result": "SKIP",
+   "detail": "the wasmtime package is not installed (pip install --require-hashes -r tests/perf/five-requirements.txt)"
+  },
+  {
+   "case": "five.dispatch",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    1577.14,
+    1593.82,
+    1579.19,
+    1585.65,
+    1579.23
+   ],
+   "check": "7ed837edb32f181e",
+   "median": 1579.23,
+   "p95": 1593.82,
+   "min": 1577.14,
+   "max": 1593.82,
+   "cv": 0.0039,
+   "noisy": false,
+   "native_median": 216.02,
+   "ratio_to_native": 7.310573095083789,
+   "ratio_p95": 7.378113137672437,
+   "extra": {
+    "exit_ms": 1896.654
+   },
+   "exit_ratio_to_native": 8.187231287231286,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.interp",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    178.02,
+    178.19,
+    178.17,
+    178.17,
+    186.99
+   ],
+   "check": "357853d9a1e49400",
+   "median": 178.17,
+   "p95": 186.99,
+   "min": 178.02,
+   "max": 186.99,
+   "cv": 0.0197,
+   "noisy": false,
+   "native_median": 178.17,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0495032833810407,
+   "extra": {
+    "exit_ms": 191.514
+   },
+   "exit_ratio_to_native": 1.0,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.interp",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    181.41,
+    181.44,
+    181.56,
+    181.52,
+    181.09
+   ],
+   "check": "357853d9a1e49400",
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 181.44,
+   "p95": 181.56,
+   "min": 181.09,
+   "max": 181.56,
+   "cv": 0.0009,
+   "noisy": false,
+   "native_median": 178.17,
+   "ratio_to_native": 1.0183532581242634,
+   "ratio_p95": 1.0190267721838695,
+   "extra": {
+    "exit_ms": 206.986
+   },
+   "exit_ratio_to_native": 1.0807878275217477,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.interp",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "native-wasm32",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm32",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    371.52,
+    324.16,
+    330.74,
+    483.08,
+    442.12
+   ],
+   "check": "357853d9a1e49400",
+   "median": 371.52,
+   "p95": 483.08,
+   "min": 324.16,
+   "max": 483.08,
+   "cv": 0.1603,
+   "noisy": true,
+   "native_median": 178.17,
+   "ratio_to_native": 2.085199528540158,
+   "ratio_p95": 2.711343099287198,
+   "extra": {
+    "exit_ms": 577.503
+   },
+   "exit_ratio_to_native": 3.015461010683292,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.interp",
+   "config": {
+    "comparator": "wasi",
+    "engine": "node"
+   },
+   "label": "wasi-node",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    432.54,
+    368.58,
+    287.59,
+    287.43,
+    281.01
+   ],
+   "check": "357853d9a1e49400",
+   "median": 287.59,
+   "p95": 432.54,
+   "min": 281.01,
+   "max": 432.54,
+   "cv": 0.1811,
+   "noisy": true,
+   "native_median": 178.17,
+   "ratio_to_native": 1.6141325700173992,
+   "ratio_p95": 2.4276814278498065,
+   "extra": {
+    "exit_ms": 335.151
+   },
+   "exit_ratio_to_native": 1.750007832325574,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.interp",
+   "config": {
+    "comparator": "wasi",
+    "engine": "wasmtime"
+   },
+   "label": "wasmtime",
+   "unit": "ms",
+   "better": "lower",
+   "result": "SKIP",
+   "detail": "the wasmtime package is not installed (pip install --require-hashes -r tests/perf/five-requirements.txt)"
+  },
+  {
+   "case": "five.interp",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    3022.9,
+    3022.28,
+    3023.43,
+    3023.33,
+    3027.54
+   ],
+   "check": "357853d9a1e49400",
+   "median": 3023.33,
+   "p95": 3027.54,
+   "min": 3022.28,
+   "max": 3027.54,
+   "cv": 0.0006,
+   "noisy": false,
+   "native_median": 178.17,
+   "ratio_to_native": 16.96879384857159,
+   "ratio_p95": 16.992422966829434,
+   "extra": {
+    "exit_ms": 3452.114
+   },
+   "exit_ratio_to_native": 18.02538717796088,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.jcc",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    207.51,
+    212.27,
+    209.19,
+    209.89,
+    212.35
+   ],
+   "check": "000b5e61f2abc862",
+   "median": 209.89,
+   "p95": 212.35,
+   "min": 207.51,
+   "max": 212.35,
+   "cv": 0.0088,
+   "noisy": false,
+   "native_median": 209.89,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0117204249845158,
+   "extra": {
+    "exit_ms": 225.093
+   },
+   "exit_ratio_to_native": 1.0,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.jcc",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    212.9,
+    214.74,
+    201.86,
+    200.82,
+    201.38
+   ],
+   "check": "000b5e61f2abc862",
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 201.86,
+   "p95": 214.74,
+   "min": 200.82,
+   "max": 214.74,
+   "cv": 0.0298,
+   "noisy": false,
+   "native_median": 209.89,
+   "ratio_to_native": 0.9617418647863167,
+   "ratio_p95": 1.0231073419410168,
+   "extra": {
+    "exit_ms": 228.771
+   },
+   "exit_ratio_to_native": 1.0163399128360278,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.jcc",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "native-wasm32",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm32",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    414.87,
+    428.81,
+    425.5,
+    440.57,
+    412.98
+   ],
+   "check": "000b5e61f2abc862",
+   "median": 425.5,
+   "p95": 440.57,
+   "min": 412.98,
+   "max": 440.57,
+   "cv": 0.0236,
+   "noisy": false,
+   "native_median": 209.89,
+   "ratio_to_native": 2.027252370289199,
+   "ratio_p95": 2.0990518843203585,
+   "extra": {
+    "exit_ms": 593.738
+   },
+   "exit_ratio_to_native": 2.637745287503388,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.jcc",
+   "config": {
+    "comparator": "wasi",
+    "engine": "node"
+   },
+   "label": "wasi-node",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    426.77,
+    417.7,
+    437.7,
+    444.71,
+    420.61
+   ],
+   "check": "000b5e61f2abc862",
+   "median": 426.77,
+   "p95": 444.71,
+   "min": 417.7,
+   "max": 444.71,
+   "cv": 0.0238,
+   "noisy": false,
+   "native_median": 209.89,
+   "ratio_to_native": 2.0333031587974655,
+   "ratio_p95": 2.118776501977226,
+   "extra": {
+    "exit_ms": 476.231
+   },
+   "exit_ratio_to_native": 2.115707729693949,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.jcc",
+   "config": {
+    "comparator": "wasi",
+    "engine": "wasmtime"
+   },
+   "label": "wasmtime",
+   "unit": "ms",
+   "better": "lower",
+   "result": "SKIP",
+   "detail": "the wasmtime package is not installed (pip install --require-hashes -r tests/perf/five-requirements.txt)"
+  },
+  {
+   "case": "five.jcc",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    2068.42,
+    2066.71,
+    2066.92,
+    2066.89,
+    2070.73
+   ],
+   "check": "000b5e61f2abc862",
+   "median": 2066.92,
+   "p95": 2070.73,
+   "min": 2066.71,
+   "max": 2070.73,
+   "cv": 0.0007,
+   "noisy": false,
+   "native_median": 209.89,
+   "ratio_to_native": 9.847634475201296,
+   "ratio_p95": 9.865786840726095,
+   "extra": {
+    "exit_ms": 2406.108
+   },
+   "exit_ratio_to_native": 10.689395050045983,
+   "probe_drift": 0.0097
+  },
+  {
+   "case": "five.zstd",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    126.35,
+    125.82,
+    125.69,
+    125.27,
+    125.23
+   ],
+   "check": "210f613ff7971577",
+   "median": 125.69,
+   "p95": 126.35,
+   "min": 125.23,
+   "max": 126.35,
+   "cv": 0.0033,
+   "noisy": false,
+   "native_median": 125.69,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0052510144005091,
+   "extra": {
+    "exit_ms": 136.216
+   },
+   "exit_ratio_to_native": 1.0,
+   "probe_drift": 0.0149
+  },
+  {
+   "case": "five.zstd",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    194.14,
+    194.18,
+    193.96,
+    194.15,
+    194.25
+   ],
+   "check": "210f613ff7971577",
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 194.15,
+   "p95": 194.25,
+   "min": 193.96,
+   "max": 194.25,
+   "cv": 0.0005,
+   "noisy": false,
+   "native_median": 125.69,
+   "ratio_to_native": 1.5446734028164533,
+   "ratio_p95": 1.5454690110589546,
+   "extra": {
+    "exit_ms": 222.41
+   },
+   "exit_ratio_to_native": 1.6327744171022494,
+   "probe_drift": 0.0149
+  },
+  {
+   "case": "five.zstd",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "native-wasm32",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm32",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    261.6,
+    261.94,
+    263.16,
+    263.19,
+    262.8
+   ],
+   "check": "210f613ff7971577",
+   "median": 262.8,
+   "p95": 263.19,
+   "min": 261.6,
+   "max": 263.19,
+   "cv": 0.0025,
+   "noisy": false,
+   "native_median": 125.69,
+   "ratio_to_native": 2.090858461293659,
+   "ratio_p95": 2.0939613334394145,
+   "extra": {
+    "exit_ms": 456.495
+   },
+   "exit_ratio_to_native": 3.3512582956480883,
+   "probe_drift": 0.0149
+  },
+  {
+   "case": "five.zstd",
+   "config": {
+    "comparator": "wasi",
+    "engine": "node"
+   },
+   "label": "wasi-node",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    199.65,
+    198.85,
+    200.02,
+    198.59,
+    199.03
+   ],
+   "check": "210f613ff7971577",
+   "median": 199.03,
+   "p95": 200.02,
+   "min": 198.59,
+   "max": 200.02,
+   "cv": 0.0027,
+   "noisy": false,
+   "native_median": 125.69,
+   "ratio_to_native": 1.583499085050521,
+   "ratio_p95": 1.591375606651285,
+   "extra": {
+    "exit_ms": 246.609
+   },
+   "exit_ratio_to_native": 1.8104260879779175,
+   "probe_drift": 0.0149
+  },
+  {
+   "case": "five.zstd",
+   "config": {
+    "comparator": "wasi",
+    "engine": "wasmtime"
+   },
+   "label": "wasmtime",
+   "unit": "ms",
+   "better": "lower",
+   "result": "SKIP",
+   "detail": "the wasmtime package is not installed (pip install --require-hashes -r tests/perf/five-requirements.txt)"
+  },
+  {
+   "case": "five.zstd",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    2624.86,
+    2604.92,
+    2614.85,
+    2621.09,
+    2615.99
+   ],
+   "check": "210f613ff7971577",
+   "median": 2615.99,
+   "p95": 2624.86,
+   "min": 2604.92,
+   "max": 2624.86,
+   "cv": 0.0026,
+   "noisy": false,
+   "native_median": 125.69,
+   "ratio_to_native": 20.813032063012173,
+   "ratio_p95": 20.883602514122046,
+   "extra": {
+    "exit_ms": 3457.013
+   },
+   "exit_ratio_to_native": 25.37890556175486,
+   "probe_drift": 0.0149
+  },
+  {
+   "case": "five.zstd-fork",
+   "config": {
+    "comparator": "native"
+   },
+   "label": "native",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    129.95,
+    130.23,
+    130.77,
+    130.33,
+    130.6
+   ],
+   "check": "1cb61b33c75d7155",
+   "median": 130.33,
+   "p95": 130.77,
+   "min": 129.95,
+   "max": 130.77,
+   "cv": 0.0022,
+   "noisy": false,
+   "native_median": 130.33,
+   "ratio_to_native": 1.0,
+   "ratio_p95": 1.0033760454231566,
+   "extra": {
+    "exit_ms": 141.018
+   },
+   "exit_ratio_to_native": 1.0,
+   "probe_drift": 0.0149
+  },
+  {
+   "case": "five.zstd-fork",
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "label": "vmia-shadow",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    217.71,
+    218.05,
+    218.67,
+    217.72,
+    218.29
+   ],
+   "check": "1cb61b33c75d7155",
+   "engine_stats": {
+    "error": "exit status 125: vmia: --debug shadow-stats: no such switch, or its value is missing or not wanted (--debug help lists them)"
+   },
+   "median": 218.05,
+   "p95": 218.67,
+   "min": 217.71,
+   "max": 218.67,
+   "cv": 0.0017,
+   "noisy": false,
+   "native_median": 130.33,
+   "ratio_to_native": 1.6730606920893116,
+   "ratio_p95": 1.6778178470037595,
+   "extra": {
+    "exit_ms": 244.13
+   },
+   "exit_ratio_to_native": 1.731197435788339,
+   "probe_drift": 0.0149
+  },
+  {
+   "case": "five.zstd-fork",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "native-wasm32",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm32",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    344.77,
+    326.73,
+    341.78,
+    343.27,
+    340.49
+   ],
+   "check": "1cb61b33c75d7155",
+   "median": 341.78,
+   "p95": 344.77,
+   "min": 326.73,
+   "max": 344.77,
+   "cv": 0.0191,
+   "noisy": false,
+   "native_median": 130.33,
+   "ratio_to_native": 2.6224200107419624,
+   "ratio_p95": 2.6453617739584128,
+   "extra": {
+    "exit_ms": 540.395
+   },
+   "exit_ratio_to_native": 3.8320994482973805,
+   "probe_drift": 0.0149
+  },
+  {
+   "case": "five.zstd-fork",
+   "config": {
+    "comparator": "wasi",
+    "engine": "node"
+   },
+   "label": "wasi-node",
+   "unit": "ms",
+   "better": "lower",
+   "result": "SKIP",
+   "detail": "not possible: WASI has no fork"
+  },
+  {
+   "case": "five.zstd-fork",
+   "config": {
+    "comparator": "wasi",
+    "engine": "wasmtime"
+   },
+   "label": "wasmtime",
+   "unit": "ms",
+   "better": "lower",
+   "result": "SKIP",
+   "detail": "the wasmtime package is not installed (pip install --require-hashes -r tests/perf/five-requirements.txt)"
+  },
+  {
+   "case": "five.zstd-fork",
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "label": "vmia-wasm",
+   "unit": "ms",
+   "better": "lower",
+   "result": "PASS",
+   "samples": [
+    2718.07,
+    2863.25,
+    2743.0,
+    2741.33,
+    2718.71
+   ],
+   "check": "1cb61b33c75d7155",
+   "median": 2741.33,
+   "p95": 2863.25,
+   "min": 2718.07,
+   "max": 2863.25,
+   "cv": 0.0197,
+   "noisy": false,
+   "native_median": 130.33,
+   "ratio_to_native": 21.03376045423156,
+   "ratio_p95": 21.96923194966623,
+   "extra": {
+    "exit_ms": 3609.014
+   },
+   "exit_ratio_to_native": 25.592576834163015,
+   "probe_drift": 0.0149
+  }
+ ],
+ "five": {
+  "corpus": "five_corpus: 924484 bytes -> 168855 bytes, sha256 ad18e5a21923990d3ffa82daeefc52600e5f6c508a28a8c482667650a7684173"
+ },
+ "configurations": {
+  "native": {
+   "config": {
+    "comparator": "native"
+   },
+   "available": true,
+   "pin": null,
+   "startup_note": "",
+   "indicative": false
+  },
+  "vmia-shadow": {
+   "config": {
+    "comparator": "vmia",
+    "backend": "linux",
+    "engine": "shadow",
+    "cpu": "host"
+   },
+   "available": true,
+   "pin": null,
+   "startup_note": "",
+   "indicative": false
+  },
+  "vmia-wasm32": {
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "native-wasm32",
+    "cpu": "default"
+   },
+   "available": true,
+   "pin": null,
+   "startup_note": "includes starting Node, compiling vmia.wasm and the guest module",
+   "indicative": false
+  },
+  "wasi-node": {
+   "config": {
+    "comparator": "wasi",
+    "engine": "node"
+   },
+   "available": true,
+   "pin": null,
+   "startup_note": "includes starting Node and compiling the module",
+   "indicative": false
+  },
+  "wasmtime": {
+   "config": {
+    "comparator": "wasi",
+    "engine": "wasmtime"
+   },
+   "available": false,
+   "pin": null,
+   "startup_note": "includes starting Python and compiling the module (Cranelift)",
+   "indicative": false
+  },
+  "vmia-wasm": {
+   "config": {
+    "comparator": "vmia",
+    "backend": "wasm-node",
+    "engine": "wasm",
+    "cpu": "default"
+   },
+   "available": true,
+   "pin": null,
+   "startup_note": "includes starting Node and compiling vmia.wasm",
+   "indicative": false
+  }
+ },
+ "matrix": {
+  "schema": "vmia-perf-matrix/1",
+  "series": "five-ways-aarch64-neoverse-v3-hosted",
+  "platform": "five-ways",
+  "arch": "aarch64",
+  "cpu": "Neoverse-V3",
+  "kind": "hosted",
+  "runner": "ubuntu-24.04-arm",
+  "label": "five-ways",
+  "commit": "f471f96d4a36c3f40505d961c798a25bacd218ae",
+  "dirty": false,
+  "date": "2026-12-15T21:57:01Z",
+  "run_url": "https://github.com/beordle/vmia/actions/runs/49656474459"
+ }
+}
