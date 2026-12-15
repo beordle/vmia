@@ -308,6 +308,10 @@ static void fx_push(A64Fixup **arr, size_t *len, size_t *cap, A64Fixup fx, int *
 }
 
 static CtrlFrame *ctrl_push(FnComp *fc, CtrlKind kind, uint32_t pa, uint32_t ra) {
+    if (fc->ctrl_len >= 4096u) {
+        fc->err = 1;
+        return NULL;
+    }
     if (fc->ctrl_len == fc->ctrl_cap) {
         size_t nc = fc->ctrl_cap ? fc->ctrl_cap * 2 : 32;
         CtrlFrame *p = (CtrlFrame *)realloc(fc->ctrl, nc * sizeof(*p));
@@ -378,6 +382,10 @@ static void emit_branch_to(FnComp *fc, uint32_t rel_depth) {
     }
     CtrlFrame *t = &fc->ctrl[fc->ctrl_len - 1 - rel_depth];
     uint32_t arity = (t->kind == CTRL_LOOP) ? t->param_arity : t->result_arity;
+    if (fc->depth < arity || t->base_depth > 512u || arity > 512u - t->base_depth) {
+        fc->err = 1;
+        return;
+    }
     if (arity == 1) {
         // Pop top value into x9 without mutating compile-time depth (caller resets depth if unconditional)
         a64_sub_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
@@ -545,7 +553,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 continue;
             }
             if (op == 0x05) { // else
-                if (top->kind != CTRL_IF) {
+                if (top->kind != CTRL_IF || top->has_else) {
                     fc.err = 1;
                     break;
                 }
@@ -555,6 +563,10 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                     top->has_else = 1;
                     fx_push(&top->end_fxs, &top->end_len, &top->end_cap, a64_b_placeholder(b), &fc.err);
                     a64_patch_fixup(b, top->else_fx, a64_pos(b));
+                    if (top->base_depth > 512u || top->param_arity > 512u - top->base_depth) {
+                        fc.err = 1;
+                        break;
+                    }
                     fc.depth = top->base_depth + top->param_arity;
                     emit_set_vsp_depth(&fc, fc.depth);
                 } else {
@@ -566,15 +578,19 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 int parent_unreach = (fc.ctrl_len >= 2 && fc.ctrl[fc.ctrl_len - 2].unreachable);
                 if (!parent_unreach) {
                     if (top->kind == CTRL_IF && !top->has_else) {
+                        if (top->param_arity != top->result_arity) {
+                            fc.err = 1;
+                            break;
+                        }
                         a64_patch_fixup(b, top->else_fx, a64_pos(b));
                     }
                     size_t end_pos = a64_pos(b);
                     for (size_t k = 0; k < top->end_len; ++k) a64_patch_fixup(b, top->end_fxs[k], end_pos);
+                    if (top->base_depth > 512u || top->result_arity > 512u - top->base_depth) {
+                        fc.err = 1;
+                        break;
+                    }
                     fc.depth = top->base_depth + top->result_arity;
-            if (fc.depth > 512u) {
-                fc.err = 1;
-                break;
-            }
                     emit_set_vsp_depth(&fc, fc.depth);
                 }
                 free(top->end_fxs);
@@ -648,6 +664,10 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 emit_pop(&fc, 9);
                 else_fx = a64_cbz_placeholder(b, 0, 9);
             }
+            if (fc.err || fc.depth < pa) {
+                fc.err = 1;
+                break;
+            }
             CtrlFrame *nf = ctrl_push(&fc, op == 0x03 ? CTRL_LOOP : op == 0x04 ? CTRL_IF : CTRL_BLOCK, pa, ra);
             if (!nf) break;
             nf->else_fx = else_fx;
@@ -656,6 +676,12 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
 
         case 0x05: { // else
             if (top->kind != CTRL_IF || top->has_else) {
+                fc.err = 1;
+                break;
+            }
+            if (top->base_depth > 512u || top->result_arity > 512u - top->base_depth ||
+                fc.depth != top->base_depth + top->result_arity ||
+                top->param_arity > 512u - top->base_depth) {
                 fc.err = 1;
                 break;
             }
@@ -669,15 +695,20 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
 
         case 0x0b: { // end
             if (top->kind == CTRL_IF && !top->has_else) {
+                if (top->param_arity != top->result_arity) {
+                    fc.err = 1;
+                    break;
+                }
                 a64_patch_fixup(b, top->else_fx, a64_pos(b));
+            }
+            if (top->base_depth > 512u || top->result_arity > 512u - top->base_depth ||
+                fc.depth != top->base_depth + top->result_arity) {
+                fc.err = 1;
+                break;
             }
             size_t end_pos = a64_pos(b);
             for (size_t k = 0; k < top->end_len; ++k) a64_patch_fixup(b, top->end_fxs[k], end_pos);
             fc.depth = top->base_depth + top->result_arity;
-            if (fc.depth > 512u) {
-                fc.err = 1;
-                break;
-            }
             free(top->end_fxs);
             fc.ctrl_len--;
             if (fc.ctrl_len == 0) goto done_body;
@@ -779,6 +810,10 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             const WasmFuncType *ct = &mod->types[tidx];
             // Callee reads args directly from [R_VSP - np*8] and writes results there!
             uint32_t np = ct->param_count, nr = ct->result_count;
+            if (fc.depth < np || (int64_t)fc.depth + (int64_t)nr - (int64_t)np > 512) {
+                fc.err = 1;
+                break;
+            }
             uint32_t slots = np > nr ? np : nr;
             // Save inst->sp = R_VSP + (slots - np)*8 so callee's frame sits above our args/results
             if (slots > np) {
@@ -1376,7 +1411,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
     }
 
 done_body:
-    if (fc.err || fc.ctrl_len != 0) goto fail;
+    if (fc.err || fc.ctrl_len != 0 || r.p != r.end) goto fail;
 
     // Normal return epilogue: pop results into R_ARGS[0..result_count)
     {

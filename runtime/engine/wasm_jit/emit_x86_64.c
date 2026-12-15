@@ -274,6 +274,7 @@ static void xfx_push(X64Fixup **arr, size_t *len, size_t *cap, X64Fixup fx, int 
 }
 
 static XCtrlFrame *xctrl_push(XFnComp *fc, XCtrlKind kind, uint32_t pa, uint32_t ra) {
+    if (fc->ctrl_len >= 4096u) { fc->err = 1; return NULL; }
     if (fc->ctrl_len == fc->ctrl_cap) {
         size_t nc = fc->ctrl_cap ? fc->ctrl_cap * 2 : 32;
         XCtrlFrame *p = (XCtrlFrame *)realloc(fc->ctrl, nc * sizeof(*p));
@@ -329,6 +330,7 @@ static void xemit_branch_to(XFnComp *fc, uint32_t rel_depth) {
     if (rel_depth >= fc->ctrl_len) { fc->err = 1; return; }
     XCtrlFrame *t = &fc->ctrl[fc->ctrl_len - 1 - rel_depth];
     uint32_t arity = (t->kind == XCTRL_LOOP) ? t->param_arity : t->result_arity;
+    if (fc->depth < arity || t->base_depth > 512u || arity > 512u - t->base_depth) { fc->err = 1; return; }
     if (arity == 1) {
         x64_sub_ri(fc->b, 1, WX_VSP, 8);
         x64_load_disp(fc->b, 3, X64_RAX, WX_VSP, 0);
@@ -449,12 +451,13 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
                 continue;
             }
             if (op == 0x05) {
-                if (top->kind != XCTRL_IF) { fc.err = 1; break; }
+                if (top->kind != XCTRL_IF || top->has_else) { fc.err = 1; break; }
                 if (fc.ctrl_len >= 2 && !fc.ctrl[fc.ctrl_len - 2].unreachable) {
                     top->unreachable = 0;
                     top->has_else = 1;
                     xfx_push(&top->end_fxs, &top->end_len, &top->end_cap, x64_jmp_placeholder(b), &fc.err);
                     x64_patch_fixup(b, top->else_fx, x64_pos(b));
+                    if (top->base_depth > 512u || top->param_arity > 512u - top->base_depth) { fc.err = 1; break; }
                     fc.depth = top->base_depth + top->param_arity;
                     xemit_set_vsp(&fc, fc.depth);
                 } else {
@@ -465,9 +468,13 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             if (op == 0x0b) {
                 int punr = (fc.ctrl_len >= 2 && fc.ctrl[fc.ctrl_len - 2].unreachable);
                 if (!punr) {
-                    if (top->kind == XCTRL_IF && !top->has_else) x64_patch_fixup(b, top->else_fx, x64_pos(b));
+                    if (top->kind == XCTRL_IF && !top->has_else) {
+                        if (top->param_arity != top->result_arity) { fc.err = 1; break; }
+                        x64_patch_fixup(b, top->else_fx, x64_pos(b));
+                    }
                     size_t ep = x64_pos(b);
                     for (size_t k = 0; k < top->end_len; ++k) x64_patch_fixup(b, top->end_fxs[k], ep);
+                    if (top->base_depth > 512u || top->result_arity > 512u - top->base_depth) { fc.err = 1; break; }
                     fc.depth = top->base_depth + top->result_arity;
                     xemit_set_vsp(&fc, fc.depth);
                 }
@@ -501,13 +508,17 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
                 x64_test_rr(b, 0, X64_RAX, X64_RAX);
                 efx = x64_jcc_placeholder(b, X64_E);
             }
+            if (fc.err || fc.depth < pa) { fc.err = 1; break; }
             XCtrlFrame *nf = xctrl_push(&fc, op == 0x03 ? XCTRL_LOOP : op == 0x04 ? XCTRL_IF : XCTRL_BLOCK, pa, ra);
             if (!nf) break;
             nf->else_fx = efx;
             break;
         }
         case 0x05:
-            if (top->kind != XCTRL_IF) { fc.err = 1; break; }
+            if (top->kind != XCTRL_IF || top->has_else) { fc.err = 1; break; }
+            if (top->base_depth > 512u || top->result_arity > 512u - top->base_depth ||
+                fc.depth != top->base_depth + top->result_arity ||
+                top->param_arity > 512u - top->base_depth) { fc.err = 1; break; }
             top->has_else = 1;
             xfx_push(&top->end_fxs, &top->end_len, &top->end_cap, x64_jmp_placeholder(b), &fc.err);
             x64_patch_fixup(b, top->else_fx, x64_pos(b));
@@ -515,7 +526,12 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             xemit_set_vsp(&fc, fc.depth);
             break;
         case 0x0b: {
-            if (top->kind == XCTRL_IF && !top->has_else) x64_patch_fixup(b, top->else_fx, x64_pos(b));
+            if (top->kind == XCTRL_IF && !top->has_else) {
+                if (top->param_arity != top->result_arity) { fc.err = 1; break; }
+                x64_patch_fixup(b, top->else_fx, x64_pos(b));
+            }
+            if (top->base_depth > 512u || top->result_arity > 512u - top->base_depth ||
+                fc.depth != top->base_depth + top->result_arity) { fc.err = 1; break; }
             size_t ep = x64_pos(b);
             for (size_t k = 0; k < top->end_len; ++k) x64_patch_fixup(b, top->end_fxs[k], ep);
             fc.depth = top->base_depth + top->result_arity;
@@ -581,6 +597,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             if (tidx == UINT32_MAX) { fc.err = 1; break; }
             const WasmFuncType *ct = &mod->types[tidx];
             uint32_t np = ct->param_count, nr = ct->result_count, slots = np > nr ? np : nr;
+            if (fc.depth < np || (int64_t)fc.depth + (int64_t)nr - (int64_t)np > 512) { fc.err = 1; break; }
             x64_lea_disp(b, X64_RAX, WX_VSP, (int32_t)((slots - np) * 8u));
             x64_store_disp(b, 3, WX_INST, (int32_t)offsetof(WasmJitInstance, sp), X64_RAX);
             x64_lea_disp(b, X64_RDX, WX_VSP, -(int32_t)(np * 8u));
@@ -979,7 +996,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
     }
 
 done_body:
-    if (fc.err || fc.ctrl_len != 0) goto fail;
+    if (fc.err || fc.ctrl_len != 0 || r.p != r.end) goto fail;
 
     {
         size_t rp = x64_pos(b);
