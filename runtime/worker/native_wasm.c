@@ -21,6 +21,11 @@ static void wr_u32_le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xffu);
 }
 
+static void wr_u64_le(uint8_t *p, uint64_t v) {
+    wr_u32_le(p, (uint32_t)v);
+    wr_u32_le(p + 4, (uint32_t)(v >> 32));
+}
+
 int native_wasm_is_magic(const uint8_t *bytes, size_t len) {
     return bytes && len >= 8 && bytes[0] == 0x00 && bytes[1] == 0x61 && bytes[2] == 0x73 && bytes[3] == 0x6d;
 }
@@ -28,7 +33,12 @@ int native_wasm_is_magic(const uint8_t *bytes, size_t len) {
 typedef struct {
     KernelTask *task;
     GuestMemory *memory;
+    const NativeWasmExecOps *ops;
+    void *ops_ctx;
     int32_t syscall_import_idx;
+    int has_async_base;
+    uint32_t async_base;
+    int snap_captured;
     int exited;
     int exit_code;
 } NativeWasmCtx;
@@ -84,6 +94,16 @@ static int native_wasm_import_dispatch(WasmJitInstance *inst, uint32_t import_id
 
     (void)kernel_syscall_exit(ctx->task, nr, result.value);
     kernel_lock_release(ctx->task);
+
+    if (ctx->has_async_base && ctx->ops && ctx->ops->should_snapshot && ctx->ops->should_snapshot(ctx->ops_ctx) &&
+        (uint64_t)ctx->async_base + 16u <= inst->mem_size) {
+        wr_u32_le(inst->mem + ctx->async_base + 0, 1u); // UNWINDING
+        wr_u32_le(inst->mem + ctx->async_base + 4, ctx->async_base + 16u);
+        wr_u64_le(inst->mem + ctx->async_base + 8, (uint64_t)result.value);
+        ctx->snap_captured = 1;
+        ar[0] = 0;
+        return 0;
+    }
 
     ar[0] = (uint64_t)result.value;
     return 0;
@@ -174,7 +194,12 @@ int native_wasm_run_task(KernelTask *task, const uint8_t *raw_wasm, size_t raw_l
     NativeWasmCtx ctx = {
         .task = task,
         .memory = &wasm_mem,
+        .ops = ops,
+        .ops_ctx = ops_ctx,
         .syscall_import_idx = wasm_jit_module_find_import_func(&mod, "vmia", "syscall"),
+        .has_async_base = 0,
+        .async_base = 0,
+        .snap_captured = 0,
         .exited = 0,
         .exit_code = 0,
     };
@@ -191,6 +216,8 @@ int native_wasm_run_task(KernelTask *task, const uint8_t *raw_wasm, size_t raw_l
             goto cleanup;
         }
         if (async_global_idx >= 0) {
+            ctx.has_async_base = 1;
+            ctx.async_base = restore_snap->async_base;
             inst.globals[async_global_idx] = restore_snap->async_base;
             if ((uint64_t)restore_snap->async_base + 16u <= inst.mem_size) {
                 wr_u32_le(inst.mem + restore_snap->async_base, 2u); // REWINDING
@@ -202,7 +229,9 @@ int native_wasm_run_task(KernelTask *task, const uint8_t *raw_wasm, size_t raw_l
             set_err(err_buf, err_cap, "native wasm: cannot allocate async stack page");
             goto cleanup;
         }
-        inst.globals[async_global_idx] = (uint64_t)prev_pages * 65536u;
+        ctx.has_async_base = 1;
+        ctx.async_base = prev_pages * 65536u;
+        inst.globals[async_global_idx] = ctx.async_base;
     }
 
     int32_t start_fn = wasm_jit_module_find_export_func(&mod, "_start");
@@ -218,20 +247,43 @@ int native_wasm_run_task(KernelTask *task, const uint8_t *raw_wasm, size_t raw_l
     task->process->memory = &wasm_mem;
     task->process->machine = GUEST_AARCH64;
 
-    uint64_t args[2] = {0, 0};
-    int trap = wasm_jit_call(&inst, (uint32_t)start_fn, args);
+    for (;;) {
+        ctx.snap_captured = 0;
+        uint64_t args[2] = {0, 0};
+        int trap = wasm_jit_call(&inst, (uint32_t)start_fn, args);
+
+        if (ctx.exited) {
+            exit_code = ctx.exit_code & 0xff;
+            break;
+        }
+        if (ctx.snap_captured && trap == 0 && ops->on_snapshot) {
+            uint8_t *snap_bytes = NULL;
+            size_t snap_len = 0;
+            if (wasm_jit_snapshot_encode(src_bytes, src_len, inst.mem, (size_t)inst.mem_size, ctx.async_base,
+                                         &snap_bytes, &snap_len) == 0) {
+                int should_exit = ops->on_snapshot(snap_bytes, snap_len, ops_ctx);
+                free(snap_bytes);
+                if (should_exit) {
+                    exit_code = 0;
+                    break;
+                }
+            }
+            if ((uint64_t)ctx.async_base + 16u <= inst.mem_size) {
+                wr_u32_le(inst.mem + ctx.async_base, 2u); // REWINDING
+            }
+            continue;
+        }
+        if (trap == 0) {
+            exit_code = 0;
+            break;
+        }
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "native wasm: guest trapped (code=%d)", trap);
+        exit_code = 125;
+        break;
+    }
 
     task->process->memory = saved_mem;
     task->process->machine = saved_machine;
-
-    if (ctx.exited) {
-        exit_code = ctx.exit_code & 0xff;
-    } else if (trap == 0) {
-        exit_code = 0;
-    } else {
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "native wasm: guest trapped (code=%d)", trap);
-        exit_code = 125;
-    }
 
 cleanup:
     wasm_jit_instance_destroy(&inst);

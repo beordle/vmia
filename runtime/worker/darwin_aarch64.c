@@ -16,6 +16,7 @@
 #include "../host/darwin/hv_aarch64.h"
 #include "host/posix/pty_bridge.h"
 #include "host/posix/snapshot_session.h"
+#include "../host/darwin/checkpoint_channel.h"
 #include "../host/darwin/instance.h"
 #include "../host/darwin/process.h"
 #include "../host/darwin/rootfs.h"
@@ -46,7 +47,91 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+typedef struct {
+    int snapshots_enabled;
+} DarwinWasmSnapCtx;
+
+static int darwin_wasm_should_snapshot(void *ctx) {
+    DarwinWasmSnapCtx *sc = (DarwinWasmSnapCtx *)ctx;
+    if (!sc || !sc->snapshots_enabled) return 0;
+    char action = 0;
+    ssize_t n;
+    do {
+        n = recv(WORKER_CHECKPOINT_CONTROL_FD, &action, 1, MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    return n == 1 && (action == CHECKPOINT_SAVE || action == CHECKPOINT_SAVE_SAME_CPU);
+}
+
+static int darwin_wasm_on_snapshot(const uint8_t *snap_bytes, size_t snap_len, void *ctx) {
+    (void)ctx;
+    const uint8_t *p = snap_bytes;
+    size_t rem = snap_len;
+    int err = 0;
+    while (rem > 0 && !err) {
+        size_t chunk = rem > (1u << 20) ? (1u << 20) : rem;
+        uint32_t count = (uint32_t)chunk;
+        err = checkpoint_channel_send(WORKER_CHECKPOINT_FD, &count, sizeof(count));
+        if (!err) err = checkpoint_channel_send(WORKER_CHECKPOINT_FD, p, chunk);
+        p += chunk;
+        rem -= chunk;
+    }
+    uint32_t end = 0;
+    int32_t status = -1;
+    if (!err) err = checkpoint_channel_send(WORKER_CHECKPOINT_FD, &end, sizeof(end));
+    if (!err) err = checkpoint_channel_read(WORKER_CHECKPOINT_FD, &status, sizeof(status));
+    if (err || status) return 0;
+    const char ready = CHECKPOINT_READY;
+    ssize_t n;
+    do {
+        n = send(WORKER_CHECKPOINT_CONTROL_FD, &ready, 1, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    if (n != 1) return 0;
+    char reply = 0;
+    do {
+        n = read(WORKER_CHECKPOINT_CONTROL_FD, &reply, 1);
+    } while ((n < 0 && errno == EINTR) ||
+             (n == 1 && (reply == CHECKPOINT_SAVE || reply == CHECKPOINT_SAVE_SAME_CPU)));
+    return n == 1 && reply == CHECKPOINT_COMMIT;
+}
+
+static int darwin_wasm_read_restore_fd(int fd, uint8_t **out_buf, size_t *out_len) {
+    size_t cap = 65536, len = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return -1;
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        free(buf);
+        return -1;
+    }
+    for (;;) {
+        if (len == cap) {
+            if (cap >= (size_t)256u * 1024u * 1024u) {
+                free(buf);
+                return -1;
+            }
+            cap *= 2u;
+            uint8_t *nb = (uint8_t *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                return -1;
+            }
+            buf = nb;
+        }
+        ssize_t n = read(fd, buf + len, cap - len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return -1;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    *out_buf = buf;
+    *out_len = len;
+    return 0;
+}
 
 static void *darwin_wasm_alloc_exec(size_t bytes, void *ctx) {
     (void)ctx;
@@ -78,6 +163,8 @@ static const NativeWasmExecOps darwin_a64_wasm_ops = {
     .end_write = darwin_wasm_end_write,
     .free_exec = darwin_wasm_free_exec,
     .compile = darwin_wasm_compile_a64,
+    .should_snapshot = darwin_wasm_should_snapshot,
+    .on_snapshot = darwin_wasm_on_snapshot,
 };
 
 static DarwinGuestThread main_thread;
@@ -177,11 +264,22 @@ int darwin_worker_main(const WorkerStart *start) {
         return report("worker requires its instance");
     execution.broker = WORKER_BROKER_FD;
     int restoring = start->restore;
+    int wasm_restoring = 0;
     // The first process of an instance with a name can be snapshotted: it has the gate and the
     // stream (snapshot_gate.h).
     int snapshots = fcntl(WORKER_CHECKPOINT_FD, F_GETFD) >= 0 && fcntl(WORKER_CHECKPOINT_CONTROL_FD, F_GETFD) >= 0;
     if (restoring && !start->restore_url && fcntl(WORKER_RESTORE_FD, F_GETFD) < 0)
         return report("a restore needs its snapshot");
+    if (restoring && !start->restore_url) {
+        uint8_t magic[8];
+        if (pread(WORKER_RESTORE_FD, magic, sizeof(magic), 0) == (ssize_t)sizeof(magic) &&
+            wasm_jit_snapshot_is_magic(magic, sizeof(magic))) {
+            wasm_restoring = 1;
+            // Portable VMIAWASM snapshots carry linear memory only; let darwin_guest_init mount
+            // rootfs and install standard streams 0/1/2 just like a fresh run.
+            restoring = 0;
+        }
+    }
     if (start->insn_policy) return report("this worker takes no instruction policy yet");
     // A restored process is shown the CPU its snapshot recorded.
     if (!restoring) {
@@ -292,6 +390,28 @@ int darwin_worker_main(const WorkerStart *start) {
         hv_aarch64_start_inprocess(&execution.inprocess);
     else if (!restoring && inprocess_wanted(&execution.space, &window))
         aarch64_guest_start_inprocess(&execution.inprocess);
+    if (wasm_restoring) {
+        uint8_t *sbuf = NULL;
+        size_t slen = 0;
+        if (darwin_wasm_read_restore_fd(WORKER_RESTORE_FD, &sbuf, &slen) != 0)
+            return report("cannot read VMIAWASM snapshot");
+        WasmJitSnapshot snap;
+        int dec_rc = wasm_jit_snapshot_decode(sbuf, slen, &snap);
+        free(sbuf);
+        if (dec_rc != 0) return report("invalid VMIAWASM snapshot");
+        if (start->cwd && darwin_guest_chdir(start->cwd)) {
+            wasm_jit_snapshot_destroy(&snap);
+            return report("-w is not a directory of the guest");
+        }
+        worker_start_ready(start);
+        DarwinWasmSnapCtx snap_ctx = {.snapshots_enabled = snapshots};
+        char wasm_err[256] = {0};
+        int status = native_wasm_run_task(&main_thread.task, NULL, 0, &darwin_a64_wasm_ops, &snap_ctx, &snap,
+                                          wasm_err, sizeof(wasm_err));
+        wasm_jit_snapshot_destroy(&snap);
+        if (status == 125 && wasm_err[0]) return report(wasm_err);
+        return status;
+    }
     if (restoring) {
         if (hv_aarch64_selected())
             return hv_aarch64_restore(&execution.space, execution.diagnostic_fd, execution.trace, WORKER_RESTORE_FD,
@@ -310,9 +430,10 @@ int darwin_worker_main(const WorkerStart *start) {
             if (is_wasm) {
                 kernel_process_show(darwin_guest_process(), &wasm_probe);
                 worker_start_ready(start);
+                DarwinWasmSnapCtx snap_ctx = {.snapshots_enabled = snapshots};
                 char wasm_err[256] = {0};
                 int status = native_wasm_run_task(&main_thread.task, wasm_probe.contents.data,
-                                                  wasm_probe.contents.size, &darwin_a64_wasm_ops, NULL, NULL,
+                                                  wasm_probe.contents.size, &darwin_a64_wasm_ops, &snap_ctx, NULL,
                                                   wasm_err, sizeof(wasm_err));
                 kernel_exec_release(&wasm_probe);
                 if (status == 125 && wasm_err[0]) return report(wasm_err);

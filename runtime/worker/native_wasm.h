@@ -23,6 +23,12 @@ typedef struct {
     void (*end_write)(void *buf, size_t code_bytes, size_t alloc_bytes, void *ctx);
     void (*free_exec)(void *buf, size_t bytes, void *ctx);
     int (*compile)(const WasmJitModule *mod, void *buf, size_t cap_bytes, WasmJitCompiled *out);
+    // Optional live snapshot hooks (A3):
+    //   should_snapshot(ctx): returns non-zero when a snapshot has been requested.
+    //   on_snapshot(bytes, len, ctx): delivers encoded VMIAWASM v1 bytes; returns non-zero to
+    //     exit the guest cleanly (--exit / CHECKPOINT_COMMIT), or 0 to rewind and keep running.
+    int (*should_snapshot)(void *ctx);
+    int (*on_snapshot)(const uint8_t *snap_bytes, size_t snap_len, void *ctx);
 } NativeWasmExecOps;
 
 // Returns 1 if `bytes[0..len)` begins with the WebAssembly binary magic "\0asm".

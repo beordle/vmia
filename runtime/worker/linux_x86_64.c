@@ -2902,12 +2902,50 @@ static int linux_wasm_compile(const WasmJitModule *mod, void *buf, size_t cap_by
     return wasm_jit_compile_x64(mod, (uint8_t *)buf, cap_bytes, out);
 #endif
 }
+static int linux_wasm_read_restore_fd(int fd, uint8_t **out_buf, size_t *out_len) {
+    size_t cap = 65536, len = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return -1;
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        free(buf);
+        return -1;
+    }
+    for (;;) {
+        if (len == cap) {
+            if (cap >= (size_t)256u * 1024u * 1024u) {
+                free(buf);
+                return -1;
+            }
+            cap *= 2u;
+            uint8_t *nb = (uint8_t *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                return -1;
+            }
+            buf = nb;
+        }
+        ssize_t n = read(fd, buf + len, cap - len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return -1;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    *out_buf = buf;
+    *out_len = len;
+    return 0;
+}
+
 static const NativeWasmExecOps linux_wasm_ops = {
     .alloc_exec = linux_wasm_alloc_exec,
     .begin_write = NULL,
     .end_write = linux_wasm_end_write,
     .free_exec = linux_wasm_free_exec,
     .compile = linux_wasm_compile,
+    .should_snapshot = NULL,
+    .on_snapshot = NULL,
 };
 
 int instance_run(const RunSpec *spec) {
@@ -3069,6 +3107,37 @@ int instance_run(const RunSpec *spec) {
         worker.multi ? NULL : linux_zygote_start(processes(), &worker.process_host, zygote_fork, self);
     if (started) restore = 0;
     if (restore) {
+        // Portable VMIAWASM v1 snapshot restore on Linux x86-64 / AArch64.
+        if (worker.restore_fd >= 0) {
+            uint8_t magic[8];
+            if (pread(worker.restore_fd, magic, sizeof(magic), 0) == (ssize_t)sizeof(magic) &&
+                wasm_jit_snapshot_is_magic(magic, sizeof(magic))) {
+                uint8_t *sbuf = NULL;
+                size_t slen = 0;
+                if (linux_wasm_read_restore_fd(worker.restore_fd, &sbuf, &slen) != 0)
+                    fail("cannot read VMIAWASM snapshot");
+                close(worker.restore_fd);
+                worker.restore_fd = -1;
+                enter_worker_cage(spec, 0);
+                WasmJitSnapshot snap;
+                int dec_rc = wasm_jit_snapshot_decode(sbuf, slen, &snap);
+                free(sbuf);
+                if (dec_rc != 0) fail("invalid VMIAWASM snapshot");
+                install_standard_streams(self);
+                if (spec->cwd && kernel_files_chdir(&self->kernel_files, spec->cwd))
+                    fail_setting("-w", "is not a directory of the guest");
+                posix_detach_ready();
+                self->main_thread.guest.tid = (uint32_t)gettid();
+                self->live_threads = 1;
+                kernel_task_link(&self->main_thread.task);
+                char wasm_err[256] = {0};
+                int status = native_wasm_run_task(&self->main_thread.task, NULL, 0, &linux_wasm_ops, NULL, &snap,
+                                                  wasm_err, sizeof(wasm_err));
+                wasm_jit_snapshot_destroy(&snap);
+                if (status == 125 && wasm_err[0]) fprintf(stderr, "vmia: %s\n", wasm_err);
+                _exit(status);
+            }
+        }
         restore_snapshot(self, spec->restore, &config);
         // Snapshot file is now closed: lock restored worker into the same seccomp-bpf cage.
         enter_worker_cage(spec, 0);
