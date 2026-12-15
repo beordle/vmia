@@ -426,7 +426,7 @@ export class Vmia {
         const n = this.#exports.vmia_native_wasm_syscall(
           proc, 63n, fd, BigInt(readBuf), BigInt(chunkCap), 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
         );
-        if (n === -4n) continue; // -EINTR
+        if (n === -4n || n === -512n) continue; // -EINTR / -ERESTARTSYS
         if (n < 0n) { readErr = true; break; }
         if (n === 0n) break;
         const len = Number(n);
@@ -592,7 +592,7 @@ export class Vmia {
         const dst = new Uint8Array(mem.buffer);
         dst.fill(0);
         for (const {idx, data} of snap.pages) {
-          dst.set(data, idx << 16);
+          dst.set(data, idx * 65536);
         }
         if (!res.dynamicAsyncBase && snap.asyncBase !== res.asyncBase) {
           throw new Error('native wasm snapshot asyncBase mismatch');
@@ -670,16 +670,22 @@ export class Vmia {
     const entry = this.#nativeWasm.get(proc);
     const skipChunk = (!toKernel && entry?.dynamicAsyncBase) ? (entry.asyncBase >>> 16) : -1;
     const guestBuf = new Uint8Array(guestMem.buffer);
+    if (!entry.dynamicAsyncBase && entry.instrumented && entry.asyncBase) {
+      const sp = new DataView(guestMem.buffer).getInt32(entry.asyncBase + 4, true) >>> 0;
+      const saveEnd = Math.min(guestBuf.byteLength, Math.max(entry.asyncBase + 24, sp));
+      var savedAsync = !toKernel && saveEnd > entry.asyncBase ? guestBuf.slice(entry.asyncBase, saveEnd) : null;
+    }
     const chunks = guestBuf.byteLength >>> 16;
     for (let c = 1; c < chunks; ++c) {
       if (c === skipChunk) continue; // never clobber the live Asyncify unwind stack page
       const hostPtr = this.#exports.vmia_native_wasm_chunk(proc, c) >>> 0;
       if (!hostPtr) continue;
-      const off = c << 16;
+      const off = c * 65536;
       const vmiaBytes = this.#bytes();
       if (toKernel) vmiaBytes.set(guestBuf.subarray(off, off + 65536), hostPtr);
       else guestBuf.set(vmiaBytes.subarray(hostPtr, hostPtr + 65536), off);
     }
+    if (savedAsync) guestBuf.set(savedAsync, entry.asyncBase);
   }
 
   // Targeted per-syscall memory sync (Linux aarch64/asm-generic syscall numbers).
@@ -985,7 +991,7 @@ export class Vmia {
       const savedCall = entry.postRewindRestartCall;
       entry.postRewindRestartCall = null;
       this.#nativeWasmDeliverSignals(proc, entry);
-      if (savedCall) {
+      if (savedCall && !entry.parked && !entry.pendingFork) {
         return this.#nativeWasmSyscall(
           proc, savedCall.nr, savedCall.a0, savedCall.a1, savedCall.a2, savedCall.a3, savedCall.a4, savedCall.a5,
         );
@@ -1074,11 +1080,16 @@ export class Vmia {
       dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
       return 0n;
     }
+    if (ret === -512n) { // synchronous SA_RESTART (-ERESTARTSYS)
+      this.#nativeWasmDeliverSignals(proc, entry);
+      if (entry.parked || entry.pendingFork) return 0n;
+      return this.#nativeWasmSyscall(proc, bNr, b0, b1, b2, b3, b4, b5);
+    }
     if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
       this.#nativeWasmSyncAll(proc, entry.memory, false);
     }
     this.#nativeWasmDeliverSignals(proc, entry);
-    if (this.#nativeSnapReq && entry.instrumented && !entry.sigDepth) {
+    if (this.#nativeSnapReq && entry.instrumented && !entry.sigDepth && !entry.parked && !entry.pendingFork) {
       // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
       entry.snapCaptured = true;
       const dv = new DataView(entry.memory.buffer);
@@ -1097,62 +1108,75 @@ export class Vmia {
       if (!entry.sigBufPtr) return;
     }
     const table = entry.dylink?.table || entry.instance?.exports?.__indirect_function_table;
-    while (this.#exports.vmia_native_wasm_pop_signal(proc, entry.sigBufPtr)) {
-      const dv = this.#view();
-      const sig = dv.getInt32(entry.sigBufPtr, true);
-      const handler = dv.getUint32(entry.sigBufPtr + 4, true);
-      const flags = dv.getUint32(entry.sigBufPtr + 8, true);
-      const siErrno = dv.getInt32(entry.sigBufPtr + 12, true);
-      const siCode = dv.getInt32(entry.sigBufPtr + 16, true);
-      const siPid = dv.getUint32(entry.sigBufPtr + 20, true);
-      const siUid = dv.getUint32(entry.sigBufPtr + 24, true);
-      const savedMask = dv.getBigUint64(entry.sigBufPtr + 32, true);
-      const fn = table && handler > 1 && handler < table.length ? table.get(handler) : null;
-      if (typeof fn === 'function') {
-        let normalReturn = false;
-        const depth = entry.sigDepth || 0;
-        entry.sigDepth = depth + 1;
-        try {
-          if (flags & 4) { // SA_SIGINFO: per-depth 128-byte siginfo_t slot (never aliases, safe for !dynamicAsyncBase)
-            let sigBase, sigFloor;
-            if (entry.dynamicAsyncBase) {
-              sigBase = entry.asyncBase;
-              sigFloor = (entry.asyncBase + 32768) >>> 0;
-            } else {
-              if (!entry.sigScratchBase) {
-                const prev = entry.memory.grow(1);
-                entry.sigScratchBase = (prev << 16) >>> 0;
-                this.#nativeWasmSyncMapped(proc, entry);
+    for (;;) {
+      // Drain all currently queued signals in one batch BEFORE invoking any handler so a syscall
+      // inside an inner handler cannot pop outer pending signals out of LIFO order.
+      const batch = [];
+      while (this.#exports.vmia_native_wasm_pop_signal(proc, entry.sigBufPtr)) {
+        const dv = this.#view();
+        batch.push({
+          sig: dv.getInt32(entry.sigBufPtr, true),
+          handler: dv.getUint32(entry.sigBufPtr + 4, true),
+          flags: dv.getUint32(entry.sigBufPtr + 8, true),
+          siErrno: dv.getInt32(entry.sigBufPtr + 12, true),
+          siCode: dv.getInt32(entry.sigBufPtr + 16, true),
+          siPid: dv.getUint32(entry.sigBufPtr + 20, true),
+          siUid: dv.getUint32(entry.sigBufPtr + 24, true),
+          savedMask: dv.getBigUint64(entry.sigBufPtr + 32, true),
+        });
+      }
+      if (batch.length === 0) break;
+      for (const s of batch) {
+        const fn = table && s.handler > 1 && s.handler < table.length ? table.get(s.handler) : null;
+        if (typeof fn === 'function') {
+          let normalReturn = false;
+          const depth = entry.sigDepth || 0;
+          entry.sigDepth = depth + 1;
+          try {
+            if (s.flags & 4) { // SA_SIGINFO: per-depth 128-byte siginfo_t slot (never aliases)
+              let sigBase, sigFloor;
+              if (entry.dynamicAsyncBase) {
+                sigBase = entry.asyncBase;
+                sigFloor = (entry.asyncBase + 32768) >>> 0;
+              } else {
+                if (!entry.sigScratchBase) {
+                  const prev = entry.memory.grow(1);
+                  entry.sigScratchBase = (prev << 16) >>> 0;
+                  this.#nativeWasmSyncMapped(proc, entry);
+                }
+                sigBase = entry.sigScratchBase;
+                sigFloor = sigBase;
               }
-              sigBase = entry.sigScratchBase;
-              sigFloor = sigBase;
-            }
-            const siAddr = (sigBase + 65536 - (depth + 1) * 128) >>> 0;
-            const gbuf = new Uint8Array(entry.memory.buffer);
-            if (siAddr >= sigFloor && siAddr + 128 <= gbuf.length) {
-              gbuf.fill(0, siAddr, siAddr + 128);
-              const gdv = new DataView(entry.memory.buffer);
-              gdv.setInt32(siAddr, sig, true);       // si_signo
-              gdv.setInt32(siAddr + 4, siErrno, true); // si_errno
-              gdv.setInt32(siAddr + 8, siCode, true);  // si_code
-              gdv.setUint32(siAddr + 12, siPid, true); // si_pid (32-bit musl siginfo_t offset 12)
-              gdv.setUint32(siAddr + 16, siUid, true); // si_uid (offset 16)
-              fn(sig, siAddr, 0);
+              const siAddr = (sigBase + 65536 - (depth + 1) * 128) >>> 0;
+              const gbuf = new Uint8Array(entry.memory.buffer);
+              if (siAddr >= sigFloor && siAddr + 128 <= gbuf.length) {
+                gbuf.fill(0, siAddr, siAddr + 128);
+                const gdv = new DataView(entry.memory.buffer);
+                gdv.setInt32(siAddr, s.sig, true);
+                gdv.setInt32(siAddr + 4, s.siErrno, true);
+                gdv.setInt32(siAddr + 8, s.siCode, true);
+                gdv.setUint32(siAddr + 12, s.siPid, true);
+                gdv.setUint32(siAddr + 16, s.siUid, true);
+                fn(s.sig, siAddr, 0);
+              } else {
+                fn(s.sig, 0, 0);
+              }
             } else {
-              fn(sig, 0, 0);
+              fn(s.sig);
             }
-          } else {
-            fn(sig);
+            if (!entry.parked && !entry.pendingFork) normalReturn = true;
+          } finally {
+            entry.sigDepth = depth;
+            if (normalReturn) {
+              const exitCode = this.#exports.vmia_native_wasm_sigreturn(proc, s.savedMask);
+              if (exitCode >= 0) throw new Exit(exitCode & 0xff);
+            }
           }
-          normalReturn = true;
-        } finally {
-          entry.sigDepth = depth;
-          if (normalReturn) {
-            this.#exports.vmia_native_wasm_sigreturn(proc, savedMask);
-          }
+          if (entry.parked || entry.pendingFork) return;
+        } else {
+          const exitCode = this.#exports.vmia_native_wasm_sigreturn(proc, s.savedMask);
+          if (exitCode >= 0) throw new Exit(exitCode & 0xff);
         }
-      } else {
-        this.#exports.vmia_native_wasm_sigreturn(proc, savedMask);
       }
     }
   }
@@ -1318,7 +1342,7 @@ export class Vmia {
     const numPages = mem.byteLength >>> 16;
     const pages = [];
     for (let i = 0; i < numPages; ++i) {
-      const slice = mem.subarray(i << 16, (i + 1) << 16);
+      const slice = mem.subarray(i * 65536, (i + 1) * 65536);
       let nonZero = false;
       for (let k = 0; k < 65536; ++k) { if (slice[k] !== 0) { nonZero = true; break; } }
       if (nonZero) pages.push({idx: i, slice});

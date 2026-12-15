@@ -104,6 +104,8 @@ export class WasmDylinkContext {
     this.cLongjmpTag = typeof WebAssembly.Tag === 'function'
       ? new WebAssembly.Tag({parameters: ['i32']})
       : null;
+    this.cppExceptionTagUsed = false;
+    this.cLongjmpTagUsed = false;
   }
 
   #getGotMem(name) {
@@ -191,8 +193,13 @@ export class WasmDylinkContext {
           if (gm) gm.value = addr;
         }
       } else if (typeof WebAssembly.Tag === 'function' && val instanceof WebAssembly.Tag) {
-        if (name === '__cpp_exception') this.cppExceptionTag = val;
-        else if (name === '__c_longjmp') this.cLongjmpTag = val;
+        if (isGlobal && name === '__cpp_exception' && !this.cppExceptionTagUsed) {
+          this.cppExceptionTag = val;
+          this.cppExceptionTagUsed = true;
+        } else if (isGlobal && name === '__c_longjmp' && !this.cLongjmpTagUsed) {
+          this.cLongjmpTag = val;
+          this.cLongjmpTagUsed = true;
+        }
       }
     }
     return expMap;
@@ -252,8 +259,10 @@ export class WasmDylinkContext {
           envImports[imp.name] = this.#getGotMem(imp.name);
         } else if (imp.kind === 'tag') {
           if (imp.name === '__cpp_exception' && this.cppExceptionTag) {
+            this.cppExceptionTagUsed = true;
             envImports[imp.name] = this.cppExceptionTag;
           } else if (imp.name === '__c_longjmp' && this.cLongjmpTag) {
+            this.cLongjmpTagUsed = true;
             envImports[imp.name] = this.cLongjmpTag;
           } else if (typeof WebAssembly.Tag === 'function') {
             envImports[imp.name] = new WebAssembly.Tag({parameters: ['i32']});
@@ -442,12 +451,19 @@ export class WasmDylinkContext {
     let sym = null;
     if (handle === 0 || handle === 1) { // RTLD_DEFAULT / dlopen(NULL)
       sym = this.symbols.get(name) || null;
-    } else if (handle === 0xffffffff) { // RTLD_NEXT: next global definition after the primary one
+    } else if (handle === 0xffffffff) { // RTLD_NEXT: next global definition strictly after the primary one
       const first = this.symbols.get(name) || null;
+      let firstInLibs = false;
+      for (const lib of this.libs.values()) {
+        if (lib.isGlobal && lib.exports.get(name) === first) { firstInLibs = true; break; }
+      }
+      let seenFirst = !firstInLibs; // if primary came from main, we are already past it
       for (const lib of this.libs.values()) {
         if (!lib.isGlobal) continue;
         const cand = lib.exports.get(name);
-        if (cand && cand !== first) { sym = cand; break; }
+        if (!cand) continue;
+        if (!seenFirst) { if (cand === first) seenFirst = true; continue; }
+        if (cand !== first) { sym = cand; break; }
       }
     } else {
       const root = this.libs.get(handle);

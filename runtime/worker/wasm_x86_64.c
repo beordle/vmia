@@ -2772,7 +2772,7 @@ static int system_call(WasmThread *t) {
 static int safe_point(WasmThread *t, const int fault[2], uint64_t address) {
     KernelTask *task = &t->task;
     int a64 = is_aarch64(t->process);
-    GuestContext *regs = a64 ? wasm_dual_a64_regs(t->a64) : &t->regs;
+    GuestContext *regs = (a64 && t->a64) ? wasm_dual_a64_regs(t->a64) : &t->regs;
     save_regs(t);
     if (!t->held) {
         kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
@@ -3330,6 +3330,19 @@ static int native_wasm_signal_frame_push(const GuestMemory *memory, GuestContext
     return 0;
 }
 
+static GuestContext *native_wasm_context_save(const GuestContext *regs) { (void)regs; return NULL; }
+static void native_wasm_context_load(GuestContext *regs, const GuestContext *saved) { (void)regs; (void)saved; }
+static void native_wasm_syscall_entry_view(GuestContext *regs) { (void)regs; }
+static void native_wasm_syscall_rerun(GuestContext *regs, uint64_t number) { (void)regs; (void)number; }
+static void native_wasm_ptrace_regs_get(const GuestContext *regs, const uint64_t *bases, int64_t syscall, void *out) {
+    (void)regs; (void)bases; (void)syscall; (void)out;
+}
+static int native_wasm_ptrace_regs_set(GuestContext *regs, uint64_t *bases, int64_t *syscall, const void *in) {
+    (void)regs; (void)bases; (void)syscall; (void)in; return -LINUX_EIO;
+}
+static void native_wasm_ptrace_fpregs_get(const GuestContext *regs, void *out) { (void)regs; (void)out; }
+static int native_wasm_ptrace_fpregs_set(GuestContext *regs, const void *in) { (void)regs; (void)in; return -LINUX_EIO; }
+
 static const GuestAbi *native_wasm_abi_get(void) {
     if (!native_wasm_abi_ready) {
         native_wasm_abi_storage = *wasm_dual_a64_abi();
@@ -3341,6 +3354,18 @@ static const GuestAbi *native_wasm_abi_get(void) {
         native_wasm_abi_storage.signal_frame_push = native_wasm_signal_frame_push;
         native_wasm_abi_storage.signal_frame_pop = native_wasm_signal_frame_pop;
         native_wasm_abi_storage.syscall_restart = native_wasm_syscall_restart;
+        native_wasm_abi_storage.context_save = native_wasm_context_save;
+        native_wasm_abi_storage.context_load = native_wasm_context_load;
+        native_wasm_abi_storage.context_encode = NULL;
+        native_wasm_abi_storage.context_decode = NULL;
+        native_wasm_abi_storage.ptrace_regs_bytes = 0;
+        native_wasm_abi_storage.ptrace_fpregs_bytes = 0;
+        native_wasm_abi_storage.ptrace_regs_get = native_wasm_ptrace_regs_get;
+        native_wasm_abi_storage.ptrace_regs_set = native_wasm_ptrace_regs_set;
+        native_wasm_abi_storage.ptrace_fpregs_get = native_wasm_ptrace_fpregs_get;
+        native_wasm_abi_storage.ptrace_fpregs_set = native_wasm_ptrace_fpregs_set;
+        native_wasm_abi_storage.syscall_entry_view = native_wasm_syscall_entry_view;
+        native_wasm_abi_storage.syscall_rerun = native_wasm_syscall_rerun;
         native_wasm_abi_ready = 1;
     }
     return &native_wasm_abi_storage;
@@ -3357,13 +3382,21 @@ int32_t vmia_native_wasm_pop_signal(uint32_t proc, NativeWasmSignal *out) {
 }
 
 WASM_EXPORT("vmia_native_wasm_sigreturn")
-void vmia_native_wasm_sigreturn(uint32_t proc, uint64_t saved_mask) {
+int32_t vmia_native_wasm_sigreturn(uint32_t proc, uint64_t saved_mask) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
-    if (!self || !self->native_wasm) return;
+    if (!self || !self->native_wasm) return -1;
     KernelTask *task = &self->main_thread.task;
     kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
     (void)kernel_signal_swap_mask(task, saved_mask);
+    /* Immediately deliver any pending signal unblocked by restoring saved_mask. */
+    task->regs = &self->main_thread.regs;
+    kernel_signal_deliver(task);
+    task->regs = NULL;
     kernel_lock_release(task);
+    if (task->exiting || atomic_load_explicit(&worker.finished, memory_order_acquire)) {
+        return atomic_load_explicit(&worker.finished, memory_order_acquire) ? (worker.status & 0xff) : 128;
+    }
+    return -1;
 }
 
 WASM_EXPORT("vmia_native_wasm_syscall")

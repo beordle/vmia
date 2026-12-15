@@ -439,7 +439,12 @@ int main() {
         if (std::string(e.what()) == "cpp-ok") caught_cpp = 1;
     }
     if (!caught_cpp) return 3;
-    std::printf("CPP_SJLJ_INTEROP_OK:%d,%d\\n", r, caught_cpp);
+    // 3. C++ sigsetjmp / siglongjmp compiles cleanly (no void* -> struct __jmp_buf_tag* error!)
+    sigjmp_buf sjb;
+    int sr = sigsetjmp(sjb, 1);
+    if (sr == 0) { siglongjmp(sjb, 44); return 4; }
+    if (sr != 44) return 5;
+    std::printf("CPP_SJLJ_INTEROP_OK:%d,%d,%d\\n", r, caught_cpp, sr);
     return 0;
 }
 `);
@@ -648,11 +653,23 @@ fs.writeFileSync(path.join(srcDir, 'test_rt4.c'), `
 #include <sys/wait.h>
 
 static volatile sig_atomic_t g_ticks = 0;
-static volatile sig_atomic_t g_u1 = 0, g_u2 = 0;
+static volatile sig_atomic_t g_u1 = 0, g_u2 = 0, g_reraise_cnt = 0;
 
 static void on_tick(int sig) { if (sig == SIGALRM) g_ticks++; }
 static void on_u1(int sig) { if (sig == SIGUSR1) g_u1++; }
 static void on_u2(int sig) { if (sig == SIGUSR2) g_u2++; }
+static void on_u2_with_write(int sig) {
+    if (sig == SIGUSR2) {
+        g_u2++;
+        (void)write(1, "U2", 2);
+    }
+}
+static void on_reraise_u1(int sig) {
+    if (sig == SIGUSR1) {
+        g_reraise_cnt++;
+        if (g_reraise_cnt == 1) raise(SIGUSR1); // blocked now, must fire immediately on sigreturn!
+    }
+}
 
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
@@ -889,6 +906,59 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(argv[1], "multi_sig_syscall") == 0) {
+        struct sigaction s1 = {0}, s2 = {0};
+        s1.sa_handler = on_u1;
+        s2.sa_handler = on_u2_with_write;
+        if (sigaction(SIGUSR1, &s1, NULL) != 0 || sigaction(SIGUSR2, &s2, NULL) != 0) return 1;
+        sigset_t both, cur;
+        sigemptyset(&both); sigaddset(&both, SIGUSR1); sigaddset(&both, SIGUSR2);
+        if (sigprocmask(SIG_BLOCK, &both, NULL) != 0) return 2;
+        raise(SIGUSR1);
+        raise(SIGUSR2);
+        if (sigprocmask(SIG_UNBLOCK, &both, NULL) != 0) return 3;
+        if (sigprocmask(SIG_SETMASK, NULL, &cur) != 0) return 4;
+        if (sigismember(&cur, SIGUSR1) || sigismember(&cur, SIGUSR2)) return 5;
+        printf(":MULTI_SYSCALL_OK:%d,%d\\n", (int)g_u1, (int)g_u2);
+        return (g_u1 == 1 && g_u2 == 1) ? 0 : 6;
+    }
+
+    if (strcmp(argv[1], "sigreturn_pending") == 0) {
+        struct sigaction sa = {0};
+        sa.sa_handler = on_reraise_u1; // NOT SA_NODEFER!
+        if (sigaction(SIGUSR1, &sa, NULL) != 0) return 1;
+        raise(SIGUSR1);
+        // Must ALREADY be 2 immediately upon return without needing another syscall!
+        int immediate = (int)g_reraise_cnt;
+        printf("SIGRET_PEND_OK:%d\\n", immediate);
+        return (immediate == 2) ? 0 : 2;
+    }
+
+    if (strcmp(argv[1], "cmsg_err_and_opt") == 0) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 1;
+        char byte = 'Z';
+        struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+        struct msghdr smsg = {0};
+        smsg.msg_iov = &iov; smsg.msg_iovlen = 1;
+        // NULL msg_control with non-zero len -> EFAULT
+        smsg.msg_control = NULL; smsg.msg_controllen = 16;
+        if (sendmsg(sv[0], &smsg, 0) != -1 || errno != EFAULT) return 2;
+        // Malformed cmsg_len < 12 -> EINVAL
+        char bad[16] = {0};
+        smsg.msg_control = bad; smsg.msg_controllen = 16;
+        if (sendmsg(sv[0], &smsg, 0) != -1 || errno != EINVAL) return 3;
+        // Small getsockopt SO_RCVTIMEO buffer must NOT overflow canary
+        struct { char small[4]; unsigned long canary; } obox;
+        obox.canary = 0xabcdef01UL;
+        socklen_t olen = 4;
+        if (getsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, obox.small, &olen) != 0) return 4;
+        if (obox.canary != 0xabcdef01UL || olen != 4) return 5;
+        close(sv[0]); close(sv[1]);
+        printf("CMSG_ERR_OPT_OK\\n");
+        return 0;
+    }
+
     return 98;
 }
 `);
@@ -1065,7 +1135,7 @@ await runCheck('nested_siginfo', '/bin/test_rt2', ['nested_siginfo'], 0, 'NESTED
     else if (stage === 3 && out.includes('JMP3')) { stage = 4; setTimeout(() => vm.input(new TextEncoder().encode('ok\r')), 15); }
   });
 }
-await runCheck('cpp_sjlj_interop', '/bin/test_rt2_cpp', [], 0, 'CPP_SJLJ_INTEROP_OK:88,1');
+await runCheck('cpp_sjlj_interop', '/bin/test_rt2_cpp', [], 0, 'CPP_SJLJ_INTEROP_OK:88,1,44');
 await runCheck('exec_sig_reset', '/bin/test_rt2', ['exec_parent'], 0, 'EXEC_SIG:1,1');
 await runCheck('ppoll_mask', '/bin/test_rt2', ['ppoll_mask'], 0, 'PPOLL_MASK:-1,4,1');
 {
@@ -1102,5 +1172,8 @@ await runCheck('scm_rights', '/bin/test_rt4', ['scm_rights'], 0, 'SCM_RIGHTS_OK:
 await runCheck('waitid_siginfo', '/bin/test_rt4', ['waitid_siginfo'], 0, 'WAITID_OK:17,');
 await runCheck('preadv_lseek', '/bin/test_rt4', ['preadv_lseek'], 0, 'PREADV_OK:HELLO_WORLD!,16');
 await runCheck('sock_trunc', '/bin/test_rt4', ['sock_trunc'], 0, 'SOCK_TRUNC_OK:50000');
+await runCheck('multi_sig_syscall', '/bin/test_rt4', ['multi_sig_syscall'], 0, 'U2:MULTI_SYSCALL_OK:1,1');
+await runCheck('sigreturn_pending', '/bin/test_rt4', ['sigreturn_pending'], 0, 'SIGRET_PEND_OK:2');
+await runCheck('cmsg_err_and_opt', '/bin/test_rt4', ['cmsg_err_and_opt'], 0, 'CMSG_ERR_OPT_OK');
 
-console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (31 cases locked) ok');
+console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (34 cases locked) ok');

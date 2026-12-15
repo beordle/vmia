@@ -167,7 +167,7 @@ def main():
     sj_patch = (
         "_Noreturn void siglongjmp (sigjmp_buf, int);\n"
         "void *__vmia_sigsetjmp_save(void *, int);\n"
-        "#define sigsetjmp(env, savesigs) setjmp(__vmia_sigsetjmp_save((env), (savesigs)))"
+        "#define sigsetjmp(env, savesigs) setjmp((struct __jmp_buf_tag *)__vmia_sigsetjmp_save((env), (savesigs)))"
     )
     if sj_target in sj_txt:
         sj_txt = sj_txt.replace(sj_target, sj_patch, 1)

@@ -369,9 +369,11 @@ function rewriteFunctionBody(
   let maxSpillI32 = 0, maxSpillI64 = 0, maxSpillF32 = 0, maxSpillF64 = 0;
   let maxArgI32 = 0, maxArgI64 = 0, maxArgF32 = 0, maxArgF64 = 0;
 
-  let unsafeBlockStack = false;
+  const isNumType = t => t === VALTYPE_I32 || t === VALTYPE_I64 || t === VALTYPE_F32 || t === VALTYPE_F64;
+  let unsafeBlockStack = !allLocalTypes.every(isNumType);
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
+    if (ins.op === 0xfd) unsafeBlockStack = true;
     if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) {
       if (ins.op === 0x04 && !unreachable) valStack.pop(); // if condition
       const s = new Set();
@@ -422,7 +424,8 @@ function rewriteFunctionBody(
         // Count max spill & arg locals needed per type
         let si32 = 0, si64 = 0, sf32 = 0, sf64 = 0;
         for (const t of ins.spillTypes) {
-          if (t === VALTYPE_I32) si32++; else if (t === VALTYPE_I64) si64++;
+          if (!isNumType(t)) unsafeBlockStack = true;
+          else if (t === VALTYPE_I32) si32++; else if (t === VALTYPE_I64) si64++;
           else if (t === VALTYPE_F32) sf32++; else sf64++;
         }
         if (si32 > maxSpillI32) maxSpillI32 = si32;
@@ -759,7 +762,6 @@ function rewriteFunctionBody(
         for (let z = 0; z < 5; ++z) emitConstZero(out, VALTYPE_I64);
         for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
         if (hasRet) emitLocalSet(out, retHolder(retType));
-        else out.push(0x1a);
         out.push(0x0b);
       } else {
         emitI32Const(out, 0);
