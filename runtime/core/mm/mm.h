@@ -324,6 +324,12 @@ struct MmSpace {
     // hint is taken anywhere in [low, high) where it is free, as Linux takes one.
     uint64_t arena_low;
     uint64_t arena_end;
+    // Optional [lib_hint_low, lib_hint_high) sub-range inside the arena where private read-only or
+    // executable ELF ET_DYN file mappings without a caller hint receive a deterministic preferred
+    // base derived from (dev, ino), keeping cross-process code caches valid across out-of-order
+    // dlopen() sequences and falling back to top-down placement on collision.
+    uint64_t lib_hint_low;
+    uint64_t lib_hint_high;
     const MmHost *host;
     void *context;            // the host's
 };

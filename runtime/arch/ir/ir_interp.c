@@ -336,7 +336,9 @@ static IrV128 pure_value(const IrOp *op, IrV128 va, IrV128 vb, IrV128 vc) {
         return to_v128(sty, a); // to an integer or to v128: zero above
     case IR_SEXT: r = ir_op_sext(sty, ty, a); break;
     case IR_TRUNC: r = ir_op_trunc(ty, a); break; // from v128 too: its low lane
-    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU:
+    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VCMPGT:
+    case IR_VMINU: case IR_VMAXU: case IR_VMINS: case IR_VMAXS:
+    case IR_VADDS: case IR_VSUBS: case IR_VADDUS: case IR_VSUBUS:
         return ir_op_vlanes((IrOpcode)op->op, 1u << op->aux, va, vb);
     case IR_VEXTMUL: return ir_op_vextmul(op->aux, va, vb);
     case IR_VSPLAT: return ir_op_vsplat(1u << op->aux, a);

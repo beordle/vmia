@@ -164,6 +164,8 @@ const IrGuest x86_ir_guest = {
     .helpers = x86_ir_helpers,
     .helper_count = X86_HELPER_COUNT,
     .simd_call = simd_call,
+    .pinned_offsets = {X86_SLOT_GPR(X86_RAX), X86_SLOT_GPR(X86_RCX), X86_SLOT_GPR(X86_RSP), X86_SLOT_GPR(X86_RDI)},
+    .pinned_count = 4,
 };
 _Static_assert(offsetof(X86CpuState, scratch) == offsetof(X86CpuState, xtmp) + 16, "the scratch is one span");
 _Static_assert(X86_SLOT_XMM(X86_SSE_REG_YMMH) == X86_SLOT_YMMH(0) && X86_SLOT_XMM(X86_SSE_REG_XTMP) == X86_SLOT_XTMP &&
