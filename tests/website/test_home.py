@@ -258,15 +258,14 @@ class Home(unittest.TestCase):
     def test_routes(self):
         home = jsonc(REPO / 'website' / 'wrangler.jsonc')
         mirror = jsonc(REPO / 'runtime' / 'embed' / 'web' / 'cloudflare' / 'downloads' / 'wrangler.jsonc')
-        ours = {route['pattern'] for route in home['routes']}
+        # The homepage is wisp.me's custom domain: every path of the apex is its own, but the
+        # mirror's routes (/downloads, /downloads/*), which are matched before a custom domain.
+        self.assertEqual(home['routes'], [{'pattern': 'wisp.me', 'custom_domain': True}])
         theirs = {route['pattern'] for route in mirror['routes']}
-        self.assertIn('wisp.me/', ours)
-        self.assertEqual(ours & theirs, set())
+        self.assertTrue(theirs, 'the mirror keeps its routes')
         self.assertTrue(all(p.startswith('wisp.me/downloads') for p in theirs), theirs)
-        # Every top-level path of the build is routed here: /site/*, /zh/*, /index.html at /.
-        for child in self.out.iterdir():
-            if child.is_dir():
-                self.assertIn(f'wisp.me/{child.name}/*', ours)
+        # No page of the build hides under the mirror's paths.
+        self.assertFalse((self.out / 'downloads').exists())
         self.assertEqual(home['assets']['directory'], './dist')
 
 
