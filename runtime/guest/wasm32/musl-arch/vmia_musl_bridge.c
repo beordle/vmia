@@ -17,6 +17,40 @@ extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int6
 /* Thread pointer set by musl's __init_tp() via __set_thread_area(). */
 uintptr_t __vmia_tp = 0;
 
+/* Zig strips these 5 core string/mem units from its bundled musl/src/string/ (replacing them
+ * with zig_c builtins when targeting linux-musl); provide clean freestanding C implementations. */
+void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    return dst;
+}
+void *memmove(void *dst, const void *src, size_t n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    if (d < s) {
+        for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    } else if (d > s) {
+        for (size_t i = n; i > 0; --i) d[i - 1] = s[i - 1];
+    }
+    return dst;
+}
+size_t strlen(const char *s) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    return n;
+}
+int strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+int strncmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i] != b[i] || !a[i]) return (unsigned char)a[i] - (unsigned char)b[i];
+    }
+    return 0;
+}
+
 /* ---- Syscall numbers (Linux AArch64 / asm-generic) ---- */
 enum {
     VNR_FTRUNCATE = 46,
@@ -28,6 +62,7 @@ enum {
     VNR_WRITEV = 66,
     VNR_PREAD64 = 67,
     VNR_PWRITE64 = 68,
+    VNR_PSELECT6 = 72,
     VNR_PPOLL = 73,
     VNR_SET_TID_ADDRESS = 96,
     VNR_NANOSLEEP = 101,
@@ -279,6 +314,13 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
             return vmia_sys_execve((const char *)(uintptr_t)a0,
                                    (char *const *)(uintptr_t)a1,
                                    (char *const *)(uintptr_t)a2);
+        case VNR_PSELECT6: {
+            const struct timespec *ts = (const struct timespec *)(uintptr_t)a4;
+            vmia_ts64_t kts;
+            if (ts) { kts.tv_sec = ts->tv_sec; kts.tv_nsec = (int64_t)ts->tv_nsec; }
+            return (long)vmia_syscall(VNR_PSELECT6, a0, vmia_arg(a1), vmia_arg(a2), vmia_arg(a3),
+                                      ts ? (int64_t)(uintptr_t)&kts : 0, 0);
+        }
         case VNR_PPOLL: {
             const struct timespec *ts = (const struct timespec *)(uintptr_t)a2;
             vmia_ts64_t kts;
@@ -370,8 +412,23 @@ int __set_thread_area(void *p) {
 }
 
 int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...) {
-    (void)func; (void)stack; (void)flags; (void)arg;
-    return -ENOSYS;
+    (void)stack; (void)flags;
+    long pid = __vmia_musl_syscall(220 /* NR_CLONE */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+        int rc = func(arg);
+        __vmia_musl_syscall(94 /* NR_EXIT_GROUP */, rc, 0, 0, 0, 0, 0);
+        __builtin_unreachable();
+    }
+    return (int)pid;
+}
+
+void __restore(void) {}
+void __restore_rt(void) {}
+const char __cp_begin[1] = {0}, __cp_end[1] = {0}, __cp_cancel[1] = {0};
+
+long __syscall_cp_asm(volatile int *cancel, long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    (void)cancel;
+    return __vmia_musl_syscall(nr, a0, a1, a2, a3, a4, a5);
 }
 
 int setjmp(void *env) { (void)env; return 0; }
@@ -379,7 +436,8 @@ int _setjmp(void *env) { (void)env; return 0; }
 void longjmp(void *env, int val) { (void)env; (void)val; __builtin_trap(); }
 void _longjmp(void *env, int val) { (void)env; (void)val; __builtin_trap(); }
 
-extern int main(int argc, char **argv);
+__attribute__((__weak__)) extern int __main_argc_argv(int argc, char **argv);
+__attribute__((__weak__)) extern int main(int argc, char **argv);
 extern void __init_libc(char **envp, char *pn);
 extern void exit(int status) __attribute__((noreturn));
 
@@ -442,6 +500,7 @@ void _start(void) {
     char **argv = (char **)&g_start_stack[1];
     char **envp = (char **)&g_start_stack[1 + argc + 1];
     __init_libc(envp, argv[0]);
-    int rc = main((int)argc, argv);
+    int rc = __main_argc_argv ? __main_argc_argv((int)argc, argv)
+           : main ? main((int)argc, argv) : 0;
     exit(rc);
 }

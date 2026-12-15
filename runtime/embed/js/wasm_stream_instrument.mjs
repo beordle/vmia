@@ -282,9 +282,13 @@ function parseSections(buf) {
   return sections;
 }
 
+function typeSig(ft) {
+  return ft.params.join(',') + '>' + ft.results.join(',');
+}
+
 // Rewrite a single tainted function body with operand stack spill support for -O2/-O3 code.
 function rewriteFunctionBody(
-  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, taintedSet, syscallFuncIdx, asyncGlobalIdx,
+  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, taintedSet, taintedSigs, syscallFuncIdx, asyncGlobalIdx,
 ) {
   let pos = bodyStart;
   let localDeclCount;
@@ -304,6 +308,7 @@ function rewriteFunctionBody(
   // contents BEFORE each suspendable call so we can spill/restore them cleanly.
   const instrs = [];
   let siteCount = 0;
+  let hasIndirectSite = false;
   let hasEh = false;
   let p = codeStart;
   while (p < codeEnd) {
@@ -313,6 +318,9 @@ function rewriteFunctionBody(
     let siteId = 0;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
+    } else if (st.op === 0x11 && taintedSigs.has(typeSig(types[st.imm0]))) {
+      siteId = ++siteCount;
+      hasIndirectSite = true;
     }
     instrs.push({op: st.op, start, end: st.next, imm0: st.imm0, blockType: st.blockType, siteId, spillTypes: null});
     p = st.next;
@@ -368,8 +376,10 @@ function rewriteFunctionBody(
           if (b.inElse) b.elseSet.add(ins.siteId);
           else b.sites.add(ins.siteId);
         }
-        const ft = allFuncTypes[ins.imm0];
-        const spillCount = unreachable ? 0 : Math.max(0, valStack.length - ft.params.length);
+        const isIndirect = ins.op === 0x11;
+        const ft = isIndirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
+        const callArgTypes = isIndirect ? [...ft.params, VALTYPE_I32] : ft.params;
+        const spillCount = unreachable ? 0 : Math.max(0, valStack.length - callArgTypes.length);
         ins.spillTypes = unreachable ? [] : valStack.slice(0, spillCount);
         // Count max spill & arg locals needed per type
         let si32 = 0, si64 = 0, sf32 = 0, sf64 = 0;
@@ -384,7 +394,7 @@ function rewriteFunctionBody(
 
         if (spillCount > 0) {
           let ai32 = 0, ai64 = 0, af32 = 0, af64 = 0;
-          for (const t of ft.params) {
+          for (const t of callArgTypes) {
             if (t === VALTYPE_I32) ai32++; else if (t === VALTYPE_I64) ai64++;
             else if (t === VALTYPE_F32) af32++; else af64++;
           }
@@ -415,6 +425,11 @@ function rewriteFunctionBody(
   addSpills(VALTYPE_I64, maxSpillI64);
   addSpills(VALTYPE_F32, maxSpillF32);
   addSpills(VALTYPE_F64, maxSpillF64);
+  let indirectIdxLocal = -1;
+  if (hasIndirectSite) {
+    indirectIdxLocal = savedLocalTypes.length;
+    savedLocalTypes.push(VALTYPE_I32);
+  }
 
   let nextExtra = savedLocalTypes.length;
   const siteLocal = nextExtra++;
@@ -436,6 +451,7 @@ function rewriteFunctionBody(
   if (maxSpillI64) extraDecls.push({count: maxSpillI64, type: VALTYPE_I64});
   if (maxSpillF32) extraDecls.push({count: maxSpillF32, type: VALTYPE_F32});
   if (maxSpillF64) extraDecls.push({count: maxSpillF64, type: VALTYPE_F64});
+  if (hasIndirectSite) extraDecls.push({count: 1, type: VALTYPE_I32}); // indirectIdxLocal
   extraDecls.push({count: 3, type: VALTYPE_I32}); // siteLocal, spLocal, retI32
   extraDecls.push({count: 1, type: VALTYPE_I64}); // retI64
   extraDecls.push({count: 1, type: VALTYPE_F32}); // retF32
@@ -629,7 +645,9 @@ function rewriteFunctionBody(
 
     if (ins.siteId) {
       openGuard(); // ensure 0-arg calls (like fork() / getpid()) are STILL guarded on rewind!
-      const calleeType = allFuncTypes[ins.imm0];
+      const isIndirect = ins.op === 0x11;
+      const calleeType = isIndirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
+      const callArgTypes = isIndirect ? [...calleeType.params, VALTYPE_I32] : calleeType.params;
       const hasRet = calleeType.results.length === 1;
       const retType = hasRet ? calleeType.results[0] : 0;
       const spills = ins.spillTypes || [];
@@ -643,13 +661,14 @@ function rewriteFunctionBody(
         // then push call args back (bottom-to-top) and execute the call with an empty outer stack!
         const argAssign = [];
         const argUsed = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
-        for (const t of calleeType.params) argAssign.push(argPools[t][argUsed[t]++]);
+        for (const t of callArgTypes) argAssign.push(argPools[t][argUsed[t]++]);
         for (let k = argAssign.length - 1; k >= 0; --k) emitLocalSet(out, argAssign[k]);
         for (let k = spillAssign.length - 1; k >= 0; --k) emitLocalSet(out, spillAssign[k]);
         for (let k = 0; k < argAssign.length; ++k) emitLocalGet(out, argAssign[k]);
       }
 
       // Normal call inside open guard:
+      if (isIndirect) { out.push(0x22); writeUleb(out, indirectIdxLocal); } // local.tee indirectIdxLocal
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
       if (hasRet) emitLocalSet(out, retHolder(retType));
       closeGuard();
@@ -659,7 +678,7 @@ function rewriteFunctionBody(
       emitI32Const(out, ins.siteId);
       out.push(0x46);
       out.push(0x04, 0x40);
-      if (ins.imm0 === syscallFuncIdx) {
+      if (!isIndirect && ins.imm0 === syscallFuncIdx) {
         emitAsyncBase();
         emitI32Const(out, 0);
         emitStore(out, VALTYPE_I32, 0);
@@ -674,6 +693,7 @@ function rewriteFunctionBody(
         emitI32Const(out, 0);
         emitLocalSet(out, siteLocal);
         for (const pt of calleeType.params) emitConstZero(out, pt);
+        if (isIndirect) emitLocalGet(out, indirectIdxLocal);
         for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
         if (hasRet) emitLocalSet(out, retHolder(retType));
       }
@@ -900,15 +920,21 @@ export function instrumentNativeWasm(bytes) {
     }
   }
 
-  // Taint analysis: bitset from vmia.meta or fast call-opcode scan
+  // Taint analysis: bitset from vmia.meta or fast call + call_indirect opcode scan
   const tainted = new Set([syscallFuncIdx]);
+  const taintedSigs = new Set();
   if (meta && (meta.flags & 2) && meta.bitset.length > 0) {
     for (let i = 0; i < numDefined; ++i) {
-      if ((meta.bitset[i >> 3] >> (i & 7)) & 1) tainted.add(numImportedFuncs + i);
+      if ((meta.bitset[i >> 3] >> (i & 7)) & 1) {
+        const fidx = numImportedFuncs + i;
+        tainted.add(fidx);
+        taintedSigs.add(typeSig(allFuncTypes[fidx]));
+      }
     }
   } else {
     // Reverse-adjacency BFS worklist: strict O(V + E) instead of O(V * E) fixed-point scan.
     const callersOf = new Map();
+    const indirectCallersBySig = new Map();
     for (let i = 0; i < numDefined; ++i) {
       const fidx = numImportedFuncs + i;
       let p = funcBodies[i].bodyStart;
@@ -921,6 +947,11 @@ export function instrumentNativeWasm(bytes) {
           let list = callersOf.get(st.imm0);
           if (!list) { list = []; callersOf.set(st.imm0, list); }
           list.push(fidx);
+        } else if (st.op === 0x11) {
+          const sig = typeSig(types[st.imm0]);
+          let list = indirectCallersBySig.get(sig);
+          if (!list) { list = []; indirectCallersBySig.set(sig, list); }
+          list.push(fidx);
         }
         p = st.next;
       }
@@ -929,11 +960,25 @@ export function instrumentNativeWasm(bytes) {
     for (let head = 0; head < queue.length; ++head) {
       const cal = queue[head];
       const callers = callersOf.get(cal);
-      if (!callers) continue;
-      for (const caller of callers) {
-        if (!tainted.has(caller)) {
-          tainted.add(caller);
-          queue.push(caller);
+      if (callers) {
+        for (const caller of callers) {
+          if (!tainted.has(caller)) {
+            tainted.add(caller);
+            queue.push(caller);
+          }
+        }
+      }
+      const sig = typeSig(allFuncTypes[cal]);
+      if (!taintedSigs.has(sig)) {
+        taintedSigs.add(sig);
+        const icallers = indirectCallersBySig.get(sig);
+        if (icallers) {
+          for (const caller of icallers) {
+            if (!tainted.has(caller)) {
+              tainted.add(caller);
+              queue.push(caller);
+            }
+          }
         }
       }
     }
@@ -990,7 +1035,7 @@ export function instrumentNativeWasm(bytes) {
       }
       const rewritten = rewriteFunctionBody(
         srcBuf, bStart, bEnd, allFuncTypes[fidx], allFuncTypes, types, shiftedGlobalTypes,
-        tainted, syscallFuncIdx, asyncGlobalIdx,
+        tainted, taintedSigs, syscallFuncIdx, asyncGlobalIdx,
       );
       const szHdr = [];
       writeUleb(szHdr, rewritten.length);
