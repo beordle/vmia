@@ -1563,7 +1563,7 @@ static void dump_darwin_process_state(KernelProcess *process, int fd) {
                 ++backlog_lines;
             }
         }
-    for (int hi = 0; hi < 2; ++hi) {
+    for (int hi = 0; hi < 3; ++hi) {
         uint64_t qa = process->darwin.hid_queues[hi].queue_addr;
         uint32_t wp = process->darwin.hid_queues[hi].wake_port;
         if (!qa && !wp) continue;

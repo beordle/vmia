@@ -461,7 +461,9 @@ typedef struct {
         uint64_t queue_addr;
         uint64_t last_raw;
         int has_last;
-    } hid_queues[2]; // [0] = pointer, [1] = keyboard
+    } hid_queues[3]; // [0] = pointer/trackpad, [1] = keyboard, [2] = consumer/media keys
+    uint64_t hid_event_cursor;
+    int hid_event_cursor_init;
     uint64_t shared_event_page;
     uint64_t shared_event_next_trace_id;
     DarwinSharedEvent shared_events[DARWIN_SHARED_EVENTS_MAX];

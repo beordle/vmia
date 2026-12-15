@@ -1128,10 +1128,45 @@ static const DarwinIOProperty cons_usage_pairs[] = {
     {NULL, cons_usage_pair, DARWIN_IO_PROPERTY_DICT, sizeof(cons_usage_pair) / sizeof(DarwinIOProperty)},
 };
 
+// Standard USB HID Consumer Control report descriptor (Volume, Mute, Brightness, Media Transport).
+static const uint8_t cons_report_descriptor[] = {
+    0x05, 0x0c,       // Usage Page (Consumer)
+    0x09, 0x01,       // Usage (Consumer Control)
+    0xa1, 0x01,       // Collection (Application)
+    0x15, 0x00,       // Logical Minimum (0)
+    0x25, 0x01,       // Logical Maximum (1)
+    0x75, 0x01,       // Report Size (1)
+    0x95, 0x09,       // Report Count (9)
+    0x09, 0xe9,       // Usage (Volume Increment)
+    0x09, 0xea,       // Usage (Volume Decrement)
+    0x09, 0xe2,       // Usage (Mute)
+    0x09, 0x6f,       // Usage (Display Brightness Increment)
+    0x09, 0x70,       // Usage (Display Brightness Decrement)
+    0x09, 0xcd,       // Usage (Play/Pause)
+    0x09, 0xb5,       // Usage (Scan Next Track)
+    0x09, 0xb6,       // Usage (Scan Previous Track)
+    0x09, 0xb8,       // Usage (Eject)
+    0x81, 0x02,       // Input (Data, Var, Abs)
+    0x75, 0x07,       // Report Size (7)
+    0x95, 0x01,       // Report Count (1)
+    0x81, 0x01,       // Input (Const, Padding)
+    0xc0,             // End Collection
+};
+
+static const DarwinIOProperty cons_plugin_types[] = {
+    {"0B842ADD-C395-4352-95F6-6585EB515623", "IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin",
+     DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin") - 1},
+    {"7DDEECA8-A7B4-11DA-8A0E-0014519758EF", "IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin",
+     DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin") - 1},
+    {"FA12FA38-6F1A-11D4-BA0C-0005028F18D5", "IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin",
+     DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDFamily.kext/Contents/PlugIns/IOHIDLib.plugin") - 1},
+};
+
 static const DarwinIOProperty darwin_dev_consumer_hid_props[] = {
     {"IOClass", "VMIAConsumerHID", DARWIN_IO_PROPERTY_STRING, sizeof("VMIAConsumerHID") - 1},
     {"IOProviderClass", "IOHIDDevice", DARWIN_IO_PROPERTY_STRING, sizeof("IOHIDDevice") - 1},
     {"LocationID", &cons_location_id, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_location_id)},
+    {"ReportDescriptor", cons_report_descriptor, DARWIN_IO_PROPERTY_DATA, sizeof(cons_report_descriptor)},
     {"PrimaryUsagePage", &cons_usage_page, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage_page)},
     {"PrimaryUsage", &cons_usage, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_usage)},
     {"VendorID", &cons_vendor, DARWIN_IO_PROPERTY_NUMBER, sizeof(cons_vendor)},
@@ -1145,6 +1180,8 @@ static const DarwinIOProperty darwin_dev_consumer_hid_props[] = {
      sizeof(cons_usage_pairs) / sizeof(DarwinIOProperty)},
     {"IOUserClientClass", "IOHIDEventServiceUserClient", DARWIN_IO_PROPERTY_STRING,
      sizeof("IOHIDEventServiceUserClient") - 1},
+    {"IOCFPlugInTypes", cons_plugin_types, DARWIN_IO_PROPERTY_DICT,
+     sizeof(cons_plugin_types) / sizeof(DarwinIOProperty)},
 };
 
 DarwinDevicePropertyTable darwin_device_usb_controller_properties(void) {

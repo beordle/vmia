@@ -553,6 +553,7 @@ static void request_member(int control, const char *worker, int broker, Member *
         DarwinInstanceFrameRequest frame;
         DarwinInstancePointerRequest pointer;
         DarwinInstanceKeyboardRequest keyboard;
+        DarwinInstanceHidEventRequest hid_event;
         DarwinInstanceClipboardSetRequest clipboard_set;
         DarwinInstanceClipboardGetRequest clipboard_get;
         DarwinInstanceResizeRequest resize;
@@ -587,6 +588,13 @@ static void request_member(int control, const char *worker, int broker, Member *
     if (size == sizeof(packet.keyboard) && request.magic == DARWIN_INSTANCE_MAGIC &&
         request.operation == DARWIN_INSTANCE_KEYBOARD && count == 1 && !request.options && !packet.keyboard.reserved) {
         instance_jobs_keyboard(jobs, packet.keyboard.report);
+        close(fds[0]);
+        return;
+    }
+    if (size == sizeof(packet.hid_event) && request.magic == DARWIN_INSTANCE_MAGIC &&
+        request.operation == DARWIN_INSTANCE_HID_EVENT && count == 1 && !request.options && !packet.hid_event.reserved) {
+        instance_jobs_hid_event(jobs, packet.hid_event.kind, packet.hid_event.flags,
+                                packet.hid_event.x, packet.hid_event.y, packet.hid_event.z);
         close(fds[0]);
         return;
     }

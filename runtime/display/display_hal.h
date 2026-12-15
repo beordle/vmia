@@ -44,11 +44,35 @@ enum {
     DISPLAY_EDGE_BOTTOM_RIGHT = 10,
 };
 
+// Trackpad gesture kinds for on_gesture
+enum {
+    DISPLAY_GESTURE_MAGNIFY       = 1, // value = magnification delta
+    DISPLAY_GESTURE_ROTATE        = 2, // value = rotation degrees
+    DISPLAY_GESTURE_SWIPE         = 3, // mask = 1(up)|2(down)|4(left)|8(right), value = progress
+    DISPLAY_GESTURE_SMART_MAGNIFY = 4, // two-finger double tap
+};
+
+// Trackpad event phases (matches IOHIDEventPhaseBits)
+enum {
+    DISPLAY_PHASE_NONE      = 0,
+    DISPLAY_PHASE_BEGAN     = 1,
+    DISPLAY_PHASE_CHANGED   = 2,
+    DISPLAY_PHASE_ENDED     = 4,
+    DISPLAY_PHASE_CANCELLED = 8,
+    DISPLAY_PHASE_MAY_BEGIN = 128,
+};
+
 typedef struct {
     void *ctx;
     void (*on_pointer_motion)(void *ctx, uint32_t win_id, double x, double y, uint32_t time_ms);
     void (*on_pointer_button)(void *ctx, uint32_t win_id, uint32_t linux_button, uint32_t pressed, uint32_t time_ms);
     void (*on_pointer_axis)(void *ctx, uint32_t win_id, uint32_t axis, double value, uint32_t time_ms);
+    void (*on_scroll_precise)(void *ctx, uint32_t win_id, double dx, double dy, uint32_t phase,
+                              uint32_t momentum_phase, int is_precise, uint32_t time_ms);
+    void (*on_gesture)(void *ctx, uint32_t win_id, uint32_t kind, double value, uint32_t mask,
+                       uint32_t phase, uint32_t time_ms);
+    void (*on_consumer_key)(void *ctx, uint32_t win_id, uint16_t usage_page, uint16_t usage,
+                            uint32_t pressed, uint32_t time_ms);
     void (*on_pointer_leave)(void *ctx, uint32_t win_id);
     void (*on_key)(void *ctx, uint32_t win_id, uint32_t linux_keycode, uint32_t pressed,
                    uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t time_ms);

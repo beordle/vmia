@@ -64,6 +64,19 @@ int darwin_instance_keyboard(int control, uint64_t report) {
     return error;
 }
 
+int darwin_instance_hid_event(int control, uint32_t kind, uint32_t flags, int32_t x, int32_t y, int32_t z) {
+    int peer[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, peer)) return errno;
+    const DarwinInstanceHidEventRequest request = {
+        .request = {DARWIN_INSTANCE_MAGIC, DARWIN_INSTANCE_HID_EVENT, 0},
+        .kind = kind, .flags = flags, .x = x, .y = y, .z = z, .reserved = 0,
+    };
+    int error = ipc_send(control, &request, sizeof(request), &peer[1], 1, MSG_DONTWAIT) ? errno : 0;
+    close(peer[1]);
+    close(peer[0]);
+    return error;
+}
+
 static int write_all_fd(int fd, const void *buf, size_t len) {
     const uint8_t *p = buf;
     while (len > 0) {
