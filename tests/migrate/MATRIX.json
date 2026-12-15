@@ -112,9 +112,9 @@
      "issue": "https://github.com/beordle/vmia/blob/main/runtime/refactor/90-known-defects.md",
      "evidence": [{"file": "tests/release/macos_cross.sh", "contains": ["begin 'AArch64 snapshot and restore'"]}]},
     {"from": "wasm-aarch64", "to": "wasm-aarch64", "status": "ci",
-     "en": "suites.yml linux (moon vmia:ci-linux): tests/wasm/run_aarch64.sh", "zh": "suites.yml linux（moon vmia:ci-linux）：tests/wasm/run_aarch64.sh",
-     "evidence": [{"file": ".github/workflows/suites.yml", "job": "linux", "contains": ["moon run vmia:ci-linux"]},
-                  {"file": "moon.yml", "contains": ["'live-wasm-aarch64-node'", "sh tests/wasm/run_aarch64.sh"]},
+     "en": "suites.yml linux, shard 3 (moon vmia:ci-linux-3): tests/wasm/run_aarch64.sh", "zh": "suites.yml linux 第 3 分片（moon vmia:ci-linux-3）：tests/wasm/run_aarch64.sh",
+     "evidence": [{"file": ".github/workflows/suites.yml", "job": "linux", "contains": ["moon run \"vmia:ci-linux-$SHARD\""]},
+                  {"file": "moon.yml", "contains": ["'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']", "sh tests/wasm/run_aarch64.sh"]},
                   {"file": "tests/wasm/run_aarch64.sh", "contains": ["AArch64-on-Wasm live snapshot + restore"]}]},
 
     {"from": "wasm32", "to": "wasm32", "status": "ci",
