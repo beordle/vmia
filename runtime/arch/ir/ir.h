@@ -258,6 +258,9 @@ typedef struct IrGuest {
     // Optional 8-byte-aligned hot GPR offsets kept in callee-saved host registers across chained JIT blocks.
     uint16_t pinned_offsets[4];
     uint8_t pinned_count;
+    // Optional 16-byte-aligned hot V128 offsets kept in host vector registers across chained JIT blocks.
+    uint16_t vpinned_offsets[8];
+    uint8_t vpinned_count;
 } IrGuest;
 
 enum { IR_BLOCK_RANGES = 8 };

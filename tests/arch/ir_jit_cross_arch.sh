@@ -1840,15 +1840,272 @@ static int ms_read(void *ctx, void *dst, size_t len) {
     return 0;
 }
 
+typedef struct {
+    uint64_t pc;
+    uint64_t r[8];
+    _Alignas(16) uint8_t v[10][16];
+    _Alignas(16) uint8_t scratch[64];
+} LoopPinState;
+
+static uint64_t lp_clobber_vregs_fn(void *st_ptr, uint64_t tag, uint64_t b, uint64_t c) {
+    (void)b;
+    (void)c;
+    LoopPinState *s = (LoopPinState *)st_ptr;
+    // Aggressively churn 16 live FP/SIMD values in C to clobber caller-saved XMM0..15 / upper bits of V8..V15!
+    typedef uint64_t v2u64 __attribute__((vector_size(16)));
+    volatile v2u64 tmp[16];
+    for (unsigned k = 0; k < 16; ++k) {
+        v2u64 x = {UINT64_C(0xdeadbeefcafebabe) ^ (k * 0x1111111111111111ULL),
+                   UINT64_C(0x0123456789abcdef) ^ (tag + k * 0x2222222222222222ULL)};
+        tmp[k] = x;
+    }
+    v2u64 acc = tmp[0] ^ tmp[8] ^ tmp[15];
+    (void)acc;
+    uint64_t lo0 = 0, hi7 = 0;
+    memcpy(&lo0, s->v[0], 8);
+    memcpy(&hi7, s->v[7] + 8, 8);
+    hi7 ^= lo0 + tag;
+    memcpy(s->v[7] + 8, &hi7, 8);
+    return lo0 ^ hi7;
+}
+
+static const IrHelper lp_clobber_helper_def = {
+    "lp_clobber_vregs", lp_clobber_vregs_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, 0, 1
+};
+static const IrHelper *const lp_helpers[1] = {&lp_clobber_helper_def};
+
+static const IrGuest lp_guest = {
+    .name = "loop-vpin-torture",
+    .state_size = sizeof(LoopPinState),
+    .pc_offset = (uint32_t)offsetof(LoopPinState, pc),
+    .scratch_offset = (uint32_t)offsetof(LoopPinState, scratch),
+    .scratch_size = 64,
+    .helpers = lp_helpers,
+    .helper_count = 1,
+    .pinned_offsets = {
+        (uint16_t)offsetof(LoopPinState, r[0]),
+        (uint16_t)offsetof(LoopPinState, r[1]),
+        (uint16_t)offsetof(LoopPinState, r[2]),
+        (uint16_t)offsetof(LoopPinState, r[3]),
+    },
+    .pinned_count = 4,
+    .vpinned_offsets = {
+        (uint16_t)offsetof(LoopPinState, v[0]),
+        (uint16_t)offsetof(LoopPinState, v[1]),
+        (uint16_t)offsetof(LoopPinState, v[2]),
+        (uint16_t)offsetof(LoopPinState, v[3]),
+        (uint16_t)offsetof(LoopPinState, v[4]),
+        (uint16_t)offsetof(LoopPinState, v[5]),
+        (uint16_t)offsetof(LoopPinState, v[6]),
+        (uint16_t)offsetof(LoopPinState, v[7]),
+    },
+    .vpinned_count = 8,
+};
+
+static size_t lp_read_code(void *ctx, uint64_t pc, uint8_t *buf, size_t max) {
+    GuestImage *img = (GuestImage *)ctx;
+    if (pc >= img->size) return 0;
+    size_t avail = img->size - (size_t)pc;
+    if (avail > max) avail = max;
+    memcpy(buf, img->mem + pc, avail);
+    return avail;
+}
+
+static int lp_writable(void *ctx, uint64_t pc, size_t len) {
+    (void)ctx;
+    (void)len;
+    return pc >= 0x5000u; // 0x1000..0x4fff RX (!writable); 0x5000+ RWX (SMC!)
+}
+
+static int lp_lift(void *ctx, IrBlock *b, uint64_t pc) {
+    GuestImage *img = (GuestImage *)ctx;
+    ir_block_reset(b, pc);
+    b->ranges[0].pc = pc;
+    b->ranges[0].len = 4;
+    b->nranges = 1;
+    b->len = 4;
+    if (pc == 0x1000u) {
+        ir_begin_insn(b, pc);
+        IrValue r0 = ir_bin(b, IR_ADD, ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, r[0])), ir_const(b, IR_I64, 1));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, r[0]), r0);
+        IrValue v0 = ir_vec(b, IR_VADD, 2, ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[0])),
+                            ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[1])));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[0]), v0);
+        IrValue v4 = ir_bin(b, IR_XOR, ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[4])),
+                            ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[7])));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[4]), v4);
+        // Low-64 & high-64 scalar reads of pinned vector slots:
+        IrValue lo0 = ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, v[0]));
+        IrValue hi4 = ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, v[4]) + 8u);
+        IrValue r1 = ir_bin(b, IR_XOR, ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, r[1])),
+                            ir_bin(b, IR_ADD, lo0, hi4));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, r[1]), r1);
+        // Unaligned cross-lane 8-byte partial write into v[2]+4 AND low-32 write into v[6] preserving upper 96 bits:
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[2]) + 4u, r1);
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[6]), ir_conv(b, IR_TRUNC, IR_I32, r0));
+        IrValue cond = ir_cmp(b, IR_LTU, r0, ir_const(b, IR_I64, 35));
+        ir_term_branch(b, cond, 0x1000u, 0x2000u);
+    } else if (pc == 0x2000u) {
+        ir_begin_insn(b, pc);
+        IrValue cr = ir_call(b, &lp_clobber_helper_def, IR_I64,
+                             ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, r[0])),
+                             ir_const(b, IR_I64, 0), ir_const(b, IR_I64, 0));
+        IrValue hi6 = ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, v[6]) + 8u);
+        IrValue v7 = ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[7]));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[8]), v7);
+        ir_put(b, (uint32_t)offsetof(LoopPinState, r[2]), ir_bin(b, IR_XOR, cr, hi6));
+        ir_term_syscall(b, 0x3000u);
+    } else if (pc == 0x4000u) {
+        // Self-looping block with cold IR_PUT on pinned v[5] and mid-block faulting IR_LOAD on iter 5:
+        ir_begin_insn(b, 0x4000u);
+        IrValue r0 = ir_bin(b, IR_ADD, ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, r[0])), ir_const(b, IR_I64, 1));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, r[0]), r0);
+        IrValue v3 = ir_vec(b, IR_VADD, 2, ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[3])),
+                            ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[1])));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[3]), v3);
+        IrValue cold_v5 = ir_bin(b, IR_XOR, v3, ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[0])));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[5]), cold_v5);
+
+        ir_begin_insn(b, 0x4004u);
+        IrValue is5 = ir_cmp(b, IR_EQ, r0, ir_const(b, IR_I64, 5));
+        IrValue addr = ir_select(b, is5, ir_const(b, IR_I64, 0xdead0000ULL), ir_const(b, IR_I64, 0x100ULL));
+        IrValue ld = ir_load(b, IR_I64, addr, 0);
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[5]), ir_vec(b, IR_VSPLAT, 3, ld, IR_NONE));
+        ir_term_jump(b, 0x4000u);
+    } else if (pc == 0x5000u) {
+        // Self-modifying self-loop at writable 0x5000:
+        ir_begin_insn(b, 0x5000u);
+        if (img->mem[0x5000u] == 0x01u) {
+            IrValue r0 = ir_bin(b, IR_ADD, ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, r[0])), ir_const(b, IR_I64, 1));
+            ir_put(b, (uint32_t)offsetof(LoopPinState, r[0]), r0);
+            IrValue is3 = ir_cmp(b, IR_EQ, r0, ir_const(b, IR_I64, 3));
+            IrValue nb = ir_select(b, is3, ir_const(b, IR_I8, 0x02u), ir_const(b, IR_I8, 0x01u));
+            ir_store(b, ir_const(b, IR_I64, 0x5000u), nb, 0);
+            ir_term_jump(b, 0x5000u);
+        } else {
+            ir_put(b, (uint32_t)offsetof(LoopPinState, r[3]), ir_const(b, IR_I64, 0x77777777ULL));
+            ir_term_syscall(b, 0x5004u);
+        }
+    } else {
+        return -1;
+    }
+    ir_optimize(b);
+    return 0;
+}
+
+static void lp_init_state(LoopPinState *s, uint64_t start_pc) {
+    memset(s, 0, sizeof(*s));
+    s->pc = start_pc;
+    for (unsigned i = 0; i < 8; ++i) s->r[i] = (i == 0) ? 0 : (UINT64_C(0x1020304050607080) + i * 0x1111ULL);
+    for (unsigned k = 0; k < 10; ++k) {
+        for (unsigned j = 0; j < 16; ++j) s->v[k][j] = (uint8_t)(k * 17u + j * 13u + 5u);
+    }
+}
+
+static int test_self_loop_and_vpins(void) {
+    GuestImage img;
+    memset(&img, 0, sizeof(img));
+    img.size = 65536;
+    img.mem = (uint8_t *)calloc(1, img.size);
+    if (!img.mem) return -1;
+    uint64_t mval = UINT64_C(0xfeedface12345678);
+    memcpy(img.mem + 0x100u, &mval, 8);
+    img.mem[0x5000u] = 0x01u;
+
+    uint8_t *arena = alloc_exec(262144);
+    if (!arena) { free(img.mem); return -2; }
+    IrJitExecOps eops = {.ctx = NULL, .begin_write = host_begin_write, .end_write = host_end_write};
+    _Atomic uint64_t gen = 1;
+    IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = mem_read, .write = mem_write};
+    IrCacheHost host = {.ctx = &img, .guest = &lp_guest, .read_code = lp_read_code, .lift = lp_lift,
+                        .generation = &gen, .writable = lp_writable, .owner = 77};
+    IrJit jit;
+    if (ir_jit_init(&jit, host_ir_emit, arena, 262144, &eops, 10) != 0) { munmap(arena, 262144); free(img.mem); return -3; }
+    ir_jit_enable_fast(&jit, NULL, NULL);
+
+    // Compute ground-truth reference via IrInterp for 0x1000 -> 0x2000:
+    LoopPinState ref_st, jit_st;
+    lp_init_state(&ref_st, 0x1000u);
+    jit_st = ref_st;
+    IrInterp inp; ir_interp_init(&inp);
+    IrBlock rb; ir_block_init(&rb, &lp_guest);
+    for (;;) {
+        if (lp_lift(&img, &rb, ref_st.pc) != 0) return -4;
+        IrExit rex = {0};
+        if (ir_interp_run(&inp, &rb, &ref_st, &mem, &rex) != 0) return -5;
+        if (rex.kind == IR_EXIT_SYSCALL) break;
+    }
+
+    // Pass 1: verify exact budget=0 (max_blocks=1) and budget=6 (max_blocks=7) accounting on native self-loop:
+    IrExit jex = {0};
+    uint64_t ran = 0;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 1, &ran, &jex) != 0 || ran != 1 || jit_st.r[0] != 1) return -6;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 7, &ran, &jex) != 0 || ran != 7 || jit_st.r[0] != 8) return -7;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 1, &ran, &jex) != 0 || ran != 1 || jit_st.r[0] != 9) return -8;
+    while (jex.kind != IR_EXIT_SYSCALL) {
+        if (ir_jit_run(&jit, &host, &jit_st, &mem, 64, &ran, &jex) != 0) return -9;
+    }
+    if (memcmp(&ref_st, &jit_st, sizeof(LoopPinState)) != 0) return -10;
+
+    // Pass 2: with BOTH 0x1000 and 0x2000 already in chain[], one ir_jit_run(max_blocks=100) must execute
+    // all 35 self-loop iterations AND chain directly into 0x2000 in a single JIT entry (exact ran == 36)!
+    lp_init_state(&jit_st, 0x1000u);
+    jex = (IrExit){0}; ran = 0;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 100, &ran, &jex) != 0 ||
+        jex.kind != IR_EXIT_SYSCALL || ran != 36 ||
+        memcmp(&ref_st, &jit_st, sizeof(LoopPinState)) != 0) {
+        fprintf(stderr, "Pass 2 direct chain from self-loop failed: kind=%u ran=%llu\n",
+                jex.kind, (unsigned long long)ran);
+        return -11;
+    }
+
+    // Part B: Mid-loop IR_LOAD fault + cold IR_PUT recovery on pinned v[5] + exact blocks_ran on fault!
+    lp_init_state(&ref_st, 0x4000u);
+    jit_st = ref_st;
+    IrExit ref_fex = {0};
+    for (;;) {
+        if (lp_lift(&img, &rb, ref_st.pc) != 0) return -12;
+        if (ir_interp_run(&inp, &rb, &ref_st, &mem, &ref_fex) != 0) return -13;
+        if (ref_fex.kind == IR_EXIT_FAULT) break;
+    }
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 1, &ran, &jex) != 0 || ran != 1 || jit_st.r[0] != 1) return -14;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 32, &ran, &jex) != 0 ||
+        jex.kind != IR_EXIT_FAULT || jex.info != 0xdead0000ULL || jex.pc != 0x4004u ||
+        ran != 4 || memcmp(&ref_st, &jit_st, sizeof(LoopPinState)) != 0) {
+        fprintf(stderr, "Part B mid-loop fault mismatch: kind=%u ran=%llu pc=0x%llx info=0x%llx\n",
+                jex.kind, (unsigned long long)ran, (unsigned long long)jex.pc, (unsigned long long)jex.info);
+        return -15;
+    }
+
+    // Part C: Writable self-modifying self-loop (SMC at 0x5000 must NOT latch stale native code!):
+    lp_init_state(&jit_st, 0x5000u);
+    jex = (IrExit){0}; ran = 0;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 32, &ran, &jex) != 0 ||
+        jex.kind != IR_EXIT_SYSCALL || ran != 4 || jit_st.r[0] != 3 || jit_st.r[3] != 0x77777777ULL) {
+        fprintf(stderr, "Part C writable SMC self-loop failed: kind=%u ran=%llu r0=%llu r3=0x%llx\n",
+                jex.kind, (unsigned long long)ran, (unsigned long long)jit_st.r[0], (unsigned long long)jit_st.r[3]);
+        return -16;
+    }
+
+    ir_block_destroy(&rb);
+    ir_interp_destroy(&inp);
+    ir_jit_destroy(&jit);
+    munmap(arena, 262144);
+    free(img.mem);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) return 2;
     const char *elf_o0 = argv[1];
     const char *elf_o2 = argv[2];
     const char *label = argv[3];
 
-    // 1. SMC + Exact IR_EXIT_FAULT parity
+    // 1. SMC + Exact IR_EXIT_FAULT parity + Native Self-Loop Latch & 8-slot VPin torture
     int smc_rc = test_smc_and_fault();
     if (smc_rc != 0) { fprintf(stderr, "%s: SMC/fault test failed (%d)\n", label, smc_rc); return 1; }
+    int lp_rc = test_self_loop_and_vpins();
+    if (lp_rc != 0) { fprintf(stderr, "%s: self-loop/vpin torture failed (%d)\n", label, lp_rc); return 1; }
 
     // 2. Lockstep per-block differential oracle on BOTH -O0 and -O2 ELFs!
     uint64_t b0 = 0, b2 = 0;

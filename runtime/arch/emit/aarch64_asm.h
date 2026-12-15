@@ -619,6 +619,15 @@ static inline void a64_ldp_post(A64Buf *b, unsigned rt, unsigned rt2, unsigned r
     a64_pair64(b, 0xa8c00000u, rt, rt2, rn, byte_offset);
 }
 
+// 64-bit SIMD/FP D-register pair load/store (AAPCS64 d8..d15 callee-saved save/restore).
+static inline void a64_stp_d(A64Buf *b, unsigned vt, unsigned vt2, unsigned rn, int32_t byte_offset) {
+    a64_pair64(b, 0x6d000000u, vt, vt2, rn, byte_offset);
+}
+
+static inline void a64_ldp_d(A64Buf *b, unsigned vt, unsigned vt2, unsigned rn, int32_t byte_offset) {
+    a64_pair64(b, 0x6d400000u, vt, vt2, rn, byte_offset);
+}
+
 // ---- Scalar Floating-Point (IEEE-754: is64=0 -> f32/S, is64=1 -> f64/D) ---------------------
 
 static inline void a64_ldr_fp_uimm(A64Buf *b, int is64, unsigned rt, unsigned rn, uint32_t byte_offset) {

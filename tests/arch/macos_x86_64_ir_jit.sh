@@ -1412,6 +1412,89 @@ EOF
 "$zig" cc -target x86_64-linux-musl -O2 -mavx2 -mfma -maes -mpclmul -msse4.2 -fno-sanitize=undefined -fPIE -static-pie \
     "$out/fma_crypto_media.c" -o "$out/root/fma_crypto_media.elf"
 
+cat >"$out/pure_compute.c" <<'EOF'
+#include <immintrin.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+__attribute__((noinline)) static uint64_t bench_scalar_crc(uint32_t iters) {
+    uint64_t a = UINT64_C(0x123456789abcdef1);
+    uint64_t b = UINT64_C(0xfedcba9876543210);
+    uint64_t crc = UINT64_C(0xffffffff);
+    for (uint32_t i = 0; i < iters; ++i) {
+        crc = _mm_crc32_u64(crc, a ^ (uint64_t)i);
+        uint64_t t = a + b;
+        a = b ^ (crc & 0xffffu);
+        b = t + UINT64_C(0x9e3779b97f4a7c15);
+    }
+    return a ^ b ^ crc;
+}
+
+__attribute__((noinline)) static uint64_t bench_fma256(uint32_t iters) {
+    __m256 fa = _mm256_set_ps(1.125f, -2.25f, 3.375f, -0.5f, 0.75f, 4.5f, -1.75f, 2.5f);
+    __m256 fb = _mm256_set_ps(0.5f,   -0.25f, 0.375f, 0.625f, -0.5f, 0.25f, -0.375f, 0.5f);
+    __m256 fc = _mm256_set_ps(0.25f,   1.5f, -2.0f,   0.125f, 3.0f, -1.25f, 0.5f, -0.75f);
+    __m256 scale = _mm256_set1_ps(0.5f);
+    for (uint32_t i = 0; i < iters; ++i) {
+        fa = _mm256_fmadd_ps(fa, fb, fc);
+        fc = _mm256_fmsub_ps(fa, scale, fb);
+        fa = _mm256_fnmadd_ps(fc, scale, fa);
+        fc = _mm256_fmaddsub_ps(fa, scale, fb);
+    }
+    _Alignas(32) uint64_t out[4];
+    _mm256_store_si256((__m256i *)out, _mm256_castps_si256(_mm256_xor_ps(fa, fc)));
+    return out[0] ^ out[1] ^ out[2] ^ out[3];
+}
+
+__attribute__((noinline)) static uint64_t bench_aes_clmul(uint32_t iters) {
+    _Alignas(16) static const uint8_t rk1[16] = {0xa0,0xfa,0xfe,0x17,0x88,0x54,0x2c,0xb1,0x23,0xa3,0x39,0x39,0x2a,0x6c,0x76,0x05};
+    _Alignas(16) static const uint8_t rk2[16] = {0xf2,0xc2,0x95,0xf2,0x7a,0x96,0xb9,0x43,0x59,0x35,0x80,0x7a,0x73,0x59,0xf6,0x7f};
+    __m128i s = _mm_set_epi64x((long long)UINT64_C(0x0011223344556677), (long long)UINT64_C(0x8899aabbccddeeff));
+    __m128i k1 = _mm_load_si128((const __m128i *)rk1);
+    __m128i k2 = _mm_load_si128((const __m128i *)rk2);
+    __m128i dk1 = _mm_aesimc_si128(k1);
+    for (uint32_t i = 0; i < iters; ++i) {
+        s = _mm_aesenc_si128(s, k1);
+        s = _mm_aesenclast_si128(s, k2);
+        s = _mm_aesdec_si128(s, dk1);
+        s = _mm_xor_si128(s, _mm_clmulepi64_si128(s, k1, 0x01));
+    }
+    _Alignas(16) uint64_t out[2];
+    _mm_store_si128((__m128i *)out, s);
+    return out[0] ^ out[1];
+}
+
+int main(void) {
+    // Warm up JIT / Rosetta translation & direct block-chaining tables before timing pure compute:
+    volatile uint64_t warm = bench_scalar_crc(2048) ^ bench_fma256(2048) ^ bench_aes_clmul(2048);
+    (void)warm;
+
+    uint64_t t0 = now_ns();
+    uint64_t h1 = bench_scalar_crc(5000000u);
+    uint64_t t1 = now_ns();
+    uint64_t h2 = bench_fma256(1000000u);
+    uint64_t t2 = now_ns();
+    uint64_t h3 = bench_aes_clmul(2000000u);
+    uint64_t t3 = now_ns();
+
+    printf("PURE_COMPUTE_OK hash=%016llx scalar_ms=%.2f fma_ms=%.2f aes_ms=%.2f\n",
+           (unsigned long long)(h1 ^ h2 ^ h3),
+           (double)(t1 - t0) / 1e6,
+           (double)(t2 - t1) / 1e6,
+           (double)(t3 - t2) / 1e6);
+    return 0;
+}
+EOF
+"$zig" cc -target x86_64-linux-musl -O2 -mavx2 -mfma -maes -mpclmul -msse4.2 -fno-sanitize=undefined -fPIE -static-pie \
+    "$out/pure_compute.c" -o "$out/root/pure_compute.elf"
+
 python3 - "$vmia_arm64" "$vmia_rosetta" "$out/root" "$out" <<'PY'
 import glob, os, re, subprocess, sys, time
 
@@ -1510,6 +1593,13 @@ assert rc_fmc == 0 and "FMA_CRYPTO_MEDIA_OK " in out_fmc, f"fma_crypto_media col
 rc_fmw, out_fmw, t_fmw = run("VMIA arm64 FMA+AES+Media (warm)", [vmia_arm64, "run", "--root", root, "/fma_crypto_media.elf"])
 assert rc_fmw == 0 and out_fmw == out_fmc, f"fma_crypto_media warm rc={rc_fmw} out={out_fmw!r}"
 
+rc_pcc, out_pcc, t_pcc = run("VMIA arm64 PureCompute (cold)", [vmia_arm64, "run", "--root", root, "/pure_compute.elf"])
+assert rc_pcc == 0 and "PURE_COMPUTE_OK " in out_pcc, f"pure_compute cold rc={rc_pcc} out={out_pcc!r}"
+rc_pcw, out_pcw, t_pcw = run("VMIA arm64 PureCompute (warm)", [vmia_arm64, "run", "--root", root, "/pure_compute.elf"])
+assert rc_pcw == 0 and "PURE_COMPUTE_OK " in out_pcw, f"pure_compute warm rc={rc_pcw} out={out_pcw!r}"
+m_pcj = re.search(r"hash=([0-9a-f]+) scalar_ms=([0-9.]+) fma_ms=([0-9.]+) aes_ms=([0-9.]+)", out_pcw)
+assert m_pcj is not None, f"bad pure_compute out={out_pcw!r}"
+
 if vmia_rosetta:
     rc_r, out_r, t_r = run("VMIA Rosetta 2 (x86_64)", [vmia_rosetta, "run", "--root", root, "/bench.elf"])
     assert rc_r == 42, f"rosetta rc={rc_r}"
@@ -1521,6 +1611,18 @@ if vmia_rosetta:
     rc_fmr, out_fmr, t_fmr = run("VMIA Rosetta 2 FMA+AES+Media", [vmia_rosetta, "run", "--root", root, "/fma_crypto_media.elf"])
     assert rc_fmr == 0 and out_fmr == out_fmc, f"fma_crypto_media rosetta mismatch: {out_fmc!r} != {out_fmr!r}"
     print(f"  Parity (FMA+AES+Media): EXACT MATCH | Cold {t_fmc:.1f}ms / Warm {t_fmw:.1f}ms vs Rosetta2 {t_fmr:.1f}ms ({t_fmw / t_fmr:.2f}x)")
+    rc_pcr, out_pcr, t_pcr = run("VMIA Rosetta 2 PureCompute", [vmia_rosetta, "run", "--root", root, "/pure_compute.elf"])
+    assert rc_pcr == 0 and "PURE_COMPUTE_OK " in out_pcr, f"pure_compute rosetta rc={rc_pcr} out={out_pcr!r}"
+    m_pcr = re.search(r"hash=([0-9a-f]+) scalar_ms=([0-9.]+) fma_ms=([0-9.]+) aes_ms=([0-9.]+)", out_pcr)
+    assert m_pcr is not None and m_pcr.group(1) == m_pcj.group(1), f"pure_compute hash mismatch: {out_pcw!r} != {out_pcr!r}"
+    js, jf, ja = float(m_pcj.group(2)), float(m_pcj.group(3)), float(m_pcj.group(4))
+    rs, rf, ra = float(m_pcr.group(2)), float(m_pcr.group(3)), float(m_pcr.group(4))
+    j_tot, r_tot = js + jf + ja, rs + rf + ra
+    print(f"  Pure-Compute Kernel Head-to-Head (in-guest CLOCK_MONOTONIC, 0ms spawn floor, hash={m_pcj.group(1)}):")
+    print(f"    scalar_crc ( 5M iters): IR-JIT {js:6.2f}ms ({5.0/(js/1000.0):6.1f} Miter/s) vs Rosetta2 {rs:6.2f}ms ({5.0/(rs/1000.0):6.1f} Miter/s) -> {js/max(rs,0.01):.2f}x")
+    print(f"    fma256     (64 MFLOPs): IR-JIT {jf:6.2f}ms ({0.064/(jf/1000.0):6.2f} GFLOPS ) vs Rosetta2 {rf:6.2f}ms ({0.064/(rf/1000.0):6.2f} GFLOPS ) -> {jf/max(rf,0.01):.2f}x")
+    print(f"    aes_clmul  (32 MB    ): IR-JIT {ja:6.2f}ms ({32.0/(ja/1000.0):6.1f} MB/s   ) vs Rosetta2 {ra:6.2f}ms ({32.0/(ra/1000.0):6.1f} MB/s   ) -> {ja/max(ra,0.01):.2f}x")
+    print(f"    TOTAL PURE KERNEL TIME: IR-JIT {j_tot:6.2f}ms vs Rosetta2 {r_tot:6.2f}ms ({j_tot/max(r_tot,0.01):.2f}x)")
 PY
 
 printf 'MACOS_X86_64_IR_JIT_OK\n'

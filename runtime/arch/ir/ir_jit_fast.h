@@ -7,7 +7,7 @@
 //   3. Bounded multi-block execution budget (1 for single-step lockstep, N for ir_jit_run)
 //
 // Both emit_aarch64.c and emit_x86_64.c pad their outer 5-argument JIT prologue to
-// IR_JIT_BODY_OFFSET (64 bytes), so every compiled block's inner chaining entry is at
+// IR_JIT_BODY_OFFSET (128 bytes), so every compiled block's inner chaining entry is at
 // `(uintptr_t)fn + IR_JIT_BODY_OFFSET` with zero extra metadata or XOM code reads.
 
 #include "arch/window.h"
@@ -20,7 +20,7 @@
 #include <string.h>
 
 enum {
-    IR_JIT_BODY_OFFSET = 64,
+    IR_JIT_BODY_OFFSET = 128,
     IR_JIT_TLB_BITS = 8,
     IR_JIT_TLB_SIZE = 1u << IR_JIT_TLB_BITS,       // 256 entries
     IR_JIT_CHAIN_BITS = 10,
