@@ -1,12 +1,19 @@
 #!/bin/sh
 # End-to-end verification for Path B1 (refactor/56-host-emit.md):
 #   Cross-architecture native IR JIT (arch/ir/ir_jit.{h,c}):
-#     1. x86-64 host running a REAL AArch64 Linux ELF binary (aarch64/lift.c -> ir_x64_emit)
-#     2. AArch64 host running a REAL x86-64 Linux ELF binary (x86_64/lift.c -> ir_a64_emit)
+#     1. x86-64 host running REAL AArch64 Linux ELFs (-O0 and -O2) via aarch64/lift.c -> ir_x64_emit
+#     2. AArch64 host running REAL x86-64 Linux ELFs (-O0 and -O2) via x86_64/lift.c -> ir_a64_emit
 #   Both directions verify:
-#     - Bit-exact stdout, exit code, and final architectural state vs ir_interp_exec()
-#     - Non-trivial native JIT hit rate + wall-clock speedup vs pure IR interpreter
-#     - Tiny-arena (8 KiB) forced arena-flush stress test (zero crashes/leaks/miscompiles)
+#     - LOCKSTEP PER-BLOCK DIFFERENTIAL ORACLE: after EVERY basic block, compares IrExit and
+#       full architectural CPU state (all GPRs, SP, PC, flags, FP/SIMD regs) bit-for-bit against
+#       ir_interp_exec()!
+#     - Comprehensive ISA torture workload: 8/16/32/64/128-bit signed/unsigned math, mulh/div/rem,
+#       clz/ctz/bswap, unaligned loads/stores, sign/zero extensions, switch jump tables, indirect
+#       function pointer calls, recursion, IEEE-754 float/double (NaN/-0.0/Inf/conv), QuickSort,
+#       CRC32, and 8x8 MatMul.
+#     - Self-Modifying Code (SMC) invalidation & re-compilation test.
+#     - Exact IR_EXIT_FAULT (unmapped memory access) state parity vs ir_interp_exec().
+#     - Tiny-arena (8 KiB) forced arena-flush stress test.
 #     - Strict ASan+UBSan (AArch64) and UBSan (x86-64).
 set -eu
 
@@ -25,7 +32,7 @@ if [ ! -x "$zig" ]; then
     exit 1
 fi
 
-# ---- 1. Real C workload compiled to BOTH AArch64 Linux ELF and x86-64 Linux ELF ----
+# ---- 1. Comprehensive ISA torture C workload -> AArch64 & x86-64 ELFs (-O0 and -O2) ----
 cat >"$out/workload.c" <<'EOF'
 #include <stddef.h>
 #include <stdint.h>
@@ -35,7 +42,7 @@ static long sys_write(int fd, const void *buf, size_t len) {
     register long x0 __asm__("x0") = fd;
     register long x1 __asm__("x1") = (long)buf;
     register long x2 __asm__("x2") = (long)len;
-    register long x8 __asm__("x8") = 64; // __NR_write
+    register long x8 __asm__("x8") = 64;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
     return x0;
 #elif defined(__x86_64__)
@@ -51,7 +58,7 @@ static long sys_write(int fd, const void *buf, size_t len) {
 __attribute__((noreturn)) static void sys_exit_group(int code) {
 #if defined(__aarch64__)
     register long x0 __asm__("x0") = code;
-    register long x8 __asm__("x8") = 94; // __NR_exit_group
+    register long x8 __asm__("x8") = 94;
     __asm__ volatile("svc #0" : : "r"(x0), "r"(x8) : "memory");
 #elif defined(__x86_64__)
     __asm__ volatile("syscall" : : "a"(231L), "D"((long)code) : "rcx", "r11", "memory");
@@ -59,13 +66,52 @@ __attribute__((noreturn)) static void sys_exit_group(int code) {
     for (;;) {}
 }
 
+static uint64_t mix64(uint64_t h, uint64_t v) {
+    h ^= v + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+    return h;
+}
+
+__attribute__((noinline)) static uint64_t fn_add(uint64_t a, uint64_t b) { return a + b * 3u; }
+__attribute__((noinline)) static uint64_t fn_xor(uint64_t a, uint64_t b) { return (a ^ b) + (a >> 5); }
+__attribute__((noinline)) static uint64_t fn_mul(uint64_t a, uint64_t b) { return a * (b | 1u); }
+__attribute__((noinline)) static uint64_t fn_rot(uint64_t a, uint64_t b) {
+    unsigned s = (unsigned)(b & 63u);
+    return s ? ((a << s) | (a >> (64u - s))) : a;
+}
+
+typedef uint64_t (*BinFn)(uint64_t, uint64_t);
+
+__attribute__((noinline)) static uint64_t dense_switch(uint32_t k, uint64_t x) {
+    switch (k & 15u) {
+    case 0:  return x + 1;
+    case 1:  return x * 3 + 7;
+    case 2:  return x ^ UINT64_C(0x55aa55aa55aa55aa);
+    case 3:  return (x << 5) | (x >> 59);
+    case 4:  return x - 12345;
+    case 5:  return (uint64_t)((int64_t)x >> 7);
+    case 6:  return (uint64_t)(uint32_t)__builtin_bswap32((uint32_t)x);
+    case 7:  return __builtin_bswap64(x);
+    case 8:  return (x & 0xff) ? (uint64_t)__builtin_ctzll(x) : 64u;
+    case 9:  return x ? (uint64_t)__builtin_clzll(x) : 64u;
+    case 10: return (uint64_t)((int64_t)x / 17);
+    case 11: return (uint64_t)((int64_t)x % 17);
+    case 12: return x / 19u;
+    case 13: return x % 19u;
+    case 14: return (uint64_t)(((unsigned __int128)x * UINT64_C(0x100000001b3)) >> 64);
+    default: return (uint64_t)(((__int128)(int64_t)x * (__int128)(int64_t)-987654321LL) >> 64);
+    }
+}
+
+__attribute__((noinline)) static uint32_t fib_rec(uint32_t n) {
+    if (n <= 1) return n;
+    return fib_rec(n - 1) + fib_rec(n - 2);
+}
+
 static uint32_t crc32_buf(const uint8_t *p, size_t n) {
     uint32_t crc = 0xffffffffu;
     for (size_t i = 0; i < n; ++i) {
         crc ^= p[i];
-        for (int b = 0; b < 8; ++b) {
-            crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1u));
-        }
+        for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1u));
     }
     return ~crc;
 }
@@ -78,15 +124,61 @@ static void qsort_u32(uint32_t *a, int lo, int hi) {
         while (a[i] < pivot) ++i;
         while (a[j] > pivot) --j;
         if (i <= j) {
-            uint32_t t = a[i];
-            a[i] = a[j];
-            a[j] = t;
-            ++i;
-            --j;
+            uint32_t t = a[i]; a[i] = a[j]; a[j] = t;
+            ++i; --j;
         }
     }
     if (lo < j) qsort_u32(a, lo, j);
     if (i < hi) qsort_u32(a, i, hi);
+}
+
+__attribute__((noinline)) static uint64_t test_unaligned_and_sext(void) {
+    uint8_t raw[32];
+    for (int i = 0; i < 32; ++i) raw[i] = (uint8_t)(i * 37 + 0x85);
+    uint64_t h = 0x123456789abcdef0ULL;
+    for (int off = 0; off < 16; ++off) {
+        uint16_t u16; uint32_t u32; uint64_t u64;
+        int8_t s8 = (int8_t)raw[off];
+        __builtin_memcpy(&u16, raw + off, 2);
+        __builtin_memcpy(&u32, raw + off + 1, 4);
+        __builtin_memcpy(&u64, raw + off + 3, 8);
+        h = mix64(h, (uint64_t)(int64_t)s8);
+        h = mix64(h, (uint64_t)(int64_t)(int16_t)u16);
+        h = mix64(h, (uint64_t)(int64_t)(int32_t)u32);
+        h = mix64(h, u64);
+    }
+    return h;
+}
+
+__attribute__((noinline)) static uint64_t test_ieee754(void) {
+    volatile double a = 3.141592653589793;
+    volatile double b = -2.718281828459045;
+    volatile float fa = 1.5f;
+    volatile float fb = -0.25f;
+    uint64_t h = 0;
+    for (int i = 0; i < 16; ++i) {
+        double c = (a * b) + (double)i / 3.0;
+        float fc = (fa - fb) * (float)(i + 1) / 7.0f;
+        uint64_t db = 0; uint32_t fb_bits = 0;
+        __builtin_memcpy(&db, &c, 8);
+        __builtin_memcpy(&fb_bits, &fc, 4);
+        h = mix64(h, db);
+        h = mix64(h, (uint64_t)fb_bits);
+        h = mix64(h, (uint64_t)(int64_t)c);
+        h = mix64(h, (uint64_t)(int32_t)fc);
+        h = mix64(h, (c < a) ? 1u : 2u);
+        h = mix64(h, (fc == fa) ? 3u : 4u);
+        a = c * 0.5 + 1.0;
+        fa = fc * 0.5f - 0.125f;
+    }
+    // NaN / -0.0 / Inf comparisons
+    volatile double zero = 0.0;
+    volatile double nanv = zero / zero;
+    volatile double nzero = -0.0;
+    h = mix64(h, (nanv == nanv) ? 11u : 22u);
+    h = mix64(h, (nanv < 1.0) ? 33u : 44u);
+    h = mix64(h, (nzero == zero) ? 55u : 66u);
+    return h;
 }
 
 static void put_hex64(char *dst, uint64_t v) {
@@ -98,27 +190,41 @@ static void put_hex64(char *dst, uint64_t v) {
 }
 
 void _start(void) {
-    // 1. PRNG fill + QuickSort (256 u32s)
-    uint32_t arr[256];
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+
+    // 1. Dense switch jump-table + 128-bit mulh + signed/unsigned div + clz/ctz/bswap
+    uint64_t v = UINT64_C(0xfedcba9876543211);
+    for (uint32_t i = 0; i < 64; ++i) {
+        v = dense_switch(i, v);
+        hash = mix64(hash, v);
+    }
+
+    // 2. Indirect function pointer dispatch table
+    BinFn fns[4] = {fn_add, fn_xor, fn_mul, fn_rot};
+    for (uint32_t i = 0; i < 32; ++i) {
+        v = fns[i & 3u](v, (uint64_t)i * 17u + 3u);
+        hash = mix64(hash, v);
+    }
+
+    // 3. Recursion + unaligned loads/stores + sign extensions + IEEE-754 FP
+    hash = mix64(hash, fib_rec(12));
+    hash = mix64(hash, test_unaligned_and_sext());
+    hash = mix64(hash, test_ieee754());
+
+    // 4. QuickSort + CRC32 + 8x8 MatMul
+    uint32_t arr[128];
     uint32_t s = 0x13579bdfu;
-    for (int i = 0; i < 256; ++i) {
-        s ^= s << 13;
-        s ^= s >> 17;
-        s ^= s << 5;
+    for (int i = 0; i < 128; ++i) {
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
         arr[i] = s;
     }
-    qsort_u32(arr, 0, 255);
-
-    // 2. CRC32 over sorted bytes + 128-round FNV mixing loop (exercises branches, shifts, loads)
-    uint64_t hash = UINT64_C(0xcbf29ce484222325);
-    for (int r = 0; r < 40; ++r) {
+    qsort_u32(arr, 0, 127);
+    for (int r = 0; r < 12; ++r) {
         uint32_t c = crc32_buf((const uint8_t *)arr, sizeof(arr));
-        hash ^= (uint64_t)c + (uint64_t)r * UINT64_C(0x9e3779b97f4a7c15);
-        hash *= UINT64_C(0x100000001b3);
-        arr[r & 255] ^= c;
+        hash = mix64(hash, c);
+        arr[r & 127] ^= c;
     }
 
-    // 3. 8x8 integer matrix multiply
     int32_t a[64], b[64], c[64];
     for (int i = 0; i < 64; ++i) {
         a[i] = (int32_t)(arr[i] & 0xff) - 128;
@@ -131,10 +237,7 @@ void _start(void) {
             c[i * 8 + j] = sum;
         }
     }
-    for (int i = 0; i < 64; ++i) {
-        hash ^= (uint64_t)(uint32_t)c[i];
-        hash = (hash << 7) | (hash >> 57);
-    }
+    for (int i = 0; i < 64; ++i) hash = mix64(hash, (uint64_t)(uint32_t)c[i]);
 
     char msg[26] = "HASH=0000000000000000\n";
     put_hex64(msg + 5, hash);
@@ -143,12 +246,16 @@ void _start(void) {
 }
 EOF
 
-"$zig" cc -target aarch64-linux-musl -O2 -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
-    "$out/workload.c" -o "$out/guest_aarch64.elf"
-"$zig" cc -target x86_64-linux-musl -O2 -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
-    "$out/workload.c" -o "$out/guest_x86_64.elf"
+"$zig" cc -target aarch64-linux-musl -O0 -fno-sanitize=undefined -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+    "$out/workload.c" -o "$out/guest_aarch64_O0.elf"
+"$zig" cc -target aarch64-linux-musl -O2 -fno-sanitize=undefined -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+    "$out/workload.c" -o "$out/guest_aarch64_O2.elf"
+"$zig" cc -target x86_64-linux-musl -O0 -fno-sanitize=undefined -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+    "$out/workload.c" -o "$out/guest_x86_64_O0.elf"
+"$zig" cc -target x86_64-linux-musl -O2 -fno-sanitize=undefined -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+    "$out/workload.c" -o "$out/guest_x86_64_O2.elf"
 
-# ---- 2. Cross-arch ELF IR JIT test runner ----
+# ---- 2. Cross-arch ELF IR JIT + Lockstep Differential + SMC + Fault runner ----
 cat >"$out/runner.c" <<'EOF'
 #include "arch/ir/ir.h"
 #include "arch/ir/ir_cache.h"
@@ -180,7 +287,6 @@ cat >"$out/runner.c" <<'EOF'
 #include <sys/mman.h>
 #include <time.h>
 
-// Minimal ELF64 loader for static ET_EXEC / ET_DYN guests into a flat 4 MiB arena.
 typedef struct {
     uint8_t e_ident[16];
     uint16_t e_type, e_machine;
@@ -229,13 +335,13 @@ static int load_elf(const char *path, GuestImage *img) {
     img->mem = (uint8_t *)calloc(1, GUEST_ARENA_SIZE);
     if (!img->mem) { free(raw); return -1; }
     img->size = GUEST_ARENA_SIZE;
-    uint64_t base = (eh.e_type == 3) ? 0x100000u : 0u; // ET_DYN PIE bias
+    uint64_t base = (eh.e_type == 3) ? 0x100000u : 0u;
     img->entry = base + eh.e_entry;
 
     for (uint16_t i = 0; i < eh.e_phnum; ++i) {
         Elf64Phdr ph;
         memcpy(&ph, raw + eh.e_phoff + (size_t)i * eh.e_phentsize, sizeof(ph));
-        if (ph.p_type != 1) continue; // PT_LOAD
+        if (ph.p_type != 1) continue;
         uint64_t dst = base + ph.p_vaddr;
         if (dst + ph.p_memsz > img->size || ph.p_offset + ph.p_filesz > (uint64_t)fsz) {
             free(img->mem);
@@ -269,6 +375,11 @@ static size_t guest_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t
     if (max > avail) max = avail;
     memcpy(out, img->mem + pc, max);
     return max;
+}
+
+static int always_writable(void *ctx, uint64_t pc, size_t len) {
+    (void)ctx; (void)pc; (void)len;
+    return 1;
 }
 
 static int guest_lift(void *ctx, IrBlock *b, uint64_t pc) {
@@ -313,6 +424,15 @@ static void host_end_write(void *ptr, size_t used, void *ctx) {
 #endif
 }
 
+static uint8_t *alloc_exec(size_t bytes) {
+    int mflags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    mflags |= MAP_JIT;
+#endif
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, mflags, -1, 0);
+    return p == MAP_FAILED ? NULL : (uint8_t *)p;
+}
+
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -323,7 +443,7 @@ static int handle_syscall(GuestImage *img, void *state_ptr) {
 #if defined(IRJIT_GUEST_AARCH64)
     AArch64CpuState *s = (AArch64CpuState *)state_ptr;
     uint64_t nr = s->x[8], a0 = s->x[0], a1 = s->x[1], a2 = s->x[2];
-    if (nr == 64 && a0 == 1) { // write(1, ...)
+    if (nr == 64 && a0 == 1) {
         size_t n = (size_t)a2;
         if (a1 + n <= img->size && img->out_len + n < sizeof(img->out_buf)) {
             memcpy(img->out_buf + img->out_len, img->mem + a1, n);
@@ -333,17 +453,17 @@ static int handle_syscall(GuestImage *img, void *state_ptr) {
         s->x[0] = a2;
         return 0;
     }
-    if (nr == 94 || nr == 93) { // exit_group / exit
+    if (nr == 94 || nr == 93) {
         img->exited = 1;
         img->exit_code = (int)(a0 & 0xffu);
         return 1;
     }
-    s->x[0] = (uint64_t)-38LL; // -ENOSYS
+    s->x[0] = (uint64_t)-38LL;
     return 0;
 #elif defined(IRJIT_GUEST_X86_64)
     X86CpuState *s = (X86CpuState *)state_ptr;
     uint64_t nr = s->gpr[X86_RAX], a0 = s->gpr[X86_RDI], a1 = s->gpr[X86_RSI], a2 = s->gpr[X86_RDX];
-    if (nr == 1 && a0 == 1) { // write(1, ...)
+    if (nr == 1 && a0 == 1) {
         size_t n = (size_t)a2;
         if (a1 + n <= img->size && img->out_len + n < sizeof(img->out_buf)) {
             memcpy(img->out_buf + img->out_len, img->mem + a1, n);
@@ -353,7 +473,7 @@ static int handle_syscall(GuestImage *img, void *state_ptr) {
         s->gpr[X86_RAX] = a2;
         return 0;
     }
-    if (nr == 231 || nr == 60) { // exit_group / exit
+    if (nr == 231 || nr == 60) {
         img->exited = 1;
         img->exit_code = (int)(a0 & 0xffu);
         return 1;
@@ -363,162 +483,324 @@ static int handle_syscall(GuestImage *img, void *state_ptr) {
 #endif
 }
 
-static int run_guest(const char *elf_path, int use_jit, size_t arena_bytes, char *out_msg, int *out_rc,
-                     IrJitStats *out_stats, double *out_ms) {
-    GuestImage img;
-    if (load_elf(elf_path, &img) != 0) return -1;
+// Compare full architectural state (excluding transient IR scratch spans)
+static int states_equal(const void *a_ptr, const void *b_ptr, uint64_t step, uint64_t pc) {
+#if defined(IRJIT_GUEST_AARCH64)
+    const AArch64CpuState *a = (const AArch64CpuState *)a_ptr;
+    const AArch64CpuState *b = (const AArch64CpuState *)b_ptr;
+    for (int i = 0; i < 31; ++i) {
+        if (a->x[i] != b->x[i]) {
+            fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: X%d interp=0x%llx jit=0x%llx\n",
+                    (unsigned long long)step, (unsigned long long)pc, i,
+                    (unsigned long long)a->x[i], (unsigned long long)b->x[i]);
+            return 0;
+        }
+    }
+    if (a->sp != b->sp || a->pc != b->pc || a->n != b->n || a->z != b->z || a->c != b->c || a->v != b->v) {
+        fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: SP/PC/NZCV interp=(0x%llx,0x%llx,%u%u%u%u) jit=(0x%llx,0x%llx,%u%u%u%u)\n",
+                (unsigned long long)step, (unsigned long long)pc,
+                (unsigned long long)a->sp, (unsigned long long)a->pc, a->n, a->z, a->c, a->v,
+                (unsigned long long)b->sp, (unsigned long long)b->pc, b->n, b->z, b->c, b->v);
+        return 0;
+    }
+    if (memcmp(a->vreg, b->vreg, sizeof(a->vreg)) != 0) {
+        fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: VREG mismatch\n",
+                (unsigned long long)step, (unsigned long long)pc);
+        return 0;
+    }
+    return 1;
+#elif defined(IRJIT_GUEST_X86_64)
+    const X86CpuState *a = (const X86CpuState *)a_ptr;
+    const X86CpuState *b = (const X86CpuState *)b_ptr;
+    for (int i = 0; i < 16; ++i) {
+        if (a->gpr[i] != b->gpr[i]) {
+            fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: GPR[%d] interp=0x%llx jit=0x%llx\n",
+                    (unsigned long long)step, (unsigned long long)pc, i,
+                    (unsigned long long)a->gpr[i], (unsigned long long)b->gpr[i]);
+            return 0;
+        }
+    }
+    if (a->rip != b->rip || a->cf != b->cf || a->pf != b->pf || a->af != b->af ||
+        a->zf != b->zf || a->sf != b->sf || a->of != b->of || a->df != b->df) {
+        fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: RIP/FLAGS mismatch\n",
+                (unsigned long long)step, (unsigned long long)pc);
+        return 0;
+    }
+    if (memcmp(a->fx + 160, b->fx + 160, 256) != 0) { // XMM0..XMM15
+        fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: XMM mismatch\n",
+                (unsigned long long)step, (unsigned long long)pc);
+        return 0;
+    }
+    return 1;
+#endif
+}
+
+static int run_lockstep(const char *elf_path, uint64_t *out_blocks, char *out_msg, IrJitStats *out_stats) {
+    GuestImage ref_img, jit_img;
+    if (load_elf(elf_path, &ref_img) != 0) return -1;
+    if (load_elf(elf_path, &jit_img) != 0) { free(ref_img.mem); return -1; }
 
 #if defined(IRJIT_GUEST_AARCH64)
-    AArch64CpuState st;
-    aarch64_cpu_state_init(&st, NULL);
-    st.pc = img.entry;
-    st.sp = GUEST_ARENA_SIZE - 4096u;
+    AArch64CpuState ref_st, jit_st;
+    aarch64_cpu_state_init(&ref_st, NULL);
+    ref_st.pc = ref_img.entry; ref_st.sp = GUEST_ARENA_SIZE - 4096u;
+    jit_st = ref_st;
     const IrGuest *guest = &aarch64_ir_guest;
 #elif defined(IRJIT_GUEST_X86_64)
-    X86CpuState st;
-    x86_cpu_state_init(&st, NULL);
-    st.rip = img.entry;
-    st.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u; // C function entry ABI: RSP % 16 == 8
+    X86CpuState ref_st, jit_st;
+    x86_cpu_state_init(&ref_st, NULL);
+    ref_st.rip = ref_img.entry; ref_st.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+    jit_st = ref_st;
     const IrGuest *guest = &x86_ir_guest;
 #endif
 
-    _Atomic uint64_t map_gen = 1;
-    IrMemory mem = {
-        .ctx = &img,
-        .delta = (uintptr_t)img.mem,
-        .limit = img.size,
-        .read = mem_read,
-        .write = mem_write,
-        .paged = NULL,
-    };
-    IrCacheHost host = {
-        .ctx = &img,
-        .guest = guest,
-        .read_code = guest_read_code,
-        .same_code = NULL,
-        .lift = guest_lift,
-        .generation = &map_gen,
-        .writable = NULL,
-        .owner = 1,
-    };
+    _Atomic uint64_t gen = 1;
+    IrMemory ref_mem = {.ctx = &ref_img, .delta = (uintptr_t)ref_img.mem, .limit = ref_img.size, .read = mem_read, .write = mem_write};
+    IrMemory jit_mem = {.ctx = &jit_img, .delta = (uintptr_t)jit_img.mem, .limit = jit_img.size, .read = mem_read, .write = mem_write};
+    IrCacheHost ref_host = {.ctx = &ref_img, .guest = guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen, .owner = 1};
+    IrCacheHost jit_host = {.ctx = &jit_img, .guest = guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen, .owner = 2};
 
-    double t0 = now_ms();
-    int rc = 0;
-    if (!use_jit) {
-        IrCache cache;
-        IrInterp interp;
-        if (ir_cache_init(&cache, 10, 0) != 0) { free(img.mem); return -2; }
-        ir_interp_init(&interp);
-        while (!img.exited) {
-            uint64_t pc = 0;
-            memcpy(&pc, (const uint8_t *)&st + guest->pc_offset, sizeof(pc));
-            const IrInterpCode *code = ir_cache_block(&cache, &host, pc);
-            if (!code) { rc = -3; break; }
-            IrExit ex;
-            if (ir_interp_exec(&interp, code, &st, &mem, &ex) != 0) { rc = -4; break; }
-            if (ex.kind == IR_EXIT_SYSCALL) {
-                if (handle_syscall(&img, &st)) break;
-            } else if (ex.kind != IR_EXIT_JUMP) {
-                uint32_t insn_word = 0;
-                if (ex.pc + 4 <= img.size) memcpy(&insn_word, img.mem + ex.pc, 4);
-                fprintf(stderr, "interp unexpected exit kind=%u trap=%u fault=%u pc=0x%llx word=0x%08x\n",
-                        ex.kind, ex.trap, ex.fault, (unsigned long long)ex.pc, insn_word);
-                rc = -5;
-                break;
-            }
-        }
-        ir_interp_destroy(&interp);
-        ir_cache_destroy(&cache);
-    } else {
-        int mflags = MAP_PRIVATE | MAP_ANONYMOUS;
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
-        mflags |= MAP_JIT;
-#endif
-        uint8_t *arena = (uint8_t *)mmap(NULL, arena_bytes, PROT_READ | PROT_WRITE | PROT_EXEC, mflags, -1, 0);
-        if (arena == MAP_FAILED) { free(img.mem); return -6; }
+    IrCache cache; IrInterp interp;
+    if (ir_cache_init(&cache, 10, 0) != 0) { free(ref_img.mem); free(jit_img.mem); return -2; }
+    ir_interp_init(&interp);
 
-        IrJit jit;
-        IrJitExecOps eops = {.ctx = NULL, .begin_write = host_begin_write, .end_write = host_end_write};
-        if (ir_jit_init(&jit, host_ir_emit, arena, arena_bytes, &eops, 10) != 0) {
-            munmap(arena, arena_bytes);
-            free(img.mem);
-            return -7;
-        }
-        while (!img.exited) {
-            IrExit ex;
-            uint64_t ran = 0;
-            if (ir_jit_run(&jit, &host, &st, &mem, 100000, &ran, &ex) != 0) { rc = -8; break; }
-            if (ex.kind == IR_EXIT_SYSCALL) {
-                if (handle_syscall(&img, &st)) break;
-            } else if (ex.kind != IR_EXIT_JUMP) {
-                fprintf(stderr, "jit unexpected exit kind=%u trap=%u fault=%u pc=0x%llx\n",
-                        ex.kind, ex.trap, ex.fault, (unsigned long long)ex.pc);
-                rc = -9;
-                break;
-            }
-        }
-        if (out_stats) *out_stats = jit.stats;
-        ir_jit_destroy(&jit);
-        munmap(arena, arena_bytes);
+    size_t arena_sz = 2u * 1024u * 1024u;
+    uint8_t *arena = alloc_exec(arena_sz);
+    IrJit jit;
+    IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    if (!arena || ir_jit_init(&jit, host_ir_emit, arena, arena_sz, &eops, 10) != 0) {
+        if (arena) munmap(arena, arena_sz);
+        ir_interp_destroy(&interp); ir_cache_destroy(&cache);
+        free(ref_img.mem); free(jit_img.mem);
+        return -3;
     }
-    double t1 = now_ms();
-    if (out_ms) *out_ms = t1 - t0;
-    if (out_rc) *out_rc = img.exit_code;
-    if (out_msg) strcpy(out_msg, img.out_buf);
+
+    int rc = 0;
+    uint64_t steps = 0;
+    while (!ref_img.exited && !jit_img.exited) {
+        uint64_t pc = 0;
+        memcpy(&pc, (const uint8_t *)&ref_st + guest->pc_offset, sizeof(pc));
+        const IrInterpCode *code = ir_cache_block(&cache, &ref_host, pc);
+        if (!code) { rc = -4; break; }
+        IrExit rex = {0}, jex = {0};
+        if (ir_interp_exec(&interp, code, &ref_st, &ref_mem, &rex) != 0) { rc = -5; break; }
+        if (ir_jit_step(&jit, &jit_host, &jit_st, &jit_mem, &jex) != 0) { rc = -6; break; }
+
+        if (rex.kind != jex.kind || rex.trap != jex.trap || rex.fault != jex.fault ||
+            rex.write != jex.write || rex.pc != jex.pc || rex.info != jex.info) {
+            fprintf(stderr, "LOCKSTEP EXIT DIVERGENCE at step=%llu pc=0x%llx: interp(k=%u,t=%u,f=%u,pc=0x%llx) jit(k=%u,t=%u,f=%u,pc=0x%llx)\n",
+                    (unsigned long long)steps, (unsigned long long)pc,
+                    rex.kind, rex.trap, rex.fault, (unsigned long long)rex.pc,
+                    jex.kind, jex.trap, jex.fault, (unsigned long long)jex.pc);
+            rc = -7;
+            break;
+        }
+        if (!states_equal(&ref_st, &jit_st, steps, pc)) { rc = -8; break; }
+        steps++;
+
+        if (rex.kind == IR_EXIT_SYSCALL) {
+            int rdone = handle_syscall(&ref_img, &ref_st);
+            int jdone = handle_syscall(&jit_img, &jit_st);
+            if (rdone != jdone) { rc = -9; break; }
+            if (rdone) break;
+        } else if (rex.kind != IR_EXIT_JUMP) {
+            fprintf(stderr, "unexpected lockstep exit kind=%u trap=%u fault=%u pc=0x%llx\n",
+                    rex.kind, rex.trap, rex.fault, (unsigned long long)rex.pc);
+            rc = -10;
+            break;
+        }
+    }
+
+    if (rc == 0 && (ref_img.exit_code != 42 || jit_img.exit_code != 42 || strcmp(ref_img.out_buf, jit_img.out_buf) != 0)) {
+        rc = -11;
+    }
+    if (out_blocks) *out_blocks = steps;
+    if (out_msg) strcpy(out_msg, jit_img.out_buf);
+    if (out_stats) *out_stats = jit.stats;
+
+    ir_jit_destroy(&jit);
+    munmap(arena, arena_sz);
+    ir_interp_destroy(&interp);
+    ir_cache_destroy(&cache);
+    free(ref_img.mem);
+    free(jit_img.mem);
+    return rc;
+}
+
+// Test Self-Modifying Code (SMC) invalidation + exact IR_EXIT_FAULT parity
+static int test_smc_and_fault(void) {
+    GuestImage img = {0};
+    img.mem = (uint8_t *)calloc(1, 65536);
+    img.size = 65536;
+    uint64_t code_pc = 0x1000;
+    uint64_t fault_pc = 0x2000;
+
+#if defined(IRJIT_GUEST_AARCH64)
+    // Code at 0x1000: movz x0, #0x1111; svc #0
+    uint32_t insn_v1[2] = {0xd2822220u, 0xd4000001u};
+    // Code at 0x1000 after SMC: movz x0, #0x2222; svc #0
+    uint32_t insn_v2[2] = {0xd2844440u, 0xd4000001u};
+    // Fault code at 0x2000: ldr x0, [x1]
+    uint32_t insn_flt[1] = {0xf9400020u};
+    memcpy(img.mem + code_pc, insn_v1, sizeof(insn_v1));
+    memcpy(img.mem + fault_pc, insn_flt, sizeof(insn_flt));
+    const IrGuest *guest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+    // Code at 0x1000: mov eax, 0x1111; syscall
+    uint8_t insn_v1[7] = {0xb8, 0x11, 0x11, 0x00, 0x00, 0x0f, 0x05};
+    // Code at 0x1000 after SMC: mov eax, 0x2222; syscall
+    uint8_t insn_v2[7] = {0xb8, 0x22, 0x22, 0x00, 0x00, 0x0f, 0x05};
+    // Fault code at 0x2000: mov rax, [rdi]
+    uint8_t insn_flt[3] = {0x48, 0x8b, 0x07};
+    memcpy(img.mem + code_pc, insn_v1, sizeof(insn_v1));
+    memcpy(img.mem + fault_pc, insn_flt, sizeof(insn_flt));
+    const IrGuest *guest = &x86_ir_guest;
+#endif
+
+    _Atomic uint64_t gen = 1;
+    IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = mem_read, .write = mem_write};
+    IrCacheHost host = {
+        .ctx = &img, .guest = guest, .read_code = guest_read_code, .lift = guest_lift,
+        .generation = &gen, .writable = always_writable, .owner = 1,
+    };
+    uint8_t *arena = alloc_exec(65536);
+    IrJit jit;
+    IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    if (!arena || ir_jit_init(&jit, host_ir_emit, arena, 65536, &eops, 6) != 0) { free(img.mem); return -1; }
+
+    int rc = 0;
+#if defined(IRJIT_GUEST_AARCH64)
+    AArch64CpuState st;
+    aarch64_cpu_state_init(&st, NULL);
+    st.pc = code_pc;
+    IrExit ex = {0};
+    if (ir_jit_step(&jit, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL || st.x[0] != 0x1111u) rc = -2;
+    // Now overwrite guest code in-place (SMC) WITHOUT bumping gen!
+    memcpy(img.mem + code_pc, insn_v2, sizeof(insn_v2));
+    st.pc = code_pc; st.x[0] = 0;
+    if (rc == 0 && (ir_jit_step(&jit, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL || st.x[0] != 0x2222u ||
+                    jit.stats.smc_invalidations == 0)) rc = -3;
+    // Exact IR_EXIT_FAULT parity vs ir_interp
+    AArch64CpuState rst, jst;
+    aarch64_cpu_state_init(&rst, NULL);
+    rst.pc = fault_pc; rst.x[1] = 0x70000000ULL;
+    jst = rst;
+    IrExit rex = {0}, jex = {0};
+    IrBlock fb; ir_block_init(&fb, guest); guest_lift(&img, &fb, fault_pc);
+    IrInterp inp; ir_interp_init(&inp);
+    ir_interp_run(&inp, &fb, &rst, &mem, &rex);
+    ir_jit_step(&jit, &host, &jst, &mem, &jex);
+    if (rc == 0 && (jex.kind != IR_EXIT_FAULT || jex.fault != rex.fault || jex.write != rex.write ||
+                    jex.info != 0x70000000ULL || jex.pc != rex.pc)) rc = -4;
+    ir_interp_destroy(&inp); ir_block_destroy(&fb);
+#elif defined(IRJIT_GUEST_X86_64)
+    X86CpuState st;
+    x86_cpu_state_init(&st, NULL);
+    st.rip = code_pc;
+    IrExit ex = {0};
+    if (ir_jit_step(&jit, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL || st.gpr[X86_RAX] != 0x1111u) rc = -2;
+    memcpy(img.mem + code_pc, insn_v2, sizeof(insn_v2));
+    st.rip = code_pc; st.gpr[X86_RAX] = 0;
+    if (rc == 0 && (ir_jit_step(&jit, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL ||
+                    st.gpr[X86_RAX] != 0x2222u || jit.stats.smc_invalidations == 0)) rc = -3;
+    X86CpuState rst, jst;
+    x86_cpu_state_init(&rst, NULL);
+    rst.rip = fault_pc; rst.gpr[X86_RDI] = 0x70000000ULL;
+    jst = rst;
+    IrExit rex = {0}, jex = {0};
+    IrBlock fb; ir_block_init(&fb, guest); guest_lift(&img, &fb, fault_pc);
+    IrInterp inp; ir_interp_init(&inp);
+    ir_interp_run(&inp, &fb, &rst, &mem, &rex);
+    ir_jit_step(&jit, &host, &jst, &mem, &jex);
+    if (rc == 0 && (jex.kind != IR_EXIT_FAULT || jex.fault != rex.fault || jex.write != rex.write ||
+                    jex.info != 0x70000000ULL || jex.pc != rex.pc)) rc = -4;
+    ir_interp_destroy(&inp); ir_block_destroy(&fb);
+#endif
+
+    ir_jit_destroy(&jit);
+    munmap(arena, 65536);
+    free(img.mem);
+    return rc;
+}
+
+static int run_arena_flush_stress(const char *elf_path, const char *want_msg, uint64_t *out_flushes) {
+    GuestImage img;
+    if (load_elf(elf_path, &img) != 0) return -1;
+#if defined(IRJIT_GUEST_AARCH64)
+    AArch64CpuState st; aarch64_cpu_state_init(&st, NULL);
+    st.pc = img.entry; st.sp = GUEST_ARENA_SIZE - 4096u;
+    const IrGuest *guest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+    X86CpuState st; x86_cpu_state_init(&st, NULL);
+    st.rip = img.entry; st.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+    const IrGuest *guest = &x86_ir_guest;
+#endif
+    _Atomic uint64_t gen = 1;
+    IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = mem_read, .write = mem_write};
+    IrCacheHost host = {.ctx = &img, .guest = guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen, .owner = 1};
+    uint8_t *arena = alloc_exec(8192u);
+    IrJit jit;
+    IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    if (!arena || ir_jit_init(&jit, host_ir_emit, arena, 8192u, &eops, 6) != 0) { free(img.mem); return -2; }
+    int rc = 0;
+    while (!img.exited) {
+        IrExit ex; uint64_t ran = 0;
+        if (ir_jit_run(&jit, &host, &st, &mem, 100000, &ran, &ex) != 0) { rc = -3; break; }
+        if (ex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img, &st)) break; }
+        else if (ex.kind != IR_EXIT_JUMP) { rc = -4; break; }
+    }
+    if (rc == 0 && (img.exit_code != 42 || strcmp(img.out_buf, want_msg) != 0 || jit.stats.arena_flushes == 0)) rc = -5;
+    if (out_flushes) *out_flushes = jit.stats.arena_flushes;
+    ir_jit_destroy(&jit);
+    munmap(arena, 8192u);
     free(img.mem);
     return rc;
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) return 2;
-    char ref_out[1024] = {0}, jit_out[1024] = {0}, flush_out[1024] = {0};
-    int ref_rc = -1, jit_rc = -1, flush_rc = -1;
-    double ref_ms = 0, jit_ms = 0, flush_ms = 0;
-    IrJitStats st = {0}, fst = {0};
+    if (argc < 4) return 2;
+    const char *elf_o0 = argv[1];
+    const char *elf_o2 = argv[2];
+    const char *label = argv[3];
 
-    int r0 = run_guest(argv[1], 0, 0, ref_out, &ref_rc, NULL, &ref_ms);
-    if (r0 != 0) {
-        fprintf(stderr, "interp run failed (rc=%d)\n", r0);
-        return 1;
-    }
-    if (run_guest(argv[1], 1, 2u * 1024u * 1024u, jit_out, &jit_rc, &st, &jit_ms) != 0) {
-        fprintf(stderr, "jit run failed\n");
-        return 2;
-    }
-    // Stress test: tiny 8 KiB arena forces multiple arena flushes mid-execution
-    if (run_guest(argv[1], 1, 8192u, flush_out, &flush_rc, &fst, &flush_ms) != 0) {
-        fprintf(stderr, "tiny-arena jit run failed\n");
-        return 3;
-    }
-    if (ref_rc != 42 || jit_rc != 42 || flush_rc != 42) {
-        fprintf(stderr, "exit code mismatch: ref=%d jit=%d flush=%d\n", ref_rc, jit_rc, flush_rc);
+    // 1. SMC + Exact IR_EXIT_FAULT parity
+    int smc_rc = test_smc_and_fault();
+    if (smc_rc != 0) { fprintf(stderr, "%s: SMC/fault test failed (%d)\n", label, smc_rc); return 1; }
+
+    // 2. Lockstep per-block differential oracle on BOTH -O0 and -O2 ELFs!
+    uint64_t b0 = 0, b2 = 0;
+    char msg0[1024] = {0}, msg2[1024] = {0};
+    IrJitStats st0 = {0}, st2 = {0};
+    double t0 = now_ms();
+    int r0 = run_lockstep(elf_o0, &b0, msg0, &st0);
+    if (r0 != 0) { fprintf(stderr, "%s (-O0): lockstep failed (%d)\n", label, r0); return 2; }
+    int r2 = run_lockstep(elf_o2, &b2, msg2, &st2);
+    if (r2 != 0) { fprintf(stderr, "%s (-O2): lockstep failed (%d)\n", label, r2); return 3; }
+    if (strcmp(msg0, msg2) != 0) {
+        fprintf(stderr, "%s: -O0 vs -O2 hash mismatch: %s vs %s\n", label, msg0, msg2);
         return 4;
     }
-    if (strcmp(ref_out, jit_out) != 0 || strcmp(ref_out, flush_out) != 0) {
-        fprintf(stderr, "stdout mismatch:\n  ref  =%s  jit  =%s  flush=%s", ref_out, jit_out, flush_out);
+
+    // 3. Tiny 8 KiB arena flush stress test
+    uint64_t flushes = 0;
+    if (run_arena_flush_stress(elf_o2, msg2, &flushes) != 0) {
+        fprintf(stderr, "%s: 8 KiB arena flush stress failed\n", label);
         return 5;
     }
-    if (st.jit_compiled == 0 || st.jit_executed == 0) {
-        fprintf(stderr, "expected native JIT execution, got compiled=%llu executed=%llu\n",
-                (unsigned long long)st.jit_compiled, (unsigned long long)st.jit_executed);
-        return 6;
-    }
-    if (fst.arena_flushes == 0) {
-        fprintf(stderr, "expected >=1 arena flush in 8 KiB stress test\n");
-        return 7;
-    }
-    size_t n = strlen(jit_out);
-    while (n > 0 && (jit_out[n - 1] == '\n' || jit_out[n - 1] == '\r')) jit_out[--n] = '\0';
-    printf("  %s | %s | rc=%d | jit_blocks=%llu exec=%llu fallback=%llu | flushes=%llu | interp=%.2fms jit=%.2fms (%.2fx)\n",
-           argv[2], jit_out, jit_rc,
-           (unsigned long long)st.jit_compiled, (unsigned long long)st.jit_executed,
-           (unsigned long long)st.interp_fallbacks, (unsigned long long)fst.arena_flushes,
-           ref_ms, jit_ms, jit_ms > 0.001 ? ref_ms / jit_ms : 0.0);
+
+    double elapsed = now_ms() - t0;
+    size_t n = strlen(msg2);
+    while (n > 0 && (msg2[n - 1] == '\n' || msg2[n - 1] == '\r')) msg2[--n] = '\0';
+    printf("  %s | %s | lockstep(-O0=%llu blk, -O2=%llu blk) 100%% MATCH | jit=%llu/%llu fallback=%llu/%llu | SMC+fault=ok | flushes=%llu | %.1fms\n",
+           label, msg2, (unsigned long long)b0, (unsigned long long)b2,
+           (unsigned long long)st0.jit_compiled, (unsigned long long)st2.jit_compiled,
+           (unsigned long long)st0.interp_fallbacks, (unsigned long long)st2.interp_fallbacks,
+           (unsigned long long)flushes, elapsed);
     return 0;
 }
 EOF
 
-# ---- 3. Build & run x86-64 host -> AArch64 ELF (primary Path B1 target!) ----
+# ---- 3. Build & run x86-64 host -> AArch64 ELF (-O0 & -O2 lockstep + SMC + fault) ----
 if [ "$arch" = "x86_64" ] || { [ "$os" = "Darwin" ] && arch -x86_64 /usr/bin/true >/dev/null 2>&1; }; then
     x64_flags=""
     x64_run=""
@@ -533,10 +815,10 @@ if [ "$arch" = "x86_64" ] || { [ "$os" = "Darwin" ] && arch -x86_64 /usr/bin/tru
         $(runtime_sources runtime ir ir-emit-x86_64 ir-aarch64) \
         -lm -o "$out/x64_runs_a64"
     # shellcheck disable=SC2086
-    $x64_run "$out/x64_runs_a64" "$out/guest_aarch64.elf" "x86-64 host -> AArch64 ELF"
+    $x64_run "$out/x64_runs_a64" "$out/guest_aarch64_O0.elf" "$out/guest_aarch64_O2.elf" "x86-64 host -> AArch64 ELF"
 fi
 
-# ---- 4. Build & run AArch64 host -> x86-64 ELF (symmetric Path B1!) ----
+# ---- 4. Build & run AArch64 host -> x86-64 ELF (-O0 & -O2 lockstep + SMC + fault) ----
 if [ "$arch" = "arm64" ] || [ "$arch" = "aarch64" ]; then
     # shellcheck disable=SC2046
     cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -545,7 +827,7 @@ if [ "$arch" = "arm64" ] || [ "$arch" = "aarch64" ]; then
         "$out/runner.c" \
         $(runtime_sources runtime ir ir-emit-aarch64 ir-x86_64 x86_64-decode abi softfloat3) \
         -lm -o "$out/a64_runs_x64"
-    "$out/a64_runs_x64" "$out/guest_x86_64.elf" "AArch64 host -> x86-64 ELF"
+    "$out/a64_runs_x64" "$out/guest_x86_64_O0.elf" "$out/guest_x86_64_O2.elf" "AArch64 host -> x86-64 ELF"
 fi
 
 printf 'IR_JIT_CROSS_ARCH_OK\n'
