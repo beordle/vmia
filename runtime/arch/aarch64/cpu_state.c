@@ -241,8 +241,8 @@ static uint64_t helper_fp_op(void *state, uint64_t insn64, uint64_t b, uint64_t 
             }
             return 0;
         }
-        if (opcode == 0 || opcode == 1) {
-            // FCVT{N,P,M,Z}{S,U}
+        if (opcode == 0 || opcode == 1 || (rmode == 0 && (opcode == 4 || opcode == 5))) {
+            // FCVT{N,P,M,Z,A}{S,U}
             double x = 0.0;
             if (ftype == 0) {
                 uint32_t un;
@@ -257,12 +257,13 @@ static uint64_t helper_fp_op(void *state, uint64_t insn64, uint64_t b, uint64_t 
                 if (rd != 31) s->x[rd] = 0;
                 return 0;
             }
-            if (rmode == 0) x = rint(x);
+            if (opcode >= 4) x = round(x);
+            else if (rmode == 0) x = rint(x);
             else if (rmode == 1) x = ceil(x);
             else if (rmode == 2) x = floor(x);
             else x = trunc(x);
             uint64_t out = 0;
-            if (opcode == 0) { // signed
+            if (opcode == 0 || opcode == 4) { // signed
                 if (sf) {
                     if (x >= 9223372036854775808.0) out = (uint64_t)INT64_MAX;
                     else if (x < -9223372036854775808.0) out = (uint64_t)INT64_MIN;
@@ -379,6 +380,19 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
             uint32_t v32 = (cmode == 0xc) ? (uint32_t)((imm8 << 8) | 0xffu) : (uint32_t)((imm8 << 16) | 0xffffu);
             if (op) v32 = ~v32;
             pat = (uint64_t)v32 | ((uint64_t)v32 << 32);
+        } else if (cmode == 0xf) { // FMOV (vector, immediate): op=0 -> F32, op=1 -> F64
+            uint64_t sgn = (imm8 >> 7) & 1u;
+            uint64_t b6 = (imm8 >> 6) & 1u;
+            uint64_t exp_lo = (imm8 >> 4) & 3u;
+            uint64_t frac = imm8 & 0xfu;
+            if (!op) {
+                uint32_t v32 = (uint32_t)((sgn << 31) | ((b6 ^ 1u) << 30) | (b6 ? (0x1fu << 25) : 0u) |
+                                          (exp_lo << 23) | (frac << 19));
+                pat = (uint64_t)v32 | ((uint64_t)v32 << 32);
+            } else {
+                pat = (sgn << 63) | ((b6 ^ 1u) << 62) | (b6 ? (UINT64_C(0xff) << 54) : 0u) |
+                      (exp_lo << 52) | (frac << 48);
+            }
         } else {
             // ORR / BIC immediate
             unsigned is_bic = op;
@@ -524,22 +538,48 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                         r = (uint64_t)(rsh >= ebits ? (sa >> 63) : (sa >> rsh));
                     }
                 }
+            } else if (opcode == 14 || opcode == 15) { // SABD/UABD (14), SABA/UABA (15)
+                uint64_t diff;
+                if (u) {
+                    diff = (a > bv) ? (a - bv) : (bv - a);
+                } else {
+                    int64_t sa = esize == 1 ? (int8_t)a : esize == 2 ? (int16_t)a : esize == 4 ? (int32_t)a : (int64_t)a;
+                    int64_t sb = esize == 1 ? (int8_t)bv : esize == 2 ? (int16_t)bv : esize == 4 ? (int32_t)bv : (int64_t)bv;
+                    diff = (sa > sb) ? ((uint64_t)sa - (uint64_t)sb) : ((uint64_t)sb - (uint64_t)sa);
+                }
+                if (opcode == 15) {
+                    uint64_t dv = 0;
+                    memcpy(&dv, s->vreg[rd] + i * esize, esize);
+                    r = dv + diff;
+                } else {
+                    r = diff;
+                }
             } else if (opcode == 19) { // MUL
                 r = a * bv;
             }
             memcpy(dst + i * esize, &r, esize);
         }
-        // AdvSIMD three-same FP: FADD(u=0,sz1=0,op=26), FSUB(u=0,sz1=1,op=26), FADDP(u=1,sz1=0,op=26),
-        // FMUL(u=1,sz1=0,op=27), FDIV(u=1,sz1=0,op=31)
-        if ((opcode == 26 && (u == 0 || (size & 2u) == 0)) || (opcode == 27 && u == 1 && (size & 2u) == 0) ||
-            (opcode == 31 && u == 1 && (size & 2u) == 0)) {
+        // AdvSIMD three-same FP:
+        //   op=24 u=0: FMAXNM(sz1=0) / FMINNM(sz1=1)
+        //   op=25 u=0: FMLA(sz1=0) / FMLS(sz1=1)
+        //   op=26 u=0: FADD(sz1=0) / FSUB(sz1=1)
+        //   op=26 u=1: FADDP(sz1=0) / FABD(sz1=1)
+        //   op=27 u=1 sz1=0: FMUL
+        //   op=28: FCMEQ(u=0,sz1=0) / FCMGE(u=1,sz1=0) / FCMGT(u=1,sz1=1)
+        //   op=30 u=0: FMAX(sz1=0) / FMIN(sz1=1)
+        //   op=31 u=1 sz1=0: FDIV
+        unsigned sz1 = (size >> 1) & 1u;
+        int is_fp_3same = ((opcode == 24 || opcode == 25 || opcode == 30) && u == 0) ||
+                          (opcode == 26) ||
+                          ((opcode == 27 || opcode == 31) && u == 1 && !sz1) ||
+                          (opcode == 28 && (u == 1 || !sz1));
+        if (is_fp_3same) {
             unsigned dbl = size & 1u;
-            unsigned fsub = (opcode == 26 && u == 0) && ((size & 2u) != 0);
-            unsigned faddp = (opcode == 26 && u == 1);
+            unsigned faddp = (opcode == 26 && u == 1 && !sz1);
             if (!dbl) {
                 unsigned flanes = nbytes / 4u;
                 for (unsigned i = 0; i < flanes; ++i) {
-                    uint32_t ua, ub;
+                    uint32_t ua, ub, ud = 0;
                     if (faddp) {
                         const unsigned char *src = (i < flanes / 2u) ? s->vreg[rn] : s->vreg[rm];
                         unsigned pi = (i < flanes / 2u) ? i : (i - flanes / 2u);
@@ -548,18 +588,37 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                     } else {
                         memcpy(&ua, s->vreg[rn] + i * 4u, 4);
                         memcpy(&ub, s->vreg[rm] + i * 4u, 4);
+                        memcpy(&ud, s->vreg[rd] + i * 4u, 4);
                     }
-                    float fa = u32_to_f32(ua), fb = u32_to_f32(ub), fr = 0.0f;
-                    if (opcode == 26) fr = fsub ? (fa - fb) : (fa + fb);
-                    else if (opcode == 27) fr = fa * fb;
-                    else fr = fa / fb;
-                    uint32_t ur = f32_to_u32(fr);
+                    float fa = u32_to_f32(ua), fb = u32_to_f32(ub), fd = u32_to_f32(ud), fr = 0.0f;
+                    uint32_t ur = 0;
+                    if (opcode == 28) {
+                        int cond = (u == 0) ? (fa == fb) : (sz1 ? (fa > fb) : (fa >= fb));
+                        ur = cond ? UINT32_MAX : 0u;
+                    } else {
+                        if (opcode == 24) { // FMAXNM / FMINNM
+                            if (isnan(fa) && isnan(fb)) fr = fa;
+                            else if (isnan(fa)) fr = fb;
+                            else if (isnan(fb)) fr = fa;
+                            else if (fa == 0.0f && fb == 0.0f) fr = !sz1 ? (signbit(fa) ? fb : fa) : (signbit(fa) ? fa : fb);
+                            else fr = !sz1 ? (fa > fb ? fa : fb) : (fa < fb ? fa : fb);
+                        } else if (opcode == 30) { // FMAX / FMIN
+                            if (isnan(fa)) fr = fa;
+                            else if (isnan(fb)) fr = fb;
+                            else if (fa == 0.0f && fb == 0.0f) fr = !sz1 ? (signbit(fa) ? fb : fa) : (signbit(fa) ? fa : fb);
+                            else fr = !sz1 ? (fa > fb ? fa : fb) : (fa < fb ? fa : fb);
+                        } else if (opcode == 25) fr = sz1 ? fmaf(-fa, fb, fd) : fmaf(fa, fb, fd);
+                        else if (opcode == 26) fr = u ? (sz1 ? fabsf(fa - fb) : (fa + fb)) : (sz1 ? (fa - fb) : (fa + fb));
+                        else if (opcode == 27) fr = fa * fb;
+                        else fr = fa / fb;
+                        ur = f32_to_u32(fr);
+                    }
                     memcpy(dst + i * 4u, &ur, 4);
                 }
             } else {
                 unsigned flanes = nbytes / 8u;
                 for (unsigned i = 0; i < flanes; ++i) {
-                    uint64_t ua, ub;
+                    uint64_t ua, ub, ud = 0;
                     if (faddp) {
                         const unsigned char *src = (i < flanes / 2u) ? s->vreg[rn] : s->vreg[rm];
                         unsigned pi = (i < flanes / 2u) ? i : (i - flanes / 2u);
@@ -568,12 +627,31 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                     } else {
                         memcpy(&ua, s->vreg[rn] + i * 8u, 8);
                         memcpy(&ub, s->vreg[rm] + i * 8u, 8);
+                        memcpy(&ud, s->vreg[rd] + i * 8u, 8);
                     }
-                    double fa = u64_to_f64(ua), fb = u64_to_f64(ub), fr = 0.0;
-                    if (opcode == 26) fr = fsub ? (fa - fb) : (fa + fb);
-                    else if (opcode == 27) fr = fa * fb;
-                    else fr = fa / fb;
-                    uint64_t ur = f64_to_u64(fr);
+                    double fa = u64_to_f64(ua), fb = u64_to_f64(ub), fd = u64_to_f64(ud), fr = 0.0;
+                    uint64_t ur = 0;
+                    if (opcode == 28) {
+                        int cond = (u == 0) ? (fa == fb) : (sz1 ? (fa > fb) : (fa >= fb));
+                        ur = cond ? UINT64_MAX : 0u;
+                    } else {
+                        if (opcode == 24) { // FMAXNM / FMINNM
+                            if (isnan(fa) && isnan(fb)) fr = fa;
+                            else if (isnan(fa)) fr = fb;
+                            else if (isnan(fb)) fr = fa;
+                            else if (fa == 0.0 && fb == 0.0) fr = !sz1 ? (signbit(fa) ? fb : fa) : (signbit(fa) ? fa : fb);
+                            else fr = !sz1 ? (fa > fb ? fa : fb) : (fa < fb ? fa : fb);
+                        } else if (opcode == 30) { // FMAX / FMIN
+                            if (isnan(fa)) fr = fa;
+                            else if (isnan(fb)) fr = fb;
+                            else if (fa == 0.0 && fb == 0.0) fr = !sz1 ? (signbit(fa) ? fb : fa) : (signbit(fa) ? fa : fb);
+                            else fr = !sz1 ? (fa > fb ? fa : fb) : (fa < fb ? fa : fb);
+                        } else if (opcode == 25) fr = sz1 ? fma(-fa, fb, fd) : fma(fa, fb, fd);
+                        else if (opcode == 26) fr = u ? (sz1 ? fabs(fa - fb) : (fa + fb)) : (sz1 ? (fa - fb) : (fa + fb));
+                        else if (opcode == 27) fr = fa * fb;
+                        else fr = fa / fb;
+                        ur = f64_to_u64(fr);
+                    }
                     memcpy(dst + i * 8u, &ur, 8);
                 }
             }
@@ -668,6 +746,145 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
             unsigned base = q ? 8u : 0u;
             for (unsigned i = 0; i < nlanes; ++i)
                 memcpy(dst + base + i * esize, s->vreg[rn] + i * src_esize, esize);
+            memcpy(s->vreg[rd], dst, 16);
+            return 0;
+        }
+        if (u == 1 && opcode == 5 && size == 1) { // RBIT
+            for (unsigned i = 0; i < nbytes; ++i) {
+                uint8_t v = s->vreg[rn][i], r = 0;
+                for (int k = 0; k < 8; ++k) r = (uint8_t)((r << 1) | ((v >> k) & 1u));
+                dst[i] = r;
+            }
+            memcpy(s->vreg[rd], dst, 16);
+            return 0;
+        }
+        if ((size & 2u) && (opcode == 15 || (opcode == 31 && u == 1))) { // FABS (u=0,op=15), FNEG (u=1,op=15), FSQRT (u=1,op=31)
+            unsigned dbl = size & 1u;
+            if (!dbl) {
+                unsigned flanes = nbytes / 4u;
+                for (unsigned i = 0; i < flanes; ++i) {
+                    uint32_t ua;
+                    memcpy(&ua, s->vreg[rn] + i * 4u, 4);
+                    float fa = u32_to_f32(ua);
+                    float fr = (opcode == 31) ? sqrtf(fa) : (u ? -fa : fabsf(fa));
+                    uint32_t ur = f32_to_u32(fr);
+                    memcpy(dst + i * 4u, &ur, 4);
+                }
+            } else {
+                unsigned flanes = nbytes / 8u;
+                for (unsigned i = 0; i < flanes; ++i) {
+                    uint64_t ua;
+                    memcpy(&ua, s->vreg[rn] + i * 8u, 8);
+                    double fa = u64_to_f64(ua);
+                    double fr = (opcode == 31) ? sqrt(fa) : (u ? -fa : fabs(fa));
+                    uint64_t ur = f64_to_u64(fr);
+                    memcpy(dst + i * 8u, &ur, 8);
+                }
+            }
+            memcpy(s->vreg[rd], dst, 16);
+            return 0;
+        }
+        if ((size & 2u) && opcode == 27) { // FCVTZS (u=0) / FCVTZU (u=1) vector
+            unsigned dbl = size & 1u;
+            if (!dbl) {
+                unsigned flanes = nbytes / 4u;
+                for (unsigned i = 0; i < flanes; ++i) {
+                    uint32_t ua, ur = 0;
+                    memcpy(&ua, s->vreg[rn] + i * 4u, 4);
+                    double x = trunc((double)u32_to_f32(ua));
+                    if (!isnan(x)) {
+                        if (!u) {
+                            if (x >= 2147483648.0) ur = (uint32_t)INT32_MAX;
+                            else if (x < -2147483648.0) ur = (uint32_t)INT32_MIN;
+                            else ur = (uint32_t)(int32_t)x;
+                        } else {
+                            if (x <= 0.0) ur = 0;
+                            else if (x >= 4294967296.0) ur = UINT32_MAX;
+                            else ur = (uint32_t)x;
+                        }
+                    }
+                    memcpy(dst + i * 4u, &ur, 4);
+                }
+            } else {
+                unsigned flanes = nbytes / 8u;
+                for (unsigned i = 0; i < flanes; ++i) {
+                    uint64_t ua, ur = 0;
+                    memcpy(&ua, s->vreg[rn] + i * 8u, 8);
+                    double x = trunc(u64_to_f64(ua));
+                    if (!isnan(x)) {
+                        if (!u) {
+                            if (x >= 9223372036854775808.0) ur = (uint64_t)INT64_MAX;
+                            else if (x < -9223372036854775808.0) ur = (uint64_t)INT64_MIN;
+                            else ur = (uint64_t)(int64_t)x;
+                        } else {
+                            if (x <= 0.0) ur = 0;
+                            else if (x >= 18446744073709551616.0) ur = UINT64_MAX;
+                            else ur = (uint64_t)x;
+                        }
+                    }
+                    memcpy(dst + i * 8u, &ur, 8);
+                }
+            }
+            memcpy(s->vreg[rd], dst, 16);
+            return 0;
+        }
+        if (u == 0 && size == 1 && opcode == 22) { // FCVTN (q=0) / FCVTN2 (q=1): 2x f64 -> 2x f32
+            if (q) memcpy(dst, s->vreg[rd], 8);
+            unsigned base = q ? 8u : 0u;
+            for (unsigned i = 0; i < 2u; ++i) {
+                uint64_t ua;
+                memcpy(&ua, s->vreg[rn] + i * 8u, 8);
+                uint32_t ur = f32_to_u32((float)u64_to_f64(ua));
+                memcpy(dst + base + i * 4u, &ur, 4);
+            }
+            memcpy(s->vreg[rd], dst, 16);
+            return 0;
+        }
+        if (u == 0 && size == 1 && opcode == 23) { // FCVTL (q=0) / FCVTL2 (q=1): 2x f32 -> 2x f64
+            unsigned base = q ? 8u : 0u;
+            for (unsigned i = 0; i < 2u; ++i) {
+                uint32_t ua;
+                memcpy(&ua, s->vreg[rn] + base + i * 4u, 4);
+                uint64_t ur = f64_to_u64((double)u32_to_f32(ua));
+                memcpy(dst + i * 8u, &ur, 8);
+            }
+            memcpy(s->vreg[rd], dst, 16);
+            return 0;
+        }
+        if (opcode == 24 || opcode == 25) { // FRINT{N,M,P,Z,A,X,I} vector
+            unsigned sz1 = (size >> 1) & 1u;
+            unsigned dbl = size & 1u;
+            if (!dbl) {
+                unsigned flanes = nbytes / 4u;
+                for (unsigned i = 0; i < flanes; ++i) {
+                    uint32_t ua;
+                    memcpy(&ua, s->vreg[rn] + i * 4u, 4);
+                    float x = u32_to_f32(ua), r = x;
+                    if (!u && !sz1 && opcode == 24) r = rintf(x);
+                    else if (!u && sz1 && opcode == 24) r = floorf(x);
+                    else if (!u && !sz1 && opcode == 25) r = ceilf(x);
+                    else if (!u && sz1 && opcode == 25) r = truncf(x);
+                    else if (u && !sz1 && opcode == 24) r = roundf(x);
+                    else r = nearbyintf(x);
+                    uint32_t ur = f32_to_u32(r);
+                    memcpy(dst + i * 4u, &ur, 4);
+                }
+            } else {
+                unsigned flanes = nbytes / 8u;
+                for (unsigned i = 0; i < flanes; ++i) {
+                    uint64_t ua;
+                    memcpy(&ua, s->vreg[rn] + i * 8u, 8);
+                    double x = u64_to_f64(ua), r = x;
+                    if (!u && !sz1 && opcode == 24) r = rint(x);
+                    else if (!u && sz1 && opcode == 24) r = floor(x);
+                    else if (!u && !sz1 && opcode == 25) r = ceil(x);
+                    else if (!u && sz1 && opcode == 25) r = trunc(x);
+                    else if (u && !sz1 && opcode == 24) r = round(x);
+                    else r = nearbyint(x);
+                    uint64_t ur = f64_to_u64(r);
+                    memcpy(dst + i * 8u, &ur, 8);
+                }
+            }
             memcpy(s->vreg[rd], dst, 16);
             return 0;
         }

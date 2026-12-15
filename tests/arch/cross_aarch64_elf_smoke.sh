@@ -98,6 +98,45 @@ static const uint8_t k_zstd_frame[844] = {
 static jmp_buf g_jb;
 static __attribute__((noinline)) void jump_target(int v) { longjmp(g_jb, v); }
 
+static __attribute__((noinline)) double vec_dot_f64(const double *a, const double *b, int n) {
+    double s = 0.0;
+    for (int i = 0; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+static __attribute__((noinline)) float vec_dot_f32(const float *a, const float *b, int n) {
+    float s = 0.0f;
+    for (int i = 0; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+static __attribute__((noinline)) void vec_ops_f32(float *dst, const float *a, const float *b, int n) {
+    for (int i = 0; i < n; ++i) {
+        float x = fabsf(a[i]) + (-b[i]);
+        float y = sqrtf(x * x + 1.0f);
+        dst[i] = fmaxf(fminf(y, 10.0f), -10.0f);
+    }
+}
+static __attribute__((noinline)) void vec_ops_f64(double *dst, const double *a, const double *b, int n) {
+    for (int i = 0; i < n; ++i) {
+        double x = fabs(a[i]) + (-b[i]);
+        double y = sqrt(x * x + 1.0);
+        dst[i] = fmax(fmin(y, 10.0), -10.0);
+    }
+}
+static __attribute__((noinline)) void vec_cvt(int32_t *di, float *df, const float *sf, const int32_t *si, int n) {
+    for (int i = 0; i < n; ++i) {
+        di[i] = (int32_t)sf[i];
+        df[i] = (float)si[i] * 0.5f;
+    }
+}
+static __attribute__((noinline)) int32_t vec_i32_red(const int32_t *a, const int32_t *b, int n) {
+    int32_t s = 0;
+    for (int i = 0; i < n; ++i) {
+        int32_t d = a[i] - b[i];
+        s += (d < 0 ? -d : d);
+    }
+    return s;
+}
+
 static int cmp_int(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
     return (x > y) - (x < y);
@@ -169,6 +208,43 @@ int main(void) {
         jump_target(77);
     }
     if (sj_v != 77 || sj_seen != 1) return 27;
+
+    // Full double + float libm torture (FCVTAS/FCVTAU via lround/llround, trig, hyperbolic, rem, rounding)
+    double d_sum = tan(0.7) + asin(0.5) + acos(0.5) + atan(1.0) + atan2(1.0, 2.0) +
+                   sinh(0.5) + cosh(0.5) + tanh(0.5) + cbrt(27.0) + hypot(3.0, 4.0) +
+                   fma(2.5, 4.0, 1.5) + fmod(7.5, 2.0) + remainder(7.5, 2.0) +
+                   floor(2.7) + ceil(2.3) + trunc(-2.7) + round(2.5) + rint(2.5) +
+                   (double)lround(2.6) + (double)llround(-3.6) +
+                   fmin(3.0, 5.0) + fmax(3.0, 5.0) + copysign(2.0, -1.0) + ldexp(1.5, 3);
+    int fe = 0;
+    d_sum += frexp(12.0, &fe) + (double)fe;
+    double ip = 0.0;
+    d_sum += modf(3.75, &ip) + ip;
+    if (fabs(d_sum - 59.772968908) > 1e-6) return 28;
+
+    float f_sum = sinf(1.2f) + cosf(1.2f) + tanf(0.7f) + atan2f(1.0f, 2.0f) +
+                  sqrtf(9.0f) + expf(1.0f) + logf(2.7182818f) + powf(2.0f, 4.0f) +
+                  fmaf(2.5f, 4.0f, 1.5f) + roundf(2.5f) + (float)lroundf(2.6f);
+    if (fabsf(f_sum - 42.818611f) > 1e-4f) return 29;
+
+    // Auto-vectorized NEON FP/int loops (FMOV vec imm, FMLA, FMAXNM/FMINNM, FABS, FNEG, FSQRT, FCVTZS, FCVTN/L, SABD/SABA)
+    double da[64], db[64], dd[64];
+    float fa[64], fb[64], fd[64];
+    int32_t ia[64], ib[64], id[64];
+    for (int i = 0; i < 64; ++i) {
+        da[i] = (double)(i - 32) * 0.25; db[i] = (double)(i % 7) - 3.0;
+        fa[i] = (float)da[i]; fb[i] = (float)db[i];
+        ia[i] = i * 13 - 200; ib[i] = i * 5 - 100;
+    }
+    double ddot = vec_dot_f64(da, db, 64);
+    float fdot = vec_dot_f32(fa, fb, 64);
+    vec_ops_f32(fd, fa, fb, 64);
+    vec_ops_f64(dd, da, db, 64);
+    vec_cvt(id, fd, fa, ia, 64);
+    int32_t ired = vec_i32_red(ia, ib, 64);
+    double vsum = ddot + fdot + (double)ired;
+    for (int i = 0; i < 64; ++i) vsum += dd[i] + fd[i] + (double)id[i];
+    if (fabs(vsum - 18142.173763) > 1e-3) return 30;
 
     char *buf = (char *)malloc(256);
     if (!buf) return 17;
