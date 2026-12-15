@@ -117,7 +117,7 @@ static int rd_sleb(Rd *r, int32_t *out) {
     for (;;) {
         if (rd_u8(r, &b) != 0) return -1;
         if (shift >= 35) return -1;
-        if (shift == 28 && (b & 0xf0u) != 0) return -1;
+        if (shift == 28 && ((b & 0x80u) != 0 || ((b & 0x78u) != 0x00u && (b & 0x78u) != 0x78u))) return -1;
         v |= (uint32_t)(b & 0x7fu) << shift;
         shift += 7;
         if ((b & 0x80u) == 0) break;

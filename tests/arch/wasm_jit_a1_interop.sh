@@ -339,6 +339,12 @@ __attribute__((import_module("vmia"), import_name("syscall")))
 extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
 
 static uint64_t g_acc = 0x123456789abcdef0ULL;
+static int32_t g_tick = 0;
+static uint32_t g_page_a = 0;
+static uint32_t g_page_b = 0;
+
+__attribute__((noinline))
+static int32_t next_tick(void) { return g_tick++; }
 
 __attribute__((noinline))
 static uint64_t pure_mix(uint64_t x, uint64_t y) {
@@ -348,26 +354,50 @@ static uint64_t pure_mix(uint64_t x, uint64_t y) {
 }
 
 __attribute__((noinline))
-static uint64_t step_nested(int i, uint64_t extra) {
-    // Live operand stack values across suspendable syscall under -O2!
-    uint64_t lhs = pure_mix(g_acc, (uint64_t)i);
-    uint64_t res = (uint64_t)vmia_syscall(1000, i, (int64_t)extra, 0, 0, 0, 0);
-    return lhs + res + extra;
+static double rec_mix(int d, int32_t a, int64_t b, float f, double g) {
+    if (d == 0) {
+        int64_t r = vmia_syscall(1000, next_tick(), b, 0, 0, 0, 0);
+        return (double)r + (double)a * 0.5 + (double)f + g;
+    }
+    double sub = rec_mix(d - 1, a + d, b ^ (int64_t)d, f + 0.25f, g * 1.0625);
+    int64_t r2 = vmia_syscall(1000, next_tick(), d, 0, 0, 0, 0);
+    return sub + (double)r2 * 0.125 - (double)f;
 }
 
 __attribute__((export_name("_start")))
 void _start(void) {
+    // Dynamic memory.grow #1 + 5-byte negative SLEB128 i32.const (0xcafebabe)
+    uint32_t p1 = (uint32_t)__builtin_wasm_memory_grow(0, 3);
+    g_page_a = p1 + 2;
+    *(volatile uint32_t *)(uintptr_t)(g_page_a * 65536u + 128u) = 0xcafebabeu;
+
     uint64_t sum = 0;
-    for (int i = 0; i < 20; ++i) {
-        if ((i & 1) == 0) {
-            sum = pure_mix(sum, step_nested(i, (uint64_t)(i * 17)));
-        } else {
-            uint64_t v = (uint64_t)vmia_syscall(1000, i, (int64_t)sum, 0, 0, 0, 0);
-            sum = pure_mix(sum + v, (uint64_t)i);
+    for (int i = 0; i < 6; ++i) {
+        int64_t s1 = vmia_syscall(1000, next_tick(), i, 0, 0, 0, 0);
+        int64_t s2 = 0;
+        switch (i % 4) {
+        case 0: s2 = vmia_syscall(1000, next_tick(), i + 100, 0, 0, 0, 0); break;
+        case 1: s2 = 12345; break;
+        case 2: s2 = vmia_syscall(1000, next_tick(), i + 200, 0, 0, 0, 0) * 3; break;
+        default: s2 = -77; break;
         }
+        sum = pure_mix(sum, (uint64_t)(s1 + s2));
         g_acc = pure_mix(g_acc, sum);
     }
-    vmia_syscall(1001, (int64_t)sum, (int64_t)g_acc, 0, 0, 0, 0);
+
+    // Dynamic memory.grow #2 AFTER mid-run unwind points + 0xdeadbeef sentinel
+    uint32_t p2 = (uint32_t)__builtin_wasm_memory_grow(0, 2);
+    g_page_b = p2 + 1;
+    *(volatile uint32_t *)(uintptr_t)(g_page_b * 65536u + 256u) = 0xdeadbeefu;
+
+    // 8-deep recursion with mixed i32/i64/f32/f64 live spills across syscalls
+    double d = rec_mix(8, 17, 0x123456789aULL, 2.5f, 1.25);
+    uint64_t dbits = 0;
+    __builtin_memcpy(&dbits, &d, 8);
+
+    uint32_t va = *(volatile uint32_t *)(uintptr_t)(g_page_a * 65536u + 128u);
+    uint32_t vb = *(volatile uint32_t *)(uintptr_t)(g_page_b * 65536u + 256u);
+    vmia_syscall(1001, (int64_t)(sum ^ dbits ^ ((uint64_t)va << 32) ^ (uint64_t)vb), (int64_t)g_acc, 0, 0, 0, 0);
 }
 EOF
     "$zig" cc -target wasm32-freestanding -O2 -nostdlib -Wl,--no-entry -Wl,--export=_start \
