@@ -16,7 +16,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include <sys/xattr.h>
 #endif
 #include <unistd.h>
