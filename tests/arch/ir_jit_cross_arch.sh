@@ -37,6 +37,13 @@ cat >"$out/workload.c" <<'EOF'
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__)
+#define __MM_MALLOC_H
+#define _MM_MALLOC_H_INCLUDED
+#include <immintrin.h>
+#endif
 
 static long sys_write(int fd, const void *buf, size_t len) {
 #if defined(__aarch64__)
@@ -103,9 +110,203 @@ __attribute__((noinline)) static uint64_t dense_switch(uint32_t k, uint64_t x) {
     }
 }
 
-__attribute__((noinline)) static uint32_t fib_rec(uint32_t n) {
-    if (n <= 1) return n;
-    return fib_rec(n - 1) + fib_rec(n - 2);
+__attribute__((noinline)) static uint64_t ras_mut_b(uint32_t depth, uint64_t acc);
+
+__attribute__((noinline)) static uint64_t ras_leaf_0(uint64_t x) { return (x ^ UINT64_C(0x517cc1b727220a95)) + 11u; }
+__attribute__((noinline)) static uint64_t ras_leaf_1(uint64_t x) { return (x * 1315423911u) ^ (x >> 13); }
+
+__attribute__((noinline)) static uint64_t ras_mut_a(uint32_t depth, uint64_t acc) {
+    uint64_t (* const fn)(uint64_t) = (depth & 1u) ? ras_leaf_1 : ras_leaf_0;
+    uint64_t v = fn(acc + depth);
+    if (depth == 0) return v;
+    // Depth 24 exceeds the 16-entry circular RAS, testing wrap-around + fallback seamlessly.
+    return ras_mut_b(depth - 1u, v) ^ (v >> 7);
+}
+
+__attribute__((noinline)) static uint64_t ras_mut_b(uint32_t depth, uint64_t acc) {
+    uint64_t v = ras_leaf_0(acc ^ ((uint64_t)depth * 0x9e37u));
+    if (depth == 0) return v;
+    return ras_mut_a(depth - 1u, v + 0x1234u) + (v & 0xffffu);
+}
+
+__attribute__((noinline)) static uint64_t test_simd_and_ras_torture(void) {
+    uint64_t h = UINT64_C(0x243f6a8885a308d3);
+    for (uint32_t r = 0; r < 4; ++r) {
+        h = mix64(h, ras_mut_a(24u, h ^ r));
+    }
+#if defined(__x86_64__)
+    _Alignas(32) static const uint8_t b_a[32] = {
+        0x00, 0x01, 0x7e, 0x7f, 0x80, 0x81, 0xfe, 0xff, 0x10, 0x20, 0x40, 0x7f, 0x80, 0x90, 0xc0, 0xff,
+        0xff, 0x80, 0x7f, 0x00, 0x55, 0xaa, 0x12, 0x34, 0x81, 0x7e, 0x01, 0xfe, 0x7f, 0x80, 0x33, 0xcc,
+    };
+    _Alignas(32) static const uint8_t b_b[32] = {
+        0x00, 0xff, 0x01, 0x7f, 0x80, 0x7f, 0x02, 0xff, 0x0f, 0x10, 0x80, 0x01, 0xff, 0x81, 0x40, 0x01,
+        0x01, 0x80, 0x7f, 0xff, 0xaa, 0x55, 0xf0, 0x0f, 0x80, 0x7f, 0xff, 0x02, 0x01, 0xfe, 0x66, 0x99,
+    };
+    _Alignas(32) static const uint8_t shuf_idx[32] = {
+        0, 15, 7, 0x10, 0x1f, 0x7f, 0x80, 0xff, 3, 12, 0x8f, 1, 8, 4, 0x22, 11,
+        15, 0, 0x80, 2, 0x11, 9, 0xfe, 5, 14, 6, 0x40, 10, 13, 0x99, 1, 3,
+    };
+    __m256i va = _mm256_load_si256((const __m256i *)b_a);
+    __m256i vb = _mm256_load_si256((const __m256i *)b_b);
+    __m256i vi = _mm256_load_si256((const __m256i *)shuf_idx);
+    __m256i acc = _mm256_setzero_si256();
+
+    acc = _mm256_xor_si256(acc, _mm256_adds_epi8(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_adds_epi16(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_subs_epi8(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_subs_epi16(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_adds_epu8(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_adds_epu16(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_subs_epu8(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_subs_epu16(va, vb));
+
+    acc = _mm256_xor_si256(acc, _mm256_cmpgt_epi8(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_cmpgt_epi16(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_cmpgt_epi32(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_cmpgt_epi64(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_cmpeq_epi64(va, vb));
+
+    acc = _mm256_xor_si256(acc, _mm256_min_epi8(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_min_epi16(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_min_epi32(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_max_epi8(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_max_epi16(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_max_epi32(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_min_epu8(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_min_epu16(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_min_epu32(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_max_epu8(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_max_epu16(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_max_epu32(va, vb));
+
+    acc = _mm256_xor_si256(acc, _mm256_mullo_epi16(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_mullo_epi32(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_mul_epu32(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_mul_epi32(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_abs_epi8(va));
+    acc = _mm256_xor_si256(acc, _mm256_abs_epi16(va));
+    acc = _mm256_xor_si256(acc, _mm256_abs_epi32(va));
+    acc = _mm256_xor_si256(acc, _mm256_avg_epu8(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_avg_epu16(va, vb));
+    acc = _mm256_xor_si256(acc, _mm256_shuffle_epi8(va, vi));
+    acc = _mm256_xor_si256(acc, _mm256_permute4x64_epi64(va, 0x1b));
+    acc = _mm256_xor_si256(acc, _mm256_permute4x64_epi64(vb, 0x78));
+    acc = _mm256_xor_si256(acc, _mm256_blend_epi32(va, vb, 0xa5));
+    acc = _mm256_xor_si256(acc, _mm256_blendv_epi8(va, vb, vi));
+
+    __m128i xlo = _mm256_castsi256_si128(va);
+    acc = _mm256_xor_si256(acc, _mm256_cvtepu8_epi16(xlo));
+    acc = _mm256_xor_si256(acc, _mm256_cvtepu8_epi32(xlo));
+    acc = _mm256_xor_si256(acc, _mm256_cvtepu8_epi64(xlo));
+    acc = _mm256_xor_si256(acc, _mm256_cvtepu16_epi32(xlo));
+    acc = _mm256_xor_si256(acc, _mm256_cvtepu16_epi64(xlo));
+    acc = _mm256_xor_si256(acc, _mm256_cvtepu32_epi64(xlo));
+    acc = _mm256_xor_si256(acc, _mm256_cvtepi8_epi16(xlo));
+    acc = _mm256_xor_si256(acc, _mm256_cvtepi8_epi32(xlo));
+    acc = _mm256_xor_si256(acc, _mm256_cvtepi8_epi64(xlo));
+    acc = _mm256_xor_si256(acc, _mm256_cvtepi16_epi32(xlo));
+    acc = _mm256_xor_si256(acc, _mm256_cvtepi16_epi64(xlo));
+    acc = _mm256_xor_si256(acc, _mm256_cvtepi32_epi64(xlo));
+
+    // AVX 256-bit floating-point conversions, blends, min/max (±0.0 + NaN), and cmp predicates 0..7:
+    __m256 fcv = _mm256_cvtepi32_ps(_mm256_set_epi32(-2147483647, 123456789, -42, 0, 1, -1, 65536, 9999999));
+    __m256d dcv = _mm256_cvtepi32_pd(_mm_set_epi32(-2147483647 - 1, 2147483647, -1, 0));
+    float nanf; uint32_t nanbits = 0x7fc00123u; __builtin_memcpy(&nanf, &nanbits, 4);
+    __m256 fp_a = _mm256_set_ps(nanf, -0.0f, +0.0f, 3.5f, -2.25f, 1e-40f, 100.0f, -100.0f);
+    __m256 fp_b = _mm256_set_ps(1.0f, +0.0f, -0.0f, 3.5f, 4.75f,  2.0f,  -50.0f,  50.0f);
+    __m256 fmin1 = _mm256_min_ps(fp_a, fp_b);
+    __m256 fmax1 = _mm256_max_ps(fp_a, fp_b);
+    __m256 fbl   = _mm256_blendv_ps(fcv, fmin1, fp_a);
+    __m256 fpm   = _mm256_permute_ps(fmax1, 0x39);
+    __m256 fcmp0 = _mm256_cmp_ps(fp_a, fp_b, 0);
+    __m256 fcmp1 = _mm256_cmp_ps(fp_a, fp_b, 1);
+    __m256 fcmp2 = _mm256_cmp_ps(fp_a, fp_b, 2);
+    __m256 fcmp4 = _mm256_cmp_ps(fp_a, fp_b, 4);
+    __m256 fcmp5 = _mm256_cmp_ps(fp_a, fp_b, 5);
+    __m256 fcmp6 = _mm256_cmp_ps(fp_a, fp_b, 6);
+    __m256 ord_a = _mm256_set_ps(-0.0f, +0.0f, 1.5f, -3.5f, 8.0f, 8.0f, -12.0f, 0.25f);
+    __m256 ord_b = _mm256_set_ps(+0.0f, -0.0f, 2.5f, -4.5f, 8.0f, 9.0f,  12.0f, 0.25f);
+    __m256 omin  = _mm256_min_ps(ord_a, ord_b);
+    __m256 omax  = _mm256_max_ps(ord_a, ord_b);
+    __m256 ocmp1 = _mm256_cmp_ps(ord_a, ord_b, 1);
+    __m256 ocmp5 = _mm256_cmp_ps(ord_a, ord_b, 5);
+    __m256d dp_a = _mm256_set_pd(-0.0, +0.0, 2.5, -7.5);
+    __m256d dp_b = _mm256_set_pd(+0.0, -0.0, 2.5,  1.25);
+    __m256d dres = _mm256_blendv_pd(_mm256_min_pd(dp_a, dp_b), _mm256_max_pd(dp_a, dcv),
+                                    _mm256_permute4x64_pd(_mm256_cmp_pd(dp_a, dp_b, 2), 0x4e));
+
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(fbl));
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(fpm));
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(fcmp0));
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(fcmp1));
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(fcmp2));
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(fcmp4));
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(fcmp5));
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(fcmp6));
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(omin));
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(omax));
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(ocmp1));
+    acc = _mm256_xor_si256(acc, _mm256_castps_si256(ocmp5));
+    acc = _mm256_xor_si256(acc, _mm256_castpd_si256(dres));
+
+    _Alignas(32) uint64_t out_q[4];
+    _mm256_store_si256((__m256i *)out_q, acc);
+    for (int k = 0; k < 4; ++k) h = mix64(h, out_q[k]);
+#elif defined(__aarch64__)
+    static const uint8_t b_a[16] = {0x00, 0x01, 0x7e, 0x7f, 0x80, 0x81, 0xfe, 0xff, 0x10, 0x40, 0x7f, 0x80, 0x90, 0xc0, 0x55, 0xaa};
+    static const uint8_t b_b[16] = {0x00, 0xff, 0x01, 0x7f, 0x80, 0x7f, 0x02, 0xff, 0x0f, 0x80, 0x01, 0xff, 0x81, 0x40, 0xaa, 0x55};
+    static const uint8_t tbl_i[16] = {0, 15, 7, 16, 17, 31, 127, 128, 255, 3, 12, 143, 1, 8, 4, 11};
+    uint8x16_t ua = vld1q_u8(b_a), ub = vld1q_u8(b_b), ui = vld1q_u8(tbl_i);
+    int8x16_t sa = vreinterpretq_s8_u8(ua), sb = vreinterpretq_s8_u8(ub);
+    int16x8_t sa16 = vreinterpretq_s16_u8(ua), sb16 = vreinterpretq_s16_u8(ub);
+    uint16x8_t ua16 = vreinterpretq_u16_u8(ua), ub16 = vreinterpretq_u16_u8(ub);
+    int32x4_t sa32 = vreinterpretq_s32_u8(ua), sb32 = vreinterpretq_s32_u8(ub);
+    uint32x4_t ua32 = vreinterpretq_u32_u8(ua), ub32 = vreinterpretq_u32_u8(ub);
+    int64x2_t sa64 = vreinterpretq_s64_u8(ua), sb64 = vreinterpretq_s64_u8(ub);
+
+    uint8x16_t acc = veorq_u8(vqaddq_u8(ua, ub), vqsubq_u8(ua, ub));
+    acc = veorq_u8(acc, vreinterpretq_u8_s8(vqaddq_s8(sa, sb)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s8(vqsubq_s8(sa, sb)));
+    acc = veorq_u8(acc, vreinterpretq_u8_u16(vqaddq_u16(ua16, ub16)));
+    acc = veorq_u8(acc, vreinterpretq_u8_u16(vqsubq_u16(ua16, ub16)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s16(vqaddq_s16(sa16, sb16)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s16(vqsubq_s16(sa16, sb16)));
+    acc = veorq_u8(acc, vcgtq_s8(sa, sb));
+    acc = veorq_u8(acc, vcgeq_s8(sa, sb));
+    acc = veorq_u8(acc, vreinterpretq_u8_u16(vcgtq_s16(sa16, sb16)));
+    acc = veorq_u8(acc, vreinterpretq_u8_u32(vcgtq_s32(sa32, sb32)));
+    acc = veorq_u8(acc, vreinterpretq_u8_u64(vcgtq_s64(sa64, sb64)));
+    acc = veorq_u8(acc, vreinterpretq_u8_u64(vceqq_u64(vreinterpretq_u64_s64(sa64), vreinterpretq_u64_s64(sb64))));
+    acc = veorq_u8(acc, vminq_u8(ua, ub));
+    acc = veorq_u8(acc, vmaxq_u8(ua, ub));
+    acc = veorq_u8(acc, vreinterpretq_u8_s8(vminq_s8(sa, sb)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s8(vmaxq_s8(sa, sb)));
+    acc = veorq_u8(acc, vreinterpretq_u8_u16(vminq_u16(ua16, ub16)));
+    acc = veorq_u8(acc, vreinterpretq_u8_u16(vmaxq_u16(ua16, ub16)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s16(vminq_s16(sa16, sb16)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s16(vmaxq_s16(sa16, sb16)));
+    acc = veorq_u8(acc, vreinterpretq_u8_u32(vminq_u32(ua32, ub32)));
+    acc = veorq_u8(acc, vreinterpretq_u8_u32(vmaxq_u32(ua32, ub32)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s32(vminq_s32(sa32, sb32)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s32(vmaxq_s32(sa32, sb32)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s8(vabsq_s8(sa)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s16(vabsq_s16(sa16)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s32(vabsq_s32(sa32)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s8(vnegq_s8(sa)));
+    acc = veorq_u8(acc, vqtbl1q_u8(ua, ui));
+    acc = veorq_u8(acc, vreinterpretq_u8_s32(vmulq_s32(sa32, sb32)));
+    acc = veorq_u8(acc, vreinterpretq_u8_s32(vmull_s16(vget_low_s16(sa16), vget_low_s16(sb16))));
+    acc = veorq_u8(acc, vreinterpretq_u8_u32(vmull_high_u16(ua16, ub16)));
+    acc = veorq_u8(acc, vreinterpretq_u8_u64(vmull_u32(vget_low_u32(ua32), vget_low_u32(ub32))));
+    acc = veorq_u8(acc, vreinterpretq_u8_u64(vmull_high_u32(ua32, ub32)));
+
+    uint64_t out_q[2];
+    vst1q_u8((uint8_t *)out_q, acc);
+    h = mix64(h, out_q[0]);
+    h = mix64(h, out_q[1]);
+#endif
+    return h;
 }
 
 static uint32_t crc32_buf(const uint8_t *p, size_t n) {
@@ -237,8 +438,8 @@ void _start(void) {
         hash = mix64(hash, v);
     }
 
-    // 3. Recursion + unaligned loads/stores + sign extensions + IEEE-754 FP + atomics/div0
-    hash = mix64(hash, fib_rec(12));
+    // 3. Recursion + RAS + AVX2/NEON SIMD + unaligned loads/stores + sign extensions + IEEE-754 FP + atomics/div0
+    hash = mix64(hash, test_simd_and_ras_torture());
     hash = mix64(hash, test_unaligned_and_sext());
     hash = mix64(hash, test_ieee754());
     hash = mix64(hash, test_atomics_and_div0());
@@ -282,9 +483,9 @@ EOF
     "$out/workload.c" -o "$out/guest_aarch64_O0.elf"
 "$zig" cc -target aarch64-linux-musl -O2 -fno-sanitize=undefined -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
     "$out/workload.c" -o "$out/guest_aarch64_O2.elf"
-"$zig" cc -target x86_64-linux-musl -O0 -fno-sanitize=undefined -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+"$zig" cc -target x86_64-linux-musl -O0 -mavx2 -fno-sanitize=undefined -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
     "$out/workload.c" -o "$out/guest_x86_64_O0.elf"
-"$zig" cc -target x86_64-linux-musl -O2 -fno-sanitize=undefined -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+"$zig" cc -target x86_64-linux-musl -O2 -mavx2 -fno-sanitize=undefined -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
     "$out/workload.c" -o "$out/guest_x86_64_O2.elf"
 
 # ---- 2. Cross-arch ELF IR JIT + Lockstep Differential + SMC + Fault runner ----
@@ -417,11 +618,11 @@ static int always_writable(void *ctx, uint64_t pc, size_t len) {
 static int guest_lift(void *ctx, IrBlock *b, uint64_t pc) {
 #if defined(IRJIT_GUEST_AARCH64)
     AArch64LiftSource src = {.ctx = ctx, .fetch = guest_read_code};
-    AArch64LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1};
+    AArch64LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1, .stop_at_call = 1};
     return aarch64_lift_block(b, pc, &src, &opt);
 #elif defined(IRJIT_GUEST_X86_64)
     X86LiftSource src = {.ctx = ctx, .fetch = guest_read_code};
-    X86LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1, .inline_float = 1};
+    X86LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1, .inline_float = 1, .stop_at_call = 1};
     return x86_lift_block(b, pc, &src, &opt);
 #endif
 }
@@ -566,6 +767,16 @@ static int states_equal(const void *a_ptr, const void *b_ptr, uint64_t step, uin
     }
     if (memcmp(a->fx + 160, b->fx + 160, 256) != 0) { // XMM0..XMM15
         fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: XMM mismatch\n",
+                (unsigned long long)step, (unsigned long long)pc);
+        return 0;
+    }
+    if (memcmp(a->ymmh, b->ymmh, sizeof(a->ymmh)) != 0) { // YMM0..YMM15 upper 128-bit halves
+        fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: YMMH mismatch\n",
+                (unsigned long long)step, (unsigned long long)pc);
+        return 0;
+    }
+    if (memcmp(a->fx + 24, b->fx + 24, 4) != 0) { // MXCSR
+        fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: MXCSR mismatch\n",
                 (unsigned long long)step, (unsigned long long)pc);
         return 0;
     }
@@ -1039,6 +1250,120 @@ static int test_smc_and_fault(void) {
             rc = -27;
         }
 #endif
+    }
+    // f) Adversarial RAS chain-index collision (`ret_pc ^ 0x1004` shares identical `ir_jit_chain_index`)
+    //    both BEFORE `ret_pc` is compiled (must NOT poison RAS with collider's body!) and AFTER `ret_pc`
+    //    is compiled (RAS hit must survive chain eviction!), plus SMC overwrite of `ret_pc` (`slot_unlink_chain`).
+    if (rc == 0) {
+        uint64_t caller_pc = 0x6000u;
+        uint64_t callee_pc = 0x6200u;
+#if defined(IRJIT_GUEST_AARCH64)
+        uint64_t ret_pc = caller_pc + 4u;
+        uint64_t col_pc = ret_pc ^ 0x1004u;
+        uint32_t code_caller[3] = {0x94000080u, 0xd28eee00u, 0xd4000001u}; // bl +0x200; movz x0,#0x7770; svc #0
+        uint32_t code_callee[1] = {0xd65f03c0u};                           // ret
+        uint32_t code_col[2]    = {0xd29bd5a0u, 0xd4000001u};              // movz x0,#0xdead; svc #0
+        uint32_t code_ret_smc[2]= {0xd2911100u, 0xd4000001u};              // movz x0,#0x8888; svc #0
+        memcpy(img.mem + caller_pc, code_caller, sizeof(code_caller));
+        memcpy(img.mem + callee_pc, code_callee, sizeof(code_callee));
+        memcpy(img.mem + col_pc, code_col, sizeof(code_col));
+#elif defined(IRJIT_GUEST_X86_64)
+        uint64_t ret_pc = caller_pc + 5u;
+        uint64_t col_pc = ret_pc ^ 0x1004u;
+        uint8_t code_caller[12] = {0xe8, 0xfb, 0x01, 0x00, 0x00, 0xb8, 0x70, 0x77, 0x00, 0x00, 0x0f, 0x05};
+        uint8_t code_callee[1]  = {0xc3};
+        uint8_t code_col[7]     = {0xb8, 0xad, 0xde, 0x00, 0x00, 0x0f, 0x05};
+        uint8_t code_ret_smc[7] = {0xb8, 0x88, 0x88, 0x00, 0x00, 0x0f, 0x05};
+        memcpy(img.mem + caller_pc, code_caller, sizeof(code_caller));
+        memcpy(img.mem + callee_pc, code_callee, sizeof(code_callee));
+        memcpy(img.mem + col_pc, code_col, sizeof(code_col));
+#endif
+        if (ir_jit_chain_index(ret_pc) != ir_jit_chain_index(col_pc)) rc = -28;
+        IrCacheHost ro_host = host;
+        ro_host.writable = NULL; // enable fast->chain + fast->ras publishing
+        ir_jit_flush(&jit);
+        for (int pass = 0; pass < 3 && rc == 0; ++pass) {
+            IrExit rex = {0}; uint64_t ran = 0;
+#if defined(IRJIT_GUEST_AARCH64)
+            AArch64CpuState cst; aarch64_cpu_state_init(&cst, NULL);
+            cst.sp = 0xe000u; cst.pc = col_pc;
+            if (ir_jit_run(&jit, &ro_host, &cst, &mem, 16, &ran, &rex) != 0 || cst.x[0] != 0xdeadu) { rc = -29; break; }
+            cst.pc = caller_pc; cst.x[0] = 0;
+            if (ir_jit_run(&jit, &ro_host, &cst, &mem, 16, &ran, &rex) != 0 ||
+                rex.kind != IR_EXIT_SYSCALL || cst.x[0] != 0x7770u) { rc = -30; break; }
+#elif defined(IRJIT_GUEST_X86_64)
+            X86CpuState cst; x86_cpu_state_init(&cst, NULL);
+            cst.gpr[X86_RSP] = 0xe000u; cst.rip = col_pc;
+            if (ir_jit_run(&jit, &ro_host, &cst, &mem, 16, &ran, &rex) != 0 || cst.gpr[X86_RAX] != 0xdeadu) { rc = -29; break; }
+            cst.rip = caller_pc; cst.gpr[X86_RAX] = 0;
+            if (ir_jit_run(&jit, &ro_host, &cst, &mem, 16, &ran, &rex) != 0 ||
+                rex.kind != IR_EXIT_SYSCALL || cst.gpr[X86_RAX] != 0x7770u) { rc = -30; break; }
+#endif
+        }
+        // 1) Mid-call 2-way IrJitSlot eviction (`slot_unlink_chain` WITHOUT gen bump or arena flush!)
+        //    must scrub `ret_pc` from `fast->ras` before `s->block` is recycled:
+        if (rc == 0) {
+            IrExit rex = {0}; uint64_t ran = 0;
+#if defined(IRJIT_GUEST_AARCH64)
+            AArch64CpuState cst; aarch64_cpu_state_init(&cst, NULL);
+            cst.sp = 0xe000u; cst.pc = caller_pc;
+            if (ir_jit_run(&jit, &ro_host, &cst, &mem, 1, &ran, &rex) != 0 || cst.pc != callee_pc) rc = -31;
+#elif defined(IRJIT_GUEST_X86_64)
+            X86CpuState cst; x86_cpu_state_init(&cst, NULL);
+            cst.gpr[X86_RSP] = 0xe000u; cst.rip = caller_pc;
+            if (ir_jit_run(&jit, &ro_host, &cst, &mem, 1, &ran, &rex) != 0 || cst.rip != callee_pc) rc = -31;
+#endif
+            uint32_t top_slot = jit.fast.ras_top & (IR_JIT_RAS_SIZE - 1u);
+            if (rc == 0 && (jit.fast.ras[top_slot].pc != ret_pc || jit.fast.ras[top_slot].body == 0)) {
+                rc = -32;
+            }
+            // Evict `ret_pc` from the 64-slot (32-set x 2-way) cache by stepping 160 distinct blocks (zero arena flushes):
+            uint64_t flushes_before = jit.stats.arena_flushes;
+            for (uint32_t e = 0; rc == 0 && e < 160u && jit.fast.ras[top_slot].body != 0; ++e) {
+                uint64_t epc = 0x8000u + (uint64_t)e * 16u;
+                IrExit eex = {0};
+#if defined(IRJIT_GUEST_AARCH64)
+                memcpy(img.mem + epc, insn_v1, sizeof(insn_v1));
+                AArch64CpuState est; aarch64_cpu_state_init(&est, NULL); est.pc = epc;
+                if (ir_jit_step(&jit, &ro_host, &est, &mem, &eex) != 0) rc = -33;
+#elif defined(IRJIT_GUEST_X86_64)
+                memcpy(img.mem + epc, insn_v1, sizeof(insn_v1));
+                X86CpuState est; x86_cpu_state_init(&est, NULL); est.rip = epc;
+                if (ir_jit_step(&jit, &ro_host, &est, &mem, &eex) != 0) rc = -33;
+#endif
+            }
+            if (rc == 0 && (jit.fast.ras[top_slot].body != 0 || jit.stats.arena_flushes != flushes_before)) {
+                rc = -34;
+            }
+            // Overwrite `ret_pc` and resume `callee_pc` (`RET`): must NOT jump to evicted slot, must execute new `0x8888`!
+            if (rc == 0) {
+                memcpy(img.mem + ret_pc, code_ret_smc, sizeof(code_ret_smc));
+#if defined(IRJIT_GUEST_AARCH64)
+                if (ir_jit_run(&jit, &ro_host, &cst, &mem, 16, &ran, &rex) != 0 ||
+                    rex.kind != IR_EXIT_SYSCALL || cst.x[0] != 0x8888u) rc = -35;
+#elif defined(IRJIT_GUEST_X86_64)
+                if (ir_jit_run(&jit, &ro_host, &cst, &mem, 16, &ran, &rex) != 0 ||
+                    rex.kind != IR_EXIT_SYSCALL || cst.gpr[X86_RAX] != 0x8888u) rc = -35;
+#endif
+            }
+        }
+        // 2) `mprotect` `map_gen` bump (`sync_fast_ctx`) must also flush `fast->ras`:
+        if (rc == 0) {
+            memcpy(img.mem + caller_pc, code_caller, sizeof(code_caller));
+            atomic_fetch_add(&gen, 1u);
+            IrExit rex = {0}; uint64_t ran = 0;
+#if defined(IRJIT_GUEST_AARCH64)
+            AArch64CpuState cst; aarch64_cpu_state_init(&cst, NULL);
+            cst.sp = 0xe000u; cst.pc = caller_pc;
+            if (ir_jit_run(&jit, &ro_host, &cst, &mem, 16, &ran, &rex) != 0 ||
+                rex.kind != IR_EXIT_SYSCALL || cst.x[0] != 0x7770u) rc = -36;
+#elif defined(IRJIT_GUEST_X86_64)
+            X86CpuState cst; x86_cpu_state_init(&cst, NULL);
+            cst.gpr[X86_RSP] = 0xe000u; cst.rip = caller_pc;
+            if (ir_jit_run(&jit, &ro_host, &cst, &mem, 16, &ran, &rex) != 0 ||
+                rex.kind != IR_EXIT_SYSCALL || cst.gpr[X86_RAX] != 0x7770u) rc = -36;
+#endif
+        }
     }
     ir_jit_destroy(&jit);
     // Audit regressions: unaligned code_buf must be rejected; destroyed IrJit must safely fail step/run

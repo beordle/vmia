@@ -289,12 +289,110 @@ static int lanes(Lift *l, unsigned op, unsigned dst, IrValue s, unsigned imm) {
     case O(PSUBB): case O(PSUBW): case O(PSUBD): case O(PSUBQ):
         d = ir_vec(b, IR_VSUB, op - O(PSUBB), xmm_value(l, dst), s);
         break;
+    case O(PADDSB): case O(PADDSW):
+        d = ir_vec(b, IR_VADDS, op - O(PADDSB), xmm_value(l, dst), s);
+        break;
+    case O(PSUBSB): case O(PSUBSW):
+        d = ir_vec(b, IR_VSUBS, op - O(PSUBSB), xmm_value(l, dst), s);
+        break;
+    case O(PADDUSB): case O(PADDUSW):
+        d = ir_vec(b, IR_VADDUS, op - O(PADDUSB), xmm_value(l, dst), s);
+        break;
+    case O(PSUBUSB): case O(PSUBUSW):
+        d = ir_vec(b, IR_VSUBUS, op - O(PSUBUSB), xmm_value(l, dst), s);
+        break;
     case O(PCMPEQB): case O(PCMPEQW): case O(PCMPEQD): case O(PCMPEQQ):
         d = ir_vec(b, IR_VCMPEQ, op - O(PCMPEQB), xmm_value(l, dst), s);
         break;
-    case O(PMINUB): d = ir_vec(b, IR_VMINU, 0, xmm_value(l, dst), s); break;
-    case O(PMAXUB): d = ir_vec(b, IR_VMAXU, 0, xmm_value(l, dst), s); break;
-    case O(PSHUFD): d = ir_vec_imm(b, IR_VSHUF32, s, imm); break;
+    case O(PCMPGTB): case O(PCMPGTW): case O(PCMPGTD): case O(PCMPGTQ):
+        d = ir_vec(b, IR_VCMPGT, op - O(PCMPGTB), xmm_value(l, dst), s);
+        break;
+    case O(PMINUB): case O(PMINUW): case O(PMINUD):
+        d = ir_vec(b, IR_VMINU, op - O(PMINUB), xmm_value(l, dst), s);
+        break;
+    case O(PMAXUB): case O(PMAXUW): case O(PMAXUD):
+        d = ir_vec(b, IR_VMAXU, op - O(PMAXUB), xmm_value(l, dst), s);
+        break;
+    case O(PMINSB): case O(PMINSW): case O(PMINSD):
+        d = ir_vec(b, IR_VMINS, op - O(PMINSB), xmm_value(l, dst), s);
+        break;
+    case O(PMAXSB): case O(PMAXSW): case O(PMAXSD):
+        d = ir_vec(b, IR_VMAXS, op - O(PMAXSB), xmm_value(l, dst), s);
+        break;
+    case O(PMULLW): case O(PMULLD):
+        d = ir_vec(b, IR_VMUL, op - O(PMULLW) + 1, xmm_value(l, dst), s);
+        break;
+    case O(PMULUDQ): case O(PMULDQ): {
+        IrValue ae = ir_vec_imm(b, IR_VSHUF32, xmm_value(l, dst), 0x08);
+        IrValue be = ir_vec_imm(b, IR_VSHUF32, s, 0x08);
+        d = ir_vec(b, IR_VEXTMUL, 2u | (op == O(PMULUDQ) ? 4u : 0u), ae, be);
+        break;
+    }
+    case O(PABSB): case O(PABSW): case O(PABSD): {
+        unsigned sz = op - O(PABSB);
+        IrValue z = ir_conv(b, IR_ZEXT, IR_V128, lift_const(l, IR_I64, 0));
+        d = ir_vec(b, IR_VMINU, sz, s, ir_vec(b, IR_VSUB, sz, z, s));
+        break;
+    }
+    case O(PAVGB): {
+        IrValue a = xmm_value(l, dst), m7f = ir_vec(b, IR_VSPLAT, 0, lift_const(l, IR_I32, 0x7f), IR_NONE);
+        IrValue half = bin(l, IR_AND, ir_vec(b, IR_VSHRI, 1, bin(l, IR_XOR, a, s), lift_const(l, IR_I64, 1)), m7f);
+        d = ir_vec(b, IR_VSUB, 0, bin(l, IR_OR, a, s), half);
+        break;
+    }
+    case O(PAVGW): {
+        IrValue a = xmm_value(l, dst);
+        d = ir_vec(b, IR_VSUB, 1, bin(l, IR_OR, a, s), ir_vec(b, IR_VSHRI, 1, bin(l, IR_XOR, a, s), lift_const(l, IR_I64, 1)));
+        break;
+    }
+    case O(PMOVZXBW): case O(PMOVZXBD): case O(PMOVZXBQ):
+    case O(PMOVZXWD): case O(PMOVZXWQ): case O(PMOVZXDQ): {
+        IrValue z = ir_conv(b, IR_ZEXT, IR_V128, lift_const(l, IR_I64, 0)), v = as_v128(l, s);
+        if (op <= O(PMOVZXBQ)) v = ir_vec(b, IR_VUNPCKL, 0, v, z);
+        if (op == O(PMOVZXBD) || op == O(PMOVZXBQ) || op == O(PMOVZXWD) || op == O(PMOVZXWQ))
+            v = ir_vec(b, IR_VUNPCKL, 1, v, z);
+        if (op == O(PMOVZXBQ) || op == O(PMOVZXWQ) || op == O(PMOVZXDQ))
+            v = ir_vec(b, IR_VUNPCKL, 2, v, z);
+        d = v;
+        break;
+    }
+    case O(PMOVSXBW): case O(PMOVSXBD): case O(PMOVSXBQ):
+    case O(PMOVSXWD): case O(PMOVSXWQ): case O(PMOVSXDQ): {
+        IrValue z = ir_conv(b, IR_ZEXT, IR_V128, lift_const(l, IR_I64, 0)), v = as_v128(l, s);
+        if (op == O(PMOVSXBW)) {
+            d = ir_vec(b, IR_VSARI, 1, ir_vec(b, IR_VUNPCKL, 0, z, v), lift_const(l, IR_I64, 8));
+        } else if (op == O(PMOVSXBD)) {
+            d = ir_vec(b, IR_VSARI, 2, ir_vec(b, IR_VUNPCKL, 1, z, ir_vec(b, IR_VUNPCKL, 0, z, v)), lift_const(l, IR_I64, 24));
+        } else if (op == O(PMOVSXWD)) {
+            d = ir_vec(b, IR_VSARI, 2, ir_vec(b, IR_VUNPCKL, 1, z, v), lift_const(l, IR_I64, 16));
+        } else {
+            if (op == O(PMOVSXBQ))
+                v = ir_vec(b, IR_VSARI, 2, ir_vec(b, IR_VUNPCKL, 1, z, ir_vec(b, IR_VUNPCKL, 0, z, v)), lift_const(l, IR_I64, 24));
+            else if (op == O(PMOVSXWQ))
+                v = ir_vec(b, IR_VSARI, 2, ir_vec(b, IR_VUNPCKL, 1, z, v), lift_const(l, IR_I64, 16));
+            d = ir_vec(b, IR_VUNPCKL, 2, v, ir_vec(b, IR_VSARI, 2, v, lift_const(l, IR_I64, 31)));
+        }
+        break;
+    }
+    case O(PSHUFD): case O(PERMILPSI): d = ir_vec_imm(b, IR_VSHUF32, s, imm); break;
+    case O(PERMILPDI):
+        d = ir_vec_imm(b, IR_VSHUF32, s, ((imm & 1u) ? 0x0eu : 0x04u) | (((imm >> 1) & 1u) ? 0xe0u : 0x40u));
+        break;
+    case O(PBLENDD): case O(BLENDPS): {
+        unsigned m = imm & 0xfu;
+        if (m == 0) d = xmm_value(l, dst);
+        else if (m == 0xfu) d = s;
+        else {
+            uint64_t mlo = ((m & 1u) ? UINT64_C(0xffffffff) : 0) | ((m & 2u) ? (UINT64_C(0xffffffff) << 32) : 0);
+            uint64_t mhi = ((m & 4u) ? UINT64_C(0xffffffff) : 0) | ((m & 8u) ? (UINT64_C(0xffffffff) << 32) : 0);
+            IrValue mv = (mlo == mhi)
+                             ? ir_vec(b, IR_VSPLAT, 3, lift_const(l, IR_I64, mlo), IR_NONE)
+                             : bin(l, IR_OR, ir_conv(b, IR_ZEXT, IR_V128, lift_const(l, IR_I64, mlo)),
+                                   ir_vec_imm(b, IR_VBSHL, ir_conv(b, IR_ZEXT, IR_V128, lift_const(l, IR_I64, mhi)), 8));
+            d = bin(l, IR_OR, bin(l, IR_AND, mv, s), bin(l, IR_ANDN, mv, xmm_value(l, dst)));
+        }
+        break;
+    }
     case O(PSHUFB): // an index with its top bit set gives 0, else its low four bits choose
         d = ir_vec(b, IR_VSWIZZLE, 0, xmm_value(l, dst),
                    bin(l, IR_AND, s, ir_vec(b, IR_VSPLAT, 0, lift_const(l, IR_I32, 0x8f), IR_NONE)));

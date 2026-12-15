@@ -47,6 +47,9 @@ typedef struct X86LiftOptions {
     // (lift_sse.c): for a tier that compiles the IR, where it is many times faster than the
     // helper's call; an interpreter runs the one call faster than the guards' operations.
     int inline_float;
+    // End a superblock at a direct CALL instead of inlining into the callee, preserving
+    // IR_HINT_CALL / pc_false for Return Address Stack prediction and shared callee compilation.
+    int stop_at_call;
 } X86LiftOptions;
 
 // Lifts the block at `pc` into `b` (whose guest is x86_ir_guest; reset first). 0, or -1 when

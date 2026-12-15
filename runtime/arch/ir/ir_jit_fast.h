@@ -25,6 +25,8 @@ enum {
     IR_JIT_TLB_SIZE = 1u << IR_JIT_TLB_BITS,       // 256 entries
     IR_JIT_CHAIN_BITS = 10,
     IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 1024 entries
+    IR_JIT_RAS_BITS = 4,
+    IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 16 entries
 };
 
 typedef struct IrJitTlbEntry {
@@ -42,6 +44,13 @@ typedef struct IrJitChainEntry {
 } IrJitChainEntry;
 
 _Static_assert(sizeof(IrJitChainEntry) == 16, "IrJitChainEntry must be 16 bytes (index << 4)");
+
+typedef struct IrJitRasEntry {
+    uint64_t pc;       // predicted return guest PC (~0ULL = empty)
+    uintptr_t body;    // (uintptr_t)fn + IR_JIT_BODY_OFFSET (0 when not yet chained)
+} IrJitRasEntry;
+
+_Static_assert(sizeof(IrJitRasEntry) == 16, "IrJitRasEntry must be 16 bytes (index << 4)");
 
 // Relocation records for host pointers embedded inside emitted native machine code, enabling
 // ASLR-safe persistence and restoration of `IrJitShare` code caches across OS processes.
@@ -72,9 +81,10 @@ typedef struct IrJitFastCtx {
     IrExit *exit;                        // +24: current IrExit pointer for 6-arg C slow-path helpers
     uint64_t *values;                    // +32: current SSA scratch array for cold-fault recovery & V128
     uint32_t cur_op_info;                // +40: (op_idx & 0xffffff) | (size_bytes << 24) for slow path
-    uint32_t pad_;                       // +44
+    uint32_t ras_top;                    // +44: circular 16-entry Return Address Stack top index
     IrJitTlbEntry tlb[IR_JIT_TLB_SIZE];  // +48
     IrJitChainEntry chain[IR_JIT_CHAIN_SIZE];
+    IrJitRasEntry ras[IR_JIT_RAS_SIZE];
 } IrJitFastCtx;
 
 static inline uint32_t ir_jit_chain_index(uint64_t pc) {
@@ -89,6 +99,11 @@ static inline void ir_jit_chain_flush(IrJitFastCtx *fast) {
     for (uint32_t i = 0; i < IR_JIT_CHAIN_SIZE; ++i) {
         fast->chain[i].pc = ~UINT64_C(0);
         fast->chain[i].body = 0;
+    }
+    fast->ras_top = 0;
+    for (uint32_t i = 0; i < IR_JIT_RAS_SIZE; ++i) {
+        fast->ras[i].pc = ~UINT64_C(0);
+        fast->ras[i].body = 0;
     }
 }
 
@@ -384,7 +399,9 @@ static inline IrV128 ir_jit_eval_pure(const IrOp *op, IrV128 va, IrV128 vb, IrV1
     case IR_ZEXT: return (IrV128){ir_op_zext(sty, a), 0};
     case IR_SEXT: r = ir_op_sext(sty, ty, a); break;
     case IR_TRUNC: r = ir_op_trunc(ty, a); break;
-    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU:
+    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VCMPGT:
+    case IR_VMINU: case IR_VMAXU: case IR_VMINS: case IR_VMAXS:
+    case IR_VADDS: case IR_VSUBS: case IR_VADDUS: case IR_VSUBUS:
         return ir_op_vlanes((IrOpcode)op->op, 1u << op->aux, va, vb);
     case IR_VEXTMUL: return ir_op_vextmul(op->aux, va, vb);
     case IR_VSPLAT: return ir_op_vsplat(1u << op->aux, a);

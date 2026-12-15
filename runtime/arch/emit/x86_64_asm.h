@@ -568,4 +568,18 @@ static inline void x64_pmovmskb(X64Buf *b, unsigned dst_gpr, unsigned src_xmm) {
     x64_modrm_reg(b, dst_gpr, src_xmm);
 }
 
+static inline void x64_movdqa_rr(X64Buf *b, unsigned dst_xmm, unsigned src_xmm) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x6fu);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+}
+
+static inline void x64_pshufb(X64Buf *b, unsigned dst_xmm, unsigned src_xmm) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x38u); x64_u8(b, 0x00u);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+}
+
 #endif

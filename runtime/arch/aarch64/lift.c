@@ -405,6 +405,45 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
             }
             return 1;
         }
+        if ((opcode == 1 || opcode == 5) && size <= 1) { // SQADD/UQADD (1), SQSUB/UQSUB (5)
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+            IrOpcode iop = (opcode == 1) ? (u ? IR_VADDUS : IR_VADDS) : (u ? IR_VSUBUS : IR_VSUBS);
+            IrValue res = ir_vec(b, iop, size, vn, vm);
+            if (q) {
+                ir_put(b, AARCH64_SLOT_VREG(rd), res);
+            } else {
+                ir_put(b, AARCH64_SLOT_VREG(rd), ir_conv(b, IR_TRUNC, IR_I64, res));
+                ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+            }
+            return 1;
+        }
+        if ((opcode == 6 || opcode == 7) && !u && (size < 3 || q)) { // CMGT (6, u=0), CMGE (7, u=0)
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+            IrValue res = (opcode == 6) ? ir_vec(b, IR_VCMPGT, size, vn, vm)
+                                        : ir_un(b, IR_NOT, ir_vec(b, IR_VCMPGT, size, vm, vn));
+            if (q) {
+                ir_put(b, AARCH64_SLOT_VREG(rd), res);
+            } else {
+                ir_put(b, AARCH64_SLOT_VREG(rd), ir_conv(b, IR_TRUNC, IR_I64, res));
+                ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+            }
+            return 1;
+        }
+        if ((opcode == 12 || opcode == 13) && size <= 2) { // SMAX/UMAX (12), SMIN/UMIN (13)
+            IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+            IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
+            IrOpcode iop = (opcode == 12) ? (u ? IR_VMAXU : IR_VMAXS) : (u ? IR_VMINU : IR_VMINS);
+            IrValue res = ir_vec(b, iop, size, vn, vm);
+            if (q) {
+                ir_put(b, AARCH64_SLOT_VREG(rd), res);
+            } else {
+                ir_put(b, AARCH64_SLOT_VREG(rd), ir_conv(b, IR_TRUNC, IR_I64, res));
+                ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+            }
+            return 1;
+        }
         if (opcode == 17 && u == 1 && (size < 3 || q)) { // CMEQ (register)
             IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
             IrValue vm = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rm));
@@ -602,11 +641,27 @@ static int lift_simd_fast(IrBlock *b, uint32_t insn) {
         return 1;
     }
 
+    // 10. ABS / NEG Vd.{8B,16B,4H,8H,2S,4S}
+    if ((insn & 0x9f3ffc00u) == 0x0e20b800u && size <= 2) {
+        unsigned u = (insn >> 29) & 1u;
+        IrValue vn = ir_get(b, IR_V128, AARCH64_SLOT_VREG(rn));
+        IrValue z = ir_conv(b, IR_ZEXT, IR_V128, ir_const(b, IR_I64, 0));
+        IrValue neg = ir_vec(b, IR_VSUB, size, z, vn);
+        IrValue res = u ? neg : ir_vec(b, IR_VMINU, size, vn, neg);
+        if (q) {
+            ir_put(b, AARCH64_SLOT_VREG(rd), res);
+        } else {
+            ir_put(b, AARCH64_SLOT_VREG(rd), ir_conv(b, IR_TRUNC, IR_I64, res));
+            ir_put(b, AARCH64_SLOT_VREG(rd) + 8u, ir_const(b, IR_I64, 0));
+        }
+        return 1;
+    }
+
     return 0;
 }
 
-static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uint64_t *next_pc, FlagHint *fh,
-                     uint64_t *inline_lr) {
+static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, int stop_at_call,
+                     uint64_t *next_pc, FlagHint *fh, uint64_t *inline_lr) {
     unsigned rd = insn & 31u;
     unsigned rn = (insn >> 5) & 31u;
     unsigned rm = (insn >> 16) & 31u;
@@ -777,7 +832,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
             int64_t off = sext(insn & 0x3ffffffu, 26) * 4;
             uint64_t target = pc + (uint64_t)off;
             if (sf) put_reg(b, 30, 1, 0, ir_const(b, IR_I64, pc + 4u));
-            if (superblock) {
+            if (superblock && (!sf || !stop_at_call)) {
                 if (sf && inline_lr) *inline_lr = (*inline_lr == 0) ? (pc + 4u) : 0;
                 *next_pc = target;
                 return 2;
@@ -1764,6 +1819,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
 int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, const AArch64LiftOptions *options) {
     unsigned max_insns = (options && options->max_insns) ? options->max_insns : AARCH64_LIFT_MAX_INSNS;
     int superblock = options ? options->superblock : 0;
+    int stop_at_call = options ? options->stop_at_call : 0;
     int no_opt = options ? options->no_optimize : 0;
 
     ir_block_reset(b, pc);
@@ -1811,7 +1867,8 @@ int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, co
         uint64_t next_pc = cur + 4u;
         uint32_t op_start = b->nops;
         uint64_t prev_lr = inline_lr;
-        int res = lift_insn(b, cur, insn, superblock && b->nranges < IR_BLOCK_RANGES, &next_pc, &fh, &inline_lr);
+        int res = lift_insn(b, cur, insn, superblock && b->nranges < IR_BLOCK_RANGES, stop_at_call,
+                            &next_pc, &fh, &inline_lr);
         // Invalidate inline_lr if any non-BL instruction wrote X30 or called a state-writing helper.
         if (prev_lr && inline_lr == prev_lr) {
             for (uint32_t oi = op_start; oi < b->nops; ++oi) {

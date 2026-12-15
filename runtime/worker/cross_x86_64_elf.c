@@ -133,6 +133,7 @@ static int guest_lift_x64(void *ctx, IrBlock *b, uint64_t pc) {
         .no_optimize = 0,
         .superblock = 1,
         .inline_float = 1,
+        .stop_at_call = 1,
 #if defined(__APPLE__) && defined(__aarch64__)
         .policy = darwin_x64_isa_policy(),
 #endif
