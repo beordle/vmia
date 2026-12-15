@@ -148,27 +148,65 @@ int native_wasm_run_task(KernelTask *task, const uint8_t *raw_wasm, size_t raw_l
         goto cleanup;
     }
 
-    // Reject unsupported imports (e.g. WASI) up front with a clear diagnostic instead of
-    // silently returning -ENOSYS mid-execution.
+    // Reject unsupported imports (e.g. WASI) and mismatched signatures up front with a clear
+    // diagnostic instead of silently returning -ENOSYS or over-reading args_and_results.
     for (uint32_t i = 0; i < mod.import_count; ++i) {
         const WasmImport *imp = &mod.imports[i];
-        int ok = 0;
-        if (imp->kind == 0 && strcmp(imp->module, "vmia") == 0 && strcmp(imp->name, "syscall") == 0) ok = 1;
-        if (imp->kind == 3 && strcmp(imp->module, "vmia") == 0 && strcmp(imp->name, "__async_base") == 0) ok = 1;
-        if (!ok) {
-            if (err_buf && err_cap) {
-                snprintf(err_buf, err_cap, "native wasm: unsupported import %s.%s (only vmia.syscall is supported)",
-                         imp->module, imp->name);
+        if (imp->kind == 0 && strcmp(imp->module, "vmia") == 0 && strcmp(imp->name, "syscall") == 0) {
+            if (imp->type_idx >= mod.type_count) {
+                set_err(err_buf, err_cap, "native wasm: invalid vmia.syscall type index");
+                goto cleanup;
             }
+            const WasmFuncType *ft = &mod.types[imp->type_idx];
+            int sig_ok = (ft->param_count == 7 && ft->result_count == 1 && ft->results[0] == WASM_VAL_I64);
+            for (uint32_t p = 0; sig_ok && p < 7; ++p) {
+                if (ft->params[p] != WASM_VAL_I64) sig_ok = 0;
+            }
+            if (!sig_ok) {
+                set_err(err_buf, err_cap, "native wasm: vmia.syscall must have signature (i64 x 7) -> i64");
+                goto cleanup;
+            }
+            continue;
+        }
+        if (imp->kind == 3 && strcmp(imp->module, "vmia") == 0 && strcmp(imp->name, "__async_base") == 0) {
+            if (imp->global_val_type != WASM_VAL_I32 || imp->global_mut != 1) {
+                set_err(err_buf, err_cap, "native wasm: vmia.__async_base must be a mutable i32 global");
+                goto cleanup;
+            }
+            continue;
+        }
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "native wasm: unsupported import %s.%s (only vmia.syscall is supported)",
+                     imp->module, imp->name);
+        }
+        goto cleanup;
+    }
+
+    // Validate _start export signature before compiling/executing (prevents args[] overflow).
+    int32_t start_fn = wasm_jit_module_find_export_func(&mod, "_start");
+    if (start_fn < 0 || (uint32_t)start_fn < mod.import_func_count ||
+        (uint32_t)start_fn - mod.import_func_count >= mod.func_count) {
+        set_err(err_buf, err_cap, "native wasm: missing exported defined _start function");
+        goto cleanup;
+    }
+    {
+        uint32_t tidx = mod.func_type_indices[(uint32_t)start_fn - mod.import_func_count];
+        if (tidx >= mod.type_count || mod.types[tidx].param_count != 0 || mod.types[tidx].result_count > 1) {
+            set_err(err_buf, err_cap, "native wasm: _start must take 0 parameters and return at most 1 value");
             goto cleanup;
         }
     }
 
     // Allocate executable JIT buffer (auto-grow up to 64 MiB if a large module overflows).
-    jit_cap = ires.len * 16u;
-    if (jit_cap < 262144u) jit_cap = 262144u;
-    // Page-align up to 64 KiB.
-    jit_cap = (jit_cap + 65535u) & ~(size_t)65535u;
+    const size_t max_jit_cap = (size_t)64u * 1024u * 1024u;
+    if (ires.len > max_jit_cap / 16u) {
+        jit_cap = max_jit_cap;
+    } else {
+        jit_cap = ires.len * 16u;
+        if (jit_cap < 262144u) jit_cap = 262144u;
+        jit_cap = (jit_cap + 65535u) & ~(size_t)65535u;
+        if (jit_cap > max_jit_cap) jit_cap = max_jit_cap;
+    }
     int compiled_ok = 0;
     for (int attempt = 0; attempt < 4; ++attempt) {
         jit_buf = ops->alloc_exec(jit_cap, ops_ctx);
@@ -220,12 +258,14 @@ int native_wasm_run_task(KernelTask *task, const uint8_t *raw_wasm, size_t raw_l
             goto cleanup;
         }
         if (async_global_idx >= 0) {
+            if ((uint64_t)restore_snap->async_base + 16u > inst.mem_size) {
+                set_err(err_buf, err_cap, "native wasm: snapshot async_base out of linear memory bounds");
+                goto cleanup;
+            }
             ctx.has_async_base = 1;
             ctx.async_base = restore_snap->async_base;
             inst.globals[async_global_idx] = restore_snap->async_base;
-            if ((uint64_t)restore_snap->async_base + 16u <= inst.mem_size) {
-                wr_u32_le(inst.mem + restore_snap->async_base, 2u); // REWINDING
-            }
+            wr_u32_le(inst.mem + restore_snap->async_base, 2u); // REWINDING
         }
     } else if (async_global_idx >= 0) {
         uint32_t prev_pages = wasm_jit_memory_grow(&inst, 1);
@@ -236,12 +276,6 @@ int native_wasm_run_task(KernelTask *task, const uint8_t *raw_wasm, size_t raw_l
         ctx.has_async_base = 1;
         ctx.async_base = prev_pages * 65536u;
         inst.globals[async_global_idx] = ctx.async_base;
-    }
-
-    int32_t start_fn = wasm_jit_module_find_export_func(&mod, "_start");
-    if (start_fn < 0) {
-        set_err(err_buf, err_cap, "native wasm: missing exported _start function");
-        goto cleanup;
     }
 
     // Bind zero-copy GuestMemory + GUEST_AARCH64 asm-generic syscall table to the process.
@@ -282,6 +316,9 @@ int native_wasm_run_task(KernelTask *task, const uint8_t *raw_wasm, size_t raw_l
         if (trap == 0) {
             exit_code = 0;
             break;
+        }
+        if (ctx.snap_captured && trap != 0 && ops->refuse_snapshot) {
+            ops->refuse_snapshot("native wasm guest trapped while unwinding for snapshot", ops_ctx);
         }
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "native wasm: guest trapped (code=%d)", trap);
         exit_code = 125;
