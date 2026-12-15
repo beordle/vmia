@@ -47,7 +47,16 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
 - `runtime/engine/wasm_jit/instrument.{h,c}`：纯 C 零 AST 流式插桩器，与 `runtime/embed/js/wasm_stream_instrument.mjs` 1:1 逐字节等价（支持 `vmia.meta` 零毫秒旁路、未染色函数零解码透传、`-O2` 跨调用操作数栈 spill、`br`/`br_if`/`br_table` 深度修正及动态 `vmia.__async_base` 注入）。
 - `runtime/engine/wasm_jit/snapshot.{h,c}`：平台无关 `VMIAWASM` v1 快照编解码与严格边界校验（与 `vmia.mjs` 字节兼容），支持 `wasm_jit_snapshot_apply_mem` 直接恢复非零 64 KiB 线性内存页。
 
-## 7. 验证与后续方向
+## 7. A2 已实现内容（`core/` 零拷贝 syscall 桥接 + `vmia run` 原生 `.wasm` 执行）
+
+- `runtime/worker/native_wasm.{h,c}`（`sources.txt` 中 `[native-wasm]`，架构与 OS 无关）：
+  - 直接通过 `GuestMemory.fixed_backing = inst->mem` 将 `WasmJitInstance` 线性内存零拷贝映射给 `core/` Linux 内核（`core/` 零改动），每次 `vmia.syscall(nr, a0..a5)` 刷新内存基址后直接路由至 `linux_aarch64_syscall()`；
+  - 可执行内存分配、W^X 切换（Darwin `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate`，Linux `mmap` + `__builtin___clear_cache`）与目标 JIT 编译器通过 `NativeWasmExecOps` 注入；
+  - 自动按需扩容 JIT 缓冲并预留 `const WasmJitSnapshot *restore_snap` 恢复入口（供 A3 `vmia restore` 直接复用）。
+- `runtime/worker/darwin_aarch64.c` 与 `runtime/worker/linux_x86_64.c`（含 `linux_aarch64.c`）：在首程序加载时识别 `\0asm` 魔数，直接路由至 `native_wasm_run_task`。
+- `tests/arch/native_wasm_run_smoke.sh`：在真实 `vmia` 二进制下执行 359 KB 上游 Zstandard `.wasm` 客体，完整验证 `--root` VFS `openat`/`read`/`write`/`close`/`uname`/`getpid`/`exit_group(42)`。
+
+## 8. 验证与后续方向
 
 - **已验证**：
   - M1/M2/M3（AArch64）：`test_aarch64_asm.c`、`test_ir_emit_aarch64.c`、`test_wasm_jit_aarch64.c` 在 Apple Silicon `MAP_JIT` 与严格 ASan+UBSan 下全部通过，且实机跑通 387 KB 上游 Zstandard 解压。

@@ -178,6 +178,8 @@
 #include "host/posix/usage.h"
 
 #include <assert.h>
+#include "worker/native_wasm.h"
+
 #include <errno.h>
 #include <limits.h>
 #include <fcntl.h>
@@ -2874,6 +2876,40 @@ static void open_handoff(const RunSpec *spec) {
     if (why) fail_setting("--handoff", why);
 }
 
+static void *linux_wasm_alloc_exec(size_t bytes, void *ctx) {
+    (void)ctx;
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+static void linux_wasm_end_write(void *buf, size_t code_bytes, size_t alloc_bytes, void *ctx) {
+    (void)alloc_bytes;
+    (void)ctx;
+#if defined(__aarch64__)
+    if (code_bytes > 0) __builtin___clear_cache((char *)buf, (char *)buf + code_bytes);
+#else
+    (void)buf;
+    (void)code_bytes;
+#endif
+}
+static void linux_wasm_free_exec(void *buf, size_t bytes, void *ctx) {
+    (void)ctx;
+    munmap(buf, bytes);
+}
+static int linux_wasm_compile(const WasmJitModule *mod, void *buf, size_t cap_bytes, WasmJitCompiled *out) {
+#if defined(__aarch64__)
+    return wasm_jit_compile_a64(mod, (uint32_t *)buf, cap_bytes / 4u, out);
+#else
+    return wasm_jit_compile_x64(mod, (uint8_t *)buf, cap_bytes, out);
+#endif
+}
+static const NativeWasmExecOps linux_wasm_ops = {
+    .alloc_exec = linux_wasm_alloc_exec,
+    .begin_write = NULL,
+    .end_write = linux_wasm_end_write,
+    .free_exec = linux_wasm_free_exec,
+    .compile = linux_wasm_compile,
+};
+
 int instance_run(const RunSpec *spec) {
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
         fail("--engine hv is only supported on macOS Apple Silicon");
@@ -3102,6 +3138,21 @@ int instance_run(const RunSpec *spec) {
         int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
                                      environment.count, (char *const *)environment.items, &prepared->program.exec);
         free(environment.items);
+        if (!error && native_wasm_is_magic(prepared->program.exec.contents.data, prepared->program.exec.contents.size)) {
+            kernel_process_show(&self->process, &prepared->program.exec);
+            kernel_task_name_after(&self->main_thread.task, &prepared->program.exec);
+            posix_detach_ready();
+            self->main_thread.guest.tid = (uint32_t)gettid();
+            self->live_threads = 1;
+            kernel_task_link(&self->main_thread.task);
+            char wasm_err[256] = {0};
+            int status = native_wasm_run_task(&self->main_thread.task, prepared->program.exec.contents.data,
+                                              prepared->program.exec.contents.size, &linux_wasm_ops, NULL, NULL,
+                                              wasm_err, sizeof(wasm_err));
+            kernel_exec_release(&prepared->program.exec);
+            if (status == 125 && wasm_err[0]) fprintf(stderr, "vmia: %s\n", wasm_err);
+            _exit(status);
+        }
         if (!error) error = kernel_program_prepare(&self->kernel_files, LINUX_GUEST_MACHINE, &prepared->program);
         if (error) {
             fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));
