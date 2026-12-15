@@ -340,17 +340,18 @@ static void lsd_register_scheme(struct KernelTask *task, const char *scheme, con
     kernel_ptable_lock_word(inst->processes, &lsd->lock);
     for (uint32_t i = 0; i < lsd->scheme_count && i < KERNEL_DARWIN_URL_SCHEMES_MAX; ++i) {
         if (!strcmp(lsd->schemes[i].scheme, low)) {
-            snprintf(lsd->schemes[i].bundle_id, sizeof(lsd->schemes[i].bundle_id), "%s",
-                     bundle_id ? bundle_id : "");
+            snprintf(lsd->schemes[i].bundle_id, sizeof(lsd->schemes[i].bundle_id), "%.*s",
+                     (int)(sizeof(lsd->schemes[i].bundle_id) - 1), bundle_id ? bundle_id : "");
             kernel_ptable_unlock_word(&lsd->lock);
             return;
         }
     }
     if (lsd->scheme_count < KERNEL_DARWIN_URL_SCHEMES_MAX) {
         uint32_t idx = lsd->scheme_count++;
-        snprintf(lsd->schemes[idx].scheme, sizeof(lsd->schemes[idx].scheme), "%s", low);
-        snprintf(lsd->schemes[idx].bundle_id, sizeof(lsd->schemes[idx].bundle_id), "%s",
-                 bundle_id ? bundle_id : "");
+        snprintf(lsd->schemes[idx].scheme, sizeof(lsd->schemes[idx].scheme), "%.*s",
+                 (int)(sizeof(lsd->schemes[idx].scheme) - 1), low);
+        snprintf(lsd->schemes[idx].bundle_id, sizeof(lsd->schemes[idx].bundle_id), "%.*s",
+                 (int)(sizeof(lsd->schemes[idx].bundle_id) - 1), bundle_id ? bundle_id : "");
     }
     kernel_ptable_unlock_word(&lsd->lock);
 }

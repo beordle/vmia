@@ -176,6 +176,7 @@ static void test_darwin_mdns_ipc(void) {
 
     const GuestFdResource *res = guest_fd_get(&table, fd);
     CHECK(res != NULL && res->ops != NULL && res->ops->write != NULL && res->ops->read != NULL);
+    if (!res || !res->ops || !res->ops->write || !res->ops->read) return;
 
     // 1. connection_request (op = 1) -> 4-byte status 0.
     uint8_t req[128];

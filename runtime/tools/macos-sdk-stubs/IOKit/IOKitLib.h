@@ -20,6 +20,9 @@ kern_return_t IOConnectCallMethod(mach_port_t connection, uint32_t selector, con
                                   uint32_t inputCnt, const void *inputStruct, size_t inputStructCnt,
                                   uint64_t *output, uint32_t *outputCnt, void *outputStruct,
                                   size_t *outputStructCnt);
+kern_return_t IOConnectCallScalarMethod(mach_port_t connection, uint32_t selector, const uint64_t *input,
+                                        uint32_t inputCnt, uint64_t *output, uint32_t *outputCnt);
+kern_return_t IOConnectTrap1(io_connect_t connect, uint32_t index, uintptr_t p1);
 kern_return_t IOConnectTrap6(io_connect_t connect, uint32_t index, uintptr_t p1, uintptr_t p2, uintptr_t p3,
                              uintptr_t p4, uintptr_t p5, uintptr_t p6);
 

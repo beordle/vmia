@@ -102,12 +102,14 @@ static unsigned char *trustd_vfs_read_file(KernelFiles *files, const char *path,
                 else if (res.ops && res.ops->read)
                     n = res.ops->read(res.metadata, buf + total, cap - total, 0);
                 if (n <= 0) break;
+                if ((size_t)n > cap - total) n = (int64_t)(cap - total);
                 total += (size_t)n;
             }
             if (total == 0) {
                 free(buf);
                 buf = NULL;
             } else {
+                if (total > cap) total = cap;
                 buf[total] = '\0';
                 *len_out = total;
             }
