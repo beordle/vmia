@@ -1,0 +1,801 @@
+use naga::back::wgsl;
+use naga::front::glsl::{Frontend, Options};
+use naga::valid::{Capabilities, ValidationFlags, Validator};
+use naga::{AddressSpace, Handle, Module, ScalarKind, ShaderStage, Type, TypeInner, VectorSize};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::slice;
+
+#[derive(Serialize, Clone, Debug)]
+pub struct UniformField {
+    pub name: String,
+    pub offset: u32,
+    pub size: u32,
+    pub kind: String,
+    pub stage_mask: u32, // 1 = vs, 2 = fs, 3 = both
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct AttribInfo {
+    pub name: String,
+    pub location: u32,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct TextureInfo {
+    pub name: String,
+    pub group: u32,
+    pub tex_binding: u32,
+    pub sampler_binding: u32,
+    pub stage_mask: u32,
+}
+
+#[derive(Serialize, Debug)]
+pub struct CompileResult {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vs_wgsl: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fs_wgsl: Option<String>,
+    pub vs_ubo_size: u32,
+    pub fs_ubo_size: u32,
+    pub uniforms: Vec<UniformField>,
+    pub attribs: Vec<AttribInfo>,
+    pub textures: Vec<TextureInfo>,
+}
+
+struct NormalizedShader {
+    glsl450: String,
+    attribs: Vec<AttribInfo>,
+    out_locs: HashMap<String, u32>,
+    tex_bindings: Vec<(String, u32, u32)>, // (name, tex_binding, sampler_binding)
+    has_ubo: bool,
+}
+
+fn strip_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn is_sampler_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "sampler2D"
+            | "isampler2D"
+            | "usampler2D"
+            | "sampler2DShadow"
+            | "samplerCube"
+            | "sampler3D"
+            | "sampler2DArray"
+            | "sampler1D"
+            | "sampler2DMS"
+    )
+}
+
+fn texture_type_for_sampler(ty: &str) -> &'static str {
+    match ty {
+        "isampler2D" => "itexture2D",
+        "usampler2D" => "utexture2D",
+        "samplerCube" => "textureCube",
+        "sampler3D" => "texture3D",
+        "sampler2DArray" => "texture2DArray",
+        "sampler2DShadow" => "texture2D",
+        _ => "texture2D",
+    }
+}
+
+fn sampler_kind_for_sampler(ty: &str) -> &'static str {
+    if ty == "sampler2DShadow" {
+        "samplerShadow"
+    } else {
+        "sampler"
+    }
+}
+
+fn replace_ident_word(src: &str, ident: &str, replacement: &str) -> String {
+    let bytes = src.as_bytes();
+    let id = ident.as_bytes();
+    let mut out = String::with_capacity(src.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + id.len() <= bytes.len() && &bytes[i..i + id.len()] == id {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
+            let next_ok = i + id.len() == bytes.len()
+                || !(bytes[i + id.len()].is_ascii_alphanumeric() || bytes[i + id.len()] == b'_');
+            if prev_ok && next_ok {
+                out.push_str(replacement);
+                i += id.len();
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Normalize OpenGL GLSL (110/140/150/300es/330/450) into valid Vulkan GLSL 450 for naga::front::glsl.
+fn normalize_opengl_glsl(
+    raw: &str,
+    stage: ShaderStage,
+    ubo_binding: u32,
+    next_tex_binding: &mut u32,
+    vs_out_locs: &HashMap<String, u32>,
+) -> NormalizedShader {
+    let clean = strip_comments(raw);
+    let is_vs = stage == ShaderStage::Vertex;
+
+    let mut is_v110 = false;
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut ubo_members: Vec<String> = Vec::new();
+    let mut bool_uniforms: Vec<String> = Vec::new();
+    let mut struct_bool_fields: Vec<String> = Vec::new();
+    let mut sampler_decls: Vec<(String, String, u32, u32)> = Vec::new(); // (orig_ty, name, tex_b, samp_b)
+    let mut attribs: Vec<AttribInfo> = Vec::new();
+    let mut out_locs: HashMap<String, u32> = HashMap::new();
+    let mut next_in_loc: u32 = 0;
+    let mut next_out_loc: u32 = 0;
+
+    // Collect top-level statements by tracking brace depth.
+    // Keep preprocessor directives (#...) line-by-line.
+    let mut depth: i32 = 0;
+    let mut cur_stmt = String::new();
+    let mut top_items: Vec<(bool, String)> = Vec::new(); // (is_preproc, text)
+
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            if !cur_stmt.trim().is_empty() {
+                top_items.push((false, std::mem::take(&mut cur_stmt)));
+            }
+            if trimmed.starts_with("#version") {
+                if trimmed.contains("110") || trimmed.contains("120") {
+                    is_v110 = true;
+                }
+                continue; // we emit #version 450 at the top
+            }
+            if trimmed.starts_with("#extension") {
+                continue;
+            }
+            top_items.push((true, line.to_string()));
+            continue;
+        }
+        for ch in line.chars() {
+            cur_stmt.push(ch);
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        depth = 0;
+                        // Wait for ';' if struct, or flush if function body
+                        let t = cur_stmt.trim_start();
+                        if !t.starts_with("struct") && !t.starts_with("layout") && !t.starts_with("uniform") {
+                            top_items.push((false, std::mem::take(&mut cur_stmt)));
+                        }
+                    }
+                }
+                ';' if depth == 0 => {
+                    top_items.push((false, std::mem::take(&mut cur_stmt)));
+                }
+                _ => {}
+            }
+        }
+        cur_stmt.push('\n');
+    }
+    if !cur_stmt.trim().is_empty() {
+        top_items.push((false, cur_stmt));
+    }
+
+    // Track where to insert the UBO (right before the first function, after any preceding structs/consts).
+    let mut ubo_insert_idx: Option<usize> = None;
+    let mut seen_func = false;
+
+    for (is_preproc, item) in top_items {
+        if is_preproc {
+            lines_out.push(item);
+            continue;
+        }
+        let mut s = item.trim().to_string();
+        if s.is_empty() {
+            continue;
+        }
+
+        // Struct definitions: replace `bool field;` with `uint _vmia_b_field;` for WGSL uniform host-shareability.
+        if s.starts_with("struct ") {
+            let mut rewritten = String::new();
+            for line in s.lines() {
+                let lt = line.trim();
+                if let Some(rest) = lt.strip_prefix("bool ") {
+                    let fname = rest.trim_end_matches(';').trim();
+                    if !fname.is_empty() && !fname.contains(' ') {
+                        struct_bool_fields.push(fname.to_string());
+                        rewritten.push_str(&format!("    uint _vmia_b_{};\n", fname));
+                        continue;
+                    }
+                }
+                rewritten.push_str(line);
+                rewritten.push('\n');
+            }
+            lines_out.push(rewritten.trim_end().to_string());
+            if !seen_func {
+                ubo_insert_idx = Some(lines_out.len());
+            }
+            continue;
+        }
+
+        // Top-level const declarations before first function (e.g. `const int SAMPLE_COUNT = 16;`)
+        if s.starts_with("const ") {
+            lines_out.push(s);
+            if !seen_func {
+                ubo_insert_idx = Some(lines_out.len());
+            }
+            continue;
+        }
+
+        // Skip function definitions / prototypes (contain '(' at top level before '=' or ';')
+        let before_eq = s.split('=').next().unwrap_or(&s);
+        let is_func = before_eq.contains('(') && !before_eq.trim_start().starts_with("layout");
+        if is_func {
+            if !seen_func {
+                seen_func = true;
+                if ubo_insert_idx.is_none() {
+                    ubo_insert_idx = Some(lines_out.len());
+                }
+            }
+            lines_out.push(s);
+            continue;
+        }
+
+        // Normalize legacy 110 qualifiers
+        if is_v110 {
+            if let Some(rest) = s.strip_prefix("attribute ") {
+                s = format!("in {}", rest);
+            } else if let Some(rest) = s.strip_prefix("varying ") {
+                s = format!("{} {}", if is_vs { "out" } else { "in" }, rest);
+            }
+        }
+
+        // Strip noperspective
+        s = s.replace("noperspective ", "");
+
+        // Strip precision statements (not needed in GLSL 450)
+        if s.starts_with("precision ") {
+            continue;
+        }
+
+        // Already has layout(location = ...) or layout(binding = ...)
+        if s.starts_with("layout") {
+            lines_out.push(s);
+            continue;
+        }
+
+        // Parse simple top-level declaration: [qualifiers...] <type> <decl_list>;
+        let no_semi = s.trim_end_matches(';').trim();
+        let tokens: Vec<&str> = no_semi.split_whitespace().collect();
+        if tokens.len() >= 3 {
+            let mut idx = 0;
+            let mut storage = "";
+            let mut interp_quals: Vec<&str> = Vec::new();
+            while idx < tokens.len() {
+                match tokens[idx] {
+                    "uniform" | "in" | "out" => {
+                        storage = tokens[idx];
+                        idx += 1;
+                    }
+                    "flat" | "smooth" | "centroid" | "sample" | "invariant" => {
+                        interp_quals.push(tokens[idx]);
+                        idx += 1;
+                    }
+                    "highp" | "mediump" | "lowp" => {
+                        idx += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if !storage.is_empty() && idx + 1 < tokens.len() && !s.contains('{') {
+                let ty = tokens[idx];
+                let rest = tokens[idx + 1..].join(" ");
+                // Strip any default initializer `= ...` for uniform/in/out
+                let decls_str = rest.split('=').next().unwrap_or(&rest).trim();
+
+                if storage == "uniform" {
+                    for part in decls_str.split(',') {
+                        let p = part.trim();
+                        if p.is_empty() {
+                            continue;
+                        }
+                        let name = p.split('[').next().unwrap_or(p).trim();
+                        if is_sampler_type(ty) {
+                            let tb = *next_tex_binding;
+                            let sb = tb + 1;
+                            *next_tex_binding += 2;
+                            sampler_decls.push((ty.to_string(), name.to_string(), tb, sb));
+                        } else if ty == "bool" {
+                            bool_uniforms.push(name.to_string());
+                            let arr = if let Some(bi) = p.find('[') { &p[bi..] } else { "" };
+                            ubo_members.push(format!("    uint _vmia_b_{}{};", name, arr));
+                        } else {
+                            ubo_members.push(format!("    {} {};", ty, p));
+                        }
+                    }
+                    continue;
+                } else if storage == "in" || storage == "out" {
+                    let qstr = if interp_quals.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} ", interp_quals.join(" "))
+                    };
+                    for part in decls_str.split(',') {
+                        let p = part.trim();
+                        if p.is_empty() {
+                            continue;
+                        }
+                        let name = p.split('[').next().unwrap_or(p).trim();
+                        let loc = if is_vs && storage == "in" {
+                            let l = next_in_loc;
+                            next_in_loc += 1;
+                            attribs.push(AttribInfo {
+                                name: name.to_string(),
+                                location: l,
+                            });
+                            l
+                        } else if is_vs && storage == "out" {
+                            let l = next_out_loc;
+                            next_out_loc += 1;
+                            out_locs.insert(name.to_string(), l);
+                            l
+                        } else if !is_vs && storage == "in" {
+                            if let Some(&l) = vs_out_locs.get(name) {
+                                l
+                            } else {
+                                // Geometry-shader intermediate input not emitted by VS (e.g. dashed_thick_lines):
+                                // bind as a safe constant so WebGPU pipeline validation succeeds cleanly.
+                                let init = if ty.starts_with('i') || ty.starts_with('u') {
+                                    format!("{}(0)", ty)
+                                } else {
+                                    format!("{}(1.0)", ty)
+                                };
+                                lines_out.push(format!("const {} {} = {};", ty, p, init));
+                                continue;
+                            }
+                        } else {
+                            let l = next_out_loc;
+                            next_out_loc += 1;
+                            l
+                        };
+                        lines_out.push(format!("layout(location = {}) {}{} {} {};", loc, qstr, storage, ty, p));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        lines_out.push(s);
+    }
+
+    // Build UBO + sampler declarations block
+    let mut injected: Vec<String> = Vec::new();
+    let has_ubo = !ubo_members.is_empty();
+    if has_ubo {
+        injected.push(format!(
+            "layout(set = 0, binding = {}, std140) uniform _VmiaUBO {{\n{}\n}};",
+            ubo_binding,
+            ubo_members.join("\n")
+        ));
+    }
+    let mut tex_bindings = Vec::new();
+    for (orig_ty, name, tb, sb) in &sampler_decls {
+        let tex_ty = texture_type_for_sampler(orig_ty);
+        let samp_ty = sampler_kind_for_sampler(orig_ty);
+        injected.push(format!("layout(set = 0, binding = {}) uniform {} _vmia_t_{};", tb, tex_ty, name));
+        injected.push(format!("layout(set = 0, binding = {}) uniform {} _vmia_s_{};", sb, samp_ty, name));
+        tex_bindings.push((name.clone(), *tb, *sb));
+    }
+    if is_v110 && !is_vs {
+        injected.push("layout(location = 0) out vec4 _vmia_frag_color;".to_string());
+    }
+
+    let ins = ubo_insert_idx.unwrap_or(0).min(lines_out.len());
+    for (i, decl) in injected.into_iter().enumerate() {
+        lines_out.insert(ins + i, decl);
+    }
+
+    let mut joined = format!("#version 450\n{}\n", lines_out.join("\n"));
+
+    // Replace bool uniform references with (_vmia_b_<name> != 0u)
+    for bname in &bool_uniforms {
+        // Only replace after the UBO declaration
+        if let Some(pos) = joined.find("};") {
+            let (head, tail) = joined.split_at(pos + 2);
+            let new_tail = replace_ident_word(tail, bname, &format!("(_vmia_b_{} != 0u)", bname));
+            joined = format!("{}{}", head, new_tail);
+        }
+    }
+
+    // Replace sampler2D usages across the whole shader (including earlier #define macros):
+    // - texelFetch(name, ...) -> texelFetch(_vmia_t_name, ...)
+    // - textureSize(name, ...) -> textureSize(_vmia_t_name, ...)
+    // - other whole-word `name` -> `orig_ty(_vmia_t_name, _vmia_s_name)`
+    //   (note: `_vmia_t_name` and `_vmia_s_name` do not match whole-word `name`!)
+    for (orig_ty, name, _, _) in &sampler_decls {
+        let combined = format!("{}(_vmia_t_{}, _vmia_s_{})", orig_ty, name, name);
+        joined = joined.replace(&format!("texelFetch({},", name), &format!("texelFetch(_vmia_t_{},", name));
+        joined = joined.replace(&format!("texelFetch( {},", name), &format!("texelFetch(_vmia_t_{},", name));
+        joined = joined.replace(&format!("textureSize({},", name), &format!("textureSize(_vmia_t_{},", name));
+        joined = joined.replace(&format!("textureSize( {},", name), &format!("textureSize(_vmia_t_{},", name));
+        joined = replace_ident_word(&joined, name, &combined);
+    }
+
+    // Inline local `const int NAME = NUM;` inside array-length brackets `[NAME]` for naga glsl-in.
+    {
+        let mut const_ints: Vec<(String, String)> = Vec::new();
+        for line in joined.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("const int ") {
+                if let Some((lhs, rhs)) = rest.split_once('=') {
+                    let k = lhs.trim();
+                    let v = rhs.trim().trim_end_matches(';').trim();
+                    if !k.is_empty() && !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+                        const_ints.push((k.to_string(), v.to_string()));
+                    }
+                }
+            }
+        }
+        for (k, v) in const_ints {
+            joined = joined.replace(&format!("[{}]", k), &format!("[{}]", v));
+        }
+    }
+
+    // Replace struct bool member accesses `.field` -> `(._vmia_b_field != 0u)`
+    for bf in &struct_bool_fields {
+        let dot = format!(".{}", bf);
+        let bytes = joined.as_bytes();
+        let needle = dot.as_bytes();
+        let mut out = String::with_capacity(joined.len() + 32);
+        let mut i = 0;
+        while i < bytes.len() {
+            if i + needle.len() <= bytes.len() && &bytes[i..i + needle.len()] == needle {
+                let next_ok = i + needle.len() == bytes.len()
+                    || !(bytes[i + needle.len()].is_ascii_alphanumeric() || bytes[i + needle.len()] == b'_');
+                if next_ok {
+                    // Wrap `expr.field` -> `(expr._vmia_b_field != 0u)` by replacing `.field` with `._vmia_b_field != 0u`
+                    out.push_str(&format!("._vmia_b_{} != 0u", bf));
+                    i += needle.len();
+                    continue;
+                }
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        joined = out;
+    }
+
+    // OpenGL -> Vulkan builtin names
+    joined = replace_ident_word(&joined, "gl_VertexID", "gl_VertexIndex");
+    joined = replace_ident_word(&joined, "gl_InstanceID", "gl_InstanceIndex");
+
+    if is_v110 {
+        joined = joined.replace("texture2D(", "texture(");
+        if !is_vs {
+            joined = replace_ident_word(&joined, "gl_FragColor", "_vmia_frag_color");
+        }
+    }
+
+    NormalizedShader {
+        glsl450: joined,
+        attribs,
+        out_locs,
+        tex_bindings,
+        has_ubo,
+    }
+}
+
+fn type_kind_str(ty: &Type) -> String {
+    match ty.inner {
+        TypeInner::Scalar(s) => match s.kind {
+            ScalarKind::Float => "f32".into(),
+            ScalarKind::Sint => "i32".into(),
+            ScalarKind::Uint => "u32".into(),
+            ScalarKind::Bool => "bool".into(),
+            _ => "other".into(),
+        },
+        TypeInner::Vector { size, scalar } => {
+            let n = match size {
+                VectorSize::Bi => 2,
+                VectorSize::Tri => 3,
+                VectorSize::Quad => 4,
+            };
+            let p = match scalar.kind {
+                ScalarKind::Float => "f",
+                ScalarKind::Sint => "i",
+                ScalarKind::Uint => "u",
+                _ => "x",
+            };
+            format!("vec{}{}", n, p)
+        }
+        TypeInner::Matrix { columns, rows, .. } => {
+            let c = match columns {
+                VectorSize::Bi => 2,
+                VectorSize::Tri => 3,
+                VectorSize::Quad => 4,
+            };
+            let r = match rows {
+                VectorSize::Bi => 2,
+                VectorSize::Tri => 3,
+                VectorSize::Quad => 4,
+            };
+            format!("mat{}x{}f", c, r)
+        }
+        _ => "other".into(),
+    }
+}
+
+fn collect_ubo_fields(
+    module: &Module,
+    ty_handle: Handle<Type>,
+    prefix: &str,
+    base_offset: u32,
+    stage_mask: u32,
+    out: &mut Vec<UniformField>,
+) {
+    let ty = &module.types[ty_handle];
+    match &ty.inner {
+        TypeInner::Struct { members, .. } => {
+            for m in members {
+                let raw_name = m.name.as_deref().unwrap_or("");
+                let clean_name = raw_name.strip_prefix("_vmia_b_").unwrap_or(raw_name);
+                let full = if prefix.is_empty() {
+                    clean_name.to_string()
+                } else {
+                    format!("{}.{}", prefix, clean_name)
+                };
+                collect_ubo_fields(module, m.ty, &full, base_offset + m.offset, stage_mask, out);
+            }
+        }
+        TypeInner::Array { base, size: naga::ArraySize::Constant(n), stride } => {
+            for i in 0..n.get() {
+                let full = format!("{}[{}]", prefix, i);
+                collect_ubo_fields(module, *base, &full, base_offset + i * stride, stage_mask, out);
+            }
+        }
+        _ => {
+            let size = ty.inner.size(module.to_ctx());
+            out.push(UniformField {
+                name: prefix.to_string(),
+                offset: base_offset,
+                size,
+                kind: type_kind_str(ty),
+                stage_mask,
+            });
+        }
+    }
+}
+
+fn rewrite_wgsl_texture_sample_level(wgsl: &str) -> String {
+    // Rewrite `textureSample(a, b, c)` -> `textureSampleLevel(a, b, c, 0.0)`
+    // and `textureSampleBias(a, b, c, d)` -> `textureSampleLevel(a, b, c, 0.0)`
+    fn rewrite_call(src: &str, name: &str, drop_last_arg: bool) -> String {
+        let needle = format!("{}(", name);
+        let bytes = src.as_bytes();
+        let mut out = String::with_capacity(src.len() + 64);
+        let mut i = 0;
+        while i < bytes.len() {
+            if src[i..].starts_with(&needle)
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                let start_args = i + needle.len();
+                let mut depth = 1i32;
+                let mut j = start_args;
+                let mut last_comma = None;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        b',' if depth == 1 => last_comma = Some(j),
+                        _ => {}
+                    }
+                    if depth > 0 {
+                        j += 1;
+                    }
+                }
+                if depth == 0 {
+                    let args_end = if drop_last_arg { last_comma.unwrap_or(j) } else { j };
+                    out.push_str("textureSampleLevel(");
+                    out.push_str(&src[start_args..args_end]);
+                    out.push_str(", 0.0)");
+                    i = j + 1;
+                    continue;
+                }
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        out
+    }
+    let s1 = rewrite_call(wgsl, "textureSample", false);
+    rewrite_call(&s1, "textureSampleBias", true)
+}
+
+fn compile_stage(
+    glsl450: &str,
+    stage: ShaderStage,
+    stage_mask: u32,
+) -> Result<(String, u32, Vec<UniformField>), String> {
+    let mut frontend = Frontend::default();
+    let opts = Options::from(stage);
+    let module = frontend
+        .parse(&opts, glsl450)
+        .map_err(|e| format!("GLSL parse error: {:?}", e))?;
+
+    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
+    let info = validator
+        .validate(&module)
+        .map_err(|e| format!("Naga validation error: {}", e.emit_to_string(glsl450)))?;
+
+    // Extract UBO reflection directly from validated Naga IR
+    let mut ubo_size: u32 = 0;
+    let mut fields: Vec<UniformField> = Vec::new();
+    for (_, gv) in module.global_variables.iter() {
+        if gv.space == AddressSpace::Uniform {
+            let ty = &module.types[gv.ty];
+            if let TypeInner::Struct { span, .. } = ty.inner {
+                ubo_size = (span + 15) & !15;
+                collect_ubo_fields(&module, gv.ty, "", 0, stage_mask, &mut fields);
+            }
+        }
+    }
+
+    let mut wgsl_out = String::new();
+    let mut writer = wgsl::Writer::new(&mut wgsl_out, wgsl::WriterFlags::empty());
+    writer
+        .write(&module, &info)
+        .map_err(|e| format!("WGSL write error: {:?}", e))?;
+
+    // WebGPU/Tint forbids implicit-derivative textureSample/textureSampleBias inside non-uniform
+    // control flow (`if (...)`). Rewrite to explicit-LOD textureSampleLevel(..., 0.0) so all
+    // OpenGL fragment shaders validate cleanly in Dawn/Tint.
+    let mut wgsl_out = rewrite_wgsl_texture_sample_level(&wgsl_out);
+    if stage == ShaderStage::Vertex {
+        // Remap OpenGL NDC depth [-w, w] to WebGPU NDC depth [0, w].
+        wgsl_out = wgsl_out.replace(
+            "    main_1();\n",
+            "    main_1();\n    gl_Position.z = gl_Position.z * 0.5 + gl_Position.w * 0.5;\n",
+        );
+    }
+
+    Ok((wgsl_out, ubo_size, fields))
+}
+
+pub fn compile_program(vs_src: &str, fs_src: &str) -> CompileResult {
+    let mut next_tex_binding: u32 = 2; // 0 = VS UBO, 1 = FS UBO, 2+ = textures/samplers
+    let empty_map = HashMap::new();
+    let vs_norm = normalize_opengl_glsl(vs_src, ShaderStage::Vertex, 0, &mut next_tex_binding, &empty_map);
+    let fs_norm = normalize_opengl_glsl(fs_src, ShaderStage::Fragment, 1, &mut next_tex_binding, &vs_norm.out_locs);
+
+    let (vs_wgsl, vs_ubo_size, vs_uniforms) = match compile_stage(&vs_norm.glsl450, ShaderStage::Vertex, 1) {
+        Ok(v) => v,
+        Err(e) => {
+            return CompileResult {
+                ok: false,
+                error: Some(format!("VS: {}", e)),
+                vs_wgsl: None,
+                fs_wgsl: None,
+                vs_ubo_size: 0,
+                fs_ubo_size: 0,
+                uniforms: vec![],
+                attribs: vec![],
+                textures: vec![],
+            };
+        }
+    };
+
+    let (fs_wgsl, fs_ubo_size, fs_uniforms) = match compile_stage(&fs_norm.glsl450, ShaderStage::Fragment, 2) {
+        Ok(v) => v,
+        Err(e) => {
+            return CompileResult {
+                ok: false,
+                error: Some(format!("FS: {}", e)),
+                vs_wgsl: Some(vs_wgsl),
+                fs_wgsl: None,
+                vs_ubo_size,
+                fs_ubo_size: 0,
+                uniforms: vec![],
+                attribs: vec![],
+                textures: vec![],
+            };
+        }
+    };
+
+    let mut uniforms = vs_uniforms;
+    uniforms.extend(fs_uniforms);
+
+    let mut textures = Vec::new();
+    for (name, tb, sb) in vs_norm.tex_bindings {
+        textures.push(TextureInfo { name, group: 0, tex_binding: tb, sampler_binding: sb, stage_mask: 1 });
+    }
+    for (name, tb, sb) in fs_norm.tex_bindings {
+        textures.push(TextureInfo { name, group: 0, tex_binding: tb, sampler_binding: sb, stage_mask: 2 });
+    }
+
+    let _ = (vs_norm.has_ubo, fs_norm.has_ubo);
+
+    CompileResult {
+        ok: true,
+        error: None,
+        vs_wgsl: Some(vs_wgsl),
+        fs_wgsl: Some(fs_wgsl),
+        vs_ubo_size,
+        fs_ubo_size,
+        uniforms,
+        attribs: vs_norm.attribs,
+        textures,
+    }
+}
+
+// ---- Minimal C-ABI Wasm exports (zero wasm-bindgen needed) ----
+
+static mut LAST_RESULT: Vec<u8> = Vec::new();
+
+#[no_mangle]
+pub extern "C" fn glsl2wgsl_alloc(len: usize) -> *mut u8 {
+    let mut buf = Vec::with_capacity(len);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr
+}
+
+#[no_mangle]
+pub extern "C" fn glsl2wgsl_free(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() {
+        unsafe { drop(Vec::from_raw_parts(ptr, 0, len)); }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn glsl2wgsl_compile(
+    vs_ptr: *const u8,
+    vs_len: usize,
+    fs_ptr: *const u8,
+    fs_len: usize,
+) -> usize {
+    let vs = unsafe { std::str::from_utf8_unchecked(slice::from_raw_parts(vs_ptr, vs_len)) };
+    let fs = unsafe { std::str::from_utf8_unchecked(slice::from_raw_parts(fs_ptr, fs_len)) };
+    let res = compile_program(vs, fs);
+    let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"json\"}".to_vec());
+    let len = json.len();
+    unsafe {
+        LAST_RESULT = json;
+    }
+    len
+}
+
+#[no_mangle]
+pub extern "C" fn glsl2wgsl_result_ptr() -> *const u8 {
+    unsafe { (*std::ptr::addr_of!(LAST_RESULT)).as_ptr() }
+}

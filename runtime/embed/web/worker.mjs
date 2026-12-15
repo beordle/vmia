@@ -625,6 +625,7 @@ async function startDesktop(wasm, pack, output, data, gpu) {
   if (data.gpu) {
     if (data.gpu !== 'webgl2' && screen.kind === 'webgpu' && screen.device) {
       output.gl = WebGPUGl.fromDevice(screen.device, screen.adapterInfo);
+      await output.gl.initCompiler();
       output.vk = WebGPUVk.fromDevice(screen.device, screen.adapterInfo);
       gpuBackend = ', GPU: WebGPU zero-copy (GLES + Vulkan)';
     } else if (data.gpu !== 'webgl2') {

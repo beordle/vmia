@@ -67,6 +67,7 @@
 #include "core/mm/mm.h"
 #include "core/net/dns.h"
 #include "core/net/egress.h"
+#include "core/net/inet_local.h"
 #include "core/net/socket.h"
 #include "core/sched/sched.h"
 #include "core/task/clock.h"
@@ -2915,6 +2916,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             GuestSyscallResult r = linux_aarch64_syscall(&t->task, &t->call);
             if (r.value == KERNEL_PARK && !r.exited) {
                 t->task.regs = NULL;
+                kernel_lock_release(&t->task);
                 kernel_current = NULL;
                 return KERNEL_SLICE_PARKED;
             }
@@ -2950,6 +2952,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             kernel_current = NULL;
             return KERNEL_SLICE_YIELD;
         }
+        kernel_lock_release(&t->task);
         if (kernel_inprocess_ends_alone(&worker.inprocess, &self->process)) {
             kernel_lock_acquire(&t->task, KSYS_LOCK_SIGNAL);
             kernel_process_end_request(&self->process, (code & 0xff) << 8);
@@ -3421,6 +3424,7 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
     GuestSyscallResult result = linux_aarch64_syscall(task, &t->call);
     if (result.value == KERNEL_PARK && !result.exited) {
         task->regs = NULL;
+        kernel_lock_release(task);
         t->parked = 1;
         if (self->native_wasm_exec_gen == exec_gen && action_out) *action_out = 2; // parked
         return 0;
@@ -3904,6 +3908,56 @@ WASM_EXPORT("vmia_tmp_write") int vmia_tmp_write(const char *name, const void *d
     }
     kernel_opened_release(&opened);
     return err;
+}
+
+// Reads up to `cap` bytes from the guest's /tmp/<name> at `offset`.
+WASM_EXPORT("vmia_tmp_read") int64_t vmia_tmp_read(const char *name, void *out, size_t cap, int64_t offset) {
+    if (!name || !name[0] || strchr(name, '/') || (!out && cap) || offset < 0) return -LINUX_EINVAL;
+    KernelOpened opened;
+    int err = kernel_tmpfs_ops.open(&worker.mounts.vfs.tmp, (KernelFsNode){0}, name, KOPEN_RDONLY, 0, NULL, &opened);
+    if (err) return err;
+    int64_t n = opened.resource.ops->pread(opened.resource.metadata, out, cap, offset);
+    kernel_opened_release(&opened);
+    return n;
+}
+
+// Host/JS-to-guest loopback TCP bridge (reaches 127.0.0.1:<port> listeners inside the instance, e.g. MCP HTTP).
+WASM_EXPORT("vmia_loopback_connect") int64_t vmia_loopback_connect(uint32_t port) {
+    if (!port || port > 65535u || !worker.instance.loopback || !worker.instance.unix_sockets) return -LINUX_EINVAL;
+    KernelNetSockaddr dst = {.address = kernel_net_ipv4((const uint8_t[4]){127, 0, 0, 1}), .port = (uint16_t)port};
+    KernelLoopbackName target = {0}, query = {.protocol = KERNEL_LOOPBACK_TCP, .guest = dst};
+    int64_t err = worker.instance.loopback(&worker.instance, KERNEL_LOOPBACK_CONNECT, &query, &target);
+    if (err < 0 || !target.endpoint) return err < 0 ? err : -LINUX_ECONNREFUSED;
+    uint32_t ref = 0;
+    int open_err = kernel_inet_local_open(worker.instance.unix_sockets, NULL, &ref);
+    if (open_err < 0) return open_err;
+    KernelNetSockaddr local = {.address = dst.address, .port = 0};
+    int conn_err = kernel_inet_local_connect(worker.instance.unix_sockets, ref, target.endpoint, &local, &dst, 1);
+    if (conn_err < 0 && conn_err != -LINUX_EINPROGRESS) {
+        kernel_inet_local_close(worker.instance.unix_sockets, ref);
+        return conn_err;
+    }
+    return (int64_t)ref;
+}
+
+WASM_EXPORT("vmia_loopback_send") int64_t vmia_loopback_send(uint32_t ref, const void *data, size_t size) {
+    if (!ref || !worker.instance.unix_sockets) return -LINUX_EBADF;
+    if (!size) return 0;
+    KernelTransportIovec iov = {.base = (void *)data, .length = size};
+    uint32_t wait = 0;
+    return kernel_inet_local_send(worker.instance.unix_sockets, ref, &iov, 1, size, KERNEL_INET_MSG_DONTWAIT, &wait);
+}
+
+WASM_EXPORT("vmia_loopback_recv") int64_t vmia_loopback_recv(uint32_t ref, void *out, size_t cap) {
+    if (!ref || !worker.instance.unix_sockets) return -LINUX_EBADF;
+    if (!cap) return 0;
+    KernelTransportIovec iov = {.base = out, .length = cap};
+    KernelInetReading rd = {0};
+    return kernel_inet_local_receive(worker.instance.unix_sockets, ref, &iov, 1, cap, KERNEL_INET_MSG_DONTWAIT, &rd);
+}
+
+WASM_EXPORT("vmia_loopback_close") void vmia_loopback_close(uint32_t ref) {
+    if (ref && worker.instance.unix_sockets) kernel_inet_local_close(worker.instance.unix_sockets, ref);
 }
 
 // With a terminal (-t): its window's new size, which its foreground group hears of (SIGWINCH).

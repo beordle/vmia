@@ -47,6 +47,7 @@ struct VmiaGlesCtx {
     unsigned char *cmd;
     size_t cmd_len;
     uint32_t next_id;
+    uint32_t default_fbo;
     char str_vendor[128];
     char str_renderer[256];
     char str_version[128];
@@ -205,6 +206,14 @@ GL_EXPORT VmiaGlesCtx *vmia_gles_ctx_create(void) {
 
 GL_EXPORT void vmia_gles_ctx_flush(VmiaGlesCtx *c) {
     if (c) submit_cmds(c, 0);
+}
+
+GL_EXPORT void vmia_gles_set_default_fbo(uint32_t fbo) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c) return;
+    c->default_fbo = fbo;
+    unsigned char *p = begin_cmd(c, GLES_OP_BIND_FRAMEBUFFER, 8);
+    if (p) put_u32(p, 0, 0x8D40 /* GL_FRAMEBUFFER */), put_u32(p, 4, fbo);
 }
 
 // Exports a renderbuffer as a PRIME dma-buf fd for zero-copy Wayland zwp_linux_dmabuf_v1 presentation.
@@ -437,6 +446,7 @@ GL_EXPORT void glDeleteFramebuffers(GLsizei n, const GLuint *names) { delete_obj
 GL_EXPORT void glBindFramebuffer(GLenum target, GLuint name) {
     VmiaGlesCtx *c = current_ctx();
     if (!c) return;
+    if (name == 0 && c->default_fbo) name = c->default_fbo;
     unsigned char *p = begin_cmd(c, GLES_OP_BIND_FRAMEBUFFER, 8);
     if (p) put_u32(p, 0, target), put_u32(p, 4, name);
 }
@@ -662,22 +672,38 @@ GL_EXPORT void glBindBuffer(GLenum target, GLuint name) {
     unsigned char *p = begin_cmd(c, GLES_OP_BIND_BUFFER, 8);
     if (p) put_u32(p, 0, target), put_u32(p, 4, name);
 }
+GL_EXPORT void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c || offset < 0 || size <= 0 || !data) return;
+    const size_t max_chunk = (CMD_BUF_CAP - 64u) & ~(size_t)3u;
+    const unsigned char *src = (const unsigned char *)data;
+    size_t done = 0;
+    size_t total = (size_t)size;
+    while (done < total) {
+        size_t take = total - done;
+        if (take > max_chunk) take = max_chunk;
+        unsigned char *p = begin_cmd(c, GLES_OP_BUFFER_SUB_DATA, 12 + take);
+        if (!p) return;
+        put_u32(p, 0, target), put_u32(p, 4, (uint32_t)(offset + (GLintptr)done)), put_u32(p, 8, (uint32_t)take);
+        gles_memcpy(p + 12, src + done, take);
+        done += take;
+    }
+}
 GL_EXPORT void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
     VmiaGlesCtx *c = current_ctx();
     if (!c || size < 0) return;
     size_t dlen = data ? (size_t)size : 0;
+    if (dlen > CMD_BUF_CAP - 64u) {
+        unsigned char *p = begin_cmd(c, GLES_OP_BUFFER_DATA, 16);
+        if (!p) return;
+        put_u32(p, 0, target), put_u32(p, 4, (uint32_t)size), put_u32(p, 8, usage), put_u32(p, 12, 0u);
+        glBufferSubData(target, 0, size, data);
+        return;
+    }
     unsigned char *p = begin_cmd(c, GLES_OP_BUFFER_DATA, 16 + dlen);
     if (!p) return;
     put_u32(p, 0, target), put_u32(p, 4, (uint32_t)size), put_u32(p, 8, usage), put_u32(p, 12, data ? 1u : 0u);
     if (dlen) gles_memcpy(p + 16, data, dlen);
-}
-GL_EXPORT void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data) {
-    VmiaGlesCtx *c = current_ctx();
-    if (!c || offset < 0 || size <= 0 || !data) return;
-    unsigned char *p = begin_cmd(c, GLES_OP_BUFFER_SUB_DATA, 12 + (size_t)size);
-    if (!p) return;
-    put_u32(p, 0, target), put_u32(p, 4, (uint32_t)offset), put_u32(p, 8, (uint32_t)size);
-    gles_memcpy(p + 12, data, (size_t)size);
 }
 
 GL_EXPORT void glGenVertexArrays(GLsizei n, GLuint *names) { gen_objects(GLES_OP_GEN_VERTEX_ARRAYS, n, names); }
@@ -733,9 +759,33 @@ GL_EXPORT void glTexParameteri(GLenum target, GLenum pname, GLint param) {
 
 static size_t pixel_bytes(GLenum fmt, GLenum type, GLsizei w, GLsizei h) {
     if (w <= 0 || h <= 0) return 0;
-    size_t comps = (fmt == 0x1908 /* RGBA */) ? 4 : (fmt == 0x1907 /* RGB */) ? 3 : 1;
+    size_t comps = (fmt == 0x1908 /* RGBA */ || fmt == 0x80E1 /* BGRA */) ? 4
+                 : (fmt == 0x1907 /* RGB */ || fmt == 0x80E0 /* BGR */) ? 3
+                 : (fmt == 0x190A /* LUMINANCE_ALPHA */ || fmt == 0x8227 /* RG */) ? 2 : 1;
     size_t bpc = (type == 0x1406 /* FLOAT */) ? 4 : (type == 0x1403 /* USHORT */) ? 2 : 1;
     return (size_t)w * (size_t)h * comps * bpc;
+}
+
+GL_EXPORT void glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h,
+                               GLenum fmt, GLenum type, const void *pixels) {
+    VmiaGlesCtx *c = current_ctx();
+    if (!c || !pixels || w <= 0 || h <= 0) return;
+    size_t row_bytes = pixel_bytes(fmt, type, w, 1);
+    if (!row_bytes) return;
+    size_t max_payload = CMD_BUF_CAP - 64u;
+    GLsizei rows_per_strip = (GLsizei)(max_payload / row_bytes);
+    if (rows_per_strip < 1) rows_per_strip = 1;
+    const unsigned char *src = (const unsigned char *)pixels;
+    for (GLsizei row = 0; row < h; row += rows_per_strip) {
+        GLsizei strip = h - row;
+        if (strip > rows_per_strip) strip = rows_per_strip;
+        size_t dlen = (size_t)strip * row_bytes;
+        unsigned char *p = begin_cmd(c, GLES_OP_TEX_SUB_IMAGE_2D, 36 + dlen);
+        if (!p) return;
+        put_u32(p, 0, target), put_i32(p, 4, level), put_i32(p, 8, x), put_i32(p, 12, y + row), put_i32(p, 16, w);
+        put_i32(p, 20, strip), put_u32(p, 24, fmt), put_u32(p, 28, type), put_u32(p, 32, (uint32_t)dlen);
+        gles_memcpy(p + 36, src + (size_t)row * row_bytes, dlen);
+    }
 }
 
 GL_EXPORT void glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border,
@@ -743,22 +793,18 @@ GL_EXPORT void glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, G
     VmiaGlesCtx *c = current_ctx();
     if (!c) return;
     size_t dlen = pixels ? pixel_bytes(fmt, type, w, h) : 0;
+    if (dlen > CMD_BUF_CAP - 64u) {
+        unsigned char *p = begin_cmd(c, GLES_OP_TEX_IMAGE_2D, 36);
+        if (!p) return;
+        put_u32(p, 0, target), put_i32(p, 4, level), put_i32(p, 8, ifmt), put_i32(p, 12, w), put_i32(p, 16, h);
+        put_i32(p, 20, border), put_u32(p, 24, fmt), put_u32(p, 28, type), put_u32(p, 32, 0u);
+        glTexSubImage2D(target, level, 0, 0, w, h, fmt, type, pixels);
+        return;
+    }
     unsigned char *p = begin_cmd(c, GLES_OP_TEX_IMAGE_2D, 36 + dlen);
     if (!p) return;
     put_u32(p, 0, target), put_i32(p, 4, level), put_i32(p, 8, ifmt), put_i32(p, 12, w), put_i32(p, 16, h);
     put_i32(p, 20, border), put_u32(p, 24, fmt), put_u32(p, 28, type), put_u32(p, 32, (uint32_t)dlen);
-    if (dlen) gles_memcpy(p + 36, pixels, dlen);
-}
-
-GL_EXPORT void glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h,
-                               GLenum fmt, GLenum type, const void *pixels) {
-    VmiaGlesCtx *c = current_ctx();
-    if (!c || !pixels) return;
-    size_t dlen = pixel_bytes(fmt, type, w, h);
-    unsigned char *p = begin_cmd(c, GLES_OP_TEX_SUB_IMAGE_2D, 36 + dlen);
-    if (!p) return;
-    put_u32(p, 0, target), put_i32(p, 4, level), put_i32(p, 8, x), put_i32(p, 12, y), put_i32(p, 16, w);
-    put_i32(p, 20, h), put_u32(p, 24, fmt), put_u32(p, 28, type), put_u32(p, 32, (uint32_t)dlen);
     if (dlen) gles_memcpy(p + 36, pixels, dlen);
 }
 
@@ -792,42 +838,285 @@ GL_EXPORT void glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, 
     if (got) gles_memcpy(pixels, c->reply + 4, got);
 }
 
+// ---- Additional GL 3.3 / GLES 3.0 entrypoints (used by desktop GLAD / OrcaSlicer) ----
+
+GL_EXPORT void glUniform2fv(GLint loc, GLsizei count, const GLfloat *v) {
+    if (count >= 1 && v) glUniform2f(loc, v[0], v[1]);
+}
+GL_EXPORT void glUniform3fv(GLint loc, GLsizei count, const GLfloat *v) {
+    if (count >= 1 && v) glUniform3f(loc, v[0], v[1], v[2]);
+}
+GL_EXPORT void glUniform4fv(GLint loc, GLsizei count, const GLfloat *v) {
+    if (count >= 1 && v) glUniform4f(loc, v[0], v[1], v[2], v[3]);
+}
+GL_EXPORT void glUniform2iv(GLint loc, GLsizei count, const GLint *v) { (void)loc; (void)count; (void)v; }
+GL_EXPORT void glUniform3iv(GLint loc, GLsizei count, const GLint *v) { (void)loc; (void)count; (void)v; }
+GL_EXPORT void glUniform4iv(GLint loc, GLsizei count, const GLint *v) { (void)loc; (void)count; (void)v; }
+GL_EXPORT void glUniformMatrix3fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat *v) {
+    (void)loc; (void)count; (void)transpose; (void)v;
+}
+GL_EXPORT void glClearDepth(double d) { glClearDepthf((GLfloat)d); }
+GL_EXPORT void glBlendFuncSeparate(GLenum sr, GLenum dr, GLenum sa, GLenum da) {
+    (void)sa; (void)da; glBlendFunc(sr, dr);
+}
+GL_EXPORT void glBlendEquation(GLenum mode) { (void)mode; }
+GL_EXPORT void glBlendEquationSeparate(GLenum mrgb, GLenum ma) { (void)mrgb; (void)ma; }
+GL_EXPORT void glDepthMask(GLboolean flag) { (void)flag; }
+GL_EXPORT void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) { (void)r; (void)g; (void)b; (void)a; }
+GL_EXPORT void glFrontFace(GLenum mode) { (void)mode; }
+GL_EXPORT void glPolygonMode(GLenum face, GLenum mode) { (void)face; (void)mode; }
+GL_EXPORT void glPolygonOffset(GLfloat factor, GLfloat units) { (void)factor; (void)units; }
+GL_EXPORT void glLineWidth(GLfloat w) { (void)w; }
+GL_EXPORT void glLineStipple(GLint factor, uint16_t pattern) { (void)factor; (void)pattern; }
+GL_EXPORT void glPixelStorei(GLenum pname, GLint param) { (void)pname; (void)param; }
+GL_EXPORT void glHint(GLenum target, GLenum mode) { (void)target; (void)mode; }
+GL_EXPORT void glStencilFunc(GLenum func, GLint ref, GLuint mask) { (void)func; (void)ref; (void)mask; }
+GL_EXPORT void glStencilMask(GLuint mask) { (void)mask; }
+GL_EXPORT void glStencilOp(GLenum fail, GLenum zfail, GLenum zpass) { (void)fail; (void)zfail; (void)zpass; }
+GL_EXPORT void glStencilOpSeparate(GLenum face, GLenum sf, GLenum df, GLenum dp) {
+    (void)face; (void)sf; (void)df; (void)dp;
+}
+GL_EXPORT void glGenerateMipmap(GLenum target) { (void)target; }
+GL_EXPORT void glDrawBuffer(GLenum buf) { (void)buf; }
+GL_EXPORT void glDrawBuffers(GLsizei n, const GLenum *bufs) { (void)n; (void)bufs; }
+GL_EXPORT void glReadBuffer(GLenum src) { (void)src; }
+GL_EXPORT void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1,
+                                 GLint dx0, GLint dy0, GLint dx1, GLint dy1,
+                                 GLbitfield mask, GLenum filter) {
+    (void)sx0; (void)sy0; (void)sx1; (void)sy1; (void)dx0; (void)dy0; (void)dx1; (void)dy1; (void)mask; (void)filter;
+}
+GL_EXPORT void glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum fmt, GLsizei w, GLsizei h) {
+    (void)samples; glRenderbufferStorage(target, fmt, w, h);
+}
+GL_EXPORT void glTexImage2DMultisample(GLenum target, GLsizei samples, GLenum fmt, GLsizei w, GLsizei h, GLboolean fixed) {
+    (void)target; (void)samples; (void)fmt; (void)w; (void)h; (void)fixed;
+}
+GL_EXPORT void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
+    glTexParameteri(target, pname, (GLint)param);
+}
+GL_EXPORT void glTexParameterfv(GLenum target, GLenum pname, const GLfloat *params) {
+    if (params) glTexParameteri(target, pname, (GLint)params[0]);
+}
+GL_EXPORT void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLint x, GLint y, GLsizei w, GLsizei h) {
+    (void)target; (void)level; (void)xoff; (void)yoff; (void)x; (void)y; (void)w; (void)h;
+}
+GL_EXPORT void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLsizei w, GLsizei h,
+                                         GLenum fmt, GLsizei sz, const void *data) {
+    (void)target; (void)level; (void)xoff; (void)yoff; (void)w; (void)h; (void)fmt; (void)sz; (void)data;
+}
+GL_EXPORT void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei primcount) {
+    if (primcount >= 1) glDrawElements(mode, count, type, indices);
+}
+GL_EXPORT void glVertexAttribDivisor(GLuint index, GLuint divisor) { (void)index; (void)divisor; }
+GL_EXPORT void glGetFloatv(GLenum pname, GLfloat *params) {
+    if (!params) return;
+    switch (pname) {
+    case 0x84FF /* GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT */:
+    case 0x0B21 /* GL_LINE_WIDTH */:
+    case 0x0B73 /* GL_DEPTH_CLEAR_VALUE */:
+        params[0] = 1.0f;
+        break;
+    case 0x846E /* GL_ALIASED_LINE_WIDTH_RANGE */:
+    case 0x0B22 /* GL_SMOOTH_LINE_WIDTH_RANGE */:
+        params[0] = 1.0f;
+        params[1] = 1.0f;
+        break;
+    default:
+        params[0] = 0.0f;
+        break;
+    }
+}
+GL_EXPORT void glGetBooleanv(GLenum pname, GLboolean *params) { (void)pname; if (params) params[0] = 0; }
+GL_EXPORT GLboolean glIsEnabled(GLenum cap) { (void)cap; return 0; }
+GL_EXPORT void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint *params) {
+    (void)target; (void)attachment;
+    if (!params) return;
+    params[0] = (pname == 0x8216 /* GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE */) ? 24 : 8;
+}
+GL_EXPORT const GLubyte *glGetStringi(GLenum name, GLuint index) { (void)name; (void)index; return NULL; }
+GL_EXPORT void glGenQueries(GLsizei n, GLuint *ids) { for (GLsizei i = 0; i < n; ++i) if (ids) ids[i] = (GLuint)(i + 1); }
+GL_EXPORT void glDeleteQueries(GLsizei n, const GLuint *ids) { (void)n; (void)ids; }
+GL_EXPORT void glQueryCounter(GLuint id, GLenum target) { (void)id; (void)target; }
+GL_EXPORT void glGetQueryObjectiv(GLuint id, GLenum pname, GLint *params) { (void)id; (void)pname; if (params) params[0] = 1; }
+GL_EXPORT void glGetQueryObjectui64v(GLuint id, GLenum pname, uint64_t *params) { (void)id; (void)pname; if (params) params[0] = 0; }
+
+// Legacy GL 1.x compatibility no-ops (prevent NULL jumps if fixed-function fallback paths are invoked)
+static void gl_noop_v(void) {}
+static void gl_noop_1u(GLenum a) { (void)a; }
+static void gl_noop_2f(GLfloat a, GLfloat b) { (void)a; (void)b; }
+static void gl_noop_3f(GLfloat a, GLfloat b, GLfloat c) { (void)a; (void)b; (void)c; }
+static void gl_noop_4f(GLfloat a, GLfloat b, GLfloat c, GLfloat d) { (void)a; (void)b; (void)c; (void)d; }
+static void gl_noop_3d(double a, double b, double c) { (void)a; (void)b; (void)c; }
+static void gl_noop_4d(double a, double b, double c, double d) { (void)a; (void)b; (void)c; (void)d; }
+static void gl_noop_6d(double a, double b, double c, double d, double e, double f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; }
+static void gl_noop_p(const void *p) { (void)p; }
+static void gl_noop_2u(GLenum a, GLenum b) { (void)a; (void)b; }
+static void gl_noop_2u_p(GLenum a, GLenum b, const void *p) { (void)a; (void)b; (void)p; }
+static void gl_noop_2u_i(GLenum a, GLenum b, GLint c) { (void)a; (void)b; (void)c; }
+static void gl_noop_vp(GLint s, GLenum t, GLsizei st, const void *p) { (void)s; (void)t; (void)st; (void)p; }
+
 GL_EXPORT void *vmia_gles_lookup_proc(const char *name) {
     static const struct { const char *n; void *fn; } procs[] = {
         {"glGetString", (void *)glGetString},
+        {"glGetStringi", (void *)glGetStringi},
         {"glGetError", (void *)glGetError},
         {"glGetIntegerv", (void *)glGetIntegerv},
+        {"glGetFloatv", (void *)glGetFloatv},
+        {"glGetBooleanv", (void *)glGetBooleanv},
+        {"glIsEnabled", (void *)glIsEnabled},
         {"glFlush", (void *)glFlush},
         {"glFinish", (void *)glFinish},
         {"glViewport", (void *)glViewport},
+        {"glScissor", (void *)glScissor},
+        {"glEnable", (void *)glEnable},
+        {"glDisable", (void *)glDisable},
         {"glClearColor", (void *)glClearColor},
+        {"glClearDepth", (void *)glClearDepth},
+        {"glClearDepthf", (void *)glClearDepthf},
+        {"glClearStencil", (void *)glClearStencil},
         {"glClear", (void *)glClear},
+        {"glBlendFunc", (void *)glBlendFunc},
+        {"glBlendFuncSeparate", (void *)glBlendFuncSeparate},
+        {"glBlendEquation", (void *)glBlendEquation},
+        {"glBlendEquationSeparate", (void *)glBlendEquationSeparate},
+        {"glDepthFunc", (void *)glDepthFunc},
+        {"glDepthMask", (void *)glDepthMask},
+        {"glColorMask", (void *)glColorMask},
+        {"glCullFace", (void *)glCullFace},
+        {"glFrontFace", (void *)glFrontFace},
+        {"glPolygonMode", (void *)glPolygonMode},
+        {"glPolygonOffset", (void *)glPolygonOffset},
+        {"glLineWidth", (void *)glLineWidth},
+        {"glLineStipple", (void *)glLineStipple},
+        {"glPixelStorei", (void *)glPixelStorei},
+        {"glHint", (void *)glHint},
+        {"glStencilFunc", (void *)glStencilFunc},
+        {"glStencilMask", (void *)glStencilMask},
+        {"glStencilOp", (void *)glStencilOp},
+        {"glStencilOpSeparate", (void *)glStencilOpSeparate},
         {"glGenRenderbuffers", (void *)glGenRenderbuffers},
+        {"glGenRenderbuffersEXT", (void *)glGenRenderbuffers},
+        {"glDeleteRenderbuffers", (void *)glDeleteRenderbuffers},
+        {"glDeleteRenderbuffersEXT", (void *)glDeleteRenderbuffers},
         {"glBindRenderbuffer", (void *)glBindRenderbuffer},
+        {"glBindRenderbufferEXT", (void *)glBindRenderbuffer},
         {"glRenderbufferStorage", (void *)glRenderbufferStorage},
+        {"glRenderbufferStorageEXT", (void *)glRenderbufferStorage},
+        {"glRenderbufferStorageMultisample", (void *)glRenderbufferStorageMultisample},
+        {"glRenderbufferStorageMultisampleEXT", (void *)glRenderbufferStorageMultisample},
         {"glGenFramebuffers", (void *)glGenFramebuffers},
+        {"glGenFramebuffersEXT", (void *)glGenFramebuffers},
+        {"glDeleteFramebuffers", (void *)glDeleteFramebuffers},
+        {"glDeleteFramebuffersEXT", (void *)glDeleteFramebuffers},
         {"glBindFramebuffer", (void *)glBindFramebuffer},
+        {"glBindFramebufferEXT", (void *)glBindFramebuffer},
         {"glFramebufferRenderbuffer", (void *)glFramebufferRenderbuffer},
+        {"glFramebufferRenderbufferEXT", (void *)glFramebufferRenderbuffer},
+        {"glFramebufferTexture2D", (void *)glFramebufferTexture2D},
+        {"glFramebufferTexture2DEXT", (void *)glFramebufferTexture2D},
         {"glCheckFramebufferStatus", (void *)glCheckFramebufferStatus},
+        {"glCheckFramebufferStatusEXT", (void *)glCheckFramebufferStatus},
+        {"glGetFramebufferAttachmentParameteriv", (void *)glGetFramebufferAttachmentParameteriv},
+        {"glBlitFramebuffer", (void *)glBlitFramebuffer},
+        {"glBlitFramebufferEXT", (void *)glBlitFramebuffer},
+        {"glDrawBuffer", (void *)glDrawBuffer},
+        {"glDrawBuffers", (void *)glDrawBuffers},
+        {"glReadBuffer", (void *)glReadBuffer},
         {"glCreateShader", (void *)glCreateShader},
+        {"glDeleteShader", (void *)glDeleteShader},
         {"glShaderSource", (void *)glShaderSource},
         {"glCompileShader", (void *)glCompileShader},
         {"glGetShaderiv", (void *)glGetShaderiv},
         {"glGetShaderInfoLog", (void *)glGetShaderInfoLog},
         {"glCreateProgram", (void *)glCreateProgram},
+        {"glDeleteProgram", (void *)glDeleteProgram},
         {"glAttachShader", (void *)glAttachShader},
+        {"glDetachShader", (void *)glDetachShader},
         {"glLinkProgram", (void *)glLinkProgram},
         {"glGetProgramiv", (void *)glGetProgramiv},
+        {"glGetProgramInfoLog", (void *)glGetProgramInfoLog},
         {"glUseProgram", (void *)glUseProgram},
+        {"glGetUniformLocation", (void *)glGetUniformLocation},
+        {"glGetAttribLocation", (void *)glGetAttribLocation},
+        {"glUniform1i", (void *)glUniform1i},
+        {"glUniform1f", (void *)glUniform1f},
+        {"glUniform2f", (void *)glUniform2f},
+        {"glUniform3f", (void *)glUniform3f},
+        {"glUniform4f", (void *)glUniform4f},
+        {"glUniform2fv", (void *)glUniform2fv},
+        {"glUniform3fv", (void *)glUniform3fv},
+        {"glUniform4fv", (void *)glUniform4fv},
+        {"glUniform2iv", (void *)glUniform2iv},
+        {"glUniform3iv", (void *)glUniform3iv},
+        {"glUniform4iv", (void *)glUniform4iv},
+        {"glUniformMatrix3fv", (void *)glUniformMatrix3fv},
+        {"glUniformMatrix4fv", (void *)glUniformMatrix4fv},
         {"glGenBuffers", (void *)glGenBuffers},
+        {"glDeleteBuffers", (void *)glDeleteBuffers},
         {"glBindBuffer", (void *)glBindBuffer},
         {"glBufferData", (void *)glBufferData},
+        {"glBufferSubData", (void *)glBufferSubData},
         {"glGenVertexArrays", (void *)glGenVertexArrays},
+        {"glDeleteVertexArrays", (void *)glDeleteVertexArrays},
         {"glBindVertexArray", (void *)glBindVertexArray},
         {"glEnableVertexAttribArray", (void *)glEnableVertexAttribArray},
+        {"glDisableVertexAttribArray", (void *)glDisableVertexAttribArray},
         {"glVertexAttribPointer", (void *)glVertexAttribPointer},
+        {"glVertexAttribDivisor", (void *)glVertexAttribDivisor},
+        {"glGenTextures", (void *)glGenTextures},
+        {"glDeleteTextures", (void *)glDeleteTextures},
+        {"glBindTexture", (void *)glBindTexture},
+        {"glActiveTexture", (void *)glActiveTexture},
+        {"glTexParameteri", (void *)glTexParameteri},
+        {"glTexParameterf", (void *)glTexParameterf},
+        {"glTexParameterfv", (void *)glTexParameterfv},
+        {"glTexImage2D", (void *)glTexImage2D},
+        {"glTexImage2DMultisample", (void *)glTexImage2DMultisample},
+        {"glTexSubImage2D", (void *)glTexSubImage2D},
+        {"glCopyTexSubImage2D", (void *)glCopyTexSubImage2D},
+        {"glCompressedTexSubImage2D", (void *)glCompressedTexSubImage2D},
+        {"glGenerateMipmap", (void *)glGenerateMipmap},
         {"glDrawArrays", (void *)glDrawArrays},
+        {"glDrawElements", (void *)glDrawElements},
+        {"glDrawElementsInstanced", (void *)glDrawElementsInstanced},
         {"glReadPixels", (void *)glReadPixels},
+        {"glGenQueries", (void *)glGenQueries},
+        {"glDeleteQueries", (void *)glDeleteQueries},
+        {"glQueryCounter", (void *)glQueryCounter},
+        {"glGetQueryObjectiv", (void *)glGetQueryObjectiv},
+        {"glGetQueryObjectui64v", (void *)glGetQueryObjectui64v},
+        {"glBegin", (void *)gl_noop_1u},
+        {"glEnd", (void *)gl_noop_v},
+        {"glVertex2f", (void *)gl_noop_2f},
+        {"glVertex3f", (void *)gl_noop_3f},
+        {"glVertex3fv", (void *)gl_noop_p},
+        {"glColor3f", (void *)gl_noop_3f},
+        {"glColor3fv", (void *)gl_noop_p},
+        {"glColor4f", (void *)gl_noop_4f},
+        {"glColor4fv", (void *)gl_noop_p},
+        {"glNormal3f", (void *)gl_noop_3f},
+        {"glNormal3d", (void *)gl_noop_3d},
+        {"glNormal3fv", (void *)gl_noop_p},
+        {"glTexCoord2f", (void *)gl_noop_2f},
+        {"glTexCoord2fv", (void *)gl_noop_p},
+        {"glMatrixMode", (void *)gl_noop_1u},
+        {"glLoadIdentity", (void *)gl_noop_v},
+        {"glPushMatrix", (void *)gl_noop_v},
+        {"glPopMatrix", (void *)gl_noop_v},
+        {"glMultMatrixf", (void *)gl_noop_p},
+        {"glOrtho", (void *)gl_noop_6d},
+        {"glTranslatef", (void *)gl_noop_3f},
+        {"glTranslated", (void *)gl_noop_3d},
+        {"glRotatef", (void *)gl_noop_4f},
+        {"glRotated", (void *)gl_noop_4d},
+        {"glScalef", (void *)gl_noop_3f},
+        {"glPushAttrib", (void *)gl_noop_1u},
+        {"glPopAttrib", (void *)gl_noop_v},
+        {"glColorMaterial", (void *)gl_noop_2u},
+        {"glLightfv", (void *)gl_noop_2u_p},
+        {"glTexEnvi", (void *)gl_noop_2u_i},
+        {"glDisableClientState", (void *)gl_noop_1u},
+        {"glVertexPointer", (void *)gl_noop_vp},
     };
     for (size_t i = 0; i < sizeof(procs) / sizeof(procs[0]); ++i)
         if (gles_streq(name, procs[i].n)) return procs[i].fn;

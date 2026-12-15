@@ -179,6 +179,7 @@ export class Desktop {
   presentGpu(id, resource, {width, height, scale, alpha}) {
     const window = this.#windows.get(id);
     if (!window) return;
+    if (window.parent) window.isGpuSubsurface = true;
     const texture = this.#gl?.getExportedTexture?.(resource);
     if (texture && this.#screen?.presentGpuTexture) {
       window.frame = null; // the texture is the frame
@@ -284,11 +285,11 @@ export class Desktop {
     }
   }
 
-  // The topmost shown window at (x, y), or 0.
+  // The topmost shown interactive window at (x, y), or 0 (GPU subsurfaces pass input through to their parent).
   #under(x, y) {
     for (let index = this.#order.length - 1; index >= 0; --index) {
       const window = this.#windows.get(this.#order[index]);
-      if (window.shown && x >= window.x && y >= window.y && x < window.x + window.width && y < window.y + window.height)
+      if (window.shown && !window.isGpuSubsurface && x >= window.x && y >= window.y && x < window.x + window.width && y < window.y + window.height)
         return window.id;
     }
     return 0;
@@ -302,7 +303,8 @@ export class Desktop {
     for (const window of this.#windows.values()) if (this.#ownedBy(window, top)) family.add(window.id);
     const familyOrder = this.#order.filter(other => family.has(other));
     this.#order = [...this.#order.filter(other => !family.has(other)), ...familyOrder];
-    const focusTarget = familyOrder.length ? familyOrder[familyOrder.length - 1] : top;
+    const focusable = familyOrder.filter(other => !this.#windows.get(other)?.isGpuSubsurface);
+    const focusTarget = focusable.length ? focusable[focusable.length - 1] : top;
     this.#setFocus(focusTarget);
     this.#redraw();
   }

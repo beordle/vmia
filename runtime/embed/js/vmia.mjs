@@ -711,8 +711,30 @@ export class Vmia {
       case 19: case 20: case 23: case 24: case 32: case 46: case 47: case 55: case 57: case 62:
       case 81: case 82: case 83: case 93: case 94: case 124: case 129: case 131:
       case 166: case 172: case 173: case 174: case 175: case 176: case 177: case 178:
-      case 198: case 201: case 210: case 215: case 222: case 226: case 233:
+      case 198: case 201: case 210: case 215: case 226: case 233:
         return true;
+      case 222: { // mmap (device MAP_SHARED | MAP_FIXED mappings such as /dev/dri/renderD128)
+        const len = Number(a1) >>> 0;
+        const flags = Number(a3) >>> 0;
+        const fd = Number(a4) | 0;
+        if (toKernel) {
+          const addr = Number(a0) >>> 0;
+          if (addr && len > 0 && (flags & 0x10)) {
+            // Advance native_wasm_mem_bytes before kernel mm_map installs the device mapping.
+            this.#exports.vmia_native_wasm_chunk(proc, ((addr + len - 1) >>> 16));
+          }
+        } else if (retVal >= 0n && (flags & 1) && fd >= 0 && len > 0) {
+          const addr = Number(retVal) >>> 0;
+          const entry = this.#nativeWasm.get(proc);
+          if (entry) {
+            if (!entry.sharedMaps) entry.sharedMaps = [];
+            entry.sharedMaps = entry.sharedMaps.filter((m) => !(m.addr === addr && m.len === len));
+            entry.sharedMaps.push({ fd, addr, len });
+          }
+          this.#nativeWasmSyncRange(proc, guestMem, addr, len, false);
+        }
+        return true;
+      }
       case 25: { // fcntl (pointer args for F_GETLK/F_SETLK/F_SETLKW/F_OFD_* and F_GETOWN_EX/F_SETOWN_EX)
         const cmd = Number(a1) | 0;
         if (cmd === 5 || cmd === 6 || cmd === 7 || cmd === 36 || cmd === 37 || cmd === 38) {
@@ -731,7 +753,7 @@ export class Vmia {
           this.#nativeWasmSyncRange(proc, guestMem, a1, Number(retVal) * 16, false);
         }
         return true;
-      case 29: { // ioctl (Linux _IOC_SIZE(req) + legacy TTY/socket ioctls whose size bits are 0)
+      case 29: { // ioctl (Linux _IOC_SIZE(req) + legacy TTY/socket ioctls + DRM virtgpu nested pointers)
         const req = Number(a1) >>> 0;
         let size = (req >>> 16) & 0x3fff;
         if (size === 0) {
@@ -741,6 +763,38 @@ export class Vmia {
           else if (a2) return false; // unlisted legacy ioctl with pointer arg: fall back to full sync
         }
         if (a2 && size > 0) this.#nativeWasmSyncRange(proc, guestMem, a2, size, toKernel);
+        if (a2 && ((req >>> 8) & 0xff) === 0x64) {
+          const drmNr = req & 0xff;
+          const base = Number(a2) >>> 0;
+          const dv = new DataView(guestMem.buffer);
+          const blen = guestMem.buffer.byteLength;
+          if (toKernel) {
+            if (drmNr === 0x4b && base + 16 <= blen) { // VIRTGPU_CONTEXT_INIT
+              const numParams = dv.getUint32(base, true);
+              const ptr = Number(dv.getBigUint64(base + 8, true)) >>> 0;
+              if (ptr && numParams > 0) this.#nativeWasmSyncRange(proc, guestMem, ptr, numParams * 16, true);
+            } else if (drmNr === 0x42 && base + 32 <= blen) { // VIRTGPU_EXECBUFFER
+              const cmdSize = dv.getUint32(base + 4, true);
+              const cmdPtr = Number(dv.getBigUint64(base + 8, true)) >>> 0;
+              const boPtr = Number(dv.getBigUint64(base + 16, true)) >>> 0;
+              const numBo = dv.getUint32(base + 24, true);
+              if (cmdPtr && cmdSize > 0) this.#nativeWasmSyncRange(proc, guestMem, cmdPtr, cmdSize, true);
+              if (boPtr && numBo > 0) this.#nativeWasmSyncRange(proc, guestMem, boPtr, numBo * 4, true);
+            } else if (drmNr === 0x4a && base + 40 <= blen) { // VIRTGPU_RESOURCE_CREATE_BLOB
+              const cmdSize = dv.getUint32(base + 28, true);
+              const cmdPtr = Number(dv.getBigUint64(base + 32, true)) >>> 0;
+              if (cmdPtr && cmdSize > 0) this.#nativeWasmSyncRange(proc, guestMem, cmdPtr, cmdSize, true);
+            }
+          } else if (drmNr === 0x48 && retVal === 0n) { // VIRTGPU_WAIT: pull host-written DRM reply blobs
+            const entry = this.#nativeWasm.get(proc);
+            const fd = Number(a0) | 0;
+            if (entry?.sharedMaps?.length) {
+              for (const m of entry.sharedMaps) {
+                if (m.fd === fd) this.#nativeWasmSyncRange(proc, guestMem, m.addr, m.len, false);
+              }
+            }
+          }
+        }
         return true;
       }
       case 73: { // ppoll
@@ -1137,16 +1191,25 @@ export class Vmia {
         const val = Number(b2) | 0;
         const tsPtr = Number(b3) >>> 0;
         const dv = new DataView(entry.memory.buffer);
-        if (op === 0 || op === 9) { // FUTEX_WAIT / FUTEX_WAIT_BITSET
+        if (op === 0 || op === 9) { // FUTEX_WAIT (relative) / FUTEX_WAIT_BITSET (absolute)
           if (dv.getInt32(addr, true) !== val) return -11n; // -EAGAIN
           let deadline = 0;
           if (tsPtr && tsPtr + 16 <= dv.byteLength) {
             const sec = Number(dv.getBigInt64(tsPtr, true));
             const nsec = Number(dv.getBigInt64(tsPtr + 8, true));
-            deadline = sec * 1000 + nsec / 1e6;
-            const nowMs = Date.now();
-            if (deadline > 1e12 && nowMs >= deadline) return -110n; // -ETIMEDOUT
-            if (deadline <= 1e12) deadline = performance.now() + Math.max(1, deadline);
+            const tsMs = sec * 1000 + nsec / 1e6;
+            const isRealtime = (Number(b1) & 0x100) !== 0 || tsMs > 1e12;
+            if (op === 0) {
+              // FUTEX_WAIT uses a relative duration
+              deadline = performance.now() + Math.max(1, tsMs);
+            } else if (isRealtime) {
+              if (Date.now() >= tsMs) return -110n; // -ETIMEDOUT
+              deadline = tsMs;
+            } else {
+              // FUTEX_WAIT_BITSET with CLOCK_MONOTONIC uses an absolute monotonic timestamp
+              if (performance.now() >= tsMs) return -110n; // -ETIMEDOUT
+              deadline = Math.max(1, tsMs);
+            }
           }
           cur.state = 'WAIT_FUTEX';
           cur.futexAddr = addr;
@@ -1464,9 +1527,32 @@ export class Vmia {
       const setTp = entry.instance.exports.__vmia_set_tp || null;
 
       for (let quantum = 0; quantum < 64; quantum++) {
-        const cur = entry.threads
+        let cur = entry.threads
           ? (entry.threads.find(t => t.tid === entry.curTid) || entry.threads[0])
           : null;
+        if (cur && cur.state === 'WAIT_FUTEX' && entry.threads) {
+          // Never re-enter a thread that is still waiting on a futex; check deadlines & pick a runnable thread.
+          const nowDate = Date.now();
+          const nowPerf = performance.now();
+          for (const t of entry.threads) {
+            if (t.state === 'WAIT_FUTEX' && t.futexDeadline > 0) {
+              const expired = t.futexDeadline > 1e12 ? nowDate >= t.futexDeadline : nowPerf >= t.futexDeadline;
+              if (expired) {
+                t.state = 'RUNNABLE';
+                t.futexAddr = 0;
+                t.futexDeadline = 0;
+                t.retVal = -110n;
+                const dv = new DataView(entry.memory.buffer);
+                dv.setInt32(t.asyncBase, 2, true);
+                dv.setBigInt64(t.asyncBase + 8, t.retVal, true);
+              }
+            }
+          }
+          const runnable = entry.threads.find(t => t.state === 'NEW' || t.state === 'RUNNABLE');
+          if (!runnable) return -2; // KERNEL_SLICE_YIELD until a futex deadline expires or I/O wakes a thread
+          entry.curTid = runnable.tid;
+          cur = runnable;
+        }
         if (cur && entry.asyncGlobal) {
           entry.asyncGlobal.value = cur.asyncBase;
           entry.asyncBase = cur.asyncBase;
@@ -1515,33 +1601,44 @@ export class Vmia {
             }
           }
           if (!next) {
-            const parkedT = entry.threads.find(t => t.state === 'PARKED_IO');
-            if (parkedT) {
-              entry.curTid = parkedT.tid;
-              entry.asyncBase = parkedT.asyncBase;
-              entry.parkedCall = parkedT.parkedCall;
+            // Poll PARKED_IO threads in reverse so tid=1 (main GUI/Wayland thread) is polled LAST
+            // and retains the kernel waitqueue registration when returning KERNEL_SLICE_PARKED.
+            let wokeAny = false;
+            let lastParked = null;
+            for (let ti = entry.threads.length - 1; ti >= 0; --ti) {
+              const parkedT = entry.threads[ti];
+              if (parkedT.state !== 'PARKED_IO') continue;
+              lastParked = parkedT;
               const pc = parkedT.parkedCall;
-              if (pc) {
-                if (!this.#nativeWasmSyncSyscall(proc, entry.memory, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, true)) {
-                  this.#nativeWasmSyncAll(proc, entry.memory, true);
-                }
-                const ret = this.#exports.vmia_native_wasm_syscall(
-                  proc, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, entry.actionPtr, entry.childPtr,
-                );
-                const act = this.#view().getInt32(entry.actionPtr, true);
-                if (act !== 2) {
-                  if (!this.#nativeWasmSyncSyscall(proc, entry.memory, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, false, ret)) {
-                    this.#nativeWasmSyncAll(proc, entry.memory, false);
-                  }
-                  parkedT.state = 'RUNNABLE';
-                  parkedT.parkedCall = null;
-                  entry.parkedCall = null;
-                  const dv = new DataView(entry.memory.buffer);
-                  dv.setInt32(parkedT.asyncBase, 2, true);
-                  dv.setBigInt64(parkedT.asyncBase + 8, ret, true);
-                  continue;
-                }
+              if (!pc) continue;
+              if (!this.#nativeWasmSyncSyscall(proc, entry.memory, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, true)) {
+                this.#nativeWasmSyncAll(proc, entry.memory, true);
               }
+              const ret = this.#exports.vmia_native_wasm_syscall(
+                proc, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, entry.actionPtr, entry.childPtr,
+              );
+              const act = this.#view().getInt32(entry.actionPtr, true);
+              if (act !== 2) {
+                if (!this.#nativeWasmSyncSyscall(proc, entry.memory, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, false, ret)) {
+                  this.#nativeWasmSyncAll(proc, entry.memory, false);
+                }
+                entry.curTid = parkedT.tid;
+                entry.asyncBase = parkedT.asyncBase;
+                parkedT.state = 'RUNNABLE';
+                parkedT.parkedCall = null;
+                entry.parkedCall = null;
+                const dv = new DataView(entry.memory.buffer);
+                dv.setInt32(parkedT.asyncBase, 2, true);
+                dv.setBigInt64(parkedT.asyncBase + 8, ret, true);
+                wokeAny = true;
+                break;
+              }
+            }
+            if (wokeAny) continue;
+            if (lastParked) {
+              entry.curTid = lastParked.tid;
+              entry.asyncBase = lastParked.asyncBase;
+              entry.parkedCall = lastParked.parkedCall;
               return -1; // KERNEL_SLICE_PARKED
             }
             return -2; // KERNEL_SLICE_YIELD
@@ -2982,6 +3079,166 @@ export class Vmia {
     } finally {
       if (dataPtr) this.#exports.vmia_free(dataPtr);
       this.#exports.vmia_free(namePtr);
+    }
+  }
+
+  // Read a file directly from the guest's /tmp tmpfs (returns Uint8Array or null on error).
+  readTmpFile(name) {
+    if (!this.#exports?.vmia_tmp_read) return null;
+    const namePtr = this.#string(String(name));
+    const chunkCap = 256 * 1024;
+    const bufPtr = this.#exports.vmia_alloc(chunkCap);
+    const chunks = [];
+    let total = 0;
+    try {
+      for (let off = 0n; ; ) {
+        const n = Number(this.#exports.vmia_tmp_read(namePtr, bufPtr, chunkCap, off));
+        if (n < 0) return total > 0 ? null : null;
+        if (n === 0) break;
+        const copy = new Uint8Array(n);
+        copy.set(this.#bytes().subarray(bufPtr, bufPtr + n));
+        chunks.push(copy);
+        total += n;
+        off += BigInt(n);
+      }
+      const out = new Uint8Array(total);
+      let pos = 0;
+      for (const c of chunks) { out.set(c, pos); pos += c.length; }
+      return out;
+    } finally {
+      this.#exports.vmia_free(bufPtr);
+      this.#exports.vmia_free(namePtr);
+    }
+  }
+
+  // Send an HTTP/1.1 request to a guest loopback listener (127.0.0.1:<port>) inside the instance.
+  async loopbackHttp(port, method = 'GET', path = '/', body = '', headers = {}, timeoutMs = 30000) {
+    if (!this.#exports?.vmia_loopback_connect) throw new Error('vmia_loopback_connect not exported');
+    const refBig = this.#exports.vmia_loopback_connect(port >>> 0);
+    const ref = Number(refBig);
+    if (ref <= 0) throw new Error(`loopback connect 127.0.0.1:${port} failed: ${ref}`);
+    const enc = new TextEncoder();
+    const bodyBytes = body instanceof Uint8Array ? body : enc.encode(typeof body === 'string' ? body : JSON.stringify(body));
+    const hdrLines = [`${method} ${path} HTTP/1.1`, `Host: 127.0.0.1:${port}`, 'Connection: close'];
+    let hasCT = false, hasCL = false;
+    for (const [k, v] of Object.entries(headers || {})) {
+      const kl = k.toLowerCase();
+      if (kl === 'content-type') hasCT = true;
+      if (kl === 'content-length') hasCL = true;
+      hdrLines.push(`${k}: ${v}`);
+    }
+    if (bodyBytes.length > 0 && !hasCT) hdrLines.push('Content-Type: application/json');
+    if (!hasCL) hdrLines.push(`Content-Length: ${bodyBytes.length}`);
+    const headBytes = enc.encode(hdrLines.join('\r\n') + '\r\n\r\n');
+    const reqBytes = new Uint8Array(headBytes.length + bodyBytes.length);
+    reqBytes.set(headBytes, 0);
+    reqBytes.set(bodyBytes, headBytes.length);
+
+    const bufCap = 65536;
+    const recvPtr = this.#exports.vmia_alloc(bufCap);
+    const deadline = Date.now() + timeoutMs;
+    try {
+      // Send full HTTP request
+      let sent = 0;
+      while (sent < reqBytes.length) {
+        if (Date.now() > deadline) throw new Error('loopbackHttp send timeout');
+        const chunk = reqBytes.subarray(sent, Math.min(reqBytes.length, sent + bufCap));
+        const sendPtr = this.#copyIn(chunk);
+        let n = 0;
+        try {
+          n = Number(this.#exports.vmia_loopback_send(ref >>> 0, sendPtr, chunk.length));
+        } finally {
+          this.#exports.vmia_free(sendPtr);
+        }
+        if (n > 0) {
+          sent += n;
+          this.#poke();
+        } else if (n === -11) {
+          this.#poke();
+          await new Promise(r => setTimeout(r, 5));
+        } else {
+          throw new Error(`loopbackHttp send failed: ${n}`);
+        }
+      }
+
+      // Receive HTTP response until EOF or full Content-Length
+      const parts = [];
+      let total = 0;
+      let headerEnd = -1;
+      let contentLength = -1;
+      for (;;) {
+        if (Date.now() > deadline) throw new Error('loopbackHttp recv timeout');
+        const n = Number(this.#exports.vmia_loopback_recv(ref >>> 0, recvPtr, bufCap));
+        if (n > 0) {
+          const copy = new Uint8Array(n);
+          copy.set(this.#bytes().subarray(recvPtr, recvPtr + n));
+          parts.push(copy);
+          total += n;
+          if (headerEnd < 0) {
+            const joined = new Uint8Array(total);
+            let p = 0;
+            for (const c of parts) { joined.set(c, p); p += c.length; }
+            for (let i = 0; i + 3 < joined.length; ++i) {
+              if (joined[i] === 13 && joined[i + 1] === 10 && joined[i + 2] === 13 && joined[i + 3] === 10) {
+                headerEnd = i + 4;
+                const htxt = new TextDecoder().decode(joined.subarray(0, i));
+                const m = /^content-length:\s*(\d+)/im.exec(htxt);
+                if (m) contentLength = parseInt(m[1], 10);
+                break;
+              }
+            }
+          }
+          if (headerEnd >= 0 && contentLength >= 0 && total - headerEnd >= contentLength) break;
+        } else if (n === 0) {
+          break;
+        } else if (n === -11) {
+          this.#poke();
+          await new Promise(r => setTimeout(r, 8));
+        } else {
+          throw new Error(`loopbackHttp recv failed: ${n}`);
+        }
+      }
+
+      const raw = new Uint8Array(total);
+      let pos = 0;
+      for (const c of parts) { raw.set(c, pos); pos += c.length; }
+      if (headerEnd < 0) return {status: 0, headers: {}, body: new TextDecoder().decode(raw), raw};
+      const headText = new TextDecoder().decode(raw.subarray(0, headerEnd - 4));
+      const lines = headText.split('\r\n');
+      const status = parseInt((lines[0] || '').split(' ')[1] || '0', 10);
+      const respHeaders = {};
+      for (let i = 1; i < lines.length; ++i) {
+        const idx = lines[i].indexOf(':');
+        if (idx > 0) respHeaders[lines[i].slice(0, idx).trim().toLowerCase()] = lines[i].slice(idx + 1).trim();
+      }
+      let bodyRaw = raw.subarray(headerEnd);
+      if ((respHeaders['transfer-encoding'] || '').toLowerCase().includes('chunked')) {
+        // Decode HTTP/1.1 chunked body
+        const decChunks = [];
+        let decLen = 0, off = 0;
+        while (off < bodyRaw.length) {
+          let crlf = -1;
+          for (let i = off; i + 1 < bodyRaw.length; ++i) {
+            if (bodyRaw[i] === 13 && bodyRaw[i + 1] === 10) { crlf = i; break; }
+          }
+          if (crlf < 0) break;
+          const sz = parseInt(new TextDecoder().decode(bodyRaw.subarray(off, crlf)).split(';')[0].trim(), 16);
+          if (!Number.isFinite(sz) || sz <= 0) break;
+          const start = crlf + 2;
+          const end = Math.min(bodyRaw.length, start + sz);
+          decChunks.push(bodyRaw.subarray(start, end));
+          decLen += end - start;
+          off = end + 2;
+        }
+        const merged = new Uint8Array(decLen);
+        let mp = 0;
+        for (const c of decChunks) { merged.set(c, mp); mp += c.length; }
+        bodyRaw = merged;
+      }
+      return {status, headers: respHeaders, body: new TextDecoder().decode(bodyRaw), raw: bodyRaw};
+    } finally {
+      this.#exports.vmia_free(recvPtr);
+      this.#exports.vmia_loopback_close(ref >>> 0);
     }
   }
 

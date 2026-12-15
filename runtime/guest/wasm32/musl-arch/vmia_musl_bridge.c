@@ -214,7 +214,15 @@ static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t of
     while (got < length) {
         int64_t n = vmia_syscall(VNR_PREAD64, fd, (int64_t)(uintptr_t)((unsigned char *)buf + got),
                                  (int64_t)(length - got), offset + (int64_t)got, 0, 0);
-        if (n < 0) return (long)n;
+        if (n < 0) {
+            if (got == 0) {
+                /* Non-seekable / device fd (e.g. /dev/dri/renderD128): map directly in kernel WasmSpace. */
+                int64_t r = vmia_syscall(222 /* VNR_MMAP */, (int64_t)(uintptr_t)buf, (int64_t)length,
+                                         prot, flags | MAP_FIXED, fd, offset);
+                if (r >= 0) return (long)(uintptr_t)buf;
+            }
+            return (long)n;
+        }
         if (n == 0) break;
         got += (size_t)n;
     }
@@ -230,6 +238,22 @@ static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t of
         }
     }
     return (long)(uintptr_t)buf;
+}
+
+/* Override musl's weak mmap alias so 64-bit off_t (e.g. DRM MAP_SHIFT=32 offsets) is never
+ * truncated to 32-bit long by __syscall(SYS_mmap, ...). */
+void *mmap(void *start, size_t len, int prot, int flags, int fd, off_t off) {
+    (void)start;
+    if ((uint64_t)off & 4095ULL) {
+        errno = EINVAL;
+        return (void *)-1;
+    }
+    long r = vmia_sys_mmap(len, prot, flags, fd, (int64_t)off);
+    if (r < 0 && r > -4096) {
+        errno = (int)-r;
+        return (void *)-1;
+    }
+    return (void *)(uintptr_t)r;
 }
 
 static long vmia_sys_munmap(void *addr, size_t length) {
