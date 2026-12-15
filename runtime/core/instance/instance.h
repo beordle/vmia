@@ -82,7 +82,7 @@ typedef struct {
     uint32_t width, height, stride;
 } KernelDarwinScanout;
 
-enum { KERNEL_DARWIN_CLIPBOARD_MAX = 4096 };
+enum { KERNEL_DARWIN_CLIPBOARD_MAX = 16384 };
 typedef struct {
     _Atomic uint32_t lock;
     uint32_t length;
@@ -377,6 +377,9 @@ typedef struct {
     // First, on the page the process table's header is on, which every process touches: the
     // word each system call reads (core/perf/perf.h, kernel_perf_tasks).
     KernelPerfGate perf_gate;
+    // Monotonic exit counter updated by the supervisor whenever a member ends (death_epoch);
+    // workers read it lock-free before polling JOB_INSTANCE_DEATH_EPOCH.
+    _Alignas(64) _Atomic uint32_t death_epoch;
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
     _Atomic uint32_t dns_lock;

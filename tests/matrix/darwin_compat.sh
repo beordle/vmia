@@ -221,6 +221,7 @@ cat >"$WORK/test_darwin_syscalls.c" <<'EOF'
 #include <sys/sysctl.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -675,6 +676,7 @@ echo "  [PASS] Built-in SCDynamicStore, NECP (IPv4+DNS), dnssd.service, NWConnec
 
 # ---- 6. BSD syscall x1=0, fileport_makeport/makefd (OverlayDir+pipe), vm_remap(TEXT, copy=0), Mach port rights, CFPreferences ----
 cat >"$WORK/test_abi_fixes.c" <<'EOF'
+#include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -870,6 +872,7 @@ cat > "$WORK/test_extended_and_net6.m" << 'EOF'
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #include <copyfile.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
 #include <net/if.h>
@@ -1028,25 +1031,44 @@ cat > "$WORK/test_libinfo_lsd_dock.m" << 'EOF'
 #import <AppKit/AppKit.h>
 #import <CoreServices/CoreServices.h>
 #import <Foundation/Foundation.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
+#include <membership.h>
 #include <pwd.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/event.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
+static volatile sig_atomic_t compat_sigchld_count = 0;
+static void compat_on_sigchld(int sig) { (void)sig; ++compat_sigchld_count; }
 
 int main(void) {
     @autoreleasepool {
+        const char *home_env = getenv("HOME");
+        if (!home_env || !home_env[0]) {
+            fprintf(stderr, "HOME missing\n");
+            return 16;
+        }
+        const char *slash = strrchr(home_env, '/');
+        const char *expected_user = (slash && slash[1]) ? slash + 1 : "vmiauser";
         struct passwd *pw = getpwuid(getuid());
-        if (!pw || !pw->pw_name || strcmp(pw->pw_name, "vmiauser") != 0 ||
-            !pw->pw_dir || !strstr(pw->pw_dir, "/vmiauser") || !pw->pw_shell || !pw->pw_shell[0]) {
+        if (!pw || !pw->pw_name || strcmp(pw->pw_name, expected_user) != 0 ||
+            !pw->pw_dir || strcmp(pw->pw_dir, home_env) != 0 || !pw->pw_shell || !pw->pw_shell[0]) {
             fprintf(stderr, "getpwuid(%u) unexpected: name=%s dir=%s shell=%s\n",
                     (unsigned)getuid(), pw ? pw->pw_name : "(null)",
                     pw ? pw->pw_dir : "(null)", pw ? pw->pw_shell : "(null)");
             return 1;
         }
-        struct passwd *pw_byname = getpwnam("vmiauser");
+        struct passwd *pw_byname = getpwnam(expected_user);
         if (!pw_byname || pw_byname->pw_uid != getuid()) {
-            fprintf(stderr, "getpwnam(vmiauser) failed\n");
+            fprintf(stderr, "getpwnam(%s) failed\n", expected_user);
             return 2;
         }
         struct group *gr = getgrgid(20);
@@ -1054,10 +1076,105 @@ int main(void) {
             fprintf(stderr, "getgrgid(20) failed\n");
             return 3;
         }
+        uuid_t uu = {0};
+        id_t round_id = 0;
+        int id_type = -1;
+        if (mbr_uid_to_uuid(getuid(), uu) != 0 ||
+            mbr_uuid_to_id(uu, &round_id, &id_type) != 0 ||
+            round_id != (id_t)getuid() || id_type != ID_TYPE_UID) {
+            fprintf(stderr, "mbr_uid_to_uuid/mbr_uuid_to_id failed\n");
+            return 8;
+        }
+        uuid_t gu = {0};
+        if (mbr_gid_to_uuid(20, gu) != 0 ||
+            mbr_uuid_to_id(gu, &round_id, &id_type) != 0 ||
+            round_id != 20 || id_type != ID_TYPE_GID) {
+            fprintf(stderr, "mbr_gid_to_uuid/mbr_uuid_to_id failed\n");
+            return 9;
+        }
         NSDictionary *dock = [[NSUserDefaults standardUserDefaults] persistentDomainForName:@"com.apple.dock"];
         if (![dock isKindOfClass:[NSDictionary class]] || ![dock[@"persistent-apps"] isKindOfClass:[NSArray class]]) {
             fprintf(stderr, "com.apple.dock persistentDomainForName invalid: %p\n", dock);
             return 4;
+        }
+        char wp_store[512], wp_plist[512];
+        snprintf(wp_store, sizeof(wp_store),
+                 "%s/Library/Application Support/com.apple.wallpaper/Store", home_env);
+        snprintf(wp_plist, sizeof(wp_plist), "%s/Index.plist", wp_store);
+        struct stat wp_st;
+        if (stat(wp_store, &wp_st) != 0 || !S_ISDIR(wp_st.st_mode)) {
+            fprintf(stderr, "wallpaper Store dir missing: %s\n", wp_store);
+            return 17;
+        }
+        int ev_fd = open(wp_store, O_EVTONLY);
+        int kq = kqueue();
+        if (ev_fd < 0 || kq < 0) {
+            fprintf(stderr, "open(O_EVTONLY)/kqueue on wallpaper Store failed: ev=%d kq=%d errno=%d\n",
+                    ev_fd, kq, errno);
+            return 18;
+        }
+        struct kevent kev;
+        EV_SET(&kev, ev_fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+               NOTE_WRITE | NOTE_RENAME | NOTE_DELETE, 0, NULL);
+        struct timespec zero_ts = {0, 0};
+        if (kevent(kq, &kev, 1, &kev, 1, &zero_ts) < 0) {
+            fprintf(stderr, "kevent(EVFILT_VNODE) on wallpaper Store failed: errno=%d\n", errno);
+            close(kq);
+            close(ev_fd);
+            return 19;
+        }
+        close(kq);
+        close(ev_fd);
+        // Verify dup'd kqueue FD + EVFILT_USER + combined EVFILT_READ/EVFILT_WRITE (mio/tokio pattern).
+        {
+            int kq_wait = kqueue();
+            int kq_reg = kq_wait >= 0 ? fcntl(kq_wait, F_DUPFD_CLOEXEC, 0) : -1;
+            int pfd[2] = {-1, -1};
+            if (kq_wait < 0 || kq_reg < 0 || pipe(pfd) != 0) {
+                fprintf(stderr, "dup kqueue/pipe setup failed\n");
+                return 24;
+            }
+            struct kevent uev;
+            EV_SET(&uev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+            if (kevent(kq_reg, &uev, 1, NULL, 0, NULL) < 0) {
+                fprintf(stderr, "dup kqueue EVFILT_USER add failed\n");
+                return 25;
+            }
+            struct kevent fdev[2];
+            EV_SET(&fdev[0], pfd[1], EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, (void *)0x11);
+            EV_SET(&fdev[1], pfd[1], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)0x22);
+            if (kevent(kq_reg, fdev, 2, NULL, 0, NULL) < 0) {
+                fprintf(stderr, "dup kqueue READ+WRITE add failed\n");
+                return 26;
+            }
+            struct kevent out[4];
+            struct timespec kts = {1, 0};
+            int kn = kevent(kq_wait, NULL, 0, out, 4, &kts);
+            int saw_write = 0;
+            for (int ki = 0; ki < kn; ++ki) {
+                if ((int)out[ki].ident == pfd[1] && out[ki].filter == EVFILT_WRITE && out[ki].udata == (void *)0x11)
+                    saw_write = 1;
+            }
+            close(pfd[0]);
+            close(pfd[1]);
+            close(kq_reg);
+            close(kq_wait);
+            if (!saw_write) {
+                fprintf(stderr, "dup kqueue READ+WRITE did not deliver EVFILT_WRITE (kn=%d)\n", kn);
+                return 27;
+            }
+        }
+        if (!getenv("VMIA_SKIP_WP_PLIST_CHECK")) {
+            NSDictionary *wp = [NSDictionary dictionaryWithContentsOfFile:
+                [NSString stringWithUTF8String:wp_plist]];
+            NSDictionary *sys_def = wp[@"SystemDefault"];
+            if (![wp isKindOfClass:[NSDictionary class]] ||
+                ![wp[@"AllSpacesAndDisplays"] isKindOfClass:[NSDictionary class]] ||
+                ![sys_def isKindOfClass:[NSDictionary class]]) {
+                fprintf(stderr, "wallpaper Index.plist invalid: %s -> %s\n", wp_plist,
+                        wp ? wp.description.UTF8String : "(null)");
+                return 20;
+            }
         }
         OSStatus lst = LSSetDefaultHandlerForURLScheme(CFSTR("codex"), CFSTR("com.openai.codex"));
         if (lst != noErr) {
@@ -1072,6 +1189,79 @@ int main(void) {
             fprintf(stderr, "openURL(unknown) unexpectedly returned YES\n");
             return 7;
         }
+        NSURL *app_https = [[NSWorkspace sharedWorkspace]
+            URLForApplicationToOpenURL:[NSURL URLWithString:@"https://example.com"]];
+        NSURL *app_http = [[NSWorkspace sharedWorkspace]
+            URLForApplicationToOpenURL:[NSURL URLWithString:@"http://example.com"]];
+        if (!app_https || !app_http ||
+            ![app_https.lastPathComponent isEqualToString:@"Safari.app"] ||
+            ![app_http.lastPathComponent isEqualToString:@"Safari.app"]) {
+            fprintf(stderr, "URLForApplicationToOpenURL failed: https=%s http=%s\n",
+                    app_https ? app_https.path.UTF8String : "(null)",
+                    app_http ? app_http.path.UTF8String : "(null)");
+            return 13;
+        }
+        CFErrorRef ls_err = NULL;
+        CFURLRef ls_def = LSCopyDefaultApplicationURLForURL(
+            (__bridge CFURLRef)[NSURL URLWithString:@"https://example.com"], kLSRolesAll, &ls_err);
+        if (!ls_def) {
+            fprintf(stderr, "LSCopyDefaultApplicationURLForURL failed: %s\n",
+                    ls_err ? [[(__bridge NSError *)ls_err description] UTF8String] : "nil");
+            if (ls_err) CFRelease(ls_err);
+            return 14;
+        }
+        CFRelease(ls_def);
+        CFArrayRef safari_urls = LSCopyApplicationURLsForBundleIdentifier(CFSTR("com.apple.Safari"), &ls_err);
+        if (!safari_urls || CFArrayGetCount(safari_urls) < 1) {
+            fprintf(stderr, "LSCopyApplicationURLsForBundleIdentifier(Safari) failed\n");
+            if (ls_err) CFRelease(ls_err);
+            if (safari_urls) CFRelease(safari_urls);
+            return 15;
+        }
+        CFRelease(safari_urls);
+        // Verify built-in core/ com.apple.pasteboard.1 works without --gui=host or host pboard.
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) {
+            fprintf(stderr, "NSPasteboard generalPasteboard returned nil\n");
+            return 21;
+        }
+        [pb clearContents];
+        if (![pb setString:@"VMIA_BUILTIN_PB_OK" forType:NSPasteboardTypeString]) {
+            fprintf(stderr, "NSPasteboard setString failed\n");
+            return 22;
+        }
+        NSString *pb_read = [pb stringForType:NSPasteboardTypeString];
+        if (![pb_read isEqualToString:@"VMIA_BUILTIN_PB_OK"]) {
+            fprintf(stderr, "NSPasteboard stringForType mismatch: %s\n",
+                    pb_read ? pb_read.UTF8String : "(null)");
+            return 23;
+        }
+        // Verify child exits via shared death_epoch + SIGCHLD across both fork and posix_spawn.
+        struct sigaction chld_act = {.sa_handler = compat_on_sigchld, .sa_flags = SA_RESTART};
+        sigemptyset(&chld_act.sa_mask);
+        sigaction(SIGCHLD, &chld_act, NULL);
+        for (int i = 0; i < 4; ++i) {
+            pid_t pid = fork();
+            if (pid == 0) _exit(20 + i);
+            int status = 0;
+            if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 20 + i) {
+                fprintf(stderr, "fork/waitpid %d failed\n", i);
+                return 10;
+            }
+        }
+        pid_t sp = 0;
+        char *sp_argv[] = {"/bin/sh", "-c", "exit 33", NULL};
+        if (posix_spawn(&sp, "/bin/sh", NULL, NULL, sp_argv, environ) != 0) {
+            fprintf(stderr, "posix_spawn failed\n");
+            return 11;
+        }
+        int sp_status = 0;
+        if (waitpid(sp, &sp_status, 0) != sp || !WIFEXITED(sp_status) || WEXITSTATUS(sp_status) != 33 ||
+            compat_sigchld_count < 5) {
+            fprintf(stderr, "posix_spawn waitpid/SIGCHLD failed: st=0x%x chld=%d\n",
+                    sp_status, (int)compat_sigchld_count);
+            return 12;
+        }
         printf("LIBINFO_LSD_DOCK_OK\n");
     }
     return 0;
@@ -1085,6 +1275,523 @@ chmod 0755 "$WORK/upper/vmiauser"
 LSD_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
     --user 501:20 -e HOME=/vmiauser /test_libinfo_lsd_dock)"
 echo "$LSD_OUT" | grep -q '^LIBINFO_LSD_DOCK_OK$'
-echo "  [PASS] Built-in libinfo (getpwuid/getpwnam/getgrgid), LaunchServices/openURL, com.apple.dock defaults"
+plutil -lint "$WORK/upper/vmiauser/Library/Application Support/com.apple.wallpaper/Store/Index.plist" >/dev/null
+mkdir -p "$WORK/upper/vmiauser_custom/Library/Application Support/com.apple.wallpaper/Store"
+printf 'CUSTOM_SENTINEL' > "$WORK/upper/vmiauser_custom/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+LSD_CUSTOM_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    --user 501:20 -e HOME=/vmiauser_custom -e VMIA_SKIP_WP_PLIST_CHECK=1 /test_libinfo_lsd_dock)"
+echo "$LSD_CUSTOM_OUT" | grep -q '^LIBINFO_LSD_DOCK_OK$'
+[ "$(cat "$WORK/upper/vmiauser_custom/Library/Application Support/com.apple.wallpaper/Store/Index.plist")" = "CUSTOM_SENTINEL" ]
+echo "  [PASS] Built-in libinfo (getpwuid/getpwnam/getgrgid), LaunchServices/openURL, com.apple.dock defaults, com.apple.wallpaper Store"
+
+# Embedded bundle .xpc service on-demand launch + xpc_main() check-in + IPC
+mkdir -p "$WORK/upper/XpcDemo.app/Contents/MacOS" \
+         "$WORK/upper/XpcDemo.app/Contents/XPCServices/Echo.xpc/Contents/MacOS"
+cat > "$WORK/upper/XpcDemo.app/Contents/XPCServices/Echo.xpc/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.vmia.compat.echo</string>
+  <key>CFBundleExecutable</key><string>Echo</string>
+  <key>XPCService</key><dict><key>ServiceType</key><string>Application</string></dict>
+</dict></plist>
+EOF
+cat > "$WORK/xpc_echo_svc.c" <<'EOF'
+#include <xpc/xpc.h>
+static void peer_handler(xpc_connection_t peer) {
+    xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
+        if (xpc_get_type(event) == XPC_TYPE_DICTIONARY) {
+            const char *msg = xpc_dictionary_get_string(event, "ping");
+            xpc_object_t rep = xpc_dictionary_create_reply(event);
+            if (rep) {
+                xpc_dictionary_set_string(rep, "pong", msg ? msg : "ok");
+                xpc_connection_send_message(peer, rep);
+                xpc_release(rep);
+            }
+        }
+    });
+    xpc_connection_resume(peer);
+}
+int main(void) {
+    xpc_main(peer_handler);
+    return 0;
+}
+EOF
+cat > "$WORK/xpc_echo_cli.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <xpc/xpc.h>
+int main(void) {
+    xpc_connection_t conn = xpc_connection_create("org.vmia.compat.echo", NULL);
+    xpc_connection_set_event_handler(conn, ^(xpc_object_t obj) { (void)obj; });
+    xpc_connection_resume(conn);
+    xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_string(msg, "ping", "bundle-xpc-ok");
+    xpc_object_t rep = xpc_connection_send_message_with_reply_sync(conn, msg);
+    const char *pong = xpc_dictionary_get_string(rep, "pong");
+    int ok = pong && !strcmp(pong, "bundle-xpc-ok");
+    if (ok) printf("BUNDLE_XPC_OK\n");
+    xpc_release(msg);
+    xpc_release(rep);
+    xpc_connection_cancel(conn);
+    return ok ? 0 : 1;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror "$WORK/xpc_echo_svc.c" -o "$WORK/upper/XpcDemo.app/Contents/XPCServices/Echo.xpc/Contents/MacOS/Echo"
+clang -O2 -Wall -Wextra -Werror "$WORK/xpc_echo_cli.c" -o "$WORK/upper/XpcDemo.app/Contents/MacOS/XpcDemo"
+chmod 0755 "$WORK/upper/XpcDemo.app/Contents/XPCServices/Echo.xpc/Contents/MacOS/Echo" \
+           "$WORK/upper/XpcDemo.app/Contents/MacOS/XpcDemo"
+XPC_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny /XpcDemo.app/Contents/MacOS/XpcDemo)"
+echo "$XPC_OUT" | grep -q '^BUNDLE_XPC_OK$'
+echo "  [PASS] Embedded bundle .xpc on-demand launch + xpc_main() check-in + IPC"
+
+# Built-in com.apple.FSEvents MIG service (eliminates libuv/Node.js fs.watch EMFILE)
+cat > "$WORK/test_fsevents_compat.m" <<'EOF'
+#import <CoreServices/CoreServices.h>
+#import <stdio.h>
+static void fsev_cb(ConstFSEventStreamRef s, void *info, size_t n, void *paths,
+                    const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
+    (void)s; (void)info; (void)n; (void)paths; (void)flags; (void)ids;
+}
+int main(void) {
+    CFStringRef p = CFSTR("/tmp");
+    CFArrayRef paths = CFArrayCreate(NULL, (const void **)&p, 1, &kCFTypeArrayCallBacks);
+    FSEventStreamRef stream = FSEventStreamCreate(NULL, fsev_cb, NULL, paths,
+                                                  kFSEventStreamEventIdSinceNow, 0.1, 0);
+    int ok = 0;
+    if (stream) {
+        FSEventStreamSetDispatchQueue(stream, dispatch_get_main_queue());
+        if (FSEventStreamStart(stream)) {
+            ok = 1;
+            FSEventStreamStop(stream);
+        }
+        FSEventStreamInvalidate(stream);
+        FSEventStreamRelease(stream);
+    }
+    CFRelease(paths);
+    if (!ok) return 1;
+    printf("FSEVENTS_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -framework CoreServices "$WORK/test_fsevents_compat.m" -o "$WORK/upper/test_fsevents_compat"
+chmod 0755 "$WORK/upper/test_fsevents_compat"
+FSEV_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny /test_fsevents_compat)"
+echo "$FSEV_OUT" | grep -q '^FSEVENTS_OK$'
+echo "  [PASS] Built-in com.apple.FSEvents MIG service (FSEventStreamStart)"
+
+# Built-in com.apple.trustd XPC service: multi-process concurrent SecTrustEvaluateWithError without /usr/libexec/trustd
+openssl ecparam -name prime256v1 -genkey -noout -out "$WORK/trust_ca.key"
+openssl req -x509 -new -key "$WORK/trust_ca.key" -sha256 -days 365 \
+    -subj "/CN=VMIA Compat CA" -out "$WORK/trust_ca.pem" 2>/dev/null
+openssl ecparam -name prime256v1 -genkey -noout -out "$WORK/trust_leaf.key"
+openssl req -new -key "$WORK/trust_leaf.key" \
+    -subj "/CN=compat.vmia.test" -out "$WORK/trust_leaf.csr" 2>/dev/null
+printf "subjectAltName=DNS:compat.vmia.test\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n" > "$WORK/trust_ext.cnf"
+openssl x509 -req -in "$WORK/trust_leaf.csr" \
+    -CA "$WORK/trust_ca.pem" -CAkey "$WORK/trust_ca.key" -CAcreateserial \
+    -sha256 -days 365 -extfile "$WORK/trust_ext.cnf" \
+    -out "$WORK/trust_leaf.pem" 2>/dev/null
+openssl x509 -in "$WORK/trust_ca.pem" -outform der -out "$WORK/trust_ca.der"
+openssl x509 -in "$WORK/trust_leaf.pem" -outform der -out "$WORK/trust_leaf.der"
+
+cat > "$WORK/test_builtin_trustd.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static NSData *g_leaf = nil;
+static NSData *g_ca = nil;
+
+static int eval_one(NSString *host, int with_anchor, int expect_ok) {
+    @autoreleasepool {
+        SecCertificateRef leaf = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)g_leaf);
+        SecCertificateRef ca = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)g_ca);
+        SecPolicyRef pol = SecPolicyCreateSSL(true, (__bridge CFStringRef)host);
+        SecTrustRef trust = NULL;
+        OSStatus st = SecTrustCreateWithCertificates(
+            (__bridge CFArrayRef)@[(__bridge id)leaf, (__bridge id)ca], pol, &trust);
+        if (st != errSecSuccess || !trust) return 1;
+        if (with_anchor) {
+            SecTrustSetAnchorCertificates(trust, (__bridge CFArrayRef)@[(__bridge id)ca]);
+        }
+        CFErrorRef err = NULL;
+        bool ok = SecTrustEvaluateWithError(trust, &err);
+        if ((int)ok != expect_ok) {
+            fprintf(stderr, "eval host=%s anchor=%d got=%d expect=%d err=%s\n",
+                    host.UTF8String, with_anchor, (int)ok, expect_ok,
+                    err ? [[(__bridge NSError *)err localizedDescription] UTF8String] : "none");
+            if (err) CFRelease(err);
+            CFRelease(trust); CFRelease(pol); CFRelease(leaf); CFRelease(ca);
+            return 2;
+        }
+        if (expect_ok) {
+            CFArrayRef chain = SecTrustCopyCertificateChain(trust);
+            long cnt = chain ? (long)CFArrayGetCount(chain) : 0L;
+            if (chain) CFRelease(chain);
+            if (cnt != 2) {
+                fprintf(stderr, "unexpected chain count=%ld\n", cnt);
+                if (err) CFRelease(err);
+                CFRelease(trust); CFRelease(pol); CFRelease(leaf); CFRelease(ca);
+                return 3;
+            }
+        }
+        if (err) CFRelease(err);
+        CFRelease(trust); CFRelease(pol); CFRelease(leaf); CFRelease(ca);
+    }
+    return 0;
+}
+
+static void *worker_fn(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 3; ++i) {
+        if (eval_one(@"compat.vmia.test", 1, 1) != 0) return (void *)1;
+        if (eval_one(@"wrong.vmia.test", 1, 0) != 0) return (void *)2;
+        if (eval_one(@"compat.vmia.test", 0, 0) != 0) return (void *)3;
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 1;
+    g_leaf = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:argv[1]]];
+    g_ca = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:argv[2]]];
+    if (!g_leaf || !g_ca) return 2;
+    pthread_t ts[4];
+    for (int i = 0; i < 4; ++i) pthread_create(&ts[i], NULL, worker_fn, NULL);
+    int fail = 0;
+    for (int i = 0; i < 4; ++i) {
+        void *r = NULL;
+        pthread_join(ts[i], &r);
+        if (r) fail = 1;
+    }
+    if (!fail) printf("BUILTIN_TRUSTD_OK\n");
+    return fail;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror -framework Foundation -framework Security \
+    "$WORK/test_builtin_trustd.m" -o "$WORK/bin/test_builtin_trustd"
+TRUSTD_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    /bin/sh -c '
+        PIDS=""
+        for k in 1 2 3 4 5 6 7 8; do
+            "'"$WORK"'/bin/test_builtin_trustd" "'"$WORK"'/trust_leaf.der" "'"$WORK"'/trust_ca.der" &
+            PIDS="$PIDS $!"
+        done
+        FAIL=0
+        for p in $PIDS; do
+            wait $p || FAIL=1
+        done
+        exit $FAIL
+    ')"
+TRUSTD_COUNT="$(echo "$TRUSTD_OUT" | grep -c '^BUILTIN_TRUSTD_OK$')"
+[ "$TRUSTD_COUNT" -eq 8 ]
+echo "  [PASS] Built-in com.apple.trustd (8 procs x 4 threads concurrent SecTrustEvaluateWithError, no daemon)"
+
+# clonefileat(462) / fclonefileat(517) / copyfile(COPYFILE_CLONE*) / sendfile(337)
+cat > "$WORK/test_clonefile_sendfile.c" <<'EOF'
+#include <copyfile.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/clonefile.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+static int check_contents(const char *path, const char *expected) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[128] = {0};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    return n == (ssize_t)strlen(expected) && memcmp(buf, expected, (size_t)n) == 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    const char *dir = argv[1];
+    char src[512], dst1[512], dst2[512], dst3[512], dst4[512], dst5[512], sym[512], sym1[512], sym2[512];
+    snprintf(src, sizeof(src), "%s/src.bin", dir);
+    snprintf(dst1, sizeof(dst1), "%s/clone1.bin", dir);
+    snprintf(dst2, sizeof(dst2), "%s/clone2.bin", dir);
+    snprintf(dst3, sizeof(dst3), "%s/fclone.bin", dir);
+    snprintf(dst4, sizeof(dst4), "%s/copy_clone.bin", dir);
+    snprintf(dst5, sizeof(dst5), "%s/copy_clone_force.bin", dir);
+    snprintf(sym, sizeof(sym), "%s/sym.bin", dir);
+    snprintf(sym1, sizeof(sym1), "%s/sym_nofollow.bin", dir);
+    snprintf(sym2, sizeof(sym2), "%s/sym_follow.bin", dir);
+
+    const char *payload = "vmia-clonefile-sendfile-test";
+    size_t plen = strlen(payload);
+    int sfd = open(src, O_CREAT | O_RDWR | O_TRUNC, 0750);
+    if (sfd < 0 || write(sfd, payload, plen) != (ssize_t)plen) return 3;
+    if (fchmod(sfd, 0750) != 0) return 4;
+
+    // 1. clonefile + EEXIST on existing destination
+    if (clonefile(src, dst1, 0) != 0) { perror("clonefile"); return 5; }
+    if (!check_contents(dst1, payload)) return 6;
+    struct stat st;
+    if (stat(dst1, &st) != 0 || (st.st_mode & 0777) != 0750) return 7;
+    errno = 0;
+    if (clonefile(src, dst1, 0) != -1 || errno != EEXIST) {
+        fprintf(stderr, "clonefile EEXIST expected, got errno=%d\n", errno);
+        return 8;
+    }
+
+    // 2. clonefileat with dirfd + CLONE_NOOWNERCOPY
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0) return 9;
+    if (clonefileat(dfd, "src.bin", dfd, "clone2.bin", CLONE_NOOWNERCOPY) != 0) {
+        perror("clonefileat"); return 10;
+    }
+    if (!check_contents(dst2, payload)) return 11;
+
+    // 3. fclonefileat preserves open fd offset
+    if (lseek(sfd, 4, SEEK_SET) != 4) return 12;
+    if (fclonefileat(sfd, dfd, "fclone.bin", 0) != 0) { perror("fclonefileat"); return 13; }
+    if (lseek(sfd, 0, SEEK_CUR) != 4) return 14;
+    if (!check_contents(dst3, payload)) return 15;
+    close(dfd);
+
+    // 4. Symlink cloning with and without CLONE_NOFOLLOW
+    if (symlink("src.bin", sym) != 0) return 16;
+    if (clonefile(sym, sym1, CLONE_NOFOLLOW) != 0) { perror("clonefile NOFOLLOW"); return 17; }
+    if (lstat(sym1, &st) != 0 || !S_ISLNK(st.st_mode)) return 18;
+    if (clonefile(sym, sym2, 0) != 0) { perror("clonefile follow"); return 19; }
+    if (lstat(sym2, &st) != 0 || !S_ISREG(st.st_mode) || !check_contents(sym2, payload)) return 20;
+
+    // 5. copyfile(3) with COPYFILE_CLONE and COPYFILE_CLONE_FORCE
+    if (copyfile(src, dst4, NULL, COPYFILE_CLONE) != 0 || !check_contents(dst4, payload)) return 21;
+    if (copyfile(src, dst5, NULL, COPYFILE_CLONE_FORCE) != 0 || !check_contents(dst5, payload)) return 22;
+
+    // 6. Darwin sendfile(337): reg->reg must return ENOTSOCK with len=0 (libuv uv__fs_copyfile contract)
+    int ofd = open(dst1, O_WRONLY);
+    if (ofd < 0) return 23;
+    off_t sf_len = (off_t)plen;
+    errno = 0;
+    if (sendfile(sfd, ofd, 0, &sf_len, NULL, 0) != -1 || errno != ENOTSOCK || sf_len != 0) {
+        fprintf(stderr, "sendfile(reg->reg) expected ENOTSOCK len=0, got errno=%d len=%lld\n",
+                errno, (long long)sf_len);
+        return 24;
+    }
+    close(ofd);
+
+    // 7. Darwin sendfile(337): reg->socket with headers & trailers
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 25;
+    struct iovec hdr = {.iov_base = "HDR:", .iov_len = 4};
+    struct iovec trl = {.iov_base = ":TRL", .iov_len = 4};
+    struct sf_hdtr hdtr = {.headers = &hdr, .hdr_cnt = 1, .trailers = &trl, .trl_cnt = 1};
+    sf_len = 0; // 0 = entire file
+    if (sendfile(sfd, sv[0], 0, &sf_len, &hdtr, 0) != 0 || sf_len != (off_t)(4 + plen + 4)) {
+        fprintf(stderr, "sendfile(reg->sock) failed: errno=%d len=%lld\n", errno, (long long)sf_len);
+        return 26;
+    }
+    char rbuf[128] = {0};
+    ssize_t rn = read(sv[1], rbuf, sizeof(rbuf) - 1);
+    char expected[128];
+    snprintf(expected, sizeof(expected), "HDR:%s:TRL", payload);
+    if (rn != (ssize_t)strlen(expected) || strcmp(rbuf, expected) != 0) {
+        fprintf(stderr, "sendfile(reg->sock) mismatch: got '%s'\n", rbuf);
+        return 27;
+    }
+    close(sv[0]);
+    close(sv[1]);
+    close(sfd);
+
+    printf("CLONEFILE_SENDFILE_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -Wall -Wextra -Werror "$WORK/test_clonefile_sendfile.c" -o "$WORK/bin/test_clonefile_sendfile"
+mkdir -p "$WORK/clone_native" "$WORK/clone_vmia"
+NATIVE_CF_OUT="$("$WORK/bin/test_clonefile_sendfile" "$WORK/clone_native")"
+echo "$NATIVE_CF_OUT" | grep -q '^CLONEFILE_SENDFILE_OK$'
+VMIA_CF_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    "$WORK/bin/test_clonefile_sendfile" "$WORK/clone_vmia")"
+echo "$VMIA_CF_OUT" | grep -q '^CLONEFILE_SENDFILE_OK$'
+echo "  [PASS] clonefileat(462), fclonefileat(517), copyfile(COPYFILE_CLONE*), sendfile(337)"
+
+cat <<'EOF' > "$WORK/test_concurrency_sync.c"
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/event.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+// 1. pthread_cond_timedwait + signal + address reuse
+static pthread_mutex_t cv_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv_c = PTHREAD_COND_INITIALIZER;
+static int cv_ready = 0;
+
+static void *cv_signaler(void *arg) {
+    (void)arg;
+    for (int i = 1; i <= 500; ++i) {
+        pthread_mutex_lock(&cv_mu);
+        while (cv_ready >= i) pthread_cond_wait(&cv_c, &cv_mu);
+        cv_ready = i;
+        pthread_cond_signal(&cv_c);
+        pthread_mutex_unlock(&cv_mu);
+    }
+    return NULL;
+}
+
+static int test_cv_race(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, cv_signaler, NULL) != 0) return 10;
+    for (int i = 1; i <= 500; ++i) {
+        pthread_mutex_lock(&cv_mu);
+        while (cv_ready < i) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 2;
+            int rc = pthread_cond_timedwait(&cv_c, &cv_mu, &ts);
+            if (rc == ETIMEDOUT) {
+                pthread_mutex_unlock(&cv_mu);
+                fprintf(stderr, "cv lost wakeup at iter=%d\n", i);
+                return 11;
+            }
+        }
+        pthread_cond_signal(&cv_c);
+        pthread_mutex_unlock(&cv_mu);
+    }
+    pthread_join(th, NULL);
+    // Address reuse after destroy/init
+    pthread_cond_t reuse_cv;
+    pthread_mutex_t reuse_mu = PTHREAD_MUTEX_INITIALIZER;
+    for (int r = 0; r < 16; ++r) {
+        pthread_cond_init(&reuse_cv, NULL);
+        pthread_mutex_lock(&reuse_mu);
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 1000000;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+        (void)pthread_cond_timedwait(&reuse_cv, &reuse_mu, &ts);
+        pthread_mutex_unlock(&reuse_mu);
+        pthread_cond_destroy(&reuse_cv);
+    }
+    return 0;
+}
+
+// 2. pthread_rwlock 6R + 2W contention
+static pthread_rwlock_t rw = PTHREAD_RWLOCK_INITIALIZER;
+static volatile long rw_val = 0;
+
+static void *rw_reader(void *arg) {
+    (void)arg;
+    long sum = 0;
+    for (int i = 0; i < 1000; ++i) {
+        pthread_rwlock_rdlock(&rw);
+        sum += rw_val;
+        pthread_rwlock_unlock(&rw);
+    }
+    return (void *)(intptr_t)sum;
+}
+
+static void *rw_writer(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 1000; ++i) {
+        pthread_rwlock_wrlock(&rw);
+        rw_val++;
+        pthread_rwlock_unlock(&rw);
+    }
+    return NULL;
+}
+
+static int test_rwlock(void) {
+    pthread_t r[6], w[2];
+    for (int i = 0; i < 6; ++i) pthread_create(&r[i], NULL, rw_reader, NULL);
+    for (int i = 0; i < 2; ++i) pthread_create(&w[i], NULL, rw_writer, NULL);
+    for (int i = 0; i < 6; ++i) pthread_join(r[i], NULL);
+    for (int i = 0; i < 2; ++i) pthread_join(w[i], NULL);
+    if (rw_val != 2000) {
+        fprintf(stderr, "rwlock expected 2000, got %ld\n", rw_val);
+        return 20;
+    }
+    return 0;
+}
+
+// 3. kqueue EVFILT_USER | EV_ADD | EV_ONESHOT | NOTE_TRIGGER waking has_virtual==0 kevent
+static int waker_kq;
+static volatile int waker_go = 0;
+
+static void *kq_waker(void *arg) {
+    (void)arg;
+    for (int i = 1; i <= 200; ++i) {
+        while (waker_go < i) sched_yield();
+        if ((i & 3) == 0) usleep(200);
+        struct kevent ev;
+        EV_SET(&ev, 1, EVFILT_USER, EV_ADD | EV_ONESHOT, NOTE_TRIGGER, 0, (void *)(uintptr_t)i);
+        if (kevent(waker_kq, &ev, 1, NULL, 0, NULL) != 0) _exit(31);
+    }
+    return NULL;
+}
+
+static int test_kevent_waker(void) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return 30;
+    waker_kq = kqueue();
+    if (waker_kq < 0) return 31;
+    struct kevent pev;
+    EV_SET(&pev, pfd[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
+    if (kevent(waker_kq, &pev, 1, NULL, 0, NULL) != 0) return 32;
+    pthread_t th;
+    pthread_create(&th, NULL, kq_waker, NULL);
+    for (int i = 1; i <= 200; ++i) {
+        waker_go = i;
+        struct kevent out;
+        struct timespec ts = {.tv_sec = 5, .tv_nsec = 0};
+        double t0 = now_ms();
+        int n = kevent(waker_kq, NULL, 0, &out, 1, &ts);
+        double dt = now_ms() - t0;
+        if (n != 1 || out.filter != EVFILT_USER || (uintptr_t)out.udata != (uintptr_t)i || dt > 500.0) {
+            fprintf(stderr, "kevent waker failed round=%d n=%d flt=%d dt=%.1fms\n", i, n, out.filter, dt);
+            return 33;
+        }
+    }
+    pthread_join(th, NULL);
+    close(waker_kq);
+    close(pfd[0]);
+    close(pfd[1]);
+    return 0;
+}
+
+int main(void) {
+    int rc = test_cv_race();
+    if (rc) return rc;
+    rc = test_rwlock();
+    if (rc) return rc;
+    rc = test_kevent_waker();
+    if (rc) return rc;
+    printf("CONCURRENCY_SYNC_OK\n");
+    return 0;
+}
+EOF
+clang -O2 -pthread -Wall -Wextra -Werror "$WORK/test_concurrency_sync.c" -o "$WORK/bin/test_concurrency_sync"
+NATIVE_CS_OUT="$("$WORK/bin/test_concurrency_sync")"
+echo "$NATIVE_CS_OUT" | grep -q '^CONCURRENCY_SYNC_OK$'
+VMIA_CS_OUT="$("$VMIA" run --root /:ro --upper "$WORK/upper" --egress deny \
+    -e HOME="$WORK/home" -e TMPDIR="$WORK/home" \
+    "$WORK/bin/test_concurrency_sync")"
+echo "$VMIA_CS_OUT" | grep -q '^CONCURRENCY_SYNC_OK$'
+echo "  [PASS] psynch_cv*, psynch_rw_*, and kevent EVFILT_USER oneshot wakeup concurrency"
 
 echo "ALL_DARWIN_COMPAT_OK"

@@ -40,7 +40,8 @@ enum {
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
     DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION, DARWIN_PORT_FILEPORT,
     DARWIN_PORT_TASK_ID_TOKEN, DARWIN_PORT_CONFIGD, DARWIN_PORT_DNSSD, DARWIN_PORT_CFPREFSD,
-    DARWIN_PORT_LIBINFO, DARWIN_PORT_LSD,
+    DARWIN_PORT_LIBINFO, DARWIN_PORT_LSD, DARWIN_PORT_XPC_STUB, DARWIN_PORT_PASTEBOARD, DARWIN_PORT_FSEVENTS,
+    DARWIN_PORT_TRUSTD,
 };
 
 typedef struct {
@@ -186,8 +187,9 @@ enum {
     DARWIN_SERVICE_FLAG_NONE = 0,
     DARWIN_SERVICE_FLAG_WRITABLE_MEM = 1u << 0, // memory entries returned by this service may map RW
     DARWIN_SERVICE_FLAG_GRAPHICS = 1u << 1,     // graphics-capable external service
-    DARWIN_SERVICE_FLAG_CONNECTIONS = 1u << 2,  // accepts a new connection receive right
-    DARWIN_SERVICE_FLAG_NOTIFY = 1u << 3,       // host notification center, separate shared memory namespace
+    DARWIN_SERVICE_FLAG_CONNECTIONS = 1u << 2,    // accepts a new connection receive right
+    DARWIN_SERVICE_FLAG_NOTIFY = 1u << 3,         // host notification center, separate shared memory namespace
+    DARWIN_SERVICE_FLAG_IMMOVABLE_SEND = 1u << 4, // host send right cannot be transferred in a message descriptor
 };
 
 typedef struct {
@@ -319,13 +321,14 @@ typedef struct {
 typedef struct {
     uint64_t address;
     struct DarwinCondWait *waiters;
-    uint32_t lword, sword, preposts;
+    uint32_t lword, sword, preposts, prepost_seq;
 } DarwinCondQueue;
 
 typedef struct {
     uint64_t address;
     struct DarwinRwlockWait *waiters;
     uint32_t useq;
+    uint32_t max_lseq;
     uint32_t writer_lseq;
     int has_useq;
     int writer_active;
@@ -471,10 +474,11 @@ typedef struct {
     uint8_t executable_uuid[16];
     DarwinRestartableRange restartable[64];
     DarwinMutexQueue mutexes[64];
-    DarwinCondQueue conds[64];
+    DarwinCondQueue conds[256];
     DarwinRwlockQueue rwlocks[64];
     struct {
         int kq;
+        uintptr_t kq_file;
         int16_t filter;
         uint16_t active;
         uint16_t flags;
@@ -493,6 +497,9 @@ typedef struct {
         uint64_t host_base, guest_base, size;
     } host_remaps[128];
     uint32_t host_remap_count;
+    uint32_t kevent_epoch;
+    uint32_t kevent_epoll_waiters;
+    uint16_t kevent_high;
     uint32_t port_slots;
     uint16_t port_hints[256]; // Slot hints only. Validate the live name even after restore or reuse.
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
@@ -501,10 +508,20 @@ typedef struct {
     KernelMutex abi_lock;
     int abi_lock_ready;
     struct DarwinCfprefsdState *cfprefsd;
+    struct DarwinPasteboardState *pasteboard;
+    struct DarwinTrustdState *trustd;
     char home[256];
+    char xpc_service_name[256];
+    char env_user[64];
+    char env_tmpdir[256];
+    struct {
+        char name[128];
+        uint64_t launched_ns;
+    } xpc_launched[16];
 } DarwinAbiState;
 
 void kernel_darwin_abi_init(struct KernelProcess *process);
+void kernel_darwin_set_env_meta(DarwinAbiState *state, char *const *envp, size_t envc);
 void kernel_darwin_initial_session(struct KernelTask *task, int32_t session);
 void kernel_darwin_abi_lock(struct KernelProcess *process);
 void kernel_darwin_abi_unlock(struct KernelProcess *process);

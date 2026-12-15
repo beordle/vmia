@@ -100,7 +100,8 @@ typedef struct {
     uint64_t dev, ino;
     int64_t ctime_sec;
     uint32_t ctime_nsec;
-    uint8_t valid, has_record, clean, recent;
+    uint8_t valid, has_owner, has_record, has_dir_flags, clean, recent;
+    uint32_t dir_flags;
     KernelOwner owner;
 } OwnerSlot;
 
@@ -131,12 +132,32 @@ static OwnerSlot *owner_find(uint64_t dev, uint64_t ino) {
     return NULL;
 }
 
+// Under the lock: allocate or pick a victim slot for (dev, ino).
+static OwnerSlot *owner_slot_acquire(uint64_t dev, uint64_t ino) {
+    if (!owners.slots) owners.slots = calloc(OWNER_SETS * OWNER_WAYS, sizeof(OwnerSlot));
+    if (!owners.slots) return NULL;
+    OwnerSlot *slot = owner_find(dev, ino);
+    if (slot) return slot;
+    // An empty way, else one not used since the set's bits were last cleared (one bit of
+    // recency per way, cleared when every way has it).
+    OwnerSlot *set = owner_set(dev, ino);
+    for (int way = 0; way < OWNER_WAYS && !slot; ++way)
+        if (!set[way].valid) slot = &set[way];
+    for (int way = 0; way < OWNER_WAYS && !slot; ++way)
+        if (!set[way].recent) slot = &set[way];
+    if (!slot) {
+        for (int way = 0; way < OWNER_WAYS; ++way) set[way].recent = 0;
+        slot = &set[0];
+    }
+    return slot;
+}
+
 void kernel_owner_resolve(KernelStat *status, int change_time_reliable, KernelOwnerReader read, void *context) {
     KernelOwner owner;
     if (change_time_reliable) {
         owners_lock();
         OwnerSlot *slot = owner_find(status->dev, status->ino);
-        int hit = slot && slot->clean && slot->ctime_sec == status->ctime.sec &&
+        int hit = slot && slot->clean && slot->has_owner && slot->ctime_sec == status->ctime.sec &&
                   slot->ctime_nsec == (uint32_t)status->ctime.nsec;
         int has = hit && slot->has_record;
         if (hit) {
@@ -161,28 +182,61 @@ void kernel_owner_resolve(KernelStat *status, int change_time_reliable, KernelOw
     owners_lock();
     ++owners.stats.reads;
     if (!clean) ++owners.stats.racy;
-    if (!owners.slots) owners.slots = calloc(OWNER_SETS * OWNER_WAYS, sizeof(OwnerSlot));
-    if (owners.slots) {
-        OwnerSlot *slot = owner_find(status->dev, status->ino);
-        if (!slot) {
-            // An empty way, else one not used since the set's bits were last cleared (one bit of
-            // recency per way, cleared when every way has it).
-            OwnerSlot *set = owner_set(status->dev, status->ino);
-            for (int way = 0; way < OWNER_WAYS && !slot; ++way)
-                if (!set[way].valid) slot = &set[way];
-            for (int way = 0; way < OWNER_WAYS && !slot; ++way)
-                if (!set[way].recent) slot = &set[way];
-            if (!slot) {
-                for (int way = 0; way < OWNER_WAYS; ++way) set[way].recent = 0;
-                slot = &set[0];
-            }
-        }
+    OwnerSlot *slot = owner_slot_acquire(status->dev, status->ino);
+    if (slot) {
+        int same = slot->valid && slot->dev == status->dev && slot->ino == status->ino &&
+                   slot->ctime_sec == status->ctime.sec && slot->ctime_nsec == (uint32_t)status->ctime.nsec;
+        uint8_t keep_df = same ? slot->has_dir_flags : 0;
+        uint32_t df = same ? slot->dir_flags : 0;
         *slot = (OwnerSlot){.dev = status->dev, .ino = status->ino, .ctime_sec = status->ctime.sec,
-                            .ctime_nsec = (uint32_t)status->ctime.nsec, .valid = 1, .has_record = found > 0,
-                            .clean = (uint8_t)clean, .recent = 1};
+                            .ctime_nsec = (uint32_t)status->ctime.nsec, .valid = 1, .has_owner = 1,
+                            .has_record = found > 0, .has_dir_flags = keep_df, .clean = (uint8_t)clean,
+                            .recent = 1, .dir_flags = df};
         if (found > 0) slot->owner = owner;
     }
     owners_unlock();
+}
+
+int kernel_dir_flags_resolve(const KernelStat *status, KernelDirFlagsReader read, void *context, uint32_t *out) {
+    *out = 0;
+    owners_lock();
+    OwnerSlot *slot = owner_find(status->dev, status->ino);
+    int hit = slot && slot->clean && slot->has_dir_flags && slot->ctime_sec == status->ctime.sec &&
+              slot->ctime_nsec == (uint32_t)status->ctime.nsec;
+    if (hit) {
+        *out = slot->dir_flags;
+        slot->recent = 1;
+        ++owners.stats.hits;
+    }
+    owners_unlock();
+    if (hit) return 0;
+
+    int64_t started = host_clock_realtime_ns();
+    uint32_t flags = 0;
+    int error = read(context, &flags);
+    if (error) return error;
+    *out = flags;
+    int64_t changed = status->ctime.sec * 1000000000 + status->ctime.nsec;
+    int clean = started - changed >= KERNEL_OWNER_RACY_NS;
+    owners_lock();
+    OwnerSlot *dst = owner_slot_acquire(status->dev, status->ino);
+    if (dst) {
+        int same = dst->valid && dst->dev == status->dev && dst->ino == status->ino &&
+                   dst->ctime_sec == status->ctime.sec && dst->ctime_nsec == (uint32_t)status->ctime.nsec;
+        if (!same) {
+            *dst = (OwnerSlot){.dev = status->dev, .ino = status->ino, .ctime_sec = status->ctime.sec,
+                               .ctime_nsec = (uint32_t)status->ctime.nsec, .valid = 1,
+                               .has_dir_flags = 1, .clean = (uint8_t)clean, .recent = 1,
+                               .dir_flags = flags};
+        } else {
+            dst->has_dir_flags = 1;
+            dst->dir_flags = flags;
+            dst->clean = (uint8_t)(dst->clean || clean);
+            dst->recent = 1;
+        }
+    }
+    owners_unlock();
+    return 0;
 }
 
 void kernel_owner_forget(uint64_t dev, uint64_t ino) {

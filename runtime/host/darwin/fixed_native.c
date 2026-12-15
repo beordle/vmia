@@ -9,6 +9,7 @@
 #include "core/task/exec_hooks.h"
 #include "core/syscall_fast.h"
 #include "core/task/image.h"
+#include "core/task/darwin_cfprefsd.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/task/clock.h"
 #include "host/posix/errno_map.h"
@@ -3942,6 +3943,11 @@ int fixed_native_thread_fork(KernelTask *parent, KernelInprocessChild *child, co
 
 int fixed_native_load(KernelInprocessChild *child, KernelProgram *program) {
     FixedProcess *self = child->host;
+    const KernelCredentials *cred = kernel_task_cred(child->task);
+    darwin_cfprefsd_prepare_home(child->kernel_files, cred->fsuid, cred->fsgid,
+                                 program->darwin_macho, program->exec.envp, program->exec.envc,
+                                 child->process->darwin.home, sizeof(child->process->darwin.home));
+    kernel_darwin_set_env_meta(&child->process->darwin, program->exec.envp, program->exec.envc);
     GuestAddress sp = {0}, entry = {0};
     const char *error = fixed_native_install_program(self->space, program, &sp, &entry);
     kernel_program_release(program);

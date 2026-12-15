@@ -180,6 +180,13 @@ static int64_t wait_events(GuestFdTable *files, int epfd, GuestFdEvent *events, 
     return kernel_epoll_wait(&registry, files, epfd, events, capacity, deadline_ns);
 }
 
+static int64_t wait_events_gen(GuestFdTable *files, int epfd, GuestFdEvent *events, size_t capacity,
+                               int64_t deadline_ns, const uint32_t *wake_gen, uint32_t seen_gen) {
+    return kernel_epoll_wait_gen(&registry, files, epfd, events, capacity, deadline_ns, wake_gen, seen_gen);
+}
+
+static void wake_events(GuestFdTable *files, int epfd) { kernel_epoll_wake(&registry, files, epfd); }
+
 static int64_t poll_files(GuestFdTable *files, GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
     return kernel_poll_fds(&registry, files, fds, count, remaining_ns);
 }
@@ -190,8 +197,8 @@ static int64_t poll_with(GuestFdTable *files, GuestPollFd *fds, size_t count, in
 }
 
 const GuestFdEventOps host_events = {
-    .create = create, .counter = counter, .control = control, .wait = wait_events, .poll = poll_files,
-    .poll_with = poll_with};
+    .create = create, .counter = counter, .control = control, .wait = wait_events,
+    .wait_gen = wait_events_gen, .wake = wake_events, .poll = poll_files, .poll_with = poll_with};
 
 void host_events_init_with_fd(GuestFdTable *files, const KernelBlockHooks *block,
                               int (*lookup)(const GuestFdResource *)) {

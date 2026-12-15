@@ -2983,3 +2983,260 @@ int kernel_files_load(KernelFiles *files, const char *path, KernelFileBytes *byt
     else *file = program;
     return error;
 }
+
+static int sendfile_hdtr_iovs(KernelFiles *files, GuestFileDescription *out_file, const GuestMemory *memory,
+                              uint64_t iov_addr, int32_t iov_cnt, int64_t *total_sent) {
+    if (iov_cnt == 0) return 0;
+    if (iov_cnt < 0 || iov_cnt > 1024) return -LINUX_EINVAL;
+    size_t bytes = (size_t)iov_cnt * sizeof(GuestIOVec);
+    GuestIOVec *iovs = kernel_call_alloc(bytes);
+    if (!iovs) return -LINUX_ENOMEM;
+    int error = get(memory, iov_addr, iovs, bytes);
+    for (int32_t i = 0; !error && i < iov_cnt; ++i) {
+        if (iovs[i].length > COPY_MAX ||
+            guest_memory_prefix(memory, iovs[i].base, (size_t)iovs[i].length, GUEST_READ) !=
+                (size_t)iovs[i].length)
+            error = -LINUX_EFAULT;
+    }
+    if (!error) {
+        int64_t wrote = kernel_files_transfer(files, out_file, memory, iovs, (size_t)iov_cnt, 1, 0);
+        if (wrote < 0) error = (int)wrote;
+        else *total_sent += wrote;
+    }
+    kernel_call_free(iovs);
+    return error;
+}
+
+int64_t kernel_files_sendfile_bsd(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]) {
+    if (!files) return -LINUX_ENOSYS;
+    if (args[5]) return -LINUX_EINVAL;
+    int64_t offset = (int64_t)args[2];
+    if (offset < 0 || !args[3]) return -LINUX_EINVAL;
+    int64_t requested_len = 0;
+    if (get(memory, args[3], &requested_len, sizeof(requested_len))) return -LINUX_EFAULT;
+    if (requested_len < 0) return -LINUX_EINVAL;
+
+    GuestFileDescription *in_file = NULL, *out_file = NULL;
+    int64_t result = use_file(files, (int)(uint32_t)args[0], &in_file);
+    if (result) return result;
+    if ((result = use_file(files, (int)(uint32_t)args[1], &out_file))) {
+        guest_file_release(in_file);
+        return result;
+    }
+
+    int64_t total_sent = 0;
+    const GuestFdResource *in = guest_file_resource(in_file), *out = guest_file_resource(out_file);
+    CopyFacts a, b;
+    result = copy_facts(out, &b);
+    if (!result) {
+        if ((b.status.mode & MODE_TYPE) != MODE_SOCKET) result = -LINUX_ENOTSOCK;
+        else if ((b.flags & KOPEN_ACCMODE) == KOPEN_RDONLY) result = -LINUX_EBADF;
+    }
+    if (!result) result = copy_facts(in, &a);
+    if (!result) {
+        if ((a.flags & KOPEN_ACCMODE) == KOPEN_WRONLY) result = -LINUX_EBADF;
+        else if ((a.status.mode & MODE_TYPE) != MODE_REGULAR || !in->ops->pread) result = -LINUX_EINVAL;
+    }
+
+    typedef struct {
+        uint64_t headers;
+        int32_t hdr_cnt;
+        int32_t pad0;
+        uint64_t trailers;
+        int32_t trl_cnt;
+        int32_t pad1;
+    } DarwinSfHdtr;
+    DarwinSfHdtr hdtr = {0};
+    if (!result && args[4]) {
+        if (get(memory, args[4], &hdtr, sizeof(hdtr))) result = -LINUX_EFAULT;
+        else if (hdtr.hdr_cnt < 0 || hdtr.trl_cnt < 0) result = -LINUX_EINVAL;
+    }
+
+    if (!result && args[4] && hdtr.hdr_cnt > 0)
+        result = sendfile_hdtr_iovs(files, out_file, memory, hdtr.headers, hdtr.hdr_cnt, &total_sent);
+
+    if (!result) {
+        uint64_t remaining = requested_len > 0
+            ? (uint64_t)requested_len
+            : (offset < a.status.size ? (uint64_t)(a.status.size - offset) : 0);
+        int64_t file_off = offset;
+        while (remaining > 0) {
+            size_t chunk = remaining > COPY_MAX ? COPY_MAX : (size_t)remaining;
+            CopyEnd from = {in_file, in, &file_off}, to = {out_file, out, NULL};
+            int64_t done = copy_between(files, &from, &to, chunk, 0);
+            if (done > 0) {
+                total_sent += done;
+                remaining -= (uint64_t)done;
+                if ((size_t)done < chunk) break;
+            } else if (done == 0) {
+                break;
+            } else {
+                result = done;
+                break;
+            }
+        }
+    }
+
+    if (!result && args[4] && hdtr.trl_cnt > 0)
+        result = sendfile_hdtr_iovs(files, out_file, memory, hdtr.trailers, hdtr.trl_cnt, &total_sent);
+
+    if (put(memory, args[3], &total_sent, sizeof(total_sent)) && !result) result = -LINUX_EFAULT;
+    guest_file_release(out_file);
+    guest_file_release(in_file);
+    return result;
+}
+
+int64_t kernel_files_clonefileat(KernelFiles *files, const GuestMemory *memory,
+                                 int src_dirfd, uint64_t src_path,
+                                 int dst_dirfd, uint64_t dst_path, uint32_t flags) {
+    if (!files) return -LINUX_ENOSYS;
+    const uint32_t valid = KERNEL_CLONE_NOFOLLOW | KERNEL_CLONE_NOOWNERCOPY | KERNEL_CLONE_ACL |
+                           KERNEL_CLONE_NOFOLLOW_ANY | KERNEL_CLONE_RESOLVE_BENEATH;
+    if (flags & ~valid) return -LINUX_EINVAL;
+    if (flags & KERNEL_CLONE_RESOLVE_BENEATH) return -LINUX_EOPNOTSUPP;
+    unsigned path_flags = (flags & KERNEL_CLONE_NOFOLLOW_ANY) ? KERNEL_PATH_NO_SYMLINKS : 0;
+
+    GuestFileDescription *src_fd_file = NULL;
+    KernelOpened src_opened = {0};
+    const GuestFdResource *src_res = NULL;
+    KernelStat src_stat = {0};
+    char link_target[KERNEL_PATH_MAX];
+    int is_symlink = 0;
+    int error = 0;
+
+    if (!src_path) {
+        error = use_file(files, src_dirfd, &src_fd_file);
+        if (error) return error;
+        src_res = guest_file_resource(src_fd_file);
+        CopyFacts facts;
+        error = copy_facts(src_res, &facts);
+        if (!error) {
+            src_stat = facts.status;
+            if ((src_stat.mode & MODE_TYPE) != MODE_REGULAR) error = -LINUX_EOPNOTSUPP;
+            else if ((facts.flags & KOPEN_ACCMODE) == KOPEN_WRONLY || !src_res->ops->pread) error = -LINUX_EBADF;
+        }
+        if (error) {
+            guest_file_release(src_fd_file);
+            return error;
+        }
+    } else {
+        unsigned src_follow = (flags & (KERNEL_CLONE_NOFOLLOW | KERNEL_CLONE_NOFOLLOW_ANY)) ? 0 : KERNEL_PATH_FOLLOW;
+        KernelPath src_resolved;
+        error = resolve_at(files, memory, (uint64_t)(int64_t)src_dirfd, src_path, src_follow | path_flags,
+                           &src_resolved);
+        if (error) return error;
+        error = stat_resolved(&src_resolved, 1, &src_stat);
+        if (!error) {
+            uint32_t type = src_stat.mode & MODE_TYPE;
+            if (type == MODE_LINK) {
+                is_symlink = 1;
+                int64_t n = src_resolved.mount->ops->readlink
+                    ? src_resolved.mount->ops->readlink(src_resolved.mount->fs, src_resolved.node,
+                                                        src_resolved.rest, link_target, sizeof(link_target) - 1)
+                    : -LINUX_EINVAL;
+                if (n < 0) error = (int)n;
+                else link_target[n] = '\0';
+            } else if (type == MODE_REGULAR) {
+                uint64_t kflags = KOPEN_RDONLY;
+                int create_only = 0, creating = 0, have_dir = 0;
+                KernelStat dir;
+                error = sandbox_open_data(&src_resolved, &kflags, &create_only,
+                                          KERNEL_DARWIN_SANDBOX_READ_DATA, KERNEL_MAY_READ);
+                if (!error) error = check_open(&src_resolved, kflags, 1, 0, &creating, &dir, &have_dir);
+                if (!error) error = open_resolved(&src_resolved, kflags, &src_opened);
+                if (!error) {
+                    src_res = kernel_opened_resource(&src_opened);
+                    if (!src_res->ops->pread) error = -LINUX_EINVAL;
+                }
+            } else {
+                error = -LINUX_EOPNOTSUPP;
+            }
+        }
+        kernel_path_release(&src_resolved);
+        if (error) {
+            kernel_opened_release(&src_opened);
+            return error;
+        }
+    }
+
+    KernelPath dst_resolved;
+    error = resolve_change(files, memory, (uint64_t)(int64_t)dst_dirfd, dst_path,
+                           KERNEL_PATH_ENTRY | path_flags, &dst_resolved);
+    if (error) {
+        if (error == -LINUX_EBUSY) error = -LINUX_EEXIST;
+        kernel_opened_release(&src_opened);
+        if (src_fd_file) guest_file_release(src_fd_file);
+        return error;
+    }
+
+    KernelStat dst_dir;
+    int have_dst_dir = 0;
+    error = dst_resolved.trailing_slash ? -LINUX_ENOENT : check_create(&dst_resolved, &dst_dir, &have_dst_dir);
+    if (!error) error = sandbox_check_create(&dst_resolved, is_symlink ? MODE_LINK : MODE_REGULAR);
+
+    uint32_t final_mode = is_symlink ? 0777u : (src_stat.mode & 01777u);
+    uint32_t made = (is_symlink ? MODE_LINK : MODE_REGULAR) | final_mode;
+    KernelNewOwner owner;
+    new_owner(&dst_dir, have_dst_dir, &made, &owner);
+    if (!(flags & KERNEL_CLONE_NOOWNERCOPY) && kernel_cred_capable(caller(), KERNEL_CAP_CHOWN)) {
+        owner.uid = src_stat.uid;
+        owner.gid = src_stat.gid;
+    }
+
+    if (!error) {
+        if (is_symlink) {
+            error = dst_resolved.mount->ops->symlink
+                ? dst_resolved.mount->ops->symlink(dst_resolved.mount->fs, link_target,
+                                                   dst_resolved.node, dst_resolved.rest, &owner)
+                : -LINUX_EPERM;
+            if (!error) {
+                if (dst_resolved.mount->ops->utimens) {
+                    KernelTimespec times[2] = {src_stat.atime, src_stat.mtime};
+                    (void)dst_resolved.mount->ops->utimens(dst_resolved.mount->fs, dst_resolved.node,
+                                                           dst_resolved.rest, times, 1);
+                }
+                kernel_path_changed(&dst_resolved);
+            }
+        } else {
+            uint32_t create_mode = (final_mode | 0200u) & 0777u;
+            KernelOpened dst_opened = {0};
+            error = open_resolved_link(&dst_resolved, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL,
+                                       create_mode, &owner, &dst_opened, NULL);
+            if (!error) {
+                const GuestFdResource *dst_res = kernel_opened_resource(&dst_opened);
+                int64_t src_off = 0, dst_off = 0;
+                CopyEnd from = {NULL, src_res, &src_off};
+                CopyEnd to = {NULL, dst_res, dst_res->ops->pwrite ? &dst_off : NULL};
+                for (;;) {
+                    int64_t copied = copy_between(files, &from, &to, COPY_MAX, 0);
+                    if (copied < 0) {
+                        error = (int)copied;
+                        break;
+                    }
+                    if (copied == 0) break;
+                }
+                if (!error) {
+                    if (final_mode != create_mode && dst_res->ops->chmod)
+                        (void)dst_res->ops->chmod(dst_res->metadata, final_mode);
+                    if (dst_res->ops->utimens) {
+                        KernelTimespec times[2] = {src_stat.atime, src_stat.mtime};
+                        (void)dst_res->ops->utimens(dst_res->metadata, times);
+                    }
+                }
+                kernel_opened_release(&dst_opened);
+                if (error) {
+                    if (dst_resolved.mount->ops->unlink)
+                        (void)dst_resolved.mount->ops->unlink(dst_resolved.mount->fs, dst_resolved.node,
+                                                              dst_resolved.rest, 0);
+                } else {
+                    kernel_path_changed(&dst_resolved);
+                }
+            }
+        }
+    }
+
+    kernel_path_release(&dst_resolved);
+    kernel_opened_release(&src_opened);
+    if (src_fd_file) guest_file_release(src_fd_file);
+    return error;
+}

@@ -436,6 +436,7 @@ abi/darwin/bootstrap.c
 abi/darwin/iokit.c
 abi/darwin/macho.c
 abi/darwin/cache.c
+abi/darwin/trust.c
 core/gpu/gpu.c
 core/task/darwin_cfprefsd.c
 core/task/darwin_configd.c
@@ -443,6 +444,9 @@ core/task/darwin_dnssd.c
 core/task/darwin_devices.c
 core/task/darwin_libinfo.c
 core/task/darwin_lsd.c
+core/task/darwin_pasteboard.c
+core/task/darwin_trustd.c
+core/task/darwin_xpc_launch.c
 core/task/darwin_mdns.c
 core/task/darwin_necp.c
 core/task/darwin_program.c

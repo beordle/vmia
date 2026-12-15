@@ -100,9 +100,10 @@ int darwin_bootstrap_request(const void *message, size_t size, uint32_t bootstra
     if (xpc_lookup) {
         if (!have_handle || !have_lookup) return 0;
         // System domain (type=1, handle=0), per-user domain (type=2, handle=uid),
+        // process XPC domain (type=5, handle=pid) for bundle XPCServices,
         // and current session domain (type=7, handle=0) used by NSXPCConnection / libxpc.
         if (handle) {
-            if (domain != 2u) return 0;
+            if (domain != 2u && domain != 5u) return 0;
         } else if (domain != 1u && domain != 7u) {
             return 0;
         }
@@ -263,6 +264,46 @@ size_t darwin_bootstrap_register_reply(void *message, uint32_t local, uint32_t s
     }
     header.size = (uint32_t)(out - (unsigned char *)message);
     put_u32(&length, (uint32_t)(out - length - sizeof(uint32_t)));
+    memcpy(message, &header, sizeof(header));
+    const uint32_t trailer[] = {0, 52, sequence, 0, 0, UINT32_MAX, 0, 0, 0, 0, 1, 0, 1};
+    memcpy(out, trailer, sizeof(trailer));
+    return header.size + sizeof(trailer);
+}
+
+size_t darwin_bootstrap_service_info_reply(void *message, uint32_t local, uint32_t sequence,
+                                           const char *identifier) {
+    enum { XPC_STRING = 0x9000u };
+    DarwinMachHeader header = {.bits = 18u << 8, .local_port = local, .id = XPC_REPLY};
+    unsigned char *out = message;
+    memset(message, 0, DARWIN_BOOTSTRAP_MESSAGE_MAX);
+    size_t id_len = identifier ? strlen(identifier) : 0;
+    if (id_len > 200) id_len = 200;
+    out += sizeof(header);
+    put_u32(&out, XPC_MAGIC);
+    put_u32(&out, XPC_VERSION);
+    put_u32(&out, XPC_DICTIONARY);
+    unsigned char *root_len = out;
+    out += sizeof(uint32_t);
+    put_u32(&out, 2); // "identifier", "xpcservice-dict"
+    // 1. "identifier": string
+    put_key(&out, "identifier", XPC_STRING);
+    put_u32(&out, (uint32_t)(id_len + 1));
+    memcpy(out, identifier, id_len);
+    out[id_len] = '\0';
+    out += (id_len + 1 + 3u) & ~3u;
+    // 2. "xpcservice-dict": { "ServiceType": "Application" }
+    put_key(&out, "xpcservice-dict", XPC_DICTIONARY);
+    unsigned char *sub_len = out;
+    out += sizeof(uint32_t);
+    put_u32(&out, 1);
+    put_key(&out, "ServiceType", XPC_STRING);
+    const char svc_type[] = "Application";
+    put_u32(&out, (uint32_t)sizeof(svc_type));
+    memcpy(out, svc_type, sizeof(svc_type));
+    out += (sizeof(svc_type) + 3u) & ~3u;
+    put_u32(&sub_len, (uint32_t)(out - sub_len - sizeof(uint32_t)));
+    header.size = (uint32_t)(out - (unsigned char *)message);
+    put_u32(&root_len, (uint32_t)(out - root_len - sizeof(uint32_t)));
     memcpy(message, &header, sizeof(header));
     const uint32_t trailer[] = {0, 52, sequence, 0, 0, UINT32_MAX, 0, 0, 0, 0, 1, 0, 1};
     memcpy(out, trailer, sizeof(trailer));

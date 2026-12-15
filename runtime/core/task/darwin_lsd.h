@@ -17,11 +17,23 @@ enum {
     DARWIN_LSD_QRES = 3,
 };
 
+typedef struct {
+    char osversion[16];
+    char osproductversion[32];
+    char hw_model[32];
+} DarwinLsdDbInfo;
+
 // Handle one @XPC v5 request sent to com.apple.lsd.{modifydb,open,mapdb}.
 // `trace_cb` (optional) receives diagnostic text when --debug darwin-service-trace is active.
 size_t darwin_lsd_handle_xpc(struct KernelTask *task, uint8_t variant,
                              const void *xpc_in, size_t xpc_len,
                              void *out_buf, size_t out_cap,
                              void (*trace_cb)(const char *data, size_t size));
+
+size_t darwin_lsd_handle_xpc_ex(struct KernelTask *task, uint8_t variant,
+                                const void *xpc_in, size_t xpc_len,
+                                void *out_buf, size_t out_cap,
+                                const DarwinLsdDbInfo *db_info,
+                                void (*trace_cb)(const char *data, size_t size));
 
 #endif

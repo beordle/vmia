@@ -1,5 +1,6 @@
 // A directory of a POSIX host as a guest file system (dir_fs.h).
 
+#include "core/fd/owner.h"
 #include "dir_fs.h"
 #include "host_file.h"
 #include "waiting_call.h"
@@ -419,11 +420,37 @@ static int walk_again(const DirFs *fs, KernelFsNode dir, const char *path, Walk 
 // ---- File system operations -----------------------------------------------------------------
 
 #ifdef __APPLE__
-static void apply_dir_flags_fd(int fd, KernelStat *out) {
+typedef struct {
+    int parent;
+    const char *name;
+    int nofollow;
+} DirFlagsReadCtx;
+
+static int read_dir_flags_fd_cb(void *context, uint32_t *out) {
+    const DirFlagsReadCtx *c = context;
     uint32_t value = 0;
-    ssize_t got = fgetxattr(fd, "user.vmia.dirflags", &value, sizeof(value), 0, 0);
-    if (got == (ssize_t)sizeof(value))
-        out->file_flags = value & (KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT);
+    ssize_t got = fgetxattr(c->parent, "user.vmia.dirflags", &value, sizeof(value), 0, 0);
+    *out = got == (ssize_t)sizeof(value) ? (value & (KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT)) : 0;
+    return 0;
+}
+
+static int read_dir_flags_at_cb(void *context, uint32_t *out) {
+    const DirFlagsReadCtx *c = context;
+    *out = 0;
+    int fd = sys_openat(c->parent, c->name, DIRECTORY_FLAGS | (c->nofollow ? O_NOFOLLOW : 0), 0);
+    if (fd >= 0) {
+        DirFlagsReadCtx fctx = {.parent = fd};
+        (void)read_dir_flags_fd_cb(&fctx, out);
+        close(fd);
+    }
+    return 0;
+}
+
+static void apply_dir_flags_fd(int fd, KernelStat *out) {
+    DirFlagsReadCtx ctx = {.parent = fd};
+    uint32_t flags = 0;
+    if (!kernel_dir_flags_resolve(out, read_dir_flags_fd_cb, &ctx, &flags))
+        out->file_flags = flags;
 }
 
 static void apply_dir_flags_at(int parent, const char *name, int nofollow, KernelStat *out) {
@@ -431,11 +458,10 @@ static void apply_dir_flags_at(int parent, const char *name, int nofollow, Kerne
         apply_dir_flags_fd(parent, out);
         return;
     }
-    int fd = sys_openat(parent, name, DIRECTORY_FLAGS | (nofollow ? O_NOFOLLOW : 0), 0);
-    if (fd >= 0) {
-        apply_dir_flags_fd(fd, out);
-        close(fd);
-    }
+    DirFlagsReadCtx ctx = {.parent = parent, .name = name, .nofollow = nofollow};
+    uint32_t flags = 0;
+    if (!kernel_dir_flags_resolve(out, read_dir_flags_at_cb, &ctx, &flags))
+        out->file_flags = flags;
 }
 #endif
 
@@ -445,13 +471,15 @@ static int fs_lookup_identity(void *opaque, KernelFsNode dir, const char *name, 
     struct stat status;
     if (sys_fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW)) return failure();
     host_stat_to_kernel(&status, out);
-    if (status.st_uid == getuid()) host_owner_apply_at(parent, name, 1, out);
     if (child && S_ISDIR(status.st_mode)) {
         // One name below a directory of the file system, not a link: still inside the root.
         int fd = sys_openat(parent, name, DIRECTORY_FLAGS | O_NOFOLLOW, 0);
         if (fd < 0) return failure();
+        if (status.st_uid == getuid()) host_owner_apply_at(fd, ".", 1, out);
         *child = (KernelFsNode){.handle = (uintptr_t)fd};
+        return 0;
     }
+    if (status.st_uid == getuid()) host_owner_apply_at(parent, name, 1, out);
     return 0;
 }
 

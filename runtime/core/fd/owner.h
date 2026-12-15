@@ -115,12 +115,16 @@ enum { KERNEL_OWNER_RACY_NS = 50 * 1000 * 1000 };
 // Reads the owner record of the file the host stat came from: 1 with *out, 0 when it has none,
 // or a negative Linux errno (nothing is cached then).
 typedef int (*KernelOwnerReader)(void *context, KernelOwner *out);
+// Reads Darwin directory flags (user.vmia.dirflags) on a cache miss: 0 with *out, or negative Linux errno.
+typedef int (*KernelDirFlagsReader)(void *context, uint32_t *out);
 
 // Applies the owner of the file `status` describes (what the host's stat said: its identity,
 // change time and mode) to `status`: from the cache when it can, else through `read`, whose
 // answer the cache keeps. A file without a record is left as the host made it. With
 // `change_time_reliable` 0 (a host file system that keeps no change time) the cache is not used.
 void kernel_owner_resolve(KernelStat *status, int change_time_reliable, KernelOwnerReader read, void *context);
+// Resolves directory flags using the same (dev, ino, ctime) racy-clean cache.
+int kernel_dir_flags_resolve(const KernelStat *status, KernelDirFlagsReader read, void *context, uint32_t *out);
 // Forgets what the cache knows of one file, or of every file.
 void kernel_owner_forget(uint64_t dev, uint64_t ino);
 void kernel_owner_forget_all(void);

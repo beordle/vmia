@@ -457,6 +457,136 @@ static size_t write_group_reply(int64_t rpc_version, const LibinfoGroup *gr,
     return w.overflow ? 0 : w.pos;
 }
 
+static size_t write_mbr_reply(int64_t rpc_version, int64_t rectype,
+                              const void *ident, size_t ident_len,
+                              void *out_buf, size_t out_cap) {
+    DarwinXpcWriter w = {.buf = out_buf, .cap = out_cap};
+    darwin_xpc_write_header(&w);
+    size_t root = darwin_xpc_begin_container(&w, DARWIN_XPC_DICTIONARY, 3u);
+    darwin_xpc_write_kv_i64(&w, "rpc_version", rpc_version);
+    darwin_xpc_write_kv_i64(&w, "rectype", rectype);
+    darwin_xpc_write_kv_data(&w, "identifier", ident, ident_len);
+    darwin_xpc_end_container(&w, root, 3u);
+    return w.overflow ? 0 : w.pos;
+}
+
+static int parse_pw_uuid(const uint8_t uuid[16], uint32_t *uid_out) {
+    static const uint8_t prefix[12] = {
+        0xff, 0xff, 0xee, 0xee, 0xdd, 0xdd, 0xcc, 0xcc, 0xbb, 0xbb, 0xaa, 0xaa,
+    };
+    if (memcmp(uuid, prefix, 12) != 0) return 0;
+    *uid_out = ((uint32_t)uuid[12] << 24) | ((uint32_t)uuid[13] << 16) |
+               ((uint32_t)uuid[14] << 8) | (uint32_t)uuid[15];
+    return 1;
+}
+
+static int parse_gr_uuid(const uint8_t uuid[16], uint32_t *gid_out) {
+    static const uint8_t prefix[12] = {
+        0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef,
+    };
+    if (memcmp(uuid, prefix, 12) != 0) return 0;
+    *gid_out = ((uint32_t)uuid[12] << 24) | ((uint32_t)uuid[13] << 16) |
+               ((uint32_t)uuid[14] << 8) | (uint32_t)uuid[15];
+    return 1;
+}
+
+static size_t handle_mbr_translate(struct KernelTask *task, const char *home,
+                                   int64_t rpc_version, int has_type, int64_t type,
+                                   int has_req, int64_t requesting,
+                                   const unsigned char *ident, size_t ident_len,
+                                   void *out_buf, size_t out_cap) {
+    enum {
+        LIBINFO_ID_UID = 0,
+        LIBINFO_ID_GID = 1,
+        LIBINFO_ID_USERNAME = 4,
+        LIBINFO_ID_GROUPNAME = 5,
+        LIBINFO_ID_UUID = 6,
+        LIBINFO_ID_UID_OR_GID = 30,
+        LIBINFO_REC_USER = 1,
+        LIBINFO_REC_GROUP = 2,
+    };
+    if (!has_type || !has_req || !ident || !ident_len)
+        return write_not_found(rpc_version, out_buf, out_cap);
+
+    int64_t rectype = 0;
+    uint32_t id_val = 0;
+    uint8_t uuid_val[16] = {0};
+    int found = 0;
+
+    if (type == LIBINFO_ID_UID && ident_len == 4) {
+        memcpy(&id_val, ident, 4);
+        LibinfoPasswd pw;
+        if (lookup_passwd(task, home, 1, id_val, NULL, &pw)) {
+            memcpy(uuid_val, pw.uuid, 16);
+            rectype = LIBINFO_REC_USER;
+            found = 1;
+        }
+    } else if (type == LIBINFO_ID_GID && ident_len == 4) {
+        memcpy(&id_val, ident, 4);
+        LibinfoGroup gr;
+        if (lookup_group(task, 1, id_val, NULL, &gr)) {
+            memcpy(uuid_val, gr.uuid, 16);
+            rectype = LIBINFO_REC_GROUP;
+            found = 1;
+        }
+    } else if (type == LIBINFO_ID_USERNAME && ident_len <= 256) {
+        char name[257];
+        size_t copy = strnlen((const char *)ident, ident_len);
+        memcpy(name, ident, copy);
+        name[copy] = '\0';
+        LibinfoPasswd pw;
+        if (name[0] && lookup_passwd(task, home, 0, 0, name, &pw)) {
+            id_val = pw.uid;
+            memcpy(uuid_val, pw.uuid, 16);
+            rectype = LIBINFO_REC_USER;
+            found = 1;
+        }
+    } else if (type == LIBINFO_ID_GROUPNAME && ident_len <= 256) {
+        char name[257];
+        size_t copy = strnlen((const char *)ident, ident_len);
+        memcpy(name, ident, copy);
+        name[copy] = '\0';
+        LibinfoGroup gr;
+        if (name[0] && lookup_group(task, 0, 0, name, &gr)) {
+            id_val = gr.gid;
+            memcpy(uuid_val, gr.uuid, 16);
+            rectype = LIBINFO_REC_GROUP;
+            found = 1;
+        }
+    } else if (type == LIBINFO_ID_UUID && ident_len == 16) {
+        uint32_t parsed = 0;
+        if (parse_pw_uuid(ident, &parsed)) {
+            LibinfoPasswd pw;
+            if (lookup_passwd(task, home, 1, parsed, NULL, &pw)) {
+                id_val = pw.uid;
+                memcpy(uuid_val, pw.uuid, 16);
+                rectype = LIBINFO_REC_USER;
+                found = 1;
+            }
+        } else if (parse_gr_uuid(ident, &parsed)) {
+            LibinfoGroup gr;
+            if (lookup_group(task, 1, parsed, NULL, &gr)) {
+                id_val = gr.gid;
+                memcpy(uuid_val, gr.uuid, 16);
+                rectype = LIBINFO_REC_GROUP;
+                found = 1;
+            }
+        }
+    }
+
+    if (!found) return write_not_found(rpc_version, out_buf, out_cap);
+    if (requesting == LIBINFO_ID_UUID)
+        return write_mbr_reply(rpc_version, rectype, uuid_val, sizeof(uuid_val), out_buf, out_cap);
+    if (requesting == LIBINFO_ID_UID_OR_GID ||
+        (requesting == LIBINFO_ID_UID && rectype == LIBINFO_REC_USER) ||
+        (requesting == LIBINFO_ID_GID && rectype == LIBINFO_REC_GROUP)) {
+        uint8_t le4[4];
+        memcpy(le4, &id_val, sizeof(le4));
+        return write_mbr_reply(rpc_version, rectype, le4, sizeof(le4), out_buf, out_cap);
+    }
+    return write_not_found(rpc_version, out_buf, out_cap);
+}
+
 size_t darwin_libinfo_handle_xpc(struct KernelTask *task, const char *home,
                                  const void *xpc_in, size_t xpc_len,
                                  void *out_buf, size_t out_cap) {
@@ -471,8 +601,12 @@ size_t darwin_libinfo_handle_xpc(struct KernelTask *task, const char *home,
     char rpc_name[64] = {0};
     char req_name[256] = {0};
     uint64_t req_uid = 0, req_gid = 0, req_ngroups = 0;
+    uint64_t req_type = 0, req_requesting = 0;
     int has_uid = 0, has_gid = 0, has_name = 0, has_uuid = 0;
+    int has_type = 0, has_requesting = 0;
     uint8_t req_uuid[16] = {0};
+    const unsigned char *req_ident = NULL;
+    size_t req_ident_len = 0;
 
     for (uint32_t i = 0; i < count && pos < end; ++i) {
         const char *key = darwin_xpc_read_key(data, end, &pos);
@@ -497,9 +631,24 @@ size_t darwin_libinfo_handle_xpc(struct KernelTask *task, const char *home,
         } else if (!strcmp(key, "uuid")) {
             if (!darwin_xpc_read_uuid(data, end, &pos, req_uuid)) return 0;
             has_uuid = 1;
+        } else if (!strcmp(key, "type")) {
+            if (!darwin_xpc_read_u64(data, end, &pos, &req_type)) return 0;
+            has_type = 1;
+        } else if (!strcmp(key, "requesting")) {
+            if (!darwin_xpc_read_u64(data, end, &pos, &req_requesting)) return 0;
+            has_requesting = 1;
+        } else if (!strcmp(key, "identifier")) {
+            if (!darwin_xpc_read_data(data, end, &pos, &req_ident, &req_ident_len)) return 0;
         } else {
             if (!darwin_xpc_skip_value(data, end, &pos, 0)) return 0;
         }
+    }
+
+    if (!strcmp(rpc_name, "mbr_identifier_translate")) {
+        return handle_mbr_translate(task, home, rpc_version,
+                                    has_type, (int64_t)req_type,
+                                    has_requesting, (int64_t)req_requesting,
+                                    req_ident, req_ident_len, out_buf, out_cap);
     }
 
     if (!strcmp(rpc_name, "getpwuid") || !strcmp(rpc_name, "getpwuid_r")) {
@@ -515,12 +664,8 @@ size_t darwin_libinfo_handle_xpc(struct KernelTask *task, const char *home,
         return write_not_found(rpc_version, out_buf, out_cap);
     }
     if (!strcmp(rpc_name, "getpwuuid") || !strcmp(rpc_name, "getpwuuid_r")) {
-        static const uint8_t pw_prefix[12] = {
-            0xff, 0xff, 0xee, 0xee, 0xdd, 0xdd, 0xcc, 0xcc, 0xbb, 0xbb, 0xaa, 0xaa,
-        };
-        if (has_uuid && !memcmp(req_uuid, pw_prefix, 12)) {
-            uint32_t uid = ((uint32_t)req_uuid[12] << 24) | ((uint32_t)req_uuid[13] << 16) |
-                           ((uint32_t)req_uuid[14] << 8) | (uint32_t)req_uuid[15];
+        uint32_t uid = 0;
+        if (has_uuid && parse_pw_uuid(req_uuid, &uid)) {
             LibinfoPasswd pw;
             if (lookup_passwd(task, home, 1, uid, NULL, &pw))
                 return write_passwd_reply(rpc_version, &pw, out_buf, out_cap);
@@ -540,12 +685,8 @@ size_t darwin_libinfo_handle_xpc(struct KernelTask *task, const char *home,
         return write_not_found(rpc_version, out_buf, out_cap);
     }
     if (!strcmp(rpc_name, "getgruuid") || !strcmp(rpc_name, "getgruuid_r")) {
-        static const uint8_t gr_prefix[12] = {
-            0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef,
-        };
-        if (has_uuid && !memcmp(req_uuid, gr_prefix, 12)) {
-            uint32_t gid = ((uint32_t)req_uuid[12] << 24) | ((uint32_t)req_uuid[13] << 16) |
-                           ((uint32_t)req_uuid[14] << 8) | (uint32_t)req_uuid[15];
+        uint32_t gid = 0;
+        if (has_uuid && parse_gr_uuid(req_uuid, &gid)) {
             LibinfoGroup gr;
             if (lookup_group(task, 1, gid, NULL, &gr))
                 return write_group_reply(rpc_version, &gr, out_buf, out_cap);

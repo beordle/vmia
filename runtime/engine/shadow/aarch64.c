@@ -59,6 +59,7 @@ typedef struct AArch64CodeBank {
     _Atomic(AArch64ShadowPage *) pages;
     _Atomic(struct AArch64CodeBank *) next;
     struct AArch64CodeBank *detached_next;
+    struct AArch64DirectPatch *out_patches;
     // One of the instance's shared banks ("Shared translations"): the engine's record of it, whose
     // memory is the host's (never released), whose room the instance hands out, and which the engine
     // retires only as it leaves sharing or starts a new program.
@@ -73,7 +74,7 @@ typedef struct AArch64DirectPatch {
     uint32_t orig_insn;
     uint64_t target_page;
     CodeBank *source, *target;
-    struct AArch64DirectPatch *prev, *next;
+    struct AArch64DirectPatch *s_prev, *s_next;
     AArch64ShadowPage *target_obj;
     struct AArch64DirectPatch *t_prev, *t_next;
 } DirectPatch;
@@ -92,6 +93,7 @@ struct AArch64ShadowSpace {
     // guest page; how many threads read the list of banks without the lock (collect_banks).
     _Atomic(AArch64ShadowPage *) table[FN_TABLE_SIZE];
     AArch64ShadowPage *page_buckets[PAGE_BUCKETS];
+    uint64_t code_region_bits[64]; // 4096-bit 1 MiB bloom of translated code ranges
     _Atomic(size_t) bank_readers;
     AArch64ShadowStats stats;
     _Atomic(CodeBank *) banks;
@@ -110,7 +112,6 @@ struct AArch64ShadowSpace {
     // return_gen counts those drops: a thread's stack is of the one in its ret_gen.
     uint64_t return_gen;
     int returns_stale;
-    DirectPatch *patches;
     // The write watches on pages the guest can write (engine/shadow/watch.h), shared code by object
     // (with AArch64ShadowHost.protect_shared), and the host write scopes, in which nothing is watched.
     ShadowWatch watch;
@@ -315,10 +316,13 @@ static void free_bank(AArch64ShadowSpace *engine, CodeBank *bank) {
     ++engine->stats.reclaimed_banks;
 }
 
-static void remove_patch(AArch64ShadowSpace *engine, DirectPatch *p) {
-    if (p->prev) p->prev->next = p->next;
-    else engine->patches = p->next;
-    if (p->next) p->next->prev = p->prev;
+static void remove_patch(DirectPatch *p) {
+    if (p->source) {
+        if (p->s_prev) p->s_prev->s_next = p->s_next;
+        else p->source->out_patches = p->s_next;
+        if (p->s_next) p->s_next->s_prev = p->s_prev;
+        p->source = NULL;
+    }
     if (p->target_obj) {
         if (p->t_prev) p->t_prev->t_next = p->t_next;
         else p->target_obj->in_patches = p->t_next;
@@ -332,21 +336,23 @@ static void unpatch_page(AArch64ShadowSpace *engine, AArch64ShadowPage *page) {
     while (page->in_patches) {
         DirectPatch *p = page->in_patches;
         engine->host->patch_code((uint32_t *)p->patch_site, p->orig_insn);
-        remove_patch(engine, p);
+        remove_patch(p);
     }
 }
 
 static void retire_bank(AArch64ShadowSpace *engine, CodeBank *bank) {
     if (bank->retired_at) return;
-    // The bank is already out of the guest page cache. Remove both incoming and outgoing direct
+    // The bank is already out of the guest page cache. Remove both outgoing and incoming direct
     // links before allowing new entries on the next epoch. Older entries may have fetched a
     // patched instruction already, and keep the bank alive until their next host continuation.
-    for (DirectPatch *p = engine->patches, *next; p; p = next) {
-        next = p->next;
-        if (p->source != bank && p->target != bank) continue;
+    while (bank->out_patches) {
+        DirectPatch *p = bank->out_patches;
         engine->host->patch_code((uint32_t *)p->patch_site, p->orig_insn);
-        remove_patch(engine, p);
+        remove_patch(p);
     }
+    for (AArch64ShadowPage *page = atomic_load_explicit(&bank->pages, memory_order_relaxed);
+         page; page = page->next_in_bank)
+        unpatch_page(engine, page);
     // The threads' code spaces in it are taken back: translations into them are made again.
     shadow_code_bank_retire(&engine->spaces, bank->slot);
     // Atomic: threads read the epoch without the lock (lookup_unlocked).
@@ -511,10 +517,29 @@ static void remove_cached_page(AArch64ShadowSpace *engine, AArch64ShadowPage **l
     consider_retiring(engine, bank);
 }
 
+enum { CODE_REGION_SHIFT = 20, CODE_REGION_BITS = 4096 };
+
+static inline void mark_code_region(AArch64ShadowSpace *engine, uint64_t guest_page) {
+    size_t bit = (size_t)((guest_page >> CODE_REGION_SHIFT) & (CODE_REGION_BITS - 1));
+    engine->code_region_bits[bit >> 6] |= UINT64_C(1) << (bit & 63);
+}
+
+static inline int range_may_have_code(const AArch64ShadowSpace *engine, uint64_t first, uint64_t last) {
+    uint64_t r0 = first >> CODE_REGION_SHIFT;
+    uint64_t r1 = last >> CODE_REGION_SHIFT;
+    if (r1 - r0 >= CODE_REGION_BITS) return 1;
+    for (uint64_t r = r0; r <= r1; ++r) {
+        size_t bit = (size_t)(r & (CODE_REGION_BITS - 1));
+        if (engine->code_region_bits[bit >> 6] & (UINT64_C(1) << (bit & 63))) return 1;
+    }
+    return 0;
+}
+
 static void remove_cached_range(AArch64ShadowSpace *engine, uint64_t start, size_t size) {
     uint64_t first = start & ~(uint64_t)(FN_CODE_SIZE - 1);
     uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) &
                     ~(uint64_t)(FN_CODE_SIZE - 1);
+    if (!range_may_have_code(engine, first, last)) return;
     if ((last - first) / FN_CODE_SIZE < PAGE_BUCKETS) {
         for (uint64_t address = first;; address += FN_CODE_SIZE) {
             AArch64ShadowPage **link = &engine->page_buckets[page_bucket_index(address)];
@@ -671,19 +696,26 @@ static void invalidate_code_locked(AArch64ShadowSpace *engine, uint64_t start, s
     uint64_t first = start & ~mask;
     uint64_t last = (size - 1 > UINT64_MAX - start ? UINT64_MAX : start + size - 1) & ~mask;
     shadow_translations_stale(&engine->translations, first, range_end(last, FN_CODE_SIZE));
-    for (DirectPatch *p = engine->patches, *next; p; p = next) {
-        next = p->next;
-        if (p->target_page >= first && p->target_page <= last) {
-            engine->host->patch_code((uint32_t *)p->patch_site, p->orig_insn);
-            remove_patch(engine, p);
-        }
-    }
-    if ((last - first) / FN_CODE_SIZE < FN_TABLE_SIZE) {
+    if (!range_may_have_code(engine, first, last)) return;
+    if ((last - first) / FN_CODE_SIZE < PAGE_BUCKETS) {
         for (uint64_t page = first;; page += FN_CODE_SIZE) {
+            for (AArch64ShadowPage *cur = engine->page_buckets[page_bucket_index(page)];
+                 cur; cur = cur->next_in_bucket) {
+                if (cur->guest_page == page) {
+                    unpatch_page(engine, cur);
+                    break;
+                }
+            }
             evict_page_from_table(engine, page);
             if (page == last) break;
         }
     } else {
+        for (size_t i = 0; i < PAGE_BUCKETS; ++i) {
+            for (AArch64ShadowPage *cur = engine->page_buckets[i]; cur; cur = cur->next_in_bucket) {
+                if (cur->guest_page >= first && cur->guest_page <= last)
+                    unpatch_page(engine, cur);
+            }
+        }
         for (size_t i = 0; i < FN_TABLE_SIZE; ++i) {
             AArch64ShadowPage *cur = atomic_load_explicit(&engine->table[i], memory_order_relaxed);
             if (cur && cur->guest_page >= first && cur->guest_page <= last) {
@@ -1056,6 +1088,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
         engine->returns_stale = 1;
     }
     size_t bucket = page_bucket_index(unit);
+    mark_code_region(engine, unit);
     page->next_in_bucket = engine->page_buckets[bucket];
     engine->page_buckets[bucket] = page;
     ++engine->stats.translated_pages;
@@ -1398,11 +1431,11 @@ static void link_branch(AArch64ShadowSpace *engine, uintptr_t patch_site, CodeBa
     *p = (DirectPatch){
         .patch_site = patch_site, .orig_insn = orig, .target_page = target->guest_page,
         .source = source, .target = target->bank,
-        .prev = NULL, .next = engine->patches,
+        .s_prev = NULL, .s_next = source->out_patches,
         .target_obj = target, .t_prev = NULL, .t_next = target->in_patches,
     };
-    if (engine->patches) engine->patches->prev = p;
-    engine->patches = p;
+    if (source->out_patches) source->out_patches->s_prev = p;
+    source->out_patches = p;
     if (target->in_patches) target->in_patches->t_prev = p;
     target->in_patches = p;
     engine->host->patch_code((uint32_t *)patch_site, patched);
@@ -1780,6 +1813,7 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
         atomic_store_explicit(&engine->table[i], NULL, memory_order_release);
     memset(engine->page_buckets, 0, sizeof(engine->page_buckets));
+    memset(engine->code_region_bits, 0, sizeof(engine->code_region_bits));
     atomic_store(&engine->banks, NULL);
     atomic_store(&engine->bank_readers, 0);
     engine->static_bank = engine->jit_bank = engine->detached = NULL;
@@ -1787,7 +1821,6 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     engine->sparse_pending = 0;
     engine->next_kick_ns = 0;
     engine->active = NULL;
-    engine->patches = NULL;
     // The other threads, their translations and their code spaces are gone with the banks.
     shadow_translations_forked(&engine->translations);
     shadow_code_spaces_reset(&engine->spaces);
@@ -2092,6 +2125,7 @@ static AArch64ShadowPage *share_keep_locked(AArch64ShadowSpace *engine, uint64_t
         engine->returns_stale = 1;
     }
     size_t bucket = page_bucket_index(unit);
+    mark_code_region(engine, unit);
     page->next_in_bucket = engine->page_buckets[bucket];
     engine->page_buckets[bucket] = page;
     atomic_store_explicit(&engine->table[table_index(unit)], page, memory_order_release);

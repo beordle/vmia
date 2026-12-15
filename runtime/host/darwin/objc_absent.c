@@ -32,6 +32,29 @@ int cocoa_xwd_to_png(const char *xwd_path, const char *png_path) {
     return -1;
 }
 
+int cocoa_clipboard_poll(int64_t *last_change_count, char *out_buf, size_t out_cap, size_t *out_len) {
+    (void)last_change_count, (void)out_buf, (void)out_cap;
+    if (out_len) *out_len = 0;
+    return 0;
+}
+
+void cocoa_clipboard_write(const char *utf8, size_t len, int64_t *last_change_count) {
+    (void)utf8, (void)len, (void)last_change_count;
+}
+
+void cocoa_open_url(const char *url) {
+    (void)url;
+}
+
+int cocoa_plist_icon_file(const void *plist_bytes, size_t plist_len, char *out_name, size_t out_cap) {
+    (void)plist_bytes, (void)plist_len, (void)out_name, (void)out_cap;
+    return 0;
+}
+
+void cocoa_set_dock_icon_data(const void *image_bytes, size_t image_len) {
+    (void)image_bytes, (void)image_len;
+}
+
 static void *no_device(void) { return NULL; }
 
 // context_create alone is called before a context exists; every other entry is reached only

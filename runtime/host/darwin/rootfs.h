@@ -97,6 +97,8 @@ enum {
     ROOTFS_PACK_URL = 1u << 5,  // remote http(s):// ELFROOT3 rootfs pack URL (opened by worker via HTTP Range)
     ROOTFS_PINNED = 1u << 7,    // private local pack inherited from the launcher
     ROOTFS_EMPTY = 1u << 6,     // an empty in-memory tmpfs root (--root scratch / unnamed)
+    ROOTFS_CACHE_TRUST = 1u << 8, // caller requested cache=trust
+    ROOTFS_CACHE_NONE = 1u << 9,  // caller requested cache=none
 };
 
 // A directory of one launcher mount: a host descriptor of it, or -1 for the mount's root. The

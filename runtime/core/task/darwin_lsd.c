@@ -48,11 +48,19 @@ static void bp17_write_cstr(Bp17Writer *w, const char *s) {
     bp17_write_u8(w, 0);
 }
 
-static size_t bp17_begin_array(Bp17Writer *w) {
-    bp17_write_u8(w, 0xa0u);
+static size_t bp17_begin_container(Bp17Writer *w, uint8_t marker) {
+    bp17_write_u8(w, marker);
     size_t off = w->pos;
     bp17_write_u64(w, 0);
     return off;
+}
+
+static size_t bp17_begin_array(Bp17Writer *w) {
+    return bp17_begin_container(w, 0xa0u);
+}
+
+static size_t bp17_begin_dict(Bp17Writer *w) {
+    return bp17_begin_container(w, 0xd0u);
 }
 
 static void bp17_end_array(Bp17Writer *w, size_t off) {
@@ -448,6 +456,38 @@ static void bp17_write_nserror(Bp17Writer *bw, int32_t err_code) {
         memcpy(bw->buf + dict_end, &de, 8);
 }
 
+static int replysig_first_arg_is_object(const char *replysig) {
+    if (!replysig) return 0;
+    const char *p = strstr(replysig, "@?");
+    if (!p) return 0;
+    p += 2;
+    while (*p >= '0' && *p <= '9') ++p;
+    return *p == '@';
+}
+
+static size_t build_nsxpc_empty_dict_reply(const char *replysig, void *out_buf, size_t out_cap) {
+    unsigned char bp[256];
+    Bp17Writer bw = {.buf = bp, .cap = sizeof(bp)};
+    bp17_write_bytes(&bw, "bplist17", 8);
+    size_t outer = bp17_begin_array(&bw);
+    bp17_write_u8(&bw, 0xe0u);
+    bp17_write_cstr(&bw, replysig && replysig[0] ? replysig : "v24@?0@\"NSDictionary\"8@\"NSError\"16");
+    size_t inner = bp17_begin_array(&bw);
+    size_t dict = bp17_begin_dict(&bw);
+    bp17_end_array(&bw, dict);
+    bp17_write_u8(&bw, 0xe0u); // NSError = nil
+    bp17_end_array(&bw, inner);
+    bp17_end_array(&bw, outer);
+    if (bw.overflow) return 0;
+
+    DarwinXpcWriter xw = {.buf = out_buf, .cap = out_cap};
+    darwin_xpc_write_header(&xw);
+    size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 1u);
+    darwin_xpc_write_kv_data(&xw, "root", bw.buf, bw.pos);
+    darwin_xpc_end_container(&xw, root, 1u);
+    return xw.overflow ? 0 : xw.pos;
+}
+
 static size_t build_nsxpc_bool_reply(int ok, int32_t err_code, const char *replysig,
                                      void *out_buf, size_t out_cap) {
     unsigned char bp[256];
@@ -457,7 +497,10 @@ static size_t build_nsxpc_bool_reply(int ok, int32_t err_code, const char *reply
     bp17_write_u8(&bw, 0xe0u);
     bp17_write_cstr(&bw, replysig && replysig[0] ? replysig : "v@?B@\"NSError\"");
     size_t inner = bp17_begin_array(&bw);
-    bp17_write_u8(&bw, ok ? 0xb0u : 0xc0u);
+    if (!ok && replysig_first_arg_is_object(replysig))
+        bp17_write_u8(&bw, 0xe0u);
+    else
+        bp17_write_u8(&bw, ok ? 0xb0u : 0xc0u);
     bp17_write_nserror(&bw, err_code);
     bp17_end_array(&bw, inner);
     bp17_end_array(&bw, outer);
@@ -468,6 +511,573 @@ static size_t build_nsxpc_bool_reply(int ok, int32_t err_code, const char *reply
     size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 1u);
     darwin_xpc_write_kv_data(&xw, "root", bw.buf, bw.pos);
     darwin_xpc_end_container(&xw, root, 1u);
+    return xw.overflow ? 0 : xw.pos;
+}
+
+typedef struct {
+    unsigned char *buf;
+    size_t cap;
+    size_t pos;
+    int overflow;
+} CsBuf;
+
+typedef struct {
+    uint32_t key;
+    uint32_t val;
+} CsPair;
+
+static void cs_write_bytes(CsBuf *c, const void *src, size_t n) {
+    if (c->overflow || n > c->cap - c->pos) {
+        c->overflow = 1;
+        return;
+    }
+    if (n) memcpy(c->buf + c->pos, src, n);
+    c->pos += n;
+}
+
+static void cs_write_zero(CsBuf *c, size_t n) {
+    if (c->overflow || n > c->cap - c->pos) {
+        c->overflow = 1;
+        return;
+    }
+    if (n) memset(c->buf + c->pos, 0, n);
+    c->pos += n;
+}
+
+static void cs_write_u32(CsBuf *c, uint32_t v) { cs_write_bytes(c, &v, 4); }
+
+static void cs_pad4(CsBuf *c) {
+    size_t rem = c->pos & 3u;
+    if (rem) cs_write_zero(c, 4u - rem);
+}
+
+static uint32_t cs_alloc_chunk_hdr(CsBuf *c, uint32_t tag, const void *payload, uint32_t reported_len,
+                                   size_t copy_len) {
+    uint32_t off = (uint32_t)c->pos;
+    cs_write_u32(c, tag);
+    cs_write_u32(c, reported_len);
+    cs_write_bytes(c, payload, copy_len);
+    cs_pad4(c);
+    return off;
+}
+
+static uint32_t cs_alloc_str(CsBuf *c, uint32_t sid, const char *s) {
+    size_t slen = strlen(s);
+    return cs_alloc_chunk_hdr(c, sid >> 2, s, (uint32_t)slen, slen + 1u);
+}
+
+static uint32_t cs_write_hm(CsBuf *c, const CsPair *pairs, size_t count, uint32_t nbuckets) {
+    if (nbuckets == 0) nbuckets = 4;
+    uint32_t hm_off = (uint32_t)c->pos;
+    cs_write_u32(c, nbuckets);
+    size_t bucket_dir_off = c->pos;
+    cs_write_zero(c, (size_t)nbuckets * 8u);
+    if (c->overflow) return 0;
+
+    for (uint32_t b = 0; b < nbuckets; ++b) {
+        uint32_t b_cnt = 0;
+        uint32_t node_off = (uint32_t)c->pos;
+        for (size_t i = 0; i < count; ++i) {
+            if (((pairs[i].key >> 2) % nbuckets) == b) {
+                cs_write_u32(c, pairs[i].key);
+                cs_write_u32(c, pairs[i].val);
+                b_cnt++;
+            }
+        }
+        uint32_t hdr[2] = {b_cnt, b_cnt ? node_off : 0u};
+        if (!c->overflow) memcpy(c->buf + bucket_dir_off + (size_t)b * 8u, hdr, 8);
+    }
+    return hm_off;
+}
+
+static uint32_t cs_str_hash(const char *s, size_t len) {
+    if (!len) return 0u;
+    uint64_t h = (uint64_t)len;
+    if (len < 0x81u) {
+        for (size_t i = 0; i < len; ++i)
+            h = h * 17u + (uint8_t)s[i];
+    } else {
+        for (size_t i = 0; i < 64u; ++i)
+            h = h * 17u + (uint8_t)s[i];
+        for (size_t i = 0; i < 64u; ++i)
+            h = h * 17u + (uint8_t)s[len - 64u + i];
+    }
+    uint32_t h32 = (uint32_t)h;
+    h32 = (h32 << (len & 7u)) + h32;
+    return h32 & 0xffffu;
+}
+
+static uint32_t cs_write_str_cache_hm(CsBuf *c, const char *const *strs, const uint32_t *sids,
+                                      size_t count, uint32_t nbuckets) {
+    if (nbuckets == 0) nbuckets = 16;
+    uint32_t hm_off = (uint32_t)c->pos;
+    cs_write_u32(c, nbuckets);
+    size_t bucket_dir_off = c->pos;
+    cs_write_zero(c, (size_t)nbuckets * 8u);
+    if (c->overflow) return 0;
+
+    for (uint32_t b = 0; b < nbuckets; ++b) {
+        uint32_t b_cnt = 0;
+        uint32_t node_off = (uint32_t)c->pos;
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t h = cs_str_hash(strs[i], strlen(strs[i]));
+            if ((h % nbuckets) == b) {
+                cs_write_u32(c, sids[i]);
+                cs_write_u32(c, 0x101u); // refcount = 1, live entry
+                b_cnt++;
+            }
+        }
+        uint32_t hdr[2] = {b_cnt, b_cnt ? node_off : 0u};
+        if (!c->overflow) memcpy(c->buf + bucket_dir_off + (size_t)b * 8u, hdr, 8);
+    }
+    return hm_off;
+}
+
+static uint32_t cs_write_csmap_chunk(CsBuf *c, uint32_t unit_tag, const CsPair *pairs,
+                                     size_t count, uint32_t nbuckets) {
+    uint32_t keys[16];
+    uint32_t vals[16];
+    if (nbuckets == 0 || nbuckets > 16u) {
+        c->overflow = 1;
+        return 0;
+    }
+    for (uint32_t i = 0; i < nbuckets; ++i) {
+        keys[i] = 0xddddddd2u;
+        vals[i] = 0u;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t slot = pairs[i].key % nbuckets;
+        for (uint32_t step = 0; step < nbuckets; ++step) {
+            uint32_t idx = (slot + step) % nbuckets;
+            if (keys[idx] == 0xddddddd2u) {
+                keys[idx] = pairs[i].key;
+                vals[idx] = pairs[i].val;
+                break;
+            }
+        }
+    }
+    uint32_t off = (uint32_t)c->pos;
+    cs_write_u32(c, unit_tag);
+    cs_write_u32(c, nbuckets * 8u);
+    cs_write_bytes(c, keys, (size_t)nbuckets * 4u);
+    cs_write_bytes(c, vals, (size_t)nbuckets * 4u);
+    return off;
+}
+
+static void cs_bk_add_rec(CsBuf *c, uint32_t dtype, const void *data, uint32_t len,
+                          uint32_t *out_rel_off) {
+    *out_rel_off = (uint32_t)(c->pos - 0x30u);
+    cs_write_u32(c, len);
+    cs_write_u32(c, dtype);
+    cs_write_bytes(c, data, len);
+    cs_pad4(c);
+}
+
+static size_t cs_build_bookmark(unsigned char *dst, size_t cap,
+                                const char *const *comps, size_t ncomps) {
+    CsBuf c = {.buf = dst, .cap = cap};
+    cs_write_zero(&c, 0x40u);
+    if (!c.overflow) {
+        uint32_t init_rec[3] = {4u, 0x303u, 0x200u};
+        memcpy(c.buf + 0x34u, init_rec, sizeof(init_rec));
+    }
+
+    uint32_t comp_offs[16];
+    if (ncomps > 16u) return 0;
+    for (size_t i = 0; i < ncomps; ++i)
+        cs_bk_add_rec(&c, 0x0101u, comps[i], (uint32_t)strlen(comps[i]), &comp_offs[i]);
+    uint32_t arr_off = 0, flags_off = 0, vpath_off = 0, vurl_off = 0;
+    uint32_t vflags_off = 0, bool_off = 0, d010_off = 0;
+    cs_bk_add_rec(&c, 0x0601u, comp_offs, (uint32_t)(ncomps * sizeof(uint32_t)), &arr_off);
+    uint64_t fdata[3] = {2u, 0xfu, 0u};
+    cs_bk_add_rec(&c, 0x0201u, fdata, sizeof(fdata), &flags_off);
+    cs_bk_add_rec(&c, 0x0101u, "/", 1u, &vpath_off);
+    cs_bk_add_rec(&c, 0x0901u, "file:///", 8u, &vurl_off);
+    uint64_t vfdata[3] = {0x0000000100000081ull, 0x00000001000013efull, 0u};
+    cs_bk_add_rec(&c, 0x0201u, vfdata, sizeof(vfdata), &vflags_off);
+    cs_bk_add_rec(&c, 0x0501u, "", 0u, &bool_off);
+    uint32_t d010_val = 0x200u;
+    cs_bk_add_rec(&c, 0x0303u, &d010_val, sizeof(d010_val), &d010_off);
+
+    struct {
+        uint32_t key;
+        uint32_t off;
+        uint32_t unk;
+    } items[7] = {
+        {0x1004u, arr_off, 0u},
+        {0x1010u, flags_off, 0u},
+        {0x2002u, vpath_off, 0u},
+        {0x2005u, vurl_off, 0u},
+        {0x2020u, vflags_off, 0u},
+        {0x2030u, bool_off, 0u},
+        {0xd010u, d010_off, 0u},
+    };
+    uint32_t toc_off = (uint32_t)(c.pos - 0x30u);
+    uint32_t toc_hdr[5] = {20u + 7u * 12u - 8u, 0xfffffffeu, 1u, 0u, 7u};
+    cs_write_bytes(&c, toc_hdr, sizeof(toc_hdr));
+    for (size_t i = 0; i < 7; ++i) {
+        cs_write_u32(&c, items[i].key);
+        cs_write_u32(&c, items[i].off);
+        cs_write_u32(&c, items[i].unk);
+    }
+    if (c.overflow) return 0;
+
+    uint32_t hdr[4] = {0x6b6f6f62u, (uint32_t)c.pos, 0x10040000u, 0x30u};
+    memcpy(c.buf, hdr, sizeof(hdr));
+    memcpy(c.buf + 0x30u, &toc_off, 4);
+    return c.pos;
+}
+
+static uint32_t cs_write_table_prefix(CsBuf *c, uint32_t tid, uint32_t payload_len, const char *name) {
+    uint32_t toff = (uint32_t)c->pos;
+    char name64[64];
+    memset(name64, 0, sizeof(name64));
+    size_t nlen = strlen(name);
+    if (nlen > sizeof(name64)) nlen = sizeof(name64);
+    memcpy(name64, name, nlen);
+    cs_write_u32(c, 0x40000000u | (tid >> 2));
+    cs_write_u32(c, payload_len);
+    cs_write_bytes(c, name64, sizeof(name64));
+    return toff;
+}
+
+static void cs_parse_version_triple(const char *s, uint32_t out[3]) {
+    out[0] = 26u;
+    out[1] = 0u;
+    out[2] = 1u;
+    if (!s || !*s) return;
+    uint32_t parts[3] = {0u, 0u, 0u};
+    size_t idx = 0;
+    const char *p = s;
+    while (*p && idx < 3) {
+        if (*p >= '0' && *p <= '9') {
+            uint32_t v = 0;
+            while (*p >= '0' && *p <= '9') {
+                v = v * 10u + (uint32_t)(*p - '0');
+                ++p;
+            }
+            parts[idx++] = v;
+        }
+        if (*p == '.') ++p;
+        else if (*p) break;
+    }
+    if (idx > 0) {
+        out[0] = parts[0];
+        out[1] = parts[1];
+        out[2] = parts[2];
+    }
+}
+
+static size_t cs_build_minimal_store(unsigned char *out, size_t cap, const DarwinLsdDbInfo *db_info) {
+    static const char *const kTableNames[32] = {
+        "DB Header",
+        "Bundle",
+        "Claim",
+        "Service",
+        "Type",
+        "HandlerPref",
+        "Container",
+        "Alias",
+        "Plugin",
+        "ExtensionPoint",
+        "BindingList",
+        "PropertyList",
+        "LocalizedString",
+        "CanonicalString",
+        "BindableKeyMap",
+        "UTIBinding",
+        "ExtensionBinding",
+        "OSTypeBinding",
+        "MIMEBinding",
+        "NSPasteboardBinding",
+        "DeviceModelCodeBinding",
+        "BluetoothVendorProductIDBinding",
+        "URLSchemeBinding",
+        "BundleIDBinding",
+        "BundleNameBinding",
+        "ActivityTypeBinding",
+        "PluginBundleIDBinding",
+        "PluginProtocolBinding",
+        "PluginUUIDBinding",
+        "ExtensionPointIDBinding",
+        "<string>",
+        "<array>",
+    };
+
+    CsBuf c = {.buf = out, .cap = cap};
+    cs_write_zero(&c, 0x64u);
+
+    static const char *const kStrings[14] = {
+        "com.apple.Safari",
+        "com.apple.safari",
+        "Safari",
+        "safari.app",
+        "Contents/MacOS/Safari",
+        "1.0",
+        "com.apple.uniform-type-identifier",
+        "public.filename-extension",
+        "com.apple.ostype",
+        "public.mime-type",
+        "com.apple.nspboard-type",
+        "com.apple.device-model-code",
+        "public.bluetooth-vendor-product-id",
+        "public.url-scheme",
+    };
+    uint32_t st_sids[14];
+    CsPair st_pairs[14];
+    for (size_t i = 0; i < 14; ++i) {
+        st_sids[i] = (uint32_t)((i + 1u) * 4u);
+        st_pairs[i] = (CsPair){st_sids[i], cs_alloc_str(&c, st_sids[i], kStrings[i])};
+    }
+    uint32_t st_hm = cs_write_hm(&c, st_pairs, 14, 32);
+    uint32_t st_cache_hm = cs_write_str_cache_hm(&c, kStrings, st_sids, 14, 32);
+
+    static const char *const kSafariComps[8] = {
+        "System", "Volumes", "Preboot", "Cryptexes", "App", "System", "Applications", "Safari.app"
+    };
+    static const char *const kPrebootComps[3] = {"System", "Volumes", "Preboot"};
+    unsigned char bm[512];
+    size_t bm_len = cs_build_bookmark(bm, sizeof(bm), kSafariComps, 8);
+    if (!bm_len) return 0;
+    uint32_t al_safari_off = cs_alloc_chunk_hdr(&c, 1u, bm, (uint32_t)bm_len, bm_len);
+
+    size_t bm2_len = cs_build_bookmark(bm, sizeof(bm), kPrebootComps, 3);
+    if (!bm2_len) return 0;
+    uint32_t al_preboot_off = cs_alloc_chunk_hdr(&c, 2u, bm, (uint32_t)bm2_len, bm2_len);
+
+    uint32_t cn_payload[6] = {0x00010011u, 0u, 0u, 0u, 8u, 0u};
+    uint32_t cn_off = cs_alloc_chunk_hdr(&c, 1u, cn_payload, sizeof(cn_payload), sizeof(cn_payload));
+
+    uint32_t bd_words[572 / 4];
+    memset(bd_words, 0, sizeof(bd_words));
+    bd_words[0x000 / 4] = 4u;    // alias_uid
+    bd_words[0x004 / 4] = 4u;    // container_uid
+    bd_words[0x008 / 4] = 0x14u; // exec rel path
+    bd_words[0x00c / 4] = 0x04u; // bundleID
+    bd_words[0x014 / 4] = 1u;
+    bd_words[0x018 / 4] = 0x2e911960u;
+    bd_words[0x01c / 4] = 0x00005476u;
+    bd_words[0x024 / 4] = 1u;
+    bd_words[0x02c / 4] = 0x00000016u;
+    bd_words[0x03c / 4] = 0x0000001au;
+    bd_words[0x064 / 4] = 0x0cu; // name
+    bd_words[0x06c / 4] = 0x0cu; // displayName
+    bd_words[0x084 / 4] = 1u;
+    bd_words[0x08c / 4] = 0x00310108u; // sliceMask + arch flags
+    bd_words[0x090 / 4] = 2u;          // _LSBundleClassApplication
+    bd_words[0x094 / 4] = 0x08000402u;
+    bd_words[0x09c / 4] = 0x00010000u;
+    bd_words[0x0a0 / 4] = 0x0030088eu;
+    bd_words[0x0a4 / 4] = 0x05010005u;
+    bd_words[0x0a8 / 4] = 0x05010101u;
+    bd_words[0x0ac / 4] = 0x00010005u;
+    bd_words[0x0b4 / 4] = 0x4150504cu; // 'APPL'
+    bd_words[0x0b8 / 4] = 0x73667269u; // 'sfri'
+    bd_words[0x0bc / 4] = 0x000d12f7u;
+    bd_words[0x0c4 / 4] = 0x000d1616u;
+    bd_words[0x0cc / 4] = 0x2e7d25b2u;
+    bd_words[0x0d0 / 4] = 1u;
+    bd_words[0x0d4 / 4] = 0x0000001au;
+    bd_words[0x118 / 4] = 0x2e7d25b2u;
+    bd_words[0x11c / 4] = 0x0000001au;
+    bd_words[0x13c / 4] = 4u;
+    bd_words[0x150 / 4] = 0x08u; // lower bundleID
+    bd_words[0x164 / 4] = 0x10u; // lower bundleName
+    bd_words[0x168 / 4] = 0x18u; // version
+    bd_words[0x16c / 4] = 0x18u; // shortVersion
+    bd_words[0x210 / 4] = 0x0bu; // platform
+    bd_words[0x220 / 4] = 0x2e911960u;
+    uint32_t bd_off = cs_alloc_chunk_hdr(&c, 1u, bd_words, sizeof(bd_words), sizeof(bd_words));
+
+    uint32_t cl_words[44 / 4];
+    memset(cl_words, 0, sizeof(cl_words));
+    cl_words[0x00 / 4] = 1u;
+    cl_words[0x04 / 4] = 0x00a208d4u;
+    cl_words[0x08 / 4] = 0x45u;
+    cl_words[0x0c / 4] = 0x00020002u;
+    cl_words[0x10 / 4] = 4u; // bundle_uid
+    uint32_t cl_off = cs_alloc_chunk_hdr(&c, 1u, cl_words, sizeof(cl_words), sizeof(cl_words));
+
+    uint32_t ar_claims[2] = {1u, 4u | 2u};
+    uint32_t ar_claims_off = cs_alloc_chunk_hdr(&c, 1u, ar_claims, sizeof(ar_claims), sizeof(ar_claims));
+    uint32_t ar_bundles[2] = {1u, 4u};
+    uint32_t ar_bundles_off = cs_alloc_chunk_hdr(&c, 2u, ar_bundles, sizeof(ar_bundles), sizeof(ar_bundles));
+
+    uint32_t empty_hm = cs_write_hm(&c, NULL, 0, 4);
+
+    // Inline CSString IDs for "http" (0x955545) and "https" (0x25555151) map to Claim Array 0x4.
+    CsPair usb_entries[2] = {{0x00955545u, 4u}, {0x25555151u, 4u}};
+    uint32_t usb_map_chunk = cs_write_csmap_chunk(&c, 2u, usb_entries, 2, 16);
+    CsPair usb_hm_pair = {8u, usb_map_chunk};
+    uint32_t usb_hm = cs_write_hm(&c, &usb_hm_pair, 1, 4);
+
+    CsPair bib_entries[2] = {{0x04u, 8u}, {0x08u, 8u}};
+    uint32_t bib_map_chunk = cs_write_csmap_chunk(&c, 3u, bib_entries, 2, 16);
+    CsPair bib_hm_pair = {12u, bib_map_chunk};
+    uint32_t bib_hm = cs_write_hm(&c, &bib_hm_pair, 1, 4);
+
+    CsPair cat_pairs[32];
+    for (uint32_t idx = 0; idx < 32; ++idx) {
+        uint32_t tid = (idx + 1u) * 4u;
+        const char *tname = kTableNames[idx];
+        uint32_t toff = 0;
+        if (tid == 4u) {
+            toff = cs_write_table_prefix(&c, tid, 0x108u, tname);
+            const char *osver = (db_info && db_info->osversion[0]) ? db_info->osversion : "25A362";
+            const char *prod = (db_info && db_info->osproductversion[0]) ? db_info->osproductversion : "26.0.1";
+            const char *model = (db_info && db_info->hw_model[0]) ? db_info->hw_model : "Mac";
+            uint32_t ver[3];
+            cs_parse_version_triple(prod, ver);
+
+            uint32_t db_words[200 / 4];
+            memset(db_words, 0, sizeof(db_words));
+            db_words[0] = 0u;
+            db_words[1] = empty_hm;
+            db_words[2] = 0x01000015u; // DB+0x00 schema version
+            db_words[3] = 0xc0u;       // DB+0x04 body size
+            db_words[4] = ver[0];      // DB+0x08 LSVersionNumber major
+            db_words[6] = ver[1];      // DB+0x10 LSVersionNumber minor
+            db_words[8] = ver[2];      // DB+0x18 LSVersionNumber patch
+            db_words[12] = 0x0f000001u; // DB+0x28 flags
+
+            char osver_buf[16];
+            memset(osver_buf, 0, sizeof(osver_buf));
+            snprintf(osver_buf, sizeof(osver_buf), "%s", osver);
+            memcpy(&db_words[14], osver_buf, sizeof(osver_buf)); // DB+0x30 build version
+
+            char model_buf[32];
+            memset(model_buf, 0, sizeof(model_buf));
+            snprintf(model_buf, sizeof(model_buf), "VMIA/%s", model);
+            memcpy(&db_words[18], model_buf, sizeof(model_buf)); // DB+0x40 target/model
+            cs_write_bytes(&c, db_words, sizeof(db_words));
+        } else if (tid == 8u || tid == 12u || tid == 28u) {
+            uint32_t unit_off = (tid == 8u) ? bd_off : (tid == 12u) ? cl_off : cn_off;
+            CsPair p = {4u, unit_off};
+            uint32_t hm = cs_write_hm(&c, &p, 1, 4);
+            toff = cs_write_table_prefix(&c, tid, 0x48u, tname);
+            cs_write_u32(&c, 4u);
+            cs_write_u32(&c, hm);
+        } else if (tid == 32u || tid == 128u) {
+            CsPair p[2] = {
+                {4u, (tid == 32u) ? al_safari_off : ar_claims_off},
+                {8u, (tid == 32u) ? al_preboot_off : ar_bundles_off},
+            };
+            uint32_t hm = cs_write_hm(&c, p, 2, 4);
+            toff = cs_write_table_prefix(&c, tid, 0x48u, tname);
+            cs_write_u32(&c, 8u);
+            cs_write_u32(&c, hm);
+        } else if (tid == 60u) {
+            uint32_t mc = cs_write_csmap_chunk(&c, 1u, NULL, 0, 4);
+            CsPair mp = {4u, mc};
+            uint32_t mhm = cs_write_hm(&c, &mp, 1, 4);
+            toff = cs_write_table_prefix(&c, tid, 0x68u, tname);
+            uint32_t w[10] = {1u, mhm, 0u, 4u, 4u, 0u, 2u, 0xeeeeeee1u, 0xddddddd2u, 0u};
+            cs_write_bytes(&c, w, sizeof(w));
+        } else if (tid >= 64u && tid <= 120u) {
+            uint32_t mhm = (tid == 92u) ? usb_hm : (tid == 96u) ? bib_hm : 0u;
+            uint32_t hdr_id = (tid == 92u) ? 2u : (tid == 96u) ? 3u : 1u;
+            uint32_t nb = (tid == 92u || tid == 96u) ? 16u : 4u;
+            uint32_t nitems = (tid == 92u || tid == 96u) ? 2u : 0u;
+            if (!mhm) {
+                uint32_t mc = cs_write_csmap_chunk(&c, 1u, NULL, 0, 4);
+                CsPair mp = {4u, mc};
+                mhm = cs_write_hm(&c, &mp, 1, 4);
+            }
+            toff = cs_write_table_prefix(&c, tid, 0x64u, tname);
+            uint32_t w[9] = {hdr_id, mhm, 0u, hdr_id * 4u, nb, nitems, nb / 2u,
+                             0xeeeeeee1u, 0xddddddd2u};
+            cs_write_bytes(&c, w, sizeof(w));
+        } else if (tid == 124u) {
+            toff = cs_write_table_prefix(&c, tid, 0x4cu, tname);
+            cs_write_u32(&c, 14u * 4u);
+            cs_write_u32(&c, st_hm);
+            cs_write_u32(&c, st_cache_hm);
+        } else {
+            toff = cs_write_table_prefix(&c, tid, 0x48u, tname);
+            cs_write_u32(&c, 0u);
+            cs_write_u32(&c, empty_hm);
+        }
+        cat_pairs[idx] = (CsPair){tid, toff};
+    }
+
+    uint32_t cat_hm = cs_write_hm(&c, cat_pairs, 32, 32);
+    if (c.overflow) return 0;
+
+    uint32_t used = (uint32_t)c.pos;
+    uint32_t hdr[7] = {0x6c736462u, 2u, 1u, used, used, 0x7fffdb5du, 0x48u};
+    memcpy(c.buf, hdr, sizeof(hdr));
+    char cat_name[64];
+    memset(cat_name, 0, sizeof(cat_name));
+    memcpy(cat_name, "<catalog>", 9);
+    memcpy(c.buf + 0x1cu, cat_name, sizeof(cat_name));
+    uint32_t cat_tail[2] = {32u, cat_hm};
+    memcpy(c.buf + 0x5cu, cat_tail, sizeof(cat_tail));
+    return c.pos;
+}
+
+static size_t build_nsxpc_mapdb_store_reply(const DarwinLsdDbInfo *db_info,
+                                            void *out_buf, size_t out_cap) {
+    unsigned char store[12288];
+    size_t store_len = cs_build_minimal_store(store, sizeof(store), db_info);
+    if (!store_len) return 0;
+
+    unsigned char bp[512];
+    Bp17Writer bw = {.buf = bp, .cap = sizeof(bp)};
+    bp17_write_bytes(&bw, "bplist17", 8);
+    size_t outer = bp17_begin_array(&bw);
+    bp17_write_u8(&bw, 0xe0u);
+    bp17_write_cstr(&bw, "v@?@@\"FSNode\"@\"NSXPCListenerEndpoint\"B@\"NSError\"");
+    size_t inner = bp17_begin_array(&bw);
+
+    // arg0: _CSStore referencing "ool"[0]
+    size_t store_dict = bp17_begin_dict(&bw);
+    bp17_write_cstr(&bw, "$class");
+    bp17_write_cstr(&bw, "_CSStore");
+    bp17_write_cstr(&bw, "XPCRepresentation");
+    bp17_write_u8(&bw, 0x11u);
+    bp17_write_u8(&bw, 0x00u);
+    bp17_end_array(&bw, store_dict);
+
+    // arg1: FSNode pointing to a synthetic .csstore URL
+    size_t node_dict = bp17_begin_dict(&bw);
+    bp17_write_cstr(&bw, "$class");
+    bp17_write_cstr(&bw, "FSNode");
+    bp17_write_cstr(&bw, "URL");
+    size_t url_dict = bp17_begin_dict(&bw);
+    bp17_write_cstr(&bw, "$class");
+    bp17_write_cstr(&bw, "NSURL");
+    bp17_write_cstr(&bw, "NS.base");
+    bp17_write_u8(&bw, 0xe0u);
+    bp17_write_cstr(&bw, "NS.relative");
+    bp17_write_cstr(&bw, "file:///tmp/com.apple.LaunchServices-16777237-v2.csstore");
+    bp17_end_array(&bw, url_dict);
+    bp17_write_cstr(&bw, "isDirectory");
+    bp17_write_u8(&bw, 0x11u);
+    bp17_write_u8(&bw, 0x00u);
+    bp17_write_cstr(&bw, "referringAliasNode");
+    bp17_write_u8(&bw, 0xe0u);
+    bp17_end_array(&bw, node_dict);
+
+    bp17_write_u8(&bw, 0xe0u); // arg2: NSXPCListenerEndpoint = nil
+    bp17_write_u8(&bw, 0xc0u); // arg3: BOOL = NO
+    bp17_write_u8(&bw, 0xe0u); // arg4: NSError = nil
+    bp17_end_array(&bw, inner);
+    bp17_end_array(&bw, outer);
+    if (bw.overflow) return 0;
+
+    DarwinXpcWriter xw = {.buf = out_buf, .cap = out_cap};
+    darwin_xpc_write_header(&xw);
+    size_t root = darwin_xpc_begin_container(&xw, DARWIN_XPC_DICTIONARY, 2u);
+    darwin_xpc_write_kv_data(&xw, "root", bw.buf, bw.pos);
+    darwin_xpc_write_key(&xw, "ool");
+    size_t ool_arr = darwin_xpc_begin_container(&xw, DARWIN_XPC_ARRAY, 1u);
+    size_t store_pad = (store_len + 3u) & ~(size_t)3u;
+    darwin_xpc_write_u32(&xw, DARWIN_XPC_DATA);
+    darwin_xpc_write_u32(&xw, (uint32_t)store_len);
+    darwin_xpc_write_bytes(&xw, store, store_len);
+    darwin_xpc_write_zero(&xw, store_pad - store_len);
+    darwin_xpc_end_container(&xw, ool_arr, 1u);
+    darwin_xpc_end_container(&xw, root, 2u);
     return xw.overflow ? 0 : xw.pos;
 }
 
@@ -617,10 +1227,11 @@ static size_t handle_qres_xpc(struct KernelTask *task, const unsigned char *data
     return xw.overflow ? 0 : xw.pos;
 }
 
-size_t darwin_lsd_handle_xpc(struct KernelTask *task, uint8_t variant,
-                             const void *xpc_in, size_t xpc_len,
-                             void *out_buf, size_t out_cap,
-                             void (*trace_cb)(const char *data, size_t size)) {
+size_t darwin_lsd_handle_xpc_ex(struct KernelTask *task, uint8_t variant,
+                                const void *xpc_in, size_t xpc_len,
+                                void *out_buf, size_t out_cap,
+                                const DarwinLsdDbInfo *db_info,
+                                void (*trace_cb)(const char *data, size_t size)) {
     uint32_t count = 0;
     size_t pos = 0, end = 0;
     if (!out_buf || out_cap < 512) return 0;
@@ -682,8 +1293,19 @@ size_t darwin_lsd_handle_xpc(struct KernelTask *task, uint8_t variant,
     }
     if (nstrs >= 1 && !strcmp(strs[0], "getiCloudHostNamesWithCompletionHandler:"))
         return build_nsxpc_nil_reply("v@?@\"NSSet\"", out_buf, out_cap);
-    if (nstrs >= 1 && !strcmp(strs[0], "getServerStoreNonBlockingWithCompletionHandler:"))
-        return build_nsxpc_mapdb_err_reply(-10814, out_buf, out_cap);
+    if (nstrs >= 1 && !strcmp(strs[0], "getPreferencesWithCompletionHandler:"))
+        return build_nsxpc_empty_dict_reply(replysig, out_buf, out_cap);
+    if (nstrs >= 1 && !strcmp(strs[0], "getServerStoreNonBlockingWithCompletionHandler:")) {
+        size_t r = build_nsxpc_mapdb_store_reply(db_info, out_buf, out_cap);
+        return r ? r : build_nsxpc_mapdb_err_reply(-10814, out_buf, out_cap);
+    }
 
     return build_nsxpc_bool_reply(0, -10814, replysig[0] ? replysig : "v@?B@\"NSError\"", out_buf, out_cap);
+}
+
+size_t darwin_lsd_handle_xpc(struct KernelTask *task, uint8_t variant,
+                             const void *xpc_in, size_t xpc_len,
+                             void *out_buf, size_t out_cap,
+                             void (*trace_cb)(const char *data, size_t size)) {
+    return darwin_lsd_handle_xpc_ex(task, variant, xpc_in, xpc_len, out_buf, out_cap, NULL, trace_cb);
 }

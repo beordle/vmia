@@ -10,6 +10,9 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker);
 // in its guest parent's worker), and those of processes it no longer has. Takes a lock of its own,
 // after the process's.
 void darwin_instance_shared_import(KernelLocalInstance *local);
+// When `force_reap` is 0, checks shared `death_epoch` lock-free and avoids a synchronous
+// JOB_INSTANCE_DEATH_EPOCH call unless `death_epoch` changed. Returns 1 if a retry is needed.
+int darwin_instance_shared_import_if_needed(KernelLocalInstance *local, int force_reap);
 // Serialize import_lock across host fork(); in child, re-initialize it cleanly.
 void darwin_instance_shared_before_fork(void);
 void darwin_instance_shared_after_fork_parent(void);

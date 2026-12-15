@@ -5232,6 +5232,28 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, Nati
         uint32_t capacity;
         int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
         return error ? error : write_output(sockets, args[3], args[4], capacity, &value, capacity);
+    } else if (args[1] == LINUX_TCP && args[2] == LINUX_TCP_NOTSENT_LOWAT) {
+        if (!socket_is_tcp(socket)) return -LINUX_ENOPROTOOPT;
+        uint32_t value;
+        if (!reading) {
+            if ((int32_t)args[4] < (int32_t)sizeof(value)) return -LINUX_EINVAL;
+            int error = read_value(sockets, args[3], &value, sizeof(value));
+            if (error) return error;
+            if (handle != BAD_SOCKET) {
+                int host_error = kernel_host_net.set_option(handle, LINUX_TCP, LINUX_TCP_NOTSENT_LOWAT, (int)value);
+                if (host_error && host_error != -LINUX_ENOPROTOOPT) return host_error;
+            }
+            socket->state->tcp_notsent_lowat = value;
+            return 0;
+        }
+        int host_value = 0;
+        if (handle != BAD_SOCKET && !kernel_host_net.get_option(handle, LINUX_TCP, LINUX_TCP_NOTSENT_LOWAT, &host_value))
+            value = (uint32_t)host_value;
+        else
+            value = socket->state->tcp_notsent_lowat;
+        uint32_t capacity;
+        int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
+        return error ? error : write_output(sockets, args[3], args[4], capacity, &value, capacity);
     } else if (args[1] == LINUX_TCP && (args[2] == LINUX_TCP_NODELAY || args[2] == LINUX_TCP_CORK)) {
         // TCP_CORK is TCP_NOPUSH on BSD and Darwin; where the host has neither, a no-op.
         level = LINUX_TCP;

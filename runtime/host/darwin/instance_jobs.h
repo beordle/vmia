@@ -67,8 +67,11 @@ typedef struct InstanceJobs {
     int stop_signal; // standalone supervisor only
     int record_fd;
     struct KernelRecording *history; // borrowed by the supervisor loop only
-    int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
+    int shared_fd; // the supervisor holds the backing, with no writable mapping of the shared tables after formatting
     KernelInstanceShared *local_shared; // owned anonymous backing for an in-process service
+    const KernelInstanceShared *shared_ro; // read-only mapping for fast serial checks without mmap/munmap churn
+    _Atomic uint32_t *death_epoch_shared; // first shared page word updated monotonically on exit
+    size_t death_epoch_map_size;
     pthread_t local_relay; // joined by the worker before the service releases the mapping
     KernelBrokerHolds *holds;
     InstanceExitWatch *exit_watches;

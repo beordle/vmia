@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/attr.h>
 #include <sys/mman.h>
+#include "core/fd/owner.h"
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
@@ -559,8 +560,10 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
 }
 
 static unsigned mount_flags(const RunMount *mount) {
-    if (mount->immutable) return ROOTFS_IMMUTABLE;
-    return mount->read_only ? 0 : ROOTFS_WRITABLE;
+    unsigned flags = mount->immutable ? ROOTFS_IMMUTABLE : (mount->read_only ? 0 : ROOTFS_WRITABLE);
+    if (mount->cache == RUN_CACHE_TRUST) flags |= ROOTFS_CACHE_TRUST;
+    else if (mount->cache == RUN_CACHE_NONE) flags |= ROOTFS_CACHE_NONE;
+    return flags;
 }
 
 static int add_source(RootfsConfig *config, const char *host, const char *guest, unsigned flags, char *message,
@@ -787,7 +790,11 @@ static int write_dir_attribute(const Rootfs *fs, RootfsNode node, const RootfsRe
     if (fstat(node.fd, &status)) return failure();
     if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
     if (!status.st_nlink) return -LINUX_ENOENT;
-    if (request->mode == KERNEL_DIR_FILE_FLAGS) return write_dir_flags(node.fd, (uint32_t)request->flags);
+    if (request->mode == KERNEL_DIR_FILE_FLAGS) {
+        int err = write_dir_flags(node.fd, (uint32_t)request->flags);
+        if (!err) kernel_owner_forget(status.st_dev, status.st_ino);
+        return err;
+    }
     if (request->mode != KERNEL_DIR_STORAGE_LABEL ||
         (request->flags != KERNEL_STORAGE_LABEL_FOLDERS && request->flags != KERNEL_STORAGE_LABEL_DATAVAULT))
         return -LINUX_EOPNOTSUPP;
@@ -806,6 +813,13 @@ static int dir_flags_at(const Rootfs *fs, RootfsNode node, const char *path, int
     if (!(fs->mounts[node.mount].flags & ROOTFS_UPPER)) return 0;
     KernelFsNode at = fs_node(fs, node);
     if (!*path) return read_dir_flags((int)at.handle, flags);
+    if (!strchr(path, '/') && strcmp(path, ".") && strcmp(path, "..")) {
+        int fd = openat((int)at.handle, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0));
+        if (fd < 0) return failure();
+        int error = read_dir_flags(fd, flags);
+        close(fd);
+        return error;
+    }
     KernelOpened opened;
     unsigned open_flags = KOPEN_PATH | KOPEN_DIRECTORY | (nofollow ? KOPEN_NOFOLLOW : 0);
     int error = dir_fs_ops.open(mount_fs(fs, node), at, path, open_flags, 0, NULL, &opened);
@@ -813,6 +827,23 @@ static int dir_flags_at(const Rootfs *fs, RootfsNode node, const char *path, int
     error = read_dir_flags(host_file_fd(&opened.resource), flags);
     guest_resource_close(opened.resource);
     return error;
+}
+
+typedef struct {
+    const Rootfs *fs;
+    RootfsNode node;
+    const char *path;
+    int fd;
+} RootfsDirFlagsCtx;
+
+static int rootfs_read_dir_flags_fd_cb(void *context, uint32_t *out) {
+    const RootfsDirFlagsCtx *c = context;
+    return read_dir_flags(c->fd, out);
+}
+
+static int rootfs_read_dir_flags_at_cb(void *context, uint32_t *out) {
+    const RootfsDirFlagsCtx *c = context;
+    return dir_flags_at(c->fs, c->node, c->path, 1, out);
 }
 
 static int allow_remove_dir(const Rootfs *fs, RootfsNode node, const char *path) {
@@ -995,11 +1026,15 @@ static int lookup_entry(const Rootfs *fs, RootfsNode node, const char *path, int
     if (!error && S_ISDIR(out->mode)) {
         if (want_node && (intptr_t)child.handle >= 0) {
             int fd = (int)(intptr_t)child.handle;
-            if (fs->mounts[node.mount].flags & ROOTFS_UPPER) error = read_dir_flags(fd, &out->file_flags);
+            if (fs->mounts[node.mount].flags & ROOTFS_UPPER) {
+                RootfsDirFlagsCtx ctx = {.fd = fd};
+                error = kernel_dir_flags_resolve(out, rootfs_read_dir_flags_fd_cb, &ctx, &out->file_flags);
+            }
             if (error) close(fd);
             else *file = fd;
-        } else {
-            error = dir_flags_at(fs, node, path, 1, &out->file_flags);
+        } else if (fs->mounts[node.mount].flags & ROOTFS_UPPER) {
+            RootfsDirFlagsCtx ctx = {.fs = fs, .node = node, .path = path};
+            error = kernel_dir_flags_resolve(out, rootfs_read_dir_flags_at_cb, &ctx, &out->file_flags);
         }
     } else if (!error && (intptr_t)child.handle >= 0) {
         *file = (int)(intptr_t)child.handle;
@@ -1053,6 +1088,41 @@ static const KernelFsOps probe_ops = {
     .lookup = probe_lookup, .readlink = probe_readlink, .node_release = probe_release, .descend = probe_descend,
 };
 
+static int reply_xattr_payload(RootfsReply *reply, int *file, const void *buffer, size_t size, size_t capacity) {
+    if (!capacity || !size) {
+        reply->outcome = 0;
+        reply->xattr_size = (uint64_t)size;
+        return 0;
+    }
+    if (size <= sizeof(reply->records)) {
+        memcpy(reply->records, buffer, size);
+        reply->outcome = (int)size;
+        *file = -1;
+        return 0;
+    }
+    reply->outcome = 0;
+    int pipe_fd = rootfs_payload_pipe(buffer, size, NULL, 0);
+    if (pipe_fd >= 0) {
+        *file = pipe_fd;
+        reply->xattr_size = (uint64_t)size;
+        return 0;
+    }
+    FILE *output = tmpfile();
+    if (!output) return failure();
+    int error = 0;
+    if (fwrite(buffer, 1, size, output) != size) error = -LINUX_EIO;
+    else if (fflush(output) || (*file = fcntl(fileno(output), F_DUPFD_CLOEXEC, 0)) < 0)
+        error = failure();
+    else if (lseek(*file, 0, SEEK_SET) < 0) {
+        error = failure();
+        close(*file);
+        *file = -1;
+    }
+    fclose(output);
+    if (!error) reply->xattr_size = (uint64_t)size;
+    return error;
+}
+
 static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
     RootfsNode node = request->nodes[0];
     void *dir = mount_fs(fs, node);
@@ -1081,18 +1151,8 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         ssize_t size = fgetxattr(node.fd, path, buffer, capacity, 0, 0);
         int error = size < 0 ? failure() : 0;
         if (!error && capacity && (size_t)size > capacity) error = -LINUX_ERANGE;
-        if (!error && capacity && size > 0) {
-            FILE *output = tmpfile();
-            if (!output) error = failure();
-            else {
-                if (fwrite(buffer, 1, (size_t)size, output) != (size_t)size) error = -LINUX_EIO;
-                else if (fflush(output) || (*file = fcntl(fileno(output), F_DUPFD_CLOEXEC, 0)) < 0)
-                    error = failure();
-                fclose(output);
-            }
-        }
+        if (!error) error = reply_xattr_payload(reply, file, buffer, (size_t)size, capacity);
         free(buffer);
-        if (!error) reply->xattr_size = (uint64_t)size;
         return error;
     }
     case ROOTFS_GETXATTR:
@@ -1108,18 +1168,8 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
                            : dir_fs_ops.listxattr(dir, at, path, request->mode != 0, (char *)buffer, capacity);
         int error = size < 0 ? (int)size : 0;
         if (!error && capacity && (size_t)size > capacity) error = -LINUX_ERANGE;
-        if (!error && capacity && size > 0) {
-            FILE *output = tmpfile();
-            if (!output) error = failure();
-            else {
-                if (fwrite(buffer, 1, (size_t)size, output) != (size_t)size) error = -LINUX_EIO;
-                else if (fflush(output) || (*file = fcntl(fileno(output), F_DUPFD_CLOEXEC, 0)) < 0)
-                    error = failure();
-                fclose(output);
-            }
-        }
+        if (!error) error = reply_xattr_payload(reply, file, buffer, (size_t)size, capacity);
         free(buffer);
-        if (!error) reply->xattr_size = (uint64_t)size;
         return error;
     }
     case ROOTFS_STAT: {

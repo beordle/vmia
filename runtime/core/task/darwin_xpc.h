@@ -77,8 +77,13 @@ int darwin_xpc_read_bool(const unsigned char *data, size_t len, size_t *pos, int
 // Read an XPC_INT64 or XPC_UINT64 value into `*val`.
 int darwin_xpc_read_u64(const unsigned char *data, size_t len, size_t *pos, uint64_t *val);
 
+// Read an XPC_DOUBLE value into `*val`.
+int darwin_xpc_read_double(const unsigned char *data, size_t len, size_t *pos, double *val);
+
 // Read a 16-byte XPC_UUID value into `uuid_out`.
 int darwin_xpc_read_uuid(const unsigned char *data, size_t len, size_t *pos, uint8_t uuid_out[16]);
+int darwin_xpc_read_data(const unsigned char *data, size_t len, size_t *pos,
+                         const unsigned char **out_ptr, size_t *out_len);
 
 void darwin_xpc_write_bytes(DarwinXpcWriter *w, const void *src, size_t n);
 void darwin_xpc_write_zero(DarwinXpcWriter *w, size_t n);

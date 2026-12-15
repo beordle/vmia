@@ -2,6 +2,7 @@
 
 #include "core/event/kernel_lock.h"
 #include "core/fd/files.h"
+#include "core/fd/sys_file.h"
 #include "core/fs/fs.h"
 #include "core/host_sync.h"
 #include "core/linux_errno.h"
@@ -708,11 +709,119 @@ static void vfs_ensure_dir(KernelFiles *files, const char *path, const KernelNew
     KernelPath kp;
     if (kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_ENTRY, &kp))
         return;
-    if (kp.mount && kp.mount->ops && kp.mount->ops->mkdir && kp.rest[0]) {
+    if (kp.mount && !(kp.mount->flags & KERNEL_MOUNT_READ_ONLY) &&
+        kp.mount->ops && kp.mount->ops->mkdir && kp.rest[0]) {
         int err = kp.mount->ops->mkdir(kp.mount->fs, kp.node, kp.rest, 0755u, owner);
         if (!err) kernel_path_changed(&kp);
     }
     kernel_path_release(&kp);
+}
+
+static void vfs_write_file(KernelFiles *files, const char *path, const KernelNewOwner *owner,
+                           uint64_t open_flags, const unsigned char *data, size_t len) {
+    if (!files || !path || !path[0] || !data || !len) return;
+    KernelPath kp;
+    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_ENTRY, &kp))
+        return;
+    if (kp.mount && kp.mount->ops && kp.mount->ops->open && !(kp.mount->flags & KERNEL_MOUNT_READ_ONLY)) {
+        KernelOpened opened = {0};
+        if (!kp.mount->ops->open(kp.mount->fs, kp.node, kp.rest, open_flags, 0644u, owner, &opened)) {
+            size_t written = 0;
+            while (written < len && opened.resource.ops && opened.resource.ops->pwrite) {
+                int64_t n = opened.resource.ops->pwrite(opened.resource.metadata,
+                                                        data + written, len - written, (int64_t)written);
+                if (n <= 0) break;
+                written += (size_t)n;
+            }
+            kernel_path_changed(&kp);
+            kernel_opened_release(&opened);
+        }
+    }
+    kernel_path_release(&kp);
+}
+
+// Synthetic default com.apple.wallpaper/Store/Index.plist (`bplist00`, 296 bytes, Provider="default")
+// with zero host state, matching macOS Sequoia/Tahoe's Store schema so wallpaper observers and readers
+// succeed in sandboxed guests without falling back to ENOENT.
+static const unsigned char default_wallpaper_index_plist[] = {
+    0x62,0x70,0x6c,0x69,0x73,0x74,0x30,0x30,0xd4,0x01,0x02,0x03,0x04,0x05,0x1b,0x1c,
+    0x05,0x5f,0x10,0x14,0x41,0x6c,0x6c,0x53,0x70,0x61,0x63,0x65,0x73,0x41,0x6e,0x64,
+    0x44,0x69,0x73,0x70,0x6c,0x61,0x79,0x73,0x58,0x44,0x69,0x73,0x70,0x6c,0x61,0x79,
+    0x73,0x56,0x53,0x70,0x61,0x63,0x65,0x73,0x5d,0x53,0x79,0x73,0x74,0x65,0x6d,0x44,
+    0x65,0x66,0x61,0x75,0x6c,0x74,0xd2,0x06,0x07,0x08,0x1a,0x56,0x4c,0x69,0x6e,0x6b,
+    0x65,0x64,0x54,0x54,0x79,0x70,0x65,0xd3,0x09,0x0a,0x0b,0x0c,0x19,0x19,0x57,0x43,
+    0x6f,0x6e,0x74,0x65,0x6e,0x74,0x57,0x4c,0x61,0x73,0x74,0x53,0x65,0x74,0x57,0x4c,
+    0x61,0x73,0x74,0x55,0x73,0x65,0xd3,0x0d,0x0e,0x0f,0x10,0x18,0x18,0x57,0x43,0x68,
+    0x6f,0x69,0x63,0x65,0x73,0x5f,0x10,0x13,0x45,0x6e,0x63,0x6f,0x64,0x65,0x64,0x4f,
+    0x70,0x74,0x69,0x6f,0x6e,0x56,0x61,0x6c,0x75,0x65,0x73,0x57,0x53,0x68,0x75,0x66,
+    0x66,0x6c,0x65,0xa1,0x11,0xd3,0x12,0x13,0x14,0x15,0x16,0x17,0x5d,0x43,0x6f,0x6e,
+    0x66,0x69,0x67,0x75,0x72,0x61,0x74,0x69,0x6f,0x6e,0x55,0x46,0x69,0x6c,0x65,0x73,
+    0x58,0x50,0x72,0x6f,0x76,0x69,0x64,0x65,0x72,0x40,0xa0,0x57,0x64,0x65,0x66,0x61,
+    0x75,0x6c,0x74,0x55,0x24,0x6e,0x75,0x6c,0x6c,0x33,0x41,0xc5,0x55,0xa9,0x07,0xff,
+    0x0a,0xf6,0x56,0x6c,0x69,0x6e,0x6b,0x65,0x64,0xd0,0xd0,0x08,0x11,0x28,0x31,0x38,
+    0x46,0x4b,0x52,0x57,0x5e,0x66,0x6e,0x76,0x7d,0x85,0x9b,0xa3,0xa5,0xac,0xba,0xc0,
+    0xc9,0xca,0xcb,0xd3,0xd9,0xe2,0xe9,0xea,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x01,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x1d,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xeb,
+};
+
+void darwin_cfprefsd_seed_home(KernelFiles *files, uint32_t uid, uint32_t gid, const char *home) {
+    if (!files || !home || home[0] != '/') return;
+    char home_buf[KERNEL_PATH_MAX];
+    if (snprintf(home_buf, sizeof(home_buf), "%s", home) >= (int)sizeof(home_buf)) return;
+    KernelStat st = {0};
+    const KernelMount *mount = NULL;
+    if (kernel_files_stat_named(files, KERNEL_AT_FDCWD, home_buf, 0, &st, &mount, NULL, 0) != 0)
+        return;
+    if (!mount || (mount->flags & KERNEL_MOUNT_READ_ONLY) || (st.mode & KERNEL_S_IFMT) != KERNEL_S_IFDIR)
+        return;
+
+    const char *base = (home[1] == '\0') ? "" : home;
+    char index_path[KERNEL_PATH_MAX];
+    if (snprintf(index_path, sizeof(index_path),
+                 "%s/Library/Application Support/com.apple.wallpaper/Store/Index.plist", base) >=
+        (int)sizeof(index_path))
+        return;
+    if (kernel_files_stat_named(files, KERNEL_AT_FDCWD, index_path, 0, &st, &mount, NULL, 0) == 0)
+        return;
+
+    static const char *const wallpaper_dirs[] = {
+        "Library",
+        "Library/Application Support",
+        "Library/Application Support/com.apple.wallpaper",
+        "Library/Application Support/com.apple.wallpaper/Store",
+    };
+    KernelNewOwner owner = {.uid = uid, .gid = gid};
+    char dir_path[KERNEL_PATH_MAX];
+    for (size_t i = 0; i < sizeof(wallpaper_dirs) / sizeof(wallpaper_dirs[0]); ++i) {
+        if (snprintf(dir_path, sizeof(dir_path), "%s/%s", base, wallpaper_dirs[i]) >= (int)sizeof(dir_path))
+            return;
+        vfs_ensure_dir(files, dir_path, &owner);
+    }
+    if (snprintf(index_path, sizeof(index_path),
+                 "%s/Library/Application Support/com.apple.wallpaper/Store/Index.plist", base) >=
+        (int)sizeof(index_path))
+        return;
+    vfs_write_file(files, index_path, &owner, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_EXCL,
+                   default_wallpaper_index_plist, sizeof(default_wallpaper_index_plist));
+}
+
+void darwin_cfprefsd_prepare_home(KernelFiles *files, uint32_t uid, uint32_t gid,
+                                  int is_darwin_macho, char *const envp[], size_t envc,
+                                  char *home_out, size_t home_cap) {
+    if (!home_out || !home_cap) return;
+    home_out[0] = '\0';
+    for (size_t i = 0; envp && i < envc; ++i) {
+        if (envp[i] && !strncmp(envp[i], "HOME=", 5)) {
+            size_t len = strlen(envp[i] + 5);
+            if (len >= home_cap) len = home_cap - 1;
+            memcpy(home_out, envp[i] + 5, len);
+            home_out[len] = '\0';
+            break;
+        }
+    }
+    if (is_darwin_macho && home_out[0] == '/')
+        darwin_cfprefsd_seed_home(files, uid, gid, home_out);
 }
 
 static void vfs_write_plist(KernelTask *task, const char *home, int is_system, int is_byhost,
@@ -735,27 +844,7 @@ static void vfs_write_plist(KernelTask *task, const char *home, int is_system, i
 
     char path[640];
     build_plist_vfs_path(home, 0, is_byhost, 0, domain, path, sizeof(path));
-    if (!path[0]) return;
-
-    KernelPath kp;
-    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, path, KERNEL_PATH_ENTRY, &kp))
-        return;
-    if (kp.mount && kp.mount->ops && kp.mount->ops->open && !(kp.mount->flags & KERNEL_MOUNT_READ_ONLY)) {
-        KernelOpened opened = {0};
-        if (!kp.mount->ops->open(kp.mount->fs, kp.node, kp.rest,
-                                 KOPEN_WRONLY | KOPEN_CREAT | KOPEN_TRUNC, 0644u, &owner, &opened)) {
-            size_t written = 0;
-            while (written < len && opened.resource.ops && opened.resource.ops->pwrite) {
-                int64_t n = opened.resource.ops->pwrite(opened.resource.metadata,
-                                                        data + written, len - written, (int64_t)written);
-                if (n <= 0) break;
-                written += (size_t)n;
-            }
-            kernel_path_changed(&kp);
-            kernel_opened_release(&opened);
-        }
-    }
-    kernel_path_release(&kp);
+    vfs_write_file(files, path, &owner, KOPEN_WRONLY | KOPEN_CREAT | KOPEN_TRUNC, data, len);
 }
 
 static void domain_sync_from_vfs(CfDomain *d, KernelTask *task, const char *home) {

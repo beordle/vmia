@@ -125,11 +125,34 @@ int darwin_xpc_read_u64(const unsigned char *data, size_t len, size_t *pos, uint
     return 1;
 }
 
+int darwin_xpc_read_double(const unsigned char *data, size_t len, size_t *pos, double *val) {
+    if (!data || !pos || !val || *pos + 12 > len) return 0;
+    if (darwin_xpc_rd_u32(data + *pos) != DARWIN_XPC_DOUBLE) return 0;
+    uint64_t bits = darwin_xpc_rd_u64(data + *pos + 4);
+    memcpy(val, &bits, sizeof(*val));
+    *pos += 12;
+    return 1;
+}
+
 int darwin_xpc_read_uuid(const unsigned char *data, size_t len, size_t *pos, uint8_t uuid_out[16]) {
     if (!data || !pos || !uuid_out || *pos + 20 > len) return 0;
     if (darwin_xpc_rd_u32(data + *pos) != DARWIN_XPC_UUID) return 0;
     memcpy(uuid_out, data + *pos + 4, 16);
     *pos += 20;
+    return 1;
+}
+
+int darwin_xpc_read_data(const unsigned char *data, size_t len, size_t *pos,
+                         const unsigned char **out_ptr, size_t *out_len) {
+    if (!data || !pos || !out_ptr || !out_len) return 0;
+    if (*pos + 8 > len || darwin_xpc_rd_u32(data + *pos) != DARWIN_XPC_DATA) return 0;
+    uint32_t dlen = darwin_xpc_rd_u32(data + *pos + 4);
+    size_t start = *pos + 8;
+    size_t padded = darwin_xpc_align4(dlen);
+    if (padded > len - start) return 0;
+    *out_ptr = data + start;
+    *out_len = dlen;
+    *pos = start + padded;
     return 1;
 }
 

@@ -76,6 +76,11 @@ int kernel_image_mappings(GuestMemory *memory, const KernelImageFile *file, cons
 // later write then changes the stat. Also what the engine asks of a file whose code processes
 // share (refactor/27-shared-translations.md).
 int kernel_file_settled(const KernelStat *status, int64_t read_ns, int64_t tick);
+int kernel_image_file_key(const GuestFileDescription *file, const KernelFileBytes *bytes,
+                          uint64_t page_size, uint64_t span, KernelImageKey *out);
+int kernel_image_key_equal(const KernelImageKey *a, const KernelImageKey *b);
+void kernel_image_table_lock(struct Instance *instance);
+void kernel_image_table_unlock(struct Instance *instance);
 
 // [low, high): the pages of `plan` in the file's addresses. 0, or -LINUX_ENOEXEC for segments
 // that overlap, are out of order or end past the address space.

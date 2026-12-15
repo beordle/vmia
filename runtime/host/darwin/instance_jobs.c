@@ -57,6 +57,8 @@ static void jobs_exit(InstanceJobs *instance, int32_t pid) {
     kernel_ptable_exit(&instance->table, pid, 0);
     kernel_ptable_discard(&instance->table, pid);
     ++instance->death_epoch;
+    if (instance->death_epoch_shared)
+        atomic_store_explicit(instance->death_epoch_shared, instance->death_epoch, memory_order_release);
     if (instance->restoring == pid || instance->restoring == -1) instance->restoring = 0;
 }
 
@@ -86,6 +88,15 @@ int darwin_child_cpu_times(int broker, pid_t child, DarwinChildCpuTimes *times) 
 static KernelInstanceShared *shared_view(InstanceJobs *jobs) {
     if (jobs->local_shared) return jobs->local_shared;
     return host_memory_map(jobs->shared_fd, sizeof(KernelInstanceShared));
+}
+
+static const KernelInstanceShared *shared_ro_view(InstanceJobs *jobs) {
+    if (jobs->local_shared) return jobs->local_shared;
+    if (!jobs->shared_ro && jobs->shared_fd >= 0) {
+        void *ro = mmap(NULL, sizeof(KernelInstanceShared), PROT_READ, MAP_SHARED, jobs->shared_fd, 0);
+        if (ro != MAP_FAILED) jobs->shared_ro = ro;
+    }
+    return jobs->shared_ro;
 }
 
 static void release_view(InstanceJobs *jobs, KernelInstanceShared *shared) {
@@ -120,6 +131,22 @@ static int create_shared(InstanceJobs *jobs) {
     }
     kernel_local_instance_free(format);
     release_view(jobs, shared);
+    if (!error) {
+        if (jobs->local_shared) {
+            jobs->death_epoch_shared = &jobs->local_shared->death_epoch;
+        } else if (jobs->shared_fd >= 0) {
+            _Static_assert(offsetof(KernelInstanceShared, death_epoch) +
+                               sizeof(((KernelInstanceShared *)0)->death_epoch) <= 4096,
+                           "death_epoch must fit on the first shared page");
+            long page_size = sysconf(_SC_PAGESIZE);
+            size_t map_size = page_size > 0 ? (size_t)page_size : 16384;
+            void *hdr = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, jobs->shared_fd, 0);
+            if (hdr != MAP_FAILED) {
+                jobs->death_epoch_shared = &((KernelInstanceShared *)hdr)->death_epoch;
+                jobs->death_epoch_map_size = map_size;
+            }
+        }
+    }
     return error;
 }
 
@@ -302,6 +329,14 @@ void instance_jobs_destroy(InstanceJobs *instance) {
     }
     if (instance->record_fd >= 0) close(instance->record_fd);
     instance->record_fd = -1;
+    if (instance->death_epoch_map_size && instance->death_epoch_shared) {
+        void *hdr = (char *)instance->death_epoch_shared - offsetof(KernelInstanceShared, death_epoch);
+        munmap(hdr, instance->death_epoch_map_size);
+    }
+    instance->death_epoch_shared = NULL;
+    instance->death_epoch_map_size = 0;
+    if (instance->shared_ro) munmap((void *)instance->shared_ro, sizeof(*instance->shared_ro));
+    instance->shared_ro = NULL;
     if (instance->local_shared) munmap(instance->local_shared, sizeof(*instance->local_shared));
     instance->local_shared = NULL;
     if (instance->shared_fd >= 0) close(instance->shared_fd);
@@ -397,6 +432,14 @@ void instance_jobs_clipboard_set(InstanceJobs *jobs, const char *utf8, uint32_t 
 int instance_jobs_clipboard_get(InstanceJobs *jobs, uint64_t previous, DarwinInstanceClipboardReply *reply,
                                 char *buf, size_t cap) {
     *reply = (DarwinInstanceClipboardReply){0};
+    const KernelInstanceShared *ro = shared_ro_view(jobs);
+    if (ro) {
+        uint64_t s = atomic_load(&ro->darwin_clipboard.serial);
+        if (!s || s == previous) {
+            reply->error = EAGAIN;
+            return EAGAIN;
+        }
+    }
     KernelInstanceShared *shared = shared_view(jobs);
     if (!shared) { reply->error = ENOMEM; return ENOMEM; }
     KernelProcessTable table;
@@ -423,6 +466,14 @@ int instance_jobs_clipboard_get(InstanceJobs *jobs, uint64_t previous, DarwinIns
 int instance_jobs_open_url_get(InstanceJobs *jobs, uint64_t previous, DarwinInstanceOpenUrlReply *reply,
                                char *buf, size_t cap) {
     *reply = (DarwinInstanceOpenUrlReply){0};
+    const KernelInstanceShared *ro = shared_ro_view(jobs);
+    if (ro) {
+        uint64_t s = atomic_load(&ro->darwin_lsd.serial);
+        if (!s || s == previous) {
+            reply->error = EAGAIN;
+            return EAGAIN;
+        }
+    }
     KernelInstanceShared *shared = shared_view(jobs);
     if (!shared) { reply->error = ENOMEM; return ENOMEM; }
     KernelProcessTable table;
