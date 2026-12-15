@@ -1310,6 +1310,74 @@ static void mapping_lifetime(void) {
     CHECK_EQ(closed, 2);
 }
 
+static void shared_library_hints(void) {
+    enum { PROT_NONE = 0, PROT_R = 1, PROT_RX = 5, PRIV_FILE = 0x02 };
+    // Minimal 64-bit little-endian ELF ET_DYN (e_type == 3 at bytes 16..17) headers.
+    static const unsigned char elf_et_dyn_le[64] = {
+        0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0x3e, 0
+    };
+    static const unsigned char elf_et_exec_le[64] = {
+        0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0x3e, 0
+    };
+    static const unsigned char plain_text[64] = "ordinary read-only data file, not an ELF shared object";
+
+    const uint64_t band_low = UINT64_C(0x180000000000), band_high = UINT64_C(0x380000000000);
+    GuestMemory mem1 = empty(), mem2 = empty(), mem3 = empty();
+    MmSpace proc1 = {.memory = &mem1, .low = MM_ARENA, .high = MM_ARENA_END,
+                     .lib_hint_low = band_low, .lib_hint_high = band_high, .host = &fake_host};
+    MmSpace proc2 = {.memory = &mem2, .low = MM_ARENA, .high = MM_ARENA_END,
+                     .lib_hint_low = band_low, .lib_hint_high = band_high, .host = &fake_host};
+    MmSpace proc3 = {.memory = &mem3, .low = MM_ARENA, .high = MM_ARENA_END,
+                     .lib_hint_low = band_low, .lib_hint_high = band_high, .host = &fake_host};
+
+    MmSource lib_a = {.host_file = -1, .contents = elf_et_dyn_le, .length = sizeof(elf_et_dyn_le),
+                      .mapping = {.dev = 41, .ino = 10001, .offset = 0}};
+    MmSource lib_b = {.host_file = -1, .contents = elf_et_dyn_le, .length = sizeof(elf_et_dyn_le),
+                      .mapping = {.dev = 41, .ino = 20002, .offset = 0}};
+    MmSource data_f = {.host_file = -1, .contents = plain_text, .length = sizeof(plain_text),
+                       .mapping = {.dev = 41, .ino = 30003, .offset = 0}};
+    MmSource exec_f = {.host_file = -1, .contents = elf_et_exec_le, .length = sizeof(elf_et_exec_le),
+                       .mapping = {.dev = 41, .ino = 40004, .offset = 0}};
+
+    // Process 1 loads lib_a (-z separate-code PROT_READ reservation at offset 0), allocates
+    // anonymous memory, then loads lib_b.
+    uint64_t map_ro_a[6] = {0, 16 * PAGE, PROT_R, PRIV_FILE, 3, 0};
+    uint64_t map_anon[6] = {0, 64 * PAGE, PROT_RW, ANONYMOUS_PRIVATE, 0, 0};
+    uint64_t map_ro_b[6] = {0, 24 * PAGE, PROT_R, PRIV_FILE, 4, 0};
+    int64_t a1 = mm_map(&proc1, map_ro_a, &lib_a);
+    CHECK(a1 >= (int64_t)band_low && (uint64_t)a1 + 16 * PAGE <= band_high);
+    CHECK_EQ((uint64_t)a1 & ((UINT64_C(2) << 20) - 1), 0);
+    CHECK_EQ(mm_map(&proc1, map_anon, NULL), MM_ARENA_END - 64 * PAGE);
+    int64_t b1 = mm_map(&proc1, map_ro_b, &lib_b);
+    CHECK(b1 >= (int64_t)band_low && (uint64_t)b1 + 24 * PAGE <= band_high);
+    CHECK_EQ((uint64_t)b1 & ((UINT64_C(2) << 20) - 1), 0);
+    CHECK(a1 != b1);
+
+    // Process 2 loads lib_b FIRST (via PROT_RX) and lib_a SECOND (via glibc-style PROT_NONE span
+    // reservation): both land at the exact same guest addresses as in Process 1!
+    uint64_t map_rx_b[6] = {0, 24 * PAGE, PROT_RX, PRIV_FILE, 4, 0};
+    uint64_t map_none_a[6] = {0, 16 * PAGE, PROT_NONE, PRIV_FILE, 3, 0};
+    CHECK_EQ(mm_map(&proc2, map_rx_b, &lib_b), b1);
+    CHECK_EQ(mm_map(&proc2, map_none_a, &lib_a), a1);
+
+    // Non-ET_DYN read-only data files (and ET_EXEC read-only inspections) keep standard top-down placement.
+    uint64_t map_data[6] = {0, 4 * PAGE, PROT_R, PRIV_FILE, 5, 0};
+    CHECK_EQ(mm_map(&proc2, map_data, &data_f), MM_ARENA_END - 4 * PAGE);
+    CHECK_EQ(mm_map(&proc2, map_data, &exec_f), MM_ARENA_END - 8 * PAGE);
+
+    // Collision fallback: when lib_b's preferred slot is already occupied, mm_map transparently
+    // falls back to top-down arena placement.
+    uint64_t occupy[6] = {(uint64_t)b1, PAGE, PROT_RW, ANONYMOUS_PRIVATE | FIXED | NOREPLACE, 0, 0};
+    CHECK_EQ(mm_map(&proc3, occupy, NULL), b1);
+    CHECK_EQ(mm_map(&proc3, map_ro_b, &lib_b), MM_ARENA_END - 24 * PAGE);
+
+    guest_regions_dispose(&mem1);
+    guest_regions_dispose(&mem2);
+    guest_regions_dispose(&mem3);
+}
+
 int main(void) {
     mapping_lifetime();
     GuestMemory memory = empty();
@@ -1401,5 +1469,6 @@ int main(void) {
     fork_copy();
     file_mappings();
     indexed_files();
+    shared_library_hints();
     return check_result();
 }

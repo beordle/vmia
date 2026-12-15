@@ -151,6 +151,72 @@ static void test_snapshot(KernelTmpFs *fs, KernelTmpFs *restored) {
     guest_resource_close(file);
 }
 
+// A file of a TiB that holds a byte a MiB before its end: its object holds that page alone, which
+// lseek's SEEK_DATA and SEEK_HOLE, st_blocks and a read say, and its snapshot holds that page, not
+// the TiB, and restores so (core/host_memory.h, host_memory_extent; refactor/03-files.md, "稀疏文件").
+static void test_sparse(KernelTmpFs *fs, KernelTmpFs *restored) {
+    const int64_t tib = INT64_C(1) << 40, at = tib - (1 << 20) + 100, page = at & ~INT64_C(4095);
+    GuestFdResource file = open_file(fs, "sparse", KOPEN_RDWR | KOPEN_CREAT, 0600);
+    CHECK_EQ(file.ops->ftruncate(file.metadata, tib), 0);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_DATA), -LINUX_ENXIO);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_HOLE), 0);
+    CHECK_EQ(put(&file, "h", at), 1);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_DATA), page);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_HOLE), 0);
+    CHECK_EQ(file.ops->lseek(file.metadata, at, KERNEL_SEEK_DATA), at);
+    CHECK_EQ(file.ops->lseek(file.metadata, at, KERNEL_SEEK_HOLE), page + 4096);
+    CHECK_EQ(file.ops->lseek(file.metadata, page + 4096, KERNEL_SEEK_DATA), -LINUX_ENXIO);
+    CHECK_EQ(file.ops->lseek(file.metadata, page + 4096, KERNEL_SEEK_HOLE), page + 4096);
+    CHECK_EQ(file.ops->lseek(file.metadata, tib, KERNEL_SEEK_HOLE), -LINUX_ENXIO);
+    KernelStat status;
+    CHECK_EQ(file.ops->stat(file.metadata, &status), 0);
+    CHECK(status.size == tib && status.blocks == 8);
+    // A read across the hole and the page.
+    static unsigned char bytes[65536];
+    memset(bytes, 0xEE, sizeof(bytes));
+    CHECK_EQ(file.ops->pread(file.metadata, bytes, sizeof(bytes), page - 32768), (int64_t)sizeof(bytes));
+    CHECK_EQ(bytes[at - (page - 32768)], 'h');
+    bytes[at - (page - 32768)] = 0;
+    int zero = 1;
+    for (size_t i = 0; i < sizeof(bytes); ++i) zero = zero && !bytes[i];
+    CHECK(zero);
+
+    Stream stream = {0};
+    SnapshotWriter writer;
+    snapshot_writer_init(&writer, collect, &stream);
+    snapshot_begin(&writer, SNAPSHOT_TMPFS, SNAPSHOT_REQUIRED);
+    CHECK_EQ(kernel_tmpfs_snapshot_save(fs, &writer), 0);
+    snapshot_end(&writer);
+    CHECK_EQ(snapshot_writer_finish(&writer), 0);
+    snapshot_writer_release(&writer);
+    // The byte's page (it is the only one not all zero), and the records around it.
+    CHECK(stream.size < 4096 + 1024);
+    SnapshotReader reader, payload;
+    CHECK_EQ(snapshot_reader_init(&reader, stream.data, stream.size), 0);
+    uint32_t type, section_flags;
+    CHECK(snapshot_next(&reader, &type, &section_flags, &payload) > 0);
+    char name[KERNEL_TMPFS_MOUNT_NAME];
+    kernel_tmpfs_snapshot_name(&payload, name, sizeof(name));
+    CHECK_EQ(kernel_tmpfs_snapshot_restore(restored, &payload), 0);
+    kernel_tmpfs_snapshot_finish(restored);
+    free(stream.data);
+    GuestFdResource copy = open_file(restored, "sparse", KOPEN_RDONLY, 0);
+    CHECK(same(&copy, "h", at));
+    CHECK_EQ(copy.ops->lseek(copy.metadata, 0, KERNEL_SEEK_DATA), page);
+    CHECK_EQ(copy.ops->lseek(copy.metadata, page, KERNEL_SEEK_HOLE), page + 4096);
+    CHECK_EQ(copy.ops->stat(copy.metadata, &status), 0);
+    CHECK(status.size == tib && status.blocks == 8);
+
+    // A shrink gives the page back, and a grow does not bring it.
+    CHECK_EQ(file.ops->ftruncate(file.metadata, 4096), 0);
+    CHECK_EQ(file.ops->ftruncate(file.metadata, tib), 0);
+    CHECK_EQ(file.ops->lseek(file.metadata, 0, KERNEL_SEEK_DATA), -LINUX_ENXIO);
+    CHECK_EQ(file.ops->stat(file.metadata, &status), 0);
+    CHECK_EQ(status.blocks, 0);
+    guest_resource_close(copy);
+    guest_resource_close(file);
+}
+
 static int hold_memory(Instance *instance, int64_t handle, int64_t *hold) {
     (void)instance;
     int copy = dup((int)handle);
@@ -331,6 +397,10 @@ int main(void) {
     CHECK_EQ(kernel_tmpfs_attach(&restored, NULL, "/dev/shm"), 0);
     test_mapping(&fs);
     test_snapshot(&fs, &restored);
+    static KernelTmpFs sparse, sparse_restored;
+    CHECK_EQ(kernel_tmpfs_attach(&sparse, NULL, "/sparse"), 0);
+    CHECK_EQ(kernel_tmpfs_attach(&sparse_restored, NULL, "/sparse"), 0);
+    test_sparse(&sparse, &sparse_restored);
     test_description_handoff();
     test_memfd_snapshot();
     return check_result();

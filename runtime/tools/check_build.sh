@@ -1,7 +1,11 @@
 #!/bin/sh
 # Build checks that run on any Linux machine. Every refactoring step must pass them.
 #
-#   sh runtime/tools/check_build.sh [--full | --all-quick | --only A,B,...] [OUT_DIR]
+#   sh runtime/tools/check_build.sh [--full | --all-quick | --only A,B,...] [--require A,B,...] [OUT_DIR]
+#
+# --require names letters that must run here: one that would say it skipped (a tool or a browser
+# missing on the machine) fails instead. The project's runners require what they are set up for,
+# so that a gate cannot pass on a check that did not run (runtime/refactor/53-merge-queue.md, 6.7).
 #
 # Levels. The default checks what the changes call for: the letters that the table "scenarios"
 # below gives the paths changed since the merge base with CHECK_BASE (committed or not, and new
@@ -29,6 +33,10 @@
 #    (tests/perf/test_matrix.py; refactor/55-perf-matrix.md), the runners' job-start hook admits what it
 #    should on synthetic events (tests/release/runner_policy.py: guard.sh), and the release notes come
 #    out of CHANGELOG.md (tests/release/test_changelog.py: tools/changelog.py; refactor/51-release.md),
+#    and the wisp.me homepage builds, both its languages well formed, with README.md's install
+#    commands and its links, and its routes apart from the mirror's (tests/website/test_home.py:
+#    website/build.py; refactor/51-release.md, section 4.3), and the migration matrix the homepage
+#    draws names tests that exist (tests/migrate/test_migration_matrix.py: tests/migrate/MATRIX.json),
 #    with python3, else A says it skipped them
 # B  core/, display/ (but its Windows display, C's), arch/aarch64/, the aarch64 engine and host/darwin/
 #    compile for aarch64-macos (zig)
@@ -107,8 +115,10 @@
 #    (refactor/39-aot.md, section 10); Save and Load carry the page's shell and a counter to the
 #    native vmia and back (section 6.5); Share link uploads to the shared sessions' endpoint
 #    (embed/web/cloudflare/snapshots.mjs, its unit test first), the link restores the shell in another
-#    context and natively (section 6.7). Skipped without Node, VMIA_TEST_ROOTFS, Playwright
-#    (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
+#    context and natively (section 6.7). First, the wisp.me homepage (website/, through its Worker)
+#    in Chromium at 390 and 1280 px, both languages, with no console error and nothing off its own
+#    origin (tests/website/home.mjs; it needs no VMIA_TEST_ROOTFS). Skipped without Node,
+#    VMIA_TEST_ROOTFS, Playwright (PLAYWRIGHT, default: Node's global playwright) or any of its browsers.
 # K  the worker's sanitizers. Leak checks (tests/leak/run.sh): the Linux x86-64 worker built with
 #    LeakSanitizer runs L's guest programs, and every process it is checks its heap as it ends;
 #    fails on a leak. Then undefined behaviour checks (tests/ubsan/run.sh): the worker built with
@@ -213,6 +223,8 @@ full=ABCDEGHIVWXLKJFSNMRU
 # build has core/, so those headers check everything.
 scenarios='
 CHANGELOG.md                        A
+website/*                           AH
+tests/website/*                     AH
 *.md                                -
 runtime/refactor/*                  -
 .github/*                           A
@@ -346,11 +358,13 @@ runtime/core/*                      *J
 runtime/abi/*                       *J
 runtime/arch/*.h                    *J
 runtime/arch/x86_64/*               CJLRVX
+runtime/arch/emit/*                 AX
 runtime/arch/ir/*                   *J
 runtime/arch/aarch64/*              BDGIX
 runtime/engine/*.h                  *J
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
+runtime/engine/wasm_jit/*           AX
 runtime/host/nommu/paged_space.*    V
 runtime/engine/*                    CJLR
 runtime/host/linux/leak_check.*     AJLK
@@ -373,6 +387,8 @@ runtime/host/darwin/*               BG
 runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
 runtime/tools/wasm_sdk.py           VH
+runtime/tools/build_guest_wasm_sdk.sh V
+runtime/tools/wasm_objects.py       V
 tests/release/*wasm_sdk*            V
 tests/release/*distribution.py      V
 tests/release/check_snapshot_refs.py V
@@ -381,7 +397,7 @@ tests/release/installer.sh          L
 install.sh                          L
 install.ps1                         -
 tests/release/installer.ps1         -
-tests/release/macos_cross.sh        -
+tests/release/macos_cross.sh        A
 runtime/tools/build_macos_cross.sh  G
 runtime/tools/macho_fat.py          G
 runtime/tools/rcodesign.sh          G
@@ -404,6 +420,8 @@ tests/web/*                         H
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              JLR
+runtime/worker/cross_aarch64_elf.*  JLRKX
+runtime/worker/cross_x86_64_elf.*   BG
 runtime/tools/build_linux.sh        LRK
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
@@ -468,6 +486,8 @@ tests/matrix/crash_after_commit.py  L
 tests/matrix/live_*                L
 tests/matrix/counter*               L
 runtime/tools/handoff.py            L
+tests/migrate/MATRIX.json           AH
+tests/migrate/test_migration_matrix.py A
 tests/migrate/hosts.sh              L
 tests/migrate/*                     M
 tests/snapshot-compat/*             R
@@ -520,8 +540,10 @@ choose_by_changes() {
 }
 
 only=
+required=
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --require) required=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
         --full) only=$full; shift ;;
         --all-quick) only=$quick; shift ;;
         --only) only=$(printf '%s' "$2" | tr -d ', '); shift 2 ;;
@@ -550,7 +572,12 @@ objects_init "$runtime"
 
 want() { case "$only" in *"$1"*) return 0 ;; esac; return 1; }
 pass() { printf 'check %s: ok\n' "$1"; }
-skip() { printf 'check %s: skipped (%s)\n' "$1" "$2"; }
+skip() {
+    case "$required" in
+    *"$1"*) fail "$1" "required here, but it would skip: $2" ;;
+    *) printf 'check %s: skipped (%s)\n' "$1" "$2" ;;
+    esac
+}
 fail() { printf 'check %s: FAILED (%s)\n' "$1" "$2"; failed="$failed $1"; }
 need_zig() {
     if ! command -v "$zig" >/dev/null 2>&1; then
@@ -620,7 +647,7 @@ check_A() {
         return
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, runner_policy.py, test_changelog.py: skipped (no python3)'
+        printf '  %s\n' 'tests/results, test_baseline.py, tests/perf/test_matrix.py, runner_policy.py, test_changelog.py, test_home.py, test_migration_matrix.py: skipped (no python3)'
     elif ! { python3 "$runtime/../tests/results/test_results.py" &&
              python3 "$runtime/../tests/elf-runtime/test_baseline.py" &&
              python3 "$runtime/../tests/perf/test_matrix.py"; } >"$out/A.results.log" 2>&1; then
@@ -631,6 +658,18 @@ check_A() {
              python3 "$runtime/../tests/release/test_changelog.py"; } >"$out/A.release.log" 2>&1; then
         sed 's/^/  /' "$out/A.release.log" | tail -n 40
         fail A "the runners' hook or the release notes (tests/release/runner_policy.py, tests/release/test_changelog.py)"
+        return
+    fi
+    if command -v python3 >/dev/null 2>&1 &&
+            ! python3 "$runtime/../tests/website/test_home.py" >"$out/A.website.log" 2>&1; then
+        sed 's/^/  /' "$out/A.website.log" | tail -n 40
+        fail A "the wisp.me homepage (tests/website/test_home.py)"
+        return
+    fi
+    if command -v python3 >/dev/null 2>&1 &&
+            ! python3 "$runtime/../tests/migrate/test_migration_matrix.py" >"$out/A.migration.log" 2>&1; then
+        sed 's/^/  /' "$out/A.migration.log" | tail -n 40
+        fail A "the migration matrix against its tests (tests/migrate/test_migration_matrix.py)"
         return
     fi
     pass A
@@ -903,7 +942,7 @@ check_H() {
             skip H "$reason"
             return 0
         fi
-        grep -E '^web: [a-z]+: ([0-9]|skipped:)|^web: .*(screenshot|aot: workload)' "$out/H.log" | sed 's/^/    /' || :
+        grep -E '^web: [a-z]+: ([0-9]|skipped:)|^web: .*(screenshot|aot: workload)|^home: [a-z].*px: ' "$out/H.log" | sed 's/^/    /' || :
         pass H
     else
         sed 's/^/    /' "$out/H.log" | tail -n 30
@@ -938,20 +977,24 @@ check_X() {
     case $(uname -s)-$(uname -m) in
     Linux-x86_64)
         if CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
-            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
             pass X
         else
-            fail X "translator unit tests"
+            [ -f "$out/X/host_emit.log" ] && tail -n 30 "$out/X/host_emit.log" | sed 's/^/    /'
+            fail X "translator and host-emit unit tests"
         fi
         ;;
     Linux-aarch64)
         # The aarch64 translator's tests, its guests on this CPU, and its IR against the CPU
         # (tests/arch/aarch64/test_ir_diff.c); the x86-64 ones need an x86-64 host.
         echo "    x86_64 translator tests: skipped (need an x86-64 Linux host)"
-        if ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
+        if ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
             pass X
         else
-            fail X "translator unit tests"
+            [ -f "$out/X/host_emit.log" ] && tail -n 30 "$out/X/host_emit.log" | sed 's/^/    /'
+            fail X "translator and host-emit unit tests"
         fi
         ;;
     *) skip X "needs an x86-64 or AArch64 Linux host" ;;

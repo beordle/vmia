@@ -319,13 +319,37 @@ function rewriteFunctionBody(
   }
   if (siteCount === 0 || hasEh) return buf.subarray(bodyStart, bodyEnd);
 
-  // Track block nesting & which sites lie inside each block + lightweight operand type stack.
+  // Pass 2a: track block nesting & which sites lie inside each block
   const blockStack = [];
   const blockSites = new Map();
   const elseSites = new Map();
+  for (let i = 0; i < instrs.length; ++i) {
+    const ins = instrs[i];
+    if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) {
+      const s = new Set();
+      blockSites.set(i, s);
+      blockStack.push({idx: i, op: ins.op, inElse: false, sites: s, elseSet: null});
+    } else if (ins.op === 0x05) {
+      const top = blockStack[blockStack.length - 1];
+      top.inElse = true;
+      top.elseSet = new Set();
+      elseSites.set(top.idx, top.elseSet);
+    } else if (ins.op === 0x0b) {
+      blockStack.pop();
+    } else if (ins.siteId) {
+      for (const b of blockStack) {
+        if (b.inElse) b.elseSet.add(ins.siteId);
+        else b.sites.add(ins.siteId);
+      }
+    }
+  }
+
+  // Pass 2b: lightweight operand type stack + non-aliasing spill pools for both
+  // block/loop/if entries with sites and suspendable call sites.
   const valStack = [];
-  const stackFrames = []; // [{baseDepth, results, unreachable}]
+  const stackFrames = []; // [{baseDepth, results, outerUnreachable, prevSpillBase, instrIdx}]
   let unreachable = false;
+  let curSpillBase = 0;
 
   const blockResults = bt => {
     if (bt === 0x40) return [];
@@ -333,54 +357,53 @@ function rewriteFunctionBody(
     return types[bt]?.results ?? [];
   };
 
+  const activeSpill = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
   let maxSpillI32 = 0, maxSpillI64 = 0, maxSpillF32 = 0, maxSpillF64 = 0;
   let maxArgI32 = 0, maxArgI64 = 0, maxArgF32 = 0, maxArgF64 = 0;
+  const bumpMaxSpill = (si32, si64, sf32, sf64) => {
+    if (si32 > maxSpillI32) maxSpillI32 = si32;
+    if (si64 > maxSpillI64) maxSpillI64 = si64;
+    if (sf32 > maxSpillF32) maxSpillF32 = sf32;
+    if (sf64 > maxSpillF64) maxSpillF64 = sf64;
+  };
 
-  let unsafeBlockStack = false;
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
     if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) {
       if (ins.op === 0x04 && !unreachable) valStack.pop(); // if condition
-      const s = new Set();
-      blockSites.set(i, s);
-      blockStack.push({idx: i, op: ins.op, inElse: false, sites: s, elseSet: null, entryDepth: unreachable ? 0 : valStack.length});
-      stackFrames.push({baseDepth: valStack.length, results: blockResults(ins.blockType), outerUnreachable: unreachable});
+      const hs = (blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0;
+      const prevSpillBase = curSpillBase;
+      if (hs && !unreachable && valStack.length > curSpillBase) {
+        ins.spillTypes = valStack.slice(curSpillBase);
+        for (const t of ins.spillTypes) activeSpill[t]++;
+        bumpMaxSpill(activeSpill[VALTYPE_I32], activeSpill[VALTYPE_I64], activeSpill[VALTYPE_F32], activeSpill[VALTYPE_F64]);
+      }
+      if (hs) curSpillBase = valStack.length;
+      stackFrames.push({baseDepth: valStack.length, results: blockResults(ins.blockType), outerUnreachable: unreachable, prevSpillBase, instrIdx: i});
     } else if (ins.op === 0x05) {
-      const top = blockStack[blockStack.length - 1];
-      top.inElse = true;
-      top.elseSet = new Set();
-      elseSites.set(top.idx, top.elseSet);
       const sf = stackFrames[stackFrames.length - 1];
       valStack.length = sf.baseDepth;
       unreachable = sf.outerUnreachable;
     } else if (ins.op === 0x0b) {
-      const closed = blockStack.pop();
-      if (closed.entryDepth > 0 && ((closed.sites?.size ?? 0) > 0 || (closed.elseSet?.size ?? 0) > 0)) {
-        unsafeBlockStack = true;
-      }
       const sf = stackFrames.pop();
+      const bsp = instrs[sf.instrIdx].spillTypes;
+      if (bsp) { for (const t of bsp) activeSpill[t]--; }
+      curSpillBase = sf.prevSpillBase;
       valStack.length = sf.baseDepth;
       for (const r of sf.results) valStack.push(r);
       unreachable = sf.outerUnreachable;
     } else {
       if (ins.siteId) {
-        for (const b of blockStack) {
-          if (b.inElse) b.elseSet.add(ins.siteId);
-          else b.sites.add(ins.siteId);
-        }
         const ft = allFuncTypes[ins.imm0];
-        const spillCount = unreachable ? 0 : Math.max(0, valStack.length - ft.params.length);
-        ins.spillTypes = unreachable ? [] : valStack.slice(0, spillCount);
-        // Count max spill & arg locals needed per type
+        const spillCount = unreachable ? 0 : Math.max(0, valStack.length - curSpillBase - ft.params.length);
+        ins.spillTypes = unreachable ? [] : valStack.slice(curSpillBase, curSpillBase + spillCount);
         let si32 = 0, si64 = 0, sf32 = 0, sf64 = 0;
         for (const t of ins.spillTypes) {
           if (t === VALTYPE_I32) si32++; else if (t === VALTYPE_I64) si64++;
           else if (t === VALTYPE_F32) sf32++; else sf64++;
         }
-        if (si32 > maxSpillI32) maxSpillI32 = si32;
-        if (si64 > maxSpillI64) maxSpillI64 = si64;
-        if (sf32 > maxSpillF32) maxSpillF32 = sf32;
-        if (sf64 > maxSpillF64) maxSpillF64 = sf64;
+        bumpMaxSpill(activeSpill[VALTYPE_I32] + si32, activeSpill[VALTYPE_I64] + si64,
+                     activeSpill[VALTYPE_F32] + sf32, activeSpill[VALTYPE_F64] + sf64);
 
         if (spillCount > 0) {
           let ai32 = 0, ai64 = 0, af32 = 0, af64 = 0;
@@ -513,15 +536,6 @@ function rewriteFunctionBody(
     out.push(0x0b);
   }
 
-  if (unsafeBlockStack) return buf.subarray(bodyStart, bodyEnd);
-  for (let i = 0; i < instrs.length; ++i) {
-    const ins = instrs[i];
-    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) && ins.blockType !== 0x40 &&
-        ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0)) {
-      return buf.subarray(bodyStart, bodyEnd);
-    }
-  }
-
   function emitSiteInSet(siteSet) {
     if (!siteSet || siteSet.size === 0) { emitI32Const(out, 0); return; }
     let first = true;
@@ -536,6 +550,28 @@ function rewriteFunctionBody(
 
   const ctrlStack = [];
   let topGuardOpen = false;
+  const emitSpillUsed = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
+
+  function spillBlockEntry(spills, wasOpen) {
+    if (!spills || spills.length === 0) return [];
+    const assign = [];
+    for (const t of spills) assign.push(spillPools[t][emitSpillUsed[t]++]);
+    if (wasOpen) {
+      for (let k = assign.length - 1; k >= 0; --k) emitLocalSet(out, assign[k]);
+    } else {
+      for (let k = assign.length - 1; k >= 0; --k) {
+        const t = spills[k];
+        const tmp = t === VALTYPE_I32 ? spLocal : retHolder(t);
+        emitLocalSet(out, tmp);
+        emitLocalGet(out, siteLocal);
+        out.push(0x45, 0x04, 0x40);
+        emitLocalGet(out, tmp);
+        emitLocalSet(out, assign[k]);
+        out.push(0x0b);
+      }
+    }
+    return assign;
+  }
 
   function openGuard() {
     const top = ctrlStack.length ? ctrlStack[ctrlStack.length - 1] : null;
@@ -583,7 +619,9 @@ function rewriteFunctionBody(
       ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0);
 
     if (ins.op === 0x04 && hasSitesHere) {
+      const wasOpen = ctrlStack.length ? ctrlStack[ctrlStack.length - 1].guardOpen : topGuardOpen;
       emitLocalSet(out, retI32);
+      const bsp = spillBlockEntry(ins.spillTypes, wasOpen);
       closeGuard();
       emitLocalGet(out, siteLocal);
       out.push(0x45);
@@ -593,14 +631,18 @@ function rewriteFunctionBody(
       emitSiteInSet(blockSites.get(i));
       out.push(0x0b);
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: 0x04, hasSites: true, guardOpen: false});
+      const rt = (ins.blockType === 0x7f || ins.blockType === 0x7e || ins.blockType === 0x7d || ins.blockType === 0x7c) ? ins.blockType : 0;
+      ctrlStack.push({op: 0x04, resultType: rt, hasSites: true, guardOpen: false, spillAssign: bsp});
       continue;
     }
 
     if ((ins.op === 0x02 || ins.op === 0x03) && hasSitesHere) {
+      const wasOpen = ctrlStack.length ? ctrlStack[ctrlStack.length - 1].guardOpen : topGuardOpen;
+      const bsp = spillBlockEntry(ins.spillTypes, wasOpen);
       closeGuard();
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: ins.op, hasSites: true, guardOpen: false});
+      const rt = (ins.blockType === 0x7f || ins.blockType === 0x7e || ins.blockType === 0x7d || ins.blockType === 0x7c) ? ins.blockType : 0;
+      ctrlStack.push({op: ins.op, resultType: rt, hasSites: true, guardOpen: false, spillAssign: bsp});
       continue;
     }
 
@@ -608,22 +650,49 @@ function rewriteFunctionBody(
       const inPureBlock = ctrlStack.some(b => !b.hasSites);
       if (!inPureBlock) openGuard();
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: ins.op, hasSites: false, guardOpen: false});
+      ctrlStack.push({op: ins.op, resultType: 0, hasSites: false, guardOpen: false, spillAssign: []});
       continue;
     }
 
     if (ins.op === 0x05) {
       const top = ctrlStack[ctrlStack.length - 1];
-      if (top.hasSites) closeGuard();
+      if (top.hasSites) {
+        if (top.resultType && top.guardOpen) {
+          emitLocalSet(out, retHolder(top.resultType));
+          closeGuard();
+          emitLocalGet(out, retHolder(top.resultType));
+        } else {
+          closeGuard();
+          if (top.resultType) emitConstZero(out, top.resultType);
+        }
+      }
       out.push(0x05);
       continue;
     }
 
     if (ins.op === 0x0b) {
       const top = ctrlStack[ctrlStack.length - 1];
-      if (top.hasSites) closeGuard();
+      if (top.hasSites) {
+        if (top.resultType && top.guardOpen) {
+          emitLocalSet(out, retHolder(top.resultType));
+          closeGuard();
+          emitLocalGet(out, retHolder(top.resultType));
+        } else {
+          closeGuard();
+          if (top.resultType) emitConstZero(out, top.resultType);
+        }
+      }
       out.push(0x0b);
       ctrlStack.pop();
+      if (top.spillAssign && top.spillAssign.length > 0) {
+        if (top.resultType) emitLocalSet(out, retHolder(top.resultType));
+        openGuard();
+        for (let k = 0; k < top.spillAssign.length; ++k) {
+          emitLocalGet(out, top.spillAssign[k]);
+          emitSpillUsed[savedLocalTypes[top.spillAssign[k]]]--;
+        }
+        if (top.resultType) emitLocalGet(out, retHolder(top.resultType));
+      }
       continue;
     }
 
@@ -637,7 +706,10 @@ function rewriteFunctionBody(
       // Assign specific local indices for each spilled value (in bottom-to-top stack order)
       const spillAssign = [];
       if (spills.length > 0) {
-        const used = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
+        const used = {
+          [VALTYPE_I32]: emitSpillUsed[VALTYPE_I32], [VALTYPE_I64]: emitSpillUsed[VALTYPE_I64],
+          [VALTYPE_F32]: emitSpillUsed[VALTYPE_F32], [VALTYPE_F64]: emitSpillUsed[VALTYPE_F64],
+        };
         for (const t of spills) spillAssign.push(spillPools[t][used[t]++]);
         // Pop call args first (top-to-bottom), then pop spilled values (top-to-bottom),
         // then push call args back (bottom-to-top) and execute the call with an empty outer stack!
@@ -711,9 +783,11 @@ function rewriteFunctionBody(
     for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
   }
 
-  if (topGuardOpen && funcType.results.length > 0) out.push(0x0f); // return fallthrough value inside guard
-  closeGuard();
-  for (const rt of funcType.results) emitConstZero(out, rt);
+  if (topGuardOpen) {
+    if (funcType.results.length > 0) out.push(0x0f); // return fallthrough value inside guard
+    closeGuard();
+    for (const rt of funcType.results) emitConstZero(out, rt);
+  }
   out.push(0x0b);
   return new Uint8Array(out);
 }

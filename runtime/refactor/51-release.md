@@ -120,7 +120,8 @@ PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发
 - **x86-64，Apple Silicon 上 arm64 slice 交给 Rosetta 下的 x86_64 slice，Intel 上直接运行**：Alpine x86-64 里的 busybox
   （目录根、rootfs pack 根、`--platform linux/amd64`），`uname -m` 是 `x86_64`；`vmia exec` 进一个带 `--name`
   的 x86-64 实例；在这台 Mac 上快照并恢复一个 x86-64 计数 shell；恢复别处做的两个快照并接着数下去。没装
-  Rosetta 时，x86-64 的运行必须以 125 结束并说怎样装（`softwareupdate --install-rosetta`），其余 x86-64 步骤
+  Rosetta 时，默认 `vmia run` 自动回退到 arm64 原生 `ir-jit` 输出 `x86_64`，显式 `--engine shadow` 则必须以
+  125 结束并说怎样装（`softwareupdate --install-rosetta`），其余依赖 Rosetta 的 x86-64 步骤
   SKIP。
 - **别处做的快照**（`vmia-macos-check.tar.gz`）：`tests/release/macos_fixtures.sh` 在 Linux 上做，release 工作流
   也做一份，作为工作流工件 `macos-check`。里面有 Alpine x86-64 minirootfs、它的 rootfs pack（同
@@ -333,6 +334,83 @@ play.wisp.me 的页面和它给出的 `install.sh`、`install.ps1`（`build_web.
   用 Cloudflare 的 API token，这个名字是新的，要所有者建。
 - Wisp 中继（`runtime/embed/wisp/cloudflare/deploy.sh`）和下载镜像的 Worker
   （`downloads/wrangler.jsonc`）不在其中，仍由所有者手动部署：它们不随版本变。
+
+#### wisp.me 首页（`website/`）
+
+2026-12-15 以前，wisp.me 的根 `/` 由下载镜像的 Worker（`vmia-downloads`）接管：它把请求转给 zone 的源站，
+源站上是一个与本仓库无关的旧演示（"Windows XP + Alpine Linux"，不在仓库里），Worker 只用 `HTMLRewriter`
+往它的工具栏里插一个 Downloads 按钮。现在根是项目的首页：顶层目录 `website/`（不在 `runtime/` 下：它不含
+运行时代码，`check_layout.sh` 不看它），英文 `/`、中文 `/zh/`，纯 HTML、CSS 和一个小脚本，不引用任何外部
+资源（`website/README.md`）。
+
+- **构建**：`website/build.py OUT --version TAG --summary FILE` 复制 `website/src/` 并填字段：徽章是 GitHub 上
+  最新的已发布版本（没有时写 "alpha"，链到 CHANGELOG.md）；性能一节的数字全部取自 perf-data 分支的
+  `summary.json`（Linux x86-64 的 CPU 用例的中位数范围、fork+exec、页的首次访问、WebAssembly 的 CPU 用例），
+  取不到时用仓库里的副本 `website/perf.json`（2026-12-14 那一轮，每台机器 1 轮）。
+- **服务**：Worker `vmia-home`（`website/worker.mjs`、`website/wrangler.jsonc`），文件是它的静态资源
+  （`ASSETS`，`html_handling: auto-trailing-slash`），Worker 先运行，给每个响应加内容安全策略
+  （`default-src 'none'`，只许本站的脚本、样式和图片）、`X-Frame-Options: DENY` 和 `no-cache`。它是 wisp.me 的
+  自定义域（custom domain），答 wisp.me 的每个路径（没有的页是它的 404）；`wisp.me/downloads`、
+  `wisp.me/downloads/*` 是镜像 Worker 的路由，路由先于自定义域匹配，所以仍归镜像。镜像的
+  `wrangler.jsonc` 去掉了 `wisp.me/` 这条路由和转发源站的代码。自定义域原属旧的演示 Worker
+  `vmia-xp-desktop`（已下线）；第一次部署时把它改指 `vmia-home`（Workers 自定义域的 API，DNS 记录不变）。
+- **部署**：`.github/workflows/website.yml`，只在 GitHub 托管的 `ubuntu-latest` 上，同一时间一个
+  （`concurrency: wisp-home`，不取消进行中的）：main 上改了 `website/**` 的每次 push（改字不等发版）；
+  `release.yml` 的 `website` 作业在 `publish-github` 之后调用它（徽章跟上新版本）；main 上的手动运行；每晚的性能矩阵（`perf.yml`）在 main 上成功跑完之后（`workflow_run`，数字跟上 perf-data 分支，不用提交）。
+  三种都检出 main 的 `website/`（稀疏检出，不持久化凭据），读最新版本和 `summary.json`，构建，
+  `npx wrangler@4 deploy`，再从 `https://wisp.me/` 和 `/zh/` 读回，与构建的逐字节（SHA-256）比较，最多约
+  两分钟。凭据：secret `CLOUDFLARE_API_TOKEN`（仓库或环境 `wisp.me`）；账户 ID 取 `R2_ACCOUNT_ID`
+  （变量或 secret 均可），都没有时由 wrangler 按 token 所属的唯一账户自行确定（2026-12-15 首次部署时
+  仓库只有 token，没有这个变量，部署在凭据检查一步就停了）。token 要有 wisp.me zone 的 Workers 路由权限和 Workers 脚本（含静态资源）的权限。
+- **所有者要先做一次的事**（仓库这边做不了，未运行过）：
+  1. 从含这次改动的 main 手动部署一次镜像的 Worker（`cd runtime/embed/web/cloudflare/downloads && npx
+     wrangler@4 deploy`），让它放开 `wisp.me/` 这条路由；否则 `vmia-home` 的部署会因为路由已属于另一个
+     Worker 而失败。
+  2. 决定旧的 XP 演示去哪里。部署之后它在 `/` 上看不到了（它的其他路径仍会到源站）。要保留它，就把它放到
+     别的主机名（例如一个子域）上；仓库里没有它，这里不替它决定，也不删它。
+  3. 确认 `CLOUDFLARE_API_TOKEN` 的权限够上面的部署；需要时建 GitHub 环境 `wisp.me`（第一次运行会
+     自动建一个没有保护规则的）。
+  4. 在 main 上手动运行一次 `website.yml`（或等下一次改 `website/` 的合并），看读回一步通过。
+- **检查**：A 的 `tests/website/test_home.py`（构建、两种语言的结构和链接、安装命令与 README 一致、路由与
+  镜像的不重叠），H 先跑 `tests/website/home.mjs`（Chromium，390 和 1280 像素，两种语言，没有控制台错误，
+  不向别的源请求任何东西）。
+- **三块对比**（2026-12-15）：
+  - **结构图**（`#inside`）：手写的内联 SVG，两种语言各一份；标签取自 AGENTS.md 的目录表和
+    54-native-wasm-guest.md（快速通道只在 `vmia.wasm` 里、只在 Node 里跑过、快照还不能在原生宿主恢复）。
+  - **迁移矩阵和迁移图**（`#migrate`）：`build.py` 从 `tests/migrate/MATRIX.json` 生成表（按 guest 架构分三张：
+    x86-64、AArch64、wasm32；快照保留 guest 的架构，跨组的格子不存在）和 SVG 图（CI：绿色实线；手动：灰色实线；
+    已知问题：琥珀色虚线；未做：不画）。`MATRIX.json` 属于测试，不属于网站：每个不是"未做"的格子列出证据
+    （文件、要包含的原文、工作流里的作业），check A 的 `tests/migrate/test_migration_matrix.py` 核对文件存在、
+    原文还在、作业存在且原文在那个作业的块里，"CI"格子必须点名一个工作流或 `check_build.sh`。所以测试改名、
+    移走或删掉时 A 失败，页面不会比测试说得多。`website.yml` 因此也检出 `tests/migrate/`，`MATRIX.json` 改了也部署。
+    "已知问题"的两个格子（macOS 上自己拍、自己恢复）指向 90-known-defects.md 里 GitHub 托管 macOS runner 上
+    `vmia snapshot` 偶尔冻结超时的记录。
+  - **五种方式的性能**（`#speed`）：同一份源码的原生构建、vmia 跑未改的 Linux 程序、vmia 的 wasm32 通道
+    （浏览器）、普通 WebAssembly（WASI，Wasmtime）、vmia 在浏览器里模拟 x86-64，按相对原生的耗时画对数横条。
+    数字只来自 `summary.json` 的 `five_ways`：`{"workload", "machine", "date", "ways": {"native",
+    "vmia-elf", "vmia-wasm32", "wasmtime", "vmia-x86-wasm"}}`，每个值是比值或 null；没有这个对象时用仓库里的
+    `website/five-ways.json`（除原生的 1.0 外全是 null），null 画成"测量中"。产生这些数的是另一个分支
+    （`claude/bench-five-ways`）的工作，进夜间矩阵之前页面上没有任何一个数。
+  - **用它的代价**（`#compare`）：vmia 与 Docker Desktop、WSL 2、VirtualBox、v86、WebVM（CheerpX）、
+    Emscripten/WASI、CRIU 比较六件事，每个不显而易见的格子有脚注，链接到该项目自己的文档（2026-12-15 读过）；
+    文档说不清的写"部分"或"文档未说明"，vmia 自己的代价（不是安全边界、macOS 早期、进程创建慢、浏览器网络
+    经中继）写在同一张表里。外链只许出现在这些脚注里，域名在 `test_home.py` 和 `home.mjs` 的 `SOURCES`。
+  - **以后 CI 能自动填的格子**：现在格子的状态是人按 CI 记录写进 `MATRIX.json` 的，测试只保证证据存在，
+    不保证最近一次通过。能自动化的是 CI 上已经在跑的那些：`across.py` 的六个方向（`windows-stage`、`windows`、
+    `migrate-return` 各打一行结果）、`macos_cross.sh` 的三步（`linux.snap`、`page.snap` 的恢复和 Mac 上自己拍
+    自己恢复，作业摘要里已有 PASS/FAIL）、`ci.yml` `arm64` 的 `tests/linux/aarch64.sh`、检查 V 的
+    `native_wasm_guest.mjs` 和 `run_aarch64.sh`。做法：每个作业把 `{from, to, result, run_id}` 写成工件，
+    main 和 nightly 上的一个作业把它们合进 perf-data 那样的数据分支，`build.py` 像读 `summary.json` 一样读它，
+    给格子加上"最近一次：通过/失败，日期，运行"；失败的格子不自动降级，而是让 A 之外的一个检查报出来，由人改
+    `MATRIX.json`。不能自动的：手动的格子（`tests/matrix/cross_os_migrate.sh`、`wasm_cross_migrate.mjs`，
+    要 Mac 加 QEMU；`suites.yml` 的 `macos` 作业要 `vars.VMIA_MACOS_RUNNER`，现在跳过）。
+  - **没做的方向**（矩阵里的"未做"）：Windows ↔ macOS；macOS Intel → 其他宿主；Linux AArch64、macOS
+    arm64 ↔ WebAssembly 上的 AArch64；iOS（只在模拟器里跑过，没有快照测试）；wasm32 通道 → 原生宿主（要原生
+    `vmia` 里有 WebAssembly 运行时，54-native-wasm-guest.md 第 4 节），以及它在浏览器里的恢复。
+- **没运行过**：`website.yml` 没有在 GitHub Actions 上运行过，只过了 YAML 解析和 actionlint 1.7.12（带
+  shellcheck）；`wrangler deploy` 对 `website/wrangler.jsonc` 没有运行过（静态资源加 `run_worker_first` 加
+  zone 路由这种组合、`auto-trailing-slash` 对 `/zh` 的重定向，都只照文档写，测试里是一个仿照的
+  `ASSETS`）；页面只在 headless Chromium 里看过，没有在真手机、Safari 或 Firefox 上看过。
 
 ## 5. npm 与版本
 
