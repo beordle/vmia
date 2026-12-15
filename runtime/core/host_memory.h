@@ -12,7 +12,10 @@
 //   macOS    an unlinked temporary file, as the worker's memfds are (host/darwin/darwin_file.c).
 //   Windows  a section of the paging file made with SEC_RESERVE, of a fixed capacity: its pages
 //            are committed as the object grows, through any view, and every view of every process
-//            sees them (host/win32/memory.h maps such a section as a guest's shared mapping).
+//            sees them (host/win32/memory.h maps such a section as a guest's shared mapping). A
+//            guest's mapping of it commits nothing: the guest's first access to a page the object
+//            does not hold faults, and the worker's exception handler asks core whether the file
+//            holds it now (kernel_tmpfs_touch, core/fs/tmpfs.h) or the access is SIGBUS.
 //   WebAssembly  a block of the module's memory, of a fixed capacity taken whole when the object
 //            is made: a wasm memory reserves nothing (host/nommu/host_memory.c).
 //
@@ -35,7 +38,9 @@
 uint64_t host_memory_capacity(uint64_t requested);
 // 1 where an object's whole capacity is memory taken when it is made (WebAssembly), so that a
 // caller asks for no more than it will use; 0 where capacity costs nothing until it is grown into
-// (Windows reserves it, POSIX hosts have no limit).
+// (Windows reserves it, POSIX hosts have no limit). A host with a finite capacity that answers 0
+// (Windows) sends a guest's fault on a page of a mapping that the object does not hold to
+// kernel_tmpfs_touch; one that answers 1 has no such fault, and a mapping holds all it reaches.
 int host_memory_capacity_committed(void);
 // A new object, holding nothing yet, of host_memory_capacity(capacity) bytes.
 int host_memory_create(uint64_t capacity, int64_t *handle);

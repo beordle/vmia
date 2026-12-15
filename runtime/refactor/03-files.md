@@ -628,8 +628,12 @@ tmpfs 让对象长到的地方，过了它所在的页对象什么也不持有�
 - 变大（`resize`、写到末尾之后）只清零旧末尾和新末尾之间**持有的**页（`zero_tail`：缩小时宿主没收回的部分，
   或 `MAP_SHARED` 写到文件末尾之后的字节）；对象不跟着长，除了宿主让对象白白变长的地方（`grows_free`，POSIX：
   `ftruncate` 不花内存，guest 的 `MAP_SHARED` 映射的就是对象本身，文件在映射之下变大、或映射被 `mremap` 拉长而
-  不再问 tmpfs 时，映射必须够得着大小以内的每个字节）和被映射过的文件（`node->mapped`：Windows 和 WebAssembly
-  上新长出的页随即持有）。
+  不再问 tmpfs 时，映射必须够得着大小以内的每个字节）和被映射过的文件（`node->mapped`：WebAssembly 上新长出的页
+  随即持有；Windows 上只让对象的容量够到新大小，页在碰到时才持有，见下）。
+- 映射（`memory_object_locked`，`mmap`、System V `shmat`、快照恢复的映射都走它）：POSIX 上对象够到文件大小；
+  Windows 上共享映射只让 section 的容量够到映射和文件（`held_on_touch`），**什么也不提交**；WebAssembly 没有缺页，
+  映射够得着的页（文件末尾之后的也算）这时全部标上，Windows 的私有映射也是（fork 按内容拷贝私有区域、快照把它们
+  当进程自己的页读，都要求页已提交）。
 - 快照保存（`put_node`）只扫描持有的页找非零页，格式不变（大小照旧单独记录，其余是空洞）：1 TiB 只写了一页的
   文件，保存的是那一页，花的时间也是那一页的（Linux 也是：以前对象持有整个大小，要逐页扫描整个文件，
   2 GiB 的空文件约 1.8 s）。
@@ -651,12 +655,48 @@ memfd，末尾前 1 MiB 写一个字节；`st_blocks` 是宿主说的提交页�
 原生一样通过，CI 的 Windows 机器（`tests/windows/native_smoke.py`）会跑它们。用 1 GiB 而不是 1 TiB：section 的
 容量要盖过写的偏移，分页文件 section 很可能按容量预先分配原型页表项（1 TiB 的约 2 GiB 换页池），没有验证。
 
-没做的、没跑的：Windows 只编译过，这里没有运行（没有 wine）；`VirtualQuery` 看得到别的视图、别的进程提交的页，
-是按文档说的，没在 Windows 上验证。
-macOS 只编译过（规则和 Linux 相同，`SEEK_DATA` 在 APFS 上有，粒度可能不是页）。Windows 和 WebAssembly 上被
-映射的文件，映射够得着的页在 `mmap` 时就全部提交或标上（`memory_object_locked`）：Windows worker 的异常处理
-不在 guest 碰到没提交的页时提交它，所以被映射的稀疏文件在那里仍花它的整个大小（1 TiB 的会 `ENOSPC`）。
-WebAssembly 的对象容量就是内存，写到 1 TiB 处要 1 TiB 的容量，仍是 `ENOSPC`（可以接受：wasm 的内存不能只预留）。
+**Windows：碰到时才提交。** guest 共享映射 tmpfs 文件（`MAP_SHARED`、`shmat`、快照恢复的映射）得到 section 到
+其容量为止的视图，文件没持有的页在视图里只是预留的：`host/win32/memory.c` 的 `set_protection` 遇到视图里只预留的页就
+跳过（提交它就是让文件持有它，这是 core 的决定，不是 `mmap`/`mprotect` 的），所以 `mmap` 一个 1 GiB 的稀疏
+memfd 什么也不提交。guest 第一次访问这样的页时出访问违例，worker 的向量异常处理（`shadow_x86_64.c` 的
+`touch_page`，`shadow_aarch64.c` 同样）在 `VirtualQuery` 说它是 `MEM_MAPPED` 且 `MEM_RESERVE` 时调
+`windows_memory_touch`，后者问 core 的 `kernel_tmpfs_touch`（`core/fs/tmpfs.c`）：
+
+- core 按地址找到区域（`GuestRegion`），按它映射的对象的身份（`GuestRegion.object`：挂载的设备号、inode）在实例的
+  tmpfs 里找到文件；不是 tmpfs 文件的共享映射，或区域不允许这种访问（写要 `PROT_WRITE`，取指要 `PROT_EXEC`），就不是
+  它的事，照常 `SIGSEGV`。
+- 页在文件末尾（向上取整到页）或之后、或在对象容量之外：`SIGBUS`（`BUS_ADRERR`，同 Linux）。否则像写一样经
+  `hold` 持有那一页：挂载记上它（`charged`、`size=` 限额），满了是 `ENOSPC`，也是 `SIGBUS`，同 Linux 的 tmpfs。
+  提交经 tmpfs 自己的视图（`host_memory_grow`），是 section 的，各视图、各进程都看得到；然后宿主给 guest 视图里
+  这一页区域的保护，指令重新执行。`VirtualProtect` 不成（这个视图看不到那次提交：它映射
+  的对象已经被文件换掉）时在自己的视图上 `VirtualAlloc(MEM_COMMIT)`。
+- 和 Linux 的不同：读也提交那一页（Linux 读一个空洞映射的是零页，`st_blocks` 不变，写时才分配）。私有映射仍在
+  `mmap` 时提交它够得着的页（Linux 读空洞是零页、写是匿名页，都不动文件）。
+- 锁：处理程序在出错的线程上运行。它拿进程 `mm` 的读锁，除非这个线程已经拿着（系统调用的 `KERNEL_HELD_MEMORY`，
+  或引擎翻译代码时经 `lock_memory` 拿的，`engine_holds_memory` 记着），再拿 tmpfs 的锁。tmpfs 拿着自己的锁时
+  从不碰 guest 内存（`kernel_ashmem_ioctl` 在拿锁前、放锁后拷贝），经视图只碰持有的页（`read_bytes`、`zero_held`、
+  `new_object` 先问 `run_at`），所以这里的缺页只来自 guest 代码、系统调用在锁外对 guest 内存的拷贝、引擎读要翻译
+  的代码，不会遇到本线程拿着的 tmpfs 锁。
+- 文件在映射之下变大（`ftruncate`）：`resize` 让容量够到新大小（被映射的 memfd 换不了对象时照旧 `EBUSY`），
+  新大小以下的页碰到时持有。`mremap` 在 Windows 上不能让共享映射变大（`host/win32/memory.h`），缩小照常。
+
+验证：`tests/linux/smoke.c` 的 `memfd-sparse-map-blocks`（1 GiB memfd 整个 `MAP_SHARED` 映射，经映射写一个字节，
+`st_blocks` 为 8、`SEEK_DATA` 找到那一页：`mmap` 没提交别的）、`memfd-sparse-map-read`（没写的页经映射读为零，
+`pread` 读到映射写的字节）、`memfd-sparse-map-sigbus`（文件末尾之后的页是 `SIGBUS`、`BUS_ADRERR`、地址对）、
+`memfd-sparse-map-grow`（映射着 `ftruncate` 变大，碰新长出的页）；原生 Linux 和 Linux worker 上通过（那里映射的
+是 memfd 本身，走的是宿主内核的缺页），CI 的 Windows 机器（`tests/windows/native_smoke.py`）会跑它们。
+
+没做的、没跑的：Windows 只编译过，这里没有运行（没有 wine），上面的缺页路径一次也没在 Windows 上跑过；
+`VirtualQuery` 看得到别的视图、别的进程提交的页，一个视图里预留的页被别处提交后这个视图直接可用，是按文档说的，
+没在 Windows 上验证。由此而来的已知缺口：一页在这个视图映射之后被别的视图（`write()`、别的进程）提交，这个视图
+里它带的是视图映射时的保护（section 允许的最多的），不是区域的：只读映射一个可写的 memfd 时，那样的页 guest 写得
+进去（Linux 是 `SIGSEGV`）；同一粒度里映射起点之前的页同理。系统调用在 guest 代码之外碰到文件末尾之后的页
+（比如 `read()` 进这样的映射）不能给 `SIGBUS`，worker 会结束（Linux 返回 `EFAULT`）；以前这些页在 `mmap` 时就
+提交了，不会出错。非 guest 线程（宿主自己的线程）碰到这样的页不经这条路径。Windows ARM64 的处理程序只编译过。
+Windows 上私有映射一个稀疏文件仍在 `mmap` 时提交它够得着的页（见上）。
+macOS 只编译过（规则和 Linux 相同，`SEEK_DATA` 在 APFS 上有，粒度可能不是页）。
+WebAssembly 上被映射的文件，映射够得着的页在 `mmap` 时就全部标上（`memory_object_locked`），对象容量就是内存，
+写到 1 TiB 处要 1 TiB 的容量，仍是 `ENOSPC`（可以接受：wasm 没有 MMU，内存不能只预留）。
 POSIX 上映射写进空洞的页不计入挂载的 `size=`（见上）。
 
 **`mmap(MAP_SHARED)`。** `KernelFileOps.memory_object` 给出对象在本进程的句柄：Linux worker 直接 `mmap` 这个 memfd，

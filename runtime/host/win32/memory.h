@@ -26,6 +26,10 @@
 //   memory, or a private MAP_FIXED into a granule that keeps pages of a shared mapping.
 // - Pages past the end of the file have no view (the section ends with the file): touching them
 //   is SIGSEGV where Linux sends SIGBUS, and a file that grows later does not grow the view.
+// - A shared mapping of a tmpfs file's section (core/host_memory.h) is a view as far as its
+//   capacity, whose pages the section only reserves until the file holds them: they keep no protection meanwhile
+//   (set_protection leaves them), and the guest's first access to one faults to
+//   windows_memory_touch, which core answers (held, or SIGBUS past the end of the file).
 // - munmap of part of a view takes the guest's pages out of it: they lose all access, and the
 //   granules left without guest pages are given back, which splits the view (on placeholders,
 //   VirtualAlloc2 and MapViewOfFile3, the address space stays reserved meanwhile; without them,
@@ -148,6 +152,18 @@ void windows_allocations_keep(const GuestMemory *memory, WindowsAllocation **all
 // The host reservation (VirtualAlloc's allocation) that holds `address`, as {base, size}, in guest
 // addresses. Returns 0 when the address is free.
 int windows_reservation_of(const GuestMemory *memory, uint64_t address, uint64_t reservation[2]);
+
+// A guest's access `access` (GUEST_READ, GUEST_WRITE or GUEST_EXEC) faulted at host address
+// `address` of `memory`. Where it is a page of a shared mapping of a tmpfs file that the file's
+// section only reserves (core/host_memory.h), core decides (kernel_tmpfs_touch): 1, the file
+// holds the page now and it has the mapping's access, the access goes again; -1, the access is SIGBUS
+// (past the end of the file, the mount full). 0 for any other fault. The caller holds the address
+// space (the read side of the process's `mm`), and no tmpfs lock.
+// Whether host address `address` is a page of a view that its section only reserves: what a fault
+// asks first, before it takes any lock for windows_memory_touch.
+int windows_view_reserved(uintptr_t address);
+struct Instance;
+int windows_memory_touch(struct Instance *instance, const GuestMemory *memory, uintptr_t address, unsigned access);
 
 // Commits [start, start + size) with `protection` (PAGE_*) and sets that protection on pages
 // already committed, across as many reservations as the range spans. 0 or a negative Linux errno.

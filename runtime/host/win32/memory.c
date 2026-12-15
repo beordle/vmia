@@ -2,6 +2,7 @@
 #include "window_memory.h"
 #include "host/win32/errno_map.h"
 #include "core/mm/mm.h"
+#include "core/fs/tmpfs.h"
 #include "../../abi/guest_abi.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -329,7 +330,10 @@ static int renew(const GuestWindow *window, uint64_t start, uint64_t end, DWORD 
 
 // Sets `protection` on the reserved or mapped range [start, end), committing what is not
 // committed yet; uncommitted pages only read as zero, as fresh pages do. With `lazy`, pages that
-// stay without access are left uncommitted.
+// stay without access are left uncommitted. A view's page that its section only reserves (a memory
+// object's, host/win32/host_memory.c) stays so: committing it would make the file hold it, which is
+// core's to decide when the guest touches it (windows_memory_touch, kernel_tmpfs_touch), and it gets
+// its protection then.
 static int set_protection(const GuestWindow *window, uint64_t start, uint64_t end, DWORD protection, int lazy) {
     MEMORY_BASIC_INFORMATION run;
     for (uint64_t at = start, to; at < end; at = to) {
@@ -337,6 +341,7 @@ static int set_protection(const GuestWindow *window, uint64_t start, uint64_t en
         void *address = at_host(window, at);
         DWORD previous;
         if (run.State == MEM_FREE) return -LINUX_ENOMEM;
+        if (run.State == MEM_RESERVE && run.Type == MEM_MAPPED) continue;
         if (run.State == MEM_RESERVE) {
             if (lazy && protection == PAGE_NOACCESS) continue;
             if (VirtualAlloc(address, (size_t)(to - at), MEM_COMMIT, protection) != address) return -LINUX_ENOMEM;
@@ -874,6 +879,33 @@ static int map_view(const MmSpace *space, uint64_t start, uint64_t size, unsigne
     view->next = *allocations;
     *allocations = view;
     return 0;
+}
+
+// A guest's access faulted at host address `address`: where it is a page of a view that the
+// view's section only reserves (a memory object's: a tmpfs file's, host/win32/host_memory.c), core
+// decides (kernel_tmpfs_touch) whether the file holds it from now on. The commit is the section's,
+// which every view of it in every process sees; this view's page then gets the access the guest's
+// mapping has.
+int windows_view_reserved(uintptr_t address) {
+    MEMORY_BASIC_INFORMATION page;
+    return VirtualQuery((void *)address, &page, sizeof(page)) && page.Type == MEM_MAPPED && page.State == MEM_RESERVE;
+}
+
+int windows_memory_touch(struct Instance *instance, const GuestMemory *memory, uintptr_t address, unsigned access) {
+    const GuestWindow *window = memory->window;
+    if ((window && !guest_window_holds(window, address)) || !windows_view_reserved(address)) return 0;
+    uint64_t guest = window ? guest_window_guest(window, address) : address;
+    int held = kernel_tmpfs_touch(instance, memory, guest, access);
+    if (held <= 0) return held < 0 ? -1 : 0;
+    size_t index = 0;
+    if (!guest_memory_region_near(memory, guest, &index)) return -1;
+    const GuestRegion *region = guest_region_at(memory, index);
+    DWORD protection = host_protection(region->permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC)), previous;
+    void *host = (void *)(address & ~(uintptr_t)(host_page() - 1));
+    if (VirtualProtect(host, (SIZE_T)host_page(), protection, &previous)) return 1;
+    // This view does not see the commit (it maps an object the file has since left for a bigger
+    // one): its own page, committed in its own section.
+    return VirtualAlloc(host, (SIZE_T)host_page(), MEM_COMMIT, protection) == host ? 1 : -1;
 }
 
 // Only private read-only guest pages qualify. Protection changes that
