@@ -429,14 +429,14 @@ function rewriteFunctionBody(
       unreachable = sf.outerUnreachable;
     } else {
       if (ins.siteId) {
-        if (unreachable) {
-          // Unreachable calls can never execute or suspend; do not instrument them or break polymorphic stack!
+        if (unreachable || blockStack.some(b => b.inCatch)) {
+          // Calls inside unreachable code or C++ catch/catch_all cleanup handlers are not
+          // rewindable sites; leave them uninstrumented without aborting the enclosing try body!
           ins.siteId = 0;
-          ins.unreachable = true;
+          if (unreachable) ins.unreachable = true;
         } else {
         for (const b of blockStack) {
-          if (b.inCatch) unsafeBlockStack = true;
-          else if (b.inElse) b.elseSet.add(ins.siteId);
+          if (b.inElse) b.elseSet.add(ins.siteId);
           else b.sites.add(ins.siteId);
         }
         const isIndirect = ins.op === 0x11;

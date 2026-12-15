@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <stddef.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
 #include <errno.h>
@@ -997,12 +998,49 @@ int __set_thread_area(void *p) {
     return 0;
 }
 
+__attribute__((export_name("__vmia_get_tp")))
+uint32_t __vmia_get_tp(void) {
+    return (uint32_t)__vmia_tp;
+}
+
+__attribute__((export_name("__vmia_set_tp")))
+void __vmia_set_tp(uint32_t tp) {
+    __vmia_tp = (uintptr_t)tp;
+}
+
+__attribute__((export_name("__vmia_thread_entry")))
+void __vmia_thread_entry(uint32_t fn_ptr, uint32_t arg_ptr, uint32_t newtls) {
+    __vmia_tp = (uintptr_t)newtls;
+    int (*fn)(void *) = (int (*)(void *))(uintptr_t)fn_ptr;
+    int rc = fn ? fn((void *)(uintptr_t)arg_ptr) : 0;
+    __vmia_musl_syscall(93 /* NR_EXIT */, rc, 0, 0, 0, 0, 0);
+}
+
 int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...) {
-    (void)stack;
-    /* Reject thread-sharing clone flags (CLONE_THREAD, or CLONE_VM without CLONE_VFORK)
-     * so pthread_create() fails cleanly with -ENOSYS instead of deadlocking in pthread_join(). */
-    if ((flags & 0x00010000 /* CLONE_THREAD */) ||
-        ((flags & 0x00000100 /* CLONE_VM */) && !(flags & 0x00004000 /* CLONE_VFORK */))) {
+    if (flags & 0x00010000 /* CLONE_THREAD */) {
+        va_list ap;
+        va_start(ap, arg);
+        int *ptid = va_arg(ap, int *);
+        void *newtls = va_arg(ap, void *);
+        int *ctid = va_arg(ap, int *);
+        va_end(ap);
+        long mbuf = __vmia_musl_syscall(VNR_MMAP, 0, 65536, 3 /* PROT_READ|PROT_WRITE */,
+                                        0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+        if (mbuf < 0 && mbuf > -4096) return (int)mbuf;
+        uint32_t *hdr = (uint32_t *)(uintptr_t)mbuf;
+        hdr[0] = 0; hdr[1] = 0; hdr[2] = 0; hdr[3] = 0; hdr[4] = 0;
+        hdr[5] = (flags & 0x00200000 /* CLONE_CHILD_CLEARTID */) ? (uint32_t)(uintptr_t)ctid : 0;
+        uintptr_t stack_top = ((uintptr_t)stack) & ~(uintptr_t)15;
+        long tid = __vmia_musl_syscall(220 /* NR_CLONE */, (long)flags, (long)stack_top,
+                                       (long)(uintptr_t)func, (long)(uintptr_t)arg,
+                                       mbuf, (long)(uintptr_t)newtls);
+        if (tid > 0) {
+            if ((flags & 0x00100000 /* CLONE_PARENT_SETTID */) && ptid) *ptid = (int)tid;
+            if ((flags & 0x01000000 /* CLONE_CHILD_SETTID */) && ctid) *ctid = (int)tid;
+        }
+        return (int)tid;
+    }
+    if ((flags & 0x00000100 /* CLONE_VM */) && !(flags & 0x00004000 /* CLONE_VFORK */)) {
         return -ENOSYS;
     }
     long pid = __vmia_musl_syscall(220 /* NR_CLONE */, flags & 0xff, 0, 0, 0, 0, 0);

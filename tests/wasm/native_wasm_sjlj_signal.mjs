@@ -1013,9 +1013,11 @@ int main(int argc, char **argv) {
         snprintf(fbuf, sizeof(fbuf), "%" PRIdPTR, v);
         if (strcmp(fbuf, "123456") != 0) return 4;
         pthread_t th;
-        int rc = pthread_create(&th, NULL, dummy_thr, NULL);
-        if (rc != ENOSYS && rc != EAGAIN) return 5;
-        printf("CTORS_HDR_OK:%d,%d,%s,%d\\n", g_ctor_ran, __BITS_PER_LONG, fbuf, rc != 0 ? 1 : 0);
+        int rc = pthread_create(&th, NULL, dummy_thr, (void *)(uintptr_t)0x55);
+        if (rc != 0) return 5;
+        void *rv = NULL;
+        if (pthread_join(th, &rv) != 0 || (uintptr_t)rv != 0x55) return 6;
+        printf("CTORS_HDR_OK:%d,%d,%s,1\\n", g_ctor_ran, __BITS_PER_LONG, fbuf);
         return 0;
     }
 

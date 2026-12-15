@@ -506,7 +506,7 @@ if [ "$IS_DYNAMIC" = 1 ]; then
     exit $?
 fi
 # shellcheck disable=SC2086
-"$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
+"$ZIG" wasm-ld --no-entry --export=_start --export=__stack_pointer --export=__vmia_thread_entry --export=__vmia_get_tp --export=__vmia_set_tp --export-table --growable-table \\
     --global-base=65536 --table-base=16 -z stack-size=262144 \\
     $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
@@ -628,7 +628,7 @@ if [ "$IS_DYNAMIC" = 1 ]; then
     exit $?
 fi
 # shellcheck disable=SC2086
-"$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
+"$ZIG" wasm-ld --no-entry --export=_start --export=__stack_pointer --export=__vmia_thread_entry --export=__vmia_get_tp --export=__vmia_set_tp --export-table --growable-table \\
     --global-base=65536 --table-base=16 -z stack-size=262144 \\
     $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
     "$SYSROOT/usr/lib/eh_tags_static.o" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
