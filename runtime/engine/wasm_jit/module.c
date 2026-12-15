@@ -431,6 +431,35 @@ int wasm_jit_module_parse(WasmJitModule *mod, const uint8_t *bytes, size_t len) 
     }
 
     if (mod->func_count > 0 && !mod->funcs) goto fail;
+    if (mod->has_memory && mod->has_mem_max && mod->mem_min_pages > mod->mem_max_pages) goto fail;
+    if (mod->has_table && mod->table_min > 131072u) goto fail;
+    uint32_t total_funcs = mod->import_func_count + mod->func_count;
+    if (mod->start_func >= 0) {
+        uint32_t sf = (uint32_t)mod->start_func;
+        if (sf >= total_funcs) goto fail;
+        uint32_t stidx = UINT32_MAX;
+        if (sf < mod->import_func_count) {
+            uint32_t fi = 0;
+            for (uint32_t i = 0; i < mod->import_count; ++i) {
+                if (mod->imports[i].kind == 0) {
+                    if (fi == sf) {
+                        stidx = mod->imports[i].type_idx;
+                        break;
+                    }
+                    ++fi;
+                }
+            }
+        } else {
+            stidx = mod->func_type_indices[sf - mod->import_func_count];
+        }
+        if (stidx >= mod->type_count || mod->types[stidx].param_count != 0 || mod->types[stidx].result_count != 0)
+            goto fail;
+    }
+    for (uint32_t i = 0; i < mod->elem_count; ++i) {
+        for (uint32_t j = 0; j < mod->elems[i].count; ++j) {
+            if (mod->elems[i].func_indices[j] >= total_funcs) goto fail;
+        }
+    }
     return 0;
 
 fail:

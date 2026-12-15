@@ -798,7 +798,12 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 a64_mov_imm64(b, 9, (uint64_t)(-delta_slots) * 8u);
                 a64_sub_reg(b, 1, R_VSP, R_VSP, 9);
             }
-            fc.depth = (uint32_t)((int64_t)fc.depth + delta_slots);
+            int64_t next_depth = (int64_t)fc.depth + delta_slots;
+            if (next_depth < 0 || next_depth > 512) {
+                fc.err = 1;
+                break;
+            }
+            fc.depth = (uint32_t)next_depth;
             emit_reload_mem(&fc);
             break;
         }

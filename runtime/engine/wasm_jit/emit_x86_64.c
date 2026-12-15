@@ -588,6 +588,7 @@ static int xcompile_function(const WasmJitModule *mod, uint32_t def_idx, X64Buf 
             xfx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, x64_jcc_placeholder(b, X64_NE), &fc.err);
             int32_t ds = (int32_t)nr - (int32_t)np;
             if (ds != 0) x64_lea_disp(b, WX_VSP, WX_VSP, ds * 8);
+            if ((int64_t)fc.depth + ds < 0 || (int64_t)fc.depth + ds > 512) { fc.err = 1; break; }
             fc.depth = (uint32_t)((int32_t)fc.depth + ds);
             xemit_reload_mem(&fc);
             break;
