@@ -3105,10 +3105,29 @@ int kernel_ptable_consume_darwin_extension(KernelProcessTable *table, int32_t pi
             if (ext->target_pid && (ext->target_pid != process->id ||
                                     (ext->target_version && ext->target_version != ver)))
                 continue;
-            memset(ext->token, 0, sizeof(ext->token));
-            ext->owner_pid = process->id;
-            ext->owner_version = ver;
-            ext->handle = handle;
+            // XNU sandbox extension tokens are reusable across multiple consume calls;
+            // keep the template token intact and allocate a consumer slot if already active.
+            KernelDarwinFileExtension *target = ext;
+            if (ext->handle) {
+                unsigned slot = records->darwin_file_extension_next % KERNEL_DARWIN_FILE_EXTENSIONS;
+                for (unsigned j = 0; j < KERNEL_DARWIN_FILE_EXTENSIONS; ++j) {
+                    unsigned idx = (slot + j) % KERNEL_DARWIN_FILE_EXTENSIONS;
+                    if (!records->darwin_file_extensions[idx].token[0] &&
+                        !records->darwin_file_extensions[idx].handle) {
+                        slot = idx;
+                        break;
+                    }
+                }
+                records->darwin_file_extension_next = (slot + 1) % KERNEL_DARWIN_FILE_EXTENSIONS;
+                target = &records->darwin_file_extensions[slot];
+                if (target != ext) {
+                    *target = *ext;
+                    memset(target->token, 0, sizeof(target->token));
+                }
+            }
+            target->owner_pid = process->id;
+            target->owner_version = ver;
+            target->handle = handle;
             result = 0;
             break;
         }
@@ -3128,7 +3147,13 @@ int kernel_ptable_release_darwin_extension(KernelProcessTable *table, int32_t pi
         for (unsigned i = 0; i < KERNEL_DARWIN_FILE_EXTENSIONS; ++i) {
             KernelDarwinFileExtension *ext = &records->darwin_file_extensions[i];
             if (ext->handle == handle && ext->owner_pid == process->id && ext->owner_version == ver) {
-                memset(ext, 0, sizeof(*ext));
+                if (ext->token[0]) {
+                    ext->owner_pid = 0;
+                    ext->owner_version = 0;
+                    ext->handle = 0;
+                } else {
+                    memset(ext, 0, sizeof(*ext));
+                }
                 result = 0;
                 break;
             }

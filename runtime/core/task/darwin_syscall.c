@@ -1585,6 +1585,8 @@ static int darwin_getattrlist(KernelTask *task, const DarwinHost *darwin,
         REPORT_FULLSIZE = 4,
         PACK_INVAL_ATTRS = 8,
         ATTR_CMN_EXTENDED = 0x20,
+        RETURN_REALDEV = 0x200,
+        NOFOLLOW_ANY = 0x800,
     };
     DarwinAttrList request;
     if (guest_copy_in(memory, args[1], &request, sizeof(request))) return -LINUX_EFAULT;
@@ -1592,7 +1594,8 @@ static int darwin_getattrlist(KernelTask *task, const DarwinHost *darwin,
     int error = darwin_select_attributes(&request, args[4]);
     if (error) return error;
     const uint32_t cmn = request.common, vol = request.volume, dir = request.directory;
-    if (args[4] & ~(uint64_t)(NOFOLLOW | REPORT_FULLSIZE | PACK_INVAL_ATTRS | ATTR_CMN_EXTENDED))
+    if (args[4] & ~(uint64_t)(NOFOLLOW | REPORT_FULLSIZE | PACK_INVAL_ATTRS |
+                              ATTR_CMN_EXTENDED | RETURN_REALDEV | NOFOLLOW_ANY))
         return -LINUX_EOPNOTSUPP;
     if (args[3] < sizeof(uint32_t)) return -LINUX_ERANGE;
     char pathname[KERNEL_PATH_MAX];
@@ -1976,11 +1979,13 @@ static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memor
 
 static int darwin_fgetattrlist(KernelTask *task, const DarwinHost *darwin, const GuestMemory *memory,
                               const uint64_t args[8]) {
-    enum { BITMAP_COUNT = 5, NOFOLLOW = 1, REPORT_FULLSIZE = 4, PACK_INVAL_ATTRS = 8 };
+    enum { BITMAP_COUNT = 5, NOFOLLOW = 1, REPORT_FULLSIZE = 4, PACK_INVAL_ATTRS = 8,
+           RETURN_REALDEV = 0x200, NOFOLLOW_ANY = 0x800 };
     DarwinAttrList request;
     if (guest_copy_in(memory, args[1], &request, sizeof(request))) return -LINUX_EFAULT;
     if (request.count != BITMAP_COUNT || request.reserved) return -LINUX_EINVAL;
-    if (args[4] & ~(uint64_t)(NOFOLLOW | REPORT_FULLSIZE | PACK_INVAL_ATTRS | DARWIN_FSOPT_ATTR_CMN_EXTENDED))
+    if (args[4] & ~(uint64_t)(NOFOLLOW | REPORT_FULLSIZE | PACK_INVAL_ATTRS |
+                              DARWIN_FSOPT_ATTR_CMN_EXTENDED | RETURN_REALDEV | NOFOLLOW_ANY))
         return -LINUX_EOPNOTSUPP;
     if (args[3] < sizeof(uint32_t)) return -LINUX_ERANGE;
     GuestFileDescription *file = guest_fd_acquire((task->process->files ? task->process->files->table : NULL), (int)args[0]);
@@ -13549,10 +13554,39 @@ static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
             if (error) return error;
             KernelPath resolved;
             error = kernel_path_resolve(task->process->files, KERNEL_AT_FDCWD, path, KERNEL_PATH_FOLLOW, &resolved);
-            if (error) return error;
-            error = kernel_path_guest_name(&resolved, argument, sizeof(argument));
-            if (!error) mount_path = kernel_mount_relative_path(resolved.mount, argument);
-            kernel_path_release(&resolved);
+            if (!error) {
+                error = kernel_path_guest_name(&resolved, argument, sizeof(argument));
+                if (!error) mount_path = kernel_mount_relative_path(resolved.mount, argument);
+                kernel_path_release(&resolved);
+            } else if (error == -LINUX_ENOENT) {
+                // Allow sandbox_check on a not-yet-created leaf by resolving its parent directory.
+                const char *slash = strrchr(path, '/');
+                if (slash && slash[1]) {
+                    char parent[DARWIN_PATH_MAX];
+                    size_t plen = (slash == path) ? 1 : (size_t)(slash - path);
+                    if (plen < sizeof(parent)) {
+                        memcpy(parent, path, plen);
+                        parent[plen] = 0;
+                        if (!kernel_path_resolve(task->process->files, KERNEL_AT_FDCWD, parent,
+                                                 KERNEL_PATH_FOLLOW, &resolved)) {
+                            char pcanon[DARWIN_PATH_MAX];
+                            if (!kernel_path_guest_name(&resolved, pcanon, sizeof(pcanon))) {
+                                size_t clen = strlen(pcanon);
+                                size_t llen = strlen(slash + 1);
+                                int need_slash = !(clen == 1 && pcanon[0] == '/');
+                                if (clen + (size_t)need_slash + llen < sizeof(argument)) {
+                                    memcpy(argument, pcanon, clen);
+                                    if (need_slash) argument[clen++] = '/';
+                                    memcpy(argument + clen, slash + 1, llen + 1);
+                                    mount_path = kernel_mount_relative_path(resolved.mount, argument);
+                                    error = 0;
+                                }
+                            }
+                            kernel_path_release(&resolved);
+                        }
+                    }
+                }
+            }
             if (error) return error;
         } else if (!operation) {
             if (!strncmp(operation_name, "iokit-", 6)) {
@@ -13593,6 +13627,49 @@ static int darwin_sandbox_check(KernelTask *task, uint64_t address) {
     return guest_copy_out(memory, request.decision, &decision, sizeof(decision));
 }
 
+static int darwin_sandbox_passthrough_access(KernelTask *task, uint64_t address) {
+    enum { PASSTHROUGH_OWNED = 0x100u };
+    const GuestMemory *memory = task->process->memory;
+    KernelFiles *files = task->process->files;
+    if (!files) return -LINUX_ENOSYS;
+    struct { int64_t fd; uint64_t mode; } req;
+    if (guest_copy_in(memory, address, &req, sizeof(req))) return -LINUX_EFAULT;
+    if (req.fd < 0 || req.fd > INT32_MAX) return -LINUX_EBADF;
+    const GuestFdResource *resource = guest_fd_get(files->table, (int)req.fd);
+    if (!resource || !resource->ops || !resource->ops->stat) return -LINUX_EBADF;
+    int require_owner = (req.mode & PASSTHROUGH_OWNED) != 0;
+    uint64_t posix_mode = 0;
+    int mode_err = darwin_translate_access_mode(task, req.mode & ~(uint64_t)PASSTHROUGH_OWNED, 1, &posix_mode);
+    if (mode_err) return mode_err;
+    KernelStat st = {0};
+    int err = resource->ops->stat(resource->metadata, &st);
+    if (err) return err;
+    if (posix_mode & 2u) {
+        char path[DARWIN_PATH_MAX];
+        if (!kernel_files_describe_file(files, resource, path, sizeof(path))) {
+            const char *rest = NULL;
+            const KernelMount *mount = kernel_files_find_mount(files, path, &rest);
+            if (mount && (mount->flags & KERNEL_MOUNT_READ_ONLY)) return -LINUX_EROFS;
+        }
+    }
+    const KernelCredentials *cred = kernel_task_cred(task);
+    if (require_owner && cred->euid != 0 && cred->euid != st.uid) return -LINUX_EACCES;
+    int is_dir = (st.mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR;
+    uint32_t rwx;
+    if (cred->euid == 0) {
+        rwx = 4u | 2u | ((is_dir || (st.mode & 0111u)) ? 1u : 0u);
+    } else {
+        uint32_t shift = (cred->euid == st.uid) ? 6u : ((cred->egid == st.gid) ? 3u : 0u);
+        rwx = (st.mode >> shift) & 7u;
+    }
+    if (((posix_mode & 4u) && !(rwx & 4u)) ||
+        ((posix_mode & 2u) && !(rwx & 2u)) ||
+        ((posix_mode & 1u) && !(rwx & 1u))) {
+        return -LINUX_EACCES;
+    }
+    return 0;
+}
+
 static int darwin_mac_syscall(KernelTask *task, const DarwinHost *darwin,
                               const uint64_t args[8]) {
     enum { RESPONSIBILITY_GET = 180 };
@@ -13617,6 +13694,7 @@ static int darwin_mac_syscall(KernelTask *task, const DarwinHost *darwin,
         }
         case DARWIN_SANDBOX_EXTENSION_ISSUE: case DARWIN_SANDBOX_EXTENSION_CONSUME:
         case DARWIN_SANDBOX_EXTENSION_RELEASE: return darwin_container_extension(task, darwin, args[1], args[2]);
+        case DARWIN_SANDBOX_PASSTHROUGH_ACCESS: return darwin_sandbox_passthrough_access(task, args[2]);
         case DARWIN_SANDBOX_REGISTER_APP_CONTAINER: return darwin_register_app_container(task, args[2]);
         case DARWIN_SANDBOX_SET_STORAGE_LABEL: return darwin_rootless_storage(task, args[2]);
         default: return -LINUX_ENOSYS;
