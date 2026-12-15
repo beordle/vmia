@@ -3,6 +3,7 @@
 
 #include "core/fs/mount_space.h"
 #include "core/instance/process_table.h"
+#include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
 #include "core/linux_errno.h"
 #include "core/event/park.h"
@@ -2900,7 +2901,8 @@ int kernel_ptable_register_darwin_container(KernelProcessTable *table, int32_t p
     lock(table);
     const KernelPidRecord *process = live_process(records, pid);
     int result = -LINUX_EPERM;
-    if (process && !process->exiting && process->darwin_platform_binary && process->cred.euid == owner) {
+    if (process && !process->exiting && process->darwin_platform_binary &&
+        (process->cred.euid == owner || process->cred.euid == 0)) {
         uint32_t count = atomic_load_explicit(&records->darwin_container_count, memory_order_relaxed);
         for (uint32_t i = 0; i < count; ++i) {
             const KernelDarwinContainer *old = &records->darwin_containers[i];
@@ -2923,12 +2925,17 @@ done:
 static int container_allowed(const KernelPidTable *records, const KernelPidRecord *process,
                              const KernelDarwinContainer *entry, uint32_t uid) {
     if (!process || process->exiting || !process->darwin_platform_binary) return 0;
-    const char *identity = records->darwin_entitlements[process - records->records].identity;
-    if (!strcmp(identity, "com.apple.containermanagerd") &&
-        (process->cred.euid == entry->owner || process->cred.euid == 0)) return 1;
+    const KernelDarwinEntitlements *ent = &records->darwin_entitlements[process - records->records];
+    const char *identity = ent->identity;
+    if ((process->cred.euid == entry->owner || process->cred.euid == 0) &&
+        (!strcmp(identity, "com.apple.containermanagerd") ||
+         !strcmp(identity, "com.apple.containermanagerd_system") ||
+         darwin_der_entitlement_enabled(ent->bytes, ent->size, "com.apple.private.security.storage.containers") ||
+         darwin_der_entitlement_enabled(ent->bytes, ent->size, "com.apple.private.security.appcontainer-authority")))
+        return 1;
     if (uid != entry->owner || process->cred.euid != entry->owner) return 0;
     if (!strcmp(identity, "com.apple.secinitd")) return 1;
-    return process->darwin_container_handle && !strcmp(identity, entry->identity) &&
+    return process->darwin_container_handle &&
            process->darwin_container_slot == 1 + (entry - records->darwin_containers);
 }
 

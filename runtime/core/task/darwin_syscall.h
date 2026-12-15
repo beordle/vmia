@@ -108,6 +108,7 @@ typedef struct {
     DarwinKevent event;
     uint64_t workloop;
     unsigned enabled, pending, dispatching, subscribed_notes;
+    uint8_t suppressed, vanished;
     unsigned process_watch;
     KernelProcessLifecycle lifecycle;
     struct KernelThreadBlocker *sync_waiter;

@@ -42,6 +42,7 @@ int darwin_abi_errno(int error) {
     case LINUX_EOPNOTSUPP: return 45;
     case LINUX_EOVERFLOW: return 84;
     case LINUX_ELOOP: return 62;
+    case LINUX_EINPROGRESS: return 36;
     case LINUX_EALREADY: return 37;
     case LINUX_ENOTSOCK: return 38;
     case LINUX_ENAMETOOLONG: return 63;
@@ -12947,7 +12948,8 @@ static int darwin_register_app_container(KernelTask *task, uint64_t address) {
     char path[DARWIN_PATH_MAX];
     int error = kernel_files_directory_info(task->process->files, (int)fd, path, sizeof(path), &status);
     if (error) return error;
-    if (status.uid != kernel_task_cred(task)->euid) return -LINUX_EPERM;
+    uint32_t euid = kernel_task_cred(task)->euid;
+    if (status.uid != euid && euid != 0) return -LINUX_EPERM;
     return kernel_ptable_register_darwin_container(kernel_cred_table(task->process), task->process->pid,
                                                    status.uid, path);
 }

@@ -71,7 +71,7 @@ enum {
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
     KERNEL_PID_TABLE_VERSION = 28,
-    KERNEL_DARWIN_CONTAINERS = 128,
+    KERNEL_DARWIN_CONTAINERS = 1024,
     KERNEL_DARWIN_CONTAINER_TOKEN = 33, // 128 random bits as hex, plus NUL
     KERNEL_DARWIN_FILE_EXTENSIONS = 128,
     KERNEL_DARWIN_FILE_EXTENSION_TOKEN = 65, // 256 random bits as hex, plus NUL
