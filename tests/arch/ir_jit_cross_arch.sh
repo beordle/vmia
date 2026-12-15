@@ -34,6 +34,7 @@ fi
 
 # ---- 1. Comprehensive ISA torture C workload -> AArch64 & x86-64 ELFs (-O0 and -O2) ----
 cat >"$out/workload.c" <<'EOF'
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -181,6 +182,36 @@ __attribute__((noinline)) static uint64_t test_ieee754(void) {
     return h;
 }
 
+__attribute__((noinline)) static uint64_t test_atomics_and_div0(void) {
+    _Atomic uint8_t a8 = 0x5au;
+    _Atomic uint16_t a16 = 0x1234u;
+    _Atomic uint32_t a32 = 0xdeadbeefu;
+    _Atomic uint64_t a64 = UINT64_C(0x0123456789abcdef);
+    uint64_t h = 1;
+    h = mix64(h, atomic_fetch_add(&a8, 0x33u));
+    h = mix64(h, atomic_fetch_xor(&a8, 0xffu));
+    uint16_t e16 = 0x1234u;
+    h = mix64(h, atomic_compare_exchange_strong(&a16, &e16, 0x5678u));
+    h = mix64(h, atomic_compare_exchange_strong(&a16, &e16, 0x9999u));
+    h = mix64(h, e16);
+    h = mix64(h, atomic_fetch_sub(&a32, 0x11111111u));
+    h = mix64(h, atomic_exchange(&a32, 0xcafebabeu));
+    uint64_t e64 = UINT64_C(0x0123456789abcdef);
+    h = mix64(h, atomic_compare_exchange_strong(&a64, &e64, UINT64_C(0xfedcba9876543210)));
+    h = mix64(h, atomic_fetch_or(&a64, UINT64_C(0x00ff00ff00ff00ff)));
+    h = mix64(h, atomic_fetch_and(&a64, UINT64_C(0xfff0fff0fff0fff0)));
+    h = mix64(h, atomic_load(&a64));
+#if defined(__aarch64__)
+    uint64_t r1, r2, r3;
+    uint64_t num = UINT64_C(0x8000000000000000), neg1 = UINT64_C(0xffffffffffffffff), zero = 0;
+    __asm__ volatile("sdiv %0, %1, %2" : "=r"(r1) : "r"(num), "r"(neg1));
+    __asm__ volatile("sdiv %0, %1, %2" : "=r"(r2) : "r"(num), "r"(zero));
+    __asm__ volatile("udiv %0, %1, %2" : "=r"(r3) : "r"(num), "r"(zero));
+    h = mix64(h, r1); h = mix64(h, r2); h = mix64(h, r3);
+#endif
+    return h;
+}
+
 static void put_hex64(char *dst, uint64_t v) {
     static const char hex[] = "0123456789abcdef";
     for (int i = 15; i >= 0; --i) {
@@ -206,10 +237,11 @@ void _start(void) {
         hash = mix64(hash, v);
     }
 
-    // 3. Recursion + unaligned loads/stores + sign extensions + IEEE-754 FP
+    // 3. Recursion + unaligned loads/stores + sign extensions + IEEE-754 FP + atomics/div0
     hash = mix64(hash, fib_rec(12));
     hash = mix64(hash, test_unaligned_and_sext());
     hash = mix64(hash, test_ieee754());
+    hash = mix64(hash, test_atomics_and_div0());
 
     // 4. QuickSort + CRC32 + 8x8 MatMul
     uint32_t arr[128];
@@ -717,6 +749,82 @@ static int test_smc_and_fault(void) {
     ir_interp_destroy(&inp); ir_block_destroy(&fb);
 #endif
 
+    // Audit regressions:
+    //  a) wraparound address (UINT64_MAX - 2, size=8) & straddling limit (limit - 4, size=8) must fault
+    //  b) IR_V128 IR_EQ/IR_NE differing only in upper 64 bits + 64-bit cond=0x100000000ULL in IR_SELECT/IR_EXIT_IF
+    if (rc == 0) {
+        uint64_t bad_addrs[2] = {UINT64_MAX - 2u, img.size - 4u};
+        for (int k = 0; k < 2 && rc == 0; ++k) {
+            IrExit jex = {0};
+#if defined(IRJIT_GUEST_AARCH64)
+            AArch64CpuState jst; aarch64_cpu_state_init(&jst, NULL);
+            jst.pc = fault_pc; jst.x[1] = bad_addrs[k];
+#elif defined(IRJIT_GUEST_X86_64)
+            X86CpuState jst; x86_cpu_state_init(&jst, NULL);
+            jst.rip = fault_pc; jst.gpr[X86_RDI] = bad_addrs[k];
+#endif
+            if (ir_jit_step(&jit, &host, &jst, &mem, &jex) != 0 || jex.kind != IR_EXIT_FAULT || jex.info != bad_addrs[k]) {
+                rc = -7 - k;
+            }
+        }
+    }
+    if (rc == 0) {
+        // Direct IR block test: V128 EQ/NE upper-64-bit diff + 64-bit cond 0x100000000ULL in SELECT & EXIT_IF
+        IrBlock b;
+        ir_block_init(&b, guest);
+        ir_block_reset(&b, 0x3000);
+        ir_begin_insn(&b, 0x3000);
+        IrValue c_hi = ir_const(&b, IR_I64, UINT64_C(0x100000000));
+        IrValue v_yes = ir_const(&b, IR_I64, 0xaaaa);
+        IrValue v_no = ir_const(&b, IR_I64, 0xbbbb);
+        IrValue sel = ir_select(&b, c_hi, v_yes, v_no);
+        // V128 EQ/NE on two vectors differing only in upper 64 bits (stored in guest state scratch)
+        uint32_t voff0 = guest->scratch_offset;
+        uint32_t voff1 = guest->scratch_offset + 16u;
+        IrValue va = ir_get(&b, IR_V128, voff0);
+        IrValue vb = ir_get(&b, IR_V128, voff1);
+        IrValue veq = ir_cmp(&b, IR_EQ, va, vb);
+        IrValue vne = ir_cmp(&b, IR_NE, va, vb);
+        ir_put(&b, voff0 + 32u, sel);
+        ir_put(&b, voff0 + 40u, ir_conv(&b, IR_ZEXT, IR_I64, veq));
+        ir_put(&b, voff0 + 48u, ir_conv(&b, IR_ZEXT, IR_I64, vne));
+        ir_exit_if(&b, c_hi, IR_TRAP_NONE, 0x4444u);
+        ir_term_jump(&b, 0x5555u);
+
+        size_t emitted = 0;
+        host_begin_write(arena, 65536, NULL);
+        int erc = host_ir_emit(&b, arena, 65536, &emitted);
+        host_end_write(arena, erc == 0 ? emitted : 0, NULL);
+        if (erc != 0) {
+            rc = -9;
+        } else {
+            uint8_t *rst = (uint8_t *)calloc(1, guest->state_size);
+            uint8_t *jst = (uint8_t *)calloc(1, guest->state_size);
+            uint64_t v0[2] = {0x1111, 0xaaaa};
+            uint64_t v1[2] = {0x1111, 0xbbbb};
+            memcpy(rst + voff0, v0, 16); memcpy(rst + voff1, v1, 16);
+            memcpy(jst, rst, guest->state_size);
+            IrExit rex = {0}, jex = {0};
+            IrInterp inp; ir_interp_init(&inp);
+            ir_interp_run(&inp, &b, rst, &mem, &rex);
+            uint64_t *vals = (uint64_t *)calloc((size_t)(b.nops ? b.nops : 1) * 2u, sizeof(uint64_t));
+            ((IrJitBlockFn)(uintptr_t)arena)(jst, &mem, &jex, vals);
+            uint64_t jsel = 0, jeq = 9, jne = 9;
+            memcpy(&jsel, jst + voff0 + 32u, 8);
+            memcpy(&jeq, jst + voff0 + 40u, 8);
+            memcpy(&jne, jst + voff0 + 48u, 8);
+            if (jex.kind != IR_EXIT_JUMP || jex.pc != 0x4444u || rex.pc != 0x4444u ||
+                jsel != 0xaaaau || jeq != 0u || jne != 1u ||
+                memcmp(rst + voff0 + 32u, jst + voff0 + 32u, 24) != 0) {
+                fprintf(stderr, "DIRECT IR REGRESSION FAILED: pc=0x%llx sel=0x%llx eq=%llu ne=%llu\n",
+                        (unsigned long long)jex.pc, (unsigned long long)jsel,
+                        (unsigned long long)jeq, (unsigned long long)jne);
+                rc = -10;
+            }
+            free(vals); ir_interp_destroy(&inp); free(rst); free(jst);
+        }
+        ir_block_destroy(&b);
+    }
     ir_jit_destroy(&jit);
     // Audit regressions: unaligned code_buf must be rejected; destroyed IrJit must safely fail step/run
     if (rc == 0) {

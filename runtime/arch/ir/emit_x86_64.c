@@ -197,6 +197,16 @@ static int ir_x64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
     case IR_SREM2: r = ir_op_srem2(a, bv, c); break;
     case IR_UDIV2_FAULTS: r = ir_op_udiv2_faults(a, bv, c); break;
     case IR_SDIV2_FAULTS: r = ir_op_sdiv2_faults(a, bv, c); break;
+    case IR_EQ: {
+        IrV128 va = val_get_v128(values, op->a), vb = val_get_v128(values, op->b);
+        r = (sty == IR_V128) ? (va.lo == vb.lo && va.hi == vb.hi) : ir_op_eq(sty, a, bv);
+        break;
+    }
+    case IR_NE: {
+        IrV128 va = val_get_v128(values, op->a), vb = val_get_v128(values, op->b);
+        r = (sty == IR_V128) ? (va.lo != vb.lo || va.hi != vb.hi) : ir_op_ne(sty, a, bv);
+        break;
+    }
     case IR_GET:
         if (ty == IR_V128) {
             val_set_v128(values, op_idx, ir_v128_from((const unsigned char *)state + op->imm));
@@ -621,6 +631,10 @@ int ir_x64_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *ou
             break;
 
         case IR_EQ: case IR_NE: case IR_LTU: case IR_LEU: case IR_LTS: case IR_LES: {
+            if (sty == IR_V128) {
+                emit_call_op_helper(&st, block, i, 0);
+                break;
+            }
             emit_load_val(b, X64_RAX, op->a);
             emit_load_val(b, X64_RCX, op->b);
             X64Cond cc = X64_E;
@@ -647,7 +661,7 @@ int ir_x64_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *ou
             emit_load_val(b, X64_RAX, op->a);
             emit_load_val(b, X64_RCX, op->b);
             emit_load_val(b, X64_RDX, op->c);
-            x64_test_rr(b, 0, X64_RAX, X64_RAX);
+            x64_test_rr(b, 1, X64_RAX, X64_RAX);
             x64_cmovcc(b, X64_NE, 1, X64_RDX, X64_RCX);
             emit_store_val(b, X64_RDX, i);
             break;
@@ -743,7 +757,7 @@ int ir_x64_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *ou
         case IR_CALL_IF: {
             const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
             emit_load_val(b, X64_RAX, op->a);
-            x64_test_rr(b, 0, X64_RAX, X64_RAX);
+            x64_test_rr(b, 1, X64_RAX, X64_RAX);
             X64Fixup f_skip = x64_jcc_placeholder(b, X64_E);
             x64_mov_rr(b, 1, X64_RDI, RX_STATE);
             emit_load_val(b, X64_RSI, op->b);
@@ -762,7 +776,7 @@ int ir_x64_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *ou
 
         case IR_EXIT_IF: {
             emit_load_val(b, X64_RAX, op->a);
-            x64_test_rr(b, 0, X64_RAX, X64_RAX);
+            x64_test_rr(b, 1, X64_RAX, X64_RAX);
             X64Fixup f_skip = x64_jcc_placeholder(b, X64_E);
             if (op->aux == IR_TRAP_NONE) {
                 x64_mov_ri64(b, X64_RDI, (uint64_t)(uintptr_t)block);

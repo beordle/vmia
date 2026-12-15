@@ -216,6 +216,16 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
         }
         r = ir_load_le((const unsigned char *)state + op->imm, ir_type_bytes(ty));
         break;
+    case IR_EQ: {
+        IrV128 va = val_get_v128(values, op->a), vb = val_get_v128(values, op->b);
+        r = (sty == IR_V128) ? (va.lo == vb.lo && va.hi == vb.hi) : ir_op_eq(sty, a, bv);
+        break;
+    }
+    case IR_NE: {
+        IrV128 va = val_get_v128(values, op->a), vb = val_get_v128(values, op->b);
+        r = (sty == IR_V128) ? (va.lo != vb.lo || va.hi != vb.hi) : ir_op_ne(sty, a, bv);
+        break;
+    }
     case IR_PUT:
         if (sty == IR_V128) {
             unsigned char buf[16];
@@ -801,6 +811,10 @@ int ir_a64_emit(const IrBlock *block, uint32_t *out, size_t cap_words, size_t *o
         case IR_LEU:
         case IR_LTS:
         case IR_LES: {
+            if (sty == IR_V128) {
+                emit_call_op_helper(&st, block, i, 0);
+                break;
+            }
             emit_load_val(b, 9, op->a);
             emit_load_val(b, 10, op->b);
             A64Cond cond = A64_EQ;
@@ -829,7 +843,7 @@ int ir_a64_emit(const IrBlock *block, uint32_t *out, size_t cap_words, size_t *o
             emit_load_val(b, 9, op->a);
             emit_load_val(b, 10, op->b);
             emit_load_val(b, 11, op->c);
-            a64_cmp_imm(b, 0, 9, 0);
+            a64_cmp_imm(b, 1, 9, 0);
             a64_csel(b, 1, 9, 10, 11, A64_NE);
             emit_store_val(b, 9, i);
             break;
@@ -928,7 +942,7 @@ int ir_a64_emit(const IrBlock *block, uint32_t *out, size_t cap_words, size_t *o
         case IR_CALL_IF: {
             const IrHelper *h = (const IrHelper *)(uintptr_t)op->imm;
             emit_load_val(b, 9, op->a);
-            A64Fixup f_skip = a64_cbz_placeholder(b, 0, 9);
+            A64Fixup f_skip = a64_cbz_placeholder(b, 1, 9);
             a64_mov_reg(b, 1, 0, R_STATE);
             emit_load_val(b, 1, op->b);
             emit_load_val(b, 2, op->c);
@@ -946,7 +960,7 @@ int ir_a64_emit(const IrBlock *block, uint32_t *out, size_t cap_words, size_t *o
 
         case IR_EXIT_IF: {
             emit_load_val(b, 9, op->a);
-            A64Fixup f_not_taken = a64_cbz_placeholder(b, 0, 9);
+            A64Fixup f_not_taken = a64_cbz_placeholder(b, 1, 9);
             if (op->aux == IR_TRAP_NONE) {
                 a64_mov_imm64(b, 0, (uint64_t)(uintptr_t)block);
                 a64_mov_reg(b, 1, 1, R_STATE);
