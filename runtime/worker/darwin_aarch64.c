@@ -91,6 +91,11 @@ static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *wi
                                 int ir_jit_x86_64) {
     if (ir_jit_x86_64) {
         if (darwin_space_init_subpages(space)) return "cannot create the 4 KiB guest address space";
+        const char *share_opt = debug_option("shadow-share");
+        if (!(share_opt && strcmp(share_opt, "off") == 0)) {
+            space->lib_hint_low = UINT64_C(0x200000000);
+            space->lib_hint_high = UINT64_C(0x7000000000);
+        }
         return NULL;
     }
     if (debug_option("aarch64-4k")) {

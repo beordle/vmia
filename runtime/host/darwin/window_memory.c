@@ -371,7 +371,11 @@ int darwin_space_init_like(DarwinGuestSpace *space, const DarwinGuestSpace *mode
     case DARWIN_SPACE_CHUNKED: return darwin_space_init_chunked(space, page, model->shift, model->arena);
     case DARWIN_SPACE_SUBPAGES: {
         int error = darwin_space_init_subpages(space);
-        if (!error) position_subpages(space, model->arena);
+        if (!error) {
+            position_subpages(space, model->arena);
+            space->lib_hint_low = model->lib_hint_low;
+            space->lib_hint_high = model->lib_hint_high;
+        }
         return error;
     }
     case DARWIN_SPACE_RESERVED: {
@@ -776,6 +780,7 @@ MmSpace darwin_space_mm(DarwinGuestSpace *space) {
                                      : (space->kind == DARWIN_SPACE_CHUNKED ? space->window.arena_end : 0);
     return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .use_window_arena = 1,
                      .arena_low = space->arena_low, .arena_end = space->kind == DARWIN_SPACE_SUBPAGES ? space->top : aend,
+                     .lib_hint_low = space->lib_hint_low, .lib_hint_high = space->lib_hint_high,
                      .host = &window_mm_host, .context = space};
 }
 

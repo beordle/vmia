@@ -2019,6 +2019,11 @@ static const char *a64_jit_open(LinuxAddressSpace *space, LinuxEngineSpace **ope
     A64JitSpace *esp = calloc(1, sizeof(*esp));
     if (!esp) return "no memory for AArch64 IR JIT space";
     esp->space = space;
+    if (a64_jit.share_enabled && !guest_window_active(&space->window.view) && !space->arena_end &&
+        space->low <= UINT64_C(0x180000000000) && space->high >= UINT64_C(0x400000000000)) {
+        space->lib_hint_low = UINT64_C(0x180000000000);
+        space->lib_hint_high = UINT64_C(0x380000000000);
+    }
     atomic_init(&esp->map_gen, 1);
     exec_hooks_set(&space->memory, &a64_jit_exec_hooks, esp);
     *opened = (LinuxEngineSpace *)(void *)esp;

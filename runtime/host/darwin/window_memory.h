@@ -61,6 +61,7 @@ typedef struct DarwinGuestSpace {
     // Optional kernel placement bounds [arena_low, arena_end) override [low, window.arena_end) for
     // MmSpace (e.g. Darwin 64-bit __PAGEZERO at 4 GiB and lazy chunks up to commpage).
     uint64_t low, high, top, next, arena_low, arena_end;
+    uint64_t lib_hint_low, lib_hint_high;
     // What made it, for another like it: a linear window's size, a chunked one's chunks and arena.
     uint64_t size, arena;
     unsigned shift;

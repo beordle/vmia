@@ -1014,6 +1014,256 @@ EOF
 "$zig" cc -target x86_64-linux-musl -O2 -fPIE -static-pie \
     "$out/storm.c" -o "$out/root/storm.elf"
 
+# Out-of-order shared-library (.so) loading test:
+# Build two real multi-segment PIC ELF ET_DYN shared libraries (-z separate-code: PT_LOAD[0] is
+# PF_R at offset 0, PT_LOAD[1] is PF_R|PF_X .text mapped with MAP_FIXED, using RIP-relative data
+# so compiled blocks depend on guest_pc). Verify that loading [libalpha.so, libbeta.so] vs
+# [libbeta.so, libalpha.so] across processes assigns identical base VAs in the deterministic hint
+# band, hits IrJitShare without recompiling, and falls back cleanly when the hinted slot collides.
+cat >"$out/dso_lib.c" <<'EOF'
+#include <stdint.h>
+
+static const uint64_t k_tab[8] = {
+    0x9e3779b97f4a7c15ULL ^ DSO_SEED,
+    0xbf58476d1ce4e5b9ULL ^ DSO_SEED,
+    0x94d049bb133111ebULL ^ DSO_SEED,
+    0x517cc1b727220a95ULL ^ DSO_SEED,
+    0x2545f4914f6cdd1dULL ^ DSO_SEED,
+    0xd6e8feb86659fd93ULL ^ DSO_SEED,
+    0xa5a3564e27f8862dULL ^ DSO_SEED,
+    0x3c79ac492ba7b653ULL ^ DSO_SEED,
+};
+
+__attribute__((used, section(".rodata.pad")))
+static const unsigned char k_pad[DSO_PAD] = {1};
+
+__attribute__((noinline))
+static uint64_t dso_round(uint64_t acc, unsigned i) {
+    uint64_t k = k_tab[i & 7u] + k_pad[0];
+    acc ^= k + (acc << 7) + (acc >> 3);
+    return acc * 0x9e3779b97f4a7c15ULL + DSO_SEED;
+}
+
+__attribute__((visibility("default")))
+uint64_t dso_entry(uint64_t x) {
+    uint64_t acc = x ^ DSO_SEED;
+    for (unsigned i = 0; i < 64; ++i) acc = dso_round(acc, i);
+    return acc;
+}
+EOF
+
+"$zig" cc -target x86_64-linux-musl -O2 -shared -fPIC -nostdlib \
+    -DDSO_SEED=0x1111222233334444ULL -DDSO_PAD=40960 \
+    -Wl,-e,dso_entry "$out/dso_lib.c" -o "$out/root/lib/libalpha.so"
+"$zig" cc -target x86_64-linux-musl -O2 -shared -fPIC -nostdlib \
+    -DDSO_SEED=0x5555666677778888ULL -DDSO_PAD=73728 \
+    -Wl,-e,dso_entry "$out/dso_lib.c" -o "$out/root/lib/libbeta.so"
+
+cat >"$out/dlopen_order.c" <<'EOF'
+#include <elf.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef struct {
+    uint8_t *base;
+    size_t span;
+    uint64_t (*entry)(uint64_t);
+} LoadedDso;
+
+static int mini_dlopen(const char *path, LoadedDso *out) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    uint8_t hdr_buf[1024];
+    ssize_t n = pread(fd, hdr_buf, sizeof(hdr_buf), 0);
+    if (n < (ssize_t)sizeof(Elf64_Ehdr)) { close(fd); return -2; }
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)hdr_buf;
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_type != ET_DYN) { close(fd); return -3; }
+    if (eh->e_phoff + (size_t)eh->e_phnum * sizeof(Elf64_Phdr) > (size_t)n) { close(fd); return -4; }
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(hdr_buf + eh->e_phoff);
+
+    uint64_t min_v = UINT64_MAX, max_v = 0;
+    int first_prot = PROT_READ;
+    int seen = 0;
+    for (unsigned i = 0; i < eh->e_phnum; ++i) {
+        if (ph[i].p_type != PT_LOAD) continue;
+        uint64_t lo = ph[i].p_vaddr & ~UINT64_C(0xfff);
+        uint64_t hi = (ph[i].p_vaddr + ph[i].p_memsz + 0xfffULL) & ~UINT64_C(0xfff);
+        if (!seen) {
+            first_prot = ((ph[i].p_flags & PF_R) ? PROT_READ : 0) |
+                         ((ph[i].p_flags & PF_W) ? PROT_WRITE : 0) |
+                         ((ph[i].p_flags & PF_X) ? PROT_EXEC : 0);
+            seen = 1;
+        }
+        if (lo < min_v) min_v = lo;
+        if (hi > max_v) max_v = hi;
+    }
+    if (!seen || min_v != 0 || max_v <= min_v) { close(fd); return -5; }
+
+    // Reserve full ET_DYN span with start == NULL and offset == 0, matching musl's map_library().
+    uint8_t *base = (uint8_t *)mmap(NULL, (size_t)max_v, first_prot, MAP_PRIVATE, fd, 0);
+    if (base == MAP_FAILED) { close(fd); return -6; }
+
+    for (unsigned i = 0; i < eh->e_phnum; ++i) {
+        if (ph[i].p_type != PT_LOAD) continue;
+        uint64_t seg_lo = ph[i].p_vaddr & ~UINT64_C(0xfff);
+        uint64_t seg_off = ph[i].p_offset & ~UINT64_C(0xfff);
+        uint64_t file_hi = (ph[i].p_vaddr + ph[i].p_filesz + 0xfffULL) & ~UINT64_C(0xfff);
+        uint64_t mem_hi = (ph[i].p_vaddr + ph[i].p_memsz + 0xfffULL) & ~UINT64_C(0xfff);
+        int prot = ((ph[i].p_flags & PF_R) ? PROT_READ : 0) |
+                   ((ph[i].p_flags & PF_W) ? PROT_WRITE : 0) |
+                   ((ph[i].p_flags & PF_X) ? PROT_EXEC : 0);
+        if (i > 0 && file_hi > seg_lo) {
+            if (mmap(base + seg_lo, (size_t)(file_hi - seg_lo), prot,
+                     MAP_PRIVATE | MAP_FIXED, fd, (off_t)seg_off) == MAP_FAILED) {
+                munmap(base, (size_t)max_v);
+                close(fd);
+                return -7;
+            }
+        }
+        if ((prot & PROT_WRITE) && ph[i].p_memsz > ph[i].p_filesz) {
+            size_t bss_off = (size_t)(ph[i].p_vaddr + ph[i].p_filesz);
+            size_t tail = (size_t)file_hi - bss_off;
+            if (file_hi > bss_off) memset(base + bss_off, 0, tail);
+            if (mem_hi > file_hi) {
+                if (mmap(base + file_hi, (size_t)(mem_hi - file_hi), prot,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                    munmap(base, (size_t)max_v);
+                    close(fd);
+                    return -8;
+                }
+            }
+        }
+    }
+    close(fd);
+    out->base = base;
+    out->span = (size_t)max_v;
+    out->entry = (uint64_t (*)(uint64_t))(uintptr_t)(base + eh->e_entry);
+    return 0;
+}
+
+static int run_child_mode(const char *mode, uint64_t collide_addr) {
+    if (strcmp(mode, "AB") == 0) {
+        LoadedDso a, b;
+        if (mini_dlopen("/lib/libalpha.so", &a) != 0) return 21;
+        void *noise = mmap(NULL, 262144, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (noise == MAP_FAILED) return 22;
+        if (mini_dlopen("/lib/libbeta.so", &b) != 0) return 23;
+        uint64_t va = a.entry(0x12345678ULL);
+        uint64_t vb = b.entry(0x87654321ULL);
+        printf("ORDER_AB alpha=0x%llx beta=0x%llx va=0x%llx vb=0x%llx\n",
+               (unsigned long long)(uintptr_t)a.base,
+               (unsigned long long)(uintptr_t)b.base,
+               (unsigned long long)va, (unsigned long long)vb);
+        return 0;
+    }
+    if (strcmp(mode, "BA") == 0) {
+        void *noise = mmap(NULL, 524288, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (noise == MAP_FAILED) return 31;
+        LoadedDso b, a;
+        if (mini_dlopen("/lib/libbeta.so", &b) != 0) return 32;
+        if (mini_dlopen("/lib/libalpha.so", &a) != 0) return 33;
+        uint64_t vb = b.entry(0x87654321ULL);
+        uint64_t va = a.entry(0x12345678ULL);
+        printf("ORDER_BA alpha=0x%llx beta=0x%llx va=0x%llx vb=0x%llx\n",
+               (unsigned long long)(uintptr_t)a.base,
+               (unsigned long long)(uintptr_t)b.base,
+               (unsigned long long)va, (unsigned long long)vb);
+        return 0;
+    }
+    if (strcmp(mode, "COLLIDE") == 0) {
+        void *blocker = mmap((void *)(uintptr_t)collide_addr, 4096, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0);
+        if (blocker != (void *)(uintptr_t)collide_addr) return 41;
+        LoadedDso b;
+        if (mini_dlopen("/lib/libbeta.so", &b) != 0) return 42;
+        if ((uint64_t)(uintptr_t)b.base == collide_addr) return 43;
+        uint64_t vb = b.entry(0x87654321ULL);
+        printf("ORDER_COLLIDE beta=0x%llx vb=0x%llx\n",
+               (unsigned long long)(uintptr_t)b.base, (unsigned long long)vb);
+        return 0;
+    }
+    return 99;
+}
+
+static int spawn_capture(const char *mode, const char *arg2, char *buf, size_t cap) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = vfork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        char *argv[] = {"/dlopen_order.elf", (char *)mode, (char *)arg2, NULL};
+        char *envp[] = {"PATH=/", NULL};
+        execve("/dlopen_order.elf", argv, envp);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t used = 0;
+    while (used + 1 < cap) {
+        ssize_t n = read(pfd[0], buf + used, cap - 1 - used);
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    buf[used] = '\0';
+    close(pfd[0]);
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st);
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2) {
+        uint64_t caddr = (argc >= 3 && argv[2]) ? strtoull(argv[2], NULL, 0) : 0;
+        return run_child_mode(argv[1], caddr);
+    }
+
+    char out_ab[256], out_ba[256], out_col[256];
+    if (spawn_capture("AB", NULL, out_ab, sizeof(out_ab)) != 0) return 10;
+    if (spawn_capture("BA", NULL, out_ba, sizeof(out_ba)) != 0) return 11;
+
+    unsigned long long a1 = 0, b1 = 0, va1 = 0, vb1 = 0;
+    unsigned long long a2 = 0, b2 = 0, va2 = 0, vb2 = 0;
+    if (sscanf(out_ab, "ORDER_AB alpha=0x%llx beta=0x%llx va=0x%llx vb=0x%llx", &a1, &b1, &va1, &vb1) != 4)
+        return 12;
+    if (sscanf(out_ba, "ORDER_BA alpha=0x%llx beta=0x%llx va=0x%llx vb=0x%llx", &a2, &b2, &va2, &vb2) != 4)
+        return 13;
+
+    // 1. Deterministic base-address parity regardless of dlopen order or prior heap allocations:
+    if (a1 != a2 || b1 != b2 || a1 == b1) return 14;
+    if (va1 != va2 || vb1 != vb2) return 15;
+    // Must lie in macOS B4's [8 GiB, 448 GiB) 2 MiB-aligned hint band:
+    if (a1 < 0x200000000ULL || a1 >= 0x7000000000ULL || (a1 & 0x1fffffULL) != 0) return 16;
+    if (b1 < 0x200000000ULL || b1 >= 0x7000000000ULL || (b1 & 0x1fffffULL) != 0) return 17;
+
+    // 2. Run 8 alternating AB/BA child processes so IrJitShare serves both libraries at 100% hit rate:
+    for (int i = 0; i < 8; ++i) {
+        char tmp[256];
+        if (spawn_capture((i & 1) ? "BA" : "AB", NULL, tmp, sizeof(tmp)) != 0) return 18;
+    }
+
+    // 3. Pre-occupying beta's preferred base VA must fall back cleanly to top-down placement:
+    char hex_b[32];
+    snprintf(hex_b, sizeof(hex_b), "0x%llx", b1);
+    if (spawn_capture("COLLIDE", hex_b, out_col, sizeof(out_col)) != 0) return 19;
+    unsigned long long b_col = 0, vb_col = 0;
+    if (sscanf(out_col, "ORDER_COLLIDE beta=0x%llx vb=0x%llx", &b_col, &vb_col) != 2) return 20;
+    if (b_col == b1 || vb_col != vb1) return 21;
+
+    printf("DLOPEN_ORDER_OK alpha=0x%llx beta=0x%llx fallback=0x%llx\n", a1, b1, b_col);
+    return 0;
+}
+EOF
+"$zig" cc -target x86_64-linux-musl -O2 -fPIE -static-pie \
+    "$out/dlopen_order.c" -o "$out/root/dlopen_order.elf"
+
 python3 - "$vmia_arm64" "$vmia_rosetta" "$out/root" <<'PY'
 import subprocess, sys, time
 
@@ -1054,6 +1304,17 @@ assert m_st is not None, f"missing [ir-jit-share] stats in stderr: {p_st.stderr!
 en_v, pub_v, hits_v = int(m_st.group(1)), int(m_st.group(2)), int(m_st.group(3))
 print(f"  {'VMIA arm64 30x dyn exec storm':32s} | rc={p_st.returncode:2d} | {dt_st:7.1f} ms | STORM_30X_OK (published={pub_v} shared_hits={hits_v})")
 assert en_v == 1 and pub_v > 50 and hits_v >= pub_v * 5, f"unexpected share stats: enabled={en_v} published={pub_v} hits={hits_v}"
+
+t0_dl = time.perf_counter()
+p_dl = subprocess.run([vmia_arm64, "run", "--engine", "ir-jit", "--debug", "shadow-stats", "--root", root, "/dlopen_order.elf"],
+                      capture_output=True, text=True)
+dt_dl = (time.perf_counter() - t0_dl) * 1000.0
+m_dl = re.search(r"\[ir-jit-share\] enabled=(\d+) published=(\d+) hits=(\d+)", p_dl.stderr)
+assert p_dl.returncode == 0 and "DLOPEN_ORDER_OK " in p_dl.stdout, f"dlopen_order rc={p_dl.returncode} out={p_dl.stdout!r} err={p_dl.stderr!r}"
+assert m_dl is not None, f"missing [ir-jit-share] stats in dlopen_order stderr: {p_dl.stderr!r}"
+dl_en, dl_pub, dl_hits = int(m_dl.group(1)), int(m_dl.group(2)), int(m_dl.group(3))
+print(f"  {'VMIA arm64 out-of-order dlopen':32s} | rc={p_dl.returncode:2d} | {dt_dl:7.1f} ms | {p_dl.stdout.strip()} (published={dl_pub} shared_hits={dl_hits})")
+assert dl_en == 1 and dl_hits >= dl_pub * 4, f"unexpected dlopen share stats: enabled={dl_en} published={dl_pub} hits={dl_hits}"
 
 if vmia_rosetta:
     rc_r, out_r, t_r = run("VMIA Rosetta 2 (x86_64)", [vmia_rosetta, "run", "--root", root, "/bench.elf"])
