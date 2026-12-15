@@ -77,6 +77,12 @@ The first public development line. Everything below is new to users of this repo
   address"); a snapshot of an instance with a child process restores on the Mac it was taken on;
   and a snapshot no longer times out waiting for a child forked just before it.
 
+### Fixed
+
+- After `vmia restore`, every process of the instance reads the restored monotonic clock: a
+  `vmia exec` process and a program the restored guest started with `posix_spawn` read the host's
+  before, which could be seconds to days apart from (and behind) the rest of the instance.
+
 ### Known limitations
 
 - macOS is compiled only: run by CI on GitHub's hosted macOS runners (virtual machines), not yet on

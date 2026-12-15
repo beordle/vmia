@@ -350,6 +350,7 @@ static Process *start(Instance *instance, uint32_t f1, int mapped) {
         .allocate_code = allocate_code, .release_code = release_code, .write_code = write_code,
         .patch_code = patch_code, .protect = protect,
         .lock = lock, .unlock = unlock, .trylock = trylock, .wait = wait_translated, .wake = wake_translated,
+        .monotonic_ns = kernel_clock_monotonic_ns, // the test's clock is the host's (CLOCK_MONOTONIC)
         .task = task_of, .fatal = fatal, .window = p->memory.window, .shared = &instance->banks,
     };
     lock();

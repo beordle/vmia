@@ -200,6 +200,7 @@ static void safe_point(AArch64ThreadState *state, GuestContext *regs, const Kern
 // the aarch64 cases on Windows ARM64 hardware (runtime/refactor/19-layout.md 2.1). The memory and a
 // guest window's are set as the engine opens (space_open).
 static AArch64ShadowHost shadow_host = {
+    .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
     .fixed_bias = &arm.fixed_bias,
     .redirect_low_window = &arm.redirect_low_window,
     .cpu = &arm.cpu,

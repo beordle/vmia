@@ -536,6 +536,8 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
             snprintf(restore->message, sizeof(restore->message), "a peer member failed to restore");
             return -LINUX_EIO;
         }
+        // Every member has restored its clock: all take the session's (core/task/clock.h).
+        kernel_clock_join(inst->clock);
         kernel_snapshot_finish_session_tmpfs(restore->files);
         if (inst->release_handle) {
             for (unsigned i = 1; i <= SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
@@ -561,6 +563,7 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
         snprintf(restore->message, sizeof(restore->message), "session restore aborted");
         return -LINUX_EIO;
     }
+    kernel_clock_join(inst->clock);
     return 0;
 }
 
