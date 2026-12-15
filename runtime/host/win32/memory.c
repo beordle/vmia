@@ -328,12 +328,30 @@ static int renew(const GuestWindow *window, uint64_t start, uint64_t end, DWORD 
     return 0;
 }
 
+// What a page with `protection` lets the guest do: read (1), write (2).
+static unsigned grants(DWORD protection) {
+    switch (protection & 0xff) {
+    case PAGE_READONLY: case PAGE_EXECUTE_READ: return 1;
+    case PAGE_READWRITE: case PAGE_WRITECOPY: case PAGE_EXECUTE_READWRITE: case PAGE_EXECUTE_WRITECOPY: return 3;
+    default: return 0;
+    }
+}
+
 // Sets `protection` on the reserved or mapped range [start, end), committing what is not
 // committed yet; uncommitted pages only read as zero, as fresh pages do. With `lazy`, pages that
-// stay without access are left uncommitted. A view's page that its section only reserves (a memory
-// object's, host/win32/host_memory.c) stays so: committing it would make the file hold it, which is
-// core's to decide when the guest touches it (windows_memory_touch, kernel_tmpfs_touch), and it gets
-// its protection then.
+// stay without access are left uncommitted.
+//
+// A view's page that its section only reserves (a tmpfs file's, host/win32/host_memory.c) stays so
+// where `protection` gives the guest all the view itself allows (its AllocationProtect, the
+// protection it was mapped with), or is 0 (a saved run of such pages): committing it would make the
+// file hold it, which is core's to decide when the guest touches it (windows_memory_touch,
+// kernel_tmpfs_touch), and it gets its protection then. Where `protection` gives less, the page is
+// committed now with it. A page that another view or process commits later is the section's, and
+// this view reaches it with no protection of its own but the view's: VirtualProtect cannot set one on
+// a page that is not committed (its documentation: "You can set the access protection value on
+// committed pages only"), and MapViewOfFile's access "determines the page protection of the pages". So a page whose guest access is less
+// than the view's must not stay reserved, or a write() to the file through another descriptor would
+// let a PROT_READ mapping be written.
 static int set_protection(const GuestWindow *window, uint64_t start, uint64_t end, DWORD protection, int lazy) {
     MEMORY_BASIC_INFORMATION run;
     for (uint64_t at = start, to; at < end; at = to) {
@@ -341,7 +359,9 @@ static int set_protection(const GuestWindow *window, uint64_t start, uint64_t en
         void *address = at_host(window, at);
         DWORD previous;
         if (run.State == MEM_FREE) return -LINUX_ENOMEM;
-        if (run.State == MEM_RESERVE && run.Type == MEM_MAPPED) continue;
+        if (run.State == MEM_RESERVE && run.Type == MEM_MAPPED &&
+            (!protection || (grants(protection) & grants(run.AllocationProtect)) == grants(run.AllocationProtect)))
+            continue;
         if (run.State == MEM_RESERVE) {
             if (lazy && protection == PAGE_NOACCESS) continue;
             if (VirtualAlloc(address, (size_t)(to - at), MEM_COMMIT, protection) != address) return -LINUX_ENOMEM;
@@ -586,7 +606,9 @@ static SavedRun *save_protections(const GuestWindow *window, const WindowsAlloca
             }
             runs = larger;
         }
-        runs[(*count)++] = (SavedRun){at, to, run.Protect};
+        // A page its section only reserves has no protection of its own: 0, which set_protection
+        // leaves reserved.
+        runs[(*count)++] = (SavedRun){at, to, run.State == MEM_COMMIT ? run.Protect : 0};
     }
     return runs;
 }
@@ -1170,7 +1192,24 @@ static int host_share(const MmSpace *space, uint64_t start, uint64_t size, unsig
             return error;
         }
         error = view_map(window, view, host_protection(view->access));
-        if (!error && view->mapped) error = set_protection(window, view->base, view->base + view->mapped, PAGE_NOACCESS, 0);
+        // Its pages the protection of `from`'s regions there (which this space's regions will be),
+        // the rest none, once each: a page that only its section reserves stays so where its
+        // region has all the view allows (set_protection).
+        uint64_t end = view->base + view->mapped, at = view->base, shift = start - from_start;
+        const GuestMemory *parent = from->memory;
+        for (size_t index = 0; !error && parent && index < parent->region_count; ++index) {
+            GuestRegion region = *guest_region_at(parent, index);
+            if (region.permissions & GUEST_DONTFORK) continue;
+            uint64_t low = region.start.value + shift;
+            uint64_t from_at = greater(low, at), to = lesser(low + region.size, end);
+            if (from_at >= to) continue;
+            if (at < from_at) error = set_protection(window, at, from_at, PAGE_NOACCESS, 0);
+            if (!error)
+                error = set_protection(window, from_at, to,
+                                       view_protection(view, region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC)), 0);
+            at = to;
+        }
+        if (!error && at < end) error = set_protection(window, at, end, PAGE_NOACCESS, 0);
         if (error) {
             view_release(window, *allocations, view);
             return error;
@@ -1409,13 +1448,18 @@ static int adopt_view(const WindowsAllocation *view, const GuestMemory *memory,
     int error = give_slots(window, view->base, view->size);
     if (!error) error = span_claim(window, NULL, view->base, view->size);
     if (!error) error = view_map(window, view, host_protection(view->access));
-    uint64_t end = view->base + view->mapped;
-    if (!error && view->mapped) error = set_protection(window, view->base, end, PAGE_NOACCESS, 0);
+    // Each page its region's protection and the rest none, once each: a page that only its section
+    // reserves stays so where its region has all the view allows (set_protection).
+    uint64_t end = view->base + view->mapped, at = view->base;
     for (size_t index = 0; !error && index < memory->region_count; ++index) {
         GuestRegion region = *guest_region_at(memory, index);
-        uint64_t from = greater(region.start.value, view->base), to = lesser(region.start.value + region.size, end);
-        if (from < to) error = set_protection(window, from, to, protection(region.permissions), 0);
+        uint64_t from = greater(region.start.value, at), to = lesser(region.start.value + region.size, end);
+        if (from >= to) continue;
+        if (at < from) error = set_protection(window, at, from, PAGE_NOACCESS, 0);
+        if (!error) error = set_protection(window, from, to, protection(region.permissions), 0);
+        at = to;
     }
+    if (!error && at < end) error = set_protection(window, at, end, PAGE_NOACCESS, 0);
     return error;
 }
 

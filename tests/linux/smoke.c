@@ -4135,6 +4135,18 @@ static void check_sparse_mappings(void) {
     report("memfd-sparse-map-sigbus", ok && escaped_from(SIGBUS, touch_sparse) && fault_code == BUS_ADRERR &&
                                       fault_address == (uintptr_t)sparse_touched,
            "a touch past the end of the file was not SIGBUS at its address");
+    // A system call's copy from or to such a page is EFAULT, as Linux's copy that finds no page of
+    // the file there, and the program goes on.
+    int pipes[2] = {-1, -1};
+    int piped = ok && pipe(pipes) == 0;
+    errno = 0;
+    int from_past = piped && write(pipes[1], grown + 2 * 4096, 16) == -1 && errno == EFAULT;
+    int filled = piped && write(pipes[1], "efault!!", 8) == 8;
+    errno = 0;
+    int into_past = filled && read(pipes[0], grown + 3 * 4096, 8) == -1 && errno == EFAULT;
+    report("memfd-sparse-map-efault", from_past && into_past,
+           "a system call's copy from or to a page past the end of the file was not EFAULT");
+    if (piped) close(pipes[0]), close(pipes[1]);
     int bigger = ok && ftruncate(small, 4 * 4096) == 0;
     if (bigger) grown[3 * 4096 + 5] = 'g';
     byte = 0;

@@ -686,13 +686,28 @@ memfd 什么也不提交。guest 第一次访问这样的页时出访问违例�
 `memfd-sparse-map-grow`（映射着 `ftruncate` 变大，碰新长出的页）；原生 Linux 和 Linux worker 上通过（那里映射的
 是 memfd 本身，走的是宿主内核的缺页），CI 的 Windows 机器（`tests/windows/native_smoke.py`）会跑它们。
 
+- 保护不能因别处的提交而变宽。一页在这个视图里只预留时，别的视图（`write()`、别的进程）提交了它，这个视图碰到它时
+  没有自己的保护：`VirtualProtect` 只能设已提交的页（文档：“You can set the access protection value on committed
+  pages only”），视图的页随 `MapViewOfFile` 的访问（文档：它 “determines the page protection of the pages”，即
+  section 允许的最多的，`AllocationProtect`）。所以只预留的页只留在 guest 的访问不少于视图的地方（读写两项，执行
+  不算：guest 代码由引擎翻译，不在宿主上执行）：`kernel_tmpfs_object_map` 只在映射给了打开的文件允许的全部（可读，
+  文件以写方式打开时还要可写）时才不提交，`PROT_READ` 映射一个 `O_RDWR` 的 memfd 照旧在 `mmap` 时持有它够得着的
+  页；`set_protection` 给视图里只预留的页设比视图少的保护时（`mprotect` 降低、`munmap` 留在同一粒度里的页、映射
+  起点之前的页、fork 的子进程和 `host_share` 里区域之外的页）就地提交它。以 `O_RDONLY` 打开的文件，视图本身就是
+  只读的，`mprotect(PROT_WRITE)` 是 `EACCES`（同 Linux）。宿主这样提交的页 tmpfs 读得到（对象的 `reach` 盖过整个
+  映射），但不记入挂载的 `charged`（和 POSIX 上映射写进空洞一样）。
+- 系统调用的拷贝碰到文件末尾之后：`core/mm/guest_memory.c` 的 `accessible` 不把映射文件的区域在文件末尾（向上取整
+  到页）之后的部分算作可访问，`guest_memory_prefix` 等在那里停下，系统调用得到 `EFAULT`（同 Linux），不去碰宿主的
+  内存。这是 core 的，各宿主都一样：以前 Linux worker 上 `write()` 从这样的页读会让 worker 收到宿主的 `SIGBUS` 而
+  结束。`smoke.c` 的 `memfd-sparse-map-efault` 验证（原生、Linux worker 上通过）。拷贝跨过末尾的，Linux 的管道写
+  整个返回 `EFAULT`，这里写出末尾之前的部分。只看映射记着的打开文件（`GuestRegion.mapping.file`）：System V 段和
+  快照恢复的映射没有，仍可能在宿主代码里出错（Windows 上 worker 结束）。
+
 没做的、没跑的：Windows 只编译过，这里没有运行（没有 wine），上面的缺页路径一次也没在 Windows 上跑过；
-`VirtualQuery` 看得到别的视图、别的进程提交的页，一个视图里预留的页被别处提交后这个视图直接可用，是按文档说的，
-没在 Windows 上验证。由此而来的已知缺口：一页在这个视图映射之后被别的视图（`write()`、别的进程）提交，这个视图
-里它带的是视图映射时的保护（section 允许的最多的），不是区域的：只读映射一个可写的 memfd 时，那样的页 guest 写得
-进去（Linux 是 `SIGSEGV`）；同一粒度里映射起点之前的页同理。系统调用在 guest 代码之外碰到文件末尾之后的页
-（比如 `read()` 进这样的映射）不能给 `SIGBUS`，worker 会结束（Linux 返回 `EFAULT`）；以前这些页在 `mmap` 时就
-提交了，不会出错。非 guest 线程（宿主自己的线程）碰到这样的页不经这条路径。Windows ARM64 的处理程序只编译过。
+`VirtualQuery` 看得到别的视图、别的进程提交的页，一个视图里预留的页被别处提交后这个视图直接可用、带视图的保护，
+是按文档推断的，没在 Windows 上验证。读写之外，执行权限按视图（见上）。非 guest 线程（宿主自己的线程）碰到只预留的
+页不经这条路径。Windows ARM64 的处理程序只编译过。`mprotect` 降低一个共享映射的保护会提交其中只预留的页
+（1 GiB 的稀疏映射整个 `PROT_NONE` 会提交 1 GiB；Linux 不会）。
 Windows 上私有映射一个稀疏文件仍在 `mmap` 时提交它够得着的页（见上）。
 macOS 只编译过（规则和 Linux 相同，`SEEK_DATA` 在 APFS 上有，粒度可能不是页）。
 WebAssembly 上被映射的文件，映射够得着的页在 `mmap` 时就全部标上（`memory_object_locked`），对象容量就是内存，

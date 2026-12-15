@@ -27,8 +27,9 @@
 // - Pages past the end of the file have no view (the section ends with the file): touching them
 //   is SIGSEGV where Linux sends SIGBUS, and a file that grows later does not grow the view.
 // - A shared mapping of a tmpfs file's section (core/host_memory.h) is a view as far as its
-//   capacity, whose pages the section only reserves until the file holds them: they keep no protection meanwhile
-//   (set_protection leaves them), and the guest's first access to one faults to
+//   capacity, whose pages the section only reserves until the file holds them. Such a page stays
+//   reserved only where the guest's access is all the view allows (set_protection: a page another
+//   view commits comes up with the view's protection); the guest's first access to one faults to
 //   windows_memory_touch, which core answers (held, or SIGBUS past the end of the file).
 // - munmap of part of a view takes the guest's pages out of it: they lose all access, and the
 //   granules left without guest pages are given back, which splits the view (on placeholders,
