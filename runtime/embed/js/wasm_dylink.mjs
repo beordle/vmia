@@ -689,6 +689,10 @@ export class WasmDylinkContext {
 
     child.mainModule = this.mainModule;
     child.mainInstance = childMainInst;
+    if (this.mainInstance?.exports?.__tls_base instanceof WebAssembly.Global &&
+        childMainInst.exports.__tls_base instanceof WebAssembly.Global) {
+      try { childMainInst.exports.__tls_base.value = this.mainInstance.exports.__tls_base.value; } catch {}
+    }
     child.mainMemBase = this.mainMemBase;
     child.mainTableBase = this.mainTableBase;
     child.mainDynamicAsyncBase = this.mainDynamicAsyncBase;

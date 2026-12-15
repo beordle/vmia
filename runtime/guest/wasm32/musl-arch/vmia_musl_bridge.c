@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <stddef.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
 #include <errno.h>
@@ -22,8 +23,18 @@
 __attribute__((import_module("vmia"), import_name("syscall")))
 extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
 
-/* Thread pointer set by musl's __init_tp() via __set_thread_area(). */
-uintptr_t __vmia_tp = 0;
+/* Thread pointer set by musl's __init_tp() via __set_thread_area().
+ * Uses _Thread_local ONLY in vmia_mt_bridge.o (-DVMIA_MT_TLS=1, linked for -pthread --shared-memory)
+ * because non-shared --experimental-pic emits an immutable __tls_base = 0. */
+#ifdef VMIA_MT_TLS
+static _Thread_local uintptr_t g_vmia_tp = 0;
+#else
+static uintptr_t g_vmia_tp = 0;
+#endif
+
+uintptr_t __vmia_get_tp(void) {
+    return g_vmia_tp;
+}
 
 /* Zig strips these 5 core string/mem units from its bundled musl/src/string/ (replacing them
  * with zig_c builtins when targeting linux-musl); provide clean freestanding C implementations. */
@@ -147,6 +158,7 @@ enum {
     VNR_VMIA_DLSYM = 0x564d0002,
     VNR_VMIA_DLCLOSE = 0x564d0003,
     VNR_VMIA_GET_ARGS = 0x564d0005,
+    VNR_VMIA_THREAD_SPAWN = 0x564d0006,
 };
 
 static inline int64_t vmia_arg(long x) {
@@ -175,6 +187,22 @@ static vmia_shm_t g_shm[32];
 static uintptr_t g_brk_start = 0;
 static uintptr_t g_brk_cur = 0;
 static uintptr_t g_brk_end = 0;
+static volatile int g_vmia_mm_lock = 0;
+
+static inline void vmia_mm_lock(void) {
+#ifdef __wasm_atomics__
+    int expected = 0;
+    while (!__atomic_compare_exchange_n(&g_vmia_mm_lock, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        expected = 0;
+    }
+#endif
+}
+
+static inline void vmia_mm_unlock(void) {
+#ifdef __wasm_atomics__
+    __atomic_store_n(&g_vmia_mm_lock, 0, __ATOMIC_RELEASE);
+#endif
+}
 
 static uint64_t vmia_shm_hash(const void *p, size_t n) {
     const unsigned char *b = (const unsigned char *)p;
@@ -215,7 +243,7 @@ static void vmia_flush_shm(void) {
     }
 }
 
-static long vmia_sys_brk(uintptr_t req) {
+static long vmia_sys_brk_locked(uintptr_t req) {
     if (!g_brk_cur) {
         long prev = __builtin_wasm_memory_grow(0, 4);
         if (prev < 0) return 0;
@@ -244,6 +272,13 @@ static long vmia_sys_brk(uintptr_t req) {
     g_brk_end += extra << 16;
     g_brk_cur = req;
     return (long)g_brk_cur;
+}
+
+static long vmia_sys_brk(uintptr_t req) {
+    vmia_mm_lock();
+    long r = vmia_sys_brk_locked(req);
+    vmia_mm_unlock();
+    return r;
 }
 
 static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t offset) {
@@ -1192,16 +1227,47 @@ int dladdr(const void *addr, Dl_info *info) {
 
 /* ---- musl thread-area & entry point (_start -> __libc_start_main) ---- */
 int __set_thread_area(void *p) {
-    __vmia_tp = (uintptr_t)p;
+    g_vmia_tp = (uintptr_t)p;
     return 0;
 }
 
+__attribute__((__export_name__("__vmia_thread_entry")))
+int __vmia_thread_entry(uint32_t fn_idx, uint32_t arg, uint32_t tls_tp, uint32_t ctid) {
+    g_vmia_tp = (uintptr_t)tls_tp;
+    int (*fn)(void *) = (int (*)(void *))(uintptr_t)fn_idx;
+    int rc = fn((void *)(uintptr_t)arg);
+    if (ctid) {
+#ifdef __wasm_atomics__
+        __atomic_store_n((volatile int *)(uintptr_t)ctid, 0, __ATOMIC_RELEASE);
+#else
+        *(volatile int *)(uintptr_t)ctid = 0;
+#endif
+        (void)vmia_syscall(VNR_FUTEX, (int64_t)(uintptr_t)ctid, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+    }
+    return rc;
+}
+
 int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...) {
+    if (flags & 0x00010000 /* CLONE_THREAD */) {
+        va_list ap;
+        va_start(ap, arg);
+        int *ptid = va_arg(ap, int *);
+        void *tls = va_arg(ap, void *);
+        int *ctid = va_arg(ap, int *);
+        va_end(ap);
+        int64_t r = vmia_syscall(
+            VNR_VMIA_THREAD_SPAWN,
+            (int64_t)(uintptr_t)func,
+            (int64_t)(uintptr_t)stack,
+            (int64_t)(uintptr_t)arg,
+            (int64_t)(uintptr_t)tls,
+            (int64_t)(uintptr_t)ptid,
+            (int64_t)(uintptr_t)ctid
+        );
+        return (int)r;
+    }
     (void)stack;
-    /* Reject thread-sharing clone flags (CLONE_THREAD, or CLONE_VM without CLONE_VFORK)
-     * so pthread_create() fails cleanly with -ENOSYS instead of deadlocking in pthread_join(). */
-    if ((flags & 0x00010000 /* CLONE_THREAD */) ||
-        ((flags & 0x00000100 /* CLONE_VM */) && !(flags & 0x00004000 /* CLONE_VFORK */))) {
+    if ((flags & 0x00000100 /* CLONE_VM */) && !(flags & 0x00004000 /* CLONE_VFORK */)) {
         return -ENOSYS;
     }
     long pid = __vmia_musl_syscall(220 /* NR_CLONE */, flags & 0xff, 0, 0, 0, 0, 0);
@@ -1233,7 +1299,11 @@ typedef struct {
     int val;
 } vmia_wasm_longjmp_args_t;
 
+#ifdef VMIA_MT_TLS
+static _Thread_local vmia_wasm_longjmp_args_t g_vmia_lj_args;
+#else
 static vmia_wasm_longjmp_args_t g_vmia_lj_args;
+#endif
 
 void __wasm_setjmp(void *env, uint32_t label, void *func_invocation_id) {
     vmia_wasm_jmp_buf_t *b = (vmia_wasm_jmp_buf_t *)env;
