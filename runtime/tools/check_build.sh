@@ -358,11 +358,13 @@ runtime/core/*                      *J
 runtime/abi/*                       *J
 runtime/arch/*.h                    *J
 runtime/arch/x86_64/*               CJLRVX
+runtime/arch/emit/*                 AX
 runtime/arch/ir/*                   *J
 runtime/arch/aarch64/*              BDGIX
 runtime/engine/*.h                  *J
 runtime/engine/shadow/aarch64*      BDGX
 runtime/engine/aot/*                VX
+runtime/engine/wasm_jit/*           AX
 runtime/host/nommu/paged_space.*    V
 runtime/engine/*                    CJLR
 runtime/host/linux/leak_check.*     AJLK
@@ -418,6 +420,8 @@ tests/web/*                         H
 runtime/host/win32/snapshot*        CDWSRM
 runtime/host/win32/*                CDWS
 runtime/worker/linux_*              JLR
+runtime/worker/cross_aarch64_elf.*  JLRKX
+runtime/worker/cross_x86_64_elf.*   BG
 runtime/tools/build_linux.sh        LRK
 runtime/tools/check_globals.sh      L
 runtime/tools/globals.txt           L
@@ -973,20 +977,24 @@ check_X() {
     case $(uname -s)-$(uname -m) in
     Linux-x86_64)
         if CC="$cc" sh "$runtime/../tests/arch/run.sh" x86_64 "$out/X/x86_64" &&
-            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
             pass X
         else
-            fail X "translator unit tests"
+            [ -f "$out/X/host_emit.log" ] && tail -n 30 "$out/X/host_emit.log" | sed 's/^/    /'
+            fail X "translator and host-emit unit tests"
         fi
         ;;
     Linux-aarch64)
         # The aarch64 translator's tests, its guests on this CPU, and its IR against the CPU
         # (tests/arch/aarch64/test_ir_diff.c); the x86-64 ones need an x86-64 host.
         echo "    x86_64 translator tests: skipped (need an x86-64 Linux host)"
-        if ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64"; then
+        if ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/run.sh" aarch64 "$out/X/aarch64" &&
+            ZIG="$zig" CC="$cc" sh "$runtime/../tests/arch/host_emit_unified.sh" >"$out/X/host_emit.log" 2>&1; then
             pass X
         else
-            fail X "translator unit tests"
+            [ -f "$out/X/host_emit.log" ] && tail -n 30 "$out/X/host_emit.log" | sed 's/^/    /'
+            fail X "translator and host-emit unit tests"
         fi
         ;;
     *) skip X "needs an x86-64 or AArch64 Linux host" ;;

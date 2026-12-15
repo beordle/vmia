@@ -1209,8 +1209,10 @@ int instance_run(const RunSpec *spec) {
     const char *refused = unsupported(spec);
     if (refused) return fail("%s", refused);
 #if defined(__aarch64__)
-    int handed = hand_over(spec);
-    if (handed >= 0) return handed;
+    if (!spec->engine || strcmp(spec->engine, "ir-jit") != 0) {
+        int handed = hand_over(spec);
+        if (handed >= 0) return handed;
+    }
 #endif
     int framebuffer = spec->gui && !strcmp(spec->gui, "framebuffer");
     RunSpec local;

@@ -1,0 +1,1543 @@
+#!/bin/sh
+# End-to-end verification for Path B1 (refactor/56-host-emit.md):
+#   Cross-architecture native IR JIT (arch/ir/ir_jit.{h,c}):
+#     1. x86-64 host running REAL AArch64 Linux ELFs (-O0 and -O2) via aarch64/lift.c -> ir_x64_emit
+#     2. AArch64 host running REAL x86-64 Linux ELFs (-O0 and -O2) via x86_64/lift.c -> ir_a64_emit
+#   Both directions verify:
+#     - LOCKSTEP PER-BLOCK DIFFERENTIAL ORACLE: after EVERY basic block, compares IrExit and
+#       full architectural CPU state (all GPRs, SP, PC, flags, FP/SIMD regs) bit-for-bit against
+#       ir_interp_exec()!
+#     - Comprehensive ISA torture workload: 8/16/32/64/128-bit signed/unsigned math, mulh/div/rem,
+#       clz/ctz/bswap, unaligned loads/stores, sign/zero extensions, switch jump tables, indirect
+#       function pointer calls, recursion, IEEE-754 float/double (NaN/-0.0/Inf/conv), QuickSort,
+#       CRC32, and 8x8 MatMul.
+#     - Self-Modifying Code (SMC) invalidation & re-compilation test.
+#     - Exact IR_EXIT_FAULT (unmapped memory access) state parity vs ir_interp_exec().
+#     - Tiny-arena (8 KiB) forced arena-flush stress test.
+#     - Strict ASan+UBSan (AArch64) and UBSan (x86-64).
+set -eu
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+
+cd "$repo"
+. runtime/tools/sources.sh
+
+os=$(uname -s)
+arch=$(uname -m)
+zig=${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}
+if [ ! -x "$zig" ]; then
+    echo "ir_jit_cross_arch: zig not found (set ZIG=...)" >&2
+    exit 1
+fi
+
+# ---- 1. Comprehensive ISA torture C workload -> AArch64 & x86-64 ELFs (-O0 and -O2) ----
+cat >"$out/workload.c" <<'EOF'
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+
+static long sys_write(int fd, const void *buf, size_t len) {
+#if defined(__aarch64__)
+    register long x0 __asm__("x0") = fd;
+    register long x1 __asm__("x1") = (long)buf;
+    register long x2 __asm__("x2") = (long)len;
+    register long x8 __asm__("x8") = 64;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+    return x0;
+#elif defined(__x86_64__)
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(1L), "D"((long)fd), "S"(buf), "d"(len)
+                     : "rcx", "r11", "memory");
+    return ret;
+#endif
+}
+
+__attribute__((noreturn)) static void sys_exit_group(int code) {
+#if defined(__aarch64__)
+    register long x0 __asm__("x0") = code;
+    register long x8 __asm__("x8") = 94;
+    __asm__ volatile("svc #0" : : "r"(x0), "r"(x8) : "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("syscall" : : "a"(231L), "D"((long)code) : "rcx", "r11", "memory");
+#endif
+    for (;;) {}
+}
+
+static uint64_t mix64(uint64_t h, uint64_t v) {
+    h ^= v + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+    return h;
+}
+
+__attribute__((noinline)) static uint64_t fn_add(uint64_t a, uint64_t b) { return a + b * 3u; }
+__attribute__((noinline)) static uint64_t fn_xor(uint64_t a, uint64_t b) { return (a ^ b) + (a >> 5); }
+__attribute__((noinline)) static uint64_t fn_mul(uint64_t a, uint64_t b) { return a * (b | 1u); }
+__attribute__((noinline)) static uint64_t fn_rot(uint64_t a, uint64_t b) {
+    unsigned s = (unsigned)(b & 63u);
+    return s ? ((a << s) | (a >> (64u - s))) : a;
+}
+
+typedef uint64_t (*BinFn)(uint64_t, uint64_t);
+
+__attribute__((noinline)) static uint64_t dense_switch(uint32_t k, uint64_t x) {
+    switch (k & 15u) {
+    case 0:  return x + 1;
+    case 1:  return x * 3 + 7;
+    case 2:  return x ^ UINT64_C(0x55aa55aa55aa55aa);
+    case 3:  return (x << 5) | (x >> 59);
+    case 4:  return x - 12345;
+    case 5:  return (uint64_t)((int64_t)x >> 7);
+    case 6:  return (uint64_t)(uint32_t)__builtin_bswap32((uint32_t)x);
+    case 7:  return __builtin_bswap64(x);
+    case 8:  return (x & 0xff) ? (uint64_t)__builtin_ctzll(x) : 64u;
+    case 9:  return x ? (uint64_t)__builtin_clzll(x) : 64u;
+    case 10: return (uint64_t)((int64_t)x / 17);
+    case 11: return (uint64_t)((int64_t)x % 17);
+    case 12: return x / 19u;
+    case 13: return x % 19u;
+    case 14: return (uint64_t)(((unsigned __int128)x * UINT64_C(0x100000001b3)) >> 64);
+    default: return (uint64_t)(((__int128)(int64_t)x * (__int128)(int64_t)-987654321LL) >> 64);
+    }
+}
+
+__attribute__((noinline)) static uint32_t fib_rec(uint32_t n) {
+    if (n <= 1) return n;
+    return fib_rec(n - 1) + fib_rec(n - 2);
+}
+
+static uint32_t crc32_buf(const uint8_t *p, size_t n) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1u));
+    }
+    return ~crc;
+}
+
+static void qsort_u32(uint32_t *a, int lo, int hi) {
+    if (lo >= hi) return;
+    uint32_t pivot = a[(lo + hi) >> 1];
+    int i = lo, j = hi;
+    while (i <= j) {
+        while (a[i] < pivot) ++i;
+        while (a[j] > pivot) --j;
+        if (i <= j) {
+            uint32_t t = a[i]; a[i] = a[j]; a[j] = t;
+            ++i; --j;
+        }
+    }
+    if (lo < j) qsort_u32(a, lo, j);
+    if (i < hi) qsort_u32(a, i, hi);
+}
+
+__attribute__((noinline)) static uint64_t test_unaligned_and_sext(void) {
+    uint8_t raw[32];
+    for (int i = 0; i < 32; ++i) raw[i] = (uint8_t)(i * 37 + 0x85);
+    uint64_t h = 0x123456789abcdef0ULL;
+    for (int off = 0; off < 16; ++off) {
+        uint16_t u16; uint32_t u32; uint64_t u64;
+        int8_t s8 = (int8_t)raw[off];
+        __builtin_memcpy(&u16, raw + off, 2);
+        __builtin_memcpy(&u32, raw + off + 1, 4);
+        __builtin_memcpy(&u64, raw + off + 3, 8);
+        h = mix64(h, (uint64_t)(int64_t)s8);
+        h = mix64(h, (uint64_t)(int64_t)(int16_t)u16);
+        h = mix64(h, (uint64_t)(int64_t)(int32_t)u32);
+        h = mix64(h, u64);
+    }
+    return h;
+}
+
+__attribute__((noinline)) static uint64_t test_ieee754(void) {
+    volatile double a = 3.141592653589793;
+    volatile double b = -2.718281828459045;
+    volatile float fa = 1.5f;
+    volatile float fb = -0.25f;
+    uint64_t h = 0;
+    for (int i = 0; i < 16; ++i) {
+        double c = (a * b) + (double)i / 3.0;
+        float fc = (fa - fb) * (float)(i + 1) / 7.0f;
+        uint64_t db = 0; uint32_t fb_bits = 0;
+        __builtin_memcpy(&db, &c, 8);
+        __builtin_memcpy(&fb_bits, &fc, 4);
+        h = mix64(h, db);
+        h = mix64(h, (uint64_t)fb_bits);
+        h = mix64(h, (uint64_t)(int64_t)c);
+        h = mix64(h, (uint64_t)(int32_t)fc);
+        h = mix64(h, (c < a) ? 1u : 2u);
+        h = mix64(h, (fc == fa) ? 3u : 4u);
+        a = c * 0.5 + 1.0;
+        fa = fc * 0.5f - 0.125f;
+    }
+    // NaN / -0.0 / Inf comparisons
+    volatile double zero = 0.0;
+    volatile double nanv = zero / zero;
+    volatile double nzero = -0.0;
+    h = mix64(h, (nanv == nanv) ? 11u : 22u);
+    h = mix64(h, (nanv < 1.0) ? 33u : 44u);
+    h = mix64(h, (nzero == zero) ? 55u : 66u);
+    return h;
+}
+
+__attribute__((noinline)) static uint64_t test_atomics_and_div0(void) {
+    _Atomic uint8_t a8 = 0x5au;
+    _Atomic uint16_t a16 = 0x1234u;
+    _Atomic uint32_t a32 = 0xdeadbeefu;
+    _Atomic uint64_t a64 = UINT64_C(0x0123456789abcdef);
+    uint64_t h = 1;
+    h = mix64(h, atomic_fetch_add(&a8, 0x33u));
+    h = mix64(h, atomic_fetch_xor(&a8, 0xffu));
+    uint16_t e16 = 0x1234u;
+    h = mix64(h, atomic_compare_exchange_strong(&a16, &e16, 0x5678u));
+    h = mix64(h, atomic_compare_exchange_strong(&a16, &e16, 0x9999u));
+    h = mix64(h, e16);
+    h = mix64(h, atomic_fetch_sub(&a32, 0x11111111u));
+    h = mix64(h, atomic_exchange(&a32, 0xcafebabeu));
+    uint64_t e64 = UINT64_C(0x0123456789abcdef);
+    h = mix64(h, atomic_compare_exchange_strong(&a64, &e64, UINT64_C(0xfedcba9876543210)));
+    h = mix64(h, atomic_fetch_or(&a64, UINT64_C(0x00ff00ff00ff00ff)));
+    h = mix64(h, atomic_fetch_and(&a64, UINT64_C(0xfff0fff0fff0fff0)));
+    h = mix64(h, atomic_load(&a64));
+#if defined(__aarch64__)
+    uint64_t r1, r2, r3;
+    uint64_t num = UINT64_C(0x8000000000000000), neg1 = UINT64_C(0xffffffffffffffff), zero = 0;
+    __asm__ volatile("sdiv %0, %1, %2" : "=r"(r1) : "r"(num), "r"(neg1));
+    __asm__ volatile("sdiv %0, %1, %2" : "=r"(r2) : "r"(num), "r"(zero));
+    __asm__ volatile("udiv %0, %1, %2" : "=r"(r3) : "r"(num), "r"(zero));
+    h = mix64(h, r1); h = mix64(h, r2); h = mix64(h, r3);
+#endif
+    return h;
+}
+
+static void put_hex64(char *dst, uint64_t v) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 15; i >= 0; --i) {
+        dst[i] = hex[v & 0xfu];
+        v >>= 4;
+    }
+}
+
+void _start(void) {
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+
+    // 1. Dense switch jump-table + 128-bit mulh + signed/unsigned div + clz/ctz/bswap
+    uint64_t v = UINT64_C(0xfedcba9876543211);
+    for (uint32_t i = 0; i < 64; ++i) {
+        v = dense_switch(i, v);
+        hash = mix64(hash, v);
+    }
+
+    // 2. Indirect function pointer dispatch table
+    BinFn fns[4] = {fn_add, fn_xor, fn_mul, fn_rot};
+    for (uint32_t i = 0; i < 32; ++i) {
+        v = fns[i & 3u](v, (uint64_t)i * 17u + 3u);
+        hash = mix64(hash, v);
+    }
+
+    // 3. Recursion + unaligned loads/stores + sign extensions + IEEE-754 FP + atomics/div0
+    hash = mix64(hash, fib_rec(12));
+    hash = mix64(hash, test_unaligned_and_sext());
+    hash = mix64(hash, test_ieee754());
+    hash = mix64(hash, test_atomics_and_div0());
+
+    // 4. QuickSort + CRC32 + 8x8 MatMul
+    uint32_t arr[128];
+    uint32_t s = 0x13579bdfu;
+    for (int i = 0; i < 128; ++i) {
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        arr[i] = s;
+    }
+    qsort_u32(arr, 0, 127);
+    for (int r = 0; r < 12; ++r) {
+        uint32_t c = crc32_buf((const uint8_t *)arr, sizeof(arr));
+        hash = mix64(hash, c);
+        arr[r & 127] ^= c;
+    }
+
+    int32_t a[64], b[64], c[64];
+    for (int i = 0; i < 64; ++i) {
+        a[i] = (int32_t)(arr[i] & 0xff) - 128;
+        b[i] = (int32_t)(arr[i + 64] & 0xff) - 128;
+    }
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 8; ++j) {
+            int32_t sum = 0;
+            for (int k = 0; k < 8; ++k) sum += a[i * 8 + k] * b[k * 8 + j];
+            c[i * 8 + j] = sum;
+        }
+    }
+    for (int i = 0; i < 64; ++i) hash = mix64(hash, (uint64_t)(uint32_t)c[i]);
+
+    char msg[26] = "HASH=0000000000000000\n";
+    put_hex64(msg + 5, hash);
+    sys_write(1, msg, 22);
+    sys_exit_group(42);
+}
+EOF
+
+"$zig" cc -target aarch64-linux-musl -O0 -fno-sanitize=undefined -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+    "$out/workload.c" -o "$out/guest_aarch64_O0.elf"
+"$zig" cc -target aarch64-linux-musl -O2 -fno-sanitize=undefined -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+    "$out/workload.c" -o "$out/guest_aarch64_O2.elf"
+"$zig" cc -target x86_64-linux-musl -O0 -fno-sanitize=undefined -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+    "$out/workload.c" -o "$out/guest_x86_64_O0.elf"
+"$zig" cc -target x86_64-linux-musl -O2 -fno-sanitize=undefined -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+    "$out/workload.c" -o "$out/guest_x86_64_O2.elf"
+
+# ---- 2. Cross-arch ELF IR JIT + Lockstep Differential + SMC + Fault runner ----
+cat >"$out/runner.c" <<'EOF'
+#include "arch/ir/ir.h"
+#include "arch/ir/ir_cache.h"
+#include "arch/ir/ir_interp.h"
+#include "arch/ir/ir_jit.h"
+
+#if defined(IRJIT_GUEST_AARCH64)
+#include "arch/aarch64/cpu_state.h"
+#include "arch/aarch64/lift.h"
+#elif defined(IRJIT_GUEST_X86_64)
+#include "arch/x86_64/cpu_state.h"
+#include "arch/x86_64/lift.h"
+#endif
+
+#if defined(__aarch64__) || defined(__arm64__)
+#include "arch/ir/emit_aarch64.h"
+#if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
+#elif defined(__x86_64__)
+#include "arch/ir/emit_x86_64.h"
+#endif
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+
+typedef struct {
+    uint8_t e_ident[16];
+    uint16_t e_type, e_machine;
+    uint32_t e_version;
+    uint64_t e_entry, e_phoff, e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
+} Elf64Ehdr;
+
+typedef struct {
+    uint32_t p_type, p_flags;
+    uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
+} Elf64Phdr;
+
+enum { GUEST_ARENA_SIZE = 16u * 1024u * 1024u };
+
+typedef struct {
+    uint8_t *mem;
+    size_t size;
+    uint64_t entry;
+    char out_buf[1024];
+    size_t out_len;
+    int exited;
+    int exit_code;
+} GuestImage;
+
+static int load_elf(const char *path, GuestImage *img) {
+    memset(img, 0, sizeof(*img));
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsz <= (long)sizeof(Elf64Ehdr)) { fclose(f); return -1; }
+    uint8_t *raw = (uint8_t *)malloc((size_t)fsz);
+    if (!raw || fread(raw, 1, (size_t)fsz, f) != (size_t)fsz) { free(raw); fclose(f); return -1; }
+    fclose(f);
+
+    Elf64Ehdr eh;
+    memcpy(&eh, raw, sizeof(eh));
+    if (eh.e_ident[0] != 0x7f || eh.e_ident[1] != 'E' || eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F') {
+        free(raw);
+        return -1;
+    }
+
+    img->mem = (uint8_t *)calloc(1, GUEST_ARENA_SIZE);
+    if (!img->mem) { free(raw); return -1; }
+    img->size = GUEST_ARENA_SIZE;
+    uint64_t base = (eh.e_type == 3) ? 0x100000u : 0u;
+    img->entry = base + eh.e_entry;
+
+    for (uint16_t i = 0; i < eh.e_phnum; ++i) {
+        Elf64Phdr ph;
+        memcpy(&ph, raw + eh.e_phoff + (size_t)i * eh.e_phentsize, sizeof(ph));
+        if (ph.p_type != 1) continue;
+        uint64_t dst = base + ph.p_vaddr;
+        if (dst + ph.p_memsz > img->size || ph.p_offset + ph.p_filesz > (uint64_t)fsz) {
+            free(img->mem);
+            free(raw);
+            return -1;
+        }
+        if (ph.p_filesz > 0) memcpy(img->mem + dst, raw + ph.p_offset, (size_t)ph.p_filesz);
+    }
+    free(raw);
+    return 0;
+}
+
+static int mem_read(void *ctx, uint64_t addr, void *out, size_t size) {
+    GuestImage *img = (GuestImage *)ctx;
+    if (addr > img->size || size > img->size - addr) return IR_FAULT_MAPERR;
+    memcpy(out, img->mem + addr, size);
+    return 0;
+}
+
+static int mem_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    GuestImage *img = (GuestImage *)ctx;
+    if (addr > img->size || size > img->size - addr) return IR_FAULT_MAPERR;
+    memcpy(img->mem + addr, in, size);
+    return 0;
+}
+
+static size_t guest_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
+    GuestImage *img = (GuestImage *)ctx;
+    if (pc >= img->size) return 0;
+    size_t avail = img->size - (size_t)pc;
+    if (max > avail) max = avail;
+    memcpy(out, img->mem + pc, max);
+    return max;
+}
+
+static int always_writable(void *ctx, uint64_t pc, size_t len) {
+    (void)ctx; (void)pc; (void)len;
+    return 1;
+}
+
+static int guest_lift(void *ctx, IrBlock *b, uint64_t pc) {
+#if defined(IRJIT_GUEST_AARCH64)
+    AArch64LiftSource src = {.ctx = ctx, .fetch = guest_read_code};
+    AArch64LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1};
+    return aarch64_lift_block(b, pc, &src, &opt);
+#elif defined(IRJIT_GUEST_X86_64)
+    X86LiftSource src = {.ctx = ctx, .fetch = guest_read_code};
+    X86LiftOptions opt = {.max_insns = 64, .no_optimize = 0, .superblock = 1, .inline_float = 1};
+    return x86_lift_block(b, pc, &src, &opt);
+#endif
+}
+
+static int host_ir_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes) {
+#if defined(__aarch64__) || defined(__arm64__)
+    return ir_a64_emit_jit(block, out, cap_bytes, out_bytes);
+#elif defined(__x86_64__)
+    return ir_x64_emit_jit(block, out, cap_bytes, out_bytes);
+#endif
+}
+
+static void host_begin_write(void *ptr, size_t len, void *ctx) {
+    (void)ptr; (void)len; (void)ctx;
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    pthread_jit_write_protect_np(0);
+#endif
+}
+
+static void host_end_write(void *ptr, size_t used, void *ctx) {
+    (void)ctx;
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    pthread_jit_write_protect_np(1);
+    if (used > 0) sys_icache_invalidate(ptr, used);
+#elif defined(__aarch64__)
+    if (used > 0) __builtin___clear_cache((char *)ptr, (char *)ptr + used);
+#else
+    (void)ptr; (void)used;
+#endif
+}
+
+static uint8_t *alloc_exec(size_t bytes) {
+    int mflags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    mflags |= MAP_JIT;
+#endif
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, mflags, -1, 0);
+    return p == MAP_FAILED ? NULL : (uint8_t *)p;
+}
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static int handle_syscall(GuestImage *img, void *state_ptr) {
+#if defined(IRJIT_GUEST_AARCH64)
+    AArch64CpuState *s = (AArch64CpuState *)state_ptr;
+    uint64_t nr = s->x[8], a0 = s->x[0], a1 = s->x[1], a2 = s->x[2];
+    if (nr == 64 && a0 == 1) {
+        size_t n = (size_t)a2;
+        if (a1 + n <= img->size && img->out_len + n < sizeof(img->out_buf)) {
+            memcpy(img->out_buf + img->out_len, img->mem + a1, n);
+            img->out_len += n;
+            img->out_buf[img->out_len] = '\0';
+        }
+        s->x[0] = a2;
+        return 0;
+    }
+    if (nr == 94 || nr == 93) {
+        img->exited = 1;
+        img->exit_code = (int)(a0 & 0xffu);
+        return 1;
+    }
+    s->x[0] = (uint64_t)-38LL;
+    return 0;
+#elif defined(IRJIT_GUEST_X86_64)
+    X86CpuState *s = (X86CpuState *)state_ptr;
+    uint64_t nr = s->gpr[X86_RAX], a0 = s->gpr[X86_RDI], a1 = s->gpr[X86_RSI], a2 = s->gpr[X86_RDX];
+    if (nr == 1 && a0 == 1) {
+        size_t n = (size_t)a2;
+        if (a1 + n <= img->size && img->out_len + n < sizeof(img->out_buf)) {
+            memcpy(img->out_buf + img->out_len, img->mem + a1, n);
+            img->out_len += n;
+            img->out_buf[img->out_len] = '\0';
+        }
+        s->gpr[X86_RAX] = a2;
+        return 0;
+    }
+    if (nr == 231 || nr == 60) {
+        img->exited = 1;
+        img->exit_code = (int)(a0 & 0xffu);
+        return 1;
+    }
+    s->gpr[X86_RAX] = (uint64_t)-38LL;
+    return 0;
+#endif
+}
+
+// Compare full architectural state (excluding transient IR scratch spans)
+static int states_equal(const void *a_ptr, const void *b_ptr, uint64_t step, uint64_t pc) {
+#if defined(IRJIT_GUEST_AARCH64)
+    const AArch64CpuState *a = (const AArch64CpuState *)a_ptr;
+    const AArch64CpuState *b = (const AArch64CpuState *)b_ptr;
+    for (int i = 0; i < 31; ++i) {
+        if (a->x[i] != b->x[i]) {
+            fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: X%d interp=0x%llx jit=0x%llx\n",
+                    (unsigned long long)step, (unsigned long long)pc, i,
+                    (unsigned long long)a->x[i], (unsigned long long)b->x[i]);
+            return 0;
+        }
+    }
+    if (a->sp != b->sp || a->pc != b->pc || a->n != b->n || a->z != b->z || a->c != b->c || a->v != b->v) {
+        fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: SP/PC/NZCV interp=(0x%llx,0x%llx,%u%u%u%u) jit=(0x%llx,0x%llx,%u%u%u%u)\n",
+                (unsigned long long)step, (unsigned long long)pc,
+                (unsigned long long)a->sp, (unsigned long long)a->pc, a->n, a->z, a->c, a->v,
+                (unsigned long long)b->sp, (unsigned long long)b->pc, b->n, b->z, b->c, b->v);
+        return 0;
+    }
+    if (memcmp(a->vreg, b->vreg, sizeof(a->vreg)) != 0) {
+        fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: VREG mismatch\n",
+                (unsigned long long)step, (unsigned long long)pc);
+        return 0;
+    }
+    return 1;
+#elif defined(IRJIT_GUEST_X86_64)
+    const X86CpuState *a = (const X86CpuState *)a_ptr;
+    const X86CpuState *b = (const X86CpuState *)b_ptr;
+    for (int i = 0; i < 16; ++i) {
+        if (a->gpr[i] != b->gpr[i]) {
+            fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: GPR[%d] interp=0x%llx jit=0x%llx\n",
+                    (unsigned long long)step, (unsigned long long)pc, i,
+                    (unsigned long long)a->gpr[i], (unsigned long long)b->gpr[i]);
+            return 0;
+        }
+    }
+    if (a->rip != b->rip || a->cf != b->cf || a->pf != b->pf || a->af != b->af ||
+        a->zf != b->zf || a->sf != b->sf || a->of != b->of || a->df != b->df) {
+        fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: RIP/FLAGS mismatch\n",
+                (unsigned long long)step, (unsigned long long)pc);
+        return 0;
+    }
+    if (memcmp(a->fx + 160, b->fx + 160, 256) != 0) { // XMM0..XMM15
+        fprintf(stderr, "LOCKSTEP DIVERGENCE at step=%llu pc=0x%llx: XMM mismatch\n",
+                (unsigned long long)step, (unsigned long long)pc);
+        return 0;
+    }
+    return 1;
+#endif
+}
+
+static int run_lockstep(const char *elf_path, uint64_t *out_blocks, char *out_msg, IrJitStats *out_stats) {
+    GuestImage ref_img, jit_img;
+    if (load_elf(elf_path, &ref_img) != 0) return -1;
+    if (load_elf(elf_path, &jit_img) != 0) { free(ref_img.mem); return -1; }
+
+#if defined(IRJIT_GUEST_AARCH64)
+    AArch64CpuState ref_st, jit_st;
+    aarch64_cpu_state_init(&ref_st, NULL);
+    ref_st.pc = ref_img.entry; ref_st.sp = GUEST_ARENA_SIZE - 4096u;
+    jit_st = ref_st;
+    const IrGuest *guest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+    X86CpuState ref_st, jit_st;
+    x86_cpu_state_init(&ref_st, NULL);
+    ref_st.rip = ref_img.entry; ref_st.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+    jit_st = ref_st;
+    const IrGuest *guest = &x86_ir_guest;
+#endif
+
+    _Atomic uint64_t gen = 1;
+    IrMemory ref_mem = {.ctx = &ref_img, .delta = (uintptr_t)ref_img.mem, .limit = ref_img.size, .read = mem_read, .write = mem_write};
+    IrMemory jit_mem = {.ctx = &jit_img, .delta = (uintptr_t)jit_img.mem, .limit = jit_img.size, .read = mem_read, .write = mem_write};
+    IrCacheHost ref_host = {.ctx = &ref_img, .guest = guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen, .owner = 1};
+    IrCacheHost jit_host = {.ctx = &jit_img, .guest = guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen, .owner = 2};
+
+    IrCache cache; IrInterp interp;
+    if (ir_cache_init(&cache, 10, 0) != 0) { free(ref_img.mem); free(jit_img.mem); return -2; }
+    ir_interp_init(&interp);
+
+    size_t arena_sz = 2u * 1024u * 1024u;
+    uint8_t *arena = alloc_exec(arena_sz);
+    IrJit jit;
+    IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    if (!arena || ir_jit_init(&jit, host_ir_emit, arena, arena_sz, &eops, 10) != 0) {
+        if (arena) munmap(arena, arena_sz);
+        ir_interp_destroy(&interp); ir_cache_destroy(&cache);
+        free(ref_img.mem); free(jit_img.mem);
+        return -3;
+    }
+    ir_jit_enable_fast(&jit, NULL, NULL);
+
+    int rc = 0;
+    uint64_t steps = 0;
+    while (!ref_img.exited && !jit_img.exited) {
+        uint64_t pc = 0;
+        memcpy(&pc, (const uint8_t *)&ref_st + guest->pc_offset, sizeof(pc));
+        const IrInterpCode *code = ir_cache_block(&cache, &ref_host, pc);
+        if (!code) { rc = -4; break; }
+        IrExit rex = {0}, jex = {0};
+        if (ir_interp_exec(&interp, code, &ref_st, &ref_mem, &rex) != 0) { rc = -5; break; }
+        if (ir_jit_step(&jit, &jit_host, &jit_st, &jit_mem, &jex) != 0) { rc = -6; break; }
+
+        if (rex.kind != jex.kind || rex.trap != jex.trap || rex.fault != jex.fault ||
+            rex.write != jex.write || rex.pc != jex.pc || rex.info != jex.info) {
+            fprintf(stderr, "LOCKSTEP EXIT DIVERGENCE at step=%llu pc=0x%llx: interp(k=%u,t=%u,f=%u,pc=0x%llx) jit(k=%u,t=%u,f=%u,pc=0x%llx)\n",
+                    (unsigned long long)steps, (unsigned long long)pc,
+                    rex.kind, rex.trap, rex.fault, (unsigned long long)rex.pc,
+                    jex.kind, jex.trap, jex.fault, (unsigned long long)jex.pc);
+            rc = -7;
+            break;
+        }
+        if (!states_equal(&ref_st, &jit_st, steps, pc)) { rc = -8; break; }
+        steps++;
+
+        if (rex.kind == IR_EXIT_SYSCALL) {
+            int rdone = handle_syscall(&ref_img, &ref_st);
+            int jdone = handle_syscall(&jit_img, &jit_st);
+            if (rdone != jdone) { rc = -9; break; }
+            if (rdone) break;
+        } else if (rex.kind != IR_EXIT_JUMP) {
+            fprintf(stderr, "unexpected lockstep exit kind=%u trap=%u fault=%u pc=0x%llx\n",
+                    rex.kind, rex.trap, rex.fault, (unsigned long long)rex.pc);
+            rc = -10;
+            break;
+        }
+    }
+
+    if (rc == 0 && (ref_img.exit_code != 42 || jit_img.exit_code != 42 || strcmp(ref_img.out_buf, jit_img.out_buf) != 0)) {
+        rc = -11;
+    }
+    if (out_blocks) *out_blocks = steps;
+    if (out_msg) strcpy(out_msg, jit_img.out_buf);
+    if (out_stats) *out_stats = jit.stats;
+
+    ir_jit_destroy(&jit);
+    munmap(arena, arena_sz);
+    ir_interp_destroy(&interp);
+    ir_cache_destroy(&cache);
+    free(ref_img.mem);
+    free(jit_img.mem);
+    return rc;
+}
+
+// Test Self-Modifying Code (SMC) invalidation + exact IR_EXIT_FAULT parity
+static int test_smc_and_fault(void) {
+    GuestImage img = {0};
+    img.mem = (uint8_t *)calloc(1, 65536);
+    img.size = 65536;
+    uint64_t code_pc = 0x1000;
+    uint64_t fault_pc = 0x2000;
+
+#if defined(IRJIT_GUEST_AARCH64)
+    // Code at 0x1000: movz x0, #0x1111; svc #0
+    uint32_t insn_v1[2] = {0xd2822220u, 0xd4000001u};
+    // Code at 0x1000 after SMC: movz x0, #0x2222; svc #0
+    uint32_t insn_v2[2] = {0xd2844440u, 0xd4000001u};
+    // Fault code at 0x2000: ldr x0, [x1]
+    uint32_t insn_flt[1] = {0xf9400020u};
+    memcpy(img.mem + code_pc, insn_v1, sizeof(insn_v1));
+    memcpy(img.mem + fault_pc, insn_flt, sizeof(insn_flt));
+    const IrGuest *guest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+    // Code at 0x1000: mov eax, 0x1111; syscall
+    uint8_t insn_v1[7] = {0xb8, 0x11, 0x11, 0x00, 0x00, 0x0f, 0x05};
+    // Code at 0x1000 after SMC: mov eax, 0x2222; syscall
+    uint8_t insn_v2[7] = {0xb8, 0x22, 0x22, 0x00, 0x00, 0x0f, 0x05};
+    // Fault code at 0x2000: mov rax, [rdi]
+    uint8_t insn_flt[3] = {0x48, 0x8b, 0x07};
+    memcpy(img.mem + code_pc, insn_v1, sizeof(insn_v1));
+    memcpy(img.mem + fault_pc, insn_flt, sizeof(insn_flt));
+    const IrGuest *guest = &x86_ir_guest;
+#endif
+
+    _Atomic uint64_t gen = 1;
+    IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = mem_read, .write = mem_write};
+    IrCacheHost host = {
+        .ctx = &img, .guest = guest, .read_code = guest_read_code, .lift = guest_lift,
+        .generation = &gen, .writable = always_writable, .owner = 1,
+    };
+    uint8_t *arena = alloc_exec(65536);
+    IrJit jit;
+    IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    if (!arena || ir_jit_init(&jit, host_ir_emit, arena, 65536, &eops, 6) != 0) { free(img.mem); return -1; }
+    ir_jit_enable_fast(&jit, NULL, NULL);
+
+    int rc = 0;
+#if defined(IRJIT_GUEST_AARCH64)
+    AArch64CpuState st;
+    aarch64_cpu_state_init(&st, NULL);
+    st.pc = code_pc;
+    IrExit ex = {0};
+    if (ir_jit_step(&jit, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL || st.x[0] != 0x1111u) rc = -2;
+    // Now overwrite guest code in-place (SMC) WITHOUT bumping gen!
+    memcpy(img.mem + code_pc, insn_v2, sizeof(insn_v2));
+    st.pc = code_pc; st.x[0] = 0;
+    if (rc == 0 && (ir_jit_step(&jit, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL || st.x[0] != 0x2222u ||
+                    jit.stats.smc_invalidations == 0)) rc = -3;
+    // Exact IR_EXIT_FAULT parity vs ir_interp
+    AArch64CpuState rst, jst;
+    aarch64_cpu_state_init(&rst, NULL);
+    rst.pc = fault_pc; rst.x[1] = 0x70000000ULL;
+    jst = rst;
+    IrExit rex = {0}, jex = {0};
+    IrBlock fb; ir_block_init(&fb, guest); guest_lift(&img, &fb, fault_pc);
+    IrInterp inp; ir_interp_init(&inp);
+    ir_interp_run(&inp, &fb, &rst, &mem, &rex);
+    ir_jit_step(&jit, &host, &jst, &mem, &jex);
+    if (rc == 0 && (jex.kind != IR_EXIT_FAULT || jex.fault != rex.fault || jex.write != rex.write ||
+                    jex.info != 0x70000000ULL || jex.pc != rex.pc)) rc = -4;
+    ir_interp_destroy(&inp); ir_block_destroy(&fb);
+#elif defined(IRJIT_GUEST_X86_64)
+    X86CpuState st;
+    x86_cpu_state_init(&st, NULL);
+    st.rip = code_pc;
+    IrExit ex = {0};
+    if (ir_jit_step(&jit, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL || st.gpr[X86_RAX] != 0x1111u) rc = -2;
+    memcpy(img.mem + code_pc, insn_v2, sizeof(insn_v2));
+    st.rip = code_pc; st.gpr[X86_RAX] = 0;
+    if (rc == 0 && (ir_jit_step(&jit, &host, &st, &mem, &ex) != 0 || ex.kind != IR_EXIT_SYSCALL ||
+                    st.gpr[X86_RAX] != 0x2222u || jit.stats.smc_invalidations == 0)) rc = -3;
+    X86CpuState rst, jst;
+    x86_cpu_state_init(&rst, NULL);
+    rst.rip = fault_pc; rst.gpr[X86_RDI] = 0x70000000ULL;
+    jst = rst;
+    IrExit rex = {0}, jex = {0};
+    IrBlock fb; ir_block_init(&fb, guest); guest_lift(&img, &fb, fault_pc);
+    IrInterp inp; ir_interp_init(&inp);
+    ir_interp_run(&inp, &fb, &rst, &mem, &rex);
+    ir_jit_step(&jit, &host, &jst, &mem, &jex);
+    if (rc == 0 && (jex.kind != IR_EXIT_FAULT || jex.fault != rex.fault || jex.write != rex.write ||
+                    jex.info != 0x70000000ULL || jex.pc != rex.pc)) rc = -4;
+    ir_interp_destroy(&inp); ir_block_destroy(&fb);
+#endif
+
+    // Audit regressions:
+    //  a) wraparound address (UINT64_MAX - 2, size=8) & straddling limit (limit - 4, size=8) must fault
+    //  b) IR_V128 IR_EQ/IR_NE differing only in upper 64 bits + 64-bit cond=0x100000000ULL in IR_SELECT/IR_EXIT_IF
+    if (rc == 0) {
+        uint64_t bad_addrs[2] = {UINT64_MAX - 2u, img.size - 4u};
+        for (int k = 0; k < 2 && rc == 0; ++k) {
+            IrExit jex = {0};
+#if defined(IRJIT_GUEST_AARCH64)
+            AArch64CpuState jst; aarch64_cpu_state_init(&jst, NULL);
+            jst.pc = fault_pc; jst.x[1] = bad_addrs[k];
+#elif defined(IRJIT_GUEST_X86_64)
+            X86CpuState jst; x86_cpu_state_init(&jst, NULL);
+            jst.rip = fault_pc; jst.gpr[X86_RDI] = bad_addrs[k];
+#endif
+            if (ir_jit_step(&jit, &host, &jst, &mem, &jex) != 0 || jex.kind != IR_EXIT_FAULT || jex.info != bad_addrs[k]) {
+                rc = -7 - k;
+            }
+        }
+    }
+    if (rc == 0) {
+        // Direct IR block test: V128 EQ/NE upper-64-bit diff + 64-bit cond 0x100000000ULL in SELECT & EXIT_IF
+        IrBlock b;
+        ir_block_init(&b, guest);
+        ir_block_reset(&b, 0x3000);
+        ir_begin_insn(&b, 0x3000);
+        IrValue c_hi = ir_const(&b, IR_I64, UINT64_C(0x100000000));
+        IrValue v_yes = ir_const(&b, IR_I64, 0xaaaa);
+        IrValue v_no = ir_const(&b, IR_I64, 0xbbbb);
+        IrValue sel = ir_select(&b, c_hi, v_yes, v_no);
+        // V128 EQ/NE on two vectors differing only in upper 64 bits (stored in guest state scratch)
+        uint32_t voff0 = guest->scratch_offset;
+        uint32_t voff1 = guest->scratch_offset + 16u;
+        IrValue va = ir_get(&b, IR_V128, voff0);
+        IrValue vb = ir_get(&b, IR_V128, voff1);
+        IrValue veq = ir_cmp(&b, IR_EQ, va, vb);
+        IrValue vne = ir_cmp(&b, IR_NE, va, vb);
+        ir_put(&b, voff0 + 32u, sel);
+        ir_put(&b, voff0 + 40u, ir_conv(&b, IR_ZEXT, IR_I64, veq));
+        ir_put(&b, voff0 + 48u, ir_conv(&b, IR_ZEXT, IR_I64, vne));
+        ir_exit_if(&b, c_hi, IR_TRAP_NONE, 0x4444u);
+        ir_term_jump(&b, 0x5555u);
+
+        size_t emitted = 0;
+        host_begin_write(arena, 65536, NULL);
+        int erc = host_ir_emit(&b, arena, 65536, &emitted);
+        host_end_write(arena, erc == 0 ? emitted : 0, NULL);
+        if (erc != 0) {
+            rc = -9;
+        } else {
+            uint8_t *rst = (uint8_t *)calloc(1, guest->state_size);
+            uint8_t *jst = (uint8_t *)calloc(1, guest->state_size);
+            uint64_t v0[2] = {0x1111, 0xaaaa};
+            uint64_t v1[2] = {0x1111, 0xbbbb};
+            memcpy(rst + voff0, v0, 16); memcpy(rst + voff1, v1, 16);
+            memcpy(jst, rst, guest->state_size);
+            IrExit rex = {0}, jex = {0};
+            IrInterp inp; ir_interp_init(&inp);
+            ir_interp_run(&inp, &b, rst, &mem, &rex);
+            uint64_t *vals = (uint64_t *)calloc((size_t)(b.nops ? b.nops : 1) * 2u, sizeof(uint64_t));
+            IrJitFastCtx *dctx = (IrJitFastCtx *)calloc(1, sizeof(*dctx));
+            ir_jit_tlb_flush(dctx);
+            ir_jit_chain_flush(dctx);
+            dctx->exit = &jex;
+            dctx->values = vals;
+            ((IrJitBlockFn)(uintptr_t)arena)(jst, &mem, &jex, vals, dctx);
+            free(dctx);
+            uint64_t jsel = 0, jeq = 9, jne = 9;
+            memcpy(&jsel, jst + voff0 + 32u, 8);
+            memcpy(&jeq, jst + voff0 + 40u, 8);
+            memcpy(&jne, jst + voff0 + 48u, 8);
+            if (jex.kind != IR_EXIT_JUMP || jex.pc != 0x4444u || rex.pc != 0x4444u ||
+                jsel != 0xaaaau || jeq != 0u || jne != 1u ||
+                memcmp(rst + voff0 + 32u, jst + voff0 + 32u, 24) != 0) {
+                fprintf(stderr, "DIRECT IR REGRESSION FAILED: pc=0x%llx sel=0x%llx eq=%llu ne=%llu\n",
+                        (unsigned long long)jex.pc, (unsigned long long)jsel,
+                        (unsigned long long)jeq, (unsigned long long)jne);
+                rc = -10;
+            }
+            free(vals); ir_interp_destroy(&inp); free(rst); free(jst);
+        }
+        ir_block_destroy(&b);
+    }
+    // c) Adversarial IR_OP_COLD mid-block fault state + flag recovery vs hot fallthrough
+    if (rc == 0) {
+        uint64_t cold_pc = 0x3800u;
+#if defined(IRJIT_GUEST_AARCH64)
+        // insn0: adds x0, x0, x2 (sets x0 + NZCV, ALL marked IR_OP_COLD because insn2 kills x0 & NZCV!)
+        // insn1: ldr x4, [x1]    (faults when x1=0x70000000, succeeds when x1=0x4000)
+        // insn2: subs x0, x3, #1 (kills x0 + NZCV)
+        // insn3: svc #0
+        uint32_t c_insns[4] = {0xab020000u, 0xf9400024u, 0xf1000460u, 0xd4000001u};
+        memcpy(img.mem + cold_pc, c_insns, sizeof(c_insns));
+#elif defined(IRJIT_GUEST_X86_64)
+        // insn0: add rax, rdx    (48 01 d0 -> sets RAX + CF/PF/AF/ZF/SF/OF, ALL marked IR_OP_COLD!)
+        // insn1: mov r8, [rdi]   (4c 8b 07 -> faults when rdi=0x70000000, succeeds when rdi=0x4000)
+        // insn2: sub rax, rcx    (48 29 c8 -> kills RAX + CF/PF/AF/ZF/SF/OF)
+        // insn3: syscall         (0f 05)
+        uint8_t c_insns[11] = {0x48, 0x01, 0xd0, 0x4c, 0x8b, 0x07, 0x48, 0x29, 0xc8, 0x0f, 0x05};
+        memcpy(img.mem + cold_pc, c_insns, sizeof(c_insns));
+#endif
+        uint64_t mval = UINT64_C(0xdeadbeefcafebabe);
+        memcpy(img.mem + 0x4000u, &mval, 8);
+        IrBlock cb; ir_block_init(&cb, guest);
+        guest_lift(&img, &cb, cold_pc);
+        int saw_cold = 0;
+        for (uint32_t i = 0; i < cb.nops; ++i) if (cb.ops[i].flags & IR_OP_COLD) saw_cold = 1;
+        if (!saw_cold) rc = -20;
+        IrInterp inp; ir_interp_init(&inp);
+        uint64_t addrs[2] = {0x70000000ULL, 0x4000ULL};
+        for (int t = 0; t < 2 && rc == 0; ++t) {
+#if defined(IRJIT_GUEST_AARCH64)
+            AArch64CpuState rst, jst;
+            aarch64_cpu_state_init(&rst, NULL);
+            rst.pc = cold_pc;
+            rst.x[0] = UINT64_C(0x7fffffffffffffff);
+            rst.x[1] = addrs[t];
+            rst.x[2] = 3u; // triggers signed overflow V=1 + N=1 on ADDS!
+            rst.x[3] = 0x55u;
+#elif defined(IRJIT_GUEST_X86_64)
+            X86CpuState rst, jst;
+            x86_cpu_state_init(&rst, NULL);
+            rst.rip = cold_pc;
+            rst.gpr[X86_RAX] = UINT64_C(0x7fffffffffffffff);
+            rst.gpr[X86_RDI] = addrs[t];
+            rst.gpr[X86_RDX] = 4u; // triggers OF=1, SF=1, AF=1, PF=1/0 on ADD!
+            rst.gpr[X86_RCX] = 0x55u;
+#endif
+            jst = rst;
+            IrExit rex = {0}, jex = {0};
+            ir_interp_run(&inp, &cb, &rst, &mem, &rex);
+            ir_jit_step(&jit, &host, &jst, &mem, &jex);
+            if (rex.kind != jex.kind || rex.pc != jex.pc || rex.info != jex.info ||
+                !states_equal(&rst, &jst, (uint64_t)(9000 + t), cold_pc)) {
+                rc = -21 - t;
+            }
+        }
+        ir_interp_destroy(&inp);
+        ir_block_destroy(&cb);
+    }
+    // d) Adversarial FP canonical NaN / FTOSI saturation / V128 aligned-fault & SIMD ops vs ir_interp
+    if (rc == 0) {
+        static const uint64_t fp64_cases[] = {
+            UINT64_C(0x0000000000000000), UINT64_C(0x8000000000000000), // +0.0, -0.0
+            UINT64_C(0x3ff8000000000000), UINT64_C(0xc004000000000000), // 1.5, -2.5
+            UINT64_C(0x7ff0000000000000), UINT64_C(0xfff0000000000000), // +Inf, -Inf
+            UINT64_C(0x7ff8000000001234), UINT64_C(0xfff8000000005678), // +QNaN(payload), -QNaN(payload)
+            UINT64_C(0x41e0000000000000), UINT64_C(0xc1e0000000000000), // +2^31, -2^31
+            UINT64_C(0x43e0000000000000), UINT64_C(0xc3e0000000000000), // +2^63, -2^63
+            UINT64_C(0x0000000000000001),                               // subnormal
+        };
+        IrInterp inp; ir_interp_init(&inp);
+        for (size_t ca = 0; ca < sizeof(fp64_cases)/sizeof(fp64_cases[0]) && rc == 0; ++ca) {
+            uint64_t xa = fp64_cases[ca];
+            uint64_t xb = fp64_cases[(ca * 3 + 1) % (sizeof(fp64_cases)/sizeof(fp64_cases[0]))];
+            IrBlock fb; ir_block_init(&fb, guest);
+            ir_block_reset(&fb, 0x3900);
+            ir_begin_insn(&fb, 0x3900);
+            IrValue a = ir_const(&fb, IR_I64, xa), b = ir_const(&fb, IR_I64, xb);
+            IrValue af = ir_conv(&fb, IR_FCVT, IR_I32, a), bf = ir_conv(&fb, IR_FCVT, IR_I32, b);
+            uint64_t out_va = 0x4200u, ipc = 0x3900u;
+            IrValue r0 = ir_bin(&fb, IR_FADD, a, b);
+            IrValue r1 = ir_bin(&fb, IR_FSUB, a, b);
+            IrValue r2 = ir_bin(&fb, IR_FMUL, a, b);
+            IrValue r3 = ir_bin(&fb, IR_FDIV, a, b);
+            IrValue r4 = ir_un(&fb, IR_FSQRT, a);
+            IrValue r5 = ir_conv(&fb, IR_FTOSI, IR_I64, a);
+            IrValue r6 = ir_conv(&fb, IR_ZEXT, IR_I64, ir_conv(&fb, IR_FTOSI, IR_I32, a));
+            IrValue r7 = ir_conv(&fb, IR_FCVT, IR_I64, ir_bin(&fb, IR_FDIV, af, bf));
+            IrValue c_eq = ir_cmp(&fb, IR_FEQ, a, b);
+            IrValue c_lt = ir_cmp(&fb, IR_FLT, a, b);
+            IrValue c_le = ir_cmp(&fb, IR_FLE, a, b);
+            IrValue c_pack = ir_bin(&fb, IR_OR, c_eq,
+                             ir_bin(&fb, IR_OR, ir_bin(&fb, IR_SHL, c_lt, ir_const(&fb, IR_I32, 1)),
+                                    ir_bin(&fb, IR_SHL, c_le, ir_const(&fb, IR_I32, 2))));
+            IrValue r8 = ir_conv(&fb, IR_ZEXT, IR_I64, c_pack);
+            // V128 ops: VSPLAT, VBSHL(5), VBSHR(3), VADD(2), VSHLI/VSARI/VSHRI, VSHUF32(0x1b), VMOVMSK8
+            IrValue va = ir_vec(&fb, IR_VSPLAT, 2, ir_conv(&fb, IR_TRUNC, IR_I32, a), IR_NONE);
+            IrValue vb = ir_vec_imm(&fb, IR_VBSHL, va, 5);
+            IrValue vc = ir_vec_imm(&fb, IR_VBSHR, vb, 3);
+            IrValue vd = ir_vec(&fb, IR_VADD, 2, va, vc);
+            vd = ir_bin(&fb, IR_XOR, ir_vec(&fb, IR_VSHLI, 2, vd, ir_const(&fb, IR_I64, 7)),
+                        ir_vec(&fb, IR_VSARI, 2, vd, ir_const(&fb, IR_I64, 3)));
+            vd = ir_bin(&fb, IR_XOR, vd, ir_vec(&fb, IR_VSHRI, 2, vd, ir_const(&fb, IR_I64, 99)));
+            IrValue ve = ir_vec_imm(&fb, IR_VSHUF32, vd, 0x1bu);
+            IrValue vm = ir_vec_imm(&fb, IR_VMOVMSK8, ve, 0);
+            ir_store(&fb, ir_const(&fb, IR_I64, 0x4100u), ve, IR_MEM_ALIGNED);
+            ir_begin_insn(&fb, ipc += 4);
+            IrValue vl = ir_load(&fb, IR_V128, ir_const(&fb, IR_I64, 0x4100u), IR_MEM_ALIGNED);
+            IrValue r9 = ir_conv(&fb, IR_TRUNC, IR_I64, vl);
+            IrValue r10 = ir_conv(&fb, IR_ZEXT, IR_I64, vm);
+            IrValue outs[11] = {r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10};
+            for (unsigned q = 0; q < 11; ++q) {
+                ir_begin_insn(&fb, ipc += 4);
+                ir_store(&fb, ir_const(&fb, IR_I64, out_va + q * 8u), outs[q], 0);
+            }
+            ir_term_jump(&fb, 0x5000);
+            char why[128] = {0};
+            if (ir_check(&fb, why, sizeof(why)) != 0) {
+                fprintf(stderr, "FP/V128 test IR malformed: %s\n", why);
+                rc = -25;
+                ir_block_destroy(&fb);
+                break;
+            }
+
+            size_t emitted = 0;
+            host_begin_write(arena, 65536, NULL);
+            int erc = host_ir_emit(&fb, arena, 65536, &emitted);
+            host_end_write(arena, erc == 0 ? emitted : 0, NULL);
+            if (erc != 0) { rc = -23; ir_block_destroy(&fb); break; }
+            uint8_t *rst = (uint8_t *)calloc(1, guest->state_size);
+            uint8_t *jst = (uint8_t *)calloc(1, guest->state_size);
+            uint8_t ref_out[88] = {0}, jit_out[88] = {0};
+            IrExit rex = {0}, jex = {0};
+            memset(img.mem + out_va, 0, 88);
+            ir_interp_run(&inp, &fb, rst, &mem, &rex);
+            memcpy(ref_out, img.mem + out_va, 88);
+            memset(img.mem + out_va, 0xff, 88);
+            uint64_t *vals = (uint64_t *)calloc((size_t)fb.nops * 2u, sizeof(uint64_t));
+            IrJitFastCtx *dctx = (IrJitFastCtx *)calloc(1, sizeof(*dctx));
+            ir_jit_tlb_flush(dctx); ir_jit_chain_flush(dctx);
+            dctx->exit = &jex; dctx->values = vals;
+            ((IrJitBlockFn)(uintptr_t)arena)(jst, &mem, &jex, vals, dctx);
+            memcpy(jit_out, img.mem + out_va, 88);
+            if (memcmp(ref_out, jit_out, 88) != 0) {
+                fprintf(stderr, "FP/V128 ADVERSARIAL MISMATCH at case %zu (xa=0x%llx xb=0x%llx)\n",
+                        ca, (unsigned long long)xa, (unsigned long long)xb);
+                for (int q = 0; q < 11; ++q) {
+                    uint64_t rv, jv;
+                    memcpy(&rv, ref_out + q * 8, 8);
+                    memcpy(&jv, jit_out + q * 8, 8);
+                    if (rv != jv)
+                        fprintf(stderr, "  slot %d: ref=0x%016llx jit=0x%016llx\n",
+                                q, (unsigned long long)rv, (unsigned long long)jv);
+                }
+                rc = -24;
+            }
+            free(dctx); free(vals); free(rst); free(jst);
+            ir_block_destroy(&fb);
+        }
+        ir_interp_destroy(&inp);
+    }
+    // e) Unmapped / NX fetch fault (read_code == 0 -> IR_TRAP_FETCH) must exit cleanly and never stick in cache
+    if (rc == 0) {
+        uint64_t fetch_fault_pc = 0xf000u;
+        size_t saved_sz = img.size;
+        img.size = fetch_fault_pc; // fetch_fault_pc is now unmapped (guest_read_code returns 0)
+        mem.limit = img.size;
+        IrExit fex = {0};
+#if defined(IRJIT_GUEST_AARCH64)
+        AArch64CpuState fst; aarch64_cpu_state_init(&fst, NULL);
+        fst.pc = fetch_fault_pc;
+        if (ir_jit_step(&jit, &host, &fst, &mem, &fex) != 0 ||
+            fex.kind != IR_EXIT_TRAP || fex.trap != IR_TRAP_FETCH || fex.pc != fetch_fault_pc) {
+            rc = -26;
+        }
+        // Simulate SIGSEGV handler mapping executable code at fetch_fault_pc without even needing a flush:
+        img.size = saved_sz;
+        mem.limit = img.size;
+        memcpy(img.mem + fetch_fault_pc, insn_v2, sizeof(insn_v2));
+        fst.pc = fetch_fault_pc; fst.x[0] = 0;
+        memset(&fex, 0, sizeof(fex));
+        if (rc == 0 && (ir_jit_step(&jit, &host, &fst, &mem, &fex) != 0 ||
+                        fex.kind != IR_EXIT_SYSCALL || fst.x[0] != 0x2222u)) {
+            rc = -27;
+        }
+#elif defined(IRJIT_GUEST_X86_64)
+        X86CpuState fst; x86_cpu_state_init(&fst, NULL);
+        fst.rip = fetch_fault_pc;
+        if (ir_jit_step(&jit, &host, &fst, &mem, &fex) != 0 ||
+            fex.kind != IR_EXIT_TRAP || fex.trap != IR_TRAP_FETCH || fex.pc != fetch_fault_pc) {
+            rc = -26;
+        }
+        img.size = saved_sz;
+        mem.limit = img.size;
+        memcpy(img.mem + fetch_fault_pc, insn_v2, sizeof(insn_v2));
+        fst.rip = fetch_fault_pc; fst.gpr[X86_RAX] = 0;
+        memset(&fex, 0, sizeof(fex));
+        if (rc == 0 && (ir_jit_step(&jit, &host, &fst, &mem, &fex) != 0 ||
+                        fex.kind != IR_EXIT_SYSCALL || fst.gpr[X86_RAX] != 0x2222u)) {
+            rc = -27;
+        }
+#endif
+    }
+    ir_jit_destroy(&jit);
+    // Audit regressions: unaligned code_buf must be rejected; destroyed IrJit must safely fail step/run
+    if (rc == 0) {
+        IrJit bad_jit;
+        if (ir_jit_init(&bad_jit, host_ir_emit, arena + 1, 65535, &eops, 6) == 0) {
+            ir_jit_destroy(&bad_jit);
+            rc = -5;
+        }
+        IrExit dummy_ex = {0};
+        if (ir_jit_step(&jit, &host, &st, &mem, &dummy_ex) == 0) rc = -6;
+    }
+    munmap(arena, 65536);
+    free(img.mem);
+    return rc;
+}
+
+static int run_arena_flush_stress(const char *elf_path, const char *want_msg, uint64_t *out_flushes) {
+    GuestImage img;
+    if (load_elf(elf_path, &img) != 0) return -1;
+#if defined(IRJIT_GUEST_AARCH64)
+    AArch64CpuState st; aarch64_cpu_state_init(&st, NULL);
+    st.pc = img.entry; st.sp = GUEST_ARENA_SIZE - 4096u;
+    const IrGuest *guest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+    X86CpuState st; x86_cpu_state_init(&st, NULL);
+    st.rip = img.entry; st.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+    const IrGuest *guest = &x86_ir_guest;
+#endif
+    _Atomic uint64_t gen = 1;
+    IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = mem_read, .write = mem_write};
+    IrCacheHost host = {.ctx = &img, .guest = guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen, .owner = 1};
+    uint8_t *arena = alloc_exec(8192u);
+    IrJit jit;
+    IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    if (!arena || ir_jit_init(&jit, host_ir_emit, arena, 8192u, &eops, 6) != 0) { free(img.mem); return -2; }
+    ir_jit_enable_fast(&jit, NULL, NULL);
+    int rc = 0;
+    while (!img.exited) {
+        IrExit ex; uint64_t ran = 0;
+        if (ir_jit_run(&jit, &host, &st, &mem, 100000, &ran, &ex) != 0) { rc = -3; break; }
+        if (ex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img, &st)) break; }
+        else if (ex.kind != IR_EXIT_JUMP) { rc = -4; break; }
+    }
+    if (rc == 0 && (img.exit_code != 42 || strcmp(img.out_buf, want_msg) != 0 || jit.stats.arena_flushes == 0)) rc = -5;
+    if (out_flushes) *out_flushes = jit.stats.arena_flushes;
+    ir_jit_destroy(&jit);
+    munmap(arena, 8192u);
+    free(img.mem);
+    return rc;
+}
+
+typedef struct {
+    uint64_t code_lo, code_hi;
+    uint64_t ino;
+} TestShareRegion;
+
+static int test_share_key_cb(void *ctx, uint64_t pc, size_t len, IrJitShareKey *out) {
+    const TestShareRegion *r = (const TestShareRegion *)ctx;
+    size_t span = len ? len : 1u;
+    if (pc < r->code_lo || span > r->code_hi - pc) return 0;
+    *out = (IrJitShareKey){
+        .dev = 0x1234u,
+        .ino = r->ino,
+        .file_size = r->code_hi - r->code_lo,
+        .mtime_ns = UINT64_C(1700000000123456789),
+        .ctime_ns = UINT64_C(1700000000123456789),
+        .file_offset = pc - r->code_lo,
+        .pc = pc,
+        .flavor = 0x77u,
+    };
+    return 1;
+}
+
+// Cross-process shared code cache test (under ASan/UBSan):
+//  1) Process 1 compiles & publishes all read-only ELF blocks, then is completely destroyed & freed.
+//  2) Process 2 runs in a separate GuestImage + tiny 8 KiB private arena -> 100% shared_hits, 0 compiles!
+//  3) Process 3 maps mutated bytes under the exact same file key (DT_TEXTREL / racily-dirty simulation)
+//     -> byte verification rejects stale shared entry (shared_hits == 0) and runs mutated code!
+static int test_ir_jit_share(const char *elf_path, const char *want_msg) {
+    size_t meta_cap = 2u * 1024u * 1024u;
+    size_t code_cap = 512u * 1024u;
+    void *meta_buf = NULL;
+    if (posix_memalign(&meta_buf, 16, meta_cap) != 0 || !meta_buf) return -1;
+    uint8_t *code_buf = alloc_exec(code_cap);
+    if (!code_buf) { free(meta_buf); return -2; }
+
+    IrJitShareExecOps sops = {.begin_write = host_begin_write, .end_write = host_end_write};
+    IrJitShare share;
+    if (ir_jit_share_init(&share, (uint8_t *)meta_buf, meta_cap, code_buf, code_cap, &sops) != 0) {
+        munmap(code_buf, code_cap); free(meta_buf); return -3;
+    }
+    IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
+
+    uint64_t p1_shared_compiled = 0;
+    uint64_t entry_pc = 0;
+    TestShareRegion reg = {.code_lo = 0, .code_hi = 0x800000u, .ino = 0x998877u};
+
+    // Process 1: cold compile & publish, then completely destroy jit1 & img1 (ASan UAF check on &entry->block!)
+    {
+        GuestImage img1;
+        if (load_elf(elf_path, &img1) != 0) { munmap(code_buf, code_cap); free(meta_buf); return -4; }
+        entry_pc = img1.entry;
+#if defined(IRJIT_GUEST_AARCH64)
+        AArch64CpuState st1; aarch64_cpu_state_init(&st1, NULL);
+        st1.pc = img1.entry; st1.sp = GUEST_ARENA_SIZE - 4096u;
+        const IrGuest *guest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+        X86CpuState st1; x86_cpu_state_init(&st1, NULL);
+        st1.rip = img1.entry; st1.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+        const IrGuest *guest = &x86_ir_guest;
+#endif
+        _Atomic uint64_t gen1 = 1;
+        IrMemory mem1 = {.ctx = &img1, .delta = (uintptr_t)img1.mem, .limit = img1.size, .read = mem_read, .write = mem_write};
+        IrCacheHost host1 = {.ctx = &img1, .guest = guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen1, .owner = 101};
+        uint8_t *priv1 = alloc_exec(65536u);
+        IrJit jit1;
+        if (!priv1 || ir_jit_init(&jit1, host_ir_emit, priv1, 65536u, &eops, 10) != 0) {
+            if (priv1) munmap(priv1, 65536u);
+            free(img1.mem); munmap(code_buf, code_cap); free(meta_buf); return -5;
+        }
+        ir_jit_enable_fast(&jit1, NULL, NULL);
+        ir_jit_attach_share(&jit1, &share, test_share_key_cb, &reg);
+        int rc = 0;
+        while (!img1.exited) {
+            IrExit ex; uint64_t ran = 0;
+            if (ir_jit_run(&jit1, &host1, &st1, &mem1, 100000, &ran, &ex) != 0) { rc = -6; break; }
+            if (ex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img1, &st1)) break; }
+            else if (ex.kind != IR_EXIT_JUMP) { rc = -7; break; }
+        }
+        p1_shared_compiled = jit1.stats.shared_compiled;
+        if (rc == 0 && (img1.exit_code != 42 || strcmp(img1.out_buf, want_msg) != 0 || p1_shared_compiled == 0 ||
+                        p1_shared_compiled != jit1.stats.jit_compiled)) rc = -8;
+        ir_jit_destroy(&jit1);
+        munmap(priv1, 65536u);
+        free(img1.mem);
+        if (rc != 0) { munmap(code_buf, code_cap); free(meta_buf); return rc; }
+    }
+
+    // Process 2: warm adopt in separate GuestImage + tiny 8 KiB private arena -> 0 compiles, 100% shared hits!
+    {
+        GuestImage img2;
+        if (load_elf(elf_path, &img2) != 0) { munmap(code_buf, code_cap); free(meta_buf); return -9; }
+#if defined(IRJIT_GUEST_AARCH64)
+        AArch64CpuState st2; aarch64_cpu_state_init(&st2, NULL);
+        st2.pc = img2.entry; st2.sp = GUEST_ARENA_SIZE - 4096u;
+        const IrGuest *guest = &aarch64_ir_guest;
+#elif defined(IRJIT_GUEST_X86_64)
+        X86CpuState st2; x86_cpu_state_init(&st2, NULL);
+        st2.rip = img2.entry; st2.gpr[X86_RSP] = GUEST_ARENA_SIZE - 4096u - 8u;
+        const IrGuest *guest = &x86_ir_guest;
+#endif
+        _Atomic uint64_t gen2 = 1;
+        IrMemory mem2 = {.ctx = &img2, .delta = (uintptr_t)img2.mem, .limit = img2.size, .read = mem_read, .write = mem_write};
+        IrCacheHost host2 = {.ctx = &img2, .guest = guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen2, .owner = 202};
+        uint8_t *priv2 = alloc_exec(8192u);
+        IrJit jit2;
+        if (!priv2 || ir_jit_init(&jit2, host_ir_emit, priv2, 8192u, &eops, 10) != 0) {
+            if (priv2) munmap(priv2, 8192u);
+            free(img2.mem); munmap(code_buf, code_cap); free(meta_buf); return -10;
+        }
+        ir_jit_enable_fast(&jit2, NULL, NULL);
+        ir_jit_attach_share(&jit2, &share, test_share_key_cb, &reg);
+        int rc = 0;
+        while (!img2.exited) {
+            IrExit ex; uint64_t ran = 0;
+            if (ir_jit_run(&jit2, &host2, &st2, &mem2, 100000, &ran, &ex) != 0) { rc = -11; break; }
+            if (ex.kind == IR_EXIT_SYSCALL) { if (handle_syscall(&img2, &st2)) break; }
+            else if (ex.kind != IR_EXIT_JUMP) { rc = -12; break; }
+        }
+        if (rc == 0 && (img2.exit_code != 42 || strcmp(img2.out_buf, want_msg) != 0 ||
+                        jit2.stats.jit_compiled != 0 || jit2.stats.shared_hits != p1_shared_compiled)) {
+            rc = -13;
+        }
+        ir_jit_destroy(&jit2);
+        munmap(priv2, 8192u);
+        free(img2.mem);
+        if (rc != 0) { munmap(code_buf, code_cap); free(meta_buf); return rc; }
+    }
+
+    // Process 3: adversarial DT_TEXTREL / mutated bytes at identical file key MUST NOT hit stale shared code!
+    {
+        GuestImage img3 = {0};
+        img3.size = GUEST_ARENA_SIZE;
+        img3.mem = (uint8_t *)calloc(1, img3.size);
+        uint8_t *priv3 = alloc_exec(8192u);
+        IrJit jit3;
+        if (!img3.mem || !priv3 || ir_jit_init(&jit3, host_ir_emit, priv3, 8192u, &eops, 6) != 0) {
+            if (priv3) munmap(priv3, 8192u);
+            free(img3.mem); munmap(code_buf, code_cap); free(meta_buf); return -14;
+        }
+        ir_jit_enable_fast(&jit3, NULL, NULL);
+        ir_jit_attach_share(&jit3, &share, test_share_key_cb, &reg);
+        _Atomic uint64_t gen3 = 1;
+        IrMemory mem3 = {.ctx = &img3, .delta = (uintptr_t)img3.mem, .limit = img3.size, .read = mem_read, .write = mem_write};
+        IrExit ex3 = {0};
+        int rc = 0;
+#if defined(IRJIT_GUEST_AARCH64)
+        uint32_t mut[2] = {0xd2866660u, 0xd4000001u}; // movz x0, #0x3333; svc #0
+        memcpy(img3.mem + entry_pc, mut, sizeof(mut));
+        AArch64CpuState st3; aarch64_cpu_state_init(&st3, NULL);
+        st3.pc = entry_pc;
+        IrCacheHost host3 = {.ctx = &img3, .guest = &aarch64_ir_guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen3, .owner = 303};
+        if (ir_jit_step(&jit3, &host3, &st3, &mem3, &ex3) != 0 || ex3.kind != IR_EXIT_SYSCALL ||
+            st3.x[0] != 0x3333u || jit3.stats.shared_hits != 0) rc = -15;
+#elif defined(IRJIT_GUEST_X86_64)
+        uint8_t mut[7] = {0xb8, 0x33, 0x33, 0x00, 0x00, 0x0f, 0x05}; // mov eax, 0x3333; syscall
+        memcpy(img3.mem + entry_pc, mut, sizeof(mut));
+        X86CpuState st3; x86_cpu_state_init(&st3, NULL);
+        st3.rip = entry_pc;
+        IrCacheHost host3 = {.ctx = &img3, .guest = &x86_ir_guest, .read_code = guest_read_code, .lift = guest_lift, .generation = &gen3, .owner = 303};
+        if (ir_jit_step(&jit3, &host3, &st3, &mem3, &ex3) != 0 || ex3.kind != IR_EXIT_SYSCALL ||
+            st3.gpr[X86_RAX] != 0x3333u || jit3.stats.shared_hits != 0) rc = -15;
+#endif
+        ir_jit_destroy(&jit3);
+        munmap(priv3, 8192u);
+        free(img3.mem);
+        if (rc != 0) { munmap(code_buf, code_cap); free(meta_buf); return rc; }
+    }
+
+    munmap(code_buf, code_cap);
+    free(meta_buf);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) return 2;
+    const char *elf_o0 = argv[1];
+    const char *elf_o2 = argv[2];
+    const char *label = argv[3];
+
+    // 1. SMC + Exact IR_EXIT_FAULT parity
+    int smc_rc = test_smc_and_fault();
+    if (smc_rc != 0) { fprintf(stderr, "%s: SMC/fault test failed (%d)\n", label, smc_rc); return 1; }
+
+    // 2. Lockstep per-block differential oracle on BOTH -O0 and -O2 ELFs!
+    uint64_t b0 = 0, b2 = 0;
+    char msg0[1024] = {0}, msg2[1024] = {0};
+    IrJitStats st0 = {0}, st2 = {0};
+    double t0 = now_ms();
+    int r0 = run_lockstep(elf_o0, &b0, msg0, &st0);
+    if (r0 != 0) { fprintf(stderr, "%s (-O0): lockstep failed (%d)\n", label, r0); return 2; }
+    int r2 = run_lockstep(elf_o2, &b2, msg2, &st2);
+    if (r2 != 0) { fprintf(stderr, "%s (-O2): lockstep failed (%d)\n", label, r2); return 3; }
+    if (strcmp(msg0, msg2) != 0) {
+        fprintf(stderr, "%s: -O0 vs -O2 hash mismatch: %s vs %s\n", label, msg0, msg2);
+        return 4;
+    }
+
+    // 3. Tiny 8 KiB arena flush stress test + cross-process IrJitShare adoption & DT_TEXTREL rejection
+    uint64_t flushes = 0;
+    if (run_arena_flush_stress(elf_o2, msg2, &flushes) != 0) {
+        fprintf(stderr, "%s: 8 KiB arena flush stress failed\n", label);
+        return 5;
+    }
+    int share_rc = test_ir_jit_share(elf_o2, msg2);
+    if (share_rc != 0) {
+        fprintf(stderr, "%s: IrJitShare cross-process cache test failed (%d)\n", label, share_rc);
+        return 6;
+    }
+
+    // 4. 500-block randomized IR differential fuzzer (all i8/i16/i32/i64 ops + boundary operands)
+    {
+        static const uint64_t edges[] = {
+            0, 1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 0x7f, 0x80, 0xff,
+            0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000u, 0xffffffffu,
+            UINT64_C(0x100000000), UINT64_C(0x7fffffffffffffff),
+            UINT64_C(0x8000000000000000), UINT64_C(0xffffffffffffffff),
+        };
+        static const IrType tys[4] = {IR_I8, IR_I16, IR_I32, IR_I64};
+        static const IrOpcode binops[] = {
+            IR_ADD, IR_SUB, IR_MUL, IR_AND, IR_OR, IR_XOR, IR_ANDN,
+            IR_SHL, IR_SHR, IR_SAR, IR_ROL, IR_ROR, IR_UDIV, IR_UREM, IR_SDIV, IR_SREM,
+        };
+        static const IrOpcode unops[] = {IR_NOT, IR_NEG, IR_CLZ, IR_CTZ, IR_POPCNT};
+        static const IrOpcode cmpops[] = {IR_EQ, IR_NE, IR_LTU, IR_LEU, IR_LTS, IR_LES};
+        typedef struct { uint64_t pc; uint64_t r[16]; uint8_t scratch[64]; } FuzzState;
+        static const IrGuest fguest = {
+            .name = "fuzz", .state_size = sizeof(FuzzState),
+            .pc_offset = (uint32_t)offsetof(FuzzState, pc),
+            .scratch_offset = (uint32_t)offsetof(FuzzState, scratch),
+            .scratch_size = 64,
+            .pinned_offsets = {
+                (uint16_t)offsetof(FuzzState, r[0]),
+                (uint16_t)offsetof(FuzzState, r[1]),
+                (uint16_t)offsetof(FuzzState, r[2]),
+                (uint16_t)offsetof(FuzzState, r[3]),
+            },
+            .pinned_count = 4,
+        };
+        uint64_t rng = UINT64_C(0x123456789abcdef1);
+        uint8_t *fcode = alloc_exec(262144);
+        if (!fcode) return 6;
+        uint8_t rmem[4096], jmem[4096];
+        IrJitFastCtx *fctx = (IrJitFastCtx *)calloc(1, sizeof(*fctx));
+        if (!fctx) { munmap(fcode, 262144); return 6; }
+        IrInterp finp; ir_interp_init(&finp);
+        IrBlock fb; ir_block_init(&fb, &fguest);
+        for (int iter = 0; iter < 500; ++iter) {
+            ir_block_reset(&fb, 0x1000);
+            FuzzState rst = {0}, jst = {0};
+            rst.pc = 0x1000;
+            for (int k = 0; k < 16; ++k) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                rst.r[k] = (rng & 3u) ? edges[rng % (sizeof(edges) / sizeof(edges[0]))] : rng;
+            }
+            for (int k = 0; k < 4096; ++k) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                rmem[k] = (uint8_t)rng;
+            }
+            jst = rst; memcpy(jmem, rmem, sizeof(rmem));
+            uint64_t fpc = 0x1000;
+            for (int s = 0; s < 16; ++s) {
+                ir_begin_insn(&fb, fpc); fpc += 4;
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                IrType ty = tys[rng & 3u];
+                uint32_t idx_a = (uint32_t)((rng >> 4) & 15u);
+                uint32_t sub_a = (idx_a < 15u && ((rng >> 29) & 3u) == 0) ? (uint32_t)((rng >> 31) & 7u) : 0u;
+                uint32_t ra = (uint32_t)(offsetof(FuzzState, r) + 8u * idx_a + sub_a);
+                uint32_t rb = (uint32_t)(offsetof(FuzzState, r) + 8u * ((rng >> 8) & 15u));
+                uint32_t rc = (uint32_t)(offsetof(FuzzState, r) + 8u * ((rng >> 12) & 15u));
+                IrValue va = ir_get(&fb, ty, ra), vb = ir_get(&fb, ty, rb), vc = ir_get(&fb, ty, rc);
+                IrValue res = IR_NONE;
+                unsigned kind = (unsigned)((rng >> 16) % 8u);
+                if (kind == 0) res = ir_bin(&fb, binops[(rng >> 24) % (sizeof(binops)/sizeof(binops[0]))], va, vb);
+                else if (kind == 1) res = ir_un(&fb, unops[(rng >> 24) % (sizeof(unops)/sizeof(unops[0]))], va);
+                else if (kind == 2) { res = ir_cmp(&fb, cmpops[(rng >> 24) % (sizeof(cmpops)/sizeof(cmpops[0]))], va, vb); ty = IR_I32; }
+                else if (kind == 3) res = ir_select(&fb, ir_get(&fb, IR_I32, rc), va, vb);
+                else if (kind == 4) {
+                    IrType dst = tys[(rng >> 24) & 3u];
+                    if (ir_type_bytes(dst) > ir_type_bytes(ty)) { res = ir_conv(&fb, (rng & (1u << 28)) ? IR_SEXT : IR_ZEXT, dst, va); ty = dst; }
+                    else if (ir_type_bytes(dst) < ir_type_bytes(ty)) { res = ir_conv(&fb, IR_TRUNC, dst, va); ty = dst; }
+                    else res = ir_bin(&fb, IR_XOR, va, vb);
+                } else if (kind == 5) {
+                    if (ty == IR_I8) { res = ir_un(&fb, IR_PARITY8, va); ty = IR_I32; }
+                    else if (ty == IR_I64 && (rng & (1u << 24))) res = ir_bin(&fb, (rng & (1u << 25)) ? IR_UMULH : IR_SMULH, va, vb);
+                    else res = ir_un(&fb, IR_BSWAP, va);
+                } else if (kind == 6) {
+                    IrValue addr = ir_const(&fb, IR_I64, (rng >> 24) % 3900u);
+                    ir_store(&fb, addr, va, 0);
+                    ir_begin_insn(&fb, fpc); fpc += 4;
+                    res = ir_load(&fb, ty, addr, 0);
+                } else res = ir_bin(&fb, IR_ADD, va, vc);
+                uint32_t max_sub = (s < 15) ? 8u : (9u - ir_type_bytes(ty));
+                uint32_t sub = ((rng >> 20) & 3u) == 0 ? (uint32_t)(((rng >> 22) & 7u) % max_sub) : 0u;
+                ir_put(&fb, (uint32_t)(offsetof(FuzzState, r) + 8u * (unsigned)s + sub), res);
+            }
+            ir_term_jump(&fb, 0x2000);
+            IrMemory rir = {.ctx = rmem, .delta = (uintptr_t)rmem, .limit = 4096, .read = mem_read, .write = mem_write};
+            IrMemory jir = {.ctx = jmem, .delta = (uintptr_t)jmem, .limit = 4096, .read = mem_read, .write = mem_write};
+            IrExit rex = {0}, jex = {0};
+            if (ir_interp_run(&finp, &fb, &rst, &rir, &rex) != 0) return 7;
+            size_t emitted = 0;
+            host_begin_write(fcode, 262144, NULL);
+            int erc = host_ir_emit(&fb, fcode, 262144, &emitted);
+            host_end_write(fcode, erc == 0 ? emitted : 0, NULL);
+            if (erc != 0) return 8;
+            uint64_t *vals = (uint64_t *)calloc((size_t)fb.nops * 2u, sizeof(uint64_t));
+            ir_jit_tlb_flush(fctx);
+            ir_jit_chain_flush(fctx);
+            fctx->exit = &jex;
+            ((IrJitBlockFn)(uintptr_t)fcode)(&jst, &jir, &jex, vals, fctx);
+            free(vals);
+            if (memcmp(&rst, &jst, sizeof(rst)) != 0 || memcmp(rmem, jmem, sizeof(rmem)) != 0 ||
+                rex.kind != jex.kind || rex.pc != jex.pc) {
+                fprintf(stderr, "%s: 500-block IR fuzzer diverged at iter %d\n", label, iter);
+                free(fctx);
+                return 9;
+            }
+        }
+        free(fctx);
+        ir_block_destroy(&fb); ir_interp_destroy(&finp); munmap(fcode, 262144);
+    }
+
+#if defined(IRJIT_GUEST_X86_64)
+    // 5. x86-64 MXCSR.PE sticky-bit & packed SSE2 (ADDPD/SUBPD/MULPD/DIVPD/SQRTPD/SHUFPD/ADDPS/...) edge-case lockstep
+    {
+        static const uint8_t sse_code[] = {
+            0xf2, 0x0f, 0x58, 0xc1,             // addsd  xmm1, xmm0
+            0x66, 0x0f, 0x58, 0xd3,             // addpd  xmm3, xmm2
+            0x66, 0x0f, 0x5c, 0xe3,             // subpd  xmm3, xmm4
+            0x66, 0x0f, 0x59, 0xeb,             // mulpd  xmm3, xmm5
+            0x66, 0x0f, 0x5e, 0xf3,             // divpd  xmm3, xmm6
+            0x66, 0x0f, 0x51, 0xfb,             // sqrtpd xmm3, xmm7
+            0x66, 0x0f, 0xc6, 0xd3, 0x01,       // shufpd $1, xmm3, xmm2
+            0x0f, 0x58, 0xc1,                   // addps  xmm1, xmm0
+            0x0f, 0x59, 0xd3,                   // mulps  xmm3, xmm2
+            0x0f, 0xc6, 0xd3, 0x93,             // shufps $0x93, xmm3, xmm2
+            0xc3,                               // retq
+        };
+        static const uint64_t lane_cases[][2] = {
+            {UINT64_C(0x3ff8000000000000), UINT64_C(0x4002000000000000)}, // exact 1.5, 2.25
+            {UINT64_C(0x3ff0000000000000), UINT64_C(0x3fb999999999999a)}, // inexact 1.0, 0.1 (sets PE=1)
+            {UINT64_C(0x4008000000000000), UINT64_C(0x8000000000000000)}, // 3.0 and -0.0 (sqrt(-0.0) == -0.0)
+            {UINT64_C(0x3ff0000000000000), UINT64_C(0x0008000000000000)}, // lane 1 subnormal -> helper
+            {UINT64_C(0x3ff0000000000000), UINT64_C(0x7ff8000000000022)}, // lane 1 qNaN payload -> helper
+            {UINT64_C(0x3ff0000000000000), UINT64_C(0x7ff0000000000001)}, // lane 1 sNaN -> helper (IE)
+            {UINT64_C(0x1a70000000000000), UINT64_C(0x1a70000000000000)}, // 2^-600 * 2^-600 -> underflow 0 (UE|PE)
+            {UINT64_C(0x3ff0000000000000), UINT64_C(0x0000000000000000)}, // lane 1 zero (div by 0 -> ZE)
+            {UINT64_C(0x4010000000000000), UINT64_C(0xc010000000000000)}, // lane 1 -4.0 (sqrt(-4) -> IE)
+        };
+        GuestImage simg;
+        memset(&simg, 0, sizeof(simg));
+        simg.size = 65536;
+        simg.mem = (uint8_t *)calloc(1, simg.size);
+        if (!simg.mem) return 10;
+        memcpy(simg.mem + 0x1000, sse_code, sizeof(sse_code));
+        uint64_t ret_addr = 0x2000;
+        memcpy(simg.mem + 0x8000, &ret_addr, 8);
+
+        IrBlock sb;
+        ir_block_init(&sb, &x86_ir_guest);
+        if (guest_lift(&simg, &sb, 0x1000) != 0) { free(simg.mem); return 11; }
+        uint8_t *scode = alloc_exec(65536);
+        size_t semit = 0;
+        host_begin_write(scode, 65536, NULL);
+        int serc = host_ir_emit(&sb, scode, 65536, &semit);
+        host_end_write(scode, serc == 0 ? semit : 0, NULL);
+        if (serc != 0) { free(simg.mem); return 12; }
+
+        IrInterp sinp;
+        ir_interp_init(&sinp);
+        IrJitFastCtx *sctx = (IrJitFastCtx *)calloc(1, sizeof(*sctx));
+        uint64_t *svals = (uint64_t *)calloc((size_t)sb.nops * 2u, sizeof(uint64_t));
+        IrMemory smem = {.ctx = &simg, .delta = (uintptr_t)simg.mem, .limit = simg.size, .read = mem_read, .write = mem_write};
+
+        static const uint32_t mx_inits[] = {0x1f80u, 0x1fa0u, 0x7fc0u};
+        for (size_t mi = 0; mi < sizeof(mx_inits) / sizeof(mx_inits[0]); ++mi) {
+            for (size_t ci = 0; ci < sizeof(lane_cases) / sizeof(lane_cases[0]); ++ci) {
+                X86CpuState rst, jst;
+                x86_cpu_state_init(&rst, NULL);
+                rst.rip = 0x1000;
+                rst.gpr[X86_RSP] = 0x8000;
+                memcpy(rst.fx + X86_FX_MXCSR, &mx_inits[mi], 4);
+                for (unsigned xr = 0; xr < 8; ++xr) {
+                    uint64_t lo = lane_cases[(ci + xr) % 9][0];
+                    uint64_t hi = lane_cases[(ci + xr) % 9][1];
+                    memcpy(rst.fx + X86_FX_XMM + 16u * xr, &lo, 8);
+                    memcpy(rst.fx + X86_FX_XMM + 16u * xr + 8u, &hi, 8);
+                }
+                jst = rst;
+                IrExit rex = {0}, jex = {0};
+                if (ir_interp_run(&sinp, &sb, &rst, &smem, &rex) != 0) return 13;
+                ir_jit_tlb_flush(sctx);
+                ir_jit_chain_flush(sctx);
+                sctx->exit = &jex;
+                sctx->values = svals;
+                ((IrJitBlockFn)(uintptr_t)scode)(&jst, &smem, &jex, svals, sctx);
+                if (memcmp(rst.fx, jst.fx, sizeof(rst.fx)) != 0 ||
+                    memcmp(rst.gpr, jst.gpr, sizeof(rst.gpr)) != 0 ||
+                    rst.rip != jst.rip || rex.kind != jex.kind) {
+                    uint32_t rmx = 0, jmx = 0;
+                    memcpy(&rmx, rst.fx + X86_FX_MXCSR, 4);
+                    memcpy(&jmx, jst.fx + X86_FX_MXCSR, 4);
+                    fprintf(stderr, "SSE2 packed/PE lockstep mismatch at mx=0x%x case=%zu: ref_mx=0x%x jit_mx=0x%x\n",
+                            mx_inits[mi], ci, rmx, jmx);
+                    return 14;
+                }
+            }
+        }
+        free(svals); free(sctx); ir_interp_destroy(&sinp); munmap(scode, 65536); ir_block_destroy(&sb); free(simg.mem);
+    }
+#endif
+
+    double elapsed = now_ms() - t0;
+    size_t n = strlen(msg2);
+    while (n > 0 && (msg2[n - 1] == '\n' || msg2[n - 1] == '\r')) msg2[--n] = '\0';
+    printf("  %s | %s | lockstep(-O0=%llu blk, -O2=%llu blk) + 500-blk IR fuzz 100%% MATCH | jit=%llu/%llu fallback=%llu/%llu | SMC+fault=ok | flushes=%llu | %.1fms\n",
+           label, msg2, (unsigned long long)b0, (unsigned long long)b2,
+           (unsigned long long)st0.jit_compiled, (unsigned long long)st2.jit_compiled,
+           (unsigned long long)st0.interp_fallbacks, (unsigned long long)st2.interp_fallbacks,
+           (unsigned long long)flushes, elapsed);
+    return 0;
+}
+EOF
+
+# ---- 3. Build & run x86-64 host -> AArch64 ELF (-O0 & -O2 lockstep + SMC + fault) ----
+if [ "$arch" = "x86_64" ] || { [ "$os" = "Darwin" ] && arch -x86_64 /usr/bin/true >/dev/null 2>&1; }; then
+    x64_flags=""
+    x64_run=""
+    if [ "$arch" != "x86_64" ]; then
+        x64_flags="-arch x86_64"
+        x64_run="arch -x86_64"
+    fi
+    # shellcheck disable=SC2046,SC2086
+    ${CC:-cc} -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
+        $x64_flags -DIRJIT_GUEST_AARCH64 -Iruntime -Iruntime/host/posix \
+        "$out/runner.c" \
+        $(runtime_sources runtime ir ir-emit-x86_64 ir-aarch64) \
+        -lm -o "$out/x64_runs_a64"
+    # shellcheck disable=SC2086
+    $x64_run "$out/x64_runs_a64" "$out/guest_aarch64_O0.elf" "$out/guest_aarch64_O2.elf" "x86-64 host -> AArch64 ELF"
+fi
+
+# ---- 4. Build & run AArch64 host -> x86-64 ELF (-O0 & -O2 lockstep + SMC + fault) ----
+if [ "$arch" = "arm64" ] || [ "$arch" = "aarch64" ]; then
+    a64_san="-fsanitize=undefined"
+    if printf 'int main(void){return 0;}\n' | ${CC:-cc} -x c - -fsanitize=address,undefined -o "$out/san_probe" >/dev/null 2>&1; then
+        a64_san="-fsanitize=address,undefined"
+    fi
+    # shellcheck disable=SC2046,SC2086
+    ${CC:-cc} -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror $a64_san -fno-sanitize-recover=all \
+        -DIRJIT_GUEST_X86_64 -Iruntime -Iruntime/host/posix \
+        $(runtime_cflags runtime softfloat3) \
+        "$out/runner.c" \
+        $(runtime_sources runtime ir ir-emit-aarch64 ir-x86_64 x86_64-decode abi softfloat3) \
+        -lm -o "$out/a64_runs_x64"
+    "$out/a64_runs_x64" "$out/guest_x86_64_O0.elf" "$out/guest_x86_64_O2.elf" "AArch64 host -> x86-64 ELF"
+fi
+
+printf 'IR_JIT_CROSS_ARCH_OK\n'

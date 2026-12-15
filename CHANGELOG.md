@@ -48,6 +48,13 @@ The first public development line. Everything below is new to users of this repo
   a five-way performance comparison (bars say "measuring" until the nightly matrix has the
   numbers) and what other ways of running Linux programs ask of you, with a source for each claim.
 
+- Cross-architecture Linux ELF execution via the native IR JIT (`ir-jit`): AArch64 Linux programs
+  run directly on x86-64 Linux (`vmia run`), and x86-64 Linux programs run natively on Apple Silicon
+  macOS without Rosetta 2 (`vmia run --engine ir-jit`), including dynamic linking (`PT_INTERP`,
+  `dlopen`), `fork`/`vfork`/`execve`, `pthreads`, Linux signal frames (`rt_sigaction`/`sigaltstack`),
+  and a lock-free cross-process shared machine-code cache (`IrJitShare`) with deterministic `.so`
+  base-address hinting.
+
 ### Changed
 
 - The play.wisp.me page and the installers it serves are deployed from release tags, the same
