@@ -54,6 +54,11 @@ class Case:
     # Debugging switches of vmia's the case runs with (vmia run --debug); the other comparators
     # have none.
     debug: tuple = ()
+    # self: the index of a word on the output line that every comparator must print alike (a
+    # checksum of the result; bench.py fails a comparator whose word differs from native's).
+    check: int = None
+    # self: also record the time from spawn to exit (extra.exit_ms), startup and teardown included.
+    exit_time: bool = False
 
     @property
     def group(self):
@@ -62,7 +67,7 @@ class Case:
     @property
     def noise_limit(self):
         """Coefficient of variation above which a result is marked noisy (README, "Noise")."""
-        return 0.05 if self.group in ('cpu', 'sys', 'proc', 'mem') else 0.10
+        return 0.05 if self.group in ('cpu', 'sys', 'proc', 'mem', 'five') else 0.10
 
 
 def micro(name, pin='single', unit='ns/op', na=None, wine=False, throughput=False):
@@ -234,6 +239,24 @@ GATE = {
 # night in a few minutes. Ratios to native of these are what the matrix keeps.
 CI = ('start.static', 'sys.getpid', 'sys.pipe-rw', 'proc.fork-exit-wait', 'proc.fork-exec', 'mem.page-fault',
       'cpu.fib', 'cpu.dispatch', 'cpu.interp', 'cpu.jcc', 'io.small-files', 'net.tcp-latency')
+
+# "Same source, five ways" (bench.py run --matrix five; README.md, "Same source, five ways";
+# refactor/55-perf-matrix.md, section 8): five.c built per workload for the host (native, and the
+# static ELF vmia-shadow and vmia-wasm run), for vmia's native wasm32 channel (vmia-wasm32) and for
+# plain WASI (wasi-node, wasmtime). Not in CASES: no other set builds these programs.
+FIVE_WORKLOADS = {
+    'fib': 'calls.c fib: recursive calls',
+    'dispatch': 'calls.c dispatch: indirect calls',
+    'interp': 'calls.c interp: a bytecode interpreter',
+    'jcc': 'calls.c jcc: conditional branches',
+    'zstd': 'Zstandard decoder: decompress 0.9 MB 160 times',
+    'zstd-fork': 'the same over 4 children of fork(), output piped back',
+}
+NO_FORK = 'not possible: WASI has no fork'
+FIVE = [Case(f'five.{name}', 'bench', [f'{RUN}/five-{name}'], 'self', 'ms', key=name, column=2, check=1,
+             exit_time=True, na={'wasi': NO_FORK} if name == 'zstd-fork' else {})
+        for name in FIVE_WORKLOADS]
+BY_NAME.update({case.name: case for case in FIVE})
 
 # What the gate holds a case of it to beside its baseline: CASE: (REFERENCE, SPEEDUP), where CASE
 # does REFERENCE's work on several threads of one process at once and its number is per unit of
