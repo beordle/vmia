@@ -13,9 +13,9 @@ case "$version" in
     *) echo 'Release tag must start with v and a digit' >&2; exit 2 ;;
 esac
 
-: "${R2_ACCOUNT_ID:?Set the WISP_R2_ACCOUNT_ID Actions variable}"
-: "${AWS_ACCESS_KEY_ID:?Set the WISP_R2_ACCESS_KEY_ID Actions secret}"
-: "${AWS_SECRET_ACCESS_KEY:?Set the WISP_R2_SECRET_ACCESS_KEY Actions secret}"
+: "${R2_ACCOUNT_ID:?Set the R2_ACCOUNT_ID Actions variable}"
+: "${AWS_ACCESS_KEY_ID:?Set the R2_ACCESS_KEY_ID Actions secret}"
+: "${AWS_SECRET_ACCESS_KEY:?Set the R2_SECRET_ACCESS_KEY Actions secret}"
 export AWS_ENDPOINT_URL_S3="${AWS_ENDPOINT_URL_S3:-https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com}"
 export AWS_DEFAULT_REGION=auto
 export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
