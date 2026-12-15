@@ -586,7 +586,8 @@ export class Vmia {
       if (this.#nativeSnapRestore) {
         const snap = this.#nativeSnapRestore;
         this.#nativeSnapRestore = null;
-        const needPages = (snap.memBytes - mem.buffer.byteLength) >>> 16;
+        const needPages = snap.memBytes > mem.buffer.byteLength
+          ? (snap.memBytes - mem.buffer.byteLength) >>> 16 : 0;
         if (needPages > 0) mem.grow(needPages);
         const dst = new Uint8Array(mem.buffer);
         dst.fill(0);
@@ -658,9 +659,12 @@ export class Vmia {
   }
 
   #nativeWasmSyncAll(proc, guestMem, toKernel) {
+    const entry = this.#nativeWasm.get(proc);
+    const skipChunk = (!toKernel && entry?.dynamicAsyncBase) ? (entry.asyncBase >>> 16) : -1;
     const guestBuf = new Uint8Array(guestMem.buffer);
     const chunks = guestBuf.byteLength >>> 16;
     for (let c = 1; c < chunks; ++c) {
+      if (c === skipChunk) continue; // never clobber the live Asyncify unwind stack page
       const hostPtr = this.#exports.vmia_native_wasm_chunk(proc, c) >>> 0;
       if (!hostPtr) continue;
       const off = c << 16;
@@ -676,15 +680,25 @@ export class Vmia {
     const n = Number(nr);
     switch (n) {
       // Pure scalar syscalls: 0 bytes synced even if guest heap is 500 MB!
-      case 20: case 23: case 24: case 25: case 46: case 55: case 57: case 62:
+      case 20: case 23: case 24: case 46: case 55: case 57: case 62:
       case 81: case 82: case 83: case 93: case 94: case 124: case 129:
       case 166: case 172: case 173: case 174: case 175: case 176: case 177: case 178:
       case 198: case 201: case 210:
         return true;
+      case 25: { // fcntl (pointer args for F_GETLK/F_SETLK/F_SETLKW/F_OFD_* and F_GETOWN_EX/F_SETOWN_EX)
+        const cmd = Number(a1) | 0;
+        if (cmd === 5 || cmd === 6 || cmd === 7 || cmd === 36 || cmd === 37 || cmd === 38) {
+          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 32, toKernel);
+        } else if (cmd === 15 || cmd === 16) {
+          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 8, toKernel);
+        }
+        return true;
+      }
       case 21: // epoll_ctl (struct epoll_event = 16 bytes on aarch64/wasm32)
         if (toKernel && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 16, true);
         return true;
       case 22: // epoll_pwait
+        if (toKernel && a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 8, true);
         if (!toKernel && retVal > 0n && a1) {
           this.#nativeWasmSyncRange(proc, guestMem, a1, Number(retVal) * 16, false);
         }
@@ -703,7 +717,7 @@ export class Vmia {
       case 73: { // ppoll
         const nfds = Number(a1) >>> 0;
         if (a0 && nfds > 0) this.#nativeWasmSyncRange(proc, guestMem, a0, nfds * 8, toKernel);
-        if (toKernel && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
+        if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, toKernel);
         if (toKernel && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 8, true);
         return true;
       }
@@ -864,7 +878,22 @@ export class Vmia {
         return true;
       case 101: // nanosleep
         if (toKernel) this.#nativeWasmSyncRange(proc, guestMem, a0, 16, true);
-        else if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, false);
+        else if (retVal === -4n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, false);
+        return true;
+      case 115: // clock_nanosleep
+        if (toKernel && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
+        else if (retVal === -4n && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 16, false);
+        return true;
+      case 133: // rt_sigsuspend
+        if (toKernel && a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 8, true);
+        return true;
+      case 137: // rt_sigtimedwait(set, info, timeout, sigsetsize)
+        if (toKernel) {
+          if (a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 8, true);
+          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
+        } else if (retVal > 0n && a1) {
+          this.#nativeWasmSyncRange(proc, guestMem, a1, 128, false);
+        }
         return true;
       case 113: case 114: // clock_gettime / clock_getres
         if (!toKernel && retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, false);
@@ -907,7 +936,7 @@ export class Vmia {
         return true;
       }
       case 260: // wait4
-        if (!toKernel && retVal >= 0n) {
+        if (!toKernel && retVal > 0n) {
           if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 4, false);
           if (a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 144, false);
         }
@@ -1156,9 +1185,14 @@ export class Vmia {
           childInst = made.instance;
           childAsyncGlobal = made.asyncGlobal;
           childMem = childInst.exports.memory;
-          const needPages = (parentBytes.byteLength - childMem.buffer.byteLength) >>> 16;
+          const needPages = parentBytes.byteLength > childMem.buffer.byteLength
+            ? (parentBytes.byteLength - childMem.buffer.byteLength) >>> 16 : 0;
           if (needPages > 0) childMem.grow(needPages);
           new Uint8Array(childMem.buffer).set(parentBytes);
+          if (entry.instance?.exports?.__stack_pointer instanceof WebAssembly.Global &&
+              childInst.exports.__stack_pointer instanceof WebAssembly.Global) {
+            childInst.exports.__stack_pointer.value = entry.instance.exports.__stack_pointer.value;
+          }
           const table = childInst.exports.__indirect_function_table instanceof WebAssembly.Table
             ? childInst.exports.__indirect_function_table
             : new WebAssembly.Table({initial: 64, element: 'anyfunc'});
@@ -1176,6 +1210,11 @@ export class Vmia {
           });
           childDylink.mainModule = entry.mod;
           childDylink.mainInstance = childInst;
+          childDylink.mainMemBase = entry.dylink?.mainMemBase ?? 0;
+          childDylink.mainTableBase = entry.dylink?.mainTableBase ?? 0;
+          childDylink.mainDynamicAsyncBase = entry.dynamicAsyncBase;
+          if (entry.dylink?.seedSearchPaths?.length) childDylink.seedSearchPaths = [...entry.dylink.seedSearchPaths];
+          if (entry.dylink?.extraSearchPaths) childDylink.extraSearchPaths = [...entry.dylink.extraSearchPaths];
           childDylink.registerExports(childInst, 0, true);
         }
         const parentDv = new DataView(entry.memory.buffer);

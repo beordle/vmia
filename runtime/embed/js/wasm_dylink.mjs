@@ -132,7 +132,9 @@ export class WasmDylinkContext {
   }
 
   #ensureTableSlot(name, sym) {
-    if (sym.tableIdx !== undefined && sym.tableIdx > 0) return sym.tableIdx;
+    if (sym.tableIdx !== undefined && sym.tableIdx >= 16) return sym.tableIdx;
+    // Reserve slots 0..15 so no function pointer ever collides with NULL/SIG_DFL/SIG_IGN/SIG_HOLD.
+    if (this.table.length < 16) this.table.grow(16 - this.table.length);
     const idx = this.table.length;
     this.table.grow(1);
     this.table.set(idx, sym.fn);
@@ -485,6 +487,13 @@ export class WasmDylinkContext {
             if (gf && sym.kind === 'function' && (gf.value >>> 0) === sym.tableIdx) gf.value = 0;
           }
         }
+        if (sym.kind === 'function' && sym.tableIdx >= 16 && sym.tableIdx < this.table.length) {
+          this.table.set(sym.tableIdx, null);
+        }
+      }
+      if (lib.tableBase >= 16 && lib.tableSize > 0) {
+        const end = Math.min(lib.tableBase + lib.tableSize, this.table.length);
+        for (let idx = lib.tableBase; idx < end; ++idx) this.table.set(idx, null);
       }
       if (lib.depHandles) {
         for (const dh of lib.depHandles) this.closeLibrary(dh);
@@ -589,7 +598,7 @@ export class WasmDylinkContext {
     }
 
     // 3. Mirror dynamically allocated dlsym/GOT table slots for BOTH global AND RTLD_LOCAL libs!
-    const mirrorSym = (name, sym, cSym) => {
+    const mirrorSym = (name, sym, cSym, updateGlobalGot) => {
       if (!cSym || sym.kind !== 'function' || cSym.kind !== 'function') return;
       if (sym.tableIdx === undefined || sym.tableIdx <= 0) return;
       if (child.table.length <= sym.tableIdx) {
@@ -597,17 +606,19 @@ export class WasmDylinkContext {
       }
       child.table.set(sym.tableIdx, cSym.fn);
       cSym.tableIdx = sym.tableIdx;
-      const gf = child.gotFunc.get(name);
-      if (gf) gf.value = sym.tableIdx;
+      if (updateGlobalGot) {
+        const gf = child.gotFunc.get(name);
+        if (gf) gf.value = sym.tableIdx;
+      }
     };
     for (const [name, sym] of this.symbols.entries()) {
-      mirrorSym(name, sym, child.symbols.get(name));
+      mirrorSym(name, sym, child.symbols.get(name), true);
     }
     for (const [handle, lib] of this.libs.entries()) {
       const cLib = child.libs.get(handle);
       if (!cLib) continue;
       for (const [name, sym] of lib.exports.entries()) {
-        mirrorSym(name, sym, cLib.exports.get(name));
+        mirrorSym(name, sym, cLib.exports.get(name), false);
       }
     }
 

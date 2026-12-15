@@ -591,9 +591,10 @@ int main(int argc, char **argv) {
         if (sigaction(SIGINT, &sa, NULL) != 0) return 3;
         int r = sigsetjmp(g_nest_jb, 1);
         if (r != 0) {
-            printf("SO_HANDLER_OK:%d,%d\\n", r, get_cnt());
+            int cnt = get_cnt();
+            printf("SO_HANDLER_OK:%d,%d\\n", r, cnt);
             dlclose(h);
-            return (r == 66 && get_cnt() == 1) ? 0 : 4;
+            return (r == 66 && cnt == 1) ? 0 : 4;
         }
         set_jb(&g_nest_jb);
         write(1, "READY\\n", 6);
@@ -623,6 +624,185 @@ int main(int argc, char **argv) {
 }
 `);
 
+// 7. Round-4 (5-agent audit): ABI canaries (statfs/fstatfs/wait4/sigaltstack/times/sysinfo),
+//    multi-signal LIFO mask restoration, sigtimedwait (pending + EAGAIN timeout), periodic setitimer,
+//    SIG_DFL SIGPIPE child kill, process-group kill(0), and sigsetjmp single-evaluation.
+fs.writeFileSync(path.join(srcDir, 'test_rt4.c'), `
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <time.h>
+#include <sys/time.h>
+#include <sys/statfs.h>
+#include <sys/resource.h>
+#include <sys/times.h>
+#include <sys/sysinfo.h>
+#include <sys/wait.h>
+
+static volatile sig_atomic_t g_ticks = 0;
+static volatile sig_atomic_t g_u1 = 0, g_u2 = 0;
+
+static void on_tick(int sig) { if (sig == SIGALRM) g_ticks++; }
+static void on_u1(int sig) { if (sig == SIGUSR1) g_u1++; }
+static void on_u2(int sig) { if (sig == SIGUSR2) g_u2++; }
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 99;
+
+    if (strcmp(argv[1], "abi_canaries") == 0) {
+        struct { struct statfs sf; unsigned long canary; } sbox;
+        sbox.canary = 0xdeadbeefUL;
+        if (statfs("/", &sbox.sf) != 0) return 1;
+        if (sbox.canary != 0xdeadbeefUL || sbox.sf.f_bsize == 0 || sbox.sf.f_namelen == 0) return 2;
+        int fd = open("/", O_RDONLY);
+        if (fd < 0) return 3;
+        sbox.canary = 0xcafebabeUL;
+        if (fstatfs(fd, &sbox.sf) != 0) return 4;
+        close(fd);
+        if (sbox.canary != 0xcafebabeUL) return 5;
+
+        struct { struct tms tm; unsigned long canary; } tbox;
+        tbox.canary = 0x55aa55aaUL;
+        (void)times(&tbox.tm);
+        if (tbox.canary != 0x55aa55aaUL) return 6;
+
+        struct { stack_t oss; unsigned long canary; } kbox;
+        kbox.canary = 0x13572468UL;
+        if (sigaltstack(NULL, &kbox.oss) != 0 || kbox.canary != 0x13572468UL) return 7;
+
+        struct { struct sysinfo si; unsigned long canary; } ibox;
+        ibox.canary = 0x24681357UL;
+        if (sysinfo(&ibox.si) != 0 || ibox.canary != 0x24681357UL) return 8;
+
+        struct { struct rusage ru; unsigned long canary; } rbox;
+        pid_t pid = fork();
+        if (pid < 0) return 9;
+        if (pid == 0) _exit(7);
+        int st = 0;
+        rbox.canary = 0x87654321UL;
+        if (wait4(pid, &st, 0, &rbox.ru) != pid) return 10;
+        if (rbox.canary != 0x87654321UL || !WIFEXITED(st) || WEXITSTATUS(st) != 7) return 11;
+        printf("ABI_CANARIES_OK:%lu,%lu\\n", sbox.sf.f_bsize, sbox.sf.f_namelen);
+        return 0;
+    }
+
+    if (strcmp(argv[1], "multi_sig_lifo") == 0) {
+        struct sigaction s1 = {0}, s2 = {0};
+        s1.sa_handler = on_u1;
+        s2.sa_handler = on_u2;
+        if (sigaction(SIGUSR1, &s1, NULL) != 0) return 1;
+        if (sigaction(SIGUSR2, &s2, NULL) != 0) return 2;
+        sigset_t both, cur;
+        sigemptyset(&both); sigaddset(&both, SIGUSR1); sigaddset(&both, SIGUSR2);
+        if (sigprocmask(SIG_BLOCK, &both, NULL) != 0) return 3;
+        raise(SIGUSR1);
+        raise(SIGUSR2);
+        if (g_u1 != 0 || g_u2 != 0) return 4;
+        // Unblock BOTH simultaneously -> kernel queues 2 signals in one exit!
+        if (sigprocmask(SIG_UNBLOCK, &both, NULL) != 0) return 5;
+        if (g_u1 != 1 || g_u2 != 1) return 6;
+        // Verify NEITHER signal was left permanently blocked by FIFO mask corruption!
+        if (sigprocmask(SIG_SETMASK, NULL, &cur) != 0) return 7;
+        if (sigismember(&cur, SIGUSR1) || sigismember(&cur, SIGUSR2)) return 8;
+        raise(SIGUSR1);
+        raise(SIGUSR2);
+        printf("MULTI_SIG_LIFO_OK:%d,%d\\n", (int)g_u1, (int)g_u2);
+        return (g_u1 == 2 && g_u2 == 2) ? 0 : 9;
+    }
+
+    if (strcmp(argv[1], "sigtimedwait") == 0) {
+        sigset_t blk;
+        sigemptyset(&blk); sigaddset(&blk, SIGUSR1);
+        if (sigprocmask(SIG_BLOCK, &blk, NULL) != 0) return 1;
+        kill(getpid(), SIGUSR1);
+        siginfo_t si = {0};
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000 };
+        int s1 = sigtimedwait(&blk, &si, &ts);
+        if (s1 != SIGUSR1 || si.si_signo != SIGUSR1 || si.si_pid != getpid()) return 2;
+        int s2 = sigtimedwait(&blk, &si, &ts);
+        int e2 = errno;
+        printf("SIGTIMEDWAIT_OK:%d,%d,%d,%d\\n", s1, (int)si.si_pid, s2, e2);
+        return (s1 == SIGUSR1 && s2 == -1 && e2 == EAGAIN) ? 0 : 3;
+    }
+
+    if (strcmp(argv[1], "periodic_alrm") == 0) {
+        struct sigaction sa = {0};
+        sa.sa_handler = on_tick;
+        if (sigaction(SIGALRM, &sa, NULL) != 0) return 1;
+        struct itimerval it = { .it_interval = {0, 15000}, .it_value = {0, 15000} };
+        if (setitimer(ITIMER_REAL, &it, NULL) != 0) return 2;
+        while (g_ticks < 3) pause();
+        struct itimerval zero = {0}, old = {0};
+        if (setitimer(ITIMER_REAL, &zero, &old) != 0) return 3;
+        printf("PERIODIC_ALRM_OK:%d\\n", (int)g_ticks);
+        return (g_ticks >= 3) ? 0 : 4;
+    }
+
+    if (strcmp(argv[1], "dfl_sigpipe") == 0) {
+        pid_t pid = fork();
+        if (pid < 0) return 1;
+        if (pid == 0) {
+            int pfd[2];
+            if (pipe(pfd) != 0) _exit(10);
+            close(pfd[0]);
+            write(pfd[1], "x", 1);
+            _exit(11);
+        }
+        int st = 0;
+        if (waitpid(pid, &st, 0) != pid) return 2;
+        printf("DFL_SIGPIPE:%d,%d\\n", WIFSIGNALED(st), WTERMSIG(st));
+        return (WIFSIGNALED(st) && WTERMSIG(st) == SIGPIPE) ? 0 : 3;
+    }
+
+    if (strcmp(argv[1], "pgrp_kill") == 0) {
+        struct sigaction sa = {0};
+        sa.sa_handler = on_u1;
+        if (sigaction(SIGUSR1, &sa, NULL) != 0) return 1;
+        int pfd[2];
+        if (pipe(pfd) != 0) return 2;
+        pid_t pid = fork();
+        if (pid < 0) return 3;
+        if (pid == 0) {
+            close(pfd[0]);
+            write(pfd[1], "R", 1);
+            close(pfd[1]);
+            pause();
+            _exit(g_u1 == 1 ? 0 : 20);
+        }
+        close(pfd[1]);
+        char c;
+        if (read(pfd[0], &c, 1) != 1) return 4;
+        close(pfd[0]);
+        if (kill(0, SIGUSR1) != 0) return 5;
+        int st = 0;
+        if (waitpid(pid, &st, 0) != pid) return 6;
+        printf("PGRP_KILL:%d,%d\\n", (int)g_u1, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        return (g_u1 == 1 && WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 7;
+    }
+
+    if (strcmp(argv[1], "sigsetjmp_once") == 0) {
+        sigjmp_buf envs[3];
+        volatile int idx = 0;
+        int r = sigsetjmp(envs[idx++], 1);
+        if (r == 0) {
+            if (idx != 1) return 1; // must evaluate env ONCE!
+            siglongjmp(envs[0], 33);
+            return 2;
+        }
+        printf("SIGSETJMP_ONCE_OK:%d,%d\\n", r, idx);
+        return (r == 33 && idx == 1) ? 0 : 3;
+    }
+
+    return 98;
+}
+`);
+
 const libJmpPath = path.join(rootDir, 'lib', 'wasm32', 'libjmp.so');
 const libRt3Path = path.join(rootDir, 'lib', 'wasm32', 'libtest_rt3.so');
 const binSjljPath = path.join(rootDir, 'bin', 'test_sjlj_sig');
@@ -630,6 +810,7 @@ const binTtyPath = path.join(rootDir, 'bin', 'test_tty_sigint');
 const binRt2Path = path.join(rootDir, 'bin', 'test_rt2');
 const binRt2CppPath = path.join(rootDir, 'bin', 'test_rt2_cpp');
 const binRt3Path = path.join(rootDir, 'bin', 'test_rt3');
+const binRt4Path = path.join(rootDir, 'bin', 'test_rt4');
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libjmp.c'), '-o', libJmpPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libtest_rt3.c'), '-o', libRt3Path], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_sjlj_sig.c'), libJmpPath, '-o', binSjljPath], { stdio: 'inherit' });
@@ -637,6 +818,7 @@ execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_tty_sigint.c'), '-o', binTt
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt2.c'), '-o', binRt2Path], { stdio: 'inherit' });
 execFileSync(vmiaCxx, ['-O2', '-std=c++17', path.join(srcDir, 'test_rt2_cpp.cpp'), '-o', binRt2CppPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'test_rt3.c'), '-o', binRt3Path], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt4.c'), '-o', binRt4Path], { stdio: 'inherit' });
 
 const packPath = path.join(outDir, 'root.pack');
 execFileSync('python3', [path.join(repoRoot, 'runtime', 'tools', 'pack_rootfs.py'), rootDir, packPath], { stdio: 'inherit' });
@@ -818,4 +1000,13 @@ await runCheck('nested_longjmp', '/bin/test_rt3', ['nested_longjmp'], 0, 'NESTED
 }
 await runCheck('spill_sjlj', '/bin/test_rt3', ['spill_sjlj'], 0, 'SPILL_SJLJ_OK:96');
 
-console.log('wasm: native wasm32 Wasm-EH SJLJ + signals (20 cases: cross-.so, C++ interop, nested SA_SIGINFO, 3x Ctrl+C REPL, SA_RESTART, ppoll/sigsuspend, setitimer/SIGALRM, SIGCHLD reaper, .so Ctrl+C handler, execve, fork, SIG_DFL 130) ok');
+// Runs 21..27: Round-4 (5-agent audit) regressions
+await runCheck('abi_canaries', '/bin/test_rt4', ['abi_canaries'], 0, 'ABI_CANARIES_OK:');
+await runCheck('multi_sig_lifo', '/bin/test_rt4', ['multi_sig_lifo'], 0, 'MULTI_SIG_LIFO_OK:2,2');
+await runCheck('sigtimedwait', '/bin/test_rt4', ['sigtimedwait'], 0, 'SIGTIMEDWAIT_OK:10,1,-1,11');
+await runCheck('periodic_alrm', '/bin/test_rt4', ['periodic_alrm'], 0, 'PERIODIC_ALRM_OK:3');
+await runCheck('dfl_sigpipe', '/bin/test_rt4', ['dfl_sigpipe'], 0, 'DFL_SIGPIPE:1,13');
+await runCheck('pgrp_kill', '/bin/test_rt4', ['pgrp_kill'], 0, 'PGRP_KILL:1,0');
+await runCheck('sigsetjmp_once', '/bin/test_rt4', ['sigsetjmp_once'], 0, 'SIGSETJMP_ONCE_OK:33,1');
+
+console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (27 cases locked) ok');

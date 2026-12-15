@@ -228,10 +228,10 @@ struct WasmProcess {
     int native_wasm;
     uint32_t native_wasm_mem_bytes;
     struct WasmProcess *native_wasm_fork_child;
-    NativeWasmSignal native_wasm_sigs[8];
-    uint8_t native_wasm_sig_head;
-    uint8_t native_wasm_sig_tail;
+    NativeWasmSignal native_wasm_sigs[32];
+    uint8_t native_wasm_sig_top;
     int native_wasm_restart;
+    int64_t native_wasm_ret;
 };
 
 static inline int is_aarch64(const WasmProcess *p) { return p && p->process.machine == GUEST_AARCH64; }
@@ -2913,12 +2913,13 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             }
             t->parked = 0;
             self->native_wasm_restart = 0;
+            self->native_wasm_ret = r.value;
             if (!r.exited) (void)kernel_syscall_exit(&t->task, t->call.number, r.value);
             t->task.regs = NULL;
             kernel_lock_release(&t->task);
-            if (r.exited || t->task.exiting) {
-                int code = r.exited ? ((int)r.value & 0xff) : 128;
-                if (kernel_inprocess_ends_alone(&worker.inprocess, &self->process)) {
+            if (r.exited || t->task.exiting || worker.finished) {
+                int code = r.exited ? ((int)r.value & 0xff) : (worker.finished ? (worker.status & 0xff) : 128);
+                if (!worker.finished && kernel_inprocess_ends_alone(&worker.inprocess, &self->process)) {
                     kernel_lock_acquire(&t->task, KSYS_LOCK_SIGNAL);
                     kernel_process_end_request(&self->process, (code & 0xff) << 8);
                     kernel_process_end_apply(&self->process);
@@ -2928,8 +2929,9 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 kernel_current = NULL;
                 return slice;
             }
-            native_wasm_resume_import((uint32_t)(uintptr_t)self, self->native_wasm_restart ? -512LL /* ERESTARTSYS */ : r.value);
+            int64_t resume_val = self->native_wasm_restart ? -512LL /* ERESTARTSYS */ : self->native_wasm_ret;
             self->native_wasm_restart = 0;
+            native_wasm_resume_import((uint32_t)(uintptr_t)self, resume_val);
         }
         int32_t code = native_wasm_run_import((uint32_t)(uintptr_t)self);
         if (code == -1) {
@@ -3274,6 +3276,22 @@ uint32_t vmia_native_wasm_chunk(uint32_t proc, uint32_t chunk) {
 static GuestAbi native_wasm_abi_storage;
 static int native_wasm_abi_ready = 0;
 
+static uint64_t native_wasm_zero_u64(const GuestContext *regs) { (void)regs; return 0; }
+static void native_wasm_noop_sp(GuestContext *regs, uint64_t sp) { (void)regs; (void)sp; }
+static int64_t native_wasm_syscall_value(const GuestContext *regs) {
+    (void)regs;
+    return (kernel_current && kernel_current->process) ? process_of(kernel_current->process)->native_wasm_ret : 0;
+}
+static void native_wasm_syscall_return(GuestContext *regs, int64_t value) {
+    (void)regs;
+    if (kernel_current && kernel_current->process) process_of(kernel_current->process)->native_wasm_ret = value;
+}
+static int native_wasm_signal_frame_pop(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
+                                        uint64_t *mask, LinuxStackT *altstack) {
+    (void)memory; (void)layout; (void)regs; (void)mask; (void)altstack;
+    return -LINUX_ENOSYS;
+}
+
 static void native_wasm_syscall_restart(GuestContext *regs, uint64_t number) {
     (void)regs;
     (void)number;
@@ -3288,9 +3306,8 @@ static int native_wasm_signal_frame_push(const GuestMemory *memory, GuestContext
     (void)regs;
     if (!kernel_current || !kernel_current->process) return -LINUX_EFAULT;
     WasmProcess *self = process_of(kernel_current->process);
-    uint8_t next = (uint8_t)((self->native_wasm_sig_tail + 1) & 7);
-    if (next == self->native_wasm_sig_head) return 0;
-    self->native_wasm_sigs[self->native_wasm_sig_tail] = (NativeWasmSignal){
+    if (self->native_wasm_sig_top >= 32) return -LINUX_EFAULT;
+    self->native_wasm_sigs[self->native_wasm_sig_top++] = (NativeWasmSignal){
         .signal = delivery->signal,
         .handler = (uint32_t)delivery->action.handler,
         .flags = (uint32_t)delivery->action.flags,
@@ -3301,14 +3318,19 @@ static int native_wasm_signal_frame_push(const GuestMemory *memory, GuestContext
         ._pad = 0,
         .saved_mask = delivery->saved_mask,
     };
-    self->native_wasm_sig_tail = next;
     return 0;
 }
 
 static const GuestAbi *native_wasm_abi_get(void) {
     if (!native_wasm_abi_ready) {
         native_wasm_abi_storage = *wasm_dual_a64_abi();
+        native_wasm_abi_storage.program_counter = native_wasm_zero_u64;
+        native_wasm_abi_storage.stack_pointer = native_wasm_zero_u64;
+        native_wasm_abi_storage.set_stack_pointer = native_wasm_noop_sp;
+        native_wasm_abi_storage.syscall_value = native_wasm_syscall_value;
+        native_wasm_abi_storage.syscall_return = native_wasm_syscall_return;
         native_wasm_abi_storage.signal_frame_push = native_wasm_signal_frame_push;
+        native_wasm_abi_storage.signal_frame_pop = native_wasm_signal_frame_pop;
         native_wasm_abi_storage.syscall_restart = native_wasm_syscall_restart;
         native_wasm_abi_ready = 1;
     }
@@ -3319,9 +3341,9 @@ WASM_EXPORT("vmia_native_wasm_pop_signal")
 int32_t vmia_native_wasm_pop_signal(uint32_t proc, NativeWasmSignal *out) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
     if (!self || !self->native_wasm || !out) return 0;
-    if (self->native_wasm_sig_head == self->native_wasm_sig_tail) return 0;
-    *out = self->native_wasm_sigs[self->native_wasm_sig_head];
-    self->native_wasm_sig_head = (uint8_t)((self->native_wasm_sig_head + 1) & 7);
+    if (self->native_wasm_sig_top == 0) return 0;
+    /* LIFO pop matches Linux signal-frame nesting so saved_mask restores in exact reverse order. */
+    *out = self->native_wasm_sigs[--self->native_wasm_sig_top];
     return 1;
 }
 
@@ -3345,6 +3367,7 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
     WasmThread *t = &self->main_thread;
     KernelTask *task = &t->task;
     self->native_wasm_fork_child = NULL;
+    self->native_wasm_restart = 0;
     task->regs = &t->regs;
     t->call = (GuestSyscall){.number = nr, .args = {a0, a1, a2, a3, a4, a5}, .regs = &t->regs};
     GuestSyscallResult result = linux_aarch64_syscall(task, &t->call);
@@ -3354,18 +3377,22 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
         if (action_out) *action_out = 2; // parked
         return 0;
     }
-    if (!result.exited) (void)kernel_syscall_exit(task, nr, result.value);
+    self->native_wasm_ret = result.value;
+    if (!result.exited && self->native_wasm) (void)kernel_syscall_exit(task, nr, result.value);
     task->regs = NULL;
     kernel_lock_release(task);
-    if (result.exited || task->exiting) {
+    int64_t out_val = self->native_wasm_restart ? -512LL /* ERESTARTSYS */ : self->native_wasm_ret;
+    self->native_wasm_restart = 0;
+    WasmProcess *fork_child = self->native_wasm_fork_child;
+    self->native_wasm_fork_child = NULL;
+    if (result.exited || task->exiting || worker.finished) {
         if (action_out) *action_out = 1; // exited
-        if (!result.exited) return 128;
-    } else if (self->native_wasm_fork_child) {
-        if (child_out) *child_out = (uint32_t)(uintptr_t)self->native_wasm_fork_child;
-        self->native_wasm_fork_child = NULL;
+        if (!result.exited) return worker.finished ? (worker.status & 0xff) : 128;
+    } else if (fork_child && result.value > 0) {
+        if (child_out) *child_out = (uint32_t)(uintptr_t)fork_child;
         if (action_out) *action_out = 3; // forked
     }
-    return result.value;
+    return out_val;
 }
 
 // ---- Programs -------------------------------------------------------------------------------------
@@ -3374,8 +3401,9 @@ static int install_program(WasmProcess *self, WasmThread *t) {
     if (is_native_wasm_bytes(&self->program.exec.contents)) {
         self->native_wasm = 1;
         self->native_wasm_mem_bytes = 0;
-        self->native_wasm_sig_head = 0;
-        self->native_wasm_sig_tail = 0;
+        self->native_wasm_sig_top = 0;
+        self->native_wasm_restart = 0;
+        self->native_wasm_fork_child = NULL;
 #ifdef __wasm_atomics__
         t->sched.pin_worker0 = 1;
 #endif
@@ -3538,8 +3566,8 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
         if (parent->native_wasm) {
             child->native_wasm = 1;
             child->native_wasm_mem_bytes = parent->native_wasm_mem_bytes;
-            child->native_wasm_sig_head = 0;
-            child->native_wasm_sig_tail = 0;
+            child->native_wasm_sig_top = 0;
+            child->native_wasm_restart = 0;
             parent->native_wasm_fork_child = child;
 #ifdef __wasm_atomics__
             child->main_thread.sched.pin_worker0 = 1;
@@ -3648,6 +3676,7 @@ static int64_t fork_process(KernelTask *task, const uint64_t args[6]) {
 static int64_t clone_thread(KernelTask *task, const uint64_t args[6]) {
     WasmThread *parent = thread_of(task);
     WasmProcess *self = parent->process;
+    if (self->native_wasm) return -LINUX_ENOSYS;
     KernelCloneArgs request = {.flags = args[0], .stack = args[1], .parent_tid = args[2], .child_tid = args[3],
                                .tls = args[4]};
     WasmThread *child = aligned_alloc(64, (sizeof(WasmThread) + 63) & ~(size_t)63);

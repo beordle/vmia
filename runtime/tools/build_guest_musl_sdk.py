@@ -163,13 +163,14 @@ def main():
     setjmp_h_path = os.path.join(inc_dir, "setjmp.h")
     with open(setjmp_h_path, "r", encoding="utf-8") as f:
         sj_txt = f.read()
+    sj_target = "_Noreturn void siglongjmp (sigjmp_buf, int);"
     sj_patch = (
-        "int __vmia_sigsetjmp_save(void *, int);\n"
-        "#define sigsetjmp(env, savesigs) (__vmia_sigsetjmp_save((env), (savesigs)), setjmp(env))\n"
-        "#define setjmp setjmp"
+        "_Noreturn void siglongjmp (sigjmp_buf, int);\n"
+        "void *__vmia_sigsetjmp_save(void *, int);\n"
+        "#define sigsetjmp(env, savesigs) setjmp(__vmia_sigsetjmp_save((env), (savesigs)))"
     )
-    if "#define setjmp setjmp" in sj_txt:
-        sj_txt = sj_txt.replace("#define setjmp setjmp", sj_patch, 1)
+    if sj_target in sj_txt:
+        sj_txt = sj_txt.replace(sj_target, sj_patch, 1)
         with open(setjmp_h_path, "w", encoding="utf-8") as f:
             f.write(sj_txt)
 
@@ -198,9 +199,9 @@ def main():
         skip_rel = {
             "ldso/dlopen.c", "ldso/dlsym.c", "ldso/dlclose.c", "ldso/dlerror.c",
             "ldso/dladdr.c", "ldso/dlinfo.c", "ldso/dl_iterate_phdr.c", "ldso/tlsdesc.c",
-            "ldso/dlsym_time64.c",
+            "ldso/__dlsym.c",
             "thread/__set_thread_area.c", "thread/clone.c",
-            "signal/restore.c", "signal/siglongjmp.c",
+            "signal/restore.c", "signal/siglongjmp.c", "signal/sigsetjmp_tail.c",
             "setjmp/setjmp.c", "setjmp/longjmp.c",
         }
         c_files = []
