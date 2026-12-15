@@ -1376,6 +1376,8 @@ const IrGuest aarch64_ir_guest = {
     .flags_size = 4u * sizeof(uint32_t),
     .helpers = aarch64_ir_helpers,
     .helper_count = AARCH64_HELPER_COUNT,
+    .pinned_offsets = {AARCH64_SLOT_X(0), AARCH64_SLOT_X(1), AARCH64_SLOT_X(30), AARCH64_SLOT_SP},
+    .pinned_count = 4,
 };
 _Static_assert(AARCH64_SLOT_V + sizeof(uint32_t) == AARCH64_SLOT_N + 4u * sizeof(uint32_t),
                "NZCV flag slots are one contiguous span");

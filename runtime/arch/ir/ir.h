@@ -246,6 +246,9 @@ typedef struct IrGuest {
     const IrHelper *const *helpers;
     uint32_t helper_count;
     int (*simd_call)(uint16_t id, uint64_t a, uint64_t b, uint64_t c, IrSimdCall *out);
+    // Optional 8-byte-aligned hot GPR offsets kept in callee-saved host registers across chained JIT blocks.
+    uint16_t pinned_offsets[4];
+    uint8_t pinned_count;
 } IrGuest;
 
 enum { IR_BLOCK_RANGES = 8 };

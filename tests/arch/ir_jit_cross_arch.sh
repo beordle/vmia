@@ -1092,6 +1092,13 @@ int main(int argc, char **argv) {
             .pc_offset = (uint32_t)offsetof(FuzzState, pc),
             .scratch_offset = (uint32_t)offsetof(FuzzState, scratch),
             .scratch_size = 64,
+            .pinned_offsets = {
+                (uint16_t)offsetof(FuzzState, r[0]),
+                (uint16_t)offsetof(FuzzState, r[1]),
+                (uint16_t)offsetof(FuzzState, r[2]),
+                (uint16_t)offsetof(FuzzState, r[3]),
+            },
+            .pinned_count = 4,
         };
         uint64_t rng = UINT64_C(0x123456789abcdef1);
         uint8_t *fcode = alloc_exec(262144);
@@ -1119,7 +1126,9 @@ int main(int argc, char **argv) {
                 ir_begin_insn(&fb, fpc); fpc += 4;
                 rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
                 IrType ty = tys[rng & 3u];
-                uint32_t ra = (uint32_t)(offsetof(FuzzState, r) + 8u * ((rng >> 4) & 15u));
+                uint32_t idx_a = (uint32_t)((rng >> 4) & 15u);
+                uint32_t sub_a = (idx_a < 15u && ((rng >> 29) & 3u) == 0) ? (uint32_t)((rng >> 31) & 7u) : 0u;
+                uint32_t ra = (uint32_t)(offsetof(FuzzState, r) + 8u * idx_a + sub_a);
                 uint32_t rb = (uint32_t)(offsetof(FuzzState, r) + 8u * ((rng >> 8) & 15u));
                 uint32_t rc = (uint32_t)(offsetof(FuzzState, r) + 8u * ((rng >> 12) & 15u));
                 IrValue va = ir_get(&fb, ty, ra), vb = ir_get(&fb, ty, rb), vc = ir_get(&fb, ty, rc);
@@ -1144,8 +1153,9 @@ int main(int argc, char **argv) {
                     ir_begin_insn(&fb, fpc); fpc += 4;
                     res = ir_load(&fb, ty, addr, 0);
                 } else res = ir_bin(&fb, IR_ADD, va, vc);
-                ir_put(&fb, (uint32_t)(offsetof(FuzzState, r) + 8u * (unsigned)s),
-                       ty == IR_I64 ? res : ir_conv(&fb, IR_ZEXT, IR_I64, res));
+                uint32_t max_sub = (s < 15) ? 8u : (9u - ir_type_bytes(ty));
+                uint32_t sub = ((rng >> 20) & 3u) == 0 ? (uint32_t)(((rng >> 22) & 7u) % max_sub) : 0u;
+                ir_put(&fb, (uint32_t)(offsetof(FuzzState, r) + 8u * (unsigned)s + sub), res);
             }
             ir_term_jump(&fb, 0x2000);
             IrMemory rir = {.ctx = rmem, .delta = (uintptr_t)rmem, .limit = 4096, .read = mem_read, .write = mem_write};
@@ -1173,6 +1183,96 @@ int main(int argc, char **argv) {
         free(fctx);
         ir_block_destroy(&fb); ir_interp_destroy(&finp); munmap(fcode, 262144);
     }
+
+#if defined(IRJIT_GUEST_X86_64)
+    // 5. x86-64 MXCSR.PE sticky-bit & packed SSE2 (ADDPD/SUBPD/MULPD/DIVPD/SQRTPD/SHUFPD/ADDPS/...) edge-case lockstep
+    {
+        static const uint8_t sse_code[] = {
+            0xf2, 0x0f, 0x58, 0xc1,             // addsd  xmm1, xmm0
+            0x66, 0x0f, 0x58, 0xd3,             // addpd  xmm3, xmm2
+            0x66, 0x0f, 0x5c, 0xe3,             // subpd  xmm3, xmm4
+            0x66, 0x0f, 0x59, 0xeb,             // mulpd  xmm3, xmm5
+            0x66, 0x0f, 0x5e, 0xf3,             // divpd  xmm3, xmm6
+            0x66, 0x0f, 0x51, 0xfb,             // sqrtpd xmm3, xmm7
+            0x66, 0x0f, 0xc6, 0xd3, 0x01,       // shufpd $1, xmm3, xmm2
+            0x0f, 0x58, 0xc1,                   // addps  xmm1, xmm0
+            0x0f, 0x59, 0xd3,                   // mulps  xmm3, xmm2
+            0x0f, 0xc6, 0xd3, 0x93,             // shufps $0x93, xmm3, xmm2
+            0xc3,                               // retq
+        };
+        static const uint64_t lane_cases[][2] = {
+            {UINT64_C(0x3ff8000000000000), UINT64_C(0x4002000000000000)}, // exact 1.5, 2.25
+            {UINT64_C(0x3ff0000000000000), UINT64_C(0x3fb999999999999a)}, // inexact 1.0, 0.1 (sets PE=1)
+            {UINT64_C(0x4008000000000000), UINT64_C(0x8000000000000000)}, // 3.0 and -0.0 (sqrt(-0.0) == -0.0)
+            {UINT64_C(0x3ff0000000000000), UINT64_C(0x0008000000000000)}, // lane 1 subnormal -> helper
+            {UINT64_C(0x3ff0000000000000), UINT64_C(0x7ff8000000000022)}, // lane 1 qNaN payload -> helper
+            {UINT64_C(0x3ff0000000000000), UINT64_C(0x7ff0000000000001)}, // lane 1 sNaN -> helper (IE)
+            {UINT64_C(0x1a70000000000000), UINT64_C(0x1a70000000000000)}, // 2^-600 * 2^-600 -> underflow 0 (UE|PE)
+            {UINT64_C(0x3ff0000000000000), UINT64_C(0x0000000000000000)}, // lane 1 zero (div by 0 -> ZE)
+            {UINT64_C(0x4010000000000000), UINT64_C(0xc010000000000000)}, // lane 1 -4.0 (sqrt(-4) -> IE)
+        };
+        GuestImage simg;
+        memset(&simg, 0, sizeof(simg));
+        simg.size = 65536;
+        simg.mem = (uint8_t *)calloc(1, simg.size);
+        if (!simg.mem) return 10;
+        memcpy(simg.mem + 0x1000, sse_code, sizeof(sse_code));
+        uint64_t ret_addr = 0x2000;
+        memcpy(simg.mem + 0x8000, &ret_addr, 8);
+
+        IrBlock sb;
+        ir_block_init(&sb, &x86_ir_guest);
+        if (guest_lift(&simg, &sb, 0x1000) != 0) { free(simg.mem); return 11; }
+        uint8_t *scode = alloc_exec(65536);
+        size_t semit = 0;
+        host_begin_write(scode, 65536, NULL);
+        int serc = host_ir_emit(&sb, scode, 65536, &semit);
+        host_end_write(scode, serc == 0 ? semit : 0, NULL);
+        if (serc != 0) { free(simg.mem); return 12; }
+
+        IrInterp sinp;
+        ir_interp_init(&sinp);
+        IrJitFastCtx *sctx = (IrJitFastCtx *)calloc(1, sizeof(*sctx));
+        uint64_t *svals = (uint64_t *)calloc((size_t)sb.nops * 2u, sizeof(uint64_t));
+        IrMemory smem = {.ctx = &simg, .delta = (uintptr_t)simg.mem, .limit = simg.size, .read = mem_read, .write = mem_write};
+
+        static const uint32_t mx_inits[] = {0x1f80u, 0x1fa0u, 0x7fc0u};
+        for (size_t mi = 0; mi < sizeof(mx_inits) / sizeof(mx_inits[0]); ++mi) {
+            for (size_t ci = 0; ci < sizeof(lane_cases) / sizeof(lane_cases[0]); ++ci) {
+                X86CpuState rst, jst;
+                x86_cpu_state_init(&rst, NULL);
+                rst.rip = 0x1000;
+                rst.gpr[X86_RSP] = 0x8000;
+                memcpy(rst.fx + X86_FX_MXCSR, &mx_inits[mi], 4);
+                for (unsigned xr = 0; xr < 8; ++xr) {
+                    uint64_t lo = lane_cases[(ci + xr) % 9][0];
+                    uint64_t hi = lane_cases[(ci + xr) % 9][1];
+                    memcpy(rst.fx + X86_FX_XMM + 16u * xr, &lo, 8);
+                    memcpy(rst.fx + X86_FX_XMM + 16u * xr + 8u, &hi, 8);
+                }
+                jst = rst;
+                IrExit rex = {0}, jex = {0};
+                if (ir_interp_run(&sinp, &sb, &rst, &smem, &rex) != 0) return 13;
+                ir_jit_tlb_flush(sctx);
+                ir_jit_chain_flush(sctx);
+                sctx->exit = &jex;
+                sctx->values = svals;
+                ((IrJitBlockFn)(uintptr_t)scode)(&jst, &smem, &jex, svals, sctx);
+                if (memcmp(rst.fx, jst.fx, sizeof(rst.fx)) != 0 ||
+                    memcmp(rst.gpr, jst.gpr, sizeof(rst.gpr)) != 0 ||
+                    rst.rip != jst.rip || rex.kind != jex.kind) {
+                    uint32_t rmx = 0, jmx = 0;
+                    memcpy(&rmx, rst.fx + X86_FX_MXCSR, 4);
+                    memcpy(&jmx, jst.fx + X86_FX_MXCSR, 4);
+                    fprintf(stderr, "SSE2 packed/PE lockstep mismatch at mx=0x%x case=%zu: ref_mx=0x%x jit_mx=0x%x\n",
+                            mx_inits[mi], ci, rmx, jmx);
+                    return 14;
+                }
+            }
+        }
+        free(svals); free(sctx); ir_interp_destroy(&sinp); munmap(scode, 65536); ir_block_destroy(&sb); free(simg.mem);
+    }
+#endif
 
     double elapsed = now_ms() - t0;
     size_t n = strlen(msg2);

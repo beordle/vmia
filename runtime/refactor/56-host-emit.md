@@ -57,6 +57,8 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
     3. **1024 项 `RX & !W` 直接块链接（Direct Block Chaining）**（`IrJitFastCtx.chain`）：双后端统一将外层序言填充至固定偏移 `IR_JIT_BODY_OFFSET = 64` 字节；仅对只读可执行（`!writable`）且受 `map_gen` 保护的代码块发布内层入口 `fn + 64`，命中时在预算窗口内直接 `BR`/`JMP` 到下一块内层主体，完全跳过外层栈帧序言/尾声与 C 调度循环。
     4. **`IR_OP_COLD` 零信息熵热路径消除与冷异常精确恢复**（`ir_jit_recover_cold`）：超块内被后继指令覆盖的中间标志位（`CF/PF/AF/ZF/SF/OF`、`NZCV`）与寄存器计算在正常直通路径上零指令发射、不阻塞寄存器分配；仅在块中途触发访存缺页故障或陷阱早退时于慢路径按需精确重算恢复。
     5. **全量标量浮点 `IR_F*`、高频 `IR_V128` 向量与剩余整数算子双端直发**：`IR_FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`/`FEQ`/`FLT`/`FLE`/`FTOSI`/`SITOF`/`FCVT`（含无分支规范化正静默 NaN 与 `FTOSI` 溢出饱和）、`IR_V128` 位运算/`ZEXT`/`TRUNC`/`SELECT`/`EQ`/`NE`/`VBSHL`/`VBSHR`/`VSPLAT`/`VSHUF32`/`VMOVMSK8`/`VADD`/`VSUB`/`VCMPEQ`/`VUNPCK*`/`VSHLI`/`VSHRI`/`VSARI` 以及 `PARITY8`/`POPCNT`/x86-64 `CLZ`/`CTZ`/`UDIV`..`SREM` 全部下沉为宿主原生机器码，消除块内 C helper 调用悬崖。
+    6. **`MXCSR.PE` 粘滞位信息论先验与打包 SSE2 `IrSimdCall` AdvSIMD 直发**：前端 `x86_64/lift_sse.c` 以 `(MXCSR & 0xffe0) == 0x1fa0` 替代逐指令的 Knuth `TwoSum`、`short_product` 与反向转换检查（首次不精确运算走一次 `x86_sse_exact_helper` 置上粘滞 `PE` 后全程单指令直通，MXCSR 100% 逐位精确）；`emit_aarch64.c` 进一步消费 `IrGuest.simd_call` 将打包 `ADDPD/SUBPD/MULPD/DIVPD/SQRTPD`、`ADDPS/SUBPS/MULPS/DIVPS/SQRTPS` 及 16B `SHUF*`/`BLEND*` 直接下沉为带通道守卫的原生 AdvSIMD（`v0..v7` / `TBL`）指令。
+    7. **跨直连块热点 guest 通用寄存器驻留与 macOS 惰性 GPU 启动**：`IrGuest.pinned_offsets` 将最高频的 4 个 64 位 guest GPR（x86-64 的 `RAX/RCX/RSP/RDI`，AArch64 的 `X0/X1/X30/SP`）驻留于 `x25..x28` 穿越 `fn + 64` 直连块边界（支持子寄存器 `UBFX`/`BFI` 访问与 `IR_OP_COLD` 双标签尾声无冲突精确恢复），同时在冷 `BLR` 慢路径保护 `x14..x15`；macOS 默认 `RUN_GPU_AUTO` 改为通过 `darwin_gles_start_lazy()` 延迟到客体首次触发 `/dev/dri/renderD128` 回调时再加载 OpenGL/CGL 与 MoltenVK。
 - **B2（Linux x86-64 直跑 AArch64 ELF）**：`runtime/worker/cross_aarch64_elf.{h,c}` + `worker/linux_x86_64.c`，自动识别 `EM_AARCH64` ELF 并接入 `aarch64/lift.c -> ir_jit -> ir_x64_emit_jit` 与 `linux_aarch64_syscall`。
 - **B4（macOS Apple Silicon 免 Rosetta 2 直跑 x86-64 ELF）**：`runtime/worker/cross_x86_64_elf.{h,c}` + `worker/darwin_aarch64.c` + `host/darwin/launch.c` + `cli/command.c`，通过 `vmia run --engine ir-jit` 在 16 KiB Apple Silicon 宿主上启用 4 KiB 子页地址空间（`darwin_space_init_subpages`）与 `MAP_JIT` W^X 执行 `x86_64/lift.c -> ir_jit -> ir_a64_emit_jit`，可与同机 Rosetta 2（`vmia` `x86_64` 切片）同台对比。
 
@@ -68,7 +70,7 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
   - 路径 B（双向跨架构 ELF JIT）：
     - `tests/arch/ir_jit_cross_arch.sh`：x86-64→AArch64 与 AArch64→x86-64 双向 `-O0`/`-O2` 共 **136,159** 个基本块逐块 Lockstep 全寄存器对比 `ir_interp_exec` 100% 吻合（`fallback=0`），外加 500 块随机 IR 差分模糊、SMC 失效重编译、精确异常 PC 与 8 KiB 微型 Arena 冲刷测试全部通过。
     - `tests/arch/cross_aarch64_elf_smoke.sh`：x86-64 IR JIT 运行完整静态 musl AArch64 ELF（Zstd 7040B 解压 + SHA-256 + 全套 `libm` + 6 组 NEON 向量循环 + `<arm_neon.h>` + POSIX regex + `setjmp` + C11 原子操作，1,499 JIT 块，`fallback=0`）通过。
-    - `tests/arch/macos_x86_64_ir_jit.sh`：Apple Silicon 实机免 Rosetta 2 运行静态 musl x86-64 Linux ELF 与 Rosetta 2 输出逐字一致，端到端热态耗时从基线 `2605.7 ms`（`6.11x`）降至 `379.4 ms`（**`1.59x`**，冷启动 `0.47x`）。
+    - `tests/arch/macos_x86_64_ir_jit.sh`：Apple Silicon 实机免 Rosetta 2 运行静态 musl x86-64 Linux ELF 与 Rosetta 2 输出逐字一致，端到端热态耗时从基线 `2605.7 ms`（`6.11x`）一路压至 `379.4 ms`（`1.59x`）再到 **`169.5–187.9 ms`（热态 Rosetta 2 的 `0.43x–0.67x`，空进程启动 `62.1 ms` vs Rosetta 2 `183.0 ms` = `0.34x`）**。
 - **后续方向**：
   - 将高频 FP/SIMD（SSE2 / AdvSIMD）从 C helper 下沉为宿主原生 SIMD 指令发射以进一步压缩浮点密集型负载差距；
   - 在跨架构 runner 中补齐多进程/多线程（`clone`/`fork`/`execve`）与信号投递衔接。

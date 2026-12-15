@@ -257,7 +257,7 @@ int darwin_worker_main(const WorkerStart *start) {
     }
     if (start->gpu != RUN_GPU_OFF && !boot_darwin) {
         char why[160] = "cannot initialize GPU";
-        DarwinGles *gles = darwin_gles_start(why, sizeof(why));
+        DarwinGles *gles = start->gpu == RUN_GPU_ON ? darwin_gles_start(why, sizeof(why)) : darwin_gles_start_lazy();
         if (!gles) {
             if (start->gpu == RUN_GPU_ON) return report(why);
         } else {
