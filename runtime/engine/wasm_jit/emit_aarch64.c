@@ -208,6 +208,7 @@ static int bc_u32(Bc *r, uint32_t *out) {
     for (int i = 0; i < 5; ++i) {
         uint8_t b;
         if (bc_u8(r, &b) != 0) return -1;
+        if (i == 4 && (b & 0xf0u) != 0) return -1;
         v |= (uint32_t)(b & 0x7fu) << shift;
         if (!(b & 0x80u)) {
             *out = v;
@@ -224,6 +225,7 @@ static int bc_i32(Bc *r, int32_t *out) {
     uint8_t b = 0;
     for (int i = 0; i < 5; ++i) {
         if (bc_u8(r, &b) != 0) return -1;
+        if (i == 4 && ((b & 0x80u) != 0 || ((b & 0x78u) != 0x00u && (b & 0x78u) != 0x78u))) return -1;
         v |= (uint32_t)(b & 0x7fu) << shift;
         shift += 7;
         if (!(b & 0x80u)) {
@@ -241,6 +243,7 @@ static int bc_i64(Bc *r, int64_t *out) {
     uint8_t b = 0;
     for (int i = 0; i < 10; ++i) {
         if (bc_u8(r, &b) != 0) return -1;
+        if (i == 9 && ((b & 0x80u) != 0 || (b != 0x00u && b != 0x7fu))) return -1;
         v |= (uint64_t)(b & 0x7fu) << shift;
         shift += 7;
         if (!(b & 0x80u)) {
@@ -308,6 +311,10 @@ static void fx_push(A64Fixup **arr, size_t *len, size_t *cap, A64Fixup fx, int *
 }
 
 static CtrlFrame *ctrl_push(FnComp *fc, CtrlKind kind, uint32_t pa, uint32_t ra) {
+    if (fc->ctrl_len >= 4096u) {
+        fc->err = 1;
+        return NULL;
+    }
     if (fc->ctrl_len == fc->ctrl_cap) {
         size_t nc = fc->ctrl_cap ? fc->ctrl_cap * 2 : 32;
         CtrlFrame *p = (CtrlFrame *)realloc(fc->ctrl, nc * sizeof(*p));
@@ -331,15 +338,23 @@ static CtrlFrame *ctrl_push(FnComp *fc, CtrlKind kind, uint32_t pa, uint32_t ra)
 // ---- Low-level emitter macros ---------------------------------------------------------------
 
 static void emit_push(FnComp *fc, unsigned reg) {
+    if (fc->depth >= 512u) {
+        fc->err = 1;
+        return;
+    }
     a64_str_uimm(fc->b, 3, reg, R_VSP, 0);
     a64_add_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
     fc->depth++;
 }
 
 static void emit_pop(FnComp *fc, unsigned reg) {
+    if (fc->depth == 0) {
+        fc->err = 1;
+        return;
+    }
     a64_sub_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
     a64_ldr_uimm(fc->b, 3, reg, R_VSP, 0);
-    if (fc->depth > 0) fc->depth--;
+    fc->depth--;
 }
 
 static void emit_set_vsp_depth(FnComp *fc, uint32_t target_depth) {
@@ -370,6 +385,10 @@ static void emit_branch_to(FnComp *fc, uint32_t rel_depth) {
     }
     CtrlFrame *t = &fc->ctrl[fc->ctrl_len - 1 - rel_depth];
     uint32_t arity = (t->kind == CTRL_LOOP) ? t->param_arity : t->result_arity;
+    if (fc->depth < arity || t->base_depth > 512u || arity > 512u - t->base_depth) {
+        fc->err = 1;
+        return;
+    }
     if (arity == 1) {
         // Pop top value into x9 without mutating compile-time depth (caller resets depth if unconditional)
         a64_sub_imm(fc->b, 1, R_VSP, R_VSP, 8, 0);
@@ -459,6 +478,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         extra_locals += cnt;
     }
     uint32_t nlocals = ftype->param_count + extra_locals;
+    if (nlocals > 4096u) return -1;
 
     FnComp fc;
     memset(&fc, 0, sizeof(fc));
@@ -536,7 +556,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 continue;
             }
             if (op == 0x05) { // else
-                if (top->kind != CTRL_IF) {
+                if (top->kind != CTRL_IF || top->has_else) {
                     fc.err = 1;
                     break;
                 }
@@ -546,6 +566,10 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                     top->has_else = 1;
                     fx_push(&top->end_fxs, &top->end_len, &top->end_cap, a64_b_placeholder(b), &fc.err);
                     a64_patch_fixup(b, top->else_fx, a64_pos(b));
+                    if (top->base_depth > 512u || top->param_arity > 512u - top->base_depth) {
+                        fc.err = 1;
+                        break;
+                    }
                     fc.depth = top->base_depth + top->param_arity;
                     emit_set_vsp_depth(&fc, fc.depth);
                 } else {
@@ -557,10 +581,18 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 int parent_unreach = (fc.ctrl_len >= 2 && fc.ctrl[fc.ctrl_len - 2].unreachable);
                 if (!parent_unreach) {
                     if (top->kind == CTRL_IF && !top->has_else) {
+                        if (top->param_arity != top->result_arity) {
+                            fc.err = 1;
+                            break;
+                        }
                         a64_patch_fixup(b, top->else_fx, a64_pos(b));
                     }
                     size_t end_pos = a64_pos(b);
                     for (size_t k = 0; k < top->end_len; ++k) a64_patch_fixup(b, top->end_fxs[k], end_pos);
+                    if (top->base_depth > 512u || top->result_arity > 512u - top->base_depth) {
+                        fc.err = 1;
+                        break;
+                    }
                     fc.depth = top->base_depth + top->result_arity;
                     emit_set_vsp_depth(&fc, fc.depth);
                 }
@@ -635,6 +667,10 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 emit_pop(&fc, 9);
                 else_fx = a64_cbz_placeholder(b, 0, 9);
             }
+            if (fc.err || fc.depth < pa) {
+                fc.err = 1;
+                break;
+            }
             CtrlFrame *nf = ctrl_push(&fc, op == 0x03 ? CTRL_LOOP : op == 0x04 ? CTRL_IF : CTRL_BLOCK, pa, ra);
             if (!nf) break;
             nf->else_fx = else_fx;
@@ -642,7 +678,13 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         }
 
         case 0x05: { // else
-            if (top->kind != CTRL_IF) {
+            if (top->kind != CTRL_IF || top->has_else) {
+                fc.err = 1;
+                break;
+            }
+            if (top->base_depth > 512u || top->result_arity > 512u - top->base_depth ||
+                fc.depth != top->base_depth + top->result_arity ||
+                top->param_arity > 512u - top->base_depth) {
                 fc.err = 1;
                 break;
             }
@@ -656,7 +698,16 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
 
         case 0x0b: { // end
             if (top->kind == CTRL_IF && !top->has_else) {
+                if (top->param_arity != top->result_arity) {
+                    fc.err = 1;
+                    break;
+                }
                 a64_patch_fixup(b, top->else_fx, a64_pos(b));
+            }
+            if (top->base_depth > 512u || top->result_arity > 512u - top->base_depth ||
+                fc.depth != top->base_depth + top->result_arity) {
+                fc.err = 1;
+                break;
             }
             size_t end_pos = a64_pos(b);
             for (size_t k = 0; k < top->end_len; ++k) a64_patch_fixup(b, top->end_fxs[k], end_pos);
@@ -762,6 +813,10 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             const WasmFuncType *ct = &mod->types[tidx];
             // Callee reads args directly from [R_VSP - np*8] and writes results there!
             uint32_t np = ct->param_count, nr = ct->result_count;
+            if (fc.depth < np || (int64_t)fc.depth + (int64_t)nr - (int64_t)np > 512) {
+                fc.err = 1;
+                break;
+            }
             uint32_t slots = np > nr ? np : nr;
             // Save inst->sp = R_VSP + (slots - np)*8 so callee's frame sits above our args/results
             if (slots > np) {
@@ -793,14 +848,19 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 a64_mov_imm64(b, 9, (uint64_t)(-delta_slots) * 8u);
                 a64_sub_reg(b, 1, R_VSP, R_VSP, 9);
             }
-            fc.depth = (uint32_t)((int64_t)fc.depth + delta_slots);
+            int64_t next_depth = (int64_t)fc.depth + delta_slots;
+            if (next_depth < 0 || next_depth > 512) {
+                fc.err = 1;
+                break;
+            }
+            fc.depth = (uint32_t)next_depth;
             emit_reload_mem(&fc);
             break;
         }
 
         case 0x11: { // call_indirect
             uint32_t tidx, tbl_idx;
-            if (bc_u32(&r, &tidx) != 0 || bc_u32(&r, &tbl_idx) != 0 || tidx >= mod->type_count) {
+            if (bc_u32(&r, &tidx) != 0 || bc_u32(&r, &tbl_idx) != 0 || tidx >= mod->type_count || tbl_idx != 0) {
                 fc.err = 1;
                 break;
             }
@@ -808,6 +868,10 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             uint32_t np = ct->param_count, nr = ct->result_count;
             uint32_t slots = np > nr ? np : nr;
             emit_pop(&fc, 2); // elem_idx in w2
+            if (fc.err || fc.depth < np || (int64_t)fc.depth + (int64_t)nr - (int64_t)np > 512) {
+                fc.err = 1;
+                break;
+            }
             if (slots > np) {
                 a64_mov_imm64(b, 9, (uint64_t)(slots - np) * 8u);
                 a64_add_reg(b, 1, 9, R_VSP, 9);
@@ -883,7 +947,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         case 0x23: // global.get
         case 0x24: { // global.set
             uint32_t idx;
-            if (bc_u32(&r, &idx) != 0 || idx >= mod->global_count) {
+            if (bc_u32(&r, &idx) != 0 || idx >= mod->global_count || (op == 0x24 && !mod->globals[idx].mut)) {
                 fc.err = 1;
                 break;
             }
@@ -913,7 +977,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         case 0x30: case 0x31: case 0x32: case 0x33:
         case 0x34: case 0x35: {
             uint32_t align, offset;
-            if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) {
+            if (!mod->has_memory || bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) {
                 fc.err = 1;
                 break;
             }
@@ -947,7 +1011,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         case 0x3a: case 0x3b: case 0x3c: case 0x3d:
         case 0x3e: {
             uint32_t align, offset;
-            if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) {
+            if (!mod->has_memory || bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) {
                 fc.err = 1;
                 break;
             }
@@ -964,7 +1028,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
 
         case 0x3f: { // memory.size
             uint8_t m;
-            if (bc_u8(&r, &m) != 0) {
+            if (!mod->has_memory || bc_u8(&r, &m) != 0 || m != 0) {
                 fc.err = 1;
                 break;
             }
@@ -975,7 +1039,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
 
         case 0x40: { // memory.grow
             uint8_t m;
-            if (bc_u8(&r, &m) != 0) {
+            if (!mod->has_memory || bc_u8(&r, &m) != 0 || m != 0) {
                 fc.err = 1;
                 break;
             }
@@ -1313,7 +1377,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 emit_push(&fc, 0);
             } else if (sub == 10) { // memory.copy
                 uint8_t m1, m2;
-                if (bc_u8(&r, &m1) != 0 || bc_u8(&r, &m2) != 0) {
+                if (!mod->has_memory || bc_u8(&r, &m1) != 0 || bc_u8(&r, &m2) != 0 || m1 != 0 || m2 != 0) {
                     fc.err = 1;
                     break;
                 }
@@ -1326,7 +1390,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
             } else if (sub == 11) { // memory.fill
                 uint8_t m1;
-                if (bc_u8(&r, &m1) != 0) {
+                if (!mod->has_memory || bc_u8(&r, &m1) != 0 || m1 != 0) {
                     fc.err = 1;
                     break;
                 }
@@ -1350,7 +1414,7 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
     }
 
 done_body:
-    if (fc.err || fc.ctrl_len != 0) goto fail;
+    if (fc.err || fc.ctrl_len != 0 || r.p != r.end) goto fail;
 
     // Normal return epilogue: pop results into R_ARGS[0..result_count)
     {

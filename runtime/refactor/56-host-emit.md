@@ -56,7 +56,16 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
 - `runtime/worker/darwin_aarch64.c` 与 `runtime/worker/linux_x86_64.c`（含 `linux_aarch64.c`）：在首程序加载时识别 `\0asm` 魔数，直接路由至 `native_wasm_run_task`。
 - `tests/arch/native_wasm_run_smoke.sh`：在真实 `vmia` 二进制下执行 359 KB 上游 Zstandard `.wasm` 客体，完整验证 `--root` VFS `openat`/`read`/`write`/`close`/`uname`/`getpid`/`exit_group(42)`。
 
-## 8. 验证与后续方向
+## 8. A3 已实现内容（`vmia snapshot` / `vmia restore` 全平台 `VMIAWASM` 双向热迁移）
+
+- `runtime/worker/native_wasm.{h,c}`：在 `NativeWasmExecOps` 中新增 `should_snapshot` / `on_snapshot` 回调；触发快照时在最近一个 `vmia.syscall` 边界置 `asyncBase` 为 `UNWINDING (1)`，自然退栈后编码 `VMIAWASM` v1 字节流并经控制通道交付（`--exit` / `CHECKPOINT_COMMIT` 则以 0 退出，否则置 `REWINDING (2)` 原地无缝继续跑）。
+- `runtime/worker/darwin_aarch64.c` 与 `runtime/host/darwin/instance.c`：
+  - `vmia snapshot [--exit] NAME FILE` 通过 `WORKER_CHECKPOINT_CONTROL_FD`（非阻塞 `MSG_DONTWAIT` 检测，零额外线程）与 `WORKER_CHECKPOINT_FD` 实时导出 `VMIAWASM` v1 快照；
+  - `vmia restore --root ... FILE` 自动识别 `VMIAWASM` 魔数（含 supervisor `snapshot_pid`/`probe_session_file` 放行与标准流 `0/1/2` 挂载），直接恢复线性内存并从断点继续执行。
+- `runtime/worker/linux_x86_64.c`（含 `linux_aarch64.c`）：`vmia restore` 自动识别 `VMIAWASM` 魔数并恢复执行。
+- `tests/arch/native_wasm_migrate_e2e.sh`：实机跑通 **macOS Apple Silicon `vmia run` → `vmia snapshot --exit`（202 KB）→ Node V8 恢复并推进 4 拍再快照 → macOS Apple Silicon `vmia restore` 跑完并写入 `--root` VFS**（`tick 0..14` 零断点零重复，最终摘要 `DONE=2865a8d3fb0edff5` 逐位一致）。
+
+## 9. 验证与后续方向
 
 - **已验证**：
   - M1/M2/M3（AArch64）：`test_aarch64_asm.c`、`test_ir_emit_aarch64.c`、`test_wasm_jit_aarch64.c` 在 Apple Silicon `MAP_JIT` 与严格 ASan+UBSan 下全部通过，且实机跑通 387 KB 上游 Zstandard 解压。
