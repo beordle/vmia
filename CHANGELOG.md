@@ -55,10 +55,11 @@ The first public development line. Everything below is new to users of this repo
 - The macOS archive's `vmia` is universal: AArch64 guests natively on Apple Silicon, x86-64 guests
   (and the browser page's snapshots) under Rosetta, and natively on an Intel Mac.
 - A sparse file in tmpfs (`truncate -s 1T /dev/shm/f`, or a write far past the end) costs the
-  pages written, no longer its whole size in host memory: on Linux and macOS, and in WebAssembly
-  and on Windows as far as it was written (there a write far past the end still costs up to it,
-  and a mapped file its size); a damaged snapshot that names such a file, or a run of bytes it does not hold, is
-  restored or refused at once.
+  pages written, no longer its whole size in host memory: on Linux, macOS and Windows (where a
+  write far past the end commits only the pages written; a mapped file still commits its size),
+  and in WebAssembly as far as its object reaches; reading it, saving it in a snapshot and
+  `SEEK_DATA`/`SEEK_HOLE` find its holes; a damaged snapshot that names such a file, or a run of
+  bytes it does not hold, is restored or refused at once.
 
 ### Known limitations
 

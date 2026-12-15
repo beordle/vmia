@@ -14,15 +14,18 @@
 //            are committed as the object grows, through any view, and every view of every process
 //            sees them (host/win32/memory.h maps such a section as a guest's shared mapping).
 //   WebAssembly  a block of the module's memory, of a fixed capacity taken whole when the object
-//            is made: a wasm memory reserves nothing (host/wasm/host_memory.c).
+//            is made: a wasm memory reserves nothing (host/nommu/host_memory.c).
 //
 // A handle is the host's: a file descriptor (close-on-exec) or a HANDLE (not inheritable). The
 // object holds `capacity` bytes at most; a caller that needs more makes a new object and copies.
-// Bytes the object never held read as zero once it grows to hold them, and what it holds is not a
-// file's size: tmpfs grows an object only as far as a file is written or mapped (core/fs/tmpfs.c,
-// resize), and reads the rest of the file as zero without touching it, so a sparse file costs
-// what was written on every host, though only POSIX hosts' objects are themselves page-sparse
-// (refactor/03-files.md, "稀疏文件"). Each call returns 0 or a negative Linux errno.
+// What an object holds is a set of pages, as the host keeps it: Linux's and macOS's file has holes
+// (lseek's SEEK_DATA and SEEK_HOLE say where), a Windows section's pages are committed one by one
+// (VirtualQuery says which), and the WebAssembly host marks the pages it was asked to grow. A byte
+// the object does not hold reads as zero once the object is grown over it, and must not be touched
+// through a view before: on Windows that page faults. tmpfs asks the host what a file's object holds
+// (host_memory_extent) instead of keeping its own account, so that a sparse file costs, to keep and
+// to read or save, the pages written to it (refactor/03-files.md, "稀疏文件"). Each call returns 0
+// or a negative Linux errno.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -37,8 +40,16 @@ int host_memory_capacity_committed(void);
 // A new object, holding nothing yet, of host_memory_capacity(capacity) bytes.
 int host_memory_create(uint64_t capacity, int64_t *handle);
 // Makes [from, to) of the object usable, `view` being a view of it in this process
-// (host_memory_map) that covers `to`. What was there before keeps its contents.
+// (host_memory_map) that covers `to`, and nothing else: Windows commits those pages, WebAssembly
+// marks them held, a POSIX host makes its file at least `to` long (a page there is held once it
+// is written). What was there before keeps its contents.
 int host_memory_grow(int64_t handle, void *view, uint64_t from, uint64_t to);
+// What the object holds from `offset` on: the run [offset, *next) is all held (*held 1: written,
+// or grown over where growing holds) or all not (0: it reads as zero), *next at most `end`, and
+// more than `offset` when `offset` < `end`. `view` is a view of the object in this process that
+// covers `end` (Windows asks it). Runs end at pages, but where the object's own end is not one. A
+// host that cannot tell says all of it is held (a POSIX file system without SEEK_DATA).
+int host_memory_extent(int64_t handle, void *view, uint64_t offset, uint64_t end, uint64_t *next, int *held);
 // Gives the host back what the object holds past `size`, which then reads as zero:
 // -LINUX_ENOTSUP where the host cannot (Windows keeps a section's committed pages).
 int host_memory_trim(int64_t handle, uint64_t size);

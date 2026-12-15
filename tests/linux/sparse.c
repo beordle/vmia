@@ -7,6 +7,8 @@
 // A file's size is not what its tmpfs object holds (core/fs/tmpfs.c, resize): bytes written in the
 // middle of a sparse file read back, and a MAP_SHARED mapping made before the file grew reaches
 // what it grew by.
+// Where a sparse file's holes are (SEEK_DATA, SEEK_HOLE, st_blocks): tmpfs asks the host what the
+// file's object holds, page by page (core/host_memory.h, host_memory_extent).
 // The host kernel runs it natively, which gives the expected lines (tests/linux/run.sh compares
 // them with the worker's).
 
@@ -103,9 +105,43 @@ static void middle(const char *directory) {
     close(fd);
 }
 
+// Where the holes are: one byte a MiB before the end of a TiB, in a memfd or a file of `fd`.
+// tmpfs keeps a page for it, and lseek's SEEK_DATA and SEEK_HOLE and st_blocks say so.
+static void holes(const char *name, int fd) {
+    off_t at = TIB - (1 << 20) + 100, page = at & ~(off_t)4095;
+    printf("%s: ftruncate 1 TiB %d, write a byte %zd", name, ftruncate(fd, TIB), pwrite(fd, "h", 1, at));
+    struct stat status;
+    fstat(fd, &status);
+    printf(", size %lld, blocks %lld\n", (long long)status.st_size, (long long)status.st_blocks);
+    printf("%s: from 0 data %lld hole %lld", name, (long long)lseek(fd, 0, SEEK_DATA), (long long)lseek(fd, 0, SEEK_HOLE));
+    printf("; in the page data %lld hole %lld", (long long)(lseek(fd, at, SEEK_DATA) - page),
+           (long long)(lseek(fd, at, SEEK_HOLE) - page));
+    printf("; after it data %lld hole %lld\n", (long long)lseek(fd, page + 4096, SEEK_DATA),
+           (long long)(lseek(fd, page + 4096, SEEK_HOLE) - page));
+    char byte = 0;
+    printf("%s: read %zd '%c', before it %s, after it %s, the page before %s\n", name, pread(fd, &byte, 1, at), byte,
+           zeros(fd, page, (size_t)(at - page)), zeros(fd, at + 1, (size_t)(page + 4096 - at - 1)),
+           zeros(fd, page - 4096, 4096));
+    // A read across the hole and the page gives the byte where it is.
+    memset(buffer, 0xEE, sizeof(buffer));
+    ssize_t got = pread(fd, buffer, sizeof(buffer), page - 32768);
+    int right = got == (ssize_t)sizeof(buffer) && buffer[at - (page - 32768)] == 'h';
+    buffer[at - (page - 32768)] = 0;
+    for (size_t i = 0; i < sizeof(buffer); ++i) right = right && !buffer[i];
+    printf("%s: across the hole %s\n", name, right ? "right" : "wrong");
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc < 2) sparse("/dev/shm"), middle("/dev/shm");
     for (int i = 1; i < argc; ++i) sparse(argv[i]), middle(argv[i]);
+    holes("memfd", memfd_create("vmia-holes", 0));
+    const char *directory = argc < 2 ? "/dev/shm" : argv[1];
+    char path[256];
+    snprintf(path, sizeof(path), "%s/vmia-holes-%d", directory, (int)getpid());
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    unlink(path);
+    holes(directory, fd);
     return 0;
 }
