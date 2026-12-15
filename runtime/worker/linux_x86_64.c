@@ -3125,6 +3125,7 @@ int instance_run(const RunSpec *spec) {
                     _exit(EXIT_WORKER_FAILURE);
                 }
                 posix_detach_ready();
+                set_process_info(self);
                 self->main_thread.guest.tid = (uint32_t)gettid();
                 self->live_threads = 1;
                 kernel_task_link(&self->main_thread.task);
@@ -3137,6 +3138,7 @@ int instance_run(const RunSpec *spec) {
                                                         program.sp, NULL, ir_x64_emit, arena, arena_cap, cross_err,
                                                         sizeof(cross_err));
                 munmap(arena, arena_cap);
+                linux_program_release(prepared);
                 if (status == 125 && cross_err[0]) fprintf(stderr, "vmia: %s\n", cross_err);
                 _exit(status);
             }

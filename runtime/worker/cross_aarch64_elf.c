@@ -36,7 +36,7 @@ static int guest_ir_write(void *ctx, uint64_t addr, const void *in, size_t size)
 
 static size_t guest_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
-    size_t avail = guest_memory_prefix(mem, (GuestAddress){pc}, max, GUEST_READ);
+    size_t avail = guest_memory_prefix(mem, (GuestAddress){pc}, max, GUEST_READ | GUEST_EXEC);
     if (avail == 0) return 0;
     guest_memory_read(mem, pc, out, avail);
     return avail;
@@ -44,7 +44,16 @@ static size_t guest_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t
 
 static int guest_code_writable(void *ctx, uint64_t pc, size_t len) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
-    return guest_memory_prefix(mem, (GuestAddress){pc}, len, GUEST_WRITE) > 0;
+    size_t page = mem->page_size ? mem->page_size : 4096u;
+    size_t off = 0;
+    while (off < len) {
+        uint64_t cur = pc + off;
+        size_t step = page - (size_t)(cur & (page - 1u));
+        if (step > len - off) step = len - off;
+        if (guest_memory_prefix(mem, (GuestAddress){cur}, step, GUEST_WRITE) > 0) return 1;
+        off += step;
+    }
+    return 0;
 }
 
 static int guest_lift_a64(void *ctx, IrBlock *b, uint64_t pc) {
@@ -145,7 +154,7 @@ int cross_aarch64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t e
 
             if (result.exited) {
                 kernel_lock_release(task);
-                exit_code = (int)(st.x[0] & 0xffu);
+                exit_code = (nr == 93 || nr == 94) ? (int)(st.x[0] & 0xffu) : (int)(result.value & 0xffu);
                 break;
             }
             (void)kernel_syscall_exit(task, nr, result.value);
