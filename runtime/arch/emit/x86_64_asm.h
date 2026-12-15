@@ -575,11 +575,59 @@ static inline void x64_movdqa_rr(X64Buf *b, unsigned dst_xmm, unsigned src_xmm) 
     x64_modrm_reg(b, dst_xmm, src_xmm);
 }
 
-static inline void x64_pshufb(X64Buf *b, unsigned dst_xmm, unsigned src_xmm) {
+static inline void x64_sse_0f38(X64Buf *b, uint8_t op, unsigned dst_xmm, unsigned src_xmm) {
     x64_u8(b, 0x66u);
     x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
-    x64_u8(b, 0x0fu); x64_u8(b, 0x38u); x64_u8(b, 0x00u);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x38u); x64_u8(b, op);
     x64_modrm_reg(b, dst_xmm, src_xmm);
+}
+
+static inline void x64_pshufb(X64Buf *b, unsigned dst_xmm, unsigned src_xmm) {
+    x64_sse_0f38(b, 0x00u, dst_xmm, src_xmm);
+}
+
+static inline void x64_pslldq(X64Buf *b, unsigned xmm, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, 0, 0, xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x73u);
+    x64_modrm_reg(b, 7, xmm);
+    x64_u8(b, imm8);
+}
+
+static inline void x64_psrldq(X64Buf *b, unsigned xmm, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, 0, 0, xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x73u);
+    x64_modrm_reg(b, 3, xmm);
+    x64_u8(b, imm8);
+}
+
+static inline void x64_pclmulqdq(X64Buf *b, unsigned dst_xmm, unsigned src_xmm, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x3au); x64_u8(b, 0x44u);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+    x64_u8(b, imm8);
+}
+
+static inline void x64_vex128_0f38(X64Buf *b, int w, uint8_t op, unsigned dst_xmm, unsigned src1_xmm, unsigned src2_xmm) {
+    uint8_t r_inv = (uint8_t)((~(dst_xmm >> 3)) & 1u);
+    uint8_t b_inv = (uint8_t)((~(src2_xmm >> 3)) & 1u);
+    uint8_t v_inv = (uint8_t)((~src1_xmm) & 15u);
+    x64_u8(b, 0xc4u);
+    x64_u8(b, (uint8_t)((r_inv << 7) | (1u << 6) | (b_inv << 5) | 0x02u));
+    x64_u8(b, (uint8_t)(((w != 0) << 7) | (v_inv << 3) | 0x01u));
+    x64_u8(b, op);
+    x64_modrm_reg(b, dst_xmm, src2_xmm);
+}
+
+static inline void x64_crc32(X64Buf *b, unsigned size_log2, unsigned dst_gpr, unsigned src_gpr) {
+    if (size_log2 == 1u) x64_u8(b, 0x66u);
+    x64_u8(b, 0xf2u);
+    x64_rex(b, size_log2 == 3u, dst_gpr, 0, src_gpr, size_log2 == 0u && src_gpr >= 4u);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x38u);
+    x64_u8(b, size_log2 == 0u ? 0xf0u : 0xf1u);
+    x64_modrm_reg(b, dst_gpr, src_gpr);
 }
 
 #endif

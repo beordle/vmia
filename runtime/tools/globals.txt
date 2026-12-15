@@ -8,6 +8,7 @@ abi/cpu_model.c host_cpu host  the host CPU, probed once
 abi/cpu_model.c probed host  whether host_cpu is probed
 abi/cpu_model.c reading host  a probe under way
 abi/cpu_model.c refine_probe host  the host's refinement of the probe, set once at start (none on Linux)
+arch/ir/emit_x86_64.c g_x64_host_feats host  cached host x86-64 CPUID SIMD and crypto feature bits, probed once
 arch/ir/emit_x86_64.c g_x64_unaligned_atomic_lock host  spin lock serializing cross-page unaligned atomic memory operations in this host process
 arch/x86_64/shadow_emit.c ignored host  a sink for discarded bytes
 arch/x86_64/window.c ignored host  the same sink, emit_fixup's, for the fixups of window.c

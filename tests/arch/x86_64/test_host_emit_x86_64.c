@@ -1094,6 +1094,71 @@ static void test_round4_x64_big_sse_and_wasm_f32_i64(void) {
         munmap(jit, jsz);
     }
 }
+
+static void test_round5_x64_vreg_ra_pressure_and_new_vops(void) {
+    XTestRam ram;
+    memset(&ram, 0, sizeof(ram));
+    uint32_t sh32[4] = {0u, 31u, 32u, 0xffffffffu};
+    uint64_t sh64[2] = {63u, 64u};
+    int16_t pack16[8] = {-32768, -129, -128, -1, 0, 127, 128, 32767};
+    int32_t pack32[4] = {-2147483647 - 1, -32769, 32768, 65536};
+    memcpy(ram.data + 0, sh32, 16);
+    memcpy(ram.data + 16, sh64, 16);
+    memcpy(ram.data + 32, pack16, 16);
+    memcpy(ram.data + 48, pack32, 16);
+    for (size_t i = 64; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)(i * 73u + 0x81u);
+
+    IrBlock b;
+    ir_block_init(&b, &xtest_guest);
+    ir_begin_insn(&b, 0xf300);
+    IrValue vsh32 = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 0), 0);
+    IrValue vsh64 = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 16), 0);
+    IrValue vp16  = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 32), 0);
+    IrValue vp32  = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 48), 0);
+    IrValue vx    = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 64), 0);
+    IrValue vy    = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 80), 0);
+
+    // 20 simultaneously live IR_V128 values (> 12 xmm4..xmm15 registers, forcing spill + reload)
+    // plus all 7 new vector opcodes (VSHLV/VSHRV/VSARV/VPACKSS/VPACKUS/VPMADDWD/VPSADBW):
+    IrValue live[20];
+    live[0]  = ir_vec(&b, IR_VSHLV, 2, vx, vsh32);
+    live[1]  = ir_vec(&b, IR_VSHLV, 3, vx, vsh64);
+    live[2]  = ir_vec(&b, IR_VSHRV, 2, vx, vsh32);
+    live[3]  = ir_vec(&b, IR_VSHRV, 3, vx, vsh64);
+    live[4]  = ir_vec(&b, IR_VSARV, 2, vx, vsh32);
+    live[5]  = ir_vec(&b, IR_VSARV, 3, vx, vsh64);
+    live[6]  = ir_vec(&b, IR_VPACKSS, 1, vp16, vx);
+    live[7]  = ir_vec(&b, IR_VPACKSS, 2, vp32, vy);
+    live[8]  = ir_vec(&b, IR_VPACKUS, 1, vp16, vx);
+    live[9]  = ir_vec(&b, IR_VPACKUS, 2, vp32, vy);
+    live[10] = ir_vec(&b, IR_VPMADDWD, 1, vp16, vx);
+    live[11] = ir_vec(&b, IR_VPSADBW, 0, vx, vy);
+    for (int k = 12; k < 20; ++k) {
+        live[k] = ir_vec(&b, (k & 1) ? IR_VADD : IR_VSUB, (unsigned)(k & 3), live[k - 12], vy);
+    }
+
+    IrValue pre = live[0];
+    for (int k = 1; k < 16; ++k) pre = ir_bin(&b, IR_XOR, pre, live[k]);
+    ir_call(&b, &xtest_helper, IR_I64, ir_conv(&b, IR_TRUNC, IR_I64, pre), ir_const(&b, IR_I64, 7), IR_NONE);
+    ir_begin_insn(&b, 0xf304);
+    IrValue post = pre;
+    for (int k = 16; k < 20; ++k) post = ir_bin(&b, IR_XOR, post, live[k]);
+    post = ir_bin(&b, IR_XOR, post, ir_vec(&b, IR_VPMADDWD, 1, post, live[17]));
+    post = ir_bin(&b, IR_XOR, post, ir_vec(&b, IR_VPSADBW, 0, post, live[18]));
+    ir_store(&b, ir_const(&b, IR_I64, 128), post, 0);
+    ir_put(&b, (uint32_t)offsetof(XTestState, r[0]), ir_conv(&b, IR_TRUNC, IR_I64, post));
+    ir_term_jump(&b, 0xf308);
+
+    size_t jsz = 65536;
+    uint8_t *jit = (uint8_t *)x64_jit_alloc(jsz);
+    CHECK(jit != NULL);
+    XTestState st;
+    memset(&st, 0, sizeof(st));
+    diff_x64_block(jit, jsz, &b, &st, &ram, 1);
+    diff_x64_block(jit, jsz, &b, &st, &ram, 0);
+    munmap(jit, jsz);
+    ir_block_destroy(&b);
+}
 #endif
 
 int main(void) {
@@ -1105,6 +1170,7 @@ int main(void) {
     test_live_lifted_x86_64_loop();
     test_round3_x64_paged_and_wasm_coverage();
     test_round4_x64_big_sse_and_wasm_f32_i64();
+    test_round5_x64_vreg_ra_pressure_and_new_vops();
 #endif
     return check_result();
 }

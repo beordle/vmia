@@ -309,6 +309,206 @@ __attribute__((noinline)) static uint64_t test_simd_and_ras_torture(void) {
     return h;
 }
 
+#if defined(__x86_64__)
+_Alignas(4096) static uint8_t g_cross_page_buf[8192];
+
+// Executed FIRST in _start() while MXCSR.UE == 0 so per-block lockstep verifies exact 0 -> 1 UE|PE transition
+// when all three FMA inputs are normal yet m1 * m2 + add cancels below the normal/subnormal floor!
+__attribute__((noinline)) static uint64_t test_fma_cancellation_underflow(void) {
+    uint64_t h = UINT64_C(0x736f6d6570736575);
+    // Single-precision: (1 + 2^-23) * ((1 - 2^-23) * 2^-125) + (-2^-125) = -2^-171 -> -0.0f with UE=1, PE=1
+    __m128 fm1 = _mm_set_ps(1.5f, 0.0f, 2.0f, 1.0f + 0x1p-23f);
+    __m128 fm2 = _mm_set_ps(2.0f, 3.5f, 0.0f, (1.0f - 0x1p-23f) * 0x1p-125f);
+    __m128 fad = _mm_set_ps(0.5f, 0.0f, -0.0f, -0x1p-125f);
+    __m128 fr  = _mm_fmadd_ps(fm1, fm2, fad);
+    _Alignas(16) uint32_t fu[4];
+    _mm_store_ps((float *)fu, fr);
+    if (fu[0] != 0x80000000u) sys_exit_group(90);
+    for (int i = 0; i < 4; ++i) h = mix64(h, fu[i]);
+
+    // Double-precision: (1 + 2^-52) * ((1 - 2^-52) * 2^-1021) + (-2^-1021) = -2^-1125 -> -0.0 with UE=1, PE=1
+    __m128d dm1 = _mm_set_pd(2.5, 1.0 + 0x1p-52);
+    __m128d dm2 = _mm_set_pd(4.0, (1.0 - 0x1p-52) * 0x1p-1021);
+    __m128d dad = _mm_set_pd(-10.0, -0x1p-1021);
+    __m128d dr  = _mm_fmadd_pd(dm1, dm2, dad);
+    _Alignas(16) uint64_t du[2];
+    _mm_store_pd((double *)du, dr);
+    if (du[0] != UINT64_C(0x8000000000000000)) sys_exit_group(90);
+    h = mix64(mix64(h, du[0]), du[1]);
+    return h;
+}
+
+__attribute__((noinline)) static uint64_t test_fma_crypto_media_torture(void) {
+    uint64_t h = UINT64_C(0x646f72616e646f6d);
+
+    // 1. NIST FIPS-197 Appendix C.1 AES-128 known-answer encrypt + AESIMC + decrypt round-trip:
+    _Alignas(16) static const uint8_t aes_rk[11][16] = {
+        {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f},
+        {0xd6,0xaa,0x74,0xfd,0xd2,0xaf,0x72,0xfa,0xda,0xa6,0x78,0xf1,0xd6,0xab,0x76,0xfe},
+        {0xb6,0x92,0xcf,0x0b,0x64,0x3d,0xbd,0xf1,0xbe,0x9b,0xc5,0x00,0x68,0x30,0xb3,0xfe},
+        {0xb6,0xff,0x74,0x4e,0xd2,0xc2,0xc9,0xbf,0x6c,0x59,0x0c,0xbf,0x04,0x69,0xbf,0x41},
+        {0x47,0xf7,0xf7,0xbc,0x95,0x35,0x3e,0x03,0xf9,0x6c,0x32,0xbc,0xfd,0x05,0x8d,0xfd},
+        {0x3c,0xaa,0xa3,0xe8,0xa9,0x9f,0x9d,0xeb,0x50,0xf3,0xaf,0x57,0xad,0xf6,0x22,0xaa},
+        {0x5e,0x39,0x0f,0x7d,0xf7,0xa6,0x92,0x96,0xa7,0x55,0x3d,0xc1,0x0a,0xa3,0x1f,0x6b},
+        {0x14,0xf9,0x70,0x1a,0xe3,0x5f,0xe2,0x8c,0x44,0x0a,0xdf,0x4d,0x4e,0xa9,0xc0,0x26},
+        {0x47,0x43,0x87,0x35,0xa4,0x1c,0x65,0xb9,0xe0,0x16,0xba,0xf4,0xae,0xbf,0x7a,0xd2},
+        {0x54,0x99,0x32,0xd1,0xf0,0x85,0x57,0x68,0x10,0x93,0xed,0x9c,0xbe,0x2c,0x97,0x4e},
+        {0x13,0x11,0x1d,0x7f,0xe3,0x94,0x4a,0x17,0xf3,0x07,0xa7,0x8b,0x4d,0x2b,0x30,0xc5},
+    };
+    _Alignas(16) static const uint8_t aes_pt[16] = {
+        0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff
+    };
+    _Alignas(16) static const uint8_t aes_ct_exp[16] = {
+        0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a
+    };
+    __m128i pt = _mm_load_si128((const __m128i *)aes_pt);
+    __m128i st = _mm_xor_si128(pt, _mm_load_si128((const __m128i *)aes_rk[0]));
+    for (int r = 1; r <= 9; ++r) st = _mm_aesenc_si128(st, _mm_load_si128((const __m128i *)aes_rk[r]));
+    st = _mm_aesenclast_si128(st, _mm_load_si128((const __m128i *)aes_rk[10]));
+    _Alignas(16) uint8_t ct_got[16], dec_got[16];
+    _mm_store_si128((__m128i *)ct_got, st);
+    for (int i = 0; i < 16; ++i) if (ct_got[i] != aes_ct_exp[i]) sys_exit_group(91);
+
+    __m128i dst = _mm_xor_si128(st, _mm_load_si128((const __m128i *)aes_rk[10]));
+    for (int r = 9; r >= 1; --r) {
+        __m128i dk = _mm_aesimc_si128(_mm_load_si128((const __m128i *)aes_rk[r]));
+        dst = _mm_aesdec_si128(dst, dk);
+    }
+    dst = _mm_aesdeclast_si128(dst, _mm_load_si128((const __m128i *)aes_rk[0]));
+    _mm_store_si128((__m128i *)dec_got, dst);
+    for (int i = 0; i < 16; ++i) if (dec_got[i] != aes_pt[i]) sys_exit_group(91);
+
+    // 2. PCLMULQDQ across all 4 quadword selector immediates (0x00, 0x01, 0x10, 0x11):
+    __m128i cl_a = _mm_set_epi64x((long long)UINT64_C(0x9d7e5b3a1f2c4e81), (long long)UINT64_C(0xfedcba9876543211));
+    __m128i cl_b = _mm_set_epi64x((long long)UINT64_C(0x800000000000001b), (long long)UINT64_C(0x82f63b78eb31d82e));
+    __m128i cl_acc = _mm_xor_si128(_mm_clmulepi64_si128(cl_a, cl_b, 0x00), _mm_clmulepi64_si128(cl_a, cl_b, 0x01));
+    cl_acc = _mm_xor_si128(cl_acc, _mm_xor_si128(_mm_clmulepi64_si128(cl_a, cl_b, 0x10), _mm_clmulepi64_si128(cl_a, cl_b, 0x11)));
+    cl_acc = _mm_xor_si128(cl_acc, st);
+    _Alignas(16) uint64_t cl_q[2];
+    _mm_store_si128((__m128i *)cl_q, cl_acc);
+    h = mix64(mix64(h, cl_q[0]), cl_q[1]);
+
+    // 3. Hardware CRC32C across 8/16/32/64-bit operands ("123456789" -> 0xe3069283):
+    uint64_t c64 = _mm_crc32_u64(0xffffffffULL, UINT64_C(0x3837363534333231));
+    uint32_t c_fast = ~_mm_crc32_u8((uint32_t)c64, (uint8_t)'9');
+    uint32_t c_mix  = _mm_crc32_u32(0xffffffffu, 0x34333231u);
+    c_mix = _mm_crc32_u16(c_mix, 0x3635u);
+    c_mix = _mm_crc32_u16(c_mix, 0x3837u);
+    c_mix = ~_mm_crc32_u8(c_mix, (uint8_t)'9');
+    if (c_fast != 0xe3069283u || c_mix != 0xe3069283u) sys_exit_group(92);
+    h = mix64(h, c_fast);
+
+    // 4. FMA3 128/256-bit + scalar + 132/213/231 + fmaddsub/fmsubadd + fused-rounding/subnormal/NaN-order:
+    float qnan1, qnan2, qnan3, subf;
+    uint32_t n1 = 0x7fc00111u, n2 = 0x7fc00222u, n3 = 0x7fc00333u, sb = 0x00400001u;
+    __builtin_memcpy(&qnan1, &n1, 4);
+    __builtin_memcpy(&qnan2, &n2, 4);
+    __builtin_memcpy(&qnan3, &n3, 4);
+    __builtin_memcpy(&subf, &sb, 4);
+
+    __m256 fa = _mm256_set_ps(qnan1, subf, -0.0f, 0.0f, -3.25f, 1.0f + 0x1p-23f, 7.5f, -1.25f);
+    __m256 fb = _mm256_set_ps(qnan2, 2.0f, +1.0f, 9.5f,  2.5f,  1.0f + 0x1p-23f, 0.0f,  4.0f);
+    __m256 fc = _mm256_set_ps(qnan3, 1.0f, -0.0f, 1.25f, 0.75f, -(1.0f + 0x1p-22f), -0.0f, 5.5f);
+    __m256 f_acc = _mm256_fmadd_ps(fa, fb, fc);
+    f_acc = _mm256_xor_ps(f_acc, _mm256_fmsub_ps(fa, fb, fc));
+    f_acc = _mm256_xor_ps(f_acc, _mm256_fnmadd_ps(fa, fb, fc));
+    f_acc = _mm256_xor_ps(f_acc, _mm256_fnmsub_ps(fa, fb, fc));
+    f_acc = _mm256_xor_ps(f_acc, _mm256_fmaddsub_ps(fa, fb, fc));
+    f_acc = _mm256_xor_ps(f_acc, _mm256_fmsubadd_ps(fa, fb, fc));
+
+    // Normal-only fast-path FMA3 across explicit 132 / 213 / 231 encodings:
+    __m256 na = _mm256_set_ps(1.5f, -2.25f, 1.0f + 0x1p-23f, 0.0f, 8.0f, -0.5f, 3.125f, 4.0f);
+    __m256 nb = _mm256_set_ps(2.0f,  4.0f,  1.0f + 0x1p-23f, 5.0f, 0.0f, -2.0f, 1.5f,  -0.25f);
+    __m256 nc = _mm256_set_ps(0.5f,  9.5f, -(1.0f + 0x1p-22f), 1.0f, -0.0f, 0.25f, -4.0f, 2.0f);
+    __m256 r132 = na, r213 = na, r231 = nc;
+    __asm__ volatile("vfmadd132ps %2, %1, %0" : "+x"(r132) : "x"(nc), "x"(nb));
+    __asm__ volatile("vfmadd213ps %2, %1, %0" : "+x"(r213) : "x"(nb), "x"(nc));
+    __asm__ volatile("vfmadd231ps %2, %1, %0" : "+x"(r231) : "x"(na), "x"(nb));
+    f_acc = _mm256_xor_ps(f_acc, _mm256_xor_ps(r132, _mm256_xor_ps(r213, r231)));
+
+    __m256d da = _mm256_set_pd(1.0 + 0x1p-52, -0.0, 3.5, -2.25);
+    __m256d db = _mm256_set_pd(1.0 + 0x1p-52,  5.0, 0.0,  4.0);
+    __m256d dc = _mm256_set_pd(-(1.0 + 0x1p-51), -0.0, 1.5, 9.25);
+    __m256d d_acc = _mm256_xor_pd(_mm256_fmadd_pd(da, db, dc), _mm256_fmsub_pd(da, db, dc));
+    d_acc = _mm256_xor_pd(d_acc, _mm256_xor_pd(_mm256_fnmadd_pd(da, db, dc), _mm256_fnmsub_pd(da, db, dc)));
+    d_acc = _mm256_xor_pd(d_acc, _mm256_xor_pd(_mm256_fmaddsub_pd(da, db, dc), _mm256_fmsubadd_pd(da, db, dc)));
+
+    // Scalar FMA (preserving upper lanes untouched!):
+    __m128 ssa = _mm_set_ps(11.0f, -22.0f, 33.0f, 1.0f + 0x1p-23f);
+    __m128 ssb = _mm_set_ps(44.0f,  55.0f, -66.0f, 1.0f + 0x1p-23f);
+    __m128 ssc = _mm_set_ps(77.0f, -88.0f, 99.0f, -(1.0f + 0x1p-22f));
+    __m128 ssr = _mm_xor_ps(_mm_fmadd_ss(ssa, ssb, ssc), _mm_fmsub_ss(ssa, ssb, ssc));
+    ssr = _mm_xor_ps(ssr, _mm_xor_ps(_mm_fnmadd_ss(ssa, ssb, ssc), _mm_fnmsub_ss(ssa, ssb, ssc)));
+    __m128d sda = _mm_set_pd(-123.5, 1.0 + 0x1p-52);
+    __m128d sdb = _mm_set_pd( 456.5, 1.0 + 0x1p-52);
+    __m128d sdc = _mm_set_pd(-789.5, -(1.0 + 0x1p-51));
+    __m128d sdr = _mm_xor_pd(_mm_fmadd_sd(sda, sdb, sdc), _mm_fnmsub_sd(sda, sdb, sdc));
+
+    // 5. Media narrowing, multiply-add, high-multiply, SAD, variable shifts, and cross-lane permutes:
+    __m256i p16a = _mm256_set_epi16(-32768, -129, -128, -1, 0, 127, 128, 32767,
+                                    255, 256, -256, 1000, -1000, 32766, -32767, 42);
+    __m256i p16b = _mm256_set_epi16(-32768, 32767, -32768, -32768, 255, -128, 300, -300,
+                                    -1, 0, 1, 65535 - 65536, 12345, -23456, 77, -88);
+    __m256i p32a = _mm256_set_epi32((int)0x80000000u, -32769, -32768, -1, 0, 32767, 32768, 65535);
+    __m256i p32b = _mm256_set_epi32(65536, 2147483647, -65536, 100000, -100000, 1, 255, 32769);
+    __m256i sh32 = _mm256_set_epi32((int)0xffffffffu, 256, 64, 32, 31, 15, 1, 0);
+    __m256i sh64 = _mm256_set_epi64x((long long)UINT64_C(0xffffffff00000040), 64, 63, 0);
+
+    __m256i m_acc = _mm256_packs_epi16(p16a, p16b);
+    m_acc = _mm256_xor_si256(m_acc, _mm256_packus_epi16(p16a, p16b));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_packs_epi32(p32a, p32b));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_packus_epi32(p32a, p32b));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_madd_epi16(p16a, p16b));     // includes -32768*-32768*2 wraparound!
+    m_acc = _mm256_xor_si256(m_acc, _mm256_maddubs_epi16(p16a, p16b));  // includes 255*-128*2 -> -32768 sat!
+    m_acc = _mm256_xor_si256(m_acc, _mm256_mulhi_epi16(p16a, p16b));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_mulhi_epu16(p16a, p16b));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_sad_epu8(p16a, p16b));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_sllv_epi32(p32a, sh32));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_srlv_epi32(p32a, sh32));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_srav_epi32(p32a, sh32));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_sllv_epi64(p32a, sh64));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_srlv_epi64(p32a, sh64));
+
+    __m256i pvar_idx = _mm256_set_epi32(0, 7, 2, 5, 6, 1, 4, 3);
+    __m256i pvar_pd  = _mm256_set_epi64x(0, 2, 2, 0); // bit 1 selects lane in each 128-bit half
+    m_acc = _mm256_xor_si256(m_acc, _mm256_permutevar8x32_epi32(p32a, pvar_idx));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_castps_si256(_mm256_permutevar8x32_ps(na, pvar_idx)));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_castps_si256(_mm256_permutevar_ps(na, pvar_idx)));
+    m_acc = _mm256_xor_si256(m_acc, _mm256_castpd_si256(_mm256_permutevar_pd(da, pvar_pd)));
+
+    // 128-bit SSE4.1 packusdw + AVX permutevar_ps/pd + page-straddling unaligned 256-bit store/load (offset 4083):
+    __m128i sse_pk = _mm_packus_epi32(_mm256_castsi256_si128(p32a), _mm256_castsi256_si128(p32b));
+    __m128  sse_pv = _mm_permutevar_ps(_mm256_castps256_ps128(na), _mm256_castsi256_si128(pvar_idx));
+    __m128d sse_pd = _mm_permutevar_pd(_mm256_castpd256_pd128(da), _mm256_castsi256_si128(pvar_pd));
+
+    // 6. 16-YMM (32 live IR_V128 SSA values) high register-pressure chain + page-straddling unaligned 256-bit store/load:
+    __m256i y0 = p16a, y1 = p16b, y2 = p32a, y3 = p32b;
+    __m256i y4 = _mm256_add_epi16(y0, y1), y5 = _mm256_sub_epi32(y2, y3);
+    __m256i y6 = _mm256_madd_epi16(y0, y4), y7 = _mm256_sad_epu8(y1, y5);
+    __m256i y8 = _mm256_packs_epi16(y4, y6), y9 = _mm256_packus_epi32(y5, y7);
+    __m256i y10 = _mm256_sllv_epi32(y2, sh32), y11 = _mm256_srav_epi32(y3, sh32);
+    __m256i y12 = _mm256_mulhi_epi16(y8, y9), y13 = _mm256_mulhi_epu16(y10, y11);
+    __m256i y14 = _mm256_maddubs_epi16(y12, y13), y15 = _mm256_xor_si256(y14, m_acc);
+    __m256i yfold = _mm256_xor_si256(_mm256_xor_si256(_mm256_xor_si256(y0, y1), _mm256_xor_si256(y2, y3)),
+                    _mm256_xor_si256(_mm256_xor_si256(_mm256_xor_si256(y4, y5), _mm256_xor_si256(y6, y7)),
+                    _mm256_xor_si256(_mm256_xor_si256(_mm256_xor_si256(y8, y9), _mm256_xor_si256(y10, y11)),
+                                     _mm256_xor_si256(_mm256_xor_si256(y12, y13), _mm256_xor_si256(y14, y15)))));
+
+    __m256i combined = _mm256_xor_si256(yfold, _mm256_xor_si256(_mm256_castps_si256(f_acc), _mm256_castpd_si256(d_acc)));
+    _mm256_storeu_si256((__m256i *)(g_cross_page_buf + 4083), combined);
+    __m256i reloaded = _mm256_loadu_si256((const __m256i *)(g_cross_page_buf + 4083));
+
+    _Alignas(32) uint64_t out256[4];
+    _Alignas(16) uint64_t out128[2];
+    _mm256_store_si256((__m256i *)out256, reloaded);
+    for (int k = 0; k < 4; ++k) h = mix64(h, out256[k]);
+    _mm_store_si128((__m128i *)out128, _mm_xor_si128(sse_pk, _mm_xor_si128(_mm_castps_si128(ssr),
+                    _mm_xor_si128(_mm_castpd_si128(sdr), _mm_xor_si128(_mm_castps_si128(sse_pv), _mm_castpd_si128(sse_pd))))));
+    h = mix64(mix64(h, out128[0]), out128[1]);
+    return h;
+}
+#endif
+
 static uint32_t crc32_buf(const uint8_t *p, size_t n) {
     uint32_t crc = 0xffffffffu;
     for (size_t i = 0; i < n; ++i) {
@@ -423,6 +623,9 @@ static void put_hex64(char *dst, uint64_t v) {
 
 void _start(void) {
     uint64_t hash = UINT64_C(0xcbf29ce484222325);
+#if defined(__x86_64__)
+    hash = mix64(hash, test_fma_cancellation_underflow());
+#endif
 
     // 1. Dense switch jump-table + 128-bit mulh + signed/unsigned div + clz/ctz/bswap
     uint64_t v = UINT64_C(0xfedcba9876543211);
@@ -438,8 +641,11 @@ void _start(void) {
         hash = mix64(hash, v);
     }
 
-    // 3. Recursion + RAS + AVX2/NEON SIMD + unaligned loads/stores + sign extensions + IEEE-754 FP + atomics/div0
+    // 3. Recursion + RAS + AVX2/FMA3/AES/PCLMUL/CRC32/NEON SIMD + unaligned loads/stores + sign extensions + IEEE-754 FP + atomics/div0
     hash = mix64(hash, test_simd_and_ras_torture());
+#if defined(__x86_64__)
+    hash = mix64(hash, test_fma_crypto_media_torture());
+#endif
     hash = mix64(hash, test_unaligned_and_sext());
     hash = mix64(hash, test_ieee754());
     hash = mix64(hash, test_atomics_and_div0());
@@ -483,9 +689,9 @@ EOF
     "$out/workload.c" -o "$out/guest_aarch64_O0.elf"
 "$zig" cc -target aarch64-linux-musl -O2 -fno-sanitize=undefined -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
     "$out/workload.c" -o "$out/guest_aarch64_O2.elf"
-"$zig" cc -target x86_64-linux-musl -O0 -mavx2 -fno-sanitize=undefined -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+"$zig" cc -target x86_64-linux-musl -O0 -mavx2 -mfma -maes -mpclmul -msse4.2 -fno-sanitize=undefined -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
     "$out/workload.c" -o "$out/guest_x86_64_O0.elf"
-"$zig" cc -target x86_64-linux-musl -O2 -mavx2 -fno-sanitize=undefined -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
+"$zig" cc -target x86_64-linux-musl -O2 -mavx2 -mfma -maes -mpclmul -msse4.2 -fno-sanitize=undefined -fno-vectorize -fno-slp-vectorize -static -nostdlib -fno-stack-protector -Wl,--image-base=0x10000 -e _start \
     "$out/workload.c" -o "$out/guest_x86_64_O2.elf"
 
 # ---- 2. Cross-arch ELF IR JIT + Lockstep Differential + SMC + Fault runner ----
@@ -1634,15 +1840,272 @@ static int ms_read(void *ctx, void *dst, size_t len) {
     return 0;
 }
 
+typedef struct {
+    uint64_t pc;
+    uint64_t r[8];
+    _Alignas(16) uint8_t v[10][16];
+    _Alignas(16) uint8_t scratch[64];
+} LoopPinState;
+
+static uint64_t lp_clobber_vregs_fn(void *st_ptr, uint64_t tag, uint64_t b, uint64_t c) {
+    (void)b;
+    (void)c;
+    LoopPinState *s = (LoopPinState *)st_ptr;
+    // Aggressively churn 16 live FP/SIMD values in C to clobber caller-saved XMM0..15 / upper bits of V8..V15!
+    typedef uint64_t v2u64 __attribute__((vector_size(16)));
+    volatile v2u64 tmp[16];
+    for (unsigned k = 0; k < 16; ++k) {
+        v2u64 x = {UINT64_C(0xdeadbeefcafebabe) ^ (k * 0x1111111111111111ULL),
+                   UINT64_C(0x0123456789abcdef) ^ (tag + k * 0x2222222222222222ULL)};
+        tmp[k] = x;
+    }
+    v2u64 acc = tmp[0] ^ tmp[8] ^ tmp[15];
+    (void)acc;
+    uint64_t lo0 = 0, hi7 = 0;
+    memcpy(&lo0, s->v[0], 8);
+    memcpy(&hi7, s->v[7] + 8, 8);
+    hi7 ^= lo0 + tag;
+    memcpy(s->v[7] + 8, &hi7, 8);
+    return lo0 ^ hi7;
+}
+
+static const IrHelper lp_clobber_helper_def = {
+    "lp_clobber_vregs", lp_clobber_vregs_fn, IR_HELPER_READS_STATE | IR_HELPER_WRITES_STATE, 0, 1
+};
+static const IrHelper *const lp_helpers[1] = {&lp_clobber_helper_def};
+
+static const IrGuest lp_guest = {
+    .name = "loop-vpin-torture",
+    .state_size = sizeof(LoopPinState),
+    .pc_offset = (uint32_t)offsetof(LoopPinState, pc),
+    .scratch_offset = (uint32_t)offsetof(LoopPinState, scratch),
+    .scratch_size = 64,
+    .helpers = lp_helpers,
+    .helper_count = 1,
+    .pinned_offsets = {
+        (uint16_t)offsetof(LoopPinState, r[0]),
+        (uint16_t)offsetof(LoopPinState, r[1]),
+        (uint16_t)offsetof(LoopPinState, r[2]),
+        (uint16_t)offsetof(LoopPinState, r[3]),
+    },
+    .pinned_count = 4,
+    .vpinned_offsets = {
+        (uint16_t)offsetof(LoopPinState, v[0]),
+        (uint16_t)offsetof(LoopPinState, v[1]),
+        (uint16_t)offsetof(LoopPinState, v[2]),
+        (uint16_t)offsetof(LoopPinState, v[3]),
+        (uint16_t)offsetof(LoopPinState, v[4]),
+        (uint16_t)offsetof(LoopPinState, v[5]),
+        (uint16_t)offsetof(LoopPinState, v[6]),
+        (uint16_t)offsetof(LoopPinState, v[7]),
+    },
+    .vpinned_count = 8,
+};
+
+static size_t lp_read_code(void *ctx, uint64_t pc, uint8_t *buf, size_t max) {
+    GuestImage *img = (GuestImage *)ctx;
+    if (pc >= img->size) return 0;
+    size_t avail = img->size - (size_t)pc;
+    if (avail > max) avail = max;
+    memcpy(buf, img->mem + pc, avail);
+    return avail;
+}
+
+static int lp_writable(void *ctx, uint64_t pc, size_t len) {
+    (void)ctx;
+    (void)len;
+    return pc >= 0x5000u; // 0x1000..0x4fff RX (!writable); 0x5000+ RWX (SMC!)
+}
+
+static int lp_lift(void *ctx, IrBlock *b, uint64_t pc) {
+    GuestImage *img = (GuestImage *)ctx;
+    ir_block_reset(b, pc);
+    b->ranges[0].pc = pc;
+    b->ranges[0].len = 4;
+    b->nranges = 1;
+    b->len = 4;
+    if (pc == 0x1000u) {
+        ir_begin_insn(b, pc);
+        IrValue r0 = ir_bin(b, IR_ADD, ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, r[0])), ir_const(b, IR_I64, 1));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, r[0]), r0);
+        IrValue v0 = ir_vec(b, IR_VADD, 2, ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[0])),
+                            ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[1])));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[0]), v0);
+        IrValue v4 = ir_bin(b, IR_XOR, ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[4])),
+                            ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[7])));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[4]), v4);
+        // Low-64 & high-64 scalar reads of pinned vector slots:
+        IrValue lo0 = ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, v[0]));
+        IrValue hi4 = ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, v[4]) + 8u);
+        IrValue r1 = ir_bin(b, IR_XOR, ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, r[1])),
+                            ir_bin(b, IR_ADD, lo0, hi4));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, r[1]), r1);
+        // Unaligned cross-lane 8-byte partial write into v[2]+4 AND low-32 write into v[6] preserving upper 96 bits:
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[2]) + 4u, r1);
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[6]), ir_conv(b, IR_TRUNC, IR_I32, r0));
+        IrValue cond = ir_cmp(b, IR_LTU, r0, ir_const(b, IR_I64, 35));
+        ir_term_branch(b, cond, 0x1000u, 0x2000u);
+    } else if (pc == 0x2000u) {
+        ir_begin_insn(b, pc);
+        IrValue cr = ir_call(b, &lp_clobber_helper_def, IR_I64,
+                             ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, r[0])),
+                             ir_const(b, IR_I64, 0), ir_const(b, IR_I64, 0));
+        IrValue hi6 = ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, v[6]) + 8u);
+        IrValue v7 = ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[7]));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[8]), v7);
+        ir_put(b, (uint32_t)offsetof(LoopPinState, r[2]), ir_bin(b, IR_XOR, cr, hi6));
+        ir_term_syscall(b, 0x3000u);
+    } else if (pc == 0x4000u) {
+        // Self-looping block with cold IR_PUT on pinned v[5] and mid-block faulting IR_LOAD on iter 5:
+        ir_begin_insn(b, 0x4000u);
+        IrValue r0 = ir_bin(b, IR_ADD, ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, r[0])), ir_const(b, IR_I64, 1));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, r[0]), r0);
+        IrValue v3 = ir_vec(b, IR_VADD, 2, ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[3])),
+                            ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[1])));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[3]), v3);
+        IrValue cold_v5 = ir_bin(b, IR_XOR, v3, ir_get(b, IR_V128, (uint32_t)offsetof(LoopPinState, v[0])));
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[5]), cold_v5);
+
+        ir_begin_insn(b, 0x4004u);
+        IrValue is5 = ir_cmp(b, IR_EQ, r0, ir_const(b, IR_I64, 5));
+        IrValue addr = ir_select(b, is5, ir_const(b, IR_I64, 0xdead0000ULL), ir_const(b, IR_I64, 0x100ULL));
+        IrValue ld = ir_load(b, IR_I64, addr, 0);
+        ir_put(b, (uint32_t)offsetof(LoopPinState, v[5]), ir_vec(b, IR_VSPLAT, 3, ld, IR_NONE));
+        ir_term_jump(b, 0x4000u);
+    } else if (pc == 0x5000u) {
+        // Self-modifying self-loop at writable 0x5000:
+        ir_begin_insn(b, 0x5000u);
+        if (img->mem[0x5000u] == 0x01u) {
+            IrValue r0 = ir_bin(b, IR_ADD, ir_get(b, IR_I64, (uint32_t)offsetof(LoopPinState, r[0])), ir_const(b, IR_I64, 1));
+            ir_put(b, (uint32_t)offsetof(LoopPinState, r[0]), r0);
+            IrValue is3 = ir_cmp(b, IR_EQ, r0, ir_const(b, IR_I64, 3));
+            IrValue nb = ir_select(b, is3, ir_const(b, IR_I8, 0x02u), ir_const(b, IR_I8, 0x01u));
+            ir_store(b, ir_const(b, IR_I64, 0x5000u), nb, 0);
+            ir_term_jump(b, 0x5000u);
+        } else {
+            ir_put(b, (uint32_t)offsetof(LoopPinState, r[3]), ir_const(b, IR_I64, 0x77777777ULL));
+            ir_term_syscall(b, 0x5004u);
+        }
+    } else {
+        return -1;
+    }
+    ir_optimize(b);
+    return 0;
+}
+
+static void lp_init_state(LoopPinState *s, uint64_t start_pc) {
+    memset(s, 0, sizeof(*s));
+    s->pc = start_pc;
+    for (unsigned i = 0; i < 8; ++i) s->r[i] = (i == 0) ? 0 : (UINT64_C(0x1020304050607080) + i * 0x1111ULL);
+    for (unsigned k = 0; k < 10; ++k) {
+        for (unsigned j = 0; j < 16; ++j) s->v[k][j] = (uint8_t)(k * 17u + j * 13u + 5u);
+    }
+}
+
+static int test_self_loop_and_vpins(void) {
+    GuestImage img;
+    memset(&img, 0, sizeof(img));
+    img.size = 65536;
+    img.mem = (uint8_t *)calloc(1, img.size);
+    if (!img.mem) return -1;
+    uint64_t mval = UINT64_C(0xfeedface12345678);
+    memcpy(img.mem + 0x100u, &mval, 8);
+    img.mem[0x5000u] = 0x01u;
+
+    uint8_t *arena = alloc_exec(262144);
+    if (!arena) { free(img.mem); return -2; }
+    IrJitExecOps eops = {.ctx = NULL, .begin_write = host_begin_write, .end_write = host_end_write};
+    _Atomic uint64_t gen = 1;
+    IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = mem_read, .write = mem_write};
+    IrCacheHost host = {.ctx = &img, .guest = &lp_guest, .read_code = lp_read_code, .lift = lp_lift,
+                        .generation = &gen, .writable = lp_writable, .owner = 77};
+    IrJit jit;
+    if (ir_jit_init(&jit, host_ir_emit, arena, 262144, &eops, 10) != 0) { munmap(arena, 262144); free(img.mem); return -3; }
+    ir_jit_enable_fast(&jit, NULL, NULL);
+
+    // Compute ground-truth reference via IrInterp for 0x1000 -> 0x2000:
+    LoopPinState ref_st, jit_st;
+    lp_init_state(&ref_st, 0x1000u);
+    jit_st = ref_st;
+    IrInterp inp; ir_interp_init(&inp);
+    IrBlock rb; ir_block_init(&rb, &lp_guest);
+    for (;;) {
+        if (lp_lift(&img, &rb, ref_st.pc) != 0) return -4;
+        IrExit rex = {0};
+        if (ir_interp_run(&inp, &rb, &ref_st, &mem, &rex) != 0) return -5;
+        if (rex.kind == IR_EXIT_SYSCALL) break;
+    }
+
+    // Pass 1: verify exact budget=0 (max_blocks=1) and budget=6 (max_blocks=7) accounting on native self-loop:
+    IrExit jex = {0};
+    uint64_t ran = 0;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 1, &ran, &jex) != 0 || ran != 1 || jit_st.r[0] != 1) return -6;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 7, &ran, &jex) != 0 || ran != 7 || jit_st.r[0] != 8) return -7;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 1, &ran, &jex) != 0 || ran != 1 || jit_st.r[0] != 9) return -8;
+    while (jex.kind != IR_EXIT_SYSCALL) {
+        if (ir_jit_run(&jit, &host, &jit_st, &mem, 64, &ran, &jex) != 0) return -9;
+    }
+    if (memcmp(&ref_st, &jit_st, sizeof(LoopPinState)) != 0) return -10;
+
+    // Pass 2: with BOTH 0x1000 and 0x2000 already in chain[], one ir_jit_run(max_blocks=100) must execute
+    // all 35 self-loop iterations AND chain directly into 0x2000 in a single JIT entry (exact ran == 36)!
+    lp_init_state(&jit_st, 0x1000u);
+    jex = (IrExit){0}; ran = 0;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 100, &ran, &jex) != 0 ||
+        jex.kind != IR_EXIT_SYSCALL || ran != 36 ||
+        memcmp(&ref_st, &jit_st, sizeof(LoopPinState)) != 0) {
+        fprintf(stderr, "Pass 2 direct chain from self-loop failed: kind=%u ran=%llu\n",
+                jex.kind, (unsigned long long)ran);
+        return -11;
+    }
+
+    // Part B: Mid-loop IR_LOAD fault + cold IR_PUT recovery on pinned v[5] + exact blocks_ran on fault!
+    lp_init_state(&ref_st, 0x4000u);
+    jit_st = ref_st;
+    IrExit ref_fex = {0};
+    for (;;) {
+        if (lp_lift(&img, &rb, ref_st.pc) != 0) return -12;
+        if (ir_interp_run(&inp, &rb, &ref_st, &mem, &ref_fex) != 0) return -13;
+        if (ref_fex.kind == IR_EXIT_FAULT) break;
+    }
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 1, &ran, &jex) != 0 || ran != 1 || jit_st.r[0] != 1) return -14;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 32, &ran, &jex) != 0 ||
+        jex.kind != IR_EXIT_FAULT || jex.info != 0xdead0000ULL || jex.pc != 0x4004u ||
+        ran != 4 || memcmp(&ref_st, &jit_st, sizeof(LoopPinState)) != 0) {
+        fprintf(stderr, "Part B mid-loop fault mismatch: kind=%u ran=%llu pc=0x%llx info=0x%llx\n",
+                jex.kind, (unsigned long long)ran, (unsigned long long)jex.pc, (unsigned long long)jex.info);
+        return -15;
+    }
+
+    // Part C: Writable self-modifying self-loop (SMC at 0x5000 must NOT latch stale native code!):
+    lp_init_state(&jit_st, 0x5000u);
+    jex = (IrExit){0}; ran = 0;
+    if (ir_jit_run(&jit, &host, &jit_st, &mem, 32, &ran, &jex) != 0 ||
+        jex.kind != IR_EXIT_SYSCALL || ran != 4 || jit_st.r[0] != 3 || jit_st.r[3] != 0x77777777ULL) {
+        fprintf(stderr, "Part C writable SMC self-loop failed: kind=%u ran=%llu r0=%llu r3=0x%llx\n",
+                jex.kind, (unsigned long long)ran, (unsigned long long)jit_st.r[0], (unsigned long long)jit_st.r[3]);
+        return -16;
+    }
+
+    ir_block_destroy(&rb);
+    ir_interp_destroy(&inp);
+    ir_jit_destroy(&jit);
+    munmap(arena, 262144);
+    free(img.mem);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) return 2;
     const char *elf_o0 = argv[1];
     const char *elf_o2 = argv[2];
     const char *label = argv[3];
 
-    // 1. SMC + Exact IR_EXIT_FAULT parity
+    // 1. SMC + Exact IR_EXIT_FAULT parity + Native Self-Loop Latch & 8-slot VPin torture
     int smc_rc = test_smc_and_fault();
     if (smc_rc != 0) { fprintf(stderr, "%s: SMC/fault test failed (%d)\n", label, smc_rc); return 1; }
+    int lp_rc = test_self_loop_and_vpins();
+    if (lp_rc != 0) { fprintf(stderr, "%s: self-loop/vpin torture failed (%d)\n", label, lp_rc); return 1; }
 
     // 2. Lockstep per-block differential oracle on BOTH -O0 and -O2 ELFs!
     uint64_t b0 = 0, b2 = 0;
@@ -1870,6 +2333,96 @@ int main(int argc, char **argv) {
             }
         }
         free(svals); free(sctx); ir_interp_destroy(&sinp); munmap(scode, 65536); ir_block_destroy(&sb); free(simg.mem);
+    }
+
+    // 6. Fresh-MXCSR FMA3 (vfmadd213ps, vfmadd132pd, vfmaddsub231ps, vfnmadd213ss) cancellation-underflow & NaN-order lockstep:
+    {
+        static const uint8_t fma_code[] = {
+            0xc4, 0xe2, 0x71, 0xa8, 0xc2, // vfmadd213ps  xmm2, xmm1, xmm0
+            0xc4, 0xe2, 0xd9, 0x98, 0xdd, // vfmadd132pd  xmm5, xmm4, xmm3
+            0xc4, 0xe2, 0x71, 0xb6, 0xf2, // vfmaddsub231ps xmm2, xmm1, xmm6
+            0xc4, 0xe2, 0x71, 0xad, 0xfa, // vfnmadd213ss xmm2, xmm1, xmm7
+            0xc3,                         // retq
+        };
+        static const uint32_t f32_triples[][3] = {
+            {0x3fc00000u, 0x40000000u, 0x3f000000u}, // exact 1.5 * 2.0 + 0.5
+            {0x3f800001u, 0x3f800001u, 0xbfe00001u}, // fused rounding diff (inexact -> PE)
+            {0x3f800001u, 0x00fffffeu, 0x81000000u}, // ALL NORMAL -> cancellation underflow -2^-171 -> -0.0f (UE|PE)!
+            {0x00000000u, 0x40400000u, 0x00000000u}, // 0 * 3 + 0 -> +0.0f (fast path, NO UE!)
+            {0x80000000u, 0x3f800000u, 0x80000000u}, // -0.0 * 1.0 + (-0.0) -> -0.0f
+            {0x00400001u, 0x40000000u, 0x3f800000u}, // subnormal input -> helper
+            {0x7fc00111u, 0x7fc00222u, 0x7fc00333u}, // 3 distinct qNaN payloads -> operand-order priority
+            {0x7f800001u, 0x3f800000u, 0x3f800000u}, // sNaN -> IE
+            {0x00000000u, 0x7f800000u, 0x3f800000u}, // 0 * Inf + 1 -> IE
+        };
+        GuestImage fimg;
+        memset(&fimg, 0, sizeof(fimg));
+        fimg.size = 65536;
+        fimg.mem = (uint8_t *)calloc(1, fimg.size);
+        if (!fimg.mem) return 15;
+        memcpy(fimg.mem + 0x1000, fma_code, sizeof(fma_code));
+        uint64_t ret_addr = 0x2000;
+        memcpy(fimg.mem + 0x8000, &ret_addr, 8);
+
+        IrBlock fb;
+        ir_block_init(&fb, &x86_ir_guest);
+        if (guest_lift(&fimg, &fb, 0x1000) != 0) { free(fimg.mem); return 16; }
+        uint8_t *fcode = alloc_exec(65536);
+        size_t femit = 0;
+        host_begin_write(fcode, 65536, NULL);
+        int ferc = host_ir_emit(&fb, fcode, 65536, &femit);
+        host_end_write(fcode, ferc == 0 ? femit : 0, NULL);
+        if (ferc != 0) { free(fimg.mem); return 17; }
+
+        IrInterp finp;
+        ir_interp_init(&finp);
+        IrJitFastCtx *fctx = (IrJitFastCtx *)calloc(1, sizeof(*fctx));
+        uint64_t *fvals = (uint64_t *)calloc((size_t)fb.nops * 2u, sizeof(uint64_t));
+        IrMemory fmem = {.ctx = &fimg, .delta = (uintptr_t)fimg.mem, .limit = fimg.size, .read = mem_read, .write = mem_write};
+
+        static const uint32_t fmx_inits[] = {0x1f80u, 0x1fa0u, 0x7fc0u};
+        for (size_t mi = 0; mi < 3; ++mi) {
+            for (size_t ci = 0; ci < sizeof(f32_triples) / sizeof(f32_triples[0]); ++ci) {
+                X86CpuState rst, jst;
+                x86_cpu_state_init(&rst, NULL);
+                rst.rip = 0x1000;
+                rst.gpr[X86_RSP] = 0x8000;
+                memcpy(rst.fx + X86_FX_MXCSR, &fmx_inits[mi], 4);
+                uint32_t x0[4] = {f32_triples[ci][0], f32_triples[(ci + 1) % 9][0], 0x3fc00000u, 0x40000000u};
+                uint32_t x1[4] = {f32_triples[ci][1], f32_triples[(ci + 1) % 9][1], 0x40000000u, 0x00000000u};
+                uint32_t x2[4] = {f32_triples[ci][2], f32_triples[(ci + 1) % 9][2], 0x3f000000u, 0x80000000u};
+                memcpy(rst.fx + X86_FX_XMM + 16u * 0, x0, 16);
+                memcpy(rst.fx + X86_FX_XMM + 16u * 1, x1, 16);
+                memcpy(rst.fx + X86_FX_XMM + 16u * 2, x2, 16);
+                memcpy(rst.fx + X86_FX_XMM + 16u * 6, x2, 16);
+                memcpy(rst.fx + X86_FX_XMM + 16u * 7, x0, 16);
+                uint64_t d3[2] = {UINT64_C(0x3ff0000000000001), UINT64_C(0x4004000000000000)};
+                uint64_t d4[2] = {ci == 2 ? UINT64_C(0x8020000000000000) : UINT64_C(0x3fe0000000000000), UINT64_C(0xc024000000000000)};
+                uint64_t d5[2] = {ci == 2 ? UINT64_C(0x001ffffffffffffe) : UINT64_C(0x4000000000000000), UINT64_C(0x4010000000000000)};
+                memcpy(rst.fx + X86_FX_XMM + 16u * 3, d3, 16);
+                memcpy(rst.fx + X86_FX_XMM + 16u * 4, d4, 16);
+                memcpy(rst.fx + X86_FX_XMM + 16u * 5, d5, 16);
+                jst = rst;
+                IrExit rex = {0}, jex = {0};
+                if (ir_interp_run(&finp, &fb, &rst, &fmem, &rex) != 0) return 18;
+                ir_jit_tlb_flush(fctx);
+                ir_jit_chain_flush(fctx);
+                fctx->exit = &jex;
+                fctx->values = fvals;
+                ((IrJitBlockFn)(uintptr_t)fcode)(&jst, &fmem, &jex, fvals, fctx);
+                if (memcmp(rst.fx, jst.fx, sizeof(rst.fx)) != 0 ||
+                    memcmp(rst.gpr, jst.gpr, sizeof(rst.gpr)) != 0 ||
+                    rst.rip != jst.rip || rex.kind != jex.kind) {
+                    uint32_t rmx = 0, jmx = 0;
+                    memcpy(&rmx, rst.fx + X86_FX_MXCSR, 4);
+                    memcpy(&jmx, jst.fx + X86_FX_MXCSR, 4);
+                    fprintf(stderr, "FMA3 fresh-MXCSR lockstep mismatch at mx=0x%x case=%zu: ref_mx=0x%x jit_mx=0x%x\n",
+                            fmx_inits[mi], ci, rmx, jmx);
+                    return 19;
+                }
+            }
+        }
+        free(fvals); free(fctx); ir_interp_destroy(&finp); munmap(fcode, 65536); ir_block_destroy(&fb); free(fimg.mem);
     }
 #endif
 

@@ -162,6 +162,17 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
         case IR_VSHLI: case IR_VSHRI: case IR_VSARI:
             if (ty != IR_V128 || ta != IR_V128 || tb != IR_I64 || op->aux > 3) bad = "a v128, an i64 count and a lane size";
             break;
+        case IR_VSHLV: case IR_VSHRV: case IR_VSARV:
+            if (ty != IR_V128 || ta != IR_V128 || tb != IR_V128 || op->aux < 2 || op->aux > 3)
+                bad = "two v128 and a lane size 2..3";
+            break;
+        case IR_VPACKSS: case IR_VPACKUS:
+            if (ty != IR_V128 || ta != IR_V128 || tb != IR_V128 || op->aux < 1 || op->aux > 2)
+                bad = "two v128 and a source lane size 1..2";
+            break;
+        case IR_VPMADDWD: case IR_VPSADBW:
+            if (ty != IR_V128 || ta != IR_V128 || tb != IR_V128) bad = "two v128";
+            break;
         case IR_VBSHL: case IR_VBSHR: case IR_VSHUF32: if (ty != IR_V128 || ta != IR_V128) bad = "a v128"; break;
         case IR_VMOVMSK8: if (ty != IR_I32 || ta != IR_V128) bad = "i32 of a v128"; break;
         case IR_CALL:
