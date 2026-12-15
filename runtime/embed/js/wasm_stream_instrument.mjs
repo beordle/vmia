@@ -536,14 +536,6 @@ function rewriteFunctionBody(
     out.push(0x0b);
   }
 
-  for (let i = 0; i < instrs.length; ++i) {
-    const ins = instrs[i];
-    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04) && ins.blockType !== 0x40 &&
-        ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0)) {
-      return buf.subarray(bodyStart, bodyEnd);
-    }
-  }
-
   function emitSiteInSet(siteSet) {
     if (!siteSet || siteSet.size === 0) { emitI32Const(out, 0); return; }
     let first = true;

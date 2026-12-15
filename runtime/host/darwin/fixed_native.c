@@ -662,7 +662,7 @@ static int darwin_sigreturn(KernelTask *task, AArch64ThreadState *arch, uint64_t
 }
 
 static void select_signal_abi(FixedProcess *self, KernelProcess *process) {
-    if (process->machine != GUEST_AARCH64) return;
+    if (!process || process->machine != GUEST_AARCH64) return;
     if (engine.darwin_image) {
         self->macho_abi = guest_abi_aarch64;
         self->macho_abi.signal_frame_push = darwin_signal_frame;

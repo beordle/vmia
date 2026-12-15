@@ -376,6 +376,8 @@ tasks:
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
       sh runtime/tools/build_linux.sh "$VMIA_MOON_OUT/linux-x86_64"
     inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/**/*'
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
       - 'runtime/host/linux/**/*'
@@ -383,6 +385,7 @@ tasks:
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/worker/cross_aarch64_elf.*'
       - 'runtime/sources.txt'
 
   build-linux-aarch64:
@@ -475,6 +478,8 @@ tasks:
     options:
       os: 'macos'
     inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/**/*'
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
       - 'runtime/host/darwin/**/*'
@@ -482,6 +487,7 @@ tasks:
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/darwin_aarch64.c'
+      - 'runtime/worker/cross_x86_64_elf.*'
       - 'runtime/tools/build_macos.sh'
       - 'runtime/sources.txt'
 
@@ -613,6 +619,23 @@ tasks:
       - 'runtime/host/darwin/**/*'
       - 'runtime/worker/darwin_x86_64.c'
       - 'tests/matrix/threads_test.c'
+
+  live-darwin-ir-jit-x86_64:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh tests/arch/macos_x86_64_ir_jit.sh "$VMIA_MOON_OUT/macos-arm64/vmia" "$VMIA_MOON_OUT/macos-x86_64"
+    deps: ['build-darwin-arm64', 'build-darwin-rosetta']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/**/*'
+      - 'runtime/core/mm/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/worker/darwin_aarch64.c'
+      - 'runtime/worker/cross_x86_64_elf.*'
+      - 'tests/arch/macos_x86_64_ir_jit.sh'
 
   live-darwin-rosetta-gpu:
     command: '$VMIA_MOON_OUT/macos-x86_64 run --gpu --root $VMIA_MOON_OUT/rootfs-x86_64 /usr/bin/gl_triangle'
@@ -989,14 +1012,20 @@ tasks:
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
       sh tests/arch/host_emit_unified.sh
     inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/arch/x86_64/**/*'
       - 'runtime/arch/emit/**/*'
       - 'runtime/arch/ir/**/*'
       - 'runtime/engine/wasm_jit/**/*'
+      - 'runtime/worker/cross_aarch64_elf.*'
       - 'runtime/sources.txt'
       - 'runtime/tools/sources.sh'
       - 'runtime/tools/check_layout.sh'
       - 'tests/arch/host_emit_unified.sh'
       - 'tests/arch/wasm_jit_a1_interop.sh'
+      - 'tests/arch/ir_jit_cross_arch.sh'
+      - 'tests/arch/cross_aarch64_elf_smoke.sh'
       - 'runtime/embed/js/wasm_stream_instrument.mjs'
       - 'runtime/embed/js/vmia.mjs'
       - 'tests/arch/aarch64/test_aarch64_asm.c'
@@ -1429,7 +1458,7 @@ tasks:
   live-macos:
     command: 'true'
     inputs: []
-    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-tcp-refusal', 'live-darwin-images', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate', 'live-darwin-snapshot-boundary']
+    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-ir-jit-x86_64', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-tcp-refusal', 'live-darwin-images', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate', 'live-darwin-snapshot-boundary']
 
   live-cross-migrate:
     command: 'true'
@@ -1466,7 +1495,7 @@ tasks:
   ci-macos:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'unit-aarch64-ir-diff', 'unit-host-emit', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
+    deps: ['check-quick', 'unit-aarch64-ir-diff', 'unit-host-emit', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-ir-jit-x86_64', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
 
   ci-wine:
     command: 'true'

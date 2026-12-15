@@ -2011,7 +2011,7 @@ static const char *a64_jit_init(const LinuxEngineConfig *config) {
             if (cbuf != MAP_FAILED) munmap(cbuf, A64_SHARED_CODE_BYTES);
         }
     }
-    if (debug_option("shadow-stats") != NULL) atexit(a64_jit_dump_stats_atexit);
+    if (debug_option("shadow-stats") != NULL) (void)atexit(a64_jit_dump_stats_atexit);
     return NULL;
 }
 

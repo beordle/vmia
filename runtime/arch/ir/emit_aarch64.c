@@ -567,6 +567,10 @@ static int a64_ra_init(A64RegAlloc *ra, const IrBlock *block, int with_fast, uns
     uint32_t *call_pfx = (uint32_t *)calloc(alloc_n + 2u, sizeof(uint32_t));
     if (!ra->reg_of || !ra->need_mem || !ra->last_use || !call_pfx) {
         free(call_pfx);
+        free(ra->reg_of);
+        free(ra->need_mem);
+        free(ra->last_use);
+        memset(ra, 0, sizeof(*ra));
         return -1;
     }
     memset(ra->reg_of, -1, alloc_n);

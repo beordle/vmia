@@ -309,10 +309,11 @@ int wasm_jit_module_parse(WasmJitModule *mod, const uint8_t *bytes, size_t len) 
         case 6: { // global
             uint32_t count;
             if (rd_u32(&s, &count) != 0 || count > 65536) goto fail;
+            if (!count) break;
             uint32_t base = mod->import_global_count;
+            if (base > 65536 || count > 65536 - base) goto fail;
             uint32_t total = base + count;
-            if (total > 65536) goto fail;
-            WasmGlobalDef *g = (WasmGlobalDef *)calloc(total ? total : 1, sizeof(*g));
+            WasmGlobalDef *g = (WasmGlobalDef *)calloc(total, sizeof(*g));
             if (!g) goto fail;
             if (base > 0 && mod->globals) memcpy(g, mod->globals, base * sizeof(*g));
             free(mod->globals);

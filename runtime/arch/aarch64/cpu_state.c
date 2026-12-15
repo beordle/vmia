@@ -183,7 +183,7 @@ static uint64_t helper_fp_op(void *state, uint64_t insn64, uint64_t b, uint64_t 
         if (ftype == 0) {
             uint32_t un;
             memcpy(&un, s->vreg[rn], 4);
-            float x = u32_to_f32(un), r = x;
+            float x = u32_to_f32(un), r;
             switch (opcode) {
             case 8: r = rintf(x); break;       // FRINTN
             case 9: r = ceilf(x); break;       // FRINTP
@@ -200,7 +200,7 @@ static uint64_t helper_fp_op(void *state, uint64_t insn64, uint64_t b, uint64_t 
         } else if (ftype == 1) {
             uint64_t un;
             memcpy(&un, s->vreg[rn], 8);
-            double x = u64_to_f64(un), r = x;
+            double x = u64_to_f64(un), r;
             switch (opcode) {
             case 8: r = rint(x); break;
             case 9: r = ceil(x); break;
@@ -1015,7 +1015,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                 for (unsigned i = 0; i < flanes; ++i) {
                     uint32_t ua;
                     memcpy(&ua, s->vreg[rn] + i * 4u, 4);
-                    float x = u32_to_f32(ua), r = x;
+                    float x = u32_to_f32(ua), r;
                     if (!u && !sz1 && opcode == 24) r = rintf(x);
                     else if (!u && sz1 && opcode == 24) r = floorf(x);
                     else if (!u && !sz1 && opcode == 25) r = ceilf(x);
@@ -1030,7 +1030,7 @@ static uint64_t helper_simd_op(void *state, uint64_t insn64, uint64_t b, uint64_
                 for (unsigned i = 0; i < flanes; ++i) {
                     uint64_t ua;
                     memcpy(&ua, s->vreg[rn] + i * 8u, 8);
-                    double x = u64_to_f64(ua), r = x;
+                    double x = u64_to_f64(ua), r;
                     if (!u && !sz1 && opcode == 24) r = rint(x);
                     else if (!u && sz1 && opcode == 24) r = floor(x);
                     else if (!u && !sz1 && opcode == 25) r = ceil(x);
