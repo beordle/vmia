@@ -26,6 +26,7 @@ typedef struct {
     uint64_t low, high, shared_low;
     // Optional architecture-portable arena [arena_low, arena_end) inside [low, high) (0: use MM_ARENA).
     uint64_t arena_low, arena_end;
+    uint64_t lib_hint_low, lib_hint_high;
     uint64_t brk_start, brk;
     KernelRwLock *lock;
     // A space in a guest window (arch/window.h; core/mm/guest_window.h; linux_memory_init_window,

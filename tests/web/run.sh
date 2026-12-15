@@ -18,6 +18,9 @@
 #
 #   sh tests/web/run.sh BUILD_DIR
 #
+# First the wisp.me homepage (tests/website/home.mjs: website/ at 390 and 1280 px, both languages;
+# screenshots in BUILD_DIR/website-shots), which needs no VMIA_TEST_ROOTFS.
+#
 # Needs zig (ZIG), python3, Node (NODE), VMIA_TEST_ROOTFS, and Playwright with a browser: the
 # package directory in PLAYWRIGHT, default: playwright in Node's global modules. Without one of
 # them it says what it skipped and exits 0. Exits 1 when a step failed.
@@ -37,8 +40,6 @@ skip() {
 }
 node=${NODE:-$(command -v node || :)}
 [ -n "$node" ] && "$node" --version >/dev/null 2>&1 || skip 'no Node (NODE)'
-root=${VMIA_TEST_ROOTFS:-}
-[ -n "$root" ] && [ -x "$root/bin/busybox" ] || skip 'no VMIA_TEST_ROOTFS with /bin/busybox'
 playwright=${PLAYWRIGHT:-}
 if [ -z "$playwright" ]; then
     npm=$(dirname -- "$node")/npm
@@ -54,6 +55,19 @@ const {existsSync} = await import("node:fs");
 process.stdout.write(["chromium", "firefox", "webkit"].filter(name => existsSync(playwright[name].executablePath())).join(","));' \
     "$playwright/index.mjs" 2>/dev/null || :)
 [ -n "$browsers" ] || skip "no browser for Playwright (PLAYWRIGHT_BROWSERS_PATH)"
+
+# The wisp.me homepage (website/; refactor/51-release.md, section 4.3), which needs no root file
+# system: built by website/build.py, served through its Worker, in Chromium.
+case ",$browsers," in
+    *,chromium,*)
+        python3 "$repo/website/build.py" "$out/website" || exit 1
+        "$node" "$repo/tests/website/home.mjs" "$playwright" "$out/website" "$out/website-shots" || exit 1
+        ;;
+    *) printf '%s\n' 'web: home: skipped: chromium not installed' ;;
+esac
+
+root=${VMIA_TEST_ROOTFS:-}
+[ -n "$root" ] && [ -x "$root/bin/busybox" ] || skip 'no VMIA_TEST_ROOTFS with /bin/busybox'
 
 # The shared sessions' endpoint (runtime/embed/web/cloudflare/snapshots.mjs) on its own, then in
 # the page (page.mjs's Share link, through serve.mjs).

@@ -147,9 +147,12 @@ static MmSpace view(LinuxAddressSpace *space) {
     if (space->arena_end)
         return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high,
                          .shared_low = space->shared_low, .map_32bit_limit = low_2g, .use_window_arena = 1,
-                         .arena_low = space->arena_low, .arena_end = space->arena_end, .host = &linux_host};
+                         .arena_low = space->arena_low, .arena_end = space->arena_end,
+                         .lib_hint_low = space->lib_hint_low, .lib_hint_high = space->lib_hint_high,
+                         .host = &linux_host};
     return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .shared_low = space->shared_low,
-                     .map_32bit_limit = low_2g, .host = &linux_host};
+                     .map_32bit_limit = low_2g, .lib_hint_low = space->lib_hint_low,
+                     .lib_hint_high = space->lib_hint_high, .host = &linux_host};
 }
 
 MmSpace linux_memory_view(LinuxAddressSpace *space) { return view(space); }

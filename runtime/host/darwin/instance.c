@@ -692,6 +692,7 @@ static int reap_finished(Member *member, KernelRecording *log) {
                 normal ? REC_HOST_EXIT : status.si_code == CLD_DUMPED ? REC_HOST_DUMP : REC_HOST_SIGNAL,
                 normal ? 0 : status.si_status, normal ? status.si_status : 0);
         code = normal ? status.si_status : 128 + status.si_status;
+        worker_commit_pending_cache();
         reply_and_close(member->reply, 0,
                         linux_wait_status(status.si_code != CLD_EXITED, status.si_status, status.si_code == CLD_DUMPED));
         member->reply = -1;
@@ -827,6 +828,7 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
             fprintf(stderr, "elfrun Darwin Sandbox schema=%u\n", sandbox_schema);
     }
     int control = -1, stop = -1;
+    worker_set_ir_jit_cache(settings ? settings->ir_jit_cache_path : NULL);
     if (service.jobs.record_fd >= 0) service.jobs.history = record_file_map(service.jobs.record_fd);
     KernelRecording *log = service.jobs.history;
     struct sigaction stop_signal = {.sa_sigaction = interrupt, .sa_flags = SA_SIGINFO};
