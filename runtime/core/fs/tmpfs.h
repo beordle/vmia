@@ -305,6 +305,17 @@ typedef int64_t (*KernelTmpfsMap)(void *context, const uint64_t args[6], const s
 int64_t kernel_tmpfs_object_map(const GuestFdResource *resource, const uint64_t args[6],
                                KernelTmpfsMap map, void *context);
 void kernel_tmpfs_note_mapping(KernelTmpFs *fs, uint64_t ino, KernelObjectId mapping);
+// A guest's access `access` (GUEST_READ, GUEST_WRITE or GUEST_EXEC) at `address` of `memory`
+// faulted on a page that the host only reserves, where the host holds a page of a tmpfs file's
+// object once a shared mapping of it is touched (Windows; core/host_memory.h, host_memory_capacity_committed):
+// the page is held from now on, the mount charged for it, as Linux's shmem_fault allocates it. 1
+// when it is held and the host gives the guest's page the region's access; 0 when `address` is in no
+// mapping of a tmpfs file that allows `access` (the fault is the guest's own: SIGSEGV); a negative
+// Linux errno when the access is SIGBUS: at or past the end of the file rounded up to a page
+// (-LINUX_EFAULT), the mount full (-LINUX_ENOSPC), the host out of memory. The caller holds the
+// address space (its read side), and no tmpfs lock: tmpfs touches no guest memory under it.
+int kernel_tmpfs_touch(struct Instance *instance, const struct GuestMemory *memory, uint64_t address,
+                       unsigned access);
 
 // ---- Snapshots ------------------------------------------------------------------------------------
 //

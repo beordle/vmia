@@ -56,8 +56,10 @@ The first public development line. Everything below is new to users of this repo
   (and the browser page's snapshots) under Rosetta, and natively on an Intel Mac.
 - A sparse file in tmpfs (`truncate -s 1T /dev/shm/f`, or a write far past the end) costs the
   pages written, no longer its whole size in host memory: on Linux, macOS and Windows (where a
-  write far past the end commits only the pages written; a mapped file still commits its size),
-  and in WebAssembly as far as its object reaches; reading it, saving it in a snapshot and
+  write far past the end commits only the pages written, and a mapping of the file commits a page
+  when the program first touches it, not the file's size at `mmap`; a touch past the end of the file
+  is `SIGBUS`, and a system call's copy there `EFAULT` on every host), and in WebAssembly as far
+  as its object reaches; reading it, saving it in a snapshot and
   `SEEK_DATA`/`SEEK_HOLE` find its holes; a damaged snapshot that names such a file, or a run of
   bytes it does not hold, is restored or refused at once.
 

@@ -282,10 +282,20 @@ static uint64_t page_up(uint64_t at) {
 // pages cost nothing until written). There a file's object reaches its whole size: a guest's
 // MAP_SHARED mapping maps the object itself, and must reach every byte below the size, also when
 // the file grows under it or the mapping grows (mremap) without asking tmpfs again. Where growing
-// holds pages (a Windows section commits them, WebAssembly marks them), so does a file that has been
-// mapped (node->mapped, memory_object_locked) as it grows; one never mapped holds what was written.
+// holds pages (a Windows section commits them, WebAssembly marks them), a file that has been mapped
+// (node->mapped, memory_object_locked) holds them as it grows on WebAssembly, and on Windows as the
+// guest touches them (held_on_touch); one never mapped holds what was written.
 static int grows_free(void) {
     return host_memory_capacity(1) == UINT64_MAX;
+}
+
+// 1 where a page of a guest's shared mapping that the object does not hold is held when the guest
+// touches it (Windows: a section's capacity is only reserved, and the worker's exception handler asks
+// kernel_tmpfs_touch), so that a mapping holds nothing it was not given or did not touch. Not where
+// growing is free (the mapping maps the object, as a POSIX kernel's page faults do it) nor where
+// capacity is memory taken at once (WebAssembly: no MMU, whose mappings hold all they reach).
+static int held_on_touch(void) {
+    return !grows_free() && !host_memory_capacity_committed();
 }
 
 // Past this node `index`'s object holds nothing: the page `reach` ends in, within its capacity.
@@ -402,10 +412,11 @@ static int new_object(KernelTmpFs *fs, uint32_t index, uint64_t size) {
 
 // Makes node `index`'s object hold [from, to) for a write there (`writing`), and reach `to`, making
 // it, or a bigger one, when it has none that can. Where growing holds pages (!grows_free), they are
-// held for a mapping too (memory_object_locked, resize); on a POSIX host the object then only grows
-// to reach `to`, and a page is held once it is written. Only those pages are asked of the host: a
-// write a TiB past the end commits on Windows the page written. The mount is charged for the pages
-// held that were not. Under the lock.
+// held for a mapping too (memory_object_locked and resize on WebAssembly, kernel_tmpfs_touch on
+// Windows); on a POSIX host the object then only grows to reach `to`, and a page is held once it is
+// written. Only those pages are asked of the host: a write a TiB past the end commits on Windows the
+// page written. The mount is charged for the pages held that were not. With `from` == `to` a page
+// boundary, it only makes the object's capacity reach `to`. Under the lock.
 static int hold(KernelTmpFs *fs, uint32_t index, uint64_t from, uint64_t to, int writing) {
     Node *node = node_at(fs, index);
     if (to > (uint64_t)INT64_MAX) return -LINUX_EFBIG;
@@ -503,14 +514,16 @@ static int zero_tail(KernelTmpFs *fs, uint32_t index, uint64_t end, uint64_t gap
 }
 
 // Sets a node's size, keeping its contents up to it and zeroing what it grows by. Growing holds
-// nothing but where the file is mapped and growing holds pages (grows_free): a file of a TiB costs
-// on every host what was written to it.
+// nothing but where the file is mapped and capacity is memory (WebAssembly): a file of a TiB costs
+// on every host what was written to it. A mapped file's object reaches the new size where the
+// mapping is held as it is touched (held_on_touch), so that a touch below it can be held.
 static int resize(KernelTmpFs *fs, uint32_t index, uint64_t size) {
     Node *node = node_at(fs, index);
     if (size > (uint64_t)INT64_MAX) return -LINUX_EFBIG;
     if (size > node->size) {
         int error = zero_tail(fs, index, size, page_up(size));
-        if (!error && (grows_free() || node->mapped)) error = hold(fs, index, node->size, size, 0);
+        if (!error && node->mapped && held_on_touch()) error = hold(fs, index, page_up(size), page_up(size), 0);
+        else if (!error && (grows_free() || node->mapped)) error = hold(fs, index, node->size, size, 0);
         if (error) return error;
     } else if (size < node->size && node->object && size < node->reach) {
         // Where the host can, what the file no longer holds goes back to it, and its mount no longer
@@ -1417,17 +1430,22 @@ static uint64_t identity_of(const KernelTmpFs *fs, const Node *node) {
 
 // The object to map. It reaches the file's size, and from now on whatever size it grows to
 // (node->mapped, resize): a mapping may reach any byte below it, and grow (mremap) or see the file
-// grow without asking again. Where growing holds pages (a Windows section commits them), every
-// page the mapping reaches is held now, past the end too, the file's size unchanged: the Windows
-// worker does not commit a page when the guest touches it, so a sparse file that is mapped there
-// costs its size (refactor/03-files.md, "稀疏文件").
-static int memory_object_locked(KernelTmpFs *fs, uint32_t index, uint64_t end, int64_t *handle, uint64_t *capacity,
-                                uint64_t *inode) {
+// grow without asking again. For a `lazy` mapping (a shared one that gives all the open file allows)
+// where the host holds a page when the guest touches it (held_on_touch: Windows), the object's
+// capacity reaches the mapping and the file, and nothing more is held: a page is held on its first
+// touch (kernel_tmpfs_touch), as Linux's shmem allocates it on its first fault. Elsewhere, every page
+// the mapping reaches is held now, past the end too, the file's size unchanged: on WebAssembly, which
+// has no page faults; on Windows for a private mapping, whose pages a fork copies and a snapshot reads
+// as the process's own, and for a shared one that gives less than the file allows, whose pages must
+// carry their own protection (refactor/03-files.md, "稀疏文件").
+static int memory_object_locked(KernelTmpFs *fs, uint32_t index, uint64_t end, int lazy, int64_t *handle,
+                                uint64_t *capacity, uint64_t *inode) {
     Node *node = node_at(fs, index);
     if (!is_type(node, MODE_REGULAR)) return -LINUX_ENODEV;
     uint64_t reach = grows_free() || end < node->size ? node->size : end;
     TmpCached *slot;
-    int error = hold(fs, index, 0, reach, 0);
+    int error = lazy && held_on_touch() ? hold(fs, index, page_up(reach), page_up(reach), 0)
+                                        : hold(fs, index, 0, reach, 0);
     if (!error) error = handle_of(fs, index, &slot);
     if (error) return error;
     node->mapped = 1;
@@ -1444,9 +1462,76 @@ static int file_memory_object(void *object, uint64_t end, uint64_t *offset, int6
     if (is_path_only(file)) return -LINUX_EBADF;
     if (is_darwin_shm(file->fs)) return -LINUX_ENODEV;
     lock(file->fs);
-    int error = memory_object_locked(file->fs, file->node, end, handle, capacity, inode);
+    int error = memory_object_locked(file->fs, file->node, end, 0, handle, capacity, inode);
     unlock(file->fs);
     return error;
+}
+
+// ---- Pages held when they are touched ----------------------------------------------------------
+//
+// Where held_on_touch (Windows), a guest's shared mapping of a tmpfs file maps its object's
+// capacity, and the pages the object does not hold are only reserved: the guest's first access to one faults, and
+// the worker's exception handler asks kernel_tmpfs_touch, which holds the page as hold() holds a
+// written one (the mount charged for it) or says the access is SIGBUS, as Linux's shmem_fault does.
+// tmpfs itself never touches a page through its views that its object does not hold (read_bytes,
+// zero_held, new_object ask run_at first), nor guest memory while it holds its lock
+// (kernel_ashmem_ioctl copies before and after), so the fault comes from guest code, or from a
+// system call's copy to or from guest memory outside the lock, and the lock is free to take.
+
+static uint32_t node_of_ino(const KernelTmpFs *fs, uint64_t ino);
+
+// The instance's view of the mount of its store whose device is `device`, locked through `view`;
+// NULL when none is.
+static KernelTmpFs *device_fs(Instance *instance, KernelTmpFs *view, uint64_t device) {
+    if (!instance || !instance->tmpfs || !instance->tmpfs_rights_views) return NULL;
+    *view = (KernelTmpFs){.store = instance->tmpfs, .table = instance->processes, .instance = instance};
+    lock(view);
+    for (uint32_t mount = 0; mount < KERNEL_TMPFS_MOUNTS; ++mount) {
+        const KernelTmpMount *record = &instance->tmpfs->mounts[mount];
+        if (!record->name[0] || record->device != device) continue;
+        KernelTmpFs *fs = &instance->tmpfs_rights_views[mount];
+        if (!fs->store) {
+            *fs = *view;
+            fs->mount = mount;
+        }
+        return fs;
+    }
+    unlock(view);
+    return NULL;
+}
+
+int kernel_tmpfs_touch(Instance *instance, const GuestMemory *memory, uint64_t address, unsigned access) {
+    size_t at = 0;
+    if (!held_on_touch() || !guest_memory_region_near(memory, address, &at)) return 0;
+    const GuestRegion *region = guest_region_at(memory, at);
+    // A write needs PROT_WRITE, an instruction fetch PROT_EXEC; a read any access (x86's pages that
+    // can be written or run can be read).
+    unsigned allowed = region->permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC);
+    if (access & GUEST_READ ? !allowed : (region->permissions & access) != access) return 0;
+    uint64_t into = page_down(address) - region->start.value;
+    KernelTmpFs view, *fs = NULL;
+    uint32_t index = 0;
+    KernelObjectKey key;
+    // A shared mapping names the file's object by its identity: its mount's device and inode. A
+    // private one held all it reaches when it was made (memory_object_locked), and has no such page.
+    if (!(region->permissions & GUEST_SHARED) || !memory->objects || !kernel_object_valid(region->object) ||
+        kernel_object_key(memory->objects, region->object, &key) || key.kind != KERNEL_OBJECT_TMPFS_NODE ||
+        !(fs = device_fs(instance, &view, key.key[0] >> IDENTITY_SHIFT)))
+        return 0;
+    index = node_of_ino(fs, key.key[0] & ((UINT64_C(1) << IDENTITY_SHIFT) - 1));
+    uint64_t offset = region->offset + into;
+    int result = -LINUX_EFAULT;
+    Node *node = index ? node_at(fs, index) : NULL;
+    // Past the end of the file (its last page held whole) is SIGBUS, as on Linux; and past what the
+    // object can hold, which a mapping that the file grew under without its object (a memfd that is
+    // mapped cannot move to a bigger one) cannot reach.
+    if (node && node->object && is_type(node, MODE_REGULAR) && offset < page_up(node->size) &&
+        offset + PAGE <= node->capacity) {
+        result = hold(fs, index, offset, offset + PAGE, 1);
+        if (!result) result = 1;
+    }
+    unlock(&view);
+    return result;
 }
 
 int kernel_tmpfs_is_memfd(const GuestFdResource *resource) {
@@ -1496,7 +1581,14 @@ int64_t kernel_tmpfs_object_map(const GuestFdResource *resource, const uint64_t 
     source.shared_no_write = shared && (!source.writable || sealed);
     if (!result && shared && (args[2] & 2u) && !source.writable) result = shm ? -LINUX_EPERM : -LINUX_EACCES;
     if (!result && shared && (args[2] & 2u) && sealed) result = -LINUX_EPERM;
-    if (!result) result = memory_object_locked(fs, file->node, end, &source.host_file, &source.length, &identity);
+    // Held as it is touched only where the mapping gives all the open file allows (reading, and
+    // writing where it may write): a page committed through another view or process shows in the
+    // host's view with what the view allows (host/win32/memory.c, set_protection), which must give
+    // the guest nothing it does not have. A mapping that gives less holds all it reaches now.
+    int full = (args[2] & 3u) && (!source.writable || source.shared_no_write || (args[2] & 2u));
+    if (!result)
+        result = memory_object_locked(fs, file->node, end, shared && full, &source.host_file, &source.length,
+                                      &identity);
     if (!result) {
         source.object = kernel_object_tmpfs_key(identity);
         if (source.shared_no_write) source.writable = 0;
@@ -1794,26 +1886,34 @@ int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const GuestMemory *
                             uint32_t request, uint64_t argument) {
     TmpFile *file = resource->metadata;
     KernelTmpFs *fs = file->fs;
+    // Guest memory is copied before the lock is taken and after it is let go, never under it: a page
+    // of a shared mapping of a tmpfs file may be one that is held only once touched, whose fault
+    // takes this lock (kernel_tmpfs_touch).
+    char label[256] = {0};
+    uint32_t range[2] = {0};
+    int copied = request == ASHMEM_SET_NAME ? guest_copy_in(memory, argument, label, sizeof(label))
+               : request == ASHMEM_PIN || request == ASHMEM_UNPIN || request == ASHMEM_GET_PIN_STATUS
+                   ? guest_copy_in(memory, argument, range, sizeof(range)) : 0;
     lock(fs);
     Node *node = node_at(fs, file->node);
     char *name = entry_at(fs, node->entry)->name;
     int64_t result = 0;
     switch (request) {
     case ASHMEM_SET_NAME: {
-        char label[256] = {0};
         if (node->object) result = -LINUX_EINVAL;
-        else {
-            result = guest_copy_in(memory, argument, label, sizeof(label));
-            if (!result) {
-                memcpy(name, label, sizeof(label) - 1);
-                name[sizeof(label) - 1] = 0;
-            }
+        else if (!(result = copied)) {
+            memcpy(name, label, sizeof(label) - 1);
+            name[sizeof(label) - 1] = 0;
         }
         break;
     }
     case ASHMEM_GET_NAME: {
-        const char *label = *name ? name : "dev/ashmem";
-        result = guest_copy_out(memory, argument, label, strlen(label) + 1);
+        const char *given = *name ? name : "dev/ashmem";
+        size_t length = strlen(given);
+        if (length > sizeof(label) - 1) length = sizeof(label) - 1;
+        memcpy(label, given, length);
+        label[length] = 0;
+        result = 1; // copied out below, once the lock is let go
         break;
     }
     case ASHMEM_SET_SIZE:
@@ -1831,10 +1931,9 @@ int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const GuestMemory *
         result = node->ashmem & 7;
         break;
     case ASHMEM_PIN: case ASHMEM_UNPIN: case ASHMEM_GET_PIN_STATUS: {
-        uint32_t range[2];
         uint64_t page = memory->page_size, end = (node->size + page - 1) & ~(page - 1);
         if (!node->object) result = -LINUX_EINVAL;
-        else if (guest_copy_in(memory, argument, range, sizeof(range))) result = -LINUX_EFAULT;
+        else if (copied) result = -LINUX_EFAULT;
         else if (((range[0] | range[1]) & (page - 1)) || range[0] >= end || range[1] > end - range[0])
             result = -LINUX_EINVAL;
         else {
@@ -1852,6 +1951,7 @@ int64_t kernel_ashmem_ioctl(const GuestFdResource *resource, const GuestMemory *
         result = -LINUX_ENOTTY;
     }
     unlock(fs);
+    if (request == ASHMEM_GET_NAME && result == 1) result = guest_copy_out(memory, argument, label, strlen(label) + 1);
     return result;
 }
 
@@ -3242,7 +3342,7 @@ int kernel_tmpfs_segment_object(Instance *instance, uint32_t mount, uint64_t ino
     KernelTmpFs *fs = segment_fs(instance, &view, (int)mount, NULL, 0, &error);
     if (!fs) return error;
     uint32_t index = node_of_ino(fs, ino);
-    error = index ? memory_object_locked(fs, index, end, handle, capacity, identity) : -LINUX_ENOENT;
+    error = index ? memory_object_locked(fs, index, end, 1, handle, capacity, identity) : -LINUX_ENOENT;
     unlock(&view);
     return error;
 }
@@ -3768,7 +3868,7 @@ int kernel_tmpfs_node_object(KernelTmpFs *fs, uint64_t ino, uint64_t end, int64_
                              uint64_t *identity) {
     lock(fs);
     uint32_t index = node_of_ino(fs, ino);
-    int error = index ? memory_object_locked(fs, index, end, handle, capacity, identity) : -LINUX_ENOENT;
+    int error = index ? memory_object_locked(fs, index, end, 1, handle, capacity, identity) : -LINUX_ENOENT;
     unlock(fs);
     return error;
 }
