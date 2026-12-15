@@ -2906,6 +2906,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             kernel_current = NULL;
             return KERNEL_SLICE_PARKED;
         }
+        t->parked = 0;
         if (code == -2) {
             kernel_current = NULL;
             return KERNEL_SLICE_YIELD;
@@ -3260,6 +3261,7 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
         if (action_out) *action_out = 2; // parked
         return 0;
     }
+    t->parked = 0;
     if (!result.exited) (void)kernel_syscall_exit(task, nr, result.value);
     kernel_lock_release(task);
     if (result.exited) {

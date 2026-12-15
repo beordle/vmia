@@ -447,7 +447,25 @@ void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, co
 }
 
 // ---- POSIX syscalls over vmia.syscall -----------------------------------------------------------
+static int vmia_norm_open_flags(int flags) {
+    if ((flags & 0x1f000000) == 0) return flags;
+    int out = 0;
+    int acc = flags & 0x14000000;
+    if (acc == 0x14000000) out |= O_RDWR;
+    else if (acc == 0x10000000) out |= O_WRONLY;
+    else out |= O_RDONLY;
+    if (flags & 0x00001000) out |= O_CREAT;
+    if (flags & 0x00002000) out |= O_DIRECTORY;
+    if (flags & 0x00004000) out |= O_EXCL;
+    if (flags & 0x00008000) out |= O_TRUNC;
+    if (flags & 0x00000001) out |= O_APPEND;
+    if (flags & 0x00000004) out |= O_NONBLOCK;
+    if (flags & 0x01000000) out |= O_NOFOLLOW;
+    return out;
+}
 int openat(int dirfd, const char *path, int flags, ...) {
+    if (dirfd == -2) dirfd = AT_FDCWD;
+    flags = vmia_norm_open_flags(flags);
     mode_t mode = 0;
     if (flags & O_CREAT) {
         va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, unsigned); va_end(ap);
@@ -455,6 +473,7 @@ int openat(int dirfd, const char *path, int flags, ...) {
     return (int)sys_ret(vmia_syscall(NR_OPENAT, dirfd, (int64_t)(uintptr_t)path, flags, mode, 0, 0));
 }
 int open(const char *path, int flags, ...) {
+    flags = vmia_norm_open_flags(flags);
     mode_t mode = 0;
     if (flags & O_CREAT) {
         va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, unsigned); va_end(ap);
@@ -657,11 +676,11 @@ ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
 }
 
 int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
-    struct timespec ts;
-    struct timespec *tsp = NULL;
+    struct { int64_t tv_sec; int64_t tv_nsec; } ts;
+    void *tsp = NULL;
     if (timeout >= 0) {
         ts.tv_sec = timeout / 1000;
-        ts.tv_nsec = (timeout % 1000) * 1000000L;
+        ts.tv_nsec = (int64_t)(timeout % 1000) * 1000000LL;
         tsp = &ts;
     }
     return (int)sys_ret(vmia_syscall(NR_PPOLL, (int64_t)(uintptr_t)fds, (int64_t)nfds,
@@ -3537,12 +3556,49 @@ static void vmia_init_environ(void) {
             }
         }
     }
-    if (count == 0 && access("/run/vmia/wayland-0", F_OK) == 0) {
-        g_env_ptrs[count++] = "XDG_RUNTIME_DIR=/run/vmia";
-        g_env_ptrs[count++] = "WAYLAND_DISPLAY=wayland-0";
+    if (count == 0) {
+        g_env_ptrs[count++] = "HOME=/root";
+        g_env_ptrs[count++] = "PATH=/bin:/usr/bin";
+        g_env_ptrs[count++] = "LANG=C.UTF-8";
+        g_env_ptrs[count++] = "XDG_CONFIG_HOME=/root/.config";
+        g_env_ptrs[count++] = "XDG_DATA_DIRS=/usr/share";
+        if (access("/etc/fonts/fonts.conf", F_OK) == 0)
+            g_env_ptrs[count++] = "FONTCONFIG_FILE=/etc/fonts/fonts.conf";
+        if (access("/etc/xkb", F_OK) == 0)
+            g_env_ptrs[count++] = "XKB_CONFIG_ROOT=/etc/xkb";
+        if (access("/run/vmia/wayland-0", F_OK) == 0) {
+            g_env_ptrs[count++] = "XDG_RUNTIME_DIR=/run/vmia";
+            g_env_ptrs[count++] = "WAYLAND_DISPLAY=wayland-0";
+            g_env_ptrs[count++] = "GDK_BACKEND=wayland";
+        }
     }
     g_env_ptrs[count] = NULL;
     __environ = g_env_ptrs;
+}
+
+static char g_cmdline_buf[4096];
+static char *g_argv_ptrs[128];
+
+static int vmia_init_argv(void) {
+    int argc = 0;
+    int fd = open("/proc/self/cmdline", O_RDONLY, 0);
+    if (fd >= 0) {
+        ssize_t n = read(fd, g_cmdline_buf, sizeof(g_cmdline_buf) - 1);
+        close(fd);
+        if (n > 0) {
+            g_cmdline_buf[n] = '\0';
+            for (ssize_t i = 0; i < n && argc + 1 < 128; ) {
+                if (g_cmdline_buf[i] != '\0') {
+                    g_argv_ptrs[argc++] = &g_cmdline_buf[i];
+                    while (i < n && g_cmdline_buf[i] != '\0') ++i;
+                }
+                ++i;
+            }
+        }
+    }
+    if (argc == 0) g_argv_ptrs[argc++] = "guest.wasm";
+    g_argv_ptrs[argc] = NULL;
+    return argc;
 }
 
 char *(getenv)(const char *name) {
@@ -3568,7 +3624,7 @@ void _start(void) {
         vmia_init_environ();
         if (__wasm_call_ctors) __wasm_call_ctors();
     }
-    char *argv[] = {"guest.wasm", NULL};
-    int rc = __main_argc_argv(1, argv);
+    int argc = vmia_init_argv();
+    int rc = __main_argc_argv(argc, g_argv_ptrs);
     exit(rc);
 }

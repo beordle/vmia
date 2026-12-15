@@ -383,8 +383,9 @@ export class Vmia {
   #nativeWasmLoad(proc, ptr, size) {
     try {
       const rawBytes = this.#bytes().slice(ptr, ptr + size);
-      const res = instrumentNativeWasm(rawBytes);
-      const finalBytes = emulateFpCasts(res.bytes);
+      const fpBytes = emulateFpCasts(rawBytes);
+      const res = instrumentNativeWasm(fpBytes);
+      const finalBytes = res.bytes;
       this.#output.nativeWasmStats?.(res.stats, rawBytes.length, finalBytes.length);
       const mod = new WebAssembly.Module(finalBytes);
       const actionPtr = this.#exports.vmia_alloc(4);
@@ -474,6 +475,22 @@ export class Vmia {
   #nativeWasmSyncAll(proc, guestMem, toKernel) {
     const guestBuf = new Uint8Array(guestMem.buffer);
     const chunks = guestBuf.byteLength >>> 16;
+    // Never let a full kernel->guest sync clobber Asyncify's saved unwind stack(s)!
+    const savedAsync = [];
+    if (!toKernel) {
+      const entry = this.#nativeWasm.get(proc);
+      if (entry) {
+        const bases = new Set();
+        if (entry.asyncBase) bases.add(entry.asyncBase >>> 0);
+        if (entry.threads) {
+          for (const t of entry.threads) if (t.asyncBase) bases.add(t.asyncBase >>> 0);
+        }
+        for (const base of bases) {
+          const end = Math.min(base + 65536, guestBuf.byteLength);
+          if (base < end) savedAsync.push({base, data: guestBuf.slice(base, end)});
+        }
+      }
+    }
     for (let c = 1; c < chunks; ++c) {
       const hostPtr = this.#exports.vmia_native_wasm_chunk(proc, c) >>> 0;
       if (!hostPtr) continue;
@@ -482,6 +499,7 @@ export class Vmia {
       if (toKernel) vmiaBytes.set(guestBuf.subarray(off, off + 65536), hostPtr);
       else guestBuf.set(vmiaBytes.subarray(hostPtr, hostPtr + 65536), off);
     }
+    for (const s of savedAsync) guestBuf.set(s.data, s.base);
   }
 
   // Targeted per-syscall memory sync (Linux aarch64/asm-generic syscall numbers).
@@ -493,6 +511,13 @@ export class Vmia {
       case 23: case 24: case 25: case 46: case 57: case 62: case 93: case 94: case 124:
       case 166: case 172: case 173: case 174: case 175: case 176: case 177: case 178: case 198:
         return true;
+      case 260: { // wait4(pid, wstatus, options, rusage)
+        if (!toKernel) {
+          if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 4, false);
+          if (a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 144, false);
+        }
+        return true;
+      }
       case 29: { // ioctl (sync Linux _IOC_SIZE(req) bytes when pointer arg is non-zero)
         const req = Number(a1) >>> 0;
         const size = (req >>> 16) & 0x3fff;
@@ -716,7 +741,16 @@ export class Vmia {
       proc, bNr, b0, b1, b2, b3, b4, b5, entry.actionPtr, entry.childPtr,
     );
     const action = this.#view().getInt32(entry.actionPtr, true);
-    if (action === 1) throw new Exit(Number(ret & 0xffn));
+    if (action === 1) {
+      if (entry.instrumented) {
+        entry.exited = Number(ret & 0xffn);
+        const dv = new DataView(entry.memory.buffer);
+        dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
+        dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 16, true);
+        return 0n;
+      }
+      throw new Exit(Number(ret & 0xffn));
+    }
     if (action === 2) {
       const cur = entry.threads
         ? (entry.threads.find(t => t.tid === entry.curTid) || entry.threads[0])
@@ -776,7 +810,8 @@ export class Vmia {
     const c = entry.parkedCall || (cur && cur.parkedCall);
     entry.parkedCall = null;
     if (cur) cur.parkedCall = null;
-    if (!c || !this.#nativeWasmSyncSyscall(proc, entry.memory, c.nr, c.a0, c.a1, c.a2, c.a3, c.a4, c.a5, false, BigInt(retVal))) {
+    if (!c) return;
+    if (!this.#nativeWasmSyncSyscall(proc, entry.memory, c.nr, c.a0, c.a1, c.a2, c.a3, c.a4, c.a5, false, BigInt(retVal))) {
       this.#nativeWasmSyncAll(proc, entry.memory, false);
     }
     const base = cur ? cur.asyncBase : entry.asyncBase;
@@ -819,6 +854,11 @@ export class Vmia {
         if (cur && spGlobal) {
           cur.sp = spGlobal.value;
         }
+        if (entry.exited !== null && entry.exited !== undefined) {
+          const code = entry.exited;
+          entry.exited = null;
+          return code & 0xff;
+        }
         if (entry.threadSwitch && entry.threads) {
           entry.threadSwitch = false;
           const nowDate = Date.now();
@@ -849,6 +889,28 @@ export class Vmia {
               entry.curTid = parkedT.tid;
               entry.asyncBase = parkedT.asyncBase;
               entry.parkedCall = parkedT.parkedCall;
+              const pc = parkedT.parkedCall;
+              if (pc) {
+                if (!this.#nativeWasmSyncSyscall(proc, entry.memory, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, true)) {
+                  this.#nativeWasmSyncAll(proc, entry.memory, true);
+                }
+                const ret = this.#exports.vmia_native_wasm_syscall(
+                  proc, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, entry.actionPtr, entry.childPtr,
+                );
+                const act = this.#view().getInt32(entry.actionPtr, true);
+                if (act !== 2) {
+                  if (!this.#nativeWasmSyncSyscall(proc, entry.memory, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, false, ret)) {
+                    this.#nativeWasmSyncAll(proc, entry.memory, false);
+                  }
+                  parkedT.state = 'RUNNABLE';
+                  parkedT.parkedCall = null;
+                  entry.parkedCall = null;
+                  const dv = new DataView(entry.memory.buffer);
+                  dv.setInt32(parkedT.asyncBase, 2, true); // REWINDING
+                  dv.setBigInt64(parkedT.asyncBase + 8, ret, true);
+                  continue;
+                }
+              }
               return -1; // KERNEL_SLICE_PARKED: let vmia.wasm wake the blocked I/O syscall
             }
             return -2; // KERNEL_SLICE_YIELD
