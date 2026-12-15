@@ -3181,6 +3181,10 @@ export class Vmia {
       fd_fdstat_set_flags: () => EBADF,
       fd_read: () => EBADF,
       path_open: () => EBADF,
+      poll_oneoff: (_in, _out, _nsubs, nevents) => {
+        if (nevents) vmia.#view().setUint32(nevents, 0, true);
+        return ESUCCESS;
+      },
       environ_sizes_get(count, size) {
         vmia.#view().setUint32(count, 0, true);
         vmia.#view().setUint32(size, 0, true);

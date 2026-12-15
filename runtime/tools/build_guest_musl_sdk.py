@@ -24,13 +24,16 @@ Output layout (standard cross-compilation toolchain):
 """
 
 import concurrent.futures
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import urllib.request
 
 
 CXX_CONFIG_DEFS = [
@@ -42,6 +45,7 @@ CXX_CONFIG_DEFS = [
     "-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS=1",
     "-D_LIBCPP_ENABLE_CXX17_REMOVED_UNEXPECTED_FUNCTIONS=1",
     "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE",
+    "-D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_HARDENING_DEPENDENT",
     "-D_LIBCPP_HAS_FILESYSTEM=1",
     "-D_LIBCPP_HAS_LOCALIZATION=1",
     "-D_LIBCPP_HAS_MONOTONIC_CLOCK=1",
@@ -112,6 +116,55 @@ def symlink_force(target, link_path):
     os.symlink(target, link_path)
 
 
+def ensure_upstream_musl_src():
+    """Fetch and SHA-256 verify upstream musl-1.2.5 when Zig's bundled musl/src is partial."""
+    override = os.environ.get("MUSL_SRC")
+    if override:
+        if not os.path.isfile(os.path.join(override, "src", "unistd", "pipe.c")):
+            sys.exit(f"error: MUSL_SRC={override} does not look like a complete musl source tree")
+        return os.path.abspath(override)
+    cache_root = os.path.join(
+        os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
+        "vmia",
+    )
+    musl_dir = os.path.join(cache_root, "musl-1.2.5")
+    ver_h = os.path.join(musl_dir, "src", "internal", "version.h")
+    if os.path.isfile(os.path.join(musl_dir, "src", "unistd", "pipe.c")):
+        if not os.path.isfile(ver_h):
+            with open(ver_h, "w", encoding="utf-8") as vf:
+                vf.write('#define VERSION "1.2.5"\n')
+        return musl_dir
+    os.makedirs(cache_root, exist_ok=True)
+    tgz = os.path.join(cache_root, "musl-1.2.5.tar.gz")
+    want_sha = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
+    url = "https://musl.libc.org/releases/musl-1.2.5.tar.gz"
+    if not os.path.isfile(tgz):
+        print(f"[0/4] Fetching upstream {url}...", flush=True)
+        tmp_tgz = tgz + ".tmp"
+        urllib.request.urlretrieve(url, tmp_tgz)
+        os.replace(tmp_tgz, tgz)
+    h = hashlib.sha256()
+    with open(tgz, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    if h.hexdigest() != want_sha:
+        os.remove(tgz)
+        sys.exit(f"error: musl-1.2.5.tar.gz sha256 mismatch: got {h.hexdigest()}, want {want_sha}")
+    tmp_extract = tempfile.mkdtemp(prefix="musl-extract-", dir=cache_root)
+    try:
+        with tarfile.open(tgz, "r:gz") as tf:
+            tf.extractall(tmp_extract)
+        extracted = os.path.join(tmp_extract, "musl-1.2.5")
+        if os.path.exists(musl_dir):
+            shutil.rmtree(musl_dir)
+        os.replace(extracted, musl_dir)
+    finally:
+        shutil.rmtree(tmp_extract, ignore_errors=True)
+    with open(ver_h, "w", encoding="utf-8") as vf:
+        vf.write('#define VERSION "1.2.5"\n')
+    return musl_dir
+
+
 def main():
     t0 = time.monotonic()
     out_dir = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "/tmp/vmia-musl-sdk")
@@ -119,10 +172,21 @@ def main():
     if not zig_bin:
         sys.exit("error: zig not found")
 
+    wasm_ld_help = subprocess.check_output([zig_bin, "wasm-ld", "--help"], text=True)
+    no_stack_first_flag = "--no-stack-first" if "--no-stack-first" in wasm_ld_help else ""
+    cc_ver = subprocess.check_output([zig_bin, "cc", "--version"], text=True)
+    m_ver = re.search(r"clang version (\d+)\.", cc_ver)
+    clang_major = int(m_ver.group(1)) if m_ver else 20
+    # LLVM 20 has a CFGStackify br_table bug when combining C++ EH and -wasm-enable-sjlj;
+    # LLVM 22+ (Zig 0.17.1+) fixes it so C++ can enable SJLJ interop cleanly.
+    cxx_sjlj_flag = "-mllvm -wasm-enable-sjlj" if clang_major >= 22 else ""
+
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     musl_arch_dir = os.path.join(repo_root, "runtime", "guest", "wasm32", "musl-arch")
     zig_lib = find_zig_lib(zig_bin)
     musl_dir = os.path.join(zig_lib, "libc", "musl")
+    if not os.path.isfile(os.path.join(musl_dir, "src", "unistd", "pipe.c")):
+        musl_dir = ensure_upstream_musl_src()
     libcxx_dir = os.path.join(zig_lib, "libcxx")
     libcxxabi_dir = os.path.join(zig_lib, "libcxxabi")
     libunwind_dir = os.path.join(zig_lib, "libunwind")
@@ -367,15 +431,20 @@ def main():
         cxx_objs = compile_parallel(cxx_jobs, "[3/4] Compiling LLVM libc++.a (C++17+EH)")
         archive(zig_bin, os.path.join(lib_dir, "libc++.a"), cxx_objs)
 
-        # 5. Extract libcompiler_rt.a via zig probe + build static __cpp_exception tag object
-        eh_tag_c = os.path.join(work, "eh_tags_static.c")
-        with open(eh_tag_c, "w", encoding="utf-8") as f:
-            f.write("void __vmia_cpp_eh_tag_anchor(void *p) { __builtin_wasm_throw(0, p); }\n"
-                    "void __vmia_c_lj_tag_anchor(void *p) { __builtin_wasm_throw(1, p); }\n")
+        # 5. Extract libcompiler_rt.a via zig probe + build static __cpp_exception/__c_longjmp tag object
+        eh_tag_s = os.path.join(work, "eh_tags_static.S")
+        with open(eh_tag_s, "w", encoding="utf-8") as f:
+            f.write(
+                ".globl __cpp_exception\n"
+                ".tagtype __cpp_exception i32\n"
+                "__cpp_exception:\n\n"
+                ".globl __c_longjmp\n"
+                ".tagtype __c_longjmp i32\n"
+                "__c_longjmp:\n"
+            )
         subprocess.run(
             [zig_bin, "cc", "-target", "wasm32-freestanding", "-mcpu=generic+exception_handling",
-             "-mno-tail-call", "-fwasm-exceptions", "-O2", "-c", eh_tag_c,
-             "-o", os.path.join(lib_dir, "eh_tags_static.o")],
+             "-c", eh_tag_s, "-o", os.path.join(lib_dir, "eh_tags_static.o")],
             check=True,
         )
         probe_c = os.path.join(work, "probe.c")
@@ -511,7 +580,7 @@ if [ "$IS_DYNAMIC" = 1 ]; then
 fi
 # shellcheck disable=SC2086
 "$ZIG" wasm-ld --no-entry --export=_start --export=__stack_pointer --export=__vmia_thread_entry --export=__vmia_get_tp --export=__vmia_set_tp --export-table --growable-table \\
-    --global-base=65536 --table-base=16 -z stack-size=262144 \\
+    --global-base=65536 {no_stack_first_flag} --table-base=16 -z stack-size=262144 \\
     $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/eh_tags_static.o" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
 """
@@ -522,7 +591,7 @@ set -eu
 SDK="{out_dir}"
 SYSROOT="$SDK/sysroot"
 ZIG="${{ZIG:-{zig_bin}}}"
-CXX_COMMON="-target wasm32-freestanding -fhosted -fno-sanitize=undefined -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -nostdinc -nostdinc++ {cxx_defs_str} -I $SYSROOT/usr/include/c++/v1 -isystem $SYSROOT/usr/include"
+CXX_COMMON="-target wasm32-freestanding -fhosted -fno-sanitize=undefined -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions {cxx_sjlj_flag} -nostdinc -nostdinc++ {cxx_defs_str} -I $SYSROOT/usr/include/c++/v1 -isystem $SYSROOT/usr/include"
 C_COMMON="-target wasm32-freestanding -fhosted -fno-sanitize=undefined -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem $SYSROOT/usr/include"
 
 if [ "$#" = 1 ] && [ "$1" = "--version" ]; then exec "$ZIG" cc --version; fi
@@ -635,7 +704,7 @@ if [ "$IS_DYNAMIC" = 1 ]; then
 fi
 # shellcheck disable=SC2086
 "$ZIG" wasm-ld --no-entry --export=_start --export=__stack_pointer --export=__vmia_thread_entry --export=__vmia_get_tp --export=__vmia_set_tp --export-table --growable-table \\
-    --global-base=65536 --table-base=16 -z stack-size=262144 \\
+    --global-base=65536 {no_stack_first_flag} --table-base=16 -z stack-size=262144 \\
     $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
     "$SYSROOT/usr/lib/eh_tags_static.o" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?

@@ -27,14 +27,14 @@ extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int6
 uintptr_t __vmia_tp = 0;
 
 /* Zig strips these 5 core string/mem units from its bundled musl/src/string/ (replacing them
- * with zig_c builtins when targeting linux-musl); provide clean freestanding C implementations. */
-void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
+ * with zig_c builtins when targeting linux-musl); marked weak so full upstream musl-1.2.5 wins. */
+__attribute__((__weak__)) void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
     for (size_t i = 0; i < n; ++i) d[i] = s[i];
     return dst;
 }
-void *memmove(void *dst, const void *src, size_t n) {
+__attribute__((__weak__)) void *memmove(void *dst, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
     if (d < s) {
@@ -44,16 +44,16 @@ void *memmove(void *dst, const void *src, size_t n) {
     }
     return dst;
 }
-size_t strlen(const char *s) {
+__attribute__((__weak__)) size_t strlen(const char *s) {
     size_t n = 0;
     while (s[n]) ++n;
     return n;
 }
-int strcmp(const char *a, const char *b) {
+__attribute__((__weak__)) int strcmp(const char *a, const char *b) {
     while (*a && *a == *b) { ++a; ++b; }
     return (unsigned char)*a - (unsigned char)*b;
 }
-int strncmp(const char *a, const char *b, size_t n) {
+__attribute__((__weak__)) int strncmp(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         if (a[i] != b[i] || !a[i]) return (unsigned char)a[i] - (unsigned char)b[i];
     }
@@ -1218,12 +1218,13 @@ void _start(void) {
 }
 
 /* ---- Standard C/POSIX functions moved out of Zig's musl/src into Zig lib/c ---- */
-int abs(int a) { return a > 0 ? a : -a; }
-long labs(long a) { return a > 0 ? a : -a; }
-long long llabs(long long a) { return a > 0 ? a : -a; }
-intmax_t imaxabs(intmax_t a) { return a > 0 ? a : -a; }
+/* Marked weak so full upstream musl-1.2.5 strong definitions win when present. */
+__attribute__((__weak__)) int abs(int a) { return a > 0 ? a : -a; }
+__attribute__((__weak__)) long labs(long a) { return a > 0 ? a : -a; }
+__attribute__((__weak__)) long long llabs(long long a) { return a > 0 ? a : -a; }
+__attribute__((__weak__)) intmax_t imaxabs(intmax_t a) { return a > 0 ? a : -a; }
 
-void bzero(void *s, size_t n) {
+__attribute__((__weak__)) void bzero(void *s, size_t n) {
     memset(s, 0, n);
 }
 
@@ -1231,14 +1232,14 @@ static inline int vmia_tolower_ascii(int c) {
     return (c >= 'A' && c <= 'Z') ? (c | 32) : c;
 }
 
-int strcasecmp(const char *_l, const char *_r) {
+__attribute__((__weak__)) int strcasecmp(const char *_l, const char *_r) {
     const unsigned char *l = (const unsigned char *)_l;
     const unsigned char *r = (const unsigned char *)_r;
     for (; *l && *r && (*l == *r || vmia_tolower_ascii(*l) == vmia_tolower_ascii(*r)); l++, r++) {}
     return vmia_tolower_ascii(*l) - vmia_tolower_ascii(*r);
 }
 
-int strncasecmp(const char *_l, const char *_r, size_t n) {
+__attribute__((__weak__)) int strncasecmp(const char *_l, const char *_r, size_t n) {
     const unsigned char *l = (const unsigned char *)_l;
     const unsigned char *r = (const unsigned char *)_r;
     if (!n--) return 0;
@@ -1246,12 +1247,12 @@ int strncasecmp(const char *_l, const char *_r, size_t n) {
     return vmia_tolower_ascii(*l) - vmia_tolower_ascii(*r);
 }
 
-int __strcasecmp_l(const char *l, const char *r, locale_t loc) {
+__attribute__((__weak__)) int __strcasecmp_l(const char *l, const char *r, locale_t loc) {
     (void)loc;
     return strcasecmp(l, r);
 }
 
-int __strncasecmp_l(const char *l, const char *r, size_t n, locale_t loc) {
+__attribute__((__weak__)) int __strncasecmp_l(const char *l, const char *r, size_t n, locale_t loc) {
     (void)loc;
     return strncasecmp(l, r, n);
 }
