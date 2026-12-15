@@ -982,6 +982,8 @@ enum {
     DARWIN_DIR_ALLOCSIZE = 0x00000008u,
     DARWIN_DIR_IOBLOCKSIZE = 0x00000010u,
     DARWIN_DIR_DATALENGTH = 0x00000020u,
+    DARWIN_DIR_SUPPORTED = DARWIN_DIR_LINKCOUNT | DARWIN_DIR_MOUNTSTATUS | DARWIN_DIR_ALLOCSIZE |
+                           DARWIN_DIR_IOBLOCKSIZE | DARWIN_DIR_DATALENGTH,
     DARWIN_FILE_LINKCOUNT = 0x00000001u,
     DARWIN_FILE_TOTALSIZE = 0x00000002u,
     DARWIN_FILE_ALLOCSIZE = 0x00000004u,
@@ -991,6 +993,9 @@ enum {
     DARWIN_FILE_DATAALLOCSIZE = 0x00000400u,
     DARWIN_FILE_RSRCLENGTH = 0x00001000u,
     DARWIN_FILE_RSRCALLOCSIZE = 0x00002000u,
+    DARWIN_FILE_SUPPORTED = DARWIN_FILE_LINKCOUNT | DARWIN_FILE_TOTALSIZE | DARWIN_FILE_ALLOCSIZE |
+                            DARWIN_FILE_IOBLOCKSIZE | DARWIN_FILE_DEVTYPE | DARWIN_FILE_DATALENGTH |
+                            DARWIN_FILE_DATAALLOCSIZE | DARWIN_FILE_RSRCLENGTH | DARWIN_FILE_RSRCALLOCSIZE,
     DARWIN_VOL_FSTYPE = 0x00000001u,
     DARWIN_VOL_SIGNATURE = 0x00000002u,
     DARWIN_VOL_SIZE = 0x00000004u,
@@ -1295,13 +1300,18 @@ static int darwin_pack_attrlist(const KernelTask *task, KernelFiles *files, cons
         if (vol & DARWIN_VOL_RESERVED_SIZE) { int64_t v = 0; memcpy(out + pos, &v, 8); pos += 8; }
         if (vol & DARWIN_VOL_ATTRIBUTES) {
             const uint32_t attributes[10] = {DARWIN_CMN_SUPPORTED, DARWIN_VOL_SUPPORTED,
-                                             DARWIN_DIR_MOUNTSTATUS, DARWIN_FILE_LINKCOUNT};
+                                             DARWIN_DIR_SUPPORTED, DARWIN_FILE_SUPPORTED};
             memcpy(out + pos, attributes, sizeof(attributes));
             pos += sizeof(attributes);
         }
     }
 
     // Fixed object-specific fields precede the payload of every attrreference_t.
+    if (dir & DARWIN_DIR_LINKCOUNT) {
+        uint32_t links = (uint32_t)st->nlink;
+        memcpy(out + pos, &links, sizeof(links));
+        pos += sizeof(links);
+    }
     if (dir & DARWIN_DIR_MOUNTSTATUS) {
         const KernelMount *mount = files && fullpath && *fullpath ? kernel_files_find_mount(files, fullpath, NULL) : NULL;
         const char *on = darwin_volume_root(files, mount, fullpath, st->dev, volume_root);
@@ -1309,10 +1319,65 @@ static int darwin_pack_attrlist(const KernelTask *task, KernelFiles *files, cons
         memcpy(out + pos, &status, sizeof(status));
         pos += sizeof(status);
     }
+    if (dir & DARWIN_DIR_ALLOCSIZE) {
+        int64_t v = (int64_t)st->blocks * 512;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (dir & DARWIN_DIR_IOBLOCKSIZE) {
+        uint32_t v = st->blksize > 0 ? (uint32_t)st->blksize : 4096u;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (dir & DARWIN_DIR_DATALENGTH) {
+        int64_t v = st->size;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
     if (file_attrs & DARWIN_FILE_LINKCOUNT) {
         uint32_t links = (uint32_t)st->nlink;
         memcpy(out + pos, &links, sizeof(links));
         pos += sizeof(links);
+    }
+    if (file_attrs & DARWIN_FILE_TOTALSIZE) {
+        int64_t v = st->size;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_ALLOCSIZE) {
+        int64_t v = (int64_t)st->blocks * 512;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_IOBLOCKSIZE) {
+        uint32_t v = st->blksize > 0 ? (uint32_t)st->blksize : 4096u;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_DEVTYPE) {
+        uint32_t v = (uint32_t)st->rdev;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_DATALENGTH) {
+        int64_t v = st->size;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_DATAALLOCSIZE) {
+        int64_t v = (int64_t)st->blocks * 512;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_RSRCLENGTH) {
+        int64_t v = 0;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
+    }
+    if (file_attrs & DARWIN_FILE_RSRCALLOCSIZE) {
+        int64_t v = 0;
+        memcpy(out + pos, &v, sizeof(v));
+        pos += sizeof(v);
     }
     if (cmn & DARWIN_CMN_NAME) {
         const char *p = (fullpath && *fullpath) ? fullpath : "/";
@@ -1347,13 +1412,13 @@ static int darwin_select_attributes(DarwinAttrList *request, uint64_t options) {
     if (!partial && ((!request->common && !request->volume && !request->directory && !request->file) ||
                      (request->common & ~common) ||
                      (request->volume & ~DARWIN_VOL_SUPPORTED) ||
-                     (request->directory & ~DARWIN_DIR_MOUNTSTATUS) ||
-                     (request->file & ~DARWIN_FILE_LINKCOUNT) || request->fork))
+                     (request->directory & ~DARWIN_DIR_SUPPORTED) ||
+                     (request->file & ~DARWIN_FILE_SUPPORTED) || request->fork))
         return -LINUX_EOPNOTSUPP;
     request->common &= common;
     request->volume &= DARWIN_VOL_SUPPORTED;
-    request->directory &= DARWIN_DIR_MOUNTSTATUS;
-    request->file &= DARWIN_FILE_LINKCOUNT;
+    request->directory &= DARWIN_DIR_SUPPORTED;
+    request->file &= DARWIN_FILE_SUPPORTED;
     return 0;
 }
 
@@ -5309,11 +5374,7 @@ static int darwin_semaphore_wait(const DarwinHost *darwin, DarwinAbiState *state
                 continue;
             }
             kernel_blocker_destroy(&wait.blocker);
-            if (wait.result != DARWIN_KERN_SUCCESS) return wait.result;
-            // Local signaler woke us; consume the count it added (or succeed).
-            int32_t t2 = 0;
-            darwin_semaphore_shared_try_take(state->memory_instance, port->object, &t2);
-            return DARWIN_KERN_SUCCESS;
+            return wait.result;
         }
     }
     if (port->count) {
@@ -5348,10 +5409,11 @@ static int darwin_semaphore_trap(const DarwinHost *darwin, DarwinAbiState *state
     DarwinPort *port = darwin_port(state, (uint32_t)args[0]);
     if (!port || port->kind != DARWIN_PORT_SEMAPHORE) return DARWIN_KERN_INVALID_NAME;
     if (number == -33) {
-        if (kernel_object_valid(port->object) && state->memory_instance)
+        if (port->waiters) {
+            darwin_semaphore_finish(port, DARWIN_KERN_SUCCESS);
+        } else if (kernel_object_valid(port->object) && state->memory_instance) {
             darwin_semaphore_shared_signal(state->memory_instance, port->object);
-        if (port->waiters) darwin_semaphore_finish(port, DARWIN_KERN_SUCCESS);
-        else if (!kernel_object_valid(port->object)) {
+        } else {
             if (port->count == INT32_MAX) return DARWIN_KERN_NO_SPACE;
             ++port->count;
         }
