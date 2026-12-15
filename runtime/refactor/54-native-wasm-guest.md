@@ -47,6 +47,10 @@
    - 阻塞 syscall 返回 `KERNEL_PARK` 时触发 Unwind 并返回 `KERNEL_SLICE_PARKED`；事件就绪后 `run_slice` 重试 syscall 并经 `native_wasm_resume` 注入返回值后 Rewind 恢复执行；
    - **可移植快照（`Vmia.snapshotNativeWasm` / `Vmia.restoreNativeWasm`）**：在任意 syscall 边界触发 Unwind，将 `asyncBase`、线性内存大小、原始未插桩 `.wasm` 与所有非零 64 KiB 内存页打包成平台无关的 `VMIAWASM` v1 二进制流（实测计数器快照仅 136 KB），可在全新实例中逐字节无损恢复继续执行；后续在原生端 `vmia`（Linux / macOS / Windows）集成轻量 WASM JIT（如 WAMR Fast JIT）后，即可直接加载同一份 `VMIAWASM` 快照实现浏览器 ↔ 桌面全平台跨架构热迁移。
 
+### 2.5 SDK 里的 musl：符号表自己读
+
+`tools/build_guest_wasm_sdk.sh` 把上游 wasi-libc 的 musl 对象挑一部分放进 `libvmia_musl_pure.a`：碰到 WASI 的（任何名含 `__wasi_` 或 `__imported_wasi_` 的符号，定义或引用）和与 `libvmia_libc.a` 重复定义全局符号的，都不要。挑选由 `tools/wasm_objects.py` 直接读每个对象的 `linking` 自定义段符号表（未定义且无显式名的符号取 import 段的字段名），不调用宿主的 nm：zig 不带 llvm-nm，GNU nm 读 WebAssembly 对象什么也不列，那样筛不掉任何对象（一度让 CI 的自托管 runner 上检查 V 失败）。与 llvm-nm 18 的结果逐个比对过：zig 0.15.2 的 734 个对象，留 576 个，完全一致。
+
 ## 3. 实测结果
 
 测试环境：macOS Apple Silicon，Node v24.3.0，`zig 0.15.2`。

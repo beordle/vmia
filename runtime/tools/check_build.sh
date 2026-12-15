@@ -373,6 +373,8 @@ runtime/host/darwin/*               BG
 runtime/host/wasm/*                 VH
 runtime/tools/build_wasm.sh         VH
 runtime/tools/wasm_sdk.py           VH
+runtime/tools/build_guest_wasm_sdk.sh V
+runtime/tools/wasm_objects.py       V
 tests/release/*wasm_sdk*            V
 tests/release/*distribution.py      V
 tests/release/check_snapshot_refs.py V
