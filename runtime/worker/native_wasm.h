@@ -27,8 +27,10 @@ typedef struct {
     //   should_snapshot(ctx): returns non-zero when a snapshot has been requested.
     //   on_snapshot(bytes, len, ctx): delivers encoded VMIAWASM v1 bytes; returns non-zero to
     //     exit the guest cleanly (--exit / CHECKPOINT_COMMIT), or 0 to rewind and keep running.
+    //   refuse_snapshot(why, ctx): cancels a pending snapshot request cleanly without hanging.
     int (*should_snapshot)(void *ctx);
     int (*on_snapshot)(const uint8_t *snap_bytes, size_t snap_len, void *ctx);
+    void (*refuse_snapshot)(const char *why, void *ctx);
 } NativeWasmExecOps;
 
 // Returns 1 if `bytes[0..len)` begins with the WebAssembly binary magic "\0asm".

@@ -97,6 +97,15 @@ static int darwin_wasm_on_snapshot(const uint8_t *snap_bytes, size_t snap_len, v
     return n == 1 && reply == CHECKPOINT_COMMIT;
 }
 
+static void darwin_wasm_refuse_snapshot(const char *why, void *ctx) {
+    (void)ctx;
+    const uint32_t cancel = CHECKPOINT_STREAM_CANCEL;
+    uint32_t length = (uint32_t)strnlen(why, CHECKPOINT_REASON_MAX);
+    if (!checkpoint_channel_send(WORKER_CHECKPOINT_FD, &cancel, sizeof(cancel)) &&
+        !checkpoint_channel_send(WORKER_CHECKPOINT_FD, &length, sizeof(length)))
+        (void)checkpoint_channel_send(WORKER_CHECKPOINT_FD, why, length);
+}
+
 static int darwin_wasm_read_restore_fd(int fd, uint8_t **out_buf, size_t *out_len) {
     size_t cap = 65536, len = 0;
     uint8_t *buf = (uint8_t *)malloc(cap);
@@ -165,6 +174,7 @@ static const NativeWasmExecOps darwin_a64_wasm_ops = {
     .compile = darwin_wasm_compile_a64,
     .should_snapshot = darwin_wasm_should_snapshot,
     .on_snapshot = darwin_wasm_on_snapshot,
+    .refuse_snapshot = darwin_wasm_refuse_snapshot,
 };
 
 static DarwinGuestThread main_thread;

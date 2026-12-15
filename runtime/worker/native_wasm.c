@@ -95,14 +95,18 @@ static int native_wasm_import_dispatch(WasmJitInstance *inst, uint32_t import_id
     (void)kernel_syscall_exit(ctx->task, nr, result.value);
     kernel_lock_release(ctx->task);
 
-    if (ctx->has_async_base && ctx->ops && ctx->ops->should_snapshot && ctx->ops->should_snapshot(ctx->ops_ctx) &&
-        (uint64_t)ctx->async_base + 16u <= inst->mem_size) {
-        wr_u32_le(inst->mem + ctx->async_base + 0, 1u); // UNWINDING
-        wr_u32_le(inst->mem + ctx->async_base + 4, ctx->async_base + 16u);
-        wr_u64_le(inst->mem + ctx->async_base + 8, (uint64_t)result.value);
-        ctx->snap_captured = 1;
-        ar[0] = 0;
-        return 0;
+    if (ctx->ops && ctx->ops->should_snapshot && ctx->ops->should_snapshot(ctx->ops_ctx)) {
+        if (ctx->has_async_base && (uint64_t)ctx->async_base + 16u <= inst->mem_size) {
+            wr_u32_le(inst->mem + ctx->async_base + 0, 1u); // UNWINDING
+            wr_u32_le(inst->mem + ctx->async_base + 4, ctx->async_base + 16u);
+            wr_u64_le(inst->mem + ctx->async_base + 8, (uint64_t)result.value);
+            ctx->snap_captured = 1;
+            ar[0] = 0;
+            return 0;
+        }
+        if (ctx->ops->refuse_snapshot) {
+            ctx->ops->refuse_snapshot("native wasm guest has async instrumentation disabled", ctx->ops_ctx);
+        }
     }
 
     ar[0] = (uint64_t)result.value;
@@ -267,6 +271,8 @@ int native_wasm_run_task(KernelTask *task, const uint8_t *raw_wasm, size_t raw_l
                     exit_code = 0;
                     break;
                 }
+            } else if (ops->refuse_snapshot) {
+                ops->refuse_snapshot("cannot encode VMIAWASM snapshot", ops_ctx);
             }
             if ((uint64_t)ctx.async_base + 16u <= inst.mem_size) {
                 wr_u32_le(inst.mem + ctx.async_base, 2u); // REWINDING

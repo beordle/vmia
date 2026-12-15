@@ -194,4 +194,54 @@ done
 done_line=$(cat "$out/root/out/done.txt")
 printf 'VFS /out/done.txt: %s\n' "$done_line"
 grep -qx "$done_line" "$out/leg3.out"
+
+# Extra adversarial checks: live snapshot without --exit + second snapshot, snapshot-of-restored,
+# WASI import rejection, malformed VMIAWASM rejection, and guest trap containment.
+"$vmia" run --name live2 --root "$out/root" /bin/counter.wasm >"$out/live2.out" 2>"$out/live2.err" &
+pid2=$!
+i=0; while [ "$i" -lt 80 ] && [ "$(wc -l < "$out/live2.out" 2>/dev/null || echo 0)" -lt 2 ]; do sleep 0.05; i=$((i + 1)); done
+"$vmia" snapshot live2 "$out/s_live1.snap"
+before=$(wc -l < "$out/live2.out")
+i=0; while [ "$i" -lt 80 ] && [ "$(wc -l < "$out/live2.out")" -lt $((before + 2)) ]; do sleep 0.05; i=$((i + 1)); done
+"$vmia" snapshot --exit live2 "$out/s_live2.snap"
+wait "$pid2"
+"$vmia" restore --root "$out/root" "$out/s_live1.snap" | grep -qx "$done_line"
+"$vmia" restore --root "$out/root" "$out/s_live2.snap" | grep -qx "$done_line"
+
+# WASI import upfront rejection
+cat >"$out/wasi.c" <<'EOF'
+#include <stdint.h>
+__attribute__((import_module("wasi_snapshot_preview1"), import_name("fd_write")))
+extern int32_t fd_write(int32_t fd, int32_t iovs, int32_t len, int32_t nwritten);
+__attribute__((export_name("_start")))
+void _start(void) { fd_write(1, 0, 0, 0); }
+EOF
+"$zig" cc -target wasm32-freestanding -O2 -nostdlib -Wl,--no-entry -Wl,--export=_start "$out/wasi.c" -o "$out/root/bin/wasi.wasm"
+chmod +x "$out/root/bin/wasi.wasm"
+set +e
+wasi_err=$("$vmia" run --root "$out/root" /bin/wasi.wasm 2>&1); wasi_rc=$?
+set -e
+test "$wasi_rc" = 125
+printf '%s\n' "$wasi_err" | grep -q "unsupported import wasi_snapshot_preview1.fd_write"
+
+# Truncated VMIAWASM rejection
+printf 'VMIAWASM\x01\x00\x00\x00BAD' > "$out/bad.snap"
+set +e
+"$vmia" restore --root "$out/root" "$out/bad.snap" >/dev/null 2>&1; bad_rc=$?
+set -e
+test "$bad_rc" = 125
+
+# Guest unreachable trap containment
+cat >"$out/trap.c" <<'EOF'
+__attribute__((export_name("_start")))
+void _start(void) { __builtin_trap(); }
+EOF
+"$zig" cc -target wasm32-freestanding -O2 -nostdlib -Wl,--no-entry -Wl,--export=_start "$out/trap.c" -o "$out/root/bin/trap.wasm"
+chmod +x "$out/root/bin/trap.wasm"
+set +e
+trap_err=$("$vmia" run --root "$out/root" /bin/trap.wasm 2>&1); trap_rc=$?
+set -e
+test "$trap_rc" = 125
+printf '%s\n' "$trap_err" | grep -q "guest trapped"
+
 printf 'NATIVE_WASM_MIGRATE_E2E_OK\n'
