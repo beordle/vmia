@@ -272,6 +272,48 @@ static int test_jit_audit_regressions(void) {
         WasmJitModule m;
         if (wasm_jit_module_parse(&m, w, sizeof(w)) == 0) { wasm_jit_module_destroy(&m); return 116; }
     }
+    // 15. instrument(): br 0xffffffff in tainted function (was infinite loop DoS!)
+    {
+        const uint8_t w[] = {
+            0,97,115,109,1,0,0,0,
+            1,15,2, 0x60,7,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,1,0x7e, 0x60,0,0,
+            2,16,1, 4,'v','m','i','a', 7,'s','y','s','c','a','l','l', 0,0,
+            3,2,1,1,
+            10,27,1, 25,0,
+            0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10,0, 0x1a,
+            0x0c,0xff,0xff,0xff,0xff,0x0f, 0x0b
+        };
+        WasmJitInstrumentResult ir;
+        if (wasm_jit_instrument(w, sizeof(w), &ir) == 0) { wasm_jit_instrument_destroy(&ir); return 117; }
+    }
+    // 16. instrument(): duplicate else in tainted function
+    {
+        const uint8_t w[] = {
+            0,97,115,109,1,0,0,0,
+            1,15,2, 0x60,7,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,1,0x7e, 0x60,0,0,
+            2,16,1, 4,'v','m','i','a', 7,'s','y','s','c','a','l','l', 0,0,
+            3,2,1,1,
+            10,28,1, 26,0,
+            0x41,1,0x04,0x40,
+            0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10,0, 0x1a,
+            0x05,0x05,0x0b, 0x0b
+        };
+        WasmJitInstrumentResult ir;
+        if (wasm_jit_instrument(w, sizeof(w), &ir) == 0) { wasm_jit_instrument_destroy(&ir); return 118; }
+    }
+    // 17. instrument(): global.get 0xffffffff overflow in shift_global_refs_in_code
+    {
+        const uint8_t w[] = {
+            0,97,115,109,1,0,0,0,
+            1,15,2, 0x60,7,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,1,0x7e, 0x60,0,0,
+            2,16,1, 4,'v','m','i','a', 7,'s','y','s','c','a','l','l', 0,0,
+            3,2,1,1,
+            6,6,1, 0x7f,1, 0x41,0,0x0b,
+            10,11,1, 9,0, 0x23,0xff,0xff,0xff,0xff,0x0f, 0x1a, 0x0b
+        };
+        WasmJitInstrumentResult ir;
+        if (wasm_jit_instrument(w, sizeof(w), &ir) == 0) { wasm_jit_instrument_destroy(&ir); return 119; }
+    }
     return 0;
 }
 

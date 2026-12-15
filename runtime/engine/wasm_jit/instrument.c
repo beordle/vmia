@@ -358,6 +358,7 @@ typedef struct {
 } TypeStack;
 
 static int ts_push(TypeStack *s, uint8_t t) {
+    if (s->len >= 4096u) return -1;
     if (s->len >= s->cap) {
         size_t nc = s->cap ? s->cap * 2 : 64;
         uint8_t *p = (uint8_t *)realloc(s->data, nc);
@@ -530,6 +531,7 @@ static int shift_global_refs_in_code(const uint8_t *buf, size_t body_start, size
         Instr st;
         if (step_instr(buf, end, p, &st) != 0) return -1;
         if ((st.op == 0x23 || st.op == 0x24) && st.imm0 >= min_idx) {
+            if (st.imm0 == UINT32_MAX) return -1;
             buf_push(out, st.op);
             buf_uleb(out, st.imm0 + 1);
         } else {
@@ -545,7 +547,7 @@ static int shift_global_refs_in_export(const uint8_t *buf, size_t data_start, si
                                        Buf *out) {
     Rd r = {buf + data_start, buf + data_end};
     uint32_t n;
-    if (rd_uleb(&r, &n) != 0) return -1;
+    if (rd_uleb(&r, &n) != 0 || n > 65536) return -1;
     Buf body = {0};
     buf_uleb(&body, n);
     for (uint32_t i = 0; i < n; ++i) {
@@ -558,12 +560,16 @@ static int shift_global_refs_in_export(const uint8_t *buf, size_t data_start, si
         buf_uleb(&body, slen);
         buf_append(&body, r.p, slen);
         r.p += slen;
-        if (rd_u8(&r, &kind) != 0 || rd_uleb(&r, &idx) != 0) {
+        if (rd_u8(&r, &kind) != 0 || rd_uleb(&r, &idx) != 0 || (kind == 3 && idx == UINT32_MAX)) {
             buf_free(&body);
             return -1;
         }
         buf_push(&body, kind);
         buf_uleb(&body, (kind == 3 && idx >= min_idx) ? idx + 1 : idx);
+    }
+    if (body.oom || body.len > UINT32_MAX) {
+        buf_free(&body);
+        return -1;
     }
     buf_push(out, 7);
     buf_uleb(out, (uint32_t)body.len);
@@ -585,6 +591,10 @@ static int add_global_import(const uint8_t *buf, size_t data_start, size_t data_
     Buf cnt = {0};
     buf_uleb(&cnt, old_count + 1);
     size_t new_data_len = cnt.len + body_len + sizeof(entry);
+    if (cnt.oom || new_data_len > UINT32_MAX) {
+        buf_free(&cnt);
+        return -1;
+    }
     buf_push(out, 2);
     buf_uleb(out, (uint32_t)new_data_len);
     buf_append(out, cnt.data, cnt.len);
@@ -711,6 +721,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
         uint32_t cnt;
         uint8_t t;
         if (rd_uleb(&r, &cnt) != 0 || rd_u8(&r, &t) != 0) goto cleanup;
+        if (t != WASM_VAL_I32 && t != WASM_VAL_I64 && t != WASM_VAL_F32 && t != WASM_VAL_F64) goto cleanup;
         if (cnt > 65536 || orig_local_total > 65536 - cnt) goto cleanup;
         orig_locals[i].count = cnt;
         orig_locals[i].type = t;
@@ -773,7 +784,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             ab_stack[ab_len].in_else = 0;
             ++ab_len;
         } else if (ins->op == 0x05) {
-            if (ab_len == 0 || ab_stack[ab_len - 1].op != 0x04) goto cleanup;
+            if (ab_len == 0 || ab_stack[ab_len - 1].op != 0x04 || ab_stack[ab_len - 1].in_else) goto cleanup;
             ab_stack[ab_len - 1].in_else = 1;
         } else if (ins->op == 0x0b) {
             if (ab_len == 0) goto cleanup;
@@ -902,7 +913,10 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
     free(block_spill_idx);
 
     static const uint8_t k_vtypes[4] = {WASM_VAL_I32, WASM_VAL_I64, WASM_VAL_F32, WASM_VAL_F64};
-    uint32_t saved_local_count = orig_local_total + max_spill[0] + max_spill[1] + max_spill[2] + max_spill[3];
+    uint64_t saved_total64 =
+        (uint64_t)orig_local_total + max_spill[0] + max_spill[1] + max_spill[2] + max_spill[3];
+    if (saved_total64 > 65536u) goto cleanup;
+    uint32_t saved_local_count = (uint32_t)saved_total64;
     saved_local_types = (uint8_t *)malloc(saved_local_count ? saved_local_count : 1);
     if (!saved_local_types) goto cleanup;
     if (orig_local_total) memcpy(saved_local_types, all_local_types, orig_local_total);
@@ -1028,6 +1042,10 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
                 if (!bsp) goto cleanup;
                 for (uint32_t k = 0; k < ins->spill_count; ++k) {
                     int s = val_type_slot(ins->spill_types[k]);
+                    if (emit_spill_used[s] >= max_spill[s]) {
+                        free(bsp);
+                        goto cleanup;
+                    }
                     bsp[k] = spill_pools[s][emit_spill_used[s]++];
                 }
                 if (was_open) {
@@ -1075,6 +1093,10 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
                 if (!bsp) goto cleanup;
                 for (uint32_t k = 0; k < ins->spill_count; ++k) {
                     int s = val_type_slot(ins->spill_types[k]);
+                    if (emit_spill_used[s] >= max_spill[s]) {
+                        free(bsp);
+                        goto cleanup;
+                    }
                     bsp[k] = spill_pools[s][emit_spill_used[s]++];
                 }
                 if (was_open) {
@@ -1159,6 +1181,10 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
                 for (uint32_t k = 0; k < top.spill_count; ++k) {
                     emit_local_get(out, top.spill_assign[k]);
                     int s = val_type_slot(saved_local_types[top.spill_assign[k]]);
+                    if (emit_spill_used[s] == 0) {
+                        free(top.spill_assign);
+                        goto cleanup;
+                    }
                     emit_spill_used[s]--;
                 }
                 if (top.result_type) emit_local_get(out, ret_locals[val_type_slot(top.result_type)]);
@@ -1187,11 +1213,21 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
                 uint32_t used[4] = {emit_spill_used[0], emit_spill_used[1], emit_spill_used[2], emit_spill_used[3]};
                 for (uint32_t k = 0; k < ins->spill_count; ++k) {
                     int s = val_type_slot(ins->spill_types[k]);
+                    if (used[s] >= max_spill[s]) {
+                        free(spill_assign);
+                        free(arg_assign);
+                        goto cleanup;
+                    }
                     spill_assign[k] = spill_pools[s][used[s]++];
                 }
                 uint32_t a_used[4] = {0, 0, 0, 0};
                 for (uint32_t k = 0; k < callee->param_count; ++k) {
                     int s = val_type_slot(callee->params[k]);
+                    if (a_used[s] >= max_arg[s]) {
+                        free(spill_assign);
+                        free(arg_assign);
+                        goto cleanup;
+                    }
                     arg_assign[k] = arg_pools[s][a_used[s]++];
                 }
                 for (uint32_t k = callee->param_count; k > 0; --k) emit_local_set(out, arg_assign[k - 1]);
@@ -1276,7 +1312,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
         if (ins->op == 0x0c || ins->op == 0x0d) {
             Rd br = {buf + ins->start + 1, buf + ins->end};
             uint32_t depth;
-            if (rd_uleb(&br, &depth) != 0) goto cleanup;
+            if (rd_uleb(&br, &depth) != 0 || depth > ctrl_len) goto cleanup;
             buf_push(out, ins->op);
             buf_uleb(out, adjust_branch_depth(depth, ctrl, ctrl_len, top_guard_open));
             continue;
@@ -1289,7 +1325,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             buf_uleb(out, cnt);
             for (uint32_t t = 0; t <= cnt; ++t) {
                 uint32_t d;
-                if (rd_uleb(&br, &d) != 0) goto cleanup;
+                if (rd_uleb(&br, &d) != 0 || d > ctrl_len) goto cleanup;
                 buf_uleb(out, adjust_branch_depth(d, ctrl, ctrl_len, top_guard_open));
             }
             continue;
