@@ -50,7 +50,8 @@
 #    Linux AArch64 thread and no-JIT guests and run them natively on Linux AArch64. The release's
 #    macOS vmia, without Objective-C, links whole against the framework stubs, its arm64 and x86_64
 #    slices joined into one universal executable (tools/build_macos_cross.sh --no-sign,
-#    tools/macho_fat.py; refactor/51-release.md).
+#    tools/macho_fat.py; refactor/51-release.md), the x86_64 slice laid out for a guest's low addresses
+#    (tools/macho_low.py, refactor/06-hosts.md section 6.4.7).
 # I  the native Darwin tracer runs protected system commands, exercises LLDB and checks
 #    pthread and child process writes and the Metal proxy (Apple Silicon macOS with LLDB and python3). With Zig,
 #    it also runs a fixed-address Linux ELF on the native Hypervisor backend.
@@ -400,6 +401,7 @@ tests/release/installer.ps1         -
 tests/release/macos_cross.sh        A
 runtime/tools/build_macos_cross.sh  G
 runtime/tools/macho_fat.py          G
+runtime/tools/macho_low.py          G
 runtime/tools/rcodesign.sh          G
 runtime/tools/collect_notices.py    VH
 runtime/tools/release_notices.txt   VH
@@ -745,7 +747,7 @@ check_G() {
     log="$out/G/x86_64-vmia.log"
     # shellcheck disable=SC2086
     "$zig" cc -target x86_64-macos -O2 -Wall -Wextra -Werror -I "$runtime" "$@" $cflags $files \
-        -Wl,-pagezero_size,0x1000 -o "$out/G/x86_64-vmia" >"$log" 2>&1 || true
+        -Wl,-headerpad,0x1000 -o "$out/G/x86_64-vmia" >"$log" 2>&1 || true
     sed -n 's/.*undefined symbol: _\{0,1\}\([A-Za-z0-9_]*\).*/\1/p' "$log" | grep -v "$frameworks" |
         LC_ALL=C sort -u >"$out/G/undefined"
     missing=$(LC_ALL=C comm -23 "$out/G/undefined" "$out/G/objc-defined")
@@ -758,7 +760,9 @@ check_G() {
     # The release archive's universal vmia (tools/build_macos_cross.sh): its two slices, each with
     # no Objective-C and the frameworks linked through the .tbd stubs, so a symbol missing from one
     # fails here, joined by tools/macho_fat.py; llvm-lipo, where there is one, reads the result
-    # back. Unsigned: rcodesign is the release's (refactor/51-release.md).
+    # back. Unsigned: rcodesign is the release's (refactor/51-release.md). Its x86_64 slice is laid out
+    # for a guest's low addresses by tools/macho_low.py, which fails the build when the result does
+    # not have the layout or its rebases and binds name other segments than before.
     if ! ZIG="$zig" sh "$runtime/tools/build_macos_cross.sh" "$out/G/cross" --no-sign >"$out/G/cross.log" 2>&1; then
         sed 's/^/    /' "$out/G/cross.log" | tail -n 30
         g_failed="$g_failed cross-vmia"

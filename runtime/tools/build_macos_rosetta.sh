@@ -40,7 +40,11 @@ xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -
 xcrun clang -arch x86_64 -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" "$gpu_metal_obj" \
     -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security \
     -framework Cocoa -framework QuartzCore -framework IOSurface -framework ImageIO -framework Metal \
-    -Wl,-pagezero_size,0x1000 "$@" -o "$stage/vmia"
+    -Wl,-headerpad,0x1000 -Wl,-no_fixup_chains "$@" -o "$stage/vmia"
+# An x86-64 guest's addresses below 4 GiB: a page zero of one page, a reservation segment over the
+# rest, not position-independent (tools/macho_low.py, which renumbers the dyld information's
+# segments: hence no chained fixups above).
+python3 "$source_dir/tools/macho_low.py" "$stage/vmia"
 codesign --force --sign - "$stage/vmia"
 codesign --verify --strict "$stage/vmia"
 mkdir -p -- "$(dirname -- "$output")"
