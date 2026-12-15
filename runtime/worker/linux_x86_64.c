@@ -122,6 +122,8 @@
 #else
 #include "../abi/x86_64/context.h"
 #include "../abi/x86_64/unmap_exit.h"
+#include "arch/ir/emit_x86_64.h"
+#include "worker/cross_aarch64_elf.h"
 #define LINUX_GUEST_MACHINE GUEST_X86_64
 #define LINUX_GUEST_ABI guest_abi_x86_64
 #define LINUX_GUEST_SYSCALL linux_x86_64_syscall
@@ -3104,6 +3106,42 @@ int instance_run(const RunSpec *spec) {
         int error = kernel_exec_search(&self->kernel_files, path, spec->argv.count, (char *const *)spec->argv.items,
                                      environment.count, (char *const *)environment.items, &prepared->program.exec);
         free(environment.items);
+#if !defined(__aarch64__)
+        {
+            GuestMachine elf_mach = GUEST_ANY;
+            if (!error &&
+                elf_machine(prepared->program.exec.contents.data, prepared->program.exec.contents.size, &elf_mach) ==
+                    0 &&
+                elf_mach == GUEST_AARCH64) {
+                error = kernel_program_prepare(&self->kernel_files, GUEST_AARCH64, &prepared->program);
+                if (error) {
+                    fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));
+                    _exit(EXIT_WORKER_FAILURE);
+                }
+                kernel_process_show(&self->process, &prepared->program.exec);
+                kernel_task_name_after(&self->main_thread.task, &prepared->program.exec);
+                if ((error = linux_program_install(&self->space, &worker.instance.instance, prepared, NULL, &program))) {
+                    fprintf(stderr, "vmia: cannot load %s: %s\n", path, strerror(-error));
+                    _exit(EXIT_WORKER_FAILURE);
+                }
+                posix_detach_ready();
+                self->main_thread.guest.tid = (uint32_t)gettid();
+                self->live_threads = 1;
+                kernel_task_link(&self->main_thread.task);
+                size_t arena_cap = 4u * 1024u * 1024u;
+                void *arena =
+                    mmap(NULL, arena_cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (arena == MAP_FAILED) fail("cannot allocate cross-arch IR JIT arena");
+                char cross_err[256] = {0};
+                int status = cross_aarch64_elf_run_task(&self->main_thread.task, &self->space.memory, program.entry,
+                                                        program.sp, NULL, ir_x64_emit, arena, arena_cap, cross_err,
+                                                        sizeof(cross_err));
+                munmap(arena, arena_cap);
+                if (status == 125 && cross_err[0]) fprintf(stderr, "vmia: %s\n", cross_err);
+                _exit(status);
+            }
+        }
+#endif
         if (!error) error = kernel_program_prepare(&self->kernel_files, LINUX_GUEST_MACHINE, &prepared->program);
         if (error) {
             fprintf(stderr, "vmia: cannot run %s: %s\n", path, strerror(-error));

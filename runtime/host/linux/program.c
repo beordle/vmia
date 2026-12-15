@@ -73,7 +73,15 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
         interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interpreter_bias;
     }
 
-    int64_t vdso = install_vdso(space);
+    GuestMachine host_machine =
+#if defined(__aarch64__)
+        GUEST_AARCH64;
+#else
+        GUEST_X86_64;
+#endif
+    GuestMachine prog_machine = host_machine;
+    (void)elf_machine(exec->contents.data, exec->contents.size, &prog_machine);
+    int64_t vdso = (prog_machine == host_machine) ? install_vdso(space) : 0;
     if (vdso < 0) return (int)vdso;
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
