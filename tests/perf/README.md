@@ -510,9 +510,8 @@ result; a way whose checksum differs from native's fails the case. Everything is
 
 What it needs beyond the matrix: Node (`--wasm-node`, default `node`), and from PyPI, pinned by
 version and SHA-256 in `five-requirements.txt`, `wasmtime` (Wasmtime 51's C API, bundled in the
-wheel) and `zstandard` (the corpus's encoder, so that every machine decompresses the same frame);
-and an `nm` that reads WebAssembly objects (llvm-nm) for the wasm32 SDK. Without `wasmtime` that
-configuration is skipped, saying why.
+wheel) and `zstandard` (the corpus's encoder, so that every machine decompresses the same frame).
+Without `wasmtime` that configuration is skipped, saying why.
 
 ```sh
 python3 -m pip install --user --require-hashes --no-deps -r tests/perf/five-requirements.txt

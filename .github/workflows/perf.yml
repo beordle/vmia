@@ -116,7 +116,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - name: Machine, zig, Wasmtime, llvm-nm
+      - name: Machine, zig, Wasmtime
         run: |
           set -eu
           grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 'Model name' || :
@@ -126,10 +126,6 @@ jobs:
           echo "ZIG=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" >>"$GITHUB_ENV"
           set -- --user --require-hashes --no-deps -r tests/perf/five-requirements.txt
           python3 -m pip install "$@" || python3 -m pip install --break-system-packages "$@"
-          # The wasm32 SDK filters musl's objects with an nm that reads WebAssembly (GNU nm does not).
-          if ! command -v llvm-nm >/dev/null && ! command -v llvm-nm-18 >/dev/null; then
-            sudo apt-get install -y --no-install-recommends llvm
-          fi
       - name: bench.py run --matrix five
         run: |
           set -eu

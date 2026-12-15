@@ -211,8 +211,8 @@ wasm32 libc 和 WASI 上编过（VFS、锁、mmap 都要配置开关），就不
 键为 `native`、`vmia-elf`、`vmia-wasm32`、`wasmtime`、`vmia-x86-wasm`，没量到为 `null`。
 
 CI：`perf.yml` 的 `five` 作业，托管 `ubuntu-24.04` 与 `ubuntu-24.04-arm`，`--repeat 5`，产物
-`perf-round-five-*` 由 `publish` 一并发布。它额外安装 `five-requirements.txt`，没有 llvm-nm 时装 `llvm`
-（wasm32 SDK 过滤 musl 对象要一个能读 WebAssembly 目标文件的 nm；GNU nm 读不了，见下）。
+`perf-round-five-*` 由 `publish` 一并发布。它额外安装 `five-requirements.txt`（wasm32 SDK 过滤 musl 对象用
+`runtime/tools/wasm_objects.py`，不要 nm）。
 
 ### 8.3 本机结果
 
