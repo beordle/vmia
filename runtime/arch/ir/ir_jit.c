@@ -385,6 +385,7 @@ int ir_jit_step(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory
         exit->kind = 0;
         jit->fast.budget = 0;
         jit->fast.exit = exit;
+        jit->fast.values = jit->values;
         s->fn(state, mem, exit, jit->values, &jit->fast);
         jit->stats.jit_executed++;
         return 0;
@@ -428,6 +429,7 @@ int ir_jit_run(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory 
             exit->kind = 0;
             jit->fast.budget = allow;
             jit->fast.exit = exit;
+            jit->fast.values = jit->values;
             s->fn(state, mem, exit, jit->values, &jit->fast);
             uint64_t executed = 1u + (allow - jit->fast.budget);
             jit->stats.jit_executed += executed;

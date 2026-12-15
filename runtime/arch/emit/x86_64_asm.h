@@ -523,4 +523,49 @@ static inline void x64_cvtsi2fp(X64Buf *b, int int64, int fp64, unsigned xmm, un
     x64_modrm_reg(b, xmm, gpr);
 }
 
+static inline void x64_cvttfp2si(X64Buf *b, int int64, int fp64, unsigned gpr, unsigned xmm) {
+    x64_u8(b, fp64 ? 0xf2u : 0xf3u);
+    x64_rex(b, int64, gpr, 0, xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x2cu);
+    x64_modrm_reg(b, gpr, xmm);
+}
+
+// ---- 128-bit SSE2 Vector Operations ---------------------------------------------------------
+
+static inline void x64_movdqu_load_disp(X64Buf *b, unsigned xmm, unsigned base, int32_t disp) {
+    x64_u8(b, 0xf3u);
+    x64_rex(b, 0, xmm, 0, base, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x6fu);
+    x64_modrm_disp(b, xmm, base, disp);
+}
+
+static inline void x64_movdqu_store_disp(X64Buf *b, unsigned base, int32_t disp, unsigned xmm) {
+    x64_u8(b, 0xf3u);
+    x64_rex(b, 0, xmm, 0, base, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x7fu);
+    x64_modrm_disp(b, xmm, base, disp);
+}
+
+static inline void x64_sse_pbin(X64Buf *b, uint8_t op, unsigned dst_xmm, unsigned src_xmm) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, op);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+}
+
+static inline void x64_pshufd(X64Buf *b, unsigned dst_xmm, unsigned src_xmm, uint8_t imm8) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, dst_xmm, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0x70u);
+    x64_modrm_reg(b, dst_xmm, src_xmm);
+    x64_u8(b, imm8);
+}
+
+static inline void x64_pmovmskb(X64Buf *b, unsigned dst_gpr, unsigned src_xmm) {
+    x64_u8(b, 0x66u);
+    x64_rex(b, 0, dst_gpr, 0, src_xmm, 0);
+    x64_u8(b, 0x0fu); x64_u8(b, 0xd7u);
+    x64_modrm_reg(b, dst_gpr, src_xmm);
+}
+
 #endif

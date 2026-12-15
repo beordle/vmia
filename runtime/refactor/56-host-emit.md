@@ -51,10 +51,12 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
 
 - `runtime/arch/ir/ir_jit.{h,c}` 与 `runtime/arch/ir/ir_jit_fast.h`：
   - 统一跨架构块级 JIT 缓存（2-way set-associative，自动 Arena 满冲刷、`map_gen` + 代码字节比对 SMC 自修改代码失效、未支持块透明回退 `ir_interp`）。
-  - **三大对称 JIT 基本功**（在 `emit_aarch64.c` 的 `ir_a64_emit_jit` 与 `emit_x86_64.c` 的 `ir_x64_emit_jit` 中双端对称落地）：
+  - **三大对称 JIT 基本功 + 算力与信息论下沉**（在 `emit_aarch64.c` 的 `ir_a64_emit_jit` 与 `emit_x86_64.c` 的 `ir_x64_emit_jit` 中双端对称落地）：
     1. **块内线性扫描 SSA 寄存器分配**：`IR_CONST` 零内存开销按需重物化、活跃区间无 C 调用的值优先分配 caller-saved 寄存器池、跨 C 调用的值分配 callee-saved 寄存器池、`IR_V128` `IR_GET`/`IR_PUT` 与 `IR_TERM_*`/`IR_EXIT_IF` 全内联发射（消除每块末尾 C 终结符回调）。
-    2. **256 项 4 KiB 页内联软件 TLB**（`IrJitFastCtx.tlb`）：读写分离 tag/delta 直接寻址；跨页、权限检查与 CoW 分裂统一走慢路径并在 `paged` / `*cow_split` 或 `map_gen` 变更时自动冲刷，与 `core/mm` 完全同步。
+    2. **256 项 4 KiB 页内联软件 TLB**（`IrJitFastCtx.tlb`，覆盖标量 `1/2/4/8B` 与向量 `16B` `IR_V128` 含 `IR_MEM_ALIGNED` 对齐校验）：读写分离 tag/delta 直接寻址；跨页、权限检查与 CoW 分裂统一走慢路径并在 `paged` / `*cow_split` 或 `map_gen` 变更时自动冲刷，与 `core/mm` 完全同步。
     3. **1024 项 `RX & !W` 直接块链接（Direct Block Chaining）**（`IrJitFastCtx.chain`）：双后端统一将外层序言填充至固定偏移 `IR_JIT_BODY_OFFSET = 64` 字节；仅对只读可执行（`!writable`）且受 `map_gen` 保护的代码块发布内层入口 `fn + 64`，命中时在预算窗口内直接 `BR`/`JMP` 到下一块内层主体，完全跳过外层栈帧序言/尾声与 C 调度循环。
+    4. **`IR_OP_COLD` 零信息熵热路径消除与冷异常精确恢复**（`ir_jit_recover_cold`）：超块内被后继指令覆盖的中间标志位（`CF/PF/AF/ZF/SF/OF`、`NZCV`）与寄存器计算在正常直通路径上零指令发射、不阻塞寄存器分配；仅在块中途触发访存缺页故障或陷阱早退时于慢路径按需精确重算恢复。
+    5. **全量标量浮点 `IR_F*`、高频 `IR_V128` 向量与剩余整数算子双端直发**：`IR_FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`/`FEQ`/`FLT`/`FLE`/`FTOSI`/`SITOF`/`FCVT`（含无分支规范化正静默 NaN 与 `FTOSI` 溢出饱和）、`IR_V128` 位运算/`ZEXT`/`TRUNC`/`SELECT`/`EQ`/`NE`/`VBSHL`/`VBSHR`/`VSPLAT`/`VSHUF32`/`VMOVMSK8`/`VADD`/`VSUB`/`VCMPEQ`/`VUNPCK*`/`VSHLI`/`VSHRI`/`VSARI` 以及 `PARITY8`/`POPCNT`/x86-64 `CLZ`/`CTZ`/`UDIV`..`SREM` 全部下沉为宿主原生机器码，消除块内 C helper 调用悬崖。
 - **B2（Linux x86-64 直跑 AArch64 ELF）**：`runtime/worker/cross_aarch64_elf.{h,c}` + `worker/linux_x86_64.c`，自动识别 `EM_AARCH64` ELF 并接入 `aarch64/lift.c -> ir_jit -> ir_x64_emit_jit` 与 `linux_aarch64_syscall`。
 - **B4（macOS Apple Silicon 免 Rosetta 2 直跑 x86-64 ELF）**：`runtime/worker/cross_x86_64_elf.{h,c}` + `worker/darwin_aarch64.c` + `host/darwin/launch.c` + `cli/command.c`，通过 `vmia run --engine ir-jit` 在 16 KiB Apple Silicon 宿主上启用 4 KiB 子页地址空间（`darwin_space_init_subpages`）与 `MAP_JIT` W^X 执行 `x86_64/lift.c -> ir_jit -> ir_a64_emit_jit`，可与同机 Rosetta 2（`vmia` `x86_64` 切片）同台对比。
 

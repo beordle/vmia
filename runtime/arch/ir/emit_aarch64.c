@@ -95,8 +95,9 @@ static uint64_t host_atomic_rmw(void *p, unsigned size, IrOpcode op, IrRmw rmw_o
 #undef A64_ATOMIC_CASE
 }
 
-static void fill_fault(const IrBlock *b, const IrOp *op, void *state, int fault, uint64_t addr, int write,
-                       IrExit *exit) {
+static void fill_fault(const IrBlock *b, const IrOp *op, void *state, uint64_t *values,
+                       int fault, uint64_t addr, int write, IrExit *exit) {
+    uint32_t op_idx = (uint32_t)(op - b->ops);
     uint64_t pc = b->insn_pc[op->insn];
     memset(exit, 0, sizeof(*exit));
     exit->kind = IR_EXIT_FAULT;
@@ -106,10 +107,11 @@ static void fill_fault(const IrBlock *b, const IrOp *op, void *state, int fault,
     exit->insn = op->insn;
     exit->pc = pc;
     exit->info = addr;
+    ir_jit_recover_cold(b, values, state, op_idx);
     set_state_pc(b, state, pc);
 }
 
-static void ir_a64_helper_exit_trap(const IrBlock *b, uint32_t op_idx, void *state, IrExit *exit) {
+static void ir_a64_helper_exit_trap(const IrBlock *b, uint32_t op_idx, void *state, IrExit *exit, uint64_t *values) {
     const IrOp *op = &b->ops[op_idx];
     uint64_t pc = b->insn_pc[op->insn];
     memset(exit, 0, sizeof(*exit));
@@ -118,6 +120,7 @@ static void ir_a64_helper_exit_trap(const IrBlock *b, uint32_t op_idx, void *sta
     exit->insn = op->insn;
     exit->pc = pc;
     exit->info = op->imm;
+    ir_jit_recover_cold(b, values, state, op_idx);
     set_state_pc(b, state, pc);
 }
 
@@ -128,7 +131,7 @@ static uint64_t ir_a64_tlb_load_miss(const IrBlock *b, void *state, const IrMemo
     uint32_t size = op_and_size >> 24;
     int fault = 0;
     uint64_t val = ir_jit_tlb_load_slow(mem, fast, addr, size, &fault);
-    if (fault != 0) fill_fault(b, &b->ops[op_idx], state, fault, addr, 0, fast->exit);
+    if (fault != 0) fill_fault(b, &b->ops[op_idx], state, fast->values, fault, addr, 0, fast->exit);
     return val;
 }
 
@@ -139,7 +142,33 @@ static int ir_a64_tlb_store_miss(const IrBlock *b, void *state, const IrMemory *
     uint32_t size = info >> 24;
     int fault = ir_jit_tlb_store_slow(mem, fast, addr, val, size);
     if (fault != 0) {
-        fill_fault(b, &b->ops[op_idx], state, fault, addr, 1, fast->exit);
+        fill_fault(b, &b->ops[op_idx], state, fast->values, fault, addr, 1, fast->exit);
+        return 1;
+    }
+    return 0;
+}
+
+static int ir_a64_tlb_v128_load_miss(const IrBlock *b, void *state, const IrMemory *mem,
+                                     IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
+    const IrOp *op = &b->ops[op_idx];
+    int fault = 0;
+    IrV128 v = ir_jit_tlb_load_v128_slow(mem, fast, addr, op->aux, &fault);
+    if (fault != 0) {
+        fill_fault(b, op, state, fast->values, fault, addr, 0, fast->exit);
+        return 1;
+    }
+    fast->values[2u * op_idx] = v.lo;
+    fast->values[2u * op_idx + 1u] = v.hi;
+    return 0;
+}
+
+static int ir_a64_tlb_v128_store_miss(const IrBlock *b, void *state, const IrMemory *mem,
+                                      IrJitFastCtx *fast, uint64_t addr, uint32_t op_idx) {
+    const IrOp *op = &b->ops[op_idx];
+    IrV128 v = {fast->values[2u * op->b], fast->values[2u * op->b + 1u]};
+    int fault = ir_jit_tlb_store_v128_slow(mem, fast, addr, v, op->aux);
+    if (fault != 0) {
+        fill_fault(b, op, state, fast->values, fault, addr, 1, fast->exit);
         return 1;
     }
     return 0;
@@ -274,7 +303,7 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
                     ? IR_FAULT_GENERAL
                     : mem_read_slow(mem, a, buf, bytes);
         if (f) {
-            fill_fault(b, op, state, f, a, 0, exit);
+            fill_fault(b, op, state, values, f, a, 0, exit);
             return 1;
         }
         if (ty == IR_V128) {
@@ -293,7 +322,7 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
                     ? IR_FAULT_GENERAL
                     : mem_write_slow(mem, a, buf, bytes);
         if (f) {
-            fill_fault(b, op, state, f, a, 1, exit);
+            fill_fault(b, op, state, values, f, a, 1, exit);
             return 1;
         }
         return 0;
@@ -303,7 +332,7 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
         uint32_t bytes = ir_state_span_bytes(op->imm);
         int f = mem_read_slow(mem, a, (unsigned char *)state + off, bytes);
         if (f) {
-            fill_fault(b, op, state, f, a, 0, exit);
+            fill_fault(b, op, state, values, f, a, 0, exit);
             return 1;
         }
         return 0;
@@ -314,7 +343,7 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
         uint32_t bytes = ir_state_span_bytes(op->imm);
         int f = mem_write_slow(mem, a, (const unsigned char *)state + off, bytes);
         if (f) {
-            fill_fault(b, op, state, f, a, 1, exit);
+            fill_fault(b, op, state, values, f, a, 1, exit);
             return 1;
         }
         return 0;
@@ -323,7 +352,7 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
     case IR_CMPXCHG: {
         unsigned bytes = ir_type_bytes(ty);
         if ((op->aux & IR_MEM_ALIGNED) && bytes > 1 && (a & (bytes - 1u)) != 0) {
-            fill_fault(b, op, state, IR_FAULT_GENERAL, a, 1, exit);
+            fill_fault(b, op, state, values, IR_FAULT_GENERAL, a, 1, exit);
             return 1;
         }
         void *direct = mem_direct_ptr(mem, a, bytes, 1);
@@ -340,7 +369,7 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
         unsigned char buf[8] = {0};
         int f = mem_read_slow(mem, a, buf, bytes);
         if (f) {
-            fill_fault(b, op, state, f, a, 0, exit);
+            fill_fault(b, op, state, values, f, a, 0, exit);
             return 1;
         }
         uint64_t old = ir_load_le(buf, bytes);
@@ -360,7 +389,7 @@ static int ir_a64_helper_op(const IrBlock *b, uint32_t op_idx, void *state, cons
         ir_store_le(buf, nw, bytes);
         f = mem_write_slow(mem, a, buf, bytes);
         if (f) {
-            fill_fault(b, op, state, f, a, 1, exit);
+            fill_fault(b, op, state, values, f, a, 1, exit);
             return 1;
         }
         r = old & ir_mask(ty);
@@ -480,23 +509,33 @@ static int a64_op_uses_val_helper(const IrOp *op, int with_fast) {
     case IR_PUT:
     case IR_NEG:
     case IR_SHL: case IR_SHR: case IR_SAR: case IR_ROL: case IR_ROR:
-    case IR_CLZ: case IR_CTZ: case IR_BSWAP:
+    case IR_CLZ: case IR_CTZ: case IR_BSWAP: case IR_PARITY8: case IR_POPCNT:
     case IR_UMULH: case IR_SMULH:
     case IR_UDIV: case IR_UREM: case IR_SDIV: case IR_SREM:
-    case IR_SEXT:
+    case IR_SEXT: case IR_ZEXT: case IR_TRUNC:
+    case IR_AND: case IR_OR: case IR_XOR: case IR_ANDN: case IR_NOT:
+    case IR_EQ: case IR_NE:
+    case IR_SELECT:
+    case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV: case IR_FSQRT:
+    case IR_FEQ: case IR_FLT: case IR_FLE:
+    case IR_FTOSI: case IR_SITOF: case IR_FCVT:
+    case IR_VBSHL: case IR_VBSHR: case IR_VSPLAT: case IR_VSHUF32: case IR_VMOVMSK8:
+    case IR_VSHLI: case IR_VSHRI: case IR_VSARI:
+    case IR_VADD: case IR_VSUB: case IR_VCMPEQ: case IR_VUNPCKL: case IR_VUNPCKH:
     case IR_CALL: case IR_CALL_IF: case IR_EXIT_IF:
         return 0;
     case IR_ADD: case IR_SUB: case IR_MUL:
-    case IR_AND: case IR_OR: case IR_XOR: case IR_ANDN:
-    case IR_NOT: case IR_SELECT: case IR_ZEXT:
         return ty == IR_V128;
-    case IR_EQ: case IR_NE: case IR_LTU: case IR_LEU: case IR_LTS: case IR_LES:
-    case IR_TRUNC:
+    case IR_VMUL: case IR_VMINU: case IR_VMAXU:
+        return op->aux > 2;
+    case IR_LTU: case IR_LEU: case IR_LTS: case IR_LES:
         return sty == IR_V128;
     case IR_LOAD:
-        return ty == IR_V128 || (op->aux & IR_MEM_ALIGNED) != 0 || !with_fast;
+        if (!with_fast) return 1;
+        return ty != IR_V128 && (op->aux & IR_MEM_ALIGNED) != 0;
     case IR_STORE:
-        return sty == IR_V128 || (op->aux & IR_MEM_ALIGNED) != 0 || !with_fast;
+        if (!with_fast) return 1;
+        return sty != IR_V128 && (op->aux & IR_MEM_ALIGNED) != 0;
     default:
         return 1;
     }
@@ -504,6 +543,7 @@ static int a64_op_uses_val_helper(const IrOp *op, int with_fast) {
 
 // Returns 1 iff op may execute a BLR on a path that continues to subsequent ops in the block.
 static int a64_op_may_call_c(const IrOp *op, int with_fast) {
+    if (op->flags & IR_OP_COLD) return 0;
     if (a64_op_uses_val_helper(op, with_fast)) return 1;
     return op->op == IR_LOAD || op->op == IR_STORE || op->op == IR_CALL || op->op == IR_CALL_IF;
 }
@@ -542,14 +582,26 @@ static int a64_ra_init(A64RegAlloc *ra, const IrBlock *block, int with_fast) {
 
     for (uint32_t i = 0; i < n; ++i) {
         const IrOp *op = &block->ops[i];
-        int uses_h = a64_op_uses_val_helper(op, with_fast);
-        int v128_put = (op->op == IR_PUT && (IrType)op->sty == IR_V128);
         IrValue args[3] = {op->a, op->b, op->c};
+        if (op->flags & IR_OP_COLD) {
+            // Cold ops are skipped on the hot path; if a cold op reads a hot non-const scalar
+            // value `u`, spill `u` to values[] so `ir_jit_recover_cold()` can reconstruct state on fault/trap.
+            for (int k = 0; k < 3; ++k) {
+                IrValue u = args[k];
+                if (u < n && !(block->ops[u].flags & IR_OP_COLD) &&
+                    block->ops[u].op != IR_CONST && (IrType)block->ops[u].ty != IR_V128) {
+                    ra->need_mem[u] = 1;
+                }
+            }
+            call_pfx[i + 1u] = call_pfx[i];
+            continue;
+        }
+        int uses_h = a64_op_uses_val_helper(op, with_fast);
         for (int k = 0; k < 3; ++k) {
             IrValue u = args[k];
             if (u < n) {
                 if (i > ra->last_use[u]) ra->last_use[u] = i;
-                if (uses_h || (v128_put && k == 0)) ra->need_mem[u] = 1;
+                if (uses_h && (IrType)block->ops[u].ty != IR_V128) ra->need_mem[u] = 1;
             }
         }
         call_pfx[i + 1u] = call_pfx[i] + (uint32_t)a64_op_may_call_c(op, with_fast);
@@ -561,11 +613,12 @@ static int a64_ra_init(A64RegAlloc *ra, const IrBlock *block, int with_fast) {
         ra->last_use[block->term.target] = n;
     }
 
-    // Linear-scan forward pass.
+    // Linear-scan forward pass (skipping IR_OP_COLD operations).
     for (uint32_t i = 0; i < n; ++i) {
         const IrOp *op = &block->ops[i];
+        if (op->flags & IR_OP_COLD) continue;
         IrType ty = (IrType)op->ty;
-        // Allocate register for scalar runtime values with at least one consumer.
+        // Allocate register for hot scalar runtime values with at least one hot consumer.
         if (ty != IR_VOID && ty != IR_V128 && op->op != IR_CONST &&
             !a64_op_uses_val_helper(op, with_fast) && ra->last_use[i] > i) {
             uint32_t lu = ra->last_use[i];
@@ -811,6 +864,64 @@ static void emit_a64_jump_or_chain(EmitState *st, const IrBlock *block, int with
     a64_str_uimm(b, 3, A64_ZR, R_EXIT, (uint32_t)offsetof(IrExit, info));
 }
 
+static void emit_a64_load_v128_gprs(A64Buf *b, unsigned rlo, unsigned rhi, IrValue v) {
+    uint64_t off = (uint64_t)v * 16u;
+    if (off <= 504u) {
+        a64_ldp(b, rlo, rhi, R_VALS, (int32_t)off);
+    } else if (off <= 0xfffu * 8u - 8u) {
+        a64_ldr_uimm(b, 3, rlo, R_VALS, (uint32_t)off);
+        a64_ldr_uimm(b, 3, rhi, R_VALS, (uint32_t)(off + 8u));
+    } else {
+        a64_mov_imm64(b, 16, off);
+        a64_ldr_reg(b, 3, rlo, R_VALS, 16);
+        a64_add_imm(b, 1, 16, 16, 8, 0);
+        a64_ldr_reg(b, 3, rhi, R_VALS, 16);
+    }
+}
+
+static void emit_a64_store_v128_gprs(A64Buf *b, unsigned rlo, unsigned rhi, IrValue v) {
+    uint64_t off = (uint64_t)v * 16u;
+    if (off <= 504u) {
+        a64_stp(b, rlo, rhi, R_VALS, (int32_t)off);
+    } else if (off <= 0xfffu * 8u - 8u) {
+        a64_str_uimm(b, 3, rlo, R_VALS, (uint32_t)off);
+        a64_str_uimm(b, 3, rhi, R_VALS, (uint32_t)(off + 8u));
+    } else {
+        a64_mov_imm64(b, 16, off);
+        a64_str_reg(b, 3, rlo, R_VALS, 16);
+        a64_add_imm(b, 1, 16, 16, 8, 0);
+        a64_str_reg(b, 3, rhi, R_VALS, 16);
+    }
+}
+
+static void emit_a64_load_v128_q(A64Buf *b, unsigned vt, IrValue v) {
+    uint64_t off = (uint64_t)v * 16u;
+    if ((off >> 4) <= 0xfffu) {
+        a64_ldr_q_uimm(b, vt, R_VALS, (uint32_t)off);
+    } else {
+        a64_mov_imm64(b, 16, off);
+        a64_ldr_q_reg(b, vt, R_VALS, 16);
+    }
+}
+
+static void emit_a64_store_v128_q(A64Buf *b, unsigned vt, IrValue v) {
+    uint64_t off = (uint64_t)v * 16u;
+    if ((off >> 4) <= 0xfffu) {
+        a64_str_q_uimm(b, vt, R_VALS, (uint32_t)off);
+    } else {
+        a64_mov_imm64(b, 16, off);
+        a64_str_q_reg(b, vt, R_VALS, 16);
+    }
+}
+
+static void emit_a64_fp_nan_canon(A64Buf *b, int is64, unsigned dst_gpr, unsigned fp_reg) {
+    a64_fcmp(b, is64, fp_reg, fp_reg);
+    a64_fmov_to_gpr(b, is64, dst_gpr, fp_reg);
+    if (is64) a64_mov_imm64(b, 10, IR_F64_NAN);
+    else a64_mov_imm32(b, 10, (uint32_t)IR_F32_NAN);
+    a64_csel(b, is64, dst_gpr, 10, dst_gpr, A64_VS);
+}
+
 static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_words, size_t *out_words, int with_fast) {
     if (!block || !out || !out_words) return -1;
 
@@ -854,6 +965,7 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
     // ---- Inner body entry (offset IR_JIT_BODY_OFFSET in with_fast mode) ----
     for (uint32_t i = 0; i < block->nops; ++i) {
         const IrOp *op = &block->ops[i];
+        if (op->flags & IR_OP_COLD) continue;
         IrType ty = (IrType)op->ty;
         IrType sty = (IrType)op->sty;
         int is64 = (ty == IR_I64);
@@ -873,16 +985,7 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
             if (ty == IR_V128) {
                 emit_state_load(b, IR_I64, 9, op->imm);
                 emit_state_load(b, IR_I64, 10, op->imm + 8u);
-                uint64_t dst_off = (uint64_t)i * 16u;
-                if (dst_off <= 0xfffu * 8u - 8u) {
-                    a64_str_uimm(b, 3, 9, R_VALS, (uint32_t)dst_off);
-                    a64_str_uimm(b, 3, 10, R_VALS, (uint32_t)(dst_off + 8u));
-                } else {
-                    a64_mov_imm64(b, 16, dst_off);
-                    a64_str_reg(b, 3, 9, R_VALS, 16);
-                    a64_add_imm(b, 1, 16, 16, 8, 0);
-                    a64_str_reg(b, 3, 10, R_VALS, 16);
-                }
+                emit_a64_store_v128_gprs(b, 9, 10, i);
             } else {
                 unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : 9u;
                 emit_state_load(b, ty, dst, op->imm);
@@ -892,16 +995,7 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
 
         case IR_PUT:
             if (sty == IR_V128) {
-                uint64_t src_off = (uint64_t)op->a * 16u;
-                if (src_off <= 0xfffu * 8u - 8u) {
-                    a64_ldr_uimm(b, 3, 9, R_VALS, (uint32_t)src_off);
-                    a64_ldr_uimm(b, 3, 10, R_VALS, (uint32_t)(src_off + 8u));
-                } else {
-                    a64_mov_imm64(b, 16, src_off);
-                    a64_ldr_reg(b, 3, 9, R_VALS, 16);
-                    a64_add_imm(b, 1, 16, 16, 8, 0);
-                    a64_ldr_reg(b, 3, 10, R_VALS, 16);
-                }
+                emit_a64_load_v128_gprs(b, 9, 10, op->a);
                 emit_state_store(b, IR_I64, 9, op->imm);
                 emit_state_store(b, IR_I64, 10, op->imm + 8u);
             } else {
@@ -919,7 +1013,26 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
         case IR_XOR:
         case IR_ANDN:
             if (ty == IR_V128) {
-                emit_call_op_helper(&st, block, i, 0);
+                if (op->op == IR_AND || op->op == IR_OR || op->op == IR_XOR || op->op == IR_ANDN) {
+                    emit_a64_load_v128_gprs(b, 9, 10, op->a);
+                    emit_a64_load_v128_gprs(b, 11, 12, op->b);
+                    if (op->op == IR_AND) {
+                        a64_and_reg(b, 1, 9, 9, 11);
+                        a64_and_reg(b, 1, 10, 10, 12);
+                    } else if (op->op == IR_OR) {
+                        a64_orr_reg(b, 1, 9, 9, 11);
+                        a64_orr_reg(b, 1, 10, 10, 12);
+                    } else if (op->op == IR_XOR) {
+                        a64_eor_reg(b, 1, 9, 9, 11);
+                        a64_eor_reg(b, 1, 10, 10, 12);
+                    } else {
+                        a64_bic_reg(b, 1, 9, 11, 9);
+                        a64_bic_reg(b, 1, 10, 12, 10);
+                    }
+                    emit_a64_store_v128_gprs(b, 9, 10, i);
+                } else {
+                    emit_call_op_helper(&st, block, i, 0);
+                }
                 break;
             }
             emit_load_val(b, 9, op->a);
@@ -940,7 +1053,10 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
 
         case IR_NOT:
             if (ty == IR_V128) {
-                emit_call_op_helper(&st, block, i, 0);
+                emit_a64_load_v128_gprs(b, 9, 10, op->a);
+                a64_mvn_reg(b, 1, 9, 9);
+                a64_mvn_reg(b, 1, 10, 10);
+                emit_a64_store_v128_gprs(b, 9, 10, i);
                 break;
             }
             emit_load_val(b, 9, op->a);
@@ -1053,6 +1169,27 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
             emit_store_val(b, 9, i);
             break;
 
+        case IR_PARITY8:
+            emit_load_val(b, 9, op->a);
+            a64_lsr_imm(b, 0, 10, 9, 4);
+            a64_eor_reg(b, 0, 9, 9, 10);
+            a64_ubfm(b, 0, 9, 9, 0, 3); // (a ^ (a >> 4)) & 0xf
+            a64_mov_imm32(b, 10, 0x9669u);
+            a64_lsrv(b, 0, 9, 10, 9);
+            a64_ubfm(b, 0, 9, 9, 0, 0);
+            emit_store_val(b, 9, i);
+            break;
+
+        case IR_POPCNT:
+            emit_load_val(b, 9, op->a);
+            emit_mask_int(b, ty, 9);
+            a64_fmov_to_fp(b, 1, 0, 9);
+            a64_cnt_8b(b, 0, 0);
+            a64_addv_8b(b, 0, 0);
+            a64_fmov_to_gpr(b, 0, 9, 0);
+            emit_store_val(b, 9, i);
+            break;
+
         case IR_UMULH:
             emit_load_val(b, 9, op->a);
             emit_load_val(b, 10, op->b);
@@ -1124,7 +1261,18 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
         case IR_LTS:
         case IR_LES: {
             if (sty == IR_V128) {
-                emit_call_op_helper(&st, block, i, 0);
+                if (op->op == IR_EQ || op->op == IR_NE) {
+                    emit_a64_load_v128_gprs(b, 9, 10, op->a);
+                    emit_a64_load_v128_gprs(b, 11, 12, op->b);
+                    a64_eor_reg(b, 1, 9, 9, 11);
+                    a64_eor_reg(b, 1, 10, 10, 12);
+                    a64_orr_reg(b, 1, 9, 9, 10);
+                    a64_cmp_imm(b, 1, 9, 0);
+                    a64_cset(b, 0, 9, op->op == IR_EQ ? A64_EQ : A64_NE);
+                    emit_store_val(b, 9, i);
+                } else {
+                    emit_call_op_helper(&st, block, i, 0);
+                }
                 break;
             }
             emit_load_val(b, 9, op->a);
@@ -1149,7 +1297,13 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
 
         case IR_SELECT:
             if (ty == IR_V128) {
-                emit_call_op_helper(&st, block, i, 0);
+                emit_load_val(b, 13, op->a);
+                emit_a64_load_v128_gprs(b, 9, 10, op->b);
+                emit_a64_load_v128_gprs(b, 11, 12, op->c);
+                a64_cmp_imm(b, 1, 13, 0);
+                a64_csel(b, 1, 9, 9, 11, A64_NE);
+                a64_csel(b, 1, 10, 10, 12, A64_NE);
+                emit_a64_store_v128_gprs(b, 9, 10, i);
                 break;
             }
             emit_load_val(b, 9, op->a);
@@ -1162,9 +1316,10 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
 
         case IR_ZEXT:
             if (ty == IR_V128) {
-                emit_call_op_helper(&st, block, i, 0);
+                emit_load_val(b, 9, op->a);
+                emit_mask_int(b, sty, 9);
+                emit_a64_store_v128_gprs(b, 9, A64_ZR, i);
             } else {
-                // Values are already zero-extended to their width.
                 emit_load_val(b, 9, op->a);
                 emit_mask_int(b, sty, 9);
                 emit_store_val(b, 9, i);
@@ -1180,7 +1335,16 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
 
         case IR_TRUNC:
             if (sty == IR_V128) {
-                emit_call_op_helper(&st, block, i, 0);
+                unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : 9u;
+                uint64_t off = (uint64_t)op->a * 16u;
+                if (off <= 0xfffu * 8u) {
+                    a64_ldr_uimm(b, 3, dst, R_VALS, (uint32_t)off);
+                } else {
+                    a64_mov_imm64(b, 16, off);
+                    a64_ldr_reg(b, 3, dst, R_VALS, 16);
+                }
+                emit_mask_int(b, ty, dst);
+                emit_store_val(b, dst, i);
             } else {
                 emit_load_val(b, 9, op->a);
                 emit_mask_int(b, ty, 9);
@@ -1188,8 +1352,270 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
             }
             break;
 
+        case IR_FADD:
+        case IR_FSUB:
+        case IR_FMUL:
+        case IR_FDIV: {
+            unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : 9u;
+            emit_load_val(b, 9, op->a);
+            emit_load_val(b, 10, op->b);
+            a64_fmov_to_fp(b, is64, 0, 9);
+            a64_fmov_to_fp(b, is64, 1, 10);
+            if (op->op == IR_FADD) a64_fadd(b, is64, 0, 0, 1);
+            else if (op->op == IR_FSUB) a64_fsub(b, is64, 0, 0, 1);
+            else if (op->op == IR_FMUL) a64_fmul(b, is64, 0, 0, 1);
+            else a64_fdiv(b, is64, 0, 0, 1);
+            emit_a64_fp_nan_canon(b, is64, dst, 0);
+            emit_store_val(b, dst, i);
+            break;
+        }
+
+        case IR_FSQRT: {
+            unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : 9u;
+            emit_load_val(b, 9, op->a);
+            a64_fmov_to_fp(b, is64, 0, 9);
+            a64_fsqrt(b, is64, 0, 0);
+            emit_a64_fp_nan_canon(b, is64, dst, 0);
+            emit_store_val(b, dst, i);
+            break;
+        }
+
+        case IR_FEQ:
+        case IR_FLT:
+        case IR_FLE: {
+            int fp64 = (sty == IR_I64);
+            unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : 9u;
+            emit_load_val(b, 9, op->a);
+            emit_load_val(b, 10, op->b);
+            a64_fmov_to_fp(b, fp64, 0, 9);
+            a64_fmov_to_fp(b, fp64, 1, 10);
+            a64_fcmp(b, fp64, 0, 1);
+            // ARMv8 FCMP NZCV: EQ -> Z==1 (A64_EQ), LT -> C==0 (A64_LO), LE -> C==0||Z==1 (A64_LS); all 0 on NaN.
+            A64Cond fc = op->op == IR_FEQ ? A64_EQ : op->op == IR_FLT ? A64_LO : A64_LS;
+            a64_cset(b, 0, dst, fc);
+            emit_store_val(b, dst, i);
+            break;
+        }
+
+        case IR_FTOSI: {
+            int fp64 = (sty == IR_I64);
+            unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : 9u;
+            emit_load_val(b, 9, op->a);
+            a64_fmov_to_fp(b, fp64, 0, 9);
+            // ARMv8 FCVTZS natively maps NaN -> 0 and saturates overflows to INT_MIN/INT_MAX.
+            a64_fcvtzs(b, is64, fp64, dst, 0);
+            emit_store_val(b, dst, i);
+            break;
+        }
+
+        case IR_SITOF: {
+            int int64 = (sty == IR_I64);
+            unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : 9u;
+            emit_load_val(b, 9, op->a);
+            if (sty == IR_I8) a64_sxtb(b, 0, 9, 9);
+            else if (sty == IR_I16) a64_sxth(b, 0, 9, 9);
+            a64_scvtf(b, int64, is64, 0, 9);
+            a64_fmov_to_gpr(b, is64, dst, 0);
+            emit_store_val(b, dst, i);
+            break;
+        }
+
+        case IR_FCVT: {
+            unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : 9u;
+            emit_load_val(b, 9, op->a);
+            if (is64) { // f32 -> f64
+                a64_fmov_to_fp(b, 0, 0, 9);
+                a64_fcvt_s_to_d(b, 0, 0);
+            } else { // f64 -> f32
+                a64_fmov_to_fp(b, 1, 0, 9);
+                a64_fcvt_d_to_s(b, 0, 0);
+            }
+            emit_a64_fp_nan_canon(b, is64, dst, 0);
+            emit_store_val(b, dst, i);
+            break;
+        }
+
+        case IR_VBSHL:
+        case IR_VBSHR: {
+            uint64_t n = op->imm;
+            if (n >= 16u) {
+                emit_a64_store_v128_gprs(b, A64_ZR, A64_ZR, i);
+            } else if (n == 0u) {
+                emit_a64_load_v128_gprs(b, 9, 10, op->a);
+                emit_a64_store_v128_gprs(b, 9, 10, i);
+            } else if (op->op == IR_VBSHL) {
+                emit_a64_load_v128_gprs(b, 9, 10, op->a);
+                if (n == 8u) {
+                    emit_a64_store_v128_gprs(b, A64_ZR, 9, i);
+                } else if (n > 8u) {
+                    a64_lsl_imm(b, 1, 10, 9, (unsigned)((n - 8u) * 8u));
+                    emit_a64_store_v128_gprs(b, A64_ZR, 10, i);
+                } else {
+                    unsigned s = (unsigned)(n * 8u);
+                    a64_lsl_imm(b, 1, 11, 10, s);
+                    a64_lsr_imm(b, 1, 12, 9, 64u - s);
+                    a64_orr_reg(b, 1, 10, 11, 12);
+                    a64_lsl_imm(b, 1, 9, 9, s);
+                    emit_a64_store_v128_gprs(b, 9, 10, i);
+                }
+            } else { // IR_VBSHR
+                emit_a64_load_v128_gprs(b, 9, 10, op->a);
+                if (n == 8u) {
+                    emit_a64_store_v128_gprs(b, 10, A64_ZR, i);
+                } else if (n > 8u) {
+                    a64_lsr_imm(b, 1, 9, 10, (unsigned)((n - 8u) * 8u));
+                    emit_a64_store_v128_gprs(b, 9, A64_ZR, i);
+                } else {
+                    unsigned s = (unsigned)(n * 8u);
+                    a64_lsr_imm(b, 1, 11, 9, s);
+                    a64_lsl_imm(b, 1, 12, 10, 64u - s);
+                    a64_orr_reg(b, 1, 9, 11, 12);
+                    a64_lsr_imm(b, 1, 10, 10, s);
+                    emit_a64_store_v128_gprs(b, 9, 10, i);
+                }
+            }
+            break;
+        }
+
+        case IR_VSPLAT: {
+            emit_load_val(b, 9, op->a);
+            unsigned llog2 = op->aux & 3u;
+            if (llog2 == 0) {
+                a64_uxtb(b, 9, 9);
+                a64_mov_imm64(b, 10, UINT64_C(0x0101010101010101));
+                a64_mul(b, 1, 9, 9, 10);
+            } else if (llog2 == 1) {
+                a64_uxth(b, 9, 9);
+                a64_mov_imm64(b, 10, UINT64_C(0x0001000100010001));
+                a64_mul(b, 1, 9, 9, 10);
+            } else if (llog2 == 2) {
+                a64_uxtw(b, 9, 9);
+                a64_lsl_imm(b, 1, 10, 9, 32);
+                a64_orr_reg(b, 1, 9, 9, 10);
+            }
+            emit_a64_store_v128_gprs(b, 9, 9, i);
+            break;
+        }
+
+        case IR_VSHUF32: {
+            emit_a64_load_v128_gprs(b, 9, 10, op->a);
+            // Extract 4 32-bit lanes into x9(L0), x11(L1), x10(L2), x12(L3)
+            a64_lsr_imm(b, 1, 11, 9, 32);
+            a64_uxtw(b, 9, 9);
+            a64_lsr_imm(b, 1, 12, 10, 32);
+            a64_uxtw(b, 10, 10);
+            const unsigned src_regs[4] = {9, 11, 10, 12};
+            unsigned l0 = src_regs[(op->imm >> 0) & 3u];
+            unsigned l1 = src_regs[(op->imm >> 2) & 3u];
+            unsigned l2 = src_regs[(op->imm >> 4) & 3u];
+            unsigned l3 = src_regs[(op->imm >> 6) & 3u];
+            a64_lsl_imm(b, 1, 13, l1, 32);
+            a64_orr_reg(b, 1, 13, l0, 13);
+            a64_lsl_imm(b, 1, 16, l3, 32);
+            a64_orr_reg(b, 1, 16, l2, 16);
+            emit_a64_store_v128_gprs(b, 13, 16, i);
+            break;
+        }
+
+        case IR_VMOVMSK8: {
+            unsigned dst = st.ra.reg_of[i] >= 0 ? (unsigned)st.ra.reg_of[i] : 9u;
+            emit_a64_load_v128_gprs(b, 9, 10, op->a);
+            a64_mov_imm64(b, 11, UINT64_C(0x0101010101010101));
+            a64_mov_imm64(b, 12, UINT64_C(0x0002040810204081));
+            a64_lsr_imm(b, 1, 9, 9, 7);
+            a64_and_reg(b, 1, 9, 9, 11);
+            a64_mul(b, 1, 9, 9, 12);
+            a64_ubfm(b, 1, 9, 9, 49, 56); // bits [56:49] -> [7:0]
+            a64_lsr_imm(b, 1, 10, 10, 7);
+            a64_and_reg(b, 1, 10, 10, 11);
+            a64_mul(b, 1, 10, 10, 12);
+            a64_ubfm(b, 1, 10, 10, 49, 56);
+            a64_lsl_imm(b, 0, 10, 10, 8);
+            a64_orr_reg(b, 0, dst, 9, 10);
+            emit_store_val(b, dst, i);
+            break;
+        }
+
+        case IR_VSHLI:
+        case IR_VSHRI:
+        case IR_VSARI:
+            emit_a64_load_v128_q(b, 0, op->a);
+            emit_load_val(b, 10, op->b);
+            a64_cmp_imm(b, 1, 10, 64);
+            a64_mov_imm32(b, 11, 64);
+            a64_csel(b, 1, 10, 10, 11, A64_LO);
+            if (op->op != IR_VSHLI) a64_neg(b, 0, 10, 10);
+            a64_vdup_16b(b, 1, 10);
+            if (op->op == IR_VSARI) a64_vsshl(b, op->aux, 0, 0, 1);
+            else a64_vushl(b, op->aux, 0, 0, 1);
+            emit_a64_store_v128_q(b, 0, i);
+            break;
+
+        case IR_VADD:
+        case IR_VSUB:
+        case IR_VCMPEQ:
+        case IR_VUNPCKL:
+        case IR_VUNPCKH:
+        case IR_VMUL:
+        case IR_VMINU:
+        case IR_VMAXU:
+            if ((op->op == IR_VMUL || op->op == IR_VMINU || op->op == IR_VMAXU) && op->aux > 2) {
+                emit_call_op_helper(&st, block, i, 0);
+                break;
+            }
+            emit_a64_load_v128_q(b, 0, op->a);
+            emit_a64_load_v128_q(b, 1, op->b);
+            if (op->op == IR_VADD) a64_vadd(b, op->aux, 0, 0, 1);
+            else if (op->op == IR_VSUB) a64_vsub(b, op->aux, 0, 0, 1);
+            else if (op->op == IR_VCMPEQ) a64_vcmeq(b, op->aux, 0, 0, 1);
+            else if (op->op == IR_VUNPCKL) a64_vzip1(b, op->aux, 0, 0, 1);
+            else if (op->op == IR_VUNPCKH) a64_vzip2(b, op->aux, 0, 0, 1);
+            else if (op->op == IR_VMUL) a64_vmul(b, op->aux, 0, 0, 1);
+            else if (op->op == IR_VMINU) a64_vumin(b, op->aux, 0, 0, 1);
+            else a64_vumax(b, op->aux, 0, 0, 1);
+            emit_a64_store_v128_q(b, 0, i);
+            break;
+
         case IR_LOAD:
-            if (ty == IR_V128 || (op->aux & IR_MEM_ALIGNED)) {
+            if (!with_fast && (ty == IR_V128 || (op->aux & IR_MEM_ALIGNED))) {
+                emit_call_op_helper(&st, block, i, 1);
+            } else if (with_fast && ty == IR_V128) {
+                emit_load_val(b, 9, op->a); // addr in x9
+                A64Fixup f_align = {0}, f_cross = {0};
+                if (op->aux & IR_MEM_ALIGNED) {
+                    a64_ubfm(b, 0, 10, 9, 0, 3); // addr & 15
+                    f_align = a64_cbnz_placeholder(b, 0, 10);
+                } else {
+                    a64_ubfm(b, 0, 10, 9, 0, 11); // addr & 0xfff
+                    a64_cmp_imm(b, 0, 10, 4096u - 16u);
+                    f_cross = a64_b_cond_placeholder(b, A64_HI);
+                }
+                a64_lsr_imm(b, 1, 10, 9, 12);
+                a64_uxtb(b, 11, 10);
+                a64_lsl_imm(b, 1, 11, 11, 5);
+                a64_add_reg(b, 1, 11, R_FAST, 11);
+                a64_ldp(b, 12, 16, 11, (int32_t)offsetof(IrJitFastCtx, tlb));
+                a64_cmp_reg(b, 1, 12, 10);
+                A64Fixup f_miss = a64_b_cond_placeholder(b, A64_NE);
+                a64_ldr_q_reg(b, 0, 16, 9);
+                emit_a64_store_v128_q(b, 0, i);
+                A64Fixup f_done = a64_b_placeholder(b);
+
+                size_t slow = a64_pos(b);
+                if (op->aux & IR_MEM_ALIGNED) a64_patch_fixup(b, f_align, slow);
+                else a64_patch_fixup(b, f_cross, slow);
+                a64_patch_fixup(b, f_miss, slow);
+                a64_mov_reg(b, 1, 4, 9);
+                a64_mov_imm64(b, 0, (uint64_t)(uintptr_t)block);
+                a64_mov_reg(b, 1, 1, R_STATE);
+                a64_mov_reg(b, 1, 2, R_MEM);
+                a64_mov_reg(b, 1, 3, R_FAST);
+                a64_mov_imm32(b, 5, i);
+                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&ir_a64_tlb_v128_load_miss);
+                a64_blr(b, 16);
+                push_exit(&st, a64_cbnz_placeholder(b, 0, 0));
+                a64_patch_fixup(b, f_done, a64_pos(b));
+            } else if (with_fast && (op->aux & IR_MEM_ALIGNED)) {
                 emit_call_op_helper(&st, block, i, 1);
             } else if (with_fast) {
                 unsigned sz = type_size_log2(ty);
@@ -1248,7 +1674,45 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
             break;
 
         case IR_STORE:
-            if (sty == IR_V128 || (op->aux & IR_MEM_ALIGNED)) {
+            if (!with_fast && (sty == IR_V128 || (op->aux & IR_MEM_ALIGNED))) {
+                emit_call_op_helper(&st, block, i, 1);
+            } else if (with_fast && sty == IR_V128) {
+                emit_load_val(b, 9, op->a); // addr in x9
+                A64Fixup f_align = {0}, f_cross = {0};
+                if (op->aux & IR_MEM_ALIGNED) {
+                    a64_ubfm(b, 0, 10, 9, 0, 3);
+                    f_align = a64_cbnz_placeholder(b, 0, 10);
+                } else {
+                    a64_ubfm(b, 0, 10, 9, 0, 11);
+                    a64_cmp_imm(b, 0, 10, 4096u - 16u);
+                    f_cross = a64_b_cond_placeholder(b, A64_HI);
+                }
+                a64_lsr_imm(b, 1, 10, 9, 12);
+                a64_uxtb(b, 11, 10);
+                a64_lsl_imm(b, 1, 11, 11, 5);
+                a64_add_reg(b, 1, 11, R_FAST, 11);
+                a64_ldp(b, 12, 16, 11, (int32_t)(offsetof(IrJitFastCtx, tlb) + 16u));
+                a64_cmp_reg(b, 1, 12, 10);
+                A64Fixup f_miss = a64_b_cond_placeholder(b, A64_NE);
+                emit_a64_load_v128_q(b, 0, op->b);
+                a64_str_q_reg(b, 0, 16, 9);
+                A64Fixup f_done = a64_b_placeholder(b);
+
+                size_t slow = a64_pos(b);
+                if (op->aux & IR_MEM_ALIGNED) a64_patch_fixup(b, f_align, slow);
+                else a64_patch_fixup(b, f_cross, slow);
+                a64_patch_fixup(b, f_miss, slow);
+                a64_mov_reg(b, 1, 4, 9);
+                a64_mov_imm64(b, 0, (uint64_t)(uintptr_t)block);
+                a64_mov_reg(b, 1, 1, R_STATE);
+                a64_mov_reg(b, 1, 2, R_MEM);
+                a64_mov_reg(b, 1, 3, R_FAST);
+                a64_mov_imm32(b, 5, i);
+                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&ir_a64_tlb_v128_store_miss);
+                a64_blr(b, 16);
+                push_exit(&st, a64_cbnz_placeholder(b, 0, 0));
+                a64_patch_fixup(b, f_done, a64_pos(b));
+            } else if (with_fast && (op->aux & IR_MEM_ALIGNED)) {
                 emit_call_op_helper(&st, block, i, 1);
             } else if (with_fast) {
                 unsigned sz = type_size_log2(sty);
@@ -1354,6 +1818,7 @@ static int ir_a64_emit_impl(const IrBlock *block, uint32_t *out, size_t cap_word
                 a64_mov_imm32(b, 1, i);
                 a64_mov_reg(b, 1, 2, R_STATE);
                 a64_mov_reg(b, 1, 3, R_EXIT);
+                a64_mov_reg(b, 1, 4, R_VALS);
                 a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&ir_a64_helper_exit_trap);
                 a64_blr(b, 16);
             }
