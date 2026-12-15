@@ -1383,6 +1383,11 @@ export class Vmia {
     if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
     if (entry.sigBufPtr) { this.#exports.vmia_free(entry.sigBufPtr); entry.sigBufPtr = 0; }
     this.#nativeWasm.delete(proc);
+    if (this.#nativeWasm.size === 0 && this.#nativeSnapReq) {
+      const req = this.#nativeSnapReq;
+      this.#nativeSnapReq = null;
+      req?.reject?.(new Error('native wasm guest exited before snapshot'));
+    }
   }
 
   // Portable binary snapshot format ("VMIAWASM", v2; v1 still decoded) for native WASM guests:

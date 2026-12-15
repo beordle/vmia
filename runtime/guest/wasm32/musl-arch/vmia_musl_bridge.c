@@ -313,7 +313,6 @@ static long vmia_sys_rwv(long nr, int fd, const struct iovec *iov, int iovcnt) {
     if (iovcnt < 0 || iovcnt > 1024) return -EINVAL;
     if (iovcnt == 0) return 0;
     if (!iov) return -EFAULT;
-    if (nr == VNR_WRITEV) vmia_flush_shm();
     vmia_iov64_t iov64_stk[64];
     vmia_iov64_t *iov64 = (iovcnt <= 64) ? iov64_stk : (vmia_iov64_t *)malloc((size_t)iovcnt * sizeof(vmia_iov64_t));
     if (!iov64) return -ENOMEM;

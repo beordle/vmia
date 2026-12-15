@@ -622,12 +622,14 @@ for src in "${{SRC_LIST[@]}}"; do
 done
 if [ "$IS_SHARED" = 1 ]; then
     "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic \\
-        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" -o "$OUT_FILE"
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" -o "$OUT_FILE"
     exit $?
 fi
 if [ "$IS_DYNAMIC" = 1 ]; then
     "$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
         --import-memory --import-table --unresolved-symbols=import-dynamic \\
+        -u __cxa_throw -u __cxa_begin_catch -u __cxa_end_catch -u __cxa_allocate_exception \\
+        -u _ZTISt9exception -u _Znwm -u _ZTISt13runtime_error -u _ZTVSt12length_error \\
         "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
         --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
     exit $?
