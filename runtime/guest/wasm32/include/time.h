@@ -48,6 +48,10 @@ char *ctime_r(const time_t *timep, char *buf);
 char *asctime(const struct tm *tm);
 char *asctime_r(const struct tm *tm, char *buf);
 size_t strftime(char *s, size_t max, const char *format, const struct tm *tm);
+extern long timezone;
+extern int daylight;
+extern char *tzname[2];
+void tzset(void);
 
 #ifdef __cplusplus
 }

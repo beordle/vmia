@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 
+#define SYS_futex 98
+#define __NR_futex 98
 #define SYS_memfd_create 279
 #define __NR_memfd_create 279
 

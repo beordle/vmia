@@ -191,6 +191,7 @@ cp "$GUEST_DIR/include/sys/resource.h" "$OUT_DIR/include_cxx_override/sys/resour
 cp "$GUEST_DIR/include/sys/times.h" "$OUT_DIR/include_cxx_override/sys/times.h"
 cp "$GUEST_DIR/include/sys/mman.h" "$OUT_DIR/include_cxx_override/sys/mman.h"
 cp "$GUEST_DIR/include/sys/socket.h" "$OUT_DIR/include_cxx_override/sys/socket.h"
+cp "$GUEST_DIR/include/sys/syscall.h" "$OUT_DIR/include_cxx_override/sys/syscall.h"
 cp "$GUEST_DIR/include/sys/un.h" "$OUT_DIR/include_cxx_override/sys/un.h"
 cp "$GUEST_DIR/include/netinet/in.h" "$OUT_DIR/include_cxx_override/netinet/in.h"
 cp "$GUEST_DIR/include/arpa/inet.h" "$OUT_DIR/include_cxx_override/arpa/inet.h"
@@ -248,6 +249,7 @@ int execv(const char *path, char *const argv[]);
 int execve(const char *path, char *const argv[], char *const envp[]);
 int execvp(const char *file, char *const argv[]);
 int gethostname(char *name, size_t len);
+int pause(void);
 #ifdef __cplusplus
 }
 #endif
@@ -298,6 +300,24 @@ FILE *popen(const char *command, const char *type);
 int pclose(FILE *stream);
 #ifdef __cplusplus
 }
+#endif
+#endif
+EOF
+cat > "$OUT_DIR/include_cxx_override/poll.h" << 'EOF'
+#ifndef _VMIA_CXX_POLL_H
+#define _VMIA_CXX_POLL_H
+#include_next <poll.h>
+#ifndef POLLPRI
+#define POLLPRI 0x0002
+#endif
+#endif
+EOF
+cat > "$OUT_DIR/include_cxx_override/errno.h" << 'EOF'
+#ifndef _VMIA_CXX_ERRNO_H
+#define _VMIA_CXX_ERRNO_H
+#include_next <errno.h>
+#ifndef ESHUTDOWN
+#define ESHUTDOWN 108
 #endif
 #endif
 EOF

@@ -53,7 +53,8 @@ struct sockaddr_in6 {
 #define IPPROTO_ICMP 1
 #define IPPROTO_TCP  6
 #define IPPROTO_UDP  17
-#define IPPROTO_IPV6 41
+#define IPPROTO_IPV6   41
+#define IPPROTO_ICMPV6 58
 
 #define IP_TTL                  2
 #define IP_MULTICAST_IF         32

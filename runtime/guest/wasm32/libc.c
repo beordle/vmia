@@ -915,6 +915,21 @@ clock_t times(struct tms *buf) {
 int nanosleep(const struct timespec *req, struct timespec *rem) {
     return (int)sys_ret(vmia_syscall(NR_NANOSLEEP, (int64_t)(uintptr_t)req, (int64_t)(uintptr_t)rem, 0, 0, 0, 0));
 }
+unsigned int sleep(unsigned int seconds) {
+    struct timespec req = { (time_t)seconds, 0 }, rem = { 0, 0 };
+    if (nanosleep(&req, &rem) < 0) return (unsigned int)rem.tv_sec;
+    return 0;
+}
+int usleep(unsigned int usec) {
+    struct timespec req = { (time_t)(usec / 1000000u), (long)((usec % 1000000u) * 1000u) };
+    return nanosleep(&req, NULL);
+}
+int pause(void) {
+    struct timespec req = { 3600, 0 };
+    nanosleep(&req, NULL);
+    errno = EINTR;
+    return -1;
+}
 int sched_yield(void) {
     return (int)sys_ret(vmia_syscall(NR_SCHED_YIELD, 0, 0, 0, 0, 0, 0));
 }
@@ -1325,6 +1340,7 @@ FILE *stderr = &g_stderr;
 int fileno(FILE *fp) { return fp ? fp->fd : -1; }
 int feof(FILE *fp) { return fp ? fp->eof : 0; }
 int ferror(FILE *fp) { return fp ? fp->err : 0; }
+void clearerr(FILE *fp) { if (fp) { fp->eof = 0; fp->err = 0; } }
 int fflush(FILE *fp) { (void)fp; return 0; }
 
 FILE *fopen(const char *path, const char *mode) {
@@ -2222,6 +2238,9 @@ ssize_t getdelim(char **lineptr, size_t *n, int delim, FILE *stream) {
 ssize_t getline(char **lineptr, size_t *n, FILE *stream) {
     return getdelim(lineptr, n, '\n', stream);
 }
+void setbuf(FILE *fp, char *buf) {
+    setvbuf(fp, buf, buf ? _IOFBF : _IONBF, BUFSIZ);
+}
 int setvbuf(FILE *fp, char *buf, int mode, size_t size) {
     (void)fp; (void)buf; (void)mode; (void)size;
     return 0;
@@ -2503,6 +2522,10 @@ int listen(int sockfd, int backlog) {
 }
 int shutdown(int sockfd, int how) {
     return (int)sys_ret(vmia_syscall(NR_SHUTDOWN, sockfd, how, 0, 0, 0, 0));
+}
+int sockatmark(int sockfd) {
+    (void)sockfd;
+    return 0;
 }
 int getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
     return (int)sys_ret(vmia_syscall(NR_GETSOCKNAME, sockfd, (int64_t)(uintptr_t)addr, (int64_t)(uintptr_t)addrlen, 0, 0, 0));
