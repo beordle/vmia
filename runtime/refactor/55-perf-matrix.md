@@ -57,6 +57,7 @@ linux-x86_64-amd-epyc-9754-self-hosted
 | Linux AArch64，托管 | `ubuntu-24.04-arm` | 同上 |
 | WebAssembly（Node 22），托管 x86-64 | `ubuntu-24.04`，`--wasm-node` | 同上 |
 | Linux x86-64，自托管 AMD EPYC 9754 | `[self-hosted, Linux, X64, vmia]` | 定时、手动（只在 main 上） |
+| 同源五法（第 8 节），托管 x86-64 与 ARM64 | `ubuntu-24.04`、`ubuntu-24.04-arm`，作业 `five` | 定时、手动、`v*` 标签 |
 
 WebAssembly 系列是一个单独的作业，自己量 native：每个系列的比值只用同一作业里的 native。
 `vmia-wasm` 每次运行都要启动 Node、编译 vmia.wasm，这算在 `start.static` 里（结果的 `startup_note` 写明），
@@ -157,3 +158,97 @@ CPU 名会转义。
   该服务下能否建 zig 的缓存、`--rootless` 是否够用，也只有第一次运行能说明。
 - 仓库设置是否允许工作流令牌写 `perf-data`（组织策略可能把令牌限为只读）：不允许时 `publish` 失败，工件里的轮次
   保留 14 天，可以手动 `matrix.py update --store CHECKOUT DIR` 后推送。
+
+## 8. 同源五法：`bench.py run --matrix five`
+
+要回答的问题：同一份 C 源码，按 vmia 能跑它的几种方式跑，各花多少时间，以同一台机器上为宿主编译、直接运行的
+那一份为 1.0×。`tests/perf/five.c` 每个负载一个程序（编译时用 `-DFIVE_*` 选：wasm32 通道的 `_start` 不给
+`main` 参数，所以不在运行时选），同一份源码、同一个 `-O2`，构建四次：
+
+| 列（配置） | 含义 | 程序 |
+| --- | --- | --- |
+| 1. `native` | 基线 | `zig cc -target ARCH-linux-musl -static`，直接运行 |
+| 2. `vmia-shadow` | vmia，原生宿主 | 同一个文件，`vmia run`（Linux worker） |
+| 3. `vmia-wasm32` | vmia 原生 wasm32 通道（54-native-wasm-guest.md） | `vmia-cc` 构建，vmia.wasm 在 Node 里从 bench pack 运行 |
+| 4. `wasi-node`、`wasmtime` | 纯 WebAssembly，没有 vmia | `zig cc -target wasm32-wasi`，Node 自带的 WASI（`wasi_run.mjs`）和 Wasmtime（`wasi_run.py`） |
+| 5. `vmia-wasm` | vmia 的兼容路径 | 2 的那个 x86-64 ELF，vmia.wasm 的 IR 解释器在 Node 里跑（AArch64 宿主上用同源的 x86-64 构建） |
+
+负载：`calls.c` 的 `fib`、`dispatch`、`interp`、`jcc`（`cpu.*` 用例的内核，原样 `#include`，规模调到本机原生
+几百毫秒）；`zstd`：vendored 的 Zstandard 解码器（`runtime/third_party/zstd`，未改）把它自己的源码（0.9 MB，
+level 19，`five_corpus.py` 用钉住版本的 `zstandard` 压出，各机器上是同一帧）解压 160 次；`zstd-fork`：同样
+160 次分给 `fork()` 出的 4 个子进程，每个把最后一次的输出（0.9 MB）和校验和经管道写回父进程，父进程读完并
+`waitpid` 每一个。WASI 没有 fork，这一格写"not possible (no fork)"——这正是要说明的那一点：和纯 WASM
+同一个引擎、差不多的速度，但有 fork、管道、wait。sqlite 没有做：要让同一份 amalgamation 同时在 vmia 的
+wasm32 libc 和 WASI 上编过（VFS、锁、mmap 都要配置开关），就不再是"同一份源码、同样的编译"，下载也要另钉；以后再说。
+
+### 8.1 怎么量，哪里公平，哪里不公平
+
+- **交错、同一 CPU**：六个配置轮流跑（harness 的交错），全钉在一个 CPU 上；`zstd-fork` 的 4 个子进程也在这个
+  CPU 上排队，原生也一样。V8 的后台编译线程也挤在这个 CPU 上：Node 的三列一样吃亏。
+- **两个数**：表一是程序内计时的那一遍（先跑 1/16 规模的一遍不计时，再计时跑满）：不含进程启动、不含模块
+  编译，是稳态。V8 的 wasm 没有 OSR：只被调用一次、在一个长循环里跑完的函数，这一次一直停在 Liftoff；预热
+  那一遍让它分层，计时那一遍调用的才是 TurboFan 的代码。Wasmtime 用 Cranelift 先编译整个模块，没有分层；
+  vmia-shadow 在预热中翻译完。表二是同一次运行从 spawn 到退出：Node 的启动、编译 16 MB 的 vmia.wasm 和客户
+  模块（3、5 列）、Python 的启动和 Cranelift 编译（wasmtime 列）都在里面。几百毫秒的负载上这部分占比大，
+  表二不能读成稳态，只说明"一条命令跑完"要多久。
+- **结果一致**：每种方式打印结果的校验和，和 native 不同就判失败（这一轮全部一致）。
+- **不同之处**（同源不等于同代码）：wasm32 是 32 位指针；3 列链接 vmia 的 wasm32 libc（`runtime/guest/wasm32/libc.c`
+  加纯 C 的 musl 对象），4 列链接 wasi-libc：malloc、memcpy 不同。calls.c 的内核不调 libc；zstd 调
+  memcpy/memmove/memset——3 列原来是逐字节循环，本分支改成 `memory.copy`/`memory.fill`（见下）。3 列里
+  能到达系统调用的函数会被流式插桩（unwind/rewind 状态机）；zstd 有 56 个函数中 11 个被改写。
+- **Wasmtime**：用 PyPI 上 `wasmtime` 51.0.0 的 wheel（Wasmtime 自己发布的 C API 构建，`five-requirements.txt`
+  钉版本和 SHA-256），不是 CLI：GitHub 的 release 下载在开发容器里不可达，PyPI 可达，CI 上也一样装。
+  Python 只出现在表二的启动里。
+- **AArch64**：2 列是 Linux AArch64 worker 跑 AArch64 ELF；5 列跑的是同源的 x86-64 构建，比值仍对 AArch64 native。
+
+### 8.2 系列与表
+
+`matrix.py record` 把一次 `--matrix five` 的结果记成一个系列 `five-ways-ARCH-CPU-KIND`，保留所有配置
+（不是每个 vmia 配置一个系列：它们只和同一次运行里的 native 比）。`BENCHMARKS.md` 在矩阵之后给每个这样的
+系列两张表（"Same source, five ways"：程序内计时、spawn 到退出），单元格是保留轮次比值的中位数和范围；
+主矩阵、`summary.svg` 不受影响。`summary.json` 里这些系列多 `ways`、`exit`、`native_ms`，另有一个
+`five_ways` 对象给主页（`website/build.py`）：x86-64 系列上 `five.zstd`（"zstd decode"）各方式的中位数比值，
+键为 `native`、`vmia-elf`、`vmia-wasm32`、`wasmtime`、`vmia-x86-wasm`，没量到为 `null`。
+
+CI：`perf.yml` 的 `five` 作业，托管 `ubuntu-24.04` 与 `ubuntu-24.04-arm`，`--repeat 5`，产物
+`perf-round-five-*` 由 `publish` 一并发布。它额外安装 `five-requirements.txt`，没有 llvm-nm 时装 `llvm`
+（wasm32 SDK 过滤 musl 对象要一个能读 WebAssembly 目标文件的 nm；GNU nm 读不了，见下）。
+
+### 8.3 本机结果
+
+4 核 Intel Xeon Processor @ 2.10GHz（共享容器，有其它会话在跑，负载 1–4），Node v22.23.5，Wasmtime 51.0.0，
+zig 0.15.2；提交 `3e4c7583` 的树（量的时候它的哈希是 `6eef51b1`，之后只改了前一个提交的说明），`--rootless --repeat 7`，钉在 CPU 2，交错：
+
+```sh
+python3 -m pip install --target /tmp/py --require-hashes --no-deps -r tests/perf/five-requirements.txt
+PYTHONPATH=/tmp/py ZIG=.../zig python3 tests/perf/bench.py run --matrix five --rootless --repeat 7 --out OUT
+```
+
+程序内计时（中位数比值；native 列为毫秒）：
+
+| 负载 | 1. native | 2. vmia-shadow | 3. vmia-wasm32 | 4. wasi-node | 4. wasmtime | 5. vmia-wasm |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fib | 147 ms | 1.35× | 1.96× | 1.95× | 1.62× | 14.8× |
+| dispatch | 329 ms | 1.70× | 1.61× | 1.65× | 1.57× | 5.6× |
+| interp | 319 ms | 1.32× | 0.61× | 0.60× | 0.80× | 10.3× |
+| jcc | 322 ms | 0.88× | 1.68× | 1.79× | 1.36× | 4.1× |
+| zstd | 149 ms | 1.01× | 2.17× | 1.65× | 1.43× | 20.0× |
+| zstd-fork | 155 ms | 1.14× | 2.73× | 不可能（无 fork） | 不可能 | 20.1× |
+
+spawn 到退出：fib 1.44 / 3.06 / 2.11 / 2.16 / 16.0；dispatch 1.76 / 2.15 / 1.73 / 1.85 / 6.4；interp 1.36 /
+1.22 / 0.74 / 1.06 / 11.1；jcc 0.93 / 2.25 / 1.90 / 1.66 / 4.9；zstd 1.10 / 3.53 / 1.91 / 2.38 / 24.0；
+zstd-fork 1.20 / 4.10 / — / — / 24.3（顺序同上表）。多数格的变异系数超过 5%，被标 noisy：这台机器同时有别的构建。
+
+读法：四个 calls.c 内核上 3 列与同一 V8 里的纯 WASI（4 列 Node）相差在 ±6% 内，即通道本身几乎不加成本；
+`interp` 在 V8 里比原生快（0.6×）。zstd 上 3 列仍比纯 WASI 慢约 1.3 倍：改 memcpy 之前是 2.61×（另一次同样的
+运行），之后 2.17×；剩下的差距多半是插桩（热函数能到达 malloc 的系统调用，被改写）或 vmia libc 的其它部分，
+没有再查。fork 加管道在 3 列比单进程多约 26%（2.73× 对 2.17×），在 2 列多约 13%（1.14× 对 1.01×）。
+
+### 8.4 验证了什么，没验证什么
+
+- 本机：两次完整运行（改 memcpy 前后），全部配置通过、校验和一致；`test_matrix.py` 覆盖 five-ways 的记录、
+  保留 10 轮、表格和 `five_ways`；`perf.yml` 过 actionlint（带 shellcheck）。
+- 没在 GitHub 上跑过：`five` 作业的耗时、ARM64 上整条路径（AArch64 worker、在 arm64 上构建 vmia.wasm 和
+  SDK、arm64 wheel）都只有第一次运行能说明。
+- 没测浏览器：headless Chromium 里跑 3、4、5 列需要一个能从 pack 运行指定程序、并读回输出的页面，没有做。
+- macOS、Windows 不在这一组里（和矩阵一样，第 6 节）。
