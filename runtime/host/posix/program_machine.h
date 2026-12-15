@@ -1,9 +1,9 @@
 #ifndef VMIA_HOST_POSIX_PROGRAM_MACHINE_H
 #define VMIA_HOST_POSIX_PROGRAM_MACHINE_H
 // The guest machine of the first program an instance would run, read before the instance starts:
-// what a launcher that has a vmia of another architecture beside it (macOS on Apple Silicon, whose
-// x86-64 vmia Rosetta runs) chooses the vmia by (host/darwin/launch.c; refactor/06-hosts.md
-// section 6.4.7).
+// what a launcher that is also a vmia of another architecture chooses which one runs it by (macOS's
+// universal vmia, whose arm64 slice hands an x86-64 guest to its x86_64 slice: host/darwin/launch.c;
+// refactor/06-hosts.md section 6.4.7).
 //
 // The program is found as the guest's first one is, by core's own lookup (kernel_exec_search): a
 // name without "/" in the guest's PATH, links followed inside the root, a "#!" script's

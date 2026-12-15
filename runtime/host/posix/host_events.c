@@ -8,6 +8,7 @@
 #include "core/net/host_net.h"
 #include "core/net/socket.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -147,6 +148,7 @@ static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker
         for (size_t i = 0; i < count; ++i)
             entries[i + 1] = host_events_wait_entry(&waits[i]);
     if (host_posix_poll_wait(entries, (nfds_t)count + 1, blocker, deadline_ns)) {
+        assert(entries); // without them it sleeps, and answers 0
         for (size_t i = 0; i < count; ++i) {
             const struct pollfd *entry = &entries[i + 1];
             GuestFdResource resource = waits[i].resource;

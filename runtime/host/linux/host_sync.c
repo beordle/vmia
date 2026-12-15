@@ -93,7 +93,17 @@ int64_t host_thread_cpu_ns(void) {
     return ns;
 }
 
-int host_online_cpus(void) { return (int)sysconf(_SC_NPROCESSORS_ONLN); }
+// The CPUs this process may run on, as musl's sysconf(_SC_NPROCESSORS_ONLN) counts them. Not
+// glibc's sysconf: it opens /sys/devices/system/cpu/online, and a caged worker may open no file
+// itself (syscall_filter.c), so a glibc worker (CC=cc, check K's) was killed when the guest asked.
+int host_online_cpus(void) {
+    cpu_set_t set;
+    if (!sched_getaffinity(0, sizeof(set), &set)) {
+        int count = CPU_COUNT(&set);
+        if (count > 0) return count;
+    }
+    return 1;
+}
 
 void host_thread_faults(uint64_t *minor, uint64_t *major) {
     struct rusage usage;

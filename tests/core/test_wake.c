@@ -74,6 +74,43 @@ static void check_local(void) {
     kernel_wake_destroy(&wake);
 }
 
+// A fork child has only the forking thread: the watches of calls the parent's other threads were
+// making are gone from it, and one of its threads may watch again from the same stack address
+// (glibc gives a dead thread's stack to the next thread). With the stale entry still linked, the
+// new watch was linked to itself and the next notification of its point never ended.
+static void check_forked_calls(void) {
+    KernelWakePoint point;
+    memset(&point, 0, sizeof(point));
+    KernelWake wake;
+    kernel_wake_init(&wake, NULL, NULL, NULL, NULL);
+    Waiter object, *stack = calloc(1, sizeof(*stack));
+    CHECK(stack != NULL);
+    if (!stack) return;
+    waiter_start(&wake, &object, &point, GUEST_EVENT_IN);
+    kernel_wq_remove(&object.watch.queue, &object.waiter);
+    kernel_wake_watch_call(&wake, &stack->watch, &point);
+    kernel_wake_forked(&wake);
+    // The child's thread, on the stack the parent's thread had.
+    memset(stack, 0, sizeof(*stack));
+    kernel_wake_watch_call(&wake, &stack->watch, &point);
+    // Linked to itself, the notification below would never end.
+    CHECK(stack->watch.next != &stack->watch && stack->watch.prev != &stack->watch);
+    if (stack->watch.next == &stack->watch) return;
+    kernel_blocker_init(&stack->blocker);
+    stack->waiter = (KernelWaiter){.blocker = &stack->blocker, .interest_mask = GUEST_EVENT_IN};
+    kernel_wq_add(&stack->watch.queue, &stack->waiter);
+    kernel_blocker_reset(&object.blocker);
+    kernel_wq_add(&object.watch.queue, &object.waiter);
+    kernel_wake_notify(&wake, &point, GUEST_EVENT_IN);
+    CHECK_EQ(kernel_blocker_wait_until(&stack->blocker, kernel_clock_monotonic_ns()), 0);
+    // The object's watch, the process's, stays.
+    CHECK_EQ(kernel_blocker_wait_until(&object.blocker, kernel_clock_monotonic_ns()), 0);
+    waiter_end(&wake, stack);
+    waiter_end(&wake, &object);
+    kernel_wake_destroy(&wake);
+    free(stack);
+}
+
 // More points than buckets, two watches per point registered in separate
 // passes. A colliding group must neither steal a local wake nor keep a
 // neighbour subscribed. The scheduled relay runs synchronously in this test.
@@ -360,6 +397,7 @@ int main(void) {
     shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared == MAP_FAILED) return 1;
     check_local();
+    check_forked_calls();
     check_groups();
     check_targeted_ring();
     check_rebind();

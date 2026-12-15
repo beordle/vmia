@@ -135,8 +135,14 @@ int ir_check(const IrBlock *b, char *why, size_t why_size) {
             if (op->op == IR_STORE_STATE) stored = 1;
             break;
         }
-        case IR_VADD: case IR_VSUB: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU: case IR_VUNPCKL: case IR_VUNPCKH:
+        case IR_VADD: case IR_VSUB: case IR_VCMPEQ: case IR_VCMPGT:
+        case IR_VMINU: case IR_VMAXU: case IR_VMINS: case IR_VMAXS:
+        case IR_VUNPCKL: case IR_VUNPCKH:
             if (ty != IR_V128 || ta != IR_V128 || tb != IR_V128 || op->aux > 3) bad = "two v128 and a lane size";
+            break;
+        case IR_VADDS: case IR_VSUBS: case IR_VADDUS: case IR_VSUBUS:
+            if (ty != IR_V128 || ta != IR_V128 || tb != IR_V128 || op->aux > 1)
+                bad = "two v128 and a lane size 0..1";
             break;
         case IR_VSWIZZLE:
             if (ty != IR_V128 || ta != IR_V128 || tb != IR_V128) bad = "two v128";

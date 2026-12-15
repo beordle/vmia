@@ -166,6 +166,10 @@ int wasm_stdio_resize(WasmStdio *stdio, unsigned cols, unsigned rows) {
     return stdio->console ? kernel_pty_resize(guest_file_resource(stdio->console), cols, rows) : -LINUX_ENOTTY;
 }
 
+int wasm_stdio_attached(WasmStdio *stdio, unsigned cols, unsigned rows) {
+    return stdio->console ? kernel_pty_console_attached(guest_file_resource(stdio->console), cols, rows) : -LINUX_ENOTTY;
+}
+
 static int write_all(int fd, const char *data, size_t size) {
 #if defined(__wasm__)
     while (size) {

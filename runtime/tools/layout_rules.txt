@@ -47,10 +47,12 @@ from abi: abi core/guest.h core/task/signal.h core/linux_errno.h core/types.h
 # Mach-O parsing and signature validation use SHA-256 and the vendored TLS library.
 from abi/darwin: abi core/guest.h core/task/signal.h core/linux_errno.h core/types.h core/util/sha256.h third_party/mbedtls/include
 from arch: arch/*.h abi
+# Pure-C host instruction encoders (refactor/56-host-emit.md): zero guest/IR/host semantics.
+from arch/emit: arch/emit
 # The IR (refactor/37-ir.md) knows no guest architecture and no host; a front end knows the IR. Its
 # interpreter and back ends access guest memory by the windows' contract (arch/window.h), as every
 # translator does.
-from arch/ir: arch/ir arch/window.h
+from arch/ir: arch/ir arch/emit arch/window.h
 from arch/x86_64: arch/x86_64 arch/ir arch/*.h abi third_party/softfloat3
 # Vendored code (refactor/37-ir.md, "x87"): each library only includes itself.
 from third_party/softfloat3: third_party/softfloat3
@@ -83,6 +85,8 @@ from guest/gles: guest/gles host/gles/gles_proto.h
 from guest/vulkan: guest/vulkan guest/gles/sys_linux.h host/vulkan/vk_proto.h
 # Bare-syscall static guest CLI (/usr/bin/vmia): only itself and bare Linux syscall wrappers.
 from guest/ctl: guest/ctl guest/gles/sys_linux.h
+# Native wasm32 guest SDK libc (refactor/54-native-wasm-guest.md): only itself.
+from guest/wasm32: guest/wasm32
 from host/win32: host/win32 host/common host/gles host/vulkan display core abi arch engine
 # A worker assembles the display a host has from the compositor and the host's part of it.
 from worker: worker host core abi arch engine display

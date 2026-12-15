@@ -3,6 +3,7 @@
 #include "ir_interp.h"
 #include "ir_ops.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -140,6 +141,8 @@ static int mem_write(IrInterp *in, const IrMemory *mem, uint64_t addr, const uns
 // clear when it is not aligned (then the interpreter reads and writes as for one thread).
 static uint64_t atomic_rmw(void *p, unsigned size, IrOpcode op, IrRmw rmw_op, uint64_t v, uint64_t expected, int *done) {
     *done = 1;
+// type is a type name, which cannot be parenthesized in a declaration.
+// NOLINTBEGIN(bugprone-macro-parentheses)
 #define IR_ATOMIC_CASE(type)                                                                       \
     {                                                                                              \
         type *q = p, x = (type)v, e = (type)expected;                                              \
@@ -155,6 +158,7 @@ static uint64_t atomic_rmw(void *p, unsigned size, IrOpcode op, IrRmw rmw_op, ui
         default: return __atomic_exchange_n(q, x, __ATOMIC_SEQ_CST);                               \
         }                                                                                          \
     }
+// NOLINTEND(bugprone-macro-parentheses)
     if (((uintptr_t)p & (size - 1)) == 0) {
         switch (size) {
         case 1: IR_ATOMIC_CASE(uint8_t)
@@ -332,7 +336,9 @@ static IrV128 pure_value(const IrOp *op, IrV128 va, IrV128 vb, IrV128 vc) {
         return to_v128(sty, a); // to an integer or to v128: zero above
     case IR_SEXT: r = ir_op_sext(sty, ty, a); break;
     case IR_TRUNC: r = ir_op_trunc(ty, a); break; // from v128 too: its low lane
-    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU:
+    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VCMPGT:
+    case IR_VMINU: case IR_VMAXU: case IR_VMINS: case IR_VMAXS:
+    case IR_VADDS: case IR_VSUBS: case IR_VADDUS: case IR_VSUBUS:
         return ir_op_vlanes((IrOpcode)op->op, 1u << op->aux, va, vb);
     case IR_VEXTMUL: return ir_op_vextmul(op->aux, va, vb);
     case IR_VSPLAT: return ir_op_vsplat(1u << op->aux, a);
@@ -781,7 +787,7 @@ h_PUT128:
            : IR_DIRECT(bytes) && (addr & 4095) <= 4096 - (bytes) ? (void *)(uintptr_t)(addr + delta) : NULL)
 #define IR_MEMORY_HANDLERS(bits)                                                                   \
     h_LOAD##bits : addr = A + ip->imm;                                                             \
-    if ((host = IR_LOAD_AT(bits / 8))) {                                                           \
+    if ((host = IR_LOAD_AT((bits) / 8))) {                                                         \
         uint##bits##_t x;                                                                          \
         if (!paged) in->at = ip->c;                                                                \
         memcpy(&x, host, sizeof x);                                                                \
@@ -790,7 +796,7 @@ h_PUT128:
     }                                                                                              \
     goto slow;                                                                                     \
     h_STORE##bits : addr = A + ip->imm;                                                            \
-    if ((host = IR_STORE_AT(bits / 8))) {                                                          \
+    if ((host = IR_STORE_AT((bits) / 8))) {                                                         \
         uint##bits##_t x = (uint##bits##_t)B;                                                      \
         if (!paged) in->at = ip->c;                                                                \
         memcpy(host, &x, sizeof x);                                                                \
@@ -1201,6 +1207,7 @@ int ir_interp_prepare(IrInterpCode *code, const IrBlock *b) {
     else
         *out = (IrInterpInsn){.h = H_TERM};
     uint32_t raw_n = (uint32_t)(out - code->insns) + 1;
+    assert(raw_n <= emitted + 1); // the second pass forms what the first counted, and the end
     // Peephole fusion of adjacent single-use instructions into super-instructions.
     uint32_t w = 0;
     for (uint32_t r = 0; r < raw_n; ++r) {

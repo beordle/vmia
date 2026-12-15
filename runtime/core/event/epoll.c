@@ -9,6 +9,7 @@
 #include "core/task/sys_cred.h"
 #include "core/task/sys_signal.h"
 
+#include <assert.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1488,6 +1489,7 @@ int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, GuestFdTable *files, int epfd
         if (!w) return -LINUX_ENOMEM;
         if (!ep->watch_count) {
             KernelEvent *shared = ep->shared;
+            assert(shared); // every epoll has its description (epoll_new's callers)
             Instance *instance = shared->instance;
             int error = kernel_object_local_only(instance->objects, shared->id, instance->processes->self, 1);
             if (error) {

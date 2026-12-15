@@ -829,7 +829,7 @@ static _Noreturn void fault(void *context, uint64_t guest_rip, X86ShadowFault ki
     if (kind == X86_SHADOW_FAULT_INTERNAL) _exit(EXIT_WORKER_FAILURE);
     // There is no guest handler to run: the process ends with the signal, as on Linux.
     int signal_number = kind == X86_SHADOW_FAULT_ILLEGAL ? SIGILL : SIGSEGV;
-    signal(signal_number, SIG_DFL);
+    (void)signal(signal_number, SIG_DFL);
     linux_signal_self(signal_number);
     _exit(128 + signal_number);
 }
@@ -851,6 +851,12 @@ static void lock_memory(void *context) {
 
 static void unlock_memory(void *context) {
     if (!holds_memory()) linux_memory_read_unlock(((LinuxEngineSpace *)context)->space);
+}
+
+// X86ShadowHost.try_lock_memory, for a write fault and the diverter: the read side, if no thread
+// holds or awaits the write side; nothing to take where the thread holds the address space.
+static int try_lock_memory(void *context) {
+    return holds_memory() || linux_memory_try_read_lock(((LinuxEngineSpace *)context)->space);
 }
 
 // A host signal handler's interrupted registers, which struct sigcontext lists in GuestContext's
@@ -1322,6 +1328,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .context = own,
         .lock_memory = lock_memory,
         .unlock_memory = unlock_memory,
+        .try_lock_memory = try_lock_memory,
         .allocate_code = allocate_code,
         .release_code = release_code,
         .allocate_tables = allocate_tables,
@@ -1344,10 +1351,13 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
         .name_code = perf_map.fd >= 0 ? name_code : NULL,
         .shared = banks,
     };
-    if (!(own->shadow = x86_shadow_init(&host))) {
+    const char *why = NULL;
+    if (!(own->shadow = x86_shadow_init_why(&host, &why))) {
         if (banks == &shared.banks) shared.taken = 0; // a view stays, unused
         free(own);
-        return "cannot start the shadow engine";
+        static char message[256];
+        snprintf(message, sizeof(message), "cannot start the shadow engine%s%s", why ? ": " : "", why ? why : "");
+        return message;
     }
     LinuxEngineSpace **link = &engine.spaces;
     while (*link) link = &(*link)->next;

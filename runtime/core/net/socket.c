@@ -31,6 +31,7 @@ typedef uint32_t SocketLength;
 
 static void close_socket(NativeSocket handle) { kernel_host_net.close(handle); }
 
+#include <assert.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -187,7 +188,10 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     GuestDescriptionFiles *wrappers = instance && (instance->fetch_socket || instance->unix_host_handle)
                                           ? instance->description_files : NULL;
     if (atomic_load(&socket->lo_ref)) kernel_inet_local_file_destroy(&socket->lo);
-    if (socket->watch.point) kernel_wake_unwatch(instance->wake, &socket->watch);
+    if (socket->watch.point) {
+        assert(instance); // dial_watch watches on the instance the state was published in
+        kernel_wake_unwatch(instance->wake, &socket->watch);
+    }
     if (socket->dns_watching) kernel_wake_unwatch(socket->dns_watching->wake, &socket->dns_watch);
     if (socket_is_tcp(socket)) kernel_wq_destroy(&socket->tcp_waiters);
     kernel_host_ready_unregister(&socket->readiness);
@@ -199,6 +203,8 @@ static void close_socket_description(GuestFdResource resource, int explicit_clos
     kernel_shared_epoll_host_closed(instance, socket->description);
     if (!socket->description_objects || !kernel_object_live(socket->description_objects, socket->description)) {
         int64_t dialed = socket->status ? atomic_exchange(&socket->state->dial.hold, 0) : 0;
+        // A published socket's (publish_socket_state): only those dial, and only through an instance.
+        assert((!dialed && !pinned) || instance);
         if (dialed && instance->release_handle) instance->release_handle(instance, dialed);
         if (pinned && instance->reap_sockets) {
             if (may_linger) kernel_block_begin_current();
@@ -584,6 +590,7 @@ static int adopt_socket(const GuestSockets *sockets, Instance *instance, uintptr
     NativeSocket handle = (NativeSocket)native;
     KernelObjects *objects = instance ? instance->objects : NULL;
     KernelDescriptionStatus *status = kernel_description_status(objects, state.description);
+    assert(!status || instance); // none without objects
     int error = 0;
     KernelSocketState *shared_state =
         (!error && status && instance->inet_sockets) ? kernel_socket_state_of(instance, state.description) : NULL;
@@ -1061,6 +1068,7 @@ static int egress_take_error(SocketEgress *egress) {
 static void endpoint_of(const KernelSockaddr *native, KernelNetEndpoint *out) {
     static const uint8_t mapped[12] = {[10] = 0xff, [11] = 0xff};
     out->family = 0;
+    out->port = 0; // of any other family too, which callers read: no port
     out->name[0] = 0;
     if (native->family == LINUX_AF_INET) {
         out->family = KERNEL_NET_INET;
@@ -1296,6 +1304,7 @@ static int dial_take_error(SocketObject *socket) { return atomic_exchange(&socke
 
 // Watches the description's wake point (KernelSocketState.changed) in this process.
 static void dial_watch(SocketObject *socket) {
+    assert(socket->instance); // a dialed socket's state is published (publish_socket_state)
     if (!socket->watch.point) kernel_wake_watch(socket->instance->wake, &socket->watch, &socket->state->changed);
 }
 
@@ -1341,6 +1350,7 @@ static int dial_take(SocketObject *socket) {
 // thread must take first (the dial goes on).
 static int dial_wait_on(const GuestSockets *sockets, SocketObject *socket, Instance *instance, KernelWakeWatch *watch,
                         KernelSocketState *state, int64_t deadline) {
+    assert(instance); // the instance whose broker dials
     _Atomic uint8_t *dialing = &state->dial.state; // a TCP connection's or a UDP association's
     while (atomic_load(dialing) == KERNEL_SOCKET_DIAL_PENDING) {
         if (deadline >= 0 && kernel_clock_monotonic_ns() >= deadline) return -LINUX_EAGAIN;
@@ -1393,7 +1403,7 @@ static int kernel_dial(const GuestSockets *sockets, SocketObject *socket, unsign
         return -LINUX_ENFILE;
     }
     KernelWakeWatch watch = {0};
-    kernel_wake_watch(instance->wake, &watch, &state->changed);
+    kernel_wake_watch_call(instance->wake, &watch, &state->changed);
     error = instance->dial(instance, id, 1, KERNEL_SOCKS5_CONNECT, family, destination);
     if (!error) error = dial_wait_on(sockets, socket, instance, &watch, state, -1);
     if (!error && atomic_load(&state->dial.state) != KERNEL_SOCKET_DIAL_READY) {
@@ -1440,6 +1450,7 @@ static int connect_dialed(const GuestSockets *sockets, SocketObject *socket, con
     Instance *instance = task && task->process ? task->process->instance : NULL;
     int shared = publish_socket_state(socket, instance);
     if (shared <= 0) return shared ? shared : -LINUX_ENETUNREACH;
+    assert(instance); // a system call's task has one
     KernelSocketDial *dial = &socket->state->dial;
     uint32_t serial = atomic_load(&dial->serial) + 1;
     atomic_store(&dial->error, 0);
@@ -3299,7 +3310,9 @@ static int64_t inet_socket_message(const GuestSockets *sockets, SocketObject *so
     if (writing && message.control_length) return -95;
     if (message.vector_count > GUEST_SOCKET_IOV_MAX) return -LINUX_EMSGSIZE;
     GuestIOVec vectors[GUEST_SOCKET_IOV_MAX];
-    error = read_value(sockets, message.vectors, vectors, (size_t)message.vector_count * sizeof(*vectors));
+    size_t vector_bytes = (size_t)message.vector_count * sizeof(*vectors);
+    assert(!message.vector_count || vector_bytes); // bounded above: no vector is lost to an overflow
+    error = read_value(sockets, message.vectors, vectors, vector_bytes);
     if (error) return error;
 
     KernelSockaddr peer = {0};
@@ -5606,7 +5619,9 @@ static int64_t kernel_socket_op(const GuestSockets *sockets, GuestFdResource res
         if (msg.vector_count > 64) return -LINUX_EINVAL;
         GuestIOVec vecs[64];
         if (msg.vector_count) {
-            err = read_value(sockets, msg.vectors, vecs, (size_t)msg.vector_count * sizeof(*vecs));
+            size_t vector_bytes = (size_t)msg.vector_count * sizeof(*vecs);
+            assert(vector_bytes); // bounded above: no vector is lost to an overflow
+            err = read_value(sockets, msg.vectors, vecs, vector_bytes);
             if (err) return err;
         }
         size_t total = 0;
@@ -5874,6 +5889,7 @@ int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op,
     // process's tables alone.
     GuestFileDescription *file;
     int64_t result = guest_fd_use(sockets->files, (int)(uint32_t)args[0], &file);
+    int64_t answered;
     if (result) return result;
     GuestFdResource resource = *guest_file_resource(file);
     unsigned operation = op == KSOCK_GETSOCKOPT ? DARWIN_SANDBOX_SOCKET_OPTION_GET :
@@ -5888,10 +5904,9 @@ int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op,
     if (op == KSOCK_RECVMMSG) result = receive_socket_batch(sockets, &resource, args, timeout);
     else if (op == KSOCK_SENDMMSG) result = send_socket_batch(sockets, &resource, args);
     else if (guest_socket_resource(resource) && socket_is_local(resource.metadata) &&
-             (result = local_operation(sockets, resource.metadata, op, args)) != LOCAL_PASS) {
-        // a socket on the instance's transport took the call
+             (answered = local_operation(sockets, resource.metadata, op, args)) != LOCAL_PASS) {
+        result = answered; // a socket on the instance's transport took the call
     } else if (guest_socket_resource(resource)) {
-        result = 0;
         SocketObject *socket = resource.metadata;
         int data = op == KSOCK_SENDTO || op == KSOCK_RECVFROM || op == KSOCK_SENDMSG || op == KSOCK_RECVMSG;
         if (!data) socket_state_lock(socket);

@@ -4,9 +4,9 @@
 // command, it maps the RunSpec onto an instance, a supervisor process over the guest's host
 // directories (instance.h, instance_service.h), and asks it for the first member, giving it the
 // start record (worker_start.h) that the worker runs from. The AArch64 worker is the copy of this
-// executable in ELFRuntimeWorker.app beside it, signed into the App Sandbox; the x86-64 build,
-// which Rosetta runs, is its own worker, and the AArch64 build hands it an x86-64 guest
-// (hand_over; refactor/06-hosts.md section 6.4.7).
+// executable in ELFRuntimeWorker.app beside it, signed into the App Sandbox; the x86-64 build, the
+// x86_64 slice of the universal vmia, which Rosetta runs on Apple Silicon, is its own worker, and
+// the AArch64 slice hands it an x86-64 guest (hand_over; refactor/06-hosts.md section 6.4.7).
 //
 // An instance with a name answers at STATE_DIR/run/NAME (host/posix/control.h) from a thread of
 // this process: `stop`, `exec`, `snapshot` of its first process (the worker's checkpoint gate,
@@ -25,6 +25,7 @@
 #include "process.h"
 #include "rootfs.h"
 #include "serial.h"
+#include "slice.h"
 #include "worker_start.h"
 #include "host/posix/control.h"
 #include "host/posix/preflight.h"
@@ -485,11 +486,25 @@ static int role_inspect_darwin(int argc, char **argv) {
     return 0;
 }
 
-// This command line's words, which hand_over gives the x86-64 vmia.
+// This command line's words as they were given, which hand_over gives the x86-64 vmia. A copy:
+// the parser cuts some words in place (cli/command.c, take_mount: "-v HOST:GUEST" becomes "HOST"),
+// so argv after parsing is no longer the command line.
 static char **command_words;
 
+static void keep_command_words(int argc, char **argv) {
+    char **words = calloc((size_t)argc + 1, sizeof(*words));
+    if (!words) return;
+    for (int i = 0; i < argc; ++i)
+        if (!(words[i] = strdup(argv[i]))) {
+            while (i--) free(words[i]);
+            free(words);
+            return;
+        }
+    command_words = words;
+}
+
 int instance_role(int argc, char **argv) {
-    command_words = argv;
+    keep_command_words(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "boot-darwin")) return role_boot_darwin(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "boot-ios")) return role_boot_ios(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "snapshot-darwin")) return role_snapshot_darwin(argc, argv);
@@ -1039,21 +1054,20 @@ static void console_input_end(ConsoleInput *console) {
 
 // ---- vmia run, vmia restore -------------------------------------------------------------------------
 
-// ---- An x86-64 guest on Apple Silicon: the x86-64 vmia, under Rosetta ------------------------------
+// ---- An x86-64 guest on Apple Silicon: the x86_64 slice, under Rosetta ------------------------------
 //
-// This build's worker runs AArch64 guests; the x86-64 vmia beside it (X86_64_VMIA, built by
-// build_macos_cross.sh --arch x86_64 or build_macos_rosetta.sh) runs x86-64 ones, as its own
-// launcher, supervisor and worker. The guest's machine is what core reads: the ELF header of its
-// first program, found as the guest would find it (host/posix/program_machine.h), or its snapshot's
-// header (kernel_snapshot_source_machine), or --platform. For an x86-64 one this process becomes
-// that vmia, with this command line, before it starts anything: the instance, its name, -d and
-// what `vmia exec` and `vmia snapshot` reach are that vmia's (refactor/06-hosts.md section 6.4.7).
-// What cannot be told beforehand (a pack at a URL, a post-copy snapshot) stays here, and this
-// worker says it cannot run it.
+// vmia is one universal executable (host/darwin/slice.h). Its arm64 slice's worker runs AArch64
+// guests; its x86_64 slice runs x86-64 ones, as its own launcher, supervisor and worker: under
+// Rosetta on Apple Silicon, natively on an Intel Mac. The guest's machine is what core reads: the
+// ELF header of its first program, found as the guest would find it (host/posix/program_machine.h),
+// or its snapshot's header (kernel_snapshot_source_machine), or --platform. For an x86-64 one the
+// arm64 slice replaces this process with the x86_64 slice of the same executable, with this command
+// line, before it starts anything: the instance, its name, -d and what `vmia exec` and
+// `vmia snapshot` reach are the x86_64 slice's (refactor/06-hosts.md section 6.4.7). What cannot be
+// told beforehand (a pack at a URL, a post-copy snapshot) stays here, and this worker says it cannot
+// run it.
 
 #if defined(__aarch64__)
-#define X86_64_VMIA "vmia-x86_64"
-
 // The machine of the guest `spec` starts: 0 with *machine, or a negative errno when it cannot be
 // told before the instance starts.
 static int guest_machine(const RunSpec *spec, GuestMachine *machine) {
@@ -1093,28 +1107,44 @@ static int guest_machine(const RunSpec *spec, GuestMachine *machine) {
     return error;
 }
 
-// Becomes the x86-64 vmia when `spec` starts an x86-64 guest. Returns -1 for any other guest, and
-// INSTANCE_FAILED, with why, when that vmia cannot be started.
+// Becomes the x86_64 slice of this executable when `spec` starts an x86-64 guest: the same process,
+// the same descriptors and environment (posix_spawn with POSIX_SPAWN_SETEXEC, as execv, but with the
+// slice named). Returns -1 for any other guest, -2 when `--engine auto` (or unset) should fall back
+// to native `ir-jit` in this arm64 slice because Rosetta is absent (EBADARCH) or this vmia has no
+// x86_64 slice (EBADEXEC), and INSTANCE_FAILED, with why, when that slice cannot be started.
 static int hand_over(const RunSpec *spec) {
     GuestMachine machine;
     if (guest_machine(spec, &machine) || machine != GUEST_X86_64) return -1;
-    char executable[PATH_MAX], resolved[PATH_MAX], x86_64[PATH_MAX];
+    int can_auto_ir_jit = !spec->restore && (!spec->engine || strcmp(spec->engine, "auto") == 0);
+    char executable[PATH_MAX], resolved[PATH_MAX];
     uint32_t capacity = sizeof(executable);
     if (!command_words || _NSGetExecutablePath(executable, &capacity) || !realpath(executable, resolved))
-        return fail("an x86-64 guest: cannot find this executable, beside which the x86-64 vmia is");
-    *strrchr(resolved, '/') = '\0';
-    if (snprintf(x86_64, sizeof(x86_64), "%s/" X86_64_VMIA, resolved) >= (int)sizeof(x86_64))
-        return fail("an x86-64 guest: the path of the x86-64 vmia is too long");
-    if (access(x86_64, X_OK))
-        return fail("an x86-64 guest, and this vmia runs AArch64 ones: the x86-64 vmia, %s, is not there (%s)", x86_64,
-                    strerror(errno));
-    command_words[0] = x86_64;
-    fflush(NULL);
-    execv(x86_64, command_words);
-    if (errno == EBADARCH)
-        return fail("an x86-64 guest, which the x86-64 vmia runs under Rosetta, and Rosetta is not installed: "
-                    "install it with `softwareupdate --install-rosetta --agree-to-license`, then run this again");
-    return fail("an x86-64 guest: cannot start the x86-64 vmia %s: %s", x86_64, strerror(errno));
+        return fail("an x86-64 guest: cannot find this executable, whose x86_64 part runs it");
+    char *command = command_words[0];
+    command_words[0] = resolved;
+    posix_spawnattr_t attributes;
+    int error = posix_spawnattr_init(&attributes);
+    if (error) return fail("an x86-64 guest: %s", strerror(error));
+    error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETEXEC);
+    if (!error) error = darwin_spawn_slice(&attributes, CPU_TYPE_X86_64);
+    if (!error) {
+        fflush(NULL);
+        error = posix_spawn(NULL, resolved, NULL, &attributes, command_words, environ);
+    }
+    posix_spawnattr_destroy(&attributes);
+    command_words[0] = command;
+    // Without Rosetta the kernel will not run an x86_64 slice (EBADARCH); without an x86_64 slice
+    // (a thin arm64 vmia) it cannot honour the preference (EBADEXEC). When `--engine` is unset or
+    // `auto` (and not restoring a shadow snapshot), run the x86-64 guest natively in this arm64
+    // slice via `ir-jit`.
+    if ((error == EBADARCH || error == EBADEXEC) && can_auto_ir_jit) return -2;
+    if (error == EBADARCH)
+        return fail("an x86-64 guest, which --engine shadow / restore runs under Rosetta, and Rosetta is not installed: "
+                    "install it with `softwareupdate --install-rosetta --agree-to-license`, or use `--engine ir-jit`");
+    if (error == EBADEXEC)
+        return fail("an x86-64 guest, and this vmia (%s) has no x86_64 part: the release's vmia is universal "
+                    "(lipo -archs %s says x86_64 arm64), or use `--engine ir-jit`", resolved, resolved);
+    return fail("an x86-64 guest: cannot start the x86_64 part of %s: %s", resolved, strerror(error));
 }
 #endif
 
@@ -1171,6 +1201,7 @@ static int spawn_framebuffer_viewer(pid_t *viewer, char *control) {
     error = posix_spawn_file_actions_init(&actions);
     if (!error) {
         error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+        if (!error) error = darwin_spawn_slice(&attr, DARWIN_SLICE_SELF);
         for (int fd = 0; !error && fd <= STDERR_FILENO; ++fd)
             if (fcntl(fd, F_GETFD) >= 0) error = posix_spawn_file_actions_addinherit_np(&actions, fd);
         if (!error) error = posix_spawn(viewer, executable, &actions, &attr, argv, environ);
@@ -1227,21 +1258,92 @@ static void *host_clipboard_bridge_main(void *arg) {
     return NULL;
 }
 
+static uint64_t ir_cache_fnv1a(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(0x100000001b3);
+    }
+    return h;
+}
+
+static void prune_ir_jit_cache_dir(const char *dir_path) {
+    DIR *dir = opendir(dir_path);
+    if (!dir) return;
+    time_t now = time(NULL);
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char full[PATH_MAX];
+        if (snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name) >= (int)sizeof(full)) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        int is_tmp = strstr(de->d_name, ".tmp.") != NULL;
+        time_t max_age = is_tmp ? (time_t)3600 : (time_t)(30 * 86400);
+        if (now > st.st_mtime && (now - st.st_mtime) > max_age) (void)unlink(full);
+    }
+    closedir(dir);
+}
+
+static const char *prepare_ir_jit_cache_path(const RunSpec *spec, char *out, size_t cap) {
+    if (!spec || spec->restore || !spec->argv.count || !spec->argv.items[0]) return NULL;
+    if (!spec->engine || strcmp(spec->engine, "ir-jit") != 0) return NULL;
+    if (debug_option("no-translation-cache")) return NULL;
+    const char *share_opt = debug_option("shadow-share");
+    if (share_opt && strcmp(share_opt, "off") == 0) return NULL;
+
+    if (!spec->state_dir || !*spec->state_dir) return NULL;
+    char cdir[PATH_MAX], dir[PATH_MAX];
+    if (snprintf(cdir, sizeof(cdir), "%s/cache", spec->state_dir) >= (int)sizeof(cdir) ||
+        snprintf(dir, sizeof(dir), "%s/ir-jit", cdir) >= (int)sizeof(dir)) {
+        return NULL;
+    }
+    (void)mkdir(spec->state_dir, 0700);
+    (void)mkdir(cdir, 0700);
+    (void)mkdir(dir, 0700);
+    prune_ir_jit_cache_dir(dir);
+
+    char resolved_root[PATH_MAX];
+    const char *root_id = "";
+    if (spec->root.host && *spec->root.host) {
+        root_id = realpath(spec->root.host, resolved_root) ? resolved_root : spec->root.host;
+    } else if (spec->root_source && *spec->root_source) {
+        root_id = spec->root_source;
+    }
+    const char *cpu_id = (spec->cpu && *spec->cpu) ? spec->cpu : "default";
+    const char *prog_id = spec->argv.items[0];
+    static const char tag[] = "darwin-aarch64-ir-jit-x86_64-v1";
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    h = ir_cache_fnv1a(h, tag, sizeof(tag));
+    h = ir_cache_fnv1a(h, root_id, strlen(root_id) + 1u);
+    h = ir_cache_fnv1a(h, cpu_id, strlen(cpu_id) + 1u);
+    h = ir_cache_fnv1a(h, prog_id, strlen(prog_id) + 1u);
+    if (snprintf(out, cap, "%s/%016llx.ijc", dir, (unsigned long long)h) >= (int)cap) return NULL;
+    return out;
+}
+
 int instance_run(const RunSpec *spec) {
     // The viewer consumes Darwin scanout directly. No Wayland server in the worker.
     const char *refused = unsupported(spec);
     if (refused) return fail("%s", refused);
+    RunSpec local = *spec;
+    int mutated = 0;
 #if defined(__aarch64__)
-    int handed = hand_over(spec);
-    if (handed >= 0) return handed;
+    if (!spec->engine || strcmp(spec->engine, "ir-jit") != 0) {
+        int handed = hand_over(spec);
+        if (handed >= 0) return handed;
+        if (handed == -2) {
+            local.engine = "ir-jit";
+            mutated = 1;
+        }
+    }
 #endif
     int framebuffer = spec->gui && !strcmp(spec->gui, "framebuffer");
-    RunSpec local;
     if (framebuffer) {
-        local = *spec;
         local.gui = NULL;
-        spec = &local;
+        mutated = 1;
     }
+    if (mutated) spec = &local;
     pid_t viewer = -1;
     // -d: the instance is the child's; this process waits until its first worker says it runs
     // (host/posix/detach.h, WORKER_READY_FD).
@@ -1258,9 +1360,12 @@ int instance_run(const RunSpec *spec) {
         int error = darwin_serial_authorize(&serial, spec->serials[i].host, spec->serials[i].guest);
         if (error) return fail("--serial %s:%s: %s", spec->serials[i].host, spec->serials[i].guest, strerror(error));
     }
+    char ir_cache_path[PATH_MAX];
+    const char *ir_cache = prepare_ir_jit_cache_path(spec, ir_cache_path, sizeof(ir_cache_path));
     const InstanceSettings settings = {.gui_host = spec->gui && !strcmp(spec->gui, "host"),
                                        .egress = spec->egress, .serial = &serial, .record = spec->record,
-                                       .record_full = spec->record_full, .record_tid = spec->record_tid};
+                                       .record_full = spec->record_full, .record_tid = spec->record_tid,
+                                       .ir_jit_cache_path = ir_cache};
 #if !defined(__aarch64__)
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
         return fail("--engine hv is only supported on macOS Apple Silicon");
@@ -1329,7 +1434,8 @@ int instance_run(const RunSpec *spec) {
     }
     // Shadow's checkpoint reservation cannot map dyld_sim's fixed shared cache.
     // Keep ps/exec/stop available without putting a framebuffer guest in that layout.
-    if (spec->name && instance_host.snapshot && !framebuffer) {
+    int ir_jit = spec->engine && !strcmp(spec->engine, "ir-jit");
+    if (spec->name && instance_host.snapshot && !framebuffer && !ir_jit) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, gate) || socketpair(AF_UNIX, SOCK_STREAM, 0, stream)) {
             fail("cannot make the checkpoint channel: %s", strerror(errno));
             goto done;

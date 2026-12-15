@@ -12,6 +12,9 @@
 #   linux.snap            the same shell snapshotted by the Linux vmia, its default CPU baseline,
 #                         on the minirootfs unpacked into a directory
 #   *.before              what each printed before its snapshot
+#   xsave, xsave.want     tests/linux/xsave.c, static (musl), and what it prints under the Linux vmia
+#                         with --cpu x86-64-v3-crypto, the same with --debug shadow-emulate-xsave:
+#                         the guest's XSAVE family as Rosetta's x86-64 vmia emulates it
 #   MANIFEST              how each was made, and their SHA-256
 #
 # Each snapshot is first restored here, with the Linux vmia, and must count on: the native run is
@@ -131,6 +134,18 @@ counts_on page.snap "$fixtures/page.before" "$work/page.after"
     fail "linux.snap: the Linux vmia cannot restore it: $(tail -n 3 "$work/linux.after")"
 counts_on linux.snap "$fixtures/linux.before" "$work/linux.after"
 
+# The guest's XSAVE family (tests/linux/xsave.c): what the Mac's x86_64 slice, which emulates it
+# under Rosetta, must print; here the CPU's and the emulated one print it alike.
+"${ZIG:-zig}" cc -target x86_64-linux-musl -O1 -static "$root/tests/linux/xsave.c" -o "$fixtures/xsave" ||
+    fail 'xsave.c: zig cc'
+"$vmia" run --cpu x86-64-v3-crypto -v "$fixtures:/fixtures:ro" --root "$alpine_root" /fixtures/xsave \
+    >"$fixtures/xsave.want" 2>"$work/xsave.err" || fail "xsave: $(tail -n 3 "$fixtures/xsave.want" "$work/xsave.err")"
+"$vmia" run --cpu x86-64-v3-crypto --debug shadow-emulate-xsave -v "$fixtures:/fixtures:ro" --root "$alpine_root" \
+    /fixtures/xsave >"$work/xsave.emulated" 2>&1 || fail "xsave, emulated: $(tail -n 3 "$work/xsave.emulated")"
+cmp -s "$fixtures/xsave.want" "$work/xsave.emulated" ||
+    fail "xsave: the emulated XSAVE family prints otherwise: $(diff "$fixtures/xsave.want" "$work/xsave.emulated" | head -n 10)"
+say 'xsave: the emulated XSAVE family prints as the CPU does'
+
 # The CPU baseline a snapshot's header records (abi/cpu_model.h; core/snapshot/snapshot.c, get_cpu):
 # what the Mac's Rosetta must have whole for the restore.
 baseline() {
@@ -149,7 +164,8 @@ PY
     printf 'page.snap: %s; CPU baseline %s\n' "$page_how" "$(baseline "$fixtures/page.snap")"
     printf 'linux.snap: %s, its default CPU baseline (%s), --root the minirootfs unpacked\n' "$("$vmia" --version)" \
         "$(baseline "$fixtures/linux.snap")"
-    (cd "$fixtures" && sha256sum alpine-x86_64.tar.gz rootfs.pack page.snap linux.snap)
+    printf 'xsave: tests/linux/xsave.c (zig cc, x86_64-linux-musl, static); xsave.want: its output with --cpu x86-64-v3-crypto\n'
+    (cd "$fixtures" && sha256sum alpine-x86_64.tar.gz rootfs.pack page.snap linux.snap xsave xsave.want)
 } >"$fixtures/MANIFEST"
 tar -C "$work" -czf "$out/vmia-macos-check.tar.gz" vmia-macos-check
 say "wrote $out/vmia-macos-check.tar.gz"

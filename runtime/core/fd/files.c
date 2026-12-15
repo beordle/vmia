@@ -11,6 +11,7 @@
 #include "core/fd/sys_file.h"
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,16 +88,14 @@ KernelMount *kernel_files_mount(KernelFiles *files, const char *prefix, const Ke
     const KernelMount *old_cwd = context->cwd.mount;
     const KernelMount *old_root = context->root.mount;
     memmove(&context->mounts[index + 1], &context->mounts[index], (context->mount_count - index) * sizeof(KernelMount));
-    ++context->mount_count;
-    for (unsigned i = 0; i < context->mount_count; ++i) {
+    unsigned count = ++context->mount_count; // at most KERNEL_MOUNT_MAX, checked above
+    const KernelMount *last = &context->mounts[count - 1];
+    for (unsigned i = 0; i < count; ++i) {
         KernelMount *mount = &context->mounts[i];
-        if (mount->fallback >= &context->mounts[index] && mount->fallback < &context->mounts[context->mount_count - 1])
-            ++mount->fallback;
+        if (mount->fallback >= &context->mounts[index] && mount->fallback < last) ++mount->fallback;
     }
-    if (old_cwd >= &context->mounts[index] && old_cwd < &context->mounts[context->mount_count - 1])
-        context->cwd.mount = old_cwd + 1;
-    if (old_root >= &context->mounts[index] && old_root < &context->mounts[context->mount_count - 1])
-        context->root.mount = old_root + 1;
+    if (old_cwd >= &context->mounts[index] && old_cwd < last) context->cwd.mount = old_cwd + 1;
+    if (old_root >= &context->mounts[index] && old_root < last) context->root.mount = old_root + 1;
     KernelMount *mount = &context->mounts[index];
     *mount = (KernelMount){.ops = ops, .fs = fs, .root = root, .flags = flags, .prefix_length = (uint32_t)strlen(prefix)};
     mount->mountinfo_id = ++context->next_mountinfo_id;
@@ -821,9 +820,12 @@ int kernel_path_relink(const KernelPath *path, const KernelFsLink *link, char *o
     if (target[0] != '/') {
         // The directory that holds the link, then the target's leading "." and ".." on it.
         const char *whole = path->buffer;
-        keep = (size_t)(strrchr(whole, '/') - whole);
+        const char *last = strrchr(whole, '/');
+        assert(last); // a resolved path is absolute
+        keep = (size_t)(last - whole);
         for (;;) {
             size_t step = strcspn(target, "/");
+            assert(step <= length); // the target is `length` bytes and a NUL (KernelFsLink)
             if (step == 2 && target[0] == '.' && target[1] == '.')
                 while (keep && whole[--keep] != '/') {}
             else if (!(step == 1 && target[0] == '.'))
@@ -838,6 +840,7 @@ int kernel_path_relink(const KernelPath *path, const KernelFsLink *link, char *o
     if (slash) out[keep] = '/';
     memcpy(out + keep + slash, target, length);
     size_t used = keep + slash + length;
+    assert(used + trailing < KERNEL_PATH_MAX); // checked above
     if (trailing) out[used++] = '/';
     out[used] = 0;
     return 0;
@@ -1401,7 +1404,19 @@ static GuestFileDescription **descriptions_with(const KernelFiles *files, int pr
     }
     if (cwd) {
         const KernelFileOps *ops = guest_file_resource(cwd)->ops;
-        if (ops && (prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) found[total++] = cwd;
+        if (ops && (prepare ? ops->fork_prepare != NULL : ops->after_fork != NULL)) {
+            // The room counted for it may have gone to descriptors opened since they were counted.
+            if (total == cap) {
+                GuestFileDescription **grown = realloc(found, (cap + 1) * sizeof(*found));
+                if (!grown) {
+                    for (size_t i = 0; i < total; ++i) guest_file_release(found[i]);
+                    free(found);
+                    return NULL;
+                }
+                found = grown;
+            }
+            found[total++] = cwd;
+        }
     }
     qsort(found, total, sizeof(*found), by_address);
     size_t unique = 0;

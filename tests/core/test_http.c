@@ -355,7 +355,9 @@ static void put(Text *text, const void *data, size_t size) {
     if (text->size + size > text->capacity) {
         size_t capacity = text->capacity ? text->capacity : 256;
         while (capacity < text->size + size) capacity *= 2;
-        text->data = realloc(text->data, capacity);
+        char *grown = realloc(text->data, capacity);
+        if (!grown) abort();
+        text->data = grown;
         text->capacity = capacity;
     }
     memcpy(text->data + text->size, data, size);
@@ -504,7 +506,32 @@ static void test_mutated(void) {
     }
 }
 
+// A 206's Content-Range (http_parse_content_range): what a range read of a shared snapshot checks.
+static void test_content_range(void) {
+    uint64_t first = 1, last = 1, complete = 1;
+    CHECK(http_parse_content_range("bytes 0-99/1000", &first, &last, &complete));
+    CHECK_EQ(first, 0);
+    CHECK_EQ(last, 99);
+    CHECK_EQ(complete, 1000);
+    CHECK(http_parse_content_range(" Bytes 5-5/* ", &first, &last, &complete));
+    CHECK_EQ(first, 5);
+    CHECK_EQ(last, 5);
+    CHECK_EQ(complete, 0);
+    CHECK(http_parse_content_range("bytes 0-9223372036854775806/9223372036854775807", &first, &last, &complete));
+    static const char *const refused[] = {
+        NULL, "", "bytes", "bytes 1-0/10", "bytes 0-9/9", "bytes -1-5/10", "bytes 0--1/10", "bytes +0-1/10",
+        "bytes 0-1/-5", "bytes 0-1/10x", "bytes 0-1", "bytes 0 -1/10", "items 0-1/10", "bytes 0-1/10 2",
+        "bytes 0-1/99999999999999999999", "bytes 99999999999999999999-1/2",
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+        if (http_parse_content_range(refused[i], &first, &last, &complete))
+            fprintf(stderr, "Content-Range taken: %s\n", refused[i] ? refused[i] : "(none)");
+        CHECK(!http_parse_content_range(refused[i], &first, &last, &complete));
+    }
+}
+
 int main(void) {
+    test_content_range();
     test_framing();
     test_connect();
     test_refused();

@@ -1,5 +1,6 @@
 #include "command.h"
 
+#include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +41,7 @@ const char vmia_usage[] =
     "  --user UID[:GID], --allow-setuid\n"
     "  --platform linux/amd64|linux/arm64\n"
     "  --cpu BASELINE|host         the CPU the guest is shown\n"
-    "  --engine auto|hv|shadow     execution engine (default: auto)\n"
+    "  --engine auto|hv|shadow|ir-jit  execution engine (default: auto)\n"
     "  --insn-policy POLICY        what becomes of instructions that reveal the host\n"
     "  --egress direct|deny|socks5://HOST:PORT|http://HOST:PORT|wss://WISP_RELAY/\n"
     "  --dns RULES                 what becomes of the guest's DNS queries\n"
@@ -48,9 +49,9 @@ const char vmia_usage[] =
     "  --gui[=SETTINGS], --gpu, --audio, --serial HOST GUEST\n"
     "  --gui=host                  use macOS display services on Apple Silicon (experimental)\n"
     "  --sandbox KIND              the host's sandbox for the instance's processes\n"
-    "  --record /PATH             create a live, bounded VMIA recording (macOS and Linux)\n"
-    "  --record-full              include all syscall and HV entry/exit events\n"
-    "  --record-tid TID           record only this guest TID\n"
+    "  --record /PATH              create a live, bounded VMIA recording (macOS and Linux)\n"
+    "  --record-full               include all syscall and HV entry/exit events\n"
+    "  --record-tid TID            record only this guest TID\n"
     "  --trace[=CATEGORIES]        trace system calls and Binder: fs, net, mem, proc, sig, sync, binder\n"
     "  --debug KEY[=VALUE]         a debugging switch; --debug help lists them\n"
     "\n"
@@ -234,8 +235,8 @@ static int apply(const Report *report, const Option *option, char **values, RunS
         spec->platform = value;
     } else if (!strcmp(name, "--cpu")) spec->cpu = value;
     else if (!strcmp(name, "--engine")) {
-        if (strcmp(value, "auto") && strcmp(value, "hv") && strcmp(value, "shadow"))
-            return wrong(report, "--engine must be auto, hv, or shadow");
+        if (strcmp(value, "auto") && strcmp(value, "hv") && strcmp(value, "shadow") && strcmp(value, "ir-jit"))
+            return wrong(report, "--engine must be auto, hv, shadow, or ir-jit");
         spec->engine = value;
     }
     else if (!strcmp(name, "--insn-policy")) spec->insn_policy = value;
@@ -320,6 +321,7 @@ static int take_options(const Report *report, const char *what, unsigned command
             if (option->values != 1) return wrong(report, "%s takes %s", option->name, option->values ? "two words" : "no value");
             values[0] = equals + 1;
         } else if (!option->optional) {
+            assert(option->values <= 2); // the table's options take no more than two words
             for (unsigned i = 0; i < option->values; ++i) {
                 if (*at >= argc) return wrong(report, "%s needs %s", option->name, option->values == 1 ? "a value" : "two values");
                 values[i] = argv[(*at)++];

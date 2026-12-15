@@ -24,7 +24,7 @@
 //                   now, never anywhere else.
 //   jit neighbour [N] one thread rewrites a function at the end of a read-write-execute page N
 //                   times (default 20000) while another calls it, and two more write data into
-//                   the next page all the time: the engine watches that page too while it
+//                   the next page meanwhile: the engine watches that page too while it
 //                   translates the function (a block may run into it), and a write that faulted
 //                   meanwhile must be retried, never reach the guest as SIGSEGV.
 //   jit forms [N]   smc with every store form the engine can replay (engine/shadow/watch.h): byte,
@@ -48,8 +48,24 @@
 //                   engine's block buckets without its lock while they double (engine/shadow/
 //                   x86_64.c, grow_buckets_locked), and each call must return its own function's
 //                   value.
+//   jit remap [N]   rewrites functions in read-write-execute pages and calls them, N times (default
+//                   100000), a few times in each page, in batches: the main thread calls a batch of
+//                   functions, then writes them while two threads change the protection of pages
+//                   of another mapping, a bounded number of times for each batch, each change
+//                   splitting or merging the guest's memory regions: the engine drops a function's
+//                   translation at each write, in the write's fault, and must not read the memory
+//                   map meanwhile without the lock the changes hold (it read the tree of regions
+//                   while another thread rebuilt it, and the host process died of SIGSEGV: npm
+//                   under vmia).
+//
+// The threads beside the main thread in smc, neighbour, forms, dual and remap follow its rounds: a
+// bounded amount of work for each, then a wait on a futex for the next (await_turn), never a spin,
+// a sched_yield or a time limit, so that a run does the same work on a busy machine as on an idle
+// one.
 
 #define _GNU_SOURCE
+#include <limits.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -87,6 +103,44 @@ __attribute__((noinline)) static int call_site(Generated run) { return run(); }
 
 static atomic_int stop;
 static atomic_long spins;
+
+static void futex_wait(atomic_int *word, int value) {
+    syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, value, NULL, NULL, 0);
+}
+static void futex_wake(atomic_int *word) { syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0); }
+
+// Threads that follow the main thread's steps rather than run free: each does a bounded amount of
+// work for each step it sees, then sleeps until the next one, so that the work of a run is the
+// same on a busy machine as on an idle one and none of its threads takes the CPU from the others
+// while it waits (spinning threads, or ones yielding with sched_yield, made a run on a loaded
+// machine many times as long as on an idle one, natively too). The main thread waits for them on a
+// futex as well. No wait has a time limit.
+static atomic_int turn; // the main thread's steps, and one more when it stops
+static atomic_int progress, progress_waiting; // the followers' reports; whether the main thread waits for one
+
+static void next_turn(void) {
+    atomic_fetch_add(&turn, 1);
+    futex_wake(&turn);
+}
+// Waits for a step after `seen`, and returns it.
+static int await_turn(int seen) {
+    int now;
+    while ((now = atomic_load(&turn)) == seen) futex_wait(&turn, seen);
+    return now;
+}
+// A follower did something the main thread may wait for (after it stored what that was).
+static void report_progress(void) {
+    atomic_fetch_add(&progress, 1);
+    if (atomic_load(&progress_waiting)) futex_wake(&progress);
+}
+// Waits until `*value` is at least `least`, as reported by report_progress.
+static void await_at_least(atomic_long *value, long least) {
+    for (int seen; seen = atomic_load(&progress), atomic_load(value) < least;) {
+        atomic_store(&progress_waiting, 1);
+        if (atomic_load(&progress) == seen && atomic_load(value) < least) futex_wait(&progress, seen);
+        atomic_store(&progress_waiting, 0);
+    }
+}
 
 // A loop without system calls: an engine that wants the thread out of its code must interrupt it.
 static void *spin(void *unused) {
@@ -267,7 +321,7 @@ static int run_kicks(long count) {
 
 // ---- smc --------------------------------------------------------------------------------------
 
-enum { SMC_CALLERS = 3 };
+enum { SMC_CALLERS = 3, SMC_CALLS = 16 }; // SMC_CALLS: each caller's, at most, for each version
 
 static unsigned char *smc_code; // `mov eax, VERSION; ret`: a write changes only the imm32
 static atomic_long smc_version; // the newest version written, published after it
@@ -276,15 +330,17 @@ static atomic_long smc_stale;
 
 static void *smc_caller(void *argument) {
     long index = (long)(intptr_t)argument;
-    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
-        long version = atomic_load_explicit(&smc_version, memory_order_acquire);
-        int got = call_site((Generated)smc_code);
-        // A later version is fine (the writer went on meanwhile); an older one is code the engine
-        // translated from bytes it read before the write and kept after it.
-        if (got < version && !atomic_fetch_add(&smc_stale, 1))
-            printf("smc: caller %ld saw version %ld published and ran %d\n", index, version, got);
-        atomic_store_explicit(&smc_done[index], version, memory_order_release);
-    }
+    for (int seen = 0; seen = await_turn(seen), !atomic_load(&stop);)
+        for (int i = 0; i < SMC_CALLS; ++i) {
+            long version = atomic_load_explicit(&smc_version, memory_order_acquire);
+            int got = call_site((Generated)smc_code);
+            // A later version is fine (the writer went on meanwhile); an older one is code the engine
+            // translated from bytes it read before the write and kept after it.
+            if (got < version && !atomic_fetch_add(&smc_stale, 1))
+                printf("smc: caller %ld saw version %ld published and ran %d\n", index, version, got);
+            atomic_store_explicit(&smc_done[index], version, memory_order_release);
+            report_progress();
+        }
     return NULL;
 }
 
@@ -300,10 +356,11 @@ static int run_smc(long rounds) {
         int imm = (int)v;
         __atomic_store_n((int *)(void *)(smc_code + 1), imm, __ATOMIC_RELAXED);
         atomic_store_explicit(&smc_version, v, memory_order_release);
-        for (int i = 0; i < SMC_CALLERS; ++i)
-            while (atomic_load_explicit(&smc_done[i], memory_order_acquire) < v - 1) sched_yield();
+        next_turn();
+        for (int i = 0; i < SMC_CALLERS; ++i) await_at_least(&smc_done[i], v - 1);
     }
     atomic_store(&stop, 1);
+    next_turn();
     for (int i = 0; i < SMC_CALLERS; ++i) pthread_join(callers[i], NULL);
     if (atomic_load(&smc_stale)) return failed("smc", "a caller ran an older version than it saw published", atomic_load(&smc_stale));
     printf("ok smc %ld\n", rounds);
@@ -372,7 +429,8 @@ static int run_relink(long rounds) {
 
 // ---- neighbour --------------------------------------------------------------------------------
 
-enum { NEIGHBOUR_WRITERS = 2 };
+// For each version: each writer's stores and the caller's calls, at most.
+enum { NEIGHBOUR_WRITERS = 2, NEIGHBOUR_STORES = 256, NEIGHBOUR_CALLS = 16 };
 
 static unsigned char *neighbour_code; // two pages: the function 16 bytes before the second
 static atomic_long neighbour_version, neighbour_done, neighbour_stale, neighbour_writes;
@@ -380,18 +438,21 @@ static atomic_long neighbour_version, neighbour_done, neighbour_stale, neighbour
 static void *neighbour_caller(void *unused) {
     (void)unused;
     Generated run = (Generated)(void *)(neighbour_code + PAGE - 16);
-    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
-        long version = atomic_load_explicit(&neighbour_version, memory_order_acquire);
-        if (call_site(run) < version) atomic_fetch_add(&neighbour_stale, 1);
-        atomic_store_explicit(&neighbour_done, version, memory_order_release);
-    }
+    for (int seen = 0; seen = await_turn(seen), !atomic_load(&stop);)
+        for (int i = 0; i < NEIGHBOUR_CALLS; ++i) {
+            long version = atomic_load_explicit(&neighbour_version, memory_order_acquire);
+            if (call_site(run) < version) atomic_fetch_add(&neighbour_stale, 1);
+            atomic_store_explicit(&neighbour_done, version, memory_order_release);
+            report_progress();
+        }
     return NULL;
 }
 
 static void *neighbour_writer(void *argument) {
     volatile long *data = (volatile long *)(void *)(neighbour_code + PAGE) + (intptr_t)argument * 64;
     long writes = 0;
-    for (; !atomic_load_explicit(&stop, memory_order_relaxed); ++writes) data[writes % 64] = writes;
+    for (int seen = 0; seen = await_turn(seen), !atomic_load(&stop);)
+        for (int i = 0; i < NEIGHBOUR_STORES; ++i, ++writes) data[writes % 64] = writes;
     atomic_fetch_add(&neighbour_writes, writes);
     return NULL;
 }
@@ -409,9 +470,11 @@ static int run_neighbour(long rounds) {
         // watching both pages meanwhile.
         __atomic_store_n((int *)(void *)(neighbour_code + PAGE - 15), (int)v, __ATOMIC_RELAXED);
         atomic_store_explicit(&neighbour_version, v, memory_order_release);
-        while (atomic_load_explicit(&neighbour_done, memory_order_acquire) < v) sched_yield();
+        next_turn();
+        await_at_least(&neighbour_done, v);
     }
     atomic_store(&stop, 1);
+    next_turn();
     pthread_join(caller, NULL);
     for (int i = 0; i < NEIGHBOUR_WRITERS; ++i) pthread_join(writers[i], NULL);
     if (atomic_load(&neighbour_stale)) return failed("neighbour", "the caller ran an older version", atomic_load(&neighbour_stale));
@@ -422,7 +485,10 @@ static int run_neighbour(long rounds) {
 
 // ---- forms ------------------------------------------------------------------------------------
 
-enum { FORMS_CALLERS = 3, FORMS_COUNTERS = 2, FORMS_SPAN = 4 * PAGE };
+// For each version the main thread writes, each caller makes FORMS_CALLS calls, the neighbours
+// FORMS_SWEEPS sweeps and each counter FORMS_STORES stores, at most, before they wait for the next
+// (await_turn): they run while the main thread writes, and stop when it cannot go on.
+enum { FORMS_CALLERS = 3, FORMS_COUNTERS = 2, FORMS_SPAN = 4 * PAGE, FORMS_CALLS = 16, FORMS_SWEEPS = 4, FORMS_STORES = 64 };
 
 // 16 KiB: the function at the start, the counters at the end of its 4 KiB, a function at the start
 // of each other 4 KiB (each returns its index).
@@ -432,21 +498,24 @@ static long forms_counted[FORMS_COUNTERS];
 
 static void *forms_caller(void *argument) {
     long index = (long)(intptr_t)argument;
-    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
-        long version = atomic_load_explicit(&forms_version, memory_order_acquire);
-        int got = call_site((Generated)forms_code);
-        if (got < version && !atomic_fetch_add(&forms_stale, 1))
-            printf("forms: caller %ld saw version %ld published and ran %d\n", index, version, got);
-        atomic_store_explicit(&forms_done[index], version, memory_order_release);
-    }
+    for (int seen = 0; seen = await_turn(seen), !atomic_load(&stop);)
+        for (int i = 0; i < FORMS_CALLS; ++i) {
+            long version = atomic_load_explicit(&forms_version, memory_order_acquire);
+            int got = call_site((Generated)forms_code);
+            if (got < version && !atomic_fetch_add(&forms_stale, 1))
+                printf("forms: caller %ld saw version %ld published and ran %d\n", index, version, got);
+            atomic_store_explicit(&forms_done[index], version, memory_order_release);
+            report_progress();
+        }
     return NULL;
 }
 
 static void *forms_neighbours(void *unused) {
     (void)unused;
-    while (!atomic_load_explicit(&stop, memory_order_relaxed))
-        for (int i = 1; i < FORMS_SPAN / PAGE; ++i)
-            if (call_site((Generated)(void *)(forms_code + i * PAGE)) != i) atomic_fetch_add(&forms_wrong, 1);
+    for (int seen = 0; seen = await_turn(seen), !atomic_load(&stop);)
+        for (int sweep = 0; sweep < FORMS_SWEEPS; ++sweep)
+            for (int i = 1; i < FORMS_SPAN / PAGE; ++i)
+                if (call_site((Generated)(void *)(forms_code + i * PAGE)) != i) atomic_fetch_add(&forms_wrong, 1);
     return NULL;
 }
 
@@ -455,7 +524,8 @@ static void *forms_neighbours(void *unused) {
 static void *forms_counter(void *argument) {
     volatile long *word = (volatile long *)(void *)(forms_code + PAGE - 64) + (intptr_t)argument * 4;
     long counted = 0;
-    for (; !atomic_load_explicit(&stop, memory_order_relaxed); ++counted) *word = counted + 1;
+    for (int seen = 0; seen = await_turn(seen), !atomic_load(&stop);)
+        for (int i = 0; i < FORMS_STORES; ++i, ++counted) *word = counted + 1;
     forms_counted[(intptr_t)argument] = counted;
     return NULL;
 }
@@ -519,10 +589,11 @@ static int run_forms(long rounds) {
     for (long v = 1; v <= rounds; ++v) {
         forms_write(forms_code, (int)v, (int)(v % 8));
         atomic_store_explicit(&forms_version, v, memory_order_release);
-        for (int i = 0; i < FORMS_CALLERS; ++i)
-            while (atomic_load_explicit(&forms_done[i], memory_order_acquire) < v - 1) sched_yield();
+        next_turn();
+        for (int i = 0; i < FORMS_CALLERS; ++i) await_at_least(&forms_done[i], v - 1);
     }
     atomic_store(&stop, 1);
+    next_turn();
     for (int i = 0; i < FORMS_CALLERS; ++i) pthread_join(callers[i], NULL);
     pthread_join(neighbours, NULL);
     for (int i = 0; i < FORMS_COUNTERS; ++i) {
@@ -578,19 +649,21 @@ static int run_burst(long rounds) {
 
 // ---- dual -------------------------------------------------------------------------------------
 
-enum { DUAL_CALLERS = 2 };
+enum { DUAL_CALLERS = 2, DUAL_CALLS = 16 }; // DUAL_CALLS: each caller's, at most, for each version
 
 static unsigned char *dual_write_a, *dual_run_a, *dual_run_b;
 static atomic_long dual_version, dual_done[DUAL_CALLERS], dual_stale, dual_wrong;
 
 static void *dual_caller(void *argument) {
     long index = (long)(intptr_t)argument;
-    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
-        long version = atomic_load_explicit(&dual_version, memory_order_acquire);
-        if (call_site((Generated)dual_run_a) < version) atomic_fetch_add(&dual_stale, 1);
-        if (call_site((Generated)dual_run_b) != 99) atomic_fetch_add(&dual_wrong, 1);
-        atomic_store_explicit(&dual_done[index], version, memory_order_release);
-    }
+    for (int seen = 0; seen = await_turn(seen), !atomic_load(&stop);)
+        for (int i = 0; i < DUAL_CALLS; ++i) {
+            long version = atomic_load_explicit(&dual_version, memory_order_acquire);
+            if (call_site((Generated)dual_run_a) < version) atomic_fetch_add(&dual_stale, 1);
+            if (call_site((Generated)dual_run_b) != 99) atomic_fetch_add(&dual_wrong, 1);
+            atomic_store_explicit(&dual_done[index], version, memory_order_release);
+            report_progress();
+        }
     return NULL;
 }
 
@@ -621,10 +694,11 @@ static int run_dual(long rounds) {
         atomic_store_explicit(&dual_version, v, memory_order_release);
         if (v % 64 == 0 && mprotect(other, PAGE, v % 128 ? PROT_READ : PROT_READ | PROT_WRITE | PROT_EXEC))
             return failed("dual", "mprotect", v);
-        for (int i = 0; i < DUAL_CALLERS; ++i)
-            while (atomic_load_explicit(&dual_done[i], memory_order_acquire) < v - 1) sched_yield();
+        next_turn();
+        for (int i = 0; i < DUAL_CALLERS; ++i) await_at_least(&dual_done[i], v - 1);
     }
     atomic_store(&stop, 1);
+    next_turn();
     for (int i = 0; i < DUAL_CALLERS; ++i) pthread_join(callers[i], NULL);
     if (atomic_load(&dual_stale)) return failed("dual", "a caller ran an older version", atomic_load(&dual_stale));
     if (atomic_load(&dual_wrong)) return failed("dual", "the other file's function went wrong", atomic_load(&dual_wrong));
@@ -676,6 +750,90 @@ static int run_grow(long count) {
     return 0;
 }
 
+// ---- remap ------------------------------------------------------------------------------------
+
+enum {
+    REMAP_CHANGERS = 2,
+    REMAP_PAGES = 64, // of the mapping the changers split and merge
+    REMAP_WRITES_PER_PAGE = 4,
+    REMAP_BATCH = 256, // functions called, then written, at a time
+    REMAP_CHANGES_PER_BATCH = 32, // each changer's, while the main thread writes a batch
+};
+
+static unsigned char *remap_pages;
+static atomic_long remap_changes, remap_failed;
+static atomic_long remap_started; // changers that began a batch's changes, which the main thread waits for
+
+// Each changer flips the protection of its pages, one after another: every second page read-only
+// splits the mapping into REMAP_PAGES regions, and read-write again merges them. It makes
+// REMAP_CHANGES_PER_BATCH changes for each batch the main thread begins, and waits for the next:
+// the work of a run is the same on a busy machine as on an idle one, and the threads hand over to
+// each other once a batch, not once a call (every hand-over waits for the host's scheduler).
+static void *remap_changer(void *argument) {
+    long first = (long)(intptr_t)argument, changes = 0;
+    const long slots = REMAP_PAGES / (2 * REMAP_CHANGERS);
+    for (int seen = 0; seen = await_turn(seen), !atomic_load(&stop);) {
+        atomic_fetch_add(&remap_started, 1);
+        report_progress();
+        for (int i = 0; i < REMAP_CHANGES_PER_BATCH; ++i, ++changes) {
+            long page = 2 * first + changes % slots * 2 * REMAP_CHANGERS;
+            int protection = (changes / slots & 1) ? PROT_READ | PROT_WRITE : PROT_READ;
+            if (mprotect(remap_pages + page * PAGE, PAGE, protection)) atomic_fetch_add(&remap_failed, 1);
+        }
+    }
+    atomic_fetch_add(&remap_changes, changes);
+    return NULL;
+}
+
+static int run_remap(long rounds) {
+    // A function in each of many pages, each rewritten a few times only: an engine that stops
+    // watching a page written often (and checks its code instead) still takes the first writes of
+    // every page as faults.
+    long count = rounds / REMAP_WRITES_PER_PAGE + 1;
+    unsigned char *code = map_code((size_t)count * PAGE);
+    int *latest = calloc((size_t)count, sizeof *latest); // the version each function was last given
+    if (!code || !latest) return failed("remap", "mmap", 0);
+    void *pages = mmap(NULL, REMAP_PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return failed("remap", "mmap", 1);
+    remap_pages = pages;
+    for (long i = 0; i < count; ++i) emit_return(code + i * PAGE, 0);
+    pthread_t changers[REMAP_CHANGERS];
+    for (long i = 0; i < REMAP_CHANGERS; ++i)
+        if (pthread_create(&changers[i], NULL, remap_changer, (void *)(intptr_t)i)) return failed("remap", "pthread_create", i);
+    long wrong = 0;
+    for (long first = 1, batch = 1; first <= rounds; first += REMAP_BATCH, ++batch) {
+        long last = first + REMAP_BATCH - 1 < rounds ? first + REMAP_BATCH - 1 : rounds;
+        // Each function of the batch runs its last version, and the engine translates it and
+        // watches its page.
+        for (long v = first; v <= last; ++v) {
+            long at = v % count;
+            int got = call_site((Generated)(void *)(code + at * PAGE));
+            if (got != latest[at] && !wrong++) printf("remap: function %ld ran version %d, not %d\n", at, got, latest[at]);
+        }
+        // The changers begin; then each write faults on a watched page, and drops its function's
+        // translation in the fault, while they change the memory map.
+        next_turn();
+        await_at_least(&remap_started, REMAP_CHANGERS * batch);
+        for (long v = first; v <= last; ++v) {
+            long at = v % count;
+            __atomic_store_n((int *)(void *)(code + at * PAGE + 1), (int)v, __ATOMIC_RELAXED);
+            latest[at] = (int)v;
+        }
+    }
+    atomic_store(&stop, 1);
+    next_turn();
+    for (int i = 0; i < REMAP_CHANGERS; ++i) pthread_join(changers[i], NULL);
+    for (long at = 0; at < count; ++at) {
+        int got = call_site((Generated)(void *)(code + at * PAGE));
+        if (got != latest[at] && !wrong++) printf("remap: function %ld ran version %d, not %d\n", at, got, latest[at]);
+    }
+    if (wrong) return failed("remap", "a function ran an older version", wrong);
+    if (atomic_load(&remap_failed)) return failed("remap", "mprotect", atomic_load(&remap_failed));
+    if (!atomic_load(&remap_changes)) return failed("remap", "no protection changed", 0);
+    printf("ok remap %ld\n", rounds);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     long count = argc > 2 ? atol(argv[2]) : 20000;
@@ -688,6 +846,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "burst")) return run_burst(argc > 2 ? count : 2000);
     if (argc >= 2 && !strcmp(argv[1], "dual")) return run_dual(count);
     if (argc >= 2 && !strcmp(argv[1], "grow")) return run_grow(argc > 2 ? count : 200000);
-    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour|forms|burst|dual|grow [N]\n");
+    if (argc >= 2 && !strcmp(argv[1], "remap")) return run_remap(argc > 2 ? count : 100000);
+    fprintf(stderr, "usage: jit churn|kicks|smc|relink|neighbour|forms|burst|dual|grow|remap [N]\n");
     return 2;
 }

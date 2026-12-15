@@ -260,7 +260,7 @@ static int carry_out(int argc, char **argv) {
             if (rc) return rc;
             char msg[256] = {0};
             int serr = instance_postcopy_serve(command.output, tmp_snap, msg, sizeof(msg));
-            remove(tmp_snap);
+            (void)remove(tmp_snap);
             if (serr) {
                 fprintf(stderr, "vmia: %s\n", msg[0] ? msg : "postcopy serve failed");
                 return INSTANCE_FAILED;

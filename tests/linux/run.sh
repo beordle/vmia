@@ -17,6 +17,14 @@
 # process. LINUX_TEST_RUN_OPTIONS adds options to every guest's `vmia run` (below, where $run is set).
 # LINUX_TEST_ONLY="NAME ..." runs only the tests named (and builds everything): how a failure's
 # reproduction command runs one test alone (a test that reads what another wrote needs both named).
+# LINUX_TEST_SHARD=I/N runs only the I-th of N shards of the tests (and builds everything), so that
+# N machines share them (tests/linux/shard.sh). A test's shard follows from its family, the first
+# word of its name after the engine's prefix (shadow-compat-fuzz-smc, compat; park-native, park):
+# the tests of one family are in one shard, so a test may read what another of its family wrote
+# (the native run it is compared with, the snapshot it restores, the layers it reuses). A test that
+# reads what another family wrote names a group for both: `shard_group NAME` before the first of
+# them, `shard_group` after the last. OUT_DIR/selected.list names every test the run had, once: the
+# lists of the N shards together name each test of a run without LINUX_TEST_SHARD exactly once.
 #
 # A test that fails runs again alone, at once, and one that then passes is a flake: it fails the
 # run unless tests/flaky/known.txt registers it, and is labelled either way (tests/flaky/flaky.sh,
@@ -37,6 +45,8 @@ else
     trap 'status=$?; if [ "$status" = 0 ]; then rm -rf "$out"; else printf "logs and outputs of the tests kept in %s\n" "$out"; fi' EXIT
 fi
 out=$(CDPATH= cd -- "$out" && pwd)
+. "$here/shard.sh"
+linux_shard_init || exit 2
 
 part=${LINUX_TEST_PART:-}
 built=$out
@@ -90,6 +100,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/sparse.c" -o "$out/sparse"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Clocks, sleeps, getrandom, pipe2, timerfd and sched_yield, which core answers on every host.
@@ -144,6 +155,9 @@ fi
 "${CC:-cc}" -O1 -shared -fPIC -DLIBRARY_VALUE=2 "$here/share.c" -o "$out/libshare_b.so"
 # A program built for x86-64-v3.
 "${CC:-cc}" -O3 -march=x86-64-v3 "$here/march.c" -o "$out/march_v3"
+# The guest's XSAVE family, the CPU's and emulated (xsave.c), static and with glibc's lazy binding.
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/xsave.c" -o "$out/xsave"
+"${CC:-cc}" -O1 -Wl,-z,lazy "$here/xsave.c" -o "$out/xsave_dynamic"
 # Snapshots, FUSE and AF_UNIX sockets in the guest.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/snapshot.c" -o "$out/snapshot"
 "${CC:-cc}" -O1 -pthread "$here/snapshot.c" -o "$out/snapshot_dynamic"
@@ -169,6 +183,12 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_fdset_words.c" -o "$out/select_fdset_words"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_timeval.c" -o "$out/select_timeval"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/madvise_discard.c" -o "$out/madvise_discard"
+# Cross-architecture AArch64 guest + multi-segment PIC .so fixtures for Path B2 IR-JIT on x86-64 Linux.
+"$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie -pthread "$here/cross_aarch64.c" -o "$out/cross_aarch64"
+"$zig" cc -target aarch64-linux-musl -O2 -shared -fPIC -nostdlib -DDSO_SEED=0x1111222233334444ULL -DDSO_PAD=16384 \
+    -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_alpha.so"
+"$zig" cc -target aarch64-linux-musl -O2 -shared -fPIC -nostdlib -DDSO_SEED=0x5555666677778888ULL -DDSO_PAD=32768 \
+    -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_beta.so"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
@@ -232,6 +252,7 @@ if [ -z "$part" ] && [ "${LINUX_TEST_PARTS:-}" != all ]; then
         total=$((total + ${count:-0}))
         sed -n 's/^linux engine tests failed://p' "$out/part-$name.log" | tr ' ' '\n' | sed '/^$/d' >>"$out/failed.list"
     done
+    for name in $parts; do cat "$out/part-$name/selected.list" 2>/dev/null || :; done >"$out/selected.list"
     if [ -n "$failed" ]; then
         # A part that stopped before its verdict names no test, so the parts that failed are named too.
         printf 'linux engine tests failed:%s%s\n' "$failed" "$(tr '\n' ' ' <"$out/failed.list" | sed 's/^/ /;s/ $//')"
@@ -241,15 +262,36 @@ if [ -z "$part" ] && [ "${LINUX_TEST_PARTS:-}" != all ]; then
     exit 0
 fi
 [ -n "$part" ] || part=all
-# Whether this run's part has the test NAME.
+# The group the tests that follow are in, for their shard (LINUX_TEST_SHARD; see above).
+shard_group() { # [name]
+    group=${1:-}
+}
+group=
+: >"$out/selected.list"
+listed=' '
+# Whether this run's part and shard have the test NAME; the first time it has, NAME goes into
+# selected.list.
 selected() { # name
     if [ -n "${LINUX_TEST_ONLY:-}" ]; then
         case " $LINUX_TEST_ONLY " in *" $1 "*) ;; *) return 1 ;; esac
     fi
-    case $part in all) return 0 ;; esac
-    case $1 in
-        shadow-*) test "$part" = shadow ;;
-        *) test "$part" = shared ;;
+    if [ "$linux_shard_count" -gt 1 ]; then
+        # The family: the name's first word, after the engine's prefix.
+        family=${1#shadow-}
+        linux_shard_has "${group:-${family%%-*}}" || return 1
+    fi
+    case $part in
+        all) ;;
+        *)
+            case $1 in
+                shadow-*) test "$part" = shadow || return 1 ;;
+                *) test "$part" = shared || return 1 ;;
+            esac
+            ;;
+    esac
+    case $listed in
+        *" $1 "*) ;;
+        *) listed="$listed$1 " && printf '%s\n' "$1" >>"$out/selected.list" ;;
     esac
 }
 
@@ -461,6 +503,16 @@ expect shadow-sse-float 0 $run --root / "$out/sse_float"
 expect_same shadow-sse-float "$out/sse_float.want"
 expect shadow-interp-sse-float 0 timeout 300 $run --debug interp --cpu x86-64-v2 --root / "$out/sse_float"
 expect_same shadow-interp-sse-float "$out/sse_float.want"
+# The guest's XSAVE family as a v3 CPU has it: the host's XSAVE, and the engine's emulation of it for
+# a host without one (Rosetta 2; --debug shadow-emulate-xsave), which must print the same; glibc's
+# lazy binding saves the vector registers with XSAVE then (runtime/refactor/06-hosts.md 6.4.7).
+expect shadow-xsave 0 $run --cpu x86-64-v3-crypto --root / "$out/xsave"
+expect_line shadow-xsave stdout PASSED
+selected shadow-xsave && cp "$out/shadow-xsave.out" "$out/xsave.want"
+expect shadow-xsave-emulated 0 $run --cpu x86-64-v3-crypto --debug shadow-emulate-xsave --root / "$out/xsave"
+expect_same shadow-xsave-emulated "$out/xsave.want"
+expect shadow-xsave-emulated-dynamic 0 $run --cpu x86-64-v3-crypto --debug shadow-emulate-xsave --root / "$out/xsave_dynamic"
+expect_line shadow-xsave-emulated-dynamic stdout PASSED
 expect "shadow-spawn" 0 $run --root / "$out/spawn"
 expect_line "shadow-spawn" stdout PASSED
 
@@ -836,33 +888,49 @@ expect_line "shadow-jit-churn" stderr '.* recycles=[1-9][0-9]* .*'
 # watched before its bytes are read).
 expect "shadow-jit-kicks" 0 $run --root / "$out/jit" kicks
 expect_line "shadow-jit-kicks" stdout 'ok kicks 20000'
-# smc, relink, neighbour and dual wait for the other threads each round, so their time grows with
-# the CPUs' load as natively (several hundred times on a loaded machine): 5000 rounds keep them in
-# the limit there; tests/stress repeats them for more.
+# In smc, neighbour, forms, dual and remap the other threads follow the main thread's rounds, a
+# bounded amount of work for each, and wait on a futex for the next (jit.c, await_turn); none spins
+# or yields while it waits, and none has a time limit but the harness's (EXPECT_HUNG): when the
+# callers ran free and the main thread yielded until they caught up, eight runs of forms 5000 at
+# once took 190 s each on 4 CPUs (now under a second). tests/stress repeats them for more.
 expect "shadow-jit-smc" 0 $run --root / "$out/jit" smc 5000
 expect_line "shadow-jit-smc" stdout 'ok smc 5000'
 # Jumps the engine links and unlinks while other threads run them (each rel32 changes whole),
 # and writes into a page the engine watches only while it translates the code before it (a write
 # that faulted meanwhile is retried). Each failed within a second on several CPUs before.
-expect "shadow-jit-relink" 0 timeout 120 $run --root / "$out/jit" relink 5000
+expect "shadow-jit-relink" 0 $run --root / "$out/jit" relink 5000
 expect_line "shadow-jit-relink" stdout 'ok relink 5000'
-expect "shadow-jit-neighbour" 0 timeout 120 $run --root / "$out/jit" neighbour 5000
+expect "shadow-jit-neighbour" 0 $run --root / "$out/jit" neighbour 5000
 expect_line "shadow-jit-neighbour" stdout 'ok neighbour 5000'
 # Code rewritten by every store form the engine replays, with other code in the same 16 KiB and
 # data the guest counts in the same page (engine/shadow/watch.h); functions written a byte at a
 # time, which the engine stops replaying; and code rewritten through the writable view of an
 # anonymous file mapped twice, beside another file's code.
-expect "shadow-jit-forms" 0 timeout 120 $run --root / "$out/jit" forms 5000
+expect "shadow-jit-forms" 0 $run --root / "$out/jit" forms 5000
 expect_line "shadow-jit-forms" stdout 'ok forms 5000'
-expect "shadow-jit-burst" 0 timeout 120 $run --root / "$out/jit" burst
+expect "shadow-jit-burst" 0 $run --root / "$out/jit" burst
 expect_line "shadow-jit-burst" stdout 'ok burst 2000'
-expect "shadow-jit-dual" 0 timeout 120 $run --root / "$out/jit" dual 5000
+expect "shadow-jit-dual" 0 $run --root / "$out/jit" dual 5000
 expect_line "shadow-jit-dual" stdout 'ok dual 5000'
 # More blocks than the lookup table holds, translated while three threads call ones already run:
 # the misses look in the block buckets without the engine's lock while they double.
-expect "shadow-jit-grow" 0 timeout 120 $run --debug shadow-stats --root / "$out/jit" grow
+expect "shadow-jit-grow" 0 $run --debug shadow-stats --root / "$out/jit" grow
 expect_line "shadow-jit-grow" stdout 'ok grow 200000'
 expect_line "shadow-jit-grow" stderr '.* bucket_bytes=2097152 .*'
+# Code rewritten in many pages while other threads split and merge the guest's memory regions:
+# what a write fault drops reads the memory map only with the memory's lock, never while a change
+# rebuilds it (each run of 100000 rewrites killed the host process with SIGSEGV before). By default
+# each write makes its page writable again (the worker cannot replay stores in its cage); without
+# the system call filter the engine replays them instead (host/linux/shadow_x86_64.c, write_guest).
+# The main thread calls a batch of functions, then writes them while the two changers make a
+# bounded number of changes each; they hand over once a batch, not once a call. (When the changers
+# went two changes per call, one could go to sleep after the main thread's last call and never be
+# woken: the run hung, 124 under its old 120-second limit, in 10 of 11 attempts on CI's 32 CPUs.)
+expect "shadow-jit-remap" 0 $run --root / "$out/jit" remap
+expect_line "shadow-jit-remap" stdout 'ok remap 100000'
+expect "shadow-jit-remap-replay" 0 $run --debug no-seccomp --debug shadow-stats --root / "$out/jit" remap
+expect_line "shadow-jit-remap-replay" stdout 'ok remap 100000'
+expect_line "shadow-jit-remap-replay" stderr '.* watch_replays=[1-9][0-9]* .*'
 
 # Direct calls whose callee returns elsewhere, leaves by longjmp, faults, is interrupted by
 # signals, is rewritten, unmapped or made non-executable, and calls itself 100000 deep
@@ -1118,6 +1186,15 @@ if selected shadow-rw-whole && ! cmp -s "$out/shadow-rw-whole-native.out" "$out/
     diff "$out/shadow-rw-whole-native.out" "$out/shadow-rw-whole.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-rw-whole-output"
 fi
+# Files of terabytes that hold a few bytes, in tmpfs (tests/linux/sparse.c): they cost what they
+# hold, and what a shrink took reads as zero again, against the host kernel's answer.
+expect shadow-sparse-native 0 "$out/sparse"
+expect shadow-sparse 0 $run --root / "$out/sparse"
+if selected shadow-sparse && ! cmp -s "$out/shadow-sparse-native.out" "$out/shadow-sparse.out"; then
+    printf 'shadow-sparse: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-sparse-native.out" "$out/shadow-sparse.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-sparse-output"
+fi
 # copy_file_range, sendfile and posix_fadvise (tests/linux/copy.c) as the host kernel answers them,
 # on a host directory (whose files the host copies between) and on the instance's /tmp (tmpfs).
 rm -rf "$out/copy-native" "$out/copy-host" && mkdir -p "$out/copy-native" "$out/copy-host"
@@ -1281,6 +1358,10 @@ if selected "shadow-immutable-changed"; then
         'vmia: /etc/issue changed in a layer declared immutable; refusing it (ESTALE)'
     wait "$changer" || true
 fi
+# etc/lib names /usr/lib inside the guest's root, but the host's /usr/lib outside it: what walks OUT
+# afterwards (an upload of the checks' output, a cp -r) would go down the host's tree, into
+# directories it may not read (Ubuntu's /usr/lib/ssl/private).
+rm -f "$immutable/lower/etc/lib"
 
 # Credentials (runtime/refactor/15-credentials.md). The expectations are Linux's: as root, the host
 # kernel checks them first.
@@ -1295,6 +1376,7 @@ while [ "$path" != / ]; do
     esac
     path=$(dirname "$path")
 done
+[ "$(id -u)" = 0 ] || ! selected cred-host-root || printf 'cred-host-root: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected cred-host-root; then
     rm -rf "$cred_base/cred-host"
     mkdir -m 755 "$cred_base/cred-host"
@@ -1305,6 +1387,7 @@ fi
 # not own it, as on a CI runner): another guest user's FIFOs and sockets are theirs all the same,
 # marker files that every open in the mount looks for (core/fs/hostfs.h, KernelHostfsLower.may_record).
 # Run as root, the worker drops to an ordinary host user, nobody, whose root is root's.
+[ "$(id -u)" = 0 ] || ! selected shadow-special-refused-root || printf 'shadow-special-refused-root: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected shadow-special-refused-root; then
     if command -v setpriv >/dev/null 2>&1; then
         refused=$(mktemp -d /tmp/vmia-refused.XXXXXX)
@@ -1324,6 +1407,7 @@ if [ "$(id -u)" = 0 ] && selected shadow-special-refused-root; then
 fi
 # The same where the root is the user's but on a read-only host mount with a writable /tmp below
 # it, as systemd's ProtectSystem=strict and PrivateTmp make a CI runner's "/".
+[ "$(id -u)" = 0 ] || ! selected shadow-special-readonly-root || printf 'shadow-special-readonly-root: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected shadow-special-readonly-root; then
     if command -v setpriv >/dev/null 2>&1 && command -v unshare >/dev/null 2>&1; then
         readonly_root=$(mktemp -d /tmp/vmia-readonly.XXXXXX)
@@ -1415,6 +1499,7 @@ fi
 # The CI runner's service runs with systemd's RestrictSUIDSGID=yes, as an ordinary user: a host call
 # that would give a file a set-ID bit is EPERM. As root, the worker drops to nobody and runs under
 # the same filter (restrict_suid.c), and the checks above must pass all the same.
+[ "$(id -u)" = 0 ] || ! selected shadow-cred-restricted || printf 'shadow-cred-restricted: skipped (needs root)\n'
 if [ "$(id -u)" = 0 ] && selected shadow-cred-restricted; then
     if ! command -v setpriv >/dev/null 2>&1; then
         printf 'shadow-cred-restricted: skipped (no setpriv to drop to an ordinary host user)\n'
@@ -1950,6 +2035,8 @@ expect_line "$test_name" stdout 'count 59'
 expect_line "$test_name" stdout done
 # The guest machine of a program in a root, and of a snapshot, as macOS's AArch64 vmia reads them
 # to hand an x86-64 guest to its x86-64 vmia (refactor/06-hosts.md section 6.4.7): x86-64 here.
+# It reads the snapshot of shadow-snapshot-confined: in that family's shard.
+shard_group snapshot
 test_name=shadow-program-machine
 if selected "$test_name"; then
     if command -v python3 >/dev/null 2>&1; then
@@ -1960,6 +2047,7 @@ if selected "$test_name"; then
         expect "$test_name" 0 "$out/program_machine" "$confined" /counter "$out/shadow-snapshot-confined.snap"
     fi
 fi
+shard_group
 test_name=shadow-snapshot-confined-lazy
 expect "$test_name" 0 $restore --lazy --root "$confined" "$out/shadow-snapshot-confined.snap"
 expect_line "$test_name" stdout 'count 59'
@@ -2436,6 +2524,8 @@ expect serial-guest-name 125 $run --root / --serial /dev/null /dev/ttyS0 /bin/tr
 expect_line serial-guest-name stderr 'vmia: --serial /dev/null /dev/ttyS0: the guest.s port is /dev/ttyUSBn or /dev/ttyACMn'
 expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
+expect irjit-aarch64-closure 0 $run --root / "$out/cross_aarch64" "$out"
+expect_line irjit-aarch64-closure stdout 'AARCH64_ON_X86_64_LINUX_OK'
 
 flaky_done
 if [ -n "$failed" ]; then

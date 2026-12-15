@@ -118,7 +118,10 @@ static void set_code_segment(X86ThreadState *state, uint16_t cs, uint64_t rip) {
     int was = in_compat(state), will = cs == USER32_CS;
     if (!was && will) {
         memcpy(state->compat_high, &state->saved_r8, sizeof(state->compat_high));
-        for (uint64_t *r = &state->saved_rax; r <= &state->saved_rdi; ++r) *r = (uint32_t)*r;
+        // Each by name: walking a pointer from saved_rax would leave the one field it points into.
+        uint64_t *const low[] = {&state->saved_rax, &state->saved_rcx, &state->saved_rdx, &state->saved_rbx,
+                                 &state->saved_rsp, &state->saved_rbp, &state->saved_rsi, &state->saved_rdi};
+        for (size_t i = 0; i < sizeof(low) / sizeof(low[0]); ++i) *low[i] = (uint32_t)*low[i];
     } else if (was && !will) {
         memcpy(&state->saved_r8, state->compat_high, sizeof(state->compat_high));
     }
@@ -180,6 +183,7 @@ static int decode_at(Insn *insn, uint64_t rip, size_t length, X86SystemOp op) {
         X86CompatKind kind = compat ? x86_compat_kind(&insn->d) : X86_COMPAT_INVALID;
         return kind == X86_COMPAT_EMULATED || kind == X86_COMPAT_ENTER ? 0 : -1;
     }
+    if (op == X86_SYSTEM_XSAVE) return x86_insn_xsave_family(&insn->d) ? 0 : -1;
     if (op == X86_SYSTEM_PUSHF || op == X86_SYSTEM_POPF)
         return !insn->d.has_vex && insn->d.map == 0 && insn->d.opcode == (op == X86_SYSTEM_PUSHF ? 0x9cu : 0x9du) ? 0 : -1;
     return x86_insn_system(&insn->d) == op ? 0 : -1;
@@ -501,6 +505,108 @@ static void keep_x87_pointers(const X86ThreadState *state, unsigned char *saved,
     memcpy(saved + 16, &fdp, 8);
 }
 
+// ---- XSAVE's family on a host that runs none (Rosetta 2) -----------------------------------------
+//
+// X86ShadowSpace.emulate_xsave: the thread state's area is XSAVE's standard format, which the engine
+// fills with FXSAVE and the upper halves of ymm0-15 (shadow_entry.S, X86_SAVE_FXSAVE), x87, SSE and
+// AVX alone. The guest's XSAVE, XSAVEOPT and XSAVEC store from it and its XRSTOR loads into it, in
+// memory, as the CPU would: what is stored and where (the standard format, or the compacted one,
+// which for these three components is the same offsets), and the header. XSAVEOPT stores as XSAVE,
+// which the guest cannot tell apart (it only skips what it may). A component the thread's XSTATE_BV
+// has clear is in its initial state: XSAVE clears its bit, XSAVEC does not store it. XSAVES and
+// XRSTORS (supervisor state, which no guest's CPU has here) raise #UD.
+
+enum { EMULATED_X87 = 1, EMULATED_SSE = 2, EMULATED_AVX = 4, EMULATED_AVX_OFFSET = 576, EMULATED_AVX_BYTES = 256 };
+
+static int emulating_xsave(const X86ThreadState *state) { return state->use_xsaveopt == X86_SAVE_FXSAVE; }
+
+// Stores the components `rfbm` of the thread state into `image`, the guest's area as it was.
+static void emulated_store(const X86ThreadState *state, int compacted, uint64_t rfbm, unsigned char *image) {
+    const unsigned char *saved = x86_xsave_area((X86ThreadState *)state);
+    uint64_t saved_bv;
+    memcpy(&saved_bv, saved + 512, 8);
+    rfbm &= state->xsave_mask;
+    uint64_t in_use = saved_bv & rfbm;
+    uint64_t written = compacted ? in_use : rfbm; // XSAVEC stores only what is not in its initial state
+    if (written & EMULATED_X87) memcpy(image, saved, 24), memcpy(image + 32, saved + 32, 128);
+    if (rfbm & (EMULATED_SSE | EMULATED_AVX)) memcpy(image + 24, saved + 24, 8); // MXCSR, MXCSR_MASK
+    if (written & EMULATED_SSE) memcpy(image + 160, saved + 160, 256);
+    if (written & EMULATED_AVX) memcpy(image + EMULATED_AVX_OFFSET, saved + EMULATED_AVX_OFFSET, EMULATED_AVX_BYTES);
+    if (compacted) {
+        uint64_t header[8] = {in_use, rfbm | UINT64_C(1) << 63};
+        memcpy(image + 512, header, sizeof(header));
+    } else {
+        uint64_t bv;
+        memcpy(&bv, image + 512, 8);
+        bv = (bv & ~rfbm) | in_use;
+        memcpy(image + 512, &bv, 8);
+    }
+}
+
+// Loads the components `load` of the XSAVE image `area` (checked as XRSTOR checks it) into the
+// thread state: the image's, or a component's initial state where its XSTATE_BV has it clear.
+static void emulated_load(X86ThreadState *state, const unsigned char *area, uint64_t load) {
+    unsigned char *saved = x86_xsave_area(state);
+    uint64_t header[2];
+    memcpy(header, area + 512, sizeof(header));
+    load &= state->xsave_mask;
+    uint64_t from = header[0] & load;
+    if (load & EMULATED_X87) {
+        if (from & EMULATED_X87) {
+            memcpy(saved, area, 24), memcpy(saved + 32, area + 32, 128);
+        } else { // FNINIT's: FCW 0x37f, the rest zero, every register empty
+            memset(saved, 0, 24), memset(saved + 32, 0, 128);
+            saved[0] = 0x7f, saved[1] = 0x03;
+        }
+    }
+    // MXCSR: from an area with SSE or AVX state; of a compacted one, only with SSE state.
+    if (header[1] >> 63 ? from & EMULATED_SSE : load & (EMULATED_SSE | EMULATED_AVX)) memcpy(saved + 24, area + 24, 4);
+    if (load & EMULATED_SSE) {
+        if (from & EMULATED_SSE) memcpy(saved + 160, area + 160, 256);
+        else memset(saved + 160, 0, 256);
+    }
+    if (load & EMULATED_AVX) {
+        if (from & EMULATED_AVX) memcpy(saved + EMULATED_AVX_OFFSET, area + EMULATED_AVX_OFFSET, EMULATED_AVX_BYTES);
+        else memset(saved + EMULATED_AVX_OFFSET, 0, EMULATED_AVX_BYTES);
+    }
+    // Each component loaded now holds its values, its initial state's included.
+    uint64_t bv;
+    memcpy(&bv, saved + 512, 8);
+    bv |= load;
+    memcpy(saved + 512, &bv, 8);
+}
+
+// XSAVE, XSAVEOPT, XSAVEC in 64-bit code (X86_SYSTEM_XSAVE); 32-bit code's are vector_image's.
+static void store_extended_state(Insn *insn) {
+    X86ThreadState *state = insn->state;
+    const X86Decoded *d = &insn->d;
+    unsigned group = (d->modrm >> 3) & 7u;
+    int compacted = d->opcode == 0xc7;
+    if (!emulating_xsave(state) || (compacted && group != 4)) { // XSAVES, XRSTORS
+        invalid_opcode(insn);
+        return;
+    }
+    uint64_t address = x86_insn_operand_address(d, insn->raw, state, insn->next);
+    if (address & 63) {
+        general_protection(insn);
+        return;
+    }
+    uint64_t xcr0 = 0;
+    if (guest_cpu_x86_xgetbv(&x86_shadow_host(state)->policy.cpu, 0,
+                             guest_host_cpu()->model.words[GUEST_CPU_X86_XCR0], &xcr0)) {
+        invalid_opcode(insn); // no OSXSAVE: XSAVE raises #UD
+        return;
+    }
+    uint64_t rfbm = ((uint64_t)(uint32_t)state->saved_rdx << 32 | (uint32_t)state->saved_rax) & xcr0;
+    size_t size = EMULATED_AVX_OFFSET + (rfbm & EMULATED_AVX ? EMULATED_AVX_BYTES : 0);
+    _Alignas(64) unsigned char image[EMULATED_AVX_OFFSET + EMULATED_AVX_BYTES];
+    if (read_guest(insn, address, image, size)) return;
+    x86_shadow_guest_fip(state);
+    emulated_store(state, compacted, rfbm, image);
+    if (access_guest(insn, address, image, size, 1)) return;
+    state->saved_rip = insn->next;
+}
+
 // Loads the components `load` of the XSAVE image at `area` (REX.W's format with rex_w, else the
 // 32-bit one) into the thread state's (x86_xsave_area). The CPU reads the image: XRSTOR loads only
 // `load`, and XSAVE stores only those into the thread state's, so the live registers in between,
@@ -514,7 +620,9 @@ static void load_extended(X86ThreadState *state, const void *area, uint64_t load
 #define VECTOR_CLOBBERS                                                                                         \
     "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", \
         "xmm12", "xmm13", "xmm14", "xmm15", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)"
-    if (rex_w)
+    if (emulating_xsave(state))
+        emulated_load(state, area, load);
+    else if (rex_w)
         __asm__ volatile("xrstor64 (%0)\n\txsave64 (%1)" : : "r"(area), "r"(saved), "a"(load_low), "d"(load_high) : VECTOR_CLOBBERS);
     else
         __asm__ volatile("xrstor (%0)\n\txsave64 (%1)" : : "r"(area), "r"(saved), "a"(load_low), "d"(load_high) : VECTOR_CLOBBERS);
@@ -538,9 +646,12 @@ static void restore_extended_state(Insn *insn) {
         general_protection(insn);
         return;
     }
-    uint32_t low, high;
-    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
-    uint64_t xcr0 = (uint64_t)high << 32 | low;
+    uint64_t xcr0 = guest_host_cpu()->model.words[GUEST_CPU_X86_XCR0]; // the host's record: no XGETBV
+    if (!emulating_xsave(state)) {
+        uint32_t low, high;
+        __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+        xcr0 = (uint64_t)high << 32 | low;
+    }
     uint64_t requested = (uint64_t)(uint32_t)state->saved_rdx << 32 | (uint32_t)state->saved_rax;
     uint64_t header[8];
     uint32_t mxcsr;
@@ -706,14 +817,15 @@ static void decimal_adjust(Insn *insn, uint8_t op, uint8_t imm) {
     state->saved_rip = insn->next;
 }
 
-// PUSH of a segment register with a 32-bit operand: ESP moves by 4, and the selector is written
-// with a 16-bit store, which leaves the slot's upper half as it was (as current Intel CPUs do; the
-// SDM allows that or a zero extension).
+// PUSH of a segment register with a 32-bit operand: ESP moves by 4, and the selector goes into the
+// slot as the guest's vendor's CPU puts it there (the SDM allows either): Intel's with a 16-bit
+// store, which leaves the slot's upper half as it was, AMD's zero-extended to 32 bits. Measured:
+// compat_fuzz's stack hash on an AMD EPYC 7763, of the cases that push one (refactor/37-ir.md, 11.6).
 static void push_selector32(Insn *insn, uint16_t selector) {
     X86ThreadState *state = insn->state;
     uint64_t rsp = stack_address(state, x86_guest_rsp(state) - 4);
-    uint32_t slot;
-    if (read_guest(insn, rsp, &slot, 4)) return;
+    uint32_t slot = 0;
+    if (!guest_amd(state) && read_guest(insn, rsp, &slot, 4)) return;
     slot = (slot & 0xffff0000u) | selector;
     if (access_guest(insn, rsp, &slot, 4, 1)) return;
     x86_set_guest_rsp(state, rsp);
@@ -787,8 +899,13 @@ static void vector_image(Insn *insn, unsigned group, int xsavec) {
     if (read_guest(insn, address, image, size)) return;
     memcpy(original, image, size);
     x86_shadow_guest_fip(state);
-    store_extended(state, fx ? IMAGE_FXSAVE : xsavec ? IMAGE_XSAVEC : group == 6 ? IMAGE_XSAVEOPT : IMAGE_XSAVE, rfbm,
-                   image);
+    if (emulating_xsave(state) && fx) // FXSAVE's legacy area: x87, MXCSR and the XMM registers
+        memcpy(image, x86_xsave_area(state), 416);
+    else if (emulating_xsave(state))
+        emulated_store(state, xsavec, rfbm, image);
+    else
+        store_extended(state, fx ? IMAGE_FXSAVE : xsavec ? IMAGE_XSAVEC : group == 6 ? IMAGE_XSAVEOPT : IMAGE_XSAVE,
+                       rfbm, image);
     // What 32-bit code's leaves as it was: xmm8-15, the upper halves of ymm8-15 and zmm8-15, zmm16-31.
     uint64_t xcomp_bv = 0, offset, bytes;
     if (!fx) memcpy(&xcomp_bv, image + 520, 8);
@@ -969,11 +1086,27 @@ static void store_fpu_environment(Insn *insn) {
                      : "eax", "edx", "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", \
                        "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "st", "st(1)",     \
                        "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)")
-    if (save && o16) STORE_AS(".byte 0x66\n\tfnsave");
+#define FX_STORE_AS(insn_text)                                                                                  \
+    __asm__ volatile("stmxcsr %[m]\n\tfxrstor64 (%[img])\n\t" insn_text " (%[out])\n\tfxsave64 (%[img])\n\t"       \
+                     "fninit\n\tldmxcsr %[m]"                                                                    \
+                     : [m] "+m"(mxcsr)                                                                          \
+                     : [img] "r"(after), [out] "r"(image)                                                       \
+                     : "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", \
+                       "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "st", "st(1)", "st(2)", "st(3)",  \
+                       "st(4)", "st(5)", "st(6)", "st(7)")
+    // A host without XSAVE (emulating_xsave): FXRSTOR and FXSAVE, of x87 and SSE, which are all
+    // FNSTENV and FNSAVE see and change.
+    if (emulating_xsave(state)) {
+        if (save && o16) FX_STORE_AS(".byte 0x66\n\tfnsave");
+        else if (save) FX_STORE_AS("fnsave");
+        else if (o16) FX_STORE_AS(".byte 0x66\n\tfnstenv");
+        else FX_STORE_AS("fnstenv");
+    } else if (save && o16) STORE_AS(".byte 0x66\n\tfnsave");
     else if (save) STORE_AS("fnsave");
     else if (o16) STORE_AS(".byte 0x66\n\tfnstenv");
     else STORE_AS("fnstenv");
 #undef STORE_AS
+#undef FX_STORE_AS
     if (guest_amd(state)) {
         // FOP, FIP and FDP the image's, which XRSTOR loaded, but not from the CPU: an AMD CPU
         // loses them while FSW.ES is clear whenever the host kernel saves its registers
@@ -1057,6 +1190,7 @@ void x86_shadow_system(X86ThreadState *state, uint64_t guest_rip, uint64_t info)
     case X86_SYSTEM_RDPKRU: protection_keys(&insn, 0); return;
     case X86_SYSTEM_WRPKRU: protection_keys(&insn, 1); return;
     case X86_SYSTEM_XRSTOR: restore_extended_state(&insn); return;
+    case X86_SYSTEM_XSAVE: store_extended_state(&insn); return;
     case X86_SYSTEM_FPENV: store_fpu_environment(&insn); return;
     case X86_SYSTEM_PUSHF: push_or_pop_flags(&insn, 0); return;
     case X86_SYSTEM_POPF: push_or_pop_flags(&insn, 1); return;

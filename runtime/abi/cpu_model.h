@@ -11,12 +11,12 @@
 // it against the host it is restored on (guest_cpu_model_check).
 //
 // Everything a guest learns about its CPU comes from here:
-//   x86-64   CPUID leaves 1, 7, 0xd and 0x80000001 (guest_cpu_x86_cpuid) and XGETBV
+//   x86-64   CPUID leaves 0's vendor, 1, 7, 0xd and 0x80000001 (guest_cpu_x86_cpuid) and XGETBV
 //            (guest_cpu_x86_xcr0), when the engine emulates them (arch/x86_64/insn_policy.h);
 //   aarch64  the ID registers MRS reads (guest_cpu_aarch64_id_register), which the translator
 //            always emulates, as Linux does (so every aarch64 model has HWCAP_CPUID);
 //   both     AT_HWCAP, AT_HWCAP2 and AT_PLATFORM (guest_cpu_auxv) and the feature list of
-//            /proc/cpuinfo (guest_cpu_features_text).
+//            /proc/cpuinfo (guest_cpu_features_text, and its vendor_id: guest_cpu_vendor_name).
 //
 // A named baseline is also the guest's instruction set: the translators look up what each
 // instruction needs (GuestCpuFeature) when they translate it, and one the model lacks raises
@@ -271,13 +271,19 @@ typedef struct {
     uint16_t baseline; // GuestCpuBaseline
     uint64_t words[GUEST_CPU_WORDS];
     uint32_t vendor;   // GuestCpuVendor (x86-64; 0 on aarch64)
-    uint32_t reserved; // 0
+    // x86-64: CPUID leaf 1's EAX (family, model, stepping) the guest is shown, from the CPU the
+    // model was made on (as `vendor`), and kept with the guest as it is: a snapshot records it,
+    // and a guest moved to another CPU sees its own (guest_cpu_x86_cpuid). 0: not recorded (an
+    // older snapshot, aarch64), the host's.
+    uint32_t signature;
 } GuestCpuModel;
 
 _Static_assert(sizeof(GuestCpuModel) == 64, "GuestCpuModel is recorded as it is");
 
 // x86-64: the vendor of CPUID leaf 0's EBX, EDX, ECX.
 GuestCpuVendor guest_cpu_x86_vendor_of(uint32_t ebx, uint32_t edx, uint32_t ecx);
+// The name CPUID leaf 0 shows for `vendor` ("GenuineIntel", "AuthenticAMD"): /proc/cpuinfo's vendor_id.
+const char *guest_cpu_vendor_name(GuestCpuVendor vendor);
 // The vendor whose results the engines give a guest of `model` (NULL: Intel's).
 static inline GuestCpuVendor guest_cpu_vendor(const GuestCpuModel *model) {
     return model && model->vendor == GUEST_CPU_VENDOR_AMD ? GUEST_CPU_VENDOR_AMD : GUEST_CPU_VENDOR_INTEL;
@@ -334,7 +340,9 @@ size_t guest_cpu_features_text(const GuestCpuModel *model, char *out, size_t siz
 // x86-64: CPUID as the guest sees it. `regs` (EAX, EBX, ECX, EDX) hold what the host's CPUID
 // returned for `leaf` and `subleaf`, and are changed in place. A GUEST_CPU_HOST model changes
 // nothing. Leaf 0 of a named model names its vendor (GuestCpuModel.vendor) when the host's names
-// the other one: a guest moved to another vendor's CPU keeps the vendor it started with.
+// the other one: a guest moved to another vendor's CPU keeps the vendor it started with; leaf 1's
+// EAX is the model's signature when it has one. What else the host answers (the brand string, the
+// caches and the topology, leaf 1's EBX, the highest leaves) follows the host it runs on.
 void guest_cpu_x86_cpuid(const GuestCpuModel *model, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]);
 // x86-64: XGETBV as the guest sees it, from what the host's returned. Returns -1 when the guest
 // may not execute it (its CPU has no XSAVE, or `index` is not one it has).
@@ -377,7 +385,7 @@ int guest_cpu_x86_host_xstate(GuestX86Xstate *out);
 // still reach the host's (arch/x86_64/insn_policy.h): they ask for leaves this does not keep.
 //
 // Fixed-size and without pointers, in the host's byte order: it lives in shared memory.
-enum { GUEST_HOST_CPU_FORMAT = 2 }; // 2: GuestCpuModel.vendor
+enum { GUEST_HOST_CPU_FORMAT = 3 }; // 2: GuestCpuModel.vendor; 3: xsave_emulated
 typedef struct {
     uint32_t format;        // GUEST_HOST_CPU_FORMAT once read
     int32_t model_known;    // 1 when the host could be asked (an x86-64 or aarch64 host)
@@ -389,10 +397,26 @@ typedef struct {
     GuestX86Xstate xstate;
     uint32_t xstate_aligned;
     uint32_t tsc_invariant; // x86-64 hosts: CPUID 0x80000007 EDX bit 8
+    // x86-64 hosts that run no XSAVE family (Rosetta 2: macOS 15 faults on XGETBV and XSAVE, macOS 26
+    // on XSAVEOPT and XSAVEC): the record then has XSAVE, OSXSAVE, XSAVEOPT and XCR0 x87, SSE and
+    // AVX in the standard layout all the same, as what the engine gives the guest: it saves the
+    // guest's registers with FXSAVE and vector moves, and emulates the guest's XSAVE family
+    // (engine/shadow/x86_64.h, X86ShadowSpace.emulate_xsave; refactor/06-hosts.md section 6.4.7).
+    uint32_t xsave_emulated;
 } GuestHostCpu;
 
 // Reads the host's CPU into `out`.
 void guest_host_cpu_probe(GuestHostCpu *out);
+// A host whose CPUID does not say what its CPU runs refines each probe's result, at its end: under
+// Rosetta 2 (macOS's x86-64 vmia on Apple Silicon) CPUID hides features Rosetta executes, and the
+// record is what the host found executing (host/darwin/rosetta_cpu.c). Set once, before the first
+// probe; NULL leaves CPUID's answer.
+typedef void GuestHostCpuRefine(GuestHostCpu *cpu);
+void guest_host_cpu_set_refine(GuestHostCpuRefine *refine);
+// The host's CPUID answer `regs` for (leaf, subleaf) with the feature words `cpu` records in place
+// of the CPU's (leaves 1, 7, 0xd subleaf 1, 0x80000001): what a guest's emulated CPUID starts from.
+// The same answer where the record is CPUID's own; under Rosetta, what Rosetta runs.
+void guest_host_cpu_x86_cpuid(const GuestHostCpu *cpu, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]);
 // Takes `cpu` (read by guest_host_cpu_probe, in this process or another of the instance) as this
 // process's, before any thread asks: it must stay mapped for as long as the process runs.
 void guest_host_cpu_adopt(const GuestHostCpu *cpu);

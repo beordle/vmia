@@ -843,7 +843,7 @@ static int shared_wait(KernelFutexShared *view, KernelFutexKey key, const uint32
     atomic_store(&w->bucket, bucket);
     atomic_store(&w->state, SHARED_QUEUED);
     KernelWakeWatch watch;
-    kernel_wake_watch(view->wake, &watch, &w->wake);
+    kernel_wake_watch_call(view->wake, &watch, &w->wake);
     KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_IN};
     kernel_wq_add(&watch.queue, &waiter);
     kernel_wake_arm(view->wake, &w->wake);

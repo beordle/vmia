@@ -20,6 +20,7 @@ body:
         - macOS Apple Silicon (shadow)
         - macOS Apple Silicon (--engine hv)
         - macOS Rosetta (x86-64)
+        - macOS Intel (x86-64)
         - WebAssembly (Browser)
         - WebAssembly (Node.js)
         - Windows x64 / ARM64
@@ -52,5 +53,5 @@ body:
     id: logs
     attributes:
       label: Logs / Trace Output
-      description: Relevant stderr, `--trace` output, or commit hash (`git rev-parse --short HEAD`).
+      description: Relevant stderr, `--trace` output, and `vmia --version` (or the commit hash, `git rev-parse --short HEAD`, for a build from source).
       render: shell

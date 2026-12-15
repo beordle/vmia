@@ -41,16 +41,41 @@ on:
         description: The application matrix (check T, tests/apps), against the committed references
         type: boolean
         default: false
+      fuzz_seconds:
+        description: How long check F fuzzes each harness, in seconds (empty for its default, 30)
+        type: string
+        default: ''
 
 permissions:
   contents: read
+
+# Every suite runs every task, on every event. On a pull request moon takes the base branch
+# (GITHUB_BASE_REF) as the base to compare changes against, which the depth-1 checkout does not
+# have, and stops before running anything ("fatal: ambiguous argument 'main'"). MOON_BASE=HEAD gives
+# it a base the checkout has; MOON_FORCE skips the affected filter (and the cache, off anyway).
+env:
+  MOON_BASE: HEAD
+  MOON_FORCE: "true"
 
 jobs:
   linux:
     if: inputs.linux
     # Layout, core/gles unit tests (gcc/clang/ASan/TSan), cross-host builds, Linux guest checks with
-    # LeakSanitizer (K), and Node live wasm and wasm-mt (worker_threads); or the letters asked for.
+    # LeakSanitizer and UndefinedBehaviorSanitizer (K), the parsers' fuzzers (F), and Node live wasm
+    # and wasm-mt (worker_threads); or the letters asked for.
+    # In three shards, one to a runner (moon's ci-linux-1..3, together vmia:ci-linux): on one runner
+    # the suite took 23 minutes, its tasks sharing the runner's six CPUs (refactor/53-merge-queue.md,
+    # section 6.7). Letters asked for run in the first alone.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.letters == '' && '[1, 2, 3]' || '[1]') }}
+    name: linux (${{ matrix.shard }})
     runs-on: [self-hosted, Linux, X64, vmia]
+    env:
+      # The project's runners have every tool these letters need (clang-18, Playwright and its
+      # Chromium, Node 22): one that would skip fails instead (check_build.sh --require).
+      CHECK_REQUIRE: A,B,C,D,E,F,G,H,J,K,L,R,V,W,X
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,12 +103,22 @@ jobs:
           mkdir -m 755 "$RUNNER_TEMP/alpine"
           tar -xzpf "$archive" -C "$RUNNER_TEMP/alpine"
           echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/alpine" >> "$GITHUB_ENV"
+      # A longer fuzzing campaign than check F's default (runtime/refactor/54-fuzzing.md, section 6).
+      - name: Fuzzing time
+        if: inputs.fuzz_seconds != ''
+        env:
+          SECONDS_EACH: ${{ inputs.fuzz_seconds }}
+        run: |
+          case $SECONDS_EACH in ''|*[!0-9]*) echo "fuzz_seconds: a number of seconds, not '$SECONDS_EACH'" >&2; exit 2 ;; esac
+          echo "FUZZ_SECONDS=$SECONDS_EACH" >> "$GITHUB_ENV"
       # One budget of compilations for the machine: moon runs MOON_CONCURRENCY tasks at once and
       # each build BUILD_JOBS compilations (runtime/tools/objects.sh), so that their product is the
       # CPU count. Unsplit, every one of a dozen tasks took the CPU count, and zig failed a unit
       # with SystemResources (run 49125081024).
-      - name: Run moon vmia:ci-linux
+      - name: Run moon vmia:ci-linux-${{ matrix.shard }}
         if: inputs.letters == ''
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           # As many compilations at once as there are CPUs, within the job's share of the runner's
           # tasks: zig runs a thread per CPU in each compilation, and the runner's service has a
@@ -101,7 +136,7 @@ jobs:
           [ "$compilations" -ge "$tasks" ] || tasks=$compilations
           export MOON_CONCURRENCY=$tasks BUILD_JOBS=$(( compilations / tasks ))
           echo "$cpus CPUs, task limit $limit: $MOON_CONCURRENCY tasks at once, $BUILD_JOBS compilations each"
-          moon run vmia:ci-linux
+          moon run "vmia:ci-linux-$SHARD"
       - name: Run check_build.sh --only ${{ inputs.letters }}
         if: inputs.letters != ''
         env:
@@ -109,7 +144,7 @@ jobs:
         run: |
           case $LETTERS in *[!A-Za-z,]*) echo "letters: only letters and commas, not '$LETTERS'" >&2; exit 2 ;; esac
           status=0
-          sh runtime/tools/check_build.sh --only "$LETTERS" "$RUNNER_TEMP/check" 2>&1 | tee "$RUNNER_TEMP/check.log" ||
+          sh runtime/tools/check_build.sh --only "$LETTERS" --require "$CHECK_REQUIRE" "$RUNNER_TEMP/check" 2>&1 | tee "$RUNNER_TEMP/check.log" ||
               status=$?
           { echo '### check_build.sh --only '"$LETTERS"; echo '```'; grep -E '^check [A-Z]:' "$RUNNER_TEMP/check.log" || :
             echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -123,8 +158,8 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           path: ${{ runner.temp }}/flaky-history
-          key: flaky-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: flaky-history-v1-
+          key: flaky-history-v1-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: flaky-history-v1-${{ matrix.shard }}-
       - name: Report failures and flakes
         if: ${{ !cancelled() }}
         run: |
@@ -136,11 +171,11 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('tests/flaky/flaky.py') != '' }}
         with:
           path: ${{ runner.temp }}/flaky-history
-          key: flaky-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: flaky-history-v1-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: flaky-linux
+          name: flaky-linux-${{ matrix.shard }}
           path: ${{ runner.temp }}/flaky-evidence
           if-no-files-found: ignore
           retention-days: 30
@@ -166,7 +201,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: logs-linux
+          name: logs-linux-${{ matrix.shard }}
           path: ${{ runner.temp }}/logs-linux
           if-no-files-found: ignore
           retention-days: 14
@@ -227,15 +262,22 @@ jobs:
           retention-days: 3
           overwrite: true
 
-  # The archive on Apple Silicon: GitHub's hosted macos-15 runner (arm64), a fresh VM for the job, free
-  # for a public repository. No secret and a read-only token; it checks out only the script and runs
-  # the bytes macos-cross-stage built. With Rosetta installed, so that the x86-64 steps run too; a
-  # step that is skipped fails the job, as one that fails does. A VM on GitHub's runner, not a Mac
+  # The archive's universal vmia on GitHub's hosted runners, a fresh VM for each job, free for a
+  # public repository: macos-15 and macos-26 (Apple Silicon: the arm64 slice, and the x86_64 slice
+  # under Rosetta, installed so that the x86-64 steps run too; Rosetta runs XGETBV and XSAVE on 26
+  # only, hence both) and macos-15-intel and macos-26-intel (an Intel Mac: the x86_64 slice,
+  # natively). No secret and a read-only token; each checks out only the script and runs the bytes
+  # macos-cross-stage built. The script asserts which slice ran (tests/release/macos_cross.sh); a
+  # step that is skipped fails the job, as one that fails does. VMs on GitHub's runners, not Macs
   # with a user's own setup (Gatekeeper's quarantine of a browser download, another macOS version).
   macos-cross:
     if: inputs.macos_cross
     needs: macos-cross-stage
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26, macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -251,15 +293,18 @@ jobs:
           name: macos-cross
           path: ${{ runner.temp }}/macos-cross
       - name: Rosetta
+        if: runner.arch == 'ARM64'
         run: /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
       - name: Run the archive (tests/release/macos_cross.sh)
         shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           in="$RUNNER_TEMP/macos-cross"
           status=0
           sh tests/release/macos_cross.sh "$in/vmia-macos-arm64.tar.gz" "$in/vmia-macos-check.tar.gz" 2>&1 |
             tee "$RUNNER_TEMP/macos-cross.log" || status=$?
-          { echo "### macOS archive on GitHub's Apple Silicon runner"; echo '```'
+          { echo "### macOS archive on GitHub's $RUNNER_LABEL runner"; echo '```'
             sed -n '/^==== SUMMARY/,$p' "$RUNNER_TEMP/macos-cross.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           if [ "$status" = 0 ] && grep -q '^SKIP' "$RUNNER_TEMP/macos-cross.log"; then
             echo 'macos_cross.sh skipped a step: here every step is to run' >&2
@@ -291,7 +336,8 @@ jobs:
           retention-days: 3
           overwrite: true
       # A running guest carried between hosts (tests/migrate/across.py): frozen here by the Linux
-      # vmia and by vmia.wasm, restored by each, then by the Windows vmia (windows), whose own
+      # vmia and by vmia.wasm (its default x86-64-v2, and x86-64-v3-crypto), each host with its
+      # default baseline, restored by each, then by the Windows vmia (windows), whose own
       # snapshot goes back to both (migrate-return).
       - name: Migration between Linux and WebAssembly; freeze for Windows
         run: |
@@ -299,11 +345,11 @@ jobs:
           export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
           a="$RUNNER_TEMP/across"
           sh tests/migrate/across_stage.sh "$a" --no-windows
-          for host in linux wasm; do
-            runner="$a/linux/vmia"; [ "$host" = wasm ] && runner="$a/wasm/vmia.wasm"
+          for host in linux wasm wasm-v3; do
+            runner="$a/linux/vmia"; [ "$host" = linux ] || runner="$a/wasm/vmia.wasm"
             python3 tests/migrate/across.py freeze "$host" "$runner" "$a/counter.pack" "$a/snaps"
           done
-          for from in linux wasm; do
+          for from in linux wasm wasm-v3; do
             python3 tests/migrate/across.py restore linux "$a/linux/vmia" "$a/counter.pack" "$a/snaps" "$from"
             python3 tests/migrate/across.py restore wasm "$a/wasm/vmia.wasm" "$a/counter.pack" "$a/snaps" "$from"
           done
@@ -358,7 +404,7 @@ jobs:
           $vmia = Join-Path $env:RUNNER_TEMP 'windows-stage\vmia-engine-test.exe'
           $pack = Join-Path $a 'counter.pack'
           $snaps = Join-Path $a 'snaps'
-          foreach ($from in 'linux', 'wasm') {
+          foreach ($from in 'linux', 'wasm', 'wasm-v3') {
             python tests/migrate/across.py restore windows $vmia $pack $snaps $from
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

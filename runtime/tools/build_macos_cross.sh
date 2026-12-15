@@ -11,21 +11,30 @@
 #   refuses --gui with a window and --gpu (host/darwin/launch.c, unsupported()); the guest
 #   plug-ins that build_macos.sh also builds (VMIAMetal, VMIAAudio, VMIACamera) are not built.
 #
-# --arch arm64 (the default) is the Apple Silicon vmia, target darwin-vmia: BUILD_DIR/vmia and
-# its worker, ELFRuntimeWorker.app. --arch x86_64 is the vmia that Rosetta runs, target
-# darwin-x86_64-vmia, as build_macos_rosetta.sh builds it with Xcode: BUILD_DIR/vmia-x86_64, its
-# own worker, linked with a page zero of one page so that an x86-64 guest's low addresses are free
-# (-pagezero_size 0x1000). The arm64 vmia starts it for an x86-64 guest (host/darwin/launch.c,
-# refactor/06-hosts.md section 6.4.7).
+# --arch universal (the default) is the release's vmia: BUILD_DIR/vmia, one universal (fat) Mach-O
+# executable with the two slices below, each signed as below and then joined by tools/macho_fat.py
+# (a slice's signature covers that slice alone, so joining keeps it), and ELFRuntimeWorker.app beside
+# it. The arm64 slice runs AArch64 guests and starts its own x86_64 slice for an x86-64 guest
+# (posix_spawnattr_setbinpref_np), which Rosetta runs on Apple Silicon and an Intel Mac runs
+# natively (host/darwin/launch.c, host/darwin/slice.h, refactor/06-hosts.md section 6.4.7).
 #
-# Then it signs ad hoc as build_macos.sh and build_macos_rosetta.sh do, with rcodesign
+# --arch arm64 is the Apple Silicon vmia alone, target darwin-vmia: BUILD_DIR/vmia and its worker,
+# ELFRuntimeWorker.app. --arch x86_64 is the x86-64 vmia alone, target darwin-x86_64-vmia, as
+# build_macos_rosetta.sh builds it with Xcode: BUILD_DIR/vmia-x86_64, its own worker, linked with a
+# page zero of one page so that an x86-64 guest's low addresses are free (-pagezero_size 0x1000).
+#
+# ELFRuntimeWorker.app holds the arm64 slice alone: it is the AArch64 worker, which only the arm64
+# slice starts; the x86_64 slice is its own worker (it enters the Seatbelt sandbox itself), so an
+# x86_64 slice in the bundle would never run.
+#
+# Each is signed ad hoc as build_macos.sh and build_macos_rosetta.sh do, with rcodesign
 # (tools/rcodesign.sh) for Apple's codesign: the arm64 vmia with the hypervisor entitlement
 # (host/darwin/hv.plist), and ELFRuntimeWorker.app, its copy, with the App Sandbox's
 # (host/darwin/sandbox.plist) and the hardened runtime; the x86-64 vmia with neither, as
 # build_macos_rosetta.sh does (Rosetta has no Hypervisor.framework, and its worker enters the
 # Seatbelt sandbox itself, host/darwin/launch.c).
 #
-#   sh runtime/tools/build_macos_cross.sh BUILD_DIR [--arch arm64|x86_64] [--no-sign]
+#   sh runtime/tools/build_macos_cross.sh BUILD_DIR [--arch universal|arm64|x86_64] [--no-sign]
 #
 # ZIG names zig (default: zig on PATH; 0.15.2), RCODESIGN rcodesign (default: tools/rcodesign.sh
 # fetches the pinned release). EXTRA_CFLAGS adds options to every compilation. --no-sign leaves
@@ -36,14 +45,14 @@
 set -eu
 
 usage() {
-    printf '%s\n' 'usage: sh runtime/tools/build_macos_cross.sh BUILD_DIR [--arch arm64|x86_64] [--no-sign]' >&2
+    printf '%s\n' 'usage: sh runtime/tools/build_macos_cross.sh BUILD_DIR [--arch universal|arm64|x86_64] [--no-sign]' >&2
     exit 2
 }
 [ "$#" -ge 1 ] || usage
 out_dir=$1
 shift
 sign=1
-arch=arm64
+arch=universal
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --no-sign) sign=0 ;;
@@ -56,9 +65,22 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+if [ "$arch" = universal ]; then
+    # Both slices, each built and signed alone, then joined; the thin x86-64 vmia goes.
+    no_sign=
+    [ "$sign" = 1 ] || no_sign=--no-sign
+    sh "$0" "$out_dir" --arch arm64 $no_sign
+    sh "$0" "$out_dir" --arch x86_64 $no_sign
+    python3 "$(dirname -- "$0")/macho_fat.py" "$out_dir/vmia.universal" "$out_dir/vmia" "$out_dir/vmia-x86_64"
+    mv -f "$out_dir/vmia.universal" "$out_dir/vmia"
+    rm -f "$out_dir/vmia-x86_64"
+    exit 0
+fi
+# macOS 15 at least (LC_BUILD_VERSION's minos): the oldest the release is checked on (macos-15 and
+# macos-15-intel), and the first whose Rosetta runs AVX (host/darwin/rosetta_cpu.c).
 case "$arch" in
-    arm64) target=darwin-vmia triple=aarch64-macos.13.0 output=vmia ;;
-    x86_64) target=darwin-x86_64-vmia triple=x86_64-macos.13.0 output=vmia-x86_64 ;;
+    arm64) target=darwin-vmia triple=aarch64-macos.15.0 output=vmia ;;
+    x86_64) target=darwin-x86_64-vmia triple=x86_64-macos.15.0 output=vmia-x86_64 ;;
     *) usage ;;
 esac
 runtime=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -94,7 +116,9 @@ fi
 set --
 # build_macos_rosetta.sh's page zero: one page instead of 4 GiB, which an x86-64 guest's
 # addresses below 4 GiB need.
-[ "$arch" = arm64 ] || set -- -Wl,-pagezero_size,0x1000
+# Room after the load commands for rcodesign's LC_CODE_SIGNATURE, which zig adds itself to arm64
+# images only: without it the x86_64 slice of a macOS 15 target has too little.
+[ "$arch" = arm64 ] || set -- -Wl,-pagezero_size,0x1000 -Wl,-headerpad,0x1000
 # The frameworks of build_macos.sh but Cocoa, QuartzCore and Metal, which only the Objective-C
 # units use; CoreGraphics, which ImageIO's callers need and the SDK's Cocoa brings in.
 # shellcheck disable=SC2086

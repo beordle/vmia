@@ -170,6 +170,14 @@ X86SystemOp x86_insn_system(const X86Decoded *d) {
     }
 }
 
+int x86_insn_xsave_family(const X86Decoded *d) {
+    if (d->map != 1 || d->has_vex || !d->has_modrm || (d->modrm >> 6) == 3 || d->pp != X86_PP_NONE) return 0;
+    unsigned group = (d->modrm >> 3) & 7u;
+    if (d->opcode == 0xae) return group == 4 || group == 6;
+    if (d->opcode == 0xc7) return group == 3 || group == 4 || group == 5;
+    return 0;
+}
+
 uint64_t x86_insn_operand_address(const X86Decoded *d, const unsigned char *raw, const X86ThreadState *state,
                                   uint64_t next_rip) {
     uint64_t regs[16]; // in encoding order, as below, RSP the guest's
@@ -213,6 +221,8 @@ static int emulate_cpuid(const X86InsnPolicy *policy, X86ThreadState *state) {
     uint32_t leaf = (uint32_t)state->saved_rax, subleaf = (uint32_t)state->saved_rcx;
     unsigned out[4] = {0};
     __cpuid_count(leaf, subleaf, out[0], out[1], out[2], out[3]);
+    // The features the host runs, which its CPUID may not say (Rosetta 2: abi/cpu_model.h).
+    guest_host_cpu_x86_cpuid(guest_host_cpu(), leaf, subleaf, out);
     guest_cpu_x86_cpuid(&policy->cpu, leaf, subleaf, out);
     for (size_t i = 0; i < policy->cpuid_count; ++i) {
         const X86CpuidOverride *o = &policy->cpuid[i];
@@ -226,15 +236,21 @@ static int emulate_cpuid(const X86InsnPolicy *policy, X86ThreadState *state) {
     return 0;
 }
 
-// XGETBV 0 (XCR0) and 1 (XINUSE, when the host has it); the host's would fault on any other.
+// XGETBV 0 (XCR0, as the host's record has it: a host that runs no XGETBV, Rosetta 2's, has one
+// too) and 1 (XINUSE, when the host has it); the host's would fault on any other.
 static int emulate_xgetbv(const X86InsnPolicy *policy, X86ThreadState *state) {
     uint32_t index = (uint32_t)state->saved_rcx;
     if (index > 1) return -1;
-    if (index == 1 && !(guest_host_cpu()->model.words[GUEST_CPU_X86_XSAVE] & 4u)) return -1; // XGETBV1
-    uint32_t low, high;
-    __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(index));
+    const GuestHostCpu *cpu = guest_host_cpu();
+    if (index == 1 && (cpu->xsave_emulated || !(cpu->model.words[GUEST_CPU_X86_XSAVE] & 4u))) return -1; // XGETBV1
+    uint64_t host = cpu->model.words[GUEST_CPU_X86_XCR0];
+    if (index == 1) {
+        uint32_t low, high;
+        __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(index));
+        host = (uint64_t)high << 32 | low;
+    }
     uint64_t value;
-    if (guest_cpu_x86_xgetbv(&policy->cpu, index, (uint64_t)high << 32 | low, &value)) return -1;
+    if (guest_cpu_x86_xgetbv(&policy->cpu, index, host, &value)) return -1;
     set_edx_eax(state, value);
     return 0;
 }

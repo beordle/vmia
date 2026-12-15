@@ -89,14 +89,15 @@ static int resolve_at(KernelFiles *files, const GuestMemory *memory, uint64_t di
 }
 
 // Where `path` falls in its mount's fallback (KernelMount.fallback): the path below the fallback's
-// prefix. -LINUX_ENOENT when the fallback does not cover it, KERNEL_RESTART_EXCLUSIVE when it does
-// and the call may not use its file system (kernel_files_may_use).
+// prefix. -LINUX_ENOENT when the fallback does not cover it or the mount hides it from the fallback
+// (KernelFsOps.hides), KERNEL_RESTART_EXCLUSIVE when it does and the call may not use its file
+// system (kernel_files_may_use).
 static int fallback_path(const KernelPath *path, char *out, size_t cap) {
     char absolute[KERNEL_PATH_MAX];
     int error = kernel_path_guest_name(path, absolute, sizeof(absolute));
     if (error) return error;
     const char *below = kernel_path_below(absolute, path->mount->fallback->prefix);
-    if (!below) return -LINUX_ENOENT;
+    if (!below || (path->mount->ops->hides && path->mount->ops->hides(path->mount->fs, below))) return -LINUX_ENOENT;
     if (strlen(below) >= cap) return -LINUX_ENAMETOOLONG;
     strcpy(out, below);
     return kernel_files_may_use(path->mount->fallback->ops);

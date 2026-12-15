@@ -10,6 +10,7 @@
 
 #include "ir.h"
 
+#include <assert.h>
 #include <float.h>
 #include <stdint.h>
 #include <string.h>
@@ -37,7 +38,7 @@ static inline uint64_t ir_mask(IrType ty) {
 // x of type ty, sign-extended to 64 bits (as the two's complement bits of an int64_t).
 static inline uint64_t ir_sext64(IrType ty, uint64_t x) {
     unsigned bits = ir_bits(ty);
-    if (bits >= 64) return x;
+    if (bits - 1u >= 63u) return x; // 64 bits and more, or none (not a type ir_check passes)
     uint64_t sign = UINT64_C(1) << (bits - 1);
     x &= ir_mask(ty);
     return (x ^ sign) - sign;
@@ -86,6 +87,7 @@ static inline uint64_t ir_op_ror(IrType t, uint64_t a, uint64_t n) {
 
 static inline uint64_t ir_op_clz(IrType t, uint64_t a) {
     unsigned bits = ir_bits(t), n = 0;
+    assert(bits <= 64); // a scalar: ir_check passes no other
     a &= ir_mask(t);
     for (unsigned i = bits; i-- > 0 && !((a >> i) & 1);) ++n;
     return n;
@@ -104,6 +106,7 @@ static inline uint64_t ir_op_popcnt(IrType t, uint64_t a) {
 }
 static inline uint64_t ir_op_bswap(IrType t, uint64_t a) {
     unsigned bytes = ir_bits(t) / 8;
+    assert(bytes <= 8); // i16, i32 or i64 (ir_check)
     uint64_t r = 0;
     for (unsigned i = 0; i < bytes; ++i) r |= ((a >> (8 * i)) & 0xff) << (8 * (bytes - 1 - i));
     return r;
@@ -284,9 +287,10 @@ static inline IrV128 ir_op_v128_bitwise(IrOpcode op, IrV128 a, IrV128 b) {
     return r;
 }
 
-// VADD, VSUB, VCMPEQ, VMINU, VMAXU on lanes of `size` bytes.
+// VADD, VSUB, VMUL, VCMPEQ, VCMPGT, VMINU, VMAXU, VMINS, VMAXS, VADDS, VSUBS, VADDUS, VSUBUS on lanes of `size` bytes.
 static inline IrV128 ir_op_vlanes(IrOpcode op, unsigned size, IrV128 a, IrV128 b) {
     IrType t = ir_lane_type(size);
+    uint64_t m = ir_mask(t);
     IrV128 r = {0, 0};
     for (unsigned i = 0; i < 16 / size; ++i) {
         uint64_t x = ir_v128_lane(a, size, i), y = ir_v128_lane(b, size, i), z;
@@ -294,9 +298,25 @@ static inline IrV128 ir_op_vlanes(IrOpcode op, unsigned size, IrV128 a, IrV128 b
         case IR_VADD: z = ir_op_add(t, x, y); break;
         case IR_VSUB: z = ir_op_sub(t, x, y); break;
         case IR_VMUL: z = ir_op_mul(t, x, y); break;
-        case IR_VCMPEQ: z = x == y ? ir_mask(t) : 0; break;
+        case IR_VCMPEQ: z = x == y ? m : 0; break;
+        case IR_VCMPGT: z = ir_op_lts(t, y, x) ? m : 0; break;
         case IR_VMINU: z = x < y ? x : y; break;
-        default: z = x > y ? x : y; break; // IR_VMAXU
+        case IR_VMAXU: z = x > y ? x : y; break;
+        case IR_VMINS: z = ir_op_lts(t, x, y) ? x : y; break;
+        case IR_VMAXS: z = ir_op_lts(t, y, x) ? x : y; break;
+        case IR_VADDUS: z = (x > m - y) ? m : (x + y); break;
+        case IR_VSUBUS: z = (x < y) ? 0 : (x - y); break;
+        case IR_VADDS:
+        default: { // IR_VSUBS
+            int64_t sx = (int64_t)ir_sext64(t, x), sy = (int64_t)ir_sext64(t, y);
+            int64_t smin = -(INT64_C(1) << (8 * size - 1));
+            int64_t smax = (INT64_C(1) << (8 * size - 1)) - 1;
+            int64_t sv = (op == IR_VADDS) ? (sx + sy) : (sx - sy);
+            if (sv > smax) sv = smax;
+            else if (sv < smin) sv = smin;
+            z = (uint64_t)sv & m;
+            break;
+        }
         }
         ir_v128_set_lane(&r, size, i, z);
     }

@@ -4,6 +4,7 @@
 #include "ir_interp.h"
 #include "ir_ops.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -123,8 +124,15 @@ static const unsigned lane_mul[4] = {0, 0x95, 0xb5, 0xd5};
 static const unsigned lane_splat[4] = {0x0f, 0x10, 0x11, 0x12};
 static const unsigned lane_extmul_base[3] = {0x9c, 0xbc, 0xdc};
 static const unsigned lane_eq[4] = {0x23, 0x2d, 0x37, 0xd6};
+static const unsigned lane_gt_s[4] = {0x27, 0x31, 0x3b, 0xd9};
+static const unsigned lane_min_s[4] = {0x76, 0x96, 0xb6, 0};
 static const unsigned lane_min_u[4] = {0x77, 0x97, 0xb7, 0};
+static const unsigned lane_max_s[4] = {0x78, 0x98, 0xb8, 0};
 static const unsigned lane_max_u[4] = {0x79, 0x99, 0xb9, 0};
+static const unsigned lane_add_sat_s[2] = {0x6f, 0x8f};
+static const unsigned lane_add_sat_u[2] = {0x70, 0x90};
+static const unsigned lane_sub_sat_s[2] = {0x72, 0x92};
+static const unsigned lane_sub_sat_u[2] = {0x73, 0x93};
 static const unsigned lane_shl[4] = {0x6b, 0x8b, 0xab, 0xcb};
 static const unsigned lane_shr_s[4] = {0x6c, 0x8c, 0xac, 0xcc};
 static const unsigned lane_shr_u[4] = {0x6d, 0x8d, 0xad, 0xcd};
@@ -264,6 +272,7 @@ static void get(Fn *f, uint32_t local) {
     // An adjacent local.set x; local.get x is exactly local.tee x. Track the
     // instruction boundary, never pattern-match bytes inside an immediate.
     if (f->set_end && f->set_end == f->b->size && f->set_local == local && !f->b->failed) {
+        assert(f->set_at < f->set_end); // set() wrote the local.set from set_at to set_end
         f->b->bytes[f->set_at] = OP_LOCAL_TEE;
         f->set_end = 0;
         return;
@@ -1658,9 +1667,15 @@ static void shuffle(Fn *f, const unsigned char lanes[16]) {
 static int vector(Fn *f, const IrOp *o) {
     unsigned log2 = o->aux & 3, size = 1u << log2;
     switch (o->op) {
-    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ:
+    case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VCMPGT:
         value(f, o->a), value(f, o->b);
-        op_simd(f, (o->op == IR_VADD ? lane_add : o->op == IR_VSUB ? lane_sub : o->op == IR_VMUL ? lane_mul : lane_eq)[log2]);
+        op_simd(f, (o->op == IR_VADD ? lane_add : o->op == IR_VSUB ? lane_sub :
+                    o->op == IR_VMUL ? lane_mul : o->op == IR_VCMPEQ ? lane_eq : lane_gt_s)[log2]);
+        return 0;
+    case IR_VADDS: case IR_VSUBS: case IR_VADDUS: case IR_VSUBUS:
+        value(f, o->a), value(f, o->b);
+        op_simd(f, (o->op == IR_VADDS ? lane_add_sat_s : o->op == IR_VSUBS ? lane_sub_sat_s :
+                    o->op == IR_VADDUS ? lane_add_sat_u : lane_sub_sat_u)[log2 & 1u]);
         return 0;
     case IR_VEXTMUL: {
         unsigned is_u = (o->aux >> 2) & 1u, is_hi = (o->aux >> 3) & 1u;
@@ -1672,10 +1687,18 @@ static int vector(Fn *f, const IrOp *o) {
         value_as(f, o->a, log2 == 3 ? IR_I64 : IR_I32);
         op_simd(f, lane_splat[log2]);
         return 0;
-    case IR_VMINU: case IR_VMAXU:
+    case IR_VMINU: case IR_VMAXU: case IR_VMINS: case IR_VMAXS:
         if (size < 8) {
             value(f, o->a), value(f, o->b);
-            op_simd(f, (o->op == IR_VMINU ? lane_min_u : lane_max_u)[log2]);
+            op_simd(f, (o->op == IR_VMINU ? lane_min_u : o->op == IR_VMAXU ? lane_max_u :
+                        o->op == IR_VMINS ? lane_min_s : lane_max_s)[log2]);
+            return 0;
+        }
+        if (o->op == IR_VMINS || o->op == IR_VMAXS) {
+            value(f, o->a), value(f, o->b);
+            value(f, o->a), value(f, o->b), op_simd(f, V_I64X2_LT_S);
+            if (o->op == IR_VMAXS) op_simd(f, V_NOT);
+            op_simd(f, V_BITSELECT);
             return 0;
         }
         // 64-bit lanes: by the signed comparison of the values with their signs flipped.
@@ -2419,7 +2442,9 @@ static int emit_operation(Fn *f, uint32_t i) {
         return 0;
     }
     case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VEXTMUL: case IR_VSPLAT:
-    case IR_VCMPEQ: case IR_VMINU: case IR_VMAXU: case IR_VSHLI: case IR_VSHRI:
+    case IR_VCMPEQ: case IR_VCMPGT: case IR_VMINU: case IR_VMAXU: case IR_VMINS: case IR_VMAXS:
+    case IR_VADDS: case IR_VSUBS: case IR_VADDUS: case IR_VSUBUS:
+    case IR_VSHLI: case IR_VSHRI:
     case IR_VSARI: case IR_VBSHL: case IR_VBSHR: case IR_VSHUF32: case IR_VUNPCKL: case IR_VUNPCKH:
     case IR_VSWIZZLE: case IR_VMOVMSK8:
         if (vector(f, o)) return -1;

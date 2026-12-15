@@ -20,6 +20,7 @@
 #include "core/instance/instance.h"
 #include "core/snapshot/snapshot.h"
 #include "../net/identity.h"
+#include "core/net/inet_local.h"
 #include "core/net/socket.h"
 #include "core/net/xtables.h"
 #include "../net/loopback.h"
@@ -213,12 +214,25 @@ static char *cpuinfo(const KernelProcFs *fs, size_t *length) {
     const char *features = (fs->cpu_features && machine == fs->machine) ? fs->cpu_features
                            : aarch64                                    ? "fp asimd aes pmull sha1 sha2 crc32"
                                                                         : "fpu sse sse2 ssse3 sse4_1 sse4_2 popcnt";
+    // x86-64: the vendor CPUID leaf 0 shows the guest, and leaf 1's family, model and stepping
+    // when the model has them (abi/cpu_model.h), decoded as Linux does.
+    const GuestCpuModel *model = fs->cpu && fs->cpu->machine == (uint16_t)machine ? fs->cpu : NULL;
+    const char *vendor = guest_cpu_vendor_name(guest_cpu_vendor(model));
+    uint32_t signature = model ? model->signature : 0;
+    unsigned family = signature >> 8 & 0xf, number = signature >> 4 & 0xf;
+    if (family == 0xf) family += signature >> 20 & 0xff;
+    if (family >= 6) number += (signature >> 16 & 0xf) << 4;
+    char identity[96] = "";
+    if (signature)
+        snprintf(identity, sizeof(identity), "cpu family\t: %u\nmodel\t\t: %u\n", family, number);
+    char stepping[32] = "";
+    if (signature) snprintf(stepping, sizeof(stepping), "stepping\t: %u\n", signature & 0xf);
     for (int cpu = 0; cpu < kernel_online_cpus() && !failed; ++cpu)
         failed = aarch64
             ? text_append(&text, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t: %s\n"
                                  "CPU implementer\t: 0x41\nCPU architecture: 8\n\n", cpu, features)
-            : text_append(&text, "processor\t: %d\nvendor_id\t: GenuineIntel\nmodel name\t: VMIA Virtual x86_64 CPU\n"
-                                 "cpu MHz\t\t: 3000.000\nflags\t\t: %s\n\n", cpu, features);
+            : text_append(&text, "processor\t: %d\nvendor_id\t: %s\n%smodel name\t: VMIA Virtual x86_64 CPU\n%s"
+                                 "cpu MHz\t\t: 3000.000\nflags\t\t: %s\n\n", cpu, vendor, identity, stepping, features);
     return text_finish(&text, failed, length);
 }
 
@@ -263,8 +277,15 @@ static const struct {
     {"sys/kernel/sem", 1027, "32000\t1024000000\t500\t32000\n"},
     // The process table's ids (core/instance/process_table.h): 1 .. pid_max - 1, then around.
     {"sys/kernel/pid_max", 1028, "32768\n"},
+    // A socket's buffers (core/net): what SO_SNDBUF and SO_RCVBUF start at, and the most a set
+    // asks for before Linux doubles it. Programs read these to size their buffers; read only.
+    {"sys/net/core/rmem_default", 1029, "212992\n"},
+    {"sys/net/core/wmem_default", 1030, "212992\n"},
+    {"sys/net/core/rmem_max", 1031, "212992\n"},
+    {"sys/net/core/wmem_max", 1032, "212992\n"},
 };
 _Static_assert(KERNEL_PID_MAX == 32768, "/proc/sys/kernel/pid_max shows KERNEL_PID_MAX");
+_Static_assert(KERNEL_INET_BUFFER_MAX == 212992, "/proc/sys/net/core/[rw]mem_max show KERNEL_INET_BUFFER_MAX");
 
 enum { SYSCTL_MMAP_RND, SYSCTL_MMAP_COMPAT, SYSCTL_KPTR_RESTRICT,
        SYSCTL_DISABLE_IPV6, SYSCTL_USE_TEMPADDR, SYSCTL_TCP_RMEM, SYSCTL_TCP_WMEM,
@@ -1075,9 +1096,11 @@ static char *copy_bytes(const void *bytes, size_t size, size_t *length) {
 
 static int mountinfo_path(Text *text, const char *path) {
     int failed = 0;
-    for (const unsigned char *p = (const unsigned char *)path; !failed && *p; ++p)
-        failed = (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\\')
-                     ? text_append(text, "\\%03o", *p) : text_append(text, "%c", *p);
+    for (const char *p = path; !failed && *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        failed = (c == ' ' || c == '\t' || c == '\n' || c == '\\')
+                     ? text_append(text, "\\%03o", c) : text_append(text, "%c", c);
+    }
     return failed;
 }
 
@@ -1611,7 +1634,9 @@ static int descriptor_entries(const KernelProcFs *fs, const Target *target, Proc
     (*entries)[0] = (KernelDirEntry){".", process_ino(id, kind), KERNEL_DT_DIR};
     (*entries)[1] = (KernelDirEntry){"..", process_ino(id, INO_DIRECTORY), KERNEL_DT_DIR};
     *count = 2;
-    for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) {
+    // Another thread sharing the table may open descriptors after they were counted: those are
+    // left out, as they would be had they been opened after the listing.
+    for (int fd = guest_fd_next(table, 0); fd >= 0 && *count < available; fd = guest_fd_next(table, fd + 1)) {
         KernelDirEntry *entry = &(*entries)[(*count)++];
         *entry = (KernelDirEntry){.ino = process_ino(id, base + (unsigned)fd), .type = type};
         snprintf(entry->name, sizeof(entry->name), "%d", fd);

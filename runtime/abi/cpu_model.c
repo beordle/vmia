@@ -378,7 +378,8 @@ const char *guest_cpu_model_init(GuestCpuModel *model, GuestMachine machine, Gue
     if (!b) return "the CPU baseline is not one for the guest's architecture";
     if (host && host->machine != machine) return "the host CPU model is for another architecture";
     *model = (GuestCpuModel){.format = GUEST_CPU_MODEL_FORMAT, .machine = (uint16_t)machine,
-                             .baseline = (uint16_t)baseline, .vendor = host ? host->vendor : GUEST_CPU_VENDOR_INTEL};
+                             .baseline = (uint16_t)baseline, .vendor = host ? host->vendor : GUEST_CPU_VENDOR_INTEL,
+                             .signature = host ? host->signature : 0};
     if (baseline == GUEST_CPU_HOST) {
         if (!host) return "the host CPU cannot be asked for its features";
         memcpy(model->words, host->words, sizeof(model->words));
@@ -447,6 +448,10 @@ GuestCpuVendor guest_cpu_x86_vendor_of(uint32_t ebx, uint32_t edx, uint32_t ecx)
     return GUEST_CPU_VENDOR_INTEL;
 }
 
+const char *guest_cpu_vendor_name(GuestCpuVendor vendor) {
+    return vendor == GUEST_CPU_VENDOR_AMD ? "AuthenticAMD" : "GenuineIntel";
+}
+
 static int is_x86_named(const GuestCpuModel *model) {
     return model->machine == GUEST_X86_64 && model->baseline != GUEST_CPU_HOST;
 }
@@ -502,6 +507,10 @@ int guest_cpu_x86_host_xstate(GuestX86Xstate *out) {
 
 // ---- The host's CPU, read once (cpu_model.h) ----------------------------------------------------
 
+static GuestHostCpuRefine *refine_probe;
+
+void guest_host_cpu_set_refine(GuestHostCpuRefine *refine) { refine_probe = refine; }
+
 void guest_host_cpu_probe(GuestHostCpu *out) {
     *out = (GuestHostCpu){.format = GUEST_HOST_CPU_FORMAT};
     GuestCpuModel *model = &out->model;
@@ -513,6 +522,7 @@ void guest_host_cpu_probe(GuestHostCpu *out) {
     model->vendor = guest_cpu_x86_vendor_of(b, d, c);
     if (max >= 1) {
         __cpuid(1, a, b, c, d);
+        model->signature = a;
         model->words[GUEST_CPU_X86_LEAF1] = d | (uint64_t)c << 32;
         if (c & 1u << X86_OSXSAVE_BIT) model->words[GUEST_CPU_X86_XCR0] = host_xgetbv0();
     }
@@ -555,6 +565,42 @@ void guest_host_cpu_probe(GuestHostCpu *out) {
 #else
     (void)model;
 #endif
+    if (refine_probe) refine_probe(out);
+}
+
+void guest_host_cpu_x86_cpuid(const GuestHostCpu *cpu, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]) {
+    if (!cpu->model_known || cpu->model.machine != GUEST_X86_64) return;
+    const uint64_t *w = cpu->model.words;
+    switch (leaf) {
+    case 1: regs[2] = (uint32_t)(w[GUEST_CPU_X86_LEAF1] >> 32), regs[3] = (uint32_t)w[GUEST_CPU_X86_LEAF1]; break;
+    case 7:
+        if (subleaf == 0) {
+            regs[1] = (uint32_t)w[GUEST_CPU_X86_LEAF7], regs[2] = (uint32_t)(w[GUEST_CPU_X86_LEAF7] >> 32);
+            regs[3] = (uint32_t)w[GUEST_CPU_X86_LEAF7_EDX];
+        } else if (subleaf == 1) {
+            regs[0] = (uint32_t)(w[GUEST_CPU_X86_LEAF7_EDX] >> 32);
+        }
+        break;
+    case 0xd:
+        if (subleaf == 1) regs[0] = (uint32_t)w[GUEST_CPU_X86_XSAVE];
+        if (cpu->xsave_emulated && subleaf == 1) regs[1] = regs[2] = regs[3] = 0;
+        if (cpu->xsave_emulated && subleaf == 0) { // the record's area, not the host's
+            uint64_t xcr0 = w[GUEST_CPU_X86_XCR0];
+            regs[0] = (uint32_t)xcr0, regs[3] = (uint32_t)(xcr0 >> 32);
+            regs[1] = regs[2] = cpu->xstate.size;
+        }
+        if (cpu->xsave_emulated && subleaf >= 2) {
+            int known = subleaf < GUEST_X86_XSTATE_COMPONENTS && cpu->xstate.bytes[subleaf];
+            regs[0] = known ? cpu->xstate.bytes[subleaf] : 0;
+            regs[1] = known ? cpu->xstate.offset[subleaf] : 0;
+            regs[2] = regs[3] = 0;
+        }
+        break;
+    case 0x80000001u:
+        regs[2] = (uint32_t)(w[GUEST_CPU_X86_EXT1] >> 32), regs[3] = (uint32_t)w[GUEST_CPU_X86_EXT1];
+        break;
+    default: break;
+    }
 }
 
 // The host's CPU of this process: the one adopted, or `probed` once a first caller read it.
@@ -606,7 +652,9 @@ static void x86_xsave_leaf(const GuestCpuModel *model, uint32_t subleaf, uint32_
             if (regs[i] < X86_XSAVE_PORTABLE_BYTES) regs[i] = X86_XSAVE_PORTABLE_BYTES;
         }
     } else if (subleaf == 1) {
-        regs[0] &= (uint32_t)model->words[GUEST_CPU_X86_XSAVE];
+        // The model's, whatever the host says: a named model's host has all of it, and an engine
+        // with no host behind it (the IR's on WebAssembly) shows the same.
+        regs[0] = (uint32_t)model->words[GUEST_CPU_X86_XSAVE];
         regs[1] = regs[2] = regs[3] = 0; // no XSAVES, so no supervisor components
     } else if (subleaf >= GUEST_X86_XSTATE_COMPONENTS || !(xcr0 >> subleaf & 1)) {
         memset(regs, 0, 4 * sizeof(regs[0]));
@@ -632,6 +680,7 @@ void guest_cpu_x86_cpuid(const GuestCpuModel *model, uint32_t leaf, uint32_t sub
         break;
     }
     case 1:
+        if (model->signature) regs[0] = model->signature; // the CPU it was made on, wherever it runs now
         regs[2] &= (uint32_t)(w[GUEST_CPU_X86_LEAF1] >> 32);
         regs[3] &= (uint32_t)w[GUEST_CPU_X86_LEAF1];
         break;

@@ -7,7 +7,9 @@
 #
 # Options:
 #   --version TAG    a release tag (default: the newest release, from the redirect of GitHub's
-#                    https://github.com/REPO/releases/latest; no GitHub API call)
+#                    https://github.com/REPO/releases/latest; no GitHub API call), or nightly: the
+#                    prerelease built from main each night whose suites passed, from GitHub alone
+#                    (never the default)
 #   --prefix DIR     install into DIR/lib/vmia, with DIR/bin/vmia a link to it (default: ~/.local)
 #   --repo OWNER/REPO  another GitHub repository whose releases to use (default: REPO below,
 #                    beordle/vmia)
@@ -15,7 +17,8 @@
 #                    instead of a release (a local directory is the release workflow's own test of
 #                    this script)
 #   --target TARGET  the archive to install (default: this machine's: linux-x86_64,
-#                    linux-aarch64 or macos-arm64)
+#                    linux-aarch64 or macos-arm64, whose universal vmia is Apple Silicon's and
+#                    Intel's)
 #   --restore URL    then run `vmia restore URL` on this terminal (a snapshot saved by the browser
 #                    page; https only). It names the URL's host, warns that the snapshot's program
 #                    runs with your account's permissions, and asks (y/N) on the terminal; with
@@ -28,7 +31,8 @@
 #
 # Where the files come from: the release's archives and SHA256SUMS.txt from the wisp.me download
 # mirror (MIRROR below, which the release workflow fills after it publishes on GitHub), else from
-# the GitHub Release itself. The archive must match its line in that SHA256SUMS.txt, or nothing is
+# the GitHub Release itself: a mirror without the version, or with only part of it, is passed over.
+# The nightly is not mirrored (the mirror's files never change; the nightly's do every night). The archive must match its line in that SHA256SUMS.txt, or nothing is
 # installed. Nothing is sent anywhere but the downloads themselves. Design:
 # runtime/refactor/51-release.md, section 3.
 #
@@ -139,7 +143,10 @@ install_vmia() {
             if [ -z "$version" ]; then
                 version=$(latest_tag)
             fi
-            bases="$MIRROR/$version https://github.com/$REPO/releases/download/$version"
+            case "$version" in
+                nightly) bases="https://github.com/$REPO/releases/download/nightly" ;;
+                *) bases="$MIRROR/$version https://github.com/$REPO/releases/download/$version" ;;
+            esac
             ;;
         https://*) bases=${from%/} ;;
         *://*) fail "--from takes a directory or an https URL: $from" ;;
@@ -204,14 +211,21 @@ install_vmia() {
     vmia=$prefix/bin/vmia
 
     printf 'vmia install: %s installed in %s, run as %s\n' "$(cat "$dest/BUILD-INFO")" "$dest" "$vmia"
+    if [ "$version" = nightly ]; then
+        printf '%s\n' 'vmia install: this is the nightly prerelease, built from main; run the installer again without' \
+            '--version for the newest release.'
+    fi
     if [ "$target" = "$host" ]; then
         "$vmia" --version >/dev/null || fail "the installed vmia does not run on this machine"
     fi
     case "$target" in
         macos-*)
-            printf '%s\n' 'vmia install: the macOS build is compiled only: cross-built on Linux, not yet run on a Mac by' \
-                'the project. It runs AArch64 Linux programs; it cannot restore the browser page'"'"'s snapshots,' \
-                'which are x86-64. It has no window (--gui) and no GPU (--gpu). Please report what you find.'
+            printf '%s\n' 'vmia install: the macOS build is early: cross-built on Linux, tested by the project only' \
+                'on GitHub'"'"'s hosted macOS runners (virtual machines), not yet on a Mac of a user'"'"'s own. Its one' \
+                'vmia runs AArch64 Linux programs on Apple Silicon, and x86-64 ones (and the browser page'"'"'s' \
+                'snapshots) with its x86-64 part: under Rosetta on Apple Silicon' \
+                '(softwareupdate --install-rosetta --agree-to-license), natively on an Intel Mac.' \
+                'It has no window (--gui) and no GPU (--gpu). Please report what you find.'
             ;;
     esac
 }
@@ -233,8 +247,12 @@ next_steps() {
             printf '  %s shell\n' "$vmia"
             ;;
         macos-*)
-            arch=aarch64
-            [ "$target" = macos-arm64 ] || arch=x86_64
+            # The guest this Mac runs without Rosetta: AArch64 on Apple Silicon, x86-64 on Intel.
+            arch=x86_64
+            if [ "$target" = macos-arm64 ] && { [ "$(uname -m)" = arm64 ] ||
+                    [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; }; then
+                arch=aarch64
+            fi
             printf '\nNext, with an Alpine Linux root for the guest:\n'
             printf '  curl -fsSLO https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/%s/alpine-minirootfs-3.21.3-%s.tar.gz\n' "$arch" "$arch"
             printf '  mkdir alpine && tar -xzf alpine-minirootfs-3.21.3-%s.tar.gz -C alpine\n' "$arch"
@@ -298,8 +316,8 @@ main() {
         *) fail "not a GitHub repository: $REPO" ;;
     esac
     case "$version" in
-        ''|v[0-9]*.*[0-9]*) ;;
-        *) fail "not a release tag: $version (one looks like v0.1.0 or v0.1.0-alpha.1)" ;;
+        ''|nightly|v[0-9]*.*[0-9]*) ;;
+        *) fail "not a release tag: $version (one looks like v0.1.0 or v0.1.0-alpha.1, or is nightly)" ;;
     esac
     case "$version" in *[!A-Za-z0-9._-]*) fail "not a release tag: $version" ;; esac
     # The snapshot's URL: https only, and no characters a shell or a terminal would read as anything
@@ -338,8 +356,9 @@ main() {
         Linux:aarch64|Linux:arm64) host=linux-aarch64 ;;
         Darwin:arm64) host=macos-arm64 ;;
         Darwin:x86_64)
-            # A shell under Rosetta on Apple Silicon says x86_64 too.
-            if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; then host=macos-arm64; fi
+            # One archive, whose vmia is universal (arm64 and x86_64): an Intel Mac runs its x86_64
+            # part. A shell under Rosetta on Apple Silicon says x86_64 too.
+            host=macos-arm64
             ;;
     esac
     if [ -z "$target" ]; then

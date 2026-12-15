@@ -37,6 +37,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -347,6 +348,8 @@ static int get_signal_queue(SnapshotReader *in, KernelSignalQueue *queue) {
 // of them reads an older model (the words it lacks are zero: no such feature); version 0 had the
 // six words of abi/cpu_model.h then. Version 2 adds the vendor after the words; an older model's is
 // Intel's, whose results every engine gave a guest before (abi/cpu_model.h, GuestCpuVendor).
+// Version 3 adds the signature (CPUID leaf 1's EAX) after the vendor; an older model has none, and
+// its guest is shown the host's.
 enum { HEADER_V0_CPU_WORDS = 6 };
 _Static_assert((int)GUEST_CPU_WORDS >= (int)HEADER_V0_CPU_WORDS, "a model holds at least the words version 0 recorded");
 
@@ -357,6 +360,7 @@ static void put_cpu(SnapshotWriter *out, const GuestCpuModel *cpu) {
     snapshot_put_u32(out, GUEST_CPU_WORDS);
     for (int i = 0; i < GUEST_CPU_WORDS; ++i) snapshot_put_u64(out, cpu->words[i]);
     snapshot_put_u32(out, cpu->vendor);
+    snapshot_put_u32(out, cpu->signature);
 }
 
 // 0, or -LINUX_ENOTSUP for a model with features in words this build does not have.
@@ -375,6 +379,7 @@ static int get_cpu(SnapshotReader *in, uint32_t version, GuestCpuModel *cpu) {
         cpu->vendor = snapshot_get_u32(in);
         unknown |= cpu->vendor > GUEST_CPU_VENDOR_AMD;
     }
+    if (version >= 3) cpu->signature = snapshot_get_u32(in);
     return unknown ? -LINUX_ENOTSUP : 0;
 }
 
@@ -602,6 +607,7 @@ static void begin_section(SnapshotWriter *out, uint32_t type) {
 }
 
 static void put_header(KernelSnapshotSave *save, SnapshotWriter *out) {
+    assert(save->memory && save->memory->memory); // a process to save has its memory
     begin_section(out, SNAPSHOT_HEADER);
     snapshot_put_u16(out, (uint16_t)save->process->machine);
     snapshot_put_u32(out, (uint32_t)save->memory->memory->page_size);
@@ -2028,6 +2034,7 @@ int kernel_snapshot_capture(KernelTask *control, KernelSnapshotSave *save, Snaps
     size_t parked = 0;
     for (KernelTask *task = process->tasks; task; task = task->next_task) {
         if (!task->regs) continue; // ending: it never parked
+        assert(parked < count); // the process is frozen: its tasks are those counted above
         KernelSnapshotThread *thread = &threads[parked++];
         *thread = (KernelSnapshotThread){.task = task, .regs = task->regs};
         if (save->thread_state) save->thread_state(save->host, task, thread);
@@ -2209,8 +2216,14 @@ static int restore_header(KernelSnapshotRestore *restore, RestoreState *state, u
     const char *message =
         guest_isa_restore(&restore->cpu, enforced, restore->host_cpu, restore->translator, &restore->isa, &shortfall);
     if (message)
-        return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s", message,
-                    shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "");
+        return FAIL(restore, -LINUX_ENOTSUP, "the guest cannot run on this CPU: %s%s%s%s", message,
+                    shortfall.fatal ? ": " : "", shortfall.fatal ? shortfall.fatal : "",
+                    // What a snapshot more hosts restore is taken from: a lower named baseline.
+                    // x86-64-v2 is what the browser page runs (it has no AVX).
+                    restore->cpu.machine == GUEST_X86_64 && restore->cpu.baseline != GUEST_CPU_HOST
+                        ? " (a snapshot of a guest run with a lower baseline, such as --cpu x86-64-v2, restores on more "
+                          "hosts)"
+                        : "");
     // Its signal frames, the ones on its stacks now among them, are laid out as on the CPU it was
     // shown, which a named baseline fixes whatever the host (abi/signal_layout.h).
     if (kernel_signal_set_cpu(restore->process, &restore->cpu))
@@ -2635,6 +2648,14 @@ static int restore_region(KernelSnapshotRestore *restore, RestoreState *state, u
     return 0;
 }
 
+// Whether [start, start + length) lies in the region. The offset into it is checked before the
+// length is set against what is left: a start past the region's end would make that wrap and pass.
+static int region_holds(GuestRegion region, uint64_t start, uint64_t length) {
+    if (start < region.start.value) return 0;
+    uint64_t offset = start - region.start.value;
+    return offset <= region.size && length <= region.size - offset;
+}
+
 // A later record can overlap previously installed pack bytes. Lazy fills
 // are excluded separately before the pager is armed.
 static void forget_origin(KernelSnapshotRestore *restore, uint64_t start, uint64_t size) {
@@ -2677,7 +2698,7 @@ static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, ui
     // The run lies in a mapping that the snapshot restored before it.
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
-        if (start >= region.start.value && bytes <= region.size - (start - region.start.value)) {
+        if (region_holds(region, start, bytes)) {
             if (restore->lazy) {
                 uint64_t payload_offset = restore->source_base +
                     (uint64_t)((in->data + in->position) - state->stream->data);
@@ -2712,7 +2733,7 @@ static int restore_pages_compressed(KernelSnapshotRestore *restore, RestoreState
         return FAIL(restore, -LINUX_EINVAL, "the snapshot's compressed memory is damaged");
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
-        if (start >= region.start.value && raw_len <= region.size - (start - region.start.value)) {
+        if (region_holds(region, start, raw_len)) {
             if (restore->lazy) {
                 uint64_t payload_offset = restore->source_base +
                     (uint64_t)((in->data + in->position) - state->stream->data);
@@ -3453,7 +3474,7 @@ static int restore_page_ref(KernelSnapshotRestore *restore, RestoreState *state,
     int found = 0;
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
-        if (start >= region.start.value && length <= region.size - (start - region.start.value)) {
+        if (region_holds(region, start, length)) {
             found = 1;
             break;
         }
@@ -3585,8 +3606,10 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, RestoreState 
             }
             if (codec == SNAPSHOT_LAZY_CODEC_RAW) {
                 if (stored_len != raw_len) { error = -LINUX_EINVAL; break; }
-                snapshot_get_bytes(in, view + offset, raw_len);
-                if (in->error) error = in->error;
+                // What the section holds, or nothing: a short run writes no zeros for what is not there.
+                const void *raw = snapshot_get_view(in, raw_len);
+                if (in->error) { error = in->error; break; }
+                memcpy(view + offset, raw, raw_len);
             } else if (codec == SNAPSHOT_LAZY_CODEC_LZ4) {
                 const void *comp = snapshot_get_view(in, stored_len);
                 if (in->error) { error = in->error; break; }
@@ -3638,8 +3661,8 @@ static const struct {
     const char *name;
     SectionReader read;
 } sections[] = {
-    // 1: the CPU model's feature words are counted; 2: its vendor
-    {SNAPSHOT_HEADER, 2, "header", restore_header},
+    // 1: the CPU model's feature words are counted; 2: its vendor; 3: its signature
+    {SNAPSHOT_HEADER, 3, "header", restore_header},
     {SNAPSHOT_CLOCK, 0, "clock", restore_clock},
     {SNAPSHOT_REGION, 0, "region", restore_region},
     {SNAPSHOT_PAGES, 0, "pages", restore_pages},
@@ -3766,6 +3789,7 @@ int kernel_snapshot_restore(KernelSnapshotRestore *restore, const void *data, si
     free(state.files);
     free(state.regions);
     free(state.gaps);
+    assert(!state.camera_held || restore->process); // held for the process's instance (restore_camera)
     if (state.camera_held) kernel_camera_checkpoint_end(restore->process->instance);
     return error;
 }
@@ -3966,7 +3990,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
             int found = 0;
             for (size_t i = 0; i < state.region_count; ++i) {
                 GuestRegion region = state.regions[i];
-                if (start >= region.start.value && raw_len <= region.size - (start - region.start.value)) {
+                if (region_holds(region, start, raw_len)) {
                     int shared = (region.permissions & GUEST_SHARED) != 0;
                     uint64_t payload_off = restore->source_base + pos + 16;
                     if (!saw_hot_boundary) {
@@ -4004,7 +4028,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
             int found = 0;
             for (size_t i = 0; i < state.region_count; ++i) {
                 GuestRegion region = state.regions[i];
-                if (start >= region.start.value && bytes <= region.size - (start - region.start.value)) {
+                if (region_holds(region, start, bytes)) {
                     int shared = (region.permissions & GUEST_SHARED) != 0;
                     uint64_t payload_off = restore->source_base + pos + 8;
                     if (!saw_hot_boundary) {
@@ -4085,6 +4109,7 @@ int kernel_snapshot_restore_source(KernelSnapshotRestore *restore, const Snapsho
     free(state.files);
     free(state.regions);
     free(state.gaps);
+    assert(!state.camera_held || restore->process); // held for the process's instance (restore_camera)
     if (state.camera_held) kernel_camera_checkpoint_end(restore->process->instance);
     return error;
 }

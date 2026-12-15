@@ -5,10 +5,14 @@ name: runtime
 on:
   push:
     branches: [main]
-  # The merge gate: a pull request into main from this repository runs the Linux suite (gate
-  # below), which branch protection can require before the merge.
+  # main changes only through pull requests (runtime/refactor/53-merge-queue.md). A pull request
+  # from a branch of this repository runs the suites below on its merge with main, and so does the
+  # merge queue's candidate where the repository has a queue; `merge queue` is the check the
+  # ruleset requires. A fork's pull request runs nothing here (ci.yml checks it).
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
     inputs:
       apps:
@@ -16,13 +20,26 @@ on:
         type: boolean
         default: false
 
-# A newer push to a pull request replaces its running gate; main's runs all finish.
+# A newer push to a pull request replaces its run (its `merge queue` then reports on the newest head).
+# Pushes to main share one group that is never cancelled in progress: one runs and only the newest
+# waiting one stays pending, so a burst of merges is checked once at its newest commit instead of
+# holding the project's two Linux runners for every merge (each commit passed its pull request's
+# checks first). The queue's and a dispatch's runs have a group of their own, their run's id, and
+# all finish.
 concurrency:
-  group: runtime-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  group: runtime-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+
+# Every suite runs every task, on every event. On a pull request moon takes the base branch
+# (GITHUB_BASE_REF) as the base to compare changes against, which the depth-1 checkout does not
+# have, and stops before running anything ("fatal: ambiguous argument 'main'"). MOON_BASE=HEAD gives
+# it a base the checkout has; MOON_FORCE skips the affected filter (and the cache, off anyway).
+env:
+  MOON_BASE: HEAD
+  MOON_FORCE: "true"
 
 jobs:
   # Every suite of suites.yml on the pushed commit: Linux (vmia:ci-linux), macOS where
@@ -33,30 +50,39 @@ jobs:
   suites:
     if: >-
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))
+      ((github.ref == 'refs/heads/main' &&
+        (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted))) ||
+       (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.repository_id &&
+        github.event.pull_request.base.ref == 'main'))
     uses: ./.github/workflows/suites.yml
     with:
       ref: ${{ github.sha }}
       linux: true
-      macos: true
-      macos_cross: true
+      # The macOS jobs run once a commit is on main, not before the merge, until they have been green.
+      macos: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+      macos_cross: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
       windows: true
       go: true
       apps: ${{ github.event_name == 'workflow_dispatch' && inputs.apps }}
 
-  # The Linux suite (vmia:ci-linux) on the merge of a pull request into main, from a branch of this
-  # repository (a fork's code never reaches the project's runners) that the maintainer pushed.
-  # The other suites run once it is merged (suites, above).
-  gate:
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.repository_id == '1494010421' && github.event.pull_request.head.repo.id == github.repository_id &&
-      github.actor_id == '2276098' && github.triggering_actor == 'beordle'
-    uses: ./.github/workflows/suites.yml
-    with:
-      ref: ${{ github.sha }}
-      linux: true
+  # The check the ruleset requires of main (runtime/refactor/53-merge-queue.md): it passes only if
+  # every suite above passed on the pull request's merge with main (or the queue's candidate). A
+  # fork's pull request cannot pass it: a maintainer moves its commits to a branch of this
+  # repository after reading them. It runs on GitHub's hosted runner and checks out nothing.
+  merge-queue:
+    name: merge queue
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    needs: [suites]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: The suites' result
+        env:
+          RESULT: ${{ needs.suites.result }}
+        run: |
+          echo "suites: $RESULT"
+          [ "$RESULT" = success ]
 
   go-crossover:
     if: >-
@@ -210,7 +236,7 @@ jobs:
           git remote add origin "https://github.com/$GITHUB_REPOSITORY"
           # Only the files publish rewrites; runs/ grows and is never read here.
           git sparse-checkout set --no-cone /latest.tsv /index.tsv /BASELINE.md /MATRIX.md
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if git fetch -q --depth 1 --filter=blob:none origin results; then
               git checkout -q -B results FETCH_HEAD
             else

@@ -15,6 +15,8 @@ typedef struct {
     // the engine reads guest code, and while a fault looks at them.
     void (*lock_memory)(void *context);
     void (*unlock_memory)(void *context);
+    // X86ShadowHost.try_lock_memory: lock_memory if it can be had at once (nonzero: taken).
+    int (*try_lock_memory)(void *context);
 } DarwinX86ShadowHost;
 
 typedef struct {

@@ -105,6 +105,20 @@ static short revents(int fd, int timeout_ms) {
     return ready < 0 ? -1 : ready ? entry.revents : 0;
 }
 
+// The revents of the pidfd of a thread that is ending, once it has hung up. Linux's pidfd_poll has
+// it readable alone (POLLIN) from exit_notify, while the thread is ending (exit_state) but not yet
+// released, and readable and hung up once release_task has detached its pid, which wakes the pid's
+// pollers (kernel/pid.c __change_pid from 6.9, kernel/exit.c __unhash_process from 6.16);
+// pthread_join returns earlier still, at CLONE_CHILD_CLEARTID (mm_release). So a first poll for
+// POLLIN can see it alone. A poll that asks for no event waits for that wakeup: POLLHUP is always
+// reported. Every kernel with PIDFD_THREAD (6.9) has it; a missing one is the harness watchdog's.
+static short revents_thread_gone(int fd) {
+    struct pollfd entry = {.fd = fd, .events = 0};
+    if (fd < 0 || poll(&entry, 1, -1) < 0) return -1; // poll would wait on a negative one for ever
+    errno = 0; // a stale one would read as the poll's
+    return revents(fd, 0);
+}
+
 // The "Pid:" line of the pidfd's /proc/self/fdinfo, or -2 when it has none.
 static int fdinfo_pid(int fd) {
     char path[64], text[512];
@@ -446,7 +460,7 @@ static void test_thread(void) {
     close(task_directory);
     close(thread_gate[1]);
     pthread_join(thread, NULL);
-    check(revents(fd, 5000) == (POLLIN | POLLHUP), "thread-poll-ended", "readable and hung up once the thread ended");
+    check(revents_thread_gone(fd) == (POLLIN | POLLHUP), "thread-poll-ended", "readable and hung up once the thread ended");
     errno = 0;
     check(pidfd_send_signal(fd, 0, NULL, 0) < 0 && errno == ESRCH, "thread-signal-gone", "ESRCH once it ended");
     errno = 0;
@@ -488,6 +502,31 @@ static pid_t gated_thread_clone(unsigned long flags, char *stack_top, int *pidfd
                      : "rcx", "r11", "memory");
     if (result < 0) errno = (int)-result;
     return result < 0 ? -1 : (pid_t)result;
+#elif defined(__aarch64__)
+    register long x0 __asm__("x0") = (long)flags;
+    register long x1 __asm__("x1") = (long)stack_top;
+    register long x2 __asm__("x2") = (long)pidfd; // parent_tid
+    register long x3 __asm__("x3") = 0;           // tls (aarch64's clone takes it before child_tid)
+    register long x4 __asm__("x4") = 0;           // child_tid
+    register long x8 __asm__("x8") = SYS_clone;
+    register long x9 __asm__("x9") = gate;
+    __asm__ volatile("svc #0\n\t"
+                     "cbnz x0, 1f\n\t"
+                     "mov x0, x9\n\t" // read(gate, stack, 1)
+                     "sub x1, sp, #16\n\t"
+                     "mov x2, #1\n\t"
+                     "mov x8, #63\n\t"
+                     "svc #0\n\t"
+                     "mov x0, #0\n\t" // exit(0): this thread alone
+                     "mov x8, #93\n\t"
+                     "svc #0\n\t"
+                     "1:"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8), "r"(x9)
+                     : "memory");
+    long result = x0;
+    if (result < 0) errno = (int)-result;
+    return result < 0 ? -1 : (pid_t)result;
 #else
     (void)flags, (void)stack_top, (void)pidfd, (void)gate;
     errno = ENOSYS;
@@ -508,7 +547,7 @@ static void test_clone_thread(void) {
     check(fdinfo_pid(pidfd) == tid, "clone-thread-fdinfo", "fdinfo's Pid: is the thread's id");
     check(revents(pidfd, 0) == 0, "clone-thread-running", "not readable while the thread runs");
     if (write(gate[1], "x", 1) != 1) return;
-    check(revents(pidfd, 5000) == (POLLIN | POLLHUP), "clone-thread-ended", "readable and hung up once it ended");
+    check(revents_thread_gone(pidfd) == (POLLIN | POLLHUP), "clone-thread-ended", "readable and hung up once it ended");
     close(gate[0]);
     close(gate[1]);
     close(pidfd);
@@ -529,9 +568,15 @@ static void test_info(void) {
     check(info.ruid == getuid() && info.euid == geteuid() && info.rgid == getgid() && info.egid == getegid() &&
               info.suid == geteuid() && info.fsuid == geteuid() && info.sgid == getegid() && info.fsgid == getegid(),
           "info-creds", "its credentials, the caller's here");
+    // The same request in a larger struct: the mask asks nothing beyond what every kernel gives,
+    // so whatever its version none of the fields past the first is filled. Not 0xaa in the mask
+    // too: 6.19 and 7.0 read bit 5 there as PIDFD_INFO_SUPPORTED_MASK and write supported_mask at
+    // offset 72 of an 80-byte struct (7.1 moved it to 80).
     unsigned char larger[80];
     memset(larger, 0xaa, sizeof(larger));
+    memset(larger, 0, sizeof(uint64_t));
     int tail_zero = 1;
+    errno = 0;
     int done = ioctl(fd, PIDFD_GET_INFO_SIZED(sizeof(larger)), larger);
     for (size_t i = sizeof(struct pidfd_info_v0); i < sizeof(larger); ++i) tail_zero &= larger[i] == 0;
     check(!done && tail_zero && ((struct pidfd_info_v0 *)larger)->pid == (uint32_t)pid, "info-larger",

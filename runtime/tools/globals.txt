@@ -7,6 +7,8 @@ abi/cpu_model.c adopted host  copy of adopted host CPU record so unmapping share
 abi/cpu_model.c host_cpu host  the host CPU, probed once
 abi/cpu_model.c probed host  whether host_cpu is probed
 abi/cpu_model.c reading host  a probe under way
+abi/cpu_model.c refine_probe host  the host's refinement of the probe, set once at start (none on Linux)
+arch/ir/emit_x86_64.c g_x64_unaligned_atomic_lock host  spin lock serializing cross-page unaligned atomic memory operations in this host process
 arch/x86_64/shadow_emit.c ignored host  a sink for discarded bytes
 arch/x86_64/window.c ignored host  the same sink, emit_fixup's, for the fixups of window.c
 arch/x86_64/shadow_emit.c x86_table_hash host  the lookup table's hash, chosen for the host CPU
@@ -73,6 +75,7 @@ host/linux/shadow_x86_64.c banks host  the code banks, host memory of every engi
 host/linux/shadow_x86_64.c closed_lock host  the engine spaces of guest processes that ended, which the next ones take
 host/linux/shadow_x86_64.c engine host  the engine's settings and its spaces
 host/linux/shadow_x86_64.c forks host  host forks while a bank is shared
+host/linux/shadow_x86_64.c message host  why the engine of a guest process did not start, the message the caller reports
 host/linux/shadow_x86_64.c perf_map host  perf's map of translated code
 host/linux/shadow_x86_64.c self_mem host  /proc/self/mem, the view that write_guest writes through
 host/linux/shadow_x86_64.c shared host  the shared translation banks, which one engine of the host process holds
@@ -123,6 +126,9 @@ third_party/mbedtls/library/ssl_ciphersuites.c supported_ciphersuites host  Mbed
 third_party/mbedtls/library/ssl_ciphersuites.c supported_init host  Mbed TLS: that its list of cipher suites was made
 third_party/softfloat3/s_mulAddF128.c zero256 host  SoftFloat's 256-bit zero, never written (its subtraction takes no const)
 third_party/zstd/zstd_decoder.c g_debuglevel host  zstd's debugging level (upstream's lib/common/debug.c), which vmia never changes
+worker/cross_aarch64_elf.c g_aarch64_abi_4k host  4 KiB-page variant of guest_abi_aarch64, initialized once
+worker/cross_aarch64_elf.c g_aarch64_abi_4k_ready host  whether g_aarch64_abi_4k was initialized
+worker/linux_x86_64.c a64_jit host  the AArch64 IR JIT engine's settings and shared translation cache
 worker/linux_x86_64.c guest_isa instance  the instruction set the guest is held to
 worker/linux_x86_64.c host_words host  futex words of host memory
 worker/linux_x86_64.c serving host  the in-process control channel carries out one command at a time

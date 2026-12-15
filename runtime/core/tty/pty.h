@@ -111,6 +111,15 @@ int kernel_pty_attach_console(struct Instance *instance, GuestFdTable *table, Gu
 // TIOCSWINSZ on a master: the new window size, and SIGWINCH to the foreground group when it changed.
 int kernel_pty_resize(const GuestFdResource *master, unsigned cols, unsigned rows);
 
+// A terminal attached to a restored console (kernel_pty_attach_console's master): its window's size
+// (`cols` x `rows`; 0: the size it was saved with), and SIGWINCH to the foreground group whether the
+// size changed or not. The new terminal's screen is empty, and the programs on it draw it again when
+// told of their window, as a terminal that attaches to a running session tells them (dtach and
+// abduco send SIGWINCH on attach; on Linux, TIOCSIG on the master): a shell redraws its prompt and
+// the line being edited, a full-screen program its screen (refactor/39-terminals.md, section 6.5).
+// 0, -ENOTTY when `master` is no master, -EINVAL for a size beyond a winsize's.
+int kernel_pty_console_attached(const GuestFdResource *master, unsigned cols, unsigned rows);
+
 // devpts, in devfs (core/fs/devfs.c): the numbers of the terminals there are, into `numbers` (at
 // most `capacity`): how many there are; their stat; the path a file of theirs has below /dev.
 size_t kernel_pty_list(struct Instance *instance, uint32_t *numbers, size_t capacity);

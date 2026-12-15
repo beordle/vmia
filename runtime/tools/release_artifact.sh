@@ -39,19 +39,22 @@ case "$target" in
         cp -p "$build/vmia" "$stage/"
         ;;
     macos-arm64)
-        # The arm64 vmia and its worker, and the x86-64 vmia beside it that it hands an x86-64 guest
-        # to, which Rosetta runs (refactor/06-hosts.md section 6.4.7). On a Mac, with Xcode; elsewhere
-        # cross-built with zig, without Cocoa and Metal, and signed with rcodesign
-        # (refactor/51-release.md): compiled only until it is run on a Mac.
+        # One universal vmia, its arm64 and x86_64 slices each signed and then joined
+        # (tools/macho_fat.py), and the arm64 worker beside it. The arm64 slice runs AArch64 guests
+        # and starts its own x86_64 slice for an x86-64 guest, which Rosetta runs; an Intel Mac runs
+        # the x86_64 slice alone (refactor/06-hosts.md section 6.4.7). On a Mac, with Xcode;
+        # elsewhere cross-built with zig, without Cocoa and Metal, and signed with rcodesign
+        # (refactor/51-release.md).
         if [ "$(uname -s)" = Darwin ]; then
             sh "$tools/build_macos.sh" "$build"
             sh "$tools/build_macos_rosetta.sh" "$build/vmia-x86_64"
+            python3 "$tools/macho_fat.py" "$build/vmia.universal" "$build/vmia" "$build/vmia-x86_64"
+            mv -f "$build/vmia.universal" "$build/vmia"
         else
             cross=1
-            sh "$tools/build_macos_cross.sh" "$build" --arch arm64
-            sh "$tools/build_macos_cross.sh" "$build" --arch x86_64
+            sh "$tools/build_macos_cross.sh" "$build"
         fi
-        cp -p "$build/vmia" "$build/vmia-x86_64" "$stage/"
+        cp -p "$build/vmia" "$stage/"
         cp -pR "$build/ELFRuntimeWorker.app" "$stage/"
         ;;
     macos-rosetta-x86_64)
@@ -83,21 +86,18 @@ fi
 source_docs="https://github.com/beordle/vmia/blob/$doc_ref"
 
 cp "$root/LICENSE" "$root/SECURITY.md" "$stage/"
-sed "s|](tests/|]($source_docs/tests/|g" "$root/THIRD_PARTY_NOTICES.md" >"$stage/THIRD_PARTY_NOTICES.md"
-sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.github/|g" \
-    "$root/RELEASE_SUPPORT.md" >"$stage/RELEASE_SUPPORT.md"
 
 {
     printf '# VMIA Quick Start\n\nVMIA Alpha `%s` for `%s`.\n\n' "$version" "$target"
     case "$target" in
         linux-x86_64|macos-arm64)
             if [ "$cross" = 1 ]; then
-                printf '%s\n\n' 'This build was cross-compiled on Linux and signed ad hoc there. The project has not run it on a Mac yet: it is compiled only. It has no window (`--gui` takes only `--gui=headless`) and no GPU (`--gpu`). If macOS refuses to open it, run `xattr -dr com.apple.quarantine .` once in this directory.'
+                printf '%s\n\n' 'This build was cross-compiled on Linux and signed ad hoc there. The release workflow runs it on GitHub'"'"'s hosted macOS runners, Apple Silicon and Intel, which are virtual machines: not on a Mac with a user'"'"'s own setup. It has no window (`--gui` takes only `--gui=headless`) and no GPU (`--gpu`). If macOS refuses to open it, run `xattr -dr com.apple.quarantine .` once in this directory.'
             else
                 printf '%s\n\n' 'The Alpha release checks ELF execution, checkpoint and restore on this host.'
             fi
             if [ "$target" = macos-arm64 ]; then
-                printf '%s\n\n' 'Keep `ELFRuntimeWorker.app` and `vmia-x86_64` beside `vmia`. `vmia` runs AArch64 guests itself and hands an x86-64 guest (an x86-64 program, or a snapshot of one, such as the browser page saves) to `vmia-x86_64`, which needs Rosetta: `softwareupdate --install-rosetta --agree-to-license`.'
+                printf '%s\n\n' 'Keep `ELFRuntimeWorker.app` beside `vmia`. `vmia` is one universal executable for Apple Silicon and Intel Macs. On Apple Silicon it runs AArch64 guests itself and runs an x86-64 guest (an x86-64 program, or a snapshot of one, such as the browser page saves) with its x86-64 part, which needs Rosetta: `softwareupdate --install-rosetta --agree-to-license`. On an Intel Mac it runs x86-64 guests only.'
             fi
             printf '%s\n' 'From the extracted directory, run the following commands. The shell downloads Alpine on first use.' \
                 '' '```sh' './vmia --version' './vmia shell' '```'
@@ -129,6 +129,12 @@ while IFS= read -r notice; do
     cp "$root/$notice" "$stage/$notice"
 done <"$tools/release_notices.txt"
 printf 'vmia %s (%s)\n' "$version" "$commit" >"$stage/BUILD-INFO"
+# The packaged documents, once everything else is staged: a relative link stays when the archive
+# holds what it names, and points at the source at $doc_ref otherwise (CHANGELOG.md, tests/,
+# .github/, ...); tests/release/verify_archive.py checks that no link is left broken.
+for doc in THIRD_PARTY_NOTICES.md RELEASE_SUPPORT.md; do
+    python3 "$tools/release_links.py" "$root/$doc" "$stage" "$source_docs" >"$stage/$doc"
+done
 
 case "$target" in
     windows-*) (cd "$work" && zip -qr "$name.zip" "$name"); extension=zip ;;

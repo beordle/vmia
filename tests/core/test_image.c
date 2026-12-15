@@ -87,6 +87,13 @@ static int drop(Instance *self, int64_t id) {
 }
 
 static KernelLocalInstance local;
+// The machine of a host program the test loads (/usr/bin/true): x86-64 or AArch64, as the host is;
+// a GuestMachine is the ELF header's e_machine.
+static GuestMachine machine_of(const KernelFileBytes *bytes) {
+    const unsigned char *data = bytes->data;
+    return bytes->size > 19 ? (GuestMachine)(data[18] | data[19] << 8) : GUEST_ANY;
+}
+
 static const char *scratch_directory;
 static Instance *instance;
 static Instance copying; // the instance as a host without a broker that holds images sees it
@@ -161,7 +168,7 @@ static Loaded load_as(const char *path, Instance *with, int change_after_read, i
         close_fd(fd);
     }
     ElfImage plan = {0};
-    const char *elf_error = elf_plan_executable(bytes.data, bytes.size, GUEST_X86_64, &plan);
+    const char *elf_error = elf_plan_executable(bytes.data, bytes.size, machine_of(&bytes), &plan);
     CHECK(elf_error == NULL);
     if (elf_error) goto release;
     uint64_t low, high;
@@ -227,7 +234,7 @@ static int file_pages_at(uint64_t address) {
         if (sscanf(line, "%lx-%lx %*s %*x %*s %lu", &start, &end, &inode) == 3 && address >= start && address < end)
             found = inode != 0 && !strstr(line, "/memfd:");
     }
-    if (maps) fclose(maps);
+    if (maps) (void)fclose(maps);
     return found;
 }
 
@@ -324,7 +331,7 @@ int main(void) {
     CHECK_EQ(kernel_files_load(&files, "/true", &original, NULL), 0);
     FILE *copy = fopen(host_path, "wb");
     CHECK(copy && fwrite(original.data, 1, original.size, copy) == original.size);
-    if (copy) fclose(copy);
+    CHECK(!copy || fclose(copy) == 0);
     chmod(host_path, 0755);
     kernel_file_bytes_release(&original);
     int held = holds;
@@ -365,6 +372,7 @@ int main(void) {
     Loaded copied = load_as("/tmp/true", instance, 0, 0);
     CHECK(!file_pages_at(copied.base));
     CHECK_EQ(kind_of(copied.object), KERNEL_OBJECT_IMAGE);
+    CHECK_EQ(holds, held + 1); // the broker holds the copy
     space.host = &mappings;
 
     // What a loader that maps memory itself asks (kernel_image_direct): a host file's own bytes from
@@ -375,7 +383,7 @@ int main(void) {
         GuestFileDescription *file = NULL;
         CHECK_EQ(kernel_files_load(&files, "/true", &bytes, &file), 0);
         ElfImage plan = {0};
-        CHECK(elf_plan_executable(bytes.data, bytes.size, GUEST_X86_64, &plan) == NULL);
+        CHECK(elf_plan_executable(bytes.data, bytes.size, machine_of(&bytes), &plan) == NULL);
         KernelImageFile image = {.bytes = &bytes, .file = file};
         KernelImageDirect found;
         CHECK_EQ(kernel_image_direct(&guest, NULL, &image, &plan, guest.page_size, &found), 0);
@@ -458,6 +466,7 @@ int main(void) {
     before = views;
     Loaded unmapped = load_as("/pack/program", instance, 0, 0);
     CHECK(!file_pages_at(unmapped.base));
+    CHECK_EQ(views, before + 1); // the copy, mapped
     CHECK_EQ(mm_unmap(&space, unmapped.base, unmapped.span), 0);
     space.host = &mappings;
 

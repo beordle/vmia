@@ -5,6 +5,7 @@
 #include "decode.h"
 #include "insn_policy.h"
 
+#include <assert.h>
 #include <cpuid.h>
 #include <limits.h>
 #include <stdint.h>
@@ -852,6 +853,18 @@ static void emit_source_check(X86Emit *e, size_t entry, uint64_t address, const 
     }
 }
 
+// 32-bit code has no red zone: nothing may be written below its ESP, where natively nothing but the
+// program writes (and a signal frame, only on that stack). So its direct and trap exits do not
+// call through a stub as emit_handover_stub does, which would leave the return address and the
+// guest's rax and rdx below ESP: they hand over in the thread state as the stub's trampoline would
+// (emit_exit_handover; r9, which 32-bit code never names, holds the patch site or the trap's info)
+// and jump to the direct or trap trampoline themselves. About 40 bytes of code an exit.
+static void emit_compat_exit(X86Emit *e, uint64_t rax, uintptr_t tramp) {
+    emit_store_mem_disp8(e, 2, X86_SCRATCH3, 9);
+    emit_movabs(e, 0, rax);
+    emit_jmp_abs_via_disp_tramp(e, tramp);
+}
+
 static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
     // Point the exit's `jmp` or `jcc` here:
     int32_t rel = (int32_t)((int64_t)e->len - (int64_t)(ex.rel_pos + 4));
@@ -859,6 +872,13 @@ static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
 
     if (!e->immutable || e->ahead_of_time) {
         emit_indirect_exit_const(e, ex.target_rip);
+        return;
+    }
+    if (e->compat) { // the patch site, found from here
+        emit_exit_handover(e);
+        int32_t disp = (int32_t)((int64_t)ex.rel_pos - (int64_t)(e->len + 7));
+        eb(e, 0x4cu); eb(e, 0x8du); eb(e, 0x0du); eu32(e, (uint32_t)disp); // lea r9, [rip + disp]
+        emit_compat_exit(e, ex.target_rip, e->direct_tramp);
         return;
     }
     // The data: the target, then the distance of the exit's rel32 from the data.
@@ -871,6 +891,12 @@ static void emit_direct_exit_stub(X86Emit *e, DirectExit ex) {
 // register intact: the same hand-over as a direct exit, with the trap's info in place of the
 // patch site.
 static void emit_trap_exit(X86Emit *e, uint64_t guest_rip, uint64_t info) {
+    if (e->compat) {
+        emit_exit_handover(e);
+        emit_movabs(e, 9, info);
+        emit_compat_exit(e, guest_rip, e->trap_tramp);
+        return;
+    }
     emit_handover_stub(e, e->trap_exit_tramp);
     eu64(e, guest_rip);
     eu64(e, info);
@@ -1026,15 +1052,29 @@ static int uses_rsp(const X86Decoded *d) {
 // (frames_on_stack; a write watch faults in the instruction), they must not wait below RSP: an
 // instruction that does not use RSP runs with RSP below them (the red zone and 8 bytes per
 // register), and for one that does they wait in the thread state, which costs more loads.
+// 32-bit code (e->compat) has no red zone, and natively nothing but the program writes below its
+// ESP: nothing waits on its stack. r8 to r15 are not its registers (the 64-bit code's wait in
+// X86ThreadState.compat_high), so a scratch register among them needs no saving, and one below r8
+// waits in r14 (tmp) or r15 (tmp2), which pick_free_tmp never gives.
 typedef struct {
     unsigned tmp;
     int tmp2;
     int in_state;
     int32_t lowered; // how far RSP is below the guest's while the instruction runs
     int32_t below;   // how far below that RSP the values are
+    int compat;      // 32-bit code: low registers wait in r14 and r15, nothing on the stack
 } Scratch;
 
+enum { SCRATCH_COMPAT_TMP = 14, SCRATCH_COMPAT_TMP2 = 15 };
+
 static Scratch emit_scratch_save(X86Emit *e, const X86Decoded *d, unsigned tmp, int tmp2, int want_state) {
+    if (e->compat) {
+        Scratch s = {.tmp = tmp, .tmp2 = tmp2, .compat = 1};
+        if (tmp < 8) emit_mov_rr(e, SCRATCH_COMPAT_TMP, tmp);
+        if (tmp2 >= 0 && tmp2 < 8) emit_mov_rr(e, SCRATCH_COMPAT_TMP2, (unsigned)tmp2);
+        if (want_state) emit_load_thread_state(e, tmp);
+        return s;
+    }
     int32_t bytes = 128 + 8 * (tmp2 >= 0 ? 2 : 1);
     Scratch s = {.tmp = tmp, .tmp2 = tmp2, .in_state = e->frames_on_stack && uses_rsp(d)};
     if (e->frames_on_stack && !s.in_state) s.lowered = bytes;
@@ -1058,7 +1098,9 @@ static Scratch emit_scratch_save(X86Emit *e, const X86Decoded *d, unsigned tmp, 
 
 static void emit_scratch_restore2(X86Emit *e, const Scratch *s) {
     unsigned tmp2 = (unsigned)s->tmp2;
-    if (s->in_state) {
+    if (s->compat) {
+        if (tmp2 < 8) emit_mov_rr(e, tmp2, SCRATCH_COMPAT_TMP2);
+    } else if (s->in_state) {
         emit_load_thread_state(e, tmp2);
         emit_mem_disp32(e, 0x8bu, tmp2, tmp2, X86_STAGE + 8);
     } else {
@@ -1068,7 +1110,9 @@ static void emit_scratch_restore2(X86Emit *e, const Scratch *s) {
 
 // After the instruction, which moved RSP by `rsp_moved` (a push or pop).
 static void emit_scratch_restore(X86Emit *e, const Scratch *s, int32_t rsp_moved) {
-    if (s->in_state) {
+    if (s->compat) {
+        if (s->tmp < 8) emit_mov_rr(e, s->tmp, SCRATCH_COMPAT_TMP);
+    } else if (s->in_state) {
         emit_load_thread_state(e, s->tmp);
         emit_mem_disp32(e, 0x8bu, s->tmp, s->tmp, X86_STAGE);
     } else {
@@ -1081,6 +1125,11 @@ static void emit_scratch_restore(X86Emit *e, const Scratch *s, int32_t rsp_moved
 // tmp2 is back (emit_scratch_restore2) or was never taken: only tmp is set aside.
 static void emit_scratch_fixup(X86Emit *e, const Scratch *s, int with_tmp2) {
     X86FaultFixup *f = emit_fixup(e, s->lowered);
+    if (s->compat) {
+        if (s->tmp < 8) fixup_restore(f, s->tmp, X86_RESTORE_COPY, SCRATCH_COMPAT_TMP);
+        if (with_tmp2 && s->tmp2 >= 0 && s->tmp2 < 8) fixup_restore(f, (unsigned)s->tmp2, X86_RESTORE_COPY, SCRATCH_COMPAT_TMP2);
+        return;
+    }
     fixup_restore(f, s->tmp, s->in_state ? X86_RESTORE_STAGE : X86_RESTORE_STACK, s->in_state ? 0 : -s->below);
     if (with_tmp2)
         fixup_restore(f, (unsigned)s->tmp2, s->in_state ? X86_RESTORE_STAGE : X86_RESTORE_STACK, s->in_state ? 1 : 8 - s->below);
@@ -1927,6 +1976,19 @@ static void emit_compat_target_r12(X86Emit *e) {
     eb(e, 0x4au); eb(e, 0x8du); eb(e, 0x04u); eb(e, 0x20u); // lea rax, [rax + r12]
 }
 
+// RSP on a slot of the thread state (X86_SCRATCH0, free within a block) for PUSHFQ or POPFQ, with
+// the guest's RSP in r9 (on), and back (off): 32-bit code's RFLAGS go through no stack of its own,
+// below whose ESP natively nothing is written. Moves and LEA leave RFLAGS alone.
+static void emit_rflags_slot(X86Emit *e, int on) {
+    if (!on) {
+        emit_mov_rr(e, 4, 9);
+        return;
+    }
+    emit_mov_rr(e, 9, 4);
+    emit_load_thread_state(e, 10);
+    eb(e, 0x49u); eb(e, 0x8du); eb(e, 0x62u); eb(e, (uint8_t)(X86_SCRATCH0 + 8)); // lea rsp, [r10 + disp8]
+}
+
 // Emits the 32-bit instruction d of kind `kind` (not plain, nor a system instruction), at `eip`,
 // whose successor is at `next`. Returns 1 when it ends the block, 0 when the block goes on.
 static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d, X86CompatKind kind, uint64_t eip,
@@ -1986,8 +2048,11 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         return 0;
     }
     case X86_COMPAT_PUSHF:
-        eb(e, 0x9cu);              // pushfq: 8 bytes below ESP, of which the low 4 are EFLAGS
+        // PUSHFQ, whose 8 bytes would land below the guest's 4, on a slot of the thread state.
+        emit_rflags_slot(e, 1);
+        eb(e, 0x9cu);              // pushfq
         eb(e, 0x41u); eb(e, 0x58u); // pop r8
+        emit_rflags_slot(e, 0);
         emit_fixup(e, 0);
         emit_esp32(e, 0x89u, 8, -4);
         emit_move_esp(e, -4);
@@ -2007,8 +2072,10 @@ static int emit_compat(X86Emit *e, const unsigned char *raw, const X86Decoded *d
         e->fixup_rsp_bias = -4;
         emit_fixup(e, 0);
         e->fixup_rsp_bias = 0;
+        emit_rflags_slot(e, 1);
         eb(e, 0x41u); eb(e, 0x50u); // push r8
         eb(e, 0x9du);              // popfq
+        emit_rflags_slot(e, 0);
         return 0;
     }
     case X86_COMPAT_ENTER: {
@@ -2150,6 +2217,7 @@ static int emit_rep_iteration(X86Emit *e, const unsigned char *raw, const X86Dec
     if (!rep) return 0;
     X86Decoded once;
     if ((e->compat ? x86_decode_compat : x86_decode)(bytes, n, &once)) return 0;
+    assert(once.prefix_end <= once.len && once.len <= n); // the decoder reads no more than it is given
     const unsigned char *code = bytes;
     if (e->compat) {
         X86Decoded lowered_d;
@@ -2400,6 +2468,14 @@ int x86_64_translate_block(const X86TranslateRequest *req, X86TranslateResult *o
                 }
                 continue;
             }
+        }
+
+        // 1c'. XSAVE's family on a host that runs none (Rosetta 2): the engine stores the image the
+        //      guest's CPU would (once 1c let the guest's CPU have the instruction).
+        if (req->emulate_xsave && x86_insn_xsave_family(&d)) {
+            emit_trap_exit(&e, g_rip, x86_trap_info_system((unsigned)(g_next - g_rip), X86_SYSTEM_XSAVE));
+            terminated = 1;
+            break;
         }
 
         // 1d. POPF of a value with TF or AC goes to the engine (X86_SYSTEM_POPF): translated code

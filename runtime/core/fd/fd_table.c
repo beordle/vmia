@@ -136,6 +136,15 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
     return file ? &file->resource : NULL;
 }
 
+uint64_t guest_file_end(const GuestFileDescription *file) {
+    KernelStat status;
+    const GuestFdResource *resource = guest_file_resource(file);
+    if (!resource || !resource->ops || !resource->ops->stat || resource->ops->stat(resource->metadata, &status) ||
+        status.size < 0)
+        return UINT64_MAX;
+    return (uint64_t)status.size;
+}
+
 unsigned guest_file_guard_flags(const GuestFileDescription *file) { return file ? file->guard_flags : 0; }
 uint64_t guest_file_guard(const GuestFileDescription *file) { return file ? file->guard : 0; }
 void guest_file_set_guard(GuestFileDescription *file, uint64_t guard, unsigned flags) {

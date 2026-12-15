@@ -14,6 +14,7 @@
 #include "../guest.h"
 #include "core/event/waiter.h"
 #include "core/fd/serial.h"
+#include "abi/cpu_model.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -131,6 +132,9 @@ typedef struct KernelProcFs {
     // The guest CPU's features as /proc/cpuinfo lists them (abi/cpu_model.h,
     // guest_cpu_features_text); NULL for a fixed list. Lives as long as the process.
     const char *cpu_features;
+    // The model those features are of, for its vendor_id, family, model and stepping (x86-64);
+    // NULL: GenuineIntel and no signature. Lives as long as the process.
+    const GuestCpuModel *cpu;
     char exe_path[KERNEL_PATH_MAX];
     // The executable, open: what opening the magic link exe yields; optional.
     GuestFileDescription *exe_file;
@@ -154,6 +158,9 @@ int32_t kernel_procfs_process_directory(const GuestFdResource *file, uint64_t *i
 
 // ---- devfs ------------------------------------------------------------------------------------
 
+// The host's terminals an instance's /dev/pts names at most: its three standard streams'.
+enum { KERNEL_DEVFS_GIVEN_TERMINALS = 3 };
+
 typedef struct {
     GuestFdTable *files;
     struct KernelTmpFs *storage;
@@ -164,9 +171,18 @@ typedef struct {
     // the host cannot reach it. NULL leaves /dev/tty to the file system below (the host's).
     int (*open_terminal)(uint32_t terminal, uint64_t kflags, KernelOpened *out);
     // devpts (KERNEL_BUILTIN_PTS): ptmx, pts/ and pts/N are the instance's pseudo-terminals
-    // (core/tty/pty.h); a pts/N that is none of them is left to the file system below.
+    // (core/tty/pty.h). A pts/N that is none of them is left to the file system below only when it
+    // is a terminal the instance was given (kernel_devfs_give_terminal): the guest names its own
+    // terminal, and does not see the host's others, which come and go with what else runs there.
     int pseudo_terminals;
+    uint32_t given_terminals[KERNEL_DEVFS_GIVEN_TERMINALS]; // pts numbers below
+    unsigned given_terminal_count;
 } KernelDevFs;
+
+// The file below /dev/pts that `file`, a standard stream the instance starts with, is, when it
+// is a pseudo-terminal of the host's: the guest reaches that name (KernelDevFs.pseudo_terminals).
+// Nothing for any other file.
+void kernel_devfs_give_terminal(KernelDevFs *fs, const GuestFdResource *file);
 
 extern const KernelFsOps kernel_devfs_ops;
 

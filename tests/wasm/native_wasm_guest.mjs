@@ -1,0 +1,261 @@
+// Automated check for native WASM32 guests (zero WASI) on vmia.wasm (refactor/54-native-wasm-guest.md).
+//
+// Builds freestanding wasm32 and x86-64 ELF test binaries with zig, packs them into an ELFROOT
+// image, and verifies:
+//   1. Native WASM32 basic Linux syscalls (getpid, uname, openat, read, write, exit_group);
+//   2. Hybrid ELF -> pipe() -> fork() -> execve("/bin/hello.wasm") -> wait4() interop;
+//   3. Native WASM32 compiled with -O2 (nested expression operand-stack spill + dynamic async_base):
+//      true fork() + pipe2() + blocking read() (KERNEL_PARK) + wait4() with preserved stack locals;
+//   4. Custom Section "vmia.meta" (NEEDS_ASYNC=0) 0ms fast-bypass verification.
+//
+// Usage: node tests/wasm/native_wasm_guest.mjs <vmia.wasm> <zig> <tmp_dir>
+
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {dirname, join, resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {Vmia} from '../../runtime/embed/js/vmia.mjs';
+
+const [, , wasmPath, zigBin, tmpArg] = process.argv;
+if (!wasmPath || !zigBin || !tmpArg) {
+  console.error('usage: node tests/wasm/native_wasm_guest.mjs <vmia.wasm> <zig> <tmp_dir>');
+  process.exit(2);
+}
+
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const tmpDir = resolve(tmpArg);
+const rootDir = join(tmpDir, 'rootfs');
+rmSync(tmpDir, {recursive: true, force: true});
+mkdirSync(join(rootDir, 'bin'), {recursive: true});
+mkdirSync(join(rootDir, 'etc'), {recursive: true});
+writeFileSync(join(rootDir, 'etc', 'hello.txt'), 'vmia-native-wasm-ok\n');
+
+const HELLO_C = `
+#include <stdint.h>
+#include <stddef.h>
+__attribute__((import_module("vmia"), import_name("syscall")))
+extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+enum { NR_OPENAT = 56, NR_CLOSE = 57, NR_READ = 63, NR_WRITE = 64, NR_EXIT_GROUP = 94, NR_UNAME = 160, NR_GETPID = 172, AT_FDCWD = -100 };
+static void wstr(const char *s) { size_t n = 0; while (s[n]) ++n; vmia_syscall(NR_WRITE, 1, (int64_t)(uintptr_t)s, (int64_t)n, 0, 0, 0); }
+static void wu64(uint64_t v) { char b[24], o[24]; int i = 0; if (!v) b[i++] = '0'; else while (v) { b[i++] = (char)('0' + v % 10); v /= 10; } for (int j = 0; j < i; ++j) o[j] = b[i - 1 - j]; vmia_syscall(NR_WRITE, 1, (int64_t)(uintptr_t)o, i, 0, 0, 0); }
+struct uts { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
+void _start(void) {
+  int64_t pid = vmia_syscall(NR_GETPID, 0, 0, 0, 0, 0, 0);
+  struct uts u; for (size_t i = 0; i < sizeof(u); ++i) ((char *)&u)[i] = 0;
+  vmia_syscall(NR_UNAME, (int64_t)(uintptr_t)&u, 0, 0, 0, 0, 0);
+  int64_t fd = vmia_syscall(NR_OPENAT, AT_FDCWD, (int64_t)(uintptr_t)"/etc/hello.txt", 0, 0, 0, 0);
+  char buf[64]; int64_t n = fd >= 0 ? vmia_syscall(NR_READ, fd, (int64_t)(uintptr_t)buf, sizeof(buf) - 1, 0, 0, 0) : 0;
+  if (fd >= 0) vmia_syscall(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+  if (n < 0) n = 0; buf[n] = 0;
+  wstr("pid="); wu64((uint64_t)pid); wstr(" os="); wstr(u.sysname); wstr(" file="); wstr(buf);
+  vmia_syscall(NR_EXIT_GROUP, 0, 0, 0, 0, 0, 0);
+}
+`;
+
+const FORK_C = `
+#include <stdint.h>
+#include <stddef.h>
+__attribute__((import_module("vmia"), import_name("syscall")))
+extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+enum { NR_CLOSE = 57, NR_PIPE2 = 59, NR_READ = 63, NR_WRITE = 64, NR_EXIT_GROUP = 94, NR_GETPID = 172, NR_CLONE = 220, NR_WAIT4 = 260, SIGCHLD = 17 };
+__attribute__((noinline)) static uint32_t pure_mix(uint32_t x) { for (int i = 0; i < 1000; ++i) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; } return x; }
+static void wstr(int fd, const char *s) { size_t n = 0; while (s[n]) ++n; vmia_syscall(NR_WRITE, fd, (int64_t)(uintptr_t)s, (int64_t)n, 0, 0, 0); }
+static void wu64(int fd, uint64_t v) { char b[24], o[24]; int i = 0; if (!v) b[i++] = '0'; else while (v) { b[i++] = (char)('0' + v % 10); v /= 10; } for (int j = 0; j < i; ++j) o[j] = b[i - 1 - j]; vmia_syscall(NR_WRITE, fd, (int64_t)(uintptr_t)o, i, 0, 0, 0); }
+__attribute__((noinline)) static int do_fork(int seed) {
+  int magic = seed * 100 + 7;
+  int fds[2] = {-1, -1};
+  if (vmia_syscall(NR_PIPE2, (int64_t)(uintptr_t)fds, 0, 0, 0, 0, 0) < 0) return 1;
+  int64_t pid = vmia_syscall(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
+  if (pid == 0) {
+    vmia_syscall(NR_CLOSE, fds[0], 0, 0, 0, 0, 0);
+    int64_t mypid = vmia_syscall(NR_GETPID, 0, 0, 0, 0, 0, 0);
+    uint32_t m = pure_mix((uint32_t)magic);
+    wstr(fds[1], "child="); wu64(fds[1], (uint64_t)mypid); wstr(fds[1], " magic="); wu64(fds[1], (uint64_t)magic); wstr(fds[1], " mix="); wu64(fds[1], m & 0xffffU);
+    vmia_syscall(NR_CLOSE, fds[1], 0, 0, 0, 0, 0);
+    vmia_syscall(NR_EXIT_GROUP, 42, 0, 0, 0, 0, 0);
+    return 42;
+  }
+  vmia_syscall(NR_CLOSE, fds[1], 0, 0, 0, 0, 0);
+  char buf[128];
+  int64_t n = vmia_syscall(NR_READ, fds[0], (int64_t)(uintptr_t)buf, sizeof(buf) - 1, 0, 0, 0);
+  vmia_syscall(NR_CLOSE, fds[0], 0, 0, 0, 0, 0);
+  if (n < 0) n = 0; buf[n] = 0;
+  int wstatus = 0;
+  int64_t wp = vmia_syscall(NR_WAIT4, pid, (int64_t)(uintptr_t)&wstatus, 0, 0, 0, 0);
+  int cexit = (wstatus >> 8) & 0xff;
+  wstr(1, "parent_magic="); wu64(1, (uint64_t)magic); wstr(1, " wait="); wu64(1, (uint64_t)wp); wstr(1, " exit="); wu64(1, (uint64_t)cexit); wstr(1, " ["); wstr(1, buf); wstr(1, "]\\n");
+  return (magic == 4207 && cexit == 42 && wp == pid) ? 0 : 2;
+}
+void _start(void) { vmia_syscall(NR_EXIT_GROUP, do_fork(42), 0, 0, 0, 0, 0); }
+`;
+
+const ELF_PARENT_C = `
+#include <stdint.h>
+#include <stddef.h>
+enum { NR_READ = 0, NR_WRITE = 1, NR_CLOSE = 3, NR_PIPE = 22, NR_DUP2 = 33, NR_FORK = 57, NR_EXECVE = 59, NR_WAIT4 = 61, NR_EXIT_GROUP = 231 };
+static inline int64_t sys6(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5) {
+  int64_t ret; register int64_t r10 __asm__("r10") = a3, r8 __asm__("r8") = a4, r9 __asm__("r9") = a5;
+  __asm__ volatile("syscall" : "=a"(ret) : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+  return ret;
+}
+static void wstr(const char *s) { size_t n = 0; while (s[n]) ++n; sys6(NR_WRITE, 1, (int64_t)(uintptr_t)s, (int64_t)n, 0, 0, 0); }
+__attribute__((force_align_arg_pointer)) void _start(void) {
+  int fds[2] = {-1, -1}; sys6(NR_PIPE, (int64_t)(uintptr_t)fds, 0, 0, 0, 0, 0);
+  int64_t pid = sys6(NR_FORK, 0, 0, 0, 0, 0, 0);
+  if (pid == 0) {
+    sys6(NR_CLOSE, fds[0], 0, 0, 0, 0, 0); sys6(NR_DUP2, fds[1], 1, 0, 0, 0, 0); sys6(NR_CLOSE, fds[1], 0, 0, 0, 0, 0);
+    char *argv[] = {"/bin/hello.wasm", NULL}, *envp[] = {NULL};
+    sys6(NR_EXECVE, (int64_t)(uintptr_t)"/bin/hello.wasm", (int64_t)(uintptr_t)argv, (int64_t)(uintptr_t)envp, 0, 0, 0);
+    sys6(NR_EXIT_GROUP, 127, 0, 0, 0, 0, 0);
+  }
+  sys6(NR_CLOSE, fds[1], 0, 0, 0, 0, 0);
+  char buf[256]; size_t tot = 0;
+  for (;;) { int64_t n = sys6(NR_READ, fds[0], (int64_t)(uintptr_t)(buf + tot), (int64_t)(sizeof(buf) - 1 - tot), 0, 0, 0); if (n <= 0) break; tot += (size_t)n; }
+  buf[tot] = 0; sys6(NR_CLOSE, fds[0], 0, 0, 0, 0, 0);
+  int ws = 0; sys6(NR_WAIT4, pid, (int64_t)(uintptr_t)&ws, 0, 0, 0, 0);
+  wstr("elf_parent:"); wstr(buf);
+  sys6(NR_EXIT_GROUP, (ws >> 8) & 0xff, 0, 0, 0, 0, 0);
+}
+`;
+
+writeFileSync(join(tmpDir, 'hello.c'), HELLO_C);
+writeFileSync(join(tmpDir, 'fork.c'), FORK_C);
+writeFileSync(join(tmpDir, 'elf_parent.c'), ELF_PARENT_C);
+
+const wasmFlags = ['-target', 'wasm32-freestanding', '-O2', '-nostdlib', '-Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=65536'];
+execFileSync(zigBin, ['cc', ...wasmFlags, join(tmpDir, 'hello.c'), '-o', join(rootDir, 'bin', 'hello.wasm')]);
+execFileSync(zigBin, ['cc', ...wasmFlags, join(tmpDir, 'fork.c'), '-o', join(rootDir, 'bin', 'fork.wasm')]);
+execFileSync(zigBin, ['cc', '-target', 'x86_64-linux-musl', '-O2', '-nostdlib', '-static', '-Wl,-e,_start',
+  join(tmpDir, 'elf_parent.c'), '-o', join(rootDir, 'bin', 'elf_parent.elf')]);
+
+// Build hello_meta.wasm with vmia.meta Custom Section (flags=0 -> NEEDS_ASYNC=0 fast bypass)
+{
+  const raw = readFileSync(join(rootDir, 'bin', 'hello.wasm'));
+  const name = Buffer.from('vmia.meta');
+  const hdr = Buffer.alloc(1 + name.length + 12);
+  hdr[0] = name.length;
+  name.copy(hdr, 1);
+  Buffer.from('VMIA').copy(hdr, 1 + name.length);
+  hdr.writeUInt32LE(0, 1 + name.length + 4); // flags = 0 (fast bypass)
+  hdr.writeUInt32LE(0, 1 + name.length + 8);
+  const sec = Buffer.concat([Buffer.from([0, hdr.length]), hdr]);
+  writeFileSync(join(rootDir, 'bin', 'hello_meta.wasm'), Buffer.concat([raw, sec]));
+}
+
+for (const f of ['hello.wasm', 'hello_meta.wasm', 'fork.wasm', 'elf_parent.elf']) {
+  chmodSync(join(rootDir, 'bin', f), 0o755);
+}
+
+const packPath = join(tmpDir, 'test.pack');
+execFileSync('python3', [join(repo, 'runtime/tools/pack_rootfs.py'), rootDir, packPath]);
+
+const vmiaWasm = readFileSync(wasmPath);
+const packBytes = readFileSync(packPath);
+
+async function runGuest(prog) {
+  let out = '', err = '';
+  let lastStats = null;
+  const dec = new TextDecoder();
+  const vmia = await Vmia.load(vmiaWasm, {
+    stdout: b => { out += dec.decode(b, {stream: true}); },
+    stderr: b => { err += dec.decode(b, {stream: true}); },
+    nativeWasmStats: s => { lastStats = s; },
+  });
+  vmia.image('root', packBytes);
+  const status = await vmia.run(['run', '--root', 'root', prog]);
+  return {status, out, err, stats: lastStats};
+}
+
+// 1. Basic native WASM32 Linux syscalls
+{
+  const r = await runGuest('/bin/hello.wasm');
+  assert.equal(r.status, 0, `hello.wasm failed: ${r.err}`);
+  assert.equal(r.out, 'pid=1 os=Linux file=vmia-native-wasm-ok\n');
+}
+
+// 2. vmia.meta fast bypass (NEEDS_ASYNC=0)
+{
+  const r = await runGuest('/bin/hello_meta.wasm');
+  assert.equal(r.status, 0, `hello_meta.wasm failed: ${r.err}`);
+  assert.equal(r.out, 'pid=1 os=Linux file=vmia-native-wasm-ok\n');
+  assert.equal(r.stats?.hasMeta, true);
+  assert.equal(r.stats?.fastBypass, true);
+  assert.equal(r.stats?.rewrittenFuncs, 0);
+}
+
+// 3. Hybrid ELF -> pipe -> fork -> execve(/bin/hello.wasm) -> wait4
+{
+  const r = await runGuest('/bin/elf_parent.elf');
+  assert.equal(r.status, 0, `elf_parent.elf failed: ${r.err}`);
+  assert.equal(r.out, 'elf_parent:pid=2 os=Linux file=vmia-native-wasm-ok\n');
+}
+
+// 4. Native WASM32 -O2 nested expression + true fork() + pipe2() + blocking read() + wait4()
+{
+  const r = await runGuest('/bin/fork.wasm');
+  assert.equal(r.status, 0, `fork.wasm failed: ${r.err} out=${r.out}`);
+  assert.match(r.out, /^parent_magic=4207 wait=2 exit=42 \[child=2 magic=4207 mix=\d+\]\n$/);
+  assert.ok(r.stats && r.stats.passthroughBytes > 0, 'pure_mix should pass through without AST rewriting');
+}
+
+// 5. Portable VMIAWASM snapshot & cross-instance restore (mid-loop pause -> disk -> fresh instance resume)
+{
+  const COUNTER_C = `
+#include <stdint.h>
+#include <stddef.h>
+__attribute__((import_module("vmia"), import_name("syscall")))
+extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+enum { NR_WRITE = 64, NR_EXIT_GROUP = 94, NR_NANOSLEEP = 101 };
+struct ts { int64_t sec, nsec; };
+static void sleep_ms(int ms) { struct ts r = {0, (int64_t)ms * 1000000LL}; vmia_syscall(NR_NANOSLEEP, (int64_t)(uintptr_t)&r, 0, 0, 0, 0, 0); }
+static void wstr(const char *s) { size_t n = 0; while (s[n]) ++n; vmia_syscall(NR_WRITE, 1, (int64_t)(uintptr_t)s, (int64_t)n, 0, 0, 0); }
+static void wu64(uint64_t v) { char b[24], o[24]; int i = 0; if (!v) b[i++] = '0'; else while (v) { b[i++] = (char)('0' + v % 10); v /= 10; } for (int j = 0; j < i; ++j) o[j] = b[i - 1 - j]; vmia_syscall(NR_WRITE, 1, (int64_t)(uintptr_t)o, i, 0, 0, 0); }
+__attribute__((noinline)) static uint64_t run_counter(int limit) {
+  uint64_t acc = 0x12345678ULL;
+  for (int i = 1; i <= limit; ++i) {
+    acc = (acc * 1315423911ULL) ^ (uint64_t)(i * 2654435761ULL);
+    wstr("tick="); wu64((uint64_t)i); wstr(" acc="); wu64(acc & 0xffffffffULL); wstr("\\n");
+    sleep_ms(5);
+  }
+  return acc;
+}
+void _start(void) {
+  uint64_t f = run_counter(8);
+  wstr("DONE="); wu64(f & 0xffffffffULL); wstr("\\n");
+  vmia_syscall(NR_EXIT_GROUP, 0, 0, 0, 0, 0, 0);
+}
+`;
+  writeFileSync(join(tmpDir, 'counter.c'), COUNTER_C);
+  execFileSync(zigBin, ['cc', ...wasmFlags, join(tmpDir, 'counter.c'), '-o', join(rootDir, 'bin', 'counter.wasm')]);
+  chmodSync(join(rootDir, 'bin', 'counter.wasm'), 0o755);
+  execFileSync('python3', [join(repo, 'runtime/tools/pack_rootfs.py'), rootDir, packPath]);
+  const packWithCounter = readFileSync(packPath);
+  const dec = new TextDecoder();
+
+  let refOut = '';
+  const refVmia = await Vmia.load(vmiaWasm, {stdout: b => { refOut += dec.decode(b, {stream: true}); }});
+  refVmia.image('root', packWithCounter);
+  assert.equal(await refVmia.run(['run', '--root', 'root', '/bin/counter.wasm']), 0);
+
+  let outA = '', snapPromise = null;
+  const vmiaA = await Vmia.load(vmiaWasm, {
+    stdout: b => {
+      outA += dec.decode(b, {stream: true});
+      if (!snapPromise && outA.includes('tick=4 ')) snapPromise = vmiaA.snapshotNativeWasm({exit: true});
+    },
+  });
+  vmiaA.image('root', packWithCounter);
+  assert.equal(await vmiaA.run(['run', '--root', 'root', '/bin/counter.wasm']), 0);
+  assert.ok(snapPromise, 'snapshot should trigger during tick=4');
+  const snapBytes = await snapPromise;
+
+  let outB = '';
+  const vmiaB = await Vmia.load(vmiaWasm, {stdout: b => { outB += dec.decode(b, {stream: true}); }});
+  vmiaB.image('root', packWithCounter);
+  assert.equal(await vmiaB.restoreNativeWasm(snapBytes, 'root', '/bin/counter.wasm'), 0);
+  assert.ok(outA.length > 0 && outB.length > 0, 'both instances must produce part of the output');
+  assert.equal(outA + outB, refOut, 'snapshot+restore output must match uninterrupted run bit-for-bit');
+}
+
+console.log('wasm: native wasm32 guest (syscalls, vmia.meta bypass, ELF+WASM execve, -O2 fork+pipe+wait4, snapshot+restore) ok');
