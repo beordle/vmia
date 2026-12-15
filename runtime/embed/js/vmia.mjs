@@ -112,6 +112,8 @@ class Exit extends Error {
   }
 }
 
+class ExecveReplaced {}
+
 // The event loop's next turn, as soon as it can be had: setImmediate where there is one (Node), a
 // message to ourselves elsewhere (a page clamps setTimeout(0) to 4 ms after a few nestings).
 const nextTurn = (() => {
@@ -601,6 +603,9 @@ export class Vmia {
         asyncBase = (prevPages << 16) >>> 0;
         asyncGlobal.value = asyncBase;
       }
+      // Note: if execve() is replacing an existing entry on `proc`, #nativeWasmSyscall will
+      // detect `this.#nativeWasm.get(proc) !== entry`, free the old entry's actionPtr/childPtr,
+      // and yield to run the new image on the next slice.
       this.#nativeWasm.set(proc, {
         rawBytes, mod, instance: inst, memory: mem, actionPtr, childPtr,
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
@@ -942,6 +947,12 @@ export class Vmia {
     const ret = this.#exports.vmia_native_wasm_syscall(
       proc, bNr, b0, b1, b2, b3, b4, b5, entry.actionPtr, entry.childPtr,
     );
+    if (this.#nativeWasm.get(proc) !== entry) {
+      // execve() replaced this process (either with a new native wasm32 image or an ELF image).
+      if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
+      if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
+      throw new ExecveReplaced();
+    }
     const action = this.#view().getInt32(entry.actionPtr, true);
     if (action === 1) throw new Exit(Number(ret & 0xffn));
     if (action === 2) {
@@ -1088,6 +1099,7 @@ export class Vmia {
       }
       return typeof r === 'number' ? (r & 0xff) : 0;
     } catch (e) {
+      if (e instanceof ExecveReplaced) return -2; // KERNEL_SLICE_YIELD: run new execve image
       if (e instanceof Exit) return e.code & 0xff;
       return 125;
     }
@@ -1096,8 +1108,8 @@ export class Vmia {
   #nativeWasmDrop(proc) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return;
-    if (entry.actionPtr) this.#exports.vmia_free(entry.actionPtr);
-    if (entry.childPtr) this.#exports.vmia_free(entry.childPtr);
+    if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
+    if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
     this.#nativeWasm.delete(proc);
   }
 

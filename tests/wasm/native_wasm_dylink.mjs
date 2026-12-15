@@ -345,7 +345,10 @@ fs.writeFileSync(path.join(srcDir, 'main_libc_stress.c'), `
 #include <mntent.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <pthread.h>
+#include <termios.h>
+#include <sys/wait.h>
 
 static int cmp_int(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
@@ -580,6 +583,33 @@ int main(int argc, char **argv) {
         return 67;
     }
 
+    // 14. /etc/hosts (VMIA builtin hostname "vmia") + named service getaddrinfo, termios, system(), popen()/pclose()
+    struct addrinfo h2 = {0}, *ai2 = NULL;
+    h2.ai_family = AF_INET;
+    h2.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo("vmia", "https", &h2, &ai2) != 0 || !ai2) return 71;
+    const struct sockaddr_in *sin2 = (const struct sockaddr_in *)ai2->ai_addr;
+    if (sin2->sin_addr.s_addr == 0 || ntohs(sin2->sin_port) != 443) return 72;
+    freeaddrinfo(ai2);
+
+    struct termios tio;
+    memset(&tio, 0xff, sizeof(tio));
+    cfmakeraw(&tio);
+    if ((tio.c_lflag & (ECHO | ICANON | ISIG)) != 0 || (tio.c_oflag & OPOST) != 0 ||
+        (tio.c_cflag & CSIZE) != CS8 || tio.c_cc[VMIN] != 1) return 73;
+    if (cfsetospeed(&tio, B115200) != 0 || cfgetospeed(&tio) != B115200) return 74;
+    if (tcgetattr(0, &tio) == 0) return 75; // stdin is not a tty in non-interactive run
+
+    if (system(NULL) != 1) return 76;
+    int sret = system("exit0");
+    if (!WIFEXITED(sret) || WEXITSTATUS(sret) != 0) return 77;
+    FILE *pfp = popen("hello-popen", "r");
+    if (!pfp) return 78;
+    char pbuf[64] = {0};
+    if (!fgets(pbuf, (int)sizeof(pbuf), pfp) || strcmp(pbuf, "SH:hello-popen\\n") != 0) return 79;
+    int pret = pclose(pfp);
+    if (!WIFEXITED(pret) || WEXITSTATUS(pret) != 0) return 80;
+
     printf("LIBC_STRESS_OK\\n");
     return 0;
 }
@@ -628,6 +658,19 @@ int main(void) {
 }
 `);
 
+// 11. Tiny native wasm32 /bin/sh (extensionless!) for testing system() / popen() / execve
+fs.writeFileSync(path.join(srcDir, 'mini_sh.c'), `
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc >= 3 && strcmp(argv[1], "-c") == 0) {
+        printf("SH:%s\\n", argv[2]);
+        return 0;
+    }
+    return 1;
+}
+`);
+
 const libBasePath = path.join(rootDir, 'lib', 'libbase_dyn.so');
 const libMathPath = path.join(rootDir, 'lib', 'libmath_dyn.so');
 const libPluginPath = path.join(rootDir, 'lib', 'libplugin.so');
@@ -657,6 +700,9 @@ execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'main_rdynamic_dlope
 execFileSync(vmiaCxx, ['-O2', '-std=c++17', path.join(srcDir, 'main_cpp_dyn.cpp'), libCppPath, '-o', mainCppPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'main_libc_stress.c'), '-o', mainStressPath], {stdio: 'inherit'});
 execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'main_cyclic.c'), '-o', mainCyclicPath], {stdio: 'inherit'});
+const miniShPath = path.join(rootDir, 'bin', 'sh');
+execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'mini_sh.c'), '-o', miniShPath], {stdio: 'inherit'});
+fs.chmodSync(miniShPath, 0o755);
 
 // Verify dylink.0 metadata & zero WASI imports
 for (const p of [libBasePath, libMathPath, libPluginPath, libCustomPath, libCppPath, mainDynPath, mainStaticPath, mainRdynPath, mainCppPath]) {
@@ -756,7 +802,7 @@ async function runProg(prog, extraArgs = [], progArgs = []) {
   const t0 = performance.now();
   const r = await runProg('/bin/main_libc_stress.wasm', [], ['--flag', 'hello world', '', '42']);
   const ms = performance.now() - t0;
-  if (r.status !== 0 || r.out.trim() !== 'LIBC_STRESS_OK') {
+  if (r.status !== 0 || r.out.trim() !== 'SH:exit0\nLIBC_STRESS_OK') {
     console.error('FAIL main_libc_stress status=', r.status, 'stdout=', r.out, 'stderr=', r.err);
     process.exit(1);
   }
