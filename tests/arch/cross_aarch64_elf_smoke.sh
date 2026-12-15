@@ -29,6 +29,7 @@ fi
 cat >"$out/musl_app.c" <<'EOF'
 #include "core/util/sha256.h"
 #include "zstd.h"
+#include <arm_neon.h>
 #include <complex.h>
 #include <math.h>
 #include <regex.h>
@@ -204,6 +205,51 @@ static __attribute__((noinline)) uint64_t atomic_torture(void) {
            ((uint64_t)atomic_load(&a32) << 16) ^ atomic_load(&a64) ^ old64;
 }
 
+static uint64_t neon_hash_bytes(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * UINT64_C(1099511628211);
+    return h;
+}
+static __attribute__((noinline)) void t_lane_ldst(uint32_t *mem32, uint32_t *out) {
+    uint32x4_t v = vld1q_u32(mem32);
+    v = vld1q_lane_u32(&mem32[5], v, 2);
+    vst1q_lane_u32(&mem32[7], v, 1);
+    vst1q_u32(out, v);
+}
+static __attribute__((noinline)) void t_fmaxminv(const float *fa, float *out) {
+    float32x4_t fv = vld1q_f32(fa);
+    out[0] = vmaxvq_f32(fv); out[1] = vminvq_f32(fv);
+    out[2] = vmaxnmvq_f32(fv); out[3] = vminnmvq_f32(fv);
+}
+static __attribute__((noinline)) void t_hadd_qn(const uint8_t *a, const uint8_t *b, const int16_t *s16, uint8_t *out) {
+    uint8x16_t u8a = vld1q_u8(a), u8b = vld1q_u8(b);
+    vst1q_u8(out + 0, vhaddq_u8(u8a, u8b));
+    vst1q_u8(out + 16, vrhaddq_u8(u8a, u8b));
+    int16x8_t s = vld1q_s16(s16);
+    vst1_s8((int8_t *)(out + 32), vqmovn_s16(s));
+    vst1_u8(out + 40, vqmovun_s16(s));
+}
+static __attribute__((noinline)) void t_indexed(const int32_t *ia, const int32_t *ib, const float *fa, int32_t *iout, float *fout) {
+    int32x4_t a = vld1q_s32(ia), b = vld1q_s32(ib);
+    float32x4_t fv = vld1q_f32(fa);
+    vst1q_s32(iout + 0, vmulq_laneq_s32(a, b, 2));
+    vst1q_s32(iout + 4, vmlaq_laneq_s32(a, b, b, 1));
+    vst1q_s32(iout + 8, vmlsq_laneq_s32(a, b, b, 3));
+    vst1q_f32(fout + 0, vfmaq_laneq_f32(fv, fv, fv, 1));
+    vst1q_f32(fout + 4, vfmsq_laneq_f32(fv, fv, fv, 2));
+}
+static __attribute__((noinline)) void t_fp_pair(const float *fa, const float *fb, float *out) {
+    float32x4_t a = vld1q_f32(fa), b = vld1q_f32(fb);
+    vst1q_f32(out + 0, vpaddq_f32(a, b));
+    vst1q_f32(out + 4, vpmaxq_f32(a, b));
+    vst1q_f32(out + 8, vpminq_f32(a, b));
+}
+static __attribute__((noinline)) void t_qdmulh(const int16_t *a, const int16_t *b, int16_t *out) {
+    int16x8_t x = vld1q_s16(a), y = vld1q_s16(b);
+    vst1q_s16(out + 0, vqdmulhq_s16(x, y));
+    vst1q_s16(out + 8, vqrdmulhq_s16(x, y));
+}
+
 static int cmp_int(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
     return (x > y) - (x < y);
@@ -349,6 +395,29 @@ int main(void) {
     if (i16_max(i16a, 64) + u8_min(u8a, 64) != 3314) return 35;
     if (bit_ops(u32a, 64) != 0xc0c000ecu) return 36;
     if (atomic_torture() != UINT64_C(0xcf8f8f9fc9a4fc1c)) return 37;
+
+    // Direct NEON intrinsics: single-lane LD1/ST1, FMAXV/FMINV, UHADD/URHADD, SQXTN/SQXTUN, indexed MUL/MLA/MLS/FMLA/FMLS, FMAXP/FMINP, SQDMULH/SQRDMULH
+    uint32_t m32[8] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 5, 6, 7, 8}, o32[4];
+    t_lane_ldst(m32, o32);
+    if (neon_hash_bytes(neon_hash_bytes(1, m32, sizeof(m32)), o32, sizeof(o32)) != UINT64_C(0x725025894897d187)) return 38;
+    float nfa[4] = {-3.5f, 7.25f, 1.5f, -9.0f}, nfb[4] = {2.0f, -1.0f, 8.0f, 4.0f}, nfm[4], nfp[12], nfi[8];
+    t_fmaxminv(nfa, nfm);
+    if (neon_hash_bytes(1, nfm, sizeof(nfm)) != UINT64_C(0xf84c0d54d35bf4a1)) return 39;
+    uint8_t nu8a[16] = {10,200,255,1,50,60,70,80,90,100,110,120,130,140,150,254};
+    uint8_t nu8b[16] = {11,201,255,2,51,61,71,81,91,101,111,121,131,141,151,255};
+    int16_t ns16[8] = {-500,-129,-128,0,127,128,300,32767};
+    uint8_t hqn[48];
+    t_hadd_qn(nu8a, nu8b, ns16, hqn);
+    if (neon_hash_bytes(1, hqn, sizeof(hqn)) != UINT64_C(0xea9f91fc522426db)) return 40;
+    int32_t nia[4] = {10,-20,30,-40}, nib[4] = {2,3,-4,5}, nio[12];
+    t_indexed(nia, nib, nfa, nio, nfi);
+    if (neon_hash_bytes(neon_hash_bytes(1, nio, sizeof(nio)), nfi, sizeof(nfi)) != UINT64_C(0xd2c068b8387ca2ef)) return 41;
+    t_fp_pair(nfa, nfb, nfp);
+    if (neon_hash_bytes(1, nfp, sizeof(nfp)) != UINT64_C(0xd39e759d61132937)) return 43;
+    int16_t nm1[8] = {16384,-16384,32767,-32768,1000,-2000,12345,-23456};
+    int16_t nm2[8] = {16384,16384,32767,-32768,20000,15000,-10000,25000}, nmo[16];
+    t_qdmulh(nm1, nm2, nmo);
+    if (neon_hash_bytes(1, nmo, sizeof(nmo)) != UINT64_C(0x4ab359d753cb2440)) return 44;
 
     char *buf = (char *)malloc(256);
     if (!buf) return 17;

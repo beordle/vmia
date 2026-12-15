@@ -1288,6 +1288,60 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
                 return 0;
             }
         }
+
+        // 3h. AdvSIMD load/store single structure to/from one lane (LD1..LD4 / ST1..ST4, no-offset & post-index)
+        if ((insn & 0xbf9f0000u) == 0x0d000000u || (insn & 0xbfa00000u) == 0x0d800000u) {
+            unsigned opcode = (insn >> 13) & 7u;
+            unsigned op_hi = (opcode >> 1) & 3u;
+            if (op_hi <= 2u) {
+                unsigned q = (insn >> 30) & 1u;
+                unsigned post = (insn >> 23) & 1u;
+                unsigned L = (insn >> 22) & 1u;
+                unsigned R = (insn >> 21) & 1u;
+                unsigned S = (insn >> 12) & 1u;
+                unsigned size = (insn >> 10) & 3u;
+                unsigned nregs = ((opcode & 1u) << 1) + R + 1u;
+                unsigned eb = 0, lane = 0;
+                int valid = 0;
+                if (op_hi == 0u) {
+                    eb = 1u; lane = (q << 3) | (S << 2) | size; valid = 1;
+                } else if (op_hi == 1u && (size & 1u) == 0u) {
+                    eb = 2u; lane = (q << 2) | (S << 1) | (size >> 1); valid = 1;
+                } else if (op_hi == 2u && size == 0u) {
+                    eb = 4u; lane = (q << 1) | S; valid = 1;
+                } else if (op_hi == 2u && size == 1u && S == 0u) {
+                    eb = 8u; lane = q; valid = 1;
+                }
+                if (valid) {
+                    IrType ety = eb == 1 ? IR_I8 : (eb == 2 ? IR_I16 : (eb == 4 ? IR_I32 : IR_I64));
+                    IrValue base = get_reg(b, rn, 1, 1);
+                    unsigned fl = mem_flags(rn);
+                    IrValue wb_addr = IR_NONE;
+                    if (post) {
+                        IrValue inc = (rm == 31) ? ir_const(b, IR_I64, (uint64_t)nregs * eb) : get_reg(b, rm, 1, 0);
+                        wb_addr = ir_bin(b, IR_ADD, base, inc);
+                    }
+                    if (L) {
+                        IrValue vals[4];
+                        for (unsigned r = 0; r < nregs; ++r) {
+                            IrValue addr = r ? ir_bin(b, IR_ADD, base, ir_const(b, IR_I64, (uint64_t)r * eb)) : base;
+                            vals[r] = ir_load(b, ety, addr, fl);
+                        }
+                        if (post) put_reg(b, rn, 1, 1, wb_addr);
+                        for (unsigned r = 0; r < nregs; ++r)
+                            ir_put(b, AARCH64_SLOT_VREG((rd + r) & 31u) + lane * eb, vals[r]);
+                    } else {
+                        for (unsigned r = 0; r < nregs; ++r) {
+                            IrValue v = ir_get(b, ety, AARCH64_SLOT_VREG((rd + r) & 31u) + lane * eb);
+                            ir_put(b, AARCH64_SLOT_SCRATCH + r * eb, v);
+                        }
+                        ir_store_state(b, base, AARCH64_SLOT_SCRATCH, nregs * eb, IR_NONE, fl);
+                        if (post) put_reg(b, rn, 1, 1, wb_addr);
+                    }
+                    return 0;
+                }
+            }
+        }
     }
 
     // 4. Data Processing -- Register (bits [27:25] == 101)
