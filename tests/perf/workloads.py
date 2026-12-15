@@ -229,6 +229,12 @@ GATE = {
     'io.walk-mt': 400.0,
 }
 
+# The performance matrix's set (bench.py run --matrix ci; README.md, "The performance matrix"):
+# a few cases of each kind that need no benchmark rootfs and no root, which a series runs every
+# night in a few minutes. Ratios to native of these are what the matrix keeps.
+CI = ('start.static', 'sys.getpid', 'sys.pipe-rw', 'proc.fork-exit-wait', 'proc.fork-exec', 'mem.page-fault',
+      'cpu.fib', 'cpu.dispatch', 'cpu.interp', 'cpu.jcc', 'io.small-files', 'net.tcp-latency')
+
 # What the gate holds a case of it to beside its baseline: CASE: (REFERENCE, SPEEDUP), where CASE
 # does REFERENCE's work on several threads of one process at once and its number is per unit of
 # that work. Their speedup under vmia (REFERENCE's number over CASE's) must reach SPEEDUP, or the

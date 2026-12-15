@@ -97,7 +97,7 @@ int64_t kernel_transport_wait(const KernelTransportWaiter *waiter, int nonblock,
         KernelWaiterQueue *queue = &waiter->watch->queue;
         int borrowed = wait != waiter->ref; // a full receiver's, a listener's, the pool's
         if (borrowed) {
-            kernel_wake_watch(view->wake, &other, point);
+            kernel_wake_watch_call(view->wake, &other, point);
             queue = &other.queue;
         }
         KernelWaiter sleeper = {.blocker = &blocker,

@@ -18,10 +18,13 @@ extern "C" {
 #define O_EXCL   0200
 #define O_TRUNC  01000
 #define O_APPEND 02000
-#define O_NONBLOCK 04000
-#define O_DIRECTORY 0200000
-#define O_NOFOLLOW 0400000
-#define O_CLOEXEC 02000000
+#define O_NONBLOCK  04000
+// Matches Linux AArch64 (GUEST_AARCH64 / canonical KOPEN_*) open flags
+#define O_DIRECTORY 040000
+#define O_NOFOLLOW  0100000
+#define O_DIRECT    0200000
+#define O_LARGEFILE 0400000
+#define O_CLOEXEC   02000000
 
 #define F_DUPFD         0
 #define F_GETFD         1

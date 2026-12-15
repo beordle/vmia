@@ -16,6 +16,9 @@
 #include <cpuid.h>
 #endif
 #include <errno.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -118,6 +121,14 @@ static int install_allowlist(uint32_t *allowed, size_t allowed_count, int restri
     }
     errno = error;
     return -1;
+}
+
+void linux_syscall_filter_prepare_libc(void) {
+#if defined(__GLIBC__)
+    // One arena: glibc's arena_get2 then neither counts the CPUs (it reads sysfs) to bound the
+    // arenas, nor makes the mmap'd heaps whose shrinking reads overcommit_memory from /proc.
+    (void)mallopt(M_ARENA_MAX, 1);
+#endif
 }
 
 int linux_signal_self(int signal) {

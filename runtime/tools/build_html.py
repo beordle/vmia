@@ -103,6 +103,7 @@ def build_worker_source(runtime: Path) -> str:
     screen_js = strip_es_module_syntax((runtime / "embed/web/screen.mjs").read_text("utf-8"))
     desktop_js = strip_es_module_syntax((runtime / "embed/web/desktop.mjs").read_text("utf-8"))
     net_js = strip_es_module_syntax((runtime / "embed/js/net.mjs").read_text("utf-8"))
+    stream_instr_js = strip_es_module_syntax((runtime / "embed/js/wasm_stream_instrument.mjs").read_text("utf-8"))
     vmia_js = strip_es_module_syntax((runtime / "embed/js/vmia.mjs").read_text("utf-8"))
     runner = r"""
 // Inline Blob Worker entry for VMIAHTML1 single-file distribution.
@@ -334,6 +335,7 @@ self.onmessage = async ({ data }) => {
         f"const {{ createScreen }} = (() => {{\n{screen_js}\nreturn {{ createScreen }};\n}})();\n"
         f"const {{ Desktop }} = (() => {{\n{desktop_js}\nreturn {{ Desktop }};\n}})();\n"
         f"const {{ netImports }} = (() => {{\n{net_js}\nreturn {{ netImports }};\n}})();\n"
+        f"const {{ instrumentNativeWasm }} = (() => {{\n{stream_instr_js}\nreturn {{ instrumentNativeWasm }};\n}})();\n"
         f"{vmia_js}\n{runner}"
     )
 

@@ -362,3 +362,37 @@ const char *http_reader_field(const HttpReader *reader, const char *name) {
 }
 
 const char *http_reader_error(const HttpReader *reader) { return reader->error ? reader->why : "no error"; }
+
+// Decimal digits at *text, at most 19 (below 10^19, which fits): advances past them.
+static int range_number(const char **text, uint64_t *out) {
+    const char *at = *text;
+    uint64_t value = 0;
+    size_t digits = 0;
+    while (is_digit((unsigned char)*at)) {
+        if (++digits > 19) return 0;
+        value = value * 10 + (uint64_t)(*at++ - '0');
+    }
+    if (!digits) return 0;
+    *text = at;
+    *out = value;
+    return 1;
+}
+
+int http_parse_content_range(const char *value, uint64_t *first, uint64_t *last, uint64_t *complete) {
+    if (!value) return 0;
+    const char *at = value;
+    while (*at == ' ' || *at == '\t') ++at;
+    if (!same_word(at, 5, "bytes") || at[5] != ' ') return 0;
+    at += 6;
+    while (*at == ' ' || *at == '\t') ++at;
+    uint64_t start, end, total = 0;
+    if (!range_number(&at, &start) || *at++ != '-' || !range_number(&at, &end) || *at++ != '/') return 0;
+    if (*at == '*') ++at;
+    else if (!range_number(&at, &total) || total <= end) return 0;
+    while (*at == ' ' || *at == '\t') ++at;
+    if (*at || start > end) return 0;
+    *first = start;
+    *last = end;
+    *complete = total;
+    return 1;
+}

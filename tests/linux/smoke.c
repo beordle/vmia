@@ -2460,15 +2460,23 @@ static void sleep_ms(int ms) {
     nanosleep(&time, NULL);
 }
 
-// A thread that signals the main thread after a while, then writes to a pipe.
+// A thread that signals the main thread, then writes to a pipe after a while. With `asleep`, the
+// main thread's tid, it signals once /proc says that thread sleeps (in the read it is to interrupt:
+// it has no other wait), however long that takes; else after a while.
 typedef struct {
     pthread_t target;
     int signal, fd;
+    pid_t asleep;
 } Poke;
 
 static void *poke(void *argument) {
     Poke *request = argument;
-    sleep_ms(30);
+    if (request->asleep) {
+        ProcStat stat;
+        while (!proc_stat(getpid(), request->asleep, &stat) || stat.state != 'S') sleep_ms(1);
+    } else {
+        sleep_ms(30);
+    }
     pthread_kill(request->target, request->signal);
     if (request->fd >= 0) {
         sleep_ms(30);
@@ -2478,13 +2486,14 @@ static void *poke(void *argument) {
 }
 
 // read on an empty pipe, interrupted by a signal: with SA_RESTART it goes on and returns the
-// byte written later; without, it fails with EINTR.
+// byte written later; without, it fails with EINTR. The signal comes once the read sleeps: one
+// that came before it (a slow start of the read, on a busy host) would leave the read to the byte.
 static ssize_t interrupted_read(int restart) {
     int ends[2];
     if (pipe(ends)) return -2;
     catch_with(SIGUSR1, on_signal, restart ? SA_RESTART : 0);
     caught = 0;
-    Poke request = {pthread_self(), SIGUSR1, ends[1]};
+    Poke request = {pthread_self(), SIGUSR1, ends[1], (pid_t)syscall(SYS_gettid)};
     pthread_t thread;
     pthread_create(&thread, NULL, poke, &request);
     char byte;
@@ -2618,7 +2627,7 @@ static void check_signals(void) {
     // sigsuspend lets a blocked signal in, and returns with the mask it had.
     block(SIGUSR1, SIG_BLOCK);
     caught = 0;
-    Poke request = {pthread_self(), SIGUSR1, -1};
+    Poke request = {pthread_self(), SIGUSR1, -1, 0};
     pthread_t thread;
     pthread_create(&thread, NULL, poke, &request);
     sigset_t open;

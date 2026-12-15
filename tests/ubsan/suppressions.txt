@@ -1,0 +1,4 @@
+# UndefinedBehaviorSanitizer suppressions for tests/ubsan/run.sh (KIND:FILE or KIND:FUNCTION, as
+# UBSAN_OPTIONS's suppressions read them). Each entry names the one report it covers and why it is
+# not undefined behaviour of the worker, which a fix must remove instead where it is.
+# None today: an empty list is the goal.

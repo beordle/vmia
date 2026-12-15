@@ -892,6 +892,7 @@ static int restore_main(const WorkerStart *start, int snapshots) {
     const char *failure = restore_snapshot(start, &threads, message, sizeof(message));
     if (!failure && kernel_signal_set_cpu(darwin_guest_process(), &worker.model))
         failure = "cannot configure Linux x86-64 signal frames";
+    darwin_guest_show_cpu(&worker.model);
     if (!failure) failure = darwin_x86_shadow_init(&worker.memory, &worker.policy, &shadow_host, &worker.shadow);
     if (failure) return report(failure);
     // Translated code polls for safe points where several threads run (as Linux's); a lone thread
@@ -989,6 +990,7 @@ int darwin_worker_main(const WorkerStart *start) {
     }
     if (restoring) return restore_main(start, snapshots);
     if (kernel_signal_set_cpu(process, &worker.model)) return report("cannot configure Linux x86-64 signal frames");
+    darwin_guest_show_cpu(&worker.model);
 
     if (start->cwd && darwin_guest_chdir(start->cwd)) return report("-w is not a directory of the guest");
     KernelProgram program;

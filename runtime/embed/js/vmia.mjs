@@ -69,6 +69,7 @@
 import {netImports} from './net.mjs';
 import {emulateFpCasts} from './wasm_fpcast_emu.mjs';
 import {instrumentNativeWasm} from './wasm_stream_instrument.mjs';
+import {parseDylinkSection, WasmDylinkContext} from './wasm_dylink.mjs';
 
 const STEP_WAIT = -1n; // instance_step (core/instance/launch.h): nothing to do until an event
 const STEP_DONE = -2n; // the instance ended
@@ -111,6 +112,8 @@ class Exit extends Error {
     this.code = code;
   }
 }
+
+class ExecveReplaced {}
 
 // The event loop's next turn, as soon as it can be had: setImmediate where there is one (Node), a
 // message to ourselves elsewhere (a page clamps setTimeout(0) to 4 ms after a few nestings).
@@ -292,7 +295,11 @@ export class Vmia {
     const getMemory = () => vmia.#memory ?? vmia.#exports.memory;
     // The blocks' table: slot 0 is no block (arch/ir/wasm.h, IrWasmJump).
     vmia.#table = new WebAssembly.Table({element: 'anyfunc', initial: 1});
-    const trampoline = await WebAssembly.instantiate(AOT_TRAMPOLINE, {vmia: {table: vmia.#table}});
+    // Made synchronously: WebKit sometimes never settles the promise of an asynchronous
+    // WebAssembly.instantiate of bytes made right after a worker starts (refactor/39-terminals.md
+    // section 6.5), and the page then waits for ever. The module is 71 bytes: no browser limits a
+    // synchronous compile of it, on the main thread or off it.
+    const trampoline = {instance: new WebAssembly.Instance(new WebAssembly.Module(AOT_TRAMPOLINE), {vmia: {table: vmia.#table}})};
     const imports = {wasi_snapshot_preview1: vmia.#wasi(), vmia: {
       aot_load: (number, sha256, functions, image) => vmia.#aotLoad(number, sha256, functions, image),
       aot_call: trampoline.instance.exports.call,
@@ -364,6 +371,7 @@ export class Vmia {
   #packs = new Map(); // name -> registered Wasm address and length, never the caller's mutable buffer
   #imageRead = null;    // (offset: bigint, length: number, dst: Uint8Array) => number (0 or -errno)
   #nativeWasm = new Map(); // proc -> { rawBytes, mod, instance, memory, actionPtr, childPtr, asyncGlobal, asyncBase, dynamicAsyncBase, mappedBytes, instrumented, stats, pendingFork, parked, parkedCall, snapCaptured }
+  #nativeLdPaths = [];     // LD_LIBRARY_PATH dirs passed via -e to vmia run
   #nativeSnapReq = null;   // { exit: boolean, resolve: fn }
   #nativeSnapRestore = null; // { rawBytes, asyncBase, memBytes, pages: [{idx, data}] }
 
@@ -380,36 +388,229 @@ export class Vmia {
     return {instance, asyncGlobal};
   }
 
+  #nativeWasmSyncMapped(proc, entry) {
+    const curBytes = entry.memory.buffer.byteLength >>> 0;
+    if (curBytes > entry.mappedBytes) {
+      for (let c = entry.mappedBytes >>> 16; c < (curBytes >>> 16); c++) {
+        this.#exports.vmia_native_wasm_chunk(proc, c);
+      }
+      entry.mappedBytes = curBytes;
+    }
+  }
+
+  #nativeWasmReadVfsFile(proc, entry, pathStr) {
+    if (!entry.dlScratchBase) {
+      const prevPages = entry.memory.grow(1);
+      entry.dlScratchBase = (prevPages << 16) >>> 0;
+      this.#nativeWasmSyncMapped(proc, entry);
+    }
+    const base = entry.dlScratchBase;
+    const pathBytes = new TextEncoder().encode(pathStr);
+    if (pathBytes.length >= 4095) return null;
+    const gBuf = new Uint8Array(entry.memory.buffer);
+    gBuf.set(pathBytes, base);
+    gBuf[base + pathBytes.length] = 0;
+    this.#nativeWasmSyncRange(proc, entry.memory, base, pathBytes.length + 1, true);
+    // NR_OPENAT = 56, AT_FDCWD = -100, O_RDONLY = 0
+    const fd = this.#exports.vmia_native_wasm_syscall(
+      proc, 56n, -100n, BigInt(base), 0n, 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
+    );
+    if (fd < 0n) return null;
+    const readBuf = base + 4096;
+    const chunkCap = 61440;
+    const chunks = [];
+    let total = 0;
+    let readErr = false;
+    try {
+      while (true) {
+        // NR_READ = 63
+        const n = this.#exports.vmia_native_wasm_syscall(
+          proc, 63n, fd, BigInt(readBuf), BigInt(chunkCap), 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
+        );
+        if (n === -4n || n === -512n) continue; // -EINTR / -ERESTARTSYS
+        if (n < 0n) { readErr = true; break; }
+        if (n === 0n) break;
+        const len = Number(n);
+        this.#nativeWasmSyncRange(proc, entry.memory, readBuf, len, false);
+        const cur = new Uint8Array(entry.memory.buffer);
+        chunks.push(cur.slice(readBuf, readBuf + len));
+        total += len;
+      }
+    } finally {
+      // NR_CLOSE = 57
+      this.#exports.vmia_native_wasm_syscall(
+        proc, 57n, fd, 0n, 0n, 0n, 0n, 0n, entry.actionPtr, entry.childPtr,
+      );
+    }
+    if (readErr) return null;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.length; }
+    return out;
+  }
+
+  #nativeWasmInitDylink(proc, entry) {
+    if (!entry.pendingDylinkInit) return true;
+    entry.pendingDylinkInit = false;
+    const ctx = entry.dylink;
+    const info = entry.dylinkInfo;
+    // Load NEEDED shared libraries from guest VFS before instantiating PIC main module
+    for (const dep of info.needed) {
+      const r = ctx.loadLibrary(dep, 0x102 /* RTLD_NOW | RTLD_GLOBAL */, false);
+      if (!r.handle) {
+        this.#output?.stderr?.(new TextEncoder().encode(`vmia: ${r.error}\n`));
+        return false;
+      }
+    }
+    const mainMemBase = ctx.allocPages(Math.max(info.memSize, 64), info.memAlign);
+    const mainTableBase = ctx.allocTable(info.tableSize);
+    const mainImports = ctx.buildImports(entry.mod, mainMemBase, mainTableBase, entry.dynamicAsyncBase);
+    const inst = new WebAssembly.Instance(entry.mod, mainImports);
+    entry.instance = inst;
+    ctx.mainModule = entry.mod;
+    ctx.mainInstance = inst;
+    ctx.mainMemBase = mainMemBase;
+    ctx.mainTableBase = mainTableBase;
+    ctx.mainDynamicAsyncBase = entry.dynamicAsyncBase;
+    ctx.registerExports(inst, mainMemBase, true);
+
+    // Pass 1: apply ALL data relocations across all NEEDED libraries and main BEFORE any ctors run.
+    for (const lib of ctx.libs.values()) {
+      if (typeof lib.instance.exports.__wasm_apply_data_relocs === 'function') {
+        lib.instance.exports.__wasm_apply_data_relocs();
+      }
+    }
+    if (typeof inst.exports.__wasm_apply_data_relocs === 'function') {
+      inst.exports.__wasm_apply_data_relocs();
+    }
+    // Pass 2: run constructors for all NEEDED libraries, then main.
+    for (const lib of ctx.libs.values()) {
+      if (typeof lib.instance.exports.__wasm_call_ctors === 'function') {
+        lib.instance.exports.__wasm_call_ctors();
+      }
+    }
+    if (typeof inst.exports.__wasm_call_ctors === 'function') {
+      inst.exports.__wasm_call_ctors();
+    }
+    this.#nativeWasmSyncMapped(proc, entry);
+    return true;
+  }
+
   #nativeWasmLoad(proc, ptr, size) {
+    let actionPtr = 0;
+    let childPtr = 0;
     try {
       const rawBytes = this.#bytes().slice(ptr, ptr + size);
       const fpBytes = emulateFpCasts(rawBytes);
+      const fpCastEmu = fpBytes !== rawBytes;
       const res = instrumentNativeWasm(fpBytes);
-      const finalBytes = res.bytes;
-      this.#output.nativeWasmStats?.(res.stats, rawBytes.length, finalBytes.length);
-      const mod = new WebAssembly.Module(finalBytes);
-      const actionPtr = this.#exports.vmia_alloc(4);
-      const childPtr = this.#exports.vmia_alloc(4);
-      const {instance: inst, asyncGlobal} = this.#nativeWasmMakeInstance(proc, mod, res.dynamicAsyncBase, 0);
-      const mem = inst.exports.memory;
-      if (!mem) {
-        this.#exports.vmia_free(actionPtr);
-        this.#exports.vmia_free(childPtr);
-        return 0;
+      this.#output.nativeWasmStats?.(res.stats, rawBytes.length, res.bytes.length);
+      const mod = new WebAssembly.Module(res.bytes);
+      const dylinkInfo = parseDylinkSection(mod);
+      actionPtr = this.#exports.vmia_alloc(4);
+      childPtr = this.#exports.vmia_alloc(4);
+      let inst = null;
+      let asyncGlobal = null;
+      let mem = null;
+      let dylink = null;
+      let isPicMain = false;
+      let pendingDylinkInit = false;
+
+      if (dylinkInfo) {
+        isPicMain = true;
+        pendingDylinkInit = true;
+        asyncGlobal = res.dynamicAsyncBase
+          ? new WebAssembly.Global({value: 'i32', mutable: true}, 0)
+          : null;
+        const stackPages = 4; // 256 KiB stack at [65536 .. 65536 + 262144)
+        const initPages = Math.max(16, 1 + stackPages + ((dylinkInfo.memSize + 65535) >>> 16));
+        mem = new WebAssembly.Memory({initial: initPages});
+        const table = new WebAssembly.Table({
+          initial: Math.max(dylinkInfo.tableSize + 64, 64),
+          element: 'anyfunc',
+        });
+        const stackPointer = new WebAssembly.Global(
+          {value: 'i32', mutable: true},
+          65536 + stackPages * 65536,
+        );
+        dylink = new WasmDylinkContext({
+          memory: mem,
+          table,
+          stackPointer,
+          asyncGlobal,
+          syscallFn: (nr, a0, a1, a2, a3, a4, a5) =>
+            this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5),
+          readFileFn: pathStr => {
+            const e = this.#nativeWasm.get(proc);
+            return e ? this.#nativeWasmReadVfsFile(proc, e, pathStr) : null;
+          },
+        });
+        dylink.isPicMain = true;
+      } else {
+        const made = this.#nativeWasmMakeInstance(proc, mod, res.dynamicAsyncBase, 0);
+        inst = made.instance;
+        asyncGlobal = made.asyncGlobal;
+        mem = inst.exports.memory;
+        if (!mem) {
+          this.#exports.vmia_free(actionPtr);
+          this.#exports.vmia_free(childPtr);
+          return 0;
+        }
+        const table = inst.exports.__indirect_function_table instanceof WebAssembly.Table
+          ? inst.exports.__indirect_function_table
+          : new WebAssembly.Table({initial: 64, element: 'anyfunc'});
+        const stackPointer = inst.exports.__stack_pointer instanceof WebAssembly.Global
+          ? inst.exports.__stack_pointer
+          : new WebAssembly.Global({value: 'i32', mutable: true}, 65536 + 262144);
+        dylink = new WasmDylinkContext({
+          memory: mem,
+          table,
+          stackPointer,
+          asyncGlobal,
+          syscallFn: (nr, a0, a1, a2, a3, a4, a5) =>
+            this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5),
+          readFileFn: pathStr => {
+            const e = this.#nativeWasm.get(proc);
+            return e ? this.#nativeWasmReadVfsFile(proc, e, pathStr) : null;
+          },
+        });
+        dylink.mainModule = mod;
+        dylink.mainInstance = inst;
+        dylink.mainMemBase = 0;
+        dylink.mainTableBase = 0;
+        dylink.mainDynamicAsyncBase = res.dynamicAsyncBase;
+        dylink.registerExports(inst, 0, true);
       }
+      if (dylink && this.#nativeLdPaths.length > 0) {
+        dylink.seedSearchPaths = [...this.#nativeLdPaths];
+      }
+
       let asyncBase = res.asyncBase;
       if (this.#nativeSnapRestore) {
+        if (isPicMain) {
+          this.#nativeSnapRestore = null;
+          throw new Error('native wasm snapshot restore not supported for PIC/dylink modules');
+        }
         const snap = this.#nativeSnapRestore;
         this.#nativeSnapRestore = null;
-        const needPages = (snap.memBytes - mem.buffer.byteLength) >>> 16;
+        const needPages = snap.memBytes > mem.buffer.byteLength
+          ? (snap.memBytes - mem.buffer.byteLength) >>> 16 : 0;
         if (needPages > 0) mem.grow(needPages);
         const dst = new Uint8Array(mem.buffer);
         dst.fill(0);
         for (const {idx, data} of snap.pages) {
-          dst.set(data, idx << 16);
+          dst.set(data, idx * 65536);
+        }
+        if (!res.dynamicAsyncBase && snap.asyncBase !== res.asyncBase) {
+          throw new Error('native wasm snapshot asyncBase mismatch');
         }
         asyncBase = snap.asyncBase;
         if (asyncGlobal) asyncGlobal.value = asyncBase;
+        if (snap.stackPointer) {
+          const spGlobal = inst?.exports?.__stack_pointer instanceof WebAssembly.Global
+            ? inst.exports.__stack_pointer : dylink?.stackPointer;
+          if (spGlobal) spGlobal.value = snap.stackPointer >>> 0;
+        }
         new DataView(mem.buffer).setInt32(asyncBase, 2, true); // REWINDING
       } else if (res.dynamicAsyncBase) {
         // Dynamically allocate 1 dedicated 64 KiB page at the top of guest memory for async_stack:
@@ -418,21 +619,21 @@ export class Vmia {
         asyncBase = (prevPages << 16) >>> 0;
         asyncGlobal.value = asyncBase;
       }
-      const mainThread = {
-        tid: 1, slotIdx: 0, isMain: true, fn: 0, arg: 0,
-        asyncBase, sp: null, state: 'RUNNABLE',
-        futexAddr: 0, futexDeadline: 0, retVal: 0n,
-      };
+      // Note: if execve() is replacing an existing entry on `proc`, #nativeWasmSyscall will
+      // detect `this.#nativeWasm.get(proc) !== entry`, free the old entry's actionPtr/childPtr,
+      // and yield to run the new image on the next slice.
       this.#nativeWasm.set(proc, {
         rawBytes, mod, instance: inst, memory: mem, actionPtr, childPtr,
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
         mappedBytes: mem.buffer.byteLength >>> 0,
-        instrumented: res.instrumented, stats: res.stats,
+        instrumented: res.instrumented, fpCastEmu, stats: res.stats,
         pendingFork: null, parked: false, parkedCall: null, snapCaptured: false,
-        threads: [mainThread], curTid: 1, threadSwitch: false,
+        dylink, dylinkInfo, isPicMain, pendingDylinkInit, dlScratchBase: 0,
       });
       return mem.buffer.byteLength >>> 0;
     } catch {
+      if (actionPtr) this.#exports.vmia_free(actionPtr);
+      if (childPtr) this.#exports.vmia_free(childPtr);
       return 0;
     }
   }
@@ -462,44 +663,36 @@ export class Vmia {
     }
   }
 
-  #nativeWasmSyncCstr(proc, guestMem, addr) {
+  #nativeWasmSyncCstr(proc, guestMem, addr, limit = 4096) {
     const a = Number(addr) >>> 0;
     const guestBuf = new Uint8Array(guestMem.buffer);
     if (a === 0 || a >= guestBuf.byteLength) return;
-    const max = Math.min(4096, guestBuf.byteLength - a);
+    const max = Math.min(limit, guestBuf.byteLength - a);
     let len = 0;
     while (len < max && guestBuf[a + len] !== 0) ++len;
     this.#nativeWasmSyncRange(proc, guestMem, a, Math.min(len + 1, max), true);
   }
 
   #nativeWasmSyncAll(proc, guestMem, toKernel) {
+    const entry = this.#nativeWasm.get(proc);
+    const skipChunk = (!toKernel && entry?.dynamicAsyncBase) ? (entry.asyncBase >>> 16) : -1;
     const guestBuf = new Uint8Array(guestMem.buffer);
-    const chunks = guestBuf.byteLength >>> 16;
-    // Never let a full kernel->guest sync clobber Asyncify's saved unwind stack(s)!
-    const savedAsync = [];
-    if (!toKernel) {
-      const entry = this.#nativeWasm.get(proc);
-      if (entry) {
-        const bases = new Set();
-        if (entry.asyncBase) bases.add(entry.asyncBase >>> 0);
-        if (entry.threads) {
-          for (const t of entry.threads) if (t.asyncBase) bases.add(t.asyncBase >>> 0);
-        }
-        for (const base of bases) {
-          const end = Math.min(base + 65536, guestBuf.byteLength);
-          if (base < end) savedAsync.push({base, data: guestBuf.slice(base, end)});
-        }
-      }
+    if (!entry.dynamicAsyncBase && entry.instrumented && entry.asyncBase) {
+      const sp = new DataView(guestMem.buffer).getInt32(entry.asyncBase + 4, true) >>> 0;
+      const saveEnd = Math.min(guestBuf.byteLength, Math.max(entry.asyncBase + 24, sp));
+      var savedAsync = !toKernel && saveEnd > entry.asyncBase ? guestBuf.slice(entry.asyncBase, saveEnd) : null;
     }
+    const chunks = guestBuf.byteLength >>> 16;
     for (let c = 1; c < chunks; ++c) {
+      if (c === skipChunk) continue; // never clobber the live Asyncify unwind stack page
       const hostPtr = this.#exports.vmia_native_wasm_chunk(proc, c) >>> 0;
       if (!hostPtr) continue;
-      const off = c << 16;
+      const off = c * 65536;
       const vmiaBytes = this.#bytes();
       if (toKernel) vmiaBytes.set(guestBuf.subarray(off, off + 65536), hostPtr);
       else guestBuf.set(vmiaBytes.subarray(hostPtr, hostPtr + 65536), off);
     }
-    for (const s of savedAsync) guestBuf.set(s.data, s.base);
+    if (savedAsync) guestBuf.set(savedAsync, entry.asyncBase);
   }
 
   // Targeted per-syscall memory sync (Linux aarch64/asm-generic syscall numbers).
@@ -508,31 +701,119 @@ export class Vmia {
     const n = Number(nr);
     switch (n) {
       // Pure scalar syscalls: 0 bytes synced even if guest heap is 500 MB!
-      case 23: case 24: case 25: case 46: case 57: case 62: case 93: case 94: case 124:
-      case 166: case 172: case 173: case 174: case 175: case 176: case 177: case 178: case 198:
+      case 20: case 23: case 24: case 46: case 55: case 57: case 62:
+      case 81: case 82: case 83: case 93: case 94: case 124: case 129:
+      case 166: case 172: case 173: case 174: case 175: case 176: case 177: case 178:
+      case 198: case 201: case 210:
         return true;
-      case 260: { // wait4(pid, wstatus, options, rusage)
-        if (!toKernel) {
-          if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 4, false);
-          if (a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 144, false);
+      case 25: { // fcntl (pointer args for F_GETLK/F_SETLK/F_SETLKW/F_OFD_* and F_GETOWN_EX/F_SETOWN_EX)
+        const cmd = Number(a1) | 0;
+        if (cmd === 5 || cmd === 6 || cmd === 7 || cmd === 36 || cmd === 37 || cmd === 38) {
+          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 32, toKernel);
+        } else if (cmd === 15 || cmd === 16) {
+          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 8, toKernel);
         }
         return true;
       }
-      case 29: { // ioctl (sync Linux _IOC_SIZE(req) bytes when pointer arg is non-zero)
+      case 21: // epoll_ctl (struct epoll_event = 16 bytes on aarch64/wasm32)
+        if (toKernel && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 16, true);
+        return true;
+      case 22: // epoll_pwait
+        if (toKernel && a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 8, true);
+        if (!toKernel && retVal > 0n && a1) {
+          this.#nativeWasmSyncRange(proc, guestMem, a1, Number(retVal) * 16, false);
+        }
+        return true;
+      case 29: { // ioctl (Linux _IOC_SIZE(req) + legacy TTY/socket ioctls whose size bits are 0)
         const req = Number(a1) >>> 0;
-        const size = (req >>> 16) & 0x3fff;
+        let size = (req >>> 16) & 0x3fff;
+        if (size === 0) {
+          if (req === 0x5401 || req === 0x5402 || req === 0x5403 || req === 0x5404) size = 60; // TCGETS/TCSETS*
+          else if (req === 0x5413 || req === 0x5414) size = 8; // TIOCGWINSZ/TIOCSWINSZ
+          else if (req === 0x541b || req === 0x5421 || req === 0x540f || req === 0x5410) size = 4; // FIONREAD/FIONBIO/TIOCGPGRP/TIOCSPGRP
+          else if (a2) return false; // unlisted legacy ioctl with pointer arg: fall back to full sync
+        }
         if (a2 && size > 0) this.#nativeWasmSyncRange(proc, guestMem, a2, size, toKernel);
         return true;
       }
       case 73: { // ppoll
         const nfds = Number(a1) >>> 0;
         if (a0 && nfds > 0) this.#nativeWasmSyncRange(proc, guestMem, a0, nfds * 8, toKernel);
-        if (toKernel && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
+        if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, toKernel);
+        if (toKernel && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 8, true);
         return true;
       }
+      case 199: // socketpair
+        if (!toKernel && retVal === 0n && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 8, false);
+        return true;
+      case 200: // bind
       case 203: // connect
         if (toKernel && a1 && a2 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, a2, true);
         return true;
+      case 202: case 204: case 205: { // accept / getsockname / getpeername
+        if (toKernel) {
+          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 4, true);
+        } else if (retVal >= 0n && a2) {
+          const lenAddr = Number(a2) >>> 0;
+          const dv = new DataView(guestMem.buffer);
+          const hasLen = lenAddr + 4 <= guestMem.buffer.byteLength;
+          const inLen = hasLen ? dv.getUint32(lenAddr, true) : 0;
+          this.#nativeWasmSyncRange(proc, guestMem, a2, 4, false);
+          if (a1 && hasLen) {
+            const outLen = dv.getUint32(lenAddr, true);
+            const take = Math.min(inLen, outLen);
+            if (take > 0) this.#nativeWasmSyncRange(proc, guestMem, a1, take, false);
+          }
+        }
+        return true;
+      }
+      case 206: // sendto
+        if (toKernel) {
+          if (a1 && a2 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, a2, true);
+          if (a4 && a5 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a4, a5, true);
+        }
+        return true;
+      case 207: { // recvfrom
+        if (toKernel) {
+          if (a5) this.#nativeWasmSyncRange(proc, guestMem, a5, 4, true);
+        } else if (retVal >= 0n) {
+          const payTake = a2 <= 0n ? 0n : (retVal > a2 ? a2 : retVal);
+          if (a1 && payTake > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, payTake, false);
+          if (a5) {
+            const lenAddr = Number(a5) >>> 0;
+            const dv = new DataView(guestMem.buffer);
+            const hasLen = lenAddr + 4 <= guestMem.buffer.byteLength;
+            const inLen = hasLen ? dv.getUint32(lenAddr, true) : 0;
+            this.#nativeWasmSyncRange(proc, guestMem, a5, 4, false);
+            if (a4 && hasLen) {
+              const outLen = dv.getUint32(lenAddr, true);
+              const take = Math.min(inLen, outLen);
+              if (take > 0) this.#nativeWasmSyncRange(proc, guestMem, a4, take, false);
+            }
+          }
+        }
+        return true;
+      }
+      case 208: // setsockopt
+        if (toKernel && a3 && a4 > 0n) this.#nativeWasmSyncRange(proc, guestMem, a3, a4, true);
+        return true;
+      case 209: { // getsockopt
+        if (toKernel) {
+          if (a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 4, true);
+        } else if (retVal === 0n && a4) {
+          const lenAddr = Number(a4) >>> 0;
+          const dv = new DataView(guestMem.buffer);
+          const hasLen = lenAddr + 4 <= guestMem.buffer.byteLength;
+          const inLen = hasLen ? dv.getUint32(lenAddr, true) : 0;
+          this.#nativeWasmSyncRange(proc, guestMem, a4, 4, false);
+          if (a3 && hasLen) {
+            const outLen = dv.getUint32(lenAddr, true);
+            const take = Math.min(inLen, outLen);
+            if (take > 0) this.#nativeWasmSyncRange(proc, guestMem, a3, take, false);
+          }
+        }
+        return true;
+      }
       case 211: case 212: { // sendmsg / recvmsg (Linux 64-bit msghdr = 56 bytes, iovec = 16 bytes)
         const mhAddr = Number(a1) >>> 0;
         if (!mhAddr) return true;
@@ -541,13 +822,16 @@ export class Vmia {
         const namePtr = Number(dv.getBigUint64(mhAddr + 0, true)) >>> 0;
         const nameLen = dv.getUint32(mhAddr + 8, true);
         const iovPtr = Number(dv.getBigUint64(mhAddr + 16, true)) >>> 0;
-        const iovLen = Number(dv.getBigUint64(mhAddr + 24, true)) >>> 0;
+        const iovLenBig = dv.getBigUint64(mhAddr + 24, true);
+        if (iovPtr && iovLenBig > 64n) return false;
+        const iovLen = Number(iovLenBig) >>> 0;
+        if (iovPtr && iovLen > 0 && iovPtr + iovLen * 16 > guestMem.buffer.byteLength) return false;
         const ctrlPtr = Number(dv.getBigUint64(mhAddr + 32, true)) >>> 0;
         const ctrlLen = Number(dv.getBigUint64(mhAddr + 40, true)) >>> 0;
         if (toKernel) {
           this.#nativeWasmSyncRange(proc, guestMem, mhAddr, 56, true);
           if (namePtr && nameLen) this.#nativeWasmSyncRange(proc, guestMem, namePtr, nameLen, true);
-          if (iovPtr && iovLen > 0 && iovLen <= 64) {
+          if (iovPtr && iovLen > 0) {
             this.#nativeWasmSyncRange(proc, guestMem, iovPtr, iovLen * 16, true);
             if (n === 211) {
               for (let i = 0; i < iovLen; ++i) {
@@ -560,10 +844,14 @@ export class Vmia {
           if (n === 211 && ctrlPtr && ctrlLen) this.#nativeWasmSyncRange(proc, guestMem, ctrlPtr, ctrlLen, true);
         } else if (n === 212 && retVal >= 0n) {
           this.#nativeWasmSyncRange(proc, guestMem, mhAddr, 56, false);
+          const outNameLen = dv.getUint32(mhAddr + 8, true);
+          const syncNameLen = Math.min(nameLen, outNameLen);
+          if (namePtr && syncNameLen) this.#nativeWasmSyncRange(proc, guestMem, namePtr, syncNameLen, false);
           const outCtrlLen = Number(dv.getBigUint64(mhAddr + 40, true)) >>> 0;
-          if (ctrlPtr && outCtrlLen) this.#nativeWasmSyncRange(proc, guestMem, ctrlPtr, outCtrlLen, false);
+          const syncCtrlLen = Math.min(ctrlLen, outCtrlLen);
+          if (ctrlPtr && syncCtrlLen) this.#nativeWasmSyncRange(proc, guestMem, ctrlPtr, syncCtrlLen, false);
           let rem = Number(retVal) >>> 0;
-          if (iovPtr && iovLen > 0 && iovLen <= 64) {
+          if (iovPtr && iovLen > 0) {
             for (let i = 0; i < iovLen && rem > 0; ++i) {
               const base = Number(dv.getBigUint64(iovPtr + i * 16, true)) >>> 0;
               const len = Number(dv.getBigUint64(iovPtr + i * 16 + 8, true)) >>> 0;
@@ -584,14 +872,25 @@ export class Vmia {
       case 63: case 67: // read / pread64
         if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, retVal, false);
         return true;
-      case 34: case 35: case 48: // mkdirat / unlinkat / faccessat
+      case 34: case 35: case 48: case 53: case 54: // mkdirat / unlinkat / faccessat / fchmodat / fchownat
         if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
         return true;
+      case 36: // symlinkat(target, newdirfd, linkpath)
+        if (toKernel) {
+          this.#nativeWasmSyncCstr(proc, guestMem, a0);
+          this.#nativeWasmSyncCstr(proc, guestMem, a2);
+        }
+        return true;
+      case 37: // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
       case 38: // renameat
         if (toKernel) {
           this.#nativeWasmSyncCstr(proc, guestMem, a1);
           this.#nativeWasmSyncCstr(proc, guestMem, a3);
         }
+        return true;
+      case 78: // readlinkat(dirfd, pathname, buf, bufsiz)
+        if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
+        else if (retVal > 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, retVal, false);
         return true;
       case 49: // chdir
         if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a0);
@@ -606,7 +905,7 @@ export class Vmia {
         if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a1, retVal, false);
         return true;
       case 17: // getcwd
-        if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a0, a1, false);
+        if (!toKernel && retVal > 0n) this.#nativeWasmSyncRange(proc, guestMem, a0, retVal, false);
         return true;
       case 79: // newfstatat
         if (toKernel) this.#nativeWasmSyncCstr(proc, guestMem, a1);
@@ -617,7 +916,22 @@ export class Vmia {
         return true;
       case 101: // nanosleep
         if (toKernel) this.#nativeWasmSyncRange(proc, guestMem, a0, 16, true);
-        else if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, false);
+        else if (retVal === -4n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, false);
+        return true;
+      case 115: // clock_nanosleep
+        if (toKernel && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
+        else if (retVal === -4n && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 16, false);
+        return true;
+      case 133: // rt_sigsuspend
+        if (toKernel && a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 8, true);
+        return true;
+      case 137: // rt_sigtimedwait(set, info, timeout, sigsetsize)
+        if (toKernel) {
+          if (a0) this.#nativeWasmSyncRange(proc, guestMem, a0, 8, true);
+          if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
+        } else if (retVal > 0n && a1) {
+          this.#nativeWasmSyncRange(proc, guestMem, a1, 128, false);
+        }
         return true;
       case 113: case 114: // clock_gettime / clock_getres
         if (!toKernel && retVal === 0n && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 16, false);
@@ -629,8 +943,38 @@ export class Vmia {
         if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 4, toKernel);
         if (a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 4, toKernel);
         return true;
+      case 134: // rt_sigaction(sig, act64, oldact64, sigsetsize)
+        if (toKernel && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 32, true);
+        if (!toKernel && retVal === 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 32, false);
+        return true;
+      case 135: // rt_sigprocmask(how, set, oldset, sigsetsize)
+        if (toKernel && a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 8, true);
+        if (!toKernel && retVal === 0n && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 8, false);
+        return true;
+      case 221: { // execve(path, argv64, envp64)
+        if (toKernel) {
+          this.#nativeWasmSyncCstr(proc, guestMem, a0);
+          const syncStrVec64 = vecAddr => {
+            const base = Number(vecAddr) >>> 0;
+            if (!base) return;
+            const dv = new DataView(guestMem.buffer);
+            const maxLen = guestMem.buffer.byteLength;
+            let count = 0;
+            while (count < 4096 && base + (count + 1) * 8 <= maxLen) {
+              const ptr = Number(dv.getBigUint64(base + count * 8, true)) >>> 0;
+              count++;
+              if (ptr === 0) break;
+              this.#nativeWasmSyncCstr(proc, guestMem, ptr, 131072);
+            }
+            if (count > 0) this.#nativeWasmSyncRange(proc, guestMem, base, count * 8, true);
+          };
+          syncStrVec64(a1);
+          syncStrVec64(a2);
+        }
+        return true;
+      }
       case 260: // wait4
-        if (!toKernel && retVal >= 0n) {
+        if (!toKernel && retVal > 0n) {
           if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 4, false);
           if (a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 144, false);
         }
@@ -644,95 +988,73 @@ export class Vmia {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return -38n; // -ENOSYS
     // If guest called memory.grow (e.g. malloc), extend VMIA WasmSpace mapping before core/ accesses it!
-    const curBytes = entry.memory.buffer.byteLength >>> 0;
-    if (curBytes > entry.mappedBytes) {
-      this.#exports.vmia_native_wasm_chunk(proc, (curBytes >>> 16) - 1);
-      entry.mappedBytes = curBytes;
-    }
+    this.#nativeWasmSyncMapped(proc, entry);
     const bNr = BigInt(nr), b0 = BigInt(a0), b1 = BigInt(a1), b2 = BigInt(a2),
       b3 = BigInt(a3), b4 = BigInt(a4), b5 = BigInt(a5);
 
-    // M:1 cooperative POSIX threads over NR_CLONE(CLONE_THREAD), NR_FUTEX, NR_GETTID, NR_EXIT, NR_SCHED_YIELD
-    if (entry.threads && entry.asyncGlobal) {
-      const nrNum = Number(bNr);
-      const cur = entry.threads.find(t => t.tid === entry.curTid) || entry.threads[0];
-      if (nrNum === 178) { // NR_GETTID
-        return BigInt(cur.tid);
+    const nrPriv = Number(bNr);
+    // VMIA native wasm32 post-rewind signal delivery + SA_RESTART hook (runs on the live rewound Wasm stack!)
+    if (nrPriv === 0x564d0004) {
+      const savedCall = entry.postRewindRestartCall;
+      entry.postRewindRestartCall = null;
+      this.#nativeWasmDeliverSignals(proc, entry);
+      if (savedCall && !entry.parked && !entry.pendingFork) {
+        return this.#nativeWasmSyscall(
+          proc, savedCall.nr, savedCall.a0, savedCall.a1, savedCall.a2, savedCall.a3, savedCall.a4, savedCall.a5,
+        );
       }
-      if (nrNum === 220 && (Number(b0) & 0x00010000) !== 0) { // NR_CLONE with CLONE_THREAD
-        const stackTop = Number(b1) >>> 0;
-        const fnPtr = Number(b2) >>> 0;
-        const argPtr = Number(b3) >>> 0;
-        const tAsyncBase = Number(b4) >>> 0;
-        const slotIdx = Number(b5) | 0;
-        const newTid = slotIdx + 1;
-        entry.threads = entry.threads.filter(t => t.tid !== newTid);
-        entry.threads.push({
-          tid: newTid, slotIdx, isMain: false, fn: fnPtr, arg: argPtr,
-          asyncBase: tAsyncBase, sp: stackTop, state: 'NEW',
-          futexAddr: 0, futexDeadline: 0, retVal: 0n,
-        });
-        return BigInt(newTid);
+      return b0;
+    }
+
+    // VMIA native wasm32 dynamic linking private syscalls (dlopen / dlsym / dlclose)
+    if (nrPriv === 0x564d0001 || nrPriv === 0x564d0002 || nrPriv === 0x564d0003) {
+      const readCstr = addr => {
+        const a = Number(addr) >>> 0;
+        if (!a) return null;
+        const buf = new Uint8Array(entry.memory.buffer);
+        let end = a;
+        while (end < buf.length && buf[end] !== 0 && end - a < 4096) end++;
+        return new TextDecoder().decode(buf.subarray(a, end));
+      };
+      const writeErr = (errPtr, errCap, msg) => {
+        const ptr = Number(errPtr) >>> 0;
+        const cap = Number(errCap) >>> 0;
+        if (!ptr || cap < 2 || !msg) return;
+        const enc = new TextEncoder().encode(msg);
+        const n = Math.min(enc.length, cap - 1);
+        const buf = new Uint8Array(entry.memory.buffer);
+        buf.set(enc.subarray(0, n), ptr);
+        buf[ptr + n] = 0;
+      };
+      if (nrPriv === 0x564d0001) { // NR_VMIA_DLOPEN(path, flags, errBuf, errCap)
+        const name = readCstr(b0);
+        if (!name) return 1n; // dlopen(NULL, flags) -> valid main-program handle (1)
+        let r;
+        try {
+          r = entry.dylink.loadLibrary(name, Number(b1) | 0, true);
+        } finally {
+          this.#nativeWasmSyncMapped(proc, entry);
+        }
+        if (!r.handle) {
+          writeErr(b2, b3, r.error);
+          return -1n;
+        }
+        return BigInt(r.handle);
       }
-      if (nrNum === 98) { // NR_FUTEX
-        const addr = Number(b0) >>> 0;
-        const op = Number(b1) & 0x7f;
-        const val = Number(b2) | 0;
-        const tsPtr = Number(b3) >>> 0;
-        const dv = new DataView(entry.memory.buffer);
-        if (op === 0) { // FUTEX_WAIT
-          if (dv.getInt32(addr, true) !== val) return -11n; // -EAGAIN
-          let deadline = 0;
-          if (tsPtr) {
-            const sec = Number(dv.getBigInt64(tsPtr, true));
-            const nsec = dv.getInt32(tsPtr + 8, true);
-            deadline = sec * 1000 + nsec / 1e6;
-            const nowMs = Date.now();
-            if (deadline > 1e12 && nowMs >= deadline) return -110n; // -ETIMEDOUT
-            if (deadline <= 1e12) deadline = performance.now() + Math.max(1, deadline);
-          }
-          cur.state = 'WAIT_FUTEX';
-          cur.futexAddr = addr;
-          cur.futexDeadline = deadline;
-          entry.threadSwitch = true;
-          dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
-          dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 16, true);
+      if (nrPriv === 0x564d0002) { // NR_VMIA_DLSYM(handle, sym, errBuf, errCap)
+        const symName = readCstr(b1);
+        if (!symName) {
+          writeErr(b2, b3, 'dlsym: null symbol');
           return 0n;
         }
-        if (op === 1) { // FUTEX_WAKE
-          let woken = 0;
-          for (const t of entry.threads) {
-            if (t.state === 'WAIT_FUTEX' && t.futexAddr === addr && woken < val) {
-              t.state = 'RUNNABLE';
-              t.futexAddr = 0;
-              t.futexDeadline = 0;
-              t.retVal = 0n;
-              woken++;
-            }
-          }
-          return BigInt(woken);
+        const r = entry.dylink.resolveSymbol(Number(b0) >>> 0, symName);
+        if (r.error) {
+          writeErr(b2, b3, r.error);
+          return 0n;
         }
-        return 0n;
+        return BigInt(r.addr >>> 0);
       }
-      if (nrNum === 124) { // NR_SCHED_YIELD
-        const hasOther = entry.threads.some(t => t.tid !== cur.tid && (t.state === 'NEW' || t.state === 'RUNNABLE'));
-        if (hasOther) {
-          cur.retVal = 0n;
-          entry.threadSwitch = true;
-          const dv = new DataView(entry.memory.buffer);
-          dv.setInt32(cur.asyncBase, 1, true);
-          dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 16, true);
-        }
-        return 0n;
-      }
-      if (nrNum === 93 && !cur.isMain) { // NR_EXIT for worker coroutine thread
-        cur.state = 'EXITED';
-        entry.threadSwitch = true;
-        const dv = new DataView(entry.memory.buffer);
-        dv.setInt32(cur.asyncBase, 1, true);
-        dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 16, true);
-        return 0n;
-      }
+      return BigInt(entry.dylink.closeLibrary(Number(b0) >>> 0));
     }
     if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, true)) {
       this.#nativeWasmSyncAll(proc, entry.memory, true);
@@ -740,257 +1062,293 @@ export class Vmia {
     const ret = this.#exports.vmia_native_wasm_syscall(
       proc, bNr, b0, b1, b2, b3, b4, b5, entry.actionPtr, entry.childPtr,
     );
+    if (this.#nativeWasm.get(proc) !== entry) {
+      // execve() replaced this process (either with a new native wasm32 image or an ELF image).
+      if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
+      if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
+      if (entry.sigBufPtr) { this.#exports.vmia_free(entry.sigBufPtr); entry.sigBufPtr = 0; }
+      throw new ExecveReplaced();
+    }
     const action = this.#view().getInt32(entry.actionPtr, true);
     if (action === 1) {
-      if (entry.instrumented) {
+      if (entry.instrumented && !entry.sigDepth) {
         entry.exited = Number(ret & 0xffn);
         const dv = new DataView(entry.memory.buffer);
         dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-        dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 16, true);
+        dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true);
         return 0n;
       }
       throw new Exit(Number(ret & 0xffn));
     }
     if (action === 2) {
-      const cur = entry.threads
-        ? (entry.threads.find(t => t.tid === entry.curTid) || entry.threads[0])
-        : null;
-      const hasOtherRunnable = entry.threads && cur &&
-        entry.threads.some(t => t.tid !== cur.tid && (t.state === 'NEW' || t.state === 'RUNNABLE'));
-      if (!cur.isMain && hasOtherRunnable) {
-        // Background coroutine blocked on I/O: park only this coroutine and switch back to runnable thread!
-        cur.state = 'PARKED_IO';
-        cur.parkedCall = {nr: bNr, a0: b0, a1: b1, a2: b2, a3: b3, a4: b4, a5: b5};
-        entry.threadSwitch = true;
-        const dv = new DataView(entry.memory.buffer);
-        dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
-        dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 16, true);
-        return 0n;
-      }
       entry.parked = true;
       entry.parkedCall = {nr: bNr, a0: b0, a1: b1, a2: b2, a3: b3, a4: b4, a5: b5};
       const dv = new DataView(entry.memory.buffer);
       dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 16, true); // sp
+      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
       return 0n;
     }
     if (action === 3) {
+      if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
+        this.#nativeWasmSyncAll(proc, entry.memory, false);
+      }
       const childProc = this.#view().getUint32(entry.childPtr, true);
       entry.pendingFork = {childProc, childPid: ret};
       const dv = new DataView(entry.memory.buffer);
       dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 16, true); // sp
+      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
       return 0n;
+    }
+    if (ret === -512n) { // synchronous SA_RESTART (-ERESTARTSYS)
+      this.#nativeWasmDeliverSignals(proc, entry);
+      if (entry.parked || entry.pendingFork) return 0n;
+      return this.#nativeWasmSyscall(proc, bNr, b0, b1, b2, b3, b4, b5);
     }
     if (!this.#nativeWasmSyncSyscall(proc, entry.memory, bNr, b0, b1, b2, b3, b4, b5, false, ret)) {
       this.#nativeWasmSyncAll(proc, entry.memory, false);
     }
-    if (this.#nativeSnapReq && entry.instrumented) {
+    this.#nativeWasmDeliverSignals(proc, entry);
+    if (this.#nativeSnapReq && entry.instrumented && !entry.sigDepth && !entry.parked && !entry.pendingFork) {
       // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
       entry.snapCaptured = true;
       const dv = new DataView(entry.memory.buffer);
       dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
-      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 16, true); // sp
+      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
       dv.setBigInt64(entry.asyncBase + 8, ret, true); // resume_ret
       return 0n;
     }
     return ret;
   }
 
+  #nativeWasmDeliverSignals(proc, entry) {
+    if (!entry || !this.#exports.vmia_native_wasm_pop_signal) return;
+    if (!entry.sigBufPtr) {
+      entry.sigBufPtr = this.#exports.vmia_alloc(40);
+      if (!entry.sigBufPtr) return;
+    }
+    const table = entry.dylink?.table || entry.instance?.exports?.__indirect_function_table;
+    for (;;) {
+      // Drain all currently queued signals in one batch BEFORE invoking any handler so a syscall
+      // inside an inner handler cannot pop outer pending signals out of LIFO order.
+      const batch = [];
+      while (this.#exports.vmia_native_wasm_pop_signal(proc, entry.sigBufPtr)) {
+        const dv = this.#view();
+        batch.push({
+          sig: dv.getInt32(entry.sigBufPtr, true),
+          handler: dv.getUint32(entry.sigBufPtr + 4, true),
+          flags: dv.getUint32(entry.sigBufPtr + 8, true),
+          siErrno: dv.getInt32(entry.sigBufPtr + 12, true),
+          siCode: dv.getInt32(entry.sigBufPtr + 16, true),
+          siPid: dv.getUint32(entry.sigBufPtr + 20, true),
+          siUid: dv.getUint32(entry.sigBufPtr + 24, true),
+          savedMask: dv.getBigUint64(entry.sigBufPtr + 32, true),
+        });
+      }
+      if (batch.length === 0) break;
+      for (const s of batch) {
+        const fn = table && s.handler > 1 && s.handler < table.length ? table.get(s.handler) : null;
+        if (typeof fn === 'function') {
+          let normalReturn = false;
+          const depth = entry.sigDepth || 0;
+          entry.sigDepth = depth + 1;
+          const callSig = (f, a0, a1, a2) => {
+            if (entry.fpCastEmu) {
+              const args = new Array(f.length).fill(0n);
+              if (args.length > 0) args[0] = BigInt(a0 >>> 0);
+              if (args.length > 1) args[1] = BigInt(a1 >>> 0);
+              if (args.length > 2) args[2] = BigInt(a2 >>> 0);
+              return f(...args);
+            }
+            return (s.flags & 4) ? f(a0, a1, a2) : f(a0);
+          };
+          try {
+            if (s.flags & 4) { // SA_SIGINFO: per-depth 128-byte siginfo_t slot (never aliases)
+              let sigBase, sigFloor;
+              if (entry.dynamicAsyncBase) {
+                sigBase = entry.asyncBase;
+                sigFloor = (entry.asyncBase + 32768) >>> 0;
+              } else {
+                if (!entry.sigScratchBase) {
+                  const prev = entry.memory.grow(1);
+                  entry.sigScratchBase = (prev << 16) >>> 0;
+                  this.#nativeWasmSyncMapped(proc, entry);
+                }
+                sigBase = entry.sigScratchBase;
+                sigFloor = sigBase;
+              }
+              const siAddr = (sigBase + 65536 - (depth + 1) * 128) >>> 0;
+              const gbuf = new Uint8Array(entry.memory.buffer);
+              if (siAddr >= sigFloor && siAddr + 128 <= gbuf.length) {
+                gbuf.fill(0, siAddr, siAddr + 128);
+                const gdv = new DataView(entry.memory.buffer);
+                gdv.setInt32(siAddr, s.sig, true);
+                gdv.setInt32(siAddr + 4, s.siErrno, true);
+                gdv.setInt32(siAddr + 8, s.siCode, true);
+                gdv.setUint32(siAddr + 12, s.siPid, true);
+                gdv.setUint32(siAddr + 16, s.siUid, true);
+                callSig(fn, s.sig, siAddr, 0);
+              } else {
+                callSig(fn, s.sig, 0, 0);
+              }
+            } else {
+              callSig(fn, s.sig, 0, 0);
+            }
+            if (!entry.parked && !entry.pendingFork) normalReturn = true;
+          } finally {
+            entry.sigDepth = depth;
+            if (normalReturn) {
+              const exitCode = this.#exports.vmia_native_wasm_sigreturn(proc, s.savedMask);
+              if (exitCode >= 0) throw new Exit(exitCode & 0xff);
+            }
+          }
+          if (entry.parked || entry.pendingFork) return;
+        } else {
+          const exitCode = this.#exports.vmia_native_wasm_sigreturn(proc, s.savedMask);
+          if (exitCode >= 0) throw new Exit(exitCode & 0xff);
+        }
+      }
+    }
+  }
+
   #nativeWasmResume(proc, retVal) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return;
-    const cur = entry.threads
-      ? (entry.threads.find(t => t.tid === entry.curTid) || entry.threads[0])
-      : null;
-    if (cur && cur.state === 'PARKED_IO') {
-      cur.state = 'RUNNABLE';
-      cur.retVal = BigInt(retVal);
-    }
-    const c = entry.parkedCall || (cur && cur.parkedCall);
+    const c = entry.parkedCall;
     entry.parkedCall = null;
-    if (cur) cur.parkedCall = null;
-    if (!c) return;
-    if (!this.#nativeWasmSyncSyscall(proc, entry.memory, c.nr, c.a0, c.a1, c.a2, c.a3, c.a4, c.a5, false, BigInt(retVal))) {
-      this.#nativeWasmSyncAll(proc, entry.memory, false);
+    const isRestart = BigInt(retVal) === -512n; // ERESTARTSYS from SA_RESTART
+    if (!c && !isRestart) return;
+    if (!isRestart) {
+      if (!c || !this.#nativeWasmSyncSyscall(proc, entry.memory, c.nr, c.a0, c.a1, c.a2, c.a3, c.a4, c.a5, false, BigInt(retVal))) {
+        this.#nativeWasmSyncAll(proc, entry.memory, false);
+      }
     }
-    const base = cur ? cur.asyncBase : entry.asyncBase;
     const dv = new DataView(entry.memory.buffer);
-    dv.setInt32(base, 2, true); // REWINDING
-    dv.setBigInt64(base + 8, BigInt(retVal), true);
+    dv.setInt32(entry.asyncBase, 2, true); // REWINDING
+    dv.setBigInt64(entry.asyncBase + 8, isRestart ? -4n : BigInt(retVal), true);
+    // Defer signal delivery (and SA_RESTART) until AFTER Asyncify rewinds onto the live Wasm stack!
+    entry.postRewindRestartCall = isRestart ? c : null;
+    dv.setInt32(entry.asyncBase + 16, 1, true);
   }
 
   #nativeWasmRun(proc) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return 125;
     try {
+      if (entry.pendingDylinkInit && !this.#nativeWasmInitDylink(proc, entry)) {
+        return 125;
+      }
       const start = entry.instance.exports._start;
       if (typeof start !== 'function') return 125;
-      const spGlobal = entry.instance.exports.__stack_pointer || null;
-      const threadEntry = entry.instance.exports.__vmia_thread_entry || null;
-
-      for (let quantum = 0; quantum < 64; quantum++) {
-        const cur = entry.threads
-          ? (entry.threads.find(t => t.tid === entry.curTid) || entry.threads[0])
-          : null;
-        if (cur && entry.asyncGlobal) {
-          entry.asyncGlobal.value = cur.asyncBase;
-          entry.asyncBase = cur.asyncBase;
-        }
-        if (cur && spGlobal && cur.sp !== null) {
-          spGlobal.value = cur.sp;
-        }
-        let r;
-        if (cur && !cur.isMain && threadEntry) {
-          const isNew = cur.state === 'NEW';
-          if (isNew) {
-            cur.state = 'RUNNABLE';
-            new DataView(entry.memory.buffer).setInt32(cur.asyncBase, 0, true);
-          }
-          r = threadEntry(cur.slotIdx, cur.fn, cur.arg);
+      const r = start();
+      if (entry.exited !== null && entry.exited !== undefined) {
+        const code = entry.exited;
+        entry.exited = null;
+        return code & 0xff;
+      }
+      if (entry.snapCaptured) {
+        entry.snapCaptured = false;
+        const req = this.#nativeSnapReq;
+        this.#nativeSnapReq = null;
+        const snapBytes = this.#encodeNativeWasmSnapshot(entry);
+        req?.resolve(snapBytes);
+        if (req?.exit) return 0;
+        // Live snapshot without --exit: rewind and continue running!
+        new DataView(entry.memory.buffer).setInt32(entry.asyncBase, 2, true);
+        return -2; // KERNEL_SLICE_YIELD
+      }
+      if (entry.pendingFork) {
+        const {childProc, childPid} = entry.pendingFork;
+        entry.pendingFork = null;
+        const parentBytes = new Uint8Array(entry.memory.buffer);
+        let childInst, childAsyncGlobal, childMem, childDylink;
+        if (entry.dylink && (entry.isPicMain || entry.dylink.libs.size > 0)) {
+          childAsyncGlobal = entry.dynamicAsyncBase
+            ? new WebAssembly.Global({value: 'i32', mutable: true}, entry.asyncBase)
+            : null;
+          const cloned = entry.dylink.cloneForFork({
+            parentMemBytes: parentBytes.byteLength,
+            childAsyncGlobal,
+            childSyscallFn: (nr, a0, a1, a2, a3, a4, a5) =>
+              this.#nativeWasmSyscall(childProc, nr, a0, a1, a2, a3, a4, a5),
+            childReadFileFn: pathStr => {
+              const e = this.#nativeWasm.get(childProc);
+              return e ? this.#nativeWasmReadVfsFile(childProc, e, pathStr) : null;
+            },
+          });
+          childDylink = cloned.child;
+          childInst = cloned.childMainInst;
+          childMem = cloned.childMemory;
+          // Overwrite AFTER instantiation so active data segments do not clobber parent state!
+          new Uint8Array(childMem.buffer).set(parentBytes);
         } else {
-          r = start();
-        }
-        if (cur && spGlobal) {
-          cur.sp = spGlobal.value;
-        }
-        if (entry.exited !== null && entry.exited !== undefined) {
-          const code = entry.exited;
-          entry.exited = null;
-          return code & 0xff;
-        }
-        if (entry.threadSwitch && entry.threads) {
-          entry.threadSwitch = false;
-          const nowDate = Date.now();
-          const nowPerf = performance.now();
-          for (const t of entry.threads) {
-            if (t.state === 'WAIT_FUTEX' && t.futexDeadline > 0) {
-              const expired = t.futexDeadline > 1e12 ? nowDate >= t.futexDeadline : nowPerf >= t.futexDeadline;
-              if (expired) {
-                t.state = 'RUNNABLE';
-                t.futexAddr = 0;
-                t.futexDeadline = 0;
-                t.retVal = -110n; // -ETIMEDOUT
-              }
-            }
-          }
-          const idx = entry.threads.findIndex(t => t.tid === entry.curTid);
-          let next = null;
-          for (let step = 1; step <= entry.threads.length; step++) {
-            const cand = entry.threads[(idx + step) % entry.threads.length];
-            if (cand.state === 'NEW' || cand.state === 'RUNNABLE') {
-              next = cand;
-              break;
-            }
-          }
-          if (!next) {
-            const parkedT = entry.threads.find(t => t.state === 'PARKED_IO');
-            if (parkedT) {
-              entry.curTid = parkedT.tid;
-              entry.asyncBase = parkedT.asyncBase;
-              entry.parkedCall = parkedT.parkedCall;
-              const pc = parkedT.parkedCall;
-              if (pc) {
-                if (!this.#nativeWasmSyncSyscall(proc, entry.memory, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, true)) {
-                  this.#nativeWasmSyncAll(proc, entry.memory, true);
-                }
-                const ret = this.#exports.vmia_native_wasm_syscall(
-                  proc, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, entry.actionPtr, entry.childPtr,
-                );
-                const act = this.#view().getInt32(entry.actionPtr, true);
-                if (act !== 2) {
-                  if (!this.#nativeWasmSyncSyscall(proc, entry.memory, pc.nr, pc.a0, pc.a1, pc.a2, pc.a3, pc.a4, pc.a5, false, ret)) {
-                    this.#nativeWasmSyncAll(proc, entry.memory, false);
-                  }
-                  parkedT.state = 'RUNNABLE';
-                  parkedT.parkedCall = null;
-                  entry.parkedCall = null;
-                  const dv = new DataView(entry.memory.buffer);
-                  dv.setInt32(parkedT.asyncBase, 2, true); // REWINDING
-                  dv.setBigInt64(parkedT.asyncBase + 8, ret, true);
-                  continue;
-                }
-              }
-              return -1; // KERNEL_SLICE_PARKED: let vmia.wasm wake the blocked I/O syscall
-            }
-            return -2; // KERNEL_SLICE_YIELD
-          }
-          entry.curTid = next.tid;
-          if (next.state === 'RUNNABLE') {
-            const dv = new DataView(entry.memory.buffer);
-            dv.setInt32(next.asyncBase, 2, true); // REWINDING
-            dv.setBigInt64(next.asyncBase + 8, next.retVal, true);
-          }
-          continue;
-        }
-        if (entry.snapCaptured) {
-          entry.snapCaptured = false;
-          const req = this.#nativeSnapReq;
-          this.#nativeSnapReq = null;
-          const snapBytes = this.#encodeNativeWasmSnapshot(entry);
-          req?.resolve(snapBytes);
-          if (req?.exit) return 0;
-          new DataView(entry.memory.buffer).setInt32(entry.asyncBase, 2, true);
-          return -2; // KERNEL_SLICE_YIELD
-        }
-        if (entry.pendingFork) {
-          const {childProc, childPid} = entry.pendingFork;
-          entry.pendingFork = null;
-          const {instance: childInst, asyncGlobal: childAsyncGlobal} =
-            this.#nativeWasmMakeInstance(childProc, entry.mod, entry.dynamicAsyncBase, entry.asyncBase);
-          const childMem = childInst.exports.memory;
-          const parentBytes = new Uint8Array(entry.memory.buffer);
-          const needPages = (parentBytes.byteLength - childMem.buffer.byteLength) >>> 16;
+          const made = this.#nativeWasmMakeInstance(childProc, entry.mod, entry.dynamicAsyncBase, entry.asyncBase);
+          childInst = made.instance;
+          childAsyncGlobal = made.asyncGlobal;
+          childMem = childInst.exports.memory;
+          const needPages = parentBytes.byteLength > childMem.buffer.byteLength
+            ? (parentBytes.byteLength - childMem.buffer.byteLength) >>> 16 : 0;
           if (needPages > 0) childMem.grow(needPages);
           new Uint8Array(childMem.buffer).set(parentBytes);
-          const parentDv = new DataView(entry.memory.buffer);
-          parentDv.setInt32(entry.asyncBase, 2, true); // REWINDING
-          parentDv.setBigInt64(entry.asyncBase + 8, childPid, true);
-          const childDv = new DataView(childMem.buffer);
-          childDv.setInt32(entry.asyncBase, 2, true); // REWINDING
-          childDv.setBigInt64(entry.asyncBase + 8, 0n, true);
-          const childActionPtr = this.#exports.vmia_alloc(4);
-          const childChildPtr = this.#exports.vmia_alloc(4);
-          const childMain = {
-            tid: 1, slotIdx: 0, isMain: true, fn: 0, arg: 0,
-            asyncBase: entry.asyncBase, sp: cur ? cur.sp : null, state: 'RUNNABLE',
-            futexAddr: 0, futexDeadline: 0, retVal: 0n,
-          };
-          this.#nativeWasm.set(childProc, {
-            rawBytes: entry.rawBytes, mod: entry.mod, instance: childInst, memory: childMem,
-            actionPtr: childActionPtr, childPtr: childChildPtr,
-            asyncGlobal: childAsyncGlobal, asyncBase: entry.asyncBase,
-            dynamicAsyncBase: entry.dynamicAsyncBase,
-            mappedBytes: childMem.buffer.byteLength >>> 0,
-            instrumented: entry.instrumented, stats: entry.stats,
-            pendingFork: null, parked: false, parkedCall: null, snapCaptured: false,
-            threads: [childMain], curTid: 1, threadSwitch: false,
+          if (entry.instance?.exports?.__stack_pointer instanceof WebAssembly.Global &&
+              childInst.exports.__stack_pointer instanceof WebAssembly.Global) {
+            childInst.exports.__stack_pointer.value = entry.instance.exports.__stack_pointer.value;
+          }
+          const table = childInst.exports.__indirect_function_table instanceof WebAssembly.Table
+            ? childInst.exports.__indirect_function_table
+            : new WebAssembly.Table({initial: 64, element: 'anyfunc'});
+          const sp = childInst.exports.__stack_pointer instanceof WebAssembly.Global
+            ? childInst.exports.__stack_pointer
+            : new WebAssembly.Global({value: 'i32', mutable: true}, 65536 + 262144);
+          childDylink = new WasmDylinkContext({
+            memory: childMem, table, stackPointer: sp, asyncGlobal: childAsyncGlobal,
+            syscallFn: (nr, a0, a1, a2, a3, a4, a5) =>
+              this.#nativeWasmSyscall(childProc, nr, a0, a1, a2, a3, a4, a5),
+            readFileFn: pathStr => {
+              const e = this.#nativeWasm.get(childProc);
+              return e ? this.#nativeWasmReadVfsFile(childProc, e, pathStr) : null;
+            },
           });
-          return -2; // KERNEL_SLICE_YIELD
+          childDylink.mainModule = entry.mod;
+          childDylink.mainInstance = childInst;
+          childDylink.mainMemBase = entry.dylink?.mainMemBase ?? 0;
+          childDylink.mainTableBase = entry.dylink?.mainTableBase ?? 0;
+          childDylink.mainDynamicAsyncBase = entry.dynamicAsyncBase;
+          if (entry.dylink?.seedSearchPaths?.length) childDylink.seedSearchPaths = [...entry.dylink.seedSearchPaths];
+          if (entry.dylink?.extraSearchPaths) childDylink.extraSearchPaths = [...entry.dylink.extraSearchPaths];
+          childDylink.registerExports(childInst, 0, true);
         }
-        if (entry.parked) {
-          entry.parked = false;
-          return -1; // KERNEL_SLICE_PARKED
-        }
-        if (cur && !cur.isMain) {
-          cur.state = 'EXITED';
-          entry.threadSwitch = true;
-          continue;
-        }
-        return typeof r === 'number' ? (r & 0xff) : 0;
+        const parentDv = new DataView(entry.memory.buffer);
+        parentDv.setInt32(entry.asyncBase, 2, true); // REWINDING
+        parentDv.setBigInt64(entry.asyncBase + 8, childPid, true);
+        parentDv.setInt32(entry.asyncBase + 16, 1, true); // drain any signal queued at fork() exit
+        const childDv = new DataView(childMem.buffer);
+        childDv.setInt32(entry.asyncBase, 2, true); // REWINDING
+        childDv.setBigInt64(entry.asyncBase + 8, 0n, true);
+        childDv.setInt32(entry.asyncBase + 16, 0, true);
+        const childActionPtr = this.#exports.vmia_alloc(4);
+        const childChildPtr = this.#exports.vmia_alloc(4);
+        this.#nativeWasm.set(childProc, {
+          rawBytes: entry.rawBytes, mod: entry.mod, instance: childInst, memory: childMem,
+          actionPtr: childActionPtr, childPtr: childChildPtr,
+          asyncGlobal: childAsyncGlobal, asyncBase: entry.asyncBase,
+          dynamicAsyncBase: entry.dynamicAsyncBase,
+          mappedBytes: childMem.buffer.byteLength >>> 0,
+          instrumented: entry.instrumented, fpCastEmu: entry.fpCastEmu, stats: entry.stats,
+          pendingFork: null, parked: false, parkedCall: null, snapCaptured: false,
+          dylink: childDylink, dylinkInfo: entry.dylinkInfo,
+          isPicMain: entry.isPicMain, pendingDylinkInit: false,
+          dlScratchBase: entry.dlScratchBase,
+        });
+        return -2; // KERNEL_SLICE_YIELD
       }
-      return -2; // KERNEL_SLICE_YIELD
+      if (entry.parked) {
+        entry.parked = false;
+        return -1; // KERNEL_SLICE_PARKED
+      }
+      return typeof r === 'number' ? (r & 0xff) : 0;
     } catch (e) {
+      if (e instanceof ExecveReplaced) return -2; // KERNEL_SLICE_YIELD: run new execve image
       if (e instanceof Exit) return e.code & 0xff;
-      let diag = '';
-      try {
-        const dv = new DataView(entry.memory.buffer);
-        const ab = entry.asyncBase >>> 0;
-        const st = ab + 8 <= dv.byteLength ? dv.getInt32(ab, true) : -1;
-        const sp = ab + 8 <= dv.byteLength ? (dv.getUint32(ab + 4, true)) : -1;
-        diag = ` [tid=${entry.curTid} asyncBase=0x${ab.toString(16)} state=${st} asyncSp=0x${sp.toString(16)} mem=0x${dv.byteLength.toString(16)}]`;
-      } catch {}
-      this.#output?.stderr?.(new TextEncoder().encode(`vmia: native wasm trap:${diag} ${e?.stack || e}\n`));
       return 125;
     }
   }
@@ -998,18 +1356,20 @@ export class Vmia {
   #nativeWasmDrop(proc) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return;
-    if (entry.actionPtr) this.#exports.vmia_free(entry.actionPtr);
-    if (entry.childPtr) this.#exports.vmia_free(entry.childPtr);
+    if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
+    if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
+    if (entry.sigBufPtr) { this.#exports.vmia_free(entry.sigBufPtr); entry.sigBufPtr = 0; }
     this.#nativeWasm.delete(proc);
   }
 
-  // Portable binary snapshot format ("VMIAWASM", v1) for native WASM guests:
+  // Portable binary snapshot format ("VMIAWASM", v2; v1 still decoded) for native WASM guests:
   //   [0..8)   "VMIAWASM"
-  //   [8..12)  u32 version = 1
+  //   [8..12)  u32 version = 2
   //   [12..16) u32 asyncBase
   //   [16..20) u32 memBytes
   //   [20..24) u32 rawWasmLen
   //   [24..28) u32 nonZeroPageCount
+  //   [28..32) u32 stackPointer (v2)
   //   [...]    rawWasmBytes (uninstrumented, so any host/JIT can re-instrument & run it)
   //   [...]    for each non-zero 64 KiB page: u32 pageIdx + 65536 bytes
   #encodeNativeWasmSnapshot(entry) {
@@ -1017,21 +1377,28 @@ export class Vmia {
     const numPages = mem.byteLength >>> 16;
     const pages = [];
     for (let i = 0; i < numPages; ++i) {
-      const slice = mem.subarray(i << 16, (i + 1) << 16);
+      const slice = mem.subarray(i * 65536, (i + 1) * 65536);
       let nonZero = false;
       for (let k = 0; k < 65536; ++k) { if (slice[k] !== 0) { nonZero = true; break; } }
       if (nonZero) pages.push({idx: i, slice});
     }
-    const total = 28 + entry.rawBytes.length + pages.length * (4 + 65536);
+    if (entry.isPicMain || (entry.dylink && entry.dylink.libs.size > 0)) {
+      throw new Error('native wasm snapshot not supported for PIC/dylink processes');
+    }
+    const spGlobal = entry.instance?.exports?.__stack_pointer instanceof WebAssembly.Global
+      ? entry.instance.exports.__stack_pointer : entry.dylink?.stackPointer;
+    const stackPointer = spGlobal ? (spGlobal.value >>> 0) : 0;
+    const total = 32 + entry.rawBytes.length + pages.length * (4 + 65536);
     const out = new Uint8Array(total);
     const dv = new DataView(out.buffer);
     out.set([0x56, 0x4d, 0x49, 0x41, 0x57, 0x41, 0x53, 0x4d], 0); // "VMIAWASM"
-    dv.setUint32(8, 1, true);
+    dv.setUint32(8, 2, true);
     dv.setUint32(12, entry.asyncBase >>> 0, true);
     dv.setUint32(16, mem.byteLength >>> 0, true);
     dv.setUint32(20, entry.rawBytes.length >>> 0, true);
     dv.setUint32(24, pages.length >>> 0, true);
-    let at = 28;
+    dv.setUint32(28, stackPointer, true);
+    let at = 32;
     out.set(entry.rawBytes, at);
     at += entry.rawBytes.length;
     for (const {idx, slice} of pages) {
@@ -1050,23 +1417,35 @@ export class Vmia {
     if (magic !== 'VMIAWASM') throw new Error(`bad snapshot magic: ${magic}`);
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     const version = dv.getUint32(8, true);
-    if (version !== 1) throw new Error(`unsupported snapshot version: ${version}`);
+    if (version !== 1 && version !== 2) throw new Error(`unsupported snapshot version: ${version}`);
+    const hdrSize = version === 2 ? 32 : 28;
+    if (buf.length < hdrSize) throw new Error('native wasm snapshot header truncated');
     const asyncBase = dv.getUint32(12, true);
     const memBytes = dv.getUint32(16, true);
     const rawLen = dv.getUint32(20, true);
     const pageCount = dv.getUint32(24, true);
-    let at = 28;
+    const stackPointer = version === 2 ? dv.getUint32(28, true) : 0;
+    if ((memBytes & 0xffff) !== 0 || asyncBase + 24 > memBytes) {
+      throw new Error('native wasm snapshot invalid memory bounds');
+    }
+    if (hdrSize + rawLen > buf.length || hdrSize + rawLen + pageCount * 65540 > buf.length) {
+      throw new Error('native wasm snapshot truncated');
+    }
+    let at = hdrSize;
     const rawBytes = buf.slice(at, at + rawLen);
     at += rawLen;
     const pages = [];
     for (let i = 0; i < pageCount; ++i) {
       const idx = dv.getUint32(at, true);
       at += 4;
+      if ((idx + 1) * 65536 > memBytes) {
+        throw new Error(`native wasm snapshot page ${idx} out of range`);
+      }
       const data = buf.subarray(at, at + 65536);
       at += 65536;
       pages.push({idx, data});
     }
-    return {rawBytes, asyncBase, memBytes, pages};
+    return {rawBytes, asyncBase, memBytes, stackPointer, pages};
   }
 
   // Request a snapshot of the running native WASM guest at its next syscall boundary.
@@ -1077,11 +1456,10 @@ export class Vmia {
   }
 
   // Restore a portable VMIAWASM snapshot in a fresh Vmia instance and resume execution!
-  async restoreNativeWasm(snapBytes, rootName, options = {}) {
+  async restoreNativeWasm(snapBytes, rootName, progPath, options = {}) {
     const snap = Vmia.decodeNativeWasmSnapshot(snapBytes);
     this.#nativeSnapRestore = snap;
-    this.writeTmpFile('.vmia-restore.wasm', snap.rawBytes, 0o755);
-    return this.run(['run', '--root', rootName, '/tmp/.vmia-restore.wasm'], options);
+    return this.run(['run', '--root', rootName, progPath], options);
   }
 
   constructor(output) {
@@ -2142,6 +2520,8 @@ export class Vmia {
       if (entry && this.#jitCandidates) this.#jitCandidates.push({entry, compiled, base});
       return base;
     } catch {
+      if (actionPtr) this.#exports.vmia_free(actionPtr);
+      if (childPtr) this.#exports.vmia_free(childPtr);
       return 0;
     }
   }
@@ -2346,6 +2726,24 @@ export class Vmia {
   async run(args, options = {}) {
     if (this.#started) throw new Error('vmia: one instance per module');
     this.#started = true;
+    this.#nativeLdPaths = [];
+    const optWithVal = new Set([
+      '--root', '--upper', '-v', '-w', '--name', '--user', '--cpu',
+      '--engine', '--egress', '-p', '--tty-size', '--debug',
+    ]);
+    for (let i = (args[0] === 'run' || args[0] === 'exec') ? 1 : 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--') break;
+      if (!a.startsWith('-')) break; // stop at guest program path
+      let kv = null;
+      if (a === '-e' && i + 1 < args.length) kv = args[++i];
+      else if (a.startsWith('-e=')) kv = a.slice(3);
+      else if (a === '--serial') { i += 2; continue; }
+      else if (optWithVal.has(a)) { i += 1; continue; }
+      if (kv && kv.startsWith('LD_LIBRARY_PATH=')) {
+        this.#nativeLdPaths.push(...kv.slice('LD_LIBRARY_PATH='.length).split(':').filter(Boolean));
+      }
+    }
     let words = ['vmia', ...args];
     const size = options.terminal && (this.#size ?? options.terminal);
     if (size) {
@@ -2364,7 +2762,11 @@ export class Vmia {
       if (root >= 0 && args[root + 1]) await this.#prepareImageDigest(args[root + 1].replace(/:(ro|rw)$/, ''));
     }
     const argv = this.#alloc(4 * words.length + 4);
-    words.forEach((word, i) => this.#view().setUint32(argv + 4 * i, this.#string(word), true));
+    // Each string first: its allocation may grow the memory, which detaches a view taken before it.
+    words.forEach((word, i) => {
+      const at = this.#string(word);
+      this.#view().setUint32(argv + 4 * i, at, true);
+    });
     this.#view().setUint32(argv + 4 * words.length, 0, true);
     const started = this.#exports.vmia_main(words.length, argv);
     if (started) return started;

@@ -11,12 +11,12 @@
 // it against the host it is restored on (guest_cpu_model_check).
 //
 // Everything a guest learns about its CPU comes from here:
-//   x86-64   CPUID leaves 1, 7, 0xd and 0x80000001 (guest_cpu_x86_cpuid) and XGETBV
+//   x86-64   CPUID leaves 0's vendor, 1, 7, 0xd and 0x80000001 (guest_cpu_x86_cpuid) and XGETBV
 //            (guest_cpu_x86_xcr0), when the engine emulates them (arch/x86_64/insn_policy.h);
 //   aarch64  the ID registers MRS reads (guest_cpu_aarch64_id_register), which the translator
 //            always emulates, as Linux does (so every aarch64 model has HWCAP_CPUID);
 //   both     AT_HWCAP, AT_HWCAP2 and AT_PLATFORM (guest_cpu_auxv) and the feature list of
-//            /proc/cpuinfo (guest_cpu_features_text).
+//            /proc/cpuinfo (guest_cpu_features_text, and its vendor_id: guest_cpu_vendor_name).
 //
 // A named baseline is also the guest's instruction set: the translators look up what each
 // instruction needs (GuestCpuFeature) when they translate it, and one the model lacks raises
@@ -271,13 +271,19 @@ typedef struct {
     uint16_t baseline; // GuestCpuBaseline
     uint64_t words[GUEST_CPU_WORDS];
     uint32_t vendor;   // GuestCpuVendor (x86-64; 0 on aarch64)
-    uint32_t reserved; // 0
+    // x86-64: CPUID leaf 1's EAX (family, model, stepping) the guest is shown, from the CPU the
+    // model was made on (as `vendor`), and kept with the guest as it is: a snapshot records it,
+    // and a guest moved to another CPU sees its own (guest_cpu_x86_cpuid). 0: not recorded (an
+    // older snapshot, aarch64), the host's.
+    uint32_t signature;
 } GuestCpuModel;
 
 _Static_assert(sizeof(GuestCpuModel) == 64, "GuestCpuModel is recorded as it is");
 
 // x86-64: the vendor of CPUID leaf 0's EBX, EDX, ECX.
 GuestCpuVendor guest_cpu_x86_vendor_of(uint32_t ebx, uint32_t edx, uint32_t ecx);
+// The name CPUID leaf 0 shows for `vendor` ("GenuineIntel", "AuthenticAMD"): /proc/cpuinfo's vendor_id.
+const char *guest_cpu_vendor_name(GuestCpuVendor vendor);
 // The vendor whose results the engines give a guest of `model` (NULL: Intel's).
 static inline GuestCpuVendor guest_cpu_vendor(const GuestCpuModel *model) {
     return model && model->vendor == GUEST_CPU_VENDOR_AMD ? GUEST_CPU_VENDOR_AMD : GUEST_CPU_VENDOR_INTEL;
@@ -334,7 +340,9 @@ size_t guest_cpu_features_text(const GuestCpuModel *model, char *out, size_t siz
 // x86-64: CPUID as the guest sees it. `regs` (EAX, EBX, ECX, EDX) hold what the host's CPUID
 // returned for `leaf` and `subleaf`, and are changed in place. A GUEST_CPU_HOST model changes
 // nothing. Leaf 0 of a named model names its vendor (GuestCpuModel.vendor) when the host's names
-// the other one: a guest moved to another vendor's CPU keeps the vendor it started with.
+// the other one: a guest moved to another vendor's CPU keeps the vendor it started with; leaf 1's
+// EAX is the model's signature when it has one. What else the host answers (the brand string, the
+// caches and the topology, leaf 1's EBX, the highest leaves) follows the host it runs on.
 void guest_cpu_x86_cpuid(const GuestCpuModel *model, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]);
 // x86-64: XGETBV as the guest sees it, from what the host's returned. Returns -1 when the guest
 // may not execute it (its CPU has no XSAVE, or `index` is not one it has).

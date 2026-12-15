@@ -115,10 +115,15 @@ struct cmsghdr {
     ((mhdr)->msg_controllen >= sizeof(struct cmsghdr) ? (struct cmsghdr *)(mhdr)->msg_control : (struct cmsghdr *)0)
 
 static inline struct cmsghdr *__vmia_cmsg_nxthdr(struct msghdr *mhdr, struct cmsghdr *cmsg) {
-    if (!cmsg || cmsg->cmsg_len < sizeof(struct cmsghdr)) return (struct cmsghdr *)0;
-    unsigned char *next = (unsigned char *)cmsg + CMSG_ALIGN((size_t)cmsg->cmsg_len);
+    if (!mhdr || !mhdr->msg_control || !cmsg || cmsg->cmsg_len < sizeof(struct cmsghdr))
+        return (struct cmsghdr *)0;
+    unsigned char *cur = (unsigned char *)cmsg;
     unsigned char *end = (unsigned char *)mhdr->msg_control + mhdr->msg_controllen;
-    if (next + sizeof(struct cmsghdr) > end) return (struct cmsghdr *)0;
+    if (cur < (unsigned char *)mhdr->msg_control || cur >= end) return (struct cmsghdr *)0;
+    size_t step = CMSG_ALIGN((size_t)cmsg->cmsg_len);
+    if (step < sizeof(struct cmsghdr) || step > (size_t)(end - cur)) return (struct cmsghdr *)0;
+    unsigned char *next = cur + step;
+    if ((size_t)(end - next) < sizeof(struct cmsghdr)) return (struct cmsghdr *)0;
     return (struct cmsghdr *)next;
 }
 #define CMSG_NXTHDR(mhdr, cmsg) __vmia_cmsg_nxthdr((mhdr), (cmsg))

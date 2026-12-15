@@ -5,13 +5,15 @@
 extern "C" {
 #endif
 
-#define RTLD_LAZY    0x0001
-#define RTLD_NOW     0x0002
-#define RTLD_NOLOAD  0x0004
-#define RTLD_GLOBAL  0x0100
-#define RTLD_LOCAL   0x0000
-#define RTLD_DEFAULT ((void *)0)
-#define RTLD_NEXT    ((void *)-1)
+#define RTLD_LAZY     0x00001
+#define RTLD_NOW      0x00002
+#define RTLD_LOCAL    0x00000
+#define RTLD_GLOBAL   0x00100
+#define RTLD_NOLOAD   0x00004
+#define RTLD_NODELETE 0x01000
+
+#define RTLD_DEFAULT  ((void *)0)
+#define RTLD_NEXT     ((void *)-1)
 
 typedef struct {
     const char *dli_fname;

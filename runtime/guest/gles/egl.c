@@ -118,7 +118,7 @@ EGL_EXPORT const char *eglQueryString(EGLDisplay dpy, EGLint name) {
 }
 
 EGL_EXPORT EGLBoolean eglBindAPI(EGLenum api) {
-    if (api != EGL_OPENGL_ES_API) {
+    if (api != EGL_OPENGL_ES_API && api != 0x30A2 /* EGL_OPENGL_API */) {
         last_error = EGL_BAD_PARAMETER;
         return EGL_FALSE;
     }

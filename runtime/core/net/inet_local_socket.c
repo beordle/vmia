@@ -211,7 +211,11 @@ int64_t kernel_inet_local_file_receive(KernelInetLocalFile *file, const KernelIn
         receiving.target = target < data->total ? target : data->total;
         if (!receiving.target) receiving.target = 1;
     }
-    return wait_on(file, nonblock, how->timeout, GUEST_EVENT_IN, try_receive, &receiving, receive_parkable);
+    int64_t result = wait_on(file, nonblock, how->timeout, GUEST_EVENT_IN, try_receive, &receiving, receive_parkable);
+    // What it took before its time ran out or a signal ended it is its result (tcp_recvmsg returns
+    // `copied`): a run again would not find those bytes in the queue.
+    if (result < 0 && result != KERNEL_PARK && receiving.done) result = (int64_t)receiving.done;
+    return result;
 }
 
 static int read_vectors(const GuestMemory *memory, uint64_t address, uint64_t count, GuestIOVec **out, size_t *total) {

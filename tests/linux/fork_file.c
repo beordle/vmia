@@ -237,8 +237,13 @@ static void file_changed(void) {
 // ---- What a process gets of one that ended before it -------------------------------------------------
 
 enum { MARK = 0x5a };
+#if defined(__aarch64__)
+static const unsigned char code_one[] = {0x20, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6}; // mov w0, #1; ret
+static const unsigned char code_two[] = {0x40, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6}; // mov w0, #2; ret
+#else
 static const unsigned char code_one[] = {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3}; // mov eax, 1; ret
 static const unsigned char code_two[] = {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3}; // mov eax, 2; ret
+#endif
 
 // At `address`: memory of its own, `fill` marked and code that returns `value` (fill), or memory of
 // its own that must read zero, whose code it writes now must return `value` (check). The exit status
@@ -270,6 +275,7 @@ static int at_address(uintptr_t address, int fill, int value) {
     }
     if (fill) memset(at, MARK, size);
     memcpy(at, value == 1 ? code_one : code_two, sizeof(code_one));
+    __builtin___clear_cache((char *)at, (char *)at + sizeof(code_one)); // nothing to do on x86-64
     int got = ((int (*)(void))at)();
     return got == value ? 0 : 6;
 }

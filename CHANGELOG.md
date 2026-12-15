@@ -1,0 +1,60 @@
+# Changelog
+
+What changed for users of VMIA, release by release. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the release tags without
+their `v` (`v0.1.0-alpha.5` is `[0.1.0-alpha.5]`). VMIA is Alpha: any release can change the
+command line, the snapshot format and what runs.
+
+Before a tag is pushed, its section replaces `[Unreleased]` here (and a new, empty `[Unreleased]`
+goes above it); the release workflow publishes that section as the release's notes and refuses a
+tag without one (`runtime/refactor/51-release.md`, section 5.1). The nightly prerelease's notes are
+the `[Unreleased]` section of its commit.
+
+## [Unreleased]
+
+The first public development line. Everything below is new to users of this repository.
+
+### Added
+
+- `vmia run`: unmodified Linux ELF programs as ordinary user processes on Linux x86-64 and Windows
+  x64, with no virtual machine and no administrator rights; `--root`, `--upper`, `-v`, `-e`, `-w`,
+  `--user`, `-p`, `--egress`, `--cpu`, `--trace` and `--debug gdb=PORT` (a GDB/LLDB server).
+- `vmia shell`: a login shell in an Alpine Linux 3.21.3 root that vmia downloads, checks and keeps
+  itself, with packages installed by `apk` kept between runs; `vmia import` installs that root from
+  a file when offline.
+- Named instances: `--name`, `vmia ps`, `vmia stop`, `vmia exec`, and `vmia run -d` in the
+  background with a log.
+- Snapshots: `vmia snapshot` saves a running process (memory, threads, open files, pipes, the
+  terminal) and `vmia restore` resumes it, on the same machine or another; a running process moves
+  between Linux x86-64, Windows x64 and WebAssembly. `vmia restore URL` asks before restoring a
+  snapshot from another machine.
+- The browser page (<https://play.wisp.me>): an Alpine shell in `vmia.wasm`, with no COOP/COEP
+  headers needed; **Download file** saves the session for `vmia restore`, **Share link** uploads it
+  for 7 days, **Load…** or a dropped file restores a session or runs a dropped Linux program;
+  outbound network through a Wisp relay.
+- One-line installers: `curl -fsSL https://play.wisp.me/install.sh | sh` (Linux, macOS) and
+  `irm https://play.wisp.me/install.ps1 | iex` (Windows), without root, checking each archive
+  against `SHA256SUMS.txt`; `--restore URL` installs and resumes a shared session.
+- Release archives for Linux x86-64 and AArch64, Windows x64 and ARM64, macOS (one universal
+  `vmia`), and the WebAssembly modules; `@vmia/runtime` on npm (the `alpha` dist-tag).
+- A nightly prerelease of `main` under the tag `nightly`, built only from a commit whose suites
+  passed: `install.sh --version nightly`, `install.ps1 -Version nightly`. Default installs never
+  get it.
+
+### Changed
+
+- The play.wisp.me page and the installers it serves are deployed from release tags, the same
+  version as the archives, no longer from `main`.
+- The macOS archive's `vmia` is universal: AArch64 guests natively on Apple Silicon, x86-64 guests
+  (and the browser page's snapshots) under Rosetta, and natively on an Intel Mac.
+
+### Known limitations
+
+- macOS is compiled only: run by CI on GitHub's hosted macOS runners (virtual machines), not yet on
+  a user's own Mac; no window (`--gui`) and no GPU (`--gpu`).
+- Linux AArch64 and Windows ARM64 archives are checked for contents only, not run.
+- On Windows, CI runs the worker without the default AppContainer sandbox.
+- VMIA is not a security boundary: the guest runs with the user's own permissions.
+- Process creation is slow (fork about 10 times, fork and exec about 20 times native on Linux).
+
+[Unreleased]: https://github.com/beordle/vmia/commits/main

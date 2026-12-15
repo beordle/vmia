@@ -42,9 +42,10 @@
    - 未调 syscall 的纯算力函数（实际项目中通常占 90%+）**不解码任何指令，整段字节直接 `Uint8Array.set`（`memcpy`）透传**；
    - 仅对染色函数做单遍线性重写：带轻量操作数类型栈追踪（支持 `-O2` 下跨 `call` 的操作数栈自动 spill）、`br`/`br_if`/`br_table` 跳转深度修正，以及 Unwind/Rewind 状态机；
    - 通过导入可变全局 `vmia.__async_base` 在实例化后动态 `memory.grow(1)` 分配 64 KiB `async_stack`，无需特殊的 `--global-base` 链接参数。
-3. **真 `fork()` 与 `KERNEL_PARK` 闭环**：
+3. **真 `fork()`、`KERNEL_PARK` 与可移植热快照（`VMIAWASM`）闭环**：
    - `SYS_clone`（无 `CLONE_VM`）直接复用 `core/` 的 `kernel_inprocess_fork`，触发父进程 Unwind → 整块拷贝独立线性内存给子进程实例 → 父进程 Rewind 返回 `child_pid`，子进程 Rewind 返回 `0`；
-   - 阻塞 syscall 返回 `KERNEL_PARK` 时触发 Unwind 并返回 `KERNEL_SLICE_PARKED`；事件就绪后 `run_slice` 重试 syscall 并经 `native_wasm_resume` 注入返回值后 Rewind 恢复执行。
+   - 阻塞 syscall 返回 `KERNEL_PARK` 时触发 Unwind 并返回 `KERNEL_SLICE_PARKED`；事件就绪后 `run_slice` 重试 syscall 并经 `native_wasm_resume` 注入返回值后 Rewind 恢复执行；
+   - **可移植快照（`Vmia.snapshotNativeWasm` / `Vmia.restoreNativeWasm`）**：在任意 syscall 边界触发 Unwind，将 `asyncBase`、线性内存大小、原始未插桩 `.wasm` 与所有非零 64 KiB 内存页打包成平台无关的 `VMIAWASM` v1 二进制流（实测计数器快照仅 136 KB），可在全新实例中逐字节无损恢复继续执行；后续在原生端 `vmia`（Linux / macOS / Windows）集成轻量 WASM JIT（如 WAMR Fast JIT）后，即可直接加载同一份 `VMIAWASM` 快照实现浏览器 ↔ 桌面全平台跨架构热迁移。
 
 ## 3. 实测结果
 

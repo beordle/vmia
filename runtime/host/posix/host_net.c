@@ -165,7 +165,7 @@ static int listen_socket(KernelHostSocket socket, int backlog) {
 
 static int accept_socket(KernelHostSocket socket, KernelSockaddr *peer, uint32_t *size, KernelHostSocket *out) {
     if (OFFLINE(socket)) return host_offline_net_accept(offline_net, socket, peer, size, out);
-    struct sockaddr_storage native;
+    struct sockaddr_storage native = {0}; // as in name(): an unnamed peer's may be left alone
     socklen_t length = sizeof(native);
     int fd = accept((int)socket, (struct sockaddr *)&native, &length);
     if (fd < 0) return failure();
@@ -177,7 +177,8 @@ static int accept_socket(KernelHostSocket socket, KernelSockaddr *peer, uint32_t
 static int name(KernelHostSocket socket, int peer, unsigned family, KernelSockaddr *out, uint32_t *size) {
     if (OFFLINE(socket)) return host_offline_net_name(offline_net, socket, peer, family, out, size);
     (void)family;
-    struct sockaddr_storage native;
+    // Zero: a host may leave the family alone for a socket with no name (macOS's unbound AF_UNIX).
+    struct sockaddr_storage native = {0};
     socklen_t length = sizeof(native);
     if (peer ? getpeername((int)socket, (struct sockaddr *)&native, &length)
              : getsockname((int)socket, (struct sockaddr *)&native, &length))
@@ -238,7 +239,7 @@ static int64_t receive_data(KernelHostSocket socket, void *data, size_t size, un
                             uint32_t *from_size, KernelTimespec *timestamp) {
     if (OFFLINE(socket)) return host_offline_net_receive(offline_net, socket, data, size, flags, from, from_size, timestamp);
     int mode = native_flags(flags);
-    struct sockaddr_storage native;
+    struct sockaddr_storage native = {0}; // as in name(): what the host does not write reads as no family
     socklen_t length = sizeof(native);
     ssize_t result;
 #if defined(__linux__) || defined(__APPLE__)
@@ -500,7 +501,7 @@ static int tcp_info(KernelHostSocket socket, void *info, uint32_t *size) {
 static int describe(KernelHostSocket socket, unsigned *family, unsigned *type, KernelSocketLinger *linger) {
     if (OFFLINE(socket)) return host_offline_net_describe(offline_net, socket, family, type, linger);
     int fd = (int)socket;
-    struct sockaddr_storage address;
+    struct sockaddr_storage address = {0}; // as in name()
     socklen_t size = sizeof(address);
     *family = LINUX_AF_UNIX;
     if (!getsockname(fd, (struct sockaddr *)&address, &size)) {

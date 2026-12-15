@@ -32,6 +32,8 @@ FILE *fopen(const char *path, const char *mode);
 FILE *fdopen(int fd, const char *mode);
 FILE *freopen(const char *path, const char *mode, FILE *stream);
 FILE *tmpfile(void);
+FILE *popen(const char *command, const char *type);
+int pclose(FILE *stream);
 FILE *open_memstream(char **ptr, size_t *sizeloc);
 int fclose(FILE *fp);
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *fp);

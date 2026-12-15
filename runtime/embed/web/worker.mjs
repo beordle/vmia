@@ -397,7 +397,7 @@ onmessage = async ({data}) => {
         const lines = crlf(bytes);
         postMessage({type: 'output', bytes: lines}, [lines.buffer]);
       },
-      network: data.wisp ? new WispNetwork() : undefined,
+      network: data.wisp ? new WispNetwork({ticket: data.ticket}) : undefined,
       audio: data.audio ? {
         open: (rate, channels, bits) => {
           const id = nextAudioId++;
@@ -569,8 +569,11 @@ onmessage = async ({data}) => {
     if (images && aot.translate) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
     setInterval(report, 500);
     report();
-    postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm${gpuBackend}${data.audio ? ', Audio: WebAudio' : ''}${networkOf(data)}${data.isolated ? '' : ' (not cross-origin isolated)'}` +
-      (aot.enabled ? '' : ', every block in the interpreter')});
+    // In plain words for the status line; how it runs (isolated, threads, the code made ahead of
+    // time) for whoever opens the console.
+    console.info(`vmia: ${data.isolated ? 'cross-origin isolated (vmia-mt.wasm)' : 'not cross-origin isolated (vmia.wasm)'}` +
+                 `${aot.enabled ? '' : ', every block in the interpreter'}`);
+    postMessage({type: 'ready', text: `Ready: an Alpine Linux shell, running in this tab${gpuBackend}${data.audio ? ', Audio: WebAudio' : ''}${networkOf(data)}`});
     postMessage({type: 'exit', status: await running});
   } catch (error) {
     postMessage({type: 'error', text: `vmia: ${error.message}`, load: Boolean(data.load)});

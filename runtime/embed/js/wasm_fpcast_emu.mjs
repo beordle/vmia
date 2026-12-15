@@ -327,9 +327,22 @@ export function emulateFpCasts(bytes) {
   const typeSec = sections.find(s => s.id === 1);
   const impSec = sections.find(s => s.id === 2);
   const funcSec = sections.find(s => s.id === 3);
+  const expSec = sections.find(s => s.id === 7);
   const elemSec = sections.find(s => s.id === 9);
   const codeSec = sections.find(s => s.id === 10);
   if (!typeSec || !funcSec || !elemSec || !codeSec) return b;
+  // If the module exports its function table (e.g. -rdynamic for dlopen), leave table signatures untouched
+  // so dynamically loaded .so modules can register and invoke functions with original ABI signatures.
+  if (expSec) {
+    const er = new Reader(b, expSec.start, expSec.end);
+    const ecnt = er.uleb();
+    for (let i = 0; i < ecnt; i++) {
+      const nl = er.uleb(); er.p += nl;
+      const kind = er.u8();
+      er.skipLeb();
+      if (kind === 0x01) return b;
+    }
+  }
 
   // Parse Type section
   const types = [];
@@ -360,8 +373,8 @@ export function emulateFpCasts(bytes) {
       const kind = ir.u8();
       if (kind === 0x00) { // func
         funcTypeIdx.push(ir.uleb());
-      } else if (kind === 0x01) { // table
-        ir.u8(); const lim = ir.u8(); ir.skipLeb(); if (lim & 1) ir.skipLeb();
+      } else if (kind === 0x01) { // imported table (PIC / dylink): leave table signatures untouched
+        return b;
       } else if (kind === 0x02) { // memory
         const lim = ir.u8(); ir.skipLeb(); if (lim & 1) ir.skipLeb();
       } else if (kind === 0x03) { // global

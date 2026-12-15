@@ -110,7 +110,11 @@ int main(void) {
     };
     KernelProcess *process = calloc(1, sizeof(*process));
     KernelTask *task = calloc(1, sizeof(*task));
-    if (!process || !task) return 1;
+    if (!process || !task) {
+        free(process);
+        free(task);
+        return 1;
+    }
     kernel_locks_init(&process->locks);
     process->memory = &memory;
     process->tasks = task;

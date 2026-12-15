@@ -166,9 +166,18 @@ function stepInstr(buf, pos) {
       }
       break;
     }
+    case 0xd0: { [, pos] = readSleb(buf, pos); break; } // ref.null heaptype
+    case 0xd1: break; // ref.is_null
+    case 0xd2: { [, pos] = readUleb(buf, pos); break; } // ref.func funcidx
+    case 0xfe: { // atomics prefix
+      [imm0, pos] = readUleb(buf, pos);
+      if (imm0 === 0x03) pos++; // atomic.fence 0x00
+      else { [, pos] = readUleb(buf, pos); [, pos] = readUleb(buf, pos); }
+      break;
+    }
     case 0xfd: {
       [imm0, pos] = readUleb(buf, pos);
-      if (imm0 <= 11 || (imm0 >= 84 && imm0 <= 91)) {
+      if (imm0 <= 11 || (imm0 >= 84 && imm0 <= 93)) {
         [, pos] = readUleb(buf, pos); [, pos] = readUleb(buf, pos);
         if (imm0 >= 84 && imm0 <= 91) pos++;
       } else if (imm0 === 12 || imm0 === 13) pos += 16;
@@ -191,9 +200,7 @@ function applyStackEffect(op, imm0, valStack, localTypes, globalTypes, allFuncTy
   const pop = (n = 1) => { for (let i = 0; i < n; ++i) valStack.pop(); };
   const push = t => valStack.push(t);
   switch (op) {
-    case 0x00: case 0x0c: case 0x0e: case 0x0f: // unreachable, br, br_table, return
-      return 'unreachable';
-    case 0x08: case 0x09: // throw, rethrow
+    case 0x00: case 0x08: case 0x09: case 0x0c: case 0x0e: case 0x0f: // unreachable, throw, rethrow, br, br_table, return
       return 'unreachable';
     case 0x01: break; // nop
     case 0x0d: pop(1); break; // br_if
@@ -217,6 +224,20 @@ function applyStackEffect(op, imm0, valStack, localTypes, globalTypes, allFuncTy
     case 0x22: break; // local.tee
     case 0x23: push(globalTypes[imm0]); break; // global.get
     case 0x24: pop(1); break; // global.set
+    case 0x25: pop(1); push(0x70); break; // table.get
+    case 0x26: pop(2); break; // table.set
+    case 0xd0: case 0xd2: push(0x70); break; // ref.null / ref.func
+    case 0xd1: pop(1); push(VALTYPE_I32); break; // ref.is_null
+    case 0xfe: { // atomics
+      if (imm0 === 0x00) { pop(2); push(VALTYPE_I32); } // memory.atomic.notify
+      else if (imm0 === 0x01 || imm0 === 0x02) { pop(3); push(VALTYPE_I32); } // memory.atomic.wait32/64
+      else if (imm0 === 0x03) { /* atomic.fence */ }
+      else if (imm0 >= 0x10 && imm0 <= 0x16) { pop(1); push((imm0 === 0x11 || imm0 >= 0x14) ? VALTYPE_I64 : VALTYPE_I32); }
+      else if (imm0 >= 0x17 && imm0 <= 0x1d) { pop(2); }
+      else if (imm0 >= 0x1e && imm0 <= 0x47) { pop(2); push(((imm0 - 0x1e) % 7 === 1 || (imm0 - 0x1e) % 7 >= 4) ? VALTYPE_I64 : VALTYPE_I32); }
+      else if (imm0 >= 0x48 && imm0 <= 0x4e) { pop(3); push((imm0 === 0x49 || imm0 >= 0x4c) ? VALTYPE_I64 : VALTYPE_I32); }
+      break;
+    }
     case 0x28: case 0x2c: case 0x2d: case 0x2e: case 0x2f: pop(1); push(VALTYPE_I32); break;
     case 0x29: case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: pop(1); push(VALTYPE_I64); break;
     case 0x2a: pop(1); push(VALTYPE_F32); break;
@@ -264,7 +285,9 @@ function applyStackEffect(op, imm0, valStack, localTypes, globalTypes, allFuncTy
     case 0xfc:
       if (imm0 <= 3) { pop(1); push(VALTYPE_I32); }
       else if (imm0 <= 7) { pop(1); push(VALTYPE_I64); }
-      else if (imm0 === 8 || imm0 === 10 || imm0 === 11) { pop(3); }
+      else if (imm0 === 8 || imm0 === 10 || imm0 === 11 || imm0 === 12 || imm0 === 14 || imm0 === 17) { pop(3); }
+      else if (imm0 === 15) { pop(2); push(VALTYPE_I32); }
+      else if (imm0 === 16) { push(VALTYPE_I32); }
       break;
   }
   return 'ok';
@@ -284,9 +307,13 @@ function parseSections(buf) {
   return sections;
 }
 
+function typeSig(ft) {
+  return ft.params.join(',') + '>' + ft.results.join(',');
+}
+
 // Rewrite a single tainted function body with operand stack spill support for -O2/-O3 code.
 function rewriteFunctionBody(
-  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, taintedSet, syscallFuncIdx, asyncGlobalIdx,
+  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, taintedSet, taintedSigs, syscallFuncIdx, asyncGlobalIdx,
 ) {
   let pos = bodyStart;
   let localDeclCount;
@@ -306,17 +333,17 @@ function rewriteFunctionBody(
   // contents BEFORE each suspendable call so we can spill/restore them cleanly.
   const instrs = [];
   let siteCount = 0;
-  let hasEh = false;
   let hasIndirectSite = false;
+  let hasEh = false;
   let p = codeStart;
   while (p < codeEnd) {
     const start = p;
     const st = stepInstr(buf, p);
-    if (st.op === 0x1f) hasEh = true; // try_table not yet instrumented; legacy try/catch/delegate IS supported!
+    if (st.op === 0x0a || st.op === 0x1f) hasEh = true;
     let siteId = 0;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
-    } else if (st.op === 0x11) {
+    } else if (st.op === 0x11 && taintedSigs.has(typeSig(types[st.imm0]))) {
       siteId = ++siteCount;
       hasIndirectSite = true;
     }
@@ -342,15 +369,37 @@ function rewriteFunctionBody(
   let maxSpillI32 = 0, maxSpillI64 = 0, maxSpillF32 = 0, maxSpillF64 = 0;
   let maxArgI32 = 0, maxArgI64 = 0, maxArgF32 = 0, maxArgF64 = 0;
 
-  let activeSiteCount = 0;
+  const isNumType = t => t === VALTYPE_I32 || t === VALTYPE_I64 || t === VALTYPE_F32 || t === VALTYPE_F64;
+  let unsafeBlockStack = !allLocalTypes.every(isNumType) || !funcType.results.every(isNumType);
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
+    if (ins.op === 0xfd) unsafeBlockStack = true;
     if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) {
       if (ins.op === 0x04 && !unreachable) valStack.pop(); // if condition
+      let bParams = [];
+      let bResults = [];
+      if (ins.blockType === 0x40) {
+        bResults = [];
+      } else if (isNumType(ins.blockType)) {
+        bResults = [ins.blockType];
+      } else if (ins.blockType >= 0 && types[ins.blockType]) {
+        bParams = types[ins.blockType].params;
+        bResults = types[ins.blockType].results;
+        if (!bParams.every(isNumType) || !bResults.every(isNumType)) unsafeBlockStack = true;
+      } else {
+        unsafeBlockStack = true;
+      }
+      if (!unreachable && bParams.length > 0) {
+        valStack.length = Math.max(0, valStack.length - bParams.length);
+      }
+      const baseDepth = valStack.length;
       const s = new Set();
       blockSites.set(i, s);
-      blockStack.push({idx: i, op: ins.op, inElse: false, inCatch: false, sites: s, elseSet: null});
-      stackFrames.push({baseDepth: valStack.length, results: blockResults(ins.blockType), outerUnreachable: unreachable});
+      blockStack.push({idx: i, op: ins.op, inElse: false, inCatch: false, sites: s, elseSet: null, entryDepth: unreachable ? 0 : baseDepth});
+      stackFrames.push({baseDepth, params: bParams, results: bResults, outerUnreachable: unreachable});
+      if (!unreachable && bParams.length > 0) {
+        for (const pt of bParams) valStack.push(pt);
+      }
     } else if (ins.op === 0x05) {
       const top = blockStack[blockStack.length - 1];
       top.inElse = true;
@@ -359,37 +408,50 @@ function rewriteFunctionBody(
       const sf = stackFrames[stackFrames.length - 1];
       valStack.length = sf.baseDepth;
       unreachable = sf.outerUnreachable;
+      if (!unreachable && sf.params.length > 0) {
+        for (const pt of sf.params) valStack.push(pt);
+      }
     } else if (ins.op === 0x07 || ins.op === 0x19) { // catch / catch_all
       const top = blockStack[blockStack.length - 1];
       top.inCatch = true;
       const sf = stackFrames[stackFrames.length - 1];
       valStack.length = sf.baseDepth;
       unreachable = sf.outerUnreachable;
-    } else if (ins.op === 0x0b || ins.op === 0x18) { // end / delegate
-      blockStack.pop();
+      if (ins.op === 0x07 && !unreachable) valStack.push(VALTYPE_I32);
+    } else if (ins.op === 0x0b || ins.op === 0x18) { // end or delegate (closes try)
+      const closed = blockStack.pop();
+      if (closed.entryDepth > 0 && ((closed.sites?.size ?? 0) > 0 || (closed.elseSet?.size ?? 0) > 0)) {
+        unsafeBlockStack = true;
+      }
       const sf = stackFrames.pop();
       valStack.length = sf.baseDepth;
       for (const r of sf.results) valStack.push(r);
       unreachable = sf.outerUnreachable;
     } else {
-      if (ins.siteId && blockStack.some(b => b.inCatch)) {
-        ins.siteId = 0;
-      }
       if (ins.siteId) {
-        activeSiteCount++;
+        if (unreachable) {
+          // Unreachable calls can never execute or suspend; do not instrument them or break polymorphic stack!
+          ins.siteId = 0;
+          ins.unreachable = true;
+        } else {
         for (const b of blockStack) {
-          if (b.inElse) b.elseSet.add(ins.siteId);
+          if (b.inCatch) unsafeBlockStack = true;
+          else if (b.inElse) b.elseSet.add(ins.siteId);
           else b.sites.add(ins.siteId);
         }
         const isIndirect = ins.op === 0x11;
         const ft = isIndirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
-        const popArgs = ft.params.length + (isIndirect ? 1 : 0);
-        const spillCount = unreachable ? 0 : Math.max(0, valStack.length - popArgs);
-        ins.spillTypes = unreachable ? [] : valStack.slice(0, spillCount);
+        if (!ft || ft.results.length > 1 || !ft.params.every(isNumType) || !ft.results.every(isNumType)) {
+          unsafeBlockStack = true;
+        }
+        const callArgTypes = ft ? (isIndirect ? [...ft.params, VALTYPE_I32] : ft.params) : [];
+        const spillCount = Math.max(0, valStack.length - callArgTypes.length);
+        ins.spillTypes = valStack.slice(0, spillCount);
         // Count max spill & arg locals needed per type
         let si32 = 0, si64 = 0, sf32 = 0, sf64 = 0;
         for (const t of ins.spillTypes) {
-          if (t === VALTYPE_I32) si32++; else if (t === VALTYPE_I64) si64++;
+          if (!isNumType(t)) unsafeBlockStack = true;
+          else if (t === VALTYPE_I32) si32++; else if (t === VALTYPE_I64) si64++;
           else if (t === VALTYPE_F32) sf32++; else sf64++;
         }
         if (si32 > maxSpillI32) maxSpillI32 = si32;
@@ -399,14 +461,16 @@ function rewriteFunctionBody(
 
         if (spillCount > 0) {
           let ai32 = 0, ai64 = 0, af32 = 0, af64 = 0;
-          for (const t of ft.params) {
-            if (t === VALTYPE_I32) ai32++; else if (t === VALTYPE_I64) ai64++;
+          for (const t of callArgTypes) {
+            if (!isNumType(t)) unsafeBlockStack = true;
+            else if (t === VALTYPE_I32) ai32++; else if (t === VALTYPE_I64) ai64++;
             else if (t === VALTYPE_F32) af32++; else af64++;
           }
           if (ai32 > maxArgI32) maxArgI32 = ai32;
           if (ai64 > maxArgI64) maxArgI64 = ai64;
           if (af32 > maxArgF32) maxArgF32 = af32;
           if (af64 > maxArgF64) maxArgF64 = af64;
+        }
         }
       }
       if (!unreachable) {
@@ -415,7 +479,6 @@ function rewriteFunctionBody(
       }
     }
   }
-  if (activeSiteCount === 0) return buf.subarray(bodyStart, bodyEnd);
 
   // Allocate spill locals FIRST (so they are included in `savedLocalTypes` and automatically
   // saved/restored across UNWIND/REWIND!), then scratch locals (siteLocal, spLocal, retHolders, args).
@@ -521,6 +584,7 @@ function rewriteFunctionBody(
     out.push(0x0b);
   }
 
+  if (unsafeBlockStack) return buf.subarray(bodyStart, bodyEnd);
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
     if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) && ins.blockType !== 0x40 &&
@@ -547,7 +611,6 @@ function rewriteFunctionBody(
 
   const ctrlStack = [];
   let topGuardOpen = false;
-  let topHasResult = false;
 
   function openGuard() {
     const top = ctrlStack.length ? ctrlStack[ctrlStack.length - 1] : null;
@@ -610,7 +673,7 @@ function rewriteFunctionBody(
       emitSiteInSet(blockSites.get(i));
       out.push(0x0b);
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: 0x04, hasSites: true, guardOpen: false, resType});
+      ctrlStack.push({op: 0x04, hasSites: true, guardOpen: false, inCatch: false, resType});
       continue;
     }
 
@@ -619,15 +682,15 @@ function rewriteFunctionBody(
       const resType = bres.length === 1 ? bres[0] : 0;
       closeGuard();
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: ins.op, hasSites: true, guardOpen: false, resType});
+      ctrlStack.push({op: ins.op, hasSites: true, guardOpen: false, inCatch: false, resType});
       continue;
     }
 
     if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) {
-      const inPureBlock = ctrlStack.some(b => !b.hasSites);
+      const inPureBlock = ctrlStack.some(b => !b.hasSites || b.inCatch);
       if (!inPureBlock) openGuard();
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: ins.op, hasSites: false, guardOpen: false});
+      ctrlStack.push({op: ins.op, hasSites: false, guardOpen: false, inCatch: false, resType: 0});
       continue;
     }
 
@@ -665,24 +728,14 @@ function rewriteFunctionBody(
           closeGuard();
         }
       }
-      top.hasSites = false; // catch/catch_all body is emitted as a pure block (no rewind entry)
+      top.inCatch = true;
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      continue;
-    }
-
-    if (ins.op === 0x18) { // delegate <depth>
-      const top = ctrlStack[ctrlStack.length - 1];
-      if (top.hasSites) closeGuard();
-      ctrlStack.pop();
-      let [depth] = readUleb(buf, ins.start + 1);
-      out.push(0x18);
-      writeUleb(out, adjustBranchDepth(depth));
       continue;
     }
 
     if (ins.op === 0x0b) {
       const top = ctrlStack[ctrlStack.length - 1];
-      if (top.hasSites) {
+      if (top.hasSites && !top.inCatch) {
         if (top.resType) {
           if (top.guardOpen) {
             emitLocalSet(out, retHolder(top.resType));
@@ -705,18 +758,24 @@ function rewriteFunctionBody(
       continue;
     }
 
+    if (ins.op === 0x18) { // delegate <depth>: closes the try block and targets enclosing depth
+      const top = ctrlStack[ctrlStack.length - 1];
+      if (top.hasSites) closeGuard();
+      ctrlStack.pop();
+      let [depth] = readUleb(buf, ins.start + 1);
+      out.push(0x18);
+      writeUleb(out, adjustBranchDepth(depth));
+      continue;
+    }
+
     if (ins.siteId) {
       openGuard(); // ensure 0-arg calls (like fork() / getpid()) are STILL guarded on rewind!
       const isIndirect = ins.op === 0x11;
       const calleeType = isIndirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
+      const callArgTypes = isIndirect ? [...calleeType.params, VALTYPE_I32] : calleeType.params;
       const hasRet = calleeType.results.length === 1;
       const retType = hasRet ? calleeType.results[0] : 0;
       const spills = ins.spillTypes || [];
-
-      if (isIndirect) {
-        // Save table index on top of stack into indirectIdxLocal so rewind can call the exact same callee!
-        emitLocalSet(out, indirectIdxLocal);
-      }
 
       // Assign specific local indices for each spilled value (in bottom-to-top stack order)
       const spillAssign = [];
@@ -727,17 +786,14 @@ function rewriteFunctionBody(
         // then push call args back (bottom-to-top) and execute the call with an empty outer stack!
         const argAssign = [];
         const argUsed = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
-        for (const t of calleeType.params) argAssign.push(argPools[t][argUsed[t]++]);
+        for (const t of callArgTypes) argAssign.push(argPools[t][argUsed[t]++]);
         for (let k = argAssign.length - 1; k >= 0; --k) emitLocalSet(out, argAssign[k]);
         for (let k = spillAssign.length - 1; k >= 0; --k) emitLocalSet(out, spillAssign[k]);
         for (let k = 0; k < argAssign.length; ++k) emitLocalGet(out, argAssign[k]);
       }
 
-      if (isIndirect) {
-        emitLocalGet(out, indirectIdxLocal);
-      }
-
       // Normal call inside open guard:
+      if (isIndirect) { out.push(0x22); writeUleb(out, indirectIdxLocal); } // local.tee indirectIdxLocal
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
       if (hasRet) emitLocalSet(out, retHolder(retType));
       closeGuard();
@@ -758,6 +814,20 @@ function rewriteFunctionBody(
           emitLoad(out, retType, 8);
           emitLocalSet(out, retHolder(retType));
         }
+        // Post-rewind signal delivery / SA_RESTART hook on the live rewound Wasm stack!
+        emitAsyncBase();
+        emitLoad(out, VALTYPE_I32, 16);
+        out.push(0x04, 0x40); // if (asyncBase[16] != 0)
+        emitAsyncBase();
+        emitI32Const(out, 0);
+        emitStore(out, VALTYPE_I32, 16);
+        out.push(0x42); writeSleb(out, 0x564d0004); // NR_VMIA_POST_REWIND
+        if (hasRet && retType === VALTYPE_I64) emitLocalGet(out, retHolder(retType));
+        else emitConstZero(out, VALTYPE_I64);
+        for (let z = 0; z < 5; ++z) emitConstZero(out, VALTYPE_I64);
+        for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
+        if (hasRet) emitLocalSet(out, retHolder(retType));
+        out.push(0x0b);
       } else {
         emitI32Const(out, 0);
         emitLocalSet(out, siteLocal);
@@ -778,9 +848,9 @@ function rewriteFunctionBody(
       continue;
     }
 
-    const inPureBlock = ctrlStack.some(b => !b.hasSites);
+    const inPureBlock = ctrlStack.some(b => !b.hasSites || b.inCatch);
     if (!inPureBlock) openGuard();
-    if (ins.op === 0x0c || ins.op === 0x0d || ins.op === 0x09) { // br, br_if, rethrow
+    if (ins.op === 0x09 || ins.op === 0x0c || ins.op === 0x0d) {
       let [depth] = readUleb(buf, ins.start + 1);
       out.push(ins.op);
       writeUleb(out, adjustBranchDepth(depth));
@@ -802,9 +872,7 @@ function rewriteFunctionBody(
 
   if (topGuardOpen && funcType.results.length > 0) out.push(0x0f); // return fallthrough value inside guard
   closeGuard();
-  if (!topHasResult) {
-    for (const rt of funcType.results) emitConstZero(out, rt);
-  }
+  for (const rt of funcType.results) emitConstZero(out, rt);
   out.push(0x0f); // normal return (skips shared unwind epilogue)
   out.push(0x0b); // end block $unwind
 
@@ -885,6 +953,104 @@ function shiftGlobalRefsInCode(buf, bodyStart, bodyEnd, minIdx) {
   return new Uint8Array(out);
 }
 
+function shiftGlobalRefsInConstExpr(buf, p, out, minIdx) {
+  while (buf[p] !== 0x0b) {
+    const st = stepInstr(buf, p);
+    if (st.op === 0x23 && st.imm0 >= minIdx) {
+      out.push(0x23);
+      writeUleb(out, st.imm0 + 1);
+    } else {
+      for (let k = p; k < st.next; ++k) out.push(buf[k]);
+    }
+    p = st.next;
+  }
+  out.push(0x0b);
+  return p + 1;
+}
+
+function shiftGlobalRefsInGlobal(buf, globalSec, minIdx) {
+  let p = globalSec.dataStart;
+  let n; [n, p] = readUleb(buf, p);
+  const out = [];
+  writeUleb(out, n);
+  for (let i = 0; i < n; ++i) {
+    out.push(buf[p++], buf[p++]); // valtype, mut
+    p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+  }
+  const hdr = [6];
+  writeUleb(hdr, out.length);
+  return new Uint8Array([...hdr, ...out]);
+}
+
+function shiftGlobalRefsInElement(buf, elemSec, minIdx) {
+  let p = elemSec.dataStart;
+  let n; [n, p] = readUleb(buf, p);
+  const out = [];
+  writeUleb(out, n);
+  const copyUleb = () => { let v; [v, p] = readUleb(buf, p); writeUleb(out, v); return v; };
+  for (let i = 0; i < n; ++i) {
+    const flags = copyUleb();
+    if (flags === 0) {
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) copyUleb();
+    } else if (flags === 1 || flags === 3) {
+      out.push(buf[p++]); // elemkind
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) copyUleb();
+    } else if (flags === 2) {
+      copyUleb(); // tableidx
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+      out.push(buf[p++]); // elemkind
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) copyUleb();
+    } else if (flags === 4) {
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+    } else if (flags === 5 || flags === 7) {
+      out.push(buf[p++]); // reftype
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+    } else if (flags === 6) {
+      copyUleb(); // tableidx
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+      out.push(buf[p++]); // reftype
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+    } else {
+      return buf.subarray(elemSec.start, elemSec.end);
+    }
+  }
+  const hdr = [9];
+  writeUleb(hdr, out.length);
+  return new Uint8Array([...hdr, ...out]);
+}
+
+function shiftGlobalRefsInData(buf, dataSec, minIdx) {
+  let p = dataSec.dataStart;
+  let n; [n, p] = readUleb(buf, p);
+  const out = [];
+  writeUleb(out, n);
+  for (let i = 0; i < n; ++i) {
+    let flags; [flags, p] = readUleb(buf, p);
+    writeUleb(out, flags);
+    if (flags === 0) {
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+    } else if (flags === 2) {
+      let memidx; [memidx, p] = readUleb(buf, p);
+      writeUleb(out, memidx);
+      p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
+    }
+    let len; [len, p] = readUleb(buf, p);
+    writeUleb(out, len);
+    for (let k = 0; k < len; ++k) out.push(buf[p++]);
+  }
+  const hdr = [11];
+  writeUleb(hdr, out.length);
+  return new Uint8Array([...hdr, ...out]);
+}
+
 function shiftGlobalRefsInExport(buf, exportSec, minIdx) {
   let p = exportSec.dataStart;
   let n; [n, p] = readUleb(buf, p);
@@ -954,6 +1120,9 @@ export function instrumentNativeWasm(bytes) {
           importedGlobalTypes.push(buf[p++]);
           p++; // mutability
           numImportedGlobals++;
+        } else if (kind === 4) { // WebAssembly Exception Handling Tag import (attribute + typeidx)
+          p++; // attribute (0x00)
+          [, p] = readUleb(buf, p);
         }
       }
     } else if (sec.id === 3) {
@@ -1016,34 +1185,65 @@ export function instrumentNativeWasm(bytes) {
     }
   }
 
-  // Taint analysis: bitset from vmia.meta or fast call-opcode scan
+  // Taint analysis: bitset from vmia.meta or fast call + call_indirect opcode scan
   const tainted = new Set([syscallFuncIdx]);
+  const taintedSigs = new Set();
   if (meta && (meta.flags & 2) && meta.bitset.length > 0) {
     for (let i = 0; i < numDefined; ++i) {
-      if ((meta.bitset[i >> 3] >> (i & 7)) & 1) tainted.add(numImportedFuncs + i);
+      if ((meta.bitset[i >> 3] >> (i & 7)) & 1) {
+        const fidx = numImportedFuncs + i;
+        tainted.add(fidx);
+        taintedSigs.add(typeSig(allFuncTypes[fidx]));
+      }
     }
   } else {
-    const directCalls = Array.from({length: numDefined}, () => []);
+    // Reverse-adjacency BFS worklist: strict O(V + E) instead of O(V * E) fixed-point scan.
+    const callersOf = new Map();
+    const indirectCallersBySig = new Map();
     for (let i = 0; i < numDefined; ++i) {
+      const fidx = numImportedFuncs + i;
       let p = funcBodies[i].bodyStart;
       let lc; [lc, p] = readUleb(buf, p);
       for (let k = 0; k < lc; ++k) { [, p] = readUleb(buf, p); p++; }
       const end = funcBodies[i].bodyEnd - 1;
       while (p < end) {
         const st = stepInstr(buf, p);
-        if (st.op === 0x10) directCalls[i].push(st.imm0);
-        else if (st.op === 0x11) directCalls[i].push(syscallFuncIdx);
+        if (st.op === 0x10) {
+          let list = callersOf.get(st.imm0);
+          if (!list) { list = []; callersOf.set(st.imm0, list); }
+          list.push(fidx);
+        } else if (st.op === 0x11) {
+          const sig = typeSig(types[st.imm0]);
+          let list = indirectCallersBySig.get(sig);
+          if (!list) { list = []; indirectCallersBySig.set(sig, list); }
+          list.push(fidx);
+        }
         p = st.next;
       }
     }
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (let i = 0; i < numDefined; ++i) {
-        const fidx = numImportedFuncs + i;
-        if (tainted.has(fidx)) continue;
-        for (const cal of directCalls[i]) {
-          if (tainted.has(cal)) { tainted.add(fidx); changed = true; break; }
+    const queue = [syscallFuncIdx];
+    for (let head = 0; head < queue.length; ++head) {
+      const cal = queue[head];
+      const callers = callersOf.get(cal);
+      if (callers) {
+        for (const caller of callers) {
+          if (!tainted.has(caller)) {
+            tainted.add(caller);
+            queue.push(caller);
+          }
+        }
+      }
+      const sig = typeSig(allFuncTypes[cal]);
+      if (!taintedSigs.has(sig)) {
+        taintedSigs.add(sig);
+        const icallers = indirectCallersBySig.get(sig);
+        if (icallers) {
+          for (const caller of icallers) {
+            if (!tainted.has(caller)) {
+              tainted.add(caller);
+              queue.push(caller);
+            }
+          }
         }
       }
     }
@@ -1100,16 +1300,12 @@ export function instrumentNativeWasm(bytes) {
       }
       const rewritten = rewriteFunctionBody(
         srcBuf, bStart, bEnd, allFuncTypes[fidx], allFuncTypes, types, shiftedGlobalTypes,
-        tainted, syscallFuncIdx, asyncGlobalIdx,
+        tainted, taintedSigs, syscallFuncIdx, asyncGlobalIdx,
       );
-      // V8 enforces kV8MaxWasmFunctionSize = 7,654,321 bytes per function body;
-      // fall back to passthrough if Asyncify expansion exceeds 7 MB.
-      const finalBody = rewritten.length > 7000000 ? srcBuf.subarray(bStart, bEnd) : rewritten;
       const szHdr = [];
-      writeUleb(szHdr, finalBody.length);
-      newCodeChunks.push(new Uint8Array(szHdr), finalBody);
-      if (finalBody === rewritten) rewrittenFuncs++;
-      else passthroughBytes += finalBody.length;
+      writeUleb(szHdr, rewritten.length);
+      newCodeChunks.push(new Uint8Array(szHdr), rewritten);
+      rewrittenFuncs++;
     }
   }
 
@@ -1128,8 +1324,11 @@ export function instrumentNativeWasm(bytes) {
   const parts = [buf.subarray(0, 8)];
   for (const sec of sections) {
     if (sec.id === 2) parts.push(newImportSec);
+    else if (sec.id === 6 && needGlobalShift) parts.push(shiftGlobalRefsInGlobal(buf, sec, asyncGlobalIdx));
     else if (sec.id === 7 && needGlobalShift) parts.push(shiftGlobalRefsInExport(buf, sec, asyncGlobalIdx));
+    else if (sec.id === 9 && needGlobalShift) parts.push(shiftGlobalRefsInElement(buf, sec, asyncGlobalIdx));
     else if (sec.id === 10) parts.push(newCodeSec);
+    else if (sec.id === 11 && needGlobalShift) parts.push(shiftGlobalRefsInData(buf, sec, asyncGlobalIdx));
     else parts.push(buf.subarray(sec.start, sec.end));
   }
   let totalLen = 0;

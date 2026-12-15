@@ -829,7 +829,7 @@ static _Noreturn void fault(void *context, uint64_t guest_rip, X86ShadowFault ki
     if (kind == X86_SHADOW_FAULT_INTERNAL) _exit(EXIT_WORKER_FAILURE);
     // There is no guest handler to run: the process ends with the signal, as on Linux.
     int signal_number = kind == X86_SHADOW_FAULT_ILLEGAL ? SIGILL : SIGSEGV;
-    signal(signal_number, SIG_DFL);
+    (void)signal(signal_number, SIG_DFL);
     linux_signal_self(signal_number);
     _exit(128 + signal_number);
 }

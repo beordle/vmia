@@ -105,7 +105,7 @@ int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *
     KernelWakeWatch watch = {0};
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
-    kernel_wake_watch(inst->wake, &watch, &coord->wake);
+    kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
 
     coord->same_cpu = (uint32_t)same_cpu;
     coord->member_count = count;
@@ -292,7 +292,7 @@ void posix_snapshot_leader_abort(Instance *inst, unsigned count) {
     KernelWakeWatch watch = {0};
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
-    kernel_wake_watch(inst->wake, &watch, &coord->wake);
+    kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
 
     atomic_store_explicit(&coord->state, SNAPSHOT_COORD_ABORT, memory_order_release);
     coord_ring(inst);
@@ -438,7 +438,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
                 if (!err && (!inst->hold_handle || (err = inst->hold_handle(inst, fileno(tmp), &hold_id)) != 0)) {
                     if (!err) err = -LINUX_ENOTSUP;
                 }
-                fclose(tmp);
+                (void)fclose(tmp);
             }
         }
         peer_capture_release(coord);
@@ -485,7 +485,7 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
     KernelWakeWatch watch = {0};
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
-    kernel_wake_watch(inst->wake, &watch, &coord->wake);
+    kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
 
     uint32_t seen_epoch = atomic_load_explicit(&coord->epoch, memory_order_acquire);
     for (;;) {

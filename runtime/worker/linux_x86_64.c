@@ -177,6 +177,7 @@
 #include "host/linux/leak_check.h"
 #include "host/posix/usage.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <limits.h>
 #include <fcntl.h>
@@ -1545,7 +1546,11 @@ static void run_thread(WorkerThread *thread, const LinuxProgram *program, Thread
         last = self->ended && !self->live_threads && !self->ending;
         hold = kernel_lock_take_off(&thread->task);
     }
+    // The analyzer cannot follow worker_process (the record found through its memory) back to the
+    // record `thread` is in: it would take the main thread for one of the others.
+#ifndef __clang_analyzer__
     if (thread != &self->main_thread) free(thread);
+#endif
     if (hold.locks) kernel_lock_drop(hold);
     if (last) end_alone_process(self);
 }
@@ -1789,11 +1794,12 @@ static char *read_dns_rules(const char *path) {
     char *text = file ? malloc(KERNEL_DNS_RULES_FILE_MAX + 1) : NULL;
     size_t size = text ? fread(text, 1, KERNEL_DNS_RULES_FILE_MAX + 1, file) : 0;
     const char *wrong = !text || ferror(file) ? strerror(errno) : kernel_dns_rules_file_wrong(text, size);
-    if (file) fclose(file);
+    if (file) (void)fclose(file);
     if (wrong) {
         fprintf(stderr, "vmia: --dns: cannot read the rules file %s: %s\n", path, wrong);
         _exit(EXIT_WORKER_FAILURE);
     }
+    assert(text && size <= KERNEL_DNS_RULES_FILE_MAX); // or kernel_dns_rules_file_wrong said what is wrong
     text[size] = 0;
     return text;
 }
@@ -1896,6 +1902,7 @@ static void show_cpu(KernelProcess *process) {
     guest_cpu_auxv(&worker.cpu, &worker.cpu_aux);
     guest_cpu_features_text(&worker.cpu, worker.cpu_features, sizeof(worker.cpu_features));
     worker.mounts.vfs.proc.cpu_features = worker.cpu_features;
+    worker.mounts.vfs.proc.cpu = &worker.cpu;
 }
 
 // ---- Snapshots (core/snapshot/snapshot.h, refactor/11-snapshot.md) ----------------------------------------
@@ -2398,7 +2405,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
     if (is_tcp) {
         SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
         char pc_err[256] = {0};
-        if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+        if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) { // NOLINT(bugprone-posix-return): host/posix/postcopy_tcp.h, not POSIX: -1 on failure
             fprintf(stderr, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
             _exit(EXIT_WORKER_FAILURE);
         }
@@ -2463,7 +2470,7 @@ static void restore_snapshot(WorkerProcess *self, const char *path, LinuxEngineC
             // Each forked child opens its own postcopy TCP connection so sockets aren't shared.
             SnapshotPostCopySource *pc_src = calloc(1, sizeof(*pc_src));
             char pc_err[256] = {0};
-            if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) {
+            if (!pc_src || posix_postcopy_connect_tcp(path, &self->lazy_source, pc_src, pc_err, sizeof(pc_err)) < 0) { // NOLINT(bugprone-posix-return): host/posix/postcopy_tcp.h, not POSIX: -1 on failure
                 fprintf(stderr, "vmia: %s\n", pc_err[0] ? pc_err : "cannot connect to postcopy server");
                 _exit(EXIT_WORKER_FAILURE);
             }
@@ -2868,6 +2875,8 @@ static void open_handoff(const RunSpec *spec) {
 }
 
 int instance_run(const RunSpec *spec) {
+    // Before any thread: what the host C library may open of its own once caged (syscall_filter.h).
+    linux_syscall_filter_prepare_libc();
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
         fail("--engine hv is only supported on macOS Apple Silicon");
 #if !defined(__aarch64__)

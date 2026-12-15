@@ -14,7 +14,8 @@ from wasm_strip_debug import strip
 ROOT = Path(__file__).resolve().parents[2]
 EMBED = ROOT / "runtime/embed"
 MODULES = ("sdk.mjs", "js/vmia.mjs", "js/net.mjs", "js/mt_worker.mjs", "js/postcopy.mjs",
-           "js/webrtc_postcopy.mjs", "wisp/client.mjs", "wisp/protocol.mjs")
+           "js/webrtc_postcopy.mjs", "js/wasm_fpcast_emu.mjs", "js/wasm_stream_instrument.mjs",
+           "js/wasm_dylink.mjs", "wisp/client.mjs", "wisp/protocol.mjs")
 
 
 def stage(out, source, binaries):

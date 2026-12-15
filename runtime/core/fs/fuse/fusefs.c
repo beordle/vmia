@@ -25,6 +25,7 @@
 #include "core/task/sys_cred.h"
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -680,6 +681,7 @@ static int64_t file_getdents(void *object, void *buffer, size_t capacity) {
     FuseReadIn body = {.fh = shared.fh, .offset = (uint64_t)shared.offset, .size = (uint32_t)capacity};
     KernelChannelPart part = {&body, sizeof(body)};
     int64_t length = kernel_fuse_request(&file->fs->conn, FUSE_READDIR, file->nodeid, &part, 1, reply, capacity);
+    assert(length <= (int64_t)capacity); // the reply is cut to what was asked (kernel_fuse_request)
     size_t used = 0;
     int64_t cookie = shared.offset;
     for (size_t at = 0; length > 0 && at + FUSE_NAME_OFFSET <= (size_t)length;) {

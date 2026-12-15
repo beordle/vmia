@@ -41,7 +41,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/vmia-sdk-build.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
 echo "[1/5] Compiling libvmia_libc.a..."
-"$ZIG_BIN" cc -target wasm32-freestanding -mcpu=generic+exception_handling -O2 \
+"$ZIG_BIN" cc -target wasm32-freestanding -mcpu=generic+exception_handling -mno-tail-call -fPIC -O2 \
     -Wall -Wextra -Werror \
     -I "$GUEST_DIR/include" \
     -c "$GUEST_DIR/libc.c" -o "$WORK/vmia_libc.o"
@@ -55,7 +55,7 @@ cat > "$WORK/probe.cpp" << 'EOF'
 int main() { std::vector<std::string> v = {"ok"}; std::cout << v[0] << "\n"; return 0; }
 EOF
 
-"$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -std=c++17 -O2 -fno-exceptions \
+"$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fPIC -std=c++17 -O2 -fno-exceptions \
     -v "$WORK/probe.cpp" -o "$WORK/probe.wasm" > "$WORK/probe.log" 2>&1
 
 find_archive() {
@@ -82,7 +82,7 @@ cp "$LIBCXX" "$OUT_DIR/lib/libc++.a"
 cp "$LIBCRT" "$OUT_DIR/lib/libcompiler_rt.a"
 
 echo "[3/5] Building Wasm-EH libc++abi_eh.a (cxa_exception + cxa_personality + Unwind-wasm)..."
-CXXABI_FLAGS="-target wasm32-wasi -mcpu=generic+exception_handling -std=c++20 -O2 -fwasm-exceptions"
+CXXABI_FLAGS="-target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fPIC -std=c++20 -O2 -fwasm-exceptions"
 CXXABI_DEFS="-D_LIBCXXABI_BUILDING_LIBRARY -D_LIBCPP_HAS_NO_THREADS -D__USING_WASM_EXCEPTIONS__"
 CXXABI_INCS="-I $ZIG_LIB/libcxxabi/include -I $ZIG_LIB/libcxxabi/src -I $ZIG_LIB/libcxx/src"
 
@@ -92,7 +92,7 @@ CXXABI_INCS="-I $ZIG_LIB/libcxxabi/include -I $ZIG_LIB/libcxxabi/src -I $ZIG_LIB
 # shellcheck disable=SC2086
 "$ZIG_BIN" c++ $CXXABI_FLAGS $CXXABI_DEFS $CXXABI_INCS \
     -c "$ZIG_LIB/libcxxabi/src/cxa_personality.cpp" -o "$WORK/cxa_personality.o"
-"$ZIG_BIN" cc -target wasm32-wasi -mcpu=generic+exception_handling -O2 -fwasm-exceptions \
+"$ZIG_BIN" cc -target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fPIC -O2 -fwasm-exceptions \
     -D_LIBUNWIND_IS_BAREMETAL -D_LIBUNWIND_HAS_NO_THREADS -D_LIBUNWIND_HIDE_SYMBOLS \
     -I "$ZIG_LIB/libunwind/include" -I "$ZIG_LIB/libunwind/src" \
     -c "$ZIG_LIB/libunwind/src/Unwind-wasm.c" -o "$WORK/Unwind-wasm.o"
@@ -117,7 +117,7 @@ template class basic_fstream<char>;
 }
 }
 FEOF
-"$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -std=c++20 -O2 -fwasm-exceptions \
+"$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fPIC -std=c++20 -O2 -fwasm-exceptions \
     -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 \
     -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 \
     -c "$WORK/fstream_inst.cpp" -o "$WORK/fstream_inst.o"
@@ -126,7 +126,7 @@ FEOF
 # Build real upstream LLVM libc++ threading units (_LIBCPP_HAS_THREADS=1 over POSIX pthread).
 for tsrc in mutex.cpp mutex_destructor.cpp condition_variable.cpp condition_variable_destructor.cpp shared_mutex.cpp thread.cpp future.cpp; do
     tobj="$WORK/libcxx_${tsrc%.cpp}.o"
-    "$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -std=c++20 -O2 -fwasm-exceptions \
+    "$ZIG_BIN" c++ -target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fPIC -std=c++20 -O2 -fwasm-exceptions \
         -D_LIBCPP_BUILDING_LIBRARY \
         -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 \
         -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 \
@@ -139,229 +139,138 @@ echo "[4/5] Filtering pure-C upstream musl objects into libvmia_musl_pure.a..."
 mkdir -p "$WORK/musl_objs"
 (cd "$WORK/musl_objs" && "$ZIG_BIN" ar x "$LIBC_WASI")
 
-# Use llvm-nm via zig? Zig doesn't expose llvm-nm directly, so prefer host nm / llvm-nm.
-NM_BIN=""
-for cand in nm llvm-nm; do
-    if command -v "$cand" >/dev/null 2>&1; then
-        NM_BIN=$(command -v "$cand")
-        break
-    fi
-done
-if [ -z "$NM_BIN" ]; then
-    echo "error: nm or llvm-nm is required to filter musl objects" >&2
-    exit 1
-fi
-
-"$NM_BIN" -g --defined-only "$WORK/vmia_libc.o" 2>/dev/null \
-    | awk '{print $NF}' | sort -u > "$WORK/vmia_syms.txt"
-
-KEPT=0
-SKIPPED=0
-rm -f "$OUT_DIR/lib/libvmia_musl_pure.a"
 PURE_LIST="$WORK/pure_objs.txt"
-: > "$PURE_LIST"
+python3 - "$WORK/vmia_libc.o" "$WORK/musl_objs" "$PURE_LIST" << 'PYEOF'
+import glob, os, sys
 
-for obj in "$WORK/musl_objs"/*.o; do
-    [ -f "$obj" ] || continue
-    # Skip any object that references WASI imports or WASI-specific crt/environ hooks.
-    if "$NM_BIN" "$obj" 2>/dev/null | grep -qE '__imported_wasi_|__wasi_'; then
-        SKIPPED=$((SKIPPED + 1))
-        continue
-    fi
-    # Skip any object whose defined global symbols overlap with libvmia_libc.a.
-    "$NM_BIN" -g --defined-only "$obj" 2>/dev/null \
-        | awk '{print $NF}' | sort -u > "$WORK/obj_syms.txt"
-    if [ -s "$WORK/obj_syms.txt" ] && comm -12 "$WORK/vmia_syms.txt" "$WORK/obj_syms.txt" | grep -q .; then
-        SKIPPED=$((SKIPPED + 1))
-        continue
-    fi
-    printf '%s\n' "$obj" >> "$PURE_LIST"
-    KEPT=$((KEPT + 1))
-done
+def read_uleb(buf, pos):
+    val, shift = 0, 0
+    while pos < len(buf):
+        b = buf[pos]; pos += 1
+        val |= (b & 0x7f) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+    return val, pos
 
+def read_str(buf, pos):
+    n, pos = read_uleb(buf, pos)
+    return buf[pos:pos + n].decode('utf-8', 'replace'), pos + n
+
+def parse_wasm_obj(path):
+    with open(path, 'rb') as f:
+        buf = f.read()
+    if len(buf) < 8 or buf[:4] != b'\x00asm':
+        return set(), False
+    pos = 8
+    defined_globals = set()
+    has_wasi = False
+    while pos < len(buf):
+        sec_id = buf[pos]; pos += 1
+        sec_size, pos = read_uleb(buf, pos)
+        sec_end = min(pos + sec_size, len(buf))
+        p = pos
+        if sec_id == 2:  # Import section
+            cnt, p = read_uleb(buf, p)
+            for _ in range(cnt):
+                if p >= sec_end:
+                    break
+                mod, p = read_str(buf, p)
+                name, p = read_str(buf, p)
+                if mod.startswith('wasi_') or '__imported_wasi_' in name or '__wasi_' in name:
+                    has_wasi = True
+                kind = buf[p]; p += 1
+                if kind == 0:
+                    _, p = read_uleb(buf, p)
+                elif kind == 1:
+                    p += 1; flags = buf[p]; p += 1
+                    _, p = read_uleb(buf, p)
+                    if flags & 1:
+                        _, p = read_uleb(buf, p)
+                elif kind == 2:
+                    flags = buf[p]; p += 1
+                    _, p = read_uleb(buf, p)
+                    if flags & 1:
+                        _, p = read_uleb(buf, p)
+                elif kind == 3:
+                    p += 2
+                elif kind == 4:
+                    p += 1; _, p = read_uleb(buf, p)
+        elif sec_id == 0:  # Custom section
+            cname, p = read_str(buf, p)
+            if cname == 'linking' and p < sec_end:
+                ver, p = read_uleb(buf, p)
+                if ver == 2:
+                    while p < sec_end:
+                        sub_type = buf[p]; p += 1
+                        sub_size, p = read_uleb(buf, p)
+                        sub_end = min(p + sub_size, sec_end)
+                        if sub_type == 8:  # WASM_SYMBOL_TABLE
+                            scnt, sp = read_uleb(buf, p)
+                            for _ in range(scnt):
+                                if sp >= sub_end:
+                                    break
+                                kind = buf[sp]; sp += 1
+                                flags, sp = read_uleb(buf, sp)
+                                is_local = (flags & 0x02) != 0
+                                is_undef = (flags & 0x10) != 0
+                                has_explicit = (flags & 0x40) != 0
+                                sym_name = ''
+                                if kind in (0, 2, 4, 5):  # FUNC/GLOBAL/EVENT/TABLE
+                                    _, sp = read_uleb(buf, sp)
+                                    if (not is_undef) or has_explicit:
+                                        sym_name, sp = read_str(buf, sp)
+                                elif kind == 1:  # DATA
+                                    sym_name, sp = read_str(buf, sp)
+                                    if not is_undef:
+                                        _, sp = read_uleb(buf, sp)
+                                        _, sp = read_uleb(buf, sp)
+                                        _, sp = read_uleb(buf, sp)
+                                elif kind == 3:  # SECTION
+                                    _, sp = read_uleb(buf, sp)
+                                if sym_name:
+                                    if '__imported_wasi_' in sym_name or '__wasi_' in sym_name:
+                                        has_wasi = True
+                                    if not is_undef and not is_local:
+                                        defined_globals.add(sym_name)
+                        p = sub_end
+        pos = sec_end
+    return defined_globals, has_wasi
+
+vmia_obj, musl_dir, out_list = sys.argv[1], sys.argv[2], sys.argv[3]
+vmia_syms, _ = parse_wasm_obj(vmia_obj)
+if not vmia_syms:
+    sys.stderr.write('error: failed to parse defined symbols from vmia_libc.o\n')
+    sys.exit(1)
+
+kept, skipped = 0, 0
+pure = []
+for obj in sorted(glob.glob(os.path.join(musl_dir, '*.o'))):
+    syms, has_wasi = parse_wasm_obj(obj)
+    if has_wasi or (syms & vmia_syms):
+        skipped += 1
+        continue
+    pure.append(obj)
+    kept += 1
+
+with open(out_list, 'w', encoding='utf-8') as f:
+    for obj in pure:
+        f.write(obj + '\n')
+print(f'    kept {kept} pure-C musl objects (filtered {skipped} WASI/overlapping objects)')
+PYEOF
+
+rm -f "$OUT_DIR/lib/libvmia_musl_pure.a"
 xargs "$ZIG_BIN" ar rcs "$OUT_DIR/lib/libvmia_musl_pure.a" < "$PURE_LIST"
-echo "    kept $KEPT pure-C musl objects (filtered $SKIPPED WASI/overlapping objects)"
 
 echo "[5/5] Installing headers, compiler wrappers, and CMake toolchain..."
 cp -R "$GUEST_DIR/include/." "$OUT_DIR/include/"
-mkdir -p "$OUT_DIR/include_cxx_override/sys" "$OUT_DIR/include_cxx_override/netinet" "$OUT_DIR/include_cxx_override/arpa"
+mkdir -p "$OUT_DIR/include_cxx_override/sys"
 cp "$GUEST_DIR/include/sys/wait.h" "$OUT_DIR/include_cxx_override/sys/wait.h"
 cp "$GUEST_DIR/include/sys/utsname.h" "$OUT_DIR/include_cxx_override/sys/utsname.h"
 cp "$GUEST_DIR/include/sys/resource.h" "$OUT_DIR/include_cxx_override/sys/resource.h"
 cp "$GUEST_DIR/include/sys/times.h" "$OUT_DIR/include_cxx_override/sys/times.h"
 cp "$GUEST_DIR/include/sys/mman.h" "$OUT_DIR/include_cxx_override/sys/mman.h"
-cp "$GUEST_DIR/include/sys/socket.h" "$OUT_DIR/include_cxx_override/sys/socket.h"
-cp "$GUEST_DIR/include/sys/random.h" "$OUT_DIR/include_cxx_override/sys/random.h"
-cp "$GUEST_DIR/include/sys/syscall.h" "$OUT_DIR/include_cxx_override/sys/syscall.h"
-cp "$GUEST_DIR/include/sys/un.h" "$OUT_DIR/include_cxx_override/sys/un.h"
-cp "$GUEST_DIR/include/netinet/in.h" "$OUT_DIR/include_cxx_override/netinet/in.h"
-cp "$GUEST_DIR/include/arpa/inet.h" "$OUT_DIR/include_cxx_override/arpa/inet.h"
-cp "$GUEST_DIR/include/netdb.h" "$OUT_DIR/include_cxx_override/netdb.h"
-cp "$GUEST_DIR/include/dlfcn.h" "$OUT_DIR/include_cxx_override/dlfcn.h"
 cp "$GUEST_DIR/include/signal.h" "$OUT_DIR/include_cxx_override/signal.h"
-cat > "$OUT_DIR/include_cxx_override/__typedef_sigset_t.h" << 'EOF'
-#ifndef __wasilibc___typedef_sigset_t_h
-#define __wasilibc___typedef_sigset_t_h
-#ifndef __DEFINED_sigset_t
-#define __DEFINED_sigset_t
-typedef unsigned long long sigset_t;
-#endif
-#endif
-EOF
-cat > "$OUT_DIR/include_cxx_override/sys/stat.h" << 'EOF'
-#ifndef _VMIA_CXX_SYS_STAT_H
-#define _VMIA_CXX_SYS_STAT_H
-#include_next <sys/stat.h>
-#ifdef __cplusplus
-extern "C" {
-#endif
-mode_t umask(mode_t mask);
-int chmod(const char *path, mode_t mode);
-int fchmod(int fd, mode_t mode);
-#ifdef __cplusplus
-}
-#endif
-#endif
-EOF
-cat > "$OUT_DIR/include_cxx_override/unistd.h" << 'EOF'
-#pragma clang system_header
-#ifndef _VMIA_CXX_UNISTD_H
-#define _VMIA_CXX_UNISTD_H
-#include_next <unistd.h>
-#ifdef __cplusplus
-extern "C" {
-#endif
-int pipe(int pipefd[2]);
-int pipe2(int pipefd[2], int flags);
-int dup(int oldfd);
-int dup2(int oldfd, int newfd);
-pid_t fork(void);
-pid_t getpid(void);
-pid_t getppid(void);
-pid_t getpgrp(void);
-pid_t getsid(pid_t pid);
-pid_t setsid(void);
-uid_t getuid(void);
-uid_t geteuid(void);
-gid_t getgid(void);
-gid_t getegid(void);
-int setuid(uid_t uid);
-int setgid(gid_t gid);
-int chown(const char *path, uid_t owner, gid_t group);
-int fchown(int fd, uid_t owner, gid_t group);
-int execv(const char *path, char *const argv[]);
-int execve(const char *path, char *const argv[], char *const envp[]);
-int execvp(const char *file, char *const argv[]);
-int gethostname(char *name, size_t len);
-int pause(void);
-#ifdef __cplusplus
-}
-#endif
-#endif
-EOF
-cat > "$OUT_DIR/include_cxx_override/stdlib.h" << 'EOF'
-#ifndef _VMIA_CXX_STDLIB_H
-#define _VMIA_CXX_STDLIB_H
-#include_next <stdlib.h>
-#include <locale.h>
-#ifdef __cplusplus
-extern "C" {
-#endif
-int mkstemp(char *tmpl);
-int mkostemp(char *tmpl, int flags);
-char *mkdtemp(char *tmpl);
-long strtol_l(const char *nptr, char **endptr, int base, locale_t loc);
-unsigned long strtoul_l(const char *nptr, char **endptr, int base, locale_t loc);
-#ifdef __cplusplus
-}
-#endif
-#endif
-EOF
-cat > "$OUT_DIR/include_cxx_override/time.h" << 'EOF'
-#pragma clang system_header
-#ifndef _VMIA_CXX_TIME_H
-#define _VMIA_CXX_TIME_H
-#include_next <time.h>
-#ifndef CLOCK_PROCESS_CPUTIME_ID
-#define CLOCK_PROCESS_CPUTIME_ID CLOCK_MONOTONIC
-#endif
-#ifndef CLOCK_THREAD_CPUTIME_ID
-#define CLOCK_THREAD_CPUTIME_ID CLOCK_MONOTONIC
-#endif
-#ifdef __cplusplus
-extern "C" {
-#endif
-extern long timezone;
-extern int daylight;
-extern char *tzname[2];
-void tzset(void);
-#ifdef __cplusplus
-}
-#endif
-#endif
-EOF
-cat > "$OUT_DIR/include_cxx_override/stdio.h" << 'EOF'
-#ifndef _VMIA_CXX_STDIO_H
-#define _VMIA_CXX_STDIO_H
-#include_next <stdio.h>
-#ifdef __cplusplus
-extern "C" {
-#endif
-FILE *popen(const char *command, const char *type);
-int pclose(FILE *stream);
-#ifdef __cplusplus
-}
-#endif
-#endif
-EOF
-cat > "$OUT_DIR/include_cxx_override/poll.h" << 'EOF'
-#ifndef _VMIA_CXX_POLL_H
-#define _VMIA_CXX_POLL_H
-#include_next <poll.h>
-#ifndef POLLPRI
-#define POLLPRI 0x0002
-#endif
-#endif
-EOF
-cat > "$OUT_DIR/include_cxx_override/errno.h" << 'EOF'
-#ifndef _VMIA_CXX_ERRNO_H
-#define _VMIA_CXX_ERRNO_H
-#include_next <errno.h>
-#ifndef ESHUTDOWN
-#define ESHUTDOWN 108
-#endif
-#endif
-EOF
-cat > "$OUT_DIR/include_cxx_override/fcntl.h" << 'EOF'
-#ifndef _VMIA_CXX_FCNTL_H
-#define _VMIA_CXX_FCNTL_H
-#include_next <fcntl.h>
-#ifndef F_GETLK
-#define F_GETLK  5
-#define F_SETLK  6
-#define F_SETLKW 7
-#define F_RDLCK  0
-#define F_WRLCK  1
-#define F_UNLCK  2
-#endif
-#endif
-EOF
-cat > "$OUT_DIR/include_cxx_override/wchar.h" << 'EOF'
-#ifndef _VMIA_CXX_WCHAR_H
-#define _VMIA_CXX_WCHAR_H
-#include_next <wchar.h>
-#include <locale.h>
-#ifdef __cplusplus
-extern "C" {
-#endif
-long wcstol_l(const wchar_t *nptr, wchar_t **endptr, int base, locale_t loc);
-unsigned long wcstoul_l(const wchar_t *nptr, wchar_t **endptr, int base, locale_t loc);
-double wcstod_l(const wchar_t *nptr, wchar_t **endptr, locale_t loc);
-#ifdef __cplusplus
-}
-#endif
-#endif
-EOF
 sed "s|@SDK_DIR@|$OUT_DIR|g" "$GUEST_DIR/vmia-wasm32.cmake.in" > "$OUT_DIR/vmia-wasm32.cmake"
 
 cat > "$OUT_DIR/bin/vmia-ar" << EOF
@@ -384,17 +293,127 @@ ZIG="\${ZIG:-$ZIG_BIN}"
 
 COMPILE_ONLY=0
 HAS_C_SRC=0
+IS_SHARED=0
+IS_DYNAMIC=0
+HAS_DL=0
 for arg in "\$@"; do
     case "\$arg" in
         -c|-E|-S|-M|-MM|-fsyntax-only|--version|-v|-dM) COMPILE_ONLY=1 ;;
         *.c|*.S|*.s) HAS_C_SRC=1 ;;
+        -shared) IS_SHARED=1 ;;
+        -pie|-rdynamic|-Wl,--export-dynamic|*.so|*.so.*) IS_DYNAMIC=1 ;;
+        -ldl) HAS_DL=1 ;;
     esac
 done
 
-COMMON="-target wasm32-freestanding -mcpu=generic+exception_handling -I \$SDK/include"
+COMMON="-target wasm32-freestanding -mcpu=generic+exception_handling -mno-tail-call -I \$SDK/include"
 if [ "\$COMPILE_ONLY" = 1 ]; then
     # shellcheck disable=SC2086
     exec "\$ZIG" cc \$COMMON "\$@"
+fi
+
+if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ] || [ "\$HAS_DL" = 1 ]; then
+    TMPDIR_CC="\$(mktemp -d "\${TMPDIR:-/tmp}/vmia-cc-dyn.XXXXXX")"
+    trap 'rm -rf "\$TMPDIR_CC"' EXIT
+    CFLAGS_LIST=""
+    if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ]; then
+        CFLAGS_LIST="-fPIC"
+    fi
+    LD_ARGS=""
+    OUT_FILE=""
+    idx=0
+    expect=""
+    for arg in "\$@"; do
+        if [ "\$expect" = "o" ]; then
+            OUT_FILE="\$arg"
+            expect=""
+            continue
+        elif [ "\$expect" = "L" ]; then
+            LD_ARGS="\$LD_ARGS -L \$arg"
+            expect=""
+            continue
+        elif [ "\$expect" = "l" ]; then
+            case "\$arg" in
+                dl|m|pthread|rt) ;;
+                *) LD_ARGS="\$LD_ARGS -l \$arg" ;;
+            esac
+            expect=""
+            continue
+        fi
+        case "\$arg" in
+            -o) expect="o" ;;
+            -L) expect="L" ;;
+            -l) expect="l" ;;
+            -ldl|-lm|-lpthread|-lrt) ;;
+            -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS="\$LD_ARGS \$arg" ;;
+            -Wl,*)
+                wl="\${arg#-Wl,}"
+                OLD_IFS="\$IFS"; IFS=","
+                wl_skip=0
+                wl_z=0
+                for tok in \$wl; do
+                    if [ "\$wl_skip" = 1 ]; then wl_skip=0; continue; fi
+                    if [ "\$wl_z" = 1 ]; then
+                        wl_z=0
+                        case "\$tok" in
+                            stack-size=*) LD_ARGS="\$LD_ARGS -z \$tok" ;;
+                        esac
+                        continue
+                    fi
+                    case "\$tok" in
+                        -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
+                        -z) wl_z=1 ;;
+                        -rpath=*|--rpath=*|-rpath-link=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
+                        *) LD_ARGS="\$LD_ARGS \$tok" ;;
+                    esac
+                done
+                IFS="\$OLD_IFS"
+                ;;
+            -shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
+            *.c|*.S|*.s) ;;
+            *) CFLAGS_LIST="\$CFLAGS_LIST \$arg" ;;
+        esac
+    done
+    for arg in "\$@"; do
+        case "\$arg" in
+            *.c|*.S|*.s)
+                idx=\$((idx + 1))
+                obj="\$TMPDIR_CC/u_\${idx}.o"
+                # shellcheck disable=SC2086
+                "\$ZIG" cc \$COMMON \$CFLAGS_LIST -c "\$arg" -o "\$obj"
+                LD_ARGS="\$obj \$LD_ARGS"
+                ;;
+        esac
+    done
+    [ -n "\$OUT_FILE" ] || OUT_FILE="a.out"
+    if [ "\$IS_SHARED" = 1 ]; then
+        # shellcheck disable=SC2086
+        "\$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic \\
+            \$LD_ARGS -o "\$OUT_FILE"
+        exit \$?
+    fi
+    if [ "\$IS_DYNAMIC" = 1 ]; then
+        # Dynamically-linked PIE executable (dylink.0 + NEEDED)
+        # shellcheck disable=SC2086
+        "\$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
+            --import-memory --import-table --unresolved-symbols=import-dynamic \\
+            \$LD_ARGS \\
+            "\$SDK/lib/libvmia_libc.a" \\
+            "\$SDK/lib/libvmia_musl_pure.a" \\
+            "\$SDK/lib/libcompiler_rt.a" \\
+            -o "\$OUT_FILE"
+        exit \$?
+    fi
+    # Static executable with -ldl: growable exported indirect function table for runtime dlopen()
+    # shellcheck disable=SC2086
+    "\$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
+        --global-base=65536 -z stack-size=262144 \\
+        \$LD_ARGS \\
+        "\$SDK/lib/libvmia_libc.a" \\
+        "\$SDK/lib/libvmia_musl_pure.a" \\
+        "\$SDK/lib/libcompiler_rt.a" \\
+        -o "\$OUT_FILE"
+    exit \$?
 fi
 
 if [ "\$HAS_C_SRC" = 1 ]; then
@@ -438,7 +457,7 @@ if [ "\$HAS_C_SRC" = 1 ]; then
     done
     # shellcheck disable=SC2086
     "\$ZIG" cc \$COMMON -nostdlib \\
-        -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=1048576 \\
+        -Wl,--no-entry,--export=_start,--export-table,--global-base=65536,-z,stack-size=262144 \\
         \$NEW_ARGS \\
         "\$SDK/lib/libvmia_libc.a" \\
         "\$SDK/lib/libvmia_musl_pure.a" \\
@@ -448,7 +467,7 @@ fi
 
 # shellcheck disable=SC2086
 exec "\$ZIG" cc \$COMMON -nostdlib \\
-    -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=1048576 \\
+    -Wl,--no-entry,--export=_start,--export-table,--global-base=65536,-z,stack-size=262144 \\
     "\$@" \\
     "\$SDK/lib/libvmia_libc.a" \\
     "\$SDK/lib/libvmia_musl_pure.a" \\
@@ -464,23 +483,143 @@ ZIG="\${ZIG:-$ZIG_BIN}"
 
 COMPILE_ONLY=0
 HAS_SRCS=0
+IS_SHARED=0
+IS_DYNAMIC=0
+HAS_DL=0
 for arg in "\$@"; do
     case "\$arg" in
         -c|-E|-S|-M|-MM|-fsyntax-only|--version|-v|-dM) COMPILE_ONLY=1 ;;
         *.cpp|*.cc|*.cxx|*.C|*.c) HAS_SRCS=1 ;;
+        -shared) IS_SHARED=1 ;;
+        -pie|-rdynamic|-Wl,--export-dynamic|*.so|*.so.*) IS_DYNAMIC=1 ;;
+        -ldl) HAS_DL=1 ;;
     esac
 done
 
-CXX_COMMON="-target wasm32-wasi -mcpu=generic+exception_handling -fwasm-exceptions -D__linux__=1 -D__unix__=1 -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 -I \$SDK/include_cxx_override -idirafter \$SDK/include"
+CXX_COMMON="-target wasm32-wasi -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -D__linux__=1 -D__unix__=1 -U_LIBCPP_HAS_THREADS -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 -U_LIBCPP_HAS_FILESYSTEM -D_LIBCPP_HAS_FILESYSTEM=1 -I \$SDK/include_cxx_override -idirafter \$SDK/include"
 if [ "\$COMPILE_ONLY" = 1 ]; then
     # shellcheck disable=SC2086
     exec "\$ZIG" c++ \$CXX_COMMON "\$@"
 fi
 
+if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ] || [ "\$HAS_DL" = 1 ]; then
+    TMP=\$(mktemp -d "\${TMPDIR:-/tmp}/vmia-cxx-dyn.XXXXXX")
+    trap 'rm -rf "\$TMP"' EXIT
+    OUT_FILE="a.out"
+    IDX=0
+    OBJ_LIST=""
+    CFLAGS_LIST=""
+    CCFLAGS_LIST=""
+    LD_ARGS=""
+    if [ "\$IS_SHARED" = 1 ] || [ "\$IS_DYNAMIC" = 1 ]; then
+        CFLAGS_LIST="-fPIC"
+        CCFLAGS_LIST="-fPIC"
+    fi
+    N=\$#
+    I=1
+    while [ "\$I" -le "\$N" ]; do
+        eval "arg=\\\${\$I}"
+        case "\$arg" in
+            -o)
+                I=\$((I + 1)); eval "OUT_FILE=\\\${\$I}" ;;
+            -L)
+                I=\$((I + 1)); eval "next=\\\${\$I}"; LD_ARGS="\$LD_ARGS -L \$next" ;;
+            -l)
+                I=\$((I + 1)); eval "next=\\\${\$I}"
+                case "\$next" in
+                    dl|m|pthread|rt) ;;
+                    *) LD_ARGS="\$LD_ARGS -l \$next" ;;
+                esac ;;
+            -ldl|-lm|-lpthread|-lrt|-shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
+            -L*|-l*|*.o|*.a|*.so|*.so.*)
+                LD_ARGS="\$LD_ARGS \$arg" ;;
+            -Wl,*)
+                wl="\${arg#-Wl,}"
+                OLD_IFS="\$IFS"; IFS=","
+                wl_skip=0
+                wl_z=0
+                for tok in \$wl; do
+                    if [ "\$wl_skip" = 1 ]; then wl_skip=0; continue; fi
+                    if [ "\$wl_z" = 1 ]; then
+                        wl_z=0
+                        case "\$tok" in
+                            stack-size=*) LD_ARGS="\$LD_ARGS -z \$tok" ;;
+                        esac
+                        continue
+                    fi
+                    case "\$tok" in
+                        -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
+                        -z) wl_z=1 ;;
+                        -rpath=*|--rpath=*|-rpath-link=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
+                        *) LD_ARGS="\$LD_ARGS \$tok" ;;
+                    esac
+                done
+                IFS="\$OLD_IFS" ;;
+            -I|-D|-U|-isystem|-idirafter|-include)
+                I=\$((I + 1)); eval "next=\\\${\$I}"
+                CFLAGS_LIST="\$CFLAGS_LIST \$arg \$next"
+                CCFLAGS_LIST="\$CCFLAGS_LIST \$arg \$next" ;;
+            -std=*++*)
+                CFLAGS_LIST="\$CFLAGS_LIST \$arg" ;;
+            -I*|-D*|-U*|-std=*|-O*|-g*|-W*|-f*|-m*|-isystem*|-idirafter*)
+                CFLAGS_LIST="\$CFLAGS_LIST \$arg"
+                CCFLAGS_LIST="\$CCFLAGS_LIST \$arg" ;;
+            *.cpp|*.cc|*.cxx|*.C)
+                IDX=\$((IDX + 1))
+                obj="\$TMP/obj_\$IDX.o"
+                # shellcheck disable=SC2086
+                "\$ZIG" c++ \$CXX_COMMON \$CFLAGS_LIST -c "\$arg" -o "\$obj"
+                OBJ_LIST="\$OBJ_LIST \$obj" ;;
+            *.c)
+                IDX=\$((IDX + 1))
+                obj="\$TMP/obj_\$IDX.o"
+                # shellcheck disable=SC2086
+                "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -mno-tail-call -I "\$SDK/include" \$CCFLAGS_LIST -c "\$arg" -o "\$obj"
+                OBJ_LIST="\$OBJ_LIST \$obj" ;;
+            *)
+                LD_ARGS="\$LD_ARGS \$arg" ;;
+        esac
+        I=\$((I + 1))
+    done
+    if [ "\$IS_SHARED" = 1 ]; then
+        # shellcheck disable=SC2086
+        "\$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic \\
+            \$OBJ_LIST \$LD_ARGS \\
+            "\$SDK/lib/libc++.a" \\
+            "\$SDK/lib/libc++abi_eh.a" \\
+            -o "\$OUT_FILE"
+        exit \$?
+    fi
+    if [ "\$IS_DYNAMIC" = 1 ]; then
+        # shellcheck disable=SC2086
+        "\$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
+            --import-memory --import-table --unresolved-symbols=import-dynamic \\
+            \$OBJ_LIST \$LD_ARGS \\
+            "\$SDK/lib/libc++.a" \\
+            "\$SDK/lib/libc++abi_eh.a" \\
+            "\$SDK/lib/libvmia_libc.a" \\
+            "\$SDK/lib/libvmia_musl_pure.a" \\
+            "\$SDK/lib/libcompiler_rt.a" \\
+            -o "\$OUT_FILE"
+        exit \$?
+    fi
+    # shellcheck disable=SC2086
+    "\$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
+        --global-base=65536 -z stack-size=262144 \\
+        \$OBJ_LIST \$LD_ARGS \\
+        "\$SDK/lib/libc++.a" \\
+        "\$SDK/lib/libc++abi_eh.a" \\
+        "\$SDK/lib/libvmia_libc.a" \\
+        "\$SDK/lib/libvmia_musl_pure.a" \\
+        "\$SDK/lib/libcompiler_rt.a" \\
+        -o "\$OUT_FILE"
+    exit \$?
+fi
+
 if [ "\$HAS_SRCS" = 0 ]; then
     # Link-only invocation (e.g. CMake): link objects against zero-WASI C++17+EH archives.
     exec "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -nostdlib \\
-        -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=1048576 \\
+        -Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=262144 \\
         "\$@" \\
         "\$SDK/lib/libc++.a" \\
         "\$SDK/lib/libc++abi_eh.a" \\
@@ -541,9 +680,10 @@ while [ "\$I" -le "\$N" ]; do
             IDX=\$((IDX + 1))
             obj="\$TMP/obj_\$IDX.o"
             # shellcheck disable=SC2086
-            "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -I "\$SDK/include" \$CCFLAGS_LIST -c "\$arg" -o "\$obj"
+            "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -mno-tail-call -I "\$SDK/include" \$CCFLAGS_LIST -c "\$arg" -o "\$obj"
             OBJ_LIST="\$OBJ_LIST \$obj"
             ;;
+        -lm|-lpthread|-lrt) ;;
         *)
             LFLAGS_LIST="\$LFLAGS_LIST \$arg"
             ;;
@@ -552,14 +692,15 @@ while [ "\$I" -le "\$N" ]; do
 done
 
 # shellcheck disable=SC2086
-exec "\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -nostdlib \\
-    -Wl,--no-entry,--export=_start,--export=__stack_pointer,--export=__vmia_thread_entry,--global-base=65536,-z,stack-size=1048576 \\
+"\$ZIG" cc -target wasm32-freestanding -mcpu=generic+exception_handling -nostdlib \\
+    -Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=262144 \\
     \$OBJ_LIST \$LFLAGS_LIST -o "\$OUT_FILE" \\
     "\$SDK/lib/libc++.a" \\
     "\$SDK/lib/libc++abi_eh.a" \\
     "\$SDK/lib/libvmia_libc.a" \\
     "\$SDK/lib/libvmia_musl_pure.a" \\
     "\$SDK/lib/libcompiler_rt.a"
+exit \$?
 EOF
 chmod +x "$OUT_DIR/bin/vmia-c++"
 

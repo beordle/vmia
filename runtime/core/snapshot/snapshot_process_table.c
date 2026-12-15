@@ -377,7 +377,8 @@ static void get_raw_record(SnapshotReader *in, const RawLayout *layout, KernelPi
         uint32_t group = snapshot_get_u32(in);
         if (i < KERNEL_CRED_GROUPS) cred->groups[i] = group;
     }
-    if (cred->ngroups > RAW_GROUPS || cred->ngroups > KERNEL_CRED_GROUPS) in->error = -LINUX_EINVAL;
+    // The format's limit and the table's are equal today; each is checked so that either may change.
+    if (cred->ngroups > RAW_GROUPS || cred->ngroups > KERNEL_CRED_GROUPS) in->error = -LINUX_EINVAL; // NOLINT(misc-redundant-expression)
 }
 
 static void get_raw_program(SnapshotReader *in, KernelPidProgram *program) {
@@ -387,7 +388,8 @@ static void get_raw_program(SnapshotReader *in, KernelPidProgram *program) {
     snapshot_get_bytes(in, exe, sizeof(exe));
     exe[sizeof(exe) - 1] = 0;
     if (strlen(exe) < KERNEL_PID_EXE) memcpy(program->exe, exe, strlen(exe) + 1);
-    if (program->cmdline_length > RAW_CMDLINE || program->cmdline_length > KERNEL_PID_CMDLINE) {
+    // Equal limits today, as for the groups above.
+    if (program->cmdline_length > RAW_CMDLINE || program->cmdline_length > KERNEL_PID_CMDLINE) { // NOLINT(misc-redundant-expression)
         in->error = -LINUX_EINVAL;
         return;
     }
@@ -437,7 +439,8 @@ static int get_raw(SnapshotReader *in, KernelPidTable *table, const char **why) 
         table->standard_uid = identity->uid;
         table->standard_gid = identity->gid;
     }
-    for (size_t i = 0; i < RAW_TERMINALS && i < KERNEL_PID_TERMINALS; ++i) {
+    // Equal limits today, as for the groups above.
+    for (size_t i = 0; i < RAW_TERMINALS && i < KERNEL_PID_TERMINALS; ++i) { // NOLINT(misc-redundant-expression)
         SnapshotReader terminal = raw_at(data, RAW_HEADER + i * RAW_TERMINAL, RAW_TERMINAL);
         table->terminals[i].id = snapshot_get_u32(&terminal);
         table->terminals[i].sid = (int32_t)snapshot_get_u32(&terminal);

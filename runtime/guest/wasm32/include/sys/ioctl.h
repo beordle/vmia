@@ -9,12 +9,15 @@ extern "C" {
 #define FIONBIO    0x5421
 #define TIOCGWINSZ 0x5413
 
+#ifndef _VMIA_STRUCT_WINSIZE
+#define _VMIA_STRUCT_WINSIZE
 struct winsize {
     unsigned short ws_row;
     unsigned short ws_col;
     unsigned short ws_xpixel;
     unsigned short ws_ypixel;
 };
+#endif
 
 #ifndef _IOC_NRBITS
 #define _IOC_NRBITS   8

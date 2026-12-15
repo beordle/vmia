@@ -199,4 +199,63 @@ async function runGuest(prog) {
   assert.ok(r.stats && r.stats.passthroughBytes > 0, 'pure_mix should pass through without AST rewriting');
 }
 
-console.log('wasm: native wasm32 guest (syscalls, vmia.meta bypass, ELF+WASM execve, -O2 fork+pipe+wait4) ok');
+// 5. Portable VMIAWASM snapshot & cross-instance restore (mid-loop pause -> disk -> fresh instance resume)
+{
+  const COUNTER_C = `
+#include <stdint.h>
+#include <stddef.h>
+__attribute__((import_module("vmia"), import_name("syscall")))
+extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+enum { NR_WRITE = 64, NR_EXIT_GROUP = 94, NR_NANOSLEEP = 101 };
+struct ts { int64_t sec, nsec; };
+static void sleep_ms(int ms) { struct ts r = {0, (int64_t)ms * 1000000LL}; vmia_syscall(NR_NANOSLEEP, (int64_t)(uintptr_t)&r, 0, 0, 0, 0, 0); }
+static void wstr(const char *s) { size_t n = 0; while (s[n]) ++n; vmia_syscall(NR_WRITE, 1, (int64_t)(uintptr_t)s, (int64_t)n, 0, 0, 0); }
+static void wu64(uint64_t v) { char b[24], o[24]; int i = 0; if (!v) b[i++] = '0'; else while (v) { b[i++] = (char)('0' + v % 10); v /= 10; } for (int j = 0; j < i; ++j) o[j] = b[i - 1 - j]; vmia_syscall(NR_WRITE, 1, (int64_t)(uintptr_t)o, i, 0, 0, 0); }
+__attribute__((noinline)) static uint64_t run_counter(int limit) {
+  uint64_t acc = 0x12345678ULL;
+  for (int i = 1; i <= limit; ++i) {
+    acc = (acc * 1315423911ULL) ^ (uint64_t)(i * 2654435761ULL);
+    wstr("tick="); wu64((uint64_t)i); wstr(" acc="); wu64(acc & 0xffffffffULL); wstr("\\n");
+    sleep_ms(5);
+  }
+  return acc;
+}
+void _start(void) {
+  uint64_t f = run_counter(8);
+  wstr("DONE="); wu64(f & 0xffffffffULL); wstr("\\n");
+  vmia_syscall(NR_EXIT_GROUP, 0, 0, 0, 0, 0, 0);
+}
+`;
+  writeFileSync(join(tmpDir, 'counter.c'), COUNTER_C);
+  execFileSync(zigBin, ['cc', ...wasmFlags, join(tmpDir, 'counter.c'), '-o', join(rootDir, 'bin', 'counter.wasm')]);
+  chmodSync(join(rootDir, 'bin', 'counter.wasm'), 0o755);
+  execFileSync('python3', [join(repo, 'runtime/tools/pack_rootfs.py'), rootDir, packPath]);
+  const packWithCounter = readFileSync(packPath);
+  const dec = new TextDecoder();
+
+  let refOut = '';
+  const refVmia = await Vmia.load(vmiaWasm, {stdout: b => { refOut += dec.decode(b, {stream: true}); }});
+  refVmia.image('root', packWithCounter);
+  assert.equal(await refVmia.run(['run', '--root', 'root', '/bin/counter.wasm']), 0);
+
+  let outA = '', snapPromise = null;
+  const vmiaA = await Vmia.load(vmiaWasm, {
+    stdout: b => {
+      outA += dec.decode(b, {stream: true});
+      if (!snapPromise && outA.includes('tick=4 ')) snapPromise = vmiaA.snapshotNativeWasm({exit: true});
+    },
+  });
+  vmiaA.image('root', packWithCounter);
+  assert.equal(await vmiaA.run(['run', '--root', 'root', '/bin/counter.wasm']), 0);
+  assert.ok(snapPromise, 'snapshot should trigger during tick=4');
+  const snapBytes = await snapPromise;
+
+  let outB = '';
+  const vmiaB = await Vmia.load(vmiaWasm, {stdout: b => { outB += dec.decode(b, {stream: true}); }});
+  vmiaB.image('root', packWithCounter);
+  assert.equal(await vmiaB.restoreNativeWasm(snapBytes, 'root', '/bin/counter.wasm'), 0);
+  assert.ok(outA.length > 0 && outB.length > 0, 'both instances must produce part of the output');
+  assert.equal(outA + outB, refOut, 'snapshot+restore output must match uninterrupted run bit-for-bit');
+}
+
+console.log('wasm: native wasm32 guest (syscalls, vmia.meta bypass, ELF+WASM execve, -O2 fork+pipe+wait4, snapshot+restore) ok');

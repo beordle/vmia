@@ -35,6 +35,7 @@ void free(void *ptr);
 void abort(void) __attribute__((noreturn));
 void exit(int status) __attribute__((noreturn));
 int atexit(void (*func)(void));
+int system(const char *command);
 char *(getenv)(const char *name);
 int setenv(const char *name, const char *value, int overwrite);
 int unsetenv(const char *name);

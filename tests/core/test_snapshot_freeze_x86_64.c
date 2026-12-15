@@ -23,8 +23,12 @@ static uint64_t value(int i, int n) { return UINT64_C(0x1000000) * (uint64_t)(i 
 
 static void arch_thread_init(int i) {
     regs[i] = (GuestContext){.xsave = xsaves[i], .xsave_size = XSAVE_BYTES, .xsave_features = 3};
-    uint64_t *general = &regs[i].r8;
-    for (int n = 0; n < 18; ++n) general[n] = value(i, n);
+    // r8 .. rflags, 18 registers in a row (abi/x86_64/context.h): written as the bytes they are.
+    unsigned char *general = (unsigned char *)&regs[i] + offsetof(GuestContext, r8);
+    for (int n = 0; n < 18; ++n) {
+        uint64_t word = value(i, n);
+        memcpy(general + 8 * n, &word, 8);
+    }
     regs[i].rflags = 0x202;
     memset(xsaves[i], 0, XSAVE_BYTES);
     for (int b = 160; b < 416; ++b) xsaves[i][b] = (unsigned char)(b + i); // XMM0..15
@@ -41,9 +45,12 @@ static int arch_check(const unsigned char *record, size_t size, int i) {
     static _Alignas(64) unsigned char xsave[XSAVE_BYTES];
     GuestContext decoded = {.xsave = xsave, .xsave_size = XSAVE_BYTES, .xsave_features = 3};
     if (guest_abi_x86_64.context_decode(&decoded, record, size)) return 0;
-    const uint64_t *general = &decoded.r8;
-    for (int n = 0; n < 17; ++n)
-        if (general[n] != value(i, n)) return 0;
+    const unsigned char *general = (const unsigned char *)&decoded + offsetof(GuestContext, r8);
+    for (int n = 0; n < 17; ++n) {
+        uint64_t word;
+        memcpy(&word, general + 8 * n, 8);
+        if (word != value(i, n)) return 0;
+    }
     for (int b = 160; b < 416; ++b)
         if (xsave[b] != (unsigned char)(b + i)) return 0;
     return decoded.rflags == 0x202;

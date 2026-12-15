@@ -10,6 +10,7 @@
 
 #include "ir.h"
 
+#include <assert.h>
 #include <float.h>
 #include <stdint.h>
 #include <string.h>
@@ -37,7 +38,7 @@ static inline uint64_t ir_mask(IrType ty) {
 // x of type ty, sign-extended to 64 bits (as the two's complement bits of an int64_t).
 static inline uint64_t ir_sext64(IrType ty, uint64_t x) {
     unsigned bits = ir_bits(ty);
-    if (bits >= 64) return x;
+    if (bits - 1u >= 63u) return x; // 64 bits and more, or none (not a type ir_check passes)
     uint64_t sign = UINT64_C(1) << (bits - 1);
     x &= ir_mask(ty);
     return (x ^ sign) - sign;
@@ -86,6 +87,7 @@ static inline uint64_t ir_op_ror(IrType t, uint64_t a, uint64_t n) {
 
 static inline uint64_t ir_op_clz(IrType t, uint64_t a) {
     unsigned bits = ir_bits(t), n = 0;
+    assert(bits <= 64); // a scalar: ir_check passes no other
     a &= ir_mask(t);
     for (unsigned i = bits; i-- > 0 && !((a >> i) & 1);) ++n;
     return n;
@@ -104,6 +106,7 @@ static inline uint64_t ir_op_popcnt(IrType t, uint64_t a) {
 }
 static inline uint64_t ir_op_bswap(IrType t, uint64_t a) {
     unsigned bytes = ir_bits(t) / 8;
+    assert(bytes <= 8); // i16, i32 or i64 (ir_check)
     uint64_t r = 0;
     for (unsigned i = 0; i < bytes; ++i) r |= ((a >> (8 * i)) & 0xff) << (8 * (bytes - 1 - i));
     return r;
