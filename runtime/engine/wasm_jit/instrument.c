@@ -1400,6 +1400,7 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
     uint32_t *all_func_type_idxs = NULL;
     uint32_t total_funcs = 0, func_cap = 0;
     uint32_t num_imported_funcs = 0;
+    uint32_t num_defined = 0;
     uint8_t *imported_global_types = NULL;
     uint32_t num_imported_globals = 0;
     uint8_t *defined_global_types = NULL;
@@ -1587,7 +1588,7 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
         }
     }
 
-    uint32_t num_defined = total_funcs - num_imported_funcs;
+    num_defined = total_funcs - num_imported_funcs;
     if (syscall_func_idx < 0 || (has_meta && (meta_flags & 1u) == 0) || code_sec_idx < 0 || import_sec_idx < 0) {
         rc = make_bypass(raw_bytes, raw_len, has_meta, meta_async_base, num_defined, out);
         goto cleanup;

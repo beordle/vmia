@@ -74,29 +74,64 @@ static uint64_t host_atomic_rmw(void *p, unsigned size, IrOpcode op, IrRmw rmw_o
         *done = 0;
         return 0;
     }
-#define A64_ATOMIC_CASE(T)                                                                    \
-    {                                                                                         \
-        T *q = (T *)p, x = (T)v, e = (T)expected;                                             \
-        if (op == IR_CMPXCHG) {                                                               \
-            __atomic_compare_exchange_n(q, &e, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);     \
-            return (uint64_t)e;                                                               \
-        }                                                                                     \
-        switch (rmw_op) {                                                                     \
-        case IR_RMW_ADD: return (uint64_t)__atomic_fetch_add(q, x, __ATOMIC_SEQ_CST);         \
-        case IR_RMW_AND: return (uint64_t)__atomic_fetch_and(q, x, __ATOMIC_SEQ_CST);         \
-        case IR_RMW_OR: return (uint64_t)__atomic_fetch_or(q, x, __ATOMIC_SEQ_CST);           \
-        case IR_RMW_XOR: return (uint64_t)__atomic_fetch_xor(q, x, __ATOMIC_SEQ_CST);         \
-        default: return (uint64_t)__atomic_exchange_n(q, x, __ATOMIC_SEQ_CST);                \
-        }                                                                                     \
+    if (size == 1) {
+        uint8_t *q = (uint8_t *)p, x = (uint8_t)v, e = (uint8_t)expected;
+        if (op == IR_CMPXCHG) {
+            __atomic_compare_exchange_n(q, &e, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            return (uint64_t)e;
+        }
+        switch (rmw_op) {
+        case IR_RMW_ADD: return (uint64_t)__atomic_fetch_add(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_AND: return (uint64_t)__atomic_fetch_and(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_OR: return (uint64_t)__atomic_fetch_or(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_XOR: return (uint64_t)__atomic_fetch_xor(q, x, __ATOMIC_SEQ_CST);
+        default: return (uint64_t)__atomic_exchange_n(q, x, __ATOMIC_SEQ_CST);
+        }
     }
-    switch (size) {
-    case 1: A64_ATOMIC_CASE(uint8_t);
-    case 2: A64_ATOMIC_CASE(uint16_t);
-    case 4: A64_ATOMIC_CASE(uint32_t);
-    case 8: A64_ATOMIC_CASE(uint64_t);
-    default: *done = 0; return 0;
+    if (size == 2) {
+        uint16_t *q = (uint16_t *)p, x = (uint16_t)v, e = (uint16_t)expected;
+        if (op == IR_CMPXCHG) {
+            __atomic_compare_exchange_n(q, &e, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            return (uint64_t)e;
+        }
+        switch (rmw_op) {
+        case IR_RMW_ADD: return (uint64_t)__atomic_fetch_add(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_AND: return (uint64_t)__atomic_fetch_and(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_OR: return (uint64_t)__atomic_fetch_or(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_XOR: return (uint64_t)__atomic_fetch_xor(q, x, __ATOMIC_SEQ_CST);
+        default: return (uint64_t)__atomic_exchange_n(q, x, __ATOMIC_SEQ_CST);
+        }
     }
-#undef A64_ATOMIC_CASE
+    if (size == 4) {
+        uint32_t *q = (uint32_t *)p, x = (uint32_t)v, e = (uint32_t)expected;
+        if (op == IR_CMPXCHG) {
+            __atomic_compare_exchange_n(q, &e, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            return (uint64_t)e;
+        }
+        switch (rmw_op) {
+        case IR_RMW_ADD: return (uint64_t)__atomic_fetch_add(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_AND: return (uint64_t)__atomic_fetch_and(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_OR: return (uint64_t)__atomic_fetch_or(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_XOR: return (uint64_t)__atomic_fetch_xor(q, x, __ATOMIC_SEQ_CST);
+        default: return (uint64_t)__atomic_exchange_n(q, x, __ATOMIC_SEQ_CST);
+        }
+    }
+    if (size == 8) {
+        uint64_t *q = (uint64_t *)p, x = (uint64_t)v, e = (uint64_t)expected;
+        if (op == IR_CMPXCHG) {
+            __atomic_compare_exchange_n(q, &e, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            return (uint64_t)e;
+        }
+        switch (rmw_op) {
+        case IR_RMW_ADD: return (uint64_t)__atomic_fetch_add(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_AND: return (uint64_t)__atomic_fetch_and(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_OR: return (uint64_t)__atomic_fetch_or(q, x, __ATOMIC_SEQ_CST);
+        case IR_RMW_XOR: return (uint64_t)__atomic_fetch_xor(q, x, __ATOMIC_SEQ_CST);
+        default: return (uint64_t)__atomic_exchange_n(q, x, __ATOMIC_SEQ_CST);
+        }
+    }
+    *done = 0;
+    return 0;
 }
 
 static void fill_fault(const IrBlock *b, const IrOp *op, void *state, uint64_t *values,
