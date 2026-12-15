@@ -40,6 +40,10 @@ extern const DarwinGuestEngine cross_x86_64_darwin_guest_engine;
 // the initial stack's `AT_HWCAP` / `AT_MINSIGSTKSZ`. Returns NULL on success or an error string.
 const char *cross_x86_64_darwin_choose_cpu(const char *cpu_name);
 
+// Claims WORKER_CACHE_READ_FD / WORKER_CACHE_WRITE_FD onto private high descriptors and closes
+// descriptors 10/11 immediately at worker startup before guest descriptors or PTYs are opened.
+void cross_x86_64_darwin_take_cache_fds(int read_fd, int write_fd);
+
 void cross_x86_64_darwin_start_inprocess(KernelInprocess *inprocess);
 
 int cross_x86_64_darwin_run(DarwinGuestSpace *space, GuestAddress sp, GuestAddress entry,

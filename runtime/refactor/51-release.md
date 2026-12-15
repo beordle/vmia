@@ -120,7 +120,8 @@ PASS、FAIL 或 SKIP，不在第一个失败处停下，最后打印一段要发
 - **x86-64，Apple Silicon 上 arm64 slice 交给 Rosetta 下的 x86_64 slice，Intel 上直接运行**：Alpine x86-64 里的 busybox
   （目录根、rootfs pack 根、`--platform linux/amd64`），`uname -m` 是 `x86_64`；`vmia exec` 进一个带 `--name`
   的 x86-64 实例；在这台 Mac 上快照并恢复一个 x86-64 计数 shell；恢复别处做的两个快照并接着数下去。没装
-  Rosetta 时，x86-64 的运行必须以 125 结束并说怎样装（`softwareupdate --install-rosetta`），其余 x86-64 步骤
+  Rosetta 时，默认 `vmia run` 自动回退到 arm64 原生 `ir-jit` 输出 `x86_64`，显式 `--engine shadow` 则必须以
+  125 结束并说怎样装（`softwareupdate --install-rosetta`），其余依赖 Rosetta 的 x86-64 步骤
   SKIP。
 - **别处做的快照**（`vmia-macos-check.tar.gz`）：`tests/release/macos_fixtures.sh` 在 Linux 上做，release 工作流
   也做一份，作为工作流工件 `macos-check`。里面有 Alpine x86-64 minirootfs、它的 rootfs pack（同

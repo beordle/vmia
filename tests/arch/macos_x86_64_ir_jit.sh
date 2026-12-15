@@ -1264,14 +1264,17 @@ EOF
 "$zig" cc -target x86_64-linux-musl -O2 -fPIE -static-pie \
     "$out/dlopen_order.c" -o "$out/root/dlopen_order.elf"
 
-python3 - "$vmia_arm64" "$vmia_rosetta" "$out/root" <<'PY'
-import subprocess, sys, time
+python3 - "$vmia_arm64" "$vmia_rosetta" "$out/root" "$out" <<'PY'
+import glob, os, re, subprocess, sys, time
 
-vmia_arm64, vmia_rosetta, root = sys.argv[1], sys.argv[2], sys.argv[3]
+vmia_arm64, vmia_rosetta, root, out_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+base_env = dict(os.environ)
+base_env["VMIA_HOME"] = os.path.join(out_dir, "vmia-home")
+base_env.pop("ELFRUN_CACHE_DIR", None)
 
-def run(label, cmd):
+def run(label, cmd, env=None):
     t0 = time.perf_counter()
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env or base_env)
     dt = (time.perf_counter() - t0) * 1000.0
     print(f"  {label:32s} | rc={p.returncode:2d} | {dt:7.1f} ms | {p.stdout.strip()}")
     if p.stderr.strip():
@@ -1281,6 +1284,15 @@ def run(label, cmd):
 rc_j, out_j, t_j = run("VMIA arm64 (--engine ir-jit)", [vmia_arm64, "run", "--engine", "ir-jit", "--root", root, "/bench.elf"])
 assert rc_j == 42, f"ir-jit rc={rc_j}"
 assert "X64_ON_MACOS_OK machine=x86_64 " in out_j, f"ir-jit bad out={out_j}"
+
+# Default `--engine auto` Rosetta-free automatic takeover on thin arm64 vmia (no `--engine` flag):
+rc_auto, out_auto, _ = run("VMIA arm64 (--engine auto)", [vmia_arm64, "run", "--root", root, "/bench.elf"])
+assert rc_auto == 42 and out_auto == out_j, f"auto fallback rc={rc_auto} out={out_auto!r}"
+
+# Explicit `--engine shadow` on thin arm64 vmia still exits 125 with a clear message:
+p_sh = subprocess.run([vmia_arm64, "run", "--engine", "shadow", "--root", root, "/bench.elf"],
+                      capture_output=True, text=True, env=base_env)
+assert p_sh.returncode == 125 and ("no x86_64 part" in p_sh.stderr or "install-rosetta" in p_sh.stderr), f"expected 125 on thin arm64 --engine shadow: rc={p_sh.returncode} err={p_sh.stderr!r}"
 
 rc_c, out_c, _ = run("VMIA arm64 closure (fork/thr/sig)", [vmia_arm64, "run", "--engine", "ir-jit", "--root", root, "/closure.elf"])
 assert rc_c == 0, f"ir-jit closure rc={rc_c}"
@@ -1293,28 +1305,52 @@ assert "REDTEAM_X64_OK df=1 nested_alt=1 xom_wx=1 vfork_err=1 nonleader_exec=1 r
 rc_v2, out_v2, _ = run("VMIA arm64 (--cpu x86-64-v2)", [vmia_arm64, "run", "--engine", "ir-jit", "--cpu", "x86-64-v2", "--root", root, "/redteam.elf", "--check-v2-sigill"])
 assert rc_v2 == 0 and "V2_SIGILL_OK" in out_v2, f"v2 sigill rc={rc_v2} out={out_v2!r}"
 
-import re
 t0_st = time.perf_counter()
 p_st = subprocess.run([vmia_arm64, "run", "--engine", "ir-jit", "--debug", "shadow-stats", "--root", root, "/storm.elf"],
-                      capture_output=True, text=True)
+                      capture_output=True, text=True, env=base_env)
 dt_st = (time.perf_counter() - t0_st) * 1000.0
-m_st = re.search(r"\[ir-jit-share\] enabled=(\d+) published=(\d+) hits=(\d+)", p_st.stderr)
+m_st = re.search(r"\[ir-jit-share\] enabled=(\d+) published=(\d+) hits=(\d+).*?loaded=(\d+)", p_st.stderr)
 assert p_st.returncode == 0 and "STORM_30X_OK" in p_st.stdout, f"storm rc={p_st.returncode} out={p_st.stdout!r} err={p_st.stderr!r}"
 assert m_st is not None, f"missing [ir-jit-share] stats in stderr: {p_st.stderr!r}"
-en_v, pub_v, hits_v = int(m_st.group(1)), int(m_st.group(2)), int(m_st.group(3))
-print(f"  {'VMIA arm64 30x dyn exec storm':32s} | rc={p_st.returncode:2d} | {dt_st:7.1f} ms | STORM_30X_OK (published={pub_v} shared_hits={hits_v})")
-assert en_v == 1 and pub_v > 50 and hits_v >= pub_v * 5, f"unexpected share stats: enabled={en_v} published={pub_v} hits={hits_v}"
+en_v, pub_v, hits_v, ld_v = int(m_st.group(1)), int(m_st.group(2)), int(m_st.group(3)), int(m_st.group(4))
+print(f"  {'VMIA arm64 30x dyn exec storm':32s} | rc={p_st.returncode:2d} | {dt_st:7.1f} ms | STORM_30X_OK (loaded={ld_v} published={pub_v} shared_hits={hits_v})")
+assert en_v == 1 and ld_v == 0 and pub_v > 50 and hits_v >= pub_v * 5, f"unexpected share stats: enabled={en_v} loaded={ld_v} published={pub_v} hits={hits_v}"
+
+# Warm run of /storm.elf in a brand-new OS process: must load 100% of compiled blocks from $VMIA_HOME/cache/ir-jit/*.ijc!
+t0_st2 = time.perf_counter()
+p_st2 = subprocess.run([vmia_arm64, "run", "--debug", "shadow-stats", "--root", root, "/storm.elf"],
+                       capture_output=True, text=True, env=base_env)
+dt_st2 = (time.perf_counter() - t0_st2) * 1000.0
+m_st2 = re.search(r"\[ir-jit-share\] enabled=(\d+) published=(\d+) hits=(\d+).*?loaded=(\d+)", p_st2.stderr)
+assert p_st2.returncode == 0 and "STORM_30X_OK" in p_st2.stdout and m_st2 is not None, f"warm storm failed: rc={p_st2.returncode} err={p_st2.stderr!r}"
+pub_w, hits_w, ld_w = int(m_st2.group(2)), int(m_st2.group(3)), int(m_st2.group(4))
+ijc_files = glob.glob(os.path.join(base_env["VMIA_HOME"], "cache", "ir-jit", "*.ijc"))
+print(f"  {'VMIA arm64 warm disk cache':32s} | rc={p_st2.returncode:2d} | {dt_st2:7.1f} ms | STORM_30X_OK (loaded={ld_w} new_compiled={pub_w - ld_w} files={len(ijc_files)})")
+assert ld_w == pub_v and pub_w == ld_w and len(ijc_files) >= 1, f"warm disk cache miss: cold_pub={pub_v} loaded={ld_w} warm_pub={pub_w} files={ijc_files}"
+
+# `--debug no-translation-cache` must bypass disk cache cleanly (`loaded=0`):
+p_nc = subprocess.run([vmia_arm64, "run", "--debug", "no-translation-cache", "--debug", "shadow-stats", "--root", root, "/storm.elf"],
+                      capture_output=True, text=True, env=base_env)
+m_nc = re.search(r"loaded=(\d+)", p_nc.stderr)
+assert p_nc.returncode == 0 and m_nc is not None and int(m_nc.group(1)) == 0, f"no-translation-cache did not bypass disk cache: {p_nc.stderr!r}"
 
 t0_dl = time.perf_counter()
 p_dl = subprocess.run([vmia_arm64, "run", "--engine", "ir-jit", "--debug", "shadow-stats", "--root", root, "/dlopen_order.elf"],
-                      capture_output=True, text=True)
+                      capture_output=True, text=True, env=base_env)
 dt_dl = (time.perf_counter() - t0_dl) * 1000.0
-m_dl = re.search(r"\[ir-jit-share\] enabled=(\d+) published=(\d+) hits=(\d+)", p_dl.stderr)
+m_dl = re.search(r"\[ir-jit-share\] enabled=(\d+) published=(\d+) hits=(\d+).*?loaded=(\d+)", p_dl.stderr)
 assert p_dl.returncode == 0 and "DLOPEN_ORDER_OK " in p_dl.stdout, f"dlopen_order rc={p_dl.returncode} out={p_dl.stdout!r} err={p_dl.stderr!r}"
 assert m_dl is not None, f"missing [ir-jit-share] stats in dlopen_order stderr: {p_dl.stderr!r}"
-dl_en, dl_pub, dl_hits = int(m_dl.group(1)), int(m_dl.group(2)), int(m_dl.group(3))
+dl_en, dl_pub, dl_hits, dl_ld = int(m_dl.group(1)), int(m_dl.group(2)), int(m_dl.group(3)), int(m_dl.group(4))
 print(f"  {'VMIA arm64 out-of-order dlopen':32s} | rc={p_dl.returncode:2d} | {dt_dl:7.1f} ms | {p_dl.stdout.strip()} (published={dl_pub} shared_hits={dl_hits})")
-assert dl_en == 1 and dl_hits >= dl_pub * 4, f"unexpected dlopen share stats: enabled={dl_en} published={dl_pub} hits={dl_hits}"
+assert dl_en == 1 and dl_ld == 0 and dl_hits >= dl_pub * 4, f"unexpected dlopen share stats: enabled={dl_en} loaded={dl_ld} published={dl_pub} hits={dl_hits}"
+
+# Warm run of /dlopen_order.elf across OS processes: dynamically dlopen'd libalpha.so + libbeta.so hit 100% from disk!
+p_dl2 = subprocess.run([vmia_arm64, "run", "--debug", "shadow-stats", "--root", root, "/dlopen_order.elf"],
+                       capture_output=True, text=True, env=base_env)
+m_dl2 = re.search(r"\[ir-jit-share\] enabled=(\d+) published=(\d+) hits=(\d+).*?loaded=(\d+)", p_dl2.stderr)
+assert p_dl2.returncode == 0 and p_dl2.stdout == p_dl.stdout and m_dl2 is not None, f"warm dlopen failed: {p_dl2.stderr!r}"
+assert int(m_dl2.group(4)) == dl_pub and int(m_dl2.group(2)) == dl_pub, f"warm dlopen .so cache miss: {p_dl2.stderr!r}"
 
 if vmia_rosetta:
     rc_r, out_r, t_r = run("VMIA Rosetta 2 (x86_64)", [vmia_rosetta, "run", "--root", root, "/bench.elf"])

@@ -48,6 +48,10 @@ const GuestAbi *cross_aarch64_guest_abi_4k(void) {
     return &g_aarch64_abi_4k;
 }
 
+const IrGuest *cross_aarch64_ir_guest(void) {
+    return &aarch64_ir_guest;
+}
+
 static void set_err(char *buf, size_t cap, const char *msg) {
     if (buf && cap) snprintf(buf, cap, "%s", msg);
 }

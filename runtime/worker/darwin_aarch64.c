@@ -170,6 +170,8 @@ int darwin_worker_main(const WorkerStart *start) {
     // The switches are set once, here, before any other thread runs; vmia checked them already.
     if (debug_options_set(start->debug.items, start->debug.count, instance_debug_options))
         return report("--debug: a switch this worker does not have");
+    if (ir_jit_x86_64)
+        cross_x86_64_darwin_take_cache_fds(WORKER_CACHE_READ_FD, WORKER_CACHE_WRITE_FD);
     linux_trace_set_mask(linux_trace_parse(start->trace));
     static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
     settings.mach = &darwin_guest_primitives;
