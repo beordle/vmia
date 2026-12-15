@@ -428,12 +428,9 @@ static int guest_lift(void *ctx, IrBlock *b, uint64_t pc) {
 
 static int host_ir_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes) {
 #if defined(__aarch64__) || defined(__arm64__)
-    size_t words = 0;
-    if (ir_a64_emit(block, (uint32_t *)out, cap_bytes / 4u, &words) != 0) return -1;
-    *out_bytes = words * 4u;
-    return 0;
+    return ir_a64_emit_jit(block, out, cap_bytes, out_bytes);
 #elif defined(__x86_64__)
-    return ir_x64_emit(block, out, cap_bytes, out_bytes);
+    return ir_x64_emit_jit(block, out, cap_bytes, out_bytes);
 #endif
 }
 
@@ -606,6 +603,7 @@ static int run_lockstep(const char *elf_path, uint64_t *out_blocks, char *out_ms
         free(ref_img.mem); free(jit_img.mem);
         return -3;
     }
+    ir_jit_enable_fast(&jit, NULL, NULL);
 
     int rc = 0;
     uint64_t steps = 0;
@@ -699,6 +697,7 @@ static int test_smc_and_fault(void) {
     IrJit jit;
     IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
     if (!arena || ir_jit_init(&jit, host_ir_emit, arena, 65536, &eops, 6) != 0) { free(img.mem); return -1; }
+    ir_jit_enable_fast(&jit, NULL, NULL);
 
     int rc = 0;
 #if defined(IRJIT_GUEST_AARCH64)
@@ -808,7 +807,12 @@ static int test_smc_and_fault(void) {
             IrInterp inp; ir_interp_init(&inp);
             ir_interp_run(&inp, &b, rst, &mem, &rex);
             uint64_t *vals = (uint64_t *)calloc((size_t)(b.nops ? b.nops : 1) * 2u, sizeof(uint64_t));
-            ((IrJitBlockFn)(uintptr_t)arena)(jst, &mem, &jex, vals);
+            IrJitFastCtx *dctx = (IrJitFastCtx *)calloc(1, sizeof(*dctx));
+            ir_jit_tlb_flush(dctx);
+            ir_jit_chain_flush(dctx);
+            dctx->exit = &jex;
+            ((IrJitBlockFn)(uintptr_t)arena)(jst, &mem, &jex, vals, dctx);
+            free(dctx);
             uint64_t jsel = 0, jeq = 9, jne = 9;
             memcpy(&jsel, jst + voff0 + 32u, 8);
             memcpy(&jeq, jst + voff0 + 40u, 8);
@@ -860,6 +864,7 @@ static int run_arena_flush_stress(const char *elf_path, const char *want_msg, ui
     IrJit jit;
     IrJitExecOps eops = {.begin_write = host_begin_write, .end_write = host_end_write};
     if (!arena || ir_jit_init(&jit, host_ir_emit, arena, 8192u, &eops, 6) != 0) { free(img.mem); return -2; }
+    ir_jit_enable_fast(&jit, NULL, NULL);
     int rc = 0;
     while (!img.exited) {
         IrExit ex; uint64_t ran = 0;
@@ -932,6 +937,8 @@ int main(int argc, char **argv) {
         uint8_t *fcode = alloc_exec(262144);
         if (!fcode) return 6;
         uint8_t rmem[4096], jmem[4096];
+        IrJitFastCtx *fctx = (IrJitFastCtx *)calloc(1, sizeof(*fctx));
+        if (!fctx) { munmap(fcode, 262144); return 6; }
         IrInterp finp; ir_interp_init(&finp);
         IrBlock fb; ir_block_init(&fb, &fguest);
         for (int iter = 0; iter < 500; ++iter) {
@@ -991,14 +998,19 @@ int main(int argc, char **argv) {
             host_end_write(fcode, erc == 0 ? emitted : 0, NULL);
             if (erc != 0) return 8;
             uint64_t *vals = (uint64_t *)calloc((size_t)fb.nops * 2u, sizeof(uint64_t));
-            ((IrJitBlockFn)(uintptr_t)fcode)(&jst, &jir, &jex, vals);
+            ir_jit_tlb_flush(fctx);
+            ir_jit_chain_flush(fctx);
+            fctx->exit = &jex;
+            ((IrJitBlockFn)(uintptr_t)fcode)(&jst, &jir, &jex, vals, fctx);
             free(vals);
             if (memcmp(&rst, &jst, sizeof(rst)) != 0 || memcmp(rmem, jmem, sizeof(rmem)) != 0 ||
                 rex.kind != jex.kind || rex.pc != jex.pc) {
                 fprintf(stderr, "%s: 500-block IR fuzzer diverged at iter %d\n", label, iter);
+                free(fctx);
                 return 9;
             }
         }
+        free(fctx);
         ir_block_destroy(&fb); ir_interp_destroy(&finp); munmap(fcode, 262144);
     }
 

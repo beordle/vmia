@@ -583,7 +583,8 @@ int main(int argc, char **argv) {
     uint8_t *jbuf = (uint8_t *)mmap(NULL, 4u * 1024u * 1024u, PROT_READ | PROT_WRITE | PROT_EXEC,
                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     IrJit jit;
-    if (ir_jit_init(&jit, ir_x64_emit, jbuf, 4u * 1024u * 1024u, NULL, 12) != 0) return 6;
+    if (ir_jit_init(&jit, ir_x64_emit_jit, jbuf, 4u * 1024u * 1024u, NULL, 12) != 0) return 6;
+    ir_jit_enable_fast(&jit, NULL, NULL);
     _Atomic uint64_t gen = 1;
     IrMemory mem = {.ctx = &img, .delta = (uintptr_t)img.mem, .limit = img.size, .read = rd, .write = wr};
     IrCacheHost host = {.ctx = &img, .guest = &aarch64_ir_guest, .read_code = rcode, .lift = lift_a64, .generation = &gen, .owner = 1};

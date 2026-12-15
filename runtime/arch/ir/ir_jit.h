@@ -14,12 +14,14 @@
 #include "ir.h"
 #include "ir_cache.h"
 #include "ir_interp.h"
+#include "ir_jit_fast.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
 // Unified entry signature shared by both IrA64Fn (emit_aarch64.h) and IrX64Fn (emit_x86_64.h).
-typedef void (*IrJitBlockFn)(void *state, const IrMemory *mem, IrExit *exit, uint64_t *values);
+// 4-argument emitters simply ignore the 5th register argument `fast`.
+typedef void (*IrJitBlockFn)(void *state, const IrMemory *mem, IrExit *exit, uint64_t *values, IrJitFastCtx *fast);
 
 // Unified emitter callback: compiles `block` into `out[0..cap_bytes)` and writes emitted byte
 // count to `*out_bytes`. Returns 0 on success, -1 on unsupported op / overflow / error.
@@ -60,6 +62,12 @@ typedef struct IrJit {
 
     IrInterp interp;
     IrJitStats stats;
+
+    IrJitFastCtx fast;
+    uint64_t fast_gen;
+    uint64_t fast_owner;
+    const void *fast_mem_ctx;
+    int fast_enabled;
 } IrJit;
 
 // Initializes a cross-arch IR JIT instance over a caller-owned executable buffer `code_buf`
@@ -67,6 +75,11 @@ typedef struct IrJit {
 // Returns 0 on success, -1 on invalid arguments or OOM.
 int ir_jit_init(IrJit *jit, IrJitEmitFn emit, uint8_t *code_buf, size_t code_cap,
                 const IrJitExecOps *exec_ops, unsigned slot_bits);
+
+// Enables the 5-argument fast path (`ir_a64_emit_jit` / `ir_x64_emit_jit`):
+// inline 256-entry 4 KiB page TLB + 1024-entry RX-only direct block chaining.
+// `page_host` may be NULL when `IrMemory` already uses `paged` or `limit > 0`.
+void ir_jit_enable_fast(IrJit *jit, void *page_ctx, IrJitPageHostFn page_host);
 
 void ir_jit_destroy(IrJit *jit);
 

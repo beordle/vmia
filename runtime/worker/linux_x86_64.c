@@ -3135,7 +3135,7 @@ int instance_run(const RunSpec *spec) {
                 if (arena == MAP_FAILED) fail("cannot allocate cross-arch IR JIT arena");
                 char cross_err[256] = {0};
                 int status = cross_aarch64_elf_run_task(&self->main_thread.task, &self->space.memory, program.entry,
-                                                        program.sp, NULL, ir_x64_emit, arena, arena_cap, cross_err,
+                                                        program.sp, NULL, ir_x64_emit_jit, arena, arena_cap, cross_err,
                                                         sizeof(cross_err));
                 munmap(arena, arena_cap);
                 linux_program_release(prepared);

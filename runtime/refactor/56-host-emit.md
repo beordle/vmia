@@ -47,14 +47,26 @@ VMIA 在原生宿主（macOS Apple Silicon、Linux x86-64/ARM64、Windows x64/AR
 - `runtime/engine/wasm_jit/instrument.{h,c}`：纯 C 零 AST 流式插桩器，与 `runtime/embed/js/wasm_stream_instrument.mjs` 1:1 逐字节等价（支持 `vmia.meta` 零毫秒旁路、未染色函数零解码透传、`-O2` 跨调用操作数栈 spill、`br`/`br_if`/`br_table` 深度修正及动态 `vmia.__async_base` 注入）。
 - `runtime/engine/wasm_jit/snapshot.{h,c}`：平台无关 `VMIAWASM` v1 快照编解码与严格边界校验（与 `vmia.mjs` 字节兼容），支持 `wasm_jit_snapshot_apply_mem` 直接恢复非零 64 KiB 线性内存页。
 
-## 7. 验证与后续方向
+## 7. 路径 B 已实现内容（跨架构原生 IR JIT：`ir_jit` + 三大基本功 + B2/B4 双向接入）
+
+- `runtime/arch/ir/ir_jit.{h,c}` 与 `runtime/arch/ir/ir_jit_fast.h`：
+  - 统一跨架构块级 JIT 缓存（2-way set-associative，自动 Arena 满冲刷、`map_gen` + 代码字节比对 SMC 自修改代码失效、未支持块透明回退 `ir_interp`）。
+  - **三大对称 JIT 基本功**（在 `emit_aarch64.c` 的 `ir_a64_emit_jit` 与 `emit_x86_64.c` 的 `ir_x64_emit_jit` 中双端对称落地）：
+    1. **块内线性扫描 SSA 寄存器分配**：`IR_CONST` 零内存开销按需重物化、活跃区间无 C 调用的值优先分配 caller-saved 寄存器池、跨 C 调用的值分配 callee-saved 寄存器池、`IR_V128` `IR_GET`/`IR_PUT` 与 `IR_TERM_*`/`IR_EXIT_IF` 全内联发射（消除每块末尾 C 终结符回调）。
+    2. **256 项 4 KiB 页内联软件 TLB**（`IrJitFastCtx.tlb`）：读写分离 tag/delta 直接寻址；跨页、权限检查与 CoW 分裂统一走慢路径并在 `paged` / `*cow_split` 或 `map_gen` 变更时自动冲刷，与 `core/mm` 完全同步。
+    3. **1024 项 `RX & !W` 直接块链接（Direct Block Chaining）**（`IrJitFastCtx.chain`）：双后端统一将外层序言填充至固定偏移 `IR_JIT_BODY_OFFSET = 64` 字节；仅对只读可执行（`!writable`）且受 `map_gen` 保护的代码块发布内层入口 `fn + 64`，命中时在预算窗口内直接 `BR`/`JMP` 到下一块内层主体，完全跳过外层栈帧序言/尾声与 C 调度循环。
+- **B2（Linux x86-64 直跑 AArch64 ELF）**：`runtime/worker/cross_aarch64_elf.{h,c}` + `worker/linux_x86_64.c`，自动识别 `EM_AARCH64` ELF 并接入 `aarch64/lift.c -> ir_jit -> ir_x64_emit_jit` 与 `linux_aarch64_syscall`。
+- **B4（macOS Apple Silicon 免 Rosetta 2 直跑 x86-64 ELF）**：`runtime/worker/cross_x86_64_elf.{h,c}` + `worker/darwin_aarch64.c` + `host/darwin/launch.c` + `cli/command.c`，通过 `vmia run --engine ir-jit` 在 16 KiB Apple Silicon 宿主上启用 4 KiB 子页地址空间（`darwin_space_init_subpages`）与 `MAP_JIT` W^X 执行 `x86_64/lift.c -> ir_jit -> ir_a64_emit_jit`，可与同机 Rosetta 2（`vmia` `x86_64` 切片）同台对比。
+
+## 8. 验证与后续方向
 
 - **已验证**：
-  - M1/M2/M3（AArch64）：`test_aarch64_asm.c`、`test_ir_emit_aarch64.c`、`test_wasm_jit_aarch64.c` 在 Apple Silicon `MAP_JIT` 与严格 ASan+UBSan 下全部通过，且实机跑通 387 KB 上游 Zstandard 解压。
-  - M4（x86-64）：`tests/arch/x86_64/test_host_emit_x86_64.c` 在本机 x86-64（macOS Rosetta `arch -x86_64`）实机执行并通过 `zig cc -target x86_64-linux-gnu -Werror` 编译校验。
-  - A1（跨端互操作）：`tests/arch/wasm_jit_a1_interop.sh` 实测 JS vs C 流式插桩器 3,246 字节 100% 逐字节一致，并跑通 **Node V8 → AArch64 JIT → x86-64 JIT → Node V8** 四棒三引擎 `VMIAWASM` v1 热迁移接力（输出摘要逐位一致）。
+  - M1/M2/M3（AArch64）与 M4（x86-64）：`test_aarch64_asm.c`、`test_ir_emit_aarch64.c`、`test_wasm_jit_aarch64.c`、`test_host_emit_x86_64.c` 在严格 ASan/UBSan 下全部通过。
+  - A1/A2（原生 WASM）：`tests/arch/wasm_jit_a1_interop.sh` 与 `\0asm` Linux WASI/syscall 接入验证通过。
+  - 路径 B（双向跨架构 ELF JIT）：
+    - `tests/arch/ir_jit_cross_arch.sh`：x86-64→AArch64 与 AArch64→x86-64 双向 `-O0`/`-O2` 共 **136,159** 个基本块逐块 Lockstep 全寄存器对比 `ir_interp_exec` 100% 吻合（`fallback=0`），外加 500 块随机 IR 差分模糊、SMC 失效重编译、精确异常 PC 与 8 KiB 微型 Arena 冲刷测试全部通过。
+    - `tests/arch/cross_aarch64_elf_smoke.sh`：x86-64 IR JIT 运行完整静态 musl AArch64 ELF（Zstd 7040B 解压 + SHA-256 + 全套 `libm` + 6 组 NEON 向量循环 + `<arm_neon.h>` + POSIX regex + `setjmp` + C11 原子操作，1,499 JIT 块，`fallback=0`）通过。
+    - `tests/arch/macos_x86_64_ir_jit.sh`：Apple Silicon 实机免 Rosetta 2 运行静态 musl x86-64 Linux ELF 与 Rosetta 2 输出逐字一致，端到端热态耗时从基线 `2605.7 ms`（`6.11x`）降至 `379.4 ms`（**`1.59x`**，冷启动 `0.47x`）。
 - **后续方向**：
-  - A2：把 `engine/wasm_jit/` 经零拷贝 `MemorySpace` 接入 `core/` 完整 Linux syscall 与 `vmia run` `\0asm` 识别；
-  - A3：把 `VMIAWASM` 接入 `vmia snapshot` / `vmia restore` 控制面完成浏览器 ↔ 桌面全平台命令级热迁移；
-  - 路径 B：把 `ir/emit_*` 接入 `engine/ir_jit/` 块缓存循环以直接运行跨架构 ELF；
-  - 按需为 `wasm_jit` 补栈顶寄存器缓存、Win64 ABI 入口包装与 libFuzzer harness。
+  - 将高频 FP/SIMD（SSE2 / AdvSIMD）从 C helper 下沉为宿主原生 SIMD 指令发射以进一步压缩浮点密集型负载差距；
+  - 在跨架构 runner 中补齐多进程/多线程（`clone`/`fork`/`execve`）与信号投递衔接。

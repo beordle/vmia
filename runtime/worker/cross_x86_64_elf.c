@@ -34,6 +34,15 @@ static int guest_ir_write(void *ctx, uint64_t addr, const void *in, size_t size)
     return guest_copy_out(mem, addr, in, size) == 0 ? 0 : IR_FAULT_ACCERR;
 }
 
+static void *guest_page_host(void *ctx, uint64_t page_addr, int write, int *cow_split) {
+    const GuestMemory *mem = (const GuestMemory *)ctx;
+    unsigned req = write ? (GUEST_READ | GUEST_WRITE) : GUEST_READ;
+    if (write && mem->paged && cow_split) *cow_split = 1;
+    if (guest_memory_ready(mem, page_addr, 4096u) != 0) return NULL;
+    if (guest_memory_piece_prefix(mem, (GuestAddress){page_addr}, 4096u, req) < 4096u) return NULL;
+    return guest_memory_data(mem, page_addr);
+}
+
 static size_t guest_read_code(void *ctx, uint64_t pc, unsigned char *out, size_t max) {
     const GuestMemory *mem = (const GuestMemory *)ctx;
     size_t avail = guest_memory_prefix(mem, (GuestAddress){pc}, max, GUEST_READ | GUEST_EXEC);
@@ -108,6 +117,7 @@ int cross_x86_64_elf_run_task(KernelTask *task, GuestMemory *memory, uint64_t en
         set_err(err_buf, err_cap, "cross-x86_64: cannot initialize IR JIT");
         return 125;
     }
+    ir_jit_enable_fast(&jit, memory, guest_page_host);
 
     _Atomic uint64_t map_gen = 1;
     IrMemory ir_mem = {

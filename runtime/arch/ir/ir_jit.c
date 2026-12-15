@@ -32,7 +32,17 @@ static inline uint32_t pc_bucket(uint64_t pc, uint32_t set_mask) {
     return (uint32_t)((h >> 32) & set_mask) << 1;
 }
 
-static void slot_clear_code(IrJitSlot *s) {
+static void slot_unlink_chain(IrJit *jit, const IrJitSlot *s) {
+    if (!jit || s->valid != IR_JIT_SLOT_COMPILED) return;
+    uint32_t cidx = ir_jit_chain_index(s->pc);
+    if (jit->fast.chain[cidx].pc == s->pc) {
+        jit->fast.chain[cidx].pc = ~UINT64_C(0);
+        jit->fast.chain[cidx].body = 0;
+    }
+}
+
+static void slot_clear_code(IrJit *jit, IrJitSlot *s) {
+    slot_unlink_chain(jit, s);
     s->valid = IR_JIT_SLOT_EMPTY;
     s->fn = NULL;
     s->code_bytes = 0;
@@ -44,8 +54,8 @@ static void slot_clear_code(IrJitSlot *s) {
     s->orig_len = 0;
 }
 
-static void slot_destroy(IrJitSlot *s) {
-    slot_clear_code(s);
+static void slot_destroy(IrJit *jit, IrJitSlot *s) {
+    slot_clear_code(jit, s);
     ir_interp_code_destroy(&s->interp);
     ir_block_destroy(&s->block);
 }
@@ -73,13 +83,24 @@ int ir_jit_init(IrJit *jit, IrJitEmitFn emit, uint8_t *code_buf, size_t code_cap
     jit->slot_count = count;
     jit->slot_mask = (count >> 1) - 1u; // number of 2-way sets minus 1
     ir_interp_init(&jit->interp);
+    ir_jit_tlb_flush(&jit->fast);
+    ir_jit_chain_flush(&jit->fast);
     return 0;
+}
+
+void ir_jit_enable_fast(IrJit *jit, void *page_ctx, IrJitPageHostFn page_host) {
+    if (!jit) return;
+    jit->fast.page_ctx = page_ctx;
+    jit->fast.page_host = page_host;
+    jit->fast_enabled = 1;
+    ir_jit_tlb_flush(&jit->fast);
+    ir_jit_chain_flush(&jit->fast);
 }
 
 void ir_jit_destroy(IrJit *jit) {
     if (!jit) return;
     if (jit->slots) {
-        for (uint32_t i = 0; i < jit->slot_count; ++i) slot_destroy(&jit->slots[i]);
+        for (uint32_t i = 0; i < jit->slot_count; ++i) slot_destroy(jit, &jit->slots[i]);
         free(jit->slots);
     }
     free(jit->values);
@@ -90,10 +111,12 @@ void ir_jit_destroy(IrJit *jit) {
 void ir_jit_flush(IrJit *jit) {
     if (!jit || !jit->slots) return;
     for (uint32_t i = 0; i < jit->slot_count; ++i) {
-        slot_clear_code(&jit->slots[i]);
+        slot_clear_code(jit, &jit->slots[i]);
     }
     jit->code_used = 0;
     ir_interp_invalidate(&jit->interp);
+    ir_jit_tlb_flush(&jit->fast);
+    ir_jit_chain_flush(&jit->fast);
 }
 
 static int ensure_values(IrJit *jit, uint32_t nops) {
@@ -202,13 +225,18 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
     } else {
         s->block.guest = host->guest;
     }
+    slot_unlink_chain(jit, s);
     ir_block_reset(&s->block, pc);
     if (host->lift(host->ctx, &s->block, pc) != 0 || s->block.oom) {
-        slot_clear_code(s);
+        slot_clear_code(jit, s);
         return -1;
     }
     if (snapshot_guest_code(host, s) != 0) {
-        slot_clear_code(s);
+        slot_clear_code(jit, s);
+        return -1;
+    }
+    if (ensure_values(jit, s->block.nops) != 0) {
+        slot_clear_code(jit, s);
         return -1;
     }
     s->pc = pc;
@@ -224,9 +252,10 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
                 // Flush only compiled JIT pointers (preserve s's lifted block & orig_code).
                 for (uint32_t i = 0; i < jit->slot_count; ++i) {
                     if (&jit->slots[i] != s && jit->slots[i].valid == IR_JIT_SLOT_COMPILED) {
-                        slot_clear_code(&jit->slots[i]);
+                        slot_clear_code(jit, &jit->slots[i]);
                     }
                 }
+                ir_jit_chain_flush(&jit->fast);
                 jit->code_used = 0;
                 jit->stats.arena_flushes++;
                 continue;
@@ -252,9 +281,10 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
         if (attempt == 0 && jit->code_used > 0 && rem < jit->code_cap / 2u) {
             for (uint32_t i = 0; i < jit->slot_count; ++i) {
                 if (&jit->slots[i] != s && jit->slots[i].valid == IR_JIT_SLOT_COMPILED) {
-                    slot_clear_code(&jit->slots[i]);
+                    slot_clear_code(jit, &jit->slots[i]);
                 }
             }
+            ir_jit_chain_flush(&jit->fast);
             jit->code_used = 0;
             jit->stats.arena_flushes++;
             continue;
@@ -264,7 +294,7 @@ static int compile_slot(IrJit *jit, const IrCacheHost *host, IrJitSlot *s, uint6
 
     // Transparent fallback to ir_interp_exec() for any block the native emitter cannot lower yet.
     if (ir_interp_prepare(&s->interp, &s->block) != 0) {
-        slot_clear_code(s);
+        slot_clear_code(jit, s);
         return -1;
     }
     s->fn = NULL;
@@ -314,11 +344,35 @@ static IrJitSlot *lookup_or_compile(IrJit *jit, const IrCacheHost *host, uint64_
     return victim;
 }
 
+static void sync_fast_ctx(IrJit *jit, const IrCacheHost *host, const IrMemory *mem) {
+    if (!jit->fast_enabled) return;
+    uint64_t cur_gen = host->generation ? atomic_load_explicit(host->generation, memory_order_acquire) : 0;
+    if (!host->generation || cur_gen != jit->fast_gen || host->owner != jit->fast_owner ||
+        mem->ctx != jit->fast_mem_ctx) {
+        ir_jit_tlb_flush(&jit->fast);
+        ir_jit_chain_flush(&jit->fast);
+        jit->fast_gen = cur_gen;
+        jit->fast_owner = host->owner;
+        jit->fast_mem_ctx = mem->ctx;
+    }
+}
+
+static void maybe_publish_chain(IrJit *jit, const IrCacheHost *host, const IrJitSlot *s) {
+    if (jit->fast_enabled && host->generation != NULL && s->valid == IR_JIT_SLOT_COMPILED &&
+        !s->writable && s->orig_len > 0 && s->code_bytes > IR_JIT_BODY_OFFSET) {
+        uint32_t cidx = ir_jit_chain_index(s->pc);
+        jit->fast.chain[cidx].pc = s->pc;
+        jit->fast.chain[cidx].body = (uintptr_t)s->fn + IR_JIT_BODY_OFFSET;
+    }
+}
+
 int ir_jit_step(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory *mem, IrExit *exit) {
     if (!jit || !jit->slots || !jit->emit || !host || !host->guest || !host->lift || !host->read_code || !state ||
         !mem || !exit) {
         return -1;
     }
+
+    sync_fast_ctx(jit, host, mem);
 
     uint64_t pc = 0;
     memcpy(&pc, (const uint8_t *)state + host->guest->pc_offset, sizeof(pc));
@@ -328,8 +382,10 @@ int ir_jit_step(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory
 
     if (s->valid == IR_JIT_SLOT_COMPILED) {
         if (ensure_values(jit, s->block.nops) != 0) return -1;
-        memset(exit, 0, sizeof(*exit));
-        s->fn(state, mem, exit, jit->values);
+        exit->kind = 0;
+        jit->fast.budget = 0;
+        jit->fast.exit = exit;
+        s->fn(state, mem, exit, jit->values, &jit->fast);
         jit->stats.jit_executed++;
         return 0;
     }
@@ -343,15 +399,51 @@ int ir_jit_step(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory
 
 int ir_jit_run(IrJit *jit, const IrCacheHost *host, void *state, const IrMemory *mem,
                uint64_t max_blocks, uint64_t *blocks_ran, IrExit *exit) {
-    if (!jit || !jit->slots || !jit->emit || !host || !state || !mem || !exit) return -1;
+    if (!jit || !jit->slots || !jit->emit || !host || !host->guest || !host->lift || !host->read_code ||
+        !state || !mem || !exit) return -1;
+
+    sync_fast_ctx(jit, host, mem);
+
     uint64_t ran = 0;
     memset(exit, 0, sizeof(*exit));
+    const size_t pc_off = host->guest->pc_offset;
+
     while (max_blocks == 0 || ran < max_blocks) {
-        if (ir_jit_step(jit, host, state, mem, exit) != 0) {
+        uint64_t pc = 0;
+        memcpy(&pc, (const uint8_t *)state + pc_off, sizeof(pc));
+
+        IrJitSlot *s = lookup_or_compile(jit, host, pc);
+        if (!s) {
             if (blocks_ran) *blocks_ran = ran;
             return -1;
         }
-        ran++;
+
+        if (s->valid == IR_JIT_SLOT_COMPILED) {
+            maybe_publish_chain(jit, host, s);
+            uint64_t allow = 0;
+            if (jit->fast_enabled && host->generation != NULL) {
+                allow = (max_blocks == 0) ? 4095u : (max_blocks - ran - 1u);
+                if (allow > 4095u) allow = 4095u;
+            }
+            exit->kind = 0;
+            jit->fast.budget = allow;
+            jit->fast.exit = exit;
+            s->fn(state, mem, exit, jit->values, &jit->fast);
+            uint64_t executed = 1u + (allow - jit->fast.budget);
+            jit->stats.jit_executed += executed;
+            ran += executed;
+        } else if (s->valid == IR_JIT_SLOT_INTERP) {
+            if (ir_interp_exec(&jit->interp, &s->interp, state, mem, exit) != 0) {
+                if (blocks_ran) *blocks_ran = ran;
+                return -1;
+            }
+            jit->stats.interp_executed++;
+            ran++;
+        } else {
+            if (blocks_ran) *blocks_ran = ran;
+            return -1;
+        }
+
         if (exit->kind != IR_EXIT_JUMP) break;
     }
     if (blocks_ran) *blocks_ran = ran;

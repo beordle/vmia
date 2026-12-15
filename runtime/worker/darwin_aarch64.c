@@ -61,13 +61,6 @@ static void darwin_ir_jit_end_write(void *ptr, size_t used, void *ctx) {
     sys_icache_invalidate(ptr, used);
 }
 
-static int darwin_ir_a64_emit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes) {
-    size_t ninsns = 0;
-    if (ir_a64_emit(block, (uint32_t *)(void *)out, cap_bytes / 4u, &ninsns) != 0) return -1;
-    *out_bytes = ninsns * 4u;
-    return 0;
-}
-
 static DarwinGuestThread main_thread;
 
 static struct {
@@ -321,7 +314,7 @@ int darwin_worker_main(const WorkerStart *start) {
         };
         char err[256] = "";
         int rc = cross_x86_64_elf_run_task(&main_thread.task, &execution.space.memory,
-                                           entry.value, sp.value, &exec_ops, darwin_ir_a64_emit,
+                                           entry.value, sp.value, &exec_ops, ir_a64_emit_jit,
                                            jit_arena, jit_cap, err, sizeof(err));
         munmap(jit_arena, jit_cap);
         if (err[0]) return report(err);

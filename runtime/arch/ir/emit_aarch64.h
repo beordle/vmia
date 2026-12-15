@@ -28,4 +28,9 @@ typedef void (*IrA64Fn)(void *state, const IrMemory *mem, IrExit *exit, uint64_t
 // so `block` must stay alive while the compiled code is executed.
 int ir_a64_emit(const IrBlock *block, uint32_t *out, size_t cap_words, size_t *out_words);
 
+// Fast 5-argument IrJit backend entry (compatible with IrJitEmitFn: bytes in/out):
+// activates the inline 256-entry 4 KiB page TLB and 1024-entry direct block-chaining jump table
+// via the 5th argument `IrJitFastCtx *fast` (with inner chaining entry at offset IR_JIT_BODY_OFFSET).
+int ir_a64_emit_jit(const IrBlock *block, uint8_t *out, size_t cap_bytes, size_t *out_bytes);
+
 #endif
