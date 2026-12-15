@@ -124,6 +124,22 @@ int native_wasm_run_task(KernelTask *task, const uint8_t *raw_wasm, size_t raw_l
         goto cleanup;
     }
 
+    // Reject unsupported imports (e.g. WASI) up front with a clear diagnostic instead of
+    // silently returning -ENOSYS mid-execution.
+    for (uint32_t i = 0; i < mod.import_count; ++i) {
+        const WasmImport *imp = &mod.imports[i];
+        int ok = 0;
+        if (imp->kind == 0 && strcmp(imp->module, "vmia") == 0 && strcmp(imp->name, "syscall") == 0) ok = 1;
+        if (imp->kind == 3 && strcmp(imp->module, "vmia") == 0 && strcmp(imp->name, "__async_base") == 0) ok = 1;
+        if (!ok) {
+            if (err_buf && err_cap) {
+                snprintf(err_buf, err_cap, "native wasm: unsupported import %s.%s (only vmia.syscall is supported)",
+                         imp->module, imp->name);
+            }
+            goto cleanup;
+        }
+    }
+
     // Allocate executable JIT buffer (auto-grow up to 64 MiB if a large module overflows).
     jit_cap = ires.len * 16u;
     if (jit_cap < 262144u) jit_cap = 262144u;
