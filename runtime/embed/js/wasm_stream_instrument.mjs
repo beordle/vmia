@@ -667,12 +667,14 @@ function rewriteFunctionBody(
       }
       out.push(0x0b);
       ctrlStack.pop();
-      if (top.spillAssign && top.spillAssign.length > 0) {
+      if ((top.spillAssign && top.spillAssign.length > 0) || top.resultType) {
         if (top.resultType) emitLocalSet(out, retHolder(top.resultType));
         openGuard();
-        for (let k = 0; k < top.spillAssign.length; ++k) {
-          emitLocalGet(out, top.spillAssign[k]);
-          emitSpillUsed[savedLocalTypes[top.spillAssign[k]]]--;
+        if (top.spillAssign) {
+          for (let k = 0; k < top.spillAssign.length; ++k) {
+            emitLocalGet(out, top.spillAssign[k]);
+            emitSpillUsed[savedLocalTypes[top.spillAssign[k]]]--;
+          }
         }
         if (top.resultType) emitLocalGet(out, retHolder(top.resultType));
       }

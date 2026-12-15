@@ -1153,7 +1153,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             }
             buf_push(out, 0x0b);
             --ctrl_len;
-            if (top.spill_count > 0) {
+            if (top.spill_count > 0 || top.result_type != 0) {
                 if (top.result_type) emit_local_set(out, ret_locals[val_type_slot(top.result_type)]);
                 emit_open_guard(out, ctrl, ctrl_len, &top_guard_open, site_local);
                 for (uint32_t k = 0; k < top.spill_count; ++k) {

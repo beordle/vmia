@@ -607,19 +607,43 @@ EOF
         const r = exports._start();
         if (r !== 330) throw new Error(`B: expected 330, got ${r}`);
       }
-    ' "$out/nv_a.wasm" "$out/nv_a.js.wasm" "$out/nv_b.wasm" "$out/nv_b.js.wasm"
-    if [ "$run_a64" = 1 ]; then
-        "$out/relay_a64" --instrument "$out/nv_a.wasm" "$out/nv_a.c.wasm"
-        "$out/relay_a64" --instrument "$out/nv_b.wasm" "$out/nv_b.c.wasm"
-    else
-        # shellcheck disable=SC2086
-        $x64_runner "$out/relay_x64" --instrument "$out/nv_a.wasm" "$out/nv_a.c.wasm"
-        # shellcheck disable=SC2086
-        $x64_runner "$out/relay_x64" --instrument "$out/nv_b.wasm" "$out/nv_b.c.wasm"
-    fi
-    cmp "$out/nv_a.js.wasm" "$out/nv_a.c.wasm"
-    cmp "$out/nv_b.js.wasm" "$out/nv_b.c.wasm"
-    printf '  Nested non-void if/block spill & outside-guard spill parity: ok\n'
+      // Case C: (if (result i32) (1) (then (syscall(1)->10)) (else 50)) + syscall(2)->20 -> 30 (pause at site 1 & site 2!)
+      const bodyC = [0, 0x41,1, 0x04,0x7f, 0x42,1,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10,0, 0xa7, 0x05, 0x41,50, 0x0b, 0x42,2,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10,0, 0xa7, 0x6a, 0x0b];
+      const rawC = new Uint8Array([...hdr, ...sec(10, [1, ...uleb(bodyC.length), ...bodyC])]);
+      fs.writeFileSync(process.argv[5], rawC);
+      const instC = instrumentNativeWasm(rawC);
+      fs.writeFileSync(process.argv[6], instC.bytes);
+      for (const pauseSite of [1n, 2n]) {
+        const mod = new WebAssembly.Module(instC.bytes);
+        const ag = new WebAssembly.Global({value:"i32", mutable:true}, 0);
+        let mem, paused = false;
+        const {exports} = new WebAssembly.Instance(mod, {vmia:{__async_base:ag, syscall(nr){
+          const val = nr === 1n ? 10n : 20n;
+          if (nr === pauseSite) {
+            const dv = new DataView(mem.buffer);
+            dv.setInt32(0, 1, true); dv.setInt32(4, 16, true); dv.setBigInt64(8, val, true);
+            paused = true; return 0n;
+          }
+          return val;
+        }}});
+        mem = exports.memory;
+        exports._start();
+        if (!paused) throw new Error(`C(${pauseSite}): expected pause`);
+        new DataView(mem.buffer).setInt32(0, 2, true);
+        const r = exports._start();
+        if (r !== 30) throw new Error(`C(${pauseSite}): expected 30, got ${r}`);
+      }
+    ' "$out/nv_a.wasm" "$out/nv_a.js.wasm" "$out/nv_b.wasm" "$out/nv_b.js.wasm" "$out/nv_c.wasm" "$out/nv_c.js.wasm"
+    for tag in nv_a nv_b nv_c; do
+        if [ "$run_a64" = 1 ]; then
+            "$out/relay_a64" --instrument "$out/$tag.wasm" "$out/$tag.c.wasm"
+        else
+            # shellcheck disable=SC2086
+            $x64_runner "$out/relay_x64" --instrument "$out/$tag.wasm" "$out/$tag.c.wasm"
+        fi
+        cmp "$out/$tag.js.wasm" "$out/$tag.c.wasm"
+    done
+    printf '  Nested non-void if/block spill & post-if call spill parity: ok\n'
 
     # 4. vmia.meta (flags=0 fast bypass, flags=3 bitset) + imported/defined/exported global shift parity
     VMIA_REPO="$repo" "$node" -e '
