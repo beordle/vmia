@@ -332,6 +332,13 @@ function rewriteFunctionBody(
     if (bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) return [bt];
     return types[bt]?.results ?? [];
   };
+  const blockSingleResult = bt => {
+    if (bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) return bt;
+    if (bt >= 0 && bt < types.length && types[bt].params.length === 0 && types[bt].results.length === 1) {
+      return types[bt].results[0];
+    }
+    return 0;
+  };
 
   const activeSpill = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
   let maxSpillI32 = 0, maxSpillI64 = 0, maxSpillF32 = 0, maxSpillF64 = 0;
@@ -607,7 +614,7 @@ function rewriteFunctionBody(
       emitSiteInSet(blockSites.get(i));
       out.push(0x0b);
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      const rt = (ins.blockType === 0x7f || ins.blockType === 0x7e || ins.blockType === 0x7d || ins.blockType === 0x7c) ? ins.blockType : 0;
+      const rt = blockSingleResult(ins.blockType);
       ctrlStack.push({op: 0x04, resultType: rt, hasSites: true, guardOpen: false, spillAssign: bsp});
       continue;
     }
@@ -617,7 +624,7 @@ function rewriteFunctionBody(
       const bsp = spillBlockEntry(ins.spillTypes, wasOpen);
       closeGuard();
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      const rt = (ins.blockType === 0x7f || ins.blockType === 0x7e || ins.blockType === 0x7d || ins.blockType === 0x7c) ? ins.blockType : 0;
+      const rt = blockSingleResult(ins.blockType);
       ctrlStack.push({op: ins.op, resultType: rt, hasSites: true, guardOpen: false, spillAssign: bsp});
       continue;
     }

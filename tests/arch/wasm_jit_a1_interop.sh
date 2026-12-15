@@ -620,6 +620,55 @@ EOF
     cmp "$out/nv_a.js.wasm" "$out/nv_a.c.wasm"
     cmp "$out/nv_b.js.wasm" "$out/nv_b.c.wasm"
     printf '  Nested non-void if/block spill & outside-guard spill parity: ok\n'
+
+    # 4. vmia.meta (flags=0 fast bypass, flags=3 bitset) + imported/defined/exported global shift parity
+    VMIA_REPO="$repo" "$node" -e '
+      import fs from "node:fs";
+      import {pathToFileURL} from "node:url";
+      const {instrumentNativeWasm} = await import(pathToFileURL(`${process.env.VMIA_REPO}/runtime/embed/js/wasm_stream_instrument.mjs`).href);
+      const uleb = n => { const a=[]; do { let b=n&127; n>>>=7; if(n)b|=128; a.push(b); } while(n); return a; };
+      const sec = (id, b) => [id, ...uleb(b.length), ...b];
+      const str = s => [...uleb(s.length), ...s.split("").map(c => c.charCodeAt(0))];
+      const body = [0, 0x23, 0, 0x23, 1, 0x6a, 0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0,0x42,0, 0x10, 0, 0xa7, 0x6a, 0x24, 1, 0x23, 1, 0x0b];
+      const base = [
+        0,0x61,0x73,0x6d,1,0,0,0,
+        ...sec(1, [2, 0x60, 7, 0x7e,0x7e,0x7e,0x7e,0x7e,0x7e,0x7e, 1, 0x7e, 0x60, 0, 1, 0x7f]),
+        ...sec(2, [2, ...str("vmia"), ...str("syscall"), 0, 0, ...str("env"), ...str("ext_g"), 3, 0x7f, 0]),
+        ...sec(3, [1, 1]), ...sec(5, [1, 0, 1]), ...sec(6, [1, 0x7f, 1, 0x41, 50, 0x0b]),
+        ...sec(7, [3, ...str("_start"), 0, 1, ...str("g_def"), 3, 1, ...str("g_imp"), 3, 0]),
+        ...sec(10, [1, ...uleb(body.length), ...body]),
+      ];
+      const m3 = new Uint8Array(base);
+      fs.writeFileSync(process.argv[1], m3);
+      const r3 = instrumentNativeWasm(m3);
+      fs.writeFileSync(process.argv[2], r3.bytes);
+      const ag = new WebAssembly.Global({value:"i32", mutable:true}, 0);
+      const extG = new WebAssembly.Global({value:"i32", mutable:false}, 10);
+      const {exports} = new WebAssembly.Instance(new WebAssembly.Module(r3.bytes), {vmia:{__async_base:ag, syscall:()=>5n}, env:{ext_g:extG}});
+      if (exports._start() !== 65 || exports.g_def.value !== 65 || exports.g_imp.value !== 10) throw new Error("global shift mismatch");
+
+      const m0 = new Uint8Array([...base, ...sec(0, [...str("vmia.meta"), 0x56,0x4d,0x49,0x41, 0,0,0,0, 0,0,0,0])]);
+      fs.writeFileSync(process.argv[3], m0);
+      const r0 = instrumentNativeWasm(m0);
+      if (!r0.stats.fastBypass || r0.bytes.length !== m0.length) throw new Error("vmia.meta flags=0 bypass failed");
+      fs.writeFileSync(process.argv[4], r0.bytes);
+
+      const mBit = new Uint8Array([...base, ...sec(0, [...str("vmia.meta"), 0x56,0x4d,0x49,0x41, 3,0,0,0, 0,0,0,0, 0x01])]);
+      fs.writeFileSync(process.argv[5], mBit);
+      const rBit = instrumentNativeWasm(mBit);
+      fs.writeFileSync(process.argv[6], rBit.bytes);
+      new WebAssembly.Module(rBit.bytes);
+    ' "$out/gshift.wasm" "$out/gshift.js.wasm" "$out/meta0.wasm" "$out/meta0.js.wasm" "$out/meta3.wasm" "$out/meta3.js.wasm"
+    for tag in gshift meta0 meta3; do
+        if [ "$run_a64" = 1 ]; then
+            "$out/relay_a64" --instrument "$out/$tag.wasm" "$out/$tag.c.wasm"
+        else
+            # shellcheck disable=SC2086
+            $x64_runner "$out/relay_x64" --instrument "$out/$tag.wasm" "$out/$tag.c.wasm"
+        fi
+        cmp "$out/$tag.js.wasm" "$out/$tag.c.wasm"
+    done
+    printf '  vmia.meta (flags=0/3) & imported/exported global shift parity: ok\n'
 else
     printf '  A1 Node/zig relay skipped (zig or node missing)\n'
 fi

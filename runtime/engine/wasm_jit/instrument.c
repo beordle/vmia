@@ -622,8 +622,11 @@ typedef struct {
     uint32_t spill_count;
 } CtrlEntry;
 
-static uint8_t block_single_result(int32_t bt) {
+static uint8_t block_single_result(int32_t bt, const InstType *types, uint32_t type_count) {
     if (bt == WASM_VAL_I32 || bt == WASM_VAL_I64 || bt == WASM_VAL_F32 || bt == WASM_VAL_F64) return (uint8_t)bt;
+    if (bt >= 0 && (uint32_t)bt < type_count && types[bt].param_count == 0 && types[bt].result_count == 1) {
+        return types[bt].results[0];
+    }
     return 0;
 }
 
@@ -1055,7 +1058,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             buf_push(out, 0x0b);
             buf_append(out, buf + ins->start, ins->end - ins->start);
             ctrl[ctrl_len].op = 0x04;
-            ctrl[ctrl_len].result_type = block_single_result(ins->block_type);
+            ctrl[ctrl_len].result_type = block_single_result(ins->block_type, types, type_count);
             ctrl[ctrl_len].has_sites = 1;
             ctrl[ctrl_len].guard_open = 0;
             ctrl[ctrl_len].spill_assign = bsp;
@@ -1094,7 +1097,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             emit_close_guard(out, ctrl, ctrl_len, &top_guard_open);
             buf_append(out, buf + ins->start, ins->end - ins->start);
             ctrl[ctrl_len].op = ins->op;
-            ctrl[ctrl_len].result_type = block_single_result(ins->block_type);
+            ctrl[ctrl_len].result_type = block_single_result(ins->block_type, types, type_count);
             ctrl[ctrl_len].has_sites = 1;
             ctrl[ctrl_len].guard_open = 0;
             ctrl[ctrl_len].spill_assign = bsp;
