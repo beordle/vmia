@@ -139,16 +139,19 @@ echo "[4/5] Filtering pure-C upstream musl objects into libvmia_musl_pure.a..."
 mkdir -p "$WORK/musl_objs"
 (cd "$WORK/musl_objs" && "$ZIG_BIN" ar x "$LIBC_WASI")
 
-# Use llvm-nm via zig? Zig doesn't expose llvm-nm directly, so prefer host nm / llvm-nm.
+# Zig doesn't expose llvm-nm, so use the host's: the first that reads a WebAssembly object. GNU nm
+# (binutils, the `nm` of most Linux hosts) does not: it lists nothing, and then nothing would be
+# filtered (libvmia_musl_pure.a would define exit, _exit and the rest again).
 NM_BIN=""
-for cand in nm llvm-nm; do
-    if command -v "$cand" >/dev/null 2>&1; then
+for cand in llvm-nm llvm-nm-21 llvm-nm-20 llvm-nm-19 llvm-nm-18 nm; do
+    if command -v "$cand" >/dev/null 2>&1 &&
+        "$cand" -g --defined-only "$WORK/vmia_libc.o" 2>/dev/null | grep -q ' _exit$'; then
         NM_BIN=$(command -v "$cand")
         break
     fi
 done
 if [ -z "$NM_BIN" ]; then
-    echo "error: nm or llvm-nm is required to filter musl objects" >&2
+    echo "error: an nm that reads WebAssembly objects is required to filter musl objects (llvm-nm; GNU nm cannot)" >&2
     exit 1
 fi
 
