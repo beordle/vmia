@@ -704,6 +704,7 @@ export class Vmia {
         const nfds = Number(a1) >>> 0;
         if (a0 && nfds > 0) this.#nativeWasmSyncRange(proc, guestMem, a0, nfds * 8, toKernel);
         if (toKernel && a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 16, true);
+        if (toKernel && a3) this.#nativeWasmSyncRange(proc, guestMem, a3, 8, true);
         return true;
       }
       case 199: // socketpair
@@ -1051,9 +1052,12 @@ export class Vmia {
       const fn = table && handler > 1 && handler < table.length ? table.get(handler) : null;
       if (typeof fn === 'function') {
         let normalReturn = false;
+        const depth = entry.sigDepth || 0;
+        entry.sigDepth = depth + 1;
         try {
-          if (flags & 4) { // SA_SIGINFO: populate 128-byte siginfo_t at tail of async page
-            const siAddr = (entry.asyncBase + 65536 - 256) >>> 0;
+          if (flags & 4) { // SA_SIGINFO: per-depth 128-byte siginfo_t slot at tail of async page (safe for nested SA_NODEFER!)
+            const slot = Math.min(depth, 15);
+            const siAddr = (entry.asyncBase + 65536 - (slot + 1) * 128) >>> 0;
             const gbuf = new Uint8Array(entry.memory.buffer);
             if (siAddr + 128 <= gbuf.length) {
               gbuf.fill(0, siAddr, siAddr + 128);
@@ -1072,6 +1076,7 @@ export class Vmia {
           }
           normalReturn = true;
         } finally {
+          entry.sigDepth = depth;
           if (normalReturn) {
             this.#exports.vmia_native_wasm_sigreturn(proc, savedMask);
           }

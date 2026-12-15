@@ -358,15 +358,20 @@ long __vmia_musl_syscall(long n, long a0, long a1, long a2, long a3, long a4, lo
             const struct timespec *ts = (const struct timespec *)(uintptr_t)a4;
             vmia_ts64_t kts;
             if (ts) { kts.tv_sec = ts->tv_sec; kts.tv_nsec = (int64_t)ts->tv_nsec; }
+            struct { uint32_t ss; uint32_t ss_len; } *sp32 = (void *)(uintptr_t)a5;
+            struct { uint64_t ss; uint64_t ss_len; } sp64;
+            if (sp32) { sp64.ss = (uint64_t)sp32->ss; sp64.ss_len = (uint64_t)sp32->ss_len; }
             return (long)vmia_syscall(VNR_PSELECT6, a0, vmia_arg(a1), vmia_arg(a2), vmia_arg(a3),
-                                      ts ? (int64_t)(uintptr_t)&kts : 0, 0);
+                                      ts ? (int64_t)(uintptr_t)&kts : 0,
+                                      sp32 ? (int64_t)(uintptr_t)&sp64 : 0);
         }
         case VNR_PPOLL: {
             const struct timespec *ts = (const struct timespec *)(uintptr_t)a2;
             vmia_ts64_t kts;
             if (ts) { kts.tv_sec = ts->tv_sec; kts.tv_nsec = (int64_t)ts->tv_nsec; }
             return (long)vmia_syscall(VNR_PPOLL, vmia_arg(a0), vmia_arg(a1),
-                                      ts ? (int64_t)(uintptr_t)&kts : 0, 0, 0, 0);
+                                      ts ? (int64_t)(uintptr_t)&kts : 0,
+                                      vmia_arg(a3), (int64_t)(uint32_t)a4, 0);
         }
         case VNR_NANOSLEEP: {
             const struct timespec *req = (const struct timespec *)(uintptr_t)a0;

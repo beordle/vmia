@@ -15,6 +15,7 @@ if (!vmiaWasmPath || !sdkDir || !outDir) {
 
 const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..');
 const vmiaCc = path.join(sdkDir, 'bin', 'wasm32-vmia-musl-cc');
+const vmiaCxx = path.join(sdkDir, 'bin', 'wasm32-vmia-musl-c++');
 const srcDir = path.join(outDir, 'src');
 const rootDir = path.join(outDir, 'root');
 fs.rmSync(outDir, { recursive: true, force: true });
@@ -247,12 +248,212 @@ int main(int argc, char **argv) {
 }
 `);
 
+// 4. Round-2 torture cases: nested SA_SIGINFO|SA_NODEFER, 3x Ctrl+C REPL loop, execve reset,
+//    ppoll atomic sigmask, SIG_DFL Ctrl+C (130), sigpending+sigsuspend, fork+independent setjmp/longjmp.
+fs.writeFileSync(path.join(srcDir, 'test_rt2.c'), `
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <unistd.h>
+#include <errno.h>
+#include <poll.h>
+#include <sys/wait.h>
+
+static volatile int g_depth = 0, g_max_depth = 0, g_nested_ok = 1;
+static volatile sig_atomic_t g_cnt = 0;
+static sigjmp_buf g_repl_jb;
+static jmp_buf g_fork_jb;
+
+static void nested_info_handler(int sig, siginfo_t *info, void *uctx) {
+    (void)uctx;
+    int d = ++g_depth;
+    if (d > g_max_depth) g_max_depth = d;
+    if (!info || info->si_signo != sig) g_nested_ok = 0;
+    if (sig == SIGUSR1 && d == 1) {
+        raise(SIGUSR2);
+        if (!info || info->si_signo != SIGUSR1) g_nested_ok = 0;
+    } else if (sig == SIGUSR2 && d == 2) {
+        raise(SIGUSR2);
+        if (!info || info->si_signo != SIGUSR2) g_nested_ok = 0;
+    }
+    --g_depth;
+}
+
+static void on_sigusr1(int sig) {
+    if (sig == SIGUSR1) g_cnt++;
+}
+
+static void on_repl_sigint(int sig) {
+    (void)sig;
+    g_cnt++;
+    siglongjmp(g_repl_jb, (int)g_cnt);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 99;
+    if (strcmp(argv[1], "nested_siginfo") == 0) {
+        struct sigaction sa = {0};
+        sa.sa_sigaction = nested_info_handler;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        if (sigaction(SIGUSR1, &sa, NULL) != 0) return 1;
+        if (sigaction(SIGUSR2, &sa, NULL) != 0) return 2;
+        raise(SIGUSR1);
+        printf("NESTED_SIGINFO:%d,%d,%d\\n", g_nested_ok, g_max_depth, g_depth);
+        return (g_nested_ok == 1 && g_max_depth == 3 && g_depth == 0) ? 0 : 3;
+    }
+    if (strcmp(argv[1], "repl_loop") == 0) {
+        struct sigaction sa = {0};
+        sa.sa_handler = on_repl_sigint;
+        if (sigaction(SIGINT, &sa, NULL) != 0) return 1;
+        volatile int jumps = 0;
+        int r = sigsetjmp(g_repl_jb, 1);
+        if (r != 0) {
+            jumps++;
+            char msg[32];
+            int len = snprintf(msg, sizeof(msg), "JMP%d\\n", r);
+            write(1, msg, (size_t)len);
+        } else {
+            write(1, "READY\\n", 6);
+        }
+        char buf[16] = {0};
+        ssize_t n = read(0, buf, sizeof(buf) - 1);
+        printf("REPL_DONE:%d,%d,%zd,%s", jumps, (int)g_cnt, n, buf);
+        return (jumps == 3 && g_cnt == 3 && n > 0 && strncmp(buf, "ok", 2) == 0) ? 0 : 2;
+    }
+    if (strcmp(argv[1], "exec_parent") == 0) {
+        struct sigaction sa = {0};
+        sa.sa_handler = on_sigusr1;
+        if (sigaction(SIGUSR1, &sa, NULL) != 0) return 1;
+        sa.sa_handler = SIG_IGN;
+        if (sigaction(SIGUSR2, &sa, NULL) != 0) return 2;
+        char *av[] = { "/bin/test_rt2", "exec_child", NULL };
+        char *ev[] = { "PATH=/bin", NULL };
+        execve("/bin/test_rt2", av, ev);
+        return 3;
+    }
+    if (strcmp(argv[1], "exec_child") == 0) {
+        struct sigaction o1 = {0}, o2 = {0};
+        if (sigaction(SIGUSR1, NULL, &o1) != 0) return 1;
+        if (sigaction(SIGUSR2, NULL, &o2) != 0) return 2;
+        printf("EXEC_SIG:%d,%d\\n", o1.sa_handler == SIG_DFL, o2.sa_handler == SIG_IGN);
+        return (o1.sa_handler == SIG_DFL && o2.sa_handler == SIG_IGN) ? 0 : 3;
+    }
+    if (strcmp(argv[1], "ppoll_mask") == 0) {
+        struct sigaction sa = {0};
+        sa.sa_handler = on_sigusr1;
+        if (sigaction(SIGUSR1, &sa, NULL) != 0) return 1;
+        sigset_t blk, empty;
+        sigemptyset(&blk); sigaddset(&blk, SIGUSR1);
+        sigemptyset(&empty);
+        if (sigprocmask(SIG_BLOCK, &blk, NULL) != 0) return 2;
+        raise(SIGUSR1);
+        if (g_cnt != 0) return 3;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000 };
+        int pr = ppoll(NULL, 0, &ts, &empty);
+        int perr = errno;
+        raise(SIGUSR1);
+        printf("PPOLL_MASK:%d,%d,%d\\n", pr, perr, (int)g_cnt);
+        return (pr == -1 && perr == EINTR && g_cnt == 1) ? 0 : 4;
+    }
+    if (strcmp(argv[1], "dfl_ctrlc") == 0) {
+        write(1, "READY\\n", 6);
+        char c;
+        read(0, &c, 1);
+        return 0;
+    }
+    if (strcmp(argv[1], "sigsuspend") == 0) {
+        struct sigaction sa = {0};
+        sa.sa_handler = on_sigusr1;
+        if (sigaction(SIGUSR1, &sa, NULL) != 0) return 1;
+        sigset_t blk, pend, empty;
+        sigemptyset(&blk); sigaddset(&blk, SIGUSR1);
+        sigemptyset(&empty);
+        if (sigprocmask(SIG_BLOCK, &blk, NULL) != 0) return 2;
+        raise(SIGUSR1);
+        if (sigpending(&pend) != 0 || !sigismember(&pend, SIGUSR1)) return 3;
+        int sr = sigsuspend(&empty);
+        int serr = errno;
+        raise(SIGUSR1);
+        printf("SIGSUSPEND:%d,%d,%d\\n", sr, serr, (int)g_cnt);
+        return (sr == -1 && serr == EINTR && g_cnt == 1) ? 0 : 4;
+    }
+    if (strcmp(argv[1], "fork_sjlj") == 0) {
+        volatile int role = 0;
+        int r = setjmp(g_fork_jb);
+        if (r != 0) {
+            if (role == 1) _exit(r);
+            int st = 0;
+            waitpid(-1, &st, 0);
+            printf("FORK_SJLJ:%d,%d\\n", r, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+            return (r == 22 && WIFEXITED(st) && WEXITSTATUS(st) == 11) ? 0 : 5;
+        }
+        pid_t pid = fork();
+        if (pid < 0) return 1;
+        if (pid == 0) { role = 1; longjmp(g_fork_jb, 11); }
+        role = 2;
+        longjmp(g_fork_jb, 22);
+    }
+    return 98;
+}
+`);
+
+// 5. C++17 try/catch(...) <-> setjmp/longjmp bidirectional tag isolation
+fs.writeFileSync(path.join(srcDir, 'test_rt2_cpp.cpp'), `
+#include <string>
+#include <cstdio>
+#include <csetjmp>
+#include <stdexcept>
+
+static jmp_buf g_cpp_jb;
+
+__attribute__((noinline))
+static void throw_through_cpp_catch() {
+    try {
+        longjmp(g_cpp_jb, 88);
+    } catch (...) {
+        std::printf("BUG: caught longjmp in C++ catch(...)!\\n");
+    }
+}
+
+__attribute__((noinline))
+static void throw_cpp_inside_setjmp() {
+    jmp_buf local_jb;
+    if (setjmp(local_jb) != 0) {
+        std::printf("BUG: setjmp caught C++ exception!\\n");
+        return;
+    }
+    throw std::runtime_error("cpp-ok");
+}
+
+int main() {
+    int r = setjmp(g_cpp_jb);
+    if (r == 0) { throw_through_cpp_catch(); return 1; }
+    if (r != 88) return 2;
+    int caught_cpp = 0;
+    try {
+        throw_cpp_inside_setjmp();
+    } catch (const std::runtime_error &e) {
+        if (std::string(e.what()) == "cpp-ok") caught_cpp = 1;
+    }
+    if (!caught_cpp) return 3;
+    std::printf("CPP_SJLJ_INTEROP_OK:%d,%d\\n", r, caught_cpp);
+    return 0;
+}
+`);
+
 const libJmpPath = path.join(rootDir, 'lib', 'wasm32', 'libjmp.so');
 const binSjljPath = path.join(rootDir, 'bin', 'test_sjlj_sig');
 const binTtyPath = path.join(rootDir, 'bin', 'test_tty_sigint');
+const binRt2Path = path.join(rootDir, 'bin', 'test_rt2');
+const binRt2CppPath = path.join(rootDir, 'bin', 'test_rt2_cpp');
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libjmp.c'), '-o', libJmpPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_sjlj_sig.c'), libJmpPath, '-o', binSjljPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_tty_sigint.c'), '-o', binTtyPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt2.c'), '-o', binRt2Path], { stdio: 'inherit' });
+execFileSync(vmiaCxx, ['-O2', '-std=c++17', path.join(srcDir, 'test_rt2_cpp.cpp'), '-o', binRt2CppPath], { stdio: 'inherit' });
 
 const packPath = path.join(outDir, 'root.pack');
 execFileSync('python3', [path.join(repoRoot, 'runtime', 'tools', 'pack_rootfs.py'), rootDir, packPath], { stdio: 'inherit' });
@@ -379,4 +580,46 @@ const dec = new TextDecoder();
   }
 }
 
-console.log('wasm: native wasm32 Wasm-EH setjmp/longjmp/sigsetjmp/siglongjmp (incl. cross-.so, try/catch/delegate asyncify) + SA_SIGINFO/SA_RESTART/SIGINT/SIGPIPE/TTY Ctrl+C ok');
+// Runs 7..14: Round-2 torture regressions
+async function runCheck(name, bin, args, expectStatus, expectSubstr, ttyHandler) {
+  let out = '', err = '';
+  let vm;
+  vm = await Vmia.load(wasmBytes, {
+    stdout: b => {
+      out += dec.decode(b, { stream: true });
+      ttyHandler?.(out, vm);
+    },
+    stderr: b => { err += dec.decode(b, { stream: true }); },
+  });
+  vm.image('root', packBytes);
+  const runOpts = ttyHandler ? { terminal: { cols: 80, rows: 24 } } : {};
+  const st = await vm.run(['run', '--root', 'root', bin, ...args], runOpts);
+  if (st !== expectStatus || (expectSubstr && !out.includes(expectSubstr))) {
+    console.error(`FAIL ${name} status=${st} (want ${expectStatus}) stdout=${JSON.stringify(out)} stderr=${JSON.stringify(err)}`);
+    process.exit(1);
+  }
+}
+
+await runCheck('nested_siginfo', '/bin/test_rt2', ['nested_siginfo'], 0, 'NESTED_SIGINFO:1,3,0');
+{
+  let stage = 0;
+  await runCheck('repl_loop_x3', '/bin/test_rt2', ['repl_loop'], 0, 'REPL_DONE:3,3,3,ok', (out, vm) => {
+    if (stage === 0 && out.includes('READY')) { stage = 1; setTimeout(() => vm.input(new Uint8Array([0x03])), 15); }
+    else if (stage === 1 && out.includes('JMP1')) { stage = 2; setTimeout(() => vm.input(new Uint8Array([0x03])), 15); }
+    else if (stage === 2 && out.includes('JMP2')) { stage = 3; setTimeout(() => vm.input(new Uint8Array([0x03])), 15); }
+    else if (stage === 3 && out.includes('JMP3')) { stage = 4; setTimeout(() => vm.input(new TextEncoder().encode('ok\r')), 15); }
+  });
+}
+await runCheck('cpp_sjlj_interop', '/bin/test_rt2_cpp', [], 0, 'CPP_SJLJ_INTEROP_OK:88,1');
+await runCheck('exec_sig_reset', '/bin/test_rt2', ['exec_parent'], 0, 'EXEC_SIG:1,1');
+await runCheck('ppoll_mask', '/bin/test_rt2', ['ppoll_mask'], 0, 'PPOLL_MASK:-1,4,1');
+{
+  let sent = false;
+  await runCheck('dfl_ctrlc_130', '/bin/test_rt2', ['dfl_ctrlc'], 130, null, (out, vm) => {
+    if (!sent && out.includes('READY')) { sent = true; setTimeout(() => vm.input(new Uint8Array([0x03])), 15); }
+  });
+}
+await runCheck('sigsuspend', '/bin/test_rt2', ['sigsuspend'], 0, 'SIGSUSPEND:-1,4,1');
+await runCheck('fork_sjlj', '/bin/test_rt2', ['fork_sjlj'], 0, 'FORK_SJLJ:22,11');
+
+console.log('wasm: native wasm32 Wasm-EH SJLJ + signals (14 cases: cross-.so, C++ interop, nested SA_SIGINFO, 3x Ctrl+C REPL, SA_RESTART, ppoll/sigsuspend, execve, fork, SIG_DFL 130) ok');
