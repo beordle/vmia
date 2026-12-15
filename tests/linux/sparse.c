@@ -4,6 +4,9 @@
 // for a file of a TiB is a TiB of the host's memory, and so was a snapshot's file of that size
 // (tests/fuzz/regressions.py, tmpfs_file_of_terabytes). Also that what a file no longer holds
 // after it shrinks reads as zero when it grows again, by ftruncate and by a write past the end.
+// A file's size is not what its tmpfs object holds (core/fs/tmpfs.c, resize): bytes written in the
+// middle of a sparse file read back, and a MAP_SHARED mapping made before the file grew reaches
+// what it grew by.
 // The host kernel runs it natively, which gives the expected lines (tests/linux/run.sh compares
 // them with the worker's).
 
@@ -11,6 +14,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -64,9 +68,44 @@ static void sparse(const char *directory) {
     close(fd);
 }
 
+// A byte in the middle of a TiB; a shared mapping that outlived a grow.
+static void middle(const char *directory) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/vmia-middle-%d", directory, (int)getpid());
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        printf("%s: open failed\n", directory);
+        return;
+    }
+    unlink(path);
+    printf("%s: ftruncate 1 TiB %d: start %s", directory, ftruncate(fd, TIB), zeros(fd, 0, 4096));
+    printf(", middle %s, end %s\n", zeros(fd, TIB / 2 - 2048, 4096), zeros(fd, TIB - 4096, 4096));
+    char byte = 0;
+    printf("%s: write in the middle %zd", directory, pwrite(fd, "m", 1, TIB / 2 + 7));
+    printf(", read %zd '%c', around it %s, size %lld\n", pread(fd, &byte, 1, TIB / 2 + 7), byte,
+           zeros(fd, TIB / 2 + 8, 4096), size_of(fd));
+    printf("%s: shrink %d, grow %d: middle %s, size %lld\n", directory, ftruncate(fd, 4096), ftruncate(fd, TIB),
+           zeros(fd, TIB / 2, 4096), size_of(fd));
+
+    // A mapping of two pages of a one-page file reaches the second once the file grows.
+    // A mapped file's object holds its size where growing an object commits memory (Windows,
+    // WebAssembly), so this one is small.
+    ftruncate(fd, 4096);
+    unsigned char *page = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (page == MAP_FAILED) {
+        printf("%s: mmap of two pages failed\n", directory);
+    } else {
+        printf("%s: grow under a mapping %d, it reads %d", directory, ftruncate(fd, 8192), page[5000]);
+        page[5000] = 'g';
+        printf(", pread %zd '%c'\n", pread(fd, &byte, 1, 5000), byte);
+        munmap(page, 8192);
+    }
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc < 2) sparse("/dev/shm");
-    for (int i = 1; i < argc; ++i) sparse(argv[i]);
+    if (argc < 2) sparse("/dev/shm"), middle("/dev/shm");
+    for (int i = 1; i < argc; ++i) sparse(argv[i]), middle(argv[i]);
     return 0;
 }

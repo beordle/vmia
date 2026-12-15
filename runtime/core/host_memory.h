@@ -18,7 +18,11 @@
 //
 // A handle is the host's: a file descriptor (close-on-exec) or a HANDLE (not inheritable). The
 // object holds `capacity` bytes at most; a caller that needs more makes a new object and copies.
-// Bytes the object never held read as zero. Each call returns 0 or a negative Linux errno.
+// Bytes the object never held read as zero once it grows to hold them, and what it holds is not a
+// file's size: tmpfs grows an object only as far as a file is written or mapped (core/fs/tmpfs.c,
+// resize), and reads the rest of the file as zero without touching it, so a sparse file costs
+// what was written on every host, though only POSIX hosts' objects are themselves page-sparse
+// (refactor/03-files.md, "稀疏文件"). Each call returns 0 or a negative Linux errno.
 
 #include <stddef.h>
 #include <stdint.h>
