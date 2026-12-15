@@ -2125,6 +2125,28 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
 
     case EV_POINTER_BUTTON: {
         uint32_t serial = ++comp->next_serial;
+        if (ev->u2 && c->pointer_focus_surface != s->obj_id) {
+            for (size_t i = 0; i < c->pointer_count; ++i) {
+                uint32_t pid = c->pointer_ids[i];
+                if (c->pointer_focus_surface && obj_find(c, c->pointer_focus_surface)) {
+                    WlMsg lv;
+                    msg_begin(&lv, pid, 1); // wl_pointer.leave
+                    msg_u32(&lv, ++comp->next_serial);
+                    msg_u32(&lv, c->pointer_focus_surface);
+                    client_send(c, &lv);
+                }
+                WlMsg en;
+                msg_begin(&en, pid, 0); // wl_pointer.enter
+                msg_u32(&en, ++comp->next_serial);
+                msg_u32(&en, s->obj_id);
+                msg_i32(&en, wl_fixed(c->pointer_x));
+                msg_i32(&en, wl_fixed(c->pointer_y));
+                client_send(c, &en);
+                send_pointer_frame(c, pid);
+            }
+            c->pointer_focus_surface = s->obj_id;
+            serial = ++comp->next_serial;
+        }
         if (ev->u1 == DISPLAY_BTN_LEFT) {
             c->resize_press_window = ev->u2 && c->pointer_focus_surface == s->obj_id ? s->win_id : 0;
             c->resize_press_serial = serial;
@@ -2171,6 +2193,13 @@ static void dispatch_host_event(WaylandCompositor *comp, const HostEvent *ev) {
             uint32_t kid = c->keyboard_ids[i];
             if (ev->u1) {
                 if (c->keyboard_focus_surface != s->obj_id) {
+                    if (c->keyboard_focus_surface && obj_find(c, c->keyboard_focus_surface)) {
+                        WlMsg lv;
+                        msg_begin(&lv, kid, 2); // wl_keyboard.leave old
+                        msg_u32(&lv, ++comp->next_serial);
+                        msg_u32(&lv, c->keyboard_focus_surface);
+                        client_send(c, &lv);
+                    }
                     WlMsg en;
                     msg_begin(&en, kid, 1); // wl_keyboard.enter
                     msg_u32(&en, ++comp->next_serial);

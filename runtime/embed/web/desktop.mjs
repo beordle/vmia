@@ -263,7 +263,15 @@ export class Desktop {
     if (pressed) {
       if (!this.#pressed) this.#grab = this.#under(this.#pointer.x, this.#pointer.y);
       this.#pressed |= 1 << button;
-      if (this.#grab) this.#raise(this.#grab);
+      if (this.#grab) {
+        this.#raise(this.#grab);
+        if (this.#grab !== this.#hover) {
+          if (this.#hover) this.#vmia.leave(this.#hover);
+          this.#hover = this.#grab;
+          const w = this.#windows.get(this.#grab);
+          if (w) this.#vmia.pointer(this.#grab, this.#pointer.x - w.x, this.#pointer.y - w.y);
+        }
+      }
     } else {
       this.#pressed &= ~(1 << button);
     }
