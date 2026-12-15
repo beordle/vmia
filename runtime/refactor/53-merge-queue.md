@@ -14,7 +14,8 @@ GitHub 的合并队列只给组织拥有的公开仓库（或 Enterprise Cloud �
 账号下，规则集里没有这一项。所以现在是 PR 门禁：
 
 1. 改动在本仓库的一个分支上做；本地至少跑 A 和改到的字母。
-2. 推分支，开进 main 的 pull request，打开 auto-merge（REST：`PUT .../pulls/N/ccr/auto_merge`）。
+2. 推分支，开进 main 的 pull request；auto-merge 由 `auto-merge.yml` 替它打开（2.1 节），也可以
+   手动打开（REST：`PUT .../pulls/N/ccr/auto_merge`）。
 3. `runtime.yml` 在 pull request 与 main 的合并提交（`refs/pull/N/merge`）上跑 `suites`：Linux 全套、
    Go、Windows 真机、跨主机迁移；`merge queue` 等它结束，全绿才绿。`ci.yml` 的 `linux` 在 GitHub
    托管 runner 上汇总各检查字母和 L 的分片（第 6 节）。
@@ -25,6 +26,22 @@ GitHub 的合并队列只给组织拥有的公开仓库（或 Enterprise Cloud �
 和合并队列的差别：检查跑在 pull request 开出时的 main 上。两个 pull request 各自绿、合在一起才坏的
 情况，PR 门禁拦不住，由 main 的 push 运行发现。规则集不要求"分支必须是最新的 main"：那会让每次合入
 后其余 pull request 全部重跑，runner 是共用的。
+
+### 2.1 auto-merge 自动打开
+
+仓库设置只"允许" auto-merge，GitHub 不会替哪个 pull request 打开它。`.github/workflows/auto-merge.yml`
+在 pull request 开出（或重开、从草稿转为就绪）时替它打开，条件是：进 main、分支在本仓库、不是草稿、
+作者有写权限（`OWNER`/`MEMBER`/`COLLABORATOR`）。fork 的 pull request 和草稿不动。打开 auto-merge 只是
+"检查全绿就合"，必需的检查一个不少。
+
+- 用 `pull_request_target`，这样才能改 pull request；它不 checkout、不运行 pull request 的任何代码，
+  跑在 GitHub 托管的 runner 上，不经过项目 runner 的守门脚本。
+- 用维护者的令牌（secret `AUTO_MERGE_TOKEN`，fine-grained，只给本仓库 Pull requests 与 Contents 的读写），
+  不用 `GITHUB_TOKEN`：由 `GITHUB_TOKEN` 打开的 auto-merge，合入算 Actions 机器人的推送，GitHub 不为它
+  启动任何工作流，main 上的全套、macOS 和官网部署就都不跑了。没有这个 secret 时作业失败并说明原因，
+  不会悄悄退回 `GITHUB_TOKEN`。
+- 没做的：草稿转为就绪之外，事后手动关掉的 auto-merge 不会再被打开（作业只在上面三个事件触发）。
+- 没验证的：写这一节时 secret 还没配，第一次真正运行要等它配好之后的下一个 pull request。
 
 仓库转到一个组织下以后（名字定了再做），在规则集里加 "Require merge queue"：`merge_group` 的触发、
 `merge queue` 检查和守门脚本都已就绪，不用再改。
