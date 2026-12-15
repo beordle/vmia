@@ -73,7 +73,7 @@ jobs:
             echo "::error::Set the Actions secret CLOUDFLARE_API_TOKEN (runtime/refactor/51-release.md, section 4.3)"
             exit 1
           fi
-          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || echo "::notice::No R2_ACCOUNT_ID: wrangler takes the token's own account
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || echo "::notice::No R2_ACCOUNT_ID: wrangler takes the token's own account"
       # main's website, whichever event: a release deploys the newest words with its version.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
