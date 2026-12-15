@@ -1854,7 +1854,9 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
         cur = l.next;
         if (b->oom) break;
         if (l.ended) {
-            if (!options->superblock || n + 1 >= max || !go_on(&l, &cur)) break;
+            if (!options->superblock || (options->stop_at_call && b->term.hint == IR_HINT_CALL) ||
+                n + 1 >= max || !go_on(&l, &cur))
+                break;
             joined = 1;
             continue;
         }

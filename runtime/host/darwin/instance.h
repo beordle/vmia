@@ -23,6 +23,7 @@ typedef struct {
     unsigned record_full, record_tid;
     const char *egress; // the instance's egress setting (core/net/egress.h), for its dials; NULL: direct
     const HostSerialConfig *serial; // the host's serial ports it may give the guest; NULL: none
+    const char *ir_jit_cache_path; // optional $VMIA_HOME/cache/ir-jit/<hex>.ijc file for first worker
 } InstanceSettings;
 
 // The supervisor: serves the instance at the control socket `control` until it is stopped.
