@@ -374,6 +374,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
     KernelSnapshotCoordMember *me = &coord->members[slot];
     KernelTask control = {.process = proc};
     kernel_current = &control;
+    atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_FREEZING, memory_order_release);
     if (ops->before_freeze) ops->before_freeze(opaque, proc);
     kernel_snapshot_freeze(&control);
     if (ops->after_freeze) ops->after_freeze(opaque, proc);
@@ -488,22 +489,31 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
     kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
 
     uint32_t seen_epoch = atomic_load_explicit(&coord->epoch, memory_order_acquire);
+    // A process that starts to serve while a freeze is under way joins it, if the leader listed it:
+    // a fork child the leader found in the process table before this thread ran (a fork that was
+    // past posix_snapshot_freeze_gate when the freeze began), whose epoch is the one read above.
+    // Nothing else answers for it, and the leader would wait for it until its deadline ("timed out
+    // waiting for peer processes to freeze ... st=0").
+    int started_freezing = 1;
     for (;;) {
         uint32_t ep = atomic_load_explicit(&coord->epoch, memory_order_acquire);
         uint32_t st = atomic_load_explicit(&coord->state, memory_order_acquire);
-        if (ep != seen_epoch && st == SNAPSHOT_COORD_FREEZING) {
+        if ((ep != seen_epoch || started_freezing) && st == SNAPSHOT_COORD_FREEZING) {
             seen_epoch = ep;
+            started_freezing = 0;
             int32_t my_pid = process->pid;
             unsigned count = coord->member_count;
             if (count > SNAPSHOT_SESSION_LIMIT) count = SNAPSHOT_SESSION_LIMIT;
             for (unsigned i = 1; i < count; ++i) {
                 if (coord->members[i].pid == my_pid) {
-                    peer_participate(process, inst, coord, &watch, &blocker, i, ops, opaque);
+                    if (atomic_load_explicit(&coord->members[i].status, memory_order_acquire) == SNAPSHOT_MEMBER_IDLE)
+                        peer_participate(process, inst, coord, &watch, &blocker, i, ops, opaque);
                     break;
                 }
             }
             continue;
         }
+        started_freezing = 0;
         coord_wait_step(inst, &watch, &blocker, -1);
     }
 }
