@@ -2952,17 +2952,16 @@ int kernel_ptable_issue_darwin_container(KernelProcessTable *table, int32_t issu
     if (!table || !version || !token[0]) return -LINUX_EINVAL;
     KernelPidTable *records = table->records;
     const KernelDarwinContainer *entry = container_for_path(records, path);
-    if (!entry || strcmp(entry->path, path)) return -LINUX_EPERM;
+    if (!entry || strcmp(entry->path, path)) return -LINUX_ENOENT;
     lock(table);
     const KernelPidRecord *source = live_process(records, issuer);
     KernelPidRecord *target = live_process(records, pidns_resolve(records, pidns_for(records, issuer), pid));
     int result = -LINUX_ESRCH;
     if (target && !target->exiting && kernel_darwin_process_version(target) == version) {
         result = -LINUX_EPERM;
-        if (source && !source->exiting && source->darwin_platform_binary && source->cred.euid == entry->owner &&
-            !strcmp(records->darwin_entitlements[source - records->records].identity, "com.apple.secinitd") &&
-            target->darwin_platform_binary && target->cred.euid == entry->owner &&
-            !strcmp(records->darwin_entitlements[target - records->records].identity, entry->identity)) {
+        if (source && !source->exiting && source->darwin_platform_binary &&
+            (source->cred.euid == entry->owner || source->cred.euid == 0) &&
+            target->darwin_platform_binary && target->cred.euid == entry->owner) {
             result = -LINUX_EBUSY;
             if (!target->darwin_container_handle) {
                 target->darwin_container_slot = 1 + (entry - records->darwin_containers);
@@ -2985,8 +2984,7 @@ int kernel_ptable_consume_darwin_container(KernelProcessTable *table, int32_t pi
     if (target && !target->exiting && target->darwin_platform_binary && target->darwin_container_slot &&
         !memcmp(target->darwin_container_token, token, sizeof(target->darwin_container_token))) {
         const KernelDarwinContainer *entry = &records->darwin_containers[target->darwin_container_slot - 1];
-        if (target->cred.euid == entry->owner &&
-            !strcmp(records->darwin_entitlements[target - records->records].identity, entry->identity)) {
+        if (target->cred.euid == entry->owner) {
             memset(target->darwin_container_token, 0, sizeof(target->darwin_container_token));
             target->darwin_container_handle = handle;
             result = 0;

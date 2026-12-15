@@ -525,10 +525,8 @@ static int64_t next_timer_deadline(const KernelProcess *process, int check_fd) {
 
 static int is_event_manager_event(const DarwinKevent *ev, uint64_t workloop) {
     if (workloop) return 0;
-    if (ev->filter == EVFILT_TIMER) return (ev->qos & PTHREAD_PRIORITY_EVENT_MANAGER_FLAG) || !ev->qos;
-    if (ev->filter == EVFILT_USER || ev->filter == EVFILT_SIGNAL || ev->filter == EVFILT_VNODE)
-        return (ev->qos & PTHREAD_PRIORITY_EVENT_MANAGER_FLAG) != 0;
-    return 0;
+    if (ev->qos & PTHREAD_PRIORITY_EVENT_MANAGER_FLAG) return 1;
+    return ev->filter == EVFILT_TIMER && !ev->qos;
 }
 
 static uint32_t thread_name(const KernelTask *task) {
@@ -705,15 +703,19 @@ static int workqueue_entry(KernelTask *task, const DarwinHost *darwin,
         stack -= 16;
         start->registers[4] |= WORKQ_THREAD_WORKLOOP;
     }
+    thread->workloop = event->workloop;
+    thread->event_manager = is_event_manager_event(&ready, event->workloop);
     if (ready.filter == EVFILT_MACHPORT) {
         const uint32_t capacity = (ready.fflags & 2) && !ready.ext[0] ? 32 * 1024 : 0;
         stack -= capacity;
         receive_event(task, darwin, &ready, stack, capacity);
     }
     int result = workqueue_copy_out(task, address, &ready, sizeof(ready));
-    if (result) return result;
-    thread->workloop = event->workloop;
-    thread->event_manager = is_event_manager_event(&ready, event->workloop);
+    if (result) {
+        thread->workloop = 0;
+        thread->event_manager = 0;
+        return result;
+    }
     start->sp = stack;
     start->registers[3] = address;
     start->registers[4] |= WORKQ_THREAD_KEVENT;
@@ -952,8 +954,22 @@ static int64_t return_worker(KernelTask *task, const DarwinHost *darwin,
         if (frozen_out) return -LINUX_ERESTARTNOINTR;
     }
     thread->voucher = 0;
+    int is_mgr = event && is_event_manager_event(&event->event, event->workloop);
+    int16_t saved_filter = event ? event->event.filter : 0;
+    uint64_t saved_ident = event ? event->event.ident : 0;
+    uint64_t saved_workloop = event ? event->workloop : 0;
+    if (event) {
+        event->dispatching = 1;
+        if (is_mgr) ++queue->event_manager_dispatching;
+    }
     int result = workqueue_entry(task, darwin, queue, thread, job, WORKQ_THREAD_REUSE, event, continuation);
-    if (!result && event) consume_event(task->process, event);
+    if (event && event->event.filter == saved_filter && event->workloop == saved_workloop &&
+        event->event.ident == saved_ident) {
+        if (event->dispatching && is_mgr && queue->event_manager_dispatching)
+            --queue->event_manager_dispatching;
+        event->dispatching = 0;
+        if (!result) consume_event(task->process, event);
+    }
     if (result) {
         continuation->pc = 0;
     } else {

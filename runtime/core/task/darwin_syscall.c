@@ -407,10 +407,13 @@ static int darwin_stat(KernelTask *task, const GuestMemory *memory, const uint64
 
 // The process table exposes DER entitlements only for verified platform code.
 static int darwin_has_entitlement(KernelTask *task, const char *name) {
-    KernelDarwinEntitlements entitlements;
+    KernelDarwinEntitlements *entitlements = malloc(sizeof(*entitlements));
+    if (!entitlements) return 0;
     int result = kernel_ptable_darwin_signature(kernel_cred_table(task->process), task->process->pid,
-                                                kernel_getpid(task), 0, NULL, &entitlements, KERNEL_DARWIN_SIGNING_BLOBS);
-    return !result && darwin_der_entitlement_enabled(entitlements.bytes, entitlements.size, name);
+                                                kernel_getpid(task), 0, NULL, entitlements, KERNEL_DARWIN_SIGNING_BLOBS);
+    int enabled = !result && darwin_der_entitlement_enabled(entitlements->bytes, entitlements->size, name);
+    free(entitlements);
+    return enabled;
 }
 
 // A per-user data vault is a direct child of the user's Darwin data directory.
@@ -2205,49 +2208,66 @@ static int darwin_csops(KernelTask *task, const uint64_t args[8], int audit) {
         return guest_copy_out(memory, args[2], &status, sizeof(status));
     }
 
-    KernelDarwinEntitlements entitlements;
+    KernelDarwinEntitlements *entitlements = malloc(sizeof(*entitlements));
+    if (!entitlements) return -LINUX_ENOMEM;
     int names = operation == CS_OPS_IDENTITY || operation == CS_OPS_TEAMID;
-    result = kernel_ptable_darwin_signature(table, observer, pid, version, NULL, &entitlements,
+    result = kernel_ptable_darwin_signature(table, observer, pid, version, NULL, entitlements,
                                             names || operation == CS_OPS_CDHASH ? KERNEL_DARWIN_SIGNING_METADATA
                                                                                 : KERNEL_DARWIN_SIGNING_BLOBS);
     if (operation == CS_OPS_CDHASH) {
-        if (result) return result;
-        if (!entitlements.has_cdhash) return -LINUX_ENOEXEC;
-        if (args[3] < sizeof(entitlements.cdhash)) return -LINUX_ERANGE;
-        return guest_copy_out(memory, args[2], entitlements.cdhash, sizeof(entitlements.cdhash));
+        if (!result) {
+            if (!entitlements->has_cdhash) result = -LINUX_ENOEXEC;
+            else if (args[3] < sizeof(entitlements->cdhash)) result = -LINUX_ERANGE;
+            else result = guest_copy_out(memory, args[2], entitlements->cdhash, sizeof(entitlements->cdhash));
+        }
+        free(entitlements);
+        return result;
     }
     if (operation == CS_OPS_PIDOFFSET) {
-        if (result) return result;
-        uint64_t offset = 0;
-        if (args[3] < sizeof(offset)) return -LINUX_ERANGE;
-        return guest_copy_out(memory, args[2], &offset, sizeof(offset));
+        if (!result) {
+            uint64_t offset = 0;
+            if (args[3] < sizeof(offset)) result = -LINUX_ERANGE;
+            else result = guest_copy_out(memory, args[2], &offset, sizeof(offset));
+        }
+        free(entitlements);
+        return result;
     }
     if (names) {
-        if (result) return result;
-        const char *str = operation == CS_OPS_IDENTITY ? entitlements.identity : entitlements.team_id;
-        if (!str[0]) return operation == CS_OPS_TEAMID ? -LINUX_ENOENT : -LINUX_ENOEXEC;
-        size_t id_len = strlen(str) + 1;
-        uint32_t total = (uint32_t)(8 + id_len);
-        uint32_t header[2] = {0, __builtin_bswap32(total)};
-        if (args[3] < sizeof(header)) return -LINUX_ERANGE;
-        if (args[3] < total) {
-            result = guest_copy_out(memory, args[2], header, sizeof(header));
-            return result ? result : -LINUX_ERANGE;
+        if (!result) {
+            const char *str = operation == CS_OPS_IDENTITY ? entitlements->identity : entitlements->team_id;
+            if (!str[0]) result = operation == CS_OPS_TEAMID ? -LINUX_ENOENT : -LINUX_ENOEXEC;
+            else {
+                size_t id_len = strlen(str) + 1;
+                uint32_t total = (uint32_t)(8 + id_len);
+                uint32_t header[2] = {0, __builtin_bswap32(total)};
+                if (args[3] < sizeof(header)) result = -LINUX_ERANGE;
+                else if (args[3] < total) {
+                    result = guest_copy_out(memory, args[2], header, sizeof(header));
+                    if (!result) result = -LINUX_ERANGE;
+                } else {
+                    uint8_t buf[8 + sizeof(entitlements->identity)];
+                    memcpy(buf, header, sizeof(header));
+                    memcpy(buf + 8, str, id_len);
+                    result = guest_copy_out(memory, args[2], buf, total);
+                }
+            }
         }
-        uint8_t buf[8 + sizeof(entitlements.identity)];
-        memcpy(buf, header, sizeof(header));
-        memcpy(buf + 8, str, id_len);
-        return guest_copy_out(memory, args[2], buf, total);
+        free(entitlements);
+        return result;
     }
-    if (result) return result;
-    const uint8_t *blob = operation == CS_OPS_ENTITLEMENTS_BLOB ? entitlements.xml_bytes : entitlements.bytes;
-    uint32_t blob_size = operation == CS_OPS_ENTITLEMENTS_BLOB ? entitlements.xml_size : entitlements.size;
-    uint32_t header[2] = {0, __builtin_bswap32(blob_size)};
-    if (args[3] < sizeof(header)) return -LINUX_ERANGE;
-    if (blob_size && args[3] >= blob_size)
-        return guest_copy_out(memory, args[2], blob, blob_size);
-    result = guest_copy_out(memory, args[2], header, sizeof(header));
-    return !result && blob_size ? -LINUX_ERANGE : result;
+    if (!result) {
+        const uint8_t *blob = operation == CS_OPS_ENTITLEMENTS_BLOB ? entitlements->xml_bytes : entitlements->bytes;
+        uint32_t blob_size = operation == CS_OPS_ENTITLEMENTS_BLOB ? entitlements->xml_size : entitlements->size;
+        uint32_t header[2] = {0, __builtin_bswap32(blob_size)};
+        if (args[3] < sizeof(header)) result = -LINUX_ERANGE;
+        else if (blob_size && args[3] >= blob_size) result = guest_copy_out(memory, args[2], blob, blob_size);
+        else {
+            result = guest_copy_out(memory, args[2], header, sizeof(header));
+            if (!result && blob_size) result = -LINUX_ERANGE;
+        }
+    }
+    free(entitlements);
+    return result;
 }
 
 static DarwinPort *darwin_port_at(DarwinAbiState *state, size_t index) {
@@ -3373,6 +3393,11 @@ static int darwin_port_request_notification(KernelTask *task, const DarwinHost *
             : msgid == MACH_NOTIFY_NO_SENDERS ? port->no_senders_notify
             : port->send_possible_notify;
         if (guest_copy_out(memory, args[6], &previous, sizeof(previous))) return DARWIN_KERN_INVALID_ADDRESS;
+        if (previous) {
+            DarwinPort *prev_port = darwin_port(state, previous);
+            if (prev_port && prev_port->kind == DARWIN_PORT_RECEIVE && prev_port->send_once_refs < UINT16_MAX)
+                ++prev_port->send_once_refs;
+        }
         if (msgid == MACH_NOTIFY_DEAD_NAME) {
             port->dead_name_notify = notify;
             if (notify) {
@@ -12563,7 +12588,7 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
     int error = guest_copy_string(memory, request.name, name, sizeof(name));
     if (error) return error;
     if (!strcmp(name, "com.apple.sandbox.container")) {
-        if (request.kind || request.flags != 0x30020) return -LINUX_ENOSYS;
+        if (request.kind || (request.flags & ~0x3c076u)) return -LINUX_ENOSYS;
         if (!request.pid || request.pid > INT32_MAX || !request.version || request.version > INT32_MAX)
             return -LINUX_EINVAL;
         if (!darwin_has_entitlement(task, "com.apple.private.security.appcontainer-authority")) return -LINUX_EPERM;
@@ -12571,7 +12596,8 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
         if (error) return error;
         char canonical[DARWIN_PATH_MAX];
         const char *mount_path = NULL;
-        error = darwin_canonicalize_extension_path(task->process->files, path, 1, 0, canonical, &mount_path);
+        int follow = (request.flags & 0x0020u) == 0; // SANDBOX_EXTENSION_NOFOLLOW
+        error = darwin_canonicalize_extension_path(task->process->files, path, follow, 0, canonical, &mount_path);
         if (error) return error;
         if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(token), GUEST_WRITE) != sizeof(token))
             return -LINUX_EFAULT;
@@ -12579,8 +12605,19 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
         darwin->entropy(bytes, sizeof(bytes));
         darwin_hex_encode(bytes, sizeof(bytes), token);
         error = kernel_ptable_issue_darwin_container(table, pid, (int32_t)request.pid, (uint32_t)request.version, canonical, token);
+        if (!error) return guest_copy_out(memory, request.output, token, sizeof(token));
+        if (error != -LINUX_ENOENT) return error;
+        // Unregistered container classes (e.g. DaemonData in /Library/Daemon Containers/<UUID>/Data)
+        // are issued by containermanagerd as scoped read-write file extensions.
+        char ext[KERNEL_DARWIN_FILE_EXTENSION_TOKEN];
+        if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(ext), GUEST_WRITE) != sizeof(ext))
+            return -LINUX_EFAULT;
+        uint8_t ext_bytes[(sizeof(ext) - 1) / 2];
+        darwin->entropy(ext_bytes, sizeof(ext_bytes));
+        darwin_hex_encode(ext_bytes, sizeof(ext_bytes), ext);
+        error = kernel_ptable_issue_darwin_extension(table, pid, (int32_t)request.pid, (uint32_t)request.version, canonical, 1, ext);
         if (error) return error;
-        return guest_copy_out(memory, request.output, token, sizeof(token));
+        return guest_copy_out(memory, request.output, ext, sizeof(ext));
     }
     // Accept macOS SANDBOX_EXTENSION_{CANONICAL,PREFIXMATCH,NO_REPORT,NOFOLLOW,NO_STORAGE_CLASS,USER_INTENT,MACL_LEARNING}
     // plus internal target flags (_to_self 0x10000, _to_process 0x20000) for file extension classes.
@@ -12596,8 +12633,8 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
     if (*path != '/') return -LINUX_EINVAL;
     char canonical[DARWIN_PATH_MAX];
     const char *mount_path = NULL;
-    int follow = (request.flags & 0x0008u) == 0;       // SANDBOX_EXTENSION_NOFOLLOW
-    int prefix_match = (request.flags & 0x0002u) != 0; // SANDBOX_EXTENSION_PREFIXMATCH
+    int follow = (request.flags & 0x0020u) == 0;       // SANDBOX_EXTENSION_NOFOLLOW
+    int prefix_match = (request.flags & 0x0004u) != 0; // SANDBOX_EXTENSION_PREFIXMATCH
     error = darwin_canonicalize_extension_path(task->process->files, path, follow, prefix_match, canonical, &mount_path);
     if (error) return error;
     int read_only = !strcmp(name, "com.apple.app-sandbox.read");
