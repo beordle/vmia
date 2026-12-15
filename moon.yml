@@ -167,7 +167,28 @@ tasks:
     script: |
       set -eu
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
-      sh runtime/tools/check_build.sh --all-quick "$VMIA_MOON_OUT/check"
+      sh runtime/tools/check_build.sh --all-quick --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/check"
+    options:
+      os: 'linux'
+      cache: false
+
+  # check-linux-quick in two halves, for the suites' shards (ci-linux-1..3 below): the WebAssembly
+  # and translator letters, which take the longest, and the rest. CHECK_REQUIRE: the letters that
+  # must not skip (check_build.sh --require), set by the project's runners.
+  check-linux-quick-wasm:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/check_build.sh --only V,X,H --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/check-wasm"
+    options:
+      os: 'linux'
+      cache: false
+
+  check-linux-quick-rest:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/check_build.sh --only A,B,G,C,D,E,W,L,R --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/check-rest"
     options:
       os: 'linux'
       cache: false
@@ -176,7 +197,7 @@ tasks:
     script: |
       set -eu
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
-      LEAK_CC="${LEAK_CC:-clang-18}" sh runtime/tools/check_build.sh --only K "$VMIA_MOON_OUT/leaks"
+      LEAK_CC="${LEAK_CC:-clang-18}" sh runtime/tools/check_build.sh --only K --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/leaks"
     options:
       os: 'linux'
       cache: false
@@ -186,14 +207,14 @@ tasks:
   check-linux-static:
     script: |
       set -eu
-      sh runtime/tools/check_build.sh --only J "$VMIA_MOON_OUT/static"
+      sh runtime/tools/check_build.sh --only J --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/static"
 
   # The parsers of what others send under libFuzzer (check F; runtime/refactor/54-fuzzing.md):
   # FUZZ_SECONDS each (30 by default). A long campaign: FUZZ_SECONDS=3600 sh tests/fuzz/run.sh OUT.
   check-linux-fuzz:
     script: |
       set -eu
-      FUZZ_CC="${FUZZ_CC:-clang-18}" sh runtime/tools/check_build.sh --only F "$VMIA_MOON_OUT/fuzz"
+      FUZZ_CC="${FUZZ_CC:-clang-18}" sh runtime/tools/check_build.sh --only F --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/fuzz"
     options:
       os: 'linux'
       cache: false
@@ -1401,7 +1422,24 @@ tasks:
   ci-linux:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'check-linux-quick', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan', 'check-linux-leak', 'check-linux-static', 'check-linux-fuzz', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
+    deps: ['ci-linux-1', 'ci-linux-2', 'ci-linux-3']
+
+  # ci-linux in three shards of about equal time, one to a runner (suites.yml's linux matrix;
+  # runtime/refactor/53-merge-queue.md, section 6.7). Together they are ci-linux, each task once.
+  ci-linux-1:
+    command: 'true'
+    inputs: []
+    deps: ['check-linux-leak', 'check-linux-fuzz', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan']
+
+  ci-linux-2:
+    command: 'true'
+    inputs: []
+    deps: ['check-linux-static', 'check-linux-quick-wasm']
+
+  ci-linux-3:
+    command: 'true'
+    inputs: []
+    deps: ['check-quick', 'check-linux-quick-rest', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
 
   ci-macos:
     command: 'true'
