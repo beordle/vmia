@@ -215,7 +215,14 @@ else
     printf '==> [4/4] C -> WASM 3-way parity skipped (zig not found)\n'
 fi
 
-printf '==> [5/5] A1 JS/C instrumentor parity & 3-engine VMIAWASM relay\n'
+printf '==> [5/6] A1 JS/C instrumentor parity & 3-engine VMIAWASM relay\n'
 sh tests/arch/wasm_jit_a1_interop.sh
+
+if [ -n "$zig" ] && command -v "$zig" >/dev/null 2>&1; then
+    printf '==> [6/6] B1 Cross-arch ELF IR JIT (x86-64 <-> AArch64)\n'
+    ZIG="$zig" sh tests/arch/ir_jit_cross_arch.sh
+else
+    printf '==> [6/6] B1 Cross-arch ELF IR JIT skipped (zig not found)\n'
+fi
 
 printf 'HOST_EMIT_UNIFIED_OK\n'

@@ -604,7 +604,7 @@ static int lift_insn(IrBlock *b, uint64_t pc, uint32_t insn, int superblock, uin
             // PC-rel addressing: ADR / ADRP
             int is_adrp = (int)sf;
             int64_t imm = sext((((uint64_t)((insn >> 5) & 0x7ffffu)) << 2) | ((insn >> 29) & 3u), 21);
-            uint64_t target = is_adrp ? ((pc & ~UINT64_C(0xfff)) + (uint64_t)(imm << 12)) : (pc + (uint64_t)imm);
+            uint64_t target = is_adrp ? ((pc & ~UINT64_C(0xfff)) + ((uint64_t)imm << 12)) : (pc + (uint64_t)imm);
             put_reg(b, rd, 1, 0, ir_const(b, IR_I64, target));
             return 0;
         }
