@@ -591,6 +591,7 @@ int main(int argc, char **argv) {
     const struct sockaddr_in *sin2 = (const struct sockaddr_in *)ai2->ai_addr;
     if (sin2->sin_addr.s_addr == 0 || ntohs(sin2->sin_port) != 443) return 72;
     freeaddrinfo(ai2);
+    if (getaddrinfo("localhost", "99999", &h2, &ai2) == 0 || getaddrinfo("localhost", "notaport", &h2, &ai2) == 0) return 81;
 
     struct termios tio;
     memset(&tio, 0xff, sizeof(tio));

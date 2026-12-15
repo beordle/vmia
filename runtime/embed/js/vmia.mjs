@@ -875,6 +875,28 @@ export class Vmia {
         if (a2) this.#nativeWasmSyncRange(proc, guestMem, a2, 4, toKernel);
         if (a4) this.#nativeWasmSyncRange(proc, guestMem, a4, 4, toKernel);
         return true;
+      case 221: { // execve(path, argv64, envp64)
+        if (toKernel) {
+          this.#nativeWasmSyncCstr(proc, guestMem, a0);
+          const syncStrVec64 = vecAddr => {
+            const base = Number(vecAddr) >>> 0;
+            if (!base) return;
+            const dv = new DataView(guestMem.buffer);
+            const maxLen = guestMem.buffer.byteLength;
+            let count = 0;
+            while (count < 4096 && base + (count + 1) * 8 <= maxLen) {
+              const ptr = Number(dv.getBigUint64(base + count * 8, true)) >>> 0;
+              count++;
+              if (ptr === 0) break;
+              this.#nativeWasmSyncCstr(proc, guestMem, ptr);
+            }
+            if (count > 0) this.#nativeWasmSyncRange(proc, guestMem, base, count * 8, true);
+          };
+          syncStrVec64(a1);
+          syncStrVec64(a2);
+        }
+        return true;
+      }
       case 260: // wait4
         if (!toKernel && retVal >= 0n) {
           if (a1) this.#nativeWasmSyncRange(proc, guestMem, a1, 4, false);

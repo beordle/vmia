@@ -2085,7 +2085,7 @@ static int vmia_dns_query_a(const char *name, struct in_addr *out) {
         if (poll(&pfd, 1, 2000) > 0 && (pfd.revents & POLLIN)) {
             unsigned char r[512];
             ssize_t rn = recvfrom(fd, r, sizeof(r), 0, NULL, NULL);
-            if (rn >= 12 && r[0] == q[0] && r[1] == q[1] && (r[3] & 0x0f) == 0) {
+            if (rn >= 12 && r[0] == q[0] && r[1] == q[1] && (r[2] & 0x80) != 0 && (r[3] & 0x0f) == 0) {
                 unsigned qd = ((unsigned)r[4] << 8) | r[5];
                 unsigned an = ((unsigned)r[6] << 8) | r[7];
                 size_t rp = 12;
@@ -2125,16 +2125,25 @@ static int vmia_dns_query_a(const char *name, struct in_addr *out) {
     return ok;
 }
 
-static unsigned vmia_parse_service_port(const char *service) {
-    if (!service || !*service) return 0;
-    if (isdigit((unsigned char)service[0])) return (unsigned)atoi(service);
-    if (strcasecmp(service, "http") == 0) return 80;
-    if (strcasecmp(service, "https") == 0) return 443;
-    if (strcasecmp(service, "domain") == 0 || strcasecmp(service, "dns") == 0) return 53;
-    if (strcasecmp(service, "ssh") == 0) return 22;
-    if (strcasecmp(service, "ftp") == 0) return 21;
-    if (strcasecmp(service, "smtp") == 0) return 25;
-    return 0;
+static int vmia_parse_service_port(const char *service, unsigned *out_port) {
+    if (!service || !*service) { *out_port = 0; return 0; }
+    if (isdigit((unsigned char)service[0])) {
+        unsigned long v = 0;
+        for (const char *p = service; *p; ++p) {
+            if (!isdigit((unsigned char)*p)) return -1;
+            v = v * 10ul + (unsigned long)(*p - '0');
+            if (v > 65535ul) return -1;
+        }
+        *out_port = (unsigned)v;
+        return 0;
+    }
+    if (strcasecmp(service, "http") == 0) { *out_port = 80; return 0; }
+    if (strcasecmp(service, "https") == 0) { *out_port = 443; return 0; }
+    if (strcasecmp(service, "domain") == 0 || strcasecmp(service, "dns") == 0) { *out_port = 53; return 0; }
+    if (strcasecmp(service, "ssh") == 0) { *out_port = 22; return 0; }
+    if (strcasecmp(service, "ftp") == 0) { *out_port = 21; return 0; }
+    if (strcasecmp(service, "smtp") == 0) { *out_port = 25; return 0; }
+    return -1;
 }
 
 int getaddrinfo(const char *node, const char *service,
@@ -2144,6 +2153,8 @@ int getaddrinfo(const char *node, const char *service,
     if (hints && hints->ai_family != AF_UNSPEC && hints->ai_family != AF_INET) {
         return EAI_FAMILY;
     }
+    unsigned port = 0;
+    if (vmia_parse_service_port(service, &port) != 0) return EAI_NONAME;
     struct in_addr a;
     if (!node) {
         a.s_addr = (hints && (hints->ai_flags & AI_PASSIVE))
@@ -2158,7 +2169,6 @@ int getaddrinfo(const char *node, const char *service,
     } else if (!vmia_lookup_hosts(node, &a) && !vmia_dns_query_a(node, &a)) {
         return EAI_NONAME;
     }
-    unsigned port = vmia_parse_service_port(service);
     struct addrinfo *ai = (struct addrinfo *)calloc(1, sizeof(*ai));
     struct sockaddr_in *sa = (struct sockaddr_in *)calloc(1, sizeof(*sa));
     if (!ai || !sa) { free(ai); free(sa); return EAI_MEMORY; }
@@ -2571,18 +2581,25 @@ FILE *popen(const char *command, const char *type) {
     }
     if (pid == 0) {
         if (is_read) {
-            dup2(fds[1], STDOUT_FILENO);
+            if (fds[1] != STDOUT_FILENO) {
+                dup2(fds[1], STDOUT_FILENO);
+                close(fds[1]);
+            }
+            if (fds[0] != STDOUT_FILENO) close(fds[0]);
         } else {
-            dup2(fds[0], STDIN_FILENO);
+            if (fds[0] != STDIN_FILENO) {
+                dup2(fds[0], STDIN_FILENO);
+                close(fds[0]);
+            }
+            if (fds[1] != STDIN_FILENO) close(fds[1]);
         }
-        close(fds[0]);
-        close(fds[1]);
         char *argv[] = { "sh", "-c", (char *)command, NULL };
         execve("/bin/sh", argv, __environ);
         _exit(127);
     }
     int keep_fd = is_read ? fds[0] : fds[1];
     close(is_read ? fds[1] : fds[0]);
+    (void)fcntl(keep_fd, F_SETFD, FD_CLOEXEC);
     FILE *fp = fdopen(keep_fd, is_read ? "r" : "w");
     if (!fp) {
         close(keep_fd);
