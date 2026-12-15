@@ -2880,10 +2880,69 @@ char *(getenv)(const char *name) {
     return vmia_lookup_env(name);
 }
 
+static char g_argv_buf[4096];
+static char *g_argv_ptrs[256];
+
+static void vmia_init_argv(int *out_argc, char ***out_argv) {
+    char *abuf = g_argv_buf;
+    size_t cap = sizeof(g_argv_buf);
+    size_t total = 0;
+    int fd = open("/proc/self/cmdline", O_RDONLY, 0);
+    if (fd >= 0) {
+        for (;;) {
+            if (total + 1 >= cap) {
+                size_t new_cap = cap * 2;
+                char *nb = (abuf == g_argv_buf) ? (char *)malloc(new_cap) : (char *)realloc(abuf, new_cap);
+                if (!nb) break;
+                if (abuf == g_argv_buf) memcpy(nb, g_argv_buf, total);
+                abuf = nb;
+                cap = new_cap;
+            }
+            ssize_t n = read(fd, abuf + total, cap - 1 - total);
+            if (n <= 0) break;
+            total += (size_t)n;
+        }
+        close(fd);
+    }
+    if (total == 0) {
+        g_argv_ptrs[0] = "guest.wasm";
+        g_argv_ptrs[1] = NULL;
+        *out_argc = 1;
+        *out_argv = g_argv_ptrs;
+        return;
+    }
+    abuf[total] = '\0';
+    char **ptrs = g_argv_ptrs;
+    size_t pcap = sizeof(g_argv_ptrs) / sizeof(g_argv_ptrs[0]);
+    size_t argc = 0;
+    size_t i = 0;
+    while (i < total) {
+        if (argc + 1 >= pcap) {
+            size_t new_pcap = pcap * 2;
+            char **np = (ptrs == g_argv_ptrs)
+                ? (char **)malloc(new_pcap * sizeof(char *))
+                : (char **)realloc(ptrs, new_pcap * sizeof(char *));
+            if (!np) break;
+            if (ptrs == g_argv_ptrs) memcpy(np, g_argv_ptrs, argc * sizeof(char *));
+            ptrs = np;
+            pcap = new_pcap;
+        }
+        ptrs[argc++] = &abuf[i];
+        while (i < total && abuf[i] != '\0') ++i;
+        ++i; // consume terminating NUL
+    }
+    ptrs[argc] = NULL;
+    *out_argc = (int)argc;
+    *out_argv = ptrs;
+}
+
 extern int main(int argc, char **argv);
 void _start(void) {
     vmia_init_environ();
-    char *argv[] = {"guest.wasm", NULL};
-    int rc = main(1, argv);
-    _exit(rc);
+    int argc = 1;
+    char **argv = g_argv_ptrs;
+    vmia_init_argv(&argc, &argv);
+    errno = 0;
+    int rc = main(argc, argv);
+    exit(rc);
 }

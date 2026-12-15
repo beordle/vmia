@@ -352,7 +352,17 @@ static int cmp_int(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    // 0. Real argc / argv passing (including spaces and empty string argument)
+    if (argc != 5 || !argv[0] || strcmp(argv[0], "/bin/main_libc_stress.wasm") != 0 ||
+        strcmp(argv[1], "--flag") != 0 || strcmp(argv[2], "hello world") != 0 ||
+        strcmp(argv[3], "") != 0 || strcmp(argv[4], "42") != 0 || argv[5] != NULL) {
+        fprintf(stderr, "argv mismatch: argc=%d a0=%s a1=%s a2=%s a3=%s a4=%s\\n",
+                argc, argc > 0 ? argv[0] : "", argc > 1 ? argv[1] : "",
+                argc > 2 ? argv[2] : "", argc > 3 ? argv[3] : "", argc > 4 ? argv[4] : "");
+        return 70;
+    }
+
     // 1. 20,000 live allocations + frees (would be O(n^2) with linear scan)
     enum { N = 20000 };
     void **ptrs = (void **)malloc(N * sizeof(void *));
@@ -678,14 +688,14 @@ const vmiaWasm = fs.readFileSync(vmiaWasmPath);
 const packBytes = fs.readFileSync(packPath);
 const dec = new TextDecoder();
 
-async function runProg(prog, extraArgs = []) {
+async function runProg(prog, extraArgs = [], progArgs = []) {
   let out = '', err = '';
   const vm = await Vmia.load(vmiaWasm, {
     stdout: b => { out += dec.decode(b, {stream: true}); },
     stderr: b => { err += dec.decode(b, {stream: true}); },
   });
   vm.image('root', packBytes);
-  const status = await vm.run(['run', '--root', 'root', ...extraArgs, prog]);
+  const status = await vm.run(['run', '--root', 'root', ...extraArgs, prog, ...progArgs]);
   return {status, out, err};
 }
 
@@ -744,7 +754,7 @@ async function runProg(prog, extraArgs = []) {
 // Run 5: libc O(1) malloc, aligned_alloc/realloc/free, calloc overflow, heapsort qsort, iterative fnmatch
 {
   const t0 = performance.now();
-  const r = await runProg('/bin/main_libc_stress.wasm');
+  const r = await runProg('/bin/main_libc_stress.wasm', [], ['--flag', 'hello world', '', '42']);
   const ms = performance.now() - t0;
   if (r.status !== 0 || r.out.trim() !== 'LIBC_STRESS_OK') {
     console.error('FAIL main_libc_stress status=', r.status, 'stdout=', r.out, 'stderr=', r.err);
