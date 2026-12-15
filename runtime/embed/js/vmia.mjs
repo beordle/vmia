@@ -403,6 +403,19 @@ export class Vmia {
   }
 
   #nativeWasmReadVfsFile(proc, entry, pathStr) {
+    if (pathStr === '/proc/self/environ' && typeof this.#exports.vmia_native_wasm_arg_pack === 'function') {
+      const cap = 65536;
+      const tmp = this.#exports.vmia_alloc(cap);
+      if (tmp) {
+        try {
+          const n = this.#exports.vmia_native_wasm_arg_pack(proc, 1, tmp, cap);
+          if (n > 0) return this.#bytes().slice(tmp, tmp + n);
+        } finally {
+          this.#exports.vmia_free(tmp);
+        }
+      }
+      return new Uint8Array(0);
+    }
     if (!entry.dlScratchBase) {
       const prevPages = entry.memory.grow(1);
       entry.dlScratchBase = (prevPages << 16) >>> 0;
@@ -1478,6 +1491,11 @@ export class Vmia {
 
   // Request a snapshot of the running native WASM guest at its next syscall boundary.
   snapshotNativeWasm({exit = false} = {}) {
+    if (this.#nativeSnapReq) {
+      const prev = this.#nativeSnapReq;
+      this.#nativeSnapReq = null;
+      prev?.reject?.(new Error('snapshot request superseded'));
+    }
     return new Promise((resolve, reject) => {
       this.#nativeSnapReq = {exit, resolve, reject};
     });

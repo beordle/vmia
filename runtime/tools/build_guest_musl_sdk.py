@@ -455,6 +455,7 @@ if [ "$IS_SHARED" = 1 ] || [ "$IS_DYNAMIC" = 1 ]; then CFLAGS_LIST+=(-fPIC); fi
 SRC_LIST=()
 OBJ_LIST=()
 LD_ARGS=()
+LD_SO_ARGS=()
 OUT_FILE="a.out"
 idx=0
 expect=""
@@ -493,7 +494,8 @@ for arg in "$@"; do
                 esac
             done
             IFS="$OLD_IFS" ;;
-        -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS+=("$arg") ;;
+        *.so|*.so.*) LD_SO_ARGS+=("$arg") ;;
+        -L*|-l*|*.o|*.a) LD_ARGS+=("$arg") ;;
         *.c|*.S|*.s) SRC_LIST+=("$arg") ;;
         *) CFLAGS_LIST+=("$arg") ;;
     esac
@@ -505,18 +507,18 @@ for src in "${{SRC_LIST[@]}}"; do
     OBJ_LIST+=("$obj")
 done
 if [ "$IS_SHARED" = 1 ]; then
-    "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" -o "$OUT_FILE"
+    "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" -o "$OUT_FILE"
     exit $?
 fi
 if [ "$IS_DYNAMIC" = 1 ]; then
     "$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
         --import-memory --import-table --unresolved-symbols=import-dynamic \\
-        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
     exit $?
 fi
 "$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
     --global-base=65536 --table-base=16 -z stack-size=262144 \\
-    "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+    "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
 """
         write_exec(os.path.join(bin_dir, "wasm32-vmia-musl-cc"), cc_wrapper)
@@ -554,6 +556,7 @@ OBJ_LIST=()
 CFLAGS_LIST=()
 CCFLAGS_LIST=()
 LD_ARGS=()
+LD_SO_ARGS=()
 if [ "$IS_SHARED" = 1 ] || [ "$IS_DYNAMIC" = 1 ]; then
     CFLAGS_LIST+=(-fPIC)
     CCFLAGS_LIST+=(-fPIC)
@@ -593,7 +596,8 @@ for arg in "$@"; do
                 esac
             done
             IFS="$OLD_IFS" ;;
-        -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS+=("$arg") ;;
+        *.so|*.so.*) LD_SO_ARGS+=("$arg") ;;
+        -L*|-l*|*.o|*.a) LD_ARGS+=("$arg") ;;
         -I|-D|-U|-isystem|-idirafter|-iquote|-imacros|-include|-MF|-MT|-MQ|-x|-mllvm|-Xclang)
             CFLAGS_LIST+=("$arg")
             CCFLAGS_LIST+=("$arg")
@@ -622,21 +626,20 @@ for src in "${{SRC_LIST[@]}}"; do
 done
 if [ "$IS_SHARED" = 1 ]; then
     "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic \\
-        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" -o "$OUT_FILE"
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" -o "$OUT_FILE"
     exit $?
 fi
 if [ "$IS_DYNAMIC" = 1 ]; then
     "$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
         --import-memory --import-table --unresolved-symbols=import-dynamic \\
-        -u __cxa_throw -u __cxa_begin_catch -u __cxa_end_catch -u __cxa_allocate_exception \\
-        -u _ZTISt9exception -u _Znwm -u _ZTISt13runtime_error -u _ZTVSt12length_error \\
-        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
-        --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" \\
+        --whole-archive "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" "$SYSROOT/usr/lib/libc.a" --no-whole-archive \\
+        "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
     exit $?
 fi
 "$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
     --global-base=65536 --table-base=16 -z stack-size=262144 \\
-    "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
+    "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
     "$SYSROOT/usr/lib/eh_tags_static.o" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
 """

@@ -167,6 +167,8 @@ typedef struct {
     size_t len;
     int fd;
     int64_t offset;
+    uint64_t last_hash;
+    size_t last_len;
 } vmia_shm_t;
 
 static vmia_shm_t g_shm[32];
@@ -174,7 +176,17 @@ static uintptr_t g_brk_start = 0;
 static uintptr_t g_brk_cur = 0;
 static uintptr_t g_brk_end = 0;
 
-static void vmia_flush_one_shm(const vmia_shm_t *s) {
+static uint64_t vmia_shm_hash(const void *p, size_t n) {
+    const unsigned char *b = (const unsigned char *)p;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void vmia_flush_one_shm(vmia_shm_t *s) {
     if (!s->addr || s->fd < 0) return;
     /* Clamp flush size to current file size (handles ftruncate grow/shrink without re-extending). */
     unsigned char st_buf[128];
@@ -187,8 +199,13 @@ static void vmia_flush_one_shm(const vmia_shm_t *s) {
         if (avail < flen) flen = (size_t)avail;
     }
     if (flen > 0) {
-        (void)vmia_syscall(VNR_PWRITE64, s->fd, (int64_t)(uintptr_t)s->addr,
-                           (int64_t)flen, s->offset, 0, 0);
+        uint64_t cur_hash = vmia_shm_hash(s->addr, flen);
+        if (cur_hash != s->last_hash || flen != s->last_len) {
+            (void)vmia_syscall(VNR_PWRITE64, s->fd, (int64_t)(uintptr_t)s->addr,
+                               (int64_t)flen, s->offset, 0, 0);
+            s->last_hash = cur_hash;
+            s->last_len = flen;
+        }
     }
 }
 
@@ -261,6 +278,8 @@ static long vmia_sys_mmap(size_t length, int prot, int flags, int fd, int64_t of
                     g_shm[i].len = length;
                     g_shm[i].fd = dup_fd;
                     g_shm[i].offset = offset;
+                    g_shm[i].last_hash = vmia_shm_hash(buf, got);
+                    g_shm[i].last_len = got;
                 }
                 break;
             }

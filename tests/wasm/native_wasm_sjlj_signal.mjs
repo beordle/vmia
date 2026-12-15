@@ -1238,9 +1238,10 @@ int main() {
 }
 `);
 
-// Test 47: C++ .so whose constructor throws a custom exception class defined in the .so
+// Test 47 + 56: C++ .so whose constructor throws a custom exception + cross-DSO dynamic_cast & generic_category
 fs.writeFileSync(path.join(srcDir, 'libctor_throw.cpp'), `
 #include <exception>
+#include <system_error>
 struct SoCtorErr : public std::exception {
     const char *what() const noexcept override { return "SO_CTOR_BOOM"; }
 };
@@ -1251,19 +1252,47 @@ static Thrower g_thrower;
 extern "C" int libctor_throw_dummy() { return 1; }
 `);
 
+fs.writeFileSync(path.join(srcDir, 'libcpp_rtti.cpp'), `
+#include <system_error>
+struct Base { virtual ~Base() = default; virtual int id() const = 0; };
+struct Derived : public Base { int id() const override { return 99; } };
+extern "C" Base *make_so_derived() {
+    static Derived d; // exercises __cxa_guard_acquire/release
+    return &d;
+}
+extern "C" const std::error_category *so_generic_cat() {
+    return &std::generic_category();
+}
+`);
+
 fs.writeFileSync(path.join(srcDir, 'test_ctor_throw.cpp'), `
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
 #include <exception>
+#include <system_error>
+struct Base { virtual ~Base() = default; virtual int id() const = 0; };
+struct Other : public Base { int id() const override { return 1; } };
 int main() {
+    // 1. Cross-DSO ctor throw caught as std::exception
     try {
         (void)dlopen("/lib/wasm32/libctor_throw.so", RTLD_NOW | RTLD_GLOBAL);
         return 1;
     } catch (const std::exception &e) {
-        std::printf("CTOR_THROW_OK:%s\\n", e.what());
-        return std::strcmp(e.what(), "SO_CTOR_BOOM") == 0 ? 0 : 2;
+        if (std::strcmp(e.what(), "SO_CTOR_BOOM") != 0) return 2;
     }
+    // 2. Cross-DSO dynamic_cast + unified std::generic_category() singleton + __cxa_guard
+    void *h = dlopen("/lib/wasm32/libcpp_rtti.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!h) return 3;
+    auto mk = reinterpret_cast<Base *(*)()>(dlsym(h, "make_so_derived"));
+    auto gc = reinterpret_cast<const std::error_category *(*)()>(dlsym(h, "so_generic_cat"));
+    if (!mk || !gc) return 4;
+    Base *b = mk();
+    if (!b || b->id() != 99) return 5;
+    if (dynamic_cast<Other *>(b) != nullptr) return 6;
+    if (gc() != &std::generic_category()) return 7;
+    std::printf("CTOR_THROW_OK:SO_CTOR_BOOM,RTTI_OK\\n");
+    return 0;
 }
 `);
 
@@ -1398,13 +1427,29 @@ int main(int argc, char **argv) {
         }
         int st = 0;
         waitpid(pid, &st, 0);
-        // Unrelated write(1) in parent must NOT flush parent's stale MAP_SHARED buffer over child's data!
+        // Both printf() AND munmap() in the unmodified parent must NOT clobber child's MAP_SHARED data!
         printf("PARENT_LOG\\n");
         fflush(stdout);
+        munmap(p, 4096);
         char chk[17] = {0};
         if (pread(fd, chk, 16, 0) != 16) return 5;
         printf("FORK_SHM_OK:%s\\n", chk);
         return 0;
+    }
+
+    if (strcmp(mode, "execve_ldpath") == 0) {
+        if (argc >= 3 && strcmp(argv[2], "child") == 0) {
+            void *h = dlopen("libextra_env.so", RTLD_NOW | RTLD_LOCAL);
+            if (!h) return 1;
+            int (*fn)(void) = (int (*)(void))dlsym(h, "same_sym");
+            if (!fn || fn() != 111) return 2;
+            printf("EXEC_LDPATH_OK:%d\\n", fn());
+            return 0;
+        }
+        char *nargv[] = { "/bin/test_rt7", "execve_ldpath", "child", NULL };
+        char *nenvp[] = { "LD_LIBRARY_PATH=/opt/dyn_extra", NULL };
+        execve("/bin/test_rt7", nargv, nenvp);
+        return 3;
     }
 
     if (strcmp(mode, "a_crash_trap") == 0) {
@@ -1433,7 +1478,10 @@ const libRt3Path = path.join(rootDir, 'lib', 'wasm32', 'libtest_rt3.so');
 const libLocalGotPath = path.join(rootDir, 'lib', 'wasm32', 'liblocal_got.so');
 const libCtorExitPath = path.join(rootDir, 'lib', 'wasm32', 'libctor_exit.so');
 const libCtorThrowPath = path.join(rootDir, 'lib', 'wasm32', 'libctor_throw.so');
+const libCppRttiPath = path.join(rootDir, 'lib', 'wasm32', 'libcpp_rtti.so');
 const libPromoAPath = path.join(rootDir, 'lib', 'wasm32', 'libpromo_a.so');
+fs.mkdirSync(path.join(rootDir, 'opt', 'dyn_extra'), { recursive: true });
+const libExtraEnvPath = path.join(rootDir, 'opt', 'dyn_extra', 'libextra_env.so');
 const libPromoBPath = path.join(rootDir, 'lib', 'wasm32', 'libpromo_b.so');
 const libCtorLibcPath = path.join(rootDir, 'lib', 'wasm32', 'libctor_libc.so');
 const libCtorExecPath = path.join(rootDir, 'lib', 'wasm32', 'libctor_exec.so');
@@ -1455,7 +1503,9 @@ execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libtest_rt3.c'), '-o'
 execFileSync(vmiaCc, ['-O2', '-shared', '-Wl,-soname=liblocal_got.so', path.join(srcDir, 'liblocal_got.c'), '-o', libLocalGotPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-shared', '-Wl,-soname', '-Wl,libctor_exit.so', path.join(srcDir, 'libctor_exit.c'), '-o', libCtorExitPath], { stdio: 'inherit' });
 execFileSync(vmiaCxx, ['-O2', '-std=c++17', '-shared', path.join(srcDir, 'libctor_throw.cpp'), '-o', libCtorThrowPath], { stdio: 'inherit' });
+execFileSync(vmiaCxx, ['-O2', '-std=c++17', '-shared', path.join(srcDir, 'libcpp_rtti.cpp'), '-o', libCppRttiPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libpromo_a.c'), '-o', libPromoAPath], { stdio: 'inherit' });
+fs.copyFileSync(libPromoAPath, libExtraEnvPath);
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libpromo_b.c'), '-o', libPromoBPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libctor_libc.c'), '-o', libCtorLibcPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libctor_exec.c'), '-o', libCtorExecPath], { stdio: 'inherit' });
@@ -1731,8 +1781,8 @@ await runCheck('cxx_stdint_and_quoted_flags', '/bin/test_rt6_cpp', [], 0, 'CXX_R
   new WebAssembly.Module(inst.bytes); // throws CompileError if broken
 }
 
-// Runs 47..55: Round-6 runtime stress & Round-5 fix locks
-await runCheck('dlopen_ctor_cpp_throw', '/bin/test_ctor_throw', [], 0, 'CTOR_THROW_OK:SO_CTOR_BOOM');
+// Runs 47..56: Round-6 runtime stress & generalization locks
+await runCheck('dlopen_ctor_cpp_throw_and_rtti', '/bin/test_ctor_throw', [], 0, 'CTOR_THROW_OK:SO_CTOR_BOOM,RTTI_OK');
 await runCheck('rtld_promote_fork', '/bin/test_rt7', ['rtld_promote_fork'], 0, 'PROMO_FORK_OK:111,222');
 await runCheck('sysv_msg_queue_abi', '/bin/test_rt7', ['sysv_msg'], 0, 'SYSV_MSG_OK:42,MSG_ABI_64_OK!!');
 // Run 50: snapshotNativeWasm() on PIC guest rejects cleanly AND guest survives to exit 0
@@ -1815,5 +1865,7 @@ await runCheck('fork_shm_no_clobber', '/bin/test_rt7', ['fork_shm_no_clobber'], 
 await runCheck('a_crash_trap', '/bin/test_rt7', ['a_crash_trap'], 134, null);
 // Run 55: .so constructor calling execve() replaces the process cleanly (not swallowed by loadLibrary)
 await runCheck('dlopen_ctor_execve', '/bin/test_rt7', ['ctor_execve'], 0, 'CTOR_EXEC_OK:1');
+// Run 56: post-execve LD_LIBRARY_PATH in envp works for bare-name dlopen()
+await runCheck('execve_ld_library_path', '/bin/test_rt7', ['execve_ldpath'], 0, 'EXEC_LDPATH_OK:111');
 
-console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (55 cases locked) ok');
+console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (56 cases locked) ok');
