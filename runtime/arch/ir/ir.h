@@ -79,6 +79,10 @@ typedef uint32_t IrValue;
     X(VEXTMUL)      /* v128: widening mul; aux = src_log2(0..2) | (unsigned<<2) | (high<<3)      */ \
     X(VSPLAT)       /* v128: splat scalar a (i32 for aux 0..2, i64 for aux 3) to 2^aux lanes     */ \
     X(VSHLI) X(VSHRI) X(VSARI) /* v128 lanes of 2^aux bytes by count b (i64); past the lane: 0 or sign */ \
+    X(VSHLV) X(VSHRV) X(VSARV) /* v128 lanes of 2^aux bytes (aux 2..3) by unsigned count lane of b */ \
+    X(VPACKSS) X(VPACKUS) /* v128 narrow signed lanes of 2^aux bytes (aux 1..2) of a, b w/ sat    */ \
+    X(VPMADDWD)     /* v128: 4x i32 pairwise sum of signed i16 products of a and b               */ \
+    X(VPSADBW)      /* v128: 2x i64 sum of unsigned byte absolute differences of a and b         */ \
     X(VBSHL) X(VBSHR) /* v128 by imm bytes                                                        */ \
     X(VSHUF32)      /* v128: lane i of 4 bytes is lane (imm >> 2i) & 3 of a                      */ \
     X(VUNPCKL) X(VUNPCKH) /* v128: lanes of 2^aux bytes of the low (high) halves interleaved, a first */ \
@@ -209,6 +213,7 @@ typedef enum {
     IR_SIMD_SQRT, IR_SIMD_DOT, IR_SIMD_FROM_INT, IR_SIMD_TO_INT, IR_SIMD_RESIZE,
     IR_SIMD_MIN, IR_SIMD_MAX, IR_SIMD_CMP, IR_SIMD_FLAGS,
     IR_SIMD_SHUFFLE, IR_SIMD_SWIZZLE, IR_SIMD_BLEND, IR_SIMD_MOVEMASK,
+    IR_SIMD_FMA, IR_SIMD_AES, IR_SIMD_CLMUL, IR_SIMD_CRC32,
 } IrSimdOp;
 
 typedef struct IrSimdCall {
@@ -225,9 +230,11 @@ typedef struct IrSimdCall {
     uint8_t lanes[16];
     uint16_t clear;
     uint8_t index_mask; // SWIZZLE: mask each source byte before indexing dst
-    // Variable blend selects src on a set sign bit in the mask register.
+    // Variable blend selects src on a set sign bit in the mask register; FMA stages VEX.vvvv here.
     uint32_t mask_reg;
-    uint8_t blend_shift; // log2 of mask lane width in bytes
+    uint8_t blend_shift; // log2 of mask lane width in bytes (or CRC32 data size log2: 0..3)
+    uint8_t fma_order, fma_kind; // FMA: 0=132, 1=213, 2=231; kind: 0=madd,1=msub,2=nmadd,3=nmsub,4=maddsub,5=msubadd
+    uint8_t aes_kind, clmul_imm; // AES: 0=enc,1=enclast,2=dec,3=declast,4=imc; CLMUL: imm8
 } IrSimdCall;
 
 // The guest state's layout, as its front end defines it.

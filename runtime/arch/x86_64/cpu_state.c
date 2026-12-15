@@ -121,9 +121,17 @@ static int simd_call(uint16_t id, uint64_t desc, uint64_t src, uint64_t imm, IrS
         [X86_SSE_PSHUFB] = {.op = IR_SIMD_SWIZZLE},
         [X86_SSE_BLENDVPS] = {.op = IR_SIMD_BLEND}, [X86_SSE_BLENDVPD] = {.op = IR_SIMD_BLEND},
         [X86_SSE_PBLENDVB] = {.op = IR_SIMD_BLEND},
+        [X86_SSE_FMA] = {.op = IR_SIMD_FMA},
+        [X86_SSE_AESENC] = {.op = IR_SIMD_AES}, [X86_SSE_AESENCLAST] = {.op = IR_SIMD_AES},
+        [X86_SSE_AESDEC] = {.op = IR_SIMD_AES}, [X86_SSE_AESDECLAST] = {.op = IR_SIMD_AES},
+        [X86_SSE_AESIMC] = {.op = IR_SIMD_AES},
+        [X86_SSE_PCLMULQDQ] = {.op = IR_SIMD_CLMUL},
+        [X86_SSE_CRC32] = {.op = IR_SIMD_CRC32},
     };
     unsigned op = (unsigned)(desc & 0xffff);
     if (op >= X86_SSE_OP_COUNT || ops[op].op == IR_SIMD_NONE) return 0;
+    if (op == X86_SSE_FMA && !(desc & X86_SSE_VEX)) return 0;
+    if (op == X86_SSE_CRC32 && imm != 1 && imm != 2 && imm != 4 && imm != 8) return 0;
     // Arithmetic requires masked exceptions, nearest rounding and sticky PE.
     // Comparisons of ordinary operands need no particular rounding mode.
     *out = (IrSimdCall){
@@ -136,6 +144,20 @@ static int simd_call(uint16_t id, uint64_t desc, uint64_t src, uint64_t imm, IrS
         .products = (imm >> 4) & 15, .outputs = imm & 15,
         .predicate = imm & 7, .less = 1, .equal = 0x40,
     };
+    if (out->op == IR_SIMD_FMA) {
+        out->scalar = (imm & X86_FMA_SCALAR) != 0;
+        out->lane64 = (imm & X86_FMA_DOUBLE) != 0;
+        out->mask_reg = X86_SLOT_VEX_THIRD + (desc & X86_SSE_HIGH ? 16u : 0u);
+        out->fma_order = (uint8_t)(imm & X86_FMA_ORDER);
+        out->fma_kind = (uint8_t)((imm & X86_FMA_KIND) >> 2);
+        if (out->fma_order > 2u || out->fma_kind > 5u) return 0;
+    } else if (out->op == IR_SIMD_AES) {
+        out->aes_kind = (uint8_t)(op - X86_SSE_AESENC);
+    } else if (out->op == IR_SIMD_CLMUL) {
+        out->clmul_imm = (uint8_t)(imm & 0xffu);
+    } else if (out->op == IR_SIMD_CRC32) {
+        out->blend_shift = imm == 1 ? 0 : imm == 2 ? 1 : imm == 4 ? 2 : 3;
+    }
     if (out->op == IR_SIMD_BLEND) {
         out->mask_reg = desc & X86_SSE_VEX ? X86_SLOT_VEX_THIRD + (desc & X86_SSE_HIGH ? 16u : 0u) : X86_SLOT_XMM(0);
         out->blend_shift = op == X86_SSE_PBLENDVB ? 0 : op == X86_SSE_BLENDVPS ? 2 : 3;

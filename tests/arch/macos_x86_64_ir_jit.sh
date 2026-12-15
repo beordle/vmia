@@ -1338,6 +1338,80 @@ EOF
 "$zig" cc -target x86_64-linux-musl -O2 -mavx2 -fno-sanitize=undefined -fPIE -static-pie \
     "$out/avx2_ras.c" -o "$out/root/avx2_ras.elf"
 
+# ---- 7. FMA3 + AES-NI + PCLMULQDQ + CRC32C + AVX2 Media & V128 RA Benchmark ----
+cat >"$out/fma_crypto_media.c" <<'EOF'
+#include <immintrin.h>
+#include <stdint.h>
+#include <stdio.h>
+
+__attribute__((noinline)) static uint64_t fma_media_crypto_kernel(uint32_t rounds) {
+    _Alignas(16) static const uint8_t rk0[16] = {0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f};
+    _Alignas(16) static const uint8_t rk1[16] = {0xd6,0xaa,0x74,0xfd,0xd2,0xaf,0x72,0xfa,0xda,0xa6,0x78,0xf1,0xd6,0xab,0x76,0xfe};
+    _Alignas(16) static const uint8_t rk2[16] = {0xb6,0x92,0xcf,0x0b,0x64,0x3d,0xbd,0xf1,0xbe,0x9b,0xc5,0x00,0x68,0x30,0xb3,0xfe};
+
+    __m128i aes_s = _mm_set_epi64x((long long)UINT64_C(0x0011223344556677), (long long)UINT64_C(0x8899aabbccddeeff));
+    __m128i k0 = _mm_load_si128((const __m128i *)rk0);
+    __m128i k1 = _mm_load_si128((const __m128i *)rk1);
+    __m128i k2 = _mm_load_si128((const __m128i *)rk2);
+    __m128i dk1 = _mm_aesimc_si128(k1);
+
+    __m256 fa = _mm256_set_ps(1.125f, -2.25f, 3.375f, -0.5f, 0.75f, 4.5f, -1.75f, 2.5f);
+    __m256 fb = _mm256_set_ps(0.5f,   -0.25f, 0.75f,  1.25f, -0.5f, 0.25f, -0.5f, 0.875f);
+    __m256 fc = _mm256_set_ps(0.25f,   1.5f, -2.0f,   0.125f, 3.0f, -1.25f, 0.5f, -0.75f);
+    __m256 scale = _mm256_set1_ps(0.5f);
+
+    __m256i va = _mm256_set_epi16(-32000, -129, 127, 255, -1024, 2048, -77, 30000,
+                                  15, -256, 512, -16384, 8192, -33, 199, -4096);
+    __m256i vb = _mm256_set_epi16(123, -456, 789, -321, 654, -987, 111, -222,
+                                  333, -444, 555, -666, 777, -888, 999, -1001);
+    __m256i sh = _mm256_set_epi32(7, 0, 13, 3, 19, 1, 5, 11);
+    __m256i pm = _mm256_set_epi32(2, 7, 0, 5, 6, 1, 4, 3);
+    uint64_t crc = 0xffffffffULL;
+
+    for (uint32_t i = 0; i < rounds; ++i) {
+        // Multi-instruction FMA3 chain (stays in host vector regs across block via V128 PUT->GET forwarding + RA):
+        __m256 t0 = _mm256_fmadd_ps(fa, fb, fc);
+        __m256 t1 = _mm256_fmsub_ps(t0, scale, fb);
+        __m256 t2 = _mm256_fnmadd_ps(t1, scale, fc);
+        fa = _mm256_fmaddsub_ps(t2, scale, fb);
+        fc = _mm256_permutevar8x32_ps(t1, pm);
+
+        // AVX2 media narrowing / multiply-add / high-multiply / SAD / variable shift chain:
+        __m256i m0 = _mm256_madd_epi16(va, vb);
+        __m256i m1 = _mm256_maddubs_epi16(va, vb);
+        __m256i h0 = _mm256_mulhi_epi16(m1, vb);
+        __m256i s0 = _mm256_srav_epi32(m0, sh);
+        __m256i s1 = _mm256_sllv_epi32(s0, sh);
+        __m256i pk = _mm256_packus_epi16(_mm256_packs_epi32(m0, s1), h0);
+        __m256i sd = _mm256_sad_epu8(pk, vb);
+        va = _mm256_permutevar8x32_epi32(_mm256_xor_si256(pk, sd), pm);
+        vb = _mm256_add_epi16(vb, h0);
+
+        // AES-NI + PCLMULQDQ + CRC32C hardware crypto/checksum chain:
+        aes_s = _mm_aesenc_si128(aes_s, k1);
+        aes_s = _mm_aesenclast_si128(aes_s, k2);
+        aes_s = _mm_aesdec_si128(aes_s, dk1);
+        aes_s = _mm_xor_si128(_mm_aesdeclast_si128(aes_s, k0), _mm_clmulepi64_si128(aes_s, k1, 0x01));
+        crc = _mm_crc32_u64(crc, (uint64_t)i ^ UINT64_C(0x9e3779b97f4a7c15));
+    }
+
+    _Alignas(32) uint64_t fq[4], iq[4];
+    _Alignas(16) uint64_t aq[2];
+    _mm256_store_si256((__m256i *)fq, _mm256_castps_si256(_mm256_xor_ps(fa, fc)));
+    _mm256_store_si256((__m256i *)iq, _mm256_xor_si256(va, vb));
+    _mm_store_si128((__m128i *)aq, aes_s);
+    return fq[0] ^ fq[1] ^ fq[2] ^ fq[3] ^ iq[0] ^ iq[1] ^ iq[2] ^ iq[3] ^ aq[0] ^ aq[1] ^ crc;
+}
+
+int main(void) {
+    uint64_t h = fma_media_crypto_kernel(200000);
+    printf("FMA_CRYPTO_MEDIA_OK hash=%016llx\n", (unsigned long long)h);
+    return 0;
+}
+EOF
+"$zig" cc -target x86_64-linux-musl -O2 -mavx2 -mfma -maes -mpclmul -msse4.2 -fno-sanitize=undefined -fPIE -static-pie \
+    "$out/fma_crypto_media.c" -o "$out/root/fma_crypto_media.elf"
+
 python3 - "$vmia_arm64" "$vmia_rosetta" "$out/root" "$out" <<'PY'
 import glob, os, re, subprocess, sys, time
 
@@ -1431,6 +1505,11 @@ assert rc_avc == 0 and "AVX2_RAS_OK " in out_avc, f"avx2_ras cold rc={rc_avc} ou
 rc_avw, out_avw, t_avw = run("VMIA arm64 AVX2+RAS (warm)", [vmia_arm64, "run", "--root", root, "/avx2_ras.elf"])
 assert rc_avw == 0 and out_avw == out_avc, f"avx2_ras warm rc={rc_avw} out={out_avw!r}"
 
+rc_fmc, out_fmc, t_fmc = run("VMIA arm64 FMA+AES+Media (cold)", [vmia_arm64, "run", "--root", root, "/fma_crypto_media.elf"])
+assert rc_fmc == 0 and "FMA_CRYPTO_MEDIA_OK " in out_fmc, f"fma_crypto_media cold rc={rc_fmc} out={out_fmc!r}"
+rc_fmw, out_fmw, t_fmw = run("VMIA arm64 FMA+AES+Media (warm)", [vmia_arm64, "run", "--root", root, "/fma_crypto_media.elf"])
+assert rc_fmw == 0 and out_fmw == out_fmc, f"fma_crypto_media warm rc={rc_fmw} out={out_fmw!r}"
+
 if vmia_rosetta:
     rc_r, out_r, t_r = run("VMIA Rosetta 2 (x86_64)", [vmia_rosetta, "run", "--root", root, "/bench.elf"])
     assert rc_r == 42, f"rosetta rc={rc_r}"
@@ -1439,6 +1518,9 @@ if vmia_rosetta:
     rc_avr, out_avr, t_avr = run("VMIA Rosetta 2 AVX2+RAS", [vmia_rosetta, "run", "--root", root, "/avx2_ras.elf"])
     assert rc_avr == 0 and out_avr == out_avc, f"avx2_ras rosetta mismatch: {out_avc!r} != {out_avr!r}"
     print(f"  Parity (AVX2+RAS): EXACT MATCH | Cold {t_avc:.1f}ms / Warm {t_avw:.1f}ms vs Rosetta2 {t_avr:.1f}ms ({t_avw / t_avr:.2f}x)")
+    rc_fmr, out_fmr, t_fmr = run("VMIA Rosetta 2 FMA+AES+Media", [vmia_rosetta, "run", "--root", root, "/fma_crypto_media.elf"])
+    assert rc_fmr == 0 and out_fmr == out_fmc, f"fma_crypto_media rosetta mismatch: {out_fmc!r} != {out_fmr!r}"
+    print(f"  Parity (FMA+AES+Media): EXACT MATCH | Cold {t_fmc:.1f}ms / Warm {t_fmw:.1f}ms vs Rosetta2 {t_fmr:.1f}ms ({t_fmw / t_fmr:.2f}x)")
 PY
 
 printf 'MACOS_X86_64_IR_JIT_OK\n'

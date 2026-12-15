@@ -55,8 +55,10 @@ The first public development line. Everything below is new to users of this repo
   (`PT_INTERP`, `dlopen`), `fork`/`vfork`/`execve`, `pthreads`, Linux signal frames
   (`rt_sigaction`/`sigaltstack`), and a lock-free cross-process shared machine-code cache
   (`IrJitShare`) with deterministic `.so` base-address hinting, ASLR-safe `$VMIA_HOME` disk
-  persistence across invocations, a 16-entry inline Return Address Stack (RAS), and native host
-  vector lowering for packed integer SIMD and 256-bit AVX/AVX2 instructions.
+  persistence across invocations, a 16-entry inline Return Address Stack (RAS), block-local SSA
+  `IR_V128` vector register allocation (`v16..v31` / `xmm4..xmm15`) with intra-block vector state
+  forwarding, and native host lowering for packed integer/media SIMD, 256-bit AVX/AVX2, FMA3, and
+  hardware `CRC32C` / AES-NI / `PCLMULQDQ` instructions.
 
 ### Changed
 

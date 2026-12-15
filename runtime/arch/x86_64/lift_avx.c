@@ -261,6 +261,16 @@ static IrValue permute_qpair(Lift *l, IrValue lo, IrValue hi, unsigned s0, unsig
     return ir_vec(l->b, IR_VUNPCKL, 3, a0, a1);
 }
 
+static IrValue permute_dwords128(Lift *l, IrValue lo, IrValue hi, IrValue idx,
+                                 IrValue m7, IrValue mul4, IrValue add0123, IrValue x10) {
+    IrBlock *b = l->b;
+    IrValue k = ir_bin(b, IR_AND, idx, m7);
+    IrValue bidx = ir_vec(b, IR_VADD, 2, ir_vec(b, IR_VMUL, 2, k, mul4), add0123);
+    IrValue r0 = ir_vec(b, IR_VSWIZZLE, 0, lo, bidx);
+    IrValue r1 = ir_vec(b, IR_VSWIZZLE, 0, hi, ir_bin(b, IR_XOR, bidx, x10));
+    return ir_bin(b, IR_OR, r0, r1);
+}
+
 // VPERMD, VPERMPS (map 2 36, 16), VPERMQ, VPERMPD (map 3 00, 01): 256 bits only.
 static void permute(Lift *l, int qwords) {
     IrValue lo, hi;
@@ -272,12 +282,15 @@ static void permute(Lift *l, int qwords) {
         set_ymm(l, reg_of(l), out_lo, out_hi);
         return;
     }
-    lift_put(l, X86_AVX_SLOT_B, lo);
-    lift_put(l, X86_AVX_SLOT_B + 16, hi);
-    lift_put(l, X86_AVX_SLOT_A, xmm(l, vvvv(l)));
-    lift_put(l, X86_AVX_SLOT_A + 16, ymmh(l, vvvv(l)));
-    uint64_t desc = X86_AVX_PERMD | reg_of(l) << 8;
-    call(l, &x86_avx_helper, desc, K64(l, 0), K64(l, 0));
+    IrBlock *b = l->b;
+    unsigned v = vvvv(l);
+    IrValue m7 = ir_vec(b, IR_VSPLAT, 2, lift_const(l, IR_I32, 7u), IR_NONE);
+    IrValue mul4 = ir_vec(b, IR_VSPLAT, 2, lift_const(l, IR_I32, 0x04040404u), IR_NONE);
+    IrValue add0123 = ir_vec(b, IR_VSPLAT, 2, lift_const(l, IR_I32, 0x03020100u), IR_NONE);
+    IrValue x10 = ir_vec(b, IR_VSPLAT, 0, lift_const(l, IR_I32, 0x10u), IR_NONE);
+    IrValue out_lo = permute_dwords128(l, lo, hi, xmm(l, v), m7, mul4, add0123, x10);
+    IrValue out_hi = permute_dwords128(l, lo, hi, ymmh(l, v), m7, mul4, add0123, x10);
+    set_ymm(l, reg_of(l), out_lo, out_hi);
 }
 
 // VBLENDVPS, VBLENDVPD, VPBLENDVB (map 3 4A, 4B, 4C): the mask is the register in imm8's bits 4..7.
