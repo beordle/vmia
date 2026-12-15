@@ -698,6 +698,28 @@ stream: Operation not permitted`，`tests/release/macos_cross.sh` 的
 Mac 上由 `macos-cross` 的 Intel runner 确认。
 Linux 验证入口为 `tests/snapshot-lazy/run_linux_qemu.sh`。
 
+### Darwin 上恢复的子进程的结束
+
+Darwin 上 fork 出的进程的结束由监管进程证实、由父进程的 worker 导入表里
+（`host/darwin/instance_shared.c` 的 `darwin_instance_shared_import`）；父 worker 的 kqueue
+看着它的宿主子进程，一个结束就敲 relay，relay 导入，表唤醒父进程的 `wait`。会话快照恢复出的
+其他成员由监管进程启动，不是父 worker 的宿主子进程，原来没有事件告诉父 worker：只有 relay
+每次被敲或定时醒来（最长 250 ms，`service_instance`）时的扫描导入它们的结束，而这个扫描
+用 guest 的单调时钟限频（`child_rescan_ns`，两次之间至少 1 ms）。恢复把 guest 时钟的偏移设成快照里的
+guest 时间减本机的单调时间，relay 在恢复之前记下的下次扫描时间就落到了恢复后的 guest 时间之后
+很远：`vmia.wasm` 取的快照 guest 时间约 1 秒，Mac 开机已久，`macos_cross.sh` 里 shell 的 `wait4`
+等恢复出来的 `sleep 0.1` 等了 154–220 秒（90-known-defects.md）。
+
+现在：限频是宿主自己的事，用宿主时钟（`host_clock_monotonic_ns`），不随 guest 时钟的偏移变化；
+每个恢复的进程在恢复结束时（`darwin_guest_checkpoint_restored`）找出表里父进程是自己、宿主进程
+是别的的子进程，把它们的宿主进程也加到 kqueue 上（`NOTE_EXIT`，不当作自己的宿主子进程回收），
+并让 relay 从此扫描子进程（`has_spawned_children`）：它们结束时和 fork 的子进程一样由事件敲
+relay。登记时已经结束的（`ESRCH`）立刻敲一次。宿主拒绝登记时（例如沙箱不让看别的进程；没有在
+Mac 上验证过会不会）退回到 relay 的下一次扫描。这些只编译过（check B、G），由 macOS CI 的
+`tests/release/macos_cross.sh` 确认：它的 `restore_from` 在任何一行输出（第一行从开始算）隔
+30 秒以上时失败，只有靠超时而不是事件醒来的等待才会这么久。Linux 不受影响：恢复的成员结束时
+自己报告（`kernel_process_exit`），被杀的由 broker 回收后报告。
+
 ## 编程 Agent 的执行连续性
 
 `examples/coding-agent/run.py` 在 Linux x86-64 上用宿主 CPython 运行一份独立的

@@ -165,8 +165,8 @@ static struct {
     _Atomic int host_child_count;
     _Atomic uint64_t host_exits_seen;
     _Atomic uint64_t host_exits_imported;
-    _Atomic int64_t child_rescan_ns; // relay only, cleared on a native child event
-    int child_events; // the kqueue that watches them, -1 until the first fork
+    _Atomic int64_t child_rescan_ns; // relay only, on the host's clock; cleared on a native child event
+    int child_events; // the kqueue that watches them and restored children, -1 until it watches one
     uint8_t *dock_icon_buf;
     size_t dock_icon_len;
     _Atomic int dock_icon_applied;
@@ -1258,6 +1258,8 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     if (!restore->remap && given && given->remap) restore->remap = given->remap;
 }
 
+static void watch_restored_children(void);
+
 int darwin_guest_checkpoint_restored(void) {
     GuestFileDescription *master = NULL;
     if (!kernel_pty_attach_console(root.process.instance, &root.files, &master) && master) {
@@ -1275,6 +1277,7 @@ int darwin_guest_checkpoint_restored(void) {
         }
     }
     kernel_wake_service_arm(&shared_instance.wake, 1);
+    watch_restored_children();
     return (int)job_call((JobRequest){.operation = JOB_CHECKPOINT_RESTORED}, -1, NULL);
 }
 
@@ -1426,7 +1429,11 @@ int darwin_guest_service_children(void) {
         int has_live_children = atomic_load_explicit(&task.host_child_count, memory_order_acquire) > 0;
         int pending_host_exit = atomic_load_explicit(&task.host_exits_seen, memory_order_acquire) !=
             atomic_load_explicit(&task.host_exits_imported, memory_order_acquire);
-        int64_t now = has_live_children && !pending_host_exit ? kernel_clock_monotonic_ns() : 0;
+        // The host's clock, not the guest's: a restore moves the guest's (core/task/clock.h, its
+        // offset), and a time this relay took before it then held every scan back for as long as
+        // the host had been up beyond the snapshot's guest time (minutes, after a browser page's
+        // snapshot), with the end of a restored child unseen meanwhile.
+        int64_t now = has_live_children && !pending_host_exit ? host_clock_monotonic_ns() : 0;
         if (!has_live_children || pending_host_exit || now >= atomic_load(&task.child_rescan_ns)) {
             if (has_live_children) atomic_store(&task.child_rescan_ns, now + 20000000LL); // 20ms coalesce
             if (collect_children_ex(0)) retry_ms = 5;
@@ -1526,9 +1533,9 @@ static void *relay_child_events(void *argument) {
     }
 }
 
-// Watches host child `host`, guest process `guest` with record `identity`, for its native end.
+// The kqueue of the host processes' ends, and the relay that reads it, made at the first watch.
 // Under children_lock.
-static int watch_locked(pid_t host, int32_t guest, uint64_t identity) {
+static int child_events_locked(void) {
     if (task.child_events < 0) {
         int fd = kqueue();
         if (fd < 0) return -darwin_linux_errno(errno);
@@ -1546,6 +1553,14 @@ static int watch_locked(pid_t host, int32_t guest, uint64_t identity) {
         pthread_detach(relay);
         task.child_events = fd;
     }
+    return 0;
+}
+
+// Watches host child `host`, guest process `guest` with record `identity`, for its native end.
+// Under children_lock.
+static int watch_locked(pid_t host, int32_t guest, uint64_t identity) {
+    int error = child_events_locked();
+    if (error) return error;
     DarwinHostChild *child = malloc(sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
     struct kevent change;
@@ -1566,6 +1581,45 @@ static int watch_host_child(pid_t host, int32_t guest, uint64_t identity) {
     int error = watch_locked(host, guest, identity);
     pthread_mutex_unlock(&children_lock);
     return error;
+}
+
+// The children a restore gave this process in host processes of their own: a session snapshot's
+// other members (refactor/11-snapshot.md, "Darwin 上恢复的子进程的结束"), which the supervisor started, not
+// this worker. Their ends are the supervisor's to attest and this worker's to import, as a fork's
+// (darwin_instance_shared_import), but no native child event says when: the kqueue watches their
+// host processes as well (no zombie of theirs is this worker's to dispose of, collect_host_children
+// finds none), so that the end of one rings the relay, which imports it and wakes the parent's
+// waits. One that has ended already rings it at once. Where the host refuses the watch, the
+// relay's next pass imports the end (service_instance).
+static void watch_restored_children(void) {
+    KernelProcessTable *table = &shared_instance.processes;
+    int32_t ids[32], after = 0;
+    int count, children = 0, ended = 0;
+    while ((count = kernel_ptable_list(table, after, 0, ids, 32)) > 0) {
+        for (int i = 0; i < count; ++i) {
+            KernelPidRecord record;
+            if (kernel_ptable_get(table, ids[i], &record) || record.parent != root.process.pid || !record.host ||
+                record.host == getpid() || record.state == KERNEL_PID_ZOMBIE)
+                continue;
+            ++children;
+            pthread_mutex_lock(&children_lock);
+            int error = child_events_locked();
+            if (!error) {
+                struct kevent change;
+                EV_SET(&change, (uintptr_t)record.host, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+                if (kevent(task.child_events, &change, 1, NULL, 0, NULL) && errno == ESRCH) ended = 1;
+            }
+            pthread_mutex_unlock(&children_lock);
+        }
+        after = ids[count - 1];
+    }
+    if (!children) return;
+    // The relay scans for this process's children from now on, as after a fork.
+    atomic_store(&has_spawned_children, 1);
+    if (ended) {
+        atomic_store(&task.child_rescan_ns, 0);
+        kernel_wake_ring_self(&shared_instance.wake);
+    }
 }
 
 // fork, with every host signal blocked around it (`*mask` the mask before; the child restores it

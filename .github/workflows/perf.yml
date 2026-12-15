@@ -10,6 +10,11 @@
 # series: another model is another series), vmia.wasm in Node on the hosted x86-64 runner, and the
 # project's AMD EPYC Linux runner (schedule and dispatch on main only: its job-start hook admits this
 # workflow for those, .github/runner/guard.sh). Not yet: macOS, Windows (the design says why).
+#
+# Beside the matrix, "same source, five ways" (`bench.py run --matrix five`, the design's section 8):
+# the same C programs natively, under the Linux worker, in vmia's native wasm32 channel and as the
+# x86-64 ELF in vmia.wasm (Node), and as plain WASI in Node and in Wasmtime, on the hosted x86-64 and
+# ARM64 runners; each is one series of its own, a table of its own in BENCHMARKS.md.
 name: perf
 
 on:
@@ -89,6 +94,57 @@ jobs:
           path: ${{ runner.temp }}/round
           retention-days: 14
 
+  # Same source, five ways (55-perf-matrix.md, section 8). What it downloads besides zig is pinned by
+  # version and SHA-256 (tests/perf/five-requirements.txt: Wasmtime, and the corpus's encoder).
+  five:
+    name: five ways ${{ matrix.name }} (hosted)
+    if: github.repository_id == '1494010421'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86-64
+            runner: ubuntu-24.04
+          - name: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Machine, zig, Wasmtime
+        run: |
+          set -eu
+          grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 'Model name' || :
+          echo "$(nproc) CPUs, $(uname -srm)"
+          python3 -m pip install --user ziglang==0.15.2 ||
+              python3 -m pip install --user --break-system-packages ziglang==0.15.2
+          echo "ZIG=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" >>"$GITHUB_ENV"
+          set -- --user --require-hashes --no-deps -r tests/perf/five-requirements.txt
+          python3 -m pip install "$@" || python3 -m pip install --break-system-packages "$@"
+      - name: bench.py run --matrix five
+        run: |
+          set -eu
+          python3 tests/perf/bench.py run --matrix five --rootless --repeat 5 --wasm-node "$(command -v node)" \
+              --out "$RUNNER_TEMP/perf"
+          python3 tests/perf/bench.py report "$RUNNER_TEMP/perf/results.json" >>"$GITHUB_STEP_SUMMARY"
+      - name: Record the round
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 tests/perf/matrix.py record "$RUNNER_TEMP/perf/results.json" --kind hosted \
+              --runner "$RUNNER_LABEL" --run-url "$RUN_URL" --out "$RUNNER_TEMP/round"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-round-five-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/round
+          retention-days: 14
+
   # The project's AMD EPYC runner: the same set, without root (its service has no privileges, so
   # --rootless). Shared with other jobs, so the numbers are noisier there than the machine allows;
   # the harness marks what it sees. Only the maintainer's schedule or dispatch on main.
@@ -138,7 +194,7 @@ jobs:
       !cancelled() && vars.VMIA_PERF_PUBLISH != 'false' && github.repository_id == '1494010421' &&
       github.event_name != 'pull_request' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [hosted, self-hosted]
+    needs: [hosted, five, self-hosted]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

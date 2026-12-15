@@ -16,6 +16,10 @@ summary.svg and summary.json. `render` only regenerates them.
 The ratio of a round is bench.py's ratio_to_native: vmia over native on the same machine in the
 same run, interleaved (higher is slower; throughput cases inverted so that higher is still slower).
 A cell of the matrix is the median of the kept rounds' ratios, with their range and their number.
+
+A results file of `bench.py run --matrix five` ("same source, five ways") is one round of one series
+of its own (five-ways-ARCH-CPU-KIND) that keeps every configuration: BENCHMARKS.md shows it in a
+table of its own, a column per way, both the timed pass and the time from start to exit.
 """
 
 import argparse
@@ -50,6 +54,23 @@ CASES = {
 # What summary.svg shows: a few headline cases.
 HEADLINE = ('cpu.interp', 'cpu.fib', 'sys.getpid', 'proc.fork-exec', 'start.static')
 PLATFORMS = {'linux': 'Linux', 'wasm-node': 'WebAssembly (Node)', 'windows': 'Windows', 'darwin': 'macOS'}
+# "Same source, five ways" (bench.py run --matrix five): its series, its rows and its columns.
+FIVE = 'five-ways'
+FIVE_CASES = {
+    'five.fib': 'calls.c fib: recursive calls',
+    'five.dispatch': 'calls.c dispatch: indirect calls',
+    'five.interp': 'calls.c interp: bytecode interpreter',
+    'five.jcc': 'calls.c jcc: conditional branches',
+    'five.zstd': 'Zstandard decoder, 0.9 MB × 160',
+    'five.zstd-fork': 'the same in 4 children of fork(), piped back',
+}
+FIVE_WAYS = {
+    'vmia-shadow': '2. vmia, native host<br>(the static ELF)',
+    'vmia-wasm32': '3. vmia wasm32 channel<br>(vmia.wasm in Node)',
+    'wasi-node': '4. plain WASI<br>(Node)',
+    'wasmtime': '4. plain WASI<br>(Wasmtime)',
+    'vmia-wasm': '5. vmia, x86-64 ELF<br>in WebAssembly (Node)',
+}
 
 
 def cpu_slug(model):
@@ -84,6 +105,15 @@ def record(document, kind, runner='', run_url=''):
     arch = host.get('arch') or 'unknown'
     date = document.get('finished') or document.get('started') or ''
     rounds = {}
+    if document.get('options', {}).get('matrix') == 'five':
+        # One series with every way: each is compared with native of the same run.
+        series = f'{FIVE}-{arch}-{cpu_slug(host.get("cpu"))}-{kind}'
+        kept = dict(document)
+        kept['matrix'] = {'schema': SCHEMA, 'series': series, 'platform': FIVE, 'arch': arch,
+                          'cpu': host.get('cpu') or '', 'kind': kind, 'runner': runner, 'label': FIVE,
+                          'commit': build.get('commit', ''), 'dirty': bool(build.get('dirty')),
+                          'date': date, 'run_url': run_url}
+        return {series: kept}
     labels = sorted({r['label'] for r in document.get('results', [])
                      if r.get('config', {}).get('comparator') == 'vmia'})
     for label in labels:
@@ -188,6 +218,9 @@ def collect(store):
         documents = [d for d in (load_round(p) for p in sorted(directory.glob('*.json'))) if d]
         if not documents:
             continue
+        if documents[-1]['matrix']['platform'] == FIVE:
+            found[directory.name] = collect_five(documents)
+            continue
         ratios, noisy, failed, units = {}, {}, {}, {}
         for document in documents:
             label = document['matrix']['label']
@@ -216,16 +249,57 @@ def collect(store):
     return found
 
 
+def summarize(values, noisy=0, failed=0):
+    summary = {'n': len(values), 'noisy': noisy, 'failed': failed}
+    if values:
+        summary.update(median=round(statistics.median(values), 4), mean=round(statistics.fmean(values), 4),
+                       min=round(min(values), 4), max=round(max(values), 4))
+    return summary
+
+
+def collect_five(documents):
+    """A five-ways series: {'ways': {case: {label: summary}}, 'exit': the same of the time from start
+    to exit, 'native_ms': {case: median of native's medians}, 'skipped': {case: {label: why}}}."""
+    ratios, exits, noisy, failed, native, skipped = {}, {}, {}, {}, {}, {}
+    for document in documents:
+        for result in document.get('results', []):
+            case, label = result['case'], result.get('label')
+            if label == 'native':
+                if result.get('result') == 'PASS' and result.get('median'):
+                    native.setdefault(case, []).append(float(result['median']))
+                continue
+            key = (case, label)
+            if result.get('result') == 'PASS' and result.get('ratio_to_native'):
+                ratios.setdefault(key, []).append(float(result['ratio_to_native']))
+                noisy[key] = noisy.get(key, 0) + bool(result.get('noisy'))
+                if result.get('exit_ratio_to_native'):
+                    exits.setdefault(key, []).append(float(result['exit_ratio_to_native']))
+            elif result.get('result') == 'FAIL':
+                failed[key] = failed.get(key, 0) + 1
+            elif result.get('result') == 'SKIP':
+                skipped.setdefault(case, {})[label] = result.get('detail', '')
+    ways, exit_ways = {}, {}
+    for case, label in sorted(set(ratios) | set(failed)):
+        key = (case, label)
+        ways.setdefault(case, {})[label] = summarize(ratios.get(key, []), noisy.get(key, 0), failed.get(key, 0))
+        exit_ways.setdefault(case, {})[label] = summarize(exits.get(key, []), 0, failed.get(key, 0))
+    return {'meta': documents[-1]['matrix'], 'rounds': len(documents), 'first': documents[0]['matrix']['date'],
+            'cases': {}, 'ways': ways, 'exit': exit_ways, 'skipped': skipped,
+            'native_ms': {case: round(statistics.median(values), 2) for case, values in native.items()}}
+
+
 def order(cases):
     listed = [c for c in CASES if c in cases]
     return listed + sorted(c for c in cases if c not in CASES)
 
 
-def series_order(found):
-    """Linux before WebAssembly; hosted before self-hosted; then by key."""
+def series_order(found, five=False):
+    """The series of the matrix (FIVE: of "same source, five ways" instead). Linux before
+    WebAssembly; hosted before self-hosted; then by key."""
     rank = {name: i for i, name in enumerate(PLATFORMS)}
-    return sorted(found, key=lambda s: (rank.get(found[s]['meta']['platform'], 99), found[s]['meta']['arch'],
-                                        found[s]['meta']['kind'], s))
+    chosen = [s for s in found if (found[s]['meta']['platform'] == FIVE) == five]
+    return sorted(chosen, key=lambda s: (rank.get(found[s]['meta']['platform'], 99), found[s]['meta']['arch'],
+                                         found[s]['meta']['kind'], s))
 
 
 def column_title(meta, separator):
@@ -267,6 +341,8 @@ def markdown(found, keep):
         lines += ['No rounds yet.', '']
         return '\n'.join(lines)
     names = series_order(found)
+    if not names:
+        return '\n'.join(lines + ['No rounds of the matrix yet.', ''] + five_markdown(found, keep))
     newest = max(found[s]['meta']['date'] for s in names)
     lines += ['## Series', '',
               '| Series | Platform | CPU | Runner | Rounds | Last round | Commit |',
@@ -293,7 +369,67 @@ def markdown(found, keep):
         lines.append(f'| {CASES.get(case, case)} | `{case}` | ' + ' | '.join(cells) + ' |')
     lines += ['', 'Not covered yet: macOS, Windows, Linux AArch64 beyond GitHub\'s runner, and the real',
               'workloads (`app.*`, which need the benchmark rootfs and root); see the design.', '']
-    return '\n'.join(lines)
+    return '\n'.join(lines + five_markdown(found, keep))
+
+
+def five_cell(summary):
+    if not summary:
+        return '—'
+    if not summary['n']:
+        return f'fail ({summary["failed"]})' if summary['failed'] else '—'
+    text = f'**{summary["median"]:.2f}×** {summary["min"]:.2f}–{summary["max"]:.2f}'
+    if summary['noisy'] * 2 > summary['n']:
+        text += ' †'
+    if summary['failed']:
+        text += f' · {summary["failed"]} failed'
+    return text
+
+
+def five_markdown(found, keep):
+    """The "same source, five ways" tables: one pair (timed pass, start to exit) per series."""
+    names = series_order(found, five=True)
+    if not names:
+        return []
+    lines = [
+        '## Same source, five ways', '',
+        'The same C source (`tests/perf/five.c`: calls.c\'s kernels and Zstandard\'s decoder) run five ways:',
+        '1. built for the host and run natively (the 1.00× baseline); 2. the same static ELF under vmia;',
+        '3. built for vmia\'s native wasm32 channel (`vmia-cc`) and run by vmia.wasm in Node; 4. built for',
+        'plain WASI and run by Node\'s own WASI and by Wasmtime (no vmia: the plain-WebAssembly reference;',
+        'WASI has no fork, so the fork workload cannot run there); 5. the x86-64 ELF of 2 run by vmia.wasm',
+        'in Node (the compatibility path). Each round: `bench.py run --matrix five`, all ways interleaved on one',
+        'CPU, five repetitions. A cell is the median over the kept rounds of the ratio to native, and',
+        'their range; the first table times the workload inside the program after a warm-up pass (no',
+        'process start, no module compilation), the second the same runs from spawn to exit (Node\'s',
+        'start, compiling vmia.wasm and the guest, Python\'s start for Wasmtime: all in). Design:',
+        '`runtime/refactor/55-perf-matrix.md`, section 8.', '']
+    for name in names:
+        entry = found[name]
+        meta = entry['meta']
+        commit = meta['commit'][:10] or '?'
+        commit = f'[`{commit}`]({meta["run_url"]})' if meta.get('run_url') else f'`{commit}`'
+        lines += [f'### {meta["arch"]}, {meta["cpu"] or "unknown CPU"}, {meta["kind"]}', '',
+                  f'`{name}`: {entry["rounds"]} rounds (kept: the newest {keep}), the last {meta["date"]} at {commit}.',
+                  '']
+        cases = [c for c in FIVE_CASES if c in entry['ways'] or c in entry['native_ms']]
+        cases += sorted(c for c in set(entry['ways']) | set(entry['native_ms']) if c not in FIVE_CASES)
+        for title, table in (('Timed pass, ratio to native', entry['ways']),
+                             ('From spawn to exit, ratio to native', entry['exit'])):
+            lines += [f'{title}:', '',
+                      '| Workload | 1. native | ' + ' | '.join(FIVE_WAYS.values()) + ' |',
+                      '| --- | ---: |' + ' ---: |' * len(FIVE_WAYS)]
+            for case in cases:
+                native = entry['native_ms'].get(case)
+                cells = []
+                for label in FIVE_WAYS:
+                    summary = table.get(case, {}).get(label)
+                    why = entry['skipped'].get(case, {}).get(label, '')
+                    cells.append('not possible (no fork)' if not summary and why.startswith('not possible')
+                                 else five_cell(summary))
+                native_text = '1.00×' + (f' ({native:.0f} ms)' if native and title.startswith('Timed') else '')
+                lines.append(f'| {FIVE_CASES.get(case, case)} | {native_text} | ' + ' | '.join(cells) + ' |')
+            lines.append('')
+    return lines
 
 
 def days_between(a, b):
@@ -351,10 +487,43 @@ def svg(found):
 
 
 def summary_json(found, keep):
-    return {'schema': SCHEMA, 'keep': keep, 'series': {
-        name: {'meta': {k: found[name]['meta'][k] for k in ('platform', 'arch', 'cpu', 'kind', 'commit', 'date')},
-               'rounds': found[name]['rounds'], 'cases': found[name]['cases']}
-        for name in series_order(found)}}
+    series = {name: {'meta': {k: found[name]['meta'][k] for k in ('platform', 'arch', 'cpu', 'kind', 'commit', 'date')},
+                     'rounds': found[name]['rounds'], 'cases': found[name]['cases']}
+              for name in series_order(found)}
+    for name in series_order(found, five=True):
+        entry = found[name]
+        series[name] = {'meta': {k: entry['meta'][k] for k in ('platform', 'arch', 'cpu', 'kind', 'commit', 'date')},
+                        'rounds': entry['rounds'], 'cases': {}, 'ways': entry['ways'], 'exit': entry['exit'],
+                        'native_ms': entry['native_ms']}
+    document = {'schema': SCHEMA, 'keep': keep, 'series': series}
+    headline = five_headline(found)
+    if headline:
+        document['five_ways'] = headline
+    return document
+
+
+# The one five-ways row the project's homepage quotes (website/build.py reads summary.json's
+# `five_ways`): the zstd workload on the first x86-64 five-ways series (else the first series).
+FIVE_HEADLINE = ('five.zstd', 'zstd decode')
+FIVE_HEADLINE_WAYS = {'vmia-elf': 'vmia-shadow', 'vmia-wasm32': 'vmia-wasm32', 'wasmtime': 'wasmtime',
+                      'vmia-x86-wasm': 'vmia-wasm'}
+
+
+def five_headline(found):
+    names = series_order(found, five=True)
+    if not names:
+        return None
+    name = next((n for n in names if found[n]['meta']['arch'] == 'x86_64'), names[0])
+    entry = found[name]
+    meta = entry['meta']
+    case, workload = FIVE_HEADLINE
+    row = entry['ways'].get(case, {})
+    ways = {'native': 1.0}
+    for key, label in FIVE_HEADLINE_WAYS.items():
+        summary = row.get(label)
+        ways[key] = summary['median'] if summary and summary.get('n') else None
+    machine = f'{meta["cpu"] or "unknown CPU"}, {meta.get("runner") or meta["kind"]}'
+    return {'workload': workload, 'machine': machine, 'date': meta['date'], 'ways': ways}
 
 
 def render(store, keep=KEEP):
