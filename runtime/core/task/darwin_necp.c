@@ -49,6 +49,7 @@ static void necp_close(void *obj) {
 }
 
 static const KernelFileOps darwin_necp_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = necp_read,
     .write = necp_write,
     .poll_mask = necp_poll_mask,

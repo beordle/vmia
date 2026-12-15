@@ -757,3 +757,15 @@ static void release_instance(VmiaIosInstance *self) {
     free(self);
     atomic_flag_clear(&taken);
 }
+
+// iOS has no macOS Dock; darwin_guest.c calls these when staging a guest .app icon.
+int cocoa_plist_icon_file(const void *plist_bytes, size_t plist_len, char *out_name, size_t out_cap);
+int cocoa_plist_icon_file(const void *plist_bytes, size_t plist_len, char *out_name, size_t out_cap) {
+    (void)plist_bytes, (void)plist_len, (void)out_name, (void)out_cap;
+    return 0;
+}
+
+void cocoa_set_dock_icon_data(const void *image_bytes, size_t image_len);
+void cocoa_set_dock_icon_data(const void *image_bytes, size_t image_len) {
+    (void)image_bytes, (void)image_len;
+}

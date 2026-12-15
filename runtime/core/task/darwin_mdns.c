@@ -562,6 +562,7 @@ static void mdns_close(GuestFdResource resource) {
 }
 
 static const KernelFileOps darwin_mdns_ops = {
+    .scope = KSCOPE_PROCESS,
     .read = mdns_read,
     .write = mdns_write,
     .poll_mask = mdns_poll_mask,
