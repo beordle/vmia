@@ -1623,6 +1623,30 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             });
         }
     }
+    // WebGPU WGSL has no var<push_constant>; lower Vulkan PushConstant globals to a dedicated
+    // uniform buffer at @group(3) @binding(30), which vk_icd.c populates on vkCmdPushConstants.
+    let mut has_push_const = false;
+    for (_, gv) in module.global_variables.iter_mut() {
+        if gv.space == AddressSpace::PushConstant {
+            gv.space = AddressSpace::Uniform;
+            gv.binding = Some(naga::ResourceBinding { group: 3, binding: 30 });
+            has_push_const = true;
+        }
+    }
+    if has_push_const {
+        let mut ptr_patches = Vec::new();
+        for (th, ty) in module.types.iter() {
+            if let TypeInner::Pointer { base, space: AddressSpace::PushConstant } = ty.inner {
+                ptr_patches.push((th, naga::Type {
+                    name: ty.name.clone(),
+                    inner: TypeInner::Pointer { base, space: AddressSpace::Uniform },
+                }));
+            }
+        }
+        for (th, new_ty) in ptr_patches {
+            module.types.replace(th, new_ty);
+        }
+    }
     // Deduplicate Statement::Emit ranges so Naga's validator never fails with
     // ExpressionAlreadyInScope when SPIR-V CFG merges or our IR passes leave an
     // expression handle already in scope or emitted twice along a control-flow path.
