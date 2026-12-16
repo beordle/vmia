@@ -68,6 +68,7 @@ typedef struct {
 typedef struct {
     id<MTLTexture> texture;
     id<MTLBuffer> backing_buffer; // zero-copy MTLBuffer over guest IOSurface/backing pages when page-aligned
+    int zero_copy_surface;        // 1 when texture itself is a linear view directly over guest IOSurface pages
     void *guest_pixels_va;
     uint64_t pixels_size;
     uint32_t width;
@@ -239,6 +240,7 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
             if (!ht) return NULL;
             ht->texture = view;
             ht->backing_buffer = pt->backing_buffer;
+            ht->zero_copy_surface = pt->zero_copy_surface;
             ht->guest_pixels_va = pt->guest_pixels_va;
             ht->pixels_size = pt->pixels_size;
             ht->width = (uint32_t)view.width;
@@ -289,14 +291,10 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
                 }
             }
         }
-        if (!tex) tex = [ctx->device newTextureWithDescriptor:td];
-        if (!tex) {
-            td.storageMode = MTLStorageModePrivate;
-            tex = [ctx->device newTextureWithDescriptor:td];
-        }
-        if (!tex) return NULL;
         size_t page = (size_t)getpagesize();
         id<MTLBuffer> backing = nil;
+        int zero_copy_surface = 0;
+        uint32_t eff_bpr = desc->bytes_per_row ? desc->bytes_per_row : desc->width * 4;
         if (shared_pixels_host_va && desc->pixels_size &&
             ((uintptr_t)shared_pixels_host_va & (page - 1)) == 0 && (desc->pixels_size & (page - 1)) == 0) {
             backing = [ctx->device newBufferWithBytesNoCopy:shared_pixels_host_va
@@ -304,15 +302,36 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
                                                     options:MTLResourceStorageModeShared
                                                 deallocator:nil];
         }
+        if (!tex && backing && td.textureType == MTLTextureType2D &&
+            td.mipmapLevelCount == 1 && td.arrayLength == 1 && td.sampleCount == 1 &&
+            td.storageMode == MTLStorageModeShared &&
+            (uint64_t)eff_bpr * desc->height <= desc->pixels_size) {
+            NSUInteger align = [ctx->device minimumLinearTextureAlignmentForPixelFormat:td.pixelFormat];
+            if (align && (eff_bpr % align) == 0) {
+                @try {
+                    tex = [backing newTextureWithDescriptor:td offset:0 bytesPerRow:eff_bpr];
+                    if (tex) zero_copy_surface = 1;
+                } @catch (NSException *ex) {
+                    tex = nil;
+                }
+            }
+        }
+        if (!tex) tex = [ctx->device newTextureWithDescriptor:td];
+        if (!tex) {
+            td.storageMode = MTLStorageModePrivate;
+            tex = [ctx->device newTextureWithDescriptor:td];
+        }
+        if (!tex) return NULL;
         HostMetalTexture *ht = calloc(1, sizeof(*ht));
         if (!ht) return NULL;
         ht->texture = tex;
-        ht->backing_buffer = backing;
+        ht->backing_buffer = zero_copy_surface ? nil : backing;
+        ht->zero_copy_surface = zero_copy_surface;
         ht->guest_pixels_va = shared_pixels_host_va;
         ht->pixels_size = desc->pixels_size;
         ht->width = desc->width;
         ht->height = desc->height;
-        ht->bytes_per_row = desc->bytes_per_row ? desc->bytes_per_row : desc->width * 4;
+        ht->bytes_per_row = eff_bpr;
         return ht;
     }
 }
@@ -1047,7 +1066,9 @@ typedef struct {
 } MetalSurfaceList;
 
 static void metal_surface_list_add(MetalSurfaceList *list, HostMetalTexture *texture) {
-    if (!texture || !texture->texture || !texture->backing_buffer || !texture->bytes_per_row) return;
+    if (!texture || !texture->texture || (!texture->backing_buffer && !texture->zero_copy_surface) ||
+        !texture->bytes_per_row)
+        return;
     for (uint32_t i = 0; i < list->count; ++i)
         if (list->items[i] == texture) return;
     if (list->count < sizeof(list->items) / sizeof(list->items[0]))
@@ -1136,9 +1157,11 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 soff += sh.size;
             }
             if (reads.count > 0) {
-                id<MTLBlitCommandEncoder> blitIn = [cb blitCommandEncoder];
+                id<MTLBlitCommandEncoder> blitIn = nil;
                 for (uint32_t k = 0; k < reads.count; ++k) {
                     HostMetalTexture *ht = reads.items[k];
+                    if (!ht || !ht->backing_buffer) continue;
+                    if (!blitIn) blitIn = [cb blitCommandEncoder];
                     [blitIn copyFromBuffer:ht->backing_buffer
                               sourceOffset:0
                          sourceBytesPerRow:ht->bytes_per_row
@@ -1149,7 +1172,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                           destinationLevel:0
                          destinationOrigin:MTLOriginMake(0, 0, 0)];
                 }
-                [blitIn endEncoding];
+                if (blitIn) [blitIn endEncoding];
             }
         }
 
@@ -2104,10 +2127,11 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
 
         // GPU-DMA copy rendered private textures directly into zero-copy guest IOSurface backing pages (0 CPU memcpy!).
         if (written.count > 0) {
-            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            id<MTLBlitCommandEncoder> blit = nil;
             for (uint32_t i = 0; i < written.count; ++i) {
                 HostMetalTexture *ht = written.items[i];
                 if (!ht || !ht->texture || !ht->backing_buffer) continue;
+                if (!blit) blit = [cb blitCommandEncoder];
                 [blit copyFromTexture:ht->texture
                           sourceSlice:0
                           sourceLevel:0
@@ -2118,7 +2142,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                destinationBytesPerRow:ht->bytes_per_row
              destinationBytesPerImage:ht->pixels_size];
             }
-            [blit endEncoding];
+            if (blit) [blit endEncoding];
         }
 
         [cb commit];

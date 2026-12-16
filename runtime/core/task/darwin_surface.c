@@ -63,11 +63,27 @@ int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, Kerne
     if (!darwin->service_surface) return DARWIN_KERN_INVALID_ARGUMENT;
     // Fast path: when the surface is still mapped in this process, read directly from its guest
     // span without fetch_handle + host_memory_map + host_memory_unmap (avoids per-frame TLB shootdowns).
-    for (const DarwinSurface *s = task->process->darwin.surfaces; s; s = s->next) {
+    // Pin s->users and drop abi_lock across service_surface() so the 16 MiB host IOSurface copy
+    // and IOKit RPC do not stall other threads waiting on abi_lock.
+    for (DarwinSurface *s = task->process->darwin.surfaces; s; s = s->next) {
         if (s->users && kernel_object_same(object, s->object)) {
             if (!s->host_id && s->layout.plane_count <= DARWIN_SURFACE_MAX_PLANES) {
                 const void *span = guest_memory_span(task->process->memory, s->mapping + page, s->layout.size);
-                if (span) return darwin->service_surface(&s->layout, span, endpoint);
+                if (span) {
+                    DarwinSurfaceLayout layout = s->layout;
+                    uint32_t conn = s->connection, sid = surface_id(s);
+                    ++s->users;
+                    kernel_darwin_wait_unlock(task, darwin);
+                    int result = darwin->service_surface(&layout, span, endpoint);
+                    kernel_darwin_wait_lock(task, darwin);
+                    DarwinSurface *cur = find_surface(&task->process->darwin, conn, sid);
+                    if (cur && cur->users) {
+                        --cur->users;
+                        if (!cur->users && cur->pending_unmaps)
+                            (void)kernel_darwin_surface_drop(task, conn, sid);
+                    }
+                    return result;
+                }
             }
             break;
         }
@@ -84,8 +100,11 @@ int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, Kerne
     DarwinSurfaceMeta meta = *(const DarwinSurfaceMeta *)view;
     int result = DARWIN_KERN_NOT_SUPPORTED;
     if (!meta.host_id && meta.layout.size == key.key[1] - 2 * page &&
-        meta.layout.plane_count <= DARWIN_SURFACE_MAX_PLANES)
+        meta.layout.plane_count <= DARWIN_SURFACE_MAX_PLANES) {
+        kernel_darwin_wait_unlock(task, darwin);
         result = darwin->service_surface(&meta.layout, view + 2 * page, endpoint);
+        kernel_darwin_wait_lock(task, darwin);
+    }
     host_memory_unmap(view, key.key[1]);
     return result;
 }
