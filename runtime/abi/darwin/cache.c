@@ -122,6 +122,80 @@ static unsigned char *linear_page_at(void *ctx, uint64_t byte_offset) {
     return (unsigned char *)ctx + byte_offset;
 }
 
+int darwin_cache_v5_page_count(size_t size, const unsigned char *info, size_t info_size,
+                               uint64_t first, uint64_t span, uint32_t *out_page_count) {
+    CacheSlideV5 header;
+    const size_t prefix = offsetof(CacheSlideV5, page_start);
+    if (info_size < prefix) return -LINUX_ENOEXEC;
+    memcpy(&header, info, prefix);
+    if (header.version != 5 || (header.page_size != 4096 && header.page_size != 16384) ||
+        header.page_count > (info_size - prefix) / sizeof(uint16_t) ||
+        header.page_count > size / header.page_size || header.value_add < first ||
+        header.value_add - first >= span)
+        return -LINUX_ENOEXEC;
+    *out_page_count = header.page_count;
+    return 0;
+}
+
+int darwin_cache_rebase_v5_range(unsigned char *segment, size_t size, const unsigned char *info, size_t info_size,
+                                 uint64_t first, uintptr_t mapped, uint64_t span,
+                                 uint32_t page_begin, uint32_t page_end, DarwinCacheSign sign) {
+    CacheSlideV5 header;
+    const size_t prefix = offsetof(CacheSlideV5, page_start);
+    if (info_size < prefix) return -LINUX_ENOEXEC;
+    memcpy(&header, info, prefix);
+    if (header.version != 5 || (header.page_size != 4096 && header.page_size != 16384) ||
+        header.page_count > (info_size - prefix) / sizeof(uint16_t) ||
+        header.page_count > size / header.page_size || header.value_add < first ||
+        header.value_add - first >= span)
+        return -LINUX_ENOEXEC;
+    if (page_end > header.page_count) page_end = header.page_count;
+    const uint64_t base_off = header.value_add - first;
+    const uint64_t page_size = header.page_size;
+    const uint64_t limit = page_size - sizeof(uint64_t);
+    for (uint32_t page = page_begin; page < page_end; ++page) {
+        uint16_t start_offset;
+        memcpy(&start_offset, info + prefix + (size_t)page * sizeof(start_offset), sizeof(start_offset));
+        if (start_offset == UINT16_MAX) continue;
+        size_t offset = start_offset;
+        unsigned char *start = segment + (uint64_t)page * page_size;
+        for (;;) {
+            if (offset > limit) return -LINUX_ENOEXEC;
+            unsigned char *location = start + offset;
+            uint64_t word;
+            memcpy(&word, location, sizeof(word));
+            uint64_t target_off = base_off + (word & ((UINT64_C(1) << 34) - 1));
+            if (target_off >= span) return -LINUX_ENOEXEC;
+            uint64_t target = mapped + target_off;
+            if (word >> 63) {
+                uint64_t diversity = (word >> 34) & 0xffff;
+                uint64_t modifier = diversity;
+                if (word & (UINT64_C(1) << 50))
+                    modifier = ((uintptr_t)location & UINT64_C(0x0000ffffffffffff)) | (diversity << 48);
+                if (sign) {
+                    target = sign(target, modifier, (word >> 51) & 1);
+                } else {
+#if defined(__aarch64__) && defined(__APPLE__)
+                    if ((word >> 51) & 1)
+                        __asm__ volatile(".arch armv8.3-a\n\tpacda %0, %1" : "+r"(target) : "r"(modifier));
+                    else
+                        __asm__ volatile(".arch armv8.3-a\n\tpacia %0, %1" : "+r"(target) : "r"(modifier));
+#else
+                    return -LINUX_ENOEXEC;
+#endif
+                }
+            } else {
+                target |= ((word >> 34) & 0xff) << 56;
+            }
+            memcpy(location, &target, sizeof(target));
+            size_t next = (size_t)((word >> 52) & 0x7ff);
+            if (!next) break;
+            offset += next * sizeof(uint64_t);
+        }
+    }
+    return 0;
+}
+
 int darwin_cache_rebase_v5(unsigned char *segment, size_t size, const unsigned char *info, size_t info_size,
                            uint64_t first, uintptr_t mapped, uint64_t span,
                            DarwinCacheSign sign) {
