@@ -15233,7 +15233,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         int has_virtual = 0, has_fd = 0;
         int64_t earliest_timer = -1;
         size_t virt_count = 0;
-        int64_t now_ns = kernel_clock_monotonic_ns();
+        int64_t now_ns = 0;
         kernel_darwin_abi_lock(task->process);
         for (size_t s = 0; s < state->kevent_high; ++s) {
             if (!state->kevents[s].active || !kevent_matches_kq(state, s, kq, kq_file) ||
@@ -15243,6 +15243,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
             else has_fd = 1;
         }
         if (has_virtual) {
+            now_ns = kernel_clock_monotonic_ns();
             kernel_darwin_poll_mach(task, darwin);
             for (size_t s = 0; s < state->kevent_high && virt_count < cap; ++s) {
                 if (!state->kevents[s].active || !kevent_matches_kq(state, s, kq, kq_file) ||
@@ -15330,11 +15331,17 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         }
         if (virt_count > 0) {
             kernel_darwin_abi_unlock(task->process);
+            kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+            int bad = 0;
             for (size_t i = 0; i < virt_count; ++i) {
-                if (darwin_copy_out_mm_read(task, eventlist + (uint64_t)i * entry_size, &virt_out[i], entry_size))
-                    return -LINUX_EFAULT;
+                if (guest_copy_out(task->process->memory, eventlist + (uint64_t)i * entry_size,
+                                   &virt_out[i], entry_size)) {
+                    bad = 1;
+                    break;
+                }
             }
-            return (int64_t)virt_count;
+            kernel_lock_release(task);
+            return bad ? -LINUX_EFAULT : (int64_t)virt_count;
         }
         if (has_virtual && !has_fd) {
             if (deadline_ns == 0 || (deadline_ns > 0 && kernel_clock_monotonic_ns() >= deadline_ns)) {

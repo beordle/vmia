@@ -120,7 +120,7 @@ typedef struct {
 } RootfsRequest;
 
 enum { ROOTFS_TREE_REDIRECT = 8, ROOTFS_TREE_VOLUME = 16, ROOTFS_TREE_PARENT = 32, ROOTFS_TREE_OPEN_DIRECT = 64 };
-enum { ROOTFS_LAYER_OPENED = 1u << 16 };
+enum { ROOTFS_LAYER_OPENED = 1u << 16, ROOTFS_LAYER_FLAGS_EXACT = 1u << 17 };
 
 typedef struct {
     // A Linux errno, as a positive number; 0 on success.

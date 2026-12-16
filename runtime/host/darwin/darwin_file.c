@@ -613,6 +613,13 @@ const KernelSnapshotFileKind *darwin_snapshot_files(size_t *count) {
 
 int darwin_native_file(int fd, GuestFdResource *out) { return wrap(fd, NULL, GUEST_FILE_NATIVE, out); }
 
+int darwin_proxy_regular_file(int fd, const void *owner, uint64_t kflags, GuestFdResource *out) {
+    int error = wrap(fd, owner, GUEST_FILE_NATIVE, out);
+    if (!error && (kflags & KOPEN_PATH))
+        ((DarwinFile *)out->metadata)->path_flags = (unsigned)(kflags & ~KOPEN_CLOEXEC);
+    return error;
+}
+
 int darwin_proxy_file(int fd, const void *owner, uint64_t kflags, GuestFdResource *out) {
     struct stat status;
     if (fstat(fd, &status)) {

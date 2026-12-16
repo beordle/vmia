@@ -55,6 +55,24 @@ static int fs_open(void *opaque, KernelFsNode dir, const char *path, uint64_t kf
     return opened_file(fs, fd, kflags, out);
 }
 
+static int opened_regular_file(const ProxyFs *fs, int fd, uint64_t kflags, int flags_exact, KernelOpened *out) {
+    if (!flags_exact && !(kflags & KOPEN_PATH)) {
+        int error, flags = fcntl(fd, F_GETFL);
+        if (flags < 0) {
+            error = -linux_errno_from_posix(errno);
+            close(fd);
+            return error;
+        }
+        int want = (kflags & KOPEN_NONBLOCK) ? O_NONBLOCK : 0;
+        if ((flags & O_NONBLOCK) != want && fcntl(fd, F_SETFL, want ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK))) {
+            error = -linux_errno_from_posix(errno);
+            close(fd);
+            return error;
+        }
+    }
+    return darwin_proxy_regular_file(fd, fs, kflags, &out->resource);
+}
+
 // The open file of `fd`, which the launcher opened for `kflags`.
 static int opened_file(const ProxyFs *fs, int fd, uint64_t kflags, KernelOpened *out) {
     if (kflags & KOPEN_PATH) return darwin_proxy_file(fd, fs, kflags, &out->resource);
@@ -274,14 +292,15 @@ static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kfla
         return reply.outcome < 0 ? reply.outcome : KERNEL_FS_WALK;
     }
     if (reply.layer & ROOTFS_LAYER_OPENED) {
-        unsigned layer = reply.layer & ~ROOTFS_LAYER_OPENED;
+        int flags_exact = (reply.layer & ROOTFS_LAYER_FLAGS_EXACT) != 0;
+        unsigned layer = reply.layer & ~(ROOTFS_LAYER_OPENED | ROOTFS_LAYER_FLAGS_EXACT);
         if (layer > 1u) {
             close(fd);
             return KERNEL_FS_WALK;
         }
         KernelHostfs *hfs = overlay->layers[layer].fs;
         *out = (KernelOpened){0};
-        int error = opened_file(hfs->fs, fd, kflags, out);
+        int error = opened_regular_file(hfs->fs, fd, kflags, flags_exact, out);
         return error ? error : kernel_hostfs_open_marker(hfs, kflags, out);
     }
     if (reply.layer > 1u) {

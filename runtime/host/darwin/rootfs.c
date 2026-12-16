@@ -1274,8 +1274,10 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
                 int writing = acc != KOPEN_RDONLY;
                 if (slash && slash[1] && strcmp(slash + 1, "launchd.plist") != 0 &&
                     (!writing || (layer == 0 && (fs->mounts[1].flags & ROOTFS_WRITABLE)))) {
+                    int ro_lower = (layer == 1u) && !(fs->mounts[ROOT_MOUNT].flags & ROOTFS_WRITABLE);
+                    int want_nb = (okflags & KOPEN_NONBLOCK) != 0;
                     int oflags = (acc == KOPEN_WRONLY ? O_WRONLY : acc == KOPEN_RDWR ? O_RDWR : O_RDONLY) |
-                                 O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+                                 O_NOFOLLOW | O_CLOEXEC | ((ro_lower && !want_nb) ? 0 : O_NONBLOCK);
                     if (okflags & KOPEN_APPEND) oflags |= O_APPEND;
                     if (okflags & KOPEN_SYNC) oflags |= O_SYNC;
                     if (okflags & KOPEN_DSYNC) oflags |= O_DSYNC;
@@ -1290,7 +1292,8 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
                             close(opened_fd);
                             reply->outcome = KERNEL_FS_WALK;
                         } else {
-                            reply->layer = layer | ROOTFS_LAYER_OPENED;
+                            reply->layer = layer | ROOTFS_LAYER_OPENED |
+                                           ((ro_lower || want_nb) ? ROOTFS_LAYER_FLAGS_EXACT : 0u);
                             *file = opened_fd;
                         }
                     }

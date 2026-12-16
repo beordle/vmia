@@ -34,6 +34,8 @@ int darwin_serial_devices(KernelSerialDevices *out);
 // A file or directory that proxy file system `owner` opened (proxy_fs.h) with open flags
 // `kflags`: KOPEN_PATH makes it a file that only names its file, as on Linux.
 int darwin_proxy_file(int fd, const void *owner, uint64_t kflags, GuestFdResource *out);
+// Like darwin_proxy_file when the caller has already verified `fd` is a regular file (S_ISREG).
+int darwin_proxy_regular_file(int fd, const void *owner, uint64_t kflags, GuestFdResource *out);
 // A regular file the worker made or was handed.
 int darwin_native_file(int fd, GuestFdResource *out);
 // A pipe, a FIFO or a standard stream.
