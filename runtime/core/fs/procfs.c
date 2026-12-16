@@ -24,6 +24,8 @@
 #include "core/net/socket.h"
 #include "core/net/xtables.h"
 #include "../net/loopback.h"
+#include "core/task/ptrace.h"
+#include "core/task/remote.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
 #include "core/task/sys_task.h"
@@ -777,7 +779,7 @@ static const struct {
     {"statm", FILE_STATM, KERNEL_DT_REG, 1},     {"limits", FILE_LIMITS, KERNEL_DT_REG, 1},
     {"auxv", FILE_AUXV, KERNEL_DT_REG, 1},       {"oom_score_adj", FILE_OOM_SCORE_ADJ, KERNEL_DT_REG, 0},
     {"exe", LINK_EXE, KERNEL_DT_LNK, 0},         {"cwd", LINK_CWD, KERNEL_DT_LNK, 1},
-    {"fd", DIR_FD, KERNEL_DT_DIR, 1},            {"task", DIR_TASK, KERNEL_DT_DIR, 0},
+    {"fd", DIR_FD, KERNEL_DT_DIR, 0},            {"task", DIR_TASK, KERNEL_DT_DIR, 0},
     {"fdinfo", DIR_FDINFO, KERNEL_DT_DIR, 1},
     {"uid_map", FILE_UID_MAP, KERNEL_DT_REG, 0}, {"gid_map", FILE_GID_MAP, KERNEL_DT_REG, 0},
     {"setgroups", FILE_SETGROUPS, KERNEL_DT_REG, 0},
@@ -1625,12 +1627,40 @@ static int quota_entries(Instance *instance, KernelDirEntry **entries, size_t *c
 static int descriptor_entries(const KernelProcFs *fs, const Target *target, ProcessEntry kind,
                               KernelDirEntry **entries, size_t *count) {
     int32_t id = target->view.task.id;
+    unsigned base = kind == DIR_FD ? INO_DESCRIPTORS : INO_FDINFO;
+    uint8_t type = kind == DIR_FD ? KERNEL_DT_LNK : KERNEL_DT_REG;
+    if (!target->own) {
+        if (kind != DIR_FD || !kernel_current) return -LINUX_EACCES;
+        int error = kernel_ptrace_may_access(kernel_current, target->view.process.id, KERNEL_PTRACE_FSCREDS);
+        if (error) return error;
+        enum { MAX_REMOTE_FDS = KERNEL_TRANSFER_BLOCK / sizeof(int32_t) };
+        int32_t *fds = malloc(MAX_REMOTE_FDS * sizeof(*fds));
+        if (!fds) return -LINUX_ENOMEM;
+        int64_t n = kernel_remote_fd_list(kernel_current, target->view.process.id, fds, MAX_REMOTE_FDS);
+        if (n < 0) {
+            free(fds);
+            return (int)n;
+        }
+        size_t total = 2 + (size_t)n;
+        if (!(*entries = malloc(total * sizeof(**entries)))) {
+            free(fds);
+            return -LINUX_ENOMEM;
+        }
+        (*entries)[0] = (KernelDirEntry){".", process_ino(id, kind), KERNEL_DT_DIR};
+        (*entries)[1] = (KernelDirEntry){"..", process_ino(id, INO_DIRECTORY), KERNEL_DT_DIR};
+        *count = 2;
+        for (int64_t i = 0; i < n; ++i) {
+            KernelDirEntry *entry = &(*entries)[(*count)++];
+            *entry = (KernelDirEntry){.ino = process_ino(id, base + (unsigned)fds[i]), .type = type};
+            snprintf(entry->name, sizeof(entry->name), "%d", fds[i]);
+        }
+        free(fds);
+        return 0;
+    }
     const GuestFdTable *table = proc_fds(fs);
     size_t available = 2;
     for (int fd = guest_fd_next(table, 0); fd >= 0; fd = guest_fd_next(table, fd + 1)) ++available;
     if (!(*entries = malloc(available * sizeof(**entries)))) return -LINUX_ENOMEM;
-    unsigned base = kind == DIR_FD ? INO_DESCRIPTORS : INO_FDINFO;
-    uint8_t type = kind == DIR_FD ? KERNEL_DT_LNK : KERNEL_DT_REG;
     (*entries)[0] = (KernelDirEntry){".", process_ino(id, kind), KERNEL_DT_DIR};
     (*entries)[1] = (KernelDirEntry){"..", process_ino(id, INO_DIRECTORY), KERNEL_DT_DIR};
     *count = 2;
@@ -2200,7 +2230,8 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         return kernel_proc_userns_open(fs->files, id, 0, KERNEL_PIDNS_HANDLE, (unsigned)kflags, out);
     if (what == DIR_NAMESPACES && slash && !strcmp(slash + 1, "mnt"))
         return kernel_proc_userns_open(fs->files, id, 0, KERNEL_MOUNTNS_HANDLE, (unsigned)kflags, out);
-    if (what == DIR_FD && slash) return open_descriptor(fs, id, descriptor_number(slash + 1), kflags, out);
+    if (what == DIR_FD && slash)
+        return target.own ? open_descriptor(fs, id, descriptor_number(slash + 1), kflags, out) : -LINUX_EACCES;
     if (slash) return -LINUX_ENOENT;
     if (what == FILE_MEM)
         return kernel_proc_mem_open(fs, target.view.process.id, process_ino(id, what), target.view.task.cred.euid,
@@ -2348,7 +2379,17 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
         return directory_stat(out, process_ino(id, LINK_MOUNT_NAMESPACE), 0120777u, 1), 0;
     }
     if (what == DIR_FD && slash) {
-        if (!target.own) return -LINUX_EACCES;
+        if (!target.own) {
+            if (!kernel_current) return -LINUX_EACCES;
+            error = kernel_ptrace_may_access(kernel_current, target.view.process.id, KERNEL_PTRACE_FSCREDS);
+            if (error) return error;
+            int fd = descriptor_number(slash + 1);
+            char link[KERNEL_PATH_MAX];
+            if (fd < 0 || kernel_remote_fd_link(kernel_current, target.view.process.id, fd, link, sizeof(link)) < 0)
+                return -LINUX_ENOENT;
+            if (!nofollow) return -LINUX_EACCES;
+            return directory_stat(out, process_ino(id, INO_DESCRIPTORS + (unsigned)fd), 0120700u, 1), 0;
+        }
         int fd = descriptor_number(slash + 1);
         if (fd < 0 || !guest_fd_get(proc_fds(fs), fd)) return -LINUX_ENOENT;
         if (!nofollow) return KERNEL_FS_STAT_OPENED;
@@ -2465,6 +2506,15 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     }
     if (what != DIR_FD || !slash) return -LINUX_EINVAL;
     int fd = descriptor_number(slash + 1);
+    if (!target.own) {
+        if (!kernel_current) return -LINUX_EACCES;
+        error = kernel_ptrace_may_access(kernel_current, target.view.process.id, KERNEL_PTRACE_FSCREDS);
+        if (error) return error;
+        if (fd < 0) return -LINUX_ENOENT;
+        int64_t r = kernel_remote_fd_link(kernel_current, target.view.process.id, fd, link, sizeof(link));
+        if (r < 0) return r == -LINUX_ESRCH ? -LINUX_ENOENT : (int)r;
+        return copy_link(link, out, cap);
+    }
     // With a reference: a close beside this readlink may let the file go (core/fd/fd_table.h).
     GuestFileDescription *file = fd < 0 ? NULL : guest_fd_acquire(proc_fds(fs), fd);
     if (!file) return -LINUX_ENOENT;
