@@ -735,8 +735,11 @@ export class WebGPUVk {
     this.#activePass.setPipeline(p.pipeline);
     this.#bindGraphicsResources(this.#activePass, p.pipeline, bindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
-      const b = this.#buffers.get(vertexBufIds[i]);
-      if (b) this.#activePass.setVertexBuffer(i, b.gpu);
+      const vb = vertexBufIds[i];
+      const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
+      const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
+      const b = this.#buffers.get(id);
+      if (b) this.#activePass.setVertexBuffer(i, b.gpu, off);
     }
     this.#activePass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
     return 0;
@@ -749,8 +752,11 @@ export class WebGPUVk {
     this.#activePass.setPipeline(p.pipeline);
     this.#bindGraphicsResources(this.#activePass, p.pipeline, bindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
-      const b = this.#buffers.get(vertexBufIds[i]);
-      if (b) this.#activePass.setVertexBuffer(i, b.gpu);
+      const vb = vertexBufIds[i];
+      const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
+      const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
+      const b = this.#buffers.get(id);
+      if (b) this.#activePass.setVertexBuffer(i, b.gpu, off);
     }
     this.#activePass.setIndexBuffer(ib.gpu, indexFormat);
     this.#activePass.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
@@ -966,7 +972,10 @@ export class WebGPUVk {
       vk_draw: (pid, vcnt, icnt, fv, fi, vbPtr, nvbuf, bindPtr, nbind) => {
         const view = dv();
         const vbufs = [];
-        for (let i = 0; i < (nvbuf >>> 0); ++i) vbufs.push(view.getUint32((vbPtr >>> 0) + i * 4, true));
+        for (let i = 0; i < (nvbuf >>> 0); ++i) {
+          const base = (vbPtr >>> 0) + i * 8;
+          vbufs.push({id: view.getUint32(base + 0, true), offset: view.getUint32(base + 4, true)});
+        }
         const bindings = [];
         for (let i = 0; i < (nbind >>> 0); ++i) {
           const base = (bindPtr >>> 0) + i * 24;
@@ -982,7 +991,10 @@ export class WebGPUVk {
       vk_draw_indexed: (pid, ic, inst, fi, voff, finst, ibuf, itype, vbPtr, nvbuf, bindPtr, nbind) => {
         const view = dv();
         const vbufs = [];
-        for (let i = 0; i < (nvbuf >>> 0); ++i) vbufs.push(view.getUint32((vbPtr >>> 0) + i * 4, true));
+        for (let i = 0; i < (nvbuf >>> 0); ++i) {
+          const base = (vbPtr >>> 0) + i * 8;
+          vbufs.push({id: view.getUint32(base + 0, true), offset: view.getUint32(base + 4, true)});
+        }
         const bindings = [];
         for (let i = 0; i < (nbind >>> 0); ++i) {
           const base = (bindPtr >>> 0) + i * 24;

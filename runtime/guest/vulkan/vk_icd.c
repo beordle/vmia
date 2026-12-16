@@ -306,7 +306,7 @@ typedef struct {
     uint32_t vcnt, icnt, first_v, first_i;
     int32_t voff;
     uint32_t ibuf_id, idx_type;
-    uint32_t vbufs[16];
+    uint32_t vbufs[32]; // pairs of (buf_id, offset)
     uint32_t nvbuf;
 } VmiaRecordedOp;
 
@@ -315,7 +315,7 @@ typedef struct {
     VmiaDevice *dev;
     VmiaPipeline *bound_pipe;
     VmiaDescSet *bound_set;
-    uint32_t bound_vbufs[16];
+    uint32_t bound_vbufs[32]; // pairs of (buf_id, offset)
     uint32_t bound_nvbuf;
     uint32_t bound_ibuf;
     uint32_t bound_itype;
@@ -424,27 +424,72 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     vk_memcpy(p + 496, &lim_u32, 4); // maxFragmentInputComponents
     lim_u32 = 4;
     vk_memcpy(p + 500, &lim_u32, 4); // maxFragmentOutputAttachments
+    lim_u32 = 1;
+    vk_memcpy(p + 556, &lim_u32, 4); // maxViewports
+    lim_u32 = 8192;
+    vk_memcpy(p + 560, &lim_u32, 4); // maxViewportDimensions[0]
+    vk_memcpy(p + 564, &lim_u32, 4); // maxViewportDimensions[1]
+    float vp_min = -16384.0f, vp_max = 16384.0f;
+    vk_memcpy(p + 568, &vp_min, 4);  // viewportBoundsRange[0]
+    vk_memcpy(p + 572, &vp_max, 4);  // viewportBoundsRange[1]
     lim_u32 = 8192;
     vk_memcpy(p + 584, &lim_u32, 4); // maxFramebufferWidth
     vk_memcpy(p + 588, &lim_u32, 4); // maxFramebufferHeight
     lim_u32 = 256;
     vk_memcpy(p + 592, &lim_u32, 4); // maxFramebufferLayers
-    lim_u32 = 1;
+    lim_u32 = 5; // VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT
     vk_memcpy(p + 596, &lim_u32, 4); // framebufferColorSampleCounts
     vk_memcpy(p + 600, &lim_u32, 4); // framebufferDepthSampleCounts
     vk_memcpy(p + 604, &lim_u32, 4); // framebufferStencilSampleCounts
     vk_memcpy(p + 608, &lim_u32, 4); // framebufferNoAttachmentsSampleCounts
     lim_u32 = 4;
     vk_memcpy(p + 612, &lim_u32, 4); // maxColorAttachments
+    lim_u32 = 5;
+    for (size_t off = 616; off <= 632; off += 4) vk_memcpy(p + off, &lim_u32, 4); // sampled/storageImageSampleCounts
     uint64_t align256 = 256;
     vk_memcpy(p + 672, &align256, 8); // minTexelBufferOffsetAlignment
     vk_memcpy(p + 680, &align256, 8); // minUniformBufferOffsetAlignment
     vk_memcpy(p + 688, &align256, 8); // minStorageBufferOffsetAlignment
+    lim_u32 = 8;
+    vk_memcpy(p + 744, &lim_u32, 4); // maxClipDistances
+    vk_memcpy(p + 748, &lim_u32, 4); // maxCullDistances
+    vk_memcpy(p + 752, &lim_u32, 4); // maxCombinedClipAndCullDistances
+    float one_f = 1.0f, pt_max = 64.0f;
+    vk_memcpy(p + 768, &one_f, 4);   // pointSizeRange[0]
+    vk_memcpy(p + 772, &pt_max, 4);  // pointSizeRange[1]
+    vk_memcpy(p + 776, &one_f, 4);   // lineWidthRange[0]
+    vk_memcpy(p + 780, &one_f, 4);   // lineWidthRange[1]
 }
 
 static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out) {
     (void)pd;
     vk_memset(features_out, 0, 220);
+    // Exact VkPhysicalDeviceFeatures (55 VkBool32 fields) required by Mesa Zink for OpenGL 3.3+ Core
+    uint32_t *f = (uint32_t *)features_out;
+    f[1]  = 1; // fullDrawIndexUint32
+    f[2]  = 1; // imageCubeArray
+    f[3]  = 1; // independentBlend
+    f[6]  = 1; // sampleRateShading
+    f[7]  = 1; // dualSrcBlend
+    f[8]  = 1; // logicOp
+    f[9]  = 1; // multiDrawIndirect
+    f[10] = 1; // drawIndirectFirstInstance
+    f[11] = 1; // depthClamp
+    f[12] = 1; // depthBiasClamp
+    f[13] = 1; // fillModeNonSolid
+    f[14] = 1; // depthBounds
+    f[15] = 1; // wideLines
+    f[17] = 1; // alphaToOne
+    f[19] = 1; // samplerAnisotropy
+    f[23] = 1; // occlusionQueryPrecise
+    f[25] = 1; // vertexPipelineStoresAndAtomics
+    f[26] = 1; // fragmentStoresAndAtomics
+    f[35] = 1; // shaderUniformBufferArrayDynamicIndexing
+    f[36] = 1; // shaderSampledImageArrayDynamicIndexing
+    f[37] = 1; // shaderStorageBufferArrayDynamicIndexing
+    f[38] = 1; // shaderStorageImageArrayDynamicIndexing
+    f[44] = 1; // shaderClipDistance
+    f[45] = 1; // shaderCullDistance
 }
 
 static void vkGetPhysicalDeviceMemoryProperties_impl(VmiaPhysDev *pd, void *mem_out) {
@@ -1002,7 +1047,7 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                 } else if (op->kind == 4) {
                     if (!transport_begin(t, VK_OP_END_RENDER_PASS, 0)) return VK_ERROR_DEVICE_LOST;
                 } else if (op->kind == 5) {
-                    size_t vbytes = op->nvbuf * 4u;
+                    size_t vbytes = op->nvbuf * 8u;
                     size_t bbytes = op->nbind * sizeof(VkWireBinding);
                     unsigned char *p = transport_begin(t, VK_OP_DRAW, 28u + vbytes + bbytes);
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -1016,7 +1061,7 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if (vbytes) vk_memcpy(p + 28, op->vbufs, vbytes);
                     if (bbytes) vk_memcpy(p + 28 + vbytes, op->bindings, bbytes);
                 } else if (op->kind == 6) {
-                    size_t vbytes = op->nvbuf * 4u;
+                    size_t vbytes = op->nvbuf * 8u;
                     size_t bbytes = op->nbind * sizeof(VkWireBinding);
                     unsigned char *p = transport_begin(t, VK_OP_DRAW_INDEXED, 40u + vbytes + bbytes);
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -1082,6 +1127,19 @@ static VkResult vkResetFences_impl(VmiaDevice *d, uint32_t c, const VkHandle64 *
 }
 static VkResult vkGetFenceStatus_impl(VmiaDevice *d, VkHandle64 fence_h) {
     (void)d; (void)fence_h;
+    return VK_SUCCESS;
+}
+static VkResult vkWaitSemaphores_impl(VmiaDevice *d, const void *wi, uint64_t to) {
+    (void)wi; (void)to;
+    return vkWaitIdle_impl(d);
+}
+static VkResult vkGetSemaphoreCounterValue_impl(VmiaDevice *d, VkHandle64 sem, uint64_t *val) {
+    (void)d; (void)sem;
+    if (val) *val = 0xffffffffull;
+    return VK_SUCCESS;
+}
+static VkResult vkSignalSemaphore_impl(VmiaDevice *d, const void *si) {
+    (void)d; (void)si;
     return VK_SUCCESS;
 }
 
@@ -1150,7 +1208,7 @@ static VkResult vkGetPhysicalDeviceImageFormatProperties_impl(VmiaPhysDev *pd, u
     (void)pd; (void)fmt; (void)type; (void)tiling; (void)usage; (void)flags;
     if (!out) return VK_SUCCESS;
     unsigned char *p = out;
-    uint32_t w = 8192, h = 8192, d = 1, mips = 14, layers = 256, samples = 1;
+    uint32_t w = 8192, h = 8192, d = 1, mips = 14, layers = 256, samples = 5;
     uint64_t max_res = 256ull * 1024ull * 1024ull;
     vk_memcpy(p + 0, &w, 4);
     vk_memcpy(p + 4, &h, 4);
@@ -1527,11 +1585,11 @@ static void vkCmdEndRenderPass_impl(VmiaCmdBuf *cb) {
 }
 
 static void vkCmdBindVertexBuffers_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, const VkHandle64 *bufs, const VkDeviceSize *offs) {
-    (void)offs;
     if (!cb || !bufs) return;
     for (uint32_t i = 0; i < cnt && first + i < 16; ++i) {
         VmiaBuffer *b = h64_to_ptr(bufs[i]);
-        cb->bound_vbufs[first + i] = b ? b->id : 0;
+        cb->bound_vbufs[(first + i) * 2 + 0] = b ? b->id : 0;
+        cb->bound_vbufs[(first + i) * 2 + 1] = offs ? (uint32_t)offs[i] : 0;
         if (first + i + 1 > cb->bound_nvbuf) cb->bound_nvbuf = first + i + 1;
     }
 }
@@ -1562,7 +1620,7 @@ static void vkCmdDraw_impl(VmiaCmdBuf *cb, uint32_t vc, uint32_t ic, uint32_t fv
     op->pipe_id = cb->bound_pipe->id;
     op->vcnt = vc; op->icnt = ic ? ic : 1; op->first_v = fv; op->first_i = fi;
     op->nvbuf = cb->bound_nvbuf;
-    if (op->nvbuf) vk_memcpy(op->vbufs, cb->bound_vbufs, op->nvbuf * 4u);
+    if (op->nvbuf) vk_memcpy(op->vbufs, cb->bound_vbufs, op->nvbuf * 8u);
     if (cb->bound_set) {
         op->nbind = cb->bound_set->count;
         vk_memcpy(op->bindings, cb->bound_set->bindings, op->nbind * sizeof(VkWireBinding));
@@ -1578,7 +1636,7 @@ static void vkCmdDrawIndexed_impl(VmiaCmdBuf *cb, uint32_t ic, uint32_t inst, ui
     op->vcnt = ic; op->icnt = inst ? inst : 1; op->first_v = fi; op->voff = vo; op->first_i = finst;
     op->ibuf_id = cb->bound_ibuf; op->idx_type = cb->bound_itype;
     op->nvbuf = cb->bound_nvbuf;
-    if (op->nvbuf) vk_memcpy(op->vbufs, cb->bound_vbufs, op->nvbuf * 4u);
+    if (op->nvbuf) vk_memcpy(op->vbufs, cb->bound_vbufs, op->nvbuf * 8u);
     if (cb->bound_set) {
         op->nbind = cb->bound_set->count;
         vk_memcpy(op->bindings, cb->bound_set->bindings, op->nbind * sizeof(VkWireBinding));

@@ -60,6 +60,9 @@ ALIASES = [
     ("vkDestroyQueryPool", "vkDestroyDummy_impl"),
     ("vkCreateEvent", "vkCreateDummy_impl"),
     ("vkDestroyEvent", "vkDestroyDummy_impl"),
+    ("vkWaitSemaphoresKHR", "vkWaitSemaphores_impl"),
+    ("vkGetSemaphoreCounterValueKHR", "vkGetSemaphoreCounterValue_impl"),
+    ("vkSignalSemaphoreKHR", "vkSignalSemaphore_impl"),
 ]
 
 # Skip generic helpers that are wired through ALIASES above.

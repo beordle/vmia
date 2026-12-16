@@ -288,9 +288,9 @@ static int exec_one(HostVk *vk, VkContext *vc, uint32_t op, const unsigned char 
         uint32_t pid = r32(p), vcnt = r32(p + 4), icnt = r32(p + 8), first_v = r32(p + 12), first_i = r32(p + 16);
         uint32_t nvbuf = r32(p + 20), nbind = r32(p + 24);
         if (nvbuf > 16 || nbind > VK_MAX_BINDINGS) return -LINUX_EINVAL;
-        uint32_t vbytes = nvbuf * 4u, bbytes = nbind * (uint32_t)sizeof(VkWireBinding);
+        uint32_t vbytes = nvbuf * 8u, bbytes = nbind * (uint32_t)sizeof(VkWireBinding);
         if (28u + vbytes + bbytes > plen) return -LINUX_EINVAL;
-        uint32_t vbufs[16];
+        uint32_t vbufs[32];
         VkWireBinding bindings[VK_MAX_BINDINGS];
         if (nvbuf) memcpy(vbufs, p + 28, vbytes);
         if (nbind) memcpy(bindings, p + 28 + vbytes, bbytes);
@@ -303,9 +303,9 @@ static int exec_one(HostVk *vk, VkContext *vc, uint32_t op, const unsigned char 
         uint32_t first_i = r32(p + 20), ibuf_id = r32(p + 24), idx_type = r32(p + 28);
         uint32_t nvbuf = r32(p + 32), nbind = r32(p + 36);
         if (nvbuf > 16 || nbind > VK_MAX_BINDINGS) return -LINUX_EINVAL;
-        uint32_t vbytes = nvbuf * 4u, bbytes = nbind * (uint32_t)sizeof(VkWireBinding);
+        uint32_t vbytes = nvbuf * 8u, bbytes = nbind * (uint32_t)sizeof(VkWireBinding);
         if (40u + vbytes + bbytes > plen) return -LINUX_EINVAL;
-        uint32_t vbufs[16];
+        uint32_t vbufs[32];
         VkWireBinding bindings[VK_MAX_BINDINGS];
         if (nvbuf) memcpy(vbufs, p + 40, vbytes);
         if (nbind) memcpy(bindings, p + 40 + vbytes, bbytes);
