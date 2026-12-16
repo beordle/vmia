@@ -31,8 +31,10 @@ void vmia_gpu_metal_flush_surfaces(void) {
         }
     }
 }
+#include <sys/mman.h>
 #include <unistd.h>
 
+#include "host/darwin/gpu_ipc.h"
 #include "host/darwin/gpu_metal.h"
 
 static void gpu_diag_log(const char *fmt, ...) {
@@ -52,11 +54,54 @@ static void gpu_diag_log(const char *fmt, ...) {
 }
 
 typedef struct {
+    GpuFenceShm *shm;
+    size_t shm_size;
+    int notify_wfd;
+    uint32_t refcount;
+} HostMetalFenceState;
+
+static void metal_fence_state_retain(HostMetalFenceState *fs) {
+    if (fs) __atomic_add_fetch(&fs->refcount, 1, __ATOMIC_RELAXED);
+}
+
+static void metal_fence_state_release(HostMetalFenceState *fs) {
+    if (!fs) return;
+    if (__atomic_sub_fetch(&fs->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (fs->notify_wfd >= 0) close(fs->notify_wfd);
+        if (fs->shm && fs->shm_size) munmap(fs->shm, fs->shm_size);
+        free(fs);
+    }
+}
+
+static void metal_fence_signal(HostMetalFenceState *fs, uint64_t fence) {
+    if (!fs || !fs->shm || !fence) return;
+    uint64_t prev = __atomic_load_n(&fs->shm->completed_fence, __ATOMIC_RELAXED);
+    while (fence > prev &&
+           !__atomic_compare_exchange_n(&fs->shm->completed_fence, &prev, fence, 1,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    if (fs->notify_wfd >= 0 && __atomic_load_n(&fs->shm->waiters, __ATOMIC_ACQUIRE) > 0) {
+        uint8_t b = 1;
+        (void)write(fs->notify_wfd, &b, 1);
+    }
+}
+
+typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
+    pthread_mutex_t cmd_lock;
     id<MTLCommandBuffer> last_cmd;
     uint64_t last_fence;
+    HostMetalFenceState *fence_state;
 } HostMetalContext;
+
+static void metal_wait_last_cmd(HostMetalContext *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->cmd_lock);
+    id<MTLCommandBuffer> cb = ctx->last_cmd;
+    ctx->last_cmd = nil;
+    pthread_mutex_unlock(&ctx->cmd_lock);
+    if (cb) [cb waitUntilCompleted];
+}
 
 typedef struct {
     id<MTLBuffer> buffer;
@@ -146,21 +191,45 @@ static void *metal_context_create(void) {
         if (!q) return NULL;
         HostMetalContext *ctx = calloc(1, sizeof(*ctx));
         if (!ctx) return NULL;
+        pthread_mutex_init(&ctx->cmd_lock, NULL);
         ctx->device = dev;
         ctx->queue = q;
         return ctx;
     }
 }
 
+void darwin_host_metal_set_fence_shm(void *vctx, void *shm_ptr, size_t shm_size, int notify_wfd) {
+    HostMetalContext *ctx = (HostMetalContext *)vctx;
+    if (!ctx || !shm_ptr || shm_size < sizeof(GpuFenceShm)) {
+        if (notify_wfd >= 0) close(notify_wfd);
+        if (shm_ptr && shm_size) munmap(shm_ptr, shm_size);
+        return;
+    }
+    HostMetalFenceState *fs = calloc(1, sizeof(*fs));
+    if (!fs) {
+        if (notify_wfd >= 0) close(notify_wfd);
+        munmap(shm_ptr, shm_size);
+        return;
+    }
+    fs->shm = (GpuFenceShm *)shm_ptr;
+    fs->shm_size = shm_size;
+    fs->notify_wfd = notify_wfd;
+    fs->refcount = 1;
+    if (ctx->fence_state) metal_fence_state_release(ctx->fence_state);
+    ctx->fence_state = fs;
+}
+
 static void metal_context_destroy(void *vctx) {
     if (!vctx) return;
     @autoreleasepool {
         HostMetalContext *ctx = (HostMetalContext *)vctx;
-        if (ctx->last_cmd) {
-            [ctx->last_cmd waitUntilCompleted];
-            ctx->last_cmd = nil;
-        }
+        metal_wait_last_cmd(ctx);
         vmia_gpu_metal_flush_surfaces();
+        if (ctx->fence_state) {
+            metal_fence_state_release(ctx->fence_state);
+            ctx->fence_state = NULL;
+        }
+        pthread_mutex_destroy(&ctx->cmd_lock);
         ctx->queue = nil;
         ctx->device = nil;
         free(ctx);
@@ -336,6 +405,29 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
     }
 }
 
+enum { VMIA_LIB_CACHE_SLOTS = 512 };
+typedef struct {
+    uint64_t hash;
+    size_t len;
+    uint32_t language_version;
+    uint32_t compile_flags;
+    uint8_t *source;
+    id<MTLLibrary> library;
+} MetalLibCacheEntry;
+static pthread_mutex_t g_lib_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static MetalLibCacheEntry g_lib_cache[VMIA_LIB_CACHE_SLOTS];
+static uint32_t g_lib_cache_next = 0;
+
+static uint64_t fnv1a_64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
 static void *metal_library_create_opts(void *vctx, const void *data, size_t size, int is_source,
                                        uint32_t language_version, uint32_t compile_flags) {
     HostMetalContext *ctx = (HostMetalContext *)vctx;
@@ -343,21 +435,52 @@ static void *metal_library_create_opts(void *vctx, const void *data, size_t size
     @autoreleasepool {
         NSError *err = nil;
         id<MTLLibrary> lib = nil;
+        uint64_t src_hash = 0;
         if (is_source) {
-            NSString *src = [[NSString alloc] initWithBytes:data length:size encoding:NSUTF8StringEncoding];
-            if (!src) return NULL;
-            MTLCompileOptions *opts = nil;
-            if (language_version || compile_flags) {
-                opts = [MTLCompileOptions new];
-                if (language_version) opts.languageVersion = (MTLLanguageVersion)language_version;
-                if (compile_flags & 1u) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                    opts.fastMathEnabled = (compile_flags & 2u) != 0;
-#pragma clang diagnostic pop
+            src_hash = fnv1a_64(data, size);
+            pthread_mutex_lock(&g_lib_cache_lock);
+            for (uint32_t i = 0; i < VMIA_LIB_CACHE_SLOTS; ++i) {
+                MetalLibCacheEntry *e = &g_lib_cache[i];
+                if (e->library && e->hash == src_hash && e->len == size &&
+                    e->language_version == language_version && e->compile_flags == compile_flags &&
+                    e->source && memcmp(e->source, data, size) == 0) {
+                    lib = e->library;
+                    break;
                 }
             }
-            lib = [ctx->device newLibraryWithSource:src options:opts error:&err];
+            pthread_mutex_unlock(&g_lib_cache_lock);
+            if (!lib) {
+                NSString *src = [[NSString alloc] initWithBytes:data length:size encoding:NSUTF8StringEncoding];
+                if (!src) return NULL;
+                MTLCompileOptions *opts = nil;
+                if (language_version || compile_flags) {
+                    opts = [MTLCompileOptions new];
+                    if (language_version) opts.languageVersion = (MTLLanguageVersion)language_version;
+                    if (compile_flags & 1u) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                        opts.fastMathEnabled = (compile_flags & 2u) != 0;
+#pragma clang diagnostic pop
+                    }
+                }
+                lib = [ctx->device newLibraryWithSource:src options:opts error:&err];
+                if (lib && size <= 512u * 1024u) {
+                    uint8_t *copy = malloc(size);
+                    if (copy) {
+                        memcpy(copy, data, size);
+                        pthread_mutex_lock(&g_lib_cache_lock);
+                        uint32_t slot = g_lib_cache_next++ % VMIA_LIB_CACHE_SLOTS;
+                        free(g_lib_cache[slot].source);
+                        g_lib_cache[slot].hash = src_hash;
+                        g_lib_cache[slot].len = size;
+                        g_lib_cache[slot].language_version = language_version;
+                        g_lib_cache[slot].compile_flags = compile_flags;
+                        g_lib_cache[slot].source = copy;
+                        g_lib_cache[slot].library = lib;
+                        pthread_mutex_unlock(&g_lib_cache_lock);
+                    }
+                }
+            }
         } else {
             dispatch_data_t dd = dispatch_data_create(data, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
             lib = [ctx->device newLibraryWithData:dd error:&err];
@@ -970,10 +1093,18 @@ static void metal_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
     HostMetalContext *ctx = (HostMetalContext *)vctx;
     if (!backend_obj) return;
     @autoreleasepool {
-        if (ctx && ctx->last_cmd) {
-            [ctx->last_cmd waitUntilCompleted];
-            ctx->last_cmd = nil;
+        // Only drain in-flight GPU work when destroying a resource whose host mmap
+        // backing is about to be unmapped by gpu_server; Metal retains all other
+        // objects referenced by in-flight command buffers until GPU completion.
+        int needs_drain = 0;
+        if (kind == VMIA_GPU_OBJ_BUFFER) {
+            HostMetalBuffer *hb = (HostMetalBuffer *)backend_obj;
+            needs_drain = hb->zero_copy;
+        } else if (kind == VMIA_GPU_OBJ_TEXTURE) {
+            HostMetalTexture *ht = (HostMetalTexture *)backend_obj;
+            needs_drain = (ht->backing_buffer != nil || ht->zero_copy_surface);
         }
+        if (needs_drain && ctx) metal_wait_last_cmd(ctx);
         switch (kind) {
         case VMIA_GPU_OBJ_BUFFER: {
             HostMetalBuffer *hb = (HostMetalBuffer *)backend_obj;
@@ -2145,18 +2276,33 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
             if (blit) [blit endEncoding];
         }
 
-        [cb commit];
+        uint64_t my_fence = fence_out ? *fence_out : ctx->last_fence + 1;
         if (written.count > 0) {
-            // Ensure GPU-DMA blit into cross-process guest IOSurface backing pages completes
-            // before returning so another process (e.g. Browser/CARenderServer) never snapshots
-            // stale or half-drawn pixels from backing_buffer.
+            // Ensure GPU-DMA/linear writes into cross-process guest IOSurface backing pages
+            // complete before returning so Browser/CARenderServer never snapshots stale pixels.
+            [cb commit];
             [cb waitUntilCompleted];
             vmia_gpu_metal_flush_surfaces();
+            pthread_mutex_lock(&ctx->cmd_lock);
             ctx->last_cmd = nil;
+            pthread_mutex_unlock(&ctx->cmd_lock);
+            metal_fence_signal(ctx->fence_state, my_fence);
         } else {
+            HostMetalFenceState *fs = ctx->fence_state;
+            if (fs) {
+                metal_fence_state_retain(fs);
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
+                    (void)doneCb;
+                    metal_fence_signal(fs, my_fence);
+                    metal_fence_state_release(fs);
+                }];
+            }
+            [cb commit];
+            pthread_mutex_lock(&ctx->cmd_lock);
             ctx->last_cmd = cb;
+            pthread_mutex_unlock(&ctx->cmd_lock);
         }
-        ctx->last_fence = fence_out ? *fence_out : ctx->last_fence + 1;
+        ctx->last_fence = my_fence;
         static int trace_gpu = -1;
         static int trace_dump_count = 0;
         static int trace_ws_big_count = 0;
@@ -2273,7 +2419,11 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
 
 int darwin_host_metal_is_idle(void *vctx) {
     HostMetalContext *ctx = (HostMetalContext *)vctx;
-    return !ctx || ctx->last_cmd == nil;
+    if (!ctx) return 1;
+    pthread_mutex_lock(&ctx->cmd_lock);
+    int idle = (ctx->last_cmd == nil);
+    pthread_mutex_unlock(&ctx->cmd_lock);
+    return idle;
 }
 
 static int metal_wait_fence(void *vctx, uint64_t fence) {
@@ -2281,10 +2431,7 @@ static int metal_wait_fence(void *vctx, uint64_t fence) {
     if (!ctx) return -1;
     (void)fence;
     @autoreleasepool {
-        if (ctx->last_cmd) {
-            [ctx->last_cmd waitUntilCompleted];
-            ctx->last_cmd = nil;
-        }
+        metal_wait_last_cmd(ctx);
         vmia_gpu_metal_flush_surfaces();
     }
     return 0;
@@ -2332,10 +2479,7 @@ static int metal_texture_read(void *vctx, void *tex_obj, const VmiaGpuTexUploadD
     HostMetalTexture *ht = (HostMetalTexture *)tex_obj;
     if (!ht || !ht->texture || !desc || !out_pixels || !desc->width || !desc->height) return -1;
     @autoreleasepool {
-        if (ctx && ctx->last_cmd) {
-            [ctx->last_cmd waitUntilCompleted];
-            ctx->last_cmd = nil;
-        }
+        if (ctx) metal_wait_last_cmd(ctx);
         @try {
             uint32_t d = desc->depth ? desc->depth : 1;
             MTLRegion region = MTLRegionMake3D(desc->x, desc->y, desc->z, desc->width, desc->height, d);

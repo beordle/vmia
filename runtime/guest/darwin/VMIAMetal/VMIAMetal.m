@@ -46,6 +46,7 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
 
 @interface _MTLCommandBuffer : _MTLObjectWithLabel
 - (instancetype)initWithQueue:(id<MTLCommandQueue>)queue retainedReferences:(BOOL)retainedReferences;
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block;
 - (void)didScheduleWithStartTime:(unsigned long long)start endTime:(unsigned long long)end error:(NSError *)error;
 - (void)didCompleteWithStartTime:(unsigned long long)start endTime:(unsigned long long)end error:(NSError *)error;
 @end
@@ -234,6 +235,8 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
     NSMutableArray *_retainedObjects;
     uint64_t _fence;
     MTLCommandBufferStatus _vmiaStatus;
+    BOOL _hasCompletedHandlers;
+    uint32_t _vmiaCompletedFired;
 }
 - (void)appendCmd:(const void *)bytes length:(size_t)len;
 - (void)retainResource:(id)obj;
@@ -272,6 +275,7 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
     id _acceleratorService;
     VmiaGpuCaps _caps;
     NSString *_name;
+    dispatch_queue_t _completionQueue;
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)options;
@@ -2113,38 +2117,66 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
 }
 - (id<MTLDevice>)device { return (id<MTLDevice>)_vmiaQueue->_vmiaDevice; }
 - (id<MTLCommandQueue>)commandQueue { return (id<MTLCommandQueue>)_vmiaQueue; }
-- (MTLCommandBufferStatus)status { return _vmiaStatus; }
-- (void)enqueue { if (_vmiaStatus < MTLCommandBufferStatusEnqueued) _vmiaStatus = MTLCommandBufferStatusEnqueued; }
+- (MTLCommandBufferStatus)status { return __atomic_load_n(&_vmiaStatus, __ATOMIC_ACQUIRE); }
+- (void)enqueue {
+    if (__atomic_load_n(&_vmiaStatus, __ATOMIC_ACQUIRE) < MTLCommandBufferStatusEnqueued)
+        __atomic_store_n(&_vmiaStatus, MTLCommandBufferStatusEnqueued, __ATOMIC_RELEASE);
+}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+    _hasCompletedHandlers = YES;
+    [super addCompletedHandler:block];
+}
+- (void)vmiaMarkCompleted {
+    if (__atomic_exchange_n(&_vmiaCompletedFired, 1, __ATOMIC_ACQ_REL) == 0) {
+        __atomic_store_n(&_vmiaStatus, MTLCommandBufferStatusCompleted, __ATOMIC_RELEASE);
+        [self didCompleteWithStartTime:0 endTime:0 error:nil];
+        _retainedObjects = nil;
+    }
+}
 - (void)commit {
-    _vmiaStatus = MTLCommandBufferStatusCommitted;
+    __atomic_store_n(&_vmiaStatus, MTLCommandBufferStatusCommitted, __ATOMIC_RELEASE);
     uint64_t fence = 0;
-    kern_return_t kr = [_vmiaQueue->_vmiaDevice submitCommandData:_cmdStream fence:&fence];
-    // The synchronous bridge has no drawable fence to pass to the compositor.
-    // Keep the wait before scheduled handlers can expose the shared pixels.
-    if (kr == KERN_SUCCESS) {
-        _fence = fence;
-        kr = [_vmiaQueue->_vmiaDevice waitFence:fence];
-    }
-    NSError *error = nil;
+    VMIAMetalDevice *dev = _vmiaQueue->_vmiaDevice;
+    kern_return_t kr = [dev submitCommandData:_cmdStream fence:&fence];
     if (kr != KERN_SUCCESS) {
-        NSString *reason = [NSString stringWithFormat:@"Virtual Metal %@ failed (0x%x)",
-                            _fence ? @"fence wait" : @"submission", kr];
-        error = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
-                                userInfo:@{NSLocalizedDescriptionKey: reason,
-                                           NSUnderlyingErrorKey: [NSError errorWithDomain:NSMachErrorDomain
-                                                                                     code:kr userInfo:nil]}];
+        NSString *reason = [NSString stringWithFormat:@"Virtual Metal submission failed (0x%x)", kr];
+        NSError *error = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+                                         userInfo:@{NSLocalizedDescriptionKey: reason,
+                                                    NSUnderlyingErrorKey: [NSError errorWithDomain:NSMachErrorDomain
+                                                                                              code:kr userInfo:nil]}];
+        __atomic_store_n(&_vmiaStatus, MTLCommandBufferStatusError, __ATOMIC_RELEASE);
+        [self didScheduleWithStartTime:0 endTime:0 error:error];
+        if (__atomic_exchange_n(&_vmiaCompletedFired, 1, __ATOMIC_ACQ_REL) == 0)
+            [self didCompleteWithStartTime:0 endTime:0 error:error];
+        _retainedObjects = nil;
+        return;
     }
-    _vmiaStatus = error ? MTLCommandBufferStatusError : MTLCommandBufferStatusScheduled;
-    [self didScheduleWithStartTime:0 endTime:0 error:error];
-    if (!error) _vmiaStatus = MTLCommandBufferStatusCompleted;
-    [self didCompleteWithStartTime:0 endTime:0 error:error];
-    _retainedObjects = nil;
+    _fence = fence;
+    __atomic_store_n(&_vmiaStatus, MTLCommandBufferStatusScheduled, __ATOMIC_RELEASE);
+    // Note: command buffers that write to a shared IOSurface already waited for GPU
+    // completion inside metal_submit() before submitCommandData: returned.
+    [self didScheduleWithStartTime:0 endTime:0 error:nil];
+    if (_hasCompletedHandlers && dev->_completionQueue) {
+        dispatch_async(dev->_completionQueue, ^{
+            [dev waitFence:fence];
+            [self vmiaMarkCompleted];
+        });
+    } else if (_hasCompletedHandlers) {
+        [dev waitFence:fence];
+        [self vmiaMarkCompleted];
+    } else {
+        _retainedObjects = nil;
+    }
 }
 - (void)waitUntilScheduled {
-    if (_vmiaStatus < MTLCommandBufferStatusScheduled && _fence) [_vmiaQueue->_vmiaDevice waitFence:_fence];
+    if (__atomic_load_n(&_vmiaStatus, __ATOMIC_ACQUIRE) < MTLCommandBufferStatusScheduled && _fence)
+        [_vmiaQueue->_vmiaDevice waitFence:_fence];
 }
 - (void)waitUntilCompleted {
-    if (_vmiaStatus < MTLCommandBufferStatusCompleted && _fence) [_vmiaQueue->_vmiaDevice waitFence:_fence];
+    if (__atomic_load_n(&_vmiaStatus, __ATOMIC_ACQUIRE) < MTLCommandBufferStatusCompleted && _fence) {
+        [_vmiaQueue->_vmiaDevice waitFence:_fence];
+        [self vmiaMarkCompleted];
+    }
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     VmiaGpuCmdBeginRenderPass rp = {0};
@@ -2419,6 +2451,7 @@ static void vmia_adopt_metal_protocols(void) {
     uint64_t entryID = 0;
     if (IORegistryEntryGetRegistryEntryID(port, &entryID) == KERN_SUCCESS && entryID != 0)
         _caps.registry_id = entryID;
+    _completionQueue = dispatch_queue_create("vmia.metal.completion", DISPATCH_QUEUE_SERIAL);
     return self;
 }
 

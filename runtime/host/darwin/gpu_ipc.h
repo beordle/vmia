@@ -39,7 +39,14 @@ enum GpuIpcOp {
     GPU_IPC_GET_FUNC_HANDLE = 26,
     GPU_IPC_SET_VFT_FUNC = 27,
     GPU_IPC_CREATE_ICB = 28,
+    GPU_IPC_GET_FENCE_PIPE = 29,
 };
+
+typedef struct {
+    uint64_t completed_fence;
+    uint32_t waiters;
+    uint32_t reserved;
+} GpuFenceShm;
 
 typedef struct {
     uint32_t magic;

@@ -11515,14 +11515,17 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
     DarwinAbiState *state = &task->process->darwin;
     int relock = task->darwin.abi_lock_held && state->abi_lock_ready;
     if (relock) kernel_darwin_abi_unlock(task->process);
-    if (state->gpu_lock_ready) kernel_mutex_lock(&state->gpu_lock);
+    // WAIT_FENCE is lock-free on the host backend (shared fence page + wakeup pipe)
+    // and must not serialize against concurrent SUBMIT calls on the GPU main thread.
+    int need_gpu_lock = state->gpu_lock_ready && request.selector != VMIA_GPU_OP_WAIT_FENCE;
+    if (need_gpu_lock) kernel_mutex_lock(&state->gpu_lock);
     int err = kernel_gpu_dispatch(&state->gpu, request.selector,
                                   &rops,
                                   in_scalars, request.scalar_count,
                                   request.input, request.input_size,
                                   out_scalars, &out_scalar_count,
                                   output, &out_struct_size);
-    if (state->gpu_lock_ready) kernel_mutex_unlock(&state->gpu_lock);
+    if (need_gpu_lock) kernel_mutex_unlock(&state->gpu_lock);
     if (relock) kernel_darwin_abi_lock(task->process);
     uint64_t written = 0;
     if (output_capacity) {

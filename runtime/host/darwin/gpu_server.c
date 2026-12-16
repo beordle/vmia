@@ -143,6 +143,29 @@ static void *gpu_server_thread(void *arg) {
         return NULL;
     }
 
+    int fence_shm_fd = -1;
+    size_t fence_shm_size = 0;
+    int fence_notify_rfd = -1;
+    {
+        void *fshm_ptr = NULL;
+        int fpipe[2] = {-1, -1};
+        if (create_shared_backing(sizeof(GpuFenceShm), &fence_shm_fd, &fshm_ptr, &fence_shm_size) == 0 &&
+            pipe(fpipe) == 0) {
+            fcntl(fpipe[0], F_SETFD, FD_CLOEXEC);
+            fcntl(fpipe[1], F_SETFD, FD_CLOEXEC);
+            fcntl(fpipe[0], F_SETFL, O_NONBLOCK);
+            fcntl(fpipe[1], F_SETFL, O_NONBLOCK);
+            darwin_host_metal_set_fence_shm(gctx.backend_ctx, fshm_ptr, fence_shm_size, fpipe[1]);
+            fence_notify_rfd = fpipe[0];
+        } else {
+            if (fpipe[0] >= 0) close(fpipe[0]);
+            if (fpipe[1] >= 0) close(fpipe[1]);
+            if (fshm_ptr && fence_shm_size) munmap(fshm_ptr, fence_shm_size);
+            if (fence_shm_fd >= 0) { close(fence_shm_fd); fence_shm_fd = -1; }
+            fence_shm_size = 0;
+        }
+    }
+
     for (;;) {
         GpuIpcReq req;
         int in_fd = -1;
@@ -182,6 +205,19 @@ static void *gpu_server_thread(void *arg) {
             out_len = sizeof(caps);
             resp.status = 0;
             resp.payload_len = (uint32_t)out_len;
+            if (fence_shm_fd >= 0) {
+                resp.res0 = fence_shm_size;
+                out_fd = fence_shm_fd;
+                fence_shm_fd = -1;
+            }
+            break;
+        }
+        case GPU_IPC_GET_FENCE_PIPE: {
+            if (fence_notify_rfd >= 0) {
+                resp.status = 0;
+                out_fd = fence_notify_rfd;
+                fence_notify_rfd = -1;
+            }
             break;
         }
         case GPU_IPC_CREATE_BUFFER_SHARED: {
@@ -601,6 +637,8 @@ static void *gpu_server_thread(void *arg) {
         if (send_err != 0) break;
     }
 
+    if (fence_shm_fd >= 0) close(fence_shm_fd);
+    if (fence_notify_rfd >= 0) close(fence_notify_rfd);
     kernel_gpu_context_destroy(&gctx);
     if (backings) {
         for (uint32_t i = 1; i < VMIA_GPU_MAX_HANDLES; ++i) {

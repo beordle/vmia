@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -30,6 +31,9 @@ typedef struct {
     ProxyShadowBuf shadow_bufs[PROXY_MAX_SHADOW_BUFS];
     uint32_t shadow_buf_count;
     uint64_t completed_fence;
+    GpuFenceShm *fence_shm;
+    size_t fence_shm_size;
+    int fence_notify_rfd;
 } GpuProxyCtx;
 
 static int send_all_fd(int sock, const void *buf, size_t len, int fd) {
@@ -144,6 +148,7 @@ static uint32_t srv_handle(const KernelGpuContext *gctx, uint32_t client_handle,
 static void *proxy_context_create(void) {
     GpuProxyCtx *pctx = calloc(1, sizeof(*pctx));
     if (!pctx) return NULL;
+    pctx->fence_notify_rfd = -1;
     pthread_mutex_init(&pctx->lock, NULL);
     pctx->sock = darwin_instance_gpu_connect();
     if (pctx->sock >= 0) {
@@ -152,11 +157,34 @@ static void *proxy_context_create(void) {
         // Complete the device query before IOServiceOpen publishes a client.
         GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_GET_CAPS};
         GpuIpcResp resp = {0};
+        int fshm_fd = -1;
         if (!setsockopt(pctx->sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) &&
-            !proxy_rpc(pctx, &req, NULL, -1, &resp, &pctx->caps, sizeof(pctx->caps), NULL) &&
+            !proxy_rpc(pctx, &req, NULL, -1, &resp, &pctx->caps, sizeof(pctx->caps), &fshm_fd) &&
             resp.payload_len == sizeof(pctx->caps) && pctx->caps.protocol_version == VMIA_GPU_PROTOCOL_VERSION &&
-            pctx->caps.max_threads_per_threadgroup && pctx->caps.max_texture_dimension_2d)
+            pctx->caps.max_threads_per_threadgroup && pctx->caps.max_texture_dimension_2d) {
+            if (fshm_fd >= 0 && resp.res0 >= sizeof(GpuFenceShm)) {
+                void *ptr = mmap(NULL, (size_t)resp.res0, PROT_READ | PROT_WRITE, MAP_SHARED, fshm_fd, 0);
+                close(fshm_fd);
+                if (ptr != MAP_FAILED) {
+                    pctx->fence_shm = (GpuFenceShm *)ptr;
+                    pctx->fence_shm_size = (size_t)resp.res0;
+                    GpuIpcReq preq = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_GET_FENCE_PIPE};
+                    GpuIpcResp presp = {0};
+                    int rfd = -1;
+                    if (!proxy_rpc(pctx, &preq, NULL, -1, &presp, NULL, 0, &rfd) && rfd >= 0) {
+                        fcntl(rfd, F_SETFD, FD_CLOEXEC);
+                        fcntl(rfd, F_SETFL, O_NONBLOCK);
+                        pctx->fence_notify_rfd = rfd;
+                    } else if (rfd >= 0) {
+                        close(rfd);
+                    }
+                }
+            } else if (fshm_fd >= 0) {
+                close(fshm_fd);
+            }
             return pctx;
+        }
+        if (fshm_fd >= 0) close(fshm_fd);
         close(pctx->sock);
     }
     // An unavailable supervisor must not switch an attached worker to a
@@ -173,6 +201,15 @@ static void *proxy_context_create(void) {
 static void proxy_context_destroy(void *vctx) {
     GpuProxyCtx *pctx = (GpuProxyCtx *)vctx;
     if (!pctx) return;
+    if (pctx->fence_notify_rfd >= 0) {
+        close(pctx->fence_notify_rfd);
+        pctx->fence_notify_rfd = -1;
+    }
+    if (pctx->fence_shm && pctx->fence_shm_size) {
+        munmap(pctx->fence_shm, pctx->fence_shm_size);
+        pctx->fence_shm = NULL;
+        pctx->fence_shm_size = 0;
+    }
     if (pctx->sock >= 0) {
         close(pctx->sock);
         pctx->sock = -1;
@@ -958,6 +995,33 @@ static int proxy_wait_fence(void *vctx, uint64_t fence) {
         return darwin_host_metal_backend.wait_fence(pctx->direct_ctx, fence);
     if (fence && fence <= __atomic_load_n(&pctx->completed_fence, __ATOMIC_ACQUIRE))
         return 0;
+    if (fence && pctx->fence_shm) {
+        uint64_t done = __atomic_load_n(&pctx->fence_shm->completed_fence, __ATOMIC_ACQUIRE);
+        if (done >= fence) return 0;
+        if (pctx->fence_notify_rfd >= 0) {
+            __atomic_add_fetch(&pctx->fence_shm->waiters, 1, __ATOMIC_SEQ_CST);
+            int broken = 0;
+            for (;;) {
+                done = __atomic_load_n(&pctx->fence_shm->completed_fence, __ATOMIC_ACQUIRE);
+                if (done >= fence) break;
+                struct pollfd pfd = {.fd = pctx->fence_notify_rfd, .events = POLLIN};
+                int pr = poll(&pfd, 1, 20);
+                if (pr > 0) {
+                    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                        broken = 1;
+                        break;
+                    }
+                    uint8_t drain[64];
+                    while (read(pctx->fence_notify_rfd, drain, sizeof(drain)) > 0) {}
+                } else if (pr < 0 && errno != EINTR) {
+                    broken = 1;
+                    break;
+                }
+            }
+            __atomic_sub_fetch(&pctx->fence_shm->waiters, 1, __ATOMIC_RELEASE);
+            if (!broken) return 0;
+        }
+    }
     GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_WAIT_FENCE, .arg0 = fence};
     GpuIpcResp resp = {0};
     int err = proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL);
