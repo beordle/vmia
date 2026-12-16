@@ -161,6 +161,7 @@ typedef struct WasmGlobalSlot {
 } WasmGlobalSlot;
 
 typedef struct WasmInstance WasmInstance;
+typedef struct Wasm32JitUnit Wasm32JitUnit;
 
 typedef struct WasmFuncRef {
     WasmInstance *inst;   // NULL if host import or empty slot
@@ -207,10 +208,9 @@ struct WasmInstance {
     uint32_t ndep_handles;
     WasmSymEntry *exports;
     uint32_t nexports;
-    WasmGotEntry *local_got_mem;
-    uint32_t nlocal_got_mem;
-    WasmGotEntry *local_got_func;
-    uint32_t nlocal_got_func;
+    Wasm32Vm *vm;
+    Wasm32JitUnit *jit;
+    uint32_t jit_compiled_funcs;
 };
 
 // Growable byte buffer helper

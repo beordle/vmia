@@ -70,6 +70,7 @@ static int report(const char *what) {
 static const DebugOptionInfo wasm32_debug_options[] = {
     {"wasm-snap-out", "PATH", "write a VMIAWASM v3 snapshot of a native wasm32 guest to PATH"},
     {"wasm-snap-after", "N", "capture native wasm32 snapshot after N stdout writes"},
+    {"wasm-interp", NULL, "force interpreter for native wasm32 guests (disable JIT)"},
     {NULL, NULL, NULL},
 };
 
