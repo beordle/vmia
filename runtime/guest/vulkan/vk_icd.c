@@ -232,21 +232,24 @@ typedef struct VmiaQueue {
     struct VmiaDevice *dev;
 } VmiaQueue;
 
+typedef struct VmiaBuffer VmiaBuffer;
 typedef struct VmiaMemory VmiaMemory;
 typedef struct VmiaDevice {
     uintptr_t loader_magic;
     VmiaInstance *inst;
     VmiaQueue queue;
     VmiaMemory *mem_list;
+    VmiaBuffer *buf_list;
 } VmiaDevice;
 
-typedef struct {
+struct VmiaBuffer {
     uint32_t id;
     uint64_t size;
     uint32_t usage;
     struct VmiaMemory *bound_mem;
     uint64_t bound_offset;
-} VmiaBuffer;
+    struct VmiaBuffer *next;
+};
 
 struct VmiaMemory {
     uint64_t size;
@@ -522,6 +525,8 @@ static VkResult vkCreateBuffer_impl(VmiaDevice *dev, const void *ci, const void 
     vk_memcpy(p + 4, &b->usage, 4);
     vk_memcpy(p + 8, &b->size, 8);
     transport_submit(&dev->inst->transport, 0);
+    b->next = dev->buf_list;
+    dev->buf_list = b;
     *out = ptr_to_h64(b);
     return VK_SUCCESS;
 }
@@ -530,6 +535,13 @@ static void vkDestroyBuffer_impl(VmiaDevice *dev, VkHandle64 bh, const void *all
     (void)alloc;
     VmiaBuffer *b = h64_to_ptr(bh);
     if (!b) return;
+    if (dev) {
+        VmiaBuffer **pp = &dev->buf_list;
+        while (*pp) {
+            if (*pp == b) { *pp = b->next; break; }
+            pp = &(*pp)->next;
+        }
+    }
     if (b->bound_mem && b->bound_mem->bound_buf == b) b->bound_mem->bound_buf = NULL;
     unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_DESTROY_BUFFER, 4);
     if (p) { vk_memcpy(p, &b->id, 4); transport_submit(&dev->inst->transport, 0); }
@@ -589,6 +601,11 @@ static void vkFreeMemory_impl(VmiaDevice *dev, VkHandle64 mh, const void *alloc)
         }
     }
     if (m->bound_buf && m->bound_buf->bound_mem == m) m->bound_buf->bound_mem = NULL;
+    if (dev) {
+        for (VmiaBuffer *b = dev->buf_list; b; b = b->next) {
+            if (b->bound_mem == m) b->bound_mem = NULL;
+        }
+    }
     vk_free(m->host_shadow);
     vk_free(m);
 }
@@ -924,21 +941,23 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
     VmiaFence *fence = h64_to_ptr(fence_h);
     VkTransport *t = &q->dev->inst->transport;
     if (t->lost) return VK_ERROR_DEVICE_LOST;
-    // Flush persistently mapped HOST_COHERENT vertex/index/uniform buffers before submitting draws
-    for (VmiaMemory *m = q->dev->mem_list; m; m = m->next) {
-        if (!m->is_mapped || !m->bound_buf || !m->host_shadow) continue;
-        uint64_t total = m->bound_buf->size;
-        if (total > m->size) total = m->size;
+    // Flush all buffers bound to persistently mapped HOST_COHERENT memory (supports slab aliasing)
+    for (VmiaBuffer *b = q->dev->buf_list; b; b = b->next) {
+        VmiaMemory *m = b->bound_mem;
+        if (!m || !m->is_mapped || !m->host_shadow) continue;
+        if (b->bound_offset >= m->size) continue;
+        uint64_t total = b->size;
+        if (b->bound_offset + total > m->size) total = m->size - b->bound_offset;
         if (total > (16ull << 20)) total = (16ull << 20);
         uint64_t off = 0;
         while (off < total) {
             uint32_t chunk = (uint32_t)((total - off > 65536u) ? 65536u : (total - off));
             unsigned char *p = transport_begin(t, VK_OP_WRITE_BUFFER, 16u + chunk);
             if (!p) return VK_ERROR_DEVICE_LOST;
-            vk_memcpy(p + 0, &m->bound_buf->id, 4);
+            vk_memcpy(p + 0, &b->id, 4);
             vk_memcpy(p + 4, &chunk, 4);
             vk_memcpy(p + 8, &off, 8);
-            vk_memcpy(p + 16, m->host_shadow + off, chunk);
+            vk_memcpy(p + 16, m->host_shadow + b->bound_offset + off, chunk);
             off += chunk;
         }
     }

@@ -360,11 +360,15 @@ export class WebGPUVk {
   #activeEnc = null;
   #activePass = null;
   #pendingReads = 0;
+  #lastRenderedImgId = 0;
 
   constructor(device, adapterInfo = null) {
     this.#device = device;
     this.#adapterInfo = adapterInfo;
   }
+
+  get device() { return this.#device; }
+  get lastRenderedTexture() { return this.#images.get(this.#lastRenderedImgId)?.texture || null; }
 
   async initCompiler(url = new URL('./glsl2wgsl.wasm', import.meta.url)) {
     if (this.#compiler) return true;
@@ -614,10 +618,22 @@ export class WebGPUVk {
     const vs = this.#shaders.get(desc.vsShaderId);
     const fs = this.#shaders.get(desc.fsShaderId);
     if (!vs || !fs) return -22;
+    // WebGPU requires VS output and FS input @interpolate qualifiers at each @location(N) to match,
+    // whereas Vulkan/Zink may emit @interpolate(flat) on float VS outputs whose FS input is smooth.
+    let vsMod = vs.module;
+    if (vs.wgsl && fs.wgsl && vs.wgsl.includes('@interpolate(flat)')) {
+      const fsFlat = new Set();
+      for (const m of fs.wgsl.matchAll(/@location\((\d+)\)\s*@interpolate\(flat\)/g)) fsFlat.add(m[1]);
+      const patched = vs.wgsl.replace(
+        /@location\((\d+)\)\s*@interpolate\(flat\)\s*(\w+\s*:\s*(?:vec\d<f32>|f32))/g,
+        (full, loc, decl) => (fsFlat.has(loc) ? full : `@location(${loc}) ${decl}`),
+      );
+      if (patched !== vs.wgsl) vsMod = this.#device.createShaderModule({code: patched});
+    }
     const pipeline = this.#device.createRenderPipeline({
       layout: 'auto',
       vertex: {
-        module: vs.module,
+        module: vsMod,
         entryPoint: desc.vsEntry || 'main',
         buffers: desc.vertexBuffers || [],
       },
@@ -650,6 +666,7 @@ export class WebGPUVk {
     this.endRenderPass();
     const colorImg = this.#images.get(colorImgId);
     if (!colorImg) return -22;
+    this.#lastRenderedImgId = colorImgId;
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
     const passDesc = {
       colorAttachments: [{
