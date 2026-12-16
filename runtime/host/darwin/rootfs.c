@@ -834,6 +834,7 @@ typedef struct {
     RootfsNode node;
     const char *path;
     int fd;
+    int nofollow;
 } RootfsDirFlagsCtx;
 
 static int rootfs_read_dir_flags_fd_cb(void *context, uint32_t *out) {
@@ -843,7 +844,7 @@ static int rootfs_read_dir_flags_fd_cb(void *context, uint32_t *out) {
 
 static int rootfs_read_dir_flags_at_cb(void *context, uint32_t *out) {
     const RootfsDirFlagsCtx *c = context;
-    return dir_flags_at(c->fs, c->node, c->path, 1, out);
+    return dir_flags_at(c->fs, c->node, c->path, c->nofollow, out);
 }
 
 static int allow_remove_dir(const Rootfs *fs, RootfsNode node, const char *path) {
@@ -1034,7 +1035,7 @@ static int lookup_entry_ex(const Rootfs *fs, RootfsNode node, const char *path, 
             if (error) close(fd);
             else *file = fd;
         } else if (!skip_dir_flags && (fs->mounts[node.mount].flags & ROOTFS_UPPER)) {
-            RootfsDirFlagsCtx ctx = {.fs = fs, .node = node, .path = path};
+            RootfsDirFlagsCtx ctx = {.fs = fs, .node = node, .path = path, .nofollow = 1};
             error = kernel_dir_flags_resolve(out, rootfs_read_dir_flags_at_cb, &ctx, &out->file_flags);
         }
     } else if (!error && (intptr_t)child.handle >= 0) {
@@ -1348,8 +1349,15 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
             }
         }
         int error = dir_fs_ops.stat(dir, at, path, nonzero, &reply->stat);
-        if (!error && S_ISDIR(reply->stat.mode))
-            error = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
+        if (!error && S_ISDIR(reply->stat.mode)) {
+            if (fs->mounts[node.mount].flags & ROOTFS_UPPER) {
+                RootfsDirFlagsCtx ctx = {.fs = fs, .node = node, .path = path, .nofollow = nonzero};
+                error = kernel_dir_flags_resolve(&reply->stat, rootfs_read_dir_flags_at_cb, &ctx,
+                                                 &reply->stat.file_flags);
+            } else {
+                reply->stat.file_flags = 0;
+            }
+        }
         return error;
     }
     case ROOTFS_STAT_WHOLE: {
@@ -1373,8 +1381,15 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         KernelFsLink link;
         int result = !dir_fs_ops.stat_whole ? KERNEL_FS_WALK
                                             : dir_fs_ops.stat_whole(dir, at, path, nonzero, &reply->stat, &link);
-        if (!result && S_ISDIR(reply->stat.mode))
-            result = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
+        if (!result && S_ISDIR(reply->stat.mode)) {
+            if (fs->mounts[node.mount].flags & ROOTFS_UPPER) {
+                RootfsDirFlagsCtx ctx = {.fs = fs, .node = node, .path = path, .nofollow = nonzero};
+                result = kernel_dir_flags_resolve(&reply->stat, rootfs_read_dir_flags_at_cb, &ctx,
+                                                  &reply->stat.file_flags);
+            } else {
+                reply->stat.file_flags = 0;
+            }
+        }
         if (crossing && result == -LINUX_ENOENT) {
             reply->outcome = result;
             return 0;

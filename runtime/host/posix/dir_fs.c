@@ -432,7 +432,14 @@ static int read_dir_flags_fd_cb(void *context, uint32_t *out) {
     const DirFlagsReadCtx *c = context;
     uint32_t value = 0;
     ssize_t got = fgetxattr(c->parent, "user.vmia.dirflags", &value, sizeof(value), 0, 0);
-    *out = got == (ssize_t)sizeof(value) ? (value & (KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT)) : 0;
+    if (got < 0) {
+        if (errno != ENOATTR && errno != ENOTSUP && errno != EOPNOTSUPP) return -LINUX_EIO;
+        *out = 0;
+        return 0;
+    }
+    if (got != (ssize_t)sizeof(value) || (value & ~(KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT)))
+        return -LINUX_EIO;
+    *out = value;
     return 0;
 }
 
@@ -696,7 +703,7 @@ static int fs_stat_whole(void *opaque, KernelFsNode dir, const char *path, int n
         error = read_link(parent, last, link);
     } else {
         host_stat_to_kernel(&status, out);
-        if (status.st_uid == getuid()) host_owner_apply_at(parent, last, 1, out);
+        if (status.st_uid == cached_host_uid()) host_owner_apply_at(parent, last, 1, out);
     }
     close_parent(dir, parent);
     return error;
@@ -780,7 +787,7 @@ static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollo
     }
     if (!error) {
         host_stat_to_kernel(&status, out);
-        if (status.st_uid == getuid()) host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
+        if (status.st_uid == cached_host_uid()) host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
 #ifdef __APPLE__
         if (fs->confined && S_ISDIR(status.st_mode))
             apply_dir_flags_at(walk_top(&walk), walk.name, walk.nofollow, out);
