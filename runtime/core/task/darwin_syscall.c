@@ -13434,6 +13434,8 @@ static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint
     if (request.size > KERNEL_DARWIN_SANDBOX_BYTES) {
         if (table && (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))
             return kernel_ptable_install_darwin_sandbox(table, task->process->pid, NULL, (size_t)request.size);
+        if (darwin && darwin->diag_log)
+            darwin->diag_log("sandbox_apply_e2big", request.size, task->process->pid, 0);
         return -LINUX_E2BIG;
     }
     uint8_t *bytes = malloc((size_t)request.size);
@@ -13442,9 +13444,22 @@ static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint
     if (!result)
         result = kernel_ptable_install_darwin_sandbox(table, task->process->pid,
                                                      bytes, (size_t)request.size);
-    if (result < 0 && darwin && darwin->diag_log)
+    if (result < 0 && darwin && darwin->diag_log) {
         darwin->diag_log("sandbox_apply_err", request.size, result,
                          table ? (int64_t)table->records->flags : -1);
+        if (result == -LINUX_EOPNOTSUPP) {
+            DarwinSandboxProfile p;
+            int d = darwin_sandbox_profile_decode(bytes, (size_t)request.size, &p);
+            if (d < 0) {
+                darwin->diag_log("sandbox_decode_err", d, bytes[0] | ((int64_t)bytes[1] << 8),
+                                 (int64_t)bytes[6] | ((int64_t)bytes[7] << 8) | ((int64_t)bytes[8] << 16));
+            } else {
+                uint32_t bop = 0, bflt = 0, barg = 0;
+                (void)darwin_sandbox_check_guest_profile_diag(&p, DARWIN_SANDBOX_MACOS_25A362, &bop, &bflt, &barg);
+                darwin->diag_log("sandbox_why", bop, bflt, barg);
+            }
+        }
+    }
     free(bytes);
     return result;
 }

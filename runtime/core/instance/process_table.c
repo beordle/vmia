@@ -1187,10 +1187,15 @@ static int sandbox_process_target(const KernelPidTable *records, const KernelPid
     return denied ? -LINUX_EPERM : 0;
 }
 
-static unsigned process_relation(int32_t observer, const KernelPidRecord *target) {
-    if (!target) return 0;
-    if (target->id == observer) return DARWIN_SANDBOX_TARGET_SELF;
-    return target->parent == observer ? DARWIN_SANDBOX_TARGET_CHILD : 0;
+static unsigned process_relation(const KernelPidRecord *actor, const KernelPidRecord *target) {
+    if (!actor || !target) return DARWIN_SANDBOX_TARGET_OTHERS;
+    if (target->id == actor->id) return DARWIN_SANDBOX_TARGET_SELF;
+    if (target->id == 1) return DARWIN_SANDBOX_TARGET_INITPROC;
+    if (target->parent == actor->id) return DARWIN_SANDBOX_TARGET_CHILD;
+    if (actor->darwin_sandbox && target->darwin_sandbox == actor->darwin_sandbox)
+        return DARWIN_SANDBOX_TARGET_SAME_SANDBOX;
+    if (target->pgid == actor->pgid) return DARWIN_SANDBOX_TARGET_PGRP;
+    return DARWIN_SANDBOX_TARGET_OTHERS;
 }
 
 int kernel_ptable_darwin_proc_access(KernelProcessTable *table, int32_t observer, int32_t target,
@@ -1200,7 +1205,7 @@ int kernel_ptable_darwin_proc_access(KernelProcessTable *table, int32_t observer
     KernelPidTable *records = table->records;
     const KernelPidRecord *actor = live_process(records, observer);
     const KernelPidRecord *process = target == observer ? actor : find_process(records, target);
-    int result = sandbox_process_target(records, actor, operation, process_relation(observer, process));
+    int result = sandbox_process_target(records, actor, operation, process_relation(actor, process));
     unlock(table);
     return result;
 }
@@ -1221,9 +1226,11 @@ int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int3
             result = -LINUX_EPERM;
         if (!self && (operation == KERNEL_DARWIN_DIRTY_SET || operation == KERNEL_DARWIN_DIRTY_CLEAR))
             result = kernel_cred_may_signal(caller, process->cred.uid, process->cred.suid, 9, 0);
-        if (!result)
-            result = sandbox_process_target(records, live_process(records, observer),
-                                            DARWIN_SANDBOX_PROCESS_DIRTYCONTROL, process_relation(observer, process));
+        if (!result) {
+            const KernelPidRecord *actor = live_process(records, observer);
+            result = sandbox_process_target(records, actor,
+                                            DARWIN_SANDBOX_PROCESS_DIRTYCONTROL, process_relation(actor, process));
+        }
         if (!result) result = darwin_dirty_change(process, self, operation, flags);
     }
     unlock(table);
@@ -1232,7 +1239,7 @@ int kernel_ptable_darwin_dirty(KernelProcessTable *table, int32_t observer, int3
 
 static int darwin_set_priority(KernelPidTable *records, const KernelPidRecord *actor, KernelPidRecord *target,
                                const KernelCredentials *caller, int nice) {
-    int error = sandbox_process_target(records, actor, DARWIN_SANDBOX_SYSTEM_SCHED, process_relation(actor->id, target));
+    int error = sandbox_process_target(records, actor, DARWIN_SANDBOX_SYSTEM_SCHED, process_relation(actor, target));
     if (error) return error;
     int privileged = kernel_userns_capable(&records->user_namespaces, caller, target->cred.user_namespace,
                                            KERNEL_CAP_SYS_NICE);
@@ -2700,8 +2707,9 @@ int kernel_ptable_darwin_pidinfo(KernelProcessTable *table, int32_t observer, in
     const KernelPidRecord *record = find_process(records, pidns_resolve(records, ns, pid));
     int result = -LINUX_ESRCH;
     if (record && (include_zombie || record->state != KERNEL_PID_ZOMBIE)) {
-        result = sandbox_process_target(records, live_process(records, observer), DARWIN_SANDBOX_PROCESS_PIDINFO,
-                                        process_relation(observer, record));
+        const KernelPidRecord *actor = live_process(records, observer);
+        result = sandbox_process_target(records, actor, DARWIN_SANDBOX_PROCESS_PIDINFO,
+                                        process_relation(actor, record));
         if (!result && same_user && same_user->euid != record->cred.euid &&
             !kernel_userns_capable(&records->user_namespaces, same_user, record->cred.user_namespace, KERNEL_CAP_SYS_PTRACE))
             result = -LINUX_EPERM;
@@ -2726,8 +2734,9 @@ int kernel_ptable_darwin_pidpath(KernelProcessTable *table, int32_t observer, in
     const KernelPidRecord *record = find_process(records, pidns_resolve(records, ns, pid));
     int result = -LINUX_ESRCH;
     if (record && record->state != KERNEL_PID_ZOMBIE) {
-        result = sandbox_process_target(records, live_process(records, observer), DARWIN_SANDBOX_PROCESS_PIDINFO,
-                                        process_relation(observer, record));
+        const KernelPidRecord *actor = live_process(records, observer);
+        result = sandbox_process_target(records, actor, DARWIN_SANDBOX_PROCESS_PIDINFO,
+                                        process_relation(actor, record));
         if (!result) {
             const char *exe = program_of(records, record)->exe;
             size_t length = strlen(exe);
@@ -3330,7 +3339,7 @@ int kernel_ptable_darwin_sandbox_signal(KernelProcessTable *table, int32_t calle
         result = -LINUX_ESRCH;
     } else if (sender->darwin_sandbox) {
         const KernelPidRecord *process = find_process(records, target->tgid);
-        unsigned relation = process && process->parent == caller ? DARWIN_SANDBOX_TARGET_CHILD : 0;
+        unsigned relation = process_relation(sender, process);
         result = sandbox_process_target(records, sender, DARWIN_SANDBOX_SIGNAL, relation);
     }
     unlock(table);
@@ -3428,7 +3437,7 @@ int kernel_ptable_darwin_sandbox_codesign(KernelProcessTable *table, int32_t obs
         KernelPidTable *records = table->records;
         const KernelPidRecord *obs = live_process(records, observer);
         const KernelPidRecord *tgt = find_process(records, pidns_resolve(records, pidns_for(records, observer), target));
-        unsigned rel = tgt ? process_relation(observer, tgt) : 0;
+        unsigned rel = tgt ? process_relation(obs, tgt) : DARWIN_SANDBOX_TARGET_OTHERS;
         result = sandbox_process_target(records, obs, DARWIN_SANDBOX_PROCESS_CODESIGNATURE, rel);
         unlock(table);
     }

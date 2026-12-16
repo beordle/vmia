@@ -845,6 +845,14 @@ static void coalition_write_notice(uint64_t id, uint64_t threshold_bytes) {
 }
 
 static void host_diag_log(const char *tag, int64_t a, int64_t b, int64_t c) {
+    if (getenv("ELFRUN_TRACE_SANDBOX") && !strncmp(tag, "sandbox_", 8)) {
+        KernelProcess *proc = darwin_guest_process();
+        const char *comm = proc && proc->tasks && proc->tasks->comm[0] ? proc->tasks->comm : "?";
+        char msg[256];
+        int len = snprintf(msg, sizeof(msg), "vmia-sb: pid=%d comm=%s %s a=%lld b=%lld c=%lld\n",
+                           proc ? proc->pid : -1, comm, tag, (long long)a, (long long)b, (long long)c);
+        if (len > 0 && (size_t)len < sizeof(msg)) fixed_native_console_write(msg, (size_t)len);
+    }
     const char *dir = debug_option("darwin-diag-dir");
     if (!dir || !*dir) dir = getenv("ELFRUN_DARWIN_CRASH_DIR");
     if (!dir || !*dir) return;
