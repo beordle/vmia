@@ -821,6 +821,9 @@ host/vulkan/host_vk.c
 [guest-vulkan]
 guest/vulkan/vk_icd.c
 
+[guest-vulkan-egl]
+guest/vulkan/egl_zink.c
+
 [guest-vmia]
 guest/ctl/vmia.c
 
