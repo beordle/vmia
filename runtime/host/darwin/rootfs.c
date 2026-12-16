@@ -463,6 +463,9 @@ static int ensure_upper_marker(int upper, const char *path) {
 
 static int seed_opaque_if_inaccessible(DirFs *lower_dir, int upper, const char *const *parents, size_t nparents,
                                        const char *target) {
+    char marker_path[ROOTFS_PATH_MAX];
+    snprintf(marker_path, sizeof(marker_path), "%s/.wh..wh..opq", target);
+    if (faccessat(upper, marker_path, F_OK, 0) == 0) return 0;
     KernelOpened opened;
     int err = dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir), target, KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0,
                               NULL, &opened);
@@ -482,9 +485,44 @@ static int seed_opaque_if_inaccessible(DirFs *lower_dir, int upper, const char *
         if (ensure_upper_dir(upper, parents[i], 0755)) return -1;
     if (ensure_upper_dir(upper, target, 0755)) return -1;
     inherit_lower_owner(lower_dir, upper, target, 0755);
-    char marker_path[ROOTFS_PATH_MAX];
-    snprintf(marker_path, sizeof(marker_path), "%s/.wh..wh..opq", target);
     return ensure_upper_marker(upper, marker_path);
+}
+
+static int seed_opaque_inaccessible_children(DirFs *lower_dir, int upper, const char *const *parents, size_t nparents,
+                                             const char *dir_path) {
+    KernelOpened dir;
+    if (dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir), dir_path, KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0, NULL, &dir))
+        return 0;
+    int result = 0;
+    unsigned char entries[4096];
+    while (!result && dir.resource.ops && dir.resource.ops->getdents) {
+        int64_t n = dir.resource.ops->getdents(dir.resource.metadata, entries, sizeof(entries));
+        if (n <= 0) break;
+        for (size_t at = 0; at < (size_t)n;) {
+            enum { LINUX_NAME = 19 };
+            if ((size_t)n - at <= LINUX_NAME) break;
+            uint16_t reclen;
+            memcpy(&reclen, entries + at + 16, sizeof(reclen));
+            if (reclen <= LINUX_NAME || reclen > (size_t)n - at) break;
+            uint8_t dtype = entries[at + 18];
+            const char *name = (const char *)entries + at + LINUX_NAME;
+            at += reclen;
+            if (dtype != KERNEL_DT_DIR && dtype != 0) continue;
+            if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, "dslocal") ||
+                !strcmp(name, "timezone") || !strcmp(name, "dyld") || !strcmp(name, "oah") ||
+                !strcmp(name, "mds") || !strcmp(name, "diagnostics") || !strcmp(name, "uuidtext"))
+                continue;
+            char target[ROOTFS_PATH_MAX];
+            int len = snprintf(target, sizeof(target), "%s/%s", dir_path, name);
+            if (len <= 0 || (size_t)len >= sizeof(target)) continue;
+            if (seed_opaque_if_inaccessible(lower_dir, upper, parents, nparents, target)) {
+                result = -1;
+                break;
+            }
+        }
+    }
+    guest_resource_close(dir.resource);
+    return result;
 }
 
 static int lower_exists(DirFs *lower, const char *path) {
@@ -540,14 +578,14 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
         else if (dslocal_err == -LINUX_EACCES && seed_darwin_dslocal(lower_dir, upper)) return -1;
     }
     // Isolate host-restricted system daemon state directories into opaque upper directories
-    // so guest tccd and securityagent can manage their own databases cleanly.
+    // so guest daemons (tccd, apsd, securityagent, cryptexd, modelmanagerd, searchpartyd, etc.)
+    // can manage their own databases cleanly without hitting host DataVault/owner EPERM/EACCES.
     const char *tcc_parents[] = {"Library", "Library/Application Support"};
-    if (seed_opaque_if_inaccessible(lower_dir, upper, tcc_parents, 2, "Library/Application Support/com.apple.TCC"))
+    if (seed_opaque_if_inaccessible(lower_dir, upper, tcc_parents, 2, "Library/Application Support/com.apple.TCC") ||
+        seed_opaque_if_inaccessible(lower_dir, upper, tcc_parents, 2, "Library/Application Support/ApplePushService"))
         return -1;
-    const char *sa_parents[] = {"private", "private/var", "private/var/db"};
-    if (seed_opaque_if_inaccessible(lower_dir, upper, sa_parents, 3, "private/var/db/securityagent"))
-        return -1;
-    if (seed_opaque_if_inaccessible(lower_dir, upper, sa_parents, 3, "private/var/db/com.apple.security.cryptexd"))
+    const char *db_parents[] = {"private", "private/var", "private/var/db"};
+    if (seed_opaque_inaccessible_children(lower_dir, upper, db_parents, 3, "private/var/db"))
         return -1;
     const char *preboot_parents[] = {"System", "System/Volumes", "System/Volumes/Preboot"};
     if (seed_opaque_if_inaccessible(lower_dir, upper, preboot_parents, 3,
