@@ -749,7 +749,11 @@ static VkResult vkAllocateMemory_impl(VmiaDevice *dev, const void *ai, const voi
     if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
     vk_memset(m, 0, sizeof(*m));
     m->size = size;
-    size_t alloc_sz = (size && size <= (64ull << 20)) ? (size_t)size : 4096u;
+    if (size > (256ull << 20)) {
+        vk_free(m);
+        return -2; // VK_ERROR_OUT_OF_DEVICE_MEMORY
+    }
+    size_t alloc_sz = size ? (size_t)size : 4096u;
     m->host_shadow = vk_alloc(alloc_sz);
     if (!m->host_shadow) { vk_free(m); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     if (dev) {
