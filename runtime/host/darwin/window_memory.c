@@ -106,6 +106,9 @@ static void set_up(DarwinGuestSpace *space, DarwinSpaceKind kind, uint64_t start
     space->low = start;
     space->high = end;
     space->top = space->next = placements;
+    // All managed spaces (RESERVED, LINEAR, CHUNKED, SUBPAGES) route VMA edits through core/mm,
+    // so enable core/mm's O(log N) red-black gap tree index instead of O(N) linear VMA scans.
+    space->memory.regions_index_disabled = 0;
     if (guest_window_active(&space->window.view)) space->memory.window = &space->window.view;
 }
 
@@ -191,9 +194,6 @@ int darwin_space_init_subpages(DarwinGuestSpace *space) {
     if (!space->subpage_mappings) return -LINUX_ENOMEM;
     space->window.view = (GuestWindow){.subpages = subpage_host, .subpage_piece = subpage_piece,
                                      .subpage_context = space->subpage_mappings, .size = DARWIN_HV_EL0_END};
-    // The subpage backend keeps host extents separately. All VMA
-    // edits after loading go through MM, including in fork children.
-    space->memory.regions_index_disabled = 0;
     position_subpages(space, reserved_base());
     return 0;
 }
@@ -420,6 +420,7 @@ void darwin_space_destroy(DarwinGuestSpace *space) {
         space->size = 0;
         space->window = (GuestWindowTables){0};
         space->kind = DARWIN_SPACE_HOST;
+        space->memory.regions_index_disabled = 1;
         return;
     }
     if (space->kind != DARWIN_SPACE_LINEAR && space->kind != DARWIN_SPACE_CHUNKED) return;
@@ -432,6 +433,7 @@ void darwin_space_destroy(DarwinGuestSpace *space) {
     darwin_advice_release(&space->advice);
     guest_window_destroy(&space->window);
     space->kind = DARWIN_SPACE_HOST;
+    space->memory.regions_index_disabled = 1;
 }
 
 int darwin_space_forked(DarwinGuestSpace *child, const DarwinGuestSpace *parent) {

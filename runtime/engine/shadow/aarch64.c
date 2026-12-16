@@ -667,7 +667,7 @@ static const _Atomic uint64_t *read_epoch(void *context, uint64_t addr, unsigned
     AArch64ShadowSpace *engine = context;
     const GuestMemory *memory = engine->host->memory;
     if (memory->lazy || memory->swap || !guest_memory_region_near(memory, addr, &engine->read_region)) return NULL;
-    const GuestRegion *r = &memory->regions[engine->read_region];
+    const GuestRegion *r = guest_region_at(memory, engine->read_region);
     unsigned access = GUEST_READ | GUEST_WRITE | GUEST_SHARED | GUEST_SYSV_SHARED | GUEST_NO_ACCESS;
     if ((r->permissions & access) != GUEST_READ || r->file || width > r->size - (addr - r->start.value))
         return NULL;
