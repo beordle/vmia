@@ -137,8 +137,8 @@ const mockDevice = {
         });
         return {
           setPipeline() { log.push({op: 'setPipeline'}); },
-          setBindGroup() {},
-          setVertexBuffer() {},
+          setBindGroup(g) { log.push({op: 'setBindGroup', g}); },
+          setVertexBuffer(slot, _buf, off) { log.push({op: 'setVertexBuffer', slot, off}); },
           setViewport(x, y, w, h, minD, maxD) { log.push({op: 'setViewport', x, y, w, h, minD, maxD}); },
           setScissorRect(x, y, w, h) { log.push({op: 'setScissorRect', x, y, w, h}); },
           setStencilReference(ref) { log.push({op: 'setStencilReference', ref}); },
@@ -235,6 +235,9 @@ vk.setScissor(-10, -5, 500, 500);          // Clamped to (0, 0, 128, 128)
 vk.setStencilRef(7);
 const uboBind = [{binding: 0, bufId: 50, offset: 0, range: 64}];
 assert.equal(vk.draw(21, 6, 1, 0, 0, [], uboBind), 0);
+// Creating and destroying a transient unbound staging buffer must NOT evict cached BindGroups!
+assert.equal(vk.createBuffer(99, 64), 0);
+vk.destroyBuffer(99);
 assert.equal(vk.draw(21, 6, 1, 0, 0, [], uboBind), 0); // Must hit BindGroup cache!
 vk.endRenderPass();
 assert.equal(vk.copyBuffer(50, 51, 0, 0, 64), 0);     // Batched into same CommandEncoder!
@@ -255,6 +258,8 @@ assert.equal(log.filter(e => e.op === 'createCommandEncoder').length, 1, 'Expect
 assert.equal(log.filter(e => e.op === 'submit').length, 1, 'Expected single batched queue.submit');
 assert.equal(log.filter(e => e.op === 'copyBufferToBuffer').length, 1);
 assert.equal(log.filter(e => e.op === 'createBindGroup').length, 1, 'Expected BindGroup cache hit across 3 draws');
+assert.equal(log.filter(e => e.op === 'setPipeline').length, 2, 'Expected redundant setPipeline elided within pass 1');
+assert.equal(log.filter(e => e.op === 'setBindGroup').length, 2, 'Expected redundant setBindGroup elided within pass 1');
 
 // 4. Exercise SPIR-V UNIFORM_TEXEL_BUFFER (GLSL samplerBuffer / texelFetch) -> storage buffer lowering
 const spvTexelBufFS = new Uint8Array(new Uint32Array([
@@ -308,7 +313,36 @@ assert.equal(log.filter(e => e.op === 'copyTextureToTexture').length, 1);
 assert.equal(log.filter(e => e.op === 'draw' && e.vc === 3).length, 1, 'Expected fullscreen-triangle blit draw');
 assert.equal(log.filter(e => e.op === 'submit').length, 1, 'Expected resolve + 2 blits batched in 1 submit');
 
-// 6. Exercise copyImageToBuffer (glReadPixels / GPU picking readback with 256B row stride unpacking)
+// 6. Exercise Wasm imports() cached memory views & scratch vk_draw decoder (incl. after memory.grow)
+log.length = 0;
+const wasmMem = new WebAssembly.Memory({initial: 1});
+const imp = vk.imports(() => wasmMem);
+const writeDrawArgs = (vbOff, bindOff, vbId, vbByteOff, bufId, bRange) => {
+  const view = new DataView(wasmMem.buffer);
+  view.setUint32(vbOff + 0, vbId, true);
+  view.setUint32(vbOff + 4, vbByteOff, true);
+  view.setUint32(bindOff + 0, 0, true);      // binding 0
+  view.setUint32(bindOff + 4, bufId, true);  // bufId
+  view.setUint32(bindOff + 8, 0, true);      // offset lo
+  view.setUint32(bindOff + 12, 0, true);     // offset hi
+  view.setUint32(bindOff + 16, bRange, true);// range lo
+  view.setUint32(bindOff + 20, 0, true);     // range hi
+};
+writeDrawArgs(64, 128, 50, 16, 50, 64);
+assert.equal(vk.beginRenderPass(2, 4, null, null, [{imgId: 3, clearColor: null}], null), 0);
+assert.equal(imp.vk_draw(21, 3, 1, 0, 0, 64, 1, 128, 1), 0);
+wasmMem.grow(1); // Invalidates cached ArrayBuffer; u8/dv must refresh automatically
+writeDrawArgs(64, 128, 51, 32, 50, 64);
+assert.equal(imp.vk_draw(21, 6, 1, 0, 0, 64, 1, 128, 1), 0);
+vk.flushFrame();
+const vbs = log.filter(e => e.op === 'setVertexBuffer');
+assert.equal(vbs.length, 2);
+assert.equal(vbs[0].off, 16);
+assert.equal(vbs[1].off, 32);
+assert.equal(log.filter(e => e.op === 'setPipeline').length, 1, 'Expected single setPipeline across 2 vk_draw calls');
+assert.equal(log.filter(e => e.op === 'setBindGroup').length, 1, 'Expected single setBindGroup across 2 vk_draw calls');
+
+// 7. Exercise copyImageToBuffer (glReadPixels / GPU picking readback with 256B row stride unpacking)
 log.length = 0;
 assert.equal(vk.createBuffer(80, 128), 0);
 let readbackWoken = false;
@@ -318,12 +352,12 @@ assert.equal(readbackWoken, true, 'Expected wake callback after copyImageToBuffe
 const c2b = log.find(e => e.op === 'copyTextureToBuffer');
 assert.deepEqual(c2b.origin, [4, 8, 0]);
 assert.equal(c2b.bytesPerRow, 256);
-const mem = new WebAssembly.Memory({initial: 1});
-const imp = vk.imports(() => mem);
-assert.equal(imp.vk_read_buffer(80, 16, 0, 0, 16), 0);
+const rbMem = new WebAssembly.Memory({initial: 1});
+const rbImp = vk.imports(() => rbMem);
+assert.equal(rbImp.vk_read_buffer(80, 16, 0, 0, 16), 0);
 assert.deepEqual(
-  Array.from(new Uint8Array(mem.buffer, 0, 16)),
+  Array.from(new Uint8Array(rbMem.buffer, 0, 16)),
   [0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd, 0x55, 0x66, 0x77, 0x88],
 );
 
-console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + CopyImageToBuffer + Viewport/Scissor + CommandEncoder batching + BindGroup cache) ok');
+console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + CopyImageToBuffer + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');
