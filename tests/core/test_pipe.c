@@ -1,6 +1,7 @@
 // The in-memory pipe used by hosts that cannot fork (core/event/pipe.c).
 
 #include "check.h"
+#include "instance.h"
 #include "linux_errno.h"
 #include "core/event/pipe.h"
 #include "core/event/shared_pipe.h"
@@ -277,10 +278,11 @@ static void check_fifo_pollhup(void) {
     kernel_fifo_release(fifo);
 
     // 2. Shared instance FIFO: identical Linux semantics.
-    static KernelInstanceShared shared;
-    memset(&shared, 0, sizeof(shared));
+    // A mapping of its own: a second static KernelInstanceShared would not fit in .bss beside
+    // check_shared_pipe's.
+    KernelInstanceShared *shared = test_instance_map();
     KernelLocalInstance local;
-    CHECK_EQ(kernel_local_instance_init(&local, &shared, 1, 1), 0);
+    CHECK_EQ(kernel_local_instance_init(&local, shared, 1, NULL, NULL, NULL), 0);
     KernelStat marker = {.dev = 77, .ino = 999, .mode = 0010600, .uid = PIPE_UID, .gid = PIPE_GID};
     r1 = r2 = r3 = w1 = w2 = (GuestFdResource){0};
     CHECK_EQ(kernel_host_fifo_open(&local.instance, &marker, KOPEN_RDONLY | KOPEN_NONBLOCK, NULL, &r1), 0);
@@ -303,6 +305,7 @@ static void check_fifo_pollhup(void) {
     guest_resource_close(r2);
     guest_resource_close(r3);
     kernel_local_instance_destroy(&local);
+    test_instance_unmap(shared);
 }
 
 int main(void) {
