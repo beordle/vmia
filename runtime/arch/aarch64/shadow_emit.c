@@ -87,6 +87,7 @@ typedef struct {
     uintptr_t bank_base;
     uintptr_t shadow_base;
     int darwin_syscalls;
+    int host_amx;
     unsigned fixed_window_bits, fixed_window_tail_bits;
     int immutable;
     int ahead_of_time; // AArch64TranslateRequest.ahead_of_time
@@ -917,6 +918,49 @@ static void emit_max_x17_x15(EmitCtx *c) {
     emit(c, 0xca0f0231u); // eor x17, x17, x15
 }
 
+static void emit_amx(EmitCtx *c, uint32_t insn, uint64_t pc) {
+    if (!c->host_amx) {
+        emit_trap_insn(c, pc, FN_TRAP_AMX);
+        return;
+    }
+    unsigned op = (insn >> 5) & 31u;
+    unsigned rt = insn & 31u;
+    // op 17 is AMX_SET (rt=0) / AMX_CLR (rt=1): rt is an immediate, not a GPR.
+    if (op == 17) {
+        emit(c, insn);
+        return;
+    }
+    // op 0..7 are memory ops (LDX/LDY/STX/STY/LDZ/STZ/LDZI/STZI): bits [55:0] of X[rt] hold
+    // the guest address and bits [63:56] hold the AMX register index / load-pair flags.
+    if (op <= 7 && (c->window != AARCH64_WINDOW_NONE || c->fixed_window_bits)) {
+        if (rt == 31) {
+            emit(c, mov_reg64(26, 31));
+        } else {
+            int slot = vreg_slot(rt);
+            if (slot >= 0) emit(c, ldr_x28(26, (unsigned)slot * 8));
+            else emit(c, mov_reg64(26, rt));
+        }
+        emit(c, str_x28(9, FN_SCRATCH2));
+        emit(c, 0x92000000u | logical_imm64(56, 8) | (26u << 5) | 9u);   // and x9, x26, #0xff00000000000000
+        emit(c, 0x92000000u | logical_imm64(0, 56) | (26u << 5) | 26u);  // and x26, x26, #0x00ffffffffffffff
+        emit_effective_address_redirect(c, 1u << 9);
+        emit(c, 0x92000000u | logical_imm64(0, 56) | (26u << 5) | 26u);  // and x26, x26, #0x00ffffffffffffff
+        emit(c, 0xaa09035au);                                            // orr x26, x26, x9
+        emit(c, ldr_x28(9, FN_SCRATCH2));
+        emit(c, (insn & ~31u) | 26u);
+        return;
+    }
+    if (rt != 31) {
+        int slot = vreg_slot(rt);
+        if (slot >= 0) {
+            emit(c, ldr_x28(26, (unsigned)slot * 8));
+            emit(c, (insn & ~31u) | 26u);
+            return;
+        }
+    }
+    emit(c, insn);
+}
+
 static void emit_ic_ivau(EmitCtx *c, unsigned rt) {
     int slot = vreg_slot(rt);
     if (slot >= 0) emit(c, ldr_x28(26, (unsigned)slot * 8));
@@ -1612,6 +1656,10 @@ static void translate_insn(EmitCtx *c, uint32_t insn, uint64_t pc) {
             }
         }
     }
+    if ((insn & 0xfffffc00u) == 0x00201000u) {
+        emit_amx(c, insn, pc);
+        return;
+    }
     AArch64Decoded d;
     aarch64_decode(insn, pc, c->isa, c->cpu, &d);
     unsigned rd = d.rd, rn = d.rn;
@@ -1879,6 +1927,7 @@ int aarch64_translate_page(const AArch64TranslateRequest *req, AArch64TranslateR
         .fixed_window_bits = req->redirect_low_window ? (req->fixed_window_bits ? req->fixed_window_bits : 32) : 0,
         .fixed_window_tail_bits = req->fixed_window_tail_bits, .immutable = req->immutable,
         .darwin_syscalls = req->darwin_syscalls,
+        .host_amx = req->host_amx,
         .ahead_of_time = req->ahead_of_time, .window = req->window, .window_shift = req->window_shift,
         .overflow = 0, .cpu = req->cpu, .isa = req->isa,
         .breakpoints = req->breakpoints, .breakpoint_count = req->breakpoint_count,

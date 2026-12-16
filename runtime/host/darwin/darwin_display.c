@@ -259,7 +259,7 @@ static int present_instance_frame(InstanceDisplay *viewer, int file, const Darwi
 
 static void *instance_display_run(void *context) {
     InstanceDisplay *viewer = context;
-    uint64_t previous = 0, cb_serial = 0;
+    uint64_t previous = 0, cb_serial = 0, url_serial = 0;
     unsigned cb_ticks = 0;
     const struct timespec refresh_interval = {.tv_nsec = 33000000};
     while (!atomic_load(&viewer->closed)) {
@@ -287,6 +287,17 @@ static void *instance_display_run(void *context) {
                 cb_serial = next_serial;
                 if (origin == 2 && viewer->hal.clipboard_set_text)
                     viewer->hal.clipboard_set_text(viewer->hal.ctx, cb_buf, cb_len);
+            }
+            char url_buf[DARWIN_INSTANCE_OPEN_URL_MAX + 1];
+            uint64_t next_url_serial = url_serial;
+            size_t url_len = 0;
+            if (!darwin_instance_open_url_get(viewer->control, url_serial, &next_url_serial,
+                                              url_buf, DARWIN_INSTANCE_OPEN_URL_MAX, &url_len)) {
+                url_serial = next_url_serial;
+                if (url_len > 0 && viewer->hal.open_url) {
+                    url_buf[url_len] = '\0';
+                    viewer->hal.open_url(viewer->hal.ctx, url_buf);
+                }
             }
         }
         nanosleep(&refresh_interval, NULL);

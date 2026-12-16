@@ -448,6 +448,45 @@ static void check_platform_attribute(void) {
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
+static void check_system_attribute(void) {
+    enum {
+        NODE_OFFSET = 408,
+        SYSTEM_ATTRIBUTE = 26,
+        INTERNAL_BUILD = 3,
+        DEVELOPER_MODE = 6,
+        PLATFORM_BINARY = 7,
+    };
+    uint8_t bytes[NODE_OFFSET + 24] = {[2] = 3, [4] = 195};
+    for (unsigned i = 0; i < bytes[4]; ++i) bytes[16 + 2 * i] = 1;
+    bytes[16 + 2 * DARWIN_SANDBOX_MACH_LOOKUP] = 0;
+    uint8_t *node = bytes + NODE_OFFSET;
+    const uint8_t nodes[24] = {
+        0, SYSTEM_ATTRIBUTE, INTERNAL_BUILD, 0, 1, 0, 2, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 5, 0, 0, 0, 0, 0, 0,
+    };
+    memcpy(node, nodes, sizeof(nodes));
+    DarwinSandboxProfile profile;
+    CHECK_EQ(darwin_sandbox_profile_decode(bytes, sizeof(bytes), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    const unsigned op = DARWIN_SANDBOX_MACH_LOOKUP, filter = DARWIN_SANDBOX_NAME_GLOBAL;
+    // internal-build and developer-mode always resolve to the false (no) branch = deny(1).
+    CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_PLATFORM), 1);
+    node[2] = DEVELOPER_MODE;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_PLATFORM), 1);
+    // platform-binary (system-attribute 7) follows the caller's platform status.
+    node[2] = PLATFORM_BINARY;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_PLATFORM), 0);
+    CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_NONPLATFORM), 1);
+    CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_PLATFORM_UNKNOWN),
+             -LINUX_EOPNOTSUPP);
+    // An unknown system-attribute predicate fails validation.
+    node[2] = 99;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+}
+
 static void check_exec_transition(void) {
     enum { NODE_OFFSET = 408, NO_SANDBOX = 8 };
     uint8_t bytes[NODE_OFFSET + 16] = {[2] = 2, [4] = 195,
@@ -651,6 +690,7 @@ int main(void) {
     check_builtin();
     check_admission();
     check_platform_attribute();
+    check_system_attribute();
     check_exec_transition();
     check_exec_subject();
     check_mount_relative_path();

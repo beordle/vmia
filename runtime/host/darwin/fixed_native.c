@@ -9,6 +9,7 @@
 #include "core/task/exec_hooks.h"
 #include "core/syscall_fast.h"
 #include "core/task/image.h"
+#include "core/task/darwin_cfprefsd.h"
 #include "core/task/darwin_workqueue.h"
 #include "core/task/clock.h"
 #include "host/posix/errno_map.h"
@@ -98,7 +99,7 @@ enum {
     FN_DARWIN_WINDOW_TAIL_BITS = 30, // ARM64 commpage nesting region
     FN_TRANSLATED_STACK_SIZE = 8 << 20,
     FN_DISPATCH_STACK_SIZE = 1 << 18,
-    FN_SIGNAL_STACK_SIZE = 1 << 16,
+    FN_SIGNAL_STACK_SIZE = 1 << 18,
 };
 
 
@@ -3404,7 +3405,7 @@ static const ShadowSharedBanks *shared_banks_start(const DarwinGuestSpace *space
         requested = DARWIN_SHADOW_SHARE_JIT;
         allow_fallback = 0;
     }
-    if (darwin_shared_banks_make(&shared_banks, 4, requested, allow_fallback)) return NULL;
+    if (darwin_shared_banks_make(&shared_banks, 12, requested, allow_fallback)) return NULL;
     shared_base_instance = base_instance;
     shared_instance = local;
     void *area = local->shared->code_share_area.bytes;
@@ -3540,6 +3541,7 @@ static int start_engine(DarwinGuestSpace *space, int diagnostic_fd, int trace) {
     engine.watch_enabled = !debug_option("shadow-unchecked");
     shadow_host.watch = engine.watch_enabled;
     shadow_host.safe_point = safe_point;
+    shadow_host.host_amx = darwin_host_probe_amx();
     // A host that cannot generate code (host_abilities.h; iOS, or macOS without allow-jit) gives
     // the engine no code to allocate, write or patch: the one place the engine learns it
     // (refactor/32-no-jit.md, section 4.1): it selects the threaded tier then.
@@ -3966,6 +3968,11 @@ int fixed_native_thread_fork(KernelTask *parent, KernelInprocessChild *child, co
 
 int fixed_native_load(KernelInprocessChild *child, KernelProgram *program) {
     FixedProcess *self = child->host;
+    const KernelCredentials *cred = kernel_task_cred(child->task);
+    darwin_cfprefsd_prepare_home(child->kernel_files, cred->fsuid, cred->fsgid,
+                                 program->darwin_macho, program->exec.envp, program->exec.envc,
+                                 child->process->darwin.home, sizeof(child->process->darwin.home));
+    kernel_darwin_set_env_meta(&child->process->darwin, program->exec.envp, program->exec.envc);
     GuestAddress sp = {0}, entry = {0};
     const char *error = fixed_native_install_program(self->space, program, &sp, &entry);
     kernel_program_release(program);

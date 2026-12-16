@@ -75,7 +75,7 @@ const DebugOptionInfo *const instance_debug_options[] = {
 static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
 // An x86-64 guest goes to the x86-64 vmia beside this one (host/darwin/launch.c, hand_over).
 const RunHost instance_host = {.platform = "linux/arm64", .handoff_platform = "linux/amd64", .sandboxes = sandboxes,
-                               .empty_root = true, .pack_root = true,
+                               .empty_root = true, .pack_root = true, .cache_policy = true,
                                .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
                                .publish = true, .gui = true, .gui_host = true, .gpu = true, .audio = true};
 

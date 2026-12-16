@@ -83,7 +83,7 @@ typedef struct {
     uint32_t width, height, stride;
 } KernelDarwinScanout;
 
-enum { KERNEL_DARWIN_CLIPBOARD_MAX = 4096 };
+enum { KERNEL_DARWIN_CLIPBOARD_MAX = 16384 };
 typedef struct {
     _Atomic uint32_t lock;
     uint32_t length;
@@ -92,6 +92,23 @@ typedef struct {
     _Atomic uint64_t serial;
     char text[KERNEL_DARWIN_CLIPBOARD_MAX];
 } KernelDarwinClipboard;
+
+enum {
+    KERNEL_DARWIN_OPEN_URL_MAX = 2048,
+    KERNEL_DARWIN_URL_SCHEMES_MAX = 16,
+};
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t length;
+    uint32_t scheme_count;
+    uint32_t reserved;
+    _Atomic uint64_t serial;
+    char url[KERNEL_DARWIN_OPEN_URL_MAX];
+    struct {
+        char scheme[32];
+        char bundle_id[96];
+    } schemes[KERNEL_DARWIN_URL_SCHEMES_MAX];
+} KernelDarwinLaunchServices;
 
 enum { KERNEL_DARWIN_HOST_PORTS = 36, KERNEL_DARWIN_CALENDAR_WATCHES = 256 };
 typedef struct {
@@ -150,6 +167,19 @@ typedef struct KernelDarwinDevices {
     _Atomic uint64_t pointer_reports[KERNEL_DARWIN_POINTER_HISTORY];
 } KernelDarwinDevices;
 
+enum { KERNEL_DARWIN_FILEPORTS = 256, KERNEL_DARWIN_FILEPORT_PATH = 1024 };
+// Path-describable kernel files (e.g. merged overlayfs directories) serialized into fileports.
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t next_seq;
+    struct {
+        uint32_t seq;
+        uint32_t open_flags;
+        KernelObjectId object;
+        char path[KERNEL_DARWIN_FILEPORT_PATH];
+    } slots[KERNEL_DARWIN_FILEPORTS];
+} KernelDarwinFileports;
+
 // What a process sees of its instance. Every process of every worker has one
 // (kernel_local_instance_init): the members that are the instance's shared state are always set;
 // the host's functions are NULL where no broker serves them, and the loopback network and egress
@@ -174,8 +204,10 @@ struct Instance {
     _Atomic uint64_t *darwin_keyboard; // 8-byte standard USB HID Boot Keyboard report
     _Atomic uint64_t *darwin_display_mode; // width | (height << 16) | (scale << 32)
     KernelDarwinClipboard *darwin_clipboard;
+    KernelDarwinLaunchServices *darwin_lsd;
     KernelDarwinHostPorts *darwin_host_ports;
     KernelDarwinDevices *darwin_devices;
+    KernelDarwinFileports *darwin_fileports;
     // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
     // instance has none, and then there is no /dev/dri.
     struct KernelGpu *gpu;
@@ -347,6 +379,9 @@ typedef struct {
     // First, on the page the process table's header is on, which every process touches: the
     // word each system call reads (core/perf/perf.h, kernel_perf_tasks).
     KernelPerfGate perf_gate;
+    // Monotonic exit counter updated by the supervisor whenever a member ends (death_epoch);
+    // workers read it lock-free before polling JOB_INSTANCE_DEATH_EPOCH.
+    _Alignas(64) _Atomic uint32_t death_epoch;
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
     _Atomic uint32_t dns_lock;
@@ -388,8 +423,10 @@ typedef struct {
     _Atomic uint64_t darwin_keyboard;  // transient virtual USB HID keyboard report
     _Atomic uint64_t darwin_display_mode; // transient requested display mode (w, h, scale)
     KernelDarwinClipboard darwin_clipboard; // transient bidirectional host<->guest clipboard
+    KernelDarwinLaunchServices darwin_lsd; // transient URL scheme registry and openURL requests
     KernelDarwinHostPorts darwin_host_ports; // transient Mach names resolved via instance channels
     KernelDarwinDevices darwin_devices; // virtual IOKit device mutable state (backlight, audio, NVRAM, SMC)
+    KernelDarwinFileports darwin_fileports; // transient path-describable Darwin fileports
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event

@@ -13,7 +13,9 @@ enum {
     DARWIN_INSTANCE_CLIPBOARD_GET = 13,
     DARWIN_INSTANCE_DISPLAY_RESIZE = 14,
     DARWIN_INSTANCE_SNAPSHOT = 15,
-    DARWIN_INSTANCE_CLIPBOARD_MAX = 4096,
+    DARWIN_INSTANCE_OPEN_URL_GET = 16,
+    DARWIN_INSTANCE_CLIPBOARD_MAX = 16384,
+    DARWIN_INSTANCE_OPEN_URL_MAX = 2048,
     DARWIN_SNAPSHOT_STOP = 1u,
 };
 
@@ -62,6 +64,18 @@ typedef struct {
 
 typedef struct {
     DarwinInstanceRequest request;
+    uint32_t reserved;
+    uint64_t previous;
+} DarwinInstanceOpenUrlRequest;
+
+typedef struct {
+    uint64_t serial;
+    uint32_t length, reserved;
+    int32_t error;
+} DarwinInstanceOpenUrlReply;
+
+typedef struct {
+    DarwinInstanceRequest request;
     uint32_t width, height, scale;
 } DarwinInstanceResizeRequest;
 
@@ -77,6 +91,8 @@ int darwin_instance_keyboard(int control, uint64_t report);
 int darwin_instance_clipboard_set(int control, const char *utf8, size_t len);
 int darwin_instance_clipboard_get(int control, uint64_t previous, uint64_t *serial, uint32_t *origin,
                                   char *buf, size_t cap, size_t *out_len);
+int darwin_instance_open_url_get(int control, uint64_t previous, uint64_t *serial,
+                                 char *buf, size_t cap, size_t *out_len);
 int darwin_instance_display_resize(int control, uint32_t width, uint32_t height, uint32_t scale);
 int darwin_instance_display_frame(int control, uint64_t previous, DarwinInstanceFrame *frame, int *file);
 int darwin_instance_snapshot(const char *control, int out_fd, uint32_t options, DarwinInstanceSnapshotReply *reply);

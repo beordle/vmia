@@ -85,14 +85,23 @@ static int64_t ev_wait(GuestFdTable *files, int epfd, GuestFdEvent *events, size
     return kernel_epoll_wait(&win_epoll, files, epfd, events, capacity, deadline_ns);
 }
 
+static int64_t ev_wait_gen(GuestFdTable *files, int epfd, GuestFdEvent *events, size_t capacity, int64_t deadline_ns,
+                           const uint32_t *wake_gen, uint32_t seen_gen) {
+    return kernel_epoll_wait_gen(&win_epoll, files, epfd, events, capacity, deadline_ns, wake_gen, seen_gen);
+}
+
+static void ev_wake(GuestFdTable *files, int epfd) { kernel_epoll_wake(&win_epoll, files, epfd); }
+
 static int64_t ev_poll(GuestFdTable *files, GuestPollFd *fds, size_t count, int64_t *remaining_ns) {
     return kernel_poll_fds(&win_epoll, files, fds, count, remaining_ns);
 }
 
 const GuestFdEventOps windows_fd_events = {
-    .create  = ev_create,
-    .counter = ev_counter,
-    .control = ev_control,
-    .wait    = ev_wait,
-    .poll    = ev_poll,
+    .create   = ev_create,
+    .counter  = ev_counter,
+    .control  = ev_control,
+    .wait     = ev_wait,
+    .wait_gen = ev_wait_gen,
+    .wake     = ev_wake,
+    .poll     = ev_poll,
 };

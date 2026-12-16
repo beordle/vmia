@@ -81,6 +81,8 @@ static int same_key(const KernelImageKey *a, const KernelImageKey *b) {
            a->page_size == b->page_size && a->span == b->span;
 }
 
+int kernel_image_key_equal(const KernelImageKey *a, const KernelImageKey *b) { return same_key(a, b); }
+
 static int64_t nanoseconds(KernelTimespec time) { return time.sec * 1000000000 + time.nsec; }
 
 // How coarse `file`'s change times are (KernelFileOps.time_granularity), in nanoseconds; negative
@@ -104,6 +106,17 @@ int kernel_file_settled(const KernelStat *status, int64_t read, int64_t tick) {
     return nanoseconds(status->ctime) < limit && nanoseconds(status->mtime) < limit;
 }
 
+int kernel_image_file_key(const GuestFileDescription *file, const KernelFileBytes *bytes,
+                          uint64_t page_size, uint64_t span, KernelImageKey *out) {
+    if (!file || !bytes || !out) return 0;
+    KernelStat status;
+    if (kernel_file_stat(file, &status) || !same_file(&status, &bytes->status) ||
+        !kernel_file_settled(&status, bytes->read_ns, granularity(file)))
+        return 0;
+    *out = key_of(&status, page_size, span);
+    return 1;
+}
+
 static KernelObjectKey object_key(const KernelImageTable *table, const KernelImageSlot *slot) {
     return (KernelObjectKey){.kind = KERNEL_OBJECT_IMAGE,
                              .key = {(uint64_t)(slot - table->slots), slot->generation}};
@@ -111,6 +124,9 @@ static KernelObjectKey object_key(const KernelImageTable *table, const KernelIma
 
 static void lock(Instance *instance) { kernel_ptable_lock_word(instance->processes, &instance->images->lock); }
 static void unlock(Instance *instance) { kernel_ptable_unlock_word(&instance->images->lock); }
+
+void kernel_image_table_lock(Instance *instance) { lock(instance); }
+void kernel_image_table_unlock(Instance *instance) { unlock(instance); }
 
 static KernelImageSlot *find(KernelImageTable *table, const KernelImageKey *key) {
     for (size_t i = 0; i < KERNEL_IMAGES; ++i)

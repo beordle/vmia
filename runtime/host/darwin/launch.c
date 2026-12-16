@@ -16,6 +16,7 @@
 #include "checkpoint_channel.h"
 #include "darwin_display.h"
 #include "darwin_guest.h"
+#include "display/display_cocoa.h"
 #include "darwin_trace.h"
 #include "instance.h"
 #include "vp_store.h"
@@ -44,6 +45,7 @@
 #include <copyfile.h>
 #include <dirent.h>
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <libproc.h>
 #include <limits.h>
@@ -277,7 +279,7 @@ static int role_boot_darwin(int argc, char **argv) {
     char worker[PATH_MAX];
     int error = worker_path(worker, unsandboxed);
     if (error) return fail("worker binary unavailable (%s)", strerror(error));
-    if (upper && !strcmp(rootfs, "/")) {
+    if (upper && (!strcmp(rootfs, "/") || !strncmp(rootfs, "/:", 2))) {
         // Audio uses Apple's built-in /System/Library/Audio/Plug-Ins/HAL/AppleVirtIOSound.driver
         // matched natively via in-kernel IOKit (zero rootfs modification).
         install_guest_plugins(worker, upper);
@@ -1209,6 +1211,53 @@ static int spawn_framebuffer_viewer(pid_t *viewer, char *control) {
     return error;
 }
 
+typedef struct {
+    int control;
+    int wake[2];
+    pthread_t thread;
+    int active;
+} HostClipboardBridge;
+
+static void *host_clipboard_bridge_main(void *arg) {
+    HostClipboardBridge *bridge = arg;
+    char buf[DARWIN_INSTANCE_CLIPBOARD_MAX];
+    char url_buf[DARWIN_INSTANCE_OPEN_URL_MAX + 1];
+    int64_t host_cc = -1;
+    uint64_t guest_serial = 0;
+    uint64_t url_serial = 0;
+    size_t len = 0;
+    if (cocoa_clipboard_poll(&host_cc, buf, sizeof(buf), &len) && len > 0)
+        darwin_instance_clipboard_set(bridge->control, buf, len);
+    for (;;) {
+        struct pollfd pfd = {.fd = bridge->wake[0], .events = POLLIN};
+        int pr = poll(&pfd, 1, 150);
+        uint64_t next_serial = 0;
+        uint32_t origin = 0;
+        len = 0;
+        if (!darwin_instance_clipboard_get(bridge->control, guest_serial, &next_serial, &origin,
+                                           buf, sizeof(buf), &len)) {
+            guest_serial = next_serial;
+            if (origin == 2 && len > 0)
+                cocoa_clipboard_write(buf, len, &host_cc);
+        }
+        uint64_t next_url_serial = 0;
+        size_t url_len = 0;
+        if (!darwin_instance_open_url_get(bridge->control, url_serial, &next_url_serial,
+                                          url_buf, DARWIN_INSTANCE_OPEN_URL_MAX, &url_len)) {
+            url_serial = next_url_serial;
+            if (url_len > 0) {
+                url_buf[url_len] = '\0';
+                cocoa_open_url(url_buf);
+            }
+        }
+        if (pr > 0) break;
+        len = 0;
+        if (cocoa_clipboard_poll(&host_cc, buf, sizeof(buf), &len) && len > 0)
+            darwin_instance_clipboard_set(bridge->control, buf, len);
+    }
+    return NULL;
+}
+
 static uint64_t ir_cache_fnv1a(uint64_t h, const void *data, size_t len) {
     const unsigned char *p = (const unsigned char *)data;
     for (size_t i = 0; i < len; ++i) {
@@ -1328,6 +1377,9 @@ int instance_run(const RunSpec *spec) {
     char worker[PATH_MAX];
     int error = worker_path(worker, unsandboxed);
     if (error) return fail("cannot find the worker beside vmia: %s", strerror(error));
+    if (spec->upper && spec->root.host && !strcmp(spec->root.host, "/")) {
+        install_guest_plugins(worker, spec->upper);
+    }
     char *record;
     size_t size;
     if ((error = start_record(spec, &record, &size)))
@@ -1343,6 +1395,7 @@ int instance_run(const RunSpec *spec) {
                        .lock = PTHREAD_MUTEX_INITIALIZER, .idle = PTHREAD_COND_INITIALIZER};
     int serving = 0;
     PrivateInstance own = {.supervisor = -1};
+    HostClipboardBridge clip_bridge = {.control = -1, .wake = {-1, -1}, .active = 0};
 
     unsigned restore_members = 1;
     uint32_t restore_member_pids[SNAPSHOT_SESSION_LIMIT] = {0};
@@ -1410,6 +1463,19 @@ int instance_run(const RunSpec *spec) {
         fail("cannot start the instance: %s", strerror(error));
         goto done;
     }
+    if (settings.gui_host && !pipe(clip_bridge.wake)) {
+        clip_bridge.control = darwin_instance_control_socket(own.control, 0);
+        if (clip_bridge.control >= 0 &&
+            !pthread_create(&clip_bridge.thread, NULL, host_clipboard_bridge_main, &clip_bridge)) {
+            clip_bridge.active = 1;
+        } else {
+            if (clip_bridge.control >= 0) close(clip_bridge.control);
+            clip_bridge.control = -1;
+            close(clip_bridge.wake[0]);
+            close(clip_bridge.wake[1]);
+            clip_bridge.wake[0] = clip_bridge.wake[1] = -1;
+        }
+    }
     if (framebuffer && (error = spawn_framebuffer_viewer(&viewer, own.control))) {
         fail("cannot start the framebuffer viewer: %s", strerror(error));
         goto done;
@@ -1462,6 +1528,13 @@ int instance_run(const RunSpec *spec) {
     console_input_end(&console);
 
 done:
+    if (clip_bridge.active) {
+        (void)!write(clip_bridge.wake[1], "", 1);
+        pthread_join(clip_bridge.thread, NULL);
+        close(clip_bridge.control);
+        close(clip_bridge.wake[0]);
+        close(clip_bridge.wake[1]);
+    }
     if (serving) {
         (void)!write(channel.wake[1], "", 1);
         pthread_join(channel.thread, NULL);

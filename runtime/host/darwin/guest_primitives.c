@@ -255,16 +255,12 @@ static io_connect_t host_surface_root_connect(void) {
     return cached;
 }
 
-static int host_surface_create(DarwinSurfaceLayout *layout,
-                               uint32_t *host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size) {
-    if (!host_gpu_passthrough_enabled()) return -1;
-    io_connect_t conn = host_surface_root_connect();
-    if (!conn || !layout) return -1;
+static int format_surface_xml(const DarwinSurfaceLayout *layout, int is_global, int with_alloc_size,
+                              char *xml, size_t cap) {
     char fmt_tag[64] = "";
     if (layout->pixel_format)
         snprintf(fmt_tag, sizeof(fmt_tag), "<key>IOSurfacePixelFormat</key><integer>%u</integer>", layout->pixel_format);
-    char xml[2048];
-    int n = 0;
+    const char *global_tag = is_global ? "<key>IOSurfaceIsGlobal</key><true/>" : "";
     if (layout->plane_count >= 2 && layout->plane_count <= DARWIN_SURFACE_MAX_PLANES) {
         char planes_xml[1536];
         size_t pos = 0;
@@ -286,30 +282,40 @@ static int host_surface_create(DarwinSurfaceLayout *layout,
         }
         w = snprintf(planes_xml + pos, sizeof(planes_xml) - pos, "</array>");
         if (w <= 0 || (size_t)w >= sizeof(planes_xml) - pos) return -1;
-        n = snprintf(xml, sizeof(xml),
+        int n = snprintf(xml, cap,
+                         "<dict>"
+                         "<key>IOSurfaceWidth</key><integer>%u</integer>"
+                         "<key>IOSurfaceHeight</key><integer>%u</integer>"
+                         "%s%s%s"
+                         "</dict>",
+                         layout->width, layout->height, fmt_tag, planes_xml, global_tag);
+        return (n > 0 && (size_t)n < cap) ? n : -1;
+    }
+    char alloc_tag[96] = "";
+    if (with_alloc_size)
+        snprintf(alloc_tag, sizeof(alloc_tag), "<key>IOSurfaceAllocSize</key><integer>%llu</integer>",
+                 (unsigned long long)layout->size);
+    int n = snprintf(xml, cap,
                      "<dict>"
                      "<key>IOSurfaceWidth</key><integer>%u</integer>"
                      "<key>IOSurfaceHeight</key><integer>%u</integer>"
-                     "%s%s"
-                     "<key>IOSurfaceIsGlobal</key><true/>"
+                     "<key>IOSurfaceBytesPerElement</key><integer>%u</integer>"
+                     "<key>IOSurfaceBytesPerRow</key><integer>%u</integer>"
+                     "%s%s%s"
                      "</dict>",
-                     layout->width, layout->height, fmt_tag, planes_xml);
-    } else {
-        n = snprintf(
-            xml, sizeof(xml),
-            "<dict>"
-            "<key>IOSurfaceWidth</key><integer>%u</integer>"
-            "<key>IOSurfaceHeight</key><integer>%u</integer>"
-            "<key>IOSurfaceBytesPerElement</key><integer>%u</integer>"
-            "<key>IOSurfaceBytesPerRow</key><integer>%u</integer>"
-            "%s"
-            "<key>IOSurfaceAllocSize</key><integer>%llu</integer>"
-            "<key>IOSurfaceIsGlobal</key><true/>"
-            "</dict>",
-            layout->width, layout->height, layout->bytes_per_element, layout->bytes_per_row, fmt_tag,
-            (unsigned long long)layout->size);
-    }
-    if (n <= 0 || (size_t)n >= sizeof(xml)) return -1;
+                     layout->width, layout->height, layout->bytes_per_element, layout->bytes_per_row,
+                     fmt_tag, alloc_tag, global_tag);
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+static int host_surface_create(DarwinSurfaceLayout *layout,
+                               uint32_t *host_id, void **host_ref, uint64_t *host_base, uint64_t *host_alloc_size) {
+    if (!host_gpu_passthrough_enabled()) return -1;
+    io_connect_t conn = host_surface_root_connect();
+    if (!conn || !layout) return -1;
+    char xml[2048];
+    int n = format_surface_xml(layout, 1, 1, xml, sizeof(xml));
+    if (n <= 0) return -1;
     uint64_t scalar = 0;
     DarwinSurfaceInfo out = {0};
     size_t out_sz = sizeof(out);
@@ -496,7 +502,7 @@ static int host_service_flags_for(const char *name, uint32_t *flags) {
         if (!strcmp(name, "com.apple.CARenderServer")) *flags |= HOST_RENDER_SERVER;
         return 1;
     }
-    // CarbonCore must resolve volume IDs in the guest filesystem namespace.
+    // --gui=host WindowServer requires app PSN check-in with launchservicesd.
     if (!strcmp(name, "com.apple.coreservices.launchservicesd")) {
         *flags = DARWIN_SERVICE_FLAG_CONNECTIONS;
         return 1;
@@ -505,7 +511,6 @@ static int host_service_flags_for(const char *name, uint32_t *flags) {
         !strcmp(name, "com.apple.fonts") ||
         !strcmp(name, "com.apple.iohideventsystem") ||
         !strcmp(name, "com.apple.tsm.uiserver") ||
-        !strcmp(name, "com.apple.pasteboard.1") ||
         !strcmp(name, "com.apple.DiskArbitration.diskarbitrationd")) {
         *flags = DARWIN_SERVICE_FLAG_NONE;
         return 1;
@@ -537,6 +542,8 @@ static int host_service_lookup(const char *name, uint32_t user, uint32_t *endpoi
         dprintf(STDERR_FILENO, "vmia darwin-service lookup %s -> kr=%d port=0x%x\n", name, result, (unsigned)port);
     if (result != KERN_SUCCESS) return result;
     if (!MACH_PORT_VALID(port)) return DARWIN_BOOTSTRAP_UNKNOWN_SERVICE;
+    if (!strcmp(name, "com.apple.dock.server") || !strcmp(name, "com.apple.windowserver.active"))
+        darwin_guest_apply_dock_icon();
     *endpoint = port;
     *flags = svc_flags;
     return 0;
@@ -566,42 +573,92 @@ static void host_service_connection_cancel(uint32_t endpoint) {
     mach_port_destruct(mach_task_self(), endpoint, -1, 0);
 }
 
+__attribute__((weak)) extern void vmia_gpu_metal_flush_surfaces(void);
+
 // Publish a private snapshot for the render server. No global surface ID or
-// host GPU connection is exposed to the guest.
+// host GPU connection is exposed to the guest. Uses a per-PID IOSurfaceRoot
+// IOConnect instead of IOSurfaceCreate(), because IOSurface.framework caches
+// its Mach connection port before fork() and returns NULL in forked workers.
 static int host_service_surface(const DarwinSurfaceLayout *layout, const uint8_t *pixels, uint32_t *endpoint) {
-    uint64_t bytes = (uint64_t)layout->height * layout->bytes_per_row;
-    if (!layout->width || !layout->height || !layout->bytes_per_element || bytes > layout->size ||
-        (uint64_t)layout->width * layout->bytes_per_element > layout->bytes_per_row) return KERN_INVALID_ARGUMENT;
-    const void *keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement,
-                          kIOSurfaceBytesPerRow, kIOSurfacePixelFormat};
-    int64_t values[] = {layout->width, layout->height, layout->bytes_per_element,
-                        layout->bytes_per_row, layout->pixel_format};
-    CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-                                                             &kCFTypeDictionaryValueCallBacks);
-    if (!props) return KERN_RESOURCE_SHORTAGE;
-    for (size_t i = 0; i < sizeof(values) / sizeof(*values); ++i) {
-        CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &values[i]);
-        if (!number) {
-            CFRelease(props);
-            return KERN_RESOURCE_SHORTAGE;
+    if (!layout->width || !layout->height || layout->plane_count > DARWIN_SURFACE_MAX_PLANES)
+        return KERN_INVALID_ARGUMENT;
+    if (layout->plane_count < 2) {
+        uint64_t bytes = (uint64_t)layout->height * layout->bytes_per_row;
+        if (!layout->bytes_per_element || bytes > layout->size ||
+            (uint64_t)layout->width * layout->bytes_per_element > layout->bytes_per_row) return KERN_INVALID_ARGUMENT;
+    } else {
+        for (uint32_t p = 0; p < layout->plane_count; ++p) {
+            const DarwinSurfacePlaneLayout *pl = &layout->planes[p];
+            uint64_t pbytes = (uint64_t)pl->height * pl->bytes_per_row;
+            if (!pl->width || !pl->height || !pl->bytes_per_element ||
+                (uint64_t)pl->width * pl->bytes_per_element > pl->bytes_per_row ||
+                pl->offset > layout->size || pbytes > layout->size - pl->offset)
+                return KERN_INVALID_ARGUMENT;
         }
-        CFDictionarySetValue(props, keys[i], number);
-        CFRelease(number);
     }
-    IOSurfaceRef surface = IOSurfaceCreate(props);
-    CFRelease(props);
-    if (!surface) return KERN_FAILURE;
+    if (vmia_gpu_metal_flush_surfaces) vmia_gpu_metal_flush_surfaces();
+    io_connect_t conn = host_surface_root_connect();
+    if (!conn) return KERN_FAILURE;
+    char xml[2048];
+    int n = format_surface_xml(layout, 0, 0, xml, sizeof(xml));
+    if (n <= 0) return KERN_INVALID_ARGUMENT;
+    uint64_t scalar = 0;
+    DarwinSurfaceInfo out = {0};
+    size_t out_sz = sizeof(out);
+    if (IOConnectCallMethod(conn, DARWIN_SURFACE_CREATE, &scalar, 1, xml, (size_t)n + 1,
+                            NULL, NULL, &out, &out_sz) != KERN_SUCCESS || !out.pixels || !out.id)
+        return KERN_FAILURE;
     int result = KERN_FAILURE;
-    if (IOSurfaceGetAllocSize(surface) >= bytes && IOSurfaceGetBytesPerRow(surface) == layout->bytes_per_row &&
-        !IOSurfaceLock(surface, 0, NULL)) {
-        void *base = IOSurfaceGetBaseAddress(surface);
-        if (base) memcpy(base, pixels, bytes);
-        if (!IOSurfaceUnlock(surface, 0, NULL) && base) {
-            *endpoint = IOSurfaceCreateMachPort(surface);
-            if (MACH_PORT_VALID(*endpoint)) result = KERN_SUCCESS;
+    uint8_t *base = (uint8_t *)(uintptr_t)out.pixels;
+    int copied = 0;
+    if (layout->plane_count >= 2) {
+        if (out.plane_count == layout->plane_count) {
+            copied = 1;
+            for (uint32_t p = 0; p < layout->plane_count; ++p) {
+                const DarwinSurfacePlaneLayout *pl = &layout->planes[p];
+                size_t host_bpr = (size_t)out.planes[p].bytes_per_row;
+                size_t row_bytes = (size_t)pl->width * (size_t)pl->bytes_per_element;
+                uint64_t dst_off = out.planes[p].offset;
+                if (host_bpr < row_bytes || dst_off > out.size ||
+                    (uint64_t)host_bpr * (uint64_t)pl->height > out.size - dst_off) {
+                    copied = 0;
+                    break;
+                }
+                const uint8_t *src = pixels + pl->offset;
+                uint8_t *dst = base + dst_off;
+                if (host_bpr == pl->bytes_per_row) {
+                    memcpy(dst, src, (size_t)pl->height * host_bpr);
+                } else {
+                    for (uint32_t y = 0; y < pl->height; ++y)
+                        memcpy(dst + (size_t)y * host_bpr, src + (size_t)y * pl->bytes_per_row, row_bytes);
+                }
+            }
+        }
+    } else {
+        size_t host_bpr = (size_t)out.bytes_per_row;
+        size_t row_bytes = (size_t)layout->width * (size_t)layout->bytes_per_element;
+        if (host_bpr >= row_bytes && out.size >= (uint64_t)host_bpr * (uint64_t)layout->height) {
+            if (host_bpr == layout->bytes_per_row) {
+                memcpy(base, pixels, (size_t)layout->height * host_bpr);
+            } else {
+                for (uint32_t y = 0; y < layout->height; ++y)
+                    memcpy(base + (size_t)y * host_bpr, pixels + (size_t)y * layout->bytes_per_row, row_bytes);
+            }
+            copied = 1;
         }
     }
-    CFRelease(surface);
+    if (copied) {
+        uint64_t exp_in[2] = {out.id, 0};
+        uint64_t out_port = 0;
+        uint32_t out_cnt = 1;
+        if (IOConnectCallScalarMethod(conn, DARWIN_SURFACE_EXPORT_PORT, exp_in, 2, &out_port, &out_cnt) == KERN_SUCCESS &&
+            out_cnt == 1 && out_port <= UINT32_MAX && MACH_PORT_VALID((mach_port_t)out_port)) {
+            *endpoint = (uint32_t)out_port;
+            result = KERN_SUCCESS;
+        }
+    }
+    (void)IOConnectTrap1(conn, 4, out.id); // RELEASE
+    (void)IOConnectTrap1(conn, 5, out.id); // DESTROY_MAPPING
     return result;
 }
 
@@ -861,6 +918,10 @@ static void host_diag_log(const char *tag, int64_t a, int64_t b, int64_t c) {
     close(fd);
 }
 
+static int host_service_trace_enabled(void) {
+    return debug_option("darwin-service-trace") != NULL;
+}
+
 const DarwinHost darwin_guest_primitives = {
     .spawn = darwin_guest_spawn,
     .coalition_write_limit_exceeded = coalition_write_notice,
@@ -886,6 +947,7 @@ const DarwinHost darwin_guest_primitives = {
     .service_activity_ids = host_service_activity_ids,
     .service_lookup = host_service_lookup,
     .service_has_graphics = host_service_has_graphics,
+    .service_trace_enabled = host_service_trace_enabled,
     .trace_stderr = aarch64_guest_trace_stderr,
     .service_exchange = host_service_exchange,
     .service_discard = host_service_discard,

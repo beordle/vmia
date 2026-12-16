@@ -2606,6 +2606,18 @@ static void vmia_adopt_metal_protocols(void) {
     void *base = IOSurfaceGetBaseAddressOfPlane(iosurface, plane);
     size_t bpr = IOSurfaceGetBytesPerRowOfPlane(iosurface, plane);
     size_t psize = IOSurfaceGetAllocSize(iosurface);
+    if (plane > 0 || IOSurfaceGetPlaneCount(iosurface) > 1) {
+        size_t ph = IOSurfaceGetHeightOfPlane(iosurface, plane);
+        size_t page = (size_t)getpagesize();
+        size_t plane_bytes = (ph && bpr) ? ((ph * bpr + page - 1) & ~(page - 1)) : 0;
+        void *root_base = IOSurfaceGetBaseAddress(iosurface);
+        if (root_base && base && (uintptr_t)base >= (uintptr_t)root_base) {
+            size_t off = (size_t)((uintptr_t)base - (uintptr_t)root_base);
+            size_t rem = off < psize ? psize - off : 0;
+            if (plane_bytes && plane_bytes <= rem) psize = plane_bytes;
+            else psize = rem;
+        }
+    }
 #if TARGET_OS_SIMULATOR
     // Simulator's local IOSurface implementation allocates anonymous pages.
     // Turn the entire plane into a live shared mapping before the broker

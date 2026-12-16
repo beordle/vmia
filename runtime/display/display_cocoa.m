@@ -2,7 +2,9 @@
 
 #import <Cocoa/Cocoa.h>
 #import <IOSurface/IOSurface.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -1133,6 +1135,22 @@ static char *hal_clipboard_get_text(void *ctx, size_t *out_len) {
     return res;
 }
 
+static void hal_open_url(void *ctx, const char *url) {
+    (void)ctx;
+    if (!url) return;
+    if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0) return;
+    char *copy = strdup(url);
+    if (!copy) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSString *str = [NSString stringWithUTF8String:copy];
+            NSURL *nsurl = str ? [NSURL URLWithString:str] : nil;
+            if (nsurl) [[NSWorkspace sharedWorkspace] openURL:nsurl];
+        }
+        free(copy);
+    });
+}
+
 static int32_t hal_get_scale(void *ctx) {
     CocoaDisplay *d = ctx;
     return (d && d->scale > 0) ? d->scale : 1;
@@ -1202,6 +1220,7 @@ HostDisplayHal cocoa_display_hal(CocoaDisplay *d) {
         .get_screen_size         = hal_get_screen_size,
         .clipboard_set_text      = hal_clipboard_set_text,
         .clipboard_get_text      = hal_clipboard_get_text,
+        .open_url                = hal_open_url,
     };
 }
 
@@ -1349,4 +1368,132 @@ int cocoa_xwd_to_png(const char *xwd_path, const char *png_path) {
         }
     }
     return ok;
+}
+
+int cocoa_clipboard_poll(int64_t *last_change_count, char *out_buf, size_t out_cap, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!last_change_count || !out_buf || !out_cap) return 0;
+    int changed = 0;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        int64_t cc = (int64_t)pb.changeCount;
+        if (cc != *last_change_count) {
+            *last_change_count = cc;
+            NSString *str = [pb stringForType:NSPasteboardTypeString];
+            if (str) {
+                NSData *data = [str dataUsingEncoding:NSUTF8StringEncoding];
+                if (data && data.length > 0) {
+                    size_t n = data.length < out_cap ? (size_t)data.length : out_cap;
+                    memcpy(out_buf, data.bytes, n);
+                    if (out_len) *out_len = n;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+void cocoa_clipboard_write(const char *utf8, size_t len, int64_t *last_change_count) {
+    if (!utf8 || !len) return;
+    @autoreleasepool {
+        NSString *str = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+        if (str) {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:str forType:NSPasteboardTypeString];
+            if (last_change_count) *last_change_count = (int64_t)pb.changeCount;
+        }
+    }
+}
+
+void cocoa_open_url(const char *url) {
+    if (!url) return;
+    if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0) return;
+    @autoreleasepool {
+        NSString *str = [NSString stringWithUTF8String:url];
+        NSURL *nsurl = str ? [NSURL URLWithString:str] : nil;
+        if (nsurl) [[NSWorkspace sharedWorkspace] openURL:nsurl];
+    }
+}
+
+int cocoa_plist_icon_file(const void *plist_bytes, size_t plist_len, char *out_name, size_t out_cap) {
+    if (!plist_bytes || !plist_len || !out_name || out_cap < 2) return 0;
+    out_name[0] = '\0';
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytesNoCopy:(void *)plist_bytes length:plist_len freeWhenDone:NO];
+        id plist = [NSPropertyListSerialization propertyListWithData:data
+                                                             options:NSPropertyListImmutable
+                                                              format:NULL
+                                                               error:nil];
+        if (![plist isKindOfClass:[NSDictionary class]]) return 0;
+        NSDictionary *dict = (NSDictionary *)plist;
+        if ([dict[@"LSUIElement"] respondsToSelector:@selector(boolValue)] && [dict[@"LSUIElement"] boolValue])
+            return 0;
+        if ([dict[@"LSBackgroundOnly"] respondsToSelector:@selector(boolValue)] && [dict[@"LSBackgroundOnly"] boolValue])
+            return 0;
+        NSString *icon = dict[@"CFBundleIconFile"];
+        if (![icon isKindOfClass:[NSString class]] || icon.length == 0)
+            icon = dict[@"CFBundleIconName"];
+        if (![icon isKindOfClass:[NSString class]] || icon.length == 0) return 0;
+        const char *utf8 = [icon UTF8String];
+        if (!utf8 || !*utf8 || strchr(utf8, '/')) return 0;
+        int has_ext = strchr(utf8, '.') != NULL;
+        int n = snprintf(out_name, out_cap, has_ext ? "%s" : "%s.icns", utf8);
+        return (n > 0 && (size_t)n < out_cap) ? 1 : 0;
+    }
+}
+
+void cocoa_set_dock_icon_data(const void *image_bytes, size_t image_len) {
+    if (!image_bytes || !image_len) return;
+    typedef int (*CoreDockGetProcessContextFn)(CGContextRef *, CGRect *);
+    CoreDockGetProcessContextFn get_ctx =
+        (CoreDockGetProcessContextFn)dlsym(RTLD_DEFAULT, "CoreDockGetProcessContext");
+    if (!get_ctx) return;
+    CGImageRef best = NULL;
+    @autoreleasepool {
+        CFDataRef cfdata = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)image_bytes, (CFIndex)image_len);
+        if (!cfdata) return;
+        CGImageSourceRef src = CGImageSourceCreateWithData(cfdata, NULL);
+        CFRelease(cfdata);
+        if (!src) return;
+        size_t count = CGImageSourceGetCount(src);
+        size_t best_area = 0;
+        for (size_t i = 0; i < count; ++i) {
+            CGImageRef img = CGImageSourceCreateImageAtIndex(src, i, NULL);
+            if (!img) continue;
+            size_t area = CGImageGetWidth(img) * CGImageGetHeight(img);
+            if (!best || area > best_area) {
+                if (best) CGImageRelease(best);
+                best = img;
+                best_area = area;
+            } else {
+                CGImageRelease(img);
+            }
+        }
+        CFRelease(src);
+    }
+    if (!best) return;
+    void (^draw_icon)(void) = ^{
+        CGContextRef ctx = NULL;
+        CGRect rect = CGRectZero;
+        if (get_ctx(&ctx, &rect) == 0 && ctx) {
+            CGContextClearRect(ctx, rect);
+            CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+            CGContextDrawImage(ctx, rect, best);
+            CGContextFlush(ctx);
+        }
+    };
+    // Apply after guest completes WindowServer/LaunchServices check-in, and once more
+    // shortly after in case cold-start check-in finishes slightly later.
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    CGImageRetain(best);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), q, ^{
+        draw_icon();
+        CGImageRelease(best);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3000 * NSEC_PER_MSEC)), q, ^{
+        draw_icon();
+        CGImageRelease(best);
+    });
 }

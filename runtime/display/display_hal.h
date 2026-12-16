@@ -101,6 +101,8 @@ typedef struct {
     // Bidirectional host clipboard (UTF-8). clipboard_get_text returns heap buffer caller frees.
     void (*clipboard_set_text)(void *ctx, const char *utf8, size_t len);
     char *(*clipboard_get_text)(void *ctx, size_t *out_len);
+    // Optional: open an external HTTP/HTTPS URL on the host when running with a GUI.
+    void (*open_url)(void *ctx, const char *url);
 } HostDisplayHal;
 
 #ifdef __cplusplus
