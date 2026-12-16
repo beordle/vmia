@@ -411,6 +411,7 @@ enum {
     WANT_BELOW = 2, // Found.below, for a call that removes the name
     IDENTITY = 8,   // revalidation compares identity, type and change time only
     LEAF = 16,      // no child needed on the bottom layer of a metadata walk
+    FAST_DIR = 32,  // intermediate dir in probe_tree: only directory vs non-dir/link/whiteout needed
     ENTRY = 4,      // resolve: the call works on the name in its directory, even for ""
 };
 
@@ -431,7 +432,9 @@ static int step(KernelOverlayFs *fs, const View *dir, const char *name, unsigned
         int need_node = (flags & WANT_NODES) && (!(flags & LEAF) || (more && !at->ops->stat));
         int error = (flags & IDENTITY) && at->ops->lookup_identity
                         ? at->ops->lookup_identity(at->fs, dir->layers[layer], name, &status, NULL)
-                        : ask(fs, layer, dir->layers[layer], name, &status, need_node ? &child : NULL);
+                        : ((flags & FAST_DIR) && need_node && at->ops->lookup_dir
+                               ? at->ops->lookup_dir(at->fs, dir->layers[layer], name, &status, &child)
+                               : ask(fs, layer, dir->layers[layer], name, &status, need_node ? &child : NULL));
         if (error) {
             if (layer > 0 && need_node && (error == -LINUX_EPERM || error == -LINUX_EACCES) &&
                 out->layer == 0 && merging)
@@ -568,7 +571,8 @@ static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
         name[len] = 0;
         Found next;
         unsigned leaf_flag = (!path[len] && (!open_dir || (flags & KERNEL_TREE_OPEN_FILE))) ? LEAF : 0;
-        if (step(&fs, &parent, name, WANT_NODES | leaf_flag, &next)) break;
+        unsigned dir_flag = (path[len] && search_all && !volume) ? FAST_DIR : 0;
+        if (step(&fs, &parent, name, WANT_NODES | leaf_flag | dir_flag, &next)) break;
         if (next.layer >= 0 && is_type(&next.status, MODE_LINK)) {
             if (!path[len] && (flags & KERNEL_TREE_NOFOLLOW)) {
                 if (!open_dir) {

@@ -128,6 +128,11 @@ typedef struct KernelFsOps {
     // Like lookup, but may omit directory file flags. Only for identity
     // checks or when the caller reads those flags itself. Optional.
     int (*lookup_identity)(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child);
+    // Like lookup, for intermediate directory traversal where the caller only needs
+    // to distinguish a directory (returning an owned node in *child with S_IFDIR in
+    // out->mode) from a non-directory, symlink, or whiteout; full stat/owner metadata
+    // may be omitted when the entry is a directory. Optional.
+    int (*lookup_dir)(void *fs, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child);
     // Optional shortcut through directories strictly below dir. Every component
     // must be a directory, never a link. On success transfer an owned node,
     // otherwise the caller walks normally. Only for callers with search override.

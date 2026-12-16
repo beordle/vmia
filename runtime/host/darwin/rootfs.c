@@ -1068,6 +1068,23 @@ static int probe_lookup(void *opaque, KernelFsNode dir, const char *name, Kernel
     return 0;
 }
 
+static int probe_lookup_dir(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
+    if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) return -LINUX_EINVAL;
+    if (!strcmp(name, "launchd.plist")) return probe_lookup(opaque, dir, name, out, child);
+    const ProbeLayer *layer = opaque;
+    RootfsNode node = {(int)(intptr_t)dir.handle, layer->mount};
+    int parent = (int)fs_node(layer->fs, node).handle;
+    int fd = openat(parent, name, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        *out = (KernelStat){.mode = KERNEL_S_IFDIR | 0755u};
+        *child = (KernelFsNode){.handle = (uintptr_t)fd};
+        return 0;
+    }
+    int err = errno;
+    if (err == ENOENT || err == ENAMETOOLONG || err == EBADF) return -linux_errno_from_posix(err);
+    return probe_lookup(opaque, dir, name, out, child);
+}
+
 static int probe_stat(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelStat *out) {
     const ProbeLayer *layer = opaque;
     RootfsNode node = {(int)(intptr_t)dir.handle, layer->mount};
@@ -1098,9 +1115,107 @@ static int probe_descend(void *opaque, KernelFsNode dir, const char *path, Kerne
 }
 
 static const KernelFsOps probe_ops = {
-    .lookup = probe_lookup, .stat = probe_stat, .readlink = probe_readlink,
+    .lookup = probe_lookup, .lookup_dir = probe_lookup_dir, .stat = probe_stat, .readlink = probe_readlink,
     .node_release = probe_release, .descend = probe_descend,
 };
+
+static uid_t rootfs_cached_host_uid(void) {
+    static int ready = 0;
+    static uid_t uid;
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
+        uid = getuid();
+        __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+    }
+    return uid;
+}
+
+// Validate that `path` has only plain non-reserved components (no empty, ".", "..", ".wh.*",
+// or "launchd.plist") so an O_NOFOLLOW_ANY upper lookup is semantically identical to probe_tree.
+static int rootfs_path_plain(const char *path) {
+    if (!path || !*path) return 0;
+    const char *p = path;
+    while (*p) {
+        size_t len = strcspn(p, "/");
+        if (!len || len > KERNEL_NAME_MAX) return 0;
+        if (len == 1 && p[0] == '.') return 0;
+        if (len == 2 && p[0] == '.' && p[1] == '.') return 0;
+        if (len >= 4 && !memcmp(p, ".wh.", 4)) return 0;
+        if (len == 13 && !memcmp(p, "launchd.plist", 13)) return 0;
+        p += len;
+        if (*p == '/') {
+            ++p;
+            if (!*p) return 0;
+        }
+    }
+    return 1;
+}
+
+// Fast path for regular files in the upper layer when search_all is set:
+// O_NOFOLLOW_ANY guarantees every intermediate component in upper is a real directory
+// (never a symlink or whiteout), and upper always shadows lower/opaque/whiteouts.
+// Returns 1 if answered, 0 to fall through to probe_tree.
+static int rootfs_try_upper_reg_fast(const Rootfs *fs, const RootfsRequest *request, unsigned flags,
+                                     const char *path, RootfsReply *reply, int *file) {
+    if (!(flags & KERNEL_TREE_SEARCH_ALL) || (flags & KERNEL_TREE_READLINK)) return 0;
+    if (request->query != ROOTFS_OVERLAY_STAT &&
+        !(request->query == ROOTFS_OVERLAY_OPEN_READ && (request->mode & ROOTFS_TREE_OPEN_DIRECT)))
+        return 0;
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path) return 0;
+    size_t parent_len = (size_t)(slash - path);
+    if (parent_len >= ROOTFS_PATH_MAX) return 0;
+    if (!rootfs_path_plain(path)) return 0;
+    int upper_root = (int)dir_fs_root(&fs->mounts[1].dir).handle;
+    if (request->query == ROOTFS_OVERLAY_OPEN_READ) {
+        uint64_t okflags = request->uid;
+        int acc = (int)(okflags & KOPEN_ACCMODE);
+        int writing = acc != KOPEN_RDONLY;
+        if (writing && !(fs->mounts[1].flags & ROOTFS_WRITABLE)) return 0;
+        int want_nb = (okflags & KOPEN_NONBLOCK) != 0;
+        int oflags = (acc == KOPEN_WRONLY ? O_WRONLY : acc == KOPEN_RDWR ? O_RDWR : O_RDONLY) |
+                     O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK;
+        if (okflags & KOPEN_APPEND) oflags |= O_APPEND;
+        if (okflags & KOPEN_SYNC) oflags |= O_SYNC;
+        if (okflags & KOPEN_DSYNC) oflags |= O_DSYNC;
+        int fd = openat(upper_root, path, oflags);
+        if (fd < 0) return 0;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            return 0;
+        }
+        KernelStat kst;
+        host_stat_to_kernel(&st, &kst);
+        if (st.st_uid == rootfs_cached_host_uid()) host_owner_apply_at(fd, ".", 0, &kst);
+        if ((kst.mode & KERNEL_S_IFMT) != KERNEL_S_IFREG) {
+            close(fd);
+            return 0;
+        }
+        reply->outcome = 0;
+        reply->layer = 0u | ROOTFS_LAYER_OPENED | (want_nb ? ROOTFS_LAYER_FLAGS_EXACT : 0u);
+        *file = fd;
+        return 1;
+    }
+    char parent_buf[ROOTFS_PATH_MAX];
+    memcpy(parent_buf, path, parent_len);
+    parent_buf[parent_len] = 0;
+    int pfd = openat(upper_root, parent_buf, O_SEARCH | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (pfd < 0) return 0;
+    struct stat st;
+    int ok = 0;
+    if (fstatat(pfd, slash + 1, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
+        KernelStat kst;
+        host_stat_to_kernel(&st, &kst);
+        if (st.st_uid == rootfs_cached_host_uid()) host_owner_apply_at(pfd, slash + 1, 1, &kst);
+        if ((kst.mode & KERNEL_S_IFMT) == KERNEL_S_IFREG) {
+            reply->stat = kst;
+            reply->outcome = 0;
+            ok = 1;
+        }
+    }
+    close(pfd);
+    return ok;
+}
 
 static int reply_xattr_payload(RootfsReply *reply, int *file, const void *buffer, size_t size, size_t capacity) {
     if (!capacity || !size) {
@@ -1255,6 +1370,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
                                                           &reply->volume.prefix);
             return 0;
         }
+        if (rootfs_try_upper_reg_fast(fs, request, flags, path, reply, file)) return 0;
         char *redirect = request->mode & ROOTFS_TREE_REDIRECT ? reply->path : NULL;
         unsigned layer = 1;
         reply->outcome = opening

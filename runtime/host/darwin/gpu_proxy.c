@@ -39,26 +39,24 @@ typedef struct {
     size_t submit_scratch_cap;
 } GpuProxyCtx;
 
-static int send_all_fd2(int sock, const void *buf1, size_t len1, const void *buf2, size_t len2, int fd) {
-    size_t total = len1 + len2;
+static int send_all_iov(int sock, const void *const *bufs, const size_t *lens, int count, int fd) {
+    size_t total = 0;
+    for (int i = 0; i < count; ++i) total += lens[i];
     size_t sent = 0;
     while (sent < total) {
-        struct iovec iov[2];
+        struct iovec iov[3];
         int iovcnt = 0;
-        if (sent < len1) {
-            iov[iovcnt].iov_base = (void *)((const uint8_t *)buf1 + sent);
-            iov[iovcnt].iov_len = len1 - sent;
-            ++iovcnt;
-            if (len2 > 0) {
-                iov[iovcnt].iov_base = (void *)buf2;
-                iov[iovcnt].iov_len = len2;
+        size_t pos = 0;
+        for (int i = 0; i < count; ++i) {
+            size_t len = lens[i];
+            if (!len) continue;
+            if (sent < pos + len) {
+                size_t skip = sent > pos ? sent - pos : 0;
+                iov[iovcnt].iov_base = (void *)((const uint8_t *)bufs[i] + skip);
+                iov[iovcnt].iov_len = len - skip;
                 ++iovcnt;
             }
-        } else {
-            size_t off2 = sent - len1;
-            iov[iovcnt].iov_base = (void *)((const uint8_t *)buf2 + off2);
-            iov[iovcnt].iov_len = len2 - off2;
-            ++iovcnt;
+            pos += len;
         }
         struct msghdr msg = {0};
         msg.msg_iov = iov;
@@ -86,6 +84,12 @@ static int send_all_fd2(int sock, const void *buf1, size_t len1, const void *buf
         sent += (size_t)n;
     }
     return 0;
+}
+
+static int send_all_fd2(int sock, const void *buf1, size_t len1, const void *buf2, size_t len2, int fd) {
+    const void *bufs[2] = {buf1, buf2};
+    size_t lens[2] = {len1, len2};
+    return send_all_iov(sock, bufs, lens, len2 ? 2 : 1, fd);
 }
 
 static int recv_all_fd(int sock, void *buf, size_t len, int *out_fd) {
@@ -1092,21 +1096,32 @@ static int proxy_texture_upload(void *vctx, void *tex_obj, const VmiaGpuTexUploa
         return darwin_host_metal_backend.texture_upload(pctx->direct_ctx, tex_obj, desc, pixels);
     size_t total = sizeof(*desc) + (size_t)desc->pixels_size;
     if (total > GPU_IPC_MAX_PAYLOAD) return -1;
-    uint8_t *buf = malloc(total);
-    if (!buf) return -1;
     VmiaGpuTexUploadDesc td = *desc;
     td.texture = (uint32_t)(uintptr_t)tex_obj;
-    memcpy(buf, &td, sizeof(td));
-    memcpy(buf + sizeof(td), pixels, (size_t)desc->pixels_size);
     GpuIpcReq req = {
         .magic = GPU_IPC_MAGIC,
         .op = GPU_IPC_UPLOAD_TEXTURE,
         .payload_len = (uint32_t)total,
     };
     GpuIpcResp resp = {0};
-    int err = proxy_rpc(pctx, &req, buf, -1, &resp, NULL, 0, NULL);
-    free(buf);
-    return err;
+    const void *bufs[3] = {&req, &td, pixels};
+    size_t lens[3] = {sizeof(req), sizeof(td), (size_t)desc->pixels_size};
+    pthread_mutex_lock(&pctx->lock);
+    int err = send_all_iov(pctx->sock, bufs, lens, 3, -1);
+    if (!err) err = recv_all_fd(pctx->sock, &resp, sizeof(resp), NULL);
+    if (!err && resp.magic != GPU_IPC_MAGIC) err = -1;
+    if (!err && resp.payload_len > 0) {
+        uint8_t sink[4096];
+        size_t rem = resp.payload_len;
+        while (rem > 0) {
+            size_t chunk = rem < sizeof(sink) ? rem : sizeof(sink);
+            if (recv_all_fd(pctx->sock, sink, chunk, NULL) != 0) break;
+            rem -= chunk;
+        }
+        err = -1;
+    }
+    pthread_mutex_unlock(&pctx->lock);
+    return err ? -1 : resp.status;
 }
 
 static int proxy_texture_read(void *vctx, void *tex_obj, const VmiaGpuTexUploadDesc *desc, void *out_pixels) {
