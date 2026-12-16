@@ -2358,8 +2358,11 @@ static uintptr_t enter_exec(FixedProcess *self, DarwinThread *state) {
 // deadlock with fixed_native_darwin_rendezvous) and never exit/fork/exec/deliver signals.
 // Keeping the thread pinned across these calls avoids two engine.lock acquisitions per syscall.
 static int darwin_syscall_can_stay_pinned(int64_t number) {
+    // Only syscalls that cannot acquire KSYS_LOCK_MM_READ/FD/abi_lock (which would AB-BA
+    // deadlock against a concurrent MM_WRITE -> exec_invalidate -> shadow_quiesce) may stay pinned.
     switch (number) {
     case -28: // mach_task_self
+    case -59: case -60: case -61: // swtch_pri, swtch, thread_switch (sched_yield only)
     case -89: // mach_timebase_info
     case 20:  // getpid
     case 24:  // getuid
@@ -2473,7 +2476,7 @@ static uintptr_t darwin_syscall(DarwinThread *state, uint64_t next_pc) {
     task->darwin.trace_arg1 = arch->saved_x[1];
     task->darwin.trace_pc = next_pc - 4;
     task->darwin.trace_fp = arch->saved_x[29];
-    task->darwin.trace_enter_ns = kernel_clock_monotonic_ns();
+    task->darwin.trace_enter_ns = __builtin_expect(engine.trace, 0) ? kernel_clock_monotonic_ns() : 0;
     task->darwin.trace_in_syscall = 1;
     if (task->record.log) record_enter(task, REC_DARWIN, (int)number, next_pc - 4);
     if (engine.trace && engine.darwin_image && number == 328 && arch->saved_x[1] == 6) {
