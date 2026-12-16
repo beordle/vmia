@@ -56,7 +56,61 @@ enum VmiaGpuOp {
     VMIA_GPU_OP_GET_FUNC_HANDLE = 22,
     VMIA_GPU_OP_SET_VISIBLE_FUNC = 23,
     VMIA_GPU_OP_CREATE_ICB = 24,
+    VMIA_GPU_OP_CREATE_STITCHED_LIBRARY = 25,
 };
+
+enum VmiaGpuStitchNodeKind {
+    VMIA_GPU_STITCH_NODE_FUNCTION = 1,
+    VMIA_GPU_STITCH_NODE_EARLY_RETURN = 2,
+    VMIA_GPU_STITCH_NODE_FUNCTION_SPI = 3,
+    VMIA_GPU_STITCH_NODE_INPUT = 4,
+    VMIA_GPU_STITCH_NODE_BUILTIN_TPIG = 5,
+    VMIA_GPU_STITCH_NODE_BUILTIN_TPITG = 6,
+    VMIA_GPU_STITCH_NODE_INPUT_BUFFER = 7,
+    VMIA_GPU_STITCH_NODE_INPUT_BUFFER_ADDR = 8,
+    VMIA_GPU_STITCH_NODE_INPUT_TEXTURE = 9,
+    VMIA_GPU_STITCH_NODE_INPUT_SAMPLER = 10,
+    VMIA_GPU_STITCH_NODE_INPUT_THREADGROUP = 11,
+    VMIA_GPU_STITCH_NODE_INPUT_IMAGEBLOCK = 12,
+};
+
+enum {
+    VMIA_GPU_STITCH_MAGIC = 0x53544348u, // "STCH"
+    VMIA_GPU_STITCH_DESC_SPI = 1u << 0,
+    VMIA_GPU_STITCH_GRAPH_SPI = 1u << 0,
+    VMIA_GPU_STITCH_ATTR_ALWAYS_INLINE = 1u << 0,
+    VMIA_GPU_STITCH_ATTR_KERNEL = 1u << 1,
+    VMIA_GPU_STITCH_NODE_DEREF = 1u << 0,
+    VMIA_GPU_STITCH_NODE_IS_EARLY_RETURN = 1u << 1,
+};
+
+typedef struct {
+    uint32_t magic;
+    uint32_t flags;
+    uint64_t options;
+    uint32_t function_count;
+    uint32_t graph_count;
+} VmiaGpuStitchedHeader;
+
+typedef struct {
+    uint32_t flags;
+    uint32_t attr_mask;
+    uint32_t name_len;
+    uint32_t total_node_count;
+    uint32_t graph_node_count;
+    int32_t output_node_index;
+} VmiaGpuStitchedGraphHeader;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t flags;
+    uint64_t value0;
+    uint64_t value1;
+    uint32_t name_len;
+    uint32_t arg_count;
+    uint32_t ctrl_dep_count;
+    uint32_t reserved;
+} VmiaGpuStitchedNodeHeader;
 
 enum VmiaGpuObjectKind {
     VMIA_GPU_OBJ_NONE = 0,
@@ -174,6 +228,15 @@ typedef struct {
 } VmiaGpuCaps;
 
 typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes_per_element;
+    uint32_t bytes_per_row;
+    uint64_t offset;
+    uint64_t size;
+} VmiaGpuSurfacePlane;
+
+typedef struct {
     uint32_t texture_type;
     uint32_t pixel_format;
     uint32_t width;
@@ -197,6 +260,10 @@ typedef struct {
     uint32_t slice_count;
     uint8_t swizzle[4]; // MTLTextureSwizzle (r, g, b, a)
     uint32_t has_swizzle;
+    uint32_t surface_pixel_format;
+    uint32_t surface_plane;
+    uint32_t plane_count;
+    VmiaGpuSurfacePlane planes[4];
 } VmiaGpuTextureDesc;
 
 typedef struct {
@@ -763,6 +830,7 @@ typedef struct KernelGpuBackend {
     void *(*library_create)(void *ctx, const void *data, size_t size, int is_source);
     void *(*library_create_opts)(void *ctx, const void *data, size_t size, int is_source,
                                  uint32_t language_version, uint32_t compile_flags);
+    void *(*stitched_library_create)(void *ctx, const KernelGpuContext *gctx, const void *data, size_t size);
     int (*library_get_functions)(void *ctx, void *lib_obj, char *out_buf, size_t out_cap, size_t *out_len);
     uint32_t (*get_function_type)(void *ctx, void *lib_obj, const char *name);
     void *(*function_create)(void *ctx, const KernelGpuContext *gctx, const VmiaGpuFunctionDesc *desc,

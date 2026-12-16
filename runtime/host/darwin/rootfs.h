@@ -65,6 +65,8 @@ enum RootfsQuery {
     ROOTFS_SET_DIR_ATTRIBUTE, // open upper directory node, attribute kind and value
     ROOTFS_CHOWN_FD, // open file node, guest owner and mode
     ROOTFS_TIMES_FD, // open file node and times
+    ROOTFS_XATTR,    // node, paths[0]=path, paths[1]=name, mode=KernelXattrOperation, uid=nofollow, flags=cap/xflags
+    ROOTFS_XATTR_FD, // open file node, paths[0]=name, mode=KernelXattrOperation, flags=cap/xflags
     ROOTFS_GETXATTR_FD, // open file node, attribute name and capacity
     ROOTFS_GETXATTR,    // dir node, path[0], attr path[1], capacity in flags, nofollow in mode
     ROOTFS_LISTXATTR,   // dir node, path[0], capacity in flags, nofollow in mode
@@ -117,6 +119,8 @@ typedef struct {
     KernelTimespec times[2];
     KernelOwner owner; // ROOTFS_RECORD_WRITE, ROOTFS_CHOWN (uid and gid), ROOTFS_CREATE
     int stage;         // ROOTFS_CREATE (KERNEL_HOSTFS_STAGE_*)
+    const void *xattr_value; // ROOTFS_XATTR / ROOTFS_XATTR_FD (KXATTR_SET)
+    size_t xattr_size;
 } RootfsRequest;
 
 enum { ROOTFS_TREE_REDIRECT = 8, ROOTFS_TREE_VOLUME = 16, ROOTFS_TREE_PARENT = 32 };
@@ -134,6 +138,10 @@ typedef struct {
         KernelStatfs statfs;
         uint64_t root_device_status;
         uint64_t xattr_size;
+        struct {
+            uint64_t size;
+            unsigned char data[ROOTFS_PATH_MAX];
+        } xattr;
         uint8_t code_digest[SHA256_DIGEST_BYTES];
         unsigned char records[ROOTFS_PATH_MAX];
         char path[ROOTFS_PATH_MAX]; // READLINK and DESCRIBE, NUL-terminated
@@ -158,6 +166,8 @@ int rootfs_host_error(int error);
 // One nonblocking transfer, with only the read end passed to the peer.
 int rootfs_payload_pipe(const void *first, size_t length, const void *second, size_t extra);
 int rootfs_read_payload(int fd, void *buffer, size_t size);
+// Temporary seekable file holding `size` bytes of `buffer`, returning its fd or -1.
+int rootfs_payload_file(const void *buffer, size_t size);
 
 // ---- The worker's side --------------------------------------------------------------------------
 

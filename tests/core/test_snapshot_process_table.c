@@ -387,7 +387,9 @@ static void check_version_7(void) {
     CHECK_EQ(kernel_ptable_darwin_signature(&table, 1, 1, 0, NULL, &info, KERNEL_DARWIN_SIGNING_METADATA),
              -LINUX_EINVAL);
     CHECK_EQ(kernel_snapshot_process_table_version(records), 7);
-    records->darwin_sandbox_policies[0] = (KernelDarwinSandboxPolicy){.references = 1, .size = 2, .bytes = {7, 42}};
+    records->darwin_sandbox_policies[0] = (KernelDarwinSandboxPolicy){.offset = 0, .size = 2, .references = 1};
+    records->darwin_sandbox_pool[0] = 7;
+    records->darwin_sandbox_pool[1] = 42;
     CHECK_EQ(kernel_snapshot_process_table_version(records), 7);
     SnapshotWriter writer;
     Stream stream = {0};
@@ -415,8 +417,8 @@ static void check_version_7(void) {
              -LINUX_EINVAL);
     CHECK_EQ(restored->darwin_sandbox_policies[0].references, 1);
     CHECK_EQ(restored->darwin_sandbox_policies[0].size, 2);
-    CHECK_EQ(restored->darwin_sandbox_policies[0].bytes[0], 7);
-    CHECK_EQ(restored->darwin_sandbox_policies[0].bytes[1], 42);
+    CHECK_EQ(restored->darwin_sandbox_pool[restored->darwin_sandbox_policies[0].offset], 7);
+    CHECK_EQ(restored->darwin_sandbox_pool[restored->darwin_sandbox_policies[0].offset + 1], 42);
     free(restored);
     free(read_payload(payload.data, payload.size - 1, 7, &error));
     CHECK_EQ(error, -LINUX_EINVAL);

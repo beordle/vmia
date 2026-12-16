@@ -53,7 +53,7 @@ static int write_dir_flags(int fd, uint32_t value) {
     return fremovexattr(fd, DIRECTORY_FLAGS_ATTRIBUTE, 0) && errno != ENOATTR ? failure() : 0;
 }
 
-enum { MAXIMUM_BOOT_CODE = 16 * 1024 * 1024, CODE_CACHE_SLOTS = 256 };
+enum { MAXIMUM_BOOT_CODE = 256 * 1024 * 1024, CODE_CACHE_SLOTS = 256 };
 static const DarwinCodesignPolicy APPLE_PLATFORM_POLICY = {
     .require_apple_anchor = 1,
     .require_platform = 1,
@@ -359,10 +359,22 @@ static int seed_darwin_dslocal(DirFs *lower_dir, int upper) {
             "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA000001F5</string></array>\n"
             "</dict>\n</plist>\n";
         (void)write_upper_file(upper, "private/var/db/dslocal/nodes/Default/users/vmia.plist", user501);
-        const char *u501_dirs[] = {"Users", "Users/vmia", "Users/vmia/Library",
-                                   "Users/vmia/Library/Preferences", "Users/vmia/Library/Caches"};
-        for (size_t i = 0; i < sizeof(u501_dirs) / sizeof(u501_dirs[0]); ++i)
+        (void)mkdirat(upper, "Users", 0755);
+        const char *u501_dirs[] = {
+            "Users/vmia", "Users/vmia/Desktop", "Users/vmia/Documents", "Users/vmia/Downloads",
+            "Users/vmia/Movies", "Users/vmia/Music", "Users/vmia/Pictures", "Users/vmia/Public",
+            "Users/vmia/Library", "Users/vmia/Library/Preferences", "Users/vmia/Library/Caches",
+            "Users/vmia/Library/Application Support",
+        };
+        const uint32_t u501_owner[4] = {1u, 501u, 20u, 0u};
+        for (size_t i = 0; i < sizeof(u501_dirs) / sizeof(u501_dirs[0]); ++i) {
             (void)mkdirat(upper, u501_dirs[i], 0755);
+            int dfd = openat(upper, u501_dirs[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd >= 0) {
+                (void)fsetxattr(dfd, "user.vmia.owner", u501_owner, sizeof(u501_owner), 0, 0);
+                close(dfd);
+            }
+        }
     }
 
     // Project all system groups from lower /private/etc/group into dslocal/nodes/Default/groups/.
@@ -452,21 +464,66 @@ static int ensure_upper_marker(int upper, const char *path) {
 
 static int seed_opaque_if_inaccessible(DirFs *lower_dir, int upper, const char *const *parents, size_t nparents,
                                        const char *target) {
+    char marker_path[ROOTFS_PATH_MAX];
+    snprintf(marker_path, sizeof(marker_path), "%s/.wh..wh..opq", target);
+    if (faccessat(upper, marker_path, F_OK, 0) == 0) return 0;
     KernelOpened opened;
     int err = dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir), target, KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0,
                               NULL, &opened);
     if (!err) {
+        // macOS DataVault directories (e.g. drwx---r-x root:wheel) allow open(O_DIRECTORY)
+        // on the unprivileged host, then fail getdirentries64 with EPERM. Probe getdents too.
+        unsigned char probe[4096];
+        int64_t listed = opened.resource.ops && opened.resource.ops->getdents
+            ? opened.resource.ops->getdents(opened.resource.metadata, probe, sizeof(probe))
+            : 0;
         guest_resource_close(opened.resource);
-        return 0;
+        if (listed >= 0) return 0;
+        err = (int)listed;
     }
     if (err != -LINUX_EACCES && err != -LINUX_EPERM) return 0;
     for (size_t i = 0; i < nparents; ++i)
         if (ensure_upper_dir(upper, parents[i], 0755)) return -1;
     if (ensure_upper_dir(upper, target, 0755)) return -1;
     inherit_lower_owner(lower_dir, upper, target, 0755);
-    char marker_path[ROOTFS_PATH_MAX];
-    snprintf(marker_path, sizeof(marker_path), "%s/.wh..wh..opq", target);
     return ensure_upper_marker(upper, marker_path);
+}
+
+static int seed_opaque_inaccessible_children(DirFs *lower_dir, int upper, const char *const *parents, size_t nparents,
+                                             const char *dir_path) {
+    KernelOpened dir;
+    if (dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir), dir_path, KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0, NULL, &dir))
+        return 0;
+    int result = 0;
+    unsigned char entries[4096];
+    while (!result && dir.resource.ops && dir.resource.ops->getdents) {
+        int64_t n = dir.resource.ops->getdents(dir.resource.metadata, entries, sizeof(entries));
+        if (n <= 0) break;
+        for (size_t at = 0; at < (size_t)n;) {
+            enum { LINUX_NAME = 19 };
+            if ((size_t)n - at <= LINUX_NAME) break;
+            uint16_t reclen;
+            memcpy(&reclen, entries + at + 16, sizeof(reclen));
+            if (reclen <= LINUX_NAME || reclen > (size_t)n - at) break;
+            uint8_t dtype = entries[at + 18];
+            const char *name = (const char *)entries + at + LINUX_NAME;
+            at += reclen;
+            if (dtype != KERNEL_DT_DIR && dtype != 0) continue;
+            if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, "dslocal") ||
+                !strcmp(name, "timezone") || !strcmp(name, "dyld") || !strcmp(name, "oah") ||
+                !strcmp(name, "mds") || !strcmp(name, "diagnostics") || !strcmp(name, "uuidtext"))
+                continue;
+            char target[ROOTFS_PATH_MAX];
+            int len = snprintf(target, sizeof(target), "%s/%s", dir_path, name);
+            if (len <= 0 || (size_t)len >= sizeof(target)) continue;
+            if (seed_opaque_if_inaccessible(lower_dir, upper, parents, nparents, target)) {
+                result = -1;
+                break;
+            }
+        }
+    }
+    guest_resource_close(dir.resource);
+    return result;
 }
 
 static int lower_exists(DirFs *lower, const char *path) {
@@ -521,13 +578,32 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
         if (!dslocal_err) guest_resource_close(dslocal.resource);
         else if (dslocal_err == -LINUX_EACCES && seed_darwin_dslocal(lower_dir, upper)) return -1;
     }
+    // Seed LocalKDC config record in dslocal so Heimdal kdc and digest-service find /Config/KerberosKDC.
+    if (faccessat(upper, "private/var/db/dslocal/nodes/Default/config", F_OK, 0) == 0 &&
+        faccessat(upper, "private/var/db/dslocal/nodes/Default/config/KerberosKDC.plist", F_OK, 0) != 0) {
+        static const char kdc_plist[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\">\n<dict>\n"
+            "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA00004B44</string></array>\n"
+            "  <key>name</key><array><string>KerberosKDC</string></array>\n"
+            "  <key>realname</key><array><string>LKDC:SHA1.0123456789ABCDEF0123456789ABCDEF01234567</string></array>\n"
+            "</dict>\n</plist>\n";
+        (void)write_upper_file(upper, "private/var/db/dslocal/nodes/Default/config/KerberosKDC.plist", kdc_plist);
+    }
     // Isolate host-restricted system daemon state directories into opaque upper directories
-    // so guest tccd and securityagent can manage their own databases cleanly.
+    // so guest daemons (tccd, apsd, securityagent, cryptexd, modelmanagerd, searchpartyd, etc.)
+    // can manage their own databases cleanly without hitting host DataVault/owner EPERM/EACCES.
     const char *tcc_parents[] = {"Library", "Library/Application Support"};
-    if (seed_opaque_if_inaccessible(lower_dir, upper, tcc_parents, 2, "Library/Application Support/com.apple.TCC"))
+    if (seed_opaque_if_inaccessible(lower_dir, upper, tcc_parents, 2, "Library/Application Support/com.apple.TCC") ||
+        seed_opaque_if_inaccessible(lower_dir, upper, tcc_parents, 2, "Library/Application Support/ApplePushService"))
         return -1;
-    const char *sa_parents[] = {"private", "private/var", "private/var/db"};
-    if (seed_opaque_if_inaccessible(lower_dir, upper, sa_parents, 3, "private/var/db/securityagent"))
+    const char *db_parents[] = {"private", "private/var", "private/var/db"};
+    if (seed_opaque_inaccessible_children(lower_dir, upper, db_parents, 3, "private/var/db"))
+        return -1;
+    const char *preboot_parents[] = {"System", "System/Volumes", "System/Volumes/Preboot"};
+    if (seed_opaque_if_inaccessible(lower_dir, upper, preboot_parents, 3,
+                                    "System/Volumes/Preboot/com.apple.security.cryptexd"))
         return -1;
     // Isolate /private/var/db/mds/system so guest securityd creates its own clean MDS lock/db
     // instead of colliding with live host .fl* lockfiles on the lower layer.
@@ -555,6 +631,14 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
         ensure_upper_dir(upper, "private/var/db/uuidtext", 0755) ||
         ensure_upper_marker(upper, "private/var/db/diagnostics/.wh..wh..opq") ||
         ensure_upper_marker(upper, "private/var/db/uuidtext/.wh..wh..opq"))
+        return -1;
+    // Isolate host physical /System/Volumes/Hardware/MobileActivation so guest mobileactivationd
+    // does not attempt to validate the host Mac's physical SEP UCRT against virtualized hardware.
+    if (ensure_upper_dir(upper, "System", 0755) ||
+        ensure_upper_dir(upper, "System/Volumes", 0755) ||
+        ensure_upper_dir(upper, "System/Volumes/Hardware", 0755) ||
+        ensure_upper_dir(upper, "System/Volumes/Hardware/MobileActivation", 0755) ||
+        ensure_upper_marker(upper, "System/Volumes/Hardware/MobileActivation/.wh..wh..opq"))
         return -1;
     return 0;
 }
@@ -785,27 +869,42 @@ static KernelFsNode fs_node(const Rootfs *fs, RootfsNode node) {
 
 static int write_dir_attribute(const Rootfs *fs, RootfsNode node, const RootfsRequest *request) {
     if (!(fs->mounts[node.mount].flags & ROOTFS_UPPER)) return -LINUX_EOPNOTSUPP;
-    if (node.fd < 0 || *request->paths[0] || request->flags > UINT32_MAX) return -LINUX_EINVAL;
+    if (request->flags > UINT32_MAX) return -LINUX_EINVAL;
+    if (*request->paths[0]) {
+        if (request->mode != KERNEL_DIR_FILE_FLAGS) return -LINUX_EOPNOTSUPP;
+        return dir_fs_ops.set_file_flags(mount_fs(fs, node), fs_node(fs, node), request->paths[0],
+                                         (uint32_t)request->flags, request->uid != 0);
+    }
+    if (node.fd < 0) return -LINUX_EINVAL;
     struct stat status;
     if (fstat(node.fd, &status)) return failure();
-    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
     if (!status.st_nlink) return -LINUX_ENOENT;
     if (request->mode == KERNEL_DIR_FILE_FLAGS) {
+        if (!S_ISDIR(status.st_mode) && !S_ISREG(status.st_mode) && !S_ISLNK(status.st_mode))
+            return -LINUX_ENOTDIR;
         int err = write_dir_flags(node.fd, (uint32_t)request->flags);
         if (!err) kernel_owner_forget(status.st_dev, status.st_ino);
         return err;
     }
+    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
     if (request->mode != KERNEL_DIR_STORAGE_LABEL ||
         (request->flags != KERNEL_STORAGE_LABEL_FOLDERS && request->flags != KERNEL_STORAGE_LABEL_DATAVAULT))
         return -LINUX_EOPNOTSUPP;
     if (!fs->boot_code.verified) return -LINUX_EPERM;
+    const char *label = request->flags == KERNEL_STORAGE_LABEL_FOLDERS
+                            ? "folders"
+                            : (request->paths[1] && *request->paths[1] ? request->paths[1] : "datavault");
+    if (request->flags == KERNEL_STORAGE_LABEL_FOLDERS && request->paths[1] && *request->paths[1] &&
+        strcmp(request->paths[1], "folders"))
+        return -LINUX_EINVAL;
+    size_t label_len = strlen(label);
+    if (!label_len || label_len >= KERNEL_STORAGE_LABEL_MAX || strchr(label, '/')) return -LINUX_EINVAL;
     char inside[ROOTFS_PATH_MAX];
     int error = dir_fs_ops.describe(mount_fs(fs, node), fs_node(fs, node), inside, sizeof(inside));
     if (error) return error;
     const char *directory = kernel_path_below(inside, "/private/var/folders");
     if (!directory || !*directory) return -LINUX_EPERM;
-    const char *label = request->flags == KERNEL_STORAGE_LABEL_FOLDERS ? "folders" : "datavault";
-    return fsetxattr(node.fd, STORAGE_LABEL_ATTRIBUTE, label, strlen(label), 0, 0) ? failure() : 0;
+    return fsetxattr(node.fd, STORAGE_LABEL_ATTRIBUTE, label, label_len, 0, 0) ? failure() : 0;
 }
 
 static int dir_flags_at(const Rootfs *fs, RootfsNode node, const char *path, int nofollow, uint32_t *flags) {
@@ -821,7 +920,7 @@ static int dir_flags_at(const Rootfs *fs, RootfsNode node, const char *path, int
         return error;
     }
     KernelOpened opened;
-    unsigned open_flags = KOPEN_PATH | KOPEN_DIRECTORY | (nofollow ? KOPEN_NOFOLLOW : 0);
+    unsigned open_flags = KOPEN_PATH | (nofollow ? KOPEN_NOFOLLOW : 0);
     int error = dir_fs_ops.open(mount_fs(fs, node), at, path, open_flags, 0, NULL, &opened);
     if (error) return error;
     error = read_dir_flags(host_file_fd(&opened.resource), flags);
@@ -1023,8 +1122,8 @@ static int lookup_entry(const Rootfs *fs, RootfsNode node, const char *path, int
     KernelFsNode child = {.handle = (uintptr_t)(intptr_t)-1};
     // read_dir_flags below validates the upper's attribute. Do not fetch it twice.
     int error = dir_fs_ops.lookup_identity(dir, at, path, out, want_node ? &child : NULL);
-    if (!error && S_ISDIR(out->mode)) {
-        if (want_node && (intptr_t)child.handle >= 0) {
+    if (!error && (S_ISDIR(out->mode) || S_ISREG(out->mode))) {
+        if (S_ISDIR(out->mode) && want_node && (intptr_t)child.handle >= 0) {
             int fd = (int)(intptr_t)child.handle;
             if (fs->mounts[node.mount].flags & ROOTFS_UPPER) {
                 RootfsDirFlagsCtx ctx = {.fd = fd};
@@ -1035,6 +1134,12 @@ static int lookup_entry(const Rootfs *fs, RootfsNode node, const char *path, int
         } else if (fs->mounts[node.mount].flags & ROOTFS_UPPER) {
             RootfsDirFlagsCtx ctx = {.fs = fs, .node = node, .path = path};
             error = kernel_dir_flags_resolve(out, rootfs_read_dir_flags_at_cb, &ctx, &out->file_flags);
+            if (error && (intptr_t)child.handle >= 0) close((int)(intptr_t)child.handle);
+            else if (!error && (intptr_t)child.handle >= 0) *file = (int)(intptr_t)child.handle;
+        } else {
+            error = dir_flags_at(fs, node, path, 1, &out->file_flags);
+            if (error && (intptr_t)child.handle >= 0) close((int)(intptr_t)child.handle);
+            else if (!error && (intptr_t)child.handle >= 0) *file = (int)(intptr_t)child.handle;
         }
     } else if (!error && (intptr_t)child.handle >= 0) {
         *file = (int)(intptr_t)child.handle;
@@ -1078,7 +1183,12 @@ static void probe_release(void *opaque, KernelFsNode node) {
 static int probe_descend(void *opaque, KernelFsNode dir, const char *path, KernelFsNode *child) {
     const ProbeLayer *layer = opaque;
     if (layer->mount != ROOT_MOUNT || strstr(path, "launchd.plist")) return KERNEL_FS_WALK;
-    int fd = openat((int)dir.handle, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+#ifdef O_SEARCH
+    int flags = O_SEARCH | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC;
+#else
+    int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC;
+#endif
+    int fd = openat((int)dir.handle, path, flags);
     if (fd < 0) return KERNEL_FS_WALK;
     *child = (KernelFsNode){.handle = (uintptr_t)fd};
     return 0;
@@ -1087,6 +1197,68 @@ static int probe_descend(void *opaque, KernelFsNode dir, const char *path, Kerne
 static const KernelFsOps probe_ops = {
     .lookup = probe_lookup, .readlink = probe_readlink, .node_release = probe_release, .descend = probe_descend,
 };
+
+static int answer_xattr(const Rootfs *fs, const RootfsRequest *request, RootfsReply *reply, int *file) {
+    RootfsNode node = request->nodes[0];
+    int by_fd = request->query == ROOTFS_XATTR_FD;
+    if (by_fd && node.fd < 0) return -LINUX_EBADF;
+    KernelXattrOperation op = (KernelXattrOperation)request->mode;
+    if ((op == KXATTR_SET || op == KXATTR_REMOVE) && !(fs->mounts[node.mount].flags & ROOTFS_WRITABLE))
+        return -LINUX_EROFS;
+    const char *name = by_fd ? request->paths[0] : request->paths[1];
+    if (op != KXATTR_LIST && (!*name || strlen(name) > XATTR_MAXNAMELEN)) return -LINUX_EINVAL;
+    size_t cap = (op == KXATTR_GET || op == KXATTR_LIST) ? (size_t)request->flags : 0;
+    if (cap > KXATTR_VALUE_MAX) cap = KXATTR_VALUE_MAX;
+    void *buffer = NULL;
+    if (op == KXATTR_GET || op == KXATTR_LIST) {
+        if (cap && !(buffer = malloc(cap))) return -LINUX_ENOMEM;
+    } else if (op == KXATTR_SET) {
+        if (request->xattr_size > KXATTR_VALUE_MAX) return -LINUX_E2BIG;
+        buffer = (void *)request->xattr_value;
+    }
+    int64_t res;
+    if (by_fd) {
+        res = host_file_fd_xattr(node.fd, op, name, buffer,
+                                 op == KXATTR_SET ? request->xattr_size : cap, (unsigned)request->flags);
+    } else {
+        void *dir = mount_fs(fs, node);
+        KernelFsNode at = fs_node(fs, node);
+        int nofollow = request->uid != 0;
+        switch (op) {
+        case KXATTR_GET:
+            res = dir_fs_ops.getxattr(dir, at, request->paths[0], nofollow, name, buffer, cap);
+            break;
+        case KXATTR_LIST:
+            res = dir_fs_ops.listxattr(dir, at, request->paths[0], nofollow, buffer, cap);
+            break;
+        case KXATTR_SET:
+            res = dir_fs_ops.setxattr(dir, at, request->paths[0], nofollow, name, buffer,
+                                      request->xattr_size, (int)request->flags);
+            break;
+        case KXATTR_REMOVE:
+            res = dir_fs_ops.removexattr(dir, at, request->paths[0], nofollow, name);
+            break;
+        default:
+            res = -LINUX_EINVAL;
+            break;
+        }
+    }
+    int error = res < 0 ? (int)res : 0;
+    if (!error && (op == KXATTR_GET || op == KXATTR_LIST)) {
+        reply->xattr.size = (uint64_t)res;
+        if (cap && res > 0) {
+            if ((size_t)res > cap) {
+                error = -LINUX_ERANGE;
+            } else if ((size_t)res <= sizeof(reply->xattr.data)) {
+                memcpy(reply->xattr.data, buffer, (size_t)res);
+            } else if ((*file = rootfs_payload_file(buffer, (size_t)res)) < 0) {
+                error = failure();
+            }
+        }
+    }
+    if (op == KXATTR_GET || op == KXATTR_LIST) free(buffer);
+    return error;
+}
 
 static int reply_xattr_payload(RootfsReply *reply, int *file, const void *buffer, size_t size, size_t capacity) {
     if (!capacity || !size) {
@@ -1141,6 +1313,9 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
             : verify_library_text(fs, node.fd, request->flags, request->mode);
         return verified ? 0 : -LINUX_EACCES;
     }
+    case ROOTFS_XATTR:
+    case ROOTFS_XATTR_FD:
+        return answer_xattr(fs, request, reply, file);
     case ROOTFS_GETXATTR_FD: {
         if (node.fd < 0) return -LINUX_EBADF;
         if (!*path || strlen(path) > XATTR_MAXNAMELEN || request->flags > 65536) return -LINUX_EINVAL;
@@ -1187,7 +1362,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
             }
         }
         int error = dir_fs_ops.stat(dir, at, path, nonzero, &reply->stat);
-        if (!error && S_ISDIR(reply->stat.mode))
+        if (!error && (S_ISDIR(reply->stat.mode) || S_ISREG(reply->stat.mode)))
             error = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
         return error;
     }
@@ -1212,7 +1387,7 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
         KernelFsLink link;
         int result = !dir_fs_ops.stat_whole ? KERNEL_FS_WALK
                                             : dir_fs_ops.stat_whole(dir, at, path, nonzero, &reply->stat, &link);
-        if (!result && S_ISDIR(reply->stat.mode))
+        if (!result && (S_ISDIR(reply->stat.mode) || S_ISREG(reply->stat.mode)))
             result = dir_flags_at(fs, node, path, nonzero, &reply->stat.file_flags);
         if (crossing && result == -LINUX_ENOENT) {
             reply->outcome = result;

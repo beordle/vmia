@@ -2,6 +2,7 @@
 #include "darwin_display.h"
 
 #include "abi/darwin/iokit.h"
+#include "core/instance/instance.h"
 #include "display/display_cocoa.h"
 #include "instance_control.h"
 
@@ -98,6 +99,63 @@ static void instance_display_axis(void *context, uint32_t window, uint32_t axis,
     else if (axis == DISPLAY_AXIS_HORIZONTAL) viewer->scroll_h = (uint8_t)(viewer->scroll_h + (uint8_t)delta);
     else return;
     instance_display_pointer_send(viewer, 0);
+}
+
+static int32_t double_to_fixed16(double v) {
+    double scaled = v * 65536.0;
+    if (scaled > (double)INT32_MAX) return INT32_MAX;
+    if (scaled < (double)INT32_MIN) return INT32_MIN;
+    return (int32_t)scaled;
+}
+
+static void instance_display_scroll_precise(void *context, uint32_t window, double dx, double dy,
+                                            uint32_t phase, uint32_t momentum_phase, int is_precise,
+                                            uint32_t time_ms) {
+    (void)window; (void)time_ms;
+    InstanceDisplay *viewer = context;
+    uint32_t flags = (phase & 0xffu) | ((momentum_phase & 0xffu) << 8) | (is_precise ? (1u << 16) : 0u);
+    int error = darwin_instance_hid_event(viewer->control, KERNEL_DARWIN_HID_EV_SCROLL, flags,
+                                          double_to_fixed16(dx), double_to_fixed16(dy), 0);
+    if (instance_display_disconnected(error)) atomic_store(&viewer->closed, 1);
+}
+
+static void instance_display_gesture(void *context, uint32_t window, uint32_t kind, double value,
+                                     uint32_t mask, uint32_t phase, uint32_t time_ms) {
+    (void)window; (void)time_ms;
+    InstanceDisplay *viewer = context;
+    uint32_t hid_kind = 0;
+    int32_t x = 0, y = 0, z = 0;
+    switch (kind) {
+    case DISPLAY_GESTURE_MAGNIFY:
+        hid_kind = KERNEL_DARWIN_HID_EV_SCALE;
+        x = double_to_fixed16(value);
+        break;
+    case DISPLAY_GESTURE_ROTATE:
+        hid_kind = KERNEL_DARWIN_HID_EV_ROTATION;
+        y = double_to_fixed16(value);
+        break;
+    case DISPLAY_GESTURE_SWIPE:
+        hid_kind = KERNEL_DARWIN_HID_EV_SWIPE;
+        x = double_to_fixed16(value);
+        z = (int32_t)mask;
+        break;
+    case DISPLAY_GESTURE_SMART_MAGNIFY:
+        hid_kind = KERNEL_DARWIN_HID_EV_ZOOM_TOGGLE;
+        break;
+    default:
+        return;
+    }
+    int error = darwin_instance_hid_event(viewer->control, hid_kind, phase & 0xffu, x, y, z);
+    if (instance_display_disconnected(error)) atomic_store(&viewer->closed, 1);
+}
+
+static void instance_display_consumer_key(void *context, uint32_t window, uint16_t usage_page, uint16_t usage,
+                                          uint32_t pressed, uint32_t time_ms) {
+    (void)window; (void)time_ms;
+    InstanceDisplay *viewer = context;
+    int error = darwin_instance_hid_event(viewer->control, KERNEL_DARWIN_HID_EV_CONSUMER_KEY,
+                                          pressed ? 1u : 0u, (int32_t)usage_page, (int32_t)usage, 0);
+    if (instance_display_disconnected(error)) atomic_store(&viewer->closed, 1);
 }
 
 // Standard Linux evdev keycode -> USB HID Usage ID (Page 0x07), cross-platform across all hosts.
@@ -325,6 +383,9 @@ int darwin_display_viewer(const char *control_path, const char *dump_png) {
         .on_pointer_motion = instance_display_motion,
         .on_pointer_button = instance_display_button,
         .on_pointer_axis = instance_display_axis,
+        .on_scroll_precise = instance_display_scroll_precise,
+        .on_gesture = instance_display_gesture,
+        .on_consumer_key = instance_display_consumer_key,
         .on_configure = instance_display_configure,
         .on_clipboard_changed = instance_display_clipboard_changed,
         .on_key = instance_display_key,

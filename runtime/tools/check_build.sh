@@ -1312,7 +1312,7 @@ check_darwin_gpu_proxy() {
     gpu_src=$(runtime_target_sources "$runtime" test-darwin-gpu-proxy) &&
     gpu_flags=$(runtime_target_cflags "$runtime" test-darwin-gpu-proxy) &&
     xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$runtime" $gpu_flags $gpu_src \
-        -framework Foundation -framework Metal -o "$out/I.gpu-proxy" &&
+        -framework Foundation -framework Metal -framework IOSurface -o "$out/I.gpu-proxy" &&
     gpu_guest=$(runtime_target_sources "$runtime" test-darwin-gpu-guest) &&
     xcrun clang -O2 -Wall -Wextra -Werror -I "$runtime" "$gpu_guest" \
         -framework CoreFoundation -framework IOKit -o "$out/I.gpu-guest" || return 1

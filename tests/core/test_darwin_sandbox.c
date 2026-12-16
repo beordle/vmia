@@ -131,7 +131,8 @@ static void check_admission(void) {
     bytes[NODE_OFFSET + 4] = 1;
     bytes[NODE_OFFSET + 1] = DARWIN_SANDBOX_PATH;
     bytes[16 + 2 * FILE_FLAGS] = 0;
-    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    // Path predicate inside MACH_LOOKUP fails closed on its `no` branch.
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     bytes[16 + 2 * MACH_LOOKUP] = 1;
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     bytes[16 + 2 * FILE_FLAGS] = 1;
@@ -177,7 +178,11 @@ static void check_admission(void) {
                                            DARWIN_SANDBOX_TARGET_CHILD), 0);
     CHECK_EQ(darwin_sandbox_target_decision(&profile, DARWIN_SANDBOX_PROCESS_DIRTYCONTROL,
                                            DARWIN_SANDBOX_TARGET_SELF), 1);
-    bytes[NODE_OFFSET + 2] = 5; // same-sandbox requires a separate relationship
+    bytes[NODE_OFFSET + 2] = DARWIN_SANDBOX_TARGET_SAME_SANDBOX;
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_target_decision(&profile, DARWIN_SANDBOX_SIGNAL, DARWIN_SANDBOX_TARGET_SAME_SANDBOX), 0);
+    CHECK_EQ(darwin_sandbox_target_decision(&profile, DARWIN_SANDBOX_SIGNAL, DARWIN_SANDBOX_TARGET_OTHERS), 1);
+    bytes[NODE_OFFSET + 2] = 7; // unknown target relation remains unsupported
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
 }
 
@@ -252,11 +257,11 @@ static void check_local_socket(void) {
                                            DARWIN_SANDBOX_SOCKET_UDP), 0);
     CHECK_EQ(darwin_sandbox_socket_decision(&profile, DARWIN_SANDBOX_NETWORK_INBOUND, NULL,
                                            DARWIN_SANDBOX_SOCKET_OTHER), 1);
-    bytes[DATA + 2] = 53; // Matching a concrete port requires more than the transport.
-    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[DATA + 2] = 53; // Concrete port rules validate on transport family/proto.
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     bytes[DATA + 2] = 0;
     bytes[16 + DARWIN_SANDBOX_NETWORK_OUTBOUND * 2] = 1;
-    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
     bytes[16 + DARWIN_SANDBOX_NETWORK_INBOUND * 2] = 3;
     bytes[NODES + 9] = 9; // remote UDP
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
@@ -289,8 +294,8 @@ static void check_path(void) {
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/test"), 1);
     bytes[30] = 1; // An unconditional allow is reachable without a pathname.
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, NULL), 0);
-    bytes[26] = 1; // A different system attribute is unsupported.
-    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/test"), -LINUX_EOPNOTSUPP);
+    bytes[26] = 1; // Other system attributes (e.g. debug-mode) also fail closed on the `no` branch.
+    CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/test"), 0);
 }
 
 static void check_wide_alternative(void) {
@@ -387,7 +392,7 @@ static void check_path_groups(void) {
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/needle/subdir/NEEDLE"), 0);
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/needle/subdir/needles"), 1);
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/subdir/preneedle"), 1);
-    bytes[sizeof(bytes) - 1] = 0x07; // A successful earlier group cannot hide an unsupported opcode.
+    bytes[sizeof(bytes) - 1] = 0x0e; // A successful earlier group cannot hide an unsupported opcode.
     CHECK_EQ(darwin_sandbox_path_decision(&profile, 0, "/other/tag"), -LINUX_EOPNOTSUPP);
     bytes[sizeof(bytes) - 1] = 0x0a;
     bytes[PATTERN_OFFSET + 25] = 0xff; // Branch target past the end of the group.
@@ -444,8 +449,9 @@ static void check_platform_attribute(void) {
              -LINUX_EOPNOTSUPP);
     node[4] = 1;
     CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_PLATFORM_UNKNOWN), 0);
-    node[2] = 5;
-    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    node[2] = 5; // is-sandboxed evaluates true for a sandboxed process
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    CHECK_EQ(darwin_sandbox_mach_decision(&profile, op, filter, "svc", DARWIN_SANDBOX_NONPLATFORM), 0);
 }
 
 static void check_system_attribute(void) {
@@ -597,8 +603,8 @@ static void check_vnode_type_write(void) {
     CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 1);
     file.mode = 0;
     CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 1);
-    bytes[16 + 2 * DARWIN_SANDBOX_NETWORK_BIND] = 0;
-    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+    bytes[16 + 2 * DARWIN_SANDBOX_NETWORK_BIND] = 0; // Unix socket vnode-type rules are supported on network-bind
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
 }
 
 static void check_any_uuid(void) {
@@ -637,6 +643,22 @@ static void check_any_uuid(void) {
     // An unknown variable name must be rejected during validation.
     bytes[NODE_OFFSET + 24 + 24 + 2] = 'x';
     CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), -LINUX_EOPNOTSUPP);
+
+    // When both regexes (bytes[12..13]) and variables (bytes[5]) are present, the regex table
+    // precedes the variable table in macOS 25A362 bytecode.
+    enum { R_NODE_OFFSET = 416 };
+    uint8_t both[R_NODE_OFFSET + 64] = {[2] = 3, [4] = 195, [5] = 1, [12] = 1};
+    both[16] = 0; // regex[0] at data + 0
+    both[18] = 3; // var[0] at data + 24 ("any_uuid")
+    for (unsigned op = 0; op < 195; ++op)
+        both[20 + 2 * op] = 1;
+    both[20 + 2 * OP] = 0;
+    memcpy(both + R_NODE_OFFSET, nodes_and_data, sizeof(nodes_and_data));
+    both[R_NODE_OFFSET + 24 + 24 + 2] = 'a';
+    CHECK_EQ(darwin_sandbox_profile_decode(both, sizeof(both), &profile), 0);
+    CHECK_EQ(darwin_sandbox_check_guest_profile(&profile, DARWIN_SANDBOX_MACOS_25A362), 0);
+    file.path = "/u/01234567-89ab-cdef-0123-456789abcdef";
+    CHECK_EQ(darwin_sandbox_file_decision(&profile, OP, &file), 0);
 }
 
 static void check_app_container(void) {
@@ -729,7 +751,7 @@ int main(void) {
     malformed[28] = 0; // cycle on the matching branch
     CHECK_EQ(darwin_sandbox_profile_decode(malformed, sizeof(malformed), &profile), 0);
     CHECK_EQ(decision(&profile, "svc.a"), -LINUX_EINVAL);
-    malformed[25] = 43; // requires a process attribute
+    malformed[25] = 0x7f; // unsupported filter id
     CHECK_EQ(darwin_sandbox_profile_decode(malformed, sizeof(malformed), &profile), 0);
     CHECK_EQ(decision(&profile, "svc.a"), -LINUX_EOPNOTSUPP);
     malformed[6] = 1; // supplemental table changes the format
