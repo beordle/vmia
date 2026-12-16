@@ -183,6 +183,8 @@ void kernel_ptable_exit_begin(KernelProcessTable *table) {
     }
 }
 
+int kernel_ptable_exit_begun(void) { return atomic_load_explicit(&local_exiting, memory_order_acquire) != 0; }
+
 void kernel_ptable_after_fork(void) {
     thread_locks_held = 0;
     atomic_store_explicit(&local_locks_held, 0, memory_order_relaxed);
