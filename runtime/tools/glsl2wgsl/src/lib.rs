@@ -908,13 +908,157 @@ pub struct SpvCompileResult {
     pub bindings: Vec<SpvBindingInfo>,
 }
 
+/// Split Vulkan combined image-sampler variables (`OpVariable` of `OpTypeSampledImage`) into
+/// separate `OpTypeImage` (`@binding(B)`) and `OpTypeSampler` (`@binding(B+1)`) variables plus
+/// `OpSampledImage` at load sites so `naga::front::spv` can translate them into WebGPU WGSL.
+fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
+    if spv_bytes.len() < 20 || (spv_bytes.len() & 3) != 0 {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return None;
+    }
+
+    let mut si_to_img: HashMap<u32, u32> = HashMap::new();
+    let mut ptr_to_pointee: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut var_set: HashMap<u32, u32> = HashMap::new();
+    let mut var_binding: HashMap<u32, u32> = HashMap::new();
+    // var_id -> (ptr_ty, si_ty, img_ty)
+    let mut combined_vars: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let w = words[pc];
+        let op = w & 0xffff;
+        let len = (w >> 16) as usize;
+        if len == 0 || pc + len > words.len() {
+            return None;
+        }
+        match op {
+            27 if len >= 3 => {
+                // OpTypeSampledImage [res, img_ty]
+                si_to_img.insert(words[pc + 1], words[pc + 2]);
+            }
+            32 if len >= 4 => {
+                // OpTypePointer [res, storage_class, pointee]
+                ptr_to_pointee.insert(words[pc + 1], (words[pc + 2], words[pc + 3]));
+            }
+            71 if len >= 4 => {
+                // OpDecorate [target, decoration, value]
+                if words[pc + 2] == 34 {
+                    var_set.insert(words[pc + 1], words[pc + 3]);
+                } else if words[pc + 2] == 33 {
+                    var_binding.insert(words[pc + 1], words[pc + 3]);
+                }
+            }
+            59 if len >= 4 => {
+                // OpVariable [ptr_ty, var_id, storage_class]
+                let ptr_ty = words[pc + 1];
+                let var_id = words[pc + 2];
+                let sc = words[pc + 3];
+                if sc == 0 {
+                    if let Some(&(0, si_ty)) = ptr_to_pointee.get(&ptr_ty) {
+                        if let Some(&img_ty) = si_to_img.get(&si_ty) {
+                            combined_vars.insert(var_id, (ptr_ty, si_ty, img_ty));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        pc += len;
+    }
+
+    if combined_vars.is_empty() {
+        return None;
+    }
+
+    let mut next_id = words[3];
+    let mut alloc = || {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+    let samp_ty = alloc();
+    let ptr_samp_ty = alloc();
+    // var_id -> (ptr_img_ty, samp_var_id)
+    let mut var_remap: HashMap<u32, (u32, u32)> = HashMap::new();
+    for (&var_id, _) in &combined_vars {
+        var_remap.insert(var_id, (alloc(), alloc()));
+    }
+
+    let mut out: Vec<u32> = Vec::with_capacity(words.len() + 64);
+    out.extend_from_slice(&words[..5]);
+    let mut emitted_samp_ty = false;
+
+    let mut pc = 5usize;
+    while pc < words.len() {
+        let w = words[pc];
+        let op = w & 0xffff;
+        let len = (w >> 16) as usize;
+        let inst = &words[pc..pc + len];
+
+        if op == 71 && len >= 4 && inst[2] == 33 && var_remap.contains_key(&inst[1]) {
+            // Keep original OpDecorate [var_id, Binding, B], and emit Set/Binding+1 for samp_var_id
+            out.extend_from_slice(inst);
+            let (_, samp_var) = var_remap[&inst[1]];
+            let set = var_set.get(&inst[1]).copied().unwrap_or(0);
+            let bind = inst[3];
+            out.extend_from_slice(&[(4 << 16) | 71, samp_var, 34, set]);
+            out.extend_from_slice(&[(4 << 16) | 71, samp_var, 33, bind + 1]);
+        } else if op == 27 && len >= 3 {
+            out.extend_from_slice(inst);
+            if !emitted_samp_ty {
+                emitted_samp_ty = true;
+                out.extend_from_slice(&[(2 << 16) | 26, samp_ty]); // OpTypeSampler
+                out.extend_from_slice(&[(4 << 16) | 32, ptr_samp_ty, 0, samp_ty]); // OpTypePointer UniformConstant sampler
+            }
+        } else if op == 59 && len >= 4 && var_remap.contains_key(&inst[2]) {
+            let var_id = inst[2];
+            let (_, _, img_ty) = combined_vars[&var_id];
+            let (ptr_img_ty, samp_var) = var_remap[&var_id];
+            out.extend_from_slice(&[(4 << 16) | 32, ptr_img_ty, 0, img_ty]);
+            out.extend_from_slice(&[(4 << 16) | 59, ptr_img_ty, var_id, 0]);
+            out.extend_from_slice(&[(4 << 16) | 59, ptr_samp_ty, samp_var, 0]);
+        } else if op == 61 && len >= 4 && combined_vars.contains_key(&inst[3]) {
+            // OpLoad [si_ty, res_id, var_id] -> OpLoad img + OpLoad samp + OpSampledImage
+            let si_ty = inst[1];
+            let res_id = inst[2];
+            let var_id = inst[3];
+            let (_, _, img_ty) = combined_vars[&var_id];
+            let (_, samp_var) = var_remap[&var_id];
+            let tmp_img = alloc();
+            let tmp_samp = alloc();
+            out.extend_from_slice(&[(4 << 16) | 61, img_ty, tmp_img, var_id]);
+            out.extend_from_slice(&[(4 << 16) | 61, samp_ty, tmp_samp, samp_var]);
+            out.extend_from_slice(&[(5 << 16) | 86, si_ty, res_id, tmp_img, tmp_samp]); // OpSampledImage
+        } else {
+            out.extend_from_slice(inst);
+        }
+        pc += len;
+    }
+
+    out[3] = next_id;
+    let mut bytes = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    Some(bytes)
+}
+
 pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
+    let rewritten = split_combined_image_samplers(spv_bytes);
+    let parse_bytes = rewritten.as_deref().unwrap_or(spv_bytes);
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: false,
         block_ctx_dump_prefix: None,
     };
-    let mut module = match naga::front::spv::parse_u8_slice(spv_bytes, &opts) {
+    let mut module = match naga::front::spv::parse_u8_slice(parse_bytes, &opts) {
         Ok(m) => m,
         Err(e) => {
             return SpvCompileResult {

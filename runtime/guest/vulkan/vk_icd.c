@@ -974,6 +974,23 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 ds->bindings[idx] = (VkWireBinding){e->dst_binding + j, buf->id, off, range};
                 ds->is_dynamic[idx] = (e->desc_type == 8 || e->desc_type == 9) ? 1u : 0u;
             }
+        } else if (e->desc_type == 0 || e->desc_type == 1 || e->desc_type == 2) {
+            // 0 = SAMPLER, 1 = COMBINED_IMAGE_SAMPLER, 2 = SAMPLED_IMAGE
+            // Encode in VkWireBinding with buf_id=0, offset=img_id, range=sampler_id, binding|=0x80000000
+            for (uint32_t j = 0; j < e->desc_count && ds->count < VK_MAX_BINDINGS; ++j) {
+                const unsigned char *ii = base + e->offset + j * e->stride;
+                VkHandle64 sh = 0, ivh = 0;
+                vk_memcpy(&sh, ii + 0, 8);
+                vk_memcpy(&ivh, ii + 8, 8);
+                VmiaSampler *samp = h64_to_ptr(sh);
+                VmiaImageView *iv = h64_to_ptr(ivh);
+                uint32_t img_id = (iv && iv->img) ? iv->img->id : 0;
+                uint32_t samp_id = samp ? samp->id : 0;
+                if (!img_id && !samp_id) continue;
+                uint32_t idx = ds->count++;
+                ds->bindings[idx] = (VkWireBinding){0x80000000u | (e->dst_binding + j), 0, img_id, samp_id};
+                ds->is_dynamic[idx] = 0;
+            }
         }
     }
 }
@@ -1097,7 +1114,8 @@ static void cb_collect_bindings(VmiaCmdBuf *cb, VmiaRecordedOp *op) {
         uint32_t di = 0;
         for (uint32_t b = 0; b < ds->count && op->nbind < VK_MAX_BINDINGS; ++b) {
             VkWireBinding wb = ds->bindings[b];
-            wb.binding = (g << 16) | (wb.binding & 0xffffu);
+            uint32_t img_flag = wb.binding & 0x80000000u;
+            wb.binding = img_flag | (g << 16) | (wb.binding & 0xffffu);
             if (ds->is_dynamic[b] && di < cb->bound_dyn_cnt[g]) {
                 wb.offset += cb->bound_dyn_offs[g][di++];
             }
@@ -1866,18 +1884,30 @@ static void vkCmdDrawIndexed_impl(VmiaCmdBuf *cb, uint32_t ic, uint32_t inst, ui
 }
 
 static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHandle64 dst_h, uint32_t layout, uint32_t cnt, const void *reg) {
-    (void)layout; (void)cnt; (void)reg;
+    (void)layout;
     VmiaBuffer *src = h64_to_ptr(src_h);
     VmiaImage *dst = h64_to_ptr(dst_h);
     if (!cb || !src || !dst) return;
+    uint32_t w = dst->width, h = dst->height, bpr = dst->width * 4u;
+    if (cnt >= 1 && reg) {
+        // VkBufferImageCopy (56 bytes): bufferOffset(0,u64), bufferRowLength(8,u32), imageExtent.w(44,u32), h(48,u32)
+        const unsigned char *r = reg;
+        uint32_t row_len = 0, ew = 0, eh = 0;
+        vk_memcpy(&row_len, r + 8, 4);
+        vk_memcpy(&ew, r + 44, 4);
+        vk_memcpy(&eh, r + 48, 4);
+        if (ew) w = ew;
+        if (eh) h = eh;
+        bpr = (row_len ? row_len : w) * 4u;
+    }
     VmiaRecordedOp *op = cb_push_op(cb);
     if (!op) return;
     op->kind = 7;
     op->src_id = src->id;
     op->dst_id = dst->id;
-    op->gx = dst->width;
-    op->gy = dst->height;
-    op->gz = dst->width * 4u;
+    op->gx = w;
+    op->gy = h;
+    op->gz = bpr;
 }
 
 // ---- Khronos Loader ICD exports -----------------------------------------------------------------

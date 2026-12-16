@@ -606,6 +606,15 @@ export class WebGPUVk {
     if (!buf || !img) return -22;
     this.flushFrame();
     const bpr = bytesPerRow || (width * 4);
+    if (buf.shadow && bpr * height <= buf.shadow.byteLength && typeof this.#device.queue.writeTexture === 'function') {
+      this.#device.queue.writeTexture(
+        {texture: img.texture},
+        buf.shadow.subarray(0, bpr * height),
+        {bytesPerRow: bpr, rowsPerImage: height},
+        [width, height],
+      );
+      return 0;
+    }
     const enc = this.#device.createCommandEncoder();
     enc.copyBufferToTexture(
       {buffer: buf.gpu, bytesPerRow: Math.ceil(bpr / 256) * 256},
@@ -660,11 +669,13 @@ export class WebGPUVk {
         depthCompare: desc.depthTest ? 'less-equal' : 'always',
       } : undefined,
     });
-    const usedBindings = new Set();
+    const usedBindings = new Map(); // "g:b" -> 'buffer' | 'texture' | 'sampler'
     for (const src of [vs.wgsl, fs.wgsl]) {
       if (!src) continue;
-      for (const m of src.matchAll(/@group\((\d+)\)\s+@binding\((\d+)\)/g)) {
-        usedBindings.add(`${m[1]}:${m[2]}`);
+      for (const m of src.matchAll(/@group\((\d+)\)\s+@binding\((\d+)\)\s+var(?:<[^>]+>)?\s+\w+\s*:\s*([^;]+);/g)) {
+        const ty = m[3].trim();
+        const kind = ty.startsWith('texture_') ? 'texture' : ty.startsWith('sampler') ? 'sampler' : 'buffer';
+        usedBindings.set(`${m[1]}:${m[2]}`, kind);
       }
     }
     this.#pipelines.set(id, {pipeline, kind: 'graphics', usedBindings});
@@ -719,13 +730,28 @@ export class WebGPUVk {
     if (!bindings || bindings.length === 0) return;
     const used = pipeObj.usedBindings;
     const byGroup = new Map();
-    for (const b of bindings) {
-      const rawB = b.binding >>> 0;
-      const g = (b.group ?? (rawB >>> 16)) >>> 0;
-      const slot = rawB & 0xffff;
-      if (used && used.size > 0 && !used.has(`${g}:${slot}`)) continue;
+    const addEntry = (g, slot, resource) => {
       let list = byGroup.get(g);
       if (!list) { list = []; byGroup.set(g, list); }
+      if (!list.some(e => e.binding === slot)) list.push({binding: slot, resource});
+    };
+    for (const b of bindings) {
+      const rawB = b.binding >>> 0;
+      const isImgSamp = (rawB & 0x80000000) !== 0;
+      const g = (b.group ?? ((rawB >>> 16) & 0x7fff)) >>> 0;
+      const slot = rawB & 0xffff;
+      if (isImgSamp) {
+        const imgId = Number(b.offset || 0);
+        const sampId = Number(b.range || 0);
+        const img = imgId ? this.#images.get(imgId) : null;
+        const samp = sampId ? this.#samplers.get(sampId) : null;
+        const k = used?.get(`${g}:${slot}`);
+        if (img && (!used || used.size === 0 || k === 'texture')) addEntry(g, slot, img.view);
+        if (samp && (!used || used.size === 0 || k === 'sampler')) addEntry(g, slot, samp);
+        if (samp && used && used.get(`${g}:${slot + 1}`) === 'sampler') addEntry(g, slot + 1, samp);
+        continue;
+      }
+      if (used && used.size > 0 && !used.has(`${g}:${slot}`)) continue;
       if (b.bufId) {
         const buf = this.#buffers.get(b.bufId);
         if (buf) {
@@ -733,14 +759,14 @@ export class WebGPUVk {
           const avail = Math.max(0, buf.size - off);
           const req = Number(b.range || 0);
           const sz = (req > 0 && req < avail) ? req : avail;
-          if (sz > 0) list.push({binding: slot, resource: {buffer: buf.gpu, offset: off, size: sz}});
+          if (sz > 0) addEntry(g, slot, {buffer: buf.gpu, offset: off, size: sz});
         }
       } else if (b.imgId) {
         const img = this.#images.get(b.imgId);
-        if (img) list.push({binding: slot, resource: img.view});
+        if (img) addEntry(g, slot, img.view);
       } else if (b.samplerId) {
         const samp = this.#samplers.get(b.samplerId);
-        if (samp) list.push({binding: slot, resource: samp});
+        if (samp) addEntry(g, slot, samp);
       }
     }
     for (const [g, entries] of byGroup) {
