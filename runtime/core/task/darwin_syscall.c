@@ -1198,6 +1198,8 @@ static int64_t darwin_dirents(const GuestFdResource *resource, const GuestMemory
     unsigned char entries[8192];
     int64_t read = kernel_overlayfs_volume_dirents(resource, entries, sizeof(entries));
     if (read <= 0) return read;
+    unsigned char out_buf[8192];
+    size_t out_used = 0;
     size_t at = 0, written = 0;
     int error = 0;
     while (at < (size_t)read) {
@@ -1212,19 +1214,26 @@ static int64_t darwin_dirents(const GuestFdResource *resource, const GuestMemory
         if (name_length == available || name_length >= DARWIN_PATH_MAX) { error = -LINUX_EIO; break; }
         uint16_t size = (uint16_t)((DARWIN_RECORD_BASE + name_length + 1 + 7) & ~7u);
         if (size > capacity - written) { if (!written) error = -LINUX_EINVAL; break; }
-        unsigned char record[DARWIN_RECORD_BASE + DARWIN_PATH_MAX + 7] = {0};
+        if (out_used + size > sizeof(out_buf)) {
+            error = guest_copy_out(memory, output + written - out_used, out_buf, out_used);
+            if (error) break;
+            out_used = 0;
+        }
+        unsigned char *record = out_buf + out_used;
         uint16_t length = (uint16_t)name_length;
         memcpy(record, entry, 16); // inode and next directory position
         memcpy(record + 16, &size, sizeof(size));
         memcpy(record + 18, &length, sizeof(length));
         record[20] = entry[18];
         memcpy(record + 21, name, name_length);
-        error = guest_copy_out(memory, output + written, record, size);
-        if (error) break;
+        memset(record + 21 + name_length, 0, size - (21 + name_length));
+        out_used += size;
         memcpy(&position, entry + 8, sizeof(position));
         at += record_length;
         written += size;
     }
+    if (!error && out_used > 0)
+        error = guest_copy_out(memory, output + written - out_used, out_buf, out_used);
     if (at < (size_t)read) {
         int64_t seek = ops->lseek(resource->metadata, position, 0);
         if (seek < 0) return seek;
@@ -1851,6 +1860,8 @@ static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memor
             result = last_off;
         } else {
             uint8_t raw[8192];
+            uint8_t out_buf[8192];
+            size_t out_used = 0;
             size_t written = 0;
             int64_t count = 0;
             int err = 0;
@@ -1896,7 +1907,8 @@ static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memor
                             entry_cmn &= fast_cmn;
                         }
                     }
-                    uint8_t entry[256 + DARWIN_PATH_MAX] = {0};
+                    uint8_t entry[256 + DARWIN_PATH_MAX];
+                    memset(entry, 0, 256);
                     size_t pos = 4;
                     uint32_t ret_attrs[5] = {entry_cmn, 0, 0, entry_file, 0};
                     memcpy(entry + pos, ret_attrs, sizeof(ret_attrs));
@@ -1911,9 +1923,16 @@ static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memor
                     darwin_pack_cmn_times_owners(entry, &pos, entry_cmn, &child_st, 0);
                     darwin_pack_cmn_access_fileid(entry, &pos, entry_cmn, &child_st, &child_st);
                     darwin_pack_file_fields(entry, &pos, entry_file, &child_st);
-                    if (entry_cmn & DARWIN_CMN_NAME)
+                    if (entry_cmn & DARWIN_CMN_NAME) {
+                        size_t str_start = pos;
                         darwin_attrlist_pack_str(entry, &pos, sizeof(entry), name_ref_pos, name);
-                    pos = (pos + 7u) & ~7u;
+                        size_t str_len = strlen(name) + 1;
+                        if (str_start + str_len < pos)
+                            memset(entry + str_start + str_len, 0, pos - (str_start + str_len));
+                    }
+                    size_t aligned = (pos + 7u) & ~7u;
+                    if (aligned > pos) memset(entry + pos, 0, aligned - pos);
+                    pos = aligned;
                     if (written + pos > capacity) {
                         if (count == 0) err = -LINUX_ERANGE;
                         resource->ops->lseek(resource->metadata, last_off, 0);
@@ -1922,15 +1941,24 @@ static int64_t darwin_getattrlistbulk(KernelTask *task, const GuestMemory *memor
                     }
                     uint32_t elen = (uint32_t)pos;
                     memcpy(entry, &elen, sizeof(elen));
-                    if (guest_copy_out(memory, args[2] + written, entry, pos)) {
-                        err = -LINUX_EFAULT;
-                        break;
+                    if (out_used + pos > sizeof(out_buf)) {
+                        if (guest_copy_out(memory, args[2] + written - out_used, out_buf, out_used)) {
+                            err = -LINUX_EFAULT;
+                            break;
+                        }
+                        out_used = 0;
                     }
+                    memcpy(out_buf + out_used, entry, pos);
+                    out_used += pos;
                     written += pos;
                     ++count;
                     last_off = d_off;
                 }
                 if (full || count > 0) break;
+            }
+            if (!err && out_used > 0) {
+                if (guest_copy_out(memory, args[2] + written - out_used, out_buf, out_used))
+                    err = -LINUX_EFAULT;
             }
             result = err ? err : count;
         }
