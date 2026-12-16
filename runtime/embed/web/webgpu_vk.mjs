@@ -724,7 +724,9 @@ export class WebGPUVk {
     const format = vkFormatToWebGPU(vkFormat);
     const isDepth = format.startsWith('depth');
     const sampleCount = ((usageBits >>> 28) & 0xf) > 1 ? 4 : 1;
-    const is1D = ((usageBits & (1 << 27)) !== 0) && !isDepth && sampleCount === 1;
+    // All VK_IMAGE_TYPE_1D textures are backed by 2D textures of height=1 (with glsl2wgsl
+    // lowering ImageDimension::D1 -> D2) so RenderAttachment, blit, and 1D sampling all work.
+    const is1D = false;
     const usage = is1D
       ? (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST)
       : sampleCount > 1
@@ -865,7 +867,7 @@ export class WebGPUVk {
           const ptype = pm[4].trim();
           if (interp.includes('flat')) fsFlatLocs.add(loc);
           const vout = vsOuts.get(loc);
-          if (!vout && vsOutStructName) {
+          if (!vout) {
             // FS reads @location(loc) that VS does not output: replace with zero constant
             const z = elemType(ptype) === 'f32' ? '0.0' : elemType(ptype) === 'u32' ? '0u' : '0i';
             injectedLets.push(`    let ${pname}: ${ptype} = ${ptype}(${z});`);
