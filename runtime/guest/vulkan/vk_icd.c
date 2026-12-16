@@ -283,6 +283,13 @@ typedef struct {
 } VmiaImageView;
 
 typedef struct {
+    VmiaBuffer *buf;
+    uint32_t format;
+    uint64_t offset;
+    uint64_t range;
+} VmiaBufferView;
+
+typedef struct {
     uint32_t id;
 } VmiaSampler;
 
@@ -320,7 +327,7 @@ typedef struct {
 } VmiaDescTemplate;
 
 typedef struct {
-    uint32_t kind; // 1=dispatch, 2=copy, 3=begin_rp, 4=end_rp, 5=draw, 6=draw_indexed, 7=copy_buf_to_img, 8=viewport, 9=scissor, 10=stencil_ref
+    uint32_t kind; // 1=dispatch, 2=copy, 3=begin_rp, 4=end_rp, 5=draw, 6=draw_indexed, 7=copy_buf_to_img, 8=viewport, 9=scissor, 10=stencil_ref, 11=blit_image, 12=resolve_image
     uint32_t pipe_id;
     uint32_t gx, gy, gz;
     VkWireBinding bindings[VK_MAX_BINDINGS];
@@ -337,6 +344,7 @@ typedef struct {
     uint32_t nvbuf;
     float viewport[6];
     int32_t scissor[4];
+    int32_t blit_rect[8]; // sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1
 } VmiaRecordedOp;
 
 typedef struct {
@@ -1007,37 +1015,64 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 ds->bindings[idx] = (VkWireBinding){0x80000000u | (e->dst_binding + j), 0, img_id, samp_id};
                 ds->is_dynamic[idx] = 0;
             }
+        } else if (e->desc_type == 4 || e->desc_type == 5) {
+            // 4 = UNIFORM_TEXEL_BUFFER, 5 = STORAGE_TEXEL_BUFFER (VkBufferView handle)
+            for (uint32_t j = 0; j < e->desc_count && ds->count < VK_MAX_BINDINGS; ++j) {
+                const unsigned char *ti = base + e->offset + j * e->stride;
+                VkHandle64 bvh = 0;
+                vk_memcpy(&bvh, ti, 8);
+                VmiaBufferView *bv = h64_to_ptr(bvh);
+                if (!bv || !bv->buf) continue;
+                uint32_t idx = ds->count++;
+                ds->bindings[idx] = (VkWireBinding){e->dst_binding + j, bv->buf->id, bv->offset, bv->range};
+                ds->is_dynamic[idx] = 0;
+            }
         }
     }
 }
 
 static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const void *writes, uint32_t ccount, const void *copies) {
     (void)dev; (void)ccount; (void)copies;
-    // VkWriteDescriptorSet: 32-bit stride=48 (dstSet=8, dstBinding=16, descriptorCount=24, pBufferInfo=36)
-    //                       64-bit stride=64 (dstSet=16, dstBinding=24, descriptorCount=32, pBufferInfo=48)
+    // VkWriteDescriptorSet: 32-bit stride=48 (dstSet=8, dstBinding=16, descriptorCount=24, descriptorType=28, pBufferInfo=36, pTexelBufferView=40)
+    //                       64-bit stride=64 (dstSet=16, dstBinding=24, descriptorCount=32, descriptorType=36, pBufferInfo=48, pTexelBufferView=56)
     size_t stride = sizeof(void *) == 4 ? 48u : 64u;
     size_t off_ds = sizeof(void *) == 4 ? 8u : 16u;
     size_t off_b  = sizeof(void *) == 4 ? 16u : 24u;
     size_t off_dc = sizeof(void *) == 4 ? 24u : 32u;
+    size_t off_dt = sizeof(void *) == 4 ? 28u : 36u;
     size_t off_bi = sizeof(void *) == 4 ? 36u : 48u;
+    size_t off_tv = sizeof(void *) == 4 ? 40u : 56u;
     const unsigned char *wbase = writes;
     for (uint32_t i = 0; i < wcount; ++i) {
         const unsigned char *w = wbase + i * stride;
-        VkHandle64 ds_h = 0; uint32_t binding = 0, dcount = 0; const unsigned char *binfo = NULL;
+        VkHandle64 ds_h = 0; uint32_t binding = 0, dcount = 0, dtype = 0;
+        const unsigned char *binfo = NULL, *tviews = NULL;
         vk_memcpy(&ds_h, w + off_ds, 8);
         vk_memcpy(&binding, w + off_b, 4);
         vk_memcpy(&dcount, w + off_dc, 4);
+        vk_memcpy(&dtype, w + off_dt, 4);
         vk_memcpy(&binfo, w + off_bi, sizeof(binfo));
+        vk_memcpy(&tviews, w + off_tv, sizeof(tviews));
         VmiaDescSet *ds = h64_to_ptr(ds_h);
-        if (!ds || !binfo) continue;
-        for (uint32_t j = 0; j < dcount && ds->count < VK_MAX_BINDINGS; ++j) {
-            VkHandle64 buf_h = 0; uint64_t off = 0, range = 0;
-            vk_memcpy(&buf_h, binfo + j * 24u + 0, 8);
-            vk_memcpy(&off, binfo + j * 24u + 8, 8);
-            vk_memcpy(&range, binfo + j * 24u + 16, 8);
-            VmiaBuffer *buf = h64_to_ptr(buf_h);
-            if (!buf) continue;
-            ds->bindings[ds->count++] = (VkWireBinding){binding + j, buf->id, off, range};
+        if (!ds) continue;
+        if ((dtype == 4 || dtype == 5) && tviews) {
+            for (uint32_t j = 0; j < dcount && ds->count < VK_MAX_BINDINGS; ++j) {
+                VkHandle64 bvh = 0;
+                vk_memcpy(&bvh, tviews + j * 8u, 8);
+                VmiaBufferView *bv = h64_to_ptr(bvh);
+                if (!bv || !bv->buf) continue;
+                ds->bindings[ds->count++] = (VkWireBinding){binding + j, bv->buf->id, bv->offset, bv->range};
+            }
+        } else if (binfo) {
+            for (uint32_t j = 0; j < dcount && ds->count < VK_MAX_BINDINGS; ++j) {
+                VkHandle64 buf_h = 0; uint64_t off = 0, range = 0;
+                vk_memcpy(&buf_h, binfo + j * 24u + 0, 8);
+                vk_memcpy(&off, binfo + j * 24u + 8, 8);
+                vk_memcpy(&range, binfo + j * 24u + 16, 8);
+                VmiaBuffer *buf = h64_to_ptr(buf_h);
+                if (!buf) continue;
+                ds->bindings[ds->count++] = (VkWireBinding){binding + j, buf->id, off, range};
+            }
         }
     }
 }
@@ -1286,6 +1321,20 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     unsigned char *p = transport_begin(t, VK_OP_SET_STENCIL_REF, 4);
                     if (!p) return VK_ERROR_DEVICE_LOST;
                     vk_memcpy(p, &op->gx, 4);
+                } else if (op->kind == 11) {
+                    unsigned char *p = transport_begin(t, VK_OP_BLIT_IMAGE, 44);
+                    if (!p) return VK_ERROR_DEVICE_LOST;
+                    vk_memcpy(p + 0, &op->src_id, 4);
+                    vk_memcpy(p + 4, &op->dst_id, 4);
+                    vk_memcpy(p + 8, op->blit_rect, 32);
+                    vk_memcpy(p + 40, &op->gx, 4); // filter
+                } else if (op->kind == 12) {
+                    unsigned char *p = transport_begin(t, VK_OP_RESOLVE_IMAGE, 16);
+                    if (!p) return VK_ERROR_DEVICE_LOST;
+                    vk_memcpy(p + 0, &op->src_id, 4);
+                    vk_memcpy(p + 4, &op->dst_id, 4);
+                    vk_memcpy(p + 8, &op->gx, 4); // width
+                    vk_memcpy(p + 12, &op->gy, 4); // height
                 }
             }
         }
@@ -1520,12 +1569,17 @@ static VkResult vkCreateImage_impl(VmiaDevice *d, const void *ci_raw, const void
     if (!d || !ci_raw || !out) return VK_ERROR_INITIALIZATION_FAILED;
     // VkImageCreateInfo: sType(0), pNext(4/8), flags(8/16), imageType(12/20), format(16/24), extent{w,h,d}, ...
     const unsigned char *ci = ci_raw;
-    uint32_t fmt = 37, w = 1, h = 1, usage = 0;
+    uint32_t fmt = 37, w = 1, h = 1, samples = 1, usage = 0;
     size_t off_fmt = sizeof(void *) == 4 ? 16 : 24;
     vk_memcpy(&fmt, ci + off_fmt, 4);
     vk_memcpy(&w, ci + off_fmt + 4, 4);
     vk_memcpy(&h, ci + off_fmt + 8, 4);
+    vk_memcpy(&samples, ci + off_fmt + 24, 4);
     vk_memcpy(&usage, ci + off_fmt + 32, 4);
+    if (samples > 1u) {
+        uint32_t ms = samples >= 4u ? 4u : samples;
+        usage = (usage & 0x0FFFFFFFu) | ((ms & 0xFu) << 28);
+    }
     VmiaImage *img = vk_alloc(sizeof(VmiaImage));
     if (!img) return VK_ERROR_OUT_OF_HOST_MEMORY;
     img->id = d->inst->transport.next_id++;
@@ -1603,6 +1657,38 @@ static void vkDestroyImageView_impl(VmiaDevice *d, VkHandle64 iv_h, const void *
     (void)d; (void)alloc;
     void *iv = h64_to_ptr(iv_h);
     if (iv) vk_free(iv);
+}
+
+static VkResult vkCreateBufferView_impl(VmiaDevice *d, const void *ci_raw, const void *alloc, VkHandle64 *out) {
+    (void)d; (void)alloc;
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    VmiaBufferView *bv = vk_alloc(sizeof(VmiaBufferView));
+    if (!bv) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    vk_memset(bv, 0, sizeof(*bv));
+    if (ci_raw) {
+        // VkBufferViewCreateInfo:
+        //   32-bit: sType(0), pNext(4), flags(8), [pad 12..15], buffer(16,8B), format(24,4B), [pad 28..31], offset(32,8B), range(40,8B)
+        //   64-bit: sType(0), pNext(8), flags(16), [pad 20..23], buffer(24,8B), format(32,4B), [pad 36..39], offset(40,8B), range(48,8B)
+        const unsigned char *ci = ci_raw;
+        size_t off_buf = sizeof(void *) == 4 ? 16 : 24;
+        VkHandle64 bh = 0;
+        vk_memcpy(&bh, ci + off_buf, 8);
+        vk_memcpy(&bv->format, ci + off_buf + 8, 4);
+        vk_memcpy(&bv->offset, ci + off_buf + 16, 8);
+        vk_memcpy(&bv->range, ci + off_buf + 24, 8);
+        bv->buf = h64_to_ptr(bh);
+        if (bv->buf && (bv->range == ~0ull || bv->range == 0)) {
+            bv->range = bv->buf->size > bv->offset ? (bv->buf->size - bv->offset) : 0;
+        }
+    }
+    *out = ptr_to_h64(bv);
+    return VK_SUCCESS;
+}
+
+static void vkDestroyBufferView_impl(VmiaDevice *d, VkHandle64 bv_h, const void *alloc) {
+    (void)d; (void)alloc;
+    void *bv = h64_to_ptr(bv_h);
+    if (bv) vk_free(bv);
 }
 
 static int is_depth_vk_format(uint32_t fmt) {
@@ -1861,6 +1947,16 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                     vk_memcpy(&desc.depth_bias_slope, rs_st + off_cm + 20, 4);
                 }
             }
+            // Parse pMultisampleState (32-bit offset 40, 64-bit offset 72)
+            size_t off_ms = sizeof(void *) == 4 ? 40 : 72;
+            const unsigned char *ms_st = NULL;
+            vk_memcpy(&ms_st, ci + off_ms, sizeof(ms_st));
+            if (ms_st) {
+                uint32_t samples = 1;
+                size_t off_samp = sizeof(void *) == 4 ? 12 : 20;
+                vk_memcpy(&samples, ms_st + off_samp, 4);
+                if (samples > 1u) desc.flags |= 8u; // bit3 = MSAA 4x
+            }
             // Parse pDepthStencilState (32-bit offset 44, 64-bit offset 80)
             size_t off_ds = sizeof(void *) == 4 ? 44 : 80;
             const unsigned char *ds_st = NULL;
@@ -2111,6 +2207,52 @@ static void vkCmdSetStencilReference_impl(VmiaCmdBuf *cb, uint32_t face, uint32_
     if (!op) return;
     op->kind = 10;
     op->gx = ref;
+}
+
+static void vkCmdBlitImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t src_layout, VkHandle64 dst_h, uint32_t dst_layout,
+                                uint32_t region_cnt, const void *regions_raw, uint32_t filter) {
+    (void)src_layout; (void)dst_layout;
+    VmiaImage *src = h64_to_ptr(src_h), *dst = h64_to_ptr(dst_h);
+    if (!cb || !src || !dst || region_cnt == 0 || !regions_raw) return;
+    // VkImageBlit (80B on both 32/64-bit): srcSubresource(0..15), srcOffsets[2](16..39), dstSubresource(40..55), dstOffsets[2](56..79)
+    const unsigned char *r = regions_raw;
+    for (uint32_t i = 0; i < region_cnt; ++i) {
+        VmiaRecordedOp *op = cb_push_op(cb);
+        if (!op) return;
+        op->kind = 11;
+        op->src_id = src->id;
+        op->dst_id = dst->id;
+        op->gx = filter;
+        const unsigned char *reg = r + i * 80u;
+        int32_t so[6], doff[6];
+        vk_memcpy(so, reg + 16, 24);
+        vk_memcpy(doff, reg + 56, 24);
+        op->blit_rect[0] = so[0]; op->blit_rect[1] = so[1];
+        op->blit_rect[2] = so[3]; op->blit_rect[3] = so[4];
+        op->blit_rect[4] = doff[0]; op->blit_rect[5] = doff[1];
+        op->blit_rect[6] = doff[3]; op->blit_rect[7] = doff[4];
+    }
+}
+
+static void vkCmdResolveImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, uint32_t src_layout, VkHandle64 dst_h, uint32_t dst_layout,
+                                   uint32_t region_cnt, const void *regions_raw) {
+    (void)src_layout; (void)dst_layout;
+    VmiaImage *src = h64_to_ptr(src_h), *dst = h64_to_ptr(dst_h);
+    if (!cb || !src || !dst) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 12;
+    op->src_id = src->id;
+    op->dst_id = dst->id;
+    op->gx = dst->width;
+    op->gy = dst->height;
+    if (region_cnt > 0 && regions_raw) {
+        // VkImageResolve (68B): extent at offset 56 (width, height, depth)
+        uint32_t ext[2] = {0, 0};
+        vk_memcpy(ext, (const unsigned char *)regions_raw + 56, 8);
+        if (ext[0]) op->gx = ext[0];
+        if (ext[1]) op->gy = ext[1];
+    }
 }
 
 static void vkCmdDraw_impl(VmiaCmdBuf *cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
