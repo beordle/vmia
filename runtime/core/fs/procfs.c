@@ -734,7 +734,9 @@ static int64_t next_socket(void *context, KernelLoopbackName *cursor, KernelLoop
 // process table (core/instance/process_table.h): ids, parents, groups, sessions, states, names, and the
 // program each published (KernelPidProgram). What lives only in a process's own memory (its
 // address space, environment, descriptors, working directory) is shown to that process alone;
-// another process gets EACCES, as Linux gives for a process that is not dumpable. Without a
+// another process gets EACCES, as Linux gives for a process that is not dumpable. Its descriptors
+// are the exception: a process ptrace's READ_FSCREDS lets look (Linux's proc_fd_access_allowed)
+// lists them and reads their links, asking the process itself (core/task/remote.h). Without a
 // table, the process sees its own task records.
 
 enum {
@@ -1624,14 +1626,25 @@ static int quota_entries(Instance *instance, KernelDirEntry **entries, size_t *c
     return 0;
 }
 
+// May the caller look at the descriptors of process `target`, not its own (ptrace's READ_FSCREDS),
+// judged by the record this /proc shows of it? 0, or -EACCES, as Linux's proc_fd_access_allowed.
+static int may_see_descriptors(const Target *target) {
+    if (!kernel_current) return -LINUX_EACCES;
+    KernelPtraceCredentials cred = kernel_ptrace_credentials(&target->view.task.cred);
+    return kernel_ptrace_may_attach(kernel_task_cred(kernel_current), &cred, (int)target->view.process.dumpable,
+                                    KERNEL_PTRACE_FSCREDS)
+               ? -LINUX_EACCES
+               : 0;
+}
+
 static int descriptor_entries(const KernelProcFs *fs, const Target *target, ProcessEntry kind,
                               KernelDirEntry **entries, size_t *count) {
     int32_t id = target->view.task.id;
     unsigned base = kind == DIR_FD ? INO_DESCRIPTORS : INO_FDINFO;
     uint8_t type = kind == DIR_FD ? KERNEL_DT_LNK : KERNEL_DT_REG;
     if (!target->own) {
-        if (kind != DIR_FD || !kernel_current) return -LINUX_EACCES;
-        int error = kernel_ptrace_may_access(kernel_current, target->view.process.id, KERNEL_PTRACE_FSCREDS);
+        if (kind != DIR_FD) return -LINUX_EACCES;
+        int error = may_see_descriptors(target);
         if (error) return error;
         enum { MAX_REMOTE_FDS = KERNEL_TRANSFER_BLOCK / sizeof(int32_t) };
         int32_t *fds = malloc(MAX_REMOTE_FDS * sizeof(*fds));
@@ -2380,8 +2393,7 @@ static int procfs_stat(void *instance, KernelFsNode dir, const char *relative, i
     }
     if (what == DIR_FD && slash) {
         if (!target.own) {
-            if (!kernel_current) return -LINUX_EACCES;
-            error = kernel_ptrace_may_access(kernel_current, target.view.process.id, KERNEL_PTRACE_FSCREDS);
+            error = may_see_descriptors(&target);
             if (error) return error;
             int fd = descriptor_number(slash + 1);
             char link[KERNEL_PATH_MAX];
@@ -2507,8 +2519,7 @@ static int64_t procfs_readlink(void *instance, KernelFsNode dir, const char *rel
     if (what != DIR_FD || !slash) return -LINUX_EINVAL;
     int fd = descriptor_number(slash + 1);
     if (!target.own) {
-        if (!kernel_current) return -LINUX_EACCES;
-        error = kernel_ptrace_may_access(kernel_current, target.view.process.id, KERNEL_PTRACE_FSCREDS);
+        error = may_see_descriptors(&target);
         if (error) return error;
         if (fd < 0) return -LINUX_ENOENT;
         int64_t r = kernel_remote_fd_link(kernel_current, target.view.process.id, fd, link, sizeof(link));
