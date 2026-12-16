@@ -13,6 +13,7 @@
 #include "core/task/task.h"
 #include "core/util/debug_options.h"
 
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1107,6 +1108,8 @@ static void remove_patch(X86ShadowSpace *engine, DirectPatch *p) {
 static void unpatch_block(X86ShadowSpace *engine, X86Block *b) {
     while (b->in_patches) {
         DirectPatch *p = b->in_patches;
+        // remove_patch takes p off the head of its target's list: the head's target is b.
+        assert(p->target == b && !p->t_prev);
         set_code32(engine, p->patch_site, p->orig_rel32);
         remove_patch(engine, p);
     }
@@ -1908,7 +1911,12 @@ static void drop_retired_locked(X86ShadowSpace *engine) {
     // Links into retired blocks were undone by forget_block above; links out of retired banks are forgotten.
     for (size_t i = 0; i < engine->bank_count; ++i) {
         if (!engine->bank_retired[i]) continue;
-        while (engine->bank_out_patches[i]) remove_patch(engine, engine->bank_out_patches[i]);
+        while (engine->bank_out_patches[i]) {
+            DirectPatch *p = engine->bank_out_patches[i];
+            // remove_patch takes p off the head of its site's bank list: that bank is i.
+            assert(p->site_bank == i && !p->s_prev);
+            remove_patch(engine, p);
+        }
     }
     empty_retired_cells_locked(engine);
 }
