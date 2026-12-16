@@ -23,8 +23,18 @@ function Install([string]$from, [string]$into, [switch]$DryRun, [string[]]$More 
     $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $installer, '-From', $from,
                    '-InstallDir', $into, '-NoPath') + $More
     if ($DryRun) { $arguments += '-DryRun' }
-    $output = & powershell.exe @arguments 2>&1 | Out-String
-    return @{ Status = $LASTEXITCODE; Output = $output }
+    # Its errors are output to check, not this script's: Windows PowerShell 5.1 under
+    # ErrorActionPreference Stop turns a native command's stderr, taken with 2>&1, into a
+    # terminating NativeCommandError, so the refusals this test expects would end it.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & powershell.exe @arguments 2>&1 | ForEach-Object { "$_" } | Out-String
+        $status = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    return @{ Status = $status; Output = $output }
 }
 
 try {
