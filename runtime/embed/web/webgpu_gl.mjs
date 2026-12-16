@@ -342,7 +342,8 @@ export class WebGPUGl {
     while (p + len < mem.length && mem[p + len] !== 0) ++len;
     return new TextDecoder().decode(mem.subarray(p, p + len));
   }
-  #str(ptr, len) { return new TextDecoder().decode(this.#bytes(ptr, len).slice()); }
+  #decoder = new TextDecoder();
+  #str(ptr, len) { return this.#decoder.decode(this.#bytes(ptr, len).slice()); }
 
   #currentTarget() {
     const fb = this.#framebuffers.get(this.#boundFb);
