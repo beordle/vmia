@@ -20,7 +20,7 @@ VMIA runs unmodified Linux ELF (and Wine PE via `binfmt_misc`) programs as ordin
   - **Native hosts**: `runtime/host/vulkan/host_vk_native.{h,c}` dynamically loads `libMoltenVK.dylib` / `libvulkan.so.1` / `vulkan-1.dll` (zero SDK headers) and wraps `HostGles` in `gles_cgl.c` / `gles_egl.c` / `gles_wgl.c`.
   - **Browser WebGPU**: `runtime/host/wasm/vk.{h,c}` + `runtime/embed/web/webgpu_vk.mjs` (built-in SPIR-V Compute → WGSL translator sharing `GPUDevice` with `WebGPUGl`).
   - **Auto-mounted zero-libc guest drivers**: `runtime/core/fs/gpu_driver.{h,c}` mounts `/usr/lib/vmia/{libEGL.so.1,libGLESv2.so.2,libvulkan_vmia.so}` and `/usr/share/vulkan/icd.d/vmia_icd.json` read-only in memory without touching the rootfs.
-  - **Wasm-MT GPU affinity**: `KernelSchedThread.pin_worker0` (`core/sched/sched.{h,c}` + `worker/wasm_x86_64.c`) migrates any thread executing GPU `ioctl`/`close` onto Worker 0 (which owns WebGPU/WebGL2) while pure CPU threads continue parallelizing across helper workers.
+  - **Wasm-MT GPU affinity**: `KernelSchedThread.pinned` (`kernel_sched_pin`, `core/sched/sched.{h,c}` + `worker/wasm_x86_64.c`) migrates any thread executing GPU `ioctl`/`close` onto Worker 0 (which owns WebGPU/WebGL2) while pure CPU threads continue parallelizing across helper workers; a native wasm guest thread is pinned to the worker that first ran it, whose instance holds its frames.
 
 ### B. Linux `binfmt_misc`
 - `runtime/core/fs/binfmt_misc.{h,c}` auto-mounts `/proc/sys/fs/binfmt_misc` and dispatches registered magic/extension rules directly in `execve(2)` (`core/task/sys_exec.c`).
