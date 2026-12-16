@@ -21,6 +21,7 @@
 
 enum {
     IR_JIT_BODY_OFFSET = 128,
+    IR_JIT_ENV_MAX_SPAN = 256,
     IR_JIT_TLB_BITS = 8,
     IR_JIT_TLB_SIZE = 1u << IR_JIT_TLB_BITS,       // 256 entries
     IR_JIT_CHAIN_BITS = 10,
@@ -28,6 +29,18 @@ enum {
     IR_JIT_RAS_BITS = 4,
     IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 16 entries
 };
+
+// Contiguous non-CoW RW superpage extent fast lane (`stk_ext` for stack, `rw_ext` for heap/data):
+// `(uint64_t)(addr - base) < limit256` guarantees `[addr, addr + 256)` is 100% readable & writable
+// in one contiguous host span `[base + delta, end + delta)` (even across 4 KiB page boundaries).
+typedef struct IrJitExtent {
+    uint64_t base;      // +0 : guest start VA (~0ULL when empty)
+    uint64_t limit256;  // +8 : span >= 256 ? (span - 256) : 0 (0 disables fast lane unconditionally)
+    uintptr_t delta;    // +16: host_base - (uintptr_t)guest_base
+    uint64_t end;       // +24: guest end VA (base + span)
+} IrJitExtent;
+
+_Static_assert(sizeof(IrJitExtent) == 32, "IrJitExtent must be 32 bytes");
 
 typedef struct IrJitTlbEntry {
     uint64_t rtag;     // guest_addr >> 12 (~0ULL = empty)
@@ -73,16 +86,20 @@ _Static_assert(sizeof(IrJitReloc) == 8, "IrJitReloc must be 8 bytes");
 // have READ (and WRITE + exclusive ownership if `write != 0`), else NULL.
 // Sets `*cow_split = 1` whenever making the page writable may have relocated CoW sibling pages.
 typedef void *(*IrJitPageHostFn)(void *ctx, uint64_t page_addr, int write, int *cow_split);
+typedef int (*IrJitExtentFn)(void *ctx, uint64_t addr, IrJitExtent *out, int *is_stack);
 
 typedef struct IrJitFastCtx {
-    uint64_t budget;                     // +0 : remaining chained block transitions allowed
-    void *page_ctx;                      // +8 : opaque argument to page_host
-    IrJitPageHostFn page_host;           // +16: optional 4 KiB page resolver
-    IrExit *exit;                        // +24: current IrExit pointer for 6-arg C slow-path helpers
-    uint64_t *values;                    // +32: current SSA scratch array for cold-fault recovery & V128
-    uint32_t cur_op_info;                // +40: (op_idx & 0xffffff) | (size_bytes << 24) for slow path
-    uint32_t ras_top;                    // +44: circular 16-entry Return Address Stack top index
-    IrJitTlbEntry tlb[IR_JIT_TLB_SIZE];  // +48
+    uint64_t budget;                     // +0  : remaining chained block transitions allowed
+    void *page_ctx;                      // +8  : opaque argument to page_host / extent_host
+    IrJitPageHostFn page_host;           // +16 : optional 4 KiB page resolver
+    IrJitExtentFn extent_host;           // +24 : optional contiguous RW superpage extent resolver
+    IrExit *exit;                        // +32 : current IrExit pointer for 6-arg C slow-path helpers
+    uint64_t *values;                    // +40 : current SSA scratch array for cold-fault recovery & V128
+    uint32_t cur_op_info;                // +48 : (op_idx & 0xffffff) | (size_bytes << 24) for slow path
+    uint32_t ras_top;                    // +52 : circular 16-entry Return Address Stack top index
+    IrJitExtent stk_ext;                 // +56 : contiguous RW thread stack superpage fast lane
+    IrJitExtent rw_ext;                  // +88 : contiguous RW primary heap/array superpage fast lane
+    IrJitTlbEntry tlb[IR_JIT_TLB_SIZE];  // +120: 256-entry 4 KiB page software TLB (<= 504 for A64 LDP!)
     IrJitChainEntry chain[IR_JIT_CHAIN_SIZE];
     IrJitRasEntry ras[IR_JIT_RAS_SIZE];
 } IrJitFastCtx;
@@ -92,7 +109,207 @@ static inline uint32_t ir_jit_chain_index(uint64_t pc) {
 }
 
 static inline void ir_jit_tlb_flush(IrJitFastCtx *fast) {
+    fast->stk_ext = (IrJitExtent){.base = ~UINT64_C(0), .limit256 = 0, .delta = 0, .end = 0};
+    fast->rw_ext = (IrJitExtent){.base = ~UINT64_C(0), .limit256 = 0, .delta = 0, .end = 0};
     memset(fast->tlb, 0xff, sizeof(fast->tlb));
+}
+
+static inline void ir_jit_tlb_try_fill_extent(const IrMemory *m, IrJitFastCtx *fast,
+                                              uint64_t addr, int want_stack) {
+    if (!fast || m->paged) return;
+    if (m->limit >= 4096u && addr < m->limit) {
+        IrJitExtent ext = {
+            .base = 0,
+            .limit256 = m->limit - IR_JIT_ENV_MAX_SPAN,
+            .delta = m->delta,
+            .end = m->limit,
+        };
+        fast->stk_ext = ext;
+        fast->rw_ext = ext;
+        return;
+    }
+    if (fast->extent_host) {
+        IrJitExtent ext = {0};
+        int is_stk = 0;
+        if (fast->extent_host(fast->page_ctx, addr, &ext, &is_stk) &&
+            ext.end > ext.base && (ext.end - ext.base) >= 4096u &&
+            ext.limit256 == (ext.end - ext.base) - IR_JIT_ENV_MAX_SPAN) {
+            if (want_stack) {
+                fast->stk_ext = ext;
+            } else if (is_stk) {
+                if (fast->stk_ext.limit256 == 0) fast->stk_ext = ext;
+                if (fast->rw_ext.limit256 == 0) fast->rw_ext = ext;
+            } else {
+                fast->rw_ext = ext;
+            }
+        }
+    }
+}
+
+// ---- Intra-block Base+Displacement TLB Envelope CSE & Stack Fast-Lane Analysis --------------
+
+typedef enum {
+    IR_JIT_ENV_STANDALONE = 0,
+    IR_JIT_ENV_LEADER = 1,
+    IR_JIT_ENV_FOLLOWER = 2,
+} IrJitMemEnvRole;
+
+typedef struct IrJitMemEnv {
+    uint8_t role;       // IrJitMemEnvRole
+    uint8_t is_stack;   // 1 -> route superpage probe to `stk_ext`, 0 -> `rw_ext`
+    uint8_t env_write;  // LEADER: 1 if any op in the envelope is an IR_STORE (requires wtag on 4K TLB)
+    uint16_t span;      // LEADER: total byte span [env_start, env_start + span), 1..IR_JIT_ENV_MAX_SPAN
+    uint16_t off;       // byte offset within envelope: addr_k == env_start + off (mod 2^64), 0..255
+} IrJitMemEnv;
+
+static inline void ir_jit_decompose_addr(const IrBlock *b, IrValue addr_val,
+                                         IrValue *out_root, int64_t *out_disp) {
+    IrValue cur = addr_val;
+    uint64_t acc = 0;
+    for (unsigned hop = 0; hop < 16u && cur < b->nops; ++hop) {
+        const IrOp *op = &b->ops[cur];
+        if ((IrType)op->ty != IR_I64) break;
+        if (op->op == IR_ADD) {
+            if (op->b < b->nops && b->ops[op->b].op == IR_CONST) {
+                acc += b->ops[op->b].imm;
+                cur = op->a;
+                continue;
+            }
+            if (op->a < b->nops && b->ops[op->a].op == IR_CONST) {
+                acc += b->ops[op->a].imm;
+                cur = op->b;
+                continue;
+            }
+        } else if (op->op == IR_SUB) {
+            if (op->b < b->nops && b->ops[op->b].op == IR_CONST) {
+                acc -= b->ops[op->b].imm;
+                cur = op->a;
+                continue;
+            }
+        }
+        break;
+    }
+    int64_t disp = (int64_t)acc;
+    if (disp < -(1 << 20) || disp > (1 << 20)) {
+        *out_root = addr_val;
+        *out_disp = 0;
+        return;
+    }
+    *out_root = cur;
+    *out_disp = disp;
+}
+
+static inline int ir_jit_root_is_stack(const IrBlock *b, const IrOp *op, IrValue root_base) {
+    if (op->aux & IR_MEM_STACK) return 1;
+    if (b->guest && b->guest->stack_offset_count > 0 && root_base < b->nops) {
+        const IrOp *rop = &b->ops[root_base];
+        if (rop->op == IR_GET) {
+            for (unsigned k = 0; k < b->guest->stack_offset_count && k < 2u; ++k) {
+                if (rop->imm == b->guest->stack_offsets[k]) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int ir_jit_op_is_stack(const IrBlock *b, uint32_t op_idx) {
+    if (!b || op_idx >= b->nops) return 0;
+    const IrOp *op = &b->ops[op_idx];
+    IrValue root = op->a;
+    int64_t disp = 0;
+    ir_jit_decompose_addr(b, op->a, &root, &disp);
+    return ir_jit_root_is_stack(b, op, root);
+}
+
+static inline void ir_jit_commit_env_group(IrJitMemEnv *env, const uint32_t *members,
+                                           const int64_t *disps, unsigned count,
+                                           int64_t min_d, int64_t max_end,
+                                           uint8_t is_stack, uint8_t env_write) {
+    if (count < 2u) return;
+    uint16_t span = (uint16_t)(max_end - min_d);
+    uint32_t leader = members[0];
+    env[leader].role = IR_JIT_ENV_LEADER;
+    env[leader].is_stack = is_stack;
+    env[leader].env_write = env_write;
+    env[leader].span = span;
+    env[leader].off = (uint16_t)(disps[0] - min_d);
+    for (unsigned k = 1u; k < count; ++k) {
+        uint32_t idx = members[k];
+        env[idx].role = IR_JIT_ENV_FOLLOWER;
+        env[idx].is_stack = is_stack;
+        env[idx].env_write = env_write;
+        env[idx].span = span;
+        env[idx].off = (uint16_t)(disps[k] - min_d);
+    }
+}
+
+static inline void ir_jit_analyze_mem_envelopes(const IrBlock *b, int with_fast,
+                                                int (*uses_val_helper)(const IrOp *op, int with_fast),
+                                                IrJitMemEnv *env) {
+    if (!b || !env || b->nops == 0) return;
+    memset(env, 0, (size_t)b->nops * sizeof(*env));
+    if (!with_fast) return;
+
+    enum { MAX_GROUP_MEMBERS = 64 };
+    uint32_t members[MAX_GROUP_MEMBERS];
+    int64_t disps[MAX_GROUP_MEMBERS];
+    unsigned count = 0;
+    IrValue cur_root = IR_NONE;
+    int64_t min_d = 0, max_end = 0;
+    uint8_t grp_stack = 0, grp_write = 0;
+
+    for (uint32_t i = 0; i < b->nops; ++i) {
+        const IrOp *op = &b->ops[i];
+        if (op->flags & IR_OP_COLD) continue;
+
+        if ((op->op == IR_LOAD || op->op == IR_STORE) && !(op->aux & IR_MEM_ALIGNED)) {
+            int is_store = (op->op == IR_STORE);
+            IrType mty = is_store ? (IrType)op->sty : (IrType)op->ty;
+            int64_t bytes = (int64_t)ir_type_bytes(mty);
+            IrValue root = op->a;
+            int64_t disp = 0;
+            ir_jit_decompose_addr(b, op->a, &root, &disp);
+            uint8_t is_stk = (uint8_t)ir_jit_root_is_stack(b, op, root);
+            env[i].is_stack = is_stk;
+
+            if (count > 0 && root == cur_root && count < MAX_GROUP_MEMBERS) {
+                int64_t nmin = disp < min_d ? disp : min_d;
+                int64_t nmax = (disp + bytes) > max_end ? (disp + bytes) : max_end;
+                if (nmax - nmin <= IR_JIT_ENV_MAX_SPAN) {
+                    members[count] = i;
+                    disps[count] = disp;
+                    ++count;
+                    min_d = nmin;
+                    max_end = nmax;
+                    if (is_stk) grp_stack = 1;
+                    if (is_store) grp_write = 1;
+                    continue;
+                }
+            }
+
+            ir_jit_commit_env_group(env, members, disps, count, min_d, max_end, grp_stack, grp_write);
+            cur_root = root;
+            members[0] = i;
+            disps[0] = disp;
+            count = 1u;
+            min_d = disp;
+            max_end = disp + bytes;
+            grp_stack = is_stk;
+            grp_write = (uint8_t)is_store;
+            continue;
+        }
+
+        // Break any active envelope on ops that may invoke a C helper, touch memory outside the
+        // envelope, or side-exit the block before subsequent followers run.
+        if (op->op == IR_LOAD || op->op == IR_STORE ||
+            op->op == IR_CALL || op->op == IR_CALL_IF || op->op == IR_EXIT_IF ||
+            (uses_val_helper && uses_val_helper(op, with_fast))) {
+            ir_jit_commit_env_group(env, members, disps, count, min_d, max_end, grp_stack, grp_write);
+            count = 0;
+            cur_root = IR_NONE;
+        }
+    }
+    ir_jit_commit_env_group(env, members, disps, count, min_d, max_end, grp_stack, grp_write);
 }
 
 static inline void ir_jit_chain_flush(IrJitFastCtx *fast) {
@@ -148,9 +365,10 @@ static inline void *ir_jit_direct_ptr(const IrMemory *m, IrJitFastCtx *fast,
     return NULL;
 }
 
-// Slow-path scalar load (1/2/4/8 bytes) with automatic 4 KiB TLB fill.
+// Slow-path scalar load (1/2/4/8 bytes) with automatic 4 KiB TLB & superpage extent fill.
 static inline uint64_t ir_jit_tlb_load_slow(const IrMemory *m, IrJitFastCtx *fast,
-                                            uint64_t addr, uint32_t size, int *out_fault) {
+                                            uint64_t addr, uint32_t size, int want_stack,
+                                            int *out_fault) {
     *out_fault = 0;
     if (fast && ((addr & 0xfffu) <= 4096u - size)) {
         uint64_t page_addr = addr & ~UINT64_C(0xfff);
@@ -169,6 +387,7 @@ static inline uint64_t ir_jit_tlb_load_slow(const IrMemory *m, IrJitFastCtx *fas
             IrJitTlbEntry *e = &fast->tlb[tag & (IR_JIT_TLB_SIZE - 1u)];
             e->rtag = tag;
             e->rdelta = delta;
+            ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
             uint64_t val = 0;
             memcpy(&val, (const uint8_t *)hpage + (addr & 0xfffu), size);
             return val;
@@ -183,6 +402,7 @@ static inline uint64_t ir_jit_tlb_load_slow(const IrMemory *m, IrJitFastCtx *fas
             return val;
         }
     } else if (m->limit && size <= m->limit && addr <= m->limit - size) {
+        ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
         memcpy(&val, (const void *)(m->delta + (uintptr_t)addr), size);
         return val;
     }
@@ -191,12 +411,14 @@ static inline uint64_t ir_jit_tlb_load_slow(const IrMemory *m, IrJitFastCtx *fas
         *out_fault = fault;
         return 0;
     }
+    ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
     return val;
 }
 
-// Slow-path scalar store (1/2/4/8 bytes) with CoW-safe 4 KiB TLB invalidation & fill.
+// Slow-path scalar store (1/2/4/8 bytes) with CoW-safe 4 KiB TLB invalidation & superpage fill.
 static inline int ir_jit_tlb_store_slow(const IrMemory *m, IrJitFastCtx *fast,
-                                        uint64_t addr, uint64_t val, uint32_t size) {
+                                        uint64_t addr, uint64_t val, uint32_t size,
+                                        int want_stack) {
     if (fast && ((addr & 0xfffu) <= 4096u - size)) {
         uint64_t page_addr = addr & ~UINT64_C(0xfff);
         void *hpage = NULL;
@@ -220,6 +442,7 @@ static inline int ir_jit_tlb_store_slow(const IrMemory *m, IrJitFastCtx *fast,
             e->rdelta = delta;
             e->wtag = tag;
             e->wdelta = delta;
+            ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
             memcpy((uint8_t *)hpage + (addr & 0xfffu), &val, size);
             return 0;
         }
@@ -234,16 +457,20 @@ static inline int ir_jit_tlb_store_slow(const IrMemory *m, IrJitFastCtx *fast,
             return 0;
         }
     } else if (m->limit && size <= m->limit && addr <= m->limit - size) {
+        ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
         memcpy((void *)(m->delta + (uintptr_t)addr), &val, size);
         return 0;
     }
     if (fast) ir_jit_tlb_flush(fast);
-    return m->write(m->ctx, addr, &val, size);
+    int werr = m->write(m->ctx, addr, &val, size);
+    if (werr == 0) ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
+    return werr;
 }
 
-// Slow-path 128-bit load with automatic 4 KiB TLB fill.
+// Slow-path 128-bit load with automatic 4 KiB TLB & superpage extent fill.
 static inline IrV128 ir_jit_tlb_load_v128_slow(const IrMemory *m, IrJitFastCtx *fast,
-                                               uint64_t addr, unsigned aux, int *out_fault) {
+                                               uint64_t addr, unsigned aux, int want_stack,
+                                               int *out_fault) {
     *out_fault = 0;
     if ((aux & IR_MEM_ALIGNED) && (addr & 15u) != 0) {
         *out_fault = IR_FAULT_GENERAL;
@@ -267,6 +494,7 @@ static inline IrV128 ir_jit_tlb_load_v128_slow(const IrMemory *m, IrJitFastCtx *
             IrJitTlbEntry *e = &fast->tlb[tag & (IR_JIT_TLB_SIZE - 1u)];
             e->rtag = tag;
             e->rdelta = delta;
+            ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
             memcpy(buf, (const uint8_t *)hpage + (addr & 0xfffu), 16u);
             return ir_v128_from(buf);
         }
@@ -278,6 +506,7 @@ static inline IrV128 ir_jit_tlb_load_v128_slow(const IrMemory *m, IrJitFastCtx *
             return ir_v128_from(buf);
         }
     } else if (m->limit && 16u <= m->limit && addr <= m->limit - 16u) {
+        ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
         memcpy(buf, (const void *)(m->delta + (uintptr_t)addr), 16u);
         return ir_v128_from(buf);
     }
@@ -286,12 +515,14 @@ static inline IrV128 ir_jit_tlb_load_v128_slow(const IrMemory *m, IrJitFastCtx *
         *out_fault = fault;
         return (IrV128){0, 0};
     }
+    ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
     return ir_v128_from(buf);
 }
 
-// Slow-path 128-bit store with CoW-safe 4 KiB TLB invalidation & fill.
+// Slow-path 128-bit store with CoW-safe 4 KiB TLB invalidation & superpage extent fill.
 static inline int ir_jit_tlb_store_v128_slow(const IrMemory *m, IrJitFastCtx *fast,
-                                             uint64_t addr, IrV128 val, unsigned aux) {
+                                             uint64_t addr, IrV128 val, unsigned aux,
+                                             int want_stack) {
     if ((aux & IR_MEM_ALIGNED) && (addr & 15u) != 0) return IR_FAULT_GENERAL;
     unsigned char buf[16];
     ir_v128_bytes(val, buf);
@@ -317,6 +548,7 @@ static inline int ir_jit_tlb_store_v128_slow(const IrMemory *m, IrJitFastCtx *fa
             e->rdelta = delta;
             e->wtag = tag;
             e->wdelta = delta;
+            ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
             memcpy((uint8_t *)hpage + (addr & 0xfffu), buf, 16u);
             return 0;
         }
@@ -330,11 +562,14 @@ static inline int ir_jit_tlb_store_v128_slow(const IrMemory *m, IrJitFastCtx *fa
             return 0;
         }
     } else if (m->limit && 16u <= m->limit && addr <= m->limit - 16u) {
+        ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
         memcpy((void *)(m->delta + (uintptr_t)addr), buf, 16u);
         return 0;
     }
     if (fast) ir_jit_tlb_flush(fast);
-    return m->write(m->ctx, addr, buf, 16u);
+    int werr = m->write(m->ctx, addr, buf, 16u);
+    if (werr == 0) ir_jit_tlb_try_fill_extent(m, fast, addr, want_stack);
+    return werr;
 }
 
 // ---- Information-theoretic IR_OP_COLD cold-fault / trap state recovery ----------------------

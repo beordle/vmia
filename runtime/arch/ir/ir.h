@@ -261,6 +261,9 @@ typedef struct IrGuest {
     // Optional 16-byte-aligned hot V128 offsets kept in host vector registers across chained JIT blocks.
     uint16_t vpinned_offsets[8];
     uint8_t vpinned_count;
+    // Optional guest stack/frame pointer offsets (e.g. RSP/RBP or SP/X29) routed to the stack superpage lane.
+    uint16_t stack_offsets[2];
+    uint8_t stack_offset_count;
 } IrGuest;
 
 enum { IR_BLOCK_RANGES = 8 };

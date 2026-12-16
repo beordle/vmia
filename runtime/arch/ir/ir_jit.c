@@ -105,6 +105,12 @@ void ir_jit_enable_fast(IrJit *jit, void *page_ctx, IrJitPageHostFn page_host) {
     ir_jit_chain_flush(&jit->fast);
 }
 
+void ir_jit_set_extent_host(IrJit *jit, IrJitExtentFn extent_host) {
+    if (!jit) return;
+    jit->fast.extent_host = extent_host;
+    ir_jit_tlb_flush(&jit->fast);
+}
+
 void ir_jit_attach_share(IrJit *jit, IrJitShare *share, IrJitShareKeyFn key_fn, void *key_ctx) {
     if (!jit) return;
     jit->share = share;
