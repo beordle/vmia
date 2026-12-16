@@ -431,7 +431,9 @@ export class WebGPUVk {
   #bindGroupCache = new Map(); // cacheKey -> GPUBindGroup
   #blitPipelines = new Map();  // format -> GPURenderPipeline
   #blitSamplers = null;        // { nearest, linear }
-  #blitUbo = null;             // 16B GPUBuffer for UV rect
+  #blitUbo = null;
+  #fanIb = null;
+  #fanIbMaxVerts = 0;             // 16B GPUBuffer for UV rect
 
   constructor(device, adapterInfo = null) {
     this.#device = device;
@@ -611,7 +613,15 @@ export class WebGPUVk {
 
   createShaderWGSL(id, wgslCode, entryPoints = [], bindings = []) {
     const module = this.#device.createShaderModule({code: wgslCode});
-    this.#shaders.set(id, {module, wgsl: wgslCode, entryPoints, bindings});
+    // WebGPU layout:'auto' omits bindings never referenced in the shader body (e.g. the unused
+    // companion sampler split from sampler2DMS or texelFetch-only sampler2D).
+    const activeBindings = bindings.filter(b => {
+      const m = wgslCode.match(new RegExp(`(?:@group\\(${b.group}\\)\\s+@binding\\(${b.binding}\\)|@binding\\(${b.binding}\\)\\s+@group\\(${b.group}\\))\\s+var(?:<[^>]+>)?\\s+(\\w+)`));
+      if (!m) return true;
+      const refs = wgslCode.match(new RegExp(`\\b${m[1]}\\b`, 'g'));
+      return refs && refs.length > 1;
+    });
+    this.#shaders.set(id, {module, wgsl: wgslCode, entryPoints, bindings: activeBindings});
     return 0;
   }
 
@@ -643,7 +653,7 @@ export class WebGPUVk {
     const isDepth = format.startsWith('depth');
     const sampleCount = ((usageBits >>> 28) & 0xf) > 1 ? 4 : 1;
     const usage = sampleCount > 1
-      ? GPUTextureUsage.RENDER_ATTACHMENT
+      ? (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING)
       : isDepth
         ? (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING)
         : (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
@@ -818,7 +828,7 @@ export class WebGPUVk {
         usedBindings.set(`${m[1]}:${m[2]}`, kind);
       }
     }
-    this.#pipelines.set(id, {id, pipeline, kind: 'graphics', usedBindings});
+    this.#pipelines.set(id, {id, pipeline, kind: 'graphics', usedBindings, isTriangleFan: (desc.topology ?? 3) === 5});
     return 0;
   }
 
@@ -1061,7 +1071,10 @@ export class WebGPUVk {
         const k = used?.get(`${g}:${slot}`);
         if (img && (!used || used.size === 0 || k === 'texture')) addEntry(g, slot, img.view, `I${imgId}`);
         if (samp && (!used || used.size === 0 || k === 'sampler')) addEntry(g, slot, samp, `S${sampId}`);
-        if (samp && used && used.get(`${g}:${slot + 1}`) === 'sampler') addEntry(g, slot + 1, samp, `S${sampId}`);
+        if (samp && (!img || img.sampleCount === 1) && used) {
+          if (used.get(`${g}:${slot + 256}`) === 'sampler') addEntry(g, slot + 256, samp, `S${sampId}`);
+          else if (used.get(`${g}:${slot + 1}`) === 'sampler') addEntry(g, slot + 1, samp, `S${sampId}`);
+        }
         continue;
       }
       if (used && used.size > 0 && !used.has(`${g}:${slot}`)) continue;
@@ -1099,6 +1112,26 @@ export class WebGPUVk {
     }
   }
 
+  #getTriangleFanIndexBuffer(vertexCount) {
+    if (!this.#fanIb || this.#fanIbMaxVerts < vertexCount) {
+      if (this.#fanIb) this.#fanIb.destroy();
+      const cap = Math.max(vertexCount, 64);
+      const idx = new Uint32Array((cap - 2) * 3);
+      for (let i = 0; i < cap - 2; ++i) {
+        idx[i * 3 + 0] = 0;
+        idx[i * 3 + 1] = i + 1;
+        idx[i * 3 + 2] = i + 2;
+      }
+      this.#fanIb = this.#device.createBuffer({
+        size: idx.byteLength,
+        usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+      });
+      this.#device.queue.writeBuffer(this.#fanIb, 0, idx);
+      this.#fanIbMaxVerts = cap;
+    }
+    return this.#fanIb;
+  }
+
   draw(pipeId, vertexCount, instanceCount = 1, firstVertex = 0, firstInstance = 0, vertexBufIds = [], bindings = []) {
     const p = this.#pipelines.get(pipeId);
     if (!p || !this.#activePass) return -22;
@@ -1110,6 +1143,12 @@ export class WebGPUVk {
       const off = typeof vb === 'object' && vb !== null ? (vb.offset || 0) : 0;
       const b = this.#buffers.get(id);
       if (b) this.#activePass.setVertexBuffer(i, b.gpu, off);
+    }
+    if (p.isTriangleFan && vertexCount >= 3) {
+      const fanIb = this.#getTriangleFanIndexBuffer(vertexCount);
+      this.#activePass.setIndexBuffer(fanIb, 'uint32');
+      this.#activePass.drawIndexed((vertexCount - 2) * 3, instanceCount, 0, firstVertex, firstInstance);
+      return 0;
     }
     this.#activePass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
     return 0;
