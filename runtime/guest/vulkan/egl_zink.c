@@ -430,8 +430,8 @@ EGL_EXPORT EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config, EGLCont
     } else {
         attribs.profile = (profile_mask & EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT)
             ? API_OPENGL_COMPAT : API_OPENGL_CORE;
-        attribs.major = major > 3 ? 3 : major;
-        attribs.minor = (attribs.major == 3 && minor > 1) ? 0 : minor;
+        attribs.major = major;
+        attribs.minor = minor;
     }
     attribs.visual.buffer_mask = ST_ATTACHMENT_FRONT_LEFT_MASK | ST_ATTACHMENT_DEPTH_STENCIL_MASK;
     attribs.visual.color_format = PIPE_FORMAT_R8G8B8A8_UNORM;

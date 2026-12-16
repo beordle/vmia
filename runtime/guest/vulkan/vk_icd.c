@@ -1347,6 +1347,7 @@ static VkResult vkEnumerateDeviceExtensionProperties_impl(VmiaPhysDev *pd, const
         "VK_EXT_conditional_rendering",
         "VK_EXT_vertex_attribute_divisor",
         "VK_EXT_provoking_vertex",
+        "VK_EXT_depth_clip_enable",
     };
     uint32_t n = (uint32_t)(sizeof(exts) / sizeof(exts[0]));
     if (!pCount) return VK_SUCCESS;
@@ -1457,9 +1458,11 @@ static void vkGetPhysicalDeviceFeatures2_impl(VmiaPhysDev *pd, void *out) {
             vk_memcpy(pn + hdr + 4, &one, 4);
         } else if (st == 1000081001u) { // VkPhysicalDeviceConditionalRenderingFeaturesEXT
             vk_memcpy(pn + hdr + 0, &one, 4);
-        } else if (st == 1000190001u) { // VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT
+        } else if (st == 1000190002u) { // VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT
             vk_memcpy(pn + hdr + 0, &one, 4);
             vk_memcpy(pn + hdr + 4, &one, 4);
+        } else if (st == 1000102000u) { // VkPhysicalDeviceDepthClipEnableFeaturesEXT
+            vk_memcpy(pn + hdr + 0, &one, 4);
         } else if (st == 1000221000u) { // VkPhysicalDeviceScalarBlockLayoutFeatures
             vk_memcpy(pn + hdr + 0, &one, 4);
         } else if (st == 1000254000u) { // VkPhysicalDeviceProvokingVertexFeaturesEXT
