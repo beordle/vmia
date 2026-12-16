@@ -8864,7 +8864,8 @@ static int darwin_service_reply(KernelTask *task, const DarwinHost *darwin,
     if (guest_memory_prefix(memory, (GuestAddress){address}, full, GUEST_WRITE) != full)
         return MACH_RECEIVE_INVALID_DATA;
 
-    unsigned char *output = malloc(full);
+    unsigned char stack_output[4096];
+    unsigned char *output = full <= sizeof(stack_output) ? stack_output : malloc(full);
     if (!output) return DARWIN_KERN_NO_SPACE;
     memcpy(output, native, full);
     struct { uint32_t name, right; } imported[17];
@@ -8875,7 +8876,7 @@ static int darwin_service_reply(KernelTask *task, const DarwinHost *darwin,
     if (header.remote_port) {
         DarwinPort *rport = darwin_import_service(&task->process->darwin, darwin, service_flags, header.remote_port);
         if (!rport) {
-            free(output);
+            if (output != stack_output) free(output);
             return DARWIN_KERN_NO_SPACE;
         }
         if (rdisp == MACH_MOVE_SEND_ONCE) {
@@ -9029,7 +9030,7 @@ static int darwin_service_reply(KernelTask *task, const DarwinHost *darwin,
             darwin_port_mod_refs(&task->process->darwin, darwin, drop);
         }
     }
-    free(output);
+    if (output != stack_output) free(output);
     return result;
 }
 
@@ -9283,13 +9284,16 @@ static int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
     unsigned char stack_native[4096 + 128];
     unsigned char *heap_native = NULL;
     unsigned char *native;
-    if (!want_reply && sent <= 4096) {
+    uint32_t recv_cap;
+    if (sent <= 4096 && (!want_reply || capacity <= 4096)) {
         native = stack_native;
+        recv_cap = (uint32_t)sizeof(stack_native);
         memset(native + sent, 0, 128);
     } else {
         heap_native = malloc(MACH_MESSAGE_MAX + 128);
         if (!heap_native) return DARWIN_KERN_NO_SPACE;
         native = heap_native;
+        recv_cap = MACH_MESSAGE_MAX + 128;
         size_t zlen = sent + 128 <= MACH_MESSAGE_MAX + 128 ? 128 : (MACH_MESSAGE_MAX + 128 - sent);
         memset(native + sent, 0, zlen);
     }
@@ -9369,7 +9373,7 @@ static int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
         uint32_t reply_name = reply && !split ? reply->name : 0;
         kernel_darwin_wait_unlock(task, darwin);
         result = darwin->service_exchange(endpoint, service_flags, native, sent,
-                                          reply_name ? MACH_MESSAGE_MAX + 128 : 0, options);
+                                          reply_name ? recv_cap : 0, options);
         kernel_darwin_wait_lock(task, darwin);
         if (send_once && (!result || ((uint32_t)result & 0xffffc000u) == 0x10004000u)) {
             DarwinPort *sp = darwin_port(&task->process->darwin, server_name);
