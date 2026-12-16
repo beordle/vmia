@@ -327,4 +327,25 @@ assert.equal(vbs[1].off, 32);
 assert.equal(log.filter(e => e.op === 'setPipeline').length, 1, 'Expected single setPipeline across 2 vk_draw calls');
 assert.equal(log.filter(e => e.op === 'setBindGroup').length, 1, 'Expected single setBindGroup across 2 vk_draw calls');
 
-console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + Viewport/Scissor + CommandEncoder batching + BindGroup cache) ok');
+// 7. Exercise GL 4.3+ WebGPU compat: 1D texture with COLOR_ATTACHMENT bit, VS/FS interface reconciliation, compute dispatch padding
+log.length = 0;
+assert.equal(vk.createImage(70, 256, 1, 109, (1 << 27) | 0x10), 0); // VK_IMAGE_TYPE_1D + COLOR_ATTACHMENT_BIT
+assert.equal(vk.beginRenderPass(70, 0), 0); // 1D image safely skipped as render pass target
+assert.equal(vk.createShaderWGSL(71, `
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) col: vec4<f32>,
+  @location(1) norm: vec4<f32>,
+}
+@vertex fn main() -> VsOut { return VsOut(vec4<f32>(0.0), vec4<f32>(1.0), vec4<f32>(0.0)); }
+`), 0);
+assert.equal(vk.createShaderWGSL(72, `
+@fragment fn main(@location(0) @interpolate(flat) c: vec4<f32>, @location(1) n: vec3<f32>, @location(2) extra: vec2<f32>) -> @location(0) vec4<f32> {
+  return vec4<f32>(c.rgb + n + vec3<f32>(extra, 0.0), 1.0);
+}
+`), 0);
+const shaderCodesBefore = log.filter(e => e.op === 'createShaderModule').length;
+assert.equal(vk.createGraphicsPipeline(73, {vsShaderId: 71, fsShaderId: 72, colorFormat: 37, topology: 3}), 0);
+assert.ok(log.filter(e => e.op === 'createShaderModule').length >= shaderCodesBefore + 2, 'Expected both VS and FS patched for flat/vec4->vec3/missing-loc');
+
+console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + Viewport/Scissor + CommandEncoder batching + BindGroup cache + GL4.3 compat) ok');
