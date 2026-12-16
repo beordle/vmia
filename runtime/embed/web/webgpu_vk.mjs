@@ -1071,7 +1071,10 @@ export class WebGPUVk {
         const k = used?.get(`${g}:${slot}`);
         if (img && (!used || used.size === 0 || k === 'texture')) addEntry(g, slot, img.view, `I${imgId}`);
         if (samp && (!used || used.size === 0 || k === 'sampler')) addEntry(g, slot, samp, `S${sampId}`);
-        if (samp && (!img || img.sampleCount === 1) && used && used.get(`${g}:${slot + 1}`) === 'sampler') addEntry(g, slot + 1, samp, `S${sampId}`);
+        if (samp && (!img || img.sampleCount === 1) && used) {
+          if (used.get(`${g}:${slot + 256}`) === 'sampler') addEntry(g, slot + 256, samp, `S${sampId}`);
+          else if (used.get(`${g}:${slot + 1}`) === 'sampler') addEntry(g, slot + 1, samp, `S${sampId}`);
+        }
         continue;
       }
       if (used && used.size > 0 && !used.has(`${g}:${slot}`)) continue;

@@ -1009,7 +1009,7 @@ fn split_combined_image_samplers(spv_bytes: &[u8]) -> Option<Vec<u8>> {
             let set = var_set.get(&inst[1]).copied().unwrap_or(0);
             let bind = inst[3];
             out.extend_from_slice(&[(4 << 16) | 71, samp_var, 34, set]);
-            out.extend_from_slice(&[(4 << 16) | 71, samp_var, 33, bind + 1]);
+            out.extend_from_slice(&[(4 << 16) | 71, samp_var, 33, bind + 256]);
         } else if op == 27 && len >= 3 {
             out.extend_from_slice(inst);
             if !emitted_samp_ty {
