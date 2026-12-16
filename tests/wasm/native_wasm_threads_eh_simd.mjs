@@ -248,6 +248,58 @@ void _start(void) {
 }
 `;
 
+// Test 7: Zero-syscall pure volatile spinlock (`while (!ready) {}`) + long pure-compute preemption
+const MT_ZERO_SYSCALL_SPIN_C = COMMON_HEADER + `
+static volatile uint32_t spin_ready = 0;
+static volatile uint32_t worker_ran = 0;
+static volatile uint32_t ctid1 = 0, ctid2 = 0;
+
+__attribute__((noinline))
+static void pure_spin_wait(volatile uint32_t *flag) {
+  /* ZERO syscalls inside this loop! Only loop-fuel preemption can yield it. */
+  while (*flag == 0) {
+    __asm__ volatile("" ::: "memory");
+  }
+}
+
+__attribute__((noinline))
+static uint64_t long_compute_loop(uint64_t n) {
+  uint64_t acc = 1;
+  for (uint64_t i = 0; i < n; ++i) {
+    acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
+  }
+  return acc;
+}
+
+static int waker_fn(void *arg) {
+  (void)arg;
+  sleep_ms(30);
+  spin_ready = 1;
+  return 0;
+}
+
+static int compute_fn(void *arg) {
+  (void)arg;
+  volatile uint64_t r = long_compute_loop(25000000ULL);
+  (void)r;
+  worker_ran = 1;
+  return 0;
+}
+
+void _start(void) {
+  if (spawn_thread(waker_fn, 0, &ctid1) <= 0) vmia_syscall(NR_EXIT_GROUP, 1, 0, 0, 0, 0, 0);
+  pure_spin_wait(&spin_ready);
+  join_ctid(&ctid1);
+
+  /* Now spawn a heavy pure-compute thread and verify main thread can concurrently wake & join it. */
+  if (spawn_thread(compute_fn, 0, &ctid2) <= 0) vmia_syscall(NR_EXIT_GROUP, 2, 0, 0, 0, 0, 0);
+  pure_spin_wait(&worker_ran);
+  join_ctid(&ctid2);
+  wstr("zero_syscall_spin_ok\\n");
+  vmia_syscall(NR_EXIT_GROUP, 0, 0, 0, 0, 0, 0);
+}
+`;
+
 function compileWasm(name, src, extraFlags = []) {
   const cPath = join(tmpDir, `${name}.c`);
   const outPath = join(rootDir, 'bin', `${name}.wasm`);
@@ -441,6 +493,7 @@ function buildEhModule(mode) {
 compileWasm('mt_o1_wake', MT_O1_C);
 compileWasm('mt_set_tid', MT_SET_TID_C);
 compileWasm('mt_spin_preempt', MT_SPIN_PREEMPT_C);
+compileWasm('mt_zero_syscall_spin', MT_ZERO_SYSCALL_SPIN_C);
 compileWasm('simd128_async', SIMD_ASYNC_C, ['-msimd128']);
 
 const supportsTryTable = WebAssembly.validate(buildEhModule('try_table'));
@@ -517,4 +570,11 @@ if (supportsTryTable) {
   assert.equal(r.status, 0, `eh_catch_tag failed: status=${r.status} out=${r.stdout} err=${r.stderr}`);
 }
 
-console.log('wasm: native wasm32 threads + O(1) waitqueue + set_tid_address + spin preemption + SIMD128 + EH (try_table & catch <tag>) ok');
+// 7. Zero-syscall pure volatile spinlock + heavy pure-compute preemption via loop-header fuel
+{
+  const r = await runGuest('/bin/mt_zero_syscall_spin.wasm');
+  assert.equal(r.status, 0, `mt_zero_syscall_spin failed: status=${r.status} out=${r.stdout} err=${r.stderr}`);
+  assert.match(r.stdout, /zero_syscall_spin_ok/);
+}
+
+console.log('wasm: native wasm32 threads + O(1) waitqueue + set_tid_address + spin/fuel preemption + SIMD128 + EH (try_table & catch <tag>) ok');

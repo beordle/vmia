@@ -1165,6 +1165,18 @@ export class Vmia {
 
     const nrPriv = Number(bNr);
     const cur = entry.threads.get(entry.curTid) || entry.mainThread;
+    // VMIA native wasm32 loop-fuel preemption hook (zero-syscall spinlocks & long pure-compute loops)
+    if (nrPriv === 0x564d0005) {
+      if (entry.threads.size > 1 && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork &&
+          performance.now() - cur._sliceStart >= 10) {
+        cur.yielded = true;
+        cur.yieldRet = 0n;
+        const dv = new DataView(entry.memory.buffer);
+        dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
+        dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
+      }
+      return 0n;
+    }
     // VMIA native wasm32 post-rewind signal delivery + SA_RESTART hook (runs on the live rewound Wasm stack!)
     if (nrPriv === 0x564d0004) {
       const savedCall = cur.postRewindRestartCall;

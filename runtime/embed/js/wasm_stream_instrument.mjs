@@ -17,6 +17,8 @@ const VALTYPE_I64 = 0x7e;
 const VALTYPE_F32 = 0x7d;
 const VALTYPE_F64 = 0x7c;
 const VALTYPE_V128 = 0x7b;
+const LOOP_FUEL_BUDGET = 1000000;
+const NR_VMIA_FUEL_YIELD = 0x564d0005;
 
 function readUleb(buf, pos) {
   let val = 0, shift = 0;
@@ -358,7 +360,7 @@ function typeSig(ft) {
 
 // Rewrite a single tainted function body with operand stack spill support for -O2/-O3 code.
 function rewriteFunctionBody(
-  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, taintedSet, taintedSigs, syscallFuncIdx, asyncGlobalIdx, tagParamTypes,
+  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, taintedSet, taintedSigs, syscallFuncIdx, asyncGlobalIdx, tagParamTypes, fuelGlobalIdx,
 ) {
   let pos = bodyStart;
   let localDeclCount;
@@ -379,21 +381,23 @@ function rewriteFunctionBody(
   const instrs = [];
   let siteCount = 0;
   let hasIndirectSite = false;
+  let hasLoop = false;
   let p = codeStart;
   while (p < codeEnd) {
     const start = p;
     const st = stepInstr(buf, p);
     let siteId = 0;
+    if (st.op === 0x03) hasLoop = true;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
     } else if (st.op === 0x11 && taintedSigs.has(typeSig(types[st.imm0]))) {
       siteId = ++siteCount;
       hasIndirectSite = true;
     }
-    instrs.push({op: st.op, start, end: st.next, imm0: st.imm0, blockType: st.blockType, siteId, spillTypes: null});
+    instrs.push({op: st.op, start, end: st.next, imm0: st.imm0, blockType: st.blockType, siteId, fuelSiteId: 0, spillTypes: null});
     p = st.next;
   }
-  if (siteCount === 0) return buf.subarray(bodyStart, bodyEnd);
+  if (siteCount === 0 && !(fuelGlobalIdx >= 0 && hasLoop)) return buf.subarray(bodyStart, bodyEnd);
 
   // Track block nesting & which sites lie inside each block + lightweight operand type stack.
   const blockStack = [];
@@ -440,7 +444,7 @@ function rewriteFunctionBody(
       const baseDepth = valStack.length;
       const s = new Set();
       blockSites.set(i, s);
-      blockStack.push({idx: i, op: ins.op, inElse: false, inCatchAll: false, curCatchSet: null, sites: s, elseSet: null, entryDepth: unreachable ? 0 : baseDepth});
+      blockStack.push({idx: i, op: ins.op, inElse: false, inCatchAll: false, curCatchSet: null, sites: s, elseSet: null, entryDepth: unreachable ? 0 : baseDepth, bParamCount: bParams.length, outerUnreachable: unreachable});
       stackFrames.push({baseDepth, params: bParams, results: bResults, outerUnreachable: unreachable});
       if (!unreachable && bParams.length > 0) {
         for (const pt of bParams) valStack.push(pt);
@@ -484,6 +488,20 @@ function rewriteFunctionBody(
       }
     } else if (ins.op === 0x0b || ins.op === 0x18) { // end or delegate (closes try)
       const closed = blockStack.pop();
+      if (fuelGlobalIdx >= 0 && closed.op === 0x03 && closed.sites.size === 0 &&
+          closed.entryDepth === 0 && closed.bParamCount === 0 &&
+          !closed.outerUnreachable && !blockStack.some(b => b.inCatchAll)) {
+        // Loop contains no suspendable syscall sites: inject a fuel-yield site at the loop header
+        // so zero-syscall spinlocks and long pure-compute loops still preempt cleanly!
+        const fsid = ++siteCount;
+        instrs[closed.idx].fuelSiteId = fsid;
+        closed.sites.add(fsid);
+        for (const b of blockStack) {
+          if (b.inElse) b.elseSet.add(fsid);
+          else b.sites.add(fsid);
+          if (b.curCatchSet) b.curCatchSet.add(fsid);
+        }
+      }
       if (closed.entryDepth > 0 && ((closed.sites?.size ?? 0) > 0 || (closed.elseSet?.size ?? 0) > 0)) {
         unsafeBlockStack = true;
       }
@@ -659,7 +677,7 @@ function rewriteFunctionBody(
     out.push(0x0b);
   }
 
-  if (unsafeBlockStack) return buf.subarray(bodyStart, bodyEnd);
+  if (unsafeBlockStack || siteCount === 0) return buf.subarray(bodyStart, bodyEnd);
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
     if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06 || ins.op === 0x1f) && ins.blockType !== 0x40 &&
@@ -789,6 +807,39 @@ function rewriteFunctionBody(
       if (ins.op === 0x1f) emitTryTableHeader(ins);
       else for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
       ctrlStack.push({op: ins.op, hasSites: true, guardOpen: false, inCatch: false, resType});
+      if (ins.op === 0x03 && ins.fuelSiteId && fuelGlobalIdx >= 0) {
+        // Loop-header fuel decrement & yield site (empty operand stack at loop entry).
+        openGuard();
+        emitGlobalGet(out, fuelGlobalIdx);
+        emitI32Const(out, 1);
+        out.push(0x6b); // i32.sub
+        out.push(0x24); writeUleb(out, fuelGlobalIdx); // global.set $fuel
+        emitGlobalGet(out, fuelGlobalIdx);
+        out.push(0x45); // i32.eqz
+        out.push(0x04, 0x40); // if (fuel == 0)
+        emitI32Const(out, LOOP_FUEL_BUDGET);
+        out.push(0x24); writeUleb(out, fuelGlobalIdx); // global.set $fuel
+        out.push(0x42); writeSleb(out, NR_VMIA_FUEL_YIELD);
+        for (let z = 0; z < 6; ++z) emitConstZero(out, VALTYPE_I64);
+        out.push(0x10); writeUleb(out, syscallFuncIdx);
+        out.push(0x1a); // drop
+        out.push(0x0b); // end if (fuel == 0)
+        closeGuard();
+
+        // Rewind path for fuelSiteId
+        emitLocalGet(out, siteLocal);
+        emitI32Const(out, ins.fuelSiteId);
+        out.push(0x46); // i32.eq
+        out.push(0x04, 0x40); // if (siteLocal == fuelSiteId)
+        emitAsyncBase();
+        emitI32Const(out, 0);
+        emitStore(out, VALTYPE_I32, 0);
+        emitI32Const(out, 0);
+        emitLocalSet(out, siteLocal);
+        out.push(0x0b); // end if
+
+        emitUnwindReturn(ins.fuelSiteId);
+      }
       if (ins.op === 0x06) {
         const catches = tryCatches.get(i);
         if (catches) {
@@ -1103,15 +1154,31 @@ function shiftGlobalRefsInConstExpr(buf, p, out, minIdx) {
   return p + 1;
 }
 
-function shiftGlobalRefsInGlobal(buf, globalSec, minIdx) {
+function shiftGlobalRefsInGlobal(buf, globalSec, minIdx, appendFuel = false) {
   let p = globalSec.dataStart;
   let n; [n, p] = readUleb(buf, p);
   const out = [];
-  writeUleb(out, n);
+  writeUleb(out, n + (appendFuel ? 1 : 0));
   for (let i = 0; i < n; ++i) {
     out.push(buf[p++], buf[p++]); // valtype, mut
     p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
   }
+  if (appendFuel) {
+    out.push(VALTYPE_I32, 0x01, 0x41);
+    writeSleb(out, LOOP_FUEL_BUDGET);
+    out.push(0x0b);
+  }
+  const hdr = [6];
+  writeUleb(hdr, out.length);
+  return new Uint8Array([...hdr, ...out]);
+}
+
+function makeFuelOnlyGlobalSection() {
+  const out = [];
+  writeUleb(out, 1);
+  out.push(VALTYPE_I32, 0x01, 0x41);
+  writeSleb(out, LOOP_FUEL_BUDGET);
+  out.push(0x0b);
   const hdr = [6];
   writeUleb(hdr, out.length);
   return new Uint8Array([...hdr, ...out]);
@@ -1320,6 +1387,23 @@ export function instrumentNativeWasm(bytes) {
     }
   }
 
+  // Only enable loop-header fuel preemption for multithreaded guests (modules exporting __vmia_thread_entry),
+  // keeping single-threaded pure compute functions on zero-cost raw memcpy passthrough.
+  let enableLoopFuel = false;
+  const exportSec0 = sections.find(s => s.id === 7);
+  if (exportSec0) {
+    let ep = exportSec0.dataStart;
+    let ec; [ec, ep] = readUleb(buf, ep);
+    for (let ei = 0; ei < ec; ++ei) {
+      let nlen; [nlen, ep] = readUleb(buf, ep);
+      const name = new TextDecoder().decode(buf.subarray(ep, ep + nlen));
+      ep += nlen;
+      const kind = buf[ep++];
+      [, ep] = readUleb(buf, ep);
+      if (kind === 0 && name === '__vmia_thread_entry') { enableLoopFuel = true; break; }
+    }
+  }
+
   // Taint analysis: bitset from vmia.meta or fast call + call_indirect opcode scan
   const tainted = new Set([syscallFuncIdx]);
   const taintedSigs = new Set();
@@ -1335,14 +1419,17 @@ export function instrumentNativeWasm(bytes) {
     // Reverse-adjacency BFS worklist: strict O(V + E) instead of O(V * E) fixed-point scan.
     const callersOf = new Map();
     const indirectCallersBySig = new Map();
+    const loopSeeds = [];
     for (let i = 0; i < numDefined; ++i) {
       const fidx = numImportedFuncs + i;
       let p = funcBodies[i].bodyStart;
       let lc; [lc, p] = readUleb(buf, p);
       for (let k = 0; k < lc; ++k) { [, p] = readUleb(buf, p); p++; }
       const end = funcBodies[i].bodyEnd - 1;
+      let sawLoop = false;
       while (p < end) {
         const st = stepInstr(buf, p);
+        if (st.op === 0x03) sawLoop = true;
         if (st.op === 0x10) {
           let list = callersOf.get(st.imm0);
           if (!list) { list = []; callersOf.set(st.imm0, list); }
@@ -1355,8 +1442,15 @@ export function instrumentNativeWasm(bytes) {
         }
         p = st.next;
       }
+      if (enableLoopFuel && sawLoop) loopSeeds.push(fidx);
     }
     const queue = [syscallFuncIdx];
+    for (const fidx of loopSeeds) {
+      if (!tainted.has(fidx)) {
+        tainted.add(fidx);
+        queue.push(fidx);
+      }
+    }
     for (let head = 0; head < queue.length; ++head) {
       const cal = queue[head];
       const callers = callersOf.get(cal);
@@ -1390,7 +1484,10 @@ export function instrumentNativeWasm(bytes) {
   // we still do pure raw memcpy passthrough!
   const asyncGlobalIdx = numImportedGlobals;
   const needGlobalShift = definedGlobalTypes.length > 0;
-  const shiftedGlobalTypes = [...importedGlobalTypes, VALTYPE_I32, ...definedGlobalTypes];
+  const fuelGlobalIdx = enableLoopFuel ? (numImportedGlobals + 1 + definedGlobalTypes.length) : -1;
+  const shiftedGlobalTypes = enableLoopFuel
+    ? [...importedGlobalTypes, VALTYPE_I32, ...definedGlobalTypes, VALTYPE_I32]
+    : [...importedGlobalTypes, VALTYPE_I32, ...definedGlobalTypes];
   const tagParamTypes = [];
   const tagSec = sections.find(s => s.id === 13);
   if (tagSec) {
@@ -1446,7 +1543,7 @@ export function instrumentNativeWasm(bytes) {
       }
       const rewritten = rewriteFunctionBody(
         srcBuf, bStart, bEnd, allFuncTypes[fidx], allFuncTypes, types, shiftedGlobalTypes,
-        tainted, taintedSigs, syscallFuncIdx, asyncGlobalIdx, tagParamTypes,
+        tainted, taintedSigs, syscallFuncIdx, asyncGlobalIdx, tagParamTypes, fuelGlobalIdx,
       );
       const szHdr = [];
       writeUleb(szHdr, rewritten.length);
@@ -1466,17 +1563,26 @@ export function instrumentNativeWasm(bytes) {
 
   const newImportSec = addGlobalImport(buf, sections, importSec);
 
-  // Reassemble all sections in order
+  // Reassemble all sections in order (appending internal mutable i32 $fuel global at end of section 6 when enableLoopFuel)
   const parts = [buf.subarray(0, 8)];
+  let emittedGlobalSec = !enableLoopFuel;
   for (const sec of sections) {
+    if (!emittedGlobalSec && sec.id > 6 && sec.id !== 13) {
+      parts.push(makeFuelOnlyGlobalSection());
+      emittedGlobalSec = true;
+    }
     if (sec.id === 2) parts.push(newImportSec);
-    else if (sec.id === 6 && needGlobalShift) parts.push(shiftGlobalRefsInGlobal(buf, sec, asyncGlobalIdx));
+    else if (sec.id === 6 && (needGlobalShift || enableLoopFuel)) {
+      parts.push(shiftGlobalRefsInGlobal(buf, sec, asyncGlobalIdx, enableLoopFuel));
+      emittedGlobalSec = true;
+    }
     else if (sec.id === 7 && needGlobalShift) parts.push(shiftGlobalRefsInExport(buf, sec, asyncGlobalIdx));
     else if (sec.id === 9 && needGlobalShift) parts.push(shiftGlobalRefsInElement(buf, sec, asyncGlobalIdx));
     else if (sec.id === 10) parts.push(newCodeSec);
     else if (sec.id === 11 && needGlobalShift) parts.push(shiftGlobalRefsInData(buf, sec, asyncGlobalIdx));
     else parts.push(buf.subarray(sec.start, sec.end));
   }
+  if (!emittedGlobalSec) parts.push(makeFuelOnlyGlobalSection());
   let totalLen = 0;
   for (const part of parts) totalLen += part.length;
   const out = new Uint8Array(totalLen);
