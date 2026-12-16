@@ -5,6 +5,8 @@
 #if defined(__x86_64__)
 #include <cpuid.h>
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
 #endif
 
 static const uint32_t round_constants[64] = {
@@ -18,6 +20,7 @@ static const uint32_t round_constants[64] = {
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 };
 
+#if !(defined(__aarch64__) && defined(__ARM_FEATURE_SHA2))
 static uint32_t rotate(uint32_t value, unsigned bits) { return value >> bits | value << (32 - bits); }
 
 static void compress_block(uint32_t state[8], const unsigned char block[64]) {
@@ -46,6 +49,7 @@ static void compress_block(uint32_t state[8], const unsigned char block[64]) {
 static void compress_portable(uint32_t state[8], const unsigned char *blocks, size_t count) {
     for (size_t i = 0; i < count; ++i) compress_block(state, blocks + 64 * i);
 }
+#endif
 
 #if defined(__x86_64__)
 // The same with the processor's SHA extensions, which the digest of a large image (a rootfs pack's,
@@ -90,6 +94,30 @@ static int has_sha_extensions(void) {
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
     return (ebx & SHA) != 0;
 }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+static void compress_sha_arm64(uint32_t state[8], const unsigned char *blocks, size_t count) {
+    uint32x4_t abcd = vld1q_u32(&state[0]);
+    uint32x4_t efgh = vld1q_u32(&state[4]);
+    for (size_t b = 0; b < count; ++b) {
+        const unsigned char *block = blocks + 64 * b;
+        uint32x4_t saved_abcd = abcd, saved_efgh = efgh, w[4];
+        for (int i = 0; i < 4; ++i)
+            w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 16 * i)));
+        for (int i = 0; i < 16; ++i) {
+            uint32x4_t wk = vaddq_u32(w[i & 3], vld1q_u32(&round_constants[4 * i]));
+            uint32x4_t prev = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, wk);
+            efgh = vsha256h2q_u32(efgh, prev, wk);
+            if (i < 12)
+                w[i & 3] = vsha256su1q_u32(vsha256su0q_u32(w[i & 3], w[(i + 1) & 3]),
+                                           w[(i + 2) & 3], w[(i + 3) & 3]);
+        }
+        abcd = vaddq_u32(abcd, saved_abcd);
+        efgh = vaddq_u32(efgh, saved_efgh);
+    }
+    vst1q_u32(&state[0], abcd);
+    vst1q_u32(&state[4], efgh);
+}
 #endif
 
 // Compresses `count` whole blocks into the state, with the fastest way the processor has.
@@ -102,8 +130,13 @@ static void compress(uint32_t state[8], const unsigned char *blocks, size_t coun
         compress_sha(state, blocks, count);
         return;
     }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+    compress_sha_arm64(state, blocks, count);
+    return;
 #endif
+#if !(defined(__aarch64__) && defined(__ARM_FEATURE_SHA2))
     compress_portable(state, blocks, count);
+#endif
 }
 
 void sha256_init(Sha256 *hash) {

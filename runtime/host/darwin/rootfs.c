@@ -1416,13 +1416,20 @@ static int answer(const Rootfs *fs, const RootfsRequest *request, RootfsReply *r
             return 0;
         }
         char *redirect = request->mode & ROOTFS_TREE_REDIRECT ? reply->path : NULL;
-        reply->outcome = kernel_overlayfs_stat_tree(above, below, (uint32_t)request->flags, path, flags,
-                                                    &reply->stat, opening ? &child : NULL, redirect);
+        unsigned layer = 1;
+        reply->outcome = opening
+                             ? kernel_overlayfs_open_tree_probe(above, below, (uint32_t)request->flags, path, flags,
+                                                                &reply->stat, &child, &layer, redirect)
+                             : kernel_overlayfs_stat_tree(above, below, (uint32_t)request->flags, path, flags,
+                                                          &reply->stat, NULL, redirect);
         if (opening && !reply->outcome) {
             if (request->query == ROOTFS_OVERLAY_OPEN_DIR && !S_ISDIR(reply->stat.mode)) {
-                probe_release(&lower, child);
+                probe_release(layer ? &lower : &upper, child);
                 reply->outcome = -LINUX_ENOTDIR;
-            } else *file = (int)child.handle;
+            } else {
+                reply->layer = layer;
+                *file = (int)child.handle;
+            }
         }
         return 0;
     }

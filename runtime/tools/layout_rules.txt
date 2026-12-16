@@ -100,6 +100,6 @@ standard-only core abi arch engine third_party/softfloat3
 standard assert.h ctype.h errno.h float.h inttypes.h iso646.h limits.h locale.h math.h setjmp.h
 standard signal.h stdalign.h stdarg.h stdatomic.h stdbool.h stddef.h stdint.h stdio.h stdlib.h
 standard stdnoreturn.h string.h threads.h time.h uchar.h wchar.h wctype.h
-standard cpuid.h immintrin.h
+standard cpuid.h immintrin.h arm_neon.h
 
 top abi arch cli core display embed engine guest host legacy linux macos refactor third_party tools windows worker
