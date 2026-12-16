@@ -26,7 +26,7 @@
 | ~~Windows x64 上带信号掩码的 `ppoll`、`epoll_pwait` 返回 `ENOSYS`，`pselect` 静默忽略掩码~~ | `GuestHost.exchange_signal_mask` 未设置；`linux.c:770`、`817` | 已消除：掩码由 core 交换（`kernel_signal_swap_mask`） |
 | macOS 上信号掩码存了两份，`exchange_signal_mask` 只更新其中一份 | `darwin_guest.c:80` 和 `fixed_native.c:55`；`darwin_guest.c:2763` | 阶段 2.3 消除 |
 | ~~进程级待决信号每个信号只有一个槽位，实时信号不排队（影子引擎的线程级队列除外）~~ | `core/task/signal.h` 的 `KernelSignalState` | 已消除：`KernelSignalQueue`，实时信号先进先出 |
-| 发给其他进程的实时信号被静默丢弃 | `darwin_guest.c:2745`、`fixed_native.c:1118` | 单独修 |
+| ~~发给其他进程的实时信号被静默丢弃~~ | `darwin_guest.c:2745`、`fixed_native.c:1118` | 已消除：跨进程信号统一经共享进程表邮箱投递（`kernel_process_queue_signal` -> `kernel_ptable_queue_signal` -> `kernel_wake_ring_host` -> `kernel_signal_relay` -> `kernel_signal_receive`），支持全部 1..64 号信号（含 `SIGRTMIN..SIGRTMAX` 与 `siginfo`） |
 | macOS 的 `GUEST_KILL` 忽略 tid 参数 | `darwin_guest.c:2735-2738` | 阶段 4b 消除 |
 | ~~x86-64 没有路由 `rt_sigtimedwait`、`rt_sigqueueinfo`；`rt_sigreturn`、`sigaltstack`、`rt_sigpending`、`rt_sigsuspend`、`pause` 只在提供 `KernelProcess.abi` 和 `host` 的 worker（目前是 Linux）上可用，其余返回 `ENOSYS`~~ | `core/linux.c` 的 x86-64 分发表；`core/task/sys_signal.c` 的 `delivers` | 已消除：两个架构都路由到 core（`kernel_sigtimedwait`、`kernel_rt_sigqueueinfo`） |
 | ~~只在 syscall 出口投递：在纯计算循环里的线程收不到信号，直到它下一次进入 syscall~~ | `core/task/sys_signal.h` 的 `kernel_syscall_exit`；Linux worker 没有让运行中线程回到安全点的手段 | 已消除（Linux worker，影子和 AOT 引擎）：core 投递信号后调用 `HostThread.interrupt`，Linux 的实现是引擎的 `kick`：置 `X86ThreadState.safe_point`，再发宿主信号 64（与 guest 的 64 号信号共用，按 `si_value` 区分）。处理函数把被打断的寄存器交给 `x86_shadow_steer`：在块入口（块头里存着入口自身的地址）立即停下，在块中间用 TF 单步到下一个块入口，在调度器回到翻译代码的路上退回检查点（`shadow_entry.S` 的 `x86_64_shadow_restore_check`）。停下后引擎调用宿主的 `safe_point`，worker 在那里调用 `kernel_signal_deliver`。guest 自己设置的 TF 不生效（单步陷阱一律归引擎） |
@@ -44,7 +44,7 @@
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
 | ~~`MAP_LOCKED` is the only way memory becomes locked~~ | ~~`core/mm/mm.c` (`GUEST_LOCKED`)~~ | Fixed, on every host at once: `mlock`, `munlock`, `mlock2`, `mlockall` and `munlockall` (both architectures' table entries, `core/syscall.c` `lock_memory`) set and clear `GUEST_LOCKED` in core's region list (`mm_lock`, `mm_lock_all`) with no host call; `MCL_FUTURE` is `GuestMemory.default_flags`, which `mmap` and `brk` add and a snapshot keeps (PROCESS, grown); a fork child drops both (`mm_forked` where the host forks itself, `fork_region` in `mm_fork_copy`, the Windows child's regions). `tests/linux/smoke.c` `mlock`, `mlockall`. Left: `RLIMIT_MEMLOCK` is not enforced (Linux's `EPERM`/`ENOMEM` for an unprivileged process over it), and mlock of part of the stack leaves the stack's mark as it is (the stack is one region). |
-| `madvise(MADV_DONTNEED)` of a private file mapping keeps what the guest wrote on Windows, and on macOS where the host keeps no file for it | `host/win32/memory.c` (`discard` skips views); `host/darwin/guest_advice.c` | Linux reads the file's pages again (`MmHost.advise`, core/mm/mm.h). macOS does, through `mm_advise_discarding`, for the mappings its host made from a file; a mapping a snapshot restored or core's mremap copied (anonymous memory to the host) keeps its pages. Windows discards private memory only, and also takes `MADV_FREE` of shared memory, which Linux refuses: it could use `mm_advise_discarding` the same way. The legacy macOS path (no checkpoint, no window: `guest_madvise` in `darwin_guest.c`) only zeroes anonymous memory. |
+| `madvise(MADV_DONTNEED)` of a private file mapping that is a copy of the file's bytes keeps what the guest wrote on Windows and macOS | `host/win32/memory.c` (`discard_range`); `host/darwin/guest_advice.c` | Both macOS and Windows now go through `mm_advise_discarding` (so `MADV_FREE` on shared memory is refused and copy-on-write section/file views refresh from the backing file via `refresh_view` / file mapping); only private file mappings backed by an anonymous copy (snapshot-restored, `mremap`-copied, or `pread`-copied image files) keep their bytes. The legacy macOS path (no checkpoint, no window: `guest_madvise` in `darwin_guest.c`) only zeroes anonymous memory. |
 | ~~`brk` 在 macOS 和 Windows ARM64 上不增长，只返回保存的值~~ | `host/darwin/darwin_guest.c`、`host/win32/shadow_aarch64.c` | 已消除：每个 worker 都经 `core/mm/mm.c` 的 `mm_brk`，堆紧接程序最后一个段（Windows ARM64 用 `windows_brk`，与 x64 同一个；macOS 用进程的 MmSpace）。剩下：macOS 上 core/mm 不管的内存（固定地址程序在宿主自己的内存里，没有 `--debug window`）堆仍不动。Windows ARM64、macOS 都只编译过 |
 | ~~Windows x64 上有 futex 等待者时 `munmap`、`mremap` 返回 `EBUSY`，Linux 不会~~ | `windows/worker.c` | 已消除：等待者按地址登记，内存没了也继续等，直到被唤醒或超时，与 Linux 相同 |
 | ~~Windows 上 `MAP_FIXED_NOREPLACE` 和 `mincore` 返回 `ENOSYS`；文件映射只支持私有的拷贝方式~~ | `windows/memory.c` | 已消除：前两项在 `core/mm/mm.c`；`MAP_SHARED` 的宿主文件映射是 section 视图，写入到达文件（04-kernel.md 的“Windows 的共享文件映射”） |
@@ -65,7 +65,7 @@
 | ~~x86-64 上 `fork`、`vfork`（57、58）没有路由~~ | `core/linux.c` | 已消除。Windows x64 的 `fork` 已实现（`windows/fork.c` 的快照，见下一行） |
 | Windows ARM64 创建线程时不保存 `CLONE_CHILD_CLEARTID`，忽略 `PARENT_SETTID` 和 `CHILD_SETTID`，`pthread_join` 可能挂起（待确认） | `aarch64_worker.c:521-540` | 阶段 4d 消除 |
 | Windows ARM64 在一把全局锁下执行阻塞的标准输入读取，会卡住所有线程 | `aarch64_worker.c:322-334`、`516-560` | 阶段 3b 走 `KernelBlockHooks` 后消除 |
-| Windows x64 上 `exit_group` 之后，其他线程有时还会再跑一小会儿（LTP exit_group01 时过时不过："Counter value has changed for thread[N]"） | `host/win32/shadow_x86_64.c`、`host/win32/threads.c` 停线程的路径 | 未修；期望文件里标 flaky。Linux 在 `exit_group` 返回前同步结束所有线程，Windows worker 的停止是异步的，应当在 core 的退出编排里等到所有线程停在安全点再结束进程 |
+| ~~Windows x64 上 `exit_group` 之后，其他线程有时还会再跑一小会儿（LTP exit_group01 时过时不过："Counter value has changed for thread[N]"）~~ | `host/win32/guest.c` (`exit_process`) | 已消除：`exit_process` 在关闭描述符与调用 `ExitProcess` 之前先在 `KSYS_LOCK_SIGNAL` 下同步调用 `kernel_signal_stop_others(task, KERNEL_STOP_END)`，等本进程所有其他线程停在安全点并退出后才结束宿主进程（若同时被另一线程的 `exit_group`/`execve` 标记退出则转为 `exit_guest_thread(0)` 避免死锁） |
 | ~~Windows x64 的线程退出不处理 robust list~~ | `windows/worker.c` | Fixed: every thread that ends goes through `kernel_task_exit`, which walks its robust list (core/task/sys_process.h, "Futexes whose words hold tids") before the CLONE_CHILD_CLEARTID word is cleared |
 | ~~A snapshot does not keep the GS base~~ | ~~`core/snapshot/snapshot.h`~~ | Fixed: the THREADS section is version 1 and appends each thread's GS base (`KernelSnapshotThread.gs_base`; a version-0 record reads 0). The Linux worker reads and sets it through `LinuxEngine.thread_bases`, the Windows and Rosetta workers through `X86ThreadState.gs_base`. `tests/linux/snapshot.c` sets GS in the counter and checks it after a restore (`gs kept`) |
 | Core dumps | `core/process_table.c` (`with_core_bit`) | No core file is written. The wait status of a process a signal ends (and its `SIGCHLD`'s `CLD_DUMPED`) has the core dump bit exactly when Linux's `do_coredump` would dump to a `core_pattern` of `core`: the signal's default action dumps core (`SIGQUIT`, `SIGILL`, `SIGTRAP`, `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGSEGV`, `SIGXCPU`, `SIGXFSZ`, `SIGSYS`), the process is dumpable (`PR_SET_DUMPABLE` 1; 0 once its euid, egid, fsuid or fsgid changes or it gains capabilities, until an `execve` under its own ids) and its soft `RLIMIT_CORE` is a page at least. The process table keeps both per process (`KernelPidRecord.core_limit`, `dumpable`: a fork child inherits them, `execve` keeps the limit, snapshots record them) and sets the bit whatever the host reported, for every worker with a table; the default is Linux's init's, soft 0 and hard unlimited. The Linux worker dumps nothing of itself on the host: as it dies of a signal (`host/linux/signals.c`, `default_action`; the broker as it ends with its first process's signal) its host `RLIMIT_CORE` goes to 0 and it stops being dumpable, since a `core_pattern` that pipes to a program (systemd-coredump on GitHub's ubuntu-24.04 runners, apport) is run whatever the limit, and the worker would not end before that program let go of it. Smoke `core-dump-*` (checked on the host too), LTP kill11. Not covered: `/proc/sys/kernel/core_pattern` and `suid_dumpable` do not exist; the other limits are still `RLIM_INFINITY` and their `setrlimit` is ignored; macOS keeps its own limits and reports its host's status. | Write an ELF core file to the cwd when a tool needs one |
@@ -204,7 +204,7 @@ Everything here is compiled only: nothing of the shared `vmia` has run on a Mac 
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
 | `group_fd` 不支持，返回 `EOPNOTSUPP`（perf 退回逐个打开） | `core/perf/perf.c` 的 `kernel_perf_open` | 单独立项 |
-| `mmap` 不检查偏移，`MAP_PRIVATE` 和只读映射（overwrite 模式）不拒绝 | `core/perf/perf.c` 的 `file_memory_object` | 单独修 |
+| `mmap` 不检查偏移，`MAP_PRIVATE` 和只读映射（overwrite 模式）不拒绝 | `core/perf/perf.c` 的 `file_memory_object` | 非零偏移已拒（`-EINVAL`）；`MAP_PRIVATE` 与只读覆盖模式待 `memory_object` 传入映射标志后再拒 |
 | Windows 的 fork 和经新 worker 的 `execve` 不带 perf 描述符，新进程也拿不到任务的事件列表（`inherit` 不跟过去） | 描述符表的序列化（`host/win32/shadow_x86_64.c`） | 单独修；未在 Windows 上运行验证 |
 | macOS 和 Windows 没有逐线程缺页数，`page-faults` 只含 guest 自己的 `SIGSEGV`/`SIGBUS`；`context-switches` 只计阻塞 | `host/*/host_sync.c` 的 `host_thread_faults` | 单独修 |
 | ~~macOS x86-64 的环是具名共享内存，worker 崩溃时名字会留下~~ | 已消除：Rosetta worker 是实例的进程，用实例的 perf | |
@@ -273,7 +273,7 @@ macOS 和 Windows 上的原地执行（macOS 的原地静态 PIE、双映射 JIT
 
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
-| 恢复时不清零 `MADV_WIPEONFORK` 的内存。Linux 的 fork 和虚拟机克隆（vmgenid、`add_vmfork_randomness`）都让这类内存变成零，用户态随机数生成器（OpenSSL 的 DRBG、glibc 的 `vgetrandom` 状态等）据此知道要重新播种；我们的恢复照原样装回，两个副本产生相同的随机流 | `core/snapshot/` 的恢复路径；`GUEST_WIPEONFORK` 在 `core/mm/mm.c` 只用于 fork | 单独修：恢复时按 `GUEST_WIPEONFORK` 清零这些区间，放在 core，对所有宿主一样 |
+| ~~恢复时不清零 `MADV_WIPEONFORK` 的内存。Linux 的 fork 和虚拟机克隆（vmgenid、`add_vmfork_randomness`）都让这类内存变成零，用户态随机数生成器（OpenSSL 的 DRBG、glibc 的 `vgetrandom` 状态等）据此知道要重新播种；我们的恢复照原样装回，两个副本产生相同的随机流~~ | `core/snapshot/snapshot.c` | 已消除：`restore_pages`、`restore_pages_compressed` 与 `restore_pack_pages` 跳过带 `GUEST_WIPEONFORK` 的区间，使其在立即与懒恢复下均保持全零，跨宿主统一生效 |
 | `getrandom` 系统调用每次从宿主取熵，恢复后不会重复，没有问题；但 vDSO 没有 `vgetrandom`，将来加上时它的代数计数也要在恢复时推进 | `core/task/vdso.h` | 加 `vgetrandom` 时一并处理 |
 | 程序自己在内存里缓存、又不用 `MADV_WIPEONFORK` 的熵（只靠 `getpid` 变化判断 fork），恢复后 pid 不变，不会重新播种。Linux 的虚拟机克隆也有同样的问题，只能由程序自己处理 | — | 记录，不修；在 11-snapshot.md 的使用说明里写明"一个快照恢复多份时的随机数" |
 
@@ -465,7 +465,7 @@ Per-thread credentials live in the process table (record v3); core/ makes every 
 
 | Gap | State | Handling |
 | --- | --- | --- |
-| `nosuid` does not reach `execve` | `kernel_cred_on_exec` passes `nosuid` 0: with `--allow-setuid`, a set-ID file on a `nosuid` mount (a user's `mount`) counts | pass the mount's `KERNEL_MOUNT_NOSUID` from `exec_credentials` |
+| ~~`nosuid` does not reach `execve`~~ | Fixed: `kernel_files_mount_flags` queries the executed binary's mount flags in `core/task/sys_exec.c`, records `KernelExec.nosuid`, and `exec_credentials` passes it to `kernel_cred_on_exec` -> `kernel_cred_exec`. | |
 | The standard user's files have no record | A file of the `--user` identity without special bits stores nothing, so it changes owner with the next instance's `--user` | by design (15-credentials.md, section 4); a shared directory used under different `--user`s sees it |
 | `fchown`/`fchmod` through an overlay's lower-layer descriptor | A read-only open of a lower file returns the lower file system's descriptor: the change reaches the lower layer (or fails on an image) where Linux copies up | wrap lower descriptors, or copy up on `fchown`/`fchmod` |
 | Start directory and root not search-checked | Only the directories a path passes through are; `chdir` checks its target | check the cwd and root when a relative or absolute walk starts |
@@ -561,7 +561,7 @@ Linux 在这台机器上启用了五级页表（`/proc/cpuinfo` 有 `la57`），
 | 问题 | 位置 | 处理 |
 | --- | --- | --- |
 | shadow 引擎原生执行 guest 的指令，五级主机上 guest 访问 57 位内规范、48 位内不规范的地址得到 `SEGV_MAPERR`（带地址），四级主机和解释器上是 `SI_KERNEL` 的 #GP/#SS；快照迁移前后同一程序看到的信号不同 | `engine/shadow/x86_64.c` 的故障路径（把这种缺页改报成 #GP/#SS） | 单独修 |
-| CPUID 0x80000008 的线性地址位数照搬主机（五级主机上是 57），与 guest 的四级地址空间不符 | `abi/cpu_model.c` 的 `default` 分支 | 单独修：具名基线给 48 |
+| ~~CPUID 0x80000008 的线性地址位数照搬主机（五级主机上是 57），与 guest 的四级地址空间不符~~ | `abi/cpu_model.c` (`guest_cpu_x86_cpuid`) | 已消除：具名基线将 `0x80000008` `EAX[15:8]` 钳制为 48（保留物理地址位数），`tests/core/test_cpu_model.c` 覆盖 |
 
 ### Linux ARM64 (GitHub hosted runner `ubuntu-24.04-arm`, Neoverse-N2, 4 KiB pages, 2026-12-14)
 

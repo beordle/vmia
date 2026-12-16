@@ -1437,8 +1437,18 @@ static void win_pty_bridge_flush(void) {
     win_pty_bridge.master = NULL;
 }
 
+static _Noreturn void exit_guest_thread(unsigned status);
+
 static _Noreturn void exit_process(KernelTask *task, unsigned status) {
     WorkerProcess *self = worker_process(task->process);
+    // Stop every sibling thread synchronously at its safe point before tearing down fds or calling
+    // ExitProcess, matching Linux exit_group (fixes LTP exit_group01 sibling-still-running race).
+    kernel_lock_acquire(task, KSYS_LOCK_SIGNAL);
+    if (kernel_signal_stop_others(task, KERNEL_STOP_END) == -LINUX_EINTR) {
+        kernel_lock_release(task);
+        exit_guest_thread(0);
+    }
+    kernel_lock_release(task);
     gdb_rsp_on_exit(task->process, (int)(status & 0xff) << 8); // a debugger's session hears of it
     dump_shadow_stats_if_enabled(self);
     kernel_lock_acquire(task, KSYS_LOCK_ALL);

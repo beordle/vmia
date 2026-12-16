@@ -355,7 +355,7 @@ void kernel_sched_blocker_ready(void *context, uint32_t events) {
     if (thread->state == KERNEL_THREAD_PARKED) {
         check_wait_locked(sched, thread);
         if (thread->state == KERNEL_THREAD_RUNNABLE) {
-            if (thread->pin_worker0) kernel_cond_broadcast(&sched->wakeup);
+            if (thread->pinned) kernel_cond_broadcast(&sched->wakeup);
             else kernel_cond_signal(&sched->wakeup);
         }
         poll = sched->poller_active;
@@ -521,9 +521,7 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     end_freeze_locked(sched);
     wake_ready_locked(sched);
     KernelSchedThread *thread = can_run_locked(sched) ? sched->runnable : NULL;
-    if (worker_id != 0) {
-        while (thread && thread->pin_worker0) thread = thread->next;
-    }
+    while (thread && !kernel_sched_may_run_on(thread, worker_id)) thread = thread->next;
     if (!thread) {
         *deadline_ns = sched->timers ? sched->timers->deadline_ns : -1;
         // A word that moved since the look (a callback's change of another's): the host only looks.
@@ -608,7 +606,7 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
     // Collect passive changes before the last worker can go idle.
     wake_ready_locked(sched);
     int wake_others = (sched->runnable != NULL || sched->threads == 0);
-    if (!sched->threads || (sched->runnable && sched->runnable->pin_worker0))
+    if (!sched->threads || (sched->runnable && sched->runnable->pinned))
         kernel_cond_broadcast(&sched->wakeup);
     else if (sched->runnable && can_run_locked(sched)) kernel_cond_signal(&sched->wakeup);
     need_poller = sched->poller_active &&
