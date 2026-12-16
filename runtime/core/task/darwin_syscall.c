@@ -17307,8 +17307,7 @@ static inline void darwin_abi_unlock_raw(KernelProcess *process, DarwinAbiState 
         kernel_darwin_workqueue_flush_signals(process);
     kernel_mutex_unlock(&state->abi_lock);
     if (state->workqueue.opened) {
-        atomic_thread_fence(memory_order_seq_cst);
-        if (atomic_load_explicit(&state->workqueue.signal_pending_bits, memory_order_acquire) &&
+        if (atomic_load_explicit(&state->workqueue.signal_pending_bits, memory_order_seq_cst) &&
             kernel_mutex_trylock(&state->abi_lock)) {
             kernel_darwin_workqueue_flush_signals(process);
             kernel_mutex_unlock(&state->abi_lock);

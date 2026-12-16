@@ -1750,8 +1750,7 @@ void kernel_darwin_workqueue_signal(KernelProcess *process, int linux_signal) {
     for (;;) {
         kernel_darwin_workqueue_flush_signals(process);
         kernel_mutex_unlock(&state->abi_lock);
-        atomic_thread_fence(memory_order_seq_cst);
-        if (!atomic_load_explicit(&queue->signal_pending_bits, memory_order_acquire) ||
+        if (!atomic_load_explicit(&queue->signal_pending_bits, memory_order_seq_cst) ||
             !kernel_mutex_trylock(&state->abi_lock))
             break;
     }
