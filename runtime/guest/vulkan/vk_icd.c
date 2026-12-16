@@ -246,6 +246,7 @@ typedef struct VmiaDevice {
     VmiaQueue queue;
     VmiaMemory *mem_list;
     VmiaBuffer *buf_list;
+    VmiaImage *img_list;
 } VmiaDevice;
 
 struct VmiaBuffer {
@@ -280,6 +281,8 @@ struct VmiaImage {
     uint32_t id;
     uint32_t width, height, format, usage;
     VmiaMemory *bound_mem;
+    uint64_t bound_offset;
+    struct VmiaImage *next;
 };
 
 static uint32_t vk_format_bpp(uint32_t fmt) {
@@ -751,6 +754,9 @@ static void vkFreeMemory_impl(VmiaDevice *dev, VkHandle64 mh, const void *alloc)
         for (VmiaBuffer *b = dev->buf_list; b; b = b->next) {
             if (b->bound_mem == m) b->bound_mem = NULL;
         }
+        for (VmiaImage *img = dev->img_list; img; img = img->next) {
+            if (img->bound_mem == m) img->bound_mem = NULL;
+        }
     }
     vk_free(m->host_shadow);
     vk_free(m);
@@ -788,19 +794,28 @@ static VkResult vkMapMemory_impl(VmiaDevice *dev, VkHandle64 mh, VkDeviceSize of
     VmiaMemory *m = h64_to_ptr(mh);
     if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (dev->inst->transport.lost) return VK_ERROR_DEVICE_LOST;
-    if (m->bound_buf) {
-        uint64_t len = (size == ~(uint64_t)0 || off + size > m->bound_buf->size) ? (m->bound_buf->size - off) : size;
+    for (VmiaBuffer *b = dev->buf_list; b; b = b->next) {
+        if (b->bound_mem != m || b->bound_offset >= m->size) continue;
+        uint64_t map_end = (size == ~(uint64_t)0 || off + size > m->size) ? m->size : (off + size);
+        uint64_t b_start = b->bound_offset;
+        uint64_t b_end = b_start + b->size;
+        if (b_end > m->size) b_end = m->size;
+        uint64_t lo = off > b_start ? off : b_start;
+        uint64_t hi = map_end < b_end ? map_end : b_end;
+        if (hi <= lo) continue;
+        uint64_t len = hi - lo;
+        uint64_t boff = lo - b_start;
         if (len > 0 && len + 4 <= dev->inst->transport.reply_size) {
             unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_READ_BUFFER, 16);
             if (p) {
                 uint32_t ulen = (uint32_t)len;
-                vk_memcpy(p + 0, &m->bound_buf->id, 4);
+                vk_memcpy(p + 0, &b->id, 4);
                 vk_memcpy(p + 4, &ulen, 4);
-                vk_memcpy(p + 8, &off, 8);
+                vk_memcpy(p + 8, &boff, 8);
                 if (transport_submit(&dev->inst->transport, 1) < 0) return VK_ERROR_DEVICE_LOST;
                 uint32_t got = 0;
                 vk_memcpy(&got, dev->inst->transport.reply_map, 4);
-                if (got > 0 && got <= len) vk_memcpy(m->host_shadow + off, dev->inst->transport.reply_map + 4, got);
+                if (got > 0 && got <= len) vk_memcpy(m->host_shadow + lo, dev->inst->transport.reply_map + 4, got);
             }
         }
     }
@@ -809,13 +824,12 @@ static VkResult vkMapMemory_impl(VmiaDevice *dev, VkHandle64 mh, VkDeviceSize of
     return VK_SUCCESS;
 }
 
-static void upload_linear_image_from_mem(VmiaDevice *dev, VmiaMemory *m) {
-    if (!dev || !m || !m->bound_img || !m->host_shadow || dev->inst->transport.lost) return;
-    VmiaImage *img = m->bound_img;
+static void upload_linear_image_from_mem(VmiaDevice *dev, VmiaMemory *m, VmiaImage *img) {
+    if (!dev || !m || !img || !m->host_shadow || dev->inst->transport.lost) return;
     uint32_t bpp = vk_format_bpp(img->format);
     uint32_t bpr = img->width * bpp;
     uint64_t total = (uint64_t)bpr * (uint64_t)img->height;
-    if (total == 0 || m->bound_img_offset + total > m->size || total > 64ull * 1024ull * 1024ull) return;
+    if (total == 0 || img->bound_offset + total > m->size || total > 64ull * 1024ull * 1024ull) return;
     VkTransport *t = &dev->inst->transport;
     uint32_t tmp_id = t->next_id++;
     uint32_t usage = 1u;
@@ -831,7 +845,7 @@ static void upload_linear_image_from_mem(VmiaDevice *dev, VmiaMemory *m) {
     vk_memcpy(p + 0, &tmp_id, 4);
     vk_memcpy(p + 4, &len32, 4);
     vk_memcpy(p + 8, &zero, 8);
-    vk_memcpy(p + 16, m->host_shadow + m->bound_img_offset, (size_t)total);
+    vk_memcpy(p + 16, m->host_shadow + img->bound_offset, (size_t)total);
     p = transport_begin(t, VK_OP_COPY_BUFFER_TO_IMAGE, 20);
     if (!p) return;
     vk_memcpy(p + 0, &tmp_id, 4);
@@ -844,24 +858,40 @@ static void upload_linear_image_from_mem(VmiaDevice *dev, VmiaMemory *m) {
     transport_submit(t, 0);
 }
 
+static void sync_memory_bindings(VmiaDevice *dev, VmiaMemory *m) {
+    if (!dev || !m || !m->host_shadow || dev->inst->transport.lost) return;
+    // Sync every image suballocated from this VkDeviceMemory.
+    for (VmiaImage *img = dev->img_list; img; img = img->next) {
+        if (img->bound_mem == m) upload_linear_image_from_mem(dev, m, img);
+    }
+    // Sync every buffer suballocated from this VkDeviceMemory at its own bound_offset.
+    int wrote_any = 0;
+    for (VmiaBuffer *b = dev->buf_list; b; b = b->next) {
+        if (b->bound_mem != m || b->bound_offset >= m->size) continue;
+        uint64_t total = b->size;
+        if (b->bound_offset + total > m->size) total = m->size - b->bound_offset;
+        if (total > (16ull << 20)) total = (16ull << 20);
+        uint64_t off = 0;
+        while (off < total) {
+            uint32_t chunk = (uint32_t)((total - off > 65536u) ? 65536u : (total - off));
+            unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_WRITE_BUFFER, 16u + chunk);
+            if (!p) return;
+            vk_memcpy(p + 0, &b->id, 4);
+            vk_memcpy(p + 4, &chunk, 4);
+            vk_memcpy(p + 8, &off, 8);
+            vk_memcpy(p + 16, m->host_shadow + b->bound_offset + off, chunk);
+            off += chunk;
+            wrote_any = 1;
+        }
+    }
+    if (wrote_any) transport_submit(&dev->inst->transport, 0);
+}
+
 static void vkUnmapMemory_impl(VmiaDevice *dev, VkHandle64 mh) {
     VmiaMemory *m = h64_to_ptr(mh);
     if (!m) return;
     m->is_mapped = 0;
-    if (dev->inst->transport.lost) return;
-    if (m->bound_img) {
-        upload_linear_image_from_mem(dev, m);
-    }
-    if (!m->bound_buf) return;
-    uint32_t len = (uint32_t)m->bound_buf->size;
-    uint64_t off = 0;
-    unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_WRITE_BUFFER, 16u + len);
-    if (!p) return;
-    vk_memcpy(p + 0, &m->bound_buf->id, 4);
-    vk_memcpy(p + 4, &len, 4);
-    vk_memcpy(p + 8, &off, 8);
-    vk_memcpy(p + 16, m->host_shadow, len);
-    transport_submit(&dev->inst->transport, 0);
+    sync_memory_bindings(dev, m);
 }
 
 static VkResult vkFlushMappedMemoryRanges_impl(VmiaDevice *dev, uint32_t count, const void *ranges) {
@@ -875,7 +905,7 @@ static VkResult vkFlushMappedMemoryRanges_impl(VmiaDevice *dev, uint32_t count, 
             VkHandle64 mh = 0;
             vk_memcpy(&mh, base + i * stride + off_mem, 8);
             VmiaMemory *m = h64_to_ptr(mh);
-            if (m && m->bound_img) upload_linear_image_from_mem(dev, m);
+            if (m) sync_memory_bindings(dev, m);
         }
     }
     return VK_SUCCESS;
@@ -1096,6 +1126,22 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
     }
 }
 
+static void ds_set_binding(VmiaDescSet *ds, VkWireBinding wb, uint8_t is_dyn) {
+    uint32_t slot = wb.binding & 0xffffu;
+    for (uint32_t k = 0; k < ds->count; ++k) {
+        if ((ds->bindings[k].binding & 0xffffu) == slot) {
+            ds->bindings[k] = wb;
+            ds->is_dynamic[k] = is_dyn;
+            return;
+        }
+    }
+    if (ds->count < VK_MAX_BINDINGS) {
+        uint32_t idx = ds->count++;
+        ds->bindings[idx] = wb;
+        ds->is_dynamic[idx] = is_dyn;
+    }
+}
+
 static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const void *writes, uint32_t ccount, const void *copies) {
     (void)dev; (void)ccount; (void)copies;
     // VkWriteDescriptorSet: 32-bit stride=48 (dstSet=8, dstBinding=16, descriptorCount=24, descriptorType=28, pImageInfo=32, pBufferInfo=36, pTexelBufferView=40)
@@ -1123,7 +1169,7 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
         VmiaDescSet *ds = h64_to_ptr(ds_h);
         if (!ds) continue;
         if ((dtype == 0 || dtype == 1 || dtype == 2 || dtype == 3) && iinfo) {
-            for (uint32_t j = 0; j < dcount && ds->count < VK_MAX_BINDINGS; ++j) {
+            for (uint32_t j = 0; j < dcount; ++j) {
                 VkHandle64 sh = 0, ivh = 0;
                 vk_memcpy(&sh, iinfo + j * 24u + 0, 8);
                 vk_memcpy(&ivh, iinfo + j * 24u + 8, 8);
@@ -1132,31 +1178,25 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 uint32_t img_id = (iv && iv->img) ? iv->img->id : 0;
                 uint32_t samp_id = samp ? samp->id : 0;
                 if (!img_id && !samp_id) continue;
-                uint32_t idx = ds->count++;
-                ds->bindings[idx] = (VkWireBinding){0x80000000u | (binding + j), 0, img_id, samp_id};
-                ds->is_dynamic[idx] = 0;
+                ds_set_binding(ds, (VkWireBinding){0x80000000u | (binding + j), 0, img_id, samp_id}, 0);
             }
         } else if ((dtype == 4 || dtype == 5) && tviews) {
-            for (uint32_t j = 0; j < dcount && ds->count < VK_MAX_BINDINGS; ++j) {
+            for (uint32_t j = 0; j < dcount; ++j) {
                 VkHandle64 bvh = 0;
                 vk_memcpy(&bvh, tviews + j * 8u, 8);
                 VmiaBufferView *bv = h64_to_ptr(bvh);
                 if (!bv || !bv->buf) continue;
-                uint32_t idx = ds->count++;
-                ds->bindings[idx] = (VkWireBinding){binding + j, bv->buf->id, bv->offset, bv->range};
-                ds->is_dynamic[idx] = 0;
+                ds_set_binding(ds, (VkWireBinding){binding + j, bv->buf->id, bv->offset, bv->range}, 0);
             }
         } else if (binfo) {
-            for (uint32_t j = 0; j < dcount && ds->count < VK_MAX_BINDINGS; ++j) {
+            for (uint32_t j = 0; j < dcount; ++j) {
                 VkHandle64 buf_h = 0; uint64_t off = 0, range = 0;
                 vk_memcpy(&buf_h, binfo + j * 24u + 0, 8);
                 vk_memcpy(&off, binfo + j * 24u + 8, 8);
                 vk_memcpy(&range, binfo + j * 24u + 16, 8);
                 VmiaBuffer *buf = h64_to_ptr(buf_h);
                 if (!buf) continue;
-                uint32_t idx = ds->count++;
-                ds->bindings[idx] = (VkWireBinding){binding + j, buf->id, off, range};
-                ds->is_dynamic[idx] = (dtype == 8 || dtype == 9) ? 1u : 0u;
+                ds_set_binding(ds, (VkWireBinding){binding + j, buf->id, off, range}, (dtype == 8 || dtype == 9) ? 1u : 0u);
             }
         }
     }
@@ -1387,13 +1427,43 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     if (vbytes) vk_memcpy(p + 40, op->vbufs, vbytes);
                     if (bbytes) vk_memcpy(p + 40 + vbytes, op->bindings, bbytes);
                 } else if (op->kind == 7) {
-                    unsigned char *p = transport_begin(t, VK_OP_COPY_BUFFER_TO_IMAGE, 20);
-                    if (!p) return VK_ERROR_DEVICE_LOST;
-                    vk_memcpy(p + 0, &op->src_id, 4);
-                    vk_memcpy(p + 4, &op->dst_id, 4);
-                    vk_memcpy(p + 8, &op->gx, 4);
-                    vk_memcpy(p + 12, &op->gy, 4);
-                    vk_memcpy(p + 16, &op->gz, 4);
+                    if (op->src_off == 0) {
+                        unsigned char *p = transport_begin(t, VK_OP_COPY_BUFFER_TO_IMAGE, 20);
+                        if (!p) return VK_ERROR_DEVICE_LOST;
+                        vk_memcpy(p + 0, &op->src_id, 4);
+                        vk_memcpy(p + 4, &op->dst_id, 4);
+                        vk_memcpy(p + 8, &op->gx, 4);
+                        vk_memcpy(p + 12, &op->gy, 4);
+                        vk_memcpy(p + 16, &op->gz, 4);
+                    } else {
+                        uint64_t total = (uint64_t)op->gz * (uint64_t)op->gy;
+                        if (total > 0) {
+                            uint32_t tmp_id = t->next_id++;
+                            uint32_t usage = 1u;
+                            uint64_t zero = 0;
+                            unsigned char *p = transport_begin(t, VK_OP_CREATE_BUFFER, 16);
+                            if (!p) return VK_ERROR_DEVICE_LOST;
+                            vk_memcpy(p + 0, &tmp_id, 4);
+                            vk_memcpy(p + 4, &usage, 4);
+                            vk_memcpy(p + 8, &total, 8);
+                            p = transport_begin(t, VK_OP_COPY_BUFFER, 32);
+                            if (!p) return VK_ERROR_DEVICE_LOST;
+                            vk_memcpy(p + 0, &op->src_id, 4);
+                            vk_memcpy(p + 4, &tmp_id, 4);
+                            vk_memcpy(p + 8, &op->src_off, 8);
+                            vk_memcpy(p + 16, &zero, 8);
+                            vk_memcpy(p + 24, &total, 8);
+                            p = transport_begin(t, VK_OP_COPY_BUFFER_TO_IMAGE, 20);
+                            if (!p) return VK_ERROR_DEVICE_LOST;
+                            vk_memcpy(p + 0, &tmp_id, 4);
+                            vk_memcpy(p + 4, &op->dst_id, 4);
+                            vk_memcpy(p + 8, &op->gx, 4);
+                            vk_memcpy(p + 12, &op->gy, 4);
+                            vk_memcpy(p + 16, &op->gz, 4);
+                            p = transport_begin(t, VK_OP_DESTROY_BUFFER, 4);
+                            if (p) vk_memcpy(p, &tmp_id, 4);
+                        }
+                    }
                 } else if (op->kind == 8) {
                     unsigned char *p = transport_begin(t, VK_OP_SET_VIEWPORT, 24);
                     if (!p) return VK_ERROR_DEVICE_LOST;
@@ -1702,6 +1772,8 @@ static VkResult vkCreateImage_impl(VmiaDevice *d, const void *ci_raw, const void
     vk_memcpy(p + 12, &img->format, 4);
     vk_memcpy(p + 16, &img->usage, 4);
     transport_submit(&d->inst->transport, 0);
+    img->next = d->img_list;
+    d->img_list = img;
     *out = ptr_to_h64(img);
     return VK_SUCCESS;
 }
@@ -1710,6 +1782,11 @@ static void vkDestroyImage_impl(VmiaDevice *d, VkHandle64 img_h, const void *all
     (void)alloc;
     VmiaImage *img = h64_to_ptr(img_h);
     if (!d || !img) return;
+    VmiaImage **pp = &d->img_list;
+    while (*pp) {
+        if (*pp == img) { *pp = img->next; break; }
+        pp = &(*pp)->next;
+    }
     if (img->bound_mem && img->bound_mem->bound_img == img) img->bound_mem->bound_img = NULL;
     unsigned char *p = transport_begin(&d->inst->transport, VK_OP_DESTROY_IMAGE, 4);
     if (p) { vk_memcpy(p, &img->id, 4); transport_submit(&d->inst->transport, 0); }
@@ -1743,6 +1820,7 @@ static VkResult vkBindImageMemory_impl(VmiaDevice *d, VkHandle64 img_h, VkHandle
     VmiaMemory *m = h64_to_ptr(mem_h);
     if (img && m) {
         img->bound_mem = m;
+        img->bound_offset = off;
         m->bound_img = img;
         m->bound_img_offset = off;
     }
@@ -2417,10 +2495,12 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
     if (!cb || !src || !dst) return;
     uint32_t bpp = vk_format_bpp(dst->format);
     uint32_t w = dst->width, h = dst->height, bpr = dst->width * bpp;
+    uint64_t buf_off = 0;
     if (cnt >= 1 && reg) {
         // VkBufferImageCopy (56 bytes): bufferOffset(0,u64), bufferRowLength(8,u32), imageExtent.w(44,u32), h(48,u32)
         const unsigned char *r = reg;
         uint32_t row_len = 0, ew = 0, eh = 0;
+        vk_memcpy(&buf_off, r + 0, 8);
         vk_memcpy(&row_len, r + 8, 4);
         vk_memcpy(&ew, r + 44, 4);
         vk_memcpy(&eh, r + 48, 4);
@@ -2433,6 +2513,7 @@ static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHand
     op->kind = 7;
     op->src_id = src->id;
     op->dst_id = dst->id;
+    op->src_off = buf_off;
     op->gx = w;
     op->gy = h;
     op->gz = bpr;
