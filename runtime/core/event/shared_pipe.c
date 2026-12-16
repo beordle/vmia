@@ -246,17 +246,19 @@ static int64_t file_write(void *object, const void *in, size_t size, unsigned fl
     return put;
 }
 
-static uint32_t fifo_read_mask(const KernelSharedFifo *pipe) {
+static uint32_t fifo_read_mask(const KernelSharedFifo *pipe, const KernelSharedFifoEnd *end) {
+    int saw_writer = end ? (end->had_writer || pipe->writer_opens != end->writer_opens)
+                         : (pipe->anonymous || pipe->writer_opens != 0);
     return (pipe->data.used ? GUEST_EVENT_IN | GUEST_EVENT_RDNORM : 0) |
-           (pipe->writers ? 0 : GUEST_EVENT_HUP | GUEST_EVENT_RDHUP);
+           (!pipe->writers && saw_writer ? GUEST_EVENT_HUP | GUEST_EVENT_RDHUP : 0);
 }
 
 static uint32_t fifo_write_mask(const KernelSharedFifo *pipe) {
     return guest_poll_with_normal(kernel_pipe_write_ready(&pipe->data, pipe->readers != 0));
 }
 
-static uint32_t fifo_end_mask(const KernelSharedFifo *pipe, unsigned access) {
-    return (access != KOPEN_WRONLY ? fifo_read_mask(pipe) : 0) |
+static uint32_t fifo_end_mask(const KernelSharedFifo *pipe, const KernelSharedFifoEnd *end, unsigned access) {
+    return (access != KOPEN_WRONLY ? fifo_read_mask(pipe, end) : 0) |
            (access != KOPEN_RDONLY ? fifo_write_mask(pipe) : 0);
 }
 
@@ -268,7 +270,7 @@ uint32_t kernel_shared_fifo_ready(Instance *instance, KernelObjectId id, uint32_
     if (slot) {
         const KernelSharedFifoEnd *end = &instance->fifos->ends[slot - 1u];
         const KernelSharedFifo *pipe = &instance->fifos->pipes[end->pipe - 1u];
-        mask = fifo_end_mask(pipe, end->flags & KOPEN_ACCMODE);
+        mask = fifo_end_mask(pipe, end, end->flags & KOPEN_ACCMODE);
         *read_generation = pipe->read_generation;
         *write_generation = pipe->write_generation;
     }
@@ -286,7 +288,7 @@ int kernel_shared_fifo_watch_source(Instance *instance, KernelObjectId target, K
         const KernelSharedFifo *pipe = &store->pipes[end->pipe - 1u];
         *source = pipe_source(store, pipe);
         *access = end->flags & KOPEN_ACCMODE;
-        *ready = fifo_end_mask(pipe, *access);
+        *ready = fifo_end_mask(pipe, end, *access);
     }
     unlock(instance);
     return slot != 0;
@@ -297,7 +299,7 @@ int kernel_shared_fifo_source_ready(Instance *instance, KernelObjectId source, u
     const KernelSharedFifo *pipe = &instance->fifos->pipes[source.index - 1];
     int live = pipe->inode && pipe->generation == source.generation;
     if (live) {
-        ready[0] = fifo_read_mask(pipe);
+        ready[0] = fifo_read_mask(pipe, NULL);
         ready[1] = fifo_write_mask(pipe);
     }
     unlock(instance);
@@ -311,7 +313,7 @@ static uint32_t file_poll(void *object) {
     lock(instance);
     const KernelSharedFifoEnd *end = end_of(file);
     const KernelSharedFifo *pipe = &instance->fifos->pipes[end->pipe - 1u];
-    uint32_t mask = fifo_end_mask(pipe, end->flags & KOPEN_ACCMODE);
+    uint32_t mask = fifo_end_mask(pipe, end, end->flags & KOPEN_ACCMODE);
     unlock(instance);
     return mask;
 }
@@ -564,7 +566,7 @@ static uint32_t install_end(Instance *instance, KernelObjectId id, uint32_t pipe
     KernelSharedFifos *store = instance->fifos;
     uint32_t end_slot = KERNEL_SLOT_POOL_ALLOC(store, end_pool, KERNEL_PIPE_ENDS);
     if (!end_slot) return 0;
-    store->ends[end_slot - 1u] = (KernelSharedFifoEnd){.id = id, .pipe = pipe_slot, .flags = flags};
+    store->ends[end_slot - 1u] = (KernelSharedFifoEnd){.id = id, .pipe = pipe_slot, .flags = flags, .had_writer = 1};
     kernel_object_set_slot(instance->objects, id, end_slot);
     return end_slot;
 }
@@ -1077,6 +1079,9 @@ static int open_named(Instance *instance, KernelObjectId id, uint64_t device, ui
             }
             peers = access == KOPEN_RDONLY ? pipe->writer_opens : pipe->reader_opens;
             partnered = access == KOPEN_RDONLY ? pipe->writers != 0 : pipe->readers != 0;
+            KernelSharedFifoEnd *end = &store->ends[end_slot - 1u];
+            end->writer_opens = pipe->writer_opens;
+            end->had_writer = (uint8_t)(access != KOPEN_RDONLY || pipe->writers != 0);
             if (access != KOPEN_WRONLY) {
                 if (!pipe->readers++) wake |= GUEST_EVENT_OUT;
                 ++pipe->reader_opens;

@@ -65,6 +65,8 @@ typedef struct {
     KernelObjectId id;
     uint32_t pipe; // index + 1 while its description exists
     unsigned flags;
+    uint64_t writer_opens; // pipe->writer_opens at open time (for named FIFO POLLHUP semantics)
+    uint8_t had_writer;    // 1 if anonymous pipe or a writer was already open when this end opened
     GuestFileAsync async;
     uint32_t async_next;
 } KernelSharedFifoEnd;

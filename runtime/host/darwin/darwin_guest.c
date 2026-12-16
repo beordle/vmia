@@ -72,6 +72,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -1266,9 +1267,21 @@ int darwin_guest_checkpoint_restored(void) {
         int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
         int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
         if (in_dup >= 0 && out_dup >= 0) {
+            GuestFileDescription *notify = guest_file_retain(master);
             if (posix_pty_bridge_attach(master, in_dup, out_dup, -1)) {
                 close(in_dup);
                 close(out_dup);
+                guest_file_release(notify);
+            } else {
+                struct winsize ws = {.ws_col = 80, .ws_row = 24};
+                if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws)) {
+                    ws.ws_col = 80;
+                    ws.ws_row = 24;
+                }
+                unsigned cols = ws.ws_col ? ws.ws_col : 80;
+                unsigned rows = ws.ws_row ? ws.ws_row : 24;
+                (void)kernel_pty_console_attached(guest_file_resource(notify), cols, rows);
+                guest_file_release(notify);
             }
         } else {
             if (in_dup >= 0) close(in_dup);
