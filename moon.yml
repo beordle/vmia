@@ -71,6 +71,54 @@ tasks:
       - 'runtime/sources.txt'
       - 'tests/core/test_host_gles.c'
 
+  unit-vk-procs:
+    script: |
+      set -eu
+      python3 runtime/tools/gen_vk_procs.py --check
+      python3 runtime/tools/gen_gles_procs.py --check
+    inputs:
+      - 'runtime/tools/gen_vk_procs.py'
+      - 'runtime/tools/gen_gles_procs.py'
+      - 'runtime/guest/vulkan/vk_icd.c'
+      - 'runtime/guest/vulkan/vk_procs_gen.inc'
+      - 'runtime/guest/gles/gles2.c'
+      - 'runtime/guest/gles/gles_procs_gen.inc'
+
+  unit-webgpu-vk:
+    command: 'node tests/wasm/webgpu_vk_graphics.mjs'
+    inputs:
+      - 'runtime/embed/web/webgpu_vk.mjs'
+      - 'runtime/embed/web/glsl2wgsl.wasm'
+      - 'tests/wasm/webgpu_vk_graphics.mjs'
+
+  unit-host-vk-native:
+    script: |
+      set -eu
+      mkdir -p "$VMIA_MOON_OUT/vk-native"
+      if [ "$(uname -s)" = "Darwin" ]; then
+        LIB="$VMIA_MOON_OUT/vk-native/libMoltenVK.dylib"
+        cc -shared -fPIC -O1 -fsanitize=address,undefined -Wall -Wextra -Werror \
+          tests/vulkan/mock_vk_lib.c -o "$LIB"
+        cc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+          -Iruntime tests/vulkan/test_host_vk_native.c \
+          runtime/host/vulkan/host_vk_native.c runtime/host/vulkan/host_vk.c \
+          -o "$VMIA_MOON_OUT/vk-native/test_host_vk_native"
+        DYLD_LIBRARY_PATH="$VMIA_MOON_OUT/vk-native" "$VMIA_MOON_OUT/vk-native/test_host_vk_native" "$LIB"
+      else
+        LIB="$VMIA_MOON_OUT/vk-native/libvulkan.so.1"
+        cc -shared -fPIC -O1 -fsanitize=address,undefined -Wall -Wextra -Werror \
+          tests/vulkan/mock_vk_lib.c -o "$LIB"
+        cc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+          -Iruntime tests/vulkan/test_host_vk_native.c \
+          runtime/host/vulkan/host_vk_native.c runtime/host/vulkan/host_vk.c -ldl \
+          -o "$VMIA_MOON_OUT/vk-native/test_host_vk_native"
+        LD_LIBRARY_PATH="$VMIA_MOON_OUT/vk-native" "$VMIA_MOON_OUT/vk-native/test_host_vk_native" "$LIB"
+      fi
+    inputs:
+      - 'runtime/host/vulkan/**/*'
+      - 'tests/vulkan/mock_vk_lib.c'
+      - 'tests/vulkan/test_host_vk_native.c'
+
   unit-core:
     script: |
       set -eu
@@ -1367,7 +1415,7 @@ tasks:
   check-quick:
     command: 'true'
     inputs: []
-    deps: ['layout', 'unit-host-gles', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
+    deps: ['layout', 'unit-host-gles', 'unit-vk-procs', 'unit-webgpu-vk', 'unit-host-vk-native', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
 
   release-preflight:
     command: 'sh tests/release/preflight.sh'
