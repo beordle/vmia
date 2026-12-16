@@ -34,14 +34,16 @@ GitHub 的合并队列只给组织拥有的公开仓库（或 Enterprise Cloud �
 作者有写权限（`OWNER`/`MEMBER`/`COLLABORATOR`）。fork 的 pull request 和草稿不动。打开 auto-merge 只是
 "检查全绿就合"，必需的检查一个不少。
 
-- 用 `pull_request_target`，这样才能改 pull request；它不 checkout、不运行 pull request 的任何代码，
-  跑在 GitHub 托管的 runner 上，不经过项目 runner 的守门脚本。
+- 用 `pull_request`，不用 `pull_request_target`：公开仓库上 GitHub 默认拒绝 `pull_request_target`，
+  要在 Actions 策略里另行放开（第一次运行就是 startup failure，注解原话如此）。本仓库分支的 pull request
+  在 `pull_request` 下拿得到仓库的 secret；fork 的拿不到，条件本来也不理它。作业不 checkout、不运行
+  pull request 的任何代码，跑在 GitHub 托管的 runner 上，不经过项目 runner 的守门脚本。
 - 用维护者的令牌（secret `AUTO_MERGE_TOKEN`，fine-grained，只给本仓库 Pull requests 与 Contents 的读写），
   不用 `GITHUB_TOKEN`：由 `GITHUB_TOKEN` 打开的 auto-merge，合入算 Actions 机器人的推送，GitHub 不为它
   启动任何工作流，main 上的全套、macOS 和官网部署就都不跑了。没有这个 secret 时作业失败并说明原因，
   不会悄悄退回 `GITHUB_TOKEN`。
 - 没做的：草稿转为就绪之外，事后手动关掉的 auto-merge 不会再被打开（作业只在上面三个事件触发）。
-- 没验证的：写这一节时 secret 还没配，第一次真正运行要等它配好之后的下一个 pull request。
+- 没验证的：secret 已配；改用 `pull_request` 后第一次真正运行，是这一改动合入之后的下一个 pull request。
 
 仓库转到一个组织下以后（名字定了再做），在规则集里加 "Require merge queue"：`merge_group` 的触发、
 `merge queue` 检查和守门脚本都已就绪，不用再改。
@@ -307,5 +309,8 @@ worker; the shared cache of objects (`tools/objects.sh`) is per runner.
   jobs, their `if`s and the matrix are checked by actionlint alone, and the first runs build
   without a cache until the daily run on main saves one under the new keys.
 - The ARM64 jobs ran once, before the fixes of section 6.3; the fixes have not run there.
-- `ubuntu-22.04`'s qemu-user (6.2) may lack a CPU model X names (`neoverse-n1`); the daily run will
-  say.
+- `ubuntu-22.04`'s qemu-user (6.2) cannot run X's aarch64 guests: QEMU before 8.0 keeps a descriptor
+  for every page a guest reserves, and the engine's windows (2^40 bytes, chunked) took it past 9 GiB
+  in seconds (6.2 and Debian 12's 7.2, by hand); the first daily run's X there was killed by the
+  hosted machine running out of memory, twice. `tests/arch/run.sh` now skips those guests below 8.0
+  and says so; on `ubuntu-22.04` X runs its translator tests and the host-emit tests alone.
