@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -270,10 +271,26 @@ static int proxy_buffer_create_shared(void *vctx, uint64_t length, uint32_t opti
         if (!page) page = 16384;
         size_t aligned = ((size_t)length + page - 1) & ~(page - 1);
         if (!aligned) aligned = page;
-        char tmpl[] = "/tmp/vmia-gpu-XXXXXX";
-        int fd = mkstemp(tmpl);
-        if (fd < 0) return -1;
-        unlink(tmpl);
+        static uint32_t proxy_shm_seq = 0;
+        int fd = -1;
+        unsigned pid = (unsigned)getpid() & 0xfffffu;
+        for (int attempt = 0; attempt < 4 && fd < 0; ++attempt) {
+            uint32_t seq = __atomic_add_fetch(&proxy_shm_seq, 1, __ATOMIC_RELAXED);
+            char name[32];
+            snprintf(name, sizeof(name), "/vp-%x-%x", pid, seq);
+            fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+            if (fd >= 0) {
+                shm_unlink(name);
+                break;
+            }
+            if (errno != EEXIST) break;
+        }
+        if (fd < 0) {
+            char tmpl[] = "/tmp/vmia-gpu-XXXXXX";
+            fd = mkstemp(tmpl);
+            if (fd < 0) return -1;
+            unlink(tmpl);
+        }
         if (ftruncate(fd, (off_t)aligned) != 0) {
             close(fd);
             return -1;

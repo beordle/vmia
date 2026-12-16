@@ -13374,15 +13374,19 @@ static int darwin_ulock_owner_error(KernelTask *task, uint64_t address, uint32_t
     // names use both bits, so reconstruct the owner with | 3 as XNU does.
     uint32_t owner = word | 3u;
     if (owner == UINT32_MAX) return -LINUX_ESRCH;
-    if (owner == DARWIN_THREAD_SELF) {
-        // The initial thread's reserved name is materialized as a port only
-        // when mach_thread_self or task_threads first asks for a send right.
-        for (KernelTask *thread = task->process->tasks; thread; thread = thread->next_task)
-            if (thread->tid == task->process->pid && !thread->exiting) return 0;
-    }
     DarwinAbiState *state = &task->process->darwin;
     int lock_abi = state->abi_lock_ready && !task->darwin.abi_lock_held;
     if (lock_abi) kernel_darwin_abi_lock(task->process);
+    if (owner == DARWIN_THREAD_SELF) {
+        // The initial thread's reserved name is materialized as a port only
+        // when mach_thread_self or task_threads first asks for a send right.
+        for (KernelTask *thread = task->process->tasks; thread; thread = thread->next_task) {
+            if (thread->tid == task->process->pid && !thread->exiting) {
+                if (lock_abi) kernel_darwin_abi_unlock(task->process);
+                return 0;
+            }
+        }
+    }
     DarwinPort *port = darwin_port(state, owner);
     int dead = !port || port->kind != DARWIN_PORT_THREAD;
     if (lock_abi) kernel_darwin_abi_unlock(task->process);

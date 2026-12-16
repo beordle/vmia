@@ -130,14 +130,20 @@ static uint32_t alloc_handle(KernelGpuContext *ctx, uint32_t kind, uint64_t size
         ctx->objects = calloc(VMIA_GPU_MAX_HANDLES, sizeof(KernelGpuObject));
         if (!ctx->objects) return 0;
         ctx->capacity = VMIA_GPU_MAX_HANDLES;
+        ctx->next_handle = 1;
     }
-    for (uint32_t i = 1; i < ctx->capacity; ++i) {
+    uint32_t start = ctx->next_handle;
+    if (start == 0 || start >= ctx->capacity) start = 1;
+    for (uint32_t n = 0; n < ctx->capacity - 1; ++n) {
+        uint32_t i = start + n;
+        if (i >= ctx->capacity) i -= (ctx->capacity - 1);
         if (ctx->objects[i].kind == VMIA_GPU_OBJ_NONE) {
             ctx->objects[i] = (KernelGpuObject){
                 .kind = kind,
                 .size = size,
                 .backend_obj = backend_obj,
             };
+            ctx->next_handle = (i + 1 < ctx->capacity) ? (i + 1) : 1;
             return i;
         }
     }

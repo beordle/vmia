@@ -793,6 +793,7 @@ struct KernelGpuContext {
     void *backend_ctx;
     KernelGpuObject *objects;
     uint32_t capacity;
+    uint32_t next_handle;
     uint64_t next_fence;
     uint64_t last_submitted_fence;
     uint64_t completed_fence;
