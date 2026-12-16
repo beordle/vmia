@@ -282,7 +282,7 @@ typedef struct {
 } VmiaDescSet;
 
 typedef struct {
-    uint32_t kind; // 1=dispatch, 2=copy
+    uint32_t kind; // 1=dispatch, 2=copy, 3=begin_rp, 4=end_rp, 5=draw, 6=draw_indexed, 7=copy_buf_to_img
     uint32_t pipe_id;
     uint32_t gx, gy, gz;
     VkWireBinding bindings[VK_MAX_BINDINGS];
@@ -291,6 +291,12 @@ typedef struct {
     uint32_t push_len;
     uint32_t src_id, dst_id;
     uint64_t src_off, dst_off, copy_size;
+    VkWireRenderPassBegin rp;
+    uint32_t vcnt, icnt, first_v, first_i;
+    int32_t voff;
+    uint32_t ibuf_id, idx_type;
+    uint32_t vbufs[16];
+    uint32_t nvbuf;
 } VmiaRecordedOp;
 
 typedef struct {
@@ -298,6 +304,10 @@ typedef struct {
     VmiaDevice *dev;
     VmiaPipeline *bound_pipe;
     VmiaDescSet *bound_set;
+    uint32_t bound_vbufs[16];
+    uint32_t bound_nvbuf;
+    uint32_t bound_ibuf;
+    uint32_t bound_itype;
     unsigned char push[256];
     uint32_t push_len;
     VmiaRecordedOp *ops;
@@ -598,11 +608,13 @@ static VkResult vkFlushMappedMemoryRanges_impl(VmiaDevice *dev, uint32_t count, 
 
 static VkResult vkCreateShaderModule_impl(VmiaDevice *dev, const void *ci, const void *alloc, VmiaShader **out) {
     (void)alloc;
-    // VkShaderModuleCreateInfo: codeSize at offset 24, pCode at offset 32
+    // VkShaderModuleCreateInfo: 64-bit: codeSize(24), pCode(32); 32-bit: codeSize(12), pCode(16)
     const unsigned char *c = ci;
     size_t code_size; const void *code;
-    vk_memcpy(&code_size, c + 24, sizeof(code_size));
-    vk_memcpy(&code, c + 32, sizeof(code));
+    size_t off_sz = sizeof(void *) == 4 ? 12 : 24;
+    size_t off_pt = sizeof(void *) == 4 ? 16 : 32;
+    vk_memcpy(&code_size, c + off_sz, sizeof(code_size));
+    vk_memcpy(&code, c + off_pt, sizeof(code));
     VmiaShader *s = vk_alloc(sizeof(*s));
     if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->id = dev->inst->transport.next_id++;
@@ -612,6 +624,7 @@ static VkResult vkCreateShaderModule_impl(VmiaDevice *dev, const void *ci, const
     vk_memcpy(p + 0, &s->id, 4);
     vk_memcpy(p + 4, &ulen, 4);
     vk_memcpy(p + 8, code, ulen);
+    transport_submit(&dev->inst->transport, 0);
     *out = s;
     return VK_SUCCESS;
 }
@@ -670,7 +683,8 @@ static void vkDestroyPipeline_impl(VmiaDevice *dev, VmiaPipeline *pipe, const vo
 static VkResult vkAllocateDescriptorSets_impl(VmiaDevice *dev, const void *ai, VmiaDescSet **out) {
     (void)dev;
     uint32_t count;
-    vk_memcpy(&count, (const unsigned char *)ai + 24, 4);
+    size_t off_cnt = sizeof(void *) == 4 ? 16 : 24;
+    vk_memcpy(&count, (const unsigned char *)ai + off_cnt, 4);
     for (uint32_t i = 0; i < count; ++i) {
         out[i] = vk_alloc(sizeof(VmiaDescSet));
         if (!out[i]) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -704,7 +718,8 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
 
 static VkResult vkAllocateCommandBuffers_impl(VmiaDevice *dev, const void *ai, VmiaCmdBuf **out) {
     uint32_t count;
-    vk_memcpy(&count, (const unsigned char *)ai + 28, 4);
+    size_t off_cnt = sizeof(void *) == 4 ? 20 : 28;
+    vk_memcpy(&count, (const unsigned char *)ai + off_cnt, 4);
     for (uint32_t i = 0; i < count; ++i) {
         VmiaCmdBuf *cb = vk_alloc(sizeof(*cb));
         if (!cb) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -801,13 +816,16 @@ static void vkCmdPipelineBarrier_impl(VmiaCmdBuf *cb, uint32_t a, uint32_t b, ui
 static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *submits, VmiaFence *fence) {
     VkTransport *t = &q->dev->inst->transport;
     if (t->lost) return VK_ERROR_DEVICE_LOST;
-    // VkSubmitInfo (72 bytes): commandBufferCount at 40, pCommandBuffers at 48
+    // VkSubmitInfo: 64-bit stride=72 (cbCnt=40, pCbs=48); 32-bit stride=36 (cbCnt=20, pCbs=24)
+    size_t stride = sizeof(void *) == 4 ? 36u : 72u;
+    size_t off_cnt = sizeof(void *) == 4 ? 20u : 40u;
+    size_t off_cbs = sizeof(void *) == 4 ? 24u : 48u;
     const unsigned char *sbase = submits;
     for (uint32_t i = 0; i < count; ++i) {
-        const unsigned char *si = sbase + i * 72u;
+        const unsigned char *si = sbase + i * stride;
         uint32_t cb_count; VmiaCmdBuf *const *cbs;
-        vk_memcpy(&cb_count, si + 40, 4);
-        vk_memcpy(&cbs, si + 48, sizeof(cbs));
+        vk_memcpy(&cb_count, si + off_cnt, 4);
+        vk_memcpy(&cbs, si + off_cbs, sizeof(cbs));
         for (uint32_t j = 0; j < cb_count; ++j) {
             VmiaCmdBuf *cb = cbs[j];
             for (uint32_t k = 0; k < cb->op_count; ++k) {
@@ -832,6 +850,51 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
                     vk_memcpy(p + 8, &op->src_off, 8);
                     vk_memcpy(p + 16, &op->dst_off, 8);
                     vk_memcpy(p + 24, &op->copy_size, 8);
+                } else if (op->kind == 3) {
+                    unsigned char *p = transport_begin(t, VK_OP_BEGIN_RENDER_PASS, sizeof(VkWireRenderPassBegin));
+                    if (!p) return VK_ERROR_DEVICE_LOST;
+                    vk_memcpy(p, &op->rp, sizeof(VkWireRenderPassBegin));
+                } else if (op->kind == 4) {
+                    if (!transport_begin(t, VK_OP_END_RENDER_PASS, 0)) return VK_ERROR_DEVICE_LOST;
+                } else if (op->kind == 5) {
+                    size_t vbytes = op->nvbuf * 4u;
+                    size_t bbytes = op->nbind * sizeof(VkWireBinding);
+                    unsigned char *p = transport_begin(t, VK_OP_DRAW, 28u + vbytes + bbytes);
+                    if (!p) return VK_ERROR_DEVICE_LOST;
+                    vk_memcpy(p + 0, &op->pipe_id, 4);
+                    vk_memcpy(p + 4, &op->vcnt, 4);
+                    vk_memcpy(p + 8, &op->icnt, 4);
+                    vk_memcpy(p + 12, &op->first_v, 4);
+                    vk_memcpy(p + 16, &op->first_i, 4);
+                    vk_memcpy(p + 20, &op->nvbuf, 4);
+                    vk_memcpy(p + 24, &op->nbind, 4);
+                    if (vbytes) vk_memcpy(p + 28, op->vbufs, vbytes);
+                    if (bbytes) vk_memcpy(p + 28 + vbytes, op->bindings, bbytes);
+                } else if (op->kind == 6) {
+                    size_t vbytes = op->nvbuf * 4u;
+                    size_t bbytes = op->nbind * sizeof(VkWireBinding);
+                    unsigned char *p = transport_begin(t, VK_OP_DRAW_INDEXED, 40u + vbytes + bbytes);
+                    if (!p) return VK_ERROR_DEVICE_LOST;
+                    vk_memcpy(p + 0, &op->pipe_id, 4);
+                    vk_memcpy(p + 4, &op->vcnt, 4);
+                    vk_memcpy(p + 8, &op->icnt, 4);
+                    vk_memcpy(p + 12, &op->first_v, 4);
+                    vk_memcpy(p + 16, &op->voff, 4);
+                    vk_memcpy(p + 20, &op->first_i, 4);
+                    vk_memcpy(p + 24, &op->ibuf_id, 4);
+                    vk_memcpy(p + 28, &op->idx_type, 4);
+                    vk_memcpy(p + 32, &op->nvbuf, 4);
+                    vk_memcpy(p + 36, &op->nbind, 4);
+                    if (vbytes) vk_memcpy(p + 40, op->vbufs, vbytes);
+                    if (bbytes) vk_memcpy(p + 40 + vbytes, op->bindings, bbytes);
+                } else if (op->kind == 7) {
+                    unsigned char *p = transport_begin(t, VK_OP_COPY_BUFFER_TO_IMAGE, 20);
+                    if (!p) return VK_ERROR_DEVICE_LOST;
+                    vk_memcpy(p + 0, &op->src_id, 4);
+                    vk_memcpy(p + 4, &op->dst_id, 4);
+                    vk_memcpy(p + 8, &op->gx, 4);
+                    vk_memcpy(p + 12, &op->gy, 4);
+                    vk_memcpy(p + 16, &op->gz, 4);
                 }
             }
         }
@@ -1084,11 +1147,35 @@ static void vkDestroySampler_impl(VmiaDevice *d, VmiaSampler *s, const void *all
 }
 
 static VkResult vkCreateFramebuffer_impl(VmiaDevice *d, const void *ci_raw, const void *alloc, VmiaFramebuffer **out) {
-    (void)d; (void)ci_raw; (void)alloc;
+    (void)d; (void)alloc;
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     VmiaFramebuffer *fb = vk_alloc(sizeof(VmiaFramebuffer));
     if (!fb) return VK_ERROR_OUT_OF_HOST_MEMORY;
     vk_memset(fb, 0, sizeof(*fb));
+    if (ci_raw) {
+        // VkFramebufferCreateInfo: 32-bit: attachmentCount(24), pAttachments(28), width(32), height(36)
+        //                          64-bit: attachmentCount(32), pAttachments(40), width(48), height(52)
+        const unsigned char *ci = ci_raw;
+        uint32_t acnt = 0;
+        const unsigned char *atts = NULL;
+        size_t off_ac = sizeof(void *) == 4 ? 24 : 32;
+        size_t off_pa = sizeof(void *) == 4 ? 28 : 40;
+        size_t off_w  = sizeof(void *) == 4 ? 32 : 48;
+        vk_memcpy(&acnt, ci + off_ac, 4);
+        vk_memcpy(&atts, ci + off_pa, sizeof(atts));
+        vk_memcpy(&fb->width, ci + off_w, 4);
+        vk_memcpy(&fb->height, ci + off_w + 4, 4);
+        if (atts && acnt >= 1) {
+            VmiaImageView *iv0 = NULL;
+            vk_memcpy(&iv0, atts, sizeof(iv0));
+            if (iv0 && iv0->img) fb->color_img_id = iv0->img->id;
+            if (acnt >= 2) {
+                VmiaImageView *iv1 = NULL;
+                vk_memcpy(&iv1, atts + 8, sizeof(iv1)); // VkImageView is uint64_t non-dispatchable handle on 32-bit too
+                if (iv1 && iv1->img) fb->depth_img_id = iv1->img->id;
+            }
+        }
+    }
     *out = fb;
     return VK_SUCCESS;
 }
@@ -1098,37 +1185,158 @@ static void vkDestroyFramebuffer_impl(VmiaDevice *d, VmiaFramebuffer *fb, const 
     if (fb) vk_free(fb);
 }
 
-static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, void *cache, uint32_t cnt, const void *cis,
+static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, void *cache, uint32_t cnt, const void *cis_raw,
                                                const void *alloc, VmiaPipeline **out) {
-    (void)cache; (void)cis; (void)alloc;
+    (void)cache; (void)alloc;
     if (!d || !out) return VK_ERROR_INITIALIZATION_FAILED;
+    // VkGraphicsPipelineCreateInfo: 32-bit: stageCount(12), pStages(16); 64-bit: stageCount(20), pStages(24)
+    // VkPipelineShaderStageCreateInfo: 32-bit stride=32 (stage=12, module=16); 64-bit stride=48 (stage=20, module=24)
+    size_t ci_stride = sizeof(void *) == 4 ? 88 : 144;
+    size_t off_sc = sizeof(void *) == 4 ? 12 : 20;
+    size_t off_ps = sizeof(void *) == 4 ? 16 : 24;
+    size_t st_stride = sizeof(void *) == 4 ? 32 : 48;
+    size_t st_stage = sizeof(void *) == 4 ? 12 : 20;
+    size_t st_mod = sizeof(void *) == 4 ? 16 : 24;
+    const unsigned char *cis = cis_raw;
     for (uint32_t i = 0; i < cnt; ++i) {
         VmiaPipeline *pl = vk_alloc(sizeof(VmiaPipeline));
         if (!pl) return VK_ERROR_OUT_OF_HOST_MEMORY;
         pl->id = d->inst->transport.next_id++;
+        VkWireGraphicsPipelineDesc desc;
+        vk_memset(&desc, 0, sizeof(desc));
+        desc.pipe_id = pl->id;
+        desc.color_format = 37; // VK_FORMAT_R8G8B8A8_UNORM
+        desc.topology = 3;      // triangle-list
+        if (cis) {
+            const unsigned char *ci = cis + i * ci_stride;
+            uint32_t scnt = 0;
+            const unsigned char *stages = NULL;
+            vk_memcpy(&scnt, ci + off_sc, 4);
+            vk_memcpy(&stages, ci + off_ps, sizeof(stages));
+            if (stages) {
+                for (uint32_t s = 0; s < scnt && s < 4; ++s) {
+                    const unsigned char *st = stages + s * st_stride;
+                    uint32_t flag = 0;
+                    VmiaShader *sh = NULL;
+                    vk_memcpy(&flag, st + st_stage, 4);
+                    vk_memcpy(&sh, st + st_mod, sizeof(sh));
+                    if (sh) {
+                        if (flag & 0x01) desc.vs_shader_id = sh->id;
+                        if (flag & 0x10) desc.fs_shader_id = sh->id;
+                    }
+                }
+            }
+        }
+        unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_GRAPHICS_PIPELINE, sizeof(desc));
+        if (p) {
+            vk_memcpy(p, &desc, sizeof(desc));
+            transport_submit(&d->inst->transport, 0);
+        }
         out[i] = pl;
     }
     return VK_SUCCESS;
 }
 
-static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi, uint32_t contents) { (void)cb; (void)bi; (void)contents; }
-static void vkCmdEndRenderPass_impl(VmiaCmdBuf *cb) { (void)cb; }
+static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32_t contents) {
+    (void)contents;
+    if (!cb || !bi_raw) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 3;
+    // VkRenderPassBeginInfo: 32-bit: framebuffer(16), clearValueCount(40), pClearValues(44)
+    //                        64-bit: framebuffer(24), clearValueCount(48), pClearValues(56)
+    const unsigned char *bi = bi_raw;
+    VmiaFramebuffer *fb = NULL;
+    uint32_t ccnt = 0;
+    const float *cvals = NULL;
+    size_t off_fb = sizeof(void *) == 4 ? 16 : 24;
+    size_t off_cc = sizeof(void *) == 4 ? 40 : 48;
+    size_t off_cv = sizeof(void *) == 4 ? 44 : 56;
+    vk_memcpy(&fb, bi + off_fb, sizeof(fb));
+    vk_memcpy(&ccnt, bi + off_cc, 4);
+    vk_memcpy(&cvals, bi + off_cv, sizeof(cvals));
+    if (fb) {
+        op->rp.color_img_id = fb->color_img_id;
+        op->rp.depth_img_id = fb->depth_img_id;
+    }
+    if (ccnt >= 1 && cvals) {
+        op->rp.flags |= 1u;
+        op->rp.clear_r = cvals[0];
+        op->rp.clear_g = cvals[1];
+        op->rp.clear_b = cvals[2];
+        op->rp.clear_a = cvals[3];
+    }
+}
+
+static void vkCmdEndRenderPass_impl(VmiaCmdBuf *cb) {
+    if (!cb) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (op) op->kind = 4;
+}
+
 static void vkCmdBindVertexBuffers_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, void *const *bufs, const VkDeviceSize *offs) {
-    (void)cb; (void)first; (void)cnt; (void)bufs; (void)offs;
+    (void)offs;
+    if (!cb || !bufs) return;
+    for (uint32_t i = 0; i < cnt && first + i < 16; ++i) {
+        VmiaBuffer *b = bufs[i];
+        cb->bound_vbufs[first + i] = b ? b->id : 0;
+        if (first + i + 1 > cb->bound_nvbuf) cb->bound_nvbuf = first + i + 1;
+    }
 }
+
 static void vkCmdBindIndexBuffer_impl(VmiaCmdBuf *cb, void *buf, VkDeviceSize off, uint32_t type) {
-    (void)cb; (void)buf; (void)off; (void)type;
+    (void)off;
+    if (!cb) return;
+    VmiaBuffer *b = buf;
+    cb->bound_ibuf = b ? b->id : 0;
+    cb->bound_itype = type;
 }
+
 static void vkCmdSetViewport_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, const void *vp) { (void)cb; (void)first; (void)cnt; (void)vp; }
 static void vkCmdSetScissor_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, const void *sc) { (void)cb; (void)first; (void)cnt; (void)sc; }
+
 static void vkCmdDraw_impl(VmiaCmdBuf *cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
-    (void)cb; (void)vc; (void)ic; (void)fv; (void)fi;
+    if (!cb || !cb->bound_pipe) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 5;
+    op->pipe_id = cb->bound_pipe->id;
+    op->vcnt = vc; op->icnt = ic ? ic : 1; op->first_v = fv; op->first_i = fi;
+    op->nvbuf = cb->bound_nvbuf;
+    if (op->nvbuf) vk_memcpy(op->vbufs, cb->bound_vbufs, op->nvbuf * 4u);
+    if (cb->bound_set) {
+        op->nbind = cb->bound_set->count;
+        vk_memcpy(op->bindings, cb->bound_set->bindings, op->nbind * sizeof(VkWireBinding));
+    }
 }
+
 static void vkCmdDrawIndexed_impl(VmiaCmdBuf *cb, uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t finst) {
-    (void)cb; (void)ic; (void)inst; (void)fi; (void)vo; (void)finst;
+    if (!cb || !cb->bound_pipe) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 6;
+    op->pipe_id = cb->bound_pipe->id;
+    op->vcnt = ic; op->icnt = inst ? inst : 1; op->first_v = fi; op->voff = vo; op->first_i = finst;
+    op->ibuf_id = cb->bound_ibuf; op->idx_type = cb->bound_itype;
+    op->nvbuf = cb->bound_nvbuf;
+    if (op->nvbuf) vk_memcpy(op->vbufs, cb->bound_vbufs, op->nvbuf * 4u);
+    if (cb->bound_set) {
+        op->nbind = cb->bound_set->count;
+        vk_memcpy(op->bindings, cb->bound_set->bindings, op->nbind * sizeof(VkWireBinding));
+    }
 }
+
 static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VmiaBuffer *src, VmiaImage *dst, uint32_t layout, uint32_t cnt, const void *reg) {
-    (void)cb; (void)src; (void)dst; (void)layout; (void)cnt; (void)reg;
+    (void)layout; (void)cnt; (void)reg;
+    if (!cb || !src || !dst) return;
+    VmiaRecordedOp *op = cb_push_op(cb);
+    if (!op) return;
+    op->kind = 7;
+    op->src_id = src->id;
+    op->dst_id = dst->id;
+    op->gx = dst->width;
+    op->gy = dst->height;
+    op->gz = dst->width * 4u;
 }
 
 // ---- Khronos Loader ICD exports -----------------------------------------------------------------
