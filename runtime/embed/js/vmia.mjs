@@ -1007,8 +1007,8 @@ export class Vmia {
         let sharedMem = null;
         if (isShared) {
           sharedMem = new WebAssembly.Memory({
-            initial: Math.max(sharedSpec.initial, 16),
-            maximum: Math.max(sharedSpec.maximum, 4096),
+            initial: sharedSpec.initial,
+            maximum: sharedSpec.maximum,
             shared: true,
           });
         }
