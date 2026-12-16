@@ -1024,9 +1024,8 @@ static int64_t vm_spawn_thread_impl(Wasm32Vm *r, uint32_t fn_idx, uint32_t stack
     if (ptid_addr && (size_t)ptid_addr + 4u <= mb) {
         __atomic_store_n((volatile uint32_t *)(r->mem + ptid_addr), (uint32_t)tid, __ATOMIC_RELEASE);
     }
-    if (ctid_addr && (size_t)ctid_addr + 4u <= mb) {
-        __atomic_store_n((volatile uint32_t *)(r->mem + ctid_addr), (uint32_t)tid, __ATOMIC_RELEASE);
-    }
+    /* Do NOT write *ctid here: musl passes ctid = &__thread_list_lock with CLONE_CHILD_CLEARTID
+     * (without CLONE_CHILD_SETTID), so ctid must only be cleared + futex-woken on thread exit! */
 
     /* Carve isolated 64B async_base + guest TLS block from top of child's stack (zero memory growth) */
     WasmGlobalSlot *ts_g = inst_find_global_export(r->main_inst, "__tls_size");
