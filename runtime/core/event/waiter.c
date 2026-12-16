@@ -42,7 +42,7 @@ void kernel_blocker_signal(KernelThreadBlocker *b, uint32_t events) {
     atomic_store_explicit(&b->signaled, 1, memory_order_release);
     cb = b->wake_cb;
     ctx = b->wake_ctx;
-    kernel_cond_signal(&b->cond);
+    if (b->waiting) kernel_cond_signal(&b->cond);
     kernel_mutex_unlock(&b->lock);
     if (cb) cb(ctx, events);
 }
@@ -63,10 +63,15 @@ static int wait(KernelThreadBlocker *b, int64_t deadline_ns, KernelTask *task, i
             break;
         }
         int64_t rem = deadline_ns < 0 ? -1 : deadline_ns - kernel_clock_monotonic_ns();
-        if (deadline_ns >= 0 && rem <= 0) result = -LINUX_ETIMEDOUT;
-        else if (task) result = kernel_cond_wait_guest(&b->cond, &b->lock, task, rem);
-        else if (rem < 0) result = kernel_cond_wait(&b->cond, &b->lock);
-        else result = kernel_cond_wait_ns(&b->cond, &b->lock, rem);
+        if (deadline_ns >= 0 && rem <= 0) {
+            result = -LINUX_ETIMEDOUT;
+        } else {
+            ++b->waiting;
+            if (task) result = kernel_cond_wait_guest(&b->cond, &b->lock, task, rem);
+            else if (rem < 0) result = kernel_cond_wait(&b->cond, &b->lock);
+            else result = kernel_cond_wait_ns(&b->cond, &b->lock, rem);
+            --b->waiting;
+        }
         // A host timeout can end marginally before the deadline; only the deadline decides.
         if (result == -LINUX_ETIMEDOUT && kernel_clock_monotonic_ns() < deadline_ns) result = 0;
         if (result) break;

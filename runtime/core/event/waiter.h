@@ -38,6 +38,7 @@ typedef struct KernelThreadBlocker {
     RecordProducer producer; // first publisher, immutable until reset
     uint64_t published_ns;
     _Atomic int signaled; // scheduler observes readiness without taking every blocker lock
+    int waiting;          // non-zero while a thread is asleep inside cond_wait under lock
     uint32_t events;
     KernelWakeCallback wake_cb;
     void *wake_ctx;

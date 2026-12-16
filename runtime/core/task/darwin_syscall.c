@@ -2609,6 +2609,7 @@ typedef struct DarwinMachPacket {
     uint64_t record_sequence;
     unsigned char *forwarded;
     int from_channel;
+    uint8_t pooled;
     DarwinMachHeader header;
     uint32_t audit[8];
     uint32_t backup_name;
@@ -2617,9 +2618,55 @@ typedef struct DarwinMachPacket {
     unsigned char body[];
 } DarwinMachPacket;
 
+enum { DARWIN_MACH_PKT_POOL_BODY = 256, DARWIN_MACH_PKT_POOL_MAX = 32 };
+
+static DarwinMachPacket *darwin_mach_packet_alloc(DarwinAbiState *state, size_t body_bytes) {
+    if (body_bytes <= DARWIN_MACH_PKT_POOL_BODY) {
+        if (state && state->pkt_pool) {
+            DarwinMachPacket *p = state->pkt_pool;
+            state->pkt_pool = p->next;
+            --state->pkt_pool_count;
+            memset(p, 0, sizeof(*p));
+            p->pooled = 1;
+            return p;
+        }
+        DarwinMachPacket *p = calloc(1, sizeof(*p) + DARWIN_MACH_PKT_POOL_BODY);
+        if (p) p->pooled = 1;
+        return p;
+    }
+    return calloc(1, sizeof(DarwinMachPacket) + body_bytes);
+}
+
+static void darwin_mach_packet_free(DarwinAbiState *state, DarwinMachPacket *packet) {
+    if (!packet) return;
+    if (packet->pooled && state && state->pkt_pool_count < DARWIN_MACH_PKT_POOL_MAX) {
+        packet->next = state->pkt_pool;
+        state->pkt_pool = packet;
+        ++state->pkt_pool_count;
+        return;
+    }
+    free(packet);
+}
+
+static KernelThreadBlocker *darwin_task_blocker(KernelTask *task) {
+    if (!task) return NULL;
+    KernelThreadBlocker *b = task->darwin.wait_blocker;
+    if (!b) {
+        b = malloc(sizeof(*b));
+        if (!b) return NULL;
+        kernel_blocker_init(b);
+        task->darwin.wait_blocker = b;
+    } else {
+        b->wake_cb = NULL;
+        b->wake_ctx = NULL;
+        kernel_blocker_reset(b);
+    }
+    return b;
+}
+
 typedef struct DarwinMachWait {
     struct DarwinMachWait *next;
-    KernelThreadBlocker blocker;
+    KernelThreadBlocker *blocker;
     int result;
 } DarwinMachWait;
 
@@ -2643,7 +2690,7 @@ static void darwin_mach_pop(DarwinAbiState *state, const DarwinHost *darwin, Dar
     port->messages = packet->next;
     if (!port->messages) port->last_message = NULL;
     --port->message_count;
-    if (port->senders) kernel_blocker_signal(&port->senders->blocker, 0);
+    if (port->senders) kernel_blocker_signal(port->senders->blocker, 0);
     // Removing a packet only creates queue capacity. It does not change
     // membership in the active port list. Recheck for messages already
     // present at the last poll, including pending no-senders delivery.
@@ -2655,7 +2702,7 @@ static void darwin_mach_pop(DarwinAbiState *state, const DarwinHost *darwin, Dar
         if (darwin->service_discard) darwin->service_discard(packet->forwarded);
         free(packet->forwarded);
     }
-    free(packet);
+    darwin_mach_packet_free(state, packet);
 }
 
 static void darwin_mach_send_once_notify_channel(KernelChannels *channels, uint32_t channel) {
@@ -2808,11 +2855,11 @@ static void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, D
     }
     for (DarwinMachWait *wait = port->receivers; wait; wait = wait->next) {
         wait->result = MACH_RECEIVE_PORT_DIED;
-        kernel_blocker_signal(&wait->blocker, 0);
+        kernel_blocker_signal(wait->blocker, 0);
     }
     for (DarwinMachWait *wait = port->senders; wait; wait = wait->next) {
         wait->result = DARWIN_MACH_SEND_INVALID_DEST;
-        kernel_blocker_signal(&wait->blocker, 0);
+        kernel_blocker_signal(wait->blocker, 0);
     }
     kernel_darwin_workqueue_mach_removed(state, port->name);
     int had_kevent = 0;
@@ -2852,10 +2899,10 @@ static int darwin_port_set_member(DarwinAbiState *state, const uint64_t args[8],
     if (*members & member) return DARWIN_KERN_ALREADY_IN_SET;
     *members |= member;
     ++port->sets;
-    if (set->receivers) kernel_blocker_signal(&set->receivers->blocker, 0);
+    if (set->receivers) kernel_blocker_signal(set->receivers->blocker, 0);
     for (DarwinMachWait *wait = port->receivers; wait; wait = wait->next) {
         wait->result = MACH_RECEIVE_PORT_CHANGED;
-        kernel_blocker_signal(&wait->blocker, 0);
+        kernel_blocker_signal(wait->blocker, 0);
     }
     return DARWIN_KERN_SUCCESS;
 }
@@ -3229,14 +3276,14 @@ int kernel_darwin_receive_message(KernelTask *task, const DarwinHost *darwin,
 }
 
 static void darwin_mach_signal_receivers(DarwinAbiState *state, DarwinPort *port) {
-    if (port->receivers) kernel_blocker_signal(&port->receivers->blocker, 0);
+    if (port->receivers) kernel_blocker_signal(port->receivers->blocker, 0);
     if (port->sets) {
         size_t slot = port->slot;
         uint64_t member = UINT64_C(1) << (slot % 64);
         for (size_t i = 0; i < state->port_slots; ++i) {
             DarwinPort *set = darwin_port_at(state, i);
             if (set->members && (set->members[slot / 64] & member) && set->receivers)
-                kernel_blocker_signal(&set->receivers->blocker, 0);
+                kernel_blocker_signal(set->receivers->blocker, 0);
         }
     }
 }
@@ -4878,11 +4925,22 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
     if (header.size < sizeof(header) || header.size > MACH_MESSAGE_MAX) return MACH_SEND_INVALID_DATA;
     size_t length = header.size - sizeof(header);
     int complex = length && (header.bits & 0x80000000u);
+    size_t need = complex ? 2 * length : length;
+    unsigned char stack_buf[4096];
+    unsigned char *heap_buf = NULL;
     // Copy the user message once. A complex body needs scratch space to translate its descriptors.
-    unsigned char *original = length ? malloc(complex ? 2 * length : length) : NULL;
-    if (length && !original) return DARWIN_KERN_NO_SPACE;
+    unsigned char *original = NULL;
+    if (length) {
+        if (need <= sizeof(stack_buf)) {
+            original = stack_buf;
+        } else {
+            heap_buf = malloc(need);
+            if (!heap_buf) return DARWIN_KERN_NO_SPACE;
+            original = heap_buf;
+        }
+    }
     if (length && guest_copy_in(task->process->memory, address + sizeof(header), original, length)) {
-        free(original);
+        free(heap_buf);
         return MACH_SEND_INVALID_DATA;
     }
     void *body = complex ? memcpy(original + length, original, length) : original;
@@ -4938,7 +4996,7 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
     kernel_wake_unwatch_and_disarm(instance->wake, &watch);
     kernel_blocker_destroy(&blocker);
 out:
-    free(original);
+    free(heap_buf);
     return result == -LINUX_EAGAIN ? MACH_SEND_TIMED_OUT : result;
 }
 
@@ -5015,8 +5073,9 @@ static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
         const int64_t deadline = (options & MACH_SEND_TIMEOUT)
                                      ? kernel_clock_monotonic_ns() + (int64_t)timeout * 1000000
                                      : -1;
-        DarwinMachWait wait = {0};
-        kernel_blocker_init(&wait.blocker);
+        KernelThreadBlocker *send_blocker = darwin_task_blocker(task);
+        if (!send_blocker) return DARWIN_KERN_NO_SPACE;
+        DarwinMachWait wait = {.blocker = send_blocker};
         int wait_err = 0;
         for (;;) {
             if (__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) {
@@ -5030,11 +5089,12 @@ static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
                 wait_err = MACH_SEND_TIMED_OUT;
                 break;
             }
+            kernel_blocker_reset(send_blocker);
             wait.result = 0;
             wait.next = port->senders;
             port->senders = &wait;
             kernel_darwin_wait_unlock(kernel_current, darwin);
-            int woke = kernel_blocker_wait_interruptible(&wait.blocker, deadline);
+            int woke = kernel_blocker_wait_interruptible(send_blocker, deadline);
             kernel_darwin_wait_lock(kernel_current, darwin);
             DarwinPort *still = kernel_darwin_receive_port(state, header.remote_port);
             if (still) {
@@ -5048,7 +5108,6 @@ static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
                 break;
             }
         }
-        kernel_blocker_destroy(&wait.blocker);
         if (wait_err) return wait_err;
         if (disposition == MACH_MAKE_SEND || disposition == MACH_MAKE_SEND_ONCE) {
             if (port->kind != DARWIN_PORT_RECEIVE) return MACH_SEND_INVALID_RIGHT;
@@ -5080,12 +5139,13 @@ static int darwin_mach_send_local(KernelTask *task, const DarwinHost *darwin,
     }
     size_t length = header.size - sizeof(header);
     size_t padded = (length + 3) & ~(size_t)3;
-    DarwinMachPacket *packet = calloc(1, sizeof(*packet) + padded);
+    DarwinMachPacket *packet = darwin_mach_packet_alloc(state, padded);
     if (!packet) return DARWIN_KERN_NO_SPACE;
-    if (guest_copy_in(task->process->memory, address + sizeof(header), packet->body, length)) {
-        free(packet);
+    if (length && guest_copy_in(task->process->memory, address + sizeof(header), packet->body, length)) {
+        darwin_mach_packet_free(state, packet);
         return MACH_SEND_INVALID_DATA;
     }
+    if (padded > length) memset(packet->body + length, 0, padded - length);
     unsigned recv_disp = (disposition == MACH_MOVE_SEND_ONCE || disposition == MACH_MAKE_SEND_ONCE)
                              ? MACH_MOVE_SEND_ONCE : MACH_MOVE_SEND;
     packet->header = (DarwinMachHeader){.bits = recv_disp << 8, .size = header.size,
@@ -5199,15 +5259,24 @@ static DarwinPort *darwin_mach_ready_port(DarwinAbiState *state, DarwinPort *por
 
 static int64_t darwin_mach_check_timers(KernelTask *task, const DarwinHost *darwin,
                                         DarwinPort *port, int64_t deadline) {
-    int64_t now = kernel_clock_monotonic_ns();
     if (port->kind == DARWIN_PORT_RECEIVE) {
+        if (port->timer != DARWIN_TIMER_ARMED) return deadline;
+        int64_t now = kernel_clock_monotonic_ns();
         darwin_timer_check(task, darwin, port, now, &deadline);
     } else if (port->members) {
         DarwinAbiState *state = &task->process->darwin;
-        for (size_t word = 0; word < DARWIN_PORT_WORDS; ++word)
-            for (uint64_t members = port->members[word]; members; members &= members - 1)
-                darwin_timer_check(task, darwin, darwin_port_at(state, 64 * word + __builtin_ctzll(members)),
-                                   now, &deadline);
+        size_t total_words = (state->port_slots + 63) / 64;
+        if (total_words > DARWIN_PORT_WORDS) total_words = DARWIN_PORT_WORDS;
+        int64_t now = -1;
+        for (size_t word = 0; word < total_words; ++word) {
+            for (uint64_t members = port->members[word]; members; members &= members - 1) {
+                DarwinPort *m = darwin_port_at(state, 64 * word + (size_t)__builtin_ctzll(members));
+                if (m->timer == DARWIN_TIMER_ARMED) {
+                    if (now < 0) now = kernel_clock_monotonic_ns();
+                    darwin_timer_check(task, darwin, m, now, &deadline);
+                }
+            }
+        }
     }
     return deadline;
 }
@@ -5271,8 +5340,9 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
     uint32_t port_name = port->name;
     if (task->record.log)
         record_ipc(task, REC_MACH_WAIT, port->channel, 0, 0, 0, 0, port_name, 0, 0);
-    DarwinMachWait wait = {.next = port->receivers};
-    kernel_blocker_init(&wait.blocker);
+    KernelThreadBlocker *recv_blocker = darwin_task_blocker(task);
+    if (!recv_blocker) return DARWIN_KERN_NO_SPACE;
+    DarwinMachWait wait = {.next = port->receivers, .blocker = recv_blocker};
     port->receivers = &wait;
     Instance *instance = task->process->instance;
     // Only the first waiter on a single exported receive right can take
@@ -5283,7 +5353,9 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
     int result;
     for (;;) {
         darwin_process_remote_maps(task, darwin);
-        kernel_blocker_reset(&wait.blocker);
+        recv_blocker->wake_cb = NULL;
+        recv_blocker->wake_ctx = NULL;
+        kernel_blocker_reset(recv_blocker);
         int64_t sleep_at = wake_at;
         if (atomic_load_explicit(&task->process->freezing, memory_order_acquire) ||
             __atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE)) {
@@ -5294,13 +5366,13 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
         int woke;
         int armed = try_direct && kernel_wake_channel_arm(instance->wake, port->channel, &direct);
         if (armed) {
-            woke = darwin_mach_wait_channel(task, darwin, &wait.blocker, &direct, sleep_at);
+            woke = darwin_mach_wait_channel(task, darwin, recv_blocker, &direct, sleep_at);
         } else {
             uint32_t channel = port->channel;
             kernel_darwin_wait_unlock(kernel_current, darwin);
             woke = (options & MACH_RECEIVE_INTERRUPT)
-                       ? kernel_blocker_wait_interruptible(&wait.blocker, sleep_at)
-                       : kernel_blocker_wait_control(&wait.blocker, sleep_at);
+                       ? kernel_blocker_wait_interruptible(recv_blocker, sleep_at)
+                       : kernel_blocker_wait_control(recv_blocker, sleep_at);
             darwin_mach_relock(kernel_current, darwin, channel, 0);
         }
         try_direct = 0;
@@ -5337,9 +5409,8 @@ static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
         DarwinMachWait **entry = &port->receivers;
         while (*entry != &wait) entry = &(*entry)->next;
         *entry = wait.next;
-        if (port->receivers && darwin_mach_ready_port(state, port)) kernel_blocker_signal(&port->receivers->blocker, 0);
+        if (port->receivers && darwin_mach_ready_port(state, port)) kernel_blocker_signal(port->receivers->blocker, 0);
     }
-    kernel_blocker_destroy(&wait.blocker);
     return result;
 }
 
@@ -15246,16 +15317,18 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
             }
             int64_t sleep_at = deadline_ns;
             if (earliest_timer >= 0 && (sleep_at < 0 || earliest_timer < sleep_at)) sleep_at = earliest_timer;
-            KernelThreadBlocker blocker;
-            kernel_blocker_init(&blocker);
-            DarwinKeventWait kwait = {.next = state->kevent_waiters, .kq = kq, .blocker = &blocker};
+            KernelThreadBlocker *kblocker = darwin_task_blocker(task);
+            if (!kblocker) {
+                kernel_darwin_abi_unlock(task->process);
+                return -LINUX_ENOMEM;
+            }
+            DarwinKeventWait kwait = {.next = state->kevent_waiters, .kq = kq, .blocker = kblocker};
             state->kevent_waiters = &kwait;
             kernel_darwin_abi_unlock(task->process);
-            int woke = kernel_blocker_wait_interruptible(&blocker, sleep_at);
+            int woke = kernel_blocker_wait_interruptible(kblocker, sleep_at);
             kernel_darwin_abi_lock(task->process);
             kevent_unlink_wait(state, &kwait);
             kernel_darwin_abi_unlock(task->process);
-            kernel_blocker_destroy(&blocker);
             if (woke && woke != -LINUX_ETIMEDOUT) return -LINUX_EINTR;
             continue;
         }
@@ -17748,6 +17821,9 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     state->active_channel_ports = NULL;
     state->active_channel_count = state->active_channel_cap = 0;
     state->poll_mach_buf = NULL;
+    state->pkt_pool = NULL;
+    state->pkt_pool_count = 0;
+    if (kernel_current) kernel_current->darwin.wait_blocker = NULL;
     state->cfprefsd = NULL;
     state->pasteboard = NULL;
     state->trustd = NULL;
@@ -17802,6 +17878,12 @@ static void darwin_release_resources(DarwinAbiState *state, const DarwinHost *da
             darwin->service_release(port->endpoint);
         if (darwin_object_port(port)) darwin_object_port_drop(state, port);
     }
+    while (state->pkt_pool) {
+        DarwinMachPacket *next = state->pkt_pool->next;
+        free(state->pkt_pool);
+        state->pkt_pool = next;
+    }
+    state->pkt_pool_count = 0;
     if (state->gpu_ready) {
         kernel_gpu_context_destroy(&state->gpu);
         state->gpu_ready = 0;
