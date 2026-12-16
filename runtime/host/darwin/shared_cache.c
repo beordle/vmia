@@ -509,6 +509,24 @@ int darwin_shared_cache_map(GuestMemory *memory, const CacheFile *files, size_t 
         guest_regions_dispose(memory);
         memory->regions = regions;
         memory->region_count = used;
+        // Keep flat region table strictly sorted so O(log N) binary search stays active.
+        for (size_t i = 1; i < used; ++i) {
+            GuestRegion key = regions[i];
+            size_t j = i;
+            while (j > 0 && regions[j - 1].start.value > key.start.value) {
+                regions[j] = regions[j - 1];
+                --j;
+            }
+            regions[j] = key;
+        }
+        int ordered = 1;
+        for (size_t i = 0; i < used; ++i) {
+            if (!regions[i].size || (i && regions[i - 1].start.value + regions[i - 1].size > regions[i].start.value)) {
+                ordered = 0;
+                break;
+            }
+        }
+        memory->regions_indexed = ordered;
         KernelProcess *proc = darwin_guest_process();
         if (proc) proc->darwin.cache_backing_count = 0;
         for (size_t i = 0; i < count; ++i) {

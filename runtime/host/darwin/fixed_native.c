@@ -891,6 +891,16 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
             (kernel_image_mappings(memory, program_file, program, prog_view.entry.value - program->entry.value) ||
              (has_interpreter && kernel_image_mappings(memory, interpreter_file, interpreter, loader_bias))))
             return "cannot record ELF file mappings";
+    } else {
+        qsort(regions, memory->region_count, sizeof(*regions), compare_regions);
+        int ordered = 1;
+        for (size_t i = 0; i < memory->region_count; ++i) {
+            if (!regions[i].size || (i && regions[i - 1].start.value + regions[i - 1].size > regions[i].start.value)) {
+                ordered = 0;
+                break;
+            }
+        }
+        memory->regions_indexed = ordered;
     }
     uint64_t random[4];
     arc4random_buf(random, sizeof(random));
