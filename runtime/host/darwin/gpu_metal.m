@@ -1234,6 +1234,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
 
         id<MTLRenderCommandEncoder> renc = nil;
         id<MTLComputeCommandEncoder> cenc = nil;
+        id<MTLBlitCommandEncoder> benc = nil;
         @try {
         // Import shared pixels once before encoding any reads or partial writes.
         // Skip the full pre-pass when all IOSurface textures are zero-copy linear views.
@@ -1332,6 +1333,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
             case VMIA_GPU_CMD_BEGIN_RENDER_PASS: {
                 if (renc) { [renc endEncoding]; renc = nil; }
                 if (cenc) { [cenc endEncoding]; cenc = nil; }
+                if (benc) { [benc endEncoding]; benc = nil; }
                 if (hdr.size < sizeof(VmiaGpuCmdBeginRenderPass)) break;
                 VmiaGpuCmdBeginRenderPass rp;
                 memcpy(&rp, cmd, sizeof(rp));
@@ -1779,11 +1781,10 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 HostMetalBuffer *sb = kernel_gpu_lookup(gctx, bc.src_buffer, VMIA_GPU_OBJ_BUFFER);
                 HostMetalBuffer *db = kernel_gpu_lookup(gctx, bc.dst_buffer, VMIA_GPU_OBJ_BUFFER);
                 if (!sb || !db || !sb->buffer || !db->buffer) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit copyFromBuffer:sb->buffer sourceOffset:(NSUInteger)bc.src_offset
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc copyFromBuffer:sb->buffer sourceOffset:(NSUInteger)bc.src_offset
                             toBuffer:db->buffer destinationOffset:(NSUInteger)bc.dst_offset
                                 size:(NSUInteger)bc.size];
-                [blit endEncoding];
                 break;
             }
             case VMIA_GPU_CMD_BLIT_FILL_BUF: {
@@ -1794,10 +1795,9 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 memcpy(&bf, cmd, sizeof(bf));
                 HostMetalBuffer *db = kernel_gpu_lookup(gctx, bf.buffer, VMIA_GPU_OBJ_BUFFER);
                 if (!db || !db->buffer) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit fillBuffer:db->buffer range:NSMakeRange((NSUInteger)bf.offset, (NSUInteger)bf.length)
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc fillBuffer:db->buffer range:NSMakeRange((NSUInteger)bf.offset, (NSUInteger)bf.length)
                            value:(uint8_t)bf.value];
-                [blit endEncoding];
                 break;
             }
             case VMIA_GPU_CMD_BLIT_COPY_TEX_TO_TEX: {
@@ -1809,9 +1809,9 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 HostMetalTexture *st = kernel_gpu_lookup(gctx, bt.src_texture, VMIA_GPU_OBJ_TEXTURE);
                 HostMetalTexture *dt = kernel_gpu_lookup(gctx, bt.dst_texture, VMIA_GPU_OBJ_TEXTURE);
                 if (!st || !dt || !st->texture || !dt->texture) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                if (!benc) benc = [cb blitCommandEncoder];
                 if (bt.slice_count > 0 && bt.level_count > 0) {
-                    [blit copyFromTexture:st->texture
+                    [benc copyFromTexture:st->texture
                               sourceSlice:bt.src_slice
                               sourceLevel:bt.src_level
                                 toTexture:dt->texture
@@ -1820,7 +1820,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                                sliceCount:bt.slice_count
                                levelCount:bt.level_count];
                 } else if (bt.width && bt.height) {
-                    [blit copyFromTexture:st->texture
+                    [benc copyFromTexture:st->texture
                               sourceSlice:bt.src_slice
                               sourceLevel:bt.src_level
                              sourceOrigin:MTLOriginMake(bt.src_x, bt.src_y, bt.src_z)
@@ -1830,7 +1830,6 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                          destinationLevel:bt.dst_level
                         destinationOrigin:MTLOriginMake(bt.dst_x, bt.dst_y, bt.dst_z)];
                 }
-                [blit endEncoding];
                 metal_surface_list_add(&written, dt);
                 break;
             }
@@ -1843,8 +1842,8 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 HostMetalBuffer *sb = kernel_gpu_lookup(gctx, bt.buffer, VMIA_GPU_OBJ_BUFFER);
                 HostMetalTexture *dt = kernel_gpu_lookup(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
                 if (!sb || !dt || !sb->buffer || !dt->texture || !bt.width || !bt.height) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit copyFromBuffer:sb->buffer
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc copyFromBuffer:sb->buffer
                         sourceOffset:(NSUInteger)bt.buffer_offset
                    sourceBytesPerRow:bt.bytes_per_row
                  sourceBytesPerImage:bt.bytes_per_image
@@ -1854,7 +1853,6 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                     destinationLevel:bt.level
                    destinationOrigin:MTLOriginMake(bt.x, bt.y, bt.z)
                              options:(MTLBlitOption)bt.options];
-                [blit endEncoding];
                 metal_surface_list_add(&written, dt);
                 break;
             }
@@ -1867,8 +1865,8 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 HostMetalTexture *st = kernel_gpu_lookup(gctx, bt.texture, VMIA_GPU_OBJ_TEXTURE);
                 HostMetalBuffer *db = kernel_gpu_lookup(gctx, bt.buffer, VMIA_GPU_OBJ_BUFFER);
                 if (!st || !db || !st->texture || !db->buffer || !bt.width || !bt.height) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit copyFromTexture:st->texture
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc copyFromTexture:st->texture
                           sourceSlice:bt.slice
                           sourceLevel:bt.level
                          sourceOrigin:MTLOriginMake(bt.x, bt.y, bt.z)
@@ -1878,7 +1876,6 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                destinationBytesPerRow:bt.bytes_per_row
              destinationBytesPerImage:bt.bytes_per_image
                               options:(MTLBlitOption)bt.options];
-                [blit endEncoding];
                 break;
             }
             case VMIA_GPU_CMD_BLIT_GENERATE_MIPMAPS: {
@@ -1889,14 +1886,14 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 memcpy(&ch, cmd, sizeof(ch));
                 HostMetalTexture *ht = kernel_gpu_lookup(gctx, ch.handle, VMIA_GPU_OBJ_TEXTURE);
                 if (!ht || !ht->texture || ht->texture.mipmapLevelCount <= 1) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit generateMipmapsForTexture:ht->texture];
-                [blit endEncoding];
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc generateMipmapsForTexture:ht->texture];
                 metal_surface_list_add(&written, ht);
                 break;
             }
             case VMIA_GPU_CMD_BEGIN_COMPUTE:
                 if (renc) { [renc endEncoding]; renc = nil; }
+                if (benc) { [benc endEncoding]; benc = nil; }
                 if (!cenc) cenc = [cb computeCommandEncoder];
                 break;
             case VMIA_GPU_CMD_END_COMPUTE:
@@ -1992,10 +1989,9 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 } else if (fo.encoder_kind == 2) {
                     if (renc) { [renc endEncoding]; renc = nil; }
                     if (cenc) { [cenc endEncoding]; cenc = nil; }
-                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                    if (is_update) [blit updateFence:hf->fence];
-                    else [blit waitForFence:hf->fence];
-                    [blit endEncoding];
+                    if (!benc) benc = [cb blitCommandEncoder];
+                    if (is_update) [benc updateFence:hf->fence];
+                    else [benc waitForFence:hf->fence];
                 }
                 break;
             }
@@ -2236,12 +2232,11 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 memcpy(&ci, cmd, sizeof(ci));
                 HostMetalIcb *hi = kernel_gpu_lookup(gctx, ci.src_icb, VMIA_GPU_OBJ_ICB);
                 if (!hi || !hi->icb) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                if (!benc) benc = [cb blitCommandEncoder];
                 if (hdr.op == VMIA_GPU_CMD_RESET_ICB)
-                    [blit resetCommandsInBuffer:hi->icb withRange:NSMakeRange(ci.src_loc, ci.src_len)];
+                    [benc resetCommandsInBuffer:hi->icb withRange:NSMakeRange(ci.src_loc, ci.src_len)];
                 else
-                    [blit optimizeIndirectCommandBuffer:hi->icb withRange:NSMakeRange(ci.src_loc, ci.src_len)];
-                [blit endEncoding];
+                    [benc optimizeIndirectCommandBuffer:hi->icb withRange:NSMakeRange(ci.src_loc, ci.src_len)];
                 break;
             }
             case VMIA_GPU_CMD_COPY_ICB: {
@@ -2253,10 +2248,9 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                 HostMetalIcb *si = kernel_gpu_lookup(gctx, ci.src_icb, VMIA_GPU_OBJ_ICB);
                 HostMetalIcb *di = kernel_gpu_lookup(gctx, ci.dst_icb, VMIA_GPU_OBJ_ICB);
                 if (!si || !di || !si->icb || !di->icb) break;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit copyIndirectCommandBuffer:si->icb sourceRange:NSMakeRange(ci.src_loc, ci.src_len)
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc copyIndirectCommandBuffer:si->icb sourceRange:NSMakeRange(ci.src_loc, ci.src_len)
                                     destination:di->icb destinationIndex:ci.dst_idx];
-                [blit endEncoding];
                 break;
             }
             default:
@@ -2268,12 +2262,11 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
 
         // GPU-DMA copy rendered private textures directly into zero-copy guest IOSurface backing pages (0 CPU memcpy!).
         if (ctx->fallback_surface_count > 0 && written.count > 0) {
-            id<MTLBlitCommandEncoder> blit = nil;
             for (uint32_t i = 0; i < written.count; ++i) {
                 HostMetalTexture *ht = written.items[i];
                 if (!ht || !ht->texture || !ht->backing_buffer) continue;
-                if (!blit) blit = [cb blitCommandEncoder];
-                [blit copyFromTexture:ht->texture
+                if (!benc) benc = [cb blitCommandEncoder];
+                [benc copyFromTexture:ht->texture
                           sourceSlice:0
                           sourceLevel:0
                          sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -2283,8 +2276,8 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
                destinationBytesPerRow:ht->bytes_per_row
              destinationBytesPerImage:ht->pixels_size];
             }
-            if (blit) [blit endEncoding];
         }
+        if (benc) { [benc endEncoding]; benc = nil; }
 
         uint64_t my_fence = fence_out ? *fence_out : ctx->last_fence + 1;
         HostMetalFenceState *fs = ctx->fence_state;
@@ -2427,6 +2420,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
             gpu_diag_log("[vmia-gpu] submit exception: %s: %s\n", ex.name.UTF8String, ex.reason.UTF8String);
             if (renc) { [renc endEncoding]; renc = nil; }
             if (cenc) { [cenc endEncoding]; cenc = nil; }
+            if (benc) { [benc endEncoding]; benc = nil; }
             return -1;
         }
     }

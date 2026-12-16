@@ -231,8 +231,11 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
 @interface VMIAMetalCommandBuffer : _MTLCommandBuffer <MTLCommandBuffer> {
     @public
     VMIAMetalCommandQueue *_vmiaQueue;
-    NSMutableData *_cmdStream;
+    uint8_t *_cmdBuf;
+    size_t _cmdLen;
+    size_t _cmdCap;
     NSMutableArray *_retainedObjects;
+    void *_retainedSeen[16];
     uint64_t _fence;
     MTLCommandBufferStatus _vmiaStatus;
     BOOL _hasCompletedHandlers;
@@ -244,27 +247,27 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
 
 @interface VMIAMetalRenderEncoder : _MTLCommandEncoder <MTLRenderCommandEncoder> {
     @public
-    __weak VMIAMetalCommandBuffer *_cb;
+    VMIAMetalCommandBuffer *_cb;
     NSMutableData *_subStream; // non-nil when created by VMIAMetalParallelRenderEncoder
 }
 @end
 
 @interface VMIAMetalParallelRenderEncoder : _MTLCommandEncoder <MTLParallelRenderCommandEncoder> {
     @public
-    __weak VMIAMetalCommandBuffer *_cb;
+    VMIAMetalCommandBuffer *_cb;
     NSMutableArray<VMIAMetalRenderEncoder *> *_subEncoders;
 }
 @end
 
 @interface VMIAMetalBlitEncoder : _MTLCommandEncoder <MTLBlitCommandEncoder> {
     @public
-    __weak VMIAMetalCommandBuffer *_cb;
+    VMIAMetalCommandBuffer *_cb;
 }
 @end
 
 @interface VMIAMetalComputeEncoder : _MTLCommandEncoder <MTLComputeCommandEncoder> {
     @public
-    __weak VMIAMetalCommandBuffer *_cb;
+    VMIAMetalCommandBuffer *_cb;
 }
 @end
 
@@ -281,7 +284,7 @@ extern kern_return_t IOConnectCallStructMethod(io_connect_t, uint32_t, const voi
 - (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)options;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port simultaneousInstances:(unsigned long)count;
 - (void)destroyHandle:(uint32_t)handle;
-- (kern_return_t)submitCommandData:(NSData *)cmdData fence:(uint64_t *)fence;
+- (kern_return_t)submitCommandBytes:(const void *)bytes length:(size_t)len fence:(uint64_t *)fence;
 - (kern_return_t)waitFence:(uint64_t)fence;
 @end
 
@@ -1176,6 +1179,7 @@ VMIA_CATCH_MISSING(_device ? _device->_connect : 0)
         VmiaGpuCmdHeader cmd = {VMIA_GPU_CMD_END_RENDER_PASS, sizeof(cmd)};
         [_cb appendCmd:&cmd length:sizeof(cmd)];
     }
+    _cb = nil;
     [super endEncoding];
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)p {
@@ -1759,6 +1763,7 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
     _subEncoders = nil;
     VmiaGpuCmdHeader cmd = {VMIA_GPU_CMD_END_RENDER_PASS, sizeof(cmd)};
     [_cb appendCmd:&cmd length:sizeof(cmd)];
+    _cb = nil;
     [super endEncoding];
 }
 - (void)pushDebugGroup:(NSString *)s { (void)s; }
@@ -1768,7 +1773,7 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
 
 @implementation VMIAMetalBlitEncoder
 VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _cb->_vmiaQueue->_vmiaDevice->_connect : 0)
-- (void)endEncoding { [super endEncoding]; }
+- (void)endEncoding { _cb = nil; [super endEncoding]; }
 - (void)synchronizeResource:(id<MTLResource>)r { (void)r; }
 - (void)synchronizeTexture:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l { (void)t; (void)s; (void)l; }
 - (void)updateFence:(id<MTLFence>)f {
@@ -1898,6 +1903,7 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
 - (void)endEncoding {
     VmiaGpuCmdHeader cmd = {VMIA_GPU_CMD_END_COMPUTE, sizeof(cmd)};
     [_cb appendCmd:&cmd length:sizeof(cmd)];
+    _cb = nil;
     [super endEncoding];
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)p {
@@ -2106,13 +2112,32 @@ VMIA_CATCH_MISSING((_cb && _cb->_vmiaQueue && _cb->_vmiaQueue->_vmiaDevice) ? _c
 
 @implementation VMIAMetalCommandBuffer
 VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDevice->_connect : 0)
+- (void)dealloc {
+    free(_cmdBuf);
+    _cmdBuf = NULL;
+    _cmdLen = 0;
+    _cmdCap = 0;
+}
 - (void)appendCmd:(const void *)bytes length:(size_t)len {
-    if (!_cmdStream) _cmdStream = [NSMutableData dataWithCapacity:4096];
-    [_cmdStream appendBytes:bytes length:len];
+    if (!bytes || !len) return;
+    if (_cmdLen + len > _cmdCap) {
+        size_t newCap = _cmdCap ? _cmdCap * 2 : 4096;
+        while (newCap < _cmdLen + len) newCap *= 2;
+        uint8_t *nb = realloc(_cmdBuf, newCap);
+        if (!nb) return;
+        _cmdBuf = nb;
+        _cmdCap = newCap;
+    }
+    memcpy(_cmdBuf + _cmdLen, bytes, len);
+    _cmdLen += len;
 }
 - (void)retainResource:(id)obj {
     if (!obj) return;
-    if (!_retainedObjects) _retainedObjects = [NSMutableArray array];
+    void *ptr = (__bridge void *)obj;
+    uint32_t slot = (uint32_t)(((uintptr_t)ptr >> 4) ^ ((uintptr_t)ptr >> 11)) & 15u;
+    if (_retainedSeen[slot] == ptr) return;
+    _retainedSeen[slot] = ptr;
+    if (!_retainedObjects) _retainedObjects = [NSMutableArray arrayWithCapacity:16];
     [_retainedObjects addObject:obj];
 }
 - (id<MTLDevice>)device { return (id<MTLDevice>)_vmiaQueue->_vmiaDevice; }
@@ -2131,13 +2156,18 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
         __atomic_store_n(&_vmiaStatus, MTLCommandBufferStatusCompleted, __ATOMIC_RELEASE);
         [self didCompleteWithStartTime:0 endTime:0 error:nil];
         _retainedObjects = nil;
+        memset(_retainedSeen, 0, sizeof(_retainedSeen));
     }
 }
 - (void)commit {
     __atomic_store_n(&_vmiaStatus, MTLCommandBufferStatusCommitted, __ATOMIC_RELEASE);
     uint64_t fence = 0;
     VMIAMetalDevice *dev = _vmiaQueue->_vmiaDevice;
-    kern_return_t kr = [dev submitCommandData:_cmdStream fence:&fence];
+    kern_return_t kr = [dev submitCommandBytes:_cmdBuf length:_cmdLen fence:&fence];
+    free(_cmdBuf);
+    _cmdBuf = NULL;
+    _cmdLen = 0;
+    _cmdCap = 0;
     if (kr != KERN_SUCCESS) {
         NSString *reason = [NSString stringWithFormat:@"Virtual Metal submission failed (0x%x)", kr];
         NSError *error = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
@@ -2149,12 +2179,13 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
         if (__atomic_exchange_n(&_vmiaCompletedFired, 1, __ATOMIC_ACQ_REL) == 0)
             [self didCompleteWithStartTime:0 endTime:0 error:error];
         _retainedObjects = nil;
+        memset(_retainedSeen, 0, sizeof(_retainedSeen));
         return;
     }
     _fence = fence;
     __atomic_store_n(&_vmiaStatus, MTLCommandBufferStatusScheduled, __ATOMIC_RELEASE);
     // Note: command buffers that write to a shared IOSurface already waited for GPU
-    // completion inside metal_submit() before submitCommandData: returned.
+    // completion inside metal_submit() before submitCommandBytes: returned.
     [self didScheduleWithStartTime:0 endTime:0 error:nil];
     if (_hasCompletedHandlers && dev->_completionQueue) {
         dispatch_async(dev->_completionQueue, ^{
@@ -2166,6 +2197,7 @@ VMIA_CATCH_MISSING((_vmiaQueue && _vmiaQueue->_vmiaDevice) ? _vmiaQueue->_vmiaDe
         [self vmiaMarkCompleted];
     } else {
         _retainedObjects = nil;
+        memset(_retainedSeen, 0, sizeof(_retainedSeen));
     }
 }
 - (void)waitUntilScheduled {
@@ -2478,9 +2510,9 @@ static void vmia_adopt_metal_protocols(void) {
     IOConnectCallScalarMethod(_connect, VMIA_GPU_OP_DESTROY_OBJECT, &s, 1, NULL, NULL);
 }
 
-- (kern_return_t)submitCommandData:(NSData *)cmdData fence:(uint64_t *)fence {
+- (kern_return_t)submitCommandBytes:(const void *)bytes length:(size_t)len fence:(uint64_t *)fence {
     if (!_connect) return KERN_INVALID_CAPABILITY;
-    uint64_t inS[2] = {(uint64_t)(uintptr_t)cmdData.bytes, cmdData.length};
+    uint64_t inS[2] = {(uint64_t)(uintptr_t)bytes, len};
     uint32_t outCount = 1;
     kern_return_t kr = IOConnectCallScalarMethod(_connect, VMIA_GPU_OP_SUBMIT, inS, 2, fence, &outCount);
     if (kr != KERN_SUCCESS) return kr;
