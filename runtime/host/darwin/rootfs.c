@@ -1153,13 +1153,15 @@ static int rootfs_path_plain(const char *path) {
 
 // Returns 1 if `parent_buf/leaf` is guaranteed absent in `root_fd` with no symlinks or
 // non-directory components along `parent_buf` (enforced by O_NOFOLLOW_ANY).
-static int rootfs_layer_absent(int root_fd, const char *parent_buf, const char *leaf) {
-    int pfd = openat(root_fd, parent_buf, O_SEARCH | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
-    if (pfd < 0) return errno == ENOENT;
-    struct stat st;
-    int absent = (fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT);
-    close(pfd);
-    return absent;
+// Returns 1 if `path` is guaranteed absent in `root_fd` with no symlinks or non-directory
+// components along `path` (enforced by O_NOFOLLOW_ANY in a single syscall on ENOENT/ELOOP).
+static int rootfs_layer_absent(int root_fd, const char *path) {
+    int fd = openat(root_fd, path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK);
+    if (fd >= 0) {
+        close(fd);
+        return 0;
+    }
+    return errno == ENOENT;
 }
 
 // Fast path for regular files in the upper layer AND guaranteed ENOENT paths when
@@ -1214,36 +1216,40 @@ static int rootfs_try_overlay_fast(const Rootfs *fs, const RootfsRequest *reques
             *file = fd;
             return 1;
         }
-        if (errno == ENOENT && rootfs_layer_absent(lower_root, parent_buf, slash + 1)) {
+        if (errno == ENOENT && rootfs_layer_absent(lower_root, path)) {
             reply->outcome = -LINUX_ENOENT;
             return 1;
         }
         return 0;
     }
     int upper_absent = 0;
-    int pfd = openat(upper_root, parent_buf, O_SEARCH | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
-    if (pfd >= 0) {
-        struct stat st;
-        if (fstatat(pfd, slash + 1, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-            if (is_stat && S_ISREG(st.st_mode)) {
-                KernelStat kst;
-                host_stat_to_kernel(&st, &kst);
-                if (st.st_uid == rootfs_cached_host_uid()) host_owner_apply_at(pfd, slash + 1, 1, &kst);
-                if ((kst.mode & KERNEL_S_IFMT) == KERNEL_S_IFREG) {
-                    close(pfd);
-                    reply->stat = kst;
-                    reply->outcome = 0;
-                    return 1;
+    if (is_open_dir) {
+        upper_absent = rootfs_layer_absent(upper_root, path);
+    } else {
+        int pfd = openat(upper_root, parent_buf, O_SEARCH | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+        if (pfd >= 0) {
+            struct stat st;
+            if (fstatat(pfd, slash + 1, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (is_stat && S_ISREG(st.st_mode)) {
+                    KernelStat kst;
+                    host_stat_to_kernel(&st, &kst);
+                    if (st.st_uid == rootfs_cached_host_uid()) host_owner_apply_at(pfd, slash + 1, 1, &kst);
+                    if ((kst.mode & KERNEL_S_IFMT) == KERNEL_S_IFREG) {
+                        close(pfd);
+                        reply->stat = kst;
+                        reply->outcome = 0;
+                        return 1;
+                    }
                 }
+            } else if (errno == ENOENT) {
+                upper_absent = 1;
             }
+            close(pfd);
         } else if (errno == ENOENT) {
             upper_absent = 1;
         }
-        close(pfd);
-    } else if (errno == ENOENT) {
-        upper_absent = 1;
     }
-    if (upper_absent && rootfs_layer_absent(lower_root, parent_buf, slash + 1)) {
+    if (upper_absent && rootfs_layer_absent(lower_root, path)) {
         reply->outcome = -LINUX_ENOENT;
         return 1;
     }
