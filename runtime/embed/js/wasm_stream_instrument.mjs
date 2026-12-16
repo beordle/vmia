@@ -282,9 +282,20 @@ function parseSections(buf) {
   return sections;
 }
 
+// A function type by structure: two type section entries alike are the same signature to
+// call_indirect.
+function typeKey(t) {
+  return `${t.params.join(',')}>${t.results.join(',')}`;
+}
+
 // Rewrite a single tainted function body with operand stack spill support for -O2/-O3 code.
+// A suspendable site is a call of a tainted function, or a call_indirect whose signature some
+// tainted function has (`suspends.types`), or any call_indirect when the table is open to others
+// (`suspends.all`); a call_indirect's target is kept in a saved local, so that the rewind calls the
+// same function again.
 function rewriteFunctionBody(
-  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, taintedSet, syscallFuncIdx, asyncGlobalIdx,
+  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, taintedSet, suspends, syscallFuncIdx,
+  asyncGlobalIdx,
 ) {
   let pos = bodyStart;
   let localDeclCount;
@@ -304,6 +315,7 @@ function rewriteFunctionBody(
   // contents BEFORE each suspendable call so we can spill/restore them cleanly.
   const instrs = [];
   let siteCount = 0;
+  let indirectSites = 0;
   let hasEh = false;
   let p = codeStart;
   while (p < codeEnd) {
@@ -313,6 +325,9 @@ function rewriteFunctionBody(
     let siteId = 0;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
+    } else if (st.op === 0x11 && (suspends.all || suspends.types.has(typeKey(types[st.imm0])))) {
+      siteId = ++siteCount;
+      indirectSites++;
     }
     instrs.push({op: st.op, start, end: st.next, imm0: st.imm0, blockType: st.blockType, siteId, spillTypes: null});
     p = st.next;
@@ -394,8 +409,10 @@ function rewriteFunctionBody(
       unreachable = sf.outerUnreachable;
     } else {
       if (ins.siteId) {
-        const ft = allFuncTypes[ins.imm0];
-        const spillCount = unreachable ? 0 : Math.max(0, valStack.length - curSpillBase - ft.params.length);
+        const indirect = ins.op === 0x11;
+        const ft = indirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
+        const operands = ft.params.length + (indirect ? 1 : 0); // a call_indirect also pops its target
+        const spillCount = unreachable ? 0 : Math.max(0, valStack.length - curSpillBase - operands);
         ins.spillTypes = unreachable ? [] : valStack.slice(curSpillBase, curSpillBase + spillCount);
         let si32 = 0, si64 = 0, sf32 = 0, sf64 = 0;
         for (const t of ins.spillTypes) {
@@ -438,6 +455,9 @@ function rewriteFunctionBody(
   addSpills(VALTYPE_I64, maxSpillI64);
   addSpills(VALTYPE_F32, maxSpillF32);
   addSpills(VALTYPE_F64, maxSpillF64);
+  // The target of the call_indirect being made, saved with the frame for its rewind.
+  const targetLocal = indirectSites ? savedLocalTypes.length : -1;
+  if (indirectSites) savedLocalTypes.push(VALTYPE_I32);
 
   let nextExtra = savedLocalTypes.length;
   const siteLocal = nextExtra++;
@@ -459,6 +479,7 @@ function rewriteFunctionBody(
   if (maxSpillI64) extraDecls.push({count: maxSpillI64, type: VALTYPE_I64});
   if (maxSpillF32) extraDecls.push({count: maxSpillF32, type: VALTYPE_F32});
   if (maxSpillF64) extraDecls.push({count: maxSpillF64, type: VALTYPE_F64});
+  if (indirectSites) extraDecls.push({count: 1, type: VALTYPE_I32}); // targetLocal
   extraDecls.push({count: 3, type: VALTYPE_I32}); // siteLocal, spLocal, retI32
   extraDecls.push({count: 1, type: VALTYPE_I64}); // retI64
   extraDecls.push({count: 1, type: VALTYPE_F32}); // retF32
@@ -698,10 +719,12 @@ function rewriteFunctionBody(
 
     if (ins.siteId) {
       openGuard(); // ensure 0-arg calls (like fork() / getpid()) are STILL guarded on rewind!
-      const calleeType = allFuncTypes[ins.imm0];
+      const indirect = ins.op === 0x11;
+      const calleeType = indirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
       const hasRet = calleeType.results.length === 1;
       const retType = hasRet ? calleeType.results[0] : 0;
       const spills = ins.spillTypes || [];
+      if (indirect) emitLocalSet(out, targetLocal); // the target is on top of the arguments
 
       // Assign specific local indices for each spilled value (in bottom-to-top stack order)
       const spillAssign = [];
@@ -720,6 +743,7 @@ function rewriteFunctionBody(
         for (let k = spillAssign.length - 1; k >= 0; --k) emitLocalSet(out, spillAssign[k]);
         for (let k = 0; k < argAssign.length; ++k) emitLocalGet(out, argAssign[k]);
       }
+      if (indirect) emitLocalGet(out, targetLocal);
 
       // Normal call inside open guard:
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
@@ -731,7 +755,7 @@ function rewriteFunctionBody(
       emitI32Const(out, ins.siteId);
       out.push(0x46);
       out.push(0x04, 0x40);
-      if (ins.imm0 === syscallFuncIdx) {
+      if (!indirect && ins.imm0 === syscallFuncIdx) {
         emitAsyncBase();
         emitI32Const(out, 0);
         emitStore(out, VALTYPE_I32, 0);
@@ -746,6 +770,7 @@ function rewriteFunctionBody(
         emitI32Const(out, 0);
         emitLocalSet(out, siteLocal);
         for (const pt of calleeType.params) emitConstZero(out, pt);
+        if (indirect) emitLocalGet(out, targetLocal);
         for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
         if (hasRet) emitLocalSet(out, retHolder(retType));
       }
@@ -871,6 +896,10 @@ export function instrumentNativeWasm(bytes) {
   const definedGlobalTypes = [];
   const definedFuncTypeIdxs = [];
   let meta = null;
+  // Whether functions this module cannot see may enter its table (an imported table, or a dynamic
+  // library's): then any call_indirect may reach one that suspends.
+  let tableImported = false;
+  let dynamicTable = false;
 
   for (const sec of sections) {
     let p = sec.dataStart;
@@ -902,6 +931,7 @@ export function instrumentNativeWasm(bytes) {
           definedFuncTypeIdxs.push(tidx);
           numImportedFuncs++;
         } else if (kind === 1) {
+          tableImported = true;
           p++; const flags = buf[p++]; [, p] = readUleb(buf, p); if (flags & 1) [, p] = readUleb(buf, p);
         } else if (kind === 2) {
           const flags = buf[p++]; [, p] = readUleb(buf, p); if (flags & 1) [, p] = readUleb(buf, p);
@@ -932,6 +962,7 @@ export function instrumentNativeWasm(bytes) {
       let nlen; [nlen, p] = readUleb(buf, p);
       const name = new TextDecoder().decode(buf.subarray(p, p + nlen));
       p += nlen;
+      if (name === 'dylink.0' || name === 'dylink') dynamicTable = true;
       if (name === 'vmia.meta' && sec.dataEnd - p >= 12) {
         const dv = new DataView(buf.buffer, buf.byteOffset + p, sec.dataEnd - p);
         if (buf[p] === 0x56 && buf[p + 1] === 0x4d && buf[p + 2] === 0x49 && buf[p + 3] === 0x41) {
@@ -974,44 +1005,62 @@ export function instrumentNativeWasm(bytes) {
     }
   }
 
-  // Taint analysis: bitset from vmia.meta or fast call-opcode scan
-  const tainted = new Set([syscallFuncIdx]);
-  if (meta && (meta.flags & 2) && meta.bitset.length > 0) {
-    for (let i = 0; i < numDefined; ++i) {
-      if ((meta.bitset[i >> 3] >> (i & 7)) & 1) tainted.add(numImportedFuncs + i);
-    }
-  } else {
-    // Reverse-adjacency BFS worklist: strict O(V + E) instead of O(V * E) fixed-point scan.
-    const callersOf = new Map();
+  // Taint analysis: which functions may be on the stack when the guest suspends, the syscall import
+  // and every function that may call one, directly or through the table (call_indirect). An
+  // indirect call may reach a tainted function of its signature; one whose table others may fill
+  // (`indirectAll`) may reach anything. vmia.meta's bitset only adds to what the scan finds: what
+  // the runtime unwinds is its own to get right. A worklist over reverse edges: O(V + E).
+  const indirectAll = tableImported || dynamicTable;
+  const suspendTypes = new Set(); // typeKey of the defined functions that are tainted
+  const tainted = new Set();
+  {
+    const callersOf = new Map();         // callee -> callers (call)
+    const indirectCallersOf = new Map(); // typeKey -> callers (call_indirect of that signature)
+    const indirectCallers = [];          // every function with a call_indirect
     for (let i = 0; i < numDefined; ++i) {
       const fidx = numImportedFuncs + i;
       let p = funcBodies[i].bodyStart;
       let lc; [lc, p] = readUleb(buf, p);
       for (let k = 0; k < lc; ++k) { [, p] = readUleb(buf, p); p++; }
       const end = funcBodies[i].bodyEnd - 1;
+      let indirect = false;
       while (p < end) {
         const st = stepInstr(buf, p);
         if (st.op === 0x10) {
           let list = callersOf.get(st.imm0);
           if (!list) { list = []; callersOf.set(st.imm0, list); }
           list.push(fidx);
+        } else if (st.op === 0x11) {
+          const key = typeKey(types[st.imm0]);
+          let list = indirectCallersOf.get(key);
+          if (!list) { list = []; indirectCallersOf.set(key, list); }
+          list.push(fidx);
+          indirect = true;
         }
         p = st.next;
       }
+      if (indirect) indirectCallers.push(fidx);
     }
-    const queue = [syscallFuncIdx];
-    for (let head = 0; head < queue.length; ++head) {
-      const cal = queue[head];
-      const callers = callersOf.get(cal);
-      if (!callers) continue;
-      for (const caller of callers) {
-        if (!tainted.has(caller)) {
-          tainted.add(caller);
-          queue.push(caller);
-        }
+    const queue = [];
+    const taint = f => { if (!tainted.has(f)) { tainted.add(f); queue.push(f); } };
+    taint(syscallFuncIdx);
+    if (meta && (meta.flags & 2) && meta.bitset.length > 0) {
+      for (let i = 0; i < numDefined; ++i) {
+        if ((meta.bitset[i >> 3] >> (i & 7)) & 1) taint(numImportedFuncs + i);
       }
     }
+    if (indirectAll) for (const f of indirectCallers) taint(f);
+    for (let head = 0; head < queue.length; ++head) {
+      const f = queue[head];
+      for (const caller of callersOf.get(f) ?? []) taint(caller);
+      if (f < numImportedFuncs) continue; // an import is never in this module's table
+      const key = typeKey(allFuncTypes[f]);
+      if (suspendTypes.has(key)) continue;
+      suspendTypes.add(key);
+      for (const caller of indirectCallersOf.get(key) ?? []) taint(caller);
+    }
   }
+  const suspends = {types: suspendTypes, all: indirectAll};
 
   // We append one imported global `vmia.__async_base` at index `asyncGlobalIdx = numImportedGlobals`.
   // Existing defined globals (indices >= numImportedGlobals) shift by +1.
@@ -1064,7 +1113,7 @@ export function instrumentNativeWasm(bytes) {
       }
       const rewritten = rewriteFunctionBody(
         srcBuf, bStart, bEnd, allFuncTypes[fidx], allFuncTypes, types, shiftedGlobalTypes,
-        tainted, syscallFuncIdx, asyncGlobalIdx,
+        tainted, suspends, syscallFuncIdx, asyncGlobalIdx,
       );
       const szHdr = [];
       writeUleb(szHdr, rewritten.length);

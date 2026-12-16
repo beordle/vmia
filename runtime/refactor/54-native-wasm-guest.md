@@ -51,6 +51,19 @@
 
 `tools/build_guest_wasm_sdk.sh` 把上游 wasi-libc 的 musl 对象挑一部分放进 `libvmia_musl_pure.a`：碰到 WASI 的（任何名含 `__wasi_` 或 `__imported_wasi_` 的符号，定义或引用）和与 `libvmia_libc.a` 重复定义全局符号的，都不要。挑选由 `tools/wasm_objects.py` 直接读每个对象的 `linking` 自定义段符号表（未定义且无显式名的符号取 import 段的字段名），不调用宿主的 nm：zig 不带 llvm-nm，GNU nm 读 WebAssembly 对象什么也不列，那样筛不掉任何对象（一度让 CI 的自托管 runner 上检查 V 失败）。与 llvm-nm 18 的结果逐个比对过：zig 0.15.2 的 734 个对象，留 576 个，完全一致。
 
+### 2.6 协作式调度：在系统调用处让出
+
+原生 WASM guest 的调用栈在 V8 的栈帧里，宿主拿不走，所以它**不被抢占**：只在系统调用的边界让出 worker，快照和迁移也只在这里（2.4）。x86-64 和 AArch64 guest 不同，它们的状态在 worker 手里，靠燃料随时可停（34-wasm.md 第 6.2 节）。约定是：
+
+1. **`sched_yield` 一定让出**：core 记下 `KernelTask.yield_slice`（36-scheduler.md 第 6 节），`vmia_native_wasm_syscall` 给嵌入方动作 4，嵌入方像快照一样 Unwind，并把返回值存进 `resume_ret`；`native_wasm_run` 返回 -2（`KERNEL_SLICE_YIELD`），下一片 Rewind 后这次调用照常返回。
+2. **时间片用完的第一次系统调用让出**：一片从 `run_slice` 开始算，过了 `NATIVE_WASM_SLICE_NS`（10 ms）之后的第一次系统调用以同样的方式让出。读时钟在 wasm 上要经 JS 的 `performance.now()` 和 BigInt，约占一次 `getpid` 的一半，所以不是每次都读：两次读之间的调用数按调用的快慢倍增或减半，让两次读相隔约 `NATIVE_WASM_CLOCK_NS`（1 ms），最多隔 `NATIVE_WASM_CLOCK_STRIDE_MAX`（256）次。调用很慢时每次都读；调用很快时 256 次读一次。代价是：从很快的调用突然变成很慢的调用，最多晚 256 次调用才发现时间到了。
+3. **没插桩的模块**（`vmia.meta` 说不需要异步，或者根本没有通往系统调用的函数）不能 Unwind，动作 4 被忽略，照旧跑下去。
+4. **一直不做系统调用的纯计算**谁也让不出来：同一实例的其他进程、Ctrl-C 和页面的输入都要等它下一次系统调用。这是协作式的限制，不加回边检查就没有办法；回边检查（再配 JSPI 或 COOP 才收得到页面的消息）留作以后，见第 4 节。
+
+测量（Linux x86-64 容器，Node，空闲时同机交错各 5 次，含约 30 ms 启动）：100 万次 `getpid` 改前 202–214 ms，改后 208–221 ms，每次调用多约 9 ns（约 4%）；每次都读时钟的版本是 376–384 ms（另一次、机器忙时测的）。
+
+`call_indirect` 也算进染色（2.4）：经函数指针走到系统调用的函数，以及调用点，都要能 Unwind，否则在 musl 的 `f->write` 这类路径上让出、停下或 `fork` 会丢掉中间那一层的状态（修之前实例卡死）。染色在直接调用之外加两条：一个函数被染色，它的签名就算"可能停下"，以这个签名（按结构比较）做 `call_indirect` 的函数和调用点都被染色；模块导入了表、或者是动态库（`dylink.0`）时，表里可能是看不见的函数，于是所有 `call_indirect` 都算。`vmia.meta` 的位图只往里加，不再代替扫描：Unwind 对不对由运行时负责。JS（`wasm_stream_instrument.mjs`）和 C（`engine/wasm_jit/instrument.c`）逐字节一致，`tests/arch/wasm_jit_a1_interop.sh` 有一个经函数指针的用例。
+
 ## 3. 实测结果
 
 测试环境：macOS Apple Silicon，Node v24.3.0，`zig 0.15.2`。
@@ -60,12 +73,12 @@
    - `zstd_app.elf`（同源码 x86-64 Linux 静态 ELF，1.9 MB，VMIA 在线 JIT）：**588.8 ms（25.1 MiB/s）**；
    - **原生 WASM 通道快 24.6×，体积小 5×**。
 2. **50 MiB 堆内存 syscall 延迟**：10,000 次 `getpid()` 耗时 **8.2 ms（0.82 μs/次）**。
-3. **验证用例**：`tests/wasm/native_wasm_guest.mjs`（接入检查 V `tests/wasm/run.sh`）。
+3. **验证用例**：`tests/wasm/native_wasm_guest.mjs`（接入检查 V `tests/wasm/run.sh`）。其中 6–8 是 2.6 节的：父进程忙等子进程的回答，子进程要等父进程的时间片结束才能跑；有 `sched_yield` 时第 1 圈就等到（原生单 CPU 也是 1 圈），只有非阻塞 `read` 时靠时间片（原生 1.8 万到 3.6 万圈）；经函数指针的阻塞 `read` 停下再恢复，调用者的局部值不丢。
 
 ## 4. 尚未完成与已知限制
 
 - **内嵌指针结构体**：借壳 64 位 `aarch64` ABI 时，带内嵌指针的 syscall（如 `iovec`/`msghdr`/`sigaction`/`execve` 参数数组）需由 guest libc 包装层做 32→64 位指针扩展；
-- **`call_indirect` 染色**：当前流式重写器仅对直接 `call`（`0x10`）做染色与插桩，通过函数指针/虚函数间接调用 `fork()` 尚未覆盖；
+- **纯计算不让出**（2.6）：不做系统调用的循环会挡住同一实例的所有进程和页面；
 - **`argv`/`envp` 传递与 `vmia-musl` SDK**：当前原型 `_start()` 未接收 `argv`/`envp`，正式 `vmia-musl` 工具链将在后续提交中独立落地；
 - **多线程与跨端快照**：`vmia-mt.wasm` 下当前将原生 WASM 线程固定在 worker 0；`CLONE_THREAD`、基于 LLVM `dylink.0` 规范的 `dlopen` 动态库加载，以及原生宿主 WASM JIT 跨端快照保存/恢复将在后续迭代中补齐；
 - **未在浏览器和原生 Linux/Windows 宿主上运行**：本次仅在 macOS 上的 Node v24 中实测验证。
