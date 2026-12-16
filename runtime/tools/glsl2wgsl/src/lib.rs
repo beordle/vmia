@@ -914,7 +914,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         strict_capabilities: false,
         block_ctx_dump_prefix: None,
     };
-    let module = match naga::front::spv::parse_u8_slice(spv_bytes, &opts) {
+    let mut module = match naga::front::spv::parse_u8_slice(spv_bytes, &opts) {
         Ok(m) => m,
         Err(e) => {
             return SpvCompileResult {
@@ -926,13 +926,119 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             };
         }
     };
+    // Mesa Zink emits 1-element binding arrays (array<UboStruct, 1>) for Vulkan uniform blocks;
+    // WebGPU/WGSL forbids arrays of uniform structs, so unwrap 1-element UBO/SSBO arrays in IR.
+    let mut unwrapped_gvs = Vec::new();
+    for (gv_h, gv) in module.global_variables.iter_mut() {
+        if matches!(gv.space, AddressSpace::Uniform | AddressSpace::Storage { .. }) {
+            // Unwrap 1-element array or dynamic binding array on uniform/storage globals
+            let inner_base = match module.types[gv.ty].inner {
+                TypeInner::BindingArray { base, .. } => Some(base),
+                TypeInner::Array { base, .. } => Some(base),
+                _ => None,
+            };
+            if let Some(base_ty) = inner_base {
+                gv.ty = base_ty;
+                unwrapped_gvs.push(gv_h);
+            }
+            // WebGPU var<uniform> requires array stride to be a multiple of 16 bytes, whereas Mesa Zink
+            // packs UBOs as array<u32, N> with stride=4. Promote non-16B-aligned UBOs to var<storage, read>
+            // (WebGPUVk creates all VkBuffers with GPUBufferUsage.STORAGE | UNIFORM).
+            if gv.space == AddressSpace::Uniform {
+                let mut needs_storage = false;
+                if let TypeInner::Struct { ref members, .. } = module.types[gv.ty].inner {
+                    for m in members {
+                        if let TypeInner::Array { stride, .. } = module.types[m.ty].inner {
+                            if stride % 16 != 0 {
+                                needs_storage = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if needs_storage {
+                    gv.space = AddressSpace::Storage { access: naga::StorageAccess::LOAD };
+                }
+            }
+        }
+    }
+    if !unwrapped_gvs.is_empty() {
+        let unwrap_fn = |func: &mut naga::Function| {
+            let mut remap = Vec::new();
+            for (eh, expr) in func.expressions.iter() {
+                let base_expr = match *expr {
+                    naga::Expression::AccessIndex { base, index: 0 } => Some(base),
+                    naga::Expression::Access { base, .. } => Some(base),
+                    _ => None,
+                };
+                if let Some(be) = base_expr {
+                    if let naga::Expression::GlobalVariable(gvh) = func.expressions[be] {
+                        if unwrapped_gvs.contains(&gvh) {
+                            remap.push((eh, be));
+                        }
+                    }
+                }
+            }
+            if remap.is_empty() {
+                return;
+            }
+            let map_h = |h: &mut naga::Handle<naga::Expression>| {
+                for &(old, new) in &remap {
+                    if *h == old {
+                        *h = new;
+                        break;
+                    }
+                }
+            };
+            for (_, expr) in func.expressions.iter_mut() {
+                match expr {
+                    naga::Expression::Access { base, .. } => map_h(base),
+                    naga::Expression::AccessIndex { base, .. } => map_h(base),
+                    naga::Expression::Load { pointer } => map_h(pointer),
+                    _ => {}
+                }
+            }
+            for &(old, new) in &remap {
+                func.expressions[old] = naga::Expression::AccessIndex { base: new, index: 0 };
+            }
+        };
+        for (_, func) in module.functions.iter_mut() {
+            unwrap_fn(func);
+        }
+        for ep in module.entry_points.iter_mut() {
+            unwrap_fn(&mut ep.function);
+        }
+    }
+    // WebGPU WGSL has no @builtin(point_size); redirect any BuiltIn::PointSize output member to an unused @location(14).
+    let mut patched_types = Vec::new();
+    for (th, ty) in module.types.iter() {
+        if let TypeInner::Struct { ref members, span } = ty.inner {
+            if members.iter().any(|m| matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize)))) {
+                let mut new_members = members.clone();
+                for m in &mut new_members {
+                    if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize))) {
+                        m.binding = Some(naga::Binding::Location {
+                            location: 14,
+                            interpolation: Some(naga::Interpolation::Flat),
+                            sampling: None,
+                            second_blend_source: false,
+                        });
+                    }
+                }
+                patched_types.push((th, naga::Type { name: ty.name.clone(), inner: TypeInner::Struct { members: new_members, span } }));
+            }
+        }
+    }
+    for (th, new_ty) in patched_types {
+        module.types.replace(th, new_ty);
+    }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = match validator.validate(&module) {
         Ok(i) => i,
         Err(e) => {
             return SpvCompileResult {
                 ok: false,
-                error: Some(format!("SPIR-V validation error: {}", e)),
+                error: Some(format!("SPIR-V validation error: {} ({:?})", e, e.as_inner())),
                 wgsl: None,
                 entry_points: vec![],
                 bindings: vec![],
@@ -959,7 +1065,6 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 ShaderStage::Vertex => "vertex",
                 ShaderStage::Fragment => "fragment",
                 ShaderStage::Compute => "compute",
-                _ => "other",
             }
             .to_string(),
         })

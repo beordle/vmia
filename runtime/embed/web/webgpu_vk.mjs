@@ -319,6 +319,8 @@ function vkFormatToWebGPU(vkFmt) {
   case 109: return 'rgba32float';        // VK_FORMAT_R32G32B32A32_SFLOAT
   case 100: return 'r32float';           // VK_FORMAT_R32_SFLOAT
   case 98: return 'r32uint';             // VK_FORMAT_R32_UINT
+  case 124: return 'depth16unorm';       // VK_FORMAT_D16_UNORM
+  case 125: return 'depth24plus';        // VK_FORMAT_X8_D24_UNORM_PACK32
   case 126: return 'depth32float';       // VK_FORMAT_D32_SFLOAT
   case 129: return 'depth24plus-stencil8'; // VK_FORMAT_D24_UNORM_S8_UINT
   case 130: return 'depth32float-stencil8'; // VK_FORMAT_D32_SFLOAT_S8_UINT
@@ -658,7 +660,14 @@ export class WebGPUVk {
         depthCompare: desc.depthTest ? 'less-equal' : 'always',
       } : undefined,
     });
-    this.#pipelines.set(id, {pipeline, kind: 'graphics'});
+    const usedBindings = new Set();
+    for (const src of [vs.wgsl, fs.wgsl]) {
+      if (!src) continue;
+      for (const m of src.matchAll(/@group\((\d+)\)\s+@binding\((\d+)\)/g)) {
+        usedBindings.add(`${m[1]}:${m[2]}`);
+      }
+    }
+    this.#pipelines.set(id, {pipeline, kind: 'graphics', usedBindings});
     return 0;
   }
 
@@ -678,11 +687,13 @@ export class WebGPUVk {
     };
     const depthImg = depthImgId ? this.#images.get(depthImgId) : null;
     if (depthImg) {
+      const hasStencil = depthImg.format.includes('stencil');
       passDesc.depthStencilAttachment = {
         view: depthImg.view,
         depthLoadOp: clearDepth !== null ? 'clear' : 'load',
         depthStoreOp: 'store',
         depthClearValue: clearDepth ?? 1.0,
+        ...(hasStencil ? {stencilLoadOp: 'clear', stencilStoreOp: 'store', stencilClearValue: 0} : {}),
       };
     }
     this.#activePass = this.#activeEnc.beginRenderPass(passDesc);
@@ -704,28 +715,42 @@ export class WebGPUVk {
     }
   }
 
-  #bindGraphicsResources(pass, pipeline, bindings) {
+  #bindGraphicsResources(pass, pipeObj, bindings) {
     if (!bindings || bindings.length === 0) return;
+    const used = pipeObj.usedBindings;
     const byGroup = new Map();
     for (const b of bindings) {
-      const g = b.group || 0;
+      const rawB = b.binding >>> 0;
+      const g = (b.group ?? (rawB >>> 16)) >>> 0;
+      const slot = rawB & 0xffff;
+      if (used && used.size > 0 && !used.has(`${g}:${slot}`)) continue;
       let list = byGroup.get(g);
       if (!list) { list = []; byGroup.set(g, list); }
       if (b.bufId) {
         const buf = this.#buffers.get(b.bufId);
-        if (buf) list.push({binding: b.binding, resource: {buffer: buf.gpu, offset: Number(b.offset || 0), size: Number(b.range) || (buf.size - Number(b.offset || 0))}});
+        if (buf) {
+          const off = Number(b.offset || 0);
+          const avail = Math.max(0, buf.size - off);
+          const req = Number(b.range || 0);
+          const sz = (req > 0 && req < avail) ? req : avail;
+          if (sz > 0) list.push({binding: slot, resource: {buffer: buf.gpu, offset: off, size: sz}});
+        }
       } else if (b.imgId) {
         const img = this.#images.get(b.imgId);
-        if (img) list.push({binding: b.binding, resource: img.view});
+        if (img) list.push({binding: slot, resource: img.view});
       } else if (b.samplerId) {
         const samp = this.#samplers.get(b.samplerId);
-        if (samp) list.push({binding: b.binding, resource: samp});
+        if (samp) list.push({binding: slot, resource: samp});
       }
     }
     for (const [g, entries] of byGroup) {
       if (entries.length === 0) continue;
-      const bg = this.#device.createBindGroup({layout: pipeline.getBindGroupLayout(g), entries});
-      pass.setBindGroup(g, bg);
+      try {
+        const bg = this.#device.createBindGroup({layout: pipeObj.pipeline.getBindGroupLayout(g), entries});
+        pass.setBindGroup(g, bg);
+      } catch {
+        // Group may not be statically used by this shader pair; skip safely.
+      }
     }
   }
 
@@ -733,7 +758,7 @@ export class WebGPUVk {
     const p = this.#pipelines.get(pipeId);
     if (!p || !this.#activePass) return -22;
     this.#activePass.setPipeline(p.pipeline);
-    this.#bindGraphicsResources(this.#activePass, p.pipeline, bindings);
+    this.#bindGraphicsResources(this.#activePass, p, bindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;
@@ -750,7 +775,7 @@ export class WebGPUVk {
     const ib = this.#buffers.get(indexBufId);
     if (!p || !ib || !this.#activePass) return -22;
     this.#activePass.setPipeline(p.pipeline);
-    this.#bindGraphicsResources(this.#activePass, p.pipeline, bindings);
+    this.#bindGraphicsResources(this.#activePass, p, bindings);
     for (let i = 0; i < vertexBufIds.length; ++i) {
       const vb = vertexBufIds[i];
       const id = typeof vb === 'object' && vb !== null ? vb.id : vb;

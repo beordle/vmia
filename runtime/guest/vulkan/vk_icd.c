@@ -289,8 +289,22 @@ typedef struct {
 
 typedef struct {
     VkWireBinding bindings[VK_MAX_BINDINGS];
+    uint32_t is_dynamic[VK_MAX_BINDINGS];
     uint32_t count;
 } VmiaDescSet;
+
+typedef struct {
+    uint32_t dst_binding;
+    uint32_t desc_count;
+    uint32_t desc_type;
+    size_t offset;
+    size_t stride;
+} VmiaTmplEntry;
+
+typedef struct {
+    uint32_t count;
+    VmiaTmplEntry entries[32];
+} VmiaDescTemplate;
 
 typedef struct {
     uint32_t kind; // 1=dispatch, 2=copy, 3=begin_rp, 4=end_rp, 5=draw, 6=draw_indexed, 7=copy_buf_to_img
@@ -314,7 +328,9 @@ typedef struct {
     uintptr_t loader_magic;
     VmiaDevice *dev;
     VmiaPipeline *bound_pipe;
-    VmiaDescSet *bound_set;
+    VmiaDescSet *bound_sets[4];
+    uint32_t bound_dyn_offs[4][16];
+    uint32_t bound_dyn_cnt[4];
     uint32_t bound_vbufs[32]; // pairs of (buf_id, offset)
     uint32_t bound_nvbuf;
     uint32_t bound_ibuf;
@@ -387,78 +403,123 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     vk_memcpy(p + 16, &info->device_type, 4);
     if (info->device_name[0]) vk_memcpy(p + 20, info->device_name, 256);
     else vk_memcpy(p + 20, "VMIA Virtual Vulkan GPU", 24);
-    // Populate WebGPU-guaranteed VkPhysicalDeviceLimits (starts at offset 292)
+    // Populate WebGPU-guaranteed VkPhysicalDeviceLimits (exact Khronos vulkan_core.h offsets, starts at 296)
     uint32_t lim_u32 = 8192;
-    vk_memcpy(p + 292, &lim_u32, 4); // maxImageDimension1D
-    vk_memcpy(p + 296, &lim_u32, 4); // maxImageDimension2D
+    vk_memcpy(p + 296, &lim_u32, 4); // maxImageDimension1D
+    vk_memcpy(p + 300, &lim_u32, 4); // maxImageDimension2D
     lim_u32 = 2048;
-    vk_memcpy(p + 300, &lim_u32, 4); // maxImageDimension3D
+    vk_memcpy(p + 304, &lim_u32, 4); // maxImageDimension3D
     lim_u32 = 8192;
-    vk_memcpy(p + 304, &lim_u32, 4); // maxImageDimensionCube
+    vk_memcpy(p + 308, &lim_u32, 4); // maxImageDimensionCube
     lim_u32 = 256;
-    vk_memcpy(p + 308, &lim_u32, 4); // maxImageArrayLayers
+    vk_memcpy(p + 312, &lim_u32, 4); // maxImageArrayLayers
     lim_u32 = 65536;
-    vk_memcpy(p + 312, &lim_u32, 4); // maxTexelBufferElements
-    vk_memcpy(p + 316, &lim_u32, 4); // maxUniformBufferRange
+    vk_memcpy(p + 316, &lim_u32, 4); // maxTexelBufferElements
+    vk_memcpy(p + 320, &lim_u32, 4); // maxUniformBufferRange
     lim_u32 = 134217728;
-    vk_memcpy(p + 320, &lim_u32, 4); // maxStorageBufferRange
+    vk_memcpy(p + 324, &lim_u32, 4); // maxStorageBufferRange
     lim_u32 = 128;
-    vk_memcpy(p + 324, &lim_u32, 4); // maxPushConstantsSize
+    vk_memcpy(p + 328, &lim_u32, 4); // maxPushConstantsSize
     lim_u32 = 4096;
-    vk_memcpy(p + 328, &lim_u32, 4); // maxMemoryAllocationCount
-    vk_memcpy(p + 332, &lim_u32, 4); // maxSamplerAllocationCount
+    vk_memcpy(p + 332, &lim_u32, 4); // maxMemoryAllocationCount
+    vk_memcpy(p + 336, &lim_u32, 4); // maxSamplerAllocationCount
     lim_u32 = 4;
-    vk_memcpy(p + 356, &lim_u32, 4); // maxBoundDescriptorSets
+    vk_memcpy(p + 360, &lim_u32, 4); // maxBoundDescriptorSets
     lim_u32 = 16;
-    for (size_t off = 360; off <= 388; off += 4) vk_memcpy(p + off, &lim_u32, 4); // per-stage descriptors
+    for (size_t off = 364; off <= 384; off += 4) vk_memcpy(p + off, &lim_u32, 4); // per-stage descriptors
+    lim_u32 = 128;
+    vk_memcpy(p + 388, &lim_u32, 4); // maxPerStageResources
     lim_u32 = 64;
-    for (size_t off = 392; off <= 416; off += 4) vk_memcpy(p + off, &lim_u32, 4); // descriptor set totals
+    for (size_t off = 392; off <= 420; off += 4) vk_memcpy(p + off, &lim_u32, 4); // descriptor set totals
     lim_u32 = 16;
-    vk_memcpy(p + 420, &lim_u32, 4); // maxVertexInputAttributes
-    vk_memcpy(p + 424, &lim_u32, 4); // maxVertexInputBindings
+    vk_memcpy(p + 424, &lim_u32, 4); // maxVertexInputAttributes
+    vk_memcpy(p + 428, &lim_u32, 4); // maxVertexInputBindings
     lim_u32 = 2048;
-    vk_memcpy(p + 428, &lim_u32, 4); // maxVertexInputAttributeOffset
-    vk_memcpy(p + 432, &lim_u32, 4); // maxVertexInputBindingStride
+    vk_memcpy(p + 432, &lim_u32, 4); // maxVertexInputAttributeOffset
+    vk_memcpy(p + 436, &lim_u32, 4); // maxVertexInputBindingStride
     lim_u32 = 64;
-    vk_memcpy(p + 436, &lim_u32, 4); // maxVertexOutputComponents
-    vk_memcpy(p + 496, &lim_u32, 4); // maxFragmentInputComponents
+    vk_memcpy(p + 440, &lim_u32, 4); // maxVertexOutputComponents
     lim_u32 = 4;
-    vk_memcpy(p + 500, &lim_u32, 4); // maxFragmentOutputAttachments
-    lim_u32 = 1;
-    vk_memcpy(p + 556, &lim_u32, 4); // maxViewports
-    lim_u32 = 8192;
-    vk_memcpy(p + 560, &lim_u32, 4); // maxViewportDimensions[0]
-    vk_memcpy(p + 564, &lim_u32, 4); // maxViewportDimensions[1]
-    float vp_min = -16384.0f, vp_max = 16384.0f;
-    vk_memcpy(p + 568, &vp_min, 4);  // viewportBoundsRange[0]
-    vk_memcpy(p + 572, &vp_max, 4);  // viewportBoundsRange[1]
-    lim_u32 = 8192;
-    vk_memcpy(p + 584, &lim_u32, 4); // maxFramebufferWidth
-    vk_memcpy(p + 588, &lim_u32, 4); // maxFramebufferHeight
+    vk_memcpy(p + 476, &lim_u32, 4); // maxGeometryShaderInvocations
+    lim_u32 = 64;
+    vk_memcpy(p + 480, &lim_u32, 4); // maxGeometryInputComponents
+    vk_memcpy(p + 484, &lim_u32, 4); // maxGeometryOutputComponents
     lim_u32 = 256;
-    vk_memcpy(p + 592, &lim_u32, 4); // maxFramebufferLayers
-    lim_u32 = 5; // VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT
-    vk_memcpy(p + 596, &lim_u32, 4); // framebufferColorSampleCounts
-    vk_memcpy(p + 600, &lim_u32, 4); // framebufferDepthSampleCounts
-    vk_memcpy(p + 604, &lim_u32, 4); // framebufferStencilSampleCounts
-    vk_memcpy(p + 608, &lim_u32, 4); // framebufferNoAttachmentsSampleCounts
-    lim_u32 = 4;
-    vk_memcpy(p + 612, &lim_u32, 4); // maxColorAttachments
-    lim_u32 = 5;
-    for (size_t off = 616; off <= 632; off += 4) vk_memcpy(p + off, &lim_u32, 4); // sampled/storageImageSampleCounts
-    uint64_t align256 = 256;
-    vk_memcpy(p + 672, &align256, 8); // minTexelBufferOffsetAlignment
-    vk_memcpy(p + 680, &align256, 8); // minUniformBufferOffsetAlignment
-    vk_memcpy(p + 688, &align256, 8); // minStorageBufferOffsetAlignment
+    vk_memcpy(p + 488, &lim_u32, 4); // maxGeometryOutputVertices
+    lim_u32 = 1024;
+    vk_memcpy(p + 492, &lim_u32, 4); // maxGeometryTotalOutputComponents
+    lim_u32 = 64;
+    vk_memcpy(p + 496, &lim_u32, 4); // maxFragmentInputComponents
     lim_u32 = 8;
-    vk_memcpy(p + 744, &lim_u32, 4); // maxClipDistances
-    vk_memcpy(p + 748, &lim_u32, 4); // maxCullDistances
-    vk_memcpy(p + 752, &lim_u32, 4); // maxCombinedClipAndCullDistances
-    float one_f = 1.0f, pt_max = 64.0f;
-    vk_memcpy(p + 768, &one_f, 4);   // pointSizeRange[0]
-    vk_memcpy(p + 772, &pt_max, 4);  // pointSizeRange[1]
-    vk_memcpy(p + 776, &one_f, 4);   // lineWidthRange[0]
-    vk_memcpy(p + 780, &one_f, 4);   // lineWidthRange[1]
+    vk_memcpy(p + 500, &lim_u32, 4); // maxFragmentOutputAttachments
+    lim_u32 = 16384;
+    vk_memcpy(p + 504, &lim_u32, 4); // maxComputeSharedMemorySize
+    lim_u32 = 65535;
+    vk_memcpy(p + 508, &lim_u32, 4); // maxComputeWorkGroupCount[0]
+    vk_memcpy(p + 512, &lim_u32, 4); // maxComputeWorkGroupCount[1]
+    vk_memcpy(p + 516, &lim_u32, 4); // maxComputeWorkGroupCount[2]
+    lim_u32 = 256;
+    vk_memcpy(p + 520, &lim_u32, 4); // maxComputeWorkGroupInvocations
+    vk_memcpy(p + 524, &lim_u32, 4); // maxComputeWorkGroupSize[0]
+    vk_memcpy(p + 528, &lim_u32, 4); // maxComputeWorkGroupSize[1]
+    lim_u32 = 64;
+    vk_memcpy(p + 532, &lim_u32, 4); // maxComputeWorkGroupSize[2]
+    lim_u32 = 8;
+    vk_memcpy(p + 536, &lim_u32, 4); // subPixelPrecisionBits
+    vk_memcpy(p + 540, &lim_u32, 4); // subTexelPrecisionBits
+    vk_memcpy(p + 544, &lim_u32, 4); // mipmapPrecisionBits
+    lim_u32 = 0xffffffffu;
+    vk_memcpy(p + 548, &lim_u32, 4); // maxDrawIndexedIndexValue
+    lim_u32 = 65535;
+    vk_memcpy(p + 552, &lim_u32, 4); // maxDrawIndirectCount
+    float lod_bias = 16.0f;
+    vk_memcpy(p + 556, &lod_bias, 4); // maxSamplerLodBias
+    vk_memcpy(p + 560, &lod_bias, 4); // maxSamplerAnisotropy
+    lim_u32 = 1;
+    vk_memcpy(p + 572, &lim_u32, 4); // maxViewports
+    lim_u32 = 8192;
+    vk_memcpy(p + 576, &lim_u32, 4); // maxViewportDimensions[0]
+    vk_memcpy(p + 580, &lim_u32, 4); // maxViewportDimensions[1]
+    float vp_min = -16384.0f, vp_max = 16384.0f;
+    vk_memcpy(p + 584, &vp_min, 4);  // viewportBoundsRange[0]
+    vk_memcpy(p + 588, &vp_max, 4);  // viewportBoundsRange[1]
+    size_t d32 = sizeof(size_t) == 4 ? 8u : 0u; // minMemoryMapAlignment is size_t (4B on 32-bit vs 8B+4pad on 64-bit)
+    size_t align_map = 64;
+    uint64_t align64 = 64, align256 = 256;
+    vk_memcpy(p + (sizeof(size_t) == 4 ? 596 : 600), &align_map, sizeof(size_t)); // minMemoryMapAlignment
+    vk_memcpy(p + 608 - d32, &align256, 8); // minTexelBufferOffsetAlignment
+    vk_memcpy(p + 616 - d32, &align256, 8); // minUniformBufferOffsetAlignment
+    vk_memcpy(p + 624 - d32, &align256, 8); // minStorageBufferOffsetAlignment
+    vk_memcpy(p + 632 - d32, &align256, 8); // optimalBufferCopyOffsetAlignment
+    vk_memcpy(p + 640 - d32, &align256, 8); // optimalBufferCopyRowPitchAlignment
+    vk_memcpy(p + 648 - d32, &align64, 8);  // nonCoherentAtomSize
+    lim_u32 = 8192;
+    vk_memcpy(p + 660 - d32, &lim_u32, 4); // maxFramebufferWidth
+    vk_memcpy(p + 664 - d32, &lim_u32, 4); // maxFramebufferHeight
+    lim_u32 = 256;
+    vk_memcpy(p + 668 - d32, &lim_u32, 4); // maxFramebufferLayers
+    lim_u32 = 5; // VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT
+    vk_memcpy(p + 672 - d32, &lim_u32, 4); // framebufferColorSampleCounts
+    vk_memcpy(p + 676 - d32, &lim_u32, 4); // framebufferDepthSampleCounts
+    vk_memcpy(p + 680 - d32, &lim_u32, 4); // framebufferStencilSampleCounts
+    vk_memcpy(p + 684 - d32, &lim_u32, 4); // framebufferNoAttachmentsSampleCounts
+    lim_u32 = 8;
+    vk_memcpy(p + 688 - d32, &lim_u32, 4); // maxColorAttachments
+    lim_u32 = 5;
+    for (size_t off = 692; off <= 708; off += 4) vk_memcpy(p + off - d32, &lim_u32, 4); // sampled/storageImageSampleCounts
+    lim_u32 = 1;
+    vk_memcpy(p + 716 - d32, &lim_u32, 4);  // timestampComputeAndGraphics
+    float ts_period = 1.0f;
+    vk_memcpy(p + 720 - d32, &ts_period, 4);// timestampPeriod
+    lim_u32 = 8;
+    vk_memcpy(p + 724 - d32, &lim_u32, 4); // maxClipDistances
+    vk_memcpy(p + 728 - d32, &lim_u32, 4); // maxCullDistances
+    vk_memcpy(p + 732 - d32, &lim_u32, 4); // maxCombinedClipAndCullDistances
+    float one_f = 1.0f;
+    vk_memcpy(p + 740 - d32, &one_f, 4);   // pointSizeRange[0]
+    vk_memcpy(p + 744 - d32, &one_f, 4);   // pointSizeRange[1]
+    vk_memcpy(p + 748 - d32, &one_f, 4);   // lineWidthRange[0]
+    vk_memcpy(p + 752 - d32, &one_f, 4);   // lineWidthRange[1]
 }
 
 static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out) {
@@ -469,6 +530,7 @@ static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out
     f[1]  = 1; // fullDrawIndexUint32
     f[2]  = 1; // imageCubeArray
     f[3]  = 1; // independentBlend
+    f[4]  = 1; // geometryShader
     f[6]  = 1; // sampleRateShading
     f[7]  = 1; // dualSrcBlend
     f[8]  = 1; // logicOp
@@ -481,6 +543,7 @@ static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out
     f[15] = 1; // wideLines
     f[17] = 1; // alphaToOne
     f[19] = 1; // samplerAnisotropy
+    f[22] = 1; // textureCompressionBC
     f[23] = 1; // occlusionQueryPrecise
     f[25] = 1; // vertexPipelineStoresAndAtomics
     f[26] = 1; // fragmentStoresAndAtomics
@@ -848,8 +911,71 @@ static VkResult vkResetCommandPool_impl(VmiaDevice *dev, VkHandle64 pool, VkFlag
     return VK_SUCCESS;
 }
 
-static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 ds, VkHandle64 tmpl, const void *data) {
-    (void)dev; (void)ds; (void)tmpl; (void)data;
+static VkResult vkCreateDescriptorUpdateTemplate_impl(VmiaDevice *dev, const void *ci_raw, const void *alloc, VkHandle64 *out) {
+    (void)dev; (void)alloc;
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    VmiaDescTemplate *t = vk_alloc(sizeof(VmiaDescTemplate));
+    if (!t) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    vk_memset(t, 0, sizeof(*t));
+    if (ci_raw) {
+        const unsigned char *ci = ci_raw;
+        uint32_t ecnt = 0;
+        const unsigned char *ents = NULL;
+        size_t off_ec = sizeof(void *) == 4 ? 12 : 20;
+        size_t off_pe = sizeof(void *) == 4 ? 16 : 24;
+        size_t e_stride = sizeof(void *) == 4 ? 24 : 32;
+        size_t e_off = 16;
+        size_t e_str = sizeof(void *) == 4 ? 20 : 24;
+        vk_memcpy(&ecnt, ci + off_ec, 4);
+        vk_memcpy(&ents, ci + off_pe, sizeof(ents));
+        if (ents) {
+            if (ecnt > 32) ecnt = 32;
+            t->count = ecnt;
+            for (uint32_t i = 0; i < ecnt; ++i) {
+                const unsigned char *e = ents + i * e_stride;
+                vk_memcpy(&t->entries[i].dst_binding, e + 0, 4);
+                vk_memcpy(&t->entries[i].desc_count, e + 8, 4);
+                vk_memcpy(&t->entries[i].desc_type, e + 12, 4);
+                vk_memcpy(&t->entries[i].offset, e + e_off, sizeof(size_t));
+                vk_memcpy(&t->entries[i].stride, e + e_str, sizeof(size_t));
+            }
+        }
+    }
+    *out = ptr_to_h64(t);
+    return VK_SUCCESS;
+}
+
+static void vkDestroyDescriptorUpdateTemplate_impl(VmiaDevice *dev, VkHandle64 th, const void *alloc) {
+    (void)dev; (void)alloc;
+    void *t = h64_to_ptr(th);
+    if (t) vk_free(t);
+}
+
+static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 ds_h, VkHandle64 tmpl_h, const void *data) {
+    (void)dev;
+    VmiaDescSet *ds = h64_to_ptr(ds_h);
+    VmiaDescTemplate *t = h64_to_ptr(tmpl_h);
+    if (!ds || !t || !data) return;
+    ds->count = 0;
+    const unsigned char *base = data;
+    for (uint32_t i = 0; i < t->count; ++i) {
+        const VmiaTmplEntry *e = &t->entries[i];
+        // 6 = UNIFORM_BUFFER, 7 = STORAGE_BUFFER, 8 = UNIFORM_BUFFER_DYNAMIC, 9 = STORAGE_BUFFER_DYNAMIC
+        if (e->desc_type == 6 || e->desc_type == 7 || e->desc_type == 8 || e->desc_type == 9) {
+            for (uint32_t j = 0; j < e->desc_count && ds->count < VK_MAX_BINDINGS; ++j) {
+                const unsigned char *bi = base + e->offset + j * e->stride;
+                VkHandle64 bh = 0; uint64_t off = 0, range = 0;
+                vk_memcpy(&bh, bi + 0, 8);
+                vk_memcpy(&off, bi + 8, 8);
+                vk_memcpy(&range, bi + 16, 8);
+                VmiaBuffer *buf = h64_to_ptr(bh);
+                if (!buf) continue;
+                uint32_t idx = ds->count++;
+                ds->bindings[idx] = (VkWireBinding){e->dst_binding + j, buf->id, off, range};
+                ds->is_dynamic[idx] = (e->desc_type == 8 || e->desc_type == 9) ? 1u : 0u;
+            }
+        }
+    }
 }
 
 static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const void *writes, uint32_t ccount, const void *copies) {
@@ -911,7 +1037,9 @@ static VkResult vkBeginCommandBuffer_impl(VmiaCmdBuf *cb, const void *bi) {
     (void)bi;
     cb->op_count = 0;
     cb->bound_pipe = NULL;
-    cb->bound_set = NULL;
+    vk_memset(cb->bound_sets, 0, sizeof(cb->bound_sets));
+    vk_memset(cb->bound_dyn_cnt, 0, sizeof(cb->bound_dyn_cnt));
+    cb->bound_nvbuf = 0;
     cb->push_len = 0;
     return VK_SUCCESS;
 }
@@ -922,8 +1050,21 @@ static void vkCmdBindPipeline_impl(VmiaCmdBuf *cb, uint32_t bp, VkHandle64 pipe_
 
 static void vkCmdBindDescriptorSets_impl(VmiaCmdBuf *cb, uint32_t bp, VkHandle64 layout, uint32_t first, uint32_t count,
                                          const VkHandle64 *sets, uint32_t dcount, const uint32_t *doffs) {
-    (void)bp; (void)layout; (void)first; (void)dcount; (void)doffs;
-    if (count && sets) cb->bound_set = h64_to_ptr(sets[0]);
+    (void)bp; (void)layout;
+    if (!cb || !sets) return;
+    uint32_t dpos = 0;
+    for (uint32_t i = 0; i < count && first + i < 4; ++i) {
+        VmiaDescSet *ds = h64_to_ptr(sets[i]);
+        cb->bound_sets[first + i] = ds;
+        cb->bound_dyn_cnt[first + i] = 0;
+        if (ds && doffs) {
+            for (uint32_t b = 0; b < ds->count && dpos < dcount && cb->bound_dyn_cnt[first + i] < 16; ++b) {
+                if (ds->is_dynamic[b]) {
+                    cb->bound_dyn_offs[first + i][cb->bound_dyn_cnt[first + i]++] = doffs[dpos++];
+                }
+            }
+        }
+    }
 }
 
 static void vkCmdPushConstants_impl(VmiaCmdBuf *cb, VkHandle64 layout, uint32_t stages, uint32_t off, uint32_t size, const void *vals) {
@@ -948,16 +1089,30 @@ static VmiaRecordedOp *cb_push_op(VmiaCmdBuf *cb) {
     return op;
 }
 
+static void cb_collect_bindings(VmiaCmdBuf *cb, VmiaRecordedOp *op) {
+    op->nbind = 0;
+    for (uint32_t g = 0; g < 4; ++g) {
+        VmiaDescSet *ds = cb->bound_sets[g];
+        if (!ds) continue;
+        uint32_t di = 0;
+        for (uint32_t b = 0; b < ds->count && op->nbind < VK_MAX_BINDINGS; ++b) {
+            VkWireBinding wb = ds->bindings[b];
+            wb.binding = (g << 16) | (wb.binding & 0xffffu);
+            if (ds->is_dynamic[b] && di < cb->bound_dyn_cnt[g]) {
+                wb.offset += cb->bound_dyn_offs[g][di++];
+            }
+            op->bindings[op->nbind++] = wb;
+        }
+    }
+}
+
 static void vkCmdDispatch_impl(VmiaCmdBuf *cb, uint32_t gx, uint32_t gy, uint32_t gz) {
     VmiaRecordedOp *op = cb_push_op(cb);
     if (!op || !cb->bound_pipe) return;
     op->kind = 1;
     op->pipe_id = cb->bound_pipe->id;
     op->gx = gx; op->gy = gy; op->gz = gz;
-    if (cb->bound_set) {
-        op->nbind = cb->bound_set->count;
-        vk_memcpy(op->bindings, cb->bound_set->bindings, op->nbind * sizeof(VkWireBinding));
-    }
+    cb_collect_bindings(cb, op);
     op->push_len = cb->push_len;
     if (cb->push_len) vk_memcpy(op->push, cb->push, cb->push_len);
 }
@@ -1164,6 +1319,11 @@ static VkResult vkEnumerateDeviceExtensionProperties_impl(VmiaPhysDev *pd, const
         "VK_KHR_imageless_framebuffer",
         "VK_KHR_descriptor_update_template",
         "VK_KHR_timeline_semaphore",
+        "VK_EXT_scalar_block_layout",
+        "VK_EXT_transform_feedback",
+        "VK_EXT_conditional_rendering",
+        "VK_EXT_vertex_attribute_divisor",
+        "VK_EXT_provoking_vertex",
     };
     uint32_t n = (uint32_t)(sizeof(exts) / sizeof(exts[0]));
     if (!pCount) return VK_SUCCESS;
@@ -1191,7 +1351,7 @@ static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t f
     (void)pd; (void)fmt;
     if (!out) return;
     uint32_t *p = out;
-    uint32_t all = 0x1 | 0x2 | 0x4 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x4000 | 0x8000;
+    uint32_t all = 0x0001ffffu; // all Vulkan 1.0/1.1 linear/optimal/buffer format features
     p[0] = all; // linearTilingFeatures
     p[1] = all; // optimalTilingFeatures
     p[2] = all; // bufferFeatures
@@ -1231,12 +1391,61 @@ static void vkGetPhysicalDeviceProperties2_impl(VmiaPhysDev *pd, void *out) {
     if (!out) return;
     size_t hdr = sizeof(void *) == 4 ? 8 : 16;
     vkGetPhysicalDeviceProperties_impl(pd, (unsigned char *)out + hdr);
+    size_t off_pnext = sizeof(void *) == 4 ? 4 : 8;
+    unsigned char *pn = NULL;
+    vk_memcpy(&pn, (unsigned char *)out + off_pnext, sizeof(pn));
+    while (pn) {
+        uint32_t st = 0;
+        vk_memcpy(&st, pn, 4);
+        if (st == 1000028001u) { // VkPhysicalDeviceTransformFeedbackPropertiesEXT
+            uint32_t four = 4, d512 = 512, one = 1;
+            uint64_t bsz = 65536ull;
+            vk_memcpy(pn + hdr + 0, &four, 4);
+            vk_memcpy(pn + hdr + 4, &four, 4);
+            vk_memcpy(pn + hdr + 8, &bsz, 8);
+            vk_memcpy(pn + hdr + 16, &d512, 4);
+            vk_memcpy(pn + hdr + 20, &d512, 4);
+            vk_memcpy(pn + hdr + 24, &d512, 4);
+            vk_memcpy(pn + hdr + 28, &one, 4);
+            vk_memcpy(pn + hdr + 32, &one, 4);
+            vk_memcpy(pn + hdr + 36, &one, 4);
+        } else if (st == 1000190000u) { // VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT
+            uint32_t m = 65535;
+            vk_memcpy(pn + hdr, &m, 4);
+        }
+        unsigned char *next = NULL;
+        vk_memcpy(&next, pn + off_pnext, sizeof(next));
+        pn = next;
+    }
 }
 
 static void vkGetPhysicalDeviceFeatures2_impl(VmiaPhysDev *pd, void *out) {
     if (!out) return;
     size_t hdr = sizeof(void *) == 4 ? 8 : 16;
     vkGetPhysicalDeviceFeatures_impl(pd, (unsigned char *)out + hdr);
+    size_t off_pnext = sizeof(void *) == 4 ? 4 : 8;
+    unsigned char *pn = NULL;
+    vk_memcpy(&pn, (unsigned char *)out + off_pnext, sizeof(pn));
+    while (pn) {
+        uint32_t st = 0, one = 1;
+        vk_memcpy(&st, pn, 4);
+        if (st == 1000028000u) { // VkPhysicalDeviceTransformFeedbackFeaturesEXT
+            vk_memcpy(pn + hdr + 0, &one, 4);
+            vk_memcpy(pn + hdr + 4, &one, 4);
+        } else if (st == 1000081001u) { // VkPhysicalDeviceConditionalRenderingFeaturesEXT
+            vk_memcpy(pn + hdr + 0, &one, 4);
+        } else if (st == 1000190001u) { // VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT
+            vk_memcpy(pn + hdr + 0, &one, 4);
+            vk_memcpy(pn + hdr + 4, &one, 4);
+        } else if (st == 1000221000u) { // VkPhysicalDeviceScalarBlockLayoutFeatures
+            vk_memcpy(pn + hdr + 0, &one, 4);
+        } else if (st == 1000254000u) { // VkPhysicalDeviceProvokingVertexFeaturesEXT
+            vk_memcpy(pn + hdr + 0, &one, 4);
+        }
+        unsigned char *next = NULL;
+        vk_memcpy(&next, pn + off_pnext, sizeof(next));
+        pn = next;
+    }
 }
 
 static void vkGetPhysicalDeviceMemoryProperties2_impl(VmiaPhysDev *pd, void *out) {
@@ -1503,6 +1712,21 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                 size_t off_topo = sizeof(void *) == 4 ? 12 : 20;
                 vk_memcpy(&desc.topology, ia + off_topo, 4);
             }
+            // Parse pDepthStencilState (32-bit offset 44, 64-bit offset 80)
+            size_t off_ds = sizeof(void *) == 4 ? 44 : 80;
+            const unsigned char *ds_st = NULL;
+            vk_memcpy(&ds_st, ci + off_ds, sizeof(ds_st));
+            if (ds_st) {
+                uint32_t dtest = 0, dwrite = 0;
+                size_t off_dt = sizeof(void *) == 4 ? 12 : 20;
+                vk_memcpy(&dtest, ds_st + off_dt, 4);
+                vk_memcpy(&dwrite, ds_st + off_dt + 4, 4);
+                if (dtest) {
+                    desc.flags |= 2u;
+                    desc.depth_format = 129; // VK_FORMAT_D24_UNORM_S8_UINT
+                }
+                if (dwrite) desc.flags |= 4u;
+            }
         }
         unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_GRAPHICS_PIPELINE, sizeof(desc));
         if (p) {
@@ -1576,6 +1800,10 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
         op->rp.clear_b = cvals[2];
         op->rp.clear_a = cvals[3];
     }
+    if (ccnt >= 2 && cvals && op->rp.depth_img_id) {
+        op->rp.flags |= 2u;
+        op->rp.clear_depth = cvals[4];
+    }
 }
 
 static void vkCmdEndRenderPass_impl(VmiaCmdBuf *cb) {
@@ -1621,10 +1849,7 @@ static void vkCmdDraw_impl(VmiaCmdBuf *cb, uint32_t vc, uint32_t ic, uint32_t fv
     op->vcnt = vc; op->icnt = ic ? ic : 1; op->first_v = fv; op->first_i = fi;
     op->nvbuf = cb->bound_nvbuf;
     if (op->nvbuf) vk_memcpy(op->vbufs, cb->bound_vbufs, op->nvbuf * 8u);
-    if (cb->bound_set) {
-        op->nbind = cb->bound_set->count;
-        vk_memcpy(op->bindings, cb->bound_set->bindings, op->nbind * sizeof(VkWireBinding));
-    }
+    cb_collect_bindings(cb, op);
 }
 
 static void vkCmdDrawIndexed_impl(VmiaCmdBuf *cb, uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t finst) {
@@ -1637,10 +1862,7 @@ static void vkCmdDrawIndexed_impl(VmiaCmdBuf *cb, uint32_t ic, uint32_t inst, ui
     op->ibuf_id = cb->bound_ibuf; op->idx_type = cb->bound_itype;
     op->nvbuf = cb->bound_nvbuf;
     if (op->nvbuf) vk_memcpy(op->vbufs, cb->bound_vbufs, op->nvbuf * 8u);
-    if (cb->bound_set) {
-        op->nbind = cb->bound_set->count;
-        vk_memcpy(op->bindings, cb->bound_set->bindings, op->nbind * sizeof(VkWireBinding));
-    }
+    cb_collect_bindings(cb, op);
 }
 
 static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VkHandle64 src_h, VkHandle64 dst_h, uint32_t layout, uint32_t cnt, const void *reg) {
