@@ -2,6 +2,7 @@
 """Check release contents and run the checkpoint acceptance test on supported hosts."""
 
 import argparse
+import importlib.util
 import os
 from pathlib import Path
 import platform
@@ -35,7 +36,8 @@ CPU_ARM64, CPU_X86_64 = 0x0100000C, 0x01000007
 MACHO = {
     "macos-arm64": {
         "vmia": (
-            # An x86-64 guest's low addresses need a page zero of one page (build_macos_rosetta.sh).
+            # An x86-64 guest's low addresses need a page zero of one page and the rest of
+            # runtime/tools/macho_low.py's layout (checked below).
             (CPU_X86_64, 0x1000, "ADHOC", None),
             (CPU_ARM64, None, "ADHOC", "com.apple.security.hypervisor"),
         ),
@@ -116,6 +118,17 @@ def macho(name, data):
     return cpu & 0xFFFFFFFF, pagezero, signed
 
 
+def low_layout(data):
+    """None when an x86_64 slice has runtime/tools/macho_low.py's layout, else what it lacks."""
+    spec = importlib.util.spec_from_file_location("macho_low", ROOT / "runtime/tools/macho_low.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        return module.check(data)
+    except ValueError as error:
+        return str(error)
+
+
 def rcodesign():
     """rcodesign, the signer build_macos_cross.sh uses (runtime/tools/rcodesign.sh), or why there is none."""
     result = subprocess.run(["sh", ROOT / "runtime/tools/rcodesign.sh"], capture_output=True, text=True, timeout=300)
@@ -140,6 +153,10 @@ def verify_macho(package, target):
             _, found_pagezero, signed = macho(label, data)
             if pagezero is not None and found_pagezero != pagezero:
                 raise RuntimeError(f"{label}: page zero of {found_pagezero:#x} bytes, expected {pagezero:#x}")
+            if cpu == CPU_X86_64:
+                why = low_layout(data)
+                if why:
+                    raise RuntimeError(f"{label}: not laid out for a guest's low addresses: {why}")
             if not signed:
                 raise RuntimeError(f"{label}: no code signature")
             if sys.platform == "darwin":

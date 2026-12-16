@@ -589,7 +589,7 @@ generated reasons with real ones as failures get understood.
 #    linux-native, the Linux worker and, where wine is present, the Windows x64
 #    worker under wine, against the expectation files. Needs an x86-64 Linux host; skipped on
 #    other machines. Builds the smoke subsets for aarch64 as well. gVisor's guard subset
-#    (about 425 cases across the syscall families) runs on linux-native and the Linux worker only.
+#    (about 475 cases across the syscall families) runs on linux-native and the Linux worker only.
 ```
 
 The smoke subsets (`<suite>/subsets/smoke.txt`, the same pattern syntax as expectations, one per
@@ -602,18 +602,18 @@ wine, the wine cell is reported as skipped, like `S` and `N`.
 ### The guard subset
 
 `gvisor/subsets/guard.txt` guards Linux's syscall semantics against regressions on every push to
-the main branch; it does not measure coverage. It lists 428 gVisor cases, by case id, that pass
+the main branch; it does not measure coverage. It lists 474 gVisor cases, by case id, that pass
 natively and under the Linux worker, a few from each family:
 
 | Family | Cases | Binaries |
 | --- | --- | --- |
-| files and directories | 98 | access, chdir, creat, mkdir, fsync, read, readv, preadv2, pwritev2, partial bad buffers, lseek, open, open_create, stat, statfs, unlink, link, rename and renameat2, truncate, fallocate, mknod, utimes, getdents |
-| descriptors | 88 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), ioctl (FIONBIO, FIOCLEX, FIOASYNC), pipe, tee, select, poll, epoll, eventfd, timerfd, inotify |
-| memory | 44 | mmap and mprotect, munmap, mincore, mremap, madvise, msync |
-| processes | 32 | fork and clone3, exit, prctl, execve's failures, uname, arch_prctl, getpriority and setpriority |
-| signals | 38 | sigprocmask, kill, tgkill, tkill, rt_sigqueueinfo, sigtimedwait, CPU exceptions, FP state across fork, iret to a bad handler |
+| files and directories | 107 | access, chdir, fchdir, creat, mkdir, fsync, read, readv, preadv2, pwritev2, partial bad buffers, lseek, open, open_create, stat, statfs, unlink, link, rename and renameat2, truncate, fallocate, mknod, utimes, getdents, operations on an unlinked file |
+| descriptors | 98 | dup, fcntl (flags, owner and signal, POSIX and OFD locks), ioctl (FIONBIO, FIOCLEX, FIOASYNC), pipe, FIFOs, tee, select, poll, ppoll and pselect's argument checks, epoll, eventfd, timerfd, inotify |
+| memory | 45 | mmap and mprotect, munmap, mincore, mremap (of a locked mapping too), madvise, msync |
+| processes | 48 | fork and clone3, exit, wait4 and waitid, prctl, execve's failures, uname, arch_prctl, getpriority and setpriority, `/proc/self` and `/proc/PID` (thread-self, mem, fd, fdinfo, task, status) |
+| signals | 39 | sigprocmask, kill, tgkill, tkill, rt_sigqueueinfo, sigtimedwait, CPU exceptions, FP state across fork and in nested handlers, iret to a bad handler |
 | clocks | 6 | clock_gettime, clock_nanosleep's argument checks, time's bad address |
-| sockets | 57 | AF_UNIX stream, datagram and seqpacket (socketpair, unbound, filesystem and abstract names, listener close), TCP and UDP on loopback |
+| sockets | 66 | AF_UNIX stream, datagram and seqpacket (socketpair, unbound, filesystem and abstract names, listener close, blocking sendmsg, readv), TCP and UDP on loopback |
 | credentials and ownership | 16 | uidgid, prctl's keep-caps, chmod, chown |
 | futex and System V IPC | 31 | futex (wait, wake, wake-op, PI, robust lists), shm, semaphores |
 | terminals | 18 | pseudo-terminals: open, termios input and output flags, canonical mode, window size, controlling terminal, sessions and foreground process group |
@@ -663,6 +663,45 @@ first run after the change compiles the guard's binaries once (about 45 s; `U` t
 73 added cases cost nothing measurable: `U` with the 355 and the 428 cases, interleaved, 78 and
 79 s, 79 and 78 s, 78 and 79 s, 78 and 79 s, 80 and 79 s; the guard's worker cell 12.6 and 12.8 s.
 The 25 binaries it adds are compiled once, which the zig cache made quick there.
+
+Grown by 46 cases on 2026-12-15 (on `d59a87ed`), from binaries the set did not have: `wait4` and
+`waitid` (9 of `wait_test`, none before), `/proc/self` and `/proc/PID` (7 of `proc_test`),
+operations on an unlinked file (`deleted_test`), `fchdir`, FIFOs, `ppoll`'s and `pselect`'s argument
+checks, `readv` on sockets, AF_UNIX's `socket_unix_stream_test`, `socket_unix_dgram_local_test`,
+`socket_unix_seqpacket_local_test` and a blocking `sendmsg`, a locked `mremap`, nested signal
+handlers' FP state, and a `CLOCK_BOOTTIME` timerfd. Chosen the same way, but not on the CI's runner:
+on a 4-CPU development machine (Intel Xeon at 2.1 GHz, Ubuntu 24.04, Linux 6.18) as root, which runs
+the cases as uid 65534; from runs of 63 binaries in both cells, cases that passed in both and that
+the expectation file does not list. The `wait_test` cases are the ones whose children exit at once
+(`Fork`, `NormalExit`, `MultipleForkOutOfOrder`, `SiblingChildren`, `WNOHANG`, bad options,
+`SignalExit`, `WNOWAIT`): all 25 of them passed, so the batch that hangs is elsewhere in the binary
+(most of its other cases sleep 3 to 10 s). Left out: cases that sleep, spin or wait on a timer
+(`alarm_test`, `itimer_test`, `pause_test`, `concurrency_test`, `getrusage_test`,
+`vdso_clock_gettime_test`, `clock_gettime_test`'s `CputimeId`, `preadv_test`'s stress, `ppoll`'s and
+`pselect`'s timeouts and signal masks, the blocking socket tests' `RecvLessThanBufferWaitAll`,
+`SendTimeout` and `RecvBlocks`, `wait_test`'s sleeping children), `proc_test`'s files that read the
+host's state (`/proc/stat`, `/proc/loadavg`, `/proc/meminfo`, `/proc/cpuinfo`, mounts) and
+`PidReuse`, `timerfd_test`'s `IllegalSeek` (skipped natively), and cases that pass under the worker
+but that the expectation file still lists as failing (all of `close_range_test` but
+`ConcurrentCalls`, half of `copy_file_range_test`, most of `mlock_test` and `sendfile_test`, and,
+from the CI's full run, some of `timers_test`): they need the expectation file regenerated first.
+`FifoTest.HangupDependsOnWhenReaderOpened` fails under the worker every time and is not listed
+(`runtime/refactor/TODO.md`).
+`rlimits_test` gives nothing as an unprivileged user: its four other cases need `CAP_SYS_RESOURCE`
+or `CAP_SETUID`, and its three that run fail under the worker (listed). `symlink_test`,
+`write_test`, `pread64_test`, `pwrite64_test`, `sysinfo_test`, `msgqueue_test`, `xattr_test`,
+`processes_test`, `pidfd_test` and `fpsig_mut_test` do not build against musl. Clocks stay as thin
+as they were. Then the 46 cases alone three times at once with `--repeat 5` (the native cell comes
+from the oracle's cache, so the fifteen runs are the worker's), and `U` five times with the 474
+cases: none failed or differed in either cell, so none was dropped. Locally 9 of the guard's earlier
+cases are invalid (the TCP loopback pairs and `udp_bind_test`: they fail natively in that machine's
+sandbox), so the 474 ran as 465 there; the CI's runner still decides before the merge.
+
+Cost, measured there with a warm zig cache: `U` with the 428 and the 474 cases, interleaved, 55 and
+55 s, 55 and 56 s, 54 and 55 s; the guard's worker cell 47.9 and 48.5 s, 47.8 and 48.6 s, 47.8 and
+48.6 s (it is longer there than on the CI's runner because `U` gives the guard a quarter of the
+CPUs: one job on 4 CPUs). The 14 binaries it adds were already compiled by the selection's runs; the
+first `U` after the change took 297 s, with LTP's smoke subset built from nothing.
 
 ### Nightly full matrix
 

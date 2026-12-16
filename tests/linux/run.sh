@@ -418,6 +418,16 @@ for program in smoke smoke_pie smoke_dynamic; do
 done
 expect lazy-readers-host 0 timeout 15 "$out/snapshot" lazy-readers
 expect_line lazy-readers-host stdout 'readers done'
+peer_clock_host() {
+    rm -f "$out/peer-clock-host.time" "$out/peer-clock-host.time.spawn"
+    "$out/snapshot" peer-clock "$out/peer-clock-host.time" &
+    reader=$!
+    "$out/snapshot" clock-now "$out/peer-clock-host.time"
+    wait "$reader"
+}
+expect peer-clock-host 0 peer_clock_host
+expect_line peer-clock-host stdout 'peer clock kept'
+expect_line peer-clock-host stdout 'spawned clock kept'
 expect spawn-host 0 "$out/spawn"
 expect fork-blocked-host 0 timeout 60 "$out/fork_blocked"
 expect exec-blocked-host 0 timeout 60 "$out/fork_blocked" exec
@@ -2021,6 +2031,29 @@ for program in snapshot snapshot_dynamic; do
         failed="$failed $test_name-continued"
     fi
 done
+# One instance has one monotonic clock, which the restore sets (core/task/clock.h): a process that
+# joins the restored instance by itself (`vmia exec`, which a worker of the zygote's runs) and a
+# program the restored process starts with posix_spawn (also a worker of the zygote's, forked before
+# the restore) read it, not the host's. A second between the snapshot and the restore puts the two
+# that far apart; each process compares a time the other wrote with its own clock read after.
+test_name=shadow-snapshot-peer-clock
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" peer-clock "$out/$test_name.time"
+peer_clock() {
+    rm -f "$out/$test_name.time" "$out/$test_name.time.spawn"
+    sleep 1
+    $restore --name "$test_name" --root / "$out/$test_name.snap" &
+    restored=$!
+    tries=0
+    until "$vmia" exec "$test_name" "$out/snapshot" clock-now "$out/$test_name.time" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -le 200 ] || break
+        sleep 0.05
+    done
+    wait "$restored"
+}
+expect "$test_name" 0 peer_clock
+expect_line "$test_name" stdout 'peer clock kept'
+expect_line "$test_name" stdout 'spawned clock kept'
 # Under a root of its own the worker is confined (refactor/45-sandbox.md: Landlock where the kernel
 # has it, which `--root /` turns off): a restore reads the snapshot it names all the same, a lazy
 # one pages it in, and the worker's seccomp filter lets the kernel go on with a sleep a stop

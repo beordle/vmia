@@ -12,6 +12,7 @@
 #include "core/task/image.h"
 #include "core/task/vdso.h"
 #include "core/host_sync.h"
+#include "core/task/clock.h"
 #include "core/mm/mm.h"
 #include "core/event/kernel_lock.h"
 #include "snapshot_lazy.h"
@@ -975,6 +976,7 @@ static WindowsEngineSpace *space_open(KernelProcess *process, WindowsInstance *i
     x86.instance = instance;
     x86.share = share;
     const X86ShadowHost shadow_host = {
+        .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
         .memory = memory,
         .allocate_code = shadow_allocate_code,
         .release_code = shadow_release_code,

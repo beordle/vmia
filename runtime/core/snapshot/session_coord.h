@@ -31,6 +31,9 @@ enum {
     SNAPSHOT_MEMBER_CAPTURED = 2,
     SNAPSHOT_MEMBER_FAILED = 3,
     SNAPSHOT_MEMBER_DONE = 4,
+    // The peer took part and is stopping its threads (kernel_snapshot_freeze): a freeze that times
+    // out with a peer here was answered, one with a peer IDLE never reached it.
+    SNAPSHOT_MEMBER_FREEZING = 5,
 };
 
 enum {

@@ -55,8 +55,12 @@ The first public development line. Everything below is new to users of this repo
   (`PT_INTERP`, `dlopen`), `fork`/`vfork`/`execve`, `pthreads`, Linux signal frames
   (`rt_sigaction`/`sigaltstack`), and a lock-free cross-process shared machine-code cache
   (`IrJitShare`) with deterministic `.so` base-address hinting, ASLR-safe `$VMIA_HOME` disk
-  persistence across invocations, a 16-entry inline Return Address Stack (RAS), and native host
-  vector lowering for packed integer SIMD and 256-bit AVX/AVX2 instructions.
+  persistence across invocations, a 16-entry inline Return Address Stack (RAS), 2-instruction
+  zero-memory-traffic native self-loop latches, cross-block vector register pinning (`v8..v15` /
+  `xmm8..xmm15`, keeping 256-bit `YMM0..3` / `V0..V7` resident across chained blocks and self-loops)
+  paired with block-local SSA `IR_V128` vector register allocation (`v16..v31` / `xmm4..xmm15`) and
+  intra-block vector state forwarding, and native host lowering for packed integer/media SIMD,
+  256-bit AVX/AVX2, FMA3, and hardware `CRC32C` / AES-NI / `PCLMULQDQ` instructions.
 
 ### Changed
 
@@ -72,6 +76,16 @@ The first public development line. Everything below is new to users of this repo
   as its object reaches; reading it, saving it in a snapshot and
   `SEEK_DATA`/`SEEK_HOLE` find its holes; a damaged snapshot that names such a file, or a run of
   bytes it does not hold, is restored or refused at once.
+- macOS, x86-64 guests: a program linked at a fixed address below 4 GiB (0x400000, 0x1000000) can
+  run, where the x86_64 `vmia` used to refuse it ("Darwin cannot map this ELF at its linked
+  address"); a snapshot of an instance with a child process restores on the Mac it was taken on;
+  and a snapshot no longer times out waiting for a child forked just before it.
+
+### Fixed
+
+- After `vmia restore`, every process of the instance reads the restored monotonic clock: a
+  `vmia exec` process and a program the restored guest started with `posix_spawn` read the host's
+  before, which could be seconds to days apart from (and behind) the rest of the instance.
 
 ### Known limitations
 

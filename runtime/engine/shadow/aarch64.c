@@ -173,12 +173,14 @@ static void share_start(AArch64ShadowSpace *engine);
 
 AArch64ShadowSpace *aarch64_shadow_init(const AArch64ShadowHost *host) {
     // Zero, and untouched until used: the table and the buckets are most of it.
+    if (!host->monotonic_ns) return NULL; // AArch64ShadowHost.monotonic_ns
     AArch64ShadowSpace *engine = calloc(1, sizeof(*engine));
     if (!engine) return NULL;
     engine->host = host;
     engine->threaded = aarch64_shadow_wants_threaded(host);
     engine->return_gen = 1; // the threads' states start zeroed, their ret_gen 0
     engine->watch_ops = watch_ops;
+    engine->watch_ops.now_ns = host->monotonic_ns; // the watch's pace: the host's clock
     if (host->write_guest) engine->watch_ops.write_through = watch_write_through;
     shadow_watch_init(&engine->watch, &engine->watch_ops, engine, host->memory, FN_PAGE_SIZE);
     shadow_translations_init(&engine->translations, &lock_ops, engine);
@@ -394,7 +396,7 @@ static void consider_retiring(AArch64ShadowSpace *engine, CodeBank *bank) {
 
 static void request_reentry(AArch64ShadowSpace *engine, uint64_t oldest) {
     if (!engine->host->request_reentry || oldest == engine->epoch) return;
-    int64_t now = kernel_clock_monotonic_ns();
+    int64_t now = engine->host->monotonic_ns(); // the engine's own pace, not the guest's clock
     if (now < engine->next_kick_ns) return;
     engine->next_kick_ns = now + REENTRY_INTERVAL_NS;
     for (AArch64ThreadState *thread = engine->active; thread; thread = thread->shadow_next) {
@@ -619,13 +621,10 @@ static int verify_code(void *context, uint64_t start, uint64_t size) {
     return changed;
 }
 
-static int64_t watch_now(void) { return kernel_clock_monotonic_ns(); }
-
 static const ShadowWatchOps watch_ops = {
     .protect = watch_protect,
     .drop_code = drop_code,
     .verify = verify_code,
-    .now_ns = watch_now,
 };
 
 // The code the thread named with IC IVAU (arch/aarch64/shadow_emit.c, "Cache maintenance") goes,

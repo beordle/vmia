@@ -340,8 +340,9 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     local->processes.lock_host = getpid();
     int32_t pid = reply.value;
     int restoring = reply.restoring;
-    if (!restoring && debug_option("boot-clock")) {
-        // One origin for PID 1 and later exec workers. A fork inherits it.
+    if (!restoring && debug_option("boot-clock") && !kernel_clock_published(&shared->clock)) {
+        // One origin for PID 1 and later exec workers. A fork inherits it. Not in a restored
+        // instance, whose clock the restore set and the exec worker took (kernel_clock_join).
         kernel_ptable_lock_word(&local->processes, &shared->power.lock);
         if (!shared->boot_mono_ns) {
             int64_t t[2];

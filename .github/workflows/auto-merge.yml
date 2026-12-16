@@ -1,0 +1,42 @@
+name: auto-merge
+
+# Turns on auto-merge for every pull request into main that a maintainer opens from a branch of this
+# repository, so it merges as soon as the ruleset's required checks pass (runtime/refactor/53-merge-queue.md,
+# section 2.1). The checks still decide: auto-merge only waits for them.
+#
+# pull_request_target, so that a pull request may be changed; no code of the pull request is checked out
+# or run here. A fork's pull request, a draft, or one from someone without write access is left alone.
+#
+# The token is a maintainer's (secret AUTO_MERGE_TOKEN), not GITHUB_TOKEN: a merge that GITHUB_TOKEN
+# turned on is the Actions bot's, and GitHub starts no workflow for what that bot pushes, so main's
+# push suites, macOS and the website deploy would not run. Without the secret the job fails and says so.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number }}
+
+jobs:
+  enable:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Turn on auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::no AUTO_MERGE_TOKEN secret: auto-merge stays off (runtime/refactor/53-merge-queue.md, section 2.1)"
+            exit 1
+          fi
+          gh pr merge --auto --merge "$PR_URL"

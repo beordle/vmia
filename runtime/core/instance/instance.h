@@ -44,6 +44,7 @@
 #include "core/snapshot/session_coord.h"
 #include "core/fs/binfmt_misc.h"
 #include "core/instance/power.h"
+#include "core/task/clock.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -197,6 +198,7 @@ struct Instance {
     KernelAttribute *pressure_attr;
     int psi_legacy; // pre-5.16 Linux PSI trigger windows
     _Atomic uint32_t *mmap_rnd_bits; // system-wide ASLR policy, or the default when zero
+    KernelClockShare *clock; // the instance's clock offset, which a restore publishes (core/task/clock.h)
     KernelDarwinScanout *darwin_scanout;
     _Atomic uint64_t *darwin_pointer; // x, y, buttons and scroll deltas
     _Atomic uint64_t *darwin_keyboard; // 8-byte standard USB HID Boot Keyboard report
@@ -412,6 +414,7 @@ typedef struct {
     KernelCamera camera;
     KernelBinder binder;
     int64_t boot_mono_ns, boot_continuous_ns;
+    KernelClockShare clock; // host state too: the offset a restore set (core/task/clock.h)
     KernelPower power;
     KernelAttribute pressure_attr;
     _Atomic uint32_t mmap_rnd_bits;
@@ -481,7 +484,8 @@ void kernel_local_instance_destroy(KernelLocalInstance *local);
 KernelLocalInstance *kernel_local_instance_alloc(void);
 void kernel_local_instance_free(KernelLocalInstance *local);
 // In a fork child whose memory the host's fork copied (Linux): what of this process's views a
-// thread of the parent may have held at the fork (kernel_wake_forked).
+// thread of the parent may have held at the fork (kernel_wake_forked), and the instance's clock,
+// which a restore may have set after the parent was forked (kernel_clock_join).
 void kernel_local_instance_forked(KernelLocalInstance *local);
 
 // The host process `host` of the instance ended with wait status `status`, as whoever the host told

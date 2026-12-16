@@ -109,6 +109,11 @@ typedef struct {
     // waits for another's translation of the same code does (engine/shadow/translation.h).
     void (*wait)(void);
     void (*wake)(void);
+    // Required: the host's monotonic clock, in nanoseconds (host_clock_monotonic_ns on a host). The
+    // engine's own pace (the watch's holds and audits, the kicks of request_reentry) runs on it, not on the guest's clock,
+    // which a restore moves (core/task/clock.h). The engine is part of no host, so it gets the
+    // clock here; the init refuses a host without one rather than pace on the guest's clock.
+    int64_t (*monotonic_ns)(void);
     // Optional. Interrupt a thread still pinning retired code so the host can send it through its
     // usual asynchronous trampoline at an exact guest instruction boundary.
     void (*request_reentry)(AArch64ThreadState *state);

@@ -1194,6 +1194,71 @@ static void test_diff_round4_canaries_bigstate_and_isa_families(void) {
         ir_block_destroy(&b);
     }
 }
+
+static void test_diff_vreg_ra_pressure_and_new_vops(void) {
+    TestRam ram;
+    memset(&ram, 0, sizeof(ram));
+    // Craft rich boundary lanes across ram.data[0..256):
+    // [0..16): 32-bit shift counts {0, 31, 32, 0xffffffff} & 64-bit shift counts {63, 64}
+    uint32_t sh32[4] = {0u, 31u, 32u, 0xffffffffu};
+    uint64_t sh64[2] = {63u, 64u};
+    int16_t pack16[8] = {-32768, -129, -128, -1, 0, 127, 128, 32767};
+    int32_t pack32[4] = {-2147483647 - 1, -32769, 32768, 65536};
+    memcpy(ram.data + 0, sh32, 16);
+    memcpy(ram.data + 16, sh64, 16);
+    memcpy(ram.data + 32, pack16, 16);
+    memcpy(ram.data + 48, pack32, 16);
+    for (size_t i = 64; i < sizeof(ram.data); ++i) ram.data[i] = (unsigned char)(i * 73u + 0x81u);
+
+    IrBlock b;
+    ir_block_init(&b, &test_guest);
+    ir_begin_insn(&b, 0xf200);
+    IrValue vsh32 = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 0), 0);
+    IrValue vsh64 = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 16), 0);
+    IrValue vp16  = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 32), 0);
+    IrValue vp32  = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 48), 0);
+    IrValue vx    = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 64), 0);
+    IrValue vy    = ir_load(&b, IR_V128, ir_const(&b, IR_I64, 80), 0);
+
+    // 22 simultaneously live IR_V128 values (> 16 v16..v31 registers, forcing spill + reload)
+    // plus all 7 new vector opcodes (VSHLV/VSHRV/VSARV/VPACKSS/VPACKUS/VPMADDWD/VPSADBW):
+    IrValue live[22];
+    live[0]  = ir_vec(&b, IR_VSHLV, 2, vx, vsh32);
+    live[1]  = ir_vec(&b, IR_VSHLV, 3, vx, vsh64);
+    live[2]  = ir_vec(&b, IR_VSHRV, 2, vx, vsh32);
+    live[3]  = ir_vec(&b, IR_VSHRV, 3, vx, vsh64);
+    live[4]  = ir_vec(&b, IR_VSARV, 2, vx, vsh32);
+    live[5]  = ir_vec(&b, IR_VSARV, 3, vx, vsh64);
+    live[6]  = ir_vec(&b, IR_VPACKSS, 1, vp16, vx);
+    live[7]  = ir_vec(&b, IR_VPACKSS, 2, vp32, vy);
+    live[8]  = ir_vec(&b, IR_VPACKUS, 1, vp16, vx);
+    live[9]  = ir_vec(&b, IR_VPACKUS, 2, vp32, vy);
+    live[10] = ir_vec(&b, IR_VPMADDWD, 1, vp16, vx);
+    live[11] = ir_vec(&b, IR_VPSADBW, 0, vx, vy);
+    for (int k = 12; k < 22; ++k) {
+        live[k] = ir_vec(&b, (k & 1) ? IR_VADD : IR_VSUB, (unsigned)(k & 3), live[k - 12], vy);
+    }
+
+    // Fold first 18 before an IR_CALL, keeping live[18..21] live across the C call (testing vcall_pfx):
+    IrValue pre = live[0];
+    for (int k = 1; k < 18; ++k) pre = ir_bin(&b, IR_XOR, pre, live[k]);
+    ir_call(&b, &test_helper, IR_I64, ir_conv(&b, IR_TRUNC, IR_I64, pre), ir_const(&b, IR_I64, 7), IR_NONE);
+    ir_begin_insn(&b, 0xf204);
+    IrValue post = pre; // pre itself also crosses IR_CALL!
+    for (int k = 18; k < 22; ++k) post = ir_bin(&b, IR_XOR, post, live[k]);
+    // New call-free V128 values after the call must safely re-enter v16..v31:
+    post = ir_bin(&b, IR_XOR, post, ir_vec(&b, IR_VPMADDWD, 1, post, live[19]));
+    post = ir_bin(&b, IR_XOR, post, ir_vec(&b, IR_VPSADBW, 0, post, live[20]));
+    ir_store(&b, ir_const(&b, IR_I64, 128), post, 0);
+    ir_put(&b, (uint32_t)offsetof(TestState, r[0]), ir_conv(&b, IR_TRUNC, IR_I64, post));
+    ir_term_jump(&b, 0xf208);
+
+    TestState st;
+    memset(&st, 0, sizeof(st));
+    diff_block(&b, &st, sizeof(st), &ram, 1); // fast linear path
+    diff_block(&b, &st, sizeof(st), &ram, 0); // slow callback path (V128 load/store misses!)
+    ir_block_destroy(&b);
+}
 #endif
 
 static void test_emit_compile_only(void) {
@@ -1229,6 +1294,7 @@ int main(void) {
     test_diff_atomics_narrow_calls_and_unaligned_mem();
     test_diff_paged_window_and_multiblock_loop();
     test_diff_round4_canaries_bigstate_and_isa_families();
+    test_diff_vreg_ra_pressure_and_new_vops();
     jit_fini();
 #endif
     return check_result();

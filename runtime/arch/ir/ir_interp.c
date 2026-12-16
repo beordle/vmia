@@ -343,6 +343,10 @@ static IrV128 pure_value(const IrOp *op, IrV128 va, IrV128 vb, IrV128 vc) {
     case IR_VEXTMUL: return ir_op_vextmul(op->aux, va, vb);
     case IR_VSPLAT: return ir_op_vsplat(1u << op->aux, a);
     case IR_VSHLI: case IR_VSHRI: case IR_VSARI: return ir_op_vshift((IrOpcode)op->op, 1u << op->aux, va, bb);
+    case IR_VSHLV: case IR_VSHRV: case IR_VSARV: return ir_op_vshiftv((IrOpcode)op->op, 1u << op->aux, va, vb);
+    case IR_VPACKSS: case IR_VPACKUS: return ir_op_vpack((IrOpcode)op->op, 1u << op->aux, va, vb);
+    case IR_VPMADDWD: return ir_op_vpmaddwd(va, vb);
+    case IR_VPSADBW: return ir_op_vpsadbw(va, vb);
     case IR_VBSHL: case IR_VBSHR: return ir_op_vbshift((IrOpcode)op->op, va, op->imm);
     case IR_VSHUF32: return ir_op_vshuf32(va, op->imm);
     case IR_VUNPCKL: case IR_VUNPCKH: return ir_op_vunpack((IrOpcode)op->op, 1u << op->aux, va, vb);

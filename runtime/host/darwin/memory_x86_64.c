@@ -3,8 +3,11 @@
 #include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 
 #include "darwin_file.h"
@@ -14,17 +17,20 @@
 
 // ---- The guest's low addresses -------------------------------------------------------------------
 //
-// The x86_64 slice's page zero is one page (tools/build_macos_cross.sh), so that a guest can have
-// its addresses below 4 GiB: a fixed-address program (0x400000, or 0x1000000 as lld links one),
-// MAP_32BIT, a snapshot's mappings. Darwin then hands out those addresses to the host too: a
-// mapping the host places without an address (mmap without one, mach_vm_allocate anywhere: not
-// malloc's, which XNU starts high) takes the lowest free range above page zero, and the guest's
-// fixed program later finds its own addresses taken. So the slice reserves them, before main
-// (a constructor, as rosetta_cpu.c's): every range of [DARWIN_X86_LOW_START, DARWIN_X86_LOW_END)
-// free then becomes a reservation (no access, tagged DARWIN_X86_LOW_TAG), which the host's later
-// placements pass over. What was there before the constructor stays the host's: vmia's own image
-// (placed by the kernel, slid by ASLR within its first 256 MiB), dyld and what they allocated; a
-// guest mapping over any of it still fails (load_image says where the host's memory is).
+// An x86-64 guest has its addresses below 4 GiB: a fixed-address program (0x400000, or 0x1000000 as
+// lld links one), MAP_32BIT, a snapshot's mappings. The x86_64 slice is laid out for it
+// (tools/macho_low.py, refactor/06-hosts.md section 6.4.7): its page zero is one page, it is not
+// position-independent (XNU extends a PIE executable's page zero by its slide, up to 256 MiB, and
+// then nothing below the image could be mapped), its image is where a linker puts one, at 4 GiB, and
+// a segment of its own, __VMIALOW, holds [0x10000, 4 GiB) from the moment the kernel loads it, before
+// dyld, malloc or Rosetta place anything: what they place without an address goes above 4 GiB.
+//
+// Before main (a constructor, as rosetta_cpu.c's) the slice makes that segment the guest's
+// reservation (no access, tagged DARWIN_X86_LOW_TAG), and every other range of
+// [DARWIN_X86_LOW_START, DARWIN_X86_LOW_END) still free a reservation too (a vmia linked without the
+// segment: the host's later placements then pass over the reservation, but what came before the
+// constructor stays the host's; a guest mapping over any of it fails, and load_image says where the
+// host's memory is).
 //
 // A guest mapping in the window replaces the reservation (darwin_x86_low_claim, then MAP_FIXED);
 // one that goes becomes reservation again (darwin_x86_low_release), never a hole the host could take.
@@ -58,7 +64,41 @@ static int reserve_free(uint64_t start, uint64_t end) {
                : -1;
 }
 
+// The segment tools/macho_low.py gives the main executable, where it was loaded, clipped to the
+// window: [*start, *end), or 0 when the executable has none.
+static int low_segment(uint64_t *start, uint64_t *end) {
+    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    if (!header || header->magic != MH_MAGIC_64) return 0;
+    const unsigned char *command = (const unsigned char *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; ++i) {
+        const struct load_command *load = (const struct load_command *)command;
+        if (load->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+            if (!strncmp(segment->segname, "__VMIALOW", sizeof(segment->segname))) {
+                uint64_t slide = (uint64_t)_dyld_get_image_vmaddr_slide(0);
+                *start = segment->vmaddr + slide;
+                *end = *start + segment->vmsize;
+                if (*start < DARWIN_X86_LOW_START) *start = DARWIN_X86_LOW_START;
+                if (*end > DARWIN_X86_LOW_END) *end = DARWIN_X86_LOW_END;
+                return *start < *end;
+            }
+        }
+        command += load->cmdsize;
+    }
+    return 0;
+}
+
 __attribute__((constructor)) static void reserve_low_addresses(void) {
+    uint64_t segment_start, segment_end;
+    if (low_segment(&segment_start, &segment_end)) {
+        // In one step, the segment's no-access memory for the reservation's: nothing else can be there.
+        // If it cannot be replaced, it goes, and the loop below reserves the range.
+        mach_vm_address_t address = segment_start;
+        if (mach_vm_map(mach_task_self(), &address, segment_end - segment_start, 0,
+                        VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE | VM_MAKE_TAG(DARWIN_X86_LOW_TAG), MEMORY_OBJECT_NULL, 0,
+                        FALSE, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY) != KERN_SUCCESS)
+            (void)mach_vm_deallocate(mach_task_self(), segment_start, segment_end - segment_start);
+    }
     uint64_t at = DARWIN_X86_LOW_START;
     while (at < DARWIN_X86_LOW_END) {
         uint64_t start, end;

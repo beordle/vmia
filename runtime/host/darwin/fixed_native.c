@@ -3490,6 +3490,7 @@ static KernelTask *task_of_state(AArch64ThreadState *state) { return &((DarwinTh
 // The engine's host of every process, but for its memory, window and fixed bias (init_host); .watch
 // and .ended are set as the engine starts (start_engine).
 static AArch64ShadowHost shadow_host = {
+    .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
     .fixed_window_tail_bits = FN_DARWIN_WINDOW_TAIL_BITS,
     .darwin_syscalls = &engine.darwin_image,
     .cpu = &engine.cpu,

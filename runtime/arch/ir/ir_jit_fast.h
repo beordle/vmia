@@ -7,7 +7,7 @@
 //   3. Bounded multi-block execution budget (1 for single-step lockstep, N for ir_jit_run)
 //
 // Both emit_aarch64.c and emit_x86_64.c pad their outer 5-argument JIT prologue to
-// IR_JIT_BODY_OFFSET (64 bytes), so every compiled block's inner chaining entry is at
+// IR_JIT_BODY_OFFSET (128 bytes), so every compiled block's inner chaining entry is at
 // `(uintptr_t)fn + IR_JIT_BODY_OFFSET` with zero extra metadata or XOM code reads.
 
 #include "arch/window.h"
@@ -20,7 +20,7 @@
 #include <string.h>
 
 enum {
-    IR_JIT_BODY_OFFSET = 64,
+    IR_JIT_BODY_OFFSET = 128,
     IR_JIT_TLB_BITS = 8,
     IR_JIT_TLB_SIZE = 1u << IR_JIT_TLB_BITS,       // 256 entries
     IR_JIT_CHAIN_BITS = 10,
@@ -406,6 +406,10 @@ static inline IrV128 ir_jit_eval_pure(const IrOp *op, IrV128 va, IrV128 vb, IrV1
     case IR_VEXTMUL: return ir_op_vextmul(op->aux, va, vb);
     case IR_VSPLAT: return ir_op_vsplat(1u << op->aux, a);
     case IR_VSHLI: case IR_VSHRI: case IR_VSARI: return ir_op_vshift((IrOpcode)op->op, 1u << op->aux, va, bb);
+    case IR_VSHLV: case IR_VSHRV: case IR_VSARV: return ir_op_vshiftv((IrOpcode)op->op, 1u << op->aux, va, vb);
+    case IR_VPACKSS: case IR_VPACKUS: return ir_op_vpack((IrOpcode)op->op, 1u << op->aux, va, vb);
+    case IR_VPMADDWD: return ir_op_vpmaddwd(va, vb);
+    case IR_VPSADBW: return ir_op_vpsadbw(va, vb);
     case IR_VBSHL: case IR_VBSHR: return ir_op_vbshift((IrOpcode)op->op, va, op->imm);
     case IR_VSHUF32: return ir_op_vshuf32(va, op->imm);
     case IR_VUNPCKL: case IR_VUNPCKH: return ir_op_vunpack((IrOpcode)op->op, 1u << op->aux, va, vb);

@@ -67,6 +67,8 @@ void ir_print(const IrBlock *b, FILE *out) {
         case IR_VADD: case IR_VSUB: case IR_VMUL: case IR_VCMPEQ: case IR_VCMPGT:
         case IR_VMINU: case IR_VMAXU: case IR_VMINS: case IR_VMAXS:
         case IR_VADDS: case IR_VSUBS: case IR_VADDUS: case IR_VSUBUS:
+        case IR_VSHLV: case IR_VSHRV: case IR_VSARV:
+        case IR_VPACKSS: case IR_VPACKUS:
         case IR_VSHLI: case IR_VSHRI:
         case IR_VSARI: case IR_VUNPCKL: case IR_VUNPCKH: fprintf(out, " x%u", 1u << op->aux); break;
         case IR_VBSHL: case IR_VBSHR: case IR_VSHUF32: fprintf(out, " %#" PRIx64, op->imm); break;

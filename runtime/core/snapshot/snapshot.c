@@ -2231,12 +2231,14 @@ static int restore_header(KernelSnapshotRestore *restore, RestoreState *state, u
     return 0;
 }
 
-// The guest's monotonic clock goes on from where the snapshot left it (core/task/clock.h).
+// The guest's monotonic clock goes on from where the snapshot left it, and that is the instance's
+// (core/task/clock.h, kernel_clock_restore).
 static int restore_clock(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)state, (void)version;
     int64_t guest = (int64_t)snapshot_get_u64(in);
     if (in->error) return FAIL(restore, in->error, "the snapshot's clock is damaged");
-    kernel_clock_set_offset_ns(guest - host_clock_monotonic_ns());
+    KernelProcess *process = restore->process;
+    kernel_clock_restore(process && process->instance ? process->instance->clock : NULL, guest);
     return 0;
 }
 
