@@ -466,11 +466,11 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     vk_memcpy(p + 336, &lim_u32, 4); // maxSamplerAllocationCount
     lim_u32 = 4;
     vk_memcpy(p + 360, &lim_u32, 4); // maxBoundDescriptorSets
-    lim_u32 = 16;
+    lim_u32 = 32;
     for (size_t off = 364; off <= 384; off += 4) vk_memcpy(p + off, &lim_u32, 4); // per-stage descriptors
-    lim_u32 = 128;
+    lim_u32 = 256;
     vk_memcpy(p + 388, &lim_u32, 4); // maxPerStageResources
-    lim_u32 = 64;
+    lim_u32 = 128;
     for (size_t off = 392; off <= 420; off += 4) vk_memcpy(p + off, &lim_u32, 4); // descriptor set totals
     lim_u32 = 16;
     vk_memcpy(p + 424, &lim_u32, 4); // maxVertexInputAttributes
@@ -493,29 +493,33 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     vk_memcpy(p + 496, &lim_u32, 4); // maxFragmentInputComponents
     lim_u32 = 8;
     vk_memcpy(p + 500, &lim_u32, 4); // maxFragmentOutputAttachments
-    lim_u32 = 16384;
-    vk_memcpy(p + 504, &lim_u32, 4); // maxComputeSharedMemorySize
+    lim_u32 = 1;
+    vk_memcpy(p + 504, &lim_u32, 4); // maxFragmentDualSrcAttachments
+    lim_u32 = 32;
+    vk_memcpy(p + 508, &lim_u32, 4); // maxFragmentCombinedOutputResources
+    lim_u32 = 32768;
+    vk_memcpy(p + 512, &lim_u32, 4); // maxComputeSharedMemorySize
     lim_u32 = 65535;
-    vk_memcpy(p + 508, &lim_u32, 4); // maxComputeWorkGroupCount[0]
-    vk_memcpy(p + 512, &lim_u32, 4); // maxComputeWorkGroupCount[1]
-    vk_memcpy(p + 516, &lim_u32, 4); // maxComputeWorkGroupCount[2]
-    lim_u32 = 256;
-    vk_memcpy(p + 520, &lim_u32, 4); // maxComputeWorkGroupInvocations
-    vk_memcpy(p + 524, &lim_u32, 4); // maxComputeWorkGroupSize[0]
-    vk_memcpy(p + 528, &lim_u32, 4); // maxComputeWorkGroupSize[1]
+    vk_memcpy(p + 516, &lim_u32, 4); // maxComputeWorkGroupCount[0]
+    vk_memcpy(p + 520, &lim_u32, 4); // maxComputeWorkGroupCount[1]
+    vk_memcpy(p + 524, &lim_u32, 4); // maxComputeWorkGroupCount[2]
+    lim_u32 = 1024;
+    vk_memcpy(p + 528, &lim_u32, 4); // maxComputeWorkGroupInvocations
+    vk_memcpy(p + 532, &lim_u32, 4); // maxComputeWorkGroupSize[0]
+    vk_memcpy(p + 536, &lim_u32, 4); // maxComputeWorkGroupSize[1]
     lim_u32 = 64;
-    vk_memcpy(p + 532, &lim_u32, 4); // maxComputeWorkGroupSize[2]
+    vk_memcpy(p + 540, &lim_u32, 4); // maxComputeWorkGroupSize[2]
     lim_u32 = 8;
-    vk_memcpy(p + 536, &lim_u32, 4); // subPixelPrecisionBits
-    vk_memcpy(p + 540, &lim_u32, 4); // subTexelPrecisionBits
-    vk_memcpy(p + 544, &lim_u32, 4); // mipmapPrecisionBits
+    vk_memcpy(p + 544, &lim_u32, 4); // subPixelPrecisionBits
+    vk_memcpy(p + 548, &lim_u32, 4); // subTexelPrecisionBits
+    vk_memcpy(p + 552, &lim_u32, 4); // mipmapPrecisionBits
     lim_u32 = 0xffffffffu;
-    vk_memcpy(p + 548, &lim_u32, 4); // maxDrawIndexedIndexValue
+    vk_memcpy(p + 556, &lim_u32, 4); // maxDrawIndexedIndexValue
     lim_u32 = 65535;
-    vk_memcpy(p + 552, &lim_u32, 4); // maxDrawIndirectCount
+    vk_memcpy(p + 560, &lim_u32, 4); // maxDrawIndirectCount
     float lod_bias = 16.0f;
-    vk_memcpy(p + 556, &lod_bias, 4); // maxSamplerLodBias
-    vk_memcpy(p + 560, &lod_bias, 4); // maxSamplerAnisotropy
+    vk_memcpy(p + 564, &lod_bias, 4); // maxSamplerLodBias
+    vk_memcpy(p + 568, &lod_bias, 4); // maxSamplerAnisotropy
     lim_u32 = 1;
     vk_memcpy(p + 572, &lim_u32, 4); // maxViewports
     lim_u32 = 8192;
@@ -524,6 +528,8 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     float vp_min = -16384.0f, vp_max = 16384.0f;
     vk_memcpy(p + 584, &vp_min, 4);  // viewportBoundsRange[0]
     vk_memcpy(p + 588, &vp_max, 4);  // viewportBoundsRange[1]
+    lim_u32 = 8;
+    vk_memcpy(p + 592, &lim_u32, 4); // viewportSubPixelBits
     size_t d32 = sizeof(size_t) == 4 ? 8u : 0u; // minMemoryMapAlignment is size_t (4B on 32-bit vs 8B+4pad on 64-bit)
     size_t align_map = 64;
     uint64_t align64 = 64, align256 = 256;
@@ -531,9 +537,20 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     vk_memcpy(p + 608 - d32, &align256, 8); // minTexelBufferOffsetAlignment
     vk_memcpy(p + 616 - d32, &align256, 8); // minUniformBufferOffsetAlignment
     vk_memcpy(p + 624 - d32, &align256, 8); // minStorageBufferOffsetAlignment
-    vk_memcpy(p + 632 - d32, &align256, 8); // optimalBufferCopyOffsetAlignment
-    vk_memcpy(p + 640 - d32, &align256, 8); // optimalBufferCopyRowPitchAlignment
-    vk_memcpy(p + 648 - d32, &align64, 8);  // nonCoherentAtomSize
+    int32_t min_tex_off = -8;
+    uint32_t max_tex_off = 7;
+    vk_memcpy(p + 632 - d32, &min_tex_off, 4); // minTexelOffset
+    vk_memcpy(p + 636 - d32, &max_tex_off, 4); // maxTexelOffset
+    vk_memcpy(p + 640 - d32, &min_tex_off, 4); // minTexelGatherOffset
+    vk_memcpy(p + 644 - d32, &max_tex_off, 4); // maxTexelGatherOffset
+    float interp_min = -0.5f, interp_max = 0.5f;
+    vk_memcpy(p + 648 - d32, &interp_min, 4);  // minInterpolationOffset
+    vk_memcpy(p + 652 - d32, &interp_max, 4);  // maxInterpolationOffset
+    lim_u32 = 4;
+    vk_memcpy(p + 656 - d32, &lim_u32, 4);     // subPixelInterpolationOffsetBits
+    vk_memcpy(p + 776 - d32, &align256, 8);    // optimalBufferCopyOffsetAlignment
+    vk_memcpy(p + 784 - d32, &align256, 8);    // optimalBufferCopyRowPitchAlignment
+    vk_memcpy(p + 792 - d32, &align64, 8);     // nonCoherentAtomSize
     lim_u32 = 8192;
     vk_memcpy(p + 660 - d32, &lim_u32, 4); // maxFramebufferWidth
     vk_memcpy(p + 664 - d32, &lim_u32, 4); // maxFramebufferHeight
@@ -588,12 +605,17 @@ static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out
     f[23] = 1; // occlusionQueryPrecise
     f[25] = 1; // vertexPipelineStoresAndAtomics
     f[26] = 1; // fragmentStoresAndAtomics
-    f[35] = 1; // shaderUniformBufferArrayDynamicIndexing
-    f[36] = 1; // shaderSampledImageArrayDynamicIndexing
-    f[37] = 1; // shaderStorageBufferArrayDynamicIndexing
-    f[38] = 1; // shaderStorageImageArrayDynamicIndexing
-    f[44] = 1; // shaderClipDistance
-    f[45] = 1; // shaderCullDistance
+    f[28] = 1; // shaderImageGatherExtended
+    f[29] = 1; // shaderStorageImageExtendedFormats
+    f[30] = 1; // shaderStorageImageMultisample
+    f[31] = 1; // shaderStorageImageReadWithoutFormat
+    f[32] = 1; // shaderStorageImageWriteWithoutFormat
+    f[33] = 1; // shaderUniformBufferArrayDynamicIndexing
+    f[34] = 1; // shaderSampledImageArrayDynamicIndexing
+    f[35] = 1; // shaderStorageBufferArrayDynamicIndexing
+    f[36] = 1; // shaderStorageImageArrayDynamicIndexing
+    f[37] = 1; // shaderClipDistance
+    f[38] = 1; // shaderCullDistance
 }
 
 static void vkGetPhysicalDeviceMemoryProperties_impl(VmiaPhysDev *pd, void *mem_out) {
