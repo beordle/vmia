@@ -2845,6 +2845,85 @@ static void darwin_mach_drain_channel_send_once(DarwinAbiState *state, uint32_t 
 
 static void darwin_kevent_wake_all(DarwinAbiState *state, int kq);
 
+static inline uint16_t kevent_ident_bucket(uint64_t ident) {
+    return (uint16_t)(((ident * 2654435761ULL) >> 24) & 255u);
+}
+
+static inline int kevent_is_virtual_filter(int16_t filter) {
+    return filter == -5 /* EVFILT_PROC */ || filter == -7 /* EVFILT_TIMER */ ||
+           filter == -8 /* EVFILT_MACHPORT */ || filter == -10 /* EVFILT_USER */;
+}
+
+static inline void kevent_shrink_high(DarwinAbiState *state) {
+    while (state->kevent_high > 0 && !state->kevents[state->kevent_high - 1].active)
+        --state->kevent_high;
+}
+
+static inline void kevent_unlink_ident(DarwinAbiState *state, size_t slot) {
+    uint16_t b1 = state->kevents[slot].ident_bucket;
+    if (!b1) return;
+    uint16_t target = (uint16_t)(slot + 1);
+    uint16_t *pp = &state->kevent_ident_head[b1 - 1];
+    while (*pp) {
+        if (*pp == target) {
+            *pp = state->kevents[slot].ident_next;
+            break;
+        }
+        pp = &state->kevents[*pp - 1].ident_next;
+    }
+    state->kevents[slot].ident_bucket = 0;
+    state->kevents[slot].ident_next = 0;
+}
+
+static inline void kevent_deactivate(DarwinAbiState *state, size_t slot) {
+    if (!state->kevents[slot].active) return;
+    kevent_unlink_ident(state, slot);
+    if (kevent_is_virtual_filter(state->kevents[slot].filter) && state->kevent_virtual_count)
+        --state->kevent_virtual_count;
+    state->kevents[slot].active = 0;
+    if (slot < state->kevent_free_hint) state->kevent_free_hint = (uint16_t)slot;
+    kevent_shrink_high(state);
+}
+
+static inline void kevent_mark_active(DarwinAbiState *state, size_t slot) {
+    if (!state->kevents[slot].active) {
+        if (state->kevents[slot].filter == -5 /* DARWIN_EVFILT_PROC */)
+            __atomic_add_fetch(&state->kevent_proc_count, 1, __ATOMIC_RELAXED);
+        if (kevent_is_virtual_filter(state->kevents[slot].filter))
+            ++state->kevent_virtual_count;
+        state->kevents[slot].active = 1;
+        uint16_t b = kevent_ident_bucket(state->kevents[slot].ident);
+        state->kevents[slot].ident_next = state->kevent_ident_head[b];
+        state->kevents[slot].ident_bucket = (uint16_t)(b + 1);
+        state->kevent_ident_head[b] = (uint16_t)(slot + 1);
+        if (slot + 1 > state->kevent_high) state->kevent_high = (uint16_t)(slot + 1);
+    }
+}
+
+static inline size_t kevent_alloc_slot(DarwinAbiState *state) {
+    const size_t cap = sizeof(state->kevents) / sizeof(state->kevents[0]);
+    size_t hi = state->kevent_high;
+    size_t hint = state->kevent_free_hint;
+    if (hint > hi) hint = hi;
+    for (size_t s = hint; s < hi; ++s) {
+        if (!state->kevents[s].active) {
+            state->kevent_free_hint = (uint16_t)(s + 1);
+            return s;
+        }
+    }
+    if (hi < cap) {
+        state->kevent_free_hint = (uint16_t)(hi + 1);
+        return hi;
+    }
+    for (size_t s = 0; s < hint; ++s) {
+        if (!state->kevents[s].active) {
+            state->kevent_free_hint = (uint16_t)(s + 1);
+            return s;
+        }
+    }
+    return cap;
+}
+
 static void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, DarwinPort *port) {
     if (port->receiver && darwin->service_receiver_close) darwin->service_receiver_close(port->receiver);
     while (port->messages) darwin_mach_discard_packet(state, darwin, port);
@@ -2877,17 +2956,19 @@ static void darwin_mach_clear(DarwinAbiState *state, const DarwinHost *darwin, D
     }
     kernel_darwin_workqueue_mach_removed(state, port->name);
     int had_kevent = 0;
-    for (size_t s = 0; s < state->kevent_high; ++s) {
-        if (state->kevents[s].active && state->kevents[s].filter == -8 /* EVFILT_MACHPORT */ &&
-            state->kevents[s].ident == port->name) {
-            state->kevents[s].active = 0;
-            had_kevent = 1;
+    if (state->kevent_virtual_count) {
+        uint16_t cur = state->kevent_ident_head[kevent_ident_bucket(port->name)];
+        while (cur) {
+            size_t s = (size_t)(cur - 1);
+            cur = state->kevents[s].ident_next;
+            if (state->kevents[s].active && state->kevents[s].filter == -8 /* EVFILT_MACHPORT */ &&
+                state->kevents[s].ident == port->name) {
+                kevent_deactivate(state, s);
+                had_kevent = 1;
+            }
         }
     }
-    if (had_kevent) {
-        while (state->kevent_high > 0 && !state->kevents[state->kevent_high - 1].active) --state->kevent_high;
-        darwin_kevent_wake_all(state, -1);
-    }
+    if (had_kevent) darwin_kevent_wake_all(state, -1);
 }
 
 static int darwin_port_set_member(DarwinAbiState *state, const uint64_t args[8], int insert) {
@@ -3348,8 +3429,21 @@ static void darwin_kevent_wake_all(DarwinAbiState *state, int kq) {
 }
 
 static void darwin_kevent_wake_machport(DarwinAbiState *state, const DarwinPort *port) {
-    if (!state->kevent_waiters && !__atomic_load_n(&state->kevent_epoll_waiters, __ATOMIC_ACQUIRE))
+    if (!state->kevent_virtual_count ||
+        (!state->kevent_waiters && !__atomic_load_n(&state->kevent_epoll_waiters, __ATOMIC_ACQUIRE)))
         return;
+    if (!port->sets) {
+        for (uint16_t cur = state->kevent_ident_head[kevent_ident_bucket(port->name)]; cur;
+             cur = state->kevents[cur - 1].ident_next) {
+            size_t s = (size_t)(cur - 1);
+            if (!state->kevents[s].active || state->kevents[s].filter != -8 /* EVFILT_MACHPORT */ ||
+                (state->kevents[s].flags & 0x0008 /* EV_DISABLE */) ||
+                (uint32_t)state->kevents[s].ident != port->name)
+                continue;
+            darwin_kevent_wake_all(state, state->kevents[s].kq);
+        }
+        return;
+    }
     for (size_t s = 0; s < state->kevent_high; ++s) {
         if (!state->kevents[s].active || state->kevents[s].filter != -8 /* EVFILT_MACHPORT */ ||
             (state->kevents[s].flags & 0x0008 /* EV_DISABLE */))
@@ -14857,26 +14951,13 @@ static int kevent_watch_process(KernelTask *task, uint64_t pid, uint32_t notes, 
     return kernel_darwin_proc_watch(task, pid, notes, previous);
 }
 
-static inline void kevent_mark_active(DarwinAbiState *state, size_t slot) {
-    if (!state->kevents[slot].active && state->kevents[slot].filter == DARWIN_EVFILT_PROC)
-        __atomic_add_fetch(&state->kevent_proc_count, 1, __ATOMIC_RELAXED);
-    state->kevents[slot].active = 1;
-    if (slot + 1 > state->kevent_high) state->kevent_high = (uint16_t)(slot + 1);
-}
-
-static inline void kevent_shrink_high(DarwinAbiState *state) {
-    while (state->kevent_high > 0 && !state->kevents[state->kevent_high - 1].active)
-        --state->kevent_high;
-}
-
 static void kevent_remove(KernelProcess *process, size_t slot) {
     DarwinAbiState *state = &process->darwin;
     if (state->kevents[slot].active && state->kevents[slot].filter == DARWIN_EVFILT_PROC) {
         if (state->kevent_proc_count) __atomic_sub_fetch(&state->kevent_proc_count, 1, __ATOMIC_RELAXED);
         kernel_ptable_unwatch(kernel_cred_table(process), process->pid, state->kevents[slot].process_watch);
     }
-    state->kevents[slot].active = 0;
-    kevent_shrink_high(state);
+    kevent_deactivate(state, slot);
 }
 
 // The lifecycle relay holds the same ABI lock as the scan and waiter insertion.
@@ -14919,14 +15000,13 @@ static void darwin_kevent_detach(KernelTask *task, int fd, const uint64_t *guard
             if (kq == fd) {
                 kevent_remove(process, s);
                 cleared = 1;
-            } else if ((filter == DARWIN_EVFILT_READ || filter == DARWIN_EVFILT_WRITE) &&
+            } else if ((filter == DARWIN_EVFILT_READ || filter == DARWIN_EVFILT_WRITE || filter == DARWIN_EVFILT_SOCK) &&
                        state->kevents[s].ident == (uint64_t)fd) {
                 if (events && events->control)
                     (void)events->control(files, kq, GUEST_EVENT_DEL, fd, (GuestFdEvent){0});
-                state->kevents[s].active = 0;
+                kevent_deactivate(state, s);
             }
         }
-        kevent_shrink_high(state);
         if (cleared) darwin_kevent_wake_process(process, fd);
     }
     kernel_darwin_abi_unlock(process);
@@ -14954,9 +15034,12 @@ static int64_t kevent_sync_fd_epoll(DarwinAbiState *state, const GuestFdEventOps
     uint32_t eflags = 0;
     uint32_t max_gen = 0;
     int count = 0, all_clear = 1;
-    for (size_t s = 0; s < state->kevent_high; ++s) {
+    uint64_t fd_ident = (uint64_t)(uint32_t)fd;
+    for (uint16_t cur = state->kevent_ident_head[kevent_ident_bucket(fd_ident)]; cur;
+         cur = state->kevents[cur - 1].ident_next) {
+        size_t s = (size_t)(cur - 1);
         if (!state->kevents[s].active || !kevent_matches_kq(state, s, kq, kq_file) ||
-            state->kevents[s].ident != (uint64_t)(uint32_t)fd ||
+            state->kevents[s].ident != fd_ident ||
             (state->kevents[s].flags & EV_DISABLE))
             continue;
         int16_t f = state->kevents[s].filter;
@@ -14979,6 +15062,97 @@ static int64_t kevent_sync_fd_epoll(DarwinAbiState *state, const GuestFdEventOps
     return r;
 }
 
+typedef struct {
+    uint64_t ident;
+    int16_t filter;
+    uint16_t flags;
+    uint32_t fflags;
+    int64_t data;
+    uint64_t udata;
+} DarwinKevent32;
+
+typedef struct {
+    uint64_t ident;
+    int16_t filter;
+    uint16_t flags;
+    uint32_t fflags;
+    int64_t data;
+    uint64_t udata;
+    uint64_t ext[2];
+} DarwinKevent64;
+_Static_assert(sizeof(DarwinKevent32) == 32 && sizeof(DarwinKevent64) == 48, "Darwin kevent ABI");
+
+static int kevent_copy_in_batch(KernelTask *task, uint64_t address, DarwinKevent64 *out,
+                                size_t count, int is_64) {
+    if (!count) return 0;
+    if (is_64) {
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int error = guest_copy_in(task->process->memory, address, out, count * sizeof(DarwinKevent64));
+        kernel_lock_release(task);
+        return error;
+    }
+    DarwinKevent32 raw32[64];
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int error = guest_copy_in(task->process->memory, address, raw32, count * sizeof(DarwinKevent32));
+    kernel_lock_release(task);
+    if (error) return error;
+    for (size_t i = 0; i < count; ++i) {
+        out[i] = (DarwinKevent64){
+            .ident = raw32[i].ident, .filter = raw32[i].filter, .flags = raw32[i].flags,
+            .fflags = raw32[i].fflags, .data = raw32[i].data, .udata = raw32[i].udata,
+        };
+    }
+    return 0;
+}
+
+static int kevent_copy_out_batch(KernelTask *task, uint64_t address, const DarwinKevent64 *events,
+                                 size_t count, int is_64) {
+    if (!count) return 0;
+    if (is_64) {
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int error = guest_copy_out(task->process->memory, address, events, count * sizeof(DarwinKevent64));
+        kernel_lock_release(task);
+        return error;
+    }
+    DarwinKevent32 raw32[64];
+    size_t done = 0;
+    int error = 0;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    while (done < count) {
+        size_t n = count - done;
+        if (n > 64) n = 64;
+        for (size_t i = 0; i < n; ++i) {
+            raw32[i].ident = events[done + i].ident;
+            raw32[i].filter = events[done + i].filter;
+            raw32[i].flags = events[done + i].flags;
+            raw32[i].fflags = events[done + i].fflags;
+            raw32[i].data = events[done + i].data;
+            raw32[i].udata = events[done + i].udata;
+        }
+        if (guest_copy_out(task->process->memory, address + done * sizeof(DarwinKevent32),
+                           raw32, n * sizeof(DarwinKevent32))) {
+            error = -LINUX_EFAULT;
+            break;
+        }
+        done += n;
+    }
+    kernel_lock_release(task);
+    return error;
+}
+
+static inline size_t kevent_find_slot(const DarwinAbiState *state, int kq, uintptr_t kq_file,
+                                      uint64_t ident, int16_t filter) {
+    const size_t cap = sizeof(state->kevents) / sizeof(state->kevents[0]);
+    for (uint16_t cur = state->kevent_ident_head[kevent_ident_bucket(ident)]; cur;
+         cur = state->kevents[cur - 1].ident_next) {
+        size_t s = (size_t)(cur - 1);
+        if (state->kevents[s].active && kevent_matches_kq(state, s, kq, kq_file) &&
+            state->kevents[s].ident == ident && state->kevents[s].filter == filter)
+            return s;
+    }
+    return cap;
+}
+
 static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8], int is_64) {
     enum {
         EV_ADD = 0x0001, EV_DELETE = 0x0002, EV_ENABLE = 0x0004, EV_DISABLE = 0x0008,
@@ -14994,24 +15168,6 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         NOTE_NSECONDS = 0x00000004u, NOTE_ABSOLUTE = 0x00000008u,
         NOTE_MACH_CONTINUOUS_TIME = 0x00000080u, NOTE_MACHTIME = 0x00000100u,
     };
-    typedef struct {
-        uint64_t ident;
-        int16_t filter;
-        uint16_t flags;
-        uint32_t fflags;
-        int64_t data;
-        uint64_t udata;
-    } DarwinKevent32;
-    typedef struct {
-        uint64_t ident;
-        int16_t filter;
-        uint16_t flags;
-        uint32_t fflags;
-        int64_t data;
-        uint64_t udata;
-        uint64_t ext[2];
-    } DarwinKevent64;
-    _Static_assert(sizeof(DarwinKevent32) == 32 && sizeof(DarwinKevent64) == 48, "Darwin kevent ABI");
 
     DarwinAbiState *state = &task->process->darwin;
     const int kq = (int)args[0];
@@ -15023,215 +15179,209 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
     const uint64_t timeout_addr = is_64 ? args[6] : args[5];
     const size_t entry_size = is_64 ? sizeof(DarwinKevent64) : sizeof(DarwinKevent32);
 
-    if (!(task->process->host ? task->process->host->events : NULL) || !(task->process->host ? task->process->host->events : NULL)->control || !(task->process->host ? task->process->host->events : NULL)->wait) return -LINUX_ENOSYS;
-    GuestFileDescription *kq_desc = guest_fd_file((task->process->files ? task->process->files->table : NULL), kq);
+    const GuestFdEventOps *events = task->process->host ? task->process->host->events : NULL;
+    if (!events || !events->control || !events->wait) return -LINUX_ENOSYS;
+    GuestFdTable *files = kernel_process_fds(task->process);
+    GuestFileDescription *kq_desc = guest_fd_file(files, kq);
     if (!kq_desc) return -LINUX_EBADF;
     const uintptr_t kq_file = (uintptr_t)kq_desc;
     if (nchanges < 0 || nevents < 0) return -LINUX_EINVAL;
     if ((nchanges && !changelist) || (nevents && !eventlist)) return -LINUX_EFAULT;
 
+    const size_t kevent_cap = sizeof(state->kevents) / sizeof(state->kevents[0]);
     int out_count = 0;
-    for (int i = 0; i < nchanges; ++i) {
-        DarwinKevent64 ev = {0};
-        if (kevent_copy_in(task, changelist + (uint64_t)i * entry_size, &ev, entry_size))
+    for (int base = 0; base < nchanges; ) {
+        int chunk_n = nchanges - base;
+        if (chunk_n > 64) chunk_n = 64;
+        DarwinKevent64 changes[64];
+        if (kevent_copy_in_batch(task, changelist + (uint64_t)base * entry_size, changes, (size_t)chunk_n, is_64))
             return -LINUX_EFAULT;
-        int err = 0;
-        if (ev.filter == EVFILT_READ || ev.filter == EVFILT_WRITE || ev.filter == EVFILT_SOCK) {
-            int fd = (int)ev.ident;
-            const GuestFdEventOps *events = task->process->host->events;
-            GuestFdTable *files = kernel_process_fds(task->process);
-            const size_t cap = sizeof(state->kevents) / sizeof(state->kevents[0]);
-            kernel_darwin_abi_lock(task->process);
-            size_t slot = cap, free_slot = cap;
-            size_t hi = state->kevent_high;
-            for (size_t s = 0; s < hi; ++s) {
-                if (!state->kevents[s].active) {
-                    if (free_slot == cap) free_slot = s;
-                } else if (kevent_matches_kq(state, s, kq, kq_file) && state->kevents[s].ident == ev.ident &&
-                           state->kevents[s].filter == ev.filter) {
-                    slot = s;
-                    break;
-                }
-            }
-            if (free_slot == cap && hi < cap) free_slot = hi;
-            if (!guest_fd_file(files, fd)) {
-                err = LINUX_EBADF;
-            } else if (ev.flags & EV_DELETE) {
-                if (slot == cap) err = LINUX_ENOENT;
-                else {
-                    state->kevents[slot].active = 0;
-                    kevent_shrink_high(state);
-                    int64_t r = kevent_sync_fd_epoll(state, events, files, kq, kq_file, fd);
-                    if (r < 0) err = (int)-r;
-                }
-            } else if (ev.flags & (EV_ADD | EV_ENABLE)) {
-                if (slot == cap) slot = free_slot;
-                if (slot == cap) err = LINUX_ENOMEM;
-                else {
-                    uint8_t was_active = state->kevents[slot].active;
-                    uint16_t prev_flags = state->kevents[slot].flags;
-                    uint32_t prev_fflags = state->kevents[slot].fflags;
-                    uint64_t prev_udata = state->kevents[slot].udata;
-                    uint32_t prev_gen = state->kevents[slot].fd_generation;
-                    state->kevents[slot].kq = kq;
-                    state->kevents[slot].kq_file = kq_file;
-                    state->kevents[slot].filter = ev.filter;
-                    kevent_mark_active(state, slot);
-                    state->kevents[slot].flags = (uint16_t)(ev.flags & (EV_CLEAR | EV_ONESHOT | EV_DISPATCH));
-                    state->kevents[slot].fflags = ev.filter == EVFILT_SOCK ? ev.fflags : 0;
-                    state->kevents[slot].ident = ev.ident;
-                    state->kevents[slot].udata = ev.udata;
-                    state->kevents[slot].fd_generation = prev_gen + 1;
-                    int64_t r = kevent_sync_fd_epoll(state, events, files, kq, kq_file, fd);
-                    if (r < 0) {
-                        err = (int)-r;
-                        state->kevents[slot].active = was_active;
-                        if (!was_active) kevent_shrink_high(state);
-                        state->kevents[slot].flags = prev_flags;
-                        state->kevents[slot].fflags = prev_fflags;
-                        state->kevents[slot].udata = prev_udata;
-                        state->kevents[slot].fd_generation = prev_gen;
-                    } else {
-                        // Wake any thread sleeping in the virtual-only (has_virtual && !has_fd)
-                        // kevent wait path; epoll waiters are already notified by kevent_sync_fd_epoll.
-                        darwin_kevent_wake_virtual_only(state, -1);
+        DarwinKevent64 receipts[64];
+        size_t receipt_n = 0;
+        int receipt_base = out_count;
+        int fatal_err = 0;
+
+        kernel_darwin_abi_lock(task->process);
+        for (int c = 0; c < chunk_n; ++c) {
+            DarwinKevent64 ev = changes[c];
+            int err = 0;
+            if (ev.filter == EVFILT_READ || ev.filter == EVFILT_WRITE || ev.filter == EVFILT_SOCK) {
+                int fd = (int)ev.ident;
+                size_t slot = kevent_find_slot(state, kq, kq_file, ev.ident, ev.filter);
+                if (!guest_fd_file(files, fd)) {
+                    err = LINUX_EBADF;
+                } else if (ev.flags & EV_DELETE) {
+                    if (slot == kevent_cap) err = LINUX_ENOENT;
+                    else {
+                        kevent_deactivate(state, slot);
+                        int64_t r = kevent_sync_fd_epoll(state, events, files, kq, kq_file, fd);
+                        if (r < 0) err = (int)-r;
                     }
-                }
-            } else if ((ev.flags & EV_DISABLE) && slot < cap) {
-                state->kevents[slot].flags |= EV_DISABLE;
-                (void)kevent_sync_fd_epoll(state, events, files, kq, kq_file, fd);
-            }
-            kernel_darwin_abi_unlock(task->process);
-        } else if (ev.filter == EVFILT_MACHPORT || ev.filter == EVFILT_USER ||
-                   ev.filter == EVFILT_TIMER || ev.filter == EVFILT_PROC) {
-            const size_t kevent_cap = sizeof(state->kevents) / sizeof(state->kevents[0]);
-            kernel_darwin_abi_lock(task->process);
-            size_t slot = kevent_cap, free_slot = kevent_cap;
-            size_t hi = state->kevent_high;
-            for (size_t s = 0; s < hi; ++s) {
-                if (state->kevents[s].active && kevent_matches_kq(state, s, kq, kq_file) &&
-                    state->kevents[s].ident == ev.ident && state->kevents[s].filter == ev.filter) {
-                    slot = s;
-                    break;
-                }
-                if (!state->kevents[s].active && free_slot == kevent_cap) free_slot = s;
-            }
-            if (free_slot == kevent_cap && hi < kevent_cap) free_slot = hi;
-            if (ev.flags & EV_DELETE) {
-                if (slot < kevent_cap) kevent_remove(task->process, slot);
-                else err = LINUX_ENOENT;
-            } else {
-                if (ev.flags & EV_ADD) {
-                    if (ev.filter == EVFILT_MACHPORT) {
-                        DarwinPort *p = darwin_port(state, (uint32_t)ev.ident);
-                        if (!p || (p->kind != DARWIN_PORT_RECEIVE && p->kind != DARWIN_PORT_SET))
-                            err = LINUX_ENOENT;
-                    }
-                    if (slot == kevent_cap) slot = free_slot;
-                    if (!err && slot == kevent_cap) err = LINUX_ENOMEM;
-                    if (!err && ev.filter == EVFILT_PROC) {
-                        unsigned previous = state->kevents[slot].active ? state->kevents[slot].process_watch : 0;
-                        int watch = kevent_watch_process(task, ev.ident, ev.fflags, previous);
-                        if (watch < 0) err = -watch;
-                        else {
-                            state->kevents[slot].process_watch = (unsigned)watch;
-                            ev.flags = (ev.flags & ~EV_RECEIPT) | EV_CLEAR;
-                            darwin_kevent_wake_process(task->process, kq);
-                        }
-                    }
-                    if (!err) {
+                } else if (ev.flags & (EV_ADD | EV_ENABLE)) {
+                    if (slot == kevent_cap) slot = kevent_alloc_slot(state);
+                    if (slot == kevent_cap) err = LINUX_ENOMEM;
+                    else {
+                        uint8_t was_active = (uint8_t)state->kevents[slot].active;
+                        uint16_t prev_flags = state->kevents[slot].flags;
+                        uint32_t prev_fflags = state->kevents[slot].fflags;
+                        uint64_t prev_udata = state->kevents[slot].udata;
+                        uint32_t prev_gen = state->kevents[slot].fd_generation;
                         state->kevents[slot].kq = kq;
                         state->kevents[slot].kq_file = kq_file;
                         state->kevents[slot].filter = ev.filter;
-                        kevent_mark_active(state, slot);
-                        state->kevents[slot].flags = (uint16_t)(ev.flags & ~(EV_ADD | EV_DELETE | EV_ENABLE));
-                        state->kevents[slot].fflags = ev.fflags;
                         state->kevents[slot].ident = ev.ident;
+                        kevent_mark_active(state, slot);
+                        state->kevents[slot].flags = (uint16_t)(ev.flags & (EV_CLEAR | EV_ONESHOT | EV_DISPATCH));
+                        state->kevents[slot].fflags = ev.filter == EVFILT_SOCK ? ev.fflags : 0;
                         state->kevents[slot].udata = ev.udata;
-                        state->kevents[slot].ext[0] = ev.ext[0];
-                        state->kevents[slot].ext[1] = ev.ext[1];
-                        if (ev.filter == EVFILT_USER) {
-                            state->kevents[slot].triggered = (ev.fflags & NOTE_TRIGGER) ? 1 : 0;
-                            if (state->kevents[slot].triggered) darwin_kevent_wake_process(task->process, kq);
-                        }
-                        if (ev.filter == EVFILT_TIMER) {
-                            int64_t now = kernel_clock_monotonic_ns();
-                            int64_t period_ns = 0, target_deadline = now;
-                            if (ev.fflags & NOTE_MACHTIME) {
-                                uint32_t tb[2] = {1, 1};
-                                if (darwin && darwin->timebase) darwin->timebase(tb);
-                                if (!tb[1]) tb[1] = 1;
-                                uint64_t ticks = ev.data > 0 ? (uint64_t)ev.data : 0;
-                                if (ev.fflags & NOTE_ABSOLUTE) {
-                                    uint64_t cur = (ev.fflags & NOTE_MACH_CONTINUOUS_TIME)
-                                        ? (darwin && darwin->continuous_ticks ? darwin->continuous_ticks() : 0)
-                                        : (darwin && darwin->absolute_ticks ? darwin->absolute_ticks() : 0);
-                                    if (ticks <= cur) {
-                                        target_deadline = now;
-                                    } else {
-                                        __uint128_t diff_ns = ((__uint128_t)(ticks - cur) * tb[0]) / tb[1];
-                                        target_deadline = diff_ns > (uint64_t)(INT64_MAX - now)
-                                            ? INT64_MAX : now + (int64_t)diff_ns;
-                                    }
-                                } else {
-                                    __uint128_t ns128 = ((__uint128_t)ticks * tb[0]) / tb[1];
-                                    int64_t ns = ns128 > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)ns128;
-                                    period_ns = ns;
-                                    target_deadline = ns > INT64_MAX - now ? INT64_MAX : now + ns;
-                                }
+                        state->kevents[slot].fd_generation = prev_gen + 1;
+                        int64_t r = kevent_sync_fd_epoll(state, events, files, kq, kq_file, fd);
+                        if (r < 0) {
+                            err = (int)-r;
+                            if (!was_active) {
+                                kevent_deactivate(state, slot);
                             } else {
-                                int64_t mult = (ev.fflags & NOTE_SECONDS) ? 1000000000LL :
-                                               (ev.fflags & NOTE_USECONDS) ? 1000LL :
-                                               (ev.fflags & NOTE_NSECONDS) ? 1LL : 1000000LL;
-                                int64_t val = ev.data > 0 ? ev.data : 0;
-                                int64_t ns = (val > INT64_MAX / mult) ? INT64_MAX : val * mult;
-                                if (ev.fflags & NOTE_ABSOLUTE) {
-                                    if (ev.fflags & NOTE_MACH_CONTINUOUS_TIME) {
-                                        target_deadline = ns;
-                                    } else {
-                                        int64_t rt = kernel_clock_realtime_ns();
-                                        int64_t diff = ns > rt ? ns - rt : 0;
-                                        target_deadline = diff > INT64_MAX - now ? INT64_MAX : now + diff;
-                                    }
-                                } else {
-                                    period_ns = ns;
-                                    target_deadline = ns > INT64_MAX - now ? INT64_MAX : now + ns;
-                                }
+                                state->kevents[slot].flags = prev_flags;
+                                state->kevents[slot].fflags = prev_fflags;
+                                state->kevents[slot].udata = prev_udata;
+                                state->kevents[slot].fd_generation = prev_gen;
                             }
-                            state->kevents[slot].period_ns = period_ns;
-                            state->kevents[slot].deadline_ns = target_deadline;
-                            if (nevents == 0) darwin_kevent_wake_process(task->process, kq);
+                        } else {
+                            // Wake any thread sleeping in the virtual-only (has_virtual && !has_fd)
+                            // kevent wait path; epoll waiters are already notified by kevent_sync_fd_epoll.
+                            darwin_kevent_wake_virtual_only(state, -1);
                         }
                     }
-                } else if (slot < kevent_cap) {
-                    if (ev.flags & EV_ENABLE) {
-                        state->kevents[slot].flags &= (uint16_t)~EV_DISABLE;
-                        darwin_kevent_wake_process(task->process, kq);
-                    }
-                    if (ev.flags & EV_DISABLE) state->kevents[slot].flags |= EV_DISABLE;
-                    if (ev.filter == EVFILT_USER && (ev.fflags & NOTE_TRIGGER)) {
-                        state->kevents[slot].triggered = 1;
-                        darwin_kevent_wake_process(task->process, kq);
+                } else if ((ev.flags & EV_DISABLE) && slot < kevent_cap) {
+                    state->kevents[slot].flags |= EV_DISABLE;
+                    (void)kevent_sync_fd_epoll(state, events, files, kq, kq_file, fd);
+                }
+            } else if (ev.filter == EVFILT_MACHPORT || ev.filter == EVFILT_USER ||
+                       ev.filter == EVFILT_TIMER || ev.filter == EVFILT_PROC) {
+                size_t slot = kevent_find_slot(state, kq, kq_file, ev.ident, ev.filter);
+                if (ev.flags & EV_DELETE) {
+                    if (slot < kevent_cap) kevent_remove(task->process, slot);
+                    else err = LINUX_ENOENT;
+                } else {
+                    if (ev.flags & EV_ADD) {
+                        if (ev.filter == EVFILT_MACHPORT) {
+                            DarwinPort *p = darwin_port(state, (uint32_t)ev.ident);
+                            if (!p || (p->kind != DARWIN_PORT_RECEIVE && p->kind != DARWIN_PORT_SET))
+                                err = LINUX_ENOENT;
+                        }
+                        if (slot == kevent_cap) slot = kevent_alloc_slot(state);
+                        if (!err && slot == kevent_cap) err = LINUX_ENOMEM;
+                        if (!err && ev.filter == EVFILT_PROC) {
+                            unsigned previous = state->kevents[slot].active ? state->kevents[slot].process_watch : 0;
+                            int watch = kevent_watch_process(task, ev.ident, ev.fflags, previous);
+                            if (watch < 0) err = -watch;
+                            else {
+                                state->kevents[slot].process_watch = (unsigned)watch;
+                                ev.flags = (ev.flags & ~EV_RECEIPT) | EV_CLEAR;
+                                darwin_kevent_wake_process(task->process, kq);
+                            }
+                        }
+                        if (!err) {
+                            state->kevents[slot].kq = kq;
+                            state->kevents[slot].kq_file = kq_file;
+                            state->kevents[slot].filter = ev.filter;
+                            state->kevents[slot].ident = ev.ident;
+                            kevent_mark_active(state, slot);
+                            state->kevents[slot].flags = (uint16_t)(ev.flags & ~(EV_ADD | EV_DELETE | EV_ENABLE));
+                            state->kevents[slot].fflags = ev.fflags;
+                            state->kevents[slot].udata = ev.udata;
+                            state->kevents[slot].ext[0] = ev.ext[0];
+                            state->kevents[slot].ext[1] = ev.ext[1];
+                            if (ev.filter == EVFILT_USER) {
+                                state->kevents[slot].triggered = (ev.fflags & NOTE_TRIGGER) ? 1 : 0;
+                                if (state->kevents[slot].triggered) darwin_kevent_wake_process(task->process, kq);
+                            }
+                            if (ev.filter == EVFILT_TIMER) {
+                                int64_t now = kernel_clock_monotonic_ns();
+                                int64_t period_ns = 0, target_deadline = now;
+                                if (ev.fflags & NOTE_MACHTIME) {
+                                    uint32_t tb[2] = {1, 1};
+                                    if (darwin && darwin->timebase) darwin->timebase(tb);
+                                    if (!tb[1]) tb[1] = 1;
+                                    uint64_t ticks = ev.data > 0 ? (uint64_t)ev.data : 0;
+                                    if (ev.fflags & NOTE_ABSOLUTE) {
+                                        uint64_t cur = (ev.fflags & NOTE_MACH_CONTINUOUS_TIME)
+                                            ? (darwin && darwin->continuous_ticks ? darwin->continuous_ticks() : 0)
+                                            : (darwin && darwin->absolute_ticks ? darwin->absolute_ticks() : 0);
+                                        if (ticks <= cur) {
+                                            target_deadline = now;
+                                        } else {
+                                            __uint128_t diff_ns = ((__uint128_t)(ticks - cur) * tb[0]) / tb[1];
+                                            target_deadline = diff_ns > (uint64_t)(INT64_MAX - now)
+                                                ? INT64_MAX : now + (int64_t)diff_ns;
+                                        }
+                                    } else {
+                                        __uint128_t ns128 = ((__uint128_t)ticks * tb[0]) / tb[1];
+                                        int64_t ns = ns128 > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)ns128;
+                                        period_ns = ns;
+                                        target_deadline = ns > INT64_MAX - now ? INT64_MAX : now + ns;
+                                    }
+                                } else {
+                                    int64_t mult = (ev.fflags & NOTE_SECONDS) ? 1000000000LL :
+                                                   (ev.fflags & NOTE_USECONDS) ? 1000LL :
+                                                   (ev.fflags & NOTE_NSECONDS) ? 1LL : 1000000LL;
+                                    int64_t val = ev.data > 0 ? ev.data : 0;
+                                    int64_t ns = (val > INT64_MAX / mult) ? INT64_MAX : val * mult;
+                                    if (ev.fflags & NOTE_ABSOLUTE) {
+                                        if (ev.fflags & NOTE_MACH_CONTINUOUS_TIME) {
+                                            target_deadline = ns;
+                                        } else {
+                                            int64_t rt = kernel_clock_realtime_ns();
+                                            int64_t diff = ns > rt ? ns - rt : 0;
+                                            target_deadline = diff > INT64_MAX - now ? INT64_MAX : now + diff;
+                                        }
+                                    } else {
+                                        period_ns = ns;
+                                        target_deadline = ns > INT64_MAX - now ? INT64_MAX : now + ns;
+                                    }
+                                }
+                                state->kevents[slot].period_ns = period_ns;
+                                state->kevents[slot].deadline_ns = target_deadline;
+                                if (nevents == 0) darwin_kevent_wake_process(task->process, kq);
+                            }
+                        }
+                    } else if (slot < kevent_cap) {
+                        if (ev.flags & EV_ENABLE) {
+                            state->kevents[slot].flags &= (uint16_t)~EV_DISABLE;
+                            darwin_kevent_wake_process(task->process, kq);
+                        }
+                        if (ev.flags & EV_DISABLE) state->kevents[slot].flags |= EV_DISABLE;
+                        if (ev.filter == EVFILT_USER && (ev.fflags & NOTE_TRIGGER)) {
+                            state->kevents[slot].triggered = 1;
+                            darwin_kevent_wake_process(task->process, kq);
+                        }
                     }
                 }
+            } else if (ev.filter != EVFILT_VNODE && ev.filter != EVFILT_SIGNAL) {
+                err = LINUX_EINVAL;
             }
-            kernel_darwin_abi_unlock(task->process);
-        } else if (ev.filter != EVFILT_VNODE && ev.filter != EVFILT_SIGNAL) {
-            err = LINUX_EINVAL;
-        }
-        if ((ev.flags & EV_RECEIPT) || err) {
-            if (nevents > 0 && out_count < nevents) {
-                DarwinKevent64 receipt = {
-                    .ident = ev.ident, .filter = ev.filter, .flags = EV_ERROR,
-                    .data = err ? darwin_abi_errno(err) : 0, .udata = ev.udata,
-                };
-                if (darwin_copy_out_mm_read(task, eventlist + (uint64_t)out_count * entry_size, &receipt, entry_size))
-                    return -LINUX_EFAULT;
-                ++out_count;
-            } else if (err) {
-                return -err;
+            if ((ev.flags & EV_RECEIPT) || err) {
+                if (nevents > 0 && out_count < nevents) {
+                    receipts[receipt_n++] = (DarwinKevent64){
+                        .ident = ev.ident, .filter = ev.filter, .flags = EV_ERROR,
+                        .data = err ? darwin_abi_errno(err) : 0, .udata = ev.udata,
+                    };
+                    ++out_count;
+                } else if (err) {
+                    fatal_err = -err;
+                    break;
+                }
             }
         }
+        kernel_darwin_abi_unlock(task->process);
+
+        if (receipt_n > 0) {
+            if (kevent_copy_out_batch(task, eventlist + (uint64_t)receipt_base * entry_size,
+                                      receipts, receipt_n, is_64))
+                return -LINUX_EFAULT;
+        }
+        if (fatal_err) return fatal_err;
+        base += chunk_n;
     }
     if (out_count > 0 || nevents == 0) return out_count;
 
@@ -15255,12 +15405,15 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         size_t virt_count = 0;
         int64_t now_ns = 0;
         kernel_darwin_abi_lock(task->process);
-        for (size_t s = 0; s < state->kevent_high; ++s) {
-            if (!state->kevents[s].active || !kevent_matches_kq(state, s, kq, kq_file) ||
-                (state->kevents[s].flags & EV_DISABLE)) continue;
-            int16_t flt = state->kevents[s].filter;
-            if (flt == EVFILT_MACHPORT || flt == EVFILT_USER || flt == EVFILT_TIMER || flt == EVFILT_PROC) has_virtual = 1;
-            else has_fd = 1;
+        if (state->kevent_virtual_count > 0) {
+            for (size_t s = 0; s < state->kevent_high; ++s) {
+                if (!state->kevents[s].active || !kevent_matches_kq(state, s, kq, kq_file) ||
+                    (state->kevents[s].flags & EV_DISABLE)) continue;
+                int16_t flt = state->kevents[s].filter;
+                if (kevent_is_virtual_filter(flt)) has_virtual = 1;
+                else has_fd = 1;
+                if (has_virtual && has_fd) break;
+            }
         }
         if (has_virtual) {
             now_ns = kernel_clock_monotonic_ns();
@@ -15309,10 +15462,8 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                         } else {
                             out.data = (int64_t)ready_p->name;
                         }
-                        if (state->kevents[s].flags & EV_ONESHOT) {
-                            state->kevents[s].active = 0;
-                            kevent_shrink_high(state);
-                        } else if (state->kevents[s].flags & EV_DISPATCH) state->kevents[s].flags |= EV_DISABLE;
+                        if (state->kevents[s].flags & EV_ONESHOT) kevent_deactivate(state, s);
+                        else if (state->kevents[s].flags & EV_DISPATCH) state->kevents[s].flags |= EV_DISABLE;
                         virt_out[virt_count++] = out;
                     }
                 } else if (flt == EVFILT_USER) {
@@ -15322,10 +15473,8 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                             .flags = state->kevents[s].flags, .udata = state->kevents[s].udata,
                         };
                         state->kevents[s].triggered = 0;
-                        if (state->kevents[s].flags & EV_ONESHOT) {
-                            state->kevents[s].active = 0;
-                            kevent_shrink_high(state);
-                        } else if (state->kevents[s].flags & EV_DISPATCH) state->kevents[s].flags |= EV_DISABLE;
+                        if (state->kevents[s].flags & EV_ONESHOT) kevent_deactivate(state, s);
+                        else if (state->kevents[s].flags & EV_DISPATCH) state->kevents[s].flags |= EV_DISABLE;
                         virt_out[virt_count++] = out;
                     }
                 } else if (flt == EVFILT_TIMER) {
@@ -15335,8 +15484,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                             .flags = state->kevents[s].flags, .data = 1, .udata = state->kevents[s].udata,
                         };
                         if (state->kevents[s].flags & EV_ONESHOT) {
-                            state->kevents[s].active = 0;
-                            kevent_shrink_high(state);
+                            kevent_deactivate(state, s);
                         } else {
                             if (state->kevents[s].flags & EV_DISPATCH) state->kevents[s].flags |= EV_DISABLE;
                             int64_t p = state->kevents[s].period_ns > 0 ? state->kevents[s].period_ns : 1000000LL;
@@ -15351,17 +15499,8 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         }
         if (virt_count > 0) {
             kernel_darwin_abi_unlock(task->process);
-            kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
-            int bad = 0;
-            for (size_t i = 0; i < virt_count; ++i) {
-                if (guest_copy_out(task->process->memory, eventlist + (uint64_t)i * entry_size,
-                                   &virt_out[i], entry_size)) {
-                    bad = 1;
-                    break;
-                }
-            }
-            kernel_lock_release(task);
-            return bad ? -LINUX_EFAULT : (int64_t)virt_count;
+            return kevent_copy_out_batch(task, eventlist, virt_out, virt_count, is_64)
+                       ? -LINUX_EFAULT : (int64_t)virt_count;
         }
         if (has_virtual && !has_fd) {
             if (deadline_ns == 0 || (deadline_ns > 0 && kernel_clock_monotonic_ns() >= deadline_ns)) {
@@ -15398,28 +15537,30 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
             if (earliest_timer >= 0 && earliest_timer < poll_at) poll_at = earliest_timer;
             if (slice_deadline < 0 || poll_at < slice_deadline) slice_deadline = poll_at;
         }
-        const GuestFdEventOps *events = task->process->host ? task->process->host->events : NULL;
+        const GuestFdEventOps *wait_events = task->process->host ? task->process->host->events : NULL;
         GuestFdTable *fd_table = task->process->files ? task->process->files->table : NULL;
-        if (!events || !events->wait || !fd_table || task->exiting) {
+        if (!wait_events || !wait_events->wait || !fd_table || task->exiting) {
             __atomic_sub_fetch(&state->kevent_epoll_waiters, 1, __ATOMIC_RELEASE);
             return -LINUX_EINTR;
         }
-        int64_t n = events->wait_gen
-                  ? events->wait_gen(fd_table, kq, ready, cap, slice_deadline, &state->kevent_epoch, seen_epoch)
-                  : events->wait(fd_table, kq, ready, cap, slice_deadline);
+        int64_t n = wait_events->wait_gen
+                  ? wait_events->wait_gen(fd_table, kq, ready, cap, slice_deadline, &state->kevent_epoch, seen_epoch)
+                  : wait_events->wait(fd_table, kq, ready, cap, slice_deadline);
         __atomic_sub_fetch(&state->kevent_epoll_waiters, 1, __ATOMIC_RELEASE);
         if (n < 0) return n;
         if (n > 0) {
             size_t delivered = 0;
+            kernel_darwin_abi_lock(task->process);
             for (int64_t i = 0; i < n && delivered < cap; ++i) {
                 uint32_t fd_u32 = (uint32_t)ready[i].data;
-                DarwinKevent64 batch[4];
-                size_t batch_n = 0;
+                uint64_t fd_ident = (uint64_t)fd_u32;
                 int need_resync = 0;
-                kernel_darwin_abi_lock(task->process);
-                for (size_t s = 0; s < state->kevent_high && delivered + batch_n < cap && batch_n < 4; ++s) {
+                uint16_t cur = state->kevent_ident_head[kevent_ident_bucket(fd_ident)];
+                while (cur && delivered < cap) {
+                    size_t s = (size_t)(cur - 1);
+                    cur = state->kevents[s].ident_next;
                     if (!state->kevents[s].active || !kevent_matches_kq(state, s, kq, kq_file) ||
-                        state->kevents[s].ident != (uint64_t)fd_u32 ||
+                        state->kevents[s].ident != fd_ident ||
                         (state->kevents[s].flags & EV_DISABLE))
                         continue;
                     int16_t filter = state->kevents[s].filter;
@@ -15447,25 +15588,22 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                     DarwinKevent64 out = {.ident = state->kevents[s].ident, .filter = filter,
                                           .fflags = fired, .udata = state->kevents[s].udata};
                     if (ready[i].flags & (GUEST_EVENT_HUP | GUEST_EVENT_RDHUP)) out.flags |= EV_EOF;
-                    batch[batch_n++] = out;
+                    virt_out[delivered++] = out;
                     if (state->kevents[s].flags & EV_ONESHOT) {
-                        state->kevents[s].active = 0;
-                        kevent_shrink_high(state);
+                        kevent_deactivate(state, s);
                         need_resync = 1;
                     } else if (state->kevents[s].flags & EV_DISPATCH) {
                         state->kevents[s].flags |= EV_DISABLE;
                         need_resync = 1;
                     }
                 }
-                if (need_resync) (void)kevent_sync_fd_epoll(state, events, fd_table, kq, kq_file, (int)fd_u32);
-                kernel_darwin_abi_unlock(task->process);
-                for (size_t b = 0; b < batch_n; ++b) {
-                    if (darwin_copy_out_mm_read(task, eventlist + delivered * entry_size, &batch[b], entry_size))
-                        return -LINUX_EFAULT;
-                    ++delivered;
-                }
+                if (need_resync) (void)kevent_sync_fd_epoll(state, wait_events, fd_table, kq, kq_file, (int)fd_u32);
             }
-            if (delivered) return (int64_t)delivered;
+            kernel_darwin_abi_unlock(task->process);
+            if (delivered) {
+                return kevent_copy_out_batch(task, eventlist, virt_out, delivered, is_64)
+                           ? -LINUX_EFAULT : (int64_t)delivered;
+            }
             if (deadline_ns < 0 || kernel_clock_monotonic_ns() < deadline_ns) continue;
         }
         if (__atomic_load_n(&state->kevent_epoch, __ATOMIC_ACQUIRE) != seen_epoch &&
@@ -15491,21 +15629,23 @@ static size_t darwin_poll_scan(void *context, GuestPollFd *fds, size_t count, Ke
     DarwinAbiState *state = &process->darwin;
     size_t added = 0;
     kernel_darwin_abi_lock(process);
-    for (size_t s = 0; s < state->kevent_high; ++s) {
-        if (!state->kevents[s].active || (state->kevents[s].flags & EV_DISABLE)) continue;
-        if (state->kevents[s].filter == DARWIN_EVFILT_PROC) {
-            KernelProcessTable *table = kernel_cred_table(process);
-            unsigned watch = state->kevents[s].process_watch;
-            KernelProcessLifecycle pending;
-            if (!kernel_ptable_watch_ready(table, watch) ||
-                kernel_ptable_process_events(table, process->pid, watch, &pending) || !pending.events) continue;
-        } else if (state->kevents[s].filter != EVFILT_USER || !state->kevents[s].triggered) continue;
-        for (size_t i = 0; i < count; ++i) {
-            if (fds[i].fd != state->kevents[s].kq || fds[i].fd < 0) continue;
-            uint16_t events = fds[i].events & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM);
-            if (!events || (fds[i].revents & 0x20 /* POLLNVAL */)) continue;
-            if (!fds[i].revents) ++added;
-            fds[i].revents |= events;
+    if (state->kevent_virtual_count) {
+        for (size_t s = 0; s < state->kevent_high; ++s) {
+            if (!state->kevents[s].active || (state->kevents[s].flags & EV_DISABLE)) continue;
+            if (state->kevents[s].filter == DARWIN_EVFILT_PROC) {
+                KernelProcessTable *table = kernel_cred_table(process);
+                unsigned watch = state->kevents[s].process_watch;
+                KernelProcessLifecycle pending;
+                if (!kernel_ptable_watch_ready(table, watch) ||
+                    kernel_ptable_process_events(table, process->pid, watch, &pending) || !pending.events) continue;
+            } else if (state->kevents[s].filter != EVFILT_USER || !state->kevents[s].triggered) continue;
+            for (size_t i = 0; i < count; ++i) {
+                if (fds[i].fd != state->kevents[s].kq || fds[i].fd < 0) continue;
+                uint16_t events = fds[i].events & (GUEST_EVENT_IN | GUEST_EVENT_RDNORM);
+                if (!events || (fds[i].revents & 0x20 /* POLLNVAL */)) continue;
+                if (!fds[i].revents) ++added;
+                fds[i].revents |= events;
+            }
         }
     }
     if (blocker) {

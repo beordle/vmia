@@ -492,6 +492,8 @@ typedef struct {
             unsigned process_watch;
         };
         uint8_t triggered;
+        uint16_t ident_next;   // 1-based next slot in kevent_ident_head bucket (0 = end)
+        uint16_t ident_bucket; // 1-based bucket index when linked (0 = unlinked)
         uint32_t fd_generation;
     } kevents[1024];
     struct {
@@ -502,6 +504,9 @@ typedef struct {
     uint32_t kevent_epoll_waiters;
     uint32_t kevent_proc_count;
     uint16_t kevent_high;
+    uint16_t kevent_free_hint;
+    uint16_t kevent_virtual_count;
+    uint16_t kevent_ident_head[256]; // 1-based head slot per ident hash bucket (0 = empty)
     uint32_t port_slots;
     struct DarwinMachPacket *pkt_pool;
     uint32_t pkt_pool_count;
