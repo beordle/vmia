@@ -125,9 +125,9 @@ writeFileSync(join(tmpDir, 'elf_parent.c'), ELF_PARENT_C);
 
 const hasNoStackFirst = execFileSync(zigBin, ['wasm-ld', '--help'], {encoding: 'utf8'}).includes('--no-stack-first');
 const ldFlags = ['--no-entry', '--export=_start', '--global-base=65536', ...(hasNoStackFirst ? ['--no-stack-first'] : []), '-z', 'stack-size=65536'];
-const compileWasm = (srcPath, outPath) => {
+const compileWasm = (srcPath, outPath, defines = []) => {
   const obj = `${srcPath}.o`;
-  execFileSync(zigBin, ['cc', '-target', 'wasm32-freestanding', '-O2', '-c', srcPath, '-o', obj]);
+  execFileSync(zigBin, ['cc', '-target', 'wasm32-freestanding', '-O2', ...defines, '-c', srcPath, '-o', obj]);
   execFileSync(zigBin, ['wasm-ld', ...ldFlags, obj, '-o', outPath]);
 };
 compileWasm(join(tmpDir, 'hello.c'), join(rootDir, 'bin', 'hello.wasm'));
@@ -346,7 +346,7 @@ void _start(void) {
   for (const [name, [source, define]] of Object.entries(programs)) {
     const c = join(tmpDir, name.replace('.wasm', '.c'));
     writeFileSync(c, source);
-    execFileSync(zigBin, ['cc', ...wasmFlags, ...(define ? [define] : []), c, '-o', join(rootDir, 'bin', name)]);
+    compileWasm(c, join(rootDir, 'bin', name), define ? [define] : []);
     chmodSync(join(rootDir, 'bin', name), 0o755);
   }
   execFileSync('python3', [join(repo, 'runtime/tools/pack_rootfs.py'), rootDir, packPath]);
