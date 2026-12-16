@@ -927,14 +927,37 @@ static const char *install_program_impl(DarwinGuestSpace *space, KernelProcess *
         memset(&cpu_aux, 0, sizeof(cpu_aux));
     }
     unsigned char *stack_host = darwin_space_at(space, (uintptr_t)stack);
+    char **darwin_envp = envp;
+    size_t darwin_envc = envc;
+    char **alloc_envp = NULL;
+    // libsystem_malloc tries to reserve Apple's nano zone at 0x600000000000 and prints a warning
+    // to stderr when stderr is a TTY and the guest window cannot reach 96 TiB. Set MallocNanoZone=0
+    // by default when unset so interactive shells/terminals stay clean.
+    if (image && engine.darwin_image && space->high <= UINT64_C(0x600000000000)) {
+        int has_nano = 0;
+        for (size_t i = 0; i < envc; ++i) {
+            if (envp[i] && !strncmp(envp[i], "MallocNanoZone=", 15)) { has_nano = 1; break; }
+        }
+        if (!has_nano) {
+            alloc_envp = malloc((envc + 2) * sizeof(*alloc_envp));
+            if (alloc_envp) {
+                if (envc) memcpy(alloc_envp, envp, envc * sizeof(*alloc_envp));
+                alloc_envp[envc] = "MallocNanoZone=0";
+                alloc_envp[envc + 1] = NULL;
+                darwin_envp = alloc_envp;
+                darwin_envc = envc + 1;
+            }
+        }
+    }
     int stack_error = (image && engine.darwin_image)
         ? darwin_macho_stack(memory->stack, stack_host, prog_view.phdr.value, has_interpreter,
-                             path, argc, argv, envc, envp, page, random,
+                             path, argc, argv, darwin_envc, darwin_envp, page, random,
                              &image->darwin_executable, boot_salt, sp)
         : guest_initial_stack(&prog_view, memory, stack_host,
                               (GuestAddress){loader_bias}, vdso_addr,
                               &cpu_aux, (const unsigned char *)random,
                               path, argc, argv, envc, envp, sp);
+    free(alloc_envp);
     if (stack_error) return "guest arguments exceed stack capacity";
     *entry = has_interpreter ? (GuestAddress){interpreter->entry.value + loader_bias} : prog_view.entry;
     if (image) {

@@ -12233,6 +12233,56 @@ static int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
         memcpy(out_buf + 44, trailer, 8);
         return guest_copy_out(memory, receive_address, out_buf, sizeof(out_buf)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
     }
+    if (id == 4822 && sent >= 40) { // mach_vm_deferred_reclamation_buffer_allocate
+        uint32_t len = 0, max_len = 0;
+        memcpy(&len, req + 32, 4);
+        memcpy(&max_len, req + 36, 4);
+        uint64_t want = max_len > len ? max_len : len;
+        uint64_t pmask = memory->page_size ? memory->page_size - 1 : 16383;
+        if (!want) want = pmask + 1;
+        uint64_t alloc_sz = (want + pmask) & ~pmask;
+        uint32_t rc = 0;
+        uint64_t addr = 0, period = 0;
+        if (alloc_sz > (UINT64_C(64) << 20)) {
+            rc = DARWIN_KERN_INVALID_ARGUMENT;
+        } else {
+            GuestSyscall map = {.number = 222, .args = {0, alloc_sz, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+            int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
+            if (mapped < 0) rc = DARWIN_KERN_NO_SPACE;
+            else addr = (uint64_t)mapped;
+        }
+        uint8_t out_buf[60] = {0};
+        DarwinMachHeader hdr = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = 52, .local_port = local, .id = 4922};
+        if (capacity < sizeof(out_buf)) return MACH_RECEIVE_TOO_LARGE;
+        memcpy(out_buf, &hdr, 24);
+        out_buf[28] = 1;
+        memcpy(out_buf + 32, &rc, 4);
+        memcpy(out_buf + 36, &addr, 8);
+        memcpy(out_buf + 44, &period, 8);
+        uint32_t trailer[2] = {0, 8};
+        memcpy(out_buf + 52, trailer, 8);
+        return guest_copy_out(memory, receive_address, out_buf, sizeof(out_buf)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
+    if (id == 4823 || id == 4826) { // mach_vm_deferred_reclamation_buffer_flush / resize
+        uint8_t out_buf[52] = {0};
+        DarwinMachHeader hdr = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = 44, .local_port = local, .id = (int32_t)(id + 100)};
+        if (capacity < sizeof(out_buf)) return MACH_RECEIVE_TOO_LARGE;
+        memcpy(out_buf, &hdr, 24);
+        out_buf[28] = 1;
+        uint32_t trailer[2] = {0, 8};
+        memcpy(out_buf + 44, trailer, 8);
+        return guest_copy_out(memory, receive_address, out_buf, sizeof(out_buf)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
+    if (id == 4828) { // mach_vm_deferred_reclamation_buffer_query
+        uint8_t out_buf[60] = {0};
+        DarwinMachHeader hdr = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = 52, .local_port = local, .id = 4928};
+        if (capacity < sizeof(out_buf)) return MACH_RECEIVE_TOO_LARGE;
+        memcpy(out_buf, &hdr, 24);
+        out_buf[28] = 1;
+        uint32_t trailer[2] = {0, 8};
+        memcpy(out_buf + 52, trailer, 8);
+        return guest_copy_out(memory, receive_address, out_buf, sizeof(out_buf)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
     if ((id == 4812 || id == 4818) && sent >= 48) { // machine_attribute / purgable_control
         uint32_t val = 0;
         memcpy(&val, req + sent - 4, 4);
@@ -12276,6 +12326,56 @@ static int darwin_mach_vm_rpc(KernelTask *task, uint64_t send_address,
         memcpy(out_buf + 36, &disp_cnt, 8);
         uint32_t trailer[2] = {0, 8};
         memcpy(out_buf + 44, trailer, 8);
+        return guest_copy_out(memory, receive_address, out_buf, sizeof(out_buf)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
+    if (id == 4822 && sent >= 40) { // mach_vm_deferred_reclamation_buffer_allocate
+        uint32_t len = 0, max_len = 0;
+        memcpy(&len, req + 32, 4);
+        memcpy(&max_len, req + 36, 4);
+        uint64_t want = max_len > len ? max_len : len;
+        uint64_t pmask = memory->page_size ? memory->page_size - 1 : 16383;
+        if (!want) want = pmask + 1;
+        uint64_t alloc_sz = (want + pmask) & ~pmask;
+        uint32_t rc = 0;
+        uint64_t addr = 0, period = 0;
+        if (alloc_sz > (UINT64_C(64) << 20)) {
+            rc = DARWIN_KERN_INVALID_ARGUMENT;
+        } else {
+            GuestSyscall map = {.number = 222, .args = {0, alloc_sz, 3, 2 | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
+            int64_t mapped = kernel_darwin_linux_syscall(task, &map).value;
+            if (mapped < 0) rc = DARWIN_KERN_NO_SPACE;
+            else addr = (uint64_t)mapped;
+        }
+        uint8_t out_buf[60] = {0};
+        DarwinMachHeader hdr = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = 52, .local_port = local, .id = 4922};
+        if (capacity < sizeof(out_buf)) return MACH_RECEIVE_TOO_LARGE;
+        memcpy(out_buf, &hdr, 24);
+        out_buf[28] = 1;
+        memcpy(out_buf + 32, &rc, 4);
+        memcpy(out_buf + 36, &addr, 8);
+        memcpy(out_buf + 44, &period, 8);
+        uint32_t trailer[2] = {0, 8};
+        memcpy(out_buf + 52, trailer, 8);
+        return guest_copy_out(memory, receive_address, out_buf, sizeof(out_buf)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
+    if (id == 4823 || id == 4826) { // mach_vm_deferred_reclamation_buffer_flush / resize
+        uint8_t out_buf[52] = {0};
+        DarwinMachHeader hdr = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = 44, .local_port = local, .id = (int32_t)(id + 100)};
+        if (capacity < sizeof(out_buf)) return MACH_RECEIVE_TOO_LARGE;
+        memcpy(out_buf, &hdr, 24);
+        out_buf[28] = 1;
+        uint32_t trailer[2] = {0, 8};
+        memcpy(out_buf + 44, trailer, 8);
+        return guest_copy_out(memory, receive_address, out_buf, sizeof(out_buf)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
+    }
+    if (id == 4828) { // mach_vm_deferred_reclamation_buffer_query
+        uint8_t out_buf[60] = {0};
+        DarwinMachHeader hdr = {.bits = MACH_MOVE_SEND_ONCE << 8, .size = 52, .local_port = local, .id = 4928};
+        if (capacity < sizeof(out_buf)) return MACH_RECEIVE_TOO_LARGE;
+        memcpy(out_buf, &hdr, 24);
+        out_buf[28] = 1;
+        uint32_t trailer[2] = {0, 8};
+        memcpy(out_buf + 52, trailer, 8);
         return guest_copy_out(memory, receive_address, out_buf, sizeof(out_buf)) ? DARWIN_KERN_INVALID_ADDRESS : 0;
     }
     return DARWIN_MACH_SEND_INVALID_DEST;
@@ -12654,7 +12754,8 @@ static int darwin_mach_rpc(KernelTask *task, const DarwinHost *darwin, const uin
         return darwin_make_entry_rpc(task, darwin, send_address, receive_address, local, sent, capacity);
     if (destination == DARWIN_TASK_SELF && (id == 4801 || id == 4802 || id == 4803 || id == 4807 ||
                                             id == 4808 || id == 4809 || id == 4810 || id == 4812 ||
-                                            id == 4815 || id == 4816 || id == 4818 || id == 4820))
+                                            id == 4815 || id == 4816 || id == 4818 || id == 4820 ||
+                                            id == 4822 || id == 4823 || id == 4826 || id == 4828))
         return darwin_mach_vm_rpc(task, send_address, receive_address, local, id, sent, capacity);
     if (destination == DARWIN_TASK_SELF && (id == 8000 || id == 8001))
         return darwin_restartable_rpc(task, darwin, args[0], local, id, sent, capacity);
