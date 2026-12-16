@@ -89,11 +89,11 @@ const mockDevice = {
       desc,
       createView(vdesc) {
         if (vdesc?.dimension) log.push({op: 'createView', dimension: vdesc.dimension});
-        return {tex, dimension: vdesc?.dimension || '2d'};
+        return {tex, dimension: vdesc?.dimension || '2d', baseMipLevel: vdesc?.baseMipLevel ?? 0, mipLevelCount: vdesc?.mipLevelCount ?? (desc.mipLevelCount || 1)};
       },
       destroy() { log.push({op: 'destroyTexture'}); },
     };
-    log.push({op: 'createTexture', size: desc.size, format: desc.format, sampleCount: desc.sampleCount || 1});
+    log.push({op: 'createTexture', size: desc.size, format: desc.format, sampleCount: desc.sampleCount || 1, mipLevelCount: desc.mipLevelCount || 1});
     return tex;
   },
   createShaderModule(desc) {
@@ -305,7 +305,53 @@ assert.equal(log.filter(e => e.op === 'copyTextureToTexture').length, 1);
 assert.equal(log.filter(e => e.op === 'draw' && e.vc === 3).length, 1, 'Expected fullscreen-triangle blit draw');
 assert.equal(log.filter(e => e.op === 'submit').length, 1, 'Expected resolve + 2 blits batched in 1 submit');
 
-// 6. Exercise CubeMap (6 layers) & 2D Array (4 layers) texture creation and view dimensions
+// 6. Exercise SPIR-V PushConstant -> @group(3) @binding(30) var<uniform> lowering
+const spvPushConstFS = new Uint8Array(new Uint32Array([
+  0x07230203, 0x00010000, 0x00000000, 20, 0,
+  (2 << 16) | 17, 1,                                 // OpCapability Shader
+  (3 << 16) | 14, 0, 1,                              // OpMemoryModel Logical GLSL450
+  (6 << 16) | 15, 4, 4, 0x6e69616d, 0, 9,            // OpEntryPoint Fragment %4 "main" %9
+  (3 << 16) | 16, 4, 7,                              // OpExecutionMode %4 OriginUpperLeft
+  (4 << 16) | 71, 9, 30, 0,                          // OpDecorate %9 Location 0
+  (3 << 16) | 71, 10, 2,                             // OpDecorate %10 Block
+  (5 << 16) | 72, 10, 0, 35, 0,                      // OpMemberDecorate %10 0 Offset 0
+  (2 << 16) | 19, 1,                                 // %1 = OpTypeVoid
+  (3 << 16) | 33, 2, 1,                              // %2 = OpTypeFunction %1
+  (3 << 16) | 22, 5, 32,                             // %5 = OpTypeFloat 32
+  (4 << 16) | 23, 6, 5, 4,                           // %6 = OpTypeVector %5 4
+  (4 << 16) | 32, 8, 3, 6,                           // %8 = OpTypePointer Output %6
+  (4 << 16) | 59, 8, 9, 3,                           // %9 = OpVariable %8 Output
+  (3 << 16) | 30, 10, 6,                             // %10 = OpTypeStruct %6
+  (4 << 16) | 32, 11, 9, 10,                         // %11 = OpTypePointer PushConstant(9) %10
+  (4 << 16) | 59, 11, 12, 9,                         // %12 = OpVariable %11 PushConstant(9)
+  (4 << 16) | 21, 13, 32, 1,                         // %13 = OpTypeInt 32 1 (i32)
+  (4 << 16) | 43, 13, 14, 0,                         // %14 = OpConstant %13 0
+  (4 << 16) | 32, 15, 9, 6,                          // %15 = OpTypePointer PushConstant(9) %6
+  (5 << 16) | 54, 1, 4, 0, 2,                        // %4 = OpFunction %1 None %2
+  (2 << 16) | 248, 3,                                // %3 = OpLabel
+  (5 << 16) | 65, 15, 16, 12, 14,                    // %16 = OpAccessChain %15 %12 %14
+  (4 << 16) | 61, 6, 17, 16,                         // %17 = OpLoad %6 %16
+  (3 << 16) | 62, 9, 17,                             // OpStore %9 %17
+  (1 << 16) | 253,                                   // OpReturn
+  (1 << 16) | 56,                                    // OpFunctionEnd
+]).buffer);
+const pcRes = vk.compileSpirvNaga(spvPushConstFS);
+assert.equal(pcRes.ok, true, `PushConstant SPIR-V lowering failed: ${pcRes.error}`);
+assert.ok(pcRes.wgsl.includes('@group(3) @binding(30)'), `Expected @group(3) @binding(30) in WGSL: ${pcRes.wgsl}`);
+assert.equal(pcRes.bindings.length, 1);
+assert.equal(pcRes.bindings[0].group, 3);
+assert.equal(pcRes.bindings[0].binding, 30);
+assert.equal(pcRes.bindings[0].kind, 'uniform');
+
+// 7. Exercise Mipmap image creation (mipLevels=4) + mip 0 -> mip 1 blit downscale
+log.length = 0;
+assert.equal(vk.createImage(70, 64, 64, 37, 3 << 20), 0); // mipLevels = 3 + 1 = 4
+assert.equal(log.find(e => e.op === 'createTexture').mipLevelCount, 4);
+assert.equal(vk.blitImage(70, 70, 0, 0, 64, 64, 0, 0, 32, 32, 1 | (0 << 8) | (1 << 16)), 0);
+vk.flushFrame();
+assert.equal(log.filter(e => e.op === 'draw' && e.vc === 3).length, 1, 'Expected mip 0 -> mip 1 blit draw');
+
+// 8. Exercise CubeMap (6 layers) & 2D Array (4 layers) texture creation and view dimensions
 log.length = 0;
 assert.equal(vk.createImage(90, 32, 32, 37, 1 << 26), 0); // CubeMap (6 faces)
 assert.equal(vk.createImage(91, 32, 32, 37, 3 << 12), 0); // 2D Array (3 + 1 = 4 layers)
@@ -315,8 +361,14 @@ assert.deepEqual(texEvs[1].size, [32, 32, 4]);
 const viewDims = log.filter(e => e.op === 'createView').map(e => e.dimension);
 assert.ok(viewDims.includes('cube'), 'Expected cube sampleView');
 assert.ok(viewDims.includes('2d-array'), 'Expected 2d-array sampleView');
+// A mipmapped cube map: layers and mip levels have their own bits of the image word.
+log.length = 0;
+assert.equal(vk.createImage(92, 32, 32, 37, (1 << 26) | (2 << 20)), 0);
+const cubeMip = log.find(e => e.op === 'createTexture');
+assert.deepEqual(cubeMip.size, [32, 32, 6]);
+assert.equal(cubeMip.mipLevelCount, 3);
 
-// 7. Exercise Wasm imports() cached memory views & scratch vk_draw decoder (incl. after memory.grow)
+// 9. Exercise Wasm imports() cached memory views & scratch vk_draw decoder (incl. after memory.grow)
 log.length = 0;
 const wasmMem = new WebAssembly.Memory({initial: 1});
 const imp = vk.imports(() => wasmMem);
@@ -345,4 +397,4 @@ assert.equal(vbs[1].off, 32);
 assert.equal(log.filter(e => e.op === 'setPipeline').length, 1, 'Expected single setPipeline across 2 vk_draw calls');
 assert.equal(log.filter(e => e.op === 'setBindGroup').length, 1, 'Expected single setBindGroup across 2 vk_draw calls');
 
-console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + CubeMap/2DArray + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');
+console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CubeMap/2DArray + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');

@@ -737,9 +737,13 @@ export class WebGPUVk {
     const w = Math.max(1, width), h = is1D ? 1 : Math.max(1, height);
     const isCube = ((usageBits & (1 << 26)) !== 0) && !is1D && sampleCount === 1;
     const arrayLayers = is1D || sampleCount > 1 ? 1 : (isCube ? 6 : (((usageBits >>> 12) & 0xFF) + 1));
+    const reqMips = ((usageBits >>> 20) & 0xF) + 1;
+    const maxMips = is1D || sampleCount > 1 ? 1 : (Math.floor(Math.log2(Math.max(w, h))) + 1);
+    const mipLevelCount = Math.max(1, Math.min(reqMips, maxMips));
     const texture = this.#device.createTexture({
       dimension: is1D ? '1d' : '2d',
       size: is1D ? [w] : (arrayLayers > 1 ? [w, h, arrayLayers] : [w, h]),
+      mipLevelCount,
       format,
       sampleCount,
       usage,
@@ -754,8 +758,27 @@ export class WebGPUVk {
         : (isDepth && format.includes('stencil'))
           ? texture.createView({aspect: 'depth-only'})
           : texture.createView();
-    this.#images.set(id, {texture, view, sampleView, width: w, height: h, format, sampleCount, arrayLayers, isCube, dimension: is1D ? '1d' : '2d', boundInBg: false});
+    this.#images.set(id, {
+      texture, view, sampleView,
+      width: w, height: h, format, sampleCount, arrayLayers, isCube, mipLevelCount, mipViews: null,
+      dimension: is1D ? '1d' : '2d', boundInBg: false,
+    });
     return 0;
+  }
+
+  #getMipView(img, level) {
+    if (!img || img.mipLevelCount <= 1) return img?.view;
+    const lvl = Math.max(0, Math.min(level >>> 0, img.mipLevelCount - 1));
+    if (!img.mipViews) img.mipViews = new Array(img.mipLevelCount);
+    let v = img.mipViews[lvl];
+    if (!v) {
+      // A render target or blit is one level of layer 0, as img.view is for an array.
+      v = img.texture.createView(img.arrayLayers > 1
+        ? {dimension: '2d', baseMipLevel: lvl, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1}
+        : {baseMipLevel: lvl, mipLevelCount: 1});
+      img.mipViews[lvl] = v;
+    }
+    return v;
   }
 
   destroyImage(id) {
@@ -779,6 +802,7 @@ export class WebGPUVk {
     const sampler = this.#device.createSampler({
       magFilter: f(magFilter),
       minFilter: f(minFilter),
+      mipmapFilter: f(minFilter),
       addressModeU: a(addrU),
       addressModeV: a(addrV),
     });
@@ -991,7 +1015,7 @@ export class WebGPUVk {
     const fin = v => (Number.isFinite(v) ? v : 0);
     const safeColor = c => (c ? {r: fin(c.r), g: fin(c.g), b: fin(c.b), a: fin(c.a)} : undefined);
     const colorAttachments = [{
-      view: colorImg.view,
+      view: colorImg.mipLevelCount > 1 ? this.#getMipView(colorImg, 0) : colorImg.view,
       loadOp: clearColor ? 'clear' : 'load',
       storeOp: 'store',
       clearValue: safeColor(clearColor),
@@ -1001,7 +1025,7 @@ export class WebGPUVk {
         const img = this.#images.get(ec.imgId);
         if (!img) continue;
         colorAttachments.push({
-          view: img.view,
+          view: img.mipLevelCount > 1 ? this.#getMipView(img, 0) : img.view,
           loadOp: ec.clearColor ? 'clear' : 'load',
           storeOp: 'store',
           clearValue: safeColor(ec.clearColor),
@@ -1014,7 +1038,7 @@ export class WebGPUVk {
       const hasStencil = depthImg.format.includes('stencil');
       const dClear = (clearDepth !== null && Number.isFinite(clearDepth)) ? Math.max(0, Math.min(1, clearDepth)) : 1.0;
       passDesc.depthStencilAttachment = {
-        view: depthImg.view,
+        view: depthImg.mipLevelCount > 1 ? this.#getMipView(depthImg, 0) : depthImg.view,
         depthLoadOp: clearDepth !== null ? 'clear' : 'load',
         depthStoreOp: 'store',
         depthClearValue: dClear,
@@ -1113,18 +1137,27 @@ export class WebGPUVk {
   blitImage(srcId, dstId, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, filter = 1) {
     const src = this.#images.get(srcId), dst = this.#images.get(dstId);
     if (!src || !dst) return -22;
+    const filt = filter & 0xFF;
+    const srcMip = Math.min((filter >>> 8) & 0xFF, Math.max(0, (src.mipLevelCount || 1) - 1));
+    const dstMip = Math.min((filter >>> 16) & 0xFF, Math.max(0, (dst.mipLevelCount || 1) - 1));
+    const sw = Math.max(1, src.width >>> srcMip), sh = Math.max(1, src.height >>> srcMip);
+    const dw = Math.max(1, dst.width >>> dstMip), dh = Math.max(1, dst.height >>> dstMip);
     this.endRenderPass();
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
     // Fast path: 1:1 non-flipped same-format copy
     if (src.sampleCount === 1 && dst.sampleCount === 1 && src.format === dst.format &&
         sx0 === 0 && sy0 === 0 && dx0 === 0 && dy0 === 0 &&
-        sx1 === src.width && sy1 === src.height && dx1 === dst.width && dy1 === dst.height &&
+        sx1 === sw && sy1 === sh && dx1 === dw && dy1 === dh &&
         sx1 === dx1 && sy1 === dy1 && typeof this.#activeEnc.copyTextureToTexture === 'function') {
-      this.#activeEnc.copyTextureToTexture({texture: src.texture}, {texture: dst.texture}, [src.width, src.height]);
+      this.#activeEnc.copyTextureToTexture(
+        {texture: src.texture, mipLevel: srcMip},
+        {texture: dst.texture, mipLevel: dstMip},
+        [sw, sh],
+      );
       this.#lastRenderedImgId = dstId;
       return 0;
     }
-    if (src.sampleCount > 1) return this.resolveImage(srcId, dstId, dst.width, dst.height);
+    if (src.sampleCount > 1) return this.resolveImage(srcId, dstId, dw, dh);
     if (!this.#blitSamplers) {
       this.#blitSamplers = {
         nearest: this.#device.createSampler({magFilter: 'nearest', minFilter: 'nearest'}),
@@ -1134,24 +1167,26 @@ export class WebGPUVk {
     if (!this.#blitUbo) {
       this.#blitUbo = this.#device.createBuffer({size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
     }
-    const u0 = sx0 / src.width, v0 = sy0 / src.height, u1 = sx1 / src.width, v1 = sy1 / src.height;
+    const u0 = sx0 / sw, v0 = sy0 / sh, u1 = sx1 / sw, v1 = sy1 / sh;
     const flipX = dx1 < dx0, flipY = dy1 < dy0;
     const uvRect = new Float32Array([flipX ? u1 : u0, flipY ? v1 : v0, flipX ? u0 : u1, flipY ? v0 : v1]);
     this.#device.queue.writeBuffer(this.#blitUbo, 0, uvRect);
     const pipe = this.#getBlitPipeline(dst.format);
+    const srcView = src.mipLevelCount > 1 ? this.#getMipView(src, srcMip) : src.view;
+    const dstView = dst.mipLevelCount > 1 ? this.#getMipView(dst, dstMip) : dst.view;
     const bg = this.#device.createBindGroup({
       layout: pipe.getBindGroupLayout(0),
       entries: [
         {binding: 0, resource: {buffer: this.#blitUbo}},
-        {binding: 1, resource: src.view},
-        {binding: 2, resource: filter === 0 ? this.#blitSamplers.nearest : this.#blitSamplers.linear},
+        {binding: 1, resource: srcView},
+        {binding: 2, resource: filt === 0 ? this.#blitSamplers.nearest : this.#blitSamplers.linear},
       ],
     });
     const pass = this.#activeEnc.beginRenderPass({
-      colorAttachments: [{view: dst.view, loadOp: 'load', storeOp: 'store'}],
+      colorAttachments: [{view: dstView, loadOp: 'load', storeOp: 'store'}],
     });
     const vx = Math.max(0, Math.min(dx0, dx1)), vy = Math.max(0, Math.min(dy0, dy1));
-    const vw = Math.min(dst.width - vx, Math.abs(dx1 - dx0)), vh = Math.min(dst.height - vy, Math.abs(dy1 - dy0));
+    const vw = Math.min(dw - vx, Math.abs(dx1 - dx0)), vh = Math.min(dh - vy, Math.abs(dy1 - dy0));
     if (vw > 0 && vh > 0 && typeof pass.setViewport === 'function') pass.setViewport(vx, vy, vw, vh, 0, 1);
     pass.setPipeline(pipe);
     pass.setBindGroup(0, bg);
