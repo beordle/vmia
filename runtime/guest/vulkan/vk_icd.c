@@ -340,6 +340,7 @@ typedef struct {
     uint32_t bound_nvbuf;
     uint32_t bound_ibuf;
     uint32_t bound_itype;
+    uint64_t bound_ioff;
     unsigned char push[256];
     uint32_t push_len;
     VmiaRecordedOp *ops;
@@ -1753,6 +1754,23 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                 }
                 if (dwrite) desc.flags |= 4u;
             }
+            // Parse pColorBlendState (32-bit offset 48, 64-bit offset 88)
+            size_t off_cb = sizeof(void *) == 4 ? 48 : 88;
+            const unsigned char *cb_st = NULL;
+            vk_memcpy(&cb_st, ci + off_cb, sizeof(cb_st));
+            if (cb_st) {
+                uint32_t acnt = 0;
+                const unsigned char *atts = NULL;
+                size_t off_ac = sizeof(void *) == 4 ? 20 : 28;
+                size_t off_pa = sizeof(void *) == 4 ? 24 : 32;
+                vk_memcpy(&acnt, cb_st + off_ac, 4);
+                vk_memcpy(&atts, cb_st + off_pa, sizeof(atts));
+                if (acnt >= 1 && atts) {
+                    uint32_t blend_en = 0;
+                    vk_memcpy(&blend_en, atts + 0, 4); // VkPipelineColorBlendAttachmentState.blendEnable
+                    if (blend_en) desc.flags |= 1u;
+                }
+            }
         }
         unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_GRAPHICS_PIPELINE, sizeof(desc));
         if (p) {
@@ -1850,11 +1868,11 @@ static void vkCmdBindVertexBuffers_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t
 }
 
 static void vkCmdBindIndexBuffer_impl(VmiaCmdBuf *cb, VkHandle64 buf_h, VkDeviceSize off, uint32_t type) {
-    (void)off;
     if (!cb) return;
     VmiaBuffer *b = h64_to_ptr(buf_h);
     cb->bound_ibuf = b ? b->id : 0;
     cb->bound_itype = type;
+    cb->bound_ioff = (uint64_t)off;
 }
 
 static void vkCmdSetViewport_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, const void *vp) { (void)cb; (void)first; (void)cnt; (void)vp; }
@@ -1885,7 +1903,10 @@ static void vkCmdDrawIndexed_impl(VmiaCmdBuf *cb, uint32_t ic, uint32_t inst, ui
     if (!op) return;
     op->kind = 6;
     op->pipe_id = cb->bound_pipe->id;
-    op->vcnt = ic; op->icnt = inst ? inst : 1; op->first_v = fi; op->voff = vo; op->first_i = finst;
+    op->vcnt = ic; op->icnt = inst ? inst : 1;
+    uint64_t elem_sz = (cb->bound_itype == 0u) ? 2u : 4u;
+    op->first_v = fi + (uint32_t)(cb->bound_ioff / elem_sz);
+    op->voff = vo; op->first_i = finst;
     op->ibuf_id = cb->bound_ibuf; op->idx_type = cb->bound_itype;
     op->nvbuf = cb->bound_nvbuf;
     if (op->nvbuf) vk_memcpy(op->vbufs, cb->bound_vbufs, op->nvbuf * 8u);

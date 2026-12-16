@@ -472,7 +472,7 @@ export class WebGPUVk {
   }
 
   createBuffer(id, size) {
-    const aligned = Math.max(4, (Number(size) + 3) & ~3);
+    const aligned = Math.max(16, (Number(size) + 15) & ~15);
     const gpu = this.#device.createBuffer({
       size: aligned,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.VERTEX |
@@ -762,7 +762,8 @@ export class WebGPUVk {
           const off = Number(b.offset || 0);
           const avail = Math.max(0, buf.size - off);
           const req = Number(b.range || 0);
-          const sz = (req > 0 && req < avail) ? req : avail;
+          const alignedReq = req > 0 ? Math.min(avail, (req + 15) & ~15) : avail;
+          const sz = (alignedReq > 0 && alignedReq < avail) ? alignedReq : avail;
           if (sz > 0) addEntry(g, slot, {buffer: buf.gpu, offset: off, size: sz});
         }
       } else if (b.imgId) {

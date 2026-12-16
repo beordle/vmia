@@ -1176,6 +1176,44 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     for (th, new_ty) in patched_types {
         module.types.replace(th, new_ty);
     }
+    // WebGPU WGSL has no @builtin(base_instance) or @builtin(base_vertex); Mesa Zink emits
+    // (InstanceIndex - BaseInstance) for GLSL gl_InstanceID and (VertexIndex - BaseVertex) for
+    // gl_VertexID. Lower BaseInstance / BaseVertex entry-point arguments to constant 0.
+    for ep in module.entry_points.iter_mut() {
+        let mut removed: Vec<(u32, naga::Literal)> = Vec::new();
+        for (idx, arg) in ep.function.arguments.iter().enumerate() {
+            if matches!(
+                arg.binding,
+                Some(naga::Binding::BuiltIn(naga::BuiltIn::BaseInstance | naga::BuiltIn::BaseVertex))
+            ) {
+                let lit = match module.types[arg.ty].inner {
+                    TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Sint => naga::Literal::I32(0),
+                    _ => naga::Literal::U32(0),
+                };
+                removed.push((idx as u32, lit));
+            }
+        }
+        if !removed.is_empty() {
+            for (_, expr) in ep.function.expressions.iter_mut() {
+                if let naga::Expression::FunctionArgument(arg_idx) = *expr {
+                    if let Some(&(_, lit)) = removed.iter().find(|&&(r, _)| r == arg_idx) {
+                        *expr = naga::Expression::Literal(lit);
+                    } else {
+                        let shift = removed.iter().filter(|&&(r, _)| r < arg_idx).count() as u32;
+                        if shift > 0 {
+                            *expr = naga::Expression::FunctionArgument(arg_idx - shift);
+                        }
+                    }
+                }
+            }
+            let mut cur = 0u32;
+            ep.function.arguments.retain(|_| {
+                let keep = !removed.iter().any(|&(r, _)| r == cur);
+                cur += 1;
+                keep
+            });
+        }
+    }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = match validator.validate(&module) {
         Ok(i) => i,
