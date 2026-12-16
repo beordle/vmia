@@ -220,6 +220,9 @@ vk.setScissor(-10, -5, 500, 500);          // Clamped to (0, 0, 128, 128)
 vk.setStencilRef(7);
 const uboBind = [{binding: 0, bufId: 50, offset: 0, range: 64}];
 assert.equal(vk.draw(21, 6, 1, 0, 0, [], uboBind), 0);
+// Creating and destroying a transient unbound staging buffer must NOT evict cached BindGroups!
+assert.equal(vk.createBuffer(99, 64), 0);
+vk.destroyBuffer(99);
 assert.equal(vk.draw(21, 6, 1, 0, 0, [], uboBind), 0); // Must hit BindGroup cache!
 vk.endRenderPass();
 assert.equal(vk.copyBuffer(50, 51, 0, 0, 64), 0);     // Batched into same CommandEncoder!
