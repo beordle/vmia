@@ -214,49 +214,10 @@ static void *gpu_server_thread(void *arg) {
     for (;;) {
         GpuIpcReq req;
         int in_fd = -1;
-        size_t pre_got = 0;
-        if (scratch_payload && scratch_cap > 0) {
-            struct iovec iov[2] = {
-                {.iov_base = &req, .iov_len = sizeof(req)},
-                {.iov_base = scratch_payload, .iov_len = scratch_cap},
-            };
-            union {
-                char buf[CMSG_SPACE(sizeof(int))];
-                struct cmsghdr align;
-            } cbuf;
-            struct msghdr msg = {0};
-            msg.msg_iov = iov;
-            msg.msg_iovlen = 2;
-            msg.msg_control = cbuf.buf;
-            msg.msg_controllen = sizeof(cbuf.buf);
-            ssize_t n;
-            do {
-                n = recvmsg(sock, &msg, 0);
-            } while (n < 0 && errno == EINTR);
-            if (n <= 0) break;
-            if (msg.msg_controllen > 0) {
-                for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-                    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
-                        c->cmsg_len >= CMSG_LEN(sizeof(int))) {
-                        int fd = -1;
-                        memcpy(&fd, CMSG_DATA(c), sizeof(int));
-                        in_fd = fd;
-                    }
-                }
-            }
-            if ((size_t)n < sizeof(req)) {
-                if (recv_all_fd(sock, (uint8_t *)&req + n, sizeof(req) - (size_t)n,
-                                in_fd < 0 ? &in_fd : NULL) != 0) {
-                    if (in_fd >= 0) close(in_fd);
-                    break;
-                }
-            } else {
-                pre_got = (size_t)n - sizeof(req);
-            }
-        } else {
-            if (recv_all_fd(sock, &req, sizeof(req), &in_fd) != 0) break;
-        }
-        if (req.magic != GPU_IPC_MAGIC || req.payload_len > GPU_IPC_MAX_PAYLOAD || pre_got > req.payload_len) {
+        // Read exact request framing so pipelined GPU_IPC_FLAG_NOREPLY messages never coalesce
+        // across request boundaries or misattribute SCM_RIGHTS descriptors.
+        if (recv_all_fd(sock, &req, sizeof(req), &in_fd) != 0) break;
+        if (req.magic != GPU_IPC_MAGIC || req.payload_len > GPU_IPC_MAX_PAYLOAD) {
             if (in_fd >= 0) close(in_fd);
             break;
         }
@@ -281,11 +242,9 @@ static void *gpu_server_thread(void *arg) {
                     if (in_fd >= 0) close(in_fd);
                     break;
                 }
-                if (pre_got > 0) memcpy(payload, scratch_payload, pre_got);
                 payload_owned = 1;
             }
-            if (pre_got < req.payload_len &&
-                recv_all_fd(sock, payload + pre_got, req.payload_len - pre_got, NULL) != 0) {
+            if (recv_all_fd(sock, payload, req.payload_len, NULL) != 0) {
                 if (payload_owned) free(payload);
                 if (in_fd >= 0) close(in_fd);
                 break;
@@ -737,6 +696,11 @@ static void *gpu_server_thread(void *arg) {
         if (in_fd >= 0) close(in_fd);
         if (payload_owned) free(payload);
 
+        if (req.flags & GPU_IPC_FLAG_NOREPLY) {
+            if (out_fd >= 0) close(out_fd);
+            free(dyn_out);
+            continue;
+        }
         int send_err = send_all_fd2(sock, &resp, sizeof(resp),
                                     out_len > 0 ? (dyn_out ? dyn_out : out_buf) : NULL, out_len, out_fd);
         if (out_fd >= 0) close(out_fd);
@@ -762,6 +726,9 @@ int darwin_gpu_server_start(int sock_fd) {
     fcntl(sock_fd, F_SETFD, FD_CLOEXEC);
     int one = 1;
     setsockopt(sock_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    int sockbuf = 1024 * 1024;
+    (void)setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof(sockbuf));
+    (void)setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof(sockbuf));
     pthread_t th;
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return -1;

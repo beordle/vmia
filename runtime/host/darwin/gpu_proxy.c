@@ -176,6 +176,9 @@ static void *proxy_context_create(void) {
     pctx->sock = darwin_instance_gpu_connect();
     if (pctx->sock >= 0) {
         int one = 1;
+        int sockbuf = 1024 * 1024;
+        (void)setsockopt(pctx->sock, SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof(sockbuf));
+        (void)setsockopt(pctx->sock, SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof(sockbuf));
         // A successful broker reply only means the server thread started.
         // Complete the device query before IOServiceOpen publishes a client.
         GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_GET_CAPS};
@@ -690,8 +693,14 @@ static void proxy_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
         return;
     }
     uint32_t sh = (uint32_t)(uintptr_t)backend_obj;
+    GpuIpcReq req = {
+        .magic = GPU_IPC_MAGIC,
+        .op = GPU_IPC_DESTROY_OBJECT,
+        .flags = GPU_IPC_FLAG_NOREPLY,
+        .arg0 = sh,
+    };
+    pthread_mutex_lock(&pctx->lock);
     if (kind == VMIA_GPU_OBJ_BUFFER) {
-        pthread_mutex_lock(&pctx->lock);
         for (size_t i = 0; i < PROXY_MAX_SHADOW_BUFS; ++i) {
             if (pctx->shadow_bufs[i].srv_handle == sh) {
                 pctx->shadow_bufs[i] = (ProxyShadowBuf){0};
@@ -699,15 +708,9 @@ static void proxy_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
                 break;
             }
         }
-        pthread_mutex_unlock(&pctx->lock);
     }
-    GpuIpcReq req = {
-        .magic = GPU_IPC_MAGIC,
-        .op = GPU_IPC_DESTROY_OBJECT,
-        .arg0 = sh,
-    };
-    GpuIpcResp resp = {0};
-    proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL);
+    (void)send_all_fd2(pctx->sock, &req, sizeof(req), NULL, 0, -1);
+    pthread_mutex_unlock(&pctx->lock);
 }
 
 static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, size_t len) {
@@ -986,10 +989,12 @@ static void sync_shadow_bufs(GpuProxyCtx *pctx) {
             .magic = GPU_IPC_MAGIC,
             .op = GPU_IPC_WRITE_BUFFER,
             .payload_len = (uint32_t)sb.length,
+            .flags = GPU_IPC_FLAG_NOREPLY,
             .arg0 = sb.srv_handle,
         };
-        GpuIpcResp wresp = {0};
-        proxy_rpc(pctx, &wreq, tmp, -1, &wresp, NULL, 0, NULL);
+        pthread_mutex_lock(&pctx->lock);
+        (void)send_all_fd2(pctx->sock, &wreq, sizeof(wreq), tmp, sb.length, -1);
+        pthread_mutex_unlock(&pctx->lock);
         free(tmp);
     }
 }
@@ -1102,26 +1107,14 @@ static int proxy_texture_upload(void *vctx, void *tex_obj, const VmiaGpuTexUploa
         .magic = GPU_IPC_MAGIC,
         .op = GPU_IPC_UPLOAD_TEXTURE,
         .payload_len = (uint32_t)total,
+        .flags = GPU_IPC_FLAG_NOREPLY,
     };
-    GpuIpcResp resp = {0};
     const void *bufs[3] = {&req, &td, pixels};
     size_t lens[3] = {sizeof(req), sizeof(td), (size_t)desc->pixels_size};
     pthread_mutex_lock(&pctx->lock);
     int err = send_all_iov(pctx->sock, bufs, lens, 3, -1);
-    if (!err) err = recv_all_fd(pctx->sock, &resp, sizeof(resp), NULL);
-    if (!err && resp.magic != GPU_IPC_MAGIC) err = -1;
-    if (!err && resp.payload_len > 0) {
-        uint8_t sink[4096];
-        size_t rem = resp.payload_len;
-        while (rem > 0) {
-            size_t chunk = rem < sizeof(sink) ? rem : sizeof(sink);
-            if (recv_all_fd(pctx->sock, sink, chunk, NULL) != 0) break;
-            rem -= chunk;
-        }
-        err = -1;
-    }
     pthread_mutex_unlock(&pctx->lock);
-    return err ? -1 : resp.status;
+    return err ? -1 : 0;
 }
 
 static int proxy_texture_read(void *vctx, void *tex_obj, const VmiaGpuTexUploadDesc *desc, void *out_pixels) {

@@ -8,6 +8,8 @@
 enum {
     GPU_IPC_MAGIC = 0x47505531u, // "GPU1"
     GPU_IPC_MAX_PAYLOAD = 256u * 1024u * 1024u,
+    // Fire-and-forget request: server executes in FIFO stream order and omits GpuIpcResp.
+    GPU_IPC_FLAG_NOREPLY = 1u << 0,
 };
 
 enum GpuIpcOp {
