@@ -496,12 +496,15 @@ static void *gpu_server_thread(void *arg) {
             break;
         }
         case GPU_IPC_SUBMIT: {
-            uint64_t fence = gctx.next_fence++;
+            uint64_t fence = req.arg0 ? req.arg0 : gctx.next_fence++;
+            if (fence >= gctx.next_fence) gctx.next_fence = fence + 1;
             if (be && be->submit && bctx) {
                 resp.status = be->submit(bctx, &gctx, payload, req.payload_len, &fence);
+                if (resp.status != 0) darwin_host_metal_signal_fence(bctx, fence);
                 resp.res0 = fence;
                 resp.res1 = (resp.status == 0 && darwin_host_metal_is_idle(bctx)) ? 1 : 0;
             } else {
+                darwin_host_metal_signal_fence(bctx, fence);
                 resp.status = 0;
                 resp.res0 = fence;
                 resp.res1 = 1;

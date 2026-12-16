@@ -220,6 +220,11 @@ void darwin_host_metal_set_fence_shm(void *vctx, void *shm_ptr, size_t shm_size,
     ctx->fence_state = fs;
 }
 
+void darwin_host_metal_signal_fence(void *vctx, uint64_t fence) {
+    HostMetalContext *ctx = (HostMetalContext *)vctx;
+    if (ctx && ctx->fence_state && fence) metal_fence_signal(ctx->fence_state, fence);
+}
+
 static void metal_context_destroy(void *vctx) {
     if (!vctx) return;
     @autoreleasepool {
