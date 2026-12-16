@@ -936,7 +936,9 @@ static const char *darwin_volume_root(KernelFiles *files, const KernelMount *mou
                                       uint64_t dev, char storage[DARWIN_PATH_MAX]) {
     if (!mount) return "/";
     if (!strcmp(mount->prefix, "/") && darwin_is_data_volume_path(path)) return "/System/Volumes/Data";
-    if (!path || path[0] != '/' || !path[1] || !darwin_may_be_nested(mount, dev)) return mount->prefix;
+    // Without the process's file table (a descriptor that names only its owner mount) there is no
+    // tree to walk: the mount point is the answer.
+    if (!files || !path || path[0] != '/' || !path[1] || !darwin_may_be_nested(mount, dev)) return mount->prefix;
     size_t length = strnlen(path, DARWIN_PATH_MAX);
     if (length == DARWIN_PATH_MAX) return mount->prefix;
     memcpy(storage, path, length + 1);
