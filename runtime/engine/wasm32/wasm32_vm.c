@@ -334,29 +334,33 @@ static WasmInstance *vm_instantiate(Wasm32Vm *vm, WasmModule *mod, uint32_t hand
     inst->ref_count = 1;
     inst->dynamic_async_base = dynamic_async_base;
 
+    size_t total_globals = (size_t)mod->num_imp_globals + (size_t)mod->nglobals;
+    size_t total_tags = (size_t)mod->num_imp_tags + (size_t)mod->ntags;
     inst->func_imports = (WasmFuncRef *)calloc(mod->num_imp_funcs ? mod->num_imp_funcs : 1, sizeof(WasmFuncRef));
-    inst->global_ptrs = (WasmGlobalSlot **)calloc(
-        (mod->num_imp_globals + mod->nglobals) ? (mod->num_imp_globals + mod->nglobals) : 1,
-        sizeof(WasmGlobalSlot *));
+    inst->global_ptrs = (WasmGlobalSlot **)calloc(total_globals ? total_globals : 1, sizeof(WasmGlobalSlot *));
     inst->own_globals = (WasmGlobalSlot *)calloc(mod->nglobals ? mod->nglobals : 1, sizeof(WasmGlobalSlot));
-    inst->tag_ids = (uint32_t *)calloc(
-        (mod->num_imp_tags + mod->ntags) ? (mod->num_imp_tags + mod->ntags) : 1, sizeof(uint32_t));
+    inst->tag_ids = (uint32_t *)calloc(total_tags ? total_tags : 1, sizeof(uint32_t));
     if (!inst->func_imports || !inst->global_ptrs || !inst->own_globals || !inst->tag_ids) {
+        free(inst->func_imports);
+        free(inst->global_ptrs);
+        free(inst->own_globals);
+        free(inst->tag_ids);
+        free(inst->name);
+        free(inst->path);
+        free(inst);
         if (err && err_cap) snprintf(err, err_cap, "oom instantiating wasm module");
         return NULL;
     }
 
-    // Permanent immutable mem_base / table_base globals stored in own local_got_mem slots if needed
-    WasmGlobalSlot *mem_base_slot = (WasmGlobalSlot *)calloc(1, sizeof(WasmGlobalSlot));
-    WasmGlobalSlot *tbl_base_slot = (WasmGlobalSlot *)calloc(1, sizeof(WasmGlobalSlot));
-    mem_base_slot->valtype = WASM_VAL_I32; mem_base_slot->val.u32 = mem_base;
-    tbl_base_slot->valtype = WASM_VAL_I32; tbl_base_slot->val.u32 = table_base;
+    inst->mem_base_slot.valtype = WASM_VAL_I32; inst->mem_base_slot.val.u32 = mem_base;
+    inst->tbl_base_slot.valtype = WASM_VAL_I32; inst->tbl_base_slot.val.u32 = table_base;
 
     // Track own local GOTs for RTLD_LOCAL
     uint32_t fi = 0, gi = 0, ti = 0;
     for (uint32_t i = 0; i < mod->nimports; ++i) {
         const WasmImport *imp = &mod->imports[i];
         if (imp->kind == 0) { // func
+            if (fi >= mod->num_imp_funcs) continue;
             WasmFuncRef *slot = &inst->func_imports[fi++];
             if (strcmp(imp->module, "vmia") == 0 && strcmp(imp->name, "syscall") == 0) {
                 slot->is_host = 1;
@@ -375,12 +379,13 @@ static WasmInstance *vm_instantiate(Wasm32Vm *vm, WasmModule *mod, uint32_t hand
                 }
             }
         } else if (imp->kind == 3) { // global
+            if ((size_t)gi >= total_globals) continue;
             WasmGlobalSlot **gp = &inst->global_ptrs[gi++];
             if (strcmp(imp->module, "vmia") == 0 && strcmp(imp->name, "__async_base") == 0) {
                 *gp = &vm->async_global;
             } else if (strcmp(imp->module, "env") == 0) {
-                if (strcmp(imp->name, "__memory_base") == 0) *gp = mem_base_slot;
-                else if (strcmp(imp->name, "__table_base") == 0) *gp = tbl_base_slot;
+                if (strcmp(imp->name, "__memory_base") == 0) *gp = &inst->mem_base_slot;
+                else if (strcmp(imp->name, "__table_base") == 0) *gp = &inst->tbl_base_slot;
                 else if (strcmp(imp->name, "__stack_pointer") == 0) {
                     WasmGlobalSlot *main_sp = inst_find_global_export(vm->main_inst, "__stack_pointer");
                     *gp = main_sp ? main_sp : &vm->stack_pointer;
@@ -392,6 +397,7 @@ static WasmInstance *vm_instantiate(Wasm32Vm *vm, WasmModule *mod, uint32_t hand
                 *gp = vm_get_got_func(vm, imp->name);
             }
         } else if (imp->kind == 4) { // tag
+            if ((size_t)ti >= total_tags) continue;
             if (strcmp(imp->name, "__cpp_exception") == 0) inst->tag_ids[ti++] = 1;
             else if (strcmp(imp->name, "__c_longjmp") == 0) inst->tag_ids[ti++] = 2;
             else inst->tag_ids[ti++] = vm->next_tag_id++;
@@ -407,7 +413,8 @@ static WasmInstance *vm_instantiate(Wasm32Vm *vm, WasmModule *mod, uint32_t hand
                 else if (strcmp(mod->exports[e].name, "__c_longjmp") == 0) id = 2;
             }
         }
-        inst->tag_ids[mod->num_imp_tags + i] = id;
+        size_t tidx = (size_t)mod->num_imp_tags + (size_t)i;
+        if (tidx < total_tags) inst->tag_ids[tidx] = id;
     }
 
     // Defined globals
@@ -415,7 +422,8 @@ static WasmInstance *vm_instantiate(Wasm32Vm *vm, WasmModule *mod, uint32_t hand
         inst->own_globals[i].valtype = mod->globals[i].valtype;
         inst->own_globals[i].mutability = mod->globals[i].mutability;
         inst->own_globals[i].val = eval_const_expr(inst, mod->globals[i].init_expr, mod->globals[i].init_len);
-        inst->global_ptrs[mod->num_imp_globals + i] = &inst->own_globals[i];
+        size_t gidx = (size_t)mod->num_imp_globals + (size_t)i;
+        if (gidx < total_globals) inst->global_ptrs[gidx] = &inst->own_globals[i];
     }
 
     // Grow memory if module declares or imports initial pages

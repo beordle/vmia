@@ -1368,12 +1368,13 @@ static int exec_elsewhere(void *context, KernelTask *task, KernelProgram *progra
 // KernelExecHost.replace: the engine forgets the old program's code, the address space its
 // mappings, and the new program is installed in it.
 static int exec_prepare(void *context, KernelFiles *files, KernelProgram *program) {
-    (void)context;
+    KernelProcess *proc = (KernelProcess *)context;
     if (wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
-        program->machine = GUEST_AARCH64;
+        program->machine = proc ? proc->machine : LINUX_GUEST_MACHINE;
         return 0;
     }
-    return kernel_program_prepare(files, LINUX_GUEST_MACHINE, program);
+    GuestMachine target = proc ? (proc->dual_isa ? GUEST_ANY : proc->machine) : LINUX_GUEST_MACHINE;
+    return kernel_program_prepare(files, target, program);
 }
 
 static int exec_replace(void *context, KernelTask *task, KernelProgram *program) {
@@ -1419,7 +1420,7 @@ static const KernelExecHost exec_host = {.prepare = exec_prepare, .start_elsewhe
 static int64_t exec_program(KernelTask *task, const uint64_t args[6]) {
     int gate_err = posix_snapshot_freeze_gate(task);
     if (gate_err) return gate_err;
-    return kernel_execve(task, task->process->files, task->process->memory, args, &exec_host, NULL);
+    return kernel_execve(task, task->process->files, task->process->memory, args, &exec_host, task->process);
 }
 
 // Ports the host may reach the guest's sockets at (-p):

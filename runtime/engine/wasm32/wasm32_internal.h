@@ -192,6 +192,8 @@ struct WasmInstance {
     WasmFuncRef *func_imports;     // [mod->num_imp_funcs]
     WasmGlobalSlot **global_ptrs;  // [mod->num_imp_globals + mod->nglobals]
     WasmGlobalSlot *own_globals;   // [mod->nglobals]
+    WasmGlobalSlot mem_base_slot;
+    WasmGlobalSlot tbl_base_slot;
     uint32_t *tag_ids;             // [mod->num_imp_tags + mod->ntags]
     uint32_t mem_base;
     uint32_t mem_size;

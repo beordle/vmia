@@ -1377,7 +1377,7 @@ export class Vmia {
       dv.setBigInt64(entry.asyncBase + 8, ret, true); // resume_ret
       return 0n;
     }
-    if (action === 4 && entry.instrumented && !entry.inInit && !entry.sigDepth && !entry.parked && !entry.pendingFork) {
+    if (action === 4 && entry.instrumented && !entry.isSharedMem && !entry.inInit && !entry.sigDepth && !entry.parked && !entry.pendingFork) {
       // The slice is over (sched_yield, or its time): unwind to the scheduler, and return `ret`
       // when it runs again. A guest that cannot unwind runs on, as it would have.
       entry.yielded = true;

@@ -145,7 +145,7 @@ static void guest_on_snapshot_cb(void *ctx, const uint8_t *snap_bytes, size_t sn
     FILE *f = fopen(g->snap_out_path, "wb");
     if (f) {
         (void)fwrite(snap_bytes, 1, snap_size, f);
-        fclose(f);
+        (void)fclose(f);
         return;
     }
     // Inside macOS App Sandbox, direct host fopen() is blocked; write via guest VFS instead!

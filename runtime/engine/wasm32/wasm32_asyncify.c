@@ -358,22 +358,26 @@ static int rewrite_func_body(const uint8_t *buf, size_t bstart, size_t bend,
         orig_runs[i].type = buf[p++];
         n_decl += orig_runs[i].count;
     }
-    uint32_t n_orig_locals = ft->nparams + n_decl;
+    size_t n_orig_locals = (size_t)ft->nparams + (size_t)n_decl;
     uint8_t *all_locals = (uint8_t *)calloc(n_orig_locals ? n_orig_locals : 1, 1);
-    for (uint32_t i = 0; i < ft->nparams; ++i) all_locals[i] = ft->params[i];
-    uint32_t li = ft->nparams;
+    if (!all_locals) { free(orig_runs); return 0; }
+    for (uint32_t i = 0; i < ft->nparams && (size_t)i < n_orig_locals; ++i) all_locals[i] = ft->params[i];
+    size_t li = ft->nparams;
     for (uint32_t i = 0; i < nruns; ++i) {
-        for (uint32_t k = 0; k < orig_runs[i].count; ++k) all_locals[li++] = orig_runs[i].type;
+        for (uint32_t k = 0; k < orig_runs[i].count && li < n_orig_locals; ++k) all_locals[li++] = orig_runs[i].type;
     }
 
     // 2. Scan instructions in body (excluding final 0x0b)
     size_t code_end = bend > p ? bend - 1 : p;
     uint32_t icap = 64, nins = 0;
     AInstr *ins = (AInstr *)calloc(icap, sizeof(AInstr));
+    if (!ins) { free(all_locals); free(orig_runs); return 0; }
     while (p < code_end) {
         if (nins >= icap) {
             icap *= 2;
-            ins = (AInstr *)realloc(ins, sizeof(AInstr) * icap);
+            AInstr *next_ins = (AInstr *)realloc(ins, sizeof(AInstr) * icap);
+            if (!next_ins) { free(ins); free(all_locals); free(orig_runs); return 0; }
+            ins = next_ins;
         }
         AInstr *ci = &ins[nins++];
         memset(ci, 0, sizeof(*ci));
@@ -782,7 +786,7 @@ int wasm32_asyncify_instrument(const uint8_t *raw, size_t raw_size, Wasm32Asynci
         if (sc.id == 0) {
             uint32_t nl = wasm_read_uleb32(raw, sc.data_end, &p);
             if (p + nl <= sc.data_end && nl == 8 && memcmp(raw + p, "dylink.0", 8) == 0) has_dylink = 1;
-        } else if (sc.id == 1) {
+        } else if (sc.id == 1 && !types) {
             ntypes = wasm_read_uleb32(raw, sc.data_end, &p);
             types = (AType *)calloc(ntypes ? ntypes : 1, sizeof(AType));
             for (uint32_t i = 0; i < ntypes && p < sc.data_end; ++i) {
@@ -815,7 +819,9 @@ int wasm32_asyncify_instrument(const uint8_t *raw, size_t raw_size, Wasm32Asynci
                     if (ml == 4 && memcmp(mp, "vmia", 4) == 0 && nl == 7 && memcmp(np, "syscall", 7) == 0) {
                         syscall_fidx = (int32_t)num_imp_funcs;
                     }
-                    func_tidxs = (uint32_t *)realloc(func_tidxs, sizeof(uint32_t) * (nfuncs + 1));
+                    uint32_t *nt = (uint32_t *)realloc(func_tidxs, sizeof(uint32_t) * (nfuncs + 1));
+                    if (!nt) break;
+                    func_tidxs = nt;
                     func_tidxs[nfuncs++] = tidx;
                     num_imp_funcs++;
                 } else if (kind == 1) {
@@ -826,7 +832,9 @@ int wasm32_asyncify_instrument(const uint8_t *raw, size_t raw_size, Wasm32Asynci
                     if (fl & 1) (void)wasm_read_uleb32(raw, sc.data_end, &p);
                 } else if (kind == 3) {
                     uint8_t vt = raw[p++]; p++;
-                    global_types = (uint8_t *)realloc(global_types, nglobals + 1);
+                    uint8_t *ng = (uint8_t *)realloc(global_types, nglobals + 1);
+                    if (!ng) break;
+                    global_types = ng;
                     global_types[nglobals++] = vt;
                     num_imp_globals++;
                 } else if (kind == 4) {
@@ -835,15 +843,21 @@ int wasm32_asyncify_instrument(const uint8_t *raw, size_t raw_size, Wasm32Asynci
             }
         } else if (sc.id == 3) {
             uint32_t cnt = wasm_read_uleb32(raw, sc.data_end, &p);
-            func_tidxs = (uint32_t *)realloc(func_tidxs, sizeof(uint32_t) * (nfuncs + cnt));
-            for (uint32_t i = 0; i < cnt; ++i) func_tidxs[nfuncs++] = wasm_read_uleb32(raw, sc.data_end, &p);
+            uint32_t *nt = (uint32_t *)realloc(func_tidxs, sizeof(uint32_t) * (nfuncs + cnt));
+            if (nt) {
+                func_tidxs = nt;
+                for (uint32_t i = 0; i < cnt; ++i) func_tidxs[nfuncs++] = wasm_read_uleb32(raw, sc.data_end, &p);
+            }
         } else if (sc.id == 6) {
             uint32_t cnt = wasm_read_uleb32(raw, sc.data_end, &p);
-            global_types = (uint8_t *)realloc(global_types, nglobals + cnt);
-            for (uint32_t i = 0; i < cnt && p < sc.data_end; ++i) {
-                global_types[nglobals++] = raw[p++]; p++;
-                while (p < sc.data_end && raw[p] != 0x0b) p = wasm32_step_instr(raw, sc.data_end, p);
-                if (p < sc.data_end) p++;
+            uint8_t *ng = (uint8_t *)realloc(global_types, nglobals + cnt);
+            if (ng) {
+                global_types = ng;
+                for (uint32_t i = 0; i < cnt && p < sc.data_end; ++i) {
+                    global_types[nglobals++] = raw[p++]; p++;
+                    while (p < sc.data_end && raw[p] != 0x0b) p = wasm32_step_instr(raw, sc.data_end, p);
+                    if (p < sc.data_end) p++;
+                }
             }
         } else if (sc.id == 10) {
             has_code_sec = 1; code_sec = sc;

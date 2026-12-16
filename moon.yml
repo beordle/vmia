@@ -1616,12 +1616,12 @@ tasks:
   ci-linux-3:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'unit-host-emit', 'check-linux-quick-rest', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node', 'live-wasm32-distro']
+    deps: ['check-quick', 'unit-host-emit', 'check-linux-quick-rest', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm32-distro', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
 
   ci-macos:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'unit-aarch64-ir-diff', 'unit-host-emit', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-compat', 'live-darwin-ir-jit-x86_64', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node', 'live-wasm32-distro', 'live-wasm32-desktop-interop']
+    deps: ['check-quick', 'unit-aarch64-ir-diff', 'unit-host-emit', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-compat', 'live-darwin-ir-jit-x86_64', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm32-distro', 'live-wasm32-desktop-interop', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node']
 
   ci-wine:
     command: 'true'
