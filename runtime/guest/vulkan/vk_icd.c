@@ -3263,15 +3263,18 @@ static const struct vk_wl_interface vk_dmabuf_params_iface = {
     "zwp_linux_buffer_params_v1", 3, 4, vk_dmabuf_params_requests, 2, vk_dmabuf_params_events,
 };
 
+// Matches Khronos vulkan-loader VkIcdSurfaceWayland ABI (vk_icd.h) so both
+// direct libvulkan_vmia.so and Khronos vulkan-loader pass identical surface layouts.
 typedef struct {
+    uint32_t platform; // 1 = VK_ICD_WSI_PLATFORM_WAYLAND
     struct vk_wl_display *display;
     struct vk_wl_proxy *surface;
-    struct vk_wl_proxy *dmabuf;
 } VmiaSurface;
 
 typedef struct {
     VmiaDevice *dev;
     VmiaSurface *surf;
+    struct vk_wl_proxy *dmabuf;
     uint32_t width;
     uint32_t height;
     uint32_t format;
@@ -3281,14 +3284,14 @@ typedef struct {
     struct vk_wl_proxy *wl_bufs[4];
 } VmiaSwapchain;
 
-static struct vk_wl_proxy *vk_wsi_ensure_dmabuf(VmiaSurface *s) {
-    if (!s || !s->display) return NULL;
-    if (s->dmabuf) return s->dmabuf;
+static struct vk_wl_proxy *vk_wsi_ensure_dmabuf(VmiaSwapchain *sc) {
+    if (!sc || !sc->surf || !sc->surf->display) return NULL;
+    if (sc->dmabuf) return sc->dmabuf;
     if (!wl_proxy_marshal_array_flags || !&wl_registry_interface) return NULL;
     union vk_wl_argument reg_args[1];
     reg_args[0].n = 0;
     struct vk_wl_proxy *reg = wl_proxy_marshal_array_flags(
-        (struct vk_wl_proxy *)s->display, 1 /* wl_display.get_registry */,
+        (struct vk_wl_proxy *)sc->surf->display, 1 /* wl_display.get_registry */,
         &wl_registry_interface, 1, 0, reg_args);
     if (!reg) return NULL;
     union vk_wl_argument bind_args[4];
@@ -3296,9 +3299,9 @@ static struct vk_wl_proxy *vk_wsi_ensure_dmabuf(VmiaSurface *s) {
     bind_args[1].s = vk_dmabuf_iface.name;
     bind_args[2].u = 3u;
     bind_args[3].n = 0;
-    s->dmabuf = wl_proxy_marshal_array_flags(reg, 0 /* wl_registry.bind */, &vk_dmabuf_iface, 3, 0, bind_args);
+    sc->dmabuf = wl_proxy_marshal_array_flags(reg, 0 /* wl_registry.bind */, &vk_dmabuf_iface, 3, 0, bind_args);
     if (wl_proxy_destroy) wl_proxy_destroy(reg);
-    return s->dmabuf;
+    return sc->dmabuf;
 }
 
 static int vk_wsi_export_image_dmabuf(VkTransport *t, uint32_t img_id) {
@@ -3330,6 +3333,7 @@ static VkResult vkCreateWaylandSurfaceKHR_impl(VmiaInstance *inst, const void *c
     VmiaSurface *s = vk_alloc(sizeof(VmiaSurface));
     if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     vk_memset(s, 0, sizeof(*s));
+    s->platform = 1u; // VK_ICD_WSI_PLATFORM_WAYLAND
     if (ci_raw) {
         const unsigned char *ci = ci_raw;
         size_t off_dpy = sizeof(void *) == 4 ? 12 : 24;
@@ -3545,7 +3549,7 @@ static VkResult vkQueuePresentKHR_impl(VmiaQueue *q, const void *pi_raw) {
         VmiaSurface *s = sc->surf;
         if (!s || !s->surface || !wl_proxy_marshal_array_flags) continue;
         if (!sc->wl_bufs[idx]) {
-            struct vk_wl_proxy *dmabuf = vk_wsi_ensure_dmabuf(s);
+            struct vk_wl_proxy *dmabuf = vk_wsi_ensure_dmabuf(sc);
             int fd = dmabuf ? vk_wsi_export_image_dmabuf(&q->dev->inst->transport, img->id) : -1;
             if (fd >= 0) {
                 union vk_wl_argument cp_args[1];
