@@ -206,6 +206,7 @@ export class WebGL2Gl {
   }
   #id(object) { return object ? this.#ids.get(object) ?? 0 : 0; }
   #make(kind, object) {
+    if (!object) return 0;
     const name = this.#names[kind].add(object);
     this.#ids.set(object, name);
     return name;
@@ -352,8 +353,8 @@ export class WebGL2Gl {
     if (name === GL.EXTENSIONS) return index >= 0 ? this.#extensions[index] ?? null : this.#extensions.join(' ');
     if (index >= 0) return null;
     switch (name) {
-    case GL.VERSION: return `OpenGL ES 3.0 (${gl.getParameter(gl.VERSION)})`;
-    case GL.SHADING_LANGUAGE_VERSION: return 'OpenGL ES GLSL ES 3.00';
+    case GL.VERSION: return `3.3 (${gl.getParameter(gl.VERSION)})`;
+    case GL.SHADING_LANGUAGE_VERSION: return '3.30 (vmia WebGL2)';
     case GL.VENDOR: return gl.getParameter(gl.VENDOR);
     case GL.RENDERER: return `vmia WebGL2 (${gl.getParameter(gl.RENDERER)})`;
     }
@@ -571,26 +572,40 @@ export class WebGL2Gl {
       glCreateShader: type => this.#make('program', gl.createShader(type)),
       glDeleteProgram: name => { const p = N.program.remove(name); if (p) gl.deleteProgram(p); },
       glDeleteShader: name => { const s = N.program.remove(name); if (s) gl.deleteShader(s); },
-      glAttachShader: (program, shader) => gl.attachShader(object('program', program), object('program', shader)),
+      glAttachShader: (program, shader) => {
+        const p = object('program', program), s = object('program', shader);
+        if (p && s) gl.attachShader(p, s);
+      },
       glShaderSource: (shader, count, strings, lengths) => {
+        const s = object('program', shader);
+        if (!s) return;
         const view = this.#view();
         let source = '';
         for (let i = 0; i < count; ++i) {
           const length = lengths ? view.getInt32(lengths + 4 * i, true) : -1;
           source += this.#string(view.getUint32(strings + 4 * i, true), length);
         }
-        gl.shaderSource(object('program', shader), source);
+        if (/^\s*#version\s+(?:1[12345]0|330|4\d\d)\b/.test(source)) {
+          source = source
+            .replace(/^\s*#version\s+[^\r\n]*/, '#version 300 es\nprecision highp float;\nprecision highp int;')
+            .replace(/\bnoperspective\s+/g, '');
+        }
+        gl.shaderSource(s, source);
       },
-      glCompileShader: shader => gl.compileShader(object('program', shader)),
+      glCompileShader: shader => { const s = object('program', shader); if (s) gl.compileShader(s); },
       glGetShaderiv: (shader, name, at) => {
         const s = object('program', shader);
+        if (!s) { this.#view().setInt32(at, 0, true); return; }
         let value;
         if (name === GL.INFO_LOG_LENGTH) value = (gl.getShaderInfoLog(s) ?? '').length + 1;
         else if (name === GL.SHADER_SOURCE_LENGTH) value = (gl.getShaderSource(s) ?? '').length + 1;
         else value = Number(gl.getShaderParameter(s, name));
         this.#view().setInt32(at, value, true);
       },
-      glGetShaderInfoLog: (shader, capacity, lengthAt, at) => this.#putString(gl.getShaderInfoLog(object('program', shader)) ?? '', capacity, lengthAt, at),
+      glGetShaderInfoLog: (shader, capacity, lengthAt, at) => {
+        const s = object('program', shader);
+        this.#putString(s ? (gl.getShaderInfoLog(s) ?? '') : '', capacity, lengthAt, at);
+      },
       glBindAttribLocation: (program, index, name) => gl.bindAttribLocation(object('program', program), index, this.#string(name)),
       glTransformFeedbackVaryings: (program, count, at, mode) => {
         const view = this.#view();

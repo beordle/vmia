@@ -123,10 +123,16 @@ writeFileSync(join(tmpDir, 'hello.c'), HELLO_C);
 writeFileSync(join(tmpDir, 'fork.c'), FORK_C);
 writeFileSync(join(tmpDir, 'elf_parent.c'), ELF_PARENT_C);
 
-const wasmFlags = ['-target', 'wasm32-freestanding', '-O2', '-nostdlib', '-Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=65536'];
-execFileSync(zigBin, ['cc', ...wasmFlags, join(tmpDir, 'hello.c'), '-o', join(rootDir, 'bin', 'hello.wasm')]);
-execFileSync(zigBin, ['cc', ...wasmFlags, join(tmpDir, 'fork.c'), '-o', join(rootDir, 'bin', 'fork.wasm')]);
-execFileSync(zigBin, ['cc', '-target', 'x86_64-linux-musl', '-O2', '-nostdlib', '-static', '-Wl,-e,_start',
+const hasNoStackFirst = execFileSync(zigBin, ['wasm-ld', '--help'], {encoding: 'utf8'}).includes('--no-stack-first');
+const ldFlags = ['--no-entry', '--export=_start', '--global-base=65536', ...(hasNoStackFirst ? ['--no-stack-first'] : []), '-z', 'stack-size=65536'];
+const compileWasm = (srcPath, outPath, defines = []) => {
+  const obj = `${srcPath}.o`;
+  execFileSync(zigBin, ['cc', '-target', 'wasm32-freestanding', '-O2', ...defines, '-c', srcPath, '-o', obj]);
+  execFileSync(zigBin, ['wasm-ld', ...ldFlags, obj, '-o', outPath]);
+};
+compileWasm(join(tmpDir, 'hello.c'), join(rootDir, 'bin', 'hello.wasm'));
+compileWasm(join(tmpDir, 'fork.c'), join(rootDir, 'bin', 'fork.wasm'));
+execFileSync(zigBin, ['cc', '-target', 'x86_64-linux-musl', '-O2', '-fno-builtin', '-nostdlib', '-static', '-Wl,-e,_start',
   join(tmpDir, 'elf_parent.c'), '-o', join(rootDir, 'bin', 'elf_parent.elf')]);
 
 // Build hello_meta.wasm with vmia.meta Custom Section (flags=0 -> NEEDS_ASYNC=0 fast bypass)
@@ -227,7 +233,7 @@ void _start(void) {
 }
 `;
   writeFileSync(join(tmpDir, 'counter.c'), COUNTER_C);
-  execFileSync(zigBin, ['cc', ...wasmFlags, join(tmpDir, 'counter.c'), '-o', join(rootDir, 'bin', 'counter.wasm')]);
+  compileWasm(join(tmpDir, 'counter.c'), join(rootDir, 'bin', 'counter.wasm'));
   chmodSync(join(rootDir, 'bin', 'counter.wasm'), 0o755);
   execFileSync('python3', [join(repo, 'runtime/tools/pack_rootfs.py'), rootDir, packPath]);
   const packWithCounter = readFileSync(packPath);
@@ -340,7 +346,7 @@ void _start(void) {
   for (const [name, [source, define]] of Object.entries(programs)) {
     const c = join(tmpDir, name.replace('.wasm', '.c'));
     writeFileSync(c, source);
-    execFileSync(zigBin, ['cc', ...wasmFlags, ...(define ? [define] : []), c, '-o', join(rootDir, 'bin', name)]);
+    compileWasm(c, join(rootDir, 'bin', name), define ? [define] : []);
     chmodSync(join(rootDir, 'bin', name), 0o755);
   }
   execFileSync('python3', [join(repo, 'runtime/tools/pack_rootfs.py'), rootDir, packPath]);

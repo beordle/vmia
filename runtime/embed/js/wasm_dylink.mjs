@@ -67,6 +67,21 @@ function alignUp(val, alignPow2) {
 
 const DEFAULT_SEARCH_PATHS = ['/usr/lib/wasm32', '/lib/wasm32', '/lib', '/usr/lib', '/usr/local/lib', '.'];
 
+function normalizeVfsPath(p) {
+  const isAbs = p.startsWith('/');
+  const parts = [];
+  for (const seg of p.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop();
+      else if (!isAbs) parts.push('..');
+    } else {
+      parts.push(seg);
+    }
+  }
+  return (isAbs ? '/' : '') + parts.join('/') || (isAbs ? '/' : '.');
+}
+
 export class WasmDylinkContext {
   constructor({memory, table, stackPointer, asyncGlobal, syscallFn, readFileFn, fpEmulateFn}) {
     this.memory = memory;
@@ -92,6 +107,7 @@ export class WasmDylinkContext {
     this.nextHandle = 2;
     this.mainInstance = null;
     this.mainModule = null;
+    this.mainExports = new Map();
     this.mainMemBase = 0;
     this.mainTableBase = 0;
     this.mainDynamicAsyncBase = false;
@@ -101,6 +117,11 @@ export class WasmDylinkContext {
     this.cppExceptionTag = typeof WebAssembly.Tag === 'function'
       ? new WebAssembly.Tag({parameters: ['i32']})
       : null;
+    this.cLongjmpTag = typeof WebAssembly.Tag === 'function'
+      ? new WebAssembly.Tag({parameters: ['i32']})
+      : null;
+    this.cppExceptionTagUsed = false;
+    this.cLongjmpTagUsed = false;
   }
 
   #getGotMem(name) {
@@ -129,7 +150,9 @@ export class WasmDylinkContext {
   }
 
   #ensureTableSlot(name, sym) {
-    if (sym.tableIdx !== undefined && sym.tableIdx > 0) return sym.tableIdx;
+    if (sym.tableIdx !== undefined && sym.tableIdx >= 16) return sym.tableIdx;
+    // Reserve slots 0..15 so no function pointer ever collides with NULL/SIG_DFL/SIG_IGN/SIG_HOLD.
+    if (this.table.length < 16) this.table.grow(16 - this.table.length);
     const idx = this.table.length;
     this.table.grow(1);
     this.table.set(idx, sym.fn);
@@ -185,8 +208,17 @@ export class WasmDylinkContext {
           const gm = this.gotMem.get(name);
           if (gm) gm.value = addr;
         }
+      } else if (typeof WebAssembly.Tag === 'function' && val instanceof WebAssembly.Tag) {
+        if (isGlobal && name === '__cpp_exception' && !this.cppExceptionTagUsed) {
+          this.cppExceptionTag = val;
+          this.cppExceptionTagUsed = true;
+        } else if (isGlobal && name === '__c_longjmp' && !this.cLongjmpTagUsed) {
+          this.cLongjmpTag = val;
+          this.cLongjmpTagUsed = true;
+        }
       }
     }
+    if (instance === this.mainInstance) this.mainExports = expMap;
     return expMap;
   }
 
@@ -199,12 +231,14 @@ export class WasmDylinkContext {
   }
 
   allocTable(tableSize) {
+    // Reserve table slots 0..15 so real function pointers never collide with SIG_DFL(0)/SIG_IGN(1)/SIG_HOLD(2).
+    if (this.table.length < 16) this.table.grow(16 - this.table.length);
     const base = this.table.length;
     if (tableSize > 0) this.table.grow(tableSize);
     return base;
   }
 
-  buildImports(mod, memBase, tableBase, dynamicAsyncBase) {
+  buildImports(mod, memBase, tableBase, dynamicAsyncBase, isGlobal = true, localGot = null) {
     const vmiaImports = {
       syscall: (nr, a0, a1, a2, a3, a4, a5) =>
         this.syscallFn(nr, a0, a1, a2, a3, a4, a5),
@@ -222,13 +256,34 @@ export class WasmDylinkContext {
     };
     const gotMemImports = {};
     const gotFuncImports = {};
+    const selfExports = (!isGlobal && localGot)
+      ? new Set(WebAssembly.Module.exports(mod).map(e => e.name))
+      : null;
 
     for (const imp of WebAssembly.Module.imports(mod)) {
       if (imp.module === 'vmia') continue;
       if (imp.module === 'GOT.mem') {
-        gotMemImports[imp.name] = this.#getGotMem(imp.name);
+        if (selfExports && selfExports.has(imp.name)) {
+          let g = localGot.mem.get(imp.name);
+          if (!g) {
+            g = new WebAssembly.Global({value: 'i32', mutable: true}, 0);
+            localGot.mem.set(imp.name, g);
+          }
+          gotMemImports[imp.name] = g;
+        } else {
+          gotMemImports[imp.name] = this.#getGotMem(imp.name);
+        }
       } else if (imp.module === 'GOT.func') {
-        gotFuncImports[imp.name] = this.#getGotFunc(imp.name);
+        if (selfExports && selfExports.has(imp.name)) {
+          let g = localGot.func.get(imp.name);
+          if (!g) {
+            g = new WebAssembly.Global({value: 'i32', mutable: true}, 0);
+            localGot.func.set(imp.name, g);
+          }
+          gotFuncImports[imp.name] = g;
+        } else {
+          gotFuncImports[imp.name] = this.#getGotFunc(imp.name);
+        }
       } else if (imp.module === 'env') {
         if (Object.prototype.hasOwnProperty.call(envImports, imp.name)) continue;
         if (imp.kind === 'function') {
@@ -239,10 +294,23 @@ export class WasmDylinkContext {
             envImports[imp.name] = this.#getDeferredFn(imp.name);
           }
         } else if (imp.kind === 'global') {
-          envImports[imp.name] = this.#getGotMem(imp.name);
+          if (selfExports && selfExports.has(imp.name)) {
+            let g = localGot.mem.get(imp.name);
+            if (!g) {
+              g = new WebAssembly.Global({value: 'i32', mutable: true}, 0);
+              localGot.mem.set(imp.name, g);
+            }
+            envImports[imp.name] = g;
+          } else {
+            envImports[imp.name] = this.#getGotMem(imp.name);
+          }
         } else if (imp.kind === 'tag') {
           if (imp.name === '__cpp_exception' && this.cppExceptionTag) {
+            this.cppExceptionTagUsed = true;
             envImports[imp.name] = this.cppExceptionTag;
+          } else if (imp.name === '__c_longjmp' && this.cLongjmpTag) {
+            this.cLongjmpTagUsed = true;
+            envImports[imp.name] = this.cLongjmpTag;
           } else if (typeof WebAssembly.Tag === 'function') {
             envImports[imp.name] = new WebAssembly.Tag({parameters: ['i32']});
           }
@@ -256,6 +324,18 @@ export class WasmDylinkContext {
       'GOT.mem': gotMemImports,
       'GOT.func': gotFuncImports,
     };
+  }
+
+  #patchLocalGot(localGot, expMap) {
+    if (!localGot) return;
+    for (const [name, g] of localGot.mem.entries()) {
+      const sym = expMap.get(name);
+      if (sym && sym.kind === 'memory') g.value = sym.addr;
+    }
+    for (const [name, g] of localGot.func.entries()) {
+      const sym = expMap.get(name);
+      if (sym && sym.kind === 'function') g.value = this.#ensureTableSlot(name, sym);
+    }
   }
 
   #promoteToGlobal(expMap) {
@@ -296,12 +376,13 @@ export class WasmDylinkContext {
 
   resolveLibraryBytes(name) {
     if (name.includes('/')) {
-      const bytes = this.readFileFn(name);
-      if (bytes) return {path: name, bytes};
+      const norm = normalizeVfsPath(name);
+      const bytes = this.readFileFn(norm);
+      if (bytes) return {path: norm, bytes};
       return null;
     }
     for (const dir of this.#getSearchPaths()) {
-      const full = dir === '.' ? name : `${dir}/${name}`;
+      const full = normalizeVfsPath(dir === '.' ? name : `${dir}/${name}`);
       const bytes = this.readFileFn(full);
       if (bytes) return {path: full, bytes};
     }
@@ -334,6 +415,21 @@ export class WasmDylinkContext {
       return {handle: 0, error: `dlopen: cannot open shared object '${name}': No such file`};
     }
 
+    // dlopen() of the already-loaded main executable (e.g. oneTBB pinning itself via dladdr/dlopen):
+    // return handle 1 immediately instead of re-instrumenting the main binary as a shared object.
+    if (this.mainRawBytes && found.bytes.byteLength === this.mainRawBytes.byteLength) {
+      let same = true;
+      const checkLen = Math.min(64, found.bytes.byteLength);
+      for (let i = 0; i < checkLen; i++) {
+        if (found.bytes[i] !== this.mainRawBytes[i]) { same = false; break; }
+      }
+      if (same) return {handle: 1, error: null};
+    }
+    if (found.bytes.byteLength < 8 || found.bytes[0] !== 0x00 || found.bytes[1] !== 0x61 ||
+        found.bytes[2] !== 0x73 || found.bytes[3] !== 0x6d) {
+      return {handle: 0, error: `dlopen: '${name}': not a WebAssembly shared object`};
+    }
+
     // Deduplicate by resolved canonical VFS path (e.g. "libfoo.so" vs "/lib/libfoo.so")
     const existingByPath = this.libsByPath.get(found.path);
     if (existingByPath !== undefined) {
@@ -348,11 +444,12 @@ export class WasmDylinkContext {
     }
 
     let res, mod, dylinkInfo, memBase, tableBase, instance;
+    const localGot = isGlobal ? null : {mem: new Map(), func: new Map()};
     const depHandles = [];
     this.loadingPaths.add(found.path);
     try {
       const fpBytes = this.fpEmulateFn(found.bytes);
-      res = instrumentNativeWasm(fpBytes);
+      res = instrumentNativeWasm(fpBytes, {extended: true});
       mod = new WebAssembly.Module(res.bytes);
       dylinkInfo = parseDylinkSection(mod) || {memSize: 0, memAlign: 0, tableSize: 0, tableAlign: 0, needed: []};
 
@@ -369,7 +466,7 @@ export class WasmDylinkContext {
 
       memBase = this.allocPages(dylinkInfo.memSize, dylinkInfo.memAlign);
       tableBase = this.allocTable(dylinkInfo.tableSize);
-      const imports = this.buildImports(mod, memBase, tableBase, res.dynamicAsyncBase);
+      const imports = this.buildImports(mod, memBase, tableBase, res.dynamicAsyncBase, isGlobal, localGot);
       instance = new WebAssembly.Instance(mod, imports);
     } catch (e) {
       for (const dh of depHandles) this.closeLibrary(dh);
@@ -379,6 +476,7 @@ export class WasmDylinkContext {
     }
 
     const expMap = this.registerExports(instance, memBase, isGlobal);
+    this.#patchLocalGot(localGot, expMap);
     pendingCtors.push(instance);
 
     const handle = this.nextHandle++;
@@ -404,17 +502,24 @@ export class WasmDylinkContext {
     this.libsByPath.set(found.path, handle);
 
     if (isTopLevel && runCtors) {
-      // Pass 1: apply ALL data relocations before ANY constructor runs (handles cyclic .so refs).
-      for (const inst of pendingCtors) {
-        if (typeof inst.exports.__wasm_apply_data_relocs === 'function') {
-          inst.exports.__wasm_apply_data_relocs();
+      try {
+        // Pass 1: apply ALL data relocations before ANY constructor runs (handles cyclic .so refs).
+        for (const inst of pendingCtors) {
+          if (typeof inst.exports.__wasm_apply_data_relocs === 'function') {
+            inst.exports.__wasm_apply_data_relocs();
+          }
         }
-      }
-      // Pass 2: run constructors in dependency-first order.
-      for (const inst of pendingCtors) {
-        if (typeof inst.exports.__wasm_call_ctors === 'function') {
-          inst.exports.__wasm_call_ctors();
+        // Pass 2: run constructors in dependency-first order.
+        for (const inst of pendingCtors) {
+          if (typeof inst.exports.__wasm_call_ctors === 'function') {
+            inst.exports.__wasm_call_ctors();
+          }
         }
+      } catch (e) {
+        const isWasmExc = typeof WebAssembly.Exception === 'function' && e instanceof WebAssembly.Exception;
+        this.closeLibrary(handle, isWasmExc);
+        if (isWasmExc) throw e;
+        return {handle: 0, error: `dlopen: '${name}' init failed: ${e?.message || e}`};
       }
     }
     return {handle, error: null};
@@ -422,12 +527,40 @@ export class WasmDylinkContext {
 
   resolveSymbol(handle, name) {
     let sym = null;
-    if (handle === 0 || handle === 1 || handle === 0xffffffff) { // RTLD_DEFAULT / dlopen(NULL) / RTLD_NEXT
+    if (handle === 0 || handle === 1) { // RTLD_DEFAULT / dlopen(NULL)
       sym = this.symbols.get(name) || null;
+    } else if (handle === 0xffffffff) { // RTLD_NEXT: next global definition strictly after the primary one
+      const first = this.symbols.get(name) || null;
+      let firstInLibs = false;
+      for (const lib of this.libs.values()) {
+        if (lib.isGlobal && lib.exports.get(name) === first) { firstInLibs = true; break; }
+      }
+      let seenFirst = !firstInLibs; // if primary came from main, we are already past it
+      for (const lib of this.libs.values()) {
+        if (!lib.isGlobal) continue;
+        const cand = lib.exports.get(name);
+        if (!cand) continue;
+        if (!seenFirst) { if (cand === first) seenFirst = true; continue; }
+        if (cand !== first) { sym = cand; break; }
+      }
     } else {
-      const lib = this.libs.get(handle);
-      if (!lib) return {addr: 0, error: `dlsym: invalid handle ${handle}`};
-      sym = lib.exports.get(name) || null;
+      const root = this.libs.get(handle);
+      if (!root) return {addr: 0, error: `dlsym: invalid handle ${handle}`};
+      const queue = [root];
+      const visited = new Set([handle]);
+      while (queue.length > 0 && !sym) {
+        const cur = queue.shift();
+        sym = cur.exports.get(name) || null;
+        if (!sym && cur.depHandles) {
+          for (const dh of cur.depHandles) {
+            if (!visited.has(dh)) {
+              visited.add(dh);
+              const dep = this.libs.get(dh);
+              if (dep) queue.push(dep);
+            }
+          }
+        }
+      }
     }
     if (!sym) {
       return {addr: 0, error: `dlsym: undefined symbol '${name}'`};
@@ -439,7 +572,7 @@ export class WasmDylinkContext {
     return {addr: sym.addr >>> 0, error: null};
   }
 
-  closeLibrary(handle) {
+  closeLibrary(handle, preserveTable = false) {
     if (handle === 1) return 0; // dlopen(NULL) main program handle
     const lib = this.libs.get(handle);
     if (!lib) return -1;
@@ -478,9 +611,16 @@ export class WasmDylinkContext {
             if (gf && sym.kind === 'function' && (gf.value >>> 0) === sym.tableIdx) gf.value = 0;
           }
         }
+        if (!preserveTable && sym.kind === 'function' && sym.tableIdx >= 16 && sym.tableIdx < this.table.length) {
+          this.table.set(sym.tableIdx, null);
+        }
+      }
+      if (!preserveTable && lib.tableBase >= 16 && lib.tableSize > 0) {
+        const end = Math.min(lib.tableBase + lib.tableSize, this.table.length);
+        for (let idx = lib.tableBase; idx < end; ++idx) this.table.set(idx, null);
       }
       if (lib.depHandles) {
-        for (const dh of lib.depHandles) this.closeLibrary(dh);
+        for (const dh of lib.depHandles) this.closeLibrary(dh, preserveTable);
       }
     }
     return 0;
@@ -560,15 +700,30 @@ export class WasmDylinkContext {
     child.mainMemBase = this.mainMemBase;
     child.mainTableBase = this.mainTableBase;
     child.mainDynamicAsyncBase = this.mainDynamicAsyncBase;
-    child.registerExports(childMainInst, this.mainMemBase, true);
+    const childMainExports = child.registerExports(childMainInst, this.mainMemBase, true);
+
+    // Map each parent symbol object -> corresponding child symbol object so fork preserves
+    // exact symbol ownership even after RTLD_LOCAL->RTLD_GLOBAL promotion or dlclose fallback.
+    const symMap = new Map();
+    for (const [name, pSym] of this.mainExports.entries()) {
+      const cSym = childMainExports.get(name);
+      if (cSym) symMap.set(pSym, cSym);
+    }
 
     // 2. Re-instantiate every loaded .so in original load order at identical memBase/tableBase
+    const childLocalGots = [];
     for (const [handle, lib] of this.libs.entries()) {
+      const cLocalGot = lib.isGlobal ? null : {mem: new Map(), func: new Map()};
       const imports = child.buildImports(
-        lib.mod, lib.memBase, lib.tableBase, lib.dynamicAsyncBase,
+        lib.mod, lib.memBase, lib.tableBase, lib.dynamicAsyncBase, lib.isGlobal, cLocalGot,
       );
       const inst = new WebAssembly.Instance(lib.mod, imports);
       const expMap = child.registerExports(inst, lib.memBase, lib.isGlobal);
+      if (cLocalGot) childLocalGots.push({localGot: cLocalGot, expMap});
+      for (const [name, pSym] of lib.exports.entries()) {
+        const cSym = expMap.get(name);
+        if (cSym) symMap.set(pSym, cSym);
+      }
       child.libs.set(handle, {
         ...lib,
         instance: inst,
@@ -581,26 +736,33 @@ export class WasmDylinkContext {
       if (child.libs.has(handle)) child.libsByName.set(alias, handle);
     }
 
-    // 3. Mirror dynamically allocated dlsym/GOT table slots for BOTH global AND RTLD_LOCAL libs!
-    const mirrorSym = (name, sym, cSym) => {
-      if (!cSym || sym.kind !== 'function' || cSym.kind !== 'function') return;
-      if (sym.tableIdx === undefined || sym.tableIdx <= 0) return;
-      if (child.table.length <= sym.tableIdx) {
-        child.table.grow(sym.tableIdx - child.table.length + 1);
+    // 3. Mirror exact table slots from parent symbols -> child symbols (global + RTLD_LOCAL),
+    // then reconstruct child.symbols / GOT / deferredCalls directly from parent this.symbols.
+    for (const [pSym, cSym] of symMap.entries()) {
+      if (pSym.kind === 'function' && cSym.kind === 'function' && pSym.tableIdx >= 16) {
+        if (child.table.length <= pSym.tableIdx) {
+          child.table.grow(pSym.tableIdx - child.table.length + 1);
+        }
+        child.table.set(pSym.tableIdx, cSym.fn);
+        cSym.tableIdx = pSym.tableIdx;
       }
-      child.table.set(sym.tableIdx, cSym.fn);
-      cSym.tableIdx = sym.tableIdx;
-      const gf = child.gotFunc.get(name);
-      if (gf) gf.value = sym.tableIdx;
-    };
-    for (const [name, sym] of this.symbols.entries()) {
-      mirrorSym(name, sym, child.symbols.get(name));
     }
-    for (const [handle, lib] of this.libs.entries()) {
-      const cLib = child.libs.get(handle);
-      if (!cLib) continue;
-      for (const [name, sym] of lib.exports.entries()) {
-        mirrorSym(name, sym, cLib.exports.get(name));
+    for (const {localGot, expMap} of childLocalGots) {
+      child.#patchLocalGot(localGot, expMap);
+    }
+    child.symbols.clear();
+    for (const [name, pSym] of this.symbols.entries()) {
+      const cSym = symMap.get(pSym);
+      if (!cSym) continue;
+      child.symbols.set(name, cSym);
+      if (cSym.kind === 'function') {
+        const def = child.deferredCalls.get(name);
+        if (def) def.target = cSym.fn;
+        const gf = child.gotFunc.get(name);
+        if (gf && cSym.tableIdx >= 16) gf.value = cSym.tableIdx;
+      } else if (cSym.kind === 'memory') {
+        const gm = child.gotMem.get(name);
+        if (gm) gm.value = cSym.addr;
       }
     }
 
