@@ -14,7 +14,8 @@ GitHub 的合并队列只给组织拥有的公开仓库（或 Enterprise Cloud �
 账号下，规则集里没有这一项。所以现在是 PR 门禁：
 
 1. 改动在本仓库的一个分支上做；本地至少跑 A 和改到的字母。
-2. 推分支，开进 main 的 pull request，打开 auto-merge（REST：`PUT .../pulls/N/ccr/auto_merge`）。
+2. 推分支，开进 main 的 pull request；auto-merge 由 `auto-merge.yml` 替它打开（2.1 节），也可以
+   手动打开（REST：`PUT .../pulls/N/ccr/auto_merge`）。
 3. `runtime.yml` 在 pull request 与 main 的合并提交（`refs/pull/N/merge`）上跑 `suites`：Linux 全套、
    Go、Windows 真机、跨主机迁移；`merge queue` 等它结束，全绿才绿。`ci.yml` 的 `linux` 在 GitHub
    托管 runner 上汇总各检查字母和 L 的分片（第 6 节）。
@@ -25,6 +26,24 @@ GitHub 的合并队列只给组织拥有的公开仓库（或 Enterprise Cloud �
 和合并队列的差别：检查跑在 pull request 开出时的 main 上。两个 pull request 各自绿、合在一起才坏的
 情况，PR 门禁拦不住，由 main 的 push 运行发现。规则集不要求"分支必须是最新的 main"：那会让每次合入
 后其余 pull request 全部重跑，runner 是共用的。
+
+### 2.1 auto-merge 自动打开
+
+仓库设置只"允许" auto-merge，GitHub 不会替哪个 pull request 打开它。`.github/workflows/auto-merge.yml`
+在 pull request 开出（或重开、从草稿转为就绪）时替它打开，条件是：进 main、分支在本仓库、不是草稿、
+作者有写权限（`OWNER`/`MEMBER`/`COLLABORATOR`）。fork 的 pull request 和草稿不动。打开 auto-merge 只是
+"检查全绿就合"，必需的检查一个不少。
+
+- 用 `pull_request`，不用 `pull_request_target`：公开仓库上 GitHub 默认拒绝 `pull_request_target`，
+  要在 Actions 策略里另行放开（第一次运行就是 startup failure，注解原话如此）。本仓库分支的 pull request
+  在 `pull_request` 下拿得到仓库的 secret；fork 的拿不到，条件本来也不理它。作业不 checkout、不运行
+  pull request 的任何代码，跑在 GitHub 托管的 runner 上，不经过项目 runner 的守门脚本。
+- 用维护者的令牌（secret `AUTO_MERGE_TOKEN`，fine-grained，只给本仓库 Pull requests 与 Contents 的读写），
+  不用 `GITHUB_TOKEN`：由 `GITHUB_TOKEN` 打开的 auto-merge，合入算 Actions 机器人的推送，GitHub 不为它
+  启动任何工作流，main 上的全套、macOS 和官网部署就都不跑了。没有这个 secret 时作业失败并说明原因，
+  不会悄悄退回 `GITHUB_TOKEN`。
+- 没做的：草稿转为就绪之外，事后手动关掉的 auto-merge 不会再被打开（作业只在上面三个事件触发）。
+- 没验证的：secret 已配；改用 `pull_request` 后第一次真正运行，是这一改动合入之后的下一个 pull request。
 
 仓库转到一个组织下以后（名字定了再做），在规则集里加 "Require merge queue"：`merge_group` 的触发、
 `merge queue` 检查和守门脚本都已就绪，不用再改。
@@ -243,11 +262,55 @@ built from nothing (it restores none): a pull request's run, a fork's included, 
 cannot put objects into a cache that main's runs use, and a cache is one build, never an
 accumulation of every commit's. A job that finds no cache builds from nothing, as before.
 
+### 6.7 The Linux suite in three shards, and letters that may not skip
+
+`suites.yml`'s `linux` job ran `vmia:ci-linux` on one runner. Each runner's service has six CPUs
+(`CPUQuota=600%`), and the suite's tasks (K, J, F, the quick letters, the unit tests, Node's
+wasm) shared them. A passing run took 23 minutes (#49: K 19 min, check-linux-quick 18.5 min, J
+16 min, all at once), and a pull request waited that long behind it. The AMD machine has three
+runners for this repository since 2026-12-15 (`vmia-main-seoul-linux-x64`,
+`vmia-seoul-linux-x64`, `vmia-seoul-linux-x64-3`): each is its own user and home, behind the same
+job-start hook, the same isolation and the same limits, and none sees another's home.
+
+- The job is a matrix of three shards, one moon task each (`moon.yml`):
+  - `ci-linux-1`: K, F and the core unit tests (clang, ASan, TSan);
+  - `ci-linux-2`: J, and V, X and H (`check-linux-quick-wasm`);
+  - `ci-linux-3`: the other quick letters (`check-linux-quick-rest`: A B G C D E W L R), `check-quick` and Node's wasm.
+
+  Together they are `vmia:ci-linux`, which still runs everything on one machine. A run with
+  `letters` runs them in the first shard alone. Logs and flaky records are per shard
+  (`logs-linux-N`, `flaky-linux-N`, `flaky-history-v1-N-*`).
+- **`check_build.sh --require LETTERS`**: a required letter that would skip fails instead. The
+  suites require every letter they run (`CHECK_REQUIRE`), since the project's runners have the
+  tools. Two of the three runners had no Playwright: H said "skipped (no Playwright)" and the gate
+  passed (#49's run) without a browser page tried. Both now have Playwright 1.66 and its Chromium,
+  the same as the first.
+- **H fails at once when the page's worker does not start.** `worker.mjs` loads its modules by
+  `import()` and says `fatal` when one fails; it says `started` once they are in, and what the
+  page sent meanwhile waits for the handler. `page.mjs` takes `fatal`, or an error event before
+  `started`, as the worker's failure to start: it says so and sets `globalThis.vmiaWorkerFailed`.
+  An error event after `started` is one exception of a session that goes on: WebKit raises one when
+  a saved link opens, and the session recovers. Every wait in `tests/web/page.mjs` fails on that
+  global at once, and the waits' own timeouts are unchanged.
+  - A broken page cost about 28 minutes of waits (five prompts of 180 s, five desktops of 120 s:
+    main after #36).
+  - A worker made to import a missing module now fails H in 46 s in all three browsers. Each case
+    names the missing file. Before, it took 1621 s.
+  - Firefox fires no error at a Worker whose static import fails, so its users were told "Starting
+    Linux in this tab…" for ever. They are now told what failed.
+
+Not measured yet: the shards' times. They are balanced from #49's per-task times taken under
+shared CPUs, and the first run will tell. The two halves of check-linux-quick each build the Linux
+worker; the shared cache of objects (`tools/objects.sh`) is per runner.
+
 ### 6.6 Not done, not verified
 
 - No hosted run of the jobs that share letters yet (section 6.1): their times are sums of one run's
   jobs, their `if`s and the matrix are checked by actionlint alone, and the first runs build
   without a cache until the daily run on main saves one under the new keys.
 - The ARM64 jobs ran once, before the fixes of section 6.3; the fixes have not run there.
-- `ubuntu-22.04`'s qemu-user (6.2) may lack a CPU model X names (`neoverse-n1`); the daily run will
-  say.
+- `ubuntu-22.04`'s qemu-user (6.2) cannot run X's aarch64 guests: QEMU before 8.0 keeps a descriptor
+  for every page a guest reserves, and the engine's windows (2^40 bytes, chunked) took it past 9 GiB
+  in seconds (6.2 and Debian 12's 7.2, by hand); the first daily run's X there was killed by the
+  hosted machine running out of memory, twice. `tests/arch/run.sh` now skips those guests below 8.0
+  and says so; on `ubuntu-22.04` X runs its translator tests and the host-emit tests alone.

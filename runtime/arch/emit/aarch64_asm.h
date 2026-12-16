@@ -448,6 +448,18 @@ static inline void a64_ubfm(A64Buf *b, int is64, unsigned rd, unsigned rn, unsig
                     ((rn & 31u) << 5) | (rd & 31u));
 }
 
+static inline void a64_bfm(A64Buf *b, int is64, unsigned rd, unsigned rn, unsigned immr, unsigned imms) {
+    uint32_t sf = (uint32_t)(is64 != 0);
+    a64_emit(b, (sf << 31) | 0x33000000u | (sf << 22) | ((immr & 63u) << 16) | ((imms & 63u) << 10) |
+                    ((rn & 31u) << 5) | (rd & 31u));
+}
+
+static inline void a64_bfi(A64Buf *b, int is64, unsigned rd, unsigned rn, unsigned lsb, unsigned width) {
+    unsigned reg_bits = is64 ? 64u : 32u;
+    unsigned immr = (reg_bits - (lsb & (reg_bits - 1u))) & (reg_bits - 1u);
+    a64_bfm(b, is64, rd, rn, immr, width - 1u);
+}
+
 static inline void a64_sbfm(A64Buf *b, int is64, unsigned rd, unsigned rn, unsigned immr, unsigned imms) {
     uint32_t sf = (uint32_t)(is64 != 0);
     a64_emit(b, (sf << 31) | 0x13000000u | (sf << 22) | ((immr & 63u) << 16) | ((imms & 63u) << 10) |
@@ -581,6 +593,39 @@ static inline void a64_str_reg(A64Buf *b, unsigned size_log2, unsigned rt, unsig
     a64_emit(b, (size_log2 << 30) | 0x38206800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rt & 31u));
 }
 
+// Unscaled signed 9-bit byte-offset [-256, 255] load/store (scalar 1/2/4/8B and 128-bit Q).
+static inline void a64_ldur(A64Buf *b, unsigned size_log2, unsigned rt, unsigned rn, int32_t simm9) {
+    if (simm9 < -256 || simm9 > 255) {
+        b->error = 1;
+        return;
+    }
+    a64_emit(b, (size_log2 << 30) | 0x38400000u | (((uint32_t)simm9 & 0x1ffu) << 12) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static inline void a64_stur(A64Buf *b, unsigned size_log2, unsigned rt, unsigned rn, int32_t simm9) {
+    if (simm9 < -256 || simm9 > 255) {
+        b->error = 1;
+        return;
+    }
+    a64_emit(b, (size_log2 << 30) | 0x38000000u | (((uint32_t)simm9 & 0x1ffu) << 12) | ((rn & 31u) << 5) | (rt & 31u));
+}
+
+static inline void a64_ldur_q(A64Buf *b, unsigned vt, unsigned rn, int32_t simm9) {
+    if (simm9 < -256 || simm9 > 255) {
+        b->error = 1;
+        return;
+    }
+    a64_emit(b, 0x3cc00000u | (((uint32_t)simm9 & 0x1ffu) << 12) | ((rn & 31u) << 5) | (vt & 31u));
+}
+
+static inline void a64_stur_q(A64Buf *b, unsigned vt, unsigned rn, int32_t simm9) {
+    if (simm9 < -256 || simm9 > 255) {
+        b->error = 1;
+        return;
+    }
+    a64_emit(b, 0x3c800000u | (((uint32_t)simm9 & 0x1ffu) << 12) | ((rn & 31u) << 5) | (vt & 31u));
+}
+
 // 64-bit register pair load/store (byte_offset must be multiple of 8 in [-512, 504]).
 static inline void a64_pair64(A64Buf *b, uint32_t base_op, unsigned rt, unsigned rt2, unsigned rn, int32_t byte_offset) {
     int32_t imm7 = byte_offset >> 3;
@@ -605,6 +650,15 @@ static inline void a64_stp_pre(A64Buf *b, unsigned rt, unsigned rt2, unsigned rn
 
 static inline void a64_ldp_post(A64Buf *b, unsigned rt, unsigned rt2, unsigned rn, int32_t byte_offset) {
     a64_pair64(b, 0xa8c00000u, rt, rt2, rn, byte_offset);
+}
+
+// 64-bit SIMD/FP D-register pair load/store (AAPCS64 d8..d15 callee-saved save/restore).
+static inline void a64_stp_d(A64Buf *b, unsigned vt, unsigned vt2, unsigned rn, int32_t byte_offset) {
+    a64_pair64(b, 0x6d000000u, vt, vt2, rn, byte_offset);
+}
+
+static inline void a64_ldp_d(A64Buf *b, unsigned vt, unsigned vt2, unsigned rn, int32_t byte_offset) {
+    a64_pair64(b, 0x6d400000u, vt, vt2, rn, byte_offset);
 }
 
 // ---- Scalar Floating-Point (IEEE-754: is64=0 -> f32/S, is64=1 -> f64/D) ---------------------
@@ -711,6 +765,307 @@ static inline void a64_fcvtzu(A64Buf *b, int int64, int fp64, unsigned rd, unsig
     uint32_t sf = (uint32_t)(int64 != 0);
     uint32_t ft = (uint32_t)(fp64 != 0);
     a64_emit(b, (sf << 31) | 0x1e390000u | (ft << 22) | ((fn & 31u) << 5) | (rd & 31u));
+}
+
+// ---- AdvSIMD 128-bit Vector (Q / Vn.16B..2D, lane_log2: 0=8B*2/16B, 1=8H, 2=4S, 3=2D) -------
+
+static inline void a64_ldr_q_uimm(A64Buf *b, unsigned vt, unsigned rn, uint32_t byte_offset) {
+    uint32_t imm12 = byte_offset >> 4;
+    if ((byte_offset & 15u) != 0 || imm12 > 0xfffu) {
+        b->error = 1;
+        return;
+    }
+    a64_emit(b, 0x3dc00000u | (imm12 << 10) | ((rn & 31u) << 5) | (vt & 31u));
+}
+
+static inline void a64_str_q_uimm(A64Buf *b, unsigned vt, unsigned rn, uint32_t byte_offset) {
+    uint32_t imm12 = byte_offset >> 4;
+    if ((byte_offset & 15u) != 0 || imm12 > 0xfffu) {
+        b->error = 1;
+        return;
+    }
+    a64_emit(b, 0x3d800000u | (imm12 << 10) | ((rn & 31u) << 5) | (vt & 31u));
+}
+
+static inline void a64_ldr_q_reg(A64Buf *b, unsigned vt, unsigned rn, unsigned rm) {
+    a64_emit(b, 0x3ce06800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (vt & 31u));
+}
+
+static inline void a64_str_q_reg(A64Buf *b, unsigned vt, unsigned rn, unsigned rm) {
+    a64_emit(b, 0x3ca06800u | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (vt & 31u));
+}
+
+static inline void a64_vadd(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e208400u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vsub(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e208400u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vmul(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e209c00u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vcmeq(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e208c00u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vumin(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e206c00u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vumax(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e206400u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vzip1(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e003800u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vzip2(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e007800u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vtbl1(A64Buf *b, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e000000u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vdup_16b(A64Buf *b, unsigned vd, unsigned rn) {
+    a64_emit(b, 0x4e010c00u | ((rn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vushl(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e204400u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vsshl(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e204400u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_cnt_8b(A64Buf *b, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x0e205800u | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_addv_8b(A64Buf *b, unsigned fd, unsigned vn) {
+    a64_emit(b, 0x0e31b800u | ((vn & 31u) << 5) | (fd & 31u));
+}
+
+static inline void a64_vand(A64Buf *b, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e201c00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vbic(A64Buf *b, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e601c00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vorr(A64Buf *b, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4ea01c00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vcmgt(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e203400u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vcmge(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e203c00u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vcmeq_zero(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x4e209800u | ((lane_log2 & 3u) << 22) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vdup_gpr(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned rn) {
+    a64_emit(b, 0x4e000c00u | ((1u << (lane_log2 & 3u)) << 16) | ((rn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vumov_d1(A64Buf *b, unsigned rd, unsigned vn) {
+    a64_emit(b, 0x4e183c00u | ((vn & 31u) << 5) | (rd & 31u));
+}
+
+static inline void a64_vtbl2(A64Buf *b, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e002000u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vfadd(A64Buf *b, int is64, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e20d400u | ((uint32_t)(is64 != 0) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vfsub(A64Buf *b, int is64, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4ea0d400u | ((uint32_t)(is64 != 0) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vfmul(A64Buf *b, int is64, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e20dc00u | ((uint32_t)(is64 != 0) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vfdiv(A64Buf *b, int is64, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e20fc00u | ((uint32_t)(is64 != 0) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vfsqrt(A64Buf *b, int is64, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x6ea1f800u | ((uint32_t)(is64 != 0) << 22) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vnot(A64Buf *b, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x6e205800u | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_veor(A64Buf *b, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e201c00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vbsl(A64Buf *b, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e601c00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vcmlt_zero(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x4e20a800u | ((lane_log2 & 3u) << 22) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vsqadd(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e200c00u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vuqadd(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e200c00u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vsqsub(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e202c00u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vuqsub(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e202c00u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vsmin(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e206c00u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vsmax(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e206400u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vextmul(A64Buf *b, unsigned aux, unsigned vd, unsigned vn, unsigned vm) {
+    uint32_t q = (aux >> 3) & 1u;
+    uint32_t u = (aux >> 2) & 1u;
+    uint32_t sz = aux & 3u;
+    a64_emit(b, 0x0e20c000u | (q << 30) | (u << 29) | (sz << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vsxtl_2s(A64Buf *b, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x0f20a400u | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vscvtf(A64Buf *b, int is64, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x4e21d800u | ((uint32_t)(is64 != 0) << 22) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vfcmeq(A64Buf *b, int is64, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e20e400u | ((uint32_t)(is64 != 0) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vfcmge(A64Buf *b, int is64, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e20e400u | ((uint32_t)(is64 != 0) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vfcmgt(A64Buf *b, int is64, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6ea0e400u | ((uint32_t)(is64 != 0) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_csetm_ne(A64Buf *b, unsigned rd) {
+    a64_emit(b, 0xda9f03e0u | (rd & 31u));
+}
+
+static inline void a64_vext(A64Buf *b, unsigned vd, unsigned vn, unsigned vm, unsigned imm4) {
+    a64_emit(b, 0x6e000000u | ((vm & 31u) << 16) | ((imm4 & 15u) << 11) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vdup_lane_s(A64Buf *b, unsigned vd, unsigned vn, unsigned lane) {
+    a64_emit(b, 0x4e040400u | ((lane & 3u) << 19) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vins_d1_gpr(A64Buf *b, unsigned vd, unsigned rn) {
+    a64_emit(b, 0x4e181c00u | ((rn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vins_lane0(A64Buf *b, int is64, unsigned vd, unsigned vn) {
+    a64_emit(b, (is64 ? 0x6e080400u : 0x6e040400u) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vsqxtn(A64Buf *b, unsigned src_log2, int high, unsigned vd, unsigned vn) {
+    uint32_t sz = (src_log2 - 1u) & 3u;
+    a64_emit(b, 0x0e214800u | ((uint32_t)(high != 0) << 30) | (sz << 22) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vsqxtun(A64Buf *b, unsigned src_log2, int high, unsigned vd, unsigned vn) {
+    uint32_t sz = (src_log2 - 1u) & 3u;
+    a64_emit(b, 0x2e212800u | ((uint32_t)(high != 0) << 30) | (sz << 22) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vaddp(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e20bc00u | ((lane_log2 & 3u) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vuabd_16b(A64Buf *b, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x6e207400u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vuaddlp(A64Buf *b, unsigned src_log2, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x6e202800u | ((src_log2 & 3u) << 22) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vshr_imm(A64Buf *b, int is_unsigned, unsigned lane_log2, unsigned vd, unsigned vn, unsigned shift) {
+    uint32_t immhb = (16u << (lane_log2 & 3u)) - shift;
+    uint32_t u = (uint32_t)(is_unsigned != 0);
+    a64_emit(b, 0x4f000400u | (u << 29) | ((immhb & 0x7fu) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vneg(A64Buf *b, unsigned lane_log2, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x6e20b800u | ((lane_log2 & 3u) << 22) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vfmla(A64Buf *b, int is64, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x4e20cc00u | ((uint32_t)(is64 != 0) << 22) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vfabs(A64Buf *b, int is64, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x4ea0f800u | ((uint32_t)(is64 != 0) << 22) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vfneg(A64Buf *b, int is64, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x6ea0f800u | ((uint32_t)(is64 != 0) << 22) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_fmadd(A64Buf *b, int is64, unsigned fd, unsigned fn, unsigned fm, unsigned fa) {
+    a64_emit(b, 0x1f000000u | ((uint32_t)(is64 != 0) << 22) | ((fm & 31u) << 16) | ((fa & 31u) << 10) |
+                    ((fn & 31u) << 5) | (fd & 31u));
+}
+
+static inline void a64_vaese(A64Buf *b, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x4e284800u | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vaesd(A64Buf *b, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x4e285800u | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vaesmc(A64Buf *b, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x4e286800u | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vaesimc(A64Buf *b, unsigned vd, unsigned vn) {
+    a64_emit(b, 0x4e287800u | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_vpmull(A64Buf *b, int high, unsigned vd, unsigned vn, unsigned vm) {
+    a64_emit(b, 0x0ee0e000u | ((uint32_t)(high != 0) << 30) | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u));
+}
+
+static inline void a64_crc32c(A64Buf *b, unsigned size_log2, unsigned rd, unsigned rn, unsigned rm) {
+    uint32_t sf = (size_log2 == 3u) ? 1u : 0u;
+    a64_emit(b, (sf << 31) | 0x1ac05000u | ((size_log2 & 3u) << 10) | ((rm & 31u) << 16) | ((rn & 31u) << 5) | (rd & 31u));
 }
 
 #endif

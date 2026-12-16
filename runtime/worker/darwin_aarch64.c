@@ -22,6 +22,8 @@
 #include "../host/darwin/window_memory.h"
 #include "../host/darwin/worker_start.h"
 #include "../abi/guest_abi.h"
+#include "arch/ir/emit_aarch64.h"
+#include "worker/cross_x86_64_elf.h"
 #include "../engine/shadow/gdb_rsp.h"
 #include "core/audio/dsp.h"
 #include "core/gpu/virtgpu.h"
@@ -34,6 +36,7 @@
 #include "core/task/inprocess.h"
 #include "core/task/sys_cred.h"
 #include "core/task/sys_process.h"
+#include "core/task/sys_signal.h"
 #include "host/posix/errno_map.h"
 
 #include <errno.h>
@@ -72,7 +75,7 @@ const DebugOptionInfo *const instance_debug_options[] = {
 static const char *const sandboxes[] = {"app-sandbox", "none", NULL};
 // An x86-64 guest goes to the x86-64 vmia beside this one (host/darwin/launch.c, hand_over).
 const RunHost instance_host = {.platform = "linux/arm64", .handoff_platform = "linux/amd64", .sandboxes = sandboxes,
-                               .empty_root = true, .pack_root = true,
+                               .empty_root = true, .pack_root = true, .cache_policy = true,
                                .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
                                .publish = true, .gui = true, .gui_host = true, .gpu = true, .audio = true};
 
@@ -84,7 +87,17 @@ const RunHost instance_host = {.platform = "linux/arm64", .handoff_platform = "l
 // process that can be snapshotted (`snapshots`) goes in the checkpoint reservation, any other in the
 // host's own memory. A restore goes in the reservation. A window is snapshotted as the reservation is: a snapshot records
 // guest addresses, and restores in either where its mappings fit. NULL, or why the memory is not.
-static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *window, int restoring, int snapshots) {
+static const char *start_memory(DarwinGuestSpace *space, const WindowSetting *window, int restoring, int snapshots,
+                                int ir_jit_x86_64) {
+    if (ir_jit_x86_64) {
+        if (darwin_space_init_subpages(space)) return "cannot create the 4 KiB guest address space";
+        const char *share_opt = debug_option("shadow-share");
+        if (!(share_opt && strcmp(share_opt, "off") == 0)) {
+            space->lib_hint_low = UINT64_C(0x200000000);
+            space->lib_hint_high = UINT64_C(0x7000000000);
+        }
+        return NULL;
+    }
     if (debug_option("aarch64-4k")) {
         if (!hv_aarch64_selected()) return "--debug aarch64-4k requires --engine hv";
         if (restoring) return "restoring a 4 KiB HV guest is not supported";
@@ -148,13 +161,17 @@ int darwin_worker_main(const WorkerStart *start) {
         return report("a restore needs its snapshot");
     if (start->insn_policy) return report("this worker takes no instruction policy yet");
     // A restored process is shown the CPU its snapshot recorded.
+    int ir_jit_x86_64 = !restoring && start->engine && strcmp(start->engine, "ir-jit") == 0;
     if (!restoring) {
-        const char *cpu_error = fixed_native_choose_cpu(start->cpu);
+        const char *cpu_error = ir_jit_x86_64 ? cross_x86_64_darwin_choose_cpu(start->cpu)
+                                              : fixed_native_choose_cpu(start->cpu);
         if (cpu_error) return report(cpu_error);
     }
     // The switches are set once, here, before any other thread runs; vmia checked them already.
     if (debug_options_set(start->debug.items, start->debug.count, instance_debug_options))
         return report("--debug: a switch this worker does not have");
+    if (ir_jit_x86_64)
+        cross_x86_64_darwin_take_cache_fds(WORKER_CACHE_READ_FD, WORKER_CACHE_WRITE_FD);
     linux_trace_set_mask(linux_trace_parse(start->trace));
     static DarwinGuestSettings settings = {.streams = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}};
     settings.mach = &darwin_guest_primitives;
@@ -168,7 +185,7 @@ int darwin_worker_main(const WorkerStart *start) {
     darwin_guest_set_settings(&settings);
     WindowSetting window;
     const char *memory_error = window_setting_from_debug(&window);
-    if (!memory_error) memory_error = start_memory(&execution.space, &window, restoring, snapshots);
+    if (!memory_error) memory_error = start_memory(&execution.space, &window, restoring, snapshots, ir_jit_x86_64);
     if (memory_error) return report(memory_error);
     // The instance's identity (refactor/15-credentials.md), which its process table keeps.
     if (kernel_identity_setup(start->user, start->allow_setuid ? "1" : NULL))
@@ -187,7 +204,14 @@ int darwin_worker_main(const WorkerStart *start) {
     darwin_guest_thread_enter(&main_thread);
     aarch64_guest_set_diagnostics(execution.diagnostic_fd, execution.trace);
     const DarwinGuestEngine *guest_engine = hv_aarch64_selected() ? &hv_aarch64_guest_engine : &aarch64_guest_engine;
-    if (execution.space.kind == DARWIN_SPACE_SUBPAGES) {
+    if (ir_jit_x86_64) {
+        execution.subpage_abi = guest_abi_x86_64;
+        if (execution.space.kind == DARWIN_SPACE_SUBPAGES)
+            execution.subpage_abi.page_size = execution.space.memory.page_size;
+        execution.subpage_engine = cross_x86_64_darwin_guest_engine;
+        execution.subpage_engine.abi = &execution.subpage_abi;
+        guest_engine = &execution.subpage_engine;
+    } else if (execution.space.kind == DARWIN_SPACE_SUBPAGES) {
         execution.subpage_abi = guest_abi_aarch64;
         execution.subpage_abi.page_size = execution.space.memory.page_size;
         execution.subpage_engine = *guest_engine;
@@ -197,9 +221,14 @@ int darwin_worker_main(const WorkerStart *start) {
     if (darwin_guest_init(&execution.space.memory, &execution.space, execution.broker, guest_engine,
                           restoring))
         return report("cannot initialize guest descriptors");
+    if (ir_jit_x86_64 && darwin_guest_cpu()) {
+        darwin_guest_show_cpu(darwin_guest_cpu());
+        (void)kernel_signal_set_cpu(darwin_guest_process(), darwin_guest_cpu());
+    }
     if (execution.space.kind == DARWIN_SPACE_SUBPAGES) {
         snapshots = 0;
-        darwin_space_randomize(&execution.space, darwin_guest_process()->instance);
+        if (!ir_jit_x86_64)
+            darwin_space_randomize(&execution.space, darwin_guest_process()->instance);
     }
     int boot_darwin = getenv("ELFRUN_DARWIN_INIT") != NULL;
     if (!restoring) {
@@ -226,7 +255,7 @@ int darwin_worker_main(const WorkerStart *start) {
     }
     if (start->gpu != RUN_GPU_OFF && !boot_darwin) {
         char why[160] = "cannot initialize GPU";
-        DarwinGles *gles = darwin_gles_start(why, sizeof(why));
+        DarwinGles *gles = start->gpu == RUN_GPU_ON ? darwin_gles_start(why, sizeof(why)) : darwin_gles_start_lazy();
         if (!gles) {
             if (start->gpu == RUN_GPU_ON) return report(why);
         } else {
@@ -252,7 +281,9 @@ int darwin_worker_main(const WorkerStart *start) {
                               debug_option("wayland") != NULL, why, sizeof(why)))
             return report(why);
     }
-    if (hv_aarch64_selected())
+    if (ir_jit_x86_64)
+        cross_x86_64_darwin_start_inprocess(&execution.inprocess);
+    else if (hv_aarch64_selected())
         hv_aarch64_start_inprocess(&execution.inprocess);
     else if (!restoring && inprocess_wanted(&execution.space, &window))
         aarch64_guest_start_inprocess(&execution.inprocess);
@@ -271,6 +302,9 @@ int darwin_worker_main(const WorkerStart *start) {
                                                     &sp, &entry, message, sizeof(message));
     if (error) return report(error);
     worker_start_ready(start);
+    if (ir_jit_x86_64)
+        return cross_x86_64_darwin_run(&execution.space, sp, entry, start->cpu,
+                                       execution.diagnostic_fd, execution.trace);
     if (hv_aarch64_selected())
         return hv_aarch64_run(&execution.space, sp, entry, start->cpu, execution.diagnostic_fd, execution.trace,
                               snapshots);

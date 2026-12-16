@@ -214,6 +214,15 @@ static int64_t execve_parking(KernelTask *task, const uint64_t args[6]) {
 
 // nanosleep and clock_nanosleep (`clock_call`): core/'s (core/task/clock.c). They have done
 // nothing when they wait, so they park.
+// sched_yield: under a scheduler the thread gives the rest of its slice to the others it runs with
+// (the worker ends the slice at the return, kernel_task_take_yield); with a host thread of its
+// own, that thread yields the CPU.
+static int64_t sched_yield_guest(KernelTask *task) {
+    if (task->sched) task->yield_slice = 1;
+    else host_thread_yield();
+    return 0;
+}
+
 static int64_t sleep_guest(KernelTask *task, const uint64_t args[6], int clock_call) {
     int was_open = kernel_park_open(task);
     int64_t result = clock_call ? kernel_clock_nanosleep_guest(task, args) : kernel_nanosleep_guest(task, args[0], args[1]);
@@ -1088,7 +1097,7 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 121: return (GuestSyscallResult){.value = sched_getparam_guest(memory, args[1])};
     case 122: return (GuestSyscallResult){.value = 0}; // sched_setaffinity
     case 123: return (GuestSyscallResult){.value = sched_getaffinity_guest(memory, args)};
-    case 124: return (host_thread_yield(), (GuestSyscallResult){.value = 0});
+    case 124: return (GuestSyscallResult){.value = sched_yield_guest(task)};
     case 125: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 99 : 0}; // sched_get_priority_max
     case 126: return (GuestSyscallResult){.value = (args[0] == 1 || args[0] == 2) ? 1 : 0};  // sched_get_priority_min
     case 129: return (GuestSyscallResult){.value = kernel_kill(task, args[0], args[1])};
@@ -1270,7 +1279,7 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
         (const uint64_t[6]){(uint64_t)(int64_t)KERNEL_AT_FDCWD, args[0], args[1]})};
     case 22: return (GuestSyscallResult){.value = pipe_call(task, args[0], 0)};
     case 23: return (GuestSyscallResult){.value = select_guest(task, args)};
-    case 24: return (host_thread_yield(), (GuestSyscallResult){.value = 0});
+    case 24: return (GuestSyscallResult){.value = sched_yield_guest(task)};
     case 25: return (GuestSyscallResult){.value = mremap_guest(task, args)};
     case 26: return (GuestSyscallResult){.value = msync_guest(task, args)};
     case 27: return (GuestSyscallResult){.value = mincore_guest(task, args)};

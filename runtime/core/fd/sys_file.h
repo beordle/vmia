@@ -138,4 +138,25 @@ int kernel_files_stat_named(KernelFiles *files, int dirfd, char name[KERNEL_PATH
 int kernel_files_stat_at(KernelFiles *files, const GuestMemory *memory, int dirfd, uint64_t address,
                          unsigned flags, KernelStat *out, const KernelMount **mount);
 
+// BSD/Darwin sendfile(fd, s, offset, len, hdtr, flags): sends optional headers, bytes from regular
+// file `fd` at `offset`, and optional trailers to stream socket `s`, writing total bytes sent to
+// `*len` in guest memory and returning 0 or a negative Linux errno.
+int64_t kernel_files_sendfile_bsd(KernelFiles *files, const GuestMemory *memory, const uint64_t args[6]);
+
+// Flags for kernel_files_clonefileat (matching Darwin CLONE_* bits).
+enum {
+    KERNEL_CLONE_NOFOLLOW = 0x0001,
+    KERNEL_CLONE_NOOWNERCOPY = 0x0002,
+    KERNEL_CLONE_ACL = 0x0004,
+    KERNEL_CLONE_NOFOLLOW_ANY = 0x0008,
+    KERNEL_CLONE_RESOLVE_BENEATH = 0x0010,
+};
+
+// Clone `src` (by path when `src_path != 0`, or open `src_fd` when `src_path == 0`) to a new
+// non-existing entry `dst` under `dst_dirfd`. Regular files and symlinks are cloned; directories
+// and non-cloneable types return -LINUX_EOPNOTSUPP.
+int64_t kernel_files_clonefileat(KernelFiles *files, const GuestMemory *memory,
+                                 int src_dirfd, uint64_t src_path,
+                                 int dst_dirfd, uint64_t dst_path, uint32_t flags);
+
 #endif

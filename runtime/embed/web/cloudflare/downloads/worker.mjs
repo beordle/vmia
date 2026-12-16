@@ -2,31 +2,9 @@ import { downloadIndex } from './download_index.mjs';
 
 const DOWNLOAD = /^\/downloads\/(v[0-9][A-Za-z0-9._-]*)\/(vmia-[a-z0-9_-]+\.(?:tar\.gz|zip)|SHA256SUMS\.txt)$/;
 
-async function homepage(request) {
-    if (request.method !== 'GET') return fetch(request);
-
-    const headers = new Headers(request.headers);
-    headers.delete('if-none-match');
-    headers.delete('if-modified-since');
-    const origin = await fetch(new Request(request, { headers }));
-    if (origin.status !== 200 || !origin.headers.get('content-type')?.startsWith('text/html')) return origin;
-
-    const result = new HTMLRewriter().on('#quickApps', {
-        element(toolbar) {
-            toolbar.prepend(
-                '<a class="tbtn" href="/downloads/" style="display:inline-flex;align-items:center;flex-shrink:0;text-decoration:none">Downloads</a>',
-                { html: true });
-        },
-    }).transform(origin);
-    result.headers.delete('etag');
-    result.headers.delete('last-modified');
-    return result;
-}
-
 export default {
     async fetch(request, env) {
         const url = new URL(request.url);
-        if (url.pathname === '/') return homepage(request);
         if (request.method !== 'GET' && request.method !== 'HEAD') {
             return new Response(null, { status: 405, headers: { allow: 'GET, HEAD' } });
         }

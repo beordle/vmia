@@ -90,11 +90,33 @@ const prompts = text => {
   return lines.filter(line => PROMPT_LINE.test(line)).length - (PROMPT.test(lines[lines.length - 1]) ? 0 : 0.5);
 };
 
+// The page's worker did not start (page.mjs sets it): every wait below fails at once on it rather
+// than at its end, so a page that cannot run costs seconds, not each wait's whole timeout.
+const workerFailed = page => page.evaluate(() => globalThis.vmiaWorkerFailed);
+function failFast(message) {
+  return new Error(`the worker failed to start: ${message}`);
+}
+
+// page.waitForFunction that also ends, failed, when the worker fails to start.
+async function waitForPage(page, predicate, arg, options) {
+  const failed = page.waitForFunction(() => globalThis.vmiaWorkerFailed, null, options)
+    .then(handle => handle.jsonValue(), () => new Promise(() => {}));
+  const done = page.waitForFunction(predicate, arg, options);
+  const first = await Promise.race([done.then(handle => ({handle})), failed.then(message => ({message}))]);
+  if ('message' in first) {
+    done.catch(() => {});
+    throw failFast(first.message);
+  }
+  return first.handle;
+}
+
 async function waitFor(page, test, timeout, what) {
   const until = Date.now() + timeout;
   for (;;) {
     const text = await screen(page);
     if (test(text)) return text;
+    const message = await workerFailed(page);
+    if (message) throw failFast(message);
     if (Date.now() > until) throw new Error(`no ${what} in ${timeout / 1000} s; the screen:\n${text}`);
     await page.waitForTimeout(100);
   }
@@ -280,7 +302,7 @@ async function desktop(browser, url, kind) {
   const name = `desktop ${kind}`;
   try {
     await page.goto(`${url}?gui=/usr/local/bin/wl_window&screen=${kind}`);
-    await page.waitForFunction(() => globalThis.vmiaDrawnWith, null, {timeout: 120000});
+    await waitForPage(page, () => globalThis.vmiaDrawnWith, null, {timeout: 120000});
     const drawn = await page.evaluate(() => globalThis.vmiaDrawnWith);
     if (drawn !== kind) {
       note(`${name}: this browser has none: the page drew with ${drawn} instead`);
@@ -326,7 +348,7 @@ async function screenLost(browser, url, kind) {
   const name = `desktop ${kind} lost`;
   try {
     await page.goto(`${url}?gui=/usr/local/bin/wl_window&screen=${kind}`);
-    await page.waitForFunction(() => globalThis.vmiaDrawnWith, null, {timeout: 120000});
+    await waitForPage(page, () => globalThis.vmiaDrawnWith, null, {timeout: 120000});
     if (await page.evaluate(() => globalThis.vmiaDrawnWith) !== kind) {
       note(`${name}: this browser has no ${kind}: not tried`);
       return;
@@ -348,7 +370,7 @@ async function screenLost(browser, url, kind) {
     const want = NEXT[before];
     if (!want) return failed(name, `drawn with ${before} before the loss, which cannot be lost`);
     await page.evaluate(() => globalThis.vmiaLoseScreen());
-    await page.waitForFunction(want => globalThis.vmiaDrawnWith === want, want, {timeout: 30000});
+    await waitForPage(page, want => globalThis.vmiaDrawnWith === want, want, {timeout: 30000});
     ok(`${name}: now drawn with ${want} (${await page.textContent('#status')})`);
     await colour(BLUE, `window drawn again with ${want}`);
     await page.mouse.click(x, y);
@@ -444,7 +466,7 @@ async function load(page, file) {
   await page.evaluate(() => { globalThis.vmiaLoaded = undefined; });
   const began = Date.now();
   await page.setInputFiles('#loadFile', file);
-  await page.waitForFunction(() => globalThis.vmiaLoaded, null, {timeout: 120000});
+  await waitForPage(page, () => globalThis.vmiaLoaded, null, {timeout: 120000});
   return {...(await page.evaluate(() => globalThis.vmiaLoaded)), ms: Date.now() - began};
 }
 
@@ -576,7 +598,7 @@ async function shareCase(page, name, home) {
   await page.evaluate(() => { globalThis.vmiaLastShared = undefined; });
   const began = Date.now();
   await page.click('#shareBtn');
-  await page.waitForFunction(() => globalThis.vmiaLastShared, null, {timeout: 120000});
+  await waitForPage(page, () => globalThis.vmiaLastShared, null, {timeout: 120000});
   const shared = await page.evaluate(() => globalThis.vmiaLastShared);
   const origin = new URL(page.url()).origin;
   if (shared.error) return failed(`${name}: share link`, shared.error);
@@ -594,7 +616,7 @@ async function shareCase(page, name, home) {
     const other = await visitor.newPage();
     const opened = Date.now();
     await other.goto(shared.link);
-    await other.waitForFunction(() => globalThis.vmiaLoaded, null, {timeout: 120000});
+    await waitForPage(other, () => globalThis.vmiaLoaded, null, {timeout: 120000});
     const loaded = await other.evaluate(() => globalThis.vmiaLoaded);
     if (loaded.error) failed(`${name}: the link opened`, loaded.error);
     else {
@@ -603,7 +625,7 @@ async function shareCase(page, name, home) {
       // empty, and the terminal attached to the restored console tells the shell of its window
       // (SIGWINCH; core/tty/pty.h, kernel_pty_console_attached).
       try {
-        await other.waitForFunction(source => new RegExp(source, 'm').test(globalThis.vmiaScreen()), PROMPT.source,
+        await waitForPage(other, source => new RegExp(source, 'm').test(globalThis.vmiaScreen()), PROMPT.source,
                                     {timeout: 30000});
         ok(`${name}: the shared shell shows its prompt with no key pressed`);
       } catch (error) {
@@ -630,12 +652,12 @@ async function shareCase(page, name, home) {
 
   // Delete now: the URL is gone, and the link says so on the terminal.
   await page.click('#shareDelete');
-  await page.waitForFunction(() => globalThis.vmiaLastShared?.deleted, null, {timeout: 30000}).catch(() => {});
+  await waitForPage(page, () => globalThis.vmiaLastShared?.deleted, null, {timeout: 30000}).catch(() => {});
   const gone = await page.evaluate(url => fetch(url).then(r => r.status), shared.url);
   try {
     const other = await visitor.newPage();
     await other.goto(shared.link);
-    await other.waitForFunction(() => globalThis.vmiaLoaded, null, {timeout: 60000});
+    await waitForPage(other, () => globalThis.vmiaLoaded, null, {timeout: 60000});
     const loaded = await other.evaluate(() => globalThis.vmiaLoaded);
     const shown = await screen(other);
     if (gone === 404 && loaded.error && /404/.test(loaded.error) && shown.includes('404'))
@@ -697,7 +719,7 @@ async function elfCases(page) {
   if (!/ld-linux/.test(interp)) return note('glibc ELF: the host has no glibc /bin/true: not tried');
   await page.evaluate(() => { globalThis.vmiaRan = undefined; });
   await page.setInputFiles('#loadFile', glibc);
-  await page.waitForFunction(() => globalThis.vmiaRan, null, {timeout: 10000}).catch(() => {});
+  await waitForPage(page, () => globalThis.vmiaRan, null, {timeout: 10000}).catch(() => {});
   const refused = await page.evaluate(() => globalThis.vmiaRan);
   if (refused?.error && /linked against glibc .*musl/.test(refused.error) && (await screen(page)).includes('which has musl'))
     ok(`glibc ELF refused: ${refused.error}`);

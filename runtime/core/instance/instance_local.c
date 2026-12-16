@@ -117,6 +117,9 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
         return -LINUX_EINVAL;
     }
     guest_host_cpu_adopt(&shared->host_cpu);
+    // A process that joins a restored instance by itself (not a fork, whose offset is its
+    // parent's) reads the instance's monotonic clock, not the host's (core/task/clock.h).
+    if (!format) kernel_clock_join(&shared->clock);
     *local = (KernelLocalInstance){
         .instance = {.processes = &local->processes, .loopback = local_loopback, .dns_map = &local->dns_map,
                      .dns_cache = &local->dns_cache, .dns_settled = &shared->dns_settled,
@@ -136,13 +139,16 @@ int kernel_local_instance_init(KernelLocalInstance *local, KernelInstanceShared 
                      .pipe_payloads = &shared->pipe_payloads, .inet_sockets = &shared->inet_sockets,
                      .camera = &shared->camera, .binder = &shared->binder, .power = &shared->power,
                      .pressure_attr = &shared->pressure_attr, .mmap_rnd_bits = &shared->mmap_rnd_bits,
+                     .clock = &shared->clock,
                      .uevents = &shared->uevents,
                      .darwin_scanout = &shared->darwin_scanout, .darwin_pointer = &shared->darwin_pointer,
                      .darwin_keyboard = &shared->darwin_keyboard,
                      .darwin_display_mode = &shared->darwin_display_mode,
                      .darwin_clipboard = &shared->darwin_clipboard,
+                     .darwin_lsd = &shared->darwin_lsd,
                      .darwin_host_ports = &shared->darwin_host_ports,
                      .darwin_devices = &shared->darwin_devices,
+                     .darwin_fileports = &shared->darwin_fileports,
                      .netlink = &shared->netlink},
         .shared = shared,
         .dns_map = {.apply = local_dns_map},
@@ -208,6 +214,10 @@ void kernel_local_instance_destroy(KernelLocalInstance *local) {
 }
 
 void kernel_local_instance_forked(KernelLocalInstance *local) {
+    // A fork of a process that has the instance's clock has it already; a fork of one that may
+    // not (Linux's zygote, which was forked before a restore set the clock: its workers run
+    // `vmia exec`'s processes and execve's new programs) takes it (core/task/clock.h).
+    if (local->shared) kernel_clock_join(&local->shared->clock);
     kernel_wake_forked(&local->wake);
     kernel_perf_forked(&local->perf);
     kernel_host_ready_forked(&local->host_ready);

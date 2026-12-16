@@ -553,8 +553,10 @@ static void request_member(int control, const char *worker, int broker, Member *
         DarwinInstanceFrameRequest frame;
         DarwinInstancePointerRequest pointer;
         DarwinInstanceKeyboardRequest keyboard;
+        DarwinInstanceHidEventRequest hid_event;
         DarwinInstanceClipboardSetRequest clipboard_set;
         DarwinInstanceClipboardGetRequest clipboard_get;
+        DarwinInstanceOpenUrlRequest open_url;
         DarwinInstanceResizeRequest resize;
     } packet = {0};
     int fds[START_FDS];
@@ -590,6 +592,13 @@ static void request_member(int control, const char *worker, int broker, Member *
         close(fds[0]);
         return;
     }
+    if (size == sizeof(packet.hid_event) && request.magic == DARWIN_INSTANCE_MAGIC &&
+        request.operation == DARWIN_INSTANCE_HID_EVENT && count == 1 && !request.options && !packet.hid_event.reserved) {
+        instance_jobs_hid_event(jobs, packet.hid_event.kind, packet.hid_event.flags,
+                                packet.hid_event.x, packet.hid_event.y, packet.hid_event.z);
+        close(fds[0]);
+        return;
+    }
     if (size == sizeof(packet.clipboard_set) && request.magic == DARWIN_INSTANCE_MAGIC &&
         request.operation == DARWIN_INSTANCE_CLIPBOARD_SET && count == 1 && !request.options) {
         uint32_t len = packet.clipboard_set.length;
@@ -613,6 +622,16 @@ static void request_member(int control, const char *worker, int broker, Member *
         char buf[DARWIN_INSTANCE_CLIPBOARD_MAX];
         DarwinInstanceClipboardReply reply = {0};
         instance_jobs_clipboard_get(jobs, packet.clipboard_get.previous, &reply, buf, sizeof(buf));
+        (void)write(fds[0], &reply, sizeof(reply));
+        if (!reply.error && reply.length) (void)write(fds[0], buf, reply.length);
+        close(fds[0]);
+        return;
+    }
+    if (size == sizeof(packet.open_url) && request.magic == DARWIN_INSTANCE_MAGIC &&
+        request.operation == DARWIN_INSTANCE_OPEN_URL_GET && count == 1 && !request.options && !packet.open_url.reserved) {
+        char buf[DARWIN_INSTANCE_OPEN_URL_MAX];
+        DarwinInstanceOpenUrlReply reply = {0};
+        instance_jobs_open_url_get(jobs, packet.open_url.previous, &reply, buf, sizeof(buf));
         (void)write(fds[0], &reply, sizeof(reply));
         if (!reply.error && reply.length) (void)write(fds[0], buf, reply.length);
         close(fds[0]);
@@ -692,6 +711,7 @@ static int reap_finished(Member *member, KernelRecording *log) {
                 normal ? REC_HOST_EXIT : status.si_code == CLD_DUMPED ? REC_HOST_DUMP : REC_HOST_SIGNAL,
                 normal ? 0 : status.si_status, normal ? status.si_status : 0);
         code = normal ? status.si_status : 128 + status.si_status;
+        worker_commit_pending_cache();
         reply_and_close(member->reply, 0,
                         linux_wait_status(status.si_code != CLD_EXITED, status.si_status, status.si_code == CLD_DUMPED));
         member->reply = -1;
@@ -827,6 +847,7 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
             fprintf(stderr, "elfrun Darwin Sandbox schema=%u\n", sandbox_schema);
     }
     int control = -1, stop = -1;
+    worker_set_ir_jit_cache(settings ? settings->ir_jit_cache_path : NULL);
     if (service.jobs.record_fd >= 0) service.jobs.history = record_file_map(service.jobs.record_fd);
     KernelRecording *log = service.jobs.history;
     struct sigaction stop_signal = {.sa_sigaction = interrupt, .sa_flags = SA_SIGINFO};

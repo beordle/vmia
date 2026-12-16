@@ -108,6 +108,7 @@ KernelProcess *darwin_guest_process(void);
 // The CPU the guest is shown (abi/cpu_model.h), for /proc/cpuinfo's vendor_id, family, model and
 // stepping; it must live as long as the guest.
 void darwin_guest_show_cpu(const GuestCpuModel *model);
+const GuestCpuModel *darwin_guest_cpu(void);
 
 // Several guest processes in this host process (refactor/22-single-process.md, section 15). From
 // darwin_guest_set_inprocess on (once, before the root's first program runs, with `inprocess` set up
@@ -162,6 +163,7 @@ void darwin_guest_stop_relays(void);
 void darwin_guest_detach_local(void);
 void darwin_guest_set_settings(DarwinGuestSettings *settings);
 int darwin_guest_host_display(void);
+void darwin_guest_apply_dock_icon(void);
 int32_t darwin_guest_display_session(void);
 // The guest's terminal sent `signal` (a Linux signal: SIGWINCH as its size changed, SIGINT for a
 // typed ^C), as a host terminal does: posted to every guest process of this host process
@@ -211,6 +213,7 @@ DarwinGuestThread *darwin_guest_thread_find(int32_t tid);
 void darwin_guest_kick(DarwinGuestThread *thread);
 
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk);
+void darwin_guest_process_image(KernelProcess *process, uint64_t base, size_t size, uint64_t brk);
 void darwin_guest_on_exit(int status);
 // A signal's number on the other system, or 0 where it has none.
 int darwin_linux_to_darwin_sig(int lsig);

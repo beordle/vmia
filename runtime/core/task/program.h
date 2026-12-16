@@ -50,8 +50,10 @@ static inline KernelImageFile kernel_program_interpreter_image(const KernelProgr
 // -LINUX_ENOEXEC for a program that is not a `machine` ELF executable, -LINUX_ELIBBAD for such an
 // interpreter, or the errno of reading it. The caller releases `program` either way.
 int kernel_program_prepare(KernelFiles *files, GuestMachine machine, KernelProgram *program);
+struct Instance;
 int kernel_program_prepare_darwin(KernelFiles *files, KernelProgram *program);
 void kernel_program_verify_darwin_signer(KernelProgram *program);
+void kernel_program_verify_darwin_signer_cached(KernelProgram *program, struct Instance *instance);
 int kernel_program_matches_darwin_code(const KernelProgram *program,
                                       const uint8_t executable[SHA256_DIGEST_BYTES],
                                       const uint8_t interpreter[SHA256_DIGEST_BYTES]);

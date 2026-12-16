@@ -20,7 +20,9 @@
 # none of them slower than the slowest shard of L (53-merge-queue.md, section 6.1).
 #
 # Once a day (schedule) the same on a wider spread: ubuntu-22.04 and ubuntu-24.04 as well as
-# ubuntu-24.04-arm. A failure there makes that run red; it gates nothing. In a private copy of the
+# ubuntu-24.04-arm. A failure there makes that run red; it gates nothing. A manual run
+# (workflow_dispatch) is that daily run now, to see a fix to it without waiting for the night;
+# it saves no cache. In a private copy of the
 # repository this workflow does nothing.
 name: ci
 
@@ -32,6 +34,7 @@ on:
     types: [checks_requested]
   schedule:
     - cron: '41 4 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -60,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-22.04","ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+        runner: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-22.04","ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
         check: ['A,B,C,D,E,R', 'G,W', 'X', 'L 1/4', 'L 2/4', 'L 3/4', 'L 4/4']
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -121,7 +124,7 @@ jobs:
   # SDK reject, which the release's zig cross-build (check G) does not see. Compile only: nothing it
   # builds is run here (tests/release/macos_cross.sh runs the release's archive).
   macos-xcode:
-    if: ${{ !github.event.repository.private && github.event_name != 'schedule' }}
+    if: ${{ !github.event.repository.private && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:

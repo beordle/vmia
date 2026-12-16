@@ -10,7 +10,9 @@
 // (darwin_file.h).
 
 #include "darwin_guest.h"
+#include "display/display_cocoa.h"
 #include "gui_qos.h"
+#include "core/task/darwin_cfprefsd.h"
 #include "core/task/darwin_syscall.h"
 #include "window_memory.h"
 #include "darwin_file.h"
@@ -160,8 +162,14 @@ static struct {
     int trace_fd;
     const DarwinGuestEngine *engine;
     DarwinHostChild *host_children;
-    _Atomic int64_t child_rescan_ns; // relay only, cleared on a native child event
-    int child_events; // the kqueue that watches them, -1 until the first fork
+    _Atomic int host_child_count;
+    _Atomic uint64_t host_exits_seen;
+    _Atomic uint64_t host_exits_imported;
+    _Atomic int64_t child_rescan_ns; // relay only, on the host's clock; cleared on a native child event
+    int child_events; // the kqueue that watches them and restored children, -1 until it watches one
+    uint8_t *dock_icon_buf;
+    size_t dock_icon_len;
+    _Atomic int dock_icon_applied;
 } task = {.trace_fd = -1, .child_events = -1};
 static KernelMountTable mounts; // the guest's mount table, core's (core/fs/mount_plan.h)
 static KernelLocalInstance shared_instance;
@@ -286,6 +294,7 @@ int darwin_linux_errno(int error) {
 KernelProcess *darwin_guest_process(void) { return &root.process; }
 
 void darwin_guest_show_cpu(const GuestCpuModel *model) { mounts.vfs.proc.cpu = model; }
+const GuestCpuModel *darwin_guest_cpu(void) { return mounts.vfs.proc.cpu; }
 
 // ---- Signals (core/host.h) ----------------------------------------------------------------------
 //
@@ -699,10 +708,15 @@ static void signals_after_fork(int32_t guest, int exec_handoff, uint64_t flags) 
     if (start_relay(&root)) _exit(125);
 }
 
+void darwin_guest_process_image(KernelProcess *process, uint64_t base, size_t size, uint64_t brk) {
+    DarwinGuestProcess *self = process ? owner_of(process) : current();
+    self->brk = brk;
+    self->image_base = base;
+    self->image_size = size;
+}
+
 void darwin_guest_image(uint64_t base, size_t size, uint64_t brk) {
-    current()->brk = brk;
-    current()->image_base = base;
-    current()->image_size = size;
+    darwin_guest_process_image(NULL, base, size, brk);
 }
 
 static int64_t job_call(JobRequest request, int argument, int *output) {
@@ -787,8 +801,12 @@ static int prepare_program(KernelFiles *files, KernelProgram *program) {
     if (!mach) return kernel_program_prepare(files, root.process.machine, program);
     int error = kernel_program_prepare_darwin(files, program);
 #if defined(__aarch64__)
-    if (!error && program->exec.file && mach->immutable_code && mach->immutable_code(guest_file_resource(program->exec.file)))
-        kernel_program_verify_darwin_signer(program);
+    if (!error) {
+        kernel_program_verify_darwin_signer_cached(program, current()->process.instance);
+        if (!program->exec.file || !mach->immutable_code ||
+            !mach->immutable_code(guest_file_resource(program->exec.file)))
+            program->darwin_signer_verified = 0;
+    }
 #endif
     if (!error && task.boot_code.verified && system_root_file(program->exec.file) &&
         system_root_file(program->interpreter_file))
@@ -937,12 +955,95 @@ int darwin_guest_first_program(size_t argc, char *const argv[], size_t envc, cha
     return error;
 }
 
+static int darwin_vfs_read_all(KernelFiles *files, const char *path, uint8_t **out_buf, size_t *out_len, size_t max_bytes) {
+    *out_buf = NULL;
+    *out_len = 0;
+    if (!files || !path) return 0;
+    KernelPath kp;
+    if (kernel_path_resolve(files, KERNEL_AT_FDCWD, path, 0, &kp)) return 0;
+    int ok = 0;
+    if (kp.mount && kp.mount->ops && kp.mount->ops->open) {
+        KernelOpened opened = {0};
+        if (!kp.mount->ops->open(kp.mount->fs, kp.node, kp.rest, KOPEN_RDONLY, 0, NULL, &opened)) {
+            const GuestFdResource res = opened.resource;
+            size_t cap = 65536, total = 0;
+            uint8_t *buf = malloc(cap);
+            while (buf && total < max_bytes) {
+                if (total == cap) {
+                    size_t next = cap * 2;
+                    if (next > max_bytes) next = max_bytes;
+                    uint8_t *grown = realloc(buf, next);
+                    if (!grown) { free(buf); buf = NULL; break; }
+                    buf = grown;
+                    cap = next;
+                }
+                int64_t n = 0;
+                if (res.ops && res.ops->pread)
+                    n = res.ops->pread(res.metadata, buf + total, cap - total, (int64_t)total);
+                else if (res.ops && res.ops->read)
+                    n = res.ops->read(res.metadata, buf + total, cap - total, 0);
+                if (n <= 0) break;
+                total += (size_t)n;
+            }
+            kernel_opened_release(&opened);
+            if (buf && total > 0) {
+                *out_buf = buf;
+                *out_len = total;
+                ok = 1;
+            } else {
+                free(buf);
+            }
+        }
+    }
+    kernel_path_release(&kp);
+    return ok;
+}
+
+static void darwin_guest_stage_dock_icon(KernelFiles *files, const char *exec_path) {
+    free(task.dock_icon_buf);
+    task.dock_icon_buf = NULL;
+    task.dock_icon_len = 0;
+    atomic_store(&task.dock_icon_applied, 0);
+    if (!darwin_guest_host_display() || !files || !exec_path) return;
+    const char *marker = strstr(exec_path, ".app/Contents/MacOS/");
+    if (!marker) return;
+    size_t bundle_len = (size_t)(marker - exec_path) + 4; // include ".app"
+    char plist_path[PATH_MAX];
+    if (bundle_len + sizeof("/Contents/Info.plist") >= sizeof(plist_path)) return;
+    memcpy(plist_path, exec_path, bundle_len);
+    memcpy(plist_path + bundle_len, "/Contents/Info.plist", sizeof("/Contents/Info.plist"));
+    uint8_t *plist_buf = NULL;
+    size_t plist_len = 0;
+    if (!darwin_vfs_read_all(files, plist_path, &plist_buf, &plist_len, 262144)) return;
+    char icon_name[256];
+    int has_icon = cocoa_plist_icon_file(plist_buf, plist_len, icon_name, sizeof(icon_name));
+    free(plist_buf);
+    if (!has_icon) return;
+    char icon_path[PATH_MAX];
+    int n = snprintf(icon_path, sizeof(icon_path), "%.*s/Contents/Resources/%s",
+                     (int)bundle_len, exec_path, icon_name);
+    if (n <= 0 || (size_t)n >= sizeof(icon_path)) return;
+    (void)darwin_vfs_read_all(files, icon_path, &task.dock_icon_buf, &task.dock_icon_len, 4 * 1024 * 1024);
+}
+
+void darwin_guest_apply_dock_icon(void) {
+    if (!task.dock_icon_buf || !task.dock_icon_len) return;
+    if (atomic_exchange(&task.dock_icon_applied, 1)) return;
+    cocoa_set_dock_icon_data(task.dock_icon_buf, task.dock_icon_len);
+}
+
 // The file systems are the host process's, built for the root: they show the root's program; another
 // guest process shows what the process table has of it (core/fs/procfs.c).
 void darwin_guest_show_program(const KernelProgram *program) {
     DarwinGuestProcess *self = current();
+    const KernelCredentials *cred = kernel_cred_current();
+    darwin_cfprefsd_prepare_home(self->process.files, cred->fsuid, cred->fsgid,
+                                 program->darwin_macho, program->exec.envp, program->exec.envc,
+                                 self->process.darwin.home, sizeof(self->process.darwin.home));
+    kernel_darwin_set_env_meta(&self->process.darwin, program->exec.envp, program->exec.envc);
     if (self == &root) kernel_program_show(&mounts.vfs, program);
     if (program->darwin_macho) {
+        if (self == &root) darwin_guest_stage_dock_icon(self->process.files, program->exec.path);
         KernelProcessTable *table = kernel_process_table(&self->process);
         if (table && self->process.pid > 0)
             kernel_ptable_set_program(table, self->process.pid, program->exec.path,
@@ -1157,6 +1258,8 @@ void darwin_guest_checkpoint_restore(KernelSnapshotRestore *restore) {
     if (!restore->remap && given && given->remap) restore->remap = given->remap;
 }
 
+static void watch_restored_children(void);
+
 int darwin_guest_checkpoint_restored(void) {
     GuestFileDescription *master = NULL;
     if (!kernel_pty_attach_console(root.process.instance, &root.files, &master) && master) {
@@ -1174,6 +1277,7 @@ int darwin_guest_checkpoint_restored(void) {
         }
     }
     kernel_wake_service_arm(&shared_instance.wake, 1);
+    watch_restored_children();
     return (int)job_call((JobRequest){.operation = JOB_CHECKPOINT_RESTORED}, -1, NULL);
 }
 
@@ -1193,6 +1297,7 @@ static void forget_host_child(DarwinHostChild **entry) {
     DarwinHostChild *child = *entry;
     *entry = child->next;
     free(child);
+    atomic_fetch_sub_explicit(&task.host_child_count, 1, memory_order_release);
 }
 
 // What changes task.host_children and task.child_events: the relay of the kqueue, a fork, a wait
@@ -1225,6 +1330,7 @@ static void collect_host_children(void) {
             if (!*entry) continue;
             while (waitpid(host, NULL, 0) < 0 && errno == EINTR) {}
             forget_host_child(entry);
+            atomic_fetch_add_explicit(&task.host_exits_seen, 1, memory_order_release);
         }
     } while (count > 0 || (count < 0 && errno == EINTR));
 }
@@ -1264,12 +1370,22 @@ static void receive_child_signals(DarwinGuestProcess *self) {
 
 static _Atomic int has_spawned_children;
 
+static int collect_children_ex(int force_reap) {
+    if (force_reap || atomic_load_explicit(&task.host_child_count, memory_order_acquire) > 0) {
+        pthread_mutex_lock(&children_lock);
+        collect_host_children();
+        collect_child_jobs();
+        pthread_mutex_unlock(&children_lock);
+    }
+    uint64_t seen = atomic_load_explicit(&task.host_exits_seen, memory_order_acquire);
+    int sync = force_reap || (seen != atomic_load_explicit(&task.host_exits_imported, memory_order_acquire));
+    int retry = darwin_instance_shared_import_if_needed(&shared_instance, sync);
+    if (!retry) atomic_store_explicit(&task.host_exits_imported, seen, memory_order_release);
+    return retry;
+}
+
 void darwin_guest_collect_children(void) {
-    pthread_mutex_lock(&children_lock);
-    collect_host_children();
-    collect_child_jobs();
-    pthread_mutex_unlock(&children_lock);
-    darwin_instance_shared_import(&shared_instance);
+    (void)collect_children_ex(1);
 }
 
 // A wait of the calling process found a child (process_table.h, receive). It takes the process's
@@ -1301,18 +1417,29 @@ int darwin_guest_service_children(void) {
         atomic_fetch_sub_explicit(&child_relay_in_flight, 1, memory_order_release);
         return -1;
     }
-    // One doorbell serves Mach, pipes, signals and child events. An
-    // unrelated wake need not make a synchronous supervisor call for
-    // every message. Coalesce only opportunistic scans during a burst.
-    // Return a short retry for the last skipped scan even if traffic stops.
+    // One doorbell serves Mach, pipes, signals and child events. Check
+    // `death_epoch` in shared memory lock-free unless a native child exit
+    // just happened in this worker; only coalesce local kqueue/waitid polling
+    // while live host children remain.
     int retry_ms = -1;
-    if (shared_instance.processes.self == 1 || atomic_load(&has_spawned_children)) {
-        int64_t now = kernel_clock_monotonic_ns();
-        if (now >= atomic_load(&task.child_rescan_ns)) {
-            atomic_store(&task.child_rescan_ns, now + 1000000);
-            darwin_guest_collect_children();
+    if (shared_instance.processes.self == 1 || atomic_load(&has_spawned_children) ||
+        atomic_load_explicit(&task.host_child_count, memory_order_acquire) > 0 ||
+        atomic_load_explicit(&task.host_exits_seen, memory_order_acquire) !=
+            atomic_load_explicit(&task.host_exits_imported, memory_order_acquire)) {
+        int has_live_children = atomic_load_explicit(&task.host_child_count, memory_order_acquire) > 0;
+        int pending_host_exit = atomic_load_explicit(&task.host_exits_seen, memory_order_acquire) !=
+            atomic_load_explicit(&task.host_exits_imported, memory_order_acquire);
+        // The host's clock, not the guest's: a restore moves the guest's (core/task/clock.h, its
+        // offset), and a time this relay took before it then held every scan back for as long as
+        // the host had been up beyond the snapshot's guest time (minutes, after a browser page's
+        // snapshot), with the end of a restored child unseen meanwhile.
+        int64_t now = has_live_children && !pending_host_exit ? host_clock_monotonic_ns() : 0;
+        if (!has_live_children || pending_host_exit || now >= atomic_load(&task.child_rescan_ns)) {
+            if (has_live_children) atomic_store(&task.child_rescan_ns, now + 20000000LL); // 20ms coalesce
+            if (collect_children_ex(0)) retry_ms = 5;
         } else {
-            retry_ms = 1;
+            (void)darwin_instance_shared_import_if_needed(&shared_instance, 0);
+            retry_ms = 20;
         }
     }
     // A process that leaves the list meanwhile is not freed before this pass ends
@@ -1406,9 +1533,9 @@ static void *relay_child_events(void *argument) {
     }
 }
 
-// Watches host child `host`, guest process `guest` with record `identity`, for its native end.
+// The kqueue of the host processes' ends, and the relay that reads it, made at the first watch.
 // Under children_lock.
-static int watch_locked(pid_t host, int32_t guest, uint64_t identity) {
+static int child_events_locked(void) {
     if (task.child_events < 0) {
         int fd = kqueue();
         if (fd < 0) return -darwin_linux_errno(errno);
@@ -1426,6 +1553,14 @@ static int watch_locked(pid_t host, int32_t guest, uint64_t identity) {
         pthread_detach(relay);
         task.child_events = fd;
     }
+    return 0;
+}
+
+// Watches host child `host`, guest process `guest` with record `identity`, for its native end.
+// Under children_lock.
+static int watch_locked(pid_t host, int32_t guest, uint64_t identity) {
+    int error = child_events_locked();
+    if (error) return error;
     DarwinHostChild *child = malloc(sizeof(*child));
     if (!child) return -LINUX_ENOMEM;
     struct kevent change;
@@ -1437,6 +1572,7 @@ static int watch_locked(pid_t host, int32_t guest, uint64_t identity) {
     }
     *child = (DarwinHostChild){.next = task.host_children, .host = host, .guest = guest, .identity = identity};
     task.host_children = child;
+    atomic_fetch_add_explicit(&task.host_child_count, 1, memory_order_release);
     return 0;
 }
 
@@ -1445,6 +1581,45 @@ static int watch_host_child(pid_t host, int32_t guest, uint64_t identity) {
     int error = watch_locked(host, guest, identity);
     pthread_mutex_unlock(&children_lock);
     return error;
+}
+
+// The children a restore gave this process in host processes of their own: a session snapshot's
+// other members (refactor/11-snapshot.md, "Darwin 上恢复的子进程的结束"), which the supervisor started, not
+// this worker. Their ends are the supervisor's to attest and this worker's to import, as a fork's
+// (darwin_instance_shared_import), but no native child event says when: the kqueue watches their
+// host processes as well (no zombie of theirs is this worker's to dispose of, collect_host_children
+// finds none), so that the end of one rings the relay, which imports it and wakes the parent's
+// waits. One that has ended already rings it at once. Where the host refuses the watch, the
+// relay's next pass imports the end (service_instance).
+static void watch_restored_children(void) {
+    KernelProcessTable *table = &shared_instance.processes;
+    int32_t ids[32], after = 0;
+    int count, children = 0, ended = 0;
+    while ((count = kernel_ptable_list(table, after, 0, ids, 32)) > 0) {
+        for (int i = 0; i < count; ++i) {
+            KernelPidRecord record;
+            if (kernel_ptable_get(table, ids[i], &record) || record.parent != root.process.pid || !record.host ||
+                record.host == getpid() || record.state == KERNEL_PID_ZOMBIE)
+                continue;
+            ++children;
+            pthread_mutex_lock(&children_lock);
+            int error = child_events_locked();
+            if (!error) {
+                struct kevent change;
+                EV_SET(&change, (uintptr_t)record.host, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+                if (kevent(task.child_events, &change, 1, NULL, 0, NULL) && errno == ESRCH) ended = 1;
+            }
+            pthread_mutex_unlock(&children_lock);
+        }
+        after = ids[count - 1];
+    }
+    if (!children) return;
+    // The relay scans for this process's children from now on, as after a fork.
+    atomic_store(&has_spawned_children, 1);
+    if (ended) {
+        atomic_store(&task.child_rescan_ns, 0);
+        kernel_wake_ring_self(&shared_instance.wake);
+    }
 }
 
 // fork, with every host signal blocked around it (`*mask` the mask before; the child restores it
@@ -1488,6 +1663,9 @@ static pid_t fork_host_child(sigset_t *mask) {
         task.child_events = -1;
         atomic_store(&task.child_rescan_ns, 0);
         while (task.host_children) forget_host_child(&task.host_children);
+        atomic_store_explicit(&task.host_child_count, 0, memory_order_relaxed);
+        atomic_store_explicit(&task.host_exits_seen, 0, memory_order_relaxed);
+        atomic_store_explicit(&task.host_exits_imported, 0, memory_order_relaxed);
     } else {
         darwin_instance_shared_after_fork_parent();
         pthread_mutex_unlock(&threads_lock);
@@ -1942,6 +2120,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         if (change != MEMORY_PROTECT) return -22;
     }
     int is_replace = (change == MEMORY_REPLACE || change == MEMORY_REPLACE_SHARED);
+    int split_main_stack = 0;
     GuestMemory without_stack = *current()->memory;
     without_stack.stack.size = 0;
     if (is_replace) {
@@ -1949,14 +2128,14 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         if (current()->memory->stack.size &&
             start < current()->memory->stack.start.value + current()->memory->stack.size &&
             end > current()->memory->stack.start.value)
-            return -LINUX_ENOMEM;
+            split_main_stack = 1;
     } else {
         if (guest_memory_piece_prefix(&without_stack, (GuestAddress){start}, size, 0) != size)
             return -12;
     }
     size_t count = current()->memory->region_count;
-    if (count >= SIZE_MAX / sizeof(GuestRegion) - 3) return -12;
-    GuestRegion *updated = malloc((count + 3) * sizeof(*updated));
+    if (count >= SIZE_MAX / sizeof(GuestRegion) - 5) return -12;
+    GuestRegion *updated = malloc((count + 5) * sizeof(*updated));
     if (!updated) return -12;
     size_t used = 0;
     int changed_code = 0;
@@ -1990,6 +2169,15 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         }
         if (high > to) updated[used++] = region_slice(region, to, high - to);
     }
+    if (split_main_stack) {
+        GuestRegion stack = current()->memory->stack;
+        stack.permissions |= GUEST_ANONYMOUS;
+        uint64_t low = stack.start.value, high = low + stack.size;
+        uint64_t from = low > start ? low : start;
+        uint64_t to = high < end ? high : end;
+        if (low < from) updated[used++] = region_slice(stack, low, from - low);
+        if (high > to) updated[used++] = region_slice(stack, to, high - to);
+    }
     unsigned permissions = 0;
     if (is_replace) {
         permissions = guest_permissions(protection) | mapping->restrictions |
@@ -2022,6 +2210,7 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
     current()->memory->regions_indexed = 0;
     current()->memory->regions = updated;
     current()->memory->region_count = used;
+    if (split_main_stack) current()->memory->stack = (GuestRegion){0};
     if (is_replace) kernel_object_mapping_added(current()->memory, mapping->object, permissions);
     for (size_t i = 0; change != MEMORY_PROTECT && i < count; ++i)
         if (guest_region_at(&old, i)->start.value < end &&

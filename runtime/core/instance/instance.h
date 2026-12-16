@@ -44,6 +44,7 @@
 #include "core/snapshot/session_coord.h"
 #include "core/fs/binfmt_misc.h"
 #include "core/instance/power.h"
+#include "core/task/clock.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -82,7 +83,7 @@ typedef struct {
     uint32_t width, height, stride;
 } KernelDarwinScanout;
 
-enum { KERNEL_DARWIN_CLIPBOARD_MAX = 4096 };
+enum { KERNEL_DARWIN_CLIPBOARD_MAX = 16384 };
 typedef struct {
     _Atomic uint32_t lock;
     uint32_t length;
@@ -91,6 +92,23 @@ typedef struct {
     _Atomic uint64_t serial;
     char text[KERNEL_DARWIN_CLIPBOARD_MAX];
 } KernelDarwinClipboard;
+
+enum {
+    KERNEL_DARWIN_OPEN_URL_MAX = 2048,
+    KERNEL_DARWIN_URL_SCHEMES_MAX = 16,
+};
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t length;
+    uint32_t scheme_count;
+    uint32_t reserved;
+    _Atomic uint64_t serial;
+    char url[KERNEL_DARWIN_OPEN_URL_MAX];
+    struct {
+        char scheme[32];
+        char bundle_id[96];
+    } schemes[KERNEL_DARWIN_URL_SCHEMES_MAX];
+} KernelDarwinLaunchServices;
 
 enum { KERNEL_DARWIN_HOST_PORTS = 36, KERNEL_DARWIN_CALENDAR_WATCHES = 256 };
 typedef struct {
@@ -132,6 +150,25 @@ typedef struct KernelDarwinIdentity {
     char boot_session[37];
 } KernelDarwinIdentity;
 
+enum {
+    KERNEL_DARWIN_HID_RING_SIZE = 64,
+    KERNEL_DARWIN_HID_EV_SCROLL = 1,       // High-precision smooth trackpad scroll (x/y = 16.16 fixed px, flags = phase|(momentum<<8)|(is_pixel<<16))
+    KERNEL_DARWIN_HID_EV_SCALE = 2,        // Pinch zoom (x = 16.16 fixed magnification, flags = phase)
+    KERNEL_DARWIN_HID_EV_ROTATION = 3,     // Two-finger rotation (y = 16.16 fixed degrees, flags = phase)
+    KERNEL_DARWIN_HID_EV_SWIPE = 4,        // 3/4-finger swipe (z = swipeMask, x = 16.16 fixed progress, flags = phase|(is_dock<<16))
+    KERNEL_DARWIN_HID_EV_ZOOM_TOGGLE = 5,  // Smart magnify (two-finger double-tap)
+    KERNEL_DARWIN_HID_EV_CONSUMER_KEY = 6, // Media / consumer key (x = usage_page, y = usage, flags = down)
+};
+
+typedef struct KernelDarwinHidEvent {
+    uint32_t kind;
+    uint32_t flags;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t reserved;
+} KernelDarwinHidEvent;
+
 // Pointer-free, zero-initialized = default mutable state for virtual Darwin IOKit devices
 // (AppleARMBacklight, AppleVirtIOSound, IODTNVRAM, AppleSMC), shared across all guest processes.
 typedef struct KernelDarwinDevices {
@@ -147,7 +184,22 @@ typedef struct KernelDarwinDevices {
     // Transient. The display control loop is the sole producer.
     _Atomic uint64_t pointer_sequence;
     _Atomic uint64_t pointer_reports[KERNEL_DARWIN_POINTER_HISTORY];
+    _Atomic uint64_t hid_event_seq;
+    KernelDarwinHidEvent hid_events[KERNEL_DARWIN_HID_RING_SIZE];
 } KernelDarwinDevices;
+
+enum { KERNEL_DARWIN_FILEPORTS = 256, KERNEL_DARWIN_FILEPORT_PATH = 1024 };
+// Path-describable kernel files (e.g. merged overlayfs directories) serialized into fileports.
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t next_seq;
+    struct {
+        uint32_t seq;
+        uint32_t open_flags;
+        KernelObjectId object;
+        char path[KERNEL_DARWIN_FILEPORT_PATH];
+    } slots[KERNEL_DARWIN_FILEPORTS];
+} KernelDarwinFileports;
 
 // What a process sees of its instance. Every process of every worker has one
 // (kernel_local_instance_init): the members that are the instance's shared state are always set;
@@ -167,13 +219,16 @@ struct Instance {
     KernelAttribute *pressure_attr;
     int psi_legacy; // pre-5.16 Linux PSI trigger windows
     _Atomic uint32_t *mmap_rnd_bits; // system-wide ASLR policy, or the default when zero
+    KernelClockShare *clock; // the instance's clock offset, which a restore publishes (core/task/clock.h)
     KernelDarwinScanout *darwin_scanout;
     _Atomic uint64_t *darwin_pointer; // x, y, buttons and scroll deltas
     _Atomic uint64_t *darwin_keyboard; // 8-byte standard USB HID Boot Keyboard report
     _Atomic uint64_t *darwin_display_mode; // width | (height << 16) | (scale << 32)
     KernelDarwinClipboard *darwin_clipboard;
+    KernelDarwinLaunchServices *darwin_lsd;
     KernelDarwinHostPorts *darwin_host_ports;
     KernelDarwinDevices *darwin_devices;
+    KernelDarwinFileports *darwin_fileports;
     // The GPU (core/gpu/virtgpu.h), host state of this process that the worker made: NULL where the
     // instance has none, and then there is no /dev/dri.
     struct KernelGpu *gpu;
@@ -345,6 +400,9 @@ typedef struct {
     // First, on the page the process table's header is on, which every process touches: the
     // word each system call reads (core/perf/perf.h, kernel_perf_tasks).
     KernelPerfGate perf_gate;
+    // Monotonic exit counter updated by the supervisor whenever a member ends (death_epoch);
+    // workers read it lock-free before polling JOB_INSTANCE_DEATH_EPOCH.
+    _Alignas(64) _Atomic uint32_t death_epoch;
     KernelPidTable processes;
     _Atomic uint32_t loopback_lock;
     _Atomic uint32_t dns_lock;
@@ -377,6 +435,7 @@ typedef struct {
     KernelCamera camera;
     KernelBinder binder;
     int64_t boot_mono_ns, boot_continuous_ns;
+    KernelClockShare clock; // host state too: the offset a restore set (core/task/clock.h)
     KernelPower power;
     KernelAttribute pressure_attr;
     _Atomic uint32_t mmap_rnd_bits;
@@ -385,8 +444,10 @@ typedef struct {
     _Atomic uint64_t darwin_keyboard;  // transient virtual USB HID keyboard report
     _Atomic uint64_t darwin_display_mode; // transient requested display mode (w, h, scale)
     KernelDarwinClipboard darwin_clipboard; // transient bidirectional host<->guest clipboard
+    KernelDarwinLaunchServices darwin_lsd; // transient URL scheme registry and openURL requests
     KernelDarwinHostPorts darwin_host_ports; // transient Mach names resolved via instance channels
     KernelDarwinDevices darwin_devices; // virtual IOKit device mutable state (backlight, audio, NVRAM, SMC)
+    KernelDarwinFileports darwin_fileports; // transient path-describable Darwin fileports
     KernelUevents uevents;
     KernelNetlinkShared netlink; // transient, as the uevents
     KernelPerfShared perf; // transient: a snapshot refuses while it holds an event
@@ -444,7 +505,8 @@ void kernel_local_instance_destroy(KernelLocalInstance *local);
 KernelLocalInstance *kernel_local_instance_alloc(void);
 void kernel_local_instance_free(KernelLocalInstance *local);
 // In a fork child whose memory the host's fork copied (Linux): what of this process's views a
-// thread of the parent may have held at the fork (kernel_wake_forked).
+// thread of the parent may have held at the fork (kernel_wake_forked), and the instance's clock,
+// which a restore may have set after the parent was forked (kernel_clock_join).
 void kernel_local_instance_forked(KernelLocalInstance *local);
 
 // The host process `host` of the instance ended with wait status `status`, as whoever the host told

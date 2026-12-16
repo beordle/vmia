@@ -143,8 +143,9 @@ GuestMapping mm_file_mapping(GuestFileDescription *file, uint64_t offset) {
         return (GuestMapping){0};
     // Device mappings may install an unrelated backing object. Never prolong
     // the lifetime of a driver endpoint just to describe that view.
-    return (GuestMapping){.file = (st.mode & 0170000) == 0100000 ? file : NULL,
-                          .offset = offset, .dev = st.dev, .ino = st.ino};
+    int regular = (st.mode & 0170000) == 0100000;
+    return (GuestMapping){.file = regular ? file : NULL, .offset = offset, .dev = st.dev, .ino = st.ino,
+                          .end = regular ? guest_file_end : NULL};
 }
 
 int64_t mm_map_backing(void *context, const uint64_t args[6], const MmSource *source) {
@@ -708,6 +709,57 @@ int64_t mm_place(const MmSpace *space, uint64_t start, uint64_t size, unsigned p
 
 // mm_map's mapping of `object` (none for a mapping of no object), its arguments checked: at
 // `start` (MAP_FIXED, LINUX_MAP_FIXED_NOREPLACE in `flags`) or where the layout puts it.
+static uint64_t mix_lib_hash(uint64_t x) {
+    x += UINT64_C(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static int is_elf_et_dyn(const MmSource *source) {
+    unsigned char hdr[18];
+    if (source->contents) {
+        if (source->length < sizeof(hdr)) return 0;
+        memcpy(hdr, source->contents, sizeof(hdr));
+    } else if (source->mapping.file) {
+        if (guest_file_atomic_position(source->mapping.file) & KERNEL_POSITION_PREAD) return 0;
+        const GuestFdResource *res = guest_file_resource(source->mapping.file);
+        if (!res || !res->ops || !res->ops->pread) return 0;
+        if (res->ops->pread(res->metadata, hdr, sizeof(hdr), 0) != (int64_t)sizeof(hdr)) return 0;
+    } else {
+        return 0;
+    }
+    if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') return 0;
+    if (hdr[5] == 1) return hdr[16] == 3 && hdr[17] == 0;
+    if (hdr[5] == 2) return hdr[16] == 0 && hdr[17] == 3;
+    return 0;
+}
+
+static uint64_t shared_lib_hint(const MmSpace *space, MmInterval arena, uint64_t size, uint64_t offset,
+                                unsigned permissions, uint64_t flags, const MmSource *source) {
+    if (!space->lib_hint_high || space->lib_hint_low >= space->lib_hint_high) return 0;
+    if ((flags & MAP_TYPE) != MAP_PRIVATE || (flags & MAP_32BIT)) return 0;
+    if (permissions & (GUEST_ANONYMOUS | GUEST_SHARED | GUEST_WRITE)) return 0;
+    if (!source || (!source->mapping.dev && !source->mapping.ino)) return 0;
+    if (!(permissions & GUEST_EXEC) &&
+        !(offset == 0 && source->mapping.offset == 0 && is_elf_et_dyn(source)))
+        return 0;
+
+    uint64_t low = space->lib_hint_low > arena.low ? space->lib_hint_low : arena.low;
+    uint64_t high = space->lib_hint_high < arena.high ? space->lib_hint_high : arena.high;
+    const uint64_t slot_align = UINT64_C(2) << 20;
+    if (low > UINT64_MAX - (slot_align - 1)) return 0;
+    low = (low + slot_align - 1) & ~(slot_align - 1);
+    if (high <= low || size >= high - low) return 0;
+
+    uint64_t slots = (high - low - size) / slot_align + 1;
+    uint64_t h = mix_lib_hash(source->mapping.dev) ^
+                 mix_lib_hash(source->mapping.ino ^ UINT64_C(0x517cc1b727220a95));
+    if (source->mapping.offset) h ^= mix_lib_hash(source->mapping.offset ^ UINT64_C(0x9e3779b97f4a7c15));
+    h = mix_lib_hash(h);
+    return low + (h % slots) * slot_align;
+}
+
 static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint64_t offset, unsigned permissions,
                        uint64_t flags, const MmSource *source, KernelObjectId object) {
     unsigned access = mm_host_access(permissions);
@@ -726,9 +778,12 @@ static int64_t map_new(const MmSpace *space, uint64_t start, uint64_t size, uint
         if (error && replace) release_unowned(space, start, size);
         return error ? error : record_source(space, start, size, permissions, object, offset, source);
     }
-    MmPlacement request = {.arena = arena_of(space), .hint = start, .size = size,
-                           .alignment = alignment_of(space, permissions), .lead = lead_of(permissions, offset)};
+    MmInterval arena = arena_of(space);
     int limited = (flags & MAP_32BIT) && space->map_32bit_limit;
+    uint64_t hint = start;
+    if (!hint && !limited) hint = shared_lib_hint(space, arena, size, offset, permissions, flags, source);
+    MmPlacement request = {.arena = arena, .hint = hint, .size = size,
+                           .alignment = alignment_of(space, permissions), .lead = lead_of(permissions, offset)};
     if (limited) {
         request.arena.low = space->low;
         request.arena.high = space->high < space->map_32bit_limit ? space->high : space->map_32bit_limit;
@@ -757,6 +812,8 @@ int mm_mmap_noreplace_collision(const MmSpace *space, const uint64_t args[6]) {
     uint64_t size = (length + mask) & ~mask;
     return in_window(space, start, size) && !mm_range_free(space->memory, start, size);
 }
+
+static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned flag);
 
 int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *source) {
     uint64_t start = args[0], length = args[1], protection = args[2], flags = args[3], offset = args[5];
@@ -800,8 +857,11 @@ int64_t mm_map(const MmSpace *space, const uint64_t args[6], const MmSource *sou
         if (!in_window(space, start, size)) return -LINUX_ENOMEM;
         if (flags & LINUX_MAP_FIXED_NOREPLACE) {
             if (!mm_range_free(memory, start, size)) return -LINUX_EEXIST;
-        } else if (stack_overlap(memory, start, size)) {
+        } else if (touches(memory, start, size, GUEST_PERMANENT)) {
             return -LINUX_ENOMEM;
+        } else if (stack_overlap(memory, start, size)) {
+            int error = split_stack(memory);
+            if (error) return error;
         }
     }
     // A shared mapping is of an object of the instance (core/instance/object.h), which this process holds
@@ -838,10 +898,9 @@ int mm_unmap(const MmSpace *space, uint64_t start, uint64_t length) {
     if ((start & mask) || !length || length > UINT64_MAX - mask) return -LINUX_EINVAL;
     uint64_t size = (length + mask) & ~mask;
     if (!in_window(space, start, size)) return -LINUX_EINVAL;
+    if (touches(space->memory, start, size, GUEST_PERMANENT)) return -LINUX_EINVAL;
     return unmap_range(space, start, size);
 }
-
-static int touches(const GuestMemory *memory, uint64_t start, uint64_t size, unsigned flag);
 
 int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t protection) {
     GuestMemory *memory = space->memory;
@@ -851,6 +910,7 @@ int mm_protect(const MmSpace *space, uint64_t start, uint64_t length, uint64_t p
     if (length > UINT64_MAX - mask) return -LINUX_ENOMEM;
     uint64_t size = (length + mask) & ~mask;
     if (!mapped(space, start, size)) return -LINUX_ENOMEM;
+    if (touches(memory, start, size, GUEST_PERMANENT)) return -LINUX_EINVAL;
     int stack = stack_overlap(memory, start, size);
     unsigned permissions = guest_permissions(protection);
     unsigned requested = permissions & (protection & 1 ? ~0u : ~(unsigned)GUEST_READ);

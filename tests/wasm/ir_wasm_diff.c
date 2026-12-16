@@ -269,13 +269,21 @@ static void random_op(IrBlock *b, const uint64_t *pcs, unsigned npcs) {
         break;
     }
     case 15:
-        switch (rn(5)) {
+        switch (rn(9)) {
         case 0: v = ir_vec(b, IR_VSWIZZLE, 0, value(b, IR_V128), value(b, IR_V128)); break;
         case 1: v = ir_vec(b, IR_VMUL, 1 + rn(3), value(b, IR_V128), value(b, IR_V128)); break;
         case 2: v = ir_vec(b, IR_VEXTMUL, rn(3) | (rn(2) << 2) | (rn(2) << 3), value(b, IR_V128), value(b, IR_V128)); break;
         case 3: {
             unsigned log2 = rn(4);
             v = ir_vec(b, IR_VSPLAT, log2, value(b, log2 == 3 ? IR_I64 : IR_I32), IR_NONE);
+            break;
+        }
+        case 4: v = ir_vec(b, rn(2) ? IR_VPACKSS : IR_VPACKUS, 1 + rn(2), value(b, IR_V128), value(b, IR_V128)); break;
+        case 5: v = ir_vec(b, IR_VPMADDWD, 1, value(b, IR_V128), value(b, IR_V128)); break;
+        case 6: v = ir_vec(b, IR_VPSADBW, 0, value(b, IR_V128), value(b, IR_V128)); break;
+        case 7: {
+            static const IrOpcode vshv[] = {IR_VSHLV, IR_VSHRV, IR_VSARV};
+            v = ir_vec(b, PICK(vshv), 2 + rn(2), value(b, IR_V128), value(b, IR_V128));
             break;
         }
         default: v = ir_vec(b, PICK(lanes), rn(4), value(b, IR_V128), value(b, IR_V128)); break;

@@ -907,7 +907,7 @@ export class Vmia {
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
         mappedBytes: mem.buffer.byteLength >>> 0,
         instrumented: res.instrumented, fpCastEmu, stats: res.stats,
-        pendingFork: null, snapCaptured: false,
+        pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
         dylink, dylinkInfo, isPicMain, pendingDylinkInit, dlScratchBase: 0,
         mainThread, threads: new Map(), curTid: 0,
       });
@@ -1622,6 +1622,17 @@ export class Vmia {
       dv.setBigInt64(cur.asyncBase + 8, ret, true); // resume_ret
       return 0n;
     }
+    if (action === 4 && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
+      // The slice is over (sched_yield, or its time): unwind to the scheduler, and return `ret`
+      // when it runs again. A guest that cannot unwind runs on, as it would have.
+      cur.yielded = true;
+      cur.yieldRet = ret;
+      const dv = new DataView(entry.memory.buffer);
+      dv.setInt32(cur.asyncBase, 1, true); // UNWINDING
+      dv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true); // sp
+      dv.setBigInt64(cur.asyncBase + 8, ret, true); // resume_ret
+      return 0n;
+    }
     if (entry.threads.size > 1 && entry.instrumented && !entry.sigDepth && !cur.parked && !entry.pendingFork) {
       cur._sliceSc = (cur._sliceSc || 0) + 1;
       if ((cur._sliceSc & 63) === 0 && (cur._sliceSc >= 512 || performance.now() - cur._sliceStart >= 10)) {
@@ -1819,6 +1830,11 @@ export class Vmia {
         new DataView(entry.memory.buffer).setInt32(cur.asyncBase, 2, true);
         return -2; // KERNEL_SLICE_YIELD
       }
+      if (entry.yielded) {
+        entry.yielded = false;
+        new DataView(entry.memory.buffer).setInt32(entry.asyncBase, 2, true); // REWINDING
+        return -2; // KERNEL_SLICE_YIELD
+      }
       if (entry.pendingFork) {
         const {childProc, childPid} = entry.pendingFork;
         entry.pendingFork = null;
@@ -1903,7 +1919,7 @@ export class Vmia {
           dynamicAsyncBase: entry.dynamicAsyncBase,
           mappedBytes: childMem.buffer.byteLength >>> 0,
           instrumented: entry.instrumented, fpCastEmu: entry.fpCastEmu, stats: entry.stats,
-          pendingFork: null, snapCaptured: false,
+          pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
           dylink: childDylink, dylinkInfo: entry.dylinkInfo,
           isPicMain: entry.isPicMain, pendingDylinkInit: false,
           dlScratchBase: entry.dlScratchBase,
@@ -2054,6 +2070,7 @@ export class Vmia {
 
   #bytes() { return new Uint8Array((this.#memory ?? this.#exports.memory).buffer); }
   #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
+
 
   async #startMtWorkers(compiled, requestedWorkers) {
     const defaultCount = typeof navigator !== 'undefined' && navigator.hardwareConcurrency

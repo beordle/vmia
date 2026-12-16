@@ -136,6 +136,15 @@ const GuestFdResource *guest_file_resource(const GuestFileDescription *file) {
     return file ? &file->resource : NULL;
 }
 
+uint64_t guest_file_end(const GuestFileDescription *file) {
+    KernelStat status;
+    const GuestFdResource *resource = guest_file_resource(file);
+    if (!resource || !resource->ops || !resource->ops->stat || resource->ops->stat(resource->metadata, &status) ||
+        status.size < 0)
+        return UINT64_MAX;
+    return (uint64_t)status.size;
+}
+
 unsigned guest_file_guard_flags(const GuestFileDescription *file) { return file ? file->guard_flags : 0; }
 uint64_t guest_file_guard(const GuestFileDescription *file) { return file ? file->guard : 0; }
 void guest_file_set_guard(GuestFileDescription *file, uint64_t guard, unsigned flags) {
@@ -461,6 +470,29 @@ int guest_fd_add_guarded(GuestFdTable *table, GuestFdResource resource, uint64_t
     return install_free(table, 0, file, GUEST_FD_CLOEXEC);
 }
 
+int guest_fd_replace(GuestFdTable *table, int fd, GuestFdResource resource) {
+    if (!table || !in_range(fd)) {
+        guest_resource_close(resource);
+        return -LINUX_EBADF;
+    }
+    GuestFileDescription *file = guest_file_create(table, resource);
+    if (!file) return -LINUX_ENOMEM;
+    table_lock(table);
+    GuestFileDescription *before = table->entries[fd].file;
+    if (!before) {
+        table_unlock(table);
+        guest_file_release(file);
+        return -LINUX_EBADF;
+    }
+    file->guard = before->guard;
+    file->guard_flags = before->guard_flags;
+    file->nosigpipe = before->nosigpipe;
+    __atomic_store_n(&table->entries[fd].file, file, __ATOMIC_RELEASE);
+    table_unlock(table);
+    guest_file_release(before);
+    return 0;
+}
+
 int guest_fd_add_file(GuestFdTable *table, GuestFileDescription *file, unsigned flags) {
     if (file->guard_flags) {
         guest_file_release(file);
@@ -581,6 +613,48 @@ int guest_fd_set_flags(GuestFdTable *table, int fd, unsigned flags) {
     GuestFileDescription *file = table->entries[fd].file;
     int error = !file ? -LINUX_EBADF : file->guard_flags && !(flags & GUEST_FD_CLOEXEC) ? -LINUX_EPERM : 0;
     if (!error) table->entries[fd].flags = flags & GUEST_FD_CLOEXEC;
+    table_unlock(table);
+    return error;
+}
+
+int guest_fd_change_guard(GuestFdTable *table, int fd,
+                          int has_old, uint64_t old_guard, unsigned old_flags,
+                          int has_new, uint64_t new_guard, unsigned new_flags,
+                          int has_fdflags, int *fdflags) {
+    if (!table || !in_range(fd)) return -LINUX_EBADF;
+    if ((has_old && (!old_guard || !old_flags || (old_flags & ~GUEST_FD_GUARD_ALL))) ||
+        (!has_old && old_flags) ||
+        (has_new && (!new_guard || !new_flags || (new_flags & ~GUEST_FD_GUARD_ALL))) ||
+        (!has_new && new_flags))
+        return -LINUX_EINVAL;
+    table_lock(table);
+    GuestFileDescription *file = table->entries[fd].file;
+    int error = 0;
+    if (!file) {
+        error = -LINUX_EBADF;
+    } else if (!file->guard_flags) {
+        if (has_old || !has_new) error = -LINUX_EINVAL;
+    } else {
+        if (!has_old || file->guard != old_guard || file->guard_flags != old_flags)
+            error = -LINUX_EPERM;
+    }
+    if (!error) {
+        if (has_new) {
+            file->guard = new_guard;
+            file->guard_flags = new_flags;
+            table->entries[fd].flags |= GUEST_FD_CLOEXEC;
+        } else {
+            file->guard = 0;
+            file->guard_flags = 0;
+        }
+        if (has_fdflags && fdflags) {
+            if (!has_new) {
+                if (*fdflags & 1) table->entries[fd].flags |= GUEST_FD_CLOEXEC;
+                else table->entries[fd].flags &= ~GUEST_FD_CLOEXEC;
+            }
+            *fdflags = (table->entries[fd].flags & GUEST_FD_CLOEXEC) ? 1 : 0;
+        }
+    }
     table_unlock(table);
     return error;
 }

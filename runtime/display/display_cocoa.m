@@ -2,7 +2,9 @@
 
 #import <Cocoa/Cocoa.h>
 #import <IOSurface/IOSurface.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -70,6 +72,7 @@ static uint32_t mac_keycode_to_linux(unsigned short kc) {
         [0x32] = 41,  // `
         [0x33] = 14,  // BackSpace
         [0x35] = 1,   // Escape
+        [0x36] = 126, // Right Command -> Right Super
         [0x37] = 125, // Left Command -> Super
         [0x38] = 42,  // Left Shift
         [0x39] = 58,  // CapsLock
@@ -183,6 +186,7 @@ typedef struct {
 struct CocoaDisplay {
     HostDisplayCallbacks cb;
     NSMutableDictionary<NSNumber *, VmiaWindowController *> *windows;
+    id sys_event_monitor;
     char dump_png_path[512];
     int dumped_png;
     int stopped;
@@ -361,14 +365,74 @@ static void release_frame_slot_locked(VmiaFrameSlot *slot) {
 - (void)otherMouseDown:(NSEvent *)e { [self sendButton:DISPLAY_BTN_MIDDLE pressed:1 event:e]; }
 - (void)otherMouseUp:(NSEvent *)e   { [self sendButton:DISPLAY_BTN_MIDDLE pressed:0 event:e]; }
 
+static uint32_t cocoa_phase_to_display(NSEventPhase phase) {
+    switch (phase) {
+    case NSEventPhaseBegan:      return DISPLAY_PHASE_BEGAN;
+    case NSEventPhaseChanged:    return DISPLAY_PHASE_CHANGED;
+    case NSEventPhaseEnded:      return DISPLAY_PHASE_ENDED;
+    case NSEventPhaseCancelled:  return DISPLAY_PHASE_CANCELLED;
+    case NSEventPhaseMayBegin:   return DISPLAY_PHASE_MAY_BEGIN;
+    default:                     return DISPLAY_PHASE_NONE;
+    }
+}
+
+static uint32_t cocoa_momentum_to_display(NSEventPhase phase) {
+    switch (phase) {
+    case NSEventPhaseBegan:   return 1;
+    case NSEventPhaseChanged: return 2;
+    case NSEventPhaseEnded:   return 3;
+    default:                  return 0;
+    }
+}
+
 - (void)scrollWheel:(NSEvent *)e {
-    if (!_display || !_display->cb.on_pointer_axis) return;
+    if (!_display) return;
     uint32_t t = cocoa_now_ms();
+    if (_display->cb.on_scroll_precise) {
+        int precise = e.hasPreciseScrollingDeltas ? 1 : 0;
+        uint32_t phase = cocoa_phase_to_display(e.phase);
+        uint32_t momentum = cocoa_momentum_to_display(e.momentumPhase);
+        _display->cb.on_scroll_precise(_display->cb.ctx, _winId, e.scrollingDeltaX, e.scrollingDeltaY,
+                                       phase, momentum, precise, t);
+        return;
+    }
+    if (!_display->cb.on_pointer_axis) return;
     double mul = e.hasPreciseScrollingDeltas ? 1.0 : 12.0;
     if (e.scrollingDeltaY != 0.0)
         _display->cb.on_pointer_axis(_display->cb.ctx, _winId, DISPLAY_AXIS_VERTICAL, -e.scrollingDeltaY * mul, t);
     if (e.scrollingDeltaX != 0.0)
         _display->cb.on_pointer_axis(_display->cb.ctx, _winId, DISPLAY_AXIS_HORIZONTAL, -e.scrollingDeltaX * mul, t);
+}
+
+- (void)magnifyWithEvent:(NSEvent *)e {
+    if (!_display || !_display->cb.on_gesture) return;
+    _display->cb.on_gesture(_display->cb.ctx, _winId, DISPLAY_GESTURE_MAGNIFY,
+                            e.magnification, 0, cocoa_phase_to_display(e.phase), cocoa_now_ms());
+}
+
+- (void)rotateWithEvent:(NSEvent *)e {
+    if (!_display || !_display->cb.on_gesture) return;
+    _display->cb.on_gesture(_display->cb.ctx, _winId, DISPLAY_GESTURE_ROTATE,
+                            e.rotation, 0, cocoa_phase_to_display(e.phase), cocoa_now_ms());
+}
+
+- (void)swipeWithEvent:(NSEvent *)e {
+    if (!_display || !_display->cb.on_gesture) return;
+    uint32_t mask = 0;
+    if (e.deltaX > 0) mask = 8u;      // right
+    else if (e.deltaX < 0) mask = 4u; // left
+    else if (e.deltaY > 0) mask = 1u; // up
+    else if (e.deltaY < 0) mask = 2u; // down
+    if (!mask) return;
+    _display->cb.on_gesture(_display->cb.ctx, _winId, DISPLAY_GESTURE_SWIPE,
+                            1.0, mask, DISPLAY_PHASE_ENDED, cocoa_now_ms());
+}
+
+- (void)smartMagnifyWithEvent:(NSEvent *)e {
+    (void)e;
+    if (!_display || !_display->cb.on_gesture) return;
+    _display->cb.on_gesture(_display->cb.ctx, _winId, DISPLAY_GESTURE_SMART_MAGNIFY,
+                            0.0, 0, DISPLAY_PHASE_NONE, cocoa_now_ms());
 }
 
 - (void)sendRawKey:(NSEvent *)e pressed:(uint32_t)pressed {
@@ -1133,6 +1197,22 @@ static char *hal_clipboard_get_text(void *ctx, size_t *out_len) {
     return res;
 }
 
+static void hal_open_url(void *ctx, const char *url) {
+    (void)ctx;
+    if (!url) return;
+    if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0) return;
+    char *copy = strdup(url);
+    if (!copy) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSString *str = [NSString stringWithUTF8String:copy];
+            NSURL *nsurl = str ? [NSURL URLWithString:str] : nil;
+            if (nsurl) [[NSWorkspace sharedWorkspace] openURL:nsurl];
+        }
+        free(copy);
+    });
+}
+
 static int32_t hal_get_scale(void *ctx) {
     CocoaDisplay *d = ctx;
     return (d && d->scale > 0) ? d->scale : 1;
@@ -1179,8 +1259,46 @@ CocoaDisplay *cocoa_display_create(const char *dump_png) {
     return d;
 }
 
+static int cocoa_media_key_to_hid(int keyCode, uint16_t *outPage, uint16_t *outUsage) {
+    switch (keyCode) {
+    case 0:  *outPage = 0x0c; *outUsage = 0x00e9; return 1; // NX_KEYTYPE_SOUND_UP
+    case 1:  *outPage = 0x0c; *outUsage = 0x00ea; return 1; // NX_KEYTYPE_SOUND_DOWN
+    case 2:  *outPage = 0x0c; *outUsage = 0x006f; return 1; // NX_KEYTYPE_BRIGHTNESS_UP
+    case 3:  *outPage = 0x0c; *outUsage = 0x0070; return 1; // NX_KEYTYPE_BRIGHTNESS_DOWN
+    case 7:  *outPage = 0x0c; *outUsage = 0x00e2; return 1; // NX_KEYTYPE_MUTE
+    case 14: *outPage = 0x0c; *outUsage = 0x00b8; return 1; // NX_KEYTYPE_EJECT
+    case 16: *outPage = 0x0c; *outUsage = 0x00cd; return 1; // NX_KEYTYPE_PLAY
+    case 17:
+    case 19: *outPage = 0x0c; *outUsage = 0x00b5; return 1; // NX_KEYTYPE_NEXT / FAST
+    case 18:
+    case 20: *outPage = 0x0c; *outUsage = 0x00b6; return 1; // NX_KEYTYPE_PREVIOUS / REWIND
+    case 21: *outPage = 0xff01; *outUsage = 0x0009; return 1; // NX_KEYTYPE_ILLUMINATION_UP
+    case 22: *outPage = 0xff01; *outUsage = 0x0008; return 1; // NX_KEYTYPE_ILLUMINATION_DOWN
+    default: return 0;
+    }
+}
+
 void cocoa_display_set_callbacks(CocoaDisplay *d, const HostDisplayCallbacks *cb) {
-    if (d && cb) d->cb = *cb;
+    if (!d || !cb) return;
+    d->cb = *cb;
+    if (d->cb.on_consumer_key && !d->sys_event_monitor) {
+        d->sys_event_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskSystemDefined
+            handler:^NSEvent *(NSEvent *e) {
+                if (e.type == NSEventTypeSystemDefined && e.subtype == 8 && d->cb.on_consumer_key && [NSApp keyWindow]) {
+                    int keyCode = (int)((e.data1 & 0xFFFF0000) >> 16);
+                    int keyFlags = (int)(e.data1 & 0x0000FFFF);
+                    int state = (keyFlags & 0xFF00) >> 8;
+                    if (state == 0x0A || state == 0x0B) {
+                        uint16_t page = 0, usage = 0;
+                        if (cocoa_media_key_to_hid(keyCode, &page, &usage)) {
+                            d->cb.on_consumer_key(d->cb.ctx, 1, page, usage, state == 0x0A ? 1u : 0u, cocoa_now_ms());
+                            return nil;
+                        }
+                    }
+                }
+                return e;
+            }];
+    }
 }
 
 HostDisplayHal cocoa_display_hal(CocoaDisplay *d) {
@@ -1202,6 +1320,7 @@ HostDisplayHal cocoa_display_hal(CocoaDisplay *d) {
         .get_screen_size         = hal_get_screen_size,
         .clipboard_set_text      = hal_clipboard_set_text,
         .clipboard_get_text      = hal_clipboard_get_text,
+        .open_url                = hal_open_url,
     };
 }
 
@@ -1236,6 +1355,10 @@ void cocoa_display_stop(CocoaDisplay *d) {
 void cocoa_display_destroy(CocoaDisplay *d) {
     if (!d) return;
     @autoreleasepool {
+        if (d->sys_event_monitor) {
+            [NSEvent removeMonitor:d->sys_event_monitor];
+            d->sys_event_monitor = nil;
+        }
         for (NSNumber *key in [d->windows allKeys]) {
             VmiaWindowController *ctrl = d->windows[key];
             ctrl->_display = NULL;
@@ -1349,4 +1472,132 @@ int cocoa_xwd_to_png(const char *xwd_path, const char *png_path) {
         }
     }
     return ok;
+}
+
+int cocoa_clipboard_poll(int64_t *last_change_count, char *out_buf, size_t out_cap, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!last_change_count || !out_buf || !out_cap) return 0;
+    int changed = 0;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        int64_t cc = (int64_t)pb.changeCount;
+        if (cc != *last_change_count) {
+            *last_change_count = cc;
+            NSString *str = [pb stringForType:NSPasteboardTypeString];
+            if (str) {
+                NSData *data = [str dataUsingEncoding:NSUTF8StringEncoding];
+                if (data && data.length > 0) {
+                    size_t n = data.length < out_cap ? (size_t)data.length : out_cap;
+                    memcpy(out_buf, data.bytes, n);
+                    if (out_len) *out_len = n;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+void cocoa_clipboard_write(const char *utf8, size_t len, int64_t *last_change_count) {
+    if (!utf8 || !len) return;
+    @autoreleasepool {
+        NSString *str = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+        if (str) {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:str forType:NSPasteboardTypeString];
+            if (last_change_count) *last_change_count = (int64_t)pb.changeCount;
+        }
+    }
+}
+
+void cocoa_open_url(const char *url) {
+    if (!url) return;
+    if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0) return;
+    @autoreleasepool {
+        NSString *str = [NSString stringWithUTF8String:url];
+        NSURL *nsurl = str ? [NSURL URLWithString:str] : nil;
+        if (nsurl) [[NSWorkspace sharedWorkspace] openURL:nsurl];
+    }
+}
+
+int cocoa_plist_icon_file(const void *plist_bytes, size_t plist_len, char *out_name, size_t out_cap) {
+    if (!plist_bytes || !plist_len || !out_name || out_cap < 2) return 0;
+    out_name[0] = '\0';
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytesNoCopy:(void *)plist_bytes length:plist_len freeWhenDone:NO];
+        id plist = [NSPropertyListSerialization propertyListWithData:data
+                                                             options:NSPropertyListImmutable
+                                                              format:NULL
+                                                               error:nil];
+        if (![plist isKindOfClass:[NSDictionary class]]) return 0;
+        NSDictionary *dict = (NSDictionary *)plist;
+        if ([dict[@"LSUIElement"] respondsToSelector:@selector(boolValue)] && [dict[@"LSUIElement"] boolValue])
+            return 0;
+        if ([dict[@"LSBackgroundOnly"] respondsToSelector:@selector(boolValue)] && [dict[@"LSBackgroundOnly"] boolValue])
+            return 0;
+        NSString *icon = dict[@"CFBundleIconFile"];
+        if (![icon isKindOfClass:[NSString class]] || icon.length == 0)
+            icon = dict[@"CFBundleIconName"];
+        if (![icon isKindOfClass:[NSString class]] || icon.length == 0) return 0;
+        const char *utf8 = [icon UTF8String];
+        if (!utf8 || !*utf8 || strchr(utf8, '/')) return 0;
+        int has_ext = strchr(utf8, '.') != NULL;
+        int n = snprintf(out_name, out_cap, has_ext ? "%s" : "%s.icns", utf8);
+        return (n > 0 && (size_t)n < out_cap) ? 1 : 0;
+    }
+}
+
+void cocoa_set_dock_icon_data(const void *image_bytes, size_t image_len) {
+    if (!image_bytes || !image_len) return;
+    typedef int (*CoreDockGetProcessContextFn)(CGContextRef *, CGRect *);
+    CoreDockGetProcessContextFn get_ctx =
+        (CoreDockGetProcessContextFn)dlsym(RTLD_DEFAULT, "CoreDockGetProcessContext");
+    if (!get_ctx) return;
+    CGImageRef best = NULL;
+    @autoreleasepool {
+        CFDataRef cfdata = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)image_bytes, (CFIndex)image_len);
+        if (!cfdata) return;
+        CGImageSourceRef src = CGImageSourceCreateWithData(cfdata, NULL);
+        CFRelease(cfdata);
+        if (!src) return;
+        size_t count = CGImageSourceGetCount(src);
+        size_t best_area = 0;
+        for (size_t i = 0; i < count; ++i) {
+            CGImageRef img = CGImageSourceCreateImageAtIndex(src, i, NULL);
+            if (!img) continue;
+            size_t area = CGImageGetWidth(img) * CGImageGetHeight(img);
+            if (!best || area > best_area) {
+                if (best) CGImageRelease(best);
+                best = img;
+                best_area = area;
+            } else {
+                CGImageRelease(img);
+            }
+        }
+        CFRelease(src);
+    }
+    if (!best) return;
+    void (^draw_icon)(void) = ^{
+        CGContextRef ctx = NULL;
+        CGRect rect = CGRectZero;
+        if (get_ctx(&ctx, &rect) == 0 && ctx) {
+            CGContextClearRect(ctx, rect);
+            CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+            CGContextDrawImage(ctx, rect, best);
+            CGContextFlush(ctx);
+        }
+    };
+    // Apply after guest completes WindowServer/LaunchServices check-in, and once more
+    // shortly after in case cold-start check-in finishes slightly later.
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    CGImageRetain(best);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), q, ^{
+        draw_icon();
+        CGImageRelease(best);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3000 * NSEC_PER_MSEC)), q, ^{
+        draw_icon();
+        CGImageRelease(best);
+    });
 }

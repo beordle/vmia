@@ -212,7 +212,6 @@ static int build_program(KernelProgram *program) {
     worker.exec_memory = (GuestMemory){.page_size = worker.memory.page_size, .objects = worker.memory.objects};
     worker.exec_space = (DarwinX86Memory){0};
     int error = darwin_x86_memory_init(&worker.exec_space, &worker.exec_memory);
-    worker.exec_space.snapshots = worker.space.snapshots;
     if (!error && darwin_x86_program_load(&worker.exec_space, darwin_guest_process()->instance, program,
                                           &worker.model, &worker.exec_entry, &worker.exec_stack))
         error = -LINUX_ENOMEM;
@@ -242,7 +241,6 @@ static void after_fork(int child) {
     if (child) {
         x86_shadow_thread_alone(worker.shadow, darwin_x86_shadow_current());
         darwin_snapshot_gate_forked();
-        worker.space.snapshots = 0; // its next program goes where any other process's does
         forked_child = 1;
     }
     x86_shadow_unlock(worker.shadow);
@@ -496,7 +494,7 @@ const DebugOptionInfo *const instance_debug_options[] = {x86_shadow_debug_option
 // The x86_64 slice has no App Sandbox: the worker is this executable itself (it enters Seatbelt).
 static const char *const sandboxes[] = {"none", NULL};
 const RunHost instance_host = {.platform = "linux/amd64", .sandboxes = sandboxes, .empty_root = true, .pack_root = true,
-                               .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
+                               .cache_policy = true, .serial = true, .names = true, .detach = true, .exec = true, .snapshot = true,
                                .publish = true, .gui = true, .gpu = true, .audio = true};
 
 // ---- Snapshots (core/snapshot/snapshot.h, host/darwin/snapshot_gate.h) ----------------------------
@@ -944,7 +942,6 @@ int darwin_worker_main(const WorkerStart *start) {
     worker.memory.page_size = guest_abi_x86_64.page_size;
     if ((size_t)getpagesize() != worker.memory.page_size) return report("Darwin x86_64 must provide 4 KiB pages");
     if (darwin_x86_memory_init(&worker.space, &worker.memory)) return report("cannot reserve the guest address space");
-    worker.space.snapshots = snapshots;
 
     // The process's first thread, before any other runs.
     main_thread.thread = (DarwinGuestThread){.task = {.process = darwin_guest_process()}, .tid = (int32_t)getpid()};
@@ -967,7 +964,7 @@ int darwin_worker_main(const WorkerStart *start) {
     KernelProcess *process = darwin_guest_process();
     if (start->gpu != RUN_GPU_OFF) {
         char why[160] = "cannot initialize GPU";
-        DarwinGles *gles = darwin_gles_start(why, sizeof(why));
+        DarwinGles *gles = start->gpu == RUN_GPU_ON ? darwin_gles_start(why, sizeof(why)) : darwin_gles_start_lazy();
         if (!gles) {
             if (start->gpu == RUN_GPU_ON) return report(why);
         } else {

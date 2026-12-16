@@ -13,9 +13,31 @@ from wasm_strip_debug import strip
 
 ROOT = Path(__file__).resolve().parents[2]
 EMBED = ROOT / "runtime/embed"
-MODULES = ("sdk.mjs", "js/vmia.mjs", "js/net.mjs", "js/mt_worker.mjs", "js/postcopy.mjs",
-           "js/webrtc_postcopy.mjs", "js/wasm_fpcast_emu.mjs", "js/wasm_stream_instrument.mjs",
-           "js/wasm_dylink.mjs", "wisp/client.mjs", "wisp/protocol.mjs")
+# A module the SDK ships is one sdk.mjs reaches by a relative specifier: a static or dynamic import,
+# or new URL('./x.mjs', import.meta.url) (the threads' worker). They are found by following those
+# from sdk.mjs, not listed: a list fell behind once (js/wasm_dylink.mjs), and the page and the
+# package then failed to load.
+COMMENT = re.compile(r"/\*[\s\S]*?\*/|^[ \t]*//[^\n]*", re.M)
+REFERENCE = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(\s*|\bnew\s+URL\s*\(\s*)(['"])(\.{1,2}/[^'"]+\.mjs)\1""")
+
+
+def modules(root=EMBED, entry="sdk.mjs"):
+    found, pending = [], [entry]
+    while pending:
+        name = pending.pop()
+        if name in found:
+            continue
+        path = (root / name).resolve()
+        if root.resolve() not in path.parents or not path.is_file():
+            raise SystemExit(f"wasm_sdk: {name}: not a module under {root}")
+        found.append(name)
+        code = COMMENT.sub("", path.read_text())
+        for _, spec in REFERENCE.findall(code):
+            pending.append((path.parent / spec).resolve().relative_to(root.resolve()).as_posix())
+    return sorted(found)
+
+
+MODULES = tuple(modules())
 
 
 def stage(out, source, binaries):

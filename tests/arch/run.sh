@@ -11,7 +11,8 @@
 # its guest_*.c run translated code on an aarch64 CPU: built by zig for aarch64 Linux and run under
 # qemu-aarch64 as each CPU of QEMU_CPUS (default: cortex-a57, without LSE, so the translator
 # emulates it; neoverse-n1, with it; max), or natively on an aarch64 Linux host. Skipped, and
-# said so, where neither zig nor qemu-aarch64 (on another host) is found. An aarch64 guest_*.c or
+# said so, where neither zig nor qemu-aarch64 (on another host) is found, or that qemu is older than
+# 8.0 (its page tracking cannot hold the engine's reservations). An aarch64 guest_*.c or
 # engine_*.c whose source names ENGINE_THREADED (or engine_tier.h) is built and run a second time
 # with it 1, as NAME.threaded: its guests in the threaded tier (arch/aarch64/threaded.h) instead of
 # translated.
@@ -106,6 +107,17 @@ if [ -n "$guests" ]; then
     if [ "$runner" = none ] || ! command -v "$zig" >/dev/null 2>&1; then
         printf '%s guest tests skipped: needs zig and qemu-%s (or an %s host)\n' "$arch" "$arch" "$arch"
         guests=
+    elif [ -n "$runner" ]; then
+        # QEMU before 8.0 keeps a descriptor for every page a guest reserves, so the engine's windows
+        # (a chunked window reserves 2^40 bytes) grow it past 9 GiB in seconds: engine_window and
+        # engine_threaded_diff did under 6.2 (Ubuntu 22.04) and 7.2 (Debian 12), and the machine ran out
+        # of memory; 6.2 also fails engine_threads on neoverse-n1. 8.0 tracks pages by interval.
+        qemu_major=$("$runner" --version | sed -n '1s/.*version \([0-9][0-9]*\)\..*/\1/p')
+        if [ "${qemu_major:-0}" -lt 8 ]; then
+            printf '%s guest tests skipped: they need QEMU 8.0 or later, and this is %s\n' \
+                "$arch" "$("$runner" --version | head -n 1)"
+            guests=
+        fi
     fi
 fi
 translator=$(runtime_target_sources "$runtime" "arch-$arch-tests")

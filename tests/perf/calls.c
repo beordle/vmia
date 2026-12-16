@@ -22,7 +22,10 @@
 //   jcc         a loop of predictable conditional branches and no calls
 
 #define _GNU_SOURCE
+// CALLS_NO_UNWIND leaves `unwind` out, for a C library without setjmp (plain WASI: five.c).
+#ifndef CALLS_NO_UNWIND
 #include <setjmp.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +96,7 @@ static uint64_t interp(uint64_t rounds) {
     }
 }
 
+#ifndef CALLS_NO_UNWIND
 static jmp_buf unwind_target;
 
 __attribute__((noinline)) static uint64_t descend(unsigned depth, uint64_t value) {
@@ -114,6 +118,7 @@ static uint64_t unwind(uint64_t rounds) {
     }
     return acc;
 }
+#endif
 
 // The leaf of ret-mono and ret-poly: never inlined, never a tail call.
 __attribute__((noinline)) static uint64_t leaf(uint64_t a) {
@@ -179,7 +184,9 @@ static int run(const char *name, unsigned scale) {
     }
     else if (!strcmp(name, "dispatch")) result = dispatch(20000000ull * scale);
     else if (!strcmp(name, "interp")) result = interp(4000000ull * scale);
+#ifndef CALLS_NO_UNWIND
     else if (!strcmp(name, "unwind")) result = unwind(1000000ull * scale);
+#endif
     else if (!strcmp(name, "ret-mono")) result = ret_mono(50000000ull * scale);
     else if (!strcmp(name, "ret-poly")) result = ret_poly(50000000ull * scale);
     else if (!strcmp(name, "ind-fixed")) result = ind_fixed(50000000ull * scale);

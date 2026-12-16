@@ -371,7 +371,11 @@ int darwin_space_init_like(DarwinGuestSpace *space, const DarwinGuestSpace *mode
     case DARWIN_SPACE_CHUNKED: return darwin_space_init_chunked(space, page, model->shift, model->arena);
     case DARWIN_SPACE_SUBPAGES: {
         int error = darwin_space_init_subpages(space);
-        if (!error) position_subpages(space, model->arena);
+        if (!error) {
+            position_subpages(space, model->arena);
+            space->lib_hint_low = model->lib_hint_low;
+            space->lib_hint_high = model->lib_hint_high;
+        }
         return error;
     }
     case DARWIN_SPACE_RESERVED: {
@@ -525,14 +529,20 @@ void *darwin_space_map(DarwinGuestSpace *space, void *hint, size_t size, int pro
         errno = ENOMEM;
         return MAP_FAILED;
     }
+    int took_top = 0;
     if (!(flags & MAP_FIXED)) {
         uint64_t aligned = (size + mask) & ~mask;
         uint64_t base = space->kind == DARWIN_SPACE_SUBPAGES ? space->arena : space->low;
-        if (aligned > space->next - base) {
-            errno = ENOMEM;
-            return MAP_FAILED;
+        if (start >= base && start <= space->next && aligned <= space->next - start && !(start & mask)) {
+            // Honor caller's non-fixed placement hint (e.g. main PIE at space->arena) without lowering top cursor.
+        } else {
+            if (aligned > space->next - base) {
+                errno = ENOMEM;
+                return MAP_FAILED;
+            }
+            start = space->next - aligned;
+            took_top = 1;
         }
-        start = space->next - aligned;
     }
     if (start < space->low || start > space->high - size || (start & mask)) {
         errno = ENOMEM;
@@ -544,7 +554,7 @@ void *darwin_space_map(DarwinGuestSpace *space, void *hint, size_t size, int pro
         if (!errno) errno = error == -LINUX_ENOMEM ? ENOMEM : EINVAL; // else the host's call's own
         return MAP_FAILED;
     }
-    if (!(flags & MAP_FIXED)) space->next = start; // a fixed program's segments lie where they are
+    if (took_top) space->next = start; // a fixed or bottom-hinted program leaves the top-down cursor intact
     return (void *)(uintptr_t)start;
 }
 
@@ -770,6 +780,7 @@ MmSpace darwin_space_mm(DarwinGuestSpace *space) {
                                      : (space->kind == DARWIN_SPACE_CHUNKED ? space->window.arena_end : 0);
     return (MmSpace){.memory = &space->memory, .low = space->low, .high = space->high, .use_window_arena = 1,
                      .arena_low = space->arena_low, .arena_end = space->kind == DARWIN_SPACE_SUBPAGES ? space->top : aend,
+                     .lib_hint_low = space->lib_hint_low, .lib_hint_high = space->lib_hint_high,
                      .host = &window_mm_host, .context = space};
 }
 
@@ -779,9 +790,9 @@ int darwin_guest_read_page(void *context, const void *address, void *page, size_
     kern_return_t result = mach_vm_read_overwrite(mach_task_self(), (uintptr_t)address, size,
                                                   (uintptr_t)page, &copied);
     if (result == KERN_SUCCESS && copied == size) return 0;
-    // ELF loaders reserve file spans that can extend beyond the last backed page. The core
-    // keeps their address range and subsequent overlays while omitting pages with no backing.
-    if (result == KERN_INVALID_ADDRESS) {
+    // Loaders and database/cache mmaps can have pages beyond truncated EOF or host-guarded
+    // sub-pages; treat unbacked/inaccessible pages as zero so whole-system snapshots succeed.
+    if (result == KERN_INVALID_ADDRESS || result == KERN_PROTECTION_FAILURE || result == KERN_MEMORY_ERROR) {
         memset(page, 0, size);
         return 0;
     }

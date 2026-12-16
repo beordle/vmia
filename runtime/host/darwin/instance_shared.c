@@ -135,15 +135,20 @@ static int import_child_exit(KernelLocalInstance *local, const KernelPidRecord *
     return -1;
 }
 
-static void import_exits(KernelLocalInstance *local);
+static int import_exits(KernelLocalInstance *local, int force_reap);
 
 // One thread imports at a time: what it found the epoch at, it records once it is done.
 static pthread_mutex_t import_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void darwin_instance_shared_import(KernelLocalInstance *local) {
+    (void)darwin_instance_shared_import_if_needed(local, 1);
+}
+
+int darwin_instance_shared_import_if_needed(KernelLocalInstance *local, int force_reap) {
     pthread_mutex_lock(&import_lock);
-    import_exits(local);
+    int retry = import_exits(local, force_reap);
     pthread_mutex_unlock(&import_lock);
+    return retry;
 }
 
 void darwin_instance_shared_before_fork(void) { pthread_mutex_lock(&import_lock); }
@@ -155,9 +160,17 @@ void darwin_instance_shared_forked(void) {
     pthread_mutex_init(&import_lock, NULL);
 }
 
-static void import_exits(KernelLocalInstance *local) {
-    JobReply reply;
-    if (member_job(JOB_INSTANCE_DEATH_EPOCH, 0, &reply) || (uint32_t)reply.value == death_epoch) return;
+static int import_exits(KernelLocalInstance *local, int force_reap) {
+    uint32_t target_epoch = local->shared
+        ? atomic_load_explicit(&local->shared->death_epoch, memory_order_acquire)
+        : 0;
+    if (!local->shared || target_epoch == death_epoch) {
+        if (!force_reap) return 0;
+        JobReply reply;
+        if (member_job(JOB_INSTANCE_DEATH_EPOCH, 0, &reply)) return 0;
+        target_epoch = (uint32_t)reply.value;
+        if (target_epoch == death_epoch) return 0;
+    }
     int retry = 0;
     for (int pass = 0; pass < 4; ++pass) {
         int32_t ids[32], after = 0;
@@ -193,7 +206,8 @@ static void import_exits(KernelLocalInstance *local) {
         }
         if (!imported) break;
     }
-    if (!retry) death_epoch = (uint32_t)reply.value;
+    if (!retry) death_epoch = target_epoch;
+    return retry ? 1 : 0;
 }
 
 // The relay publishes native readiness and imports the ends the supervisor's kqueue attests.
@@ -326,8 +340,9 @@ int darwin_instance_shared_attach(KernelLocalInstance *local, int broker) {
     local->processes.lock_host = getpid();
     int32_t pid = reply.value;
     int restoring = reply.restoring;
-    if (!restoring && debug_option("boot-clock")) {
-        // One origin for PID 1 and later exec workers. A fork inherits it.
+    if (!restoring && debug_option("boot-clock") && !kernel_clock_published(&shared->clock)) {
+        // One origin for PID 1 and later exec workers. A fork inherits it. Not in a restored
+        // instance, whose clock the restore set and the exec worker took (kernel_clock_join).
         kernel_ptable_lock_word(&local->processes, &shared->power.lock);
         if (!shared->boot_mono_ns) {
             int64_t t[2];

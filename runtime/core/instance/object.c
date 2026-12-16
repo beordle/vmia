@@ -79,7 +79,8 @@ static int retire_if_unheld(KernelObjectTable *table, KernelObjectRecord *record
         // they hold the tmpfs lock. Queue the backing references for a worker to release.
         record->next_free = atomic_load(&table->retired_descriptions);
         atomic_store(&table->retired_descriptions, (uint32_t)(record - table->records) + 1);
-    } else if (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY) {
+    } else if (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY ||
+               record->kind == KERNEL_OBJECT_DARWIN_SEMAPHORE) {
         record->next_free = table->retired_darwin_backings;
         table->retired_darwin_backings = (uint32_t)(record - table->records) + 1;
     } else {
@@ -266,7 +267,7 @@ int kernel_object_darwin_memory_reference(KernelObjects *view, KernelObjectId id
     KernelObjectRecord *record = record_of(view->table, id);
     KernelObjectHold *hold = record &&
         (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY ||
-         record->kind == KERNEL_OBJECT_DARWIN_FILEPORT) ?
+         record->kind == KERNEL_OBJECT_DARWIN_FILEPORT || record->kind == KERNEL_OBJECT_DARWIN_SEMAPHORE) ?
         hold_of(view->table, id.index, view->processes->self, NULL) : NULL;
     int error = !hold ? -LINUX_ESTALE : hold->receipts == UINT32_MAX ? -LINUX_ENOSPC : 0;
     if (!error) ++hold->receipts;
@@ -279,7 +280,7 @@ int kernel_object_darwin_backing_attach(KernelObjects *view, KernelObjectId id) 
     KernelObjectRecord *record = record_of(view->table, id);
     KernelObjectHold *hold = record &&
         (record->kind == KERNEL_OBJECT_DARWIN_SURFACE || record->kind == KERNEL_OBJECT_DARWIN_MEMORY ||
-         record->kind == KERNEL_OBJECT_DARWIN_FILEPORT) ?
+         record->kind == KERNEL_OBJECT_DARWIN_FILEPORT || record->kind == KERNEL_OBJECT_DARWIN_SEMAPHORE) ?
         ensure_hold(view->table, id.index, view->processes->self) : NULL;
     int error = !hold ? -LINUX_ESTALE : hold->receipts == UINT32_MAX ? -LINUX_ENOSPC : 0;
     if (!error) ++hold->receipts;

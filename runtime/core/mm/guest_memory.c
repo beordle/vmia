@@ -27,6 +27,26 @@ size_t guest_memory_piece(const GuestMemory *memory, uint64_t address, size_t re
     return requested;
 }
 
+// No more of `bytes` from `address` of `region`, a shared mapping of a file, than lies below the end
+// of the file, its last page whole: past it, Linux's page fault finds no page of the file, which is
+// SIGBUS to the guest's instructions and EFAULT to a system call's copy (tests/linux/smoke.c,
+// memfd-sparse-map-efault). There the host's mapping is the file's own object, which faults past its
+// end (a POSIX host's mmap of a memfd or file) or would hold a page the file does not (a Windows
+// section's capacity), where a copy cannot take the fault: the copy stops here instead. Only shared
+// mappings ask the file (GuestMapping.end, a stat): a private one is the process's own memory on the
+// hosts that copy it (Windows) and is left as it was, so that a system call's copy from a mapped
+// library's pages asks nothing.
+static uint64_t within_file(const GuestMemory *memory, const GuestRegion *region, uint64_t address, uint64_t bytes) {
+    if (!bytes || !(region->permissions & GUEST_SHARED) || !region->mapping.file || !region->mapping.end) return bytes;
+    uint64_t size = region->mapping.end(region->mapping.file);
+    if (size == UINT64_MAX) return bytes;
+    uint64_t page = memory->page_size ? memory->page_size : 4096;
+    uint64_t end = size > UINT64_MAX - (page - 1) ? UINT64_MAX : (size + page - 1) & ~(page - 1);
+    uint64_t at = region->mapping.offset + (address - region->start.value);
+    if (at >= end) return 0;
+    return bytes < end - at ? bytes : end - at;
+}
+
 static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned required,
                            const GuestRegion **region) {
     *region = &memory->stack;
@@ -36,7 +56,7 @@ static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned
         const GuestRegion *found = region_bound(memory, address, NULL, &probes);
         if (found) {
             *region = found;
-            bytes = available(*found, address, required);
+            bytes = within_file(memory, found, address, available(*found, address, required));
         }
         mm_measure(MM_ACCESS, memory->region_count, probes, !bytes);
         return bytes;
@@ -46,6 +66,7 @@ static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned
         *region = guest_region_at(memory, index);
         bytes = available(**region, address, required);
     }
+    bytes = within_file(memory, *region, address, bytes);
     mm_measure(MM_ACCESS, memory->region_count, index, !bytes);
     return bytes;
 }

@@ -13,6 +13,7 @@
 #include "core/task/task.h"
 #include "core/util/debug_options.h"
 
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -398,12 +399,9 @@ static int watch_write_through(void *context, uint64_t address, const void *byte
 
 static void drop_code_locked(void *context, uint64_t start, uint64_t size);
 
-static int64_t watch_now(void) { return kernel_clock_monotonic_ns(); }
-
 static const ShadowWatchOps watch_ops = {
     .protect = watch_protect,
     .drop_code = drop_code_locked,
-    .now_ns = watch_now,
     .check = 1, // X86TranslateRequest.check_source
 };
 
@@ -612,6 +610,10 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
     const char *unused;
     if (!why) why = &unused;
     X86ShadowHost with = *host;
+    if (!with.monotonic_ns) {
+        *why = "the host gives the engine no monotonic clock (X86ShadowHost.monotonic_ns)";
+        return NULL;
+    }
     if (!with.insn.read_tsc) with.insn.read_tsc = guest_clock_counter;
     if (!x86_insn_policy_supported(&with.policy, &with.insn)) {
         *why = "the instruction policy emulates RDRAND or RDSEED and the host gives no random bytes";
@@ -688,6 +690,7 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
     }
     if (engine->host.shared) share_start(engine);
     engine->watch_ops = watch_ops;
+    engine->watch_ops.now_ns = engine->host.monotonic_ns; // the watch's pace: the host's clock
     if (engine->host.write_guest) engine->watch_ops.write_through = watch_write_through;
     shadow_watch_init(&engine->watch, &engine->watch_ops, engine, engine->host.memory, X86_PAGE_SIZE);
     // --debug shadow-unchecked: no page is checked (engine/shadow/watch.h), whatever the guest does.
@@ -1012,6 +1015,36 @@ static X86Block *indexed_block_at(X86ShadowSpace *engine, uintptr_t pc, int forg
     return NULL;
 }
 
+static void code_region_mark(X86ShadowSpace *engine, uint64_t start, uint64_t end) {
+    if (end <= start) return;
+    uint64_t r0 = start >> 20, r1 = (end - 1) >> 20;
+    if (r1 - r0 >= 4096u) {
+        memset(engine->code_region_bits, 0xff, sizeof(engine->code_region_bits));
+        return;
+    }
+    for (uint64_t r = r0; r <= r1; ++r) {
+        unsigned bit = (unsigned)(r & 4095u);
+        engine->code_region_bits[bit >> 6] |= UINT64_C(1) << (bit & 63u);
+    }
+}
+
+static int code_region_may_overlap(const X86ShadowSpace *engine, uint64_t start, uint64_t end) {
+    if (end <= start) return 0;
+    uint64_t r0 = start >> 20, r1 = (end - 1) >> 20;
+    if (r1 - r0 >= 4096u) return 1;
+    for (uint64_t r = r0; r <= r1; ++r) {
+        unsigned bit = (unsigned)(r & 4095u);
+        if (engine->code_region_bits[bit >> 6] & (UINT64_C(1) << (bit & 63u))) return 1;
+    }
+    return 0;
+}
+
+static size_t find_site_bank(const X86ShadowSpace *engine, uintptr_t pc) {
+    for (size_t i = 0; i < engine->bank_count; ++i)
+        if (pc - (uintptr_t)engine->banks[i] < X86_BANK_BYTES) return i;
+    return engine->bank_count;
+}
+
 static X86Block *record_block(X86ShadowSpace *engine, uint64_t guest_rip, size_t guest_bytes, uintptr_t shadow_pc, size_t code_bytes,
                               int immutable, int checked) {
     X86Block *b = new_record(engine, sizeof(*b));
@@ -1053,15 +1086,16 @@ static X86Block *record_block(X86ShadowSpace *engine, uint64_t guest_rip, size_t
         engine->min_block_rip = block_start(b);
     if (block_start(b) + b->guest_bytes > engine->max_block_end)
         engine->max_block_end = block_start(b) + b->guest_bytes;
+    code_region_mark(engine, block_start(b), block_start(b) + b->guest_bytes);
 
     publish_table_slot(engine, guest_rip, b->shadow_pc);
     return b;
 }
 
 static void remove_patch(X86ShadowSpace *engine, DirectPatch *p) {
-    if (p->prev) p->prev->next = p->next;
-    else engine->patches = p->next;
-    if (p->next) p->next->prev = p->prev;
+    if (p->s_prev) p->s_prev->s_next = p->s_next;
+    else engine->bank_out_patches[p->site_bank] = p->s_next;
+    if (p->s_next) p->s_next->s_prev = p->s_prev;
     if (p->target) {
         if (p->t_prev) p->t_prev->t_next = p->t_next;
         else p->target->in_patches = p->t_next;
@@ -1074,6 +1108,8 @@ static void remove_patch(X86ShadowSpace *engine, DirectPatch *p) {
 static void unpatch_block(X86ShadowSpace *engine, X86Block *b) {
     while (b->in_patches) {
         DirectPatch *p = b->in_patches;
+        // remove_patch takes p off the head of its target's list: the head's target is b.
+        assert(p->target == b && !p->t_prev);
         set_code32(engine, p->patch_site, p->orig_rel32);
         remove_patch(engine, p);
     }
@@ -1872,14 +1908,15 @@ static void drop_retired_locked(X86ShadowSpace *engine) {
         next = b->next_all;
         if (in_retired(engine, b->shadow_pc)) forget_block(engine, b);
     }
-    // Links into retired blocks were undone by forget_block above; links out of them are forgotten.
-    for (DirectPatch *p = engine->patches, *next; p; p = next) {
-        next = p->next;
-        int32_t rel;
-        memcpy(&rel, (const void *)p->patch_site, 4);
-        int into = in_retired(engine, p->patch_site + 4 + (uintptr_t)(intptr_t)rel);
-        if (into) set_code32(engine, p->patch_site, p->orig_rel32);
-        if (into || in_retired(engine, p->patch_site)) remove_patch(engine, p);
+    // Links into retired blocks were undone by forget_block above; links out of retired banks are forgotten.
+    for (size_t i = 0; i < engine->bank_count; ++i) {
+        if (!engine->bank_retired[i]) continue;
+        while (engine->bank_out_patches[i]) {
+            DirectPatch *p = engine->bank_out_patches[i];
+            // remove_patch takes p off the head of its site's bank list: that bank is i.
+            assert(p->site_bank == i && !p->s_prev);
+            remove_patch(engine, p);
+        }
     }
     empty_retired_cells_locked(engine);
 }
@@ -2378,6 +2415,7 @@ static void share_leave_locked(X86ShadowSpace *engine, uint64_t start, uint64_t 
     for (X86Block *b = engine->all_blocks, *next; b; b = next) {
         next = b->next_all;
         if (!b->shared) continue;
+        unpatch_block(engine, b);
         X86Block **slot = &engine->buckets[block_bucket(engine, b->guest_rip)];
         while (*slot != b) slot = &(*slot)->next_bucket;
         __atomic_store_n(slot, b->next_bucket, __ATOMIC_RELEASE); // find_block_unlocked
@@ -2395,15 +2433,6 @@ static void share_leave_locked(X86ShadowSpace *engine, uint64_t start, uint64_t 
         } else {
             b->next_all = leaving;
             leaving = b;
-        }
-    }
-    for (DirectPatch *p = engine->patches, *next; p; p = next) {
-        next = p->next;
-        int32_t rel;
-        memcpy(&rel, (const void *)p->patch_site, 4);
-        if (in_shared(engine, p->patch_site + 4 + (uintptr_t)(intptr_t)rel)) {
-            set_code32(engine, p->patch_site, p->orig_rel32);
-            remove_patch(engine, p);
         }
     }
     shadow_share_records_clear(&engine->share);
@@ -2573,16 +2602,17 @@ void x86_shadow_raise(X86ThreadState *state, X86ShadowSignal signal) {
 
 
 static int add_patch(X86ShadowSpace *engine, uintptr_t patch_site, int32_t orig_rel32, X86Block *target) {
+    size_t site_bank = find_site_bank(engine, patch_site);
+    if (site_bank >= engine->bank_count) return -1;
     DirectPatch *p = new_record(engine, sizeof(*p));
     if (!p) return -1;
     p->patch_site = patch_site;
     p->orig_rel32 = orig_rel32;
-    p->target_rip = block_start(target);
-    p->target_bytes = target->guest_bytes;
-    p->prev = NULL;
-    p->next = engine->patches;
-    if (engine->patches) engine->patches->prev = p;
-    engine->patches = p;
+    p->site_bank = (uint16_t)site_bank;
+    p->s_prev = NULL;
+    p->s_next = engine->bank_out_patches[site_bank];
+    if (engine->bank_out_patches[site_bank]) engine->bank_out_patches[site_bank]->s_prev = p;
+    engine->bank_out_patches[site_bank] = p;
     p->target = target;
     p->t_prev = NULL;
     p->t_next = target->in_patches;
@@ -3558,9 +3588,12 @@ static int divert_locked(X86ShadowSpace *engine, X86ThreadState *state, uintptr_
             memcpy(&made, res.code + compare, 4);
             if (memcmp(&made, (const void *)(base + compare), 4)) set_code32(engine, base + compare, made);
         }
-        for (DirectPatch *p = engine->patches, *next; p; p = next) {
-            next = p->next;
-            if (p->patch_site - base < b->code_bytes) remove_patch(engine, p);
+        size_t site_bank = find_site_bank(engine, base);
+        if (site_bank < engine->bank_count) {
+            for (DirectPatch *p = engine->bank_out_patches[site_bank], *next; p; p = next) {
+                next = p->s_next;
+                if (p->patch_site - base < b->code_bytes) remove_patch(engine, p);
+            }
         }
         if (!__atomic_exchange_n(&state->diverted, 1, __ATOMIC_SEQ_CST)) __atomic_add_fetch(&engine->diverting, 1, __ATOMIC_SEQ_CST);
         ++engine->stats.diversions;
@@ -3769,19 +3802,11 @@ static void invalidate_range_locked(X86ShadowSpace *engine, uint64_t start, uint
     }
     shadow_translations_stale(&engine->translations, start, end);
 
-    if (engine->max_block_end != 0 && start < engine->max_block_end && end > engine->min_block_rip) {
-        // 1. Unpatch any direct jumps whose target overlaps [start, end).
-        for (DirectPatch *p = engine->patches, *next; p; p = next) {
-            next = p->next;
-            uint64_t p_end = p->target_rip + p->target_bytes;
-            if (p->target_rip < end && p_end > start) {
-                set_code32(engine, p->patch_site, p->orig_rel32);
-                remove_patch(engine, p);
-            }
-        }
-
-        // 2. Evict all blocks overlapping [start, end) from exact map and lock-free table.
-        // Cells that point to a block miss from now on (forget_block empties its key).
+    if (engine->max_block_end != 0 && start < engine->max_block_end && end > engine->min_block_rip &&
+        code_region_may_overlap(engine, start, end)) {
+        // Evict all blocks overlapping [start, end) from exact map and lock-free table.
+        // forget_block() unpatches every incoming direct branch via b->in_patches in O(in-degree)
+        // and empties the block's key so indirect cells miss from now on.
         for (X86Block *b = engine->all_blocks, *next; b; b = next) {
             next = b->next_all;
             if (block_start(b) < end && block_start(b) + b->guest_bytes > start) {
@@ -3877,11 +3902,14 @@ static void reset_all_locked(X86ShadowSpace *engine) {
             free_record(engine, engine->code_pages[i], sizeof(CodePage));
             engine->code_pages[i] = next;
         }
-    while (engine->patches) {
-        DirectPatch *next = engine->patches->next;
-        free_record(engine, engine->patches, sizeof(DirectPatch));
-        engine->patches = next;
+    for (size_t i = 0; i < engine->bank_count; ++i) {
+        while (engine->bank_out_patches[i]) {
+            DirectPatch *next = engine->bank_out_patches[i]->s_next;
+            free_record(engine, engine->bank_out_patches[i], sizeof(DirectPatch));
+            engine->bank_out_patches[i] = next;
+        }
     }
+    memset(engine->code_region_bits, 0, sizeof(engine->code_region_bits));
     hybrid_clear_locked(engine);
     shadow_watch_reset(&engine->watch);
     engine->min_block_rip = 0;

@@ -62,6 +62,34 @@ int host_memory_grow(int64_t handle, void *view, uint64_t from, uint64_t to) {
     return ftruncate((int)handle, (off_t)to) ? (errno == EFBIG ? -LINUX_EFBIG : -LINUX_ENOSPC) : 0;
 }
 
+// The file's holes are what the object does not hold: lseek finds them without touching a page.
+int host_memory_extent(int64_t handle, void *view, uint64_t offset, uint64_t end, uint64_t *next, int *held) {
+    (void)view;
+    *next = end, *held = 0;
+    if (offset >= end || offset > (uint64_t)INT64_MAX) return 0;
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+    off_t data = lseek((int)handle, (off_t)offset, SEEK_DATA);
+    if (data < 0) {
+        // ENXIO: no data from `offset` to the end of the file. Anything else: the file system
+        // cannot tell, and all of it counts as held.
+        *held = errno != ENXIO;
+        return 0;
+    }
+    if ((uint64_t)data > offset) {
+        if ((uint64_t)data < end) *next = (uint64_t)data;
+        return 0;
+    }
+    off_t hole = lseek((int)handle, (off_t)offset, SEEK_HOLE);
+    *held = 1;
+    if (hole >= 0 && (uint64_t)hole > offset && (uint64_t)hole < end) *next = (uint64_t)hole;
+    return 0;
+#else
+    (void)handle;
+    *held = 1;
+    return 0;
+#endif
+}
+
 int host_memory_trim(int64_t handle, uint64_t size) {
     if (size > (uint64_t)INT64_MAX) return -LINUX_EINVAL;
     return ftruncate((int)handle, (off_t)size) ? -LINUX_EIO : 0;
@@ -84,3 +112,19 @@ void host_memory_close(int64_t handle) {
 // A guest's shared mapping maps the object itself (core/host_memory.h): nothing to bring or show.
 void host_memory_fetch(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }
 void host_memory_publish(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }
+
+uint64_t host_memory_next_data(int64_t handle, uint64_t offset, uint64_t length) {
+    if (offset >= length) return length;
+#ifdef SEEK_DATA
+    off_t next = lseek((int)handle, (off_t)offset, SEEK_DATA);
+    if (next >= 0) return (uint64_t)next < length ? (uint64_t)next : length;
+    if (errno == ENXIO) return length;
+#endif
+    return offset;
+}
+
+uint64_t host_memory_size(int64_t handle) {
+    struct stat status;
+    if (handle < 0 || fstat((int)handle, &status) != 0 || status.st_size < 0) return 0;
+    return (uint64_t)status.st_size;
+}

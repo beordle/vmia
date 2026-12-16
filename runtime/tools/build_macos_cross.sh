@@ -20,8 +20,9 @@
 #
 # --arch arm64 is the Apple Silicon vmia alone, target darwin-vmia: BUILD_DIR/vmia and its worker,
 # ELFRuntimeWorker.app. --arch x86_64 is the x86-64 vmia alone, target darwin-x86_64-vmia, as
-# build_macos_rosetta.sh builds it with Xcode: BUILD_DIR/vmia-x86_64, its own worker, linked with a
-# page zero of one page so that an x86-64 guest's low addresses are free (-pagezero_size 0x1000).
+# build_macos_rosetta.sh builds it with Xcode: BUILD_DIR/vmia-x86_64, its own worker, laid out so
+# that an x86-64 guest's addresses below 4 GiB are free (tools/macho_low.py: a page zero of one
+# page, a reservation segment over the rest, not position-independent).
 #
 # ELFRuntimeWorker.app holds the arm64 slice alone: it is the AArch64 worker, which only the arm64
 # slice starts; the x86_64 slice is its own worker (it enters the Seatbelt sandbox itself), so an
@@ -114,11 +115,10 @@ if ! objects=$(objects_compile "$objects_dir" "$cc" -O2 -Wall -Wextra -Werror -I
     exit 1
 fi
 set --
-# build_macos_rosetta.sh's page zero: one page instead of 4 GiB, which an x86-64 guest's
-# addresses below 4 GiB need.
 # Room after the load commands for rcodesign's LC_CODE_SIGNATURE, which zig adds itself to arm64
-# images only: without it the x86_64 slice of a macOS 15 target has too little.
-[ "$arch" = arm64 ] || set -- -Wl,-pagezero_size,0x1000 -Wl,-headerpad,0x1000
+# images only (without it the x86_64 slice of a macOS 15 target has too little), and for
+# tools/macho_low.py's segment.
+[ "$arch" = arm64 ] || set -- -Wl,-headerpad,0x1000
 # The frameworks of build_macos.sh but Cocoa, QuartzCore and Metal, which only the Objective-C
 # units use; CoreGraphics, which ImageIO's callers need and the SDK's Cocoa brings in.
 # shellcheck disable=SC2086
@@ -126,6 +126,8 @@ set --
     -framework Security -framework IOSurface -framework ImageIO -framework CoreGraphics "$@" \
     -o "$build_dir/$output"
 rm -rf "$objects_dir" "$cc"
+# An x86-64 guest's addresses below 4 GiB (tools/macho_low.py), before the signature.
+[ "$arch" = arm64 ] || python3 "$runtime/tools/macho_low.py" "$build_dir/$output"
 
 bundle=
 if [ "$arch" = arm64 ]; then

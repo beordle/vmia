@@ -1362,30 +1362,38 @@ static int put_darwin_backings(KernelSnapshotSave *save, SnapshotWriter *out) {
         snapshot_put_u64(out, size);
         int64_t fd = -1;
         if (inst->fetch_handle(inst, (int64_t)r->key[0], 0, &fd) == 0 && fd >= 0) {
-            const unsigned char *view = host_memory_map(fd, size);
-            if (view) {
-                for (uint64_t off = 0; off < size; ) {
-                    uint32_t chunk = (size - off > 65536u) ? 65536u : (uint32_t)(size - off);
-                    if (!all_zero(view + off, chunk)) {
-                        size_t comp_len = 0;
-                        uint8_t codec = SNAPSHOT_LAZY_CODEC_RAW;
-                        const void *payload = view + off;
-                        uint32_t stored_len = chunk;
-                        if (snapshot_lz4_compress(view + off, chunk, comp_buf, chunk, &comp_len) == 0 &&
-                            comp_len > 0 && comp_len < chunk) {
-                            codec = SNAPSHOT_LAZY_CODEC_LZ4;
-                            payload = comp_buf;
-                            stored_len = (uint32_t)comp_len;
+            uint64_t file_size = host_memory_size(fd);
+            uint64_t scan_size = size < file_size ? size : file_size;
+            uint64_t first = scan_size ? host_memory_next_data(fd, 0, scan_size) : scan_size;
+            if (first < scan_size) {
+                const unsigned char *view = host_memory_map(fd, scan_size);
+                if (view) {
+                    for (uint64_t off = first & ~(uint64_t)65535u; off < scan_size; ) {
+                        uint64_t next_data = host_memory_next_data(fd, off, scan_size);
+                        if (next_data >= scan_size) break;
+                        if (next_data > off) off = next_data & ~(uint64_t)65535u;
+                        uint32_t chunk = (scan_size - off > 65536u) ? 65536u : (uint32_t)(scan_size - off);
+                        if (!all_zero(view + off, chunk)) {
+                            size_t comp_len = 0;
+                            uint8_t codec = SNAPSHOT_LAZY_CODEC_RAW;
+                            const void *payload = view + off;
+                            uint32_t stored_len = chunk;
+                            if (snapshot_lz4_compress(view + off, chunk, comp_buf, chunk, &comp_len) == 0 &&
+                                comp_len > 0 && comp_len < chunk) {
+                                codec = SNAPSHOT_LAZY_CODEC_LZ4;
+                                payload = comp_buf;
+                                stored_len = (uint32_t)comp_len;
+                            }
+                            snapshot_put_u64(out, off);
+                            snapshot_put_u32(out, chunk);
+                            snapshot_put_u32(out, stored_len);
+                            snapshot_put_u8(out, codec);
+                            snapshot_put_bytes(out, payload, stored_len);
                         }
-                        snapshot_put_u64(out, off);
-                        snapshot_put_u32(out, chunk);
-                        snapshot_put_u32(out, stored_len);
-                        snapshot_put_u8(out, codec);
-                        snapshot_put_bytes(out, payload, stored_len);
+                        off += chunk;
                     }
-                    off += chunk;
+                    host_memory_unmap((void *)view, scan_size);
                 }
-                host_memory_unmap((void *)view, size);
             }
             host_memory_close(fd);
         }
@@ -2231,12 +2239,14 @@ static int restore_header(KernelSnapshotRestore *restore, RestoreState *state, u
     return 0;
 }
 
-// The guest's monotonic clock goes on from where the snapshot left it (core/task/clock.h).
+// The guest's monotonic clock goes on from where the snapshot left it, and that is the instance's
+// (core/task/clock.h, kernel_clock_restore).
 static int restore_clock(KernelSnapshotRestore *restore, RestoreState *state, uint32_t version, SnapshotReader *in) {
     (void)state, (void)version;
     int64_t guest = (int64_t)snapshot_get_u64(in);
     if (in->error) return FAIL(restore, in->error, "the snapshot's clock is damaged");
-    kernel_clock_set_offset_ns(guest - host_clock_monotonic_ns());
+    KernelProcess *process = restore->process;
+    kernel_clock_restore(process && process->instance ? process->instance->clock : NULL, guest);
     return 0;
 }
 
@@ -3606,8 +3616,10 @@ static int restore_darwin_backings(KernelSnapshotRestore *restore, RestoreState 
             }
             if (codec == SNAPSHOT_LAZY_CODEC_RAW) {
                 if (stored_len != raw_len) { error = -LINUX_EINVAL; break; }
-                snapshot_get_bytes(in, view + offset, raw_len);
-                if (in->error) error = in->error;
+                // What the section holds, or nothing: a short run writes no zeros for what is not there.
+                const void *raw = snapshot_get_view(in, raw_len);
+                if (in->error) { error = in->error; break; }
+                memcpy(view + offset, raw, raw_len);
             } else if (codec == SNAPSHOT_LAZY_CODEC_LZ4) {
                 const void *comp = snapshot_get_view(in, stored_len);
                 if (in->error) { error = in->error; break; }

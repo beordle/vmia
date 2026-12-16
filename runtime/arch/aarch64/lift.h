@@ -23,6 +23,7 @@ typedef struct AArch64LiftOptions {
     unsigned max_insns; // 0: AARCH64_LIFT_MAX_INSNS
     int no_optimize;
     int superblock;
+    int stop_at_call;
 } AArch64LiftOptions;
 
 int aarch64_lift_block(IrBlock *b, uint64_t pc, const AArch64LiftSource *src, const AArch64LiftOptions *options);

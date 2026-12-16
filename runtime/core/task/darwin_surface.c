@@ -60,9 +60,21 @@ int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, Kerne
                                uint32_t *endpoint) {
     Instance *instance = task->process->instance;
     uint64_t page = task->process->memory->page_size;
+    if (!darwin->service_surface) return DARWIN_KERN_INVALID_ARGUMENT;
+    // Fast path: when the surface is still mapped in this process, read directly from its guest
+    // span without fetch_handle + host_memory_map + host_memory_unmap (avoids per-frame TLB shootdowns).
+    for (const DarwinSurface *s = task->process->darwin.surfaces; s; s = s->next) {
+        if (s->users && kernel_object_same(object, s->object)) {
+            if (!s->host_id && s->layout.plane_count <= DARWIN_SURFACE_MAX_PLANES) {
+                const void *span = guest_memory_span(task->process->memory, s->mapping + page, s->layout.size);
+                if (span) return darwin->service_surface(&s->layout, span, endpoint);
+            }
+            break;
+        }
+    }
     KernelObjectKey key;
     int64_t handle;
-    if (!instance || !instance->fetch_handle || !darwin->service_surface ||
+    if (!instance || !instance->fetch_handle ||
         kernel_object_key(instance->objects, object, &key) || key.kind != KERNEL_OBJECT_DARWIN_SURFACE ||
         key.key[1] <= 2 * page || key.key[1] > 2 * page + 64 * 1024 * 1024 ||
         instance->fetch_handle(instance, (int64_t)key.key[0], 0, &handle)) return DARWIN_KERN_INVALID_ARGUMENT;
@@ -71,7 +83,8 @@ int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, Kerne
     if (!view) return DARWIN_KERN_NO_SPACE;
     DarwinSurfaceMeta meta = *(const DarwinSurfaceMeta *)view;
     int result = DARWIN_KERN_NOT_SUPPORTED;
-    if (!meta.host_id && meta.layout.size == key.key[1] - 2 * page && !meta.layout.plane_count)
+    if (!meta.host_id && meta.layout.size == key.key[1] - 2 * page &&
+        meta.layout.plane_count <= DARWIN_SURFACE_MAX_PLANES)
         result = darwin->service_surface(&meta.layout, view + 2 * page, endpoint);
     host_memory_unmap(view, key.key[1]);
     return result;
@@ -286,6 +299,17 @@ static uint32_t copy_frame_backing(KernelTask *task, KernelObjectId source, cons
     }
     host_memory_close(source_handle);
     return status;
+}
+
+int kernel_darwin_surface_layout(KernelTask *task, uint32_t id, DarwinSurfaceLayout *out) {
+    if (!task || !task->process || !out) return -LINUX_EINVAL;
+    const DarwinSurface *surface = task->process->darwin.surfaces;
+    for (; surface; surface = surface->next)
+        if (surface_id(surface) == id && surface->users) {
+            *out = surface->layout;
+            return 0;
+        }
+    return -LINUX_ENOENT;
 }
 
 uint32_t kernel_darwin_scanout_present(KernelTask *task, uint32_t id) {

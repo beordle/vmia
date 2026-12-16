@@ -99,7 +99,7 @@ static uint32_t opt_state_bytes(IrType ty) {
 static void simplify(IrBlock *b) {
     IrValue *same = malloc((b->nops ? b->nops : 1) * sizeof *same);
     if (!same) return;
-    enum { CSE_SLOTS = 256, REG_SLOTS = 24 };
+    enum { CSE_SLOTS = 256, REG_SLOTS = 48 };
     IrValue cse_tab[CSE_SLOTS];
     memset(cse_tab, 0xff, sizeof(cse_tab)); // IR_NONE
     typedef struct {
@@ -144,7 +144,7 @@ static void simplify(IrBlock *b) {
             for (uint32_t r = 0; r < nregs; ++r)
                 if (regs[r].off + regs[r].bytes <= off || off + bytes <= regs[r].off) regs[kept++] = regs[r];
             nregs = kept;
-            if (op->a < i && integer((IrType)op->sty) && b->ops[op->a].ty == op->sty) {
+            if (op->a < i && (integer((IrType)op->sty) || (IrType)op->sty == IR_V128) && b->ops[op->a].ty == op->sty) {
                 if (nregs == REG_SLOTS) {
                     memmove(&regs[0], &regs[1], (REG_SLOTS - 1) * sizeof(regs[0]));
                     nregs = REG_SLOTS - 1;

@@ -65,7 +65,13 @@ enum RootfsQuery {
     ROOTFS_SET_DIR_ATTRIBUTE, // open upper directory node, attribute kind and value
     ROOTFS_CHOWN_FD, // open file node, guest owner and mode
     ROOTFS_TIMES_FD, // open file node and times
+    ROOTFS_XATTR,    // node, paths[0]=path, paths[1]=name, mode=KernelXattrOperation, uid=nofollow, flags=cap/xflags
+    ROOTFS_XATTR_FD, // open file node, paths[0]=name, mode=KernelXattrOperation, flags=cap/xflags
     ROOTFS_GETXATTR_FD, // open file node, attribute name and capacity
+    ROOTFS_GETXATTR,    // dir node, path[0], attr path[1], capacity in flags, nofollow in mode
+    ROOTFS_LISTXATTR,   // dir node, path[0], capacity in flags, nofollow in mode
+    ROOTFS_SETXATTR,    // dir node, path[0], attr path[1], payload pipe in nodes[1], size in flags, nofollow|(xflags<<1) in mode
+    ROOTFS_REMOVEXATTR, // dir node, path[0], attr path[1], nofollow in mode
     ROOTFS_MEASURE_PLATFORM_CODE, // Apple-signed executable from the lower root
     ROOTFS_VERIFY_PLATFORM_TEXT, // lower-root library descriptor, flags = file offset, mode = length
     ROOTFS_OVERLAY_STAT, // relative to the merged root, flags = overlay device, mode = KERNEL_TREE_* plus ROOTFS_TREE_REDIRECT
@@ -93,6 +99,8 @@ enum {
     ROOTFS_PACK_URL = 1u << 5,  // remote http(s):// ELFROOT3 rootfs pack URL (opened by worker via HTTP Range)
     ROOTFS_PINNED = 1u << 7,    // private local pack inherited from the launcher
     ROOTFS_EMPTY = 1u << 6,     // an empty in-memory tmpfs root (--root scratch / unnamed)
+    ROOTFS_CACHE_TRUST = 1u << 8, // caller requested cache=trust
+    ROOTFS_CACHE_NONE = 1u << 9,  // caller requested cache=none
 };
 
 // A directory of one launcher mount: a host descriptor of it, or -1 for the mount's root. The
@@ -111,6 +119,8 @@ typedef struct {
     KernelTimespec times[2];
     KernelOwner owner; // ROOTFS_RECORD_WRITE, ROOTFS_CHOWN (uid and gid), ROOTFS_CREATE
     int stage;         // ROOTFS_CREATE (KERNEL_HOSTFS_STAGE_*)
+    const void *xattr_value; // ROOTFS_XATTR / ROOTFS_XATTR_FD (KXATTR_SET)
+    size_t xattr_size;
 } RootfsRequest;
 
 enum { ROOTFS_TREE_REDIRECT = 8, ROOTFS_TREE_VOLUME = 16, ROOTFS_TREE_PARENT = 32 };
@@ -128,6 +138,10 @@ typedef struct {
         KernelStatfs statfs;
         uint64_t root_device_status;
         uint64_t xattr_size;
+        struct {
+            uint64_t size;
+            unsigned char data[ROOTFS_PATH_MAX];
+        } xattr;
         uint8_t code_digest[SHA256_DIGEST_BYTES];
         unsigned char records[ROOTFS_PATH_MAX];
         char path[ROOTFS_PATH_MAX]; // READLINK and DESCRIBE, NUL-terminated
@@ -152,6 +166,8 @@ int rootfs_host_error(int error);
 // One nonblocking transfer, with only the read end passed to the peer.
 int rootfs_payload_pipe(const void *first, size_t length, const void *second, size_t extra);
 int rootfs_read_payload(int fd, void *buffer, size_t size);
+// Temporary seekable file holding `size` bytes of `buffer`, returning its fd or -1.
+int rootfs_payload_file(const void *buffer, size_t size);
 
 // ---- The worker's side --------------------------------------------------------------------------
 

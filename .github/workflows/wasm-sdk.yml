@@ -32,6 +32,9 @@ jobs:
       - uses: ./.github/actions/setup-moon-zig
       - name: Build both WebAssembly modules and pack the SDK
         run: sh tests/release/build_wasm_sdk.sh "$VERSION" dist/out
+      # The release's other jobs take the archives from here. This job checks the very files it
+      # uploaded, from dist/out: downloading them back in the same job failed now and then, by name
+      # and by id alike, while the run's listing did not show the artifact yet.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-wasm
@@ -40,11 +43,7 @@ jobs:
             dist/out/vmia-wasm.tar.gz
             dist/out/vmia-runtime.tar.gz
           if-no-files-found: error
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-wasm
-          path: dist/test
       - name: Verify archived modules and execute both SDK variants offline
         run: |
-          python3 tests/release/verify_archive.py wasm dist/test/vmia-wasm.tar.gz "$VERSION" "$(git rev-parse HEAD)"
-          sh tests/release/wasm_sdk.sh "$VERSION" dist/test/vmia-runtime.tar.gz
+          python3 tests/release/verify_archive.py wasm dist/out/vmia-wasm.tar.gz "$VERSION" "$(git rev-parse HEAD)"
+          sh tests/release/wasm_sdk.sh "$VERSION" dist/out/vmia-runtime.tar.gz
