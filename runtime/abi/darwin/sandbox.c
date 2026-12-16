@@ -748,7 +748,8 @@ int darwin_sandbox_service_filter(unsigned operation, uint64_t filter) {
 // VMIA exposes a public Darwin guest without Apple-internal or developer-mode facilities.
 static int static_system_attribute(const uint8_t *node) {
     if (node[1] != SYSTEM_ATTRIBUTE) return 0;
-    return read16(node + 2) != PLATFORM_BINARY;
+    unsigned attr = read16(node + 2);
+    return attr != PLATFORM_BINARY && attr <= 16;
 }
 
 static int platform_binary_attribute(const uint8_t *node) {
