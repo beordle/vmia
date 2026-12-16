@@ -449,7 +449,7 @@ export class WasmDylinkContext {
     this.loadingPaths.add(found.path);
     try {
       const fpBytes = this.fpEmulateFn(found.bytes);
-      res = instrumentNativeWasm(fpBytes);
+      res = instrumentNativeWasm(fpBytes, {extended: true});
       mod = new WebAssembly.Module(res.bytes);
       dylinkInfo = parseDylinkSection(mod) || {memSize: 0, memAlign: 0, tableSize: 0, tableAlign: 0, needed: []};
 

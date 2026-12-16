@@ -320,6 +320,7 @@ export class Vmia {
       native_wasm_drop: proc => vmia.#nativeWasmDrop(proc >>> 0),
       ...vmia.#displayImports(),
       ...netImports(output.network, () => getMemory().buffer, () => vmia.#poke()),
+      ...hostfsImports(output.hostfs, () => getMemory()),
     }};
     if (vmia.#memory) imports.env = {memory: vmia.#memory};
     const gpuWake = () => {
@@ -775,7 +776,7 @@ export class Vmia {
       const fpCastEmu = isPreInstrumented
         ? !!(preMeta.flags & VMIA_META_HAS_FPCAST_EMU)
         : (fpBytes !== rawBytes);
-      const res = instrumentNativeWasm(fpBytes);
+      const res = instrumentNativeWasm(fpBytes, {extended: true});
       this.#output.nativeWasmStats?.(res.stats, rawBytes.length, res.bytes.length);
       const mod = new WebAssembly.Module(res.bytes);
       const dylinkInfo = parseDylinkSection(mod);
@@ -3758,4 +3759,72 @@ export class AotTier2Scheduler {
       this.#busy = false;
     }
   }
+}
+
+
+// Synchronous hostfs imports for VmiaSandboxKit (/workspace & native /tmp offload).
+function hostfsImports(hostfs, getMem) {
+  if (!hostfs) {
+    return {
+      hostfs_available: () => 0,
+      hostfs_stat: () => -1,
+      hostfs_open: () => -1,
+      hostfs_pread: () => -1,
+      hostfs_pwrite: () => -1,
+      hostfs_ftruncate: () => -1,
+      hostfs_unlink: () => -1,
+      hostfs_mkdir: () => -1,
+      hostfs_readdir: () => -1,
+    };
+  }
+  const dec = new TextDecoder();
+  const enc = new TextEncoder();
+  const readStr = (ptr, len) => {
+    const p = ptr >>> 0, n = len >>> 0;
+    if (!n) return '';
+    return dec.decode(new Uint8Array(getMem().buffer, p, n));
+  };
+  return {
+    hostfs_available: () => 1,
+    hostfs_stat: (pathPtr, pathLen, sizeOut, isDirOut, mtimeOut) => {
+      const info = hostfs.fstat(readStr(pathPtr, pathLen));
+      if (!info) return -1;
+      const dv = new DataView(getMem().buffer);
+      if (sizeOut) dv.setBigUint64(sizeOut >>> 0, BigInt(info.size || 0), true);
+      if (isDirOut) dv.setInt32(isDirOut >>> 0, info.isDir ? 1 : 0, true);
+      if (mtimeOut) dv.setBigInt64(mtimeOut >>> 0, BigInt(info.mtime || 0), true);
+      return 0;
+    },
+    hostfs_open: (pathPtr, pathLen, create, truncate) =>
+      hostfs.open(readStr(pathPtr, pathLen), !!create, !!truncate) ? 0 : -1,
+    hostfs_pread: (pathPtr, pathLen, offset, dstPtr, len) => {
+      const bytes = hostfs.pread(readStr(pathPtr, pathLen), Number(offset), len >>> 0);
+      if (!bytes) return -1;
+      const n = Math.min(bytes.byteLength, len >>> 0);
+      if (n > 0) new Uint8Array(getMem().buffer, dstPtr >>> 0, n).set(bytes.subarray(0, n));
+      return n;
+    },
+    hostfs_pwrite: (pathPtr, pathLen, offset, srcPtr, len) => {
+      const n = len >>> 0;
+      const slice = new Uint8Array(getMem().buffer, srcPtr >>> 0, n).slice();
+      return hostfs.pwrite(readStr(pathPtr, pathLen), Number(offset), slice);
+    },
+    hostfs_ftruncate: (pathPtr, pathLen, size) => hostfs.ftruncate(readStr(pathPtr, pathLen), Number(size)),
+    hostfs_unlink: (pathPtr, pathLen) => hostfs.unlink(readStr(pathPtr, pathLen)),
+    hostfs_mkdir: (pathPtr, pathLen) => hostfs.mkdir(readStr(pathPtr, pathLen)),
+    hostfs_readdir: (pathPtr, pathLen, dstPtr, cap) => {
+      const entries = hostfs.readdir(readStr(pathPtr, pathLen)) || [];
+      const out = new Uint8Array(getMem().buffer, dstPtr >>> 0, cap >>> 0);
+      let pos = 0;
+      for (const e of entries) {
+        const nb = enc.encode(String(e.name || ''));
+        if (pos + nb.length + 2 > out.length) break;
+        out.set(nb, pos);
+        pos += nb.length;
+        out[pos++] = 0;
+        out[pos++] = e.isDir ? 1 : 0;
+      }
+      return pos;
+    },
+  };
 }

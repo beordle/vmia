@@ -171,8 +171,8 @@ static inline int kernel_mutex_trylock_at(KernelMutex *m, const char *file, int 
     m->held_line = line;
     return 1;
 }
-#define kernel_mutex_lock(m) kernel_mutex_lock_at((m), __FILE__, __LINE__)
-#define kernel_mutex_trylock(m) kernel_mutex_trylock_at((m), __FILE__, __LINE__)
+#define kernel_mutex_lock(m) kernel_mutex_lock_at((m), __func__, __LINE__)
+#define kernel_mutex_trylock(m) kernel_mutex_trylock_at((m), __func__, __LINE__)
 
 static inline void kernel_rwlock_init(KernelRwLock *l) { l->readers = 0, l->writer = 0; }
 static inline void kernel_rwlock_destroy(KernelRwLock *l) { (void)l; }

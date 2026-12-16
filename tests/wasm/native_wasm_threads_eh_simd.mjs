@@ -502,7 +502,7 @@ compileWasm('simd128_async', SIMD_ASYNC_C, ['-msimd128']);
 const supportsTryTable = WebAssembly.validate(buildEhModule('try_table'));
 for (const mode of ['try_table', 'catch_tag']) {
   const raw = buildEhModule(mode);
-  const inst = instrumentNativeWasm(raw);
+  const inst = instrumentNativeWasm(raw, {extended: true});
   if (mode === 'try_table' && !supportsTryTable) {
     assert.ok(inst.bytes.length > raw.length, 'try_table must still be instrumented');
     continue;

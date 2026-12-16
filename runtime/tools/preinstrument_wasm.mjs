@@ -36,7 +36,7 @@ const raw = readFileSync(inPath);
 const t0 = performance.now();
 const fpBytes = doFpCast ? emulateFpCasts(raw) : raw;
 const fpCastEmu = fpBytes !== raw;
-const res = instrumentNativeWasm(fpBytes, {emitMeta: true, singleThreaded, fpCastEmu});
+const res = instrumentNativeWasm(fpBytes, {extended: true, emitMeta: true, singleThreaded, fpCastEmu});
 const dt = performance.now() - t0;
 
 if (!WebAssembly.validate(res.bytes)) {
