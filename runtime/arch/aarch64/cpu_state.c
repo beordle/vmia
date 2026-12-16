@@ -1381,6 +1381,8 @@ const IrGuest aarch64_ir_guest = {
     .vpinned_offsets = {AARCH64_SLOT_VREG(0), AARCH64_SLOT_VREG(1), AARCH64_SLOT_VREG(2), AARCH64_SLOT_VREG(3),
                         AARCH64_SLOT_VREG(4), AARCH64_SLOT_VREG(5), AARCH64_SLOT_VREG(6), AARCH64_SLOT_VREG(7)},
     .vpinned_count = 8,
+    .stack_offsets = {AARCH64_SLOT_SP, AARCH64_SLOT_X(29)},
+    .stack_offset_count = 2,
 };
 _Static_assert(AARCH64_SLOT_V + sizeof(uint32_t) == AARCH64_SLOT_N + 4u * sizeof(uint32_t),
                "NZCV flag slots are one contiguous span");
