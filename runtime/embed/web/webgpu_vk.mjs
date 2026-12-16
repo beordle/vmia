@@ -419,6 +419,10 @@ export class WebGPUVk {
     return this.#images.get(imgId)?.texture || null;
   }
 
+  getExportedTexture(resId) {
+    return this.exportedTexture(resId);
+  }
+
   exportImage(imgId, resId) {
     this.#exported.set(resId, imgId);
     return 0;

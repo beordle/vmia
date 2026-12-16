@@ -153,6 +153,9 @@ static unsigned char *transport_begin(VkTransport *t, uint32_t op, size_t payloa
     return dst + VK_CMD_HEADER_BYTES;
 }
 
+static VkTransport *g_active_transport = NULL;
+static uint32_t g_last_color_img_id = 0;
+
 static int transport_open(VkTransport *t) {
     vk_memset(t, 0, sizeof(*t));
     t->fd = sys_open_rw("/dev/dri/renderD128");
@@ -202,11 +205,13 @@ static int transport_open(VkTransport *t) {
     unsigned char *p = transport_begin(t, VK_OP_SET_REPLY_BLOB, 4);
     vk_memcpy(p, &t->reply_res, 4);
     transport_submit(t, 0);
+    g_active_transport = t;
     return 0;
 }
 
 static void transport_close(VkTransport *t) {
     if (!t) return;
+    if (g_active_transport == t) g_active_transport = NULL;
     if (t->cmd) vk_free(t->cmd);
     if (t->reply_map) sys_munmap(t->reply_map, t->reply_size);
     if (t->fd >= 0) sys_close(t->fd);
@@ -1811,6 +1816,7 @@ static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi_raw, uint32
         vk_memcpy(&next, pnext + off_pnext, sizeof(next));
         pnext = next;
     }
+    if (op->rp.color_img_id) g_last_color_img_id = op->rp.color_img_id;
     if (ccnt >= 1 && cvals) {
         op->rp.flags |= 1u;
         op->rp.clear_r = cvals[0];
@@ -1936,6 +1942,30 @@ VK_EXPORT void *vk_icdGetInstanceProcAddr(void *instance, const char *pName) {
 
 VK_EXPORT void *vkGetInstanceProcAddr(void *instance, const char *pName) {
     return vk_icdGetInstanceProcAddr(instance, pName);
+}
+
+VK_EXPORT int vmia_vk_export_last_image_dmabuf(int32_t w, int32_t h) {
+    VkTransport *t = g_active_transport;
+    if (!t || t->fd < 0 || t->lost || !g_last_color_img_id || w <= 0 || h <= 0) return -1;
+    struct {
+        uint32_t blob_mem, blob_flags, bo_handle, res_handle;
+        uint64_t size;
+        uint32_t pad, cmd_size;
+        uint64_t cmd, blob_id;
+    } blob;
+    vk_memset(&blob, 0, sizeof(blob));
+    blob.blob_mem = 1;
+    blob.blob_flags = 2; // SHAREABLE
+    blob.size = 4096;
+    if (sys_ioctl(t->fd, IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &blob) < 0) return -1;
+    unsigned char *p = transport_begin(t, VK_OP_EXPORT_IMAGE, 8);
+    if (!p) return -1;
+    vk_memcpy(p + 0, &g_last_color_img_id, 4);
+    vk_memcpy(p + 4, &blob.res_handle, 4);
+    if (transport_submit(t, 0) < 0) return -1;
+    struct { uint32_t handle, flags; int32_t fd; } prime = {blob.bo_handle, 02000000 /* CLOEXEC */, -1};
+    if (sys_ioctl(t->fd, 0xc00c642du /* DRM_IOCTL_PRIME_HANDLE_TO_FD */, &prime) < 0) return -1;
+    return prime.fd;
 }
 
 VK_EXPORT void *vkGetDeviceProcAddr(void *device, const char *pName) {

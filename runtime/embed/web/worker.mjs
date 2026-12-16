@@ -446,7 +446,11 @@ onmessage = async ({data}) => {
     let guiOverlayArgs = [];
     if (overlayScreen) {
       const proxy = new Proxy({}, {get: (_, name) => (...args) => vmia[name](...args)});
-      desktop = new Desktop(overlayScreen, proxy, output.gl ?? null, info => postMessage({type: 'gui_window', ...info}));
+      const texResolver = (output.gl || output.vk) ? {
+        getExportedTexture: id => output.gl?.getExportedTexture?.(id) || output.vk?.getExportedTexture?.(id) || null,
+        readExportedPixels: (id, w, h) => output.gl?.readExportedPixels?.(id, w, h) || null,
+      } : null;
+      desktop = new Desktop(overlayScreen, proxy, texResolver, info => postMessage({type: 'gui_window', ...info}));
       output.display = desktop;
       follow(overlayScreen, data.prefer ?? SCREENS);
       guiOverlayArgs = ['--gui'];
@@ -647,7 +651,11 @@ async function startDesktop(wasm, pack, output, data, gpu) {
   // The display's calls come while the module runs, so the desktop exists before it: it reaches
   // the instance through `instance` once Vmia.load gave it.
   const proxy = new Proxy({}, {get: (_, name) => (...args) => instance[name](...args)});
-  desktop = new Desktop(screen, proxy, output.gl);
+  const texResolver = (output.gl || output.vk) ? {
+    getExportedTexture: id => output.gl?.getExportedTexture?.(id) || output.vk?.getExportedTexture?.(id) || null,
+    readExportedPixels: (id, w, h) => output.gl?.readExportedPixels?.(id, w, h) || null,
+  } : null;
+  desktop = new Desktop(screen, proxy, texResolver);
   follow(screen, data.prefer ?? SCREENS);
   vmia = instance = await Vmia.load(wasm, {...output, display: desktop});
   await takeRoot(pack);
