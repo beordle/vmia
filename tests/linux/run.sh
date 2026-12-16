@@ -2229,6 +2229,31 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
 else
     printf 'snapshot-processes: skipped (needs VMIA_TEST_ROOTFS)\n'
 fi
+# The processes a snapshot holds are those the instance has once it is frozen, not those of a list
+# taken before (refactor/11-snapshot.md, "会话快照模型"): the guest has no child when the snapshot
+# begins and forks one before the freeze, in the gap --debug snapshot-hold holds open (the worker
+# says so on stderr and waits for another process). The snapshot is a session of both, not a
+# refusal of the child as "another process".
+test_name=snapshot-fork-before-freeze
+if selected "$test_name"; then
+    for kind in .snap -run.out -run.err -snapshot.out -snapshot.err .fork .go; do rm -f "$out/$test_name$kind"; done
+    $run --name "$test_name" --debug snapshot-hold --cpu x86-64-v2 --root / "$out/snapshot" fork-later \
+        "$out/$test_name.fork" "$out/$test_name.go" >"$out/$test_name-run.out" 2>"$out/$test_name-run.err" </dev/null &
+    guest=$!
+    if wait_line "$out/$test_name-run.out" ready; then
+        timeout 30 "$vmia" snapshot "$test_name" "$out/$test_name.snap" \
+            >"$out/$test_name-snapshot.out" 2>"$out/$test_name-snapshot.err" </dev/null &
+        snapshot=$!
+        wait_line "$out/$test_name-run.err" 'snapshot-hold: waiting' && touch "$out/$test_name.fork"
+        wait "$snapshot" || :
+    fi
+    kill -9 "$guest" 2>/dev/null || :
+    wait "$guest" 2>/dev/null || :
+    touch "$out/$test_name.go"
+fi
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout 'child 7'
+expect_line "$test_name" stdout PASSED
 # What a snapshot cannot hold is refused, and the guest goes on: a shared file mapping, and the
 # host's own CPU unless the snapshot may restore only on this CPU.
 test_name=snapshot-host-cpu

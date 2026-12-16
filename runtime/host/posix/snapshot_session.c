@@ -23,6 +23,7 @@
 
 const DebugOptionInfo snapshot_session_debug_options[] = {
     {"snapshot-profile", NULL, "report the size and time of the first peers' images of a multi-process snapshot"},
+    {"snapshot-hold", NULL, "at a snapshot, before the first process freezes, say so on stderr and wait (10 s at most) for another process (tests)"},
     {NULL, NULL, NULL},
 };
 
@@ -95,6 +96,20 @@ int posix_snapshot_collect_live_pids(Instance *inst, int32_t leader_pid, uint32_
     }
     *count_out = count;
     return 0;
+}
+
+void posix_snapshot_debug_hold(Instance *inst, int32_t leader_pid) {
+    if (!debug_option("snapshot-hold") || !inst || !inst->processes) return;
+    static const char said[] = "vmia: snapshot-hold: waiting for another process\n";
+    (void)!write(2, said, sizeof(said) - 1);
+    int64_t deadline = kernel_clock_monotonic_ns() + INT64_C(10000000000);
+    for (;;) {
+        uint32_t pids[SNAPSHOT_SESSION_LIMIT];
+        unsigned count = 0;
+        if (posix_snapshot_collect_live_pids(inst, leader_pid, pids, &count) || count > 1) return;
+        if (kernel_clock_monotonic_ns() >= deadline) return;
+        posix_snapshot_sleep_1ms();
+    }
 }
 
 int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *pids, unsigned count, char *err_msg,
