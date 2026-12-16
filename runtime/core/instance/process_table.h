@@ -646,6 +646,7 @@ int kernel_ptable_darwin_vfs_policy(KernelProcessTable *table, int32_t pid, int3
                                    enum KernelDarwinDiskScope scope, int32_t type, int set, int32_t *policy);
 // Caller has verified the platform app-container authority entitlement.
 int kernel_ptable_register_darwin_container(KernelProcessTable *table, int32_t pid, uint32_t owner, const char *path);
+int kernel_ptable_darwin_container_registered(KernelProcessTable *table, const char *path);
 int kernel_ptable_issue_darwin_container(KernelProcessTable *table, int32_t issuer, int32_t pid, uint32_t version,
                                          const char *path, const char token[KERNEL_DARWIN_CONTAINER_TOKEN]);
 int kernel_ptable_consume_darwin_container(KernelProcessTable *table, int32_t pid,

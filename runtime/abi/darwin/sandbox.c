@@ -666,18 +666,29 @@ int darwin_sandbox_vault_key(const char *path, const char *label, char key[DARWI
 
 unsigned darwin_sandbox_path_operation(const char *name) {
     if (!strcmp(name, "file-chroot")) return DARWIN_SANDBOX_FILE_CHROOT;
+    if (!strcmp(name, "file-ioctl")) return DARWIN_SANDBOX_FILE_IOCTL;
+    if (!strcmp(name, "file-link")) return DARWIN_SANDBOX_FILE_LINK;
     if (!strcmp(name, "file-map-executable")) return DARWIN_SANDBOX_FILE_MAP_EXECUTABLE;
     if (!strcmp(name, "file-mknod")) return DARWIN_SANDBOX_FILE_MKNOD;
     if (!strcmp(name, "file-mount")) return DARWIN_SANDBOX_FILE_MOUNT;
     if (!strcmp(name, "file-mount-update")) return DARWIN_SANDBOX_FILE_MOUNT_UPDATE;
     if (!strcmp(name, "file-unmount")) return DARWIN_SANDBOX_FILE_UNMOUNT;
-    if (!strcmp(name, "file-ioctl")) return DARWIN_SANDBOX_FILE_IOCTL;
+    if (!strcmp(name, "file-read*")) return DARWIN_SANDBOX_FILE_READ;
     if (!strcmp(name, "file-read-data")) return DARWIN_SANDBOX_FILE_READ_DATA;
+    if (!strcmp(name, "file-read-metadata")) return DARWIN_SANDBOX_FILE_READ_METADATA;
     if (!strcmp(name, "file-read-xattr")) return DARWIN_SANDBOX_FILE_READ_XATTR;
-    if (!strcmp(name, "file-write-data")) return DARWIN_SANDBOX_FILE_WRITE_DATA;
-    if (!strcmp(name, "file-write-xattr")) return DARWIN_SANDBOX_FILE_WRITE_XATTR;
+    if (!strcmp(name, "file-test-existence")) return DARWIN_SANDBOX_FILE_TEST_EXISTENCE;
+    if (!strcmp(name, "file-write*")) return DARWIN_SANDBOX_FILE_WRITE;
     if (!strcmp(name, "file-write-acl")) return DARWIN_SANDBOX_FILE_WRITE_ACL;
+    if (!strcmp(name, "file-write-create")) return DARWIN_SANDBOX_FILE_WRITE_CREATE;
+    if (!strcmp(name, "file-write-data")) return DARWIN_SANDBOX_FILE_WRITE_DATA;
     if (!strcmp(name, "file-write-finderinfo")) return DARWIN_SANDBOX_FILE_WRITE_FINDERINFO;
+    if (!strcmp(name, "file-write-flags")) return DARWIN_SANDBOX_FILE_WRITE_FLAGS;
+    if (!strcmp(name, "file-write-mode")) return DARWIN_SANDBOX_FILE_WRITE_MODE;
+    if (!strcmp(name, "file-write-owner")) return DARWIN_SANDBOX_FILE_WRITE_OWNER;
+    if (!strcmp(name, "file-write-times")) return DARWIN_SANDBOX_FILE_WRITE_TIMES;
+    if (!strcmp(name, "file-write-unlink")) return DARWIN_SANDBOX_FILE_WRITE_UNLINK;
+    if (!strcmp(name, "file-write-xattr")) return DARWIN_SANDBOX_FILE_WRITE_XATTR;
     if (!strcmp(name, "network-bind")) return DARWIN_SANDBOX_NETWORK_BIND;
     if (!strcmp(name, "network-outbound")) return DARWIN_SANDBOX_NETWORK_OUTBOUND;
     if (!strcmp(name, "process-exec")) return DARWIN_SANDBOX_PROCESS_EXEC;

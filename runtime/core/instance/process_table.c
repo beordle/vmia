@@ -3019,6 +3019,11 @@ static const KernelDarwinContainer *container_for_path(const KernelPidTable *rec
     return NULL;
 }
 
+int kernel_ptable_darwin_container_registered(KernelProcessTable *table, const char *path) {
+    if (!table || !path || !path[0]) return 0;
+    return container_for_path(table->records, path) != NULL;
+}
+
 static void clear_darwin_container(KernelPidRecord *process) {
     process->darwin_container_slot = 0;
     process->darwin_container_handle = 0;
@@ -3098,13 +3103,15 @@ int kernel_ptable_darwin_container_access(KernelProcessTable *table, int32_t pid
 static int file_extension_allows_op(const KernelPidTable *records, const KernelPidRecord *process,
                                     unsigned operation, const char *path) {
     if (!records || !process || !path || !path[0]) return 0;
-    int needs_write = (operation == DARWIN_SANDBOX_FILE_WRITE_DATA || operation == DARWIN_SANDBOX_FILE_WRITE_CREATE ||
-                       operation == DARWIN_SANDBOX_FILE_WRITE_UNLINK || operation == DARWIN_SANDBOX_FILE_WRITE_MODE ||
-                       operation == DARWIN_SANDBOX_FILE_WRITE_OWNER || operation == DARWIN_SANDBOX_FILE_WRITE_TIMES ||
-                       operation == DARWIN_SANDBOX_FILE_WRITE_FLAGS || operation == DARWIN_SANDBOX_FILE_WRITE_XATTR ||
-                       operation == DARWIN_SANDBOX_FILE_WRITE_ACL);
-    int is_read = (operation == DARWIN_SANDBOX_FILE_READ_DATA || operation == DARWIN_SANDBOX_FILE_READ_XATTR ||
-                   operation == DARWIN_SANDBOX_FILE_MAP_EXECUTABLE);
+    int needs_write = (operation == DARWIN_SANDBOX_FILE_WRITE || operation == DARWIN_SANDBOX_FILE_WRITE_DATA ||
+                       operation == DARWIN_SANDBOX_FILE_WRITE_CREATE || operation == DARWIN_SANDBOX_FILE_WRITE_UNLINK ||
+                       operation == DARWIN_SANDBOX_FILE_WRITE_MODE || operation == DARWIN_SANDBOX_FILE_WRITE_OWNER ||
+                       operation == DARWIN_SANDBOX_FILE_WRITE_TIMES || operation == DARWIN_SANDBOX_FILE_WRITE_FLAGS ||
+                       operation == DARWIN_SANDBOX_FILE_WRITE_XATTR || operation == DARWIN_SANDBOX_FILE_WRITE_ACL ||
+                       operation == DARWIN_SANDBOX_FILE_WRITE_FINDERINFO || operation == DARWIN_SANDBOX_FILE_LINK);
+    int is_read = (operation == DARWIN_SANDBOX_FILE_READ || operation == DARWIN_SANDBOX_FILE_READ_DATA ||
+                   operation == DARWIN_SANDBOX_FILE_READ_METADATA || operation == DARWIN_SANDBOX_FILE_READ_XATTR ||
+                   operation == DARWIN_SANDBOX_FILE_TEST_EXISTENCE || operation == DARWIN_SANDBOX_FILE_MAP_EXECUTABLE);
     if (!needs_write && !is_read) return 0;
     uint32_t ver = kernel_darwin_process_version(process);
     for (unsigned i = 0; i < KERNEL_DARWIN_FILE_EXTENSIONS; ++i) {

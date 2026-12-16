@@ -13277,7 +13277,10 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
         if (guest_copy_in(memory, address, &request, sizeof(request))) return -LINUX_EFAULT;
         char ext[KERNEL_DARWIN_FILE_EXTENSION_TOKEN];
         int is_container = request.length == sizeof(token);
-        if (!is_container && request.length != sizeof(ext)) return -LINUX_ENOSYS;
+        if (!is_container && request.length != sizeof(ext)) {
+            if (darwin->diag_log) darwin->diag_log("sandbox_ext_consume_len", request.length, pid, 0);
+            return -LINUX_ENOSYS;
+        }
         if (is_container) {
             if (guest_copy_in(memory, request.text, token, sizeof(token))) return -LINUX_EFAULT;
             if (token[sizeof(token) - 1]) return -LINUX_EINVAL;
@@ -13387,6 +13390,19 @@ static int darwin_register_app_container(KernelTask *task, uint64_t address) {
     if (status.uid != euid && euid != 0) return -LINUX_EPERM;
     return kernel_ptable_register_darwin_container(kernel_cred_table(task->process), task->process->pid,
                                                    status.uid, path);
+}
+
+static int darwin_check_app_container(KernelTask *task, uint64_t address) {
+    struct { uint64_t fd, out_ptr, reserved; } req;
+    if (guest_copy_in(task->process->memory, address, &req, sizeof(req))) return -LINUX_EFAULT;
+    if (req.fd > INT32_MAX) return -LINUX_EBADF;
+    if (!req.out_ptr) return -LINUX_EINVAL;
+    KernelStat status;
+    char path[DARWIN_PATH_MAX];
+    int error = kernel_files_directory_info(task->process->files, (int)req.fd, path, sizeof(path), &status);
+    if (error) return error;
+    uint8_t flags = kernel_ptable_darwin_container_registered(kernel_cred_table(task->process), path) ? 1u : 0u;
+    return guest_copy_out(task->process->memory, req.out_ptr, &flags, sizeof(flags)) ? -LINUX_EFAULT : 0;
 }
 
 static int darwin_rootless_storage(KernelTask *task, uint64_t address) {
@@ -13804,6 +13820,7 @@ static int darwin_mac_syscall(KernelTask *task, const DarwinHost *darwin,
         case DARWIN_SANDBOX_EXTENSION_RELEASE: return darwin_container_extension(task, darwin, args[1], args[2]);
         case DARWIN_SANDBOX_PASSTHROUGH_ACCESS: return darwin_sandbox_passthrough_access(task, args[2]);
         case DARWIN_SANDBOX_REGISTER_APP_CONTAINER: return darwin_register_app_container(task, args[2]);
+        case DARWIN_SANDBOX_CHECK_APP_CONTAINER: return darwin_check_app_container(task, args[2]);
         case DARWIN_SANDBOX_SET_STORAGE_LABEL: return darwin_rootless_storage(task, args[2]);
         default: return -LINUX_ENOSYS;
         }
