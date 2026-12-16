@@ -1350,7 +1350,18 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     let mut patched_types = Vec::new();
     for (th, ty) in module.types.iter() {
         if let TypeInner::Struct { ref members, span } = ty.inner {
-            let needs_patch = members.iter().any(|m| {
+            let mut has_dup_loc = false;
+            let mut loc_check: Vec<u32> = Vec::new();
+            for m in members {
+                if let Some(naga::Binding::Location { location, .. }) = m.binding {
+                    if loc_check.contains(&location) {
+                        has_dup_loc = true;
+                        break;
+                    }
+                    loc_check.push(location);
+                }
+            }
+            let needs_patch = has_dup_loc || members.iter().any(|m| {
                 matches!(
                     m.binding,
                     Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize))
@@ -1359,6 +1370,15 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             });
             if needs_patch {
                 let mut new_members = members.clone();
+                let mut seen_locs: Vec<u32> = Vec::new();
+                for m in &new_members {
+                    if let Some(naga::Binding::Location { location, .. }) = m.binding {
+                        if !seen_locs.contains(&location) {
+                            seen_locs.push(location);
+                        }
+                    }
+                }
+                let mut used_locs: Vec<u32> = Vec::new();
                 for m in &mut new_members {
                     if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize))) {
                         m.binding = Some(naga::Binding::Location {
@@ -1367,10 +1387,19 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                             sampling: None,
                             second_blend_source: false,
                         });
-                    } else if let Some(naga::Binding::Location { ref mut interpolation, .. }) = m.binding {
+                    } else if let Some(naga::Binding::Location { ref mut location, ref mut interpolation, .. }) = m.binding {
                         if *interpolation == Some(naga::Interpolation::Linear) {
                             *interpolation = Some(naga::Interpolation::Perspective);
                         }
+                        if used_locs.contains(location) {
+                            let mut next = 13u32;
+                            while next > 0 && (seen_locs.contains(&next) || used_locs.contains(&next)) {
+                                next -= 1;
+                            }
+                            *location = next;
+                            seen_locs.push(next);
+                        }
+                        used_locs.push(*location);
                     }
                 }
                 patched_types.push((th, naga::Type { name: ty.name.clone(), inner: TypeInner::Struct { members: new_members, span } }));
@@ -1381,11 +1410,29 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         module.types.replace(th, new_ty);
     }
     for ep in module.entry_points.iter_mut() {
+        let mut seen_arg_locs: Vec<u32> = Vec::new();
+        for arg in ep.function.arguments.iter() {
+            if let Some(naga::Binding::Location { location, .. }) = arg.binding {
+                if !seen_arg_locs.contains(&location) {
+                    seen_arg_locs.push(location);
+                }
+            }
+        }
+        let mut used_arg_locs: Vec<u32> = Vec::new();
         for arg in ep.function.arguments.iter_mut() {
-            if let Some(naga::Binding::Location { ref mut interpolation, .. }) = arg.binding {
+            if let Some(naga::Binding::Location { ref mut location, ref mut interpolation, .. }) = arg.binding {
                 if *interpolation == Some(naga::Interpolation::Linear) {
                     *interpolation = Some(naga::Interpolation::Perspective);
                 }
+                if used_arg_locs.contains(location) {
+                    let mut next = 13u32;
+                    while next > 0 && (seen_arg_locs.contains(&next) || used_arg_locs.contains(&next)) {
+                        next -= 1;
+                    }
+                    *location = next;
+                    seen_arg_locs.push(next);
+                }
+                used_arg_locs.push(*location);
             }
         }
         if let Some(ref mut res) = ep.function.result {

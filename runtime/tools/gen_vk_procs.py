@@ -56,6 +56,9 @@ ALIASES = [
     ("vkWaitSemaphoresKHR", "vkWaitSemaphores_impl"),
     ("vkGetSemaphoreCounterValueKHR", "vkGetSemaphoreCounterValue_impl"),
     ("vkSignalSemaphoreKHR", "vkSignalSemaphore_impl"),
+    ("vkCmdBeginRenderPass2KHR", "vkCmdBeginRenderPass2_impl"),
+    ("vkCmdEndRenderPass2KHR", "vkCmdEndRenderPass2_impl"),
+    ("vkCmdNextSubpass2KHR", "vkCmdNextSubpass2_impl"),
 ]
 
 # Skip generic helpers that are wired through ALIASES above.
