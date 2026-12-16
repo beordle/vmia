@@ -255,6 +255,9 @@ struct VmiaBuffer {
     uint32_t usage;
     struct VmiaMemory *bound_mem;
     uint64_t bound_offset;
+    uint64_t *page_hashes;
+    uint32_t page_count;
+    int has_hashes;
     struct VmiaBuffer *next;
 };
 
@@ -694,6 +697,7 @@ static void vkDestroyBuffer_impl(VmiaDevice *dev, VkHandle64 bh, const void *all
     if (b->bound_mem && b->bound_mem->bound_buf == b) b->bound_mem->bound_buf = NULL;
     unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_DESTROY_BUFFER, 4);
     if (p) { vk_memcpy(p, &b->id, 4); transport_submit(&dev->inst->transport, 0); }
+    if (b->page_hashes) vk_free(b->page_hashes);
     vk_free(b);
 }
 
@@ -769,6 +773,7 @@ static VkResult vkBindBufferMemory_impl(VmiaDevice *dev, VkHandle64 bh, VkHandle
     if (!b || !m) return VK_SUCCESS;
     b->bound_mem = m;
     b->bound_offset = off;
+    b->has_hashes = 0;
     m->bound_buf = b;
     m->bound_offset = off;
     return VK_SUCCESS;
@@ -858,6 +863,102 @@ static void upload_linear_image_from_mem(VmiaDevice *dev, VmiaMemory *m, VmiaIma
     transport_submit(t, 0);
 }
 
+static uint64_t vk_hash_page(const unsigned char *data, size_t n, int *nonzero_out) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    uint64_t acc = 0;
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        uint64_t w;
+        vk_memcpy(&w, data + i, 8u);
+        acc |= w;
+        h ^= w;
+        h *= 0x100000001b3ull;
+    }
+    for (; i < n; ++i) {
+        acc |= data[i];
+        h ^= data[i];
+        h *= 0x100000001b3ull;
+    }
+    if (nonzero_out) *nonzero_out = (acc != 0);
+    return h;
+}
+
+// Coalesced 4 KiB dirty-page flush for host-mapped buffers: avoids re-uploading megabytes of
+// unchanged persistently-mapped vertex/index/UBO slabs on every vkQueueSubmit.
+static int flush_buffer_dirty_pages(VkTransport *t, VmiaBuffer *b, VmiaMemory *m, int *wrote_any) {
+    enum { PAGE_BYTES = 4096u, MAX_CHUNK = 65536u };
+    if (!b || !m || !m->host_shadow || b->bound_offset >= m->size) return 0;
+    uint64_t total = b->size;
+    if (b->bound_offset + total > m->size) total = m->size - b->bound_offset;
+    if (total > (16ull << 20)) total = (16ull << 20);
+    if (total == 0) return 0;
+    uint32_t npages = (uint32_t)((total + PAGE_BYTES - 1u) / PAGE_BYTES);
+    if (b->page_count < npages) {
+        if (b->page_hashes) vk_free(b->page_hashes);
+        b->page_hashes = vk_alloc((size_t)npages * sizeof(uint64_t));
+        b->page_count = b->page_hashes ? npages : 0;
+        b->has_hashes = 0;
+    }
+    const unsigned char *src = m->host_shadow + b->bound_offset;
+    if (!b->page_hashes) {
+        // Fallback if hash allocation failed: upload full buffer.
+        uint64_t off = 0;
+        while (off < total) {
+            uint32_t chunk = (uint32_t)((total - off > MAX_CHUNK) ? MAX_CHUNK : (total - off));
+            unsigned char *p = transport_begin(t, VK_OP_WRITE_BUFFER, 16u + chunk);
+            if (!p) return -1;
+            vk_memcpy(p + 0, &b->id, 4);
+            vk_memcpy(p + 4, &chunk, 4);
+            vk_memcpy(p + 8, &off, 8);
+            vk_memcpy(p + 16, src + off, chunk);
+            off += chunk;
+            if (wrote_any) *wrote_any = 1;
+        }
+        return 0;
+    }
+    uint32_t pg = 0;
+    while (pg < npages) {
+        uint64_t off = (uint64_t)pg * PAGE_BYTES;
+        size_t len = (total - off > PAGE_BYTES) ? PAGE_BYTES : (size_t)(total - off);
+        int nz = 0;
+        uint64_t h = vk_hash_page(src + off, len, &nz);
+        int dirty = b->has_hashes ? (h != b->page_hashes[pg]) : nz;
+        b->page_hashes[pg] = h;
+        if (!dirty) {
+            ++pg;
+            continue;
+        }
+        // Coalesce contiguous dirty pages up to MAX_CHUNK.
+        uint64_t run_start = off;
+        uint64_t run_len = len;
+        ++pg;
+        while (pg < npages && run_len < MAX_CHUNK) {
+            uint64_t next_off = (uint64_t)pg * PAGE_BYTES;
+            size_t next_len = (total - next_off > PAGE_BYTES) ? PAGE_BYTES : (size_t)(total - next_off);
+            int next_nz = 0;
+            uint64_t next_h = vk_hash_page(src + next_off, next_len, &next_nz);
+            int next_dirty = b->has_hashes ? (next_h != b->page_hashes[pg]) : next_nz;
+            b->page_hashes[pg] = next_h;
+            if (!next_dirty) {
+                ++pg;
+                break;
+            }
+            run_len += next_len;
+            ++pg;
+        }
+        uint32_t chunk = (uint32_t)run_len;
+        unsigned char *p = transport_begin(t, VK_OP_WRITE_BUFFER, 16u + chunk);
+        if (!p) return -1;
+        vk_memcpy(p + 0, &b->id, 4);
+        vk_memcpy(p + 4, &chunk, 4);
+        vk_memcpy(p + 8, &run_start, 8);
+        vk_memcpy(p + 16, src + run_start, chunk);
+        if (wrote_any) *wrote_any = 1;
+    }
+    b->has_hashes = 1;
+    return 0;
+}
+
 static void sync_memory_bindings(VmiaDevice *dev, VmiaMemory *m) {
     if (!dev || !m || !m->host_shadow || dev->inst->transport.lost) return;
     // Sync every image suballocated from this VkDeviceMemory.
@@ -868,21 +969,7 @@ static void sync_memory_bindings(VmiaDevice *dev, VmiaMemory *m) {
     int wrote_any = 0;
     for (VmiaBuffer *b = dev->buf_list; b; b = b->next) {
         if (b->bound_mem != m || b->bound_offset >= m->size) continue;
-        uint64_t total = b->size;
-        if (b->bound_offset + total > m->size) total = m->size - b->bound_offset;
-        if (total > (16ull << 20)) total = (16ull << 20);
-        uint64_t off = 0;
-        while (off < total) {
-            uint32_t chunk = (uint32_t)((total - off > 65536u) ? 65536u : (total - off));
-            unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_WRITE_BUFFER, 16u + chunk);
-            if (!p) return;
-            vk_memcpy(p + 0, &b->id, 4);
-            vk_memcpy(p + 4, &chunk, 4);
-            vk_memcpy(p + 8, &off, 8);
-            vk_memcpy(p + 16, m->host_shadow + b->bound_offset + off, chunk);
-            off += chunk;
-            wrote_any = 1;
-        }
+        if (flush_buffer_dirty_pages(&dev->inst->transport, b, m, &wrote_any) < 0) return;
     }
     if (wrote_any) transport_submit(&dev->inst->transport, 0);
 }
@@ -1335,25 +1422,11 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
     VmiaFence *fence = h64_to_ptr(fence_h);
     VkTransport *t = &q->dev->inst->transport;
     if (t->lost) return VK_ERROR_DEVICE_LOST;
-    // Flush all buffers bound to persistently mapped HOST_COHERENT memory (supports slab aliasing)
+    // Flush dirty pages of buffers bound to persistently mapped HOST_COHERENT memory (supports slab aliasing)
     for (VmiaBuffer *b = q->dev->buf_list; b; b = b->next) {
         VmiaMemory *m = b->bound_mem;
         if (!m || !m->is_mapped || !m->host_shadow) continue;
-        if (b->bound_offset >= m->size) continue;
-        uint64_t total = b->size;
-        if (b->bound_offset + total > m->size) total = m->size - b->bound_offset;
-        if (total > (16ull << 20)) total = (16ull << 20);
-        uint64_t off = 0;
-        while (off < total) {
-            uint32_t chunk = (uint32_t)((total - off > 65536u) ? 65536u : (total - off));
-            unsigned char *p = transport_begin(t, VK_OP_WRITE_BUFFER, 16u + chunk);
-            if (!p) return VK_ERROR_DEVICE_LOST;
-            vk_memcpy(p + 0, &b->id, 4);
-            vk_memcpy(p + 4, &chunk, 4);
-            vk_memcpy(p + 8, &off, 8);
-            vk_memcpy(p + 16, m->host_shadow + b->bound_offset + off, chunk);
-            off += chunk;
-        }
+        if (flush_buffer_dirty_pages(t, b, m, NULL) < 0) return VK_ERROR_DEVICE_LOST;
     }
     // VkSubmitInfo: 64-bit stride=72 (cbCnt=40, pCbs=48); 32-bit stride=36 (cbCnt=20, pCbs=24)
     size_t stride = sizeof(void *) == 4 ? 36u : 72u;
