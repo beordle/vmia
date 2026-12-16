@@ -26,6 +26,8 @@
 // host can.
 #ifdef O_PATH
 #define DIRECTORY_FLAGS (O_PATH | O_DIRECTORY | O_CLOEXEC)
+#elif defined(O_SEARCH)
+#define DIRECTORY_FLAGS (O_SEARCH | O_DIRECTORY | O_CLOEXEC)
 #else
 #define DIRECTORY_FLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 #endif
@@ -453,7 +455,8 @@ static void apply_dir_flags_fd(int fd, KernelStat *out) {
         out->file_flags = flags;
 }
 
-static void apply_dir_flags_at(int parent, const char *name, int nofollow, KernelStat *out) {
+static void apply_dir_flags_at(int parent, const char *name, int nofollow, uint32_t mode, KernelStat *out) {
+    (void)mode;
     if (!strcmp(name, ".")) {
         apply_dir_flags_fd(parent, out);
         return;
@@ -486,9 +489,9 @@ static int fs_lookup_identity(void *opaque, KernelFsNode dir, const char *name, 
 static int fs_lookup(void *opaque, KernelFsNode dir, const char *name, KernelStat *out, KernelFsNode *child) {
     int error = fs_lookup_identity(opaque, dir, name, out, child);
 #ifdef __APPLE__
-    if (!error && ((DirFs *)opaque)->confined && S_ISDIR(out->mode)) {
-        if (child) apply_dir_flags_fd((int)child->handle, out);
-        else apply_dir_flags_at((int)dir.handle, name, 1, out);
+    if (!error && ((DirFs *)opaque)->confined && (S_ISDIR(out->mode) || S_ISREG(out->mode))) {
+        if (child && S_ISDIR(out->mode)) apply_dir_flags_fd((int)child->handle, out);
+        else apply_dir_flags_at((int)dir.handle, name, 1, out->mode, out);
     }
 #endif
     return error;
@@ -755,8 +758,8 @@ static int fs_stat(void *opaque, KernelFsNode dir, const char *path, int nofollo
         host_stat_to_kernel(&status, out);
         if (status.st_uid == getuid()) host_owner_apply_at(walk_top(&walk), walk.name, walk.nofollow, out);
 #ifdef __APPLE__
-        if (fs->confined && S_ISDIR(status.st_mode))
-            apply_dir_flags_at(walk_top(&walk), walk.name, walk.nofollow, out);
+        if (fs->confined && (S_ISDIR(status.st_mode) || S_ISREG(status.st_mode)))
+            apply_dir_flags_at(walk_top(&walk), walk.name, walk.nofollow, (uint32_t)status.st_mode, out);
 #endif
     }
     walk_close(&walk);
@@ -1039,34 +1042,74 @@ static int fs_snapshot(void *opaque, KernelFsSnapshot *out) {
     return 0;
 }
 
-static int fs_set_dir_attribute(void *opaque, KernelFsNode dir, unsigned attribute, uint32_t value) {
-    (void)opaque;
 #ifdef __APPLE__
+static int set_node_attribute(int fd, unsigned attribute, uint32_t value, const char *label) {
     static const char DIRECTORY_FLAGS_ATTR[] = "user.vmia.dirflags";
     static const char STORAGE_LABEL_ATTR[] = "user.vmia.rootless";
-    int fd = (int)dir.handle;
     if (fd < 0) return -LINUX_EBADF;
     struct stat status;
     if (fstat(fd, &status)) return failure();
-    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
     if (!status.st_nlink) return -LINUX_ENOENT;
     if (attribute == KERNEL_DIR_FILE_FLAGS) {
+        if (!S_ISDIR(status.st_mode) && !S_ISREG(status.st_mode) && !S_ISLNK(status.st_mode))
+            return -LINUX_ENOTDIR;
         if (value & ~(KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT)) return -LINUX_EINVAL;
         if (value) return fsetxattr(fd, DIRECTORY_FLAGS_ATTR, &value, sizeof(value), 0, 0) ? failure() : 0;
         if (fgetxattr(fd, STORAGE_LABEL_ATTR, NULL, 0, 0, 0) >= 0) return -LINUX_EPERM;
         if (errno != ENOATTR) return failure();
         return fremovexattr(fd, DIRECTORY_FLAGS_ATTR, 0) && errno != ENOATTR ? failure() : 0;
     }
+    if (!S_ISDIR(status.st_mode)) return -LINUX_ENOTDIR;
     if (attribute == KERNEL_DIR_STORAGE_LABEL &&
         (value == KERNEL_STORAGE_LABEL_FOLDERS || value == KERNEL_STORAGE_LABEL_DATAVAULT)) {
-        const char *label = value == KERNEL_STORAGE_LABEL_FOLDERS ? "folders" : "datavault";
-        return fsetxattr(fd, STORAGE_LABEL_ATTR, label, strlen(label), 0, 0) ? failure() : 0;
+        const char *text = value == KERNEL_STORAGE_LABEL_FOLDERS
+                               ? "folders"
+                               : (label && *label ? label : "datavault");
+        if (value == KERNEL_STORAGE_LABEL_FOLDERS && label && *label && strcmp(label, "folders"))
+            return -LINUX_EINVAL;
+        size_t len = strlen(text);
+        if (!len || len >= KERNEL_STORAGE_LABEL_MAX || strchr(text, '/')) return -LINUX_EINVAL;
+        return fsetxattr(fd, STORAGE_LABEL_ATTR, text, len, 0, 0) ? failure() : 0;
     }
     return -LINUX_EOPNOTSUPP;
+}
+#endif
+
+static int fs_set_dir_attribute(void *opaque, KernelFsNode dir, unsigned attribute, uint32_t value,
+                                const char *label) {
+    (void)opaque;
+#ifdef __APPLE__
+    return set_node_attribute((int)dir.handle, attribute, value, label);
 #else
     (void)dir;
     (void)attribute;
     (void)value;
+    (void)label;
+    return -LINUX_EOPNOTSUPP;
+#endif
+}
+
+static int fs_set_file_flags(void *opaque, KernelFsNode dir, const char *path, uint32_t value, int nofollow) {
+#ifdef __APPLE__
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, !nofollow, &walk);
+    if (!error) {
+        int fd = sys_openat(walk_top(&walk), walk.name, O_EVTONLY | O_CLOEXEC | (walk.nofollow ? O_SYMLINK : 0), 0);
+        if (fd < 0) error = failure();
+        else {
+            error = set_node_attribute(fd, KERNEL_DIR_FILE_FLAGS, value, NULL);
+            close(fd);
+        }
+    }
+    walk_close(&walk);
+    return error;
+#else
+    (void)opaque;
+    (void)dir;
+    (void)path;
+    (void)value;
+    (void)nofollow;
     return -LINUX_EOPNOTSUPP;
 #endif
 }
@@ -1239,6 +1282,7 @@ const KernelFsOps dir_fs_ops = {
     .listxattr = fs_listxattr,
     .removexattr = fs_removexattr,
     .set_dir_attribute = fs_set_dir_attribute,
+    .set_file_flags = fs_set_file_flags,
     .describe = fs_describe,
     .describe_file = fs_describe_file,
     .node_of = fs_node_of,

@@ -123,10 +123,16 @@ writeFileSync(join(tmpDir, 'hello.c'), HELLO_C);
 writeFileSync(join(tmpDir, 'fork.c'), FORK_C);
 writeFileSync(join(tmpDir, 'elf_parent.c'), ELF_PARENT_C);
 
-const wasmFlags = ['-target', 'wasm32-freestanding', '-O2', '-nostdlib', '-Wl,--no-entry,--export=_start,--global-base=65536,-z,stack-size=65536'];
-execFileSync(zigBin, ['cc', ...wasmFlags, join(tmpDir, 'hello.c'), '-o', join(rootDir, 'bin', 'hello.wasm')]);
-execFileSync(zigBin, ['cc', ...wasmFlags, join(tmpDir, 'fork.c'), '-o', join(rootDir, 'bin', 'fork.wasm')]);
-execFileSync(zigBin, ['cc', '-target', 'x86_64-linux-musl', '-O2', '-nostdlib', '-static', '-Wl,-e,_start',
+const hasNoStackFirst = execFileSync(zigBin, ['wasm-ld', '--help'], {encoding: 'utf8'}).includes('--no-stack-first');
+const ldFlags = ['--no-entry', '--export=_start', '--global-base=65536', ...(hasNoStackFirst ? ['--no-stack-first'] : []), '-z', 'stack-size=65536'];
+const compileWasm = (srcPath, outPath, defines = []) => {
+  const obj = `${srcPath}.o`;
+  execFileSync(zigBin, ['cc', '-target', 'wasm32-freestanding', '-O2', ...defines, '-c', srcPath, '-o', obj]);
+  execFileSync(zigBin, ['wasm-ld', ...ldFlags, obj, '-o', outPath]);
+};
+compileWasm(join(tmpDir, 'hello.c'), join(rootDir, 'bin', 'hello.wasm'));
+compileWasm(join(tmpDir, 'fork.c'), join(rootDir, 'bin', 'fork.wasm'));
+execFileSync(zigBin, ['cc', '-target', 'x86_64-linux-musl', '-O2', '-fno-builtin', '-nostdlib', '-static', '-Wl,-e,_start',
   join(tmpDir, 'elf_parent.c'), '-o', join(rootDir, 'bin', 'elf_parent.elf')]);
 
 // Build hello_meta.wasm with vmia.meta Custom Section (flags=0 -> NEEDS_ASYNC=0 fast bypass)
@@ -227,7 +233,7 @@ void _start(void) {
 }
 `;
   writeFileSync(join(tmpDir, 'counter.c'), COUNTER_C);
-  execFileSync(zigBin, ['cc', ...wasmFlags, join(tmpDir, 'counter.c'), '-o', join(rootDir, 'bin', 'counter.wasm')]);
+  compileWasm(join(tmpDir, 'counter.c'), join(rootDir, 'bin', 'counter.wasm'));
   chmodSync(join(rootDir, 'bin', 'counter.wasm'), 0o755);
   execFileSync('python3', [join(repo, 'runtime/tools/pack_rootfs.py'), rootDir, packPath]);
   const packWithCounter = readFileSync(packPath);
@@ -258,4 +264,124 @@ void _start(void) {
   assert.equal(outA + outB, refOut, 'snapshot+restore output must match uninterrupted run bit-for-bit');
 }
 
-console.log('wasm: native wasm32 guest (syscalls, vmia.meta bypass, ELF+WASM execve, -O2 fork+pipe+wait4, snapshot+restore) ok');
+// 6-8. Native wasm guests are scheduled cooperatively (refactor/54-native-wasm-guest.md section 2.6):
+// a system call is where one gives the worker up. Each program forks a child that waits for the
+// parent on a blocking read, so the child can only answer once the parent's slice ends.
+{
+  const COMMON_C = `
+#include <stdint.h>
+#include <stddef.h>
+__attribute__((import_module("vmia"), import_name("syscall")))
+extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+enum { NR_CLOSE = 57, NR_PIPE2 = 59, NR_READ = 63, NR_WRITE = 64, NR_EXIT_GROUP = 94, NR_NANOSLEEP = 101,
+       NR_SCHED_YIELD = 124, NR_CLONE = 220, NR_WAIT4 = 260, SIGCHLD = 17, O_NONBLOCK = 04000 };
+#define SYS(nr, a, b, c) vmia_syscall(nr, (int64_t)(a), (int64_t)(b), (int64_t)(c), 0, 0, 0)
+static void wstr(const char *s) { size_t n = 0; while (s[n]) ++n; SYS(NR_WRITE, 1, (uintptr_t)s, n); }
+static void wu64(uint64_t v) { char b[24], o[24]; int i = 0; if (!v) b[i++] = '0'; else while (v) { b[i++] = (char)('0' + v % 10); v /= 10; } for (int j = 0; j < i; ++j) o[j] = b[i - 1 - j]; SYS(NR_WRITE, 1, (uintptr_t)o, i); }
+`;
+  // The parent spins on a non-blocking read of the child's answer: with sched_yield (6), or with
+  // nothing but the read (7), which only the end of its time slice can interrupt.
+  const SPIN_C = `${COMMON_C}
+#define LIMIT 3000000u
+void _start(void) {
+  int go[2] = {-1, -1}, answer[2] = {-1, -1};
+  SYS(NR_PIPE2, (uintptr_t)go, 0, 0);
+  SYS(NR_PIPE2, (uintptr_t)answer, O_NONBLOCK, 0);
+  int64_t pid = SYS(NR_CLONE, SIGCHLD, 0, 0);
+  if (pid == 0) {
+    char c;
+    SYS(NR_READ, go[0], (uintptr_t)&c, 1);
+    SYS(NR_WRITE, answer[1], (uintptr_t)"a", 1);
+    SYS(NR_EXIT_GROUP, 0, 0, 0);
+  }
+  SYS(NR_WRITE, go[1], (uintptr_t)"g", 1);
+  char c = 0;
+  int64_t n = -1;
+  uint32_t spins = 0;
+  for (; spins < LIMIT; ++spins) {
+    n = SYS(NR_READ, answer[0], (uintptr_t)&c, 1);
+    if (n == 1) break;
+    if (YIELD) SYS(NR_SCHED_YIELD, 0, 0, 0);
+  }
+  int status = 0;
+  SYS(NR_WAIT4, pid, (uintptr_t)&status, 0);
+  if (n == 1) { wstr("answer spins="); wu64(spins); wstr("\\n"); } else wstr("starved\\n");
+  SYS(NR_EXIT_GROUP, n == 1 ? 0 : 1, 0, 0);
+}
+`;
+  // A blocking read reached through a function pointer (call_indirect) parks while a value lives in
+  // its caller: the call's way back must keep it (8).
+  const INDIRECT_C = `${COMMON_C}
+typedef int64_t (*Reader)(int fd, char *buf, int64_t size);
+__attribute__((noinline)) static int64_t read_fd(int fd, char *buf, int64_t size) { return SYS(NR_READ, fd, (uintptr_t)buf, size); }
+Reader volatile reader = read_fd;
+__attribute__((noinline)) static void through_pointer(int fd, uint64_t seed) {
+  uint64_t kept = seed * 0x9e3779b97f4a7c15ULL;
+  char buf[16];
+  int64_t n = reader(fd, buf, sizeof(buf) - 1);
+  if (n < 0) n = 0;
+  buf[n] = 0;
+  wstr("n="); wu64((uint64_t)n); wstr(" buf="); wstr(buf);
+  wstr(" kept="); wu64(kept == seed * 0x9e3779b97f4a7c15ULL); wstr("\\n");
+}
+void _start(void) {
+  int fds[2] = {-1, -1};
+  SYS(NR_PIPE2, (uintptr_t)fds, 0, 0);
+  int64_t pid = SYS(NR_CLONE, SIGCHLD, 0, 0);
+  if (pid == 0) {
+    struct { int64_t sec, nsec; } wait = {0, 10000000};
+    SYS(NR_NANOSLEEP, (uintptr_t)&wait, 0, 0);
+    SYS(NR_WRITE, fds[1], (uintptr_t)"hi", 2);
+    SYS(NR_EXIT_GROUP, 0, 0, 0);
+  }
+  SYS(NR_CLOSE, fds[1], 0, 0);
+  through_pointer(fds[0], (uint64_t)pid + 3);
+  int status = 0;
+  SYS(NR_WAIT4, pid, (uintptr_t)&status, 0);
+  SYS(NR_EXIT_GROUP, 0, 0, 0);
+}
+`;
+  const programs = {'spin_yield.wasm': [SPIN_C, '-DYIELD=1'], 'spin_read.wasm': [SPIN_C, '-DYIELD=0'],
+                    'indirect.wasm': [INDIRECT_C, null]};
+  for (const [name, [source, define]] of Object.entries(programs)) {
+    const c = join(tmpDir, name.replace('.wasm', '.c'));
+    writeFileSync(c, source);
+    compileWasm(c, join(rootDir, 'bin', name), define ? [define] : []);
+    chmodSync(join(rootDir, 'bin', name), 0o755);
+  }
+  execFileSync('python3', [join(repo, 'runtime/tools/pack_rootfs.py'), rootDir, packPath]);
+  const pack = readFileSync(packPath);
+  const run = async prog => {
+    let out = '', err = '';
+    const dec = new TextDecoder();
+    const vmia = await Vmia.load(vmiaWasm, {
+      stdout: b => { out += dec.decode(b, {stream: true}); },
+      stderr: b => { err += dec.decode(b, {stream: true}); },
+    });
+    vmia.image('root', pack);
+    const status = await vmia.run(['run', '--root', 'root', prog]);
+    return {status, out, err};
+  };
+
+  // 6. sched_yield gives the rest of the slice up at once: the child answers within a spin or two.
+  {
+    const r = await run('/bin/spin_yield.wasm');
+    assert.equal(r.status, 0, `spin_yield.wasm: ${r.out}${r.err}`);
+    const spins = Number(/^answer spins=(\d+)\n$/.exec(r.out)?.[1]);
+    assert.ok(spins <= 2, `sched_yield should let the child run at once, took ${spins} spins`);
+  }
+  // 7. Any system call gives the worker up once the slice's time is over.
+  {
+    const r = await run('/bin/spin_read.wasm');
+    assert.equal(r.status, 0, `spin_read.wasm: ${r.out}${r.err}`);
+    assert.match(r.out, /^answer spins=\d+\n$/);
+  }
+  // 8. A park through a function pointer keeps its caller's state.
+  {
+    const r = await run('/bin/indirect.wasm');
+    assert.equal(r.status, 0, `indirect.wasm: ${r.out}${r.err}`);
+    assert.equal(r.out, 'n=2 buf=hi kept=1\n');
+  }
+}
+
+console.log('wasm: native wasm32 guest (syscalls, vmia.meta bypass, ELF+WASM execve, -O2 fork+pipe+wait4, snapshot+restore, cooperative yield, indirect park) ok');

@@ -43,6 +43,9 @@ void host_file_set_owner_reader(GuestFdResource *resource, int (*read)(const voi
 void host_file_set_hostfs(GuestFdResource *resource, KernelHostfs *hostfs);
 const void *host_file_owner(const GuestFdResource *resource);
 int host_file_fd(const GuestFdResource *resource);
+// Performs get/set/list/remove extended attribute operations on host descriptor `fd`,
+// hiding VMIA's internal `user.vmia.*` attributes from the guest.
+int64_t host_file_fd_xattr(int fd, KernelXattrOperation op, const char *name, void *value, size_t size, unsigned flags);
 
 // Unified POSIX multi-process snapshot description key & cross-host-process share_file helpers
 // (backed by Instance.snapshot_coord->shared_files[] and Instance.hold_handle/fetch_handle).

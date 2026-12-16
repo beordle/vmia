@@ -2095,17 +2095,333 @@ static int test_self_loop_and_vpins(void) {
     return 0;
 }
 
+typedef struct {
+    uint8_t *mem;
+    size_t size;
+    uint64_t ro_start;
+    uint64_t ro_end;
+    uint64_t ext_start;
+    uint64_t ext_end;
+    int ext_writable;
+    int is_stk;
+} EnvMemCtx;
+
+static int env_mem_read(void *ctx, uint64_t addr, void *out, size_t sz) {
+    EnvMemCtx *c = (EnvMemCtx *)ctx;
+    if (addr > c->size || sz > c->size - addr) return IR_FAULT_MAPERR;
+    memcpy(out, c->mem + addr, sz);
+    return 0;
+}
+
+static int env_mem_write(void *ctx, uint64_t addr, const void *in, size_t sz) {
+    EnvMemCtx *c = (EnvMemCtx *)ctx;
+    if (addr > c->size || sz > c->size - addr) return IR_FAULT_MAPERR;
+    if ((addr < c->ro_end && addr + sz > c->ro_start) || !c->ext_writable) return IR_FAULT_ACCERR;
+    memcpy(c->mem + addr, in, sz);
+    return 0;
+}
+
+static void *env_page_host(void *ctx, uint64_t paddr, int write, int *cow) {
+    EnvMemCtx *c = (EnvMemCtx *)ctx;
+    if (cow) *cow = 0;
+    if (paddr >= c->size || 4096u > c->size - paddr) return NULL;
+    if (write && ((paddr < c->ro_end && paddr + 4096u > c->ro_start) || !c->ext_writable)) return NULL;
+    return c->mem + paddr;
+}
+
+static int env_extent_host(void *ctx, uint64_t addr, IrJitExtent *out, int *is_stk) {
+    EnvMemCtx *c = (EnvMemCtx *)ctx;
+    if (!c->ext_writable || addr < c->ext_start || addr >= c->ext_end) return 0;
+    uint64_t span = c->ext_end - c->ext_start;
+    if (span < 4096u) return 0;
+    out->base = c->ext_start;
+    out->limit256 = span - IR_JIT_ENV_MAX_SPAN;
+    out->delta = (uintptr_t)(c->mem + c->ext_start) - (uintptr_t)c->ext_start;
+    out->end = c->ext_end;
+    *is_stk = c->is_stk;
+    return 1;
+}
+
+static int test_envelope_and_superpages(void) {
+    typedef struct {
+        uint64_t r[4];
+        uint64_t sp;
+        uint64_t pc;
+        uint64_t pad[2];
+        _Alignas(16) uint8_t v[2][16];
+    } EnvState;
+    static const IrGuest env_guest = {
+        .state_size = sizeof(EnvState),
+        .pc_offset = offsetof(EnvState, pc),
+        .stack_offsets = {offsetof(EnvState, sp), 0},
+        .stack_offset_count = 1,
+    };
+
+    const size_t mem_sz = 65536u;
+    uint8_t *jmem = (uint8_t *)calloc(1, mem_sz);
+    uint8_t *rmem = (uint8_t *)calloc(1, mem_sz);
+    uint8_t *code = alloc_exec(65536u);
+    IrJitFastCtx *fctx = (IrJitFastCtx *)calloc(1, sizeof(*fctx));
+    uint64_t *vals = (uint64_t *)calloc(256u, sizeof(uint64_t));
+    if (!jmem || !rmem || !code || !fctx || !vals) return -1;
+    for (size_t k = 0; k < mem_sz; ++k) {
+        jmem[k] = (uint8_t)(k * 131u + 17u);
+        rmem[k] = jmem[k];
+    }
+
+    EnvMemCtx jctx = {.mem = jmem, .size = mem_sz, .ro_start = 0x1000, .ro_end = 0x2000,
+                      .ext_start = 0x2000, .ext_end = 0x10000, .ext_writable = 1, .is_stk = 0};
+    EnvMemCtx rctx = jctx;
+    rctx.mem = rmem;
+    IrMemory im_j = {.ctx = &jctx, .read = env_mem_read, .write = env_mem_write};
+    IrMemory im_r = {.ctx = &rctx, .read = env_mem_read, .write = env_mem_write};
+    fctx->page_ctx = &jctx;
+    fctx->page_host = env_page_host;
+    fctx->extent_host = env_extent_host;
+
+    IrInterp inp;
+    ir_interp_init(&inp);
+
+    // Part A: Cross-4K unaligned superpage envelope (V128 + scalar 8/4/2/1B straddling 0x4000)
+    {
+        IrBlock blk;
+        ir_block_init(&blk, &env_guest);
+        blk.pc = 0x1000;
+        ir_begin_insn(&blk, 0x1000);
+        IrValue base = ir_get(&blk, IR_I64, offsetof(EnvState, r[0]));
+        IrValue v0 = ir_get(&blk, IR_V128, offsetof(EnvState, v[0]));
+        IrValue v1 = ir_get(&blk, IR_V128, offsetof(EnvState, v[1]));
+        IrValue a16 = ir_bin(&blk, IR_ADD, base, ir_const(&blk, IR_I64, 16));
+        IrValue a12 = ir_bin(&blk, IR_ADD, base, ir_const(&blk, IR_I64, 12));
+        IrValue a7  = ir_bin(&blk, IR_ADD, base, ir_const(&blk, IR_I64, 7));
+        IrValue a11 = ir_bin(&blk, IR_ADD, base, ir_const(&blk, IR_I64, 11));
+        IrValue a15 = ir_bin(&blk, IR_ADD, base, ir_const(&blk, IR_I64, 15));
+        IrValue a17 = ir_bin(&blk, IR_ADD, base, ir_const(&blk, IR_I64, 17));
+        ir_store(&blk, base, v0, 0);
+        ir_store(&blk, a16, v1, 0);
+        ir_store(&blk, a12, ir_const(&blk, IR_I64, UINT64_C(0x1122334455667788)), 0);
+        IrValue lv = ir_load(&blk, IR_V128, a7, 0);
+        IrValue l8 = ir_load(&blk, IR_I64, a11, 0);
+        IrValue l4 = ir_load(&blk, IR_I32, a15, 0);
+        IrValue l2 = ir_load(&blk, IR_I16, a17, 0);
+        ir_put(&blk, offsetof(EnvState, v[0]), lv);
+        ir_put(&blk, offsetof(EnvState, r[1]), l8);
+        ir_put(&blk, offsetof(EnvState, r[2]), ir_conv(&blk, IR_ZEXT, IR_I64, l4));
+        ir_put(&blk, offsetof(EnvState, r[3]), ir_conv(&blk, IR_ZEXT, IR_I64, l2));
+        ir_term_jump(&blk, 0x1020);
+        ir_optimize(&blk);
+
+        size_t emitted = 0;
+        host_begin_write(code, 65536u, NULL);
+        int rc = host_ir_emit(&blk, code, 65536u, &emitted);
+        host_end_write(code, rc == 0 ? emitted : 0, NULL);
+        if (rc != 0) return -2;
+
+        ir_jit_tlb_flush(fctx);
+        ir_jit_chain_flush(fctx);
+        for (int iter = 0; iter < 2; ++iter) {
+            EnvState st_r = {.r = {0x3ff0, 0, 0, 0}, .sp = 0x6008, .pc = 0x1000};
+            for (int k = 0; k < 16; ++k) {
+                st_r.v[0][k] = (uint8_t)(0x10 + k + iter);
+                st_r.v[1][k] = (uint8_t)(0x80 + k + iter);
+            }
+            EnvState st_j = st_r;
+            IrExit rex = {0}, jex = {0};
+            if (ir_interp_run(&inp, &blk, &st_r, &im_r, &rex) != 0) return -3;
+            fctx->budget = 1;
+            fctx->exit = &jex;
+            fctx->values = vals;
+            ((IrJitBlockFn)(uintptr_t)code)(&st_j, &im_j, &jex, vals, fctx);
+            if (memcmp(&st_r, &st_j, sizeof(EnvState)) != 0 ||
+                memcmp(rmem + 0x3fe0, jmem + 0x3fe0, 64) != 0 ||
+                rex.kind != jex.kind) {
+                fprintf(stderr, "Env Part A cross-4K superpage mismatch at iter=%d\n", iter);
+                return -4;
+            }
+            // After iter 0 miss, rw_ext MUST be populated for [0x2000, 0x10000)!
+            if (fctx->rw_ext.base != 0x2000 || fctx->rw_ext.limit256 != (0xe000u - IR_JIT_ENV_MAX_SPAN)) {
+                fprintf(stderr, "Env Part A rw_ext not populated: base=0x%llx lim=0x%llx\n",
+                        (unsigned long long)fctx->rw_ext.base, (unsigned long long)fctx->rw_ext.limit256);
+                return -5;
+            }
+        }
+
+        // Part D: Mid-run ir_jit_tlb_flush MUST invalidate rw_ext immediately when permissions drop!
+        ir_jit_tlb_flush(fctx);
+        jctx.ext_writable = 0;
+        EnvState st_inv = {.r = {0x3ff0, 0, 0, 0}, .sp = 0x6008, .pc = 0x1000};
+        IrExit jex_inv = {0};
+        fctx->budget = 1;
+        fctx->exit = &jex_inv;
+        fctx->values = vals;
+        ((IrJitBlockFn)(uintptr_t)code)(&st_inv, &im_j, &jex_inv, vals, fctx);
+        if (jex_inv.kind != IR_EXIT_FAULT || jex_inv.fault != IR_FAULT_ACCERR || jex_inv.write != 1 ||
+            jex_inv.info != 0x3ff0) {
+            fprintf(stderr, "Env Part D flush invalidation failed: kind=%u fault=%u w=%u info=0x%llx\n",
+                    jex_inv.kind, jex_inv.fault, jex_inv.write, (unsigned long long)jex_inv.info);
+            return -6;
+        }
+        jctx.ext_writable = 1;
+        ir_block_destroy(&blk);
+    }
+
+    // Part B: Guard page fault (0xfff8 valid + 0x10000 unmapped) & LOAD-then-STORE on RO page (0x1000)
+    {
+        IrBlock blk;
+        ir_block_init(&blk, &env_guest);
+        blk.pc = 0x2000;
+        ir_begin_insn(&blk, 0x2000);
+        IrValue base = ir_get(&blk, IR_I64, offsetof(EnvState, r[0]));
+        IrValue l0 = ir_load(&blk, IR_I64, base, 0);
+        ir_put(&blk, offsetof(EnvState, r[1]), ir_bin(&blk, IR_XOR, l0, ir_const(&blk, IR_I64, 0x5a5a)));
+        ir_begin_insn(&blk, 0x2008);
+        IrValue a8 = ir_bin(&blk, IR_ADD, base, ir_const(&blk, IR_I64, 8));
+        IrValue l1 = ir_load(&blk, IR_I64, a8, 0);
+        ir_put(&blk, offsetof(EnvState, r[2]), l1);
+        ir_term_jump(&blk, 0x2010);
+        ir_optimize(&blk);
+
+        size_t emitted = 0;
+        host_begin_write(code, 65536u, NULL);
+        int rc = host_ir_emit(&blk, code, 65536u, &emitted);
+        host_end_write(code, rc == 0 ? emitted : 0, NULL);
+        if (rc != 0) return -7;
+
+        EnvState st_r = {.r = {0xfff8, 0, 0, 0}, .pc = 0x2000};
+        EnvState st_j = st_r;
+        IrExit rex = {0}, jex = {0};
+        if (ir_interp_run(&inp, &blk, &st_r, &im_r, &rex) != 0) return -8;
+        fctx->budget = 1;
+        fctx->exit = &jex;
+        fctx->values = vals;
+        ((IrJitBlockFn)(uintptr_t)code)(&st_j, &im_j, &jex, vals, fctx);
+        if (jex.kind != IR_EXIT_FAULT || jex.fault != IR_FAULT_MAPERR || jex.info != 0x10000 ||
+            jex.pc != 0x2008 || memcmp(&st_r, &st_j, sizeof(EnvState)) != 0) {
+            fprintf(stderr, "Env Part B1 guard fault mismatch: kind=%u info=0x%llx pc=0x%llx r1=0x%llx/0x%llx\n",
+                    jex.kind, (unsigned long long)jex.info, (unsigned long long)jex.pc,
+                    (unsigned long long)st_r.r[1], (unsigned long long)st_j.r[1]);
+            return -9;
+        }
+        ir_block_destroy(&blk);
+
+        // Part B2: LOAD [base+0] then STORE [base+8] on RO page [0x1000, 0x2000)
+        ir_block_init(&blk, &env_guest);
+        blk.pc = 0x2100;
+        ir_begin_insn(&blk, 0x2100);
+        base = ir_get(&blk, IR_I64, offsetof(EnvState, r[0]));
+        l0 = ir_load(&blk, IR_I64, base, 0);
+        ir_put(&blk, offsetof(EnvState, r[1]), l0);
+        ir_begin_insn(&blk, 0x2108);
+        a8 = ir_bin(&blk, IR_ADD, base, ir_const(&blk, IR_I64, 8));
+        ir_store(&blk, a8, l0, 0);
+        ir_term_jump(&blk, 0x2110);
+        ir_optimize(&blk);
+
+        host_begin_write(code, 65536u, NULL);
+        rc = host_ir_emit(&blk, code, 65536u, &emitted);
+        host_end_write(code, rc == 0 ? emitted : 0, NULL);
+        if (rc != 0) return -10;
+
+        st_r = (EnvState){.r = {0x1000, 0, 0, 0}, .pc = 0x2100};
+        st_j = st_r;
+        memset(&rex, 0, sizeof(rex));
+        memset(&jex, 0, sizeof(jex));
+        if (ir_interp_run(&inp, &blk, &st_r, &im_r, &rex) != 0) return -11;
+        fctx->budget = 1;
+        fctx->exit = &jex;
+        fctx->values = vals;
+        ((IrJitBlockFn)(uintptr_t)code)(&st_j, &im_j, &jex, vals, fctx);
+        if (jex.kind != IR_EXIT_FAULT || jex.fault != IR_FAULT_ACCERR || jex.write != 1 ||
+            jex.info != 0x1008 || jex.pc != 0x2108 || memcmp(&st_r, &st_j, sizeof(EnvState)) != 0) {
+            fprintf(stderr, "Env Part B2 RO load-then-store mismatch: kind=%u fault=%u w=%u info=0x%llx\n",
+                    jex.kind, jex.fault, jex.write, (unsigned long long)jex.info);
+            return -12;
+        }
+        ir_block_destroy(&blk);
+    }
+
+    // Part C: Chained SUB push/pop stack lane (`stk_ext`) + 0xfffffffffffffff8 wraparound
+    {
+        IrBlock blk;
+        ir_block_init(&blk, &env_guest);
+        blk.pc = 0x2200;
+        ir_begin_insn(&blk, 0x2200);
+        IrValue s0 = ir_get(&blk, IR_I64, offsetof(EnvState, sp));
+        IrValue s1 = ir_bin(&blk, IR_SUB, s0, ir_const(&blk, IR_I64, 8));
+        ir_store(&blk, s1, ir_const(&blk, IR_I64, UINT64_C(0xaaaaaaaaaaaaaaaa)), 0);
+        ir_begin_insn(&blk, 0x2204);
+        IrValue s2 = ir_bin(&blk, IR_SUB, s1, ir_const(&blk, IR_I64, 8));
+        ir_store(&blk, s2, ir_const(&blk, IR_I64, UINT64_C(0xbbbbbbbbbbbbbbbb)), 0);
+        ir_begin_insn(&blk, 0x2208);
+        IrValue s3 = ir_bin(&blk, IR_SUB, s2, ir_const(&blk, IR_I64, 8));
+        ir_store(&blk, s3, ir_const(&blk, IR_I64, UINT64_C(0xcccccccccccccccc)), 0);
+        ir_put(&blk, offsetof(EnvState, sp), s3);
+        ir_term_jump(&blk, 0x2210);
+        ir_optimize(&blk);
+
+        size_t emitted = 0;
+        host_begin_write(code, 65536u, NULL);
+        int rc = host_ir_emit(&blk, code, 65536u, &emitted);
+        host_end_write(code, rc == 0 ? emitted : 0, NULL);
+        if (rc != 0) return -13;
+
+        ir_jit_tlb_flush(fctx);
+        jctx.is_stk = 1;
+        for (int iter = 0; iter < 2; ++iter) {
+            EnvState st_r = {.sp = 0x6008, .pc = 0x2200};
+            EnvState st_j = st_r;
+            IrExit rex = {0}, jex = {0};
+            if (ir_interp_run(&inp, &blk, &st_r, &im_r, &rex) != 0) return -14;
+            fctx->budget = 1;
+            fctx->exit = &jex;
+            fctx->values = vals;
+            ((IrJitBlockFn)(uintptr_t)code)(&st_j, &im_j, &jex, vals, fctx);
+            if (memcmp(&st_r, &st_j, sizeof(EnvState)) != 0 ||
+                memcmp(rmem + 0x5fe0, jmem + 0x5fe0, 48) != 0 ||
+                fctx->stk_ext.base != 0x2000) {
+                fprintf(stderr, "Env Part C stk_ext chained SUB mismatch at iter=%d\n", iter);
+                return -15;
+            }
+        }
+
+        // Wraparound at sp = 0 -> s1 = 0xfffffffffffffff8 must fault cleanly without touching host memory!
+        EnvState st_wrap = {.sp = 0, .pc = 0x2200};
+        IrExit jex_wrap = {0};
+        fctx->budget = 1;
+        fctx->exit = &jex_wrap;
+        fctx->values = vals;
+        ((IrJitBlockFn)(uintptr_t)code)(&st_wrap, &im_j, &jex_wrap, vals, fctx);
+        if (jex_wrap.kind != IR_EXIT_FAULT || jex_wrap.fault != IR_FAULT_MAPERR ||
+            jex_wrap.write != 1 || jex_wrap.info != UINT64_C(0xfffffffffffffff8)) {
+            fprintf(stderr, "Env Part C wraparound fault mismatch: kind=%u info=0x%llx\n",
+                    jex_wrap.kind, (unsigned long long)jex_wrap.info);
+            return -16;
+        }
+        ir_block_destroy(&blk);
+    }
+
+    ir_interp_destroy(&inp);
+    free(vals);
+    free(fctx);
+    munmap(code, 65536u);
+    free(rmem);
+    free(jmem);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) return 2;
     const char *elf_o0 = argv[1];
     const char *elf_o2 = argv[2];
     const char *label = argv[3];
 
-    // 1. SMC + Exact IR_EXIT_FAULT parity + Native Self-Loop Latch & 8-slot VPin torture
+    // 1. SMC + Exact IR_EXIT_FAULT parity + Native Self-Loop Latch & 8-slot VPin + Envelope/Superpage torture
     int smc_rc = test_smc_and_fault();
     if (smc_rc != 0) { fprintf(stderr, "%s: SMC/fault test failed (%d)\n", label, smc_rc); return 1; }
     int lp_rc = test_self_loop_and_vpins();
     if (lp_rc != 0) { fprintf(stderr, "%s: self-loop/vpin torture failed (%d)\n", label, lp_rc); return 1; }
+    int env_rc = test_envelope_and_superpages();
+    if (env_rc != 0) { fprintf(stderr, "%s: envelope/superpage torture failed (%d)\n", label, env_rc); return 1; }
 
     // 2. Lockstep per-block differential oracle on BOTH -O0 and -O2 ELFs!
     uint64_t b0 = 0, b2 = 0;

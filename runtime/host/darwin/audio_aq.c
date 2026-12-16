@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 enum {
     AQ_BUFFERS = 8,
@@ -58,6 +59,7 @@ typedef int32_t (*AqDisposeFn)(AqRef, uint8_t);
 
 typedef struct {
     int in_use;
+    int null_mode;
     AqRef queue;
     AqBuffer *bufs[AQ_BUFFERS];
     int free_mask;
@@ -69,6 +71,7 @@ typedef struct {
 
 typedef struct {
     int in_use;
+    int null_mode;
     int closing;
     AqRef queue;
     AqBuffer *bufs[AQ_BUFFERS];
@@ -82,6 +85,7 @@ typedef struct {
 } AqInputStream;
 
 struct DarwinAudio {
+    pid_t owner_pid;
     void *lib;
     AqNewOutputFn new_output;
     AqNewInputFn new_input;
@@ -122,6 +126,11 @@ static int64_t aq_open(void *ctx, uint32_t sample_rate, uint32_t channels, uint3
     memset(s, 0, sizeof(*s));
     pthread_mutex_init(&s->lock, NULL);
     pthread_cond_init(&s->cond, NULL);
+    if (getpid() != a->owner_pid) {
+        s->null_mode = 1;
+        s->in_use = 1;
+        return (int64_t)(slot + 1);
+    }
 
     uint32_t frame_bytes = channels * (bits / 8);
     AqStreamBasicDesc desc = {
@@ -169,6 +178,7 @@ static int64_t aq_write(void *ctx, uint32_t stream, const void *pcm, size_t byte
     if (stream == 0 || stream > AQ_MAX_STREAMS) return -LINUX_EBADF;
     AqStream *s = &a->streams[stream - 1];
     if (!s->in_use) return -LINUX_EBADF;
+    if (s->null_mode) return (int64_t)bytes;
 
     const unsigned char *src = pcm;
     size_t done = 0;
@@ -211,7 +221,7 @@ static void aq_drain(void *ctx, uint32_t stream) {
     DarwinAudio *a = ctx;
     if (stream == 0 || stream > AQ_MAX_STREAMS) return;
     AqStream *s = &a->streams[stream - 1];
-    if (!s->in_use || !s->started) return;
+    if (!s->in_use || !s->started || s->null_mode) return;
     pthread_mutex_lock(&s->lock);
     while (s->inflight > 0) {
         if (cond_wait_timeout_ms(&s->cond, &s->lock, 2000) == ETIMEDOUT) break;
@@ -279,6 +289,11 @@ static int64_t aq_open_input(void *ctx, uint32_t sample_rate, uint32_t channels,
     s->owner = a;
     pthread_mutex_init(&s->lock, NULL);
     pthread_cond_init(&s->cond, NULL);
+    if (getpid() != a->owner_pid) {
+        s->null_mode = 1;
+        s->in_use = 1;
+        return (int64_t)(slot + 1);
+    }
 
     uint32_t frame_bytes = channels * (bits / 8);
     AqStreamBasicDesc desc = {
@@ -322,6 +337,7 @@ static int64_t aq_read(void *ctx, uint32_t stream, void *pcm, size_t bytes) {
     if (stream == 0 || stream > AQ_MAX_STREAMS) return -LINUX_EBADF;
     AqInputStream *s = &a->inputs[stream - 1];
     if (!s->in_use) return -LINUX_EBADF;
+    if (s->null_mode) return 0;
     unsigned char *dst = pcm;
     pthread_mutex_lock(&s->lock);
     if (!s->buffered) {
@@ -365,6 +381,7 @@ DarwinAudio *darwin_audio_start(char *why, size_t why_cap) {
     }
     DarwinAudio *a = calloc(1, sizeof(*a));
     if (!a) { dlclose(lib); return NULL; }
+    a->owner_pid = getpid();
     a->lib = lib;
 #define SYM(field, name) do { void *_p = dlsym(lib, name); memcpy(&a->field, &_p, sizeof(_p)); } while (0)
     SYM(new_output, "AudioQueueNewOutput");

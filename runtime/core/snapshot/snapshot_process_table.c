@@ -192,6 +192,12 @@ void kernel_snapshot_put_process_table(SnapshotWriter *out, const KernelPidTable
         snapshot_put_bytes(out, table->pid_namespaces, sizeof(table->pid_namespaces));
         snapshot_put_bytes(out, table->darwin_coalitions, sizeof(table->darwin_coalitions));
         snapshot_put_bytes(out, table->darwin_sandbox_policies, sizeof(table->darwin_sandbox_policies));
+        for (size_t i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i) {
+            const KernelDarwinSandboxPolicy *p = &table->darwin_sandbox_policies[i];
+            if (p->references && p->size && p->offset <= KERNEL_DARWIN_SANDBOX_POOL_BYTES &&
+                p->size <= KERNEL_DARWIN_SANDBOX_POOL_BYTES - p->offset)
+                snapshot_put_bytes(out, table->darwin_sandbox_pool + p->offset, p->size);
+        }
     }
     if (version >= 8) {
         uint32_t count = atomic_load_explicit(&table->darwin_container_count, memory_order_acquire);
@@ -584,6 +590,15 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
         snapshot_get_bytes(in, table->pid_namespaces, sizeof(table->pid_namespaces));
         snapshot_get_bytes(in, table->darwin_coalitions, sizeof(table->darwin_coalitions));
         snapshot_get_bytes(in, table->darwin_sandbox_policies, sizeof(table->darwin_sandbox_policies));
+        for (size_t i = 0; i < KERNEL_DARWIN_SANDBOX_SLOTS; ++i) {
+            const KernelDarwinSandboxPolicy *p = &table->darwin_sandbox_policies[i];
+            if (!p->references || !p->size) continue;
+            if (p->offset > KERNEL_DARWIN_SANDBOX_POOL_BYTES || p->size > KERNEL_DARWIN_SANDBOX_POOL_BYTES - p->offset) {
+                in->error = -LINUX_EINVAL;
+                break;
+            }
+            snapshot_get_bytes(in, table->darwin_sandbox_pool + p->offset, p->size);
+        }
         uint32_t max_ns = 0;
         for (size_t ns = 0; ns < KERNEL_PID_NAMESPACES; ++ns)
             if (table->pid_namespaces[ns].id > max_ns) max_ns = table->pid_namespaces[ns].id;

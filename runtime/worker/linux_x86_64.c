@@ -931,6 +931,8 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     if (self->live_threads == 1) {
         if (!ends_alone(self)) {
             kernel_lock_release(task);
+            // The process table has the process ending now (kernel_ptable_ending); a test holds it so.
+            posix_snapshot_debug_exit_hold(self->process.instance, self->process.pid);
             exit_process(self, status);
         }
         // The host process goes on: run_thread ends the guest process once the thread is let go of.
@@ -2617,19 +2619,21 @@ static int take_snapshot(void *host, int same_cpu, int (*emit)(void *context, co
 
     Instance *inst = self->process.instance;
     KernelSnapshotCoord *coord = inst ? inst->snapshot_coord : NULL;
-    uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
-    unsigned count = 1;
-    if (inst && inst->processes) {
-        if (posix_snapshot_collect_live_pids(inst, self->process.pid, pids, &count)) {
-            snprintf(message, capacity, "the instance has more than %u live processes", (unsigned)SNAPSHOT_SESSION_LIMIT);
-            return -LINUX_ENOSPC;
-        }
-    } else {
-        pids[0] = (uint32_t)self->process.pid;
-    }
-
+    posix_snapshot_debug_hold(inst, self->process.pid);
     kernel_snapshot_freeze(control_task);
     kernel_signal_receive_children(processes(), &self->process, NULL);
+
+    // The processes saved are those the instance has once this one is frozen (refactor/11-snapshot.md,
+    // "会话快照模型"): a child it forked before is in the table by now, and alone it forks no more.
+    // Listed before the freeze, a child forked in between was no member, and a standalone
+    // capture refused it as "another process".
+    uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
+    unsigned count = 1;
+    pids[0] = (uint32_t)self->process.pid;
+    if (inst && inst->processes && posix_snapshot_collect_live_pids(inst, self->process.pid, pids, &count)) {
+        snprintf(message, capacity, "the instance has more than %u live processes", (unsigned)SNAPSHOT_SESSION_LIMIT);
+        return -LINUX_ENOSPC;
+    }
 
     int multi = count > 1 && coord && inst->fetch_handle;
     int error = 0;

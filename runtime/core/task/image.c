@@ -261,7 +261,7 @@ int kernel_image_acquire(GuestMemory *memory, Instance *instance, const KernelIm
         return 0;
     const GuestFdResource *resource = guest_file_resource(file->file);
     const GuestFdResource *host = resource ? guest_resource_host_file(resource) : NULL;
-    int persistent = host && host->ops->host_identity && host == resource; // the stat is the host file's
+    int persistent = host && host->ops && host->ops->host_identity && host == resource; // the stat is the host file's
     if (publish(instance, &key, persistent, 0, hold, object)) instance->release_handle(instance, hold);
     return 0;
 }
@@ -431,7 +431,7 @@ int kernel_image_direct(GuestMemory *memory, Instance *instance, const KernelIma
     const GuestFdResource *host = resource ? guest_resource_host_file(resource) : NULL;
     KernelImageDirect found = {0};
     *direct = (KernelImageDirect){.host_file = -1};
-    if (!granule || !host || !host->ops->backing || kernel_image_span(plan, page, &low, &high) ||
+    if (!granule || !host || !host->ops || !host->ops->backing || kernel_image_span(plan, page, &low, &high) ||
         host->ops->backing(host->metadata, &found.host_file, &found.at, &found.size) ||
         found.at % (granule < page ? page : granule))
         return -LINUX_ENOTSUP;

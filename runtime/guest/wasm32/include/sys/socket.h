@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,16 +35,21 @@ typedef uint16_t sa_family_t;
 
 #define SOL_SOCKET     1
 #define SCM_RIGHTS     1
+#define SO_DEBUG       1
 #define SO_REUSEADDR   2
 #define SO_TYPE        3
 #define SO_ERROR       4
+#define SO_DONTROUTE   5
 #define SO_BROADCAST   6
 #define SO_SNDBUF      7
 #define SO_RCVBUF      8
 #define SO_KEEPALIVE   9
+#define SO_OOBINLINE   10
 #define SO_LINGER      13
 #define SO_REUSEPORT   15
 #define SO_PEERCRED    17
+#define SO_RCVLOWAT    18
+#define SO_SNDLOWAT    19
 #define SO_RCVTIMEO    20
 #define SO_SNDTIMEO    21
 
@@ -61,7 +67,10 @@ struct ucred {
 #define MSG_OOB          0x01
 #define MSG_PEEK         0x02
 #define MSG_DONTROUTE    0x04
+#define MSG_CTRUNC       0x08
+#define MSG_TRUNC        0x20
 #define MSG_DONTWAIT     0x40
+#define MSG_EOR          0x80
 #define MSG_NOSIGNAL     0x4000
 #define MSG_CMSG_CLOEXEC 0x40000000
 
@@ -78,11 +87,6 @@ struct sockaddr_storage {
     sa_family_t ss_family;
     char __ss_padding[128 - sizeof(sa_family_t) - sizeof(unsigned long long)];
     unsigned long long __ss_align;
-};
-
-struct iovec {
-    void *iov_base;
-    size_t iov_len;
 };
 
 struct msghdr {
@@ -129,7 +133,9 @@ int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 int listen(int sockfd, int backlog);
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags);
 int shutdown(int sockfd, int how);
+int sockatmark(int sockfd);
 int getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 int getpeername(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen);

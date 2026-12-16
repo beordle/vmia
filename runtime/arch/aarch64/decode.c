@@ -376,6 +376,17 @@ void aarch64_decode(uint32_t insn, uint64_t pc, const GuestIsaPolicy *isa, const
     if ((op0 & 0x5u) == 0x4u) return decode_load_store(insn, pc, d);
     // SVE and SME, whose loads and stores a window would have to rewrite ("Guest windows").
     if (op0 == 2 || (op0 == 0 && insn >> 31)) return set(d, AARCH64_DECODED_SVE_SME);
+#ifdef __APPLE__
+    // Apple Silicon AMX coprocessor instructions (0x00201000 | (op << 5) | rt, op 0..22).
+    if ((insn & 0xfffff000u) == 0x00201000u) {
+        unsigned amx_op = (insn >> 5) & 0x1fu;
+        if (amx_op == 17u) return set(d, AARCH64_DECODED_COPY); // AMX_SET / AMX_CLR
+        if (amx_op <= 22u) {
+            plan_add(&d->plan, 0, insn & 0x1fu, RU_READ);
+            return set(d, AARCH64_DECODED_PLAIN);
+        }
+    }
+#endif
     // Unallocated op0 space (UDF, 0001, 0011): trap cleanly as illegal rather than raw COPY.
     set(d, AARCH64_DECODED_ILLEGAL);
 }

@@ -49,6 +49,22 @@ enum {
     SYS_MUNMAP = 215,
     SYS_MMAP = 222,
 };
+#elif defined(__wasm32__)
+__attribute__((import_module("vmia"), import_name("syscall")))
+extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+extern void *mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off);
+extern int munmap(void *addr, size_t len);
+static inline long gles_sys6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    return (long)vmia_syscall((int64_t)nr, (int64_t)a0, (int64_t)a1, (int64_t)a2, (int64_t)a3, (int64_t)a4, (int64_t)a5);
+}
+enum {
+    SYS_IOCTL = 29,
+    SYS_OPENAT = 56,
+    SYS_CLOSE = 57,
+    SYS_GETTID = 178,
+    SYS_MUNMAP = 215,
+    SYS_MMAP = 222,
+};
 #else
 #error "unsupported guest architecture"
 #endif
@@ -72,12 +88,21 @@ static inline long sys_ioctl(int fd, unsigned long req, void *arg) {
     return gles_sys6(SYS_IOCTL, fd, (long)req, (long)arg, 0, 0, 0);
 }
 static inline void *sys_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off) {
+#if defined(__wasm32__)
+    void *p = mmap(addr, len, prot, flags, fd, off);
+    return (p == (void *)-1) ? NULL : p;
+#else
     long r = gles_sys6(SYS_MMAP, (long)addr, (long)len, prot, flags, fd, (long)off);
     if (r < 0 && r > -4096) return NULL;
     return (void *)r;
+#endif
 }
 static inline int sys_munmap(void *addr, size_t len) {
+#if defined(__wasm32__)
+    return munmap(addr, len);
+#else
     return (int)gles_sys6(SYS_MUNMAP, (long)addr, (long)len, 0, 0, 0, 0);
+#endif
 }
 static inline long sys_gettid(void) { return gles_sys6(SYS_GETTID, 0, 0, 0, 0, 0, 0); }
 

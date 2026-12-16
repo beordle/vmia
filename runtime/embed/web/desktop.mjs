@@ -84,7 +84,12 @@ export class Desktop {
     const window = {id, x: 0, y: 0, width, height, scale: 1, parent, title, shown: false, state: ''};
     if (parent && this.#windows.has(parent)) {
       const owner = this.#windows.get(parent);
-      window.x = owner.x + x, window.y = owner.y + y;
+      if (x === 0 && y === 0) {
+        window.x = Math.max(0, Math.round(owner.x + (owner.width - width) / 2));
+        window.y = Math.max(0, Math.round(owner.y + (owner.height - height) / 2));
+      } else {
+        window.x = owner.x + x, window.y = owner.y + y;
+      }
     } else {
       const step = 32 * (this.#next++ % 8);
       window.x = Math.max(0, Math.min(this.#width - width, 48 + step));
@@ -92,7 +97,7 @@ export class Desktop {
     }
     this.#windows.set(id, window);
     this.#order.push(id);
-    if (!parent) this.#setFocus(id);
+    if (!parent || (x === 0 && y === 0)) this.#setFocus(id);
     this.#onWindowChange?.({open: this.#windows.size > 0, count: this.#windows.size, title: window.title || ''});
     return true;
   }
@@ -174,6 +179,7 @@ export class Desktop {
   presentGpu(id, resource, {width, height, scale, alpha}) {
     const window = this.#windows.get(id);
     if (!window) return;
+    if (window.parent) window.isGpuSubsurface = true;
     const texture = this.#gl?.getExportedTexture?.(resource);
     if (texture && this.#screen?.presentGpuTexture) {
       window.frame = null; // the texture is the frame
@@ -258,7 +264,15 @@ export class Desktop {
     if (pressed) {
       if (!this.#pressed) this.#grab = this.#under(this.#pointer.x, this.#pointer.y);
       this.#pressed |= 1 << button;
-      if (this.#grab) this.#raise(this.#grab);
+      if (this.#grab) {
+        this.#raise(this.#grab);
+        if (this.#grab !== this.#hover) {
+          if (this.#hover) this.#vmia.leave(this.#hover);
+          this.#hover = this.#grab;
+          const w = this.#windows.get(this.#grab);
+          if (w) this.#vmia.pointer(this.#grab, this.#pointer.x - w.x, this.#pointer.y - w.y);
+        }
+      }
     } else {
       this.#pressed &= ~(1 << button);
     }
@@ -271,24 +285,27 @@ export class Desktop {
     }
   }
 
-  // The topmost shown window at (x, y), or 0.
+  // The topmost shown interactive window at (x, y), or 0 (GPU subsurfaces pass input through to their parent).
   #under(x, y) {
     for (let index = this.#order.length - 1; index >= 0; --index) {
       const window = this.#windows.get(this.#order[index]);
-      if (window.shown && x >= window.x && y >= window.y && x < window.x + window.width && y < window.y + window.height)
+      if (window.shown && !window.isGpuSubsurface && x >= window.x && y >= window.y && x < window.x + window.width && y < window.y + window.height)
         return window.id;
     }
     return 0;
   }
 
-  // A toplevel to the top with its popups, and the keyboard's.
+  // A toplevel to the top with its popups/child dialogs, keeping modal children on top and focused.
   #raise(id) {
     let top = id;
     while (this.#windows.get(top)?.parent) top = this.#windows.get(top).parent;
     const family = new Set([top]);
     for (const window of this.#windows.values()) if (this.#ownedBy(window, top)) family.add(window.id);
-    this.#order = [...this.#order.filter(other => !family.has(other)), ...this.#order.filter(other => family.has(other))];
-    this.#setFocus(top);
+    const familyOrder = this.#order.filter(other => family.has(other));
+    this.#order = [...this.#order.filter(other => !family.has(other)), ...familyOrder];
+    const focusable = familyOrder.filter(other => !this.#windows.get(other)?.isGpuSubsurface);
+    const focusTarget = focusable.length ? focusable[focusable.length - 1] : top;
+    this.#setFocus(focusTarget);
     this.#redraw();
   }
 

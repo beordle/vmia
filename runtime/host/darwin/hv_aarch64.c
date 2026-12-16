@@ -1330,7 +1330,7 @@ static int hv_dispatch_syscall(HvThread *t) {
     kernel_syscall_exit(task, call->number, result.value);
     kernel_lock_release(task);
     task->regs = NULL;
-    return t->sched.lent || call->number == 124 /* sched_yield */ ? 3 : 0;
+    return t->sched.lent || kernel_task_take_yield(task) ? 3 : 0;
 }
 
 // ---- M:N Slice Execution (KernelSchedRun) -------------------------------------------------------

@@ -232,6 +232,32 @@ static int members(int checking) {
     return error;
 }
 
+// Waits until no process of the instance is ending (kernel_ptable_ending): one that has begun to
+// exit (exit_process's kernel_ptable_begin_exit) is no longer a worker that freezes, nor yet the
+// zombie the snapshot keeps in the process table; listed as a member it would never freeze, and the
+// capture time out. It becomes a zombie once the broker sees its host process end
+// (kernel_instance_process_gone). As wait_member, by looking again, 15 seconds at most
+// (refactor/11-snapshot.md, "成员是冻结之后的进程").
+static int settle_members(void) {
+    KernelProcessTable *table = kernel_process_table(served->process);
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        int ending = 0;
+        int32_t ids[64];
+        int32_t after = 0;
+        for (;;) {
+            int count = kernel_ptable_list(table, after, 0, ids, 64);
+            for (int i = 0; i < count && !ending; ++i)
+                ending = ids[i] != served->process->pid && kernel_ptable_ending(table, ids[i]) == KERNEL_PID_ENDING;
+            if (ending || count < 64) break;
+            after = ids[count - 1];
+        }
+        if (!ending) return 0;
+        if (GetTickCount64() - start > 15000) return -LINUX_ETIMEDOUT;
+        Sleep(1);
+    }
+}
+
 // All threads in the only guest process can park on the existing control
 // task. Recheck membership under the freeze before using the single-process
 // format. The control stream already frames large writes.
@@ -247,6 +273,14 @@ static int take_local(int same_cpu, int (*emit)(void *, const void *, size_t), v
     long long frozen = host_clock_monotonic_ns();
 #endif
     int error = members(1);
+    if (error == -LINUX_EBUSY) {
+        // A process came (or went) between the list and the freeze: let this one go on and list
+        // again, so that the processes saved are those there once the instance is frozen.
+        kernel_snapshot_resume(&control_task);
+        InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
+        kernel_current = NULL;
+        return -LINUX_EAGAIN;
+    }
     if (error) return kernel_snapshot_fail(message, capacity, error, "session changed during local freeze");
     WindowsImage *image = served->image;
     MmSpace space = windows_memory_space(&image->memory, &image->allocations);
@@ -262,7 +296,7 @@ static int take_local(int same_cpu, int (*emit)(void *, const void *, size_t), v
     return error;
 }
 
-static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t), void *context, char *message,
+static int take_members(int same_cpu, int (*emit)(void *, const void *, size_t), void *context, char *message,
                         size_t capacity) {
     if (phase() == WIN_CHECKPOINT_RUN) InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
     if (phase() == WIN_CHECKPOINT_ABORT) {
@@ -274,7 +308,9 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
         return kernel_snapshot_fail(message, capacity, -LINUX_EBUSY, "the previous capture has not thawed");
     memset(windows_checkpoint->member, 0, sizeof(windows_checkpoint->member));
     windows_checkpoint->same_cpu = same_cpu;
-    int error = members(0);
+    int error = settle_members();
+    if (error) return kernel_snapshot_fail(message, capacity, error, "a process of the instance did not finish exiting");
+    error = members(0);
     if (error) return kernel_snapshot_fail(message, capacity, error, "cannot enumerate the session's live workers");
     unsigned count = windows_checkpoint->count;
     if (count == 1) {
@@ -326,6 +362,17 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
     for (unsigned i = 0; i < count; ++i)
         if (image[i].image.data) UnmapViewOfFile(image[i].image.data);
     return error;
+}
+
+// The members are listed before the freeze, which a lone process takes itself (take_local) and
+// checks again: when the instance changed in between, it is listed again, a few times at most.
+static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t), void *context, char *message,
+                        size_t capacity) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        int error = take_members(same_cpu, emit, context, message, capacity);
+        if (error != -LINUX_EAGAIN) return error;
+    }
+    return kernel_snapshot_fail(message, capacity, -LINUX_EBUSY, "the instance's processes kept changing during the freeze");
 }
 
 // The process ends because a command said so: the client reads its answer first.

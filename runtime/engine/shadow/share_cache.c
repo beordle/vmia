@@ -73,7 +73,7 @@ ShadowCacheSaved shadow_cache_save(const ShadowCacheBanks *banks, long loaded, u
     unsigned char *index = NULL;
     banks->lock();
     if (area->format != SHADOW_SHARE_FORMAT || area->base != banks->base || area->bank_count != banks->count ||
-        area->full || (long)area->entry_count < loaded + SHADOW_CACHE_GROWTH + loaded / 16)
+        (long)area->entry_count < loaded + SHADOW_CACHE_GROWTH + loaded / 16)
         goto done;
     ShadowCacheHeader header = {.magic = SHADOW_CACHE_MAGIC, .format = SHADOW_CACHE_FORMAT, .bank_count = area->bank_count,
                              .base = banks->position_independent ? 0 : (uint64_t)banks->base, .area_bytes = sizeof(ShadowShareArea),

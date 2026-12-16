@@ -150,6 +150,25 @@ typedef struct KernelDarwinIdentity {
     char boot_session[37];
 } KernelDarwinIdentity;
 
+enum {
+    KERNEL_DARWIN_HID_RING_SIZE = 64,
+    KERNEL_DARWIN_HID_EV_SCROLL = 1,       // High-precision smooth trackpad scroll (x/y = 16.16 fixed px, flags = phase|(momentum<<8)|(is_pixel<<16))
+    KERNEL_DARWIN_HID_EV_SCALE = 2,        // Pinch zoom (x = 16.16 fixed magnification, flags = phase)
+    KERNEL_DARWIN_HID_EV_ROTATION = 3,     // Two-finger rotation (y = 16.16 fixed degrees, flags = phase)
+    KERNEL_DARWIN_HID_EV_SWIPE = 4,        // 3/4-finger swipe (z = swipeMask, x = 16.16 fixed progress, flags = phase|(is_dock<<16))
+    KERNEL_DARWIN_HID_EV_ZOOM_TOGGLE = 5,  // Smart magnify (two-finger double-tap)
+    KERNEL_DARWIN_HID_EV_CONSUMER_KEY = 6, // Media / consumer key (x = usage_page, y = usage, flags = down)
+};
+
+typedef struct KernelDarwinHidEvent {
+    uint32_t kind;
+    uint32_t flags;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t reserved;
+} KernelDarwinHidEvent;
+
 // Pointer-free, zero-initialized = default mutable state for virtual Darwin IOKit devices
 // (AppleARMBacklight, AppleVirtIOSound, IODTNVRAM, AppleSMC), shared across all guest processes.
 typedef struct KernelDarwinDevices {
@@ -165,6 +184,8 @@ typedef struct KernelDarwinDevices {
     // Transient. The display control loop is the sole producer.
     _Atomic uint64_t pointer_sequence;
     _Atomic uint64_t pointer_reports[KERNEL_DARWIN_POINTER_HISTORY];
+    _Atomic uint64_t hid_event_seq;
+    KernelDarwinHidEvent hid_events[KERNEL_DARWIN_HID_RING_SIZE];
 } KernelDarwinDevices;
 
 enum { KERNEL_DARWIN_FILEPORTS = 256, KERNEL_DARWIN_FILEPORT_PATH = 1024 };

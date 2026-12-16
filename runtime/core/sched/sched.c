@@ -577,6 +577,8 @@ int kernel_sched_step_worker(KernelSched *sched, uint32_t worker_id, int64_t *de
             record_slice(task, cpu_ns, reason, depth);
         }
     }
+    // A sched_yield its worker did not end the slice at is over with the slice.
+    if (end != KERNEL_SLICE_GONE) task->yield_slice = 0;
     if ((end == KERNEL_SLICE_PARKED || end == KERNEL_SLICE_HELD) && !thread->blocked) {
         kernel_block_begin(task);
         thread->blocked = 1;

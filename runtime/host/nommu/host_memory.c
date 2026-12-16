@@ -175,3 +175,11 @@ void host_memory_close(int64_t handle) {
 // A guest's mapping is the object's bytes themselves (memory.h): nothing to bring over.
 void host_memory_fetch(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }
 void host_memory_publish(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }
+uint64_t host_memory_next_data(int64_t handle, uint64_t offset, uint64_t length) {
+    (void)handle;
+    return offset < length ? offset : length;
+}
+uint64_t host_memory_size(int64_t handle) {
+    (void)handle;
+    return UINT64_MAX;
+}

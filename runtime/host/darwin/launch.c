@@ -275,6 +275,23 @@ static int role_boot_darwin(int argc, char **argv) {
         }
     }
     if (!getenv("ELFRUN_GRAPHICS")) setenv("ELFRUN_GRAPHICS", "1", 0);
+    if (!getenv("ELFRUN_CACHE_DIR")) {
+        char cache_dir[PATH_MAX];
+        const char *vmia_home = getenv("VMIA_HOME");
+        const char *home = getenv("HOME");
+        int ok = 0;
+        if (vmia_home && *vmia_home) {
+            (void)mkdir(vmia_home, 0700);
+            ok = snprintf(cache_dir, sizeof(cache_dir), "%s/cache", vmia_home) < (int)sizeof(cache_dir);
+        } else if (home && *home) {
+            char base[PATH_MAX];
+            if (snprintf(base, sizeof(base), "%s/.vmia", home) < (int)sizeof(base)) {
+                (void)mkdir(base, 0700);
+                ok = snprintf(cache_dir, sizeof(cache_dir), "%s/cache", base) < (int)sizeof(cache_dir);
+            }
+        }
+        if (ok) setenv("ELFRUN_CACHE_DIR", cache_dir, 0);
+    }
     if (unsandboxed) setenv("ELFRUN_UNSANDBOXED", "1", 1);
     char worker[PATH_MAX];
     int error = worker_path(worker, unsandboxed);

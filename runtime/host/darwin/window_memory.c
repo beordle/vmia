@@ -792,9 +792,9 @@ int darwin_guest_read_page(void *context, const void *address, void *page, size_
     kern_return_t result = mach_vm_read_overwrite(mach_task_self(), (uintptr_t)address, size,
                                                   (uintptr_t)page, &copied);
     if (result == KERN_SUCCESS && copied == size) return 0;
-    // ELF loaders reserve file spans that can extend beyond the last backed page. The core
-    // keeps their address range and subsequent overlays while omitting pages with no backing.
-    if (result == KERN_INVALID_ADDRESS) {
+    // Loaders and database/cache mmaps can have pages beyond truncated EOF or host-guarded
+    // sub-pages; treat unbacked/inaccessible pages as zero so whole-system snapshots succeed.
+    if (result == KERN_INVALID_ADDRESS || result == KERN_PROTECTION_FAILURE || result == KERN_MEMORY_ERROR) {
         memset(page, 0, size);
         return 0;
     }

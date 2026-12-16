@@ -239,6 +239,120 @@ static int exec_one(HostVk *vk, VkContext *vc, uint32_t op, const unsigned char 
         if (reply && reply->backing && reply->size >= 4) w32(reply->backing, (uint32_t)res);
         return 0;
     }
+    case VK_OP_CREATE_IMAGE: {
+        if (plen < 20) return -LINUX_EINVAL;
+        return vk->api.create_image
+            ? vk->api.create_image(vk->api.ctx, r32(p), r32(p + 4), r32(p + 8), r32(p + 12), r32(p + 16))
+            : 0;
+    }
+    case VK_OP_DESTROY_IMAGE: {
+        if (plen < 4) return -LINUX_EINVAL;
+        if (vk->api.destroy_image) vk->api.destroy_image(vk->api.ctx, r32(p));
+        return 0;
+    }
+    case VK_OP_CREATE_SAMPLER: {
+        if (plen < 20) return -LINUX_EINVAL;
+        return vk->api.create_sampler
+            ? vk->api.create_sampler(vk->api.ctx, r32(p), r32(p + 4), r32(p + 8), r32(p + 12), r32(p + 16))
+            : 0;
+    }
+    case VK_OP_DESTROY_SAMPLER: {
+        if (plen < 4) return -LINUX_EINVAL;
+        if (vk->api.destroy_sampler) vk->api.destroy_sampler(vk->api.ctx, r32(p));
+        return 0;
+    }
+    case VK_OP_COPY_BUFFER_TO_IMAGE: {
+        if (plen < 20) return -LINUX_EINVAL;
+        return vk->api.copy_buffer_to_image
+            ? vk->api.copy_buffer_to_image(vk->api.ctx, r32(p), r32(p + 4), r32(p + 8), r32(p + 12), r32(p + 16))
+            : 0;
+    }
+    case VK_OP_CREATE_GRAPHICS_PIPELINE: {
+        if (plen < sizeof(VkWireGraphicsPipelineDesc)) return -LINUX_EINVAL;
+        VkWireGraphicsPipelineDesc desc;
+        memcpy(&desc, p, sizeof(desc));
+        return vk->api.create_graphics_pipeline ? vk->api.create_graphics_pipeline(vk->api.ctx, &desc) : 0;
+    }
+    case VK_OP_BEGIN_RENDER_PASS: {
+        if (plen < sizeof(VkWireRenderPassBegin)) return -LINUX_EINVAL;
+        VkWireRenderPassBegin rp;
+        memcpy(&rp, p, sizeof(rp));
+        return vk->api.begin_render_pass ? vk->api.begin_render_pass(vk->api.ctx, &rp) : 0;
+    }
+    case VK_OP_END_RENDER_PASS: {
+        if (vk->api.end_render_pass) vk->api.end_render_pass(vk->api.ctx);
+        return 0;
+    }
+    case VK_OP_DRAW: {
+        if (plen < 28) return -LINUX_EINVAL;
+        uint32_t pid = r32(p), vcnt = r32(p + 4), icnt = r32(p + 8), first_v = r32(p + 12), first_i = r32(p + 16);
+        uint32_t nvbuf = r32(p + 20), nbind = r32(p + 24);
+        if (nvbuf > 16 || nbind > VK_MAX_BINDINGS) return -LINUX_EINVAL;
+        uint32_t vbytes = nvbuf * 8u, bbytes = nbind * (uint32_t)sizeof(VkWireBinding);
+        if (28u + vbytes + bbytes > plen) return -LINUX_EINVAL;
+        uint32_t vbufs[32];
+        VkWireBinding bindings[VK_MAX_BINDINGS];
+        if (nvbuf) memcpy(vbufs, p + 28, vbytes);
+        if (nbind) memcpy(bindings, p + 28 + vbytes, bbytes);
+        return vk->api.draw ? vk->api.draw(vk->api.ctx, pid, vcnt, icnt, first_v, first_i, vbufs, nvbuf, bindings, nbind) : 0;
+    }
+    case VK_OP_DRAW_INDEXED: {
+        if (plen < 40) return -LINUX_EINVAL;
+        uint32_t pid = r32(p), idx_cnt = r32(p + 4), icnt = r32(p + 8), first_idx = r32(p + 12);
+        int32_t voff = (int32_t)r32(p + 16);
+        uint32_t first_i = r32(p + 20), ibuf_id = r32(p + 24), idx_type = r32(p + 28);
+        uint32_t nvbuf = r32(p + 32), nbind = r32(p + 36);
+        if (nvbuf > 16 || nbind > VK_MAX_BINDINGS) return -LINUX_EINVAL;
+        uint32_t vbytes = nvbuf * 8u, bbytes = nbind * (uint32_t)sizeof(VkWireBinding);
+        if (40u + vbytes + bbytes > plen) return -LINUX_EINVAL;
+        uint32_t vbufs[32];
+        VkWireBinding bindings[VK_MAX_BINDINGS];
+        if (nvbuf) memcpy(vbufs, p + 40, vbytes);
+        if (nbind) memcpy(bindings, p + 40 + vbytes, bbytes);
+        return vk->api.draw_indexed
+            ? vk->api.draw_indexed(vk->api.ctx, pid, idx_cnt, icnt, first_idx, voff, first_i, ibuf_id, idx_type, vbufs, nvbuf, bindings, nbind)
+            : 0;
+    }
+    case VK_OP_EXPORT_IMAGE: {
+        if (plen < 8) return -LINUX_EINVAL;
+        return vk->api.export_image ? vk->api.export_image(vk->api.ctx, r32(p), r32(p + 4)) : 0;
+    }
+    case VK_OP_SET_VIEWPORT: {
+        if (plen < 24) return -LINUX_EINVAL;
+        if (vk->api.set_viewport) {
+            float vp[6];
+            memcpy(vp, p, 24);
+            vk->api.set_viewport(vk->api.ctx, vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]);
+        }
+        return 0;
+    }
+    case VK_OP_SET_SCISSOR: {
+        if (plen < 16) return -LINUX_EINVAL;
+        if (vk->api.set_scissor) {
+            vk->api.set_scissor(vk->api.ctx, (int32_t)r32(p), (int32_t)r32(p + 4), r32(p + 8), r32(p + 12));
+        }
+        return 0;
+    }
+    case VK_OP_SET_STENCIL_REF: {
+        if (plen < 4) return -LINUX_EINVAL;
+        if (vk->api.set_stencil_ref) vk->api.set_stencil_ref(vk->api.ctx, r32(p));
+        return 0;
+    }
+    case VK_OP_BLIT_IMAGE: {
+        if (plen < 44) return -LINUX_EINVAL;
+        return vk->api.blit_image
+            ? vk->api.blit_image(vk->api.ctx, r32(p + 0), r32(p + 4),
+                                 (int32_t)r32(p + 8), (int32_t)r32(p + 12), (int32_t)r32(p + 16), (int32_t)r32(p + 20),
+                                 (int32_t)r32(p + 24), (int32_t)r32(p + 28), (int32_t)r32(p + 32), (int32_t)r32(p + 36),
+                                 r32(p + 40))
+            : 0;
+    }
+    case VK_OP_RESOLVE_IMAGE: {
+        if (plen < 16) return -LINUX_EINVAL;
+        return vk->api.resolve_image
+            ? vk->api.resolve_image(vk->api.ctx, r32(p + 0), r32(p + 4), r32(p + 8), r32(p + 12))
+            : 0;
+    }
     default:
         return -LINUX_EINVAL;
     }

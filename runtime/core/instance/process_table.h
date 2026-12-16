@@ -71,14 +71,16 @@ enum {
     KERNEL_PID_CMDLINE = 256,     // what of its arguments it shows others
     KERNEL_PID_TABLE_MAGIC = 0x50544b45, // "EKTP"
     KERNEL_PID_TABLE_VERSION = 28,
-    KERNEL_DARWIN_CONTAINERS = 128,
+    KERNEL_DARWIN_CONTAINERS = 1024,
     KERNEL_DARWIN_CONTAINER_TOKEN = 33, // 128 random bits as hex, plus NUL
+    KERNEL_DARWIN_FILE_EXTENSIONS = 512,
+    KERNEL_DARWIN_FILE_EXTENSION_TOKEN = 65, // 256 random bits as hex, plus NUL
     KERNEL_PROC_WATCHES = HOST_PROC_WATCHES,
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
-    KERNEL_DARWIN_SANDBOX_SLOTS = 64,
-    KERNEL_DARWIN_SANDBOX_BYTES = 16384,
-    KERNEL_DARWIN_ENTITLEMENTS_BYTES = 16384,
+    KERNEL_DARWIN_SANDBOX_SLOTS = 256,
+    KERNEL_DARWIN_SANDBOX_POOL_BYTES = 4 * 1024 * 1024,
+    KERNEL_DARWIN_ENTITLEMENTS_BYTES = 32768,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
     KERNEL_PID_EXITS = 64,        // reaped processes whose wait status pidfds can still read
@@ -234,6 +236,8 @@ typedef struct {
     int8_t darwin_nice;
     uint8_t darwin_disk_policy, darwin_bg_disk_policy; // process policies inherited on fork
     uint8_t darwin_thread_disk_policy; // first thread's in a process record
+    uint8_t darwin_vfs_policy[16]; // IOPOL_TYPE_VFS_* process policies inherited on fork
+    uint8_t darwin_thread_vfs_policy[16]; // IOPOL_TYPE_VFS_* per-thread policies
 } KernelPidRecord;
 
 typedef struct {
@@ -402,8 +406,8 @@ typedef struct {
 } KernelProcessWatch;
 
 typedef struct {
-    uint16_t references, size;
-    uint8_t bytes[KERNEL_DARWIN_SANDBOX_BYTES];
+    uint32_t offset, size;
+    uint16_t references, reserved;
 } KernelDarwinSandboxPolicy;
 
 typedef struct {
@@ -411,6 +415,18 @@ typedef struct {
     char path[KERNEL_PID_EXE];
     char identity[sizeof(((KernelDarwinEntitlements *)0)->identity)];
 } KernelDarwinContainer;
+
+typedef struct {
+    int32_t issuer_pid;
+    int32_t target_pid;
+    uint32_t target_version;
+    int32_t owner_pid;
+    uint32_t owner_version;
+    uint32_t writable;
+    uint64_t handle;
+    char token[KERNEL_DARWIN_FILE_EXTENSION_TOKEN];
+    char path[KERNEL_DARWIN_MEMPATH_BYTES];
+} KernelDarwinFileExtension;
 
 typedef struct {
     uint32_t magic, version, size;
@@ -447,6 +463,7 @@ typedef struct {
     _Atomic uint32_t darwin_remote_map_pending;
     KernelDarwinRemoteMap darwin_remote_maps[KERNEL_DARWIN_REMOTE_MAPS];
     KernelDarwinSandboxPolicy darwin_sandbox_policies[KERNEL_DARWIN_SANDBOX_SLOTS];
+    uint8_t darwin_sandbox_pool[KERNEL_DARWIN_SANDBOX_POOL_BYTES];
     KernelDarwinEntitlements darwin_entitlements[KERNEL_PID_SLOTS]; // indexed by process record slot
     // Signals sent to processes, by the slot of the receiver's process record, from a pool:
     // queued[0..queued_used) have been handed out, the free ones are listed from queued_free.
@@ -465,6 +482,8 @@ typedef struct {
     // that goes, only when there are some.
     _Atomic uint32_t remote_open;
     uint32_t reserved_remote;
+    uint32_t darwin_file_extension_next;
+    KernelDarwinFileExtension darwin_file_extensions[KERNEL_DARWIN_FILE_EXTENSIONS];
 } KernelPidTable;
 
 enum {
@@ -623,14 +642,23 @@ int kernel_ptable_darwin_task_policy(KernelProcessTable *table, int32_t caller, 
 enum KernelDarwinDiskScope { DARWIN_DISK_PROCESS, DARWIN_DISK_THREAD, DARWIN_DISK_BACKGROUND };
 int kernel_ptable_darwin_disk_policy(KernelProcessTable *table, int32_t pid, int32_t tid,
                                     enum KernelDarwinDiskScope scope, int set, int32_t *policy);
+int kernel_ptable_darwin_vfs_policy(KernelProcessTable *table, int32_t pid, int32_t tid,
+                                   enum KernelDarwinDiskScope scope, int32_t type, int set, int32_t *policy);
 // Caller has verified the platform app-container authority entitlement.
 int kernel_ptable_register_darwin_container(KernelProcessTable *table, int32_t pid, uint32_t owner, const char *path);
+int kernel_ptable_darwin_container_registered(KernelProcessTable *table, const char *path);
 int kernel_ptable_issue_darwin_container(KernelProcessTable *table, int32_t issuer, int32_t pid, uint32_t version,
                                          const char *path, const char token[KERNEL_DARWIN_CONTAINER_TOKEN]);
 int kernel_ptable_consume_darwin_container(KernelProcessTable *table, int32_t pid,
                                            const char token[KERNEL_DARWIN_CONTAINER_TOKEN], uint64_t handle);
 int kernel_ptable_release_darwin_container(KernelProcessTable *table, int32_t pid, uint64_t handle);
 int kernel_ptable_darwin_container_access(KernelProcessTable *table, int32_t pid, uint32_t uid, const char *path);
+int kernel_ptable_issue_darwin_extension(KernelProcessTable *table, int32_t issuer, int32_t pid, uint32_t version,
+                                         const char *path, int writable,
+                                         const char token[KERNEL_DARWIN_FILE_EXTENSION_TOKEN]);
+int kernel_ptable_consume_darwin_extension(KernelProcessTable *table, int32_t pid,
+                                           const char token[KERNEL_DARWIN_FILE_EXTENSION_TOKEN], uint64_t handle);
+int kernel_ptable_release_darwin_extension(KernelProcessTable *table, int32_t pid, uint64_t handle);
 int kernel_ptable_install_darwin_sandbox(KernelProcessTable *table, int32_t pid, const uint8_t *bytes, size_t size);
 void kernel_ptable_set_darwin_platform(KernelProcessTable *table, int32_t pid, int verified);
 struct DarwinSandboxFile;
@@ -650,7 +678,7 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned operation, unsigned filter, const char *argument, const char *mount_path);
 int kernel_ptable_capture_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
-                                        KernelDarwinSandboxPolicy *snapshot, int *platform);
+                                        uint8_t *out, size_t capacity, size_t *out_size, int *platform);
 enum KernelDarwinSandboxPathOp {
     KERNEL_DARWIN_SANDBOX_FLAGS, KERNEL_DARWIN_SANDBOX_UNLINK, KERNEL_DARWIN_SANDBOX_CREATE,
     KERNEL_DARWIN_SANDBOX_READ_DATA, KERNEL_DARWIN_SANDBOX_WRITE_DATA,
@@ -761,6 +789,16 @@ void kernel_ptable_begin_exit(KernelProcessTable *table, int32_t pid);
 // it (a caged Linux worker on a kernel without PIDFD_SELF_THREAD cannot signal itself, and exits).
 // Takes no lock (it may run in a host signal handler).
 void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal);
+// Where process `pid` is between running and its zombie: KERNEL_PID_SETTLED when there is no such
+// process or it is a zombie already (a record a snapshot keeps whole), KERNEL_PID_ENDING when it is
+// on its way to one and does no more: it began to exit (kernel_ptable_begin_exit), a signal ends it
+// (kernel_ptable_dying), its host process is gone (kernel_ptable_host_exited, under way), or its
+// first thread ended with no other thread left (kernel_ptable_remove_thread): its host process
+// ends next; KERNEL_PID_LIVE otherwise, a process whose first thread ended while others run
+// included. An ending process becomes a zombie (or a freed record) by itself, and both
+// kernel_process_exit and kernel_instance_process_gone then notify Instance.task_exits.
+typedef enum { KERNEL_PID_LIVE = 0, KERNEL_PID_ENDING = 1, KERNEL_PID_SETTLED = 2 } KernelPidEnding;
+KernelPidEnding kernel_ptable_ending(KernelProcessTable *table, int32_t pid);
 // Save a host CPU sample before the worker exits, without publishing its wait status.
 void kernel_ptable_exit_usage(KernelProcessTable *table, int32_t pid, uint64_t user_ns, uint64_t system_ns);
 // The host process `host` ended with `status` (its host wait status, which is Linux's): what the

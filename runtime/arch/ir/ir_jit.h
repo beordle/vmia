@@ -88,6 +88,9 @@ int ir_jit_init(IrJit *jit, IrJitEmitFn emit, uint8_t *code_buf, size_t code_cap
 // `page_host` may be NULL when `IrMemory` already uses `paged` or `limit > 0`.
 void ir_jit_enable_fast(IrJit *jit, void *page_ctx, IrJitPageHostFn page_host);
 
+// Attaches an optional contiguous non-CoW RW superpage extent resolver (`stk_ext` + `rw_ext`).
+void ir_jit_set_extent_host(IrJit *jit, IrJitExtentFn extent_host);
+
 // Attaches an optional cross-thread / cross-process shared native code cache for
 // read-only file-backed guest mappings (main ELF, ld.so, and .so shared libraries).
 void ir_jit_attach_share(IrJit *jit, IrJitShare *share, IrJitShareKeyFn key_fn, void *key_ctx);

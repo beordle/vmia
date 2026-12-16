@@ -851,12 +851,16 @@ host/vulkan/host_vk.c
 [guest-vulkan]
 guest/vulkan/vk_icd.c
 
+[guest-vulkan-egl]
+guest/vulkan/egl_zink.c
+
 [guest-vmia]
 guest/ctl/vmia.c
 
 # Native wasm32 guest SDK libc (refactor/54-native-wasm-guest.md), built by tools/build_guest_wasm_sdk.sh.
 [guest-wasm32]
 guest/wasm32/libc.c
+guest/wasm32/musl-arch/vmia_musl_bridge.c
 
 # The browser page's example programs (refactor/39-terminals.md, section 6.6): guest programs that
 # tools/build_web.sh builds static for x86-64 and AArch64, one program a unit.

@@ -211,21 +211,25 @@ static void take(int same_cpu) {
         return;
     }
 
-    uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
-    unsigned count = 1;
-    if (inst && inst->processes) {
-        if (posix_snapshot_collect_live_pids(inst, save.process->pid, pids, &count)) {
-            refuse("the instance has too many live processes");
-            return;
-        }
-    } else {
-        pids[0] = (uint32_t)save.process->pid;
-    }
-
     KernelTask control = {.process = save.process};
     kernel_current = &control;
+    posix_snapshot_debug_hold(inst, save.process->pid);
     if (gate_engine->quiesce_relays) gate_engine->quiesce_relays(1);
     kernel_snapshot_freeze(&control);
+
+    // The processes saved are those the instance has once this one is frozen (refactor/11-snapshot.md,
+    // "会话快照模型"): a child it forked before is in the table by now, and alone it forks no more.
+    uint32_t pids[SNAPSHOT_SESSION_LIMIT] = {0};
+    unsigned count = 1;
+    pids[0] = (uint32_t)save.process->pid;
+    if (inst && inst->processes && posix_snapshot_collect_live_pids(inst, save.process->pid, pids, &count)) {
+        refuse("the instance has too many live processes");
+        kernel_snapshot_resume(&control);
+        if (gate_engine->quiesce_relays) gate_engine->quiesce_relays(0);
+        kernel_current = NULL;
+        darwin_guest_checkpoint_rejected();
+        return;
+    }
 
     int multi = count > 1 && coord && inst->fetch_handle;
     char err_msg[256] = {0};
