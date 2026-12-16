@@ -72,6 +72,7 @@ uint64_t guest_memory_next_gen(void) {
 
 typedef struct {
     const GuestMemory *memory;
+    const void *root;
     uint64_t gen;
     uint64_t start;
     uint64_t size;
@@ -87,10 +88,11 @@ static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned
     uint64_t bytes = available(**region, address, required);
     if (bytes) return bytes;
     if (region_indexed(memory)) {
-        uint64_t gen = memory->region_gen;
+        const void *root = memory->region_root;
+        uint64_t gen = root ? memory->region_gen : 0;
         if (gen) {
             for (unsigned i = 0; i < 4; ++i) {
-                if (vma_tls[i].gen == gen && vma_tls[i].memory == memory &&
+                if (vma_tls[i].gen == gen && vma_tls[i].root == root && vma_tls[i].memory == memory &&
                     address - vma_tls[i].start < vma_tls[i].size) {
                     const GuestRegion *found = vma_tls[i].region;
                     *region = found;
@@ -108,7 +110,7 @@ static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned
             if (gen && address - found->start.value < found->size) {
                 unsigned slot = vma_tls_next++ & 3u;
                 vma_tls[slot] = (VmaTlsSlot){
-                    .memory = memory, .gen = gen,
+                    .memory = memory, .root = root, .gen = gen,
                     .start = found->start.value, .size = found->size,
                     .region = found,
                 };
