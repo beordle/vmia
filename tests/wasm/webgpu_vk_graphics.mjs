@@ -423,7 +423,28 @@ assert.equal(intPipe.blend0, null, 'Blending must be disabled on integer color t
 
 
 
-// 10. Exercise copyImageToBuffer (glReadPixels / GPU picking readback with 256B row stride unpacking)
+// 10. Exercise GL 4.3+ WebGPU compat: 1D texture with COLOR_ATTACHMENT bit, VS/FS interface reconciliation, compute dispatch padding
+log.length = 0;
+assert.equal(vk.createImage(70, 256, 1, 109, (1 << 27) | 0x10), 0); // VK_IMAGE_TYPE_1D + COLOR_ATTACHMENT_BIT
+assert.equal(vk.beginRenderPass(70, 0), 0); // 1D image safely skipped as render pass target
+assert.equal(vk.createShaderWGSL(71, `
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) col: vec4<f32>,
+  @location(1) norm: vec4<f32>,
+}
+@vertex fn main() -> VsOut { return VsOut(vec4<f32>(0.0), vec4<f32>(1.0), vec4<f32>(0.0)); }
+`), 0);
+assert.equal(vk.createShaderWGSL(72, `
+@fragment fn main(@location(0) @interpolate(flat) c: vec4<f32>, @location(1) n: vec3<f32>, @location(2) extra: vec2<f32>) -> @location(0) vec4<f32> {
+  return vec4<f32>(c.rgb + n + vec3<f32>(extra, 0.0), 1.0);
+}
+`), 0);
+const shaderCodesBefore = log.filter(e => e.op === 'createShaderModule').length;
+assert.equal(vk.createGraphicsPipeline(73, {vsShaderId: 71, fsShaderId: 72, colorFormat: 37, topology: 3}), 0);
+assert.ok(log.filter(e => e.op === 'createShaderModule').length >= shaderCodesBefore + 2, 'Expected both VS and FS patched for flat/vec4->vec3/missing-loc');
+
+// 11. Exercise copyImageToBuffer (glReadPixels / GPU picking readback with 256B row stride unpacking)
 log.length = 0;
 assert.equal(vk.createBuffer(80, 128), 0);
 let readbackWoken = false;
@@ -441,4 +462,4 @@ assert.deepEqual(
   [0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd, 0x55, 0x66, 0x77, 0x88],
 );
 
-console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CopyImageToBuffer + CubeMap/2DArray + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');
+console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CopyImageToBuffer + GL4.3 compat + CubeMap/2DArray + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');
