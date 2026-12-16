@@ -621,6 +621,8 @@ void wasm_jit_instance_destroy(WasmJitInstance *inst) {
 }
 
 uint32_t wasm_jit_memory_grow(WasmJitInstance *inst, uint32_t delta_pages) {
+    if (!inst) return UINT32_MAX;
+    if (inst->ext_mem_grow) return inst->ext_mem_grow(inst, delta_pages, inst->import_ctx);
     uint32_t cur = (uint32_t)(inst->mem_size / WASM_PAGE_BYTES);
     if (delta_pages == 0) return cur;
     if (delta_pages > inst->mem_max_pages || cur > inst->mem_max_pages - delta_pages) return UINT32_MAX;
@@ -636,6 +638,7 @@ uint32_t wasm_jit_memory_grow(WasmJitInstance *inst, uint32_t delta_pages) {
 }
 
 int wasm_jit_call(WasmJitInstance *inst, uint32_t func_idx, uint64_t *args_and_results) {
+    if (inst && inst->ext_call) return inst->ext_call(inst, func_idx, args_and_results, inst->import_ctx);
     if (!inst || func_idx >= inst->total_funcs) {
         if (inst) inst->last_trap = WASM_TRAP_CALL_INDIRECT_OOB;
         return WASM_TRAP_CALL_INDIRECT_OOB;
