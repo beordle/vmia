@@ -24,12 +24,14 @@
 enum {
     STATIC_BANK_BYTES = 64 << 20,
     // Rotate writable banks after roughly the same number of translated regions.
-    JIT_BANK_BYTES = FN_CODE_SIZE * 1024,
+    // 8 MiB (demand-paged) cuts JIT bank churn, unpatch sweeps, and global slow_park stalls ~8x
+    // on V8/Electron while staying 1/16th of AArch64's 128 MiB B reach.
+    JIT_BANK_BYTES = FN_CODE_SIZE * 8192,
     // The threaded tier's banks (arrays, not code: "The threaded tier") of units the guest cannot
     // change, and of those it can: the latter rotate after the same number of units as code's, an
     // array being about four times a unit (arch/aarch64/threaded.c).
     THREADED_BANK_BYTES = 8 << 20,
-    THREADED_JIT_BANK_BYTES = 5 * JIT_BANK_BYTES,
+    THREADED_JIT_BANK_BYTES = 5 << 20,
     // The most code a translation of a unit can be (aarch64_translate_page), and the room a thread's
     // code space has at least for the next one (reserve_locked): a translation that does not fit
     // is made again in a space with the most room.
@@ -1425,8 +1427,11 @@ void aarch64_shadow_thread_exit(AArch64ThreadState *state) {
 static uintptr_t lookup_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc, int advance, AArch64ShadowPage **found) {
     if ((guest_pc & 3) || state->sync_hi || gdb_rsp_step_active()) return 0;
     if (advance) {
-        __atomic_store_n(&state->shadow_epoch, __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
-        atomic_thread_fence(memory_order_seq_cst);
+        uint64_t epoch = __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE);
+        if (state->shadow_epoch != epoch) {
+            __atomic_store_n(&state->shadow_epoch, epoch, __ATOMIC_RELAXED);
+            atomic_thread_fence(memory_order_seq_cst);
+        }
     }
     AArch64ShadowPage *page = published_page(engine, guest_pc);
     if (!page) return 0;
@@ -1452,8 +1457,11 @@ enum { LINUX_SIGILL_ = 4, LINUX_SIGTRAP_ = 5, LINUX_SIGBUS_ = 7, LINUX_SIGSEGV_ 
 const AArch64ThreadedOp *aarch64_shadow_threaded_lookup(AArch64ThreadState *state, uint64_t guest_pc) {
     AArch64ShadowSpace *engine = state->engine;
     if (!(guest_pc & 3) && !state->sync_hi) {
-        __atomic_store_n(&state->shadow_epoch, __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
-        atomic_thread_fence(memory_order_seq_cst);
+        uint64_t epoch = __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE);
+        if (state->shadow_epoch != epoch) {
+            __atomic_store_n(&state->shadow_epoch, epoch, __ATOMIC_RELAXED);
+            atomic_thread_fence(memory_order_seq_cst);
+        }
         AArch64ShadowPage *page = published_page(engine, guest_pc);
         if (page) {
             state->threaded.cache.generation = page->generation;
