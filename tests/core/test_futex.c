@@ -320,6 +320,36 @@ static void check_pi(void) {
     free(records);
 }
 
+static void check_pi_parked(void) {
+    // Contended FUTEX_LOCK_PI under park-and-redo (M:1 wasm host) must return KERNEL_PARK
+    // instead of blocking on a host condvar, then acquire the lock cleanly after FUTEX_UNLOCK_PI.
+    enum { OWNER = 41, WAITER = 42 };
+    words[7] = OWNER;
+    KernelTask waiter_task = {.tid = WAITER};
+    kernel_park_init(&waiter_task.park);
+    kernel_current = &waiter_task;
+    kernel_park_open(&waiter_task);
+    uint64_t lock_args[6] = {(uintptr_t)&words[7], KERNEL_FUTEX_LOCK_PI | FUTEX_PRIVATE, 0, 0, 0, 0};
+    CHECK_EQ(kernel_futex_op_tid(&table, &memory, lock_args, NULL, WAITER), KERNEL_PARK);
+    CHECK((words[7] & KERNEL_FUTEX_WAITERS) != 0);
+    CHECK(kernel_futex_has_waiter_in_range(&table, (uintptr_t)&words[7], 4));
+
+    // Owner unlocks the PI futex, waking the parked waiter.
+    uint64_t unlock_args[6] = {(uintptr_t)&words[7], KERNEL_FUTEX_UNLOCK_PI | FUTEX_PRIVATE, 0, 0, 0, 0};
+    kernel_current = NULL;
+    CHECK_EQ(kernel_futex_op_tid(&table, &memory, unlock_args, NULL, OWNER), 0);
+    CHECK_EQ(words[7], 0u);
+
+    // Waiter runs the syscall again after waking: acquires the lock and park cleanup drops the waiter.
+    kernel_current = &waiter_task;
+    CHECK_EQ(kernel_futex_op_tid(&table, &memory, lock_args, NULL, WAITER), 0);
+    CHECK_EQ(words[7], (uint32_t)WAITER);
+    kernel_park_close(&waiter_task);
+    kernel_park_destroy(&waiter_task.park);
+    kernel_current = NULL;
+    CHECK(!kernel_futex_has_waiter_in_range(&table, (uintptr_t)&words[7], 4));
+}
+
 int main(void) {
     kernel_futex_init(&table);
     GuestRegion region = {.start = {(uintptr_t)&guest}, .size = sizeof(guest), .permissions = GUEST_READ | GUEST_WRITE};
@@ -365,5 +395,6 @@ int main(void) {
     check_interruptible();
     check_parked();
     check_pi();
+    check_pi_parked();
     return check_result();
 }
