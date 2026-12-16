@@ -6,6 +6,7 @@
 #include "ir.h"
 #include "ir_ops.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -98,7 +99,7 @@ static uint32_t opt_state_bytes(IrType ty) {
 static void simplify(IrBlock *b) {
     IrValue *same = malloc((b->nops ? b->nops : 1) * sizeof *same);
     if (!same) return;
-    enum { CSE_SLOTS = 256, REG_SLOTS = 24 };
+    enum { CSE_SLOTS = 256, REG_SLOTS = 48 };
     IrValue cse_tab[CSE_SLOTS];
     memset(cse_tab, 0xff, sizeof(cse_tab)); // IR_NONE
     typedef struct {
@@ -143,7 +144,7 @@ static void simplify(IrBlock *b) {
             for (uint32_t r = 0; r < nregs; ++r)
                 if (regs[r].off + regs[r].bytes <= off || off + bytes <= regs[r].off) regs[kept++] = regs[r];
             nregs = kept;
-            if (op->a < i && integer((IrType)op->sty) && b->ops[op->a].ty == op->sty) {
+            if (op->a < i && (integer((IrType)op->sty) || (IrType)op->sty == IR_V128) && b->ops[op->a].ty == op->sty) {
                 if (nregs == REG_SLOTS) {
                     memmove(&regs[0], &regs[1], (REG_SLOTS - 1) * sizeof(regs[0]));
                     nregs = REG_SLOTS - 1;
@@ -391,7 +392,10 @@ static void mark_cold(IrBlock *b) {
             }
             for (uint32_t k = 0; k < bytes; ++k) writer[offset + k] = i;
         } else if (op->op == IR_GET && bytes) {
-            for (uint32_t k = 0; k < bytes; ++k) writer[offset + k] = IR_NONE;
+            for (uint32_t k = 0; k < bytes; ++k) {
+                assert(offset + k < size);
+                writer[offset + k] = IR_NONE;
+            }
         } else if (op->op == IR_EXIT_IF && op->aux == IR_TRAP_NONE) {
             // A branch out of the block, which may be taken as often as not: it reads everything,
             // so that leaving there costs no more than the end.
@@ -486,6 +490,7 @@ static void canon_place(Canon *k, IrValue v) {
                 k->table[slot] = k->count;
                 break;
             }
+            assert(at < k->count); // the table holds placed operations
             const IrOp *p = &k->out[at];
             if (p->op == op.op && p->ty == op.ty && p->sty == op.sty && p->aux == op.aux && p->imm == op.imm &&
                 p->a == op.a && p->b == op.b && p->c == op.c && p->flags == op.flags && k->out_epoch[at] == epoch) {
@@ -514,7 +519,11 @@ static void canon_tree(Canon *k, IrValue root) {
         const IrValue operands[3] = {op->a, op->b, op->c};
         int pushed = 0;
         for (int i = 0; i < 3 && !pushed; ++i)
-            if (operands[i] != IR_NONE && k->map[operands[i]] == IR_NONE) k->stack[depth++] = operands[i], pushed = 1;
+            if (operands[i] != IR_NONE && k->map[operands[i]] == IR_NONE) {
+                // Operands come before their operation: the stack holds each operation at most once.
+                assert(depth < k->b->nops);
+                k->stack[depth++] = operands[i], pushed = 1;
+            }
         if (!pushed) {
             canon_place(k, v);
             --depth;

@@ -671,8 +671,12 @@ static int fs_tmpfile(void *opaque, KernelFsNode dir, const char *path, uint64_t
         int flags = host_open_flags(kflags & ~(uint64_t)(KOPEN_CREAT | KOPEN_DIRECTORY));
         int made = flags < 0 ? -1 : dir_fs_broker->openat(directory, ".", flags | O_TMPFILE, mode & HOST_FILE_PERMISSIONS);
         if (flags < 0) error = -LINUX_EOPNOTSUPP;
-        else if (made < 0) error = failure();
-        else file = made;
+        else if (made < 0) {
+            error = failure();
+            if (!error) error = -LINUX_EIO; // a failure that left errno alone: the file is not there
+        } else {
+            file = made;
+        }
     } else
 #endif
     if (!error) error = host_unnamed_create(directory, kflags, mode, &file);

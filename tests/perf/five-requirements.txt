@@ -1,0 +1,17 @@
+# What `bench.py run --matrix five` needs from PyPI (README.md, "Same source, five ways"), pinned by
+# version and by the SHA-256 of each wheel it may install (Linux x86-64 and AArch64; CPython 3.12,
+# Ubuntu 24.04's, and 3.13). Install with
+#   python3 -m pip install --user --require-hashes --no-deps -r tests/perf/five-requirements.txt
+#
+# wasmtime: Wasmtime's C API with its Python binding (the release's own build, bundled in the wheel),
+# the second plain-WebAssembly engine (tests/perf/wasi_run.py).
+wasmtime==51.0.0 \
+    --hash=sha256:cb4a48bae3de3c0ca99a67e05debbe4bfe48bea7f25ac71ee42fb3fd681ef93c \
+    --hash=sha256:4c1ea115c98b1b0fe6dca5f7feb72691ec570fd153a6f9402920233118cacadb
+# zstandard: the encoder of five.c's compressed corpus (tests/perf/five_corpus.py); pinned so that
+# every machine decompresses the same frame.
+zstandard==0.26.0 \
+    --hash=sha256:9ee8f2c780ebbb80bc8e801f27a75d47a9472a278fc2135cca7cec4656e53b34 \
+    --hash=sha256:3f68086548586d383636e038ee2f339ad1b977263c34676a3e7656ac710d160a \
+    --hash=sha256:11a4300b83d33dc531e33f2680750ed336af385c0b8a28152aa8b05cdfd92e82 \
+    --hash=sha256:237f2b38d3d6ccf37d3f54d3da4e13c59e0c8e6146f67e18d9d343f60a5a4764

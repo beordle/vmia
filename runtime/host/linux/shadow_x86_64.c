@@ -23,6 +23,7 @@
 #include "host/posix/errno_map.h"
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
+#include "core/task/clock.h"
 #include "core/instance/code_share.h"
 #include "core/instance/process_table.h"
 #include "core/task/image.h"
@@ -829,7 +830,7 @@ static _Noreturn void fault(void *context, uint64_t guest_rip, X86ShadowFault ki
     if (kind == X86_SHADOW_FAULT_INTERNAL) _exit(EXIT_WORKER_FAILURE);
     // There is no guest handler to run: the process ends with the signal, as on Linux.
     int signal_number = kind == X86_SHADOW_FAULT_ILLEGAL ? SIGILL : SIGSEGV;
-    signal(signal_number, SIG_DFL);
+    (void)signal(signal_number, SIG_DFL);
     linux_signal_self(signal_number);
     _exit(128 + signal_number);
 }
@@ -1321,6 +1322,7 @@ static const char *shadow_open(LinuxAddressSpace *space, LinuxEngineSpace **open
     if (window_by_words(&space->window.view) && engine.window_variant == VARIANT_REG)
         x86_window_reg_slot = (int32_t)offsetof(LinuxGuestThread, window_words);
     const X86ShadowHost host = {
+        .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
         .memory = &space->memory,
         .window = space->window.view,
         .window_slot = window_by_words(&space->window.view) ? (int32_t)offsetof(LinuxGuestThread, window_words) : 0,

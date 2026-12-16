@@ -1,0 +1,99 @@
+# Changelog
+
+What changed for users of VMIA, release by release. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the release tags without
+their `v` (`v0.1.0-alpha.5` is `[0.1.0-alpha.5]`). VMIA is Alpha: any release can change the
+command line, the snapshot format and what runs.
+
+Before a tag is pushed, its section replaces `[Unreleased]` here (and a new, empty `[Unreleased]`
+goes above it); the release workflow publishes that section as the release's notes and refuses a
+tag without one (`runtime/refactor/51-release.md`, section 5.1). The nightly prerelease's notes are
+the `[Unreleased]` section of its commit.
+
+## [Unreleased]
+
+The first public development line. Everything below is new to users of this repository.
+
+### Added
+
+- `vmia run`: unmodified Linux ELF programs as ordinary user processes on Linux x86-64 and Windows
+  x64, with no virtual machine and no administrator rights; `--root`, `--upper`, `-v`, `-e`, `-w`,
+  `--user`, `-p`, `--egress`, `--cpu`, `--trace` and `--debug gdb=PORT` (a GDB/LLDB server).
+- `vmia shell`: a login shell in an Alpine Linux 3.21.3 root that vmia downloads, checks and keeps
+  itself, with packages installed by `apk` kept between runs; `vmia import` installs that root from
+  a file when offline.
+- Named instances: `--name`, `vmia ps`, `vmia stop`, `vmia exec`, and `vmia run -d` in the
+  background with a log.
+- Snapshots: `vmia snapshot` saves a running process (memory, threads, open files, pipes, the
+  terminal) and `vmia restore` resumes it, on the same machine or another; a running process moves
+  between Linux x86-64, Windows x64 and WebAssembly. `vmia restore URL` asks before restoring a
+  snapshot from another machine.
+- The browser page (<https://play.wisp.me>): an Alpine shell in `vmia.wasm`, with no COOP/COEP
+  headers needed; **Download file** saves the session for `vmia restore`, **Share link** uploads it
+  for 7 days, **Load…** or a dropped file restores a session or runs a dropped Linux program;
+  outbound network through a Wisp relay.
+- One-line installers: `curl -fsSL https://play.wisp.me/install.sh | sh` (Linux, macOS) and
+  `irm https://play.wisp.me/install.ps1 | iex` (Windows), without root, checking each archive
+  against `SHA256SUMS.txt`; `--restore URL` installs and resumes a shared session.
+- Release archives for Linux x86-64 and AArch64, Windows x64 and ARM64, macOS (one universal
+  `vmia`), and the WebAssembly modules; `@vmia/runtime` on npm (the `alpha` dist-tag).
+- A nightly prerelease of `main` under the tag `nightly`, built only from a commit whose suites
+  passed: `install.sh --version nightly`, `install.ps1 -Version nightly`. Default installs never
+  get it.
+- A homepage at <https://wisp.me/> (and <https://wisp.me/zh/> in Chinese): what vmia is, the
+  install commands, performance numbers from the nightly matrix and what it is not; it replaces
+  the unrelated demo that was there. Deployed on each change to `website/` and each release.
+  It also draws how vmia is built, where a snapshot has been resumed (from
+  `tests/migrate/MATRIX.json`, the tests' own record, so each cell names the test that shows it),
+  a five-way performance comparison (bars say "measuring" until the nightly matrix has the
+  numbers) and what other ways of running Linux programs ask of you, with a source for each claim.
+
+- Cross-architecture Linux ELF execution via the native IR JIT (`ir-jit`): AArch64 Linux programs
+  run directly on x86-64 Linux (`vmia run`), and x86-64 Linux programs run natively on Apple Silicon
+  macOS without Rosetta 2 (`vmia run --engine ir-jit`, or automatically under default `--engine auto`
+  when Rosetta 2 is absent or `vmia` is a thin `arm64` build), including dynamic linking
+  (`PT_INTERP`, `dlopen`), `fork`/`vfork`/`execve`, `pthreads`, Linux signal frames
+  (`rt_sigaction`/`sigaltstack`), and a lock-free cross-process shared machine-code cache
+  (`IrJitShare`) with deterministic `.so` base-address hinting, ASLR-safe `$VMIA_HOME` disk
+  persistence across invocations, a 16-entry inline Return Address Stack (RAS), 2-instruction
+  zero-memory-traffic native self-loop latches, cross-block vector register pinning (`v8..v15` /
+  `xmm8..xmm15`, keeping 256-bit `YMM0..3` / `V0..V7` resident across chained blocks and self-loops)
+  paired with block-local SSA `IR_V128` vector register allocation (`v16..v31` / `xmm4..xmm15`) and
+  intra-block vector state forwarding, and native host lowering for packed integer/media SIMD,
+  256-bit AVX/AVX2, FMA3, and hardware `CRC32C` / AES-NI / `PCLMULQDQ` instructions.
+
+### Changed
+
+- The play.wisp.me page and the installers it serves are deployed from release tags, the same
+  version as the archives, no longer from `main`.
+- The macOS archive's `vmia` is universal: AArch64 guests natively on Apple Silicon, x86-64 guests
+  (and the browser page's snapshots) under Rosetta, and natively on an Intel Mac.
+- A sparse file in tmpfs (`truncate -s 1T /dev/shm/f`, or a write far past the end) costs the
+  pages written, no longer its whole size in host memory: on Linux, macOS and Windows (where a
+  write far past the end commits only the pages written, and a mapping of the file commits a page
+  when the program first touches it, not the file's size at `mmap`; a touch past the end of the file
+  is `SIGBUS`, and a system call's copy there `EFAULT` on every host), and in WebAssembly as far
+  as its object reaches; reading it, saving it in a snapshot and
+  `SEEK_DATA`/`SEEK_HOLE` find its holes; a damaged snapshot that names such a file, or a run of
+  bytes it does not hold, is restored or refused at once.
+- macOS, x86-64 guests: a program linked at a fixed address below 4 GiB (0x400000, 0x1000000) can
+  run, where the x86_64 `vmia` used to refuse it ("Darwin cannot map this ELF at its linked
+  address"); a snapshot of an instance with a child process restores on the Mac it was taken on;
+  and a snapshot no longer times out waiting for a child forked just before it.
+
+### Fixed
+
+- After `vmia restore`, every process of the instance reads the restored monotonic clock: a
+  `vmia exec` process and a program the restored guest started with `posix_spawn` read the host's
+  before, which could be seconds to days apart from (and behind) the rest of the instance.
+
+### Known limitations
+
+- macOS is compiled only: run by CI on GitHub's hosted macOS runners (virtual machines), not yet on
+  a user's own Mac; no window (`--gui`) and no GPU (`--gpu`).
+- Linux AArch64 and Windows ARM64 archives are checked for contents only, not run.
+- On Windows, CI runs the worker without the default AppContainer sandbox.
+- VMIA is not a security boundary: the guest runs with the user's own permissions.
+- Process creation is slow (fork about 10 times, fork and exec about 20 times native on Linux).
+
+[Unreleased]: https://github.com/beordle/vmia/commits/main

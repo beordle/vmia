@@ -1206,7 +1206,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 if (s) {
                     s->obj_id = sid;
                     s->buffer_scale = 1;
-                    obj_add(c, sid, OBJ_SURFACE, o->version, s);
+                    if (!obj_add(c, sid, OBJ_SURFACE, o->version, s)) free(s); // id 0, or the table is full
                 }
             }
         } else if (opcode == 1) { // create_region(new_id)
@@ -1226,7 +1226,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             uint32_t pid;
             if (rd_u32(&r, &pid) == 0) {
                 WlDmabufParams *p = calloc(1, sizeof(*p));
-                if (p) obj_add(c, pid, OBJ_DMABUF_PARAMS, o->version, p);
+                if (p && !obj_add(c, pid, OBJ_DMABUF_PARAMS, o->version, p)) free(p);
             }
         }
         break;
@@ -1260,7 +1260,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                     buf->offset = p->offset;
                     buf->format = fmt;
                     buf->obj_id = bid;
-                    obj_add(c, bid, OBJ_BUFFER, 1, buf);
+                    if (!obj_add(c, bid, OBJ_BUFFER, 1, buf)) free(buf); // the params keep their resource
                 }
             }
         }
@@ -1289,7 +1289,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             pool->mapped = mapped;
             pool->size = (size_t)size;
             pool->refcount = 1;
-            obj_add(c, pid, OBJ_SHM_POOL, 1, pool);
+            if (!obj_add(c, pid, OBJ_SHM_POOL, 1, pool)) shm_pool_unref(c->comp, pool);
         }
         break;
 
@@ -1310,7 +1310,10 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             buf->stride = stride;
             buf->format = fmt;
             buf->obj_id = bid;
-            obj_add(c, bid, OBJ_BUFFER, 1, buf);
+            if (!obj_add(c, bid, OBJ_BUFFER, 1, buf)) {
+                shm_pool_unref(c->comp, pool);
+                free(buf);
+            }
         } else if (opcode == 1) { // destroy
             obj_remove(c, obj_id, 1);
         } else if (opcode == 2) { // resize(int size)
@@ -1787,9 +1790,12 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
             uint32_t tid, seat_id;
             if (rd_u32(&r, &tid) == 0 && rd_u32(&r, &seat_id) == 0) {
                 WlTextInput *ti = calloc(1, sizeof(*ti));
+                if (ti && !obj_add(c, tid, OBJ_TEXT_INPUT_V3, 1, ti)) {
+                    free(ti); // id 0, or the table is full
+                    ti = NULL;
+                }
                 if (ti) {
                     ti->obj_id = tid;
-                    obj_add(c, tid, OBJ_TEXT_INPUT_V3, 1, ti);
                     if (c->text_input_count < 8) c->text_input_ids[c->text_input_count++] = tid;
                     if (c->keyboard_focus_surface) {
                         ti->focused_surface = c->keyboard_focus_surface;
@@ -1842,7 +1848,7 @@ static void handle_request(WlClient *c, uint32_t obj_id, uint16_t opcode, const 
                 WlDataSource *ds = calloc(1, sizeof(*ds));
                 if (ds) {
                     ds->obj_id = did;
-                    obj_add(c, did, OBJ_DATA_SOURCE, o->version, ds);
+                    if (!obj_add(c, did, OBJ_DATA_SOURCE, o->version, ds)) free(ds);
                 }
             }
         } else if (opcode == 1) { // get_data_device(new_id, seat)

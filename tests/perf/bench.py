@@ -2,7 +2,7 @@
 """The performance benchmark suite of vmia (tests/perf/README.md).
 
     bench.py list
-    bench.py run [--matrix full|main] [--cases PATTERN...] --out DIR [comparator options]
+    bench.py run [--matrix full|main|ci|five] [--cases PATTERN...] --out DIR [comparator options]
     bench.py report DIR/results.json [--out REPORT.md]
     bench.py gate --out DIR [--update]
 
@@ -14,6 +14,12 @@ fixed subset, native and vmia only, compared by ratio to native with baseline/li
 Needs an x86-64 Linux host, root (the native comparator runs rootfs cases in a chroot), zig for the
 static musl guest programs (ZIG) and a host C compiler (CC, default cc);
 WORKER_CC builds the worker with another compiler (runtime/tools/build_linux.sh).
+`run --matrix ci` is the performance matrix's set (README.md, "The performance matrix"): native
+and vmia only, on an x86-64 or AArch64 Linux host; with --rootless it needs no root (native runs
+the run's own programs in place); with --wasm-node NODE vmia.wasm in Node as well (x86-64 hosts).
+`run --matrix five` is "same source, five ways" (README.md): five.c's workloads natively, under the
+Linux worker, in vmia's native wasm32 channel and as the x86-64 ELF in vmia.wasm (both in Node), and
+as plain WASI in Node and in Wasmtime; it needs Node and the packages of five-requirements.txt.
 """
 
 import argparse
@@ -39,6 +45,8 @@ import uuid
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parent.parent
 sys.path.insert(0, str(HERE))
+
+ARCH = platform.machine()
 
 import memory  # noqa: E402
 import runners  # noqa: E402
@@ -96,6 +104,12 @@ def describe_host():
             model = line.split(':', 1)[1].strip()
         elif line.startswith('flags') and not flags:
             flags = set(line.split(':', 1)[1].split())
+    if not model:
+        # AArch64's /proc/cpuinfo names no model; lscpu names the core (Neoverse-N2).
+        for line in run_text(['lscpu']).splitlines():
+            if line.strip().startswith('Model name:'):
+                model = line.split(':', 1)[1].strip()
+                break
     level = 'v1'
     for name, needed in X86_64_LEVELS:
         if not needed <= flags:
@@ -138,9 +152,43 @@ def load():
 # Building the worker and the guest programs
 
 
-def build(out, zig, cc, rootfs, wine):
+def build_five(out, zig, run_dir):
+    """five.c (README.md, "Same source, five ways"), one program per workload, built four ways from
+    the same source and flags (-O2): a static ELF for the host at /bench/run/five-NAME (native and
+    vmia-shadow), the x86-64 ELF vmia.wasm runs (the same file on an x86-64 host; on an AArch64 host
+    five-NAME.x86_64 beside it), the wasm32 build of vmia's native channel (vmia-cc,
+    five-NAME.vmia.wasm beside it, in the pack) and the plain WASI build (zig's wasm32-wasi, in
+    OUT/five, outside the root: wasi-node and wasmtime run it). Returns what the run records."""
+    five = out / 'five'
+    shutil.rmtree(five, ignore_errors=True)
+    five.mkdir(parents=True)
+    corpus = five / 'five_corpus.h'
+    made = subprocess.run([sys.executable, str(HERE / 'five_corpus.py'), str(corpus)], check=True,
+                          capture_output=True, text=True).stdout.strip()
+    sdk = out / 'wasm-sdk'
+    subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_guest_wasm_sdk.sh'), str(sdk)], check=True,
+                   env={**os.environ, 'ZIG': zig}, stdout=subprocess.DEVNULL)
+    includes = ['-I', str(HERE), '-I', str(REPOSITORY / 'runtime/third_party/zstd'), '-I', str(five)]
+    for name in workloads.FIVE_WORKLOADS:
+        flags = ['-O2', f'-DFIVE_{name.upper().replace("-", "_")}', *includes, str(HERE / 'five.c')]
+        target = run_dir / f'five-{name}'
+        subprocess.run([zig, 'cc', '-target', f'{ARCH}-linux-musl', '-static', *flags, '-o', str(target)], check=True,
+                       stderr=subprocess.DEVNULL)
+        if ARCH != 'x86_64':
+            subprocess.run([zig, 'cc', '-target', 'x86_64-linux-musl', '-static', *flags, '-o', f'{target}.x86_64'],
+                           check=True, stderr=subprocess.DEVNULL)
+        subprocess.run([str(sdk / 'bin/vmia-cc'), *flags, '-o', f'{target}.vmia.wasm'], check=True,
+                       env={**os.environ, 'ZIG': zig}, stderr=subprocess.DEVNULL)
+        if not any(case.name == f'five.{name}' and 'wasi' in case.na for case in workloads.FIVE):
+            subprocess.run([zig, 'cc', '-target', 'wasm32-wasi', *flags, '-o', str(five / f'five-{name}.wasi.wasm')],
+                           check=True, stderr=subprocess.DEVNULL)
+    return {'five': five, 'five_corpus': made}
+
+
+def build(out, zig, cc, rootfs, wine, wasm=False, five=False):
     """Builds into OUT and returns the paths the runners need. OUT/root is the bench root (static
-    programs at /bench/run); OUT/host the programs linked against the host's C library."""
+    programs at /bench/run); OUT/host the programs linked against the host's C library. FIVE: also
+    the five set's programs (build_five)."""
     out.mkdir(parents=True, exist_ok=True)
     # The worker as runtime/tools/build_linux.sh builds it (against musl), or with WORKER_CC; CC
     # is the host programs' compiler.
@@ -148,8 +196,8 @@ def build(out, zig, cc, rootfs, wine):
     worker_env['ZIG'] = zig
     if os.environ.get('WORKER_CC'):
         worker_env['CC'] = os.environ['WORKER_CC']
-    subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_linux.sh'), str(out / 'build')], check=True,
-                   env=worker_env)
+    subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_linux.sh'), str(out / 'build'),
+                    *(['--arch', 'aarch64'] if ARCH == 'aarch64' else [])], check=True, env=worker_env)
     root = out / 'root'
     run_dir = root / 'bench/run'
     for directory in (run_dir, root / 'bench/work', root / 'proc', root / 'dev', root / 'tmp'):
@@ -158,8 +206,9 @@ def build(out, zig, cc, rootfs, wine):
               ('calls', 'calls.c', []), ('forks', 'forks.c', []), ('jit', 'jit.c', []),
               ('mt', 'mt.c', []), ('mtio', 'mtio.c', [])]
     for name, source, flags in static:
-        subprocess.run([zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', *flags, str(HERE / source),
+        subprocess.run([zig, 'cc', '-target', f'{ARCH}-linux-musl', '-O2', '-static', *flags, str(HERE / source),
                         '-o', str(run_dir / name)], check=True)
+    built_five = build_five(out, zig, run_dir) if five else {}
     # The tree io.walk-image walks, made once (micro -m).
     tree = root / 'bench/tree'
     shutil.rmtree(tree, ignore_errors=True)
@@ -181,7 +230,20 @@ def build(out, zig, cc, rootfs, wine):
         (rootfs / 'bench/work').mkdir(exist_ok=True)
         for script in ('app.sh', 'pyloop.py', 'node_loop.js', 'node_jit.js', 'node_wasm.js', 'node_mt.js'):
             shutil.copy(HERE / script, rootfs / 'bench' / script)
-    built = {'worker': out / 'build/vmia', 'root': root, 'host': host}
+    built = {'worker': out / 'build/vmia', 'root': root, 'host': host, **built_five}
+    if wasm:
+        # vmia.wasm, and the bench root packed as its image (runners.VmiaWasm), before any run
+        # writes into the root.
+        wasm_env = {**worker_env}
+        wasm_env.pop('CC', None)
+        subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_wasm.sh'), str(out / 'wasm')], check=True,
+                       env=wasm_env, stdout=subprocess.DEVNULL)
+        sys.path.insert(0, str(REPOSITORY / 'runtime/tools'))
+        from pack_rootfs import pack_rootfs
+        pack = out / 'wasm/bench.pack'
+        pack_rootfs(root, pack.resolve(), ('.',))
+        built['wasm'] = out / 'wasm/vmia.wasm'
+        built['wasm_pack'] = pack
     if wine:
         subprocess.run(['sh', str(REPOSITORY / 'runtime/tools/build_windows.sh'), str(out / 'win'),
                         '--zig', zig, '--engine-test'], check=True, stdout=subprocess.DEVNULL)
@@ -353,15 +415,20 @@ def measure(case, runner, ctx, debug=None, profile=None, wrap=None):
     argv = expand(case, ctx, guest_work)
     try:
         if case.timing == 'self':
+            began = time.perf_counter_ns()
             process, launch = start(runner, case, ctx, argv, debug, profile=profile, wrap=wrap)
             out, err = finish(process, launch, case.timeout)
+            extra = {'exit_ms': (time.perf_counter_ns() - began) / 1e6} if case.exit_time else {}
             for line in out.splitlines():
                 words = line.split()
                 if words and words[0] == case.key:
                     value = float(words[case.column])
                     if case.throughput:
                         value = (1 << 20) * 1e3 / value  # ns per MiB -> MB/s
-                    return {'value': value, 'extra': {}, 'stderr': err}
+                    got = {'value': value, 'extra': extra, 'stderr': err}
+                    if case.check is not None:
+                        got['check'] = words[case.check]
+                    return got
             raise CaseFailed(f'no "{case.key}" line in the output: {out.strip()[-200:]}')
         if case.timing == 'start':
             began = time.perf_counter_ns()
@@ -439,9 +506,32 @@ def make_runners(args, built, roots, state):
     """(main configurations, extra configurations): the extra ones (CPU baselines, wine) only run
     the cases README.md's matrix crosses them with."""
     worker = built['worker']
-    main = [runners.Native(roots), runners.Vmia(worker, roots, 'host')]
+    main = [runners.Native(roots, chroot=not getattr(args, 'rootless', False)),
+            runners.Vmia(worker, roots, 'host', cpu_option=ARCH == 'x86_64')]
     extra = []
     if args.matrix == 'gate':
+        return main, extra
+    if args.matrix == 'five':
+        # Same source, five ways (README.md): the x86-64 ELF in vmia.wasm on any host (an AArch64
+        # host's native build is not x86-64: the x86-64 build of the same source stands in).
+        x86 = '' if ARCH == 'x86_64' else '.x86_64'
+        embedder = REPOSITORY / 'runtime/embed/js/node.mjs'
+        main += [runners.VmiaWasm32(args.wasm_node, embedder, built['wasm'], built['wasm_pack']),
+                 runners.Wasi('node', built['five'], node=args.wasm_node),
+                 runners.Wasi('wasmtime', built['five'], python=sys.executable),
+                 runners.VmiaWasm(args.wasm_node, embedder, built['wasm'], built['wasm_pack'], program_suffix=x86)]
+        if getattr(args, 'configs', None):
+            keep = set(args.configs) | {'native'}
+            main = [runner for runner in main if runner.label in keep]
+        return main, extra
+    if 'wasm' in built:
+        main.append(runners.VmiaWasm(args.wasm_node, REPOSITORY / 'runtime/embed/js/node.mjs', built['wasm'],
+                                     built['wasm_pack']))
+    if args.matrix == 'ci':
+        # The performance matrix: native and vmia only (README.md, "The performance matrix").
+        if getattr(args, 'configs', None):
+            keep = set(args.configs) | {'native'}
+            main = [runner for runner in main if runner.label in keep]
         return main, extra
     # Other builds of the workers, for A/B comparisons interleaved within one run (README,
     # "Comparing builds").
@@ -584,6 +674,11 @@ def run_case(case, configs, ctx, args, log):
                 record.update(result='FAIL', detail=str(error))
                 log(f'  {case.name} {runner.label}: FAIL {error}')
                 continue
+            if 'check' in got:
+                record.setdefault('check', got['check'])
+                if got['check'] != record['check']:
+                    record.update(result='FAIL', detail=f'check {got["check"]}, earlier {record["check"]}')
+                    continue
             if repetition >= args.warmup:
                 record['samples'].append(round(got['value'], 4))
                 record['extra'].append({k: round(v, 3) for k, v in got['extra'].items()})
@@ -604,6 +699,11 @@ def run_case(case, configs, ctx, args, log):
             record['profile'] = profile(case, runner, ctx, Path(args.out).resolve() / 'profiles')
     native = records.get('native')
     native_median = statistics.median(native['samples']) if native and native.get('samples') else None
+    # A case with a check word: every comparator must have computed what native did.
+    native_check = native.get('check') if native and native['result'] == 'PASS' else None
+    for record in records.values():
+        if native_check and record['result'] == 'PASS' and record.get('check', native_check) != native_check:
+            record.update(result='FAIL', detail=f'check {record["check"]}, native {native_check}')
     for record in records.values():
         extras = record.pop('extra', None)
         if record['result'] != 'PASS':
@@ -616,6 +716,12 @@ def run_case(case, configs, ctx, args, log):
         record['ratio_p95'] = ratio(case, record['p95'], native_median)
         if extras and extras[0]:
             record['extra'] = {key: statistics.median(e[key] for e in extras) for key in extras[0]}
+    # The time from spawn to exit (Case.exit_time), as a ratio to native's too.
+    native_exit = (records.get('native') or {}).get('extra', {}).get('exit_ms')
+    for record in records.values():
+        exit_ms = record.get('extra', {}).get('exit_ms') if record['result'] == 'PASS' else None
+        if exit_ms and native_exit:
+            record['exit_ratio_to_native'] = exit_ms / native_exit
     return records
 
 
@@ -710,8 +816,12 @@ class Session:
         self.rootfs = None
         if not gate and args.rootfs and (Path(args.rootfs) / 'bench/manifest.json').exists():
             self.rootfs = Path(args.rootfs).resolve()
+        if getattr(args, 'rootless', False):
+            # Without root the benchmark rootfs's programs cannot run natively (runners.Native).
+            self.rootfs = None
         want_wine = args.matrix == 'full' and bool(shutil.which(args.wine or 'wine'))
-        self.built = build(out, self.zig, self.cc, self.rootfs, want_wine)
+        self.built = build(out, self.zig, self.cc, self.rootfs, want_wine, wasm=bool(getattr(args, 'wasm_node', None)),
+                           five=args.matrix == 'five')
         # The tree as it was built, whatever changes while the cases run.
         self.build_info = describe_build(self.built['worker'], self.zig, self.cc)
         self.roots = {'bench': str(self.built['root']), 'host': '/', 'overlay': str(self.built['root']),
@@ -738,7 +848,8 @@ class Session:
         after every PROBE_EVERY cases; a drift between two probes marks the results measured
         between them noisy."""
         results, pending = [], []
-        with RootDevices([self.roots[name] for name in ('bench', 'alpine') if name in self.roots]):
+        devices = [] if getattr(self.args, 'rootless', False) else [self.roots[n] for n in ('bench', 'alpine') if n in self.roots]
+        with RootDevices(devices):
             previous = self.probe.take('before')
             for index, case in enumerate(cases):
                 records = run_case(case, configs_for(case, self.main, self.extra), self.ctx, self.args, self.log)
@@ -766,7 +877,8 @@ class Session:
             'schema': SCHEMA, 'backend': 'linux', 'host': describe_host(),
             'build': self.build_info, 'comparators': {},
             'tools': tools_metadata(args),
-            'options': {'matrix': args.matrix, 'repeat': args.repeat, 'warmup': args.warmup,
+            'options': {'matrix': args.matrix, 'rootless': bool(getattr(args, 'rootless', False)),
+                        'repeat': args.repeat, 'warmup': args.warmup,
                         'budget_ms': args.budget_ms, 'lock': args.lock,
                         'pin': {k: sorted(v) for k, v in self.ctx.pins.items()}},
             'started': started, 'finished': now(),
@@ -774,6 +886,8 @@ class Session:
                       'after': self.probe.readings[-1]},
             'results': results,
         }
+        if self.built.get('five_corpus'):
+            document['five'] = {'corpus': self.built['five_corpus']}
         document['configurations'] = {}
         for runner in self.main + self.extra:
             document['configurations'][runner.label] = {
@@ -823,6 +937,8 @@ def cell(record):
         return ''
     if record['result'] == 'SKIP':
         detail = record.get('detail', '')
+        if detail.startswith('not possible'):
+            return 'not possible'
         return 'n/a' if detail.startswith('n/a') else 'skip'
     if record['result'] == 'FAIL':
         return 'FAIL'
@@ -884,8 +1000,8 @@ def report(document):
             ([f'Alpine {document["rootfs"]["alpine"]} rootfs with {len(document["rootfs"]["packages"])} packages']
              if document.get('rootfs') else [])) + '.', '']
     notes = {}
-    for group in workloads.GROUPS:
-        cases = [case for case in workloads.CASES if case.group == group and case.name in by_case]
+    for group in (*workloads.GROUPS, 'five'):
+        cases = [case for case in workloads.CASES + workloads.FIVE if case.group == group and case.name in by_case]
         if not cases:
             continue
         columns = main
@@ -912,6 +1028,28 @@ def report(document):
                     lines.append(f'- `{label}`: {note}.')
             lines.append('- Startup is the time from spawn to the first byte of output; the time to exit is in '
                          '`results.json` (`extra.exit_ms`).')
+            lines.append('')
+        if group == 'five':
+            # The same runs from spawn to exit: startup (Node, compiling the modules) and teardown in.
+            lines += ['Same source, five ways: above, the timed pass inside the program (after a warm-up pass); '
+                      'below, the same runs from spawn to exit.', '',
+                      '| case | native | ' + ' | '.join(columns) + ' |',
+                      '| --- | --- | ' + ' | '.join('---' for _ in columns) + ' |']
+            for case in cases:
+                row = by_case[case.name]
+                native = row.get('native') or {}
+                exits = []
+                for label in columns:
+                    record = row.get(label)
+                    value = record.get('exit_ratio_to_native') if record else None
+                    exits.append(f'{value:.2f}×' if value else cell(record))
+                lines.append(f'| `{case.name}` | {fmt_value(native.get("extra", {}).get("exit_ms"), "ms")} | ' +
+                             ' | '.join(exits) + ' |')
+            lines.append('')
+            for label in main:
+                note = document['configurations'].get(label, {}).get('startup_note')
+                if note:
+                    lines.append(f'- `{label}`: from spawn to exit {note}.')
             lines.append('')
     if notes:
         lines += ['## Not run', '']
@@ -1097,9 +1235,16 @@ def main():
     commands.add_parser('list')
     run = commands.add_parser('run')
     comparator_options(run)
-    run.add_argument('--matrix', choices=('full', 'main'), default='full',
-                     help='full: README.md\'s matrix; main: native, vmia, runsc, qemu only')
-    run.add_argument('--cases', nargs='*', default=['all'])
+    run.add_argument('--matrix', choices=('full', 'main', 'ci', 'five'), default='full',
+                     help='full: README.md\'s matrix; main: native, vmia, runsc, qemu only; ci: native and '
+                          'vmia, and the cases of workloads.CI unless --cases names others; five: same source, '
+                          'five ways (workloads.FIVE; Node from --wasm-node, default node)')
+    run.add_argument('--cases', nargs='*')
+    run.add_argument('--rootless', action='store_true',
+                     help='without root: native runs the run\'s own programs in place (no chroot); the '
+                          'benchmark rootfs\'s cases are skipped')
+    run.add_argument('--wasm-node', metavar='NODE',
+                     help='also run vmia.wasm in this Node (configuration vmia-wasm; x86-64 hosts)')
     run.add_argument('--rootfs', default=str(DEFAULT_CACHE / 'rootfs'))
     run.add_argument('--runsc', default=str(DEFAULT_CACHE / 'tools/runsc'))
     run.add_argument('--qemu', default='qemu-x86_64')
@@ -1123,7 +1268,7 @@ def main():
     args = parser.parse_args()
 
     if args.command == 'list':
-        for case in workloads.CASES:
+        for case in workloads.CASES + workloads.FIVE:
             na = '; '.join(f'{k}: {v}' for k, v in case.na.items())
             print(f'{case.name:24} {case.root:7} {case.timing:7} {case.unit:16} {na}')
         return 0
@@ -1136,10 +1281,16 @@ def main():
         else:
             print(text)
         return 0
-    if platform.system() != 'Linux' or platform.machine() != 'x86_64':
-        raise SystemExit('bench: needs an x86-64 Linux host')
-    if os.geteuid() != 0:
-        raise SystemExit('bench: needs root (the native comparator chroots into the roots)')
+    if platform.system() != 'Linux' or ARCH not in ('x86_64', 'aarch64'):
+        raise SystemExit('bench: needs an x86-64 or AArch64 Linux host')
+    if ARCH != 'x86_64' and (args.command == 'gate' or args.matrix not in ('ci', 'five')):
+        raise SystemExit('bench: on AArch64 only `run --matrix ci` and `run --matrix five`')
+    if args.command == 'run' and args.matrix == 'five':
+        args.wasm_node = args.wasm_node or 'node'
+    elif getattr(args, 'wasm_node', None) and ARCH != 'x86_64':
+        raise SystemExit('bench: --wasm-node needs an x86-64 host (vmia.wasm runs x86-64 guests)')
+    if os.geteuid() != 0 and not getattr(args, 'rootless', False):
+        raise SystemExit('bench: needs root (the native comparator chroots into the roots), or run --rootless')
     if args.command == 'gate':
         args.repeat = args.repeat or 5
         args.budget_ms = args.budget_ms or 100
@@ -1150,7 +1301,15 @@ def main():
     started = now()
     session = Session(args, out)
     try:
-        results = session.run(workloads.select(args.cases))
+        if args.matrix == 'five':
+            names = args.cases or [case.name for case in workloads.FIVE]
+            unknown = [name for name in names if not name.startswith('five.') or name not in workloads.BY_NAME]
+            if unknown:
+                raise SystemExit(f'bench: not a case of the five set: {", ".join(unknown)}')
+            results = session.run([workloads.BY_NAME[name] for name in names])
+        else:
+            cases = args.cases or (list(workloads.CI) if args.matrix == 'ci' else ['all'])
+            results = session.run(workloads.select(cases))
     finally:
         session.close()
     document = session.document(results, started)

@@ -82,4 +82,9 @@ int64_t http_reader_length(const HttpReader *reader);
 // What went wrong, for a message: the error's meaning, and what the reader saw.
 const char *http_reader_error(const HttpReader *reader);
 
+// A 206's Content-Range field (RFC 9110, section 14.4), "bytes FIRST-LAST/COMPLETE" or
+// "bytes FIRST-LAST/*": 1 with the numbers (COMPLETE 0 for "*"), else 0. Decimal digits only, no
+// sign, at most 19 of them; FIRST <= LAST < COMPLETE. Whitespace may surround the value.
+int http_parse_content_range(const char *value, uint64_t *first, uint64_t *last, uint64_t *complete);
+
 #endif

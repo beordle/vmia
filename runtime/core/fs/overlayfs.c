@@ -27,6 +27,7 @@
 #include "core/fs/dcache.h"
 #include "../linux_errno.h"
 
+#include <assert.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -543,7 +544,11 @@ static int tree_link(KernelFsLayer layer, KernelFsNode node, const char *name, c
 static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
                       const char *path, unsigned flags, KernelStat *out, KernelFsNode *lower_dir,
                       char *redirect, size_t *volume) {
-    KernelOverlayFs fs = {.layers = {above, below}, .count = 2, .device = device};
+    // The layers are assigned, not initialized: the analyzer reads a structure argument copied into
+    // an initializer as zero (a null ops).
+    KernelOverlayFs fs = {.count = 2, .device = device};
+    fs.layers[0] = above;
+    fs.layers[1] = below;
     View parent = {.merge = bit(0) | bit(1), .layers = {above.root, below.root}};
     if (has_marker(&fs, 0, above.root, OPAQUE_NAME)) parent.merge = bit(0);
     Found held = {0};
@@ -742,6 +747,7 @@ static int resolve(KernelOverlayFs *fs, KernelFsNode handle, const char *path, u
         view_load(fs, next, &at->dir);
     }
     at->name = at->name_buffer;
+    assert(at->dir.path != at->full); // a view's path is its node's (view_load)
     if (!error) error = join(at->full, at->dir.path, at->name);
     if (!error) error = step(fs, &at->dir, at->name, flags & (WANT_NODES | WANT_BELOW | IDENTITY), found);
     if (error) where_release(fs, at);
@@ -1094,6 +1100,7 @@ static int copy_up(KernelOverlayFs *fs, Where *at, Found *found, int truncate) {
         if (!error) found->layer = 0, found->below = 1;
         return error;
     }
+    assert(at->dir.node); // resolve holds the entry's directory
     int error = copy_up_directory(fs, at->dir.node);
     if (error || (error = view_load(fs, at->dir.node, &at->dir))) return error;
     KernelFsNode dir = at->dir.layers[0];
@@ -1132,6 +1139,7 @@ static int upper_entry(KernelOverlayFs *fs, Where *at, const Found *found, Kerne
 static int prepare_new(KernelOverlayFs *fs, Where *at, int *covered) {
     *covered = 0;
     if (reserved(at->name)) return -LINUX_EINVAL;
+    assert(at->dir.node); // resolve holds the entry's directory
     int error = copy_up_directory(fs, at->dir.node);
     if (error || (error = view_load(fs, at->dir.node, &at->dir))) return error;
     KernelFsNode dir = at->dir.layers[0];

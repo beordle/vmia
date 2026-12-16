@@ -8,6 +8,9 @@
 //                          window's edges, misaligned and faulting accesses, exits of each kind
 //   x86  SEED COUNT FILE   blocks of x86-64 code lifted from FILE (an ELF executable, as busybox),
 //                          from places in its code, run from random registers, XMM and x87 state
+//   vex  SEED COUNT        blocks of random x86-64-v3-crypto instructions (VEX: AVX, AVX2, FMA3,
+//                          F16C, BMI, AES-NI, gathers, masked moves; LZCNT, MOVBE, XSAVE and the
+//                          rest), the guest's CPU x86-64-v3-crypto, from random YMM state too
 //
 // Each case is a module of up to MAX_BLOCKS blocks run with a random amount of fuel: the
 // interpreter goes from block to block of the module as the back end's tail calls and its jump
@@ -18,6 +21,7 @@
 #include "arch/ir/ir_ops.h"
 #include "arch/ir/wasm.h"
 #include "arch/x86_64/cpu_state.h"
+#include "arch/x86_64/decode.h"
 #include "arch/x86_64/insn_isa.h"
 #include "arch/x86_64/lift.h"
 #include "arch/x86_64/x87.h"
@@ -265,13 +269,21 @@ static void random_op(IrBlock *b, const uint64_t *pcs, unsigned npcs) {
         break;
     }
     case 15:
-        switch (rn(5)) {
+        switch (rn(9)) {
         case 0: v = ir_vec(b, IR_VSWIZZLE, 0, value(b, IR_V128), value(b, IR_V128)); break;
         case 1: v = ir_vec(b, IR_VMUL, 1 + rn(3), value(b, IR_V128), value(b, IR_V128)); break;
         case 2: v = ir_vec(b, IR_VEXTMUL, rn(3) | (rn(2) << 2) | (rn(2) << 3), value(b, IR_V128), value(b, IR_V128)); break;
         case 3: {
             unsigned log2 = rn(4);
             v = ir_vec(b, IR_VSPLAT, log2, value(b, log2 == 3 ? IR_I64 : IR_I32), IR_NONE);
+            break;
+        }
+        case 4: v = ir_vec(b, rn(2) ? IR_VPACKSS : IR_VPACKUS, 1 + rn(2), value(b, IR_V128), value(b, IR_V128)); break;
+        case 5: v = ir_vec(b, IR_VPMADDWD, 1, value(b, IR_V128), value(b, IR_V128)); break;
+        case 6: v = ir_vec(b, IR_VPSADBW, 0, value(b, IR_V128), value(b, IR_V128)); break;
+        case 7: {
+            static const IrOpcode vshv[] = {IR_VSHLV, IR_VSHRV, IR_VSARV};
+            v = ir_vec(b, PICK(vshv), 2 + rn(2), value(b, IR_V128), value(b, IR_V128));
             break;
         }
         default: v = ir_vec(b, PICK(lanes), rn(4), value(b, IR_V128), value(b, IR_V128)); break;
@@ -1522,8 +1534,97 @@ static int check_sse_select(IrBlock *b, IrInterp *interp, const X86CpuEnv *env, 
     return 0;
 }
 
+// Code of random x86-64-v3-crypto instructions, each a place a block may start at: VEX ones of
+// every map with random L, W, vvvv, registers, ModRM, SIB, displacement and immediate (encodings
+// that are #UD among them), and the legacy-encoded ones v3 adds.
+enum { VEX_TEXT = 1 << 16, VEX_TEXT_ADDR = 0x400000 };
+static uint64_t vex_starts[VEX_TEXT / 4];
+static unsigned vex_nstarts;
+
+static size_t buf_fetch(void *ctx, uint64_t pc, unsigned char *buf, size_t max) {
+    const unsigned char *p = ctx;
+    if (pc != 0 || max == 0) return 0;
+    size_t n = max < 15 ? max : 15;
+    memcpy(buf, p, n);
+    return n;
+}
+
+// Whether the instruction in `p` (15 bytes) lifts to something but #UD under `options`.
+static int vex_lifts(const unsigned char *p, const X86LiftOptions *options) {
+    static IrBlock b;
+    static int ready;
+    if (!ready) ir_block_init(&b, &x86_ir_guest), ready = 1;
+    X86LiftOptions one = *options;
+    one.max_insns = 1, one.superblock = 0;
+    X86LiftSource src = {(void *)p, buf_fetch};
+    if (x86_lift_block(&b, 0, &src, &one)) return 0;
+    return !(b.term.kind == IR_TERM_TRAP && b.term.insn == 0);
+}
+
+static void vex_text(const X86LiftOptions *options) {
+    static const unsigned char map1[] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d,
+                                         0x2e, 0x2f, 0x50, 0x51, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d,
+                                         0x5e, 0x5f, 0x60, 0x64, 0x66, 0x67, 0x6b, 0x6c, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73,
+                                         0x74, 0x77, 0x7c, 0x7e, 0x7f, 0xae, 0xc2, 0xc4, 0xc5, 0xc6, 0xd0, 0xd1, 0xd4, 0xd5,
+                                         0xd6, 0xd7, 0xda, 0xdb, 0xe0, 0xe2, 0xe4, 0xe6, 0xe7, 0xeb, 0xef, 0xf0, 0xf1, 0xf4,
+                                         0xf6, 0xf7, 0xf8, 0xfe};
+    static const unsigned char map2[] = {0x00, 0x04, 0x08, 0x0b, 0x0c, 0x0d, 0x0e, 0x13, 0x16, 0x17, 0x18, 0x19, 0x1a,
+                                         0x1c, 0x20, 0x25, 0x28, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x36, 0x37, 0x39,
+                                         0x40, 0x45, 0x46, 0x47, 0x58, 0x59, 0x5a, 0x78, 0x79, 0x8c, 0x8e, 0x90, 0x91,
+                                         0x92, 0x93, 0x96, 0x99, 0x9a, 0x9f, 0xa6, 0xa9, 0xab, 0xad, 0xb6, 0xb8, 0xbb,
+                                         0xbe, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xf2, 0xf3, 0xf5, 0xf6, 0xf7};
+    static const unsigned char map3[] = {0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+                                         0x0f, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1d, 0x20, 0x21, 0x22, 0x38, 0x39,
+                                         0x40, 0x41, 0x42, 0x44, 0x46, 0x4a, 0x4b, 0x4c, 0xdf, 0xf0};
+    // legacy: LZCNT, TZCNT, MOVBE, AESENC, PCLMULQDQ, XSAVE, XRSTOR, XSAVEOPT, MASKMOVDQU
+    static const unsigned char legacy[][5] = {{0xf3, 0x0f, 0xbd}, {0xf3, 0x0f, 0xbc}, {0x0f, 0x38, 0xf0}, {0x0f, 0x38, 0xf1},
+                                              {0x66, 0x0f, 0x38, 0xdc}, {0x66, 0x0f, 0x3a, 0x44}, {0x0f, 0xae, 0x20 | 0x80},
+                                              {0x0f, 0xae, 0x28 | 0x80}, {0x0f, 0xae, 0x30 | 0x80}, {0x66, 0x0f, 0xf7}};
+    text = malloc(VEX_TEXT);
+    text_addr = VEX_TEXT_ADDR;
+    size_t at = 0;
+    vex_nstarts = 0;
+    while (at + 32 < VEX_TEXT) {
+        unsigned char p[24];
+        size_t n = 0;
+        if (rn(8) == 0) {
+            unsigned k = rn(sizeof legacy / sizeof legacy[0]);
+            for (unsigned i = 0; i < 5 && legacy[k][i]; ++i) p[n++] = legacy[k][i];
+            if (legacy[k][1] == 0xae) { // XSAVE and the like: the ModRM is in the template, memory through rbx
+                p[n - 1] = (unsigned char)((p[n - 1] & 0x38) | 0x80 | 3);
+                for (int i = 0; i < 4; ++i) p[n++] = (unsigned char)(rn(2) ? 0 : rnd());
+            }
+        } else {
+            unsigned map = 1 + rn(3), op = map == 1 ? map1[rn(sizeof map1)] : map == 2 ? map2[rn(sizeof map2)] : map3[rn(sizeof map3)];
+            unsigned pp = map == 1 ? rn(4) : rn(8) == 0 ? rn(4) : 1;
+            if (map == 2 && op >= 0xf2) pp = rn(4);
+            if (map == 3 && op == 0xf0) pp = 3;
+            unsigned w = rn(2), l = rn(2), v = rn(4) ? 0 : rn(16); // vvvv unused (1111b) most of the time
+            if (map == 2 && op >= 0xf2) l = 0;                    // BMI: L1 is #UD
+            p[n++] = 0xc4;
+            p[n++] = (unsigned char)(rnd() & 0xe0) | (unsigned char)map;
+            p[n++] = (unsigned char)(w << 7 | (~v & 15) << 3 | l << 2 | pp);
+            p[n++] = (unsigned char)op;
+            // Register forms half the time; memory forms mostly through one base register and a
+            // small displacement (the registers point into the window), so that blocks run on.
+            unsigned m = rn(4);
+            if (m < 2) p[n++] = (unsigned char)(0xc0 | rn(64));
+            else if (m == 2) p[n++] = (unsigned char)(0x40 | rn(8) << 3 | (rn(8) | 1)), p[n++] = (unsigned char)rn(128);
+        }
+        while (n < sizeof p) p[n++] = (unsigned char)rnd();
+        X86Decoded d;
+        if (x86_decode(p, 15, &d) != 0) continue;
+        if (rn(64) && !vex_lifts(p, options)) continue; // a few #UD, not one in every block
+        memcpy(text + at, p, d.len);
+        vex_starts[vex_nstarts++] = text_addr + at;
+        at += d.len;
+    }
+    text_size = at;
+}
+
 static int run_x86_cases(unsigned count, const char *path) {
-    if (load_text(path)) {
+    int vex = path == NULL;
+    if (!vex && load_text(path)) {
         fprintf(stderr, "cannot read the code of %s\n", path);
         return 1;
     }
@@ -1531,12 +1632,13 @@ static int run_x86_cases(unsigned count, const char *path) {
     static GuestCpuModel model, host;
     static GuestIsaPolicy policy;
     static X86CpuEnv env;
-    if (guest_cpu_model_init(&model, GUEST_X86_64, GUEST_CPU_X86_64_V2, NULL, NULL)) return 1;
+    if (guest_cpu_model_init(&model, GUEST_X86_64, vex ? GUEST_CPU_X86_64_V3_CRYPTO : GUEST_CPU_X86_64_V2, NULL, NULL)) return 1;
     host = model;
     guest_isa_policy_init(&policy, &model, &host, &x86_isa_translator);
     env.cpu = &model;
     X86LiftSource src = {NULL, fetch};
     X86LiftOptions options = {.policy = &policy, .inline_float = 1}; // as vmia-aot-build lifts
+    if (vex) vex_text(&options);
     IrBlock blocks[MAX_BLOCKS];
     const IrBlock *list[MAX_BLOCKS];
     for (unsigned i = 0; i < MAX_BLOCKS; ++i) ir_block_init(&blocks[i], &x86_ir_guest), list[i] = &blocks[i];
@@ -1548,7 +1650,7 @@ static int run_x86_cases(unsigned count, const char *path) {
         // The blocks from one place on, as its branches go.
         uint64_t todo[4 * MAX_BLOCKS];
         unsigned ntodo = 0, n = 0;
-        todo[ntodo++] = code_place();
+        todo[ntodo++] = vex ? vex_starts[rn(vex_nstarts)] : code_place();
         options.superblock = rn(2); // half the cases in superblocks, as the interpreting engines lift
         while (ntodo && n < (unsigned)(1 + rn(MAX_BLOCKS))) {
             uint64_t pc = todo[--ntodo];
@@ -1570,6 +1672,14 @@ static int run_x86_cases(unsigned count, const char *path) {
         s.gpr[4] = 0x1000 + rn(WINDOW - 0x2000); // rsp
         x86_cpu_state_set_rflags(&s, rnd() & 0x8d5);
         for (int i = 0; i < 16 * 16; ++i) s.fx[X86_FX_XMM + i] = (unsigned char)rnd();
+        if (vex) {
+            for (int i = 0; i < 16 * 16; ++i) s.ymmh[i / 16][i % 16] = (unsigned char)rnd();
+            uint32_t mx = 0x1f80 | (uint32_t)rn(4) << 13 | (rn(2) ? 0x8040u : 0);
+            memcpy(s.fx + X86_FX_MXCSR, &mx, 4);
+            for (int r = 0; r < 16; ++r)
+                if (r != 4 && rn(4)) s.gpr[r] = 0x100 + rn(WINDOW - 0x1200); // bases of the memory forms
+            s.gpr[0] = rn(8), s.gpr[2] = 0; // XSAVE's RFBM
+        }
         if (rn(2)) { // some x87 registers in use
             unsigned char *st = s.fx + X86_FX_ST;
             for (int i = 0; i < 8 * 16; ++i) st[i] = (unsigned char)rnd();
@@ -1589,9 +1699,9 @@ static int run_x86_cases(unsigned count, const char *path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4 || (strcmp(argv[1], "ir") && strcmp(argv[1], "cfg") && strcmp(argv[1], "x86")) ||
+    if (argc < 4 || (strcmp(argv[1], "ir") && strcmp(argv[1], "cfg") && strcmp(argv[1], "x86") && strcmp(argv[1], "vex")) ||
         (!strcmp(argv[1], "x86") && argc < 5)) {
-        fprintf(stderr, "usage: ir_wasm_diff ir|cfg SEED COUNT | x86 SEED COUNT FILE\n");
+        fprintf(stderr, "usage: ir_wasm_diff ir|cfg|vex SEED COUNT | x86 SEED COUNT FILE\n");
         return 2;
     }
     rng = strtoull(argv[2], NULL, 0) * 0x9e3779b97f4a7c15u + 1;
@@ -1606,6 +1716,7 @@ int main(int argc, char **argv) {
     paged_b = paged_window(window_b);
     int failed = !strcmp(argv[1], "ir") ? run_ir_cases(count)
                : !strcmp(argv[1], "cfg") ? run_cfg_cases(count)
+               : !strcmp(argv[1], "vex") ? run_x86_cases(count, NULL)
                                          : run_x86_cases(count, argv[4]);
     printf("ir_wasm_diff %s seed %s: %u cases, %u blocks run (%u cases ran more than one), %u operations; "
            "exits: %u jump, %u system call, %u trap, %u fault; %u modules refused\n",

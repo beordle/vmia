@@ -76,8 +76,17 @@ static unsigned shuffle_byte(unsigned op, unsigned imm, int memory, unsigned i) 
 // access (including alignment/fault checks) and staged its value in xtmp.
 static int simd_call(uint16_t id, uint64_t desc, uint64_t src, uint64_t imm, IrSimdCall *out) {
     if (id != X86_HELPER_SSE || (desc & X86_SSE_MMX)) return 0;
-    if (src != X86_SLOT_XTMP && (src < X86_SLOT_XMM(0) || src >= X86_SLOT_XMM(16) ||
-                                 (src - X86_SLOT_XMM(0)) % 16)) return 0;
+    // The source and the destination are 16-byte slots: XMM registers, the upper halves of the YMM
+    // registers, or the scratch's first ones (where a VEX form stages its operands: lift_avx.c).
+    unsigned dst = (unsigned)(desc >> X86_SSE_DST_SHIFT) & X86_SSE_DST_MASK;
+    if (dst >= X86_SSE_REG_SCRATCH + 4 || (dst >= 16 && dst < X86_SSE_REG_YMMH)) return 0;
+    if (src < X86_SLOT_XMM(0) || src >= X86_SLOT_XMM(X86_SSE_REG_SCRATCH + 4) || (src - X86_SLOT_XMM(0)) % 16 ||
+        (src >= X86_SLOT_XMM(16) && src < X86_SLOT_XMM(X86_SSE_REG_YMMH)))
+        return 0;
+    // VEX's comparison predicates 8..31 are not the inline comparison's
+    if ((desc & X86_SSE_VEX) && (imm & 0xff) > 7 && (unsigned)(desc & 0xffff) >= X86_SSE_CMPPS &&
+        (unsigned)(desc & 0xffff) <= X86_SSE_CMPSD)
+        return 0;
     static const struct {
         IrSimdOp op;
         uint8_t scalar, lane64;
@@ -112,13 +121,21 @@ static int simd_call(uint16_t id, uint64_t desc, uint64_t src, uint64_t imm, IrS
         [X86_SSE_PSHUFB] = {.op = IR_SIMD_SWIZZLE},
         [X86_SSE_BLENDVPS] = {.op = IR_SIMD_BLEND}, [X86_SSE_BLENDVPD] = {.op = IR_SIMD_BLEND},
         [X86_SSE_PBLENDVB] = {.op = IR_SIMD_BLEND},
+        [X86_SSE_FMA] = {.op = IR_SIMD_FMA},
+        [X86_SSE_AESENC] = {.op = IR_SIMD_AES}, [X86_SSE_AESENCLAST] = {.op = IR_SIMD_AES},
+        [X86_SSE_AESDEC] = {.op = IR_SIMD_AES}, [X86_SSE_AESDECLAST] = {.op = IR_SIMD_AES},
+        [X86_SSE_AESIMC] = {.op = IR_SIMD_AES},
+        [X86_SSE_PCLMULQDQ] = {.op = IR_SIMD_CLMUL},
+        [X86_SSE_CRC32] = {.op = IR_SIMD_CRC32},
     };
     unsigned op = (unsigned)(desc & 0xffff);
     if (op >= X86_SSE_OP_COUNT || ops[op].op == IR_SIMD_NONE) return 0;
+    if (op == X86_SSE_FMA && !(desc & X86_SSE_VEX)) return 0;
+    if (op == X86_SSE_CRC32 && imm != 1 && imm != 2 && imm != 4 && imm != 8) return 0;
     // Arithmetic requires masked exceptions, nearest rounding and sticky PE.
     // Comparisons of ordinary operands need no particular rounding mode.
     *out = (IrSimdCall){
-        .op = ops[op].op, .dst = X86_SLOT_XMM((desc >> X86_SSE_DST_SHIFT) & 15), .src = (uint32_t)src,
+        .op = ops[op].op, .dst = X86_SLOT_XMM(dst), .src = (uint32_t)src,
         .control = X86_SLOT_MXCSR, .mask = 0x7fa0, .expected = 0x1fa0,
         .scalar = ops[op].scalar, .lane64 = ops[op].lane64,
         .int64 = ops[op].scalar && (desc & X86_SSE_W),
@@ -127,8 +144,22 @@ static int simd_call(uint16_t id, uint64_t desc, uint64_t src, uint64_t imm, IrS
         .products = (imm >> 4) & 15, .outputs = imm & 15,
         .predicate = imm & 7, .less = 1, .equal = 0x40,
     };
+    if (out->op == IR_SIMD_FMA) {
+        out->scalar = (imm & X86_FMA_SCALAR) != 0;
+        out->lane64 = (imm & X86_FMA_DOUBLE) != 0;
+        out->mask_reg = X86_SLOT_VEX_THIRD + (desc & X86_SSE_HIGH ? 16u : 0u);
+        out->fma_order = (uint8_t)(imm & X86_FMA_ORDER);
+        out->fma_kind = (uint8_t)((imm & X86_FMA_KIND) >> 2);
+        if (out->fma_order > 2u || out->fma_kind > 5u) return 0;
+    } else if (out->op == IR_SIMD_AES) {
+        out->aes_kind = (uint8_t)(op - X86_SSE_AESENC);
+    } else if (out->op == IR_SIMD_CLMUL) {
+        out->clmul_imm = (uint8_t)(imm & 0xffu);
+    } else if (out->op == IR_SIMD_CRC32) {
+        out->blend_shift = imm == 1 ? 0 : imm == 2 ? 1 : imm == 4 ? 2 : 3;
+    }
     if (out->op == IR_SIMD_BLEND) {
-        out->mask_reg = X86_SLOT_XMM(0);
+        out->mask_reg = desc & X86_SSE_VEX ? X86_SLOT_VEX_THIRD + (desc & X86_SSE_HIGH ? 16u : 0u) : X86_SLOT_XMM(0);
         out->blend_shift = op == X86_SSE_PBLENDVB ? 0 : op == X86_SSE_BLENDVPS ? 2 : 3;
     }
     // PSHUFB ignores bits 4..6. Bit 7 makes the swizzle index out of range.
@@ -155,8 +186,16 @@ const IrGuest x86_ir_guest = {
     .helpers = x86_ir_helpers,
     .helper_count = X86_HELPER_COUNT,
     .simd_call = simd_call,
+    .pinned_offsets = {X86_SLOT_GPR(X86_RAX), X86_SLOT_GPR(X86_RCX), X86_SLOT_GPR(X86_RSP), X86_SLOT_GPR(X86_RDI)},
+    .pinned_count = 4,
+    .vpinned_offsets = {X86_SLOT_XMM(0),  X86_SLOT_XMM(1),  X86_SLOT_XMM(2),  X86_SLOT_XMM(3),
+                        X86_SLOT_YMMH(0), X86_SLOT_YMMH(1), X86_SLOT_YMMH(2), X86_SLOT_YMMH(3)},
+    .vpinned_count = 8,
 };
 _Static_assert(offsetof(X86CpuState, scratch) == offsetof(X86CpuState, xtmp) + 16, "the scratch is one span");
+_Static_assert(X86_SLOT_XMM(X86_SSE_REG_YMMH) == X86_SLOT_YMMH(0) && X86_SLOT_XMM(X86_SSE_REG_XTMP) == X86_SLOT_XTMP &&
+                   X86_SLOT_XMM(X86_SSE_REG_SCRATCH) == X86_SLOT_SCRATCH,
+               "the 16-byte slots the SSE helper counts as registers");
 _Static_assert(X86_SLOT_OF + sizeof(uint32_t) == X86_SLOT_CF + 6u * sizeof(uint32_t),
                "x86 arithmetic flag slots are one contiguous span");
 
@@ -172,17 +211,25 @@ void x86_cpu_state_init(X86CpuState *s, const X86CpuEnv *env) {
 
 void x86_cpu_state_set_env(X86CpuState *s, const X86CpuEnv *env) { s->env = env; }
 
-int x86_cpu_state_restore(X86CpuState *s, GuestContext *ctx, unsigned char xsave[576], const X86CpuEnv *env,
-                          const GuestAbi *abi, const unsigned char *encoded, size_t encoded_size,
-                          uint64_t fs_base, uint64_t gs_base) {
-    enum { USER_CS_ = 0x33, USER_SS_ = 0x2b, XSAVE_X87_SSE_ = 3, ENOTSUP_ = 95, XSTATE_HDR_OFF = 4 + 18 * 8 };
+uint64_t x86_cpu_xsave_features(const GuestCpuModel *cpu, size_t size) {
+    uint64_t features = 3; // x87, SSE
+    if (cpu && cpu->machine == GUEST_X86_64 && (cpu->words[GUEST_CPU_X86_XCR0] & 4) && size >= X86_CPU_XSAVE_BYTES)
+        features |= 4;
+    return features;
+}
+
+int x86_cpu_state_restore(X86CpuState *s, GuestContext *ctx, unsigned char *xsave, size_t xsave_size,
+                          const X86CpuEnv *env, const GuestAbi *abi, const unsigned char *encoded,
+                          size_t encoded_size, uint64_t fs_base, uint64_t gs_base) {
+    enum { USER_CS_ = 0x33, USER_SS_ = 0x2b, ENOTSUP_ = 95, XSTATE_HDR_OFF = 4 + 18 * 8 };
     x86_cpu_state_init(s, env);
-    memset(xsave, 0, 576);
-    *ctx = (GuestContext){.xsave = xsave, .xsave_size = 576, .xsave_features = XSAVE_X87_SSE_,
+    memset(xsave, 0, xsave_size);
+    *ctx = (GuestContext){.xsave = xsave, .xsave_size = xsave_size,
+                          .xsave_features = x86_cpu_xsave_features(env ? env->cpu : NULL, xsave_size),
                           .cs = USER_CS_, .ss = USER_SS_};
     int err = abi->context_decode(ctx, encoded, encoded_size);
     if (err == -ENOTSUP_ && encoded_size >= XSTATE_HDR_OFF + 8 + 512) {
-        // Host-side AVX bits in XSTATE_BV on an x86-64-v2 guest snapshot: trim to legacy x87/SSE.
+        // Host-side components in XSTATE_BV that the guest's model lacks: keep x87 and SSE alone.
         unsigned char *trimmed = malloc(encoded_size);
         if (trimmed) {
             memcpy(trimmed, encoded, encoded_size);
@@ -220,7 +267,13 @@ void x86_cpu_state_set_rflags(X86CpuState *s, uint64_t rflags) {
     X(0, rax) X(1, rcx) X(2, rdx) X(3, rbx) X(4, rsp) X(5, rbp) X(6, rsi) X(7, rdi) X(8, r8) X(9, r9) \
     X(10, r10) X(11, r11) X(12, r12) X(13, r13) X(14, r14) X(15, r15)
 
-enum { XSAVE_HEADER = 512, XSAVE_LEGACY_COMPONENTS = 3 }; // x87 and SSE: XSTATE_BV bits 0 and 1
+// x87 and SSE: XSTATE_BV bits 0 and 1; AVX (bit 2): the upper halves of the YMM registers at 576
+// in the standard layout.
+enum { XSAVE_HEADER = 512, XSAVE_LEGACY_COMPONENTS = 3, XSAVE_AVX = 4, XSAVE_AVX_OFFSET = 576 };
+
+static int has_avx_area(const GuestContext *ctx) {
+    return ctx->xsave_size >= XSAVE_AVX_OFFSET + 256 && (ctx->xsave_features & XSAVE_AVX);
+}
 
 void x86_cpu_state_save(const X86CpuState *s, GuestContext *ctx) {
 #define SAVE_GPR(n, name) ctx->name = s->gpr[n];
@@ -234,6 +287,13 @@ void x86_cpu_state_save(const X86CpuState *s, GuestContext *ctx) {
             uint64_t bv;
             memcpy(&bv, ctx->xsave + XSAVE_HEADER, sizeof bv);
             bv |= XSAVE_LEGACY_COMPONENTS;
+            if (has_avx_area(ctx)) {
+                // XSAVE's XINUSE: the component is in its initial state when every upper half is zero
+                static const unsigned char zero[sizeof s->ymmh] = {0};
+                memcpy(ctx->xsave + XSAVE_AVX_OFFSET, s->ymmh, sizeof s->ymmh);
+                if (memcmp(s->ymmh, zero, sizeof zero)) bv |= XSAVE_AVX;
+                else bv &= ~(uint64_t)XSAVE_AVX;
+            }
             memcpy(ctx->xsave + XSAVE_HEADER, &bv, sizeof bv);
         }
     }
@@ -252,6 +312,8 @@ void x86_cpu_state_load(X86CpuState *s, const GuestContext *ctx) {
             memcpy(&bv, ctx->xsave + XSAVE_HEADER, sizeof bv);
             if (!(bv & 1)) x86_x87_init(s->fx);
             if (!(bv & 2)) memset(s->fx + X86_FX_XMM, 0, 256);
+            if (has_avx_area(ctx) && (bv & XSAVE_AVX)) memcpy(s->ymmh, ctx->xsave + XSAVE_AVX_OFFSET, sizeof s->ymmh);
+            else memset(s->ymmh, 0, sizeof s->ymmh);
         }
         x86_x87_normalize(s->fx);
     }

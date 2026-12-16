@@ -398,12 +398,9 @@ static int watch_write_through(void *context, uint64_t address, const void *byte
 
 static void drop_code_locked(void *context, uint64_t start, uint64_t size);
 
-static int64_t watch_now(void) { return kernel_clock_monotonic_ns(); }
-
 static const ShadowWatchOps watch_ops = {
     .protect = watch_protect,
     .drop_code = drop_code_locked,
-    .now_ns = watch_now,
     .check = 1, // X86TranslateRequest.check_source
 };
 
@@ -612,6 +609,10 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
     const char *unused;
     if (!why) why = &unused;
     X86ShadowHost with = *host;
+    if (!with.monotonic_ns) {
+        *why = "the host gives the engine no monotonic clock (X86ShadowHost.monotonic_ns)";
+        return NULL;
+    }
     if (!with.insn.read_tsc) with.insn.read_tsc = guest_clock_counter;
     if (!x86_insn_policy_supported(&with.policy, &with.insn)) {
         *why = "the instruction policy emulates RDRAND or RDSEED and the host gives no random bytes";
@@ -688,6 +689,7 @@ X86ShadowSpace *x86_shadow_init_why(const X86ShadowHost *host, const char **why)
     }
     if (engine->host.shared) share_start(engine);
     engine->watch_ops = watch_ops;
+    engine->watch_ops.now_ns = engine->host.monotonic_ns; // the watch's pace: the host's clock
     if (engine->host.write_guest) engine->watch_ops.write_through = watch_write_through;
     shadow_watch_init(&engine->watch, &engine->watch_ops, engine, engine->host.memory, X86_PAGE_SIZE);
     // --debug shadow-unchecked: no page is checked (engine/shadow/watch.h), whatever the guest does.
@@ -2766,7 +2768,9 @@ static uintptr_t continue_unlocked(X86ShadowSpace *engine, X86ThreadState *state
     if (!__atomic_load_n(&engine->recycling, __ATOMIC_RELAXED)) {
         for (unsigned way = 0; way < X86_TABLE_WAYS && !pc; ++way) {
             uintptr_t entry = __atomic_load_n(&engine->table_entries[x86_table_slot(rip, way)], __ATOMIC_ACQUIRE);
-            const uint64_t *header = (const uint64_t *)(engine->table + entry);
+            // An entry is the header's distance from the table modulo 2^64 (table_entry): a block
+            // below the table (a shared translation) wraps, so the sum is an integer's, not a pointer's.
+            const uint64_t *header = (const uint64_t *)((uintptr_t)engine->table + entry);
             if (entry && __atomic_load_n(header, __ATOMIC_ACQUIRE) == key) pc = (uintptr_t)header + X86_BLOCK_HEADER_BYTES;
         }
         if (!pc) {

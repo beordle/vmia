@@ -1274,10 +1274,11 @@ static int wasm_a64_finish_member_cb(void *host, unsigned index, uint32_t pid, i
         kernel_sched_add(&worker.sched, &t->sched, &t->task);
     }
     kernel_snapshot_threads_release(&ctx->threads);
-    if (!is_leader) {
-        kernel_process_set_add(&worker.inprocess.set, &proc->process);
-        (void)kernel_ptable_set_host(worker.instance.instance.processes, proc->process.pid, HOST_PROCESS, 0);
-    }
+    // The restored process table knows no host of any process (snapshot_process_table.c,
+    // take_record): each says it runs here, the leader too, or no signal of a process group (the
+    // terminal's SIGINT, SIGWINCH; kill(0, ...)) reaches it (process_table.c, signal_group).
+    if (!is_leader) kernel_process_set_add(&worker.inprocess.set, &proc->process);
+    (void)kernel_ptable_set_host(worker.instance.instance.processes, proc->process.pid, HOST_PROCESS, 0);
     h->restored_count = index + 1;
     return 0;
 }
@@ -1313,9 +1314,10 @@ static int restore_wasm_snapshot(WasmA64Process *self, const RunSpec *spec) {
     if (!err) {
         for (unsigned i = 0; i < h->restored_count && !worker.stdio.console; ++i) {
             if (!kernel_pty_attach_console(&worker.instance.instance, &h->procs[i]->files, &worker.stdio.console) &&
-                worker.stdio.console && spec->tty && (spec->tty_cols || spec->tty_rows)) {
-                (void)wasm_stdio_resize(&worker.stdio, spec->tty_cols ? spec->tty_cols : 80,
-                                        spec->tty_rows ? spec->tty_rows : 24);
+                worker.stdio.console) {
+                // The page's terminal starts empty: its size, and SIGWINCH, so that the shell draws its
+                // prompt again (kernel_pty_console_attached).
+                (void)wasm_stdio_attached(&worker.stdio, spec->tty ? spec->tty_cols : 0, spec->tty ? spec->tty_rows : 0);
             }
         }
     }

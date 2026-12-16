@@ -30,6 +30,7 @@
 #include "core/task/sys_task.h"
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -354,7 +355,7 @@ static int32_t darwin_mount_fsid0(const KernelMount *mount, const char *mounted_
 
 // Some generated resources have an owning filesystem but no printable path.
 static const KernelMount *darwin_file_mount(const KernelFiles *files, const GuestFdResource *file) {
-    const KernelFsContext *fs = files->fs;
+    const KernelFsContext *fs = files ? files->fs : NULL; // a process without descriptors has no mounts
     for (unsigned i = 0; fs && i < fs->mount_count; ++i) {
         const KernelMount *mount = &fs->mounts[i];
         if (mount->detached || (mount->bind_origin ? mount->mountinfo_id : 0) != file->bind_mount_id) continue;
@@ -4252,6 +4253,7 @@ static void darwin_rebuild_active_channel_ports(DarwinAbiState *state, int32_t p
             state->active_channel_ports = next;
             state->active_channel_cap = next_cap;
         }
+        assert(state->active_channel_ports); // count < capacity: it was allocated
         state->active_channel_ports[state->active_channel_count++] = (uint32_t)i;
     }
 }
@@ -4780,6 +4782,7 @@ typedef struct {
 
 static int darwin_mach_prepare_prefix(KernelTask *task, const DarwinPort *port, DarwinMachQueuedMessage *queued,
                                       KernelChannelMessage *messages) {
+    assert((queued && messages) || !port->messages); // the caller made room for the port's message_count
     for (const DarwinMachPacket *packet = port->messages; packet; packet = packet->next, ++queued, ++messages) {
         queued->envelope = (DarwinMachEnvelope){.header = packet->header};
         queued->envelope.header.remote_port = queued->envelope.header.local_port = 0;
@@ -5001,7 +5004,7 @@ static int darwin_mach_send_wait(KernelTask *task, const DarwinHost *darwin,
     KernelWaiter waiter = {.blocker = &blocker, .interest_mask = GUEST_EVENT_OUT};
     KernelWakePoint *space = &instance->events->channel_space;
     KernelWakeWatch watch;
-    kernel_wake_watch(instance->wake, &watch, space);
+    kernel_wake_watch_call(instance->wake, &watch, space);
     kernel_wq_add(&watch.queue, &waiter);
     for (;;) {
         kernel_blocker_reset(&blocker);
@@ -7300,7 +7303,7 @@ static int darwin_map_named(KernelTask *task, const DarwinHost *darwin,
     uint64_t size = (request->size + mask) & ~mask;
     Instance *instance = task->process->instance;
     KernelObjectKey key;
-    if (!instance || !instance->fetch_handle || !darwin->map_shared_object ||
+    if (!instance || !instance->fetch_handle || !darwin || !darwin->map_shared_object ||
         kernel_object_key(instance->objects, port->object, &key) || key.kind != KERNEL_OBJECT_DARWIN_MEMORY)
         return DARWIN_KERN_INVALID_RIGHT;
     uint64_t backing_size = key.key[1] & ~(uint64_t)1;
@@ -12906,6 +12909,7 @@ int kernel_darwin_spawn_apply(KernelTask *task, const DarwinSpawnRequest *reques
             error = kernel_files_inherit(current, &files, staged, !change_dir);
             uint64_t replaced[GUEST_FD_BITMAP_WORDS] = {0};
             if (!error) error = darwin_spawn_files(&files, request, replaced);
+            if (!error && !current) error = -LINUX_EBADF; // no table to commit the actions to
             if (error) guest_fd_table_close_all(staged);
             else {
                 guest_fd_table_commit_copy(current->table, staged, replaced);

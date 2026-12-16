@@ -73,7 +73,7 @@
 | `runtime/third_party/mbedtls/library/pk_internal.h` | PEM 头字符串常量 | 上游代码，不是密钥 |
 | `tests/core/test_egress.c`、`tests/net/run.sh` | `http://user:secret@127.0.0.1:3128` 等 | 测试用的假凭据，只连本机 |
 | `runtime/core/net/egress.{c,h}`、`runtime/refactor/10-network.md` | `http://[USER[:PASSWORD]@]HOST:PORT` | 语法说明 |
-| `.github/workflows/release.yml` | `${{ secrets.WISP_R2_ACCESS_KEY_ID }}` 等 | 只有密钥名，没有值；文件已被导出排除 |
+| `.github/workflows/release.yml` | `${{ secrets.R2_ACCESS_KEY_ID }}` 等 | 只有密钥名，没有值；文件已被导出排除 |
 | `runtime/embed/web/cloudflare/**/wrangler.jsonc` | Worker 名、R2 桶名 `vmia-web`/`vmia-downloads`、域名 `wisp.me` | 无账号 ID、无令牌；见 3.4 |
 | `runtime/host/darwin/sandbox.plist`、`hv.plist`、`Info.plist` | entitlement 列表 | 不是签名身份；签名在构建时用 ad-hoc（`codesign --sign -`） |
 | `runtime/refactor/15-credentials.md` | 文件名含 credentials | Linux uid/gid 凭据模型的设计文档 |
@@ -127,7 +127,7 @@
 ### 3.4 部署相关
 
 `runtime/embed/web/cloudflare/`、`runtime/embed/wisp/cloudflare/`、`RELEASE_SUPPORT.md` 的 “Optional wisp.me
-downloads” 写明了项目自己的域名 `wisp.me`、R2 桶名和部署步骤，没有账号 ID 和令牌（`WISP_R2_ACCOUNT_ID` 是 Actions
+downloads” 写明了项目自己的域名 `wisp.me`、R2 桶名和部署步骤，没有账号 ID 和令牌（`R2_ACCOUNT_ID` 是 Actions
 变量名）。若 `wisp.me` 是项目公开域名则**保留**；若不打算公开这套下载站，把
 `runtime/embed/web/cloudflare/downloads/` 和 RELEASE_SUPPORT.md 对应一节**移出**。需要维护者决定。
 
@@ -280,7 +280,7 @@ downloads” 写明了项目自己的域名 `wisp.me`、R2 桶名和部署步骤
 | `runtime/refactor/19-layout.md` 第 7 节起 | 一次重构的执行日志（“基于 `fc2b6fe`（`origin/claude/…`）”） | 保留结论，删执行日志或分支名 |
 | `runtime/refactor/43-lazy-snapshot-cos.md` | 引用不存在的 `handoff/` 目录 | 修链接 |
 | `SKILL.md` | 代理技能卡 | 见 5.3 |
-| `docs/launch/`、`runtime/tools/release/` | 本审计与导出工具 | 不进公开树（已排除） |
+| `runtime/refactor/launch/`、`runtime/tools/release/` | 本审计与导出工具 | 不进公开树（已排除） |
 
 没有发现 `notes.txt`、`scratch*`、`*.orig`、`*.rej`、`*.bak` 一类文件。
 

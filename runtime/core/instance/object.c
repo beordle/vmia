@@ -4,6 +4,7 @@
 #include "core/linux_errno.h"
 #include "core/instance/record_mm.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -585,6 +586,7 @@ static int grow_mappings(KernelObjects *view) {
     view->mappings = grown;
     view->mapping_capacity = capacity;
     for (size_t i = 0; i < capacity; ++i) grown[i].head = 0;
+    assert(view->mapping_count <= capacity); // it grows before it is full
     for (size_t i = 0; i < view->mapping_count; ++i) link_mapping(view, i);
     return 1;
 }

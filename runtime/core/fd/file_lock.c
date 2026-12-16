@@ -6,6 +6,7 @@
 #include "core/instance/instance.h"
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 
@@ -131,6 +132,7 @@ int kernel_lock_set_try(KernelLockRecord *records, size_t *count, size_t capacit
     }
     if (mode == KERNEL_LOCK_TEST) return 0;
     int applied = apply(records, count, capacity, &wanted, type == LINUX_F_UNLCK);
+    assert(applied != -LINUX_EAGAIN); // -EAGAIN says *conflict was written; apply fails with ENOLCK
     if (applied < 0) return applied;
     *changed |= applied;
     return 0;
@@ -424,7 +426,7 @@ int kernel_instance_file_lock(Instance *instance, const KernelLockRecord *reques
         }
         if (!waiting) {
             kernel_blocker_init(&blocker);
-            kernel_wake_watch(instance->wake, &watch, &locks->changed);
+            kernel_wake_watch_call(instance->wake, &watch, &locks->changed);
             kernel_wq_add(&watch.queue, &waiter);
             waiting = 1;
             continue;

@@ -147,7 +147,7 @@ Windows 加载器按进程维护 `WindowsImage.mapped`。首次映射分配 8 �
 
 | 节 | 编号 | 必需 | 内容 | 大小 |
 | --- | --- | --- | --- | --- |
-| HEADER | 2 | 是 | guest 架构、guest 页大小、CPU 模型（`GuestCpuModel`：格式、架构、基线、u32 特性字个数和特性字，第 2 版起加 u32 厂商，更早的读作 Intel）、指令集是否强制执行（`X86IsaPolicy.enforced`）。读者遇到本构建没有的非零特性字时拒绝 | 约 100 字节 |
+| HEADER | 3 | 是 | guest 架构、guest 页大小、CPU 模型（`GuestCpuModel`：格式、架构、基线、u32 特性字个数和特性字，第 2 版起加 u32 厂商，更早的读作 Intel；第 3 版起再加 u32 签名，即 CPUID leaf 1 的 EAX，更早的读作 0：没有记，给宿主的）、指令集是否强制执行（`X86IsaPolicy.enforced`）。读者遇到本构建没有的非零特性字时拒绝 | 约 100 字节 |
 | CLOCK | 2 | 是 | 拍摄时 guest 的单调时间和实时时间 | 16 字节 |
 | PROCESS | 3 | 是 | pid、vDSO 的 sigreturn 地址、信号处置表、进程级待决信号（siginfo 逐字段写）、umask、cwd、brk 的起点和当前值、comm、exe、cmdline、fd 软上限、worker 维护的 vDSO 页的基址和版本（没有则为 0）、新映射的默认权限（`GuestMemory.default_flags`：`mlockall(MCL_FUTURE)` 后的 `GUEST_LOCKED`）；后两项是追加的，没有则读作 0 | 几 KB（处置表 64 项、cmdline） |
 | PROCESS_TABLE | 4 | 是 | 实例的进程表，逐记录写（见"进程表和身份"，格式在 `core/snapshot/snapshot_process_table.h`，就是今天的第 1 版） | 几百字节 |
@@ -386,6 +386,68 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 
 凡是 guest 能看到的时间都走 `kernel_clock_monotonic_ns`：`clock_gettime`、vDSO 的数据页（`core/task/vdso.c` 把偏移计入 vvar 的单调时间基准；x86-64 的页由时钟维护者按 guest 时钟刷新，见下）、模拟的 RDTSC（`linux/shadow.c` 的 `read_tsc`）、`/proc/uptime`、timerfd、futex 和带 `TIMER_ABSTIME` 的 `clock_nanosleep`。只有在调用以宿主时钟为准的宿主接口时才用 `kernel_clock_to_host` 换算（Linux worker 的 futex 和绝对睡眠）。
 
+### 一个实例一个时钟
+
+偏移是每个宿主进程的全局量（`core/task/clock.c`），fork 随内存复制。可是并非实例的每个进程都由
+已有正确偏移的进程 fork 而来：`vmia exec` 的进程和 Linux 上 vfork 加 execve（`posix_spawn`）的
+新程序由 zygote 的 worker 运行（`host/linux/zygote.h`），zygote 在恢复设偏移之前就 fork 好了；
+Darwin 的 exec worker 由监管进程新启动；Windows 的 `vmia exec` 进程也是新启动的。原来它们的偏移
+是 0，读的是宿主的单调时钟：同一个实例里两个进程的 `CLOCK_MONOTONIC` 差着"快照的 guest 时间
+减恢复时宿主的单调时间"，跨主机恢复后可以是几天，方向也可以是往回（`tests/linux/snapshot.c`
+的 `peer-clock` 在修之前测到快照后 1 秒恢复时 exec 的进程和 `posix_spawn` 的子进程都超前约 1 秒）。
+共享内存里由一个进程写、另一个进程比较的时间（lease 的期限、loopback 的 TIME_WAIT、DNS 应答
+缓存、`/proc/PID/stat` 的启动时间、电源和 coalition 的时间）也就跟着错。
+
+现在实例的偏移也在它的共享内存里（`KernelInstanceShared.clock`，`KernelClockShare`）：恢复
+（`restore_clock` → `kernel_clock_restore`）设本进程的偏移并发布；自己加入实例的进程
+（`kernel_local_instance_init` 不格式化时）和 fork 出来的进程（`kernel_local_instance_forked`，
+zygote 的 worker 就是）取已发布的值（`kernel_clock_join`）。会话快照的成员各自恢复自己快照里的
+guest 时间，彼此差几毫秒：第一个发布的设定偏移，后来的取两者中较大的（谁的时钟都不往回走），
+恢复屏障（`posix_snapshot_restore_member_barrier`）之后每个成员再取一次，于是全都相同。在一个
+进程里恢复整个会话的宿主（WebAssembly、ESP32）只有一个偏移，取到的就是最大的那个。Darwin 的
+调试开关 `boot-clock` 在已恢复的实例里不再改写偏移。测试：`tests/core/test_instance.c` 的
+`check_clock`，check L 的 `shadow-snapshot-peer-clock`（和它在原生上的 `peer-clock-host`）。
+Windows 的会话恢复没有走 posix 的屏障，成员之间可能留下毫秒级的差（90-known-defects.md）。
+
+### 宿主一侧的期限用哪个时钟
+
+规则：guest 能看到的时间（它的超时、定时器、睡眠、文件和进程表里的时间）用 guest 的时钟
+（`kernel_clock_monotonic_ns`），快照里存的也是 guest 时间，恢复后 guest 时钟接着走，不用换算；
+宿主自己安排的事（限频、轮询的间隔、看门狗、引擎的节奏、录制）用宿主的时钟
+（`host_clock_monotonic_ns`、`host_clock_coarse_ns`），它们不进快照，也不随恢复改的偏移移动。
+引擎（`engine/shadow/`）不属于任何宿主、不链接宿主的段，它的节奏（watch 的保持和复查、
+`request_reentry` 的催促）用宿主经引擎的宿主表给的时钟（`X86ShadowHost.monotonic_ns`、
+`AArch64ShadowHost.monotonic_ns`，宿主填 `host_clock_monotonic_ns`，引擎测试填它们自己的
+`CLOCK_MONOTONIC`）；这一项必填，没有时引擎的 init 拒绝，而不是退回到 guest 的时钟。
+把宿主的期限记在 guest 时钟上、跨过一次恢复再比较，就是 Darwin relay 的那个错误（PR #37，它的
+"Darwin 上恢复的子进程的结束"一节）：恢复把 guest 时钟往回拨多少，下一次扫描就晚多少。反过来，
+把 guest 的定时器存成宿主的绝对时间再进快照，会在另一台开机时长不同的机器上提前或推迟。
+
+审计（2026-12，读代码）的结论：
+
+- core 的 guest 定时器都在 guest 时钟上：timerfd（快照存 guest 的到期时间）、`ITIMER_REAL` 和
+  POSIX 定时器（`core/task/timer.c`；快照还不存它们，31-timers.md 第 4 节）、停车的超时
+  （`KernelPark.timeout_ns`，快照第 2 版存 guest 时间）、futex、epoll、poll、select、socket 的
+  超时、`clock_nanosleep`、SysV IPC、tty、lease、Darwin guest 的 kevent 定时器。只在一次调用里
+  算出又用掉的相对时间（`host/win32/signals.c`、`host/darwin/darwin_guest.c` 的 `wait_signal`、
+  `host/posix/poll_wait.c`）不跨恢复。
+- 交给宿主的绝对时间经 `kernel_clock_to_host` 换算：Linux worker 的 futex（`blocking_until`、
+  `host_word_wait`），录制的期限（`core/instance/record.c`）。
+- WebAssembly 和 ESP32 的 worker 把 guest 的期限换成"现在起还有多久"再交给 JavaScript
+  的 `setTimeout` 或宿主的等待（`instance_step`、`sched_idle`）；JavaScript 一侧（`embed/js`、
+  `embed/web`、`embed/wisp`）只用 `performance.now`、`Date.now` 和相对的定时器，不碰 guest 时钟。
+- 改成宿主时钟的：影子引擎的写监视（`engine/shadow/watch.c` 的保持和审计时间，`ShadowWatchOps.now_ns`）
+  和 aarch64 引擎催线程重进的节奏（`next_kick_ns`）。今天它们没有跨过恢复的值（恢复在新 worker 里、
+  引擎开始之前），但它们是引擎自己的节奏，不该随偏移移动。
+- 改成 guest 时钟的：Linux 解释器引擎模拟的 RDTSC（`host/linux/interp_x86_64.c` 的 `read_tsc`）
+  原来读宿主的单调时钟，和影子引擎（`guest_clock_counter`）不一样；加入已恢复实例的进程有了
+  偏移之后两者会不同。
+- 仍在 guest 时钟上、但不跨恢复的宿主一侧期限：会话快照的协调期限（`host/posix/snapshot_session.c`，
+  只在拍摄时）；M:1 和 M:N 调度器的时间队列（`core/sched/sched.c`）里 wake relay 的一次轮询
+  （`core/event/wake.c` 的 `relay_timer`，最多 250 ms，每次轮询重排），WebAssembly、ESP32
+  在第一次 step 之前就恢复完，队列里还没有它。将来在已经运行的调度器里恢复，要先重排它。
+- Darwin relay 的 `child_rescan_ns` 由 PR #37 改成宿主时钟（不在本分支）。
+
 ## 冻结：所有线程停在安全点
 
 控制线程（`linux/worker.c` 的 `take_snapshot`）：
@@ -421,6 +483,15 @@ guest 的 `CLOCK_MONOTONIC`、`_RAW`、`_COARSE` 和 `CLOCK_BOOTTIME` 等于宿�
 - 快照有 DNS_MAP 一节时，这个 worker 的 fake-ip 地址池与记录的相同（同一个 DNS 设置：Linux worker 的 `ELFRUN_DNS`，Windows worker 的 `--dns`）。
 - 每个映射都能回到原地址：`core/mm/mm.h` 的布局规则在所有宿主上相同，所以这一点在 Linux worker 上总是成立。Windows worker 的 guest 地址都在 arena（`MM_ARENA` 起）里，所以位置无关的程序（PIE、动态链接的程序和它的库）都能回到原地址，**固定地址的程序（`ET_EXEC`）不能**：Linux worker 把它放在低地址，Windows worker 把它放在别处再映射（`WindowsLoader.place_fixed`），恢复时报 "a mapping of the snapshot lies outside the guest's window"。
 
+## 分享的快照：恢复读的是陌生人的字节
+
+浏览器页面按链接分享会话（39-terminals.md 第 6.7 节），`vmia restore https://…` 读的是别人上传的快照。所以恢复的读者（`kernel_snapshot_restore`、`kernel_snapshot_restore_source`、`snapshot_inventory`、会话信封、LZ4 页）和它接着读的 rootfs 包（imagefs）都按不可信输入对待：
+
+- **内存。** 在 Linux 上 guest 地址就是宿主地址（core/mm/mm.h），所以"写到 guest 内存"的一页如果落在恢复出的映射之外，就是写 worker 自己的内存。每个页段（`SNAPSHOT_PAGES`、`SNAPSHOT_PAGES_COMPRESSED`、`SNAPSHOT_PAGE_REF`、`SNAPSHOT_PACK_PAGES`，惰性恢复的扫描也一样）都必须整个落在此前恢复的一个映射里（`region_holds`）。曾经有一个回绕：起点在映射末尾之后时 `size - (start - region.start)` 下溢，任何长度都通过，快照能在它指定的地址写它指定的字节（54-fuzzing.md 第 4 节）。
+- **检查。** 这些读者在 libFuzzer 下带 AddressSanitizer 和 UndefinedBehaviorSanitizer 跑（检查 F，`tests/fuzz/`，54-fuzzing.md）：快照、会话、LZ4、rootfs 包、tar/gzip/zstd、ELF、HTTP 响应。worker 本身不能带 AddressSanitizer（影子内存在 guest 的 arena 里），带 UndefinedBehaviorSanitizer 跑检查 L 的 guest（检查 K，`tests/ubsan/run.sh`）。
+- **不是内存的问题。** 快照能让恢复方去取它指定的 URL：`SNAPSHOT_ROOT_SOURCE`（根包，只认摘要，见下"根从哪里来"）和 `SNAPSHOT_BASE_REF`（增量快照的基底，`snapshot_http_open_base_source`）。后者取的是任意 URL，恢复方的网络能到的地方（本机、内网）它都能让恢复方去请求。分享的快照应当只在恢复方愿意让它取 URL 时恢复；按来源限制 URL（例如只许与快照同源）还没有做。
+- **恢复出的程序。** 快照里的寄存器和内存就是一个程序，它以恢复者的权限运行：Linux worker 不是安全边界（AGENTS.md）。恢复一个陌生人的快照等于运行陌生人的程序；上面这些检查保证的是"解析快照"这一步本身不被利用，不是之后的程序无害。
+
 ## 跨主机迁移
 
 Linux x86-64 worker、Windows x64 worker 和 macOS 的 x86-64 worker（Rosetta，只编译过）写同一种快照，互相恢复。恢复的逻辑只有 core 的一份（`kernel_snapshot_restore`）；每个 worker 只提供宿主原语：在同一地址映射内存（`MmSpace`/`MmHost`，Windows 是 arena 里的 `windows/memory.c`）、用记录的寄存器建线程（`KernelSnapshotRestore.thread` 回调，然后 `x86_shadow_thread_restore`）、重新打开宿主文件（挂载表）、绑定标准流和建管道（宿主文件种类）。
@@ -438,7 +509,9 @@ Linux x86-64 worker、Windows x64 worker 和 macOS 的 x86-64 worker（Rosetta�
 
 Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tmpfs，和 Linux worker 一样由那个目录提供，路径和 Linux 上一致。两边都有 `/dev/shm` 的 tmpfs，名字相同，所以它的文件跟着快照过去（TMPFS 节）；Windows 的 `/tmp` 和根的 tmpfs（名字 `/tmp`、`/`）在 Linux worker 上没有同名的 tmpfs，恢复时拒绝。
 
-**CPU。** 两个 worker 给恢复同样的宿主 CPU（`guest_cpu_host`）和同一个翻译器描述（`x86_isa_translator`）；core 检查记录的模型能否在这里运行（翻译器能模拟的特性算作有），并给出照记录持有的指令集（`KernelSnapshotRestore.isa`），worker 用 `x86_insn_policy_set_cpu` 装上，guest 看到的仍是记录的模型。跨主机请用具名基线（`--cpu=x86-64-v2`、`ELFRUN_CPU=x86-64-v2`）。信号帧也跟随记录的模型：core 的 `restore_header` 对恢复的进程调用 `kernel_signal_set_cpu`，两个 worker 都不再按自己的 `--cpu`/`ELFRUN_CPU` 或宿主重设，所以拍摄时 guest 正在处理函数里（帧在栈上）也能在另一个宿主上经 `rt_sigreturn` 返回，之后新的信号帧也是同一布局（`tests/migrate/run.sh` 的 `*-signal`，x86-64-v3）。
+**CPU。** 两个 worker 给恢复同样的宿主 CPU（`guest_cpu_host`）和同一个翻译器描述（`x86_isa_translator`）；core 检查记录的模型能否在这里运行（翻译器能模拟的特性算作有），并给出照记录持有的指令集（`KernelSnapshotRestore.isa`），worker 用 `x86_insn_policy_set_cpu` 装上，guest 看到的仍是记录的模型。跨主机请用具名基线（`--cpu=x86-64-v2`、`ELFRUN_CPU=x86-64-v2`）。
+
+**guest 看到的 CPU 跟着 guest，不跟宿主。** 保证的是：指令集基线（具名基线的特性位：CPUID leaf 1、7、0xd、0x80000001 的特性位、XGETBV、AT_HWCAP 和 `/proc/cpuinfo` 的 flags，以及按基线执行或 SIGILL 的指令集）和 guest 看到的厂商（leaf 0 的厂商串、`/proc/cpuinfo` 的 vendor_id）在迁移后不变，家族、型号、步进（leaf 1 的 EAX，`GuestCpuModel.signature`，`/proc/cpuinfo` 的 cpu family、model、stepping）也不变；只有原生执行的指令里硬件没有定义的结果（未定义的标志位等，引擎不计算而交给 CPU 的）跟着新宿主。厂商和签名是建模型时 CPU 的（原生 worker：启动时的宿主；vmia.wasm：解释器自称的 GenuineIntel、Haswell 的 0x306c3），HEADER 记下，恢复的 worker 用记录的模型回答（`guest_cpu_x86_cpuid`：宿主是另一家时把 leaf 0 换成 guest 的，leaf 1 的 EAX 换成记录的签名）。引擎替 guest 计算的、按厂商不同的结果（x87 的 FOP/FIP/FDP 和 FCS/FDS、DPPS/DPPD 的 NaN、DAA 一族的未定义标志，37-ir.md 第 11.6 节）按 guest 的厂商，所以 AMD 上拍的 guest 到 Intel 宿主或 vmia.wasm 上仍按 AMD 的算，反过来也一样；32 位代码里段寄存器的 32 位 PUSH，IR（vmia.wasm、`--debug interp`）运行时按 guest 的厂商写槽，影子引擎在这个提交里仍照 Intel 写（37-ir.md 第 11.6 节）。按厂商分但还没分的（IR 的 66 前缀近跳转、`MOVSXD`、被取消的 x87 存储，照 Intel）列在 37-ir.md 第 11.8 节。不保证的：leaf 0 的最大叶号、leaf 1 的 EBX（APIC ID、CLFLUSH 行长、逻辑处理器数）、品牌串（0x80000002–4）、缓存和拓扑的叶（4、0xb、0x1f、0x8000001d 等）是新宿主的（vmia.wasm 的是它自己的固定值）；Hygon 记作 AMD，到别家宿主上 leaf 0 是 AuthenticAMD；Intel、AMD 以外的厂商（兆芯等）记作 Intel，到 AMD 宿主上是 GenuineIntel，留在原宿主上是它自己的。`--cpu host` 的 guest 只在同一台 CPU 上恢复（`--same-cpu`），什么都不换。第 2 版及更早的快照没有签名，恢复后看到的是新宿主的家族、型号、步进。检查：跨主机迁移矩阵（下面）里计数程序冻结前和恢复后各读一次，必须逐字相同。信号帧也跟随记录的模型：core 的 `restore_header` 对恢复的进程调用 `kernel_signal_set_cpu`，两个 worker 都不再按自己的 `--cpu`/`ELFRUN_CPU` 或宿主重设，所以拍摄时 guest 正在处理函数里（帧在栈上）也能在另一个宿主上经 `rt_sigreturn` 返回，之后新的信号帧也是同一布局（`tests/migrate/run.sh` 的 `*-signal`，x86-64-v3）。
 
 **fake-ip 名字。** DNS_MAP 一节两边相同：恢复的 worker 要有同样的 DNS 设置（Linux 的 `ELFRUN_EGRESS`/`ELFRUN_DNS`，Windows 的 `--egress`/`--dns`），否则拒绝（`*-names`）。
 
@@ -464,7 +537,9 @@ Windows worker 的根是宿主目录（`--mount /=DIR`）时没有 `/tmp` 的 tm
 - **为什么不把根放进快照。** 根是 Alpine 的 8 MiB，一个 shell 的快照约 1 MiB；每个快照都带一份根，下载和存储都翻几倍，而同一个页面存下的所有会话用的是同一个包。按摘要取、按摘要缓存，一台机器上只取一次，也不必相信服务器：给错了就是摘要不对。
 - **没做的。** 发布的人要让旧的包在原 URL 上留着：页面重新部署换了 `rootfs.pack`，以前存下的会话就取不到它的根了（报"what it serves has SHA-256 …"）。按摘要命名发布（`rootfs/SHA256.pack`）可以解决，还没有做。`vmia preflight` 不看 `SNAPSHOT_ROOT_SOURCE`。Darwin 和 Windows 的 worker 打开包时还不设 `source_url`（它们恢复没有 `--root` 的快照的那一步在命令行里，是共用的；只是它们拍的快照不记 URL）。检查：check H（`tests/web/page.mjs` 的 save：页面存的会话在 `VMIA_HOME` 是空的原生 vmia 上不给 `--root` 恢复，从页面的服务器取 `rootfs.pack`，之后的恢复用缓存）；取不到、摘要不对、离线时的消息手工跑过（2026-12-14）。
 
-**跨主机迁移矩阵（CI）。** `tests/migrate/across.py` 让一个正在运行的 guest 在不同机器之间搬：计数程序（`tests/matrix/counter.c`，在 rootfs pack 里）在一台主机上第 2 拍时被冻结（原生 vmia 用 `vmia snapshot --exit`，vmia.wasm 用 `tests/migrate/wasm_host.mjs`），在另一台主机上从第 3 拍接着数到 DONE。`suites.yml` 分三段跑六个方向：`windows-stage`（Linux runner）冻结 Linux 和 WebAssembly 的，并做 Linux↔WebAssembly 的四个恢复（含各自恢复自己的）；`windows`（Windows 真机）恢复这两个，再冻结自己的并自己恢复；`migrate-return`（Linux runner）用 Linux 和 WebAssembly 恢复 Windows 的。这替代了去掉 wine 后没了的检查 M 中 Linux↔Windows 的那部分（M 的其余用例：信号帧、fake-ip、`/dev/shm`、状态对象，仍只在 wine 下有，Windows 真机上还没跑）。macOS 不在矩阵里：没有 macOS runner，Mac 上仍用 `tests/matrix/cross_os_migrate.sh` 和 `wasm_cross_migrate.mjs` 手动跑。本机能跑其中 Linux↔WebAssembly 的部分：`sh tests/migrate/across_stage.sh OUT --no-windows`，再按 `suites.yml` 的那一步调用 `across.py`。
+**跨主机迁移矩阵（CI）。** `tests/migrate/across.py` 让一个正在运行的 guest 在不同机器之间搬：计数程序（`tests/matrix/counter.c`，在 rootfs pack 里）在一台主机上第 2 拍时被冻结（原生 vmia 用 `vmia snapshot --exit`，vmia.wasm 用 `tests/migrate/wasm_host.mjs`），在另一台主机上从第 3 拍接着数到 DONE。`suites.yml` 分三段跑六个方向：`windows-stage`（Linux runner）冻结 Linux 和 WebAssembly 的，并做 Linux↔WebAssembly 的四个恢复（含各自恢复自己的）；`windows`（Windows 真机）恢复这两个，再冻结自己的并自己恢复；`migrate-return`（Linux runner）用 Linux 和 WebAssembly 恢复 Windows 的。这替代了去掉 wine 后没了的检查 M 中 Linux↔Windows 的那部分（M 的其余用例：信号帧、fake-ip、`/dev/shm`、状态对象，仍只在 wine 下有，Windows 真机上还没跑）。macOS 不在矩阵里：没有 macOS runner，Mac 上仍用 `tests/matrix/cross_os_migrate.sh` 和 `wasm_cross_migrate.mjs` 手动跑。每个方向还检查 guest 看到的 CPU：计数程序（x86-64）在第 1 拍前和第 12 拍后各往 stderr 写一行 `cpu ...`（CPUID leaf 0 的厂商、leaf 1 的签名和它解出的家族、型号、步进、leaf 1、7、0x80000001 的特性位、`/proc/cpuinfo` 的 vendor_id），`/proc/cpuinfo` 与 CPUID 不符时退出 24，两行不同时退出 23；`across.py` 要求冻结方写的那行（它记在 `HOST.before` 里 stdout 的后面）和恢复方写的那行逐字相同，并在每行结果里写出保住的厂商和签名。计数程序的 stdout 仍只有 `tick N` 和 `DONE`：别的测试（`managed_handoff.py`、`handoff_soak.py` 等）逐行按位置读它，所以 CPU 的报告放在 stderr，不改命令行（恢复时也改不了），也不让每个读者去跳过它。不报告 CPU 的 `tests/migrate/vector_counter.c`（检查 V）用 `--no-cpu-report` 迁移。这几台机器跨厂商：Linux runner 是 AMD EPYC，vmia.wasm 自称 GenuineIntel，所以 Linux→WebAssembly、WebAssembly→Linux 两个方向在 CI 上就是 AMD↔Intel。本机能跑其中 Linux↔WebAssembly 的部分：`sh tests/migrate/across_stage.sh OUT --no-windows`，再按 `suites.yml` 的那一步调用 `across.py`。本机是 Intel，Linux↔WebAssembly 只是 Intel↔Intel；AMD 拍的快照在这里用临时改过的 worker（模型的厂商改成 AMD、签名改成 EPYC 的，不提交）冻结，再用未改的 Linux worker 和 vmia.wasm 恢复，跑过（2026-12-14）：冻结前是 `AuthenticAMD 00a00f11`（family 25），Intel 宿主上的 Linux worker（影子引擎把宿主的 GenuineIntel 换成 AuthenticAMD）和 vmia.wasm 恢复后都一样，`/proc/cpuinfo` 也是 AuthenticAMD。改之前同样做（只改厂商）：vmia.wasm 给的厂商已经是 AuthenticAMD，但签名变成解释器自己的 0x306c3，`/proc/cpuinfo` 的 vendor_id 总是 GenuineIntel；vmia.wasm 拍的到 Linux 上签名变成宿主的。本机的 Linux↔WebAssembly 六个方向都过。没有跑的：真 AMD 宿主上（CI 的 Linux runner 下一次跑 `windows-stage`）、Windows worker（只编译过，CI 的 `windows` 任务跑）、macOS 的 Rosetta worker（`darwin_guest_show_cpu`，只编译过）。
+
+**哪些方向验证过：`tests/migrate/MATRIX.json`。** 每对宿主（按 guest 架构分组：x86-64、AArch64、wasm32）一格：CI 验证、手动验证、已知问题或未做，每格点名证明它的测试和作业；check A 的 `tests/migrate/test_migration_matrix.py` 核对这些测试还在，首页（51-release.md 第 4.3 节）从它画迁移表和迁移图。上面说 macOS 不在矩阵里，指的是 `across.py` 的矩阵：macOS 的恢复由 `suites.yml` 的 `macos-cross`（`tests/release/macos_cross.sh`，GitHub 托管的 macOS 15/26 和 Intel runner）验证，`MATRIX.json` 记着。加、移、删一个迁移测试时，在同一个提交里改它。
 
 **演示**（`tests/migrate/run.sh` 自动做这些；`$S` 是一个工作目录，Wine 把 Linux 的 `/` 看成 `Z:\`）：
 
@@ -675,8 +750,37 @@ aarch64 guest 用同一种流（`GuestAbi.context_encode` 的 aarch64 记录：x
 在遇到相应进程状态或重定位区间时返回 ENOTSUP。流格式保持不变。
 
 POSIX 多进程采集由每个 peer 创建可寻址的私有流，再将描述符交给 broker。
-Linux worker 用匿名 memfd，避免依赖宿主临时目录的写权限。Darwin 仍用 tmpfile。
+这个流是宿主内存对象（`core/host_memory.h`，和 guest 的 tmpfs 文件同一个原语，
+`host/posix/snapshot_session.c` 的 `peer_stream`）：Linux 上是匿名 memfd，macOS 上是
+去掉名字的 `/tmp/vmia-tmpfs.*`，那是 worker 的 Seatbelt 配置（`host/darwin/sandbox.c`）
+唯一放行创建文件的地方。以前 Darwin 用 `tmpfile()`，它建 `/tmp/tmp.*`，被 Seatbelt 拒绝
+（`EPERM`）：Intel Mac 上 x86-64 实例带 peer 的快照因此失败（`cannot open peer snapshot
+stream: Operation not permitted`，`tests/release/macos_cross.sh` 的
+"x86-64 snapshot and restore on this Mac"）。修正只在 Linux 上运行过、在 macOS 上编译过；
+Mac 上由 `macos-cross` 的 Intel runner 确认。
 Linux 验证入口为 `tests/snapshot-lazy/run_linux_qemu.sh`。
+
+### Darwin 上恢复的子进程的结束
+
+Darwin 上 fork 出的进程的结束由监管进程证实、由父进程的 worker 导入表里
+（`host/darwin/instance_shared.c` 的 `darwin_instance_shared_import`）；父 worker 的 kqueue
+看着它的宿主子进程，一个结束就敲 relay，relay 导入，表唤醒父进程的 `wait`。会话快照恢复出的
+其他成员由监管进程启动，不是父 worker 的宿主子进程，原来没有事件告诉父 worker：只有 relay
+每次被敲或定时醒来（最长 250 ms，`service_instance`）时的扫描导入它们的结束，而这个扫描
+用 guest 的单调时钟限频（`child_rescan_ns`，两次之间至少 1 ms）。恢复把 guest 时钟的偏移设成快照里的
+guest 时间减本机的单调时间，relay 在恢复之前记下的下次扫描时间就落到了恢复后的 guest 时间之后
+很远：`vmia.wasm` 取的快照 guest 时间约 1 秒，Mac 开机已久，`macos_cross.sh` 里 shell 的 `wait4`
+等恢复出来的 `sleep 0.1` 等了 154–220 秒（90-known-defects.md）。
+
+现在：限频是宿主自己的事，用宿主时钟（`host_clock_monotonic_ns`），不随 guest 时钟的偏移变化；
+每个恢复的进程在恢复结束时（`darwin_guest_checkpoint_restored`）找出表里父进程是自己、宿主进程
+是别的的子进程，把它们的宿主进程也加到 kqueue 上（`NOTE_EXIT`，不当作自己的宿主子进程回收），
+并让 relay 从此扫描子进程（`has_spawned_children`）：它们结束时和 fork 的子进程一样由事件敲
+relay。登记时已经结束的（`ESRCH`）立刻敲一次。宿主拒绝登记时（例如沙箱不让看别的进程；没有在
+Mac 上验证过会不会）退回到 relay 的下一次扫描。这些只编译过（check B、G），由 macOS CI 的
+`tests/release/macos_cross.sh` 确认：它的 `restore_from` 在任何一行输出（第一行从开始算）隔
+30 秒以上时失败，只有靠超时而不是事件醒来的等待才会这么久。Linux 不受影响：恢复的成员结束时
+自己报告（`kernel_process_exit`），被杀的由 broker 回收后报告。
 
 ## 编程 Agent 的执行连续性
 

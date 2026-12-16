@@ -1,9 +1,27 @@
-# The checks of every push to main and every pull request, forks' included, on GitHub's hosted
-# runners: what check_build.sh --all-quick runs, with the Linux guests on Alpine's minirootfs, and
-# the macOS vmia compiled with Xcode (macos-xcode, compile only). The
-# project's own runners run the fuller suites (runtime.yml, regression.yml, suites.yml) for the
-# maintainer's pushes to main alone, never for a pull request from a fork
-# (.github/runner/README.md). In a private copy of the repository this workflow does nothing.
+# The checks of every push to main, every pull request (forks' included) and every candidate of the
+# merge queue, on GitHub's hosted runners: the checks whose result depends on the machine, the CPU
+# and the kernel, which a hosted runner draws anew each time (Intel or AMD, another kernel). They
+# are the core unit tests (E), the translators' tests (X), and the Linux guests (L, in shards):
+# runtime/refactor/53-merge-queue.md, section 6. Beside them, the quick checks a pull request from a
+# fork must not skip, though they do not depend on the machine: A, the builds for every host (B C D
+# G W) and R. The rest (vmia.wasm in Node (V), the sanitizers and leak checks, fuzzing, static
+# analysis, the external suites, the Windows runner and the migrations) runs on the project's own
+# runners alone (runtime.yml, suites.yml), never for a pull request from a fork
+# (.github/runner/README.md). The macOS vmia is compiled with
+# Xcode here too (macos-xcode, compile only).
+#
+# On Linux ARM64 (ubuntu-24.04-arm), a machine the project has no other: E, X and L as check_build.sh
+# runs them there (the AArch64 translator's guests natively, the Linux AArch64 worker's guests) and
+# V (vmia.wasm in an AArch64 Node). Those jobs do not gate yet (the arm64 job, below).
+#
+# GitHub's free plan runs at most 20 hosted jobs at once for the whole repository, so the short
+# letters share a job (one setup, one build of the tools, their checks at once in one
+# check_build.sh), and a newer push to a pull request cancels its older run: 11 jobs a pull request,
+# none of them slower than the slowest shard of L (53-merge-queue.md, section 6.1).
+#
+# Once a day (schedule) the same on a wider spread: ubuntu-22.04 and ubuntu-24.04 as well as
+# ubuntu-24.04-arm. A failure there makes that run red; it gates nothing. In a private copy of the
+# repository this workflow does nothing.
 name: ci
 
 on:
@@ -12,67 +30,90 @@ on:
   pull_request:
   merge_group:
     types: [checks_requested]
+  schedule:
+    - cron: '41 4 * * *'
 
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the run of its older head. Pushes to main share one group
+# that is never cancelled in progress: one runs, and of those waiting only the newest stays pending
+# (GitHub drops an older pending run of a group). Every commit reached main through a pull request
+# whose checks passed, so a burst of merges is checked once at its newest commit, not once per merge.
+# Every other run (a queue candidate, the daily run) has a group of its own, its run's id.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  linux:
+  # The letters in four jobs and check L in four shards (LINUX_TEST_SHARD, tests/linux/shard.sh), all
+  # at once: each builds what its checks need and runs them (.github/actions/hosted-check). E, X and
+  # L depend on the machine; A (layout, workflows, environment variables), the builds for every host
+  # (B, C, D, G, W) and R do not, but they are quick, and a pull request from a fork gets no other
+  # run of them before the queue. The short letters share a job, so that each job amortises its
+  # setup: A B C D E R (about a minute each alone) in one, the macOS links and the Windows host
+  # layer's tests (G, W: about three minutes each) in another. X and the shards of L, the long ones,
+  # have a job each. The daily run has two Ubuntu releases.
+  hosted:
+    name: ${{ matrix.check }} (${{ matrix.runner }})
     if: ${{ !github.event.repository.private }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    env:
-      ALPINE_URL: https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz
-      ALPINE_SHA256: 1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-22.04","ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+        check: ['A,B,C,D,E,R', 'G,W', 'X', 'L 1/4', 'L 2/4', 'L 3/4', 'L 4/4']
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Tools
-        run: |
-          set -eu
-          sudo apt-get update
-          # musl for the worker without zig, qemu for the aarch64 translator's guests, clang 18 for
-          # check K's leak checker, wine for the Windows worker's checks (S, N, M).
-          sudo apt-get install -y musl-tools qemu-user clang-18 libclang-rt-18-dev wine64 python3-pip
-          pip install --user ziglang==0.15.2
-          echo "ZIG=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" >>"$GITHUB_ENV"
-      - name: Alpine rootfs
-        run: |
-          set -eu
-          curl -fsSL -o "$RUNNER_TEMP/alpine.tar.gz" "$ALPINE_URL"
-          echo "$ALPINE_SHA256  $RUNNER_TEMP/alpine.tar.gz" | sha256sum -c -
-          # vmia unpacks it itself, keeping Alpine's absolute symbolic links inside the root.
-          sh runtime/tools/build_linux.sh "$RUNNER_TEMP/vmia"
-          VMIA_HOME="$RUNNER_TEMP/vmia-home" "$RUNNER_TEMP/vmia/vmia" import "$RUNNER_TEMP/alpine.tar.gz"
-          echo "VMIA_TEST_ROOTFS=$RUNNER_TEMP/vmia-home/images/default/rootfs" >>"$GITHUB_ENV"
-      - name: check_build --all-quick
-        run: sh runtime/tools/check_build.sh --all-quick "$RUNNER_TEMP/checks"
-      # The checks' output holds guests' roots, whose symbolic links name paths inside the guest
-      # (absolute ones lead into the host's tree, to directories the runner cannot read), and
-      # directories a check closed. upload-artifact follows every link and fails on the first it
-      # cannot list, so the output goes into one archive first: find never follows a link, takes
-      # what it can read, and leaves out the large files (programs, images). The upload cannot
-      # change the job's result: that is the checks' step.
-      - name: Archive the checks' output
-        if: failure()
-        continue-on-error: true
-        run: |
-          cd "$RUNNER_TEMP/checks"
-          find . \( -type l -o -type f -readable -size -8M \) -print0 |
-              tar --null --no-recursion --ignore-failed-read -czf "$RUNNER_TEMP/checks.tar.gz" -T -
-      - name: Logs of a failed check
-        if: failure()
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: ./.github/actions/hosted-check
         with:
-          name: checks
-          path: ${{ runner.temp }}/checks.tar.gz
-          retention-days: 14
+          check: ${{ matrix.check }}
+          runner: ${{ matrix.runner }}
+          # The shards of L build the same: the first saves the cache.
+          save-cache: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && (matrix.check == 'L 1/4' || !startsWith(matrix.check, 'L ')) }}
+
+  # Linux ARM64, a machine the project has no other: E, X and L as check_build.sh runs them on an
+  # AArch64 host (X: the AArch64 translator's tests, its guests natively, and its IR against the CPU;
+  # L: the Linux AArch64 worker's guests, tests/linux/aarch64.sh), in one job (about two minutes
+  # each alone), and V (vmia.wasm in Node on AArch64, six minutes) in another. Not in `linux` until
+  # these jobs have been green (runtime/refactor/53-merge-queue.md, section 6.3): a failure is this
+  # job's, red, and gates nothing yet.
+  arm64:
+    name: ${{ matrix.check }} (ubuntu-24.04-arm)
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ['E,X,L', 'V']
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/hosted-check
+        with:
+          check: ${{ matrix.check }}
+          runner: ubuntu-24.04-arm
+          save-cache: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+
+  # The check the ruleset requires of main (runtime/refactor/53-merge-queue.md): every job of
+  # `hosted` passed. On GitHub's runner; it checks out nothing.
+  linux:
+    if: ${{ always() && !github.event.repository.private }}
+    needs: [hosted]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: The hosted checks' result
+        env:
+          RESULT: ${{ needs.hosted.result }}
+        run: |
+          echo "hosted checks: $RESULT"
+          [ "$RESULT" = success ]
 
   # The macOS vmia compiled with Xcode's clang (-Wall -Wextra -Werror), with Cocoa and Metal, as a
   # Mac builds it: runtime/tools/build_macos.sh (the arm64 vmia, its worker and the guest
@@ -80,7 +121,7 @@ jobs:
   # SDK reject, which the release's zig cross-build (check G) does not see. Compile only: nothing it
   # builds is run here (tests/release/macos_cross.sh runs the release's archive).
   macos-xcode:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && github.event_name != 'schedule' }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:

@@ -10,6 +10,7 @@
 #include "lift_internal.h"
 #include "compat.h"
 #include "insn_isa.h"
+#include "avx.h"
 #include "sse.h"
 #include "x87.h"
 
@@ -153,7 +154,7 @@ static uint64_t field(const Lift *l, size_t pos, unsigned size) {
 }
 
 static uint64_t sext_bytes(uint64_t v, unsigned size) {
-    if (size >= 8) return v;
+    if (!size || size >= 8) return v; // no bytes to extend, or all of them
     uint64_t sign = UINT64_C(1) << (8 * size - 1);
     v &= (sign << 1) - 1;
     return (v ^ sign) - sign;
@@ -225,8 +226,8 @@ static IrValue effective_address(Lift *l, int lea) {
 }
 
 // Whether ModRM's memory operand is in SS (its base is RSP or RBP, and no FS or GS): a
-// non-canonical address there is #SS (SIGBUS), elsewhere #GP (SIGSEGV).
-static unsigned stack_segment(const Lift *l) {
+// non-canonical address there is #SS (SIGBUS), elsewhere #GP (SIGSEGV). VSIB's too (gathers).
+unsigned lift_stack_segment(const Lift *l) {
     const X86Decoded *d = &l->d;
     if (d->has_fs || d->has_gs) return IR_MEM_TLS;
     if (d->is_rip_rel) return 0;
@@ -247,7 +248,7 @@ LiftOperand lift_rm(Lift *l, unsigned size) {
     } else {
         o.mem = 1;
         o.addr = effective_address(l, 0);
-        o.flags = stack_segment(l);
+        o.flags = lift_stack_segment(l);
     }
     return o;
 }
@@ -770,11 +771,23 @@ static uint64_t rdtsc_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
 }
 static const IrHelper rdtsc_helper = {"rdtsc", rdtsc_fn, IR_HELPER_READS_STATE, X86_HELPER_RDTSC, 1};
 
+// 1 when the guest's CPU is AMD's (x86_cpu_vendor), else 0: asked when the code runs, so that a
+// block lifted once (cached, or made ahead of time on another host) follows the guest it runs for,
+// a restored one's included (GuestCpuModel.vendor is the recorded one).
+static uint64_t vendor_amd_fn(void *state, uint64_t a, uint64_t b, uint64_t c) {
+    (void)a, (void)b, (void)c;
+    return x86_cpu_vendor(state) == GUEST_CPU_VENDOR_AMD;
+}
+static const IrHelper vendor_amd_helper = {"vendor_amd", vendor_amd_fn, IR_HELPER_READS_STATE, X86_HELPER_VENDOR_AMD,
+                                           1};
+
 const IrHelper *const x86_ir_helpers[X86_HELPER_COUNT] = {
     [X86_HELPER_RCL] = &rcl_helper,         [X86_HELPER_RCR] = &rcr_helper,
     [X86_HELPER_CPUID] = &cpuid_helper,     [X86_HELPER_RDTSC] = &rdtsc_helper,
     [X86_HELPER_SSE] = &x86_sse_helper,     [X86_HELPER_X87] = &x86_x87_helper,
     [X86_HELPER_X87_STORE] = &x86_x87_store_helper, [X86_HELPER_SSE_EXACT] = &x86_sse_exact_helper,
+    [X86_HELPER_AVX] = &x86_avx_helper,     [X86_HELPER_AVX_SCRATCH] = &x86_avx_scratch_helper,
+    [X86_HELPER_VENDOR_AMD] = &vendor_amd_helper,
 };
 
 // ---- One instruction -------------------------------------------------------------------------
@@ -831,7 +844,8 @@ static void lift_insn(Lift *l) {
         return;
     }
     if (d->map != 0) {
-        if (lift_sse(l)) lift_unimplemented(l);
+        if (d->map == 2 && (op == 0xf0 || op == 0xf1) && l->rep != 0xf2) lift_movbe(l);
+        else if (lift_sse(l)) lift_unimplemented(l);
         return;
     }
     if (op < 0x40) {
@@ -1401,13 +1415,13 @@ static void lift_map1(Lift *l) {
         }
         IrValue addr = effective_address(l, 0);
         if (d->ext & 8u) {
-            IrValue m = lift_load(l, IR_V128, addr, IR_MEM_ALIGNED | stack_segment(l));
+            IrValue m = lift_load(l, IR_V128, addr, IR_MEM_ALIGNED | lift_stack_segment(l));
             IrValue lo = lift_zext(l, m, IR_I64), hi = lift_zext(l, ir_vec_imm(l->b, IR_VBSHR, m, 8), IR_I64);
             IrValue rax = lift_get(l, IR_I64, gpr(X86_RAX)), rdx = lift_get(l, IR_I64, gpr(X86_RDX));
             IrValue eq = bin(l, IR_AND, cmp(l, IR_EQ, lo, rax), cmp(l, IR_EQ, hi, rdx));
             IrValue repl = bin(l, IR_OR, ir_conv(l->b, IR_ZEXT, IR_V128, lift_get(l, IR_I64, gpr(X86_RBX))),
                                ir_vec_imm(l->b, IR_VBSHL, ir_conv(l->b, IR_ZEXT, IR_V128, lift_get(l, IR_I64, gpr(X86_RCX))), 8));
-            ir_store(l->b, addr, sel(l, eq, repl, m), stack_segment(l));
+            ir_store(l->b, addr, sel(l, eq, repl, m), lift_stack_segment(l));
             lift_put(l, gpr(X86_RAX), sel(l, eq, rax, lo));
             lift_put(l, gpr(X86_RDX), sel(l, eq, rdx, hi));
             set_flag(l, X86_SLOT_ZF, eq);
@@ -1417,7 +1431,7 @@ static void lift_map1(Lift *l) {
         IrValue expected = bin(l, IR_OR, bin(l, IR_SHL, rdx, C64(l, 32)), lift_zext(l, lift_zext(l, rax, IR_I32), IR_I64));
         IrValue repl = bin(l, IR_OR, bin(l, IR_SHL, lift_get(l, IR_I64, gpr(X86_RCX)), C64(l, 32)),
                            lift_zext(l, lift_zext(l, lift_get(l, IR_I64, gpr(X86_RBX)), IR_I32), IR_I64));
-        IrValue old = ir_cmpxchg(l->b, addr, expected, repl, stack_segment(l));
+        IrValue old = ir_cmpxchg(l->b, addr, expected, repl, lift_stack_segment(l));
         IrValue eq = cmp(l, IR_EQ, old, expected);
         lift_put(l, gpr(X86_RAX), sel(l, eq, rax, lift_zext(l, lift_zext(l, old, IR_I32), IR_I64)));
         lift_put(l, gpr(X86_RDX), sel(l, eq, rdx, bin(l, IR_SHR, old, C64(l, 32))));
@@ -1436,12 +1450,29 @@ static void lift_map1(Lift *l) {
             lift_fxsave(l, modrm_op(l));
             return;
         }
-        if (lift_sse(l)) lift_unimplemented(l); // LDMXCSR, STMXCSR; XSAVE and the rest are not lifted
+        if (modrm_op(l) >= 4 && modrm_op(l) <= 6 && !d->has_66 && !l->rep) { // XSAVE, XRSTOR, XSAVEOPT
+            lift_xsave(l, modrm_op(l));
+            return;
+        }
+        if (lift_sse(l)) lift_unimplemented(l); // LDMXCSR, STMXCSR; CLWB and the rest are not lifted
         return;
-    case 0x00: case 0x01: case 0x02: case 0x03: case 0x06: case 0x07: case 0x08: case 0x09: case 0x20: case 0x21:
+    case 0x01:
+        if (d->modrm == 0xd0 && !d->has_66 && !l->rep) { // XGETBV
+            lift_xgetbv(l);
+            return;
+        }
+        lift_general(l); // system instructions; RDTSCP is not lifted
+        return;
+    case 0x00: case 0x02: case 0x03: case 0x06: case 0x07: case 0x08: case 0x09: case 0x20: case 0x21:
     case 0x22: case 0x23: case 0x30: case 0x32: case 0x33: case 0x34: case 0x35:
-        lift_general(l); // system instructions; XGETBV and RDTSCP are not lifted
+        lift_general(l); // system instructions
         return;
+    case 0xf7:
+        if (d->has_66 && !l->rep) { // MASKMOVDQU
+            lift_maskmovdqu(l);
+            return;
+        }
+        break;
     default:
         break;
     }
@@ -1507,6 +1538,26 @@ static void compat_push(Lift *l, unsigned size, IrValue val) {
     IrValue sp = bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, size));
     IrValue sp64 = lift_zext(l, sp, IR_I64);
     ir_store(l->b, sp64, lift_zext(l, val, lift_type(size)), IR_MEM_STACK);
+    lift_write_reg(l, X86_RSP, 4, sp);
+}
+
+// PUSH of a segment register: ESP moves by the operand's size, and a 32-bit slot gets the selector
+// as the guest's vendor's CPU puts it there, which the SDM leaves to it (refactor/37-ir.md, 11.6):
+// Intel's with a 16-bit store, which leaves the upper half as it was, AMD's zero-extended. Two
+// 16-bit stores: AMD's 0 into the upper half, or Intel's selector into the lower one once more,
+// then the selector; the vendor is asked when the code runs (vendor_amd_helper).
+static void compat_push_selector(Lift *l, unsigned size, uint16_t selector) {
+    if (size != 4) {
+        compat_push(l, size, C32(l, selector));
+        return;
+    }
+    IrValue sp = bin(l, IR_SUB, lift_read_reg(l, X86_RSP, 4), C32(l, 4));
+    IrValue sp64 = lift_zext(l, sp, IR_I64);
+    IrValue amd = ir_call(l->b, &vendor_amd_helper, IR_I32, IR_NONE, IR_NONE, IR_NONE);
+    IrValue value = lift_const(l, IR_I16, selector);
+    ir_store(l->b, sel(l, amd, bin(l, IR_ADD, sp64, C64(l, 2)), sp64), sel(l, amd, lift_const(l, IR_I16, 0), value),
+             IR_MEM_STACK);
+    ir_store(l->b, sp64, value, IR_MEM_STACK);
     lift_write_reg(l, X86_RSP, 4, sp);
 }
 
@@ -1701,11 +1752,11 @@ static void lift_compat_insn(Lift *l, X86CompatKind ck) {
             return;
         }
         if (d->map == 1 && (d->opcode == 0xa0 || d->opcode == 0xa8)) { // PUSH FS / PUSH GS
-            compat_push(l, v, C32(l, 0x63));
+            compat_push_selector(l, v, 0x63);
             return;
         }
         if (d->map == 0 && (d->opcode == 0x06 || d->opcode == 0x0e || d->opcode == 0x16 || d->opcode == 0x1e)) {
-            compat_push(l, v, C32(l, d->opcode == 0x0e ? 0x23 : 0x2b));
+            compat_push_selector(l, v, d->opcode == 0x0e ? 0x23 : 0x2b);
             return;
         }
         if (d->map == 0 && (d->opcode == 0x07 || d->opcode == 0x17 || d->opcode == 0x1f)) {
@@ -1774,7 +1825,7 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
                 GuestIsaAction action = guest_isa_action(l.policy, &req);
                 if (action == GUEST_ISA_FORBID) lift_illegal(&l);
                 else if (l.lock && !lockable(&l)) lift_illegal(&l);
-                else if (ld.has_vex) lift_unimplemented(&l);
+                else if (ld.has_vex) lift_vex(&l);
                 else {
                     l.legacy = action == GUEST_ISA_LEGACY;
                     lift_insn(&l);
@@ -1792,7 +1843,7 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
             GuestIsaAction action = guest_isa_action(l.policy, &req);
             if (action == GUEST_ISA_FORBID) lift_illegal(&l);
             else if (l.lock && !lockable(&l)) lift_illegal(&l);
-            else if (d.has_vex) lift_unimplemented(&l); // AVX and later: not in x86-64-v2
+            else if (d.has_vex) lift_vex(&l); // AVX, AVX2, FMA, F16C, BMI1, BMI2 (lift_avx.c)
             else {
                 l.legacy = action == GUEST_ISA_LEGACY;
                 lift_insn(&l);
@@ -1803,7 +1854,9 @@ int x86_lift_block(IrBlock *b, uint64_t pc, const X86LiftSource *src, const X86L
         cur = l.next;
         if (b->oom) break;
         if (l.ended) {
-            if (!options->superblock || n + 1 >= max || !go_on(&l, &cur)) break;
+            if (!options->superblock || (options->stop_at_call && b->term.hint == IR_HINT_CALL) ||
+                n + 1 >= max || !go_on(&l, &cur))
+                break;
             joined = 1;
             continue;
         }
@@ -1825,7 +1878,12 @@ enum { CF = X86_FLAG_CF, PF = X86_FLAG_PF, AF = X86_FLAG_AF, ZF = X86_FLAG_ZF, S
 uint32_t x86_lift_undefined_flags(const unsigned char *bytes, const X86Decoded *d) {
     unsigned op = d->opcode, reg = (d->modrm >> 3) & 7u;
     unsigned osz = (d->ext & 8u) ? 8 : d->has_66 ? 2 : 4;
-    if (d->has_vex) return 0;
+    if (d->has_vex) { // BMI1, BMI2
+        if (d->map != 2 || d->pp != X86_PP_NONE) return 0;
+        if (op == 0xf2 || op == 0xf3 || op == 0xf5) return AF | PF; // ANDN; BLSR, BLSMSK, BLSI; BZHI
+        if (op == 0xf7) return AF | SF | PF;                        // BEXTR
+        return 0;
+    }
     if (d->map == 0) {
         if (op < 0x40 && (op & 7) < 6) {
             unsigned a = op >> 3;
@@ -1857,7 +1915,7 @@ uint32_t x86_lift_undefined_flags(const unsigned char *bytes, const X86Decoded *
     if (d->map == 1) {
         if (op == 0xaf) return SF | ZF | AF | PF;
         if (op == 0xa3 || op == 0xab || op == 0xb3 || op == 0xbb || op == 0xba) return OF | SF | AF | PF;
-        if (op == 0xbc || op == 0xbd) return CF | OF | SF | AF | PF; // as BSF and BSR
+        if (op == 0xbc || op == 0xbd) return (d->pp == X86_PP_F3 ? 0 : CF) | OF | SF | AF | PF; // TZCNT, LZCNT; BSF, BSR
         if (op == 0xa4 || op == 0xa5 || op == 0xac || op == 0xad) {
             int known = op == 0xa4 || op == 0xac;
             unsigned count = known ? bytes[d->imm_pos] & (osz == 8 ? 63 : 31) : 2;

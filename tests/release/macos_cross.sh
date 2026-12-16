@@ -4,7 +4,9 @@
 # slice, and the x86_64 slice under Rosetta) or on an Intel Mac (the x86_64 slice, natively). The
 # release workflow and suites.yml run it on GitHub's hosted runners, macos-15 and macos-26 (arm64)
 # and macos-15-intel and macos-26-intel. Its diagnostics (no PASS or FAIL) say what Rosetta's CPU
-# runs, one instruction each, and what the engine's vector saves cost. A few minutes; needs the archive, curl and the network (Alpine's minirootfs,
+# runs, one instruction each, what the engine's vector saves cost, and where the x86_64 slice's own
+# memory is below 4 GiB; a restore of a snapshot from elsewhere says when it printed what, and
+# where vmia's processes are when it runs long. A few minutes; needs the archive, curl and the network (Alpine's minirootfs,
 # checked against its SHA-256), no checkout, no Xcode, no zig.
 #
 #   sh tests/release/macos_cross.sh vmia-macos-arm64.tar.gz [vmia-macos-check.tar.gz]
@@ -120,6 +122,24 @@ slice_of() {
         1) if [ "$host" = arm64 ]; then echo arm64; else echo x86_64; fi ;;
         *) echo gone ;;
     esac
+}
+# vmia_processes: the pids of this archive's vmia processes now running (the command, its
+# supervisor, its workers).
+vmia_processes() { pgrep -f -- "$package/vmia" 2>/dev/null; }
+# low_layout PID: the host's regions of process PID below 4 GiB, as vmmap lists them (sudo where it
+# needs no password: vmmap reads another process's task). The x86_64 slice reserves the guest's
+# addresses there as it starts (runtime/host/darwin/memory_x86_64.c): tag 247 is that reservation;
+# anything else in that range is the host's.
+low_layout() {
+    { sudo -n vmmap -interleaved "$1" 2>/dev/null || vmmap -interleaved "$1" 2>&1; } | awk '
+        { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9a-f]+-[0-9a-f]+$/) { split($i, r, "-"); if (length(r[1]) <= 8) print; break } }
+        /^vmmap|cannot|denied|Error/ { print }' | sed 's/^/      /' | head -n 60
+}
+# stacks PID: where the threads of process PID are, three seconds of sample(1) (sudo where it needs
+# no password), its call graph's first lines.
+stacks() {
+    { sudo -n sample "$1" 3 2>/dev/null || sample "$1" 3 2>&1; } |
+        sed -n '/^Call graph:/,/^Total number in stack/p' | sed 's/^/      /' | head -n 80
 }
 # alpine ARCH SHA256 DIR: Alpine 3.21.3's minirootfs for ARCH, checked, unpacked into DIR.
 alpine() {
@@ -356,11 +376,12 @@ PROBE
 [ "$rosetta" = 0 ] || x86_diagnostics
 begin 'x86-64 busybox (the x86_64 slice runs it)'
 if [ -z "$x86_root" ]; then skip 'no x86-64 root'; elif [ "$rosetta" = 0 ]; then
+    auto_machine=$(limit 60 "$vmia" run --root "$x86_root" /bin/busybox uname -m 2>&1)
     status=0
-    limit 60 "$vmia" run --root "$x86_root" /bin/busybox uname -m >"$work/no-rosetta" 2>&1 || status=$?
+    limit 60 "$vmia" run --engine shadow --root "$x86_root" /bin/busybox uname -m >"$work/no-rosetta" 2>&1 || status=$?
     cat "$work/no-rosetta"
-    if [ "$status" = 125 ] && grep -q 'softwareupdate --install-rosetta' "$work/no-rosetta"; then pass; else
-        fail "without Rosetta: status $status, no word of how to install it"
+    if [ "$auto_machine" = x86_64 ] && [ "$status" = 125 ] && grep -q 'softwareupdate --install-rosetta' "$work/no-rosetta"; then pass; else
+        fail "without Rosetta: auto uname -m=$auto_machine, --engine shadow status $status"
     fi
 else
     release=$(limit 120 "$vmia" run --root "$x86_root" /bin/busybox cat /etc/alpine-release 2>&1)
@@ -416,6 +437,23 @@ else
         fail "not what the Linux vmia printed: $(diff "$fixtures/xsave.want" "$work/xsave.out" | head -n 12)"
     fi
 fi
+# Where the x86_64 slice's own memory is below 4 GiB, which a fixed-address program (xsave: zig's
+# lld links it at 0x1000000) needs (no PASS or FAIL): a named instance's processes, while its guest
+# sleeps. Every free range there should be the guest's reservation (tag 247).
+if [ "$x86" = 1 ]; then
+    printf '\n== diagnostics: the x86_64 slice below 4 GiB (no PASS or FAIL)\n'
+    "$vmia" run --name layout --root "$x86_root" /bin/busybox sleep 30 >"$work/layout.out" 2>&1 </dev/null &
+    guest=$!
+    tries=0
+    until "$vmia" ps 2>/dev/null | grep -q '^layout ' || [ "$tries" -ge 100 ]; do sleep 0.1; tries=$((tries + 1)); done
+    for pid in $(vmia_processes); do
+        printf '    %s\n' "$(ps -o pid=,ppid=,command= -p "$pid" | cut -c1-150)"
+        low_layout "$pid"
+    done
+    limit 30 "$vmia" stop layout >/dev/null 2>&1
+    wait "$guest" 2>/dev/null
+    guest=
+fi
 # What the engine's saves cost (no PASS or FAIL): a system call the engine answers without saving the
 # guest's vector registers (getpid), a signal's round trip (they are saved and restored), and the
 # guest's XSAVE and XRSTOR, emulated where the host has no XSAVE family (Rosetta 2); and on a host
@@ -438,14 +476,48 @@ fi
 begin 'x86-64 snapshot and restore on this Mac'
 if [ "$x86" = 0 ]; then skip 'no x86-64 root or no Rosetta'; else snapshot_here x86snap "$x86_root"; fi
 # restore_from NAME ROOT: a snapshot of the fixtures, restored on ROOT, counts on from NAME.before.
+# Each line it prints is also kept with the seconds since the restore started (NAME.stamped); if
+# it still runs after 100 seconds, the state of vmia's processes (ps, and sample(1)'s stacks) is
+# printed before the limit ends it; when it ran 20 seconds or more, the gaps of a second or more
+# between its lines are. It fails when its first line, or any line after another, took 30 seconds
+# or more: the shell's lines are 0.1 s apart and the restore takes seconds, so only a wait woken by
+# a timeout instead of the event it waits for takes that long. A relay that measured its scans
+# for children on the guest's clock, which the restore set back by as long as this Mac had been up
+# beyond the snapshot's guest time, waited minutes for the end of the restored sleep
+# (refactor/11-snapshot.md, "Darwin 上恢复的子进程的结束").
 restore_from() {
-    if limit 120 "$vmia" restore --root "$2" "$fixtures/$1.snap" >"$work/$1.after" 2>&1 &&
-            counts_on "$fixtures/$1.before" "$work/$1.after"; then
+    rm -f "$work/$1.status"
+    { limit 120 "$vmia" restore --root "$2" "$fixtures/$1.snap" 2>&1; echo "$?" >"$work/$1.status"; } |
+        perl -MTime::HiRes=time -e 'open(my $o, ">", shift) or die; open(my $s, ">", shift) or die;
+            $o->autoflush(1); $s->autoflush(1); my $t0 = time;
+            while (<STDIN>) { print $o $_; printf $s "%7.2f %s", time - $t0, $_ }' "$work/$1.after" "$work/$1.stamped" &
+    restoring=$!
+    waited=0
+    while [ ! -f "$work/$1.status" ] && [ "$waited" -lt 1000 ]; do sleep 0.1; waited=$((waited + 1)); done
+    if [ ! -f "$work/$1.status" ]; then
+        printf '    still restoring after 100 s; vmia processes (pid ppid state %%cpu time command):\n'
+        for pid in $(vmia_processes); do
+            printf '    %s\n' "$(ps -o pid=,ppid=,stat=,%cpu=,time=,command= -p "$pid" | cut -c1-150)"
+            stacks "$pid"
+        done
+    fi
+    wait "$restoring"
+    if [ -f "$work/$1.stamped" ] && [ "$waited" -ge 200 ]; then
+        printf '    the restore ran %s s; its lines after a pause of a second or more (seconds since it started):\n' \
+            "$((waited / 10))"
+        awk '{ if (NR == 1 || $1 - last >= 1) print "      " $0; last = $1 }' "$work/$1.stamped" | head -n 40
+    fi
+    # The longest wait for a line: the first one's from the start, each other's from the one before.
+    pause=$(awk '{ gap = $1 - last; if (gap > most) most = gap; last = $1 } END { printf "%d", most }' \
+        "$work/$1.stamped" 2>/dev/null)
+    if [ "${pause:-0}" -ge 30 ]; then
+        fail "a line came $pause s after the one before it (or the start): a wait woke on a timeout, not on its event"
+    elif [ "$(cat "$work/$1.status" 2>/dev/null)" = 0 ] && counts_on "$fixtures/$1.before" "$work/$1.after"; then
         pass
     elif grep -q 'cannot run on this CPU' "$work/$1.after"; then
         fail "this CPU (Rosetta's, or an Intel Mac's) lacks a feature of the snapshot's CPU baseline (MANIFEST): $(grep -v '^tick ' "$work/$1.after" | tail -n 3)"
     else
-        fail "$(grep -v '^tick ' "$work/$1.after" | tail -n 3)"
+        fail "status $(cat "$work/$1.status" 2>/dev/null || echo unknown) (142: the limit's SIGALRM): $(grep -v '^tick ' "$work/$1.after" | tail -n 3)"
     fi
 }
 begin 'restore of the browser page snapshot (page.snap, x86-64)'

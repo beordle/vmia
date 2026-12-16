@@ -21,7 +21,10 @@ typedef struct WasmObject {
     int open;             // the handle is not closed yet
     uint64_t views;       // host_memory_map's not unmapped yet
     uint64_t held;        // the windows' holds of its chunks (wasm_object_hold)
+    uint64_t *pages;      // a bit for each WASM_OBJECT_PAGE of it that it holds (host_memory_grow)
 } WasmObject;
+
+enum { WASM_OBJECT_PAGE = 4096 }; // what an object holds is counted in these (host_memory_extent)
 
 static inline WasmObject *wasm_object(int64_t handle) { return (WasmObject *)(uintptr_t)handle; }
 

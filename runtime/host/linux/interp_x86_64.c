@@ -31,6 +31,7 @@
 #include "../../core/linux_errno.h"
 #include "core/event/kernel_lock.h"
 #include "core/mm/mm.h"
+#include "core/task/clock.h"
 #include "core/task/exec_hooks.h"
 #include "core/task/task.h"
 
@@ -44,12 +45,11 @@
 #include <time.h>
 #include <ucontext.h>
 #include <x86intrin.h>
+#include <cpuid.h>
 #include <asm/prctl.h>
 
 enum {
     CACHE_BITS = 16, // a thread keeps 2^16 blocks, by guest address
-    XSAVE_BYTES = 512 + 64, // the legacy area and the XSAVE header: x87 and SSE
-    XSAVE_X87_SSE = 3,
     USER_CS = 0x33,
     USER_SS = 0x2b,
 };
@@ -61,7 +61,7 @@ struct LinuxEngineSpace {
 
 typedef struct {
     X86CpuState s;
-    _Alignas(64) unsigned char xsave[XSAVE_BYTES];
+    _Alignas(64) unsigned char xsave[X86_CPU_XSAVE_BYTES];
     IrInterp interp;
     IrCache cache;
     LinuxGuestThread *thread;
@@ -95,15 +95,22 @@ static InterpThread *of(LinuxGuestThread *thread) { return thread ? (InterpThrea
 
 // ---- What the guest's helpers ask of the host ----------------------------------------------------
 
+// This CPU's CPUID, which guest_cpu_x86_cpuid then holds to the guest's model.
+static void host_cpuid(void *ctx, uint32_t leaf, uint32_t subleaf, uint32_t regs[4]) {
+    (void)ctx;
+    unsigned a, b, c, d;
+    __cpuid_count(leaf, subleaf, a, b, c, d);
+    regs[0] = a, regs[1] = b, regs[2] = c, regs[3] = d;
+}
+
 static uint64_t read_tsc(void *ctx) {
     (void)ctx;
     if (!engine.emulate_tsc) {
         _mm_lfence();
         return __rdtsc();
     }
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+    // The guest's clock, with the instance's offset (core/task/clock.h), as the shadow engine's.
+    return (uint64_t)kernel_clock_monotonic_ns();
 }
 
 // ---- Code ----------------------------------------------------------------------------------------
@@ -203,7 +210,8 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
 // ---- Safe points and system calls ----------------------------------------------------------------
 
 static void worker_context(InterpThread *it, GuestContext *regs) {
-    *regs = (GuestContext){.xsave = it->xsave, .xsave_size = sizeof it->xsave, .xsave_features = XSAVE_X87_SSE,
+    *regs = (GuestContext){.xsave = it->xsave, .xsave_size = sizeof it->xsave,
+                           .xsave_features = x86_cpu_xsave_features(&engine.cpu, sizeof it->xsave),
                            .cs = USER_CS, .ss = USER_SS};
     memset(it->xsave + 512, 0, 64);
     x86_cpu_state_save(&it->s, regs);
@@ -251,14 +259,16 @@ static const char *interp_init(const LinuxEngineConfig *config) {
     engine.safe_point = config->safe_point;
     engine.sent_signal = config->sent_signal;
     engine.cpu = config->insn_policy.cpu;
-    if (engine.cpu.baseline != GUEST_CPU_X86_64_V1 && engine.cpu.baseline != GUEST_CPU_X86_64_V2)
-        return "the interpreter runs x86-64-v2 at most: add --cpu x86-64-v2";
-    // The interpreter has every instruction of the guest's model (up to x86-64-v2): it holds the
-    // guest to its model, whatever this host has.
-    guest_isa_policy_init(&engine.isa, &engine.cpu, &engine.cpu, &x86_isa_translator);
+    // The interpreter has every instruction of x86-64-v3-crypto (refactor/37-ir.md section 5.2): it
+    // holds the guest to its model, whatever this host has.
+    GuestCpuModel executes;
+    if (guest_cpu_model_init(&executes, GUEST_X86_64, GUEST_CPU_X86_64_V3_CRYPTO, NULL, NULL) ||
+        engine.cpu.baseline == GUEST_CPU_HOST || guest_cpu_model_check(&engine.cpu, &executes, NULL, NULL))
+        return "the interpreter runs a named baseline up to x86-64-v3-crypto: add --cpu x86-64-v3-crypto";
+    guest_isa_policy_init(&engine.isa, &engine.cpu, &executes, &x86_isa_translator);
     engine.print_stats = debug_option("interp-stats") != NULL;
     engine.emulate_tsc = config->insn_policy.actions[X86_INSN_RDTSC] != X86_INSN_RUN;
-    engine.env = (X86CpuEnv){.cpu = &engine.cpu, .tsc = read_tsc};
+    engine.env = (X86CpuEnv){.cpu = &engine.cpu, .host_cpuid = host_cpuid, .tsc = read_tsc};
     struct sigaction action = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigemptyset(&action.sa_mask);
     sigaddset(&action.sa_mask, LINUX_KICK_SIGNAL);

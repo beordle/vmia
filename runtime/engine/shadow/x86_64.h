@@ -290,6 +290,11 @@ typedef struct {
     X86InsnPolicy policy;
     X86InsnHost insn;
     int trace;
+    // Required: the host's monotonic clock, in nanoseconds (host_clock_monotonic_ns on a host). The
+    // engine's own pace (the watch's holds and audits) runs on it, not on the guest's clock,
+    // which a restore moves (core/task/clock.h). The engine is part of no host, so it gets the
+    // clock here; the init refuses a host without one rather than pace on the guest's clock.
+    int64_t (*monotonic_ns)(void);
     // The instance's shared banks (above), NULL where the engine does not share translations: the
     // host gives them to one engine of the host process, whose headers they then hold.
     const X86SharedBanks *shared;

@@ -18,13 +18,35 @@
 // `?aot=off` runs everything in the interpreter (`--debug aot=off`), to compare; `?preload=off` takes
 // the images but compiles a module only when a block of it is about to run (vmia.mjs, aot), not all
 // of them before the shell starts; `?translate=off` starts no translator.
-import {Vmia, AotTier2Scheduler, compileRuntime, connectPostCopyWs, WispNetwork} from './sdk.mjs';
-import {AotStore} from './store.mjs';
-import {WebGL2Gl} from './gl.mjs';
-import {WebGPUGl} from './webgpu_gl.mjs';
-import {WebGPUVk} from './webgpu_vk.mjs';
-import {Desktop} from './desktop.mjs';
-import {createScreen, SCREENS} from './screen.mjs';
+//
+// The modules come by import(), not by static imports: a module that cannot load (a file the site
+// lacks, a syntax error) is then told to the page ('fatal'), which a static import's failure is not
+// in every browser (Firefox fires no error at the Worker, and the page would say it was starting for
+// ever). What the page sends meanwhile waits in `beforeLoaded` and is handled once the handler is there.
+const beforeLoaded = [];
+onmessage = ({data}) => beforeLoaded.push(data);
+const [
+  {Vmia, AotTier2Scheduler, compileRuntime, connectPostCopyWs, WispNetwork},
+  {AotStore},
+  {WebGL2Gl},
+  {WebGPUGl},
+  {WebGPUVk},
+  {Desktop},
+  {createScreen, SCREENS},
+] = await Promise.all([
+  import('./sdk.mjs'),
+  import('./store.mjs'),
+  import('./gl.mjs'),
+  import('./webgpu_gl.mjs'),
+  import('./webgpu_vk.mjs'),
+  import('./desktop.mjs'),
+  import('./screen.mjs'),
+]).catch(error => {
+  postMessage({type: 'fatal', text: `the worker failed to start: ${error.message}`});
+  throw error;
+});
+// From here an error the worker throws is not its failure to start (page.mjs, workerFailed).
+postMessage({type: 'started'});
 
 const TRANSLATE_EVERY_MS = 1000; // how often the interpreter's new blocks go to the translator
 // How long the translator worker stays without a request before it ends. A wasm memory never
@@ -397,7 +419,7 @@ onmessage = async ({data}) => {
         const lines = crlf(bytes);
         postMessage({type: 'output', bytes: lines}, [lines.buffer]);
       },
-      network: data.wisp ? new WispNetwork() : undefined,
+      network: data.wisp ? new WispNetwork({ticket: data.ticket}) : undefined,
       audio: data.audio ? {
         open: (rate, channels, bits) => {
           const id = nextAudioId++;
@@ -569,13 +591,17 @@ onmessage = async ({data}) => {
     if (images && aot.translate) setInterval(() => translateMore(images), TRANSLATE_EVERY_MS);
     setInterval(report, 500);
     report();
-    postMessage({type: 'ready', text: `Alpine Linux in vmia.wasm${gpuBackend}${data.audio ? ', Audio: WebAudio' : ''}${networkOf(data)}${data.isolated ? '' : ' (not cross-origin isolated)'}` +
-      (aot.enabled ? '' : ', every block in the interpreter')});
+    // In plain words for the status line; how it runs (isolated, threads, the code made ahead of
+    // time) for whoever opens the console.
+    console.info(`vmia: ${data.isolated ? 'cross-origin isolated (vmia-mt.wasm)' : 'not cross-origin isolated (vmia.wasm)'}` +
+                 `${aot.enabled ? '' : ', every block in the interpreter'}`);
+    postMessage({type: 'ready', text: `Ready: an Alpine Linux shell, running in this tab${gpuBackend}${data.audio ? ', Audio: WebAudio' : ''}${networkOf(data)}`});
     postMessage({type: 'exit', status: await running});
   } catch (error) {
     postMessage({type: 'error', text: `vmia: ${error.message}`, load: Boolean(data.load)});
   }
 };
+for (const data of beforeLoaded.splice(0)) onmessage({data});
 
 // Pure async HTTP 206 Range reader requiring no SharedArrayBuffer / COOP-COEP (fallback for
 // ?restore= and SNAPSHOT_BASE_REF incremental bases in non-isolated browser contexts).

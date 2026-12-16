@@ -7,6 +7,7 @@ name: regression
 #   gh workflow run regression.yml -f ref=8d6a1e42 -f windows=true -f go=true    # and the Windows and Go suites
 #   gh workflow run regression.yml -f ref=main -f linux=false -f apps=true      # the application matrix
 #   gh workflow run regression.yml -f ref=main -f linux=false -f macos_cross=true  # the macOS archive on GitHub's Mac
+#   gh workflow run regression.yml -f ref=main -f letters=F -f fuzz_seconds=3600  # the fuzzers, an hour each
 #
 # or from the Actions tab (Run workflow). The runners' job-start hook (.github/runner/guard.sh)
 # refuses it as installed today: it runs only main's pushes and dispatches of the workflows it names,
@@ -49,6 +50,10 @@ on:
         description: "Application matrix (check T: minutes, longer while the rootfs is built)"
         type: boolean
         default: false
+      fuzz_seconds:
+        description: Seconds check F fuzzes each parser (empty for 30; with letters=F, a long campaign)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -73,3 +78,4 @@ jobs:
       windows: ${{ inputs.windows }}
       go: ${{ inputs.go }}
       apps: ${{ inputs.apps }}
+      fuzz_seconds: ${{ inputs.fuzz_seconds }}

@@ -75,8 +75,8 @@ that it can resume on another machine: the default is the best named baseline th
 needs `--same-cpu`. Without `--exit` the process runs on after the snapshot. When no snapshot can
 be taken, `vmia snapshot` says why (`no snapshot: ...`), exits 1, and the process runs on. The
 same file restores in the Windows x64 worker, and in the x86_64 slice of macOS's universal `vmia`
-(Rosetta, or an Intel Mac; run on GitHub's hosted runners only: `tests/migrate/hosts.sh` carries
-one between hosts by hand) (`runtime/refactor/11-snapshot.md`,
+(Rosetta, or an Intel Mac; run on GitHub's hosted runners only, by `tests/release/macos_cross.sh`;
+`tests/migrate/hosts.sh` carries one between hosts by hand) (`runtime/refactor/11-snapshot.md`,
 "跨主机迁移").
 
 ### Options of `vmia run`
@@ -91,7 +91,7 @@ one between hosts by hand) (`runtime/refactor/11-snapshot.md`,
 | `-w DIR`, `-e NAME[=VALUE]`, `--user UID[:GID]` | working directory, environment, identity |
 | `--name NAME` | the name `vmia exec`, `vmia snapshot` and `vmia stop` find the instance by |
 | `-t`, `--tty-size COLSxROWS` | a terminal for the guest: the caller's own, or where vmia makes one (WebAssembly) one of that size |
-| `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has; `host` cannot be snapshotted for another machine |
+| `--cpu BASELINE\|host` | CPU the guest sees: `x86-64-v2`, `x86-64-v3-crypto`, …; default: the best named one the host has (WebAssembly: `x86-64-v2`, and nothing above `x86-64-v3-crypto`); `host` cannot be snapshotted for another machine |
 | `--engine auto\|hv\|shadow` | execution engine: `auto` (host default), `hv` (Apple `Hypervisor.framework` M:N engine on macOS arm64), or `shadow` |
 | `--egress SETTING` | `deny`, `socks5://HOST:PORT` or `http://HOST:PORT`; default is direct; on WebAssembly `wss://RELAY/`, a Wisp relay (`runtime/refactor/40-wisp.md`) |
 | `-p HOST_PORT:GUEST_PORT` | publish a guest port on the host |
@@ -104,10 +104,10 @@ The only environment variable vmia reads for itself is `VMIA_HOME`, its state di
 the sockets of named instances and the translations kept between runs.
 
 `vmia ps` lists the running instances that have a name, and `vmia stop NAME` ends one.
-`vmia exec [-i] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
+`vmia exec [-i] [-t] [-w DIR] [-e ...] [--user ...] NAME PROGRAM [ARG...]` starts one more process in a
 named instance: it has no parent there and a session of its own, its
 environment is built as `vmia run` builds one (not the instance's), stdin is `/dev/null` unless
-`-i`, and its exit status is vmia's. `-t` is not there yet; on Windows it has run under wine
+`-i`, and its exit status is vmia's; `-t` gives it a terminal (run on Linux). On Windows it has run under wine
 only (locally), and on macOS it is compiled only (`runtime/refactor/31-cli.md`, section 5.1). On Linux, images (but the
 default environment's) are not there yet: vmia says so and exits.
 
@@ -140,11 +140,11 @@ they point `images/default/rootfs` at `VMIA_TEST_ROOTFS`. On Windows the image i
 | Host | Guest | How to build | State |
 | --- | --- | --- | --- |
 | Linux x86-64 | x86-64 | `runtime/tools/build_linux.sh` | runs here as `vmia`; the reference for every other host |
-| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/tools/build_macos.sh` (arm64 `vmia`, also its instances' worker), `runtime/tools/build_macos_rosetta.sh` (x86-64 `vmia`); needs Xcode. The release's archive is cross-built on Linux (`runtime/tools/build_macos_cross.sh`): one universal `vmia`, the two slices joined by `runtime/tools/macho_fat.py`; the arm64 slice starts its own x86_64 slice for an x86-64 guest (`host/darwin/launch.c`, `runtime/refactor/06-hosts.md` section 6.4.7). Rosetta hides AVX, AVX2, FMA and the rest from CPUID and runs no XSAVEOPT (macOS 26) or no XSAVE family at all (macOS 15): the x86_64 slice records what Rosetta executes (`host/darwin/rosetta_cpu.c`) and emulates the guest's XSAVE family, so the Linux default `x86-64-v3-crypto` snapshots are meant to restore there (run on Linux with `--debug shadow-emulate-xsave` only) | the release is compiled only: cross-built; CI runs it on GitHub's hosted `macos-15` and `macos-26` runners (VMs: `tests/release/macos_cross.sh` in `suites.yml` and `release.yml`; no recorded run yet), never on a user's Mac; the development suites (`moon run vmia:live-macos`) run on an M1 Max, by hand. CI compiles the Xcode build on `macos-15` (`ci.yml`, `macos-xcode`: compile only) |
-| macOS Intel | x86-64 | the same universal `vmia`: its x86_64 slice runs natively | a new claim, checked only by CI on GitHub's hosted `macos-15-intel` and `macos-26-intel` runners (VMs, the same `tests/release/macos_cross.sh`; no recorded run yet), never on a physical Intel Mac; no development suite runs there |
+| macOS Apple Silicon | AArch64, and x86-64 through Rosetta | `runtime/tools/build_macos.sh` (arm64 `vmia`, also its instances' worker), `runtime/tools/build_macos_rosetta.sh` (x86-64 `vmia`); needs Xcode. The release's archive is cross-built on Linux (`runtime/tools/build_macos_cross.sh`): one universal `vmia`, the two slices joined by `runtime/tools/macho_fat.py`; the arm64 slice starts its own x86_64 slice for an x86-64 guest (`host/darwin/launch.c`, `runtime/refactor/06-hosts.md` section 6.4.7). Rosetta hides AVX, AVX2, FMA and the rest from CPUID and runs no XSAVEOPT (macOS 26) or no XSAVE family at all (macOS 15): the x86_64 slice records what Rosetta executes (`host/darwin/rosetta_cpu.c`) and emulates the guest's XSAVE family, so the Linux default `x86-64-v3-crypto` snapshots restore there (`--debug shadow-emulate-xsave` forces the emulation on Linux) | the release is cross-built; CI runs it on GitHub's hosted `macos-15` and `macos-26` runners (VMs: `tests/release/macos_cross.sh` in `suites.yml` and `release.yml`): on `macos-15` AArch64 guests and the restores of the browser page's and the Linux default's snapshots have passed, some steps are still being fixed; never on a user's own Mac; the development suites (`moon run vmia:live-macos`) run on an M1 Max, by hand. CI compiles the Xcode build on `macos-15` (`ci.yml`, `macos-xcode`: compile only) |
+| macOS Intel | x86-64 | the same universal `vmia`: its x86_64 slice runs natively | run only by CI on GitHub's hosted `macos-15-intel` and `macos-26-intel` runners (VMs, the same `tests/release/macos_cross.sh`), where it is still being fixed; never on a physical Intel Mac; no development suite runs there |
 | Windows x64 | x86-64 | `runtime/tools/build_windows.sh` (zig) | CI runs it on a real Windows machine on each push to main (the `windows` job of `suites.yml`): the guest smoke test (`tests/windows/native_smoke.py`) and migration between Linux, Windows and WebAssembly (`tests/migrate/across.py`). The runner is a service in Session 0, so it runs the engine-test build (`vmia-engine-test.exe`), which runs without the AppContainer as `--sandbox none` does: the default sandbox users get is not exercised there. Wine runs checks S, N and M locally, not in CI |
 | Windows ARM64 | AArch64 | `runtime/tools/build_windows.sh --arch aarch64` | links; has not been run |
-| WebAssembly (Node, a browser page) | x86-64, on the IR interpreter | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it; `runtime/tools/build_web.sh ROOTFS OUT` makes the page's static directory, `node runtime/embed/web/serve.mjs OUT` serves it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; the page runs a login shell on a terminal in headless Chromium (check H, `tests/web/run.sh`); outbound TCP and DNS through a Wisp relay (`--egress wss://...`; the page's default relay from `build_web.sh --wisp`, or `?wisp=`; Node relay `runtime/embed/wisp/server.mjs`, Cloudflare Worker `runtime/embed/wisp/cloudflare/`; no UDP but DNS; `runtime/refactor/40-wisp.md`); an iPhone (iOS 27.2.1, in an app's web view) runs it with code made ahead of time; Firefox and other devices not tried (`runtime/refactor/39-terminals.md` section 6, `39-aot.md` section 10.7) |
+| WebAssembly (Node, a browser page) | x86-64, on the IR interpreter: it executes all of x86-64-v3-crypto, so snapshots of the native default restore there, but its own guests see x86-64-v2 unless `--cpu` (`runtime/refactor/34-wasm.md` section 5.4) | `runtime/tools/build_wasm.sh` (zig) writes `vmia.wasm`; `runtime/embed/js/node.mjs` runs it; `runtime/tools/build_web.sh ROOTFS OUT` makes the page's static directory, `node runtime/embed/web/serve.mjs OUT` serves it | runs here in Node: check V (`tests/wasm/run.sh`) runs `busybox sh -c 'ls / \| wc -l'` and a few more against the native answers; the page runs a login shell on a terminal in headless Chromium (check H, `tests/web/run.sh`); outbound TCP and DNS through a Wisp relay (`--egress wss://...`; the page's default relay from `build_web.sh --wisp`, or `?wisp=`; Node relay `runtime/embed/wisp/server.mjs`, Cloudflare Worker `runtime/embed/wisp/cloudflare/`; no UDP but DNS; `runtime/refactor/40-wisp.md`); an iPhone (iOS 27.2.1, in an app's web view) runs it with code made ahead of time; Firefox and other devices not tried (`runtime/refactor/39-terminals.md` section 6, `39-aot.md` section 10.7) |
 | iOS (in an app) | AArch64 | check G (`ios-aarch64-worker`, a static library; `worker/ios_aarch64.h`) | compiles for aarch64-ios against zig's Darwin headers; runs in the iOS Simulator on a Mac (`moon run vmia:live-ios-sim`, by hand, not in CI); has not been run on a device, which needs the threaded tier (`runtime/refactor/06-hosts.md` section 6.4) |
 
 Per-capability results: `tests/elf-runtime/BASELINE.md` and `tests/matrix/CAPABILITY_MATRIX.md`. There is no Android host. macOS and iOS are one
@@ -153,6 +153,13 @@ generate code), decided at run time (`host/darwin/host_abilities.h`), not `#if T
 
 All runtime code lives under `runtime/` (the historical compatibility tree was archived at the
 `legacy-archive` git tag).
+
+The project's homepage, https://wisp.me/ and /zh/, is `website/` at the top of the repository, not
+under `runtime/`: plain HTML and CSS built by `website/build.py`, served by its own Worker and
+deployed by `.github/workflows/website.yml` on each change to `website/` and each release
+(`website/README.md`; `runtime/refactor/51-release.md`, section 4.3). It holds no runtime code, so
+`sources.txt` and `tools/check_layout.sh` do not cover it; checks A (`tests/website/test_home.py`)
+and H (`tests/website/home.mjs`) do.
 
 ## Layout of `runtime/`
 
@@ -196,23 +203,39 @@ moon run vmia:build-all          # parallel cross-compile of all host targets (i
 moon run vmia:live-wasm-node     # vmia.wasm in Node (smoke + fork+exec + threads + self-migrate)
 moon run vmia:live-wasm-mt-node  # vmia-mt.wasm in Node worker_threads (nproc>1 + fork+exec + 4-thread M:N)
 moon run vmia:live-macos         # full local macOS suite (shadow + hv + Rosetta + GPU/Audio/GUI/pack/migrate)
-moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + wasm/wasm-mt)
+moon run vmia:ci-linux           # exact GitHub Actions Linux CI suite (check-quick + check_build + sanitizers + leaks + static analysis + fuzzing + wasm/wasm-mt)
 moon run vmia:ci-macos           # exact GitHub Actions macOS CI suite (headless shadow/rosetta + wasm/wasm-mt)
 moon run vmia:ci-wine            # the Windows worker under wine (S, N, M), locally
 moon run vmia:ci-go              # exact GitHub Actions Go preemption & stress suite (U)
 ```
 
-`.github/workflows/ci.yml` runs what `check_build.sh --all-quick` runs on GitHub's hosted runners,
-for every push to main and every pull request, forks' included.
+CI is split by whether a check's result depends on the machine (`runtime/refactor/53-merge-queue.md`,
+section 6). `.github/workflows/ci.yml` runs, on GitHub's hosted runners, for every push to main,
+every pull request (forks' included) and every queue candidate, what depends on the CPU and the
+kernel: E, X and L, and beside them the quick machine-independent checks a fork's pull request must
+not skip (A, B, C, D, G, W, R), in seven jobs at once: `A,B,C,D,E,R`, `G,W`, `X`, and L in four
+shards (`LINUX_TEST_SHARD=I/N`, `tests/linux/shard.sh`); `linux` passes when they all did. On
+`ubuntu-24.04-arm` it runs E, X, L (one job) and V (another) as `check_build.sh` does on an AArch64
+Linux host (L there is the Linux AArch64 worker's guests, `tests/linux/aarch64.sh`); those jobs do
+not gate yet. GitHub runs at most 20 hosted jobs at once for the whole repository, so a pull request
+gets 11 jobs, and a newer push to it cancels its older run (never a run of main or of the queue). Once a day it runs the same
+on ubuntu-22.04, ubuntu-24.04 and ubuntu-24.04-arm, gating nothing. Everything else (V on
+x86-64, sanitizers and leaks, the external suites, the Windows runner, migration) runs on the
+project's own runners only.
 
-main changes only through GitHub's merge queue (`runtime/refactor/53-merge-queue.md`): push a
-branch, open a pull request into main and enable auto-merge; the queue runs `runtime.yml`'s suites
-(Linux, Go, the Windows runner, migration; it calls `suites.yml`) and `ci.yml` on the candidate
-commit, and main moves only when the required checks (`merge queue`, `linux`) pass. Locally, check A
-and the letters of what you changed are enough before the pull request. The project's runners are
-shared with other projects, and their job-start hook (`.github/runner/guard.sh`, installed by the
-host's administrator) runs only reviewed code: the maintainer's queue candidates, pushes to main, a
-manual run on main and release tags. The macOS jobs run after the commit is on main.
+main changes only through pull requests (`runtime/refactor/53-merge-queue.md`): push a branch of
+this repository, open a pull request into main and enable auto-merge. `runtime.yml` runs its suites
+(Linux, Go, the Windows runner, migration; it calls `suites.yml`) on the pull request's merge with
+main and `ci.yml` runs on GitHub's runners; main moves only when the required checks (`merge queue`,
+`linux`) pass. Locally, check A and the letters of what you changed are enough before the pull
+request. The project's runners are shared with other projects, and their job-start hook
+(`.github/runner/guard.sh`, installed by the host's administrator) runs only reviewed code: the
+maintainer's pull requests from this repository's branches, pushes to main, a manual run on main,
+the nightly schedules on main and release tags. The macOS jobs run after the commit is on main.
+What users install follows release tags, not main: a `v*` tag publishes the GitHub Release and
+deploys play.wisp.me from the same tag, each night's prerelease `nightly` is main's newest commit
+whose suites passed, and a user-visible change adds a line to `CHANGELOG.md`'s `[Unreleased]`
+(`runtime/refactor/51-release.md`, sections 4 and 5.1).
 `.github/workflows/regression.yml` (the suites on any branch, tag or commit) is refused by that hook.
 
 Underlying scripts (still usable directly when running a single letter or sanitizer):
@@ -228,8 +251,13 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   overflows) and its leak checker; every `*_init` there needs its `*_destroy` before the test ends.
   The worker cannot run under AddressSanitizer (its shadow memory lies in the guest's arena), so
   check K builds it with LeakSanitizer alone (`SANITIZE=leak`, clang with `libclang-rt-18-dev`:
-  GCC 13's deadlocks in a forked child) and fails when any guest process leaks.
-  `tests/leak/run.sh` says what it covers and what it cannot.
+  GCC 13's deadlocks in a forked child) and fails when any guest process leaks, then with
+  UndefinedBehaviorSanitizer (`SANITIZE=undefined`, which has no shadow memory) and fails on any
+  report. `tests/leak/run.sh` and `tests/ubsan/run.sh` say what they cover and what they cannot.
+- Untrusted input. The parsers of what others send (snapshots, which the browser page shares by
+  link, rootfs packs, tar/gzip/zstd archives, ELF files, HTTP responses) are fuzzed with libFuzzer
+  under AddressSanitizer and UBSan: check F (`tests/fuzz/run.sh`, `runtime/refactor/54-fuzzing.md`).
+  A parser fix comes with its input in `tests/fuzz/regressions.py`.
 
 - Most checks beyond the unit tests need zig 0.15.2 (`pip install ziglang==0.15.2`, then
   `ZIG=.../ziglang/zig`), which builds the Linux worker against musl, cross-compiles the macOS and
@@ -246,6 +274,11 @@ sh runtime/tools/check_build.sh --only H     # the browser page in headless Chro
   guest between Linux, Windows and WebAssembly in six directions. That runner is a service in
   Session 0: it runs `vmia-engine-test.exe`, without the AppContainer (as `--sandbox none`), so the
   default sandbox is not exercised. N and M have no native run yet.
+- Static analysis: check J (`tools/static_analysis.sh`, `runtime/refactor/55-static-analysis.md`)
+  runs the Clang Static Analyzer and clang-tidy (the checks of `.clang-tidy`) over the Linux
+  worker and the core unit tests, and fails on any finding. A false positive gets the narrowest
+  honest suppression: an `assert` of the invariant the analyzer cannot see, or
+  `NOLINT(check): reason` for clang-tidy; there is no baseline to add to.
 - Performance: `tests/perf/README.md`; committed runs are in `tests/perf/results/`. Report a
   performance change as a ratio to native from an interleaved run, with the machine it ran on.
 

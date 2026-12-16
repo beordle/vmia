@@ -6,6 +6,7 @@
 #include "core/host_sync.h" // the clocks
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -31,9 +32,23 @@ void kernel_wake_forked(KernelWake *wake) {
     atomic_store(&wake->doorbell, -1);
     wake->relay = 0;
     wake->notify_sched = NULL;
-    for (size_t i = 0; i < KERNEL_WAKE_BUCKETS; ++i)
-        for (KernelWakeWatch *watch = wake->watches[i]; watch; watch = watch->next)
+    for (size_t i = 0; i < KERNEL_WAKE_BUCKETS; ++i) {
+        // A call's watch is another thread's here (the forking thread is in fork, not in a wait):
+        // unlinked without a look at its memory past the links, and with no disarm, since the
+        // doorbell it was armed under is the parent's.
+        KernelWakeWatch **link = &wake->watches[i], *prev = NULL;
+        while (*link) {
+            KernelWakeWatch *watch = *link;
+            if (watch->call) {
+                *link = watch->next;
+                if (watch->next) watch->next->prev = prev;
+                continue;
+            }
             kernel_wq_init(&watch->queue);
+            prev = watch;
+            link = &watch->next;
+        }
+    }
 }
 
 void kernel_wake_set_self(KernelWake *wake, int32_t pid, int64_t host) {
@@ -81,8 +96,9 @@ static KernelWakeWatch *first_watch(KernelWake *wake, const KernelWakePoint *poi
     return watch;
 }
 
-void kernel_wake_watch(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint *point) {
+static void watch_point(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint *point, int call) {
     watch->point = point;
+    watch->call = (uint8_t)call;
     watch->in_seen = atomic_load(&point->in);
     watch->out_seen = atomic_load(&point->out);
     kernel_wq_init(&watch->queue);
@@ -97,6 +113,14 @@ void kernel_wake_watch(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint
     else *head = watch;
     if (next) next->prev = watch;
     kernel_rwlock_write_unlock(&wake->lock);
+}
+
+void kernel_wake_watch(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint *point) {
+    watch_point(wake, watch, point, 0);
+}
+
+void kernel_wake_watch_call(KernelWake *wake, KernelWakeWatch *watch, KernelWakePoint *point) {
+    watch_point(wake, watch, point, 1);
 }
 
 static void unwatch(KernelWake *wake, KernelWakeWatch *watch, int disarm_last) {
@@ -471,6 +495,8 @@ void kernel_wake_notify(KernelWake *wake, KernelWakePoint *point, uint32_t event
     for (int word = 0; word < KERNEL_WAKE_DOORBELLS / 64; ++word) {
         uint64_t bits = atomic_load(&point->watchers[word]);
         while (bits) {
+            // A watcher's doorbell is a process's of the instance's wake: a point has none without one.
+            assert(wake);
             int bit = __builtin_ctzll(bits);
             bits &= bits - 1;
             int index = word * 64 + bit;

@@ -2,6 +2,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -10,6 +11,28 @@
 #include "core/task/image.h"
 #include "core/task/vdso.h"
 
+// Why fixed-address `image` did not load: where it is linked, and the host's memory that is there
+// (memory_x86_64.c: what the host had before the guest's low addresses were reserved).
+static const char *fixed_failure(DarwinX86Memory *address_space, const ElfImage *image, const MmSpace *space) {
+    uint64_t low, high, holder_start, holder_end;
+    unsigned tag;
+    char *failure = address_space->failure;
+    size_t room = sizeof(address_space->failure);
+    if (kernel_image_span(image, space->memory->page_size, &low, &high)) {
+        snprintf(failure, room, "Darwin cannot map this ELF at its linked address");
+    } else if (!darwin_x86_low_holder(low, high - low, &holder_start, &holder_end, &tag)) {
+        snprintf(failure, room,
+                 "Darwin cannot map this ELF at its linked address [0x%llx, 0x%llx): the host has memory at "
+                 "[0x%llx, 0x%llx), tag %u",
+                 (unsigned long long)low, (unsigned long long)high, (unsigned long long)holder_start,
+                 (unsigned long long)holder_end, tag);
+    } else {
+        snprintf(failure, room, "Darwin cannot map this ELF at its linked address [0x%llx, 0x%llx)",
+                 (unsigned long long)low, (unsigned long long)high);
+    }
+    return failure;
+}
+
 static const char *load_image(DarwinX86Memory *address_space, struct Instance *instance,
                               const KernelImageFile *file, ElfImage *image, GuestAddress *interpreter_base) {
     MmSpace space = image->fixed ? darwin_x86_memory_view(address_space) : address_space->space;
@@ -17,8 +40,8 @@ static const char *load_image(DarwinX86Memory *address_space, struct Instance *i
     address_space->loading_image = 1;
     int64_t bias = kernel_image_load(&space, instance, file, image, preferred, 0);
     address_space->loading_image = 0;
-    if (bias < 0) return image->fixed ? "Darwin cannot map this ELF at its linked address"
-                                      : "Darwin cannot allocate the PIE ELF image";
+    if (bias < 0 && image->fixed) return fixed_failure(address_space, image, &space);
+    if (bias < 0) return "Darwin cannot allocate the PIE ELF image";
     uint64_t mask = space.memory->page_size - 1;
     if (interpreter_base) {
         interpreter_base->value = (image->regions[0].start.value & ~mask) + (uint64_t)bias;
@@ -58,35 +81,24 @@ static int take_stack(void *context, uint64_t start, uint64_t size) {
     return 0;
 }
 
-// The stack (and its guard page below) of a process that can be snapshotted goes in the guest's
-// arena, where the layout puts it (core/mm/mm.h), so that a restore finds it free; the guard page is
-// then a region core/mm knows of, which nothing is placed over and a snapshot has. Any other
-// process's stack is where the host puts it, as before the arena one was verified on a Mac
-// (refactor/90-known-defects.md).
+// The stack and its guard page below go in the guest's arena, where core/mm's layout puts them,
+// in every process: a fork child of a process that can be snapshotted is a member of its snapshot
+// too, and a stack where the host's mmap put it (just above 4 GiB, where the host's own memory
+// goes) is taken in the process that restores it. The guard page is a region core/mm knows of,
+// which nothing is placed over and a snapshot has.
 static const char *build_stack(DarwinX86Memory *address_space, const KernelProgram *program,
                                GuestAddress interpreter_base, GuestAddress vdso,
                                const GuestCpuModel *model, GuestAddress *sp) {
     GuestMemory *memory = address_space->space.memory;
     size_t size = MM_STACK_BYTES;
     size_t page = memory->page_size;
-    unsigned char *stack;
-    if (address_space->snapshots) {
-        int64_t guard = mm_place_in(&address_space->space, 0, size + page, take_stack, NULL);
-        if (guard < 0) return "cannot reserve the Linux guest stack";
-        stack = (unsigned char *)(uintptr_t)guard + page;
-        if (mprotect(stack, size, PROT_READ | PROT_WRITE) ||
-            mm_record_map(memory, (uint64_t)guard, page, GUEST_ANONYMOUS)) {
-            munmap((void *)(uintptr_t)guard, size + page);
-            return "cannot map the Linux guest stack";
-        }
-    } else {
-        unsigned char *mapping = mmap(NULL, size + page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (mapping == MAP_FAILED) return "cannot reserve the Linux guest stack";
-        stack = mapping + page;
-        if (mprotect(stack, size, PROT_READ | PROT_WRITE)) {
-            munmap(mapping, size + page);
-            return "cannot map the Linux guest stack";
-        }
+    int64_t guard = mm_place_in(&address_space->space, 0, size + page, take_stack, NULL);
+    if (guard < 0) return "cannot reserve the Linux guest stack";
+    unsigned char *stack = (unsigned char *)(uintptr_t)guard + page;
+    if (mprotect(stack, size, PROT_READ | PROT_WRITE) ||
+        mm_record_map(memory, (uint64_t)guard, page, GUEST_ANONYMOUS)) {
+        munmap((void *)(uintptr_t)guard, size + page);
+        return "cannot map the Linux guest stack";
     }
     memory->stack = (GuestRegion){.start = {(uintptr_t)stack}, .size = size, .permissions = GUEST_READ | GUEST_WRITE};
     GuestCpuAux cpu;

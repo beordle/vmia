@@ -1320,7 +1320,7 @@ void kernel_signal_park(KernelTask *task, GuestContext *regs) {
     // The host's wait (HostThread.wait_signal) lets go of the locks kernel_current holds.
     KernelTask *current = kernel_current;
     kernel_current = task;
-    KernelHoldWait wait;
+    KernelHoldWait wait = {.deadline_ns = -1}; // no deadline until a hold sets one
     while (kernel_signal_hold(task, regs, &wait)) kernel_hold_wait(task, &wait);
     kernel_current = current;
 }

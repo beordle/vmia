@@ -21,7 +21,7 @@ static uintptr_t lookup(const X86ThreadState *state, uint64_t rip) {
     const uintptr_t *entries = (const uintptr_t *)(table + X86_TABLE_ENTRIES);
     for (unsigned way = 0; way < X86_TABLE_WAYS; ++way) {
         uintptr_t entry = __atomic_load_n(&entries[x86_table_slot(rip, way)], __ATOMIC_ACQUIRE);
-        const uint64_t *header = (const uint64_t *)(table + entry);
+        const uint64_t *header = (const uint64_t *)((uintptr_t)table + entry); // wraps (table_entry)
         if (entry && __atomic_load_n(header, __ATOMIC_ACQUIRE) == x86_table_key(rip))
             return (uintptr_t)header + X86_BLOCK_HEADER_BYTES;
     }

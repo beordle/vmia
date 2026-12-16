@@ -1,0 +1,538 @@
+{
+ "schema": "vmia-perf-matrix/1",
+ "keep": 10,
+ "series": {
+  "linux-aarch64-neoverse-v3-hosted": {
+   "meta": {
+    "platform": "linux",
+    "arch": "aarch64",
+    "cpu": "Neoverse-V3",
+    "kind": "hosted",
+    "commit": "d59a87edddc002cc63cf5075cb1036cea6a9e7aa",
+    "date": "2026-12-14T20:41:50Z"
+   },
+   "rounds": 1,
+   "cases": {
+    "cpu.dispatch": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 1.7607,
+     "mean": 1.7607,
+     "min": 1.7607,
+     "max": 1.7607
+    },
+    "cpu.fib": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 4.0675,
+     "mean": 4.0675,
+     "min": 4.0675,
+     "max": 4.0675
+    },
+    "cpu.interp": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 1.0146,
+     "mean": 1.0146,
+     "min": 1.0146,
+     "max": 1.0146
+    },
+    "cpu.jcc": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 0.9596,
+     "mean": 0.9596,
+     "min": 0.9596,
+     "max": 0.9596
+    },
+    "io.small-files": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/file",
+     "median": 5.5269,
+     "mean": 5.5269,
+     "min": 5.5269,
+     "max": 5.5269
+    },
+    "mem.page-fault": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 1.0141,
+     "mean": 1.0141,
+     "min": 1.0141,
+     "max": 1.0141
+    },
+    "net.tcp-latency": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 1.6393,
+     "mean": 1.6393,
+     "min": 1.6393,
+     "max": 1.6393
+    },
+    "proc.fork-exec": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 16.9298,
+     "mean": 16.9298,
+     "min": 16.9298,
+     "max": 16.9298
+    },
+    "proc.fork-exit-wait": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 23.2524,
+     "mean": 23.2524,
+     "min": 23.2524,
+     "max": 23.2524
+    },
+    "start.static": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 3.3423,
+     "mean": 3.3423,
+     "min": 3.3423,
+     "max": 3.3423
+    },
+    "sys.getpid": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 1.1611,
+     "mean": 1.1611,
+     "min": 1.1611,
+     "max": 1.1611
+    },
+    "sys.pipe-rw": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 1.7158,
+     "mean": 1.7158,
+     "min": 1.7158,
+     "max": 1.7158
+    }
+   }
+  },
+  "linux-x86_64-amd-epyc-7763-hosted": {
+   "meta": {
+    "platform": "linux",
+    "arch": "x86_64",
+    "cpu": "AMD EPYC 7763 64-Core Processor",
+    "kind": "hosted",
+    "commit": "d59a87edddc002cc63cf5075cb1036cea6a9e7aa",
+    "date": "2026-12-14T20:43:04Z"
+   },
+   "rounds": 1,
+   "cases": {
+    "cpu.dispatch": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 1.5644,
+     "mean": 1.5644,
+     "min": 1.5644,
+     "max": 1.5644
+    },
+    "cpu.fib": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ms",
+     "median": 1.5865,
+     "mean": 1.5865,
+     "min": 1.5865,
+     "max": 1.5865
+    },
+    "cpu.interp": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ms",
+     "median": 1.2942,
+     "mean": 1.2942,
+     "min": 1.2942,
+     "max": 1.2942
+    },
+    "cpu.jcc": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ms",
+     "median": 1.1702,
+     "mean": 1.1702,
+     "min": 1.1702,
+     "max": 1.1702
+    },
+    "io.small-files": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ns/file",
+     "median": 5.893,
+     "mean": 5.893,
+     "min": 5.893,
+     "max": 5.893
+    },
+    "mem.page-fault": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 1.0074,
+     "mean": 1.0074,
+     "min": 1.0074,
+     "max": 1.0074
+    },
+    "net.tcp-latency": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 1.4662,
+     "mean": 1.4662,
+     "min": 1.4662,
+     "max": 1.4662
+    },
+    "proc.fork-exec": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 11.6402,
+     "mean": 11.6402,
+     "min": 11.6402,
+     "max": 11.6402
+    },
+    "proc.fork-exit-wait": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 13.983,
+     "mean": 13.983,
+     "min": 13.983,
+     "max": 13.983
+    },
+    "start.static": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 4.488,
+     "mean": 4.488,
+     "min": 4.488,
+     "max": 4.488
+    },
+    "sys.getpid": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 0.12,
+     "mean": 0.12,
+     "min": 0.12,
+     "max": 0.12
+    },
+    "sys.pipe-rw": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 0.9666,
+     "mean": 0.9666,
+     "min": 0.9666,
+     "max": 0.9666
+    }
+   }
+  },
+  "linux-x86_64-amd-epyc-9754-self-hosted": {
+   "meta": {
+    "platform": "linux",
+    "arch": "x86_64",
+    "cpu": "AMD EPYC 9754 128-Core Processor",
+    "kind": "self-hosted",
+    "commit": "d59a87edddc002cc63cf5075cb1036cea6a9e7aa",
+    "date": "2026-12-14T21:31:46Z"
+   },
+   "rounds": 1,
+   "cases": {
+    "cpu.dispatch": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 1.5,
+     "mean": 1.5,
+     "min": 1.5,
+     "max": 1.5
+    },
+    "cpu.fib": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 1.1107,
+     "mean": 1.1107,
+     "min": 1.1107,
+     "max": 1.1107
+    },
+    "cpu.interp": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 1.0467,
+     "mean": 1.0467,
+     "min": 1.0467,
+     "max": 1.0467
+    },
+    "cpu.jcc": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 1.0585,
+     "mean": 1.0585,
+     "min": 1.0585,
+     "max": 1.0585
+    },
+    "io.small-files": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/file",
+     "median": 6.9403,
+     "mean": 6.9403,
+     "min": 6.9403,
+     "max": 6.9403
+    },
+    "mem.page-fault": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 1.0101,
+     "mean": 1.0101,
+     "min": 1.0101,
+     "max": 1.0101
+    },
+    "net.tcp-latency": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 2.2361,
+     "mean": 2.2361,
+     "min": 2.2361,
+     "max": 2.2361
+    },
+    "proc.fork-exec": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 19.232,
+     "mean": 19.232,
+     "min": 19.232,
+     "max": 19.232
+    },
+    "proc.fork-exit-wait": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 23.778,
+     "mean": 23.778,
+     "min": 23.778,
+     "max": 23.778
+    },
+    "start.static": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 4.2272,
+     "mean": 4.2272,
+     "min": 4.2272,
+     "max": 4.2272
+    },
+    "sys.getpid": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 0.0774,
+     "mean": 0.0774,
+     "min": 0.0774,
+     "max": 0.0774
+    },
+    "sys.pipe-rw": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 0.9203,
+     "mean": 0.9203,
+     "min": 0.9203,
+     "max": 0.9203
+    }
+   }
+  },
+  "wasm-node-x86_64-amd-epyc-7763-hosted": {
+   "meta": {
+    "platform": "wasm-node",
+    "arch": "x86_64",
+    "cpu": "AMD EPYC 7763 64-Core Processor",
+    "kind": "hosted",
+    "commit": "d59a87edddc002cc63cf5075cb1036cea6a9e7aa",
+    "date": "2026-12-14T20:44:25Z"
+   },
+   "rounds": 1,
+   "cases": {
+    "cpu.dispatch": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 7.3713,
+     "mean": 7.3713,
+     "min": 7.3713,
+     "max": 7.3713
+    },
+    "cpu.fib": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 16.8496,
+     "mean": 16.8496,
+     "min": 16.8496,
+     "max": 16.8496
+    },
+    "cpu.interp": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 10.2008,
+     "mean": 10.2008,
+     "min": 10.2008,
+     "max": 10.2008
+    },
+    "cpu.jcc": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ms",
+     "median": 8.146,
+     "mean": 8.146,
+     "min": 8.146,
+     "max": 8.146
+    },
+    "io.small-files": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/file",
+     "median": 140.8549,
+     "mean": 140.8549,
+     "min": 140.8549,
+     "max": 140.8549
+    },
+    "mem.page-fault": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 4.1139,
+     "mean": 4.1139,
+     "min": 4.1139,
+     "max": 4.1139
+    },
+    "net.tcp-latency": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 0.8803,
+     "mean": 0.8803,
+     "min": 0.8803,
+     "max": 0.8803
+    },
+    "proc.fork-exec": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 43.6007,
+     "mean": 43.6007,
+     "min": 43.6007,
+     "max": 43.6007
+    },
+    "proc.fork-exit-wait": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 44.4525,
+     "mean": 44.4525,
+     "min": 44.4525,
+     "max": 44.4525
+    },
+    "start.static": {
+     "n": 1,
+     "noisy": 0,
+     "failed": 0,
+     "unit": "ms",
+     "median": 83.4242,
+     "mean": 83.4242,
+     "min": 83.4242,
+     "max": 83.4242
+    },
+    "sys.getpid": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 15.3361,
+     "mean": 15.3361,
+     "min": 15.3361,
+     "max": 15.3361
+    },
+    "sys.pipe-rw": {
+     "n": 1,
+     "noisy": 1,
+     "failed": 0,
+     "unit": "ns/op",
+     "median": 8.39,
+     "mean": 8.39,
+     "min": 8.39,
+     "max": 8.39
+    }
+   }
+  }
+ }
+}

@@ -122,6 +122,35 @@ static int pts_path(const KernelDevFs *fs, const char *name, uint32_t *number) {
     return 3;
 }
 
+void kernel_devfs_give_terminal(KernelDevFs *fs, const GuestFdResource *file) {
+    enum { PTS_MAJOR = 136, PTS_MAJORS = 8 };
+    int master = 0;
+    uint32_t id = file->ops && file->ops->terminal ? file->ops->terminal(file->metadata, &master) : 0;
+    uint32_t major_number = (id >> 8) & 0xfff, minor_number = (id & 0xff) | ((id >> 12) & 0xfff00);
+    if (!id || master || major_number < PTS_MAJOR || major_number >= PTS_MAJOR + PTS_MAJORS) return;
+    uint32_t number = (major_number - PTS_MAJOR) * 256 + minor_number;
+    for (unsigned index = 0; index < fs->given_terminal_count && index < KERNEL_DEVFS_GIVEN_TERMINALS; ++index)
+        if (fs->given_terminals[index] == number) return;
+    if (fs->given_terminal_count < KERNEL_DEVFS_GIVEN_TERMINALS)
+        fs->given_terminals[fs->given_terminal_count++] = number;
+}
+
+// KernelFsOps.hides: with devpts, every name below pts/ is the instance's, but for the host's
+// terminals it was given (KernelDevFs.given_terminals). Linux's devpts of a container names only its
+// own pseudo-terminals; a pts/N of another program's on the host is not the guest's to see.
+static int devfs_hides(void *instance, const char *path) {
+    const KernelDevFs *fs = instance;
+    if (!fs->pseudo_terminals || strncmp(path, "pts/", 4)) return 0;
+    const char *digits = path + 4;
+    uint64_t number = 0;
+    const char *p = digits;
+    for (; *p >= '0' && *p <= '9' && number <= UINT32_MAX; ++p) number = number * 10 + (uint64_t)(*p - '0');
+    if (p == digits || *p || (digits[0] == '0' && digits[1])) return 1;
+    for (unsigned index = 0; index < fs->given_terminal_count && index < KERNEL_DEVFS_GIVEN_TERMINALS; ++index)
+        if (fs->given_terminals[index] == number) return 0;
+    return 1;
+}
+
 // Whether devfs defines `name` (a path below /dev) itself. The rest of /dev, terminals among
 // them, are the host's devices.
 static int defines(const KernelDevFs *fs, const char *name) {
@@ -834,6 +863,7 @@ const KernelFsOps kernel_devfs_ops = {
     .describe = devfs_describe,
     .describe_file = devfs_describe_file,
     .owns = devfs_owns,
+    .hides = devfs_hides,
     .adopt_description = devfs_adopt_description,
     .node_of = devfs_node_of,
     .node_release = devfs_node_release,

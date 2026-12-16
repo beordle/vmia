@@ -25,6 +25,7 @@
 #include "core/util/debug_options.h"
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
+#include "core/task/clock.h"
 #include "core/host.h"
 #include "core/snapshot/lazy.h"
 #include "core/task/sys_signal.h"
@@ -63,18 +64,21 @@ static void *allocate_code(uintptr_t address, size_t size) {
     // Reserve without overwriting an existing mapping, then install the alias over our reservation.
     mach_port_t task = mach_task_self();
     mach_vm_address_t execution = address;
-    if (mach_vm_allocate(task, &execution, size, address ? VM_FLAGS_FIXED : VM_FLAGS_ANYWHERE))
-        return NULL;
+    // Near a program at low addresses the range may be the guest's reservation (memory_x86_64.c).
+    if (mach_vm_allocate(task, &execution, size, address ? VM_FLAGS_FIXED : VM_FLAGS_ANYWHERE)) {
+        if (!address || darwin_x86_low_claim(address, size)) return NULL;
+        execution = address;
+    }
     void *writable = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (writable == MAP_FAILED) {
-        mach_vm_deallocate(task, execution, size);
+        darwin_x86_low_release(execution, size);
         return NULL;
     }
     vm_prot_t current, maximum;
     if (mach_vm_remap(task, &execution, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, task,
                       (uintptr_t)writable, FALSE, &current, &maximum, VM_INHERIT_NONE) ||
         mprotect((void *)(uintptr_t)execution, size, PROT_NONE)) {
-        mach_vm_deallocate(task, execution, size);
+        darwin_x86_low_release(execution, size);
         munmap(writable, size);
         return NULL;
     }
@@ -95,7 +99,7 @@ static unsigned char *writable_code(void *address, size_t size) {
 static void release_code(void *address, size_t size) {
     CodeBank *bank = bank_for(address);
     munmap(bank->writable, size);
-    munmap(address, size);
+    darwin_x86_low_release((uintptr_t)address, size);
     *bank = (CodeBank){0};
 }
 
@@ -247,6 +251,7 @@ const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *pol
     if (slot != &probe) return "Darwin pthread slot is unavailable through x86 GS";
     x86_darwin_state_offset = (uint32_t)(state_key * sizeof(void *));
     X86ShadowHost host = {
+        .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
         .memory = memory,
         .allocate_code = allocate_code,
         .commit_code = commit_code,

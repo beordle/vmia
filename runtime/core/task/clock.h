@@ -8,8 +8,13 @@
 // another, never sees them go back: the restore sets the offset to the guest time the snapshot was
 // taken at minus the new host's monotonic time. CLOCK_REALTIME is the host's: wall-clock time is
 // the same everywhere. The offset is zero until a restore sets it. It is the instance's: every
-// process of one instance has the same offset, which fork copies and each process's snapshot
-// records.
+// process of one instance has the same offset, which fork copies, the instance's shared memory
+// gives a process that joins it (KernelClockShare, below), and each process's snapshot records.
+//
+// The host's own deadlines (rate limits, polls, watchdogs, the engine's pace) are on the host's
+// clock (host_clock_monotonic_ns): a restore moves the guest's, and a host deadline taken on it
+// before the restore and compared after would be off by as much (refactor/11-snapshot.md, "宿主一侧
+// 的期限用哪个时钟").
 //
 // Everything in core/ measures time with kernel_clock_monotonic_ns, which is the guest's clock:
 // what the guest reads (clock_gettime, the vDSO's data page, emulated RDTSC, /proc/uptime), the
@@ -62,6 +67,28 @@ int64_t host_clock_coarse_ns(void);
 // The offset of the guest's monotonic clocks from the host's, and setting it (a restore does).
 int64_t kernel_clock_offset_ns(void);
 void kernel_clock_set_offset_ns(int64_t offset);
+
+// The instance's offset, in its shared memory (KernelInstanceShared.clock), for the processes that
+// do not get it from a parent: a fork copies its parent's offset with its memory, but a process that
+// joins a restored instance by itself (`vmia exec`, Darwin's exec workers, a session's other
+// members) starts with none. A restore publishes the offset it sets (kernel_clock_restore); a
+// process that joins the instance takes it (kernel_clock_join, from kernel_local_instance_init).
+// Zeroed: nothing published, the host's clock is the instance's.
+typedef struct {
+    _Atomic int64_t offset;
+    _Atomic uint32_t state; // 0 none, 1 being published, 2 published
+} KernelClockShare;
+
+// Takes the instance's offset when a restore has published one; otherwise keeps this process's.
+void kernel_clock_join(KernelClockShare *share);
+// Whether a restore has published the instance's offset.
+int kernel_clock_published(KernelClockShare *share);
+// A restore: the guest's monotonic clock goes on from `guest_ns`, the snapshot's time. The offset
+// is published in `share` (NULL: an instance of this process alone) as the instance's. A session's
+// members each restore their own snapshot's time, taken moments apart: the first to publish sets the
+// offset, and each later one makes it the larger of the two (no member's clock goes back), takes it
+// and so has the latest; kernel_clock_join after all of them did gives every member the same clock.
+void kernel_clock_restore(KernelClockShare *share, int64_t guest_ns);
 
 // Whether `clock` (a Linux clock id) is one of the guest's monotonic clocks, which carry the
 // offset.

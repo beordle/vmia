@@ -51,6 +51,14 @@
 //                           on through a third; prints "ready" and waits for GO_FILE; then a
 //                           child finds each lock held ("locks kept: DIR" and "locks kept: shm")
 //                           and prints "PASSED"
+//   snapshot peer-clock FILE  prints "ready", then waits for FILE to hold a time of CLOCK_MONOTONIC
+//                           that another process of the instance wrote (clock-now): its own clock,
+//                           read after, must not be behind it. Prints "peer clock kept" or "peer
+//                           clock ahead by N ns". One instance has one monotonic clock: a process
+//                           that joined the restored instance by itself (`vmia exec`) reads it too.
+//                           Then the same of a program it starts with posix_spawn ("spawned clock
+//                           kept")
+//   snapshot clock-now FILE writes its CLOCK_MONOTONIC time to FILE (through FILE.new, renamed)
 //
 // Output goes straight to descriptor 1 (dprintf), so that no stdio buffer is in a snapshot.
 
@@ -82,6 +90,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <spawn.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -139,6 +148,55 @@ static int counter(int count) {
     syscall(SYS_arch_prctl, 0x1004 /* ARCH_GET_GS */, &gs);
     dprintf(1, "gs %s\n", gs == (unsigned long)gs_target ? "kept" : "lost");
     dprintf(1, "done\n");
+    return 0;
+}
+
+// Whether the time in `file` is not ahead of this process's clock, read after it: "WHO clock kept",
+// or how far ahead it is.
+static int peer_behind(const char *who, const char *file) {
+    char text[32] = "";
+    int fd = open(file, O_RDONLY);
+    ssize_t got = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (got <= 0) return -1;
+    int64_t peer = strtoll(text, NULL, 10), own = monotonic_ns();
+    if (own >= peer) dprintf(1, "%s clock kept\n", who);
+    else dprintf(1, "%s clock ahead by %lld ns\n", who, (long long)(peer - own));
+    return own >= peer ? 0 : 1;
+}
+
+static int peer_clock(const char *file) {
+    dprintf(1, "ready\n");
+    int result = -1;
+    for (int tries = 0; tries < 3000 && result < 0; ++tries) { // 60 seconds
+        result = peer_behind("peer", file);
+        if (result < 0) pause_ms(20);
+    }
+    if (result < 0) {
+        dprintf(1, "no peer time\n");
+        return 1;
+    }
+    // A program this process starts with posix_spawn (vfork and execve: on Linux a worker of the
+    // zygote's, which was forked before the restore) reads the same clock.
+    char spawned[4096];
+    snprintf(spawned, sizeof(spawned), "%s.spawn", file);
+    char *arguments[] = {"snapshot", "clock-now", spawned, NULL};
+    pid_t child;
+    int status = 0;
+    if (posix_spawn(&child, "/proc/self/exe", NULL, NULL, arguments, environ) ||
+        waitpid(child, &status, 0) != child || status) {
+        dprintf(1, "cannot spawn\n");
+        return 1;
+    }
+    return peer_behind("spawned", spawned) || result;
+}
+
+static int clock_now(const char *file) {
+    char name[4096], text[32];
+    snprintf(name, sizeof(name), "%s.new", file);
+    int length = snprintf(text, sizeof(text), "%lld\n", (long long)monotonic_ns());
+    int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || write(fd, text, (size_t)length) != length || close(fd) || rename(name, file)) return 1;
     return 0;
 }
 
@@ -642,6 +700,8 @@ int main(int argc, char **argv) {
     last_ns = monotonic_ns();
     if (argc == 2 && !strcmp(argv[1], "lazy-readers")) return lazy_readers();
     if (argc == 3 && !strcmp(argv[1], "counter")) return counter(atoi(argv[2]));
+    if (argc == 3 && !strcmp(argv[1], "peer-clock")) return peer_clock(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "clock-now")) return clock_now(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "open-file")) return open_file(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "state")) return state(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "signal")) return signal_frame(argv[2]);

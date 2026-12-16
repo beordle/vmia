@@ -12,6 +12,7 @@
 #endif
 
 #include "core/event/waiter.h"
+#include "core/host_memory.h"
 #include "core/event/wake.h"
 #include "core/instance/process_table.h"
 #include "core/linux_errno.h"
@@ -104,7 +105,7 @@ int posix_snapshot_leader_prepare(Instance *inst, int same_cpu, const uint32_t *
     KernelWakeWatch watch = {0};
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
-    kernel_wake_watch(inst->wake, &watch, &coord->wake);
+    kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
 
     coord->same_cpu = (uint32_t)same_cpu;
     coord->member_count = count;
@@ -291,7 +292,7 @@ void posix_snapshot_leader_abort(Instance *inst, unsigned count) {
     KernelWakeWatch watch = {0};
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
-    kernel_wake_watch(inst->wake, &watch, &coord->wake);
+    kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
 
     atomic_store_explicit(&coord->state, SNAPSHOT_COORD_ABORT, memory_order_release);
     coord_ring(inst);
@@ -330,6 +331,24 @@ static int peer_tmp_emit(void *opaque, const void *data, size_t size) {
     return 0;
 }
 
+// The stream a peer's image is written to, for the broker: a host memory object (core/host_memory.h),
+// as the guest's tmpfs files are. That is a memfd on Linux, and on macOS an unlinked
+// /tmp/vmia-tmpfs.* file, the one place the worker's Seatbelt profile lets it make a file
+// (host/darwin/sandbox.c). Not tmpfile(): on macOS it makes /tmp/tmp.*, which that profile denies
+// (EPERM). NULL, with errno set, when there is none.
+static FILE *peer_stream(void) {
+    int64_t handle;
+    // A failure leaves the host's errno (memfd_create's or mkstemp's) as it was.
+    if (host_memory_create(0, &handle)) return NULL;
+    FILE *stream = fdopen((int)handle, "w+b");
+    if (!stream) {
+        int error = errno;
+        close((int)handle);
+        errno = error;
+    }
+    return stream;
+}
+
 static void peer_capture_acquire(KernelSnapshotCoord *coord) {
     const uint32_t max_parallel = 8;
     for (;;) {
@@ -355,6 +374,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
     KernelSnapshotCoordMember *me = &coord->members[slot];
     KernelTask control = {.process = proc};
     kernel_current = &control;
+    atomic_store_explicit(&me->status, SNAPSHOT_MEMBER_FREEZING, memory_order_release);
     if (ops->before_freeze) ops->before_freeze(opaque, proc);
     kernel_snapshot_freeze(&control);
     if (ops->after_freeze) ops->after_freeze(opaque, proc);
@@ -387,7 +407,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
         coord_ring(inst);
     } else {
         save.session_member = SNAPSHOT_SESSION_PEER;
-        // Stream peer snapshot directly into an unlinked tmpfile (bounded concurrency to avoid
+        // Stream peer snapshot directly into an unnamed file (bounded concurrency to avoid
         // 70-process RAM/SSD thrashing) and hand its fd to the broker.
         peer_capture_acquire(coord);
         int err = 0;
@@ -396,7 +416,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
         if (atomic_load_explicit(&coord->state, memory_order_acquire) != SNAPSHOT_COORD_CAPTURING) {
             err = -LINUX_EINTR;
         } else {
-            FILE *tmp = ops->open_stream ? ops->open_stream() : tmpfile();
+            FILE *tmp = peer_stream();
             if (!tmp) {
                 snprintf(save.message, sizeof(save.message), "cannot open peer snapshot stream: %s", strerror(errno));
                 err = -LINUX_EIO;
@@ -419,7 +439,7 @@ static void peer_participate(KernelProcess *proc, Instance *inst, KernelSnapshot
                 if (!err && (!inst->hold_handle || (err = inst->hold_handle(inst, fileno(tmp), &hold_id)) != 0)) {
                     if (!err) err = -LINUX_ENOTSUP;
                 }
-                fclose(tmp);
+                (void)fclose(tmp);
             }
         }
         peer_capture_release(coord);
@@ -466,25 +486,34 @@ void posix_snapshot_peer_serve(KernelProcess *process, const PosixSnapshotPeerOp
     KernelWakeWatch watch = {0};
     KernelThreadBlocker blocker;
     kernel_blocker_init(&blocker);
-    kernel_wake_watch(inst->wake, &watch, &coord->wake);
+    kernel_wake_watch_call(inst->wake, &watch, &coord->wake);
 
     uint32_t seen_epoch = atomic_load_explicit(&coord->epoch, memory_order_acquire);
+    // A process that starts to serve while a freeze is under way joins it, if the leader listed it:
+    // a fork child the leader found in the process table before this thread ran (a fork that was
+    // past posix_snapshot_freeze_gate when the freeze began), whose epoch is the one read above.
+    // Nothing else answers for it, and the leader would wait for it until its deadline ("timed out
+    // waiting for peer processes to freeze ... st=0").
+    int started_freezing = 1;
     for (;;) {
         uint32_t ep = atomic_load_explicit(&coord->epoch, memory_order_acquire);
         uint32_t st = atomic_load_explicit(&coord->state, memory_order_acquire);
-        if (ep != seen_epoch && st == SNAPSHOT_COORD_FREEZING) {
+        if ((ep != seen_epoch || started_freezing) && st == SNAPSHOT_COORD_FREEZING) {
             seen_epoch = ep;
+            started_freezing = 0;
             int32_t my_pid = process->pid;
             unsigned count = coord->member_count;
             if (count > SNAPSHOT_SESSION_LIMIT) count = SNAPSHOT_SESSION_LIMIT;
             for (unsigned i = 1; i < count; ++i) {
                 if (coord->members[i].pid == my_pid) {
-                    peer_participate(process, inst, coord, &watch, &blocker, i, ops, opaque);
+                    if (atomic_load_explicit(&coord->members[i].status, memory_order_acquire) == SNAPSHOT_MEMBER_IDLE)
+                        peer_participate(process, inst, coord, &watch, &blocker, i, ops, opaque);
                     break;
                 }
             }
             continue;
         }
+        started_freezing = 0;
         coord_wait_step(inst, &watch, &blocker, -1);
     }
 }
@@ -507,6 +536,8 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
             snprintf(restore->message, sizeof(restore->message), "a peer member failed to restore");
             return -LINUX_EIO;
         }
+        // Every member has restored its clock: all take the session's (core/task/clock.h).
+        kernel_clock_join(inst->clock);
         kernel_snapshot_finish_session_tmpfs(restore->files);
         if (inst->release_handle) {
             for (unsigned i = 1; i <= SNAPSHOT_SESSION_OBJECT_LIMIT; ++i) {
@@ -532,6 +563,7 @@ int posix_snapshot_restore_member_barrier(Instance *inst, KernelSnapshotRestore 
         snprintf(restore->message, sizeof(restore->message), "session restore aborted");
         return -LINUX_EIO;
     }
+    kernel_clock_join(inst->clock);
     return 0;
 }
 

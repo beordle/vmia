@@ -86,9 +86,6 @@ fi
 source_docs="https://github.com/beordle/vmia/blob/$doc_ref"
 
 cp "$root/LICENSE" "$root/SECURITY.md" "$stage/"
-sed "s|](tests/|]($source_docs/tests/|g" "$root/THIRD_PARTY_NOTICES.md" >"$stage/THIRD_PARTY_NOTICES.md"
-sed -e "s|](tests/|]($source_docs/tests/|g" -e "s|](\.github/|]($source_docs/.github/|g" \
-    "$root/RELEASE_SUPPORT.md" >"$stage/RELEASE_SUPPORT.md"
 
 {
     printf '# VMIA Quick Start\n\nVMIA Alpha `%s` for `%s`.\n\n' "$version" "$target"
@@ -132,6 +129,12 @@ while IFS= read -r notice; do
     cp "$root/$notice" "$stage/$notice"
 done <"$tools/release_notices.txt"
 printf 'vmia %s (%s)\n' "$version" "$commit" >"$stage/BUILD-INFO"
+# The packaged documents, once everything else is staged: a relative link stays when the archive
+# holds what it names, and points at the source at $doc_ref otherwise (CHANGELOG.md, tests/,
+# .github/, ...); tests/release/verify_archive.py checks that no link is left broken.
+for doc in THIRD_PARTY_NOTICES.md RELEASE_SUPPORT.md; do
+    python3 "$tools/release_links.py" "$root/$doc" "$stage" "$source_docs" >"$stage/$doc"
+done
 
 case "$target" in
     windows-*) (cd "$work" && zip -qr "$name.zip" "$name"); extension=zip ;;

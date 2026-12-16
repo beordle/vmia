@@ -32,6 +32,10 @@ enum {
 typedef struct {
     GuestFileDescription *file;
     uint64_t offset, dev, ino;
+    // Where `file` ends now (its size), UINT64_MAX when it cannot say: what the file layer that made
+    // the mapping (mm_file_mapping) gives, so that guest memory's checks stop a shared mapping at the
+    // end of its file without knowing files (guest_memory.c, within_file). NULL with no file.
+    uint64_t (*end)(const GuestFileDescription *file);
 } GuestMapping;
 
 typedef struct {

@@ -11,12 +11,18 @@
 //   a following FNSTENV shows the image's), and every non-control x87 instruction sets FOP and
 //   FDP (APM vol. 1, 6.3.5; measured: FLDS sets FOP 0x105 and FDP); Intel's FXSAVE stores them
 //   always, and FOP and FDP change only with an unmasked exception (FDP_EXCPTN_ONLY).
-// - Leaf 0 of CPUID: a named model shows its own vendor on the other vendor's host.
+// - Leaf 0 of CPUID: a named model shows its own vendor on the other vendor's host; leaf 1's EAX
+//   its signature, wherever it runs.
+// - PUSH of a segment register in 32-bit code, as the IR front end lifts it: Intel's CPUs store the
+//   selector's 16 bits into the 32-bit slot, AMD's zero-extend it. The vendor is the model's when
+//   the block runs, not when it was lifted (lift.c, compat_push_selector).
 // - The shadow engine's thread of an AMD guest: a host signal's image without the pointers (an
 //   AMD host's XSAVE) gets them back from the thread state's (x86_resume_x87_pointers).
 
 #include "abi/cpu_model.h"
 #include "abi/signal_layout.h"
+#include "arch/ir/ir_interp.h"
+#include "arch/x86_64/lift.h"
 #include "arch/x86_64/bcd.h"
 #include "arch/x86_64/cpu_state.h"
 #include "arch/x86_64/shadow_emit.h"
@@ -362,6 +368,82 @@ static void check_model(void) {
     CHECK(made.vendor == GUEST_CPU_VENDOR_AMD);
     CHECK(!guest_cpu_model_init(&made, GUEST_X86_64, GUEST_CPU_X86_64_V1, NULL, NULL));
     CHECK(made.vendor == GUEST_CPU_VENDOR_INTEL);
+    // Its signature too; leaf 1's EAX is the model's, the host's only where it has none.
+    host.signature = 0x00a00f11;
+    CHECK(!guest_cpu_model_init(&made, GUEST_X86_64, GUEST_CPU_X86_64_V1, &host, NULL));
+    CHECK(made.signature == 0x00a00f11);
+    uint32_t leaf1[4] = {0x000306c3, 0x00010800, 0xffffffffu, 0xffffffffu};
+    guest_cpu_x86_cpuid(&made, 1, 0, leaf1);
+    CHECK(leaf1[0] == 0x00a00f11 && leaf1[1] == 0x00010800);
+    made.signature = 0;
+    leaf1[0] = 0x000306c3;
+    guest_cpu_x86_cpuid(&made, 1, 0, leaf1);
+    CHECK(leaf1[0] == 0x000306c3);
+    CHECK(!strcmp(guest_cpu_vendor_name(GUEST_CPU_VENDOR_AMD), "AuthenticAMD") &&
+          !strcmp(guest_cpu_vendor_name(GUEST_CPU_VENDOR_INTEL), "GenuineIntel"));
+}
+
+// ---- PUSH of a segment register in 32-bit code ---------------------------------------------------
+
+enum { PUSH_PC = 0x1000, PUSH_STACK = 0x8000 };
+static const unsigned char push_code[] = {0x1e, 0x0f, 0xa8}; // push %ds; push %gs
+static uint32_t push_slots[4];
+
+static size_t push_fetch(void *ctx, uint64_t pc, unsigned char *buf, size_t max) {
+    (void)ctx;
+    if (pc < PUSH_PC || pc >= PUSH_PC + sizeof(push_code)) return 0;
+    size_t n = PUSH_PC + sizeof(push_code) - pc;
+    n = n < max ? n : max;
+    memcpy(buf, push_code + (pc - PUSH_PC), n);
+    return n;
+}
+
+static int push_access(uint64_t addr, size_t size) {
+    return addr >= PUSH_STACK && addr + size <= PUSH_STACK + sizeof(push_slots) ? 0 : IR_FAULT_MAPERR;
+}
+static int push_read(void *ctx, uint64_t addr, void *out, size_t size) {
+    (void)ctx;
+    int fault = push_access(addr, size);
+    if (!fault) memcpy(out, (unsigned char *)push_slots + (addr - PUSH_STACK), size);
+    return fault;
+}
+static int push_write(void *ctx, uint64_t addr, const void *in, size_t size) {
+    (void)ctx;
+    int fault = push_access(addr, size);
+    if (!fault) memcpy((unsigned char *)push_slots + (addr - PUSH_STACK), in, size);
+    return fault;
+}
+
+static void check_push_selector(void) {
+    // One block, lifted once, run for a guest of each vendor.
+    IrBlock b;
+    ir_block_init(&b, &x86_ir_guest);
+    X86LiftSource src = {NULL, push_fetch};
+    X86LiftOptions options = {.max_insns = 2, .compat = 1};
+    CHECK(!x86_lift_block(&b, PUSH_PC, &src, &options));
+    IrInterp interp;
+    ir_interp_init(&interp);
+    IrMemory mem = {NULL, 0, 0, push_read, push_write, NULL};
+    for (int amd = 0; amd <= 1; ++amd) {
+        GuestCpuModel model = model_of(amd ? GUEST_CPU_VENDOR_AMD : GUEST_CPU_VENDOR_INTEL);
+        static X86CpuState s;
+        X86CpuEnv env;
+        state_for(&s, &env, &model);
+        s.compat = 1;
+        s.rip = PUSH_PC;
+        s.gpr[X86_RSP] = PUSH_STACK + sizeof(push_slots);
+        for (unsigned i = 0; i < 4; ++i) push_slots[i] = 0xa5a5a5a5u;
+        IrExit exit;
+        ir_interp_run(&interp, &b, &s, &mem, &exit);
+        CHECK(exit.kind == IR_EXIT_JUMP && exit.pc == PUSH_PC + sizeof(push_code));
+        CHECK(s.gpr[X86_RSP] == PUSH_STACK + 8);
+        // DS is 0x2b, GS 0x63 (Linux's user segments, as the front end has them).
+        CHECK(push_slots[3] == (amd ? 0x2bu : 0xa5a5002bu));
+        CHECK(push_slots[2] == (amd ? 0x63u : 0xa5a50063u));
+        CHECK(push_slots[1] == 0xa5a5a5a5u && push_slots[0] == 0xa5a5a5a5u);
+    }
+    ir_interp_destroy(&interp);
+    ir_block_destroy(&b);
 }
 
 int main(void) {
@@ -370,6 +452,7 @@ int main(void) {
     check_model();
     check_resume();
     check_bcd();
+    check_push_selector();
     printf("vendor rules: %s\n", check_failures ? "FAILED" : "ok");
     return check_failures != 0;
 }

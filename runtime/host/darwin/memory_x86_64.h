@@ -10,14 +10,24 @@ typedef struct {
     uint64_t user_limit;
     uint64_t fixed_start;
     size_t fixed_size;
-    // The process can be snapshotted (snapshot_gate.h): its stack goes in the arena, where a restore
-    // finds it free (program_x86_64.c). Its worker's to set, after darwin_x86_memory_init.
-    int snapshots;
     // Set while kernel_image_load maps an ELF image: private file mappings use native MAP_PRIVATE
     // (hardware COW) instead of live-file MAP_SHARED+VM_PROT_COPY emulation so loader .bss zeroing
     // and data-segment writes do not fault into the private-write signal path.
     int loading_image;
+    // Why the program did not load, when what is said needs addresses (program_x86_64.c).
+    char failure[160];
 } DarwinX86Memory;
+
+// The guest's addresses below 4 GiB, which the x86_64 slice reserves as it starts (memory_x86_64.c).
+// darwin_x86_low_claim: [start, start + size) holds nothing of the host's but that reservation, and
+// is made all reservation, for a MAP_FIXED to replace; else -LINUX_EEXIST, with nothing changed.
+// darwin_x86_low_release: what was mapped there goes, back to the reservation inside it (unmapped
+// outside). darwin_x86_low_holder: the first host region in [start, start + size) that is not the
+// reservation, -1 when there is none.
+int darwin_x86_low_claim(uint64_t start, uint64_t size);
+void darwin_x86_low_release(uint64_t start, uint64_t size);
+int darwin_x86_low_holder(uint64_t start, uint64_t size, uint64_t *holder_start, uint64_t *holder_end,
+                          unsigned *tag);
 
 int darwin_x86_memory_init(DarwinX86Memory *address_space, GuestMemory *memory);
 void darwin_x86_memory_destroy(DarwinX86Memory *address_space);

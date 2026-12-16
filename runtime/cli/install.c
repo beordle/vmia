@@ -27,7 +27,7 @@ static int digest_matches(const char *path, const char *expected) {
     size_t count;
     while ((count = fread(block, 1, sizeof(block), file))) sha256_update(&hash, block, count);
     int failed = ferror(file);
-    fclose(file);
+    (void)fclose(file);
     unsigned char digest[SHA256_DIGEST_BYTES];
     sha256_final(&hash, digest);
     char text[2 * SHA256_DIGEST_BYTES + 1];
@@ -59,14 +59,14 @@ static int unpack(const char *path, const char *directory) {
     }
     InstanceTree *tree = instance_tree_begin(directory);
     if (!tree) {
-        fclose(file);
+        (void)fclose(file);
         return INSTANCE_FAILED;
     }
     ByteSource source = {file_read, file};
     TarVisitor visitor = {tree_entry, tree_data, tree_end, tree};
     char message[512];
     int status = archive_read(&source, &visitor, message, sizeof(message));
-    fclose(file);
+    (void)fclose(file);
     if (status) {
         // The host said why already when it was the one that failed.
         if (status < 0) fprintf(stderr, "vmia: cannot unpack %s: %s\n", path, message);
@@ -130,7 +130,7 @@ static int fetch_image(const DefaultEnvironment *environment, const char *platfo
     fprintf(stderr, "vmia: the default environment is not installed: fetching %s\n", archive->url);
     if (instance_make_directory(environment->downloads) || download(archive->url, file)) return INSTANCE_FAILED;
     int status = digest_matches(file, archive->sha256) ? unpack(file, environment->root) : INSTANCE_FAILED;
-    remove(file);
+    (void)remove(file);
     return status;
 }
 
@@ -153,7 +153,7 @@ static int is_pack_file(const char *path) {
     if (!file) return 0;
     char magic[7] = {0};
     size_t got = fread(magic, 1, sizeof(magic), file);
-    fclose(file);
+    (void)fclose(file);
     return got == sizeof(magic) && memcmp(magic, "ELFROOT", 7) == 0;
 }
 
@@ -165,7 +165,7 @@ static int copy_pack(const char *src_path, const char *dst_path) {
     }
     InstanceFile *out = instance_file_begin(dst_path);
     if (!out) {
-        fclose(in);
+        (void)fclose(in);
         return INSTANCE_FAILED;
     }
     unsigned char buf[65536];
@@ -176,7 +176,7 @@ static int copy_pack(const char *src_path, const char *dst_path) {
         fprintf(stderr, "vmia: cannot read %s\n", src_path);
         status = INSTANCE_FAILED;
     }
-    fclose(in);
+    (void)fclose(in);
     if (status) {
         instance_file_abort(out);
         return status;
@@ -318,7 +318,7 @@ int environment_pull(const DefaultEnvironment *environment, const char *state_di
         if (instance_make_directory(environment->downloads) || download(archive->url, file)) return INSTANCE_FAILED;
         int status = digest_matches(file, archive->sha256) ? install_archive_or_pack(file, image_dir, root_path)
                                                            : INSTANCE_FAILED;
-        remove(file);
+        (void)remove(file);
         return status;
     }
     // OCI image reference: `vmia pull alpine:3.21 [NAME] [--mirror HOST] [--arch arm64|amd64] [--token TOK]`
@@ -393,7 +393,7 @@ int environment_pull(const DefaultEnvironment *environment, const char *state_di
     }
     if (instance_make_directory(environment->downloads) || download(url, file)) return INSTANCE_FAILED;
     int status = install_archive_or_pack(file, image_dir, root_path);
-    remove(file);
+    (void)remove(file);
     return status;
 }
 

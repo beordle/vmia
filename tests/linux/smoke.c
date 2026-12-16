@@ -85,13 +85,38 @@
 #include <unistd.h>
 
 static int failures;
+// The names of the checks that failed, for the end of the output: what a log that keeps only its
+// last lines shows (the flaky runner's summary, tests/flaky).
+static char failed_names[512];
 
 static void report(const char *name, int ok, const char *detail) {
     if (ok) printf("ok %s\n", name);
     else {
         printf("FAIL %s: %s (errno %d)\n", name, detail, errno);
         ++failures;
+        size_t at = strlen(failed_names);
+        if (at < sizeof failed_names - 1) snprintf(failed_names + at, sizeof failed_names - at, " %s", name);
     }
+}
+
+// The end line of a run: PASSED, or FAILED after a line that names the checks that failed.
+static void print_verdict(void) {
+    if (failures) printf("failed checks:%s\n", failed_names);
+    printf("%s\n", failures ? "FAILED" : "PASSED");
+}
+
+// Where Linux's user address space ends on this machine (TASK_SIZE_MAX): 2^47 less a page with
+// four levels of page tables, 2^56 less a page with five (LA57, Intel's since Ice Lake server: Linux
+// lets a mapping there be named, by MAP_FIXED or a hint, and takes an FS or GS base there). Learned
+// from the kernel that runs the program rather than assumed: under vmia it is the guest's (four
+// levels: GuestAbi.task_size, runtime/abi/x86_64/signal_frame.c) whatever the host has; natively
+// the host's. The page below 2^56 less a page can be mapped only with five levels.
+static uint64_t user_space_end(void) {
+    const uint64_t five_levels = (UINT64_C(1) << 56) - 4096;
+    void *last = (void *)(uintptr_t)(five_levels - 4096);
+    void *at = mmap(last, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (at != MAP_FAILED) munmap(at, 4096); // a kernel without MAP_FIXED_NOREPLACE takes it as a hint
+    return at == last ? five_levels : (UINT64_C(1) << 47) - 4096;
 }
 
 static __thread int thread_local_value = 7;
@@ -107,8 +132,9 @@ static void check_startup(int argc, char **argv) {
 }
 
 // Addresses the program names high in the address space, below the end of Linux's x86-64 user
-// space (2^47 less a page): a hint is taken where nothing is mapped, and MAP_FIXED_NOREPLACE maps
-// there. 64-bit Wine puts its DLLs just below 0x700000000000 and reserves the top of the space.
+// space (2^47 less a page with four levels of page tables): a hint is taken where nothing is
+// mapped, and MAP_FIXED_NOREPLACE maps there. 64-bit Wine puts its DLLs just below 0x700000000000
+// and reserves the top of the space.
 static void check_memory_high(void) {
     size_t size = 1 << 16;
     void *want = (void *)(uintptr_t)0x6ffff0000000;
@@ -131,9 +157,11 @@ static void check_memory_high(void) {
         report("munmap-high", munmap(fixed_at, size) == 0 && mincore(fixed_at, size, (unsigned char[16]){0}) == -1 &&
                                   errno == ENOMEM, "the high mapping is gone");
     }
+    // At the end of the user address space (user_space_end): 2^56 less a page natively on a host
+    // with five levels of page tables, where the end of four levels can be mapped.
     errno = 0;
     report("mmap-past-user-space",
-           mmap((void *)(uintptr_t)0x7ffffffff000, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) ==
+           mmap((void *)(uintptr_t)user_space_end(), size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) ==
                    MAP_FAILED && errno == ENOMEM,
            "MAP_FIXED past the end of the user address space");
 }
@@ -349,6 +377,26 @@ static void check_files(void) {
     errno = 0;
     report("open-missing", open("/definitely/missing", O_RDONLY) == -1 && errno == ENOENT, "expected ENOENT");
     report("write-stderr", write(2, "smoke stderr\n", 13) == 13, "write to standard error");
+
+    // A sparse memfd: a byte a MiB before the end of a GiB holds one page, which SEEK_DATA,
+    // SEEK_HOLE and st_blocks say, and the rest reads as zero. On Windows the object's section commits
+    // that page alone (st_blocks is what the host says it holds; core/host_memory.h).
+    int sparse = (int)syscall(SYS_memfd_create, "smoke-sparse", 0);
+    off_t at = (1 << 30) - (1 << 20) + 100, page = at & ~(off_t)4095;
+    char byte = 0, hole[4096];
+    memset(hole, 0xEE, sizeof(hole));
+    int written = sparse >= 0 && ftruncate(sparse, 1 << 30) == 0 && pwrite(sparse, "h", 1, at) == 1;
+    report("memfd-sparse-seek", written && lseek(sparse, 0, SEEK_DATA) == page && lseek(sparse, 0, SEEK_HOLE) == 0 &&
+                                lseek(sparse, at, SEEK_HOLE) == page + 4096 &&
+                                lseek(sparse, page + 4096, SEEK_DATA) == -1 && errno == ENXIO,
+           "SEEK_DATA and SEEK_HOLE do not find the one page");
+    report("memfd-sparse-blocks", written && fstat(sparse, &status) == 0 && status.st_blocks == 8,
+           "st_blocks is not one page's");
+    int zero = pread(sparse, hole, sizeof(hole), page - 4096) == (ssize_t)sizeof(hole);
+    for (size_t i = 0; i < sizeof(hole); ++i) zero = zero && !hole[i];
+    report("memfd-sparse-read", written && zero && pread(sparse, &byte, 1, at) == 1 && byte == 'h',
+           "the byte or the zeros before it do not read back");
+    if (sparse >= 0) close(sparse);
 }
 
 static int count_entries(const char *path) {
@@ -742,7 +790,7 @@ static void check_overlay(void) {
     errno = 0;
     report("overlay-identity", !strcmp(contents("/etc/hostname"), "vmia\n") &&
                                open("/etc/hostname", O_WRONLY) == -1 && errno == EROFS, "/etc/hostname");
-    printf("%s\n", failures ? "FAILED" : "PASSED");
+    print_verdict();
 }
 
 static void check_proc_filesystems(void) {
@@ -2141,7 +2189,7 @@ static int record_lock_seen(const char *path) {
            (errno == EAGAIN || errno == EACCES);
 }
 
-static int lock_taken_fd; // where hold_lock_briefly says it has the lock
+static int lock_taken_fd; // where hold_lock_briefly says it has the lock, and that it lets go
 
 // Takes a write lock on the whole file, says so, and holds it a while before the child exits,
 // which releases it.
@@ -2151,7 +2199,9 @@ static int hold_lock_briefly(const char *path) {
     if (fd < 0 || fcntl(fd, F_SETLK, &lock) || write(lock_taken_fd, "l", 1) != 1) return 0;
     struct timespec time = {0, 50 * 1000000L};
     nanosleep(&time, NULL);
-    return 1;
+    // Said before the lock goes, with the process: a lock granted before this byte was granted
+    // while this process held it.
+    return write(lock_taken_fd, "u", 1) == 1;
 }
 
 // Locks hold between processes, so the file they are on is one that every process of the test
@@ -2223,14 +2273,14 @@ static void check_locks(void) {
     int signalled = read(ends[0], &byte, 1) == 1;
     int rw = open(path, O_RDWR);
     struct flock wanted = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
     int waited = fcntl(rw, F_SETLKW, &wanted) == 0;
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    long elapsed_ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+    // Granted only once the child let go of it: its last byte is in the pipe already. Whether the
+    // call had to wait for that is the scheduler's; that it was not granted before is the lock's.
+    struct pollfd after = {.fd = ends[0], .events = POLLIN};
+    waited = waited && poll(&after, 1, 0) == 1 && read(ends[0], &byte, 1) == 1 && byte == 'u';
     // The child is waited for whatever the rest says: one left unreaped is a later check's child.
     int child_ok = exit_status(pid) == 0;
-    report("fcntl-setlkw", signalled && waited && elapsed_ms >= 20 && child_ok, "F_SETLKW did not wait");
+    report("fcntl-setlkw", signalled && waited && child_ok, "F_SETLKW took the lock before its holder let go");
     close(rw);
     close(ends[0]);
     close(other);
@@ -2430,15 +2480,23 @@ static void sleep_ms(int ms) {
     nanosleep(&time, NULL);
 }
 
-// A thread that signals the main thread after a while, then writes to a pipe.
+// A thread that signals the main thread, then writes to a pipe after a while. With `asleep`, the
+// main thread's tid, it signals once /proc says that thread sleeps (in the read it is to interrupt:
+// it has no other wait), however long that takes; else after a while.
 typedef struct {
     pthread_t target;
     int signal, fd;
+    pid_t asleep;
 } Poke;
 
 static void *poke(void *argument) {
     Poke *request = argument;
-    sleep_ms(30);
+    if (request->asleep) {
+        ProcStat stat;
+        while (!proc_stat(getpid(), request->asleep, &stat) || stat.state != 'S') sleep_ms(1);
+    } else {
+        sleep_ms(30);
+    }
     pthread_kill(request->target, request->signal);
     if (request->fd >= 0) {
         sleep_ms(30);
@@ -2448,13 +2506,14 @@ static void *poke(void *argument) {
 }
 
 // read on an empty pipe, interrupted by a signal: with SA_RESTART it goes on and returns the
-// byte written later; without, it fails with EINTR.
+// byte written later; without, it fails with EINTR. The signal comes once the read sleeps: one
+// that came before it (a slow start of the read, on a busy host) would leave the read to the byte.
 static ssize_t interrupted_read(int restart) {
     int ends[2];
     if (pipe(ends)) return -2;
     catch_with(SIGUSR1, on_signal, restart ? SA_RESTART : 0);
     caught = 0;
-    Poke request = {pthread_self(), SIGUSR1, ends[1]};
+    Poke request = {pthread_self(), SIGUSR1, ends[1], (pid_t)syscall(SYS_gettid)};
     pthread_t thread;
     pthread_create(&thread, NULL, poke, &request);
     char byte;
@@ -2588,7 +2647,7 @@ static void check_signals(void) {
     // sigsuspend lets a blocked signal in, and returns with the mask it had.
     block(SIGUSR1, SIG_BLOCK);
     caught = 0;
-    Poke request = {pthread_self(), SIGUSR1, -1};
+    Poke request = {pthread_self(), SIGUSR1, -1, 0};
     pthread_t thread;
     pthread_create(&thread, NULL, poke, &request);
     sigset_t open;
@@ -4037,6 +4096,67 @@ static void check_faults(void) {
     signal_reset(SIGSEGV);
 }
 
+// A sparse memfd mapped shared, whole: nothing is held until the program touches a page through
+// the mapping, as Linux's shmem allocates a page on its first fault. On Windows the object's section
+// commits the page touched (core/fs/tmpfs.c, kernel_tmpfs_touch), and st_blocks is what the host says
+// it holds, so 8 means that one page and no other: mmap committed nothing. Past the end of the file
+// a touch is SIGBUS; once the file grows there, a touch holds the page.
+static volatile char *sparse_touched;
+static void touch_sparse(void) { *sparse_touched = 1; }
+
+static void check_sparse_mappings(void) {
+    const off_t size = (off_t)1 << 30, at = size - (1 << 20) + 100, page = at & ~(off_t)4095;
+    int sparse = (int)syscall(SYS_memfd_create, "smoke-sparse-map", 0);
+    char *map = sparse >= 0 && ftruncate(sparse, size) == 0
+              ? mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, sparse, 0) : MAP_FAILED;
+    int mapped = map != MAP_FAILED;
+    if (mapped) map[at] = 'm';
+    struct stat status;
+    // Before any page is read through the mapping: Linux maps its zero page for a read, which
+    // st_blocks does not count, where Windows commits the page read.
+    report("memfd-sparse-map-blocks", mapped && fstat(sparse, &status) == 0 && status.st_blocks == 8 &&
+                                      lseek(sparse, 0, SEEK_DATA) == page && lseek(sparse, page, SEEK_HOLE) == page + 4096,
+           "a write through the mapping did not hold that one page alone");
+    char byte = 0;
+    int zero = mapped && map[0] == 0 && map[page - 4096] == 0 && map[at - 1] == 0 && map[size - 1] == 0;
+    report("memfd-sparse-map-read", zero && pread(sparse, &byte, 1, at) == 1 && byte == 'm',
+           "the pages not written do not read as zero through the mapping, or the byte does not read back");
+    if (mapped) munmap(map, (size_t)size);
+    if (sparse >= 0) close(sparse);
+
+    // A page of the mapping past the end of the file (its last page whole) is SIGBUS, BUS_ADRERR at
+    // the address; once the file grows over it, a touch holds it and reads zero.
+    int small = (int)syscall(SYS_memfd_create, "smoke-sparse-grow", 0);
+    char *grown = small >= 0 && ftruncate(small, 4096 + 100) == 0
+                ? mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, small, 0) : MAP_FAILED;
+    int ok = grown != MAP_FAILED;
+    if (ok) grown[4096 + 99] = 'e';
+    sparse_touched = ok ? grown + 2 * 4096 + 8 : NULL;
+    report("memfd-sparse-map-sigbus", ok && escaped_from(SIGBUS, touch_sparse) && fault_code == BUS_ADRERR &&
+                                      fault_address == (uintptr_t)sparse_touched,
+           "a touch past the end of the file was not SIGBUS at its address");
+    // A system call's copy from or to such a page is EFAULT, as Linux's copy that finds no page of
+    // the file there, and the program goes on.
+    int pipes[2] = {-1, -1};
+    int piped = ok && pipe(pipes) == 0;
+    errno = 0;
+    int from_past = piped && write(pipes[1], grown + 2 * 4096, 16) == -1 && errno == EFAULT;
+    int filled = piped && write(pipes[1], "efault!!", 8) == 8;
+    errno = 0;
+    int into_past = filled && read(pipes[0], grown + 3 * 4096, 8) == -1 && errno == EFAULT;
+    report("memfd-sparse-map-efault", from_past && into_past,
+           "a system call's copy from or to a page past the end of the file was not EFAULT");
+    if (piped) close(pipes[0]), close(pipes[1]);
+    int bigger = ok && ftruncate(small, 4 * 4096) == 0;
+    if (bigger) grown[3 * 4096 + 5] = 'g';
+    byte = 0;
+    report("memfd-sparse-map-grow", bigger && grown[2 * 4096] == 0 && grown[3 * 4096 + 4] == 0 &&
+                                    pread(small, &byte, 1, 3 * 4096 + 5) == 1 && byte == 'g' && grown[4096 + 99] == 'e',
+           "the pages the file grew by under the mapping do not read zero and keep what is written");
+    if (ok) munmap(grown, 4 * 4096);
+    if (small >= 0) close(small);
+}
+
 static int run_policed_instructions(void) {
     unsigned eax = 1, ebx, ecx = 0, edx;
     __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
@@ -4889,7 +5009,7 @@ int main(int argc, char **argv) {
     // a root the host refuses the worker's user).
     if (argc == 2 && !strcmp(argv[1], "special-files")) {
         check_special_files();
-        printf("%s\n", failures ? "FAILED" : "PASSED");
+        print_verdict();
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "stdio")) return run_stdio();
@@ -4911,22 +5031,22 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "statwalk")) return statwalk(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "immutable")) {
         check_immutable();
-        printf("%s\n", failures ? "FAILED" : "PASSED");
+        print_verdict();
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "immutable-changed")) {
         check_immutable_changed();
-        printf("%s\n", failures ? "FAILED" : "PASSED");
+        print_verdict();
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "paths")) {
         check_paths();
-        printf("%s\n", failures ? "FAILED" : "PASSED");
+        print_verdict();
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "external")) {
         check_external();
-        printf("%s\n", failures ? "FAILED" : "PASSED");
+        print_verdict();
         return failures != 0;
     }
     if (argc == 2 && !strcmp(argv[1], "fault")) {
@@ -4973,6 +5093,7 @@ int main(int argc, char **argv) {
     check_exec_threads();
     check_broker();
     check_faults();
-    printf("%s\n", failures ? "FAILED" : "PASSED");
+    check_sparse_mappings();
+    print_verdict();
     return failures != 0;
 }

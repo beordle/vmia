@@ -4,6 +4,13 @@ Every number on this page comes from a raw report in [`tests/perf/results/`](../
 which records the machine, the build, the method and the noise of its run. A number without such
 a report is not published here.
 
+The [live performance matrix](https://github.com/beordle/vmia/blob/perf-data/BENCHMARKS.md), on
+the `perf-data` branch, is the other side: a dozen cases every night on several machines, written
+by CI (`.github/workflows/perf.yml`), the last 10 rounds of each machine kept, each round's raw
+`bench.py` results beside it. It shows the trend and the spread across CPUs; this page holds the
+curated numbers, each from a full committed report
+([design](../runtime/refactor/55-perf-matrix.md)).
+
 ---
 
 ## 1. Linux x86-64 (Shadow JIT vs. Native)
@@ -38,7 +45,7 @@ of where VMIA loses most.
 
 No raw report is committed yet. The development suites run on an M1 Max; macOS figures will be
 published here with their report in `tests/perf/results/`. The release's macOS archive is
-compiled only: cross-built, not yet run on a Mac.
+tested on GitHub's macOS runners (VMs), which are not a place to measure speed.
 
 ---
 

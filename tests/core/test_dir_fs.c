@@ -21,7 +21,7 @@ static void write_file(const char *path, const char *text) {
     CHECK(file != NULL);
     if (!file) return;
     fputs(text, file);
-    fclose(file);
+    CHECK_EQ(fclose(file), 0);
 }
 
 // What the file at `path` inside the file system holds, "" when it cannot be opened.

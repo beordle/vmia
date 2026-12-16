@@ -87,7 +87,7 @@ static int reserve(void *address, size_t size) {
 typedef struct {
     unsigned access, flags;
     const MmSource *source;
-    uint64_t start, offset;
+    uint64_t start, offset, page_size;
 } MapPiece;
 
 static int map_piece(void *host, uint64_t guest, uint64_t size, void *context) {
@@ -97,16 +97,20 @@ static int map_piece(void *host, uint64_t guest, uint64_t size, void *context) {
     if (source && source->contents)
         return linux_memory_copy_in(host, size, host_protection(map->access), source, map->offset + (guest - map->start));
     int map_flags = (map->flags & MM_SHARED ? MAP_SHARED : MAP_PRIVATE) | (map->source ? 0 : MAP_ANONYMOUS) | MAP_FIXED;
+    uint64_t offset = map->offset + (guest - map->start);
     void *result = mmap(host, (size_t)size, host_protection(map->access), map_flags,
-                        map->source ? (int)map->source->host_file : -1, (off_t)(map->offset + (guest - map->start)));
-    return result == MAP_FAILED ? -errno : 0;
+                        map->source ? (int)map->source->host_file : -1, (off_t)offset);
+    if (result == MAP_FAILED) return -errno;
+    return map->source ? linux_memory_zero_tail(host, size, host_protection(map->access), (int)map->source->host_file,
+                                                offset, map->page_size)
+                       : 0;
 }
 
 static int window_map(const MmSpace *space, uint64_t start, uint64_t size, unsigned access, unsigned flags,
                       const MmSource *source, uint64_t offset) {
     int error = guest_window_give_slots(&owner(space)->window, start, size);
     if (error) return error;
-    MapPiece map = {access, flags, source, start, offset};
+    MapPiece map = {access, flags, source, start, offset, space->memory->page_size};
     return guest_window_each_piece(view_of(space), start, size, map_piece, &map);
 }
 

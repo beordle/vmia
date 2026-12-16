@@ -70,7 +70,8 @@ grep -q "using $work/p/bin/vmia" "$work/log" && grep -q "running: $work/p/bin/vm
     fail "restore dry run: $(cat "$work/log")"
 # Without --from: the newest release's tag from the redirect of github.com/REPO/releases/latest
 # (no API), the files from the wisp.me mirror, else from the GitHub Release. A curl on PATH stands
-# for the network: the mirror has nothing, GitHub has the release directory as release v0.0.0-test.
+# for the network: the mirror has the release's SHA256SUMS.txt but not its archive (an upload cut
+# short), GitHub has the release directory as release v0.0.0-test and as the nightly prerelease.
 tag=v0.0.0-test
 mkdir "$work/net"
 cat >"$work/net/curl" <<EOF
@@ -91,7 +92,9 @@ case "\$url" in
     https://github.com/test/vmia/releases/latest)
         [ "\$format" = '%{redirect_url}' ] || exit 2
         printf 'https://github.com/test/vmia/releases/tag/$tag' ;;
-    https://github.com/test/vmia/releases/download/$tag/*) cp "$dir/\${url##*/}" "\$out" ;;
+    https://github.com/test/vmia/releases/download/$tag/*|https://github.com/test/vmia/releases/download/nightly/*)
+        cp "$dir/\${url##*/}" "\$out" ;;
+    https://wisp.me/downloads/$tag/SHA256SUMS.txt) cp "$dir/SHA256SUMS.txt" "\$out" ;;
     *) exit 22 ;;
 esac
 EOF
@@ -118,6 +121,22 @@ PATH="$work/net:$PATH" sh "$installer" --repo test/vmia --prefix "$work/r" >"$wo
 grep -q "^https://wisp.me/downloads/$tag/SHA256SUMS.txt\$" "$work/net/log" &&
     grep -q "from https://github.com/test/vmia/releases/download/$tag\$" "$work/log" &&
     ! grep -q 'api.github.com' "$work/net/log" || fail "latest: $(cat "$work/log" "$work/net/log")"
+# --version nightly: the prerelease from GitHub alone, never the mirror (whose files do not change)
+# and never asked for the newest release. A name that is neither a tag nor nightly is refused.
+rm -f "$work/net/log"
+PATH="$work/net:$PATH" sh "$installer" --repo test/vmia --version nightly --prefix "$work/n" >"$work/log" 2>&1 ||
+    fail "nightly: $(cat "$work/log")"
+[ "$("$work/n/bin/vmia" --version)" = "vmia $version ($commit)" ] || fail "nightly installed: $("$work/n/bin/vmia" --version)"
+grep -q "from https://github.com/test/vmia/releases/download/nightly\$" "$work/log" &&
+    grep -q 'nightly prerelease' "$work/log" &&
+    ! grep -q -e 'wisp.me' -e 'releases/latest' "$work/net/log" || fail "nightly: $(cat "$work/log" "$work/net/log")"
+for bad in Nightly latest nightly-1 0.1.0; do
+    if PATH="$work/net:$PATH" sh "$installer" --repo test/vmia --version "$bad" --prefix "$work/z" >"$work/log" 2>&1; then
+        fail "--version $bad was taken"
+    fi
+    grep -q 'not a release tag' "$work/log" || fail "--version $bad: $(cat "$work/log")"
+done
 
 echo "installer: $archive installed, reinstalled, a tampered and an unlisted archive refused; --restore," \
-    "a cut download, the default repository, --repo's validation and the newest release (mirror, then GitHub) checked"
+    "a cut download, the default repository, --repo's validation, the newest release (a partial mirror, then GitHub)" \
+    "and the nightly (GitHub alone) checked"

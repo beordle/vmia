@@ -575,7 +575,8 @@ static int no_attribute(int error) {
 #ifdef ENOATTR
     if (error == ENOATTR) return 1;
 #endif
-    return error == ENODATA || error == ENOTSUP || error == EOPNOTSUPP || error == EPERM || error == ENOENT;
+    // ENOTSUP and EOPNOTSUPP are one number on Linux, two on macOS.
+    return error == ENODATA || error == ENOTSUP || error == EOPNOTSUPP || error == EPERM || error == ENOENT; // NOLINT(misc-redundant-expression)
 }
 
 // A file named by directory `dir` and `name` (".": the directory itself, or any open file), as the
@@ -1306,7 +1307,7 @@ static int file_join_description(void *object, Instance *instance, KernelObjectI
 
 static int file_fork_prepare(void *object, int32_t child, int undo) {
     HostFile *file = object;
-    KernelObjectId id;
+    KernelObjectId id = {0}; // none, unless the description is there
     int result = file_poll_description(file, !undo, &id);
     return result <= 0 ? result : kernel_object_hold(file->objects, id, child, undo);
 }
@@ -1350,7 +1351,7 @@ static int64_t pipe_contents(int fd, unsigned char **out) {
     *out = NULL;
     int available = 0;
     if (ioctl(fd, FIONREAD, &available)) return result_of(-1);
-    if (!available) return 0;
+    if (available <= 0) return 0;
 #ifdef __linux__
     if (available > PIPE_MOST_HELD) return -LINUX_ENOTSUP;
     int copy[2];

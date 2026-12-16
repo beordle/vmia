@@ -7,7 +7,7 @@
 # A line "target NAME: SECTION..." names what one program (or one set of tests) builds: build
 # scripts ask for targets (runtime_target_sources), and say how to compile, the manifest what.
 
-target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 arch-x86_64 ir ir-x86_64 softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
+target linux-x86_64-worker: core abi host-linux host-linux-services abi-x86_64 abi-aarch64 arch-x86_64 ir ir-x86_64 ir-emit-x86_64 ir-aarch64 cross-aarch64-elf softfloat3 shadow-common shadow-debug shadow-share shadow-x86_64 linux-x86_64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
 target linux-aarch64-worker: core abi host-linux host-linux-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot linux-aarch64 host-linux-leak-check gpu-gles-native gpu-linux display-kernel display-headless display-x11 cli cli-main archive fetch fetch-linux launch-posix
 target win32-x86_64-worker: core abi host-win32 host-win32-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 windows-common windows-x64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
 target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot windows-common windows-arm64 gpu-gles-native gpu-win32 display-kernel display-headless display-win32 cli cli-main archive fetch
@@ -16,7 +16,7 @@ target win32-aarch64-worker: core abi host-win32 host-win32-services abi-aarch64
 # on Apple Silicon, is its own worker (build_macos_rosetta.sh, build_macos_cross.sh --arch x86_64);
 # the release joins the two into one universal vmia (tools/macho_fat.py), whose AArch64 slice hands
 # its x86_64 slice an x86-64 guest (program-machine; refactor/06-hosts.md section 6.4.7).
-target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 arch-aarch64 arch-aarch64-threaded shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix program-machine
+target darwin-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-aarch64 abi-x86_64 arch-aarch64 arch-aarch64-threaded ir ir-x86_64 ir-emit-aarch64 cross-x86_64-elf softfloat3 x86_64-decode shadow-common shadow-debug shadow-share shadow-aarch64 shadow-aarch64-aot abi-darwin darwin-guest darwin-aarch64 macos-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix program-machine
 target darwin-x86_64-vmia: core abi host-darwin darwin-codesign darwin-guest-services abi-x86_64 arch-x86_64 shadow-common shadow-debug shadow-share shadow-x86_64 abi-darwin darwin-guest macos-x86_64-worker macos-instance gpu-gles-native gpu-darwin display-kernel display-headless display-darwin cli cli-main archive fetch fetch-darwin launch-posix
 # The iOS worker: a static library an app links (worker/ios_aarch64.h is its interface), every guest
 # process in the app's process (refactor/06-hosts.md, section 6.4). Check G compiles it for
@@ -53,8 +53,10 @@ target wasm32-external-aarch64: external-aarch64 ir ir-aarch64 wasm-test-support
 target wasm32-ir-tests: abi ir ir-x86_64 softfloat3 x86_64-decode wasm-test-support
 target linux-host-tests: core abi host-linux host-linux-services abi-x86_64 program-machine
 target win32-host-tests: core abi host-win32 host-win32-services abi-x86_64
-target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 softfloat3 abi shadow-common test-support
-target arch-aarch64-tests: arch-aarch64 abi shadow-common shadow-aarch64-aot test-support
+target arch-x86_64-tests: arch-x86_64 ir ir-x86_64 ir-emit-x86_64 wasm-jit-x86_64 softfloat3 abi shadow-common test-support
+# tests/arch/aarch64/test_*.c: the translator, and the IR with its AArch64 front end, which
+# test_ir_diff.c runs against the CPU on an AArch64 host.
+target arch-aarch64-tests: arch-aarch64 ir ir-aarch64 ir-emit-aarch64 wasm-jit-aarch64 abi shadow-common shadow-aarch64-aot test-support
 # tests/arch/aarch64/guest_*.c: the translator and the threaded tier, on an aarch64 CPU.
 target arch-aarch64-guest-tests: arch-aarch64 arch-aarch64-threaded abi shadow-common shadow-aarch64-aot test-support
 # tests/leak: the fork probe of the leak checks' own instrument (tests/leak/fork_probe.c).
@@ -463,14 +465,36 @@ arch/ir/ir.c
 arch/ir/ir_cache.c
 arch/ir/ir_check.c
 arch/ir/ir_interp.c
+arch/ir/ir_jit.c
+arch/ir/ir_jit_share.c
 arch/ir/ir_print.c
 arch/ir/opt.c
 arch/ir/wasm.c
 
+[ir-emit-aarch64]
+arch/ir/emit_aarch64.c
+
+[wasm-jit-aarch64]
+engine/wasm_jit/module.c
+engine/wasm_jit/instrument.c
+engine/wasm_jit/snapshot.c
+engine/wasm_jit/emit_aarch64.c
+
+[ir-emit-x86_64]
+arch/ir/emit_x86_64.c
+
+[wasm-jit-x86_64]
+engine/wasm_jit/module.c
+engine/wasm_jit/instrument.c
+engine/wasm_jit/snapshot.c
+engine/wasm_jit/emit_x86_64.c
+
 # The x86-64 front end of the IR: the guest's state, the lifter and what SSE and the x87 compute.
 [ir-x86_64]
+arch/x86_64/avx.c
 arch/x86_64/cpu_state.c
 arch/x86_64/lift.c
+arch/x86_64/lift_avx.c
 arch/x86_64/lift_sse.c
 arch/x86_64/lift_x87.c
 arch/x86_64/sse.c
@@ -486,6 +510,18 @@ arch/aarch64/lift.c
 # extended format, binary128 for the transcendental functions, binary32 and binary64 for SSE, and
 # their conversions. Every target of the x86-64 IR front end has it.
 [softfloat3]
+third_party/softfloat3/f32_mulAdd.c
+third_party/softfloat3/f64_mulAdd.c
+third_party/softfloat3/s_mulAddF32.c
+third_party/softfloat3/s_mulAddF64.c
+third_party/softfloat3/f32_to_f16.c
+third_party/softfloat3/f16_to_f32.c
+third_party/softfloat3/s_roundPackToF16.c
+third_party/softfloat3/s_normSubnormalF16Sig.c
+third_party/softfloat3/s_countLeadingZeros16.c
+third_party/softfloat3/s_shortShiftRightJam128.c
+third_party/softfloat3/s_commonNaNToF16UI.c
+third_party/softfloat3/s_f16UIToCommonNaN.c
 third_party/softfloat3/extF80_add.c
 third_party/softfloat3/extF80_div.c
 third_party/softfloat3/extF80_mul.c
@@ -805,6 +841,10 @@ guest/vulkan/vk_icd.c
 [guest-vmia]
 guest/ctl/vmia.c
 
+# Native wasm32 guest SDK libc (refactor/54-native-wasm-guest.md), built by tools/build_guest_wasm_sdk.sh.
+[guest-wasm32]
+guest/wasm32/libc.c
+
 # The browser page's example programs (refactor/39-terminals.md, section 6.6): guest programs that
 # tools/build_web.sh builds static for x86-64 and AArch64, one program a unit.
 [guest-examples]
@@ -910,6 +950,9 @@ core/util/inflate.c
 core/util/tar.c
 core/util/archive.c
 third_party/zstd/zstd_decoder.c
+
+[util-sha256]
+core/util/sha256.c
 
 # Fetching over HTTPS (core/fetch/fetch.h, refactor/34-fetch.md): HTTP/1.1 and TLS, the same on
 # every host, with Mbed TLS vendored unchanged (third_party/mbedtls/UPSTREAM.txt). Its headers find
@@ -1192,6 +1235,12 @@ host/linux/thread.c
 host/linux/signals.c
 host/linux/shadow_x86_64.c
 host/linux/interp_x86_64.c
+
+[cross-aarch64-elf]
+worker/cross_aarch64_elf.c
+
+[cross-x86_64-elf]
+worker/cross_x86_64_elf.c
 
 [linux-aarch64]
 worker/linux_aarch64.c
