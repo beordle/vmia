@@ -64,7 +64,7 @@ function makeSyncRangeReader(url, totalSize, blockBytes = 1048576, maxBlocks = 1
   };
 }
 
-function makeStubs(compiled, memory, aotCall, getImageRead) {
+function makeStubs(compiled, memory, aotCall, getImageRead, nativeWasmHooks) {
   const bytes = () => new Uint8Array(memory.buffer);
   const view = () => new DataView(memory.buffer);
   const wasi = {
@@ -106,6 +106,8 @@ function makeStubs(compiled, memory, aotCall, getImageRead) {
       const dst = bytes().subarray(dstPtr >>> 0, (dstPtr >>> 0) + (length >>> 0));
       return reader(offset, length >>> 0, dst) | 0;
     },
+    native_wasm_run: (proc, tid) => nativeWasmHooks.run(proc >>> 0, tid >>> 0),
+    native_wasm_resume: (proc, tid, ret) => nativeWasmHooks.resume(proc >>> 0, tid >>> 0, ret),
   };
   const gl = {};
   const vk = {};
@@ -124,8 +126,185 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase}, postMsg,
   // Synchronously, as Vmia.load makes it (vmia.mjs): WebKit may never settle an asynchronous
   // instantiate of bytes made as a worker starts.
   const trampoline = {instance: new WebAssembly.Instance(new WebAssembly.Module(AOT_TRAMPOLINE), {vmia: {table}})};
-  const instance = await WebAssembly.instantiate(module, makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead));
-  const exports = instance.exports;
+  let exports = null;
+  const nativeWasmProcs = new Map();
+  const pendingNativeWasm = [];
+
+  class MtThreadExit { constructor(code) { this.code = code | 0; } }
+
+  const syncGuestRange = (proc, guestMem, addr, len, toHost) => {
+    const a = addr >>> 0, n = len >>> 0;
+    if (!n || !exports?.vmia_native_wasm_chunk) return;
+    const gBuf = new Uint8Array(guestMem.buffer);
+    if (a + n > gBuf.byteLength) return;
+    const hBuf = new Uint8Array(memory.buffer);
+    let pos = a, rem = n;
+    while (rem > 0) {
+      const cIdx = pos >>> 16;
+      const cOff = pos & 0xffff;
+      const take = Math.min(rem, 65536 - cOff);
+      const hPtr = exports.vmia_native_wasm_chunk(proc, cIdx) >>> 0;
+      if (hPtr) {
+        if (toHost) hBuf.set(gBuf.subarray(pos, pos + take), hPtr + cOff);
+        else gBuf.set(hBuf.subarray(hPtr + cOff, hPtr + cOff + take), pos);
+      }
+      pos += take;
+      rem -= take;
+    }
+  };
+
+  const nativeWasmHooks = {
+    run(proc, tid) {
+      drainNativeWasm();
+      const entry = nativeWasmProcs.get(proc);
+      if (!entry) return -2; // KERNEL_SLICE_YIELD until native_wasm_load arrives
+      let cur = entry.threads.get(tid);
+      if (!cur) {
+        if (!exports?.vmia_native_wasm_get_thread_ctx) return 125;
+        if (exports.vmia_native_wasm_get_thread_ctx(proc, tid, entry.ctxPtr) !== 0) return 0;
+        const dv = new DataView(memory.buffer);
+        cur = {
+          tid,
+          fn: dv.getUint32(entry.ctxPtr + 0, true),
+          arg: dv.getUint32(entry.ctxPtr + 4, true),
+          sp: dv.getUint32(entry.ctxPtr + 8, true),
+          tp: dv.getUint32(entry.ctxPtr + 12, true),
+          asyncBase: dv.getUint32(entry.ctxPtr + 16, true),
+          ctid: dv.getUint32(entry.ctxPtr + 20, true),
+          state: 'NEW',
+          parked: false,
+          yielded: false,
+          exited: null,
+        };
+        entry.threads.set(tid, cur);
+      }
+      entry.curThread = cur;
+      const spGlobal = entry.instance.exports.__stack_pointer instanceof WebAssembly.Global
+        ? entry.instance.exports.__stack_pointer : null;
+      const threadEntry = entry.instance.exports.__vmia_thread_entry || null;
+      const setTp = entry.instance.exports.__vmia_set_tp || null;
+      const initTls = entry.instance.exports.__wasm_init_tls || null;
+      if (!threadEntry) return 125;
+      if (entry.asyncGlobal) entry.asyncGlobal.value = cur.asyncBase;
+      if (spGlobal && cur.sp) spGlobal.value = cur.sp;
+      if (cur.state === 'NEW') {
+        cur.state = 'RUNNABLE';
+        if (cur.asyncBase) new DataView(entry.memory.buffer).setInt32(cur.asyncBase, 0, true);
+        if (initTls && cur.tp) initTls(cur.tp);
+      }
+      if (setTp && cur.tp) setTp(cur.tp);
+      try {
+        threadEntry(cur.fn, cur.arg, cur.tp || 0);
+      } catch (e) {
+        if (e instanceof MtThreadExit) cur.exited = e.code & 0xff;
+        else return 125;
+      } finally {
+        if (spGlobal) cur.sp = spGlobal.value;
+      }
+      if (cur.parked) { cur.parked = false; return -1; }
+      if (cur.yielded) { cur.yielded = false; return -2; }
+      const code = cur.exited !== null ? cur.exited : 0;
+      if (cur.ctid && cur.ctid + 4 <= entry.memory.buffer.byteLength) {
+        Atomics.store(new Int32Array(entry.memory.buffer), cur.ctid >>> 2, 0);
+      }
+      entry.threads.delete(tid);
+      return code & 0xff;
+    },
+    resume(proc, tid, retVal) {
+      const entry = nativeWasmProcs.get(proc);
+      const cur = entry?.threads.get(tid);
+      if (!cur || !cur.asyncBase) return;
+      const dv = new DataView(entry.memory.buffer);
+      dv.setInt32(cur.asyncBase, 2, true); // REWINDING
+      dv.setBigInt64(cur.asyncBase + 8, BigInt(retVal), true);
+    },
+  };
+
+  const makeHelperSyscall = (proc, entry) => (nr, a0, a1, a2, a3, a4, a5) => {
+    const cur = entry.curThread;
+    const nrN = Number(nr);
+    const b0 = BigInt(a0 ?? 0), b1 = BigInt(a1 ?? 0), b2 = BigInt(a2 ?? 0);
+    const b3 = BigInt(a3 ?? 0), b4 = BigInt(a4 ?? 0), b5 = BigInt(a5 ?? 0);
+    if (nrN === 93) throw new MtThreadExit(Number(b0) & 0xff); // NR_EXIT
+    if (nrN === 220 && (Number(b0) & 0x00010000) !== 0 && exports.vmia_native_wasm_spawn_thread_mt) {
+      const stackTop = Number(b1) >>> 0, fnPtr = Number(b2) >>> 0, argPtr = Number(b3) >>> 0;
+      const tAsyncBase = Number(b4) >>> 0, newTls = Number(b5) >>> 0;
+      const gdv = new DataView(entry.memory.buffer);
+      const ctid = tAsyncBase + 24 <= gdv.byteLength ? gdv.getUint32(tAsyncBase + 20, true) : 0;
+      return BigInt(exports.vmia_native_wasm_spawn_thread_mt(proc, ctid, fnPtr, argPtr, stackTop, newTls, tAsyncBase));
+    }
+    if (nrN === 64) syncGuestRange(proc, entry.memory, Number(b1), Number(b2), true);
+    else if (nrN === 98) syncGuestRange(proc, entry.memory, Number(b0), 4, true);
+    else if (nrN === 115) syncGuestRange(proc, entry.memory, Number(b0), 16, true);
+    const ret = exports.vmia_native_wasm_syscall(proc, BigInt(nrN), b0, b1, b2, b3, b4, b5, entry.actionPtr, entry.childPtr);
+    const action = new DataView(memory.buffer).getInt32(entry.actionPtr, true);
+    if (nrN === 63 && ret > 0n) syncGuestRange(proc, entry.memory, Number(b1), Number(ret), false);
+    else if (nrN === 113 && ret === 0n) syncGuestRange(proc, entry.memory, Number(b1), 16, false);
+    else if (nrN === 278 && ret > 0n) syncGuestRange(proc, entry.memory, Number(b0), Number(ret), false);
+    if (action === 1 && cur && cur.asyncBase && entry.instrumented) {
+      cur.parked = true;
+      const gdv = new DataView(entry.memory.buffer);
+      gdv.setInt32(cur.asyncBase, 1, true);
+      gdv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
+      return 0n;
+    }
+    if (action === 4 && cur && cur.asyncBase && entry.instrumented) {
+      cur.yielded = true;
+      const gdv = new DataView(entry.memory.buffer);
+      gdv.setInt32(cur.asyncBase, 1, true);
+      gdv.setInt32(cur.asyncBase + 4, cur.asyncBase + 24, true);
+      gdv.setBigInt64(cur.asyncBase + 8, ret, true);
+      return 0n;
+    }
+    return ret;
+  };
+
+  const drainNativeWasm = () => {
+    while (pendingNativeWasm.length) {
+      const msg = pendingNativeWasm.shift();
+      if (msg.type === 'native_wasm_drop') {
+        const old = nativeWasmProcs.get(msg.proc);
+        if (old) {
+          if (old.actionPtr) exports.vmia_free(old.actionPtr);
+          if (old.childPtr) exports.vmia_free(old.childPtr);
+          if (old.ctxPtr) exports.vmia_free(old.ctxPtr);
+          nativeWasmProcs.delete(msg.proc);
+        }
+        continue;
+      }
+      if (msg.type === 'native_wasm_load' && !nativeWasmProcs.has(msg.proc)) {
+        const asyncGlobal = msg.dynamicAsyncBase
+          ? new WebAssembly.Global({value: 'i32', mutable: true}, 0) : null;
+        const entry = {
+          proc: msg.proc, mod: msg.mod, memory: msg.memory, asyncGlobal,
+          instrumented: !!msg.instrumented,
+          actionPtr: exports.vmia_alloc(4),
+          childPtr: exports.vmia_alloc(4),
+          ctxPtr: exports.vmia_alloc(24),
+          threads: new Map(), curThread: null, instance: null,
+        };
+        const sc = makeHelperSyscall(msg.proc, entry);
+        const vmiaImp = {syscall: sc};
+        if (asyncGlobal) vmiaImp.__async_base = asyncGlobal;
+        const imports = {vmia: vmiaImp};
+        if (msg.sharedSpec) imports[msg.sharedSpec.module] = {[msg.sharedSpec.name]: msg.memory};
+        try {
+          entry.instance = new WebAssembly.Instance(msg.mod, imports);
+          nativeWasmProcs.set(msg.proc, entry);
+        } catch {
+          exports.vmia_free(entry.actionPtr);
+          exports.vmia_free(entry.childPtr);
+          exports.vmia_free(entry.ctxPtr);
+        }
+      }
+    }
+  };
+
+  const instance = await WebAssembly.instantiate(
+    module,
+    makeStubs(module, memory, trampoline.instance.exports.call, () => imageRead, nativeWasmHooks),
+  );
+  exports = instance.exports;
   if (exports.__stack_pointer) exports.__stack_pointer.value = stackTop;
   if (exports.__wasm_init_tls && tlsBase) exports.__wasm_init_tls(tlsBase);
 
@@ -159,14 +338,19 @@ async function runHelper({module, memory, workerId, stackTop, tlsBase}, postMsg,
       poke();
     } else if (msg && msg.type === 'image_source' && msg.url && msg.size) {
       imageRead = makeSyncRangeReader(msg.url, msg.size);
+    } else if (msg && (msg.type === 'native_wasm_load' || msg.type === 'native_wasm_drop')) {
+      pendingNativeWasm.push(msg);
+      poke();
     }
   });
 
   if (exports.vmia_mt_worker_step) {
     for (;;) {
       drainAot();
+      drainNativeWasm();
       const st = exports.vmia_mt_worker_step(workerId);
       drainAot();
+      drainNativeWasm();
       if (st === 1) break;
       if (st === 2) {
         await new Promise(resolve => {

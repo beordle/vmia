@@ -192,6 +192,11 @@ typedef struct WasmThread {
     uint8_t native_wasm_sig_top;
     int native_wasm_restart;
     int64_t native_wasm_ret;
+    uint32_t native_wasm_fn;
+    uint32_t native_wasm_arg;
+    uint32_t native_wasm_sp;
+    uint32_t native_wasm_tp;
+    uint32_t native_wasm_async_base;
     struct WasmThread *next_gone;
 } WasmThread;
 
@@ -239,6 +244,7 @@ struct WasmProcess {
     WasmSnapshotLazyHost fork_lazy_host;
     SnapshotLazyOps fork_lazy_ops;
     int native_wasm;
+    int native_wasm_shared;
     uint64_t native_wasm_mem_bytes;
     struct WasmProcess *native_wasm_fork_child;
     uint32_t native_wasm_exec_gen;
@@ -3400,8 +3406,32 @@ int32_t vmia_native_wasm_pop_signal(uint32_t proc, NativeWasmSignal *out) {
     return 1;
 }
 
-WASM_EXPORT("vmia_native_wasm_spawn_thread")
-int32_t vmia_native_wasm_spawn_thread(uint32_t proc, uint32_t clear_child_tid) {
+WASM_EXPORT("vmia_native_wasm_set_shared")
+void vmia_native_wasm_set_shared(uint32_t proc, int32_t shared) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    if (self && self->native_wasm) self->native_wasm_shared = shared ? 1 : 0;
+}
+
+WASM_EXPORT("vmia_native_wasm_get_thread_ctx")
+int32_t vmia_native_wasm_get_thread_ctx(uint32_t proc, uint32_t tid, uint32_t *out6) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    if (!self || !self->native_wasm || !out6) return -1;
+    WasmThread *t = (kernel_current && kernel_current->process == &self->process &&
+                     (uint32_t)kernel_current->tid == tid)
+                        ? thread_of(kernel_current) : NULL;
+    if (!t) return -1;
+    out6[0] = t->native_wasm_fn;
+    out6[1] = t->native_wasm_arg;
+    out6[2] = t->native_wasm_sp;
+    out6[3] = t->native_wasm_tp;
+    out6[4] = t->native_wasm_async_base;
+    out6[5] = (uint32_t)t->clear_child_tid;
+    return 0;
+}
+
+static int32_t native_wasm_spawn_thread_impl(uint32_t proc, uint32_t clear_child_tid,
+                                             uint32_t fn, uint32_t arg, uint32_t sp,
+                                             uint32_t tp, uint32_t async_base) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
     if (!self || !self->native_wasm) return -LINUX_ENOSYS;
     WasmThread *parent = (kernel_current && kernel_current->process == &self->process)
@@ -3441,8 +3471,13 @@ int32_t vmia_native_wasm_spawn_thread(uint32_t proc, uint32_t clear_child_tid) {
     }
     child->task.tid = id;
     child->clear_child_tid = clear_child_tid;
+    child->native_wasm_fn = fn;
+    child->native_wasm_arg = arg;
+    child->native_wasm_sp = sp;
+    child->native_wasm_tp = tp;
+    child->native_wasm_async_base = async_base;
 #ifdef __wasm_atomics__
-    child->sched.pin_worker0 = 1;
+    if (!self->native_wasm_shared) child->sched.pin_worker0 = 1;
 #endif
     ++self->live_threads;
     kernel_task_link(&child->task);
@@ -3450,6 +3485,18 @@ int32_t vmia_native_wasm_spawn_thread(uint32_t proc, uint32_t clear_child_tid) {
     kernel_sched_add(&worker.sched, &child->sched, &child->task);
     kernel_lock_release(task);
     return id;
+}
+
+WASM_EXPORT("vmia_native_wasm_spawn_thread")
+int32_t vmia_native_wasm_spawn_thread(uint32_t proc, uint32_t clear_child_tid) {
+    return native_wasm_spawn_thread_impl(proc, clear_child_tid, 0, 0, 0, 0, 0);
+}
+
+WASM_EXPORT("vmia_native_wasm_spawn_thread_mt")
+int32_t vmia_native_wasm_spawn_thread_mt(uint32_t proc, uint32_t clear_child_tid,
+                                         uint32_t fn, uint32_t arg, uint32_t sp,
+                                         uint32_t tp, uint32_t async_base) {
+    return native_wasm_spawn_thread_impl(proc, clear_child_tid, fn, arg, sp, tp, async_base);
 }
 
 WASM_EXPORT("vmia_native_wasm_sigreturn")

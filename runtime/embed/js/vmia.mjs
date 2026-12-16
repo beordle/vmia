@@ -378,7 +378,44 @@ export class Vmia {
   #nativeSnapReq = null;   // { exit: boolean, resolve: fn }
   #nativeSnapRestore = null; // { rawBytes, asyncBase, memBytes, pages: [{idx, data}] }
 
-  #nativeWasmMakeInstance(proc, mod, dynamicAsyncBase, initialAsyncBase = 0) {
+  static #parseSharedMemoryImport(buf) {
+    if (!buf || buf.length < 8 || buf[0] !== 0 || buf[1] !== 0x61 || buf[2] !== 0x73 || buf[3] !== 0x6d) return null;
+    const uleb = (p) => {
+      let v = 0, s = 0;
+      while (p < buf.length) { const b = buf[p++]; v |= (b & 0x7f) << s; if (!(b & 0x80)) return [v >>> 0, p]; s += 7; }
+      return [v >>> 0, p];
+    };
+    const str = (p) => { const [n, q] = uleb(p); return [new TextDecoder().decode(buf.subarray(q, q + n)), q + n]; };
+    let pos = 8;
+    while (pos < buf.length) {
+      const id = buf[pos++];
+      let sz; [sz, pos] = uleb(pos);
+      const end = Math.min(pos + sz, buf.length);
+      if (id === 2) {
+        let cnt, p = pos; [cnt, p] = uleb(p);
+        for (let i = 0; i < cnt && p < end; ++i) {
+          let mod, name; [mod, p] = str(p); [name, p] = str(p);
+          const kind = buf[p++];
+          if (kind === 0) { [, p] = uleb(p); }
+          else if (kind === 1) { p++; const fl = buf[p++]; [, p] = uleb(p); if (fl & 1) [, p] = uleb(p); }
+          else if (kind === 2) {
+            const fl = buf[p++];
+            let initial; [initial, p] = uleb(p);
+            let maximum = initial;
+            if (fl & 1) [maximum, p] = uleb(p);
+            if (fl & 2) return {module: mod, name, initial, maximum: Math.max(maximum, initial + 16)};
+          }
+          else if (kind === 3) { p += 2; }
+          else if (kind === 4) { p++; [, p] = uleb(p); }
+        }
+        return null;
+      }
+      pos = end;
+    }
+    return null;
+  }
+
+  #nativeWasmMakeInstance(proc, mod, dynamicAsyncBase, initialAsyncBase = 0, sharedMem = null, sharedMemSpec = null) {
     const asyncGlobal = dynamicAsyncBase
       ? new WebAssembly.Global({value: 'i32', mutable: true}, initialAsyncBase)
       : null;
@@ -387,7 +424,11 @@ export class Vmia {
         this.#nativeWasmSyscall(proc, nr, a0, a1, a2, a3, a4, a5),
     };
     if (asyncGlobal) vmiaImports.__async_base = asyncGlobal;
-    const instance = new WebAssembly.Instance(mod, {vmia: vmiaImports});
+    const imports = {vmia: vmiaImports};
+    if (sharedMem && sharedMemSpec) {
+      imports[sharedMemSpec.module] = {[sharedMemSpec.name]: sharedMem};
+    }
+    const instance = new WebAssembly.Instance(mod, imports);
     return {instance, asyncGlobal};
   }
 
@@ -776,7 +817,12 @@ export class Vmia {
       const fpCastEmu = isPreInstrumented
         ? !!(preMeta.flags & VMIA_META_HAS_FPCAST_EMU)
         : (fpBytes !== rawBytes);
-      const res = instrumentNativeWasm(fpBytes, {extended: true});
+      const sharedSpec = Vmia.#parseSharedMemoryImport(rawBytes);
+      const isShared = !!(sharedSpec && typeof SharedArrayBuffer !== 'undefined');
+      const res = instrumentNativeWasm(fpBytes, {
+        extended: true,
+        loopFuel: isShared ? false : undefined,
+      });
       this.#output.nativeWasmStats?.(res.stats, rawBytes.length, res.bytes.length);
       const mod = new WebAssembly.Module(res.bytes);
       const dylinkInfo = parseDylinkSection(mod);
@@ -820,14 +866,36 @@ export class Vmia {
         });
         dylink.isPicMain = true;
       } else {
-        const made = this.#nativeWasmMakeInstance(proc, mod, res.dynamicAsyncBase, 0);
+        let sharedMem = null;
+        if (isShared) {
+          sharedMem = new WebAssembly.Memory({
+            initial: sharedSpec.initial,
+            maximum: sharedSpec.maximum,
+            shared: true,
+          });
+        }
+        const made = this.#nativeWasmMakeInstance(proc, mod, res.dynamicAsyncBase, 0, sharedMem, sharedSpec);
         inst = made.instance;
         asyncGlobal = made.asyncGlobal;
-        mem = inst.exports.memory;
+        mem = sharedMem || inst.exports.memory;
         if (!mem) {
           this.#exports.vmia_free(actionPtr);
           this.#exports.vmia_free(childPtr);
           return 0;
+        }
+        if (isShared && this.#workers.length > 0) {
+          this.#exports.vmia_native_wasm_set_shared?.(proc, 1);
+          for (const w of this.#workers) {
+            w.postMessage({
+              type: 'native_wasm_load',
+              proc,
+              mod,
+              memory: sharedMem,
+              sharedSpec,
+              dynamicAsyncBase: res.dynamicAsyncBase,
+              instrumented: res.instrumented,
+            });
+          }
         }
         const table = inst.exports.__indirect_function_table instanceof WebAssembly.Table
           ? inst.exports.__indirect_function_table
@@ -907,7 +975,7 @@ export class Vmia {
         rawBytes, mod, instance: inst, memory: mem, actionPtr, childPtr,
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
         mappedBytes: mem.buffer.byteLength >>> 0,
-        instrumented: res.instrumented, fpCastEmu, stats: res.stats,
+        instrumented: res.instrumented, fpCastEmu, stats: res.stats, isShared,
         pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
         dylink, dylinkInfo, isPicMain, pendingDylinkInit, dlScratchBase: 0,
         mainThread, threads: new Map(), curTid: 0,
@@ -1474,7 +1542,9 @@ export class Vmia {
         const newTls = Number(b5) >>> 0;
         const dv = new DataView(entry.memory.buffer);
         const ctid = tAsyncBase + 24 <= dv.byteLength ? dv.getUint32(tAsyncBase + 20, true) : 0;
-        const newTid = this.#exports.vmia_native_wasm_spawn_thread(proc, ctid);
+        const newTid = (entry.isShared && this.#exports.vmia_native_wasm_spawn_thread_mt)
+          ? this.#exports.vmia_native_wasm_spawn_thread_mt(proc, ctid, fnPtr, argPtr, stackTop, newTls, tAsyncBase)
+          : this.#exports.vmia_native_wasm_spawn_thread(proc, ctid);
         if (newTid < 0) return BigInt(newTid);
         const tidU32 = newTid >>> 0;
         entry.threads.set(tidU32, {
@@ -1959,6 +2029,9 @@ export class Vmia {
   #nativeWasmDrop(proc) {
     const entry = this.#nativeWasm.get(proc);
     if (!entry) return;
+    if (entry.isShared && this.#workers.length > 0) {
+      for (const w of this.#workers) w.postMessage({type: 'native_wasm_drop', proc});
+    }
     if (entry.actionPtr) { this.#exports.vmia_free(entry.actionPtr); entry.actionPtr = 0; }
     if (entry.childPtr) { this.#exports.vmia_free(entry.childPtr); entry.childPtr = 0; }
     if (entry.sigBufPtr) { this.#exports.vmia_free(entry.sigBufPtr); entry.sigBufPtr = 0; }
