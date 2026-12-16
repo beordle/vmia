@@ -26,8 +26,9 @@ pub struct TextureInfo {
     pub name: String,
     pub group: u32,
     pub tex_binding: u32,
-    pub sampler_binding: u32,
+    pub sampler_binding: i32,
     pub stage_mask: u32,
+    pub sample_type: String,
 }
 
 #[derive(Serialize, Debug)]
@@ -50,7 +51,7 @@ struct NormalizedShader {
     glsl450: String,
     attribs: Vec<AttribInfo>,
     out_locs: HashMap<String, u32>,
-    tex_bindings: Vec<(String, u32, u32)>, // (name, tex_binding, sampler_binding)
+    tex_bindings: Vec<(String, u32, i32, String)>, // (name, tex_binding, sampler_binding, sample_type)
     has_ubo: bool,
 }
 
@@ -88,6 +89,9 @@ fn is_sampler_type(ty: &str) -> bool {
         "sampler2D"
             | "isampler2D"
             | "usampler2D"
+            | "samplerBuffer"
+            | "isamplerBuffer"
+            | "usamplerBuffer"
             | "sampler2DShadow"
             | "samplerCube"
             | "sampler3D"
@@ -97,16 +101,71 @@ fn is_sampler_type(ty: &str) -> bool {
     )
 }
 
+fn is_buffer_sampler(ty: &str) -> bool {
+    matches!(ty, "samplerBuffer" | "isamplerBuffer" | "usamplerBuffer")
+}
+
+fn sample_type_for_sampler(ty: &str) -> &'static str {
+    match ty {
+        "isampler2D" | "isamplerBuffer" => "sint",
+        "usampler2D" | "usamplerBuffer" => "uint",
+        "samplerBuffer" => "unfilterable-float",
+        _ => "float",
+    }
+}
+
 fn texture_type_for_sampler(ty: &str) -> &'static str {
     match ty {
-        "isampler2D" => "itexture2D",
-        "usampler2D" => "utexture2D",
+        "isampler2D" | "isamplerBuffer" => "itexture2D",
+        "usampler2D" | "usamplerBuffer" => "utexture2D",
         "samplerCube" => "textureCube",
         "sampler3D" => "texture3D",
         "sampler2DArray" => "texture2DArray",
         "sampler2DShadow" => "texture2D",
         _ => "texture2D",
     }
+}
+
+fn rewrite_tbo_calls(src: &str, name: &str) -> String {
+    // 1) textureSize(name) -> (textureSize(_vmia_t_name, 0).x * textureSize(_vmia_t_name, 0).y)
+    let mut s = src.replace(
+        &format!("textureSize({})", name),
+        &format!("(textureSize(_vmia_t_{}, 0).x * textureSize(_vmia_t_{}, 0).y)", name, name),
+    );
+    s = s.replace(
+        &format!("textureSize( {})", name),
+        &format!("(textureSize(_vmia_t_{}, 0).x * textureSize(_vmia_t_{}, 0).y)", name, name),
+    );
+    // 2) texelFetch(name, <expr>) -> texelFetch(_vmia_t_name, ivec2((int(<expr>)) & 4095, (int(<expr>)) >> 12), 0)
+    let needle = format!("texelFetch({},", name);
+    let mut out = String::with_capacity(s.len() + 64);
+    let mut rest = s.as_str();
+    while let Some(pos) = rest.find(&needle) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + needle.len()..];
+        let bytes = after.as_bytes();
+        let mut depth: i32 = 1;
+        let mut end = 0;
+        while end < bytes.len() && depth > 0 {
+            if bytes[end] == b'(' {
+                depth += 1;
+            } else if bytes[end] == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            end += 1;
+        }
+        let expr = after[..end].trim();
+        out.push_str(&format!(
+            "texelFetch(_vmia_t_{}, ivec2((int({})) & 4095, (int({})) >> 12), 0)",
+            name, expr, expr
+        ));
+        rest = if end < after.len() { &after[end + 1..] } else { "" };
+    }
+    out.push_str(rest);
+    out
 }
 
 fn sampler_kind_for_sampler(ty: &str) -> &'static str {
@@ -155,7 +214,7 @@ fn normalize_opengl_glsl(
     let mut ubo_members: Vec<String> = Vec::new();
     let mut bool_uniforms: Vec<String> = Vec::new();
     let mut struct_bool_fields: Vec<String> = Vec::new();
-    let mut sampler_decls: Vec<(String, String, u32, u32)> = Vec::new(); // (orig_ty, name, tex_b, samp_b)
+    let mut sampler_decls: Vec<(String, String, u32, i32)> = Vec::new(); // (orig_ty, name, tex_b, samp_b)
     let mut attribs: Vec<AttribInfo> = Vec::new();
     let mut out_locs: HashMap<String, u32> = HashMap::new();
     let mut next_in_loc: u32 = 0;
@@ -212,12 +271,20 @@ fn normalize_opengl_glsl(
         top_items.push((false, cur_stmt));
     }
 
-    // Track where to insert the UBO (right before the first function, after any preceding structs/consts).
+    // Track where to insert the UBO (right before the first function, at preprocessor depth 0).
     let mut ubo_insert_idx: Option<usize> = None;
     let mut seen_func = false;
+    let mut preproc_depth: usize = 0;
+    let mut tbo_names: Vec<String> = Vec::new();
 
     for (is_preproc, item) in top_items {
         if is_preproc {
+            let t = item.trim();
+            if t.starts_with("#if") {
+                preproc_depth += 1;
+            } else if t.starts_with("#endif") {
+                preproc_depth = preproc_depth.saturating_sub(1);
+            }
             lines_out.push(item);
             continue;
         }
@@ -243,7 +310,7 @@ fn normalize_opengl_glsl(
                 rewritten.push('\n');
             }
             lines_out.push(rewritten.trim_end().to_string());
-            if !seen_func {
+            if !seen_func && preproc_depth == 0 {
                 ubo_insert_idx = Some(lines_out.len());
             }
             continue;
@@ -252,7 +319,7 @@ fn normalize_opengl_glsl(
         // Top-level const declarations before first function (e.g. `const int SAMPLE_COUNT = 16;`)
         if s.starts_with("const ") {
             lines_out.push(s);
-            if !seen_func {
+            if !seen_func && preproc_depth == 0 {
                 ubo_insert_idx = Some(lines_out.len());
             }
             continue;
@@ -262,7 +329,7 @@ fn normalize_opengl_glsl(
         let before_eq = s.split('=').next().unwrap_or(&s);
         let is_func = before_eq.contains('(') && !before_eq.trim_start().starts_with("layout");
         if is_func {
-            if !seen_func {
+            if !seen_func && preproc_depth == 0 {
                 seen_func = true;
                 if ubo_insert_idx.is_none() {
                     ubo_insert_idx = Some(lines_out.len());
@@ -332,9 +399,18 @@ fn normalize_opengl_glsl(
                         }
                         let name = p.split('[').next().unwrap_or(p).trim();
                         if is_sampler_type(ty) {
+                            let is_tbo = is_buffer_sampler(ty);
                             let tb = *next_tex_binding;
-                            let sb = tb + 1;
-                            *next_tex_binding += 2;
+                            let sb = if is_tbo || ty == "isampler2D" || ty == "usampler2D" {
+                                *next_tex_binding += 1;
+                                -1i32
+                            } else {
+                                *next_tex_binding += 2;
+                                (tb + 1) as i32
+                            };
+                            if is_tbo {
+                                tbo_names.push(name.to_string());
+                            }
                             sampler_decls.push((ty.to_string(), name.to_string(), tb, sb));
                         } else if ty == "bool" {
                             bool_uniforms.push(name.to_string());
@@ -412,10 +488,13 @@ fn normalize_opengl_glsl(
     let mut tex_bindings = Vec::new();
     for (orig_ty, name, tb, sb) in &sampler_decls {
         let tex_ty = texture_type_for_sampler(orig_ty);
-        let samp_ty = sampler_kind_for_sampler(orig_ty);
+        let sample_type = sample_type_for_sampler(orig_ty).to_string();
         injected.push(format!("layout(set = 0, binding = {}) uniform {} _vmia_t_{};", tb, tex_ty, name));
-        injected.push(format!("layout(set = 0, binding = {}) uniform {} _vmia_s_{};", sb, samp_ty, name));
-        tex_bindings.push((name.clone(), *tb, *sb));
+        if *sb >= 0 {
+            let samp_ty = sampler_kind_for_sampler(orig_ty);
+            injected.push(format!("layout(set = 0, binding = {}) uniform {} _vmia_s_{};", sb, samp_ty, name));
+        }
+        tex_bindings.push((name.clone(), *tb, *sb, sample_type));
     }
     if is_v110 && !is_vs {
         injected.push("layout(location = 0) out vec4 _vmia_frag_color;".to_string());
@@ -438,18 +517,27 @@ fn normalize_opengl_glsl(
         }
     }
 
+    // Lower TBO calls (samplerBuffer / usamplerBuffer / isamplerBuffer -> 4096-wide 2D texture)
+    for tname in &tbo_names {
+        joined = rewrite_tbo_calls(&joined, tname);
+    }
+
     // Replace sampler2D usages across the whole shader (including earlier #define macros):
     // - texelFetch(name, ...) -> texelFetch(_vmia_t_name, ...)
     // - textureSize(name, ...) -> textureSize(_vmia_t_name, ...)
     // - other whole-word `name` -> `orig_ty(_vmia_t_name, _vmia_s_name)`
     //   (note: `_vmia_t_name` and `_vmia_s_name` do not match whole-word `name`!)
-    for (orig_ty, name, _, _) in &sampler_decls {
-        let combined = format!("{}(_vmia_t_{}, _vmia_s_{})", orig_ty, name, name);
+    for (orig_ty, name, _, sb) in &sampler_decls {
         joined = joined.replace(&format!("texelFetch({},", name), &format!("texelFetch(_vmia_t_{},", name));
         joined = joined.replace(&format!("texelFetch( {},", name), &format!("texelFetch(_vmia_t_{},", name));
         joined = joined.replace(&format!("textureSize({},", name), &format!("textureSize(_vmia_t_{},", name));
         joined = joined.replace(&format!("textureSize( {},", name), &format!("textureSize(_vmia_t_{},", name));
-        joined = replace_ident_word(&joined, name, &combined);
+        if *sb >= 0 {
+            let combined = format!("{}(_vmia_t_{}, _vmia_s_{})", orig_ty, name, name);
+            joined = replace_ident_word(&joined, name, &combined);
+        } else {
+            joined = replace_ident_word(&joined, name, &format!("_vmia_t_{}", name));
+        }
     }
 
     // Inline local `const int NAME = NUM;` inside array-length brackets `[NAME]` for naga glsl-in.
@@ -496,9 +584,9 @@ fn normalize_opengl_glsl(
         joined = out;
     }
 
-    // OpenGL -> Vulkan builtin names
-    joined = replace_ident_word(&joined, "gl_VertexID", "gl_VertexIndex");
-    joined = replace_ident_word(&joined, "gl_InstanceID", "gl_InstanceIndex");
+    // OpenGL -> Vulkan builtin names (int in OpenGL GLSL, uint in Vulkan/naga)
+    joined = replace_ident_word(&joined, "gl_VertexID", "int(gl_VertexIndex)");
+    joined = replace_ident_word(&joined, "gl_InstanceID", "int(gl_InstanceIndex)");
 
     if is_v110 {
         joined = joined.replace("texture2D(", "texture(");
@@ -736,11 +824,11 @@ pub fn compile_program(vs_src: &str, fs_src: &str) -> CompileResult {
     uniforms.extend(fs_uniforms);
 
     let mut textures = Vec::new();
-    for (name, tb, sb) in vs_norm.tex_bindings {
-        textures.push(TextureInfo { name, group: 0, tex_binding: tb, sampler_binding: sb, stage_mask: 1 });
+    for (name, tb, sb, sample_type) in vs_norm.tex_bindings {
+        textures.push(TextureInfo { name, group: 0, tex_binding: tb, sampler_binding: sb, stage_mask: 1, sample_type });
     }
-    for (name, tb, sb) in fs_norm.tex_bindings {
-        textures.push(TextureInfo { name, group: 0, tex_binding: tb, sampler_binding: sb, stage_mask: 2 });
+    for (name, tb, sb, sample_type) in fs_norm.tex_bindings {
+        textures.push(TextureInfo { name, group: 0, tex_binding: tb, sampler_binding: sb, stage_mask: 2, sample_type });
     }
 
     let _ = (vs_norm.has_ubo, fs_norm.has_ubo);

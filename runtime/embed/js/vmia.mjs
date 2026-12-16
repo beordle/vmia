@@ -506,14 +506,15 @@ export class Vmia {
 
   #nativeWasmMakeTrampoline(table, paramTypes, resultTypes, jsFn) {
     // Minimal Wasm module: (import "e" "f" (func ...)) (export "f" (func 0))
-    const typeBody = [0x01, 0x60, paramTypes.length, ...paramTypes, resultTypes.length, ...resultTypes];
+    const encU = v => { const a = []; do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; a.push(b); } while (v); return a; };
+    const typeBody = [0x01, 0x60, ...encU(paramTypes.length), ...paramTypes, ...encU(resultTypes.length), ...resultTypes];
     const impBody = [0x01, 0x01, 0x65, 0x01, 0x66, 0x00, 0x00];
     const expBody = [0x01, 0x01, 0x66, 0x00, 0x00];
     const bytes = new Uint8Array([
       0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-      0x01, typeBody.length, ...typeBody,
-      0x02, impBody.length, ...impBody,
-      0x07, expBody.length, ...expBody,
+      0x01, ...encU(typeBody.length), ...typeBody,
+      0x02, ...encU(impBody.length), ...impBody,
+      0x07, ...encU(expBody.length), ...expBody,
     ]);
     const fn = new WebAssembly.Instance(new WebAssembly.Module(bytes), {e: {f: jsFn}}).exports.f;
     const slot = table.grow(1);
@@ -522,37 +523,104 @@ export class Vmia {
   }
 
   #nativeWasmResolveGlFallback(entry, symName) {
-    const table = entry.dylink?.table || entry.instance?.exports?.__indirect_function_table;
-    if (!table) return 0;
+    const fpTable = entry.instance?.exports?.__vmia_fp_table instanceof WebAssembly.Table
+      ? entry.instance.exports.__vmia_fp_table : null;
+    const realTable = fpTable || (entry.instance?.exports?.__indirect_function_table instanceof WebAssembly.Table
+      ? entry.instance.exports.__indirect_function_table : null);
+    if (!realTable) return 0;
+    let fpArity = 0;
+    if (fpTable) {
+      if (entry.fpTableArity === undefined) {
+        for (let i = 1; i < Math.min(fpTable.length, 256); ++i) {
+          const f = fpTable.get(i);
+          if (typeof f === 'function') { entry.fpTableArity = f.length; break; }
+        }
+      }
+      fpArity = entry.fpTableArity || 0;
+      if (!fpArity) return 0;
+    }
     if (!entry.glFallbackSlots) entry.glFallbackSlots = new Map();
     if (entry.glFallbackSlots.has(symName)) return entry.glFallbackSlots.get(symName);
     if (!entry.glCoreFns) entry.glCoreFns = new Map();
-    const callGl = (name, ...args) => {
-      let fn = entry.glCoreFns.get(name);
-      if (fn === undefined) {
-        fn = null;
-        const gpa = entry.instance?.exports?.eglGetProcAddress;
-        if (typeof gpa === 'function' && entry.asyncBase) {
-          const scratch = (entry.asyncBase + 65408) >>> 0;
-          const u8 = new Uint8Array(entry.memory.buffer);
-          if (scratch + name.length + 1 <= u8.length) {
-            for (let i = 0; i < name.length; ++i) u8[scratch + i] = name.charCodeAt(i);
-            u8[scratch + name.length] = 0;
-            const slot = gpa(scratch) >>> 0;
-            if (slot) fn = table.get(slot);
+    const f32Buf = new ArrayBuffer(4);
+    const f32View = new DataView(f32Buf);
+    const toF32 = u => { f32View.setUint32(0, u >>> 0, true); return f32View.getFloat32(0, true); };
+    const fromF32 = f => { f32View.setFloat32(0, f, true); return f32View.getUint32(0, true); };
+    const callGl = (name, argTypes, ...args) => {
+      // Suppress preemptive Asyncify unwinds (fuel / slice) during nested synchronous GL helper calls!
+      entry.sigDepth = (entry.sigDepth || 0) + 1;
+      try {
+        let fn = entry.glCoreFns.get(name);
+        if (fn === undefined) {
+          fn = null;
+          const gpa = entry.instance?.exports?.eglGetProcAddress;
+          if (typeof gpa === 'function' && entry.asyncBase) {
+            const scratch = (entry.asyncBase + 65408) >>> 0;
+            const u8 = new Uint8Array(entry.memory.buffer);
+            if (scratch + name.length + 1 <= u8.length) {
+              for (let i = 0; i < name.length; ++i) u8[scratch + i] = name.charCodeAt(i);
+              u8[scratch + name.length] = 0;
+              const slot = gpa(scratch) >>> 0;
+              if (slot && slot < realTable.length) fn = realTable.get(slot);
+            }
           }
+          entry.glCoreFns.set(name, fn);
         }
-        entry.glCoreFns.set(name, fn);
+        if (!fn) return 0;
+        if (fpTable) {
+          const padded = new Array(fpArity).fill(0n);
+          for (let i = 0; i < args.length && i < fpArity; ++i) {
+            padded[i] = argTypes[i] === 0x7d ? BigInt(fromF32(args[i]) >>> 0) : BigInt(args[i] >>> 0);
+          }
+          return Number(fn(...padded) & 0xffffffffn) | 0;
+        }
+        return fn(...args);
+      } finally {
+        entry.sigDepth--;
       }
-      if (fn) return fn(...args);
-      return 0;
     };
-    const I = 0x7f, F = 0x7d;
+    const I = 0x7f, F = 0x7d, I64 = 0x7e;
     const noop = () => {};
     const specs = {
+      __vmia_gl_get_proc: [[I], [I], namePtr => {
+        const p = namePtr >>> 0;
+        const u8 = new Uint8Array(entry.memory.buffer);
+        let end = p;
+        while (end < u8.length && u8[end] !== 0 && end - p < 128) ++end;
+        const n = new TextDecoder().decode(u8.subarray(p, end));
+        if (n === 'glDrawElementsInstanced' && this.#output?.gl?.drawElementsInstanced) {
+          return this.#nativeWasmResolveGlFallback(entry, 'glDrawElementsInstanced');
+        }
+        if (n === 'glDepthMask' && this.#output?.gl?.depthMask) {
+          return this.#nativeWasmResolveGlFallback(entry, 'glDepthMask');
+        }
+        const gpa = entry.instance?.exports?.eglGetProcAddress;
+        if (typeof gpa === 'function') {
+          entry.sigDepth = (entry.sigDepth || 0) + 1;
+          try { return gpa(p) >>> 0; } finally { entry.sigDepth--; }
+        }
+        return 0;
+      }],
+      glDrawElementsInstanced: [[I, I, I, I, I], [], (mode, count, type, indices, primcount) => {
+        if (primcount < 1) return;
+        if (this.#output?.gl?.drawElementsInstanced) {
+          callGl('glFlush', []);
+          this.#output.gl.drawElementsInstanced(mode, count, type, indices >>> 0, primcount);
+        } else {
+          callGl('glDrawElements', [I, I, I, I], mode, count, type, indices);
+        }
+      }],
+      glDepthMask: [[I], [], flag => {
+        callGl('glFlush', []);
+        this.#output?.gl?.depthMask?.(flag);
+      }],
       glBindFragDataLocation: [[I, I, I], [], noop],
       glBindAttribLocation: [[I, I, I], [], noop],
-      glTexBuffer: [[I, I, I], [], noop],
+      glTexBuffer: [[I, I, I], [], (target, internalFmt, bufId) => {
+        callGl('glBindBuffer', [I, I], 0x8C2A, bufId);
+        callGl('glFlush', []);
+        this.#output?.gl?.texBuffer?.(target, internalFmt);
+      }],
       glPointSize: [[F], [], noop],
       glPrimitiveRestartIndex: [[I], [], noop],
       glValidateProgram: [[I], [], noop],
@@ -566,47 +634,82 @@ export class Vmia {
         if (!p) return;
         const dv = new DataView(entry.memory.buffer);
         if (buf === 0x1800) {
-          callGl('glClearColor', dv.getFloat32(p, true), dv.getFloat32(p + 4, true), dv.getFloat32(p + 8, true), dv.getFloat32(p + 12, true));
-          callGl('glClear', 0x4000);
+          callGl('glClearColor', [F, F, F, F], dv.getFloat32(p, true), dv.getFloat32(p + 4, true), dv.getFloat32(p + 8, true), dv.getFloat32(p + 12, true));
+          callGl('glClear', [I], 0x4000);
         } else if (buf === 0x1801) {
-          callGl('glClearDepthf', dv.getFloat32(p, true));
-          callGl('glClear', 0x0100);
+          callGl('glClearDepthf', [F], dv.getFloat32(p, true));
+          callGl('glClear', [I], 0x0100);
         }
       }],
       glClearBufferfi: [[I, I, F, I], [], (_buf, _db, d, s) => {
-        callGl('glClearDepthf', d);
-        callGl('glClearStencil', s);
-        callGl('glClear', 0x0500);
+        callGl('glClearDepthf', [F], d);
+        callGl('glClearStencil', [I], s);
+        callGl('glClear', [I], 0x0500);
       }],
       glDrawArraysInstanced: [[I, I, I, I], [], (mode, first, count, instCount) => {
-        if (instCount >= 1) callGl('glDrawArrays', mode, first, count);
+        if (instCount < 1) return;
+        if (this.#output?.gl?.drawArraysInstanced) {
+          callGl('glFlush', []);
+          this.#output.gl.drawArraysInstanced(mode, first, count, instCount);
+        } else {
+          callGl('glDrawArrays', [I, I, I], mode, first, count);
+        }
       }],
       glDrawRangeElements: [[I, I, I, I, I, I], [], (mode, _s, _e, count, type, idx) => {
-        callGl('glDrawElements', mode, count, type, idx);
+        callGl('glDrawElements', [I, I, I, I], mode, count, type, idx);
       }],
       glUniform1fv: [[I, I, I], [], (loc, cnt, ptr) => {
-        if (cnt >= 1 && ptr) callGl('glUniform1f', loc, new DataView(entry.memory.buffer).getFloat32(ptr >>> 0, true));
+        if (cnt >= 1 && ptr) callGl('glUniform1f', [I, F], loc, new DataView(entry.memory.buffer).getFloat32(ptr >>> 0, true));
       }],
       glUniform1iv: [[I, I, I], [], (loc, cnt, ptr) => {
-        if (cnt >= 1 && ptr) callGl('glUniform1i', loc, new DataView(entry.memory.buffer).getInt32(ptr >>> 0, true));
+        if (cnt >= 1 && ptr) callGl('glUniform1i', [I, I], loc, new DataView(entry.memory.buffer).getInt32(ptr >>> 0, true));
       }],
-      glUniform2i: [[I, I, I], [], (loc, v0, v1) => callGl('glUniform2f', loc, v0, v1)],
-      glUniform3i: [[I, I, I, I], [], (loc, v0, v1, v2) => callGl('glUniform3f', loc, v0, v1, v2)],
-      glUniform4i: [[I, I, I, I, I], [], (loc, v0, v1, v2, v3) => callGl('glUniform4f', loc, v0, v1, v2, v3)],
-      glUniform1ui: [[I, I], [], (loc, v0) => callGl('glUniform1i', loc, v0)],
-      glUniform2ui: [[I, I, I], [], (loc, v0, v1) => callGl('glUniform2f', loc, v0 >>> 0, v1 >>> 0)],
-      glUniform3ui: [[I, I, I, I], [], (loc, v0, v1, v2) => callGl('glUniform3f', loc, v0 >>> 0, v1 >>> 0, v2 >>> 0)],
-      glUniform4ui: [[I, I, I, I, I], [], (loc, v0, v1, v2, v3) => callGl('glUniform4f', loc, v0 >>> 0, v1 >>> 0, v2 >>> 0, v3 >>> 0)],
+      glUniform2i: [[I, I, I], [], (loc, v0, v1) => {
+        if (this.#output?.gl?.uniform2i) {
+          callGl('glFlush', []);
+          this.#output.gl.uniform2i(loc, v0, v1);
+        } else {
+          callGl('glUniform2f', [I, F, F], loc, v0, v1);
+        }
+      }],
+      glUniform3i: [[I, I, I, I], [], (loc, v0, v1, v2) => callGl('glUniform3f', [I, F, F, F], loc, v0, v1, v2)],
+      glUniform4i: [[I, I, I, I, I], [], (loc, v0, v1, v2, v3) => callGl('glUniform4f', [I, F, F, F, F], loc, v0, v1, v2, v3)],
+      glUniform1ui: [[I, I], [], (loc, v0) => callGl('glUniform1i', [I, I], loc, v0)],
+      glUniform2ui: [[I, I, I], [], (loc, v0, v1) => callGl('glUniform2f', [I, F, F], loc, v0 >>> 0, v1 >>> 0)],
+      glUniform3ui: [[I, I, I, I], [], (loc, v0, v1, v2) => callGl('glUniform3f', [I, F, F, F], loc, v0 >>> 0, v1 >>> 0, v2 >>> 0)],
+      glUniform4ui: [[I, I, I, I, I], [], (loc, v0, v1, v2, v3) => callGl('glUniform4f', [I, F, F, F, F], loc, v0 >>> 0, v1 >>> 0, v2 >>> 0, v3 >>> 0)],
       glVertexAttribIPointer: [[I, I, I, I, I], [], (idx, sz, type, stride, ptr) => {
-        callGl('glVertexAttribPointer', idx, sz, type, 0, stride, ptr);
+        if (this.#output?.gl?.vertexAttribIPointer) {
+          callGl('glFlush', []);
+          this.#output.gl.vertexAttribIPointer(idx, sz, type, stride, ptr >>> 0);
+        } else {
+          callGl('glVertexAttribPointer', [I, I, I, I, I, I], idx, sz, type, 0, stride, ptr);
+        }
       }],
-      glStencilFuncSeparate: [[I, I, I, I], [], (_f, func, ref, mask) => callGl('glStencilFunc', func, ref, mask)],
-      glStencilMaskSeparate: [[I, I], [], (_f, mask) => callGl('glStencilMask', mask)],
+      glStencilFuncSeparate: [[I, I, I, I], [], (_f, func, ref, mask) => callGl('glStencilFunc', [I, I, I], func, ref, mask)],
+      glStencilMaskSeparate: [[I, I], [], (_f, mask) => callGl('glStencilMask', [I], mask)],
     };
     const spec = specs[symName];
     if (!spec) return 0;
     try {
-      const slot = this.#nativeWasmMakeTrampoline(table, spec[0], spec[1], spec[2]);
+      let slot;
+      if (fpTable) {
+        const pTypes = spec[0];
+        const rTypes = spec[1];
+        const rawFn = spec[2];
+        const wrappedFn = (...bigArgs) => {
+          const decoded = new Array(pTypes.length);
+          for (let i = 0; i < pTypes.length; ++i) {
+            const lo = Number(bigArgs[i] & 0xffffffffn) >>> 0;
+            decoded[i] = pTypes[i] === F ? toF32(lo) : (lo | 0);
+          }
+          const res = rawFn(...decoded);
+          return rTypes.length ? BigInt((res || 0) >>> 0) : 0n;
+        };
+        slot = this.#nativeWasmMakeTrampoline(fpTable, new Array(fpArity).fill(I64), [I64], wrappedFn);
+      } else {
+        slot = this.#nativeWasmMakeTrampoline(realTable, spec[0], spec[1], spec[2]);
+      }
       entry.glFallbackSlots.set(symName, slot);
       return slot;
     } catch {
@@ -1438,6 +1541,8 @@ export class Vmia {
         }
         let r = entry.dylink.resolveSymbol(Number(b0) >>> 0, symName);
         if (r.error && (symName === 'glXGetProcAddressARB' || symName === 'glXGetProcAddress')) {
+          const gpaSlot = this.#nativeWasmResolveGlFallback(entry, '__vmia_gl_get_proc');
+          if (gpaSlot) return BigInt(gpaSlot >>> 0);
           r = entry.dylink.resolveSymbol(Number(b0) >>> 0, 'eglGetProcAddress');
         }
         if (r.error && (Number(b0) >>> 0) === 1 && symName.startsWith('gl')) {

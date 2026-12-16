@@ -540,6 +540,38 @@ export function emulateFpCasts(bytes) {
       emitSec(1, new Uint8Array(newTypePayload));
     } else if (s.id === 3) {
       emitSec(3, new Uint8Array(newFuncPayload));
+    } else if (s.id === 4) {
+      // Uncap funcref table 0 max so runtime dlsym trampolines can grow the real table.
+      const tr = new Reader(b, s.start, s.end);
+      const cnt = tr.uleb();
+      const tb = [];
+      pushUleb(tb, cnt);
+      for (let ti = 0; ti < cnt; ti++) {
+        const et = tr.u8();
+        const flags = tr.u8();
+        const min = tr.uleb();
+        if (flags & 1) tr.uleb();
+        tb.push(et, flags & ~1);
+        pushUleb(tb, min);
+      }
+      emitSec(4, new Uint8Array(tb));
+    } else if (s.id === 7) {
+      // Append export "__vmia_fp_table" -> table 0 so vmia.mjs can install fpCast-compatible trampolines.
+      const er = new Reader(b, s.start, s.end);
+      const cnt = er.uleb();
+      const bodyRest = b.subarray(er.p, s.end);
+      const expName = [95,95,118,109,105,97,95,102,112,95,116,97,98,108,101]; // "__vmia_fp_table"
+      const ep = [];
+      pushUleb(ep, cnt + 1);
+      const out = new Uint8Array(ep.length + bodyRest.length + 1 + expName.length + 2);
+      out.set(ep, 0);
+      out.set(bodyRest, ep.length);
+      let k = ep.length + bodyRest.length;
+      out[k++] = expName.length;
+      out.set(expName, k); k += expName.length;
+      out[k++] = 0x01; // table
+      out[k++] = 0x00; // table index 0
+      emitSec(7, out);
     } else if (s.id === 9) {
       emitSec(9, new Uint8Array(newElemPayload));
     } else if (s.id === 10) {
