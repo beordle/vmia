@@ -20,6 +20,8 @@
 
 保存区分捕获完成、文件发布和源 worker 退出。发布失败时解冻原会话。替换模式先发布文件，再授权源 worker 退出。发布后如果退出授权的回复丢失，保留文件并报告交接未确认。自动恢复只能在源会话退出得到确认后放行。
 
+**成员是冻结之后的进程。** 拍摄的进程先冻结自己，再列进程表里活着的进程（POSIX：`worker/linux_x86_64.c` 和 `host/darwin/snapshot_gate.c` 的 `take`，`posix_snapshot_collect_live_pids`）：它冻结前 fork 的子进程此时已在表里（`kernel_ptable_add_child` 在它的 `fork` 里，线程停下之前），而冻结之后它不再 fork。只有它一个时按单进程快照写；不止一个时由 `posix_snapshot_leader_prepare` 冻结其余成员，全体冻结后再列一次，补上这期间由其他成员 fork 出的进程，直到不再变。原先先列后冻结：列表取在 shell 的一个子进程退出之后、下一个 fork 之前，冻结前那个子进程出现了，于是按单进程拍摄，被 core 的 `check_process_table` 以 "the instance has another process" 拒绝，而整会话快照本来拍得成（macOS 26 Intel 上 `tests/release/macos_cross.sh` 的 `snapshot_here`，偶发）。Windows x64 仍先列后冻结（`host/win32/snapshot.c`），只有一个进程时冻结后再核对一次；核对出成员变了就放行、重列，最多 8 次，而不是拒绝。测试：`tests/linux/run.sh` 的 `snapshot-fork-before-freeze`：`--debug snapshot-hold` 让拍摄在冻结之前在 stderr 说一声并等实例里出现另一个进程（`posix_snapshot_debug_hold`，最多 10 秒），测试这时让 guest fork，快照必须是两个进程的会话并恢复出两个。没有验证的：macOS 和 Windows 上的这一改动只编译过；会话里一个成员正在退出（主线程已离开、进程还不是僵尸）时被当作已结束而去掉，只剩拍摄者时仍按单进程拍、仍会被拒绝，这个更窄的窗口没有改；`vmia exec` 从外面在冻结之后加进来的进程也仍被拒绝。
+
 共享 `VMIASNAP` 流使用版本 2。[共享格式](../core/snapshot/session_format.c)在整组镜像中先写对象目录，再写成员。目录存打开描述、管道队列和 tmpfs backing。FD 槽继续引用进程内的打开描述编号，打开描述通过目录编号跨进程共享。管道两端保留各自的打开状态，引用同一个队列对象，排队字节只装入一次。首个成员按目录记录恢复 tmpfs，其他成员的共享映射按挂载名和 inode 找回 backing。临时保留的无名 inode 等全组准备好后再释放。进程表只保存一次。宿主句柄由恢复端重新创建或复制。旧流 reader 已移除，测试用合成的版本头验证旧镜像被拒绝。
 
 Windows x64 的恢复启动器从同一 broker 启动所有成员。每个 worker 通过正常入口准备寄存器、地址空间和 FD，然后等待同一个放行信号。按路径打开的文件由 core 检查文件类型、设备和 inode。即使文件内容相同，替换文件也会导致恢复在放行前失败。旧 worker 等待镜像发布成功后才退出。当前整组路径覆盖同宿主 Windows x64，跨进程共享匿名映射仅支持已有 tmpfs backing 的情况。详细验收见 [同宿主 CrossOver 回归](../../tests/elf-runtime/README.md#快照功能基线)。
@@ -469,7 +471,7 @@ Windows 的会话恢复没有走 posix 的屏障，成员之间可能留下毫�
 
 拍摄时拒绝：
 
-- **其他进程。** 进程表里有本进程以外的进程（例如 shell 的后台子进程）时拒绝："the instance has another process (pid N): a snapshot holds one process, alone"。快照只含一个进程。
+- **其他进程。** 单进程快照的进程表里有本进程以外的活进程时拒绝："the instance has another process (pid N): a snapshot holds one process, alone"。实例里有别的进程（例如 shell 的后台子进程）时拍的是整会话快照（见"会话快照模型"）；成员在冻结之后才列出，所以拍摄者冻结前 fork 的子进程是成员而不会触发这条拒绝，剩下的是冻结之后从外面加进来的进程（`vmia exec`）。
 - **`vfork` 子进程正在运行。**
 - **宿主自己的 CPU。** guest 以 `host` 基线运行时拒绝，除非设置 `ELFRUN_SNAPSHOT_SAME_CPU=1`：此时快照只能在 CPU 特性不少于记录的机器上恢复。跨机器请用具名基线（`ELFRUN_CPU=x86-64-v2` 等）。
 - 共享文件映射、tmpfs、不能保存的文件（见上）。
