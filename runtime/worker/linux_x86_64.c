@@ -919,6 +919,7 @@ static _Noreturn void exit_process(WorkerProcess *self, int status) {
     kernel_tmpfs_rights_exit(&worker.instance.instance);
     posix_pty_bridge_flush();
     host_leak_check(); // a leak-checking build's report (host/linux/leak_check.h)
+    kernel_ptable_exit_begin(processes());
     _exit(status);
 }
 
@@ -1181,6 +1182,7 @@ __attribute__((noreturn)) static void thread_exit(KernelTask *task, int status) 
 __attribute__((noreturn)) static void process_exit(KernelTask *task, int status) { exit_process(worker_process(task->process), status); }
 __attribute__((noreturn)) static void process_dies(KernelTask *task, int signal) {
     (void)task;
+    kernel_ptable_exit_begin(processes());
     linux_signals_die(signal);
 }
 

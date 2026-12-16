@@ -1656,6 +1656,7 @@ static pid_t fork_host_child(sigset_t *mask) {
     kernel_file_locks_before_fork();
     kernel_epoll_before_fork(host_events_registry());
     pid_t pid = fork();
+    if (!pid) kernel_ptable_after_fork();
     int error = errno;
     // fork copies descriptors, but not the thread blocked on the lifetime socket.
     if (!pid && task.lifetime && start_lifetime_watch()) _exit(125);
@@ -2708,9 +2709,10 @@ static void darwin_guest_on_exit_locked(int status, int signal_lock_held) {
         if (!getrusage(RUSAGE_SELF, &own))
             kernel_ptable_exit_usage(&shared_instance.processes, root.process.pid, usage_ns(own.ru_utime),
                                      usage_ns(own.ru_stime));
-        return;
+    } else {
+        darwin_instance_shared_exited(&shared_instance, getpid(), (status & 255) << 8);
     }
-    darwin_instance_shared_exited(&shared_instance, getpid(), (status & 255) << 8);
+    kernel_ptable_exit_begin(&shared_instance.processes);
 }
 
 void darwin_guest_on_exit(int status) { darwin_guest_on_exit_locked(status, 0); }

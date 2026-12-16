@@ -26,7 +26,6 @@
 
 - **Wine 下 `wine_share` 的四个失败**（有 Wine 环境即可）。`patch`、`rejoin` 及其 `-unshared` 报 `"the thread never ran the patched code"`（`runtime/tools/wine_share.sh` 与 `tests/linux/share.c`）。
 - **检查 K（LeakSanitizer）在容器里的误报**（Linux 容器）：shadow 引擎分配报告附带 `"Running thread … was not suspended. False leaks are possible"`，需进一步确认。
-- **宿主进程持着进程表锁结束**（Linux 容器）：worker 的一个线程（例如信号中继正在取信号）还在进程表的临界区里，另一个线程就让整个宿主进程退出了，锁只能等别人接管（07-instance.md "Lock"）。2026-12-13 在 `vfork` 加 `execve` 的压力复现里遇到过（zygote 因此死锁，已修接管那一侧）。还没查：哪条退出路径会这样，以及接管之后表是否处于一致状态。退出前应当让本进程的线程都离开临界区（Linux 的 exit_group 等其他线程走到安全点），而不是依赖接管。
 - **检查 L 的三个既有失败**（Linux 容器）：`part-shared`、`shell-import-run`、`shell-import-run-stdout`。
 - **gVisor 期望文件同步**：`wait_test` 里子进程立即退出的 25 个用例（`Fork`、`NormalExit`、`MultipleFork*`、`SiblingChildren`、`WNOHANG`、`BadOption`、`BadChild`、`WaitTest.SignalExit`/`Waitid*`/`WaitPid`）都通过，挂住的那一批在别的用例里，还没二分；期望文件把这台机器上 worker 已经通过的 `close_range_test`（13 个）、`copy_file_range_test`（12 个）、`mlock_test`（12 个）、`sendfile_test`（17 个）、`socket_unix_stream_test`（12 个）、`sysret_test`（3 个）、`alarm_test`（5 个）等仍列为 fail，要在 CI 的环境里重新生成后才能进 guard。
 - **WebKit 里多线程的恢复偶尔停住**（Linux 容器，Playwright 的 WebKit 26.6；2026-12-14）：跨源隔离的页面（`vmia-mt.wasm`）打开分享链接，worker 按绝对 URL 取 `rootfs-SHA256.pack`（而不是相对的 `rootfs.pack`）时，8 次里 2 次停在 "Loading…"：取快照、取包、`vmia-mt.wasm` 的请求都已完成，卡在恢复里，检查 H 的 WebKit 因此在 save 的几步超时。包是同一个文件（硬链接），换回 `rootfs.pack` 后 10 次里 0 次，`84320e23` 上也是 0 次，所以页面现在仍让 worker 取 `rootfs.pack`（39-terminals.md 6.3 节）。没查：只改了 URL 为什么会影响多线程恢复的时序；复现时先抓卡住时各线程停在哪里。

@@ -163,6 +163,7 @@ pid_t linux_process_fork(LinuxProcessHost *process_host, KernelFiles *files, Ker
     int error = errno;
     if (!host) {
         process_host->instance->processes->lock_host = getpid();
+        kernel_ptable_after_fork();
         pthread_mutex_init(&reaper.lock, NULL);
         pthread_cond_init(&reaper.forked, NULL);
         reaper.running = reaper.forked_since = 0;
