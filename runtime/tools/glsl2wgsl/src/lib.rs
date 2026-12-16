@@ -1334,7 +1334,22 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             split_map.push((gv_h, elems));
         }
         // Naga validates every type in module.types even if unreferenced; neutralize the
-        // now-unused array-of-runtime-sized-struct / binding_array types so validation succeeds.
+        // now-unused array-of-runtime-sized-struct / binding_array types (including any
+        // orphaned TypeInner::Array left behind when spv-in also created a BindingArray).
+        for (th, ty) in module.types.iter() {
+            if let TypeInner::Array { base, .. } = ty.inner {
+                let base_is_dynamic = match module.types[base].inner {
+                    TypeInner::Array { size: naga::ArraySize::Dynamic, .. } => true,
+                    TypeInner::Struct { ref members, .. } => members.last().map_or(false, |m| {
+                        matches!(module.types[m.ty].inner, TypeInner::Array { size: naga::ArraySize::Dynamic, .. })
+                    }),
+                    _ => false,
+                };
+                if base_is_dynamic && !dead_arr_types.contains(&th) {
+                    dead_arr_types.push(th);
+                }
+            }
+        }
         for arr_ty in dead_arr_types {
             let still_used = module.global_variables.iter().any(|(_, g)| g.ty == arr_ty);
             if !still_used {
@@ -1748,6 +1763,12 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
     }
     if wgsl_out.contains("texture_1d<") || wgsl_out.contains("texture_storage_1d<") {
         wgsl_out = lower_d1_textures_in_wgsl(&wgsl_out);
+    }
+    // OpenGL / Vulkan shaders freely call textureSample() inside non-uniform control flow
+    // (e.g. after a depth/material early-out branch); enable WGSL 1.0's standard diagnostic
+    // directive so Dawn/WebGPU accepts implicit-derivative sampling in non-uniform branches.
+    if wgsl_out.contains("textureSample") && !wgsl_out.starts_with("diagnostic(") {
+        wgsl_out = format!("diagnostic(off, derivative_uniformity);\n{}", wgsl_out);
     }
     SpvCompileResult {
         ok: true,
