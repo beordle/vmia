@@ -13253,7 +13253,7 @@ static void darwin_rwlock_advance_useq(DarwinRwlockQueue *queue, uint32_t useq) 
     }
 }
 
-static uint32_t darwin_rwlock_dispatch(DarwinRwlockQueue *queue) {
+static uint32_t darwin_rwlock_dispatch(DarwinRwlockQueue *queue, int clear_s_busy) {
     enum { RWL_KBIT = 0x1u, RWL_EBIT = 0x2u, RWL_IBIT = 0x40u, RWL_INC = 0x100u };
     if (queue->writer_active || !queue->waiters) return 0;
     uint32_t n_waiters = 0;
@@ -13267,22 +13267,23 @@ static uint32_t darwin_rwlock_dispatch(DarwinRwlockQueue *queue) {
             queue->writer_active = 1;
             queue->read_mode = 0;
             queue->writer_lseq = queue->useq + RWL_INC;
-            head->result = RWL_INC | RWL_KBIT | RWL_EBIT;
+            // Omit RWL_IBIT only when woken by an unlock that holds S_BUSY (0x2);
+            // otherwise include RWL_IBIT so libpthread always advances S by RWL_INC.
+            head->result = RWL_INC | RWL_KBIT | RWL_EBIT | (clear_s_busy ? 0u : RWL_IBIT);
             kernel_blocker_signal(head->blocker, 0);
             return RWL_INC;
         }
         return 0;
     } else {
         uint32_t woken = 0;
-        int first = 1;
+        int first = clear_s_busy;
         while (queue->waiters && !queue->waiters->is_write) {
             DarwinRwlockWait *r = queue->waiters;
             queue->waiters = r->next;
             r->next = NULL;
             queue->read_mode = 1;
-            // Exactly one woken reader omits RWL_IBIT so it clears S's busy bit (0x2);
-            // all remaining woken readers include RWL_IBIT so they always add RWL_INC to S
-            // regardless of wakeup order.
+            // At most one woken reader omits RWL_IBIT when clearing an unlocker's S_BUSY (0x2);
+            // all other woken readers include RWL_IBIT so they always add RWL_INC to S.
             r->result = RWL_INC | RWL_KBIT | (first ? 0u : RWL_IBIT);
             first = 0;
             kernel_blocker_signal(r->blocker, 0);
@@ -13338,14 +13339,14 @@ static int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
         } else if (queue->has_useq && (int32_t)(queue->useq - queue->max_lseq) >= 0) {
             queue->read_mode = 0;
         }
-        uint32_t woken = darwin_rwlock_dispatch(queue);
+        uint32_t woken = darwin_rwlock_dispatch(queue, s_busy);
         return (int64_t)woken;
     }
 
     // Advancing useq from this caller's ugen may satisfy an already-queued writer.
-    (void)darwin_rwlock_dispatch(queue);
+    // Non-unlock callers do not own S_BUSY, so woken waiters must include RWL_IBIT.
+    (void)darwin_rwlock_dispatch(queue, 0);
 
-    uint32_t ibit = s_busy ? 0u : RWL_IBIT;
     int is_write = (number == 307 || number == 298 || number == 300);
     if (is_write) {
         uint32_t n_waiters = 0;
@@ -13355,7 +13356,7 @@ static int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
             queue->writer_active = 1;
             queue->read_mode = 0;
             queue->writer_lseq = queue->useq + RWL_INC;
-            return (int64_t)(RWL_INC | RWL_KBIT | RWL_EBIT | ibit);
+            return (int64_t)(RWL_INC | RWL_KBIT | RWL_EBIT | RWL_IBIT);
         }
     } else {
         int any_writer = 0;
@@ -13365,7 +13366,7 @@ static int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
         if (!queue->writer_active && !any_writer &&
             (queue->read_mode || !(lgen & RWL_EBIT))) {
             queue->read_mode = 1;
-            return (int64_t)(RWL_INC | RWL_KBIT | ibit);
+            return (int64_t)(RWL_INC | RWL_KBIT | RWL_IBIT);
         }
     }
 
@@ -13379,7 +13380,7 @@ static int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
     *pos = &wait;
     // Queueing this thread may bring n_waiters == active_locks (meaning zero holders remain),
     // which allows an already-queued head writer to proceed immediately.
-    (void)darwin_rwlock_dispatch(queue);
+    (void)darwin_rwlock_dispatch(queue, 0);
     if (wait.result) return (int64_t)wait.result;
     darwin_psynch_wait_unlock(kernel_current, darwin);
     int status = kernel_blocker_wait_interruptible(rblocker, -1);
