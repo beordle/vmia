@@ -21,6 +21,7 @@ typedef struct {
     uint16_t mode;
     int readers;
     int writers;
+    uint64_t writer_opens;
     struct KernelFifo *fifo; // the named pipe this is the pipe of, or NULL
 } PipeRing;
 
@@ -32,6 +33,8 @@ typedef struct {
     PipeRing *ring;
     int is_write;
     unsigned open_flags;
+    uint64_t writer_opens;
+    uint8_t had_writer;
     GuestFdResource inode;
 } PipeEnd;
 
@@ -226,10 +229,11 @@ static int64_t ring_try_write(PipeRing *r, const void *buf, size_t len) {
     return put;
 }
 
-static uint32_t ring_poll_read(PipeRing *r) {
+static uint32_t ring_poll_read(PipeRing *r, const PipeEnd *end) {
     kernel_mutex_lock(&r->lock);
+    int saw_writer = end->had_writer || r->writer_opens != end->writer_opens;
     uint32_t mask = (r->data.used > 0 ? GUEST_EVENT_IN : 0) |
-                    (r->writers == 0 ? (GUEST_EVENT_HUP | GUEST_EVENT_RDHUP) : 0);
+                    (r->writers == 0 && saw_writer ? (GUEST_EVENT_HUP | GUEST_EVENT_RDHUP) : 0);
     kernel_mutex_unlock(&r->lock);
     return mask;
 }
@@ -278,8 +282,8 @@ static int64_t pipe_ioctl(void *obj, uint32_t req, void *arg) {
 
 static uint32_t pipe_poll_mask(void *obj) {
     PipeEnd *end = obj;
-    uint32_t ready = end->is_write ? ring_poll_write(end->ring) : ring_poll_read(end->ring);
-    if (end->is_write == END_BOTH) ready |= ring_poll_read(end->ring);
+    uint32_t ready = end->is_write ? ring_poll_write(end->ring) : ring_poll_read(end->ring, end);
+    if (end->is_write == END_BOTH) ready |= ring_poll_read(end->ring, end);
     return guest_poll_with_normal(ready);
 }
 
@@ -442,8 +446,8 @@ int kernel_pipe_create(GuestFdTable *table, uint64_t flags, int out_fds[2]) {
     }
     unsigned nb = (flags & KOPEN_NONBLOCK) ? KOPEN_NONBLOCK : 0;
     unsigned cloexec = (flags & KOPEN_CLOEXEC) ? GUEST_FD_CLOEXEC : 0;
-    *rd = (PipeEnd){.ring = ring, .is_write = 0, .open_flags = KOPEN_RDONLY | nb};
-    *wr = (PipeEnd){.ring = ring, .is_write = 1, .open_flags = KOPEN_WRONLY | nb};
+    *rd = (PipeEnd){.ring = ring, .is_write = 0, .open_flags = KOPEN_RDONLY | nb, .had_writer = 1};
+    *wr = (PipeEnd){.ring = ring, .is_write = 1, .open_flags = KOPEN_WRONLY | nb, .had_writer = 1};
 
     GuestFdResource rres = {.metadata = rd, .kind = GUEST_FILE_KERNEL, .ops = &pipe_ops};
     GuestFdResource wres = {.metadata = wr, .kind = GUEST_FILE_KERNEL, .ops = &pipe_ops};
@@ -556,10 +560,12 @@ int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHoo
         return -LINUX_ENXIO;
     }
     uint64_t opens = access == KOPEN_RDONLY ? fifo->writer_opens : fifo->reader_opens;
+    uint64_t ring_writer_opens = ring->writer_opens;
+    uint8_t had_writer = (uint8_t)(access != KOPEN_RDONLY || ring->writers > 0);
     // The other end open now partners this one, even if it closes before this open looks again.
     int partnered = access == KOPEN_RDONLY ? ring->writers > 0 : ring->readers > 0;
     if (access != KOPEN_WRONLY) ++ring->readers, ++fifo->reader_opens;
-    if (access != KOPEN_RDONLY) ++ring->writers, ++fifo->writer_opens;
+    if (access != KOPEN_RDONLY) ++ring->writers, ++ring->writer_opens, ++fifo->writer_opens;
     kernel_mutex_unlock(&ring->lock);
     kernel_mutex_unlock(&fifo->lock);
     kernel_wq_notify(&ring->waiters, GUEST_EVENT_IN | GUEST_EVENT_OUT);
@@ -568,6 +574,8 @@ int kernel_fifo_open(KernelFifo *fifo, unsigned open_flags, const KernelBlockHoo
         .ring = ring,
         .is_write = access == KOPEN_RDWR ? END_BOTH : access == KOPEN_WRONLY,
         .open_flags = access | KOPEN_LARGEFILE | (open_flags & KERNEL_PIPE_SETFL_FLAGS),
+        .writer_opens = ring_writer_opens,
+        .had_writer = had_writer,
     };
     *out = (GuestFdResource){.metadata = end, .kind = GUEST_FILE_KERNEL, .ops = &pipe_ops};
     if (access == KOPEN_RDWR || (open_flags & KOPEN_NONBLOCK) || partnered || fifo_partnered(fifo, access, opens))

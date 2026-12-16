@@ -3584,13 +3584,17 @@ int instance_run(const RunSpec *spec) {
         // Snapshot file is now closed: lock restored worker into the same seccomp-bpf cage.
         enter_worker_cage(spec, 0);
         GuestFileDescription *restored_pty = NULL;
+        GuestFileDescription *restored_pty_notify = NULL;
         if (!kernel_pty_attach_console(&worker.instance.instance, &self->files, &restored_pty) && restored_pty) {
             int in_dup = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
             int out_dup = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
             if (in_dup >= 0 && out_dup >= 0) {
+                restored_pty_notify = guest_file_retain(restored_pty);
                 if (posix_pty_bridge_attach(restored_pty, in_dup, out_dup, -1)) {
                     close(in_dup);
                     close(out_dup);
+                    guest_file_release(restored_pty_notify);
+                    restored_pty_notify = NULL;
                 }
             } else {
                 if (in_dup >= 0) close(in_dup);
@@ -3606,6 +3610,23 @@ int instance_run(const RunSpec *spec) {
 #endif
         worker.engine = start_engine(self, &config);
         start_restored_threads(self);
+        if (restored_pty_notify) {
+            // Now that start_restored_threads has registered host PID/TID and armed signal delivery,
+            // update the console size and send SIGWINCH so a restored shell redraws its prompt.
+            unsigned cols = spec->tty_cols > 0 ? (unsigned)spec->tty_cols : 0;
+            unsigned rows = spec->tty_rows > 0 ? (unsigned)spec->tty_rows : 0;
+            if (!cols || !rows) {
+                struct winsize ws = {.ws_col = 80, .ws_row = 24};
+                if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws)) {
+                    ws.ws_col = 80;
+                    ws.ws_row = 24;
+                }
+                if (!cols) cols = ws.ws_col ? ws.ws_col : 80;
+                if (!rows) rows = ws.ws_row ? ws.ws_row : 24;
+            }
+            (void)kernel_pty_console_attached(guest_file_resource(restored_pty_notify), cols, rows);
+            guest_file_release(restored_pty_notify);
+        }
         start_control(self);
         posix_detach_ready();
         run_thread(&self->main_thread, NULL, NULL);
