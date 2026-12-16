@@ -83,11 +83,11 @@ struct Wasm32Vm {
     uint32_t nsymbols;
     uint32_t symbols_cap;
 
-    WasmGotEntry *got_mem;
+    WasmGotEntry **got_mem;
     uint32_t ngot_mem;
     uint32_t got_mem_cap;
 
-    WasmGotEntry *got_func;
+    WasmGotEntry **got_func;
     uint32_t ngot_func;
     uint32_t got_func_cap;
 
@@ -198,41 +198,45 @@ static WasmSymEntry *vm_find_symbol(Wasm32Vm *vm, const char *name) {
 
 static WasmGlobalSlot *vm_get_got_mem(Wasm32Vm *vm, const char *name) {
     for (uint32_t i = 0; i < vm->ngot_mem; ++i) {
-        if (strcmp(vm->got_mem[i].name, name) == 0) return &vm->got_mem[i].slot;
+        if (strcmp(vm->got_mem[i]->name, name) == 0) return &vm->got_mem[i]->slot;
     }
     if (vm->ngot_mem >= vm->got_mem_cap) {
         uint32_t ncap = vm->got_mem_cap ? vm->got_mem_cap * 2 : 64;
-        WasmGotEntry *ng = (WasmGotEntry *)realloc(vm->got_mem, sizeof(WasmGotEntry) * ncap);
+        WasmGotEntry **ng = (WasmGotEntry **)realloc(vm->got_mem, sizeof(WasmGotEntry *) * ncap);
         if (!ng) return NULL;
         vm->got_mem = ng;
         vm->got_mem_cap = ncap;
     }
-    WasmGotEntry *e = &vm->got_mem[vm->ngot_mem++];
+    WasmGotEntry *e = (WasmGotEntry *)calloc(1, sizeof(WasmGotEntry));
+    if (!e) return NULL;
     e->name = wasm_strdup(name);
     e->slot.valtype = WASM_VAL_I32;
     e->slot.mutability = 1;
     WasmSymEntry *sym = vm_find_symbol(vm, name);
     e->slot.val.u32 = (sym && sym->kind == 1) ? sym->addr : 0u;
+    vm->got_mem[vm->ngot_mem++] = e;
     return &e->slot;
 }
 
 static WasmGlobalSlot *vm_get_got_func(Wasm32Vm *vm, const char *name) {
     for (uint32_t i = 0; i < vm->ngot_func; ++i) {
-        if (strcmp(vm->got_func[i].name, name) == 0) return &vm->got_func[i].slot;
+        if (strcmp(vm->got_func[i]->name, name) == 0) return &vm->got_func[i]->slot;
     }
     if (vm->ngot_func >= vm->got_func_cap) {
         uint32_t ncap = vm->got_func_cap ? vm->got_func_cap * 2 : 64;
-        WasmGotEntry *ng = (WasmGotEntry *)realloc(vm->got_func, sizeof(WasmGotEntry) * ncap);
+        WasmGotEntry **ng = (WasmGotEntry **)realloc(vm->got_func, sizeof(WasmGotEntry *) * ncap);
         if (!ng) return NULL;
         vm->got_func = ng;
         vm->got_func_cap = ncap;
     }
-    WasmGotEntry *e = &vm->got_func[vm->ngot_func++];
+    WasmGotEntry *e = (WasmGotEntry *)calloc(1, sizeof(WasmGotEntry));
+    if (!e) return NULL;
     e->name = wasm_strdup(name);
     e->slot.valtype = WASM_VAL_I32;
     e->slot.mutability = 1;
     WasmSymEntry *sym = vm_find_symbol(vm, name);
     e->slot.val.u32 = (sym && sym->kind == 0) ? vm_ensure_table_slot(vm, sym) : 0u;
+    vm->got_func[vm->ngot_func++] = e;
     return &e->slot;
 }
 
@@ -250,14 +254,14 @@ static void vm_add_global_symbol(Wasm32Vm *vm, const WasmSymEntry *src) {
     dst->name = wasm_strdup(src->name);
     if (dst->kind == 0) {
         for (uint32_t i = 0; i < vm->ngot_func; ++i) {
-            if (strcmp(vm->got_func[i].name, dst->name) == 0) {
-                vm->got_func[i].slot.val.u32 = vm_ensure_table_slot(vm, dst);
+            if (strcmp(vm->got_func[i]->name, dst->name) == 0) {
+                vm->got_func[i]->slot.val.u32 = vm_ensure_table_slot(vm, dst);
             }
         }
     } else {
         for (uint32_t i = 0; i < vm->ngot_mem; ++i) {
-            if (strcmp(vm->got_mem[i].name, dst->name) == 0) {
-                vm->got_mem[i].slot.val.u32 = dst->addr;
+            if (strcmp(vm->got_mem[i]->name, dst->name) == 0) {
+                vm->got_mem[i]->slot.val.u32 = dst->addr;
             }
         }
     }
@@ -2130,9 +2134,15 @@ void wasm32_vm_destroy(Wasm32Vm *vm) {
     free(vm->libs);
     for (uint32_t i = 0; i < vm->nsymbols; ++i) free(vm->symbols[i].name);
     free(vm->symbols);
-    for (uint32_t i = 0; i < vm->ngot_mem; ++i) free(vm->got_mem[i].name);
+    for (uint32_t i = 0; i < vm->ngot_mem; ++i) {
+        free(vm->got_mem[i]->name);
+        free(vm->got_mem[i]);
+    }
     free(vm->got_mem);
-    for (uint32_t i = 0; i < vm->ngot_func; ++i) free(vm->got_func[i].name);
+    for (uint32_t i = 0; i < vm->ngot_func; ++i) {
+        free(vm->got_func[i]->name);
+        free(vm->got_func[i]);
+    }
     free(vm->got_func);
     for (uint32_t i = 0; i < vm->nsearch_paths; ++i) free(vm->search_paths[i]);
     free(vm->search_paths);
