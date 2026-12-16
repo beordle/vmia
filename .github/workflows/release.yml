@@ -166,6 +166,11 @@ jobs:
   preflight:
     needs: [plan, check-hosts]
     if: needs.plan.outputs.channel != 'nightly'
+    # What release-preflight.yml's jobs ask for (live-handoff reads other runs' artifacts): a called
+    # workflow gets no more than its caller grants, and asking for more fails the run at startup.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/release-preflight.yml
     with:
       full: true
