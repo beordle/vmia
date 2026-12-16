@@ -1056,21 +1056,25 @@ export class WebGPUVk {
 
   beginRenderPass(colorImgId, depthImgId, clearColor = null, clearDepth = null, extraColors = null, clearStencil = null) {
     this.endRenderPass();
-    const colorImg = this.#images.get(colorImgId);
-    if (!colorImg) return -22;
-    if (colorImg.dimension === '1d') return 0;
-    this.#lastRenderedImgId = colorImgId;
-    this.#activePassWidth = colorImg.width;
-    this.#activePassHeight = colorImg.height;
+    const colorImg = colorImgId ? this.#images.get(colorImgId) : null;
+    const depthImg = depthImgId ? this.#images.get(depthImgId) : null;
+    if (!colorImg && !depthImg) return 0;
+    const refImg = colorImg || depthImg;
+    if (colorImg) this.#lastRenderedImgId = colorImgId;
+    this.#activePassWidth = refImg.width;
+    this.#activePassHeight = refImg.height;
     if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
     const fin = v => (Number.isFinite(v) ? v : 0);
     const safeColor = c => (c ? {r: fin(c.r), g: fin(c.g), b: fin(c.b), a: fin(c.a)} : undefined);
-    const colorAttachments = [{
-      view: colorImg.view,
-      loadOp: clearColor ? 'clear' : 'load',
-      storeOp: 'store',
-      clearValue: safeColor(clearColor),
-    }];
+    const colorAttachments = [];
+    if (colorImg) {
+      colorAttachments.push({
+        view: colorImg.view,
+        loadOp: clearColor ? 'clear' : 'load',
+        storeOp: 'store',
+        clearValue: safeColor(clearColor),
+      });
+    }
     if (extraColors && extraColors.length > 0) {
       for (const ec of extraColors) {
         const img = this.#images.get(ec.imgId);
@@ -1084,7 +1088,6 @@ export class WebGPUVk {
       }
     }
     const passDesc = {colorAttachments};
-    const depthImg = depthImgId ? this.#images.get(depthImgId) : null;
     if (depthImg) {
       const hasStencil = depthImg.format.includes('stencil');
       const dClear = (clearDepth !== null && Number.isFinite(clearDepth)) ? Math.max(0, Math.min(1, clearDepth)) : 1.0;
@@ -1468,7 +1471,7 @@ export class WebGPUVk {
 
   dispatch(pipeId, gx, gy, gz, bindings, wake = null) {
     const p = this.#pipelines.get(pipeId);
-    if (!p) return -22;
+    if (!p) return 0;
     this.flushFrame();
     const enc = this.#device.createCommandEncoder();
     const pass = enc.beginComputePass();
