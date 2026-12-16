@@ -87,7 +87,10 @@ const mockDevice = {
   createTexture(desc) {
     const tex = {
       desc,
-      createView(vdesc) { return {tex, baseMipLevel: vdesc?.baseMipLevel ?? 0, mipLevelCount: vdesc?.mipLevelCount ?? (desc.mipLevelCount || 1)}; },
+      createView(vdesc) {
+        if (vdesc?.dimension) log.push({op: 'createView', dimension: vdesc.dimension});
+        return {tex, dimension: vdesc?.dimension || '2d', baseMipLevel: vdesc?.baseMipLevel ?? 0, mipLevelCount: vdesc?.mipLevelCount ?? (desc.mipLevelCount || 1)};
+      },
       destroy() { log.push({op: 'destroyTexture'}); },
     };
     log.push({op: 'createTexture', size: desc.size, format: desc.format, sampleCount: desc.sampleCount || 1, mipLevelCount: desc.mipLevelCount || 1});
@@ -348,7 +351,24 @@ assert.equal(vk.blitImage(70, 70, 0, 0, 64, 64, 0, 0, 32, 32, 1 | (0 << 8) | (1 
 vk.flushFrame();
 assert.equal(log.filter(e => e.op === 'draw' && e.vc === 3).length, 1, 'Expected mip 0 -> mip 1 blit draw');
 
-// 8. Exercise Wasm imports() cached memory views & scratch vk_draw decoder (incl. after memory.grow)
+// 8. Exercise CubeMap (6 layers) & 2D Array (4 layers) texture creation and view dimensions
+log.length = 0;
+assert.equal(vk.createImage(90, 32, 32, 37, 1 << 26), 0); // CubeMap (6 faces)
+assert.equal(vk.createImage(91, 32, 32, 37, 3 << 12), 0); // 2D Array (3 + 1 = 4 layers)
+const texEvs = log.filter(e => e.op === 'createTexture');
+assert.deepEqual(texEvs[0].size, [32, 32, 6]);
+assert.deepEqual(texEvs[1].size, [32, 32, 4]);
+const viewDims = log.filter(e => e.op === 'createView').map(e => e.dimension);
+assert.ok(viewDims.includes('cube'), 'Expected cube sampleView');
+assert.ok(viewDims.includes('2d-array'), 'Expected 2d-array sampleView');
+// A mipmapped cube map: layers and mip levels have their own bits of the image word.
+log.length = 0;
+assert.equal(vk.createImage(92, 32, 32, 37, (1 << 26) | (2 << 20)), 0);
+const cubeMip = log.find(e => e.op === 'createTexture');
+assert.deepEqual(cubeMip.size, [32, 32, 6]);
+assert.equal(cubeMip.mipLevelCount, 3);
+
+// 9. Exercise Wasm imports() cached memory views & scratch vk_draw decoder (incl. after memory.grow)
 log.length = 0;
 const wasmMem = new WebAssembly.Memory({initial: 1});
 const imp = vk.imports(() => wasmMem);
@@ -386,6 +406,8 @@ const intPipe = log.find(e => e.op === 'createRenderPipeline');
 assert.equal(intPipe.colorFormat, 'r16uint');
 assert.equal(intPipe.blend0, null, 'Blending must be disabled on integer color targets');
 
+
+
 // 10. Exercise GL 4.3+ WebGPU compat: 1D texture with COLOR_ATTACHMENT bit, VS/FS interface reconciliation, compute dispatch padding
 log.length = 0;
 assert.equal(vk.createImage(70, 256, 1, 109, (1 << 27) | 0x10), 0); // VK_IMAGE_TYPE_1D + COLOR_ATTACHMENT_BIT
@@ -407,4 +429,4 @@ const shaderCodesBefore = log.filter(e => e.op === 'createShaderModule').length;
 assert.equal(vk.createGraphicsPipeline(73, {vsShaderId: 71, fsShaderId: 72, colorFormat: 37, topology: 3}), 0);
 assert.ok(log.filter(e => e.op === 'createShaderModule').length >= shaderCodesBefore + 2, 'Expected both VS and FS patched for flat/vec4->vec3/missing-loc');
 
-console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + GL4.3 compat + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');
+console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + GL4.3 compat + CubeMap/2DArray + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');

@@ -739,22 +739,33 @@ export class WebGPUVk {
           : (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
              GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST);
     const w = Math.max(1, width), h = is1D ? 1 : Math.max(1, height);
+    const isCube = ((usageBits & (1 << 26)) !== 0) && !is1D && sampleCount === 1;
+    const arrayLayers = is1D || sampleCount > 1 ? 1 : (isCube ? 6 : (((usageBits >>> 12) & 0xFF) + 1));
     const reqMips = ((usageBits >>> 20) & 0xF) + 1;
     const maxMips = is1D || sampleCount > 1 ? 1 : (Math.floor(Math.log2(Math.max(w, h))) + 1);
     const mipLevelCount = Math.max(1, Math.min(reqMips, maxMips));
     const texture = this.#device.createTexture({
       dimension: is1D ? '1d' : '2d',
-      size: is1D ? [w] : [w, h],
+      size: is1D ? [w] : (arrayLayers > 1 ? [w, h, arrayLayers] : [w, h]),
       mipLevelCount,
       format,
       sampleCount,
       usage,
     });
-    const sampleView = (isDepth && format.includes('stencil')) ? texture.createView({aspect: 'depth-only'}) : texture.createView();
+    const view = arrayLayers > 1
+      ? texture.createView({dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1})
+      : texture.createView();
+    const sampleView = isCube
+      ? texture.createView({dimension: 'cube'})
+      : arrayLayers > 1
+        ? texture.createView({dimension: '2d-array'})
+        : (isDepth && format.includes('stencil'))
+          ? texture.createView({aspect: 'depth-only'})
+          : texture.createView();
     this.#images.set(id, {
-      texture, view: texture.createView(), sampleView,
-      width: w, height: h, format, sampleCount, mipLevelCount, mipViews: null, dimension: is1D ? '1d' : '2d',
-      boundInBg: false,
+      texture, view, sampleView,
+      width: w, height: h, format, sampleCount, arrayLayers, isCube, mipLevelCount, mipViews: null,
+      dimension: is1D ? '1d' : '2d', boundInBg: false,
     });
     return 0;
   }
@@ -765,7 +776,10 @@ export class WebGPUVk {
     if (!img.mipViews) img.mipViews = new Array(img.mipLevelCount);
     let v = img.mipViews[lvl];
     if (!v) {
-      v = img.texture.createView({baseMipLevel: lvl, mipLevelCount: 1});
+      // A render target or blit is one level of layer 0, as img.view is for an array.
+      v = img.texture.createView(img.arrayLayers > 1
+        ? {dimension: '2d', baseMipLevel: lvl, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1}
+        : {baseMipLevel: lvl, mipLevelCount: 1});
       img.mipViews[lvl] = v;
     }
     return v;

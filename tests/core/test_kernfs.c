@@ -353,9 +353,17 @@ static void check_procfs_processes(KernelBuiltinMounts *vfs, GuestFdTable *table
     CHECK_EQ(error, -LINUX_EACCES);
     read_path(table, "/proc/43/maps", buffer, sizeof(buffer), &error);
     CHECK_EQ(error, -LINUX_EACCES);
-    CHECK_EQ(try_open("/proc/43/fd", 1, KOPEN_RDONLY, 0), -LINUX_EACCES);
     CHECK_EQ(try_readlink("/proc/43/cwd", buffer, sizeof(buffer)), -LINUX_EACCES);
+    // Its descriptors are shown to a process ptrace lets look (READ_FSCREDS), by asking it; not to
+    // another user's process without CAP_SYS_PTRACE (check L's proc-other-fd lists a live one's).
+    KernelCredentials other_user = kernel_cred_make(4000, 4000);
+    CHECK_EQ(kernel_ptable_set_cred(&processes, 43, &other_user), 0);
+    KernelTask *caller = kernel_current;
+    KernelTask stranger = {.process = caller->process, .has_cred = 1, .cred = kernel_cred_make(1000, 1000)};
+    kernel_current = &stranger;
+    CHECK_EQ(try_open("/proc/43/fd", 1, KOPEN_RDONLY, 0), -LINUX_EACCES);
     CHECK_EQ(try_readlink("/proc/43/fd/0", buffer, sizeof(buffer)), -LINUX_EACCES);
+    kernel_current = caller;
     KernelStat status = {0}; // read below even when the call failed
     CHECK_EQ(try_stat("/proc/43/cwd", 1, &status), 0); // the link is there to see
     CHECK_EQ(status.mode, 0120777u);
