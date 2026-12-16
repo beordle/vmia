@@ -91,7 +91,7 @@ struct AArch64ShadowSpace {
     const AArch64ShadowHost *host;
     // The table translated code looks pages up in (AArch64ThreadState.table_base), and the pages by
     // guest page; how many threads read the list of banks without the lock (collect_banks).
-    _Atomic(AArch64ShadowPage *) table[FN_TABLE_SIZE];
+    _Atomic(AArch64ShadowPage *) table[FN_TABLE_SLOTS];
     AArch64ShadowPage *page_buckets[PAGE_BUCKETS];
     uint64_t code_region_bits[64]; // 4096-bit 1 MiB bloom of translated code ranges
     _Atomic(size_t) bank_readers;
@@ -259,7 +259,17 @@ static int redirect_low_window(AArch64ShadowSpace *engine) {
 }
 
 static size_t table_index(uint64_t guest_page) {
-    return (size_t)((guest_page >> FN_CODE_SHIFT) & (FN_TABLE_SIZE - 1));
+    uint64_t u = guest_page >> FN_CODE_SHIFT;
+    return (size_t)((u ^ (u >> FN_TABLE_BITS)) & (FN_TABLE_SIZE - 1));
+}
+
+static void publish_page_locked(AArch64ShadowSpace *engine, uint64_t unit, AArch64ShadowPage *page) {
+    size_t base = table_index(unit) * FN_TABLE_WAYS;
+    AArch64ShadowPage *w0 = atomic_load_explicit(&engine->table[base], memory_order_relaxed);
+    if (w0 == page) return;
+    if (w0 && w0->guest_page != unit)
+        atomic_store_explicit(&engine->table[base + 1], w0, memory_order_release);
+    atomic_store_explicit(&engine->table[base], page, memory_order_release);
 }
 
 // A bank's memory: code memory, or for the threaded tier's arrays ordinary memory.
@@ -379,9 +389,11 @@ static void retire_sparse_banks(AArch64ShadowSpace *engine) {
             while (*link && *link != page) link = &(*link)->next_in_bucket;
             if (!*link) continue;
             *link = page->next_in_bucket;
-            size_t idx = table_index(page->guest_page);
-            if (atomic_load_explicit(&engine->table[idx], memory_order_relaxed) == page)
-                atomic_store_explicit(&engine->table[idx], NULL, memory_order_release);
+            size_t base = table_index(page->guest_page) * FN_TABLE_WAYS;
+            for (size_t w = 0; w < FN_TABLE_WAYS; ++w) {
+                if (atomic_load_explicit(&engine->table[base + w], memory_order_relaxed) == page)
+                    atomic_store_explicit(&engine->table[base + w], NULL, memory_order_release);
+            }
         }
         bank->live_bytes = 0;
         retire_bank(engine, bank);
@@ -500,13 +512,15 @@ size_t aarch64_shadow_rendezvous_kick_locked(AArch64ShadowSpace *engine,
 }
 
 static void evict_page_from_table(AArch64ShadowSpace *engine, uint64_t guest_page) {
-    size_t idx = table_index(guest_page);
-    AArch64ShadowPage *cur = atomic_load_explicit(&engine->table[idx], memory_order_relaxed);
-    if (cur && cur->guest_page == guest_page) {
-        unpatch_page(engine, cur);
-        atomic_store_explicit(&engine->table[idx], NULL, memory_order_release);
-        ++engine->stats.invalidated_pages;
-        engine->returns_stale = 1;
+    size_t base = table_index(guest_page) * FN_TABLE_WAYS;
+    for (size_t w = 0; w < FN_TABLE_WAYS; ++w) {
+        AArch64ShadowPage *cur = atomic_load_explicit(&engine->table[base + w], memory_order_relaxed);
+        if (cur && cur->guest_page == guest_page) {
+            unpatch_page(engine, cur);
+            atomic_store_explicit(&engine->table[base + w], NULL, memory_order_release);
+            ++engine->stats.invalidated_pages;
+            engine->returns_stale = 1;
+        }
     }
 }
 
@@ -612,8 +626,13 @@ static int verify_code(void *context, uint64_t start, uint64_t size) {
     // A translation under way of the range read a copy of what may have changed as well.
     shadow_translations_stale(&engine->translations, start, range_end(start, size));
     for (uint64_t unit = start & ~(uint64_t)(FN_CODE_SIZE - 1); unit - start < size; unit += FN_CODE_SIZE) {
-        AArch64ShadowPage *page = atomic_load_explicit(&engine->table[table_index(unit)], memory_order_relaxed);
-        if (!page || page->guest_page != unit || page->immutable || !page->snapshot) continue;
+        size_t base = table_index(unit) * FN_TABLE_WAYS;
+        AArch64ShadowPage *page = NULL;
+        for (size_t w = 0; w < FN_TABLE_WAYS; ++w) {
+            AArch64ShadowPage *cand = atomic_load_explicit(&engine->table[base + w], memory_order_relaxed);
+            if (cand && cand->guest_page == unit) { page = cand; break; }
+        }
+        if (!page || page->immutable || !page->snapshot) continue;
         if (!memcmp(page->snapshot, guest_memory_data(engine->host->memory, unit), FN_CODE_SIZE)) continue;
         evict_page_from_table(engine, unit);
         changed = 1;
@@ -715,7 +734,7 @@ static void invalidate_code_locked(AArch64ShadowSpace *engine, uint64_t start, s
                     unpatch_page(engine, cur);
             }
         }
-        for (size_t i = 0; i < FN_TABLE_SIZE; ++i) {
+        for (size_t i = 0; i < FN_TABLE_SLOTS; ++i) {
             AArch64ShadowPage *cur = atomic_load_explicit(&engine->table[i], memory_order_relaxed);
             if (cur && cur->guest_page >= first && cur->guest_page <= last) {
                 unpatch_page(engine, cur);
@@ -904,8 +923,12 @@ static AArch64ShadowPage **cached_unit(AArch64ShadowSpace *engine, uint64_t unit
 // The page that translates guest pc `guest_pc`, as the table has it.
 static AArch64ShadowPage *published_page(AArch64ShadowSpace *engine, uint64_t guest_pc) {
     uint64_t guest_page = guest_pc & ~(uint64_t)(FN_CODE_SIZE - 1);
-    AArch64ShadowPage *page = atomic_load_explicit(&engine->table[table_index(guest_page)], memory_order_acquire);
-    return page && page->guest_page == guest_page ? page : NULL;
+    size_t base = table_index(guest_page) * FN_TABLE_WAYS;
+    for (size_t w = 0; w < FN_TABLE_WAYS; ++w) {
+        AArch64ShadowPage *page = atomic_load_explicit(&engine->table[base + w], memory_order_acquire);
+        if (page && page->guest_page == guest_page) return page;
+    }
+    return NULL;
 }
 
 static uintptr_t translation_of(const AArch64ShadowPage *page, uint64_t guest_pc) {
@@ -981,7 +1004,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     int digested = cached && immutable;
     if (digested) sha256(source, FN_CODE_SIZE, digest);
     if (cached && aarch64_page_same_source(cached, source, immutable, digest)) {
-        atomic_store_explicit(&engine->table[table_index(unit)], cached, memory_order_release);
+        publish_page_locked(engine, unit, cached);
         *out = cached;
         return 0;
     }
@@ -1096,7 +1119,7 @@ static int translate_unit_locked(AArch64ShadowSpace *engine, AArch64ThreadState 
     engine->page_buckets[bucket] = page;
     ++engine->stats.translated_pages;
 
-    atomic_store_explicit(&engine->table[table_index(unit)], page, memory_order_release);
+    publish_page_locked(engine, unit, page);
     *out = page;
     return 0;
 }
@@ -1777,7 +1800,7 @@ int aarch64_shadow_find(AArch64ShadowSpace *engine, uintptr_t host_pc, uint64_t 
 static void share_reset_locked(AArch64ShadowSpace *engine);
 
 void aarch64_shadow_reset(AArch64ShadowSpace *engine) {
-    for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
+    for (size_t i = 0; i < FN_TABLE_SLOTS; ++i)
         atomic_store_explicit(&engine->table[i], NULL, memory_order_release);
     memset(engine->page_buckets, 0, sizeof(engine->page_buckets));
     shadow_watch_reset(&engine->watch);
@@ -1822,7 +1845,7 @@ void aarch64_shadow_forked(AArch64ShadowSpace *engine, int host_writes) {
     engine->watch.host_writers = host_writes ? 1 : 0;
     host_scopes = host_writes ? 1 : 0;
     blocked_scopes = 0;
-    for (size_t i = 0; i < FN_TABLE_SIZE; ++i)
+    for (size_t i = 0; i < FN_TABLE_SLOTS; ++i)
         atomic_store_explicit(&engine->table[i], NULL, memory_order_release);
     memset(engine->page_buckets, 0, sizeof(engine->page_buckets));
     memset(engine->code_region_bits, 0, sizeof(engine->code_region_bits));
@@ -2140,7 +2163,7 @@ static AArch64ShadowPage *share_keep_locked(AArch64ShadowSpace *engine, uint64_t
     mark_code_region(engine, unit);
     page->next_in_bucket = engine->page_buckets[bucket];
     engine->page_buckets[bucket] = page;
-    atomic_store_explicit(&engine->table[table_index(unit)], page, memory_order_release);
+    publish_page_locked(engine, unit, page);
     return page;
 }
 
@@ -2279,9 +2302,11 @@ static void share_leave_locked(AArch64ShadowSpace *engine) {
              page = page->next_in_bank) {
             AArch64ShadowPage **link = cached_unit(engine, page->guest_page);
             if (*link == page) *link = page->next_in_bucket;
-            size_t idx = table_index(page->guest_page);
-            if (atomic_load_explicit(&engine->table[idx], memory_order_relaxed) == page)
-                atomic_store_explicit(&engine->table[idx], NULL, memory_order_release);
+            size_t base = table_index(page->guest_page) * FN_TABLE_WAYS;
+            for (size_t w = 0; w < FN_TABLE_WAYS; ++w) {
+                if (atomic_load_explicit(&engine->table[base + w], memory_order_relaxed) == page)
+                    atomic_store_explicit(&engine->table[base + w], NULL, memory_order_release);
+            }
         }
         bank->live_bytes = 0;
         retire_bank(engine, bank);
