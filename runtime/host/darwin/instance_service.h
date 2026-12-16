@@ -21,7 +21,12 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-enum { INSTANCE_DIRECT_LIMIT = 256, INSTANCE_FS_SHARDS = 8, INSTANCE_SHARD_LIMIT = 256 };
+enum {
+    INSTANCE_DIRECT_LIMIT = 256,
+    INSTANCE_FS_SHARDS = 8,
+    INSTANCE_SHARD_LIMIT = 256,
+    INSTANCE_SERVICE_WAITS_MAX = 2 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS,
+};
 
 typedef struct InstanceFsShard {
     const Rootfs *root;
@@ -48,6 +53,7 @@ typedef struct InstanceService {
     int direct[INSTANCE_DIRECT_LIMIT];
     size_t direct_count;
     int64_t last_reap_ns;
+    int jobs_reaped;
     // What the dials wait for, from instance_service_waits to instance_service_step.
     KernelDialerWait dials[KERNEL_DIALS];
     size_t dialing;

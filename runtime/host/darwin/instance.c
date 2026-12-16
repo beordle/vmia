@@ -906,9 +906,9 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
                     };
                     error = start_boot_worker(&members[i], worker, service.broker[1], &start, streams, &opt, &service.jobs);
                     if (!error) {
-                        static struct pollfd drain[1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS];
+                        static struct pollfd drain[INSTANCE_SERVICE_WAITS_MAX];
                         for (int pass = 0; pass < 4; ++pass) {
-                            size_t n = instance_service_waits(&service, drain, 1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS);
+                            size_t n = instance_service_waits(&service, drain, INSTANCE_SERVICE_WAITS_MAX);
                             if (poll(drain, (nfds_t)n, 0) <= 0) break;
                             instance_service_step(&service, drain, n);
                         }
@@ -932,11 +932,11 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
         if (boot_stream[1] >= 0) { close(boot_stream[1]); boot_stream[1] = -1; }
     }
     int boot_status = -1;
-    static struct pollfd pollers[2 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS];
+    static struct pollfd pollers[1 + INSTANCE_SERVICE_WAITS_MAX];
     while (!error && !interrupted && stop < 0 && boot_status < 0) {
         pollers[0] = (struct pollfd){control, POLLIN, 0};
-        size_t count = instance_service_waits(&service, pollers + 1, 1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS);
-        if (poll(pollers, (nfds_t)(1 + count), 20) < 0) {
+        size_t count = instance_service_waits(&service, pollers + 1, INSTANCE_SERVICE_WAITS_MAX);
+        if (poll(pollers, (nfds_t)(1 + count), 100) < 0) {
             if (errno == EINTR) continue;
             error = errno;
             break;
@@ -947,9 +947,17 @@ static int instance_serve_ex(const char *worker, const RootfsConfig *rootfs, con
         if (pollers[0].revents & POLLIN)
             request_member(control, worker, service.broker[1], members, &stop, &service.jobs,
                            boot_darwin ? &boot_snap : NULL);
-        for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
-            int code = reap_finished(&members[i], log);
-            if (boot_darwin && i == 0) boot_status = code;
+        int check_reap = service.jobs_reaped;
+        if (!check_reap) {
+            for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
+                if (members[i].exited) { check_reap = 1; break; }
+            }
+        }
+        if (check_reap) {
+            for (size_t i = 0; i < MEMBER_LIMIT; ++i) {
+                int code = reap_finished(&members[i], log);
+                if (boot_darwin && i == 0) boot_status = code;
+            }
         }
     }
     if (control >= 0) close(control);

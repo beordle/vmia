@@ -173,6 +173,7 @@ size_t instance_service_waits(InstanceService *service, struct pollfd *out, size
     if (!capacity) return 0;
     size_t n = 0;
     out[n++] = (struct pollfd){service->broker[0], POLLIN, 0};
+    if (n < capacity) out[n++] = (struct pollfd){service->jobs.events, POLLIN, 0};
     for (size_t i = 0; i < service->direct_count && n < capacity; ++i)
         out[n++] = (struct pollfd){service->direct[i], POLLIN, 0};
     // The connections the service makes through the proxy (instance_jobs_dial).
@@ -186,20 +187,20 @@ size_t instance_service_waits(InstanceService *service, struct pollfd *out, size
 
 void instance_service_step(InstanceService *service, const struct pollfd *ready, size_t count) {
     size_t direct_n = service->direct_count;
-    size_t dial_base = 1 + direct_n;
+    size_t direct_base = 2;
+    size_t dial_base = direct_base + direct_n;
     for (size_t i = 0; i < service->dialing && dial_base + i < count; ++i)
         if (ready[dial_base + i].revents) instance_jobs_dial_step(&service->jobs, service->dials[i].socket);
 
-    int served_fs = 0;
     // Serve persistent direct channels first (zero per-call SCM_RIGHTS).
     size_t write_idx = 0;
-    for (size_t i = 0; i < direct_n && 1 + i < count; ++i) {
+    for (size_t i = 0; i < direct_n && direct_base + i < count; ++i) {
         int fd = service->direct[i];
-        short rev = ready[1 + i].revents;
+        short rev = ready[direct_base + i].revents;
         int dead = 0;
         if (rev & POLLIN) {
             int r;
-            while ((r = rootfs_serve_direct(&service->root, fd)) > 0) served_fs = 1;
+            while ((r = rootfs_serve_direct(&service->root, fd)) > 0) {}
             if (r < 0) dead = 1;
         }
         if (rev & (POLLHUP | POLLERR | POLLNVAL)) dead = 1;
@@ -213,7 +214,6 @@ void instance_service_step(InstanceService *service, const struct pollfd *ready,
             int attached = -1;
             int *slot = service->direct_count < INSTANCE_DIRECT_LIMIT ? &attached : NULL;
             if (!rootfs_serve_one(&service->root, service->broker[0], &service->jobs, slot)) break;
-            served_fs = 1;
             if (attached >= 0) {
                 if (!fs_shard_attach(service, attached))
                     service->direct[service->direct_count++] = attached;
@@ -221,11 +221,16 @@ void instance_service_step(InstanceService *service, const struct pollfd *ready,
         }
     }
 
-    // Only reap job watches when idle or every 10 ms, avoiding a kevent() syscall on every stat().
+    // jobs.events is a pollable kqueue fd; only reap when it is readable (process exit / signal)
+    // or on a 200 ms fallback cadence for calendar Mach port notifications.
+    int jobs_ready = count >= 2 && (ready[1].revents & (POLLIN | POLLERR | POLLNVAL)) != 0;
     int64_t now = service_now_ns();
-    if (!served_fs || now - service->last_reap_ns >= 10000000LL) {
+    if (jobs_ready || now - service->last_reap_ns >= 200000000LL) {
         instance_jobs_reap(&service->jobs);
         service->last_reap_ns = now;
+        service->jobs_reaped = 1;
+    } else {
+        service->jobs_reaped = 0;
     }
 }
 
@@ -233,12 +238,12 @@ void instance_service_step(InstanceService *service, const struct pollfd *ready,
 
 static void *serve(void *argument) {
     InstanceService *service = argument;
-    struct pollfd pollers[2 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS];
+    struct pollfd pollers[1 + INSTANCE_SERVICE_WAITS_MAX];
     for (;;) {
-        size_t count = instance_service_waits(service, pollers + 1, 1 + INSTANCE_DIRECT_LIMIT + KERNEL_DIALS);
+        size_t count = instance_service_waits(service, pollers + 1, INSTANCE_SERVICE_WAITS_MAX);
         pollers[0] = (struct pollfd){service->stop[0], POLLIN, 0};
-        // A short timeout, as the supervisor's: the ends of the jobs' watches come on a kqueue.
-        if (poll(pollers, 1 + count, 20) < 0 && errno != EINTR) break;
+        // jobs.events wakes poll immediately on process exit/signal; 200 ms is only for calendar notifications.
+        if (poll(pollers, (nfds_t)(1 + count), 200) < 0 && errno != EINTR) break;
         if (pollers[0].revents) break;
         instance_service_step(service, pollers + 1, count);
     }
