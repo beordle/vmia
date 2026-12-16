@@ -1163,51 +1163,68 @@ static int rootfs_layer_absent(int root_fd, const char *path) {
 }
 
 // Checks whether `path` (already validated by rootfs_path_plain) is completely unshadowed
-// by `upper_root`. Returns:
+// by `upper_root`. Uses fstatat/faccessat relative to `upper_root` instead of openat/close
+// per component, avoiding per-component fd-table allocation and proc_fdlock contention across
+// concurrent fs shard threads.
+// When `parent_verified` is non-zero, the caller (is_stat) has already verified via
+// O_NOFOLLOW_ANY that every component of `path`'s parent is a real directory in `upper_root`,
+// that the leaf and its `.wh.<leaf>` do not exist in upper, and that the parent directory
+// itself has no `.wh..wh..opq`; we then only check `.wh..wh..opq` on `upper_root` and strict
+// ancestors of the parent.
+// Returns:
 //   1 : upper has no entry at `path` and no opaque dir, whiteout, symlink, or non-dir
 //       along any ancestor -> lower entry at `path` is visible as-is (and lower-only if a dir).
 //   0 : upper has an entry, opaque ancestor, whiteout, symlink/non-dir, or unexpected error
 //       -> caller falls back to probe_tree.
-static int rootfs_upper_clear_for_lower(int upper_root, const char *path) {
-    if (faccessat(upper_root, ".wh..wh..opq", F_OK, AT_SYMLINK_NOFOLLOW) == 0) return 0;
-    int cur = upper_root;
+static int rootfs_upper_clear_for_lower(int upper_root, const char *path, int parent_verified) {
+    if (faccessat(upper_root, ".wh..wh..opq", F_OK, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT)
+        return 0;
+    char buf[ROOTFS_PATH_MAX + 16];
+    size_t pos = 0;
     const char *p = path;
+    if (parent_verified) {
+        const char *slash = strrchr(path, '/');
+        while (p < slash) {
+            size_t len = strcspn(p, "/");
+            if (p + len >= slash) break; // parent dir itself already checked
+            if (pos + len + 14 > sizeof(buf)) return 0;
+            memcpy(buf + pos, p, len);
+            pos += len;
+            memcpy(buf + pos, "/.wh..wh..opq", sizeof("/.wh..wh..opq"));
+            if (faccessat(upper_root, buf, F_OK, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT)
+                return 0;
+            buf[pos++] = '/';
+            p += len + 1;
+        }
+        return 1;
+    }
     while (*p) {
         size_t len = strcspn(p, "/");
-        char comp[KERNEL_NAME_MAX + 1];
-        memcpy(comp, p, len);
-        comp[len] = 0;
         int is_last = (p[len] == '\0');
-        int fd = openat(cur, comp, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd >= 0) {
-            if (is_last) {
-                close(fd);
-                if (cur != upper_root) close(cur);
+        if (pos + len + 14 > sizeof(buf)) return 0;
+        memcpy(buf + pos, p, len);
+        buf[pos + len] = '\0';
+        struct stat st;
+        if (fstatat(upper_root, buf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (is_last || !S_ISDIR(st.st_mode)) return 0;
+            memcpy(buf + pos + len, "/.wh..wh..opq", sizeof("/.wh..wh..opq"));
+            if (faccessat(upper_root, buf, F_OK, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT)
                 return 0;
-            }
-            if (faccessat(fd, ".wh..wh..opq", F_OK, AT_SYMLINK_NOFOLLOW) == 0) {
-                close(fd);
-                if (cur != upper_root) close(cur);
-                return 0;
-            }
-            if (cur != upper_root) close(cur);
-            cur = fd;
+            buf[pos + len] = '/';
+            pos += len + 1;
             p += len + 1;
             continue;
         }
-        int err = errno;
-        if (err == ENOENT) {
-            char wh[KERNEL_NAME_MAX + 5];
-            memcpy(wh, ".wh.", 4);
-            memcpy(wh + 4, comp, len + 1);
-            int hidden = (faccessat(cur, wh, F_OK, AT_SYMLINK_NOFOLLOW) == 0);
-            if (cur != upper_root) close(cur);
-            return hidden ? 0 : 1;
+        if (errno == ENOENT) {
+            memcpy(buf + pos, ".wh.", 4);
+            memcpy(buf + pos + 4, p, len);
+            buf[pos + 4 + len] = '\0';
+            if (faccessat(upper_root, buf, F_OK, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT)
+                return 0;
+            return 1;
         }
-        if (cur != upper_root) close(cur);
         return 0;
     }
-    if (cur != upper_root) close(cur);
     return 0;
 }
 
@@ -1283,7 +1300,7 @@ static int rootfs_try_overlay_fast(const Rootfs *fs, const RootfsRequest *reques
             return 0;
         }
         struct stat st;
-        if (fstat(lfd, &st) == 0 && S_ISREG(st.st_mode) && rootfs_upper_clear_for_lower(upper_root, path)) {
+        if (fstat(lfd, &st) == 0 && S_ISREG(st.st_mode) && rootfs_upper_clear_for_lower(upper_root, path, 0)) {
             KernelStat kst;
             host_stat_to_kernel(&st, &kst);
             if (st.st_uid == rootfs_cached_host_uid()) host_owner_apply_at(lfd, ".", 0, &kst);
@@ -1330,7 +1347,7 @@ static int rootfs_try_overlay_fast(const Rootfs *fs, const RootfsRequest *reques
             return 0;
         }
         struct stat st;
-        if (fstat(lfd, &st) == 0 && S_ISDIR(st.st_mode) && rootfs_upper_clear_for_lower(upper_root, path)) {
+        if (fstat(lfd, &st) == 0 && S_ISDIR(st.st_mode) && rootfs_upper_clear_for_lower(upper_root, path, 0)) {
             KernelStat kst;
             host_stat_to_kernel(&st, &kst);
             if (st.st_uid == rootfs_cached_host_uid()) host_owner_apply_at(lfd, ".", 0, &kst);
@@ -1350,6 +1367,7 @@ static int rootfs_try_overlay_fast(const Rootfs *fs, const RootfsRequest *reques
     memcpy(parent_buf, path, parent_len);
     parent_buf[parent_len] = 0;
     int upper_absent = 0;
+    int upper_parent_verified = 0;
     int pfd = openat(upper_root, parent_buf, O_SEARCH | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
     if (pfd >= 0) {
         struct stat st;
@@ -1386,8 +1404,15 @@ static int rootfs_try_overlay_fast(const Rootfs *fs, const RootfsRequest *reques
                 }
             }
         } else if (errno == ENOENT) {
+            if (faccessat(pfd, ".wh..wh..opq", F_OK, AT_SYMLINK_NOFOLLOW) == 0) {
+                close(pfd);
+                reply->outcome = -LINUX_ENOENT;
+                return 1;
+            }
+            int opq_ok = (errno == ENOENT);
             char wh[KERNEL_NAME_MAX + 5];
             size_t llen = strlen(slash + 1);
+            int wh_ok = 0;
             if (llen <= KERNEL_NAME_MAX) {
                 memcpy(wh, ".wh.", 4);
                 memcpy(wh + 4, slash + 1, llen + 1);
@@ -1396,8 +1421,10 @@ static int rootfs_try_overlay_fast(const Rootfs *fs, const RootfsRequest *reques
                     reply->outcome = -LINUX_ENOENT;
                     return 1;
                 }
+                wh_ok = (errno == ENOENT);
             }
             upper_absent = 1;
+            upper_parent_verified = (opq_ok && wh_ok);
         }
         close(pfd);
     } else if (errno == ENOENT) {
@@ -1414,7 +1441,7 @@ static int rootfs_try_overlay_fast(const Rootfs *fs, const RootfsRequest *reques
     }
     struct stat st;
     if (fstat(lfd, &st) == 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
-        rootfs_upper_clear_for_lower(upper_root, path)) {
+        rootfs_upper_clear_for_lower(upper_root, path, upper_parent_verified)) {
         KernelStat kst;
         host_stat_to_kernel(&st, &kst);
         if (st.st_uid == rootfs_cached_host_uid()) host_owner_apply_at(lfd, ".", 0, &kst);
