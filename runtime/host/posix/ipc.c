@@ -21,18 +21,21 @@ typedef union {
 
 ssize_t ipc_send_some(int socket, const void *data, size_t size, const int *fds, size_t count, int flags) {
     if (count > IPC_FD_LIMIT) { errno = EINVAL; return -1; }
+    if (!count) {
+        ssize_t sent;
+        do { sent = send(socket, data, size, flags | MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
+        return sent;
+    }
     struct iovec iov = {(void *)data, size};
     Control control = {0};
     struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1};
-    if (count) {
-        message.msg_control = control.bytes;
-        message.msg_controllen = CMSG_SPACE(count * sizeof(*fds));
-        struct cmsghdr *header = (struct cmsghdr *)control.bytes;
-        header->cmsg_level = SOL_SOCKET;
-        header->cmsg_type = SCM_RIGHTS;
-        header->cmsg_len = CMSG_LEN(count * sizeof(*fds));
-        memcpy(CMSG_DATA(header), fds, count * sizeof(*fds));
-    }
+    message.msg_control = control.bytes;
+    message.msg_controllen = CMSG_SPACE(count * sizeof(*fds));
+    struct cmsghdr *header = (struct cmsghdr *)control.bytes;
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(count * sizeof(*fds));
+    memcpy(CMSG_DATA(header), fds, count * sizeof(*fds));
     ssize_t sent;
     do { sent = sendmsg(socket, &message, flags | MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
     return sent;

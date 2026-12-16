@@ -1299,7 +1299,28 @@ static int rootfs_try_overlay_fast(const Rootfs *fs, const RootfsRequest *reques
         return 0;
     }
     if (is_open_dir) {
-        if (!rootfs_layer_absent(upper_root, path)) return 0;
+        int ufd = openat(upper_root, path, O_SEARCH | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+        if (ufd >= 0) {
+            if (rootfs_layer_absent(lower_root, path) ||
+                faccessat(ufd, ".wh..wh..opq", F_OK, AT_SYMLINK_NOFOLLOW) == 0) {
+                struct stat st;
+                if (fstat(ufd, &st) == 0 && S_ISDIR(st.st_mode)) {
+                    KernelStat kst;
+                    host_stat_to_kernel(&st, &kst);
+                    if (st.st_uid == rootfs_cached_host_uid()) host_owner_apply_at(ufd, ".", 0, &kst);
+                    if ((kst.mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR) {
+                        reply->stat = kst;
+                        reply->layer = 0u;
+                        reply->outcome = 0;
+                        *file = ufd;
+                        return 1;
+                    }
+                }
+            }
+            close(ufd);
+            return 0;
+        }
+        if (errno != ENOENT) return 0;
         int lfd = openat(lower_root, path, O_SEARCH | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
         if (lfd < 0) {
             if (errno == ENOENT) {
@@ -1333,18 +1354,49 @@ static int rootfs_try_overlay_fast(const Rootfs *fs, const RootfsRequest *reques
     if (pfd >= 0) {
         struct stat st;
         if (fstatat(pfd, slash + 1, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-            if (S_ISREG(st.st_mode)) {
+            if (S_ISREG(st.st_mode) || ((flags & KERNEL_TREE_NOFOLLOW) && S_ISLNK(st.st_mode))) {
                 KernelStat kst;
                 host_stat_to_kernel(&st, &kst);
                 if (st.st_uid == rootfs_cached_host_uid()) host_owner_apply_at(pfd, slash + 1, 1, &kst);
-                if ((kst.mode & KERNEL_S_IFMT) == KERNEL_S_IFREG) {
+                uint32_t fmt = kst.mode & KERNEL_S_IFMT;
+                if (fmt == KERNEL_S_IFREG || ((flags & KERNEL_TREE_NOFOLLOW) && fmt == KERNEL_S_IFLNK)) {
                     close(pfd);
                     reply->stat = kst;
                     reply->outcome = 0;
                     return 1;
                 }
+            } else if (S_ISDIR(st.st_mode) && rootfs_layer_absent(lower_root, path)) {
+                KernelStat kst;
+                host_stat_to_kernel(&st, &kst);
+                if (st.st_uid == rootfs_cached_host_uid()) host_owner_apply_at(pfd, slash + 1, 1, &kst);
+                if ((kst.mode & KERNEL_S_IFMT) == KERNEL_S_IFDIR) {
+                    RootfsDirFlagsCtx ctx = {.fs = fs, .node = {pfd, 1}, .path = slash + 1, .nofollow = 1};
+                    if (!kernel_dir_flags_resolve(&kst, rootfs_read_dir_flags_at_cb, &ctx, &kst.file_flags)) {
+                        close(pfd);
+                        kst.backing_dev = kst.dev;
+                        kst.backing_ino = kst.ino;
+                        kst.dev = kst.dev_minor = (uint32_t)request->flags;
+                        kst.dev_major = 0;
+                        kst.ino = kst.backing_ino & ((UINT64_C(1) << 56) - 1);
+                        kst.file_flags |= KERNEL_FILE_BACKING_ID;
+                        reply->stat = kst;
+                        reply->outcome = 0;
+                        return 1;
+                    }
+                }
             }
         } else if (errno == ENOENT) {
+            char wh[KERNEL_NAME_MAX + 5];
+            size_t llen = strlen(slash + 1);
+            if (llen <= KERNEL_NAME_MAX) {
+                memcpy(wh, ".wh.", 4);
+                memcpy(wh + 4, slash + 1, llen + 1);
+                if (faccessat(pfd, wh, F_OK, AT_SYMLINK_NOFOLLOW) == 0) {
+                    close(pfd);
+                    reply->outcome = -LINUX_ENOENT;
+                    return 1;
+                }
+            }
             upper_absent = 1;
         }
         close(pfd);
