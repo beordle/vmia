@@ -163,6 +163,11 @@ typedef struct KernelProcess {
     // a sum of the threads sees each once.
     KernelCpuTime cpu_ended;
     _Atomic uint32_t cpu_lock;
+    // Per-process resource limits (getrlimit / setrlimit / prlimit64, 0..15). Entries whose bit is
+    // clear in `rlimits_set` use Linux defaults (stack size, GUEST_FD_LIMIT, or RLIM_INFINITY);
+    // RLIMIT_CORE lives in the process table when present.
+    uint64_t rlimits[16][2];
+    uint32_t rlimits_set;
 } KernelProcess;
 
 enum { KERNEL_PROCESS_END_SET = 1u << 31 };

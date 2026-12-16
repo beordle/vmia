@@ -1584,6 +1584,14 @@ static int put_process(KernelSnapshotSave *save, SnapshotWriter *out) {
     snapshot_put_u32(out, save->memory->memory->default_flags);
     // Grown: chroot directory path in the unchrooted mount table (empty when not chrooted).
     snapshot_put_string(out, root_path);
+    // Grown: per-process resource limits set via setrlimit/prlimit64.
+    uint32_t rlimits_set = process->rlimits_set & 0xffffu;
+    snapshot_put_u32(out, rlimits_set);
+    for (unsigned i = 0; i < 16; ++i) {
+        if (!(rlimits_set & (1u << i))) continue;
+        snapshot_put_u64(out, process->rlimits[i][0]);
+        snapshot_put_u64(out, process->rlimits[i][1]);
+    }
     snapshot_end(out);
     return out->error;
 }
@@ -2864,7 +2872,19 @@ static int restore_process(KernelSnapshotRestore *restore, RestoreState *state, 
     if (snapshot_more(in)) default_flags = snapshot_get_u32(in) & GUEST_LOCKED;
     state->root_path[0] = 0;
     if (snapshot_more(in)) snapshot_get_string(in, state->root_path, sizeof(state->root_path));
+    uint32_t rlimits_set = 0;
+    uint64_t rlimits[16][2] = {{0}};
+    if (snapshot_more(in)) {
+        rlimits_set = snapshot_get_u32(in) & 0xffffu;
+        for (unsigned i = 0; i < 16; ++i) {
+            if (!(rlimits_set & (1u << i))) continue;
+            rlimits[i][0] = snapshot_get_u64(in);
+            rlimits[i][1] = snapshot_get_u64(in);
+        }
+    }
     if (error || in->error) return FAIL(restore, error ? error : in->error, "the snapshot's process record is damaged");
+    process->rlimits_set = rlimits_set;
+    memcpy(process->rlimits, rlimits, sizeof(rlimits));
     if (restore->memory) restore->memory->memory->default_flags = default_flags;
     // The memory is back: a page of a version this build keeps is kept again (it is off until then).
     if (vdso && restore->memory)

@@ -2,10 +2,15 @@
 
 #include "check.h"
 #include "linux_errno.h"
+#include "core/fd/fd_table.h"
+#include "core/fd/files.h"
 #include "core/instance/instance.h"
+#include "core/syscall.h"
 #include "core/task/sys_exec.h"
 #include "core/task/sys_task.h"
+#include "core/task/task.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -158,9 +163,78 @@ static void check_shebang(void) {
     CHECK(shebang("# comment\n", NULL, NULL));
 }
 
+static void check_rlimits(void) {
+    uint64_t buf[4] = {0};
+    const uint64_t base = 0x10000;
+    GuestMemory memory = {
+        .stack = {.start = {base}, .size = sizeof(buf), .permissions = GUEST_READ | GUEST_WRITE},
+        .page_size = 4096,
+        .fixed_start = base,
+        .fixed_end = base + sizeof(buf),
+        .fixed_backing = (unsigned char *)buf,
+    };
+    GuestFdTable fds;
+    guest_fd_table_init(&fds);
+    KernelFiles files = {.table = &fds};
+    KernelProcess *proc = calloc(1, sizeof(*proc));
+    CHECK(proc != NULL);
+    proc->machine = GUEST_X86_64;
+    proc->memory = &memory;
+    proc->files = &files;
+    KernelTask *task = calloc(1, sizeof(*task));
+    CHECK(task != NULL);
+    task->process = proc;
+    // Unprivileged user (uid 1000, no CAP_SYS_RESOURCE).
+    task->cred.uid = task->cred.euid = task->cred.suid = task->cred.fsuid = 1000;
+
+    // Default RLIMIT_NOFILE (7) is GUEST_FD_LIMIT.
+    GuestSyscall call = {.number = 97, .args = {7, base}}; // getrlimit
+    CHECK_EQ(guest_syscall_dispatch(task, call).value, 0);
+    CHECK_EQ(buf[0], (uint64_t)GUEST_FD_LIMIT);
+    CHECK_EQ(buf[1], (uint64_t)GUEST_FD_LIMIT);
+
+    // Lowering soft and hard RLIMIT_NOFILE updates both getrlimit and fd_table.soft_limit.
+    buf[0] = 64;
+    buf[1] = 128;
+    call = (GuestSyscall){.number = 160, .args = {7, base}}; // setrlimit
+    CHECK_EQ(guest_syscall_dispatch(task, call).value, 0);
+    CHECK_EQ(fds.soft_limit, 64);
+
+    // Read back via prlimit64 (302) with old_limit at base+16.
+    call = (GuestSyscall){.number = 302, .args = {0, 7, 0, base + 16}};
+    CHECK_EQ(guest_syscall_dispatch(task, call).value, 0);
+    CHECK_EQ(buf[2], 64u);
+    CHECK_EQ(buf[3], 128u);
+
+    // Raising hard limit without CAP_SYS_RESOURCE fails with EPERM.
+    buf[0] = 64;
+    buf[1] = 256;
+    call = (GuestSyscall){.number = 302, .args = {0, 7, base, 0}};
+    CHECK_EQ(guest_syscall_dispatch(task, call).value, -LINUX_EPERM);
+
+    // Inverted soft > hard fails with EINVAL.
+    buf[0] = 200;
+    buf[1] = 100;
+    CHECK_EQ(guest_syscall_dispatch(task, call).value, -LINUX_EINVAL);
+
+    // Non-NOFILE limit (RLIMIT_MEMLOCK = 8) persists across setrlimit/getrlimit.
+    buf[0] = 4096;
+    buf[1] = 8192;
+    call = (GuestSyscall){.number = 160, .args = {8, base}};
+    CHECK_EQ(guest_syscall_dispatch(task, call).value, 0);
+    call = (GuestSyscall){.number = 97, .args = {8, base + 16}};
+    CHECK_EQ(guest_syscall_dispatch(task, call).value, 0);
+    CHECK_EQ(buf[2], 4096u);
+    CHECK_EQ(buf[3], 8192u);
+
+    free(task);
+    free(proc);
+}
+
 int main(void) {
     check_clone();
     check_clone3();
     check_shebang();
+    check_rlimits();
     return check_result();
 }

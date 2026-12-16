@@ -653,29 +653,38 @@ static int64_t fcntl_guest(KernelTask *task, GuestMachine machine, const uint64_
     }
 }
 
-static int64_t get_limit(const GuestMemory *memory, uint32_t resource, uint64_t address) {
-    uint64_t limits[2];
-    switch (resource) {
-    case 3: // RLIMIT_STACK
-        limits[0] = memory->start_stack_size ? memory->start_stack_size : memory->stack.size;
-        limits[1] = UINT64_MAX;
-        break;
-    case 7: // RLIMIT_NOFILE
-        limits[0] = limits[1] = GUEST_FD_LIMIT;
-        break;
-    case 0: case 1: case 2: case 4: case 5: case 6: case 8: case 9:
-    case 10: case 11: case 12: case 13: case 14: case 15:
-        limits[0] = limits[1] = UINT64_MAX;
-        break;
-    default: return -LINUX_EINVAL;
-    }
-    if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(limits), GUEST_WRITE) != sizeof(limits))
-        return -LINUX_EFAULT;
-    guest_memory_write(memory, address, limits, sizeof(limits));
-    return 0;
-}
+enum {
+    LINUX_RLIMIT_STACK = 3,
+    LINUX_RLIMIT_CORE = 4,
+    LINUX_RLIMIT_NOFILE = 7,
+    LINUX_RLIM_NLIMITS = 16,
+};
 
-enum { LINUX_RLIMIT_CORE = 4 };
+static int read_process_rlimit(const KernelProcess *process, uint32_t resource, uint64_t out[2]) {
+    if (resource >= LINUX_RLIM_NLIMITS) return -LINUX_EINVAL;
+    if (process->rlimits_set & (1u << resource)) {
+        out[0] = process->rlimits[resource][0];
+        out[1] = process->rlimits[resource][1];
+        return 0;
+    }
+    switch (resource) {
+    case LINUX_RLIMIT_STACK: {
+        const GuestMemory *memory = process->memory;
+        out[0] = memory && memory->start_stack_size ? memory->start_stack_size : (memory ? memory->stack.size : 0);
+        out[1] = UINT64_MAX;
+        return 0;
+    }
+    case LINUX_RLIMIT_NOFILE: {
+        const GuestFdTable *fds = kernel_process_fds(process);
+        out[0] = fds && fds->soft_limit >= 0 ? (uint64_t)fds->soft_limit : (uint64_t)GUEST_FD_LIMIT;
+        out[1] = GUEST_FD_LIMIT;
+        return 0;
+    }
+    default:
+        out[0] = out[1] = UINT64_MAX;
+        return 0;
+    }
+}
 
 // RLIMIT_CORE, which the process table keeps (KernelPidRecord.core_limit): the old limits into
 // `old_address` and the new ones from `new_address`, each unless 0. -ENOSYS without a table.
@@ -703,21 +712,34 @@ static int64_t prlimit_guest(KernelTask *task, const uint64_t args[6]) {
     const GuestMemory *memory = task->process->memory;
     int32_t pid = (int32_t)args[0];
     if (pid && pid != kernel_getpid(task)) return -LINUX_EPERM;
-    if ((uint32_t)args[1] == LINUX_RLIMIT_CORE) {
+    uint32_t resource = (uint32_t)args[1];
+    if (resource == LINUX_RLIMIT_CORE) {
         int64_t result = core_limit(task, args[2], args[3]);
         if (result != -LINUX_ENOSYS) return result;
     }
-    if (args[3]) {
-        int64_t err = get_limit(memory, (uint32_t)args[1], args[3]);
-        if (err < 0) return err;
-    }
+    uint64_t cur[2];
+    if (read_process_rlimit(task->process, resource, cur) < 0) return -LINUX_EINVAL;
+    uint64_t new_lim[2] = {0, 0};
     if (args[2]) {
-        uint64_t new_lim[2];
         if (guest_memory_prefix(memory, (GuestAddress){args[2]}, sizeof(new_lim), GUEST_READ) != sizeof(new_lim))
             return -LINUX_EFAULT;
         guest_memory_read(memory, args[2], new_lim, sizeof(new_lim));
         if (new_lim[0] > new_lim[1]) return -LINUX_EINVAL;
+        if (new_lim[1] > cur[1] && !kernel_cred_capable(kernel_task_cred(task), KERNEL_CAP_SYS_RESOURCE))
+            return -LINUX_EPERM;
     }
+    if (args[3] && guest_memory_prefix(memory, (GuestAddress){args[3]}, sizeof(cur), GUEST_WRITE) != sizeof(cur))
+        return -LINUX_EFAULT;
+    if (args[2]) {
+        task->process->rlimits[resource][0] = new_lim[0];
+        task->process->rlimits[resource][1] = new_lim[1];
+        task->process->rlimits_set |= (1u << resource);
+        if (resource == LINUX_RLIMIT_NOFILE && table_of(task)) {
+            int soft = new_lim[0] > (uint64_t)GUEST_FD_LIMIT ? GUEST_FD_LIMIT : (int)new_lim[0];
+            guest_fd_set_limit(table_of(task), soft);
+        }
+    }
+    if (args[3]) guest_memory_write(memory, args[3], cur, sizeof(cur));
     return 0;
 }
 
@@ -1133,14 +1155,16 @@ static GuestSyscallResult dispatch_aarch64(KernelTask *task,
     case 163: { // getrlimit
         if ((uint32_t)args[0] == LINUX_RLIMIT_CORE && kernel_process_table(task->process))
             return (GuestSyscallResult){.value = core_limit(task, 0, args[1])};
-        int64_t r = host_prlimit(task, (const uint64_t[6]){0, args[0], 0, args[1]});
-        return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? get_limit(memory, (uint32_t)args[0], args[1]) : r};
+        const uint64_t limits[6] = {0, args[0], 0, args[1]};
+        int64_t r = host_prlimit(task, limits);
+        return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? prlimit_guest(task, limits) : r};
     }
     case 164: { // setrlimit
         if ((uint32_t)args[0] == LINUX_RLIMIT_CORE && kernel_process_table(task->process))
             return (GuestSyscallResult){.value = core_limit(task, args[1], 0)};
-        int64_t r = host_prlimit(task, (const uint64_t[6]){0, args[0], args[1], 0});
-        return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? 0 : r};
+        const uint64_t limits[6] = {0, args[0], args[1], 0};
+        int64_t r = host_prlimit(task, limits);
+        return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? prlimit_guest(task, limits) : r};
     }
     case 165: return (GuestSyscallResult){.value = kernel_getrusage_guest(task, tasks_of(task)->usage, (int32_t)args[0], args[1])};
     case 153: return (GuestSyscallResult){.value = kernel_times_guest(task, tasks_of(task)->usage, args[0])};
@@ -1372,8 +1396,8 @@ static GuestSyscallResult dispatch_x86_64(KernelTask *task,
     case 95: return (GuestSyscallResult){.value = file_call(task, KFILE_UMASK, args)};
     case 96: return (GuestSyscallResult){.value = kernel_clock_call(task, KERNEL_GETTIMEOFDAY, args)};
     case 97: { // getrlimit
-        int64_t r = (uint32_t)args[0] == LINUX_RLIMIT_CORE ? core_limit(task, 0, args[1]) : -LINUX_ENOSYS;
-        return (GuestSyscallResult){.value = r == -LINUX_ENOSYS ? get_limit(memory, (uint32_t)args[0], args[1]) : r};
+        const uint64_t limits[6] = {0, args[0], 0, args[1]};
+        return (GuestSyscallResult){.value = prlimit_guest(task, limits)};
     }
     case 98: return (GuestSyscallResult){.value = kernel_getrusage_guest(task, tasks_of(task)->usage, (int32_t)args[0], args[1])};
     case 100: return (GuestSyscallResult){.value = kernel_times_guest(task, tasks_of(task)->usage, args[0])};

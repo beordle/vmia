@@ -820,6 +820,8 @@ int kernel_process_fork_state(KernelTask *task, KernelProcess *child, KernelTask
     if (!child->futex_words) child->futex_words = parent->futex_words;
     child->vdso_sigreturn = parent->vdso_sigreturn;
     child->signal_layout = parent->signal_layout;
+    memcpy(child->rlimits, parent->rlimits, sizeof(child->rlimits));
+    child->rlimits_set = parent->rlimits_set;
     atomic_store(&child->ignored, atomic_load(&parent->ignored));
     atomic_store(&child->ignored_caught, atomic_load(&parent->ignored_caught));
     kernel_task_clone(child_task, task, 0);
