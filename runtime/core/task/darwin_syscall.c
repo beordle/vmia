@@ -12976,8 +12976,11 @@ static int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *dar
     if (!policy) return -LINUX_EOPNOTSUPP;
 
     DarwinMutexQueue *slots = task->process->darwin.mutexes;
+    const size_t nslots = sizeof(task->process->darwin.mutexes) / sizeof(*slots);
+    const size_t start = ((size_t)(args[0] >> 5) ^ (size_t)(args[0] >> 13)) & (nslots - 1);
     DarwinMutexQueue *queue = NULL, *empty = NULL;
-    for (size_t i = 0; i < sizeof(task->process->darwin.mutexes) / sizeof(*slots); ++i) {
+    for (size_t k = 0; k < nslots; ++k) {
+        size_t i = (start + k) & (nslots - 1);
         if (slots[i].address == args[0]) { queue = &slots[i]; break; }
         if (!slots[i].address && !empty) empty = &slots[i];
     }
@@ -13038,7 +13041,10 @@ typedef struct DarwinCondWait {
 
 static DarwinCondQueue *darwin_cond_queue(DarwinAbiState *state, uint64_t address) {
     DarwinCondQueue *slots = state->conds, *empty = NULL, *reusable = NULL;
-    for (size_t i = 0; i < sizeof(state->conds) / sizeof(*slots); ++i) {
+    const size_t nslots = sizeof(state->conds) / sizeof(*slots);
+    const size_t start = ((size_t)(address >> 5) ^ (size_t)(address >> 13)) & (nslots - 1);
+    for (size_t k = 0; k < nslots; ++k) {
+        size_t i = (start + k) & (nslots - 1);
         if (slots[i].address == address) return &slots[i];
         if (!slots[i].address && !empty) empty = &slots[i];
         if (!slots[i].waiters && !slots[i].preposts && !reusable) reusable = &slots[i];
@@ -13109,7 +13115,10 @@ typedef struct DarwinRwlockWait {
 
 static DarwinRwlockQueue *darwin_rwlock_queue(DarwinAbiState *state, uint64_t address) {
     DarwinRwlockQueue *slots = state->rwlocks, *empty = NULL, *reusable = NULL;
-    for (size_t i = 0; i < sizeof(state->rwlocks) / sizeof(*slots); ++i) {
+    const size_t nslots = sizeof(state->rwlocks) / sizeof(*slots);
+    const size_t start = ((size_t)(address >> 5) ^ (size_t)(address >> 13)) & (nslots - 1);
+    for (size_t k = 0; k < nslots; ++k) {
+        size_t i = (start + k) & (nslots - 1);
         if (slots[i].address == address) return &slots[i];
         if (!slots[i].address && !empty) empty = &slots[i];
         if (!slots[i].waiters && !slots[i].writer_active && !reusable) reusable = &slots[i];
@@ -13339,7 +13348,10 @@ static int64_t darwin_cond_signal(KernelTask *task, const uint64_t args[8], int 
 
 static int64_t darwin_cond_clrprepost(KernelTask *task, const uint64_t args[8]) {
     DarwinAbiState *state = &task->process->darwin;
-    for (size_t i = 0; i < sizeof(state->conds) / sizeof(state->conds[0]); ++i) {
+    const size_t nslots = sizeof(state->conds) / sizeof(state->conds[0]);
+    const size_t start = ((size_t)(args[0] >> 5) ^ (size_t)(args[0] >> 13)) & (nslots - 1);
+    for (size_t k = 0; k < nslots; ++k) {
+        size_t i = (start + k) & (nslots - 1);
         if (state->conds[i].address == args[0]) {
             state->conds[i].preposts = 0;
             state->conds[i].prepost_seq = 0;
@@ -13365,8 +13377,13 @@ static int darwin_ulock_owner_error(KernelTask *task, uint64_t address, uint32_t
         for (KernelTask *thread = task->process->tasks; thread; thread = thread->next_task)
             if (thread->tid == task->process->pid && !thread->exiting) return 0;
     }
-    DarwinPort *port = darwin_port(&task->process->darwin, owner);
-    return !port || port->kind != DARWIN_PORT_THREAD ? -LINUX_EOWNERDEAD : 0;
+    DarwinAbiState *state = &task->process->darwin;
+    int lock_abi = state->abi_lock_ready && !task->darwin.abi_lock_held;
+    if (lock_abi) kernel_darwin_abi_lock(task->process);
+    DarwinPort *port = darwin_port(state, owner);
+    int dead = !port || port->kind != DARWIN_PORT_THREAD;
+    if (lock_abi) kernel_darwin_abi_unlock(task->process);
+    return dead ? -LINUX_EOWNERDEAD : 0;
 }
 
 static int64_t darwin_ulock(KernelTask *task, const DarwinHost *darwin,
@@ -16381,7 +16398,16 @@ static int darwin_syscall_needs_psynch_lock(int64_t number) {
 }
 
 static int darwin_syscall_needs_abi_lock(int64_t number) {
-    if (number < 0) return number != -28 && number != -89; // Mach traps (except task_self, timebase_info)
+    if (number < 0) {
+        switch (number) {
+        case -10: case -12: case -14: case -15: // mach_vm_allocate/deallocate/protect/map (uses MM lock only)
+        case -28: case -89:                     // mach_task_self, mach_timebase_info
+        case -59: case -60: case -61:           // swtch_pri, swtch, thread_switch (sched_yield only)
+            return 0;
+        default:
+            return 1;
+        }
+    }
     switch (number) {
     case 294: case 536: // shared_region_check_np, shared_region_map_and_slide_2_np
     case 334: case 423: // __semwait_signal, __semwait_signal_nocancel
@@ -16389,7 +16415,6 @@ static int darwin_syscall_needs_abi_lock(int64_t number) {
     case 360: case 361: case 366: case 367: case 368: case 374: case 375: case 478: case 530: // bsdthread / workq / kevent_qos / kevent_id / kqueue_workloop_ctl
     case 381: // __mac_syscall
     case 499: // work_interval_ctl
-    case 515: case 544: // ulock_wait, ulock_wait2 (ulock_wake uses futex only)
         return 1;
     default:
         return 0;
