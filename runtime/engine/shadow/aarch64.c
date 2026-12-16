@@ -1364,6 +1364,11 @@ static uintptr_t lookup_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState 
     return translation_of(page, guest_pc);
 }
 
+uintptr_t aarch64_shadow_lookup_pinned(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc) {
+    AArch64ShadowPage *page;
+    return lookup_unlocked(engine, state, guest_pc, 1, &page);
+}
+
 // SIGSEGV, SIGILL and SIGTRAP, as the guest knows them.
 enum { LINUX_SIGILL_ = 4, LINUX_SIGTRAP_ = 5, LINUX_SIGBUS_ = 7, LINUX_SIGSEGV_ = 11 };
 

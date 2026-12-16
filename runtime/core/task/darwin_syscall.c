@@ -3073,7 +3073,7 @@ static void darwin_kevent_wake_process(KernelProcess *process, int kq) {
 
 // For the callers that hold only the state: it is always a process's own `darwin`.
 static void darwin_kevent_wake_all(DarwinAbiState *state, int kq) {
-    darwin_kevent_wake_process((KernelProcess *)((char *)state - offsetof(KernelProcess, darwin)), kq);
+    darwin_kevent_wake_process((KernelProcess *)((uintptr_t)state - offsetof(KernelProcess, darwin)), kq);
 }
 
 static void darwin_kevent_wake_machport(DarwinAbiState *state, const DarwinPort *port) {
@@ -12553,6 +12553,20 @@ typedef struct DarwinMutexWait {
     uint32_t generation, result;
 } DarwinMutexWait;
 
+static void darwin_psynch_wait_unlock(KernelTask *task, const DarwinHost *darwin) {
+    if (task->record.log) record_step(task, REC_BLOCK, 0);
+    DarwinAbiState *state = &task->process->darwin;
+    if (state->psynch_lock_ready) kernel_mutex_unlock(&state->psynch_lock);
+    if (darwin && darwin->unlock_before_wait) darwin->unlock_before_wait();
+}
+
+static void darwin_psynch_wait_lock(KernelTask *task, const DarwinHost *darwin) {
+    if (darwin && darwin->lock_after_wait) darwin->lock_after_wait();
+    if (task->record.log) record_step(task, REC_UNBLOCK, 0);
+    DarwinAbiState *state = &task->process->darwin;
+    if (state->psynch_lock_ready) kernel_mutex_lock(&state->psynch_lock);
+}
+
 static int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *darwin, const uint64_t args[8], int drop) {
     enum { LOCKED = 3, TICKET = 0x100 };
     const uint32_t mask = UINT32_C(0xffffff00);
@@ -12600,9 +12614,9 @@ static int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *dar
     DarwinMutexWait **tail = &queue->waiters;
     while (*tail) tail = &(*tail)->next;
     *tail = &wait;
-    kernel_darwin_wait_unlock(kernel_current, darwin);
+    darwin_psynch_wait_unlock(kernel_current, darwin);
     int status = kernel_blocker_wait_interruptible(&wait.blocker, -1);
-    kernel_darwin_wait_lock(kernel_current, darwin);
+    darwin_psynch_wait_lock(kernel_current, darwin);
     if (!wait.result) {
         DarwinMutexWait **entry = &queue->waiters;
         while (*entry != &wait) entry = &(*entry)->next;
@@ -12670,9 +12684,9 @@ static int64_t darwin_cond_wait(KernelTask *task, const DarwinHost *darwin, cons
     while (*pos && (int32_t)((*pos)->seq - cgen) <= 0) pos = &(*pos)->next;
     wait.next = *pos;
     *pos = &wait;
-    kernel_darwin_wait_unlock(kernel_current, darwin);
+    darwin_psynch_wait_unlock(kernel_current, darwin);
     int status = kernel_blocker_wait_interruptible(&wait.blocker, deadline);
-    kernel_darwin_wait_lock(kernel_current, darwin);
+    darwin_psynch_wait_lock(kernel_current, darwin);
     if (!wait.signaled) {
         DarwinCondWait **entry = &queue->waiters;
         while (*entry && *entry != &wait) entry = &(*entry)->next;
@@ -12845,9 +12859,9 @@ static int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
         kernel_blocker_destroy(&wait.blocker);
         return (int64_t)wait.result;
     }
-    kernel_darwin_wait_unlock(kernel_current, darwin);
+    darwin_psynch_wait_unlock(kernel_current, darwin);
     int status = kernel_blocker_wait_interruptible(&wait.blocker, -1);
-    kernel_darwin_wait_lock(kernel_current, darwin);
+    darwin_psynch_wait_lock(kernel_current, darwin);
     if (!wait.result) {
         DarwinRwlockWait **entry = &queue->waiters;
         while (*entry && *entry != &wait) entry = &(*entry)->next;
@@ -15553,6 +15567,10 @@ static void darwin_abi_lock_ensure(DarwinAbiState *state) {
         kernel_mutex_init(&state->gpu_lock);
         state->gpu_lock_ready = 1;
     }
+    if (!state->psynch_lock_ready) {
+        kernel_mutex_init(&state->psynch_lock);
+        state->psynch_lock_ready = 1;
+    }
 }
 
 void kernel_darwin_abi_init(KernelProcess *process) {
@@ -15564,6 +15582,10 @@ void kernel_darwin_abi_init(KernelProcess *process) {
     if (!state->gpu_lock_ready) {
         kernel_mutex_init(&state->gpu_lock);
         state->gpu_lock_ready = 1;
+    }
+    if (!state->psynch_lock_ready) {
+        kernel_mutex_init(&state->psynch_lock);
+        state->psynch_lock_ready = 1;
     }
 }
 
@@ -15884,18 +15906,20 @@ static int64_t darwin_fileport_makefd(KernelTask *task, const uint64_t args[8]) 
     return result;
 }
 
+static int darwin_syscall_needs_psynch_lock(int64_t number) {
+    return (number >= 297 && number <= 309) || number == 312;
+}
+
 static int darwin_syscall_needs_abi_lock(int64_t number) {
-    if (number < 0) return 1; // Mach traps
+    if (number < 0) return number != -28 && number != -89; // Mach traps (except task_self, timebase_info)
     switch (number) {
     case 294: case 536: // shared_region_check_np, shared_region_map_and_slide_2_np
-    case 297: case 298: case 299: case 300: case 301: case 302: case 303: case 304: case 305:
-    case 306: case 307: case 308: case 309: // psynch mutex / cond / rwlock
     case 334: case 423: // __semwait_signal, __semwait_signal_nocancel
     case 358: case 428: case 429: case 430: case 431: case 432: // setaudit_addr, audit_session_*, fileport_*
     case 360: case 361: case 366: case 367: case 368: case 374: case 375: case 478: case 530: // bsdthread / workq / kevent_qos / kevent_id / kqueue_workloop_ctl
     case 381: // __mac_syscall
     case 499: // work_interval_ctl
-    case 515: case 516: case 544: // ulock_wait, ulock_wake, ulock_wait2
+    case 515: case 544: // ulock_wait, ulock_wait2 (ulock_wake uses futex only)
         return 1;
     default:
         return 0;
@@ -15964,11 +15988,13 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         if (result.value) return result;
     }
     int locked = darwin_syscall_needs_abi_lock(number);
+    int psynch_locked = darwin_syscall_needs_psynch_lock(number);
+    if (locked || psynch_locked) darwin_abi_lock_ensure(state);
     if (locked) {
-        darwin_abi_lock_ensure(state);
         kernel_mutex_lock(&state->abi_lock);
         task->darwin.abi_lock_held = 1;
     }
+    if (psynch_locked) kernel_mutex_lock(&state->psynch_lock);
     switch (number) {
     case -16: // mach_port_allocate
         result.value = args[0] != DARWIN_TASK_SELF ? DARWIN_MACH_SEND_INVALID_DEST :
@@ -17264,6 +17290,7 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
             .pc = task->darwin.trace_pc,
         };
     }
+    if (psynch_locked) kernel_mutex_unlock(&state->psynch_lock);
     if (locked) {
         task->darwin.abi_lock_held = 0;
         kernel_mutex_unlock(&state->abi_lock);
@@ -17338,6 +17365,8 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     state->abi_lock_ready = 1;
     kernel_mutex_init(&state->gpu_lock);
     state->gpu_lock_ready = 1;
+    kernel_mutex_init(&state->psynch_lock);
+    state->psynch_lock_ready = 1;
 }
 
 void kernel_darwin_set_platform_code(KernelProcess *process, enum DarwinPlatformCode code) {
@@ -17442,6 +17471,10 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
         kernel_mutex_destroy(&state->gpu_lock);
         state->gpu_lock_ready = 0;
     }
+    if (state->psynch_lock_ready) {
+        kernel_mutex_destroy(&state->psynch_lock);
+        state->psynch_lock_ready = 0;
+    }
     darwin_restore_registered(state, state->channels, handles, NULL);
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
@@ -17451,6 +17484,8 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     state->abi_lock_ready = 1;
     kernel_mutex_init(&state->gpu_lock);
     state->gpu_lock_ready = 1;
+    kernel_mutex_init(&state->psynch_lock);
+    state->psynch_lock_ready = 1;
 }
 
 // Versions 1-3 used the client tags before the two VP registry entries

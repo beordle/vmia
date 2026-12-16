@@ -510,6 +510,8 @@ typedef struct {
     int abi_lock_ready;
     KernelMutex gpu_lock;
     int gpu_lock_ready;
+    KernelMutex psynch_lock;
+    int psynch_lock_ready;
     struct DarwinCfprefsdState *cfprefsd;
     struct DarwinPasteboardState *pasteboard;
     struct DarwinTrustdState *trustd;
