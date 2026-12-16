@@ -4319,7 +4319,8 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                     darwin_mach_release_objects(state, &objects);
                     continue;
                 }
-                DarwinMachPacket *packet = calloc(1, sizeof(*packet) + ((body + 3) & ~(size_t)3));
+                size_t padded_body = (body + 3) & ~(size_t)3;
+                DarwinMachPacket *packet = darwin_mach_packet_alloc(state, padded_body);
                 if (!packet) {
                     if (envelope.header.bits & 0x80000000u)
                         darwin_mach_discard_moves(state, port->channel, message + sizeof(envelope), body);
@@ -4327,6 +4328,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                     state->poll_mach_again = 0;
                     break;
                 }
+                if (padded_body > body) memset(packet->body + body, 0, padded_body - body);
                 packet->from_channel = 1;
                 packet->record_sequence = sequence;
                 packet->objects = objects;
@@ -4341,7 +4343,7 @@ void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
                         if (envelope.header.bits & 0x80000000u)
                             darwin_mach_discard_moves(state, port->channel, message + sizeof(envelope), body);
                         darwin_mach_release_objects(state, &objects);
-                        free(packet);
+                        darwin_mach_packet_free(state, packet);
                         state->poll_mach_again = 0;
                         break;
                     }
@@ -12949,7 +12951,7 @@ static int darwin_psynch_validate(KernelTask *task, const DarwinHost *darwin, in
 
 typedef struct DarwinMutexWait {
     struct DarwinMutexWait *next;
-    KernelThreadBlocker blocker;
+    KernelThreadBlocker *blocker;
     uint32_t generation, result;
 } DarwinMutexWait;
 
@@ -12994,7 +12996,7 @@ static int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *dar
             DarwinMutexWait *ready = *waiter;
             *waiter = ready->next;
             ready->result = generation | LOCKED;
-            kernel_blocker_signal(&ready->blocker, 0);
+            kernel_blocker_signal(ready->blocker, 0);
         } else {
             // The unlock can reach the kernel before the userspace waiter enters it.
             queue->grant = next;
@@ -13009,13 +13011,14 @@ static int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *dar
         if (!queue->waiters && !queue->grants) *queue = (DarwinMutexQueue){0};
         return generation | LOCKED;
     }
-    DarwinMutexWait wait = {.generation = generation};
-    kernel_blocker_init(&wait.blocker);
+    KernelThreadBlocker *mblocker = darwin_task_blocker(task);
+    if (!mblocker) return -LINUX_ENOMEM;
+    DarwinMutexWait wait = {.blocker = mblocker, .generation = generation};
     DarwinMutexWait **tail = &queue->waiters;
     while (*tail) tail = &(*tail)->next;
     *tail = &wait;
     darwin_psynch_wait_unlock(kernel_current, darwin);
-    int status = kernel_blocker_wait_interruptible(&wait.blocker, -1);
+    int status = kernel_blocker_wait_interruptible(mblocker, -1);
     darwin_psynch_wait_lock(kernel_current, darwin);
     if (!wait.result) {
         DarwinMutexWait **entry = &queue->waiters;
@@ -13023,13 +13026,12 @@ static int64_t darwin_mutex_wait_or_drop(KernelTask *task, const DarwinHost *dar
         *entry = wait.next;
         if (!queue->waiters && !queue->grants) *queue = (DarwinMutexQueue){0};
     }
-    kernel_blocker_destroy(&wait.blocker);
     return wait.result ? (int64_t)wait.result : status;
 }
 
 typedef struct DarwinCondWait {
     struct DarwinCondWait *next;
-    KernelThreadBlocker blocker;
+    KernelThreadBlocker *blocker;
     uint32_t seq;
     int signaled;
 } DarwinCondWait;
@@ -13077,30 +13079,29 @@ static int64_t darwin_cond_wait(KernelTask *task, const DarwinHost *darwin, cons
         if (nsec >= 1000000000u) return -LINUX_EINVAL;
         deadline = kernel_clock_monotonic_ns() + sec * 1000000000LL + (int64_t)nsec;
     }
-    DarwinCondWait wait = {.seq = cgen};
-    kernel_blocker_init(&wait.blocker);
+    KernelThreadBlocker *cblocker = darwin_task_blocker(task);
+    if (!cblocker) return -LINUX_ENOMEM;
+    DarwinCondWait wait = {.blocker = cblocker, .seq = cgen};
     // Keep waiters ordered by ascending sequence number so signal wakes the earliest waiter first.
     DarwinCondWait **pos = &queue->waiters;
     while (*pos && (int32_t)((*pos)->seq - cgen) <= 0) pos = &(*pos)->next;
     wait.next = *pos;
     *pos = &wait;
     darwin_psynch_wait_unlock(kernel_current, darwin);
-    int status = kernel_blocker_wait_interruptible(&wait.blocker, deadline);
+    int status = kernel_blocker_wait_interruptible(cblocker, deadline);
     darwin_psynch_wait_lock(kernel_current, darwin);
     if (!wait.signaled) {
         DarwinCondWait **entry = &queue->waiters;
         while (*entry && *entry != &wait) entry = &(*entry)->next;
         if (*entry == &wait) *entry = wait.next;
-        kernel_blocker_destroy(&wait.blocker);
         return status == -LINUX_ETIMEDOUT ? -LINUX_ETIMEDOUT : -LINUX_EINTR;
     }
-    kernel_blocker_destroy(&wait.blocker);
     return 0;
 }
 
 typedef struct DarwinRwlockWait {
     struct DarwinRwlockWait *next;
-    KernelThreadBlocker blocker;
+    KernelThreadBlocker *blocker;
     uint32_t lseq;
     int is_write;
     uint32_t result;
@@ -13144,7 +13145,7 @@ static uint32_t darwin_rwlock_dispatch(DarwinRwlockQueue *queue) {
             queue->read_mode = 0;
             queue->writer_lseq = queue->useq + RWL_INC;
             head->result = RWL_INC | RWL_KBIT | RWL_EBIT;
-            kernel_blocker_signal(&head->blocker, 0);
+            kernel_blocker_signal(head->blocker, 0);
             return RWL_INC;
         }
         return 0;
@@ -13161,7 +13162,7 @@ static uint32_t darwin_rwlock_dispatch(DarwinRwlockQueue *queue) {
             // regardless of wakeup order.
             r->result = RWL_INC | RWL_KBIT | (first ? 0u : RWL_IBIT);
             first = 0;
-            kernel_blocker_signal(&r->blocker, 0);
+            kernel_blocker_signal(r->blocker, 0);
             woken += RWL_INC;
         }
         return woken;
@@ -13246,8 +13247,9 @@ static int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
     }
 
     if (!darwin->unlock_before_wait || !darwin->lock_after_wait) return -LINUX_EOPNOTSUPP;
-    DarwinRwlockWait wait = {.lseq = lseq, .is_write = is_write};
-    kernel_blocker_init(&wait.blocker);
+    KernelThreadBlocker *rblocker = darwin_task_blocker(task);
+    if (!rblocker) return -LINUX_ENOMEM;
+    DarwinRwlockWait wait = {.blocker = rblocker, .lseq = lseq, .is_write = is_write};
     DarwinRwlockWait **pos = &queue->waiters;
     while (*pos && (int32_t)((*pos)->lseq - lseq) <= 0) pos = &(*pos)->next;
     wait.next = *pos;
@@ -13255,21 +13257,16 @@ static int64_t darwin_rwlock_op(KernelTask *task, const DarwinHost *darwin,
     // Queueing this thread may bring n_waiters == active_locks (meaning zero holders remain),
     // which allows an already-queued head writer to proceed immediately.
     (void)darwin_rwlock_dispatch(queue);
-    if (wait.result) {
-        kernel_blocker_destroy(&wait.blocker);
-        return (int64_t)wait.result;
-    }
+    if (wait.result) return (int64_t)wait.result;
     darwin_psynch_wait_unlock(kernel_current, darwin);
-    int status = kernel_blocker_wait_interruptible(&wait.blocker, -1);
+    int status = kernel_blocker_wait_interruptible(rblocker, -1);
     darwin_psynch_wait_lock(kernel_current, darwin);
     if (!wait.result) {
         DarwinRwlockWait **entry = &queue->waiters;
         while (*entry && *entry != &wait) entry = &(*entry)->next;
         if (*entry == &wait) *entry = wait.next;
-        kernel_blocker_destroy(&wait.blocker);
         return status ? status : -LINUX_EINTR;
     }
-    kernel_blocker_destroy(&wait.blocker);
     return (int64_t)wait.result;
 }
 
@@ -13295,7 +13292,7 @@ static int64_t darwin_cond_signal(KernelTask *task, const uint64_t args[8], int 
                 *entry = ready->next;
                 ready->next = NULL;
                 ready->signaled = 1;
-                kernel_blocker_signal(&ready->blocker, 0);
+                kernel_blocker_signal(ready->blocker, 0);
                 updatebits += INC;
             } else {
                 entry = &ready->next;
@@ -13322,7 +13319,7 @@ static int64_t darwin_cond_signal(KernelTask *task, const uint64_t args[8], int 
         }
         if (ready) {
             ready->signaled = 1;
-            kernel_blocker_signal(&ready->blocker, 0);
+            kernel_blocker_signal(ready->blocker, 0);
             updatebits += INC;
         } else if ((int32_t)(cgen - queue->sword) > 0) {
             if (!queue->preposts || (int32_t)(cgen - queue->prepost_seq) > 0)
