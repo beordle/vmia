@@ -70,6 +70,12 @@ static int process(Member *m, SnapshotReader in) {
     if (snapshot_more(&in)) snapshot_get_u32(&in); // default flags
     if (snapshot_more(&in) && (!string(&in, path, sizeof(path)) || (*path && !use(m, "root", path, -1, NULL))))
         return 0;
+    if (snapshot_more(&in)) {
+        uint32_t rlimits_set = snapshot_get_u32(&in);
+        if (rlimits_set & ~0xffffu) return 0;
+        for (unsigned i = 0; i < 16; ++i)
+            if (rlimits_set & (1u << i)) snapshot_get_view(&in, 16);
+    }
     return !in.error && !snapshot_more(&in);
 }
 
