@@ -296,4 +296,13 @@ assert.equal(log.filter(e => e.op === 'copyTextureToTexture').length, 1);
 assert.equal(log.filter(e => e.op === 'draw' && e.vc === 3).length, 1, 'Expected fullscreen-triangle blit draw');
 assert.equal(log.filter(e => e.op === 'submit').length, 1, 'Expected resolve + 2 blits batched in 1 submit');
 
+// 6. Exercise integer color target (R16Uint, format 74) paired with float-output FS (Zink u_blitter)
+log.length = 0;
+assert.equal(vk.createGraphicsPipeline(23, {vsShaderId: 10, fsShaderId: 11, colorFormat: 74, topology: 3, blend: true}), 0);
+const patchedMod = log.find(e => e.op === 'createShaderModule');
+assert.ok(patchedMod, 'Expected patched integer-output fragment shader module for R16Uint target');
+const intPipe = log.find(e => e.op === 'createRenderPipeline');
+assert.equal(intPipe.colorFormat, 'r16uint');
+assert.equal(intPipe.blend0, null, 'Blending must be disabled on integer color targets');
+
 console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + Viewport/Scissor + CommandEncoder batching + BindGroup cache) ok');

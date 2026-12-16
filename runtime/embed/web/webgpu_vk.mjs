@@ -823,19 +823,34 @@ export class WebGPUVk {
       if (patched !== vs.wgsl) vsMod = this.#device.createShaderModule({code: patched});
     }
     const colorCount = Math.max(1, Math.min(4, desc.colorCount || 1));
-    // Check which @location(N) outputs the fragment shader actually writes; WebGPU requires
-    // writeMask: 0 on any color target without a matching fragment output, and forbids blending on int formats.
+    // Check which @location(N) outputs the fragment shader actually writes and their base scalar type;
+    // WebGPU requires writeMask: 0 on unmatched targets, forbids blending on int formats, and
+    // rejects float fragment outputs bound to integer color targets (e.g. Zink u_blitter on R16Uint).
     const fsOutLocs = new Set();
+    const fsOutTypes = new Map(); // loc -> 'float' | 'uint' | 'sint'
+    let fsRetStructName = null;
+    const baseTypeOf = ty => (ty.includes('u32') ? 'uint' : ty.includes('i32') ? 'sint' : 'float');
     if (fs.wgsl) {
       const fnIdx = fs.wgsl.indexOf('@fragment');
       const retPart = fnIdx >= 0 ? fs.wgsl.slice(fnIdx) : fs.wgsl;
       const retStruct = retPart.match(/->\s*(\w+)/);
       if (retStruct && retStruct[1] !== 'vec4' && retStruct[1] !== 'vec2' && retStruct[1] !== 'f32' && retStruct[1] !== 'u32' && retStruct[1] !== 'i32') {
-        const sm = fs.wgsl.match(new RegExp(`struct\\s+${retStruct[1]}\\s*\\{([^}]*)\\}`));
-        if (sm) { for (const m of sm[1].matchAll(/@location\((\d+)\)/g)) fsOutLocs.add(Number(m[1])); }
+        fsRetStructName = retStruct[1];
+        const sm = fs.wgsl.match(new RegExp(`struct\\s+${fsRetStructName}\\s*\\{([^}]*)\\}`));
+        if (sm) {
+          for (const m of sm[1].matchAll(/@location\((\d+)\)[^:]*:\s*([^,\n}]+)/g)) {
+            const loc = Number(m[1]);
+            fsOutLocs.add(loc);
+            fsOutTypes.set(loc, baseTypeOf(m[2]));
+          }
+        }
       } else {
-        const lm = retPart.match(/->\s*@location\((\d+)\)/);
-        if (lm) fsOutLocs.add(Number(lm[1]));
+        const lm = retPart.match(/->\s*@location\((\d+)\)\s*([^\s{]+)/);
+        if (lm) {
+          const loc = Number(lm[1]);
+          fsOutLocs.add(loc);
+          fsOutTypes.set(loc, baseTypeOf(lm[2]));
+        }
       }
     }
     const targets = [];
@@ -872,6 +887,40 @@ export class WebGPUVk {
         blend = undefined;
       }
       targets.push({format: fmt, blend, writeMask});
+    }
+    let fsMod = fs.module;
+    if (fs.wgsl) {
+      const mismatchedInt = targets.some((t, i) => {
+        const want = t.format.endsWith('uint') ? 'uint' : t.format.endsWith('sint') ? 'sint' : 'float';
+        return want !== 'float' && fsOutTypes.get(i) === 'float';
+      });
+      if (mismatchedInt) {
+        let patchedFs = fs.wgsl;
+        const scalar0 = targets[0].format.endsWith('sint') ? 'i32' : 'u32';
+        if (!fsRetStructName && targets.length === 1) {
+          const fnIdx = patchedFs.indexOf('@fragment');
+          if (fnIdx >= 0) {
+            const head = patchedFs.slice(0, fnIdx);
+            let body = patchedFs.slice(fnIdx);
+            body = body.replace(/->\s*@location\(0\)\s*vec4<f32>/, `-> @location(0) vec4<${scalar0}>`);
+            body = body.replace(/->\s*@location\(0\)\s*f32\b/, `-> @location(0) ${scalar0}`);
+            body = body.replace(/return\s+([^;]+);/g, (_, expr) =>
+              body.includes(`-> @location(0) vec4<${scalar0}>`)
+                ? `return vec4<${scalar0}>(${expr});`
+                : `return ${scalar0}(${expr});`,
+            );
+            patchedFs = head + body;
+          }
+        } else if (fsRetStructName && targets.length === 1) {
+          const sRe = new RegExp(`(struct\\s+${fsRetStructName}\\s*\\{[^}]*@location\\(0\\)[^:]*:\\s*)vec4<f32>`);
+          if (sRe.test(patchedFs)) {
+            patchedFs = patchedFs.replace(sRe, `$1vec4<${scalar0}>`);
+            const retRe = new RegExp(`return\\s+${fsRetStructName}\\(([^)]+)\\);`, 'g');
+            patchedFs = patchedFs.replace(retRe, `return ${fsRetStructName}(vec4<${scalar0}>($1));`);
+          }
+        }
+        if (patchedFs !== fs.wgsl) fsMod = this.#device.createShaderModule({code: patchedFs});
+      }
     }
     const dsFormat = desc.depthFormat ? vkFormatToWebGPU(desc.depthFormat) : null;
     let depthStencil;
@@ -931,7 +980,7 @@ export class WebGPUVk {
         buffers: safeVBufs,
       },
       fragment: {
-        module: fs.module,
+        module: fsMod,
         entryPoint: desc.fsEntry || 'main',
         targets,
       },
