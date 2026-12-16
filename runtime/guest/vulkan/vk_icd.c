@@ -1742,15 +1742,23 @@ static VkResult vkCreateImage_impl(VmiaDevice *d, const void *ci_raw, const void
     if (!d || !ci_raw || !out) return VK_ERROR_INITIALIZATION_FAILED;
     // VkImageCreateInfo: sType(0), pNext(4/8), flags(8/16), imageType(12/20), format(16/24), extent{w,h,d}, ...
     const unsigned char *ci = ci_raw;
-    uint32_t img_type = 1, fmt = 37, w = 1, h = 1, samples = 1, usage = 0;
+    uint32_t flags = 0, img_type = 1, fmt = 37, w = 1, h = 1, array_layers = 1, samples = 1, usage = 0;
     size_t off_fmt = sizeof(void *) == 4 ? 16 : 24;
+    vk_memcpy(&flags, ci + off_fmt - 8, 4);
     vk_memcpy(&img_type, ci + off_fmt - 4, 4);
     vk_memcpy(&fmt, ci + off_fmt, 4);
     vk_memcpy(&w, ci + off_fmt + 4, 4);
     vk_memcpy(&h, ci + off_fmt + 8, 4);
+    vk_memcpy(&array_layers, ci + off_fmt + 20, 4);
     vk_memcpy(&samples, ci + off_fmt + 24, 4);
     vk_memcpy(&usage, ci + off_fmt + 32, 4);
-    usage &= 0x07FFFFFFu;
+    usage &= 0x00000FFFu;
+    if ((flags & 0x10u) && array_layers >= 6u) {
+        usage |= (1u << 26); // VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT (6-layer cubemap)
+    } else if (array_layers > 1u) {
+        uint32_t al = array_layers > 256u ? 256u : array_layers;
+        usage |= (((al - 1u) & 0xFFu) << 12);
+    }
     if (img_type == 0u) usage |= (1u << 27); // VK_IMAGE_TYPE_1D
     if (samples > 1u) {
         uint32_t ms = samples >= 4u ? 4u : samples;

@@ -722,15 +722,26 @@ export class WebGPUVk {
           : (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
              GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST);
     const w = Math.max(1, width), h = is1D ? 1 : Math.max(1, height);
+    const isCube = ((usageBits & (1 << 26)) !== 0) && !is1D && sampleCount === 1;
+    const arrayLayers = is1D || sampleCount > 1 ? 1 : (isCube ? 6 : (((usageBits >>> 12) & 0xFF) + 1));
     const texture = this.#device.createTexture({
       dimension: is1D ? '1d' : '2d',
-      size: is1D ? [w] : [w, h],
+      size: is1D ? [w] : (arrayLayers > 1 ? [w, h, arrayLayers] : [w, h]),
       format,
       sampleCount,
       usage,
     });
-    const sampleView = (isDepth && format.includes('stencil')) ? texture.createView({aspect: 'depth-only'}) : texture.createView();
-    this.#images.set(id, {texture, view: texture.createView(), sampleView, width: w, height: h, format, sampleCount, dimension: is1D ? '1d' : '2d'});
+    const view = arrayLayers > 1
+      ? texture.createView({dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1})
+      : texture.createView();
+    const sampleView = isCube
+      ? texture.createView({dimension: 'cube'})
+      : arrayLayers > 1
+        ? texture.createView({dimension: '2d-array'})
+        : (isDepth && format.includes('stencil'))
+          ? texture.createView({aspect: 'depth-only'})
+          : texture.createView();
+    this.#images.set(id, {texture, view, sampleView, width: w, height: h, format, sampleCount, arrayLayers, isCube, dimension: is1D ? '1d' : '2d'});
     return 0;
   }
 

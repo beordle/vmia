@@ -85,7 +85,14 @@ const mockDevice = {
     return {desc};
   },
   createTexture(desc) {
-    const tex = {desc, createView() { return {tex}; }, destroy() { log.push({op: 'destroyTexture'}); }};
+    const tex = {
+      desc,
+      createView(vdesc) {
+        if (vdesc?.dimension) log.push({op: 'createView', dimension: vdesc.dimension});
+        return {tex, dimension: vdesc?.dimension || '2d'};
+      },
+      destroy() { log.push({op: 'destroyTexture'}); },
+    };
     log.push({op: 'createTexture', size: desc.size, format: desc.format, sampleCount: desc.sampleCount || 1});
     return tex;
   },
@@ -293,4 +300,15 @@ assert.equal(log.filter(e => e.op === 'copyTextureToTexture').length, 1);
 assert.equal(log.filter(e => e.op === 'draw' && e.vc === 3).length, 1, 'Expected fullscreen-triangle blit draw');
 assert.equal(log.filter(e => e.op === 'submit').length, 1, 'Expected resolve + 2 blits batched in 1 submit');
 
-console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + Viewport/Scissor + CommandEncoder batching + BindGroup cache) ok');
+// 6. Exercise CubeMap (6 layers) & 2D Array (4 layers) texture creation and view dimensions
+log.length = 0;
+assert.equal(vk.createImage(90, 32, 32, 37, 1 << 26), 0); // CubeMap (6 faces)
+assert.equal(vk.createImage(91, 32, 32, 37, 3 << 12), 0); // 2D Array (3 + 1 = 4 layers)
+const texEvs = log.filter(e => e.op === 'createTexture');
+assert.deepEqual(texEvs[0].size, [32, 32, 6]);
+assert.deepEqual(texEvs[1].size, [32, 32, 4]);
+const viewDims = log.filter(e => e.op === 'createView').map(e => e.dimension);
+assert.ok(viewDims.includes('cube'), 'Expected cube sampleView');
+assert.ok(viewDims.includes('2d-array'), 'Expected 2d-array sampleView');
+
+console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + CubeMap/2DArray + Viewport/Scissor + CommandEncoder batching + BindGroup cache) ok');
