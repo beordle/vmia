@@ -193,6 +193,10 @@ const void *snapshot_get_view(SnapshotReader *reader, size_t size) {
         reader->error = -LINUX_EINVAL;
         return NULL;
     }
+    // An empty view of a reader over no bytes (an empty section's payload) is still a view: NULL
+    // means damage, and NULL plus nothing is not a pointer C defines.
+    static const unsigned char empty[1];
+    if (!reader->data) return empty;
     const void *view = reader->data + reader->position;
     reader->position += size;
     return view;
@@ -3536,6 +3540,9 @@ static int restore_lazy_toc(KernelSnapshotRestore *restore, RestoreState *state,
     (void)version;
     uint32_t count = snapshot_get_u32(in);
     if (in->error) return FAIL(restore, in->error, "cannot read lazy TOC");
+    // Each entry takes 26 bytes of the record (start, raw_len, comp_len, rel_off, codec, shared): a
+    // count it cannot hold is damage, not memory to ask for.
+    if (count > (in->size - in->position) / 26) return FAIL(restore, -LINUX_EINVAL, "damaged lazy TOC");
     free(state->lazy_toc);
     state->lazy_toc = NULL;
     state->lazy_toc_count = 0;
