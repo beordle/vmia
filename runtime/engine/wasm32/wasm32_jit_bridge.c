@@ -128,7 +128,9 @@ static int parse_for_jit(WasmJitModule *mod, const uint8_t *bytes, size_t len, u
             mod->import_count = count;
             for (uint32_t i = 0; i < count; ++i) {
                 uint8_t kind;
-                if (jrd_skip_str(&s) != 0 || jrd_skip_str(&s) != 0 || jrd_u8(&s, &kind) != 0) goto fail;
+                if (jrd_skip_str(&s) != 0) goto fail;
+                if (jrd_skip_str(&s) != 0) goto fail;
+                if (jrd_u8(&s, &kind) != 0) goto fail;
                 mod->imports[i].kind = kind;
                 if (kind == 0) { // func
                     if (jrd_u32(&s, &mod->imports[i].type_idx) != 0) goto fail;
