@@ -2266,7 +2266,7 @@ static int procfs_open(void *instance, KernelFsNode dir, const char *relative, u
         ino = process_ino(what == DIR_TASK ? target.view.process.id : id, what);
         error = what == DIR_TASK ? task_entries(fs, &target, &entries, &count)
                                  : descriptor_entries(fs, &target, what, &entries, &count);
-        if (error) return error;
+        if (error) return free(entries), error; // what was listed before the failure is the caller's
         return kernel_listing_open(&kernel_procfs_ops, fs, path, entries, count, ino, LINUX_PROC_SUPER_MAGIC, kflags, out);
     }
     if (what == LINK_EXE && target.own && made_for_caller(fs)) {
