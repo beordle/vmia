@@ -249,9 +249,15 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
 
 uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t next_pc) {
     ShadowThread *st = (ShadowThread *)arch_state;
-    lock_engine();
-    aarch64_shadow_leave_locked(arch_state);
-    unlock_engine();
+    uint64_t nr = arch_state->saved_x[8];
+    int parked_fast = 0;
+    if (nr != 220 && nr != 435 && nr != 221 && nr != 139 && nr != 93 && nr != 94 && !gdb_rsp_active())
+        parked_fast = aarch64_shadow_park_fast(st->space->shadow, arch_state);
+    if (!parked_fast) {
+        lock_engine();
+        aarch64_shadow_leave_locked(arch_state);
+        unlock_engine();
+    }
 
     GuestContext regs;
     aarch64_shadow_save_context(&regs, arch_state, next_pc);
@@ -266,12 +272,30 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         .regs = &regs,
     };
     engine.handler(st->owner, &call);
-    if (atomic_exchange(&st->owner->interrupted, 0)) engine.safe_point(st->owner, &regs, NULL);
+    if (atomic_exchange(&st->owner->interrupted, 0)) {
+        if (parked_fast) {
+            lock_engine();
+            aarch64_shadow_leave_locked(arch_state);
+            unlock_engine();
+            parked_fast = 0;
+        }
+        engine.safe_point(st->owner, &regs, NULL);
+    }
     uint64_t pc = aarch64_shadow_load_context(arch_state, &regs);
 
-    lock_engine();
-    uintptr_t shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, pc);
-    unlock_engine();
+    uintptr_t shadow;
+    if (parked_fast) {
+        shadow = aarch64_shadow_unpark_fast(st->space->shadow, arch_state, pc);
+        if (shadow) return shadow;
+        lock_engine();
+        aarch64_shadow_leave_locked(arch_state);
+        shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, pc);
+        unlock_engine();
+    } else {
+        lock_engine();
+        shadow = aarch64_shadow_enter_locked(st->space->shadow, arch_state, pc);
+        unlock_engine();
+    }
     if (!shadow) fatal_signal(pc, pc, SIGSEGV, "invalid continuation PC");
     return shadow;
 }

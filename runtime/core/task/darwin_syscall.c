@@ -3501,8 +3501,9 @@ static void darwin_deliver_no_senders(KernelTask *task, const DarwinHost *darwin
     port->no_senders_notify = 0;
     DarwinPort *target = darwin_port(state, notify);
     if (!target || target->kind != DARWIN_PORT_RECEIVE) return;
-    DarwinMachPacket *packet = calloc(1, sizeof(*packet) + 12);
+    DarwinMachPacket *packet = darwin_mach_packet_alloc(state, 12);
     if (!packet) return;
+    memset(packet->body, 0, 12);
     packet->header = (DarwinMachHeader){
         .bits = MACH_MOVE_SEND_ONCE << 8,
         .size = sizeof(DarwinMachHeader) + 12,
@@ -3522,8 +3523,9 @@ static void darwin_deliver_send_possible(KernelTask *task, const DarwinHost *dar
     port->send_possible_armed = 0;
     DarwinPort *target = darwin_port(state, notify);
     if (!target || target->kind != DARWIN_PORT_RECEIVE) return;
-    DarwinMachPacket *packet = calloc(1, sizeof(*packet) + 12);
+    DarwinMachPacket *packet = darwin_mach_packet_alloc(state, 12);
     if (!packet) return;
+    memset(packet->body, 0, 12);
     packet->header = (DarwinMachHeader){
         .bits = MACH_MOVE_SEND_ONCE << 8,
         .size = sizeof(DarwinMachHeader) + 12,
@@ -3541,8 +3543,9 @@ static void darwin_send_dead_name_msg(KernelTask *task, const DarwinHost *darwin
     DarwinPort *target = darwin_port(state, notify);
     if (!target) return;
     if (target->kind == DARWIN_PORT_RECEIVE) {
-        DarwinMachPacket *packet = calloc(1, sizeof(*packet) + 12);
+        DarwinMachPacket *packet = darwin_mach_packet_alloc(state, 12);
         if (!packet) return;
+        memset(packet->body, 0, 12);
         // XNU ipc_notify_dead_name grants +1 dead-name uref for each local dead-name notification.
         if (port->kind == DARWIN_PORT_DEAD && port->dead_refs < UINT16_MAX) ++port->dead_refs;
         packet->header = (DarwinMachHeader){
@@ -3797,7 +3800,8 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
     size_t length = packet->header.size - sizeof(packet->header);
     if (!darwin_mach_descriptor_count(packet->body, length, &count)) return MACH_RECEIVE_INVALID_DATA;
     DarwinAbiState *state = &task->process->darwin;
-    unsigned char *body = malloc(padded);
+    unsigned char stack_body[4096];
+    unsigned char *body = padded <= sizeof(stack_body) ? stack_body : malloc(padded);
     if (!body) return DARWIN_KERN_NO_SPACE;
     memcpy(body, packet->body, padded);
     uint32_t imported[MACH_CHANNEL_DESCRIPTORS], imports = 0;
@@ -4156,7 +4160,7 @@ static int darwin_mach_copyout_channel(KernelTask *task, const DarwinHost *darwi
             }
         }
     }
-    free(body);
+    if (body != stack_body) free(body);
     return result;
 }
 
@@ -5026,19 +5030,20 @@ int kernel_darwin_ingest_mach(KernelTask *task, const DarwinHost *darwin,
     memcpy(&trailer_size, bytes + trailer + 4, sizeof(trailer_size));
     if (trailer_size < 8 || trailer_size > 128 || trailer + trailer_size > capacity) return 0;
     if ((header.bits & 0x80000000u) || header.remote_port || header.voucher) {
-        DarwinMachPacket *packet = calloc(1, sizeof(*packet));
+        DarwinMachPacket *packet = darwin_mach_packet_alloc(&task->process->darwin, 0);
         if (!packet) return 0;
         packet->forwarded = malloc(trailer + trailer_size);
-        if (!packet->forwarded) { free(packet); return 0; }
+        if (!packet->forwarded) { darwin_mach_packet_free(&task->process->darwin, packet); return 0; }
         memcpy(packet->forwarded, raw, trailer + trailer_size);
         packet->header = header;
         darwin_mach_enqueue(task, darwin, port, packet);
         return 1;
     }
-    DarwinMachPacket *packet = calloc(1, sizeof(*packet) + padded);
+    DarwinMachPacket *packet = darwin_mach_packet_alloc(&task->process->darwin, padded);
     if (!packet) return 0;
     packet->header = header;
     memcpy(packet->body, bytes + sizeof(header), length);
+    if (padded > length) memset(packet->body + length, 0, padded - length);
     if (trailer_size >= 52) memcpy(packet->audit, bytes + trailer + 20, sizeof(packet->audit));
     darwin_mach_enqueue(task, darwin, port, packet);
     return 0;
@@ -5178,8 +5183,9 @@ static void darwin_timer_check(KernelTask *task, const DarwinHost *darwin,
     port->timer = DARWIN_TIMER_IDLE;
     if (port->messages) return;
     enum { TIMER_MESSAGE_BODY = 3 * sizeof(uint64_t) };
-    DarwinMachPacket *packet = calloc(1, sizeof(*packet) + TIMER_MESSAGE_BODY);
+    DarwinMachPacket *packet = darwin_mach_packet_alloc(&task->process->darwin, TIMER_MESSAGE_BODY);
     if (!packet) return;
+    memset(packet->body, 0, TIMER_MESSAGE_BODY);
     packet->header = (DarwinMachHeader){.bits = MACH_MOVE_SEND << 8,
                                         .size = sizeof(DarwinMachHeader) + TIMER_MESSAGE_BODY,
                                         .local_port = port->name};
