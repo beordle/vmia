@@ -368,6 +368,7 @@ static int record_change(GuestMemory *memory, uint64_t start, uint64_t size, int
         memory->regions = updated;
         memory->region_count = used;
         memory->regions_indexed = ordered;
+        memory->region_gen = ordered ? guest_memory_next_gen() : 0;
     }
     mm_measure(MM_REGION_EDIT, count, written * sizeof(GuestRegion), 0);
     if (listing) kernel_mapping_finish(memory, object, bits, reserved, 1);
@@ -1136,6 +1137,7 @@ static void mark_all_locked(GuestMemory *memory, unsigned set) {
         *perms = (*perms & ~(unsigned)GUEST_LOCKED) | set;
     }
     memory->stack.permissions = (memory->stack.permissions & ~(unsigned)GUEST_LOCKED) | set;
+    if (memory->region_gen) memory->region_gen = guest_memory_next_gen();
 }
 
 int mm_lock(GuestMemory *memory, uint64_t start, uint64_t length, int lock) {

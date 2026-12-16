@@ -8,6 +8,7 @@
 #include "core/instance/object.h"
 #include "core/mm/guest_paged.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,16 +64,56 @@ static uint64_t within_file(const GuestMemory *memory, const GuestRegion *region
     return bytes < end - at ? bytes : end - at;
 }
 
+static _Atomic uint64_t g_guest_memory_gen = 1;
+
+uint64_t guest_memory_next_gen(void) {
+    return atomic_fetch_add_explicit(&g_guest_memory_gen, 1, memory_order_relaxed) + 1;
+}
+
+typedef struct {
+    const GuestMemory *memory;
+    uint64_t gen;
+    uint64_t start;
+    uint64_t size;
+    const GuestRegion *region;
+} VmaTlsSlot;
+
+static _Thread_local VmaTlsSlot vma_tls[4];
+static _Thread_local unsigned vma_tls_next;
+
 static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned required,
                            const GuestRegion **region) {
     *region = &memory->stack;
     uint64_t bytes = available(**region, address, required);
-    if (!bytes && region_indexed(memory)) {
+    if (bytes) return bytes;
+    if (region_indexed(memory)) {
+        uint64_t gen = memory->region_gen;
+        if (gen) {
+            for (unsigned i = 0; i < 4; ++i) {
+                if (vma_tls[i].gen == gen && vma_tls[i].memory == memory &&
+                    address - vma_tls[i].start < vma_tls[i].size) {
+                    const GuestRegion *found = vma_tls[i].region;
+                    *region = found;
+                    bytes = within_file(memory, found, address, available(*found, address, required));
+                    mm_measure(MM_ACCESS, memory->region_count, 0, !bytes);
+                    return bytes;
+                }
+            }
+        }
         size_t probes = 0;
         const GuestRegion *found = region_bound(memory, address, NULL, &probes);
         if (found) {
             *region = found;
-            bytes = within_file(memory, found, address, available(*found, address, required));
+            bytes = available(*found, address, required);
+            if (gen && address - found->start.value < found->size) {
+                unsigned slot = vma_tls_next++ & 3u;
+                vma_tls[slot] = (VmaTlsSlot){
+                    .memory = memory, .gen = gen,
+                    .start = found->start.value, .size = found->size,
+                    .region = found,
+                };
+            }
+            bytes = within_file(memory, found, address, bytes);
         }
         mm_measure(MM_ACCESS, memory->region_count, probes, !bytes);
         return bytes;

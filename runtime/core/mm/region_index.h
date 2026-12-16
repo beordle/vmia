@@ -5,6 +5,8 @@
 
 enum { REGION_INDEX_MIN = 16 };
 
+uint64_t guest_memory_next_gen(void);
+
 // A verified order is useful only while MM owns all subsequent edits.
 // A backend that retains writable VMA storage opts out at initialization.
 static inline int region_ordered(const GuestMemory *memory) {

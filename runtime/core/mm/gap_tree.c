@@ -197,6 +197,7 @@ MmGapNode *mm_splice_regions(GuestMemory *memory, size_t first, size_t after,
     memory->regions = NULL;
     memory->regions_indexed = 1 | (memory->regions_indexed & REGION_REFS_MISSING);
     if (!memory->region_root) memory->regions_indexed = 1;
+    memory->region_gen = guest_memory_next_gen();
     mm_measure(MM_GAP_UPDATE, memory->region_count, 0, !l && !r);
     size_t begin = first, end = first + count + (r != NULL);
     if (dirty.low < dirty.high) {
@@ -224,6 +225,7 @@ void guest_regions_dispose(GuestMemory *memory) {
     memory->region_refs = NULL;
     memory->region_root = NULL;
     memory->region_tail = 0;
+    memory->region_gen = 0;
 }
 
 GuestRegion *guest_regions_reserve(GuestMemory *memory, size_t capacity) {
@@ -238,6 +240,7 @@ GuestRegion *guest_regions_reserve(GuestMemory *memory, size_t capacity) {
     memory->region_refs = NULL;
     memory->region_root = NULL;
     memory->region_tail = 0;
+    memory->region_gen = 0;
     memory->regions_indexed = 0;
     memory->regions = regions;
     return regions;
