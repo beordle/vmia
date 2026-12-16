@@ -1260,87 +1260,199 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             };
         }
     };
-    // Mesa Zink emits 1-element binding arrays (array<UboStruct, 1>) for Vulkan uniform blocks;
-    // WebGPU/WGSL forbids arrays of uniform structs, so unwrap 1-element UBO/SSBO arrays in IR.
-    let mut unwrapped_gvs = Vec::new();
-    for (gv_h, gv) in module.global_variables.iter_mut() {
-        if matches!(gv.space, AddressSpace::Uniform | AddressSpace::Storage { .. }) {
-            // Unwrap 1-element array or dynamic binding array on uniform/storage globals
-            let inner_base = match module.types[gv.ty].inner {
-                TypeInner::BindingArray { base, .. } => Some(base),
-                TypeInner::Array { base, .. } => Some(base),
+    // Mesa Zink emits binding arrays (array<UboStruct, N>, array<SsboStruct, N>, binding_array<texture, N>)
+    // for Vulkan descriptor arrays. WebGPU/WGSL forbids arrays of uniform/storage structs containing
+    // runtime-sized arrays (and binding_array of handles), so flatten each N-element descriptor array
+    // at (group=G, binding=B) into N scalar globals at bindings B, B+1, ..., B+N-1.
+    let mut array_gvs: Vec<(naga::Handle<naga::GlobalVariable>, naga::Handle<naga::Type>, u32)> = Vec::new();
+    for (gv_h, gv) in module.global_variables.iter() {
+        if matches!(gv.space, AddressSpace::Uniform | AddressSpace::Storage { .. } | AddressSpace::Handle) {
+            let arr_info = match module.types[gv.ty].inner {
+                TypeInner::BindingArray { base, size } => Some((base, size)),
+                TypeInner::Array { base, size, .. } => Some((base, size)),
                 _ => None,
             };
-            if let Some(base_ty) = inner_base {
-                gv.ty = base_ty;
-                unwrapped_gvs.push(gv_h);
-            }
-            // WebGPU var<uniform> requires array stride to be a multiple of 16 bytes, whereas Mesa Zink
-            // packs UBOs as array<u32, N> with stride=4. Promote non-16B-aligned UBOs to var<storage, read>
-            // (WebGPUVk creates all VkBuffers with GPUBufferUsage.STORAGE | UNIFORM).
-            if gv.space == AddressSpace::Uniform {
-                let mut needs_storage = false;
-                if let TypeInner::Struct { ref members, .. } = module.types[gv.ty].inner {
-                    for m in members {
-                        if let TypeInner::Array { stride, .. } = module.types[m.ty].inner {
-                            if stride % 16 != 0 {
-                                needs_storage = true;
-                                break;
+            if let Some((base_ty, size)) = arr_info {
+                let count = match size {
+                    naga::ArraySize::Constant(n) => n.get().min(32),
+                    naga::ArraySize::Dynamic | naga::ArraySize::Pending(_) => {
+                        let mut max_idx = 0u32;
+                        let scan_fn = |f: &naga::Function, max_i: &mut u32| {
+                            for (_, expr) in f.expressions.iter() {
+                                if let naga::Expression::AccessIndex { base, index } = *expr {
+                                    if let naga::Expression::GlobalVariable(g) = f.expressions[base] {
+                                        if g == gv_h && index < 32 && index > *max_i {
+                                            *max_i = index;
+                                        }
+                                    }
+                                }
                             }
+                        };
+                        for (_, f) in module.functions.iter() {
+                            scan_fn(f, &mut max_idx);
                         }
+                        for ep in module.entry_points.iter() {
+                            scan_fn(&ep.function, &mut max_idx);
+                        }
+                        (max_idx + 1).min(32)
                     }
-                }
-                if needs_storage {
-                    gv.space = AddressSpace::Storage { access: naga::StorageAccess::LOAD };
-                }
+                };
+                array_gvs.push((gv_h, base_ty, count.max(1)));
             }
         }
     }
-    if !unwrapped_gvs.is_empty() {
-        let unwrap_fn = |func: &mut naga::Function| {
-            let mut remap = Vec::new();
-            for (eh, expr) in func.expressions.iter() {
-                let base_expr = match *expr {
-                    naga::Expression::AccessIndex { base, index: 0 } => Some(base),
-                    naga::Expression::Access { base, .. } => Some(base),
-                    _ => None,
+    if !array_gvs.is_empty() {
+        let mut dead_arr_types: Vec<naga::Handle<naga::Type>> = Vec::new();
+        let mut split_map: Vec<(naga::Handle<naga::GlobalVariable>, Vec<naga::Handle<naga::GlobalVariable>>)> = Vec::new();
+        for (gv_h, base_ty, count) in array_gvs {
+            let (orig_ty, orig_name, orig_space, orig_binding) = {
+                let gv = &mut module.global_variables[gv_h];
+                let old_ty = gv.ty;
+                gv.ty = base_ty;
+                (old_ty, gv.name.clone(), gv.space, gv.binding.clone())
+            };
+            if !dead_arr_types.contains(&orig_ty) {
+                dead_arr_types.push(orig_ty);
+            }
+            let mut elems = vec![gv_h];
+            for k in 1..count {
+                let new_binding = orig_binding.as_ref().map(|rb| naga::ResourceBinding {
+                    group: rb.group,
+                    binding: rb.binding + k,
+                });
+                let new_name = orig_name.as_ref().map(|n| format!("{}_{}", n, k));
+                let new_gv = naga::GlobalVariable {
+                    name: new_name,
+                    space: orig_space,
+                    binding: new_binding,
+                    ty: base_ty,
+                    init: None,
                 };
-                if let Some(be) = base_expr {
-                    if let naga::Expression::GlobalVariable(gvh) = func.expressions[be] {
-                        if unwrapped_gvs.contains(&gvh) {
-                            remap.push((eh, be));
+                let new_h = module.global_variables.append(new_gv, naga::Span::UNDEFINED);
+                elems.push(new_h);
+            }
+            split_map.push((gv_h, elems));
+        }
+        // Naga validates every type in module.types even if unreferenced; neutralize the
+        // now-unused array-of-runtime-sized-struct / binding_array types so validation succeeds.
+        for arr_ty in dead_arr_types {
+            let still_used = module.global_variables.iter().any(|(_, g)| g.ty == arr_ty);
+            if !still_used {
+                module.types.replace(
+                    arr_ty,
+                    naga::Type {
+                        name: Some(format!("_vmia_dead_arr_{}", arr_ty.index())),
+                        inner: TypeInner::Scalar(naga::Scalar::U32),
+                    },
+                );
+            }
+        }
+
+        fn strip_emits_from_block(block: &mut naga::Block, replaced: &[naga::Handle<naga::Expression>]) {
+            let old = std::mem::take(block);
+            for (stmt, span) in old.span_into_iter() {
+                match stmt {
+                    naga::Statement::Emit(range) => {
+                        let mut cur_start: Option<naga::Handle<naga::Expression>> = None;
+                        let mut cur_end: Option<naga::Handle<naga::Expression>> = None;
+                        for h in range {
+                            if replaced.contains(&h) {
+                                if let (Some(s), Some(e)) = (cur_start.take(), cur_end.take()) {
+                                    block.push(naga::Statement::Emit(naga::Range::new_from_bounds(s, e)), span);
+                                }
+                            } else {
+                                if cur_start.is_none() {
+                                    cur_start = Some(h);
+                                }
+                                cur_end = Some(h);
+                            }
+                        }
+                        if let (Some(s), Some(e)) = (cur_start, cur_end) {
+                            block.push(naga::Statement::Emit(naga::Range::new_from_bounds(s, e)), span);
+                        }
+                    }
+                    naga::Statement::Block(mut b) => {
+                        strip_emits_from_block(&mut b, replaced);
+                        block.push(naga::Statement::Block(b), span);
+                    }
+                    naga::Statement::If { condition, mut accept, mut reject } => {
+                        strip_emits_from_block(&mut accept, replaced);
+                        strip_emits_from_block(&mut reject, replaced);
+                        block.push(naga::Statement::If { condition, accept, reject }, span);
+                    }
+                    naga::Statement::Switch { selector, mut cases } => {
+                        for c in &mut cases {
+                            strip_emits_from_block(&mut c.body, replaced);
+                        }
+                        block.push(naga::Statement::Switch { selector, cases }, span);
+                    }
+                    naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                        strip_emits_from_block(&mut body, replaced);
+                        strip_emits_from_block(&mut continuing, replaced);
+                        block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                    }
+                    other => block.push(other, span),
+                }
+            }
+        }
+
+        let rewrite_fn = |func: &mut naga::Function| {
+            let mut replacements: Vec<(naga::Handle<naga::Expression>, naga::Handle<naga::GlobalVariable>)> = Vec::new();
+            for (eh, expr) in func.expressions.iter() {
+                let (be, elem_idx) = match *expr {
+                    naga::Expression::AccessIndex { base, index } => (base, index as usize),
+                    naga::Expression::Access { base, index } => {
+                        let k = match func.expressions[index] {
+                            naga::Expression::Literal(naga::Literal::U32(v)) => v as usize,
+                            naga::Expression::Literal(naga::Literal::I32(v)) if v >= 0 => v as usize,
+                            _ => 0,
+                        };
+                        (base, k)
+                    }
+                    _ => continue,
+                };
+                if let naga::Expression::GlobalVariable(gvh) = func.expressions[be] {
+                    if let Some((_, elems)) = split_map.iter().find(|(g, _)| *g == gvh) {
+                        let target_gv = elems[elem_idx.min(elems.len() - 1)];
+                        replacements.push((eh, target_gv));
+                    }
+                }
+            }
+            if replacements.is_empty() {
+                return;
+            }
+            let replaced_handles: Vec<naga::Handle<naga::Expression>> = replacements.iter().map(|&(eh, _)| eh).collect();
+            for (eh, target_gv) in replacements {
+                func.expressions[eh] = naga::Expression::GlobalVariable(target_gv);
+            }
+            strip_emits_from_block(&mut func.body, &replaced_handles);
+        };
+        for (_, func) in module.functions.iter_mut() {
+            rewrite_fn(func);
+        }
+        for ep in module.entry_points.iter_mut() {
+            rewrite_fn(&mut ep.function);
+        }
+    }
+    // WebGPU var<uniform> requires array stride to be a multiple of 16 bytes, whereas Mesa Zink
+    // packs UBOs as array<u32, N> with stride=4. Promote non-16B-aligned UBOs to var<storage, read>
+    // (WebGPUVk creates all VkBuffers with GPUBufferUsage.STORAGE | UNIFORM).
+    for (_, gv) in module.global_variables.iter_mut() {
+        if gv.space == AddressSpace::Uniform {
+            let mut needs_storage = false;
+            if let TypeInner::Struct { ref members, .. } = module.types[gv.ty].inner {
+                for m in members {
+                    if let TypeInner::Array { stride, .. } = module.types[m.ty].inner {
+                        if stride % 16 != 0 {
+                            needs_storage = true;
+                            break;
                         }
                     }
                 }
             }
-            if remap.is_empty() {
-                return;
+            if needs_storage {
+                gv.space = AddressSpace::Storage { access: naga::StorageAccess::LOAD };
             }
-            let map_h = |h: &mut naga::Handle<naga::Expression>| {
-                for &(old, new) in &remap {
-                    if *h == old {
-                        *h = new;
-                        break;
-                    }
-                }
-            };
-            for (_, expr) in func.expressions.iter_mut() {
-                match expr {
-                    naga::Expression::Access { base, .. } => map_h(base),
-                    naga::Expression::AccessIndex { base, .. } => map_h(base),
-                    naga::Expression::Load { pointer } => map_h(pointer),
-                    _ => {}
-                }
-            }
-            for &(old, new) in &remap {
-                func.expressions[old] = naga::Expression::AccessIndex { base: new, index: 0 };
-            }
-        };
-        for (_, func) in module.functions.iter_mut() {
-            unwrap_fn(func);
-        }
-        for ep in module.entry_points.iter_mut() {
-            unwrap_fn(&mut ep.function);
         }
     }
     // WebGPU WGSL has no @builtin(point_size); redirect any BuiltIn::PointSize output member to an unused @location(14).
@@ -1564,4 +1676,68 @@ pub extern "C" fn spv2wgsl_compile(spv_ptr: *const u8, spv_len: usize) -> usize 
 #[no_mangle]
 pub extern "C" fn glsl2wgsl_result_ptr() -> *const u8 {
     unsafe { (*std::ptr::addr_of!(LAST_RESULT)).as_ptr() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_op(words: &mut Vec<u32>, op: u16, operands: &[u32]) {
+        words.push((((operands.len() + 1) as u32) << 16) | (op as u32));
+        words.extend_from_slice(operands);
+    }
+
+    #[test]
+    fn test_flatten_ssbo_descriptor_array() {
+        // Build a minimal SPIR-V compute shader with:
+        //   @group(1) @binding(10) var<storage, read_write> ssbos: array<S, 3>;
+        // where S = struct { data: array<u32> }, accessing ssbos[0].data[0], ssbos[1].data[0], ssbos[2].data[0].
+        let mut w = vec![0x07230203u32, 0x00010300, 0, 32, 0];
+        push_op(&mut w, 17, &[1]); // OpCapability Shader
+        push_op(&mut w, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        // OpEntryPoint GLCompute %main "main"
+        push_op(&mut w, 15, &[5, 4, u32::from_le_bytes(*b"main"), 0]);
+        push_op(&mut w, 16, &[4, 17, 1, 1, 1]); // OpExecutionMode %main LocalSize 1 1 1
+        // Decorations
+        push_op(&mut w, 71, &[12, 6, 4]); // OpDecorate %rarray ArrayStride 4
+        push_op(&mut w, 71, &[14, 2]); // OpDecorate %S Block
+        push_op(&mut w, 72, &[14, 0, 35, 0]); // OpMemberDecorate %S 0 Offset 0
+        push_op(&mut w, 71, &[18, 34, 1]); // OpDecorate %ssbos DescriptorSet 1
+        push_op(&mut w, 71, &[18, 33, 10]); // OpDecorate %ssbos Binding 10
+        // Types
+        push_op(&mut w, 19, &[1]); // %void = OpTypeVoid
+        push_op(&mut w, 33, &[2, 1]); // %fn_ty = OpTypeFunction %void
+        push_op(&mut w, 21, &[10, 32, 0]); // %u32 = OpTypeInt 32 0
+        push_op(&mut w, 43, &[10, 11, 0]); // %u0 = OpConstant %u32 0
+        push_op(&mut w, 43, &[10, 13, 1]); // %u1 = OpConstant %u32 1
+        push_op(&mut w, 43, &[10, 15, 2]); // %u2 = OpConstant %u32 2
+        push_op(&mut w, 43, &[10, 16, 3]); // %u3 = OpConstant %u32 3
+        push_op(&mut w, 29, &[12, 10]); // %rarray = OpTypeRuntimeArray %u32
+        push_op(&mut w, 30, &[14, 12]); // %S = OpTypeStruct %rarray
+        push_op(&mut w, 28, &[17, 14, 16]); // %arr3 = OpTypeArray %S %u3
+        push_op(&mut w, 32, &[19, 12, 17]); // %ptr_arr3 = OpTypePointer StorageBuffer %arr3
+        push_op(&mut w, 32, &[20, 12, 10]); // %ptr_u32 = OpTypePointer StorageBuffer %u32
+        push_op(&mut w, 59, &[19, 18, 12]); // %ssbos = OpVariable %ptr_arr3 StorageBuffer
+        // Function %main
+        push_op(&mut w, 54, &[1, 4, 0, 2]); // OpFunction %void None %fn_ty
+        push_op(&mut w, 248, &[5]); // OpLabel
+        push_op(&mut w, 65, &[20, 21, 18, 11, 11, 11]); // %p0 = OpAccessChain %ptr_u32 %ssbos 0 0 0
+        push_op(&mut w, 65, &[20, 22, 18, 13, 11, 11]); // %p1 = OpAccessChain %ptr_u32 %ssbos 1 0 0
+        push_op(&mut w, 65, &[20, 23, 18, 15, 11, 11]); // %p2 = OpAccessChain %ptr_u32 %ssbos 2 0 0
+        push_op(&mut w, 61, &[10, 24, 21]); // %v0 = OpLoad %u32 %p0
+        push_op(&mut w, 61, &[10, 25, 22]); // %v1 = OpLoad %u32 %p1
+        push_op(&mut w, 128, &[10, 26, 24, 25]); // %sum = OpIAdd %u32 %v0 %v1
+        push_op(&mut w, 62, &[23, 26]); // OpStore %p2 %sum
+        push_op(&mut w, 253, &[]); // OpReturn
+        push_op(&mut w, 56, &[]); // OpFunctionEnd
+
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let res = compile_spirv(&bytes);
+        assert!(res.ok, "expected ok, got error: {:?}", res.error);
+        let wgsl = res.wgsl.expect("wgsl");
+        assert!(wgsl.contains("@group(1) @binding(10)"), "missing @binding(10) in:\n{}", wgsl);
+        assert!(wgsl.contains("@group(1) @binding(11)"), "missing @binding(11) in:\n{}", wgsl);
+        assert!(wgsl.contains("@group(1) @binding(12)"), "missing @binding(12) in:\n{}", wgsl);
+        assert!(!wgsl.contains(", 3>"), "array<S, 3> should have been flattened in:\n{}", wgsl);
+    }
 }
