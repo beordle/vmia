@@ -2422,6 +2422,7 @@ static int darwin_service_reply(KernelTask *task, const DarwinHost *darwin,
 
 static void darwin_mach_release_objects(DarwinAbiState *state, const KernelChannelObjects *objects) {
     if (!objects->count) return;
+    assert(state->channels); // objects arrive only through the channels, set before the first one
     for (uint32_t i = 0; i < objects->count; ++i)
         kernel_object_receipt_drop(state->channels->objects, objects->ids[i]);
     kernel_instance_reap_darwin_backings(state->memory_instance);
@@ -2942,6 +2943,7 @@ static uint32_t darwin_iokit_import_port(DarwinAbiState *state, const DarwinHost
 int kernel_darwin_receive_message(KernelTask *task, const DarwinHost *darwin,
                                    DarwinPort *port, uint64_t address,
                                    uint32_t capacity, uint32_t options, uint32_t *size) {
+    assert(darwin); // the host's table: kernel_darwin_syscall's caller always passes one
     DarwinMachPacket *packet = port->messages;
     if (!packet) return MACH_RECEIVE_TIMED_OUT;
     const GuestMemory *memory = task->process->memory;
@@ -3058,15 +3060,20 @@ static void darwin_kevent_wake_virtual_only(DarwinAbiState *state, int kq) {
     }
 }
 
-static void darwin_kevent_wake_all(DarwinAbiState *state, int kq) {
+static void darwin_kevent_wake_process(KernelProcess *process, int kq) {
+    DarwinAbiState *state = &process->darwin;
     __atomic_add_fetch(&state->kevent_epoch, 1, __ATOMIC_RELEASE);
     darwin_kevent_wake_virtual_only(state, kq);
     if (__atomic_load_n(&state->kevent_epoll_waiters, __ATOMIC_ACQUIRE) > 0) {
-        KernelProcess *process = (KernelProcess *)((char *)state - offsetof(KernelProcess, darwin));
         const GuestFdEventOps *events = process->host ? process->host->events : NULL;
         GuestFdTable *files = process->files ? process->files->table : NULL;
         if (events && events->wake) events->wake(files, kq);
     }
+}
+
+// For the callers that hold only the state: it is always a process's own `darwin`.
+static void darwin_kevent_wake_all(DarwinAbiState *state, int kq) {
+    darwin_kevent_wake_process((KernelProcess *)((char *)state - offsetof(KernelProcess, darwin)), kq);
 }
 
 static void darwin_kevent_wake_machport(DarwinAbiState *state, const DarwinPort *port) {
@@ -5003,6 +5010,7 @@ static int darwin_mach_wait_channel(KernelTask *task, const DarwinHost *darwin, 
 static int darwin_mach_receive_wait(KernelTask *task, const DarwinHost *darwin,
                                     uint32_t name, uint64_t address,
                                     uint32_t capacity, uint32_t options, uint32_t timeout) {
+    assert(darwin); // the host's table: kernel_darwin_syscall's caller always passes one
     DarwinAbiState *state = &task->process->darwin;
     DarwinPort *port = darwin_port(state, name);
     if (!port || (port->kind != DARWIN_PORT_RECEIVE && port->kind != DARWIN_PORT_SET)) return MACH_RECEIVE_INVALID_NAME;
@@ -7258,6 +7266,7 @@ static uint32_t darwin_xpc_bundle_try_launch(KernelTask *task, const DarwinHost 
 static int darwin_bootstrap_rpc(KernelTask *task, const DarwinHost *darwin,
                                uint64_t send_address, uint64_t receive_address,
                                DarwinPort *reply, uint32_t sent, uint32_t capacity, uint32_t options) {
+    assert(darwin); // the host's table: kernel_darwin_syscall's caller always passes one
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
     unsigned char message[DARWIN_BOOTSTRAP_MESSAGE_MAX];
@@ -14365,7 +14374,7 @@ void kernel_darwin_kevent_proc_ready(KernelProcess *process) {
     for (size_t s = 0; s < state->kevent_high; ++s) {
         if (state->kevents[s].active && state->kevents[s].filter == DARWIN_EVFILT_PROC &&
             kernel_ptable_watch_ready(kernel_cred_table(process), state->kevents[s].process_watch))
-            darwin_kevent_wake_all(state, state->kevents[s].kq);
+            darwin_kevent_wake_process(process, state->kevents[s].kq);
     }
 }
 
@@ -14405,7 +14414,7 @@ static void darwin_kevent_detach(KernelTask *task, int fd, const uint64_t *guard
             }
         }
         kevent_shrink_high(state);
-        if (cleared) darwin_kevent_wake_all(state, fd);
+        if (cleared) darwin_kevent_wake_process(process, fd);
     }
     kernel_darwin_abi_unlock(process);
 }
@@ -14613,7 +14622,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                         else {
                             state->kevents[slot].process_watch = (unsigned)watch;
                             ev.flags = (ev.flags & ~EV_RECEIPT) | EV_CLEAR;
-                            darwin_kevent_wake_all(state, kq);
+                            darwin_kevent_wake_process(task->process, kq);
                         }
                     }
                     if (!err) {
@@ -14629,7 +14638,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                         state->kevents[slot].ext[1] = ev.ext[1];
                         if (ev.filter == EVFILT_USER) {
                             state->kevents[slot].triggered = (ev.fflags & NOTE_TRIGGER) ? 1 : 0;
-                            if (state->kevents[slot].triggered) darwin_kevent_wake_all(state, kq);
+                            if (state->kevents[slot].triggered) darwin_kevent_wake_process(task->process, kq);
                         }
                         if (ev.filter == EVFILT_TIMER) {
                             int64_t mult = (ev.fflags & NOTE_SECONDS) ? 1000000000LL :
@@ -14641,18 +14650,18 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                             state->kevents[slot].period_ns = ns;
                             state->kevents[slot].deadline_ns = (ev.fflags & NOTE_ABSOLUTE) ? ns :
                                 (ns > INT64_MAX - now ? INT64_MAX : now + ns);
-                            darwin_kevent_wake_all(state, kq);
+                            darwin_kevent_wake_process(task->process, kq);
                         }
                     }
                 } else if (slot < kevent_cap) {
                     if (ev.flags & EV_ENABLE) {
                         state->kevents[slot].flags &= (uint16_t)~EV_DISABLE;
-                        darwin_kevent_wake_all(state, kq);
+                        darwin_kevent_wake_process(task->process, kq);
                     }
                     if (ev.flags & EV_DISABLE) state->kevents[slot].flags |= EV_DISABLE;
                     if (ev.filter == EVFILT_USER && (ev.fflags & NOTE_TRIGGER)) {
                         state->kevents[slot].triggered = 1;
-                        darwin_kevent_wake_all(state, kq);
+                        darwin_kevent_wake_process(task->process, kq);
                     }
                 }
             }
@@ -16246,7 +16255,8 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         break;
     case 42: { // pipe returns its read and write descriptors in x0 and x1
         Instance *instance = task->process->instance;
-        if (!instance || !instance->fifos || !instance->objects) break;
+        // Without x1 (second_result NULL, as the unit tests call) the write end would be lost.
+        if (!instance || !instance->fifos || !instance->objects || !second_result) break;
         int fds[2];
         const KernelCredentials *cred = kernel_task_cred(task);
         result.value = kernel_shared_pipe_create(instance, (task->process->files ? task->process->files->table : NULL), 0, cred->fsuid, cred->fsgid, fds);

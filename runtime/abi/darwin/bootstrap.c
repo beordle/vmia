@@ -288,7 +288,7 @@ size_t darwin_bootstrap_service_info_reply(void *message, uint32_t local, uint32
     // 1. "identifier": string
     put_key(&out, "identifier", XPC_STRING);
     put_u32(&out, (uint32_t)(id_len + 1));
-    memcpy(out, identifier, id_len);
+    if (id_len) memcpy(out, identifier, id_len); // identifier may be NULL (id_len 0)
     out[id_len] = '\0';
     out += (id_len + 1 + 3u) & ~3u;
     // 2. "xpcservice-dict": { "ServiceType": "Application" }

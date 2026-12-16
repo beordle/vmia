@@ -70,6 +70,10 @@ static void buf_free(DynBuf *b) {
 
 static void buf_append(DynBuf *b, const void *src, size_t n) {
     if (b->failed || !n) return;
+    if (n > 256 * 1024) { // larger than any buffer may grow; also keeps len + n + 1 from wrapping
+        b->failed = 1;
+        return;
+    }
     if (b->len + n + 1 > b->cap) {
         size_t ncap = b->cap ? b->cap * 2 : 256;
         while (ncap < b->len + n + 1) ncap *= 2;
@@ -277,7 +281,7 @@ static int bplist_emit_xml(const BplistView *bp, uint64_t idx, DynBuf *out, int 
         int ok = bplist_read_string_bytes(bp, idx, &raw);
         if (ok) {
             buf_append_str(out, "<string>");
-            buf_append_xml_escaped(out, raw.data ? raw.data : "", raw.len);
+            buf_append_xml_escaped(out, raw.data ? raw.data : "", raw.data ? raw.len : 0);
             buf_append_str(out, "</string>");
         }
         buf_free(&raw);
@@ -310,7 +314,7 @@ static int bplist_emit_xml(const BplistView *bp, uint64_t idx, DynBuf *out, int 
                 return 0;
             }
             buf_append_str(out, "<key>");
-            buf_append_xml_escaped(out, kb.data ? kb.data : "", kb.len);
+            buf_append_xml_escaped(out, kb.data ? kb.data : "", kb.data ? kb.len : 0);
             buf_append_str(out, "</key>");
             buf_free(&kb);
             if (!bplist_emit_xml(bp, vidx, out, depth + 1)) return 0;
@@ -550,8 +554,9 @@ static void domain_parse_xml_entries(CfDomain *d, const char *xml, size_t len) {
             } else {
                 const char *gt = memchr(xml + pos, '>', len - pos);
                 if (!gt) { pos = len; break; }
-                int self_close = (gt > xml + pos && *(gt - 1) == '/');
-                pos = (size_t)(gt - xml) + 1;
+                size_t at = (size_t)(gt - xml); // memchr found it at or after pos
+                int self_close = (at > pos && xml[at - 1] == '/');
+                pos = at + 1;
                 if (!self_close) ++depth;
                 else if (depth == 0) break;
             }

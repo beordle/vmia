@@ -7,6 +7,7 @@
 #include "core/net/socket.h"
 #include "core/task/task.h"
 
+#include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -201,6 +202,7 @@ static size_t resolve_dns_with_id(KernelProcess *process, uint16_t id, const cha
 
     uint8_t servers[3][4];
     size_t scount = read_nameservers(process, servers, 3);
+    assert(scount <= 3); // read_nameservers fills at most max_servers
     uint8_t qbuf[512], rbuf[1024];
     size_t qlen = build_dns_query(id, clean, qtype, qbuf, sizeof(qbuf));
     if (!qlen) return 0;
