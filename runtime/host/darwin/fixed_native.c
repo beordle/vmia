@@ -3439,7 +3439,10 @@ static ShadowCacheBanks darwin_cache_banks(void *area, void (*lock)(void), void 
 static void darwin_shared_cache_keep(void) {
     if (shared_cache_write_fd < 0 || !shared_banks.base || !shared_engine_banks.area) return;
     const ShadowShareArea *area = shared_engine_banks.area;
-    if ((long)area->entry_count < shared_cache_loaded + SHADOW_CACHE_GROWTH + shared_cache_loaded / 16) return;
+    if (area->format != SHADOW_SHARE_FORMAT || area->base != shared_banks.base ||
+        area->bank_count != shared_banks.count ||
+        (long)area->entry_count < shared_cache_loaded + SHADOW_CACHE_GROWTH + shared_cache_loaded / 16)
+        return;
     // Serialize writes across forked workers using per-process POSIX record locks (fcntl F_SETLKW):
     // flock(2) is per open file description, which is shared across fork() and does not serialize workers.
     struct flock wlock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0};
@@ -3447,15 +3450,29 @@ static void darwin_shared_cache_keep(void) {
         if (errno != EINTR) return;
     }
     struct flock wunlock = {.l_type = F_UNLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 0};
-    if (shared_banks.mode == DARWIN_SHADOW_SHARE_JIT) {
-        struct stat st;
-        uint64_t code_bytes = 0;
-        for (uint32_t i = 0; i < area->bank_count; ++i)
-            if (area->banks[i].code > SHADOW_SHARED_HEADER_BYTES)
-                code_bytes += area->banks[i].code - SHADOW_SHARED_HEADER_BYTES;
-        if (fstat(shared_cache_write_fd, &st) == 0 && (uint64_t)st.st_size >= code_bytes + sizeof(ShadowCacheHeader)) {
-            (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
-            return;
+    uint64_t code_bytes = 0;
+    for (uint32_t i = 0; i < area->bank_count && i < SHADOW_SHARED_MAX_BANKS; ++i)
+        if (area->banks[i].code > SHADOW_SHARED_HEADER_BYTES)
+            code_bytes += area->banks[i].code - SHADOW_SHARED_HEADER_BYTES;
+    const uint64_t cache_limit = UINT64_C(256) << 20;
+    if (!code_bytes || code_bytes > cache_limit) {
+        (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
+        return;
+    }
+    // Skip redundant rewrites when another exiting worker already persisted equal or newer code.
+    struct stat st;
+    if (fstat(shared_cache_write_fd, &st) == 0 && (uint64_t)st.st_size >= sizeof(ShadowCacheHeader)) {
+        ShadowCacheHeader prev;
+        if (pread(shared_cache_write_fd, &prev, sizeof(prev), 0) == (ssize_t)sizeof(prev) &&
+            prev.magic == SHADOW_CACHE_MAGIC && prev.total_bytes == (uint64_t)st.st_size) {
+            uint64_t prev_code = 0;
+            for (uint32_t i = 0; i < prev.bank_count && i < SHADOW_SHARED_MAX_BANKS; ++i)
+                prev_code += prev.code_bytes[i];
+            if (code_bytes < prev_code + (UINT64_C(4) << 20) &&
+                !(shared_banks.mode == DARWIN_SHADOW_SHARE_JIT && code_bytes > prev_code)) {
+                (void)fcntl(shared_cache_write_fd, F_SETLK, &wunlock);
+                return;
+            }
         }
     }
     if (ftruncate(shared_cache_write_fd, 0) != 0 || lseek(shared_cache_write_fd, 0, SEEK_SET) != 0) {
@@ -3464,7 +3481,7 @@ static void darwin_shared_cache_keep(void) {
     }
     ShadowCacheBanks cb = darwin_cache_banks(shared_engine_banks.area, shared_lock, shared_unlock);
     ShadowCacheSaved saved =
-        shadow_cache_save(&cb, shared_cache_loaded, UINT64_C(256) << 20, darwin_cache_write, &shared_cache_write_fd);
+        shadow_cache_save(&cb, shared_cache_loaded, cache_limit, darwin_cache_write, &shared_cache_write_fd);
     if (saved == SHADOW_CACHE_SAVED) {
         shared_cache_loaded = (long)area->entry_count;
     } else if (saved != SHADOW_CACHE_UNCHANGED) {
