@@ -1476,7 +1476,7 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             let needs_patch = has_dup_loc || members.iter().any(|m| {
                 matches!(
                     m.binding,
-                    Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize))
+                    Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize | naga::BuiltIn::PointCoord))
                         | Some(naga::Binding::Location { interpolation: Some(naga::Interpolation::Linear), .. })
                 )
             });
@@ -1496,6 +1496,13 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                         m.binding = Some(naga::Binding::Location {
                             location: 14,
                             interpolation: Some(naga::Interpolation::Flat),
+                            sampling: None,
+                            second_blend_source: false,
+                        });
+                    } else if matches!(m.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointCoord))) {
+                        m.binding = Some(naga::Binding::Location {
+                            location: 15,
+                            interpolation: Some(naga::Interpolation::Perspective),
                             sampling: None,
                             second_blend_source: false,
                         });
@@ -1532,6 +1539,14 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         }
         let mut used_arg_locs: Vec<u32> = Vec::new();
         for arg in ep.function.arguments.iter_mut() {
+            if matches!(arg.binding, Some(naga::Binding::BuiltIn(naga::BuiltIn::PointCoord))) {
+                arg.binding = Some(naga::Binding::Location {
+                    location: 15,
+                    interpolation: Some(naga::Interpolation::Perspective),
+                    sampling: None,
+                    second_blend_source: false,
+                });
+            }
             if let Some(naga::Binding::Location { ref mut location, ref mut interpolation, .. }) = arg.binding {
                 if *interpolation == Some(naga::Interpolation::Linear) {
                     *interpolation = Some(naga::Interpolation::Perspective);
@@ -1592,6 +1607,85 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
                 keep
             });
         }
+    }
+    // Deduplicate Statement::Emit ranges so Naga's validator never fails with
+    // ExpressionAlreadyInScope when SPIR-V CFG merges or our IR passes leave an
+    // expression handle already in scope or emitted twice along a control-flow path.
+    fn dedup_emits_block(block: &mut naga::Block, seen: &mut Vec<naga::Handle<naga::Expression>>) {
+        let old = std::mem::take(block);
+        for (stmt, span) in old.span_into_iter() {
+            match stmt {
+                naga::Statement::Emit(range) => {
+                    let mut cur_start: Option<naga::Handle<naga::Expression>> = None;
+                    let mut cur_end: Option<naga::Handle<naga::Expression>> = None;
+                    for h in range {
+                        if seen.contains(&h) {
+                            if let (Some(s), Some(e)) = (cur_start.take(), cur_end.take()) {
+                                block.push(naga::Statement::Emit(naga::Range::new_from_bounds(s, e)), span);
+                            }
+                        } else {
+                            seen.push(h);
+                            if cur_start.is_none() {
+                                cur_start = Some(h);
+                            }
+                            cur_end = Some(h);
+                        }
+                    }
+                    if let (Some(s), Some(e)) = (cur_start, cur_end) {
+                        block.push(naga::Statement::Emit(naga::Range::new_from_bounds(s, e)), span);
+                    }
+                }
+                naga::Statement::Block(mut b) => {
+                    dedup_emits_block(&mut b, seen);
+                    block.push(naga::Statement::Block(b), span);
+                }
+                naga::Statement::If { condition, mut accept, mut reject } => {
+                    let mut s_acc = seen.clone();
+                    let mut s_rej = seen.clone();
+                    dedup_emits_block(&mut accept, &mut s_acc);
+                    dedup_emits_block(&mut reject, &mut s_rej);
+                    block.push(naga::Statement::If { condition, accept, reject }, span);
+                }
+                naga::Statement::Switch { selector, mut cases } => {
+                    for c in &mut cases {
+                        let mut s_case = seen.clone();
+                        dedup_emits_block(&mut c.body, &mut s_case);
+                    }
+                    block.push(naga::Statement::Switch { selector, cases }, span);
+                }
+                naga::Statement::Loop { mut body, mut continuing, break_if } => {
+                    let mut s_loop = seen.clone();
+                    dedup_emits_block(&mut body, &mut s_loop);
+                    dedup_emits_block(&mut continuing, &mut s_loop);
+                    block.push(naga::Statement::Loop { body, continuing, break_if }, span);
+                }
+                other => block.push(other, span),
+            }
+        }
+    }
+    let dedup_fn = |func: &mut naga::Function| {
+        let mut seen: Vec<naga::Handle<naga::Expression>> = Vec::new();
+        for (eh, expr) in func.expressions.iter() {
+            if matches!(
+                expr,
+                naga::Expression::Literal(_)
+                    | naga::Expression::Constant(_)
+                    | naga::Expression::Override(_)
+                    | naga::Expression::ZeroValue(_)
+                    | naga::Expression::FunctionArgument(_)
+                    | naga::Expression::GlobalVariable(_)
+                    | naga::Expression::LocalVariable(_)
+            ) {
+                seen.push(eh);
+            }
+        }
+        dedup_emits_block(&mut func.body, &mut seen);
+    };
+    for (_, func) in module.functions.iter_mut() {
+        dedup_fn(func);
+    }
+    for ep in module.entry_points.iter_mut() {
+        dedup_fn(&mut ep.function);
     }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     let info = match validator.validate(&module) {
