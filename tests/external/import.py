@@ -122,14 +122,78 @@ def selected(fields, path):
     return matches(fields['include']) and not matches(fields['exclude'])
 
 
+def _gitignore_rules(gitignore_path):
+    """Parses one .gitignore file into (negated, dir_only, anchored, regex) tuples."""
+    rules = []
+    for raw in gitignore_path.read_text(errors='replace').splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        negated = line.startswith('!')
+        if negated:
+            line = line[1:]
+        dir_only = line.endswith('/')
+        if dir_only:
+            line = line[:-1]
+        if not line:
+            continue
+        anchored = '/' in line
+        if line.startswith('/'):
+            line = line[1:]
+        rules.append((negated, dir_only, anchored, pattern_regex(line)))
+    return rules
+
+
+def _is_gitignored(rel_path, is_dir, rule_stack):
+    ignored = False
+    for base, rules in rule_stack:
+        if base:
+            if not rel_path.startswith(base + '/'):
+                continue
+            sub = rel_path[len(base) + 1:]
+        else:
+            sub = rel_path
+        name = sub.rsplit('/', 1)[-1]
+        for negated, dir_only, anchored, regex in rules:
+            if dir_only and not is_dir:
+                continue
+            target = sub if anchored else name
+            if regex.match(target):
+                ignored = not negated
+    return ignored
+
+
+def _walk_respecting_gitignore(directory):
+    """Lists files/symlinks under `directory`, skipping paths ignored by .gitignore files inside it."""
+    results = []
+
+    def walk(current, rel_dir, rule_stack):
+        gitignore = current / '.gitignore'
+        if gitignore.is_file():
+            rule_stack = rule_stack + [(rel_dir, _gitignore_rules(gitignore))]
+        for entry in sorted(current.iterdir()):
+            rel = f'{rel_dir}/{entry.name}' if rel_dir else entry.name
+            is_dir = entry.is_dir() and not entry.is_symlink()
+            if _is_gitignored(rel, is_dir, rule_stack):
+                continue
+            if is_dir:
+                walk(entry, rel, rule_stack)
+            elif entry.is_file() or entry.is_symlink():
+                results.append(entry)
+
+    walk(directory, '', [])
+    return results
+
+
 def vendored_files(directory):
     """The files of a vendored tree: in a git checkout, those git does not ignore, so the build
     products an upstream build system writes into its own tree and ignores itself (LTP's configure
-    generates include/lapi/syscalls.h there) are not part of it. Elsewhere, every file."""
+    generates include/lapi/syscalls.h there) are not part of it. Elsewhere, walk the tree while
+    honoring the tree's own .gitignore files."""
     listing = subprocess.run(['git', '-C', str(directory), 'ls-files', '-z', '--cached', '--others',
                               '--exclude-standard', '--full-name', '.'], capture_output=True)
     if listing.returncode:
-        return [p for p in directory.rglob('*') if p.is_file() or p.is_symlink()]
+        return _walk_respecting_gitignore(directory)
     top = subprocess.run(['git', '-C', str(directory), 'rev-parse', '--show-toplevel'], check=True,
                          capture_output=True, text=True).stdout.strip()
     paths = (Path(top) / name for name in filter(None, listing.stdout.decode().split('\0')))
