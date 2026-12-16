@@ -81,9 +81,12 @@ const mockDevice = {
     writeBuffer() {},
     onSubmittedWorkDone() { return Promise.resolve(); },
   },
+  createSampler(desc) {
+    return {desc};
+  },
   createTexture(desc) {
     const tex = {desc, createView() { return {tex}; }, destroy() { log.push({op: 'destroyTexture'}); }};
-    log.push({op: 'createTexture', size: desc.size, format: desc.format});
+    log.push({op: 'createTexture', size: desc.size, format: desc.format, sampleCount: desc.sampleCount || 1});
     return tex;
   },
   createShaderModule(desc) {
@@ -105,6 +108,7 @@ const mockDevice = {
       frontFace: desc.primitive.frontFace,
       targetCount: desc.fragment.targets.length,
       colorFormat: desc.fragment.targets[0].format,
+      sampleCount: desc.multisample?.count || 1,
       blend0: desc.fragment.targets[0].blend || null,
       writeMask0: desc.fragment.targets[0].writeMask,
       depthStencil: desc.depthStencil || null,
@@ -119,6 +123,7 @@ const mockDevice = {
           op: 'beginRenderPass',
           loadOp: desc.colorAttachments[0].loadOp,
           colorCount: desc.colorAttachments.length,
+          hasResolve: Boolean(desc.colorAttachments[0].resolveTarget),
           stencilLoadOp: desc.depthStencilAttachment?.stencilLoadOp || null,
           stencilClearValue: desc.depthStencilAttachment?.stencilClearValue ?? null,
         });
@@ -134,6 +139,7 @@ const mockDevice = {
         };
       },
       copyBufferToBuffer() { log.push({op: 'copyBufferToBuffer'}); },
+      copyTextureToTexture() { log.push({op: 'copyTextureToTexture'}); },
       finish() { return {cmdBuf: true}; },
     };
   },
@@ -234,4 +240,56 @@ assert.equal(log.filter(e => e.op === 'submit').length, 1, 'Expected single batc
 assert.equal(log.filter(e => e.op === 'copyBufferToBuffer').length, 1);
 assert.equal(log.filter(e => e.op === 'createBindGroup').length, 1, 'Expected BindGroup cache hit across 3 draws');
 
-console.log('vk: naga spv-in + WebGPUVk graphics (Blend/Cull/Stencil + MRT + Viewport/Scissor + CommandEncoder batching + BindGroup cache) ok');
+// 4. Exercise SPIR-V UNIFORM_TEXEL_BUFFER (GLSL samplerBuffer / texelFetch) -> storage buffer lowering
+const spvTexelBufFS = new Uint8Array(new Uint32Array([
+  0x07230203, 0x00010000, 0x00000000, 20, 0,
+  (2 << 16) | 17, 1,                                 // OpCapability Shader
+  (2 << 16) | 17, 41,                                // OpCapability SampledBuffer
+  (3 << 16) | 14, 0, 1,                              // OpMemoryModel Logical GLSL450
+  (6 << 16) | 15, 4, 4, 0x6e69616d, 0, 9,            // OpEntryPoint Fragment %4 "main" %9
+  (3 << 16) | 16, 4, 7,                              // OpExecutionMode %4 OriginUpperLeft
+  (4 << 16) | 71, 9, 30, 0,                          // OpDecorate %9 Location 0
+  (4 << 16) | 71, 13, 34, 0,                         // OpDecorate %13 DescriptorSet 0
+  (4 << 16) | 71, 13, 33, 0,                         // OpDecorate %13 Binding 0
+  (2 << 16) | 19, 1,                                 // %1 = OpTypeVoid
+  (3 << 16) | 33, 2, 1,                              // %2 = OpTypeFunction %1
+  (3 << 16) | 22, 5, 32,                             // %5 = OpTypeFloat 32
+  (4 << 16) | 23, 6, 5, 4,                           // %6 = OpTypeVector %5 4
+  (4 << 16) | 32, 8, 3, 6,                           // %8 = OpTypePointer Output %6
+  (4 << 16) | 59, 8, 9, 3,                           // %9 = OpVariable %8 Output
+  (4 << 16) | 21, 10, 32, 1,                         // %10 = OpTypeInt 32 1 (i32)
+  (9 << 16) | 25, 11, 5, 5, 0, 0, 0, 1, 0,           // %11 = OpTypeImage %5 Buffer(5) 0 0 0 1 Unknown
+  (4 << 16) | 32, 12, 0, 11,                         // %12 = OpTypePointer UniformConstant %11
+  (4 << 16) | 59, 12, 13, 0,                         // %13 = OpVariable %12 UniformConstant
+  (4 << 16) | 43, 10, 14, 3,                         // %14 = OpConstant %10 3
+  (5 << 16) | 54, 1, 4, 0, 2,                        // %4 = OpFunction %1 None %2
+  (2 << 16) | 248, 3,                                // %3 = OpLabel
+  (4 << 16) | 61, 11, 15, 13,                        // %15 = OpLoad %11 %13
+  (5 << 16) | 95, 6, 16, 15, 14,                     // %16 = OpImageFetch %6 %15 %14
+  (3 << 16) | 62, 9, 16,                             // OpStore %9 %16
+  (1 << 16) | 253,                                   // OpReturn
+  (1 << 16) | 56,                                    // OpFunctionEnd
+]).buffer);
+const tboRes = vk.compileSpirvNaga(spvTexelBufFS);
+assert.equal(tboRes.ok, true, `TBO SPIR-V lowering failed: ${tboRes.error}`);
+assert.match(tboRes.wgsl, /var<storage(?:,\s*read)?>/, 'Expected TBO lowered to read-only storage buffer');
+assert.equal(tboRes.bindings[0].kind, 'storage');
+
+// 5. Exercise MSAA 4x image + pipeline + resolveImage + blitImage (fast 1:1 copy + scaled/Y-flip blit)
+log.length = 0;
+assert.equal(vk.createImage(60, 128, 128, 37, 4 << 28), 0); // MSAA 4x RGBA8
+assert.equal(vk.createImage(61, 128, 128, 37, 0), 0);       // Resolved 1x RGBA8
+assert.equal(vk.createImage(62, 64, 64, 37, 0), 0);         // Downscaled blit target
+assert.equal(log.find(e => e.op === 'createTexture').sampleCount, 4);
+assert.equal(vk.createGraphicsPipeline(22, {vsShaderId: 10, fsShaderId: 11, colorFormat: 37, topology: 3, sampleCount: 4}), 0);
+assert.equal(log.find(e => e.op === 'createRenderPipeline').sampleCount, 4);
+assert.equal(vk.resolveImage(60, 61, 128, 128), 0);
+assert.equal(vk.blitImage(61, 61, 0, 0, 128, 128, 0, 0, 128, 128, 0), 0); // 1:1 fast copyTextureToTexture
+assert.equal(vk.blitImage(61, 62, 0, 0, 128, 128, 0, 64, 64, 0, 1), 0);   // Y-flipped downscale blit
+vk.flushFrame();
+assert.ok(log.some(e => e.op === 'beginRenderPass' && e.hasResolve), 'Expected hardware MSAA resolve pass');
+assert.equal(log.filter(e => e.op === 'copyTextureToTexture').length, 1);
+assert.equal(log.filter(e => e.op === 'draw' && e.vc === 3).length, 1, 'Expected fullscreen-triangle blit draw');
+assert.equal(log.filter(e => e.op === 'submit').length, 1, 'Expected resolve + 2 blits batched in 1 submit');
+
+console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + Viewport/Scissor + CommandEncoder batching + BindGroup cache) ok');

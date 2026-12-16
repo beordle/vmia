@@ -450,6 +450,21 @@ typedef struct {
 } VkImageSubresourceLayers;
 
 typedef struct {
+    VkImageSubresourceLayers srcSubresource;
+    VkOffset3D srcOffsets[2];
+    VkImageSubresourceLayers dstSubresource;
+    VkOffset3D dstOffsets[2];
+} VkImageBlit;
+
+typedef struct {
+    VkImageSubresourceLayers srcSubresource;
+    VkOffset3D srcOffset;
+    VkImageSubresourceLayers dstSubresource;
+    VkOffset3D dstOffset;
+    VkExtent3D extent;
+} VkImageResolve;
+
+typedef struct {
     VkDeviceSize bufferOffset;
     uint32_t bufferRowLength;
     uint32_t bufferImageHeight;
@@ -906,6 +921,8 @@ struct HostVkNative {
     void (VKAPI_CALL *pCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
     void (VKAPI_CALL *pCmdDrawIndexed)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
     void (VKAPI_CALL *pCmdCopyBufferToImage)(VkCommandBuffer, VkBuffer, VkImage, uint32_t, uint32_t, const VkBufferImageCopy *);
+    void (VKAPI_CALL *pCmdBlitImage)(VkCommandBuffer, VkImage, uint32_t, VkImage, uint32_t, uint32_t, const VkImageBlit *, uint32_t);
+    void (VKAPI_CALL *pCmdResolveImage)(VkCommandBuffer, VkImage, uint32_t, VkImage, uint32_t, uint32_t, const VkImageResolve *);
     void (VKAPI_CALL *pCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const void *, uint32_t, const void *, uint32_t, const VkImageMemoryBarrier *);
 };
 
@@ -1404,7 +1421,8 @@ static int native_create_image(void *ctx, uint32_t img_id, uint32_t width, uint3
     if (!slot) return -LINUX_ENOMEM;
     uint32_t fmt = vk_format ? vk_format : 37u;
     int depth = is_depth_format(fmt);
-    VkFlags full_usage = usage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+    uint32_t samples = ((usage >> 28) & 0xFu) > 1u ? 4u : 1u;
+    VkFlags full_usage = (usage & 0x0FFFFFFFu) | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                          (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -1413,7 +1431,7 @@ static int native_create_image(void *ctx, uint32_t img_id, uint32_t width, uint3
         .extent = { width ? width : 1u, height ? height : 1u, 1u },
         .mipLevels = 1,
         .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .samples = samples,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = full_usage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -1688,7 +1706,7 @@ static int native_create_graphics_pipeline(void *ctx, const VkWireGraphicsPipeli
     };
     VkPipelineMultisampleStateCreateInfo ms = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+        .rasterizationSamples = (desc->flags & 8u) ? 4u : VK_SAMPLE_COUNT_1_BIT,
     };
     VkPipelineDepthStencilStateCreateInfo ds = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
@@ -2060,6 +2078,39 @@ static int native_export_image(void *ctx, uint32_t img_id, uint32_t gpu_res_id) 
     return 0;
 }
 
+static int native_blit_image(void *ctx, uint32_t src_id, uint32_t dst_id,
+                             int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                             int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1, uint32_t filter) {
+    HostVkNative *n = ctx;
+    NativeImage *s = find_image(n, src_id), *d = find_image(n, dst_id);
+    if (!s || !d || !n->pCmdBlitImage) return -LINUX_EINVAL;
+    if (gfx_ensure_cmd(n) != 0) return -LINUX_EIO;
+    gfx_end_rp_if_active(n);
+    VkImageBlit reg = {
+        .srcSubresource = { .aspectMask = s->is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .layerCount = 1 },
+        .srcOffsets = { {sx0, sy0, 0}, {sx1, sy1, 1} },
+        .dstSubresource = { .aspectMask = d->is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .layerCount = 1 },
+        .dstOffsets = { {dx0, dy0, 0}, {dx1, dy1, 1} },
+    };
+    n->pCmdBlitImage(n->gfx_cmd_buf, s->img, s->layout, d->img, d->layout, 1, &reg, filter);
+    return 0;
+}
+
+static int native_resolve_image(void *ctx, uint32_t src_id, uint32_t dst_id, uint32_t width, uint32_t height) {
+    HostVkNative *n = ctx;
+    NativeImage *s = find_image(n, src_id), *d = find_image(n, dst_id);
+    if (!s || !d || !n->pCmdResolveImage) return -LINUX_EINVAL;
+    if (gfx_ensure_cmd(n) != 0) return -LINUX_EIO;
+    gfx_end_rp_if_active(n);
+    VkImageResolve reg = {
+        .srcSubresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .layerCount = 1 },
+        .dstSubresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .layerCount = 1 },
+        .extent = { width ? width : d->width, height ? height : d->height, 1u },
+    };
+    n->pCmdResolveImage(n->gfx_cmd_buf, s->img, s->layout, d->img, d->layout, 1, &reg);
+    return 0;
+}
+
 static int32_t native_wait_idle(void *ctx) {
     HostVkNative *n = ctx;
     if (gfx_flush(n) != 0) return -4;
@@ -2269,6 +2320,8 @@ HostVkNative *host_vk_native_new(const HostGpu *fallback) {
         n->pCmdDraw = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdDraw");
         n->pCmdDrawIndexed = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdDrawIndexed");
         n->pCmdCopyBufferToImage = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdCopyBufferToImage");
+        n->pCmdBlitImage = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdBlitImage");
+        n->pCmdResolveImage = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdResolveImage");
         n->pCmdPipelineBarrier = (void *)n->pGetDeviceProcAddr(n->device, "vkCmdPipelineBarrier");
         if (!n->pCreateImage || !n->pCreateImageView || !n->pCreateRenderPass || !n->pCreateFramebuffer ||
             !n->pCreateGraphicsPipelines || !n->pCmdBeginRenderPass || !n->pCmdEndRenderPass ||
@@ -2393,6 +2446,8 @@ HostVkNative *host_vk_native_new(const HostGpu *fallback) {
         .set_viewport = n->has_graphics ? native_set_viewport : NULL,
         .set_scissor = n->has_graphics ? native_set_scissor : NULL,
         .set_stencil_ref = n->has_graphics ? native_set_stencil_ref : NULL,
+        .blit_image = n->has_graphics ? native_blit_image : NULL,
+        .resolve_image = n->has_graphics ? native_resolve_image : NULL,
     };
     n->decoder = host_vk_new(&api, fallback);
     if (!n->decoder) goto fail;

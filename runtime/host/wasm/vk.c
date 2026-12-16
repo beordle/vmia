@@ -39,6 +39,10 @@ VK_IMPORT(vk_export_image) int js_vk_export_image(uint32_t img_id, uint32_t res_
 VK_IMPORT(vk_set_viewport) void js_vk_set_viewport(float x, float y, float w, float h, float min_d, float max_d);
 VK_IMPORT(vk_set_scissor) void js_vk_set_scissor(int32_t x, int32_t y, uint32_t w, uint32_t h);
 VK_IMPORT(vk_set_stencil_ref) void js_vk_set_stencil_ref(uint32_t ref);
+VK_IMPORT(vk_blit_image) int js_vk_blit_image(uint32_t src_id, uint32_t dst_id,
+                                              int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                                              int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1, uint32_t filter);
+VK_IMPORT(vk_resolve_image) int js_vk_resolve_image(uint32_t src_id, uint32_t dst_id, uint32_t w, uint32_t h);
 
 static void w_get_device_info(void *ctx, VkWireDeviceInfo *out) {
     (void)ctx;
@@ -169,6 +173,16 @@ static void w_set_stencil_ref(void *ctx, uint32_t ref) {
     (void)ctx;
     js_vk_set_stencil_ref(ref);
 }
+static int w_blit_image(void *ctx, uint32_t src_id, uint32_t dst_id,
+                        int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                        int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1, uint32_t filter) {
+    (void)ctx;
+    return js_vk_blit_image(src_id, dst_id, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, filter);
+}
+static int w_resolve_image(void *ctx, uint32_t src_id, uint32_t dst_id, uint32_t w, uint32_t h) {
+    (void)ctx;
+    return js_vk_resolve_image(src_id, dst_id, w, h);
+}
 
 const HostVkApi *wasm_vk_api(void) {
     static const HostVkApi api = {
@@ -198,6 +212,8 @@ const HostVkApi *wasm_vk_api(void) {
         .set_viewport = w_set_viewport,
         .set_scissor = w_set_scissor,
         .set_stencil_ref = w_set_stencil_ref,
+        .blit_image = w_blit_image,
+        .resolve_image = w_resolve_image,
     };
     return &api;
 }
