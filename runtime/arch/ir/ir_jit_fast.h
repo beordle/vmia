@@ -26,8 +26,8 @@ enum {
     IR_JIT_TLB_SIZE = 1u << IR_JIT_TLB_BITS,       // 256 entries
     IR_JIT_CHAIN_BITS = 10,
     IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 1024 entries
-    IR_JIT_RAS_BITS = 4,
-    IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 16 entries
+    IR_JIT_RAS_BITS = 5,
+    IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 32 entries
 };
 
 // Contiguous non-CoW RW superpage extent fast lane (`stk_ext` for stack, `rw_ext` for heap/data):
@@ -243,6 +243,35 @@ static inline void ir_jit_commit_env_group(IrJitMemEnv *env, const uint32_t *mem
     }
 }
 
+static inline int ir_jit_same_shift_or_val(const IrBlock *b, IrValue v1, IrValue v2) {
+    if (v1 == v2) return 1;
+    if (v1 >= b->nops || v2 >= b->nops) return 0;
+    const IrOp *o1 = &b->ops[v1], *o2 = &b->ops[v2];
+    if (o1->op == IR_CONST && o2->op == IR_CONST && o1->ty == o2->ty && o1->imm == o2->imm) return 1;
+    if (o1->op == IR_SHL && o2->op == IR_SHL && o1->ty == o2->ty && (IrType)o1->ty == IR_I64 &&
+        o1->a == o2->a && o1->b < b->nops && o2->b < b->nops &&
+        b->ops[o1->b].op == IR_CONST && b->ops[o2->b].op == IR_CONST &&
+        b->ops[o1->b].imm == b->ops[o2->b].imm) {
+        return 1;
+    }
+    return 0;
+}
+
+static inline int ir_jit_same_root(const IrBlock *b, IrValue r1, IrValue r2) {
+    if (r1 == r2) return 1;
+    if (r1 >= b->nops || r2 >= b->nops) return 0;
+    const IrOp *o1 = &b->ops[r1], *o2 = &b->ops[r2];
+    if (o1->op != o2->op || o1->ty != o2->ty || (IrType)o1->ty != IR_I64) return 0;
+    if (o1->op == IR_ADD) {
+        return (ir_jit_same_shift_or_val(b, o1->a, o2->a) && ir_jit_same_shift_or_val(b, o1->b, o2->b)) ||
+               (ir_jit_same_shift_or_val(b, o1->a, o2->b) && ir_jit_same_shift_or_val(b, o1->b, o2->a));
+    }
+    if (o1->op == IR_SUB) {
+        return ir_jit_same_shift_or_val(b, o1->a, o2->a) && ir_jit_same_shift_or_val(b, o1->b, o2->b);
+    }
+    return 0;
+}
+
 static inline void ir_jit_analyze_mem_envelopes(const IrBlock *b, int with_fast,
                                                 int (*uses_val_helper)(const IrOp *op, int with_fast),
                                                 IrJitMemEnv *env) {
@@ -272,7 +301,7 @@ static inline void ir_jit_analyze_mem_envelopes(const IrBlock *b, int with_fast,
             uint8_t is_stk = (uint8_t)ir_jit_root_is_stack(b, op, root);
             env[i].is_stack = is_stk;
 
-            if (count > 0 && root == cur_root && count < MAX_GROUP_MEMBERS) {
+            if (count > 0 && ir_jit_same_root(b, root, cur_root) && count < MAX_GROUP_MEMBERS) {
                 int64_t nmin = disp < min_d ? disp : min_d;
                 int64_t nmax = (disp + bytes) > max_end ? (disp + bytes) : max_end;
                 if (nmax - nmin <= IR_JIT_ENV_MAX_SPAN) {
