@@ -64,6 +64,16 @@
 
 `call_indirect` 也算进染色（2.4）：经函数指针走到系统调用的函数，以及调用点，都要能 Unwind，否则在 musl 的 `f->write` 这类路径上让出、停下或 `fork` 会丢掉中间那一层的状态（修之前实例卡死）。染色在直接调用之外加两条：一个函数被染色，它的签名就算"可能停下"，以这个签名（按结构比较）做 `call_indirect` 的函数和调用点都被染色；模块导入了表、或者是动态库（`dylink.0`）时，表里可能是看不见的函数，于是所有 `call_indirect` 都算。`vmia.meta` 的位图只往里加，不再代替扫描：Unwind 对不对由运行时负责。JS（`wasm_stream_instrument.mjs`）和 C（`engine/wasm_jit/instrument.c`）逐字节一致，`tests/arch/wasm_jit_a1_interop.sh` 有一个经函数指针的用例。
 
+### 2.7 `vmia-mt.wasm` 上的线程：跑在第一次跑它的 worker 上
+
+共享内存的 guest（`--shared-memory`）在 `vmia-mt.wasm` 上，`CLONE_THREAD` 给每个线程一个 core 的 `KernelTask`（`vmia_native_wasm_spawn_thread_mt`），由 M:N 调度器分给各个 worker：worker 0 是 `vmia.mjs`，其余是 `mt_worker.mjs`，每个 worker 有自己的一份 guest 实例，共用 guest 的线性内存。进程的主线程固定在 worker 0。
+
+一个线程 Unwind 之后，它的帧在线性内存里（`asyncBase` 之后），但是否已经开始、停在哪次调用（`parkedCall`）、信号和 SA_RESTART 要重做的调用，这些记在**跑它的那个 worker 的 JavaScript** 里，别的 worker 看不到。所以线程第一次被调度时，`run_slice` 用 `kernel_sched_pin` 把它钉在这个 worker 上（`KernelSchedThread.pinned`，worker 号加一，0 表示哪里都行；原来只能钉在 worker 0 的 `pin_worker0` 是它的特例）。同一进程的不同线程仍然分在不同 worker 上并行。
+
+钉之前（2026-12-16 查清）：线程让出后被另一个 worker 拿走，那边没有它的记录，就当成新线程从入口重跑；`native_wasm_mt` 十次里挂四次，打出的日志里同一个线程开头出现两次。另外 `mt_worker.mjs` 让出后没有把状态置为 REWINDING（`vmia.mjs` 置了），第二片会从 Unwind 的状态进入；worker 0 遇到别的 worker 起的线程时直接当它退出，现在从 core 读它的上下文（`vmia_native_wasm_get_thread_ctx`）。
+
+代价：线程不能为了负载均衡换 worker；一个 worker 上钉了两个忙的线程时，它们分时，别的 worker 可能空着。要搬，得先把上面那些 JavaScript 状态挪进 core 的 `WasmThread`，见第 4 节。
+
 ## 3. 实测结果
 
 测试环境：macOS Apple Silicon，Node v24.3.0，`zig 0.15.2`。
@@ -80,5 +90,6 @@
 - **内嵌指针结构体**：借壳 64 位 `aarch64` ABI 时，带内嵌指针的 syscall（如 `iovec`/`msghdr`/`sigaction`/`execve` 参数数组）需由 guest libc 包装层做 32→64 位指针扩展；
 - **纯计算不让出**（2.6）：不做系统调用的循环会挡住同一实例的所有进程和页面；
 - **`argv`/`envp` 传递与 `vmia-musl` SDK**：当前原型 `_start()` 未接收 `argv`/`envp`，正式 `vmia-musl` 工具链将在后续提交中独立落地；
-- **多线程与跨端快照**：`vmia-mt.wasm` 下当前将原生 WASM 线程固定在 worker 0；`CLONE_THREAD`、基于 LLVM `dylink.0` 规范的 `dlopen` 动态库加载，以及原生宿主 WASM JIT 跨端快照保存/恢复将在后续迭代中补齐；
+- **线程不换 worker**（2.7）：`vmia-mt.wasm` 上一个线程钉在第一次跑它的 worker 上；要能搬，线程停下时的 JavaScript 状态（`parkedCall`、要重做的调用）得先归 core 的 `WasmThread`；
+- **跨端快照**：原生宿主 WASM JIT 的跨端快照保存/恢复将在后续迭代中补齐；
 - **未在浏览器和原生 Linux/Windows 宿主上运行**：本次仅在 macOS 上的 Node v24 中实测验证。
