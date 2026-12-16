@@ -9,10 +9,32 @@
 #include "core/task/task.h"
 #include "core/instance/record_mm.h"
 
+static KernelLocks *locks_of(const KernelTask *task);
+static _Thread_local int mm_read_guard_depth;
+
+void kernel_mm_read_guard_enable(int delta) { mm_read_guard_depth += delta; }
+
+static int mm_read_guard_enter(const GuestMemory *memory) {
+    if (mm_read_guard_depth <= 0) return 0;
+    KernelTask *task = kernel_current;
+    if (!task || !task->process || task->process->memory != memory) return 0;
+    if (task->locks_held & KERNEL_HELD_MEMORY) return 0;
+    if (task->block_depth) return 0;
+    kernel_rwlock_read_lock(&locks_of(task)->mm);
+    return 1;
+}
+
+static void mm_read_guard_leave(int token) {
+    if (!token) return;
+    KernelTask *task = kernel_current;
+    kernel_rwlock_read_unlock(&locks_of(task)->mm);
+}
+
 void kernel_locks_init(KernelLocks *locks) {
     kernel_rwlock_init(&locks->mm);
     kernel_rwlock_init(&locks->files);
     kernel_mutex_init(&locks->signals);
+    guest_memory_set_read_guard(mm_read_guard_enter, mm_read_guard_leave);
 }
 
 // The locks `cls` stands for, as KERNEL_HELD_* bits.

@@ -2358,29 +2358,21 @@ static uintptr_t enter_exec(FixedProcess *self, DarwinThread *state) {
 // deadlock with fixed_native_darwin_rendezvous) and never exit/fork/exec/deliver signals.
 // Keeping the thread pinned across these calls avoids two engine.lock acquisitions per syscall.
 static int darwin_syscall_can_stay_pinned(int64_t number) {
-    // Only syscalls that cannot acquire KSYS_LOCK_MM_READ/FD/abi_lock (which would AB-BA
-    // deadlock against a concurrent MM_WRITE -> exec_invalidate -> shadow_quiesce) may stay pinned.
+    // Only register-only syscalls that never touch guest memory (which acquires mm read lock)
+    // or KSYS_LOCK_FD/abi_lock may stay pinned; otherwise a concurrent MM_WRITE -> exec_invalidate
+    // -> shadow_quiesce would AB-BA deadlock. Everything else uses lock-free park_fast/unpark_fast.
     switch (number) {
     case -28: // mach_task_self
     case -59: case -60: case -61: // swtch_pri, swtch, thread_switch (sched_yield only)
-    case -89: // mach_timebase_info
     case 20:  // getpid
     case 24:  // getuid
     case 25:  // geteuid
     case 39:  // getppid
     case 43:  // getegid
     case 47:  // getgid
-    case 116: // gettimeofday
-    case 169: case 170: // csops, csops_audittoken
     case 178: case 179: case 180: // kdebug_trace*
-    case 199: // lseek
-    case 234: case 235: // getxattr, fgetxattr
-    case 302: case 303: case 304: // psynch_mutexdrop, psynch_cvbroad, psynch_cvsignal
-    case 308: case 309: case 312: // psynch_rw_unlock, psynch_rw_unlock2, psynch_cvclrprepost
     case 327: // issetugid
-    case 338: case 339: case 340: // stat64, fstat64, lstat64
     case 372: // thread_selfid
-    case 516: // ulock_wake
         return 1;
     default:
         return 0;

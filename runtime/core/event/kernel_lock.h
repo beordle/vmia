@@ -122,6 +122,10 @@ void kernel_lock_narrow(struct KernelTask *task, unsigned held);
 // kernel_block_begin and kernel_block_end.
 void kernel_lock_release(struct KernelTask *task);
 
+// Enables/disables the automatic MM read-lock guard inside guest_memory_* for the calling
+// thread while executing a Darwin syscall (where engine.lock is never held).
+void kernel_mm_read_guard_enable(int delta);
+
 // The locks a task holds, taken off it so that its record can go while they are still held: a
 // host lets go of a thread that ended under the locks a fork takes, its record last, and only then
 // of the locks (kernel_lock_drop). Not between kernel_block_begin and kernel_block_end.

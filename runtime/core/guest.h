@@ -270,6 +270,11 @@ static inline void *guest_memory_data(const GuestMemory *memory, uint64_t addres
 // GUEST_WRITE, that much is made the process's own to write (guest_memory_own): a caller may write
 // there through guest_memory_data too. (Where there is no memory left for that, less.)
 size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t size, unsigned required);
+// Optional read-lock guard registered by core/event/kernel_lock.c so guest_memory_* calls
+// made outside KSYS_LOCK_MM_READ/WRITE (e.g. Darwin Mach traps and BSD syscalls) serialize
+// against concurrent MM_WRITE mutations of memory->regions without linking kernel_lock into
+// minimal unit tests.
+void guest_memory_set_read_guard(int (*enter)(const GuestMemory *memory), void (*leave)(int token));
 // Ensures lazily-restored snapshot pages in [start, start + size) are present before accessing
 // guest memory from the host. Fast-path inline when no lazy restore is attached.
 int guest_memory_ready_slow(const GuestMemory *memory, uint64_t start, size_t size);

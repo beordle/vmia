@@ -12,6 +12,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int (*mm_guard_enter_fn)(const GuestMemory *memory);
+static void (*mm_guard_leave_fn)(int token);
+
+void guest_memory_set_read_guard(int (*enter)(const GuestMemory *memory), void (*leave)(int token)) {
+    mm_guard_enter_fn = enter;
+    mm_guard_leave_fn = leave;
+}
+
+static inline int mm_guard_enter(const GuestMemory *memory) {
+    return mm_guard_enter_fn ? mm_guard_enter_fn(memory) : 0;
+}
+
+static inline void mm_guard_leave(int token) {
+    if (token && mm_guard_leave_fn) mm_guard_leave_fn(token);
+}
+
 static uint64_t available(GuestRegion region, uint64_t address, unsigned required) {
     if ((region.permissions & required) != required || address < region.start.value) return 0;
     uint64_t displacement = address - region.start.value;
@@ -72,25 +88,35 @@ static uint64_t accessible(const GuestMemory *memory, uint64_t address, unsigned
 }
 
 int guest_memory_region_near(const GuestMemory *memory, uint64_t address, size_t *index) {
+    int token = mm_guard_enter(memory);
+    int found_ok = 0;
     if (*index < memory->region_count) {
         const GuestRegion *cached = guest_region_at(memory, *index);
-        if (address - cached->start.value < cached->size) return 1;
+        if (address - cached->start.value < cached->size) {
+            mm_guard_leave(token);
+            return 1;
+        }
     }
     if (region_indexed(memory)) {
         size_t rank;
         const GuestRegion *found = region_bound(memory, address, &rank, NULL);
-        if (!found || found->start.value > address) return 0;
-        *index = rank;
-        return 1;
+        if (found && found->start.value <= address) {
+            *index = rank;
+            found_ok = 1;
+        }
+        mm_guard_leave(token);
+        return found_ok;
     }
     for (size_t i = 0; i < memory->region_count; ++i) {
         const GuestRegion *r = guest_region_at(memory, i);
         if (address - r->start.value < r->size) {
             *index = i;
-            return 1;
+            found_ok = 1;
+            break;
         }
     }
-    return 0;
+    mm_guard_leave(token);
+    return found_ok;
 }
 
 int guest_memory_own(const GuestMemory *memory, uint64_t address, size_t size) {
@@ -100,13 +126,21 @@ int guest_memory_own(const GuestMemory *memory, uint64_t address, size_t size) {
 
 static size_t mapped_prefix(const GuestMemory *memory, GuestAddress start, size_t requested, unsigned required);
 
-size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
-                           unsigned required) {
+static size_t guest_memory_prefix_unlocked(const GuestMemory *memory, GuestAddress start, size_t requested,
+                                           unsigned required) {
     size_t mapped = mapped_prefix(memory, start, requested, required);
     if (memory->swap && memory->swap->ready && mapped)
         (void)memory->swap->ready(memory->swap_context, start.value, mapped);
     if (!(required & GUEST_WRITE) || !memory->paged || !mapped) return mapped;
     return (size_t)guest_paged_own(memory->paged, start.value, mapped);
+}
+
+size_t guest_memory_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
+                           unsigned required) {
+    int token = mm_guard_enter(memory);
+    size_t result = guest_memory_prefix_unlocked(memory, start, requested, required);
+    mm_guard_leave(token);
+    return result;
 }
 
 static size_t mapped_prefix(const GuestMemory *memory, GuestAddress start, size_t requested,
@@ -172,18 +206,25 @@ void *guest_memory_span(const GuestMemory *memory, uint64_t address, size_t size
 }
 
 int guest_copy_in(const GuestMemory *memory, uint64_t address, void *out, size_t size) {
-    if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_READ) != size) return -LINUX_EFAULT;
-    guest_memory_read(memory, address, out, size);
-    return 0;
+    int token = mm_guard_enter(memory);
+    int err = 0;
+    if (guest_memory_prefix_unlocked(memory, (GuestAddress){address}, size, GUEST_READ) != size) err = -LINUX_EFAULT;
+    else guest_memory_read(memory, address, out, size);
+    mm_guard_leave(token);
+    return err;
 }
 
 int guest_copy_out(const GuestMemory *memory, uint64_t address, const void *data, size_t size) {
-    if (guest_memory_prefix(memory, (GuestAddress){address}, size, GUEST_WRITE) != size) return -LINUX_EFAULT;
-    guest_memory_write(memory, address, data, size);
-    return 0;
+    int token = mm_guard_enter(memory);
+    int err = 0;
+    if (guest_memory_prefix_unlocked(memory, (GuestAddress){address}, size, GUEST_WRITE) != size) err = -LINUX_EFAULT;
+    else guest_memory_write(memory, address, data, size);
+    mm_guard_leave(token);
+    return err;
 }
 
 size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, const void *data, size_t size) {
+    int token = mm_guard_enter(memory);
     size_t copied = 0;
     while (copied < size) {
         GuestAddress dst = {start.value + copied};
@@ -197,11 +238,12 @@ size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, cons
         copied += written;
         if (written != count) break;
     }
+    mm_guard_leave(token);
     return copied;
 }
 
-int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity) {
-    size_t size = guest_memory_prefix(memory, (GuestAddress){address}, capacity, GUEST_READ);
+static int guest_copy_string_unlocked(const GuestMemory *memory, uint64_t address, char *out, size_t capacity) {
+    size_t size = guest_memory_prefix_unlocked(memory, (GuestAddress){address}, capacity, GUEST_READ);
     for (size_t done = 0; done < size;) { // piece by piece, up to the NUL
         size_t piece = guest_memory_piece(memory, address + done, size - done);
         (void)guest_memory_ready(memory, address + done, piece);
@@ -214,30 +256,49 @@ int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, si
     return size == capacity ? -LINUX_ENAMETOOLONG : -LINUX_EFAULT;
 }
 
+int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity) {
+    int token = mm_guard_enter(memory);
+    int err = guest_copy_string_unlocked(memory, address, out, capacity);
+    mm_guard_leave(token);
+    return err;
+}
+
 int guest_copy_string_vector(const GuestMemory *memory, uint64_t address, char **vector, size_t slots,
                              char **cursor, size_t *remaining, size_t *count) {
     *count = 0;
     if (!address) return 0;
+    int token = mm_guard_enter(memory);
+    int result = -LINUX_E2BIG;
     for (size_t index = 0; index < slots; ++index) {
         uint64_t pointer;
         GuestAddress item = {address + index * sizeof(pointer)};
         if (item.value < address ||
-            guest_memory_prefix(memory, item, sizeof(pointer), GUEST_READ) != sizeof(pointer))
-            return -LINUX_EFAULT;
+            guest_memory_prefix_unlocked(memory, item, sizeof(pointer), GUEST_READ) != sizeof(pointer)) {
+            result = -LINUX_EFAULT;
+            break;
+        }
         guest_memory_read(memory, item.value, &pointer, sizeof(pointer));
         if (!pointer) {
             *count = index;
-            return 0;
+            result = 0;
+            break;
         }
-        if (!*remaining || index + 1 == slots) return -LINUX_E2BIG;
-        int error = guest_copy_string(memory, pointer, *cursor, *remaining);
-        if (error) return error == -LINUX_ENAMETOOLONG ? -LINUX_E2BIG : error;
+        if (!*remaining || index + 1 == slots) {
+            result = -LINUX_E2BIG;
+            break;
+        }
+        int error = guest_copy_string_unlocked(memory, pointer, *cursor, *remaining);
+        if (error) {
+            result = error == -LINUX_ENAMETOOLONG ? -LINUX_E2BIG : error;
+            break;
+        }
         vector[index] = *cursor;
         size_t size = strlen(*cursor) + 1;
         *cursor += size;
         *remaining -= size;
     }
-    return -LINUX_E2BIG;
+    mm_guard_leave(token);
+    return result;
 }
 
 int guest_memory_plain_stores(const GuestMemory *memory) { return exec_plain_stores(memory); }
