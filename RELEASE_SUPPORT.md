@@ -87,7 +87,7 @@ npx wrangler r2 bucket create vmia-downloads
 npx wrangler deploy --config runtime/embed/web/cloudflare/downloads/wrangler.jsonc
 ```
 
-Create R2 S3 credentials with **Object Read & Write** access scoped to `vmia-downloads`. Set `WISP_R2_ACCOUNT_ID` as an Actions variable and store the access key ID and secret access key as `WISP_R2_ACCESS_KEY_ID` and `WISP_R2_SECRET_ACCESS_KEY`. The release job uses those credentials for object uploads. The Worker uses its R2 binding for public downloads.
+Create R2 S3 credentials with **Object Read & Write** access scoped to `vmia-downloads`. Set `R2_ACCOUNT_ID` as an Actions variable and store the access key ID and secret access key as `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. The release job uses those credentials for object uploads. The Worker uses its R2 binding for public downloads.
 
 ### play.wisp.me follows the release tags
 
@@ -95,7 +95,7 @@ The browser page and the installers it serves are deployed from release tags onl
 
 Once, before the first tagged deploy:
 
-1. Create a Cloudflare API token for the account that holds wisp.me, with what `wrangler deploy` of `runtime/embed/web/cloudflare/wrangler.jsonc` needs (the "Edit Cloudflare Workers" template, limited to that account and the `wisp.me` zone, covers Workers scripts, R2 and custom domains), and store it as the Actions secret `WISP_CLOUDFLARE_API_TOKEN` (in the repository, or in the `play.wisp.me` environment, which the deploy job names). The account ID is the variable `WISP_R2_ACCOUNT_ID` the mirror already uses.
+1. Create a Cloudflare API token for the account that holds wisp.me, with what `wrangler deploy` of `runtime/embed/web/cloudflare/wrangler.jsonc` needs (the "Edit Cloudflare Workers" template, limited to that account and the `wisp.me` zone, covers Workers scripts, R2 and custom domains), and store it as the Actions secret `CLOUDFLARE_API_TOKEN` (in the repository, or in the `play.wisp.me` environment, which the deploy job names). The account ID is the variable `R2_ACCOUNT_ID` the mirror already uses.
 2. Optionally give the `play.wisp.me` environment protection rules (required reviewer, deployments from `v*` tags only).
 
 Without the secret the deploy job fails and says so; the GitHub Release is already published by then.

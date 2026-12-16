@@ -16,6 +16,7 @@
 #include "checkpoint_channel.h"
 #include "darwin_display.h"
 #include "darwin_guest.h"
+#include "display/display_cocoa.h"
 #include "darwin_trace.h"
 #include "instance.h"
 #include "vp_store.h"
@@ -44,6 +45,7 @@
 #include <copyfile.h>
 #include <dirent.h>
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <libproc.h>
 #include <limits.h>
@@ -273,11 +275,28 @@ static int role_boot_darwin(int argc, char **argv) {
         }
     }
     if (!getenv("ELFRUN_GRAPHICS")) setenv("ELFRUN_GRAPHICS", "1", 0);
+    if (!getenv("ELFRUN_CACHE_DIR")) {
+        char cache_dir[PATH_MAX];
+        const char *vmia_home = getenv("VMIA_HOME");
+        const char *home = getenv("HOME");
+        int ok = 0;
+        if (vmia_home && *vmia_home) {
+            (void)mkdir(vmia_home, 0700);
+            ok = snprintf(cache_dir, sizeof(cache_dir), "%s/cache", vmia_home) < (int)sizeof(cache_dir);
+        } else if (home && *home) {
+            char base[PATH_MAX];
+            if (snprintf(base, sizeof(base), "%s/.vmia", home) < (int)sizeof(base)) {
+                (void)mkdir(base, 0700);
+                ok = snprintf(cache_dir, sizeof(cache_dir), "%s/cache", base) < (int)sizeof(cache_dir);
+            }
+        }
+        if (ok) setenv("ELFRUN_CACHE_DIR", cache_dir, 0);
+    }
     if (unsandboxed) setenv("ELFRUN_UNSANDBOXED", "1", 1);
     char worker[PATH_MAX];
     int error = worker_path(worker, unsandboxed);
     if (error) return fail("worker binary unavailable (%s)", strerror(error));
-    if (upper && !strcmp(rootfs, "/")) {
+    if (upper && (!strcmp(rootfs, "/") || !strncmp(rootfs, "/:", 2))) {
         // Audio uses Apple's built-in /System/Library/Audio/Plug-Ins/HAL/AppleVirtIOSound.driver
         // matched natively via in-kernel IOKit (zero rootfs modification).
         install_guest_plugins(worker, upper);
@@ -1107,11 +1126,13 @@ static int guest_machine(const RunSpec *spec, GuestMachine *machine) {
 
 // Becomes the x86_64 slice of this executable when `spec` starts an x86-64 guest: the same process,
 // the same descriptors and environment (posix_spawn with POSIX_SPAWN_SETEXEC, as execv, but with the
-// slice named). Returns -1 for any other guest, and INSTANCE_FAILED, with why, when that slice
-// cannot be started.
+// slice named). Returns -1 for any other guest, -2 when `--engine auto` (or unset) should fall back
+// to native `ir-jit` in this arm64 slice because Rosetta is absent (EBADARCH) or this vmia has no
+// x86_64 slice (EBADEXEC), and INSTANCE_FAILED, with why, when that slice cannot be started.
 static int hand_over(const RunSpec *spec) {
     GuestMachine machine;
     if (guest_machine(spec, &machine) || machine != GUEST_X86_64) return -1;
+    int can_auto_ir_jit = !spec->restore && (!spec->engine || strcmp(spec->engine, "auto") == 0);
     char executable[PATH_MAX], resolved[PATH_MAX];
     uint32_t capacity = sizeof(executable);
     if (!command_words || _NSGetExecutablePath(executable, &capacity) || !realpath(executable, resolved))
@@ -1130,13 +1151,16 @@ static int hand_over(const RunSpec *spec) {
     posix_spawnattr_destroy(&attributes);
     command_words[0] = command;
     // Without Rosetta the kernel will not run an x86_64 slice (EBADARCH); without an x86_64 slice
-    // (a thin arm64 vmia) it cannot honour the preference (EBADEXEC).
+    // (a thin arm64 vmia) it cannot honour the preference (EBADEXEC). When `--engine` is unset or
+    // `auto` (and not restoring a shadow snapshot), run the x86-64 guest natively in this arm64
+    // slice via `ir-jit`.
+    if ((error == EBADARCH || error == EBADEXEC) && can_auto_ir_jit) return -2;
     if (error == EBADARCH)
-        return fail("an x86-64 guest, which vmia runs under Rosetta, and Rosetta is not installed: "
-                    "install it with `softwareupdate --install-rosetta --agree-to-license`, then run this again");
+        return fail("an x86-64 guest, which --engine shadow / restore runs under Rosetta, and Rosetta is not installed: "
+                    "install it with `softwareupdate --install-rosetta --agree-to-license`, or use `--engine ir-jit`");
     if (error == EBADEXEC)
         return fail("an x86-64 guest, and this vmia (%s) has no x86_64 part: the release's vmia is universal "
-                    "(lipo -archs %s says x86_64 arm64)", resolved, resolved);
+                    "(lipo -archs %s says x86_64 arm64), or use `--engine ir-jit`", resolved, resolved);
     return fail("an x86-64 guest: cannot start the x86_64 part of %s: %s", resolved, strerror(error));
 }
 #endif
@@ -1204,21 +1228,139 @@ static int spawn_framebuffer_viewer(pid_t *viewer, char *control) {
     return error;
 }
 
+typedef struct {
+    int control;
+    int wake[2];
+    pthread_t thread;
+    int active;
+} HostClipboardBridge;
+
+static void *host_clipboard_bridge_main(void *arg) {
+    HostClipboardBridge *bridge = arg;
+    char buf[DARWIN_INSTANCE_CLIPBOARD_MAX];
+    char url_buf[DARWIN_INSTANCE_OPEN_URL_MAX + 1];
+    int64_t host_cc = -1;
+    uint64_t guest_serial = 0;
+    uint64_t url_serial = 0;
+    size_t len = 0;
+    if (cocoa_clipboard_poll(&host_cc, buf, sizeof(buf), &len) && len > 0)
+        darwin_instance_clipboard_set(bridge->control, buf, len);
+    for (;;) {
+        struct pollfd pfd = {.fd = bridge->wake[0], .events = POLLIN};
+        int pr = poll(&pfd, 1, 150);
+        uint64_t next_serial = 0;
+        uint32_t origin = 0;
+        len = 0;
+        if (!darwin_instance_clipboard_get(bridge->control, guest_serial, &next_serial, &origin,
+                                           buf, sizeof(buf), &len)) {
+            guest_serial = next_serial;
+            if (origin == 2 && len > 0)
+                cocoa_clipboard_write(buf, len, &host_cc);
+        }
+        uint64_t next_url_serial = 0;
+        size_t url_len = 0;
+        if (!darwin_instance_open_url_get(bridge->control, url_serial, &next_url_serial,
+                                          url_buf, DARWIN_INSTANCE_OPEN_URL_MAX, &url_len)) {
+            url_serial = next_url_serial;
+            if (url_len > 0) {
+                url_buf[url_len] = '\0';
+                cocoa_open_url(url_buf);
+            }
+        }
+        if (pr > 0) break;
+        len = 0;
+        if (cocoa_clipboard_poll(&host_cc, buf, sizeof(buf), &len) && len > 0)
+            darwin_instance_clipboard_set(bridge->control, buf, len);
+    }
+    return NULL;
+}
+
+static uint64_t ir_cache_fnv1a(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(0x100000001b3);
+    }
+    return h;
+}
+
+static void prune_ir_jit_cache_dir(const char *dir_path) {
+    DIR *dir = opendir(dir_path);
+    if (!dir) return;
+    time_t now = time(NULL);
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char full[PATH_MAX];
+        if (snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name) >= (int)sizeof(full)) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        int is_tmp = strstr(de->d_name, ".tmp.") != NULL;
+        time_t max_age = is_tmp ? (time_t)3600 : (time_t)(30 * 86400);
+        if (now > st.st_mtime && (now - st.st_mtime) > max_age) (void)unlink(full);
+    }
+    closedir(dir);
+}
+
+static const char *prepare_ir_jit_cache_path(const RunSpec *spec, char *out, size_t cap) {
+    if (!spec || spec->restore || !spec->argv.count || !spec->argv.items[0]) return NULL;
+    if (!spec->engine || strcmp(spec->engine, "ir-jit") != 0) return NULL;
+    if (debug_option("no-translation-cache")) return NULL;
+    const char *share_opt = debug_option("shadow-share");
+    if (share_opt && strcmp(share_opt, "off") == 0) return NULL;
+
+    if (!spec->state_dir || !*spec->state_dir) return NULL;
+    char cdir[PATH_MAX], dir[PATH_MAX];
+    if (snprintf(cdir, sizeof(cdir), "%s/cache", spec->state_dir) >= (int)sizeof(cdir) ||
+        snprintf(dir, sizeof(dir), "%s/ir-jit", cdir) >= (int)sizeof(dir)) {
+        return NULL;
+    }
+    (void)mkdir(spec->state_dir, 0700);
+    (void)mkdir(cdir, 0700);
+    (void)mkdir(dir, 0700);
+    prune_ir_jit_cache_dir(dir);
+
+    char resolved_root[PATH_MAX];
+    const char *root_id = "";
+    if (spec->root.host && *spec->root.host) {
+        root_id = realpath(spec->root.host, resolved_root) ? resolved_root : spec->root.host;
+    } else if (spec->root_source && *spec->root_source) {
+        root_id = spec->root_source;
+    }
+    const char *cpu_id = (spec->cpu && *spec->cpu) ? spec->cpu : "default";
+    const char *prog_id = spec->argv.items[0];
+    static const char tag[] = "darwin-aarch64-ir-jit-x86_64-v1";
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    h = ir_cache_fnv1a(h, tag, sizeof(tag));
+    h = ir_cache_fnv1a(h, root_id, strlen(root_id) + 1u);
+    h = ir_cache_fnv1a(h, cpu_id, strlen(cpu_id) + 1u);
+    h = ir_cache_fnv1a(h, prog_id, strlen(prog_id) + 1u);
+    if (snprintf(out, cap, "%s/%016llx.ijc", dir, (unsigned long long)h) >= (int)cap) return NULL;
+    return out;
+}
+
 int instance_run(const RunSpec *spec) {
     // The viewer consumes Darwin scanout directly. No Wayland server in the worker.
     const char *refused = unsupported(spec);
     if (refused) return fail("%s", refused);
+    RunSpec local = *spec;
+    int mutated = 0;
 #if defined(__aarch64__)
-    int handed = hand_over(spec);
-    if (handed >= 0) return handed;
+    if (!spec->engine || strcmp(spec->engine, "ir-jit") != 0) {
+        int handed = hand_over(spec);
+        if (handed >= 0) return handed;
+        if (handed == -2) {
+            local.engine = "ir-jit";
+            mutated = 1;
+        }
+    }
 #endif
     int framebuffer = spec->gui && !strcmp(spec->gui, "framebuffer");
-    RunSpec local;
     if (framebuffer) {
-        local = *spec;
         local.gui = NULL;
-        spec = &local;
+        mutated = 1;
     }
+    if (mutated) spec = &local;
     pid_t viewer = -1;
     // -d: the instance is the child's; this process waits until its first worker says it runs
     // (host/posix/detach.h, WORKER_READY_FD).
@@ -1235,9 +1377,12 @@ int instance_run(const RunSpec *spec) {
         int error = darwin_serial_authorize(&serial, spec->serials[i].host, spec->serials[i].guest);
         if (error) return fail("--serial %s:%s: %s", spec->serials[i].host, spec->serials[i].guest, strerror(error));
     }
+    char ir_cache_path[PATH_MAX];
+    const char *ir_cache = prepare_ir_jit_cache_path(spec, ir_cache_path, sizeof(ir_cache_path));
     const InstanceSettings settings = {.gui_host = spec->gui && !strcmp(spec->gui, "host"),
                                        .egress = spec->egress, .serial = &serial, .record = spec->record,
-                                       .record_full = spec->record_full, .record_tid = spec->record_tid};
+                                       .record_full = spec->record_full, .record_tid = spec->record_tid,
+                                       .ir_jit_cache_path = ir_cache};
 #if !defined(__aarch64__)
     if (spec->engine && strcmp(spec->engine, "hv") == 0)
         return fail("--engine hv is only supported on macOS Apple Silicon");
@@ -1249,6 +1394,9 @@ int instance_run(const RunSpec *spec) {
     char worker[PATH_MAX];
     int error = worker_path(worker, unsandboxed);
     if (error) return fail("cannot find the worker beside vmia: %s", strerror(error));
+    if (spec->upper && spec->root.host && !strcmp(spec->root.host, "/")) {
+        install_guest_plugins(worker, spec->upper);
+    }
     char *record;
     size_t size;
     if ((error = start_record(spec, &record, &size)))
@@ -1264,6 +1412,7 @@ int instance_run(const RunSpec *spec) {
                        .lock = PTHREAD_MUTEX_INITIALIZER, .idle = PTHREAD_COND_INITIALIZER};
     int serving = 0;
     PrivateInstance own = {.supervisor = -1};
+    HostClipboardBridge clip_bridge = {.control = -1, .wake = {-1, -1}, .active = 0};
 
     unsigned restore_members = 1;
     uint32_t restore_member_pids[SNAPSHOT_SESSION_LIMIT] = {0};
@@ -1302,7 +1451,8 @@ int instance_run(const RunSpec *spec) {
     }
     // Shadow's checkpoint reservation cannot map dyld_sim's fixed shared cache.
     // Keep ps/exec/stop available without putting a framebuffer guest in that layout.
-    if (spec->name && instance_host.snapshot && !framebuffer) {
+    int ir_jit = spec->engine && !strcmp(spec->engine, "ir-jit");
+    if (spec->name && instance_host.snapshot && !framebuffer && !ir_jit) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, gate) || socketpair(AF_UNIX, SOCK_STREAM, 0, stream)) {
             fail("cannot make the checkpoint channel: %s", strerror(errno));
             goto done;
@@ -1329,6 +1479,19 @@ int instance_run(const RunSpec *spec) {
     if ((error = instance_private_start(&own, worker, &rootfs, &settings))) {
         fail("cannot start the instance: %s", strerror(error));
         goto done;
+    }
+    if (settings.gui_host && !pipe(clip_bridge.wake)) {
+        clip_bridge.control = darwin_instance_control_socket(own.control, 0);
+        if (clip_bridge.control >= 0 &&
+            !pthread_create(&clip_bridge.thread, NULL, host_clipboard_bridge_main, &clip_bridge)) {
+            clip_bridge.active = 1;
+        } else {
+            if (clip_bridge.control >= 0) close(clip_bridge.control);
+            clip_bridge.control = -1;
+            close(clip_bridge.wake[0]);
+            close(clip_bridge.wake[1]);
+            clip_bridge.wake[0] = clip_bridge.wake[1] = -1;
+        }
     }
     if (framebuffer && (error = spawn_framebuffer_viewer(&viewer, own.control))) {
         fail("cannot start the framebuffer viewer: %s", strerror(error));
@@ -1382,6 +1545,13 @@ int instance_run(const RunSpec *spec) {
     console_input_end(&console);
 
 done:
+    if (clip_bridge.active) {
+        (void)!write(clip_bridge.wake[1], "", 1);
+        pthread_join(clip_bridge.thread, NULL);
+        close(clip_bridge.control);
+        close(clip_bridge.wake[0]);
+        close(clip_bridge.wake[1]);
+    }
     if (serving) {
         (void)!write(channel.wake[1], "", 1);
         pthread_join(channel.thread, NULL);

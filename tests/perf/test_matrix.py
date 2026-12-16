@@ -40,6 +40,30 @@ def results(day, cpu='AMD EPYC 7763 64-Core Processor', arch='x86_64', factor=1.
             'configurations': {'native': {}, 'vmia-shadow': {}, 'vmia-wasm': {}, 'vmia-old': {}}}
 
 
+def five_results(day, factor=1.0, commit='b' * 40):
+    """A results.json as bench.py run --matrix five writes it: native and the five ways' others."""
+    records = []
+    ways = {'vmia-shadow': ('vmia', 1.2), 'vmia-wasm32': ('vmia', 1.6), 'wasi-node': ('wasi', 1.5),
+            'wasmtime': ('wasi', 1.4), 'vmia-wasm': ('vmia', 14.0)}
+    for case in ('five.fib', 'five.zstd', 'five.zstd-fork'):
+        records.append({'case': case, 'label': 'native', 'result': 'PASS', 'config': {'comparator': 'native'},
+                        'unit': 'ms', 'median': 200.0, 'ratio_to_native': 1.0, 'noisy': False,
+                        'extra': {'exit_ms': 210.0}, 'exit_ratio_to_native': 1.0})
+        for label, (comparator, ratio) in ways.items():
+            if comparator == 'wasi' and case == 'five.zstd-fork':
+                records.append({'case': case, 'label': label, 'result': 'SKIP', 'config': {'comparator': comparator},
+                                'unit': 'ms', 'detail': 'not possible: WASI has no fork'})
+                continue
+            records.append({'case': case, 'label': label, 'result': 'PASS', 'config': {'comparator': comparator},
+                            'unit': 'ms', 'median': 200.0 * ratio * factor, 'ratio_to_native': ratio * factor,
+                            'exit_ratio_to_native': ratio * factor + 1, 'noisy': False})
+    return {'schema': 'vmia-perf/1', 'backend': 'linux', 'options': {'matrix': 'five'},
+            'host': {'cpu': 'AMD EPYC 7763 64-Core Processor', 'arch': 'x86_64'},
+            'build': {'commit': commit, 'dirty': False}, 'started': f'2026-12-{day:02d}T04:00:00Z',
+            'finished': f'2026-12-{day:02d}T04:09:00Z', 'results': records,
+            'configurations': {label: {} for label in ('native', *ways)}}
+
+
 class Matrix(unittest.TestCase):
     def test_cpu_slug(self):
         self.assertEqual(matrix.cpu_slug('AMD EPYC 7763 64-Core Processor'), 'amd-epyc-7763')
@@ -121,6 +145,48 @@ class Matrix(unittest.TestCase):
             texts = [element.text for element in root.iter() if element.tag.endswith('text')]
             self.assertIn(f'{fib["median"]:.2f}×', texts)
             self.assertIn('WebAssembly (Node) x86_64', texts)
+
+    def test_five_ways(self):
+        rounds = matrix.record(five_results(1), 'hosted', runner='ubuntu-24.04')
+        self.assertEqual(sorted(rounds), ['five-ways-x86_64-amd-epyc-7763-hosted'])
+        self.assertEqual(len(rounds['five-ways-x86_64-amd-epyc-7763-hosted']['results']), 3 * 6)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            for day in range(1, 13):
+                matrix.write_rounds(matrix.record(five_results(day, 1 + day / 100, f'{day:040x}'), 'hosted'),
+                                    tmp / f'five{day}')
+            matrix.write_rounds(matrix.record(results(12), 'hosted'), tmp / 'ci')
+            matrix.main(['update', '--store', str(tmp / 'store'), *(str(tmp / f'five{d}') for d in range(1, 13)),
+                         str(tmp / 'ci')])
+            self.assertEqual(len(list((tmp / 'store/runs/five-ways-x86_64-amd-epyc-7763-hosted').iterdir())), 10)
+            table = (tmp / 'store/BENCHMARKS.md').read_text()
+            # The matrix keeps its two series; the five ways have a table of their own.
+            matrix_part, five_part = table.split('## Same source, five ways')
+            self.assertNotIn('five-ways', matrix_part)
+            row = next(line for line in matrix_part.splitlines() if line.startswith('| fork and exec |'))
+            self.assertEqual(row.count('|'), 2 + 2 + 1)
+            fib = [line for line in five_part.splitlines() if line.startswith('| calls.c fib')]
+            self.assertEqual(len(fib), 2)  # the timed pass and spawn to exit
+            ratios = sorted(1.6 * (1 + day / 100) for day in range(3, 13))
+            self.assertIn(f'**{(ratios[4] + ratios[5]) / 2:.2f}×** {ratios[0]:.2f}–{ratios[-1]:.2f}', fib[0])
+            self.assertIn('1.00× (200 ms)', fib[0])
+            fork = next(line for line in five_part.splitlines() if line.startswith('| the same in 4 children'))
+            self.assertEqual(fork.count('not possible (no fork)'), 2)
+            summary = json.loads((tmp / 'store/summary.json').read_text())
+            five = summary['series']['five-ways-x86_64-amd-epyc-7763-hosted']
+            self.assertEqual(five['ways']['five.fib']['wasmtime']['n'], 10)
+            self.assertNotIn('vmia-wasm32', five['ways']['five.fib']['vmia-shadow'])
+            headline = summary['five_ways']
+            self.assertEqual(set(headline), {'workload', 'machine', 'date', 'ways'})
+            self.assertEqual(set(headline['ways']), {'native', 'vmia-elf', 'vmia-wasm32', 'wasmtime', 'vmia-x86-wasm'})
+            self.assertEqual(headline['ways']['native'], 1.0)
+            wasmtime = sorted(1.4 * (1 + day / 100) for day in range(3, 13))
+            self.assertAlmostEqual(headline['ways']['wasmtime'], (wasmtime[4] + wasmtime[5]) / 2, places=3)
+            self.assertEqual(headline['workload'], 'zstd decode')
+            self.assertEqual(headline['date'], '2026-12-12T04:09:00Z')
+            ElementTree.fromstring((tmp / 'store/summary.svg').read_text())
+            texts = ''.join(t for t in (tmp / 'store/summary.svg').read_text().splitlines())
+            self.assertNotIn('five-ways', texts)
 
     def test_empty_store(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -176,6 +176,9 @@ typedef struct AArch64ThreadState {
     // The thread's registers in the threaded tier (arch/aarch64/threaded.h), when its engine runs
     // that (no code is generated); unused by translated code.
     AArch64ThreadedRegs threaded;
+    // Lazily allocated Apple AMX register file (arch/aarch64/amx.h) for software emulation
+    // when running on non-Apple hosts or with --debug amx-emu.
+    struct AArch64AmxState *amx;
 } AArch64ThreadState;
 
 // EL0 data addresses may carry a tag in bits 63:56. Bit 55 is part of the address.
@@ -302,6 +305,9 @@ typedef struct {
     // Threaded tier only. The source is also readable as private data
     // for the lifetime of this publication. Never implies another unit.
     int fold_literals;
+    // Non-zero when the host CPU supports native Apple Silicon AMX passthrough;
+    // zero traps AMX instructions (FN_TRAP_AMX) to the portable software emulator.
+    int host_amx;
 } AArch64TranslateRequest;
 
 // A direct branch out of a page translated ahead of time: the B at branch_offset bytes from the

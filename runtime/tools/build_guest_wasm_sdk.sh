@@ -139,128 +139,18 @@ echo "[4/5] Filtering pure-C upstream musl objects into libvmia_musl_pure.a..."
 mkdir -p "$WORK/musl_objs"
 (cd "$WORK/musl_objs" && "$ZIG_BIN" ar x "$LIBC_WASI")
 
+# Which objects to keep is read from their symbol tables by tools/wasm_objects.py, not by the host's
+# nm: zig ships no llvm-nm, and GNU nm (the nm of most Linux hosts) lists nothing in a WebAssembly
+# object, so nothing would be filtered and libvmia_musl_pure.a would define exit, _exit and the
+# rest a second time.
 PURE_LIST="$WORK/pure_objs.txt"
-python3 - "$WORK/vmia_libc.o" "$WORK/musl_objs" "$PURE_LIST" << 'PYEOF'
-import glob, os, sys
-
-def read_uleb(buf, pos):
-    val, shift = 0, 0
-    while pos < len(buf):
-        b = buf[pos]; pos += 1
-        val |= (b & 0x7f) << shift
-        if (b & 0x80) == 0:
-            return val, pos
-        shift += 7
-    return val, pos
-
-def read_str(buf, pos):
-    n, pos = read_uleb(buf, pos)
-    return buf[pos:pos + n].decode('utf-8', 'replace'), pos + n
-
-def parse_wasm_obj(path):
-    with open(path, 'rb') as f:
-        buf = f.read()
-    if len(buf) < 8 or buf[:4] != b'\x00asm':
-        return set(), False
-    pos = 8
-    defined_globals = set()
-    has_wasi = False
-    while pos < len(buf):
-        sec_id = buf[pos]; pos += 1
-        sec_size, pos = read_uleb(buf, pos)
-        sec_end = min(pos + sec_size, len(buf))
-        p = pos
-        if sec_id == 2:  # Import section
-            cnt, p = read_uleb(buf, p)
-            for _ in range(cnt):
-                if p >= sec_end:
-                    break
-                mod, p = read_str(buf, p)
-                name, p = read_str(buf, p)
-                if mod.startswith('wasi_') or '__imported_wasi_' in name or '__wasi_' in name:
-                    has_wasi = True
-                kind = buf[p]; p += 1
-                if kind == 0:
-                    _, p = read_uleb(buf, p)
-                elif kind == 1:
-                    p += 1; flags = buf[p]; p += 1
-                    _, p = read_uleb(buf, p)
-                    if flags & 1:
-                        _, p = read_uleb(buf, p)
-                elif kind == 2:
-                    flags = buf[p]; p += 1
-                    _, p = read_uleb(buf, p)
-                    if flags & 1:
-                        _, p = read_uleb(buf, p)
-                elif kind == 3:
-                    p += 2
-                elif kind == 4:
-                    p += 1; _, p = read_uleb(buf, p)
-        elif sec_id == 0:  # Custom section
-            cname, p = read_str(buf, p)
-            if cname == 'linking' and p < sec_end:
-                ver, p = read_uleb(buf, p)
-                if ver == 2:
-                    while p < sec_end:
-                        sub_type = buf[p]; p += 1
-                        sub_size, p = read_uleb(buf, p)
-                        sub_end = min(p + sub_size, sec_end)
-                        if sub_type == 8:  # WASM_SYMBOL_TABLE
-                            scnt, sp = read_uleb(buf, p)
-                            for _ in range(scnt):
-                                if sp >= sub_end:
-                                    break
-                                kind = buf[sp]; sp += 1
-                                flags, sp = read_uleb(buf, sp)
-                                is_local = (flags & 0x02) != 0
-                                is_undef = (flags & 0x10) != 0
-                                has_explicit = (flags & 0x40) != 0
-                                sym_name = ''
-                                if kind in (0, 2, 4, 5):  # FUNC/GLOBAL/EVENT/TABLE
-                                    _, sp = read_uleb(buf, sp)
-                                    if (not is_undef) or has_explicit:
-                                        sym_name, sp = read_str(buf, sp)
-                                elif kind == 1:  # DATA
-                                    sym_name, sp = read_str(buf, sp)
-                                    if not is_undef:
-                                        _, sp = read_uleb(buf, sp)
-                                        _, sp = read_uleb(buf, sp)
-                                        _, sp = read_uleb(buf, sp)
-                                elif kind == 3:  # SECTION
-                                    _, sp = read_uleb(buf, sp)
-                                if sym_name:
-                                    if '__imported_wasi_' in sym_name or '__wasi_' in sym_name:
-                                        has_wasi = True
-                                    if not is_undef and not is_local:
-                                        defined_globals.add(sym_name)
-                        p = sub_end
-        pos = sec_end
-    return defined_globals, has_wasi
-
-vmia_obj, musl_dir, out_list = sys.argv[1], sys.argv[2], sys.argv[3]
-vmia_syms, _ = parse_wasm_obj(vmia_obj)
-if not vmia_syms:
-    sys.stderr.write('error: failed to parse defined symbols from vmia_libc.o\n')
-    sys.exit(1)
-
-kept, skipped = 0, 0
-pure = []
-for obj in sorted(glob.glob(os.path.join(musl_dir, '*.o'))):
-    syms, has_wasi = parse_wasm_obj(obj)
-    if has_wasi or (syms & vmia_syms):
-        skipped += 1
-        continue
-    pure.append(obj)
-    kept += 1
-
-with open(out_list, 'w', encoding='utf-8') as f:
-    for obj in pure:
-        f.write(obj + '\n')
-print(f'    kept {kept} pure-C musl objects (filtered {skipped} WASI/overlapping objects)')
-PYEOF
-
+python3 "$REPO_ROOT/runtime/tools/wasm_objects.py" pure "$WORK/vmia_libc.o" "$WORK/musl_objs"/*.o > "$PURE_LIST" 2> "$WORK/pure_objs.log" || {
+    cat "$WORK/pure_objs.log" >&2
+    exit 1
+}
 rm -f "$OUT_DIR/lib/libvmia_musl_pure.a"
 xargs "$ZIG_BIN" ar rcs "$OUT_DIR/lib/libvmia_musl_pure.a" < "$PURE_LIST"
+sed 's/^/    /' "$WORK/pure_objs.log"
 
 echo "[5/5] Installing headers, compiler wrappers, and CMake toolchain..."
 cp -R "$GUEST_DIR/include/." "$OUT_DIR/include/"

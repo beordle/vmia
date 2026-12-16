@@ -6,7 +6,10 @@
 // and host_memory_fetch and host_memory_publish have nothing to do. An object's capacity is fixed
 // when it is made, as a Windows section's is (tmpfs then asks for twice what it needs and moves a
 // file that outgrows it), and the whole of it is taken at once, zeroed: a wasm memory has no
-// reserved, uncommitted pages, and never gives a page back, so trimming is refused.
+// reserved, uncommitted pages, and never gives a page back, so trimming is refused. What an object
+// holds is still a set of pages, as on the other hosts: those it was grown over, marked in a bit
+// map, so that a sparse file reads, saves and seeks (SEEK_HOLE) by what was written to it, though
+// its memory is its capacity.
 
 #include "core/host_memory.h"
 #include "core/linux_errno.h"
@@ -65,6 +68,7 @@ static void release(WasmObject *object) {
     memmove(&objects[i], &objects[i + 1], (object_count - i - 1) * sizeof(*objects));
     --object_count;
     free(object->bytes);
+    free(object->pages);
     free(object);
 }
 
@@ -91,21 +95,54 @@ int host_memory_create(uint64_t capacity, int64_t *handle) {
     capacity = host_memory_capacity(capacity);
     if (capacity > SIZE_MAX || room()) return -LINUX_ENOSPC;
     WasmObject *object = calloc(1, sizeof(*object));
-    unsigned char *bytes = object ? aligned_alloc(WASM_OBJECT_ALIGN, (size_t)capacity) : NULL;
+    uint64_t words = (capacity / WASM_OBJECT_PAGE + 63) / 64;
+    uint64_t *pages = object ? calloc((size_t)words, sizeof(*pages)) : NULL;
+    unsigned char *bytes = pages ? aligned_alloc(WASM_OBJECT_ALIGN, (size_t)capacity) : NULL;
     if (!bytes) {
+        free(pages);
         free(object);
         return -LINUX_ENOSPC;
     }
     memset(bytes, 0, (size_t)capacity);
-    *object = (WasmObject){.capacity = capacity, .bytes = bytes, .open = 1};
+    *object = (WasmObject){.capacity = capacity, .bytes = bytes, .open = 1, .pages = pages};
     enlist(object);
     *handle = (int64_t)(uintptr_t)object;
     return 0;
 }
 
+static int page_held(const WasmObject *object, uint64_t page) {
+    return (int)(object->pages[page / 64] >> (page % 64) & 1);
+}
+
 int host_memory_grow(int64_t handle, void *view, uint64_t from, uint64_t to) {
     (void)view;
-    return to <= wasm_object(handle)->capacity || to <= from ? 0 : -LINUX_ENOSPC;
+    WasmObject *object = wasm_object(handle);
+    if (to <= from) return 0;
+    if (to > object->capacity) return -LINUX_ENOSPC;
+    for (uint64_t page = from / WASM_OBJECT_PAGE, last = (to - 1) / WASM_OBJECT_PAGE; page <= last; ++page)
+        object->pages[page / 64] |= UINT64_C(1) << (page % 64);
+    return 0;
+}
+
+// The bit map's run from `offset`: whole words of one kind are passed at once.
+int host_memory_extent(int64_t handle, void *view, uint64_t offset, uint64_t end, uint64_t *next, int *held) {
+    (void)view;
+    const WasmObject *object = wasm_object(handle);
+    *next = end, *held = 0;
+    if (offset >= end || offset >= object->capacity) return 0;
+    uint64_t page = offset / WASM_OBJECT_PAGE, count = object->capacity / WASM_OBJECT_PAGE;
+    int kind = page_held(object, page);
+    while (++page < count && page * WASM_OBJECT_PAGE < end) {
+        uint64_t word = object->pages[page / 64];
+        if (page % 64 == 0 && word == (kind ? UINT64_MAX : 0) && page + 64 <= count) {
+            page += 63;
+            continue;
+        }
+        if (page_held(object, page) != kind) break;
+    }
+    *held = kind;
+    if (page * WASM_OBJECT_PAGE < end) *next = page * WASM_OBJECT_PAGE;
+    return 0;
 }
 
 int host_memory_trim(int64_t handle, uint64_t size) {
@@ -138,3 +175,11 @@ void host_memory_close(int64_t handle) {
 // A guest's mapping is the object's bytes themselves (memory.h): nothing to bring over.
 void host_memory_fetch(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }
 void host_memory_publish(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }
+uint64_t host_memory_next_data(int64_t handle, uint64_t offset, uint64_t length) {
+    (void)handle;
+    return offset < length ? offset : length;
+}
+uint64_t host_memory_size(int64_t handle) {
+    (void)handle;
+    return UINT64_MAX;
+}

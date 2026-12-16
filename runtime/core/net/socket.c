@@ -2802,6 +2802,33 @@ uint32_t guest_socket_poll(GuestFdResource resource, uint32_t events) {
     return guest_poll_with_normal(ready);
 }
 
+int guest_socket_is_connected(GuestFdResource resource) {
+    if (!guest_socket_resource(resource)) return 0;
+    SocketObject *object = resource.metadata;
+    if (!object || object->type != LINUX_STREAM) return 0;
+    if (socket_is_local(object)) {
+        KernelInetLocalFile *file = socket_local_file(object, 0);
+        if (!file) return 0;
+        uint32_t m = kernel_inet_local_file_poll(file);
+        return (m & GUEST_EVENT_OUT) && !(m & (GUEST_EVENT_HUP | GUEST_EVENT_ERR));
+    }
+    socket_state_lock(object);
+    int connected = object->state->connected_stream;
+    int connecting = object->state->connecting;
+    if (!connected && connecting) {
+        if (object->egress)
+            connected = object->egress->state == EGRESS_READY;
+        else
+            connected = native_stream_connected(object);
+        if (connected) {
+            object->state->connected_stream = 1;
+            object->state->connecting = 0;
+        }
+    }
+    socket_state_unlock(object);
+    return connected;
+}
+
 typedef struct {
     const GuestSockets *sockets;
     unsigned flags;
@@ -5218,6 +5245,28 @@ static int socket_option(const GuestSockets *sockets, SocketObject *socket, Nati
         uint32_t capacity;
         int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
         return error ? error : write_output(sockets, args[3], args[4], capacity, &value, capacity);
+    } else if (args[1] == LINUX_TCP && args[2] == LINUX_TCP_NOTSENT_LOWAT) {
+        if (!socket_is_tcp(socket)) return -LINUX_ENOPROTOOPT;
+        uint32_t value;
+        if (!reading) {
+            if ((int32_t)args[4] < (int32_t)sizeof(value)) return -LINUX_EINVAL;
+            int error = read_value(sockets, args[3], &value, sizeof(value));
+            if (error) return error;
+            if (handle != BAD_SOCKET) {
+                int host_error = kernel_host_net.set_option(handle, LINUX_TCP, LINUX_TCP_NOTSENT_LOWAT, (int)value);
+                if (host_error && host_error != -LINUX_ENOPROTOOPT) return host_error;
+            }
+            socket->state->tcp_notsent_lowat = value;
+            return 0;
+        }
+        int host_value = 0;
+        if (handle != BAD_SOCKET && !kernel_host_net.get_option(handle, LINUX_TCP, LINUX_TCP_NOTSENT_LOWAT, &host_value))
+            value = (uint32_t)host_value;
+        else
+            value = socket->state->tcp_notsent_lowat;
+        uint32_t capacity;
+        int error = output_capacity(sockets, args[4], sizeof(value), &capacity);
+        return error ? error : write_output(sockets, args[3], args[4], capacity, &value, capacity);
     } else if (args[1] == LINUX_TCP && (args[2] == LINUX_TCP_NODELAY || args[2] == LINUX_TCP_CORK)) {
         // TCP_CORK is TCP_NOPUSH on BSD and Darwin; where the host has neither, a no-op.
         level = LINUX_TCP;
@@ -5884,4 +5933,61 @@ int64_t guest_socket_operation(const GuestSockets *sockets, KernelSocketCall op,
     }
     guest_file_release(file);
     return result;
+}
+
+int64_t guest_socket_dns_exchange(const GuestSockets *sockets, const uint8_t nameserver_ipv4[4],
+                                  const uint8_t *query, size_t query_len,
+                                  uint8_t *reply, size_t reply_cap) {
+    if (!nameserver_ipv4 || !query || !query_len || !reply || reply_cap < 12) return -LINUX_EINVAL;
+    KernelNetEndpoint dest = {
+        .family = KERNEL_NET_INET,
+        .port = 53,
+    };
+    memcpy(dest.address, nameserver_ipv4, 4);
+    const KernelEgress *handler = egress_handler();
+    if (handler && handler->dns_query) {
+        KernelEgressDns dns = {
+            .server = dest,
+            .transport = KERNEL_EGRESS_DATAGRAM,
+            .answer = reply,
+            .capacity = reply_cap,
+            .now = kernel_clock_monotonic_ns(),
+        };
+        int verdict = handler->dns_query(handler, query, query_len, &dns);
+        if (verdict < 0) return verdict;
+        if (verdict == KERNEL_EGRESS_DNS_ANSWER) return (int64_t)dns.size;
+        if (verdict == KERNEL_EGRESS_DNS_DROP || dns.route.action == KERNEL_EGRESS_REFUSE)
+            return dns.route.error ? dns.route.error : -LINUX_EACCES;
+        if (dns.server.family == KERNEL_NET_INET) dest = dns.server;
+    } else if (handler && handler->route) {
+        KernelEgressRoute route = {0};
+        handler->route(handler, KERNEL_EGRESS_DATAGRAM, &dest, &route);
+        if (route.action == KERNEL_EGRESS_REFUSE) return route.error ? route.error : -LINUX_EACCES;
+    }
+    NativeSocket handle = 0;
+    int err = kernel_host_net.open(LINUX_AF_INET, LINUX_DGRAM, &handle);
+    if (err) return err;
+    KernelSockaddr peer = {0};
+    peer.in.family = LINUX_AF_INET;
+    peer.in.port[0] = (uint8_t)(dest.port >> 8);
+    peer.in.port[1] = (uint8_t)(dest.port & 0xff);
+    memcpy(peer.in.address, dest.address, 4);
+    if (sockets && sockets->unlock) sockets->unlock();
+    int64_t sent = kernel_host_net.send(handle, query, query_len, 0, &peer, 16);
+    int64_t got = sent < 0 ? sent : -LINUX_ETIMEDOUT;
+    if (sent >= 0) {
+        int64_t deadline = kernel_clock_monotonic_ns() + 2500000000LL;
+        for (;;) {
+            int64_t ready = kernel_host_net.poll(handle, GUEST_EVENT_IN | GUEST_EVENT_ERR);
+            if (ready > 0 && (ready & (GUEST_EVENT_IN | GUEST_EVENT_ERR))) {
+                got = kernel_host_net.receive(handle, reply, reply_cap, 0, NULL, NULL, NULL);
+                if (got != -LINUX_EAGAIN) break;
+            }
+            if (kernel_clock_monotonic_ns() >= deadline) { got = -LINUX_ETIMEDOUT; break; }
+            host_sleep(handle, GUEST_EVENT_IN | GUEST_EVENT_ERR, deadline);
+        }
+    }
+    kernel_host_net.close(handle);
+    if (sockets && sockets->lock) sockets->lock();
+    return got;
 }

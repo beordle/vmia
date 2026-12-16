@@ -71,6 +71,33 @@ tasks:
       - 'runtime/sources.txt'
       - 'tests/core/test_host_gles.c'
 
+  unit-aarch64-amx:
+    script: |
+      set -eu
+      mkdir -p "$VMIA_MOON_OUT"
+      . runtime/tools/sources.sh
+      if [ "$(uname -s)" = "Linux" ]; then
+        HOST_CFLAGS="$(runtime_cflags runtime host-linux)"
+      else
+        HOST_CFLAGS="$(runtime_cflags runtime host-darwin)"
+      fi
+      # shellcheck disable=SC2086
+      cc -std=c11 -O1 -g -Wall -Wextra -Werror \
+        -fsanitize=address,undefined -fno-sanitize-recover=all \
+        -Iruntime -Iruntime/core -Itests/core $HOST_CFLAGS \
+        tests/arch/aarch64/test_amx.c \
+        runtime/arch/aarch64/amx.c runtime/arch/aarch64/decode.c \
+        runtime/arch/aarch64/shadow_emit.c \
+        runtime/abi/cpu_model.c runtime/abi/isa_policy.c \
+        runtime/arch/aarch64/insn_isa.c runtime/abi/signal_layout.c \
+        -o "$VMIA_MOON_OUT/test_amx"
+      "$VMIA_MOON_OUT/test_amx"
+    inputs:
+      - 'runtime/arch/aarch64/amx.*'
+      - 'runtime/arch/aarch64/shadow_emit.*'
+      - 'runtime/arch/aarch64/shadow_abi.h'
+      - 'tests/arch/aarch64/test_amx.c'
+
   unit-core:
     script: |
       set -eu
@@ -87,6 +114,24 @@ tasks:
           -Iruntime -Iruntime/core -Itests/core $CFLAGS \
           tests/core/test_sched.c $SRCS -lpthread -o "$VMIA_MOON_OUT/test_sched"
         "$VMIA_MOON_OUT/test_sched"
+        # shellcheck disable=SC2086
+        MBEDTLS_SRCS="$(runtime_sources runtime darwin-codesign) runtime/third_party/mbedtls/library/x509.c runtime/third_party/mbedtls/library/x509_crt.c"
+        MBEDTLS_CFLAGS="$(runtime_cflags runtime darwin-codesign)"
+        # shellcheck disable=SC2086
+        cc -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
+          -fsanitize=address,undefined -fno-sanitize-recover=all \
+          -Iruntime -Iruntime/core -Itests/core $CFLAGS $MBEDTLS_CFLAGS \
+          tests/core/test_darwin_compat.c \
+          runtime/core/task/darwin_cfprefsd.c runtime/core/task/darwin_configd.c \
+          runtime/core/task/darwin_devices.c runtime/core/task/darwin_dnssd.c \
+          runtime/core/task/darwin_libinfo.c runtime/core/task/darwin_lsd.c \
+          runtime/core/task/darwin_pasteboard.c runtime/core/task/darwin_trustd.c \
+          runtime/abi/darwin/trust.c \
+          runtime/core/task/darwin_xpc_launch.c \
+          runtime/core/task/darwin_mdns.c runtime/core/task/darwin_necp.c \
+          runtime/core/task/darwin_xpc.c \
+          $SRCS $MBEDTLS_SRCS -lpthread -o "$VMIA_MOON_OUT/test_darwin_compat"
+        "$VMIA_MOON_OUT/test_darwin_compat"
       fi
     inputs:
       - 'runtime/core/**/*'
@@ -103,7 +148,7 @@ tasks:
   js-syntax:
     script: |
       set -eu
-      for module in runtime/embed/sdk.mjs runtime/embed/js/*.mjs runtime/embed/web/*.mjs runtime/embed/web/cloudflare/downloads/*.mjs; do
+      for module in runtime/embed/sdk.mjs runtime/embed/js/*.mjs runtime/embed/web/*.mjs runtime/embed/web/cloudflare/downloads/*.mjs website/*.mjs website/src/site/*.js tests/website/*.mjs; do
         node --check "$module"
       done
     inputs:
@@ -111,6 +156,9 @@ tasks:
       - 'runtime/embed/js/*.mjs'
       - 'runtime/embed/web/*.mjs'
       - 'runtime/embed/web/cloudflare/downloads/*.mjs'
+      - 'website/*.mjs'
+      - 'website/src/site/*.js'
+      - 'tests/website/*.mjs'
 
   # The second compiler of the unit tests is clang: zig's (the pinned toolchain the build already
   # needs), so that no runner needs one of its own.
@@ -164,7 +212,28 @@ tasks:
     script: |
       set -eu
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
-      sh runtime/tools/check_build.sh --all-quick "$VMIA_MOON_OUT/check"
+      sh runtime/tools/check_build.sh --all-quick --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/check"
+    options:
+      os: 'linux'
+      cache: false
+
+  # check-linux-quick in two halves, for the suites' shards (ci-linux-1..3 below): the WebAssembly
+  # and translator letters, which take the longest, and the rest. CHECK_REQUIRE: the letters that
+  # must not skip (check_build.sh --require), set by the project's runners.
+  check-linux-quick-wasm:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/check_build.sh --only V,X,H --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/check-wasm"
+    options:
+      os: 'linux'
+      cache: false
+
+  check-linux-quick-rest:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh runtime/tools/check_build.sh --only A,B,G,C,D,E,W,L,R --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/check-rest"
     options:
       os: 'linux'
       cache: false
@@ -173,7 +242,7 @@ tasks:
     script: |
       set -eu
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
-      LEAK_CC="${LEAK_CC:-clang-18}" sh runtime/tools/check_build.sh --only K "$VMIA_MOON_OUT/leaks"
+      LEAK_CC="${LEAK_CC:-clang-18}" sh runtime/tools/check_build.sh --only K --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/leaks"
     options:
       os: 'linux'
       cache: false
@@ -183,14 +252,14 @@ tasks:
   check-linux-static:
     script: |
       set -eu
-      sh runtime/tools/check_build.sh --only J "$VMIA_MOON_OUT/static"
+      sh runtime/tools/check_build.sh --only J --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/static"
 
   # The parsers of what others send under libFuzzer (check F; runtime/refactor/54-fuzzing.md):
   # FUZZ_SECONDS each (30 by default). A long campaign: FUZZ_SECONDS=3600 sh tests/fuzz/run.sh OUT.
   check-linux-fuzz:
     script: |
       set -eu
-      FUZZ_CC="${FUZZ_CC:-clang-18}" sh runtime/tools/check_build.sh --only F "$VMIA_MOON_OUT/fuzz"
+      FUZZ_CC="${FUZZ_CC:-clang-18}" sh runtime/tools/check_build.sh --only F --require "${CHECK_REQUIRE:-}" "$VMIA_MOON_OUT/fuzz"
     options:
       os: 'linux'
       cache: false
@@ -352,6 +421,8 @@ tasks:
       export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
       sh runtime/tools/build_linux.sh "$VMIA_MOON_OUT/linux-x86_64"
     inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/**/*'
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
       - 'runtime/host/linux/**/*'
@@ -359,6 +430,7 @@ tasks:
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/linux_x86_64.c'
+      - 'runtime/worker/cross_aarch64_elf.*'
       - 'runtime/sources.txt'
 
   build-linux-aarch64:
@@ -451,6 +523,8 @@ tasks:
     options:
       os: 'macos'
     inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/**/*'
       - 'runtime/cli/**/*'
       - 'runtime/core/**/*'
       - 'runtime/host/darwin/**/*'
@@ -458,6 +532,7 @@ tasks:
       - 'runtime/host/gles/**/*'
       - 'runtime/display/**/*'
       - 'runtime/worker/darwin_aarch64.c'
+      - 'runtime/worker/cross_x86_64_elf.*'
       - 'runtime/tools/build_macos.sh'
       - 'runtime/sources.txt'
 
@@ -589,6 +664,23 @@ tasks:
       - 'runtime/host/darwin/**/*'
       - 'runtime/worker/darwin_x86_64.c'
       - 'tests/matrix/threads_test.c'
+
+  live-darwin-ir-jit-x86_64:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh tests/arch/macos_x86_64_ir_jit.sh "$VMIA_MOON_OUT/macos-arm64/vmia" "$VMIA_MOON_OUT/macos-x86_64"
+    deps: ['build-darwin-arm64', 'build-darwin-rosetta']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/**/*'
+      - 'runtime/core/mm/**/*'
+      - 'runtime/host/darwin/**/*'
+      - 'runtime/worker/darwin_aarch64.c'
+      - 'runtime/worker/cross_x86_64_elf.*'
+      - 'tests/arch/macos_x86_64_ir_jit.sh'
 
   live-darwin-rosetta-gpu:
     command: '$VMIA_MOON_OUT/macos-x86_64 run --gpu --root $VMIA_MOON_OUT/rootfs-x86_64 /usr/bin/gl_triangle'
@@ -742,6 +834,29 @@ tasks:
       - 'runtime/core/net/socket.c'
       - 'runtime/core/event/epoll.c'
       - 'tests/elf-runtime/fixtures/tcp_connect_refusal.c'
+
+  live-darwin-compat:
+    script: |
+      set -eu
+      sh tests/matrix/darwin_compat.sh "$VMIA_MOON_OUT/macos-arm64/vmia"
+    deps: ['build-darwin-arm64']
+    options:
+      os: 'macos'
+    inputs:
+      - 'runtime/arch/aarch64/amx.*'
+      - 'runtime/arch/aarch64/shadow_emit.*'
+      - 'runtime/engine/shadow/aarch64.*'
+      - 'runtime/core/fd/fd_table.*'
+      - 'runtime/core/task/darwin_devices.*'
+      - 'runtime/core/task/darwin_mdns.*'
+      - 'runtime/core/task/darwin_surface.*'
+      - 'runtime/core/task/darwin_syscall.c'
+      - 'runtime/host/darwin/fixed_native.c'
+      - 'runtime/host/darwin/gpu_metal.m'
+      - 'runtime/host/darwin/guest_primitives.c'
+      - 'runtime/host/darwin/host_abilities.*'
+      - 'runtime/host/darwin/launch.c'
+      - 'tests/matrix/darwin_compat.sh'
 
   live-darwin-images:
     script: |
@@ -1016,6 +1131,34 @@ tasks:
       - 'runtime/arch/aarch64/**/*'
       - 'runtime/arch/ir/**/*'
       - 'tests/arch/aarch64/test_ir_diff.c'
+
+  unit-host-emit:
+    script: |
+      set -eu
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      sh tests/arch/host_emit_unified.sh
+    inputs:
+      - 'runtime/abi/**/*'
+      - 'runtime/arch/aarch64/**/*'
+      - 'runtime/arch/x86_64/**/*'
+      - 'runtime/arch/emit/**/*'
+      - 'runtime/arch/ir/**/*'
+      - 'runtime/engine/wasm_jit/**/*'
+      - 'runtime/worker/cross_aarch64_elf.*'
+      - 'runtime/sources.txt'
+      - 'runtime/tools/sources.sh'
+      - 'runtime/tools/check_layout.sh'
+      - 'tests/arch/host_emit_unified.sh'
+      - 'tests/arch/wasm_jit_a1_interop.sh'
+      - 'tests/arch/ir_jit_cross_arch.sh'
+      - 'tests/arch/cross_aarch64_elf_smoke.sh'
+      - 'runtime/embed/js/wasm_stream_instrument.mjs'
+      - 'runtime/embed/js/vmia.mjs'
+      - 'tests/arch/aarch64/test_aarch64_asm.c'
+      - 'tests/arch/aarch64/test_ir_emit_aarch64.c'
+      - 'tests/arch/aarch64/test_wasm_jit_aarch64.c'
+      - 'tests/arch/x86_64/test_host_emit_x86_64.c'
+      - 'tests/core/check.h'
 
   # ---- 4c. Live Linux x86-64 via QEMU Alpine 3.21 snapshot (runs on any host with qemu) ------
   live-linux-x86_64-qemu:
@@ -1425,7 +1568,7 @@ tasks:
   check-quick:
     command: 'true'
     inputs: []
-    deps: ['layout', 'unit-host-gles', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
+    deps: ['layout', 'unit-host-gles', 'unit-aarch64-amx', 'unit-core', 'js-syntax', 'guest-gles-x86_64', 'guest-gles-aarch64']
 
   release-preflight:
     command: 'sh tests/release/preflight.sh'
@@ -1441,7 +1584,7 @@ tasks:
   live-macos:
     command: 'true'
     inputs: []
-    deps: ['live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-tcp-refusal', 'live-darwin-images', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate', 'live-darwin-snapshot-boundary']
+    deps: ['live-darwin-compat', 'live-darwin-shadow-gpu', 'live-darwin-shadow-audio', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-hv-gpu', 'live-darwin-hv-audio', 'live-darwin-hv-fork-exec', 'live-darwin-hv-threads', 'live-darwin-ir-jit-x86_64', 'live-darwin-rosetta-core', 'live-darwin-rosetta-gpu', 'live-darwin-rosetta-audio', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-darwin-tcp-refusal', 'live-darwin-images', 'live-darwin-gui', 'live-darwin-gdb', 'live-darwin-migrate', 'live-darwin-snapshot-boundary']
 
   live-cross-migrate:
     command: 'true'
@@ -1456,12 +1599,29 @@ tasks:
   ci-linux:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'check-linux-quick', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan', 'check-linux-leak', 'check-linux-static', 'check-linux-fuzz', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node', 'live-wasm32-distro']
+    deps: ['ci-linux-1', 'ci-linux-2', 'ci-linux-3']
+
+  # ci-linux in three shards of about equal time, one to a runner (suites.yml's linux matrix;
+  # runtime/refactor/53-merge-queue.md, section 6.7). Together they are ci-linux, each task once.
+  ci-linux-1:
+    command: 'true'
+    inputs: []
+    deps: ['check-linux-leak', 'check-linux-fuzz', 'unit-core-clang', 'unit-core-asan', 'unit-core-tsan']
+
+  ci-linux-2:
+    command: 'true'
+    inputs: []
+    deps: ['check-linux-static', 'check-linux-quick-wasm']
+
+  ci-linux-3:
+    command: 'true'
+    inputs: []
+    deps: ['check-quick', 'unit-host-emit', 'check-linux-quick-rest', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node', 'live-wasm32-distro']
 
   ci-macos:
     command: 'true'
     inputs: []
-    deps: ['check-quick', 'unit-aarch64-ir-diff', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node', 'live-wasm32-distro', 'live-wasm32-desktop-interop']
+    deps: ['check-quick', 'unit-aarch64-ir-diff', 'unit-host-emit', 'build-darwin-arm64', 'build-darwin-rosetta', 'live-darwin-compat', 'live-darwin-ir-jit-x86_64', 'live-darwin-shadow-fork-exec', 'live-darwin-shadow-threads', 'live-darwin-rosetta-core', 'live-darwin-rosetta-migrate', 'live-darwin-pack', 'live-darwin-detach-exec', 'live-wasm-node', 'live-wasm-mt-node', 'live-wasm-aarch64-node', 'live-wasm-aarch64-mt-node', 'live-wasm32-distro', 'live-wasm32-desktop-interop']
 
   ci-wine:
     command: 'true'

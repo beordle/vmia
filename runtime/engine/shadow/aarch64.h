@@ -68,6 +68,9 @@ typedef struct {
     // writable again, as the host calls it before a change of guest memory that may keep the
     // mapping (Windows). Zero: the change itself sets the pages' protection (macOS).
     int restore_on_invalidate;
+    // Non-zero when the host CPU supports native Apple Silicon AMX passthrough (probed dynamically
+    // by the host, e.g. darwin_host_probe_amx); zero traps AMX instructions to arch/aarch64/amx.c.
+    int host_amx;
     // `size` bytes of memory for a bank of code, readable, writable and executable (through
     // write_code), or NULL; and gives it back. NULL itself for a host that cannot generate code
     // (iOS, a W^X policy): the engine runs the threaded tier (arch/aarch64/threaded.h), and
@@ -106,6 +109,11 @@ typedef struct {
     // waits for another's translation of the same code does (engine/shadow/translation.h).
     void (*wait)(void);
     void (*wake)(void);
+    // Required: the host's monotonic clock, in nanoseconds (host_clock_monotonic_ns on a host). The
+    // engine's own pace (the watch's holds and audits, the kicks of request_reentry) runs on it, not on the guest's clock,
+    // which a restore moves (core/task/clock.h). The engine is part of no host, so it gets the
+    // clock here; the init refuses a host without one rather than pace on the guest's clock.
+    int64_t (*monotonic_ns)(void);
     // Optional. Interrupt a thread still pinning retired code so the host can send it through its
     // usual asynchronous trampoline at an exact guest instruction boundary.
     void (*request_reentry)(AArch64ThreadState *state);

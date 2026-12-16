@@ -42,6 +42,11 @@ const DarwinHostAbilities *darwin_host_abilities(void);
 // runtime's allow-jit entitlement on macOS; never on iOS outside a debugger. Probed once.
 bool darwin_host_probe_code(void);
 
+// Whether this host CPU executes Apple Silicon AMX instructions natively without SIGILL.
+// Probed once via a temporary SIGILL handler so non-Apple or virtualized CPUs fall back cleanly
+// to the portable pure-C AMX emulator.
+bool darwin_host_probe_amx(void);
+
 // The instance's first guest process ended with `status` (_exit's), or the instance cannot go on:
 // _exit where the worker owns its host process; otherwise the end hook (darwin_host_set_end) is
 // told, and the calling thread waits for ever. The other guest threads go on until their own

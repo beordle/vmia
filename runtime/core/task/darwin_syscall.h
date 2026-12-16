@@ -1,6 +1,8 @@
 #ifndef VMIA_CORE_DARWIN_SYSCALL_H
 #define VMIA_CORE_DARWIN_SYSCALL_H
 
+#include <stdatomic.h>
+
 #include "core/gpu/gpu.h"
 #include "core/guest.h"
 #include "core/host.h"
@@ -17,6 +19,7 @@ typedef struct {
     uint64_t dev, ino;
     uint32_t owner;
     char name[DARWIN_SANDBOX_STORAGE_LABEL_SIZE];
+    char root_path[DARWIN_PATH_MAX];
 } DarwinVaultLabel;
 
 struct DarwinSemaphoreWait;
@@ -39,7 +42,9 @@ enum {
     DARWIN_PORT_RECEIVE, DARWIN_PORT_SEMAPHORE, DARWIN_PORT_VOUCHER, DARWIN_PORT_SERVICE,
     DARWIN_PORT_THREAD, DARWIN_PORT_SET, DARWIN_PORT_REMOTE, DARWIN_PORT_IOKIT, DARWIN_PORT_SURFACE, DARWIN_PORT_DEAD,
     DARWIN_PORT_MEMORY_ENTRY, DARWIN_PORT_TASK_NAME, DARWIN_PORT_AUDIT_SESSION, DARWIN_PORT_FILEPORT,
-    DARWIN_PORT_TASK_ID_TOKEN,
+    DARWIN_PORT_TASK_ID_TOKEN, DARWIN_PORT_CONFIGD, DARWIN_PORT_DNSSD, DARWIN_PORT_CFPREFSD,
+    DARWIN_PORT_LIBINFO, DARWIN_PORT_LSD, DARWIN_PORT_XPC_STUB, DARWIN_PORT_PASTEBOARD, DARWIN_PORT_FSEVENTS,
+    DARWIN_PORT_TRUSTD,
 };
 
 typedef struct {
@@ -68,7 +73,7 @@ typedef struct {
     // Live diagnostic snapshot & per-thread lock-free syscall flight recorder.
     int64_t trace_syscall;
     int64_t trace_enter_ns;
-    uint64_t trace_arg0, trace_arg1, trace_pc, trace_fp;
+    uint64_t trace_arg0, trace_arg1, trace_arg5, trace_pc, trace_fp;
     unsigned trace_in_syscall;
     uint32_t trace_ring_pos;
     DarwinTraceEntry trace_ring[DARWIN_TRACE_RING];
@@ -88,6 +93,8 @@ typedef struct {
     uint8_t has_thread_ids;
     KernelCredentials thread_cred;
     uint8_t cancel_state; // bit 0: canceled, bit 1: cancel disabled
+    uint32_t suspend_count;
+    void *suspend_blocker; // KernelThreadBlocker * when self-suspended via thread_suspend
 } DarwinAbiThread;
 
 enum { DARWIN_WORKQ_WORKLOOPS_MAX = 1024 };
@@ -103,6 +110,7 @@ typedef struct {
     DarwinKevent event;
     uint64_t workloop;
     unsigned enabled, pending, dispatching, subscribed_notes;
+    uint8_t suppressed, vanished;
     unsigned process_watch;
     KernelProcessLifecycle lifecycle;
     struct KernelThreadBlocker *sync_waiter;
@@ -140,6 +148,9 @@ typedef struct {
     uint16_t mach_hash[DARWIN_WORKQ_HASH_SIZE];  // 0 = empty, idx + 1 = EVFILT_MACHPORT events[idx]
     uint16_t free_slots[DARWIN_WORKQ_EVENTS_MAX];
     uint16_t free_count;
+    // Lock-free signal staging for kernel_signal_post (called under KSYS_LOCK_SIGNALS).
+    _Atomic uint64_t signal_pending_bits;
+    _Atomic uint32_t signal_pending_counts[64];
 } DarwinWorkqueue;
 
 typedef struct {
@@ -185,8 +196,9 @@ enum {
     DARWIN_SERVICE_FLAG_NONE = 0,
     DARWIN_SERVICE_FLAG_WRITABLE_MEM = 1u << 0, // memory entries returned by this service may map RW
     DARWIN_SERVICE_FLAG_GRAPHICS = 1u << 1,     // graphics-capable external service
-    DARWIN_SERVICE_FLAG_CONNECTIONS = 1u << 2,  // accepts a new connection receive right
-    DARWIN_SERVICE_FLAG_NOTIFY = 1u << 3,       // host notification center, separate shared memory namespace
+    DARWIN_SERVICE_FLAG_CONNECTIONS = 1u << 2,    // accepts a new connection receive right
+    DARWIN_SERVICE_FLAG_NOTIFY = 1u << 3,         // host notification center, separate shared memory namespace
+    DARWIN_SERVICE_FLAG_IMMOVABLE_SEND = 1u << 4, // host send right cannot be transferred in a message descriptor
 };
 
 typedef struct {
@@ -218,6 +230,7 @@ typedef struct {
     int (*service_activity_ids)(int count, uint64_t *first);
     int (*service_lookup)(const char *name, uint32_t user, uint32_t *endpoint, uint32_t *flags);
     int (*service_has_graphics)(void);
+    int (*service_trace_enabled)(void);
     void (*trace_stderr)(const char *data, size_t size);
     int (*service_exchange)(uint32_t endpoint, uint32_t service_flags, void *message, uint32_t sent,
                             uint32_t capacity, uint32_t options);
@@ -304,6 +317,8 @@ typedef struct {
     uint32_t send_possible_notify; // MACH_NOTIFY_SEND_POSSIBLE target port name in this task
     uint8_t send_possible_armed;
     uint8_t counted_sender; // 1 if this remote port incremented channel->send_count
+    uint32_t dnssd_reply_port; // client receive port for built-in com.apple.dnssd.service XPC events
+    uint8_t cfprefsd_daemon;   // 1 for com.apple.cfprefsd.daemon, 0 for com.apple.cfprefsd.agent
 } DarwinPort;
 
 typedef struct {
@@ -315,13 +330,14 @@ typedef struct {
 typedef struct {
     uint64_t address;
     struct DarwinCondWait *waiters;
-    uint32_t lword, sword, preposts;
+    uint32_t lword, sword, preposts, prepost_seq;
 } DarwinCondQueue;
 
 typedef struct {
     uint64_t address;
     struct DarwinRwlockWait *waiters;
     uint32_t useq;
+    uint32_t max_lseq;
     uint32_t writer_lseq;
     int has_useq;
     int writer_active;
@@ -453,7 +469,9 @@ typedef struct {
         uint64_t queue_addr;
         uint64_t last_raw;
         int has_last;
-    } hid_queues[2]; // [0] = pointer, [1] = keyboard
+    } hid_queues[3]; // [0] = pointer/trackpad, [1] = keyboard, [2] = consumer/media keys
+    uint64_t hid_event_cursor;
+    int hid_event_cursor_init;
     uint64_t shared_event_page;
     uint64_t shared_event_next_trace_id;
     DarwinSharedEvent shared_events[DARWIN_SHARED_EVENTS_MAX];
@@ -467,10 +485,11 @@ typedef struct {
     uint8_t executable_uuid[16];
     DarwinRestartableRange restartable[64];
     DarwinMutexQueue mutexes[64];
-    DarwinCondQueue conds[64];
+    DarwinCondQueue conds[256];
     DarwinRwlockQueue rwlocks[64];
     struct {
         int kq;
+        uintptr_t kq_file;
         int16_t filter;
         uint16_t active;
         uint16_t flags;
@@ -489,16 +508,32 @@ typedef struct {
         uint64_t host_base, guest_base, size;
     } host_remaps[128];
     uint32_t host_remap_count;
+    uint32_t kevent_epoch;
+    uint32_t kevent_epoll_waiters;
+    uint16_t kevent_high;
     uint32_t port_slots;
     uint16_t port_hints[256]; // Slot hints only. Validate the live name even after restore or reuse.
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     KernelDarwinTaskPolicy local_policy; // standalone tasks without a process table
     DarwinWorkqueue workqueue;
+    void (*workqueue_signal)(struct KernelProcess *process, int linux_signal);
     KernelMutex abi_lock;
     int abi_lock_ready;
+    struct DarwinCfprefsdState *cfprefsd;
+    struct DarwinPasteboardState *pasteboard;
+    struct DarwinTrustdState *trustd;
+    char home[256];
+    char xpc_service_name[256];
+    char env_user[64];
+    char env_tmpdir[256];
+    struct {
+        char name[128];
+        uint64_t launched_ns;
+    } xpc_launched[16];
 } DarwinAbiState;
 
 void kernel_darwin_abi_init(struct KernelProcess *process);
+void kernel_darwin_set_env_meta(DarwinAbiState *state, char *const *envp, size_t envc);
 void kernel_darwin_initial_session(struct KernelTask *task, int32_t session);
 void kernel_darwin_abi_lock(struct KernelProcess *process);
 void kernel_darwin_abi_unlock(struct KernelProcess *process);

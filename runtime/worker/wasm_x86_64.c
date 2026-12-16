@@ -128,6 +128,14 @@
 
 enum {
     SLICE_BLOCKS = 4096,   // the most blocks of guest code a thread runs in one slice
+    // A native wasm guest is not preempted: it yields at its first system call once it has run this
+    // long in a slice (vmia_native_wasm_syscall), or at sched_yield (54-native-wasm-guest.md, 2.6).
+    NATIVE_WASM_SLICE_NS = 10 * 1000 * 1000,
+    // Reading the clock costs a fair part of a system call on wasm, so a guest's calls read it about
+    // once in this long: every call while they come slower, every so many (at most the stride's
+    // cap) while they come faster.
+    NATIVE_WASM_CLOCK_NS = 1000 * 1000,
+    NATIVE_WASM_CLOCK_STRIDE_MAX = 256,
     CACHE_BITS = 15,       // the module keeps 2^15 blocks, by guest address
     MAX_WASM_WORKERS = 16, // maximum M:N Web Workers / Node worker_threads
     HELPER_CACHE_BITS = 13,
@@ -233,6 +241,12 @@ struct WasmProcess {
     int native_wasm_restart;
     int64_t native_wasm_ret;
     uint32_t native_wasm_exec_gen;
+    // When the native wasm guest's current slice began (NATIVE_WASM_SLICE_NS), when its calls last
+    // read the clock, every how many calls they do (NATIVE_WASM_CLOCK_NS) and how many are left.
+    int64_t native_wasm_slice_began;
+    int64_t native_wasm_clock_read;
+    uint32_t native_wasm_clock_stride;
+    uint32_t native_wasm_clock_left;
 };
 
 static inline int is_aarch64(const WasmProcess *p) { return p && p->process.machine == GUEST_AARCH64; }
@@ -2764,7 +2778,7 @@ static int system_call(WasmThread *t) {
     if (result.exited) return end_thread(t, (int)result.value);
     if (t->process->native_wasm) return KERNEL_SLICE_YIELD;
     load_regs(t);
-    return -1;
+    return kernel_task_take_yield(task) ? KERNEL_SLICE_YIELD : -1;
 }
 
 // A safe point: the signals the thread may take delivered, or a stop or a freeze it is held in;
@@ -2910,6 +2924,7 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             kernel_current = NULL;
             return slice;
         }
+        self->native_wasm_slice_began = self->native_wasm_clock_read = kernel_clock_monotonic_ns();
         if (t->parked) {
             t->task.regs = &t->regs;
             GuestSyscallResult r = linux_aarch64_syscall(&t->task, &t->call);
@@ -3422,6 +3437,23 @@ int32_t vmia_native_wasm_sigreturn(uint32_t proc, uint64_t saved_mask) {
     return -1;
 }
 
+// Whether the native wasm guest's slice is over, asked at each of its system calls: the clock is
+// read at a stride that keeps its reads about NATIVE_WASM_CLOCK_NS apart.
+static int native_wasm_slice_over(WasmProcess *self) {
+    if (self->native_wasm_clock_left > 1) {
+        --self->native_wasm_clock_left;
+        return 0;
+    }
+    int64_t now = kernel_clock_monotonic_ns();
+    int64_t since = now - self->native_wasm_clock_read;
+    uint32_t stride = self->native_wasm_clock_stride ? self->native_wasm_clock_stride : 1;
+    if (since < NATIVE_WASM_CLOCK_NS / 2 && stride < NATIVE_WASM_CLOCK_STRIDE_MAX) stride *= 2;
+    else if (since > NATIVE_WASM_CLOCK_NS && stride > 1) stride /= 2;
+    self->native_wasm_clock_stride = self->native_wasm_clock_left = stride;
+    self->native_wasm_clock_read = now;
+    return now - self->native_wasm_slice_began >= NATIVE_WASM_SLICE_NS;
+}
+
 WASM_EXPORT("vmia_native_wasm_syscall")
 int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                                  uint64_t a4, uint64_t a5, int32_t *action_out, uint32_t *child_out) {
@@ -3470,6 +3502,8 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
     } else if (fork_child && result.value > 0) {
         if (child_out) *child_out = (uint32_t)(uintptr_t)fork_child;
         if (action_out) *action_out = 3; // forked
+    } else if (kernel_task_take_yield(task) || native_wasm_slice_over(self)) {
+        if (action_out) *action_out = 4; // the slice is over: yield at the return
     }
     return out_val;
 }

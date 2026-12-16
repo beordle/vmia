@@ -52,6 +52,12 @@ typedef struct GuestFdEventOps {
     int64_t (*control)(GuestFdTable *files, int queue, int operation, int fd, GuestFdEvent event);
     // Absolute guest monotonic time in ns, 0 for a nonblocking check or -1 for no deadline.
     int64_t (*wait)(GuestFdTable *files, int queue, GuestFdEvent *events, size_t capacity, int64_t deadline_ns);
+    // Optional: same as wait, but returns 0 immediately if *wake_gen != seen_gen (race-free wakeup
+    // for virtual filters multiplexed onto an epoll queue, e.g. Darwin kqueue EVFILT_USER).
+    int64_t (*wait_gen)(GuestFdTable *files, int queue, GuestFdEvent *events, size_t capacity, int64_t deadline_ns,
+                        const uint32_t *wake_gen, uint32_t seen_gen);
+    // Optional: wakes waiters sleeping in wait/wait_gen on `queue` (or all queues when queue < 0).
+    void (*wake)(GuestFdTable *files, int queue);
     int64_t (*poll)(GuestFdTable *files, GuestPollFd *fds, size_t count, int64_t *remaining_ns);
     int64_t (*poll_with)(GuestFdTable *files, GuestPollFd *fds, size_t count, int64_t *remaining_ns,
                          const GuestPollSource *source);

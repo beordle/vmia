@@ -155,9 +155,8 @@ typedef struct X86Block {
 typedef struct DirectPatch {
     uintptr_t patch_site;
     int32_t orig_rel32;
-    uint64_t target_rip;
-    size_t target_bytes;
-    struct DirectPatch *prev, *next;
+    uint16_t site_bank;
+    struct DirectPatch *s_prev, *s_next;
     struct X86Block *target;
     struct DirectPatch *t_prev, *t_next;
 } DirectPatch;
@@ -261,7 +260,8 @@ struct X86ShadowSpace {
     // translation.h), and what a thread that waits for one sleeps on.
     ShadowTranslations translations;
     KernelCond translated;
-    DirectPatch *patches;
+    DirectPatch *bank_out_patches[X86_MAX_BANKS];
+    uint64_t code_region_bits[64]; // 4096-bit 1 MiB region bloom bitmap for O(1) data-range skip
     CodePage *code_pages[X86_CODE_PAGE_BUCKETS];
     HybridPage *hybrid_pages[X86_HYBRID_PAGE_BUCKETS];
     int hybrid_tripped; // set when NX ping-pong circuit breaker demotes native pages back to Shadow

@@ -25,6 +25,7 @@
 #include "core/util/debug_options.h"
 #include "core/event/kernel_lock.h"
 #include "core/host_sync.h"
+#include "core/task/clock.h"
 #include "core/host.h"
 #include "core/snapshot/lazy.h"
 #include "core/task/sys_signal.h"
@@ -250,6 +251,7 @@ const char *darwin_x86_shadow_init(GuestMemory *memory, const X86InsnPolicy *pol
     if (slot != &probe) return "Darwin pthread slot is unavailable through x86 GS";
     x86_darwin_state_offset = (uint32_t)(state_key * sizeof(void *));
     X86ShadowHost host = {
+        .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
         .memory = memory,
         .allocate_code = allocate_code,
         .commit_code = commit_code,

@@ -247,6 +247,14 @@ static int take_local(int same_cpu, int (*emit)(void *, const void *, size_t), v
     long long frozen = host_clock_monotonic_ns();
 #endif
     int error = members(1);
+    if (error == -LINUX_EBUSY) {
+        // A process came (or went) between the list and the freeze: let this one go on and list
+        // again, so that the processes saved are those there once the instance is frozen.
+        kernel_snapshot_resume(&control_task);
+        InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
+        kernel_current = NULL;
+        return -LINUX_EAGAIN;
+    }
     if (error) return kernel_snapshot_fail(message, capacity, error, "session changed during local freeze");
     WindowsImage *image = served->image;
     MmSpace space = windows_memory_space(&image->memory, &image->allocations);
@@ -262,7 +270,7 @@ static int take_local(int same_cpu, int (*emit)(void *, const void *, size_t), v
     return error;
 }
 
-static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t), void *context, char *message,
+static int take_members(int same_cpu, int (*emit)(void *, const void *, size_t), void *context, char *message,
                         size_t capacity) {
     if (phase() == WIN_CHECKPOINT_RUN) InterlockedExchange(&windows_checkpoint->phase, WIN_CHECKPOINT_IDLE);
     if (phase() == WIN_CHECKPOINT_ABORT) {
@@ -326,6 +334,17 @@ static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t),
     for (unsigned i = 0; i < count; ++i)
         if (image[i].image.data) UnmapViewOfFile(image[i].image.data);
     return error;
+}
+
+// The members are listed before the freeze, which a lone process takes itself (take_local) and
+// checks again: when the instance changed in between, it is listed again, a few times at most.
+static int take_session(int same_cpu, int (*emit)(void *, const void *, size_t), void *context, char *message,
+                        size_t capacity) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        int error = take_members(same_cpu, emit, context, message, capacity);
+        if (error != -LINUX_EAGAIN) return error;
+    }
+    return kernel_snapshot_fail(message, capacity, -LINUX_EBUSY, "the instance's processes kept changing during the freeze");
 }
 
 // The process ends because a command said so: the client reads its answer first.

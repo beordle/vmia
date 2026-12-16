@@ -2080,8 +2080,29 @@ static int may_park(const KernelTask *task) {
 
 static void end_shared_wait(void *epoll, uint64_t index) { shared_epoll_end_wait(epoll, (uint32_t)index); }
 
-int64_t kernel_epoll_wait(KernelEpollRegistry *reg, GuestFdTable *files, int epfd, GuestFdEvent *events,
-                          size_t capacity, int64_t user_deadline_ns) {
+void kernel_epoll_wake(KernelEpollRegistry *reg, GuestFdTable *files, int epfd) {
+    if (!reg) return;
+    if (epfd >= 0 && files) {
+        GuestFileDescription *ep_ref = guest_fd_acquire(files, epfd);
+        if (ep_ref) {
+            const GuestFdResource *ep_res = guest_file_resource(ep_ref);
+            if (ep_res && ep_res->kind == GUEST_FILE_KERNEL && ep_res->ops == &epoll_ops) {
+                KernelEpoll *ep = ep_res->metadata;
+                kernel_wq_notify(&ep->ctrl_wq, GUEST_EVENT_IN);
+            }
+            guest_file_release(ep_ref);
+            return;
+        }
+    }
+    destroy_lock(reg);
+    for (KernelEpoll *ep = reg->epolls; ep; ep = ep->next)
+        kernel_wq_notify(&ep->ctrl_wq, GUEST_EVENT_IN);
+    destroy_unlock(reg);
+}
+
+int64_t kernel_epoll_wait_gen(KernelEpollRegistry *reg, GuestFdTable *files, int epfd, GuestFdEvent *events,
+                              size_t capacity, int64_t user_deadline_ns,
+                              const uint32_t *wake_gen, uint32_t seen_gen) {
     const GuestFdResource *ep_res = guest_fd_get(files, epfd);
     if (!ep_res) return -LINUX_EBADF;
     if (ep_res->kind != GUEST_FILE_KERNEL || ep_res->ops != &epoll_ops) return -LINUX_EINVAL;
@@ -2176,6 +2197,10 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, GuestFdTable *files, int epf
 
         if (count > 0 || user_deadline_ns == 0) {
             result = (int64_t)count;
+            break;
+        }
+        if (wake_gen && __atomic_load_n(wake_gen, __ATOMIC_ACQUIRE) != seen_gen) {
+            result = 0;
             break;
         }
         if (user_deadline_ns >= 0 && kernel_clock_monotonic_ns() >= user_deadline_ns) {
@@ -2275,6 +2300,7 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, GuestFdTable *files, int epf
         if (!any_ready_after_sub && (wait_sources & EPOLL_WAIT_SELECTIVE))
             shared_wait = shared_epoll_begin_wait(ep->shared, epoll_seen);
         if (epoll_seen != atomic_load(&epoll_wake->in)) any_ready_after_sub = 1;
+        if (wake_gen && __atomic_load_n(wake_gen, __ATOMIC_ACQUIRE) != seen_gen) any_ready_after_sub = 1;
         if (any_ready_after_sub) {
             shared_epoll_end_wait(ep->shared, shared_wait);
             unsubscribe_all(subs, nsubs);
@@ -2364,6 +2390,11 @@ int64_t kernel_epoll_wait(KernelEpollRegistry *reg, GuestFdTable *files, int epf
     kernel_blocker_destroy(&blocker);
     guest_file_release(ep_ref);
     return result;
+}
+
+int64_t kernel_epoll_wait(KernelEpollRegistry *reg, GuestFdTable *files, int epfd, GuestFdEvent *events,
+                          size_t capacity, int64_t user_deadline_ns) {
+    return kernel_epoll_wait_gen(reg, files, epfd, events, capacity, user_deadline_ns, NULL, 0);
 }
 
 // A poll of an epoll description also needs current host readiness. Sample once, then use the

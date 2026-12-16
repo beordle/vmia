@@ -9,8 +9,8 @@ name: release
 # Three channels (section 4):
 # - a new vX.Y.Z tag: the release. Its notes are the tag's section of CHANGELOG.md (no section, no
 #   release); published as GitHub's latest release, then mirrored to wisp.me/downloads (where
-#   VMIA_WISP_MIRROR is true) and the play.wisp.me page with its installers deployed from the same
-#   tag (site.yml);
+#   VMIA_WISP_MIRROR is true), the play.wisp.me page with its installers deployed from the same
+#   tag (site.yml), and the wisp.me homepage's badge moved to it (website.yml);
 # - the schedule (and a dispatch on main with nightly): main's commit, only when its suites
 #   (runtime.yml) passed on it, published as the prerelease under the tag nightly, which moves each
 #   night and is never GitHub's latest; no mirror, no site;
@@ -166,6 +166,11 @@ jobs:
   preflight:
     needs: [plan, check-hosts]
     if: needs.plan.outputs.channel != 'nightly'
+    # What release-preflight.yml's jobs ask for (live-handoff reads other runs' artifacts): a called
+    # workflow gets no more than its caller grants, and asking for more fails the run at startup.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/release-preflight.yml
     with:
       full: true
@@ -399,6 +404,7 @@ jobs:
   # shared project runners.
   publish-github:
     if: >-
+      !cancelled() && needs.bundle.result == 'success' &&
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.channel == 'release'
@@ -460,6 +466,7 @@ jobs:
   # Between the delete and the create (seconds) `--version nightly` finds nothing and says so.
   publish-nightly:
     if: >-
+      !cancelled() && needs.bundle.result == 'success' &&
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       needs.plan.outputs.channel == 'nightly'
@@ -508,6 +515,7 @@ jobs:
   publish-wisp:
     needs: [plan, publish-github]
     if: >-
+      !cancelled() && needs.publish-github.result == 'success' &&
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.channel == 'release' &&
@@ -529,9 +537,9 @@ jobs:
           path: ${{ runner.temp }}/verified
       - name: Upload and verify downloads on wisp.me
         env:
-          R2_ACCOUNT_ID: ${{ vars.WISP_R2_ACCOUNT_ID }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.WISP_R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.WISP_R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           aws --version
           sh runtime/embed/web/cloudflare/downloads/publish.sh "$VMIA_RELEASE_VERSION" "$RUNNER_TEMP/verified"
@@ -541,12 +549,29 @@ jobs:
   site:
     needs: [plan, publish-github]
     if: >-
+      !cancelled() && needs.publish-github.result == 'success' &&
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.channel == 'release'
     permissions:
       contents: read
     uses: ./.github/workflows/site.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit
+
+  # The wisp.me homepage, its version badge now this release (website.yml: main's website/, built
+  # and deployed from GitHub's hosted runner).
+  website:
+    needs: [plan, publish-github]
+    if: >-
+      !cancelled() && needs.publish-github.result == 'success' &&
+      github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
+      github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.channel == 'release'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/website.yml
     with:
       tag: ${{ github.ref_name }}
     secrets: inherit

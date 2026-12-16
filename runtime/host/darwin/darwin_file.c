@@ -366,8 +366,16 @@ static int file_statfs(void *object, KernelStatfs *out) { return host_file_ops.s
 static int64_t file_getxattr(void *object, const char *name, void *out, size_t size) {
     const DarwinFile *file = object;
     const ProxyFs *fs = proxy_of(file);
-    return fs ? proxy_fs_file_getxattr(fs, host_fd(file), name, out, size)
+    return fs ? proxy_fs_file_xattr(fs, host_fd(file), KXATTR_GET, name, out, size, 0)
               : host_file_ops.getxattr(inner(object), name, out, size);
+}
+
+static int64_t file_xattr(void *object, KernelXattrOperation op, const char *name, void *value, size_t size,
+                          unsigned flags) {
+    const DarwinFile *file = object;
+    const ProxyFs *fs = proxy_of(file);
+    return fs ? proxy_fs_file_xattr(fs, host_fd(file), op, name, value, size, flags)
+              : host_file_ops.xattr(inner(object), op, name, value, size, flags);
 }
 
 static int file_fsync(void *object, int data_only) {
@@ -468,6 +476,13 @@ static int file_backing(void *object, int64_t *host_file, uint64_t *offset, uint
     return host_file_ops.backing(inner(file), host_file, offset, size);
 }
 
+static int64_t file_time_granularity(void *object) {
+    DarwinFile *file = object;
+    return file->file.ops && file->file.ops->time_granularity
+               ? file->file.ops->time_granularity(file->file.metadata)
+               : -1;
+}
+
 const KernelFileOps darwin_file_ops = {
     .scope = KSCOPE_DESCRIPTION,
     // The stat is the host file's (a serial line's, the one exception, is no regular file).
@@ -484,6 +499,7 @@ const KernelFileOps darwin_file_ops = {
     .get_flags = file_get_flags,
     .stat = file_stat,
     .statfs = file_statfs,
+    .xattr = file_xattr,
     .getxattr = file_getxattr,
     .fsync = file_fsync,
     .chmod = file_chmod,
@@ -497,6 +513,7 @@ const KernelFileOps darwin_file_ops = {
     .view = file_view,
     .unview = file_unview,
     .backing = file_backing,
+    .time_granularity = file_time_granularity,
     .close = file_close,
 };
 

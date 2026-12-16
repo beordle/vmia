@@ -39,6 +39,21 @@ int host_memory_grow(int64_t handle, void *view, uint64_t from, uint64_t to) {
                                                                                                        : -LINUX_ENOSPC;
 }
 
+// A section's pages are committed or only reserved, and every view sees the same (the commit is
+// the section's): VirtualQuery on this process's view says which, a run at a time.
+int host_memory_extent(int64_t handle, void *view, uint64_t offset, uint64_t end, uint64_t *next, int *held) {
+    (void)handle;
+    *next = end, *held = 0;
+    if (offset >= end) return 0;
+    MEMORY_BASIC_INFORMATION info;
+    const unsigned char *at = (const unsigned char *)view + offset;
+    if (!VirtualQuery(at, &info, sizeof(info))) return -LINUX_EIO;
+    uint64_t stop = (uint64_t)((const unsigned char *)info.BaseAddress + info.RegionSize - (const unsigned char *)view);
+    *held = info.State == MEM_COMMIT;
+    if (stop > offset && stop < end) *next = stop;
+    return 0;
+}
+
 int host_memory_trim(int64_t handle, uint64_t size) {
     (void)handle, (void)size;
     return -LINUX_ENOTSUP;
@@ -61,3 +76,11 @@ void host_memory_close(int64_t handle) {
 // A guest's shared mapping maps the object itself (core/host_memory.h): nothing to bring or show.
 void host_memory_fetch(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }
 void host_memory_publish(int64_t handle, uint64_t offset, uint64_t length) { (void)handle, (void)offset, (void)length; }
+uint64_t host_memory_next_data(int64_t handle, uint64_t offset, uint64_t length) {
+    (void)handle;
+    return offset < length ? offset : length;
+}
+uint64_t host_memory_size(int64_t handle) {
+    (void)handle;
+    return UINT64_MAX;
+}

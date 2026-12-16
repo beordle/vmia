@@ -104,6 +104,15 @@ open_create_test:CreateTest.CreateExclusively
 utimes_test:UtimensatTest.InvalidNsec
 utimes_test:UtimensatTest.OmitNoop
 utimes_test:FutimesatTest.InvalidNsec
+deleted_test:DeletedTest.Utime
+deleted_test:DeletedTest.Chmod
+deleted_test:DeletedTest.Truncate
+deleted_test:DeletedTest.Fallocate
+deleted_test:DeletedTest.Replace
+fchdir_test:FchdirTest.Success
+fchdir_test:FchdirTest.InvalidFD
+fchdir_test:FchdirTest.NotDir
+fchdir_test:FchdirTest.FchdirWithOpath
 
 # fd
 dup_test:DupTest.Dup
@@ -182,6 +191,7 @@ timerfd_test:AllTimerTypes/TimerfdTest.IsInitiallyStopped/CLOCK_MONOTONIC
 timerfd_test:AllTimerTypes/TimerfdTest.IllegalPread/CLOCK_MONOTONIC
 timerfd_test:AllTimerTypes/TimerfdTest.IllegalPwrite/CLOCK_MONOTONIC
 timerfd_test:AllTimerTypes/TimerfdTest.IllegalWrite/CLOCK_MONOTONIC
+timerfd_test:AllTimerTypes/TimerfdTest.IsInitiallyStopped/CLOCK_BOOTTIME
 inotify_test:Inotify.IllegalPread
 inotify_test:Inotify.IllegalPwrite
 inotify_test:Inotify.InitFlags
@@ -194,6 +204,15 @@ ioctl_test:IoctlTest.FIONCLEXSucceeds
 ioctl_test:IoctlTest.FIOASYNCSucceeds
 splice_test:TeeTest.RegularFile
 splice_test:TeeTest.SamePipe
+fifo_test:FifoTest.MknodAtFIFO
+fifo_test:FifoTest.Fifo
+fifo_test:FifoTest.FifoOtrunc
+fifo_test:FifoTest.FifoOpenRDWR
+ppoll_test:PpollTest.InvalidFds
+ppoll_test:PpollTest.InvalidTimeoutNegative
+ppoll_test:PpollTest.InvalidMaskSize
+pselect_test:PselectTest.InvalidTimeoutNotNormalized
+pselect_test:PselectTest.EmptySigMaskInvalidMaskSize
 
 # mem
 mmap_test:MMapTest.SmallMap
@@ -240,6 +259,7 @@ msync_test:All/MsyncFullParamTest.NormallySucceeds/0
 msync_test:All/MsyncFullParamTest.UnalignedLengthSucceeds/0
 msync_test:All/MsyncFullParamTest.UnalignedAddressFails/0
 msync_test:All/MsyncFullParamTest.InvalidateUnlockedSucceeds/0
+mlock_test:MremapLockedTest.Basic
 
 # proc
 fork_test:ForkTest.Simple
@@ -274,6 +294,22 @@ arch_prctl_test:ArchPrctlTest.GetSetFS
 priority_test:GetpriorityTest.Implemented
 priority_test:GetpriorityTest.ValidWho
 priority_test:SetpriorityTest.NiceSucceeds
+wait_test:Waiters/WaitAnyChildTest.Fork/0
+wait_test:Waiters/WaitAnyChildTest.WaitWNOHANG/1
+wait_test:Waiters/WaitAnyChildTest.BadOption/0
+wait_test:Waiters/WaitSpecificChildTest.NormalExit/1
+wait_test:Waiters/WaitSpecificChildTest.MultipleForkOutOfOrder/0
+wait_test:Waiters/WaitSpecificChildTest.SiblingChildren/1
+wait_test:WaitTest.SignalExit
+wait_test:WaitTest.WaitidOptions
+wait_test:WaitTest.WaitidWNOWAIT
+proc_test:ProcSelfTest.IsThreadGroupLeader
+proc_test:ProcThreadSelfTest.Basic
+proc_test:ProcPidMem.Read
+proc_test:ProcSelfFd.OpenFd
+proc_test:ProcSelfFdInfo.Flags
+proc_test:ProcTask.InvalidTaskNames
+proc_test:ProcPidStatusTest.HasBasicFields
 
 # sig
 sigprocmask_test:SigProcMaskTest.NullAddress
@@ -314,6 +350,7 @@ exceptions_test:ExceptionTest.Int3Normal
 fpsig_fork_test:FPSigTest.Fork
 fpsig_fork_test:FPSigTest.ForkWithZeroMxcsr
 sigreturn_test:SigIretTest.BadHandler
+fpsig_nested_test:FPSigTest.NestedSignals
 
 # time
 clock_gettime_test:ClockGettime.RealtimeWorks
@@ -381,6 +418,15 @@ socket_unix_unbound_filesystem_test:AllUnixDomainSockets/UnboundFilesystemUnixSo
 socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.AutoBindSuccess/0
 socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.GetSockNameFullLength/0
 udp_bind_test:UdpBindTest/SendtoTest.Sendto/0
+readv_socket_test:ReadvSocketTest.ReadOneBufferPerByte_SeqPacketSocket
+readv_socket_test:ReadvSocketTest.BadIovecBase_StreamSocket
+readv_socket_test:ReadvSocketTest.WouldBlock_DgramSocket
+socket_unix_stream_test:AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/0
+socket_unix_stream_test:AllUnixDomainSockets/StreamUnixSocketPairTest.ZeroLengthRecvPeerShutdown/0
+socket_unix_dgram_local_test:DgramUnixSockets/NonStreamSocketPairTest.SinglePeek/0
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/SeqpacketUnixSocketPairTest.ReadOneSideClosed/0
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.RecvMsgTooLarge/0
+socket_stream_blocking_local_test:BlockingStreamUnixSockets/BlockingStreamSocketPairTest.SendMsgTooLarge/0
 
 # creds
 uidgid_test:UidGidTest.Getuid

@@ -40,6 +40,33 @@ The first public development line. Everything below is new to users of this repo
 - A nightly prerelease of `main` under the tag `nightly`, built only from a commit whose suites
   passed: `install.sh --version nightly`, `install.ps1 -Version nightly`. Default installs never
   get it.
+- Cross-architecture IR JIT memory fast paths (`emit_aarch64.c`, `emit_x86_64.c`, `ir_jit_fast.h`):
+  intra-block base+displacement TLB envelope coalescing (256-byte sliding envelopes collapsing
+  consecutive same-base scalar/vector/stack accesses to 1 native instruction), contiguous non-CoW
+  RW superpage extent bypass (`rw_ext`) allowing unaligned cross-4 KiB reads/writes without slow
+  traps, and a dedicated thread-stack superpage fast lane (`stk_ext`) for main, pthread, and
+  goroutine stacks.
+- A homepage at <https://wisp.me/> (and <https://wisp.me/zh/> in Chinese): what vmia is, the
+  install commands, performance numbers from the nightly matrix and what it is not; it replaces
+  the unrelated demo that was there. Deployed on each change to `website/` and each release.
+  It also draws how vmia is built, where a snapshot has been resumed (from
+  `tests/migrate/MATRIX.json`, the tests' own record, so each cell names the test that shows it),
+  a five-way performance comparison (bars say "measuring" until the nightly matrix has the
+  numbers) and what other ways of running Linux programs ask of you, with a source for each claim.
+
+- Cross-architecture Linux ELF execution via the native IR JIT (`ir-jit`): AArch64 Linux programs
+  run directly on x86-64 Linux (`vmia run`), and x86-64 Linux programs run natively on Apple Silicon
+  macOS without Rosetta 2 (`vmia run --engine ir-jit`, or automatically under default `--engine auto`
+  when Rosetta 2 is absent or `vmia` is a thin `arm64` build), including dynamic linking
+  (`PT_INTERP`, `dlopen`), `fork`/`vfork`/`execve`, `pthreads`, Linux signal frames
+  (`rt_sigaction`/`sigaltstack`), and a lock-free cross-process shared machine-code cache
+  (`IrJitShare`) with deterministic `.so` base-address hinting, ASLR-safe `$VMIA_HOME` disk
+  persistence across invocations, a 16-entry inline Return Address Stack (RAS), 2-instruction
+  zero-memory-traffic native self-loop latches, cross-block vector register pinning (`v8..v15` /
+  `xmm8..xmm15`, keeping 256-bit `YMM0..3` / `V0..V7` resident across chained blocks and self-loops)
+  paired with block-local SSA `IR_V128` vector register allocation (`v16..v31` / `xmm4..xmm15`) and
+  intra-block vector state forwarding, and native host lowering for packed integer/media SIMD,
+  256-bit AVX/AVX2, FMA3, and hardware `CRC32C` / AES-NI / `PCLMULQDQ` instructions.
 
 ### Changed
 
@@ -47,6 +74,24 @@ The first public development line. Everything below is new to users of this repo
   version as the archives, no longer from `main`.
 - The macOS archive's `vmia` is universal: AArch64 guests natively on Apple Silicon, x86-64 guests
   (and the browser page's snapshots) under Rosetta, and natively on an Intel Mac.
+- A sparse file in tmpfs (`truncate -s 1T /dev/shm/f`, or a write far past the end) costs the
+  pages written, no longer its whole size in host memory: on Linux, macOS and Windows (where a
+  write far past the end commits only the pages written, and a mapping of the file commits a page
+  when the program first touches it, not the file's size at `mmap`; a touch past the end of the file
+  is `SIGBUS`, and a system call's copy there `EFAULT` on every host), and in WebAssembly as far
+  as its object reaches; reading it, saving it in a snapshot and
+  `SEEK_DATA`/`SEEK_HOLE` find its holes; a damaged snapshot that names such a file, or a run of
+  bytes it does not hold, is restored or refused at once.
+- macOS, x86-64 guests: a program linked at a fixed address below 4 GiB (0x400000, 0x1000000) can
+  run, where the x86_64 `vmia` used to refuse it ("Darwin cannot map this ELF at its linked
+  address"); a snapshot of an instance with a child process restores on the Mac it was taken on;
+  and a snapshot no longer times out waiting for a child forked just before it.
+
+### Fixed
+
+- After `vmia restore`, every process of the instance reads the restored monotonic clock: a
+  `vmia exec` process and a program the restored guest started with `posix_spawn` read the host's
+  before, which could be seconds to days apart from (and behind) the rest of the instance.
 
 ### Known limitations
 

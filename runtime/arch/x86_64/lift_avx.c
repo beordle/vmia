@@ -247,18 +247,50 @@ static void halves(Lift *l, unsigned op) {
 
 // ---- Through the helpers --------------------------------------------------------------------------
 
+static IrValue permute_qpair(Lift *l, IrValue lo, IrValue hi, unsigned s0, unsigned s1) {
+    IrValue h0 = (s0 & 2u) ? hi : lo;
+    IrValue h1 = (s1 & 2u) ? hi : lo;
+    if ((s0 & 2u) == (s1 & 2u)) {
+        unsigned sh = ((s0 & 1u) ? 0x0eu : 0x04u) | (((s1 & 1u) ? 0x0eu : 0x04u) << 4);
+        return sh == 0xe4u ? h0 : ir_vec_imm(l->b, IR_VSHUF32, h0, sh);
+    }
+    if ((s0 & 1u) == 0 && (s1 & 1u) == 0) return ir_vec(l->b, IR_VUNPCKL, 3, h0, h1);
+    if ((s0 & 1u) == 1 && (s1 & 1u) == 1) return ir_vec(l->b, IR_VUNPCKH, 3, h0, h1);
+    IrValue a0 = (s0 & 1u) ? ir_vec_imm(l->b, IR_VBSHR, h0, 8) : h0;
+    IrValue a1 = (s1 & 1u) ? ir_vec_imm(l->b, IR_VBSHR, h1, 8) : h1;
+    return ir_vec(l->b, IR_VUNPCKL, 3, a0, a1);
+}
+
+static IrValue permute_dwords128(Lift *l, IrValue lo, IrValue hi, IrValue idx,
+                                 IrValue m7, IrValue mul4, IrValue add0123, IrValue x10) {
+    IrBlock *b = l->b;
+    IrValue k = ir_bin(b, IR_AND, idx, m7);
+    IrValue bidx = ir_vec(b, IR_VADD, 2, ir_vec(b, IR_VMUL, 2, k, mul4), add0123);
+    IrValue r0 = ir_vec(b, IR_VSWIZZLE, 0, lo, bidx);
+    IrValue r1 = ir_vec(b, IR_VSWIZZLE, 0, hi, ir_bin(b, IR_XOR, bidx, x10));
+    return ir_bin(b, IR_OR, r0, r1);
+}
+
 // VPERMD, VPERMPS (map 2 36, 16), VPERMQ, VPERMPD (map 3 00, 01): 256 bits only.
 static void permute(Lift *l, int qwords) {
     IrValue lo, hi;
     source(l, 1, &lo, &hi);
-    lift_put(l, X86_AVX_SLOT_B, lo);
-    lift_put(l, X86_AVX_SLOT_B + 16, hi);
-    if (!qwords) {
-        lift_put(l, X86_AVX_SLOT_A, xmm(l, vvvv(l)));
-        lift_put(l, X86_AVX_SLOT_A + 16, ymmh(l, vvvv(l)));
+    if (qwords) {
+        unsigned imm = imm8(l);
+        IrValue out_lo = permute_qpair(l, lo, hi, imm & 3u, (imm >> 2) & 3u);
+        IrValue out_hi = permute_qpair(l, lo, hi, (imm >> 4) & 3u, (imm >> 6) & 3u);
+        set_ymm(l, reg_of(l), out_lo, out_hi);
+        return;
     }
-    uint64_t desc = (qwords ? X86_AVX_PERMQ : X86_AVX_PERMD) | reg_of(l) << 8 | (uint64_t)(qwords ? imm8(l) : 0) << 16;
-    call(l, &x86_avx_helper, desc, K64(l, 0), K64(l, 0));
+    IrBlock *b = l->b;
+    unsigned v = vvvv(l);
+    IrValue m7 = ir_vec(b, IR_VSPLAT, 2, lift_const(l, IR_I32, 7u), IR_NONE);
+    IrValue mul4 = ir_vec(b, IR_VSPLAT, 2, lift_const(l, IR_I32, 0x04040404u), IR_NONE);
+    IrValue add0123 = ir_vec(b, IR_VSPLAT, 2, lift_const(l, IR_I32, 0x03020100u), IR_NONE);
+    IrValue x10 = ir_vec(b, IR_VSPLAT, 0, lift_const(l, IR_I32, 0x10u), IR_NONE);
+    IrValue out_lo = permute_dwords128(l, lo, hi, xmm(l, v), m7, mul4, add0123, x10);
+    IrValue out_hi = permute_dwords128(l, lo, hi, ymmh(l, v), m7, mul4, add0123, x10);
+    set_ymm(l, reg_of(l), out_lo, out_hi);
 }
 
 // VBLENDVPS, VBLENDVPD, VPBLENDVB (map 3 4A, 4B, 4C): the mask is the register in imm8's bits 4..7.

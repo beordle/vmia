@@ -100,6 +100,7 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$here/window_fault.c" -o "$out/window_fault_pie"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/tmpfile.c" -o "$out/tmpfile"
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/rw_whole.c" -o "$out/rw_whole"
+"$zig" cc -target x86_64-linux-musl -O1 -static "$here/sparse.c" -o "$out/sparse"
 "${CC:-cc}" -O1 "$here/copy.c" -o "$out/copy"
 "${CC:-cc}" -O1 "$here/timers.c" -o "$out/timers"
 # Clocks, sleeps, getrandom, pipe2, timerfd and sched_yield, which core answers on every host.
@@ -182,6 +183,12 @@ fi
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_fdset_words.c" -o "$out/select_fdset_words"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/select_timeval.c" -o "$out/select_timeval"
 "$zig" cc -target x86_64-linux-musl -O1 -static -fPIE -pie "$fixtures/madvise_discard.c" -o "$out/madvise_discard"
+# Cross-architecture AArch64 guest + multi-segment PIC .so fixtures for Path B2 IR-JIT on x86-64 Linux.
+"$zig" cc -target aarch64-linux-musl -O2 -static -fPIE -pie -pthread "$here/cross_aarch64.c" -o "$out/cross_aarch64"
+"$zig" cc -target aarch64-linux-musl -O2 -shared -fPIC -nostdlib -DDSO_SEED=0x1111222233334444ULL -DDSO_PAD=16384 \
+    -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_alpha.so"
+"$zig" cc -target aarch64-linux-musl -O2 -shared -fPIC -nostdlib -DDSO_SEED=0x5555666677778888ULL -DDSO_PAD=32768 \
+    -Wl,-e,dso_entry "$here/cross_aarch64.c" -o "$out/liba64_beta.so"
 # Code that changes as it runs, as a JIT compiler's.
 "$zig" cc -target x86_64-linux-musl -O1 -static "$here/jit.c" -o "$out/jit"
 # Direct calls and returns, which a translation may follow into the callee (follow.c).
@@ -411,6 +418,16 @@ for program in smoke smoke_pie smoke_dynamic; do
 done
 expect lazy-readers-host 0 timeout 15 "$out/snapshot" lazy-readers
 expect_line lazy-readers-host stdout 'readers done'
+peer_clock_host() {
+    rm -f "$out/peer-clock-host.time" "$out/peer-clock-host.time.spawn"
+    "$out/snapshot" peer-clock "$out/peer-clock-host.time" &
+    reader=$!
+    "$out/snapshot" clock-now "$out/peer-clock-host.time"
+    wait "$reader"
+}
+expect peer-clock-host 0 peer_clock_host
+expect_line peer-clock-host stdout 'peer clock kept'
+expect_line peer-clock-host stdout 'spawned clock kept'
 expect spawn-host 0 "$out/spawn"
 expect fork-blocked-host 0 timeout 60 "$out/fork_blocked"
 expect exec-blocked-host 0 timeout 60 "$out/fork_blocked" exec
@@ -1178,6 +1195,15 @@ if selected shadow-rw-whole && ! cmp -s "$out/shadow-rw-whole-native.out" "$out/
     printf 'shadow-rw-whole: FAILED (output differs from the host kernel'"'"'s)\n'
     diff "$out/shadow-rw-whole-native.out" "$out/shadow-rw-whole.out" | head -n 10 | sed 's/^/    /'
     failed="$failed shadow-rw-whole-output"
+fi
+# Files of terabytes that hold a few bytes, in tmpfs (tests/linux/sparse.c): they cost what they
+# hold, and what a shrink took reads as zero again, against the host kernel's answer.
+expect shadow-sparse-native 0 "$out/sparse"
+expect shadow-sparse 0 $run --root / "$out/sparse"
+if selected shadow-sparse && ! cmp -s "$out/shadow-sparse-native.out" "$out/shadow-sparse.out"; then
+    printf 'shadow-sparse: FAILED (output differs from the host kernel'"'"'s)\n'
+    diff "$out/shadow-sparse-native.out" "$out/shadow-sparse.out" | head -n 10 | sed 's/^/    /'
+    failed="$failed shadow-sparse-output"
 fi
 # copy_file_range, sendfile and posix_fadvise (tests/linux/copy.c) as the host kernel answers them,
 # on a host directory (whose files the host copies between) and on the instance's /tmp (tmpfs).
@@ -2005,6 +2031,29 @@ for program in snapshot snapshot_dynamic; do
         failed="$failed $test_name-continued"
     fi
 done
+# One instance has one monotonic clock, which the restore sets (core/task/clock.h): a process that
+# joins the restored instance by itself (`vmia exec`, which a worker of the zygote's runs) and a
+# program the restored process starts with posix_spawn (also a worker of the zygote's, forked before
+# the restore) read it, not the host's. A second between the snapshot and the restore puts the two
+# that far apart; each process compares a time the other wrote with its own clock read after.
+test_name=shadow-snapshot-peer-clock
+snapshot_run "$test_name" ready --cpu x86-64-v2 --root / "$out/snapshot" peer-clock "$out/$test_name.time"
+peer_clock() {
+    rm -f "$out/$test_name.time" "$out/$test_name.time.spawn"
+    sleep 1
+    $restore --name "$test_name" --root / "$out/$test_name.snap" &
+    restored=$!
+    tries=0
+    until "$vmia" exec "$test_name" "$out/snapshot" clock-now "$out/$test_name.time" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -le 200 ] || break
+        sleep 0.05
+    done
+    wait "$restored"
+}
+expect "$test_name" 0 peer_clock
+expect_line "$test_name" stdout 'peer clock kept'
+expect_line "$test_name" stdout 'spawned clock kept'
 # Under a root of its own the worker is confined (refactor/45-sandbox.md: Landlock where the kernel
 # has it, which `--root /` turns off): a restore reads the snapshot it names all the same, a lazy
 # one pages it in, and the worker's seccomp filter lets the kernel go on with a sleep a stop
@@ -2180,6 +2229,31 @@ if [ -n "${VMIA_TEST_ROOTFS:-}" ]; then
 else
     printf 'snapshot-processes: skipped (needs VMIA_TEST_ROOTFS)\n'
 fi
+# The processes a snapshot holds are those the instance has once it is frozen, not those of a list
+# taken before (refactor/11-snapshot.md, "会话快照模型"): the guest has no child when the snapshot
+# begins and forks one before the freeze, in the gap --debug snapshot-hold holds open (the worker
+# says so on stderr and waits for another process). The snapshot is a session of both, not a
+# refusal of the child as "another process".
+test_name=snapshot-fork-before-freeze
+if selected "$test_name"; then
+    for kind in .snap -run.out -run.err -snapshot.out -snapshot.err .fork .go; do rm -f "$out/$test_name$kind"; done
+    $run --name "$test_name" --debug snapshot-hold --cpu x86-64-v2 --root / "$out/snapshot" fork-later \
+        "$out/$test_name.fork" "$out/$test_name.go" >"$out/$test_name-run.out" 2>"$out/$test_name-run.err" </dev/null &
+    guest=$!
+    if wait_line "$out/$test_name-run.out" ready; then
+        timeout 30 "$vmia" snapshot "$test_name" "$out/$test_name.snap" \
+            >"$out/$test_name-snapshot.out" 2>"$out/$test_name-snapshot.err" </dev/null &
+        snapshot=$!
+        wait_line "$out/$test_name-run.err" 'snapshot-hold: waiting' && touch "$out/$test_name.fork"
+        wait "$snapshot" || :
+    fi
+    kill -9 "$guest" 2>/dev/null || :
+    wait "$guest" 2>/dev/null || :
+    touch "$out/$test_name.go"
+fi
+expect "$test_name" 0 $restore --root / "$out/$test_name.snap"
+expect_line "$test_name" stdout 'child 7'
+expect_line "$test_name" stdout PASSED
 # What a snapshot cannot hold is refused, and the guest goes on: a shared file mapping, and the
 # host's own CPU unless the snapshot may restore only on this CPU.
 test_name=snapshot-host-cpu
@@ -2508,6 +2582,8 @@ expect serial-guest-name 125 $run --root / --serial /dev/null /dev/ttyS0 /bin/tr
 expect_line serial-guest-name stderr 'vmia: --serial /dev/null /dev/ttyS0: the guest.s port is /dev/ttyUSBn or /dev/ttyACMn'
 expect worker-usage 2 "$vmia" run
 expect worker-missing-program 125 $run --root / "$out/does-not-exist"
+expect irjit-aarch64-closure 0 $run --root / "$out/cross_aarch64" "$out"
+expect_line irjit-aarch64-closure stdout 'AARCH64_ON_X86_64_LINUX_OK'
 
 flaky_done
 if [ -n "$failed" ]; then

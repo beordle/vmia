@@ -29,6 +29,12 @@ enum {
 int worker_spawn(pid_t *pid, const char *worker, int broker, int lifetime, int start, int restore, int checkpoint,
                  int checkpoint_control, int ready, const int streams[3]);
 
+// Configures an optional persistent IR-JIT cache file path for the instance's first worker
+// (opened outside the App Sandbox on WORKER_CACHE_READ_FD / WORKER_CACHE_WRITE_FD and atomically
+// renamed into place by `worker_commit_pending_cache()` once the worker exits).
+void worker_set_ir_jit_cache(const char *cache_path);
+void worker_commit_pending_cache(void);
+
 // The gate. CHECKPOINT_SAVE_SAME_CPU asks for a snapshot of a guest that sees the host's own CPU
 // (--cpu host), which only a machine with the same CPU restores (vmia snapshot --same-cpu).
 enum { CHECKPOINT_SAVE = 'S', CHECKPOINT_SAVE_SAME_CPU = 's', CHECKPOINT_READY = 'R', CHECKPOINT_COMMIT = 'C',

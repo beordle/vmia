@@ -28,21 +28,30 @@ static uint64_t image_end(const LinuxAddressSpace *space, const ElfImage *image,
     return (last.start.value + last.size + bias + mask) & ~mask;
 }
 
-// The vDSO, a one-page image.
-static int64_t install_vdso(LinuxAddressSpace *space) {
+// The vDSO, a one-page image built for the guest binary's architecture (`prog_machine`).
+static int64_t install_vdso(LinuxAddressSpace *space, GuestMachine prog_machine) {
     size_t page = space->memory.page_size;
     int64_t address = linux_memory_reserve(space, 0, page, 0);
     if (address < 0) return address;
     void *vdso = guest_memory_data(&space->memory, (uint64_t)address);
-#if defined(__aarch64__)
-    if (guest_vdso_build(vdso, page, GUEST_AARCH64, 0xd4000001u)) return -LINUX_ENOMEM;
-#else
-    if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
-#endif
+    if (prog_machine == GUEST_AARCH64) {
+        if (guest_vdso_build(vdso, page, GUEST_AARCH64, 0xd4000001u)) return -LINUX_ENOMEM;
+    } else {
+        if (guest_vdso_build(vdso, page, GUEST_X86_64, GUEST_VDSO_X86_SYSCALL)) return -LINUX_ENOMEM;
+    }
     int error = linux_memory_protect(space, (uint64_t)address, page, PROT_READ | PROT_EXEC);
     if (error) return error;
-    MmSpace view = linux_memory_view(space);
-    guest_vdso_clock_attach(&view, space->lock, (GuestAddress){(uint64_t)address}, VDSO_VERSION);
+#if defined(__aarch64__)
+    if (prog_machine == GUEST_AARCH64) {
+        MmSpace view = linux_memory_view(space);
+        guest_vdso_clock_attach(&view, space->lock, (GuestAddress){(uint64_t)address}, VDSO_VERSION);
+    }
+#else
+    if (prog_machine == GUEST_X86_64) {
+        MmSpace view = linux_memory_view(space);
+        guest_vdso_clock_attach(&view, space->lock, (GuestAddress){(uint64_t)address}, VDSO_VERSION);
+    }
+#endif
     return address;
 }
 
@@ -73,8 +82,17 @@ int linux_program_install(LinuxAddressSpace *space, Instance *instance, LinuxPre
         interpreter_base.value = (program->interpreter.regions[0].start.value & ~mask) + (uint64_t)interpreter_bias;
     }
 
-    int64_t vdso = install_vdso(space);
+    GuestMachine host_machine =
+#if defined(__aarch64__)
+        GUEST_AARCH64;
+#else
+        GUEST_X86_64;
+#endif
+    GuestMachine prog_machine = host_machine;
+    (void)elf_machine(exec->contents.data, exec->contents.size, &prog_machine);
+    int64_t vdso = install_vdso(space, prog_machine);
     if (vdso < 0) return (int)vdso;
+    out->vdso = (uint64_t)vdso;
     unsigned char random[16];
     if (getrandom(random, sizeof(random), 0) != sizeof(random)) return -LINUX_EIO;
     GuestAddress sp;

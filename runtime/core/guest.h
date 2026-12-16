@@ -24,6 +24,7 @@ enum {
     GUEST_NO_EXEC = 2048,      // a mapped view whose maximum protection excludes execute
     GUEST_MAY_NOT_SHIFT = 12,   // shifted GUEST_READ/WRITE/EXEC that mprotect cannot add
     GUEST_IMAGE_COPY = 32768,   // shared, immutable image bytes with no external backing to reopen
+    GUEST_PERMANENT = 65536,    // permanent kernel-owned mapping (commpage/vDSO): immutable and non-unmappable
 };
 
 // Guest file identity and byte position at the start of a VMA. Independent of the
@@ -31,6 +32,10 @@ enum {
 typedef struct {
     GuestFileDescription *file;
     uint64_t offset, dev, ino;
+    // Where `file` ends now (its size), UINT64_MAX when it cannot say: what the file layer that made
+    // the mapping (mm_file_mapping) gives, so that guest memory's checks stop a shared mapping at the
+    // end of its file without knowing files (guest_memory.c, within_file). NULL with no file.
+    uint64_t (*end)(const GuestFileDescription *file);
 } GuestMapping;
 
 typedef struct {

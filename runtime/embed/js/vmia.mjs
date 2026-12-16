@@ -494,7 +494,7 @@ export class Vmia {
     );
     const openAct = this.#view().getInt32(entry.actionPtr, true);
     if (openAct === 1) throw new Exit(Number(fd & 0xffn));
-    if (openAct !== 0 || fd < 0n) return null;
+    if ((openAct !== 0 && openAct !== 4) || fd < 0n) return null;
     const readBuf = base + 4096;
     const chunkCap = 61440;
     const chunks = [];
@@ -508,7 +508,7 @@ export class Vmia {
         );
         const readAct = this.#view().getInt32(entry.actionPtr, true);
         if (readAct === 1) throw new Exit(Number(n & 0xffn));
-        if (readAct !== 0) { readErr = true; break; }
+        if (readAct !== 0 && readAct !== 4) { readErr = true; break; }
         if (n === -4n || n === -512n) continue; // -EINTR / -ERESTARTSYS
         if (n < 0n) { readErr = true; break; }
         if (n === 0n) break;
@@ -534,6 +534,15 @@ export class Vmia {
   #nativeWasmInitDylink(proc, entry) {
     if (!entry.pendingDylinkInit) return true;
     entry.pendingDylinkInit = false;
+    entry.inInit = (entry.inInit || 0) + 1;
+    try {
+      return this.#nativeWasmInitDylinkBody(proc, entry);
+    } finally {
+      entry.inInit--;
+    }
+  }
+
+  #nativeWasmInitDylinkBody(proc, entry) {
     const ctx = entry.dylink;
     if (entry.pendingSnapRestore) {
       const snap = entry.pendingSnapRestore;
@@ -755,7 +764,7 @@ export class Vmia {
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
         mappedBytes: mem.buffer.byteLength >>> 0,
         instrumented: res.instrumented, stats: res.stats,
-        pendingFork: null, parked: false, parkedCall: null, snapCaptured: false,
+        pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
         dylink, dylinkInfo, isPicMain, isSharedMem, pendingDylinkInit, pendingSnapRestore,
         dlScratchBase: 0, guestWorkers: new Set(),
       });
@@ -1270,9 +1279,11 @@ export class Vmia {
           return -1n;
         }
         let r;
+        entry.inInit = (entry.inInit || 0) + 1;
         try {
           r = entry.dylink.loadLibrary(name, Number(b1) | 0, true);
         } finally {
+          entry.inInit--;
           this.#nativeWasmSyncMapped(proc, entry);
         }
         if (!r.handle) {
@@ -1357,9 +1368,19 @@ export class Vmia {
       this.#nativeWasmSyncAll(proc, entry.memory, false);
     }
     this.#nativeWasmDeliverSignals(proc, entry);
-    if (this.#nativeSnapReq && entry.instrumented && !entry.sigDepth && !entry.parked && !entry.pendingFork) {
+    if (this.#nativeSnapReq && entry.instrumented && !entry.inInit && !entry.sigDepth && !entry.parked && !entry.pendingFork) {
       // Freeze guest at this syscall boundary: unwind call stack into linear memory and save ret!
       entry.snapCaptured = true;
+      const dv = new DataView(entry.memory.buffer);
+      dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
+      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
+      dv.setBigInt64(entry.asyncBase + 8, ret, true); // resume_ret
+      return 0n;
+    }
+    if (action === 4 && entry.instrumented && !entry.inInit && !entry.sigDepth && !entry.parked && !entry.pendingFork) {
+      // The slice is over (sched_yield, or its time): unwind to the scheduler, and return `ret`
+      // when it runs again. A guest that cannot unwind runs on, as it would have.
+      entry.yielded = true;
       const dv = new DataView(entry.memory.buffer);
       dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
       dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 24, true); // sp
@@ -1493,6 +1514,11 @@ export class Vmia {
         new DataView(entry.memory.buffer).setInt32(entry.asyncBase, 2, true);
         return -2; // KERNEL_SLICE_YIELD
       }
+      if (entry.yielded) {
+        entry.yielded = false;
+        new DataView(entry.memory.buffer).setInt32(entry.asyncBase, 2, true); // REWINDING
+        return -2; // KERNEL_SLICE_YIELD
+      }
       if (entry.pendingFork) {
         const {childProc, childPid} = entry.pendingFork;
         entry.pendingFork = null;
@@ -1571,7 +1597,7 @@ export class Vmia {
           dynamicAsyncBase: entry.dynamicAsyncBase,
           mappedBytes: childMem.buffer.byteLength >>> 0,
           instrumented: entry.instrumented, stats: entry.stats,
-          pendingFork: null, parked: false, parkedCall: null, snapCaptured: false,
+          pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
           dylink: childDylink, dylinkInfo: entry.dylinkInfo,
           isPicMain: entry.isPicMain, pendingDylinkInit: false,
           dlScratchBase: entry.dlScratchBase,
@@ -1741,6 +1767,7 @@ export class Vmia {
 
   #bytes() { return new Uint8Array((this.#memory ?? this.#exports.memory).buffer); }
   #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
+
 
   async #startMtWorkers(compiled, requestedWorkers) {
     this.#vmiaModule = compiled;

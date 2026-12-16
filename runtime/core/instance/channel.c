@@ -6,6 +6,7 @@
 #include "core/linux_errno.h"
 #include "core/task/task.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 enum { HANDLE_INDEX_BITS = KERNEL_CHANNEL_HANDLE_INDEX_BITS, HANDLE_INDEX_MASK = KERNEL_CHANNEL_HANDLE_INDEX_MASK };
@@ -1479,8 +1480,9 @@ int kernel_channel_can_send(const KernelChannels *channels, uint32_t handle) {
 
 void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t host) {
     if (pid <= 0) return;
-    Wakeups wakeups;
-    wakeups_init(&wakeups);
+    Wakeups *wakeups = malloc(sizeof(*wakeups));
+    if (!wakeups) return;
+    wakeups_init(wakeups);
     kernel_channel_lock(channels);
     KernelChannelArea *area = channels->area;
     int freed = 0;
@@ -1497,19 +1499,19 @@ void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t 
     }
     for (unsigned i = 0; i < KERNEL_CHANNEL_SLOT_WAITERS; ++i)
         if (area->slot_waiters[i].count && area->slot_waiters[i].host == host) area->slot_waiters[i].count = 0;
-    if (freed) wake_slot_waiters(&wakeups, area);
+    if (freed) wake_slot_waiters(wakeups, area);
     for (unsigned index = 0; index < KERNEL_CHANNELS; ++index) {
         KernelChannel *channel = &area->channels[index];
         if (channel->state == KERNEL_CHANNEL_FREE) continue;
         uint32_t handle = (channel->generation << HANDLE_INDEX_BITS) | (index + 1);
         if (channel->state == KERNEL_CHANNEL_OPEN && channel->send_once_holder == pid) {
             channel->send_once_holder = 0;
-            add_send_once_notify(&wakeups, handle);
+            add_send_once_notify(wakeups, handle);
         }
         if (channel->state == KERNEL_CHANNEL_OPEN && channel->receive_in && channel->receive_owner == pid) {
             channel->receive_in = 0;
             channel->receive_owner = 0;
-            abort_locked(channels, channel, handle, -LINUX_ENODEV, &wakeups);
+            abort_locked(channels, channel, handle, -LINUX_ENODEV, wakeups);
             free_if_unused(channel);
             continue;
         }
@@ -1517,9 +1519,10 @@ void kernel_channel_process_gone(KernelChannels *channels, int32_t pid, int64_t 
             KernelChannelHolder *holder = &channel->holders[i];
             if (holder->count && holder->pid == pid) {
                 holder->count = 0;
-                after_release(channels, channel, handle, &wakeups);
+                after_release(channels, channel, handle, wakeups);
             }
         }
     }
-    unlock_and_wake(channels, &wakeups);
+    unlock_and_wake(channels, wakeups);
+    free(wakeups);
 }

@@ -36,6 +36,7 @@ New files (phase 2):
 | `baseline/linux-x86_64.json` | the gate's committed baseline |
 | `results/` | committed full runs: the JSON and the generated report |
 | `matrix.py`, `test_matrix.py` | the performance matrix's rounds, retention and tables (below, "The performance matrix") |
+| `five.c`, `five_corpus.py`, `wasi_run.mjs`, `wasi_run.py`, `five-requirements.txt` | "same source, five ways" (below): the programs, the zstd corpus, the plain-WASI runners in Node and Wasmtime, and what it installs from PyPI, pinned |
 
 ## Cases
 
@@ -476,6 +477,52 @@ not cover, is `runtime/refactor/55-perf-matrix.md`.
 
 Measured here (4-CPU x86-64 container, shared, load average 2 to 3): the set with `--repeat 5`,
 native, `vmia-shadow` and `vmia-wasm` in one run, took 2 min 35 s, and 1 min 21 s again on the committed tree (builds cached).
+
+### Same source, five ways
+
+`bench.py run --matrix five` answers one question with one table: what the same C source costs on
+each of the ways vmia can run it, as time relative to that source built for the host and run
+natively. `five.c` is one program per workload (chosen when it is compiled: the wasm32 channel's
+`_start` hands `main` no arguments), built from the same source with the same `-O2` four ways:
+
+| Configuration | Way | Program |
+| --- | --- | --- |
+| `native` | 1. the baseline | static musl ELF for the host (`zig cc -target ARCH-linux-musl`), run directly |
+| `vmia-shadow` | 2. vmia on a native host | the same file under `vmia run` (the Linux worker) |
+| `vmia-wasm32` | 3. vmia's native wasm32 channel | `vmia-cc` build (`runtime/tools/build_guest_wasm_sdk.sh`, refactor/54-native-wasm-guest.md), run by vmia.wasm in Node from the bench pack |
+| `wasi-node`, `wasmtime` | 4. plain WebAssembly, no vmia | `zig cc -target wasm32-wasi` build, run by Node's own WASI (`wasi_run.mjs`) and by Wasmtime (`wasi_run.py`, the `wasmtime` package) |
+| `vmia-wasm` | 5. vmia's compatibility path in WebAssembly | the x86-64 ELF of 2 (on an AArch64 host the x86-64 build of the same source) run by vmia.wasm's IR interpreter in Node |
+
+| Case | Workload |
+| --- | --- |
+| `five.fib`, `five.dispatch`, `five.interp`, `five.jcc` | `calls.c`'s kernels (the `cpu.*` cases), included as they are; sized to a few hundred ms natively |
+| `five.zstd` | the vendored Zstandard decoder (`runtime/third_party/zstd`, unchanged) decompressing a frame of its own sources (0.9 MB, level 19: `five_corpus.py`) 160 times |
+| `five.zstd-fork` | the same 160 decompressions in four children of `fork()`, each writing its last output (0.9 MB) and checksum to the parent through a pipe; the parent reads them all and `waitpid`s each. Plain WASI cannot: its cells say "not possible (no fork)" |
+
+Each program runs its workload once at a sixteenth of its size (unmeasured: V8 and Wasmtime tier the
+code up, vmia translates it), then in full, timed inside the program; that is the case's number (the
+steady state: no process start, no module compilation). The harness also records the time from
+spawn to exit (`extra.exit_ms`, and `exit_ratio_to_native`), which includes starting Node and
+compiling vmia.wasm and the guest module (ways 3 and 5), starting Node (`wasi-node`), starting
+Python and compiling the module with Cranelift (`wasmtime`). Every way prints a checksum of its
+result; a way whose checksum differs from native's fails the case. Everything is pinned to one CPU
+(the four children of `zstd-fork` too, natively as well), interleaved, as the rest of the suite.
+
+What it needs beyond the matrix: Node (`--wasm-node`, default `node`), and from PyPI, pinned by
+version and SHA-256 in `five-requirements.txt`, `wasmtime` (Wasmtime 51's C API, bundled in the
+wheel) and `zstandard` (the corpus's encoder, so that every machine decompresses the same frame).
+Without `wasmtime` that configuration is skipped, saying why.
+
+```sh
+python3 -m pip install --user --require-hashes --no-deps -r tests/perf/five-requirements.txt
+ZIG=... python3 tests/perf/bench.py run --matrix five --rootless --repeat 5 --out OUT
+python3 tests/perf/bench.py report OUT/results.json     # the "five" table, timed and spawn to exit
+```
+
+`perf.yml`'s `five` job runs this on GitHub's hosted x86-64 and ARM64 runners each night;
+`matrix.py record` makes each run one round of a series `five-ways-ARCH-CPU-hosted`, and
+BENCHMARKS.md on `perf-data` shows each series in a table of its own ("Same source, five ways").
+The design, what is fair about it and what is not: `runtime/refactor/55-perf-matrix.md`, section 8.
 
 ## Relation to the compatibility matrix runner
 

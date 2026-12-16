@@ -200,6 +200,7 @@ static void safe_point(AArch64ThreadState *state, GuestContext *regs, const Kern
 // the aarch64 cases on Windows ARM64 hardware (runtime/refactor/19-layout.md 2.1). The memory and a
 // guest window's are set as the engine opens (space_open).
 static AArch64ShadowHost shadow_host = {
+    .monotonic_ns = host_clock_monotonic_ns, // the engine's pace: the host's clock
     .fixed_bias = &arm.fixed_bias,
     .redirect_low_window = &arm.redirect_low_window,
     .cpu = &arm.cpu,
@@ -261,6 +262,19 @@ static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
         // A page of a chunked guest window's tables that translated code read first: made, and the
         // read goes again (arch/window.h).
         if (window && windows_window_table_fault(windows_window_of(window), raw)) return EXCEPTION_CONTINUE_EXECUTION;
+        // A page of a mapping of a tmpfs file that its section only reserves: core holds it, or the
+        // access is SIGBUS (windows_memory_touch). The read side of `mm`, unless the thread holds
+        // it (the engine reading code it translates, a system call's copy).
+        int touched = 0;
+        if (arm.space.process && windows_view_reserved(raw)) {
+            ULONG_PTR operation = info->ExceptionRecord->ExceptionInformation[0];
+            unsigned access = operation == 1 ? GUEST_WRITE : operation == 8 ? GUEST_EXEC : GUEST_READ;
+            KernelRwLock *mm = held_mm ? NULL : engine_mm();
+            if (mm) kernel_rwlock_read_lock(mm);
+            touched = windows_memory_touch(arm.space.process->instance, arm.space.process->memory, raw, access);
+            if (mm) kernel_rwlock_read_unlock(mm);
+            if (touched > 0) return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if (info->ExceptionRecord->ExceptionInformation[0] == 1) {
             uint64_t gaddr = window ? (guest_window_holds(window, raw) ? guest_window_guest(window, raw) : raw)
                              : (arm.redirect_low_window && raw >= arm.reservation &&
@@ -277,7 +291,9 @@ static LONG CALLBACK win_veh_handler(PEXCEPTION_POINTERS info) {
         CONTEXT *context = info->ContextRecord;
         if (window && aarch64_shadow_find(arm.space.shadow, (uintptr_t)context->Pc, &guest_pc)) {
             AArch64ThreadState *state = (AArch64ThreadState *)(uintptr_t)context->X28;
-            aarch64_shadow_defer_fault(state, 11, 1, raw);
+            // SIGBUS, BUS_ADRERR for a page of a file it cannot hold; else SIGSEGV, SEGV_MAPERR.
+            if (touched < 0) aarch64_shadow_defer_fault(state, 7, 2, raw);
+            else aarch64_shadow_defer_fault(state, 11, 1, raw);
             state->trap_arg = guest_pc;
             context->Pc = (DWORD64)(uintptr_t)aarch64_shadow_async_signal_trampoline;
             return EXCEPTION_CONTINUE_EXECUTION;

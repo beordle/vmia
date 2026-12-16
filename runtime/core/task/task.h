@@ -263,6 +263,10 @@ typedef struct KernelTask {
     // a call that parks returns to it rather than waiting where it is. NULL where the thread has a
     // host thread of its own and waits in place (1:1, every native host).
     struct KernelSchedThread *sched;
+    // Under a scheduler (`sched`): its sched_yield asked to give the rest of its slice up. The worker
+    // running it ends the slice at the call's return (kernel_task_take_yield), or the scheduler
+    // drops the request when the slice ends anyway. Only the thread's own host thread touches it.
+    int yield_slice;
     // The next thread of the process (KernelProcess.tasks).
     struct KernelTask *next_task;
     // Another thread's execve ends this one (kernel_exec_end_threads): the dispatcher, or the
@@ -331,5 +335,13 @@ int kernel_signal_fatal_pending(const KernelTask *task);
 // The task whose system call this host thread runs (Linux's `current`): set as each call enters
 // core/ (linux_*_syscall), for what is not handed the task, such as a signalfd's read.
 extern _Thread_local KernelTask *kernel_current;
+
+// Whether the thread's sched_yield asked to end its slice (KernelTask.yield_slice), and the request
+// taken: a worker asks at a system call's return, where it can end the slice.
+static inline int kernel_task_take_yield(KernelTask *task) {
+    int asked = task->yield_slice;
+    task->yield_slice = 0;
+    return asked;
+}
 
 #endif

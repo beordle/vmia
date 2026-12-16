@@ -469,7 +469,7 @@ static int system_call(WasmA64Thread *t) {
     }
     if (result.exited) return end_thread(t, (int)result.value);
     load_regs(t);
-    return -1;
+    return kernel_task_take_yield(task) ? KERNEL_SLICE_YIELD : -1;
 }
 
 static int safe_point(WasmA64Thread *t, const int fault[2], uint64_t address) {
