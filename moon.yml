@@ -1034,6 +1034,8 @@ tasks:
       OUT2="$(node runtime/embed/js/node.mjs --wasm "$WASM" --image "alpine=$PACK" run alpine /usr/bin/threads_test)"
       echo "$OUT2"
       echo "$OUT2" | grep -q 'THREADS_AND_MM_OK sum=400000 threads=4'
+      export ZIG="${ZIG:-$(command -v zig 2>/dev/null || echo "$HOME/.local/bin/zig")}"
+      node tests/wasm/native_wasm_mt.mjs "$WASM"
     deps: ['build-wasm-mt', 'pack-rootfs-x86_64']
     inputs:
       - 'runtime/core/sched/**/*'
@@ -1046,6 +1048,7 @@ tasks:
       - 'runtime/embed/js/mt_worker.mjs'
       - 'runtime/embed/js/node.mjs'
       - 'tests/matrix/threads_test.c'
+      - 'tests/wasm/native_wasm_mt.mjs'
 
   live-wasm-aarch64-node:
     script: |
