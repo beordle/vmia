@@ -404,6 +404,7 @@ jobs:
   # shared project runners.
   publish-github:
     if: >-
+      !cancelled() && needs.bundle.result == 'success' &&
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.channel == 'release'
@@ -465,6 +466,7 @@ jobs:
   # Between the delete and the create (seconds) `--version nightly` finds nothing and says so.
   publish-nightly:
     if: >-
+      !cancelled() && needs.bundle.result == 'success' &&
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       needs.plan.outputs.channel == 'nightly'
@@ -513,6 +515,7 @@ jobs:
   publish-wisp:
     needs: [plan, publish-github]
     if: >-
+      !cancelled() && needs.publish-github.result == 'success' &&
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.channel == 'release' &&
@@ -546,6 +549,7 @@ jobs:
   site:
     needs: [plan, publish-github]
     if: >-
+      !cancelled() && needs.publish-github.result == 'success' &&
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.channel == 'release'
@@ -561,6 +565,7 @@ jobs:
   website:
     needs: [plan, publish-github]
     if: >-
+      !cancelled() && needs.publish-github.result == 'success' &&
       github.repository_id == '1494010421' && github.actor_id == '2276098' && github.triggering_actor == 'beordle' &&
       github.event_name == 'push' && github.event.created && !github.event.deleted &&
       startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.channel == 'release'
