@@ -2075,6 +2075,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
             case VMIA_GPU_CMD_WAIT_EVENT: {
                 if (renc) { [renc endEncoding]; renc = nil; }
                 if (cenc) { [cenc endEncoding]; cenc = nil; }
+                if (benc) { [benc endEncoding]; benc = nil; }
                 if (hdr.size < sizeof(VmiaGpuCmdEventOp)) break;
                 VmiaGpuCmdEventOp eo;
                 memcpy(&eo, cmd, sizeof(eo));
