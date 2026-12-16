@@ -589,14 +589,21 @@ export class WebGPUVk {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.VERTEX |
              GPUBufferUsage.INDEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
-    this.#buffers.set(id, {gpu, size: aligned, gpuSize, shadow: new Uint8Array(aligned)});
+    this.#buffers.set(id, {gpu, size: aligned, gpuSize, shadow: new Uint8Array(aligned), boundInBg: false});
     return 0;
+  }
+
+  #evictBindGroups(token) {
+    if (this.#bindGroupCache.size === 0) return;
+    for (const key of this.#bindGroupCache.keys()) {
+      if (key.includes(token)) this.#bindGroupCache.delete(key);
+    }
   }
 
   destroyBuffer(id) {
     const b = this.#buffers.get(id);
     if (b) {
-      this.#bindGroupCache.clear();
+      if (b.boundInBg) this.#evictBindGroups(`:B${id}:`);
       b.gpu.destroy();
       this.#buffers.delete(id);
     }
@@ -606,14 +613,16 @@ export class WebGPUVk {
     const b = this.#buffers.get(id);
     if (!b) return -22;
     const off = Number(offset);
-    if (off + bytes.byteLength <= b.shadow.byteLength) b.shadow.set(bytes, off);
-    const alignedLen = (bytes.byteLength + 3) & ~3;
-    if (alignedLen === bytes.byteLength && (off & 3) === 0) {
-      this.#device.queue.writeBuffer(b.gpu, off, bytes);
-    } else {
+    if (off + bytes.byteLength <= b.shadow.byteLength) {
+      b.shadow.set(bytes, off);
       const aOff = off & ~3;
       const end = Math.min(b.size, (off + bytes.byteLength + 3) & ~3);
       this.#device.queue.writeBuffer(b.gpu, aOff, b.shadow.subarray(aOff, end));
+      return 0;
+    }
+    const alignedLen = (bytes.byteLength + 3) & ~3;
+    if (alignedLen === bytes.byteLength && (off & 3) === 0) {
+      this.#device.queue.writeBuffer(b.gpu, off, bytes);
     }
     return 0;
   }
@@ -730,14 +739,14 @@ export class WebGPUVk {
       usage,
     });
     const sampleView = (isDepth && format.includes('stencil')) ? texture.createView({aspect: 'depth-only'}) : texture.createView();
-    this.#images.set(id, {texture, view: texture.createView(), sampleView, width: w, height: h, format, sampleCount, dimension: is1D ? '1d' : '2d'});
+    this.#images.set(id, {texture, view: texture.createView(), sampleView, width: w, height: h, format, sampleCount, dimension: is1D ? '1d' : '2d', boundInBg: false});
     return 0;
   }
 
   destroyImage(id) {
     const img = this.#images.get(id);
     if (img) {
-      this.#bindGroupCache.clear();
+      if (img.boundInBg) this.#evictBindGroups(`:I${id}`);
       this.flushFrame();
       const old = img.texture;
       if (typeof this.#device.queue.onSubmittedWorkDone === 'function') {
@@ -763,7 +772,7 @@ export class WebGPUVk {
   }
 
   destroySampler(id) {
-    this.#bindGroupCache.clear();
+    this.#evictBindGroups(`:S${id}`);
     this.#samplers.delete(id);
   }
 
@@ -1198,7 +1207,7 @@ export class WebGPUVk {
         const img = imgId ? this.#images.get(imgId) : null;
         const samp = sampId ? this.#samplers.get(sampId) : null;
         const k = used?.get(`${g}:${slot}`);
-        if (img && (!strict || k === 'texture')) addEntry(g, slot, img.sampleView || img.view, `I${imgId}`);
+        if (img && (!strict || k === 'texture')) { img.boundInBg = true; addEntry(g, slot, img.sampleView || img.view, `I${imgId}`); }
         if (samp && (!strict || k === 'sampler')) addEntry(g, slot, samp, `S${sampId}`);
         if (samp && (!img || img.sampleCount === 1) && used) {
           if (used.get(`${g}:${slot + 256}`) === 'sampler') addEntry(g, slot + 256, samp, `S${sampId}`);
@@ -1220,11 +1229,11 @@ export class WebGPUVk {
           let sz = Math.max(alignedReq, minSz);
           if (bKind === 'uniform') sz = Math.min(sz, maxUniform);
           sz = Math.min(sz, avail);
-          if (sz > 0) addEntry(g, slot, {buffer: buf.gpu, offset: off, size: sz}, `B${b.bufId}:${off}:${sz}`);
+          if (sz > 0) { buf.boundInBg = true; addEntry(g, slot, {buffer: buf.gpu, offset: off, size: sz}, `B${b.bufId}:${off}:${sz}`); }
         }
       } else if (b.imgId) {
         const img = this.#images.get(b.imgId);
-        if (img) addEntry(g, slot, img.sampleView || img.view, `I${b.imgId}`);
+        if (img) { img.boundInBg = true; addEntry(g, slot, img.sampleView || img.view, `I${b.imgId}`); }
       } else if (b.samplerId) {
         const samp = this.#samplers.get(b.samplerId);
         if (samp) addEntry(g, slot, samp, `S${b.samplerId}`);
@@ -1402,8 +1411,8 @@ export class WebGPUVk {
       vk_destroy_buffer: id => this.destroyBuffer(id >>> 0),
       vk_write_buffer: (id, offLo, offHi, dataPtr, len) => {
         const off = (offHi >>> 0) * 0x100000000 + (offLo >>> 0);
-        const slice = u8().slice(dataPtr >>> 0, (dataPtr >>> 0) + (len >>> 0));
-        return this.writeBuffer(id >>> 0, off, slice);
+        const view = u8().subarray(dataPtr >>> 0, (dataPtr >>> 0) + (len >>> 0));
+        return this.writeBuffer(id >>> 0, off, view);
       },
       vk_read_buffer: (id, offLo, offHi, outPtr, len) => {
         const b = this.#buffers.get(id >>> 0);
@@ -1417,8 +1426,8 @@ export class WebGPUVk {
       vk_copy_buffer: (srcId, dstId, srcOff, dstOff, size) =>
         this.copyBuffer(srcId >>> 0, dstId >>> 0, srcOff >>> 0, dstOff >>> 0, size >>> 0),
       vk_create_shader: (id, codePtr, codeBytes) => {
-        const slice = u8().slice(codePtr >>> 0, (codePtr >>> 0) + (codeBytes >>> 0));
-        return this.createShaderSPIRV(id >>> 0, slice);
+        const view = u8().subarray(codePtr >>> 0, (codePtr >>> 0) + (codeBytes >>> 0));
+        return this.createShaderSPIRV(id >>> 0, view);
       },
       vk_destroy_shader: id => this.destroyShader(id >>> 0),
       vk_create_compute_pipeline: (pipeId, shaderId, entryPtr, entryLen) => {
