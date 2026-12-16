@@ -2688,6 +2688,8 @@ static int restore_pack_pages(KernelSnapshotRestore *restore, RestoreState *stat
         GuestRegion region = state->regions[i];
         if (start < region.start.value || length > region.size || start - region.start.value > region.size - length ||
             !(region.permissions & (GUEST_READ | GUEST_WRITE | GUEST_EXEC))) continue;
+        // MADV_WIPEONFORK regions stay zeroed on restore so cloned snapshots reseed user-space PRNGs.
+        if (region.permissions & GUEST_WIPEONFORK) return 0;
         forget_origin(restore, start, length);
         guest_memory_write(memory, start, image->source.bytes + offset, (size_t)length);
         const MmSpace *space = restore->memory;
@@ -2709,6 +2711,8 @@ static int restore_pages(KernelSnapshotRestore *restore, RestoreState *state, ui
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
         if (region_holds(region, start, bytes)) {
+            // MADV_WIPEONFORK regions stay zeroed on restore so cloned snapshots reseed user-space PRNGs.
+            if (region.permissions & GUEST_WIPEONFORK) return 0;
             if (restore->lazy) {
                 uint64_t payload_offset = restore->source_base +
                     (uint64_t)((in->data + in->position) - state->stream->data);
@@ -2744,6 +2748,8 @@ static int restore_pages_compressed(KernelSnapshotRestore *restore, RestoreState
     for (size_t i = 0; i < state->region_count; ++i) {
         GuestRegion region = state->regions[i];
         if (region_holds(region, start, raw_len)) {
+            // MADV_WIPEONFORK regions stay zeroed on restore so cloned snapshots reseed user-space PRNGs.
+            if (region.permissions & GUEST_WIPEONFORK) return 0;
             if (restore->lazy) {
                 uint64_t payload_offset = restore->source_base +
                     (uint64_t)((in->data + in->position) - state->stream->data);
