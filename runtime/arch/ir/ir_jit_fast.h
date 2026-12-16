@@ -26,8 +26,8 @@ enum {
     IR_JIT_TLB_SIZE = 1u << IR_JIT_TLB_BITS,       // 256 entries
     IR_JIT_CHAIN_BITS = 10,
     IR_JIT_CHAIN_SIZE = 1u << IR_JIT_CHAIN_BITS,   // 1024 entries
-    IR_JIT_RAS_BITS = 4,
-    IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 16 entries
+    IR_JIT_RAS_BITS = 5,
+    IR_JIT_RAS_SIZE = 1u << IR_JIT_RAS_BITS,       // 32 entries
 };
 
 // Contiguous non-CoW RW superpage extent fast lane (`stk_ext` for stack, `rw_ext` for heap/data):
@@ -96,10 +96,11 @@ typedef struct IrJitFastCtx {
     IrExit *exit;                        // +32 : current IrExit pointer for 6-arg C slow-path helpers
     uint64_t *values;                    // +40 : current SSA scratch array for cold-fault recovery & V128
     uint32_t cur_op_info;                // +48 : (op_idx & 0xffffff) | (size_bytes << 24) for slow path
-    uint32_t ras_top;                    // +52 : circular 16-entry Return Address Stack top index
-    IrJitExtent stk_ext;                 // +56 : contiguous RW thread stack superpage fast lane
-    IrJitExtent rw_ext;                  // +88 : contiguous RW primary heap/array superpage fast lane
-    IrJitTlbEntry tlb[IR_JIT_TLB_SIZE];  // +120: 256-entry 4 KiB page software TLB (<= 504 for A64 LDP!)
+    uint32_t ras_top;                    // +52 : circular 32-entry Return Address Stack top index
+    uint64_t env_guest_base;             // +56 : saved guest env_start when LEADER falls back to C slow path
+    IrJitExtent stk_ext;                 // +64 : contiguous RW thread stack superpage fast lane
+    IrJitExtent rw_ext;                  // +96 : contiguous RW primary heap/array superpage fast lane
+    IrJitTlbEntry tlb[IR_JIT_TLB_SIZE];  // +128: 256-entry 4 KiB page software TLB (<= 504 for A64 LDP!)
     IrJitChainEntry chain[IR_JIT_CHAIN_SIZE];
     IrJitRasEntry ras[IR_JIT_RAS_SIZE];
 } IrJitFastCtx;
@@ -162,10 +163,21 @@ typedef struct IrJitMemEnv {
     uint16_t off;       // byte offset within envelope: addr_k == env_start + off (mod 2^64), 0..255
 } IrJitMemEnv;
 
-static inline void ir_jit_decompose_addr(const IrBlock *b, IrValue addr_val,
-                                         IrValue *out_root, int64_t *out_disp) {
-    IrValue cur = addr_val;
-    uint64_t acc = 0;
+static inline int ir_jit_is_fast_store_state(const IrOp *op, int with_fast) {
+    if (!with_fast || op->op != IR_STORE_STATE || op->b != IR_NONE) return 0;
+    uint32_t off = ir_state_span_offset(op->imm);
+    uint32_t bytes = ir_state_span_bytes(op->imm);
+    return (bytes == 16u || bytes == 32u) && (off & 15u) == 0 && (off + bytes) <= 0xfff0u;
+}
+
+typedef struct IrJitAddrKey {
+    IrValue a; // primary non-const term
+    IrValue b; // optional second additive term (IR_NONE if single term)
+} IrJitAddrKey;
+
+static inline void ir_jit_peel_const_add(const IrBlock *b, IrValue *cur_io, uint64_t *acc_io) {
+    IrValue cur = *cur_io;
+    uint64_t acc = *acc_io;
     for (unsigned hop = 0; hop < 16u && cur < b->nops; ++hop) {
         const IrOp *op = &b->ops[cur];
         if ((IrType)op->ty != IR_I64) break;
@@ -189,14 +201,41 @@ static inline void ir_jit_decompose_addr(const IrBlock *b, IrValue addr_val,
         }
         break;
     }
+    *cur_io = cur;
+    *acc_io = acc;
+}
+
+static inline void ir_jit_decompose_addr_key(const IrBlock *b, IrValue addr_val,
+                                             IrJitAddrKey *out_key, int64_t *out_disp) {
+    IrValue cur = addr_val;
+    uint64_t acc = 0;
+    ir_jit_peel_const_add(b, &cur, &acc);
+    IrJitAddrKey key = {cur, IR_NONE};
+    // Also normalize x86 SIB trees of the form `(base + disp) + index` into `{base, index} + disp`.
+    if (cur < b->nops && b->ops[cur].op == IR_ADD && (IrType)b->ops[cur].ty == IR_I64) {
+        IrValue ta = b->ops[cur].a;
+        IrValue tb = b->ops[cur].b;
+        ir_jit_peel_const_add(b, &ta, &acc);
+        ir_jit_peel_const_add(b, &tb, &acc);
+        key.a = ta;
+        key.b = tb;
+    }
     int64_t disp = (int64_t)acc;
     if (disp < -(1 << 20) || disp > (1 << 20)) {
-        *out_root = addr_val;
+        out_key->a = addr_val;
+        out_key->b = IR_NONE;
         *out_disp = 0;
         return;
     }
-    *out_root = cur;
+    *out_key = key;
     *out_disp = disp;
+}
+
+static inline void ir_jit_decompose_addr(const IrBlock *b, IrValue addr_val,
+                                         IrValue *out_root, int64_t *out_disp) {
+    IrJitAddrKey key;
+    ir_jit_decompose_addr_key(b, addr_val, &key, out_disp);
+    *out_root = key.b == IR_NONE ? key.a : addr_val;
 }
 
 static inline int ir_jit_root_is_stack(const IrBlock *b, const IrOp *op, IrValue root_base) {
@@ -243,6 +282,44 @@ static inline void ir_jit_commit_env_group(IrJitMemEnv *env, const uint32_t *mem
     }
 }
 
+static inline int ir_jit_same_shift_or_val(const IrBlock *b, IrValue v1, IrValue v2) {
+    if (v1 == v2) return 1;
+    if (v1 >= b->nops || v2 >= b->nops) return 0;
+    const IrOp *o1 = &b->ops[v1], *o2 = &b->ops[v2];
+    if (o1->op == IR_CONST && o2->op == IR_CONST && o1->ty == o2->ty && o1->imm == o2->imm) return 1;
+    if (o1->op == IR_SHL && o2->op == IR_SHL && o1->ty == o2->ty && (IrType)o1->ty == IR_I64 &&
+        o1->a == o2->a && o1->b < b->nops && o2->b < b->nops &&
+        b->ops[o1->b].op == IR_CONST && b->ops[o2->b].op == IR_CONST &&
+        b->ops[o1->b].imm == b->ops[o2->b].imm) {
+        return 1;
+    }
+    return 0;
+}
+
+static inline int ir_jit_same_root(const IrBlock *b, IrValue r1, IrValue r2) {
+    if (r1 == r2) return 1;
+    if (r1 >= b->nops || r2 >= b->nops) return 0;
+    const IrOp *o1 = &b->ops[r1], *o2 = &b->ops[r2];
+    if (o1->op != o2->op || o1->ty != o2->ty || (IrType)o1->ty != IR_I64) return 0;
+    if (o1->op == IR_ADD) {
+        return (ir_jit_same_shift_or_val(b, o1->a, o2->a) && ir_jit_same_shift_or_val(b, o1->b, o2->b)) ||
+               (ir_jit_same_shift_or_val(b, o1->a, o2->b) && ir_jit_same_shift_or_val(b, o1->b, o2->a));
+    }
+    if (o1->op == IR_SUB) {
+        return ir_jit_same_shift_or_val(b, o1->a, o2->a) && ir_jit_same_shift_or_val(b, o1->b, o2->b);
+    }
+    return 0;
+}
+
+static inline int ir_jit_same_addr_key(const IrBlock *b, IrJitAddrKey k1, IrJitAddrKey k2) {
+    if (k1.b == IR_NONE && k2.b == IR_NONE) return ir_jit_same_root(b, k1.a, k2.a);
+    if (k1.b != IR_NONE && k2.b != IR_NONE) {
+        return (ir_jit_same_shift_or_val(b, k1.a, k2.a) && ir_jit_same_shift_or_val(b, k1.b, k2.b)) ||
+               (ir_jit_same_shift_or_val(b, k1.a, k2.b) && ir_jit_same_shift_or_val(b, k1.b, k2.a));
+    }
+    return 0;
+}
+
 static inline void ir_jit_analyze_mem_envelopes(const IrBlock *b, int with_fast,
                                                 int (*uses_val_helper)(const IrOp *op, int with_fast),
                                                 IrJitMemEnv *env) {
@@ -254,7 +331,7 @@ static inline void ir_jit_analyze_mem_envelopes(const IrBlock *b, int with_fast,
     uint32_t members[MAX_GROUP_MEMBERS];
     int64_t disps[MAX_GROUP_MEMBERS];
     unsigned count = 0;
-    IrValue cur_root = IR_NONE;
+    IrJitAddrKey cur_key = {IR_NONE, IR_NONE};
     int64_t min_d = 0, max_end = 0;
     uint8_t grp_stack = 0, grp_write = 0;
 
@@ -262,17 +339,20 @@ static inline void ir_jit_analyze_mem_envelopes(const IrBlock *b, int with_fast,
         const IrOp *op = &b->ops[i];
         if (op->flags & IR_OP_COLD) continue;
 
-        if ((op->op == IR_LOAD || op->op == IR_STORE) && !(op->aux & IR_MEM_ALIGNED)) {
-            int is_store = (op->op == IR_STORE);
-            IrType mty = is_store ? (IrType)op->sty : (IrType)op->ty;
-            int64_t bytes = (int64_t)ir_type_bytes(mty);
-            IrValue root = op->a;
+        int is_fast_ss = ir_jit_is_fast_store_state(op, with_fast);
+        if (((op->op == IR_LOAD || op->op == IR_STORE) && !(op->aux & IR_MEM_ALIGNED)) || is_fast_ss) {
+            int is_store = (op->op == IR_STORE || is_fast_ss);
+            int64_t bytes = is_fast_ss
+                                ? (int64_t)ir_state_span_bytes(op->imm)
+                                : (int64_t)ir_type_bytes(op->op == IR_STORE ? (IrType)op->sty : (IrType)op->ty);
+            IrJitAddrKey key = {op->a, IR_NONE};
             int64_t disp = 0;
-            ir_jit_decompose_addr(b, op->a, &root, &disp);
-            uint8_t is_stk = (uint8_t)ir_jit_root_is_stack(b, op, root);
+            ir_jit_decompose_addr_key(b, op->a, &key, &disp);
+            uint8_t is_stk = (uint8_t)(ir_jit_root_is_stack(b, op, key.a) ||
+                                       (key.b != IR_NONE && ir_jit_root_is_stack(b, op, key.b)));
             env[i].is_stack = is_stk;
 
-            if (count > 0 && root == cur_root && count < MAX_GROUP_MEMBERS) {
+            if (count > 0 && ir_jit_same_addr_key(b, key, cur_key) && count < MAX_GROUP_MEMBERS) {
                 int64_t nmin = disp < min_d ? disp : min_d;
                 int64_t nmax = (disp + bytes) > max_end ? (disp + bytes) : max_end;
                 if (nmax - nmin <= IR_JIT_ENV_MAX_SPAN) {
@@ -288,7 +368,7 @@ static inline void ir_jit_analyze_mem_envelopes(const IrBlock *b, int with_fast,
             }
 
             ir_jit_commit_env_group(env, members, disps, count, min_d, max_end, grp_stack, grp_write);
-            cur_root = root;
+            cur_key = key;
             members[0] = i;
             disps[0] = disp;
             count = 1u;
@@ -306,10 +386,61 @@ static inline void ir_jit_analyze_mem_envelopes(const IrBlock *b, int with_fast,
             (uses_val_helper && uses_val_helper(op, with_fast))) {
             ir_jit_commit_env_group(env, members, disps, count, min_d, max_end, grp_stack, grp_write);
             count = 0;
-            cur_root = IR_NONE;
+            cur_key = (IrJitAddrKey){IR_NONE, IR_NONE};
         }
     }
     ir_jit_commit_env_group(env, members, disps, count, min_d, max_end, grp_stack, grp_write);
+}
+
+static inline int ir_jit_op_has_side_effect(const IrOp *op) {
+    switch ((IrOpcode)op->op) {
+    case IR_PUT:
+    case IR_LOAD:
+    case IR_STORE:
+    case IR_LOAD_STATE:
+    case IR_STORE_STATE:
+    case IR_ATOMIC_RMW:
+    case IR_CMPXCHG:
+    case IR_CALL:
+    case IR_CALL_IF:
+    case IR_EXIT_IF:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+// Marks pure hot ops whose only consumers were FOLLOWER address operands (`op->a`), which are
+// reconstructed from `fast->env_guest_base + env.off` inside out-of-line cold stubs instead of
+// being computed on the hot path.
+static inline void ir_jit_mark_dead_ops(const IrBlock *block, const IrJitMemEnv *env, uint8_t *dead) {
+    if (!block || !dead || block->nops == 0) return;
+    uint32_t n = block->nops;
+    memset(dead, 1, n);
+    if (block->term.kind == IR_TERM_BRANCH && block->term.cond < n) {
+        dead[block->term.cond] = 0;
+    } else if (block->term.kind == IR_TERM_JUMP_IND && block->term.target < n) {
+        dead[block->term.target] = 0;
+    }
+    for (uint32_t idx = n; idx > 0; --idx) {
+        uint32_t i = idx - 1u;
+        const IrOp *op = &block->ops[i];
+        if (op->flags & IR_OP_COLD) {
+            IrValue args[3] = {op->a, op->b, op->c};
+            for (int k = 0; k < 3; ++k) {
+                IrValue u = args[k];
+                if (u < i && !(block->ops[u].flags & IR_OP_COLD)) dead[u] = 0;
+            }
+            continue;
+        }
+        if (ir_jit_op_has_side_effect(op)) dead[i] = 0;
+        if (dead[i]) continue;
+        int skip_a = (env && env[i].role == IR_JIT_ENV_FOLLOWER &&
+                      (op->op == IR_LOAD || op->op == IR_STORE || op->op == IR_STORE_STATE));
+        if (!skip_a && op->a < i) dead[op->a] = 0;
+        if (op->b < i) dead[op->b] = 0;
+        if (op->c < i) dead[op->c] = 0;
+    }
 }
 
 static inline void ir_jit_chain_flush(IrJitFastCtx *fast) {
