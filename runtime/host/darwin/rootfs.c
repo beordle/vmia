@@ -577,6 +577,19 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
         if (!dslocal_err) guest_resource_close(dslocal.resource);
         else if (dslocal_err == -LINUX_EACCES && seed_darwin_dslocal(lower_dir, upper)) return -1;
     }
+    // Seed LocalKDC config record in dslocal so Heimdal kdc and digest-service find /Config/KerberosKDC.
+    if (faccessat(upper, "private/var/db/dslocal/nodes/Default/config", F_OK, 0) == 0 &&
+        faccessat(upper, "private/var/db/dslocal/nodes/Default/config/KerberosKDC.plist", F_OK, 0) != 0) {
+        static const char kdc_plist[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\">\n<dict>\n"
+            "  <key>generateduid</key><array><string>FFFFEEEE-DDDD-CCCC-BBBB-AAAA00004B44</string></array>\n"
+            "  <key>name</key><array><string>KerberosKDC</string></array>\n"
+            "  <key>realname</key><array><string>LKDC:SHA1.0123456789ABCDEF0123456789ABCDEF01234567</string></array>\n"
+            "</dict>\n</plist>\n";
+        (void)write_upper_file(upper, "private/var/db/dslocal/nodes/Default/config/KerberosKDC.plist", kdc_plist);
+    }
     // Isolate host-restricted system daemon state directories into opaque upper directories
     // so guest daemons (tccd, apsd, securityagent, cryptexd, modelmanagerd, searchpartyd, etc.)
     // can manage their own databases cleanly without hitting host DataVault/owner EPERM/EACCES.

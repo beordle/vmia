@@ -8613,14 +8613,15 @@ enum { IO_MAIN, IO_ITERATOR, IO_REGISTRY_ROOT, IO_PLATFORM, IO_RESOURCES, IO_SUR
        IO_NET_CONTROLLER, IO_NET_INTERFACE, IO_BACKLIGHT, IO_ALS, IO_VIRTIO_SOUND,
        IO_STORAGE_DEVICE, IO_MEDIA, IO_USB_CONTROLLER, IO_BLUETOOTH, IO_MEDIA_KEYS, IO_WATCHDOG, IO_CHOSEN,
        IO_MANIFEST_PROPS, IO_LIFS, IO_APFS_CONTAINER, IO_APPLE_KEYSTORE, IO_APPLE_CREDENTIAL_MANAGER,
-       IO_CHOSEN_ASMB, IO_PRODUCT, IO_BOOT_POLICY,
+       IO_CHOSEN_ASMB, IO_PRODUCT, IO_BOOT_POLICY, IO_ENDPOINT_SECURITY,
        IO_REGISTRY_END, IO_CLOSED_CLIENT = IO_REGISTRY_END,
        IO_HID_CLIENT, IO_HID_OPEN_CLIENT, IO_HID_KBD_CLIENT, IO_HID_KBD_OPEN_CLIENT,
        IO_HID_EVENT_POINTER_CLIENT, IO_HID_EVENT_KBD_CLIENT, IO_HID_EVENT_CONSUMER_CLIENT,
        IO_HID_SYSTEM_CLIENT, IO_PM_ROOT_DOMAIN_CLIENT, IO_ACCELERATOR_CLIENT, IO_SMC_CLIENT,
        IO_BACKLIGHT_CLIENT, IO_VIRTIO_SOUND_CLIENT, IO_WATCHDOG_CLIENT, IO_REGISTRY_ITERATOR,
        IO_SURFACE_CLIENT, IO_LIFS_CLIENT, IO_FRAMEBUFFER_CLIENT, IO_APFS_CLIENT,
-       IO_APPLE_KEYSTORE_CLIENT, IO_APPLE_CREDENTIAL_MANAGER_CLIENT, IO_BOOT_POLICY_CLIENT };
+       IO_APPLE_KEYSTORE_CLIENT, IO_APPLE_CREDENTIAL_MANAGER_CLIENT, IO_BOOT_POLICY_CLIENT,
+       IO_ENDPOINT_SECURITY_CLIENT };
 enum { IO_SERVICE_PLANE, IO_DEVICE_TREE_PLANE, IO_POWER_PLANE, IO_PLANE_COUNT };
 
 _Static_assert(IO_REGISTRY_END < 64, "registry entries fit in the iterator mask");
@@ -8677,6 +8678,17 @@ static const DarwinIOProperty darwin_vp_credential_properties[] = {
      sizeof("AppleCredentialManagerUserClient") - 1},
     {"CFBundleIdentifier", "com.apple.driver.AppleVPCredentialManager", DARWIN_IO_PROPERTY_STRING,
      sizeof("com.apple.driver.AppleVPCredentialManager") - 1},
+};
+
+static const DarwinIOProperty darwin_endpoint_security_properties[] = {
+    {"IOClass", "EndpointSecurityDriver", DARWIN_IO_PROPERTY_STRING, sizeof("EndpointSecurityDriver") - 1},
+    {"IOProviderClass", "IOResources", DARWIN_IO_PROPERTY_STRING, sizeof("IOResources") - 1},
+    {"IOResourceMatch", "IOKit", DARWIN_IO_PROPERTY_STRING, sizeof("IOKit") - 1},
+    {"IOMatchCategory", "EndpointSecurityDriver", DARWIN_IO_PROPERTY_STRING, sizeof("EndpointSecurityDriver") - 1},
+    {"IOUserClientClass", "EndpointSecurityDriverClient", DARWIN_IO_PROPERTY_STRING,
+     sizeof("EndpointSecurityDriverClient") - 1},
+    {"CFBundleIdentifier", "com.apple.iokit.EndpointSecurity", DARWIN_IO_PROPERTY_STRING,
+     sizeof("com.apple.iokit.EndpointSecurity") - 1},
 };
 
 static const uint32_t darwin_io_canvas_width = DARWIN_FRAMEBUFFER_WIDTH;
@@ -8842,7 +8854,8 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
         .name = "IOResources", .class = "IOResources",
         .planes = {{"IOService:/IOResources", IO_ENTRY_BIT(IO_SURFACE_ROOT) | IO_ENTRY_BIT(IO_HID_SYSTEM) |
                     IO_ENTRY_BIT(IO_LIFS) | IO_ENTRY_BIT(IO_APPLE_KEYSTORE) |
-                    IO_ENTRY_BIT(IO_APPLE_CREDENTIAL_MANAGER) | IO_ENTRY_BIT(IO_BOOT_POLICY), IO_ENTRY_BIT(IO_PLATFORM)}},
+                    IO_ENTRY_BIT(IO_APPLE_CREDENTIAL_MANAGER) | IO_ENTRY_BIT(IO_BOOT_POLICY) |
+                    IO_ENTRY_BIT(IO_ENDPOINT_SECURITY), IO_ENTRY_BIT(IO_PLATFORM)}},
         .properties = darwin_io_resources_properties,
         .property_count = sizeof(darwin_io_resources_properties) / sizeof(DarwinIOProperty),
     },
@@ -8863,6 +8876,12 @@ static const DarwinRegistryEntry darwin_io_registry[] = {
         .planes = {{"IOService:/IOResources/AppleCredentialManager", 0, IO_ENTRY_BIT(IO_RESOURCES)}},
         .properties = darwin_vp_credential_properties,
         .property_count = sizeof(darwin_vp_credential_properties) / sizeof(darwin_vp_credential_properties[0]),
+    },
+    [IO_ENDPOINT_SECURITY] = {
+        .name = "EndpointSecurityDriver", .class = "EndpointSecurityDriver", .superclass = "IOService",
+        .planes = {{"IOService:/IOResources/EndpointSecurityDriver", 0, IO_ENTRY_BIT(IO_RESOURCES)}},
+        .properties = darwin_endpoint_security_properties,
+        .property_count = sizeof(darwin_endpoint_security_properties) / sizeof(darwin_endpoint_security_properties[0]),
     },
     [IO_SURFACE_ROOT] = {
         .name = "IOSurfaceRoot", .class = "IOSurfaceRoot",
@@ -9400,7 +9419,8 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
                  object != IO_ACCELERATOR && object != IO_SMC &&
                  object != IO_BACKLIGHT && object != IO_VIRTIO_SOUND && object != IO_LIFS &&
                  object != IO_APFS_CONTAINER && object != IO_APPLE_KEYSTORE &&
-                 object != IO_APPLE_CREDENTIAL_MANAGER && object != IO_BOOT_POLICY) || request.type)) {
+                 object != IO_APPLE_CREDENTIAL_MANAGER && object != IO_BOOT_POLICY &&
+                 object != IO_ENDPOINT_SECURITY) || request.type)) {
         status = DARWIN_IO_RETURN_UNSUPPORTED;
     } else if ((object == IO_POINTER || object == IO_KEYBOARD || object == IO_MEDIA_KEYS) &&
                kernel_cred_guest_id(task, KERNEL_UID_MAP, kernel_task_cred(task)->euid) != 0 &&
@@ -9470,6 +9490,10 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
             "BootPolicyUserClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
         };
         static const char *const bp_services[] = {"BootPolicy", "IOService", NULL};
+        static const char *const es_classes[] = {
+            "EndpointSecurityDriverClient", "IOUserClient", "IOService", "IORegistryEntry", "OSObject", NULL,
+        };
+        static const char *const es_services[] = {"EndpointSecurityDriver", "IOService", NULL};
         DarwinSandboxIOClient client = {client_classes, service_classes};
         if (object == IO_APFS_CONTAINER) client = (DarwinSandboxIOClient){apfs_classes, apfs_services};
         if (object == IO_LIFS) client = (DarwinSandboxIOClient){lifs_classes, lifs_services};
@@ -9487,6 +9511,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
         if (object == IO_APPLE_KEYSTORE) client = (DarwinSandboxIOClient){aks_classes, aks_services};
         if (object == IO_APPLE_CREDENTIAL_MANAGER) client = (DarwinSandboxIOClient){acm_classes, acm_services};
         if (object == IO_BOOT_POLICY) client = (DarwinSandboxIOClient){bp_classes, bp_services};
+        if (object == IO_ENDPOINT_SECURITY) client = (DarwinSandboxIOClient){es_classes, es_services};
         if (kernel_ptable_darwin_sandbox_iokit_open(kernel_cred_table(task->process), task->process->pid, &client))
             status = DARWIN_IO_RETURN_NOT_PERMITTED;
     }
@@ -9524,6 +9549,7 @@ static int darwin_iokit_open(KernelTask *task, const DarwinHost *darwin, uint64_
     if (object == IO_APPLE_CREDENTIAL_MANAGER) port->iokit_object = IO_APPLE_CREDENTIAL_MANAGER_CLIENT;
     if (object == IO_WATCHDOG) port->iokit_object = IO_WATCHDOG_CLIENT;
     if (object == IO_BOOT_POLICY) port->iokit_object = IO_BOOT_POLICY_CLIENT;
+    if (object == IO_ENDPOINT_SECURITY) port->iokit_object = IO_ENDPOINT_SECURITY_CLIENT;
     if (object == IO_ACCELERATOR) port->iokit_object = IO_ACCELERATOR_CLIENT;
     port->send_refs = 1;
     header.bits |= 0x80000000u;
@@ -10224,6 +10250,42 @@ static int darwin_boot_policy_client_rpc(KernelTask *task, DarwinPort *port, uin
     }
     return darwin_iokit_method_struct_reply(memory, address, capacity, header,
                                             out_struct, out_struct_size, NULL, 0, ool_written);
+}
+
+static int darwin_endpoint_security_client_rpc(KernelTask *task, DarwinPort *port, uint64_t address,
+                                               uint32_t capacity, DarwinMachHeader header, uint32_t id,
+                                               const uint8_t *args, size_t size) {
+    const GuestMemory *memory = task->process->memory;
+    if (id == DARWIN_IO_SERVICE_CLOSE && !size) {
+        int result = darwin_iokit_reply(memory, address, capacity, header, 0, NULL, 0);
+        if (!result) port->iokit_object = IO_CLOSED_CLIENT;
+        return result;
+    }
+    if (id != DARWIN_IO_CONNECT_METHOD)
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_UNSUPPORTED, NULL, 0);
+    DarwinIOMethod request;
+    uint64_t output_address = 0, output_capacity = 0;
+    if (!darwin_iokit_method_output(args, size, &request, &output_address, &output_capacity) ||
+        request.output_scalars > 16 || request.output_size > 1024 ||
+        output_capacity > 65536 || (output_capacity && output_address > UINT64_MAX - output_capacity))
+        return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+    uint64_t out_scalars[16] = {0};
+    uint8_t out_struct[1024] = {0};
+    size_t out_struct_size = request.output_size;
+    uint64_t ool_written = 0;
+    if (output_capacity) {
+        size_t chunk = output_capacity > sizeof(out_struct) ? sizeof(out_struct) : (size_t)output_capacity;
+        for (uint64_t off = 0; off < output_capacity; off += chunk) {
+            size_t n = output_capacity - off < chunk ? (size_t)(output_capacity - off) : chunk;
+            if (guest_copy_out(memory, output_address + off, out_struct, n))
+                return darwin_iokit_reply(memory, address, capacity, header, DARWIN_IO_RETURN_BAD_ARGUMENT, NULL, 0);
+        }
+        ool_written = output_capacity;
+        out_struct_size = 0;
+    }
+    return darwin_iokit_method_struct_reply(memory, address, capacity, header,
+                                            out_struct, out_struct_size, out_scalars, request.output_scalars,
+                                            ool_written);
 }
 
 static int darwin_smc_client_rpc(KernelTask *task, DarwinPort *port, uint64_t address, uint32_t capacity,
@@ -11387,7 +11449,8 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
          object == IO_SURFACE_CLIENT ||
          object == IO_PM_ROOT_DOMAIN_CLIENT || object == IO_SMC_CLIENT ||
          object == IO_BACKLIGHT_CLIENT || object == IO_VIRTIO_SOUND_CLIENT ||
-         object == IO_WATCHDOG_CLIENT || object == IO_BOOT_POLICY_CLIENT)) {
+         object == IO_WATCHDOG_CLIENT || object == IO_BOOT_POLICY_CLIENT ||
+         object == IO_ENDPOINT_SECURITY_CLIENT)) {
         if ((object == IO_HID_EVENT_POINTER_CLIENT || object == IO_HID_EVENT_KBD_CLIENT ||
              object == IO_HID_EVENT_CONSUMER_CLIENT) && sent >= 40) {
             DarwinMachPortDescriptor wake;
@@ -11451,6 +11514,8 @@ static int darwin_iokit_rpc(KernelTask *task, const DarwinHost *darwin, DarwinPo
         return darwin_watchdog_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     if (object == IO_BOOT_POLICY_CLIENT)
         return darwin_boot_policy_client_rpc(task, port, address, capacity, header, id, args, arg_size);
+    if (object == IO_ENDPOINT_SECURITY_CLIENT)
+        return darwin_endpoint_security_client_rpc(task, port, address, capacity, header, id, args, arg_size);
     uint32_t status = DARWIN_IO_RETURN_BAD_ARGUMENT;
     if (id == DARWIN_IO_ENTRY_CREATE_ITERATOR && object >= IO_REGISTRY_ROOT && object < IO_REGISTRY_END) {
         const char *plane = darwin_iokit_read_string(&args, &arg_size, DARWIN_IO_NAME_MAX);
@@ -14999,6 +15064,16 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             case 0x1006: opt = 20; break; // SO_RCVTIMEO
             case 0x1007: opt = 4; break;  // SO_ERROR
             case 0x1008: opt = 3; break;  // SO_TYPE
+            case 0x1100: case 0x1101: { // SO_DEFUNCTOK, SO_ISDEFUNCT
+                if (number == 105) return 0; // setsockopt
+                uint32_t len = 0;
+                if (guest_copy_in(memory, args[4], &len, sizeof(len))) return -LINUX_EFAULT;
+                int32_t val = opt == 0x1100 ? 1 : 0;
+                uint32_t out_len = len < sizeof(val) ? len : (uint32_t)sizeof(val);
+                if (out_len && guest_copy_out(memory, args[3], &val, out_len)) return -LINUX_EFAULT;
+                if (guest_copy_out(memory, args[4], &out_len, sizeof(out_len))) return -LINUX_EFAULT;
+                return 0;
+            }
             case 0x1022: { // SO_NOSIGPIPE
                 GuestFdTable *table = task->process->files ? task->process->files->table : NULL;
                 GuestFileDescription *fd_desc = table ? guest_fd_file(table, (int)args[0]) : NULL;
@@ -15117,9 +15192,10 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
         LinuxMsghdr lm = {
             .name = dm.name, .namelen = dm.namelen,
             .iov = dm.iov, .iovlen = (uint64_t)(uint32_t)dm.iovlen,
-            .control = dm.control, .controllen = dm.controllen,
+            .control = 0, .controllen = 0,
             .flags = (uint32_t)darwin_sock_flags(dm.flags),
         };
+        enum { SCRATCH_CMSG_OFF = 320, SCRATCH_CMSG_CAP = 4096 - SCRATCH_CMSG_OFF };
         int64_t ret = 0;
         if (is_send && dm.name && dm.namelen >= 2 && dm.namelen <= 256) {
             uint8_t sbuf[256];
@@ -15130,6 +15206,51 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
                 if (guest_copy_out(memory, lm.name, sbuf, dm.namelen)) ret = -LINUX_EFAULT;
             }
         }
+        if (!ret && is_send && dm.control && dm.controllen) {
+            if (dm.controllen > SCRATCH_CMSG_CAP) {
+                ret = -LINUX_EINVAL;
+            } else {
+                uint8_t dbuf[SCRATCH_CMSG_CAP], lbuf[SCRATCH_CMSG_CAP];
+                if (guest_copy_in(memory, dm.control, dbuf, dm.controllen)) {
+                    ret = -LINUX_EFAULT;
+                } else {
+                    size_t dpos = 0, lpos = 0;
+                    while (dpos + 12 <= dm.controllen) {
+                        uint32_t dlen;
+                        int32_t dlevel, dtype;
+                        memcpy(&dlen, dbuf + dpos, 4);
+                        memcpy(&dlevel, dbuf + dpos + 4, 4);
+                        memcpy(&dtype, dbuf + dpos + 8, 4);
+                        if (dlen < 12 || dlen > dm.controllen - dpos) { ret = -LINUX_EINVAL; break; }
+                        size_t payload = (size_t)dlen - 12;
+                        size_t lentry = 16 + payload;
+                        size_t laligned = (lentry + 7u) & ~(size_t)7u;
+                        if (lpos + laligned > sizeof(lbuf)) { ret = -LINUX_EINVAL; break; }
+                        uint64_t llen = (uint64_t)lentry;
+                        int32_t llevel = dlevel == 0xffff ? 1 : dlevel;
+                        memset(lbuf + lpos, 0, laligned);
+                        memcpy(lbuf + lpos, &llen, 8);
+                        memcpy(lbuf + lpos + 8, &llevel, 4);
+                        memcpy(lbuf + lpos + 12, &dtype, 4);
+                        if (payload) memcpy(lbuf + lpos + 16, dbuf + dpos + 12, payload);
+                        lpos += laligned;
+                        size_t daligned = ((size_t)dlen + 3u) & ~(size_t)3u;
+                        if (daligned > dm.controllen - dpos) break;
+                        dpos += daligned;
+                    }
+                    if (!ret && lpos) {
+                        lm.control = (uint64_t)scratch + SCRATCH_CMSG_OFF;
+                        lm.controllen = lpos;
+                        if (guest_copy_out(memory, lm.control, lbuf, lpos)) ret = -LINUX_EFAULT;
+                    }
+                }
+            }
+        } else if (!ret && !is_send && dm.control && dm.controllen) {
+            lm.control = (uint64_t)scratch + SCRATCH_CMSG_OFF;
+            size_t lcap = (size_t)dm.controllen + 64;
+            if (lcap > SCRATCH_CMSG_CAP) lcap = SCRATCH_CMSG_CAP;
+            lm.controllen = lcap;
+        }
         if (!ret && guest_copy_out(memory, (uint64_t)scratch, &lm, sizeof(lm))) ret = -LINUX_EFAULT;
         if (!ret) {
             call.number = is_send ? 211 : 212;
@@ -15137,11 +15258,46 @@ static int64_t darwin_socket_call(KernelTask *task, int64_t number, const uint64
             call.args[2] = (uint64_t)(int64_t)darwin_sock_flags((int)args[2]);
             ret = kernel_darwin_linux_syscall(task, &call).value;
             if (!is_send && ret >= 0 && !guest_copy_in(memory, (uint64_t)scratch, &lm, sizeof(lm))) {
+                uint32_t dcap = dm.controllen;
                 dm.namelen = lm.namelen;
-                dm.controllen = (uint32_t)lm.controllen;
+                dm.controllen = 0;
                 dm.flags = 0;
                 if (lm.flags & 0x0020) dm.flags |= 0x0010; // MSG_TRUNC
                 if (lm.flags & 0x0008) dm.flags |= 0x0020; // MSG_CTRUNC
+                if (dm.control && dcap && lm.controllen) {
+                    size_t lbytes = lm.controllen > SCRATCH_CMSG_CAP ? SCRATCH_CMSG_CAP : (size_t)lm.controllen;
+                    uint8_t lbuf[SCRATCH_CMSG_CAP], dbuf[SCRATCH_CMSG_CAP];
+                    if (!guest_copy_in(memory, lm.control, lbuf, lbytes)) {
+                        size_t lpos = 0, dpos = 0;
+                        size_t dlimit = dcap > sizeof(dbuf) ? sizeof(dbuf) : (size_t)dcap;
+                        while (lpos + 16 <= lbytes) {
+                            uint64_t llen;
+                            int32_t llevel, ltype;
+                            memcpy(&llen, lbuf + lpos, 8);
+                            memcpy(&llevel, lbuf + lpos + 8, 4);
+                            memcpy(&ltype, lbuf + lpos + 12, 4);
+                            if (llen < 16 || llen > lbytes - lpos) break;
+                            size_t payload = (size_t)llen - 16;
+                            size_t dentry = 12 + payload;
+                            size_t daligned = (dentry + 3u) & ~(size_t)3u;
+                            if (dpos + dentry > dlimit) { dm.flags |= 0x0020; break; } // MSG_CTRUNC
+                            uint32_t dlen = (uint32_t)dentry;
+                            int32_t dlevel = llevel == 1 ? 0xffff : llevel;
+                            size_t clear_len = dpos + daligned <= dlimit ? daligned : dentry;
+                            memset(dbuf + dpos, 0, clear_len);
+                            memcpy(dbuf + dpos, &dlen, 4);
+                            memcpy(dbuf + dpos + 4, &dlevel, 4);
+                            memcpy(dbuf + dpos + 8, &ltype, 4);
+                            if (payload) memcpy(dbuf + dpos + 12, lbuf + lpos + 16, payload);
+                            dpos += clear_len;
+                            size_t laligned = ((size_t)llen + 7u) & ~(size_t)7u;
+                            if (laligned > lbytes - lpos) break;
+                            lpos += laligned;
+                        }
+                        if (dpos && !guest_copy_out(memory, dm.control, dbuf, dpos))
+                            dm.controllen = (uint32_t)dpos;
+                    }
+                }
                 if (dm.name && dm.namelen >= 2 && dm.namelen <= 256) {
                     uint8_t sbuf[256];
                     if (!guest_copy_in(memory, dm.name, sbuf, dm.namelen)) {
