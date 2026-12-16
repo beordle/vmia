@@ -333,6 +333,7 @@ typedef struct {
 
 typedef struct {
     uint32_t dst_binding;
+    uint32_t dst_array_elem;
     uint32_t desc_count;
     uint32_t desc_type;
     size_t offset;
@@ -1086,6 +1087,7 @@ static VkResult vkCreateDescriptorUpdateTemplate_impl(VmiaDevice *dev, const voi
             for (uint32_t i = 0; i < ecnt; ++i) {
                 const unsigned char *e = ents + i * e_stride;
                 vk_memcpy(&t->entries[i].dst_binding, e + 0, 4);
+                vk_memcpy(&t->entries[i].dst_array_elem, e + 4, 4);
                 vk_memcpy(&t->entries[i].desc_count, e + 8, 4);
                 vk_memcpy(&t->entries[i].desc_type, e + 12, 4);
                 vk_memcpy(&t->entries[i].offset, e + e_off, sizeof(size_t));
@@ -1123,11 +1125,11 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 VmiaBuffer *buf = h64_to_ptr(bh);
                 if (!buf) continue;
                 uint32_t idx = ds->count++;
-                ds->bindings[idx] = (VkWireBinding){e->dst_binding + j, buf->id, off, range};
+                ds->bindings[idx] = (VkWireBinding){e->dst_binding + e->dst_array_elem + j, buf->id, off, range};
                 ds->is_dynamic[idx] = (e->desc_type == 8 || e->desc_type == 9) ? 1u : 0u;
             }
-        } else if (e->desc_type == 0 || e->desc_type == 1 || e->desc_type == 2) {
-            // 0 = SAMPLER, 1 = COMBINED_IMAGE_SAMPLER, 2 = SAMPLED_IMAGE
+        } else if (e->desc_type == 0 || e->desc_type == 1 || e->desc_type == 2 || e->desc_type == 3) {
+            // 0 = SAMPLER, 1 = COMBINED_IMAGE_SAMPLER, 2 = SAMPLED_IMAGE, 3 = STORAGE_IMAGE
             // Encode in VkWireBinding with buf_id=0, offset=img_id, range=sampler_id, binding|=0x80000000
             for (uint32_t j = 0; j < e->desc_count && ds->count < VK_MAX_BINDINGS; ++j) {
                 const unsigned char *ii = base + e->offset + j * e->stride;
@@ -1140,7 +1142,7 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 uint32_t samp_id = samp ? samp->id : 0;
                 if (!img_id && !samp_id) continue;
                 uint32_t idx = ds->count++;
-                ds->bindings[idx] = (VkWireBinding){0x80000000u | (e->dst_binding + j), 0, img_id, samp_id};
+                ds->bindings[idx] = (VkWireBinding){0x80000000u | (e->dst_binding + e->dst_array_elem + j), 0, img_id, samp_id};
                 ds->is_dynamic[idx] = 0;
             }
         } else if (e->desc_type == 4 || e->desc_type == 5) {
@@ -1152,7 +1154,7 @@ static void vkUpdateDescriptorSetWithTemplate_impl(VmiaDevice *dev, VkHandle64 d
                 VmiaBufferView *bv = h64_to_ptr(bvh);
                 if (!bv || !bv->buf) continue;
                 uint32_t idx = ds->count++;
-                ds->bindings[idx] = (VkWireBinding){e->dst_binding + j, bv->buf->id, bv->offset, bv->range};
+                ds->bindings[idx] = (VkWireBinding){e->dst_binding + e->dst_array_elem + j, bv->buf->id, bv->offset, bv->range};
                 ds->is_dynamic[idx] = 0;
             }
         }
@@ -1182,6 +1184,7 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
     size_t stride = sizeof(void *) == 4 ? 48u : 64u;
     size_t off_ds = sizeof(void *) == 4 ? 8u : 16u;
     size_t off_b  = sizeof(void *) == 4 ? 16u : 24u;
+    size_t off_ae = sizeof(void *) == 4 ? 20u : 28u;
     size_t off_dc = sizeof(void *) == 4 ? 24u : 32u;
     size_t off_dt = sizeof(void *) == 4 ? 28u : 36u;
     size_t off_ii = sizeof(void *) == 4 ? 32u : 40u;
@@ -1190,10 +1193,11 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
     const unsigned char *wbase = writes;
     for (uint32_t i = 0; i < wcount; ++i) {
         const unsigned char *w = wbase + i * stride;
-        VkHandle64 ds_h = 0; uint32_t binding = 0, dcount = 0, dtype = 0;
+        VkHandle64 ds_h = 0; uint32_t binding = 0, arr_elem = 0, dcount = 0, dtype = 0;
         const unsigned char *iinfo = NULL, *binfo = NULL, *tviews = NULL;
         vk_memcpy(&ds_h, w + off_ds, 8);
         vk_memcpy(&binding, w + off_b, 4);
+        vk_memcpy(&arr_elem, w + off_ae, 4);
         vk_memcpy(&dcount, w + off_dc, 4);
         vk_memcpy(&dtype, w + off_dt, 4);
         vk_memcpy(&iinfo, w + off_ii, sizeof(iinfo));
@@ -1201,6 +1205,7 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
         vk_memcpy(&tviews, w + off_tv, sizeof(tviews));
         VmiaDescSet *ds = h64_to_ptr(ds_h);
         if (!ds) continue;
+        uint32_t base_b = binding + arr_elem;
         if ((dtype == 0 || dtype == 1 || dtype == 2 || dtype == 3) && iinfo) {
             for (uint32_t j = 0; j < dcount; ++j) {
                 VkHandle64 sh = 0, ivh = 0;
@@ -1211,7 +1216,7 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 uint32_t img_id = (iv && iv->img) ? iv->img->id : 0;
                 uint32_t samp_id = samp ? samp->id : 0;
                 if (!img_id && !samp_id) continue;
-                ds_set_binding(ds, (VkWireBinding){0x80000000u | (binding + j), 0, img_id, samp_id}, 0);
+                ds_set_binding(ds, (VkWireBinding){0x80000000u | (base_b + j), 0, img_id, samp_id}, 0);
             }
         } else if ((dtype == 4 || dtype == 5) && tviews) {
             for (uint32_t j = 0; j < dcount; ++j) {
@@ -1219,7 +1224,7 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 vk_memcpy(&bvh, tviews + j * 8u, 8);
                 VmiaBufferView *bv = h64_to_ptr(bvh);
                 if (!bv || !bv->buf) continue;
-                ds_set_binding(ds, (VkWireBinding){binding + j, bv->buf->id, bv->offset, bv->range}, 0);
+                ds_set_binding(ds, (VkWireBinding){base_b + j, bv->buf->id, bv->offset, bv->range}, 0);
             }
         } else if (binfo) {
             for (uint32_t j = 0; j < dcount; ++j) {
@@ -1229,7 +1234,7 @@ static void vkUpdateDescriptorSets_impl(VmiaDevice *dev, uint32_t wcount, const 
                 vk_memcpy(&range, binfo + j * 24u + 16, 8);
                 VmiaBuffer *buf = h64_to_ptr(buf_h);
                 if (!buf) continue;
-                ds_set_binding(ds, (VkWireBinding){binding + j, buf->id, off, range}, (dtype == 8 || dtype == 9) ? 1u : 0u);
+                ds_set_binding(ds, (VkWireBinding){base_b + j, buf->id, off, range}, (dtype == 8 || dtype == 9) ? 1u : 0u);
             }
         }
     }
