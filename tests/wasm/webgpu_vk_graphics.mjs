@@ -392,7 +392,16 @@ assert.equal(vbs[1].off, 32);
 assert.equal(log.filter(e => e.op === 'setPipeline').length, 1, 'Expected single setPipeline across 2 vk_draw calls');
 assert.equal(log.filter(e => e.op === 'setBindGroup').length, 1, 'Expected single setBindGroup across 2 vk_draw calls');
 
-// 9. Exercise copyImageToBuffer (glReadPixels / GPU picking readback with 256B row stride unpacking)
+// 9. Exercise integer color target (R16Uint, format 74) paired with float-output FS (Zink u_blitter)
+log.length = 0;
+assert.equal(vk.createGraphicsPipeline(23, {vsShaderId: 10, fsShaderId: 11, colorFormat: 74, topology: 3, blend: true}), 0);
+const patchedMod = log.find(e => e.op === 'createShaderModule');
+assert.ok(patchedMod, 'Expected patched integer-output fragment shader module for R16Uint target');
+const intPipe = log.find(e => e.op === 'createRenderPipeline');
+assert.equal(intPipe.colorFormat, 'r16uint');
+assert.equal(intPipe.blend0, null, 'Blending must be disabled on integer color targets');
+
+// 10. Exercise copyImageToBuffer (glReadPixels / GPU picking readback with 256B row stride unpacking)
 log.length = 0;
 assert.equal(vk.createBuffer(80, 128), 0);
 let readbackWoken = false;
@@ -410,4 +419,4 @@ assert.deepEqual(
   [0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd, 0x55, 0x66, 0x77, 0x88],
 );
 
-console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CopyImageToBuffer + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');
+console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER + PushConstant) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Mipmap Blit + CopyImageToBuffer + Integer color target + Viewport/Scissor + CommandEncoder batching + BindGroup cache + cached memory views) ok');
