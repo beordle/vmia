@@ -451,6 +451,59 @@ export class Vmia {
     return out;
   }
 
+  // For static fpCastEmu modules, map exported functions to their existing fpCastEmu-wrapped table slots
+  // so dlsym(RTLD_DEFAULT, name) returns a callable fpCastEmu function pointer.
+  #nativeWasmBindExportSlots(rawBytes, dylink) {
+    const b = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+    if (b.length < 8) return;
+    const readU = p => { let v = 0, s = 0; for (;;) { const x = b[p++]; v |= (x & 0x7f) << s; if (!(x & 0x80)) return [v >>> 0, p]; s += 7; } };
+    const readS = p => { let v = 0, s = 0, x; do { x = b[p++]; v |= (x & 0x7f) << s; s += 7; } while (x & 0x80); if (s < 32 && (x & 0x40)) v |= (~0 << s); return [v, p]; };
+    const dec = new TextDecoder();
+    const funcToNames = new Map();
+    let elemSec = null;
+    let p = 8;
+    while (p < b.length) {
+      const id = b[p++]; let len; [len, p] = readU(p);
+      const end = p + len;
+      if (id === 7) {
+        let cnt, q; [cnt, q] = readU(p);
+        for (let i = 0; i < cnt; ++i) {
+          let nl; [nl, q] = readU(q);
+          const name = dec.decode(b.subarray(q, q + nl)); q += nl;
+          const kind = b[q++];
+          let idx; [idx, q] = readU(q);
+          if (kind === 0 && dylink.symbols.has(name)) {
+            let list = funcToNames.get(idx);
+            if (!list) { list = []; funcToNames.set(idx, list); }
+            list.push(name);
+          }
+        }
+      } else if (id === 9) {
+        elemSec = {start: p, end};
+      }
+      p = end;
+    }
+    if (!elemSec || funcToNames.size === 0) return;
+    let [cnt, q] = readU(elemSec.start);
+    for (let i = 0; i < cnt && q < elemSec.end; ++i) {
+      let flags; [flags, q] = readU(q);
+      if (flags !== 0 || b[q++] !== 0x41) break;
+      let base; [base, q] = readS(q);
+      if (b[q++] !== 0x0b) break;
+      let n; [n, q] = readU(q);
+      for (let j = 0; j < n; ++j) {
+        let fi; [fi, q] = readU(q);
+        const names = funcToNames.get(fi);
+        if (names) {
+          for (const name of names) {
+            const sym = dylink.symbols.get(name);
+            if (sym && sym.tableIdx === undefined) sym.tableIdx = (base + j) >>> 0;
+          }
+        }
+      }
+    }
+  }
+
   #nativeWasmInitDylink(proc, entry) {
     if (!entry.pendingDylinkInit) return true;
     entry.pendingDylinkInit = false;
@@ -587,6 +640,7 @@ export class Vmia {
         dylink.mainTableBase = 0;
         dylink.mainDynamicAsyncBase = res.dynamicAsyncBase;
         dylink.registerExports(inst, 0, true);
+        if (fpCastEmu) this.#nativeWasmBindExportSlots(rawBytes, dylink);
       }
       if (dylink && this.#nativeLdPaths.length > 0) {
         dylink.seedSearchPaths = [...this.#nativeLdPaths];
