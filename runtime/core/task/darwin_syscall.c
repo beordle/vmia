@@ -3925,6 +3925,40 @@ static void darwin_rebuild_active_channel_ports(DarwinAbiState *state, int32_t p
     }
 }
 
+int kernel_darwin_needs_mach_poll(KernelProcess *process) {
+    if (!process) return 0;
+    const DarwinAbiState *state = &process->darwin;
+    KernelProcessTable *table = kernel_cred_table(process);
+    if (table && table->records &&
+        atomic_load_explicit(&table->records->darwin_remote_map_pending, memory_order_relaxed))
+        return 1;
+    if (__atomic_load_n(&state->hid_queues[0].queue_addr, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&state->hid_queues[1].queue_addr, __ATOMIC_RELAXED))
+        return 1;
+    if (__atomic_load_n(&state->mach_poll_dirty, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&state->mach_refill, __ATOMIC_RELAXED))
+        return 1;
+    if (state->channels) {
+        uint64_t pseq = kernel_channels_pid_activity_seq(state->channels, process->pid) + 1;
+        if (pseq != __atomic_load_n(&state->last_mach_poll_seq, __ATOMIC_RELAXED))
+            return 1;
+        if (__atomic_load_n(&state->notify_watch_count, __ATOMIC_RELAXED)) {
+            uint64_t nseq = kernel_channels_notify_seq(state->channels) + 1;
+            if (nseq != __atomic_load_n(&state->last_mach_notify_seq, __ATOMIC_RELAXED))
+                return 1;
+        }
+    }
+    if (__atomic_load_n(&state->kevent_proc_count, __ATOMIC_RELAXED))
+        return 1;
+    const DarwinWorkqueue *wq = &state->workqueue;
+    size_t max_w = (__atomic_load_n(&wq->event_high_water, __ATOMIC_RELAXED) + 63) >> 6;
+    if (max_w > DARWIN_WORKQ_BITSET_WORDS) max_w = DARWIN_WORKQ_BITSET_WORDS;
+    for (size_t w = 0; w < max_w; ++w)
+        if (__atomic_load_n(&wq->proc_watch_bits[w], __ATOMIC_RELAXED))
+            return 1;
+    return 0;
+}
+
 void kernel_darwin_poll_mach(KernelTask *task, const DarwinHost *darwin) {
     DarwinAbiState *state = &task->process->darwin;
     darwin_process_remote_maps(task, darwin);
@@ -11181,7 +11215,12 @@ static int darwin_gpu_resolve_surface_fd(void *resolve_ctx, const VmiaGpuTexture
     if (!rctx || !rctx->task) return -1;
     KernelTask *task = rctx->task;
     uint64_t addr = desc->guest_pixels_addr;
-    if (!kernel_darwin_surface_backing_fd(task, addr, out_fd, out_offset, out_total_size)) return 0;
+    DarwinAbiState *state = &task->process->darwin;
+    int lock_abi = state->abi_lock_ready && !task->darwin.abi_lock_held;
+    if (lock_abi) kernel_darwin_abi_lock(task->process);
+    int surface_found = !kernel_darwin_surface_backing_fd(task, addr, out_fd, out_offset, out_total_size);
+    if (lock_abi) kernel_darwin_abi_unlock(task->process);
+    if (surface_found) return 0;
 
     // Simulator local IOSurfaces have no IOSurfaceRoot record. Accept only a
     // whole writable Mach memory entry mapped at this exact pixel address.
@@ -11263,12 +11302,18 @@ static int darwin_gpu_client_rpc(KernelTask *task, const DarwinHost *darwin, Dar
         .close_fd = darwin_gpu_close_fd,
         .now_ns = darwin_gpu_now_ns,
     };
-    int err = kernel_gpu_dispatch(&task->process->darwin.gpu, request.selector,
+    DarwinAbiState *state = &task->process->darwin;
+    int relock = task->darwin.abi_lock_held && state->abi_lock_ready;
+    if (relock) kernel_darwin_abi_unlock(task->process);
+    if (state->gpu_lock_ready) kernel_mutex_lock(&state->gpu_lock);
+    int err = kernel_gpu_dispatch(&state->gpu, request.selector,
                                   &rops,
                                   in_scalars, request.scalar_count,
                                   request.input, request.input_size,
                                   out_scalars, &out_scalar_count,
                                   output, &out_struct_size);
+    if (state->gpu_lock_ready) kernel_mutex_unlock(&state->gpu_lock);
+    if (relock) kernel_darwin_abi_lock(task->process);
     uint64_t written = 0;
     if (output_capacity) {
         if (!err && (out_struct_size > output_capacity ||
@@ -14349,6 +14394,8 @@ static int kevent_watch_process(KernelTask *task, uint64_t pid, uint32_t notes, 
 }
 
 static inline void kevent_mark_active(DarwinAbiState *state, size_t slot) {
+    if (!state->kevents[slot].active && state->kevents[slot].filter == DARWIN_EVFILT_PROC)
+        __atomic_add_fetch(&state->kevent_proc_count, 1, __ATOMIC_RELAXED);
     state->kevents[slot].active = 1;
     if (slot + 1 > state->kevent_high) state->kevent_high = (uint16_t)(slot + 1);
 }
@@ -14360,8 +14407,10 @@ static inline void kevent_shrink_high(DarwinAbiState *state) {
 
 static void kevent_remove(KernelProcess *process, size_t slot) {
     DarwinAbiState *state = &process->darwin;
-    if (state->kevents[slot].filter == DARWIN_EVFILT_PROC)
+    if (state->kevents[slot].active && state->kevents[slot].filter == DARWIN_EVFILT_PROC) {
+        if (state->kevent_proc_count) __atomic_sub_fetch(&state->kevent_proc_count, 1, __ATOMIC_RELAXED);
         kernel_ptable_unwatch(kernel_cred_table(process), process->pid, state->kevents[slot].process_watch);
+    }
     state->kevents[slot].active = 0;
     kevent_shrink_high(state);
 }
@@ -15500,6 +15549,10 @@ static void darwin_abi_lock_ensure(DarwinAbiState *state) {
         kernel_mutex_init_fair(&state->abi_lock);
         state->abi_lock_ready = 1;
     }
+    if (!state->gpu_lock_ready) {
+        kernel_mutex_init(&state->gpu_lock);
+        state->gpu_lock_ready = 1;
+    }
 }
 
 void kernel_darwin_abi_init(KernelProcess *process) {
@@ -15507,6 +15560,10 @@ void kernel_darwin_abi_init(KernelProcess *process) {
     if (!state->abi_lock_ready) {
         kernel_mutex_init_fair(&state->abi_lock);
         state->abi_lock_ready = 1;
+    }
+    if (!state->gpu_lock_ready) {
+        kernel_mutex_init(&state->gpu_lock);
+        state->gpu_lock_ready = 1;
     }
 }
 
@@ -17279,6 +17336,8 @@ void kernel_darwin_fork(DarwinAbiState *state) {
     memcpy(state->executable_signer, signer, sizeof(signer));
     kernel_mutex_init_fair(&state->abi_lock);
     state->abi_lock_ready = 1;
+    kernel_mutex_init(&state->gpu_lock);
+    state->gpu_lock_ready = 1;
 }
 
 void kernel_darwin_set_platform_code(KernelProcess *process, enum DarwinPlatformCode code) {
@@ -17379,6 +17438,10 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
         kernel_mutex_destroy(&state->abi_lock);
         state->abi_lock_ready = 0;
     }
+    if (state->gpu_lock_ready) {
+        kernel_mutex_destroy(&state->gpu_lock);
+        state->gpu_lock_ready = 0;
+    }
     darwin_restore_registered(state, state->channels, handles, NULL);
     state->bootstrap = bootstrap;
     state->task_access_channel = access;
@@ -17386,6 +17449,8 @@ void kernel_darwin_reset(DarwinAbiState *state, const DarwinHost *darwin, int pr
     memcpy(state->home, home, sizeof(home));
     kernel_mutex_init_fair(&state->abi_lock);
     state->abi_lock_ready = 1;
+    kernel_mutex_init(&state->gpu_lock);
+    state->gpu_lock_ready = 1;
 }
 
 // Versions 1-3 used the client tags before the two VP registry entries

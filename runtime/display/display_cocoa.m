@@ -1445,55 +1445,10 @@ int cocoa_plist_icon_file(const void *plist_bytes, size_t plist_len, char *out_n
 }
 
 void cocoa_set_dock_icon_data(const void *image_bytes, size_t image_len) {
-    if (!image_bytes || !image_len) return;
-    typedef int (*CoreDockGetProcessContextFn)(CGContextRef *, CGRect *);
-    CoreDockGetProcessContextFn get_ctx =
-        (CoreDockGetProcessContextFn)dlsym(RTLD_DEFAULT, "CoreDockGetProcessContext");
-    if (!get_ctx) return;
-    CGImageRef best = NULL;
-    @autoreleasepool {
-        CFDataRef cfdata = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)image_bytes, (CFIndex)image_len);
-        if (!cfdata) return;
-        CGImageSourceRef src = CGImageSourceCreateWithData(cfdata, NULL);
-        CFRelease(cfdata);
-        if (!src) return;
-        size_t count = CGImageSourceGetCount(src);
-        size_t best_area = 0;
-        for (size_t i = 0; i < count; ++i) {
-            CGImageRef img = CGImageSourceCreateImageAtIndex(src, i, NULL);
-            if (!img) continue;
-            size_t area = CGImageGetWidth(img) * CGImageGetHeight(img);
-            if (!best || area > best_area) {
-                if (best) CGImageRelease(best);
-                best = img;
-                best_area = area;
-            } else {
-                CGImageRelease(img);
-            }
-        }
-        CFRelease(src);
-    }
-    if (!best) return;
-    void (^draw_icon)(void) = ^{
-        CGContextRef ctx = NULL;
-        CGRect rect = CGRectZero;
-        if (get_ctx(&ctx, &rect) == 0 && ctx) {
-            CGContextClearRect(ctx, rect);
-            CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-            CGContextDrawImage(ctx, rect, best);
-            CGContextFlush(ctx);
-        }
-    };
-    // Apply after guest completes WindowServer/LaunchServices check-in, and once more
-    // shortly after in case cold-start check-in finishes slightly later.
-    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
-    CGImageRetain(best);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), q, ^{
-        draw_icon();
-        CGImageRelease(best);
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3000 * NSEC_PER_MSEC)), q, ^{
-        draw_icon();
-        CGImageRelease(best);
-    });
+    // Calling CoreDockGetProcessContext / NSApplication in the host ELFRuntimeWorker
+    // opens a second host WindowServer connection (SLSMainConnectionID) for the same PID,
+    // which collides with the guest's WindowServer connection and makes subsequent guest
+    // SLSRegisterNotifyProc (id=30378) calls fail with kCGErrorInvalidOperation (1010 -> SIGABRT).
+    (void)image_bytes;
+    (void)image_len;
 }

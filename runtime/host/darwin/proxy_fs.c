@@ -259,7 +259,11 @@ static int proxy_overlay_open_tree(void *opaque, const char *path, uint64_t kfla
         if (reply.outcome == KERNEL_FS_LINK) return tree_redirect(&reply, redirect);
         return reply.outcome == -LINUX_ENOENT ? -LINUX_ENOENT : KERNEL_FS_WALK;
     }
-    return kernel_overlayfs_open_lower(overlay, path, generation, (KernelFsNode){.handle = (uintptr_t)fd},
+    if (reply.layer > 1u) {
+        close(fd);
+        return KERNEL_FS_WALK;
+    }
+    return kernel_overlayfs_open_layer(overlay, reply.layer, path, generation, (KernelFsNode){.handle = (uintptr_t)fd},
                                        &reply.stat, kflags, out);
 }
 

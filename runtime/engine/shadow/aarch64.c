@@ -807,6 +807,10 @@ void aarch64_shadow_host_leave(AArch64ShadowSpace *engine) {
     shadow_watch_host_leave(&engine->watch);
 }
 
+int aarch64_shadow_host_has_scope(void) {
+    return host_scopes != 0 || blocked_scopes != 0;
+}
+
 void aarch64_shadow_host_block(AArch64ShadowSpace *engine) {
     if (blocked_scopes) abort();
     blocked_scopes = host_scopes;
@@ -1281,7 +1285,11 @@ retry:
     if (guest_pc & 3) return 0;
     uint64_t unit = guest_pc & ~(uint64_t)(FN_CODE_SIZE - 1);
     size_t need = SPACE_MIN_CODE;
-    AArch64ShadowPage *page;
+    // Fast path: any mapping removal or loss of GUEST_EXEC evicts the unit from engine->table
+    // under engine->lock, so a published page here is guaranteed mapped and executable without
+    // walking the VMA tree on every syscall return.
+    AArch64ShadowPage *page = published_page(engine, unit);
+    if (page) goto found;
     // Each time again: the lock may have been let go, and guest memory changed meanwhile.
     while (guest_memory_piece_prefix(engine->host->memory, (GuestAddress){unit}, FN_CODE_SIZE, GUEST_EXEC) == FN_CODE_SIZE) {
         page = published_page(engine, unit);

@@ -1086,14 +1086,14 @@ static void fixed_native_host_leave(FixedProcess *self) {
 }
 
 static void fixed_native_host_block(void *backend) {
-    if (!engine.active) return;
+    if (!engine.active || !aarch64_shadow_host_has_scope()) return;
     lock_engine();
     aarch64_shadow_host_block(backend);
     unlock_engine();
 }
 
 static void fixed_native_host_unblock(void *backend) {
-    if (!engine.active) return;
+    if (!engine.active || !aarch64_shadow_host_has_scope()) return;
     lock_engine();
     aarch64_shadow_host_unblock(backend);
     unlock_engine();
@@ -2021,7 +2021,8 @@ void fixed_native_poll_mach_locked(void) {
         return;
     KernelProcess *proc = darwin_guest_process();
     if (!proc->darwin.abi_lock_ready ||
-        atomic_load_explicit(&proc->freezing, memory_order_acquire))
+        atomic_load_explicit(&proc->freezing, memory_order_acquire) ||
+        !kernel_darwin_needs_mach_poll(proc))
         return;
     kernel_darwin_abi_lock(proc);
     if (!atomic_load_explicit(&relay_quiesce, memory_order_acquire) &&

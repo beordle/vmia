@@ -569,7 +569,7 @@ int64_t kernel_files_openat_guarded(KernelFiles *files, const GuestMemory *memor
     if (error) return error;
     // An open that makes nothing may leave a deep path to its file system (KERNEL_PATH_WHOLE).
     unsigned whole = (kflags & KOPEN_CREAT) || path_flags ? 0 : KERNEL_PATH_WHOLE, links = 0;
-    if (whole && !(kflags & (KOPEN_ACCMODE | KOPEN_TRUNC | KOPEN_PATH)))
+    if (whole && !(kflags & (KOPEN_TRUNC | KOPEN_PATH)))
         whole |= KERNEL_PATH_OPEN_READ;
     KernelPath path;
     KernelFsLink link;

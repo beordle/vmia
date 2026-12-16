@@ -542,8 +542,8 @@ static int tree_link(KernelFsLayer layer, KernelFsNode node, const char *name, c
 // same whiteout, opacity and bottom-inode rules as the regular walker.
 // Validate every component here as well: this path can come over IPC.
 static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
-                      const char *path, unsigned flags, KernelStat *out, KernelFsNode *lower_dir,
-                      char *redirect, size_t *volume) {
+                      const char *path, unsigned flags, KernelStat *out, KernelFsNode *open_dir,
+                      unsigned *out_layer, char *redirect, size_t *volume) {
     // The layers are assigned, not initialized: the analyzer reads a structure argument copied into
     // an initializer as zero (a null ops).
     KernelOverlayFs fs = {.count = 2, .device = device};
@@ -566,27 +566,30 @@ static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
         memcpy(name, path, len);
         name[len] = 0;
         Found next;
-        if (step(&fs, &parent, name, WANT_NODES | (path[len] || lower_dir ? 0 : LEAF), &next)) break;
+        if (step(&fs, &parent, name, WANT_NODES | (path[len] || open_dir ? 0 : LEAF), &next)) break;
         if (next.layer >= 0 && is_type(&next.status, MODE_LINK)) {
             if (!path[len] && (flags & KERNEL_TREE_NOFOLLOW)) {
-                if (!lower_dir) {
+                if (!open_dir) {
                     fill_stat(&fs, &next, out);
                     result = 0;
                 }
             } else if (redirect) {
-                int raw = !path[len] && !lower_dir && (flags & KERNEL_TREE_READLINK);
+                int raw = !path[len] && !open_dir && (flags & KERNEL_TREE_READLINK);
                 result = tree_link(fs.layers[next.layer], parent.layers[next.layer], name, start, path,
                                    path + len, redirect, raw);
             }
             found_release(&fs, &next);
             break;
         }
-        if (lower_dir && !path[len] && next.layer == 1 && is_type(&next.status, MODE_REGULAR) &&
-            (held.owned & bit(1))) {
+        if (open_dir && !path[len] && is_type(&next.status, MODE_REGULAR) &&
+            (next.layer == 1 || (out_layer && next.layer == 0)) &&
+            (held.owned & bit((unsigned)next.layer))) {
             // step checked the upper entry, whiteouts and opacity. Hand off
             // the parent before dropping the rest of this level's handles.
-            *lower_dir = held.child[1];
-            held.owned &= ~bit(1);
+            unsigned layer = (unsigned)next.layer;
+            *open_dir = held.child[layer];
+            held.owned &= ~bit(layer);
+            if (out_layer) *out_layer = layer;
             *out = next.status;
             found_release(&fs, &next);
             result = 0;
@@ -606,10 +609,12 @@ static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
             previous = held.bottom_dev;
         }
         if (!path[len]) {
-            if (lower_dir) {
-                if (held.merge != bit(1) || !(held.owned & bit(1))) break;
-                *lower_dir = held.child[1];
-                held.owned &= ~bit(1);
+            if (open_dir) {
+                unsigned layer = held.merge == bit(1) ? 1u : (out_layer && held.merge == bit(0) ? 0u : 2u);
+                if (layer > 1u || !(held.owned & bit(layer))) break;
+                *open_dir = held.child[layer];
+                held.owned &= ~bit(layer);
+                if (out_layer) *out_layer = layer;
                 *out = held.status;
                 result = 0;
             } else if (is_directory(&held.status) || is_type(&held.status, MODE_REGULAR)) {
@@ -635,14 +640,20 @@ static int probe_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
 int kernel_overlayfs_stat_tree(KernelFsLayer above, KernelFsLayer below, uint32_t device,
                                const char *path, unsigned flags, KernelStat *out, KernelFsNode *lower_dir,
                                char *redirect) {
-    return probe_tree(above, below, device, path, flags, out, lower_dir, redirect, NULL);
+    return probe_tree(above, below, device, path, flags, out, lower_dir, NULL, redirect, NULL);
+}
+
+int kernel_overlayfs_open_tree_probe(KernelFsLayer above, KernelFsLayer below, uint32_t device,
+                                     const char *path, unsigned flags, KernelStat *out,
+                                     KernelFsNode *open_dir, unsigned *out_layer, char *redirect) {
+    return probe_tree(above, below, device, path, flags, out, open_dir, out_layer, redirect, NULL);
 }
 
 int kernel_overlayfs_volume_tree(KernelFsLayer above, KernelFsLayer below, const char *path,
                                  unsigned flags, uint64_t *device, size_t *prefix) {
     KernelStat st;
     size_t length = 0;
-    int result = probe_tree(above, below, 0, path, flags & KERNEL_TREE_SEARCH_ALL, &st, NULL, NULL, &length);
+    int result = probe_tree(above, below, 0, path, flags & KERNEL_TREE_SEARCH_ALL, &st, NULL, NULL, NULL, &length);
     if (!result) {
         *device = st.backing_dev;
         *prefix = length;
@@ -1341,15 +1352,17 @@ static int open_directory(KernelOverlayFs *fs, const char *path, uint64_t genera
 
 // ---- KernelFsOps --------------------------------------------------------------------------------
 
-int kernel_overlayfs_open_lower(KernelOverlayFs *fs, const char *path, uint64_t generation, KernelFsNode node,
-                                const KernelStat *status, uint64_t kflags, KernelOpened *out) {
+int kernel_overlayfs_open_layer(KernelOverlayFs *fs, unsigned layer, const char *path, uint64_t generation,
+                                KernelFsNode node, const KernelStat *status, uint64_t kflags, KernelOpened *out) {
+    if (layer >= fs->count) return KERNEL_FS_WALK;
     if (is_type(status, MODE_REGULAR)) {
         const char *slash = strrchr(path, '/');
         int error = KERNEL_FS_WALK;
+        int writing = (kflags & KOPEN_ACCMODE) != KOPEN_RDONLY;
         if (kflags & KOPEN_DIRECTORY) error = -LINUX_ENOTDIR;
-        else if (slash && !(kflags & (KOPEN_ACCMODE | KOPEN_CREAT | KOPEN_TRUNC | KOPEN_PATH))) {
+        else if (slash && !(kflags & (KOPEN_CREAT | KOPEN_TRUNC | KOPEN_PATH)) && (!writing || layer == 0)) {
             // Keep hostfs marker handling and never follow a replacement link.
-            error = open_in(fs, 1, node, slash + 1, (kflags & ~(uint64_t)KOPEN_EXCL) | KOPEN_NOFOLLOW,
+            error = open_in(fs, layer, node, slash + 1, (kflags & ~(uint64_t)KOPEN_EXCL) | KOPEN_NOFOLLOW,
                             0, NULL, out);
             if (error == -LINUX_ELOOP) error = KERNEL_FS_WALK;
             if (!error && kernel_opened_resource(out)->kind == GUEST_FILE_DIRECTORY) {
@@ -1357,15 +1370,25 @@ int kernel_overlayfs_open_lower(KernelOverlayFs *fs, const char *path, uint64_t 
                 error = KERNEL_FS_WALK;
             }
         }
-        layer_release(fs, 1, node);
+        layer_release(fs, layer, node);
         return error;
     }
-    Found found = {.layer = 1, .status = *status, .merge = bit(1), .bottom = 1,
+    if ((kflags & KOPEN_ACCMODE) != KOPEN_RDONLY) {
+        layer_release(fs, layer, node);
+        return -LINUX_EISDIR;
+    }
+    Found found = {.layer = (int)layer, .status = *status, .merge = bit(layer), .bottom = (int)layer,
                    .bottom_dev = status->dev, .bottom_ino = status->ino,
-                   .nodes = bit(1), .owned = bit(1), .child = {[1] = node}};
+                   .nodes = bit(layer), .owned = bit(layer)};
+    found.child[layer] = node;
     int error = open_directory(fs, path, generation, &found, kflags, out);
     found_release(fs, &found);
     return error;
+}
+
+int kernel_overlayfs_open_lower(KernelOverlayFs *fs, const char *path, uint64_t generation, KernelFsNode node,
+                                const KernelStat *status, uint64_t kflags, KernelOpened *out) {
+    return kernel_overlayfs_open_layer(fs, 1, path, generation, node, status, kflags, out);
 }
 
 // When a read-only lower directory (e.g. root-owned 0700 or macOS SIP-protected) can stat

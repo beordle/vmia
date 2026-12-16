@@ -499,6 +499,7 @@ typedef struct {
     uint32_t host_remap_count;
     uint32_t kevent_epoch;
     uint32_t kevent_epoll_waiters;
+    uint32_t kevent_proc_count;
     uint16_t kevent_high;
     uint32_t port_slots;
     uint16_t port_hints[256]; // Slot hints only. Validate the live name even after restore or reuse.
@@ -507,6 +508,8 @@ typedef struct {
     DarwinWorkqueue workqueue;
     KernelMutex abi_lock;
     int abi_lock_ready;
+    KernelMutex gpu_lock;
+    int gpu_lock_ready;
     struct DarwinCfprefsdState *cfprefsd;
     struct DarwinPasteboardState *pasteboard;
     struct DarwinTrustdState *trustd;
@@ -546,6 +549,7 @@ void kernel_darwin_kevent_proc_ready(struct KernelProcess *process);
 void kernel_darwin_kevent_proc_reset(struct KernelProcess *process);
 void kernel_darwin_calendar_changed(struct Instance *instance, unsigned type);
 void kernel_darwin_poll_mach(struct KernelTask *task, const DarwinHost *darwin);
+int kernel_darwin_needs_mach_poll(struct KernelProcess *process);
 uint32_t kernel_darwin_thread_port(DarwinAbiState *state);
 void kernel_darwin_discard_thread_port(DarwinAbiState *state, uint32_t name);
 int kernel_darwin_voucher_valid(DarwinAbiState *state, uint32_t name);

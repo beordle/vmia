@@ -304,6 +304,7 @@ int aarch64_shadow_write_fault(AArch64ShadowSpace *engine, uint64_t guest_addr, 
 // guest memory itself, no page is watched.
 void aarch64_shadow_host_enter(AArch64ShadowSpace *engine);
 void aarch64_shadow_host_leave(AArch64ShadowSpace *engine);
+int aarch64_shadow_host_has_scope(void);
 void aarch64_shadow_host_block(AArch64ShadowSpace *engine);
 void aarch64_shadow_host_unblock(AArch64ShadowSpace *engine);
 // The guest pc whose translation starts at `host_pc`, if one does (a safe point may interrupt
