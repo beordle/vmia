@@ -98,7 +98,7 @@ static void wait_native(KernelHostWait *waits, size_t count, KernelThreadBlocker
 // The scheduler's host: sleeps till the deadline, and completes the host resource a call waits
 // for (HOST_FD) the first time it is asked to watch it.
 static struct {
-    int idles, slept, watched;
+    int idles, watched;
     int host_ready; // HOST_FD has data
 } host_side;
 
@@ -118,7 +118,6 @@ static void idle(void *context, const KernelSchedNative *natives, size_t count, 
     }
     int64_t left = deadline_ns - kernel_clock_monotonic_ns();
     if (left <= 0) return;
-    ++host_side.slept;
     struct timespec time = {.tv_sec = left / 1000000000, .tv_nsec = left % 1000000000};
     nanosleep(&time, NULL);
 }
@@ -416,8 +415,9 @@ static void test_waits(void) {
     CHECK_EQ(f->results[0], -LINUX_EINTR);
     CHECK(f->parks >= 1);
     CHECK(kernel_clock_monotonic_ns() - began >= 30 * MS);
-    CHECK(host_side.slept >= 1); // when every thread waited, only the idle primitive slept
-    // Nothing spun while every thread waited: a few slices, a few idles.
+    // Nothing spun while every thread waited: a few slices, a few idles. Whether the idle primitive
+    // slept is the clock's to say, not the scheduler's: on a slow machine (ThreadSanitizer) C's 30 ms
+    // can be over before every thread waits, and the timer then fires with no sleep at all.
     CHECK(host_side.idles <= 10);
     CHECK(slices < 100);
     finish();
@@ -538,7 +538,8 @@ static void test_timers(void) {
     kernel_sched_run(&sched);
     CHECK_EQ(c->results[0], 0);
     CHECK_EQ(c->results[1], -LINUX_EAGAIN);
-    CHECK(host_side.slept >= 1); // the waits were the idle primitive's, not spinning
+    // The waits were the idle primitive's, not spinning (whether it slept is the clock's: see test_waits).
+    CHECK(host_side.idles <= 20);
     finish();
 }
 
