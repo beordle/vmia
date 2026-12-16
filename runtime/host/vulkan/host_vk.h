@@ -26,6 +26,21 @@ typedef struct HostVkApi {
     int (*dispatch)(void *ctx, uint32_t pipe_id, uint32_t gx, uint32_t gy, uint32_t gz,
                     const VkWireBinding *bindings, uint32_t nbind, const void *push, uint32_t push_len);
     int32_t (*wait_idle)(void *ctx);
+    // Optional Vulkan 1.1 Graphics callbacks (NULL on compute-only backends)
+    int (*create_image)(void *ctx, uint32_t img_id, uint32_t width, uint32_t height, uint32_t vk_format, uint32_t usage);
+    void (*destroy_image)(void *ctx, uint32_t img_id);
+    int (*create_sampler)(void *ctx, uint32_t samp_id, uint32_t mag, uint32_t min, uint32_t addr_u, uint32_t addr_v);
+    void (*destroy_sampler)(void *ctx, uint32_t samp_id);
+    int (*copy_buffer_to_image)(void *ctx, uint32_t buf_id, uint32_t img_id, uint32_t width, uint32_t height, uint32_t bytes_per_row);
+    int (*create_graphics_pipeline)(void *ctx, const VkWireGraphicsPipelineDesc *desc);
+    int (*begin_render_pass)(void *ctx, const VkWireRenderPassBegin *rp);
+    void (*end_render_pass)(void *ctx);
+    int (*draw)(void *ctx, uint32_t pipe_id, uint32_t vcnt, uint32_t icnt, uint32_t first_v, uint32_t first_i,
+                const uint32_t *vbufs, uint32_t nvbuf, const VkWireBinding *bindings, uint32_t nbind);
+    int (*draw_indexed)(void *ctx, uint32_t pipe_id, uint32_t idx_cnt, uint32_t icnt, uint32_t first_idx, int32_t voff,
+                        uint32_t first_i, uint32_t ibuf_id, uint32_t idx_type,
+                        const uint32_t *vbufs, uint32_t nvbuf, const VkWireBinding *bindings, uint32_t nbind);
+    int (*export_image)(void *ctx, uint32_t img_id, uint32_t gpu_res_id);
     void (*destroy)(void *ctx);
 } HostVkApi;
 

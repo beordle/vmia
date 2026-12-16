@@ -856,7 +856,75 @@ export class WebGPUVk {
         }
         return this.dispatch(pipeId >>> 0, gx >>> 0, gy >>> 0, gz >>> 0, bindings, wake);
       },
-      vk_wait_idle: () => 0,
+      vk_wait_idle: () => { this.flushFrame(); return 0; },
+      vk_create_image: (id, w, h, fmt) => this.createImage(id >>> 0, w >>> 0, h >>> 0, fmt >>> 0),
+      vk_destroy_image: id => this.destroyImage(id >>> 0),
+      vk_create_sampler: (id, mag, min, au, av) => this.createSampler(id >>> 0, mag >>> 0, min >>> 0, au >>> 0, av >>> 0),
+      vk_destroy_sampler: id => this.destroySampler(id >>> 0),
+      vk_copy_buffer_to_image: (bid, iid, w, h, bpr) => this.copyBufferToImage(bid >>> 0, iid >>> 0, w >>> 0, h >>> 0, bpr >>> 0),
+      vk_create_graphics_pipeline: descPtr => {
+        const view = dv();
+        const p = descPtr >>> 0;
+        const flags = view.getUint32(p + 28, true);
+        return this.createGraphicsPipeline(view.getUint32(p + 0, true), {
+          vsShaderId: view.getUint32(p + 4, true),
+          fsShaderId: view.getUint32(p + 8, true),
+          colorFormat: view.getUint32(p + 12, true),
+          depthFormat: view.getUint32(p + 16, true),
+          topology: view.getUint32(p + 20, true),
+          cullMode: view.getUint32(p + 24, true),
+          blend: Boolean(flags & 1),
+          depthTest: Boolean(flags & 2),
+          depthWrite: Boolean(flags & 4),
+        });
+      },
+      vk_begin_render_pass: rpPtr => {
+        const view = dv();
+        const p = rpPtr >>> 0;
+        const flags = view.getUint32(p + 8, true);
+        const clearColor = (flags & 1) ? {
+          r: view.getFloat32(p + 12, true),
+          g: view.getFloat32(p + 16, true),
+          b: view.getFloat32(p + 20, true),
+          a: view.getFloat32(p + 24, true),
+        } : null;
+        const clearDepth = (flags & 2) ? view.getFloat32(p + 28, true) : null;
+        return this.beginRenderPass(view.getUint32(p + 0, true), view.getUint32(p + 4, true), clearColor, clearDepth);
+      },
+      vk_end_render_pass: () => { this.endRenderPass(); },
+      vk_draw: (pid, vcnt, icnt, fv, fi, vbPtr, nvbuf, bindPtr, nbind) => {
+        const view = dv();
+        const vbufs = [];
+        for (let i = 0; i < (nvbuf >>> 0); ++i) vbufs.push(view.getUint32((vbPtr >>> 0) + i * 4, true));
+        const bindings = [];
+        for (let i = 0; i < (nbind >>> 0); ++i) {
+          const base = (bindPtr >>> 0) + i * 24;
+          bindings.push({
+            binding: view.getUint32(base + 0, true),
+            bufId: view.getUint32(base + 4, true),
+            offset: Number(view.getBigUint64(base + 8, true)),
+            range: Number(view.getBigUint64(base + 16, true)),
+          });
+        }
+        return this.draw(pid >>> 0, vcnt >>> 0, icnt >>> 0, fv >>> 0, fi >>> 0, vbufs, bindings);
+      },
+      vk_draw_indexed: (pid, ic, inst, fi, voff, finst, ibuf, itype, vbPtr, nvbuf, bindPtr, nbind) => {
+        const view = dv();
+        const vbufs = [];
+        for (let i = 0; i < (nvbuf >>> 0); ++i) vbufs.push(view.getUint32((vbPtr >>> 0) + i * 4, true));
+        const bindings = [];
+        for (let i = 0; i < (nbind >>> 0); ++i) {
+          const base = (bindPtr >>> 0) + i * 24;
+          bindings.push({
+            binding: view.getUint32(base + 0, true),
+            bufId: view.getUint32(base + 4, true),
+            offset: Number(view.getBigUint64(base + 8, true)),
+            range: Number(view.getBigUint64(base + 16, true)),
+          });
+        }
+        return this.drawIndexed(pid >>> 0, ic >>> 0, inst >>> 0, fi >>> 0, voff | 0, finst >>> 0, ibuf >>> 0, itype === 0 ? 'uint16' : 'uint32', vbufs, bindings);
+      },
+      vk_export_image: (iid, rid) => this.exportImage(iid >>> 0, rid >>> 0),
     };
   }
 }

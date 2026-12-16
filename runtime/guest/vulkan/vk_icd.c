@@ -258,6 +258,25 @@ typedef struct {
 } VmiaPipeline;
 
 typedef struct {
+    uint32_t id;
+    uint32_t width, height, format, usage;
+} VmiaImage;
+
+typedef struct {
+    VmiaImage *img;
+} VmiaImageView;
+
+typedef struct {
+    uint32_t id;
+} VmiaSampler;
+
+typedef struct {
+    uint32_t color_img_id;
+    uint32_t depth_img_id;
+    uint32_t width, height;
+} VmiaFramebuffer;
+
+typedef struct {
     VkWireBinding bindings[VK_MAX_BINDINGS];
     uint32_t count;
 } VmiaDescSet;
@@ -347,6 +366,59 @@ static void vkGetPhysicalDeviceProperties_impl(VmiaPhysDev *pd, void *props_out)
     vk_memcpy(p + 16, &info->device_type, 4);
     if (info->device_name[0]) vk_memcpy(p + 20, info->device_name, 256);
     else vk_memcpy(p + 20, "VMIA Virtual Vulkan GPU", 24);
+    // Populate WebGPU-guaranteed VkPhysicalDeviceLimits (starts at offset 292)
+    uint32_t lim_u32 = 8192;
+    vk_memcpy(p + 292, &lim_u32, 4); // maxImageDimension1D
+    vk_memcpy(p + 296, &lim_u32, 4); // maxImageDimension2D
+    lim_u32 = 2048;
+    vk_memcpy(p + 300, &lim_u32, 4); // maxImageDimension3D
+    lim_u32 = 8192;
+    vk_memcpy(p + 304, &lim_u32, 4); // maxImageDimensionCube
+    lim_u32 = 256;
+    vk_memcpy(p + 308, &lim_u32, 4); // maxImageArrayLayers
+    lim_u32 = 65536;
+    vk_memcpy(p + 312, &lim_u32, 4); // maxTexelBufferElements
+    vk_memcpy(p + 316, &lim_u32, 4); // maxUniformBufferRange
+    lim_u32 = 134217728;
+    vk_memcpy(p + 320, &lim_u32, 4); // maxStorageBufferRange
+    lim_u32 = 128;
+    vk_memcpy(p + 324, &lim_u32, 4); // maxPushConstantsSize
+    lim_u32 = 4096;
+    vk_memcpy(p + 328, &lim_u32, 4); // maxMemoryAllocationCount
+    vk_memcpy(p + 332, &lim_u32, 4); // maxSamplerAllocationCount
+    lim_u32 = 4;
+    vk_memcpy(p + 356, &lim_u32, 4); // maxBoundDescriptorSets
+    lim_u32 = 16;
+    for (size_t off = 360; off <= 388; off += 4) vk_memcpy(p + off, &lim_u32, 4); // per-stage descriptors
+    lim_u32 = 64;
+    for (size_t off = 392; off <= 416; off += 4) vk_memcpy(p + off, &lim_u32, 4); // descriptor set totals
+    lim_u32 = 16;
+    vk_memcpy(p + 420, &lim_u32, 4); // maxVertexInputAttributes
+    vk_memcpy(p + 424, &lim_u32, 4); // maxVertexInputBindings
+    lim_u32 = 2048;
+    vk_memcpy(p + 428, &lim_u32, 4); // maxVertexInputAttributeOffset
+    vk_memcpy(p + 432, &lim_u32, 4); // maxVertexInputBindingStride
+    lim_u32 = 64;
+    vk_memcpy(p + 436, &lim_u32, 4); // maxVertexOutputComponents
+    vk_memcpy(p + 496, &lim_u32, 4); // maxFragmentInputComponents
+    lim_u32 = 4;
+    vk_memcpy(p + 500, &lim_u32, 4); // maxFragmentOutputAttachments
+    lim_u32 = 8192;
+    vk_memcpy(p + 584, &lim_u32, 4); // maxFramebufferWidth
+    vk_memcpy(p + 588, &lim_u32, 4); // maxFramebufferHeight
+    lim_u32 = 256;
+    vk_memcpy(p + 592, &lim_u32, 4); // maxFramebufferLayers
+    lim_u32 = 1;
+    vk_memcpy(p + 596, &lim_u32, 4); // framebufferColorSampleCounts
+    vk_memcpy(p + 600, &lim_u32, 4); // framebufferDepthSampleCounts
+    vk_memcpy(p + 604, &lim_u32, 4); // framebufferStencilSampleCounts
+    vk_memcpy(p + 608, &lim_u32, 4); // framebufferNoAttachmentsSampleCounts
+    lim_u32 = 4;
+    vk_memcpy(p + 612, &lim_u32, 4); // maxColorAttachments
+    uint64_t align256 = 256;
+    vk_memcpy(p + 672, &align256, 8); // minTexelBufferOffsetAlignment
+    vk_memcpy(p + 680, &align256, 8); // minUniformBufferOffsetAlignment
+    vk_memcpy(p + 688, &align256, 8); // minStorageBufferOffsetAlignment
 }
 
 static void vkGetPhysicalDeviceFeatures_impl(VmiaPhysDev *pd, void *features_out) {
@@ -389,12 +461,6 @@ static void vkGetPhysicalDeviceQueueFamilyProperties_impl(VmiaPhysDev *pd, uint3
         vk_memcpy(p + 20, &gran, 4);
         *count = 1;
     }
-}
-
-static VkResult vkEnumerateExtensionProperties_impl(const void *a, const char *layer, uint32_t *count, void *props) {
-    (void)a; (void)layer; (void)props;
-    if (count) *count = 0;
-    return VK_SUCCESS;
 }
 
 static VkResult vkCreateDevice_impl(VmiaPhysDev *pd, const void *ci, const void *alloc, VmiaDevice **out) {
@@ -803,65 +869,277 @@ static VkResult vkResetFences_impl(VmiaDevice *d, uint32_t c, VmiaFence *const *
     return VK_SUCCESS;
 }
 
+// ---- Vulkan 1.1 Graphics & Properties2 ICD entrypoints ------------------------------------------
+
+static VkResult vkEnumerateInstanceVersion_impl(uint32_t *pApiVersion) {
+    if (pApiVersion) *pApiVersion = (1u << 22) | (1u << 12); // VK_API_VERSION_1_1
+    return VK_SUCCESS;
+}
+
+static VkResult vkEnumerateInstanceLayerProperties_impl(uint32_t *pCount, void *pProps) {
+    (void)pProps;
+    if (pCount) *pCount = 0;
+    return VK_SUCCESS;
+}
+
+static VkResult vkEnumerateDeviceExtensionProperties_impl(VmiaPhysDev *pd, const char *layer, uint32_t *pCount, void *pProps) {
+    (void)pd; (void)layer;
+    static const char *const exts[] = {
+        "VK_KHR_maintenance1",
+        "VK_KHR_create_renderpass2",
+        "VK_KHR_imageless_framebuffer",
+        "VK_KHR_descriptor_update_template",
+        "VK_KHR_timeline_semaphore",
+    };
+    uint32_t n = (uint32_t)(sizeof(exts) / sizeof(exts[0]));
+    if (!pCount) return VK_SUCCESS;
+    if (!pProps) { *pCount = n; return VK_SUCCESS; }
+    uint32_t copy = *pCount < n ? *pCount : n;
+    for (uint32_t i = 0; i < copy; ++i) {
+        unsigned char *dst = (unsigned char *)pProps + (size_t)i * 260u;
+        vk_memset(dst, 0, 260u);
+        size_t len = vk_strlen(exts[i]);
+        vk_memcpy(dst, exts[i], len);
+        uint32_t ver = 1;
+        vk_memcpy(dst + 256u, &ver, 4u);
+    }
+    *pCount = copy;
+    return VK_SUCCESS;
+}
+
+static VkResult vkEnumerateInstanceExtensionProperties_impl(const char *layer, uint32_t *pCount, void *pProps) {
+    (void)layer; (void)pProps;
+    if (pCount) *pCount = 0;
+    return VK_SUCCESS;
+}
+
+static void vkGetPhysicalDeviceFormatProperties_impl(VmiaPhysDev *pd, uint32_t fmt, void *out) {
+    (void)pd; (void)fmt;
+    if (!out) return;
+    uint32_t *p = out;
+    uint32_t all = 0x1 | 0x2 | 0x4 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x4000 | 0x8000;
+    p[0] = all; // linearTilingFeatures
+    p[1] = all; // optimalTilingFeatures
+    p[2] = all; // bufferFeatures
+}
+
+static void vkGetPhysicalDeviceFormatProperties2_impl(VmiaPhysDev *pd, uint32_t fmt, void *out) {
+    if (!out) return;
+    size_t hdr = sizeof(void *) == 4 ? 8 : 16;
+    vkGetPhysicalDeviceFormatProperties_impl(pd, fmt, (unsigned char *)out + hdr);
+}
+
+static VkResult vkGetPhysicalDeviceImageFormatProperties_impl(VmiaPhysDev *pd, uint32_t fmt, uint32_t type,
+                                                              uint32_t tiling, uint32_t usage, uint32_t flags, void *out) {
+    (void)pd; (void)fmt; (void)type; (void)tiling; (void)usage; (void)flags;
+    if (!out) return VK_SUCCESS;
+    unsigned char *p = out;
+    uint32_t w = 8192, h = 8192, d = 1, mips = 14, layers = 256, samples = 1;
+    uint64_t max_res = 256ull * 1024ull * 1024ull;
+    vk_memcpy(p + 0, &w, 4);
+    vk_memcpy(p + 4, &h, 4);
+    vk_memcpy(p + 8, &d, 4);
+    vk_memcpy(p + 12, &mips, 4);
+    vk_memcpy(p + 16, &layers, 4);
+    vk_memcpy(p + 20, &samples, 4);
+    vk_memcpy(p + 24, &max_res, 8);
+    return VK_SUCCESS;
+}
+
+static VkResult vkGetPhysicalDeviceImageFormatProperties2_impl(VmiaPhysDev *pd, const void *info, void *out) {
+    (void)info;
+    if (!out) return VK_SUCCESS;
+    size_t hdr = sizeof(void *) == 4 ? 8 : 16;
+    return vkGetPhysicalDeviceImageFormatProperties_impl(pd, 0, 0, 0, 0, 0, (unsigned char *)out + hdr);
+}
+
+static void vkGetPhysicalDeviceProperties2_impl(VmiaPhysDev *pd, void *out) {
+    if (!out) return;
+    size_t hdr = sizeof(void *) == 4 ? 8 : 16;
+    vkGetPhysicalDeviceProperties_impl(pd, (unsigned char *)out + hdr);
+}
+
+static void vkGetPhysicalDeviceFeatures2_impl(VmiaPhysDev *pd, void *out) {
+    if (!out) return;
+    size_t hdr = sizeof(void *) == 4 ? 8 : 16;
+    vkGetPhysicalDeviceFeatures_impl(pd, (unsigned char *)out + hdr);
+}
+
+static void vkGetPhysicalDeviceMemoryProperties2_impl(VmiaPhysDev *pd, void *out) {
+    if (!out) return;
+    size_t hdr = sizeof(void *) == 4 ? 8 : 16;
+    vkGetPhysicalDeviceMemoryProperties_impl(pd, (unsigned char *)out + hdr);
+}
+
+static void vkGetPhysicalDeviceQueueFamilyProperties2_impl(VmiaPhysDev *pd, uint32_t *cnt, void *out) {
+    (void)pd;
+    if (!cnt) return;
+    if (!out) { *cnt = 1; return; }
+    if (*cnt >= 1) {
+        *cnt = 1;
+        uint32_t one = 1;
+        size_t hdr = sizeof(void *) == 4 ? 8 : 16;
+        vkGetPhysicalDeviceQueueFamilyProperties_impl(pd, &one, (unsigned char *)out + hdr);
+    }
+}
+
+static VkResult vkCreateImage_impl(VmiaDevice *d, const void *ci_raw, const void *alloc, VmiaImage **out) {
+    (void)alloc;
+    if (!d || !ci_raw || !out) return VK_ERROR_INITIALIZATION_FAILED;
+    // VkImageCreateInfo: sType(0), pNext(8), flags(16), imageType(20), format(24), extent{w(28),h(32),d(36)}, mip(40), layers(44), samples(48), tiling(52), usage(56)
+    const unsigned char *ci = ci_raw;
+    uint32_t fmt = 37, w = 1, h = 1, usage = 0;
+    size_t off_fmt = sizeof(void *) == 4 ? 16 : 24;
+    vk_memcpy(&fmt, ci + off_fmt, 4);
+    vk_memcpy(&w, ci + off_fmt + 4, 4);
+    vk_memcpy(&h, ci + off_fmt + 8, 4);
+    vk_memcpy(&usage, ci + off_fmt + 32, 4);
+    VmiaImage *img = vk_alloc(sizeof(VmiaImage));
+    if (!img) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    img->id = d->inst->transport.next_id++;
+    img->width = w ? w : 1;
+    img->height = h ? h : 1;
+    img->format = fmt;
+    img->usage = usage;
+    unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_IMAGE, 20);
+    if (!p) { vk_free(img); return VK_ERROR_DEVICE_LOST; }
+    vk_memcpy(p + 0, &img->id, 4);
+    vk_memcpy(p + 4, &img->width, 4);
+    vk_memcpy(p + 8, &img->height, 4);
+    vk_memcpy(p + 12, &img->format, 4);
+    vk_memcpy(p + 16, &img->usage, 4);
+    transport_submit(&d->inst->transport, 0);
+    *out = img;
+    return VK_SUCCESS;
+}
+
+static void vkDestroyImage_impl(VmiaDevice *d, VmiaImage *img, const void *alloc) {
+    (void)alloc;
+    if (!d || !img) return;
+    unsigned char *p = transport_begin(&d->inst->transport, VK_OP_DESTROY_IMAGE, 4);
+    if (p) { vk_memcpy(p, &img->id, 4); transport_submit(&d->inst->transport, 0); }
+    vk_free(img);
+}
+
+static void vkGetImageMemoryRequirements_impl(VmiaDevice *d, VmiaImage *img, void *out) {
+    (void)d;
+    if (!out) return;
+    uint64_t sz = img ? ((uint64_t)img->width * img->height * 4ull) : 4096ull;
+    if (sz < 4096ull) sz = 4096ull;
+    uint64_t align = 256ull;
+    uint32_t bits = 1u;
+    vk_memcpy((unsigned char *)out + 0, &sz, 8);
+    vk_memcpy((unsigned char *)out + 8, &align, 8);
+    vk_memcpy((unsigned char *)out + 16, &bits, 4);
+}
+
+static VkResult vkBindImageMemory_impl(VmiaDevice *d, VmiaImage *img, VmiaMemory *mem, VkDeviceSize off) {
+    (void)d; (void)img; (void)mem; (void)off;
+    return VK_SUCCESS;
+}
+
+static VkResult vkCreateImageView_impl(VmiaDevice *d, const void *ci_raw, const void *alloc, VmiaImageView **out) {
+    (void)d; (void)alloc;
+    if (!ci_raw || !out) return VK_ERROR_INITIALIZATION_FAILED;
+    VmiaImageView *iv = vk_alloc(sizeof(VmiaImageView));
+    if (!iv) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    // VkImageViewCreateInfo: image handle is right after flags (offset 12 on 32-bit, 24 on 64-bit)
+    size_t off_img = sizeof(void *) == 4 ? 12 : 24;
+    vk_memcpy(&iv->img, (const unsigned char *)ci_raw + off_img, sizeof(void *));
+    *out = iv;
+    return VK_SUCCESS;
+}
+
+static void vkDestroyImageView_impl(VmiaDevice *d, VmiaImageView *iv, const void *alloc) {
+    (void)d; (void)alloc;
+    if (iv) vk_free(iv);
+}
+
+static VkResult vkCreateSampler_impl(VmiaDevice *d, const void *ci_raw, const void *alloc, VmiaSampler **out) {
+    (void)ci_raw; (void)alloc;
+    if (!d || !out) return VK_ERROR_INITIALIZATION_FAILED;
+    VmiaSampler *s = vk_alloc(sizeof(VmiaSampler));
+    if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    s->id = d->inst->transport.next_id++;
+    unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_SAMPLER, 20);
+    if (p) {
+        uint32_t mag = 1, min = 1, au = 0, av = 0;
+        vk_memcpy(p + 0, &s->id, 4);
+        vk_memcpy(p + 4, &mag, 4);
+        vk_memcpy(p + 8, &min, 4);
+        vk_memcpy(p + 12, &au, 4);
+        vk_memcpy(p + 16, &av, 4);
+        transport_submit(&d->inst->transport, 0);
+    }
+    *out = s;
+    return VK_SUCCESS;
+}
+
+static void vkDestroySampler_impl(VmiaDevice *d, VmiaSampler *s, const void *alloc) {
+    (void)alloc;
+    if (!d || !s) return;
+    unsigned char *p = transport_begin(&d->inst->transport, VK_OP_DESTROY_SAMPLER, 4);
+    if (p) { vk_memcpy(p, &s->id, 4); transport_submit(&d->inst->transport, 0); }
+    vk_free(s);
+}
+
+static VkResult vkCreateFramebuffer_impl(VmiaDevice *d, const void *ci_raw, const void *alloc, VmiaFramebuffer **out) {
+    (void)d; (void)ci_raw; (void)alloc;
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    VmiaFramebuffer *fb = vk_alloc(sizeof(VmiaFramebuffer));
+    if (!fb) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    vk_memset(fb, 0, sizeof(*fb));
+    *out = fb;
+    return VK_SUCCESS;
+}
+
+static void vkDestroyFramebuffer_impl(VmiaDevice *d, VmiaFramebuffer *fb, const void *alloc) {
+    (void)d; (void)alloc;
+    if (fb) vk_free(fb);
+}
+
+static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, void *cache, uint32_t cnt, const void *cis,
+                                               const void *alloc, VmiaPipeline **out) {
+    (void)cache; (void)cis; (void)alloc;
+    if (!d || !out) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        VmiaPipeline *pl = vk_alloc(sizeof(VmiaPipeline));
+        if (!pl) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        pl->id = d->inst->transport.next_id++;
+        out[i] = pl;
+    }
+    return VK_SUCCESS;
+}
+
+static void vkCmdBeginRenderPass_impl(VmiaCmdBuf *cb, const void *bi, uint32_t contents) { (void)cb; (void)bi; (void)contents; }
+static void vkCmdEndRenderPass_impl(VmiaCmdBuf *cb) { (void)cb; }
+static void vkCmdBindVertexBuffers_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, void *const *bufs, const VkDeviceSize *offs) {
+    (void)cb; (void)first; (void)cnt; (void)bufs; (void)offs;
+}
+static void vkCmdBindIndexBuffer_impl(VmiaCmdBuf *cb, void *buf, VkDeviceSize off, uint32_t type) {
+    (void)cb; (void)buf; (void)off; (void)type;
+}
+static void vkCmdSetViewport_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, const void *vp) { (void)cb; (void)first; (void)cnt; (void)vp; }
+static void vkCmdSetScissor_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, const void *sc) { (void)cb; (void)first; (void)cnt; (void)sc; }
+static void vkCmdDraw_impl(VmiaCmdBuf *cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
+    (void)cb; (void)vc; (void)ic; (void)fv; (void)fi;
+}
+static void vkCmdDrawIndexed_impl(VmiaCmdBuf *cb, uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t finst) {
+    (void)cb; (void)ic; (void)inst; (void)fi; (void)vo; (void)finst;
+}
+static void vkCmdCopyBufferToImage_impl(VmiaCmdBuf *cb, VmiaBuffer *src, VmiaImage *dst, uint32_t layout, uint32_t cnt, const void *reg) {
+    (void)cb; (void)src; (void)dst; (void)layout; (void)cnt; (void)reg;
+}
+
 // ---- Khronos Loader ICD exports -----------------------------------------------------------------
 
 static void *lookup_proc(const char *name) {
     if (!name) return NULL;
-    if (vk_streq(name, "vkCreateInstance")) return (void *)vkCreateInstance_impl;
-    if (vk_streq(name, "vkDestroyInstance")) return (void *)vkDestroyInstance_impl;
-    if (vk_streq(name, "vkEnumeratePhysicalDevices")) return (void *)vkEnumeratePhysicalDevices_impl;
-    if (vk_streq(name, "vkGetPhysicalDeviceProperties")) return (void *)vkGetPhysicalDeviceProperties_impl;
-    if (vk_streq(name, "vkGetPhysicalDeviceFeatures")) return (void *)vkGetPhysicalDeviceFeatures_impl;
-    if (vk_streq(name, "vkGetPhysicalDeviceMemoryProperties")) return (void *)vkGetPhysicalDeviceMemoryProperties_impl;
-    if (vk_streq(name, "vkGetPhysicalDeviceQueueFamilyProperties")) return (void *)vkGetPhysicalDeviceQueueFamilyProperties_impl;
-    if (vk_streq(name, "vkEnumerateInstanceExtensionProperties")) return (void *)vkEnumerateExtensionProperties_impl;
-    if (vk_streq(name, "vkEnumerateDeviceExtensionProperties")) return (void *)vkEnumerateExtensionProperties_impl;
-    if (vk_streq(name, "vkCreateDevice")) return (void *)vkCreateDevice_impl;
-    if (vk_streq(name, "vkDestroyDevice")) return (void *)vkDestroyDevice_impl;
-    if (vk_streq(name, "vkGetDeviceQueue")) return (void *)vkGetDeviceQueue_impl;
-    if (vk_streq(name, "vkCreateBuffer")) return (void *)vkCreateBuffer_impl;
-    if (vk_streq(name, "vkDestroyBuffer")) return (void *)vkDestroyBuffer_impl;
-    if (vk_streq(name, "vkGetBufferMemoryRequirements")) return (void *)vkGetBufferMemoryRequirements_impl;
-    if (vk_streq(name, "vkAllocateMemory")) return (void *)vkAllocateMemory_impl;
-    if (vk_streq(name, "vkFreeMemory")) return (void *)vkFreeMemory_impl;
-    if (vk_streq(name, "vkBindBufferMemory")) return (void *)vkBindBufferMemory_impl;
-    if (vk_streq(name, "vkMapMemory")) return (void *)vkMapMemory_impl;
-    if (vk_streq(name, "vkUnmapMemory")) return (void *)vkUnmapMemory_impl;
-    if (vk_streq(name, "vkFlushMappedMemoryRanges")) return (void *)vkFlushMappedMemoryRanges_impl;
-    if (vk_streq(name, "vkInvalidateMappedMemoryRanges")) return (void *)vkFlushMappedMemoryRanges_impl;
-    if (vk_streq(name, "vkCreateShaderModule")) return (void *)vkCreateShaderModule_impl;
-    if (vk_streq(name, "vkDestroyShaderModule")) return (void *)vkDestroyShaderModule_impl;
-    if (vk_streq(name, "vkCreateDescriptorSetLayout")) return (void *)vkCreateDummy_impl;
-    if (vk_streq(name, "vkDestroyDescriptorSetLayout")) return (void *)vkDestroyDummy_impl;
-    if (vk_streq(name, "vkCreatePipelineLayout")) return (void *)vkCreateDummy_impl;
-    if (vk_streq(name, "vkDestroyPipelineLayout")) return (void *)vkDestroyDummy_impl;
-    if (vk_streq(name, "vkCreateComputePipelines")) return (void *)vkCreateComputePipelines_impl;
-    if (vk_streq(name, "vkDestroyPipeline")) return (void *)vkDestroyPipeline_impl;
-    if (vk_streq(name, "vkCreateDescriptorPool")) return (void *)vkCreateDummy_impl;
-    if (vk_streq(name, "vkDestroyDescriptorPool")) return (void *)vkDestroyDummy_impl;
-    if (vk_streq(name, "vkAllocateDescriptorSets")) return (void *)vkAllocateDescriptorSets_impl;
-    if (vk_streq(name, "vkFreeDescriptorSets")) return (void *)vkFlushMappedMemoryRanges_impl;
-    if (vk_streq(name, "vkUpdateDescriptorSets")) return (void *)vkUpdateDescriptorSets_impl;
-    if (vk_streq(name, "vkCreateCommandPool")) return (void *)vkCreateDummy_impl;
-    if (vk_streq(name, "vkDestroyCommandPool")) return (void *)vkDestroyDummy_impl;
-    if (vk_streq(name, "vkAllocateCommandBuffers")) return (void *)vkAllocateCommandBuffers_impl;
-    if (vk_streq(name, "vkFreeCommandBuffers")) return (void *)vkFreeCommandBuffers_impl;
-    if (vk_streq(name, "vkBeginCommandBuffer")) return (void *)vkBeginCommandBuffer_impl;
-    if (vk_streq(name, "vkEndCommandBuffer")) return (void *)vkEndCommandBuffer_impl;
-    if (vk_streq(name, "vkResetCommandBuffer")) return (void *)vkBeginCommandBuffer_impl;
-    if (vk_streq(name, "vkCmdBindPipeline")) return (void *)vkCmdBindPipeline_impl;
-    if (vk_streq(name, "vkCmdBindDescriptorSets")) return (void *)vkCmdBindDescriptorSets_impl;
-    if (vk_streq(name, "vkCmdPushConstants")) return (void *)vkCmdPushConstants_impl;
-    if (vk_streq(name, "vkCmdCopyBuffer")) return (void *)vkCmdCopyBuffer_impl;
-    if (vk_streq(name, "vkCmdDispatch")) return (void *)vkCmdDispatch_impl;
-    if (vk_streq(name, "vkCmdPipelineBarrier")) return (void *)vkCmdPipelineBarrier_impl;
-    if (vk_streq(name, "vkQueueSubmit")) return (void *)vkQueueSubmit_impl;
-    if (vk_streq(name, "vkQueueWaitIdle")) return (void *)vkQueueWaitIdle_impl;
-    if (vk_streq(name, "vkDeviceWaitIdle")) return (void *)vkWaitIdle_impl;
-    if (vk_streq(name, "vkCreateFence")) return (void *)vkCreateFence_impl;
-    if (vk_streq(name, "vkDestroyFence")) return (void *)vkDestroyDummy_impl;
-    if (vk_streq(name, "vkWaitForFences")) return (void *)vkWaitForFences_impl;
-    if (vk_streq(name, "vkResetFences")) return (void *)vkResetFences_impl;
+    static const struct { const char *n; void *fn; } procs[] = {
+#include "vk_procs_gen.inc"
+    };
+    for (size_t i = 0; i < sizeof(procs) / sizeof(procs[0]); ++i)
+        if (vk_streq(name, procs[i].n)) return procs[i].fn;
     return NULL;
 }
 

@@ -779,8 +779,8 @@ export class Vmia {
       this.#output.nativeWasmStats?.(res.stats, rawBytes.length, res.bytes.length);
       const mod = new WebAssembly.Module(res.bytes);
       const dylinkInfo = parseDylinkSection(mod);
-      actionPtr = this.#exports.vmia_alloc(4);
-      childPtr = this.#exports.vmia_alloc(4);
+      actionPtr = this.#alloc(4);
+      childPtr = this.#alloc(4);
       let inst = null;
       let asyncGlobal = null;
       let mem = null;
@@ -853,7 +853,7 @@ export class Vmia {
         dylink.mainTableBase = 0;
         dylink.mainDynamicAsyncBase = res.dynamicAsyncBase;
         dylink.registerExports(inst, 0, true);
-        if (fpCastEmu) this.#nativeWasmBindExportSlots(rawBytes, dylink);
+        this.#nativeWasmBindExportSlots(rawBytes, dylink);
       }
       if (dylink && this.#nativeLdPaths.length > 0) {
         dylink.seedSearchPaths = [...this.#nativeLdPaths];
@@ -1527,7 +1527,7 @@ export class Vmia {
           this.#nativeWasmSyncMapped(proc, entry);
         }
         if (!r.handle) {
-          if (/^lib(GL|EGL|GLESv2)\.so(\.\d+)?$/.test(name)) return 1n; // statically linked GL/EGL in main image
+          if (/^lib(GL|EGL|GLESv2|vulkan)\.so(\.\d+)?$/.test(name)) return 1n; // statically linked GL/EGL/Vulkan in main image
           writeErr(b2, b3, r.error);
           return -1n;
         }
@@ -3253,7 +3253,7 @@ export class Vmia {
     if (!this.#exports?.vmia_tmp_read) return null;
     const namePtr = this.#string(String(name));
     const chunkCap = 256 * 1024;
-    const bufPtr = this.#exports.vmia_alloc(chunkCap);
+    const bufPtr = this.#alloc(chunkCap);
     const chunks = [];
     let total = 0;
     try {
@@ -3301,7 +3301,7 @@ export class Vmia {
     reqBytes.set(bodyBytes, headBytes.length);
 
     const bufCap = 65536;
-    const recvPtr = this.#exports.vmia_alloc(bufCap);
+    const recvPtr = this.#alloc(bufCap);
     const deadline = Date.now() + timeoutMs;
     try {
       // Send full HTTP request

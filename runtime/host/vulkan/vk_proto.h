@@ -29,7 +29,38 @@ typedef enum VkWireOpcode {
     VK_OP_DISPATCH = 30,               // u32 pipe_id, u32 gx, u32 gy, u32 gz, u32 nbind, u32 push_len,
                                        //   VkWireBinding[nbind], push_bytes[push_len]
     VK_OP_WAIT_IDLE = 31,              // -> reply: i32 vk_result [roundtrip]
+    // Vulkan 1.1 Graphics opcodes (for Mesa Zink & native Vulkan graphics apps)
+    VK_OP_CREATE_IMAGE = 40,           // u32 img_id, u32 width, u32 height, u32 vk_format, u32 usage
+    VK_OP_DESTROY_IMAGE = 41,          // u32 img_id
+    VK_OP_CREATE_SAMPLER = 42,         // u32 samp_id, u32 mag, u32 min, u32 addr_u, u32 addr_v
+    VK_OP_DESTROY_SAMPLER = 43,        // u32 samp_id
+    VK_OP_COPY_BUFFER_TO_IMAGE = 44,   // u32 buf_id, u32 img_id, u32 width, u32 height, u32 bytes_per_row
+    VK_OP_CREATE_GRAPHICS_PIPELINE = 45,// VkWireGraphicsPipelineDesc
+    VK_OP_BEGIN_RENDER_PASS = 46,      // VkWireRenderPassBegin
+    VK_OP_END_RENDER_PASS = 47,        // (empty)
+    VK_OP_DRAW = 48,                   // u32 pipe_id, u32 vcnt, u32 icnt, u32 first_v, u32 first_i, u32 nvbuf, u32 nbind, u32 vbufs[nvbuf], VkWireBinding[nbind]
+    VK_OP_DRAW_INDEXED = 49,           // u32 pipe_id, u32 idx_cnt, u32 icnt, u32 first_idx, i32 voff, u32 first_i, u32 ibuf_id, u32 idx_type, u32 nvbuf, u32 nbind, u32 vbufs[nvbuf], VkWireBinding[nbind]
+    VK_OP_EXPORT_IMAGE = 50,           // u32 img_id, u32 gpu_res_id: bind Vulkan image to virtio-gpu resource for zero-copy display
 } VkWireOpcode;
+
+typedef struct {
+    uint32_t pipe_id;
+    uint32_t vs_shader_id;
+    uint32_t fs_shader_id;
+    uint32_t color_format;
+    uint32_t depth_format;
+    uint32_t topology;
+    uint32_t cull_mode;
+    uint32_t flags; // bit0=blend, bit1=depth_test, bit2=depth_write
+} VkWireGraphicsPipelineDesc;
+
+typedef struct {
+    uint32_t color_img_id;
+    uint32_t depth_img_id;
+    uint32_t flags; // bit0=clear_color, bit1=clear_depth
+    float clear_r, clear_g, clear_b, clear_a;
+    float clear_depth;
+} VkWireRenderPassBegin;
 
 typedef struct {
     uint32_t api_version;
