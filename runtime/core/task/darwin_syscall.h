@@ -505,7 +505,7 @@ typedef struct {
     uint32_t port_slots;
     struct DarwinMachPacket *pkt_pool;
     uint32_t pkt_pool_count;
-    uint16_t port_hints[256]; // Slot hints only. Validate the live name even after restore or reuse.
+    uint16_t port_hints[2048][2]; // 2-way slot hints only. Validate the live name even after restore or reuse.
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     KernelDarwinTaskPolicy local_policy; // standalone tasks without a process table
     DarwinWorkqueue workqueue;

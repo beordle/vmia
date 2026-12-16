@@ -2459,21 +2459,32 @@ static DarwinPort *darwin_port_at(DarwinAbiState *state, size_t index) {
 // no authority: the live port must still have the complete requested name.
 static size_t darwin_port_bucket(const DarwinAbiState *state, uint32_t name) {
     _Static_assert(DARWIN_PORTS <= UINT16_MAX, "port hint must fit");
-    return ((name >> 2) ^ (name >> 10)) % (sizeof(state->port_hints) / sizeof(state->port_hints[0]));
+    return (size_t)(((name >> 2) * 0x9e3779b1u) >> 21) & ((sizeof(state->port_hints) / sizeof(state->port_hints[0])) - 1);
 }
 
 static DarwinPort *darwin_port(DarwinAbiState *state, uint32_t name) {
     if (!name) return NULL;
     size_t bucket = darwin_port_bucket(state, name);
-    size_t slot = state->port_hints[bucket];
-    if (slot < state->port_slots) {
-        DarwinPort *port = darwin_port_at(state, slot);
+    uint16_t *ways = state->port_hints[bucket];
+    size_t s0 = ways[0];
+    if (s0 < state->port_slots) {
+        DarwinPort *port = darwin_port_at(state, s0);
         if (port->name == name) return port;
+    }
+    size_t s1 = ways[1];
+    if (s1 < state->port_slots && s1 != s0) {
+        DarwinPort *port = darwin_port_at(state, s1);
+        if (port->name == name) {
+            ways[1] = (uint16_t)s0;
+            ways[0] = (uint16_t)s1;
+            return port;
+        }
     }
     for (size_t i = 0; i < state->port_slots; ++i) {
         DarwinPort *port = darwin_port_at(state, i);
         if (port->name == name) {
-            state->port_hints[bucket] = (uint16_t)i;
+            ways[1] = ways[0];
+            ways[0] = (uint16_t)i;
             return port;
         }
     }
@@ -2496,9 +2507,12 @@ static uint32_t darwin_receive_port(DarwinAbiState *state, uint32_t options, uin
         }
         ++state->port_slots;
     }
+    state->free_port_hint = index + 1;
     // libpthread and os_unfair_lock reserve the low two bits of a thread port name.
     uint32_t name = 0x10f + 4 * ++state->next_port;
-    state->port_hints[darwin_port_bucket(state, name)] = (uint16_t)index;
+    uint16_t *ways = state->port_hints[darwin_port_bucket(state, name)];
+    ways[1] = ways[0];
+    ways[0] = (uint16_t)index;
     *darwin_port_at(state, index) = (DarwinPort){.guard = guard, .name = name, .slot = index, .options = options,
                                                .queue_limit = limit, .send_refs = (options & 0x10u) != 0};
     return name;
