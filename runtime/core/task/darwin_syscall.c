@@ -1250,7 +1250,6 @@ static int64_t darwin_setattrlist(KernelTask *task, const GuestMemory *memory, i
     }
     if (request.common & DARWIN_CMN_DATA_PROTECT_FLAGS) {
         if (buf_size - cursor < 4) return -LINUX_EINVAL;
-        cursor += 4;
     }
 
     int applied = 0;

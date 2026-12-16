@@ -594,7 +594,7 @@ int kernel_snapshot_get_process_table(SnapshotReader *in, uint32_t version, Kern
             const KernelDarwinSandboxPolicy *p = &table->darwin_sandbox_policies[i];
             if (!p->references || !p->size) continue;
             if (p->offset > KERNEL_DARWIN_SANDBOX_POOL_BYTES || p->size > KERNEL_DARWIN_SANDBOX_POOL_BYTES - p->offset) {
-                error = -LINUX_EINVAL;
+                in->error = -LINUX_EINVAL;
                 break;
             }
             snapshot_get_bytes(in, table->darwin_sandbox_pool + p->offset, p->size);
