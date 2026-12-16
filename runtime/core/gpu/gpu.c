@@ -13,6 +13,12 @@ void kernel_gpu_context_init(KernelGpuContext *ctx, const KernelGpuBackend *back
     if (backend && backend->context_create) ctx->backend_ctx = backend->context_create();
 }
 
+void kernel_gpu_flush(KernelGpuContext *ctx) {
+    if (!ctx || !ctx->backend || !ctx->backend->wait_fence || !ctx->backend_ctx) return;
+    uint64_t fence = __atomic_load_n(&ctx->last_submitted_fence, __ATOMIC_ACQUIRE);
+    if (fence) (void)ctx->backend->wait_fence(ctx->backend_ctx, fence);
+}
+
 void kernel_gpu_context_destroy(KernelGpuContext *ctx) {
     if (!ctx) return;
     if (ctx->backend && ctx->backend->wait_fence && ctx->backend_ctx && ctx->next_fence > 1)
@@ -426,6 +432,7 @@ static int kernel_gpu_dispatch_inner(KernelGpuContext *ctx, uint32_t op,
         if (ctx->backend && ctx->backend->submit && ctx->backend_ctx) {
             int err = ctx->backend->submit(ctx->backend_ctx, ctx, cmd_bytes, cmd_len, &fence);
             if (err) return err;
+            __atomic_store_n(&ctx->last_submitted_fence, fence, __ATOMIC_RELEASE);
         } else {
             ctx->completed_fence = fence;
         }

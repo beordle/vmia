@@ -794,6 +794,7 @@ struct KernelGpuContext {
     KernelGpuObject *objects;
     uint32_t capacity;
     uint64_t next_fence;
+    uint64_t last_submitted_fence;
     uint64_t completed_fence;
     KernelGpuTraceRing *trace;
 };
@@ -811,6 +812,7 @@ typedef struct {
 
 void kernel_gpu_context_init(KernelGpuContext *ctx, const KernelGpuBackend *backend);
 void kernel_gpu_context_destroy(KernelGpuContext *ctx);
+void kernel_gpu_flush(KernelGpuContext *ctx);
 void *kernel_gpu_lookup(const KernelGpuContext *ctx, uint32_t handle, uint32_t expected_kind);
 const char *kernel_gpu_op_name(uint32_t op);
 size_t kernel_gpu_trace_format(const KernelGpuContext *ctx, uint64_t now_ns, char *buf, size_t cap,

@@ -2277,26 +2277,31 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
         }
 
         uint64_t my_fence = fence_out ? *fence_out : ctx->last_fence + 1;
-        if (written.count > 0) {
-            // Ensure GPU-DMA/linear writes into cross-process guest IOSurface backing pages
-            // complete before returning so Browser/CARenderServer never snapshots stale pixels.
+        HostMetalFenceState *fs = ctx->fence_state;
+        if (fs) {
+            // Proxied mode with lock-free shared fence page: pipeline ALL submits (including
+            // IOSurface renders) onto the GPU without stalling GPU_IPC_SUBMIT. Both
+            // VMIAMetal completion handlers and kernel_darwin_surface_send() flush via
+            // the shared fence page before exposing pixels to the CPU or CARenderServer.
+            metal_fence_state_retain(fs);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
+                (void)doneCb;
+                metal_fence_signal(fs, my_fence);
+                metal_fence_state_release(fs);
+            }];
+            [cb commit];
+            pthread_mutex_lock(&ctx->cmd_lock);
+            ctx->last_cmd = cb;
+            pthread_mutex_unlock(&ctx->cmd_lock);
+        } else if (written.count > 0) {
+            // Standalone direct Metal fallback: wait synchronously for IOSurface writes.
             [cb commit];
             [cb waitUntilCompleted];
             vmia_gpu_metal_flush_surfaces();
             pthread_mutex_lock(&ctx->cmd_lock);
             ctx->last_cmd = nil;
             pthread_mutex_unlock(&ctx->cmd_lock);
-            metal_fence_signal(ctx->fence_state, my_fence);
         } else {
-            HostMetalFenceState *fs = ctx->fence_state;
-            if (fs) {
-                metal_fence_state_retain(fs);
-                [cb addCompletedHandler:^(id<MTLCommandBuffer> doneCb) {
-                    (void)doneCb;
-                    metal_fence_signal(fs, my_fence);
-                    metal_fence_state_release(fs);
-                }];
-            }
             [cb commit];
             pthread_mutex_lock(&ctx->cmd_lock);
             ctx->last_cmd = cb;

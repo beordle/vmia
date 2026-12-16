@@ -74,6 +74,7 @@ int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, Kerne
                     uint32_t conn = s->connection, sid = surface_id(s);
                     ++s->users;
                     kernel_darwin_wait_unlock(task, darwin);
+                    kernel_gpu_flush(&task->process->darwin.gpu);
                     int result = darwin->service_surface(&layout, span, endpoint);
                     kernel_darwin_wait_lock(task, darwin);
                     DarwinSurface *cur = find_surface(&task->process->darwin, conn, sid);
@@ -102,6 +103,7 @@ int kernel_darwin_surface_send(KernelTask *task, const DarwinHost *darwin, Kerne
     if (!meta.host_id && meta.layout.size == key.key[1] - 2 * page &&
         meta.layout.plane_count <= DARWIN_SURFACE_MAX_PLANES) {
         kernel_darwin_wait_unlock(task, darwin);
+        kernel_gpu_flush(&task->process->darwin.gpu);
         result = darwin->service_surface(&meta.layout, view + 2 * page, endpoint);
         kernel_darwin_wait_lock(task, darwin);
     }
