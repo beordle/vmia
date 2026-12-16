@@ -136,14 +136,21 @@ static void check_interruptible(void) {
     guest.timeout[0] = 0;
     guest.timeout[1] = 10000000;
     CHECK_EQ(futex(&words[1], KERNEL_FUTEX_WAIT, 0, guest.timeout), -LINUX_ETIMEDOUT);
-    // FUTEX_LOCK_PI over the table alone is not interrupted: it times out. FUTEX_WAITERS stays,
-    // as on Linux: the owner's unlock goes through the kernel and wakes nobody.
+    // FUTEX_LOCK_PI with the signal blocked times out. FUTEX_WAITERS stays, as on Linux: the
+    // owner's unlock goes through the kernel and wakes nobody.
     words[2] = 77; // owned by thread 77
     int64_t deadline_ns = kernel_clock_realtime_ns() + 10000000;
     guest.timeout[0] = deadline_ns / 1000000000;
     guest.timeout[1] = deadline_ns % 1000000000;
-    task.signal_mask = 0;
     CHECK_EQ(futex(&words[2], KERNEL_FUTEX_LOCK_PI, 0, guest.timeout), -LINUX_ETIMEDOUT);
+    CHECK_EQ(words[2], 77u | KERNEL_FUTEX_WAITERS);
+    // One it can take ends the wait, and the call starts again after the handler, as Linux's
+    // futex_lock_pi does (ERESTARTNOINTR): the lock is never given up on for a signal.
+    deadline_ns = kernel_clock_realtime_ns() + 10000000;
+    guest.timeout[0] = deadline_ns / 1000000000;
+    guest.timeout[1] = deadline_ns % 1000000000;
+    task.signal_mask = 0;
+    CHECK_EQ(futex(&words[2], KERNEL_FUTEX_LOCK_PI, 0, guest.timeout), -LINUX_ERESTARTNOINTR);
     CHECK_EQ(words[2], 77u | KERNEL_FUTEX_WAITERS);
     kernel_current = NULL;
 }
@@ -321,31 +328,32 @@ static void check_pi(void) {
 }
 
 static void check_pi_parked(void) {
-    // Contended FUTEX_LOCK_PI under park-and-redo (M:1 wasm host) must return KERNEL_PARK
-    // instead of blocking on a host condvar, then acquire the lock cleanly after FUTEX_UNLOCK_PI.
+    // Contended FUTEX_LOCK_PI where the thread may park (M:1, a wasm host) returns KERNEL_PARK
+    // instead of sleeping on a host condvar, and takes the lock when it runs again after
+    // FUTEX_UNLOCK_PI, as the dispatcher runs it (parked_futex).
     enum { OWNER = 41, WAITER = 42 };
     words[7] = OWNER;
-    KernelTask waiter_task = {.tid = WAITER};
-    kernel_park_init(&waiter_task.park);
-    kernel_current = &waiter_task;
-    kernel_park_open(&waiter_task);
+    kernel_current = &parked_task;
+    int was_open = kernel_park_open(&parked_task);
     uint64_t lock_args[6] = {(uintptr_t)&words[7], KERNEL_FUTEX_LOCK_PI | FUTEX_PRIVATE, 0, 0, 0, 0};
     CHECK_EQ(kernel_futex_op_tid(&table, &memory, lock_args, NULL, WAITER), KERNEL_PARK);
     CHECK((words[7] & KERNEL_FUTEX_WAITERS) != 0);
     CHECK(kernel_futex_has_waiter_in_range(&table, (uintptr_t)&words[7], 4));
 
-    // Owner unlocks the PI futex, waking the parked waiter.
+    // The owner unlocks it, which wakes the parked waiter.
     uint64_t unlock_args[6] = {(uintptr_t)&words[7], KERNEL_FUTEX_UNLOCK_PI | FUTEX_PRIVATE, 0, 0, 0, 0};
     kernel_current = NULL;
     CHECK_EQ(kernel_futex_op_tid(&table, &memory, unlock_args, NULL, OWNER), 0);
     CHECK_EQ(words[7], 0u);
 
-    // Waiter runs the syscall again after waking: acquires the lock and park cleanup drops the waiter.
-    kernel_current = &waiter_task;
+    // The waiter's call runs again: it takes the lock, and the park's end drops its waiter.
+    kernel_current = &parked_task;
+    kernel_park_wait(&parked_task);
+    kernel_park_settle(&parked_task);
     CHECK_EQ(kernel_futex_op_tid(&table, &memory, lock_args, NULL, WAITER), 0);
     CHECK_EQ(words[7], (uint32_t)WAITER);
-    kernel_park_close(&waiter_task);
-    kernel_park_destroy(&waiter_task.park);
+    kernel_park_close(&parked_task, was_open);
+    kernel_park_done(&parked_task);
     kernel_current = NULL;
     CHECK(!kernel_futex_has_waiter_in_range(&table, (uintptr_t)&words[7], 4));
 }
