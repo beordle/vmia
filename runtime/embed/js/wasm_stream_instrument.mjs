@@ -103,13 +103,19 @@ function emitI32Const(out, v) { out.push(0x41); writeSleb(out, v); }
 // linear type-stack tracking and call/branch rewriting.
 function stepInstr(buf, pos) {
   const op = buf[pos++];
-  let imm0 = -1, imm1 = -1, blockType = -64;
+  let imm0 = -1, imm1 = -1, blockType = 0x40;
   switch (op) {
     case 0x00: case 0x01: case 0x05: case 0x0b: case 0x0f:
     case 0x1a: case 0x1b:
       break;
-    case 0x02: case 0x03: case 0x04: case 0x06: { // block, loop, if, try: s33 blocktype
-      [blockType, pos] = readSleb(buf, pos);
+    case 0x02: case 0x03: case 0x04: case 0x06: { // block, loop, if, try: blocktype
+      const bt = buf[pos];
+      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) {
+        blockType = bt;
+        pos++;
+      } else {
+        [blockType, pos] = readSleb(buf, pos);
+      }
       break;
     }
     case 0x07: case 0x08: case 0x09: case 0x18: { // catch, throw, rethrow, delegate
@@ -118,8 +124,14 @@ function stepInstr(buf, pos) {
     }
     case 0x0a: case 0x19: // throw_ref, catch_all
       break;
-    case 0x1f: { // try_table: s33 blocktype + vec(catch)
-      [blockType, pos] = readSleb(buf, pos);
+    case 0x1f: { // try_table: blocktype + vec(catch)
+      const bt = buf[pos];
+      if (bt === 0x40 || bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) {
+        blockType = bt;
+        pos++;
+      } else {
+        [blockType, pos] = readSleb(buf, pos);
+      }
       let n; [n, pos] = readUleb(buf, pos);
       for (let i = 0; i < n; ++i) {
         const kind = buf[pos++];
@@ -145,6 +157,8 @@ function stepInstr(buf, pos) {
     case 0x42: { pos = readSleb64Skip(buf, pos); break; }
     case 0x43: { pos += 4; break; }
     case 0x44: { pos += 8; break; }
+    case 0xd0: case 0xd2: { [imm0, pos] = readUleb(buf, pos); break; }
+    case 0xd1: break;
     case 0xfc: {
       [imm0, pos] = readUleb(buf, pos);
       if (imm0 === 8 || imm0 === 10 || imm0 === 12 || imm0 === 14) {
@@ -154,22 +168,19 @@ function stepInstr(buf, pos) {
       }
       break;
     }
-    case 0xd0: { [, pos] = readSleb(buf, pos); break; } // ref.null heaptype
-    case 0xd1: break; // ref.is_null
-    case 0xd2: { [, pos] = readUleb(buf, pos); break; } // ref.func funcidx
-    case 0xfe: { // atomics prefix
-      [imm0, pos] = readUleb(buf, pos);
-      if (imm0 === 0x03) pos++; // atomic.fence 0x00
-      else { [, pos] = readUleb(buf, pos); [, pos] = readUleb(buf, pos); }
-      break;
-    }
     case 0xfd: {
       [imm0, pos] = readUleb(buf, pos);
-      if (imm0 <= 11 || (imm0 >= 84 && imm0 <= 93)) {
+      if (imm0 <= 11 || (imm0 >= 84 && imm0 <= 91)) {
         [, pos] = readUleb(buf, pos); [, pos] = readUleb(buf, pos);
         if (imm0 >= 84 && imm0 <= 91) pos++;
       } else if (imm0 === 12 || imm0 === 13) pos += 16;
       else if (imm0 >= 21 && imm0 <= 34) pos++;
+      break;
+    }
+    case 0xfe: { // WebAssembly Threads / Atomics
+      [imm0, pos] = readUleb(buf, pos);
+      if (imm0 === 0x03) { pos++; } // atomic.fence (reserved 0x00)
+      else { [, pos] = readUleb(buf, pos); [, pos] = readUleb(buf, pos); } // memarg
       break;
     }
     default: {
@@ -273,9 +284,7 @@ function applyStackEffect(op, imm0, valStack, localTypes, globalTypes, allFuncTy
     case 0xfc:
       if (imm0 <= 3) { pop(1); push(VALTYPE_I32); }
       else if (imm0 <= 7) { pop(1); push(VALTYPE_I64); }
-      else if (imm0 === 8 || imm0 === 10 || imm0 === 11 || imm0 === 12 || imm0 === 14 || imm0 === 17) { pop(3); }
-      else if (imm0 === 15) { pop(2); push(VALTYPE_I32); }
-      else if (imm0 === 16) { push(VALTYPE_I32); }
+      else if (imm0 === 8 || imm0 === 10 || imm0 === 11) { pop(3); }
       break;
   }
   return 'ok';
@@ -295,13 +304,20 @@ function parseSections(buf) {
   return sections;
 }
 
-function typeSig(ft) {
-  return ft.params.join(',') + '>' + ft.results.join(',');
+// A function type by structure: two type section entries alike are the same signature to
+// call_indirect.
+function typeKey(t) {
+  return `${t.params.join(',')}>${t.results.join(',')}`;
 }
 
 // Rewrite a single tainted function body with operand stack spill support for -O2/-O3 code.
+// A suspendable site is a call of a tainted function, or a call_indirect whose signature some
+// tainted function has (`suspends.types`), or any call_indirect when the table is open to others
+// (`suspends.all`); a call_indirect's target is kept in a saved local, so that the rewind calls the
+// same function again.
 function rewriteFunctionBody(
-  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, allTagTypes, taintedSet, taintedSigs, syscallFuncIdx, asyncGlobalIdx,
+  buf, bodyStart, bodyEnd, funcType, allFuncTypes, types, globalTypes, allTagTypes, taintedSet, suspends, syscallFuncIdx,
+  asyncGlobalIdx, postRewindHook,
 ) {
   let pos = bodyStart;
   let localDeclCount;
@@ -321,7 +337,7 @@ function rewriteFunctionBody(
   // contents BEFORE each suspendable call so we can spill/restore them cleanly.
   const instrs = [];
   let siteCount = 0;
-  let hasIndirectSite = false;
+  let indirectSites = 0;
   let hasEh = false;
   let p = codeStart;
   while (p < codeEnd) {
@@ -331,143 +347,158 @@ function rewriteFunctionBody(
     let siteId = 0;
     if (st.op === 0x10 && taintedSet.has(st.callTarget ?? st.imm0)) {
       siteId = ++siteCount;
-    } else if (st.op === 0x11 && taintedSigs.has(typeSig(types[st.imm0]))) {
+    } else if (st.op === 0x11 && (suspends.all || suspends.types.has(typeKey(types[st.imm0])))) {
       siteId = ++siteCount;
-      hasIndirectSite = true;
+      indirectSites++;
     }
     instrs.push({op: st.op, start, end: st.next, imm0: st.imm0, blockType: st.blockType, siteId, spillTypes: null});
     p = st.next;
   }
   if (siteCount === 0 || hasEh) return buf.subarray(bodyStart, bodyEnd);
 
-  // Track block nesting & which sites lie inside each block + lightweight operand type stack.
+  // Pass 2a: track block nesting & which sites lie inside each block
   const blockStack = [];
   const blockSites = new Map();
   const elseSites = new Map();
-  const valStack = [];
-  const stackFrames = []; // [{baseDepth, results, unreachable}]
-  let unreachable = false;
-
-  let maxSpillI32 = 0, maxSpillI64 = 0, maxSpillF32 = 0, maxSpillF64 = 0;
-  let maxArgI32 = 0, maxArgI64 = 0, maxArgF32 = 0, maxArgF64 = 0;
-
-  const isNumType = t => t === VALTYPE_I32 || t === VALTYPE_I64 || t === VALTYPE_F32 || t === VALTYPE_F64;
-  let unsafeBlockStack = !allLocalTypes.every(isNumType) || !funcType.results.every(isNumType);
+  const tryCatches = new Map(); // tryIdx -> [{tagIdx, sites: Set}]
+  const catchByInstr = new Map(); // catchInstrIdx -> {tagIdx, sites: Set}
+  let catchSiteUnsafe = false;
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
-    if (ins.op === 0xfd) unsafeBlockStack = true;
     if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) {
-      if (ins.op === 0x04 && !unreachable) valStack.pop(); // if condition
-      let bParams = [];
-      let bResults = [];
-      if (ins.blockType === -64) {
-        bResults = [];
-      } else if (ins.blockType === -1) {
-        bResults = [VALTYPE_I32];
-      } else if (ins.blockType === -2) {
-        bResults = [VALTYPE_I64];
-      } else if (ins.blockType === -3) {
-        bResults = [VALTYPE_F32];
-      } else if (ins.blockType === -4) {
-        bResults = [VALTYPE_F64];
-      } else if (ins.blockType >= 0 && types[ins.blockType]) {
-        bParams = types[ins.blockType].params;
-        bResults = types[ins.blockType].results;
-        if (!bParams.every(isNumType) || !bResults.every(isNumType)) unsafeBlockStack = true;
-      } else {
-        unsafeBlockStack = true;
-      }
-      if (!unreachable && bParams.length > 0) {
-        valStack.length = Math.max(0, valStack.length - bParams.length);
-      }
-      const baseDepth = valStack.length;
       const s = new Set();
       blockSites.set(i, s);
-      blockStack.push({idx: i, op: ins.op, inElse: false, inCatch: false, sites: s, elseSet: null, entryDepth: unreachable ? 0 : baseDepth});
-      stackFrames.push({baseDepth, params: bParams, results: bResults, outerUnreachable: unreachable});
-      if (!unreachable && bParams.length > 0) {
-        for (const pt of bParams) valStack.push(pt);
-      }
+      const catches = ins.op === 0x06 ? [] : null;
+      if (catches) tryCatches.set(i, catches);
+      blockStack.push({idx: i, op: ins.op, inElse: false, inCatchAll: false, curCatch: null, catches, sites: s, elseSet: null});
     } else if (ins.op === 0x05) {
       const top = blockStack[blockStack.length - 1];
       top.inElse = true;
       top.elseSet = new Set();
       elseSites.set(top.idx, top.elseSet);
+    } else if (ins.op === 0x07) {
+      const top = blockStack[blockStack.length - 1];
+      const tagType = allTagTypes[ins.imm0];
+      if (!tagType) {
+        top.inCatchAll = true;
+        top.curCatch = null;
+      } else {
+        const c = {tagIdx: ins.imm0, sites: new Set()};
+        top.catches.push(c);
+        top.curCatch = c;
+        top.inCatchAll = false;
+        catchByInstr.set(i, c);
+      }
+    } else if (ins.op === 0x19) {
+      const top = blockStack[blockStack.length - 1];
+      top.inCatchAll = true;
+      top.curCatch = null;
+    } else if (ins.op === 0x0b || ins.op === 0x18) {
+      blockStack.pop();
+    } else if (ins.siteId) {
+      for (const b of blockStack) {
+        if (b.inCatchAll) catchSiteUnsafe = true;
+        else if (b.curCatch) b.curCatch.sites.add(ins.siteId);
+        else if (b.inElse) b.elseSet.add(ins.siteId);
+        else b.sites.add(ins.siteId);
+      }
+    }
+  }
+  if (catchSiteUnsafe) return buf.subarray(bodyStart, bodyEnd);
+  const tryHasCatchSites = idx => (tryCatches.get(idx)?.some(c => c.sites.size > 0)) ?? false;
+
+  // Pass 2b: lightweight operand type stack + non-aliasing spill pools for both
+  // block/loop/if entries with sites and suspendable call sites.
+  const valStack = [];
+  const stackFrames = []; // [{baseDepth, results, outerUnreachable, prevSpillBase, instrIdx}]
+  let unreachable = false;
+  let curSpillBase = 0;
+
+  const blockResults = bt => {
+    if (bt === 0x40) return [];
+    if (bt === 0x7f || bt === 0x7e || bt === 0x7d || bt === 0x7c) return [bt];
+    return types[bt]?.results ?? [];
+  };
+
+  const activeSpill = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
+  let maxSpillI32 = 0, maxSpillI64 = 0, maxSpillF32 = 0, maxSpillF64 = 0;
+  let maxArgI32 = 0, maxArgI64 = 0, maxArgF32 = 0, maxArgF64 = 0;
+  const bumpMaxSpill = (si32, si64, sf32, sf64) => {
+    if (si32 > maxSpillI32) maxSpillI32 = si32;
+    if (si64 > maxSpillI64) maxSpillI64 = si64;
+    if (sf32 > maxSpillF32) maxSpillF32 = sf32;
+    if (sf64 > maxSpillF64) maxSpillF64 = sf64;
+  };
+
+  for (let i = 0; i < instrs.length; ++i) {
+    const ins = instrs[i];
+    if (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) {
+      if (ins.op === 0x04 && !unreachable) valStack.pop(); // if condition
+      const hs = (blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0 || tryHasCatchSites(i);
+      const prevSpillBase = curSpillBase;
+      if (hs && !unreachable && valStack.length > curSpillBase) {
+        ins.spillTypes = valStack.slice(curSpillBase);
+        for (const t of ins.spillTypes) activeSpill[t]++;
+        bumpMaxSpill(activeSpill[VALTYPE_I32], activeSpill[VALTYPE_I64], activeSpill[VALTYPE_F32], activeSpill[VALTYPE_F64]);
+      }
+      if (hs) curSpillBase = valStack.length;
+      stackFrames.push({baseDepth: valStack.length, results: blockResults(ins.blockType), outerUnreachable: unreachable, prevSpillBase, instrIdx: i});
+    } else if (ins.op === 0x05) {
       const sf = stackFrames[stackFrames.length - 1];
       valStack.length = sf.baseDepth;
       unreachable = sf.outerUnreachable;
-      if (!unreachable && sf.params.length > 0) {
-        for (const pt of sf.params) valStack.push(pt);
-      }
-    } else if (ins.op === 0x07 || ins.op === 0x19) { // catch / catch_all
-      const top = blockStack[blockStack.length - 1];
-      top.inCatch = true;
+    } else if (ins.op === 0x07 || ins.op === 0x19) {
       const sf = stackFrames[stackFrames.length - 1];
       valStack.length = sf.baseDepth;
       unreachable = sf.outerUnreachable;
       if (ins.op === 0x07 && !unreachable) {
         const tagType = allTagTypes[ins.imm0];
-        if (!tagType) unsafeBlockStack = true;
-        else {
-          for (const pt of tagType.params) {
-            if (!isNumType(pt)) unsafeBlockStack = true;
-            valStack.push(pt);
-          }
-        }
-      }
-    } else if (ins.op === 0x0b || ins.op === 0x18) { // end or delegate (closes try)
-      const closed = blockStack.pop();
-      if (closed.entryDepth > 0 && ((closed.sites?.size ?? 0) > 0 || (closed.elseSet?.size ?? 0) > 0)) {
-        unsafeBlockStack = true;
-      }
-      const sf = stackFrames.pop();
-      valStack.length = sf.baseDepth;
-      for (const r of sf.results) valStack.push(r);
-      unreachable = sf.outerUnreachable;
-    } else {
-      if (ins.siteId) {
-        if (unreachable) {
-          // Unreachable calls can never execute or suspend; do not instrument them or break polymorphic stack!
-          ins.siteId = 0;
-          ins.unreachable = true;
-        } else {
-        for (const b of blockStack) {
-          if (b.inCatch) unsafeBlockStack = true;
-          else if (b.inElse) b.elseSet.add(ins.siteId);
-          else b.sites.add(ins.siteId);
-        }
-        const isIndirect = ins.op === 0x11;
-        const ft = isIndirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
-        if (!ft || ft.results.length > 1 || !ft.params.every(isNumType) || !ft.results.every(isNumType)) {
-          unsafeBlockStack = true;
-        }
-        const callArgTypes = ft ? (isIndirect ? [...ft.params, VALTYPE_I32] : ft.params) : [];
-        const spillCount = Math.max(0, valStack.length - callArgTypes.length);
-        ins.spillTypes = valStack.slice(0, spillCount);
-        // Count max spill & arg locals needed per type
-        let si32 = 0, si64 = 0, sf32 = 0, sf64 = 0;
-        for (const t of ins.spillTypes) {
-          if (!isNumType(t)) unsafeBlockStack = true;
-          else if (t === VALTYPE_I32) si32++; else if (t === VALTYPE_I64) si64++;
-          else if (t === VALTYPE_F32) sf32++; else sf64++;
-        }
-        if (si32 > maxSpillI32) maxSpillI32 = si32;
-        if (si64 > maxSpillI64) maxSpillI64 = si64;
-        if (sf32 > maxSpillF32) maxSpillF32 = sf32;
-        if (sf64 > maxSpillF64) maxSpillF64 = sf64;
-
-        if (spillCount > 0) {
+        if (tagType) {
           let ai32 = 0, ai64 = 0, af32 = 0, af64 = 0;
-          for (const t of callArgTypes) {
-            if (!isNumType(t)) unsafeBlockStack = true;
-            else if (t === VALTYPE_I32) ai32++; else if (t === VALTYPE_I64) ai64++;
-            else if (t === VALTYPE_F32) af32++; else af64++;
+          for (const pt of tagType.params) {
+            valStack.push(pt);
+            if (pt === VALTYPE_I32) ai32++; else if (pt === VALTYPE_I64) ai64++;
+            else if (pt === VALTYPE_F32) af32++; else af64++;
           }
           if (ai32 > maxArgI32) maxArgI32 = ai32;
           if (ai64 > maxArgI64) maxArgI64 = ai64;
           if (af32 > maxArgF32) maxArgF32 = af32;
           if (af64 > maxArgF64) maxArgF64 = af64;
         }
+      }
+    } else if (ins.op === 0x0b || ins.op === 0x18) {
+      const sf = stackFrames.pop();
+      const bsp = instrs[sf.instrIdx].spillTypes;
+      if (bsp) { for (const t of bsp) activeSpill[t]--; }
+      curSpillBase = sf.prevSpillBase;
+      valStack.length = sf.baseDepth;
+      for (const r of sf.results) valStack.push(r);
+      unreachable = sf.outerUnreachable;
+    } else {
+      if (ins.siteId) {
+        const indirect = ins.op === 0x11;
+        const ft = indirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
+        const operands = ft.params.length + (indirect ? 1 : 0); // a call_indirect also pops its target
+        const spillCount = unreachable ? 0 : Math.max(0, valStack.length - curSpillBase - operands);
+        ins.spillTypes = unreachable ? [] : valStack.slice(curSpillBase, curSpillBase + spillCount);
+        let si32 = 0, si64 = 0, sf32 = 0, sf64 = 0;
+        for (const t of ins.spillTypes) {
+          if (t === VALTYPE_I32) si32++; else if (t === VALTYPE_I64) si64++;
+          else if (t === VALTYPE_F32) sf32++; else sf64++;
+        }
+        bumpMaxSpill(activeSpill[VALTYPE_I32] + si32, activeSpill[VALTYPE_I64] + si64,
+                     activeSpill[VALTYPE_F32] + sf32, activeSpill[VALTYPE_F64] + sf64);
+
+        if (spillCount > 0) {
+          let ai32 = 0, ai64 = 0, af32 = 0, af64 = 0;
+          for (const t of ft.params) {
+            if (t === VALTYPE_I32) ai32++; else if (t === VALTYPE_I64) ai64++;
+            else if (t === VALTYPE_F32) af32++; else af64++;
+          }
+          if (ai32 > maxArgI32) maxArgI32 = ai32;
+          if (ai64 > maxArgI64) maxArgI64 = ai64;
+          if (af32 > maxArgF32) maxArgF32 = af32;
+          if (af64 > maxArgF64) maxArgF64 = af64;
         }
       }
       if (!unreachable) {
@@ -491,11 +522,9 @@ function rewriteFunctionBody(
   addSpills(VALTYPE_I64, maxSpillI64);
   addSpills(VALTYPE_F32, maxSpillF32);
   addSpills(VALTYPE_F64, maxSpillF64);
-  let indirectIdxLocal = -1;
-  if (hasIndirectSite) {
-    indirectIdxLocal = savedLocalTypes.length;
-    savedLocalTypes.push(VALTYPE_I32);
-  }
+  // The target of the call_indirect being made, saved with the frame for its rewind.
+  const targetLocal = indirectSites ? savedLocalTypes.length : -1;
+  if (indirectSites) savedLocalTypes.push(VALTYPE_I32);
 
   let nextExtra = savedLocalTypes.length;
   const siteLocal = nextExtra++;
@@ -517,7 +546,7 @@ function rewriteFunctionBody(
   if (maxSpillI64) extraDecls.push({count: maxSpillI64, type: VALTYPE_I64});
   if (maxSpillF32) extraDecls.push({count: maxSpillF32, type: VALTYPE_F32});
   if (maxSpillF64) extraDecls.push({count: maxSpillF64, type: VALTYPE_F64});
-  if (hasIndirectSite) extraDecls.push({count: 1, type: VALTYPE_I32}); // indirectIdxLocal
+  if (indirectSites) extraDecls.push({count: 1, type: VALTYPE_I32}); // targetLocal
   extraDecls.push({count: 3, type: VALTYPE_I32}); // siteLocal, spLocal, retI32
   extraDecls.push({count: 1, type: VALTYPE_I64}); // retI64
   extraDecls.push({count: 1, type: VALTYPE_F32}); // retF32
@@ -595,15 +624,6 @@ function rewriteFunctionBody(
     out.push(0x0b);
   }
 
-  if (unsafeBlockStack) return buf.subarray(bodyStart, bodyEnd);
-  for (let i = 0; i < instrs.length; ++i) {
-    const ins = instrs[i];
-    if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) && ins.blockType !== -64 &&
-        ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0)) {
-      return buf.subarray(bodyStart, bodyEnd);
-    }
-  }
-
   function emitSiteInSet(siteSet) {
     if (!siteSet || siteSet.size === 0) { emitI32Const(out, 0); return; }
     let first = true;
@@ -618,6 +638,28 @@ function rewriteFunctionBody(
 
   const ctrlStack = [];
   let topGuardOpen = false;
+  const emitSpillUsed = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
+
+  function spillBlockEntry(spills, wasOpen) {
+    if (!spills || spills.length === 0) return [];
+    const assign = [];
+    for (const t of spills) assign.push(spillPools[t][emitSpillUsed[t]++]);
+    if (wasOpen) {
+      for (let k = assign.length - 1; k >= 0; --k) emitLocalSet(out, assign[k]);
+    } else {
+      for (let k = assign.length - 1; k >= 0; --k) {
+        const t = spills[k];
+        const tmp = t === VALTYPE_I32 ? spLocal : retHolder(t);
+        emitLocalSet(out, tmp);
+        emitLocalGet(out, siteLocal);
+        out.push(0x45, 0x04, 0x40);
+        emitLocalGet(out, tmp);
+        emitLocalSet(out, assign[k]);
+        out.push(0x0b);
+      }
+    }
+    return assign;
+  }
 
   function openGuard() {
     const top = ctrlStack.length ? ctrlStack[ctrlStack.length - 1] : null;
@@ -662,10 +704,12 @@ function rewriteFunctionBody(
   for (let i = 0; i < instrs.length; ++i) {
     const ins = instrs[i];
     const hasSitesHere = (ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x04 || ins.op === 0x06) &&
-      ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0);
+      ((blockSites.get(i)?.size ?? 0) > 0 || (elseSites.get(i)?.size ?? 0) > 0 || tryHasCatchSites(i));
 
     if (ins.op === 0x04 && hasSitesHere) {
+      const wasOpen = ctrlStack.length ? ctrlStack[ctrlStack.length - 1].guardOpen : topGuardOpen;
       emitLocalSet(out, retI32);
+      const bsp = spillBlockEntry(ins.spillTypes, wasOpen);
       closeGuard();
       emitLocalGet(out, siteLocal);
       out.push(0x45);
@@ -675,14 +719,30 @@ function rewriteFunctionBody(
       emitSiteInSet(blockSites.get(i));
       out.push(0x0b);
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: 0x04, hasSites: true, guardOpen: false, inCatch: false});
+      const rt = (ins.blockType === 0x7f || ins.blockType === 0x7e || ins.blockType === 0x7d || ins.blockType === 0x7c) ? ins.blockType : 0;
+      ctrlStack.push({op: 0x04, resultType: rt, hasSites: true, guardOpen: false, inCatch: false, spillAssign: bsp});
       continue;
     }
 
     if ((ins.op === 0x02 || ins.op === 0x03 || ins.op === 0x06) && hasSitesHere) {
+      const wasOpen = ctrlStack.length ? ctrlStack[ctrlStack.length - 1].guardOpen : topGuardOpen;
+      const bsp = spillBlockEntry(ins.spillTypes, wasOpen);
       closeGuard();
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: ins.op, hasSites: true, guardOpen: false, inCatch: false});
+      if (ins.op === 0x06) {
+        for (const c of tryCatches.get(i) ?? []) {
+          if (c.sites.size === 0) continue;
+          emitSiteInSet(c.sites);
+          out.push(0x04, 0x40);
+          const tagType = allTagTypes[c.tagIdx];
+          for (const pt of tagType.params) emitConstZero(out, pt);
+          out.push(0x08);
+          writeUleb(out, c.tagIdx);
+          out.push(0x0b);
+        }
+      }
+      const rt = (ins.blockType === 0x7f || ins.blockType === 0x7e || ins.blockType === 0x7d || ins.blockType === 0x7c) ? ins.blockType : 0;
+      ctrlStack.push({op: ins.op, resultType: rt, hasSites: true, guardOpen: false, inCatch: false, spillAssign: bsp});
       continue;
     }
 
@@ -690,69 +750,140 @@ function rewriteFunctionBody(
       const inPureBlock = ctrlStack.some(b => !b.hasSites || b.inCatch);
       if (!inPureBlock) openGuard();
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-      ctrlStack.push({op: ins.op, hasSites: false, guardOpen: false, inCatch: false});
+      ctrlStack.push({op: ins.op, resultType: 0, hasSites: false, guardOpen: false, inCatch: false, spillAssign: []});
       continue;
     }
 
     if (ins.op === 0x05) {
       const top = ctrlStack[ctrlStack.length - 1];
-      if (top.hasSites) closeGuard();
+      if (top.hasSites) {
+        if (top.resultType && top.guardOpen) {
+          emitLocalSet(out, retHolder(top.resultType));
+          closeGuard();
+          emitLocalGet(out, retHolder(top.resultType));
+        } else {
+          closeGuard();
+          if (top.resultType) emitConstZero(out, top.resultType);
+        }
+      }
       out.push(0x05);
       continue;
     }
 
     if (ins.op === 0x07 || ins.op === 0x19) { // catch / catch_all
       const top = ctrlStack[ctrlStack.length - 1];
-      if (top.hasSites) closeGuard();
-      top.inCatch = true;
+      if (top.hasSites) {
+        if (top.resultType && top.guardOpen) {
+          emitLocalSet(out, retHolder(top.resultType));
+          closeGuard();
+          emitLocalGet(out, retHolder(top.resultType));
+        } else {
+          closeGuard();
+          if (top.resultType) emitConstZero(out, top.resultType);
+        }
+      }
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
+      const c = ins.op === 0x07 ? catchByInstr.get(i) : null;
+      if (top.hasSites && c && c.sites.size > 0) {
+        top.inCatch = false;
+        const tagType = allTagTypes[c.tagIdx];
+        if (tagType && tagType.params.length > 0) {
+          const argAssign = [];
+          const argUsed = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
+          for (const t of tagType.params) argAssign.push(argPools[t][argUsed[t]++]);
+          for (let k = argAssign.length - 1; k >= 0; --k) emitLocalSet(out, argAssign[k]);
+          openGuard();
+          for (let k = 0; k < argAssign.length; ++k) emitLocalGet(out, argAssign[k]);
+        }
+      } else {
+        top.inCatch = true;
+      }
+      continue;
+    }
+
+    if (ins.op === 0x18) { // delegate <depth>
+      const top = ctrlStack[ctrlStack.length - 1];
+      if (top.hasSites) {
+        if (top.resultType && top.guardOpen) {
+          emitLocalSet(out, retHolder(top.resultType));
+          closeGuard();
+          emitLocalGet(out, retHolder(top.resultType));
+        } else {
+          closeGuard();
+          if (top.resultType) emitConstZero(out, top.resultType);
+        }
+      }
+      ctrlStack.pop();
+      let [depth] = readUleb(buf, ins.start + 1);
+      out.push(0x18);
+      writeUleb(out, adjustBranchDepth(depth));
+      if (top.spillAssign && top.spillAssign.length > 0) {
+        if (top.resultType) emitLocalSet(out, retHolder(top.resultType));
+        openGuard();
+        for (let k = 0; k < top.spillAssign.length; ++k) {
+          emitLocalGet(out, top.spillAssign[k]);
+          emitSpillUsed[savedLocalTypes[top.spillAssign[k]]]--;
+        }
+        if (top.resultType) emitLocalGet(out, retHolder(top.resultType));
+      }
       continue;
     }
 
     if (ins.op === 0x0b) {
       const top = ctrlStack[ctrlStack.length - 1];
-      if (top.hasSites) closeGuard();
+      if (top.hasSites) {
+        if (top.resultType && top.guardOpen) {
+          emitLocalSet(out, retHolder(top.resultType));
+          closeGuard();
+          emitLocalGet(out, retHolder(top.resultType));
+        } else {
+          closeGuard();
+          if (top.resultType) emitConstZero(out, top.resultType);
+        }
+      }
       out.push(0x0b);
       ctrlStack.pop();
-      continue;
-    }
-
-    if (ins.op === 0x18) { // delegate <depth>: closes the try block and targets enclosing depth
-      const top = ctrlStack[ctrlStack.length - 1];
-      if (top.hasSites) closeGuard();
-      ctrlStack.pop();
-      let [depth] = readUleb(buf, ins.start + 1);
-      out.push(0x18);
-      writeUleb(out, adjustBranchDepth(depth));
+      if (top.spillAssign && top.spillAssign.length > 0) {
+        if (top.resultType) emitLocalSet(out, retHolder(top.resultType));
+        openGuard();
+        for (let k = 0; k < top.spillAssign.length; ++k) {
+          emitLocalGet(out, top.spillAssign[k]);
+          emitSpillUsed[savedLocalTypes[top.spillAssign[k]]]--;
+        }
+        if (top.resultType) emitLocalGet(out, retHolder(top.resultType));
+      }
       continue;
     }
 
     if (ins.siteId) {
       openGuard(); // ensure 0-arg calls (like fork() / getpid()) are STILL guarded on rewind!
-      const isIndirect = ins.op === 0x11;
-      const calleeType = isIndirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
-      const callArgTypes = isIndirect ? [...calleeType.params, VALTYPE_I32] : calleeType.params;
+      const indirect = ins.op === 0x11;
+      const calleeType = indirect ? types[ins.imm0] : allFuncTypes[ins.imm0];
       const hasRet = calleeType.results.length === 1;
       const retType = hasRet ? calleeType.results[0] : 0;
       const spills = ins.spillTypes || [];
+      if (indirect) emitLocalSet(out, targetLocal); // the target is on top of the arguments
 
       // Assign specific local indices for each spilled value (in bottom-to-top stack order)
       const spillAssign = [];
       if (spills.length > 0) {
-        const used = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
+        const used = {
+          [VALTYPE_I32]: emitSpillUsed[VALTYPE_I32], [VALTYPE_I64]: emitSpillUsed[VALTYPE_I64],
+          [VALTYPE_F32]: emitSpillUsed[VALTYPE_F32], [VALTYPE_F64]: emitSpillUsed[VALTYPE_F64],
+        };
         for (const t of spills) spillAssign.push(spillPools[t][used[t]++]);
         // Pop call args first (top-to-bottom), then pop spilled values (top-to-bottom),
         // then push call args back (bottom-to-top) and execute the call with an empty outer stack!
         const argAssign = [];
         const argUsed = {[VALTYPE_I32]: 0, [VALTYPE_I64]: 0, [VALTYPE_F32]: 0, [VALTYPE_F64]: 0};
-        for (const t of callArgTypes) argAssign.push(argPools[t][argUsed[t]++]);
+        for (const t of calleeType.params) argAssign.push(argPools[t][argUsed[t]++]);
         for (let k = argAssign.length - 1; k >= 0; --k) emitLocalSet(out, argAssign[k]);
         for (let k = spillAssign.length - 1; k >= 0; --k) emitLocalSet(out, spillAssign[k]);
         for (let k = 0; k < argAssign.length; ++k) emitLocalGet(out, argAssign[k]);
       }
+      if (indirect) emitLocalGet(out, targetLocal);
 
       // Normal call inside open guard:
-      if (isIndirect) { out.push(0x22); writeUleb(out, indirectIdxLocal); } // local.tee indirectIdxLocal
       for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
       if (hasRet) emitLocalSet(out, retHolder(retType));
       closeGuard();
@@ -762,7 +893,7 @@ function rewriteFunctionBody(
       emitI32Const(out, ins.siteId);
       out.push(0x46);
       out.push(0x04, 0x40);
-      if (!isIndirect && ins.imm0 === syscallFuncIdx) {
+      if (!indirect && ins.imm0 === syscallFuncIdx) {
         emitAsyncBase();
         emitI32Const(out, 0);
         emitStore(out, VALTYPE_I32, 0);
@@ -773,25 +904,27 @@ function rewriteFunctionBody(
           emitLoad(out, retType, 8);
           emitLocalSet(out, retHolder(retType));
         }
-        // Post-rewind signal delivery / SA_RESTART hook on the live rewound Wasm stack!
-        emitAsyncBase();
-        emitLoad(out, VALTYPE_I32, 16);
-        out.push(0x04, 0x40); // if (asyncBase[16] != 0)
-        emitAsyncBase();
-        emitI32Const(out, 0);
-        emitStore(out, VALTYPE_I32, 16);
-        out.push(0x42); writeSleb(out, 0x564d0004); // NR_VMIA_POST_REWIND
-        if (hasRet && retType === VALTYPE_I64) emitLocalGet(out, retHolder(retType));
-        else emitConstZero(out, VALTYPE_I64);
-        for (let z = 0; z < 5; ++z) emitConstZero(out, VALTYPE_I64);
-        for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
-        if (hasRet) emitLocalSet(out, retHolder(retType));
-        out.push(0x0b);
+        if (postRewindHook) {
+          // Post-rewind signal delivery / SA_RESTART hook on the live rewound Wasm stack!
+          emitAsyncBase();
+          emitLoad(out, VALTYPE_I32, 16);
+          out.push(0x04, 0x40); // if (asyncBase[16] != 0)
+          emitAsyncBase();
+          emitI32Const(out, 0);
+          emitStore(out, VALTYPE_I32, 16);
+          out.push(0x42); writeSleb(out, 0x564d0004); // NR_VMIA_POST_REWIND
+          if (hasRet && retType === VALTYPE_I64) emitLocalGet(out, retHolder(retType));
+          else emitConstZero(out, VALTYPE_I64);
+          for (let z = 0; z < 5; ++z) emitConstZero(out, VALTYPE_I64);
+          for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
+          if (hasRet) emitLocalSet(out, retHolder(retType));
+          out.push(0x0b);
+        }
       } else {
         emitI32Const(out, 0);
         emitLocalSet(out, siteLocal);
         for (const pt of calleeType.params) emitConstZero(out, pt);
-        if (isIndirect) emitLocalGet(out, indirectIdxLocal);
+        if (indirect) emitLocalGet(out, targetLocal);
         for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
         if (hasRet) emitLocalSet(out, retHolder(retType));
       }
@@ -829,9 +962,11 @@ function rewriteFunctionBody(
     for (let k = ins.start; k < ins.end; ++k) out.push(buf[k]);
   }
 
-  if (topGuardOpen && funcType.results.length > 0) out.push(0x0f); // return fallthrough value inside guard
-  closeGuard();
-  for (const rt of funcType.results) emitConstZero(out, rt);
+  if (topGuardOpen) {
+    if (funcType.results.length > 0) out.push(0x0f); // return fallthrough value inside guard
+    closeGuard();
+    for (const rt of funcType.results) emitConstZero(out, rt);
+  }
   out.push(0x0b);
   return new Uint8Array(out);
 }
@@ -884,19 +1019,20 @@ function shiftGlobalRefsInCode(buf, bodyStart, bodyEnd, minIdx) {
   return new Uint8Array(out);
 }
 
-function shiftGlobalRefsInConstExpr(buf, p, out, minIdx) {
-  while (buf[p] !== 0x0b) {
-    const st = stepInstr(buf, p);
+function shiftGlobalRefsInConstExpr(buf, pos, out, minIdx) {
+  while (buf[pos] !== 0x0b) {
+    const start = pos;
+    const st = stepInstr(buf, pos);
     if (st.op === 0x23 && st.imm0 >= minIdx) {
       out.push(0x23);
       writeUleb(out, st.imm0 + 1);
     } else {
-      for (let k = p; k < st.next; ++k) out.push(buf[k]);
+      for (let k = start; k < st.next; ++k) out.push(buf[k]);
     }
-    p = st.next;
+    pos = st.next;
   }
   out.push(0x0b);
-  return p + 1;
+  return pos + 1;
 }
 
 function shiftGlobalRefsInGlobal(buf, globalSec, minIdx) {
@@ -905,7 +1041,8 @@ function shiftGlobalRefsInGlobal(buf, globalSec, minIdx) {
   const out = [];
   writeUleb(out, n);
   for (let i = 0; i < n; ++i) {
-    out.push(buf[p++], buf[p++]); // valtype, mut
+    out.push(buf[p++]); // valtype
+    out.push(buf[p++]); // mutability
     p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
   }
   const hdr = [6];
@@ -913,7 +1050,7 @@ function shiftGlobalRefsInGlobal(buf, globalSec, minIdx) {
   return new Uint8Array([...hdr, ...out]);
 }
 
-function shiftGlobalRefsInElement(buf, elemSec, minIdx) {
+function shiftGlobalRefsInElem(buf, elemSec, minIdx) {
   let p = elemSec.dataStart;
   let n; [n, p] = readUleb(buf, p);
   const out = [];
@@ -925,14 +1062,18 @@ function shiftGlobalRefsInElement(buf, elemSec, minIdx) {
       p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
       const cnt = copyUleb();
       for (let k = 0; k < cnt; ++k) copyUleb();
-    } else if (flags === 1 || flags === 3) {
-      out.push(buf[p++]); // elemkind
+    } else if (flags === 1) {
+      out.push(buf[p++]);
       const cnt = copyUleb();
       for (let k = 0; k < cnt; ++k) copyUleb();
     } else if (flags === 2) {
-      copyUleb(); // tableidx
+      copyUleb();
       p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
-      out.push(buf[p++]); // elemkind
+      out.push(buf[p++]);
+      const cnt = copyUleb();
+      for (let k = 0; k < cnt; ++k) copyUleb();
+    } else if (flags === 3) {
+      out.push(buf[p++]);
       const cnt = copyUleb();
       for (let k = 0; k < cnt; ++k) copyUleb();
     } else if (flags === 4) {
@@ -940,13 +1081,13 @@ function shiftGlobalRefsInElement(buf, elemSec, minIdx) {
       const cnt = copyUleb();
       for (let k = 0; k < cnt; ++k) p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
     } else if (flags === 5 || flags === 7) {
-      out.push(buf[p++]); // reftype
+      out.push(buf[p++]);
       const cnt = copyUleb();
       for (let k = 0; k < cnt; ++k) p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
     } else if (flags === 6) {
-      copyUleb(); // tableidx
+      copyUleb();
       p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
-      out.push(buf[p++]); // reftype
+      out.push(buf[p++]);
       const cnt = copyUleb();
       for (let k = 0; k < cnt; ++k) p = shiftGlobalRefsInConstExpr(buf, p, out, minIdx);
     } else {
@@ -1001,7 +1142,7 @@ function shiftGlobalRefsInExport(buf, exportSec, minIdx) {
   return new Uint8Array([...hdr, ...out]);
 }
 
-export function instrumentNativeWasm(bytes) {
+export function instrumentNativeWasm(bytes, {postRewindHook = false} = {}) {
   const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   const sections = parseSections(buf);
 
@@ -1014,7 +1155,10 @@ export function instrumentNativeWasm(bytes) {
   const definedFuncTypeIdxs = [];
   const allTagTypes = [];
   let meta = null;
-  let hasDylink = false;
+  // Whether functions this module cannot see may enter its table (an imported table, or a dynamic
+  // library's): then any call_indirect may reach one that suspends.
+  let tableImported = false;
+  let dynamicTable = false;
 
   for (const sec of sections) {
     let p = sec.dataStart;
@@ -1046,6 +1190,7 @@ export function instrumentNativeWasm(bytes) {
           definedFuncTypeIdxs.push(tidx);
           numImportedFuncs++;
         } else if (kind === 1) {
+          tableImported = true;
           p++; const flags = buf[p++]; [, p] = readUleb(buf, p); if (flags & 1) [, p] = readUleb(buf, p);
         } else if (kind === 2) {
           const flags = buf[p++]; [, p] = readUleb(buf, p); if (flags & 1) [, p] = readUleb(buf, p);
@@ -1084,9 +1229,8 @@ export function instrumentNativeWasm(bytes) {
       let nlen; [nlen, p] = readUleb(buf, p);
       const name = new TextDecoder().decode(buf.subarray(p, p + nlen));
       p += nlen;
-      if (name === 'dylink.0') {
-        hasDylink = true;
-      } else if (name === 'vmia.meta' && sec.dataEnd - p >= 12) {
+      if (name === 'dylink.0' || name === 'dylink') dynamicTable = true;
+      if (name === 'vmia.meta' && sec.dataEnd - p >= 12) {
         const dv = new DataView(buf.buffer, buf.byteOffset + p, sec.dataEnd - p);
         if (buf[p] === 0x56 && buf[p + 1] === 0x4d && buf[p + 2] === 0x49 && buf[p + 3] === 0x41) {
           const flags = dv.getUint32(4, true);
@@ -1098,7 +1242,7 @@ export function instrumentNativeWasm(bytes) {
     }
   }
 
-  if ((syscallFuncIdx < 0 && (!hasDylink || numImportedFuncs === 0)) || (meta && (meta.flags & 1) === 0)) {
+  if ((syscallFuncIdx < 0 && (!dynamicTable || numImportedFuncs === 0)) || (meta && (meta.flags & 1) === 0)) {
     return {
       bytes: buf,
       dynamicAsyncBase: false,
@@ -1128,44 +1272,25 @@ export function instrumentNativeWasm(bytes) {
     }
   }
 
-  // Taint analysis: bitset from vmia.meta or fast call + call_indirect opcode scan.
-  // For dylink.0 shared libraries without a direct vmia.syscall import, any imported function
-  // (e.g. env.usleep, env.printf, env.read) can transitively invoke vmia.syscall in main.
+  // Taint analysis: which functions may be on the stack when the guest suspends, the syscall import
+  // and every function that may call one, directly or through the table (call_indirect). An
+  // indirect call may reach a tainted function of its signature; one whose table others may fill
+  // (`indirectAll`) may reach anything. vmia.meta's bitset only adds to what the scan finds: what
+  // the runtime unwinds is its own to get right. A worklist over reverse edges: O(V + E).
+  const indirectAll = tableImported || dynamicTable;
+  const suspendTypes = new Set(); // typeKey of the defined functions that are tainted
   const tainted = new Set();
-  const taintedSigs = new Set();
-  const seedQueue = [];
-  if (syscallFuncIdx >= 0) {
-    tainted.add(syscallFuncIdx);
-    taintedSigs.add(typeSig(allFuncTypes[syscallFuncIdx]));
-    seedQueue.push(syscallFuncIdx);
-  }
-  if (hasDylink) {
-    for (let i = 0; i < numImportedFuncs; ++i) {
-      if (!tainted.has(i)) {
-        tainted.add(i);
-        taintedSigs.add(typeSig(allFuncTypes[i]));
-        seedQueue.push(i);
-      }
-    }
-  }
-  if (meta && (meta.flags & 2) && meta.bitset.length > 0) {
-    for (let i = 0; i < numDefined; ++i) {
-      if ((meta.bitset[i >> 3] >> (i & 7)) & 1) {
-        const fidx = numImportedFuncs + i;
-        tainted.add(fidx);
-        taintedSigs.add(typeSig(allFuncTypes[fidx]));
-      }
-    }
-  } else {
-    // Reverse-adjacency BFS worklist: strict O(V + E) instead of O(V * E) fixed-point scan.
-    const callersOf = new Map();
-    const indirectCallersBySig = new Map();
+  {
+    const callersOf = new Map();         // callee -> callers (call)
+    const indirectCallersOf = new Map(); // typeKey -> callers (call_indirect of that signature)
+    const indirectCallers = [];          // every function with a call_indirect
     for (let i = 0; i < numDefined; ++i) {
       const fidx = numImportedFuncs + i;
       let p = funcBodies[i].bodyStart;
       let lc; [lc, p] = readUleb(buf, p);
       for (let k = 0; k < lc; ++k) { [, p] = readUleb(buf, p); p++; }
       const end = funcBodies[i].bodyEnd - 1;
+      let indirect = false;
       while (p < end) {
         const st = stepInstr(buf, p);
         if (st.op === 0x10) {
@@ -1173,41 +1298,39 @@ export function instrumentNativeWasm(bytes) {
           if (!list) { list = []; callersOf.set(st.imm0, list); }
           list.push(fidx);
         } else if (st.op === 0x11) {
-          const sig = typeSig(types[st.imm0]);
-          let list = indirectCallersBySig.get(sig);
-          if (!list) { list = []; indirectCallersBySig.set(sig, list); }
+          const key = typeKey(types[st.imm0]);
+          let list = indirectCallersOf.get(key);
+          if (!list) { list = []; indirectCallersOf.set(key, list); }
           list.push(fidx);
+          indirect = true;
         }
         p = st.next;
       }
+      if (indirect) indirectCallers.push(fidx);
     }
-    const queue = seedQueue;
+    const queue = [];
+    const taint = f => { if (!tainted.has(f)) { tainted.add(f); queue.push(f); } };
+    if (syscallFuncIdx >= 0) taint(syscallFuncIdx);
+    if (dynamicTable) {
+      for (let i = 0; i < numImportedFuncs; ++i) taint(i);
+    }
+    if (meta && (meta.flags & 2) && meta.bitset.length > 0) {
+      for (let i = 0; i < numDefined; ++i) {
+        if ((meta.bitset[i >> 3] >> (i & 7)) & 1) taint(numImportedFuncs + i);
+      }
+    }
+    if (indirectAll) for (const f of indirectCallers) taint(f);
     for (let head = 0; head < queue.length; ++head) {
-      const cal = queue[head];
-      const callers = callersOf.get(cal);
-      if (callers) {
-        for (const caller of callers) {
-          if (!tainted.has(caller)) {
-            tainted.add(caller);
-            queue.push(caller);
-          }
-        }
-      }
-      const sig = typeSig(allFuncTypes[cal]);
-      if (!taintedSigs.has(sig)) {
-        taintedSigs.add(sig);
-        const icallers = indirectCallersBySig.get(sig);
-        if (icallers) {
-          for (const caller of icallers) {
-            if (!tainted.has(caller)) {
-              tainted.add(caller);
-              queue.push(caller);
-            }
-          }
-        }
-      }
+      const f = queue[head];
+      for (const caller of callersOf.get(f) ?? []) taint(caller);
+      if (f < numImportedFuncs) continue; // an import is never in this module's table
+      const key = typeKey(allFuncTypes[f]);
+      if (suspendTypes.has(key)) continue;
+      suspendTypes.add(key);
+      for (const caller of indirectCallersOf.get(key) ?? []) taint(caller);
     }
   }
+  const suspends = {types: suspendTypes, all: indirectAll};
 
   // We append one imported global `vmia.__async_base` at index `asyncGlobalIdx = numImportedGlobals`.
   // Existing defined globals (indices >= numImportedGlobals) shift by +1.
@@ -1260,7 +1383,7 @@ export function instrumentNativeWasm(bytes) {
       }
       const rewritten = rewriteFunctionBody(
         srcBuf, bStart, bEnd, allFuncTypes[fidx], allFuncTypes, types, shiftedGlobalTypes, allTagTypes,
-        tainted, taintedSigs, syscallFuncIdx, asyncGlobalIdx,
+        tainted, suspends, syscallFuncIdx, asyncGlobalIdx, postRewindHook,
       );
       const szHdr = [];
       writeUleb(szHdr, rewritten.length);
@@ -1286,7 +1409,7 @@ export function instrumentNativeWasm(bytes) {
     if (sec.id === 2) parts.push(newImportSec);
     else if (sec.id === 6 && needGlobalShift) parts.push(shiftGlobalRefsInGlobal(buf, sec, asyncGlobalIdx));
     else if (sec.id === 7 && needGlobalShift) parts.push(shiftGlobalRefsInExport(buf, sec, asyncGlobalIdx));
-    else if (sec.id === 9 && needGlobalShift) parts.push(shiftGlobalRefsInElement(buf, sec, asyncGlobalIdx));
+    else if (sec.id === 9 && needGlobalShift) parts.push(shiftGlobalRefsInElem(buf, sec, asyncGlobalIdx));
     else if (sec.id === 10) parts.push(newCodeSec);
     else if (sec.id === 11 && needGlobalShift) parts.push(shiftGlobalRefsInData(buf, sec, asyncGlobalIdx));
     else parts.push(buf.subarray(sec.start, sec.end));

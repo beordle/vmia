@@ -634,7 +634,7 @@ export class Vmia {
     let childPtr = 0;
     try {
       const rawBytes = this.#bytes().slice(ptr, ptr + size);
-      const res = instrumentNativeWasm(rawBytes);
+      const res = instrumentNativeWasm(rawBytes, {postRewindHook: true});
       this.#output.nativeWasmStats?.(res.stats, rawBytes.length, res.bytes.length);
       const mod = new WebAssembly.Module(res.bytes);
       const dylinkInfo = parseDylinkSection(mod);
