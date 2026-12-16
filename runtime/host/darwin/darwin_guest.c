@@ -10,6 +10,7 @@
 // (darwin_file.h).
 
 #include "darwin_guest.h"
+#include "engine/wasm32/wasm32_vm.h"
 #include "display/display_cocoa.h"
 #include "gui_qos.h"
 #include "core/task/darwin_cfprefsd.h"
@@ -867,8 +868,16 @@ typedef struct DarwinExec {
     int ready;
 } DarwinExec;
 
+static DarwinWasm32Runner wasm32_runner;
+
+void darwin_guest_set_wasm32_runner(DarwinWasm32Runner runner) { wasm32_runner = runner; }
+
 static int exec_prepare(void *context, KernelFiles *files, KernelProgram *program) {
     (void)context;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        program->machine = GUEST_AARCH64;
+        return 0;
+    }
     return root.process.machine == GUEST_AARCH64
                ? prepare_program(files, program)
                : kernel_program_prepare(files, root.process.machine, program);
@@ -876,6 +885,7 @@ static int exec_prepare(void *context, KernelFiles *files, KernelProgram *progra
 
 static int exec_check(void *context, const KernelProgram *program) {
     (void)context;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) return 0;
     return task.engine->check && task.engine->check(program) ? -LINUX_ENOEXEC : 0;
 }
 
@@ -903,11 +913,28 @@ static int exec_elsewhere(void *context, KernelTask *caller, KernelProgram *prog
 
 static int exec_build(void *context, KernelTask *caller, KernelProgram *program) {
     (void)context, (void)caller;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) return 0;
     return task.engine->build ? task.engine->build(program) : 0;
 }
 
 static int exec_replace(void *context, KernelTask *caller, KernelProgram *program) {
-    (void)context, (void)caller;
+    DarwinExec *exec = context;
+    if (wasm32_runner && wasm32_is_magic(program->exec.contents.data, program->exec.contents.size)) {
+        darwin_guest_show_program(program);
+        if (exec && exec->ready >= 0) {
+            char installed = 1;
+            send(exec->ready, &installed, sizeof(installed), MSG_NOSIGNAL);
+            close(exec->ready);
+            exec->ready = -1;
+        }
+        char werr[256] = {0};
+        int rc = wasm32_runner(caller, program->exec.contents.data, program->exec.contents.size,
+                               program->exec.program[0] ? program->exec.program : program->exec.path,
+                               program->exec.argc, program->exec.argv, program->exec.envc, program->exec.envp,
+                               0, NULL, 0, werr, sizeof(werr));
+        if (rc == 125 && werr[0]) fprintf(stderr, "vmia: %s\n", werr);
+        _exit(rc & 0xff);
+    }
     int error = task.engine->replace(program);
     if (!error) darwin_guest_show_program(program);
     return error;

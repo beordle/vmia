@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Vmia } from '../../runtime/embed/js/vmia.mjs';
+import { instrumentNativeWasm } from '../../runtime/embed/js/wasm_stream_instrument.mjs';
 
 const [, , vmiaWasmPath, sdkDir, outDir] = process.argv;
 if (!vmiaWasmPath || !sdkDir || !outDir) {
@@ -1121,9 +1122,371 @@ int main() {
 }
 `);
 
+// Shared library whose constructor calls exit_group(73) (verifies loadLibrary does not swallow Exit)
+fs.writeFileSync(path.join(srcDir, 'libctor_exit.c'), `
+#include <stdint.h>
+__attribute__((import_module("vmia"), import_name("syscall")))
+extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+__attribute__((constructor)) static void exit_in_ctor(void) {
+    (void)vmia_syscall(94 /* NR_EXIT_GROUP */, 73, 0, 0, 0, 0, 0);
+}
+int dummy_ctor_exit(void) { return 0; }
+`);
+
+// Round-5 (Our-Glue 5-agent audit) C torture tests
+fs.writeFileSync(path.join(srcDir, 'test_rt6.c'), `
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <net/if.h>
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+
+    if (strcmp(mode, "envp_and_long_execve") == 0) {
+        if (argc >= 3 && strcmp(argv[2], "child") == 0) {
+            const char *ev = getenv("BIG_ENV");
+            size_t elen = ev ? strlen(ev) : 0;
+            size_t alen = argc >= 4 ? strlen(argv[3]) : 0;
+            int ok = (elen == 6000 && ev[0] == 'X' && ev[5999] == 'Z' &&
+                      alen == 6000 && argv[3][0] == 'Y' && argv[3][5999] == 'W');
+            printf("ENV_LONG_OK:%zu,%zu,%d\\n", elen, alen, ok);
+            return ok ? 0 : 10;
+        }
+        const char *init_e = getenv("FOOBAR");
+        if (!init_e || strcmp(init_e, "hello_env") != 0) return 9;
+        char *bige = (char *)malloc(8 + 6001);
+        memcpy(bige, "BIG_ENV=", 8);
+        memset(bige + 8, 'X', 6000);
+        bige[8 + 5999] = 'Z';
+        bige[8 + 6000] = '\\0';
+        char *biga = (char *)malloc(6001);
+        memset(biga, 'Y', 6000);
+        biga[5999] = 'W';
+        biga[6000] = '\\0';
+        char *nargv[] = { "/bin/test_rt6", "envp_and_long_execve", "child", biga, NULL };
+        char *nenvp[] = { bige, NULL };
+        execve("/bin/test_rt6", nargv, nenvp);
+        return 11;
+    }
+
+    if (strcmp(mode, "dlopen_empty_and_ctor_exit") == 0) {
+        if (dlopen("", RTLD_NOW) != NULL) return 1;
+        // Loading libctor_exit.so must terminate with status 73, NOT return NULL!
+        (void)dlopen("/lib/wasm32/libctor_exit.so", RTLD_NOW | RTLD_GLOBAL);
+        return 2;
+    }
+
+    if (strcmp(mode, "ioctl_ifreq_no_overflow") == 0) {
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        if (s < 0) return 1;
+        struct { struct ifreq ifr; uint64_t canary; } box;
+        memset(&box.ifr, 0, sizeof(box.ifr));
+        strcpy(box.ifr.ifr_name, "lo");
+        box.canary = 0x1122334455667788ULL;
+        (void)ioctl(s, SIOCGIFFLAGS, &box.ifr);
+        close(s);
+        if (box.canary != 0x1122334455667788ULL) return 2;
+        printf("IOCTL_IFREQ_OK:%zu\\n", sizeof(struct ifreq));
+        return 0;
+    }
+
+    if (strcmp(mode, "shm_ftruncate_and_no_lowfd") == 0) {
+        int fd = open("/tmp/shm_r5.bin", O_CREAT | O_TRUNC | O_RDWR, 0600);
+        if (fd < 0) return 1;
+        // File is initially 0 bytes (got == 0 at mmap time); grow via ftruncate!
+        char *p = (char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) return 2;
+        int next_fd = open("/tmp/shm_r5.bin", O_RDONLY);
+        if (next_fd != fd + 1) return 3; // mmap's internal dup must NOT steal fd + 1!
+        close(next_fd);
+        if (ftruncate(fd, 16) != 0) return 4;
+        memcpy(p, "FTRUNC_SHM_OK123", 16);
+        if (msync(p, 4096, MS_SYNC) != 0) return 5;
+        char chk[17] = {0};
+        if (pread(fd, chk, 16, 0) != 16) return 6;
+        munmap(p, 4096);
+        close(fd);
+        printf("SHM_FTRUNC_OK:%s\\n", chk);
+        return 0;
+    }
+
+    return 96;
+}
+`);
+
+// Round-5 C++ test: SIZE_MAX type matches size_t (std::min), quoted space macro, split -Wl,-soname, -pedantic
+fs.writeFileSync(path.join(srcDir, 'test_rt6_cpp.cpp'), `
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+int main() {
+    std::size_t n = 123;
+    std::size_t m = std::min(n, SIZE_MAX);
+    const char *s = QUOTED_STR;
+    std::printf("CXX_R5_OK:%zu,%s\\n", m, s);
+    return (m == 123 && std::strcmp(s, "hello world") == 0) ? 0 : 1;
+}
+`);
+
+// Test 47 + 56: C++ .so whose constructor throws a custom exception + cross-DSO dynamic_cast & generic_category
+fs.writeFileSync(path.join(srcDir, 'libctor_throw.cpp'), `
+#include <exception>
+#include <system_error>
+struct SoCtorErr : public std::exception {
+    const char *what() const noexcept override { return "SO_CTOR_BOOM"; }
+};
+struct Thrower {
+    Thrower() { throw SoCtorErr(); }
+};
+static Thrower g_thrower;
+extern "C" int libctor_throw_dummy() { return 1; }
+`);
+
+fs.writeFileSync(path.join(srcDir, 'libcpp_rtti.cpp'), `
+#include <system_error>
+struct Base { virtual ~Base() = default; virtual int id() const = 0; };
+struct Derived : public Base { int id() const override { return 99; } };
+extern "C" Base *make_so_derived() {
+    static Derived d; // exercises __cxa_guard_acquire/release
+    return &d;
+}
+extern "C" const std::error_category *so_generic_cat() {
+    return &std::generic_category();
+}
+`);
+
+fs.writeFileSync(path.join(srcDir, 'test_ctor_throw.cpp'), `
+#include <cstdio>
+#include <cstring>
+#include <dlfcn.h>
+#include <exception>
+#include <system_error>
+struct Base { virtual ~Base() = default; virtual int id() const = 0; };
+struct Other : public Base { int id() const override { return 1; } };
+int main() {
+    // 1. Cross-DSO ctor throw caught as std::exception
+    try {
+        (void)dlopen("/lib/wasm32/libctor_throw.so", RTLD_NOW | RTLD_GLOBAL);
+        return 1;
+    } catch (const std::exception &e) {
+        if (std::strcmp(e.what(), "SO_CTOR_BOOM") != 0) return 2;
+    }
+    // 2. Cross-DSO dynamic_cast + unified std::generic_category() singleton + __cxa_guard
+    void *h = dlopen("/lib/wasm32/libcpp_rtti.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!h) return 3;
+    auto mk = reinterpret_cast<Base *(*)()>(dlsym(h, "make_so_derived"));
+    auto gc = reinterpret_cast<const std::error_category *(*)()>(dlsym(h, "so_generic_cat"));
+    if (!mk || !gc) return 4;
+    Base *b = mk();
+    if (!b || b->id() != 99) return 5;
+    if (dynamic_cast<Other *>(b) != nullptr) return 6;
+    if (gc() != &std::generic_category()) return 7;
+    std::printf("CTOR_THROW_OK:SO_CTOR_BOOM,RTTI_OK\\n");
+    return 0;
+}
+`);
+
+// Test 48: Two .so libs exporting same_sym() for RTLD_LOCAL -> RTLD_GLOBAL promotion + fork
+fs.writeFileSync(path.join(srcDir, 'libpromo_a.c'), `int same_sym(void) { return 111; }\n`);
+fs.writeFileSync(path.join(srcDir, 'libpromo_b.c'), `int same_sym(void) { return 222; }\n`);
+
+// Test 51: NEEDED .so whose ctor uses malloc(), getenv(), and errno BEFORE main()
+fs.writeFileSync(path.join(srcDir, 'libctor_libc.c'), `
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+static int g_so_ok = 0;
+__attribute__((constructor)) static void so_init_check(void) {
+    char *p = (char *)malloc(64);
+    const char *e = getenv("CTOR_ENV");
+    errno = 0;
+    int fd = open("/definitely_missing_xyz", O_RDONLY);
+    int saved_err = errno;
+    if (p && e && strcmp(e, "LIVE_BEFORE_SO") == 0 && fd < 0 && saved_err == ENOENT) {
+        g_so_ok = 1;
+    }
+    free(p);
+}
+int get_so_init_ok(void) { return g_so_ok; }
+`);
+
+fs.writeFileSync(path.join(srcDir, 'test_so_ctor_libc.c'), `
+#include <stdio.h>
+extern int get_so_init_ok(void);
+int main(void) {
+    int ok = get_so_init_ok();
+    printf("SO_CTOR_LIBC_OK:%d\\n", ok);
+    return ok == 1 ? 0 : 1;
+}
+`);
+
+// Test 55: .so whose constructor calls execve() (verifies loadLibrary does not swallow ExecveReplaced)
+fs.writeFileSync(path.join(srcDir, 'libctor_exec.c'), `
+#include <unistd.h>
+__attribute__((constructor)) static void exec_in_ctor(void) {
+    char *argv[] = { "/bin/test_rt7", "exec_landed", NULL };
+    char *envp[] = { "FROM_CTOR=1", NULL };
+    execve("/bin/test_rt7", argv, envp);
+}
+int dummy_ctor_exec(void) { return 0; }
+`);
+
+// Round-6 stress tests: RTLD_LOCAL promote+fork, SysV msg, PIC snapshot, fork+MAP_SHARED, a_crash, ctor execve
+fs.writeFileSync(path.join(srcDir, 'test_rt7.c'), `
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <sys/ipc.h>
+#include <sys/msg.h>
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+
+    if (strcmp(mode, "rtld_promote_fork") == 0) {
+        void *hA = dlopen("/lib/wasm32/libpromo_a.so", RTLD_NOW | RTLD_LOCAL);
+        void *hB = dlopen("/lib/wasm32/libpromo_b.so", RTLD_NOW | RTLD_GLOBAL);
+        if (!hA || !hB) return 1;
+        // Promote A to RTLD_GLOBAL AFTER B is already global
+        void *hA2 = dlopen("/lib/wasm32/libpromo_a.so", RTLD_NOW | RTLD_GLOBAL);
+        if (hA2 != hA) return 2;
+        int (*fnA)(void) = (int (*)(void))dlsym(hA, "same_sym");
+        int (*fnDef)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "same_sym");
+        if (!fnA || !fnDef || fnA() != 111 || fnDef() != 222) return 3;
+        pid_t pid = fork();
+        if (pid < 0) return 4;
+        if (pid == 0) {
+            int (*cDef)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "same_sym");
+            int ok = (fnA() == 111 && fnDef() == 222 && cDef && cDef() == 222);
+            _exit(ok ? 0 : 7);
+        }
+        int st = 0;
+        if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 5;
+        printf("PROMO_FORK_OK:%d,%d\\n", fnA(), fnDef());
+        return 0;
+    }
+
+    if (strcmp(mode, "sysv_msg") == 0) {
+        int qid = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+        if (qid < 0) return 1;
+        struct { long mtype; char mtext[16]; } sbuf;
+        sbuf.mtype = 42;
+        memcpy(sbuf.mtext, "MSG_ABI_64_OK!!", 16);
+        if (msgsnd(qid, &sbuf, 16, 0) != 0) return 2;
+        struct { struct { long mtype; char mtext[16]; } m; uint64_t canary; } rbox;
+        memset(&rbox.m, 0, sizeof(rbox.m));
+        rbox.canary = 0xdeadbeefcafebabeULL;
+        ssize_t n = msgrcv(qid, &rbox.m, 16, 42, 0);
+        if (n != 16 || rbox.m.mtype != 42 || memcmp(rbox.m.mtext, "MSG_ABI_64_OK!!", 16) != 0) return 3;
+        if (rbox.canary != 0xdeadbeefcafebabeULL) return 4;
+        printf("SYSV_MSG_OK:%ld,%s\\n", rbox.m.mtype, rbox.m.mtext);
+        return 0;
+    }
+
+    if (strcmp(mode, "pic_snap_probe") == 0) {
+        printf("SNAP_READY\\n");
+        fflush(stdout);
+        usleep(20000);
+        for (int i = 0; i < 10; ++i) {
+            (void)getpid();
+        }
+        printf("SNAP_SURVIVED\\n");
+        return 0;
+    }
+
+    if (strcmp(mode, "fork_shm_no_clobber") == 0) {
+        int fd = open("/tmp/fork_shm.bin", O_CREAT | O_TRUNC | O_RDWR, 0600);
+        if (fd < 0) return 1;
+        if (write(fd, "OLD_PARENT_DATA!", 16) != 16) return 2;
+        char *p = (char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) return 3;
+        pid_t pid = fork();
+        if (pid < 0) return 4;
+        if (pid == 0) {
+            memcpy(p, "CHILD_WROTE_THIS", 16);
+            msync(p, 4096, MS_SYNC);
+            _exit(0);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        // Both printf() AND munmap() in the unmodified parent must NOT clobber child's MAP_SHARED data!
+        printf("PARENT_LOG\\n");
+        fflush(stdout);
+        munmap(p, 4096);
+        char chk[17] = {0};
+        if (pread(fd, chk, 16, 0) != 16) return 5;
+        printf("FORK_SHM_OK:%s\\n", chk);
+        return 0;
+    }
+
+    if (strcmp(mode, "execve_ldpath") == 0) {
+        if (argc >= 3 && strcmp(argv[2], "child") == 0) {
+            void *h = dlopen("libextra_env.so", RTLD_NOW | RTLD_LOCAL);
+            if (!h) return 1;
+            int (*fn)(void) = (int (*)(void))dlsym(h, "same_sym");
+            if (!fn || fn() != 111) return 2;
+            printf("EXEC_LDPATH_OK:%d\\n", fn());
+            return 0;
+        }
+        char *nargv[] = { "/bin/test_rt7", "execve_ldpath", "child", NULL };
+        char *nenvp[] = { "LD_LIBRARY_PATH=/opt/dyn_extra", NULL };
+        execve("/bin/test_rt7", nargv, nenvp);
+        return 3;
+    }
+
+    if (strcmp(mode, "a_crash_trap") == 0) {
+        // Trigger musl's a_crash() via double-free / abort
+        abort();
+        return 0;
+    }
+
+    if (strcmp(mode, "ctor_execve") == 0) {
+        (void)dlopen("/lib/wasm32/libctor_exec.so", RTLD_NOW | RTLD_GLOBAL);
+        return 9;
+    }
+
+    if (strcmp(mode, "exec_landed") == 0) {
+        const char *e = getenv("FROM_CTOR");
+        printf("CTOR_EXEC_OK:%s\\n", e ? e : "NONE");
+        return (e && strcmp(e, "1") == 0) ? 0 : 8;
+    }
+
+    return 95;
+}
+`);
+
 const libJmpPath = path.join(rootDir, 'lib', 'wasm32', 'libjmp.so');
 const libRt3Path = path.join(rootDir, 'lib', 'wasm32', 'libtest_rt3.so');
 const libLocalGotPath = path.join(rootDir, 'lib', 'wasm32', 'liblocal_got.so');
+const libCtorExitPath = path.join(rootDir, 'lib', 'wasm32', 'libctor_exit.so');
+const libCtorThrowPath = path.join(rootDir, 'lib', 'wasm32', 'libctor_throw.so');
+const libCppRttiPath = path.join(rootDir, 'lib', 'wasm32', 'libcpp_rtti.so');
+const libPromoAPath = path.join(rootDir, 'lib', 'wasm32', 'libpromo_a.so');
+fs.mkdirSync(path.join(rootDir, 'opt', 'dyn_extra'), { recursive: true });
+const libExtraEnvPath = path.join(rootDir, 'opt', 'dyn_extra', 'libextra_env.so');
+const libPromoBPath = path.join(rootDir, 'lib', 'wasm32', 'libpromo_b.so');
+const libCtorLibcPath = path.join(rootDir, 'lib', 'wasm32', 'libctor_libc.so');
+const libCtorExecPath = path.join(rootDir, 'lib', 'wasm32', 'libctor_exec.so');
 const binSjljPath = path.join(rootDir, 'bin', 'test_sjlj_sig');
 const binTtyPath = path.join(rootDir, 'bin', 'test_tty_sigint');
 const binRt2Path = path.join(rootDir, 'bin', 'test_rt2');
@@ -1132,9 +1495,22 @@ const binRt3Path = path.join(rootDir, 'bin', 'test_rt3');
 const binRt4Path = path.join(rootDir, 'bin', 'test_rt4');
 const binRt5Path = path.join(rootDir, 'bin', 'test_rt5');
 const binRt5CppPath = path.join(rootDir, 'bin', 'test_rt5_cpp');
+const binRt6Path = path.join(rootDir, 'bin', 'test_rt6');
+const binRt6CppPath = path.join(rootDir, 'bin', 'test_rt6_cpp');
+const binCtorThrowPath = path.join(rootDir, 'bin', 'test_ctor_throw');
+const binSoCtorLibcPath = path.join(rootDir, 'bin', 'test_so_ctor_libc');
+const binRt7Path = path.join(rootDir, 'bin', 'test_rt7');
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libjmp.c'), '-o', libJmpPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libtest_rt3.c'), '-o', libRt3Path], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', '-shared', '-Wl,-soname=liblocal_got.so', path.join(srcDir, 'liblocal_got.c'), '-o', libLocalGotPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', '-shared', '-Wl,-soname', '-Wl,libctor_exit.so', path.join(srcDir, 'libctor_exit.c'), '-o', libCtorExitPath], { stdio: 'inherit' });
+execFileSync(vmiaCxx, ['-O2', '-std=c++17', '-shared', path.join(srcDir, 'libctor_throw.cpp'), '-o', libCtorThrowPath], { stdio: 'inherit' });
+execFileSync(vmiaCxx, ['-O2', '-std=c++17', '-shared', path.join(srcDir, 'libcpp_rtti.cpp'), '-o', libCppRttiPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libpromo_a.c'), '-o', libPromoAPath], { stdio: 'inherit' });
+fs.copyFileSync(libPromoAPath, libExtraEnvPath);
+execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libpromo_b.c'), '-o', libPromoBPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libctor_libc.c'), '-o', libCtorLibcPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', '-shared', path.join(srcDir, 'libctor_exec.c'), '-o', libCtorExecPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_sjlj_sig.c'), libJmpPath, '-o', binSjljPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_tty_sigint.c'), '-o', binTtyPath], { stdio: 'inherit' });
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt2.c'), '-o', binRt2Path], { stdio: 'inherit' });
@@ -1144,6 +1520,12 @@ execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt4.c'), '-o', binRt4Path],
 execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt5.c'), '-o', binRt5Path], { stdio: 'inherit' });
 // Intentionally pass source BEFORE flags + --sysroot=... + -pthread to lock cxx_wrapper two-pass parsing!
 execFileSync(vmiaCxx, [path.join(srcDir, 'test_rt5_cpp.cpp'), '-DMY_TRAIL_VAL=77', '--sysroot=/tmp', '-pthread', '-O2', '-std=c++17', '-o', binRt5CppPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_rt6.c'), '-o', binRt6Path], { stdio: 'inherit' });
+// Lock quoted space macro, split -Wl,-soname -Wl,..., -pedantic, and SIZE_MAX == unsigned long!
+execFileSync(vmiaCxx, ['-O2', '-std=c++17', '-pedantic', '-DQUOTED_STR="hello world"', '-Wl,-soname', '-Wl,libdummy.so', path.join(srcDir, 'test_rt6_cpp.cpp'), '-o', binRt6CppPath], { stdio: 'inherit' });
+execFileSync(vmiaCxx, ['-O2', '-std=c++17', '-rdynamic', path.join(srcDir, 'test_ctor_throw.cpp'), '-o', binCtorThrowPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', path.join(srcDir, 'test_so_ctor_libc.c'), libCtorLibcPath, '-o', binSoCtorLibcPath], { stdio: 'inherit' });
+execFileSync(vmiaCc, ['-O2', '-rdynamic', path.join(srcDir, 'test_rt7.c'), '-o', binRt7Path], { stdio: 'inherit' });
 
 const packPath = path.join(outDir, 'root.pack');
 execFileSync('python3', [path.join(repoRoot, 'runtime', 'tools', 'pack_rootfs.py'), rootDir, packPath], { stdio: 'inherit' });
@@ -1349,4 +1731,144 @@ await runCheck('execve_long_arg', '/bin/test_rt5', ['execve_long_arg'], 0, 'EXEC
 await runCheck('rtld_local_got', '/bin/test_rt5', ['rtld_local_got'], 0, 'RTLD_LOCAL_OK:2478');
 await runCheck('cxx_static_ctor_and_flags', '/bin/test_rt5_cpp', [], 0, 'STATIC_CTOR_OK:77');
 
-console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (40 cases locked) ok');
+// Runs 41..46: Round-5 (Our-Glue 5-agent audit) regressions
+{
+  let out = '', err = '';
+  const vm = await Vmia.load(wasmBytes, {
+    stdout: b => { out += dec.decode(b, { stream: true }); },
+    stderr: b => { err += dec.decode(b, { stream: true }); },
+  });
+  vm.image('root', packBytes);
+  const st = await vm.run(['run', '-e', 'FOOBAR=hello_env', '--root', 'root', '/bin/test_rt6', 'envp_and_long_execve']);
+  if (st !== 0 || !out.includes('ENV_LONG_OK:6000,6000,1')) {
+    console.error('FAIL envp_and_long_execve status=', st, 'stdout=', out, 'stderr=', err);
+    process.exit(1);
+  }
+}
+await runCheck('dlopen_empty_and_ctor_exit', '/bin/test_rt6', ['dlopen_empty_and_ctor_exit'], 73, null);
+await runCheck('ioctl_ifreq_no_overflow', '/bin/test_rt6', ['ioctl_ifreq_no_overflow'], 0, 'IOCTL_IFREQ_OK:32');
+await runCheck('shm_ftruncate_and_no_lowfd', '/bin/test_rt6', ['shm_ftruncate_and_no_lowfd'], 0, 'SHM_FTRUNC_OK:FTRUNC_SHM_OK123');
+await runCheck('cxx_stdint_and_quoted_flags', '/bin/test_rt6_cpp', [], 0, 'CXX_R5_OK:123,hello world');
+// Run 46: V8 validation of Asyncify on blocktype index 64 (0x40 collision) + multi-param catch tag (sec 13)
+{
+  const uleb = v => { const o = []; do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; o.push(b); } while (v); return o; };
+  const sec = (id, body) => [id, ...uleb(body.length), ...body];
+  const types = [
+    [0x60, 7, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 1, 0x7e], // 0: syscall
+    [0x60, 0, 0],                                                  // 1: () -> ()
+    [0x60, 2, 0x7f, 0x7e, 0],                                      // 2: tag (i32, i64) -> ()
+  ];
+  while (types.length < 64) types.push([0x60, 0, 0]);
+  types.push([0x60, 0, 1, 0x7f]);                                  // 64: () -> i32 (encoded 0xc0 0x00)
+  const typeSec = sec(1, [...uleb(types.length), ...types.flat()]);
+  const impSec = sec(2, [1, 4, 0x76, 0x6d, 0x69, 0x61, 7, 0x73, 0x79, 0x73, 0x63, 0x61, 0x6c, 0x6c, 0, 0]);
+  const funcSec = sec(3, [1, 1]);
+  const memSec = sec(5, [1, 0, 1]);
+  const tagSec = sec(13, [1, 0, 2]); // tag 0 = type 2 (i32, i64)
+  const body = [
+    0, // 0 locals
+    // (block (type 64) (i32.const 42)) (drop)
+    0x02, 0xc0, 0x00, 0x41, 42, 0x0b, 0x1a,
+    // (i32.const 99) (try (result i64) (do (i64.const 1)) (catch 0 (drop) (drop) (i64.const 2))) (call $syscall) (drop) (drop) (drop)
+    0x41, 99,
+    0x06, 0x7e, 0x42, 1, 0x07, 0, 0x1a, 0x1a, 0x42, 2, 0x0b,
+    0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x10, 0,
+    0x1a, 0x1a, 0x1a,
+    0x0b,
+  ];
+  const codeSec = sec(10, [1, ...uleb(body.length), ...body]);
+  const modBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...typeSec, ...impSec, ...funcSec, ...memSec, ...tagSec, ...codeSec]);
+  const inst = instrumentNativeWasm(modBytes);
+  if (!inst.instrumented) { console.error('FAIL asyncify_blocktype64: not instrumented'); process.exit(1); }
+  new WebAssembly.Module(inst.bytes); // throws CompileError if broken
+}
+
+// Runs 47..56: Round-6 runtime stress & generalization locks
+await runCheck('dlopen_ctor_cpp_throw_and_rtti', '/bin/test_ctor_throw', [], 0, 'CTOR_THROW_OK:SO_CTOR_BOOM,RTTI_OK');
+await runCheck('rtld_promote_fork', '/bin/test_rt7', ['rtld_promote_fork'], 0, 'PROMO_FORK_OK:111,222');
+await runCheck('sysv_msg_queue_abi', '/bin/test_rt7', ['sysv_msg'], 0, 'SYSV_MSG_OK:42,MSG_ABI_64_OK!!');
+// Run 50: snapshotNativeWasm() on PIC guest rejects cleanly AND guest survives to exit 0
+{
+  let out = '', err = '', snapErr = null, snapPromise = null;
+  let vm;
+  vm = await Vmia.load(wasmBytes, {
+    stdout: b => {
+      out += dec.decode(b, { stream: true });
+      if (!snapPromise && out.includes('SNAP_READY')) {
+        snapPromise = vm.snapshotNativeWasm().catch(e => { snapErr = e; return null; });
+      }
+    },
+    stderr: b => { err += dec.decode(b, { stream: true }); },
+  });
+  vm.image('root', packBytes);
+  const st = await vm.run(['run', '--root', 'root', '/bin/test_rt7', 'pic_snap_probe']);
+  const snapBytes = snapPromise ? await snapPromise : null;
+  const decodedSnap = snapBytes ? Vmia.decodeNativeWasmSnapshot(snapBytes) : null;
+  if (st !== 0 || !out.includes('SNAP_SURVIVED') || snapErr || !decodedSnap || !(decodedSnap.flags & 1) || !decodedSnap.dylinkMeta) {
+    console.error('FAIL pic_live_snapshot_v3 status=', st, 'snapErr=', snapErr, 'stdout=', out, 'stderr=', err);
+    process.exit(1);
+  }
+}
+// Run 51: NEEDED .so constructor runs AFTER __vmia_init_libc_once() (malloc + getenv + errno work!)
+{
+  let out = '', err = '';
+  const vm = await Vmia.load(wasmBytes, {
+    stdout: b => { out += dec.decode(b, { stream: true }); },
+    stderr: b => { err += dec.decode(b, { stream: true }); },
+  });
+  vm.image('root', packBytes);
+  const st = await vm.run(['run', '-e', 'CTOR_ENV=LIVE_BEFORE_SO', '--root', 'root', '/bin/test_so_ctor_libc']);
+  if (st !== 0 || !out.includes('SO_CTOR_LIBC_OK:1')) {
+    console.error('FAIL so_ctor_uses_libc_malloc_env status=', st, 'stdout=', out, 'stderr=', err);
+    process.exit(1);
+  }
+}
+await runCheck('fork_shm_no_clobber', '/bin/test_rt7', ['fork_shm_no_clobber'], 0, 'FORK_SHM_OK:CHILD_WROTE_THIS');
+// Run 53: V8 validation + instantiation of Asyncify global shift in sec 6 (Global), sec 9 (Element), sec 11 (Data)
+{
+  const uleb = v => { const o = []; do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; o.push(b); } while (v); return o; };
+  const sec = (id, body) => [id, ...uleb(body.length), ...body];
+  const typeSec = sec(1, [
+    2,
+    0x60, 7, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 1, 0x7e, // 0: syscall
+    0x60, 0, 1, 0x7f,                                           // 1: () -> i32
+  ]);
+  const impSec = sec(2, [1, 4, 0x76, 0x6d, 0x69, 0x61, 7, 0x73, 0x79, 0x73, 0x63, 0x61, 0x6c, 0x6c, 0, 0]);
+  const funcSec = sec(3, [1, 1]);
+  const tblSec = sec(4, [1, 0x70, 0, 16]);
+  const memSec = sec(5, [1, 0, 1]);
+  // Global 0 (imm i32 = 8); Global 1 (imm i32 = global.get 0) -> tests sec 6 global.get shift!
+  const globSec = sec(6, [
+    2,
+    0x7f, 0, 0x41, 8, 0x0b,
+    0x7f, 0, 0x23, 0, 0x0b,
+  ]);
+  const expSec = sec(7, [
+    2,
+    1, 0x66, 0, 1, // export "f" func 1
+    1, 0x67, 3, 1, // export "g" global 1
+  ]);
+  // Elem 0: active table 0, offset = global.get 0, func 1 -> tests sec 9 global.get shift!
+  const elemSec = sec(9, [1, 0, 0x23, 0, 0x0b, 1, 1]);
+  const body = [0, 0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x42, 0, 0x10, 0, 0x1a, 0x23, 1, 0x0b];
+  const codeSec = sec(10, [1, ...uleb(body.length), ...body]);
+  // Data 0: active mem 0, offset = global.get 0, bytes "OK" -> tests sec 11 global.get shift!
+  const dataSec = sec(11, [1, 0, 0x23, 0, 0x0b, 2, 0x4f, 0x4b]);
+  const modBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...typeSec, ...impSec, ...funcSec, ...tblSec, ...memSec, ...globSec, ...expSec, ...elemSec, ...codeSec, ...dataSec]);
+  const res = instrumentNativeWasm(modBytes, {extended: true});
+  const mod = new WebAssembly.Module(res.bytes);
+  const ag = new WebAssembly.Global({ value: 'i32', mutable: true }, 0);
+  const inst = new WebAssembly.Instance(mod, { vmia: { syscall: () => 0n, __async_base: ag } });
+  if (inst.exports.g.value !== 8) {
+    console.error('FAIL asyncify_sec6_9_11_global_shift g=', inst.exports.g.value);
+    process.exit(1);
+  }
+}
+// Run 54: abort() terminates abnormally (non-zero, does not silently corrupt addr 0 and return 0)
+await runCheck('a_crash_trap', '/bin/test_rt7', ['a_crash_trap'], 134, null);
+// Run 55: .so constructor calling execve() replaces the process cleanly (not swallowed by loadLibrary)
+await runCheck('dlopen_ctor_execve', '/bin/test_rt7', ['ctor_execve'], 0, 'CTOR_EXEC_OK:1');
+// Run 56: post-execve LD_LIBRARY_PATH in envp works for bare-name dlopen()
+await runCheck('execve_ld_library_path', '/bin/test_rt7', ['execve_ldpath'], 0, 'EXEC_LDPATH_OK:111');
+
+console.log('wasm: native wasm32 Wasm-EH SJLJ + signals + ABI (56 cases locked) ok');

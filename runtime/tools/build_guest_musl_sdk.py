@@ -24,16 +24,13 @@ Output layout (standard cross-compilation toolchain):
 """
 
 import concurrent.futures
-import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
-import urllib.request
 
 
 CXX_CONFIG_DEFS = [
@@ -45,7 +42,6 @@ CXX_CONFIG_DEFS = [
     "-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS=1",
     "-D_LIBCPP_ENABLE_CXX17_REMOVED_UNEXPECTED_FUNCTIONS=1",
     "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE",
-    "-D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=_LIBCPP_ASSERTION_SEMANTIC_HARDENING_DEPENDENT",
     "-D_LIBCPP_HAS_FILESYSTEM=1",
     "-D_LIBCPP_HAS_LOCALIZATION=1",
     "-D_LIBCPP_HAS_MONOTONIC_CLOCK=1",
@@ -116,55 +112,6 @@ def symlink_force(target, link_path):
     os.symlink(target, link_path)
 
 
-def ensure_upstream_musl_src():
-    """Fetch and SHA-256 verify upstream musl-1.2.5 when Zig's bundled musl/src is partial."""
-    override = os.environ.get("MUSL_SRC")
-    if override:
-        if not os.path.isfile(os.path.join(override, "src", "unistd", "pipe.c")):
-            sys.exit(f"error: MUSL_SRC={override} does not look like a complete musl source tree")
-        return os.path.abspath(override)
-    cache_root = os.path.join(
-        os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
-        "vmia",
-    )
-    musl_dir = os.path.join(cache_root, "musl-1.2.5")
-    ver_h = os.path.join(musl_dir, "src", "internal", "version.h")
-    if os.path.isfile(os.path.join(musl_dir, "src", "unistd", "pipe.c")):
-        if not os.path.isfile(ver_h):
-            with open(ver_h, "w", encoding="utf-8") as vf:
-                vf.write('#define VERSION "1.2.5"\n')
-        return musl_dir
-    os.makedirs(cache_root, exist_ok=True)
-    tgz = os.path.join(cache_root, "musl-1.2.5.tar.gz")
-    want_sha = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
-    url = "https://musl.libc.org/releases/musl-1.2.5.tar.gz"
-    if not os.path.isfile(tgz):
-        print(f"[0/4] Fetching upstream {url}...", flush=True)
-        tmp_tgz = tgz + ".tmp"
-        urllib.request.urlretrieve(url, tmp_tgz)
-        os.replace(tmp_tgz, tgz)
-    h = hashlib.sha256()
-    with open(tgz, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    if h.hexdigest() != want_sha:
-        os.remove(tgz)
-        sys.exit(f"error: musl-1.2.5.tar.gz sha256 mismatch: got {h.hexdigest()}, want {want_sha}")
-    tmp_extract = tempfile.mkdtemp(prefix="musl-extract-", dir=cache_root)
-    try:
-        with tarfile.open(tgz, "r:gz") as tf:
-            tf.extractall(tmp_extract)
-        extracted = os.path.join(tmp_extract, "musl-1.2.5")
-        if os.path.exists(musl_dir):
-            shutil.rmtree(musl_dir)
-        os.replace(extracted, musl_dir)
-    finally:
-        shutil.rmtree(tmp_extract, ignore_errors=True)
-    with open(ver_h, "w", encoding="utf-8") as vf:
-        vf.write('#define VERSION "1.2.5"\n')
-    return musl_dir
-
-
 def main():
     t0 = time.monotonic()
     out_dir = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "/tmp/vmia-musl-sdk")
@@ -172,21 +119,10 @@ def main():
     if not zig_bin:
         sys.exit("error: zig not found")
 
-    wasm_ld_help = subprocess.check_output([zig_bin, "wasm-ld", "--help"], text=True)
-    no_stack_first_flag = "--no-stack-first" if "--no-stack-first" in wasm_ld_help else ""
-    cc_ver = subprocess.check_output([zig_bin, "cc", "--version"], text=True)
-    m_ver = re.search(r"clang version (\d+)\.", cc_ver)
-    clang_major = int(m_ver.group(1)) if m_ver else 20
-    # LLVM 20 has a CFGStackify br_table bug when combining C++ EH and -wasm-enable-sjlj;
-    # LLVM 22+ (Zig 0.17.1+) fixes it so C++ can enable SJLJ interop cleanly.
-    cxx_sjlj_flag = "-mllvm -wasm-enable-sjlj" if clang_major >= 22 else ""
-
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     musl_arch_dir = os.path.join(repo_root, "runtime", "guest", "wasm32", "musl-arch")
     zig_lib = find_zig_lib(zig_bin)
     musl_dir = os.path.join(zig_lib, "libc", "musl")
-    if not os.path.isfile(os.path.join(musl_dir, "src", "unistd", "pipe.c")):
-        musl_dir = ensure_upstream_musl_src()
     libcxx_dir = os.path.join(zig_lib, "libcxx")
     libcxxabi_dir = os.path.join(zig_lib, "libcxxabi")
     libunwind_dir = os.path.join(zig_lib, "libunwind")
@@ -219,11 +155,27 @@ def main():
                 shutil.copy2(os.path.join(src_dir, fn), os.path.join(bits_dir, fn))
     shutil.copy2(os.path.join(a64_bits, "fcntl.h"), os.path.join(bits_dir, "fcntl.h"))
     shutil.copy2(os.path.join(a64_bits, "syscall.h"), os.path.join(bits_dir, "syscall.h"))
+    # Use generic fenv.h (wasm has fixed round-to-nearest-even and no FP exception flags).
+    shutil.copy2(os.path.join(gen_bits, "fenv.h"), os.path.join(bits_dir, "fenv.h"))
     alltypes_path = os.path.join(bits_dir, "alltypes.h")
     with open(alltypes_path, "r", encoding="utf-8") as f:
         txt = f.read().replace("#define _Addr int", "#define _Addr long", 1)
     with open(alltypes_path, "w", encoding="utf-8") as f:
         f.write(txt)
+    stdint_bits_path = os.path.join(bits_dir, "stdint.h")
+    with open(stdint_bits_path, "r", encoding="utf-8") as f:
+        stxt = f.read()
+    for old_l, new_l in (
+        ("#define INTPTR_MIN      INT32_MIN", "#define INTPTR_MIN      (-1L-0x7fffffffL)"),
+        ("#define INTPTR_MAX      INT32_MAX", "#define INTPTR_MAX      (0x7fffffffL)"),
+        ("#define UINTPTR_MAX     UINT32_MAX", "#define UINTPTR_MAX     (0xffffffffUL)"),
+        ("#define PTRDIFF_MIN     INT32_MIN", "#define PTRDIFF_MIN     (-1L-0x7fffffffL)"),
+        ("#define PTRDIFF_MAX     INT32_MAX", "#define PTRDIFF_MAX     (0x7fffffffL)"),
+        ("#define SIZE_MAX        UINT32_MAX", "#define SIZE_MAX        (0xffffffffUL)"),
+    ):
+        stxt = stxt.replace(old_l, new_l, 1)
+    with open(stdint_bits_path, "w", encoding="utf-8") as f:
+        f.write(stxt)
     inttypes_path = os.path.join(inc_dir, "inttypes.h")
     with open(inttypes_path, "r", encoding="utf-8") as f:
         itxt = f.read().replace('#define __PRIPTR ""', '#define __PRIPTR "l"', 1)
@@ -296,168 +248,172 @@ def main():
                     c_files.append(os.path.join(subdir, fn))
         c_files.append(os.path.join(musl_arch_dir, "vmia_musl_bridge.c"))
 
-        musl_obj_dir = os.path.join(work, "musl_obj")
-        os.makedirs(musl_obj_dir)
-        musl_flags = [
-            zig_bin, "cc",
-            "-target", "wasm32-freestanding",
-            "-mcpu=generic+exception_handling",
-            "-mno-tail-call", "-fPIC", "-O2",
-            "-std=c99", "-nostdinc", "-ffreestanding", "-fno-stack-protector",
-            "-D_XOPEN_SOURCE=700",
-            "-I", musl_arch_dir,
-            "-I", os.path.join(musl_dir, "src", "internal"),
-            "-I", os.path.join(musl_dir, "src", "include"),
-            "-I", inc_dir,
-            "-I", os.path.join(musl_dir, "arch", "generic"),
-            "-Wno-all", "-Wno-extra",
-            "-Wno-incompatible-library-redeclaration",
-            "-Wno-unknown-pragmas", "-Wno-ignored-attributes",
-            "-Wno-bitwise-op-parentheses", "-Wno-logical-op-parentheses",
-            "-Wno-shift-op-parentheses", "-Wno-dangling-else",
-            "-Wno-pointer-sign", "-Wno-int-conversion",
-        ]
-        musl_jobs = []
-        for i, src in enumerate(c_files):
-            extra = ["-fwasm-exceptions"] if os.path.basename(src) == "vmia_musl_bridge.c" else []
-            obj = os.path.join(musl_obj_dir, f"m_{i:04d}.o")
-            musl_jobs.append((src, obj, musl_flags + extra + ["-c", src, "-o", obj]))
-        musl_objs = compile_parallel(musl_jobs, "[1/4] Compiling upstream musl libc.a")
-        archive(zig_bin, os.path.join(lib_dir, "libc.a"), musl_objs)
+        lib_mt_dir = os.path.join(lib_dir, "mt")
+        os.makedirs(lib_mt_dir, exist_ok=True)
+        for is_mt_pass, cpu_flag, target_lib_dir, pass_tag in (
+            (False, "-mcpu=generic+exception_handling", lib_dir, "st"),
+            (True, "-mcpu=generic+atomics+bulk_memory+exception_handling", lib_mt_dir, "mt"),
+        ):
+            musl_obj_dir = os.path.join(work, f"musl_obj_{pass_tag}")
+            os.makedirs(musl_obj_dir)
+            musl_flags = [
+                zig_bin, "cc",
+                "-target", "wasm32-freestanding",
+                cpu_flag,
+                "-mno-tail-call", "-fPIC", "-O2",
+                "-std=c99", "-nostdinc", "-ffreestanding", "-fno-stack-protector",
+                "-D_XOPEN_SOURCE=700",
+                "-I", musl_arch_dir,
+                "-I", os.path.join(musl_dir, "src", "internal"),
+                "-I", os.path.join(musl_dir, "src", "include"),
+                "-I", inc_dir,
+                "-I", os.path.join(musl_dir, "arch", "generic"),
+                "-Wno-all", "-Wno-extra",
+                "-Wno-incompatible-library-redeclaration",
+                "-Wno-unknown-pragmas", "-Wno-ignored-attributes",
+                "-Wno-bitwise-op-parentheses", "-Wno-logical-op-parentheses",
+                "-Wno-shift-op-parentheses", "-Wno-dangling-else",
+                "-Wno-pointer-sign", "-Wno-int-conversion",
+            ]
+            musl_jobs = []
+            for i, src in enumerate(c_files):
+                extra = []
+                if os.path.basename(src) == "vmia_musl_bridge.c":
+                    extra.append("-fwasm-exceptions")
+                    if is_mt_pass:
+                        extra.append("-DVMIA_MT_TLS=1")
+                obj = os.path.join(musl_obj_dir, f"m_{i:04d}.o")
+                musl_jobs.append((src, obj, musl_flags + extra + ["-c", src, "-o", obj]))
+            musl_objs = compile_parallel(musl_jobs, f"[1/4] Compiling upstream musl libc.a ({pass_tag})")
+            archive(zig_bin, os.path.join(target_lib_dir, "libc.a"), musl_objs)
 
-        # 3. Compile upstream LLVM libc++abi + libunwind (Wasm EH) against our musl headers
-        abi_obj_dir = os.path.join(work, "abi_obj")
-        os.makedirs(abi_obj_dir)
-        abi_srcs = [
-            "abort_message.cpp", "cxa_aux_runtime.cpp", "cxa_default_handlers.cpp",
-            "cxa_demangle.cpp", "cxa_exception.cpp", "cxa_exception_storage.cpp",
-            "cxa_guard.cpp", "cxa_handlers.cpp", "cxa_personality.cpp",
-            "cxa_thread_atexit.cpp", "cxa_vector.cpp", "cxa_virtual.cpp",
-            "fallback_malloc.cpp", "private_typeinfo.cpp",
-            "stdlib_exception.cpp", "stdlib_new_delete.cpp",
-            "stdlib_stdexcept.cpp", "stdlib_typeinfo.cpp",
-        ]
-        abi_flags = [
-            zig_bin, "c++",
-            "-target", "wasm32-freestanding",
-            "-mcpu=generic+exception_handling",
-            "-mno-tail-call", "-fPIC", "-O2", "-std=c++20", "-fwasm-exceptions",
-            "-nostdinc", "-nostdinc++", "-fno-stack-protector",
-            "-D_LIBCXXABI_BUILDING_LIBRARY=1",
-            "-D_GNU_SOURCE=1",
-        ] + CXX_CONFIG_DEFS + [
-            "-I", cxx_inc_dir,
-            "-isystem", inc_dir,
-            "-I", os.path.join(libcxxabi_dir, "include"),
-            "-I", os.path.join(libcxxabi_dir, "src"),
-            "-I", os.path.join(libcxx_dir, "src"),
-            "-Wno-all", "-Wno-extra",
-        ]
-        abi_jobs = []
-        for i, fn in enumerate(abi_srcs):
-            src = os.path.join(libcxxabi_dir, "src", fn)
-            obj = os.path.join(abi_obj_dir, f"abi_{i:02d}.o")
-            abi_jobs.append((src, obj, abi_flags + ["-c", src, "-o", obj]))
-        # Add libunwind/src/Unwind-wasm.c
-        uw_src = os.path.join(libunwind_dir, "src", "Unwind-wasm.c")
-        uw_obj = os.path.join(abi_obj_dir, "unwind_wasm.o")
-        uw_cmd = [
-            zig_bin, "cc",
-            "-target", "wasm32-freestanding",
-            "-mcpu=generic+exception_handling",
-            "-mno-tail-call", "-fPIC", "-O2", "-fwasm-exceptions",
-            "-nostdinc", "-fno-stack-protector",
-            "-D_LIBUNWIND_IS_BAREMETAL=1", "-D_LIBUNWIND_HAS_NO_THREADS=1",
-            "-D_LIBUNWIND_HIDE_SYMBOLS=1",
-            "-isystem", inc_dir,
-            "-I", os.path.join(libunwind_dir, "include"),
-            "-I", os.path.join(libunwind_dir, "src"),
-            "-c", uw_src, "-o", uw_obj,
-        ]
-        abi_jobs.append((uw_src, uw_obj, uw_cmd))
-        abi_objs = compile_parallel(abi_jobs, "[2/4] Compiling LLVM libc++abi.a (Wasm EH)")
-        archive(zig_bin, os.path.join(lib_dir, "libc++abi.a"), abi_objs)
+            # 3. Compile upstream LLVM libc++abi + libunwind (Wasm EH) against our musl headers
+            abi_obj_dir = os.path.join(work, f"abi_obj_{pass_tag}")
+            os.makedirs(abi_obj_dir)
+            abi_srcs = [
+                "abort_message.cpp", "cxa_aux_runtime.cpp", "cxa_default_handlers.cpp",
+                "cxa_demangle.cpp", "cxa_exception.cpp", "cxa_exception_storage.cpp",
+                "cxa_guard.cpp", "cxa_handlers.cpp", "cxa_personality.cpp",
+                "cxa_thread_atexit.cpp", "cxa_vector.cpp", "cxa_virtual.cpp",
+                "fallback_malloc.cpp", "private_typeinfo.cpp",
+                "stdlib_exception.cpp", "stdlib_new_delete.cpp",
+                "stdlib_stdexcept.cpp", "stdlib_typeinfo.cpp",
+            ]
+            abi_flags = [
+                zig_bin, "c++",
+                "-target", "wasm32-freestanding",
+                cpu_flag,
+                "-mno-tail-call", "-fPIC", "-O2", "-std=c++20", "-fwasm-exceptions",
+                "-nostdinc", "-nostdinc++", "-fno-stack-protector",
+                "-D_LIBCXXABI_BUILDING_LIBRARY=1",
+                "-D_GNU_SOURCE=1",
+            ] + CXX_CONFIG_DEFS + [
+                "-I", cxx_inc_dir,
+                "-isystem", inc_dir,
+                "-I", os.path.join(libcxxabi_dir, "include"),
+                "-I", os.path.join(libcxxabi_dir, "src"),
+                "-I", os.path.join(libcxx_dir, "src"),
+                "-Wno-all", "-Wno-extra",
+            ]
+            abi_jobs = []
+            for i, fn in enumerate(abi_srcs):
+                src = os.path.join(libcxxabi_dir, "src", fn)
+                obj = os.path.join(abi_obj_dir, f"abi_{i:02d}.o")
+                abi_jobs.append((src, obj, abi_flags + ["-c", src, "-o", obj]))
+            uw_src = os.path.join(libunwind_dir, "src", "Unwind-wasm.c")
+            uw_obj = os.path.join(abi_obj_dir, "unwind_wasm.o")
+            uw_cmd = [
+                zig_bin, "cc",
+                "-target", "wasm32-freestanding",
+                cpu_flag,
+                "-mno-tail-call", "-fPIC", "-O2", "-fwasm-exceptions",
+                "-nostdinc", "-fno-stack-protector",
+                "-D_LIBUNWIND_IS_BAREMETAL=1", "-D_LIBUNWIND_HAS_NO_THREADS=1",
+                "-D_LIBUNWIND_HIDE_SYMBOLS=1",
+                "-isystem", inc_dir,
+                "-I", os.path.join(libunwind_dir, "include"),
+                "-I", os.path.join(libunwind_dir, "src"),
+                "-c", uw_src, "-o", uw_obj,
+            ]
+            abi_jobs.append((uw_src, uw_obj, uw_cmd))
+            abi_objs = compile_parallel(abi_jobs, f"[2/4] Compiling LLVM libc++abi.a ({pass_tag})")
+            archive(zig_bin, os.path.join(target_lib_dir, "libc++abi.a"), abi_objs)
 
-        # 4. Compile upstream LLVM libc++.a against our musl headers
-        cxx_obj_dir = os.path.join(work, "cxx_obj")
-        os.makedirs(cxx_obj_dir)
-        cxx_srcs = [
-            "algorithm.cpp", "any.cpp", "atomic.cpp", "barrier.cpp", "bind.cpp",
-            "call_once.cpp", "charconv.cpp", "chrono.cpp",
-            "condition_variable.cpp", "condition_variable_destructor.cpp",
-            "error_category.cpp", "exception.cpp", "expected.cpp",
-            "fstream.cpp", "functional.cpp", "future.cpp", "hash.cpp",
-            "ios.cpp", "ios.instantiations.cpp", "iostream.cpp",
-            "locale.cpp", "memory.cpp", "memory_resource.cpp",
-            "mutex.cpp", "mutex_destructor.cpp",
-            "new.cpp", "new_handler.cpp", "new_helpers.cpp",
-            "optional.cpp", "ostream.cpp", "print.cpp",
-            "random.cpp", "random_shuffle.cpp", "regex.cpp",
-            "shared_mutex.cpp", "stdexcept.cpp", "string.cpp", "strstream.cpp",
-            "system_error.cpp", "thread.cpp", "typeinfo.cpp",
-            "valarray.cpp", "variant.cpp", "vector.cpp", "verbose_abort.cpp",
-            "ryu/d2fixed.cpp", "ryu/d2s.cpp", "ryu/f2s.cpp",
-            "filesystem/directory_entry.cpp", "filesystem/directory_iterator.cpp",
-            "filesystem/filesystem_clock.cpp", "filesystem/filesystem_error.cpp",
-            "filesystem/int128_builtins.cpp", "filesystem/operations.cpp",
-            "filesystem/path.cpp",
-        ]
-        cxx_flags = [
-            zig_bin, "c++",
-            "-target", "wasm32-freestanding",
-            "-mcpu=generic+exception_handling",
-            "-mno-tail-call", "-fPIC", "-O2", "-std=c++23", "-fwasm-exceptions",
-            "-nostdinc", "-nostdinc++", "-fno-stack-protector",
-            "-D_LIBCPP_BUILDING_LIBRARY=1",
-            "-DLIBCXX_BUILDING_LIBCXXABI=1",
-            "-D_GNU_SOURCE=1",
-            "-DPATH_MAX=4096",
-            "-DLIBC_NAMESPACE=__llvm_libc_common_utils",
-        ] + CXX_CONFIG_DEFS + [
-            "-I", cxx_inc_dir,
-            "-isystem", inc_dir,
-            "-I", os.path.join(libcxx_dir, "src"),
-            "-I", os.path.join(libcxx_dir, "src", "include"),
-            "-I", os.path.join(libcxx_dir, "libc"),
-            "-Wno-all", "-Wno-extra",
-        ]
-        cxx_jobs = []
-        for i, rel in enumerate(cxx_srcs):
-            src = os.path.join(libcxx_dir, "src", rel)
-            if not os.path.exists(src):
-                continue
-            obj = os.path.join(cxx_obj_dir, f"cxx_{i:03d}.o")
-            cxx_jobs.append((src, obj, cxx_flags + ["-c", src, "-o", obj]))
-        cxx_objs = compile_parallel(cxx_jobs, "[3/4] Compiling LLVM libc++.a (C++17+EH)")
-        archive(zig_bin, os.path.join(lib_dir, "libc++.a"), cxx_objs)
+            # 4. Compile upstream LLVM libc++.a against our musl headers
+            cxx_obj_dir = os.path.join(work, f"cxx_obj_{pass_tag}")
+            os.makedirs(cxx_obj_dir)
+            cxx_srcs = [
+                "algorithm.cpp", "any.cpp", "atomic.cpp", "barrier.cpp", "bind.cpp",
+                "call_once.cpp", "charconv.cpp", "chrono.cpp",
+                "condition_variable.cpp", "condition_variable_destructor.cpp",
+                "error_category.cpp", "exception.cpp", "expected.cpp",
+                "fstream.cpp", "functional.cpp", "future.cpp", "hash.cpp",
+                "ios.cpp", "ios.instantiations.cpp", "iostream.cpp",
+                "locale.cpp", "memory.cpp", "memory_resource.cpp",
+                "mutex.cpp", "mutex_destructor.cpp",
+                "new.cpp", "new_handler.cpp", "new_helpers.cpp",
+                "optional.cpp", "ostream.cpp", "print.cpp",
+                "random.cpp", "random_shuffle.cpp", "regex.cpp",
+                "shared_mutex.cpp", "stdexcept.cpp", "string.cpp", "strstream.cpp",
+                "system_error.cpp", "thread.cpp", "typeinfo.cpp",
+                "valarray.cpp", "variant.cpp", "vector.cpp", "verbose_abort.cpp",
+                "ryu/d2fixed.cpp", "ryu/d2s.cpp", "ryu/f2s.cpp",
+                "filesystem/directory_entry.cpp", "filesystem/directory_iterator.cpp",
+                "filesystem/filesystem_clock.cpp", "filesystem/filesystem_error.cpp",
+                "filesystem/int128_builtins.cpp", "filesystem/operations.cpp",
+                "filesystem/path.cpp",
+            ]
+            cxx_flags = [
+                zig_bin, "c++",
+                "-target", "wasm32-freestanding",
+                cpu_flag,
+                "-mno-tail-call", "-fPIC", "-O2", "-std=c++23", "-fwasm-exceptions",
+                "-nostdinc", "-nostdinc++", "-fno-stack-protector",
+                "-D_LIBCPP_BUILDING_LIBRARY=1",
+                "-DLIBCXX_BUILDING_LIBCXXABI=1",
+                "-D_GNU_SOURCE=1",
+                "-DPATH_MAX=4096",
+                "-DLIBC_NAMESPACE=__llvm_libc_common_utils",
+            ] + CXX_CONFIG_DEFS + [
+                "-I", cxx_inc_dir,
+                "-isystem", inc_dir,
+                "-I", os.path.join(libcxx_dir, "src"),
+                "-I", os.path.join(libcxx_dir, "src", "include"),
+                "-I", os.path.join(libcxx_dir, "libc"),
+                "-Wno-all", "-Wno-extra",
+            ]
+            cxx_jobs = []
+            for i, rel in enumerate(cxx_srcs):
+                src = os.path.join(libcxx_dir, "src", rel)
+                if not os.path.exists(src):
+                    continue
+                obj = os.path.join(cxx_obj_dir, f"cxx_{i:03d}.o")
+                cxx_jobs.append((src, obj, cxx_flags + ["-c", src, "-o", obj]))
+            cxx_objs = compile_parallel(cxx_jobs, f"[3/4] Compiling LLVM libc++.a ({pass_tag})")
+            archive(zig_bin, os.path.join(target_lib_dir, "libc++.a"), cxx_objs)
 
-        # 5. Extract libcompiler_rt.a via zig probe + build static __cpp_exception/__c_longjmp tag object
-        eh_tag_s = os.path.join(work, "eh_tags_static.S")
-        with open(eh_tag_s, "w", encoding="utf-8") as f:
-            f.write(
-                ".globl __cpp_exception\n"
-                ".tagtype __cpp_exception i32\n"
-                "__cpp_exception:\n\n"
-                ".globl __c_longjmp\n"
-                ".tagtype __c_longjmp i32\n"
-                "__c_longjmp:\n"
+            # 5. Extract libcompiler_rt.a + build static __cpp_exception tag object
+            eh_tag_c = os.path.join(work, f"eh_tags_static_{pass_tag}.c")
+            with open(eh_tag_c, "w", encoding="utf-8") as f:
+                f.write("void __vmia_cpp_eh_tag_anchor(void *p) { __builtin_wasm_throw(0, p); }\n")
+            subprocess.run(
+                [zig_bin, "cc", "-target", "wasm32-freestanding", cpu_flag,
+                 "-mno-tail-call", "-fwasm-exceptions", "-O2", "-c", eh_tag_c,
+                 "-o", os.path.join(target_lib_dir, "eh_tags_static.o")],
+                check=True,
             )
-        subprocess.run(
-            [zig_bin, "cc", "-target", "wasm32-freestanding", "-mcpu=generic+exception_handling",
-             "-c", eh_tag_s, "-o", os.path.join(lib_dir, "eh_tags_static.o")],
-            check=True,
-        )
-        probe_c = os.path.join(work, "probe.c")
-        with open(probe_c, "w") as f:
-            f.write("int main(void) { return 0; }\n")
-        probe = subprocess.run(
-            [zig_bin, "cc", "-target", "wasm32-wasi", "-fPIC", "-mno-tail-call", "-v", probe_c, "-o", os.path.join(work, "probe.wasm")],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True,
-        )
-        m = re.search(r'([^\s"]+/libcompiler_rt\.a)', probe.stdout)
-        if not m:
-            raise RuntimeError("could not locate libcompiler_rt.a")
-        shutil.copy2(m.group(1), os.path.join(lib_dir, "libcompiler_rt.a"))
+            probe_c = os.path.join(work, f"probe_{pass_tag}.c")
+            with open(probe_c, "w") as f:
+                f.write("int main(void) { return 0; }\n")
+            probe_cpu = ["-mcpu=generic+atomics+bulk_memory"] if is_mt_pass else []
+            probe = subprocess.run(
+                [zig_bin, "cc", "-target", "wasm32-wasi"] + probe_cpu + ["-fPIC", "-mno-tail-call", "-v", probe_c, "-o", os.path.join(work, f"probe_{pass_tag}.wasm")],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True,
+            )
+            m = re.search(r'([^\s"]+/libcompiler_rt\.a)', probe.stdout)
+            if not m:
+                raise RuntimeError("could not locate libcompiler_rt.a")
+            shutil.copy2(m.group(1), os.path.join(target_lib_dir, "libcompiler_rt.a"))
 
         # 6. Install standard toolchain wrappers + CMake/Meson cross files
         print("[4/4] Installing wasm32-vmia-musl toolchain wrappers, CMake & Meson files...")
@@ -479,50 +435,54 @@ export PKG_CONFIG_PATH=""
 exec pkg-config "$@"
 """)
 
-        cc_wrapper = f"""#!/bin/sh
-set -eu
+        cc_wrapper = f"""#!/usr/bin/env bash
+set -e
 SDK="{out_dir}"
 SYSROOT="$SDK/sysroot"
 ZIG="${{ZIG:-{zig_bin}}}"
-COMMON="-target wasm32-freestanding -fhosted -fno-sanitize=undefined -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem $SYSROOT/usr/include"
-
-if [ "$#" = 1 ] && [ "$1" = "--version" ]; then exec "$ZIG" cc --version; fi
-if [ "$#" = 1 ] && [ "$1" = "-v" ]; then exec "$ZIG" cc --version >&2; fi
 COMPILE_ONLY=0
 IS_SHARED=0
 IS_DYNAMIC=0
-HAS_DL=0
+IS_MT=0
 for arg in "$@"; do
     case "$arg" in
         -c|-E|-S|-M|-MM|-fsyntax-only|--version|-v|-dM) COMPILE_ONLY=1 ;;
         -shared) IS_SHARED=1 ;;
-        -Wl,--export-dynamic) IS_DYNAMIC=1 ;;
+        -pthread|-lpthread) IS_MT=1 ;;
+        -Wl,-E|-Wl,*,-E|-Wl,*,-E,*|-Wl,*--export-dynamic*) IS_DYNAMIC=1 ;;
         -Wl,*) ;;
         -pie|-rdynamic|*.so|*.so.*) IS_DYNAMIC=1 ;;
-        -ldl) HAS_DL=1 ;;
     esac
 done
+if [ "$IS_MT" = 1 ] && [ "$IS_SHARED" = 0 ] && [ "$IS_DYNAMIC" = 0 ]; then
+    CPU_FLAG="-mcpu=generic+atomics+bulk_memory+exception_handling"
+else
+    CPU_FLAG="-mcpu=generic+exception_handling"
+fi
+COMMON=(-target wasm32-freestanding -fhosted "$CPU_FLAG" -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem "$SYSROOT/usr/include")
 if [ "$COMPILE_ONLY" = 1 ]; then
-    # shellcheck disable=SC2086
-    # Filter -fstack-protector* (unsupported on wasm32-freestanding) without touching -v/--version
-    exec "$ZIG" cc $COMMON -fno-stack-protector "$@"
+    exec "$ZIG" cc "${{COMMON[@]}}" "$@"
 fi
 
 TMPDIR_CC="$(mktemp -d "${{TMPDIR:-/tmp}}/vmia-musl-cc.XXXXXX")"
 trap 'rm -rf "$TMPDIR_CC"' EXIT
-CFLAGS_LIST=""
-if [ "$IS_SHARED" = 1 ] || [ "$IS_DYNAMIC" = 1 ]; then CFLAGS_LIST="-fPIC"; fi
-OBJ_LIST=""
-LD_ARGS=""
+CFLAGS_LIST=()
+if [ "$IS_SHARED" = 1 ] || [ "$IS_DYNAMIC" = 1 ]; then CFLAGS_LIST+=(-fPIC); fi
+SRC_LIST=()
+OBJ_LIST=()
+LD_ARGS=()
+LD_SO_ARGS=()
 OUT_FILE="a.out"
 idx=0
 expect=""
+wl_skip=0
+wl_z=0
 for arg in "$@"; do
     if [ "$expect" = "o" ]; then OUT_FILE="$arg"; expect=""; continue
-    elif [ "$expect" = "L" ]; then LD_ARGS="$LD_ARGS -L $arg"; expect=""; continue
-    elif [ "$expect" = "cf" ]; then CFLAGS_LIST="$CFLAGS_LIST $arg"; expect=""; continue
+    elif [ "$expect" = "L" ]; then LD_ARGS+=(-L "$arg"); expect=""; continue
+    elif [ "$expect" = "cf" ]; then CFLAGS_LIST+=("$arg"); expect=""; continue
     elif [ "$expect" = "l" ]; then
-        case "$arg" in dl|m|pthread|rt) ;; *) LD_ARGS="$LD_ARGS -l $arg" ;; esac
+        case "$arg" in dl|m|pthread|rt) ;; *) LD_ARGS+=(-l "$arg") ;; esac
         expect=""; continue
     fi
     case "$arg" in
@@ -530,182 +490,197 @@ for arg in "$@"; do
         -o*) OUT_FILE="${{arg#-o}}" ;;
         -L) expect="L" ;;
         -l) expect="l" ;;
-        -I|-D|-U|-isystem|-idirafter|-include|-MF|-MT|-MQ) CFLAGS_LIST="$CFLAGS_LIST $arg"; expect="cf" ;;
+        -I|-D|-U|-isystem|-idirafter|-iquote|-imacros|-include|-MF|-MT|-MQ|-x|-mllvm|-Xclang) CFLAGS_LIST+=("$arg"); expect="cf" ;;
         -ldl|-lm|-lpthread|-lrt|-pthread|-pipe|-static|--sysroot=*|-shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
         -Wl,*)
             wl="${{arg#-Wl,}}"
             OLD_IFS="$IFS"; IFS=","
-            wl_skip=0; wl_z=0
             for tok in $wl; do
                 if [ "$wl_skip" = 1 ]; then wl_skip=0; continue; fi
                 if [ "$wl_z" = 1 ]; then
                     wl_z=0
-                    case "$tok" in stack-size=*) LD_ARGS="$LD_ARGS -z $tok" ;; esac
+                    case "$tok" in stack-size=*) LD_ARGS+=(-z "$tok") ;; esac
                     continue
                 fi
                 case "$tok" in
                     -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
                     -z) wl_z=1 ;;
-                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--start-group|--end-group|-Bsymbolic|-Bsymbolic-functions|--no-undefined|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
-                    *) LD_ARGS="$LD_ARGS $tok" ;;
+                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]|-E|--export-dynamic) ;;
+                    *) LD_ARGS+=("$tok") ;;
                 esac
             done
             IFS="$OLD_IFS" ;;
-        -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS="$LD_ARGS $arg" ;;
-        *.c|*.S|*.s) ;;
-        *) CFLAGS_LIST="$CFLAGS_LIST $arg" ;;
+        *.so|*.so.*) LD_SO_ARGS+=("$arg") ;;
+        -L*|-l*|*.o|*.a) LD_ARGS+=("$arg") ;;
+        *.c|*.S|*.s) SRC_LIST+=("$arg") ;;
+        *) CFLAGS_LIST+=("$arg") ;;
     esac
 done
-for arg in "$@"; do
-    case "$arg" in
-        *.c|*.S|*.s)
-            idx=$((idx + 1))
-            obj="$TMPDIR_CC/u_${{idx}}.o"
-            # shellcheck disable=SC2086
-            "$ZIG" cc $COMMON $CFLAGS_LIST -c "$arg" -o "$obj"
-            OBJ_LIST="$OBJ_LIST $obj" ;;
-    esac
+for src in "${{SRC_LIST[@]}}"; do
+    idx=$((idx + 1))
+    obj="$TMPDIR_CC/u_${{idx}}.o"
+    "$ZIG" cc "${{COMMON[@]}}" "${{CFLAGS_LIST[@]}}" -c "$src" -o "$obj"
+    OBJ_LIST+=("$obj")
 done
 if [ "$IS_SHARED" = 1 ]; then
-    # shellcheck disable=SC2086
-    "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic $OBJ_LIST $LD_ARGS -o "$OUT_FILE"
+    "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" -o "$OUT_FILE"
     exit $?
 fi
 if [ "$IS_DYNAMIC" = 1 ]; then
-    # shellcheck disable=SC2086
     "$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
         --import-memory --import-table --unresolved-symbols=import-dynamic \\
-        $OBJ_LIST $LD_ARGS --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
     exit $?
 fi
-# shellcheck disable=SC2086
-"$ZIG" wasm-ld --no-entry --export=_start --export=__stack_pointer --export=__vmia_thread_entry --export=__vmia_get_tp --export=__vmia_set_tp --export-table --growable-table \\
-    --global-base=65536 {no_stack_first_flag} --table-base=16 -z stack-size=262144 \\
-    $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/eh_tags_static.o" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+if [ "$IS_MT" = 1 ]; then
+    "$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
+        --shared-memory --import-memory --max-memory=268435456 \\
+        --export-if-defined=__wasm_init_tls --export-if-defined=__tls_base --export-if-defined=__tls_size --export-if-defined=__tls_align \\
+        --export-if-defined=__vmia_thread_entry --export-if-defined=__stack_pointer \\
+        --global-base=65536 --table-base=16 -z stack-size=262144 \\
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/mt/libc.a" "$SYSROOT/usr/lib/mt/libcompiler_rt.a" -o "$OUT_FILE"
+    exit $?
+fi
+"$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
+    --global-base=65536 --table-base=16 -z stack-size=262144 \\
+    "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
 """
         write_exec(os.path.join(bin_dir, "wasm32-vmia-musl-cc"), cc_wrapper)
 
-        cxx_wrapper = f"""#!/bin/sh
-set -eu
+        cxx_wrapper = f"""#!/usr/bin/env bash
+set -e
 SDK="{out_dir}"
 SYSROOT="$SDK/sysroot"
 ZIG="${{ZIG:-{zig_bin}}}"
-CXX_COMMON="-target wasm32-freestanding -fhosted -fno-sanitize=undefined -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions {cxx_sjlj_flag} -nostdinc -nostdinc++ {cxx_defs_str} -I $SYSROOT/usr/include/c++/v1 -isystem $SYSROOT/usr/include"
-C_COMMON="-target wasm32-freestanding -fhosted -fno-sanitize=undefined -mcpu=generic+exception_handling -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem $SYSROOT/usr/include"
-
-if [ "$#" = 1 ] && [ "$1" = "--version" ]; then exec "$ZIG" cc --version; fi
-if [ "$#" = 1 ] && [ "$1" = "-v" ]; then exec "$ZIG" cc --version >&2; fi
 COMPILE_ONLY=0
 IS_SHARED=0
 IS_DYNAMIC=0
-HAS_DL=0
+IS_MT=0
 for arg in "$@"; do
     case "$arg" in
         -c|-E|-S|-M|-MM|-fsyntax-only|--version|-v|-dM) COMPILE_ONLY=1 ;;
         -shared) IS_SHARED=1 ;;
-        -Wl,--export-dynamic) IS_DYNAMIC=1 ;;
+        -pthread|-lpthread) IS_MT=1 ;;
+        -Wl,-E|-Wl,*,-E|-Wl,*,-E,*|-Wl,*--export-dynamic*) IS_DYNAMIC=1 ;;
         -Wl,*) ;;
         -pie|-rdynamic|*.so|*.so.*) IS_DYNAMIC=1 ;;
-        -ldl) HAS_DL=1 ;;
     esac
 done
+if [ "$IS_MT" = 1 ] && [ "$IS_SHARED" = 0 ] && [ "$IS_DYNAMIC" = 0 ]; then
+    CPU_FLAG="-mcpu=generic+atomics+bulk_memory+exception_handling"
+else
+    CPU_FLAG="-mcpu=generic+exception_handling"
+fi
+CXX_COMMON=(-target wasm32-freestanding -fhosted "$CPU_FLAG" -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -nostdinc -nostdinc++ {cxx_defs_str} -I "$SYSROOT/usr/include/c++/v1" -isystem "$SYSROOT/usr/include")
+C_COMMON=(-target wasm32-freestanding -fhosted "$CPU_FLAG" -mno-tail-call -fwasm-exceptions -mllvm -wasm-enable-sjlj -D__linux__=1 -D__unix__=1 -nostdinc -isystem "$SYSROOT/usr/include")
 if [ "$COMPILE_ONLY" = 1 ]; then
-    # shellcheck disable=SC2086
-    exec "$ZIG" c++ $CXX_COMMON -fno-stack-protector "$@"
+    exec "$ZIG" c++ "${{CXX_COMMON[@]}}" "$@"
 fi
 
 TMP="$(mktemp -d "${{TMPDIR:-/tmp}}/vmia-musl-cxx.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 OUT_FILE="a.out"
 IDX=0
-OBJ_LIST=""
-CFLAGS_LIST=""
-CCFLAGS_LIST=""
-LD_ARGS=""
+SRC_LIST=()
+OBJ_LIST=()
+CFLAGS_LIST=()
+CCFLAGS_LIST=()
+LD_ARGS=()
+LD_SO_ARGS=()
 if [ "$IS_SHARED" = 1 ] || [ "$IS_DYNAMIC" = 1 ]; then
-    CFLAGS_LIST="-fPIC"
-    CCFLAGS_LIST="-fPIC"
+    CFLAGS_LIST+=(-fPIC)
+    CCFLAGS_LIST+=(-fPIC)
 fi
-N=$#
-I=1
-while [ "$I" -le "$N" ]; do
-    eval "arg=\\${{$I}}"
+expect=""
+wl_skip=0
+wl_z=0
+for arg in "$@"; do
+    if [ "$expect" = "o" ]; then OUT_FILE="$arg"; expect=""; continue
+    elif [ "$expect" = "L" ]; then LD_ARGS+=(-L "$arg"); expect=""; continue
+    elif [ "$expect" = "cf" ]; then CFLAGS_LIST+=("$arg"); CCFLAGS_LIST+=("$arg"); expect=""; continue
+    elif [ "$expect" = "l" ]; then
+        case "$arg" in dl|m|pthread|rt) ;; *) LD_ARGS+=(-l "$arg") ;; esac
+        expect=""; continue
+    fi
     case "$arg" in
-        -o) I=$((I + 1)); eval "OUT_FILE=\\${{$I}}" ;;
+        -o) expect="o" ;;
         -o*) OUT_FILE="${{arg#-o}}" ;;
-        -L) I=$((I + 1)); eval "next=\\${{$I}}"; LD_ARGS="$LD_ARGS -L $next" ;;
-        -l)
-            I=$((I + 1)); eval "next=\\${{$I}}"
-            case "$next" in dl|m|pthread|rt) ;; *) LD_ARGS="$LD_ARGS -l $next" ;; esac ;;
+        -L) expect="L" ;;
+        -l) expect="l" ;;
         -ldl|-lm|-lpthread|-lrt|-pthread|-pipe|-static|--sysroot=*|-shared|-pie|-rdynamic|-fPIC|-fpic|-nostdlib) ;;
         -Wl,*)
             wl="${{arg#-Wl,}}"
             OLD_IFS="$IFS"; IFS=","
-            wl_skip=0; wl_z=0
             for tok in $wl; do
                 if [ "$wl_skip" = 1 ]; then wl_skip=0; continue; fi
                 if [ "$wl_z" = 1 ]; then
                     wl_z=0
-                    case "$tok" in stack-size=*) LD_ARGS="$LD_ARGS -z $tok" ;; esac
+                    case "$tok" in stack-size=*) LD_ARGS+=(-z "$tok") ;; esac
                     continue
                 fi
                 case "$tok" in
                     -rpath|--rpath|-rpath-link|--rpath-link|-soname|--soname|-h) wl_skip=1 ;;
                     -z) wl_z=1 ;;
-                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--start-group|--end-group|-Bsymbolic|-Bsymbolic-functions|--no-undefined|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]) ;;
-                    *) LD_ARGS="$LD_ARGS $tok" ;;
+                    -rpath=*|--rpath=*|-rpath-link=*|-soname=*|--soname=*|--as-needed|--no-as-needed|--enable-new-dtags|--disable-new-dtags|--hash-style=*|-O[0-9]|-E|--export-dynamic) ;;
+                    *) LD_ARGS+=("$tok") ;;
                 esac
             done
             IFS="$OLD_IFS" ;;
-        -L*|-l*|*.o|*.a|*.so|*.so.*) LD_ARGS="$LD_ARGS $arg" ;;
-        -I|-D|-U|-isystem|-idirafter|-include|-MF|-MT|-MQ)
-            I=$((I + 1)); eval "next=\\${{$I}}"
-            CFLAGS_LIST="$CFLAGS_LIST $arg $next"
-            CCFLAGS_LIST="$CCFLAGS_LIST $arg $next" ;;
-        -std=*++*) CFLAGS_LIST="$CFLAGS_LIST $arg" ;;
-        -I*|-D*|-U*|-std=*|-O*|-g*|-W*|-f*|-m*|-isystem*|-idirafter*|-MD|-MMD|-MP|-MF*|-MT*|-MQ*)
-            CFLAGS_LIST="$CFLAGS_LIST $arg"
-            CCFLAGS_LIST="$CCFLAGS_LIST $arg" ;;
-        *.cpp|*.cc|*.cxx|*.C|*.c|*.S|*.s) ;;
-        *) LD_ARGS="$LD_ARGS $arg" ;;
+        *.so|*.so.*) LD_SO_ARGS+=("$arg") ;;
+        -L*|-l*|*.o|*.a) LD_ARGS+=("$arg") ;;
+        -I|-D|-U|-isystem|-idirafter|-iquote|-imacros|-include|-MF|-MT|-MQ|-x|-mllvm|-Xclang)
+            CFLAGS_LIST+=("$arg")
+            CCFLAGS_LIST+=("$arg")
+            expect="cf" ;;
+        -std=*++*) CFLAGS_LIST+=("$arg") ;;
+        -I*|-D*|-U*|-std=*|-O*|-g*|-W*|-f*|-m*|-isystem*|-idirafter*|-iquote*|-MD|-MMD|-MP|-MF*|-MT*|-MQ*|-pedantic*|-ansi|-undef|-nostdinc*)
+            CFLAGS_LIST+=("$arg")
+            CCFLAGS_LIST+=("$arg") ;;
+        *.cpp|*.cc|*.cxx|*.C|*.c|*.S|*.s) SRC_LIST+=("$arg") ;;
+        *) LD_ARGS+=("$arg") ;;
     esac
-    I=$((I + 1))
 done
-for arg in "$@"; do
-    case "$arg" in
+for src in "${{SRC_LIST[@]}}"; do
+    case "$src" in
         *.cpp|*.cc|*.cxx|*.C)
             IDX=$((IDX + 1))
             obj="$TMP/obj_$IDX.o"
-            # shellcheck disable=SC2086
-            "$ZIG" c++ $CXX_COMMON $CFLAGS_LIST -c "$arg" -o "$obj"
-            OBJ_LIST="$OBJ_LIST $obj" ;;
+            "$ZIG" c++ "${{CXX_COMMON[@]}}" "${{CFLAGS_LIST[@]}}" -c "$src" -o "$obj"
+            OBJ_LIST+=("$obj") ;;
         *.c|*.S|*.s)
             IDX=$((IDX + 1))
             obj="$TMP/obj_$IDX.o"
-            # shellcheck disable=SC2086
-            "$ZIG" cc $C_COMMON $CCFLAGS_LIST -c "$arg" -o "$obj"
-            OBJ_LIST="$OBJ_LIST $obj" ;;
+            "$ZIG" cc "${{C_COMMON[@]}}" "${{CCFLAGS_LIST[@]}}" -c "$src" -o "$obj"
+            OBJ_LIST+=("$obj") ;;
     esac
 done
 if [ "$IS_SHARED" = 1 ]; then
-    # shellcheck disable=SC2086
     "$ZIG" wasm-ld --experimental-pic --shared --export-all --unresolved-symbols=import-dynamic \\
-        $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" -o "$OUT_FILE"
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" -o "$OUT_FILE"
     exit $?
 fi
 if [ "$IS_DYNAMIC" = 1 ]; then
-    # shellcheck disable=SC2086
     "$ZIG" wasm-ld --experimental-pic --pie --no-entry --export=_start --export-all \\
         --import-memory --import-table --unresolved-symbols=import-dynamic \\
-        $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
-        --whole-archive "$SYSROOT/usr/lib/libc.a" --no-whole-archive "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" \\
+        --whole-archive "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" "$SYSROOT/usr/lib/libc.a" --no-whole-archive \\
+        "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
     exit $?
 fi
-# shellcheck disable=SC2086
-"$ZIG" wasm-ld --no-entry --export=_start --export=__stack_pointer --export=__vmia_thread_entry --export=__vmia_get_tp --export=__vmia_set_tp --export-table --growable-table \\
-    --global-base=65536 {no_stack_first_flag} --table-base=16 -z stack-size=262144 \\
-    $OBJ_LIST $LD_ARGS "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
+if [ "$IS_MT" = 1 ]; then
+    "$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
+        --shared-memory --import-memory --max-memory=268435456 \\
+        --export-if-defined=__wasm_init_tls --export-if-defined=__tls_base --export-if-defined=__tls_size --export-if-defined=__tls_align \\
+        --export-if-defined=__vmia_thread_entry --export-if-defined=__stack_pointer \\
+        --global-base=65536 --table-base=16 -z stack-size=262144 \\
+        "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/mt/libc++.a" "$SYSROOT/usr/lib/mt/libc++abi.a" \\
+        "$SYSROOT/usr/lib/mt/eh_tags_static.o" "$SYSROOT/usr/lib/mt/libc.a" "$SYSROOT/usr/lib/mt/libcompiler_rt.a" -o "$OUT_FILE"
+    exit $?
+fi
+"$ZIG" wasm-ld --no-entry --export=_start --export-table --growable-table \\
+    --global-base=65536 --table-base=16 -z stack-size=262144 \\
+    "${{OBJ_LIST[@]}}" "${{LD_ARGS[@]}}" "${{LD_SO_ARGS[@]}}" "$SYSROOT/usr/lib/libc++.a" "$SYSROOT/usr/lib/libc++abi.a" \\
     "$SYSROOT/usr/lib/eh_tags_static.o" "$SYSROOT/usr/lib/libc.a" "$SYSROOT/usr/lib/libcompiler_rt.a" -o "$OUT_FILE"
 exit $?
 """
@@ -736,7 +711,6 @@ set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 """)
 
         with open(os.path.join(meson_dir, "vmia-wasm32.ini"), "w", encoding="utf-8") as f:

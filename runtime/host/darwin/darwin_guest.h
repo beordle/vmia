@@ -137,6 +137,13 @@ int32_t darwin_guest_thread_id(const KernelTask *task);
 // and a sleep in the host lets go of it (kernel_block_begin). The engine's own lock is the engine's;
 // darwin_guest.c never takes it, and the engine takes it after any of core's (refactor/06-hosts.md,
 // "Darwin 的锁").
+typedef int (*DarwinWasm32Runner)(KernelTask *task, const uint8_t *raw_wasm, size_t raw_size,
+                                  const char *prog_path, size_t argc, char *const argv[],
+                                  size_t envc, char *const envp[],
+                                  int enable_asyncify, const char *snap_out_path,
+                                  uint64_t snap_after_writes, char *err_buf, size_t err_cap);
+void darwin_guest_set_wasm32_runner(DarwinWasm32Runner runner);
+
 int darwin_guest_init(GuestMemory *memory, DarwinGuestSpace *space, int broker, const DarwinGuestEngine *engine,
                       int restoring);
 // What darwin_guest_init starts the guest with: its standard streams (host descriptors; -1:

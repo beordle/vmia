@@ -1366,6 +1366,7 @@ export function instrumentNativeWasm(bytes, options = {}) {
   const definedGlobalTypes = [];
   const definedFuncTypeIdxs = [];
   let meta = null;
+  let hasDylink = false;
 
   for (const sec of sections) {
     let p = sec.dataStart;
@@ -1427,6 +1428,7 @@ export function instrumentNativeWasm(bytes, options = {}) {
       let nlen; [nlen, p] = readUleb(buf, p);
       const name = new TextDecoder().decode(buf.subarray(p, p + nlen));
       p += nlen;
+      if (name === 'dylink.0' || name === 'dylink') hasDylink = true;
       if (name === 'vmia.meta' && sec.dataEnd - p >= 12) {
         const dv = new DataView(buf.buffer, buf.byteOffset + p, sec.dataEnd - p);
         if (buf[p] === 0x56 && buf[p + 1] === 0x4d && buf[p + 2] === 0x49 && buf[p + 3] === 0x41) {
@@ -1439,7 +1441,7 @@ export function instrumentNativeWasm(bytes, options = {}) {
     }
   }
 
-  if (syscallFuncIdx < 0 || (meta && (meta.flags & 1) === 0)) {
+  if ((syscallFuncIdx < 0 && (!hasDylink || numImportedFuncs === 0)) || (meta && (meta.flags & 1) === 0)) {
     return {
       bytes: buf,
       dynamicAsyncBase: false,
@@ -1493,8 +1495,21 @@ export function instrumentNativeWasm(bytes, options = {}) {
   }
 
   // Taint analysis: bitset from vmia.meta or fast call + call_indirect opcode scan
-  const tainted = new Set([syscallFuncIdx]);
+  const tainted = new Set();
   const taintedSigs = new Set();
+  const seedQueue = [];
+  if (syscallFuncIdx >= 0) {
+    tainted.add(syscallFuncIdx);
+    seedQueue.push(syscallFuncIdx);
+  }
+  if (hasDylink) {
+    for (let i = 0; i < numImportedFuncs; ++i) {
+      if (!tainted.has(i)) {
+        tainted.add(i);
+        seedQueue.push(i);
+      }
+    }
+  }
   if (meta && (meta.flags & 2) && meta.bitset.length > 0) {
     for (let i = 0; i < numDefined; ++i) {
       if ((meta.bitset[i >> 3] >> (i & 7)) & 1) {
@@ -1532,7 +1547,7 @@ export function instrumentNativeWasm(bytes, options = {}) {
       }
       if (enableLoopFuel && sawLoop) loopSeeds.push(fidx);
     }
-    const queue = [syscallFuncIdx];
+    const queue = seedQueue;
     for (const fidx of loopSeeds) {
       if (!tainted.has(fidx)) {
         tainted.add(fidx);
@@ -2620,6 +2635,7 @@ function instrumentNativeWasm(bytes) {
   const definedGlobalTypes = [];
   const definedFuncTypeIdxs = [];
   let meta = null;
+  let hasDylink = false;
   // Whether functions this module cannot see may enter its table (an imported table, or a dynamic
   // library's): then any call_indirect may reach one that suspends.
   let tableImported = false;
@@ -2699,7 +2715,7 @@ function instrumentNativeWasm(bytes) {
     }
   }
 
-  if (syscallFuncIdx < 0 || (meta && (meta.flags & 1) === 0)) {
+  if ((syscallFuncIdx < 0 && (!hasDylink || numImportedFuncs === 0)) || (meta && (meta.flags & 1) === 0)) {
     return {
       bytes: buf,
       dynamicAsyncBase: false,
