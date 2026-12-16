@@ -10,12 +10,12 @@
 #include "core/instance/record_mm.h"
 
 static KernelLocks *locks_of(const KernelTask *task);
-static _Thread_local int mm_read_guard_depth;
+static _Thread_local int mm_external_held;
 
-void kernel_mm_read_guard_enable(int delta) { mm_read_guard_depth += delta; }
+void kernel_mm_external_held(int delta) { mm_external_held += delta; }
 
 static int mm_read_guard_enter(const GuestMemory *memory) {
-    if (mm_read_guard_depth <= 0) return 0;
+    if (mm_external_held > 0) return 0;
     KernelTask *task = kernel_current;
     if (!task || !task->process || task->process->memory != memory) return 0;
     if (task->locks_held & KERNEL_HELD_MEMORY) return 0;
@@ -153,6 +153,7 @@ int kernel_lock_files_shared(const KernelTask *task) {
 }
 
 void kernel_locks_after_fork(KernelTask *task) {
+    mm_external_held = 0;
     KernelLocks *locks = locks_of(task);
     if (task->block_depth) lock_bug("fork while blocked", task->locks_held, 0);
     kernel_locks_init(locks);

@@ -102,7 +102,10 @@ static KernelRwLock *engine_mm(void) {
 
 static void lock_engine(void) {
     KernelRwLock *mm = engine_mm();
-    if (mm) kernel_rwlock_read_lock(mm);
+    if (mm) {
+        kernel_rwlock_read_lock(mm);
+        kernel_mm_external_held(1);
+    }
     AcquireSRWLockExclusive(&arm.lock);
     held_mm = mm;
 }
@@ -111,7 +114,10 @@ static void unlock_engine(void) {
     KernelRwLock *mm = held_mm;
     held_mm = NULL;
     ReleaseSRWLockExclusive(&arm.lock);
-    if (mm) kernel_rwlock_read_unlock(mm);
+    if (mm) {
+        kernel_mm_external_held(-1);
+        kernel_rwlock_read_unlock(mm);
+    }
 }
 
 static int trylock_engine(void) {
@@ -121,6 +127,7 @@ static int trylock_engine(void) {
         if (mm) kernel_rwlock_read_unlock(mm);
         return 0;
     }
+    if (mm) kernel_mm_external_held(1);
     held_mm = mm;
     return 1;
 }

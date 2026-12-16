@@ -2323,10 +2323,10 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
         return -darwin_linux_errno(error);
     }
     GuestMemory old = *current()->memory;
-    current()->memory->region_refs = NULL;
-    current()->memory->region_root = NULL;
     current()->memory->regions = updated;
     current()->memory->region_count = used;
+    current()->memory->region_refs = NULL;
+    current()->memory->region_root = NULL;
     if (was_indexed && !split_main_stack) {
         current()->memory->regions_indexed = 1;
     } else {

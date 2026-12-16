@@ -16488,7 +16488,6 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
                                         const DarwinHost *darwin,
                                         int64_t number, const uint64_t args[8], uint64_t *tls,
                                         uint64_t *second_result, DarwinThreadStart *continuation) {
-    kernel_mm_read_guard_enable(1);
     const GuestMemory *memory = task->process->memory;
     DarwinAbiState *state = &task->process->darwin;
     GuestSyscall call = {0};
@@ -16502,20 +16501,15 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         switch (number) {
         case 23: case 80: case 126: case 127: case 181: case 182: case 183: case 243:
             result.value = -LINUX_EPERM;
-            kernel_mm_read_guard_enable(-1);
             return result;
         case 2: case 59: case 244:
             result.value = -LINUX_ENOTSUP;
-            kernel_mm_read_guard_enable(-1);
             return result;
         }
     }
     if (number >= 301 && number <= 305) { // psynch mutex and condition variable
         result.value = darwin_psynch_validate(task, darwin, number, args);
-        if (result.value) {
-            kernel_mm_read_guard_enable(-1);
-            return result;
-        }
+        if (result.value) return result;
     }
     int locked = darwin_syscall_needs_abi_lock(number);
     int psynch_locked = darwin_syscall_needs_psynch_lock(number);
@@ -17825,7 +17819,6 @@ GuestSyscallResult kernel_darwin_syscall(KernelTask *task,
         task->darwin.abi_lock_held = 0;
         kernel_mutex_unlock(&state->abi_lock);
     }
-    kernel_mm_read_guard_enable(-1);
     return result;
 }
 

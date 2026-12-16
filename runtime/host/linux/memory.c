@@ -2,6 +2,7 @@
 #include "broker.h"
 #include "host/posix/errno_map.h"
 #include "core/mm/mm.h"
+#include "core/event/kernel_lock.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -26,9 +27,19 @@ void linux_memory_init(LinuxAddressSpace *space, size_t page_size, uint64_t low,
                                  .shared_low = shared_low, .lock = lock};
 }
 
-void linux_memory_read_lock(LinuxAddressSpace *space) { kernel_rwlock_read_lock(space->lock); }
-void linux_memory_read_unlock(LinuxAddressSpace *space) { kernel_rwlock_read_unlock(space->lock); }
-int linux_memory_try_read_lock(LinuxAddressSpace *space) { return kernel_rwlock_try_read_lock(space->lock); }
+void linux_memory_read_lock(LinuxAddressSpace *space) {
+    kernel_rwlock_read_lock(space->lock);
+    kernel_mm_external_held(1);
+}
+void linux_memory_read_unlock(LinuxAddressSpace *space) {
+    kernel_mm_external_held(-1);
+    kernel_rwlock_read_unlock(space->lock);
+}
+int linux_memory_try_read_lock(LinuxAddressSpace *space) {
+    if (!kernel_rwlock_try_read_lock(space->lock)) return 0;
+    kernel_mm_external_held(1);
+    return 1;
+}
 // The caller holds `lock` already: the dispatcher takes KernelLocks.mm for writing for the calls
 // that change the address space (KSYS_LOCK_MM_WRITE and KSYS_LOCK_ALL), and for reading, or
 // `files`, which stands in for it, for those that only read it (core/event/kernel_lock.h, fine

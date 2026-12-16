@@ -270,7 +270,10 @@ static _Thread_local int in_engine_lock;
 
 static void lock_engine(void) {
     KernelRwLock *mm = engine_mm();
-    if (mm) kernel_rwlock_read_lock(mm);
+    if (mm) {
+        kernel_rwlock_read_lock(mm);
+        kernel_mm_external_held(1);
+    }
     pthread_mutex_lock(&engine.lock);
     in_engine_lock = 1;
     held_mm = mm;
@@ -281,7 +284,10 @@ static void unlock_engine(void) {
     held_mm = NULL;
     in_engine_lock = 0;
     pthread_mutex_unlock(&engine.lock);
-    if (mm) kernel_rwlock_read_unlock(mm);
+    if (mm) {
+        kernel_mm_external_held(-1);
+        kernel_rwlock_read_unlock(mm);
+    }
 }
 
 static int trylock_engine(void) {
@@ -291,6 +297,7 @@ static int trylock_engine(void) {
         if (mm) kernel_rwlock_read_unlock(mm);
         return 0;
     }
+    if (mm) kernel_mm_external_held(1);
     in_engine_lock = 1;
     held_mm = mm;
     return 1;
