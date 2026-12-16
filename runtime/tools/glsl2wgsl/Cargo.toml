@@ -1,0 +1,23 @@
+[package]
+name = "vmia-glsl2wgsl"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "glsl2wgsl-cli"
+path = "src/main.rs"
+
+[dependencies]
+naga = { version = "24", features = ["glsl-in", "spv-in", "wgsl-out"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

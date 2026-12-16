@@ -67,6 +67,7 @@
 #include "core/mm/mm.h"
 #include "core/net/dns.h"
 #include "core/net/egress.h"
+#include "core/net/inet_local.h"
 #include "core/net/socket.h"
 #include "core/sched/sched.h"
 #include "core/task/clock.h"
@@ -154,6 +155,18 @@ enum {
 
 typedef struct WasmProcess WasmProcess;
 
+typedef struct {
+    int32_t signal;
+    uint32_t handler;
+    uint32_t flags;
+    int32_t si_errno;
+    int32_t si_code;
+    uint32_t si_pid;
+    uint32_t si_uid;
+    uint32_t _pad;
+    uint64_t saved_mask;
+} NativeWasmSignal;
+
 // A guest thread. `sched` is first: the scheduler's record is the thread's.
 typedef struct WasmThread {
     KernelSchedThread sched;
@@ -175,6 +188,10 @@ typedef struct WasmThread {
     uint64_t aot_ctx_gen;
     uint32_t aot_jumps_gen;
     int aot_ctx_valid;
+    NativeWasmSignal native_wasm_sigs[32];
+    uint8_t native_wasm_sig_top;
+    int native_wasm_restart;
+    int64_t native_wasm_ret;
     struct WasmThread *next_gone;
 } WasmThread;
 
@@ -189,18 +206,6 @@ typedef struct {
     AotIntrinsic entries[32];
     uint8_t first[256], next[32]; // one-based chains by page offset, zero ends a chain
 } MuslEntries;
-
-typedef struct {
-    int32_t signal;
-    uint32_t handler;
-    uint32_t flags;
-    int32_t si_errno;
-    int32_t si_code;
-    uint32_t si_pid;
-    uint32_t si_uid;
-    uint32_t _pad;
-    uint64_t saved_mask;
-} NativeWasmSignal;
 
 struct WasmProcess {
     KernelProcess process;
@@ -2908,8 +2913,8 @@ static int live_aot_run(WasmThread *t, uint32_t fn, int fuel, int *ran, int faul
 }
 
 WASM_IMPORT("native_wasm_load") uint32_t native_wasm_load_import(uint32_t proc, const void *bytes, uint32_t size);
-WASM_IMPORT("native_wasm_run") int32_t native_wasm_run_import(uint32_t proc);
-WASM_IMPORT("native_wasm_resume") void native_wasm_resume_import(uint32_t proc, int64_t ret_value);
+WASM_IMPORT("native_wasm_run") int32_t native_wasm_run_import(uint32_t proc, uint32_t tid);
+WASM_IMPORT("native_wasm_resume") void native_wasm_resume_import(uint32_t proc, uint32_t tid, int64_t ret_value);
 WASM_IMPORT("native_wasm_drop") void native_wasm_drop_import(uint32_t proc);
 
 static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
@@ -2930,18 +2935,20 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
             GuestSyscallResult r = linux_aarch64_syscall(&t->task, &t->call);
             if (r.value == KERNEL_PARK && !r.exited) {
                 t->task.regs = NULL;
+                kernel_lock_release(&t->task);
                 kernel_current = NULL;
                 return KERNEL_SLICE_PARKED;
             }
             t->parked = 0;
-            self->native_wasm_restart = 0;
-            self->native_wasm_ret = r.value;
+            t->native_wasm_restart = 0;
+            t->native_wasm_ret = r.value;
             if (!r.exited) (void)kernel_syscall_exit(&t->task, t->call.number, r.value);
             t->task.regs = NULL;
             kernel_lock_release(&t->task);
             if (r.exited || t->task.exiting || worker.finished) {
                 int code = r.exited ? ((int)r.value & 0xff) : (worker.finished ? (worker.status & 0xff) : 128);
-                if (!worker.finished && kernel_inprocess_ends_alone(&worker.inprocess, &self->process)) {
+                if (!worker.finished && self->live_threads == 1 &&
+                    kernel_inprocess_ends_alone(&worker.inprocess, &self->process)) {
                     kernel_lock_acquire(&t->task, KSYS_LOCK_SIGNAL);
                     kernel_process_end_request(&self->process, (code & 0xff) << 8);
                     kernel_process_end_apply(&self->process);
@@ -2951,20 +2958,22 @@ static KernelSliceEnd run_slice(void *context, KernelSchedThread *thread) {
                 kernel_current = NULL;
                 return slice;
             }
-            int64_t resume_val = self->native_wasm_restart ? -512LL /* ERESTARTSYS */ : self->native_wasm_ret;
-            self->native_wasm_restart = 0;
-            native_wasm_resume_import((uint32_t)(uintptr_t)self, resume_val);
+            int64_t resume_val = t->native_wasm_restart ? -512LL /* ERESTARTSYS */ : t->native_wasm_ret;
+            t->native_wasm_restart = 0;
+            native_wasm_resume_import((uint32_t)(uintptr_t)self, (uint32_t)t->task.tid, resume_val);
         }
-        int32_t code = native_wasm_run_import((uint32_t)(uintptr_t)self);
+        int32_t code = native_wasm_run_import((uint32_t)(uintptr_t)self, (uint32_t)t->task.tid);
         if (code == -1) {
             kernel_current = NULL;
             return KERNEL_SLICE_PARKED;
         }
+        t->parked = 0;
         if (code == -2) {
             kernel_current = NULL;
             return KERNEL_SLICE_YIELD;
         }
-        if (kernel_inprocess_ends_alone(&worker.inprocess, &self->process)) {
+        kernel_lock_release(&t->task);
+        if (self->live_threads == 1 && kernel_inprocess_ends_alone(&worker.inprocess, &self->process)) {
             kernel_lock_acquire(&t->task, KSYS_LOCK_SIGNAL);
             kernel_process_end_request(&self->process, (code & 0xff) << 8);
             kernel_process_end_apply(&self->process);
@@ -3249,10 +3258,6 @@ static int64_t parent_process_id(void) {
 
 // ---- Native WASM guest execution (source-compiled wasm32-freestanding -> VMIA core/) --------------
 
-WASM_IMPORT("native_wasm_load") uint32_t native_wasm_load_import(uint32_t proc, const void *bytes, uint32_t size);
-WASM_IMPORT("native_wasm_run") int32_t native_wasm_run_import(uint32_t proc);
-WASM_IMPORT("native_wasm_drop") void native_wasm_drop_import(uint32_t proc);
-
 static int is_native_wasm_bytes(const KernelFileBytes *b) {
     return b && b->size >= 4 && b->data[0] == 0x00 && b->data[1] == 'a' && b->data[2] == 's' && b->data[3] == 'm';
 }
@@ -3306,11 +3311,11 @@ static uint64_t native_wasm_zero_u64(const GuestContext *regs) { (void)regs; ret
 static void native_wasm_noop_sp(GuestContext *regs, uint64_t sp) { (void)regs; (void)sp; }
 static int64_t native_wasm_syscall_value(const GuestContext *regs) {
     (void)regs;
-    return (kernel_current && kernel_current->process) ? process_of(kernel_current->process)->native_wasm_ret : 0;
+    return kernel_current ? thread_of(kernel_current)->native_wasm_ret : 0;
 }
 static void native_wasm_syscall_return(GuestContext *regs, int64_t value) {
     (void)regs;
-    if (kernel_current && kernel_current->process) process_of(kernel_current->process)->native_wasm_ret = value;
+    if (kernel_current) thread_of(kernel_current)->native_wasm_ret = value;
 }
 static int native_wasm_signal_frame_pop(const GuestMemory *memory, const GuestSignalLayout *layout, GuestContext *regs,
                                         uint64_t *mask, LinuxStackT *altstack) {
@@ -3321,8 +3326,8 @@ static int native_wasm_signal_frame_pop(const GuestMemory *memory, const GuestSi
 static void native_wasm_syscall_restart(GuestContext *regs, uint64_t number) {
     (void)regs;
     (void)number;
-    if (kernel_current && kernel_current->process) {
-        process_of(kernel_current->process)->native_wasm_restart = 1;
+    if (kernel_current) {
+        thread_of(kernel_current)->native_wasm_restart = 1;
     }
 }
 
@@ -3330,10 +3335,10 @@ static int native_wasm_signal_frame_push(const GuestMemory *memory, GuestContext
                                          const KernelSignalDelivery *delivery) {
     (void)memory;
     (void)regs;
-    if (!kernel_current || !kernel_current->process) return -LINUX_EFAULT;
-    WasmProcess *self = process_of(kernel_current->process);
-    if (self->native_wasm_sig_top >= 32) return -LINUX_EFAULT;
-    self->native_wasm_sigs[self->native_wasm_sig_top++] = (NativeWasmSignal){
+    if (!kernel_current) return -LINUX_EFAULT;
+    WasmThread *t = thread_of(kernel_current);
+    if (t->native_wasm_sig_top >= 32) return -LINUX_EFAULT;
+    t->native_wasm_sigs[t->native_wasm_sig_top++] = (NativeWasmSignal){
         .signal = delivery->signal,
         .handler = (uint32_t)delivery->action.handler,
         .flags = (uint32_t)delivery->action.flags,
@@ -3411,10 +3416,64 @@ WASM_EXPORT("vmia_native_wasm_pop_signal")
 int32_t vmia_native_wasm_pop_signal(uint32_t proc, NativeWasmSignal *out) {
     WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
     if (!self || !self->native_wasm || !out) return 0;
-    if (self->native_wasm_sig_top == 0) return 0;
+    WasmThread *t = (kernel_current && kernel_current->process == &self->process)
+                        ? thread_of(kernel_current) : &self->main_thread;
+    if (t->native_wasm_sig_top == 0) return 0;
     /* LIFO pop matches Linux signal-frame nesting so saved_mask restores in exact reverse order. */
-    *out = self->native_wasm_sigs[--self->native_wasm_sig_top];
+    *out = t->native_wasm_sigs[--t->native_wasm_sig_top];
     return 1;
+}
+
+WASM_EXPORT("vmia_native_wasm_spawn_thread")
+int32_t vmia_native_wasm_spawn_thread(uint32_t proc, uint32_t clear_child_tid) {
+    WasmProcess *self = (WasmProcess *)(uintptr_t)proc;
+    if (!self || !self->native_wasm) return -LINUX_ENOSYS;
+    WasmThread *parent = (kernel_current && kernel_current->process == &self->process)
+                             ? thread_of(kernel_current) : &self->main_thread;
+    KernelTask *task = &parent->task;
+    KernelProcessTable *table = kernel_process_table(&self->process);
+    kernel_lock_acquire(task, KSYS_LOCK_ALL);
+    int32_t id = kernel_ptable_add_thread(table, self->process.pid, 0);
+    if (id < 0) {
+        kernel_lock_release(task);
+        return id;
+    }
+    int error = kernel_ptable_set_cred(table, id, kernel_task_cred(task));
+    if (error) {
+        kernel_ptable_remove_thread(table, id);
+        kernel_lock_release(task);
+        return error;
+    }
+    WasmThread *child = aligned_alloc(64, (sizeof(WasmThread) + 63) & ~(size_t)63);
+    if (!child) {
+        kernel_ptable_remove_thread(table, id);
+        kernel_lock_release(task);
+        return -LINUX_ENOMEM;
+    }
+    memset(child, 0, sizeof(*child));
+    child->process = self;
+    ir_interp_init(&child->interp);
+    kernel_task_clone(&child->task, task, 1);
+    int files_error = kernel_task_clone_files(&child->task, task, KERNEL_CLONE_FILES);
+    if (files_error) {
+        kernel_task_release(&child->task);
+        ir_interp_destroy(&child->interp);
+        free(child);
+        kernel_ptable_remove_thread(table, id);
+        kernel_lock_release(task);
+        return files_error;
+    }
+    child->task.tid = id;
+    child->clear_child_tid = clear_child_tid;
+#ifdef __wasm_atomics__
+    child->sched.pin_worker0 = 1;
+#endif
+    ++self->live_threads;
+    kernel_task_link(&child->task);
+    kernel_ptable_set_host(table, id, 0, HOST_PROCESS);
+    kernel_sched_add(&worker.sched, &child->sched, &child->task);
+    kernel_lock_release(task);
+    return id;
 }
 
 WASM_EXPORT("vmia_native_wasm_sigreturn")
@@ -3466,17 +3525,19 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
     KernelTask *task = &t->task;
     uint32_t exec_gen = self->native_wasm_exec_gen;
     self->native_wasm_fork_child = NULL;
-    self->native_wasm_restart = 0;
+    t->native_wasm_restart = 0;
     task->regs = &t->regs;
     t->call = (GuestSyscall){.number = nr, .args = {a0, a1, a2, a3, a4, a5}, .regs = &t->regs};
     GuestSyscallResult result = linux_aarch64_syscall(task, &t->call);
     if (result.value == KERNEL_PARK && !result.exited) {
         task->regs = NULL;
+        kernel_lock_release(task);
         t->parked = 1;
         if (self->native_wasm_exec_gen == exec_gen && action_out) *action_out = 2; // parked
         return 0;
     }
-    self->native_wasm_ret = result.value;
+    t->parked = 0;
+    t->native_wasm_ret = result.value;
     if (!result.exited && self->native_wasm) (void)kernel_syscall_exit(task, nr, result.value);
     task->regs = NULL;
     kernel_lock_release(task);
@@ -3484,8 +3545,8 @@ int64_t vmia_native_wasm_syscall(uint32_t proc, uint64_t nr, uint64_t a0, uint64
         /* exec_replace dropped the old JS entry and freed action_out / child_out. */
         return 0;
     }
-    int64_t out_val = self->native_wasm_restart ? -512LL /* ERESTARTSYS */ : self->native_wasm_ret;
-    self->native_wasm_restart = 0;
+    int64_t out_val = t->native_wasm_restart ? -512LL /* ERESTARTSYS */ : t->native_wasm_ret;
+    t->native_wasm_restart = 0;
     WasmProcess *fork_child = self->native_wasm_fork_child;
     self->native_wasm_fork_child = NULL;
     if (result.exited || task->exiting || worker.finished) {
@@ -3577,8 +3638,9 @@ static int install_program(WasmProcess *self, WasmThread *t) {
     if (is_native_wasm_bytes(&self->program.exec.contents)) {
         self->native_wasm = 1;
         self->native_wasm_mem_bytes = 0;
-        self->native_wasm_sig_top = 0;
-        self->native_wasm_restart = 0;
+        t->native_wasm_sig_top = 0;
+        t->native_wasm_restart = 0;
+        t->native_wasm_ret = 0;
         self->native_wasm_fork_child = NULL;
 #ifdef __wasm_atomics__
         t->sched.pin_worker0 = 1;
@@ -3639,9 +3701,9 @@ static int exec_replace(void *context, KernelTask *task, KernelProgram *program)
         native_wasm_drop_import((uint32_t)(uintptr_t)self);
         self->native_wasm = 0;
         self->native_wasm_mem_bytes = 0;
-        self->native_wasm_sig_top = 0;
-        self->native_wasm_restart = 0;
-        self->native_wasm_ret = 0;
+        t->native_wasm_sig_top = 0;
+        t->native_wasm_restart = 0;
+        t->native_wasm_ret = 0;
         self->native_wasm_fork_child = NULL;
 #ifdef __wasm_atomics__
         t->sched.pin_worker0 = 0;
@@ -3751,8 +3813,9 @@ static int process_new(void *context, KernelTask *creator, KernelInprocessChild 
         if (parent->native_wasm) {
             child->native_wasm = 1;
             child->native_wasm_mem_bytes = parent->native_wasm_mem_bytes;
-            child->native_wasm_sig_top = 0;
-            child->native_wasm_restart = 0;
+            child->main_thread.native_wasm_sig_top = 0;
+            child->main_thread.native_wasm_restart = 0;
+            child->main_thread.native_wasm_ret = 0;
             parent->native_wasm_fork_child = child;
 #ifdef __wasm_atomics__
             child->main_thread.sched.pin_worker0 = 1;
@@ -4023,6 +4086,56 @@ WASM_EXPORT("vmia_tmp_write") int vmia_tmp_write(const char *name, const void *d
     }
     kernel_opened_release(&opened);
     return err;
+}
+
+// Reads up to `cap` bytes from the guest's /tmp/<name> at `offset`.
+WASM_EXPORT("vmia_tmp_read") int64_t vmia_tmp_read(const char *name, void *out, size_t cap, int64_t offset) {
+    if (!name || !name[0] || strchr(name, '/') || (!out && cap) || offset < 0) return -LINUX_EINVAL;
+    KernelOpened opened;
+    int err = kernel_tmpfs_ops.open(&worker.mounts.vfs.tmp, (KernelFsNode){0}, name, KOPEN_RDONLY, 0, NULL, &opened);
+    if (err) return err;
+    int64_t n = opened.resource.ops->pread(opened.resource.metadata, out, cap, offset);
+    kernel_opened_release(&opened);
+    return n;
+}
+
+// Host/JS-to-guest loopback TCP bridge (reaches 127.0.0.1:<port> listeners inside the instance, e.g. MCP HTTP).
+WASM_EXPORT("vmia_loopback_connect") int64_t vmia_loopback_connect(uint32_t port) {
+    if (!port || port > 65535u || !worker.instance.instance.loopback) return -LINUX_EINVAL;
+    KernelNetSockaddr dst = {.address = kernel_net_ipv4((const uint8_t[4]){127, 0, 0, 1}), .port = (uint16_t)port};
+    KernelLoopbackName target = {0}, query = {.protocol = KERNEL_LOOPBACK_TCP, .guest = dst};
+    int64_t err = worker.instance.instance.loopback(&worker.instance.instance, KERNEL_LOOPBACK_CONNECT, &query, &target);
+    if (err < 0 || !target.endpoint) return err < 0 ? err : -LINUX_ECONNREFUSED;
+    uint32_t ref = 0;
+    int open_err = kernel_inet_local_open(&worker.instance.unix_sockets, NULL, &ref);
+    if (open_err < 0) return open_err;
+    KernelNetSockaddr local = {.address = dst.address, .port = 0};
+    int conn_err = kernel_inet_local_connect(&worker.instance.unix_sockets, ref, target.endpoint, &local, &dst, 1);
+    if (conn_err < 0 && conn_err != -LINUX_EINPROGRESS) {
+        kernel_inet_local_close(&worker.instance.unix_sockets, ref);
+        return conn_err;
+    }
+    return (int64_t)ref;
+}
+
+WASM_EXPORT("vmia_loopback_send") int64_t vmia_loopback_send(uint32_t ref, const void *data, size_t size) {
+    if (!ref) return -LINUX_EBADF;
+    if (!size) return 0;
+    KernelTransportIovec iov = {.base = (void *)data, .length = size};
+    uint32_t wait = 0;
+    return kernel_inet_local_send(&worker.instance.unix_sockets, ref, &iov, 1, size, KERNEL_INET_MSG_DONTWAIT, &wait);
+}
+
+WASM_EXPORT("vmia_loopback_recv") int64_t vmia_loopback_recv(uint32_t ref, void *out, size_t cap) {
+    if (!ref) return -LINUX_EBADF;
+    if (!cap) return 0;
+    KernelTransportIovec iov = {.base = out, .length = cap};
+    KernelInetReading rd = {0};
+    return kernel_inet_local_receive(&worker.instance.unix_sockets, ref, &iov, 1, cap, KERNEL_INET_MSG_DONTWAIT, &rd);
+}
+
+WASM_EXPORT("vmia_loopback_close") void vmia_loopback_close(uint32_t ref) {
+    if (ref) kernel_inet_local_close(&worker.instance.unix_sockets, ref);
 }
 
 // With a terminal (-t): its window's new size, which its foreground group hears of (SIGWINCH).

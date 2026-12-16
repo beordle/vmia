@@ -24,12 +24,15 @@ struct termios {
     speed_t __c_ospeed;
 };
 
+#ifndef _VMIA_STRUCT_WINSIZE
+#define _VMIA_STRUCT_WINSIZE
 struct winsize {
     unsigned short ws_row;
     unsigned short ws_col;
     unsigned short ws_xpixel;
     unsigned short ws_ypixel;
 };
+#endif
 
 /* c_cc indices (Linux asm-generic) */
 #define VINTR    0

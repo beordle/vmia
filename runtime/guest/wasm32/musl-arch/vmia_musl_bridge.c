@@ -1285,7 +1285,23 @@ int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...) {
             (int64_t)(uintptr_t)ptid,
             (int64_t)(uintptr_t)ctid
         );
-        return (int)r;
+        if (r != -ENOSYS) return (int)r;
+        /* Single-threaded vmia.wasm M:1 cooperative thread fallback via SYS_clone(CLONE_THREAD) */
+        long mbuf = __vmia_musl_syscall(VNR_MMAP, 0, 65536, 3 /* PROT_READ|PROT_WRITE */,
+                                        0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+        if (mbuf < 0 && mbuf > -4096) return (int)mbuf;
+        uint32_t *hdr = (uint32_t *)(uintptr_t)mbuf;
+        hdr[0] = 0; hdr[1] = 0; hdr[2] = 0; hdr[3] = 0; hdr[4] = 0;
+        hdr[5] = (flags & 0x00200000 /* CLONE_CHILD_CLEARTID */) ? (uint32_t)(uintptr_t)ctid : 0;
+        uintptr_t stack_top = ((uintptr_t)stack) & ~(uintptr_t)15;
+        long tid = __vmia_musl_syscall(220 /* NR_CLONE */, (long)flags, (long)stack_top,
+                                       (long)(uintptr_t)func, (long)(uintptr_t)arg,
+                                       mbuf, (long)(uintptr_t)tls);
+        if (tid > 0) {
+            if ((flags & 0x00100000 /* CLONE_PARENT_SETTID */) && ptid) *ptid = (int)tid;
+            if ((flags & 0x01000000 /* CLONE_CHILD_SETTID */) && ctid) *ctid = (int)tid;
+        }
+        return (int)tid;
     }
     (void)stack;
     if ((flags & 0x00000100 /* CLONE_VM */) && !(flags & 0x00004000 /* CLONE_VFORK */)) {

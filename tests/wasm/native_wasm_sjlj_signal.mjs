@@ -1014,9 +1014,11 @@ int main(int argc, char **argv) {
         snprintf(fbuf, sizeof(fbuf), "%" PRIdPTR, v);
         if (strcmp(fbuf, "123456") != 0) return 4;
         pthread_t th;
-        int rc = pthread_create(&th, NULL, dummy_thr, NULL);
-        if (rc != ENOSYS && rc != EAGAIN) return 5;
-        printf("CTORS_HDR_OK:%d,%d,%s,%d\\n", g_ctor_ran, __BITS_PER_LONG, fbuf, rc != 0 ? 1 : 0);
+        int rc = pthread_create(&th, NULL, dummy_thr, (void *)(uintptr_t)0x55);
+        if (rc != 0) return 5;
+        void *rv = NULL;
+        if (pthread_join(th, &rv) != 0 || (uintptr_t)rv != 0x55) return 6;
+        printf("CTORS_HDR_OK:%d,%d,%s,1\\n", g_ctor_ran, __BITS_PER_LONG, fbuf);
         return 0;
     }
 
@@ -1853,7 +1855,7 @@ await runCheck('fork_shm_no_clobber', '/bin/test_rt7', ['fork_shm_no_clobber'], 
   // Data 0: active mem 0, offset = global.get 0, bytes "OK" -> tests sec 11 global.get shift!
   const dataSec = sec(11, [1, 0, 0x23, 0, 0x0b, 2, 0x4f, 0x4b]);
   const modBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...typeSec, ...impSec, ...funcSec, ...tblSec, ...memSec, ...globSec, ...expSec, ...elemSec, ...codeSec, ...dataSec]);
-  const res = instrumentNativeWasm(modBytes);
+  const res = instrumentNativeWasm(modBytes, {extended: true});
   const mod = new WebAssembly.Module(res.bytes);
   const ag = new WebAssembly.Global({ value: 'i32', mutable: true }, 0);
   const inst = new WebAssembly.Instance(mod, { vmia: { syscall: () => 0n, __async_base: ag } });

@@ -95,9 +95,9 @@ int64_t sysinfo_guest(const GuestMemory *memory, uint64_t address) {
     uint64_t resident;
     unsigned count = kernel_ptable_usage(table, &resident);
     info.procs = count > UINT16_MAX ? UINT16_MAX : (uint16_t)count;
-    info.totalram = (uint64_t)KERNEL_RAM_KB * 1024;
-    info.freeram = kernel_free_kb(resident) * 1024;
-    info.mem_unit = 1;
+    info.totalram = (uint64_t)KERNEL_RAM_KB / 4;
+    info.freeram = kernel_free_kb(resident) / 4;
+    info.mem_unit = 4096;
     if (guest_memory_prefix(memory, (GuestAddress){address}, sizeof(info), GUEST_WRITE) != sizeof(info))
         return -LINUX_EFAULT;
     guest_memory_write(memory, address, &info, sizeof(info));

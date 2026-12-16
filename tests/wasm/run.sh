@@ -28,6 +28,7 @@ if [ -z "$node" ] || ! "$node" --version >/dev/null 2>&1; then
 fi
 python3 "$repo/tests/wasm/image_tool.py" "$out/vmia.wasm" "${ZIG:-zig}" "$node"
 "$node" "$repo/tests/wasm/native_wasm_guest.mjs" "$out/vmia.wasm" "${ZIG:-zig}" "$out/native-wasm-guest"
+"$node" "$repo/tests/wasm/native_wasm_threads_eh_simd.mjs" "$out/vmia.wasm" "${ZIG:-zig}" "$out/native-wasm-threads-eh-simd"
 python3 "$runtime/tools/build_guest_musl_sdk.py" "$out/musl-sdk"
 "$node" "$repo/tests/wasm/native_wasm_dylink_advanced.mjs" "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-adv"
 "$node" "$repo/tests/wasm/native_wasm_sjlj_signal.mjs" "$out/vmia.wasm" "$out/musl-sdk" "$out/native-wasm-sjlj"
