@@ -44,6 +44,19 @@ typedef enum VkWireOpcode {
 } VkWireOpcode;
 
 typedef struct {
+    uint32_t binding;
+    uint32_t stride;
+    uint32_t input_rate; // 0=vertex, 1=instance
+} VkWireVertexBinding;
+
+typedef struct {
+    uint32_t location;
+    uint32_t binding;
+    uint32_t format; // VkFormat
+    uint32_t offset;
+} VkWireVertexAttrib;
+
+typedef struct {
     uint32_t pipe_id;
     uint32_t vs_shader_id;
     uint32_t fs_shader_id;
@@ -52,6 +65,10 @@ typedef struct {
     uint32_t topology;
     uint32_t cull_mode;
     uint32_t flags; // bit0=blend, bit1=depth_test, bit2=depth_write
+    uint32_t num_vbindings;
+    uint32_t num_vattribs;
+    VkWireVertexBinding vbindings[8];
+    VkWireVertexAttrib vattribs[16];
 } VkWireGraphicsPipelineDesc;
 
 typedef struct {

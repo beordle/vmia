@@ -232,10 +232,12 @@ typedef struct VmiaQueue {
     struct VmiaDevice *dev;
 } VmiaQueue;
 
+typedef struct VmiaMemory VmiaMemory;
 typedef struct VmiaDevice {
     uintptr_t loader_magic;
     VmiaInstance *inst;
     VmiaQueue queue;
+    VmiaMemory *mem_list;
 } VmiaDevice;
 
 typedef struct {
@@ -246,12 +248,14 @@ typedef struct {
     uint64_t bound_offset;
 } VmiaBuffer;
 
-typedef struct VmiaMemory {
+struct VmiaMemory {
     uint64_t size;
     unsigned char *host_shadow;
     VmiaBuffer *bound_buf;
     uint64_t bound_offset;
-} VmiaMemory;
+    int is_mapped;
+    struct VmiaMemory *next;
+};
 
 typedef struct {
     uint32_t id;
@@ -526,6 +530,7 @@ static void vkDestroyBuffer_impl(VmiaDevice *dev, VkHandle64 bh, const void *all
     (void)alloc;
     VmiaBuffer *b = h64_to_ptr(bh);
     if (!b) return;
+    if (b->bound_mem && b->bound_mem->bound_buf == b) b->bound_mem->bound_buf = NULL;
     unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_DESTROY_BUFFER, 4);
     if (p) { vk_memcpy(p, &b->id, 4); transport_submit(&dev->inst->transport, 0); }
     vk_free(b);
@@ -553,7 +558,7 @@ static void vkGetBufferMemoryRequirements2_impl(VmiaDevice *dev, const void *inf
 }
 
 static VkResult vkAllocateMemory_impl(VmiaDevice *dev, const void *ai, const void *alloc, VkHandle64 *out) {
-    (void)dev; (void)alloc;
+    (void)alloc;
     uint64_t size = 0;
     size_t off_sz = sizeof(void *) == 4 ? 8 : 16;
     vk_memcpy(&size, (const unsigned char *)ai + off_sz, 8);
@@ -564,14 +569,26 @@ static VkResult vkAllocateMemory_impl(VmiaDevice *dev, const void *ai, const voi
     size_t alloc_sz = (size && size <= (64ull << 20)) ? (size_t)size : 4096u;
     m->host_shadow = vk_alloc(alloc_sz);
     if (!m->host_shadow) { vk_free(m); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    if (dev) {
+        m->next = dev->mem_list;
+        dev->mem_list = m;
+    }
     *out = ptr_to_h64(m);
     return VK_SUCCESS;
 }
 
 static void vkFreeMemory_impl(VmiaDevice *dev, VkHandle64 mh, const void *alloc) {
-    (void)dev; (void)alloc;
+    (void)alloc;
     VmiaMemory *m = h64_to_ptr(mh);
     if (!m) return;
+    if (dev) {
+        VmiaMemory **pp = &dev->mem_list;
+        while (*pp) {
+            if (*pp == m) { *pp = m->next; break; }
+            pp = &(*pp)->next;
+        }
+    }
+    if (m->bound_buf && m->bound_buf->bound_mem == m) m->bound_buf->bound_mem = NULL;
     vk_free(m->host_shadow);
     vk_free(m);
 }
@@ -624,13 +641,16 @@ static VkResult vkMapMemory_impl(VmiaDevice *dev, VkHandle64 mh, VkDeviceSize of
             }
         }
     }
+    m->is_mapped = 1;
     *out = m->host_shadow + off;
     return VK_SUCCESS;
 }
 
 static void vkUnmapMemory_impl(VmiaDevice *dev, VkHandle64 mh) {
     VmiaMemory *m = h64_to_ptr(mh);
-    if (!m || !m->bound_buf || dev->inst->transport.lost) return;
+    if (!m) return;
+    m->is_mapped = 0;
+    if (!m->bound_buf || dev->inst->transport.lost) return;
     uint32_t len = (uint32_t)m->bound_buf->size;
     uint64_t off = 0;
     unsigned char *p = transport_begin(&dev->inst->transport, VK_OP_WRITE_BUFFER, 16u + len);
@@ -904,6 +924,24 @@ static VkResult vkQueueSubmit_impl(VmiaQueue *q, uint32_t count, const void *sub
     VmiaFence *fence = h64_to_ptr(fence_h);
     VkTransport *t = &q->dev->inst->transport;
     if (t->lost) return VK_ERROR_DEVICE_LOST;
+    // Flush persistently mapped HOST_COHERENT vertex/index/uniform buffers before submitting draws
+    for (VmiaMemory *m = q->dev->mem_list; m; m = m->next) {
+        if (!m->is_mapped || !m->bound_buf || !m->host_shadow) continue;
+        uint64_t total = m->bound_buf->size;
+        if (total > m->size) total = m->size;
+        if (total > (16ull << 20)) total = (16ull << 20);
+        uint64_t off = 0;
+        while (off < total) {
+            uint32_t chunk = (uint32_t)((total - off > 65536u) ? 65536u : (total - off));
+            unsigned char *p = transport_begin(t, VK_OP_WRITE_BUFFER, 16u + chunk);
+            if (!p) return VK_ERROR_DEVICE_LOST;
+            vk_memcpy(p + 0, &m->bound_buf->id, 4);
+            vk_memcpy(p + 4, &chunk, 4);
+            vk_memcpy(p + 8, &off, 8);
+            vk_memcpy(p + 16, m->host_shadow + off, chunk);
+            off += chunk;
+        }
+    }
     // VkSubmitInfo: 64-bit stride=72 (cbCnt=40, pCbs=48); 32-bit stride=36 (cbCnt=20, pCbs=24)
     size_t stride = sizeof(void *) == 4 ? 36u : 72u;
     size_t off_cnt = sizeof(void *) == 4 ? 20u : 40u;
@@ -1345,6 +1383,49 @@ static VkResult vkCreateGraphicsPipelines_impl(VmiaDevice *d, VkHandle64 cache, 
                     }
                 }
             }
+            // Parse pVertexInputState (32-bit offset 20, 64-bit offset 32)
+            size_t off_vi = sizeof(void *) == 4 ? 20 : 32;
+            const unsigned char *vi = NULL;
+            vk_memcpy(&vi, ci + off_vi, sizeof(vi));
+            if (vi) {
+                uint32_t bcnt = 0, acnt = 0;
+                const unsigned char *bdescs = NULL, *adescs = NULL;
+                size_t off_bc = sizeof(void *) == 4 ? 12 : 20;
+                size_t off_bd = sizeof(void *) == 4 ? 16 : 24;
+                size_t off_ac = sizeof(void *) == 4 ? 20 : 32;
+                size_t off_ad = sizeof(void *) == 4 ? 24 : 40;
+                vk_memcpy(&bcnt, vi + off_bc, 4);
+                vk_memcpy(&bdescs, vi + off_bd, sizeof(bdescs));
+                vk_memcpy(&acnt, vi + off_ac, 4);
+                vk_memcpy(&adescs, vi + off_ad, sizeof(adescs));
+                if (bdescs) {
+                    if (bcnt > 8) bcnt = 8;
+                    desc.num_vbindings = bcnt;
+                    for (uint32_t b = 0; b < bcnt; ++b) {
+                        vk_memcpy(&desc.vbindings[b].binding, bdescs + b * 12u + 0, 4);
+                        vk_memcpy(&desc.vbindings[b].stride, bdescs + b * 12u + 4, 4);
+                        vk_memcpy(&desc.vbindings[b].input_rate, bdescs + b * 12u + 8, 4);
+                    }
+                }
+                if (adescs) {
+                    if (acnt > 16) acnt = 16;
+                    desc.num_vattribs = acnt;
+                    for (uint32_t a = 0; a < acnt; ++a) {
+                        vk_memcpy(&desc.vattribs[a].location, adescs + a * 16u + 0, 4);
+                        vk_memcpy(&desc.vattribs[a].binding, adescs + a * 16u + 4, 4);
+                        vk_memcpy(&desc.vattribs[a].format, adescs + a * 16u + 8, 4);
+                        vk_memcpy(&desc.vattribs[a].offset, adescs + a * 16u + 12, 4);
+                    }
+                }
+            }
+            // Parse pInputAssemblyState (32-bit offset 24, 64-bit offset 40)
+            size_t off_ia = sizeof(void *) == 4 ? 24 : 40;
+            const unsigned char *ia = NULL;
+            vk_memcpy(&ia, ci + off_ia, sizeof(ia));
+            if (ia) {
+                size_t off_topo = sizeof(void *) == 4 ? 12 : 20;
+                vk_memcpy(&desc.topology, ia + off_topo, 4);
+            }
         }
         unsigned char *p = transport_begin(&d->inst->transport, VK_OP_CREATE_GRAPHICS_PIPELINE, sizeof(desc));
         if (p) {
@@ -1446,6 +1527,13 @@ static void vkCmdBindIndexBuffer_impl(VmiaCmdBuf *cb, VkHandle64 buf_h, VkDevice
 
 static void vkCmdSetViewport_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, const void *vp) { (void)cb; (void)first; (void)cnt; (void)vp; }
 static void vkCmdSetScissor_impl(VmiaCmdBuf *cb, uint32_t first, uint32_t cnt, const void *sc) { (void)cb; (void)first; (void)cnt; (void)sc; }
+static void vkCmdSetLineWidth_impl(VmiaCmdBuf *cb, float w) { (void)cb; (void)w; }
+static void vkCmdSetDepthBias_impl(VmiaCmdBuf *cb, float c, float cl, float s) { (void)cb; (void)c; (void)cl; (void)s; }
+static void vkCmdSetBlendConstants_impl(VmiaCmdBuf *cb, const float bc[4]) { (void)cb; (void)bc; }
+static void vkCmdSetDepthBounds_impl(VmiaCmdBuf *cb, float min_d, float max_d) { (void)cb; (void)min_d; (void)max_d; }
+static void vkCmdSetStencilCompareMask_impl(VmiaCmdBuf *cb, uint32_t face, uint32_t mask) { (void)cb; (void)face; (void)mask; }
+static void vkCmdSetStencilWriteMask_impl(VmiaCmdBuf *cb, uint32_t face, uint32_t mask) { (void)cb; (void)face; (void)mask; }
+static void vkCmdSetStencilReference_impl(VmiaCmdBuf *cb, uint32_t face, uint32_t ref) { (void)cb; (void)face; (void)ref; }
 
 static void vkCmdDraw_impl(VmiaCmdBuf *cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
     if (!cb || !cb->bound_pipe) return;

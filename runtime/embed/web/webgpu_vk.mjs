@@ -534,7 +534,14 @@ export class WebGPUVk {
     if (this.#compiler) {
       const res = this.compileSpirvNaga(spirvBytes);
       if (res?.ok && res.wgsl) {
-        return this.createShaderWGSL(id, res.wgsl, res.entry_points || [], res.bindings || []);
+        // WebGPU WGSL does not allow var<push_constant>: strip if unused (e.g. Zink's gfx_pushconst),
+        // or lower to a uniform binding if referenced in shader code.
+        const wgsl = res.wgsl.replace(/^var<push_constant>\s+(\w+)\s*:\s*([^;]+);\s*\n?/gm, (full, name, type) => {
+          const rest = res.wgsl.replace(full, '');
+          const used = new RegExp(`\\b${name}\\b`).test(rest);
+          return used ? `@group(0) @binding(15) var<uniform> ${name}: ${type};\n` : '';
+        });
+        return this.createShaderWGSL(id, wgsl, res.entry_points || [], res.bindings || []);
       }
       if (res && !res.ok) {
         console.warn('vmia: WebGPUVk naga spv2wgsl failed, falling back:', res.error);
@@ -866,6 +873,52 @@ export class WebGPUVk {
         const view = dv();
         const p = descPtr >>> 0;
         const flags = view.getUint32(p + 28, true);
+        const numVB = Math.min(view.getUint32(p + 32, true), 8);
+        const numVA = Math.min(view.getUint32(p + 36, true), 16);
+        const vkVertFmt = f => {
+          switch (f) {
+            case 100: return 'float32';
+            case 103: return 'float32x2';
+            case 106: return 'float32x3';
+            case 109: return 'float32x4';
+            case 37:  return 'unorm8x4';
+            case 98:  return 'uint32';
+            case 99:  return 'sint32';
+            case 101: return 'uint32x2';
+            case 102: return 'sint32x2';
+            case 104: return 'uint32x3';
+            case 105: return 'sint32x3';
+            case 107: return 'uint32x4';
+            case 108: return 'sint32x4';
+            default:  return 'float32x4';
+          }
+        };
+        const bySlot = new Map();
+        for (let i = 0; i < numVB; ++i) {
+          const b = p + 40 + i * 12;
+          const slot = view.getUint32(b + 0, true);
+          const stride = view.getUint32(b + 4, true);
+          const rate = view.getUint32(b + 8, true);
+          bySlot.set(slot, {arrayStride: stride, stepMode: rate === 1 ? 'instance' : 'vertex', attributes: []});
+        }
+        for (let i = 0; i < numVA; ++i) {
+          const a = p + 136 + i * 16;
+          const loc = view.getUint32(a + 0, true);
+          const slot = view.getUint32(a + 4, true);
+          const fmt = view.getUint32(a + 8, true);
+          const off = view.getUint32(a + 12, true);
+          let entry = bySlot.get(slot);
+          if (!entry) {
+            entry = {arrayStride: 16, stepMode: 'vertex', attributes: []};
+            bySlot.set(slot, entry);
+          }
+          entry.attributes.push({shaderLocation: loc, format: vkVertFmt(fmt), offset: off});
+        }
+        const maxSlot = bySlot.size ? Math.max(...bySlot.keys()) : -1;
+        const vertexBuffers = [];
+        for (let s = 0; s <= maxSlot; ++s) {
+          vertexBuffers.push(bySlot.get(s) || {arrayStride: 4, stepMode: 'vertex', attributes: []});
+        }
         return this.createGraphicsPipeline(view.getUint32(p + 0, true), {
           vsShaderId: view.getUint32(p + 4, true),
           fsShaderId: view.getUint32(p + 8, true),
@@ -876,6 +929,7 @@ export class WebGPUVk {
           blend: Boolean(flags & 1),
           depthTest: Boolean(flags & 2),
           depthWrite: Boolean(flags & 4),
+          vertexBuffers,
         });
       },
       vk_begin_render_pass: rpPtr => {
