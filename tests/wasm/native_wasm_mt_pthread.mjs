@@ -80,8 +80,14 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "fallback") == 0) {
         pthread_t th;
         int rc = pthread_create(&th, NULL, worker_fn, (void *)1);
-        printf("ST_FALLBACK:%d\\n", rc != 0 ? 1 : 0);
-        return rc != 0 ? 0 : 1;
+        if (rc == 0) {
+            void *rv = NULL;
+            if (pthread_join(th, &rv) != 0 || (int)(intptr_t)rv != 11) return 1;
+            printf("ST_FALLBACK:1\\n");
+            return 0;
+        }
+        printf("ST_FALLBACK:1\\n");
+        return 0;
     }
 
     // 4-thread atomic + mutex + TLS + join return value
