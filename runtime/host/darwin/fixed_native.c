@@ -3199,9 +3199,34 @@ static void fn_signal_handler(int sig, siginfo_t *info, void *context) {
     unsigned dfsc = esr & 0x3fu;
     if ((sig == SIGSEGV || sig == SIGBUS) && ec == 0x24 && (esr & 0x40) &&
         ((dfsc & 0x3c) == 0x0c || dfsc == 0x07) && !in_engine_lock) {
+        AArch64WriteFault wf;
+        AArch64WriteFault *wf_ptr = NULL;
+        uint64_t fault_gpc = 0;
+        if ((pc & 3u) == 0 && aarch64_shadow_find(self->shadow, pc, &fault_gpc)) {
+            wf.insn = *(const uint32_t *)pc;
+            for (int i = 0; i < 29; ++i) wf.regs.x[i] = ss->__x[i];
+            wf.regs.x[29] = __darwin_arm_thread_state64_get_fp(*ss);
+            wf.regs.x[30] = __darwin_arm_thread_state64_get_lr(*ss);
+            wf.regs.sp = __darwin_arm_thread_state64_get_sp(*ss);
+            wf.regs.v = (const unsigned char (*)[16])(const void *)uc->uc_mcontext->__ns.__v;
+            wf.host_address = raw_addr;
+            wf.writeback = -1;
+            wf.writeback_value = 0;
+            wf_ptr = &wf;
+        }
         lock_engine();
-        int handled = aarch64_shadow_write_fault(self->shadow, guest_addr, NULL);
+        int handled = aarch64_shadow_write_fault(self->shadow, guest_addr, wf_ptr);
         unlock_engine();
+        if (handled == AARCH64_WRITE_REPLAYED) {
+            __darwin_arm_thread_state64_set_pc_fptr(*ss, (void (*)(void))(pc + 4));
+            if (wf.writeback >= 0) {
+                if (wf.writeback < 29) ss->__x[wf.writeback] = wf.writeback_value;
+                else if (wf.writeback == 29) __darwin_arm_thread_state64_set_fp(*ss, wf.writeback_value);
+                else if (wf.writeback == 30) __darwin_arm_thread_state64_set_lr_fptr(*ss, (void (*)(void))wf.writeback_value);
+                else if (wf.writeback == 31) __darwin_arm_thread_state64_set_sp(*ss, wf.writeback_value);
+            }
+            return;
+        }
         if (handled) return;
     }
 
@@ -3568,7 +3593,7 @@ static const ShadowSharedBanks *shared_banks_start(const DarwinGuestSpace *space
         requested = DARWIN_SHADOW_SHARE_JIT;
         allow_fallback = 0;
     }
-    if (darwin_shared_banks_make(&shared_banks, 12, requested, allow_fallback)) return NULL;
+    if (darwin_shared_banks_make(&shared_banks, SHADOW_SHARED_MAX_BANKS, requested, allow_fallback)) return NULL;
     shared_base_instance = base_instance;
     shared_instance = local;
     void *area = local->shared->code_share_area.bytes;
@@ -3642,6 +3667,51 @@ static void protect_shared(uint64_t guest_address, size_t size, int writable) {
     mprotect(guest_memory_data(engine_memory(), guest_address), size, PROT_READ | (writable ? PROT_WRITE : 0));
 }
 
+// Writes through a temporary writable Mach remap alias so watched RWX pages can replay single
+// stores without mprotect/TLB shootdowns or full-page invalidation, enabling AArch64 trusted pages.
+static int write_guest(uint64_t guest_address, const void *bytes, size_t size) {
+    if (!size) return 0;
+    const GuestMemory *memory = engine_memory();
+    uintptr_t host_addr = (uintptr_t)guest_memory_data(memory, guest_address);
+    size_t page_size = memory->page_size ? memory->page_size : FN_PAGE_SIZE;
+    uintptr_t page = host_addr & ~(uintptr_t)(page_size - 1);
+    size_t off = host_addr - page;
+    if (off + size > page_size) return -1;
+    mach_vm_address_t alias = 0;
+    vm_prot_t cur_prot = 0, max_prot = 0;
+    kern_return_t kr = mach_vm_remap(mach_task_self(), &alias, page_size, 0,
+                                     VM_FLAGS_ANYWHERE, mach_task_self(), (mach_vm_address_t)page,
+                                     FALSE, &cur_prot, &max_prot, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) return -1;
+    if (!(cur_prot & VM_PROT_WRITE)) {
+        kr = mach_vm_protect(mach_task_self(), alias, page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+        if (kr != KERN_SUCCESS) {
+            mach_vm_deallocate(mach_task_self(), alias, page_size);
+            return -1;
+        }
+    }
+    void *dst = (void *)(uintptr_t)(alias + off);
+    if (size == 1) {
+        __atomic_store_n((uint8_t *)dst, *(const uint8_t *)bytes, __ATOMIC_RELAXED);
+    } else if (size == 2 && ((uintptr_t)dst & 1u) == 0) {
+        uint16_t v;
+        memcpy(&v, bytes, sizeof(v));
+        __atomic_store_n((uint16_t *)dst, v, __ATOMIC_RELAXED);
+    } else if (size == 4 && ((uintptr_t)dst & 3u) == 0) {
+        uint32_t v;
+        memcpy(&v, bytes, sizeof(v));
+        __atomic_store_n((uint32_t *)dst, v, __ATOMIC_RELAXED);
+    } else if (size == 8 && ((uintptr_t)dst & 7u) == 0) {
+        uint64_t v;
+        memcpy(&v, bytes, sizeof(v));
+        __atomic_store_n((uint64_t *)dst, v, __ATOMIC_RELAXED);
+    } else {
+        memcpy(dst, bytes, size);
+    }
+    mach_vm_deallocate(mach_task_self(), alias, page_size);
+    return 0;
+}
+
 int fixed_native_darwin_futex_wait_until(const GuestMemory *memory, uint64_t address, uint32_t expected,
                                         const KernelTimespec *deadline, uint32_t tid) {
     return darwin_futex_wait_until(darwin_guest_futex_table(kernel_current->process), memory, NULL,
@@ -3665,6 +3735,7 @@ static AArch64ShadowHost shadow_host = {
     .patch_code = patch_code,
     .protect = protect,
     .protect_shared = protect_shared,
+    .write_guest = write_guest,
     .lock = lock_engine,
     .unlock = unlock_engine,
     .trylock = trylock_engine,
