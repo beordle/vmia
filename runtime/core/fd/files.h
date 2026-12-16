@@ -266,6 +266,7 @@ int kernel_files_set_file_flags(KernelFiles *files, int fd, const char *path, ui
 // (.adopt_description, core/fd/shared_status.h; -LINUX_ESTALE when there is no such mount). Mounts of the worker's start-up table have the
 // same place in every process of the instance; those of the instance's mount namespace their id.
 uint32_t kernel_files_mount_key(const KernelFiles *files, const GuestFdResource *file);
+uint32_t kernel_files_mount_flags(const KernelFiles *files, const GuestFdResource *file);
 int kernel_files_adopt(const KernelFiles *files, uint32_t key, int64_t handle, uint64_t kflags, GuestFdResource *out);
 int kernel_files_adopt_description(const KernelFiles *files, uint32_t key, struct Instance *instance, KernelObjectId id,
                                    uint64_t identity, GuestFdResource *out);
