@@ -516,6 +516,7 @@ typedef struct {
     DarwinPort *port_pages[DARWIN_PORT_PAGES]; // Stable slots while files, messages and waiters refer to them.
     KernelDarwinTaskPolicy local_policy; // standalone tasks without a process table
     DarwinWorkqueue workqueue;
+    void (*workqueue_signal)(struct KernelProcess *process, int linux_signal);
     KernelMutex abi_lock;
     int abi_lock_ready;
     struct DarwinCfprefsdState *cfprefsd;

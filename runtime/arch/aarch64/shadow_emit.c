@@ -326,6 +326,7 @@ static void emit_window_test(EmitCtx *c, unsigned result, unsigned address) {
 
 static int64_t emit_window_base(EmitCtx *c, unsigned base, int64_t disp);
 
+#ifdef __APPLE__
 static void emit_amx_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
     VregWrap wrap;
     int n = prepare_vreg_wrap(plan, &wrap);
@@ -355,6 +356,7 @@ static void emit_amx_mem(EmitCtx *c, uint32_t insn, const RegPlan *plan) {
     }
     if (n > 0) emit_vreg_epilogue(c, &wrap);
 }
+#endif
 
 static void emit_mem_redirect(EmitCtx *c, uint32_t insn, unsigned rn, int writeback) {
     if (!c->fixed_window_bits) {

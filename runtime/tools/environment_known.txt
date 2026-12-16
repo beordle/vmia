@@ -24,7 +24,9 @@ display/display_cocoa.m VMIA_SCALE
 # data in, and the host user's name that `vmia boot-darwin /` hides from the guest's directory.
 host/darwin/boot_ios.c HOME
 host/darwin/boot_ios.c VMIA_HOME
+host/darwin/launch.c HOME
 host/darwin/launch.c USER
+host/darwin/launch.c VMIA_HOME
 
 # Not vmia's: code that runs inside the guest (guest/darwin/, libraries a simulated iOS program
 # loads) reads the guest's own environment, which `vmia boot-ios` gives it with -e.
@@ -50,14 +52,19 @@ host/darwin/fixed_native.c ELFRUN_SHADOW_CACHE_READ
 host/darwin/fixed_native.c ELFRUN_SHADOW_CACHE_WRITE
 host/darwin/fixed_native.c ELFRUN_TRACE_PROC
 host/darwin/gpu_metal.m VMIA_GPU_TRACE
+host/darwin/guest_primitives.c ELFRUN_DARWIN_CRASH_DIR
+host/darwin/guest_primitives.c ELFRUN_TRACE_SANDBOX
 host/darwin/instance.c ELFRUN_TRACE
 host/darwin/instance_jobs.c ELFRUN_UNSANDBOXED
+host/darwin/launch.c ELFRUN_CACHE_DIR
 host/darwin/launch.c ELFRUN_GRAPHICS
 host/darwin/launch.c ELFRUN_UNSANDBOXED
 host/darwin/process.c ELFRUN_CACHE_DIR
+host/darwin/process.c ELFRUN_DARWIN_CRASH_DIR
 host/darwin/process.c ELFRUN_GRAPHICS
 host/darwin/process.c ELFRUN_OSLOG_STDERR
 host/darwin/process.c ELFRUN_TRACE_PROC
+host/darwin/process.c ELFRUN_TRACE_SANDBOX
 host/darwin/process.c ELFRUN_UNSANDBOXED
 host/darwin/proxy_fs.c ELFRUN_UNSANDBOXED
 host/darwin/rootfs.c ELFRUN_LAUNCHD_ALLOW

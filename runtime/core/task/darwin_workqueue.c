@@ -1653,6 +1653,7 @@ static int64_t set_thread_self(KernelTask *task, const DarwinHost *darwin, const
 
 int64_t kernel_darwin_workqueue(KernelTask *task, const DarwinHost *darwin,
                                 int64_t number, const uint64_t args[8], DarwinThreadStart *continuation) {
+    __atomic_store_n(&task->process->darwin.workqueue_signal, kernel_darwin_workqueue_signal, __ATOMIC_RELEASE);
     DarwinWorkqueue *queue = &task->process->darwin.workqueue;
     if (number == 360) return create_pthread(task, darwin, args);
     if (number == 366) {

@@ -3,7 +3,6 @@
 
 #include "core/fs/mount_space.h"
 #include "core/instance/process_table.h"
-#include "abi/darwin/macho.h"
 #include "abi/darwin/sandbox.h"
 #include "core/linux_errno.h"
 #include "core/event/park.h"
@@ -877,7 +876,7 @@ static int32_t add_process(KernelProcessTable *table, int32_t pid, int32_t creat
             record->dumpable = creator->dumpable;
             memcpy(record->comm, creator->comm, sizeof(record->comm));
             *program_of(records, record) = *program_of(records, creator);
-        } else {
+        } else if (records->flags & KERNEL_PID_TABLE_DARWIN_BOOT) {
             // XNU coalitions_init() assigns the root process (PID 1) to default root coalitions:
             // COALITION_TYPE_RESOURCE = 1 (COALITION_ID_KERNEL) and COALITION_TYPE_JETSAM = 2.
             if (records->last_darwin_coalition < 2) records->last_darwin_coalition = 2;
@@ -3037,16 +3036,24 @@ int kernel_ptable_issue_darwin_container(KernelProcessTable *table, int32_t issu
     if (!table || !version || !token[0]) return -LINUX_EINVAL;
     KernelPidTable *records = table->records;
     const KernelDarwinContainer *entry = container_for_path(records, path);
-    if (!entry || strcmp(entry->path, path)) return -LINUX_ENOENT;
+    if (!entry || strcmp(entry->path, path)) return -LINUX_EPERM;
     lock(table);
     const KernelPidRecord *source = live_process(records, issuer);
     KernelPidRecord *target = live_process(records, pidns_resolve(records, pidns_for(records, issuer), pid));
     int result = -LINUX_ESRCH;
     if (target && !target->exiting && kernel_darwin_process_version(target) == version) {
         result = -LINUX_EPERM;
-        if (source && !source->exiting && source->darwin_platform_binary &&
+        const KernelDarwinEntitlements *src_ent =
+            source ? &records->darwin_entitlements[source - records->records] : NULL;
+        int issuer_ok = src_ent &&
+            (!strcmp(src_ent->identity, "com.apple.secinitd") ||
+             !strcmp(src_ent->identity, "com.apple.containermanagerd") ||
+             !strcmp(src_ent->identity, "com.apple.containermanagerd_system") ||
+             darwin_der_entitlement_enabled(src_ent->bytes, src_ent->size, "com.apple.private.security.appcontainer-authority"));
+        if (source && !source->exiting && source->darwin_platform_binary && issuer_ok &&
             (source->cred.euid == entry->owner || source->cred.euid == 0) &&
-            target->darwin_platform_binary && target->cred.euid == entry->owner) {
+            target->darwin_platform_binary && target->cred.euid == entry->owner &&
+            !strcmp(records->darwin_entitlements[target - records->records].identity, entry->identity)) {
             result = -LINUX_EBUSY;
             if (!target->darwin_container_handle) {
                 target->darwin_container_slot = 1 + (entry - records->darwin_containers);

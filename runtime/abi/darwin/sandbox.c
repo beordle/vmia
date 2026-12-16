@@ -1499,3 +1499,54 @@ int darwin_sandbox_bitmap_decision(const DarwinSandboxProfile *profile, unsigned
     }
     return -LINUX_EOPNOTSUPP;
 }
+
+typedef struct {
+    const uint8_t *bytes;
+    size_t size;
+} SandboxDerData;
+
+static int sandbox_der_read(SandboxDerData *input, uint8_t *tag, SandboxDerData *value) {
+    if (input->size < 2) return 0;
+    *tag = input->bytes[0];
+    size_t length = input->bytes[1], header = 2;
+    if ((*tag & 0x1f) == 0x1f) return 0;
+    if (length & 0x80) {
+        size_t count = length & 0x7f;
+        if (!count || count > sizeof(length) || count > input->size - header || !input->bytes[header]) return 0;
+        length = 0;
+        while (count--) length = (length << 8) | input->bytes[header++];
+        if (length < 128) return 0;
+    }
+    if (length > input->size - header) return 0;
+    *value = (SandboxDerData){input->bytes + header, length};
+    input->bytes += header + length;
+    input->size -= header + length;
+    return 1;
+}
+
+int darwin_der_entitlement_enabled(const uint8_t *bytes, size_t size, const char *name) {
+    enum { BLOB_HEADER = 8, APPLICATION = 0x70, DICTIONARY = 0xb0, INTEGER = 2,
+           SEQUENCE = 0x30, UTF8_STRING = 0x0c, BOOLEAN = 1 };
+    if (!bytes || !name || size < BLOB_HEADER) return 0;
+    uint32_t magic, blob_size;
+    memcpy(&magic, bytes, sizeof(magic));
+    memcpy(&blob_size, bytes + 4, sizeof(blob_size));
+    if (__builtin_bswap32(magic) != UINT32_C(0xfade7172) || __builtin_bswap32(blob_size) != size) return 0;
+    SandboxDerData blob = {bytes + BLOB_HEADER, size - BLOB_HEADER}, app, version, dict;
+    uint8_t tag;
+    if (!sandbox_der_read(&blob, &tag, &app) || tag != APPLICATION || blob.size ||
+        !sandbox_der_read(&app, &tag, &version) || tag != INTEGER || version.size != 1 || version.bytes[0] != 1 ||
+        !sandbox_der_read(&app, &tag, &dict) || tag != DICTIONARY || app.size) return 0;
+    size_t length = strlen(name);
+    int found = 0;
+    while (dict.size) {
+        SandboxDerData pair, key, value;
+        if (!sandbox_der_read(&dict, &tag, &pair) || tag != SEQUENCE ||
+            !sandbox_der_read(&pair, &tag, &key) || tag != UTF8_STRING ||
+            !sandbox_der_read(&pair, &tag, &value) || pair.size) return 0;
+        if (key.size != length || memcmp(key.bytes, name, length)) continue;
+        if (found || tag != BOOLEAN || value.size != 1 || value.bytes[0] != 0xff) return 0;
+        found = 1;
+    }
+    return found;
+}

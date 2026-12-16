@@ -201,5 +201,6 @@ int darwin_sandbox_target_decision(const DarwinSandboxProfile *profile, unsigned
 int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, const DarwinSandboxIOClient *client,
                                        enum DarwinSandboxPlatform platform);
 int darwin_sandbox_bitmap_decision(const DarwinSandboxProfile *profile, unsigned operation, uint64_t value);
+int darwin_der_entitlement_enabled(const uint8_t *bytes, size_t size, const char *name);
 
 #endif

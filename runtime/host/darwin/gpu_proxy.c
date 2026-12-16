@@ -1023,10 +1023,10 @@ static void readback_shadow_bufs(GpuProxyCtx *pctx) {
         GpuIpcResp rresp = {0};
         if (proxy_rpc(pctx, &rreq, NULL, -1, &rresp, tmp, sb.length, NULL) == 0 && rresp.payload_len > 0) {
             size_t got_len = rresp.payload_len < sb.length ? rresp.payload_len : sb.length;
-            kern_return_t kr = mach_vm_write(mach_task_self(),
-                                             (mach_vm_address_t)(uintptr_t)sb.host_va,
-                                             (vm_offset_t)(uintptr_t)tmp,
-                                             (mach_msg_type_number_t)got_len);
+            kern_return_t kr = vm_write(mach_task_self(),
+                                        (vm_address_t)(uintptr_t)sb.host_va,
+                                        (vm_offset_t)(uintptr_t)tmp,
+                                        (mach_msg_type_number_t)got_len);
             if (kr != KERN_SUCCESS) {
                 pthread_mutex_lock(&pctx->lock);
                 if (pctx->shadow_bufs[i].srv_handle == sb.srv_handle)

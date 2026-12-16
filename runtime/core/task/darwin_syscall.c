@@ -14998,14 +14998,16 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
         int follow = (request.flags & 0x0020u) == 0; // SANDBOX_EXTENSION_NOFOLLOW
         error = darwin_canonicalize_extension_path(task->process->files, path, follow, 0, canonical, &mount_path);
         if (error) return error;
-        if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(token), GUEST_WRITE) != sizeof(token))
-            return -LINUX_EFAULT;
-        uint8_t bytes[(sizeof(token) - 1) / 2];
-        darwin->entropy(bytes, sizeof(bytes));
-        darwin_hex_encode(bytes, sizeof(bytes), token);
-        error = kernel_ptable_issue_darwin_container(table, pid, (int32_t)request.pid, (uint32_t)request.version, canonical, token);
-        if (!error) return guest_copy_out(memory, request.output, token, sizeof(token));
-        if (error != -LINUX_ENOENT) return error;
+        if (kernel_ptable_darwin_container_registered(table, canonical)) {
+            if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(token), GUEST_WRITE) != sizeof(token))
+                return -LINUX_EFAULT;
+            uint8_t bytes[(sizeof(token) - 1) / 2];
+            darwin->entropy(bytes, sizeof(bytes));
+            darwin_hex_encode(bytes, sizeof(bytes), token);
+            error = kernel_ptable_issue_darwin_container(table, pid, (int32_t)request.pid, (uint32_t)request.version, canonical, token);
+            if (!error) return guest_copy_out(memory, request.output, token, sizeof(token));
+            return error;
+        }
         // Unregistered container classes (e.g. DaemonData in /Library/Daemon Containers/<UUID>/Data)
         // are issued by containermanagerd as scoped read-write file extensions.
         char ext[KERNEL_DARWIN_FILE_EXTENSION_TOKEN];
