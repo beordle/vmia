@@ -15,6 +15,10 @@ typedef int (*Wasm32JitExtCallFn)(void *ctx, uint32_t func_idx, uint64_t *args_r
 typedef int (*Wasm32JitExtIndirectFn)(void *ctx, uint32_t type_idx, uint32_t elem_idx,
                                       uint64_t *args_res, uint64_t *caller_sp);
 typedef uint32_t (*Wasm32JitExtMemGrowFn)(void *ctx, uint32_t delta_pages);
+typedef uint32_t (*Wasm32JitExtAtomicNotifyFn)(void *ctx, uint32_t addr, uint32_t count);
+typedef int32_t (*Wasm32JitExtAtomicWaitFn)(void *ctx, uint32_t addr, uint64_t expected,
+                                            int64_t timeout_ns, int is64);
+typedef void (*Wasm32JitGetMemFn)(void *ctx, uint8_t **out_mem, size_t *out_bytes);
 
 typedef struct Wasm32JitCompileArgs {
     const uint8_t *wasm_bytes;
@@ -33,6 +37,9 @@ typedef struct Wasm32JitCompileArgs {
     Wasm32JitExtCallFn ext_call;
     Wasm32JitExtIndirectFn ext_call_indirect;
     Wasm32JitExtMemGrowFn ext_mem_grow;
+    Wasm32JitExtAtomicNotifyFn ext_atomic_notify;
+    Wasm32JitExtAtomicWaitFn ext_atomic_wait;
+    Wasm32JitGetMemFn get_mem;
     void *user_ctx;
     int use_guard_pages;
 } Wasm32JitCompileArgs;
@@ -54,10 +61,12 @@ int wasm32_jit_can_call(const Wasm32JitUnit *unit, uint32_t def_func_idx);
 // Updates the live linear memory pointer/size seen by this JIT unit (call after memory.grow).
 void wasm32_jit_sync_mem(Wasm32JitUnit *unit, uint8_t *mem, size_t mem_bytes);
 
-// Calls JIT-compiled defined function `def_func_idx` with operand stack starting at `sp`.
-// Returns 0 on normal return, or non-zero WasmTrap code on trap/abort/exception.
+// Calls JIT-compiled defined function `def_func_idx` using a thread-private stack-allocated
+// WasmJitInstance (safe for concurrent multi-core OS threads sharing the same compiled code).
+// If `override_global_ptrs` is non-NULL, uses it instead of the unit's default global_ptrs.
 int wasm32_jit_call_def(Wasm32JitUnit *unit, uint32_t def_func_idx, uint8_t *mem, size_t mem_bytes,
-                        uint64_t *sp, uint64_t *args_res);
+                        uint64_t *stack_base, uint64_t *stack_end, uint64_t *sp,
+                        uint64_t **override_global_ptrs, uint64_t *args_res);
 
 const char *wasm32_jit_trap_name(int trap);
 

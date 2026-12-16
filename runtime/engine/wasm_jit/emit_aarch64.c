@@ -1,4 +1,5 @@
 #include "wasm_jit.h"
+#include "atomic_helpers.h"
 
 #include "arch/emit/aarch64_asm.h"
 
@@ -76,6 +77,29 @@ static int helper_mem_fill(WasmJitInstance *inst, uint32_t dst, uint32_t val, ui
     }
     if (len > 0) memset(inst->mem + dst, (int)(val & 0xffu), len);
     return 0;
+}
+
+static void helper_atomic_op(WasmJitInstance *inst, uint32_t sub, uint64_t ea, uint64_t *vals) {
+    if (sub == 0x03u) {
+        wasm_atomic_fence_impl();
+    } else if (sub == 0x00u) {
+        vals[0] = inst->ext_atomic_notify
+            ? (uint64_t)inst->ext_atomic_notify(inst, (uint32_t)ea, (uint32_t)vals[0], inst->import_ctx)
+            : 0u;
+    } else if (sub == 0x01u || sub == 0x02u) {
+        vals[0] = inst->ext_atomic_wait
+            ? (uint64_t)(uint32_t)inst->ext_atomic_wait(inst, (uint32_t)ea, vals[0], (int64_t)vals[1],
+                                                        sub == 0x02u, inst->import_ctx)
+            : 1u;
+    } else if (sub >= 0x10u && sub <= 0x16u) {
+        vals[0] = wasm_atomic_load_impl(inst->mem, ea, sub);
+    } else if (sub >= 0x17u && sub <= 0x1du) {
+        wasm_atomic_store_impl(inst->mem, ea, sub, vals[0]);
+    } else if (sub >= 0x1eu && sub <= 0x47u) {
+        vals[0] = wasm_atomic_rmw_impl(inst->mem, ea, sub, vals[0]);
+    } else if (sub >= 0x48u && sub <= 0x4eu) {
+        vals[0] = wasm_atomic_cmpxchg_impl(inst->mem, ea, sub, vals[0], vals[1]);
+    }
 }
 
 static uint64_t helper_fp_unop(uint32_t op, uint64_t a) {
@@ -861,6 +885,11 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 } else if (sub >= 21 && sub <= 34) {
                     if (bc_u8(&r, &u8) != 0) fc.err = 1;
                 }
+            } else if (op == 0xfe) {
+                uint32_t sub;
+                if (bc_u32(&r, &sub) != 0) fc.err = 1;
+                else if (sub == 0x03u) { if (bc_u8(&r, &u8) != 0) fc.err = 1; }
+                else if (bc_u32(&r, &u32) != 0 || bc_u32(&r, &u32) != 0) fc.err = 1;
             }
             continue;
         }
@@ -1911,6 +1940,53 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
                 emit_v128_push(&fc, 0);
             } else {
                 fc.err = 1;
+            }
+            break;
+        }
+
+        // ---- 0xfe prefix: WebAssembly Threads / Atomics -------------------------------------
+        case 0xfe: {
+            uint32_t sub;
+            if (bc_u32(&r, &sub) != 0) { fc.err = 1; break; }
+            if (sub == 0x03u) { // atomic.fence
+                uint8_t z;
+                if (bc_u8(&r, &z) != 0) { fc.err = 1; break; }
+                vflush_all(&fc);
+                a64_mov_reg(b, 1, 0, R_INST);
+                a64_mov_imm32(b, 1, sub);
+                a64_mov_imm32(b, 2, 0);
+                a64_mov_reg(b, 1, 3, R_VSP);
+                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_atomic_op);
+                a64_blr(b, 16);
+                break;
+            }
+            uint32_t align, offset;
+            if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) { fc.err = 1; break; }
+            uint32_t w = wasm_atomic_width(sub);
+            if (w == 0) { fc.err = 1; break; }
+            vflush_all(&fc);
+            // Pop non-addr args into memory at R_VSP (after popping addr) so vals[0..1] sits at [R_VSP]
+            int nargs_extra = (sub == 0x01u || sub == 0x02u || (sub >= 0x48u && sub <= 0x4eu)) ? 2 :
+                              (sub >= 0x10u && sub <= 0x16u) ? 0 : 1;
+            int has_res = !(sub >= 0x17u && sub <= 0x1du);
+            if (nargs_extra == 2) {
+                emit_pop(&fc, 12); // arg2 (rep / timeout)
+                emit_pop(&fc, 11); // arg1 (exp)
+            } else if (nargs_extra == 1) {
+                emit_pop(&fc, 11); // arg1 (val / count)
+            }
+            emit_mem_ea_check(&fc, offset, w); // x9 = ea
+            if (nargs_extra >= 1) a64_str_uimm(b, 3, 11, R_VSP, 0);
+            if (nargs_extra == 2) a64_str_uimm(b, 3, 12, R_VSP, 8);
+            a64_mov_reg(b, 1, 0, R_INST);
+            a64_mov_imm32(b, 1, sub);
+            a64_mov_reg(b, 1, 2, 9);
+            a64_mov_reg(b, 1, 3, R_VSP);
+            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_atomic_op);
+            a64_blr(b, 16);
+            if (has_res) {
+                a64_add_imm(b, 1, R_VSP, R_VSP, 8, 0);
+                fc.depth++;
             }
             break;
         }

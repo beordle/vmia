@@ -136,6 +136,10 @@ typedef int (*WasmJitExtCallFn)(struct WasmJitInstance *inst, uint32_t func_idx,
 typedef int (*WasmJitExtIndirectFn)(struct WasmJitInstance *inst, uint32_t type_idx, uint32_t elem_idx,
                                     uint64_t *args_and_results, void *user_ctx);
 typedef uint32_t (*WasmJitExtMemGrowFn)(struct WasmJitInstance *inst, uint32_t delta_pages, void *user_ctx);
+typedef uint32_t (*WasmJitExtAtomicNotifyFn)(struct WasmJitInstance *inst, uint32_t addr, uint32_t count,
+                                             void *user_ctx);
+typedef int32_t (*WasmJitExtAtomicWaitFn)(struct WasmJitInstance *inst, uint32_t addr, uint64_t expected,
+                                          int64_t timeout_ns, int is64, void *user_ctx);
 
 typedef int (*WasmJitEntryFn)(struct WasmJitInstance *inst, uint64_t *args_and_results);
 
@@ -182,6 +186,8 @@ typedef struct WasmJitInstance {
     WasmJitExtCallFn ext_call;
     WasmJitExtIndirectFn ext_call_indirect;
     WasmJitExtMemGrowFn ext_mem_grow;
+    WasmJitExtAtomicNotifyFn ext_atomic_notify;
+    WasmJitExtAtomicWaitFn ext_atomic_wait;
     void *import_ctx;
 
     // Last trap code (WasmTrap).
