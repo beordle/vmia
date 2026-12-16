@@ -261,16 +261,17 @@ export class WebGPUGl {
     return this.exportedTexture(resId);
   }
 
-  #bytes(ptr, len) { return new Uint8Array(this.#memory().buffer, ptr, len); }
-  #u32(ptr, count) { return new Uint32Array(this.#memory().buffer, ptr, count); }
-  #i32(ptr, count) { return new Int32Array(this.#memory().buffer, ptr, count); }
-  #f32(ptr, count) { return new Float32Array(this.#memory().buffer, ptr, count); }
+  #bytes(ptr, len) { return new Uint8Array(this.#memory().buffer, ptr >>> 0, len); }
+  #u32(ptr, count) { return new Uint32Array(this.#memory().buffer, ptr >>> 0, count); }
+  #i32(ptr, count) { return new Int32Array(this.#memory().buffer, ptr >>> 0, count); }
+  #f32(ptr, count) { return new Float32Array(this.#memory().buffer, ptr >>> 0, count); }
   #cstr(ptr) {
-    if (!ptr) return '';
+    const p = ptr >>> 0;
+    if (!p) return '';
     const mem = new Uint8Array(this.#memory().buffer);
     let len = 0;
-    while (ptr + len < mem.length && mem[ptr + len] !== 0) ++len;
-    return new TextDecoder().decode(mem.subarray(ptr, ptr + len));
+    while (p + len < mem.length && mem[p + len] !== 0) ++len;
+    return new TextDecoder().decode(mem.subarray(p, p + len));
   }
   #str(ptr, len) { return new TextDecoder().decode(this.#bytes(ptr, len).slice()); }
 
@@ -1133,7 +1134,7 @@ export class WebGPUGl {
         this.#pendingReads++;
         staging.mapAsync(GPUMapMode.READ).then(() => {
           const mapped = new Uint8Array(staging.getMappedRange());
-          const dst = new Uint8Array(this.#memory().buffer, dstPtr, rowBytes * height);
+          const dst = new Uint8Array(this.#memory().buffer, dstPtr >>> 0, rowBytes * height);
           for (let r = 0; r < height; ++r) {
             const srcRow = (height - 1 - r) * bytesPerRow;
             dst.set(mapped.subarray(srcRow, srcRow + rowBytes), r * rowBytes);
