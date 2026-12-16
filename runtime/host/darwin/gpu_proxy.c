@@ -34,6 +34,8 @@ typedef struct {
     GpuFenceShm *fence_shm;
     size_t fence_shm_size;
     int fence_notify_rfd;
+    uint8_t *submit_scratch;
+    size_t submit_scratch_cap;
 } GpuProxyCtx;
 
 static int send_all_fd(int sock, const void *buf, size_t len, int fd) {
@@ -218,6 +220,9 @@ static void proxy_context_destroy(void *vctx) {
         darwin_host_metal_backend.context_destroy(pctx->direct_ctx);
         pctx->direct_ctx = NULL;
     }
+    free(pctx->submit_scratch);
+    pctx->submit_scratch = NULL;
+    pctx->submit_scratch_cap = 0;
     pthread_mutex_destroy(&pctx->lock);
     free(pctx);
 }
@@ -960,10 +965,23 @@ static int proxy_submit(void *vctx, const KernelGpuContext *gctx,
         return darwin_host_metal_backend.submit(pctx->direct_ctx, gctx, cmd_bytes, cmd_len, fence_out);
     sync_shadow_bufs(pctx);
     uint8_t *copy = NULL;
+    int copy_owned = 0;
     size_t send_len = 0;
     if (cmd_bytes && cmd_len > 0) {
-        copy = malloc(cmd_len);
-        if (!copy) return -1;
+        if (cmd_len <= 1024u * 1024u) {
+            if (cmd_len > pctx->submit_scratch_cap) {
+                size_t cap = cmd_len < 16384u ? 16384u : cmd_len;
+                uint8_t *nb = realloc(pctx->submit_scratch, cap);
+                if (!nb) return -1;
+                pctx->submit_scratch = nb;
+                pctx->submit_scratch_cap = cap;
+            }
+            copy = pctx->submit_scratch;
+        } else {
+            copy = malloc(cmd_len);
+            if (!copy) return -1;
+            copy_owned = 1;
+        }
         memcpy(copy, cmd_bytes, cmd_len);
         translate_cmd_stream(gctx, copy, cmd_len);
         send_len = cmd_len;
@@ -975,7 +993,7 @@ static int proxy_submit(void *vctx, const KernelGpuContext *gctx,
     };
     GpuIpcResp resp = {0};
     int err = proxy_rpc(pctx, &req, copy, -1, &resp, NULL, 0, NULL);
-    free(copy);
+    if (copy_owned) free(copy);
     if (!err) {
         if (fence_out) *fence_out = resp.res0;
         if (resp.res1) {

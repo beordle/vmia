@@ -9064,8 +9064,20 @@ static int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
         if (error) return error;
         reply->service_flags = server->service_flags;
     }
-    unsigned char *native = calloc(1, MACH_MESSAGE_MAX + 128);
-    if (!native) return DARWIN_KERN_NO_SPACE;
+    int want_reply = (reply && !split);
+    unsigned char stack_native[4096 + 128];
+    unsigned char *heap_native = NULL;
+    unsigned char *native;
+    if (!want_reply && sent <= 4096) {
+        native = stack_native;
+        memset(native + sent, 0, 128);
+    } else {
+        heap_native = malloc(MACH_MESSAGE_MAX + 128);
+        if (!heap_native) return DARWIN_KERN_NO_SPACE;
+        native = heap_native;
+        size_t zlen = sent + 128 <= MACH_MESSAGE_MAX + 128 ? 128 : (MACH_MESSAGE_MAX + 128 - sent);
+        memset(native + sent, 0, zlen);
+    }
     DarwinDisplayCopy copies[DARWIN_SERVICE_COPIES_MAX] = {0};
     int result = guest_copy_in(task->process->memory, address, native, sent) ? MACH_SEND_INVALID_DATA : 0;
     if (!result && bits & 0x80000000u)
@@ -9129,7 +9141,10 @@ static int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
         }
     }
     if (!result) {
-        if (!server->endpoint) return (options & MACH_RECEIVE) ? MACH_SEND_INVALID_DEST : DARWIN_KERN_SUCCESS;
+        if (!server->endpoint) {
+            free(heap_native);
+            return (options & MACH_RECEIVE) ? MACH_SEND_INVALID_DEST : DARWIN_KERN_SUCCESS;
+        }
         DarwinMachHeader header = {.bits = bits, .size = sent, .id = (int32_t)id,
                                    .local_port = split ? reply->endpoint : 0};
         memcpy(native, &header, sizeof(header));
@@ -9274,7 +9289,7 @@ static int darwin_service_rpc(KernelTask *task, const DarwinHost *darwin,
         free(copies[i].array_rights);
         free(copies[i].bytes);
     }
-    free(native);
+    free(heap_native);
     return result;
 }
 

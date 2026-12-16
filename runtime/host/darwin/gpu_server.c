@@ -166,6 +166,9 @@ static void *gpu_server_thread(void *arg) {
         }
     }
 
+    uint8_t *scratch_payload = NULL;
+    size_t scratch_cap = 0;
+
     for (;;) {
         GpuIpcReq req;
         int in_fd = -1;
@@ -175,10 +178,26 @@ static void *gpu_server_thread(void *arg) {
             break;
         }
         uint8_t *payload = NULL;
+        int payload_owned = 0;
         if (req.payload_len > 0) {
-            payload = malloc(req.payload_len);
+            if (req.payload_len <= 1024u * 1024u) {
+                if (req.payload_len > scratch_cap) {
+                    size_t cap = req.payload_len < 16384u ? 16384u : req.payload_len;
+                    uint8_t *nb = realloc(scratch_payload, cap);
+                    if (!nb) {
+                        if (in_fd >= 0) close(in_fd);
+                        break;
+                    }
+                    scratch_payload = nb;
+                    scratch_cap = cap;
+                }
+                payload = scratch_payload;
+            } else {
+                payload = malloc(req.payload_len);
+                payload_owned = 1;
+            }
             if (!payload || recv_all_fd(sock, payload, req.payload_len, NULL) != 0) {
-                free(payload);
+                if (payload_owned) free(payload);
                 if (in_fd >= 0) close(in_fd);
                 break;
             }
@@ -627,7 +646,7 @@ static void *gpu_server_thread(void *arg) {
         }
 
         if (in_fd >= 0) close(in_fd);
-        free(payload);
+        if (payload_owned) free(payload);
 
         int send_err = send_all_fd(sock, &resp, sizeof(resp), out_fd);
         if (out_fd >= 0) close(out_fd);
@@ -637,6 +656,7 @@ static void *gpu_server_thread(void *arg) {
         if (send_err != 0) break;
     }
 
+    free(scratch_payload);
     if (fence_shm_fd >= 0) close(fence_shm_fd);
     if (fence_notify_rfd >= 0) close(fence_notify_rfd);
     kernel_gpu_context_destroy(&gctx);

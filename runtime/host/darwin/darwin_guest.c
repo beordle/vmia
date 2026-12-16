@@ -2179,6 +2179,57 @@ static int64_t change_guest_memory(uint64_t start, uint64_t size, uint64_t prote
             return -12;
     }
     size_t count = current()->memory->region_count;
+    // Fast path for indexed host-space exact single-region mprotect/munmap:
+    // avoids allocating and copying thousands of GuestRegions on PartitionAlloc/V8 churn.
+    if (!is_replace && current()->memory->regions_indexed && !current()->memory->region_root && count > 0) {
+        size_t low = 0, high = count;
+        while (low < high) {
+            size_t mid = low + (high - low) / 2;
+            const GuestRegion *r = &current()->memory->regions[mid];
+            if (r->start.value + r->size <= start) low = mid + 1;
+            else high = mid;
+        }
+        if (low < count) {
+            GuestRegion *r = &current()->memory->regions[low];
+            if (r->start.value == start && r->size == size) {
+                if (change == MEMORY_PROTECT) {
+                    unsigned access = guest_permissions(protection);
+                    unsigned requested = access & (protection & 1 ? ~0u : ~(unsigned)GUEST_READ);
+                    unsigned forbidden = requested << GUEST_MAY_NOT_SHIFT;
+                    if (access & GUEST_WRITE) forbidden |= GUEST_SHARED_NO_WRITE;
+                    if (protection) forbidden |= GUEST_NO_ACCESS;
+                    if (protection & 4) forbidden |= GUEST_NO_EXEC;
+                    if (r->permissions & forbidden) return -LINUX_EACCES;
+                    unsigned new_perms = (r->permissions & ~(GUEST_READ | GUEST_WRITE | GUEST_EXEC)) | access;
+                    if (new_perms == r->permissions) return 0;
+                    int changed = (r->permissions & GUEST_EXEC) ? (new_perms & GUEST_WRITE) : (new_perms & GUEST_EXEC);
+                    int need_inv = (protection & 4) != 0 ||
+                                   (r->permissions & (GUEST_EXEC | GUEST_SHARED)) != 0 ||
+                                   ((r->permissions & (GUEST_READ | GUEST_WRITE)) == GUEST_READ);
+                    if (changed) kernel_darwin_set_platform_code(&current()->process, DARWIN_PLATFORM_CODE_UNKNOWN);
+                    if (need_inv) exec_invalidate(current()->memory, start, size);
+                    if (mprotect(guest_memory_data(current()->memory, start), (size_t)size,
+                                 darwin_protection(protection)))
+                        return -darwin_linux_errno(errno);
+                    r->permissions = new_perms;
+                    return 0;
+                } else if (change == MEMORY_UNMAP) {
+                    int need_inv = (r->permissions & (GUEST_EXEC | GUEST_SHARED)) != 0 ||
+                                   ((r->permissions & (GUEST_READ | GUEST_WRITE)) == GUEST_READ);
+                    if (need_inv) exec_invalidate(current()->memory, start, size);
+                    if (munmap(guest_memory_data(current()->memory, start), (size_t)size))
+                        return -darwin_linux_errno(errno);
+                    KernelObjectId obj = r->object;
+                    if (low + 1 < count)
+                        memmove(&current()->memory->regions[low], &current()->memory->regions[low + 1],
+                                (count - low - 1) * sizeof(*current()->memory->regions));
+                    current()->memory->region_count = count - 1;
+                    kernel_objects_unlisted(current()->memory, obj);
+                    return 0;
+                }
+            }
+        }
+    }
     if (count >= SIZE_MAX / sizeof(GuestRegion) - 5) return -12;
     GuestRegion *updated = malloc((count + 5) * sizeof(*updated));
     if (!updated) return -12;
