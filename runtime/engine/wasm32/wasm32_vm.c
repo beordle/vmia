@@ -277,9 +277,10 @@ static WasmVal eval_const_expr(const WasmInstance *inst, const uint8_t *expr, ui
         } else if (op == 0x23u) { // global.get
             uint32_t gidx = wasm_read_uleb32(expr, len, &pos);
             WasmVal v = {0};
-            if (inst && gidx < inst->mod->num_imp_globals + inst->mod->nglobals && inst->global_ptrs[gidx]) {
-                v = inst->global_ptrs[gidx]->val;
-            }
+            WasmGlobalSlot *gs = (inst && inst->global_ptrs &&
+                                  gidx < inst->mod->num_imp_globals + inst->mod->nglobals)
+                ? inst->global_ptrs[gidx] : NULL;
+            if (gs) v = gs->val;
             stk[sp++] = v;
         } else if (op == 0x6au && sp >= 2) { // i32.add
             stk[sp - 2].u32 += stk[sp - 1].u32;
@@ -493,12 +494,15 @@ static WasmInstance *vm_instantiate(Wasm32Vm *vm, WasmModule *mod, uint32_t hand
             else se->fn = (WasmFuncRef){.inst = inst, .func_idx = ex->idx - mod->num_imp_funcs};
             if (is_global) vm_add_global_symbol(vm, se);
         } else if (ex->kind == 3) { // global (memory addr)
-            if (ex->idx < mod->num_imp_globals + mod->nglobals && inst->global_ptrs[ex->idx]) {
+            WasmGlobalSlot *gs = (inst->global_ptrs && ex->idx < mod->num_imp_globals + mod->nglobals)
+                ? inst->global_ptrs[ex->idx] : NULL;
+            if (gs) {
+                uint32_t gval = gs->val.u32;
                 WasmSymEntry *se = &inst->exports[inst->nexports++];
                 se->name = wasm_strdup(ex->name);
                 se->kind = 1;
                 se->owner_handle = handle;
-                se->addr = mem_base + inst->global_ptrs[ex->idx]->val.u32;
+                se->addr = mem_base + gval;
                 if (is_global) vm_add_global_symbol(vm, se);
             }
         }
