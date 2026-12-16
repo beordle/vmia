@@ -27,6 +27,13 @@ _Noreturn void host_wasm_sync_broken(const char *what) {
     abort();
 }
 
+_Noreturn void host_wasm_sync_broken_at(const char *what, const char *held_file, int held_line,
+                                        const char *at_file, int at_line) {
+    fprintf(stderr, "vmia: %s (wasm host, M:1) [held at %s:%d, retaken at %s:%d]\n",
+            what, held_file ? held_file : "?", held_line, at_file ? at_file : "?", at_line);
+    abort();
+}
+
 void kernel_mutex_init_fair(KernelMutex *m) { kernel_mutex_init(m); }
 void kernel_cond_init(KernelCond *c) {
 #ifdef __wasm_atomics__

@@ -13,6 +13,8 @@
 
 // Stops the instance: a lock was found held, or a wait that cannot happen under M:1 happened.
 _Noreturn void host_wasm_sync_broken(const char *what);
+_Noreturn void host_wasm_sync_broken_at(const char *what, const char *held_file, int held_line,
+                                        const char *at_file, int at_line);
 void host_wasm_set_online_cpus(int cpus);
 
 #ifdef __wasm_atomics__
@@ -139,6 +141,8 @@ static inline void kernel_cond_broadcast(KernelCond *c) {
 
 typedef struct {
     uint8_t held;
+    const char *held_file;
+    int held_line;
 } KernelMutex;
 
 typedef struct {
@@ -151,18 +155,24 @@ typedef struct {
     uint8_t unused;
 } KernelCond;
 
-static inline void kernel_mutex_init(KernelMutex *m) { m->held = 0; }
+static inline void kernel_mutex_init(KernelMutex *m) { m->held = 0; m->held_file = 0; m->held_line = 0; }
 static inline void kernel_mutex_destroy(KernelMutex *m) { (void)m; }
-static inline void kernel_mutex_lock(KernelMutex *m) {
-    if (m->held) host_wasm_sync_broken("kernel mutex taken twice");
+static inline void kernel_mutex_lock_at(KernelMutex *m, const char *file, int line) {
+    if (m->held) host_wasm_sync_broken_at("kernel mutex taken twice", m->held_file, m->held_line, file, line);
     m->held = 1;
+    m->held_file = file;
+    m->held_line = line;
 }
-static inline void kernel_mutex_unlock(KernelMutex *m) { m->held = 0; }
-static inline int kernel_mutex_trylock(KernelMutex *m) {
+static inline void kernel_mutex_unlock(KernelMutex *m) { m->held = 0; m->held_file = 0; m->held_line = 0; }
+static inline int kernel_mutex_trylock_at(KernelMutex *m, const char *file, int line) {
     if (m->held) return 0;
     m->held = 1;
+    m->held_file = file;
+    m->held_line = line;
     return 1;
 }
+#define kernel_mutex_lock(m) kernel_mutex_lock_at((m), __FILE__, __LINE__)
+#define kernel_mutex_trylock(m) kernel_mutex_trylock_at((m), __FILE__, __LINE__)
 
 static inline void kernel_rwlock_init(KernelRwLock *l) { l->readers = 0, l->writer = 0; }
 static inline void kernel_rwlock_destroy(KernelRwLock *l) { (void)l; }

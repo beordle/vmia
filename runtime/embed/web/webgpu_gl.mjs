@@ -632,8 +632,8 @@ export class WebGPUGl {
         const ids = this.#u32(ptr, n);
         for (let i = 0; i < n; ++i) {
           const rb = this.#renderbuffers.get(ids[i]);
-          rb?.texture?.destroy();
-          rb?.depthTexture?.destroy();
+          if (rb?.texture) { const old = rb.texture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
+          if (rb?.depthTexture) { const old = rb.depthTexture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
           this.#renderbuffers.delete(ids[i]);
         }
       },
@@ -641,8 +641,8 @@ export class WebGPUGl {
       glRenderbufferStorage: (target, format, width, height) => {
         const rb = this.#renderbuffers.get(this.#boundRb);
         if (!rb || width <= 0 || height <= 0) return;
-        rb.texture?.destroy();
-        rb.depthTexture?.destroy();
+        if (rb.texture) { const old = rb.texture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
+        if (rb.depthTexture) { const old = rb.depthTexture; this.#device.queue.onSubmittedWorkDone().then(() => old.destroy()); }
         rb.depthTexture = null;
         rb.width = width;
         rb.height = height;
@@ -1150,8 +1150,25 @@ export class WebGPUGl {
       },
     };
 
+    const wrapped = new Map();
     return new Proxy(api, {
-      get: (target, name) => (name in target ? target[name] : () => 0),
+      get: (target, name) => {
+        if (!(name in target)) return () => 0;
+        let fn = wrapped.get(name);
+        if (!fn) {
+          const raw = target[name];
+          fn = (...args) => {
+            try {
+              return raw(...args);
+            } catch (e) {
+              console.error(`vmia: WebGPUGl exception in ${String(name)}:`, e);
+              return 0;
+            }
+          };
+          wrapped.set(name, fn);
+        }
+        return fn;
+      },
     });
   }
 }
