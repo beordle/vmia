@@ -1652,6 +1652,9 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
             });
         }
     }
+    if wgsl_out.contains("texture_1d<") || wgsl_out.contains("texture_storage_1d<") {
+        wgsl_out = lower_d1_textures_in_wgsl(&wgsl_out);
+    }
     SpvCompileResult {
         ok: true,
         error: None,
@@ -1659,6 +1662,152 @@ pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
         entry_points,
         bindings,
     }
+}
+
+fn split_wgsl_args(s: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' | '<' | '[' => depth += 1,
+            ')' | '>' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= s.len() {
+        let tail = s[start..].trim();
+        if !tail.is_empty() {
+            args.push(tail);
+        }
+    }
+    args
+}
+
+fn rewrite_d1_calls(src: &str, d1_vars: &[String], fn_name: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 64);
+    let bytes = src.as_bytes();
+    let pat = format!("{}(", fn_name);
+    let mut pos = 0usize;
+    while let Some(rel) = src[pos..].find(&pat) {
+        let abs = pos + rel;
+        // Ensure whole-word match (not preceded by ident char)
+        if abs > 0 {
+            let prev = bytes[abs - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                out.push_str(&src[pos..abs + pat.len()]);
+                pos = abs + pat.len();
+                continue;
+            }
+        }
+        let arg_start = abs + pat.len();
+        let mut depth = 1i32;
+        let mut i = arg_start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            break;
+        }
+        let arg_end = i - 1;
+        let args = split_wgsl_args(&src[arg_start..arg_end]);
+        let is_d1 = args.first().map(|a| d1_vars.iter().any(|v| v == a)).unwrap_or(false);
+        out.push_str(&src[pos..abs]);
+        if !is_d1 {
+            out.push_str(&src[abs..i]);
+        } else {
+            match fn_name {
+                "textureDimensions" => {
+                    out.push_str(&src[abs..i]);
+                    out.push_str(".x");
+                }
+                "textureLoad" if args.len() >= 2 => {
+                    let mut new_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                    new_args[1] = format!("vec2<i32>(i32({}), 0i)", args[1]);
+                    out.push_str(fn_name);
+                    out.push('(');
+                    out.push_str(&new_args.join(", "));
+                    out.push(')');
+                }
+                "textureStore" if args.len() >= 3 => {
+                    let mut new_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                    new_args[1] = format!("vec2<i32>(i32({}), 0i)", args[1]);
+                    out.push_str(fn_name);
+                    out.push('(');
+                    out.push_str(&new_args.join(", "));
+                    out.push(')');
+                }
+                "textureSampleGrad" if args.len() >= 5 => {
+                    let mut new_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                    new_args[2] = format!("vec2<f32>({}, 0.5)", args[2]);
+                    new_args[3] = format!("vec2<f32>({}, 0.0)", args[3]);
+                    new_args[4] = format!("vec2<f32>({}, 0.0)", args[4]);
+                    out.push_str(fn_name);
+                    out.push('(');
+                    out.push_str(&new_args.join(", "));
+                    out.push(')');
+                }
+                _ if args.len() >= 3 => {
+                    // textureSample, textureSampleLevel, textureSampleBias
+                    let mut new_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                    new_args[2] = format!("vec2<f32>({}, 0.5)", args[2]);
+                    out.push_str(fn_name);
+                    out.push('(');
+                    out.push_str(&new_args.join(", "));
+                    out.push(')');
+                }
+                _ => out.push_str(&src[abs..i]),
+            }
+        }
+        pos = i;
+    }
+    out.push_str(&src[pos..]);
+    out
+}
+
+fn lower_d1_textures_in_wgsl(src: &str) -> String {
+    let mut d1_vars: Vec<String> = Vec::new();
+    for line in src.lines() {
+        if line.contains("texture_1d<") || line.contains("texture_storage_1d<") {
+            if let Some(vi) = line.find("var ") {
+                let after = &line[vi + 4..];
+                if let Some(ci) = after.find(':') {
+                    let name = after[..ci].trim();
+                    if !name.is_empty() && !d1_vars.iter().any(|v| v == name) {
+                        d1_vars.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut s = src
+        .replace("texture_1d<", "texture_2d<")
+        .replace("texture_storage_1d<", "texture_storage_2d<");
+    if !d1_vars.is_empty() {
+        for fn_name in [
+            "textureSample",
+            "textureSampleLevel",
+            "textureSampleBias",
+            "textureSampleGrad",
+            "textureLoad",
+            "textureStore",
+            "textureDimensions",
+        ] {
+            if s.contains(fn_name) {
+                s = rewrite_d1_calls(&s, &d1_vars, fn_name);
+            }
+        }
+    }
+    s
 }
 
 #[no_mangle]
@@ -1739,5 +1888,44 @@ mod tests {
         assert!(wgsl.contains("@group(1) @binding(11)"), "missing @binding(11) in:\n{}", wgsl);
         assert!(wgsl.contains("@group(1) @binding(12)"), "missing @binding(12) in:\n{}", wgsl);
         assert!(!wgsl.contains(", 3>"), "array<S, 3> should have been flattened in:\n{}", wgsl);
+    }
+
+    #[test]
+    fn test_lower_d1_image_to_d2() {
+        // Minimal SPIR-V fragment shader sampling a 1D texture (Dim=0) with OpImageFetch -> lowered to texture_2d<f32>
+        let mut w = vec![0x07230203u32, 0x00010300, 0, 24, 0];
+        push_op(&mut w, 17, &[1]); // OpCapability Shader
+        push_op(&mut w, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        push_op(&mut w, 15, &[4, 4, u32::from_le_bytes(*b"main"), 0, 9]); // OpEntryPoint Fragment %4 "main" %9
+        push_op(&mut w, 16, &[4, 7]); // OpExecutionMode %4 OriginUpperLeft
+        push_op(&mut w, 71, &[9, 30, 0]); // OpDecorate %9 Location 0
+        push_op(&mut w, 71, &[13, 34, 0]); // OpDecorate %13 DescriptorSet 0
+        push_op(&mut w, 71, &[13, 33, 1]); // OpDecorate %13 Binding 1
+        push_op(&mut w, 19, &[1]); // %1 = OpTypeVoid
+        push_op(&mut w, 33, &[2, 1]); // %2 = OpTypeFunction %1
+        push_op(&mut w, 22, &[5, 32]); // %5 = OpTypeFloat 32
+        push_op(&mut w, 23, &[6, 5, 4]); // %6 = OpTypeVector %5 4
+        push_op(&mut w, 32, &[8, 3, 6]); // %8 = OpTypePointer Output %6
+        push_op(&mut w, 59, &[8, 9, 3]); // %9 = OpVariable %8 Output
+        push_op(&mut w, 21, &[10, 32, 1]); // %10 = OpTypeInt 32 1 (i32)
+        push_op(&mut w, 25, &[11, 5, 0, 0, 0, 0, 1, 0]); // %11 = OpTypeImage %5 Dim=1D(0) depth=0 arrayed=0 ms=0 sampled=1 Unknown
+        push_op(&mut w, 32, &[12, 0, 11]); // %12 = OpTypePointer UniformConstant %11
+        push_op(&mut w, 59, &[12, 13, 0]); // %13 = OpVariable %12 UniformConstant
+        push_op(&mut w, 43, &[10, 14, 7]); // %14 = OpConstant %10 7
+        push_op(&mut w, 43, &[10, 17, 0]); // %17 = OpConstant %10 0 (lod)
+        push_op(&mut w, 54, &[1, 4, 0, 2]); // OpFunction
+        push_op(&mut w, 248, &[3]); // OpLabel
+        push_op(&mut w, 61, &[11, 15, 13]); // %15 = OpLoad %11 %13
+        push_op(&mut w, 95, &[6, 16, 15, 14, 2, 17]); // %16 = OpImageFetch %6 %15 %14 Lod %17
+        push_op(&mut w, 62, &[9, 16]); // OpStore %9 %16
+        push_op(&mut w, 253, &[]); // OpReturn
+        push_op(&mut w, 56, &[]); // OpFunctionEnd
+
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let res = compile_spirv(&bytes);
+        assert!(res.ok, "expected ok, got error: {:?}", res.error);
+        let wgsl = res.wgsl.expect("wgsl");
+        assert!(wgsl.contains("texture_2d<f32>"), "expected texture_2d<f32> in:\n{}", wgsl);
+        assert!(!wgsl.contains("texture_1d<"), "texture_1d should be lowered to texture_2d in:\n{}", wgsl);
     }
 }
