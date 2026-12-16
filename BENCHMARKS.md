@@ -17,29 +17,29 @@ variation over its limit, or the calibration probe drifted).
 | Series | Platform | CPU | Runner | Rounds | Last round | Commit |
 | --- | --- | --- | --- | ---: | --- | --- |
 | S1 `linux-aarch64-neoverse-n2-hosted` | Linux aarch64 | Neoverse-N2 | hosted | 1 | 2026-12-15T21:54:16Z | [`f471f96d4a`](https://github.com/beordle/vmia/actions/runs/49656474459) |
-| S2 `linux-aarch64-neoverse-v3-hosted` | Linux aarch64 | Neoverse-V3 | hosted | 1 | 2026-12-14T20:41:50Z | [`d59a87eddd`](https://github.com/beordle/vmia/actions/runs/49387555447) |
+| S2 `linux-aarch64-neoverse-v3-hosted` | Linux aarch64 | Neoverse-V3 | hosted | 2 | 2026-12-16T13:37:16Z | [`ac5d34565c`](https://github.com/beordle/vmia/actions/runs/49809306132) |
 | S3 `linux-x86_64-amd-epyc-7763-hosted` | Linux x86_64 | AMD EPYC 7763 64-Core Processor | hosted | 1 | 2026-12-14T20:43:04Z | [`d59a87eddd`](https://github.com/beordle/vmia/actions/runs/49387555447) |
-| S4 `linux-x86_64-intel-xeon-6975p-c-hosted` | Linux x86_64 | Intel(R) Xeon(R) 6975P-C | hosted | 1 | 2026-12-15T21:54:24Z | [`f471f96d4a`](https://github.com/beordle/vmia/actions/runs/49656474459) |
-| S5 `linux-x86_64-amd-epyc-9754-self-hosted` | Linux x86_64 | AMD EPYC 9754 128-Core Processor | self-hosted | 2 | 2026-12-15T21:52:57Z | [`f471f96d4a`](https://github.com/beordle/vmia/actions/runs/49656474459) |
-| S6 `wasm-node-x86_64-amd-epyc-7763-hosted` | WebAssembly (Node) x86_64 | AMD EPYC 7763 64-Core Processor | hosted | 1 | 2026-12-14T20:44:25Z | [`d59a87eddd`](https://github.com/beordle/vmia/actions/runs/49387555447) |
+| S4 `linux-x86_64-intel-xeon-6975p-c-hosted` | Linux x86_64 | Intel(R) Xeon(R) 6975P-C | hosted | 2 | 2026-12-16T13:38:05Z | [`ac5d34565c`](https://github.com/beordle/vmia/actions/runs/49809306132) |
+| S5 `linux-x86_64-amd-epyc-9754-self-hosted` | Linux x86_64 | AMD EPYC 9754 128-Core Processor | self-hosted | 3 | 2026-12-16T13:46:49Z | [`ac5d34565c`](https://github.com/beordle/vmia/actions/runs/49809306132) |
+| S6 `wasm-node-x86_64-amd-epyc-7763-hosted` | WebAssembly (Node) x86_64 | AMD EPYC 7763 64-Core Processor | hosted | 2 | 2026-12-16T13:40:02Z | [`ac5d34565c`](https://github.com/beordle/vmia/actions/runs/49809306132) |
 | S7 `wasm-node-x86_64-amd-epyc-9v74-hosted` | WebAssembly (Node) x86_64 | AMD EPYC 9V74 80-Core Processor | hosted | 1 | 2026-12-15T21:55:30Z | [`f471f96d4a`](https://github.com/beordle/vmia/actions/runs/49656474459) |
 
 ## Ratio to native (median of the kept rounds)
 
 | Workload | Case | S1: Linux aarch64<br>Neoverse-N2<br>hosted | S2: Linux aarch64<br>Neoverse-V3<br>hosted | S3: Linux x86_64<br>AMD EPYC 7763 64-Core Processor<br>hosted | S4: Linux x86_64<br>Intel(R) Xeon(R) 6975P-C<br>hosted | S5: Linux x86_64<br>AMD EPYC 9754 128-Core Processor<br>self-hosted | S6: WebAssembly (Node) x86_64<br>AMD EPYC 7763 64-Core Processor<br>hosted | S7: WebAssembly (Node) x86_64<br>AMD EPYC 9V74 80-Core Processor<br>hosted |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Start a static program (time to first output) | `start.static` | **3.13×** 3.13–3.13 · n=1 | **3.34×** 3.34–3.34 · n=1 | **4.49×** 4.49–4.49 · n=1 | **4.68×** 4.68–4.68 · n=1 | **4.42×** 4.23–4.61 · n=2 | **83.42×** 83.42–83.42 · n=1 | **83.06×** 83.06–83.06 · n=1 |
-| System call round trip (getpid) | `sys.getpid` | **0.88×** 0.88–0.88 · n=1 | **1.16×** 1.16–1.16 · n=1 | **0.12×** 0.12–0.12 · n=1 | **0.22×** 0.22–0.22 · n=1 | **0.08×** 0.08–0.08 · n=2 | **15.34×** 15.34–15.34 · n=1 † | **6.64×** 6.64–6.64 · n=1 † |
-| Pipe write and read, one process | `sys.pipe-rw` | **1.22×** 1.22–1.22 · n=1 | **1.72×** 1.72–1.72 · n=1 | **0.97×** 0.97–0.97 · n=1 | **1.46×** 1.46–1.46 · n=1 | **0.90×** 0.89–0.92 · n=2 | **8.39×** 8.39–8.39 · n=1 † | **5.76×** 5.76–5.76 · n=1 † |
-| fork, exit, wait | `proc.fork-exit-wait` | **22.99×** 22.99–22.99 · n=1 | **23.25×** 23.25–23.25 · n=1 | **13.98×** 13.98–13.98 · n=1 | **23.73×** 23.73–23.73 · n=1 | **23.90×** 23.78–24.03 · n=2 | **44.45×** 44.45–44.45 · n=1 | **49.39×** 49.39–49.39 · n=1 |
-| fork and exec | `proc.fork-exec` | **12.35×** 12.35–12.35 · n=1 | **16.93×** 16.93–16.93 · n=1 | **11.64×** 11.64–11.64 · n=1 | **23.09×** 23.09–23.09 · n=1 | **19.36×** 19.23–19.50 · n=2 | **43.60×** 43.60–43.60 · n=1 | **49.32×** 49.32–49.32 · n=1 |
-| First touch of a page | `mem.page-fault` | **1.01×** 1.01–1.01 · n=1 | **1.01×** 1.01–1.01 · n=1 | **1.01×** 1.01–1.01 · n=1 † | **1.01×** 1.01–1.01 · n=1 | **1.01×** 1.01–1.02 · n=2 | **4.11×** 4.11–4.11 · n=1 † | **3.65×** 3.65–3.65 · n=1 † |
-| CPU: recursive calls | `cpu.fib` | **3.18×** 3.18–3.18 · n=1 | **4.07×** 4.07–4.07 · n=1 | **1.59×** 1.59–1.59 · n=1 † | **1.32×** 1.32–1.32 · n=1 | **1.11×** 1.11–1.11 · n=2 | **16.85×** 16.85–16.85 · n=1 | **17.04×** 17.04–17.04 · n=1 |
-| CPU: indirect calls | `cpu.dispatch` | **1.93×** 1.93–1.93 · n=1 | **1.76×** 1.76–1.76 · n=1 | **1.56×** 1.56–1.56 · n=1 | **1.56×** 1.56–1.56 · n=1 | **1.50×** 1.50–1.50 · n=2 | **7.37×** 7.37–7.37 · n=1 | **6.61×** 6.61–6.61 · n=1 |
-| CPU: interpreter loop | `cpu.interp` | **1.09×** 1.09–1.09 · n=1 | **1.01×** 1.01–1.01 · n=1 | **1.29×** 1.29–1.29 · n=1 † | **1.25×** 1.25–1.25 · n=1 | **1.05×** 1.05–1.05 · n=2 | **10.20×** 10.20–10.20 · n=1 | **9.84×** 9.84–9.84 · n=1 |
-| CPU: conditional branches | `cpu.jcc` | **0.99×** 0.99–0.99 · n=1 | **0.96×** 0.96–0.96 · n=1 | **1.17×** 1.17–1.17 · n=1 † | **1.07×** 1.07–1.07 · n=1 | **1.05×** 1.04–1.06 · n=2 | **8.15×** 8.15–8.15 · n=1 † | **8.02×** 8.02–8.02 · n=1 |
-| Create, stat, open, unlink small files | `io.small-files` | **10.81×** 10.81–10.81 · n=1 | **5.53×** 5.53–5.53 · n=1 | **5.89×** 5.89–5.89 · n=1 † | **5.88×** 5.88–5.88 · n=1 | **6.85×** 6.77–6.94 · n=2 | **140.85×** 140.85–140.85 · n=1 | **133.79×** 133.79–133.79 · n=1 |
-| TCP round trip on loopback | `net.tcp-latency` | **2.20×** 2.20–2.20 · n=1 | **1.64×** 1.64–1.64 · n=1 | **1.47×** 1.47–1.47 · n=1 † | **0.71×** 0.71–0.71 · n=1 | **2.22×** 2.21–2.24 · n=2 | **0.88×** 0.88–0.88 · n=1 † | **2.43×** 2.43–2.43 · n=1 † |
+| Start a static program (time to first output) | `start.static` | **3.13×** 3.13–3.13 · n=1 | **3.46×** 3.34–3.58 · n=2 | **4.49×** 4.49–4.49 · n=1 | **4.53×** 4.38–4.68 · n=2 | **4.23×** 4.10–4.61 · n=3 | **87.81×** 83.42–92.20 · n=2 | **83.06×** 83.06–83.06 · n=1 |
+| System call round trip (getpid) | `sys.getpid` | **0.88×** 0.88–0.88 · n=1 | **1.14×** 1.12–1.16 · n=2 | **0.12×** 0.12–0.12 · n=1 | **0.22×** 0.22–0.22 · n=2 | **0.08×** 0.08–0.08 · n=3 † | **99.40×** 15.34–183.45 · n=2 † | **6.64×** 6.64–6.64 · n=1 † |
+| Pipe write and read, one process | `sys.pipe-rw` | **1.22×** 1.22–1.22 · n=1 | **1.79×** 1.72–1.87 · n=2 | **0.97×** 0.97–0.97 · n=1 | **1.51×** 1.46–1.56 · n=2 | **0.92×** 0.89–0.94 · n=3 | **36.79×** 8.39–65.18 · n=2 † | **5.76×** 5.76–5.76 · n=1 † |
+| fork, exit, wait | `proc.fork-exit-wait` | **22.99×** 22.99–22.99 · n=1 | **23.45×** 23.25–23.65 · n=2 | **13.98×** 13.98–13.98 · n=1 | **25.17×** 23.73–26.61 · n=2 | **24.03×** 23.78–25.58 · n=3 | **43.60×** 42.74–44.45 · n=2 | **49.39×** 49.39–49.39 · n=1 |
+| fork and exec | `proc.fork-exec` | **12.35×** 12.35–12.35 · n=1 | **16.88×** 16.84–16.93 · n=2 | **11.64×** 11.64–11.64 · n=1 | **23.97×** 23.09–24.86 · n=2 | **19.50×** 19.23–20.68 · n=3 | **41.50×** 39.41–43.60 · n=2 | **49.32×** 49.32–49.32 · n=1 |
+| First touch of a page | `mem.page-fault` | **1.01×** 1.01–1.01 · n=1 | **1.01×** 1.01–1.01 · n=2 | **1.01×** 1.01–1.01 · n=1 † | **1.01×** 1.01–1.01 · n=2 | **1.01×** 1.01–1.02 · n=3 | **3.99×** 3.86–4.11 · n=2 † | **3.65×** 3.65–3.65 · n=1 † |
+| CPU: recursive calls | `cpu.fib` | **3.18×** 3.18–3.18 · n=1 | **4.06×** 4.06–4.07 · n=2 | **1.59×** 1.59–1.59 · n=1 † | **1.32×** 1.32–1.32 · n=2 | **1.11×** 1.11–1.12 · n=3 | **16.92×** 16.85–16.99 · n=2 | **17.04×** 17.04–17.04 · n=1 |
+| CPU: indirect calls | `cpu.dispatch` | **1.93×** 1.93–1.93 · n=1 | **1.76×** 1.76–1.76 · n=2 | **1.56×** 1.56–1.56 · n=1 | **1.57×** 1.56–1.57 · n=2 | **1.50×** 1.50–1.50 · n=3 | **7.47×** 7.37–7.57 · n=2 | **6.61×** 6.61–6.61 · n=1 |
+| CPU: interpreter loop | `cpu.interp` | **1.09×** 1.09–1.09 · n=1 | **1.01×** 1.01–1.01 · n=2 | **1.29×** 1.29–1.29 · n=1 † | **1.28×** 1.25–1.30 · n=2 | **1.05×** 1.05–1.08 · n=3 | **10.54×** 10.20–10.89 · n=2 | **9.84×** 9.84–9.84 · n=1 |
+| CPU: conditional branches | `cpu.jcc` | **0.99×** 0.99–0.99 · n=1 | **0.98×** 0.96–1.00 · n=2 | **1.17×** 1.17–1.17 · n=1 † | **1.07×** 1.07–1.08 · n=2 | **1.04×** 1.03–1.06 · n=3 | **8.11×** 8.07–8.15 · n=2 | **8.02×** 8.02–8.02 · n=1 |
+| Create, stat, open, unlink small files | `io.small-files` | **10.81×** 10.81–10.81 · n=1 | **5.57×** 5.53–5.62 · n=2 | **5.89×** 5.89–5.89 · n=1 † | **5.86×** 5.84–5.88 · n=2 | **6.77×** 6.75–6.94 · n=3 | **151.90×** 140.85–162.95 · n=2 | **133.79×** 133.79–133.79 · n=1 |
+| TCP round trip on loopback | `net.tcp-latency` | **2.20×** 2.20–2.20 · n=1 | **1.65×** 1.64–1.65 · n=2 | **1.47×** 1.47–1.47 · n=1 † | **0.62×** 0.53–0.71 · n=2 | **2.21×** 2.17–2.24 · n=3 | **0.89×** 0.88–0.90 · n=2 † | **2.43×** 2.43–2.43 · n=1 † |
 
 Not covered yet: macOS, Windows, Linux AArch64 beyond GitHub's runner, and the real
 workloads (`app.*`, which need the benchmark rootfs and root); see the design.
@@ -57,6 +57,32 @@ their range; the first table times the workload inside the program after a warm-
 process start, no module compilation), the second the same runs from spawn to exit (Node's
 start, compiling vmia.wasm and the guest, Python's start for Wasmtime: all in). Design:
 `runtime/refactor/55-perf-matrix.md`, section 8.
+
+### aarch64, Neoverse-N2, hosted
+
+`five-ways-aarch64-neoverse-n2-hosted`: 1 rounds (kept: the newest 10), the last 2026-12-16T13:42:51Z at [`ac5d34565c`](https://github.com/beordle/vmia/actions/runs/49809306132).
+
+Timed pass, ratio to native:
+
+| Workload | 1. native | 2. vmia, native host<br>(the static ELF) | 3. vmia wasm32 channel<br>(vmia.wasm in Node) | 4. plain WASI<br>(Node) | 4. plain WASI<br>(Wasmtime) | 5. vmia, x86-64 ELF<br>in WebAssembly (Node) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| calls.c fib: recursive calls | 1.00× (140 ms) | **3.13×** 3.13–3.13 | **1.70×** 1.70–1.70 | **1.70×** 1.70–1.70 | — | **22.58×** 22.58–22.58 |
+| calls.c dispatch: indirect calls | 1.00× (196 ms) | **1.95×** 1.95–1.95 | **2.34×** 2.34–2.34 | **2.29×** 2.29–2.29 | — | **11.04×** 11.04–11.04 |
+| calls.c interp: bytecode interpreter | 1.00× (154 ms) | **1.01×** 1.01–1.01 | **1.86×** 1.86–1.86 | **1.84×** 1.84–1.84 | — | **23.81×** 23.81–23.81 |
+| calls.c jcc: conditional branches | 1.00× (242 ms) | **0.92×** 0.92–0.92 | **1.94×** 1.94–1.94 | **1.91×** 1.91–1.91 | — | **13.70×** 13.70–13.70 |
+| Zstandard decoder, 0.9 MB × 160 | 1.00× (130 ms) | **1.75×** 1.75–1.75 | **2.93×** 2.93–2.93 | **2.14×** 2.14–2.14 | — | **33.32×** 33.32–33.32 |
+| the same in 4 children of fork(), piped back | 1.00× (142 ms) | **1.91×** 1.91–1.91 | **3.80×** 3.80–3.80 † | not possible (no fork) | — | **31.77×** 31.77–31.77 |
+
+From spawn to exit, ratio to native:
+
+| Workload | 1. native | 2. vmia, native host<br>(the static ELF) | 3. vmia wasm32 channel<br>(vmia.wasm in Node) | 4. plain WASI<br>(Node) | 4. plain WASI<br>(Wasmtime) | 5. vmia, x86-64 ELF<br>in WebAssembly (Node) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| calls.c fib: recursive calls | 1.00× | **3.20×** 3.20–3.20 | **3.03×** 3.03–3.03 | **1.88×** 1.88–1.88 | — | **24.04×** 24.04–24.04 |
+| calls.c dispatch: indirect calls | 1.00× | **2.01×** 2.01–2.01 | **3.33×** 3.33–3.33 | **2.42×** 2.42–2.42 | — | **12.33×** 12.33–12.33 |
+| calls.c interp: bytecode interpreter | 1.00× | **1.11×** 1.11–1.11 | **3.14×** 3.14–3.14 | **2.07×** 2.07–2.07 | — | **25.48×** 25.48–25.48 |
+| calls.c jcc: conditional branches | 1.00× | **0.99×** 0.99–0.99 | **2.75×** 2.75–2.75 | **2.03×** 2.03–2.03 | — | **14.72×** 14.72–14.72 |
+| Zstandard decoder, 0.9 MB × 160 | 1.00× | **1.86×** 1.86–1.86 | **4.77×** 4.77–4.77 | **2.42×** 2.42–2.42 | — | **39.24×** 39.24–39.24 |
+| the same in 4 children of fork(), piped back | 1.00× | **1.99×** 1.99–1.99 | **5.97×** 5.97–5.97 | not possible (no fork) | — | **37.48×** 37.48–37.48 |
 
 ### aarch64, Neoverse-V3, hosted
 
@@ -109,3 +135,29 @@ From spawn to exit, ratio to native:
 | calls.c jcc: conditional branches | 1.00× | **0.98×** 0.98–0.98 | **2.40×** 2.40–2.40 | **1.99×** 1.99–1.99 | — | **6.70×** 6.70–6.70 |
 | Zstandard decoder, 0.9 MB × 160 | 1.00× | **1.19×** 1.19–1.19 | **3.97×** 3.97–3.97 | **1.97×** 1.97–1.97 | — | **27.42×** 27.42–27.42 |
 | the same in 4 children of fork(), piped back | 1.00× | **1.28×** 1.28–1.28 | **4.37×** 4.37–4.37 | not possible (no fork) | — | **27.58×** 27.58–27.58 |
+
+### x86_64, AMD EPYC 9V74 80-Core Processor, hosted
+
+`five-ways-x86_64-amd-epyc-9v74-hosted`: 1 rounds (kept: the newest 10), the last 2026-12-16T13:42:00Z at [`ac5d34565c`](https://github.com/beordle/vmia/actions/runs/49809306132).
+
+Timed pass, ratio to native:
+
+| Workload | 1. native | 2. vmia, native host<br>(the static ELF) | 3. vmia wasm32 channel<br>(vmia.wasm in Node) | 4. plain WASI<br>(Node) | 4. plain WASI<br>(Wasmtime) | 5. vmia, x86-64 ELF<br>in WebAssembly (Node) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| calls.c fib: recursive calls | 1.00× (139 ms) | **1.18×** 1.18–1.18 | **1.67×** 1.67–1.67 | **1.70×** 1.70–1.70 | — | **15.97×** 15.97–15.97 |
+| calls.c dispatch: indirect calls | 1.00× (270 ms) | **1.69×** 1.69–1.69 | **1.83×** 1.83–1.83 | **1.81×** 1.81–1.81 | — | **6.46×** 6.46–6.46 |
+| calls.c interp: bytecode interpreter | 1.00× (334 ms) | **1.22×** 1.22–1.22 | **0.51×** 0.51–0.51 † | **0.88×** 0.88–0.88 † | — | **9.53×** 9.53–9.53 |
+| calls.c jcc: conditional branches | 1.00× (240 ms) | **0.92×** 0.92–0.92 | **2.12×** 2.12–2.12 | **1.95×** 1.95–1.95 | — | **5.88×** 5.88–5.88 |
+| Zstandard decoder, 0.9 MB × 160 | 1.00× (129 ms) | **1.02×** 1.02–1.02 | **2.50×** 2.50–2.50 | **1.72×** 1.72–1.72 | — | **23.49×** 23.49–23.49 |
+| the same in 4 children of fork(), piped back | 1.00× (138 ms) | **1.14×** 1.14–1.14 | **2.97×** 2.97–2.97 † | not possible (no fork) | — | **24.64×** 24.64–24.64 |
+
+From spawn to exit, ratio to native:
+
+| Workload | 1. native | 2. vmia, native host<br>(the static ELF) | 3. vmia wasm32 channel<br>(vmia.wasm in Node) | 4. plain WASI<br>(Node) | 4. plain WASI<br>(Wasmtime) | 5. vmia, x86-64 ELF<br>in WebAssembly (Node) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| calls.c fib: recursive calls | 1.00× | **1.32×** 1.32–1.32 | **2.96×** 2.96–2.96 | **1.89×** 1.89–1.89 | — | **17.28×** 17.28–17.28 |
+| calls.c dispatch: indirect calls | 1.00× | **1.75×** 1.75–1.75 | **2.50×** 2.50–2.50 | **1.92×** 1.92–1.92 | — | **7.27×** 7.27–7.27 |
+| calls.c interp: bytecode interpreter | 1.00× | **1.29×** 1.29–1.29 | **1.16×** 1.16–1.16 | **0.98×** 0.98–0.98 | — | **10.27×** 10.27–10.27 |
+| calls.c jcc: conditional branches | 1.00× | **1.02×** 1.02–1.02 | **2.92×** 2.92–2.92 | **2.12×** 2.12–2.12 | — | **6.98×** 6.98–6.98 |
+| Zstandard decoder, 0.9 MB × 160 | 1.00× | **1.17×** 1.17–1.17 | **4.25×** 4.25–4.25 | **2.02×** 2.02–2.02 | — | **27.82×** 27.82–27.82 |
+| the same in 4 children of fork(), piped back | 1.00× | **1.27×** 1.27–1.27 | **5.47×** 5.47–5.47 | not possible (no fork) | — | **29.31×** 29.31–29.31 |
