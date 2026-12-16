@@ -582,7 +582,8 @@ static int container_component(const char *name, size_t length) {
 
 int darwin_sandbox_container_id(const char *path, char *identity, size_t capacity) {
     static const char users[] = "/Users/", var_db[] = "/private/var/db/", var_dir[] = "/private/var/",
-                      containers[] = "/Library/Containers/";
+                      containers[] = "/Library/Containers/",
+                      group_containers[] = "/Library/Group Containers/";
     const char *home;
     if (!strncmp(path, users, sizeof(users) - 1)) {
         const char *user = path + sizeof(users) - 1;
@@ -597,10 +598,18 @@ int darwin_sandbox_container_id(const char *path, char *identity, size_t capacit
         home = strchr(acct, '/');
         if (!home || !container_component(acct, (size_t)(home - acct))) return 0;
     } else return 0;
-    if (strncmp(home, containers, sizeof(containers) - 1)) return 0;
-    const char *name = home + sizeof(containers) - 1, *end = strchr(name, '/');
-    if (!end || strcmp(end, "/Data")) return 0;
-    size_t length = (size_t)(end - name);
+    const char *name;
+    size_t length;
+    if (!strncmp(home, containers, sizeof(containers) - 1)) {
+        name = home + sizeof(containers) - 1;
+        const char *end = strchr(name, '/');
+        if (!end || strcmp(end, "/Data")) return 0;
+        length = (size_t)(end - name);
+    } else if (!strncmp(home, group_containers, sizeof(group_containers) - 1)) {
+        name = home + sizeof(group_containers) - 1;
+        if (strchr(name, '/')) return 0;
+        length = strlen(name);
+    } else return 0;
     if (length >= capacity || !container_component(name, length)) return 0;
     memcpy(identity, name, length);
     identity[length] = 0;

@@ -79,7 +79,7 @@ enum {
     KERNEL_DARWIN_COALITION_TYPES = 2,
     KERNEL_DARWIN_COALITIONS = 4096,
     KERNEL_DARWIN_SANDBOX_SLOTS = 256,
-    KERNEL_DARWIN_SANDBOX_BYTES = 49152,
+    KERNEL_DARWIN_SANDBOX_POOL_BYTES = 4 * 1024 * 1024,
     KERNEL_DARWIN_ENTITLEMENTS_BYTES = 32768,
     KERNEL_PID_NS_DEPTH = 32,
     KERNEL_PID_NAMESPACES = 128,
@@ -406,8 +406,8 @@ typedef struct {
 } KernelProcessWatch;
 
 typedef struct {
-    uint16_t references, size;
-    uint8_t bytes[KERNEL_DARWIN_SANDBOX_BYTES];
+    uint32_t offset, size;
+    uint16_t references, reserved;
 } KernelDarwinSandboxPolicy;
 
 typedef struct {
@@ -463,6 +463,7 @@ typedef struct {
     _Atomic uint32_t darwin_remote_map_pending;
     KernelDarwinRemoteMap darwin_remote_maps[KERNEL_DARWIN_REMOTE_MAPS];
     KernelDarwinSandboxPolicy darwin_sandbox_policies[KERNEL_DARWIN_SANDBOX_SLOTS];
+    uint8_t darwin_sandbox_pool[KERNEL_DARWIN_SANDBOX_POOL_BYTES];
     KernelDarwinEntitlements darwin_entitlements[KERNEL_PID_SLOTS]; // indexed by process record slot
     // Signals sent to processes, by the slot of the receiver's process record, from a pool:
     // queued[0..queued_used) have been handed out, the free ones are listed from queued_free.
@@ -676,7 +677,7 @@ int kernel_ptable_darwin_signature(KernelProcessTable *table, int32_t observer, 
 int kernel_ptable_check_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, int32_t version,
                                      unsigned operation, unsigned filter, const char *argument, const char *mount_path);
 int kernel_ptable_capture_darwin_sandbox(KernelProcessTable *table, int32_t observer, int32_t pid, uint32_t version,
-                                        KernelDarwinSandboxPolicy *snapshot, int *platform);
+                                        uint8_t *out, size_t capacity, size_t *out_size, int *platform);
 enum KernelDarwinSandboxPathOp {
     KERNEL_DARWIN_SANDBOX_FLAGS, KERNEL_DARWIN_SANDBOX_UNLINK, KERNEL_DARWIN_SANDBOX_CREATE,
     KERNEL_DARWIN_SANDBOX_READ_DATA, KERNEL_DARWIN_SANDBOX_WRITE_DATA,

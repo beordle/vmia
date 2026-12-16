@@ -13353,17 +13353,20 @@ static int darwin_container_extension(KernelTask *task, const DarwinHost *darwin
     if (error) return error;
     int read_only = !strcmp(name, "com.apple.app-sandbox.read");
     int writable = !strcmp(name, "com.apple.app-sandbox.read-write");
-    const DarwinSandboxFile file = {.path = canonical, .mount_path = mount_path, .mode = 0040000};
-    unsigned sbx_op = writable ? KERNEL_DARWIN_SANDBOX_WRITE_DATA : KERNEL_DARWIN_SANDBOX_READ_DATA;
-    int access = kernel_ptable_darwin_sandbox_file(table, pid, sbx_op, &file);
-    if (access) return access < 0 ? access : -LINUX_EPERM;
+    int is_app_group = !strcmp(name, "com.apple.sandbox.application-group");
+    if (!(is_app_group && darwin_has_entitlement(task, "com.apple.private.security.appcontainer-authority"))) {
+        const DarwinSandboxFile file = {.path = canonical, .mount_path = mount_path, .mode = 0040000};
+        unsigned sbx_op = writable ? KERNEL_DARWIN_SANDBOX_WRITE_DATA : KERNEL_DARWIN_SANDBOX_READ_DATA;
+        int access = kernel_ptable_darwin_sandbox_file(table, pid, sbx_op, &file);
+        if (access) return access < 0 ? access : -LINUX_EPERM;
+    }
     char ext[KERNEL_DARWIN_FILE_EXTENSION_TOKEN];
     if (guest_memory_prefix(memory, (GuestAddress){request.output}, sizeof(ext), GUEST_WRITE) != sizeof(ext))
         return -LINUX_EFAULT;
     uint8_t bytes[(sizeof(ext) - 1) / 2];
     darwin->entropy(bytes, sizeof(bytes));
     darwin_hex_encode(bytes, sizeof(bytes), ext);
-    int32_t target_pid = (request.flags & 0x10000u) ? (int32_t)request.pid : 0;
+    int32_t target_pid = (request.flags & (0x10000u | 0x20000u)) ? (int32_t)request.pid : 0;
     uint32_t target_version = (request.flags & 0x20000u) ? (uint32_t)request.version : 0;
     error = kernel_ptable_issue_darwin_extension(table, pid, target_pid, target_version, canonical, !read_only, ext);
     if (error) return error;
@@ -13431,7 +13434,7 @@ static int darwin_sandbox_apply(KernelTask *task, const DarwinHost *darwin, uint
             return -LINUX_EFAULT;
     }
     KernelProcessTable *table = kernel_cred_table(task->process);
-    if (request.size > KERNEL_DARWIN_SANDBOX_BYTES) {
+    if (request.size > DARWIN_SANDBOX_PROFILE_MAX) {
         if (table && (table->records->flags & KERNEL_PID_TABLE_DARWIN_UNSANDBOXED))
             return kernel_ptable_install_darwin_sandbox(table, task->process->pid, NULL, (size_t)request.size);
         if (darwin && darwin->diag_log)
@@ -13483,7 +13486,7 @@ static int darwin_sandbox_builtin(KernelTask *task, const DarwinHost *darwin, ui
     int result = guest_copy_string(memory, request.name, name, sizeof(name));
     if (result) return result;
     if (!install) return darwin->sandbox_builtin(name, NULL, NULL);
-    size = KERNEL_DARWIN_SANDBOX_BYTES;
+    size = DARWIN_SANDBOX_PROFILE_MAX;
     uint8_t *bytes = malloc(size);
     if (!bytes) return -LINUX_ENOMEM;
     result = darwin->sandbox_builtin(name, bytes, &size);
@@ -13506,7 +13509,8 @@ typedef struct DarwinSandboxReference {
     uint64_t handle;
     int32_t pid, version;
     int platform;
-    KernelDarwinSandboxPolicy policy;
+    uint8_t *bytes;
+    size_t size;
 } DarwinSandboxReference;
 
 // distnoted treats a negative reference as permission to omit the check.
@@ -13528,6 +13532,7 @@ static void darwin_sandbox_references_clear(DarwinAbiState *state) {
     while (state->sandbox_references) {
         DarwinSandboxReference *reference = state->sandbox_references;
         state->sandbox_references = reference->next;
+        free(reference->bytes);
         free(reference);
     }
     state->sandbox_reference_count = 0;
@@ -13543,16 +13548,34 @@ static int darwin_sandbox_reference_retain(KernelTask *task, uint64_t address) {
     DarwinSandboxReference *reference = NULL;
     if (request.pid && request.pid <= INT32_MAX && request.version && request.version <= INT32_MAX &&
         state->sandbox_reference_count < KERNEL_PID_SLOTS && state->last_sandbox_reference < handle - 1) {
-        reference = malloc(sizeof(*reference));
-        if (reference && kernel_ptable_capture_darwin_sandbox(kernel_cred_table(task->process), task->process->pid,
-                (int32_t)request.pid, (uint32_t)request.version, &reference->policy, &reference->platform)) {
-            free(reference);
-            reference = NULL;
+        KernelProcessTable *table = kernel_cred_table(task->process);
+        size_t size = 0;
+        int platform = 0;
+        if (!kernel_ptable_capture_darwin_sandbox(table, task->process->pid,
+                (int32_t)request.pid, (uint32_t)request.version, NULL, 0, &size, &platform)) {
+            reference = calloc(1, sizeof(*reference));
+            if (reference) {
+                reference->platform = platform;
+                reference->size = size;
+                if (size) {
+                    reference->bytes = malloc(size);
+                    if (!reference->bytes || kernel_ptable_capture_darwin_sandbox(table, task->process->pid,
+                            (int32_t)request.pid, (uint32_t)request.version, reference->bytes, size, &size,
+                            &reference->platform)) {
+                        free(reference->bytes);
+                        free(reference);
+                        reference = NULL;
+                    } else {
+                        reference->size = size;
+                    }
+                }
+            }
         }
         if (reference) handle = ++state->last_sandbox_reference;
     }
     int result = guest_copy_out(memory, request.output, &handle, sizeof(handle));
     if (result || !reference) {
+        if (reference) free(reference->bytes);
         free(reference);
         return result;
     }
@@ -13575,6 +13598,7 @@ static int darwin_sandbox_reference_release(KernelTask *task, uint64_t address) 
     if (!*slot) return -LINUX_ESRCH;
     DarwinSandboxReference *reference = *slot;
     *slot = reference->next;
+    free(reference->bytes);
     free(reference);
     --state->sandbox_reference_count;
     return 0;
@@ -13586,7 +13610,7 @@ static int darwin_sandbox_reference_check(KernelTask *task, uint64_t handle, uns
     if (handle == DARWIN_SANDBOX_DENIED_REFERENCE) return 1;
     const DarwinSandboxReference *reference = *darwin_sandbox_reference_slot(&task->process->darwin, handle);
     if (!reference) return -LINUX_ESRCH;
-    int result = darwin_sandbox_query_decision(reference->policy.bytes, reference->policy.size,
+    int result = darwin_sandbox_query_decision(reference->bytes, reference->size,
         reference->platform ? DARWIN_SANDBOX_PLATFORM : DARWIN_SANDBOX_PLATFORM_UNKNOWN, operation, filter,
         argument, mount_path);
     if (result) return result;
