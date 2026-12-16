@@ -20,6 +20,61 @@ const VALTYPE_V128 = 0x7b;
 const LOOP_FUEL_BUDGET = 1000000;
 const NR_VMIA_FUEL_YIELD = 0x564d0005;
 
+export const VMIA_META_NEEDS_ASYNC = 0x01;
+export const VMIA_META_HAS_BITSET = 0x02;
+export const VMIA_META_PRE_INSTRUMENTED = 0x04;
+export const VMIA_META_SINGLE_THREADED = 0x08;
+export const VMIA_META_HAS_LOOP_FUEL = 0x10;
+export const VMIA_META_HAS_FPCAST_EMU = 0x20;
+
+export function readVmiaMeta(bytes) {
+  const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (buf.length < 8 || buf[0] !== 0x00 || buf[1] !== 0x61 || buf[2] !== 0x73 || buf[3] !== 0x6d) return null;
+  let pos = 8;
+  while (pos < buf.length) {
+    const id = buf[pos++];
+    let size; [size, pos] = readUleb(buf, pos);
+    const dataEnd = pos + size;
+    if (id === 0 && size >= 22) {
+      let p = pos;
+      let nlen; [nlen, p] = readUleb(buf, p);
+      if (nlen === 9 && p + 9 + 12 <= dataEnd &&
+          buf[p] === 0x76 && buf[p + 1] === 0x6d && buf[p + 2] === 0x69 && buf[p + 3] === 0x61 &&
+          buf[p + 4] === 0x2e && buf[p + 5] === 0x6d && buf[p + 6] === 0x65 && buf[p + 7] === 0x74 && buf[p + 8] === 0x61) {
+        p += 9;
+        if (buf[p] === 0x56 && buf[p + 1] === 0x4d && buf[p + 2] === 0x49 && buf[p + 3] === 0x41) {
+          const dv = new DataView(buf.buffer, buf.byteOffset + p, dataEnd - p);
+          return {
+            flags: dv.getUint32(4, true),
+            asyncBase: dv.getUint32(8, true),
+            bitset: buf.subarray(p + 12, dataEnd),
+          };
+        }
+      }
+    }
+    pos = dataEnd;
+  }
+  return null;
+}
+
+function makeVmiaMetaSection(flags, asyncBase = 0) {
+  const name = [0x76, 0x6d, 0x69, 0x61, 0x2e, 0x6d, 0x65, 0x74, 0x61]; // "vmia.meta"
+  const payload = new Uint8Array(1 + name.length + 12);
+  payload[0] = name.length;
+  payload.set(name, 1);
+  const off = 1 + name.length;
+  payload[off] = 0x56; payload[off + 1] = 0x4d; payload[off + 2] = 0x49; payload[off + 3] = 0x41; // "VMIA"
+  const dv = new DataView(payload.buffer, off, 12);
+  dv.setUint32(4, flags >>> 0, true);
+  dv.setUint32(8, asyncBase >>> 0, true);
+  const hdr = [0];
+  writeUleb(hdr, payload.length);
+  const out = new Uint8Array(hdr.length + payload.length);
+  out.set(hdr, 0);
+  out.set(payload, hdr.length);
+  return out;
+}
+
 function readUleb(buf, pos) {
   let val = 0, shift = 0;
   while (true) {
@@ -1272,8 +1327,25 @@ function shiftGlobalRefsInExport(buf, exportSec, minIdx) {
   return new Uint8Array([...hdr, ...out]);
 }
 
-export function instrumentNativeWasm(bytes) {
+export function instrumentNativeWasm(bytes, options = {}) {
   const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  // 0ms fastBypass for offline pre-instrumented modules (marked with VMIA_META_PRE_INSTRUMENTED)
+  const fastMeta = readVmiaMeta(buf);
+  if (fastMeta && (fastMeta.flags & VMIA_META_PRE_INSTRUMENTED) !== 0) {
+    return {
+      bytes: buf,
+      dynamicAsyncBase: fastMeta.asyncBase === 0,
+      asyncBase: fastMeta.asyncBase,
+      instrumented: true,
+      fpCastEmu: (fastMeta.flags & VMIA_META_HAS_FPCAST_EMU) !== 0,
+      singleThreaded: (fastMeta.flags & VMIA_META_SINGLE_THREADED) !== 0,
+      hasLoopFuel: (fastMeta.flags & VMIA_META_HAS_LOOP_FUEL) !== 0,
+      stats: {
+        hasMeta: true, fastBypass: true, preInstrumented: true,
+        totalFuncs: 0, rewrittenFuncs: 0, passthroughBytes: 0, totalCodeBytes: 0,
+      },
+    };
+  }
   const sections = parseSections(buf);
 
   const types = [];
@@ -1388,19 +1460,25 @@ export function instrumentNativeWasm(bytes) {
   }
 
   // Only enable loop-header fuel preemption for multithreaded guests (modules exporting __vmia_thread_entry),
-  // keeping single-threaded pure compute functions on zero-cost raw memcpy passthrough.
+  // unless explicitly overridden by options.singleThreaded or vmia.meta SINGLE_THREADED flag.
   let enableLoopFuel = false;
-  const exportSec0 = sections.find(s => s.id === 7);
-  if (exportSec0) {
-    let ep = exportSec0.dataStart;
-    let ec; [ec, ep] = readUleb(buf, ep);
-    for (let ei = 0; ei < ec; ++ei) {
-      let nlen; [nlen, ep] = readUleb(buf, ep);
-      const name = new TextDecoder().decode(buf.subarray(ep, ep + nlen));
-      ep += nlen;
-      const kind = buf[ep++];
-      [, ep] = readUleb(buf, ep);
-      if (kind === 0 && name === '__vmia_thread_entry') { enableLoopFuel = true; break; }
+  if (options.singleThreaded === true || (meta && (meta.flags & VMIA_META_SINGLE_THREADED) !== 0)) {
+    enableLoopFuel = false;
+  } else if (options.singleThreaded === false) {
+    enableLoopFuel = true;
+  } else {
+    const exportSec0 = sections.find(s => s.id === 7);
+    if (exportSec0) {
+      let ep = exportSec0.dataStart;
+      let ec; [ec, ep] = readUleb(buf, ep);
+      for (let ei = 0; ei < ec; ++ei) {
+        let nlen; [nlen, ep] = readUleb(buf, ep);
+        const name = new TextDecoder().decode(buf.subarray(ep, ep + nlen));
+        ep += nlen;
+        const kind = buf[ep++];
+        [, ep] = readUleb(buf, ep);
+        if (kind === 0 && name === '__vmia_thread_entry') { enableLoopFuel = true; break; }
+      }
     }
   }
 
@@ -1571,6 +1649,12 @@ export function instrumentNativeWasm(bytes) {
       parts.push(makeFuelOnlyGlobalSection());
       emittedGlobalSec = true;
     }
+    if (options.emitMeta && sec.id === 0) {
+      // Drop any stale vmia.meta section when emitting a fresh pre-instrumented vmia.meta
+      let p = sec.dataStart;
+      let nlen; [nlen, p] = readUleb(buf, p);
+      if (nlen === 9 && new TextDecoder().decode(buf.subarray(p, p + 9)) === 'vmia.meta') continue;
+    }
     if (sec.id === 2) parts.push(newImportSec);
     else if (sec.id === 6 && (needGlobalShift || enableLoopFuel)) {
       parts.push(shiftGlobalRefsInGlobal(buf, sec, asyncGlobalIdx, enableLoopFuel));
@@ -1583,6 +1667,13 @@ export function instrumentNativeWasm(bytes) {
     else parts.push(buf.subarray(sec.start, sec.end));
   }
   if (!emittedGlobalSec) parts.push(makeFuelOnlyGlobalSection());
+  if (options.emitMeta) {
+    let metaFlags = VMIA_META_NEEDS_ASYNC | VMIA_META_PRE_INSTRUMENTED;
+    if (enableLoopFuel) metaFlags |= VMIA_META_HAS_LOOP_FUEL;
+    else metaFlags |= VMIA_META_SINGLE_THREADED;
+    if (options.fpCastEmu) metaFlags |= VMIA_META_HAS_FPCAST_EMU;
+    parts.push(makeVmiaMetaSection(metaFlags, 0));
+  }
   let totalLen = 0;
   for (const part of parts) totalLen += part.length;
   const out = new Uint8Array(totalLen);
@@ -1594,6 +1685,9 @@ export function instrumentNativeWasm(bytes) {
     dynamicAsyncBase: true,
     asyncBase: 0,
     instrumented: rewrittenFuncs > 0,
-    stats: {hasMeta: !!meta, fastBypass: false, totalFuncs: numDefined, rewrittenFuncs, passthroughBytes, totalCodeBytes},
+    fpCastEmu: !!options.fpCastEmu,
+    singleThreaded: !enableLoopFuel,
+    hasLoopFuel: enableLoopFuel,
+    stats: {hasMeta: !!meta || !!options.emitMeta, fastBypass: false, preInstrumented: !!options.emitMeta, totalFuncs: numDefined, rewrittenFuncs, passthroughBytes, totalCodeBytes},
   };
 }

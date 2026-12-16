@@ -14,7 +14,10 @@ import {chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {Vmia} from '../../runtime/embed/js/vmia.mjs';
-import {instrumentNativeWasm} from '../../runtime/embed/js/wasm_stream_instrument.mjs';
+import {
+  instrumentNativeWasm, readVmiaMeta,
+  VMIA_META_PRE_INSTRUMENTED, VMIA_META_SINGLE_THREADED, VMIA_META_HAS_LOOP_FUEL,
+} from '../../runtime/embed/js/wasm_stream_instrument.mjs';
 
 const [, , wasmPath, zigBin, tmpArg] = process.argv;
 if (!wasmPath || !zigBin || !tmpArg) {
@@ -577,4 +580,64 @@ if (supportsTryTable) {
   assert.match(r.stdout, /zero_syscall_spin_ok/);
 }
 
-console.log('wasm: native wasm32 threads + O(1) waitqueue + set_tid_address + spin/fuel preemption + SIMD128 + EH (try_table & catch <tag>) ok');
+// 8. Offline pre-instrumentation via preinstrument_wasm.mjs + 0ms runtime fastBypass (both MT loop-fuel and ST)
+{
+  const preMtOut = join(rootDir, 'bin', 'mt_zero_syscall_spin_pre.wasm');
+  execFileSync(process.execPath, [
+    join(repo, 'runtime/tools/preinstrument_wasm.mjs'),
+    '--multi-thread',
+    join(rootDir, 'bin', 'mt_zero_syscall_spin.wasm'),
+    preMtOut,
+  ], {stdio: 'pipe'});
+  chmodSync(preMtOut, 0o755);
+  const preMtMeta = readVmiaMeta(readFileSync(preMtOut));
+  assert.ok(preMtMeta && (preMtMeta.flags & VMIA_META_PRE_INSTRUMENTED), 'MT pre-instrumented must set PRE_INSTRUMENTED');
+  assert.ok((preMtMeta.flags & VMIA_META_HAS_LOOP_FUEL) !== 0, 'MT pre-instrumented must set HAS_LOOP_FUEL');
+  assert.equal((preMtMeta.flags & VMIA_META_SINGLE_THREADED), 0, 'MT pre-instrumented must not set SINGLE_THREADED');
+
+  const preStOut = join(rootDir, 'bin', 'simd128_async_pre_st.wasm');
+  execFileSync(process.execPath, [
+    join(repo, 'runtime/tools/preinstrument_wasm.mjs'),
+    '--single-thread',
+    join(rootDir, 'bin', 'simd128_async.wasm'),
+    preStOut,
+  ], {stdio: 'pipe'});
+  chmodSync(preStOut, 0o755);
+  const preStMeta = readVmiaMeta(readFileSync(preStOut));
+  assert.ok(preStMeta && (preStMeta.flags & VMIA_META_PRE_INSTRUMENTED), 'ST pre-instrumented must set PRE_INSTRUMENTED');
+  assert.ok((preStMeta.flags & VMIA_META_SINGLE_THREADED) !== 0, 'ST pre-instrumented must set SINGLE_THREADED');
+  assert.equal((preStMeta.flags & VMIA_META_HAS_LOOP_FUEL), 0, 'ST pre-instrumented must not set HAS_LOOP_FUEL');
+
+  // Re-pack with the pre-instrumented binaries and verify 0ms fastBypass at runtime!
+  const packPrePath = join(tmpDir, 'rootfs_pre.pack');
+  execFileSync('python3', [join(repo, 'runtime/tools/pack_rootfs.py'), rootDir, packPrePath], {stdio: 'pipe'});
+  const packPreBytes = readFileSync(packPrePath);
+
+  async function runPreGuest(prog) {
+    let out = '', err = '';
+    let stats = null;
+    const dec = new TextDecoder();
+    const vmia = await Vmia.load(vmiaBytes, {
+      stdout: b => { out += dec.decode(b, {stream: true}); },
+      stderr: b => { err += dec.decode(b, {stream: true}); },
+      nativeWasmStats: s => { stats = s; },
+    });
+    vmia.image('root', packPreBytes);
+    const status = await vmia.run(['run', '--root', 'root', prog]);
+    return {status, stdout: out, stderr: err, stats};
+  }
+
+  const rMt = await runPreGuest('/bin/mt_zero_syscall_spin_pre.wasm');
+  assert.equal(rMt.status, 0, `pre-instrumented MT failed: status=${rMt.status} err=${rMt.stderr}`);
+  assert.match(rMt.stdout, /zero_syscall_spin_ok/);
+  assert.equal(rMt.stats?.fastBypass, true, 'pre-instrumented MT must hit 0ms fastBypass');
+  assert.equal(rMt.stats?.preInstrumented, true, 'pre-instrumented MT must report preInstrumented=true');
+
+  const rSt = await runPreGuest('/bin/simd128_async_pre_st.wasm');
+  assert.equal(rSt.status, 0, `pre-instrumented ST failed: status=${rSt.status} err=${rSt.stderr}`);
+  assert.match(rSt.stdout, /simd=1 fd=35/);
+  assert.equal(rSt.stats?.fastBypass, true, 'pre-instrumented ST must hit 0ms fastBypass');
+  assert.equal(rSt.stats?.preInstrumented, true, 'pre-instrumented ST must report preInstrumented=true');
+}
+
+console.log('wasm: native wasm32 threads + O(1) waitqueue + set_tid_address + spin/fuel preemption + SIMD128 + EH (try_table & catch <tag>) + offline preinstrument fastBypass ok');

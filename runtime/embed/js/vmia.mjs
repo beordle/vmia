@@ -68,7 +68,9 @@
 // memory), `vmia run --gpu ...` gives the guest /dev/dri/renderD128. Without one, --gpu fails.
 import {netImports} from './net.mjs';
 import {emulateFpCasts} from './wasm_fpcast_emu.mjs';
-import {instrumentNativeWasm} from './wasm_stream_instrument.mjs';
+import {
+  instrumentNativeWasm, readVmiaMeta, VMIA_META_PRE_INSTRUMENTED, VMIA_META_HAS_FPCAST_EMU,
+} from './wasm_stream_instrument.mjs';
 import {parseDylinkSection, WasmDylinkContext} from './wasm_dylink.mjs';
 
 const STEP_WAIT = -1n; // instance_step (core/instance/launch.h): nothing to do until an event
@@ -501,8 +503,12 @@ export class Vmia {
     let childPtr = 0;
     try {
       const rawBytes = this.#bytes().slice(ptr, ptr + size);
-      const fpBytes = emulateFpCasts(rawBytes);
-      const fpCastEmu = fpBytes !== rawBytes;
+      const preMeta = readVmiaMeta(rawBytes);
+      const isPreInstrumented = !!(preMeta && (preMeta.flags & VMIA_META_PRE_INSTRUMENTED));
+      const fpBytes = isPreInstrumented ? rawBytes : emulateFpCasts(rawBytes);
+      const fpCastEmu = isPreInstrumented
+        ? !!(preMeta.flags & VMIA_META_HAS_FPCAST_EMU)
+        : (fpBytes !== rawBytes);
       const res = instrumentNativeWasm(fpBytes);
       this.#output.nativeWasmStats?.(res.stats, rawBytes.length, res.bytes.length);
       const mod = new WebAssembly.Module(res.bytes);
