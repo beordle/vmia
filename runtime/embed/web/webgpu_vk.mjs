@@ -797,6 +797,56 @@ export class WebGPUVk {
     return 0;
   }
 
+  copyImageToBuffer(imgId, bufId, x, y, width, height, bytesPerRow, dstOff = 0, wake = null) {
+    const img = this.#images.get(imgId);
+    const buf = this.#buffers.get(bufId);
+    if (!img || !buf) return -22;
+    this.flushFrame();
+    const ox = Math.min(x >>> 0, img.width);
+    const oy = Math.min(y >>> 0, img.height);
+    const w = Math.min(width >>> 0, img.width - ox);
+    const h = Math.min(height >>> 0, img.height - oy);
+    if (w === 0 || h === 0) return 0;
+    const bpp = webgpuFormatBytesPerPixel(img.format);
+    const rowBytes = w * bpp;
+    const bpr = Math.max(bytesPerRow >>> 0, rowBytes);
+    const alignedBpr = Math.max(256, Math.ceil(bpr / 256) * 256);
+    const stageSize = alignedBpr * h;
+    const enc = this.#device.createCommandEncoder();
+    if (typeof enc.copyTextureToBuffer !== 'function') return 0;
+    const stage = this.#device.createBuffer({
+      size: stageSize,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    enc.copyTextureToBuffer(
+      {texture: img.texture, origin: [ox, oy, 0]},
+      {buffer: stage, bytesPerRow: alignedBpr, rowsPerImage: h},
+      [w, h, 1],
+    );
+    this.#device.queue.submit([enc.finish()]);
+    const off = dstOff >>> 0;
+    if (typeof stage.mapAsync === 'function') {
+      this.#pendingReads++;
+      stage.mapAsync(globalThis.GPUMapMode ? GPUMapMode.READ : 1).then(() => {
+        const mapped = new Uint8Array(stage.getMappedRange());
+        for (let row = 0; row < h; ++row) {
+          const dstStart = off + row * bpr;
+          if (dstStart + rowBytes <= buf.shadow.byteLength) {
+            buf.shadow.set(mapped.subarray(row * alignedBpr, row * alignedBpr + rowBytes), dstStart);
+          }
+        }
+        if (typeof stage.unmap === 'function') stage.unmap();
+      }).catch(() => {}).finally(() => {
+        stage.destroy();
+        this.#pendingReads--;
+        if (this.#pendingReads === 0 && wake) wake();
+      });
+    } else {
+      stage.destroy();
+    }
+    return 0;
+  }
+
   createGraphicsPipeline(id, desc) {
     const vs = this.#shaders.get(desc.vsShaderId);
     const fs = this.#shaders.get(desc.fsShaderId);
@@ -1446,6 +1496,8 @@ export class WebGPUVk {
       vk_create_sampler: (id, mag, min, au, av) => this.createSampler(id >>> 0, mag >>> 0, min >>> 0, au >>> 0, av >>> 0),
       vk_destroy_sampler: id => this.destroySampler(id >>> 0),
       vk_copy_buffer_to_image: (bid, iid, w, h, bpr) => this.copyBufferToImage(bid >>> 0, iid >>> 0, w >>> 0, h >>> 0, bpr >>> 0),
+      vk_copy_image_to_buffer: (iid, bid, x, y, w, h, bpr, off) =>
+        this.copyImageToBuffer(iid >>> 0, bid >>> 0, x >>> 0, y >>> 0, w >>> 0, h >>> 0, bpr >>> 0, off >>> 0, wake),
       vk_create_graphics_pipeline: descPtr => {
         const view = dv();
         const p = descPtr >>> 0;

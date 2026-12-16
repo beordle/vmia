@@ -94,7 +94,15 @@ const mockDevice = {
     return {code: desc.code};
   },
   createBuffer(desc) {
-    return {desc, destroy() {}};
+    const backing = new Uint8Array(desc.size || 256);
+    return {
+      desc,
+      backing,
+      mapAsync() { return Promise.resolve(); },
+      getMappedRange() { return backing.buffer; },
+      unmap() {},
+      destroy() {},
+    };
   },
   createBindGroup(desc) {
     log.push({op: 'createBindGroup', entries: desc.entries.length});
@@ -140,6 +148,13 @@ const mockDevice = {
       },
       copyBufferToBuffer() { log.push({op: 'copyBufferToBuffer'}); },
       copyTextureToTexture() { log.push({op: 'copyTextureToTexture'}); },
+      copyTextureToBuffer(src, dst, size) {
+        log.push({op: 'copyTextureToBuffer', origin: src.origin, bytesPerRow: dst.bytesPerRow, size});
+        // Fill 2 rows of 2x2 RGBA8 pixels (8 bytes/row) into aligned staging buffer
+        const bpr = dst.bytesPerRow;
+        dst.buffer.backing.set([0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44], 0);
+        dst.buffer.backing.set([0xaa, 0xbb, 0xcc, 0xdd, 0x55, 0x66, 0x77, 0x88], bpr);
+      },
       finish() { return {cmdBuf: true}; },
     };
   },
@@ -293,4 +308,22 @@ assert.equal(log.filter(e => e.op === 'copyTextureToTexture').length, 1);
 assert.equal(log.filter(e => e.op === 'draw' && e.vc === 3).length, 1, 'Expected fullscreen-triangle blit draw');
 assert.equal(log.filter(e => e.op === 'submit').length, 1, 'Expected resolve + 2 blits batched in 1 submit');
 
-console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + Viewport/Scissor + CommandEncoder batching + BindGroup cache) ok');
+// 6. Exercise copyImageToBuffer (glReadPixels / GPU picking readback with 256B row stride unpacking)
+log.length = 0;
+assert.equal(vk.createBuffer(80, 128), 0);
+let readbackWoken = false;
+assert.equal(vk.copyImageToBuffer(61, 80, 4, 8, 2, 2, 8, 16, () => { readbackWoken = true; }), 0);
+await new Promise(r => setTimeout(r, 0));
+assert.equal(readbackWoken, true, 'Expected wake callback after copyImageToBuffer readback');
+const c2b = log.find(e => e.op === 'copyTextureToBuffer');
+assert.deepEqual(c2b.origin, [4, 8, 0]);
+assert.equal(c2b.bytesPerRow, 256);
+const mem = new WebAssembly.Memory({initial: 1});
+const imp = vk.imports(() => mem);
+assert.equal(imp.vk_read_buffer(80, 16, 0, 0, 16), 0);
+assert.deepEqual(
+  Array.from(new Uint8Array(mem.buffer, 0, 16)),
+  [0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd, 0x55, 0x66, 0x77, 0x88],
+);
+
+console.log('vk: naga spv-in (incl. UNIFORM_TEXEL_BUFFER) + WebGPUVk graphics (Blend/Cull/Stencil + MRT + MSAA/Resolve + Blit + CopyImageToBuffer + Viewport/Scissor + CommandEncoder batching + BindGroup cache) ok');
