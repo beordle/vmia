@@ -467,8 +467,15 @@ static int seed_opaque_if_inaccessible(DirFs *lower_dir, int upper, const char *
     int err = dir_fs_ops.open(lower_dir, dir_fs_root(lower_dir), target, KOPEN_DIRECTORY | KOPEN_NOFOLLOW, 0,
                               NULL, &opened);
     if (!err) {
+        // macOS DataVault directories (e.g. drwx---r-x root:wheel) allow open(O_DIRECTORY)
+        // on the unprivileged host, then fail getdirentries64 with EPERM. Probe getdents too.
+        unsigned char probe[4096];
+        int64_t listed = opened.resource.ops && opened.resource.ops->getdents
+            ? opened.resource.ops->getdents(opened.resource.metadata, probe, sizeof(probe))
+            : 0;
         guest_resource_close(opened.resource);
-        return 0;
+        if (listed >= 0) return 0;
+        err = (int)listed;
     }
     if (err != -LINUX_EACCES && err != -LINUX_EPERM) return 0;
     for (size_t i = 0; i < nparents; ++i)
@@ -539,6 +546,12 @@ static int prepare_darwin_upper(Rootfs *fs, int upper) {
         return -1;
     const char *sa_parents[] = {"private", "private/var", "private/var/db"};
     if (seed_opaque_if_inaccessible(lower_dir, upper, sa_parents, 3, "private/var/db/securityagent"))
+        return -1;
+    if (seed_opaque_if_inaccessible(lower_dir, upper, sa_parents, 3, "private/var/db/com.apple.security.cryptexd"))
+        return -1;
+    const char *preboot_parents[] = {"System", "System/Volumes", "System/Volumes/Preboot"};
+    if (seed_opaque_if_inaccessible(lower_dir, upper, preboot_parents, 3,
+                                    "System/Volumes/Preboot/com.apple.security.cryptexd"))
         return -1;
     // Isolate /private/var/db/mds/system so guest securityd creates its own clean MDS lock/db
     // instead of colliding with live host .fl* lockfiles on the lower layer.

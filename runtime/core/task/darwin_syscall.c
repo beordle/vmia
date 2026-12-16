@@ -14024,7 +14024,7 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
            MEMSIZE, HW_NCPU, HW_MODEL, HW_MACHINE, HW_PRODUCT, HW_TARGET, HW_TARGETTYPE,
            HW_CPUTYPE, HW_CPUSUBTYPE, HW_CPUFAMILY, HW_OPTIONAL_ARM64, HW_CPU64BIT_CAPABLE,
            SANDBOX_SENTINEL, PRNG_RESEED, PRNG_SCHED_RESEED,
-           PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT, WILLSHUTDOWN };
+           PRNG_SCHED_MAX_SAMPLES, HV_VMM_PRESENT, WILLSHUTDOWN, SAFEBOOT, VFS_VFSIDLIST };
     static const int guest_mibs[][2] = {
         [OSTYPE] = {1, 1},   // CTL_KERN, KERN_OSTYPE
         [VERSION] = {1, 4},  // CTL_KERN, KERN_VERSION
@@ -14042,6 +14042,8 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [PRNG_SCHED_MAX_SAMPLES] = {1, 0x10006}, // VMIA's number for kern.prng.scheduled_reseed_max_sample_count
         [HV_VMM_PRESENT] = {1, 0x10007}, // VMIA's number for kern.hv_vmm_present
         [WILLSHUTDOWN] = {1, 0x10008},   // VMIA's number for kern.willshutdown
+        [SAFEBOOT] = {1, 0x10009},       // VMIA's number for kern.safeboot
+        [VFS_VFSIDLIST] = {14, 0x10001}, // VMIA's number for vfs.generic.vfsidlist
         [NETBOOT] = {1, 40},  // CTL_KERN, KERN_NETBOOT
         [MEMPATH] = {6, 0x10000}, // VMIA's number for the dynamically assigned hw.mempath
         [MEMSIZE] = {6, 24},  // CTL_HW, HW_MEMSIZE
@@ -14086,6 +14088,8 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
         [PRNG_SCHED_MAX_SAMPLES] = "kern.prng.scheduled_reseed_max_sample_count",
         [HV_VMM_PRESENT] = "kern.hv_vmm_present",
         [WILLSHUTDOWN] = "kern.willshutdown",
+        [SAFEBOOT] = "kern.safeboot",
+        [VFS_VFSIDLIST] = "vfs.generic.vfsidlist",
     };
     int mib[DARWIN_CTL_MAXNAME];
     size_t count = (size_t)args[1];
@@ -14211,15 +14215,41 @@ static int darwin_sysctl(KernelTask *task, const DarwinHost *darwin, const uint6
             uint64_t page_size = memory->page_size;
             length = sizeof(page_size);
             memcpy(output, &page_size, length);
+        } else if (i == VFS_VFSIDLIST) {
+            KernelFiles *files = task->process->files;
+            size_t max_entries = sizeof(output) / (2 * sizeof(int32_t));
+            int32_t fsids[KERNEL_MOUNT_MAX * 2][2];
+            size_t n = 0;
+            for (unsigned m = 0; m < files->fs->mount_count && n < max_entries &&
+                                 n < sizeof(fsids) / sizeof(fsids[0]); ++m) {
+                const KernelMount *mount = &files->fs->mounts[m];
+                if (mount->detached || !mount->ops->stat) continue;
+                KernelStat st = {0};
+                if (mount->ops->stat(mount->fs, mount->root, "", 1, &st) ||
+                    (st.mode & KERNEL_S_IFMT) != KERNEL_S_IFDIR) continue;
+                darwin_volume_identity(&st, mount);
+                KernelStatfs status = {0};
+                if (mount->ops->statfs && !mount->ops->statfs_needs_server)
+                    (void)mount->ops->statfs(mount->fs, mount->root, "", &status);
+                int is_devfs = !strcmp(mount->prefix, "/dev");
+                int is_apfs = !is_devfs && mount->ops != &kernel_tmpfs_ops;
+                uint32_t ftype = is_apfs ? 25u : (is_devfs ? 19u : 20u);
+                fsids[n][0] = darwin_mount_fsid0(mount, mount->prefix, &status, st.dev);
+                fsids[n][1] = status.f_fsid[1] ? status.f_fsid[1] : (int32_t)ftype;
+                ++n;
+            }
+            length = n * sizeof(fsids[0]);
+            if (length) memcpy(output, fsids, length);
         } else if (i == PAGE_SIZE_COMPAT || i == MAXPROC || i == HOSTID || i == WQ_MAX_THREADS || i == NETBOOT ||
                    i == PRNG_RESEED || i == PRNG_SCHED_RESEED || i == PRNG_SCHED_MAX_SAMPLES ||
-                   i == HV_VMM_PRESENT || i == WILLSHUTDOWN || i == HW_CPUTYPE || i == HW_CPUSUBTYPE || i == HW_CPUFAMILY ||
+                   i == HV_VMM_PRESENT || i == WILLSHUTDOWN || i == SAFEBOOT ||
+                   i == HW_CPUTYPE || i == HW_CPUSUBTYPE || i == HW_CPUFAMILY ||
                    i == HW_OPTIONAL_ARM64 || i == HW_CPU64BIT_CAPABLE) {
             int value = i == PAGE_SIZE_COMPAT ? (int)memory->page_size :
                 i == MAXPROC ? KERNEL_PID_SLOTS :
                 i == WQ_MAX_THREADS ? 512 :
                 (i == PRNG_RESEED || i == PRNG_SCHED_RESEED || i == HW_OPTIONAL_ARM64 || i == HW_CPU64BIT_CAPABLE) ? 1 :
-                (i == HV_VMM_PRESENT || i == WILLSHUTDOWN || i == HOSTID) ? 0 :
+                (i == HV_VMM_PRESENT || i == WILLSHUTDOWN || i == SAFEBOOT || i == HOSTID) ? 0 :
                 i == HW_CPUTYPE ? 0x0100000c :
                 i == HW_CPUSUBTYPE ? 2 :
                 i == HW_CPUFAMILY ? 0x1b588bb3 :
