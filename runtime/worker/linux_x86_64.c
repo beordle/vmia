@@ -931,6 +931,8 @@ static _Noreturn void exit_thread(LinuxGuestThread *thread, int status) {
     if (self->live_threads == 1) {
         if (!ends_alone(self)) {
             kernel_lock_release(task);
+            // The process table has the process ending now (kernel_ptable_ending); a test holds it so.
+            posix_snapshot_debug_exit_hold(self->process.instance, self->process.pid);
             exit_process(self, status);
         }
         // The host process goes on: run_thread ends the guest process once the thread is let go of.

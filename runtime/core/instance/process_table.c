@@ -2689,6 +2689,21 @@ void kernel_ptable_begin_exit(KernelProcessTable *table, int32_t pid) {
     unlock(table);
 }
 
+KernelPidEnding kernel_ptable_ending(KernelProcessTable *table, int32_t pid) {
+    lock(table);
+    KernelPidTable *records = table->records;
+    const KernelPidRecord *process = live_process(records, pid);
+    KernelPidEnding ending = KERNEL_PID_SETTLED;
+    if (process) {
+        ending = process->exiting || (process->flags & KERNEL_PID_HOST_GONE) ||
+                 __atomic_load_n(&process->fatal_signal, __ATOMIC_ACQUIRE) ||
+                 (process->leader_exited && surviving_thread(records, pid) == pid)
+                     ? KERNEL_PID_ENDING : KERNEL_PID_LIVE;
+    }
+    unlock(table);
+    return ending;
+}
+
 void kernel_ptable_dying(KernelProcessTable *table, int32_t pid, int signal) {
     // No lock, as kernel_ptable_work: the record stays in its slot while its process lives, and
     // this may run in a host signal handler that interrupted the lock's holder.
