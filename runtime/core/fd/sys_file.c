@@ -1701,9 +1701,12 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
     for (size_t index = 0; index < count; ++index) total += (size_t)vectors[index].length;
     if (!total) return 0;
     int64_t held;
-    if (!writing && count == 1 && guest_read_held(memory, resource, vectors[0].base, total, offset, &held))
+    if (count == 1 &&
+        (writing ? guest_write_held(memory, resource, vectors[0].base, total, offset, &held)
+                 : guest_read_held(memory, resource, vectors[0].base, total, offset, &held)))
         return held;
-    unsigned char *buffer = malloc(total < GUEST_STREAM_CHUNK ? total : GUEST_STREAM_CHUNK);
+    KernelTransfer taken = kernel_transfer_take(total < GUEST_STREAM_CHUNK ? total : GUEST_STREAM_CHUNK);
+    unsigned char *buffer = taken.bytes;
     if (!buffer) return -LINUX_ENOMEM;
     size_t done = 0;
     int64_t result = 0;
@@ -1726,7 +1729,7 @@ static int64_t transfer_at(const GuestMemory *memory, GuestFdResource resource, 
             if (result > 0) done += (size_t)result, at += (size_t)result;
         }
     }
-    free(buffer);
+    kernel_transfer_give(taken);
     return done ? (int64_t)done : result;
 }
 
