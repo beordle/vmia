@@ -529,6 +529,9 @@ int aarch64_shadow_park_fast(AArch64ShadowSpace *engine, AArch64ThreadState *sta
     return 1;
 }
 
+static uintptr_t lookup_unlocked(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t guest_pc,
+                                 int advance, AArch64ShadowPage **out);
+
 uintptr_t aarch64_shadow_unpark_fast(AArch64ShadowSpace *engine, AArch64ThreadState *state, uint64_t next_pc) {
     uint64_t ep = __atomic_load_n(&engine->epoch, __ATOMIC_ACQUIRE);
     __atomic_store_n(&state->shadow_epoch, ep, __ATOMIC_RELAXED);
@@ -536,7 +539,8 @@ uintptr_t aarch64_shadow_unpark_fast(AArch64ShadowSpace *engine, AArch64ThreadSt
     if (atomic_load_explicit(&engine->slow_park, memory_order_seq_cst) == 0 &&
         atomic_load_explicit(&state->shadow_reentry, memory_order_seq_cst) == 0 &&
         state->ret_gen == __atomic_load_n(&engine->return_gen, __ATOMIC_ACQUIRE)) {
-        uintptr_t shadow = aarch64_shadow_lookup_pinned(engine, state, next_pc);
+        AArch64ShadowPage *page;
+        uintptr_t shadow = lookup_unlocked(engine, state, next_pc, 0, &page);
         if (shadow) return shadow;
     }
     return 0;

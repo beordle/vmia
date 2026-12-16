@@ -2810,13 +2810,21 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
     }
     for (int i = 0; i < 6; ++i) call.args[i] = arch_state->saved_x[i];
 
+    FixedProcess *self = process_of(task->process);
     // Out of translated code, the thread is the kernel's: the dispatcher takes the locks of the
     // call's class (core/syscall_table.c), and the calls this file answers itself take theirs.
-    lock_engine();
-    aarch64_shadow_leave_locked(arch_state);
-    unlock_engine();
+    int parked_fast = 0;
+    if (call.number != 220 && call.number != 435 && call.number != 221 &&
+        call.number != 139 && call.number != 93 && call.number != 94 &&
+        !engine.trace && !gdb_rsp_active() &&
+        !__atomic_load_n(&task->exiting, __ATOMIC_ACQUIRE))
+        parked_fast = aarch64_shadow_park_fast(self->shadow, arch_state);
+    if (!parked_fast) {
+        lock_engine();
+        aarch64_shadow_leave_locked(arch_state);
+        unlock_engine();
+    }
     kernel_current = task;
-    FixedProcess *self = process_of(task->process);
     GuestMemory *memory = &self->space->memory;
     state->syscall_pc = next_pc;
     if (!kernel_seccomp_mode(task) && call.number == 113 && call.args[0] <= 7 && call.args[1]) {
@@ -2824,6 +2832,15 @@ uintptr_t aarch64_shadow_handle_syscall(AArch64ThreadState *arch_state, uint64_t
         GuestSyscallResult res = linux_aarch64_syscall(task, &call);
         kernel_lock_release(task);
         arch_state->saved_x[0] = (uint64_t)res.value;
+        if (parked_fast) {
+            uintptr_t shadow = aarch64_shadow_unpark_fast(self->shadow, arch_state, next_pc);
+            if (shadow) return shadow;
+            lock_engine();
+            aarch64_shadow_leave_locked(arch_state);
+            shadow = aarch64_shadow_enter_locked(self->shadow, arch_state, next_pc);
+            unlock_engine();
+            return shadow;
+        }
         return enter_guest(self, arch_state, next_pc);
     }
 
@@ -2990,6 +3007,13 @@ syscall_exit:
                 call.number, call.args[0], call.args[1], call.args[2], call.args[3],
                 call.args[4], call.args[5], result.value, state->thread.tid);
 
+    if (parked_fast && (state->exec_pending || result.exited || task->has_saved_mask ||
+                        kernel_signal_deliverable(task) || !kernel_syscall_quiet(task))) {
+        lock_engine();
+        aarch64_shadow_leave_locked(arch_state);
+        unlock_engine();
+        parked_fast = 0;
+    }
     // execve replaced the program: the thread's state is the new program's, at its entry, and the
     // call ends as any other in those registers (a tracer's exit stop sees them).
     if (state->exec_pending) {
@@ -3022,7 +3046,17 @@ syscall_exit:
     }
     kernel_thread_syscall_end(&thread_host, task, &call, result);
     next_pc = aarch64_shadow_load_context(arch_state, &regs);
-    uintptr_t shadow = enter_guest(self, arch_state, next_pc);
+    uintptr_t shadow;
+    if (parked_fast) {
+        shadow = aarch64_shadow_unpark_fast(self->shadow, arch_state, next_pc);
+        if (shadow) return shadow;
+        lock_engine();
+        aarch64_shadow_leave_locked(arch_state);
+        shadow = aarch64_shadow_enter_locked(self->shadow, arch_state, next_pc);
+        unlock_engine();
+    } else {
+        shadow = enter_guest(self, arch_state, next_pc);
+    }
     if (!shadow) fatal_guest_stop(next_pc, next_pc, SIGSEGV, "invalid continuation PC");
     return shadow;
 }
