@@ -936,9 +936,58 @@ GL_EXPORT void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attac
 GL_EXPORT const GLubyte *glGetStringi(GLenum name, GLuint index) { (void)name; (void)index; return NULL; }
 GL_EXPORT void glGenQueries(GLsizei n, GLuint *ids) { for (GLsizei i = 0; i < n; ++i) if (ids) ids[i] = (GLuint)(i + 1); }
 GL_EXPORT void glDeleteQueries(GLsizei n, const GLuint *ids) { (void)n; (void)ids; }
+GL_EXPORT void glBeginQuery(GLenum target, GLuint id) { (void)target; (void)id; }
+GL_EXPORT void glEndQuery(GLenum target) { (void)target; }
 GL_EXPORT void glQueryCounter(GLuint id, GLenum target) { (void)id; (void)target; }
 GL_EXPORT void glGetQueryObjectiv(GLuint id, GLenum pname, GLint *params) { (void)id; (void)pname; if (params) params[0] = 1; }
 GL_EXPORT void glGetQueryObjectui64v(GLuint id, GLenum pname, uint64_t *params) { (void)id; (void)pname; if (params) params[0] = 0; }
+GL_EXPORT void glBindAttribLocation(GLuint program, GLuint index, const GLchar *name) { (void)program; (void)index; (void)name; }
+GL_EXPORT void glBindFragDataLocation(GLuint program, GLuint color, const GLchar *name) { (void)program; (void)color; (void)name; }
+GL_EXPORT void glValidateProgram(GLuint program) { (void)program; }
+GL_EXPORT void glClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat *value) {
+    (void)drawbuffer;
+    if (!value) return;
+    if (buffer == 0x1800 /* GL_COLOR */) {
+        glClearColor(value[0], value[1], value[2], value[3]);
+        glClear(0x4000 /* GL_COLOR_BUFFER_BIT */);
+    } else if (buffer == 0x1801 /* GL_DEPTH */) {
+        glClearDepthf(value[0]);
+        glClear(0x0100 /* GL_DEPTH_BUFFER_BIT */);
+    }
+}
+GL_EXPORT void glClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint *value) { (void)buffer; (void)drawbuffer; (void)value; }
+GL_EXPORT void glClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint *value) { (void)buffer; (void)drawbuffer; (void)value; }
+GL_EXPORT void glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil) {
+    (void)buffer; (void)drawbuffer;
+    glClearDepthf(depth);
+    glClearStencil(stencil);
+    glClear(0x0100 | 0x0400);
+}
+GL_EXPORT void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount) {
+    if (instancecount >= 1) glDrawArrays(mode, first, count);
+}
+GL_EXPORT void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
+    (void)start; (void)end;
+    glDrawElements(mode, count, type, indices);
+}
+GL_EXPORT void glTexBuffer(GLenum target, GLenum internalformat, GLuint buffer) { (void)target; (void)internalformat; (void)buffer; }
+GL_EXPORT void glUniform1fv(GLint loc, GLsizei count, const GLfloat *v) { if (count >= 1 && v) glUniform1f(loc, v[0]); }
+GL_EXPORT void glUniform1iv(GLint loc, GLsizei count, const GLint *v) { if (count >= 1 && v) glUniform1i(loc, v[0]); }
+GL_EXPORT void glUniform2i(GLint loc, GLint v0, GLint v1) { glUniform2f(loc, (GLfloat)v0, (GLfloat)v1); }
+GL_EXPORT void glUniform3i(GLint loc, GLint v0, GLint v1, GLint v2) { glUniform3f(loc, (GLfloat)v0, (GLfloat)v1, (GLfloat)v2); }
+GL_EXPORT void glUniform4i(GLint loc, GLint v0, GLint v1, GLint v2, GLint v3) { glUniform4f(loc, (GLfloat)v0, (GLfloat)v1, (GLfloat)v2, (GLfloat)v3); }
+GL_EXPORT void glUniform1ui(GLint loc, GLuint v0) { glUniform1i(loc, (GLint)v0); }
+GL_EXPORT void glUniform2ui(GLint loc, GLuint v0, GLuint v1) { glUniform2f(loc, (GLfloat)v0, (GLfloat)v1); }
+GL_EXPORT void glUniform3ui(GLint loc, GLuint v0, GLuint v1, GLuint v2) { glUniform3f(loc, (GLfloat)v0, (GLfloat)v1, (GLfloat)v2); }
+GL_EXPORT void glUniform4ui(GLint loc, GLuint v0, GLuint v1, GLuint v2, GLuint v3) { glUniform4f(loc, (GLfloat)v0, (GLfloat)v1, (GLfloat)v2, (GLfloat)v3); }
+GL_EXPORT void glVertexAttribIPointer(GLuint index, GLint size, GLenum type, GLsizei stride, const void *pointer) {
+    glVertexAttribPointer(index, size, type, 0, stride, pointer);
+}
+GL_EXPORT void glPointSize(GLfloat size) { (void)size; }
+GL_EXPORT void glPrimitiveRestartIndex(GLuint index) { (void)index; }
+GL_EXPORT void glBlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) { (void)r; (void)g; (void)b; (void)a; }
+GL_EXPORT void glStencilFuncSeparate(GLenum face, GLenum func, GLint ref, GLuint mask) { (void)face; glStencilFunc(func, ref, mask); }
+GL_EXPORT void glStencilMaskSeparate(GLenum face, GLuint mask) { (void)face; glStencilMask(mask); }
 
 // Legacy GL 1.x compatibility no-ops (prevent NULL jumps if fixed-function fallback paths are invoked)
 static void gl_noop_v(void) {}
@@ -957,134 +1006,7 @@ static void gl_noop_vp(GLint s, GLenum t, GLsizei st, const void *p) { (void)s; 
 
 GL_EXPORT void *vmia_gles_lookup_proc(const char *name) {
     static const struct { const char *n; void *fn; } procs[] = {
-        {"glGetString", (void *)glGetString},
-        {"glGetStringi", (void *)glGetStringi},
-        {"glGetError", (void *)glGetError},
-        {"glGetIntegerv", (void *)glGetIntegerv},
-        {"glGetFloatv", (void *)glGetFloatv},
-        {"glGetBooleanv", (void *)glGetBooleanv},
-        {"glIsEnabled", (void *)glIsEnabled},
-        {"glFlush", (void *)glFlush},
-        {"glFinish", (void *)glFinish},
-        {"glViewport", (void *)glViewport},
-        {"glScissor", (void *)glScissor},
-        {"glEnable", (void *)glEnable},
-        {"glDisable", (void *)glDisable},
-        {"glClearColor", (void *)glClearColor},
-        {"glClearDepth", (void *)glClearDepth},
-        {"glClearDepthf", (void *)glClearDepthf},
-        {"glClearStencil", (void *)glClearStencil},
-        {"glClear", (void *)glClear},
-        {"glBlendFunc", (void *)glBlendFunc},
-        {"glBlendFuncSeparate", (void *)glBlendFuncSeparate},
-        {"glBlendEquation", (void *)glBlendEquation},
-        {"glBlendEquationSeparate", (void *)glBlendEquationSeparate},
-        {"glDepthFunc", (void *)glDepthFunc},
-        {"glDepthMask", (void *)glDepthMask},
-        {"glColorMask", (void *)glColorMask},
-        {"glCullFace", (void *)glCullFace},
-        {"glFrontFace", (void *)glFrontFace},
-        {"glPolygonMode", (void *)glPolygonMode},
-        {"glPolygonOffset", (void *)glPolygonOffset},
-        {"glLineWidth", (void *)glLineWidth},
-        {"glLineStipple", (void *)glLineStipple},
-        {"glPixelStorei", (void *)glPixelStorei},
-        {"glHint", (void *)glHint},
-        {"glStencilFunc", (void *)glStencilFunc},
-        {"glStencilMask", (void *)glStencilMask},
-        {"glStencilOp", (void *)glStencilOp},
-        {"glStencilOpSeparate", (void *)glStencilOpSeparate},
-        {"glGenRenderbuffers", (void *)glGenRenderbuffers},
-        {"glGenRenderbuffersEXT", (void *)glGenRenderbuffers},
-        {"glDeleteRenderbuffers", (void *)glDeleteRenderbuffers},
-        {"glDeleteRenderbuffersEXT", (void *)glDeleteRenderbuffers},
-        {"glBindRenderbuffer", (void *)glBindRenderbuffer},
-        {"glBindRenderbufferEXT", (void *)glBindRenderbuffer},
-        {"glRenderbufferStorage", (void *)glRenderbufferStorage},
-        {"glRenderbufferStorageEXT", (void *)glRenderbufferStorage},
-        {"glRenderbufferStorageMultisample", (void *)glRenderbufferStorageMultisample},
-        {"glRenderbufferStorageMultisampleEXT", (void *)glRenderbufferStorageMultisample},
-        {"glGenFramebuffers", (void *)glGenFramebuffers},
-        {"glGenFramebuffersEXT", (void *)glGenFramebuffers},
-        {"glDeleteFramebuffers", (void *)glDeleteFramebuffers},
-        {"glDeleteFramebuffersEXT", (void *)glDeleteFramebuffers},
-        {"glBindFramebuffer", (void *)glBindFramebuffer},
-        {"glBindFramebufferEXT", (void *)glBindFramebuffer},
-        {"glFramebufferRenderbuffer", (void *)glFramebufferRenderbuffer},
-        {"glFramebufferRenderbufferEXT", (void *)glFramebufferRenderbuffer},
-        {"glFramebufferTexture2D", (void *)glFramebufferTexture2D},
-        {"glFramebufferTexture2DEXT", (void *)glFramebufferTexture2D},
-        {"glCheckFramebufferStatus", (void *)glCheckFramebufferStatus},
-        {"glCheckFramebufferStatusEXT", (void *)glCheckFramebufferStatus},
-        {"glGetFramebufferAttachmentParameteriv", (void *)glGetFramebufferAttachmentParameteriv},
-        {"glBlitFramebuffer", (void *)glBlitFramebuffer},
-        {"glBlitFramebufferEXT", (void *)glBlitFramebuffer},
-        {"glDrawBuffer", (void *)glDrawBuffer},
-        {"glDrawBuffers", (void *)glDrawBuffers},
-        {"glReadBuffer", (void *)glReadBuffer},
-        {"glCreateShader", (void *)glCreateShader},
-        {"glDeleteShader", (void *)glDeleteShader},
-        {"glShaderSource", (void *)glShaderSource},
-        {"glCompileShader", (void *)glCompileShader},
-        {"glGetShaderiv", (void *)glGetShaderiv},
-        {"glGetShaderInfoLog", (void *)glGetShaderInfoLog},
-        {"glCreateProgram", (void *)glCreateProgram},
-        {"glDeleteProgram", (void *)glDeleteProgram},
-        {"glAttachShader", (void *)glAttachShader},
-        {"glDetachShader", (void *)glDetachShader},
-        {"glLinkProgram", (void *)glLinkProgram},
-        {"glGetProgramiv", (void *)glGetProgramiv},
-        {"glGetProgramInfoLog", (void *)glGetProgramInfoLog},
-        {"glUseProgram", (void *)glUseProgram},
-        {"glGetUniformLocation", (void *)glGetUniformLocation},
-        {"glGetAttribLocation", (void *)glGetAttribLocation},
-        {"glUniform1i", (void *)glUniform1i},
-        {"glUniform1f", (void *)glUniform1f},
-        {"glUniform2f", (void *)glUniform2f},
-        {"glUniform3f", (void *)glUniform3f},
-        {"glUniform4f", (void *)glUniform4f},
-        {"glUniform2fv", (void *)glUniform2fv},
-        {"glUniform3fv", (void *)glUniform3fv},
-        {"glUniform4fv", (void *)glUniform4fv},
-        {"glUniform2iv", (void *)glUniform2iv},
-        {"glUniform3iv", (void *)glUniform3iv},
-        {"glUniform4iv", (void *)glUniform4iv},
-        {"glUniformMatrix3fv", (void *)glUniformMatrix3fv},
-        {"glUniformMatrix4fv", (void *)glUniformMatrix4fv},
-        {"glGenBuffers", (void *)glGenBuffers},
-        {"glDeleteBuffers", (void *)glDeleteBuffers},
-        {"glBindBuffer", (void *)glBindBuffer},
-        {"glBufferData", (void *)glBufferData},
-        {"glBufferSubData", (void *)glBufferSubData},
-        {"glGenVertexArrays", (void *)glGenVertexArrays},
-        {"glDeleteVertexArrays", (void *)glDeleteVertexArrays},
-        {"glBindVertexArray", (void *)glBindVertexArray},
-        {"glEnableVertexAttribArray", (void *)glEnableVertexAttribArray},
-        {"glDisableVertexAttribArray", (void *)glDisableVertexAttribArray},
-        {"glVertexAttribPointer", (void *)glVertexAttribPointer},
-        {"glVertexAttribDivisor", (void *)glVertexAttribDivisor},
-        {"glGenTextures", (void *)glGenTextures},
-        {"glDeleteTextures", (void *)glDeleteTextures},
-        {"glBindTexture", (void *)glBindTexture},
-        {"glActiveTexture", (void *)glActiveTexture},
-        {"glTexParameteri", (void *)glTexParameteri},
-        {"glTexParameterf", (void *)glTexParameterf},
-        {"glTexParameterfv", (void *)glTexParameterfv},
-        {"glTexImage2D", (void *)glTexImage2D},
-        {"glTexImage2DMultisample", (void *)glTexImage2DMultisample},
-        {"glTexSubImage2D", (void *)glTexSubImage2D},
-        {"glCopyTexSubImage2D", (void *)glCopyTexSubImage2D},
-        {"glCompressedTexSubImage2D", (void *)glCompressedTexSubImage2D},
-        {"glGenerateMipmap", (void *)glGenerateMipmap},
-        {"glDrawArrays", (void *)glDrawArrays},
-        {"glDrawElements", (void *)glDrawElements},
-        {"glDrawElementsInstanced", (void *)glDrawElementsInstanced},
-        {"glReadPixels", (void *)glReadPixels},
-        {"glGenQueries", (void *)glGenQueries},
-        {"glDeleteQueries", (void *)glDeleteQueries},
-        {"glQueryCounter", (void *)glQueryCounter},
-        {"glGetQueryObjectiv", (void *)glGetQueryObjectiv},
-        {"glGetQueryObjectui64v", (void *)glGetQueryObjectui64v},
+#include "gles_procs_gen.inc"
         {"glBegin", (void *)gl_noop_1u},
         {"glEnd", (void *)gl_noop_v},
         {"glVertex2f", (void *)gl_noop_2f},

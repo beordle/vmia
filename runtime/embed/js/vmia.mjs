@@ -504,6 +504,116 @@ export class Vmia {
     }
   }
 
+  #nativeWasmMakeTrampoline(table, paramTypes, resultTypes, jsFn) {
+    // Minimal Wasm module: (import "e" "f" (func ...)) (export "f" (func 0))
+    const typeBody = [0x01, 0x60, paramTypes.length, ...paramTypes, resultTypes.length, ...resultTypes];
+    const impBody = [0x01, 0x01, 0x65, 0x01, 0x66, 0x00, 0x00];
+    const expBody = [0x01, 0x01, 0x66, 0x00, 0x00];
+    const bytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      0x01, typeBody.length, ...typeBody,
+      0x02, impBody.length, ...impBody,
+      0x07, expBody.length, ...expBody,
+    ]);
+    const fn = new WebAssembly.Instance(new WebAssembly.Module(bytes), {e: {f: jsFn}}).exports.f;
+    const slot = table.grow(1);
+    table.set(slot, fn);
+    return slot >>> 0;
+  }
+
+  #nativeWasmResolveGlFallback(entry, symName) {
+    const table = entry.dylink?.table || entry.instance?.exports?.__indirect_function_table;
+    if (!table) return 0;
+    if (!entry.glFallbackSlots) entry.glFallbackSlots = new Map();
+    if (entry.glFallbackSlots.has(symName)) return entry.glFallbackSlots.get(symName);
+    if (!entry.glCoreFns) entry.glCoreFns = new Map();
+    const callGl = (name, ...args) => {
+      let fn = entry.glCoreFns.get(name);
+      if (fn === undefined) {
+        fn = null;
+        const gpa = entry.instance?.exports?.eglGetProcAddress;
+        if (typeof gpa === 'function' && entry.asyncBase) {
+          const scratch = (entry.asyncBase + 65408) >>> 0;
+          const u8 = new Uint8Array(entry.memory.buffer);
+          if (scratch + name.length + 1 <= u8.length) {
+            for (let i = 0; i < name.length; ++i) u8[scratch + i] = name.charCodeAt(i);
+            u8[scratch + name.length] = 0;
+            const slot = gpa(scratch) >>> 0;
+            if (slot) fn = table.get(slot);
+          }
+        }
+        entry.glCoreFns.set(name, fn);
+      }
+      if (fn) return fn(...args);
+      return 0;
+    };
+    const I = 0x7f, F = 0x7d;
+    const noop = () => {};
+    const specs = {
+      glBindFragDataLocation: [[I, I, I], [], noop],
+      glBindAttribLocation: [[I, I, I], [], noop],
+      glTexBuffer: [[I, I, I], [], noop],
+      glPointSize: [[F], [], noop],
+      glPrimitiveRestartIndex: [[I], [], noop],
+      glValidateProgram: [[I], [], noop],
+      glBeginQuery: [[I, I], [], noop],
+      glEndQuery: [[I], [], noop],
+      glBlendColor: [[F, F, F, F], [], noop],
+      glClearBufferiv: [[I, I, I], [], noop],
+      glClearBufferuiv: [[I, I, I], [], noop],
+      glClearBufferfv: [[I, I, I], [], (buf, _db, ptr) => {
+        const p = ptr >>> 0;
+        if (!p) return;
+        const dv = new DataView(entry.memory.buffer);
+        if (buf === 0x1800) {
+          callGl('glClearColor', dv.getFloat32(p, true), dv.getFloat32(p + 4, true), dv.getFloat32(p + 8, true), dv.getFloat32(p + 12, true));
+          callGl('glClear', 0x4000);
+        } else if (buf === 0x1801) {
+          callGl('glClearDepthf', dv.getFloat32(p, true));
+          callGl('glClear', 0x0100);
+        }
+      }],
+      glClearBufferfi: [[I, I, F, I], [], (_buf, _db, d, s) => {
+        callGl('glClearDepthf', d);
+        callGl('glClearStencil', s);
+        callGl('glClear', 0x0500);
+      }],
+      glDrawArraysInstanced: [[I, I, I, I], [], (mode, first, count, instCount) => {
+        if (instCount >= 1) callGl('glDrawArrays', mode, first, count);
+      }],
+      glDrawRangeElements: [[I, I, I, I, I, I], [], (mode, _s, _e, count, type, idx) => {
+        callGl('glDrawElements', mode, count, type, idx);
+      }],
+      glUniform1fv: [[I, I, I], [], (loc, cnt, ptr) => {
+        if (cnt >= 1 && ptr) callGl('glUniform1f', loc, new DataView(entry.memory.buffer).getFloat32(ptr >>> 0, true));
+      }],
+      glUniform1iv: [[I, I, I], [], (loc, cnt, ptr) => {
+        if (cnt >= 1 && ptr) callGl('glUniform1i', loc, new DataView(entry.memory.buffer).getInt32(ptr >>> 0, true));
+      }],
+      glUniform2i: [[I, I, I], [], (loc, v0, v1) => callGl('glUniform2f', loc, v0, v1)],
+      glUniform3i: [[I, I, I, I], [], (loc, v0, v1, v2) => callGl('glUniform3f', loc, v0, v1, v2)],
+      glUniform4i: [[I, I, I, I, I], [], (loc, v0, v1, v2, v3) => callGl('glUniform4f', loc, v0, v1, v2, v3)],
+      glUniform1ui: [[I, I], [], (loc, v0) => callGl('glUniform1i', loc, v0)],
+      glUniform2ui: [[I, I, I], [], (loc, v0, v1) => callGl('glUniform2f', loc, v0 >>> 0, v1 >>> 0)],
+      glUniform3ui: [[I, I, I, I], [], (loc, v0, v1, v2) => callGl('glUniform3f', loc, v0 >>> 0, v1 >>> 0, v2 >>> 0)],
+      glUniform4ui: [[I, I, I, I, I], [], (loc, v0, v1, v2, v3) => callGl('glUniform4f', loc, v0 >>> 0, v1 >>> 0, v2 >>> 0, v3 >>> 0)],
+      glVertexAttribIPointer: [[I, I, I, I, I], [], (idx, sz, type, stride, ptr) => {
+        callGl('glVertexAttribPointer', idx, sz, type, 0, stride, ptr);
+      }],
+      glStencilFuncSeparate: [[I, I, I, I], [], (_f, func, ref, mask) => callGl('glStencilFunc', func, ref, mask)],
+      glStencilMaskSeparate: [[I, I], [], (_f, mask) => callGl('glStencilMask', mask)],
+    };
+    const spec = specs[symName];
+    if (!spec) return 0;
+    try {
+      const slot = this.#nativeWasmMakeTrampoline(table, spec[0], spec[1], spec[2]);
+      entry.glFallbackSlots.set(symName, slot);
+      return slot;
+    } catch {
+      return 0;
+    }
+  }
+
   #nativeWasmInitDylink(proc, entry) {
     if (!entry.pendingDylinkInit) return true;
     entry.pendingDylinkInit = false;
@@ -1329,6 +1439,10 @@ export class Vmia {
         let r = entry.dylink.resolveSymbol(Number(b0) >>> 0, symName);
         if (r.error && (symName === 'glXGetProcAddressARB' || symName === 'glXGetProcAddress')) {
           r = entry.dylink.resolveSymbol(Number(b0) >>> 0, 'eglGetProcAddress');
+        }
+        if (r.error && (Number(b0) >>> 0) === 1 && symName.startsWith('gl')) {
+          const slot = this.#nativeWasmResolveGlFallback(entry, symName);
+          if (slot) return BigInt(slot >>> 0);
         }
         if (r.error) {
           writeErr(b2, b3, r.error);

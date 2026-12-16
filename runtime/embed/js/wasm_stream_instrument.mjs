@@ -1656,6 +1656,24 @@ export function instrumentNativeWasm(bytes, options = {}) {
       if (nlen === 9 && new TextDecoder().decode(buf.subarray(p, p + 9)) === 'vmia.meta') continue;
     }
     if (sec.id === 2) parts.push(newImportSec);
+    else if (sec.id === 4) {
+      // Uncap funcref table max so dylink/dlsym runtime trampolines can grow the table.
+      let p = sec.dataStart;
+      let cnt; [cnt, p] = readUleb(buf, p);
+      const tb = [];
+      writeUleb(tb, cnt);
+      for (let ti = 0; ti < cnt; ++ti) {
+        const et = buf[p++];
+        const flags = buf[p++];
+        let min; [min, p] = readUleb(buf, p);
+        if (flags & 1) { [, p] = readUleb(buf, p); }
+        tb.push(et, flags & ~1);
+        writeUleb(tb, min);
+      }
+      const hdr = [4];
+      writeUleb(hdr, tb.length);
+      parts.push(new Uint8Array([...hdr, ...tb]));
+    }
     else if (sec.id === 6 && (needGlobalShift || enableLoopFuel)) {
       parts.push(shiftGlobalRefsInGlobal(buf, sec, asyncGlobalIdx, enableLoopFuel));
       emittedGlobalSec = true;
