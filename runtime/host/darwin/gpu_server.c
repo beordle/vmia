@@ -397,9 +397,11 @@ static void *gpu_server_thread(void *arg) {
             if (be && be->submit && bctx) {
                 resp.status = be->submit(bctx, &gctx, payload, req.payload_len, &fence);
                 resp.res0 = fence;
+                resp.res1 = (resp.status == 0 && darwin_host_metal_is_idle(bctx)) ? 1 : 0;
             } else {
                 resp.status = 0;
                 resp.res0 = fence;
+                resp.res1 = 1;
             }
             break;
         }

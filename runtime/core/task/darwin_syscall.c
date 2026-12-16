@@ -14853,6 +14853,7 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
         NOTE_TRIGGER = 0x01000000u,
         NOTE_SECONDS = 0x00000001u, NOTE_USECONDS = 0x00000002u,
         NOTE_NSECONDS = 0x00000004u, NOTE_ABSOLUTE = 0x00000008u,
+        NOTE_MACH_CONTINUOUS_TIME = 0x00000080u, NOTE_MACHTIME = 0x00000100u,
     };
     typedef struct {
         uint64_t ident;
@@ -15015,16 +15016,52 @@ static int64_t darwin_kevent(KernelTask *task, const DarwinHost *darwin, const u
                             if (state->kevents[slot].triggered) darwin_kevent_wake_process(task->process, kq);
                         }
                         if (ev.filter == EVFILT_TIMER) {
-                            int64_t mult = (ev.fflags & NOTE_SECONDS) ? 1000000000LL :
-                                           (ev.fflags & NOTE_USECONDS) ? 1000LL :
-                                           (ev.fflags & NOTE_NSECONDS) ? 1LL : 1000000LL;
-                            int64_t val = ev.data > 0 ? ev.data : 0;
-                            int64_t ns = (val > INT64_MAX / mult) ? INT64_MAX : val * mult;
                             int64_t now = kernel_clock_monotonic_ns();
-                            state->kevents[slot].period_ns = ns;
-                            state->kevents[slot].deadline_ns = (ev.fflags & NOTE_ABSOLUTE) ? ns :
-                                (ns > INT64_MAX - now ? INT64_MAX : now + ns);
-                            darwin_kevent_wake_process(task->process, kq);
+                            int64_t period_ns = 0, target_deadline = now;
+                            if (ev.fflags & NOTE_MACHTIME) {
+                                uint32_t tb[2] = {1, 1};
+                                if (darwin && darwin->timebase) darwin->timebase(tb);
+                                if (!tb[1]) tb[1] = 1;
+                                uint64_t ticks = ev.data > 0 ? (uint64_t)ev.data : 0;
+                                if (ev.fflags & NOTE_ABSOLUTE) {
+                                    uint64_t cur = (ev.fflags & NOTE_MACH_CONTINUOUS_TIME)
+                                        ? (darwin && darwin->continuous_ticks ? darwin->continuous_ticks() : 0)
+                                        : (darwin && darwin->absolute_ticks ? darwin->absolute_ticks() : 0);
+                                    if (ticks <= cur) {
+                                        target_deadline = now;
+                                    } else {
+                                        __uint128_t diff_ns = ((__uint128_t)(ticks - cur) * tb[0]) / tb[1];
+                                        target_deadline = diff_ns > (uint64_t)(INT64_MAX - now)
+                                            ? INT64_MAX : now + (int64_t)diff_ns;
+                                    }
+                                } else {
+                                    __uint128_t ns128 = ((__uint128_t)ticks * tb[0]) / tb[1];
+                                    int64_t ns = ns128 > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)ns128;
+                                    period_ns = ns;
+                                    target_deadline = ns > INT64_MAX - now ? INT64_MAX : now + ns;
+                                }
+                            } else {
+                                int64_t mult = (ev.fflags & NOTE_SECONDS) ? 1000000000LL :
+                                               (ev.fflags & NOTE_USECONDS) ? 1000LL :
+                                               (ev.fflags & NOTE_NSECONDS) ? 1LL : 1000000LL;
+                                int64_t val = ev.data > 0 ? ev.data : 0;
+                                int64_t ns = (val > INT64_MAX / mult) ? INT64_MAX : val * mult;
+                                if (ev.fflags & NOTE_ABSOLUTE) {
+                                    if (ev.fflags & NOTE_MACH_CONTINUOUS_TIME) {
+                                        target_deadline = ns;
+                                    } else {
+                                        int64_t rt = kernel_clock_realtime_ns();
+                                        int64_t diff = ns > rt ? ns - rt : 0;
+                                        target_deadline = diff > INT64_MAX - now ? INT64_MAX : now + diff;
+                                    }
+                                } else {
+                                    period_ns = ns;
+                                    target_deadline = ns > INT64_MAX - now ? INT64_MAX : now + ns;
+                                }
+                            }
+                            state->kevents[slot].period_ns = period_ns;
+                            state->kevents[slot].deadline_ns = target_deadline;
+                            if (nevents == 0) darwin_kevent_wake_process(task->process, kq);
                         }
                     }
                 } else if (slot < kevent_cap) {

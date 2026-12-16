@@ -28,6 +28,8 @@ typedef struct {
     VmiaGpuCaps caps;      // immutable for the lifetime of the supervisor connection
     pthread_mutex_t lock;
     ProxyShadowBuf shadow_bufs[PROXY_MAX_SHADOW_BUFS];
+    uint32_t shadow_buf_count;
+    uint64_t completed_fence;
 } GpuProxyCtx;
 
 static int send_all_fd(int sock, const void *buf, size_t len, int fd) {
@@ -207,6 +209,7 @@ static void *proxy_buffer_create(void *vctx, void *shared_host_va, uint64_t leng
         for (size_t i = 0; i < PROXY_MAX_SHADOW_BUFS; ++i) {
             if (!pctx->shadow_bufs[i].srv_handle) {
                 pctx->shadow_bufs[i] = (ProxyShadowBuf){.srv_handle = sh, .host_va = shared_host_va, .length = (size_t)length};
+                __atomic_add_fetch(&pctx->shadow_buf_count, 1, __ATOMIC_RELEASE);
                 break;
             }
         }
@@ -613,6 +616,7 @@ static void proxy_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
         for (size_t i = 0; i < PROXY_MAX_SHADOW_BUFS; ++i) {
             if (pctx->shadow_bufs[i].srv_handle == sh) {
                 pctx->shadow_bufs[i] = (ProxyShadowBuf){0};
+                __atomic_sub_fetch(&pctx->shadow_buf_count, 1, __ATOMIC_RELEASE);
                 break;
             }
         }
@@ -873,6 +877,7 @@ static void translate_cmd_stream(const KernelGpuContext *gctx, uint8_t *buf, siz
 }
 
 static void sync_shadow_bufs(GpuProxyCtx *pctx) {
+    if (!__atomic_load_n(&pctx->shadow_buf_count, __ATOMIC_ACQUIRE)) return;
     for (size_t i = 0; i < PROXY_MAX_SHADOW_BUFS; ++i) {
         pthread_mutex_lock(&pctx->lock);
         ProxyShadowBuf sb = pctx->shadow_bufs[i];
@@ -891,8 +896,10 @@ static void sync_shadow_bufs(GpuProxyCtx *pctx) {
         if (kr != KERN_SUCCESS || got != sb.length) {
             free(tmp);
             pthread_mutex_lock(&pctx->lock);
-            if (pctx->shadow_bufs[i].srv_handle == sb.srv_handle)
+            if (pctx->shadow_bufs[i].srv_handle == sb.srv_handle) {
                 pctx->shadow_bufs[i] = (ProxyShadowBuf){0};
+                __atomic_sub_fetch(&pctx->shadow_buf_count, 1, __ATOMIC_RELEASE);
+            }
             pthread_mutex_unlock(&pctx->lock);
             continue;
         }
@@ -932,7 +939,15 @@ static int proxy_submit(void *vctx, const KernelGpuContext *gctx,
     GpuIpcResp resp = {0};
     int err = proxy_rpc(pctx, &req, copy, -1, &resp, NULL, 0, NULL);
     free(copy);
-    if (!err && fence_out) *fence_out = resp.res0;
+    if (!err) {
+        if (fence_out) *fence_out = resp.res0;
+        if (resp.res1) {
+            uint64_t prev = __atomic_load_n(&pctx->completed_fence, __ATOMIC_RELAXED);
+            while (resp.res0 > prev &&
+                   !__atomic_compare_exchange_n(&pctx->completed_fence, &prev, resp.res0, 1,
+                                                __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+        }
+    }
     return err;
 }
 
@@ -941,9 +956,18 @@ static int proxy_wait_fence(void *vctx, uint64_t fence) {
     if (!pctx) return -1;
     if (pctx->sock < 0)
         return darwin_host_metal_backend.wait_fence(pctx->direct_ctx, fence);
+    if (fence && fence <= __atomic_load_n(&pctx->completed_fence, __ATOMIC_ACQUIRE))
+        return 0;
     GpuIpcReq req = {.magic = GPU_IPC_MAGIC, .op = GPU_IPC_WAIT_FENCE, .arg0 = fence};
     GpuIpcResp resp = {0};
-    return proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL);
+    int err = proxy_rpc(pctx, &req, NULL, -1, &resp, NULL, 0, NULL);
+    if (!err && fence) {
+        uint64_t prev = __atomic_load_n(&pctx->completed_fence, __ATOMIC_RELAXED);
+        while (fence > prev &&
+               !__atomic_compare_exchange_n(&pctx->completed_fence, &prev, fence, 1,
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    }
+    return err;
 }
 
 static int proxy_texture_upload(void *vctx, void *tex_obj, const VmiaGpuTexUploadDesc *desc, const void *pixels) {

@@ -2127,8 +2127,11 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
             // before returning so another process (e.g. Browser/CARenderServer) never snapshots
             // stale or half-drawn pixels from backing_buffer.
             [cb waitUntilCompleted];
+            vmia_gpu_metal_flush_surfaces();
+            ctx->last_cmd = nil;
+        } else {
+            ctx->last_cmd = cb;
         }
-        ctx->last_cmd = cb;
         ctx->last_fence = fence_out ? *fence_out : ctx->last_fence + 1;
         static int trace_gpu = -1;
         static int trace_dump_count = 0;
@@ -2242,6 +2245,11 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
             return -1;
         }
     }
+}
+
+int darwin_host_metal_is_idle(void *vctx) {
+    HostMetalContext *ctx = (HostMetalContext *)vctx;
+    return !ctx || ctx->last_cmd == nil;
 }
 
 static int metal_wait_fence(void *vctx, uint64_t fence) {
