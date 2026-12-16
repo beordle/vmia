@@ -3,9 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if (defined(__aarch64__) || defined(__arm64__)) && !defined(_WIN32)
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
 #define VMIA_WASM32_JIT_A64 1
-#elif defined(__x86_64__) && !defined(_WIN32)
+#elif defined(__x86_64__) || defined(_M_X64)
 #define VMIA_WASM32_JIT_X64 1
 #endif
 
@@ -241,6 +241,8 @@ Wasm32JitUnit *wasm32_jit_compile(const Wasm32JitCompileArgs *args, size_t *out_
     if (args->write_end) args->write_end(args->host_ctx, args->code_buf, u->comp.code_bytes);
 
     // Module AST is no longer needed after compilation (ext_call / ext_call_indirect handle all calls).
+    uint32_t imp_funcs = mod.import_func_count;
+    uint32_t def_funcs = mod.func_count;
     u->comp.module = NULL;
     wasm_jit_module_destroy(&mod);
 
@@ -249,6 +251,20 @@ Wasm32JitUnit *wasm32_jit_compile(const Wasm32JitCompileArgs *args, size_t *out_
         free(u->global_ptrs);
         free(u);
         return NULL;
+    }
+
+    // Populate fn_ptrs[0..imp_funcs + def_funcs) for direct intra-module JIT -> JIT BLR/CALL fast path.
+    uint32_t total_funcs = imp_funcs + def_funcs;
+    if (total_funcs > 0) {
+        u->inst.fn_ptrs = (uintptr_t *)calloc(total_funcs, sizeof(uintptr_t));
+        if (u->inst.fn_ptrs) {
+            u->inst.total_funcs = total_funcs;
+            for (uint32_t i = 0; i < def_funcs; ++i) {
+                if (u->comp.func_offsets[i] != SIZE_MAX) {
+                    u->inst.fn_ptrs[imp_funcs + i] = u->comp.code_base + u->comp.func_offsets[i];
+                }
+            }
+        }
     }
 
     u->ext_call = args->ext_call;
@@ -275,6 +291,7 @@ Wasm32JitUnit *wasm32_jit_compile(const Wasm32JitCompileArgs *args, size_t *out_
 void wasm32_jit_destroy(Wasm32JitUnit *unit) {
     if (!unit) return;
     wasm_jit_compiled_destroy(&unit->comp);
+    free(unit->inst.fn_ptrs);
     free(unit->global_ptrs);
     free(unit);
 }

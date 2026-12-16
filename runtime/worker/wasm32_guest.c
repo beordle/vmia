@@ -12,7 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if (defined(__APPLE__) || defined(__linux__)) && !defined(_WIN32)
+#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__APPLE__) || defined(__linux__)
 #include <sys/mman.h>
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
 #include <libkern/OSCacheControl.h>
@@ -198,7 +200,15 @@ static void guest_on_snapshot_cb(void *ctx, const uint8_t *snap_bytes, size_t sn
 
 #define WASM32_JIT_ARENA_BYTES (16u * 1024u * 1024u)
 
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#if defined(_WIN32)
+static void wasm32_jit_write_begin_cb(void *ctx) {
+    (void)ctx;
+}
+static void wasm32_jit_write_end_cb(void *ctx, void *ptr, size_t len) {
+    (void)ctx;
+    if (ptr && len > 0) (void)FlushInstructionCache(GetCurrentProcess(), ptr, len);
+}
+#elif defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
 static void wasm32_jit_write_begin_cb(void *ctx) {
     (void)ctx;
     pthread_jit_write_protect_np(0);
@@ -220,7 +230,15 @@ static void wasm32_jit_write_end_cb(void *ctx, void *ptr, size_t len) {
 
 static uint8_t *wasm32_jit_arena_alloc(Wasm32HostOps *ops) {
     if (debug_option("wasm-interp")) return NULL;
-#if (defined(__APPLE__) || defined(__linux__)) && !defined(_WIN32)
+#if defined(_WIN32)
+    void *p = VirtualAlloc(NULL, WASM32_JIT_ARENA_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!p) return NULL;
+    ops->jit_code_base = (uint8_t *)p;
+    ops->jit_code_cap = WASM32_JIT_ARENA_BYTES;
+    ops->jit_write_begin = wasm32_jit_write_begin_cb;
+    ops->jit_write_end = wasm32_jit_write_end_cb;
+    return (uint8_t *)p;
+#elif defined(__APPLE__) || defined(__linux__)
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #if defined(__APPLE__) && defined(MAP_JIT)
     flags |= MAP_JIT;
@@ -248,7 +266,9 @@ static uint8_t *wasm32_jit_arena_alloc(Wasm32HostOps *ops) {
 }
 
 static void wasm32_jit_arena_free(uint8_t *arena) {
-#if (defined(__APPLE__) || defined(__linux__)) && !defined(_WIN32)
+#if defined(_WIN32)
+    if (arena) (void)VirtualFree(arena, 0, MEM_RELEASE);
+#elif defined(__APPLE__) || defined(__linux__)
     if (arena) (void)munmap(arena, WASM32_JIT_ARENA_BYTES);
 #else
     (void)arena;

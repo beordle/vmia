@@ -468,12 +468,14 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
     fc.nlocals = nlocals;
     fc.result_count = ftype->result_count;
 
-    // Prologue: save FP, LR, x19..x24
-    a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -64);
+    // Prologue: save FP, LR, x19..x28 (x25..x28 pin locals 0..3 in callee-saved registers)
+    a64_stp_pre(b, A64_FP, A64_LR, A64_SP, -96);
     a64_mov_sp(b, A64_FP, A64_SP);
     a64_stp(b, R_INST, R_MEM, A64_SP, 16);
     a64_stp(b, R_MSZ, R_LOC, A64_SP, 32);
     a64_stp(b, R_VSP, R_ARGS, A64_SP, 48);
+    a64_stp(b, 25, 26, A64_SP, 64);
+    a64_stp(b, 27, 28, A64_SP, 80);
 
     a64_mov_reg(b, 1, R_INST, 0);
     a64_mov_reg(b, 1, R_ARGS, 1);
@@ -491,25 +493,33 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
     emit_trap(&fc, WASM_TRAP_STACK_OVERFLOW);
     a64_patch_fixup(b, stk_ok, a64_pos(b));
 
-    // Copy parameters from R_ARGS into locals[0..param_count)
+    // Copy parameters from R_ARGS into pinned x25..x28 (for p < 4) or locals[p]
     for (uint32_t p = 0; p < ftype->param_count; ++p) {
-        a64_ldr_uimm(b, 3, 9, R_ARGS, p * 8u);
-        uint32_t off = p * 8u;
-        if (off <= 0xfffu * 8u) {
-            a64_str_uimm(b, 3, 9, R_LOC, off);
+        if (p < 4u) {
+            a64_ldr_uimm(b, 3, 25u + p, R_ARGS, p * 8u);
         } else {
-            a64_mov_imm64(b, 16, off);
-            a64_str_reg(b, 3, 9, R_LOC, 16);
+            a64_ldr_uimm(b, 3, 9, R_ARGS, p * 8u);
+            uint32_t off = p * 8u;
+            if (off <= 0xfffu * 8u) {
+                a64_str_uimm(b, 3, 9, R_LOC, off);
+            } else {
+                a64_mov_imm64(b, 16, off);
+                a64_str_reg(b, 3, 9, R_LOC, 16);
+            }
         }
     }
     // Zero-initialize extra locals
     for (uint32_t l = ftype->param_count; l < nlocals; ++l) {
-        uint32_t off = l * 8u;
-        if (off <= 0xfffu * 8u) {
-            a64_str_uimm(b, 3, A64_ZR, R_LOC, off);
+        if (l < 4u) {
+            a64_mov_imm32(b, 25u + l, 0);
         } else {
-            a64_mov_imm64(b, 16, off);
-            a64_str_reg(b, 3, A64_ZR, R_LOC, 16);
+            uint32_t off = l * 8u;
+            if (off <= 0xfffu * 8u) {
+                a64_str_uimm(b, 3, A64_ZR, R_LOC, off);
+            } else {
+                a64_mov_imm64(b, 16, off);
+                a64_str_reg(b, 3, A64_ZR, R_LOC, 16);
+            }
         }
     }
 
@@ -779,10 +789,36 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             } else {
                 a64_mov_reg(b, 1, 2, R_VSP);
             }
-            a64_mov_reg(b, 1, 0, R_INST);
-            a64_mov_imm32(b, 1, fidx);
-            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_call_func);
-            a64_blr(b, 16);
+            if (fidx >= mod->import_func_count) {
+                // Direct intra-module JIT -> JIT fast path via inst->fn_ptrs[fidx]
+                a64_ldr_uimm(b, 3, 16, R_INST, (uint32_t)offsetof(WasmJitInstance, fn_ptrs));
+                A64Fixup no_tbl = a64_cbz_placeholder(b, 1, 16);
+                uint64_t foff = (uint64_t)fidx * 8u;
+                if (foff <= 0xfffu * 8u) {
+                    a64_ldr_uimm(b, 3, 16, 16, (uint32_t)foff);
+                } else {
+                    a64_mov_imm64(b, 10, foff);
+                    a64_ldr_reg(b, 3, 16, 16, 10);
+                }
+                A64Fixup no_fn = a64_cbz_placeholder(b, 1, 16);
+                a64_mov_reg(b, 1, 0, R_INST);
+                a64_mov_reg(b, 1, 1, 2);
+                a64_blr(b, 16);
+                A64Fixup done_fast = a64_b_placeholder(b);
+                size_t slow_pos = a64_pos(b);
+                a64_patch_fixup(b, no_tbl, slow_pos);
+                a64_patch_fixup(b, no_fn, slow_pos);
+                a64_mov_reg(b, 1, 0, R_INST);
+                a64_mov_imm32(b, 1, fidx);
+                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_call_func);
+                a64_blr(b, 16);
+                a64_patch_fixup(b, done_fast, a64_pos(b));
+            } else {
+                a64_mov_reg(b, 1, 0, R_INST);
+                a64_mov_imm32(b, 1, fidx);
+                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_call_func);
+                a64_blr(b, 16);
+            }
             // Propagate trap if return != 0
             fx_push(&fc.trap_fxs, &fc.trap_len, &fc.trap_cap, a64_cbnz_placeholder(b, 0, 0), &fc.err);
             // Adjust R_VSP by (nr - np)*8 and reload cached mem/mem_size
@@ -859,6 +895,18 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
             uint32_t idx;
             if (bc_u32(&r, &idx) != 0 || idx >= nlocals) {
                 fc.err = 1;
+                break;
+            }
+            if (idx < 4u) {
+                unsigned lreg = 25u + idx;
+                if (op == 0x20) {
+                    emit_push(&fc, lreg);
+                } else if (op == 0x21) {
+                    emit_pop(&fc, lreg);
+                } else {
+                    emit_pop(&fc, lreg);
+                    emit_push(&fc, lreg);
+                }
                 break;
             }
             uint64_t off = (uint64_t)idx * 8u;
@@ -1387,10 +1435,12 @@ done_body:
         for (size_t k = 0; k < fc.trap_len; ++k) a64_patch_fixup(b, fc.trap_fxs[k], exit_pos);
         // Restore inst->sp = R_LOC
         a64_str_uimm(b, 3, R_LOC, R_INST, (uint32_t)offsetof(WasmJitInstance, sp));
+        a64_ldp(b, 27, 28, A64_SP, 80);
+        a64_ldp(b, 25, 26, A64_SP, 64);
         a64_ldp(b, R_VSP, R_ARGS, A64_SP, 48);
         a64_ldp(b, R_MSZ, R_LOC, A64_SP, 32);
         a64_ldp(b, R_INST, R_MEM, A64_SP, 16);
-        a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 64);
+        a64_ldp_post(b, A64_FP, A64_LR, A64_SP, 96);
         a64_ret(b);
     }
 
