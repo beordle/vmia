@@ -284,17 +284,24 @@ size_t guest_copy_out_prefix(const GuestMemory *memory, GuestAddress start, cons
 }
 
 static int guest_copy_string_unlocked(const GuestMemory *memory, uint64_t address, char *out, size_t capacity) {
-    size_t size = guest_memory_prefix_unlocked(memory, (GuestAddress){address}, capacity, GUEST_READ);
-    for (size_t done = 0; done < size;) { // piece by piece, up to the NUL
-        size_t piece = guest_memory_piece(memory, address + done, size - done);
+    size_t done = 0;
+    while (done < capacity) { // piece by piece, up to the NUL
+        const GuestRegion *region;
+        uint64_t avail = accessible(memory, address + done, GUEST_READ, &region);
+        if (!avail) return -LINUX_EFAULT;
+        size_t chunk = avail < capacity - done ? (size_t)avail : capacity - done;
+        size_t piece = guest_memory_piece(memory, address + done, chunk);
+        if (memory->swap && memory->swap->ready)
+            (void)memory->swap->ready(memory->swap_context, address + done, piece);
         (void)guest_memory_ready(memory, address + done, piece);
-        const char *bytes = guest_memory_data(memory, address + done), *end = memchr(bytes, 0, piece);
+        const char *bytes = guest_memory_data(memory, address + done);
+        const char *end = memchr(bytes, 0, piece);
         size_t take = end ? (size_t)(end - bytes) + 1 : piece;
         memcpy(out + done, bytes, take);
         if (end) return 0;
         done += take;
     }
-    return size == capacity ? -LINUX_ENAMETOOLONG : -LINUX_EFAULT;
+    return -LINUX_ENAMETOOLONG;
 }
 
 int guest_copy_string(const GuestMemory *memory, uint64_t address, char *out, size_t capacity) {
