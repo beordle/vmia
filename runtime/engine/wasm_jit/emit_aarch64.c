@@ -1948,46 +1948,102 @@ static int compile_function(const WasmJitModule *mod, uint32_t def_idx, A64Buf *
         case 0xfe: {
             uint32_t sub;
             if (bc_u32(&r, &sub) != 0) { fc.err = 1; break; }
-            if (sub == 0x03u) { // atomic.fence
+            if (sub == 0x03u) { // atomic.fence -> DMB ISH
                 uint8_t z;
                 if (bc_u8(&r, &z) != 0) { fc.err = 1; break; }
-                vflush_all(&fc);
-                a64_mov_reg(b, 1, 0, R_INST);
-                a64_mov_imm32(b, 1, sub);
-                a64_mov_imm32(b, 2, 0);
-                a64_mov_reg(b, 1, 3, R_VSP);
-                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_atomic_op);
-                a64_blr(b, 16);
+                a64_emit(b, 0xd5033bbfu); // DMB ISH
                 break;
             }
             uint32_t align, offset;
             if (bc_u32(&r, &align) != 0 || bc_u32(&r, &offset) != 0) { fc.err = 1; break; }
             uint32_t w = wasm_atomic_width(sub);
             if (w == 0) { fc.err = 1; break; }
-            vflush_all(&fc);
-            // Pop non-addr args into memory at R_VSP (after popping addr) so vals[0..1] sits at [R_VSP]
-            int nargs_extra = (sub == 0x01u || sub == 0x02u || (sub >= 0x48u && sub <= 0x4eu)) ? 2 :
-                              (sub >= 0x10u && sub <= 0x16u) ? 0 : 1;
-            int has_res = !(sub >= 0x17u && sub <= 0x1du);
-            if (nargs_extra == 2) {
-                emit_pop(&fc, 12); // arg2 (rep / timeout)
-                emit_pop(&fc, 11); // arg1 (exp)
-            } else if (nargs_extra == 1) {
-                emit_pop(&fc, 11); // arg1 (val / count)
-            }
-            emit_mem_ea_check(&fc, offset, w); // x9 = ea
-            if (nargs_extra >= 1) a64_str_uimm(b, 3, 11, R_VSP, 0);
-            if (nargs_extra == 2) a64_str_uimm(b, 3, 12, R_VSP, 8);
-            a64_mov_reg(b, 1, 0, R_INST);
-            a64_mov_imm32(b, 1, sub);
-            a64_mov_reg(b, 1, 2, 9);
-            a64_mov_reg(b, 1, 3, R_VSP);
-            a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_atomic_op);
-            a64_blr(b, 16);
-            if (has_res) {
+
+            // memory.atomic.notify (0x00) and memory.atomic.wait32/64 (0x01, 0x02): OS futex helper
+            if (sub <= 0x02u) {
+                vflush_all(&fc);
+                int nargs_extra = (sub == 0x00u) ? 1 : 2;
+                if (nargs_extra == 2) {
+                    emit_pop(&fc, 12); // timeout_ns
+                    emit_pop(&fc, 11); // expected
+                } else {
+                    emit_pop(&fc, 11); // count
+                }
+                emit_mem_ea_check(&fc, offset, w); // x9 = ea
+                a64_str_uimm(b, 3, 11, R_VSP, 0);
+                if (nargs_extra == 2) a64_str_uimm(b, 3, 12, R_VSP, 8);
+                a64_mov_reg(b, 1, 0, R_INST);
+                a64_mov_imm32(b, 1, sub);
+                a64_mov_reg(b, 1, 2, 9);
+                a64_mov_reg(b, 1, 3, R_VSP);
+                a64_mov_imm64(b, 16, (uint64_t)(uintptr_t)&helper_atomic_op);
+                a64_blr(b, 16);
                 a64_add_imm(b, 1, R_VSP, R_VSP, 8, 0);
                 fc.depth++;
+                break;
             }
+
+            // Hardware-inlined ARMv8.0+ atomics (LDAR / STLR / LDAXR+STLXR LL/SC).
+            // Scratch regs x9, x10, x11, x12, x14 are all outside k_vregs -> zero stack flushes!
+            uint32_t szb = (w == 1u) ? 0u : (w == 2u ? 1u : (w == 4u ? 2u : 3u));
+            int sf = (w == 8u) ? 1 : 0;
+
+            if (sub >= 0x10u && sub <= 0x16u) { // atomic.load*
+                emit_mem_ea_check(&fc, offset, w); // x9 = ea
+                a64_add_reg(b, 1, 9, R_MEM, 9);    // x9 = R_MEM + ea
+                a64_emit(b, (szb << 30) | 0x08dffc00u | (9u << 5) | 10u); // LDAR[B/H] r10, [x9]
+                emit_push(&fc, 10);
+                break;
+            }
+            if (sub >= 0x17u && sub <= 0x1du) { // atomic.store*
+                emit_pop(&fc, 11);                 // x11 = val
+                emit_mem_ea_check(&fc, offset, w); // x9 = ea
+                a64_add_reg(b, 1, 9, R_MEM, 9);    // x9 = R_MEM + ea
+                a64_emit(b, (szb << 30) | 0x089ffc00u | (9u << 5) | 11u); // STLR[B/H] r11, [x9]
+                break;
+            }
+            if (sub >= 0x1eu && sub <= 0x47u) { // atomic.rmw.{add,sub,and,or,xor,xchg}
+                uint32_t group = (sub - 0x1eu) / 7u; // 0:add 1:sub 2:and 3:or 4:xor 5:xchg
+                emit_pop(&fc, 11);                 // x11 = val
+                emit_mem_ea_check(&fc, offset, w); // x9 = ea
+                a64_add_reg(b, 1, 9, R_MEM, 9);    // x9 = R_MEM + ea
+                // retry:
+                a64_emit(b, (szb << 30) | 0x085ffc00u | (9u << 5) | 10u); // LDAXR[B/H] r10, [x9]
+                if (group == 5u) { // xchg
+                    a64_emit(b, (szb << 30) | 0x0800fc00u | (14u << 16) | (9u << 5) | 11u); // STLXR w14, r11, [x9]
+                    a64_emit(b, 0x35000000u | (((uint32_t)-2 & 0x7ffffu) << 5) | 14u);      // CBNZ w14, -2
+                } else {
+                    if (group == 0u) a64_add_reg(b, sf, 12, 10, 11);
+                    else if (group == 1u) a64_sub_reg(b, sf, 12, 10, 11);
+                    else if (group == 2u) a64_and_reg(b, sf, 12, 10, 11);
+                    else if (group == 3u) a64_orr_reg(b, sf, 12, 10, 11);
+                    else a64_eor_reg(b, sf, 12, 10, 11);
+                    a64_emit(b, (szb << 30) | 0x0800fc00u | (14u << 16) | (9u << 5) | 12u); // STLXR w14, r12, [x9]
+                    a64_emit(b, 0x35000000u | (((uint32_t)-3 & 0x7ffffu) << 5) | 14u);      // CBNZ w14, -3
+                }
+                emit_push(&fc, 10);
+                break;
+            }
+            if (sub >= 0x48u && sub <= 0x4eu) { // atomic.rmw.cmpxchg
+                emit_pop(&fc, 12);                 // x12 = replacement
+                emit_pop(&fc, 11);                 // x11 = expected
+                emit_mem_ea_check(&fc, offset, w); // x9 = ea
+                a64_add_reg(b, 1, 9, R_MEM, 9);    // x9 = R_MEM + ea
+                if (w == 1u) a64_emit(b, 0x12001d6bu);      // AND w11, w11, #0xff
+                else if (w == 2u) a64_emit(b, 0x12003d6bu); // AND w11, w11, #0xffff
+                // retry:
+                a64_emit(b, (szb << 30) | 0x085ffc00u | (9u << 5) | 10u); // 0: LDAXR[B/H] r10, [x9]
+                a64_cmp_reg(b, sf, 10, 11);                                 // 1: CMP r10, r11
+                a64_emit(b, 0x54000081u);                                 // 2: B.NE +4 (-> CLREX)
+                a64_emit(b, (szb << 30) | 0x0800fc00u | (14u << 16) | (9u << 5) | 12u); // 3: STLXR w14, r12, [x9]
+                a64_emit(b, 0x35000000u | (((uint32_t)-4 & 0x7ffffu) << 5) | 14u);      // 4: CBNZ w14, -4
+                a64_emit(b, 0x14000002u);                                 // 5: B +2 (-> done)
+                a64_emit(b, 0xd5033f5fu);                                 // 6: CLREX
+                // done:
+                emit_push(&fc, 10);
+                break;
+            }
+            fc.err = 1;
             break;
         }
 
