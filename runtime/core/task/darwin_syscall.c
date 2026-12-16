@@ -13365,7 +13365,10 @@ static int64_t darwin_cond_clrprepost(KernelTask *task, const uint64_t args[8]) 
 static int darwin_ulock_owner_error(KernelTask *task, uint64_t address, uint32_t expected) {
     if (!expected) return 0;
     uint32_t word;
-    if (guest_copy_in(task->process->memory, address, &word, sizeof(word))) return -LINUX_EFAULT;
+    kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+    int bad = guest_copy_in(task->process->memory, address, &word, sizeof(word));
+    kernel_lock_release(task);
+    if (bad) return -LINUX_EFAULT;
     if (word != expected) return 0;
     // The low two bits of an unfair-lock word are user-space flags. Mach port
     // names use both bits, so reconstruct the owner with | 3 as XNU does.
@@ -13449,8 +13452,11 @@ static int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[
         if ((protection & ~(uint64_t)DARWIN_PROT_ALL) || !args[2] || args[2] > INT64_MAX - mask ||
             alignment_mask > INT64_MAX || ((alignment_mask + 1) & alignment_mask))
             return DARWIN_KERN_INVALID_ARGUMENT;
-        if (guest_copy_in(memory, args[1], &address, sizeof(address)) ||
-            guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(address), GUEST_WRITE) != sizeof(address))
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int addr_bad = guest_copy_in(memory, args[1], &address, sizeof(address)) ||
+                       guest_memory_prefix(memory, (GuestAddress){args[1]}, sizeof(address), GUEST_WRITE) != sizeof(address);
+        kernel_lock_release(task);
+        if (addr_bad)
             return DARWIN_KERN_INVALID_ADDRESS;
         const uint64_t length = (args[2] + mask) & ~mask;
         const uint32_t allowed_flags = DARWIN_VM_FLAGS_RANDOM_ADDR | DARWIN_VM_FLAGS_PURGABLE |
@@ -13458,9 +13464,12 @@ static int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[
         if (number == -15 && (flags & ~allowed_flags) == DARWIN_VM_FLAGS_OVERWRITE) {
             // A fixed request can replace an existing anonymous guest mapping. Never pass a
             // fixed host address through for a range the guest has not already mapped.
-            if ((address & alignment_mask) ||
-                guest_memory_prefix(memory, (GuestAddress){address}, length, GUEST_ANONYMOUS) != length ||
-                (address < args[1] + sizeof(address) && args[1] < address + length))
+            kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+            int anon_ok = !(address & alignment_mask) &&
+                          guest_memory_prefix(memory, (GuestAddress){address}, length, GUEST_ANONYMOUS) == length &&
+                          !(address < args[1] + sizeof(address) && args[1] < address + length);
+            kernel_lock_release(task);
+            if (!anon_ok)
                 return DARWIN_KERN_INVALID_ADDRESS;
             call = (GuestSyscall){.number = 222, .args = {address, length, protection,
                                   2 | DARWIN_MAP_FIXED | LINUX_MAP_ANONYMOUS, UINT64_MAX, 0}};
@@ -13488,7 +13497,10 @@ static int darwin_mach_vm(KernelTask *task, int64_t number, const uint64_t args[
             darwin_mach_unmap(task, address, length + after);
             return DARWIN_KERN_NO_SPACE;
         }
-        if (!guest_copy_out(memory, args[1], &address, sizeof(address))) return DARWIN_KERN_SUCCESS;
+        kernel_lock_acquire(task, KSYS_LOCK_MM_READ);
+        int out_bad = guest_copy_out(memory, args[1], &address, sizeof(address));
+        kernel_lock_release(task);
+        if (!out_bad) return DARWIN_KERN_SUCCESS;
         darwin_mach_unmap(task, address, length);
         return DARWIN_KERN_INVALID_ADDRESS;
     }

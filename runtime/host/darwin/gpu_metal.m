@@ -92,6 +92,7 @@ typedef struct {
     id<MTLCommandBuffer> last_cmd;
     uint64_t last_fence;
     HostMetalFenceState *fence_state;
+    uint32_t fallback_surface_count;
 } HostMetalContext;
 
 static void metal_wait_last_cmd(HostMetalContext *ctx) {
@@ -310,6 +311,7 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
             ht->texture = view;
             ht->backing_buffer = pt->backing_buffer;
             ht->zero_copy_surface = pt->zero_copy_surface;
+            if (ht->backing_buffer) ++ctx->fallback_surface_count;
             ht->guest_pixels_va = pt->guest_pixels_va;
             ht->pixels_size = pt->pixels_size;
             ht->width = (uint32_t)view.width;
@@ -396,6 +398,7 @@ static void *metal_texture_create(void *vctx, const KernelGpuContext *gctx,
         ht->texture = tex;
         ht->backing_buffer = zero_copy_surface ? nil : backing;
         ht->zero_copy_surface = zero_copy_surface;
+        if (ht->backing_buffer) ++ctx->fallback_surface_count;
         ht->guest_pixels_va = shared_pixels_host_va;
         ht->pixels_size = desc->pixels_size;
         ht->width = desc->width;
@@ -1114,6 +1117,7 @@ static void metal_object_destroy(void *vctx, uint32_t kind, void *backend_obj) {
         }
         case VMIA_GPU_OBJ_TEXTURE: {
             HostMetalTexture *ht = (HostMetalTexture *)backend_obj;
+            if (ht->backing_buffer && ctx && ctx->fallback_surface_count) --ctx->fallback_surface_count;
             ht->texture = nil;
             ht->backing_buffer = nil;
             free(ht);
@@ -1227,7 +1231,8 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
         id<MTLComputeCommandEncoder> cenc = nil;
         @try {
         // Import shared pixels once before encoding any reads or partial writes.
-        {
+        // Skip the full pre-pass when all IOSurface textures are zero-copy linear views.
+        if (ctx->fallback_surface_count > 0) {
             MetalSurfaceList reads = {0};
             const uint8_t *sp = (const uint8_t *)cmd_bytes;
             size_t soff = 0;
@@ -2257,7 +2262,7 @@ static int metal_submit(void *vctx, const KernelGpuContext *gctx,
         if (cenc) { [cenc endEncoding]; cenc = nil; }
 
         // GPU-DMA copy rendered private textures directly into zero-copy guest IOSurface backing pages (0 CPU memcpy!).
-        if (written.count > 0) {
+        if (ctx->fallback_surface_count > 0 && written.count > 0) {
             id<MTLBlitCommandEncoder> blit = nil;
             for (uint32_t i = 0; i < written.count; ++i) {
                 HostMetalTexture *ht = written.items[i];
