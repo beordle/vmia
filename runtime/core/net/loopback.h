@@ -64,8 +64,9 @@ typedef enum {
     KERNEL_LOOPBACK_CONNECT,
     // name: id. Frees it.
     KERNEL_LOOPBACK_UNBIND,
-    // name: protocol, guest.port and host. A guest bind of guest.port on the guest's own address
-    // (eth0's or the wildcard) binds the host socket at `host`, which the host can reach.
+    // name: protocol, guest.port, optional guest.address, and host. A guest bind of guest.port
+    // matching guest.address (when non-zero, otherwise the guest's own address or the wildcard)
+    // binds the host socket at `host`, which the host can reach.
     // 0, -EEXIST for a port already published, -ENOSPC.
     KERNEL_LOOPBACK_PUBLISH,
     // name: id, 0 to start. 0 with *other the next name after it in id order, -ENOENT at the end.

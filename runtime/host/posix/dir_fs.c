@@ -1,5 +1,6 @@
 // A directory of a POSIX host as a guest file system (dir_fs.h).
 
+#include "core/fd/owner.h"
 #include "dir_fs.h"
 #include "host_file.h"
 #include "waiting_call.h"
@@ -15,7 +16,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include <sys/xattr.h>
 #endif
 #include <unistd.h>
@@ -421,24 +422,49 @@ static int walk_again(const DirFs *fs, KernelFsNode dir, const char *path, Walk 
 // ---- File system operations -----------------------------------------------------------------
 
 #ifdef __APPLE__
-static void apply_dir_flags_fd(int fd, KernelStat *out) {
+typedef struct {
+    int parent;
+    const char *name;
+    int nofollow;
+} DirFlagsReadCtx;
+
+static int read_dir_flags_fd_cb(void *context, uint32_t *out) {
+    const DirFlagsReadCtx *c = context;
     uint32_t value = 0;
-    ssize_t got = fgetxattr(fd, "user.vmia.dirflags", &value, sizeof(value), 0, 0);
-    if (got == (ssize_t)sizeof(value))
-        out->file_flags = value & (KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT);
+    ssize_t got = fgetxattr(c->parent, "user.vmia.dirflags", &value, sizeof(value), 0, 0);
+    *out = got == (ssize_t)sizeof(value) ? (value & (KERNEL_FILE_NOUNLINK | KERNEL_FILE_DATAVAULT)) : 0;
+    return 0;
+}
+
+static int read_dir_flags_at_cb(void *context, uint32_t *out) {
+    const DirFlagsReadCtx *c = context;
+    *out = 0;
+    int fd = sys_openat(c->parent, c->name, DIRECTORY_FLAGS | (c->nofollow ? O_NOFOLLOW : 0), 0);
+    if (fd >= 0) {
+        DirFlagsReadCtx fctx = {.parent = fd};
+        (void)read_dir_flags_fd_cb(&fctx, out);
+        close(fd);
+    }
+    return 0;
+}
+
+static void apply_dir_flags_fd(int fd, KernelStat *out) {
+    DirFlagsReadCtx ctx = {.parent = fd};
+    uint32_t flags = 0;
+    if (!kernel_dir_flags_resolve(out, read_dir_flags_fd_cb, &ctx, &flags))
+        out->file_flags = flags;
 }
 
 static void apply_dir_flags_at(int parent, const char *name, int nofollow, uint32_t mode, KernelStat *out) {
+    (void)mode;
     if (!strcmp(name, ".")) {
         apply_dir_flags_fd(parent, out);
         return;
     }
-    int open_flags = S_ISDIR(mode) ? DIRECTORY_FLAGS : (O_EVTONLY | O_CLOEXEC);
-    int fd = sys_openat(parent, name, open_flags | (nofollow ? O_NOFOLLOW : 0), 0);
-    if (fd >= 0) {
-        apply_dir_flags_fd(fd, out);
-        close(fd);
-    }
+    DirFlagsReadCtx ctx = {.parent = parent, .name = name, .nofollow = nofollow};
+    uint32_t flags = 0;
+    if (!kernel_dir_flags_resolve(out, read_dir_flags_at_cb, &ctx, &flags))
+        out->file_flags = flags;
 }
 #endif
 
@@ -448,13 +474,15 @@ static int fs_lookup_identity(void *opaque, KernelFsNode dir, const char *name, 
     struct stat status;
     if (sys_fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW)) return failure();
     host_stat_to_kernel(&status, out);
-    if (status.st_uid == getuid()) host_owner_apply_at(parent, name, 1, out);
     if (child && S_ISDIR(status.st_mode)) {
         // One name below a directory of the file system, not a link: still inside the root.
         int fd = sys_openat(parent, name, DIRECTORY_FLAGS | O_NOFOLLOW, 0);
         if (fd < 0) return failure();
+        if (status.st_uid == getuid()) host_owner_apply_at(fd, ".", 1, out);
         *child = (KernelFsNode){.handle = (uintptr_t)fd};
+        return 0;
     }
+    if (status.st_uid == getuid()) host_owner_apply_at(parent, name, 1, out);
     return 0;
 }
 
@@ -1086,41 +1114,141 @@ static int fs_set_file_flags(void *opaque, KernelFsNode dir, const char *path, u
 #endif
 }
 
-static int64_t fs_xattr_op(void *opaque, KernelFsNode dir, const char *path, int nofollow, KernelXattrOperation op,
-                           const char *name, void *buffer, size_t size, unsigned flags) {
-#ifdef __APPLE__
+static int is_vmia_xattr(const char *name) {
+    return !strncmp(name, "user.vmia.", sizeof("user.vmia.") - 1);
+}
+
+static int xattr_target_path(int dir_fd, const char *name, int nofollow,
+                             char *out, size_t cap, int *out_nofollow) {
+    *out_nofollow = nofollow;
+#ifdef __linux__
+    int length = strcmp(name, ".") ? snprintf(out, cap, "/proc/self/fd/%d/%s", dir_fd, name)
+                                   : snprintf(out, cap, "/proc/self/fd/%d", dir_fd);
+    if (!strcmp(name, ".")) *out_nofollow = 0;
+#else
+    char directory[PATH_MAX];
+    if (fcntl(dir_fd, F_GETPATH, directory) < 0) return failure();
+    int length = strcmp(name, ".") ? snprintf(out, cap, "%s/%s", directory, name)
+                                   : snprintf(out, cap, "%s", directory);
+#endif
+    if (length < 0 || (size_t)length >= cap) return -LINUX_ENAMETOOLONG;
+    return 0;
+}
+
+static int64_t fs_getxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow,
+                           const char *attr, void *out, size_t cap) {
+    if (!attr || !*attr) return -LINUX_EINVAL;
+    if (is_vmia_xattr(attr)) return -LINUX_ENODATA;
     DirFs *fs = opaque;
     Walk walk;
     int error = walk_path(fs, dir, path, !nofollow, &walk);
     if (error) return error;
-    int fd = sys_openat(walk_top(&walk), walk.name,
-                        O_EVTONLY | O_NONBLOCK | O_CLOEXEC | (walk.nofollow ? O_SYMLINK : 0), 0);
-    int64_t result = fd < 0 ? failure() : host_file_fd_xattr(fd, op, name, buffer, size, flags);
-    if (fd >= 0) close(fd);
+    char target[KERNEL_PATH_MAX + 64];
+    int nf = 0;
+    error = xattr_target_path(walk_top(&walk), walk.name, walk.nofollow, target, sizeof(target), &nf);
     walk_close(&walk);
-    return result;
+    if (error) return error;
+#ifdef __APPLE__
+    ssize_t got = getxattr(target, attr, cap ? out : NULL, cap, 0, nf ? XATTR_NOFOLLOW : 0);
 #else
-    (void)opaque, (void)dir, (void)path, (void)nofollow, (void)op, (void)name, (void)buffer, (void)size, (void)flags;
-    return -LINUX_EOPNOTSUPP;
+    ssize_t got = nf ? lgetxattr(target, attr, cap ? out : NULL, cap)
+                     : getxattr(target, attr, cap ? out : NULL, cap);
 #endif
+    return got < 0 ? failure() : (int64_t)got;
 }
 
-static int64_t fs_getxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow, const char *name,
-                           void *out, size_t cap) {
-    return fs_xattr_op(opaque, dir, path, nofollow, KXATTR_GET, name, out, cap, 0);
+static int fs_setxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow,
+                       const char *attr, const void *value, size_t size, int flags) {
+    if (!attr || !*attr) return -LINUX_EINVAL;
+    if (is_vmia_xattr(attr)) return -LINUX_EPERM;
+    if (flags & ~3) return -LINUX_EINVAL;
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, !nofollow, &walk);
+    if (error) return error;
+    char target[KERNEL_PATH_MAX + 64];
+    int nf = 0;
+    error = xattr_target_path(walk_top(&walk), walk.name, walk.nofollow, target, sizeof(target), &nf);
+    walk_close(&walk);
+    if (error) return error;
+#ifdef __APPLE__
+    int options = nf ? XATTR_NOFOLLOW : 0;
+    if (flags & 1) options |= XATTR_CREATE;
+    if (flags & 2) options |= XATTR_REPLACE;
+    int res = setxattr(target, attr, value ? value : "", size, 0, options);
+#else
+    int res = nf ? lsetxattr(target, attr, value ? value : "", size, flags)
+                 : setxattr(target, attr, value ? value : "", size, flags);
+#endif
+    return res < 0 ? failure() : 0;
 }
 
-static int fs_setxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow, const char *name,
-                       const void *value, size_t size, int flags) {
-    return (int)fs_xattr_op(opaque, dir, path, nofollow, KXATTR_SET, name, (void *)value, size, (unsigned)flags);
+static int64_t fs_listxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow,
+                            char *out, size_t cap) {
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, !nofollow, &walk);
+    if (error) return error;
+    char target[KERNEL_PATH_MAX + 64];
+    int nf = 0;
+    error = xattr_target_path(walk_top(&walk), walk.name, walk.nofollow, target, sizeof(target), &nf);
+    walk_close(&walk);
+    if (error) return error;
+#ifdef __APPLE__
+    int options = nf ? XATTR_NOFOLLOW : 0;
+    ssize_t raw_len = listxattr(target, NULL, 0, options);
+#else
+    ssize_t raw_len = nf ? llistxattr(target, NULL, 0) : listxattr(target, NULL, 0);
+#endif
+    if (raw_len < 0) return failure();
+    if (raw_len == 0) return 0;
+    if ((size_t)raw_len > 65536) return -LINUX_E2BIG;
+    char *raw = malloc((size_t)raw_len);
+    if (!raw) return -LINUX_ENOMEM;
+#ifdef __APPLE__
+    ssize_t got = listxattr(target, raw, (size_t)raw_len, options);
+#else
+    ssize_t got = nf ? llistxattr(target, raw, (size_t)raw_len) : listxattr(target, raw, (size_t)raw_len);
+#endif
+    if (got < 0) {
+        int err = failure();
+        free(raw);
+        return err;
+    }
+    size_t filtered = 0;
+    for (size_t i = 0; i < (size_t)got;) {
+        size_t nlen = strnlen(raw + i, (size_t)got - i) + 1;
+        if (i + nlen > (size_t)got) break;
+        if (!is_vmia_xattr(raw + i)) {
+            if (cap && filtered + nlen <= cap) memcpy(out + filtered, raw + i, nlen);
+            filtered += nlen;
+        }
+        i += nlen;
+    }
+    free(raw);
+    if (cap && filtered > cap) return -LINUX_ERANGE;
+    return (int64_t)filtered;
 }
 
-static int64_t fs_listxattr(void *opaque, KernelFsNode dir, const char *path, int nofollow, char *out, size_t cap) {
-    return fs_xattr_op(opaque, dir, path, nofollow, KXATTR_LIST, NULL, out, cap, 0);
-}
-
-static int fs_removexattr(void *opaque, KernelFsNode dir, const char *path, int nofollow, const char *name) {
-    return (int)fs_xattr_op(opaque, dir, path, nofollow, KXATTR_REMOVE, name, NULL, 0, 0);
+static int fs_removexattr(void *opaque, KernelFsNode dir, const char *path, int nofollow,
+                          const char *attr) {
+    if (!attr || !*attr) return -LINUX_EINVAL;
+    if (is_vmia_xattr(attr)) return -LINUX_ENODATA;
+    DirFs *fs = opaque;
+    Walk walk;
+    int error = walk_path(fs, dir, path, !nofollow, &walk);
+    if (error) return error;
+    char target[KERNEL_PATH_MAX + 64];
+    int nf = 0;
+    error = xattr_target_path(walk_top(&walk), walk.name, walk.nofollow, target, sizeof(target), &nf);
+    walk_close(&walk);
+    if (error) return error;
+#ifdef __APPLE__
+    int res = removexattr(target, attr, nf ? XATTR_NOFOLLOW : 0);
+#else
+    int res = nf ? lremovexattr(target, attr) : removexattr(target, attr);
+#endif
+    return res < 0 ? failure() : 0;
 }
 
 const KernelFsOps dir_fs_ops = {

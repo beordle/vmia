@@ -556,6 +556,7 @@ static void request_member(int control, const char *worker, int broker, Member *
         DarwinInstanceHidEventRequest hid_event;
         DarwinInstanceClipboardSetRequest clipboard_set;
         DarwinInstanceClipboardGetRequest clipboard_get;
+        DarwinInstanceOpenUrlRequest open_url;
         DarwinInstanceResizeRequest resize;
     } packet = {0};
     int fds[START_FDS];
@@ -621,6 +622,16 @@ static void request_member(int control, const char *worker, int broker, Member *
         char buf[DARWIN_INSTANCE_CLIPBOARD_MAX];
         DarwinInstanceClipboardReply reply = {0};
         instance_jobs_clipboard_get(jobs, packet.clipboard_get.previous, &reply, buf, sizeof(buf));
+        (void)write(fds[0], &reply, sizeof(reply));
+        if (!reply.error && reply.length) (void)write(fds[0], buf, reply.length);
+        close(fds[0]);
+        return;
+    }
+    if (size == sizeof(packet.open_url) && request.magic == DARWIN_INSTANCE_MAGIC &&
+        request.operation == DARWIN_INSTANCE_OPEN_URL_GET && count == 1 && !request.options && !packet.open_url.reserved) {
+        char buf[DARWIN_INSTANCE_OPEN_URL_MAX];
+        DarwinInstanceOpenUrlReply reply = {0};
+        instance_jobs_open_url_get(jobs, packet.open_url.previous, &reply, buf, sizeof(buf));
         (void)write(fds[0], &reply, sizeof(reply));
         if (!reply.error && reply.length) (void)write(fds[0], buf, reply.length);
         close(fds[0]);

@@ -242,6 +242,12 @@ bundle (Linux, 生成 SHA256SUMS.txt) ← preflight（nightly 时允许跳过）
 nightly：publish-nightly (ubuntu-latest, contents: write, --prerelease --latest=false)
 ```
 
+- **跳过会往下传。** nightly 没有 preflight，`bundle` 靠 `!cancelled()` 越过这个跳过；它之后的发布作业若条件里
+  没有状态函数，GitHub 隐含的 `success()` 看的是它之前的所有作业，于是也被跳过，日志里一个字都没有。nightly
+  因此在 2026-12-16 之前一次也没发出去过（构建和验证全过，`publish-nightly` 却 skipped）。现在每个发布作业都写明
+  `!cancelled()` 和它要的结果；`check_workflows.sh`（检查 A）对“跟在越过跳过的作业之后、自己却没有状态函数”的
+  作业报错。
+
 - **runner 守卫。** `guard.sh` 和 `guard.ps1` 允许 `release` 工作流在新建的版本标签、main 的手动运行和 main
   上的定时运行（`schedule`，nightly）上使用项目 runner，`guard.sh` 另允许 main 上手动运行的 `site`；被调用的
   `release-preflight.yml`、`wasm-sdk.yml`、`site.yml` 以调用者的工作流身份运行（标签上的 `site.yml` 是

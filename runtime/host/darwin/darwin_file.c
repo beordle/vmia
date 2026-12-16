@@ -476,6 +476,13 @@ static int file_backing(void *object, int64_t *host_file, uint64_t *offset, uint
     return host_file_ops.backing(inner(file), host_file, offset, size);
 }
 
+static int64_t file_time_granularity(void *object) {
+    DarwinFile *file = object;
+    return file->file.ops && file->file.ops->time_granularity
+               ? file->file.ops->time_granularity(file->file.metadata)
+               : -1;
+}
+
 const KernelFileOps darwin_file_ops = {
     .scope = KSCOPE_DESCRIPTION,
     // The stat is the host file's (a serial line's, the one exception, is no regular file).
@@ -506,6 +513,7 @@ const KernelFileOps darwin_file_ops = {
     .view = file_view,
     .unview = file_unview,
     .backing = file_backing,
+    .time_granularity = file_time_granularity,
     .close = file_close,
 };
 

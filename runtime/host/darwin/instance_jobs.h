@@ -67,8 +67,11 @@ typedef struct InstanceJobs {
     int stop_signal; // standalone supervisor only
     int record_fd;
     struct KernelRecording *history; // borrowed by the supervisor loop only
-    int shared_fd; // the supervisor holds the backing, with no writable mapping after formatting
+    int shared_fd; // the supervisor holds the backing, with no writable mapping of the shared tables after formatting
     KernelInstanceShared *local_shared; // owned anonymous backing for an in-process service
+    const KernelInstanceShared *shared_ro; // read-only mapping for fast serial checks without mmap/munmap churn
+    _Atomic uint32_t *death_epoch_shared; // first shared page word updated monotonically on exit
+    size_t death_epoch_map_size;
     pthread_t local_relay; // joined by the worker before the service releases the mapping
     KernelBrokerHolds *holds;
     InstanceExitWatch *exit_watches;
@@ -110,6 +113,8 @@ void instance_jobs_hid_event(InstanceJobs *instance, uint32_t kind, uint32_t fla
 void instance_jobs_clipboard_set(InstanceJobs *instance, const char *utf8, uint32_t length);
 int instance_jobs_clipboard_get(InstanceJobs *instance, uint64_t previous, DarwinInstanceClipboardReply *reply,
                                 char *buf, size_t cap);
+int instance_jobs_open_url_get(InstanceJobs *instance, uint64_t previous, DarwinInstanceOpenUrlReply *reply,
+                               char *buf, size_t cap);
 void instance_jobs_display_resize(InstanceJobs *instance, uint32_t width, uint32_t height, uint32_t scale);
 int instance_jobs_display_frame(InstanceJobs *instance, uint64_t previous, DarwinInstanceFrame *frame, int *file);
 void instance_jobs_serve(InstanceJobs *instance, const JobRequest *request, int reply, int argument);

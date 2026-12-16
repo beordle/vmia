@@ -67,20 +67,23 @@ static int64_t ephemeral_port(KernelLoopbackTable *table, uint8_t protocol, uint
     return -LINUX_EADDRINUSE;
 }
 
-// The published host address a new name takes: one for its port, on the guest's own address,
-// that no other name holds.
+// The published host address a new name takes: one for its port, on the rule's target guest
+// address (or the guest's own uplink address when unspecified), that no other name holds.
 static const KernelLoopbackName *publication(const KernelLoopbackTable *table, const KernelLoopbackName *name) {
     KernelNetAddress guest = kernel_net_guest_address();
-    if (!covers(&name->guest.address, name->flags, &guest)) return NULL;
-    for (size_t i = 0; i < KERNEL_LOOPBACK_NAMES; ++i) {
-        const KernelLoopbackName *held = &table->names[i];
-        if (held->id && (held->flags & KERNEL_LOOPBACK_PUBLISHED) && held->protocol == name->protocol &&
-            held->guest.port == name->guest.port)
-            return NULL;
-    }
     for (size_t i = 0; i < KERNEL_LOOPBACK_PUBLISHED_PORTS; ++i) {
         const KernelLoopbackName *rule = &table->published[i];
-        if (rule->protocol == name->protocol && rule->guest.port == name->guest.port) return rule;
+        if (rule->protocol != name->protocol || rule->guest.port != name->guest.port) continue;
+        const KernelNetAddress *target =
+            kernel_net_address_equal(&rule->guest.address, &any6) ? &guest : &rule->guest.address;
+        if (!covers(&name->guest.address, name->flags, target)) continue;
+        for (size_t j = 0; j < KERNEL_LOOPBACK_NAMES; ++j) {
+            const KernelLoopbackName *held = &table->names[j];
+            if (held->id && (held->flags & KERNEL_LOOPBACK_PUBLISHED) && held->protocol == name->protocol &&
+                held->guest.port == name->guest.port)
+                return NULL;
+        }
+        return rule;
     }
     return NULL;
 }
@@ -218,7 +221,7 @@ static int64_t publish(KernelLoopbackTable *table, const KernelLoopbackName *nam
         }
     }
     if (!slot) return -LINUX_ENOSPC;
-    *slot = (KernelLoopbackName){.protocol = name->protocol, .guest.port = name->guest.port, .host = name->host};
+    *slot = (KernelLoopbackName){.protocol = name->protocol, .guest = name->guest, .host = name->host};
     return 0;
 }
 
@@ -289,26 +292,43 @@ static int parse_number(const char **text, unsigned limit, unsigned *out) {
 
 static int expect(const char **text, char separator) { return **text == separator ? (++*text, 0) : -1; }
 
-int kernel_loopback_parse_publish(const char *text, KernelLoopbackName *name) {
-    uint8_t address[4] = {0};
-    unsigned host, guest, byte;
-    const char *p = text;
-    // With an address, the text has two ':'.
-    const char *colon = strchr(text, ':');
-    if (colon && strchr(colon + 1, ':')) {
-        for (int i = 0; i < 4; ++i) {
-            if ((i && expect(&p, '.')) || parse_number(&p, 255, &byte)) return -LINUX_EINVAL;
-            address[i] = (uint8_t)byte;
-        }
-        if (expect(&p, ':')) return -LINUX_EINVAL;
+static int parse_ipv4_prefix(const char **p, uint8_t address[4]) {
+    unsigned byte;
+    for (int i = 0; i < 4; ++i) {
+        if ((i && expect(p, '.')) || parse_number(p, 255, &byte)) return -LINUX_EINVAL;
+        address[i] = (uint8_t)byte;
     }
-    if (parse_number(&p, 65535, &host) || expect(&p, ':') || parse_number(&p, 65535, &guest)) return -LINUX_EINVAL;
+    return expect(p, ':');
+}
+
+// Whether a dotted IPv4 address precedes the next ':' in `p`.
+static int has_ipv4_prefix(const char *p) {
+    const char *colon = strchr(p, ':');
+    const char *dot = strchr(p, '.');
+    return dot && (!colon || dot < colon);
+}
+
+int kernel_loopback_parse_publish(const char *text, KernelLoopbackName *name) {
+    uint8_t host_addr[4] = {0}, guest_addr[4] = {0};
+    int has_guest_addr = 0;
+    unsigned host, guest;
+    const char *p = text;
+    if (strchr(p, ':') && has_ipv4_prefix(p) && parse_ipv4_prefix(&p, host_addr)) return -LINUX_EINVAL;
+    if (parse_number(&p, 65535, &host) || expect(&p, ':')) return -LINUX_EINVAL;
+    if (has_ipv4_prefix(p)) {
+        if (!strchr(p, ':') || parse_ipv4_prefix(&p, guest_addr)) return -LINUX_EINVAL;
+        has_guest_addr = 1;
+    }
+    if (parse_number(&p, 65535, &guest)) return -LINUX_EINVAL;
     uint8_t protocol = KERNEL_LOOPBACK_TCP;
     if (!strcmp(p, "/udp")) protocol = KERNEL_LOOPBACK_UDP;
     else if (*p && strcmp(p, "/tcp")) return -LINUX_EINVAL;
     if (!host || !guest) return -LINUX_EINVAL;
-    *name = (KernelLoopbackName){.protocol = protocol, .guest.port = (uint16_t)guest,
-                                 .host = {.address = kernel_net_ipv4(address), .port = (uint16_t)host}};
+    *name = (KernelLoopbackName){
+        .protocol = protocol,
+        .guest = {.address = has_guest_addr ? kernel_net_ipv4(guest_addr) : any6, .port = (uint16_t)guest},
+        .host = {.address = kernel_net_ipv4(host_addr), .port = (uint16_t)host},
+    };
     return 0;
 }
 

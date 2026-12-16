@@ -168,6 +168,17 @@ static void check_publish(void) {
     // Another protocol's port 80 is not published.
     KernelLoopbackName udp = bind_name(KERNEL_LOOPBACK_UDP, ipv4(0, 0, 0, 0, 80), 0, &result);
     CHECK(!(udp.flags & KERNEL_LOOPBACK_PUBLISHED));
+
+    // Explicit guest IP in -p ([HOST_IP:]HOST_PORT:GUEST_IP:GUEST_PORT) matches binds covering it.
+    CHECK_EQ(kernel_loopback_parse_publish("127.0.0.1:1455:127.0.0.1:1455", &rule), 0);
+    CHECK(kernel_net_sockaddr_equal(&rule.host, &(KernelNetSockaddr){ipv4(127, 0, 0, 1, 1455).address, 1455}));
+    CHECK(kernel_net_sockaddr_equal(&rule.guest, &(KernelNetSockaddr){ipv4(127, 0, 0, 1, 1455).address, 1455}));
+    CHECK_EQ(apply(KERNEL_LOOPBACK_PUBLISH, &rule, NULL), 0);
+    KernelLoopbackName lo1455 = bind_name(KERNEL_LOOPBACK_TCP, ipv4(127, 0, 0, 1, 1455), 0, &result);
+    CHECK_EQ(result, 0);
+    CHECK(lo1455.flags & KERNEL_LOOPBACK_PUBLISHED);
+    CHECK_EQ(lo1455.host.port, 1455);
+    apply(KERNEL_LOOPBACK_UNBIND, &lo1455, NULL);
 }
 
 static int64_t next(void *context, KernelLoopbackName *cursor, KernelLoopbackName *out) {

@@ -4,15 +4,18 @@ name: auto-merge
 # repository, so it merges as soon as the ruleset's required checks pass (runtime/refactor/53-merge-queue.md,
 # section 2.1). The checks still decide: auto-merge only waits for them.
 #
-# pull_request_target, so that a pull request may be changed; no code of the pull request is checked out
-# or run here. A fork's pull request, a draft, or one from someone without write access is left alone.
+# pull_request, not pull_request_target: GitHub refuses pull_request_target on a public repository unless
+# an Actions policy allows it (the first run here was a startup failure saying so). A pull request from a
+# branch of this repository gets the repository's secrets under pull_request; a fork's gets none, and the
+# job's condition leaves it alone anyway, as it does a draft or one from someone without write access.
+# No code of the pull request is checked out or run here.
 #
 # The token is a maintainer's (secret AUTO_MERGE_TOKEN), not GITHUB_TOKEN: a merge that GITHUB_TOKEN
 # turned on is the Actions bot's, and GitHub starts no workflow for what that bot pushes, so main's
 # push suites, macOS and the website deploy would not run. Without the secret the job fails and says so.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, ready_for_review]
     branches: [main]
 

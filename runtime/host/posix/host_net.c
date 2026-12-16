@@ -314,6 +314,9 @@ static int native_option(int level, int name, int *native_level) {
 #elif defined(TCP_NOPUSH)
         case LINUX_TCP_CORK: return TCP_NOPUSH;
 #endif
+#ifdef TCP_NOTSENT_LOWAT
+        case LINUX_TCP_NOTSENT_LOWAT: return TCP_NOTSENT_LOWAT;
+#endif
         default: return -1;
         }
     case LINUX_IPV6:

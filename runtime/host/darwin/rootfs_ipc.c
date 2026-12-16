@@ -361,8 +361,9 @@ static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, 
                                .owner = packet->owner, .stage = packet->stage,
                                .xattr_value = xattr_val, .xattr_size = packet->xattr_size};
     size_t used = 1;
-    // Only the queries of two paths take a second node.
-    int nodes = query == ROOTFS_RENAME || query == ROOTFS_LINK ? 2 : query == ROOTFS_MOUNTS ? 0 : 1;
+    // Only two-path queries (and ROOTFS_SETXATTR's payload pipe) take a second fd.
+    int nodes = query == ROOTFS_RENAME || query == ROOTFS_LINK || query == ROOTFS_SETXATTR ? 2
+                : query == ROOTFS_MOUNTS ? 0 : 1;
     for (int i = 0; i < 2; ++i) {
         request->nodes[i] = (RootfsNode){.fd = -1, .mount = packet->mounts[i]};
         if (i >= nodes) {
@@ -373,7 +374,7 @@ static int unpack(const Rootfs *fs, const RootfsMessage *message, size_t bytes, 
             if (used == count) goto eacces_einval;
             request->nodes[i].fd = fds[used++];
         }
-        if (rootfs_check_node(fs, request->nodes[i])) {
+        if (!(query == ROOTFS_SETXATTR && i == 1) && rootfs_check_node(fs, request->nodes[i])) {
             free(*xattr_alloc);
             *xattr_alloc = NULL;
             return EACCES;

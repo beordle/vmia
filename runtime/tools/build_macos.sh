@@ -31,6 +31,7 @@ cocoa_obj="$build_dir/display_cocoa.o"
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c $cocoa_src -o "$cocoa_obj"
 gpu_metal_obj="$build_dir/gpu_metal.o"
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I "$source_dir" -c "$(runtime_sources "$source_dir" darwin-metal)" -o "$gpu_metal_obj"
+rm -f "$build_dir/vmia" "$bundle/Contents/MacOS/ELFRuntimeWorker"
 # shellcheck disable=SC2086 # one path or flag per word; paths contain no spaces
 xcrun clang -O2 -Wall -Wextra -Werror -DVMIA_HAS_COCOA -I "$source_dir" $cflags $sources "$cocoa_obj" "$gpu_metal_obj" \
     -framework IOKit -framework CoreFoundation -framework CFNetwork -framework Security \
@@ -41,7 +42,7 @@ codesign --force --sign - --entitlements "$source_dir/host/darwin/hv.plist" "$bu
 # The sandbox grants the network on every build: whether the guest has one is the instance's egress
 # setting (vmia run --egress, core/net/egress.h; deny keeps it off), the same on every host.
 entitlements="$source_dir/host/darwin/sandbox.plist"
-if [ "${ELFRUN_BUILD_SHARED_CODE:-0}" = "1" ]; then
+if [ "${ELFRUN_BUILD_SHARED_CODE:-1}" = "1" ]; then
     entitlements="$build_dir/sandbox-share.plist"
     cp "$source_dir/host/darwin/sandbox.plist" "$entitlements"
     /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.allow-unsigned-executable-memory bool true' "$entitlements"

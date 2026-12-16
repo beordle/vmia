@@ -676,10 +676,23 @@ static int in_pure_block(const CtrlEntry *ctrl, size_t ctrl_len) {
     return 0;
 }
 
+// Whether two type section entries are the same signature to call_indirect.
+static int inst_type_equal(const InstType *a, const InstType *b) {
+    return a->param_count == b->param_count && a->result_count == b->result_count &&
+           (!a->param_count || memcmp(a->params, b->params, a->param_count) == 0) &&
+           (!a->result_count || memcmp(a->results, b->results, a->result_count) == 0);
+}
+
+// The type of what a suspendable site calls: its callee's, or a call_indirect's own.
+static const InstType *site_callee(const Instr *ins, const InstType *types, const uint32_t *all_func_type_idxs) {
+    return ins->op == 0x11 ? &types[ins->imm0] : &types[all_func_type_idxs[ins->imm0]];
+}
+
 static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_end, const InstType *ft,
                              const InstType *types, uint32_t type_count, const uint32_t *all_func_type_idxs,
                              uint32_t total_funcs, const uint8_t *global_types, uint32_t global_count,
-                             const uint8_t *tainted, uint32_t syscall_func_idx, uint32_t async_global_idx, Buf *out) {
+                             const uint8_t *tainted, const uint8_t *suspend_types, int indirect_all,
+                             uint32_t syscall_func_idx, uint32_t async_global_idx, Buf *out) {
     int rc = -1;
     LocalDecl *orig_locals = NULL;
     uint32_t orig_decl_count = 0;
@@ -730,6 +743,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
     size_t code_end = body_end - 1;
 
     uint32_t site_count = 0;
+    uint32_t indirect_sites = 0;
     size_t p = code_start;
     while (p < code_end) {
         if (instr_count >= instr_cap) {
@@ -743,6 +757,9 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
         if (step_instr(buf, code_end, p, &ins) != 0) goto cleanup;
         if (ins.op == 0x10 && ins.imm0 < total_funcs && tainted[ins.imm0]) {
             ins.site_id = ++site_count;
+        } else if (ins.op == 0x11 && ins.imm0 < type_count && (indirect_all || suspend_types[ins.imm0])) {
+            ins.site_id = ++site_count;
+            ++indirect_sites;
         }
         instrs[instr_count++] = ins;
         p = ins.end;
@@ -859,9 +876,11 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             unreachable = sf.outer_unreachable;
         } else {
             if (ins->site_id) {
-                const InstType *callee = &types[all_func_type_idxs[ins->imm0]];
-                uint32_t spill_cnt = (!unreachable && vs.len > cur_spill_base + callee->param_count)
-                                         ? (uint32_t)(vs.len - cur_spill_base - callee->param_count)
+                const InstType *callee = site_callee(ins, types, all_func_type_idxs);
+                // A call_indirect also pops its target.
+                uint32_t operands = callee->param_count + (ins->op == 0x11 ? 1u : 0u);
+                uint32_t spill_cnt = (!unreachable && vs.len > cur_spill_base + operands)
+                                         ? (uint32_t)(vs.len - cur_spill_base - operands)
                                          : 0u;
                 ins->spill_count = spill_cnt;
                 if (spill_cnt > 0) {
@@ -899,7 +918,10 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
     free(block_spill_idx);
 
     static const uint8_t k_vtypes[4] = {WASM_VAL_I32, WASM_VAL_I64, WASM_VAL_F32, WASM_VAL_F64};
-    uint32_t saved_local_count = orig_local_total + max_spill[0] + max_spill[1] + max_spill[2] + max_spill[3];
+    // The target of the call_indirect being made is saved with the frame, for its rewind.
+    uint32_t spill_total = max_spill[0] + max_spill[1] + max_spill[2] + max_spill[3];
+    uint32_t target_local = orig_local_total + spill_total;
+    uint32_t saved_local_count = target_local + (indirect_sites ? 1u : 0u);
     saved_local_types = (uint8_t *)malloc(saved_local_count ? saved_local_count : 1);
     if (!saved_local_types) goto cleanup;
     if (orig_local_total) memcpy(saved_local_types, all_local_types, orig_local_total);
@@ -915,6 +937,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
                 }
             }
         }
+        if (indirect_sites) saved_local_types[at++] = WASM_VAL_I32;
     }
 
     uint32_t next_extra = saved_local_count;
@@ -934,7 +957,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
     }
 
     // Emit local declarations
-    LocalDecl extra_decls[12];
+    LocalDecl extra_decls[13];
     uint32_t extra_decl_count = 0;
     for (int t = 0; t < 4; ++t) {
         if (max_spill[t] > 0) {
@@ -942,6 +965,11 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             extra_decls[extra_decl_count].type = k_vtypes[t];
             ++extra_decl_count;
         }
+    }
+    if (indirect_sites) {
+        extra_decls[extra_decl_count].count = 1; // target_local
+        extra_decls[extra_decl_count].type = WASM_VAL_I32;
+        ++extra_decl_count;
     }
     extra_decls[extra_decl_count].count = 3;
     extra_decls[extra_decl_count].type = WASM_VAL_I32;
@@ -1166,9 +1194,11 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
 
         if (ins->site_id) {
             emit_open_guard(out, ctrl, ctrl_len, &top_guard_open, site_local);
-            const InstType *callee = &types[all_func_type_idxs[ins->imm0]];
+            int indirect = ins->op == 0x11;
+            const InstType *callee = site_callee(ins, types, all_func_type_idxs);
             int has_ret = (callee->result_count == 1);
             uint8_t ret_type = has_ret ? callee->results[0] : 0;
+            if (indirect) emit_local_set(out, target_local); // the target is on top of the arguments
 
             uint32_t *spill_assign = NULL;
             if (ins->spill_count > 0) {
@@ -1196,6 +1226,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
                 for (uint32_t k = 0; k < callee->param_count; ++k) emit_local_get(out, arg_assign[k]);
                 free(arg_assign);
             }
+            if (indirect) emit_local_get(out, target_local);
 
             // Normal call inside open guard
             buf_append(out, buf + ins->start, ins->end - ins->start);
@@ -1208,7 +1239,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
             buf_push(out, 0x46);
             buf_push(out, 0x04);
             buf_push(out, 0x40);
-            if (ins->imm0 == syscall_func_idx) {
+            if (!indirect && ins->imm0 == syscall_func_idx) {
                 emit_global_get(out, async_global_idx);
                 emit_i32_const(out, 0);
                 emit_store(out, WASM_VAL_I32, 0);
@@ -1223,6 +1254,7 @@ static int rewrite_func_body(const uint8_t *buf, size_t body_start, size_t body_
                 emit_i32_const(out, 0);
                 emit_local_set(out, site_local);
                 for (uint32_t k = 0; k < callee->param_count; ++k) emit_const_zero(out, callee->params[k]);
+                if (indirect) emit_local_get(out, target_local);
                 buf_append(out, buf + ins->start, ins->end - ins->start);
                 if (has_ret) emit_local_set(out, ret_locals[val_type_slot(ret_type)]);
             }
@@ -1408,7 +1440,13 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
     uint8_t *shifted_global_types = NULL;
     FuncBody *func_bodies = NULL;
     uint8_t *tainted = NULL;
+    uint8_t *suspend_types = NULL;
     CallList *direct_calls = NULL;
+    CallList *indirect_calls = NULL;
+    // Whether functions this module cannot see may enter its table (an imported table, or a
+    // dynamic library's): then any call_indirect may reach one that suspends.
+    int table_imported = 0;
+    int dynamic_table = 0;
     Buf new_code_sec = {0};
     Buf new_import_sec = {0};
     Buf final_buf = {0};
@@ -1518,6 +1556,7 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
                     all_func_type_idxs[total_funcs++] = tidx;
                     ++num_imported_funcs;
                 } else if (kind == 1) {
+                    table_imported = 1;
                     uint8_t et, flags;
                     uint32_t tmp;
                     if (rd_u8(&r, &et) != 0 || rd_u8(&r, &flags) != 0 || rd_uleb(&r, &tmp) != 0) goto cleanup;
@@ -1576,6 +1615,8 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
             if (rd_uleb(&r, &nlen) != 0 || nlen > (size_t)(r.end - r.p)) continue;
             const uint8_t *nstr = r.p;
             r.p += nlen;
+            if ((nlen == 8 && memcmp(nstr, "dylink.0", 8) == 0) || (nlen == 6 && memcmp(nstr, "dylink", 6) == 0))
+                dynamic_table = 1;
             if (nlen == 9 && memcmp(nstr, "vmia.meta", 9) == 0 && (size_t)(r.end - r.p) >= 12) {
                 if (r.p[0] == 'V' && r.p[1] == 'M' && r.p[2] == 'I' && r.p[3] == 'A') {
                     has_meta = 1;
@@ -1613,11 +1654,19 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
         }
     }
 
-    // 4. Taint analysis
+    // 4. Taint analysis: which functions may be on the stack when the guest suspends, the syscall
+    // import and every function that may call one, directly or through the table (call_indirect).
+    // An indirect call may reach a tainted function of its signature (suspend_types, by type
+    // index, every index of a structure alike); one whose table others may fill (indirect_all) may
+    // reach anything. vmia.meta's bitset only adds to what the scan finds: what the runtime unwinds
+    // is its own to get right. Mirrors wasm_stream_instrument.mjs, which gets the same set.
+    int indirect_all = table_imported || dynamic_table;
     tainted = (uint8_t *)calloc(total_funcs ? total_funcs : 1, 1);
-    if (!tainted) goto cleanup;
+    suspend_types = (uint8_t *)calloc(type_count ? type_count : 1, 1);
+    direct_calls = (CallList *)calloc(num_defined ? num_defined : 1, sizeof(CallList));
+    indirect_calls = (CallList *)calloc(num_defined ? num_defined : 1, sizeof(CallList));
+    if (!tainted || !suspend_types || !direct_calls || !indirect_calls) goto cleanup;
     tainted[syscall_func_idx] = 1;
-
     if (has_meta && (meta_flags & 2u) && meta_bitset_len > 0) {
         for (uint32_t i = 0; i < num_defined; ++i) {
             size_t bi = i >> 3;
@@ -1625,43 +1674,48 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
                 tainted[num_imported_funcs + i] = 1;
             }
         }
-    } else {
-        direct_calls = (CallList *)calloc(num_defined ? num_defined : 1, sizeof(CallList));
-        if (!direct_calls) goto cleanup;
-        for (uint32_t i = 0; i < num_defined; ++i) {
-            Rd r = {raw_bytes + func_bodies[i].body_start, raw_bytes + func_bodies[i].body_end};
-            uint32_t lc;
-            if (rd_uleb(&r, &lc) != 0) goto cleanup;
-            for (uint32_t k = 0; k < lc; ++k) {
-                uint32_t cnt;
-                uint8_t t;
-                if (rd_uleb(&r, &cnt) != 0 || rd_u8(&r, &t) != 0) goto cleanup;
-            }
-            size_t p = (size_t)(r.p - raw_bytes);
-            size_t end = func_bodies[i].body_end - 1;
-            while (p < end) {
-                Instr st;
-                if (step_instr(raw_bytes, end, p, &st) != 0) goto cleanup;
-                if (st.op == 0x10 && st.imm0 < total_funcs) {
-                    if (calllist_push(&direct_calls[i], st.imm0) != 0) goto cleanup;
-                }
-                p = st.end;
-            }
+    }
+    for (uint32_t i = 0; i < num_defined; ++i) {
+        Rd r = {raw_bytes + func_bodies[i].body_start, raw_bytes + func_bodies[i].body_end};
+        uint32_t lc;
+        if (rd_uleb(&r, &lc) != 0) goto cleanup;
+        for (uint32_t k = 0; k < lc; ++k) {
+            uint32_t cnt;
+            uint8_t t;
+            if (rd_uleb(&r, &cnt) != 0 || rd_u8(&r, &t) != 0) goto cleanup;
         }
-        int changed = 1;
-        while (changed) {
-            changed = 0;
-            for (uint32_t i = 0; i < num_defined; ++i) {
-                uint32_t fidx = num_imported_funcs + i;
-                if (tainted[fidx]) continue;
-                for (uint32_t k = 0; k < direct_calls[i].len; ++k) {
-                    if (tainted[direct_calls[i].targets[k]]) {
-                        tainted[fidx] = 1;
-                        changed = 1;
-                        break;
-                    }
-                }
+        size_t p = (size_t)(r.p - raw_bytes);
+        size_t end = func_bodies[i].body_end - 1;
+        while (p < end) {
+            Instr st;
+            if (step_instr(raw_bytes, end, p, &st) != 0) goto cleanup;
+            if (st.op == 0x10 && st.imm0 < total_funcs) {
+                if (calllist_push(&direct_calls[i], st.imm0) != 0) goto cleanup;
+            } else if (st.op == 0x11 && st.imm0 < type_count) {
+                if (calllist_push(&indirect_calls[i], st.imm0) != 0) goto cleanup;
             }
+            p = st.end;
+        }
+        if (indirect_all && indirect_calls[i].len) tainted[num_imported_funcs + i] = 1;
+    }
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (uint32_t i = 0; i < num_defined; ++i) {
+            uint32_t fidx = num_imported_funcs + i;
+            if (!tainted[fidx]) {
+                for (uint32_t k = 0; k < direct_calls[i].len && !tainted[fidx]; ++k)
+                    if (tainted[direct_calls[i].targets[k]]) tainted[fidx] = 1;
+                for (uint32_t k = 0; k < indirect_calls[i].len && !tainted[fidx]; ++k)
+                    if (suspend_types[indirect_calls[i].targets[k]]) tainted[fidx] = 1;
+                if (!tainted[fidx]) continue;
+                changed = 1;
+            }
+            // A tainted function makes its signature one an indirect call may suspend through.
+            uint32_t ti = all_func_type_idxs[fidx];
+            if (suspend_types[ti]) continue;
+            for (uint32_t tj = 0; tj < type_count; ++tj)
+                if (inst_type_equal(&types[ti], &types[tj])) suspend_types[tj] = 1;
+            changed = 1;
         }
     }
 
@@ -1727,7 +1781,8 @@ int wasm_jit_instrument(const uint8_t *raw_bytes, size_t raw_len, WasmJitInstrum
             Buf rewritten = {0};
             int rrc = rewrite_func_body(src_buf, bstart, bend, &types[all_func_type_idxs[fidx]], types, type_count,
                                         all_func_type_idxs, total_funcs, shifted_global_types, shifted_global_count,
-                                        tainted, (uint32_t)syscall_func_idx, async_global_idx, &rewritten);
+                                        tainted, suspend_types, indirect_all, (uint32_t)syscall_func_idx,
+                                        async_global_idx, &rewritten);
             buf_free(&shifted);
             if (rrc != 0) {
                 buf_free(&rewritten);
@@ -1797,7 +1852,12 @@ cleanup:
         for (uint32_t i = 0; i < num_defined; ++i) free(direct_calls[i].targets);
         free(direct_calls);
     }
+    if (indirect_calls) {
+        for (uint32_t i = 0; i < num_defined; ++i) free(indirect_calls[i].targets);
+        free(indirect_calls);
+    }
     free(tainted);
+    free(suspend_types);
     free(func_bodies);
     free(shifted_global_types);
     free(defined_global_types);

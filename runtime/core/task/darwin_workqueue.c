@@ -5,6 +5,7 @@
 #include "core/fd/fd_table.h"
 #include "core/fd/files.h"
 #include "core/mm/mm.h"
+#include "core/net/socket.h"
 #include "core/task/task.h"
 #include "core/task/sys_cred.h"
 
@@ -34,7 +35,10 @@ enum {
     KEVENT_IMMEDIATE = 1, KEVENT_ERROR_EVENTS = 2, KEVENT_STACK_DATA = 8, KEVENT_WORKQ = 0x20,
     KEVENT_WORKLOOP = 0x400, KEVENT_MUST_EXIST = 0x20000, KEVENT_MUST_NOT_EXIST = 0x40000,
     EVFILT_READ = -1, EVFILT_WRITE = -2, EVFILT_VNODE = -4,
-    EVFILT_PROC = -5, EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
+    EVFILT_PROC = -5, EVFILT_SIGNAL = -6, EVFILT_TIMER = -7, EVFILT_MACHPORT = -8, EVFILT_USER = -10,
+    EVFILT_SOCK = -13, EVFILT_MEMORYSTATUS = -14, EVFILT_WORKLOOP = -17,
+    NOTE_SOCK_CONNRESET = 0x0001u, NOTE_SOCK_READCLOSED = 0x0002u, NOTE_SOCK_WRITECLOSED = 0x0004u,
+    NOTE_SOCK_CONNECTED = 0x0800u, NOTE_SOCK_DISCONNECTED = 0x1000u,
     MEMORY_PRESSURE_NOTES = 7,
     EV_ADD = 1, EV_DELETE = 2, EV_ENABLE = 4, EV_DISABLE = 8, EV_ONESHOT = 0x10, EV_CLEAR = 0x20,
     EV_RECEIPT = 0x40, EV_DISPATCH = 0x80, EV_UDATA_SPECIFIC = 0x100, EV_ERROR = 0x4000,
@@ -298,7 +302,8 @@ static inline void wq_sync_slot_bits(DarwinWorkqueue *queue, const DarwinWorkque
     else queue->timer_bits[w] &= ~m;
     if (slot->event.filter && slot->process_watch) queue->proc_watch_bits[w] |= m;
     else queue->proc_watch_bits[w] &= ~m;
-    if ((slot->event.filter == EVFILT_READ || slot->event.filter == EVFILT_WRITE) && slot->enabled)
+    if ((slot->event.filter == EVFILT_READ || slot->event.filter == EVFILT_WRITE ||
+         slot->event.filter == EVFILT_SOCK) && slot->enabled)
         queue->fd_watch_bits[w] |= m;
     else
         queue->fd_watch_bits[w] &= ~m;
@@ -480,16 +485,40 @@ static void refresh_timer(DarwinWorkqueue *queue, DarwinWorkqueueEvent *event, i
 }
 
 static void refresh_fd_watch(KernelProcess *process, DarwinWorkqueueEvent *slot) {
-    if ((slot->event.filter != EVFILT_READ && slot->event.filter != EVFILT_WRITE) ||
+    if ((slot->event.filter != EVFILT_READ && slot->event.filter != EVFILT_WRITE &&
+         slot->event.filter != EVFILT_SOCK) ||
         !slot->enabled || slot->pending || !process->files || !process->files->table) return;
     const GuestFdResource *res = guest_fd_get(process->files->table, (int)slot->event.ident);
     if (!res) {
         slot->event.flags |= EV_EOF;
         slot->event.data = 0;
+        if (slot->event.filter == EVFILT_SOCK)
+            slot->event.fflags |= slot->subscribed_notes & (NOTE_SOCK_DISCONNECTED | NOTE_SOCK_READCLOSED | NOTE_SOCK_WRITECLOSED);
         wq_set_pending(&process->darwin.workqueue, slot, 1);
         return;
     }
     uint32_t mask = (res->ops && res->ops->poll_mask) ? res->ops->poll_mask(res->metadata) : GUEST_EVENT_IN | GUEST_EVENT_OUT;
+    if (slot->event.filter == EVFILT_SOCK) {
+        uint32_t fired = 0;
+        // Only fire NOTE_CONNECTED when the stream socket has actually completed connect()
+        // (brand-new unconnected IPv6 sockets report POLLOUT without HUP/ERR on Darwin hosts).
+        if (guest_socket_is_connected(*res))
+            fired |= slot->subscribed_notes & NOTE_SOCK_CONNECTED;
+        if (mask & GUEST_EVENT_ERR)
+            fired |= slot->subscribed_notes & NOTE_SOCK_CONNRESET;
+        if ((mask & GUEST_EVENT_HUP) && !(slot->subscribed_notes & NOTE_SOCK_CONNECTED))
+            fired |= slot->subscribed_notes & (NOTE_SOCK_DISCONNECTED | NOTE_SOCK_READCLOSED | NOTE_SOCK_WRITECLOSED);
+        if (fired) {
+            slot->event.fflags |= fired;
+            slot->event.data = 0;
+            // NOTE_CONNECTED is a one-shot edge transition when connect() completes.
+            slot->subscribed_notes &= ~(fired & NOTE_SOCK_CONNECTED);
+            if ((mask & GUEST_EVENT_HUP) && !(slot->subscribed_notes & NOTE_SOCK_CONNECTED))
+                slot->event.flags |= EV_EOF;
+            wq_set_pending(&process->darwin.workqueue, slot, 1);
+        }
+        return;
+    }
     int ready = slot->event.filter == EVFILT_READ
                     ? (mask & (GUEST_EVENT_IN | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) != 0
                     : (mask & (GUEST_EVENT_OUT | GUEST_EVENT_HUP | GUEST_EVENT_ERR)) != 0;
@@ -783,11 +812,12 @@ static void consume_event(KernelProcess *process, DarwinWorkqueueEvent *event) {
         // EV_DISPATCH is re-enabled after the handler drained the descriptor.
         if ((event->event.flags & EV_CLEAR) || event->event.filter == EVFILT_MEMORYSTATUS ||
             event->event.filter == EVFILT_READ || event->event.filter == EVFILT_WRITE ||
-            event->event.filter == EVFILT_WORKLOOP)
+            event->event.filter == EVFILT_SOCK || event->event.filter == EVFILT_WORKLOOP)
             wq_set_pending(&process->darwin.workqueue, event, 0);
-        if (event->event.filter == EVFILT_MEMORYSTATUS) event->event.fflags = 0;
+        if (event->event.filter == EVFILT_MEMORYSTATUS || event->event.filter == EVFILT_SOCK ||
+            event->event.filter == EVFILT_VNODE)
+            event->event.fflags = 0;
         if (event->event.filter == EVFILT_SIGNAL) event->event.data = 0;
-        if (event->event.filter == EVFILT_VNODE) event->event.fflags = 0;
         if (event->event.filter == EVFILT_MACHPORT) {
             const DarwinPort *port = kernel_darwin_receive_port(&process->darwin, (uint32_t)event->event.ident);
             wq_set_pending(&process->darwin.workqueue, event, port && port->message_count);
@@ -1152,7 +1182,7 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
              !guest_fd_get(task->process->files->table, (int)event.ident)))
             return -LINUX_EBADF;
         event.flags |= EV_CLEAR;
-    } else if (event.filter == EVFILT_READ || event.filter == EVFILT_WRITE) {
+    } else if (event.filter == EVFILT_READ || event.filter == EVFILT_WRITE || event.filter == EVFILT_SOCK) {
         if (event.ident > INT32_MAX) return -LINUX_EBADF;
         if (!(event.flags & EV_DELETE) &&
             (!task->process->files || !task->process->files->table ||
@@ -1213,8 +1243,20 @@ static int workqueue_event_change(KernelTask *task, const DarwinHost *darwin,
         refresh_process_watch(task->process, found);
         return 0;
     }
-    if (event.filter == EVFILT_READ || event.filter == EVFILT_WRITE) {
+    if (event.filter == EVFILT_READ || event.filter == EVFILT_WRITE || event.filter == EVFILT_SOCK) {
+        if (event.filter == EVFILT_SOCK && (event.flags & EV_ADD)) {
+            found->subscribed_notes = event.fflags;
+            found->event.fflags = 0;
+        }
         refresh_fd_watch(task->process, found);
+        if (!found->pending && found->enabled && queue->idle) {
+            for (DarwinWorkqueueWait *w = queue->idle; w; w = w->next) {
+                if (!w->woken) {
+                    kernel_blocker_signal(&w->blocker, 0);
+                    break;
+                }
+            }
+        }
         return 0;
     }
     if (event.filter == EVFILT_SIGNAL || event.filter == EVFILT_VNODE) {

@@ -9,6 +9,8 @@
 #include <mach/mach_time.h>
 #endif
 #include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -30,6 +32,43 @@ bool darwin_host_probe_code(void) {
         void *code = mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
         known = code == MAP_FAILED ? 2 : 1;
         if (code != MAP_FAILED) munmap(code, page);
+        atomic_store(&probed, known);
+    }
+    return known == 1;
+}
+
+#if defined(__aarch64__)
+static _Thread_local sigjmp_buf amx_probe_jmp;
+
+static void amx_probe_sigill(int sig) {
+    (void)sig;
+    siglongjmp(amx_probe_jmp, 1);
+}
+#endif
+
+bool darwin_host_probe_amx(void) {
+    // 0 not probed, 1 yes, 2 no.
+    static _Atomic int probed;
+    int known = atomic_load(&probed);
+    if (!known) {
+#if defined(__aarch64__)
+        struct sigaction act = {0}, old = {0};
+        act.sa_handler = amx_probe_sigill;
+        sigemptyset(&act.sa_mask);
+        if (sigaction(SIGILL, &act, &old) == 0) {
+            if (sigsetjmp(amx_probe_jmp, 1) == 0) {
+                __asm__ volatile("nop\nnop\nnop\n.word 0x00201220\nnop\nnop\nnop\n.word 0x00201221" ::: "memory");
+                known = 1;
+            } else {
+                known = 2;
+            }
+            sigaction(SIGILL, &old, NULL);
+        } else {
+            known = 2;
+        }
+#else
+        known = 2;
+#endif
         atomic_store(&probed, known);
     }
     return known == 1;

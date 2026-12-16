@@ -198,7 +198,8 @@ int darwin_sandbox_socket_decision(const DarwinSandboxProfile *profile, unsigned
                                    const char *path, enum DarwinSandboxSocket socket);
 int darwin_sandbox_fsctl_decision(const DarwinSandboxProfile *profile, uint32_t command);
 int darwin_sandbox_target_decision(const DarwinSandboxProfile *profile, unsigned operation, unsigned target);
-int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, const DarwinSandboxIOClient *client);
+int darwin_sandbox_iokit_open_decision(const DarwinSandboxProfile *profile, const DarwinSandboxIOClient *client,
+                                       enum DarwinSandboxPlatform platform);
 int darwin_sandbox_bitmap_decision(const DarwinSandboxProfile *profile, unsigned operation, uint64_t value);
 
 #endif

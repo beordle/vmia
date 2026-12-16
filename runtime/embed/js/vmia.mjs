@@ -606,7 +606,7 @@ export class Vmia {
         asyncGlobal, asyncBase, dynamicAsyncBase: res.dynamicAsyncBase,
         mappedBytes: mem.buffer.byteLength >>> 0,
         instrumented: res.instrumented, stats: res.stats,
-        pendingFork: null, parked: false, parkedCall: null, snapCaptured: false,
+        pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
         dylink, dylinkInfo, isPicMain, pendingDylinkInit, dlScratchBase: 0,
       });
       return mem.buffer.byteLength >>> 0;
@@ -972,6 +972,16 @@ export class Vmia {
       dv.setBigInt64(entry.asyncBase + 8, ret, true); // resume_ret
       return 0n;
     }
+    if (action === 4 && entry.instrumented) {
+      // The slice is over (sched_yield, or its time): unwind to the scheduler, and return `ret`
+      // when it runs again. A guest that cannot unwind runs on, as it would have.
+      entry.yielded = true;
+      const dv = new DataView(entry.memory.buffer);
+      dv.setInt32(entry.asyncBase, 1, true); // UNWINDING
+      dv.setInt32(entry.asyncBase + 4, entry.asyncBase + 16, true); // sp
+      dv.setBigInt64(entry.asyncBase + 8, ret, true); // resume_ret
+      return 0n;
+    }
     return ret;
   }
 
@@ -1007,6 +1017,11 @@ export class Vmia {
         if (req?.exit) return 0;
         // Live snapshot without --exit: rewind and continue running!
         new DataView(entry.memory.buffer).setInt32(entry.asyncBase, 2, true);
+        return -2; // KERNEL_SLICE_YIELD
+      }
+      if (entry.yielded) {
+        entry.yielded = false;
+        new DataView(entry.memory.buffer).setInt32(entry.asyncBase, 2, true); // REWINDING
         return -2; // KERNEL_SLICE_YIELD
       }
       if (entry.pendingFork) {
@@ -1075,7 +1090,7 @@ export class Vmia {
           dynamicAsyncBase: entry.dynamicAsyncBase,
           mappedBytes: childMem.buffer.byteLength >>> 0,
           instrumented: entry.instrumented, stats: entry.stats,
-          pendingFork: null, parked: false, parkedCall: null, snapCaptured: false,
+          pendingFork: null, parked: false, parkedCall: null, snapCaptured: false, yielded: false,
           dylink: childDylink, dylinkInfo: entry.dylinkInfo,
           isPicMain: entry.isPicMain, pendingDylinkInit: false,
           dlScratchBase: entry.dlScratchBase,
@@ -1193,6 +1208,7 @@ export class Vmia {
 
   #bytes() { return new Uint8Array((this.#memory ?? this.#exports.memory).buffer); }
   #view() { return new DataView((this.#memory ?? this.#exports.memory).buffer); }
+
 
   async #startMtWorkers(compiled, requestedWorkers) {
     const defaultCount = typeof navigator !== 'undefined' && navigator.hardwareConcurrency

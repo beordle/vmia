@@ -392,6 +392,50 @@ EOF
     printf '  JS vs C streaming instrumentor byte-for-byte parity: EXACT MATCH (%s bytes)\n' \
         "$(wc -c < "$out/guest.c.wasm" | tr -d ' ')"
 
+    # 1b. The same parity where the guest reaches the syscall through the table (call_indirect):
+    # those callers, and the indirect sites of the signature, must be rewritten alike.
+    cat >"$out/indirect.c" <<'EOF'
+#include <stdint.h>
+
+__attribute__((import_module("vmia"), import_name("syscall")))
+extern int64_t vmia_syscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+
+typedef int64_t (*Op)(int64_t, int64_t);
+
+__attribute__((noinline)) static int64_t op_sys(int64_t a, int64_t b) { return vmia_syscall(1000, a, b, 0, 0, 0, 0); }
+__attribute__((noinline)) static int64_t op_add(int64_t a, int64_t b) { return a + b; }
+__attribute__((noinline)) static int32_t op_pure(int32_t a) { return a * 3; }
+
+Op volatile ops[2] = {op_sys, op_add};
+int32_t (*volatile pure)(int32_t) = op_pure;
+
+__attribute__((export_name("_start")))
+void _start(void) {
+    int64_t sum = 1;
+    for (int i = 0; i < 8; ++i) {
+        int64_t keep = sum * 0x9e37;
+        sum = keep + ops[i & 1](i, sum) + pure(i);
+    }
+    vmia_syscall(1001, sum, 0, 0, 0, 0, 0);
+}
+EOF
+    "$zig" cc -target wasm32-freestanding -O2 -nostdlib -Wl,--no-entry -Wl,--export=_start \
+        "$out/indirect.c" -o "$out/indirect.wasm"
+    "$node" -e "
+      import fs from 'node:fs';
+      import {instrumentNativeWasm} from './runtime/embed/js/wasm_stream_instrument.mjs';
+      fs.writeFileSync(process.argv[2], instrumentNativeWasm(fs.readFileSync(process.argv[1])).bytes);
+    " "$out/indirect.wasm" "$out/indirect.js.wasm"
+    if [ "$run_a64" = 1 ]; then
+        "$out/relay_a64" --instrument "$out/indirect.wasm" "$out/indirect.c.wasm"
+    else
+        # shellcheck disable=SC2086
+        $x64_runner "$out/relay_x64" --instrument "$out/indirect.wasm" "$out/indirect.c.wasm"
+    fi
+    cmp "$out/indirect.js.wasm" "$out/indirect.c.wasm"
+    printf '  JS vs C parity through call_indirect: EXACT MATCH (%s bytes)\n' \
+        "$(wc -c < "$out/indirect.c.wasm" | tr -d ' ')"
+
     # 2. Live 3-engine VMIAWASM v1 relay: Node V8 -> AArch64 JIT -> x86-64 JIT -> Node V8
     cat >"$out/node_relay.mjs" <<'EOF'
 import fs from 'node:fs';

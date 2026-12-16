@@ -155,6 +155,34 @@ int darwin_instance_clipboard_get(int control, uint64_t previous, uint64_t *seri
     return error;
 }
 
+int darwin_instance_open_url_get(int control, uint64_t previous, uint64_t *serial,
+                                 char *buf, size_t cap, size_t *out_len) {
+    int peer[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, peer)) return errno;
+    const DarwinInstanceOpenUrlRequest request = {
+        .request = {DARWIN_INSTANCE_MAGIC, DARWIN_INSTANCE_OPEN_URL_GET, 0},
+        .previous = previous,
+    };
+    int error = ipc_send(control, &request, sizeof(request), &peer[1], 1, MSG_DONTWAIT) ? errno : 0;
+    close(peer[1]);
+    if (!error) {
+        DarwinInstanceOpenUrlReply reply = {0};
+        error = read_all_fd(peer[0], &reply, sizeof(reply));
+        if (!error) error = reply.error;
+        if (!error) {
+            size_t to_read = reply.length;
+            if (to_read > cap) to_read = cap;
+            if (to_read && buf) error = read_all_fd(peer[0], buf, to_read);
+            if (!error) {
+                if (serial) *serial = reply.serial;
+                if (out_len) *out_len = to_read;
+            }
+        }
+    }
+    close(peer[0]);
+    return error;
+}
+
 int darwin_instance_display_resize(int control, uint32_t width, uint32_t height, uint32_t scale) {
     int peer[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, peer)) return errno;

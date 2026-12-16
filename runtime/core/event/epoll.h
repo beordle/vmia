@@ -110,6 +110,9 @@ int64_t kernel_epoll_create(KernelEpollRegistry *reg, GuestFdTable *files, unsig
 int64_t kernel_epoll_ctl(KernelEpollRegistry *reg, GuestFdTable *files, int epfd, int op, int fd, GuestFdEvent event);
 int64_t kernel_epoll_wait(KernelEpollRegistry *reg, GuestFdTable *files, int epfd, GuestFdEvent *events,
                           size_t capacity, int64_t deadline_ns);
+int64_t kernel_epoll_wait_gen(KernelEpollRegistry *reg, GuestFdTable *files, int epfd, GuestFdEvent *events,
+                              size_t capacity, int64_t deadline_ns, const uint32_t *wake_gen, uint32_t seen_gen);
+void kernel_epoll_wake(KernelEpollRegistry *reg, GuestFdTable *files, int epfd);
 
 // How a restore makes eventfds, timerfds and epoll instances again (core/snapshot/snapshot.h). Epoll
 // instances need KernelSnapshotRestore.epolls.

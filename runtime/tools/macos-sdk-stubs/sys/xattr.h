@@ -18,5 +18,7 @@ ssize_t getxattr(const char *path, const char *name, void *value, size_t size, u
 int setxattr(const char *path, const char *name, const void *value, size_t size, u_int32_t position, int options);
 int fremovexattr(int fd, const char *name, int options);
 int removexattr(const char *path, const char *name, int options);
+ssize_t listxattr(const char *path, char *namebuff, size_t size, int options);
+ssize_t flistxattr(int fd, char *namebuff, size_t size, int options);
 
 #endif

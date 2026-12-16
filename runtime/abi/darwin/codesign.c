@@ -861,9 +861,9 @@ int darwin_codesign_verify(const uint8_t *image, size_t size,
     return verify_thin_slice(image, size, policy, read_bundle_file, ctx, out);
 }
 
-int darwin_codesign_verify_arm64_at(const uint8_t *image, size_t size, uint64_t offset,
-                                    DarwinCodesignResult *out) {
-    const DarwinCodesignPolicy policy = {.require_apple_anchor = 1};
+int darwin_codesign_verify_arm64_at_policy(const uint8_t *image, size_t size, uint64_t offset,
+                                           const DarwinCodesignPolicy *policy,
+                                           DarwinCodesignResult *out) {
     if (!image || size < 32 || !out) return 0;
     memset(out, 0, sizeof(*out));
     uint32_t magic = read_be32(image);
@@ -879,10 +879,16 @@ int darwin_codesign_verify_arm64_at(const uint8_t *image, size_t size, uint64_t 
             if (start != offset) continue;
             if (start > size || len > size - start || len < 32) return 0;
             return read_le32(image + start + 4) == 0x0100000cu &&
-                   verify_thin_slice(image + start, (size_t)len, &policy, NULL, NULL, out);
+                   verify_thin_slice(image + start, (size_t)len, policy, NULL, NULL, out);
         }
         return 0;
     }
     return !offset && read_le32(image + 4) == 0x0100000cu &&
-           verify_thin_slice(image, size, &policy, NULL, NULL, out);
+           verify_thin_slice(image, size, policy, NULL, NULL, out);
+}
+
+int darwin_codesign_verify_arm64_at(const uint8_t *image, size_t size, uint64_t offset,
+                                    DarwinCodesignResult *out) {
+    const DarwinCodesignPolicy policy = {.require_apple_anchor = 1};
+    return darwin_codesign_verify_arm64_at_policy(image, size, offset, &policy, out);
 }

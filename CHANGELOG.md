@@ -40,6 +40,12 @@ The first public development line. Everything below is new to users of this repo
 - A nightly prerelease of `main` under the tag `nightly`, built only from a commit whose suites
   passed: `install.sh --version nightly`, `install.ps1 -Version nightly`. Default installs never
   get it.
+- Cross-architecture IR JIT memory fast paths (`emit_aarch64.c`, `emit_x86_64.c`, `ir_jit_fast.h`):
+  intra-block base+displacement TLB envelope coalescing (256-byte sliding envelopes collapsing
+  consecutive same-base scalar/vector/stack accesses to 1 native instruction), contiguous non-CoW
+  RW superpage extent bypass (`rw_ext`) allowing unaligned cross-4 KiB reads/writes without slow
+  traps, and a dedicated thread-stack superpage fast lane (`stk_ext`) for main, pthread, and
+  goroutine stacks.
 - A homepage at <https://wisp.me/> (and <https://wisp.me/zh/> in Chinese): what vmia is, the
   install commands, performance numbers from the nightly matrix and what it is not; it replaces
   the unrelated demo that was there. Deployed on each change to `website/` and each release.

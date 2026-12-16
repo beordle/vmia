@@ -116,7 +116,9 @@ static void system_calls(void) {
     fixed[1] = 2 * PAGE;
     CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_EEXIST);
     fixed[3] &= ~(uint64_t)NOREPLACE;
-    CHECK_EQ(mm_map(&space, fixed, NULL), -LINUX_ENOMEM);
+    CHECK_EQ(mm_map(&space, fixed, NULL), (int64_t)(LOW + 15 * PAGE));
+    CHECK_EQ(memory.stack.size, 0u);
+    CHECK_EQ(mm_unmap(&space, LOW + 15 * PAGE, 5 * PAGE), 0);
     memory.stack = (GuestRegion){0};
 
     // mremap needs one mapping: three regions after an mprotect, one again after it is undone.

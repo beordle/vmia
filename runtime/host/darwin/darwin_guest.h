@@ -163,6 +163,7 @@ void darwin_guest_stop_relays(void);
 void darwin_guest_detach_local(void);
 void darwin_guest_set_settings(DarwinGuestSettings *settings);
 int darwin_guest_host_display(void);
+void darwin_guest_apply_dock_icon(void);
 int32_t darwin_guest_display_session(void);
 // The guest's terminal sent `signal` (a Linux signal: SIGWINCH as its size changed, SIGINT for a
 // typed ^C), as a host terminal does: posted to every guest process of this host process

@@ -82,6 +82,7 @@ typedef struct {
     int reuseport, sndbuf, rcvbuf, v6only;
     uint32_t tcp_initial_send, tcp_initial_receive; // sampled at socket(), before first bind or listen
     int32_t tcp_maxseg; // TCP_MAXSEG asked for; 0: none
+    uint32_t tcp_notsent_lowat; // TCP_NOTSENT_LOWAT asked for; 0: unset
     KernelSocketLinger linger;
     _Atomic int32_t receive_low_water; // readiness readers need no description lock
     int passcred, reported_error;
