@@ -627,12 +627,14 @@ async function startDesktop(wasm, pack, output, data, gpu) {
       output.gl = WebGPUGl.fromDevice(screen.device, screen.adapterInfo);
       await output.gl.initCompiler();
       output.vk = WebGPUVk.fromDevice(screen.device, screen.adapterInfo);
+      await output.vk.initCompiler();
       gpuBackend = ', GPU: WebGPU zero-copy (GLES + Vulkan)';
     } else if (data.gpu !== 'webgl2') {
       const wgpu = await WebGPUGl.create();
       if (wgpu) {
         output.gl = wgpu;
         output.vk = WebGPUVk.fromDevice(wgpu.device, wgpu.adapterInfo);
+        await output.vk.initCompiler();
         gpuBackend = ', GPU: WebGPU (GLES + Vulkan)';
       }
     }

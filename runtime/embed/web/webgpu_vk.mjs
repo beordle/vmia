@@ -309,17 +309,113 @@ export function spirvToWgsl(bytes) {
   return out.join('\n');
 }
 
+function vkFormatToWebGPU(vkFmt) {
+  switch (vkFmt) {
+  case 37: return 'rgba8unorm';          // VK_FORMAT_R8G8B8A8_UNORM
+  case 43: return 'rgba8unorm-srgb';     // VK_FORMAT_R8G8B8A8_SRGB
+  case 44: return 'bgra8unorm';          // VK_FORMAT_B8G8R8A8_UNORM
+  case 50: return 'bgra8unorm-srgb';     // VK_FORMAT_B8G8R8A8_SRGB
+  case 97: return 'rgba16float';         // VK_FORMAT_R16G16B16A16_SFLOAT
+  case 109: return 'rgba32float';        // VK_FORMAT_R32G32B32A32_SFLOAT
+  case 100: return 'r32float';           // VK_FORMAT_R32_SFLOAT
+  case 98: return 'r32uint';             // VK_FORMAT_R32_UINT
+  case 126: return 'depth32float';       // VK_FORMAT_D32_SFLOAT
+  case 129: return 'depth24plus-stencil8'; // VK_FORMAT_D24_UNORM_S8_UINT
+  case 130: return 'depth32float-stencil8'; // VK_FORMAT_D32_SFLOAT_S8_UINT
+  default: return 'rgba8unorm';
+  }
+}
+
+function vkTopologyToWebGPU(topo) {
+  switch (topo) {
+  case 0: return 'point-list';
+  case 1: return 'line-list';
+  case 2: return 'line-strip';
+  case 3: return 'triangle-list';
+  case 4: return 'triangle-strip';
+  default: return 'triangle-list';
+  }
+}
+
+function fnv1aHex(bytes) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.byteLength; ++i) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${bytes.byteLength}:${(h >>> 0).toString(16)}`;
+}
+
 export class WebGPUVk {
   #device;
   #adapterInfo;
+  #compiler = null;       // glsl2wgsl.wasm (with naga spv-in -> wgsl-out)
+  #wgslCache = new Map(); // fnv1aHex(spirv) -> { wgsl, entry_points, bindings }
   #buffers = new Map();   // id -> { gpu: GPUBuffer, size: number, shadow: Uint8Array }
-  #shaders = new Map();   // id -> { module: GPUShaderModule, wgsl: string }
-  #pipelines = new Map(); // id -> { pipeline: GPUComputePipeline }
+  #images = new Map();    // id -> { texture: GPUTexture, view: GPUTextureView, width, height, format }
+  #samplers = new Map();  // id -> GPUSampler
+  #shaders = new Map();   // id -> { module: GPUShaderModule, wgsl: string, entryPoints, bindings }
+  #pipelines = new Map(); // id -> { pipeline: GPUComputePipeline | GPURenderPipeline, kind }
+  #exported = new Map();  // virtio-gpu resId -> imgId
+  #activeEnc = null;
+  #activePass = null;
   #pendingReads = 0;
 
   constructor(device, adapterInfo = null) {
     this.#device = device;
     this.#adapterInfo = adapterInfo;
+  }
+
+  async initCompiler(url = new URL('./glsl2wgsl.wasm', import.meta.url)) {
+    if (this.#compiler) return true;
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) return false;
+      const bytes = await resp.arrayBuffer();
+      const {instance} = await WebAssembly.instantiate(bytes, {});
+      if (typeof instance.exports.spv2wgsl_compile === 'function') {
+        this.#compiler = instance.exports;
+        return true;
+      }
+      return false;
+    } catch (err) {
+      console.warn('vmia: WebGPUVk failed to load glsl2wgsl.wasm:', err);
+      return false;
+    }
+  }
+
+  setCompiler(exports) {
+    if (exports && typeof exports.spv2wgsl_compile === 'function') this.#compiler = exports;
+  }
+
+  compileSpirvNaga(spirvBytes) {
+    const key = fnv1aHex(spirvBytes);
+    const hit = this.#wgslCache.get(key);
+    if (hit) return hit;
+    if (!this.#compiler) return null;
+    const ex = this.#compiler;
+    const ptr = ex.glsl2wgsl_alloc(spirvBytes.byteLength);
+    new Uint8Array(ex.memory.buffer, ptr, spirvBytes.byteLength).set(spirvBytes);
+    const outLen = ex.spv2wgsl_compile(ptr, spirvBytes.byteLength);
+    ex.glsl2wgsl_free(ptr, spirvBytes.byteLength);
+    const rp = ex.glsl2wgsl_result_ptr();
+    const res = JSON.parse(UTF8_DECODER.decode(new Uint8Array(ex.memory.buffer, rp, outLen)));
+    if (res.ok && res.wgsl) {
+      this.#wgslCache.set(key, res);
+    }
+    return res;
+  }
+
+  exportedTexture(resId) {
+    this.flushFrame();
+    const imgId = this.#exported.get(resId);
+    if (!imgId) return null;
+    return this.#images.get(imgId)?.texture || null;
+  }
+
+  exportImage(imgId, resId) {
+    this.#exported.set(resId, imgId);
+    return 0;
   }
 
   static async create() {
@@ -369,7 +465,8 @@ export class WebGPUVk {
     const aligned = Math.max(4, (Number(size) + 3) & ~3);
     const gpu = this.#device.createBuffer({
       size: aligned,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.VERTEX |
+             GPUBufferUsage.INDEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     this.#buffers.set(id, {gpu, size: aligned, shadow: new Uint8Array(aligned)});
     return 0;
@@ -427,18 +524,214 @@ export class WebGPUVk {
     return 0;
   }
 
-  createShaderWGSL(id, wgslCode) {
+  createShaderWGSL(id, wgslCode, entryPoints = [], bindings = []) {
     const module = this.#device.createShaderModule({code: wgslCode});
-    this.#shaders.set(id, {module, wgsl: wgslCode});
+    this.#shaders.set(id, {module, wgsl: wgslCode, entryPoints, bindings});
     return 0;
   }
 
   createShaderSPIRV(id, spirvBytes) {
+    if (this.#compiler) {
+      const res = this.compileSpirvNaga(spirvBytes);
+      if (res?.ok && res.wgsl) {
+        return this.createShaderWGSL(id, res.wgsl, res.entry_points || [], res.bindings || []);
+      }
+      if (res && !res.ok) {
+        console.warn('vmia: WebGPUVk naga spv2wgsl failed, falling back:', res.error);
+      }
+    }
     const wgsl = spirvToWgsl(spirvBytes);
     return this.createShaderWGSL(id, wgsl);
   }
 
   destroyShader(id) { this.#shaders.delete(id); }
+
+  createImage(id, width, height, vkFormat = 37) {
+    const format = vkFormatToWebGPU(vkFormat);
+    const isDepth = format.startsWith('depth');
+    const usage = isDepth
+      ? (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING)
+      : (GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
+         GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST);
+    const texture = this.#device.createTexture({
+      size: [Math.max(1, width), Math.max(1, height)],
+      format,
+      usage,
+    });
+    this.#images.set(id, {texture, view: texture.createView(), width, height, format});
+    return 0;
+  }
+
+  destroyImage(id) {
+    const img = this.#images.get(id);
+    if (img) {
+      this.flushFrame();
+      const old = img.texture;
+      this.#device.queue.onSubmittedWorkDone().then(() => old.destroy());
+      this.#images.delete(id);
+    }
+  }
+
+  createSampler(id, magFilter = 1, minFilter = 1, addrU = 0, addrV = 0) {
+    const f = x => (x === 0 ? 'nearest' : 'linear');
+    const a = x => (x === 2 ? 'clamp-to-edge' : x === 1 ? 'mirror-repeat' : 'repeat');
+    const sampler = this.#device.createSampler({
+      magFilter: f(magFilter),
+      minFilter: f(minFilter),
+      addressModeU: a(addrU),
+      addressModeV: a(addrV),
+    });
+    this.#samplers.set(id, sampler);
+    return 0;
+  }
+
+  destroySampler(id) { this.#samplers.delete(id); }
+
+  copyBufferToImage(bufId, imgId, width, height, bytesPerRow) {
+    const buf = this.#buffers.get(bufId);
+    const img = this.#images.get(imgId);
+    if (!buf || !img) return -22;
+    this.flushFrame();
+    const bpr = bytesPerRow || (width * 4);
+    const enc = this.#device.createCommandEncoder();
+    enc.copyBufferToTexture(
+      {buffer: buf.gpu, bytesPerRow: Math.ceil(bpr / 256) * 256},
+      {texture: img.texture},
+      [width, height],
+    );
+    this.#device.queue.submit([enc.finish()]);
+    return 0;
+  }
+
+  createGraphicsPipeline(id, desc) {
+    const vs = this.#shaders.get(desc.vsShaderId);
+    const fs = this.#shaders.get(desc.fsShaderId);
+    if (!vs || !fs) return -22;
+    const pipeline = this.#device.createRenderPipeline({
+      layout: 'auto',
+      vertex: {
+        module: vs.module,
+        entryPoint: desc.vsEntry || 'main',
+        buffers: desc.vertexBuffers || [],
+      },
+      fragment: {
+        module: fs.module,
+        entryPoint: desc.fsEntry || 'main',
+        targets: [{
+          format: vkFormatToWebGPU(desc.colorFormat || 37),
+          blend: desc.blend ? {
+            color: {srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add'},
+            alpha: {srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add'},
+          } : undefined,
+        }],
+      },
+      primitive: {
+        topology: vkTopologyToWebGPU(desc.topology ?? 3),
+        cullMode: desc.cullMode === 1 ? 'front' : desc.cullMode === 2 ? 'back' : 'none',
+      },
+      depthStencil: desc.depthFormat ? {
+        format: vkFormatToWebGPU(desc.depthFormat),
+        depthWriteEnabled: Boolean(desc.depthWrite),
+        depthCompare: desc.depthTest ? 'less-equal' : 'always',
+      } : undefined,
+    });
+    this.#pipelines.set(id, {pipeline, kind: 'graphics'});
+    return 0;
+  }
+
+  beginRenderPass(colorImgId, depthImgId, clearColor = null, clearDepth = null) {
+    this.endRenderPass();
+    const colorImg = this.#images.get(colorImgId);
+    if (!colorImg) return -22;
+    if (!this.#activeEnc) this.#activeEnc = this.#device.createCommandEncoder();
+    const passDesc = {
+      colorAttachments: [{
+        view: colorImg.view,
+        loadOp: clearColor ? 'clear' : 'load',
+        storeOp: 'store',
+        clearValue: clearColor || undefined,
+      }],
+    };
+    const depthImg = depthImgId ? this.#images.get(depthImgId) : null;
+    if (depthImg) {
+      passDesc.depthStencilAttachment = {
+        view: depthImg.view,
+        depthLoadOp: clearDepth !== null ? 'clear' : 'load',
+        depthStoreOp: 'store',
+        depthClearValue: clearDepth ?? 1.0,
+      };
+    }
+    this.#activePass = this.#activeEnc.beginRenderPass(passDesc);
+    return 0;
+  }
+
+  endRenderPass() {
+    if (this.#activePass) {
+      this.#activePass.end();
+      this.#activePass = null;
+    }
+  }
+
+  flushFrame() {
+    this.endRenderPass();
+    if (this.#activeEnc) {
+      this.#device.queue.submit([this.#activeEnc.finish()]);
+      this.#activeEnc = null;
+    }
+  }
+
+  #bindGraphicsResources(pass, pipeline, bindings) {
+    if (!bindings || bindings.length === 0) return;
+    const byGroup = new Map();
+    for (const b of bindings) {
+      const g = b.group || 0;
+      let list = byGroup.get(g);
+      if (!list) { list = []; byGroup.set(g, list); }
+      if (b.bufId) {
+        const buf = this.#buffers.get(b.bufId);
+        if (buf) list.push({binding: b.binding, resource: {buffer: buf.gpu, offset: Number(b.offset || 0), size: Number(b.range) || (buf.size - Number(b.offset || 0))}});
+      } else if (b.imgId) {
+        const img = this.#images.get(b.imgId);
+        if (img) list.push({binding: b.binding, resource: img.view});
+      } else if (b.samplerId) {
+        const samp = this.#samplers.get(b.samplerId);
+        if (samp) list.push({binding: b.binding, resource: samp});
+      }
+    }
+    for (const [g, entries] of byGroup) {
+      if (entries.length === 0) continue;
+      const bg = this.#device.createBindGroup({layout: pipeline.getBindGroupLayout(g), entries});
+      pass.setBindGroup(g, bg);
+    }
+  }
+
+  draw(pipeId, vertexCount, instanceCount = 1, firstVertex = 0, firstInstance = 0, vertexBufIds = [], bindings = []) {
+    const p = this.#pipelines.get(pipeId);
+    if (!p || !this.#activePass) return -22;
+    this.#activePass.setPipeline(p.pipeline);
+    this.#bindGraphicsResources(this.#activePass, p.pipeline, bindings);
+    for (let i = 0; i < vertexBufIds.length; ++i) {
+      const b = this.#buffers.get(vertexBufIds[i]);
+      if (b) this.#activePass.setVertexBuffer(i, b.gpu);
+    }
+    this.#activePass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
+    return 0;
+  }
+
+  drawIndexed(pipeId, indexCount, instanceCount = 1, firstIndex = 0, vertexOffset = 0, firstInstance = 0, indexBufId = 0, indexFormat = 'uint32', vertexBufIds = [], bindings = []) {
+    const p = this.#pipelines.get(pipeId);
+    const ib = this.#buffers.get(indexBufId);
+    if (!p || !ib || !this.#activePass) return -22;
+    this.#activePass.setPipeline(p.pipeline);
+    this.#bindGraphicsResources(this.#activePass, p.pipeline, bindings);
+    for (let i = 0; i < vertexBufIds.length; ++i) {
+      const b = this.#buffers.get(vertexBufIds[i]);
+      if (b) this.#activePass.setVertexBuffer(i, b.gpu);
+    }
+    this.#activePass.setIndexBuffer(ib.gpu, indexFormat);
+    this.#activePass.drawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+    return 0;
+  }
 
   createComputePipeline(id, shaderId, entryPoint = 'main') {
     const sh = this.#shaders.get(shaderId);

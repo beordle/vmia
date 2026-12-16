@@ -883,6 +883,130 @@ pub extern "C" fn glsl2wgsl_compile(
     len
 }
 
+#[derive(Serialize, Debug)]
+pub struct SpvEntryPoint {
+    pub name: String,
+    pub stage: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct SpvBindingInfo {
+    pub group: u32,
+    pub binding: u32,
+    pub kind: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct SpvCompileResult {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wgsl: Option<String>,
+    pub entry_points: Vec<SpvEntryPoint>,
+    pub bindings: Vec<SpvBindingInfo>,
+}
+
+pub fn compile_spirv(spv_bytes: &[u8]) -> SpvCompileResult {
+    let opts = naga::front::spv::Options {
+        adjust_coordinate_space: false,
+        strict_capabilities: false,
+        block_ctx_dump_prefix: None,
+    };
+    let module = match naga::front::spv::parse_u8_slice(spv_bytes, &opts) {
+        Ok(m) => m,
+        Err(e) => {
+            return SpvCompileResult {
+                ok: false,
+                error: Some(format!("SPIR-V parse error: {:?}", e)),
+                wgsl: None,
+                entry_points: vec![],
+                bindings: vec![],
+            };
+        }
+    };
+    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+    let info = match validator.validate(&module) {
+        Ok(i) => i,
+        Err(e) => {
+            return SpvCompileResult {
+                ok: false,
+                error: Some(format!("SPIR-V validation error: {}", e)),
+                wgsl: None,
+                entry_points: vec![],
+                bindings: vec![],
+            };
+        }
+    };
+    let mut wgsl_out = String::new();
+    let mut writer = wgsl::Writer::new(&mut wgsl_out, wgsl::WriterFlags::empty());
+    if let Err(e) = writer.write(&module, &info) {
+        return SpvCompileResult {
+            ok: false,
+            error: Some(format!("WGSL write error: {:?}", e)),
+            wgsl: None,
+            entry_points: vec![],
+            bindings: vec![],
+        };
+    }
+    let entry_points = module
+        .entry_points
+        .iter()
+        .map(|ep| SpvEntryPoint {
+            name: ep.name.clone(),
+            stage: match ep.stage {
+                ShaderStage::Vertex => "vertex",
+                ShaderStage::Fragment => "fragment",
+                ShaderStage::Compute => "compute",
+                _ => "other",
+            }
+            .to_string(),
+        })
+        .collect();
+    let mut bindings = Vec::new();
+    for (_, gv) in module.global_variables.iter() {
+        if let Some(ref rb) = gv.binding {
+            let kind = match gv.space {
+                AddressSpace::Uniform => "uniform",
+                AddressSpace::Storage { .. } => "storage",
+                AddressSpace::Handle => match module.types[gv.ty].inner {
+                    TypeInner::Sampler { .. } => "sampler",
+                    TypeInner::Image { .. } => "texture",
+                    _ => "handle",
+                },
+                _ => "other",
+            }
+            .to_string();
+            bindings.push(SpvBindingInfo {
+                group: rb.group,
+                binding: rb.binding,
+                kind,
+                name: gv.name.clone().unwrap_or_default(),
+            });
+        }
+    }
+    SpvCompileResult {
+        ok: true,
+        error: None,
+        wgsl: Some(wgsl_out),
+        entry_points,
+        bindings,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn spv2wgsl_compile(spv_ptr: *const u8, spv_len: usize) -> usize {
+    let bytes = unsafe { slice::from_raw_parts(spv_ptr, spv_len) };
+    let res = compile_spirv(bytes);
+    let json = serde_json::to_vec(&res).unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"json\"}".to_vec());
+    let len = json.len();
+    unsafe {
+        LAST_RESULT = json;
+    }
+    len
+}
+
 #[no_mangle]
 pub extern "C" fn glsl2wgsl_result_ptr() -> *const u8 {
     unsafe { (*std::ptr::addr_of!(LAST_RESULT)).as_ptr() }
